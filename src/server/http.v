@@ -493,6 +493,9 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 					rew_sum += o.rewound_toks
 					if o.finished {
 						done = true
+						if o.error_msg.len > 0 {
+							eprintln('[engine-synthesis] job=${job_id} finished=${o.finish_reason}: ${o.error_msg}')
+						}
 						if o.finish_reason.len > 0 {
 							fin_reason = o.finish_reason
 						}

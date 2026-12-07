@@ -241,12 +241,18 @@ pub fn (mut sp StreamPair) destroy() {
 
 pub fn (sp &StreamPair) dma_h2d_sync(dst voidptr, src voidptr, bytes u64) int {
 	$if cuda ? {
+		if bytes == 0 {
+			return 0
+		}
 		rc := C.cudaMemcpyAsync(dst, src, bytes, cuda_memcpy_host_to_device, sp.dma)
 		if rc != 0 {
 			return rc
 		}
-		C.cudaEventRecord(sp.dma_ev, sp.dma)
-		return C.cudaStreamWaitEvent(sp.compute, sp.dma_ev, 0)
+		rc_sync := C.cudaStreamSynchronize(sp.dma)
+		if rc_sync != 0 {
+			return rc_sync
+		}
+		return 0
 	}
 	_ = dst
 	_ = src
@@ -256,6 +262,11 @@ pub fn (sp &StreamPair) dma_h2d_sync(dst voidptr, src voidptr, bytes u64) int {
 
 pub fn (sp &StreamPair) dma_d2h_sync(dst voidptr, src voidptr, bytes u64) int {
 	$if cuda ? {
+		if bytes == 0 {
+			return 0
+		}
+		C.cudaEventRecord(sp.dma_ev, sp.compute)
+		C.cudaStreamWaitEvent(sp.dma, sp.dma_ev, 0)
 		rc := C.cudaMemcpyAsync(dst, src, bytes, cuda_memcpy_device_to_host, sp.dma)
 		if rc != 0 {
 			return rc

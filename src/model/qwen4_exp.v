@@ -224,9 +224,10 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	mut qsa_layers := []int{}
 	mut lw := []LayerRuntimeWeights{cap: n_layers}
 
+	is_dense_attn := manifest.cfg.linear_num_value_heads == 0 && manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
 	for i := 0; i < n_layers; i++ {
-		// Qwen4Exp full_attention_interval=4 (layers 3, 7, ..., 47 are full QSA attention)
-		is_full := (i + 1) % interval == 0
+		// Qwen4Exp full_attention_interval=4 (layers 3, 7, ..., 47 are full QSA attention); dense Qwen3 is all attention.
+		is_full := is_dense_attn || ((i + 1) % interval == 0)
 		kind := if is_full { LayerKind.qsa_full_attention } else { LayerKind.gated_delta_net }
 		if is_full {
 			qsa_layers << i
@@ -236,9 +237,9 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 		layers << LayerSpec{
 			idx: i
 			kind: kind
-			has_qsa: is_full
-			has_moe: true
-			has_hc_mix: true
+			has_qsa: !is_dense_attn && is_full
+			has_moe: manifest.cfg.num_experts > 0 || !is_dense_attn
+			has_hc_mix: !is_dense_attn
 			post_slot_b: (i % 2) == 1
 		}
 		lw << LayerRuntimeWeights{
@@ -342,11 +343,11 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 				break
 			}
 		}
-		k_part := (kv_sz * 38) / 100
-		ks_part := (kv_sz * 6) / 100
-		km_part := (kv_sz * 6) / 100
-		v_part := (kv_sz * 38) / 100
-		vs_part := (kv_sz * 6) / 100
+		k_part := ((kv_sz * 38) / 100) & ~u64(255)
+		ks_part := ((kv_sz * 6) / 100) & ~u64(255)
+		km_part := ((kv_sz * 6) / 100) & ~u64(255)
+		v_part := ((kv_sz * 38) / 100) & ~u64(255)
+		vs_part := ((kv_sz * 6) / 100) & ~u64(255)
 		kb := u64(kv_base)
 		m.kv_bufs.k_nvfp4 = kv_base
 		m.kv_bufs.k_scales_e4m3 = unsafe { voidptr(kb + k_part) }
@@ -357,6 +358,29 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	}
 	if sk_base := m.device_arena.region_ptr('sealkv_fp16_sink_tail') {
 		m.kv_bufs.sealkv_fp16 = sk_base
+	}
+	if !dry_run && cuda.is_cuda_enabled() {
+		if m.act.hidden != unsafe { nil } {
+			cuda.memset_async(m.act.hidden, 0, 320 * 1024 * 1024, m.streams.compute)
+		}
+		if m.kv_bufs.sealkv_fp16 != unsafe { nil } {
+			for r in m.arena.regions {
+				if r.name == 'sealkv_fp16_sink_tail' && r.size > 0 {
+					cuda.memset_async(m.kv_bufs.sealkv_fp16, 0, r.size, m.streams.compute)
+				}
+				if r.name == 'kv_pool_nvfp4' && r.size > 0 && m.kv_bufs.k_nvfp4 != unsafe { nil } {
+					cuda.memset_async(m.kv_bufs.k_nvfp4, 0, r.size, m.streams.compute)
+				}
+			}
+		}
+		if m.gdn_bufs.base_conv_state != unsafe { nil } {
+			for r in m.arena.regions {
+				if r.name == 'gdn_base_and_stage' && r.size > 0 {
+					cuda.memset_async(m.gdn_bufs.base_conv_state, 0, r.size, m.streams.compute)
+				}
+			}
+		}
+		cuda.stream_synchronize(m.streams.compute)
 	}
 }
 
@@ -401,9 +425,9 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		go_p, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.linear_attn.out_proj', '${ml}.linear_attn.out_proj'])
 		mr, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.gate', '${ml}.mlp.gate'])
 		me, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.experts.0.gate_proj', '${lm}.mlp.experts', '${ml}.mlp.experts'])
-		sg, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.gate_proj', '${ml}.mlp.shared_expert.gate_proj'])
-		su, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.up_proj', '${ml}.mlp.shared_expert.up_proj'])
-		sd, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.down_proj', '${ml}.mlp.shared_expert.down_proj'])
+		sg, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.gate_proj', '${lm}.mlp.gate_proj', '${ml}.mlp.shared_expert.gate_proj', '${ml}.mlp.gate_proj'])
+		su, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.up_proj', '${lm}.mlp.up_proj', '${ml}.mlp.shared_expert.up_proj', '${ml}.mlp.up_proj'])
+		sd, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.down_proj', '${lm}.mlp.down_proj', '${ml}.mlp.shared_expert.down_proj', '${ml}.mlp.down_proj'])
 		hp, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.attn_hyper_connection.block_inject_weight', '${lm}.hc.proj_h', '${ml}.hc.proj_h'])
 		hu, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.attn_hyper_connection.input_mix_weight_up', '${lm}.hc.upx_h', '${ml}.hc.upx_h'])
 		hw, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.attn_hyper_connection.input_mix_weight_down', '${lm}.hc.w_h', '${ml}.hc.w_h'])
@@ -490,7 +514,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 
 		if batch.dry_run {
 			trace << 'L${l.idx}:es_rmsnorm_f16(rows=${rows},dim=${hidden_dim},unit_offset=${unit_bias})'
-		} else if m.act.hidden != unsafe { nil } && m.act.normed != unsafe { nil } {
+		} else if m.act.hidden != unsafe { nil } && m.act.normed != unsafe { nil } && lw.in_norm_w != unsafe { nil } {
 			rc := cuda.rmsnorm_f16(m.act.hidden, lw.in_norm_w, m.act.residual, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, unit_bias, m.streams.compute)
 			if rc != 0 {
 				return error('layer ${l.idx} rmsnorm failed: rc=${rc}')
@@ -502,7 +526,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			staged_mode := if batch.staged_gdn && m.cfg.gdn_staged { i32(1) } else { i32(0) }
 			if batch.dry_run {
 				trace << 'L${l.idx}:es_gdn_step_staged(bsz=${bsz},staged=${staged_mode})'
-			} else if lw.gdn_qkvz != unsafe { nil } && m.act.attn_out != unsafe { nil } {
+			} else if lw.gdn_qkvz != unsafe { nil } && lw.gdn_conv_w != unsafe { nil } && m.act.attn_out != unsafe { nil } {
 				m.run_linear(m.act.normed, lw.gdn_qkvz, lw.gdn_scales, m.act.q_buf, rows, hidden_dim, 4 * num_q_heads * head_dim, lw)
 				rc := cuda.gdn_step_staged(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(num_q_heads), i32(head_dim), staged_mode, m.streams.compute)
 				if rc != 0 {
@@ -513,16 +537,18 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			qsa_n++
 			if batch.dry_run {
 				trace << 'L${l.idx}:es_rope_yarn_f16(rotary=${rotary_dim},yarn=${m.yarn_fac})+es_qsa_stage_and_pool+es_qsa_topk+es_nvfp4_paged_attn'
-			} else if m.act.q_buf != unsafe { nil } && m.act.attn_out != unsafe { nil } {
+			} else if m.act.q_buf != unsafe { nil } && m.act.attn_out != unsafe { nil } && lw.q_proj != unsafe { nil } && lw.k_proj != unsafe { nil } && lw.v_proj != unsafe { nil } {
 				m.run_linear(m.act.normed, lw.q_proj, lw.q_scales, m.act.q_buf, rows, hidden_dim, num_q_heads * head_dim, lw)
 				m.run_linear(m.act.normed, lw.k_proj, lw.k_scales, m.act.k_buf, rows, hidden_dim, num_kv_heads * head_dim, lw)
 				m.run_linear(m.act.normed, lw.v_proj, lw.v_scales, m.act.v_buf, rows, hidden_dim, num_kv_heads * head_dim, lw)
 				cuda.rope_yarn_f16(m.act.q_buf, m.act.k_buf, m.kv_bufs.d_positions, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(rotary_dim), theta, m.yarn_fac, 1.0, 32.0, 1.0, i32(orig_max), m.streams.compute)
-				cuda.qsa_stage_and_pool(m.act.k_buf, m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.d_block_table, i32(bsz), i32(batch.extra_tokens), i32(m.graph_runner.max_seq_pages), i32(m.kv_bufs.max_blocks), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), i32(m.kv_bufs.qsa_cr), m.streams.compute)
-				cuda.qsa_topk(m.act.q_buf, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.qsa_topk_indices, i32(bsz), i32(m.kv_bufs.qsa_topk), i32(m.cfg.page_size), m.streams.compute)
+				if l.has_qsa && m.kv_bufs.qsa_k_pooled != unsafe { nil } {
+					cuda.qsa_stage_and_pool(m.act.k_buf, m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.d_block_table, i32(bsz), i32(batch.extra_tokens), i32(m.graph_runner.max_seq_pages), i32(m.kv_bufs.max_blocks), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), i32(m.kv_bufs.qsa_cr), m.streams.compute)
+					cuda.qsa_topk(m.act.q_buf, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.qsa_topk_indices, i32(bsz), i32(m.kv_bufs.qsa_topk), i32(m.cfg.page_size), m.streams.compute)
+				}
 				if m.cfg.sealkv_enabled && m.kv_bufs.sealkv_fp16 != unsafe { nil } {
 					cuda.kv_append_fp16(m.act.k_buf, m.act.v_buf, m.kv_bufs.sealkv_fp16, m.kv_bufs.page_fp16_slot, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
-				} else {
+				} else if m.kv_bufs.k_nvfp4 != unsafe { nil } {
 					cuda.kv_append_nvfp4(m.act.k_buf, m.act.v_buf, m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3, m.kv_bufs.k_mean_fp16, m.kv_bufs.v_nvfp4, m.kv_bufs.v_scales_e4m3, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
 				}
 				if batch.is_prefill {
@@ -543,7 +569,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			if batch.dry_run {
 				slot_tag := if l.post_slot_b { 'A->B' } else { 'B->A' }
 				trace << 'L${l.idx}:es_gr_mix(pingpong=${slot_tag})'
-			} else if m.act.attn_out != unsafe { nil } {
+			} else if m.act.attn_out != unsafe { nil } && lw.hc_proj_h != unsafe { nil } && lw.hc_upx_h != unsafe { nil } && lw.hc_w_h != unsafe { nil } {
 				cuda.gr_mix(m.act.attn_out, lw.hc_proj_h, lw.hc_upx_h, lw.hc_w_h, eps, m.hc_slots.dots, post_out, m.act.hidden, m.act.residual, post_prev, i32(rows), i32(hidden_dim), i32(m.hc_slots.proj_m), m.streams.compute)
 			}
 		}
@@ -554,8 +580,12 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			if batch.dry_run {
 				trace << 'L${l.idx}:es_moe_route_and_gemv(experts=${num_experts},topk=${top_k},prune=${prune})+es_swiglu_f16'
 			} else if m.act.normed != unsafe { nil } && m.act.moe_out != unsafe { nil } {
-				cuda.rmsnorm_f16(m.act.hidden, lw.post_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, 0, m.streams.compute)
-				cuda.moe_route_and_gemv(m.act.normed, m.act.router_logits, lw.moe_experts, m.act.moe_out, i32(rows), i32(hidden_dim), i32(num_experts), i32(top_k), prune, m.streams.compute)
+				if lw.post_norm_w != unsafe { nil } {
+					cuda.rmsnorm_f16(m.act.hidden, lw.post_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, 0, m.streams.compute)
+				}
+				if lw.moe_experts != unsafe { nil } {
+					cuda.moe_route_and_gemv(m.act.normed, m.act.router_logits, lw.moe_experts, m.act.moe_out, i32(rows), i32(hidden_dim), i32(num_experts), i32(top_k), prune, m.streams.compute)
+				}
 				if lw.shared_gate != unsafe { nil } && lw.shared_up != unsafe { nil } {
 					cuda.swiglu_f16(m.act.gate_buf, m.act.up_buf, m.act.moe_out, i32(rows), i32(hidden_dim), m.streams.compute)
 				}
@@ -600,6 +630,35 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		max_seq_pages: m.graph_runner.max_seq_pages
 	}
 	mut entry := m.graph_runner.get_or_alloc(gkey)!
+	if !batch.dry_run && cuda.is_cuda_enabled() {
+		mut pos_host := if batch.positions.len > 0 { batch.positions.clone() } else { []i32{len: rows, init: i32(index)} }
+		mut seq_host := if batch.seq_lens.len > 0 { batch.seq_lens.clone() } else { []i32{len: bsz, init: i32(rows)} }
+		mut bt_host := if batch.block_table.len > 0 { batch.block_table.clone() } else { []i32{len: bsz, init: i32(index)} }
+		mut slot_host := if batch.slot_ids.len > 0 { batch.slot_ids.clone() } else { []i32{len: bsz, init: i32(0)} }
+		entry.desc.active_rows = i32(bsz)
+		entry.desc.extra_tokens = i32(batch.extra_tokens)
+		if entry.desc.d_cache_seqlens != unsafe { nil } && seq_host.len > 0 {
+			cuda.memcpy_async(voidptr(entry.desc.d_cache_seqlens), seq_host.data, u64(seq_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		}
+		if entry.desc.d_block_table != unsafe { nil } && bt_host.len > 0 {
+			cuda.memcpy_async(voidptr(entry.desc.d_block_table), bt_host.data, u64(bt_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		}
+		if entry.desc.d_row_ids != unsafe { nil } && slot_host.len > 0 {
+			cuda.memcpy_async(voidptr(entry.desc.d_row_ids), slot_host.data, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		}
+		if m.kv_bufs.d_positions != unsafe { nil } && pos_host.len > 0 {
+			cuda.memcpy_async(voidptr(m.kv_bufs.d_positions), pos_host.data, u64(pos_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		}
+		if m.kv_bufs.d_seqlens != unsafe { nil } && seq_host.len > 0 {
+			cuda.memcpy_async(voidptr(m.kv_bufs.d_seqlens), seq_host.data, u64(seq_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		}
+		if m.kv_bufs.d_block_table != unsafe { nil } && bt_host.len > 0 {
+			cuda.memcpy_async(voidptr(m.kv_bufs.d_block_table), bt_host.data, u64(bt_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		}
+		if m.kv_bufs.d_slots != unsafe { nil } && slot_host.len > 0 {
+			cuda.memcpy_async(voidptr(m.kv_bufs.d_slots), slot_host.data, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		}
+	}
 
 	mut total_gdn := 0
 	mut total_qsa := 0
@@ -615,7 +674,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		}
 		if !batch.dry_run && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 {
 			if entry.captured {
-				replayed = m.graph_runner.update_and_launch(gkey, rows, batch.extra_tokens, batch.seq_lens, batch.block_table, batch.slot_ids, &m.streams)!
+				replayed = m.graph_runner.update_and_launch(gkey, bsz, batch.extra_tokens, batch.seq_lens, batch.block_table, batch.slot_ids, &m.streams)!
 				if replayed {
 					total_gdn += m.gdn_layers.len
 					total_qsa += m.qsa_layers.len
@@ -627,6 +686,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				m.graph_runner.begin_capture(gkey, m.streams.compute)!
 				g, q, mo, gr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, num_experts, top_k, &entry.desc, mut trace)!
 				m.graph_runner.end_capture_and_instantiate(gkey, m.streams.compute)!
+				replayed = m.graph_runner.update_and_launch(gkey, bsz, batch.extra_tokens, batch.seq_lens, batch.block_table, batch.slot_ids, &m.streams)!
 				total_gdn += g
 				total_qsa += q
 				total_moe += mo
@@ -646,7 +706,10 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	if batch.dry_run {
 		trace << 'final:es_rmsnorm_f16+es_sample_top_k_p(vocab=${vocab_size},top_k=${batch.top_k},top_p=${batch.top_p})'
 	} else if m.act.logits != unsafe { nil } && m.act.d_out_tokens != unsafe { nil } {
-		cuda.rmsnorm_f16(m.act.hidden, m.act.final_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), m.manifest.cfg.rms_norm_eps, 0, 0, m.streams.compute)
+		final_eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
+		if m.act.final_norm_w != unsafe { nil } {
+			cuda.rmsnorm_f16(m.act.hidden, m.act.final_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), final_eps, 0, 0, m.streams.compute)
+		}
 		cuda.sample_top_k_p(m.act.logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, i32(bsz), i32(vocab_size), 0, batch.temperature, i32(batch.top_k), batch.top_p, batch.rep_penalty, batch.freq_penalty, batch.pres_penalty, batch.rng_seed, m.streams.compute)
 		m.streams.dma_d2h_sync(out_toks.data, m.act.d_out_tokens, u64(bsz) * 4)
 		if m.act.d_out_logprob != unsafe { nil } {

@@ -63,7 +63,10 @@ pub fn plan_model_arenas(manifest ModelManifest, max_batch int, max_seq int, kv_
 	a.reserve('weights', gpu_weights)!
 	a.reserve('kv_pool_nvfp4', u64(max_batch) * u64(max_seq) * kv_bytes_per_tok)!
 	a.reserve('sealkv_fp16_sink_tail', u64(max_batch) * 2 * 256 * u64(manifest.cfg.num_key_value_heads) * u64(manifest.cfg.head_dim) * 4)!
-	a.reserve('gdn_base_and_stage', u64(max_batch) * 6 * 108 * 1024 * 1024)!
+	has_gdn := manifest.cfg.linear_num_value_heads > 0 || manifest.cfg.model_type !in ['qwen3', 'qwen2', 'llama']
+	if has_gdn {
+		a.reserve('gdn_base_and_stage', u64(max_batch) * 6 * 108 * 1024 * 1024)!
+	}
 	a.reserve('act_scratch_and_graph_desc', 320 * 1024 * 1024)!
 	return a
 }

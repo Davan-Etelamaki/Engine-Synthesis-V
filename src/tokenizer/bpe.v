@@ -143,48 +143,346 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 	}
 }
 
+struct TokJsonScanner {
+	s string
+mut:
+	p int
+}
+
+@[inline]
+fn (mut j TokJsonScanner) skip_ws() {
+	for j.p < j.s.len {
+		c := j.s[j.p]
+		if c == ` ` || c == `\n` || c == `\r` || c == `\t` {
+			j.p++
+		} else {
+			break
+		}
+	}
+}
+
+fn (mut j TokJsonScanner) read_hex4() !u32 {
+	if j.p + 4 > j.s.len {
+		return error('truncated \\u escape')
+	}
+	mut v := u32(0)
+	for k := 0; k < 4; k++ {
+		c := j.s[j.p + k]
+		v <<= 4
+		if c >= `0` && c <= `9` {
+			v |= u32(c - `0`)
+		} else if c >= `a` && c <= `f` {
+			v |= u32(c - `a` + 10)
+		} else if c >= `A` && c <= `F` {
+			v |= u32(c - `A` + 10)
+		} else {
+			return error('invalid hex in \\u escape')
+		}
+	}
+	j.p += 4
+	return v
+}
+
+fn (mut j TokJsonScanner) read_str() !string {
+	j.skip_ws()
+	if j.p >= j.s.len || j.s[j.p] != `"` {
+		return error('expected string at offset ${j.p}')
+	}
+	j.p++
+	start := j.p
+	// Fast path: scan unescaped slice first
+	mut has_esc := false
+	for j.p < j.s.len {
+		c := j.s[j.p]
+		if c == `"` {
+			res := j.s[start..j.p]
+			j.p++
+			return res
+		}
+		if c == `\\` {
+			has_esc = true
+			break
+		}
+		j.p++
+	}
+	if !has_esc {
+		return error('unterminated string')
+	}
+	mut sb := strings.new_builder(64)
+	sb.write_string(j.s[start..j.p])
+	for j.p < j.s.len {
+		c := j.s[j.p]
+		j.p++
+		if c == `"` {
+			return sb.str()
+		}
+		if c != `\\` {
+			sb.write_u8(c)
+			continue
+		}
+		if j.p >= j.s.len {
+			return error('unterminated escape')
+		}
+		esc := j.s[j.p]
+		j.p++
+		match esc {
+			`"`, `\\`, `/` { sb.write_u8(esc) }
+			`b` { sb.write_u8(0x08) }
+			`f` { sb.write_u8(0x0c) }
+			`n` { sb.write_u8(`\n`) }
+			`r` { sb.write_u8(`\r`) }
+			`t` { sb.write_u8(`\t`) }
+			`u` {
+				cp := j.read_hex4()!
+				if cp >= 0xD800 && cp <= 0xDBFF && j.p + 2 <= j.s.len && j.s[j.p] == `\\` && j.s[j.p + 1] == `u` {
+					j.p += 2
+					low := j.read_hex4()!
+					full := 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00))
+					sb.write_rune(rune(full))
+				} else {
+					sb.write_rune(rune(cp))
+				}
+			}
+			else { sb.write_u8(esc) }
+		}
+	}
+	return error('unterminated string')
+}
+
+fn (mut j TokJsonScanner) read_int() !int {
+	j.skip_ws()
+	mut neg := false
+	if j.p < j.s.len && j.s[j.p] == `-` {
+		neg = true
+		j.p++
+	}
+	mut v := 0
+	mut digits := 0
+	for j.p < j.s.len && j.s[j.p] >= `0` && j.s[j.p] <= `9` {
+		v = v * 10 + int(j.s[j.p] - `0`)
+		j.p++
+		digits++
+	}
+	if digits == 0 {
+		return error('expected integer at offset ${j.p}')
+	}
+	return if neg { -v } else { v }
+}
+
+fn (mut j TokJsonScanner) skip_val() ! {
+	j.skip_ws()
+	if j.p >= j.s.len {
+		return error('unexpected EOF')
+	}
+	c := j.s[j.p]
+	if c == `"` {
+		_ = j.read_str()!
+		return
+	}
+	if c == `{` || c == `[` {
+		open_c := c
+		close_c := if c == `{` { u8(`}`) } else { u8(`]`) }
+		mut depth := 1
+		j.p++
+		for j.p < j.s.len && depth > 0 {
+			ch := j.s[j.p]
+			if ch == `"` {
+				_ = j.read_str()!
+				continue
+			}
+			if ch == open_c {
+				depth++
+			} else if ch == close_c {
+				depth--
+			}
+			j.p++
+		}
+		return
+	}
+	for j.p < j.s.len {
+		ch := j.s[j.p]
+		if ch == `,` || ch == `}` || ch == `]` || ch == ` ` || ch == `\n` || ch == `\r` || ch == `\t` {
+			break
+		}
+		j.p++
+	}
+}
+
 pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	txt := os.read_file(path)!
-	root := json2.decode[json2.Any](txt)!.as_map()
-	model_map := (root['model'] or { return error('tokenizer.json missing model object') }).as_map()
-	vocab_any := (model_map['vocab'] or { return error('tokenizer.json missing model.vocab') }).as_map()
+	mut j := TokJsonScanner{ s: txt }
+	j.skip_ws()
+	if j.p >= j.s.len || j.s[j.p] != `{` {
+		return error('tokenizer.json root is not an object')
+	}
+	j.p++
 
 	mut vocab := map[string]u32{}
-	for tok, id_any in vocab_any {
-		vocab[tok] = u32(id_any.int())
-	}
-
 	mut merge_list := []string{}
-	if merges_any := model_map['merges'] {
-		for item in merges_any.as_array() {
-			match item {
-				string {
-					merge_list << item
-				}
-				[]json2.Any {
-					if item.len >= 2 {
-						merge_list << '${item[0].str()} ${item[1].str()}'
+	mut added := map[string]u32{}
+	mut saw_vocab := false
+
+	for {
+		j.skip_ws()
+		if j.p >= j.s.len {
+			break
+		}
+		if j.s[j.p] == `}` {
+			j.p++
+			break
+		}
+		if j.s[j.p] == `,` {
+			j.p++
+			continue
+		}
+		key := j.read_str()!
+		j.skip_ws()
+		if j.p >= j.s.len || j.s[j.p] != `:` {
+			return error('expected : after key ${key}')
+		}
+		j.p++
+		if key == 'added_tokens' {
+			j.skip_ws()
+			if j.s[j.p] == `[` {
+				j.p++
+				for {
+					j.skip_ws()
+					if j.p >= j.s.len || j.s[j.p] == `]` {
+						if j.p < j.s.len { j.p++ }
+						break
+					}
+					if j.s[j.p] == `,` {
+						j.p++
+						continue
+					}
+					if j.s[j.p] == `{` {
+						j.p++
+						mut tok_str := ''
+						mut tok_id := -1
+						for {
+							j.skip_ws()
+							if j.p >= j.s.len || j.s[j.p] == `}` {
+								if j.p < j.s.len { j.p++ }
+								break
+							}
+							if j.s[j.p] == `,` {
+								j.p++
+								continue
+							}
+							ak := j.read_str()!
+							j.skip_ws()
+							if j.p < j.s.len && j.s[j.p] == `:` { j.p++ }
+							if ak == 'content' {
+								tok_str = j.read_str()!
+							} else if ak == 'id' {
+								tok_id = j.read_int()!
+							} else {
+								j.skip_val()!
+							}
+						}
+						if tok_str.len > 0 && tok_id >= 0 {
+							added[tok_str] = u32(tok_id)
+						}
+					} else {
+						j.skip_val()!
 					}
 				}
-				else {
-					s := item.str()
-					if s.len > 0 {
-						merge_list << s
+			} else {
+				j.skip_val()!
+			}
+		} else if key == 'model' {
+			j.skip_ws()
+			if j.s[j.p] != `{` {
+				return error('tokenizer.json model is not an object')
+			}
+			j.p++
+			for {
+				j.skip_ws()
+				if j.p >= j.s.len || j.s[j.p] == `}` {
+					if j.p < j.s.len { j.p++ }
+					break
+				}
+				if j.s[j.p] == `,` {
+					j.p++
+					continue
+				}
+				mk := j.read_str()!
+				j.skip_ws()
+				if j.p < j.s.len && j.s[j.p] == `:` { j.p++ }
+				if mk == 'vocab' {
+					j.skip_ws()
+					if j.s[j.p] != `{` {
+						return error('tokenizer.json model.vocab is not an object')
 					}
+					j.p++
+					saw_vocab = true
+					for {
+						j.skip_ws()
+						if j.p >= j.s.len || j.s[j.p] == `}` {
+							if j.p < j.s.len { j.p++ }
+							break
+						}
+						if j.s[j.p] == `,` {
+							j.p++
+							continue
+						}
+						vk := j.read_str()!
+						j.skip_ws()
+						if j.p < j.s.len && j.s[j.p] == `:` { j.p++ }
+						vid := j.read_int()!
+						vocab[vk] = u32(vid)
+					}
+				} else if mk == 'merges' {
+					j.skip_ws()
+					if j.s[j.p] == `[` {
+						j.p++
+						for {
+							j.skip_ws()
+							if j.p >= j.s.len || j.s[j.p] == `]` {
+								if j.p < j.s.len { j.p++ }
+								break
+							}
+							if j.s[j.p] == `,` {
+								j.p++
+								continue
+							}
+							if j.s[j.p] == `"` {
+								merge_list << j.read_str()!
+							} else if j.s[j.p] == `[` {
+								j.p++
+								mut pair := []string{cap: 2}
+								for {
+									j.skip_ws()
+									if j.p >= j.s.len || j.s[j.p] == `]` {
+										if j.p < j.s.len { j.p++ }
+										break
+									}
+									if j.s[j.p] == `,` {
+										j.p++
+										continue
+									}
+									pair << j.read_str()!
+								}
+								if pair.len >= 2 {
+									merge_list << '${pair[0]} ${pair[1]}'
+								}
+							} else {
+								j.skip_val()!
+							}
+						}
+					} else {
+						j.skip_val()!
+					}
+				} else {
+					j.skip_val()!
 				}
 			}
+		} else {
+			j.skip_val()!
 		}
 	}
-
-	mut added := map[string]u32{}
-	if added_any := root['added_tokens'] {
-		for item in added_any.as_array() {
-			am := item.as_map()
-			content := (am['content'] or { json2.Any('') }).str()
-			if content.len > 0 {
-				added[content] = u32((am['id'] or { json2.Any(0) }).int())
-			}
-		}
+	if !saw_vocab {
+		return error('tokenizer.json missing model.vocab')
 	}
 	return new_bpe_tokenizer(vocab, merge_list, added)
 }
