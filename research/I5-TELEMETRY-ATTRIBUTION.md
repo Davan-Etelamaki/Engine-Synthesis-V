@@ -123,9 +123,14 @@ Scope (ratified): round-policy only — expected-t/s selection, loser-skip, rewi
 single-source regime (replay owns 100% accepted mass, §7). Governs the go/no-go for designing
 and shipping a round-policy change; applies to boot #2 legs (b)/(d) and any successor legs.
 
-- **T0 — Contrast existence (G7 mirror).** A pair scores only if its engagement assertion passes
-  AND the harness replica screen shows counter-distinct arms. Identical counters ⇒ UNTESTED,
-  never GO/NO-GO. (This incident's own lesson; mechanically enforced in `score_arm_set.py`.)
+- **T0 — Contrast existence (G7 mirror; engagement indicator is LEVER-SPECIFIC — clarification
+  2026-12-08 21:40Z, thresholds unchanged, no exploratory demotion):** a pair scores only if its
+  treatment shows nonzero engagement in the knob's own telemetry — graphs pair:
+  `es_last_graph_bucket` activation in ON-arm rows (a pure-timing lever legitimately matches
+  draft counters/output text; applying the counters screen there would void a real win);
+  gate/round-policy and draft-spec pairs: row-wise draft-counter contrast (compensating-sums
+  evasion closed — row-wise per harness `e06bb70`/`3d8261d`). Dead engagement ⇒ UNTESTED,
+  never pass/fail.
 - **T1 — Primary endpoint.** Paired median tok/s ratio, leg-ON vs its true-off baseline,
   **within the fib family (replay-active variants) only**. GO requires ratio ≥ UB = **1.15 on
   BOTH fib families with 95 % CI excluding 1.0**, per the Architect's fixed bar (ceiling doc §6,
