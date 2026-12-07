@@ -1,6 +1,8 @@
 module main
 
 import config
+import draft
+import loader
 import planner
 import server
 import truth
@@ -15,6 +17,9 @@ fn main() {
 		match args[i] {
 			'--plan' {
 				mode = 'plan'
+			}
+			'--inspect' {
+				mode = 'inspect'
 			}
 			'--conformance' {
 				mode = 'conformance'
@@ -43,6 +48,46 @@ fn main() {
 		'plan' {
 			rep := planner.compute_plan(store.snapshot(), 95.6, 1792.0)
 			planner.print_plan(rep, store.snapshot())
+		}
+		'inspect' {
+			if cfg.model_dir.len == 0 {
+				eprintln('[engine-synthesis] --inspect requires --model-dir <path>')
+				exit(2)
+			}
+			m := loader.load_model_manifest(cfg.model_dir) or {
+				eprintln('[engine-synthesis] inspect error: ${err}')
+				exit(1)
+			}
+			mut total_tensors := 0
+			mut ple_off := u64(0)
+			for s in m.shards {
+				total_tensors += s.tensors.len
+				if s.path == m.ple_path {
+					ple_off = s.data_offset
+				}
+			}
+			total_gib := f64(m.total_bytes) / f64(u64(1) << 30)
+			println('[inspect] arch=${m.cfg.arch} type=${m.cfg.model_type} layers=${m.cfg.num_hidden_layers} kv_heads=${m.cfg.num_key_value_heads} head_dim=${m.cfg.head_dim} max_pos=${m.cfg.max_position_embeddings}')
+			println('[inspect] shards=${m.shards.len} tensors=${total_tensors} total=${total_gib:.2f} GiB')
+			if m.ple_path.len > 0 {
+				mut ple := loader.new_ple_table(m.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
+				row := ple.read_row_bytes(0, 64) or {
+					eprintln('[engine-synthesis] ple pread error: ${err}')
+					exit(1)
+				}
+				println('[inspect] ple=${os.file_name(m.ple_path)} data_offset=${ple_off} pread_64B_ok=${row.len == 64} reads=${ple.disk_reads}')
+			}
+			// Exercise real POSIX mmap store persistence on /tmp
+			mmap_tmp := '/tmp/es_inspect_store.mmap'
+			mut ms := draft.open_mmap_file(mmap_tmp, 1024) or {
+				eprintln('[engine-synthesis] mmap error: ${err}')
+				exit(1)
+			}
+			ms.insert(0xdeadbeef, 4242)
+			got := ms.lookup(0xdeadbeef) or { u32(0) }
+			ms.close()
+			os.rm(mmap_tmp) or {}
+			println('[inspect] posix_mmap_roundtrip=${got == 4242}')
 		}
 		'conformance' {
 			vec_dir := os.join_path(os.dir(os.executable()), '..', 'tests', 'conformance')
