@@ -125,6 +125,17 @@ pub fn (r &LoopRouter) resolve(enable_thinking bool, req_loop_passes int, req_us
 			enable_thinking: enable_thinking
 		}
 	}
+	if !r.looped_enabled {
+		// Non-looped checkpoints have no recurrent seam: a default enable_thinking
+		// must never bump passes to 2 (tabby-style thinking-control only toggles
+		// reasoning parsing, not loop iterations). Clamp to a single pass here;
+		// explicit req_loop_passes>0 already returned above and stays honored.
+		return LoopDecision{
+			passes:          1
+			use_loop_cd:     false
+			enable_thinking: enable_thinking
+		}
+	}
 	base_passes := if r.looped_enabled && r.global_passes < 2 { 2 } else { r.global_passes }
 	mut dec := route_loop_passes(enable_thinking, base_passes)
 	if override_cd := req_use_loop_cd {

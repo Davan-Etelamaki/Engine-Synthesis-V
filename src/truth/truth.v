@@ -338,11 +338,16 @@ pub fn verify_bpe_and_template_conformance() ConformanceResult {
 }
 
 pub fn verify_loop_router_conformance() ConformanceResult {
-	r := cognition.new_loop_router(1, false)
+	r := cognition.new_loop_router(1, true)
 	d_nothink := r.resolve(false, 0, none)
 	d_think := r.resolve(true, 0, none)
 	d_ovr2 := r.resolve(false, 2, none)
 	d_ovr1 := r.resolve(true, 1, none)
+	// Non-looped clamp: default thinking must not bump passes on a model with no
+	// recurrent seam; explicit request overrides stay honored.
+	nr := cognition.new_loop_router(1, false)
+	n_nothink := nr.resolve(true, 0, none)
+	n_ovr2 := nr.resolve(false, 2, none)
 
 	mut cd := r.new_cd_state(d_think)
 	cont_high_delta := cd.should_continue(0, 0.25, 0.70)
@@ -361,6 +366,8 @@ pub fn verify_loop_router_conformance() ConformanceResult {
 	ok := d_nothink.passes == 1 && !d_nothink.use_loop_cd
 		&& d_think.passes == 2 && d_think.use_loop_cd
 		&& d_ovr2.passes == 2 && d_ovr1.passes == 1
+		&& n_nothink.passes == 1 && !n_nothink.use_loop_cd
+		&& n_ovr2.passes == 2
 		&& cont_high_delta && !stop_converged && cd.early_exited && sp_ok
 	return ConformanceResult{
 		vector_name: 'loop_router_cd_sampler'

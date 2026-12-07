@@ -560,7 +560,9 @@ pub fn (mut s Scheduler) step_batch() ![]StepOutput {
 			j.gdn_state.advance_tokens(chunk_toks)
 			j.sam.ingest(j.tokens[..end_pos])
 			j.suffix_idx.update(j.tokens[..end_pos])
-			if cfg.gs_mmap_enabled {
+			// Greedy freeze: temperature==0 requests must not mutate the shared
+			// n-gram store, so greedy text stays independent of store history.
+			if cfg.gs_mmap_enabled && j.temperature != 0 {
 				s.store.ingest_sequence(chunk_toks)
 			}
 			j.prefill_ingested = end_pos
@@ -764,7 +766,9 @@ pub fn (mut s Scheduler) step_batch() ![]StepOutput {
 		j.last_mtp_tokens = vout.mtp_tokens.clone()
 		j.sam.ingest(j.tokens)
 		j.suffix_idx.update(j.tokens)
-		if cfg.gs_mmap_enabled {
+		// Greedy freeze (decode side): same rule as the prefill site — a
+		// temperature==0 request must not mutate the shared n-gram store.
+		if cfg.gs_mmap_enabled && j.temperature != 0 {
 			s.store.ingest_ladder(j.tokens)
 		}
 		if proposed > 0 {
