@@ -914,9 +914,11 @@ pub fn (s &Scheduler) export_prometheus() string {
 	out += 'es_gs_lookup_hits_total ${m.gs_hits}\n' +
 		'es_gs_misses_total ${m.gs_misses}\n' +
 		'es_gs_chain_tokens_total ${m.gs_chain_tokens}\n' +
-		'# es_gs_hit_rate post-rider = per-lookup probability [0,1] (pre-rider wire mixed\n' +
-		'# chain-TOKENS over LOOKUP-COUNT — QA-GATES §6 erratum).\n' +
-		'es_gs_hit_rate ${gs_rate:.4f}\n' +
+		'# es_gs_lookup_hit_rate = per-lookup probability [0,1] (rider truth set). The\n' +
+		'# legacy es_gs_hit_rate gauge below stays the DEPRECATED pre-rider aggregate\n' +
+		'# (chain-TOKENS over LOOKUP-COUNT, can exceed 1) — never for new claims;\n' +
+		'# recomputable from *_total series. QA-GATES §6 erratum.\n' +
+		'es_gs_lookup_hit_rate ${gs_rate:.4f}\n' +
 		'es_replay_hits_total ${m.replay_hits}\n' +
 		'es_rewinds_total ${m.rewinds}\n' +
 		'es_xpool_evictions_total ${m.xpool_evictions}\n' +

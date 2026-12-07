@@ -1040,7 +1040,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sb.write_string('# HELP es_draft_acc_rate Speculative draft acceptance rate\n')
 	sb.write_string('# TYPE es_draft_acc_rate gauge\n')
 	sb.write_string('es_draft_acc_rate ${acc_rate:.4f}\n')
-	sb.write_string('# HELP es_gs_hit_rate Global n-gram store hit rate\n')
+	sb.write_string('# HELP es_gs_hit_rate DEPRECATED legacy n-gram aggregate — superseded by es_gs_lookup_hit_rate / es_gs_lookup_hits_total / es_gs_chain_tokens_total (rider truth set); never for new claims.\n')
 	sb.write_string('# TYPE es_gs_hit_rate gauge\n')
 	sb.write_string('es_gs_hit_rate ${gs_rate:.4f}\n')
 	sb.write_string('# HELP es_active_jobs Currently active scheduler jobs\n')
