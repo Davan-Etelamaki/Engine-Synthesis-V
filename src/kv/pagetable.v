@@ -96,6 +96,44 @@ pub fn (mut pt PageTable) attach_snapshot(snap_id int) ![]int {
 	return snap.page_ids.clone()
 }
 
+pub fn (mut pt PageTable) mark_disk_synced(pid int) {
+	if pid >= 0 && pid < pt.pages.len {
+		pt.pages[pid].disk_synced = true
+	}
+}
+
+pub fn (mut pt PageTable) reclaim_disk_synced() ?int {
+	if !pt.xpool_reclaim {
+		return none
+	}
+	for mut p in pt.pages {
+		if p.disk_synced && p.ref_count == 1 && p.state != .free_page {
+			p.ref_count = 0
+			p.disk_synced = false
+			p.state = .free_page
+			pt.free_list << p.page_id
+			return p.page_id
+		}
+	}
+	return none
+}
+
+pub fn (mut pt PageTable) extend_cow_tail(seq_pages []int, is_sink bool) ![]int {
+	mut out := seq_pages.clone()
+	if out.len > 0 {
+		last := out[out.len - 1]
+		if pt.pages[last].ref_count > 1 {
+			// Copy-on-write split for shared partial tail page
+			pt.pages[last].ref_count--
+			new_pid := pt.alloc_page(is_sink)!
+			out[out.len - 1] = new_pid
+			return out
+		}
+	}
+	out << pt.alloc_page(is_sink)!
+	return out
+}
+
 pub fn (mut pt PageTable) release_snapshot(snap_id int) {
 	snap := pt.snapshots[snap_id] or { return }
 	for pid in snap.page_ids {

@@ -1,9 +1,11 @@
 module truth
 
+import cognition
 import encoding.binary
 import math
 import os
 import draft
+import kv
 
 pub struct BuildIdentity {
 pub:
@@ -160,11 +162,72 @@ pub fn verify_store_mmap_vector(path string) !ConformanceResult {
 	}
 }
 
+pub fn verify_tool_parser_conformance() ConformanceResult {
+	mut p := cognition.StreamParser{}
+	payload := '<think>plan</think><tool_call><function=edit_file><parameter=content>hello </parameter> inside value</parameter><parameter=path>/tmp/a.txt</parameter></function></tool_call>'
+	deltas := p.feed(payload)
+	mut got_reason := ''
+	mut got_name := ''
+	mut got_content := ''
+	mut got_path := ''
+	for d in deltas {
+		if d.reasoning.len > 0 {
+			got_reason += d.reasoning
+		}
+		if tc := d.tool_call {
+			got_name = tc.name
+			got_content = tc.args['content'] or { '' }
+			got_path = tc.args['path'] or { '' }
+		}
+	}
+	ok := got_reason == 'plan' && got_name == 'edit_file'
+		&& got_content == 'hello </parameter> inside value' && got_path == '/tmp/a.txt'
+	return ConformanceResult{
+		vector_name: 'toolcall_boundary_scan'
+		passed: ok
+		max_abs_err: if ok { 0.0 } else { 1.0 }
+		detail: 'quoted </parameter> boundary + think split'
+	}
+}
+
+pub fn verify_replay_and_kv_conformance() ConformanceResult {
+	cfg := draft.ReplayConfig{
+		hybrid_tokens: 8
+		max_tokens: 256
+		gate_rounds: 1
+		relax_veto: true
+		batch_cap: true
+		ramp_cap: true
+	}
+	hist := [u32(10), 20, 30, 40, 50, 60, 70, 80, 90, 100, 10, 20, 30, 40, 50, 60, 70, 80]
+	sm := draft.match_suffix(hist, 8, 8)
+	mut b := draft.new_replay_bandit(8)
+	b.observe(cfg, 8, 8)
+	w := b.target_width(cfg, sm.matched, 1, 4) // scaled to 256*1/4 = 64, clamped by ramp(8*4=32)
+	agrees := b.mtp_agrees(cfg, [u32(90), 999, 999, 999], sm.draft, sm.matched)
+
+	mut pt := kv.new_page_table(4, 256, true, true)
+	p0 := pt.alloc_page(true) or { -1 }
+	snap := pt.create_snapshot([p0], 128, 0)
+	pt.mark_disk_synced(p0)
+	reclaimed := pt.reclaim_disk_synced() // ref_count==2 -> must NOT reclaim
+	pt.release_snapshot(snap)
+	ok := sm.matched == 8 && sm.draft.len == 8 && sm.draft[0] == 90 && w == 32 && agrees && reclaimed == none
+	return ConformanceResult{
+		vector_name: 'replay_sam_and_xpool'
+		passed: ok
+		max_abs_err: if ok { 0.0 } else { 1.0 }
+		detail: 'suffix=${sm.matched} ramp_w=${w} relax_veto=${agrees}'
+	}
+}
+
 pub fn run_all_conformance(dir string) ![]ConformanceResult {
 	mut results := []ConformanceResult{}
 	results << verify_nvfp4_vector(os.join_path(dir, 'nvfp4_quant_dequant.bin'))!
 	results << verify_page_hash_vector(os.join_path(dir, 'page_hash.bin'))!
 	results << verify_store_mmap_vector(os.join_path(dir, 'store_mmap.bin'))!
+	results << verify_tool_parser_conformance()
+	results << verify_replay_and_kv_conformance()
 	return results
 }
 

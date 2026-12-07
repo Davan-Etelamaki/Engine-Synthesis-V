@@ -2,9 +2,11 @@ module main
 
 import config
 import draft
+import kv
 import loader
 import planner
 import server
+import tokenizer
 import truth
 import os
 
@@ -105,12 +107,29 @@ fn main() {
 					all_ok = false
 				}
 			}
+			if cfg.model_dir.len > 0 {
+				tok_path := os.join_path(cfg.model_dir, 'tokenizer.json')
+				if os.is_file(tok_path) {
+					tok := tokenizer.load_bpe_tokenizer(tok_path) or {
+						eprintln('[engine-synthesis] tokenizer error: ${err}')
+						exit(1)
+					}
+					sample := '<|im_start|>user\nhi<|im_end|>'
+					ids := tok.encode(sample)
+					dec := tok.decode(ids)
+					println('[conformance] PASS tokenizer_bpe (vocab=${tok.vocab.len}, merges=${tok.merges.len}, roundtrip=${dec == sample})')
+					if dec != sample {
+						exit(1)
+					}
+				}
+			}
 			if !all_ok {
 				exit(1)
 			}
 		}
 		else {
-			server.start_server(mut store) or {
+			mut pt := kv.new_page_table(1024, store.snapshot().page_size, store.snapshot().sealkv_enabled, store.snapshot().xpool_reclaim)
+			server.start_server(mut store, mut pt) or {
 				eprintln('[engine-synthesis] server error: ${err}')
 				exit(1)
 			}
