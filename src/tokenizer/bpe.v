@@ -18,6 +18,7 @@ pub mut:
 	merges       map[string]int
 	byte_to_rune map[u8]rune
 	rune_to_byte map[rune]u8
+	word_cache   map[string][]u32
 }
 
 fn build_byte_unicode() (map[u8]rune, map[rune]u8) {
@@ -100,6 +101,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 		merges: merges
 		byte_to_rune: b2r
 		rune_to_byte: r2b
+		word_cache: map[string][]u32{}
 	}
 }
 
@@ -148,12 +150,12 @@ fn (t &BpeTokenizer) bpe_word(token string) []string {
 	return word
 }
 
-fn (t &BpeTokenizer) encode_plain(text string) []u32 {
-	if text.len == 0 {
-		return []u32{}
+fn (t &BpeTokenizer) encode_word(w string) []u32 {
+	if cached := t.word_cache[w] {
+		return cached
 	}
-	mut sb := strings.new_builder(text.len * 2)
-	for b in text.bytes() {
+	mut sb := strings.new_builder(w.len * 2)
+	for b in w.bytes() {
 		r := t.byte_to_rune[b] or { rune(b) }
 		sb.write_rune(r)
 	}
@@ -163,6 +165,26 @@ fn (t &BpeTokenizer) encode_plain(text string) []u32 {
 		if id := t.vocab[p] {
 			ids << id
 		}
+	}
+	return ids
+}
+
+fn (t &BpeTokenizer) encode_plain(text string) []u32 {
+	if text.len == 0 {
+		return []u32{}
+	}
+	// Pre-split on spaces/newlines (keeping leading space on word like GPT-2/Qwen BPE)
+	mut ids := []u32{}
+	mut start := 0
+	for i := 0; i < text.len; i++ {
+		ch := text[i]
+		if i > start && (ch == ` ` || ch == `\n`) {
+			ids << t.encode_word(text[start..i])
+			start = i
+		}
+	}
+	if start < text.len {
+		ids << t.encode_word(text[start..])
 	}
 	return ids
 }

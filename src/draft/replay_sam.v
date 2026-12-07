@@ -26,6 +26,80 @@ pub:
 	draft   []u32
 }
 
+pub struct SuffixIndex {
+pub:
+	ngram_len int = 8
+pub mut:
+	last_pos map[u64]int
+	indexed  int
+}
+
+pub fn new_suffix_index(ngram_len int) SuffixIndex {
+	return SuffixIndex{
+		ngram_len: ngram_len
+		last_pos: map[u64]int{}
+	}
+}
+
+@[inline]
+fn hash_slice(tokens []u32, end_idx int, k int) u64 {
+	mut h := u64(0xcbf29ce484222325)
+	for i := end_idx - k + 1; i <= end_idx; i++ {
+		h ^= u64(tokens[i])
+		h *= 0x100000001b3
+	}
+	return h
+}
+
+pub fn (mut si SuffixIndex) update(tokens []u32) {
+	k := si.ngram_len
+	if tokens.len < k {
+		return
+	}
+	mut start := if si.indexed > k - 1 { si.indexed } else { k - 1 }
+	for end_idx := start; end_idx < tokens.len - 1; end_idx++ {
+		h := hash_slice(tokens, end_idx, k)
+		si.last_pos[h] = end_idx
+	}
+	si.indexed = tokens.len - 1
+}
+
+// O(1) rolling-hash suffix lookup returning up to `want` continuation tokens.
+pub fn (mut si SuffixIndex) match_fast(tokens []u32, want int) SuffixMatch {
+	k := si.ngram_len
+	n := tokens.len
+	if n < k + 1 || want <= 0 {
+		return SuffixMatch{}
+	}
+	si.update(tokens)
+	h := hash_slice(tokens, n - 1, k)
+	prev_end := si.last_pos[h] or { return SuffixMatch{} }
+	if prev_end >= n - 1 {
+		return SuffixMatch{}
+	}
+	// Verify exact match of the k-gram + extend up to 16 tokens backward
+	mut m := 0
+	for m < 16 && prev_end - m >= 0 && tokens[prev_end - m] == tokens[n - 1 - m] {
+		m++
+	}
+	if m < k {
+		return SuffixMatch{}
+	}
+	best_start := prev_end + 1
+	avail := n - best_start
+	if avail <= 0 {
+		return SuffixMatch{}
+	}
+	mut out := []u32{cap: want}
+	for i := 0; i < want; i++ {
+		out << tokens[best_start + (i % avail)]
+	}
+	return SuffixMatch{
+		matched: m
+		draft: out
+	}
+}
+
 pub fn new_replay_bandit(hybrid_tokens int) ReplayBandit {
 	return ReplayBandit{
 		width: hybrid_tokens

@@ -32,6 +32,7 @@ pub mut:
 	last_matched int
 }
 
+@[heap]
 pub struct MmapStore {
 pub:
 	path       string

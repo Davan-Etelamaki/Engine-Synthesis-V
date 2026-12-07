@@ -37,6 +37,7 @@ pub mut:
 	gs_mmap_path       string
 }
 
+@[heap]
 pub struct ConfigStore {
 mut:
 	mu  sync.RwMutex

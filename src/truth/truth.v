@@ -1,11 +1,15 @@
 module truth
 
 import cognition
+import config
 import encoding.binary
 import math
 import os
 import draft
 import kv
+import scheduler
+import storage
+import time
 
 pub struct BuildIdentity {
 pub:
@@ -221,6 +225,55 @@ pub fn verify_replay_and_kv_conformance() ConformanceResult {
 	}
 }
 
+pub fn verify_suffix_262k_and_disk_tier() !ConformanceResult {
+	// 1. O(1) SuffixIndex across 262,144-token context
+	mut toks := []u32{len: 262144}
+	for i := 0; i < 262144; i++ {
+		toks[i] = u32((i * 131) % 50000)
+	}
+	// Plant an exact 16-token copy run ending at 262143 copied from offset 100000
+	for j := 0; j < 24; j++ {
+		toks[262144 - 24 + j] = toks[100000 + j]
+	}
+	mut si := draft.new_suffix_index(8)
+	si.update(toks[..262136])
+	t0 := time.sys_mono_now()
+	sm := si.match_fast(toks[..262136], 16)
+	dt_us := f64(time.sys_mono_now() - t0) / 1000.0
+
+	// 2. Real DiskTier binary pread/pwrite + XPool reclaim
+	dt_dir := '/tmp/es_disk_tier_conf'
+	mut dt := storage.new_disk_tier(dt_dir, 64)
+	payload := [u8(1), 2, 3, 4, 5, 6, 7, 8]
+	dt.write_page(0x99887766, payload)!
+	got := dt.read_page(0x99887766)!
+	flushed := dt.flush_on_unload()
+	os.rmdir_all(dt_dir) or {}
+
+	// 3. Scheduler.step() continuous batching + GDN commit + graph bucket
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut ms := draft.new_mmap_store('', 64)
+	mut pt := kv.new_page_table(8, 256, true, true)
+	mut sched := scheduler.new_scheduler(cs, &ms, &pt)
+	sched.jobs << scheduler.Job{
+		id: 1
+		prompt_left: 0
+		is_generating: true
+		tokens: [u32(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3, 4, 5, 6, 7, 8]
+		bandit: draft.new_replay_bandit(8)
+		suffix_idx: draft.new_suffix_index(8)
+		gdn_state: kv.new_gdn_slot_state(0, unsafe { nil }, unsafe { nil })
+	}
+	summary := sched.step([u32(9), 10, 9, 10], 8)
+	ok := sm.matched >= 8 && got == payload && flushed == 1 && summary.decode_jobs == 1 && summary.graph_bucket in [8, 16, 32]
+	return ConformanceResult{
+		vector_name: 'suffix262k_disk_sched'
+		passed: ok
+		max_abs_err: if ok { 0.0 } else { 1.0 }
+		detail: 'lookup=${dt_us:.1f}us matched=${sm.matched} bucket=${summary.graph_bucket}'
+	}
+}
+
 pub fn run_all_conformance(dir string) ![]ConformanceResult {
 	mut results := []ConformanceResult{}
 	results << verify_nvfp4_vector(os.join_path(dir, 'nvfp4_quant_dequant.bin'))!
@@ -228,6 +281,7 @@ pub fn run_all_conformance(dir string) ![]ConformanceResult {
 	results << verify_store_mmap_vector(os.join_path(dir, 'store_mmap.bin'))!
 	results << verify_tool_parser_conformance()
 	results << verify_replay_and_kv_conformance()
+	results << verify_suffix_262k_and_disk_tier()!
 	return results
 }
 

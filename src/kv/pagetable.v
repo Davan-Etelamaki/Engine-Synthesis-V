@@ -26,6 +26,7 @@ pub:
 	gdn_slot  int
 }
 
+@[heap]
 pub struct PageTable {
 pub:
 	page_size int = 256

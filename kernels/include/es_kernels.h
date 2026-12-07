@@ -20,7 +20,7 @@ typedef enum {
 } es_status_t;
 
 /* MFlashKV-style fixed-address device descriptor for bucketed CUDA-graph replay. */
-typedef struct {
+typedef struct EsGraphDesc {
     int32_t active_rows;       /* Actual live rows <= bucket_rows */
     int32_t bucket_rows;       /* Captured graph bucket (e.g. 8, 32, 64) */
     int32_t max_seq_pages;     /* Stride of block_table in pages */

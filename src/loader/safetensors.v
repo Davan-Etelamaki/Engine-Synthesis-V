@@ -47,6 +47,11 @@ pub:
 	hot_rows_cap  int
 	markov_active bool
 pub mut:
+	file_open  bool
+	fd         os.File
+	hot_cache  map[u32][]u8
+	hot_freq   map[u32]u32
+	markov_top map[u32][]u32
 	hot_hits   u64
 	disk_reads u64
 }
@@ -156,23 +161,64 @@ pub fn load_model_manifest(dir string) !ModelManifest {
 }
 
 pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov_active bool) PleTable {
+	mut f := os.open(file_path) or { os.File{} }
 	return PleTable{
 		file_path: file_path
 		data_offset: data_offset
 		hot_rows_cap: hot_rows_cap
 		markov_active: markov_active
+		file_open: os.is_file(file_path)
+		fd: f
+		hot_cache: map[u32][]u8{}
+		hot_freq: map[u32]u32{}
+		markov_top: map[u32][]u32{}
+	}
+}
+
+pub fn (mut p PleTable) close() {
+	if p.file_open {
+		p.fd.close()
+		p.file_open = false
+	}
+}
+
+pub fn (mut p PleTable) update_markov(prev_tok u32, next_tok u32) {
+	if !p.markov_active {
+		return
+	}
+	mut list := p.markov_top[prev_tok] or { []u32{} }
+	if next_tok !in list {
+		if list.len >= 4 {
+			list.delete(0)
+		}
+		list << next_tok
+		p.markov_top[prev_tok] = list
 	}
 }
 
 pub fn (mut p PleTable) read_row_bytes(rel_offset u64, nbytes int) ![]u8 {
-	mut f := os.open(p.file_path)!
-	defer {
-		f.close()
+	if !p.file_open {
+		p.fd = os.open(p.file_path)!
+		p.file_open = true
 	}
-	buf := f.read_bytes_at(nbytes, p.data_offset + rel_offset)
+	buf := p.fd.read_bytes_at(nbytes, p.data_offset + rel_offset)
 	if buf.len < nbytes {
 		return error('short pread on ${p.file_path}: got ${buf.len}/${nbytes}')
 	}
 	p.disk_reads++
+	return buf
+}
+
+pub fn (mut p PleTable) fetch_token_row(tok_id u32, row_bytes int) ![]u8 {
+	if cached := p.hot_cache[tok_id] {
+		p.hot_hits++
+		p.hot_freq[tok_id] = (p.hot_freq[tok_id] or { u32(0) }) + 1
+		return cached
+	}
+	buf := p.read_row_bytes(u64(tok_id) * u64(row_bytes), row_bytes)!
+	if p.hot_rows_cap > 0 && p.hot_cache.len < p.hot_rows_cap {
+		p.hot_cache[tok_id] = buf
+		p.hot_freq[tok_id] = 1
+	}
 	return buf
 }

@@ -4,6 +4,7 @@ import config
 import draft
 import kv
 import loader
+import model
 import planner
 import server
 import tokenizer
@@ -22,6 +23,9 @@ fn main() {
 			}
 			'--inspect' {
 				mode = 'inspect'
+			}
+			'--trace-layers' {
+				mode = 'trace_layers'
 			}
 			'--conformance' {
 				mode = 'conformance'
@@ -51,6 +55,21 @@ fn main() {
 			rep := planner.compute_plan(store.snapshot(), 95.6, 1792.0)
 			planner.print_plan(rep, store.snapshot())
 		}
+		'trace_layers' {
+			if cfg.model_dir.len == 0 {
+				eprintln('[engine-synthesis] --trace-layers requires --model-dir <path>')
+				exit(2)
+			}
+			m := loader.load_model_manifest(cfg.model_dir) or {
+				eprintln('[engine-synthesis] manifest error: ${err}')
+				exit(1)
+			}
+			q := model.build_qwen4_exp(store.snapshot(), m, 95.6) or {
+				eprintln('[engine-synthesis] model build error: ${err}')
+				exit(1)
+			}
+			q.trace_layers()
+		}
 		'inspect' {
 			if cfg.model_dir.len == 0 {
 				eprintln('[engine-synthesis] --inspect requires --model-dir <path>')
@@ -77,6 +96,7 @@ fn main() {
 					eprintln('[engine-synthesis] ple pread error: ${err}')
 					exit(1)
 				}
+				ple.close()
 				println('[inspect] ple=${os.file_name(m.ple_path)} data_offset=${ple_off} pread_64B_ok=${row.len == 64} reads=${ple.disk_reads}')
 			}
 			// Exercise real POSIX mmap store persistence on /tmp

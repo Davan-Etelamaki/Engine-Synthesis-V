@@ -24,6 +24,7 @@ pub type Stream = voidptr
 pub type Event = voidptr
 pub type GraphExec = voidptr
 
+@[typedef]
 pub struct C.EsGraphDesc {
 pub mut:
 	active_rows     i32
