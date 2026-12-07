@@ -1348,46 +1348,22 @@ es_status_t es_gemv_exl3_had(
         int32_t ntiles = n_dim >> 4;
         dim3 fast_grid((unsigned)ntiles, 1, 1);
         cudaError_t err = cudaSuccess;
-        if (rows == 1) {
-            if (ntiles < 64) {
-                err = launch_exl3_fast_bits<16, 1>(
-                    fast_grid, dim3(512, 1, 1), cu_stream,
-                    (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
-                    rows, k_dim, n_dim, bits_per_weight, codebook_id);
-            } else {
-                err = launch_exl3_fast_bits<8, 1>(
-                    fast_grid, dim3(256, 1, 1), cu_stream,
-                    (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
-                    rows, k_dim, n_dim, bits_per_weight, codebook_id);
-            }
-        } else if (rows <= 4) {
-            if (ntiles < 64) {
-                err = launch_exl3_fast_bits<16, 4>(
-                    fast_grid, dim3(512, 1, 1), cu_stream,
-                    (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
-                    rows, k_dim, n_dim, bits_per_weight, codebook_id);
-            } else {
-                err = launch_exl3_fast_bits<8, 4>(
-                    fast_grid, dim3(256, 1, 1), cu_stream,
-                    (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
-                    rows, k_dim, n_dim, bits_per_weight, codebook_id);
-            }
+        // VARIANT B-lite: every det-band row count goes through the SAME
+        // ROWS=8 FP32ACC instantiation, so row r's output is bitwise
+        // independent of the batch width (cross-shape stability for the
+        // whole decode/spec range, which the server-side verify==greedy
+        // property needs). Legacy rows<=1/<=4 fp16-partial instantiations
+        // are intentionally not dispatched here.
+        if (ntiles < 64) {
+            err = launch_exl3_fast_bits<16, 8, true>(
+                fast_grid, dim3(512, 1, 1), cu_stream,
+                (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
+                rows, k_dim, n_dim, bits_per_weight, codebook_id);
         } else {
-            // 5..8 rows: fixed-order fp32 FFMA chains (FP32ACC). Keeping the
-            // accumulator in fp32 matches the tensor-core path's accumulation
-            // domain; the legacy packed-fp16 partials re-rounded sums and could
-            // flip near-tie argmaxes independently of the mma order itself.
-            if (ntiles < 64) {
-                err = launch_exl3_fast_bits<16, 8, true>(
-                    fast_grid, dim3(512, 1, 1), cu_stream,
-                    (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
-                    rows, k_dim, n_dim, bits_per_weight, codebook_id);
-            } else {
-                err = launch_exl3_fast_bits<8, 8, true>(
-                    fast_grid, dim3(256, 1, 1), cu_stream,
-                    (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
-                    rows, k_dim, n_dim, bits_per_weight, codebook_id);
-            }
+            err = launch_exl3_fast_bits<8, 8, true>(
+                fast_grid, dim3(256, 1, 1), cu_stream,
+                (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
+                rows, k_dim, n_dim, bits_per_weight, codebook_id);
         }
         if (err != cudaSuccess) return ES_ERR_CUDA;
 
