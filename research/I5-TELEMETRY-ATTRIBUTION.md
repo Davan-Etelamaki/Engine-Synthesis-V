@@ -86,3 +86,34 @@ Wire-name addendum (ship-condition fix, thread seq 178, rider commit `bae5eb5` r
 - `es_gs_hit_rate` unit defect noted in passing (tokens-vs-lookups mixed at :1012-1013): fixable in
   the same rider build; flagging to @Lead Architect as a metrics-semantics correction, not a finding
   against the battery docs.
+
+## 7. FORMAL ARM-SET FINDINGS — post-rider pull `d2e5ac7` (ratified 2026-12-08; thread:8b040ea2 seq 269/281)
+Data: `proofs/post_rider_arm/runs.jsonl`, 72 rows (seq draft=0 × spec draft=4 × V1–V6 × 6 reps), single boot,
+meta-pinned engine `4b58c3ca6cce` / kernels `2eddd6b635de`; law-35-clean truth set on every row; boot-side
+caveat inherited on all rows: graphs ON whole boot, drafted path eager (bucket>1 never graph-replayed) ⇒
+absence-of-gain/harm ≠ multi-row replay validated.
+
+1. **Source shares (I-5 ≥2-source gate): FAIL — decisive single-source.** Pooled deltas:
+   replay accepted 1,632 / proposed 13,440 (acc_rate 0.1214) = **100.0%** of acceptance;
+   `gs_mtp_ride`/`mtp`/`ngram`/`none` all 0/0. GS lookup path never executed: hits AND misses Δ0
+   — dormant, not starved (§6 distinction resolved the hard way). Consequence (Architect-endorsed):
+   I-5 race scoped to ROUND-POLICY ONLY; I-8 stays parked. Legacy and new gs series agree at 0 —
+   §6 unit-mix stays structural.
+2. **Draft-knob identity ⇒ two UNTESTED levers, not failed.** Per-arm counters identical
+   (proposed 6,720 / accepted 816 each; 36/36 (variant,round) pairs seq≡spec byte-identical, QA-certified):
+   `draft_tokens=0` did not disable drafting. Per-variant speedup (spec/seq median tok/s):
+   V1 1.001 · V2 0.999 · V3 1.001 · V4 1.000 · V5 1.001 · V6 0.999; pooled ratio 1.000 (supporting grade,
+   n=36/arm, no CI). Grades UNTESTED alongside the graphs bar — boot #2 legs (gate default-OFF byte-identity,
+   rewind-budget, graphs-OFF leg) are what can price these.
+3. **Acceptance stratification (pricing input, QA cross-checked):** all accepted mass in fib-family —
+   V1 270 acc (rate 0.402), V2 546 (0.090); V3–V6 (prose-class) exactly 0 accepted on both arms.
+   Replay acceptance is corpus-contingent, ≈0 on prose ⇒ any round-policy race must score on fib-heavy
+   corpora or it races noise.
+4. **Step pricing (spec arm):** 1.458 proposed/completion-token; 8.24 proposed/accepted; avg accepted
+   chain 0.12 tok/round; estimator Δreplay_hits/(Δcompletion−Δaccepted)=0.032 (hits +240 over boot);
+   rewinds +11,808 vs decode tokens +9,216 (1.28/token, Architect) — roll-back traffic consumes the
+   acceptance win; mtp_skipped_steps +96. Roofline position unchanged: ~290 tok/s ≈ 11–16% of the
+   three-point ceilings — overhead-bound, BW-invariant.
+5. **Parser lesson (both analyzers hit it independently):** first-pass single-series reads collapsed
+   by-source proposed onto accepted (my 1,632 vs correct 13,440; same fault QA disclosed). The
+   by-source-sum ≡ global-counter tripwire is load-bearing — mandatory in the boot-#2 scoring harness.
