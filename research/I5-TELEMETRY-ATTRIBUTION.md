@@ -117,3 +117,42 @@ absence-of-gain/harm ≠ multi-row replay validated.
 5. **Parser lesson (both analyzers hit it independently):** first-pass single-series reads collapsed
    by-source proposed onto accepted (my 1,632 vs correct 13,440; same fault QA disclosed). The
    by-source-sum ≡ global-counter tripwire is load-bearing — mandatory in the boot-#2 scoring harness.
+
+## 8. I-5 ROUND-POLICY THRESHOLD PRE-REGISTRATION — fixed 2026-12-08 21:26Z, BEFORE boot-#2 data
+Scope (ratified): round-policy only — expected-t/s selection, loser-skip, rewind-budget arms —
+single-source regime (replay owns 100% accepted mass, §7). Governs the go/no-go for designing
+and shipping a round-policy change; applies to boot #2 legs (b)/(d) and any successor legs.
+
+- **T0 — Contrast existence (G7 mirror).** A pair scores only if its engagement assertion passes
+  AND the harness replica screen shows counter-distinct arms. Identical counters ⇒ UNTESTED,
+  never GO/NO-GO. (This incident's own lesson; mechanically enforced in `score_arm_set.py`.)
+- **T1 — Primary endpoint.** Paired median tok/s ratio, leg-ON vs its true-off baseline,
+  **within the fib family (replay-active variants) only**. GO requires ratio ≥ UB, the
+  Architect's pre-registered uplift bar, adopted verbatim as published (placeholder until
+  posted; a post-data UB edit re-labels every UB-relative claim exploratory).
+- **T2 — Decision bands.** ratio ≥ UB ⇒ GO; ratio < 1 + UB/2 ⇒ NO-GO; between ⇒ one extra
+  measurement leg (budget permitting), results labeled exploratory, never counted as improvement.
+- **T3 — Rewind constraint (mechanism test).** Round-policy GO additionally requires fib-family
+  rewinds/token to FALL ≥ 25 % relative vs baseline (loser-skip must cut mispredict-triggered
+  rewinds — V2 carries 11,004/11,808 pooled). Rewinds/token RISE > 10 % ⇒ automatic NO-GO even
+  if timing clears UB (storm-amplification veto).
+- **T4 — High-precision protection.** V1-class rows (acc_rate ≥ 0.4 profile) paired median ratio
+  ≥ 0.95 — trimming V2's mispredict storm must not tax accurate rows.
+- **T5 — Correctness floors.** Gate-OFF legs: byte-identity vs golden corpus, zero tolerance.
+  Leg-ON arms: fib-family acc_rate within 2 pp absolute of baseline AND completion-token parity
+  within ±1 % on fixed-max probes (no truncation drift masquerading as speed).
+- **T6 — Grade required for GO.** C-A-C ≥ 3 with ≥ 95 % CI on the paired differences (QA
+  standing rule). Pool-medians-without-CI are supporting-grade and can compel at most T2's
+  middle band — never a GO.
+- **T7 — Mix-shift guard (verbatim, Architect ruling via QA).** "Any cross-arm effect must be
+  compared WITHIN family, not pooled"; harness prints per-class token weights on every report —
+  families differing > 2 pp in weight between paired arms are ineligible for scoring. A
+  pooled-only verdict on leg (d) is rejected outright (QA pull-list 4).
+- **T8 — Boot-env isolation.** Arms differing in any boot-env toggle (buckets, pins) cannot
+  support an I-5 claim; they price the graphs bar (or whichever toggle differs) instead.
+- **Rationale bounds (not thresholds).** Waste metrics from `d2e5ac7`: proposed/completion 1.458,
+  proposed/accepted 8.24 (V1 ≈ 2.5), waste rate 0.878, estimator Δreplay_hits/(Δcompletion−
+  Δaccepted) 0.0316 — the recoverable-pool premise for a ≥UB gain is thin at single-digit
+  estimated forward savings per eliminated round; expectation set LOW accordingly.
+- **Amendment clause.** Any threshold edit after boot-#2 pull lands re-labels claims that
+  depend on the edited threshold as exploratory in every ledger line.
