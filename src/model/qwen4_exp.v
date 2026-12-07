@@ -1216,9 +1216,15 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 	if rc_k != 0 {
 		return error('${layer_label} k_proj failed: rc=${rc_k}')
 	}
+	if probe {
+		m.xc_emit_buf(m.act.k_buf, 'xc10', 0, rows, kv_dim)
+	}
 	rc_v := m.run_linear(m.act.normed, lw.v_lin, m.act.v_buf, rows, hidden_dim, kv_dim)
 	if rc_v != 0 {
 		return error('${layer_label} v_proj failed: rc=${rc_v}')
+	}
+	if probe {
+		m.xc_emit_buf(m.act.v_buf, 'xc12', 0, rows, kv_dim)
 	}
 	if lw.q_norm_w != unsafe { nil } {
 		rc_qn := cuda.rmsnorm_per_head_f16(m.act.q_buf, lw.q_norm_w, i32(rows), i32(num_q_heads), i32(head_dim), eps, unit_bias, m.streams.compute)
@@ -1238,6 +1244,9 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 	rc_rope := cuda.rope_yarn_f16(m.act.q_buf, m.act.k_buf, m.kv_bufs.d_positions, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(rotary_dim), theta, m.yarn_fac, 1.0, 32.0, 1.0, i32(orig_max), m.streams.compute)
 	if rc_rope != 0 {
 		return error('${layer_label} rope_yarn_f16 failed: rc=${rc_rope}')
+	}
+	if probe {
+		m.xc_emit_buf(m.act.q_buf, 'xc11', 0, rows, num_q_heads * head_dim)
 	}
 	if probe {
 		m.xc_emit_buf(m.act.k_buf, 'xc8', 0, rows, num_kv_heads * head_dim)
