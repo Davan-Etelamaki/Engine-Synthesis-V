@@ -414,13 +414,19 @@ pub fn moe_experts_exl3(hidden_f16 voidptr, d_expert_ids &i32, d_weights &f32, d
 }
 
 // CUDA Graph bucket capture & replay runner keyed by (bucket_rows, max_seq_pages)
+// plus exact token width (':w<rows>') only when I-1 multi-row extents are armed
+// (EXL3_DEV_EXTENTS); with the gate OFF keys and graphs are identical to before.
 pub struct GraphBucketKey {
 pub:
 	bucket_rows   int
 	max_seq_pages int
+	rows          int // 0 = legacy single-width key; >0 = exact capture width
 }
 
 pub fn (k GraphBucketKey) str_key() string {
+	if k.rows > 0 {
+		return '${k.bucket_rows}:${k.max_seq_pages}:w${k.rows}'
+	}
 	return '${k.bucket_rows}:${k.max_seq_pages}'
 }
 

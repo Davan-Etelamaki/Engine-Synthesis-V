@@ -162,6 +162,9 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 	if v := env_first(['EXL3_REPLAY_RELAX_VETO']) {
 		cfg.replay_relax_veto = parse_env_bool(v)
 	}
+	if v := env_first(['EXL3_DEV_EXTENTS']) {
+		cfg.dev_extents = parse_env_bool(v)
+	}
 	if v := env_first(['EXL3_REPLAY_SKIP_MTP']) {
 		cfg.replay_skip_mtp = parse_env_bool(v)
 	}

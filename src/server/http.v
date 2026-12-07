@@ -194,7 +194,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				pres_penalty:   st.params.presence_penalty
 				rng_seed:       step_seed
 				dry_run:        is_dry
-				use_cuda_graph: cfg.graph_buckets.len > 0 && batch_toks.len == 1 && !is_first_prefill && !inp.is_prefill
+				// I-1 phase-1: with EXL3_DEV_EXTENTS armed, single-stream
+				// draft-verify batches (bsz==1, rows>1) become graph candidates;
+				// the model-side can_graph still vets shape and buckets.
+				dev_extents:    cfg.dev_extents
+				use_cuda_graph: cfg.graph_buckets.len > 0 && (batch_toks.len == 1 || cfg.dev_extents) && !is_first_prefill && !inp.is_prefill
 			})!
 			mut accepted := 0
 			mut stop_hit := false

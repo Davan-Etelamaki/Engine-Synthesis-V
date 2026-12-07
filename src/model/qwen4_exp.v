@@ -302,6 +302,7 @@ pub:
 	rng_seed        u64 = 1
 	dry_run         bool
 	use_cuda_graph  bool = true
+	dev_extents     bool
 }
 
 pub struct ForwardResult {
@@ -1606,6 +1607,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	gkey := cuda.GraphBucketKey{
 		bucket_rows: if bucket > 0 { bucket } else { rows }
 		max_seq_pages: m.graph_runner.max_seq_pages
+		rows: if batch.dev_extents && rows > 1 { rows } else { 0 }
 	}
 	mut entry := m.graph_runner.get_or_alloc(gkey)!
 	mut seq_host := if batch.seq_lens.len > 0 { batch.seq_lens.clone() } else { []i32{len: bsz, init: i32(rows)} }
@@ -1668,7 +1670,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	mut total_moe := 0
 	mut total_gr := 0
 	mut replayed := false
-	can_graph := !batch.dry_run && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 && rows == bsz && rows == 1 && !m.ple_state.loaded
+	can_graph := !batch.dry_run && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 && !m.ple_state.loaded && ((rows == bsz && rows == 1) || (batch.dev_extents && bsz == 1 && rows > 1 && rows <= bucket))
 
 	for pass_i := 0; pass_i < passes; pass_i++ {
 		m.loop_state.current_pass = pass_i

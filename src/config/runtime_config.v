@@ -38,6 +38,11 @@ pub mut:
 	xpool_reclaim      bool   = true
 	cow_snapshots      bool   = true
 	gdn_staged         bool   = true
+	// I-1 phase-1 (boot #2): multi-row CUDA-graph capture gate. When true,
+	// decode forwards with bsz==1 and rows>1 (draft-verify batches) may use
+	// captured graphs keyed by exact width (see cuda.GraphBucketKey.rows).
+	// Env-only (EXL3_DEV_EXTENTS), default OFF: zero executable-line change.
+	dev_extents        bool
 	dual_stream_dma    bool   = true
 	ple_hot_rows       int    = 16384
 	ple_markov_pref    bool   = true

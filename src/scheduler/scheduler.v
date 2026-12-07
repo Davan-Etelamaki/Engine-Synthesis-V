@@ -160,6 +160,14 @@ pub mut:
 
 pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &kv.PageTable) Scheduler {
 	cfg := cfg_store.snapshot()
+	// Rider truth-set integrity: the per-source exporter labels below are
+	// positional against DraftSource. Enum-order drift would silently
+	// attribute draft mass to the wrong source; fail loudly at boot instead.
+	if int(draft.DraftSource.none) != 0 || int(draft.DraftSource.replay) != 1
+		|| int(draft.DraftSource.gs_mtp_ride) != 2 || int(draft.DraftSource.mtp) != 3
+		|| int(draft.DraftSource.ngram) != 4 {
+		panic('rider: DraftSource enum order drifted from metric src_labels (expected none,replay,gs_mtp_ride,mtp,ngram at 0..4)')
+	}
 	slot_cap := if cfg.max_batch_size > 0 { cfg.max_batch_size * 2 } else { 16 }
 	return Scheduler{
 		cfg_store: cfg_store
