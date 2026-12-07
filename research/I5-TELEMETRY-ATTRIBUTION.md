@@ -130,7 +130,10 @@ and shipping a round-policy change; applies to boot #2 legs (b)/(d) and any succ
   draft counters/output text; applying the counters screen there would void a real win);
   gate/round-policy and draft-spec pairs: row-wise draft-counter contrast (compensating-sums
   evasion closed — row-wise per harness `e06bb70`/`3d8261d`). Dead engagement ⇒ UNTESTED,
-  never pass/fail.
+  never pass/fail. Graphs engagement trigger stays ANY-ROW-HOT (boot warm-up can leave early
+  rounds ungaphed; a majority rule would false-void real wins); visibility guaranteed instead —
+  every graphs verdict prints its ON-row bucket-hot fraction (harness `77fa891`, QA agreement
+  2026-12-08 21:41Z). Majority rule becomes a scoring restriction only if Architect rules it so.
 - **T1 — Primary endpoint.** Paired median tok/s ratio, leg-ON vs its true-off baseline,
   **within the fib family (replay-active variants) only**. GO requires ratio ≥ UB = **1.15 on
   BOTH fib families with 95 % CI excluding 1.0**, per the Architect's fixed bar (ceiling doc §6,
