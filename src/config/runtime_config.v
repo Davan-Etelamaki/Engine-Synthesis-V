@@ -292,6 +292,11 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'replay_batch_cap' {
 			cfg.replay_batch_cap = parse_bool(val)!
 		}
+		'dev_extents' {
+			// I-1 phase-1 gate. Live like the other rider knobs; graphs and
+			// captured buckets persist, so flip-off returns to eager verify.
+			cfg.dev_extents = parse_bool(val)!
+		}
 		'replay_ramp_cap' {
 			cfg.replay_ramp_cap = parse_bool(val)!
 		}
