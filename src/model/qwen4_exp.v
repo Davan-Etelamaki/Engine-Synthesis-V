@@ -1186,7 +1186,7 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim in
 	}
 }
 
-fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, bsz int, rows int, extra_tokens int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, desc_ptr &C.EsGraphDesc, out_buf voidptr) ! {
+fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, bsz int, rows int, extra_tokens int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, desc_ptr &C.EsGraphDesc, out_buf voidptr, probe bool) ! {
 	if m.act.q_buf == unsafe { nil } || m.act.attn_out == unsafe { nil } || lw.q_proj == unsafe { nil } || lw.k_proj == unsafe { nil } || lw.v_proj == unsafe { nil } {
 		return
 	}
@@ -1232,9 +1232,15 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 			return error('${layer_label} k_norm failed: rc=${rc_kn}')
 		}
 	}
+	if probe {
+		m.xc_emit_buf(m.act.q_buf, 'xc7', 0, rows, num_q_heads * head_dim)
+	}
 	rc_rope := cuda.rope_yarn_f16(m.act.q_buf, m.act.k_buf, m.kv_bufs.d_positions, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(rotary_dim), theta, m.yarn_fac, 1.0, 32.0, 1.0, i32(orig_max), m.streams.compute)
 	if rc_rope != 0 {
 		return error('${layer_label} rope_yarn_f16 failed: rc=${rc_rope}')
+	}
+	if probe {
+		m.xc_emit_buf(m.act.k_buf, 'xc8', 0, rows, num_kv_heads * head_dim)
 	}
 	safe_kv_idx := if kv_idx < m.kv_bufs.kv_num_layers { kv_idx } else { 0 }
 	lk_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + u64(safe_kv_idx) * m.kv_bufs.layer_k_stride) }
@@ -1283,6 +1289,9 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 			return error('${layer_label} attn_sigmoid_gate_f16 failed: rc=${rc_sg}')
 		}
 		o_in = m.act.up_buf
+	}
+	if probe {
+		m.xc_emit_buf(o_in, 'xc9', 0, rows, q_dim)
 	}
 	if lw.o_proj != unsafe { nil } {
 		rc_o := m.run_linear(o_in, lw.o_lin, out_buf, rows, q_dim, hidden_dim)
@@ -1337,6 +1346,51 @@ fn (m &Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label str
 	}
 }
 
+// xc: temporary cross-rig differential probe (instrumentation only; revert before merge)
+fn xc_h2f(h u16) f64 {
+	t := u32(h)
+	sign := if t >> 15 == 1 { -1.0 } else { -0.0 }
+	e := (t >> 10) & 0x1F
+	f := t & 0x3FF
+	mut mag := 0.0
+	if e == 0 {
+		mag = math.pow(2.0, -14.0) * (f64(f) / 1024.0)
+	} else if e == 31 {
+		mag = 1e30
+	} else {
+		mag = math.pow(2.0, f64(e) - 15.0) * (1.0 + f64(f) / 1024.0)
+	}
+	return sign * mag
+}
+
+fn (m &Qwen4ExpModel) xc_emit_buf(buf voidptr, tag string, layer int, rows int, dim int) {
+	n := rows * dim
+	mut host := []u8{len: n * 2}
+	rc := m.streams.dma_d2h_sync(host.data, buf, u64(n) * 2)
+	if rc != 0 {
+		eprintln('[${tag}] L${layer} ERR_D2H rc=${rc}')
+		return
+	}
+	mut s0 := 0.0
+	mut q0 := 0.0
+	mut s1 := 0.0
+	mut q1 := 0.0
+	off1 := (rows - 1) * dim * 2
+	for j := 0; j < dim; j++ {
+		v0 := xc_h2f(u16(host[j * 2]) | (u16(host[j * 2 + 1]) << 8))
+		s0 += v0
+		q0 += v0 * v0
+		v1 := xc_h2f(u16(host[off1 + j * 2]) | (u16(host[off1 + j * 2 + 1]) << 8))
+		s1 += v1
+		q1 += v1 * v1
+	}
+	eprintln('[${tag}] L${layer} rows=${rows} row_last_sum=${s1:.4f} row_last_sqnorm=${q1:.4f} row0_sum=${s0:.4f} row0_sqnorm=${q0:.4f}')
+}
+
+fn (m &Qwen4ExpModel) xc_emit(layer int, rows int, dim int) {
+	m.xc_emit_buf(m.act.hidden, 'xc', layer, rows, dim)
+}
+
 fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, rows int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, inter_dim int, num_experts int, top_k int, ple_emb []f32, desc_ptr &C.EsGraphDesc, mut trace []string) !(int, int, int, int) {
 	mut gdn_n := 0
 	mut qsa_n := 0
@@ -1364,6 +1418,11 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 	gdn_v_dim := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
 	gdn_is_sig := if m.manifest.cfg.output_gate_type == 'sigmoid' { i32(1) } else { i32(0) }
 	slot0 := if batch.slot_ids.len > 0 { batch.slot_ids[0] } else { 0 }
+
+	xc_probe := !batch.dry_run && batch.is_prefill
+	if xc_probe {
+		m.xc_emit(-1, rows, hidden_dim)
+	}
 
 	for i, l in m.layers {
 		lw := if i < m.layer_weights.len { m.layer_weights[i] } else { LayerRuntimeWeights{ idx: i, kind: l.kind } }
@@ -1393,6 +1452,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				rc := cuda.rmsnorm_f16(m.act.hidden, lw.in_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, unit_bias, m.streams.compute)
 				if rc != 0 {
 					return error('layer ${l.idx} rmsnorm failed: rc=${rc}')
+				}
+				if xc_probe && i < 2 {
+					m.xc_emit_buf(m.act.normed, 'xc2a', i, rows, hidden_dim)
 				}
 			}
 		}
@@ -1440,7 +1502,10 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			if batch.dry_run {
 				trace << 'L${l.idx}:es_rope_yarn_f16(rotary=${rotary_dim},yarn=${m.yarn_fac})+es_qsa_stage_and_pool+es_qsa_topk+es_nvfp4_paged_attn'
 			} else {
-				m.run_qsa_attention_step(lw, 'layer ${l.idx}', l.has_qsa, qsa_layer_idx, bsz, rows, batch.extra_tokens, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, unit_bias, batch.is_prefill, desc_ptr, m.act.normed)!
+				m.run_qsa_attention_step(lw, 'layer ${l.idx}', l.has_qsa, qsa_layer_idx, bsz, rows, batch.extra_tokens, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, unit_bias, batch.is_prefill, desc_ptr, m.act.normed, xc_probe && i < 2)!
+				if xc_probe && i < 2 {
+					m.xc_emit_buf(m.act.normed, 'xc2b', i, rows, hidden_dim)
+				}
 			}
 			qsa_layer_idx++
 		}
@@ -1468,6 +1533,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				rc_ra := cuda.residual_add_f16(m.act.hidden, m.act.normed, i32(rows * hidden_dim), m.streams.compute)
 				if rc_ra != 0 {
 					return error('layer ${l.idx} attn residual_add failed: rc=${rc_ra}')
+				}
+				if xc_probe && i < 2 {
+					m.xc_emit_buf(m.act.hidden, 'xc3', i, rows, hidden_dim)
 				}
 			}
 		}
@@ -1502,6 +1570,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					if rc_pn != 0 {
 						return error('layer ${l.idx} post_norm failed: rc=${rc_pn}')
 					}
+					if xc_probe && i < 2 {
+						m.xc_emit_buf(m.act.normed, 'xc4', i, rows, hidden_dim)
+					}
 				}
 				rc_sg := m.run_linear(m.act.normed, lw.sg_lin, m.act.gate_buf, rows, hidden_dim, inter_dim)
 				if rc_sg != 0 {
@@ -1515,6 +1586,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				if rc_sw != 0 {
 					return error('layer ${l.idx} swiglu_f16 failed: rc=${rc_sw}')
 				}
+				if xc_probe && i < 2 {
+					m.xc_emit_buf(m.act.moe_out, 'xc5', i, rows, inter_dim)
+				}
 				rc_sd := m.run_linear(m.act.moe_out, lw.sd_lin, m.act.normed, rows, inter_dim, hidden_dim)
 				if rc_sd != 0 {
 					return error('layer ${l.idx} down_proj failed: rc=${rc_sd}')
@@ -1523,7 +1597,13 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				if rc_rm != 0 {
 					return error('layer ${l.idx} mlp residual_add failed: rc=${rc_rm}')
 				}
+				if xc_probe && i < 2 {
+					m.xc_emit_buf(m.act.normed, 'xc6', i, rows, hidden_dim)
+				}
 			}
+		}
+		if xc_probe {
+			m.xc_emit(i, rows, hidden_dim)
 		}
 	}
 	return gdn_n, qsa_n, moe_n, gr_n
@@ -1938,7 +2018,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					return error('mtp attn gr_mix_f32 failed: rc=${rc_gm}')
 				}
 			}
-			m.run_qsa_attention_step(lw, 'mtp.layers.0', true, m.mtp_head.kv_layer_idx, bsz, bsz, 1, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, 1, false, &desc_val, m.act.normed)!
+			m.run_qsa_attention_step(lw, 'mtp.layers.0', true, m.mtp_head.kv_layer_idx, bsz, bsz, 1, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, 1, false, &desc_val, m.act.normed, false)!
 			if lw.attn_hc_norm_w != unsafe { nil } {
 				rc_ga := cuda.gr_apply_f32(m.mtp_head.streams_f32, m.act.normed, m.hc_slots.post_a_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
 				if rc_ga != 0 {
