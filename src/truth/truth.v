@@ -693,11 +693,12 @@ pub fn verify_qwen4_model_scheduler_bridge() !ConformanceResult {
 }
 
 pub fn verify_qwen4exp_config_and_routing() !ConformanceResult {
-	real_dir := '/tmp/es_qwen4exp_model'
+	// Optional local model dir override; absent/empty → synthetic fixture below.
+	real_dir := os.getenv('ES_QWEN4EXP_MODEL_DIR')
 	real_cfg := os.join_path(real_dir, 'config.json')
 	mut use_fixture := false
 	mut target_dir := real_dir
-	if !os.is_file(real_cfg) {
+	if real_dir.len == 0 || !os.is_file(real_cfg) {
 		use_fixture = true
 		target_dir = os.join_path(os.temp_dir(), 'es_qwen4exp_cfg_conf')
 		os.mkdir_all(target_dir)!
