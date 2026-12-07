@@ -209,12 +209,62 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					break
 				}
 			}
-			next_tok := if accepted < res.next_tokens.len && res.next_tokens[accepted] >= 0 {
+			// Verify-batch logits are trusted only for the accept/reject k-prefix.
+			// The emitted post-accept token is recomputed below by a canonical rows==1
+			// forward so greedy output is invariant to the speculative batch shape
+			// (matching the pure-greedy single-row path, as in the reference fork).
+			mut next_tok := if accepted < res.next_tokens.len && res.next_tokens[accepted] >= 0 {
 				u32(res.next_tokens[accepted])
 			} else if res.next_tokens.len > 0 && res.next_tokens[0] >= 0 {
 				u32(res.next_tokens[0])
 			} else {
 				u32(0)
+			}
+			// Canonical bonus forward: only needed when the verify pass was a
+			// multi-row batch; a rows==1 verify batch already is the canonical pass.
+			if !is_dry && batch_toks.len > 1 {
+				seed_i := unsynced.len - 1 + accepted
+				mut seed_tok := u32(0)
+				mut seed_pos := 0
+				mut seed_ok := false
+				if seed_i >= 0 && seed_i < batch_toks.len {
+					seed_tok = batch_toks[seed_i]
+					seed_pos = start_pos + seed_i
+					seed_ok = true
+				} else if inp.prefix.len > 0 {
+					seed_tok = inp.prefix[inp.prefix.len - 1]
+					seed_pos = inp.prefix.len - 1
+					seed_ok = true
+				}
+				if seed_ok {
+					canon_seed := seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ (st.rng_step
+						+ 0xA5A5A5A5A5A5A5A5)
+					st.rng_step++
+					if canon := mdl.forward_step(model.ForwardBatch{
+						token_ids:      [seed_tok]
+						positions:      [i32(seed_pos)]
+						seq_lens:       [i32(seed_pos)]
+						block_table:    block_table
+						extra_tokens:   1
+						sample_last_n:  1
+						is_prefill:     false
+						staged_gdn:     cfg.gdn_staged
+						loop_passes:    inp.loop_passes
+						temperature:    st.params.temperature
+						top_k:          st.params.top_k
+						top_p:          st.params.top_p
+						rep_penalty:    st.params.repetition_penalty
+						freq_penalty:   st.params.frequency_penalty
+						pres_penalty:   st.params.presence_penalty
+						rng_seed:       canon_seed
+						dry_run:        false
+						use_cuda_graph: cfg.graph_buckets.len > 0
+					}) {
+						if canon.next_tokens.len > 0 && canon.next_tokens[0] >= 0 {
+							next_tok = u32(canon.next_tokens[0])
+						}
+					}
+				}
 			}
 			if next_tok in stop_ids {
 				stop_hit = true
