@@ -258,7 +258,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 						pres_penalty:   st.params.presence_penalty
 						rng_seed:       canon_seed
 						dry_run:        false
-						use_cuda_graph: cfg.graph_buckets.len > 0
+						// Latent-guard fix (Architect booking, PM-approved): graph launch here
+						// lacked the batch_toks.len == 1 conjunct its sibling verify call (:197)
+						// enforces — canonical bonus forward after a multi-row verify runs eager.
+						use_cuda_graph: cfg.graph_buckets.len > 0 && batch_toks.len == 1
 					}) {
 						if canon.next_tokens.len > 0 && canon.next_tokens[0] >= 0 {
 							next_tok = u32(canon.next_tokens[0])
@@ -986,6 +989,8 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 		disk_bytes = h.disk.cur_seg_off
 	}
 	sched_m := h.sched.metrics()
+	// I-5 rider: scheduler-global totals appended below (same snapshot lock, no new locks).
+	rider_txt := h.sched.export_prometheus()
 	h.mu.unlock()
 
 	h.metrics.mu.@lock()
@@ -1053,6 +1058,9 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sb.write_string('# HELP es_config_epoch Live RuntimeConfig epoch\n')
 	sb.write_string('# TYPE es_config_epoch counter\n')
 	sb.write_string('es_config_epoch ${cfg.epoch}\n')
+	sb.write_string('# BEGIN scheduler-global totals (export_prometheus)\n')
+	sb.write_string(rider_txt)
+	sb.write_string('# END scheduler-global totals\n')
 	return text_resp(.ok, 'text/plain; version=0.0.4; charset=utf-8', sb.str())
 }
 

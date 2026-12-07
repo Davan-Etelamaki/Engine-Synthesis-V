@@ -46,8 +46,10 @@ pub mut:
 	map_len   u64
 	fd        int = -1
 	inserts   u64
-	gs_hits   u64
-	gs_misses u64
+	gs_hits         u64 // retired by I-5 rider: mixed chain-token/lookup units; no longer written
+	gs_misses       u64 // per-lookup misses (unit unchanged)
+	gs_lookup_hits  u64 // per-lookup hits: hits/(hits+misses) is a true probability [0,1]
+	gs_chain_tokens u64 // chain token mass (the attribution-relevant counter)
 }
 
 pub fn new_mmap_store(path string, cap int) MmapStore {
@@ -393,8 +395,11 @@ pub fn (s &MmapStore) predict_chain_readonly(prefix []u32, max_len int) []u32 {
 
 pub fn (mut s MmapStore) predict_chain(prefix []u32, max_len int) []u32 {
 	chain := s.predict_chain_readonly(prefix, max_len)
+	// I-5 rider split (research/I5-TELEMETRY-ATTRIBUTION.md §4bis): lookup outcomes and
+	// chain token mass go to separate counters — the old gs_hits mixed the two units.
 	if chain.len > 0 {
-		s.gs_hits += u64(chain.len)
+		s.gs_lookup_hits++
+		s.gs_chain_tokens += u64(chain.len)
 	} else if max_len > 0 {
 		s.gs_misses++
 	}
@@ -402,20 +407,22 @@ pub fn (mut s MmapStore) predict_chain(prefix []u32, max_len int) []u32 {
 }
 
 pub fn (mut s MmapStore) record_attribution(hits u64, misses u64) {
-	s.gs_hits += hits
+	// Token-shaped args -> gs_chain_tokens; routing them into a lookup-hit counter
+	// is the unit-mix migration this split forbids (§4bis retarget).
+	s.gs_chain_tokens += hits
 	s.gs_misses += misses
 }
 
 pub fn (s &MmapStore) gs_hit_rate() f64 {
-	total := s.gs_hits + s.gs_misses
+	total := s.gs_lookup_hits + s.gs_misses
 	if total == 0 {
 		return 0.0
 	}
-	return f64(s.gs_hits) / f64(total)
+	return f64(s.gs_lookup_hits) / f64(total)
 }
 
-pub fn (s &MmapStore) gs_stats() (u64, u64) {
-	return s.gs_hits, s.gs_misses
+pub fn (s &MmapStore) gs_stats() (u64, u64, u64) {
+	return s.gs_lookup_hits, s.gs_misses, s.gs_chain_tokens
 }
 
 pub fn (mut s MmapStore) bump_epoch() u16 {

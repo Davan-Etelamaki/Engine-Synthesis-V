@@ -108,9 +108,12 @@ pub:
 	total_decode_tokens  u64
 	acc_a                u64
 	acc_w                u64
+	acc_src_a            [5]u64 // per merged-source accepted (DraftSource order: none,replay,gs_mtp_ride,mtp,ngram)
+	acc_src_w            [5]u64 // per merged-source proposed (per-source accept-rate denominator)
 	draft_accept_rate    f64
-	gs_hits              u64
+	gs_hits              u64 // rider split: now carries per-LOOKUP hits (was chain-token mass)
 	gs_misses            u64
+	gs_chain_tokens      u64
 	replay_hits          u64
 	rewinds              u64
 	rep_penalty_hits     u64
@@ -144,6 +147,9 @@ pub mut:
 	total_decode_tokens  u64
 	acc_a                u64
 	acc_w                u64
+	// I-5 rider tap registers, indexed by int(draft.DraftSource): none,replay,gs_mtp_ride,mtp,ngram
+	acc_src_a            [5]u64
+	acc_src_w            [5]u64
 	replay_hits          u64
 	rewinds              u64
 	rep_penalty_hits     u64
@@ -777,6 +783,14 @@ pub fn (mut s Scheduler) step_batch() ![]StepOutput {
 
 		s.acc_a += u64(accepted)
 		s.acc_w += u64(proposed)
+		// I-5 rider tap (both registers, §4bis rule 2). Label = this round's merged
+		// draft source (j.last_draft_source = merged.source, written once/round) —
+		// winner label; losing sources' candidates price under it (gauge-text caveat).
+		src_i := int(j.last_draft_source)
+		if src_i >= 0 && src_i < 5 {
+			s.acc_src_a[src_i] += u64(accepted)
+			s.acc_src_w[src_i] += u64(proposed)
+		}
 		s.total_decode_tokens += u64(emitted.len)
 
 		mut finished := false
@@ -833,7 +847,7 @@ pub fn (s &Scheduler) metrics() SchedulerMetrics {
 			dec_n++
 		}
 	}
-	gs_h, gs_m := s.store.gs_stats()
+	gs_h, gs_m, gs_tok := s.store.gs_stats()
 	rate := if s.acc_w > 0 { f64(s.acc_a) / f64(s.acc_w) } else { 0.0 }
 	return SchedulerMetrics{
 		active_jobs: s.jobs.len
@@ -847,9 +861,12 @@ pub fn (s &Scheduler) metrics() SchedulerMetrics {
 		total_decode_tokens: s.total_decode_tokens
 		acc_a: s.acc_a
 		acc_w: s.acc_w
+		acc_src_a: s.acc_src_a
+		acc_src_w: s.acc_src_w
 		draft_accept_rate: rate
 		gs_hits: gs_h
 		gs_misses: gs_m
+		gs_chain_tokens: gs_tok
 		replay_hits: s.replay_hits
 		rewinds: s.rewinds
 		rep_penalty_hits: s.rep_penalty_hits
@@ -863,10 +880,17 @@ pub fn (s &Scheduler) metrics() SchedulerMetrics {
 	}
 }
 
+// export_prometheus renders scheduler-global cumulative totals for /metrics
+// (I-5 rider, §4bis rule 3: wired into the existing handle_metrics emitter — one
+// endpoint, gauges appended; es_ prefix, _total for cumulative counters; no locks
+// beyond the caller's snapshot). es_active_jobs / es_config_epoch are intentionally
+// NOT emitted here — handle_metrics already exposes them with its own aggregation.
 pub fn (s &Scheduler) export_prometheus() string {
 	m := s.metrics()
-	return 'es_active_jobs ${m.active_jobs}\n' +
-		'es_prefill_jobs ${m.prefill_jobs}\n' +
+	gs_total := m.gs_hits + m.gs_misses
+	gs_rate := if gs_total > 0 { f64(m.gs_hits) / f64(gs_total) } else { 0.0 }
+	src_names := ['none', 'replay', 'gs_mtp_ride', 'mtp', 'ngram']
+	mut out := 'es_prefill_jobs ${m.prefill_jobs}\n' +
 		'es_decode_jobs ${m.decode_jobs}\n' +
 		'es_completed_jobs_total ${m.completed_jobs}\n' +
 		'es_cancelled_jobs_total ${m.cancelled_jobs}\n' +
@@ -877,13 +901,27 @@ pub fn (s &Scheduler) export_prometheus() string {
 		'es_draft_accepted_total ${m.acc_a}\n' +
 		'es_draft_proposed_total ${m.acc_w}\n' +
 		'es_draft_accept_rate ${m.draft_accept_rate:.4f}\n' +
-		'es_gs_hits_total ${m.gs_hits}\n' +
+		'# NOTE *_by_source labels carry the per-round MERGED draft source (merge_drafts\n' +
+		'# winner, scheduler j.last_draft_source), not the per-candidate origin: losing\n' +
+		'# sources\' candidates price under the winning label. Sufficient for >=2-source\n' +
+		'# share gating; not for loser-skip pricing.\n'
+	for i, nm in src_names {
+		out += 'es_draft_accepted_by_source_total{source="${nm}"} ${m.acc_src_a[i]}\n'
+	}
+	for i, nm in src_names {
+		out += 'es_draft_proposed_by_source_total{source="${nm}"} ${m.acc_src_w[i]}\n'
+	}
+	out += 'es_gs_lookup_hits_total ${m.gs_hits}\n' +
 		'es_gs_misses_total ${m.gs_misses}\n' +
+		'es_gs_chain_tokens_total ${m.gs_chain_tokens}\n' +
+		'# es_gs_hit_rate post-rider = per-lookup probability [0,1] (pre-rider wire mixed\n' +
+		'# chain-TOKENS over LOOKUP-COUNT — QA-GATES §6 erratum).\n' +
+		'es_gs_hit_rate ${gs_rate:.4f}\n' +
 		'es_replay_hits_total ${m.replay_hits}\n' +
 		'es_rewinds_total ${m.rewinds}\n' +
 		'es_xpool_evictions_total ${m.xpool_evictions}\n' +
 		'es_xpool_restores_total ${m.xpool_restores}\n' +
 		'es_last_graph_bucket ${m.last_graph_bucket}\n' +
-		'es_mtp_skipped_steps_total ${m.mtp_skipped_steps}\n' +
-		'es_config_epoch ${m.config_epoch}\n'
+		'es_mtp_skipped_steps_total ${m.mtp_skipped_steps}\n'
+	return out
 }
