@@ -61,6 +61,31 @@ __global__ void moe_route_prune_kernel(
     }
 }
 
+__global__ void moe_weighted_accum_kernel(
+    const half* __restrict__ hidden,
+    const half* __restrict__ expert_weights,
+    const int32_t* __restrict__ expert_ids,
+    const float* __restrict__ routing_w,
+    half* __restrict__ out,
+    int32_t hidden_dim,
+    int32_t top_k)
+{
+    int row = blockIdx.x;
+    int d = threadIdx.x;
+    if (d >= hidden_dim) return;
+
+    float hval = __half2float(hidden[(int64_t)row * hidden_dim + d]);
+    float acc = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        int eid = expert_ids[(int64_t)row * top_k + k];
+        float rw = routing_w[(int64_t)row * top_k + k];
+        if (eid < 0 || rw == 0.0f) continue;
+        float ew = expert_weights ? __half2float(expert_weights[(int64_t)eid * hidden_dim + d]) : 1.0f;
+        acc += hval * ew * rw;
+    }
+    out[(int64_t)row * hidden_dim + d] = __float2half(acc);
+}
+
 }  // namespace
 
 extern "C" {
@@ -70,8 +95,9 @@ es_status_t es_moe_route_and_gemv(
     void* out, int32_t rows, int32_t hidden_dim, int32_t num_experts,
     int32_t top_k, float conf_prune_thresh, es_stream_t stream)
 {
-    (void)hidden; (void)expert_weights; (void)out; (void)hidden_dim;
-    if (!router_logits || rows <= 0 || num_experts <= 0 || top_k <= 0) return ES_ERR_INVALID_ARG;
+    if (!hidden || !router_logits || !out || rows <= 0 || hidden_dim <= 0 || num_experts <= 0 || top_k <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
     int32_t* d_ids = nullptr;
     float* d_wts = nullptr;
     if (cudaMallocAsync(&d_ids, (size_t)rows * top_k * sizeof(int32_t), (cudaStream_t)stream) != cudaSuccess)
@@ -82,6 +108,9 @@ es_status_t es_moe_route_and_gemv(
     }
     moe_route_prune_kernel<<<(unsigned)rows, 1, 0, (cudaStream_t)stream>>>(
         (const float*)router_logits, d_ids, d_wts, num_experts, top_k, conf_prune_thresh);
+    int threads = hidden_dim < 1024 ? hidden_dim : 1024;
+    moe_weighted_accum_kernel<<<(unsigned)rows, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        (const half*)hidden, (const half*)expert_weights, d_ids, d_wts, (half*)out, hidden_dim, top_k);
     cudaFreeAsync(d_ids, (cudaStream_t)stream);
     cudaFreeAsync(d_wts, (cudaStream_t)stream);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;

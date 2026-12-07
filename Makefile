@@ -16,7 +16,7 @@ build:
 build-cuda:
 	@mkdir -p bin
 	$(NVCC) -O3 -std=c++20 --shared -Xcompiler -fPIC -arch=$(CUDA_ARCH) -I kernels/include \
-		kernels/cuda/es_nvfp4_sealkv.cu kernels/cuda/es_gdn_staged.cu \
+		kernels/cuda/es_gemv.cu kernels/cuda/es_nvfp4_sealkv.cu kernels/cuda/es_gdn_staged.cu \
 		kernels/cuda/es_moe_route.cu kernels/cuda/es_gr_mix.cu kernels/cuda/es_qsa_topk.cu \
 		-o bin/libes_kernels.so
 
