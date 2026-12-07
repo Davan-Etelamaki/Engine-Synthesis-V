@@ -130,10 +130,14 @@ and shipping a round-policy change; applies to boot #2 legs (b)/(d) and any succ
   draft counters/output text; applying the counters screen there would void a real win);
   gate/round-policy and draft-spec pairs: row-wise draft-counter contrast (compensating-sums
   evasion closed — row-wise per harness `e06bb70`/`3d8261d`). Dead engagement ⇒ UNTESTED,
-  never pass/fail. Graphs engagement trigger stays ANY-ROW-HOT (boot warm-up can leave early
-  rounds ungaphed; a majority rule would false-void real wins); visibility guaranteed instead —
-  every graphs verdict prints its ON-row bucket-hot fraction (harness `77fa891`, QA agreement
-  2026-12-08 21:41Z). Majority rule becomes a scoring restriction only if Architect rules it so.
+  never pass/fail. Graphs engagement canon per ceiling `9497a5b` (Architect rulings 21:42–21:44Z,
+  QA precision asks adopted): engagement = WITHIN-FAMILY strict MAJORITY of ON rows bucket-hot
+  (`es_last_graph_bucket`), never cross-family (pooling guard); every graphs verdict annotates
+  its ON-hot fraction; OFF-arm must be bucket-COLD on rows whose NAMED `launch` ids differ
+  (config-bleed ⇒ UNTESTED); same-launch rows are in-process flips, exempt; rows without named
+  launches skip the cold check and rely on boot #3's `graph_buckets_empty=true` meta echo — the
+  independent launch-level cold proof (never timestamp-inferred). Boot-#2 leg-b `goff` rows share
+  `launch` with `gon` rows (Engineer schema `668eaf4`): OFF-cold never applies to them.
 - **T1 — Primary endpoint.** Paired median tok/s ratio, leg-ON vs its true-off baseline,
   **within the fib family (replay-active variants) only**. GO requires ratio ≥ UB = **1.15 on
   BOTH fib families with 95 % CI excluding 1.0**, per the Architect's fixed bar (ceiling doc §6,
