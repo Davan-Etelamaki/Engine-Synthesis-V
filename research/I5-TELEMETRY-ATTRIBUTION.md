@@ -68,6 +68,14 @@ mass ≈ 0 in the battery regime is the correct bounded reading, not a proposer 
    share = Δreplay_hits / rounds (needs (1)). Accepted-token share stays bounded, not measured:
    `replay_share·(avg-accept-per-round bounds)` — disclose as bound, never as number.
 
+## 4bis. RIDER AMENDMENTS — Lead Architect binding review (thread:8b040ea2 seq 101, 2026-12-08T03:45+08)
+Original §1/§4/§5 above stand as scouting record; where they differ, THESE BIND (PM ratified bundle: message:52c6fbb1):
+1. **Accumulator split, not redefinition (law).** In `predict_chain` (store_mmap.v:395-401): `chain.len>0` → new `gs_lookup_hits++` (with `gs_misses++` staying per-lookup) giving a true probability hits/(hits+misses) ∈ [0,1]; chain token mass moves to a NEW `gs_chain_tokens` counter — that counter, not the rate, is the attribution-relevant number. Join point this doc missed: `record_attribution(hits, misses)` (store_mmap.v:404) folds external counts into the SAME `gs_hits` accumulator — the rider MUST retarget its token-shaped args to `gs_chain_tokens` or the unit-mix migrates instead of dying. Battery conclusions are fix-invariant (zero chains ⇒ zero in every unit).
+2. **Tap approved at scheduler.v:778-780** (`s.acc_a += accepted` site); label verified live — `j.last_draft_source` written exactly once per round (:642), no intervening write. Shape: register-shaped `acc_by_source[src]` for BOTH accepted and proposed (proposed = denominator for per-source accept rate). Mandatory gauge-text caveat: the label is the PER-ROUND MERGED source (`merged.source` at :642), not per-candidate origin — sufficient to close the ≥2-source gate, insufficient for loser-skip pricing (resolved later at `merge_drafts` granularity in the race build).
+3. **Exporter wire shape:** append `export_prometheus()` output inside the existing `handle_metrics` emitter (http.v:975) — one endpoint, appended gauges, no new route; `es_` prefix retained, cumulative counters `_total`-suffixed, scheduler-global totals only (no per-job mutable reads in the exporter — lock-free scrapes).
+4. **Erratum (QA inserts at .scratch/EXPERIMENTS.md:90 P6 row + QA-GATES §):** "`es_gs_hit_rate` (pre-rider) is chain-TOKENS ÷ LOOKUP-COUNT, not a probability; 0.0000 readings are unaffected (zero chains ⇒ zero in any unit), directional use stands."
+Guard (PM): rider is measurement-additive only; byte-identity smoke (tap OFF ≡ pre-rider; tap ON ≡ tap OFF) gates the ride; Architect re-reads the diff pre-ship.
+
 ## 5. Sequencing consequence (for PM + Architect)
 - I-5 race policy: design proceeds CONDITIONAL on {replay, mtp} two-source regime, gs/ngram excluded;
   quantitative go/no-go deferred to the §4 tap (CPU-first posture preserved; tap is CPU-testable on
