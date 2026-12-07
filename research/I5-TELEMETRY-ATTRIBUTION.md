@@ -174,3 +174,24 @@ and shipping a round-policy change; applies to boot #2 legs (b)/(d) and any succ
   estimated forward savings per eliminated round; expectation set LOW accordingly.
 - **Amendment clause.** Any threshold edit after boot-#2 pull lands re-labels claims that
   depend on the edited threshold as exploratory in every ledger line.
+
+---
+
+## 9. Pull-day runbook (sequence pinned 21:58Z; all thresholds above, no new numbers)
+
+1. RED-first: `python3 proofs/score_arm_set.py --selftest` at certified hash `4c4d4ec` → exit 0
+   before any pull data touched; plus `d2e5ac7` regression (`/tmp/post_rider_arm/runs.jsonl`) exit 0.
+2. Engineer's `qa_boot_pull.sh` rc recorded in-ledger (QA rig `040c863` + `bc5c71a` auto-discover)
+   → pull dirs `proofs/boot2_phase1/`, `proofs/boot3_graphoff/`.
+3. Score per armed pair-set: leg-(a) byte-identity vs `d2e5ac7` (zero tolerance); leg-(b) gate C-A-C
+   paired medians vs bar 1.15 both families + anchors V1 ≥ ~436 / V2 ≥ ~441 + rewind guard
+   ≤ 1.28×1.10 conjunctive; leg-(c) graphs pair bar 1.30 with engagement per §6/§9497a5b
+   (within-family majority-hot, fraction annotated, named-cross-launch OFF-cold, in-process exempt);
+   leg-(d) ≤ 0.65 tok AND dt-loss ≤ 3 % (stricter-of-two). Taxonomy per §8 (REJECT / UNTESTED /
+   PASS / REAL-BUT-SUB-BAR / REALNESS-UNCONFIRMED), per-family grading, REQUIRED never averaged.
+4. Aggregate rule (Architect `message:f0ce9706`): missing/unengaged required family in `grades`
+   ⇒ UNTESTED toward both-families bar regardless of `overall` print.
+5. Tally feed to PM: legs graded + taxonomy labels + ON-hot fractions + exclusions; 2-UNTESTED
+   moves only on graded PASS; one in-window re-run slot reserved for any REALNESS-UNCONFIRMED.
+6. Post-verdict chain: I-5 race go/no-go (mine, §8 T-table) → I-4 replay (`df1d9cc`+`b3b48e1`)
+   → I-8 un-park recommendation if ≥2 non-trivial sources in by-source shares.
