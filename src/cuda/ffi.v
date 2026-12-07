@@ -67,6 +67,7 @@ pub mut:
 }
 
 fn C.es_gemv_exl3(x voidptr, w_packed voidptr, scales voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_per_weight i32, codebook_id i32, stream voidptr) int
+fn C.es_gemv_exl3_had(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_per_weight i32, codebook_id i32, stream voidptr) int
 fn C.es_gemv_nvfp4(x voidptr, w_packed voidptr, w_scales_e4m3 voidptr, global_scale f32, y voidptr, rows i32, k_dim i32, n_dim i32, stream voidptr) int
 fn C.es_sealkv_seal_page(k_fp16 voidptr, v_fp16 voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, num_pages i32, page_size i32, num_kv_heads i32, head_dim i32, d_page_ids &i32, stream voidptr) int
 fn C.es_nvfp4_paged_attn_decode(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, out voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, stream voidptr) int
@@ -83,6 +84,18 @@ fn C.es_kv_append_nvfp4(k_new voidptr, v_new voidptr, k_nvfp4 voidptr, k_scales_
 fn C.es_qsa_stage_and_pool(k_new voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_pooled_e4m3 voidptr, d_seqlens &i32, d_block_table &i32, bsz i32, new_tokens i32, max_seq_pages i32, max_blocks i32, num_kv_heads i32, head_dim i32, page_size i32, cr i32, stream voidptr) int
 fn C.es_sample_top_k_p(logits &f32, d_history &i32, d_hist_lens &i32, d_out_tokens &i32, d_out_logprobs &f32, bsz i32, vocab_size i32, history_stride i32, temperature f32, top_k i32, top_p f32, rep_penalty f32, freq_penalty f32, pres_penalty f32, rng_seed u64, stream voidptr) int
 fn C.es_mtp_draft_step(hidden voidptr, tok_emb voidptr, proj_w voidptr, norm_w voidptr, lm_head_w voidptr, next_hidden_out voidptr, logits_out &f32, draft_tok_out &i32, bsz i32, hidden_dim i32, vocab_size i32, rms_eps f32, stream voidptr) int
+fn C.es_embed_lookup_f16(d_token_ids &i32, embed_w voidptr, out voidptr, rows i32, hidden_dim i32, vocab_size i32, stream voidptr) int
+fn C.es_residual_add_f16(dst voidptr, addend voidptr, elems i32, stream voidptr) int
+fn C.es_rmsnorm_per_head_f16(x voidptr, weight voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, stream voidptr) int
+fn C.es_cast_f16_to_f32(src voidptr, dst &f32, elems i32, stream voidptr) int
+fn C.es_hc_expand_f32(x_f16 voidptr, streams_f32 &f32, rows i32, hidden_dim i32, hc_mult i32, stream voidptr) int
+fn C.es_gr_mix_f32(streams_f32 &f32, hc_norm_w voidptr, down_w voidptr, up_w voidptr, inject_w voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream voidptr) int
+fn C.es_gr_apply_f32(streams_f32 &f32, sub_f16 voidptr, post_w &f32, rows i32, hidden_dim i32, hc_mult i32, stream voidptr) int
+fn C.es_hc_collapse_f16(streams_f32 &f32, hc_norm_w voidptr, down_w voidptr, up_w voidptr, rms_eps f32, out_f16 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream voidptr) int
+fn C.es_attn_sigmoid_gate_f16(q_interleaved voidptr, attn_in voidptr, attn_out voidptr, rows i32, num_q_heads i32, head_dim i32, stream voidptr) int
+fn C.es_gdn_gated_rmsnorm_f16(x_f16 voidptr, weight_f16 voidptr, z_f16 voidptr, out_f16 voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, is_sigmoid i32, stream voidptr) int
+fn C.es_moe_topk_f32(hidden_f16 voidptr, gate_w_f16 voidptr, out_expert_ids &i32, out_weights &f32, out_shared_gate &f32, shared_gate_w_f16 voidptr, rows i32, hidden_dim i32, num_experts i32, top_k i32, conf_prune_thresh f32, stream voidptr) int
+fn C.es_moe_experts_exl3(hidden_f16 voidptr, d_expert_ids &i32, d_weights &f32, d_gate_trellis &voidptr, d_gate_suh &voidptr, d_gate_svh &voidptr, d_up_trellis &voidptr, d_up_suh &voidptr, d_up_svh &voidptr, d_down_trellis &voidptr, d_down_suh &voidptr, d_down_svh &voidptr, scratch voidptr, out_f16 voidptr, rows i32, hidden_dim i32, inter_dim i32, top_k i32, bpw i32, cb i32, stream voidptr) int
 
 pub fn is_cuda_enabled() bool {
 	$if cuda ? {
@@ -284,6 +297,10 @@ pub fn gemv_exl3(x voidptr, w_packed voidptr, scales voidptr, y voidptr, rows i3
 	return C.es_gemv_exl3(x, w_packed, scales, y, rows, k_dim, n_dim, bits_per_weight, codebook_id, stream)
 }
 
+pub fn gemv_exl3_had(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_per_weight i32, codebook_id i32, stream Stream) int {
+	return C.es_gemv_exl3_had(x, trellis, suh, svh, work_x, y, rows, k_dim, n_dim, bits_per_weight, codebook_id, stream)
+}
+
 pub fn gemv_nvfp4(x voidptr, w_packed voidptr, w_scales_e4m3 voidptr, global_scale f32, y voidptr, rows i32, k_dim i32, n_dim i32, stream Stream) int {
 	return C.es_gemv_nvfp4(x, w_packed, w_scales_e4m3, global_scale, y, rows, k_dim, n_dim, stream)
 }
@@ -346,6 +363,54 @@ pub fn sample_top_k_p(logits &f32, d_history &i32, d_hist_lens &i32, d_out_token
 
 pub fn mtp_draft_step(hidden voidptr, tok_emb voidptr, proj_w voidptr, norm_w voidptr, lm_head_w voidptr, next_hidden_out voidptr, logits_out &f32, draft_tok_out &i32, bsz i32, hidden_dim i32, vocab_size i32, rms_eps f32, stream Stream) int {
 	return C.es_mtp_draft_step(hidden, tok_emb, proj_w, norm_w, lm_head_w, next_hidden_out, logits_out, draft_tok_out, bsz, hidden_dim, vocab_size, rms_eps, stream)
+}
+
+pub fn embed_lookup_f16(d_token_ids &i32, embed_w voidptr, out voidptr, rows i32, hidden_dim i32, vocab_size i32, stream Stream) int {
+	return C.es_embed_lookup_f16(d_token_ids, embed_w, out, rows, hidden_dim, vocab_size, stream)
+}
+
+pub fn residual_add_f16(dst voidptr, addend voidptr, elems i32, stream Stream) int {
+	return C.es_residual_add_f16(dst, addend, elems, stream)
+}
+
+pub fn rmsnorm_per_head_f16(x voidptr, weight voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, stream Stream) int {
+	return C.es_rmsnorm_per_head_f16(x, weight, rows, num_heads, head_dim, eps, unit_offset, stream)
+}
+
+pub fn cast_f16_to_f32(src voidptr, dst &f32, elems i32, stream Stream) int {
+	return C.es_cast_f16_to_f32(src, dst, elems, stream)
+}
+
+pub fn hc_expand_f32(x_f16 voidptr, streams_f32 &f32, rows i32, hidden_dim i32, hc_mult i32, stream Stream) int {
+	return C.es_hc_expand_f32(x_f16, streams_f32, rows, hidden_dim, hc_mult, stream)
+}
+
+pub fn gr_mix_f32(streams_f32 &f32, hc_norm_w voidptr, down_w voidptr, up_w voidptr, inject_w voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream Stream) int {
+	return C.es_gr_mix_f32(streams_f32, hc_norm_w, down_w, up_w, inject_w, rms_eps, post_out, mixed_f16, dots_f32, rows, hidden_dim, hc_mult, lowrank, stream)
+}
+
+pub fn gr_apply_f32(streams_f32 &f32, sub_f16 voidptr, post_w &f32, rows i32, hidden_dim i32, hc_mult i32, stream Stream) int {
+	return C.es_gr_apply_f32(streams_f32, sub_f16, post_w, rows, hidden_dim, hc_mult, stream)
+}
+
+pub fn hc_collapse_f16(streams_f32 &f32, hc_norm_w voidptr, down_w voidptr, up_w voidptr, rms_eps f32, out_f16 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream Stream) int {
+	return C.es_hc_collapse_f16(streams_f32, hc_norm_w, down_w, up_w, rms_eps, out_f16, rows, hidden_dim, hc_mult, lowrank, stream)
+}
+
+pub fn attn_sigmoid_gate_f16(q_interleaved voidptr, attn_in voidptr, attn_out voidptr, rows i32, num_q_heads i32, head_dim i32, stream Stream) int {
+	return C.es_attn_sigmoid_gate_f16(q_interleaved, attn_in, attn_out, rows, num_q_heads, head_dim, stream)
+}
+
+pub fn gdn_gated_rmsnorm_f16(x_f16 voidptr, weight_f16 voidptr, z_f16 voidptr, out_f16 voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, is_sigmoid i32, stream Stream) int {
+	return C.es_gdn_gated_rmsnorm_f16(x_f16, weight_f16, z_f16, out_f16, rows, num_heads, head_dim, eps, unit_offset, is_sigmoid, stream)
+}
+
+pub fn moe_topk_f32(hidden_f16 voidptr, gate_w_f16 voidptr, out_expert_ids &i32, out_weights &f32, out_shared_gate &f32, shared_gate_w_f16 voidptr, rows i32, hidden_dim i32, num_experts i32, top_k i32, conf_prune_thresh f32, stream Stream) int {
+	return C.es_moe_topk_f32(hidden_f16, gate_w_f16, out_expert_ids, out_weights, out_shared_gate, shared_gate_w_f16, rows, hidden_dim, num_experts, top_k, conf_prune_thresh, stream)
+}
+
+pub fn moe_experts_exl3(hidden_f16 voidptr, d_expert_ids &i32, d_weights &f32, d_gate_trellis &voidptr, d_gate_suh &voidptr, d_gate_svh &voidptr, d_up_trellis &voidptr, d_up_suh &voidptr, d_up_svh &voidptr, d_down_trellis &voidptr, d_down_suh &voidptr, d_down_svh &voidptr, scratch voidptr, out_f16 voidptr, rows i32, hidden_dim i32, inter_dim i32, top_k i32, bpw i32, cb i32, stream Stream) int {
+	return C.es_moe_experts_exl3(hidden_f16, d_expert_ids, d_weights, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, d_down_trellis, d_down_suh, d_down_svh, scratch, out_f16, rows, hidden_dim, inter_dim, top_k, bpw, cb, stream)
 }
 
 // CUDA Graph bucket capture & replay runner keyed by (bucket_rows, max_seq_pages)

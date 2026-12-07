@@ -52,29 +52,59 @@ pub:
 
 pub struct ModelConfig {
 pub:
-	arch                    string
-	model_type              string
-	num_hidden_layers       int
-	num_attention_heads     int
-	num_key_value_heads     int
-	head_dim                int
-	rotary_dim              int
-	hidden_size             int
-	intermediate_size       int
-	moe_intermediate_size   int
-	num_experts             int
-	num_experts_per_tok     int
-	full_attention_interval int = 4
-	linear_num_key_heads    int
-	linear_num_value_heads  int
-	linear_key_head_dim     int
-	linear_value_head_dim   int
-	vocab_size              int
-	max_position_embeddings int
-	rms_norm_eps            f32 = 1e-6
-	rope_theta              f32 = 1000000.0
-	partial_rotary_factor   f32 = 1.0
-	mtp_num_hidden_layers   int
+	arch                           string
+	model_type                     string
+	num_hidden_layers              int
+	num_attention_heads            int
+	num_key_value_heads            int
+	head_dim                       int
+	rotary_dim                     int
+	hidden_size                    int
+	intermediate_size              int
+	moe_intermediate_size          int
+	shared_expert_intermediate_size int
+	num_experts                    int
+	num_experts_per_tok            int
+	full_attention_interval        int = 4
+	linear_num_key_heads           int
+	linear_num_value_heads         int
+	linear_key_head_dim            int
+	linear_value_head_dim          int
+	linear_conv_kernel_dim         int = 4
+	vocab_size                     int
+	max_position_embeddings        int
+	original_max_position_embeddings int
+	rms_norm_eps                   f32 = 1e-6
+	rope_theta                     f32 = 1000000.0
+	rope_factor                    f32 = 1.0
+	partial_rotary_factor          f32 = 1.0
+	hc_count                       int = 4
+	hc_lowrank                     int = 320
+	output_gate_type               string = 'silu'
+	indexer_n_heads                int
+	indexer_kv_heads               int = 1
+	indexer_head_dim               int
+	indexer_budget                 int
+	indexer_compress_ratio         int = 4
+	ple_layer_ids                  []int
+	ple_embed_dim                  int
+	ple_conv_kernel_size           int = 4
+	ngram_size                     int = 3
+	heads_per_ngram                int = 8
+	eos_token_id                   int = 248044
+	image_token_id                 int = 248056
+	mtp_num_hidden_layers          int
+	mtp_use_dedicated_embeddings   bool
+	layer_types                    []string
+}
+
+pub struct PleShardLoc {
+pub:
+	name      string
+	offset    u64
+	length    u64
+	num_rows  i64
+	row_words int
 }
 
 pub struct ModelManifest {
@@ -93,20 +123,37 @@ pub:
 	hot_rows_cap  int
 	markov_active bool
 pub mut:
-	file_open     bool
-	fd            os.File
-	hot_cache     map[u32][]u8
-	hot_freq      map[u32]u32
-	hot_tick      map[u32]u64
-	vram_hot_ptrs map[u32]voidptr
-	tick          u64
-	markov_counts map[u32]map[u32]u32
-	markov_top    map[u32][]u32
-	hot_hits      u64
-	vram_hits     u64
-	disk_reads    u64
-	evictions     u64
-	prefetched    u64
+	file_open         bool
+	fd                os.File
+	hot_cache         map[u32][]u8
+	hot_freq          map[u32]u32
+	hot_tick          map[u32]u64
+	vram_hot_ptrs     map[u32]voidptr
+	tick              u64
+	markov_counts     map[u32]map[u32]u32
+	markov_top        map[u32][]u32
+	hot_hits          u64
+	vram_hits         u64
+	disk_reads        u64
+	evictions         u64
+	prefetched        u64
+	ple_prefix        string
+	metadata_loaded   bool
+	ngram_size        int = 3
+	heads_per_ngram   int = 8
+	num_heads         int = 16
+	head_dim          int = 160
+	eos_token_id      i64 = 248044
+	row_words         int = 31
+	row_bytes         int = 62
+	trellis_k         int = 3
+	rows_per_shard    i64
+	total_rows        i64
+	shards            []PleShardLoc
+	head_vocab_sizes  []i64
+	head_offsets      []i64
+	layer_multipliers []i64
+	head_bias_f16     []u16
 }
 
 pub fn open_safetensors_header(path string) !SafetensorsFile {
@@ -172,16 +219,92 @@ pub fn load_model_config(dir string) !ModelConfig {
 	arch := if archs.len > 0 { archs[0].str() } else { 'unknown' }
 	model_type := root['model_type'] or { json2.Any('unknown') }.str()
 	tc := if 'text_config' in root { root['text_config'] or { json2.Any(root) }.as_map() } else { root }
+	rp := if 'rope_parameters' in tc {
+		tc['rope_parameters'] or { json2.Any(map[string]json2.Any{}) }.as_map()
+	} else {
+		map[string]json2.Any{}
+	}
 	head_dim := (tc['head_dim'] or { json2.Any(0) }).int()
-	partial_rot := (tc['partial_rotary_factor'] or { json2.Any(1.0) }).f32()
+	partial_rot := if 'partial_rotary_factor' in tc {
+		tc['partial_rotary_factor'] or { json2.Any(1.0) }.f32()
+	} else if 'partial_rotary_factor' in rp {
+		rp['partial_rotary_factor'] or { json2.Any(1.0) }.f32()
+	} else {
+		f32(1.0)
+	}
 	rot_dim := if head_dim > 0 {
 		int(f32(head_dim) * partial_rot)
 	} else {
 		0
 	}
 	rms_eps := (tc['rms_norm_eps'] or { json2.Any(1e-6) }).f32()
-	rope_theta := (tc['rope_theta'] or { json2.Any(1000000.0) }).f32()
+	rope_theta := if 'rope_theta' in tc {
+		tc['rope_theta'] or { json2.Any(1000000.0) }.f32()
+	} else if 'rope_theta' in rp {
+		rp['rope_theta'] or { json2.Any(1000000.0) }.f32()
+	} else {
+		f32(1000000.0)
+	}
+	rope_factor := if 'factor' in rp {
+		rp['factor'] or { json2.Any(1.0) }.f32()
+	} else if 'rope_factor' in tc {
+		tc['rope_factor'] or { json2.Any(1.0) }.f32()
+	} else {
+		f32(1.0)
+	}
+	orig_max_pos := if 'original_max_position_embeddings' in rp {
+		rp['original_max_position_embeddings'] or { json2.Any(0) }.int()
+	} else {
+		(tc['original_max_position_embeddings'] or { json2.Any(0) }).int()
+	}
 	fai := (tc['full_attention_interval'] or { json2.Any(4) }).int()
+	hc_count := (tc['hc_count'] or { json2.Any(4) }).int()
+	hc_lowrank := (tc['hc_lowrank'] or { json2.Any(320) }).int()
+	idx_kv := (tc['indexer_kv_heads'] or { json2.Any(1) }).int()
+	idx_cr := (tc['indexer_compress_ratio'] or { json2.Any(4) }).int()
+	ple_conv := (tc['ple_conv_kernel_size'] or { json2.Any(4) }).int()
+	ngram_sz := (tc['ngram_size'] or { json2.Any(3) }).int()
+	heads_pg := (tc['heads_per_ngram'] or { json2.Any(8) }).int()
+	l_conv := (tc['linear_conv_kernel_dim'] or { json2.Any(4) }).int()
+	mut ple_ids := []int{}
+	if 'ple_layer_ids' in tc {
+		arr := tc['ple_layer_ids'] or { json2.Any([]json2.Any{}) }.as_array()
+		for item in arr {
+			ple_ids << item.int()
+		}
+	}
+	mut layer_types := []string{}
+	if 'layer_types' in tc {
+		arr := tc['layer_types'] or { json2.Any([]json2.Any{}) }.as_array()
+		for item in arr {
+			layer_types << item.str()
+		}
+	}
+	mut eos_id := 248044
+	if 'eos_token_id' in tc {
+		ev := tc['eos_token_id'] or { json2.Any(248044) }
+		arr := ev.as_array()
+		if arr.len > 0 {
+			eos_id = arr[0].int()
+		} else {
+			v := ev.int()
+			if v > 0 {
+				eos_id = v
+			}
+		}
+	}
+	img_tok := if 'image_token_id' in root {
+		(root['image_token_id'] or { json2.Any(248056) }).int()
+	} else {
+		(tc['image_token_id'] or { json2.Any(248056) }).int()
+	}
+	hidden_sz := (tc['hidden_size'] or { json2.Any(0) }).int()
+	ple_edim := (tc['ple_embed_dim'] or { json2.Any(hidden_sz) }).int()
+	gate_type := if 'output_gate_type' in tc {
+		tc['output_gate_type'] or { json2.Any('silu') }.str()
+	} else {
+		'silu'
+	}
 	return ModelConfig{
 		arch: arch
 		model_type: model_type
@@ -190,9 +313,10 @@ pub fn load_model_config(dir string) !ModelConfig {
 		num_key_value_heads: (tc['num_key_value_heads'] or { json2.Any(0) }).int()
 		head_dim: head_dim
 		rotary_dim: if rot_dim > 0 { rot_dim } else { head_dim }
-		hidden_size: (tc['hidden_size'] or { json2.Any(0) }).int()
+		hidden_size: hidden_sz
 		intermediate_size: (tc['intermediate_size'] or { json2.Any(0) }).int()
 		moe_intermediate_size: (tc['moe_intermediate_size'] or { json2.Any(0) }).int()
+		shared_expert_intermediate_size: (tc['shared_expert_intermediate_size'] or { json2.Any(0) }).int()
 		num_experts: (tc['num_experts'] or { json2.Any(0) }).int()
 		num_experts_per_tok: (tc['num_experts_per_tok'] or { json2.Any(0) }).int()
 		full_attention_interval: if fai > 0 { fai } else { 4 }
@@ -200,12 +324,32 @@ pub fn load_model_config(dir string) !ModelConfig {
 		linear_num_value_heads: (tc['linear_num_value_heads'] or { json2.Any(0) }).int()
 		linear_key_head_dim: (tc['linear_key_head_dim'] or { json2.Any(0) }).int()
 		linear_value_head_dim: (tc['linear_value_head_dim'] or { json2.Any(0) }).int()
+		linear_conv_kernel_dim: if l_conv > 0 { l_conv } else { 4 }
 		vocab_size: (tc['vocab_size'] or { json2.Any(0) }).int()
 		max_position_embeddings: (tc['max_position_embeddings'] or { json2.Any(0) }).int()
+		original_max_position_embeddings: orig_max_pos
 		rms_norm_eps: if rms_eps > 0 { rms_eps } else { f32(1e-6) }
 		rope_theta: if rope_theta > 1.0 { rope_theta } else { f32(1000000.0) }
+		rope_factor: if rope_factor > 0.0 { rope_factor } else { f32(1.0) }
 		partial_rotary_factor: if partial_rot > 0.0 { partial_rot } else { f32(1.0) }
+		hc_count: if hc_count > 0 { hc_count } else { 4 }
+		hc_lowrank: if hc_lowrank > 0 { hc_lowrank } else { 320 }
+		output_gate_type: gate_type
+		indexer_n_heads: (tc['indexer_n_heads'] or { json2.Any(0) }).int()
+		indexer_kv_heads: if idx_kv > 0 { idx_kv } else { 1 }
+		indexer_head_dim: (tc['indexer_head_dim'] or { json2.Any(0) }).int()
+		indexer_budget: (tc['indexer_budget'] or { json2.Any(0) }).int()
+		indexer_compress_ratio: if idx_cr > 0 { idx_cr } else { 4 }
+		ple_layer_ids: ple_ids
+		ple_embed_dim: if ple_edim > 0 { ple_edim } else { hidden_sz }
+		ple_conv_kernel_size: if ple_conv > 0 { ple_conv } else { 4 }
+		ngram_size: if ngram_sz > 0 { ngram_sz } else { 3 }
+		heads_per_ngram: if heads_pg > 0 { heads_pg } else { 8 }
+		eos_token_id: eos_id
+		image_token_id: img_tok
 		mtp_num_hidden_layers: (tc['mtp_num_hidden_layers'] or { json2.Any(0) }).int()
+		mtp_use_dedicated_embeddings: (tc['mtp_use_dedicated_embeddings'] or { json2.Any(false) }).bool()
+		layer_types: layer_types
 	}
 }
 
@@ -311,6 +455,13 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 	if w := m.find_tensor('${base_name}.trellis') {
 		raw_b := if w.meta.shape.len >= 3 { int(w.meta.shape[2]) } else { 64 }
 		bpw := if raw_b > 16 && raw_b % 16 == 0 { raw_b / 16 } else { raw_b }
+		cb_id := if _ := m.find_tensor('${base_name}.mul1') {
+			2
+		} else if _ := m.find_tensor('${base_name}.mcg') {
+			1
+		} else {
+			0
+		}
 		return QuantTensorDesc{
 			base_name: base_name
 			fmt: .exl3
@@ -319,7 +470,7 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 			suh: m.find_tensor('${base_name}.suh')
 			svh: m.find_tensor('${base_name}.svh')
 			bits_per_weight: if bpw > 0 && bpw <= 16 { bpw } else { 4 }
-			codebook_id: 1
+			codebook_id: cb_id
 		}
 	}
 	if w := m.find_tensor('${base_name}.q_weight') {
@@ -366,6 +517,19 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 			fmt: fmt
 			weight: w
 			scales: m.find_tensor('${base_name}.weight_scale_inv')
+		}
+	}
+	// 4. Direct raw tensor name (e.g. linear_attn.A_log, linear_attn.dt_bias)
+	if w := m.find_tensor(base_name) {
+		fmt := match w.meta.dtype {
+			'BF16' { QuantFormat.bf16 }
+			'F8_E4M3' { QuantFormat.fp8_e4m3 }
+			else { QuantFormat.fp16 }
+		}
+		return QuantTensorDesc{
+			base_name: base_name
+			fmt: fmt
+			weight: w
 		}
 	}
 	return none
@@ -532,4 +696,281 @@ pub fn (mut p PleTable) prefetch_next(prev_tok u32, row_bytes int) int {
 		loaded++
 	}
 	return loaded
+}
+
+fn read_le_i64_array(raw []u8) []i64 {
+	n := raw.len / 8
+	mut out := []i64{cap: n}
+	for i := 0; i < n; i++ {
+		v := binary.little_endian_u64(raw[i * 8..i * 8 + 8])
+		out << i64(v)
+	}
+	return out
+}
+
+fn read_le_u16_array(raw []u8) []u16 {
+	n := raw.len / 2
+	mut out := []u16{cap: n}
+	for i := 0; i < n; i++ {
+		out << binary.little_endian_u16(raw[i * 2..i * 2 + 2])
+	}
+	return out
+}
+
+fn ple_f16_to_f32(h u16) f32 {
+	sign := (u32(h) & 0x8000) << 16
+	exp := (u32(h) >> 10) & 0x1F
+	mant := u32(h) & 0x3FF
+	mut bits := u32(0)
+	if exp == 0 {
+		if mant == 0 {
+			bits = sign
+		} else {
+			mut m := mant
+			mut e := u32(127 - 14)
+			for (m & 0x400) == 0 {
+				m <<= 1
+				e--
+			}
+			m &= 0x3FF
+			bits = sign | (e << 23) | (m << 13)
+		}
+	} else if exp == 31 {
+		bits = sign | 0x7F800000 | (mant << 13)
+	} else {
+		bits = sign | ((exp + 112) << 23) | (mant << 13)
+	}
+	return *unsafe { &f32(&bits) }
+}
+
+pub fn (mut p PleTable) load_ple_metadata(manifest &ModelManifest, ngram_size int, heads_per_ngram int, ple_embed_dim int, eos_token_id int) ! {
+	if manifest.ple_path.len == 0 {
+		return error('no ngram_embedding.safetensors path in manifest')
+	}
+	mut ple_shard := SafetensorsFile{}
+	mut found := false
+	for s in manifest.shards {
+		if s.path == manifest.ple_path {
+			ple_shard = s
+			found = true
+			break
+		}
+	}
+	if !found {
+		return error('ple shard not found in manifest: ${manifest.ple_path}')
+	}
+	mut prefix := ''
+	for k, _ in ple_shard.tensors {
+		if k.ends_with('.head_offsets') {
+			prefix = k.all_before('.head_offsets')
+			break
+		}
+	}
+	if prefix.len == 0 {
+		return error('no .head_offsets metadata in ${manifest.ple_path}')
+	}
+	p.ple_prefix = prefix
+	p.ngram_size = if ngram_size > 1 { ngram_size } else { 3 }
+	p.heads_per_ngram = if heads_per_ngram > 0 { heads_per_ngram } else { 8 }
+	p.num_heads = (p.ngram_size - 1) * p.heads_per_ngram
+	p.head_dim = if ple_embed_dim > 0 && p.num_heads > 0 { ple_embed_dim / p.num_heads } else { 160 }
+	p.eos_token_id = i64(eos_token_id)
+
+	off_meta := ple_shard.tensors['${prefix}.head_offsets'] or {
+		return error('missing ${prefix}.head_offsets')
+	}
+	sz_meta := ple_shard.tensors['${prefix}.head_vocab_sizes'] or {
+		return error('missing ${prefix}.head_vocab_sizes')
+	}
+	mul_meta := ple_shard.tensors['${prefix}.layer_multipliers'] or {
+		return error('missing ${prefix}.layer_multipliers')
+	}
+	p.head_offsets = read_le_i64_array(p.read_row_bytes(off_meta.offset, int(off_meta.length))!)
+	p.head_vocab_sizes = read_le_i64_array(p.read_row_bytes(sz_meta.offset, int(sz_meta.length))!)
+	p.layer_multipliers = read_le_i64_array(p.read_row_bytes(mul_meta.offset, int(mul_meta.length))!)
+	if bias_meta := ple_shard.tensors['${prefix}.head_bias'] {
+		p.head_bias_f16 = read_le_u16_array(p.read_row_bytes(bias_meta.offset, int(bias_meta.length))!)
+	}
+
+	mut shards := []PleShardLoc{}
+	mut total := i64(0)
+	mut idx := 0
+	for {
+		sname := '${prefix}.shard_${idx}.trellis'
+		if tm := ple_shard.tensors[sname] {
+			nr := if tm.shape.len >= 1 { tm.shape[0] } else { i64(0) }
+			rw := if tm.shape.len >= 2 { int(tm.shape[1]) } else { 31 }
+			shards << PleShardLoc{
+				name: sname
+				offset: tm.offset
+				length: tm.length
+				num_rows: nr
+				row_words: rw
+			}
+			total += nr
+			idx++
+		} else {
+			break
+		}
+	}
+	if shards.len == 0 {
+		if tm := ple_shard.tensors['${prefix}.trellis'] {
+			nr := if tm.shape.len >= 1 { tm.shape[0] } else { i64(0) }
+			rw := if tm.shape.len >= 2 { int(tm.shape[1]) } else { 31 }
+			shards << PleShardLoc{
+				name: '${prefix}.trellis'
+				offset: tm.offset
+				length: tm.length
+				num_rows: nr
+				row_words: rw
+			}
+			total = nr
+		}
+	}
+	if shards.len == 0 {
+		return error('no shard_N.trellis tensors found under ${prefix}')
+	}
+	p.shards = shards
+	p.rows_per_shard = shards[0].num_rows
+	p.total_rows = total
+	p.row_words = shards[0].row_words
+	p.row_bytes = p.row_words * 2
+	p.trellis_k = if p.head_dim > 0 { (p.row_words - 1) * 16 / p.head_dim } else { 3 }
+	p.metadata_loaded = true
+}
+
+pub fn (p &PleTable) shard_row_offset(global_row i64) !(int, i64, u64) {
+	if !p.metadata_loaded || p.rows_per_shard <= 0 {
+		return error('PLE metadata not loaded')
+	}
+	if global_row < 0 || global_row >= p.total_rows {
+		return error('PLE global row ${global_row} out of range [0..${p.total_rows})')
+	}
+	s_idx := int(global_row / p.rows_per_shard)
+	local := global_row % p.rows_per_shard
+	if s_idx < 0 || s_idx >= p.shards.len || local >= p.shards[s_idx].num_rows {
+		return error('PLE shard index ${s_idx} / local ${local} out of bounds')
+	}
+	rel_off := p.shards[s_idx].offset + u64(local) * u64(p.row_bytes)
+	return s_idx, local, rel_off
+}
+
+pub fn (mut p PleTable) fetch_shard_row(global_row i64) ![]u8 {
+	p.tick++
+	key := u32(global_row)
+	if key in p.vram_hot_ptrs {
+		p.vram_hits++
+	}
+	if cached := p.hot_cache[key] {
+		p.hot_hits++
+		p.hot_freq[key] = (p.hot_freq[key] or { u32(0) }) + 1
+		p.hot_tick[key] = p.tick
+		return cached
+	}
+	_, _, rel_off := p.shard_row_offset(global_row)!
+	buf := p.read_row_bytes(rel_off, p.row_bytes)!
+	if p.hot_rows_cap > 0 {
+		for p.hot_cache.len >= p.hot_rows_cap {
+			p.evict_lru_one()
+		}
+		p.hot_cache[key] = buf
+		p.hot_freq[key] = 1
+		p.hot_tick[key] = p.tick
+	}
+	return buf
+}
+
+// Compute (out_len * num_heads) global table row indices for token_history of length (context_len + out_len).
+pub fn (p &PleTable) compute_ngram_row_ids(token_history []i64) []i64 {
+	ctx := p.ngram_size - 1
+	if !p.metadata_loaded || token_history.len <= ctx || p.num_heads <= 0 {
+		return []i64{}
+	}
+	total_len := token_history.len
+	out_len := total_len - ctx
+	// Precompute previous EOS index strictly before each position.
+	mut prev_eos := []i64{len: total_len, init: i64(-1)}
+	mut last_eos := i64(-1)
+	for pos := 0; pos < total_len; pos++ {
+		prev_eos[pos] = last_eos
+		if token_history[pos] == p.eos_token_id {
+			last_eos = i64(pos)
+		}
+	}
+	mut out := []i64{len: out_len * p.num_heads}
+	for t := 0; t < out_len; t++ {
+		pos := ctx + t
+		pos_in_seg := i64(pos) - (prev_eos[pos] + 1)
+		for ngram := 2; ngram <= p.ngram_size; ngram++ {
+			lo := (ngram - 2) * p.heads_per_ngram
+			hi := lo + p.heads_per_ngram
+			mut mixed := token_history[pos] * p.layer_multipliers[0]
+			for s := 1; s < ngram; s++ {
+				src_tok := if pos_in_seg >= i64(s) && pos >= s {
+					token_history[pos - s]
+				} else {
+					p.eos_token_id
+				}
+				mixed ^= src_tok * p.layer_multipliers[s]
+			}
+			for h := lo; h < hi && h < p.head_vocab_sizes.len && h < p.head_offsets.len; h++ {
+				sz := p.head_vocab_sizes[h]
+				mut rem := if sz > 0 { mixed % sz } else { i64(0) }
+				if rem < 0 {
+					rem += sz
+				}
+				out[t * p.num_heads + h] = rem + p.head_offsets[h]
+			}
+		}
+	}
+	return out
+}
+
+pub fn (p &PleTable) dequant_trellis_row_f32(packed []u8, head_idx int) []f32 {
+	dim := p.head_dim
+	k_bits := p.trellis_k
+	if packed.len < 2 || dim <= 0 || k_bits <= 0 {
+		return []f32{len: dim}
+	}
+	scale_u16 := binary.little_endian_u16(packed[0..2])
+	scale := ple_f16_to_f32(scale_u16)
+	words := p.row_words - 1
+	if words <= 0 || packed.len < (1 + words) * 2 {
+		return []f32{len: dim}
+	}
+	mut stream := []u32{len: words}
+	for w := 0; w < words; w++ {
+		stream[w] = u32(binary.little_endian_u16(packed[(1 + w) * 2..(2 + w) * 2]))
+	}
+	sym_mask := u32((1 << k_bits) - 1)
+	mut symbols := []u32{len: dim}
+	for i := 0; i < dim; i++ {
+		bit := i * k_bits
+		w_idx := bit >> 4
+		w_next := (w_idx + 1) % words
+		window := stream[w_idx] | (stream[w_next] << 16)
+		symbols[i] = (window >> u32(bit & 15)) & sym_mask
+	}
+	k_inv := ple_f16_to_f32(0x1eee)
+	k_bias := ple_f16_to_f32(0xc931)
+	rounds := (15 + k_bits) / k_bits
+	mut out := []f32{len: dim}
+	bias_base := head_idx * dim
+	for i := 0; i < dim; i++ {
+		mut st := u32(0)
+		for j := 0; j < rounds; j++ {
+			src_i := (i - j + dim) % dim
+			st |= symbols[src_i] << u32(j * k_bits)
+		}
+		st &= 0xFFFF
+		prod := st * u32(0x83DCD12D)
+		bsum := (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + ((prod >> 24) & 255)
+		cb_val := f32(1024 + bsum) * k_inv + k_bias
+		mut v := cb_val * scale
+		if bias_base + i < p.head_bias_f16.len {
+			v += ple_f16_to_f32(p.head_bias_f16[bias_base + i])
+		}
+		out[i] = v
+	}
+	return out
 }

@@ -43,6 +43,22 @@ es_status_t es_gemv_exl3(
     int32_t codebook_id,
     es_stream_t stream);
 
+/* Exact EXL3 trellis + 128-element FWHT matmul:
+ * work_x = FWHT_128(x * suh) -> raw_y = work_x @ dequant(trellis) -> y = FWHT_128(raw_y) * svh. */
+es_status_t es_gemv_exl3_had(
+    const void* x,
+    const void* trellis,
+    const void* suh,
+    const void* svh,
+    void* work_x,
+    void* y,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
+    int32_t bits_per_weight,
+    int32_t codebook_id,
+    es_stream_t stream);
+
 /* NVFP4 GEMV/GEMM: y = x @ dequant(W_nvfp4) */
 es_status_t es_gemv_nvfp4(
     const void* x,
@@ -294,6 +310,157 @@ es_status_t es_mtp_draft_step(
     int32_t hidden_dim,
     int32_t vocab_size,
     float rms_eps,
+    es_stream_t stream);
+
+/* FP16 embedding lookup: out[r, :] = embed_w[d_token_ids[r], :]. */
+es_status_t es_embed_lookup_f16(
+    const int32_t* d_token_ids,
+    const void* embed_w,
+    void* out,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t vocab_size,
+    es_stream_t stream);
+
+/* In-place FP16 residual addition: dst[i] += addend[i]. */
+es_status_t es_residual_add_f16(
+    void* dst,
+    const void* addend,
+    int32_t elems,
+    es_stream_t stream);
+
+/* In-place per-head RMSNorm on [rows, num_heads, head_dim] FP16 with shared weight [head_dim]. */
+es_status_t es_rmsnorm_per_head_f16(
+    void* x,
+    const void* weight,
+    int32_t rows,
+    int32_t num_heads,
+    int32_t head_dim,
+    float eps,
+    int32_t unit_offset,
+    es_stream_t stream);
+
+/* Cast FP16 vector to FP32: dst[i] = (float)src[i]. */
+es_status_t es_cast_f16_to_f32(
+    const void* src,
+    float* dst,
+    int32_t elems,
+    es_stream_t stream);
+
+/* Qwen4Exp: broadcast FP16 hidden [rows, hidden_dim] into FP32 residual streams [rows, hc_mult, hidden_dim]. */
+es_status_t es_hc_expand_f32(
+    const void* x_f16,
+    float* streams_f32,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    es_stream_t stream);
+
+/* Qwen4Exp GatedResidual mix: per-stream RMSNorm (1 + hc_norm_w), low-rank down/SiLU/up gate,
+ * optional block_inject post gate, and mean-reduced mixed FP16 output. */
+es_status_t es_gr_mix_f32(
+    const float* streams_f32,
+    const void* hc_norm_w,
+    const void* down_w,
+    const void* up_w,
+    const void* inject_w,
+    float rms_eps,
+    float* post_out,
+    void* mixed_f16,
+    void* dots_f32,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    int32_t lowrank,
+    es_stream_t stream);
+
+/* Qwen4Exp GatedResidual residual update: streams[r, h, d] += post_w[r, h] * (float)sub_f16[r, d]. */
+es_status_t es_gr_apply_f32(
+    float* streams_f32,
+    const void* sub_f16,
+    const float* post_w,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    es_stream_t stream);
+
+/* Qwen4Exp final hyperconnection collapse (combine-less GatedResidual) -> out_f16 [rows, hidden_dim]. */
+es_status_t es_hc_collapse_f16(
+    const float* streams_f32,
+    const void* hc_norm_w,
+    const void* down_w,
+    const void* up_w,
+    float rms_eps,
+    void* out_f16,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    int32_t lowrank,
+    es_stream_t stream);
+
+/* Qwen4Exp attention interleaved sigmoid gate:
+ * attn_out[r, h, d] = attn_in[r, h, d] * sigmoid(q_interleaved[r, h, 1, d]). */
+es_status_t es_attn_sigmoid_gate_f16(
+    const void* q_interleaved,
+    const void* attn_in,
+    void* attn_out,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t head_dim,
+    es_stream_t stream);
+
+/* Qwen4Exp GDN gated RMSNorm: out = rmsnorm(x, weight + unit_offset) * (is_sigmoid ? sigmoid(z) : silu(z)). */
+es_status_t es_gdn_gated_rmsnorm_f16(
+    const void* x_f16,
+    const void* weight_f16,
+    const void* z_f16,
+    void* out_f16,
+    int32_t rows,
+    int32_t num_heads,
+    int32_t head_dim,
+    float eps,
+    int32_t unit_offset,
+    int32_t is_sigmoid,
+    es_stream_t stream);
+
+/* Qwen4Exp MoE router FP32 dot product + top-k softmax + optional shared_expert_gate sigmoid. */
+es_status_t es_moe_topk_f32(
+    const void* hidden_f16,
+    const void* gate_w_f16,
+    int32_t* out_expert_ids,
+    float* out_weights,
+    float* out_shared_gate,
+    const void* shared_gate_w_f16,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t num_experts,
+    int32_t top_k,
+    float conf_prune_thresh,
+    es_stream_t stream);
+
+/* Qwen4Exp grouped EXL3 Hadamard+trellis SwiGLU MoE experts -> weighted sum in out_f16.
+ * scratch must hold at least rows * top_k * inter_dim * sizeof(uint16_t) bytes. */
+es_status_t es_moe_experts_exl3(
+    const void* hidden_f16,
+    const int32_t* d_expert_ids,
+    const float* d_weights,
+    const void* const* d_gate_trellis,
+    const void* const* d_gate_suh,
+    const void* const* d_gate_svh,
+    const void* const* d_up_trellis,
+    const void* const* d_up_suh,
+    const void* const* d_up_svh,
+    const void* const* d_down_trellis,
+    const void* const* d_down_suh,
+    const void* const* d_down_svh,
+    void* scratch,
+    void* out_f16,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t inter_dim,
+    int32_t top_k,
+    int32_t bpw,
+    int32_t cb,
     es_stream_t stream);
 
 #ifdef __cplusplus

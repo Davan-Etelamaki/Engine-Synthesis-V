@@ -236,6 +236,43 @@ __global__ void gdn_step_staged_kernel(
     }
 }
 
+__global__ void gdn_gated_rmsnorm_f16_kernel(
+    const half* __restrict__ x_f16,
+    const half* __restrict__ weight_f16,
+    const half* __restrict__ z_f16,
+    half* __restrict__ out_f16,
+    int32_t head_dim,
+    float eps,
+    int32_t unit_offset,
+    int32_t is_sigmoid)
+{
+    __shared__ float sh_warps[32];
+    int64_t slice_idx = (int64_t)blockIdx.x;
+    int tid = threadIdx.x;
+    int num_warps = (blockDim.x + 31) >> 5;
+    int64_t off = slice_idx * head_dim;
+    const half* x_ptr = x_f16 + off;
+    const half* z_ptr = z_f16 + off;
+    half* out_ptr = out_f16 + off;
+
+    float sq_sum = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float v = __half2float(x_ptr[d]);
+        sq_sum = fmaf(v, v, sq_sum);
+    }
+    float total_sq = block_sum_f(sq_sum, sh_warps, num_warps);
+    float inv_rms = rsqrtf(total_sq / (float)head_dim + eps);
+    float bias = unit_offset ? 1.0f : 0.0f;
+
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float xv = __half2float(x_ptr[d]);
+        float wv = weight_f16 ? (__half2float(weight_f16[d]) + bias) : 1.0f;
+        float zv = __half2float(z_ptr[d]);
+        float gv = is_sigmoid ? sigmoid_f(zv) : silu_f(zv);
+        out_ptr[d] = __float2half_rn(xv * inv_rms * wv * gv);
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -277,6 +314,26 @@ es_status_t es_gdn_step_staged(
         (half*)base_conv_state, (float*)base_ssm_state,
         (half*)stage_conv_state, (float*)stage_ssm_state,
         d_slots, (half*)out, seqlen, num_heads, head_dim, staged_mode);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_gdn_gated_rmsnorm_f16(
+    const void* x_f16, const void* weight_f16, const void* z_f16, void* out_f16,
+    int32_t rows, int32_t num_heads, int32_t head_dim, float eps,
+    int32_t unit_offset, int32_t is_sigmoid, es_stream_t stream)
+{
+    if (!x_f16 || !z_f16 || !out_f16 || num_heads <= 0 || head_dim <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (rows <= 0) return ES_OK;
+    int64_t total_slices = (int64_t)rows * num_heads;
+    int threads = 256;
+    if (head_dim < threads) {
+        threads = ((head_dim + 31) / 32) * 32;
+    }
+    gdn_gated_rmsnorm_f16_kernel<<<(unsigned)total_slices, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        (const half*)x_f16, (const half*)weight_f16, (const half*)z_f16, (half*)out_f16,
+        head_dim, eps, unit_offset, is_sigmoid);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 

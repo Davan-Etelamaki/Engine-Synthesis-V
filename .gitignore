@@ -3,3 +3,5 @@ bin/
 *.so
 *.pyc
 __pycache__/
+
+.deja/

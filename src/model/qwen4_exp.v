@@ -3,6 +3,7 @@ module model
 import config
 import cuda
 import loader
+import math
 import multimodal
 
 pub enum LayerKind {
@@ -17,52 +18,135 @@ pub:
 	has_qsa     bool
 	has_moe     bool
 	has_hc_mix  bool
+	has_ple     bool
 	post_slot_b bool
+}
+
+pub struct LinearTensor {
+pub:
+	w         voidptr
+	sc        voidptr
+	suh       voidptr
+	svh       voidptr
+	is_exl3   bool
+	bpw       int = 4
+	cb        int
+	global_sc f32 = 1.0
+	out_dim   int
 }
 
 pub struct LayerRuntimeWeights {
 pub:
-	idx         int
-	kind        LayerKind
-	in_norm_w   voidptr
-	post_norm_w voidptr
-	q_proj      voidptr
-	q_scales    voidptr
-	k_proj      voidptr
-	k_scales    voidptr
-	v_proj      voidptr
-	v_scales    voidptr
-	o_proj      voidptr
-	o_scales    voidptr
-	q_norm_w    voidptr
-	k_norm_w    voidptr
-	idx_q_proj  voidptr
-	idx_k_proj  voidptr
-	gdn_qkvz    voidptr
-	gdn_scales  voidptr
-	gdn_conv_w  voidptr
-	gdn_conv_b  voidptr
-	gdn_out     voidptr
-	moe_router  voidptr
-	moe_experts voidptr
-	shared_gate voidptr
-	shared_up   voidptr
-	shared_down voidptr
-	hc_proj_h   voidptr
-	hc_upx_h    voidptr
-	hc_w_h      voidptr
-	use_exl3    bool
-	bpw         int = 4
-	codebook_id int = 1
-	global_sc   f32 = 1.0
+	idx                  int
+	kind                 LayerKind
+	in_norm_w            voidptr
+	post_norm_w          voidptr
+	q_proj               voidptr
+	q_scales             voidptr
+	q_suh                voidptr
+	q_svh                voidptr
+	q_out_dim            int
+	k_proj               voidptr
+	k_scales             voidptr
+	k_suh                voidptr
+	k_svh                voidptr
+	v_proj               voidptr
+	v_scales             voidptr
+	v_suh                voidptr
+	v_svh                voidptr
+	o_proj               voidptr
+	o_scales             voidptr
+	o_suh                voidptr
+	o_svh                voidptr
+	q_norm_w             voidptr
+	k_norm_w             voidptr
+	idx_q_proj           voidptr
+	idx_k_proj           voidptr
+	idx_qk_lin           LinearTensor
+	idx_q_norm_w         voidptr
+	idx_k_norm_w         voidptr
+	gdn_qkvz             voidptr
+	gdn_scales           voidptr
+	gdn_suh              voidptr
+	gdn_svh              voidptr
+	gdn_conv_w           voidptr
+	gdn_conv_b           voidptr
+	gdn_dt_bias          voidptr
+	gdn_a_log            voidptr
+	gdn_norm_w           voidptr
+	gdn_out              voidptr
+	gdn_out_scales       voidptr
+	gdn_out_suh          voidptr
+	gdn_out_svh          voidptr
+	moe_router           voidptr
+	moe_experts          voidptr
+	shared_gate          voidptr
+	shared_up            voidptr
+	shared_down          voidptr
+	shared_expert_gate_w voidptr
+	sg_suh               voidptr
+	sg_svh               voidptr
+	su_suh               voidptr
+	su_svh               voidptr
+	sd_suh               voidptr
+	sd_svh               voidptr
+	hc_proj_h            voidptr
+	hc_upx_h             voidptr
+	hc_w_h               voidptr
+	attn_hc_norm_w       voidptr
+	attn_hc_down_w       voidptr
+	attn_hc_up_w         voidptr
+	attn_hc_inject_w     voidptr
+	mlp_hc_norm_w        voidptr
+	mlp_hc_down_w        voidptr
+	mlp_hc_up_w          voidptr
+	mlp_hc_inject_w      voidptr
+	ple_key_proj_w       voidptr
+	ple_value_proj_w     voidptr
+	ple_norm_key_w       voidptr
+	ple_norm_query_w     voidptr
+	ple_norm_conv_w      voidptr
+	ple_conv1d_w         voidptr
+	q_lin                LinearTensor
+	k_lin                LinearTensor
+	v_lin                LinearTensor
+	o_lin                LinearTensor
+	sg_lin               LinearTensor
+	su_lin               LinearTensor
+	sd_lin               LinearTensor
+	gdn_lin              LinearTensor
+	gdn_z_lin            LinearTensor
+	gdn_a_lin            LinearTensor
+	gdn_b_lin            LinearTensor
+	gdn_out_lin          LinearTensor
+	d_gate_trellis       &voidptr = unsafe { nil }
+	d_gate_suh           &voidptr = unsafe { nil }
+	d_gate_svh           &voidptr = unsafe { nil }
+	d_up_trellis         &voidptr = unsafe { nil }
+	d_up_suh             &voidptr = unsafe { nil }
+	d_up_svh             &voidptr = unsafe { nil }
+	d_down_trellis       &voidptr = unsafe { nil }
+	d_down_suh           &voidptr = unsafe { nil }
+	d_down_svh           &voidptr = unsafe { nil }
+	expert_bpw           int = 4
+	expert_cb            int = 2
+	use_exl3             bool
+	bpw                  int = 4
+	codebook_id          int = 1
+	global_sc            f32 = 1.0
 }
 
 pub struct HyperConnectionSlots {
 pub mut:
-	post_a voidptr
-	post_b voidptr
-	dots   voidptr
-	proj_m int = 4
+	post_a      voidptr
+	post_b      voidptr
+	dots        voidptr
+	post_a_f32  &f32 = unsafe { nil }
+	post_b_f32  &f32 = unsafe { nil }
+	dots_f32    &f32 = unsafe { nil }
+	streams_f32 &f32 = unsafe { nil }
+	last_offset int
+	proj_m      int = 4
 }
 
 pub struct GdnRuntimeBuffers {
@@ -91,26 +175,52 @@ pub mut:
 	max_blocks       int = 4096
 	qsa_cr           int = 16
 	qsa_topk         int = 64
+	kv_num_layers    int = 1
+	layer_k_stride   u64
+	layer_ks_stride  u64
+	layer_km_stride  u64
+	layer_v_stride   u64
+	layer_vs_stride  u64
 }
 
 pub struct ActivationScratch {
 pub mut:
-	hidden        voidptr
-	residual      voidptr
-	normed        voidptr
-	q_buf         voidptr
-	k_buf         voidptr
-	v_buf         voidptr
-	attn_out      voidptr
-	gate_buf      voidptr
-	up_buf        voidptr
-	moe_out       voidptr
-	router_logits voidptr
-	logits        &f32 = unsafe { nil }
-	d_out_tokens  &i32 = unsafe { nil }
-	d_out_logprob &f32 = unsafe { nil }
-	lm_head_w     voidptr
-	final_norm_w  voidptr
+	hidden           voidptr
+	residual         voidptr
+	normed           voidptr
+	q_buf            voidptr
+	k_buf            voidptr
+	v_buf            voidptr
+	attn_out         voidptr
+	gate_buf         voidptr
+	up_buf           voidptr
+	moe_out          voidptr
+	router_logits    voidptr
+	work_x           voidptr
+	logits_f16       voidptr
+	logits           &f32 = unsafe { nil }
+	d_out_tokens     &i32 = unsafe { nil }
+	d_token_ids      &i32 = unsafe { nil }
+	d_out_logprob    &f32 = unsafe { nil }
+	embed_w          voidptr
+	lm_head_w        voidptr
+	lm_head_sc       voidptr
+	lm_head_suh      voidptr
+	lm_head_svh      voidptr
+	lm_head_exl3     bool
+	lm_head_bpw      int = 6
+	lm_head_cb       int
+	lm_head_gsc      f32 = 1.0
+	final_norm_w     voidptr
+	final_hc_norm_w  voidptr
+	final_hc_down_w  voidptr
+	final_hc_up_w    voidptr
+	moe_scratch      voidptr
+	d_expert_ids     &i32 = unsafe { nil }
+	d_expert_weights &f32 = unsafe { nil }
+	d_shared_gate    &f32 = unsafe { nil }
+	shared_inter_buf voidptr
+	shared_out_buf   voidptr
 }
 
 pub struct LoraPassOverlay {
@@ -133,14 +243,41 @@ pub mut:
 
 pub struct MtpHeadDesc {
 pub mut:
-	active        bool
-	num_heads     int = 1
-	proj_w        voidptr
-	norm_w        voidptr
-	lm_head_w     voidptr
-	next_hidden   voidptr
-	logits_buf    &f32 = unsafe { nil }
-	draft_tok_buf &i32 = unsafe { nil }
+	active               bool
+	num_heads            int = 1
+	proj_w               voidptr
+	norm_w               voidptr
+	lm_head_w            voidptr
+	next_hidden          voidptr
+	logits_buf           &f32 = unsafe { nil }
+	draft_tok_buf        &i32 = unsafe { nil }
+	pre_fc_norm_hidden_w voidptr
+	pre_fc_norm_embed_w  voidptr
+	fc_hidden_lin        LinearTensor
+	fc_embed_lin         LinearTensor
+	mixer_hc_norm_w      voidptr
+	mixer_hc_down_w      voidptr
+	mixer_hc_up_w        voidptr
+	layer0               LayerRuntimeWeights
+	streams_f32          &f32 = unsafe { nil }
+	tok_emb_buf          voidptr
+	ones_f32             &f32 = unsafe { nil }
+	d_tok_buf            &i32 = unsafe { nil }
+	kv_layer_idx         int
+}
+
+pub struct PleRuntimeState {
+pub mut:
+	loaded       bool
+	layer_idx    int = -1
+	key_proj_f16 []u16
+	val_proj_f16 []u16
+	norm_key_f16 []u16
+	norm_qry_f16 []u16
+	norm_cnv_f16 []u16
+	conv1d_f16   []u16
+	slot_id_hist map[int][]i64
+	slot_conv_st map[int][]f32
 }
 
 pub struct ForwardBatch {
@@ -152,6 +289,7 @@ pub:
 	slot_ids        []i32
 	page_fp16_slots []i32
 	extra_tokens    int = 1
+	sample_last_n   int
 	is_prefill      bool
 	staged_gdn      bool
 	loop_passes     int
@@ -206,6 +344,7 @@ pub mut:
 	layer_weights  []LayerRuntimeWeights
 	loaded_tensors int
 	ple            ?loader.PleTable
+	ple_state      PleRuntimeState
 	ple_row_bytes  int = 256
 	hc_slots       HyperConnectionSlots
 	gdn_bufs       GdnRuntimeBuffers
@@ -226,20 +365,24 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 
 	is_dense_attn := manifest.cfg.linear_num_value_heads == 0 && manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
 	for i := 0; i < n_layers; i++ {
-		// Qwen4Exp full_attention_interval=4 (layers 3, 7, ..., 47 are full QSA attention); dense Qwen3 is all attention.
-		is_full := is_dense_attn || ((i + 1) % interval == 0)
+		mut is_full := is_dense_attn || ((i + 1) % interval == 0)
+		if !is_dense_attn && i < manifest.cfg.layer_types.len {
+			is_full = manifest.cfg.layer_types[i] == 'full_attention'
+		}
 		kind := if is_full { LayerKind.qsa_full_attention } else { LayerKind.gated_delta_net }
 		if is_full {
 			qsa_layers << i
 		} else {
 			gdn_layers << i
 		}
+		has_ple := !is_dense_attn && ((i + 1) in manifest.cfg.ple_layer_ids)
 		layers << LayerSpec{
 			idx: i
 			kind: kind
 			has_qsa: !is_dense_attn && is_full
 			has_moe: manifest.cfg.num_experts > 0 || !is_dense_attn
 			has_hc_mix: !is_dense_attn
+			has_ple: has_ple
 			post_slot_b: (i % 2) == 1
 		}
 		lw << LayerRuntimeWeights{
@@ -248,10 +391,28 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 		}
 	}
 
-	arena := loader.plan_model_arenas(manifest, cfg.max_batch_size, cfg.max_seq_len, 12480, card_gib)!
+	mut n_attn := if qsa_layers.len > 0 { qsa_layers.len } else { 1 }
+	if !is_dense_attn && manifest.cfg.mtp_num_hidden_layers > 0 {
+		n_attn += manifest.cfg.mtp_num_hidden_layers
+	}
+	kv_heads := if manifest.cfg.num_key_value_heads > 0 { manifest.cfg.num_key_value_heads } else { 4 }
+	h_dim := if manifest.cfg.head_dim > 0 { manifest.cfg.head_dim } else { 128 }
+	// Ensure 35% of kv_bytes_per_tok fits n_attn layers of K_nvfp4 (and 35% fits V_nvfp4, 6% fits scales).
+	per_tok_k_bytes := u64(n_attn) * u64(kv_heads) * u64(h_dim / 2)
+	needed_bpt := (per_tok_k_bytes * 100) / 35
+	kv_bpt := if needed_bpt > u64(12480) { needed_bpt } else { u64(12480) }
+	arena := loader.plan_model_arenas(manifest, cfg.max_batch_size, cfg.max_seq_len, kv_bpt, card_gib)!
 	max_pages := if cfg.page_size > 0 { (cfg.max_seq_len + cfg.page_size - 1) / cfg.page_size } else { 1536 }
+	yarn_fac := if manifest.cfg.rope_factor > 1.0 {
+		manifest.cfg.rope_factor
+	} else if is_dense_attn {
+		f32(1.0)
+	} else {
+		f32(1.5)
+	}
 
 	mut ple_opt := ?loader.PleTable(none)
+	mut ple_row_bytes := 256
 	if manifest.ple_path.len > 0 {
 		mut ple_off := u64(0)
 		for s in manifest.shards {
@@ -260,7 +421,12 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 				break
 			}
 		}
-		ple_opt = loader.new_ple_table(manifest.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
+		mut ple_tbl := loader.new_ple_table(manifest.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
+		ple_dim := if manifest.cfg.ple_embed_dim > 0 { manifest.cfg.ple_embed_dim } else { manifest.cfg.hidden_size }
+		if _ := ple_tbl.load_ple_metadata(&manifest, manifest.cfg.ngram_size, manifest.cfg.heads_per_ngram, ple_dim, manifest.cfg.eos_token_id) {
+			ple_row_bytes = ple_tbl.row_bytes
+		}
+		ple_opt = ple_tbl
 	}
 
 	mut overlays := []LoraPassOverlay{cap: 2}
@@ -284,8 +450,10 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 		qsa_layers: qsa_layers
 		streams: cuda.new_stream_pair()
 		vision_idx: multimodal.build_vision_tensor_index(manifest)
+		yarn_fac: yarn_fac
 		layer_weights: lw
 		ple: ple_opt
+		ple_row_bytes: ple_row_bytes
 		loop_state: LoopPassState{
 			configured_passes: if cfg.loop_passes > 1 { cfg.loop_passes } else { 1 }
 			overlays: overlays
@@ -293,6 +461,7 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 		mtp_head: MtpHeadDesc{
 			active: manifest.cfg.mtp_num_hidden_layers > 0
 			num_heads: if manifest.cfg.mtp_num_hidden_layers > 0 { manifest.cfg.mtp_num_hidden_layers } else { 1 }
+			kv_layer_idx: qsa_layers.len
 		}
 		graph_runner: cuda.new_graph_bucket_runner(cfg.graph_buckets, max_pages)
 	}
@@ -314,20 +483,48 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.act.moe_out = unsafe { voidptr(b + 144 * 1024 * 1024) }
 		m.act.router_logits = unsafe { voidptr(b + 160 * 1024 * 1024) }
 		m.act.logits = unsafe { &f32(b + 168 * 1024 * 1024) }
+		m.act.work_x = unsafe { voidptr(b + 168 * 1024 * 1024) }
+		m.act.logits_f16 = unsafe { voidptr(b + 48 * 1024 * 1024) }
 		m.act.d_out_tokens = unsafe { &i32(b + 200 * 1024 * 1024) }
+		m.act.d_token_ids = unsafe { &i32(b + 202 * 1024 * 1024) }
 		m.act.d_out_logprob = unsafe { &f32(b + 204 * 1024 * 1024) }
 		m.hc_slots.post_a = unsafe { voidptr(b + 208 * 1024 * 1024) }
 		m.hc_slots.post_b = unsafe { voidptr(b + 224 * 1024 * 1024) }
 		m.hc_slots.dots = unsafe { voidptr(b + 240 * 1024 * 1024) }
+		m.hc_slots.post_a_f32 = unsafe { &f32(b + 208 * 1024 * 1024) }
+		m.hc_slots.post_b_f32 = unsafe { &f32(b + 224 * 1024 * 1024) }
+		m.hc_slots.dots_f32 = unsafe { &f32(b + 240 * 1024 * 1024) }
+		m.hc_slots.proj_m = if m.manifest.cfg.hc_lowrank > 0 {
+			m.manifest.cfg.hc_lowrank + m.manifest.cfg.hc_count
+		} else {
+			324
+		}
 		m.kv_bufs.d_positions = unsafe { &i32(b + 248 * 1024 * 1024) }
 		m.kv_bufs.d_seqlens = unsafe { &i32(b + 252 * 1024 * 1024) }
 		m.kv_bufs.d_block_table = unsafe { &i32(b + 256 * 1024 * 1024) }
 		m.kv_bufs.d_slots = unsafe { &i32(b + 264 * 1024 * 1024) }
 		m.kv_bufs.page_fp16_slot = unsafe { &i32(b + 268 * 1024 * 1024) }
 		m.kv_bufs.qsa_topk_indices = unsafe { &i32(b + 272 * 1024 * 1024) }
+		if m.manifest.cfg.indexer_compress_ratio > 0 {
+			m.kv_bufs.qsa_cr = m.manifest.cfg.indexer_compress_ratio
+		}
+		if m.manifest.cfg.indexer_budget > 0 && m.kv_bufs.qsa_cr > 0 {
+			m.kv_bufs.qsa_topk = m.manifest.cfg.indexer_budget / m.kv_bufs.qsa_cr
+		}
 		m.mtp_head.next_hidden = unsafe { voidptr(b + 288 * 1024 * 1024) }
 		m.mtp_head.logits_buf = unsafe { &f32(b + 300 * 1024 * 1024) }
 		m.mtp_head.draft_tok_buf = unsafe { &i32(b + 318 * 1024 * 1024) }
+		m.hc_slots.streams_f32 = unsafe { &f32(b + 320 * 1024 * 1024) }
+		m.act.moe_scratch = unsafe { voidptr(b + 352 * 1024 * 1024) }
+		m.act.d_expert_ids = unsafe { &i32(b + 384 * 1024 * 1024) }
+		m.act.d_expert_weights = unsafe { &f32(b + 386 * 1024 * 1024) }
+		m.act.d_shared_gate = unsafe { &f32(b + 388 * 1024 * 1024) }
+		m.act.shared_inter_buf = unsafe { voidptr(b + 390 * 1024 * 1024) }
+		m.act.shared_out_buf = unsafe { voidptr(b + 396 * 1024 * 1024) }
+		m.mtp_head.streams_f32 = unsafe { &f32(b + 402 * 1024 * 1024) }
+		m.mtp_head.tok_emb_buf = unsafe { voidptr(b + 406 * 1024 * 1024) }
+		m.mtp_head.ones_f32 = unsafe { &f32(b + 410 * 1024 * 1024) }
+		m.mtp_head.d_tok_buf = unsafe { &i32(b + 412 * 1024 * 1024) }
 	}
 	if gdn_base := m.device_arena.region_ptr('gdn_base_and_stage') {
 		m.gdn_bufs.base_conv_state = gdn_base
@@ -355,13 +552,31 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.kv_bufs.v_nvfp4 = unsafe { voidptr(kb + k_part + ks_part + km_part) }
 		m.kv_bufs.v_scales_e4m3 = unsafe { voidptr(kb + k_part + ks_part + km_part + v_part) }
 		m.kv_bufs.qsa_k_pooled = unsafe { voidptr(kb + k_part + ks_part + km_part + v_part + vs_part) }
+		is_dense := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
+		mut n_kv_layers := if m.qsa_layers.len > 0 { m.qsa_layers.len } else { 1 }
+		if !is_dense && m.manifest.cfg.mtp_num_hidden_layers > 0 {
+			n_kv_layers += m.manifest.cfg.mtp_num_hidden_layers
+		}
+		m.kv_bufs.kv_num_layers = n_kv_layers
+		m.kv_bufs.layer_k_stride = (k_part / u64(n_kv_layers)) & ~u64(255)
+		m.kv_bufs.layer_ks_stride = (ks_part / u64(n_kv_layers)) & ~u64(255)
+		m.kv_bufs.layer_km_stride = (km_part / u64(n_kv_layers)) & ~u64(255)
+		m.kv_bufs.layer_v_stride = (v_part / u64(n_kv_layers)) & ~u64(255)
+		m.kv_bufs.layer_vs_stride = (vs_part / u64(n_kv_layers)) & ~u64(255)
 	}
 	if sk_base := m.device_arena.region_ptr('sealkv_fp16_sink_tail') {
 		m.kv_bufs.sealkv_fp16 = sk_base
 	}
 	if !dry_run && cuda.is_cuda_enabled() {
 		if m.act.hidden != unsafe { nil } {
-			cuda.memset_async(m.act.hidden, 0, 320 * 1024 * 1024, m.streams.compute)
+			cuda.memset_async(m.act.hidden, 0, 416 * 1024 * 1024, m.streams.compute)
+		}
+		if m.mtp_head.ones_f32 != unsafe { nil } {
+			ones := []f32{len: 256, init: f32(1.0)}
+			m.streams.dma_h2d_sync(voidptr(m.mtp_head.ones_f32), ones.data, u64(ones.len) * 4)
+		}
+		if m.kv_bufs.page_fp16_slot != unsafe { nil } {
+			cuda.memset_async(voidptr(m.kv_bufs.page_fp16_slot), 0xff, 4 * 1024 * 1024, m.streams.compute)
 		}
 		if m.kv_bufs.sealkv_fp16 != unsafe { nil } {
 			for r in m.arena.regions {
@@ -384,20 +599,350 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	}
 }
 
-fn (mut m Qwen4ExpModel) try_load_ptr(mut sl loader.ShardLoader, base string) (voidptr, voidptr, bool, int, int, f32) {
+fn (mut m Qwen4ExpModel) try_load_ptr(mut sl loader.ShardLoader, base string) (voidptr, voidptr, voidptr, voidptr, bool, int, int, f32, int) {
 	q := sl.load_quant_tensor(base, &m.streams) or {
-		return unsafe { nil }, unsafe { nil }, false, 4, 1, f32(1.0)
+		return unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, false, 4, 0, f32(1.0), 0
 	}
-	return q.dev_ptr, q.scale_ptr, q.fmt == .exl3, q.bits, q.codebook, q.global_sc
+	out_dim := if q.fmt == .exl3 && q.shape.len >= 2 {
+		int(q.shape[1]) * 16
+	} else if q.shape.len >= 1 {
+		int(q.shape[0])
+	} else {
+		0
+	}
+	return q.dev_ptr, q.scale_ptr, q.suh_ptr, q.svh_ptr, q.fmt == .exl3, q.bits, q.codebook, q.global_sc, out_dim
 }
 
-fn (mut m Qwen4ExpModel) try_load_first(mut sl loader.ShardLoader, bases []string) (voidptr, voidptr, bool, int, int, f32) {
+fn (mut m Qwen4ExpModel) try_load_first(mut sl loader.ShardLoader, bases []string) (voidptr, voidptr, voidptr, voidptr, bool, int, int, f32, int) {
 	for b in bases {
 		if _ := m.manifest.resolve_quant_tensor(b) {
 			return m.try_load_ptr(mut sl, b)
 		}
 	}
-	return unsafe { nil }, unsafe { nil }, false, 4, 1, f32(1.0)
+	return unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, false, 4, 0, f32(1.0), 0
+}
+
+fn (mut m Qwen4ExpModel) load_linear_first(mut sl loader.ShardLoader, bases []string) LinearTensor {
+	w, sc, suh, svh, is_exl3, bpw, cb, gsc, out_dim := m.try_load_first(mut sl, bases)
+	return LinearTensor{
+		w: w
+		sc: sc
+		suh: suh
+		svh: svh
+		is_exl3: is_exl3
+		bpw: bpw
+		cb: cb
+		global_sc: gsc
+		out_dim: out_dim
+	}
+}
+
+fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, kind LayerKind, bases []string, num_experts int) !LayerRuntimeWeights {
+	mut q_bases := []string{cap: bases.len}
+	mut k_bases := []string{cap: bases.len}
+	mut v_bases := []string{cap: bases.len}
+	mut o_bases := []string{cap: bases.len}
+	mut qn_bases := []string{cap: bases.len}
+	mut kn_bases := []string{cap: bases.len}
+	mut iq_bases := []string{cap: bases.len * 2}
+	mut iqn_bases := []string{cap: bases.len}
+	mut ikn_bases := []string{cap: bases.len}
+	mut in_bases := []string{cap: bases.len * 2}
+	mut pn_bases := []string{cap: bases.len * 2}
+	mut gdn_qkv_bases := []string{cap: bases.len * 2}
+	mut gdn_z_bases := []string{cap: bases.len}
+	mut gdn_a_bases := []string{cap: bases.len}
+	mut gdn_b_bases := []string{cap: bases.len}
+	mut gdn_cw_bases := []string{cap: bases.len}
+	mut gdn_cb_bases := []string{cap: bases.len * 2}
+	mut gdn_dt_bases := []string{cap: bases.len}
+	mut gdn_al_bases := []string{cap: bases.len}
+	mut gdn_nw_bases := []string{cap: bases.len}
+	mut gdn_o_bases := []string{cap: bases.len}
+	mut mr_bases := []string{cap: bases.len}
+	mut me_bases := []string{cap: bases.len * 2}
+	mut sg_bases := []string{cap: bases.len * 2}
+	mut su_bases := []string{cap: bases.len * 2}
+	mut sd_bases := []string{cap: bases.len * 2}
+	mut seg_bases := []string{cap: bases.len}
+	mut ahc_n := []string{cap: bases.len}
+	mut ahc_d := []string{cap: bases.len}
+	mut ahc_u := []string{cap: bases.len}
+	mut ahc_i := []string{cap: bases.len}
+	mut mhc_n := []string{cap: bases.len}
+	mut mhc_d := []string{cap: bases.len}
+	mut mhc_u := []string{cap: bases.len}
+	mut mhc_i := []string{cap: bases.len}
+
+	for p in bases {
+		in_bases << '${p}.input_layernorm'
+		in_bases << '${p}.attn_hyper_connection.hc_norm'
+		pn_bases << '${p}.post_attention_layernorm'
+		pn_bases << '${p}.mlp_hyper_connection.hc_norm'
+		q_bases << '${p}.self_attn.q_proj'
+		k_bases << '${p}.self_attn.k_proj'
+		v_bases << '${p}.self_attn.v_proj'
+		o_bases << '${p}.self_attn.o_proj'
+		qn_bases << '${p}.self_attn.q_norm'
+		kn_bases << '${p}.self_attn.k_norm'
+		iq_bases << '${p}.self_attn.indexer.index_qk_proj'
+		iq_bases << '${p}.self_attn.indexer.wq_b'
+		iqn_bases << '${p}.self_attn.indexer.q_layernorm'
+		ikn_bases << '${p}.self_attn.indexer.k_layernorm'
+		gdn_qkv_bases << '${p}.linear_attn.in_proj_qkv'
+		gdn_qkv_bases << '${p}.linear_attn.in_proj_qkvz'
+		gdn_z_bases << '${p}.linear_attn.in_proj_z'
+		gdn_a_bases << '${p}.linear_attn.in_proj_a'
+		gdn_b_bases << '${p}.linear_attn.in_proj_b'
+		gdn_cw_bases << '${p}.linear_attn.conv1d'
+		gdn_cb_bases << '${p}.linear_attn.dt_bias'
+		gdn_cb_bases << '${p}.linear_attn.conv1d_bias'
+		gdn_dt_bases << '${p}.linear_attn.dt_bias'
+		gdn_al_bases << '${p}.linear_attn.A_log'
+		gdn_nw_bases << '${p}.linear_attn.norm'
+		gdn_o_bases << '${p}.linear_attn.out_proj'
+		mr_bases << '${p}.mlp.gate'
+		me_bases << '${p}.mlp.experts.0.gate_proj'
+		me_bases << '${p}.mlp.experts'
+		sg_bases << '${p}.mlp.shared_expert.gate_proj'
+		sg_bases << '${p}.mlp.gate_proj'
+		su_bases << '${p}.mlp.shared_expert.up_proj'
+		su_bases << '${p}.mlp.up_proj'
+		sd_bases << '${p}.mlp.shared_expert.down_proj'
+		sd_bases << '${p}.mlp.down_proj'
+		seg_bases << '${p}.mlp.shared_expert_gate'
+		ahc_n << '${p}.attn_hyper_connection.hc_norm'
+		ahc_d << '${p}.attn_hyper_connection.input_mix_weight_down'
+		ahc_u << '${p}.attn_hyper_connection.input_mix_weight_up'
+		ahc_i << '${p}.attn_hyper_connection.block_inject_weight'
+		mhc_n << '${p}.mlp_hyper_connection.hc_norm'
+		mhc_d << '${p}.mlp_hyper_connection.input_mix_weight_down'
+		mhc_u << '${p}.mlp_hyper_connection.input_mix_weight_up'
+		mhc_i << '${p}.mlp_hyper_connection.block_inject_weight'
+	}
+
+	in_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, in_bases)
+	post_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, pn_bases)
+	q_lin := m.load_linear_first(mut sl, q_bases)
+	k_lin := m.load_linear_first(mut sl, k_bases)
+	v_lin := m.load_linear_first(mut sl, v_bases)
+	o_lin := m.load_linear_first(mut sl, o_bases)
+	qn, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, qn_bases)
+	kn, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, kn_bases)
+	idx_qk_lin := m.load_linear_first(mut sl, iq_bases)
+	iqn, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, iqn_bases)
+	ikn, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ikn_bases)
+	gdn_lin := m.load_linear_first(mut sl, gdn_qkv_bases)
+	gdn_z_lin := m.load_linear_first(mut sl, gdn_z_bases)
+	gdn_a_lin := m.load_linear_first(mut sl, gdn_a_bases)
+	gdn_b_lin := m.load_linear_first(mut sl, gdn_b_bases)
+	gcw, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_cw_bases)
+	gcb, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_cb_bases)
+	gdt, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_dt_bases)
+	gal, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_al_bases)
+	gnw, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_nw_bases)
+	gdn_out_lin := m.load_linear_first(mut sl, gdn_o_bases)
+	mr, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, mr_bases)
+	me, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, me_bases)
+	sg_lin := m.load_linear_first(mut sl, sg_bases)
+	su_lin := m.load_linear_first(mut sl, su_bases)
+	sd_lin := m.load_linear_first(mut sl, sd_bases)
+	seg_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, seg_bases)
+	ahn, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ahc_n)
+	ahd, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ahc_d)
+	ahu, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ahc_u)
+	ahi, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ahc_i)
+	mhn, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, mhc_n)
+	mhd, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, mhc_d)
+	mhu, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, mhc_u)
+	mhi, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, mhc_i)
+
+	mut d_gt := &voidptr(unsafe { nil })
+	mut d_gsu := &voidptr(unsafe { nil })
+	mut d_gsv := &voidptr(unsafe { nil })
+	mut d_ut := &voidptr(unsafe { nil })
+	mut d_usu := &voidptr(unsafe { nil })
+	mut d_usv := &voidptr(unsafe { nil })
+	mut d_dt := &voidptr(unsafe { nil })
+	mut d_dsu := &voidptr(unsafe { nil })
+	mut d_dsv := &voidptr(unsafe { nil })
+	mut exp_bpw := 4
+	mut exp_cb := 2
+	if num_experts > 0 && bases.len > 0 {
+		mut exp_prefix := ''
+		for p in bases {
+			if _ := m.manifest.resolve_quant_tensor('${p}.mlp.experts.0.gate_proj') {
+				exp_prefix = p
+				break
+			}
+		}
+		if exp_prefix.len > 0 {
+			mut gate_t := []voidptr{len: num_experts, init: unsafe { nil }}
+			mut gate_su := []voidptr{len: num_experts, init: unsafe { nil }}
+			mut gate_sv := []voidptr{len: num_experts, init: unsafe { nil }}
+			mut up_t := []voidptr{len: num_experts, init: unsafe { nil }}
+			mut up_su := []voidptr{len: num_experts, init: unsafe { nil }}
+			mut up_sv := []voidptr{len: num_experts, init: unsafe { nil }}
+			mut down_t := []voidptr{len: num_experts, init: unsafe { nil }}
+			mut down_su := []voidptr{len: num_experts, init: unsafe { nil }}
+			mut down_sv := []voidptr{len: num_experts, init: unsafe { nil }}
+			for e := 0; e < num_experts; e++ {
+				ep := '${exp_prefix}.mlp.experts.${e}'
+				g := m.load_linear_first(mut sl, ['${ep}.gate_proj'])
+				u := m.load_linear_first(mut sl, ['${ep}.up_proj'])
+				d := m.load_linear_first(mut sl, ['${ep}.down_proj'])
+				if e == 0 {
+					exp_bpw = g.bpw
+					exp_cb = g.cb
+				}
+				gate_t[e] = g.w
+				gate_su[e] = g.suh
+				gate_sv[e] = g.svh
+				up_t[e] = u.w
+				up_su[e] = u.suh
+				up_sv[e] = u.svh
+				down_t[e] = d.w
+				down_su[e] = d.suh
+				down_sv[e] = d.svh
+			}
+			d_gt = sl.alloc_ptr_table(gate_t, &m.streams)!
+			d_gsu = sl.alloc_ptr_table(gate_su, &m.streams)!
+			d_gsv = sl.alloc_ptr_table(gate_sv, &m.streams)!
+			d_ut = sl.alloc_ptr_table(up_t, &m.streams)!
+			d_usu = sl.alloc_ptr_table(up_su, &m.streams)!
+			d_usv = sl.alloc_ptr_table(up_sv, &m.streams)!
+			d_dt = sl.alloc_ptr_table(down_t, &m.streams)!
+			d_dsu = sl.alloc_ptr_table(down_su, &m.streams)!
+			d_dsv = sl.alloc_ptr_table(down_sv, &m.streams)!
+		}
+	}
+
+	mut pk_w := unsafe { nil }
+	mut pv_w := unsafe { nil }
+	mut pnk_w := unsafe { nil }
+	mut pnq_w := unsafe { nil }
+	mut pnc_w := unsafe { nil }
+	mut pc_w := unsafe { nil }
+	if idx >= 0 && idx < m.layers.len && m.layers[idx].has_ple {
+		pp := '${bases[0]}.ple'
+		pk_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.key_proj'])
+		pv_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.value_proj'])
+		pnk_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.norm_key'])
+		pnq_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.norm_query'])
+		pnc_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.norm_conv'])
+		pc_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.conv1d'])
+		if !sl.dry_run && pk_w != unsafe { nil } {
+			m.ple_state.loaded = true
+			m.ple_state.layer_idx = idx
+			m.ple_state.key_proj_f16 = sl.load_host_f16_tensor('${pp}.key_proj') or { []u16{} }
+			m.ple_state.val_proj_f16 = sl.load_host_f16_tensor('${pp}.value_proj') or { []u16{} }
+			m.ple_state.norm_key_f16 = sl.load_host_f16_tensor('${pp}.norm_key') or { []u16{} }
+			m.ple_state.norm_qry_f16 = sl.load_host_f16_tensor('${pp}.norm_query') or { []u16{} }
+			m.ple_state.norm_cnv_f16 = sl.load_host_f16_tensor('${pp}.norm_conv') or { []u16{} }
+			m.ple_state.conv1d_f16 = sl.load_host_f16_tensor('${pp}.conv1d') or { []u16{} }
+		}
+	}
+
+	pri := if kind == .qsa_full_attention { q_lin } else { gdn_lin }
+	return LayerRuntimeWeights{
+		idx: idx
+		kind: kind
+		in_norm_w: in_w
+		post_norm_w: post_w
+		q_proj: q_lin.w
+		q_scales: q_lin.sc
+		q_suh: q_lin.suh
+		q_svh: q_lin.svh
+		q_out_dim: q_lin.out_dim
+		k_proj: k_lin.w
+		k_scales: k_lin.sc
+		k_suh: k_lin.suh
+		k_svh: k_lin.svh
+		v_proj: v_lin.w
+		v_scales: v_lin.sc
+		v_suh: v_lin.suh
+		v_svh: v_lin.svh
+		o_proj: o_lin.w
+		o_scales: o_lin.sc
+		o_suh: o_lin.suh
+		o_svh: o_lin.svh
+		q_norm_w: qn
+		k_norm_w: kn
+		idx_q_proj: idx_qk_lin.w
+		idx_k_proj: ikn
+		idx_qk_lin: idx_qk_lin
+		idx_q_norm_w: iqn
+		idx_k_norm_w: ikn
+		gdn_qkvz: gdn_lin.w
+		gdn_scales: gdn_lin.sc
+		gdn_suh: gdn_lin.suh
+		gdn_svh: gdn_lin.svh
+		gdn_conv_w: gcw
+		gdn_conv_b: gcb
+		gdn_dt_bias: gdt
+		gdn_a_log: gal
+		gdn_norm_w: gnw
+		gdn_out: gdn_out_lin.w
+		gdn_out_scales: gdn_out_lin.sc
+		gdn_out_suh: gdn_out_lin.suh
+		gdn_out_svh: gdn_out_lin.svh
+		moe_router: mr
+		moe_experts: me
+		shared_gate: sg_lin.w
+		shared_up: su_lin.w
+		shared_down: sd_lin.w
+		shared_expert_gate_w: seg_w
+		sg_suh: sg_lin.suh
+		sg_svh: sg_lin.svh
+		su_suh: su_lin.suh
+		su_svh: su_lin.svh
+		sd_suh: sd_lin.suh
+		sd_svh: sd_lin.svh
+		hc_proj_h: ahi
+		hc_upx_h: ahu
+		hc_w_h: ahd
+		attn_hc_norm_w: ahn
+		attn_hc_down_w: ahd
+		attn_hc_up_w: ahu
+		attn_hc_inject_w: ahi
+		mlp_hc_norm_w: mhn
+		mlp_hc_down_w: mhd
+		mlp_hc_up_w: mhu
+		mlp_hc_inject_w: mhi
+		ple_key_proj_w: pk_w
+		ple_value_proj_w: pv_w
+		ple_norm_key_w: pnk_w
+		ple_norm_query_w: pnq_w
+		ple_norm_conv_w: pnc_w
+		ple_conv1d_w: pc_w
+		q_lin: q_lin
+		k_lin: k_lin
+		v_lin: v_lin
+		o_lin: o_lin
+		sg_lin: sg_lin
+		su_lin: su_lin
+		sd_lin: sd_lin
+		gdn_lin: gdn_lin
+		gdn_z_lin: gdn_z_lin
+		gdn_a_lin: gdn_a_lin
+		gdn_b_lin: gdn_b_lin
+		gdn_out_lin: gdn_out_lin
+		d_gate_trellis: d_gt
+		d_gate_suh: d_gsu
+		d_gate_svh: d_gsv
+		d_up_trellis: d_ut
+		d_up_suh: d_usu
+		d_up_svh: d_usv
+		d_down_trellis: d_dt
+		d_down_suh: d_dsu
+		d_down_svh: d_dsv
+		expert_bpw: exp_bpw
+		expert_cb: exp_cb
+		use_exl3: pri.is_exl3
+		bpw: pri.bpw
+		codebook_id: pri.cb
+		global_sc: pri.global_sc
+	}
 }
 
 pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
@@ -405,78 +950,54 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		m.init_device_arenas(dry_run)!
 	}
 	mut sl := loader.new_shard_loader(m.manifest, &m.device_arena, dry_run)
+	defer {
+		sl.cleanup()
+	}
+	emb_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.embed_tokens', 'model.language_model.embed_tokens'])
+	m.act.embed_w = emb_w
+	n_exp := m.manifest.cfg.num_experts
 	for i := 0; i < m.layers.len; i++ {
 		lm := 'model.language_model.layers.${i}'
 		ml := 'model.layers.${i}'
-		kind := m.layers[i].kind
-		in_w, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.input_layernorm', '${lm}.attn_hyper_connection.hc_norm', '${ml}.input_layernorm', '${ml}.attn_hyper_connection.hc_norm'])
-		post_w, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.post_attention_layernorm', '${lm}.mlp_hyper_connection.hc_norm', '${ml}.post_attention_layernorm', '${ml}.mlp_hyper_connection.hc_norm'])
-		qw, qs, q_exl3, q_bpw, q_cb, q_gsc := m.try_load_first(mut sl, ['${lm}.self_attn.q_proj', '${ml}.self_attn.q_proj'])
-		kw, ks, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.self_attn.k_proj', '${ml}.self_attn.k_proj'])
-		vw, vs, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.self_attn.v_proj', '${ml}.self_attn.v_proj'])
-		ow, os_p, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.self_attn.o_proj', '${ml}.self_attn.o_proj'])
-		qn, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.self_attn.q_norm', '${ml}.self_attn.q_norm'])
-		kn, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.self_attn.k_norm', '${ml}.self_attn.k_norm'])
-		iq, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.self_attn.indexer.index_qk_proj', '${lm}.self_attn.indexer.wq_b', '${ml}.self_attn.indexer.wq_b'])
-		ik, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.self_attn.indexer.k_layernorm', '${lm}.self_attn.indexer.wk', '${ml}.self_attn.indexer.wk'])
-		gq, gqs, g_exl3, g_bpw, g_cb, g_gsc := m.try_load_first(mut sl, ['${lm}.linear_attn.in_proj_qkv', '${lm}.linear_attn.in_proj_qkvz', '${ml}.linear_attn.in_proj_qkvz'])
-		gcw, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.linear_attn.conv1d', '${ml}.linear_attn.conv1d'])
-		gcb, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.linear_attn.dt_bias', '${lm}.linear_attn.conv1d_bias', '${ml}.linear_attn.conv1d_bias'])
-		go_p, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.linear_attn.out_proj', '${ml}.linear_attn.out_proj'])
-		mr, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.gate', '${ml}.mlp.gate'])
-		me, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.experts.0.gate_proj', '${lm}.mlp.experts', '${ml}.mlp.experts'])
-		sg, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.gate_proj', '${lm}.mlp.gate_proj', '${ml}.mlp.shared_expert.gate_proj', '${ml}.mlp.gate_proj'])
-		su, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.up_proj', '${lm}.mlp.up_proj', '${ml}.mlp.shared_expert.up_proj', '${ml}.mlp.up_proj'])
-		sd, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.mlp.shared_expert.down_proj', '${lm}.mlp.down_proj', '${ml}.mlp.shared_expert.down_proj', '${ml}.mlp.down_proj'])
-		hp, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.attn_hyper_connection.block_inject_weight', '${lm}.hc.proj_h', '${ml}.hc.proj_h'])
-		hu, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.attn_hyper_connection.input_mix_weight_up', '${lm}.hc.upx_h', '${ml}.hc.upx_h'])
-		hw, _, _, _, _, _ := m.try_load_first(mut sl, ['${lm}.attn_hyper_connection.input_mix_weight_down', '${lm}.hc.w_h', '${ml}.hc.w_h'])
-		m.layer_weights[i] = LayerRuntimeWeights{
-			idx: i
-			kind: kind
-			in_norm_w: in_w
-			post_norm_w: post_w
-			q_proj: qw
-			q_scales: qs
-			k_proj: kw
-			k_scales: ks
-			v_proj: vw
-			v_scales: vs
-			o_proj: ow
-			o_scales: os_p
-			q_norm_w: qn
-			k_norm_w: kn
-			idx_q_proj: iq
-			idx_k_proj: ik
-			gdn_qkvz: gq
-			gdn_scales: gqs
-			gdn_conv_w: gcw
-			gdn_conv_b: gcb
-			gdn_out: go_p
-			moe_router: mr
-			moe_experts: me
-			shared_gate: sg
-			shared_up: su
-			shared_down: sd
-			hc_proj_h: hp
-			hc_upx_h: hu
-			hc_w_h: hw
-			use_exl3: if kind == .qsa_full_attention { q_exl3 } else { g_exl3 }
-			bpw: if kind == .qsa_full_attention { q_bpw } else { g_bpw }
-			codebook_id: if kind == .qsa_full_attention { q_cb } else { g_cb }
-			global_sc: if kind == .qsa_full_attention { q_gsc } else { g_gsc }
-		}
+		m.layer_weights[i] = m.load_block_weights(mut sl, i, m.layers[i].kind, [lm, ml], n_exp)!
 	}
-	fn_w, _, _, _, _, _ := m.try_load_first(mut sl, ['model.language_model.norm', 'model.norm'])
+	fn_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.language_model.norm', 'model.norm'])
 	m.act.final_norm_w = fn_w
-	lm_w, _, _, _, _, _ := m.try_load_ptr(mut sl, 'lm_head')
+	fhc_n, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.language_model.hyper_connection_mixer.hc_norm'])
+	fhc_d, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.language_model.hyper_connection_mixer.input_mix_weight_down'])
+	fhc_u, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.language_model.hyper_connection_mixer.input_mix_weight_up'])
+	m.act.final_hc_norm_w = fhc_n
+	m.act.final_hc_down_w = fhc_d
+	m.act.final_hc_up_w = fhc_u
+
+	lm_w, lm_sc, lm_suh, lm_svh, lm_exl3, lm_bpw, lm_cb, lm_gsc, _ := m.try_load_ptr(mut sl, 'lm_head')
 	m.act.lm_head_w = lm_w
+	m.act.lm_head_sc = lm_sc
+	m.act.lm_head_suh = lm_suh
+	m.act.lm_head_svh = lm_svh
+	m.act.lm_head_exl3 = lm_exl3
+	m.act.lm_head_bpw = lm_bpw
+	m.act.lm_head_cb = lm_cb
+	m.act.lm_head_gsc = lm_gsc
 	if m.mtp_head.active {
-		mp_w, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.fc_hidden', 'mtp.layers.0.eh_proj'])
-		mn_w, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.hyper_connection_mixer.hc_norm', 'mtp.layers.0.norm'])
-		m.mtp_head.proj_w = mp_w
+		pfh, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.pre_fc_norm_hidden'])
+		pfe, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.pre_fc_norm_embedding'])
+		fch := m.load_linear_first(mut sl, ['mtp.fc_hidden', 'mtp.layers.0.eh_proj'])
+		fce := m.load_linear_first(mut sl, ['mtp.fc_embedding'])
+		mn_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.hyper_connection_mixer.hc_norm', 'mtp.layers.0.norm'])
+		md_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.hyper_connection_mixer.input_mix_weight_down'])
+		mu_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.hyper_connection_mixer.input_mix_weight_up'])
+		m.mtp_head.pre_fc_norm_hidden_w = pfh
+		m.mtp_head.pre_fc_norm_embed_w = pfe
+		m.mtp_head.fc_hidden_lin = fch
+		m.mtp_head.fc_embed_lin = fce
+		m.mtp_head.mixer_hc_norm_w = mn_w
+		m.mtp_head.mixer_hc_down_w = md_w
+		m.mtp_head.mixer_hc_up_w = mu_w
+		m.mtp_head.proj_w = fch.w
 		m.mtp_head.norm_w = mn_w
 		m.mtp_head.lm_head_w = lm_w
+		m.mtp_head.layer0 = m.load_block_weights(mut sl, 0, .qsa_full_attention, ['mtp.layers.0'], n_exp)!
 	}
 	m.loaded_tensors = sl.loaded_count
 	return sl.loaded_count
@@ -491,33 +1012,388 @@ pub fn (mut m Qwen4ExpModel) close() {
 	m.streams.destroy()
 }
 
-fn (m &Qwen4ExpModel) run_linear(x voidptr, w voidptr, sc voidptr, y voidptr, rows int, k_dim int, n_dim int, lw LayerRuntimeWeights) int {
-	if lw.use_exl3 {
-		return cuda.gemv_exl3(x, w, sc, y, i32(rows), i32(k_dim), i32(n_dim), i32(lw.bpw), i32(lw.codebook_id), m.streams.compute)
+fn (m &Qwen4ExpModel) run_linear(x voidptr, t LinearTensor, y voidptr, rows int, k_dim int, n_dim int) int {
+	if t.w == unsafe { nil } {
+		return cuda.es_err_invalid_arg
 	}
-	return cuda.gemv_nvfp4(x, w, sc, lw.global_sc, y, i32(rows), i32(k_dim), i32(n_dim), m.streams.compute)
+	if t.is_exl3 {
+		return cuda.gemv_exl3_had(x, t.w, t.suh, t.svh, m.act.work_x, y, i32(rows), i32(k_dim), i32(n_dim), i32(t.bpw), i32(t.cb), m.streams.compute)
+	}
+	return cuda.gemv_nvfp4(x, t.w, t.sc, t.global_sc, y, i32(rows), i32(k_dim), i32(n_dim), m.streams.compute)
 }
 
-fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, rows int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, num_experts int, top_k int, desc_ptr &C.EsGraphDesc, mut trace []string) !(int, int, int, int) {
+fn f16_u16_to_f32(h u16) f32 {
+	sign := (u32(h) & 0x8000) << 16
+	exp := (u32(h) >> 10) & 0x1F
+	mant := u32(h) & 0x3FF
+	mut bits := u32(0)
+	if exp == 0 {
+		if mant == 0 {
+			bits = sign
+		} else {
+			mut m := mant
+			mut e := u32(127 - 14)
+			for (m & 0x400) == 0 {
+				m <<= 1
+				e--
+			}
+			m &= 0x3FF
+			bits = sign | (e << 23) | (m << 13)
+		}
+	} else if exp == 31 {
+		bits = sign | 0x7F800000 | (mant << 13)
+	} else {
+		bits = sign | ((exp + 112) << 23) | (mant << 13)
+	}
+	return *unsafe { &f32(&bits) }
+}
+
+fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim int, hc_mult int, ple_emb []f32) ! {
+	if !m.ple_state.loaded || ple_emb.len == 0 || m.hc_slots.streams_f32 == unsafe { nil } {
+		return
+	}
+	hc_hidden := hc_mult * hidden_dim
+	ple_dim := ple_emb.len / rows
+	if ple_dim <= 0 || m.ple_state.key_proj_f16.len < hc_hidden * ple_dim || m.ple_state.val_proj_f16.len < hidden_dim * ple_dim {
+		return
+	}
+	bytes := u64(rows) * u64(hc_hidden) * 4
+	mut streams := []f32{len: rows * hc_hidden}
+	rc_d2h := m.streams.dma_d2h_sync(streams.data, voidptr(m.hc_slots.streams_f32), bytes)
+	if rc_d2h != 0 {
+		return error('ple streams d2h failed: rc=${rc_d2h}')
+	}
+
+	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
+	gate_scale := f32(1.0 / math.sqrt(f64(hidden_dim)))
+	dilation := if m.manifest.cfg.ngram_size > 0 { m.manifest.cfg.ngram_size } else { 3 }
+	k_sz := if m.manifest.cfg.ple_conv_kernel_size > 0 { m.manifest.cfg.ple_conv_kernel_size } else { 4 }
+	win := if k_sz > 1 { (k_sz - 1) * dilation } else { 0 }
+
+	mut conv_st := m.ple_state.slot_conv_st[slot] or { []f32{len: win * hc_hidden} }
+	if conv_st.len < win * hc_hidden {
+		conv_st = []f32{len: win * hc_hidden}
+	}
+	mut gated_hist := []f32{len: (win + rows) * hc_hidden}
+	for t := 0; t < win; t++ {
+		for c := 0; c < hc_hidden; c++ {
+			gated_hist[t * hc_hidden + c] = conv_st[t * hc_hidden + c]
+		}
+	}
+
+	mut key := []f32{len: hc_hidden}
+	mut val := []f32{len: hidden_dim}
+	mut q_normed := []f32{len: hidden_dim}
+	mut k_normed := []f32{len: hidden_dim}
+
+	for r := 0; r < rows; r++ {
+		emb_off := r * ple_dim
+		for out_i := 0; out_i < hc_hidden; out_i++ {
+			mut acc := f32(0.0)
+			w_off := out_i * ple_dim
+			for k := 0; k < ple_dim; k++ {
+				acc += ple_emb[emb_off + k] * f16_u16_to_f32(m.ple_state.key_proj_f16[w_off + k])
+			}
+			key[out_i] = acc
+		}
+		for out_i := 0; out_i < hidden_dim; out_i++ {
+			mut acc := f32(0.0)
+			w_off := out_i * ple_dim
+			for k := 0; k < ple_dim; k++ {
+				acc += ple_emb[emb_off + k] * f16_u16_to_f32(m.ple_state.val_proj_f16[w_off + k])
+			}
+			val[out_i] = acc
+		}
+		for h := 0; h < hc_mult; h++ {
+			base := h * hidden_dim
+			s_base := r * hc_hidden + base
+			mut sq_k := f32(0.0)
+			mut sq_q := f32(0.0)
+			for d := 0; d < hidden_dim; d++ {
+				kv := key[base + d]
+				qv := streams[s_base + d]
+				sq_k += kv * kv
+				sq_q += qv * qv
+			}
+			inv_k := f32(1.0 / math.sqrt(f64(sq_k / f32(hidden_dim) + eps)))
+			inv_q := f32(1.0 / math.sqrt(f64(sq_q / f32(hidden_dim) + eps)))
+			mut dot := f32(0.0)
+			for d := 0; d < hidden_dim; d++ {
+				nk_w := if base + d < m.ple_state.norm_key_f16.len {
+					f32(1.0) + f16_u16_to_f32(m.ple_state.norm_key_f16[base + d])
+				} else {
+					f32(1.0)
+				}
+				nq_w := if base + d < m.ple_state.norm_qry_f16.len {
+					f32(1.0) + f16_u16_to_f32(m.ple_state.norm_qry_f16[base + d])
+				} else {
+					f32(1.0)
+				}
+				kn := key[base + d] * inv_k * nk_w
+				qn := streams[s_base + d] * inv_q * nq_w
+				k_normed[d] = kn
+				q_normed[d] = qn
+				dot += qn * kn
+			}
+			g := dot * gate_scale
+			ag := if g < 0 { -g } else { g }
+			sq_g := f32(math.sqrt(f64(if ag > f32(1e-6) { ag } else { f32(1e-6) })))
+			ss := if g > 0 { sq_g } else if g < 0 { -sq_g } else { f32(0.0) }
+			sig := f32(1.0 / (1.0 + math.exp(f64(-ss))))
+			mut sq_c := f32(0.0)
+			for d := 0; d < hidden_dim; d++ {
+				gv := sig * val[d]
+				streams[s_base + d] += gv
+				sq_c += gv * gv
+			}
+			inv_c := f32(1.0 / math.sqrt(f64(sq_c / f32(hidden_dim) + eps)))
+			for d := 0; d < hidden_dim; d++ {
+				gv := sig * val[d]
+				nc_w := if base + d < m.ple_state.norm_cnv_f16.len {
+					f32(1.0) + f16_u16_to_f32(m.ple_state.norm_cnv_f16[base + d])
+				} else {
+					f32(1.0)
+				}
+				gated_hist[(win + r) * hc_hidden + base + d] = gv * inv_c * nc_w
+			}
+		}
+		if k_sz > 0 && m.ple_state.conv1d_f16.len >= hc_hidden * k_sz {
+			for c := 0; c < hc_hidden; c++ {
+				mut conv_sum := f32(0.0)
+				for tap := 0; tap < k_sz; tap++ {
+					src_t := (win + r) - (k_sz - 1 - tap) * dilation
+					if src_t >= 0 {
+						conv_sum += gated_hist[src_t * hc_hidden + c] * f16_u16_to_f32(m.ple_state.conv1d_f16[c * k_sz + tap])
+					}
+				}
+				silu_c := conv_sum / f32(1.0 + math.exp(f64(-conv_sum)))
+				streams[r * hc_hidden + c] += silu_c
+			}
+		}
+	}
+	if win > 0 {
+		for t := 0; t < win; t++ {
+			src_t := rows + t
+			for c := 0; c < hc_hidden; c++ {
+				conv_st[t * hc_hidden + c] = gated_hist[src_t * hc_hidden + c]
+			}
+		}
+		m.ple_state.slot_conv_st[slot] = conv_st
+	}
+	rc_h2d := m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), streams.data, bytes)
+	if rc_h2d != 0 {
+		return error('ple streams h2d failed: rc=${rc_h2d}')
+	}
+}
+
+fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, bsz int, rows int, extra_tokens int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, desc_ptr &C.EsGraphDesc, out_buf voidptr) ! {
+	if m.act.q_buf == unsafe { nil } || m.act.attn_out == unsafe { nil } || lw.q_proj == unsafe { nil } || lw.k_proj == unsafe { nil } || lw.v_proj == unsafe { nil } {
+		return
+	}
+	q_dim := num_q_heads * head_dim
+	kv_dim := num_kv_heads * head_dim
+	has_sigmoid_gate := lw.q_out_dim == 2 * q_dim || m.manifest.cfg.output_gate_type == 'sigmoid'
+	if has_sigmoid_gate && lw.q_out_dim == 2 * q_dim {
+		rc_q := m.run_linear(m.act.normed, lw.q_lin, m.act.gate_buf, rows, hidden_dim, 2 * q_dim)
+		if rc_q != 0 {
+			return error('${layer_label} q_proj(gated) failed: rc=${rc_q}')
+		}
+		row_head_bytes := u64(head_dim) * 2
+		for r := 0; r < rows; r++ {
+			for h := 0; h < num_q_heads; h++ {
+				dst_off := u64(r * num_q_heads + h) * row_head_bytes
+				src_off := u64(r * num_q_heads + h) * 2 * row_head_bytes
+				cuda.memcpy_async(unsafe { voidptr(u64(m.act.q_buf) + dst_off) }, unsafe { voidptr(u64(m.act.gate_buf) + src_off) }, row_head_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+			}
+		}
+	} else {
+		rc_q := m.run_linear(m.act.normed, lw.q_lin, m.act.q_buf, rows, hidden_dim, q_dim)
+		if rc_q != 0 {
+			return error('${layer_label} q_proj failed: rc=${rc_q}')
+		}
+	}
+	rc_k := m.run_linear(m.act.normed, lw.k_lin, m.act.k_buf, rows, hidden_dim, kv_dim)
+	if rc_k != 0 {
+		return error('${layer_label} k_proj failed: rc=${rc_k}')
+	}
+	rc_v := m.run_linear(m.act.normed, lw.v_lin, m.act.v_buf, rows, hidden_dim, kv_dim)
+	if rc_v != 0 {
+		return error('${layer_label} v_proj failed: rc=${rc_v}')
+	}
+	if lw.q_norm_w != unsafe { nil } {
+		rc_qn := cuda.rmsnorm_per_head_f16(m.act.q_buf, lw.q_norm_w, i32(rows), i32(num_q_heads), i32(head_dim), eps, unit_bias, m.streams.compute)
+		if rc_qn != 0 {
+			return error('${layer_label} q_norm failed: rc=${rc_qn}')
+		}
+	}
+	if lw.k_norm_w != unsafe { nil } {
+		rc_kn := cuda.rmsnorm_per_head_f16(m.act.k_buf, lw.k_norm_w, i32(rows), i32(num_kv_heads), i32(head_dim), eps, unit_bias, m.streams.compute)
+		if rc_kn != 0 {
+			return error('${layer_label} k_norm failed: rc=${rc_kn}')
+		}
+	}
+	rc_rope := cuda.rope_yarn_f16(m.act.q_buf, m.act.k_buf, m.kv_bufs.d_positions, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(rotary_dim), theta, m.yarn_fac, 1.0, 32.0, 1.0, i32(orig_max), m.streams.compute)
+	if rc_rope != 0 {
+		return error('${layer_label} rope_yarn_f16 failed: rc=${rc_rope}')
+	}
+	safe_kv_idx := if kv_idx < m.kv_bufs.kv_num_layers { kv_idx } else { 0 }
+	lk_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + u64(safe_kv_idx) * m.kv_bufs.layer_k_stride) }
+	lk_scales := unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + u64(safe_kv_idx) * m.kv_bufs.layer_ks_stride) }
+	lk_mean := unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + u64(safe_kv_idx) * m.kv_bufs.layer_km_stride) }
+	lv_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + u64(safe_kv_idx) * m.kv_bufs.layer_v_stride) }
+	lv_scales := unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + u64(safe_kv_idx) * m.kv_bufs.layer_vs_stride) }
+	if has_qsa && m.kv_bufs.qsa_k_pooled != unsafe { nil } {
+		if lw.idx_qk_lin.w != unsafe { nil } {
+			idx_h := if m.manifest.cfg.indexer_n_heads > 0 { m.manifest.cfg.indexer_n_heads } else { 4 }
+			idx_kvh := if m.manifest.cfg.indexer_kv_heads > 0 { m.manifest.cfg.indexer_kv_heads } else { 1 }
+			idx_hd := if m.manifest.cfg.indexer_head_dim > 0 { m.manifest.cfg.indexer_head_dim } else { 128 }
+			idx_out := (idx_h + idx_kvh) * idx_hd
+			_ = m.run_linear(m.act.normed, lw.idx_qk_lin, m.act.up_buf, rows, hidden_dim, idx_out)
+			if lw.idx_q_norm_w != unsafe { nil } {
+				_ = cuda.rmsnorm_per_head_f16(m.act.up_buf, lw.idx_q_norm_w, i32(rows), i32(idx_h), i32(idx_hd), eps, 1, m.streams.compute)
+			}
+		}
+		cuda.qsa_stage_and_pool(m.act.k_buf, lk_nvfp4, lk_scales, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.d_block_table, i32(bsz), i32(extra_tokens), i32(m.graph_runner.max_seq_pages), i32(m.kv_bufs.max_blocks), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), i32(m.kv_bufs.qsa_cr), m.streams.compute)
+		cuda.qsa_topk(m.act.q_buf, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.qsa_topk_indices, i32(bsz), i32(m.kv_bufs.qsa_topk), i32(m.cfg.page_size), m.streams.compute)
+	}
+	if m.kv_bufs.k_nvfp4 != unsafe { nil } {
+		rc_kva := cuda.kv_append_nvfp4(m.act.k_buf, m.act.v_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
+		if rc_kva != 0 {
+			return error('${layer_label} kv_append_nvfp4 failed: rc=${rc_kva}')
+		}
+	}
+	if m.cfg.sealkv_enabled && m.kv_bufs.sealkv_fp16 != unsafe { nil } {
+		cuda.kv_append_fp16(m.act.k_buf, m.act.v_buf, m.kv_bufs.sealkv_fp16, m.kv_bufs.page_fp16_slot, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
+	}
+	if is_prefill || rows > bsz {
+		rc_pa := cuda.nvfp4_paged_attn_prefill(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, desc_ptr, m.act.attn_out, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
+		if rc_pa != 0 {
+			return error('${layer_label} paged_attn_prefill failed: rc=${rc_pa}')
+		}
+	} else {
+		rc_da := cuda.nvfp4_paged_attn_decode(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, unsafe { nil }, unsafe { nil }, desc_ptr, m.act.attn_out, i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
+		if rc_da != 0 {
+			return error('${layer_label} paged_attn_decode failed: rc=${rc_da}')
+		}
+	}
+	mut o_in := m.act.attn_out
+	if has_sigmoid_gate && lw.q_out_dim == 2 * q_dim {
+		rc_sg := cuda.attn_sigmoid_gate_f16(m.act.gate_buf, m.act.attn_out, m.act.up_buf, i32(rows), i32(num_q_heads), i32(head_dim), m.streams.compute)
+		if rc_sg != 0 {
+			return error('${layer_label} attn_sigmoid_gate_f16 failed: rc=${rc_sg}')
+		}
+		o_in = m.act.up_buf
+	}
+	if lw.o_proj != unsafe { nil } {
+		rc_o := m.run_linear(o_in, lw.o_lin, out_buf, rows, q_dim, hidden_dim)
+		if rc_o != 0 {
+			return error('${layer_label} o_proj failed: rc=${rc_o}')
+		}
+	}
+}
+
+fn (m &Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label string, rows int, hidden_dim int, moe_inter_dim int, shared_inter_dim int, num_experts int, top_k int, prune f32) ! {
+	if m.act.normed == unsafe { nil } || m.act.moe_out == unsafe { nil } {
+		return
+	}
+	if lw.d_gate_trellis != unsafe { nil } && lw.moe_router != unsafe { nil } && m.act.d_expert_ids != unsafe { nil } && m.act.d_expert_weights != unsafe { nil } {
+		rc_tk := cuda.moe_topk_f32(m.act.normed, lw.moe_router, m.act.d_expert_ids, m.act.d_expert_weights, m.act.d_shared_gate, lw.shared_expert_gate_w, i32(rows), i32(hidden_dim), i32(num_experts), i32(top_k), prune, m.streams.compute)
+		if rc_tk != 0 {
+			return error('${layer_label} moe_topk_f32 failed: rc=${rc_tk}')
+		}
+		rc_ex := cuda.moe_experts_exl3(m.act.normed, m.act.d_expert_ids, m.act.d_expert_weights, lw.d_gate_trellis, lw.d_gate_suh, lw.d_gate_svh, lw.d_up_trellis, lw.d_up_suh, lw.d_up_svh, lw.d_down_trellis, lw.d_down_suh, lw.d_down_svh, m.act.moe_scratch, m.act.moe_out, i32(rows), i32(hidden_dim), i32(moe_inter_dim), i32(top_k), i32(lw.expert_bpw), i32(lw.expert_cb), m.streams.compute)
+		if rc_ex != 0 {
+			return error('${layer_label} moe_experts_exl3 failed: rc=${rc_ex}')
+		}
+		if lw.shared_gate != unsafe { nil } && lw.shared_up != unsafe { nil } && lw.shared_down != unsafe { nil } && m.act.shared_inter_buf != unsafe { nil } && m.act.shared_out_buf != unsafe { nil } {
+			rc_sg := m.run_linear(m.act.normed, lw.sg_lin, m.act.gate_buf, rows, hidden_dim, shared_inter_dim)
+			if rc_sg != 0 {
+				return error('${layer_label} shared_expert.gate_proj failed: rc=${rc_sg}')
+			}
+			rc_su := m.run_linear(m.act.normed, lw.su_lin, m.act.up_buf, rows, hidden_dim, shared_inter_dim)
+			if rc_su != 0 {
+				return error('${layer_label} shared_expert.up_proj failed: rc=${rc_su}')
+			}
+			rc_sw := cuda.swiglu_f16(m.act.gate_buf, m.act.up_buf, m.act.shared_inter_buf, i32(rows), i32(shared_inter_dim), m.streams.compute)
+			if rc_sw != 0 {
+				return error('${layer_label} shared_expert swiglu_f16 failed: rc=${rc_sw}')
+			}
+			rc_sd := m.run_linear(m.act.shared_inter_buf, lw.sd_lin, m.act.shared_out_buf, rows, shared_inter_dim, hidden_dim)
+			if rc_sd != 0 {
+				return error('${layer_label} shared_expert.down_proj failed: rc=${rc_sd}')
+			}
+			rc_add := cuda.residual_add_f16(m.act.moe_out, m.act.shared_out_buf, i32(rows * hidden_dim), m.streams.compute)
+			if rc_add != 0 {
+				return error('${layer_label} shared_expert residual_add failed: rc=${rc_add}')
+			}
+		}
+		return
+	}
+	if lw.moe_experts != unsafe { nil } {
+		cuda.moe_route_and_gemv(m.act.normed, m.act.router_logits, lw.moe_experts, m.act.moe_out, i32(rows), i32(hidden_dim), i32(num_experts), i32(top_k), prune, m.streams.compute)
+	}
+	if lw.shared_gate != unsafe { nil } && lw.shared_up != unsafe { nil } {
+		cuda.swiglu_f16(m.act.gate_buf, m.act.up_buf, m.act.moe_out, i32(rows), i32(hidden_dim), m.streams.compute)
+	}
+}
+
+fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, rows int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, inter_dim int, num_experts int, top_k int, ple_emb []f32, desc_ptr &C.EsGraphDesc, mut trace []string) !(int, int, int, int) {
 	mut gdn_n := 0
 	mut qsa_n := 0
 	mut moe_n := 0
 	mut gr_n := 0
+	mut qsa_layer_idx := 0
 	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
-	orig_max := if m.manifest.cfg.max_position_embeddings > 0 { m.manifest.cfg.max_position_embeddings } else { 32768 }
+	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 {
+		m.manifest.cfg.original_max_position_embeddings
+	} else if m.manifest.cfg.max_position_embeddings > 0 {
+		m.manifest.cfg.max_position_embeddings
+	} else {
+		32768
+	}
 	theta := if m.manifest.cfg.rope_theta > 1.0 { m.manifest.cfg.rope_theta } else { f32(1000000.0) }
-	sm_scale := f32(1.0 / 11.3137085) // 1/sqrt(128) fallback when head_dim=128
+	sm_scale := f32(1.0 / math.sqrt(f64(head_dim)))
+	is_dense_arch := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
+	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
+	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
+	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 { m.manifest.cfg.moe_intermediate_size } else { inter_dim }
+	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 { m.manifest.cfg.shared_expert_intermediate_size } else { moe_inter_dim }
+	gdn_k_heads := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
+	gdn_v_heads := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
+	gdn_k_dim := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
+	gdn_v_dim := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	gdn_is_sig := if m.manifest.cfg.output_gate_type == 'sigmoid' { i32(1) } else { i32(0) }
+	slot0 := if batch.slot_ids.len > 0 { batch.slot_ids[0] } else { 0 }
 
 	for i, l in m.layers {
 		lw := if i < m.layer_weights.len { m.layer_weights[i] } else { LayerRuntimeWeights{ idx: i, kind: l.kind } }
-		unit_bias := if l.kind == .qsa_full_attention { i32(1) } else { i32(0) }
+		unit_bias := if !is_dense_arch && l.kind == .qsa_full_attention { i32(1) } else { i32(0) }
 
-		if batch.dry_run {
-			trace << 'L${l.idx}:es_rmsnorm_f16(rows=${rows},dim=${hidden_dim},unit_offset=${unit_bias})'
-		} else if m.act.hidden != unsafe { nil } && m.act.normed != unsafe { nil } && lw.in_norm_w != unsafe { nil } {
-			rc := cuda.rmsnorm_f16(m.act.hidden, lw.in_norm_w, m.act.residual, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, unit_bias, m.streams.compute)
-			if rc != 0 {
-				return error('layer ${l.idx} rmsnorm failed: rc=${rc}')
+		if l.has_ple {
+			if batch.dry_run {
+				trace << 'L${l.idx}:ple_inject(rows=${rows},ngram=${m.manifest.cfg.ngram_size})'
+			} else {
+				m.execute_ple_injection(slot0, rows, hidden_dim, hc_mult, ple_emb)!
+			}
+		}
+
+		if l.has_hc_mix && !is_dense_arch {
+			if batch.dry_run {
+				trace << 'L${l.idx}:gr_mix_f32(attn,hc_mult=${hc_mult},lowrank=${hc_lowrank})'
+			} else if m.hc_slots.streams_f32 != unsafe { nil } && lw.attn_hc_norm_w != unsafe { nil } && lw.attn_hc_down_w != unsafe { nil } && lw.attn_hc_up_w != unsafe { nil } && lw.attn_hc_inject_w != unsafe { nil } {
+				rc_gm := cuda.gr_mix_f32(m.hc_slots.streams_f32, lw.attn_hc_norm_w, lw.attn_hc_down_w, lw.attn_hc_up_w, lw.attn_hc_inject_w, eps, m.hc_slots.post_a_f32, m.act.normed, m.hc_slots.dots_f32, i32(rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+				if rc_gm != 0 {
+					return error('layer ${l.idx} attn gr_mix_f32 failed: rc=${rc_gm}')
+				}
+			}
+		} else {
+			if batch.dry_run {
+				trace << 'L${l.idx}:es_rmsnorm_f16(rows=${rows},dim=${hidden_dim},unit_offset=${unit_bias})'
+			} else if m.act.hidden != unsafe { nil } && m.act.normed != unsafe { nil } && lw.in_norm_w != unsafe { nil } {
+				rc := cuda.rmsnorm_f16(m.act.hidden, lw.in_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, unit_bias, m.streams.compute)
+				if rc != 0 {
+					return error('layer ${l.idx} rmsnorm failed: rc=${rc}')
+				}
 			}
 		}
 
@@ -525,52 +1401,74 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			gdn_n++
 			staged_mode := if batch.staged_gdn && m.cfg.gdn_staged { i32(1) } else { i32(0) }
 			if batch.dry_run {
-				trace << 'L${l.idx}:es_gdn_step_staged(bsz=${bsz},staged=${staged_mode})'
+				trace << 'L${l.idx}:es_gdn_step_staged(bsz=${bsz},staged=${staged_mode})+gdn_gated_rmsnorm_f16'
 			} else if lw.gdn_qkvz != unsafe { nil } && lw.gdn_conv_w != unsafe { nil } && m.act.attn_out != unsafe { nil } {
-				m.run_linear(m.act.normed, lw.gdn_qkvz, lw.gdn_scales, m.act.q_buf, rows, hidden_dim, 4 * num_q_heads * head_dim, lw)
-				rc := cuda.gdn_step_staged(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(num_q_heads), i32(head_dim), staged_mode, m.streams.compute)
+				qkv_dim := 2 * gdn_k_heads * gdn_k_dim + gdn_v_heads * gdn_v_dim
+				z_dim := gdn_v_heads * gdn_v_dim
+				rc_gdn_proj := m.run_linear(m.act.normed, lw.gdn_lin, m.act.q_buf, rows, hidden_dim, qkv_dim)
+				if rc_gdn_proj != 0 {
+					return error('layer ${l.idx} gdn_qkv_proj failed: rc=${rc_gdn_proj}')
+				}
+				if lw.gdn_z_lin.w != unsafe { nil } {
+					rc_z := m.run_linear(m.act.normed, lw.gdn_z_lin, m.act.gate_buf, rows, hidden_dim, z_dim)
+					if rc_z != 0 {
+						return error('layer ${l.idx} gdn_z_proj failed: rc=${rc_z}')
+					}
+				}
+				cuda.memset_async(m.act.attn_out, 0, u64(rows) * u64(z_dim) * 2, m.streams.compute)
+				rc := cuda.gdn_step_staged(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(gdn_k_heads), i32(gdn_k_dim), staged_mode, m.streams.compute)
 				if rc != 0 {
 					return error('layer ${l.idx} gdn_step_staged failed: rc=${rc}')
+				}
+				mut o_in := m.act.attn_out
+				if lw.gdn_norm_w != unsafe { nil } && lw.gdn_z_lin.w != unsafe { nil } {
+					rc_gn := cuda.gdn_gated_rmsnorm_f16(m.act.attn_out, lw.gdn_norm_w, m.act.gate_buf, m.act.up_buf, i32(rows), i32(gdn_v_heads), i32(gdn_v_dim), eps, 0, gdn_is_sig, m.streams.compute)
+					if rc_gn != 0 {
+						return error('layer ${l.idx} gdn_gated_rmsnorm_f16 failed: rc=${rc_gn}')
+					}
+					o_in = m.act.up_buf
+				}
+				if lw.gdn_out_lin.w != unsafe { nil } {
+					rc_go := m.run_linear(o_in, lw.gdn_out_lin, m.act.normed, rows, z_dim, hidden_dim)
+					if rc_go != 0 {
+						return error('layer ${l.idx} gdn out_proj failed: rc=${rc_go}')
+					}
 				}
 			}
 		} else {
 			qsa_n++
 			if batch.dry_run {
 				trace << 'L${l.idx}:es_rope_yarn_f16(rotary=${rotary_dim},yarn=${m.yarn_fac})+es_qsa_stage_and_pool+es_qsa_topk+es_nvfp4_paged_attn'
-			} else if m.act.q_buf != unsafe { nil } && m.act.attn_out != unsafe { nil } && lw.q_proj != unsafe { nil } && lw.k_proj != unsafe { nil } && lw.v_proj != unsafe { nil } {
-				m.run_linear(m.act.normed, lw.q_proj, lw.q_scales, m.act.q_buf, rows, hidden_dim, num_q_heads * head_dim, lw)
-				m.run_linear(m.act.normed, lw.k_proj, lw.k_scales, m.act.k_buf, rows, hidden_dim, num_kv_heads * head_dim, lw)
-				m.run_linear(m.act.normed, lw.v_proj, lw.v_scales, m.act.v_buf, rows, hidden_dim, num_kv_heads * head_dim, lw)
-				cuda.rope_yarn_f16(m.act.q_buf, m.act.k_buf, m.kv_bufs.d_positions, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(rotary_dim), theta, m.yarn_fac, 1.0, 32.0, 1.0, i32(orig_max), m.streams.compute)
-				if l.has_qsa && m.kv_bufs.qsa_k_pooled != unsafe { nil } {
-					cuda.qsa_stage_and_pool(m.act.k_buf, m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.d_block_table, i32(bsz), i32(batch.extra_tokens), i32(m.graph_runner.max_seq_pages), i32(m.kv_bufs.max_blocks), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), i32(m.kv_bufs.qsa_cr), m.streams.compute)
-					cuda.qsa_topk(m.act.q_buf, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.qsa_topk_indices, i32(bsz), i32(m.kv_bufs.qsa_topk), i32(m.cfg.page_size), m.streams.compute)
-				}
-				if m.cfg.sealkv_enabled && m.kv_bufs.sealkv_fp16 != unsafe { nil } {
-					cuda.kv_append_fp16(m.act.k_buf, m.act.v_buf, m.kv_bufs.sealkv_fp16, m.kv_bufs.page_fp16_slot, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
-				} else if m.kv_bufs.k_nvfp4 != unsafe { nil } {
-					cuda.kv_append_nvfp4(m.act.k_buf, m.act.v_buf, m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3, m.kv_bufs.k_mean_fp16, m.kv_bufs.v_nvfp4, m.kv_bufs.v_scales_e4m3, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
-				}
-				if batch.is_prefill {
-					cuda.nvfp4_paged_attn_prefill(m.act.q_buf, m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3, m.kv_bufs.k_mean_fp16, m.kv_bufs.v_nvfp4, m.kv_bufs.v_scales_e4m3, desc_ptr, m.act.attn_out, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
-				} else {
-					cuda.nvfp4_paged_attn_decode(m.act.q_buf, m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3, m.kv_bufs.k_mean_fp16, m.kv_bufs.v_nvfp4, m.kv_bufs.v_scales_e4m3, m.kv_bufs.sealkv_fp16, m.kv_bufs.page_fp16_slot, desc_ptr, m.act.attn_out, i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
-				}
+			} else {
+				m.run_qsa_attention_step(lw, 'layer ${l.idx}', l.has_qsa, qsa_layer_idx, bsz, rows, batch.extra_tokens, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, unit_bias, batch.is_prefill, desc_ptr, m.act.normed)!
 			}
+			qsa_layer_idx++
 		}
 
-		if l.has_hc_mix {
+		if l.has_hc_mix && !is_dense_arch {
 			gr_n++
-			post_prev := if l.post_slot_b { m.hc_slots.post_a } else { m.hc_slots.post_b }
-			post_out := if l.post_slot_b { m.hc_slots.post_b } else { m.hc_slots.post_a }
-			if !batch.dry_run && post_out != unsafe { nil } && post_out == post_prev {
-				return error('hyperconnection ping-pong alias fault at layer ${l.idx}')
+			if batch.dry_run {
+				trace << 'L${l.idx}:gr_apply_f32(attn)'
+			} else if m.hc_slots.streams_f32 != unsafe { nil } && m.hc_slots.post_a_f32 != unsafe { nil } && lw.attn_hc_norm_w != unsafe { nil } {
+				rc_ga := cuda.gr_apply_f32(m.hc_slots.streams_f32, m.act.normed, m.hc_slots.post_a_f32, i32(rows), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+				if rc_ga != 0 {
+					return error('layer ${l.idx} attn gr_apply_f32 failed: rc=${rc_ga}')
+				}
 			}
 			if batch.dry_run {
-				slot_tag := if l.post_slot_b { 'A->B' } else { 'B->A' }
-				trace << 'L${l.idx}:es_gr_mix(pingpong=${slot_tag})'
-			} else if m.act.attn_out != unsafe { nil } && lw.hc_proj_h != unsafe { nil } && lw.hc_upx_h != unsafe { nil } && lw.hc_w_h != unsafe { nil } {
-				cuda.gr_mix(m.act.attn_out, lw.hc_proj_h, lw.hc_upx_h, lw.hc_w_h, eps, m.hc_slots.dots, post_out, m.act.hidden, m.act.residual, post_prev, i32(rows), i32(hidden_dim), i32(m.hc_slots.proj_m), m.streams.compute)
+				trace << 'L${l.idx}:gr_mix_f32(mlp,hc_mult=${hc_mult},lowrank=${hc_lowrank})'
+			} else if m.hc_slots.streams_f32 != unsafe { nil } && lw.mlp_hc_norm_w != unsafe { nil } && lw.mlp_hc_down_w != unsafe { nil } && lw.mlp_hc_up_w != unsafe { nil } && lw.mlp_hc_inject_w != unsafe { nil } {
+				rc_gm := cuda.gr_mix_f32(m.hc_slots.streams_f32, lw.mlp_hc_norm_w, lw.mlp_hc_down_w, lw.mlp_hc_up_w, lw.mlp_hc_inject_w, eps, m.hc_slots.post_b_f32, m.act.normed, m.hc_slots.dots_f32, i32(rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+				if rc_gm != 0 {
+					return error('layer ${l.idx} mlp gr_mix_f32 failed: rc=${rc_gm}')
+				}
+			}
+		} else if is_dense_arch && lw.o_proj != unsafe { nil } {
+			if !batch.dry_run {
+				rc_ra := cuda.residual_add_f16(m.act.hidden, m.act.normed, i32(rows * hidden_dim), m.streams.compute)
+				if rc_ra != 0 {
+					return error('layer ${l.idx} attn residual_add failed: rc=${rc_ra}')
+				}
 			}
 		}
 
@@ -578,16 +1476,52 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			moe_n++
 			prune := if m.cfg.moe_conf_topk { m.cfg.moe_conf_thresh } else { f32(0.0) }
 			if batch.dry_run {
-				trace << 'L${l.idx}:es_moe_route_and_gemv(experts=${num_experts},topk=${top_k},prune=${prune})+es_swiglu_f16'
-			} else if m.act.normed != unsafe { nil } && m.act.moe_out != unsafe { nil } {
-				if lw.post_norm_w != unsafe { nil } {
+				trace << 'L${l.idx}:moe_topk_f32+moe_experts_exl3(experts=${num_experts},topk=${top_k},prune=${prune})+shared_expert'
+			} else {
+				if is_dense_arch && lw.post_norm_w != unsafe { nil } {
 					cuda.rmsnorm_f16(m.act.hidden, lw.post_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, 0, m.streams.compute)
 				}
-				if lw.moe_experts != unsafe { nil } {
-					cuda.moe_route_and_gemv(m.act.normed, m.act.router_logits, lw.moe_experts, m.act.moe_out, i32(rows), i32(hidden_dim), i32(num_experts), i32(top_k), prune, m.streams.compute)
+				m.run_moe_exl3_block(lw, 'layer ${l.idx}', rows, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune)!
+			}
+			if l.has_hc_mix && !is_dense_arch {
+				if batch.dry_run {
+					trace << 'L${l.idx}:gr_apply_f32(mlp)'
+				} else if m.hc_slots.streams_f32 != unsafe { nil } && m.hc_slots.post_b_f32 != unsafe { nil } && lw.mlp_hc_norm_w != unsafe { nil } {
+					rc_ga := cuda.gr_apply_f32(m.hc_slots.streams_f32, m.act.moe_out, m.hc_slots.post_b_f32, i32(rows), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+					if rc_ga != 0 {
+						return error('layer ${l.idx} mlp gr_apply_f32 failed: rc=${rc_ga}')
+					}
 				}
-				if lw.shared_gate != unsafe { nil } && lw.shared_up != unsafe { nil } {
-					cuda.swiglu_f16(m.act.gate_buf, m.act.up_buf, m.act.moe_out, i32(rows), i32(hidden_dim), m.streams.compute)
+			}
+		} else if lw.shared_gate != unsafe { nil } && lw.shared_up != unsafe { nil } && lw.shared_down != unsafe { nil } {
+			if batch.dry_run {
+				trace << 'L${l.idx}:es_rmsnorm_f16+mlp_swiglu(inter=${inter_dim})'
+			} else if m.act.normed != unsafe { nil } && m.act.gate_buf != unsafe { nil } && m.act.up_buf != unsafe { nil } && m.act.moe_out != unsafe { nil } {
+				if lw.post_norm_w != unsafe { nil } {
+					rc_pn := cuda.rmsnorm_f16(m.act.hidden, lw.post_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, unit_bias, m.streams.compute)
+					if rc_pn != 0 {
+						return error('layer ${l.idx} post_norm failed: rc=${rc_pn}')
+					}
+				}
+				rc_sg := m.run_linear(m.act.normed, lw.sg_lin, m.act.gate_buf, rows, hidden_dim, inter_dim)
+				if rc_sg != 0 {
+					return error('layer ${l.idx} gate_proj failed: rc=${rc_sg}')
+				}
+				rc_su := m.run_linear(m.act.normed, lw.su_lin, m.act.up_buf, rows, hidden_dim, inter_dim)
+				if rc_su != 0 {
+					return error('layer ${l.idx} up_proj failed: rc=${rc_su}')
+				}
+				rc_sw := cuda.swiglu_f16(m.act.gate_buf, m.act.up_buf, m.act.moe_out, i32(rows), i32(inter_dim), m.streams.compute)
+				if rc_sw != 0 {
+					return error('layer ${l.idx} swiglu_f16 failed: rc=${rc_sw}')
+				}
+				rc_sd := m.run_linear(m.act.moe_out, lw.sd_lin, m.act.normed, rows, inter_dim, hidden_dim)
+				if rc_sd != 0 {
+					return error('layer ${l.idx} down_proj failed: rc=${rc_sd}')
+				}
+				rc_rm := cuda.residual_add_f16(m.act.hidden, m.act.normed, i32(rows * hidden_dim), m.streams.compute)
+				if rc_rm != 0 {
+					return error('layer ${l.idx} mlp residual_add failed: rc=${rc_rm}')
 				}
 			}
 		}
@@ -606,20 +1540,64 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 { m.manifest.cfg.num_key_value_heads } else { 4 }
 	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
 	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
+	inter_dim := if m.manifest.cfg.intermediate_size > 0 { m.manifest.cfg.intermediate_size } else { hidden_dim * 3 }
 	num_experts := if m.manifest.cfg.num_experts > 0 { m.manifest.cfg.num_experts } else { 128 }
 	top_k := if m.manifest.cfg.num_experts_per_tok > 0 { m.manifest.cfg.num_experts_per_tok } else { 8 }
 	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 151936 }
 	passes := if batch.loop_passes > 0 { batch.loop_passes } else { m.loop_state.configured_passes }
+	is_dense_arch := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
+	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
+	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
+	slot0 := if batch.slot_ids.len > 0 { batch.slot_ids[0] } else { 0 }
 
 	mut trace := []string{}
+	mut ple_emb := []f32{}
 	if mut ple := m.ple {
-		for idx, tok in batch.token_ids {
+		if ple.metadata_loaded {
+			ctx := ple.ngram_size - 1
+			mut hist := []i64{len: ctx + rows}
+			prev := m.ple_state.slot_id_hist[slot0] or { []i64{len: ctx, init: ple.eos_token_id} }
+			for c := 0; c < ctx; c++ {
+				hist[c] = if c < prev.len { prev[c] } else { ple.eos_token_id }
+			}
+			mm_tok := i64(m.manifest.cfg.image_token_id)
+			for idx, tok in batch.token_ids {
+				hist[ctx + idx] = if tok >= 10_000_000 { mm_tok } else { i64(tok) }
+			}
+			row_ids := ple.compute_ngram_row_ids(hist)
+			ple_dim := ple.num_heads * ple.head_dim
+			ple_emb = []f32{len: rows * ple_dim}
 			if ple.file_open {
-				_ = ple.fetch_token_row(tok, m.ple_row_bytes) or { []u8{} }
-				if idx > 0 {
-					ple.update_markov(batch.token_ids[idx - 1], tok)
+				for t := 0; t < rows; t++ {
+					for h := 0; h < ple.num_heads; h++ {
+						gid := row_ids[t * ple.num_heads + h]
+						packed := ple.fetch_shard_row(gid) or { []u8{} }
+						if packed.len >= ple.row_bytes {
+							decoded := ple.dequant_trellis_row_f32(packed, h)
+							dst_base := t * ple_dim + h * ple.head_dim
+							for d := 0; d < ple.head_dim; d++ {
+								ple_emb[dst_base + d] = decoded[d]
+							}
+						}
+					}
 				}
-				_ = ple.prefetch_next(tok, m.ple_row_bytes)
+			}
+			if ctx > 0 {
+				mut next_prev := []i64{len: ctx}
+				for c := 0; c < ctx; c++ {
+					next_prev[c] = hist[rows + c]
+				}
+				m.ple_state.slot_id_hist[slot0] = next_prev
+			}
+		} else {
+			for idx, tok in batch.token_ids {
+				if ple.file_open {
+					_ = ple.fetch_token_row(tok, m.ple_row_bytes) or { []u8{} }
+					if idx > 0 {
+						ple.update_markov(batch.token_ids[idx - 1], tok)
+					}
+					_ = ple.prefetch_next(tok, m.ple_row_bytes)
+				}
 			}
 		}
 	}
@@ -630,18 +1608,38 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		max_seq_pages: m.graph_runner.max_seq_pages
 	}
 	mut entry := m.graph_runner.get_or_alloc(gkey)!
+	mut seq_host := if batch.seq_lens.len > 0 { batch.seq_lens.clone() } else { []i32{len: bsz, init: i32(rows)} }
+	mut bt_host := if batch.block_table.len > 0 { batch.block_table.clone() } else { []i32{len: bsz, init: i32(index)} }
+	mut slot_host := if batch.slot_ids.len > 0 { batch.slot_ids.clone() } else { []i32{len: bsz, init: i32(0)} }
 	if !batch.dry_run && cuda.is_cuda_enabled() {
 		mut pos_host := if batch.positions.len > 0 { batch.positions.clone() } else { []i32{len: rows, init: i32(index)} }
-		mut seq_host := if batch.seq_lens.len > 0 { batch.seq_lens.clone() } else { []i32{len: bsz, init: i32(rows)} }
-		mut bt_host := if batch.block_table.len > 0 { batch.block_table.clone() } else { []i32{len: bsz, init: i32(index)} }
-		mut slot_host := if batch.slot_ids.len > 0 { batch.slot_ids.clone() } else { []i32{len: bsz, init: i32(0)} }
+		mut tok_host := []i32{len: rows, init: i32(batch.token_ids[index])}
 		entry.desc.active_rows = i32(bsz)
 		entry.desc.extra_tokens = i32(batch.extra_tokens)
+		if m.act.d_token_ids != unsafe { nil } {
+			cuda.memcpy_async(voidptr(m.act.d_token_ids), tok_host.data, u64(rows) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			if m.act.embed_w != unsafe { nil } && m.act.hidden != unsafe { nil } {
+				rc_emb := cuda.embed_lookup_f16(m.act.d_token_ids, m.act.embed_w, m.act.hidden, i32(rows), i32(hidden_dim), i32(vocab_size), m.streams.compute)
+				if rc_emb != 0 {
+					return error('embed_lookup_f16 failed: rc=${rc_emb}')
+				}
+				if !is_dense_arch && m.hc_slots.streams_f32 != unsafe { nil } {
+					rc_ex := cuda.hc_expand_f32(m.act.hidden, m.hc_slots.streams_f32, i32(rows), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+					if rc_ex != 0 {
+						return error('hc_expand_f32 failed: rc=${rc_ex}')
+					}
+				}
+			}
+		}
 		if entry.desc.d_cache_seqlens != unsafe { nil } && seq_host.len > 0 {
 			cuda.memcpy_async(voidptr(entry.desc.d_cache_seqlens), seq_host.data, u64(seq_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
 		}
 		if entry.desc.d_block_table != unsafe { nil } && bt_host.len > 0 {
-			cuda.memcpy_async(voidptr(entry.desc.d_block_table), bt_host.data, u64(bt_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			max_bt := int(entry.desc.bucket_rows) * int(entry.desc.max_seq_pages)
+			bt_copy := if bt_host.len < max_bt { bt_host.len } else { max_bt }
+			if bt_copy > 0 {
+				cuda.memcpy_async(voidptr(entry.desc.d_block_table), bt_host.data, u64(bt_copy) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			}
 		}
 		if entry.desc.d_row_ids != unsafe { nil } && slot_host.len > 0 {
 			cuda.memcpy_async(voidptr(entry.desc.d_row_ids), slot_host.data, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
@@ -658,6 +1656,11 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		if m.kv_bufs.d_slots != unsafe { nil } && slot_host.len > 0 {
 			cuda.memcpy_async(voidptr(m.kv_bufs.d_slots), slot_host.data, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
 		}
+	} else if batch.dry_run {
+		trace << 'embed:es_embed_lookup_f16(rows=${rows},dim=${hidden_dim},vocab=${vocab_size})'
+		if !is_dense_arch {
+			trace << 'hc_expand:hc_expand_f32(rows=${rows},dim=${hidden_dim},hc_mult=${hc_mult})'
+		}
 	}
 
 	mut total_gdn := 0
@@ -665,6 +1668,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	mut total_moe := 0
 	mut total_gr := 0
 	mut replayed := false
+	can_graph := !batch.dry_run && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 && rows == bsz && rows == 1 && !m.ple_state.loaded
 
 	for pass_i := 0; pass_i < passes; pass_i++ {
 		m.loop_state.current_pass = pass_i
@@ -672,9 +1676,9 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		if batch.dry_run {
 			trace << 'pass=${pass_i}(lora=${has_lora})'
 		}
-		if !batch.dry_run && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 {
+		if can_graph {
 			if entry.captured {
-				replayed = m.graph_runner.update_and_launch(gkey, bsz, batch.extra_tokens, batch.seq_lens, batch.block_table, batch.slot_ids, &m.streams)!
+				replayed = m.graph_runner.update_and_launch(gkey, bsz, batch.extra_tokens, seq_host, bt_host, slot_host, &m.streams)!
 				if replayed {
 					total_gdn += m.gdn_layers.len
 					total_qsa += m.qsa_layers.len
@@ -684,9 +1688,9 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				}
 			} else {
 				m.graph_runner.begin_capture(gkey, m.streams.compute)!
-				g, q, mo, gr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, num_experts, top_k, &entry.desc, mut trace)!
+				g, q, mo, gr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_emb, &entry.desc, mut trace)!
 				m.graph_runner.end_capture_and_instantiate(gkey, m.streams.compute)!
-				replayed = m.graph_runner.update_and_launch(gkey, bsz, batch.extra_tokens, batch.seq_lens, batch.block_table, batch.slot_ids, &m.streams)!
+				replayed = m.graph_runner.update_and_launch(gkey, bsz, batch.extra_tokens, seq_host, bt_host, slot_host, &m.streams)!
 				total_gdn += g
 				total_qsa += q
 				total_moe += mo
@@ -694,26 +1698,87 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				continue
 			}
 		}
-		g, q, mo, gr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, num_experts, top_k, &entry.desc, mut trace)!
+		g, q, mo, gr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_emb, &entry.desc, mut trace)!
 		total_gdn += g
 		total_qsa += q
 		total_moe += mo
 		total_gr += gr
 	}
 
-	mut out_toks := []i32{len: bsz, init: i32(0)}
-	mut out_lps := []f32{len: bsz, init: f32(0.0)}
+	req_sample := if batch.sample_last_n > 0 {
+		batch.sample_last_n
+	} else if batch.is_prefill {
+		bsz
+	} else {
+		rows
+	}
+	max_logit_rows := if vocab_size > 0 { (32 * 1024 * 1024) / (vocab_size * 4) } else { 1 }
+	mut sample_rows := if req_sample < rows { req_sample } else { rows }
+	if max_logit_rows > 0 && sample_rows > max_logit_rows {
+		sample_rows = max_logit_rows
+	}
+	if sample_rows < 1 {
+		sample_rows = 1
+	}
+	sample_start := rows - sample_rows
+	m.hc_slots.last_offset = rows - bsz
+
+	mut out_toks := []i32{len: sample_rows, init: i32(0)}
+	mut out_lps := []f32{len: sample_rows, init: f32(0.0)}
 	if batch.dry_run {
-		trace << 'final:es_rmsnorm_f16+es_sample_top_k_p(vocab=${vocab_size},top_k=${batch.top_k},top_p=${batch.top_p})'
+		if !is_dense_arch {
+			trace << 'final:hc_collapse_f16+lm_head+cast_f16_to_f32+es_sample_top_k_p(rows=${sample_rows},vocab=${vocab_size},top_k=${batch.top_k},top_p=${batch.top_p})'
+		} else {
+			trace << 'final:es_rmsnorm_f16+lm_head+cast_f16_to_f32+es_sample_top_k_p(rows=${sample_rows},vocab=${vocab_size},top_k=${batch.top_k},top_p=${batch.top_p})'
+		}
 	} else if m.act.logits != unsafe { nil } && m.act.d_out_tokens != unsafe { nil } {
 		final_eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
-		if m.act.final_norm_w != unsafe { nil } {
-			cuda.rmsnorm_f16(m.act.hidden, m.act.final_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), final_eps, 0, 0, m.streams.compute)
+		last_hidden := unsafe { voidptr(u64(m.act.hidden) + u64(sample_start) * u64(hidden_dim) * 2) }
+		mut head_in := voidptr(last_hidden)
+		if !is_dense_arch && m.hc_slots.streams_f32 != unsafe { nil } && m.act.final_hc_norm_w != unsafe { nil } {
+			streams_tail := unsafe { &f32(u64(m.hc_slots.streams_f32) + u64(sample_start) * u64(hc_mult) * u64(hidden_dim) * 4) }
+			rc_col := cuda.hc_collapse_f16(streams_tail, m.act.final_hc_norm_w, m.act.final_hc_down_w, m.act.final_hc_up_w, final_eps, m.act.normed, i32(sample_rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+			if rc_col != 0 {
+				return error('final hc_collapse_f16 failed: rc=${rc_col}')
+			}
+			head_in = m.act.normed
+			// Save last collapsed hidden state at m.act.hidden[0..bsz*hidden] for fallback taps
+			last_normed := unsafe { voidptr(u64(m.act.normed) + u64(sample_rows - bsz) * u64(hidden_dim) * 2) }
+			cuda.memcpy_async(m.act.hidden, last_normed, u64(bsz) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+		} else if m.act.final_norm_w != unsafe { nil } {
+			rc_fn := cuda.rmsnorm_f16(last_hidden, m.act.final_norm_w, unsafe { nil }, m.act.normed, i32(sample_rows), i32(hidden_dim), final_eps, 0, 0, m.streams.compute)
+			if rc_fn != 0 {
+				return error('final rmsnorm failed: rc=${rc_fn}')
+			}
+			head_in = m.act.normed
 		}
-		cuda.sample_top_k_p(m.act.logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, i32(bsz), i32(vocab_size), 0, batch.temperature, i32(batch.top_k), batch.top_p, batch.rep_penalty, batch.freq_penalty, batch.pres_penalty, batch.rng_seed, m.streams.compute)
-		m.streams.dma_d2h_sync(out_toks.data, m.act.d_out_tokens, u64(bsz) * 4)
+		if m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } {
+			lm_lin := LinearTensor{
+				w: m.act.lm_head_w
+				sc: m.act.lm_head_sc
+				suh: m.act.lm_head_suh
+				svh: m.act.lm_head_svh
+				is_exl3: m.act.lm_head_exl3
+				bpw: m.act.lm_head_bpw
+				cb: m.act.lm_head_cb
+				global_sc: m.act.lm_head_gsc
+			}
+			rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, sample_rows, hidden_dim, vocab_size)
+			if rc_lm != 0 {
+				return error('lm_head linear failed: rc=${rc_lm}')
+			}
+			rc_cast := cuda.cast_f16_to_f32(m.act.logits_f16, m.act.logits, i32(sample_rows * vocab_size), m.streams.compute)
+			if rc_cast != 0 {
+				return error('cast_f16_to_f32 failed: rc=${rc_cast}')
+			}
+		}
+		rc_samp := cuda.sample_top_k_p(m.act.logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, i32(sample_rows), i32(vocab_size), 0, batch.temperature, i32(batch.top_k), batch.top_p, batch.rep_penalty, batch.freq_penalty, batch.pres_penalty, batch.rng_seed, m.streams.compute)
+		if rc_samp != 0 {
+			return error('sample_top_k_p failed: rc=${rc_samp}')
+		}
+		m.streams.dma_d2h_sync(out_toks.data, m.act.d_out_tokens, u64(sample_rows) * 4)
 		if m.act.d_out_logprob != unsafe { nil } {
-			m.streams.dma_d2h_sync(out_lps.data, m.act.d_out_logprob, u64(bsz) * 4)
+			m.streams.dma_d2h_sync(out_lps.data, m.act.d_out_logprob, u64(sample_rows) * 4)
 		}
 	}
 
@@ -747,19 +1812,195 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	}
 	bsz := if prev_tokens.len > 0 { prev_tokens.len } else { 1 }
 	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 151936 }
+	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 { m.manifest.cfg.num_attention_heads } else { 16 }
+	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 { m.manifest.cfg.num_key_value_heads } else { 4 }
+	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
+	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
+	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 { m.manifest.cfg.moe_intermediate_size } else { 640 }
+	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 { m.manifest.cfg.shared_expert_intermediate_size } else { moe_inter_dim }
+	num_experts := if m.manifest.cfg.num_experts > 0 { m.manifest.cfg.num_experts } else { 512 }
+	top_k := if m.manifest.cfg.num_experts_per_tok > 0 { m.manifest.cfg.num_experts_per_tok } else { 10 }
+	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
 	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
+	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 {
+		m.manifest.cfg.original_max_position_embeddings
+	} else if m.manifest.cfg.max_position_embeddings > 0 {
+		m.manifest.cfg.max_position_embeddings
+	} else {
+		32768
+	}
+	theta := if m.manifest.cfg.rope_theta > 1.0 { m.manifest.cfg.rope_theta } else { f32(10000000.0) }
+	sm_scale := f32(1.0 / math.sqrt(f64(head_dim)))
+	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
+	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
+	prune := if m.cfg.moe_conf_topk { m.cfg.moe_conf_thresh } else { f32(0.0) }
 
 	mut drafts := []i32{len: num_drafts * bsz}
 	mut trace := []string{cap: num_drafts}
 	mut cur_hidden := voidptr(unsafe { hidden_ptr })
+	mut cur_toks := []i32{len: bsz}
+	for b := 0; b < bsz; b++ {
+		cur_toks[b] = if b < prev_tokens.len { i32(prev_tokens[b]) } else { i32(0) }
+	}
+
+	gkey := cuda.GraphBucketKey{
+		bucket_rows: m.graph_runner.select_bucket(bsz)
+		max_seq_pages: m.graph_runner.max_seq_pages
+	}
+	mut desc_val := C.EsGraphDesc{
+		active_rows: i32(bsz)
+		bucket_rows: i32(if gkey.bucket_rows > 0 { gkey.bucket_rows } else { bsz })
+		max_seq_pages: i32(m.graph_runner.max_seq_pages)
+		extra_tokens: 1
+		d_cache_seqlens: m.kv_bufs.d_seqlens
+		d_block_table: m.kv_bufs.d_block_table
+		d_row_ids: m.kv_bufs.d_slots
+	}
+	if entry := m.graph_runner.entries[gkey.str_key()] {
+		desc_val = entry.desc
+		desc_val.active_rows = i32(bsz)
+		desc_val.extra_tokens = 1
+	}
+
+	is_full_mtp := !dry_run && m.mtp_head.active && m.mtp_head.fc_hidden_lin.w != unsafe { nil }
+		&& m.mtp_head.fc_embed_lin.w != unsafe { nil } && m.mtp_head.layer0.q_proj != unsafe { nil }
+
+	if is_full_mtp && m.hc_slots.streams_f32 != unsafe { nil } && m.mtp_head.streams_f32 != unsafe { nil } {
+		src_streams := unsafe { voidptr(u64(m.hc_slots.streams_f32) + u64(m.hc_slots.last_offset) * u64(hc_mult) * u64(hidden_dim) * 4) }
+		cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), src_streams, u64(bsz) * u64(hc_mult) * u64(hidden_dim) * 4, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+	}
 
 	for s := 0; s < num_drafts; s++ {
 		if dry_run {
 			trace << 'mtp_step=${s}:es_mtp_draft_step(bsz=${bsz},dim=${hidden_dim},vocab=${vocab_size})'
 			continue
 		}
-		if !m.mtp_head.active || cur_hidden == unsafe { nil } || m.mtp_head.proj_w == unsafe { nil } || m.mtp_head.next_hidden == unsafe { nil } {
+		if !m.mtp_head.active {
+			return error('MTP draft head not active')
+		}
+		if is_full_mtp {
+			// 1. Embed cur_toks -> pre_fc_norm_embedding (unit_offset=1) -> fc_embedding
+			if m.mtp_head.d_tok_buf == unsafe { nil } || m.mtp_head.tok_emb_buf == unsafe { nil } || m.act.embed_w == unsafe { nil } {
+				return error('MTP embedding buffers not initialized')
+			}
+			cuda.memcpy_async(voidptr(m.mtp_head.d_tok_buf), cur_toks.data, u64(bsz) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			rc_emb := cuda.embed_lookup_f16(m.mtp_head.d_tok_buf, m.act.embed_w, m.mtp_head.tok_emb_buf, i32(bsz), i32(hidden_dim), i32(vocab_size), m.streams.compute)
+			if rc_emb != 0 {
+				return error('mtp embed_lookup_f16 failed: rc=${rc_emb}')
+			}
+			if m.mtp_head.pre_fc_norm_embed_w != unsafe { nil } {
+				rc_ne := cuda.rmsnorm_f16(m.mtp_head.tok_emb_buf, m.mtp_head.pre_fc_norm_embed_w, unsafe { nil }, m.act.normed, i32(bsz), i32(hidden_dim), eps, 0, 1, m.streams.compute)
+				if rc_ne != 0 {
+					return error('mtp pre_fc_norm_embedding failed: rc=${rc_ne}')
+				}
+			} else {
+				cuda.memcpy_async(m.act.normed, m.mtp_head.tok_emb_buf, u64(bsz) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+			}
+			rc_fe := m.run_linear(m.act.normed, m.mtp_head.fc_embed_lin, m.mtp_head.tok_emb_buf, bsz, hidden_dim, hidden_dim)
+			if rc_fe != 0 {
+				return error('mtp fc_embedding failed: rc=${rc_fe}')
+			}
+
+			// 2. Collapse mtp_streams_f32 (or trunk stream tap) -> pre_fc_norm_hidden -> fc_hidden -> expand + add fc_embedding
+			mut h_in := cur_hidden
+			if m.mtp_head.mixer_hc_norm_w != unsafe { nil } && m.mtp_head.streams_f32 != unsafe { nil } {
+				rc_col := cuda.hc_collapse_f16(m.mtp_head.streams_f32, m.mtp_head.mixer_hc_norm_w, m.mtp_head.mixer_hc_down_w, m.mtp_head.mixer_hc_up_w, eps, m.act.residual, i32(bsz), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+				if rc_col == 0 {
+					h_in = m.act.residual
+				}
+			}
+			if m.mtp_head.pre_fc_norm_hidden_w != unsafe { nil } && h_in != unsafe { nil } {
+				rc_nh := cuda.rmsnorm_f16(h_in, m.mtp_head.pre_fc_norm_hidden_w, unsafe { nil }, m.act.normed, i32(bsz), i32(hidden_dim), eps, 0, 1, m.streams.compute)
+				if rc_nh != 0 {
+					return error('mtp pre_fc_norm_hidden failed: rc=${rc_nh}')
+				}
+			} else if h_in != unsafe { nil } {
+				cuda.memcpy_async(m.act.normed, h_in, u64(bsz) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+			}
+			rc_fh := m.run_linear(m.act.normed, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, bsz, hidden_dim, hidden_dim)
+			if rc_fh != 0 {
+				return error('mtp fc_hidden failed: rc=${rc_fh}')
+			}
+			rc_ex := cuda.hc_expand_f32(m.mtp_head.next_hidden, m.mtp_head.streams_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+			if rc_ex != 0 {
+				return error('mtp hc_expand_f32 failed: rc=${rc_ex}')
+			}
+			rc_add_e := cuda.gr_apply_f32(m.mtp_head.streams_f32, m.mtp_head.tok_emb_buf, m.mtp_head.ones_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+			if rc_add_e != 0 {
+				return error('mtp stream embed add failed: rc=${rc_add_e}')
+			}
+
+			// 3. Execute mtp.layers.0 (4-stream HC -> QSA full attention + sigmoid gate -> HC apply -> HC mix -> 512-expert MoE + shared -> HC apply)
+			lw := m.mtp_head.layer0
+			if lw.attn_hc_norm_w != unsafe { nil } {
+				rc_gm := cuda.gr_mix_f32(m.mtp_head.streams_f32, lw.attn_hc_norm_w, lw.attn_hc_down_w, lw.attn_hc_up_w, lw.attn_hc_inject_w, eps, m.hc_slots.post_a_f32, m.act.normed, m.hc_slots.dots_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+				if rc_gm != 0 {
+					return error('mtp attn gr_mix_f32 failed: rc=${rc_gm}')
+				}
+			}
+			m.run_qsa_attention_step(lw, 'mtp.layers.0', true, m.mtp_head.kv_layer_idx, bsz, bsz, 1, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, eps, theta, orig_max, sm_scale, 1, false, &desc_val, m.act.normed)!
+			if lw.attn_hc_norm_w != unsafe { nil } {
+				rc_ga := cuda.gr_apply_f32(m.mtp_head.streams_f32, m.act.normed, m.hc_slots.post_a_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+				if rc_ga != 0 {
+					return error('mtp attn gr_apply_f32 failed: rc=${rc_ga}')
+				}
+			}
+			if lw.mlp_hc_norm_w != unsafe { nil } {
+				rc_gm := cuda.gr_mix_f32(m.mtp_head.streams_f32, lw.mlp_hc_norm_w, lw.mlp_hc_down_w, lw.mlp_hc_up_w, lw.mlp_hc_inject_w, eps, m.hc_slots.post_b_f32, m.act.normed, m.hc_slots.dots_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+				if rc_gm != 0 {
+					return error('mtp mlp gr_mix_f32 failed: rc=${rc_gm}')
+				}
+			}
+			m.run_moe_exl3_block(lw, 'mtp.layers.0', bsz, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune)!
+			if lw.mlp_hc_norm_w != unsafe { nil } {
+				rc_ga := cuda.gr_apply_f32(m.mtp_head.streams_f32, m.act.moe_out, m.hc_slots.post_b_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+				if rc_ga != 0 {
+					return error('mtp mlp gr_apply_f32 failed: rc=${rc_ga}')
+				}
+			}
+
+			// 4. mtp.hyper_connection_mixer collapse -> shared lm_head -> greedy argmax
+			if m.mtp_head.mixer_hc_norm_w != unsafe { nil } {
+				rc_col := cuda.hc_collapse_f16(m.mtp_head.streams_f32, m.mtp_head.mixer_hc_norm_w, m.mtp_head.mixer_hc_down_w, m.mtp_head.mixer_hc_up_w, eps, m.mtp_head.next_hidden, i32(bsz), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+				if rc_col != 0 {
+					return error('mtp mixer hc_collapse_f16 failed: rc=${rc_col}')
+				}
+			}
+			if m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } && m.mtp_head.logits_buf != unsafe { nil } && m.mtp_head.draft_tok_buf != unsafe { nil } {
+				lm_lin := LinearTensor{
+					w: m.act.lm_head_w
+					sc: m.act.lm_head_sc
+					suh: m.act.lm_head_suh
+					svh: m.act.lm_head_svh
+					is_exl3: m.act.lm_head_exl3
+					bpw: m.act.lm_head_bpw
+					cb: m.act.lm_head_cb
+					global_sc: m.act.lm_head_gsc
+				}
+				rc_lm := m.run_linear(m.mtp_head.next_hidden, lm_lin, m.act.logits_f16, bsz, hidden_dim, vocab_size)
+				if rc_lm != 0 {
+					return error('mtp lm_head failed: rc=${rc_lm}')
+				}
+				rc_cast := cuda.cast_f16_to_f32(m.act.logits_f16, m.mtp_head.logits_buf, i32(bsz * vocab_size), m.streams.compute)
+				if rc_cast != 0 {
+					return error('mtp cast_f16_to_f32 failed: rc=${rc_cast}')
+				}
+				rc_samp := cuda.sample_top_k_p(m.mtp_head.logits_buf, unsafe { nil }, unsafe { nil }, m.mtp_head.draft_tok_buf, unsafe { nil }, i32(bsz), i32(vocab_size), 0, f32(0.0), i32(1), f32(1.0), f32(1.0), f32(0.0), f32(0.0), u64(s + 1), m.streams.compute)
+				if rc_samp != 0 {
+					return error('mtp sample_top_k_p failed: rc=${rc_samp}')
+				}
+				mut step_toks := []i32{len: bsz}
+				m.streams.dma_d2h_sync(step_toks.data, m.mtp_head.draft_tok_buf, u64(bsz) * 4)
+				for b := 0; b < bsz; b++ {
+					drafts[s * bsz + b] = step_toks[b]
+					cur_toks[b] = step_toks[b]
+				}
+			}
+			cur_hidden = m.mtp_head.next_hidden
+			continue
+		}
+
+		if cur_hidden == unsafe { nil } || m.mtp_head.proj_w == unsafe { nil } || m.mtp_head.next_hidden == unsafe { nil } {
 			return error('MTP draft head buffers not initialized')
 		}
 		rc := cuda.mtp_draft_step(cur_hidden, m.act.normed, m.mtp_head.proj_w, m.mtp_head.norm_w, m.mtp_head.lm_head_w, m.mtp_head.next_hidden, m.mtp_head.logits_buf, m.mtp_head.draft_tok_buf, i32(bsz), i32(hidden_dim), i32(vocab_size), eps, m.streams.compute)
@@ -787,8 +2028,8 @@ pub fn (mut m Qwen4ExpModel) commit_gdn_stage(bsz int, dry_run bool) ! {
 	if dry_run {
 		return
 	}
-	num_heads := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 16 }
-	head_dim := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	num_heads := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
+	head_dim := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
 	rc := cuda.gdn_step_staged(unsafe { nil }, unsafe { nil }, unsafe { nil }, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.kv_bufs.d_slots, unsafe { nil }, i32(bsz), 0, i32(num_heads), i32(head_dim), 3, m.streams.compute)
 	if rc != 0 {
 		return error('commit_gdn_stage failed: rc=${rc}')

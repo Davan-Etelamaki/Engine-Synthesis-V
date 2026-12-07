@@ -4,6 +4,7 @@ import cognition
 import config
 import draft
 import encoding.binary
+import json2
 import kv
 import loader
 import math
@@ -414,14 +415,45 @@ pub fn verify_replay_and_kv_conformance() !ConformanceResult {
 	gdn.stage_discard()
 	gdn_ok := gdn.base_seq_pos == 4 && !gdn.staged_active
 
+	// Verify no-MTP scheduler suppresses 1-gram/2-gram GS noise (min_gs_draft_len=3)
+	mut gs_cs := config.new_config_store(config.RuntimeConfig{
+		min_gs_draft_len: 3
+	})
+	mut gs_ms := draft.new_mmap_store('', 64)
+	gs_ms.insert(draft.ngram_key([u32(11)], 1), 99)
+	gs_ms.insert(draft.ngram_key([u32(10), 11], 2), 88)
+	mut gs_pt := kv.new_page_table(16, 256, true, true)
+	mut gs_sched := scheduler.new_scheduler(gs_cs, &gs_ms, &gs_pt)
+	gs_sched.set_forward_fn(fn (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: 0
+			next_token:     u32(42)
+			mtp_tokens:     []u32{}
+			finished:       false
+		}
+	})
+	gs_jid := gs_sched.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  [u32(10), 11]
+		max_new_tokens: 2
+	})!
+	_ = gs_sched.step_batch()! // prefill
+	gs_outs := gs_sched.step_batch()! // decode step 1: must not propose 1/2-gram noise
+	mut no_bogus_gs := false
+	for o in gs_outs {
+		if o.job_id == gs_jid {
+			no_bogus_gs = o.proposed_drafts == 0 && o.rewound_toks == 0
+				&& o.draft_source == .none
+		}
+	}
+
 	ok := sm.matched == 8 && sm.draft.len == 8 && sm.draft[0] == 90 && w == 32 && agrees
 		&& persisted == 777 && attached == [p0] && reclaimed_busy == none && cow_split_ok && gdn_ok
-		&& check_telemetry_invariants(8, 32)
+		&& no_bogus_gs && check_telemetry_invariants(8, 32)
 	return ConformanceResult{
 		vector_name: 'replay_sam_gsmmap_xpool_gdn'
 		passed:      ok
 		max_abs_err: if ok { 0.0 } else { 1.0 }
-		detail:      'suffix=${sm.matched} ramp_w=${w} gsmmap=${persisted == 777} cow=${cow_split_ok} gdn=${gdn_ok}'
+		detail:      'suffix=${sm.matched} ramp_w=${w} gsmmap=${persisted == 777} cow=${cow_split_ok} gdn=${gdn_ok} no_gs_noise=${no_bogus_gs}'
 	}
 }
 
@@ -660,6 +692,292 @@ pub fn verify_qwen4_model_scheduler_bridge() !ConformanceResult {
 	}
 }
 
+pub fn verify_qwen4exp_config_and_routing() !ConformanceResult {
+	real_dir := '/tmp/es_qwen4exp_model'
+	real_cfg := os.join_path(real_dir, 'config.json')
+	mut use_fixture := false
+	mut target_dir := real_dir
+	if !os.is_file(real_cfg) {
+		use_fixture = true
+		target_dir = os.join_path(os.temp_dir(), 'es_qwen4exp_cfg_conf')
+		os.mkdir_all(target_dir)!
+		fixture_json := '{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp","text_config":{"full_attention_interval":4,"hc_count":4,"head_dim":256,"heads_per_ngram":8,"hidden_size":2560,"linear_key_head_dim":128,"linear_num_key_heads":16,"linear_num_value_heads":48,"linear_value_head_dim":128,"max_position_embeddings":393216,"moe_intermediate_size":640,"mtp_num_hidden_layers":1,"ngram_size":3,"num_attention_heads":24,"num_experts":512,"num_experts_per_tok":10,"num_hidden_layers":48,"num_key_value_heads":2,"partial_rotary_factor":0.25,"rope_parameters":{"factor":1.5,"partial_rotary_factor":0.25,"rope_theta":10000000,"rope_type":"yarn"},"vocab_size":248320}}'
+		os.write_file(os.join_path(target_dir, 'config.json'), fixture_json)!
+	}
+	defer {
+		if use_fixture {
+			os.rmdir_all(target_dir) or {}
+		}
+	}
+
+	cfg_txt := os.read_file(os.join_path(target_dir, 'config.json'))!
+	root := json2.decode[json2.Any](cfg_txt)!.as_map()
+	tc := if 'text_config' in root {
+		root['text_config'] or { json2.Any(root) }.as_map()
+	} else {
+		root
+	}
+	hc_count := (tc['hc_count'] or { json2.Any(0) }).int()
+	rope_params := (tc['rope_parameters'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+	rope_type := (rope_params['rope_type'] or { json2.Any('') }).str()
+	yarn_factor := (rope_params['factor'] or { json2.Any(0.0) }).f32()
+
+	mcfg := loader.load_model_config(target_dir)!
+	cfg := config.RuntimeConfig{
+		max_batch_size: 6
+		max_seq_len:    393216
+		loop_passes:    1
+		gdn_staged:     true
+		graph_buckets:  [8, 32, 64]
+	}
+	mut qm := model.build_qwen4_exp(cfg, loader.ModelManifest{ cfg: mcfg }, 95.6)!
+	qm.init_device_arenas(true)!
+	defer {
+		qm.close()
+	}
+
+	mut routing_ok := qm.layers.len == 48 && qm.gdn_layers.len == 36 && qm.qsa_layers.len == 12
+	for i := 0; i < qm.layers.len; i++ {
+		expect_qsa := (i + 1) % 4 == 0
+		if expect_qsa {
+			if qm.layers[i].kind != .qsa_full_attention || !qm.layers[i].has_qsa
+				|| i !in qm.qsa_layers {
+				routing_ok = false
+			}
+		} else {
+			if qm.layers[i].kind != .gated_delta_net || qm.layers[i].has_qsa
+				|| i !in qm.gdn_layers {
+				routing_ok = false
+			}
+		}
+		if !qm.layers[i].has_moe || !qm.layers[i].has_hc_mix {
+			routing_ok = false
+		}
+	}
+
+	res := qm.forward_step(model.ForwardBatch{
+		token_ids:      [u32(101), 102]
+		seq_lens:       [i32(16)]
+		extra_tokens:   2
+		staged_gdn:     true
+		loop_passes:    1
+		dry_run:        true
+		use_cuda_graph: false
+	})!
+
+	ok := mcfg.num_hidden_layers == 48 && mcfg.num_experts == 512
+		&& mcfg.num_experts_per_tok == 10 && mcfg.rotary_dim == 64 && hc_count == 4
+		&& mcfg.hc_count == 4 && (qm.hc_slots.proj_m == 4 || qm.hc_slots.proj_m == 324)
+		&& rope_type == 'yarn' && yarn_factor == f32(1.5)
+		&& qm.yarn_fac == f32(1.5) && routing_ok && res.layers_executed == 48
+		&& res.gdn_steps == 36 && res.qsa_steps == 12 && res.moe_steps == 48
+	src_kind := if use_fixture { 'fixture' } else { 'real_config' }
+	return ConformanceResult{
+		vector_name: 'qwen4exp_config_and_routing'
+		passed:      ok
+		max_abs_err: if ok { 0.0 } else { 1.0 }
+		detail:      'src=${src_kind} layers=${qm.layers.len}(gdn=${qm.gdn_layers.len},qsa=${qm.qsa_layers.len}) hc=${mcfg.hc_count} proj_m=${qm.hc_slots.proj_m} experts=${mcfg.num_experts} top_k=${mcfg.num_experts_per_tok} rot=${mcfg.rotary_dim} yarn=${qm.yarn_fac}x'
+	}
+}
+
+struct PleHashEntry {
+	uid  i64
+	head int
+	idx  int
+}
+
+fn ple_ngram_hash_position(tokens []i64, pos int, mult []i64, offs []i64, szs []i64, heads_per_ngram int, eos_token i64) []i64 {
+	ngram_size := mult.len
+	num_heads := (ngram_size - 1) * heads_per_ngram
+	mut prev_eos := -1
+	scan_lo := if pos - (ngram_size - 1) > 0 { pos - (ngram_size - 1) } else { 0 }
+	for q := pos - 1; q >= scan_lo; q-- {
+		if tokens[q] == eos_token {
+			prev_eos = q
+			break
+		}
+	}
+	seg_start := prev_eos + 1
+	mut out := []i64{len: num_heads}
+	mut mixed := u64(tokens[pos]) * u64(mult[0])
+	for s := 1; s < ngram_size; s++ {
+		src := if pos - s >= seg_start && pos - s >= 0 { tokens[pos - s] } else { eos_token }
+		mixed ^= u64(src) * u64(mult[s])
+		lo := (s - 1) * heads_per_ngram
+		for h := lo; h < lo + heads_per_ngram; h++ {
+			mut m := i64(mixed) % szs[h]
+			if m < 0 {
+				m += szs[h]
+			}
+			out[h] = m + offs[h]
+		}
+	}
+	return out
+}
+
+fn ple_ngram_hash_batch(tokens []i64, ctx int, mult []i64, offs []i64, szs []i64, heads_per_ngram int, eos_token i64) ([]i64, []int, []int) {
+	num_heads := (mult.len - 1) * heads_per_ngram
+	seq_len := tokens.len - ctx
+	mut entries := []PleHashEntry{cap: seq_len * num_heads}
+	mut prev_eos := -1
+	for p := 0; p < tokens.len; p++ {
+		if p > 0 && tokens[p - 1] == eos_token {
+			prev_eos = p - 1
+		}
+		if p >= ctx {
+			seg_start := prev_eos + 1
+			mut mixed := u64(tokens[p]) * u64(mult[0])
+			for s := 1; s < mult.len; s++ {
+				src := if p - s >= seg_start && p - s >= 0 { tokens[p - s] } else { eos_token }
+				mixed ^= u64(src) * u64(mult[s])
+				lo := (s - 1) * heads_per_ngram
+				for h := lo; h < lo + heads_per_ngram; h++ {
+					mut m := i64(mixed) % szs[h]
+					if m < 0 {
+						m += szs[h]
+					}
+					idx := (p - ctx) * num_heads + h
+					entries << PleHashEntry{
+						uid:  m + offs[h]
+						head: h
+						idx:  idx
+					}
+				}
+			}
+		}
+	}
+	entries.sort_with_compare(fn (a &PleHashEntry, b &PleHashEntry) int {
+		if a.uid < b.uid {
+			return -1
+		}
+		if a.uid > b.uid {
+			return 1
+		}
+		if a.idx < b.idx {
+			return -1
+		}
+		if a.idx > b.idx {
+			return 1
+		}
+		return 0
+	})
+	mut uids := []i64{}
+	mut heads := []int{}
+	mut inverse := []int{len: seq_len * num_heads}
+	mut last := i64(-1)
+	for e in entries {
+		if uids.len == 0 || e.uid != last {
+			last = e.uid
+			uids << last
+			heads << e.head
+		}
+		inverse[e.idx] = uids.len - 1
+	}
+	return uids, inverse, heads
+}
+
+pub fn verify_ple_ngram_hash_conformance() !ConformanceResult {
+	ngram_size := 3
+	heads_per_ngram := 8
+	num_heads := (ngram_size - 1) * heads_per_ngram
+	eos := i64(248044)
+	mult := [i64(0x27d4eb2f165667c5), i64(0x165667b19e3779f9), i64(0x3243f6a8885a308d)]
+	szs := [i64(17), 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79]
+	mut offs := []i64{len: num_heads}
+	mut running_off := i64(0)
+	for h := 0; h < num_heads; h++ {
+		offs[h] = running_off
+		running_off += szs[h]
+	}
+
+	// 1. Disjoint per-head offset range invariant
+	mut disjoint_ok := true
+	for h := 1; h < num_heads; h++ {
+		if offs[h - 1] + szs[h - 1] > offs[h] {
+			disjoint_ok = false
+		}
+	}
+
+	// 2. EOS boundary isolation: tokens before EOS must not affect hashes after EOS
+	h_eos_a := ple_ngram_hash_position([i64(99), eos, 30, 40], 3, mult, offs, szs, heads_per_ngram, eos)
+	h_eos_b := ple_ngram_hash_position([i64(10), eos, 30, 40], 3, mult, offs, szs, heads_per_ngram, eos)
+	h_no_eos := ple_ngram_hash_position([i64(10), 20, 30, 40], 3, mult, offs, szs, heads_per_ngram, eos)
+	h_bos_a := ple_ngram_hash_position([i64(30), 40], 1, mult, offs, szs, heads_per_ngram, eos)
+	h_bos_b := ple_ngram_hash_position([eos, 30, 40], 2, mult, offs, szs, heads_per_ngram, eos)
+
+	mut range_ok := true
+	mut ascending_ok := true
+	for h := 0; h < num_heads; h++ {
+		if h_eos_a[h] < offs[h] || h_eos_a[h] >= offs[h] + szs[h] {
+			range_ok = false
+		}
+		if h > 0 && h_eos_a[h] <= h_eos_a[h - 1] {
+			ascending_ok = false
+		}
+	}
+	eos_isolated := h_eos_a == h_eos_b && h_bos_a == h_bos_b && h_eos_a == h_bos_a
+	mut bigram_same := true
+	mut trigram_diff := false
+	for h := 0; h < heads_per_ngram; h++ {
+		if h_eos_a[h] != h_no_eos[h] {
+			bigram_same = false
+		}
+	}
+	for h := heads_per_ngram; h < num_heads; h++ {
+		if h_eos_a[h] != h_no_eos[h] {
+			trigram_diff = true
+		}
+	}
+
+	// 3. Batch dedup + inverse reconstruction across repeated 3-gram separated by EOS
+	seq := [i64(10), 20, 30, eos, 10, 20, 30]
+	uids, inv, heads := ple_ngram_hash_batch(seq, 0, mult, offs, szs, heads_per_ngram, eos)
+	mut dedup_ok := uids.len > 0 && uids.len < seq.len * num_heads && inv.len == seq.len * num_heads
+	for h := 0; h < num_heads; h++ {
+		idx_first := 2 * num_heads + h
+		idx_second := 6 * num_heads + h
+		if inv[idx_first] != inv[idx_second] || heads[inv[idx_first]] != h {
+			dedup_ok = false
+		}
+	}
+
+	// 4. Deterministic PleTable binary row lookup using computed 3-gram UIDs
+	row_bytes := 16
+	ple_tmp := os.join_path(os.temp_dir(), 'es_ple_ngram_conf.bin')
+	mut table_bytes := []u8{len: int(running_off) * row_bytes}
+	for uid_i := 0; uid_i < int(running_off); uid_i++ {
+		base := uid_i * row_bytes
+		binary.little_endian_put_u64(mut table_bytes[base..base + 8], u64(uid_i) ^ 0x504c45334752414d)
+		binary.little_endian_put_u64(mut table_bytes[base + 8..base + 16], u64(uid_i * 7 + 3))
+	}
+	os.write_file_array(ple_tmp, table_bytes)!
+	mut ple := loader.new_ple_table(ple_tmp, 0, 64, false)
+	defer {
+		ple.close()
+		os.rm(ple_tmp) or {}
+	}
+	mut ple_lookup_ok := true
+	for h := 0; h < num_heads; h++ {
+		uid := h_no_eos[h]
+		row := ple.fetch_token_row(u32(uid), row_bytes)!
+		got_tag := binary.little_endian_u64(row[0..8])
+		want_tag := u64(uid) ^ 0x504c45334752414d
+		if got_tag != want_tag {
+			ple_lookup_ok = false
+			break
+		}
+	}
+
+	ok := disjoint_ok && range_ok && ascending_ok && eos_isolated && bigram_same && trigram_diff
+		&& dedup_ok && ple_lookup_ok
+	return ConformanceResult{
+		vector_name: 'ple_3gram_eos_hash'
+		passed:      ok
+		max_abs_err: if ok { 0.0 } else { 1.0 }
+		detail:      'heads=${num_heads} total_rows=${running_off} uids=${uids.len}/${seq.len * num_heads} eos=${eos_isolated} ple_pread=${ple_lookup_ok}'
+	}
+}
+
 pub fn run_all_conformance(dir string) ![]ConformanceResult {
 	mut results := []ConformanceResult{}
 	results << verify_nvfp4_vector(os.join_path(dir, 'nvfp4_quant_dequant.bin'))!
@@ -672,6 +990,8 @@ pub fn run_all_conformance(dir string) ![]ConformanceResult {
 	results << verify_suffix_262k_and_disk_tier()!
 	results << verify_http_server_conformance()
 	results << verify_qwen4_model_scheduler_bridge()!
+	results << verify_qwen4exp_config_and_routing()!
+	results << verify_ple_ngram_hash_conformance()!
 	return results
 }
 

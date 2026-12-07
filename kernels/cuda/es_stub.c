@@ -12,6 +12,16 @@ es_status_t es_gemv_exl3(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_gemv_exl3_had(
+    const void* x, const void* trellis, const void* suh, const void* svh,
+    void* work_x, void* y, int32_t rows, int32_t k_dim, int32_t n_dim,
+    int32_t bits_per_weight, int32_t codebook_id, es_stream_t stream) {
+    (void)x; (void)trellis; (void)suh; (void)svh; (void)work_x; (void)y;
+    (void)rows; (void)k_dim; (void)n_dim;
+    (void)bits_per_weight; (void)codebook_id; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_gemv_nvfp4(
     const void* x, const void* w_packed, const void* w_scales_e4m3,
     float global_scale, void* y, int32_t rows, int32_t k_dim, int32_t n_dim,
@@ -198,5 +208,119 @@ es_status_t es_mtp_draft_step(
     (void)norm_w; (void)lm_head_w; (void)next_hidden_out;
     (void)logits_out; (void)draft_tok_out; (void)bsz;
     (void)hidden_dim; (void)vocab_size; (void)rms_eps; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_embed_lookup_f16(
+    const int32_t* d_token_ids, const void* embed_w, void* out,
+    int32_t rows, int32_t hidden_dim, int32_t vocab_size, es_stream_t stream) {
+    (void)d_token_ids; (void)embed_w; (void)out;
+    (void)rows; (void)hidden_dim; (void)vocab_size; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_residual_add_f16(
+    void* dst, const void* addend, int32_t elems, es_stream_t stream) {
+    (void)dst; (void)addend; (void)elems; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_rmsnorm_per_head_f16(
+    void* x, const void* weight, int32_t rows, int32_t num_heads,
+    int32_t head_dim, float eps, int32_t unit_offset, es_stream_t stream) {
+    (void)x; (void)weight; (void)rows; (void)num_heads;
+    (void)head_dim; (void)eps; (void)unit_offset; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_cast_f16_to_f32(
+    const void* src, float* dst, int32_t elems, es_stream_t stream) {
+    (void)src; (void)dst; (void)elems; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_hc_expand_f32(
+    const void* x_f16, float* streams_f32, int32_t rows, int32_t hidden_dim,
+    int32_t hc_mult, es_stream_t stream) {
+    (void)x_f16; (void)streams_f32; (void)rows; (void)hidden_dim;
+    (void)hc_mult; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gr_mix_f32(
+    const float* streams_f32, const void* hc_norm_w, const void* down_w,
+    const void* up_w, const void* inject_w, float rms_eps, float* post_out,
+    void* mixed_f16, void* dots_f32, int32_t rows, int32_t hidden_dim,
+    int32_t hc_mult, int32_t lowrank, es_stream_t stream) {
+    (void)streams_f32; (void)hc_norm_w; (void)down_w; (void)up_w;
+    (void)inject_w; (void)rms_eps; (void)post_out; (void)mixed_f16;
+    (void)dots_f32; (void)rows; (void)hidden_dim; (void)hc_mult;
+    (void)lowrank; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gr_apply_f32(
+    float* streams_f32, const void* sub_f16, const float* post_w,
+    int32_t rows, int32_t hidden_dim, int32_t hc_mult, es_stream_t stream) {
+    (void)streams_f32; (void)sub_f16; (void)post_w;
+    (void)rows; (void)hidden_dim; (void)hc_mult; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_hc_collapse_f16(
+    const float* streams_f32, const void* hc_norm_w, const void* down_w,
+    const void* up_w, float rms_eps, void* out_f16, int32_t rows,
+    int32_t hidden_dim, int32_t hc_mult, int32_t lowrank, es_stream_t stream) {
+    (void)streams_f32; (void)hc_norm_w; (void)down_w; (void)up_w;
+    (void)rms_eps; (void)out_f16; (void)rows; (void)hidden_dim;
+    (void)hc_mult; (void)lowrank; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_attn_sigmoid_gate_f16(
+    const void* q_interleaved, const void* attn_in, void* attn_out,
+    int32_t rows, int32_t num_q_heads, int32_t head_dim, es_stream_t stream) {
+    (void)q_interleaved; (void)attn_in; (void)attn_out;
+    (void)rows; (void)num_q_heads; (void)head_dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gdn_gated_rmsnorm_f16(
+    const void* x_f16, const void* weight_f16, const void* z_f16, void* out_f16,
+    int32_t rows, int32_t num_heads, int32_t head_dim, float eps,
+    int32_t unit_offset, int32_t is_sigmoid, es_stream_t stream) {
+    (void)x_f16; (void)weight_f16; (void)z_f16; (void)out_f16;
+    (void)rows; (void)num_heads; (void)head_dim; (void)eps;
+    (void)unit_offset; (void)is_sigmoid; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_moe_topk_f32(
+    const void* hidden_f16, const void* gate_w_f16, int32_t* out_expert_ids,
+    float* out_weights, float* out_shared_gate, const void* shared_gate_w_f16,
+    int32_t rows, int32_t hidden_dim, int32_t num_experts, int32_t top_k,
+    float conf_prune_thresh, es_stream_t stream) {
+    (void)hidden_f16; (void)gate_w_f16; (void)out_expert_ids;
+    (void)out_weights; (void)out_shared_gate; (void)shared_gate_w_f16;
+    (void)rows; (void)hidden_dim; (void)num_experts; (void)top_k;
+    (void)conf_prune_thresh; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_moe_experts_exl3(
+    const void* hidden_f16, const int32_t* d_expert_ids, const float* d_weights,
+    const void* const* d_gate_trellis, const void* const* d_gate_suh,
+    const void* const* d_gate_svh, const void* const* d_up_trellis,
+    const void* const* d_up_suh, const void* const* d_up_svh,
+    const void* const* d_down_trellis, const void* const* d_down_suh,
+    const void* const* d_down_svh, void* scratch, void* out_f16,
+    int32_t rows, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
+    int32_t bpw, int32_t cb, es_stream_t stream) {
+    (void)hidden_f16; (void)d_expert_ids; (void)d_weights;
+    (void)d_gate_trellis; (void)d_gate_suh; (void)d_gate_svh;
+    (void)d_up_trellis; (void)d_up_suh; (void)d_up_svh;
+    (void)d_down_trellis; (void)d_down_suh; (void)d_down_svh;
+    (void)scratch; (void)out_f16; (void)rows; (void)hidden_dim;
+    (void)inter_dim; (void)top_k; (void)bpw; (void)cb; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }

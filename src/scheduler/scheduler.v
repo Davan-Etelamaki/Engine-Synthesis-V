@@ -82,6 +82,7 @@ pub mut:
 	finished          bool
 	finish_reason     string
 	last_draft_source draft.DraftSource = .none
+	last_mtp_tokens   []u32
 }
 
 pub struct StepSummary {
@@ -588,15 +589,32 @@ pub fn (mut s Scheduler) step_batch() ![]StepOutput {
 		if sm.matched < cfg.hybrid_tokens {
 			sm = j.suffix_idx.match_fast(j.tokens, cfg.replay_max_tokens)
 		}
-		gs_cand := if cfg.gs_mmap_enabled {
-			s.store.predict_chain(j.tokens, cfg.hybrid_tokens)
-		} else {
-			[]u32{}
-		}
 		mtp_cand := if skip_mtp {
 			[]u32{}
+		} else if s.forward_fn != none {
+			j.last_mtp_tokens.clone()
 		} else {
 			s.dry_run_mtp_predict(j.tokens, cfg.mtp_draft_tokens)
+		}
+		min_gs := if cfg.min_gs_draft_len > 0 { cfg.min_gs_draft_len } else { 3 }
+		mut has_gs_multitok_match := false
+		if cfg.gs_mmap_enabled && j.tokens.len >= min_gs {
+			for k in draft.gs_ladder {
+				if k >= min_gs && j.tokens.len >= k {
+					if _ := s.store.lookup(draft.ngram_key(j.tokens, k)) {
+						has_gs_multitok_match = true
+						break
+					}
+				}
+			}
+		}
+		mut gs_cand := []u32{}
+		if cfg.gs_mmap_enabled && (has_gs_multitok_match || (cfg.gs_union && mtp_cand.len > 0)) {
+			raw_gs := s.store.predict_chain(j.tokens, cfg.hybrid_tokens)
+			if raw_gs.len >= min_gs
+				&& (has_gs_multitok_match || (mtp_cand.len > 0 && raw_gs[0] == mtp_cand[0])) {
+				gs_cand = raw_gs.clone()
+			}
 		}
 		row_state := draft.RowDraftState{
 			row_id: idx
@@ -743,6 +761,7 @@ pub fn (mut s Scheduler) step_batch() ![]StepOutput {
 			j.seq_len++
 			j.generated_tokens++
 		}
+		j.last_mtp_tokens = vout.mtp_tokens.clone()
 		j.sam.ingest(j.tokens)
 		j.suffix_idx.update(j.tokens)
 		if cfg.gs_mmap_enabled {

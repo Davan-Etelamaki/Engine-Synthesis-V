@@ -26,6 +26,7 @@ pub mut:
 	gs_mmap_enabled    bool   = true
 	gs_mtp_ride        bool   = true
 	gs_union           bool   = true
+	min_gs_draft_len   int    = 3
 	replay_max_tokens  int    = 256
 	replay_gate_rounds int    = 1
 	replay_relax_veto  bool   = true
@@ -113,6 +114,9 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	}
 	if cfg.mtp_draft_tokens < 0 || cfg.mtp_draft_tokens > 32 {
 		return error('mtp_draft_tokens must be in 0..32, got ${cfg.mtp_draft_tokens}')
+	}
+	if cfg.min_gs_draft_len < 1 || cfg.min_gs_draft_len > 32 {
+		return error('min_gs_draft_len must be in 1..32, got ${cfg.min_gs_draft_len}')
 	}
 	if cfg.replay_max_tokens < 1 || cfg.replay_max_tokens > 4096 {
 		return error('replay_max_tokens must be in 1..4096, got ${cfg.replay_max_tokens}')
@@ -250,6 +254,9 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'gs_union' {
 			cfg.gs_union = parse_bool(val)!
+		}
+		'min_gs_draft_len' {
+			cfg.min_gs_draft_len = parse_int_range(val, 1, 32, key)!
 		}
 		'replay_max_tokens' {
 			cfg.replay_max_tokens = parse_int_range(val, 1, 4096, key)!

@@ -156,6 +156,149 @@ __global__ void swiglu_f16_kernel(
     }
 }
 
+__global__ void embed_lookup_f16_kernel(
+    const int32_t* __restrict__ d_token_ids,
+    const half* __restrict__ embed_w,
+    half* __restrict__ out,
+    int32_t hidden_dim,
+    int32_t vocab_size)
+{
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    int32_t tok = d_token_ids[row];
+    half* out_row = out + (int64_t)row * hidden_dim;
+    bool valid = (tok >= 0 && tok < vocab_size);
+    const half* src_row = valid ? (embed_w + (int64_t)tok * hidden_dim) : nullptr;
+
+    if ((hidden_dim & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(out_row) & 15) == 0) &&
+        (!valid || ((reinterpret_cast<uintptr_t>(src_row) & 15) == 0))) {
+        int vecs = hidden_dim >> 3;
+        uint4* dst4 = reinterpret_cast<uint4*>(out_row);
+        const uint4* src4 = reinterpret_cast<const uint4*>(src_row);
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (int i = tid; i < vecs; i += blockDim.x) {
+            dst4[i] = valid ? src4[i] : z;
+        }
+    } else {
+        half zh = __ushort_as_half(0);
+        for (int d = tid; d < hidden_dim; d += blockDim.x) {
+            out_row[d] = valid ? src_row[d] : zh;
+        }
+    }
+}
+
+__global__ void residual_add_f16_kernel(
+    half* __restrict__ dst,
+    const half* __restrict__ addend,
+    int32_t elems,
+    int32_t use_half2)
+{
+    int32_t idx = (int32_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (use_half2) {
+        int32_t half_elems = elems >> 1;
+        if (idx < half_elems) {
+            half2* d2 = reinterpret_cast<half2*>(dst);
+            const half2* a2 = reinterpret_cast<const half2*>(addend);
+            float2 df = __half22float2(d2[idx]);
+            float2 af = __half22float2(a2[idx]);
+            d2[idx] = __floats2half2_rn(df.x + af.x, df.y + af.y);
+        }
+        if (idx == 0 && (elems & 1)) {
+            int32_t tail = elems - 1;
+            dst[tail] = __float2half_rn(__half2float(dst[tail]) + __half2float(addend[tail]));
+        }
+    } else if (idx < elems) {
+        dst[idx] = __float2half_rn(__half2float(dst[idx]) + __half2float(addend[idx]));
+    }
+}
+
+__global__ void rmsnorm_per_head_f16_kernel(
+    half* __restrict__ x,
+    const half* __restrict__ weight,
+    int32_t head_dim,
+    float eps,
+    int32_t unit_offset)
+{
+    __shared__ float sh_warps[32];
+    int64_t slice_idx = (int64_t)blockIdx.x;
+    int tid = threadIdx.x;
+    int num_warps = (blockDim.x + 31) >> 5;
+    half* row_ptr = x + slice_idx * head_dim;
+
+    float sq_sum = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float v = __half2float(row_ptr[d]);
+        sq_sum += v * v;
+    }
+
+    float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
+    float inv_rms = rsqrtf(total_sq / (float)head_dim + eps);
+    float bias = unit_offset ? 1.0f : 0.0f;
+
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float v = __half2float(row_ptr[d]);
+        float w = weight ? (__half2float(weight[d]) + bias) : 1.0f;
+        row_ptr[d] = __float2half_rn(v * inv_rms * w);
+    }
+}
+
+__global__ void cast_f16_to_f32_kernel(
+    const half* __restrict__ src,
+    float* __restrict__ dst,
+    int32_t elems,
+    int32_t use_vec2)
+{
+    int32_t idx = (int32_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (use_vec2) {
+        int32_t half_elems = elems >> 1;
+        if (idx < half_elems) {
+            const half2* s2 = reinterpret_cast<const half2*>(src);
+            float2* d2 = reinterpret_cast<float2*>(dst);
+            d2[idx] = __half22float2(s2[idx]);
+        }
+        if (idx == 0 && (elems & 1)) {
+            int32_t tail = elems - 1;
+            dst[tail] = __half2float(src[tail]);
+        }
+    } else if (idx < elems) {
+        dst[idx] = __half2float(src[idx]);
+    }
+}
+
+__global__ void attn_sigmoid_gate_f16_kernel(
+    const half* __restrict__ q_interleaved,
+    const half* __restrict__ attn_in,
+    half* __restrict__ attn_out,
+    int64_t total_elems,
+    int32_t head_dim,
+    int32_t use_vec2)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (use_vec2) {
+        int64_t half_total = total_elems >> 1;
+        if (idx >= half_total) return;
+        int32_t hd2 = head_dim >> 1;
+        int64_t head_idx = idx / hd2;
+        int32_t d2 = (int32_t)(idx - head_idx * hd2);
+        const half2* q2 = reinterpret_cast<const half2*>(q_interleaved);
+        const half2* in2 = reinterpret_cast<const half2*>(attn_in);
+        half2* out2 = reinterpret_cast<half2*>(attn_out);
+        float2 gf = __half22float2(q2[(head_idx * 2 + 1) * hd2 + d2]);
+        float2 vf = __half22float2(in2[idx]);
+        float s0 = 1.0f / (1.0f + expf(-gf.x));
+        float s1 = 1.0f / (1.0f + expf(-gf.y));
+        out2[idx] = __floats2half2_rn(vf.x * s0, vf.y * s1);
+    } else {
+        if (idx >= total_elems) return;
+        int64_t head_idx = idx / head_dim;
+        int32_t d = (int32_t)(idx - head_idx * head_dim);
+        float g = __half2float(q_interleaved[(head_idx * 2 + 1) * head_dim + d]);
+        float v = __half2float(attn_in[idx]);
+        attn_out[idx] = __float2half_rn(v / (1.0f + expf(-g)));
+    }
+}
+
 }  // namespace
 
 extern "C" {
@@ -225,6 +368,93 @@ es_status_t es_swiglu_f16(
     int64_t blocks = (work + threads - 1) / threads;
     swiglu_f16_kernel<<<(unsigned)blocks, (unsigned)threads, 0, (cudaStream_t)stream>>>(
         (const half*)gate, (const half*)up, (half*)out, total);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_embed_lookup_f16(
+    const int32_t* d_token_ids, const void* embed_w, void* out,
+    int32_t rows, int32_t hidden_dim, int32_t vocab_size, es_stream_t stream)
+{
+    if (!d_token_ids || !embed_w || !out || hidden_dim <= 0 || vocab_size <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (rows <= 0) return ES_OK;
+    int threads = 256;
+    if (hidden_dim < threads) {
+        threads = ((hidden_dim + 31) / 32) * 32;
+    }
+    embed_lookup_f16_kernel<<<(unsigned)rows, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        d_token_ids, (const half*)embed_w, (half*)out, hidden_dim, vocab_size);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_residual_add_f16(
+    void* dst, const void* addend, int32_t elems, es_stream_t stream)
+{
+    if (!dst || !addend || elems < 0) return ES_ERR_INVALID_ARG;
+    if (elems == 0) return ES_OK;
+    int32_t use_half2 = (((reinterpret_cast<uintptr_t>(dst) & 3) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(addend) & 3) == 0) &&
+                         (elems >= 2)) ? 1 : 0;
+    int32_t work = use_half2 ? (elems >> 1) : elems;
+    int threads = 256;
+    int blocks = (work + threads - 1) / threads;
+    residual_add_f16_kernel<<<(unsigned)blocks, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        (half*)dst, (const half*)addend, elems, use_half2);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_rmsnorm_per_head_f16(
+    void* x, const void* weight, int32_t rows, int32_t num_heads,
+    int32_t head_dim, float eps, int32_t unit_offset, es_stream_t stream)
+{
+    if (!x || num_heads <= 0 || head_dim <= 0) return ES_ERR_INVALID_ARG;
+    if (rows <= 0) return ES_OK;
+    int64_t total_slices = (int64_t)rows * num_heads;
+    int threads = 256;
+    if (head_dim < threads) {
+        threads = ((head_dim + 31) / 32) * 32;
+    }
+    rmsnorm_per_head_f16_kernel<<<(unsigned)total_slices, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        (half*)x, (const half*)weight, head_dim, eps, unit_offset);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_cast_f16_to_f32(
+    const void* src, float* dst, int32_t elems, es_stream_t stream)
+{
+    if (!src || !dst || elems < 0) return ES_ERR_INVALID_ARG;
+    if (elems == 0) return ES_OK;
+    int32_t use_vec2 = (((reinterpret_cast<uintptr_t>(src) & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(dst) & 7) == 0) &&
+                        (elems >= 2)) ? 1 : 0;
+    int32_t work = use_vec2 ? (elems >> 1) : elems;
+    int threads = 256;
+    int blocks = (work + threads - 1) / threads;
+    cast_f16_to_f32_kernel<<<(unsigned)blocks, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        (const half*)src, dst, elems, use_vec2);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_attn_sigmoid_gate_f16(
+    const void* q_interleaved, const void* attn_in, void* attn_out,
+    int32_t rows, int32_t num_q_heads, int32_t head_dim, es_stream_t stream)
+{
+    if (!q_interleaved || !attn_in || !attn_out || num_q_heads <= 0 || head_dim <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (rows <= 0) return ES_OK;
+    int64_t total = (int64_t)rows * num_q_heads * head_dim;
+    int32_t use_vec2 = (((head_dim & 1) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(q_interleaved) & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(attn_in) & 3) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(attn_out) & 3) == 0)) ? 1 : 0;
+    int64_t work = use_vec2 ? (total >> 1) : total;
+    int threads = 256;
+    int64_t blocks = (work + threads - 1) / threads;
+    attn_sigmoid_gate_f16_kernel<<<(unsigned)blocks, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        (const half*)q_interleaved, (const half*)attn_in, (half*)attn_out,
+        total, head_dim, use_vec2);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 

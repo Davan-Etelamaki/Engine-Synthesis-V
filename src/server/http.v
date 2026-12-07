@@ -65,6 +65,19 @@ pub mut:
 	opts      ServerOptions
 }
 
+struct JobForwardState {
+pub mut:
+	kv_synced_len int
+	params        cognition.SamplerParams
+	rng_step      u64 = 1
+}
+
+@[heap]
+struct LiveForwardState {
+pub mut:
+	jobs map[int]JobForwardState
+}
+
 pub struct Handler {
 pub mut:
 	cfg_store &config.ConfigStore
@@ -75,13 +88,45 @@ pub mut:
 	tok       ?tokenizer.BpeTokenizer
 	opts      ServerOptions
 	metrics   &ServerMetrics
+	fwd_state &LiveForwardState = &LiveForwardState{}
 	next_job  int = 1
 	req_seq   u64 = 1
 	mu        sync.Mutex
 }
 
+fn resolve_stop_tokens_from_tok(tok_opt ?tokenizer.BpeTokenizer) []u32 {
+	mut stops := [u32(151643), u32(151645)]
+	if tok := tok_opt {
+		for name in ['<|endoftext|>', '<|im_end|>'] {
+			if id := tok.added_tokens[name] {
+				if id !in stops {
+					stops << id
+				}
+			} else if id := tok.vocab[name] {
+				if id !in stops {
+					stops << id
+				}
+			}
+		}
+	}
+	return stops
+}
+
 pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts ServerOptions) Handler {
 	cfg := cfg_store.snapshot()
+	mut tok_opt := ?tokenizer.BpeTokenizer(none)
+	if cfg.model_dir.len > 0 {
+		tok_path := os.join_path(cfg.model_dir, 'tokenizer.json')
+		if os.is_file(tok_path) {
+			if loaded := tokenizer.load_bpe_tokenizer(tok_path) {
+				tok_opt = loaded
+			}
+		}
+	}
+	stop_ids := resolve_stop_tokens_from_tok(tok_opt)
+	mut fwd_state := &LiveForwardState{
+		jobs: map[int]JobForwardState{}
+	}
 	mut store := if cfg.gs_mmap_path.len > 0 {
 		draft.open_mmap_file(cfg.gs_mmap_path, 4096) or { draft.new_mmap_store('', 4096) }
 	} else {
@@ -94,33 +139,91 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		sched.set_forward_fn(f)
 	} else if opts.model != unsafe { nil } {
 		mut mdl := opts.model
+		mut pt_ref := pt
 		is_dry := opts.dry_run
-		fwd := fn [mut mdl, cfg, is_dry] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
-			mut batch_toks := []u32{}
-			if inp.draft_tokens.len > 0 {
+		fwd := fn [mut mdl, mut pt_ref, mut fwd_state, cfg, is_dry, stop_ids] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+			mut st := fwd_state.jobs[inp.job_id] or { JobForwardState{} }
+			if st.kv_synced_len > inp.prefix.len {
+				st.kv_synced_len = 0
+			}
+			is_first_prefill := st.kv_synced_len == 0 && inp.prefix.len > 1
+			unsynced := if st.kv_synced_len < inp.prefix.len {
+				inp.prefix[st.kv_synced_len..]
+			} else {
+				[]u32{}
+			}
+			mut batch_toks := []u32{cap: unsynced.len + inp.draft_tokens.len}
+			batch_toks << unsynced
+			batch_toks << inp.draft_tokens
+			if batch_toks.len == 0 {
 				if inp.prefix.len > 0 {
 					batch_toks << inp.prefix[inp.prefix.len - 1]
+				} else {
+					batch_toks << u32(0)
 				}
-				batch_toks << inp.draft_tokens
-			} else if inp.prefix.len > 0 {
-				batch_toks << inp.prefix
-			} else {
-				batch_toks << u32(0)
 			}
+			start_pos := st.kv_synced_len
+			mut positions := []i32{cap: batch_toks.len}
+			for k := 0; k < batch_toks.len; k++ {
+				positions << i32(start_pos + k)
+			}
+			page_ids := pt_ref.seq_pages[inp.job_id] or { []int{} }
+			mut block_table := []i32{cap: page_ids.len}
+			for pid in page_ids {
+				block_table << i32(pid)
+			}
+			sample_n := 1 + inp.draft_tokens.len
+			seed_base := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
+			step_seed := seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
+			st.rng_step++
 			res := mdl.forward_step(model.ForwardBatch{
 				token_ids:      batch_toks
-				seq_lens:       [i32(inp.prefix.len)]
+				positions:      positions
+				seq_lens:       [i32(start_pos)]
+				block_table:    block_table
 				extra_tokens:   batch_toks.len
-				is_prefill:     inp.is_prefill
+				sample_last_n:  sample_n
+				is_prefill:     is_first_prefill || inp.is_prefill
 				staged_gdn:     cfg.gdn_staged
 				loop_passes:    inp.loop_passes
+				temperature:    st.params.temperature
+				top_k:          st.params.top_k
+				top_p:          st.params.top_p
+				rep_penalty:    st.params.repetition_penalty
+				freq_penalty:   st.params.frequency_penalty
+				pres_penalty:   st.params.presence_penalty
+				rng_seed:       step_seed
 				dry_run:        is_dry
-				use_cuda_graph: cfg.graph_buckets.len > 0
+				use_cuda_graph: cfg.graph_buckets.len > 0 && batch_toks.len == 1 && !is_first_prefill && !inp.is_prefill
 			})!
+			mut accepted := 0
+			mut stop_hit := false
+			for k := 0; k < inp.draft_tokens.len && k < res.next_tokens.len; k++ {
+				if res.next_tokens[k] >= 0 && u32(res.next_tokens[k]) == inp.draft_tokens[k] {
+					accepted++
+					if inp.draft_tokens[k] in stop_ids {
+						stop_hit = true
+						break
+					}
+				} else {
+					break
+				}
+			}
+			next_tok := if accepted < res.next_tokens.len && res.next_tokens[accepted] >= 0 {
+				u32(res.next_tokens[accepted])
+			} else if res.next_tokens.len > 0 && res.next_tokens[0] >= 0 {
+				u32(res.next_tokens[0])
+			} else {
+				u32(0)
+			}
+			if next_tok in stop_ids {
+				stop_hit = true
+			}
+			st.kv_synced_len = inp.prefix.len + accepted
+			fwd_state.jobs[inp.job_id] = st
 			mut mtp_toks := []u32{}
 			if mdl.mtp_head.active && cfg.mtp_draft_tokens > 0 && mdl.act.hidden != unsafe { nil } {
-				last_t := if res.next_tokens.len > 0 { u32(res.next_tokens[0]) } else { u32(0) }
-				if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [last_t], cfg.mtp_draft_tokens,
+				if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens,
 					is_dry) {
 					for dt in mtp_res.draft_tokens {
 						if dt >= 0 {
@@ -129,16 +232,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					}
 				}
 			}
-			next_tok := if res.next_tokens.len > 0 && res.next_tokens[0] >= 0 {
-				u32(res.next_tokens[0])
-			} else {
-				u32(0)
-			}
 			return scheduler.ForwardVerifyOutput{
-				accepted_count: inp.draft_tokens.len
+				accepted_count: accepted
 				next_token:     next_tok
 				mtp_tokens:     mtp_toks
-				finished:       false
+				finished:       stop_hit
 			}
 		}
 		sched.set_forward_fn(fwd)
@@ -153,15 +251,6 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	pt.attach_disk_tier(disk_ptr)
 	pt.set_sealkv_tail_pages(cfg.sealkv_tail_pages)
 	pt.set_cow_snapshots(cfg.cow_snapshots)
-	mut tok_opt := ?tokenizer.BpeTokenizer(none)
-	if cfg.model_dir.len > 0 {
-		tok_path := os.join_path(cfg.model_dir, 'tokenizer.json')
-		if os.is_file(tok_path) {
-			if loaded := tokenizer.load_bpe_tokenizer(tok_path) {
-				tok_opt = loaded
-			}
-		}
-	}
 	return Handler{
 		cfg_store: cfg_store
 		pt:        pt
@@ -171,6 +260,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		tok:       tok_opt
 		opts:      opts
 		metrics:   &ServerMetrics{}
+		fwd_state: fwd_state
 	}
 }
 
@@ -420,6 +510,7 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 		h.metrics.mu.unlock()
 	}
 
+	stop_ids := resolve_stop_tokens_from_tok(h.tok)
 	h.mu.@lock()
 	has_sched_fwd := h.sched.forward_fn != none
 	job_id := h.sched.submit_request(scheduler.SubmitReq{
@@ -428,15 +519,24 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 		temperature:     params.temperature
 		top_p:           params.top_p
 		rep_penalty:     params.repetition_penalty
+		stop_tokens:     stop_ids
 		enable_thinking: loop_dec.enable_thinking
 		loop_passes:     loop_dec.passes
 	}) or { -1 }
+	if job_id >= 0 {
+		h.fwd_state.jobs[job_id] = JobForwardState{
+			kv_synced_len: 0
+			params:        params
+			rng_step:      1
+		}
+	}
 	h.mu.unlock()
 
 	defer {
 		if job_id >= 0 {
 			h.mu.@lock()
 			h.sched.cancel_request(job_id)
+			h.fwd_state.jobs.delete(job_id)
 			h.mu.unlock()
 		}
 	}
@@ -474,6 +574,7 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 		res = hook(prompt_ids, params, loop_dec)
 	} else if has_sched_fwd && job_id >= 0 {
 		mut gen_toks := []u32{}
+		mut emitted_cnt := 0
 		mut acc_sum := 0
 		mut prop_sum := 0
 		mut rew_sum := 0
@@ -487,7 +588,12 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 			for o in outs {
 				if o.job_id == job_id {
 					found = true
-					gen_toks << o.new_tokens
+					emitted_cnt += o.new_tokens.len
+					for nt in o.new_tokens {
+						if nt !in stop_ids {
+							gen_toks << nt
+						}
+					}
 					acc_sum += o.accepted_drafts
 					prop_sum += o.proposed_drafts
 					rew_sum += o.rewound_toks
@@ -503,14 +609,14 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 					break
 				}
 			}
-			if !found || done || gen_toks.len >= params.max_tokens {
+			if !found || done || emitted_cnt >= params.max_tokens {
 				break
 			}
 		}
 		decoded := if tok := h.tok { tok.decode(gen_toks) } else { '' }
 		res = InferenceResult{
 			chunks:            if decoded.len > 0 { [decoded] } else { []string{} }
-			completion_tokens: gen_toks.len
+			completion_tokens: emitted_cnt
 			accepted_draft:    acc_sum
 			proposed_draft:    prop_sum
 			gdn_discards:      rew_sum
@@ -947,7 +1053,7 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 				return json_resp(.ok, '{"ok":true,"epoch":${ep}}')
 			}
 			cfg := h.cfg_store.snapshot()
-			return json_resp(.ok, '{"epoch":${cfg.epoch},"port":${cfg.port},"served_name":${jstr(cfg.served_name)},"max_batch_size":${cfg.max_batch_size},"contexts":${cfg.contexts},"max_seq_len":${cfg.max_seq_len},"chunk_size":${cfg.chunk_size},"shared_chunk_size":${cfg.shared_chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"gs_mmap_enabled":${cfg.gs_mmap_enabled},"gs_mtp_ride":${cfg.gs_mtp_ride},"gs_union":${cfg.gs_union},"replay_max_tokens":${cfg.replay_max_tokens},"replay_gate_rounds":${cfg.replay_gate_rounds},"replay_relax_veto":${cfg.replay_relax_veto},"replay_skip_mtp":${cfg.replay_skip_mtp},"replay_batch_cap":${cfg.replay_batch_cap},"replay_ramp_cap":${cfg.replay_ramp_cap},"moe_conf_topk":${cfg.moe_conf_topk},"moe_conf_thresh":${cfg.moe_conf_thresh:.3f},"nvfp4_online":${cfg.nvfp4_online},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"sealkv_tail_pages":${cfg.sealkv_tail_pages},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}')
+			return json_resp(.ok, '{"epoch":${cfg.epoch},"port":${cfg.port},"served_name":${jstr(cfg.served_name)},"max_batch_size":${cfg.max_batch_size},"contexts":${cfg.contexts},"max_seq_len":${cfg.max_seq_len},"chunk_size":${cfg.chunk_size},"shared_chunk_size":${cfg.shared_chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"gs_mmap_enabled":${cfg.gs_mmap_enabled},"gs_mtp_ride":${cfg.gs_mtp_ride},"gs_union":${cfg.gs_union},"min_gs_draft_len":${cfg.min_gs_draft_len},"replay_max_tokens":${cfg.replay_max_tokens},"replay_gate_rounds":${cfg.replay_gate_rounds},"replay_relax_veto":${cfg.replay_relax_veto},"replay_skip_mtp":${cfg.replay_skip_mtp},"replay_batch_cap":${cfg.replay_batch_cap},"replay_ramp_cap":${cfg.replay_ramp_cap},"moe_conf_topk":${cfg.moe_conf_topk},"moe_conf_thresh":${cfg.moe_conf_thresh:.3f},"nvfp4_online":${cfg.nvfp4_online},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"sealkv_tail_pages":${cfg.sealkv_tail_pages},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}')
 		}
 		'/admin/loop_count' {
 			if req.method == .post {
