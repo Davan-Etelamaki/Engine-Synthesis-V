@@ -106,6 +106,14 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.page_size <= 0 || (cfg.page_size & (cfg.page_size - 1)) != 0 {
 		return error('page_size must be a positive power of 2, got ${cfg.page_size}')
 	}
+	// EXL3_PAGE_SIZE is honored into cfg.page_size, but only 256 is currently
+	// executable: loader.plan_model_arenas reserves the sealkv_fp16_sink_tail
+	// region assuming 256-token pages (max_batch * 2 * 256 * kv_heads * head_dim),
+	// so any other value silently under/over-sizes that arena. Reject loudly
+	// instead of mis-sizing; revisit when the reservation is page_size-aware.
+	if cfg.page_size != default_page_size {
+		return error('page_size ${cfg.page_size} is not supported: KV arena + sealkv sink-tail sizing assume ${default_page_size}-token pages; only page_size=${default_page_size} boots today')
+	}
 	if cfg.sealkv_tail_pages < 1 || cfg.sealkv_tail_pages > 16 {
 		return error('sealkv_tail_pages must be in 1..16, got ${cfg.sealkv_tail_pages}')
 	}
@@ -130,9 +138,11 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.chunk_size <= 0 || cfg.shared_chunk_size <= 0 || cfg.shared_chunk_size > cfg.chunk_size {
 		return error('invalid chunk sizes: chunk=${cfg.chunk_size} shared=${cfg.shared_chunk_size}')
 	}
-	if cfg.graph_buckets.len == 0 {
-		return error('graph_buckets must not be empty')
-	}
+	// An EMPTY graph_buckets set is legal and means CUDA graphs are disabled
+	// (EXL3_GRAPH_BUCKETS=0). The eager launch path already handles it:
+	// server/http.v gates batch.use_cuda_graph on graph_buckets.len > 0, and
+	// qwen4_exp.v forward() requires bucket > 0 in can_graph, so rows > 0
+	// decode falls through to execute_layer_pipeline without capture.
 	for b in cfg.graph_buckets {
 		if b <= 0 {
 			return error('graph_buckets values must be > 0, got ${b}')
@@ -173,6 +183,10 @@ fn parse_int_range(val string, min_v int, max_v int, name string) !int {
 }
 
 fn parse_buckets(val string) ![]int {
+	sentinel := val.trim_space().to_lower()
+	if sentinel in ['', '0', 'off', 'false', 'no'] {
+		return []int{} // explicit disable: empty bucket set == CUDA graphs off
+	}
 	parts := val.split(',')
 	mut out := []int{cap: parts.len}
 	for p in parts {

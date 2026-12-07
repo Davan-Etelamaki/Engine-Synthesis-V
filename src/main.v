@@ -37,37 +37,51 @@ fn parse_buckets(raw string) []int {
 	return out
 }
 
+// Env precedence: for each setting the FIRST non-empty value in its list wins.
+// Engine-specific EXL3_-prefixed aliases are listed first, so they override the
+// generic/legacy names (MODEL_PATH, QWEN_EXL3_PORT/PORT, HOST, MAX_SEQ_LEN/
+// CONTEXT_SIZE, MAX_BATCH_SIZE) when both are set; legacy names keep working
+// unchanged whenever no EXL3_* alias is present. Five settings are aliased:
+// EXL3_MODEL_PATH, EXL3_PORT, EXL3_HOST, EXL3_MAX_SEQ, EXL3_MAX_BATCH_SIZE,
+// plus the newly wired EXL3_PAGE_SIZE (validated in config.validate_config —
+// only 256 boots, other powers of two fail loudly with rc=2).
 fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptions) {
-	if v := env_first(['MODEL_PATH', 'EXL3_MODEL_DIR']) {
+	if v := env_first(['EXL3_MODEL_PATH', 'MODEL_PATH', 'EXL3_MODEL_DIR']) {
 		cfg.model_dir = v
 	}
 	if v := env_first(['EXL3_SERVED_NAME']) {
 		cfg.served_name = v
 	}
-	if v := env_first(['QWEN_EXL3_PORT', 'PORT']) {
+	if v := env_first(['EXL3_PORT', 'QWEN_EXL3_PORT', 'PORT']) {
 		p := v.int()
 		if p > 0 {
 			cfg.port = p
 		}
 	}
-	if v := env_first(['HOST', 'EXL3_HOST']) {
+	if v := env_first(['EXL3_HOST', 'HOST']) {
 		opts.host = v
 	}
 	if v := env_first(['EXL3_API_KEY', 'API_KEY']) {
 		cfg.api_key = v
 		opts.api_key = v
 	}
-	if v := env_first(['MAX_BATCH_SIZE', 'EXL3_MAX_BATCH_SIZE']) {
+	if v := env_first(['EXL3_MAX_BATCH_SIZE', 'MAX_BATCH_SIZE']) {
 		n := v.int()
 		if n > 0 {
 			cfg.max_batch_size = n
 			cfg.contexts = n
 		}
 	}
-	if v := env_first(['MAX_SEQ_LEN', 'CONTEXT_SIZE']) {
+	if v := env_first(['EXL3_MAX_SEQ', 'MAX_SEQ_LEN', 'CONTEXT_SIZE']) {
 		n := v.int()
 		if n > 0 {
 			cfg.max_seq_len = n
+		}
+	}
+	if v := env_first(['EXL3_PAGE_SIZE']) {
+		n := v.int()
+		if n > 0 {
+			cfg.page_size = n
 		}
 	}
 	if v := env_first(['EXL3_NVFP4_ONLINE']) {
@@ -109,8 +123,8 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 	}
 	if v := env_first(['EXL3_GRAPH_BUCKETS']) {
 		low := v.trim_space().to_lower()
-		if low in ['0', 'false', 'off'] {
-			cfg.graph_buckets = []int{}
+		if low in ['0', 'false', 'off', 'no'] {
+			cfg.graph_buckets = []int{} // empty set = graphs disabled (see validate_config)
 		} else if low !in ['1', 'true', 'on'] {
 			parsed := parse_buckets(v)
 			if parsed.len > 0 {
