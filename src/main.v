@@ -3,6 +3,7 @@ module main
 import config
 import planner
 import server
+import truth
 import os
 
 fn main() {
@@ -44,7 +45,24 @@ fn main() {
 			planner.print_plan(rep, store.snapshot())
 		}
 		'conformance' {
-			println('[engine-synthesis] conformance harness scaffolded (see tests/conformance/README.md)')
+			vec_dir := os.join_path(os.dir(os.executable()), '..', 'tests', 'conformance')
+			fallback_dir := 'tests/conformance'
+			dir := if os.is_dir(fallback_dir) { fallback_dir } else { vec_dir }
+			results := truth.run_all_conformance(dir) or {
+				eprintln('[engine-synthesis] conformance error: ${err}')
+				exit(1)
+			}
+			mut all_ok := true
+			for r in results {
+				status := if r.passed { 'PASS' } else { 'FAIL' }
+				println('[conformance] ${status} ${r.vector_name} (max_err=${r.max_abs_err}, ${r.detail})')
+				if !r.passed {
+					all_ok = false
+				}
+			}
+			if !all_ok {
+				exit(1)
+			}
 		}
 		else {
 			server.start_server(mut store) or {

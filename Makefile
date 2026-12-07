@@ -1,4 +1,4 @@
-V ?= v
+V ?= $(shell command -v v 2>/dev/null || echo $(HOME)/.local/bin/v)
 CC ?= gcc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra
 OUT_BIN = bin/engine-synthesis
