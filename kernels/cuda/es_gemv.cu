@@ -622,7 +622,13 @@ __device__ __forceinline__ void es_dq_shfl(const uint32_t w_lo, int lane, half2 
 // Fuses input suh + FWHT-128 in shared memory per 1024-elem K-chunk (eliminating work_x launch),
 // decodes trellis weights in-warp via register shuffles (bits <= 4) without MMA m16n8k16 waste,
 // and reduces directly across the 4 K-lanes per output column.
-template <int bits, int cb, int WK, int ROWS, int PF = 4>
+// FP32ACC selects the accumulation domain: false (legacy bands rows<=1/<=4)
+// packs per-thread partials into half2 HFMA2 chains flushed to fp32 every PF
+// tiles; true keeps full-precision fp32 FFMA chains, matching the fp32
+// accumulation domain of the tensor-core path so near-tie argmax outcomes on
+// knife-edge prompts agree with it (the half2 packing otherwise re-rounds
+// partial sums and can flip such an argmax on its own).
+template <int bits, int cb, int WK, int ROWS, int PF = 4, bool FP32ACC = false>
 __global__ __launch_bounds__(WK * 32)
 void exl3_gemv_fast_kernel(
     const half* __restrict__ X,
@@ -704,11 +710,13 @@ void exl3_gemv_fast_kernel(
                 if (d < my_kt) pf[d] = ld_b(d);
             }
             const half2 hzero = __half2half2(__ushort_as_half(0));
-            half2 hacc0[ROWS], hacc1[ROWS];
-            #pragma unroll
-            for (int r = 0; r < ROWS; ++r) {
-                hacc0[r] = hzero;
-                hacc1[r] = hzero;
+            [[maybe_unused]] half2 hacc0[ROWS], hacc1[ROWS];
+            if constexpr (!FP32ACC) {
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    hacc0[r] = hzero;
+                    hacc1[r] = hzero;
+                }
             }
             for (int ib = 0; ib < my_kt; ib += PF) {
                 #pragma unroll
@@ -725,20 +733,32 @@ void exl3_gemv_fast_kernel(
                         if (ROWS == 1 || r < rows) {
                             half2 a0 = sh_x[r][tk * 8 + kl];
                             half2 a1 = sh_x[r][tk * 8 + kl + 4];
-                            hacc0[r] = __hfma2(a0, f0[0], __hfma2(a1, f0[1], hacc0[r]));
-                            hacc1[r] = __hfma2(a0, f1[0], __hfma2(a1, f1[1], hacc1[r]));
+                            if constexpr (FP32ACC) {
+                                // Identical fixed-order fp32 FFMA chains as the
+                                // bits > 4 path; no packed-fp16 partials.
+                                float2 a0f = __half22float2(a0), a1f = __half22float2(a1);
+                                float2 w00 = __half22float2(f0[0]), w01 = __half22float2(f0[1]);
+                                float2 w10 = __half22float2(f1[0]), w11 = __half22float2(f1[1]);
+                                acc0[r] = fmaf(a0f.x, w00.x, fmaf(a0f.y, w00.y, fmaf(a1f.x, w01.x, fmaf(a1f.y, w01.y, acc0[r]))));
+                                acc1[r] = fmaf(a0f.x, w10.x, fmaf(a0f.y, w10.y, fmaf(a1f.x, w11.x, fmaf(a1f.y, w11.y, acc1[r]))));
+                            } else {
+                                hacc0[r] = __hfma2(a0, f0[0], __hfma2(a1, f0[1], hacc0[r]));
+                                hacc1[r] = __hfma2(a0, f1[0], __hfma2(a1, f1[1], hacc1[r]));
+                            }
                         }
                     }
                 }
-                #pragma unroll
-                for (int r = 0; r < ROWS; ++r) {
-                    if (ROWS == 1 || r < rows) {
-                        float2 fz0 = __half22float2(hacc0[r]);
-                        float2 fz1 = __half22float2(hacc1[r]);
-                        acc0[r] += fz0.x + fz0.y;
-                        acc1[r] += fz1.x + fz1.y;
-                        hacc0[r] = hzero;
-                        hacc1[r] = hzero;
+                if constexpr (!FP32ACC) {
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        if (ROWS == 1 || r < rows) {
+                            float2 fz0 = __half22float2(hacc0[r]);
+                            float2 fz1 = __half22float2(hacc1[r]);
+                            acc0[r] += fz0.x + fz0.y;
+                            acc1[r] += fz1.x + fz1.y;
+                            hacc0[r] = hzero;
+                            hacc1[r] = hzero;
+                        }
                     }
                 }
             }
@@ -801,7 +821,7 @@ void exl3_gemv_fast_kernel(
     }
 }
 
-template <int bits, int WK, int ROWS>
+template <int bits, int WK, int ROWS, bool FP32ACC = false>
 static cudaError_t launch_exl3_fast_cb(
     dim3 grid, dim3 block, cudaStream_t stream,
     const half* X, const uint32_t* B32, const half* suh, half* Y,
@@ -809,34 +829,34 @@ static cudaError_t launch_exl3_fast_cb(
 {
     switch (cb) {
         case 0:
-            exl3_gemv_fast_kernel<bits, 0, WK, ROWS><<<grid, block, 0, stream>>>(X, B32, suh, Y, rows, k_dim, n_dim);
+            exl3_gemv_fast_kernel<bits, 0, WK, ROWS, 4, FP32ACC><<<grid, block, 0, stream>>>(X, B32, suh, Y, rows, k_dim, n_dim);
             return cudaGetLastError();
         case 1:
-            exl3_gemv_fast_kernel<bits, 1, WK, ROWS><<<grid, block, 0, stream>>>(X, B32, suh, Y, rows, k_dim, n_dim);
+            exl3_gemv_fast_kernel<bits, 1, WK, ROWS, 4, FP32ACC><<<grid, block, 0, stream>>>(X, B32, suh, Y, rows, k_dim, n_dim);
             return cudaGetLastError();
         case 2:
-            exl3_gemv_fast_kernel<bits, 2, WK, ROWS><<<grid, block, 0, stream>>>(X, B32, suh, Y, rows, k_dim, n_dim);
+            exl3_gemv_fast_kernel<bits, 2, WK, ROWS, 4, FP32ACC><<<grid, block, 0, stream>>>(X, B32, suh, Y, rows, k_dim, n_dim);
             return cudaGetLastError();
         default:
             return cudaErrorInvalidValue;
     }
 }
 
-template <int WK, int ROWS>
+template <int WK, int ROWS, bool FP32ACC = false>
 static cudaError_t launch_exl3_fast_bits(
     dim3 grid, dim3 block, cudaStream_t stream,
     const half* X, const uint32_t* B32, const half* suh, half* Y,
     int32_t rows, int32_t k_dim, int32_t n_dim, int32_t bits, int32_t cb)
 {
     switch (bits) {
-        case 1: return launch_exl3_fast_cb<1, WK, ROWS>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
-        case 2: return launch_exl3_fast_cb<2, WK, ROWS>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
-        case 3: return launch_exl3_fast_cb<3, WK, ROWS>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
-        case 4: return launch_exl3_fast_cb<4, WK, ROWS>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
-        case 5: return launch_exl3_fast_cb<5, WK, ROWS>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
-        case 6: return launch_exl3_fast_cb<6, WK, ROWS>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
-        case 7: return launch_exl3_fast_cb<7, WK, ROWS>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
-        case 8: return launch_exl3_fast_cb<8, WK, ROWS>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
+        case 1: return launch_exl3_fast_cb<1, WK, ROWS, FP32ACC>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
+        case 2: return launch_exl3_fast_cb<2, WK, ROWS, FP32ACC>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
+        case 3: return launch_exl3_fast_cb<3, WK, ROWS, FP32ACC>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
+        case 4: return launch_exl3_fast_cb<4, WK, ROWS, FP32ACC>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
+        case 5: return launch_exl3_fast_cb<5, WK, ROWS, FP32ACC>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
+        case 6: return launch_exl3_fast_cb<6, WK, ROWS, FP32ACC>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
+        case 7: return launch_exl3_fast_cb<7, WK, ROWS, FP32ACC>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
+        case 8: return launch_exl3_fast_cb<8, WK, ROWS, FP32ACC>(grid, block, stream, X, B32, suh, Y, rows, k_dim, n_dim, cb);
         default: return cudaErrorInvalidValue;
     }
 }
@@ -1308,7 +1328,23 @@ es_status_t es_gemv_exl3_had(
     cudaStream_t cu_stream = (cudaStream_t)stream;
     constexpr float r_scale = 0.088388347648f;  // 1 / sqrt(128)
 
-    if (rows <= 4) {
+    // Architecture-stable accumulation band. The tensor-core path
+    // (exl3_trellis_matmul_kernel) accumulates with
+    // mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, whose internal fp32
+    // summation order PTX leaves unspecified; sm_89 and sm_120 disagree by
+    // ~1 ulp per matmul, which amplifies over the full stack (~2 orders of
+    // magnitude) and flips knife-edge bf16-logit argmaxes (pt=5 prompts) on
+    // one architecture only. exl3_gemv_fast_kernel uses fixed-order
+    // FFMA/HFMA2 chains with warp-shuffle reductions and is bit-identical
+    // across architectures (proven on the rows<=4 band), so we extend it
+    // through the decode/spec widths up to MAX_DET_ROWS and reserve the
+    // tensor-core path for large prefills, where throughput dominates and
+    // near-tie argmaxes are rare (precedent: exllamav3 det_gemm.cuh).
+    // Safety: the kernel sizes its shared row buffers by the template ROWS
+    // and guards every row access with the runtime `r < rows`, so a row
+    // count must never exceed the instantiated ROWS (5..8 -> ROWS=8).
+    constexpr int32_t MAX_DET_ROWS = 8;
+    if (rows <= MAX_DET_ROWS) {
         int32_t ntiles = n_dim >> 4;
         dim3 fast_grid((unsigned)ntiles, 1, 1);
         cudaError_t err = cudaSuccess;
@@ -1324,7 +1360,7 @@ es_status_t es_gemv_exl3_had(
                     (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
                     rows, k_dim, n_dim, bits_per_weight, codebook_id);
             }
-        } else {
+        } else if (rows <= 4) {
             if (ntiles < 64) {
                 err = launch_exl3_fast_bits<16, 4>(
                     fast_grid, dim3(512, 1, 1), cu_stream,
@@ -1332,6 +1368,22 @@ es_status_t es_gemv_exl3_had(
                     rows, k_dim, n_dim, bits_per_weight, codebook_id);
             } else {
                 err = launch_exl3_fast_bits<8, 4>(
+                    fast_grid, dim3(256, 1, 1), cu_stream,
+                    (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
+                    rows, k_dim, n_dim, bits_per_weight, codebook_id);
+            }
+        } else {
+            // 5..8 rows: fixed-order fp32 FFMA chains (FP32ACC). Keeping the
+            // accumulator in fp32 matches the tensor-core path's accumulation
+            // domain; the legacy packed-fp16 partials re-rounded sums and could
+            // flip near-tie argmaxes independently of the mma order itself.
+            if (ntiles < 64) {
+                err = launch_exl3_fast_bits<16, 8, true>(
+                    fast_grid, dim3(512, 1, 1), cu_stream,
+                    (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
+                    rows, k_dim, n_dim, bits_per_weight, codebook_id);
+            } else {
+                err = launch_exl3_fast_bits<8, 8, true>(
                     fast_grid, dim3(256, 1, 1), cu_stream,
                     (const half*)x, (const uint32_t*)trellis, (const half*)suh, (half*)y,
                     rows, k_dim, n_dim, bits_per_weight, codebook_id);
