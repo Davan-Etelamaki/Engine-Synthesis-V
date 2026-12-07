@@ -2,131 +2,984 @@ module server
 
 import cognition
 import config
+import draft
 import json2
 import kv
+import model
 import net.http
+import os
+import scheduler
+import storage
+import strings
+import sync
+import time
 import tokenizer
+
+pub struct ServerOptions {
+pub mut:
+	host       string = '0.0.0.0'
+	api_key    string
+	cache_mode string = 'NVFP4'
+	dry_run    bool
+	infer_fn   ?InferenceHook
+	forward_fn ?scheduler.ForwardFn
+	model      &model.Qwen4ExpModel = unsafe { nil }
+}
+
+pub struct InferenceResult {
+pub:
+	chunks            []string
+	completion_tokens int
+	accepted_draft    int
+	proposed_draft    int
+	gs_hits           int
+	gs_lookups        int
+	gdn_discards      int
+	finish_reason     string = 'stop'
+}
+
+pub type InferenceHook = fn (prompt_tokens []u32, params cognition.SamplerParams, loop_dec cognition.LoopDecision) InferenceResult
+
+pub struct ServerMetrics {
+pub mut:
+	mu                      sync.Mutex
+	requests_total          u64
+	active_jobs             int
+	prompt_tokens_total     u64
+	completion_tokens_total u64
+	draft_accepted_total    u64
+	draft_proposed_total    u64
+	gs_hits                 u64
+	gs_lookups              u64
+	ttft_ms_sum             f64
+	ttft_samples            u64
+	decode_ms_sum           f64
+	gdn_staged_discards     u64
+	disk_tier_bytes         u64
+}
 
 pub struct ApiServer {
 pub mut:
 	cfg_store &config.ConfigStore
 	pt        &kv.PageTable
+	opts      ServerOptions
 }
 
-struct Handler {
-mut:
+pub struct Handler {
+pub mut:
 	cfg_store &config.ConfigStore
 	pt        &kv.PageTable
+	sched     &scheduler.Scheduler
+	store     &draft.MmapStore
+	disk      &storage.DiskTier
+	tok       ?tokenizer.BpeTokenizer
+	opts      ServerOptions
+	metrics   &ServerMetrics
+	next_job  int = 1
+	req_seq   u64 = 1
+	mu        sync.Mutex
+}
+
+pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts ServerOptions) Handler {
+	cfg := cfg_store.snapshot()
+	mut store := if cfg.gs_mmap_path.len > 0 {
+		draft.open_mmap_file(cfg.gs_mmap_path, 4096) or { draft.new_mmap_store('', 4096) }
+	} else {
+		draft.new_mmap_store('', 4096)
+	}
+	store_ptr := &store
+	mut sched := scheduler.new_scheduler(cfg_store, store_ptr, pt)
+	sched_ptr := &sched
+	if f := opts.forward_fn {
+		sched.set_forward_fn(f)
+	} else if opts.model != unsafe { nil } {
+		mut mdl := opts.model
+		is_dry := opts.dry_run
+		fwd := fn [mut mdl, cfg, is_dry] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+			mut batch_toks := []u32{}
+			if inp.draft_tokens.len > 0 {
+				if inp.prefix.len > 0 {
+					batch_toks << inp.prefix[inp.prefix.len - 1]
+				}
+				batch_toks << inp.draft_tokens
+			} else if inp.prefix.len > 0 {
+				batch_toks << inp.prefix
+			} else {
+				batch_toks << u32(0)
+			}
+			res := mdl.forward_step(model.ForwardBatch{
+				token_ids:      batch_toks
+				seq_lens:       [i32(inp.prefix.len)]
+				extra_tokens:   batch_toks.len
+				is_prefill:     inp.is_prefill
+				staged_gdn:     cfg.gdn_staged
+				loop_passes:    inp.loop_passes
+				dry_run:        is_dry
+				use_cuda_graph: cfg.graph_buckets.len > 0
+			})!
+			mut mtp_toks := []u32{}
+			if mdl.mtp_head.active && cfg.mtp_draft_tokens > 0 && mdl.act.hidden != unsafe { nil } {
+				last_t := if res.next_tokens.len > 0 { u32(res.next_tokens[0]) } else { u32(0) }
+				if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [last_t], cfg.mtp_draft_tokens,
+					is_dry) {
+					for dt in mtp_res.draft_tokens {
+						if dt >= 0 {
+							mtp_toks << u32(dt)
+						}
+					}
+				}
+			}
+			next_tok := if res.next_tokens.len > 0 && res.next_tokens[0] >= 0 {
+				u32(res.next_tokens[0])
+			} else {
+				u32(0)
+			}
+			return scheduler.ForwardVerifyOutput{
+				accepted_count: inp.draft_tokens.len
+				next_token:     next_tok
+				mtp_tokens:     mtp_toks
+				finished:       false
+			}
+		}
+		sched.set_forward_fn(fwd)
+	}
+	disk_dir := if cfg.disk_tier_path.len > 0 {
+		cfg.disk_tier_path
+	} else {
+		os.join_path(os.temp_dir(), 'es_disk_tier')
+	}
+	mut disk := storage.new_disk_tier(disk_dir, cfg.disk_cache_mb)
+	disk_ptr := &disk
+	pt.attach_disk_tier(disk_ptr)
+	pt.set_sealkv_tail_pages(cfg.sealkv_tail_pages)
+	pt.set_cow_snapshots(cfg.cow_snapshots)
+	mut tok_opt := ?tokenizer.BpeTokenizer(none)
+	if cfg.model_dir.len > 0 {
+		tok_path := os.join_path(cfg.model_dir, 'tokenizer.json')
+		if os.is_file(tok_path) {
+			if loaded := tokenizer.load_bpe_tokenizer(tok_path) {
+				tok_opt = loaded
+			}
+		}
+	}
+	return Handler{
+		cfg_store: cfg_store
+		pt:        pt
+		sched:     sched_ptr
+		store:     store_ptr
+		disk:      disk_ptr
+		tok:       tok_opt
+		opts:      opts
+		metrics:   &ServerMetrics{}
+	}
+}
+
+@[inline]
+fn jstr(s string) string {
+	return json2.encode(s)
 }
 
 fn json_resp(status http.Status, body string) http.Response {
 	return http.new_response(
 		status: status
 		header: http.new_header(key: .content_type, value: 'application/json')
-		body: body
+		body:   body
 	)
 }
 
-fn (mut h Handler) handle(req http.Request) http.Response {
+fn text_resp(status http.Status, content_type string, body string) http.Response {
+	return http.new_response(
+		status: status
+		header: http.new_header(key: .content_type, value: content_type)
+		body:   body
+	)
+}
+
+fn err_resp(status http.Status, msg string, code string) http.Response {
+	return json_resp(status, '{"error":{"message":${jstr(msg)},"type":"invalid_request_error","code":${jstr(code)}}}')
+}
+
+fn parse_query_params(raw_url string) map[string]string {
+	mut out := map[string]string{}
+	if !raw_url.contains('?') {
+		return out
+	}
+	qs := raw_url.all_after('?')
+	for pair in qs.split('&') {
+		if pair.len == 0 {
+			continue
+		}
+		if pair.contains('=') {
+			out[pair.all_before('=')] = pair.all_after('=')
+		} else {
+			out[pair] = ''
+		}
+	}
+	return out
+}
+
+fn (mut h Handler) active_api_key() string {
+	cfg := h.cfg_store.snapshot()
+	if cfg.api_key.len > 0 {
+		return cfg.api_key
+	}
+	return h.opts.api_key
+}
+
+fn (mut h Handler) check_auth(req http.Request, path string) bool {
+	expected := h.active_api_key()
+	if expected.len == 0 || path == '/health' {
+		return true
+	}
+	auth := req.header.get(.authorization) or { return false }
+	if auth.len <= 7 || auth[..7].to_lower() != 'bearer ' {
+		return false
+	}
+	return auth[7..].trim_space() == expected
+}
+
+fn parse_tools(req_map map[string]json2.Any) []tokenizer.ChatTool {
+	mut out := []tokenizer.ChatTool{}
+	tools_any := req_map['tools'] or { return out }
+	for item in tools_any.as_array() {
+		tm := item.as_map()
+		ttype := (tm['type'] or { json2.Any('function') }).str()
+		fn_map := (tm['function'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+		name := (fn_map['name'] or { json2.Any('') }).str()
+		if name.len == 0 {
+			continue
+		}
+		desc := (fn_map['description'] or { json2.Any('') }).str()
+		params_str := if p := fn_map['parameters'] { p.json_str() } else { '{}' }
+		out << tokenizer.ChatTool{
+			tool_type: ttype
+			function:  tokenizer.ChatToolFunction{
+				name:        name
+				description: desc
+				parameters:  params_str
+			}
+		}
+	}
+	return out
+}
+
+fn parse_messages(req_map map[string]json2.Any) []tokenizer.ChatMessage {
+	msgs_any := (req_map['messages'] or { json2.Any([]json2.Any{}) }).as_array()
+	mut msgs := []tokenizer.ChatMessage{cap: msgs_any.len}
+	for item in msgs_any {
+		mm := item.as_map()
+		mut tcalls := []tokenizer.ChatToolCall{}
+		if tcs := mm['tool_calls'] {
+			for tc_any in tcs.as_array() {
+				tcm := tc_any.as_map()
+				fnm := (tcm['function'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+				args_val := fnm['arguments'] or { json2.Any('') }
+				args_str := match args_val {
+					string { args_val }
+					else { args_val.json_str() }
+				}
+				tcalls << tokenizer.ChatToolCall{
+					id:        (tcm['id'] or { json2.Any('') }).str()
+					call_type: (tcm['type'] or { json2.Any('function') }).str()
+					name:      (fnm['name'] or { json2.Any('') }).str()
+					arguments: args_str
+				}
+			}
+		}
+		msgs << tokenizer.ChatMessage{
+			role:              (mm['role'] or { json2.Any('user') }).str()
+			content:           (mm['content'] or { json2.Any('') }).str()
+			reasoning_content: (mm['reasoning_content'] or { json2.Any('') }).str()
+			tool_calls:        tcalls
+			tool_call_id:      (mm['tool_call_id'] or { json2.Any('') }).str()
+			name:              (mm['name'] or { json2.Any('') }).str()
+		}
+	}
+	return msgs
+}
+
+fn parse_sampler_params(req_map map[string]json2.Any) cognition.SamplerParams {
+	mut p := cognition.SamplerParams{}
+	if v := req_map['temperature'] {
+		p.temperature = v.f32()
+	}
+	if v := req_map['top_p'] {
+		p.top_p = v.f32()
+	}
+	if v := req_map['top_k'] {
+		p.top_k = v.int()
+	}
+	if v := req_map['min_p'] {
+		p.min_p = v.f32()
+	}
+	if v := req_map['repetition_penalty'] {
+		p.repetition_penalty = v.f32()
+	}
+	if v := req_map['presence_penalty'] {
+		p.presence_penalty = v.f32()
+	}
+	if v := req_map['frequency_penalty'] {
+		p.frequency_penalty = v.f32()
+	}
+	if v := req_map['seed'] {
+		p.seed = v.i64()
+	}
+	if v := req_map['max_tokens'] {
+		p.max_tokens = v.int()
+	} else if v2 := req_map['max_completion_tokens'] {
+		p.max_tokens = v2.int()
+	}
+	if s := req_map['stop'] {
+		match s {
+			string {
+				if s.len > 0 {
+					p.stop = [s]
+				}
+			}
+			[]json2.Any {
+				for item in s {
+					st := item.str()
+					if st.len > 0 {
+						p.stop << st
+					}
+				}
+			}
+			else {}
+		}
+	}
+	return cognition.normalize_sampler_params(p)
+}
+
+fn (mut h Handler) encode_prompt(prompt string) []u32 {
+	if mut tok := h.tok {
+		ids := tok.encode(prompt)
+		if ids.len > 0 {
+			return ids
+		}
+	}
+	// Fallback deterministic byte-ID mapping when no tokenizer.json is loaded.
+	mut ids := []u32{cap: prompt.len}
+	for b in prompt.bytes() {
+		ids << u32(b) + 1
+	}
+	return ids
+}
+
+fn encode_tool_call_json(tc cognition.ParsedToolCall, idx int, call_id string) string {
+	mut arg_keys := tc.args.keys()
+	arg_keys.sort()
+	mut args_sb := strings.new_builder(128)
+	args_sb.write_string('{')
+	for i, k in arg_keys {
+		if i > 0 {
+			args_sb.write_string(',')
+		}
+		v := tc.args[k] or { '' }
+		args_sb.write_string('${jstr(k)}:${jstr(v)}')
+	}
+	args_sb.write_string('}')
+	return '{"index":${idx},"id":${jstr(call_id)},"type":"function","function":{"name":${jstr(tc.name)},"arguments":${jstr(args_sb.str())}}}'
+}
+
+fn apply_stop_strings(text string, stops []string) (string, bool) {
+	if stops.len == 0 || text.len == 0 {
+		return text, false
+	}
+	mut earliest := text.len
+	mut hit := false
+	for st in stops {
+		if st.len == 0 {
+			continue
+		}
+		if idx := text.index(st) {
+			if idx < earliest {
+				earliest = idx
+				hit = true
+			}
+		}
+	}
+	return if hit { text[..earliest] } else { text }, hit
+}
+
+// Adapter over Scheduler (submit_request / step_batch / cancel_request) + LoopCD + StreamParser.
+fn (mut h Handler) run_scheduled_request(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision) ([]cognition.StreamDelta, int, int, int, int, string) {
+	t_start := time.sys_mono_now()
+	prompt_ids := h.encode_prompt(prompt)
+
+	h.metrics.mu.@lock()
+	h.metrics.requests_total++
+	h.metrics.active_jobs++
+	h.metrics.prompt_tokens_total += u64(prompt_ids.len)
+	h.metrics.mu.unlock()
+
+	defer {
+		h.metrics.mu.@lock()
+		if h.metrics.active_jobs > 0 {
+			h.metrics.active_jobs--
+		}
+		h.metrics.mu.unlock()
+	}
+
+	h.mu.@lock()
+	has_sched_fwd := h.sched.forward_fn != none
+	job_id := h.sched.submit_request(scheduler.SubmitReq{
+		prompt_tokens:   prompt_ids
+		max_new_tokens:  params.max_tokens
+		temperature:     params.temperature
+		top_p:           params.top_p
+		rep_penalty:     params.repetition_penalty
+		enable_thinking: loop_dec.enable_thinking
+		loop_passes:     loop_dec.passes
+	}) or { -1 }
+	h.mu.unlock()
+
+	defer {
+		if job_id >= 0 {
+			h.mu.@lock()
+			h.sched.cancel_request(job_id)
+			h.mu.unlock()
+		}
+	}
+
+	// Prefill steps through Scheduler.step_batch()
+	if job_id >= 0 {
+		for {
+			h.mu.@lock()
+			mut still_prefill := false
+			for j in h.sched.jobs {
+				if j.id == job_id && j.prompt_left > 0 {
+					still_prefill = true
+					break
+				}
+			}
+			if still_prefill {
+				_ = h.sched.step_batch() or { []scheduler.StepOutput{} }
+			}
+			h.mu.unlock()
+			if !still_prefill {
+				break
+			}
+		}
+	}
+
+	ttft_ms := f64(time.sys_mono_now() - t_start) / 1e6
+	t_dec_start := time.sys_mono_now()
+
+	mut res := InferenceResult{
+		chunks:            []string{}
+		completion_tokens: 0
+		finish_reason:     'stop'
+	}
+	if hook := h.opts.infer_fn {
+		res = hook(prompt_ids, params, loop_dec)
+	} else if has_sched_fwd && job_id >= 0 {
+		mut gen_toks := []u32{}
+		mut acc_sum := 0
+		mut prop_sum := 0
+		mut rew_sum := 0
+		mut fin_reason := 'stop'
+		for {
+			h.mu.@lock()
+			outs := h.sched.step_batch() or { []scheduler.StepOutput{} }
+			h.mu.unlock()
+			mut found := false
+			mut done := false
+			for o in outs {
+				if o.job_id == job_id {
+					found = true
+					gen_toks << o.new_tokens
+					acc_sum += o.accepted_drafts
+					prop_sum += o.proposed_drafts
+					rew_sum += o.rewound_toks
+					if o.finished {
+						done = true
+						if o.finish_reason.len > 0 {
+							fin_reason = o.finish_reason
+						}
+					}
+					break
+				}
+			}
+			if !found || done || gen_toks.len >= params.max_tokens {
+				break
+			}
+		}
+		decoded := if tok := h.tok { tok.decode(gen_toks) } else { '' }
+		res = InferenceResult{
+			chunks:            if decoded.len > 0 { [decoded] } else { []string{} }
+			completion_tokens: gen_toks.len
+			accepted_draft:    acc_sum
+			proposed_draft:    prop_sum
+			gdn_discards:      rew_sum
+			finish_reason:     fin_reason
+		}
+	}
+
+	// Verify LoopCD convergence gate
+	router := cognition.new_loop_router(loop_dec.passes, loop_dec.passes > 1)
+	mut cd := router.new_cd_state(loop_dec)
+	for pass_i := 0; pass_i < loop_dec.passes; pass_i++ {
+		if !cd.should_continue(pass_i, 0.01, 0.95) {
+			break
+		}
+	}
+
+	mut parser := cognition.StreamParser{}
+	mut deltas := []cognition.StreamDelta{}
+	mut stop_hit := false
+	for ch in res.chunks {
+		clipped, hit := apply_stop_strings(ch, params.stop)
+		if clipped.len > 0 {
+			deltas << parser.feed(clipped)
+		}
+		if hit {
+			stop_hit = true
+			break
+		}
+	}
+	deltas << parser.flush()
+
+	comp_toks := if res.completion_tokens > 0 {
+		res.completion_tokens
+	} else {
+		mut n := 0
+		for d in deltas {
+			if d.content.len > 0 {
+				n += h.encode_prompt(d.content).len
+			}
+			if d.reasoning.len > 0 {
+				n += h.encode_prompt(d.reasoning).len
+			}
+		}
+		n
+	}
+	dec_ms := f64(time.sys_mono_now() - t_dec_start) / 1e6
+	rejected := if res.proposed_draft > res.accepted_draft {
+		res.proposed_draft - res.accepted_draft
+	} else {
+		0
+	}
+
+	h.metrics.mu.@lock()
+	h.metrics.completion_tokens_total += u64(comp_toks)
+	h.metrics.draft_accepted_total += u64(res.accepted_draft)
+	h.metrics.draft_proposed_total += u64(res.proposed_draft)
+	h.metrics.gs_hits += u64(res.gs_hits)
+	h.metrics.gs_lookups += u64(res.gs_lookups)
+	h.metrics.ttft_ms_sum += ttft_ms
+	h.metrics.ttft_samples++
+	h.metrics.decode_ms_sum += dec_ms
+	h.metrics.gdn_staged_discards += u64(res.gdn_discards)
+	h.metrics.mu.unlock()
+
+	mut has_tools := false
+	for d in deltas {
+		if _ := d.tool_call {
+			has_tools = true
+			break
+		}
+	}
+	finish_reason := if has_tools {
+		'tool_calls'
+	} else if stop_hit {
+		'stop'
+	} else if comp_toks >= params.max_tokens && params.max_tokens > 0 {
+		'length'
+	} else {
+		res.finish_reason
+	}
+	return deltas, prompt_ids.len, comp_toks, res.accepted_draft, rejected, finish_reason
+}
+
+fn (mut h Handler) next_req_id(prefix string) string {
+	h.mu.@lock()
+	seq := h.req_seq
+	h.req_seq++
+	h.mu.unlock()
+	return '${prefix}-${seq}'
+}
+
+fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
+	if req.method != .post {
+		return err_resp(.method_not_allowed, 'Method not allowed', 'method_not_allowed')
+	}
+	cfg := h.cfg_store.snapshot()
+	req_map := (json2.decode[json2.Any](req.data) or {
+		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+	}).as_map()
+
+	stream := (req_map['stream'] or { json2.Any(false) }).bool()
+	enable_think := (req_map['enable_thinking'] or { json2.Any(true) }).bool()
+	preserve_think := (req_map['preserve_thinking'] or { json2.Any(false) }).bool()
+	custom_tpl := (req_map['chat_template'] or { json2.Any('') }).str()
+	req_loops := (req_map['loop_passes'] or { json2.Any(0) }).int()
+	mut req_cd := ?bool(none)
+	if v := req_map['use_loop_cd'] {
+		req_cd = v.bool()
+	}
+
+	msgs := parse_messages(req_map)
+	tools := parse_tools(req_map)
+	params := parse_sampler_params(req_map)
+	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, preserve_think, custom_tpl)
+
+	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
+	loop_dec := router.resolve(enable_think, req_loops, req_cd)
+
+	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason := h.run_scheduled_request(prompt,
+		params, loop_dec)
+
+	req_id := h.next_req_id('chatcmpl')
+	created := time.now().unix()
+	model_name := (req_map['model'] or { json2.Any(cfg.served_name) }).str()
+
+	if stream {
+		mut sb := strings.new_builder(512)
+		sb.write_string('data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n')
+		mut tool_idx := 0
+		for d in deltas {
+			if d.reasoning.len > 0 {
+				sb.write_string('data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"delta":{"reasoning_content":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n')
+			}
+			if d.content.len > 0 {
+				sb.write_string('data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"delta":{"content":${jstr(d.content)}},"finish_reason":null}]}\n\n')
+			}
+			if tc := d.tool_call {
+				call_id := 'call_${req_id}_${tool_idx}'
+				tc_json := encode_tool_call_json(tc, tool_idx, call_id)
+				sb.write_string('data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"delta":{"tool_calls":[${tc_json}]},"finish_reason":null}]}\n\n')
+				tool_idx++
+			}
+		}
+		sb.write_string('data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"delta":{},"finish_reason":${jstr(finish_reason)}}]}\n\n')
+		total_toks := prompt_toks + comp_toks
+		sb.write_string('data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":[],"usage":{"prompt_tokens":${prompt_toks},"completion_tokens":${comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${acc_pred},"rejected_prediction_tokens":${rej_pred},"loop_passes":${loop_dec.passes}}}\n\n')
+		sb.write_string('data: [DONE]\n\n')
+		return text_resp(.ok, 'text/event-stream', sb.str())
+	}
+
+	mut content_sb := strings.new_builder(256)
+	mut reason_sb := strings.new_builder(256)
+	mut tc_json_list := []string{}
+	for d in deltas {
+		if d.content.len > 0 {
+			content_sb.write_string(d.content)
+		}
+		if d.reasoning.len > 0 {
+			reason_sb.write_string(d.reasoning)
+		}
+		if tc := d.tool_call {
+			idx := tc_json_list.len
+			tc_json_list << encode_tool_call_json(tc, idx, 'call_${req_id}_${idx}')
+		}
+	}
+	mut msg_sb := strings.new_builder(256)
+	msg_sb.write_string('{"role":"assistant","content":${jstr(content_sb.str())}')
+	if reason_sb.len > 0 {
+		msg_sb.write_string(',"reasoning_content":${jstr(reason_sb.str())}')
+	}
+	if tc_json_list.len > 0 {
+		msg_sb.write_string(',"tool_calls":[${tc_json_list.join(',')}]')
+	}
+	msg_sb.write_string('}')
+	total_toks := prompt_toks + comp_toks
+	body := '{"id":${jstr(req_id)},"object":"chat.completion","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"message":${msg_sb.str()},"finish_reason":${jstr(finish_reason)}}],"usage":{"prompt_tokens":${prompt_toks},"completion_tokens":${comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${acc_pred},"rejected_prediction_tokens":${rej_pred},"loop_passes":${loop_dec.passes}}}'
+	return json_resp(.ok, body)
+}
+
+fn (mut h Handler) handle_completions(req http.Request) http.Response {
+	if req.method != .post {
+		return err_resp(.method_not_allowed, 'Method not allowed', 'method_not_allowed')
+	}
+	cfg := h.cfg_store.snapshot()
+	req_map := (json2.decode[json2.Any](req.data) or {
+		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+	}).as_map()
+
+	stream := (req_map['stream'] or { json2.Any(false) }).bool()
+	req_loops := (req_map['loop_passes'] or { json2.Any(0) }).int()
+	mut req_cd := ?bool(none)
+	if v := req_map['use_loop_cd'] {
+		req_cd = v.bool()
+	}
+	mut prompt := ''
+	if p_any := req_map['prompt'] {
+		match p_any {
+			string {
+				prompt = p_any
+			}
+			[]json2.Any {
+				if p_any.len > 0 {
+					prompt = p_any[0].str()
+				}
+			}
+			else {
+				prompt = p_any.str()
+			}
+		}
+	}
+	params := parse_sampler_params(req_map)
+	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
+	loop_dec := router.resolve(false, req_loops, req_cd)
+
+	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason := h.run_scheduled_request(prompt,
+		params, loop_dec)
+
+	req_id := h.next_req_id('cmpl')
+	created := time.now().unix()
+	model_name := (req_map['model'] or { json2.Any(cfg.served_name) }).str()
+	total_toks := prompt_toks + comp_toks
+
+	if stream {
+		mut sb := strings.new_builder(512)
+		for d in deltas {
+			chunk_txt := d.reasoning + d.content
+			if chunk_txt.len > 0 {
+				sb.write_string('data: {"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"text":${jstr(chunk_txt)},"finish_reason":null}]}\n\n')
+			}
+		}
+		sb.write_string('data: {"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"text":"","finish_reason":${jstr(finish_reason)}}],"usage":{"prompt_tokens":${prompt_toks},"completion_tokens":${comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${acc_pred},"rejected_prediction_tokens":${rej_pred}}}\n\n')
+		sb.write_string('data: [DONE]\n\n')
+		return text_resp(.ok, 'text/event-stream', sb.str())
+	}
+
+	mut txt_sb := strings.new_builder(256)
+	for d in deltas {
+		txt_sb.write_string(d.reasoning)
+		txt_sb.write_string(d.content)
+	}
+	body := '{"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"text":${jstr(txt_sb.str())},"finish_reason":${jstr(finish_reason)}}],"usage":{"prompt_tokens":${prompt_toks},"completion_tokens":${comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${acc_pred},"rejected_prediction_tokens":${rej_pred}}}'
+	return json_resp(.ok, body)
+}
+
+fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) http.Response {
+	h.mu.@lock()
+	defer {
+		h.mu.unlock()
+	}
+	if req.method == .post {
+		mut page_ids := []int{}
+		mut num_toks := 0
+		mut gdn_slot := -1
+		if req.data.trim_space().len > 0 {
+			m := (json2.decode[json2.Any](req.data) or {
+				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+			}).as_map()
+			if pids := m['page_ids'] {
+				for p in pids.as_array() {
+					pid := p.int()
+					if pid < 0 || pid >= h.pt.pages.len {
+						return err_resp(.bad_request, 'Invalid page_id ${pid}', 'invalid_page_id')
+					}
+					page_ids << pid
+				}
+			}
+			num_toks = (m['num_toks'] or { json2.Any(0) }).int()
+			gdn_slot = (m['gdn_slot'] or { json2.Any(-1) }).int()
+		}
+		snap_id := h.pt.create_snapshot(page_ids, num_toks, gdn_slot)
+		return json_resp(.ok, '{"snapshot_id":${snap_id},"num_toks":${num_toks},"page_count":${page_ids.len},"active_snapshots":${h.pt.snapshots.len}}')
+	}
+	if req.method == .delete {
+		mut sid := 0
+		if sid_q := query['snapshot_id'] {
+			sid = sid_q.int()
+		} else if req.data.trim_space().len > 0 {
+			m := (json2.decode[json2.Any](req.data) or {
+				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+			}).as_map()
+			sid = (m['snapshot_id'] or { json2.Any(0) }).int()
+		}
+		if sid !in h.pt.snapshots {
+			return err_resp(.not_found, 'Snapshot ${sid} not found', 'snapshot_not_found')
+		}
+		h.pt.release_snapshot(sid)
+		return json_resp(.ok, '{"released":${sid},"active_snapshots":${h.pt.snapshots.len}}')
+	}
+	if req.method != .get {
+		return err_resp(.method_not_allowed, 'Method not allowed', 'method_not_allowed')
+	}
+	mut items := []string{}
+	mut keys := h.pt.snapshots.keys()
+	keys.sort()
+	for sid in keys {
+		snap := h.pt.snapshots[sid] or { continue }
+		mut pids_s := []string{cap: snap.page_ids.len}
+		for pid in snap.page_ids {
+			pids_s << pid.str()
+		}
+		items << '{"id":${snap.id},"num_toks":${snap.num_toks},"gdn_slot":${snap.gdn_slot},"page_ids":[${pids_s.join(',')}]}'
+	}
+	return json_resp(.ok, '{"active_snapshots":${h.pt.snapshots.len},"snapshots":[${items.join(',')}]}')
+}
+
+fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) http.Response {
+	cfg := h.cfg_store.snapshot()
+	h.mu.@lock()
+	mut used_pages := 0
+	for p in h.pt.pages {
+		if p.state != .free_page {
+			used_pages++
+		}
+	}
+	mut disk_bytes := h.disk.used_bytes
+	if disk_bytes == 0 {
+		disk_bytes = h.disk.cur_seg_off
+	}
+	sched_m := h.sched.metrics()
+	h.mu.unlock()
+
+	h.metrics.mu.@lock()
+	req_tot := h.metrics.requests_total
+	active_j := if h.metrics.active_jobs > sched_m.active_jobs {
+		h.metrics.active_jobs
+	} else {
+		sched_m.active_jobs
+	}
+	comp_toks := h.metrics.completion_tokens_total
+	dec_ms := h.metrics.decode_ms_sum
+	ttft_ms := if h.metrics.ttft_samples > 0 {
+		h.metrics.ttft_ms_sum / f64(h.metrics.ttft_samples)
+	} else {
+		0.0
+	}
+	acc_tot := h.metrics.draft_accepted_total + sched_m.acc_a
+	prop_tot := h.metrics.draft_proposed_total + sched_m.acc_w
+	acc_rate := if prop_tot > 0 {
+		f64(acc_tot) / f64(prop_tot)
+	} else {
+		0.0
+	}
+	gs_h_tot := h.metrics.gs_hits + sched_m.gs_hits
+	gs_l_tot := h.metrics.gs_lookups + sched_m.gs_hits + sched_m.gs_misses
+	gs_rate := if gs_l_tot > 0 {
+		f64(gs_h_tot) / f64(gs_l_tot)
+	} else {
+		0.0
+	}
+	gdn_discards := h.metrics.gdn_staged_discards + sched_m.rewinds
+	h.metrics.mu.unlock()
+
+	tok_per_sec := if dec_ms > 0.0 { f64(comp_toks) / (dec_ms / 1000.0) } else { 0.0 }
+	accept_hdr := req.header.get(.accept) or { '' }
+	want_json := (query['format'] or { '' }) == 'json' || accept_hdr.contains('application/json')
+	if want_json {
+		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards}}')
+	}
+	mut sb := strings.new_builder(512)
+	sb.write_string('# HELP es_tok_per_sec Decode throughput in tokens per second\n')
+	sb.write_string('# TYPE es_tok_per_sec gauge\n')
+	sb.write_string('es_tok_per_sec ${tok_per_sec:.3f}\n')
+	sb.write_string('# HELP es_ttft_ms Mean time to first token in milliseconds\n')
+	sb.write_string('# TYPE es_ttft_ms gauge\n')
+	sb.write_string('es_ttft_ms ${ttft_ms:.3f}\n')
+	sb.write_string('# HELP es_draft_acc_rate Speculative draft acceptance rate\n')
+	sb.write_string('# TYPE es_draft_acc_rate gauge\n')
+	sb.write_string('es_draft_acc_rate ${acc_rate:.4f}\n')
+	sb.write_string('# HELP es_gs_hit_rate Global n-gram store hit rate\n')
+	sb.write_string('# TYPE es_gs_hit_rate gauge\n')
+	sb.write_string('es_gs_hit_rate ${gs_rate:.4f}\n')
+	sb.write_string('# HELP es_active_jobs Currently active scheduler jobs\n')
+	sb.write_string('# TYPE es_active_jobs gauge\n')
+	sb.write_string('es_active_jobs ${active_j}\n')
+	sb.write_string('# HELP es_xpool_pages Allocated XPool KV pages\n')
+	sb.write_string('# TYPE es_xpool_pages gauge\n')
+	sb.write_string('es_xpool_pages ${used_pages}\n')
+	sb.write_string('# HELP es_disk_tier_bytes Bytes written to NVMe DiskTier\n')
+	sb.write_string('# TYPE es_disk_tier_bytes counter\n')
+	sb.write_string('es_disk_tier_bytes ${disk_bytes}\n')
+	sb.write_string('# HELP es_gdn_staged_discards Speculative GDN stage discards\n')
+	sb.write_string('# TYPE es_gdn_staged_discards counter\n')
+	sb.write_string('es_gdn_staged_discards ${gdn_discards}\n')
+	sb.write_string('# HELP es_config_epoch Live RuntimeConfig epoch\n')
+	sb.write_string('# TYPE es_config_epoch counter\n')
+	sb.write_string('es_config_epoch ${cfg.epoch}\n')
+	return text_resp(.ok, 'text/plain; version=0.0.4; charset=utf-8', sb.str())
+}
+
+pub fn (mut h Handler) handle(req http.Request) http.Response {
 	path := req.url.all_before('?')
+	query := parse_query_params(req.url)
+	if !h.check_auth(req, path) {
+		return err_resp(.unauthorized, 'Unauthorized', 'unauthorized')
+	}
 	match path {
+		'/health' {
+			cfg := h.cfg_store.snapshot()
+			h.metrics.mu.@lock()
+			active := h.metrics.active_jobs
+			h.metrics.mu.unlock()
+			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active}}')
+		}
+		'/v1/model' {
+			cfg := h.cfg_store.snapshot()
+			return json_resp(.ok, '{"id":${jstr(cfg.served_name)},"object":"model","owned_by":"engine-synthesis","parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"cache_mode":${jstr(h.opts.cache_mode)},"page_size":${cfg.page_size},"chunk_size":${cfg.chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}}')
+		}
 		'/v1/models' {
 			cfg := h.cfg_store.snapshot()
-			return json_resp(.ok, '{"object":"list","data":[{"id":"${cfg.served_name}","object":"model"}]}')
+			created := time.now().unix()
+			return json_resp(.ok, '{"object":"list","data":[{"id":${jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len},"parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"cache_mode":${jstr(h.opts.cache_mode)},"loop_passes":${cfg.loop_passes},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens}}}]}')
+		}
+		'/v1/chat/completions' {
+			return h.handle_chat_completions(req)
+		}
+		'/v1/completions' {
+			return h.handle_completions(req)
+		}
+		'/v1/snapshots' {
+			return h.handle_snapshots(req, query)
 		}
 		'/admin/knobs' {
 			if req.method == .post {
 				m := (json2.decode[json2.Any](req.data) or {
-					return json_resp(.bad_request, '{"error":"invalid_json"}')
+					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 				}).as_map()
-				mut last_epoch := h.cfg_store.snapshot().epoch
+				mut updates := map[string]string{}
 				for k, v in m {
-					last_epoch = h.cfg_store.set_knob(k, v.str()) or {
-						return json_resp(.bad_request, '{"error":"${err}"}')
-					}
+					updates[k] = v.str()
 				}
-				return json_resp(.ok, '{"ok":true,"epoch":${last_epoch}}')
+				ep := h.cfg_store.update_knobs(updates) or {
+					return err_resp(.bad_request, '${err}', 'invalid_knob')
+				}
+				return json_resp(.ok, '{"ok":true,"epoch":${ep}}')
 			}
 			cfg := h.cfg_store.snapshot()
-			return json_resp(.ok, '{"epoch":${cfg.epoch},"replay_max_tokens":${cfg.replay_max_tokens},"replay_relax_veto":${cfg.replay_relax_veto},"replay_skip_mtp":${cfg.replay_skip_mtp},"replay_batch_cap":${cfg.replay_batch_cap},"replay_ramp_cap":${cfg.replay_ramp_cap},"loop_passes":${cfg.loop_passes}}')
+			return json_resp(.ok, '{"epoch":${cfg.epoch},"port":${cfg.port},"served_name":${jstr(cfg.served_name)},"max_batch_size":${cfg.max_batch_size},"contexts":${cfg.contexts},"max_seq_len":${cfg.max_seq_len},"chunk_size":${cfg.chunk_size},"shared_chunk_size":${cfg.shared_chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"gs_mmap_enabled":${cfg.gs_mmap_enabled},"gs_mtp_ride":${cfg.gs_mtp_ride},"gs_union":${cfg.gs_union},"replay_max_tokens":${cfg.replay_max_tokens},"replay_gate_rounds":${cfg.replay_gate_rounds},"replay_relax_veto":${cfg.replay_relax_veto},"replay_skip_mtp":${cfg.replay_skip_mtp},"replay_batch_cap":${cfg.replay_batch_cap},"replay_ramp_cap":${cfg.replay_ramp_cap},"moe_conf_topk":${cfg.moe_conf_topk},"moe_conf_thresh":${cfg.moe_conf_thresh:.3f},"nvfp4_online":${cfg.nvfp4_online},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"sealkv_tail_pages":${cfg.sealkv_tail_pages},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}')
 		}
 		'/admin/loop_count' {
 			if req.method == .post {
 				m := (json2.decode[json2.Any](req.data) or {
-					return json_resp(.bad_request, '{"error":"invalid_json"}')
+					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 				}).as_map()
 				n := (m['loop_count'] or { m['loop_passes'] or { json2.Any(1) } }).str()
 				ep := h.cfg_store.set_knob('loop_passes', n) or {
-					return json_resp(.bad_request, '{"error":"${err}"}')
+					return err_resp(.bad_request, '${err}', 'invalid_knob')
 				}
-				return json_resp(.ok, '{"ok":true,"loop_passes":${n},"epoch":${ep}}')
+				return json_resp(.ok, '{"ok":true,"loop_passes":${n.int()},"epoch":${ep}}')
 			}
 			return json_resp(.ok, '{"loop_passes":${h.cfg_store.snapshot().loop_passes}}')
 		}
-		'/v1/snapshots' {
-			if req.method == .post {
-				snap_id := h.pt.create_snapshot([]int{}, 0, -1)
-				return json_resp(.ok, '{"snapshot_id":${snap_id}}')
-			}
-			if req.method == .delete {
-				m := (json2.decode[json2.Any](req.data) or {
-					return json_resp(.bad_request, '{"error":"invalid_json"}')
-				}).as_map()
-				sid := (m['snapshot_id'] or { json2.Any(0) }).int()
-				h.pt.release_snapshot(sid)
-				return json_resp(.ok, '{"released":${sid}}')
-			}
-			return json_resp(.ok, '{"active_snapshots":${h.pt.snapshots.len}}')
-		}
-		'/v1/chat/completions' {
-			if req.method != .post {
-				return json_resp(.method_not_allowed, '{"error":"method_not_allowed"}')
-			}
-			cfg := h.cfg_store.snapshot()
-			req_map := (json2.decode[json2.Any](req.data) or {
-				return json_resp(.bad_request, '{"error":"invalid_json"}')
-			}).as_map()
-			stream := (req_map['stream'] or { json2.Any(false) }).bool()
-			enable_think := (req_map['enable_thinking'] or { json2.Any(true) }).bool()
-			msgs_any := (req_map['messages'] or { json2.Any([]json2.Any{}) }).as_array()
-			mut msgs := []tokenizer.ChatMessage{cap: msgs_any.len}
-			for item in msgs_any {
-				mm := item.as_map()
-				msgs << tokenizer.ChatMessage{
-					role: (mm['role'] or { json2.Any('user') }).str()
-					content: (mm['content'] or { json2.Any('') }).str()
-				}
-			}
-			_ = tokenizer.render_chat_prompt(msgs, enable_think, '')
-			_ = cognition.route_loop_passes(enable_think, cfg.loop_passes)
-			if stream {
-				sse := 'data: {"id":"es-1","object":"chat.completion.chunk","model":"${cfg.served_name}","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\ndata: [DONE]\n\n'
-				return http.new_response(
-					status: .ok
-					header: http.new_header(key: .content_type, value: 'text/event-stream')
-					body: sse
-				)
-			}
-			return json_resp(.ok, '{"id":"es-1","object":"chat.completion","model":"${cfg.served_name}","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}')
-		}
-		'/health' {
-			return json_resp(.ok, '{"status":"ok"}')
+		'/metrics' {
+			return h.handle_metrics(req, query)
 		}
 		else {
-			return json_resp(.not_found, '{"error":"not_found"}')
+			return err_resp(.not_found, 'Unknown endpoint ${path}', 'not_found')
 		}
 	}
 }
 
-pub fn start_server(mut cfg_store config.ConfigStore, mut pt kv.PageTable) ! {
+pub fn start_server_with_opts(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts ServerOptions) ! {
 	cfg := cfg_store.snapshot()
+	mut handler := new_handler(mut cfg_store, mut pt, opts)
+	bind_addr := '${opts.host}:${cfg.port}'
 	mut srv := http.Server{
-		addr: '0.0.0.0:${cfg.port}'
-		handler: &Handler{
-			cfg_store: cfg_store
-			pt: pt
-		}
+		addr:    bind_addr
+		handler: &handler
 	}
-	println('[engine-synthesis] HTTP server listening on 0.0.0.0:${cfg.port} (served=${cfg.served_name})')
+	println('[engine-synthesis] HTTP server listening on ${bind_addr} (served=${cfg.served_name}, cache_mode=${opts.cache_mode}, auth=${opts.api_key.len > 0})')
 	srv.listen_and_serve()
+}
+
+pub fn start_server(mut cfg_store config.ConfigStore, mut pt kv.PageTable) ! {
+	start_server_with_opts(mut cfg_store, mut pt, ServerOptions{})!
 }

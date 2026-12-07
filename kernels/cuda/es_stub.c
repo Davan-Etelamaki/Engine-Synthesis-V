@@ -103,3 +103,100 @@ es_status_t es_gr_mix(
     (void)rows; (void)hidden_dim; (void)proj_m; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_rmsnorm_f16(
+    const void* x, const void* weight, void* residual, void* out,
+    int32_t rows, int32_t hidden_dim, float eps,
+    int32_t add_residual, int32_t unit_offset, es_stream_t stream) {
+    (void)x; (void)weight; (void)residual; (void)out;
+    (void)rows; (void)hidden_dim; (void)eps;
+    (void)add_residual; (void)unit_offset; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_rope_yarn_f16(
+    void* q, void* k, const int32_t* d_positions,
+    int32_t rows, int32_t num_q_heads, int32_t num_kv_heads,
+    int32_t head_dim, int32_t rotary_dim, float base_theta,
+    float yarn_scale, float yarn_attn_factor, float beta_fast,
+    float beta_slow, int32_t orig_max_pos, es_stream_t stream) {
+    (void)q; (void)k; (void)d_positions;
+    (void)rows; (void)num_q_heads; (void)num_kv_heads;
+    (void)head_dim; (void)rotary_dim; (void)base_theta;
+    (void)yarn_scale; (void)yarn_attn_factor; (void)beta_fast;
+    (void)beta_slow; (void)orig_max_pos; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_swiglu_f16(
+    const void* gate, const void* up, void* out,
+    int32_t rows, int32_t inter_dim, es_stream_t stream) {
+    (void)gate; (void)up; (void)out;
+    (void)rows; (void)inter_dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_append_fp16(
+    const void* k_new, const void* v_new, void* sealkv_fp16,
+    const int32_t* page_fp16_slot, const EsGraphDesc* desc,
+    int32_t num_kv_heads, int32_t head_dim, int32_t page_size,
+    es_stream_t stream) {
+    (void)k_new; (void)v_new; (void)sealkv_fp16;
+    (void)page_fp16_slot; (void)desc;
+    (void)num_kv_heads; (void)head_dim; (void)page_size; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_append_nvfp4(
+    const void* k_new, const void* v_new, void* k_nvfp4,
+    void* k_scales_e4m3, const void* k_mean_fp16, void* v_nvfp4,
+    void* v_scales_e4m3, const EsGraphDesc* desc,
+    int32_t num_kv_heads, int32_t head_dim, int32_t page_size,
+    es_stream_t stream) {
+    (void)k_new; (void)v_new; (void)k_nvfp4;
+    (void)k_scales_e4m3; (void)k_mean_fp16; (void)v_nvfp4;
+    (void)v_scales_e4m3; (void)desc;
+    (void)num_kv_heads; (void)head_dim; (void)page_size; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_qsa_stage_and_pool(
+    const void* k_new, void* k_nvfp4, void* k_scales_e4m3,
+    void* k_pooled_e4m3, const int32_t* d_seqlens, const int32_t* d_block_table,
+    int32_t bsz, int32_t new_tokens, int32_t max_seq_pages,
+    int32_t max_blocks, int32_t num_kv_heads, int32_t head_dim,
+    int32_t page_size, int32_t cr, es_stream_t stream) {
+    (void)k_new; (void)k_nvfp4; (void)k_scales_e4m3;
+    (void)k_pooled_e4m3; (void)d_seqlens; (void)d_block_table;
+    (void)bsz; (void)new_tokens; (void)max_seq_pages;
+    (void)max_blocks; (void)num_kv_heads; (void)head_dim;
+    (void)page_size; (void)cr; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_sample_top_k_p(
+    float* logits, const int32_t* d_history, const int32_t* d_hist_lens,
+    int32_t* d_out_tokens, float* d_out_logprobs, int32_t bsz,
+    int32_t vocab_size, int32_t history_stride, float temperature,
+    int32_t top_k, float top_p, float rep_penalty, float freq_penalty,
+    float pres_penalty, uint64_t rng_seed, es_stream_t stream) {
+    (void)logits; (void)d_history; (void)d_hist_lens;
+    (void)d_out_tokens; (void)d_out_logprobs; (void)bsz;
+    (void)vocab_size; (void)history_stride; (void)temperature;
+    (void)top_k; (void)top_p; (void)rep_penalty; (void)freq_penalty;
+    (void)pres_penalty; (void)rng_seed; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_mtp_draft_step(
+    const void* hidden, const void* tok_emb, const void* proj_w,
+    const void* norm_w, const void* lm_head_w, void* next_hidden_out,
+    float* logits_out, int32_t* draft_tok_out, int32_t bsz,
+    int32_t hidden_dim, int32_t vocab_size, float rms_eps,
+    es_stream_t stream) {
+    (void)hidden; (void)tok_emb; (void)proj_w;
+    (void)norm_w; (void)lm_head_w; (void)next_hidden_out;
+    (void)logits_out; (void)draft_tok_out; (void)bsz;
+    (void)hidden_dim; (void)vocab_size; (void)rms_eps; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}

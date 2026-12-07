@@ -11,6 +11,7 @@ pub const gs_mmap_magic = 'GSMMAP01'
 pub const gs_mmap_header_bytes = 64
 pub const gs_mmap_slot_bytes = 16
 pub const gs_mmap_max_probe = 32
+pub const gs_ladder = [1, 2, 3, 4, 6, 8, 12, 16]
 
 const prot_read = 1
 const prot_write = 2
@@ -35,15 +36,18 @@ pub mut:
 @[heap]
 pub struct MmapStore {
 pub:
-	path       string
-	cap        int
-	is_file    bool
+	path    string
+	cap     int
+	is_file bool
 pub mut:
-	slots      []StoreSlot
-	epoch      u16 = 1
-	map_ptr    &u8 = unsafe { nil }
-	map_len    u64
-	fd         int = -1
+	slots     []StoreSlot
+	epoch     u16 = 1
+	map_ptr   &u8 = unsafe { nil }
+	map_len   u64
+	fd        int = -1
+	inserts   u64
+	gs_hits   u64
+	gs_misses u64
 }
 
 pub fn new_mmap_store(path string, cap int) MmapStore {
@@ -55,16 +59,63 @@ pub fn new_mmap_store(path string, cap int) MmapStore {
 	}
 }
 
+fn header_checksum(cap u64, epoch u64) u64 {
+	return hash_ngram(cap ^ (epoch << 32) ^ 0x47534d4d41503031)
+}
+
+fn write_header(buf &u8, cap int, epoch u16, inserts u64) {
+	unsafe {
+		for i := 0; i < gs_mmap_header_bytes; i++ {
+			buf[i] = 0
+		}
+		for i := 0; i < 8; i++ {
+			buf[i] = gs_mmap_magic[i]
+		}
+	}
+	mut tmp := []u8{len: 8}
+	binary.little_endian_put_u64(mut tmp, u64(cap))
+	unsafe {
+		for i := 0; i < 8; i++ {
+			buf[8 + i] = tmp[i]
+		}
+	}
+	binary.little_endian_put_u64(mut tmp, u64(epoch))
+	unsafe {
+		for i := 0; i < 8; i++ {
+			buf[16 + i] = tmp[i]
+		}
+	}
+	binary.little_endian_put_u64(mut tmp, inserts)
+	unsafe {
+		for i := 0; i < 8; i++ {
+			buf[24 + i] = tmp[i]
+		}
+	}
+	crc := header_checksum(u64(cap), u64(epoch))
+	binary.little_endian_put_u64(mut tmp, crc)
+	unsafe {
+		for i := 0; i < 8; i++ {
+			buf[32 + i] = tmp[i]
+		}
+	}
+}
+
 pub fn open_mmap_file(path string, cap int) !MmapStore {
 	if cap <= 0 || (cap & (cap - 1)) != 0 {
 		return error('mmap store capacity must be power-of-2, got ${cap}')
 	}
 	total_bytes := u64(gs_mmap_header_bytes + cap * gs_mmap_slot_bytes)
+	existing_size := if os.is_file(path) { os.file_size(path) } else { u64(0) }
 	mut f := os.open_file(path, 'r+') or { os.open_file(path, 'w+')! }
 	fd := f.fd
-	if C.ftruncate(fd, total_bytes) != 0 {
+	if existing_size == 0 {
+		if C.ftruncate(fd, total_bytes) != 0 {
+			f.close()
+			return error('ftruncate failed on ${path}')
+		}
+	} else if existing_size < total_bytes {
 		f.close()
-		return error('ftruncate failed on ${path}')
+		return error('corrupt GSMMAP01 mmap file ${path}: size ${existing_size} < expected ${total_bytes}')
 	}
 	ptr := unsafe { C.mmap(unsafe { nil }, uint(total_bytes), prot_read | prot_write, map_shared, fd, 0) }
 	if ptr == voidptr(-1) || ptr == unsafe { nil } {
@@ -72,29 +123,64 @@ pub fn open_mmap_file(path string, cap int) !MmapStore {
 		return error('mmap failed on ${path}')
 	}
 	mut buf := unsafe { &u8(ptr) }
-	// Stamp magic + capacity if fresh/blank header
 	mut magic_ok := true
+	mut all_zero := true
 	for i := 0; i < 8; i++ {
-		if unsafe { buf[i] } != gs_mmap_magic[i] {
+		b := unsafe { buf[i] }
+		if b != 0 {
+			all_zero = false
+		}
+		if b != gs_mmap_magic[i] {
 			magic_ok = false
-			break
 		}
 	}
-	if !magic_ok {
+	mut epoch := u16(1)
+	mut inserts := u64(0)
+	if existing_size == 0 || all_zero {
+		write_header(buf, cap, epoch, inserts)
+		C.msync(buf, uint(gs_mmap_header_bytes), ms_async)
+	} else if !magic_ok {
+		unsafe { C.munmap(buf, uint(total_bytes)) }
+		f.close()
+		return error('corrupt GSMMAP01 magic in ${path}')
+	} else {
+		mut tmp := []u8{len: 8}
 		unsafe {
-			for i := 0; i < gs_mmap_header_bytes; i++ {
-				buf[i] = 0
-			}
 			for i := 0; i < 8; i++ {
-				buf[i] = gs_mmap_magic[i]
+				tmp[i] = buf[8 + i]
 			}
 		}
-		mut tmp := []u8{len: 8}
-		binary.little_endian_put_u64(mut tmp, u64(cap))
+		stored_cap := binary.little_endian_u64(tmp)
+		if stored_cap != u64(cap) {
+			unsafe { C.munmap(buf, uint(total_bytes)) }
+			f.close()
+			return error('corrupt GSMMAP01 capacity in ${path}: got ${stored_cap}, want ${cap}')
+		}
 		unsafe {
 			for i := 0; i < 8; i++ {
-				buf[8 + i] = tmp[i]
+				tmp[i] = buf[16 + i]
 			}
+		}
+		stored_ep := binary.little_endian_u64(tmp)
+		unsafe {
+			for i := 0; i < 8; i++ {
+				tmp[i] = buf[24 + i]
+			}
+		}
+		inserts = binary.little_endian_u64(tmp)
+		unsafe {
+			for i := 0; i < 8; i++ {
+				tmp[i] = buf[32 + i]
+			}
+		}
+		stored_crc := binary.little_endian_u64(tmp)
+		if stored_crc != 0 && stored_crc != header_checksum(stored_cap, stored_ep) {
+			unsafe { C.munmap(buf, uint(total_bytes)) }
+			f.close()
+			return error('corrupt GSMMAP01 header checksum in ${path}')
+		}
+		if stored_ep > 0 {
+			epoch = u16(stored_ep)
 		}
 	}
 	return MmapStore{
@@ -102,15 +188,24 @@ pub fn open_mmap_file(path string, cap int) !MmapStore {
 		cap: cap
 		is_file: true
 		slots: []StoreSlot{}
+		epoch: epoch
 		map_ptr: buf
 		map_len: total_bytes
 		fd: fd
+		inserts: inserts
+	}
+}
+
+pub fn (mut s MmapStore) sync() {
+	if s.is_file && s.map_ptr != unsafe { nil } {
+		write_header(s.map_ptr, s.cap, s.epoch, s.inserts)
+		C.msync(s.map_ptr, uint(s.map_len), ms_async)
 	}
 }
 
 pub fn (mut s MmapStore) close() {
 	if s.is_file && s.map_ptr != unsafe { nil } {
-		C.msync(s.map_ptr, uint(s.map_len), ms_async)
+		s.sync()
 		unsafe { C.munmap(s.map_ptr, uint(s.map_len)) }
 		s.map_ptr = unsafe { nil }
 	}
@@ -164,6 +259,22 @@ fn hash_ngram(key u64) u64 {
 	return z ^ (z >> 31)
 }
 
+pub fn ngram_key(tokens []u32, k int) u64 {
+	if k <= 0 || tokens.len < k {
+		return 0
+	}
+	mut h := u64(0xcbf29ce484222325) ^ (u64(k) * 0x9e3779b97f4a7c15)
+	start := tokens.len - k
+	for i := start; i < tokens.len; i++ {
+		h ^= u64(tokens[i]) + 0x517cc1b727220a95
+		h = hash_ngram(h)
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
 pub fn (mut s MmapStore) insert(key u64, next_tok u32) {
 	if s.cap <= 0 || key == 0 {
 		return
@@ -189,6 +300,7 @@ pub fn (mut s MmapStore) insert(key u64, next_tok u32) {
 				count: cnt
 				age: s.epoch
 			})
+			s.inserts++
 			return
 		}
 		score := u32(cur.count) + u32(cur.age)
@@ -203,6 +315,7 @@ pub fn (mut s MmapStore) insert(key u64, next_tok u32) {
 		count: 1
 		age: s.epoch
 	})
+	s.inserts++
 }
 
 pub fn (s &MmapStore) lookup(key u64) ?u32 {
@@ -222,6 +335,96 @@ pub fn (s &MmapStore) lookup(key u64) ?u32 {
 		}
 	}
 	return none
+}
+
+pub fn (mut s MmapStore) ingest_ladder(tokens []u32) {
+	if tokens.len < 2 {
+		return
+	}
+	prefix := tokens[..tokens.len - 1]
+	target := tokens[tokens.len - 1]
+	for k in gs_ladder {
+		if prefix.len >= k {
+			key := ngram_key(prefix, k)
+			s.insert(key, target)
+		}
+	}
+}
+
+pub fn (mut s MmapStore) ingest_sequence(tokens []u32) {
+	if tokens.len < 2 {
+		return
+	}
+	for end := 2; end <= tokens.len; end++ {
+		s.ingest_ladder(tokens[..end])
+	}
+}
+
+pub fn (s &MmapStore) predict_chain_readonly(prefix []u32, max_len int) []u32 {
+	if prefix.len == 0 || max_len <= 0 || s.cap <= 0 {
+		return []u32{}
+	}
+	mut work := prefix.clone()
+	mut out := []u32{cap: max_len}
+	for _ in 0 .. max_len {
+		mut found := false
+		mut next_tok := u32(0)
+		// Probe longest n-gram down to 1-gram
+		for i := gs_ladder.len - 1; i >= 0; i-- {
+			k := gs_ladder[i]
+			if work.len < k {
+				continue
+			}
+			key := ngram_key(work, k)
+			if tok := s.lookup(key) {
+				next_tok = tok
+				found = true
+				break
+			}
+		}
+		if !found {
+			break
+		}
+		out << next_tok
+		work << next_tok
+	}
+	return out
+}
+
+pub fn (mut s MmapStore) predict_chain(prefix []u32, max_len int) []u32 {
+	chain := s.predict_chain_readonly(prefix, max_len)
+	if chain.len > 0 {
+		s.gs_hits += u64(chain.len)
+	} else if max_len > 0 {
+		s.gs_misses++
+	}
+	return chain
+}
+
+pub fn (mut s MmapStore) record_attribution(hits u64, misses u64) {
+	s.gs_hits += hits
+	s.gs_misses += misses
+}
+
+pub fn (s &MmapStore) gs_hit_rate() f64 {
+	total := s.gs_hits + s.gs_misses
+	if total == 0 {
+		return 0.0
+	}
+	return f64(s.gs_hits) / f64(total)
+}
+
+pub fn (s &MmapStore) gs_stats() (u64, u64) {
+	return s.gs_hits, s.gs_misses
+}
+
+pub fn (mut s MmapStore) bump_epoch() u16 {
+	if s.epoch == 65535 {
+		s.epoch = 1
+	} else {
+		s.epoch++
+	}
+	return s.epoch
 }
 
 pub fn effective_replay_cap(base_r int, hybrid_h int, n_replay_rows int, total_rows int, batch_cap_on bool) int {

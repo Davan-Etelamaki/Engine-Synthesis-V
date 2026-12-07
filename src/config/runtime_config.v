@@ -1,6 +1,11 @@
 module config
 
+import strconv
 import sync
+
+pub const default_contexts = 6
+pub const default_max_seq_len = 393216
+pub const default_page_size = 256
 
 pub struct RuntimeConfig {
 pub mut:
@@ -8,14 +13,21 @@ pub mut:
 	port               int    = 8888
 	model_dir          string
 	served_name        string = 'engine-synthesis'
+	api_key            string
 	max_batch_size     int    = 6
-	max_seq_len        int    = 393216
-	page_size          int    = 256
+	max_seq_len        int    = default_max_seq_len
+	contexts           int    = default_contexts
+	page_size          int    = default_page_size
 	chunk_size         int    = 8192
 	shared_chunk_size  int    = 4096
 	draft_tokens       int    = 4
+	mtp_draft_tokens   int    = 4
 	hybrid_tokens      int    = 8
+	gs_mmap_enabled    bool   = true
+	gs_mtp_ride        bool   = true
+	gs_union           bool   = true
 	replay_max_tokens  int    = 256
+	replay_gate_rounds int    = 1
 	replay_relax_veto  bool   = true
 	replay_skip_mtp    bool   = true
 	replay_batch_cap   bool   = true
@@ -30,10 +42,15 @@ pub mut:
 	ple_markov_pref    bool   = true
 	moe_conf_topk      bool
 	moe_conf_thresh    f32    = 0.92
+	nvfp4_online       bool   = true
+	nvfp4_fast_q       bool   = true
+	nvfp4_fast_dq      bool   = true
 	loop_passes        int    = 1
 	graph_buckets      []int  = [8, 32, 64]
 	sysmem_kv_mb       int    = 32768
 	disk_cache_mb      int    = 51200
+	disk_tier_path     string = '/tmp/es_disk_tier'
+	disk_tier_limit_gb int    = 50
 	gs_mmap_path       string
 }
 
@@ -45,8 +62,80 @@ mut:
 }
 
 pub fn new_config_store(initial RuntimeConfig) &ConfigStore {
+	mut cfg := initial
+	if cfg.contexts <= 0 {
+		cfg.contexts = if cfg.max_batch_size > 0 { cfg.max_batch_size } else { default_contexts }
+	}
+	if cfg.max_batch_size <= 0 {
+		cfg.max_batch_size = cfg.contexts
+	}
+	if cfg.mtp_draft_tokens <= 0 && cfg.draft_tokens > 0 {
+		cfg.mtp_draft_tokens = cfg.draft_tokens
+	} else if cfg.draft_tokens <= 0 && cfg.mtp_draft_tokens > 0 {
+		cfg.draft_tokens = cfg.mtp_draft_tokens
+	}
+	if cfg.disk_tier_limit_gb <= 0 && cfg.disk_cache_mb > 0 {
+		cfg.disk_tier_limit_gb = (cfg.disk_cache_mb + 1023) / 1024
+	} else if cfg.disk_cache_mb <= 0 && cfg.disk_tier_limit_gb > 0 {
+		cfg.disk_cache_mb = cfg.disk_tier_limit_gb * 1024
+	}
 	return &ConfigStore{
-		cfg: initial
+		cfg: cfg
+	}
+}
+
+pub fn total_context_tokens(cfg RuntimeConfig) i64 {
+	ctx := if cfg.contexts > 0 { cfg.contexts } else { cfg.max_batch_size }
+	return i64(ctx) * i64(cfg.max_seq_len)
+}
+
+pub fn validate_config(cfg RuntimeConfig) ! {
+	if cfg.port <= 0 || cfg.port > 65535 {
+		return error('invalid port: ${cfg.port}')
+	}
+	if cfg.served_name.trim_space().len == 0 {
+		return error('served_name must not be empty')
+	}
+	if cfg.max_batch_size <= 0 || cfg.contexts <= 0 {
+		return error('max_batch_size and contexts must be > 0')
+	}
+	if cfg.max_seq_len <= 0 {
+		return error('max_seq_len must be > 0')
+	}
+	if cfg.page_size <= 0 || (cfg.page_size & (cfg.page_size - 1)) != 0 {
+		return error('page_size must be a positive power of 2, got ${cfg.page_size}')
+	}
+	if cfg.sealkv_tail_pages < 1 || cfg.sealkv_tail_pages > 16 {
+		return error('sealkv_tail_pages must be in 1..16, got ${cfg.sealkv_tail_pages}')
+	}
+	if cfg.loop_passes !in [1, 2] {
+		return error('loop_passes must be 1 or 2, got ${cfg.loop_passes}')
+	}
+	if cfg.mtp_draft_tokens < 0 || cfg.mtp_draft_tokens > 32 {
+		return error('mtp_draft_tokens must be in 0..32, got ${cfg.mtp_draft_tokens}')
+	}
+	if cfg.replay_max_tokens < 1 || cfg.replay_max_tokens > 4096 {
+		return error('replay_max_tokens must be in 1..4096, got ${cfg.replay_max_tokens}')
+	}
+	if cfg.replay_gate_rounds < 0 || cfg.replay_gate_rounds > 16 {
+		return error('replay_gate_rounds must be in 0..16, got ${cfg.replay_gate_rounds}')
+	}
+	if cfg.moe_conf_thresh < 0.0 || cfg.moe_conf_thresh > 1.0 {
+		return error('moe_conf_thresh must be in 0.0..1.0, got ${cfg.moe_conf_thresh}')
+	}
+	if cfg.chunk_size <= 0 || cfg.shared_chunk_size <= 0 || cfg.shared_chunk_size > cfg.chunk_size {
+		return error('invalid chunk sizes: chunk=${cfg.chunk_size} shared=${cfg.shared_chunk_size}')
+	}
+	if cfg.graph_buckets.len == 0 {
+		return error('graph_buckets must not be empty')
+	}
+	for b in cfg.graph_buckets {
+		if b <= 0 {
+			return error('graph_buckets values must be > 0, got ${b}')
+		}
+	}
+	if cfg.disk_tier_limit_gb < 0 {
+		return error('disk_tier_limit_gb must be >= 0')
 	}
 }
 
@@ -55,7 +144,46 @@ pub fn (mut s ConfigStore) snapshot() RuntimeConfig {
 	defer {
 		s.mu.runlock()
 	}
-	return s.cfg
+	mut snap := s.cfg
+	snap.graph_buckets = s.cfg.graph_buckets.clone()
+	return snap
+}
+
+fn parse_bool(val string) !bool {
+	v := val.trim_space().to_lower()
+	return match v {
+		'1', 'true', 'yes', 'on' { true }
+		'0', 'false', 'no', 'off' { false }
+		else { error('invalid boolean value: ${val}') }
+	}
+}
+
+fn parse_int_range(val string, min_v int, max_v int, name string) !int {
+	parsed := strconv.atoi(val.trim_space()) or {
+		return error('invalid integer for ${name}: ${val}')
+	}
+	if parsed < min_v || parsed > max_v {
+		return error('${name} out of range [${min_v}..${max_v}]: ${parsed}')
+	}
+	return parsed
+}
+
+fn parse_buckets(val string) ![]int {
+	parts := val.split(',')
+	mut out := []int{cap: parts.len}
+	for p in parts {
+		t := p.trim_space()
+		if t.len == 0 {
+			continue
+		}
+		v := parse_int_range(t, 1, 8192, 'graph_buckets')!
+		out << v
+	}
+	if out.len == 0 {
+		return error('graph_buckets must contain at least one positive integer')
+	}
+	out.sort()
+	return out
 }
 
 pub fn (mut s ConfigStore) set_knob(key string, val string) !u64 {
@@ -63,18 +191,148 @@ pub fn (mut s ConfigStore) set_knob(key string, val string) !u64 {
 	defer {
 		s.mu.unlock()
 	}
-	match key {
-		'replay_max_tokens' { s.cfg.replay_max_tokens = val.int() }
-		'replay_relax_veto' { s.cfg.replay_relax_veto = val == '1' || val == 'true' }
-		'replay_skip_mtp' { s.cfg.replay_skip_mtp = val == '1' || val == 'true' }
-		'replay_batch_cap' { s.cfg.replay_batch_cap = val == '1' || val == 'true' }
-		'replay_ramp_cap' { s.cfg.replay_ramp_cap = val == '1' || val == 'true' }
-		'moe_conf_topk' { s.cfg.moe_conf_topk = val == '1' || val == 'true' }
-		'moe_conf_thresh' { s.cfg.moe_conf_thresh = val.f32() }
-		'loop_passes' { s.cfg.loop_passes = val.int() }
-		'chunk_size' { s.cfg.chunk_size = val.int() }
-		else { return error('unknown or boot-hard knob: ${key}') }
-	}
+	apply_knob_locked(mut s.cfg, key, val)!
 	s.cfg.epoch++
 	return s.cfg.epoch
+}
+
+pub fn (mut s ConfigStore) update_knobs(updates map[string]string) !u64 {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
+	mut next := s.cfg
+	next.graph_buckets = s.cfg.graph_buckets.clone()
+	for k, v in updates {
+		apply_knob_locked(mut next, k, v)!
+	}
+	validate_config(next)!
+	next.epoch = s.cfg.epoch + 1
+	s.cfg = next
+	return s.cfg.epoch
+}
+
+fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
+	match key {
+		'served_name' {
+			clean := val.trim_space()
+			if clean.len == 0 {
+				return error('served_name must not be empty')
+			}
+			cfg.served_name = clean
+		}
+		'api_key' {
+			cfg.api_key = val
+		}
+		'chunk_size' {
+			v := parse_int_range(val, 64, cfg.max_seq_len, key)!
+			cfg.chunk_size = v
+			if cfg.shared_chunk_size > v {
+				cfg.shared_chunk_size = v
+			}
+		}
+		'shared_chunk_size' {
+			cfg.shared_chunk_size = parse_int_range(val, 64, cfg.chunk_size, key)!
+		}
+		'draft_tokens', 'mtp_draft_tokens' {
+			v := parse_int_range(val, 0, 32, key)!
+			cfg.draft_tokens = v
+			cfg.mtp_draft_tokens = v
+		}
+		'hybrid_tokens' {
+			cfg.hybrid_tokens = parse_int_range(val, 1, 64, key)!
+		}
+		'gs_mmap_enabled' {
+			cfg.gs_mmap_enabled = parse_bool(val)!
+		}
+		'gs_mtp_ride' {
+			cfg.gs_mtp_ride = parse_bool(val)!
+		}
+		'gs_union' {
+			cfg.gs_union = parse_bool(val)!
+		}
+		'replay_max_tokens' {
+			cfg.replay_max_tokens = parse_int_range(val, 1, 4096, key)!
+		}
+		'replay_gate_rounds' {
+			cfg.replay_gate_rounds = parse_int_range(val, 0, 16, key)!
+		}
+		'replay_relax_veto' {
+			cfg.replay_relax_veto = parse_bool(val)!
+		}
+		'replay_skip_mtp' {
+			cfg.replay_skip_mtp = parse_bool(val)!
+		}
+		'replay_batch_cap' {
+			cfg.replay_batch_cap = parse_bool(val)!
+		}
+		'replay_ramp_cap' {
+			cfg.replay_ramp_cap = parse_bool(val)!
+		}
+		'sealkv_enabled' {
+			cfg.sealkv_enabled = parse_bool(val)!
+		}
+		'sealkv_tail_pages' {
+			cfg.sealkv_tail_pages = parse_int_range(val, 1, 16, key)!
+		}
+		'xpool_reclaim' {
+			cfg.xpool_reclaim = parse_bool(val)!
+		}
+		'cow_snapshots' {
+			cfg.cow_snapshots = parse_bool(val)!
+		}
+		'gdn_staged' {
+			cfg.gdn_staged = parse_bool(val)!
+		}
+		'dual_stream_dma' {
+			cfg.dual_stream_dma = parse_bool(val)!
+		}
+		'ple_markov_pref' {
+			cfg.ple_markov_pref = parse_bool(val)!
+		}
+		'moe_conf_topk' {
+			cfg.moe_conf_topk = parse_bool(val)!
+		}
+		'moe_conf_thresh' {
+			f := strconv.atof64(val.trim_space()) or {
+				return error('invalid float for moe_conf_thresh: ${val}')
+			}
+			if f < 0.0 || f > 1.0 {
+				return error('moe_conf_thresh out of range [0.0..1.0]: ${f}')
+			}
+			cfg.moe_conf_thresh = f32(f)
+		}
+		'nvfp4_online' {
+			cfg.nvfp4_online = parse_bool(val)!
+		}
+		'nvfp4_fast_q' {
+			cfg.nvfp4_fast_q = parse_bool(val)!
+		}
+		'nvfp4_fast_dq' {
+			cfg.nvfp4_fast_dq = parse_bool(val)!
+		}
+		'loop_passes' {
+			cfg.loop_passes = parse_int_range(val, 1, 2, key)!
+		}
+		'graph_buckets' {
+			cfg.graph_buckets = parse_buckets(val)!
+		}
+		'disk_tier_limit_gb' {
+			gb := parse_int_range(val, 0, 16384, key)!
+			cfg.disk_tier_limit_gb = gb
+			cfg.disk_cache_mb = gb * 1024
+		}
+		'disk_cache_mb' {
+			mb := parse_int_range(val, 0, 16384 * 1024, key)!
+			cfg.disk_cache_mb = mb
+			cfg.disk_tier_limit_gb = (mb + 1023) / 1024
+		}
+		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'contexts', 'page_size',
+		'ple_hot_rows', 'sysmem_kv_mb', 'gs_mmap_path', 'disk_tier_path' {
+			return error('boot-hard knob requires restart: ${key}')
+		}
+		else {
+			return error('unknown knob: ${key}')
+		}
+	}
 }

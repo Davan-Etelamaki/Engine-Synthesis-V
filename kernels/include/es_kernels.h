@@ -71,7 +71,8 @@ es_status_t es_sealkv_seal_page(
     const int32_t* d_page_ids,
     es_stream_t stream);
 
-/* Online-dequant NVFP4 paged attention decode (reads SealKV sink/tail FP16 + sealed NVFP4). */
+/* Online-dequant NVFP4 paged attention decode (reads SealKV sink/tail FP16 + sealed NVFP4).
+ * sealkv_fp16 layout: [num_slots, 2, page_size, num_kv_heads, head_dim] (plane 0 = K, plane 1 = V). */
 es_status_t es_nvfp4_paged_attn_decode(
     const void* q,
     const void* k_nvfp4,
@@ -90,7 +91,7 @@ es_status_t es_nvfp4_paged_attn_decode(
     float sm_scale,
     es_stream_t stream);
 
-/* NVFP4 paged attention prefill. */
+/* NVFP4 paged attention prefill (causal flash-style over paged NVFP4 KV cache). */
 es_status_t es_nvfp4_paged_attn_prefill(
     const void* q,
     const void* k_nvfp4,
@@ -108,7 +109,12 @@ es_status_t es_nvfp4_paged_attn_prefill(
     float sm_scale,
     es_stream_t stream);
 
-/* TALA Base+Stage Gated Delta Net step (writes to stage buffers when staged_mode != 0). */
+/* TALA Base+Stage Gated Delta Net step.
+ * qkvz: [bsz, seqlen, 4, num_heads, head_dim] (Q, K, V, Z)
+ * conv_w: [3 * num_heads * head_dim, 4], conv_b: [3 * num_heads * head_dim] (optional)
+ * base/stage_conv_state: [slots, 3 * num_heads * head_dim, 4] fp16
+ * base/stage_ssm_state:  [slots, num_heads, head_dim, head_dim] fp32
+ * staged_mode: 0 = commit on base; 1 = init stage from base + run; 2 = continue stage; 3 = commit stage -> base. */
 es_status_t es_gdn_step_staged(
     const void* qkvz,
     const void* conv_w,
@@ -126,7 +132,8 @@ es_status_t es_gdn_step_staged(
     int32_t staged_mode,
     es_stream_t stream);
 
-/* MoE routing + dynamic top_k confidence pruning + grouped EXL3/NVFP4 GEMV. */
+/* MoE routing + dynamic top_k confidence pruning + grouped GEMV (graph-safe, shared-mem routed).
+ * expert_weights: [num_experts, hidden_dim, hidden_dim] fp16. */
 es_status_t es_moe_route_and_gemv(
     const void* hidden,
     const void* router_logits,
@@ -139,7 +146,9 @@ es_status_t es_moe_route_and_gemv(
     float conf_prune_thresh,
     es_stream_t stream);
 
-/* QSA sparse indexer top-k selection. */
+/* QSA sparse indexer top-k selection.
+ * q_idx: [bsz, 64] fp16 (or NULL for sink+recent fallback)
+ * k_idx: contiguous [sum_b n_pages(b), 64] fp8 e4m3 pooled page keys (or NULL) */
 es_status_t es_qsa_topk(
     const void* q_idx,
     const void* k_idx,
@@ -165,6 +174,126 @@ es_status_t es_gr_mix(
     int32_t rows,
     int32_t hidden_dim,
     int32_t proj_m,
+    es_stream_t stream);
+
+/* RMSNorm FP16 with optional residual add (residual += x) and +1 weight bias (QSA norm). */
+es_status_t es_rmsnorm_f16(
+    const void* x,
+    const void* weight,
+    void* residual,
+    void* out,
+    int32_t rows,
+    int32_t hidden_dim,
+    float eps,
+    int32_t add_residual,
+    int32_t unit_offset,
+    es_stream_t stream);
+
+/* Partial NEOX RoPE + YaRN frequency scaling (rotary_dim <= head_dim). */
+es_status_t es_rope_yarn_f16(
+    void* q,
+    void* k,
+    const int32_t* d_positions,
+    int32_t rows,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    float base_theta,
+    float yarn_scale,
+    float yarn_attn_factor,
+    float beta_fast,
+    float beta_slow,
+    int32_t orig_max_pos,
+    es_stream_t stream);
+
+/* SwiGLU activation: out = silu(gate) * up (FP16). */
+es_status_t es_swiglu_f16(
+    const void* gate,
+    const void* up,
+    void* out,
+    int32_t rows,
+    int32_t inter_dim,
+    es_stream_t stream);
+
+/* Append new K/V tokens into SealKV FP16 staging slots: [num_slots, 2, page_size, num_kv_heads, head_dim]. */
+es_status_t es_kv_append_fp16(
+    const void* k_new,
+    const void* v_new,
+    void* sealkv_fp16,
+    const int32_t* page_fp16_slot,
+    const EsGraphDesc* desc,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t page_size,
+    es_stream_t stream);
+
+/* Append and online-quantize new K/V tokens directly into NVFP4 paged KV pool. */
+es_status_t es_kv_append_nvfp4(
+    const void* k_new,
+    const void* v_new,
+    void* k_nvfp4,
+    void* k_scales_e4m3,
+    const void* k_mean_fp16,
+    void* v_nvfp4,
+    void* v_scales_e4m3,
+    const EsGraphDesc* desc,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t page_size,
+    es_stream_t stream);
+
+/* QSA stage raw_k into NVFP4 + pooled FP8 E4M3 block keys covering (seqlen + cr - 2) / cr + 1 blocks. */
+es_status_t es_qsa_stage_and_pool(
+    const void* k_new,
+    void* k_nvfp4,
+    void* k_scales_e4m3,
+    void* k_pooled_e4m3,
+    const int32_t* d_seqlens,
+    const int32_t* d_block_table,
+    int32_t bsz,
+    int32_t new_tokens,
+    int32_t max_seq_pages,
+    int32_t max_blocks,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t page_size,
+    int32_t cr,
+    es_stream_t stream);
+
+/* Device-side repetition + presence + frequency penalties, top-k/top-p sampling, and logprobs. */
+es_status_t es_sample_top_k_p(
+    float* logits,
+    const int32_t* d_history,
+    const int32_t* d_hist_lens,
+    int32_t* d_out_tokens,
+    float* d_out_logprobs,
+    int32_t bsz,
+    int32_t vocab_size,
+    int32_t history_stride,
+    float temperature,
+    int32_t top_k,
+    float top_p,
+    float rep_penalty,
+    float freq_penalty,
+    float pres_penalty,
+    uint64_t rng_seed,
+    es_stream_t stream);
+
+/* MTP draft head: fuse hidden + tok_emb via proj_w -> next_hidden_out (+ optional lm_head logits & argmax draft). */
+es_status_t es_mtp_draft_step(
+    const void* hidden,
+    const void* tok_emb,
+    const void* proj_w,
+    const void* norm_w,
+    const void* lm_head_w,
+    void* next_hidden_out,
+    float* logits_out,
+    int32_t* draft_tok_out,
+    int32_t bsz,
+    int32_t hidden_dim,
+    int32_t vocab_size,
+    float rms_eps,
     es_stream_t stream);
 
 #ifdef __cplusplus

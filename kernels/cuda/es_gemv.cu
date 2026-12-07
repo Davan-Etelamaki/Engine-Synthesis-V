@@ -7,10 +7,13 @@
 namespace {
 
 __device__ __forceinline__ half2 decode_e2m1x2_gemv(uint8_t byte_val) {
-#if __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
     uint32_t out_pk = 0;
-    uint32_t in_b = (uint32_t)byte_val;
-    asm("cvt.rn.f16x2.e2m1x2 %0, %1;" : "=r"(out_pk) : "r"(in_b));
+    uint16_t tmp = (uint16_t)byte_val;
+    asm("{ .reg .b8 __$t1, __$tz; \n"
+        "  mov.b16 {__$t1, __$tz}, %1; \n"
+        "  cvt.rn.f16x2.e2m1x2 %0, __$t1; }\n"
+        : "=r"(out_pk) : "h"(tmp));
     return *reinterpret_cast<const half2*>(&out_pk);
 #else
     const uint32_t aa = 0x3E3C3800u;
@@ -60,20 +63,45 @@ __global__ void gemv_nvfp4_kernel(
     if (col >= n_dim) return;
 
     int lane = threadIdx.x;  // 32 threads per output element
-    int half_k = k_dim / 2;
-    int sc_k = k_dim / 16;
+    int half_k = (k_dim + 1) / 2;
+    int sc_k = (k_dim + 15) / 16;
     const half* x_row = x + (int64_t)row * k_dim;
     const uint8_t* w_col = w_packed + (int64_t)col * half_k;
     const __nv_fp8_e4m3* s_col = w_scales + (int64_t)col * sc_k;
 
     float acc = 0.0f;
-    for (int k2 = lane; k2 < half_k; k2 += 32) {
-        half2 wd = decode_e2m1x2_gemv(w_col[k2]);
-        float sc = (float)s_col[k2 / 8];
-        int k0 = k2 * 2;
-        float x0 = __half2float(x_row[k0]);
-        float x1 = __half2float(x_row[k0 + 1]);
-        acc += (x0 * __half2float(wd.x) + x1 * __half2float(wd.y)) * sc;
+    if ((k_dim & 15) == 0 && (reinterpret_cast<uintptr_t>(w_col) & 7) == 0 && (reinterpret_cast<uintptr_t>(x_row) & 3) == 0) {
+        int num_blocks16 = k_dim >> 4;
+        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w_col);
+        const half2* x_h2 = reinterpret_cast<const half2*>(x_row);
+        for (int blk = lane; blk < num_blocks16; blk += 32) {
+            float sc = (float)s_col[blk];
+            uint32_t p0 = w_u32[blk * 2 + 0];
+            uint32_t p1 = w_u32[blk * 2 + 1];
+            float blk_sum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                half2 wd = decode_e2m1x2_gemv((uint8_t)((p0 >> (i * 8)) & 0xFFu));
+                float2 xf = __half22float2(x_h2[blk * 8 + i]);
+                blk_sum += xf.x * __half2float(wd.x) + xf.y * __half2float(wd.y);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                half2 wd = decode_e2m1x2_gemv((uint8_t)((p1 >> (i * 8)) & 0xFFu));
+                float2 xf = __half22float2(x_h2[blk * 8 + 4 + i]);
+                blk_sum += xf.x * __half2float(wd.x) + xf.y * __half2float(wd.y);
+            }
+            acc += blk_sum * sc;
+        }
+    } else {
+        for (int k2 = lane; k2 < half_k; k2 += 32) {
+            half2 wd = decode_e2m1x2_gemv(w_col[k2]);
+            float sc = (float)s_col[k2 / 8];
+            int k0 = k2 * 2;
+            float x0 = __half2float(x_row[k0]);
+            float x1 = (k0 + 1 < k_dim) ? __half2float(x_row[k0 + 1]) : 0.0f;
+            acc += (x0 * __half2float(wd.x) + x1 * __half2float(wd.y)) * sc;
+        }
     }
     for (int m = 16; m > 0; m >>= 1) {
         acc += __shfl_xor_sync(0xFFFFFFFFu, acc, m);
@@ -99,23 +127,49 @@ __global__ void gemv_exl3_kernel(
 
     int lane = threadIdx.x;
     const half* x_row = x + (int64_t)row * k_dim;
-    int32_t words_per_col = ((int64_t)k_dim * bits_per_weight + 31) / 32;
+    int32_t words_per_col = (int32_t)(((int64_t)k_dim * bits_per_weight + 31) / 32);
     const uint32_t* w_col = w_packed + (int64_t)col * words_per_col;
-    uint32_t mask = (1u << bits_per_weight) - 1u;
+    uint32_t mask = (bits_per_weight == 16) ? 0xFFFFu : ((1u << bits_per_weight) - 1u);
+    int32_t sc_k = (k_dim + 127) / 128;
 
     float acc = 0.0f;
-    for (int k = lane; k < k_dim; k += 32) {
-        int64_t bit_off = (int64_t)k * bits_per_weight;
-        int w_idx = (int)(bit_off >> 5);
-        int bit_sh = (int)(bit_off & 31);
-        uint32_t raw = w_col[w_idx] >> bit_sh;
-        if (bit_sh + bits_per_weight > 32 && w_idx + 1 < words_per_col) {
-            raw |= w_col[w_idx + 1] << (32 - bit_sh);
+    if ((k_dim & 15) == 0 && bits_per_weight < 16) {
+        int num_blks = k_dim / 16;
+        for (int blk = lane; blk < num_blks; blk += 32) {
+            int k_base = blk * 16;
+            float sc = scales ? __half2float(scales[(int64_t)col * sc_k + (k_base / 128)]) : 1.0f;
+            uint32_t state = 0;
+            float blk_sum = 0.0f;
+            #pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                int k = k_base + t;
+                int64_t bit_off = (int64_t)k * bits_per_weight;
+                int w_idx = (int)(bit_off >> 5);
+                int bit_sh = (int)(bit_off & 31);
+                uint32_t raw = w_col[w_idx] >> bit_sh;
+                if (bit_sh + bits_per_weight > 32 && w_idx + 1 < words_per_col) {
+                    raw |= w_col[w_idx + 1] << (32 - bit_sh);
+                }
+                state = ((state << bits_per_weight) | (raw & mask)) & 0xFFFFu;
+                float w = decode_exl3_state((uint16_t)state, codebook_id);
+                blk_sum += __half2float(x_row[k]) * w;
+            }
+            acc += blk_sum * sc;
         }
-        uint16_t state = (uint16_t)(raw & mask);
-        float w = decode_exl3_state(state, codebook_id);
-        float sc = scales ? __half2float(scales[(int64_t)col * (k_dim / 128) + (k / 128)]) : 1.0f;
-        acc += __half2float(x_row[k]) * w * sc;
+    } else {
+        for (int k = lane; k < k_dim; k += 32) {
+            int64_t bit_off = (int64_t)k * bits_per_weight;
+            int w_idx = (int)(bit_off >> 5);
+            int bit_sh = (int)(bit_off & 31);
+            uint32_t raw = w_col[w_idx] >> bit_sh;
+            if (bit_sh + bits_per_weight > 32 && w_idx + 1 < words_per_col) {
+                raw |= w_col[w_idx + 1] << (32 - bit_sh);
+            }
+            uint16_t state = (uint16_t)(raw & mask);
+            float w = decode_exl3_state(state, codebook_id);
+            float sc = scales ? __half2float(scales[(int64_t)col * sc_k + (k / 128)]) : 1.0f;
+            acc += __half2float(x_row[k]) * w * sc;
+        }
     }
     for (int m = 16; m > 0; m >>= 1) {
         acc += __shfl_xor_sync(0xFFFFFFFFu, acc, m);
