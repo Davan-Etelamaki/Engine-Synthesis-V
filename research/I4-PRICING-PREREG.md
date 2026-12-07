@@ -26,8 +26,11 @@ acceptance profiles (shares per the attribution contract — accepted_by_source[
    their exclusion count reported).
 2. Compute per-cell `k*` from logged propose/accept + step telemetry; compare against widths
    actually used (`target_width` history in row readbacks).
-3. Arm trigger (ratified): mean |k* − used| / used ≥ 0.25 → controller candidate; below →
-   declare no-op and skip the boot.
+3. Arm trigger (ratified, per Architect amendment `message:57765c58` 21:56Z): evaluated
+   **per corpus × ctx cell** — |k* − used| / used ≥ 0.25 in a cell makes THAT cell a controller
+   candidate; cells below trigger are declared no-op. Cross-cell mean is reported only as an
+   advisory distribution stat and never drives the arm decision (pooled-nulls discipline; the
+   trigger matches the estimand's granularity).
 4. Secondary guard (mine, filed pre-data): even above trigger, require replayed-EV uplift
    estimate > measurement noise floor (paired-bootstrap CI excluding zero) before proposing
    implementation.
@@ -35,6 +38,8 @@ acceptance profiles (shares per the attribution contract — accepted_by_source[
    average (pooled nulls rule).
 
 ## Outputs
-`I4-PRICING-RESULTS` section in this file: per-cell k* vs used, uplift CI, arm/no-arm call,
-exclusions. Ratified constants reused verbatim (ā = 1.2152; proposed/accepted ≈ 8.24 sanity
+`I4-PRICING-RESULTS` section in this file: per-cell k* vs used (cell-local arm calls), advisory
+cross-cell mean, uplift CI, arm/no-arm call, exclusions. Provenance duty (Architect ask): the
+step-count estimator canon 0.0316 fwd/token cites its introducing commit — `5d02554`
+(`research/I5-TELEMETRY-ATTRIBUTION.md` §8 context) — beside every use in the results pass. Ratified constants reused verbatim (ā = 1.2152; proposed/accepted ≈ 8.24 sanity
 tripwire — replays implying outside ±20 % of ratified telemetry get re-checked, not believed).
