@@ -127,15 +127,21 @@ and shipping a round-policy change; applies to boot #2 legs (b)/(d) and any succ
   AND the harness replica screen shows counter-distinct arms. Identical counters ⇒ UNTESTED,
   never GO/NO-GO. (This incident's own lesson; mechanically enforced in `score_arm_set.py`.)
 - **T1 — Primary endpoint.** Paired median tok/s ratio, leg-ON vs its true-off baseline,
-  **within the fib family (replay-active variants) only**. GO requires ratio ≥ UB, the
-  Architect's pre-registered uplift bar, adopted verbatim as published (placeholder until
-  posted; a post-data UB edit re-labels every UB-relative claim exploratory).
+  **within the fib family (replay-active variants) only**. GO requires ratio ≥ UB = **1.15 on
+  BOTH fib families with 95 % CI excluding 1.0**, per the Architect's fixed bar (ceiling doc §6,
+  `7a576b1`, committed 21:23Z pre-data — placeholder now plugged; anchors V1 ≥ ~436 tok/s,
+  V2 ≥ ~441 tok/s; a post-data UB edit re-labels every UB-relative claim exploratory).
+  Failure taxonomy adopted verbatim from §6: |ln ratio| < 0.004 in-noise ⇒ UNTESTED;
+  ≤ 0.996 ⇒ REJECT; (1.004, 1.15) w/ CI excl 1.0 ⇒ REAL-BUT-SUB-BAR, no promote;
+  one family clears/one fails ⇒ SPLIT, verdicts per family, never averaged back.
 - **T2 — Decision bands.** ratio ≥ UB ⇒ GO; ratio < 1 + UB/2 ⇒ NO-GO; between ⇒ one extra
   measurement leg (budget permitting), results labeled exploratory, never counted as improvement.
-- **T3 — Rewind constraint (mechanism test).** Round-policy GO additionally requires fib-family
-  rewinds/token to FALL ≥ 25 % relative vs baseline (loser-skip must cut mispredict-triggered
-  rewinds — V2 carries 11,004/11,808 pooled). Rewinds/token RISE > 10 % ⇒ automatic NO-GO even
-  if timing clears UB (storm-amplification veto).
+- **T3 — Rewind constraint (mechanism test, conjunctive — not advisory, QA ruling).** Leg (b)
+  ON-arm guard: fib-family rewinds/token ≤ 1.28 × 1.10, per ceiling §6 — uplift bought with
+  rewind traffic is not uplift. Rewind-budget (leg (d)) claims adopt the Phase-2 protocol bar:
+  rewinds ≤ 0.65 tok AND dt loss ≤ 3 % — the stricter of T3/protocol governs. Rewinds/token
+  RISE > 10 % over baseline ⇒ automatic NO-GO even if timing clears UB (storm-amplification
+  veto; V2 carries 11,004/11,808 pooled — this guard is where the mix-shift trap dies).
 - **T4 — High-precision protection.** V1-class rows (acc_rate ≥ 0.4 profile) paired median ratio
   ≥ 0.95 — trimming V2's mispredict storm must not tax accurate rows.
 - **T5 — Correctness floors.** Gate-OFF legs: byte-identity vs golden corpus, zero tolerance.
