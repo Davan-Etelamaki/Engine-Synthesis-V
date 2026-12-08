@@ -1,0 +1,17 @@
+# BA audit of PM RUNPATH find + launcher pin (76a2ebf) — flip-package pre-stage, 2026-12-08 ~11:37Z
+
+$ readelf -d landing-7ade150-dualarch-20261208/engine-synthesis | grep PATH
+ 0x000000000000001d (RUNPATH)            Library runpath: [/usr/local/cuda-13.4/lib64:/tmp/landing/bin]
+# identical line on the old defective-pair engine — behavior predates the rebind.
+# Semantics: DT_RUNPATH (NOT DT_RPATH) => LD_LIBRARY_PATH is searched BEFORE the baked dir.
+
+# Live hijack-window demonstration (same engine binary, ws, /tmp/landing/bin ALIVE with new pair):
+LD_LIBRARY_PATH=<deployed-bin-dir> ldd engine -> libes_kernels.so => <deployed-bin-dir>/libes_kernels.so   # pin wins
+(none)                      ldd engine -> libes_kernels.so => /tmp/landing/bin/libes_kernels.so           # build-dir hijack while /tmp lives
+# Consequences: (1) launcher pin deterministically defeats the baked dir (prepend order verified in
+# 76a2ebf: "${ESV_ROOT}/bin${LD_LIBRARY_PATH:+:...}"); (2) unpinned launches while /tmp/landing survives
+# resolve to whatever libes sits there — a stale-libes footgun independent of reboot; (3) after reboot
+# clears /tmp, unpinned resolution FAILS LOUD (loader error), not silent-misresolve. PM bin/ assert +
+# launcher pin cover prod path; manual/non-launcher invocations inherit footgun (2) until $ORIGIN relink.
+# Permanent fix posture endorsed: $ORIGIN RUNPATH bake queued post-flip (PM logged, LE owns); launcher
+# pin remains belt-and-braces. ESV_ROOT/BIN wiring verified: :16/:17 before use; port-guard :29; DRY_RUN :35.
