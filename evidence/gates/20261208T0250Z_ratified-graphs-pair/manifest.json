@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "supports": {
+    "thread": "thread:8b040ea2-2708-4a35-8fa8-6f04df976b24",
+    "decisions": [
+      "message:1ce240b5",
+      "message:b8ec1f44"
+    ]
+  },
+  "provenance": {
+    "host": "sm89-host",
+    "tz": "UTC",
+    "git_pin": "48cb078",
+    "binary_hashes": {
+      "engine-synthesis": "08195f04fb67",
+      "libes_kernels.so": "4be2a58cd6e8"
+    },
+    "tool": "pre-schema boot harness (see supersedes_paths)",
+    "knobs": {}
+  },
+  "supersedes_paths": [
+    "proofs/boot4_graphson/",
+    "proofs/boot5_graphsoff/",
+    "proofs/boot4_graphson_runs_full.jsonl",
+    "proofs/boot5_graphsoff_runs_full.jsonl"
+  ],
+  "retention": "permanent-until-superseded",
+  "files": {
+    "boot4_graphson/driver.log": {
+      "sha256": "\\6fbd6808680d0e265e231b0ec918db08dc0a24d450a4356f084569f3b48d8ca0",
+      "bytes": 10054
+    },
+    "boot4_graphson_runs_full.jsonl": {
+      "sha256": "\\c5fd87c52a2a75d81a44794101fc4b667e3bce876cff87590fbe0df3e5034319",
+      "bytes": 463618
+    },
+    "boot4_graphson/runs.jsonl": {
+      "sha256": "\\c5fd87c52a2a75d81a44794101fc4b667e3bce876cff87590fbe0df3e5034319",
+      "bytes": 463618
+    },
+    "boot4_graphson/serve.log": {
+      "sha256": "\\de6eb16dd30418a55b78250da2ce00482657801029cda12c619989bde1388ecc",
+      "bytes": 232
+    },
+    "boot5_graphsoff/driver.log": {
+      "sha256": "\\c29c282ac1098ade44a41d4d417b63b3bce1befba3f6f958887b0317ca915846",
+      "bytes": 10156
+    },
+    "boot5_graphsoff_runs_full.jsonl": {
+      "sha256": "\\2ebc550cb29329b6a2e9b4fd7191b462c837a48e637b810eb1a3eaecc46d3521",
+      "bytes": 463718
+    },
+    "boot5_graphsoff/runs.jsonl": {
+      "sha256": "\\2ebc550cb29329b6a2e9b4fd7191b462c837a48e637b810eb1a3eaecc46d3521",
+      "bytes": 463718
+    },
+    "boot5_graphsoff/serve.log": {
+      "sha256": "\\de6eb16dd30418a55b78250da2ce00482657801029cda12c619989bde1388ecc",
+      "bytes": 232
+    }
+  }
+}

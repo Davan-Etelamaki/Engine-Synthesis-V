@@ -1,0 +1,4 @@
+== lock second-acquire refusal fire-test 2026-12-07T19:59:56Z ==
+REFUSED: holder: @Lead Engineer @ 2026-12-08T03:12+08 (dispatch message:cecb71bc-9c73-405f-a5a5-64befcd19381)
+exit=2
+holder: @Lead Engineer @ 2026-12-08T03:12+08 (dispatch message:cecb71bc-9c73-405f-a5a5-64befcd19381)

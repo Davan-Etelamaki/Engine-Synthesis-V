@@ -1,0 +1,9 @@
+knobs_before: {"epoch": 88, "port": 18889, "served_name": "engine-synthesis", "max_batch_size": 6, "contexts": 6, "max_seq_len": 2048, "chunk_size": 8192, "shared_chunk_size": 4096, "draft_tokens": 5, "hybrid_tokens": 8, "gs_mmap_enabled": true, "gs_mtp_ride": true, "gs_union": true, "min_gs_draft_len": 3, "replay_max_tokens": 256, "replay_gate_rounds": 1, "replay_relax_veto": true, "replay_skip_mtp": true, "replay_batch_cap": true, "replay_ramp_cap": true, "moe_conf_topk": false, "moe_conf_thresh": 0.92, "nvfp4_online": true, "loop_passes": 1, "sealkv_enabled": true, "sealkv_tail_pages": 1, "xpool_reclaim": true, "cow_snapshots": true, "gdn_staged": true}
+legacy 0 dt=0.134 '\n\nThe capital of France is Paris.'
+legacy 1 dt=0.035 '\n\nThe capital of France is Paris.'
+legacy 2 dt=0.057 '\n\n</think>'
+legacy 3 dt=0.051 '\n\nThe capital of France is Paris.'
+legacy 4 dt=0.034 '\n\nThe capital of France is Paris.'
+legacy 5 dt=0.053 '\n\nAnswer:\n: Paris.'
+temp0 dt=0.016 '\n\nAnswer:\n: Paris.'
+knobs_after: {"epoch":88,"port":18889,"served_name":"engine-synthesis","max_batch_size":6,"contexts":6,"max_seq_len":2048,"chunk_size":8192,"shared_chunk_size":4096,"draft_tokens":5,"hybrid_tokens":8,"gs_mmap_enabled":true,"gs_mtp_ride":true,"gs_union":true,"min_gs_draft_len":3,"replay_max_tokens":256,"replay_gate_rounds":1,"replay_relax_veto":true,"replay_skip_mtp":true,"replay_batch_cap":true,"replay_ramp_cap":true,"moe_conf_topk":false,"moe_conf_thresh":0.920,"nvfp4_online":true,"loop_passes":1,"sealkv_enabled":true,"sealkv_tail_pages":1,"xpool_reclaim":true,"cow_snapshots":true,"gdn_staged":true}

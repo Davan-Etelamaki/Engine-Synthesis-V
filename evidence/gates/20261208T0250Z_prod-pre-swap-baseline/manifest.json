@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "supports": {
+    "thread": "thread:8b040ea2-2708-4a35-8fa8-6f04df976b24",
+    "decisions": [
+      "pre-flip baseline for GA gates"
+    ]
+  },
+  "provenance": {
+    "host": "sm89-host",
+    "tz": "UTC",
+    "git_pin": "n/a",
+    "binary_hashes": {},
+    "tool": "greedy probe harness",
+    "knobs": {}
+  },
+  "supersedes_paths": [
+    "proofs/pre_swap_baseline_20261208/"
+  ],
+  "retention": "permanent-until-superseded",
+  "files": {
+    "greedy_probes.jsonl": {
+      "sha256": "\\65a23bc7a43f55743b2b8e2c985eb066f900faf9228e4dcfdeae6498d8f24b5c",
+      "bytes": 7463
+    },
+    "meta.json": {
+      "sha256": "\\279ae9bcdb922ab5a70c83f78a70a1cac24c72eaa9f582cd5e069a9c33a04bc9",
+      "bytes": 333
+    }
+  }
+}

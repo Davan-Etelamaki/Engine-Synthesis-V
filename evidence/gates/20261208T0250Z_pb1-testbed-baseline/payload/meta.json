@@ -1,0 +1,10 @@
+{
+ "base": "http://127.0.0.1:8888",
+ "model": "qwen3-0.6b-testbed",
+ "max_tokens_nonfib": 64,
+ "temp": 0,
+ "seed": 42,
+ "n_probes": 11,
+ "ts_utc": "2026-12-08T01:18:41Z",
+ "probes_sha256_16": "da4d734eb510c411"
+}

@@ -1,0 +1,42 @@
+boot_start {"meta": "boot_start", "ts": "2026-12-07T15:47:55-0500", "engine_sha12": "4b58c3ca6cce", "kernels_sha12": "2eddd6b635de"}
+KNOBS: {"epoch": 5, "port": 18889, "served_name": "engine-synthesis", "max_batch_size": 6, "contexts": 6, "max_seq_len": 2048, "chunk_size": 8192, "shared_chunk_size": 4096, "draft_tokens": 5, "hybrid_tokens": 8, "gs_mmap_enabled": true, "gs_mtp_ride": true, "gs_union": true, "min_gs_draft_len": 3, "replay_max_tokens": 256, "replay_gate_rounds": 1, "replay_relax_veto": true, "replay_skip_mtp": true, "replay_batch_cap": true, "replay_ramp_cap": true, "moe_conf_topk": false, "moe_conf_thresh": 0.92, "nvfp4_online": true, "loop_passes": 1, "sealkv_enabled": true, "sealkv_tail_pages": 1, "xpool_reclaim": true, "cow_snapshots": true, "gdn_staged": true}
+PROBE redfire_A dt=0.060 pt=34 ct=16
+CMP L4-redfire/tamper-detect ident=False (46 vs 47 chars)
+L4 red-fire: stub DIFFERENT hash fired=True
+PROBE redfire_B dt=0.052 pt=34 ct=16
+CMP L4-redfire/repeat-determinism ident=True (46 vs 46 chars)
+PROBE L1_seq_V1 dt=0.344 pt=34 ct=128
+CMP L1/seq/V1 ident=True (181 vs 181 chars)
+PROBE L1_seq_V2 dt=0.334 pt=35 ct=128
+CMP L1/seq/V2 ident=True (566 vs 566 chars)
+PROBE L1_seq_V3 dt=0.458 pt=34 ct=128
+CMP L1/seq/V3 ident=True (128 vs 128 chars)
+PROBE L1_seq_V4 dt=0.447 pt=29 ct=128
+CMP L1/seq/V4 ident=True (128 vs 128 chars)
+PROBE L1_seq_V5 dt=0.436 pt=23 ct=128
+CMP L1/seq/V5 ident=True (128 vs 128 chars)
+PROBE L1_seq_V6 dt=0.454 pt=32 ct=128
+CMP L1/seq/V6 ident=True (128 vs 128 chars)
+PROBE L1_spec_V1 dt=0.336 pt=34 ct=128
+CMP L1/spec/V1 ident=True (181 vs 181 chars)
+PROBE L1_spec_V2 dt=0.334 pt=35 ct=128
+CMP L1/spec/V2 ident=True (566 vs 566 chars)
+PROBE L1_spec_V3 dt=0.457 pt=34 ct=128
+CMP L1/spec/V3 ident=True (128 vs 128 chars)
+PROBE L1_spec_V4 dt=0.447 pt=29 ct=128
+CMP L1/spec/V4 ident=True (128 vs 128 chars)
+PROBE L1_spec_V5 dt=0.435 pt=23 ct=128
+CMP L1/spec/V5 ident=True (128 vs 128 chars)
+PROBE L1_spec_V6 dt=0.453 pt=32 ct=128
+CMP L1/spec/V6 ident=True (128 vs 128 chars)
+PROBE L2_calib0 dt=0.484 pt=1857 ct=8
+PROBE L2_graphON_1 dt=2.943 pt=1857 ct=128
+PROBE L2_graphON_2 dt=2.939 pt=1857 ct=128
+CMP L2/ON-repeat-near-ceiling ident=True (128 vs 128 chars)
+PROBE L3_b1_1 dt=0.196 pt=29 ct=64
+PROBE L3_b1_2 dt=0.197 pt=29 ct=64
+CMP L3/b1-determinism ident=True (64 vs 64 chars)
+L3 graph exposure: es_last_graph_bucket=32 (draft es_replay_hits_total=121 info-only)
+boot_end {"meta": "boot_end", "ts": "2026-12-07T15:48:07-0500", "engine_sha12": "4b58c3ca6cce", "kernels_sha12": "2eddd6b635de"}
+
+RESULT: GREEN
