@@ -1,0 +1,6 @@
+data: {"id":"cmpl-2","object":"text_completion","created":1796741572,"model":"engine-synthesis","choices":[{"index":0,"text":"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!","finish_reason":null}]}
+
+data: {"id":"cmpl-2","object":"text_completion","created":1796741572,"model":"engine-synthesis","choices":[{"index":0,"text":"","finish_reason":"length"}],"usage":{"prompt_tokens":13,"completion_tokens":128,"total_tokens":141,"accepted_prediction_tokens":106,"rejected_prediction_tokens":62}}
+
+data: [DONE]
+

@@ -1,0 +1,33 @@
+{
+  "gate": "repro/quality-set-seed (Phase-1 quality baseline, pre-first-fix)",
+  "thread_ref": "thread:8b040ea2-2708-4a35-8fa8-6f04df976b24",
+  "graded_at_utc": "2026-12-08T15:15Z",
+  "run_window_utc": "2026-12-08T14:52:40Z teardown 14:52:54Z (control run 14:47:48Z)",
+  "operator": "Business Analyst (sm89-host window); QA Lead local independent regrade from raw artifacts",
+  "model_path": "/mnt/windows/models/Qwen4-35B-A3B-SAGE-REXL3-3.27bpw",
+  "instrument": {
+    "engine_sha256": "7d329a406056dc224a7ae89e7534e2ce7b48b3c228341fef6e325505d37e74ab",
+    "libes_sha256": "ffe18f13813eaba2254a62fb57360d4c3847c4f7e1af381f663ad73bcc49c221",
+    "boot_log": "loaded 95926 tensors (40 layers, gdn=30, qsa=10, kv_pages=384)",
+    "binary_build_ref": "chain @ b925754 dual-arch pins (pre-fix era; first fix ebeee01 landed after this window)"
+  },
+  "rig_executed": { "tool": ".scratch/qa/ga_kit/repro_quality.sh", "version": "v2", "sha256": "f0f59e4f1f9b349f4b389c1e2ac928de9b675b3df4d5c80f892f4211c7684959" },
+  "rig_grader_v3_pending": { "tool": ".scratch/qa/ga_kit/repro_quality.sh", "version": "v3", "sha256": "feba391beb7c6986a53d0f7b087ad625477143ac71c43970da53fc1134f126c7", "changes": "chat route /v1/chat/completions; approved dominance classifier (dom>700/permille or <=4-unit>700 => suspect_degenerate); UNTESTED-transport(http-error); EXL3_SCHED_MODE passthrough" },
+  "tarballs": {
+    "authoritative_REPRO_20261208T145240Z.tar.gz_sha16": "b399515faf07d330",
+    "control_REPRO_20261208T144748Z.tar.gz_sha16": "a57595b146043345",
+    "cross_run_completions_byte_identical": true
+  },
+  "classifier_amendment": "dominance rule approved pre-grading (PM message:115f8166, ratified registry footer message:628799f3)",
+  "verdicts_independent": {
+    "fib_completions_1": "suspect_degenerate (128/128 non-space '!'; dom_pmill=1000 unit_pmill=1000)",
+    "fib_completions_2": "suspect_degenerate (identical)",
+    "fr_completions_1": "suspect_degenerate (64/64 non-space '!'; dom_pmill=1000 unit_pmill=1000)",
+    "fr_completions_2": "suspect_degenerate (identical)",
+    "fr_chat_1": "UNTESTED-transport (rig posted /v1/chat -> 99-byte not_found error body; rig defect, PM message:115f8166 reclassification)",
+    "fib_chat_1": "UNTESTED-transport (same)"
+  },
+  "wire_observation": "128-token completions arrived in a SINGLE content data-frame + usage + [DONE] (buffered flush); formal streaming gate = sse_authenticity.sh v1 af1a9563b14cde0e in a live window",
+  "rates_single_lane_tok_s": "116-128 (diagnostic only; phase-4 bar 260.41 graded by toks_gate.sh)",
+  "sched_mode": "pre-contract build (EXL3_SCHED_MODE absent; runner defaulted serial from kit v6 onward)"
+}
