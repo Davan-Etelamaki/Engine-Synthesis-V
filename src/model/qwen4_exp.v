@@ -1773,6 +1773,17 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 		lw := if i < m.layer_weights.len { m.layer_weights[i] } else { LayerRuntimeWeights{ idx: i, kind: l.kind } }
 		unit_bias := if !is_dense_arch && l.kind == .qsa_full_attention { i32(1) } else { i32(0) }
 
+		// Boot #6 intra-layer HC-chain taps (JA, PM dispatch R-0): full
+		// streams_f32 producer chain per layer, selectable via
+		// ES_DEBUG_TAP_STAGES=`L19:hc.*,L20:hc.*`. Chain order per iteration:
+		// streams_pre_ple -> [ple inject] -> streams_in -> gr_mix(attn) ->
+		// normed_attn -> attn (attn_out/gdn_out taps exist) -> gr_apply(attn) ->
+		// streams_after_attn -> gr_mix(mlp) -> normed_mlp -> moe (moe_out tap
+		// exists) -> gr_apply(mlp) -> streams_after_mlp -> collapse (boundary
+		// tap exists). The first NaN-bearing stage localizes the kernel.
+		if !batch.dry_run && m.tap_dir.len > 0 && l.has_hc_mix && !is_dense_arch && m.hc_slots.streams_f32 != unsafe { nil } {
+			m.tap_stage('L${l.idx}:hc.streams_pre_ple', m.hc_slots.streams_f32, rows, hc_mult * hidden_dim, true)!
+		}
 		if l.has_ple {
 			if batch.dry_run {
 				trace << 'L${l.idx}:ple_inject(rows=${rows},ngram=${m.manifest.cfg.ngram_size})'
@@ -1788,6 +1799,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			}
 		}
 
+		if !batch.dry_run && m.tap_dir.len > 0 && l.has_hc_mix && !is_dense_arch && m.hc_slots.streams_f32 != unsafe { nil } {
+			m.tap_stage('L${l.idx}:hc.streams_in', m.hc_slots.streams_f32, rows, hc_mult * hidden_dim, true)!
+		}
 		if l.has_hc_mix && !is_dense_arch {
 			if batch.dry_run {
 				trace << 'L${l.idx}:gr_mix_f32(attn,hc_mult=${hc_mult},lowrank=${hc_lowrank})'
@@ -1796,6 +1810,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				if rc_gm != 0 {
 					return error('layer ${l.idx} attn gr_mix_f32 failed: rc=${rc_gm}')
 				}
+				m.tap_stage('L${l.idx}:hc.normed_attn', m.act.normed, rows, hidden_dim, false)!
 			}
 		} else {
 			if batch.dry_run {
@@ -1910,6 +1925,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				if rc_ga != 0 {
 					return error('layer ${l.idx} attn gr_apply_f32 failed: rc=${rc_ga}')
 				}
+				m.tap_stage('L${l.idx}:hc.streams_after_attn', m.hc_slots.streams_f32, rows, hc_mult * hidden_dim, true)!
 			}
 			if batch.dry_run {
 				trace << 'L${l.idx}:gr_mix_f32(mlp,hc_mult=${hc_mult},lowrank=${hc_lowrank})'
@@ -1918,6 +1934,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				if rc_gm != 0 {
 					return error('layer ${l.idx} mlp gr_mix_f32 failed: rc=${rc_gm}')
 				}
+				m.tap_stage('L${l.idx}:hc.normed_mlp', m.act.normed, rows, hidden_dim, false)!
 			}
 		} else if is_dense_arch && lw.o_proj != unsafe { nil } {
 			if !batch.dry_run {
@@ -1950,6 +1967,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					if rc_ga != 0 {
 						return error('layer ${l.idx} mlp gr_apply_f32 failed: rc=${rc_ga}')
 					}
+					m.tap_stage('L${l.idx}:hc.streams_after_mlp', m.hc_slots.streams_f32, rows, hc_mult * hidden_dim, true)!
 				}
 			}
 		} else if lw.shared_gate != unsafe { nil } && lw.shared_up != unsafe { nil } && lw.shared_down != unsafe { nil } {
