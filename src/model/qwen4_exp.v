@@ -168,6 +168,9 @@ pub mut:
 	qsa_k_pooled     voidptr
 	qsa_topk_indices &i32 = unsafe { nil }
 	page_fp16_slot   &i32 = unsafe { nil }
+	fp16_ring        []i32 // host mirror of per-row 2-slot open-tail ring, idx = row*2 + (page&1); -1 = unassigned
+	fp16_slab        []i32 // staging values for ring H2D copies (rotating slots avoid cross-copy races)
+	fp16_slab_pos    int
 	d_positions      &i32 = unsafe { nil }
 	d_seqlens        &i32 = unsafe { nil }
 	d_block_table    &i32 = unsafe { nil }
@@ -578,6 +581,10 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		}
 		if m.kv_bufs.page_fp16_slot != unsafe { nil } {
 			cuda.memset_async(voidptr(m.kv_bufs.page_fp16_slot), 0xff, 4 * 1024 * 1024, m.streams.compute)
+			// Host mirror starts in the same state as the memset-1 table: nothing assigned.
+			m.kv_bufs.fp16_ring = []i32{len: m.cfg.max_batch_size * 2, init: i32(-1)}
+			m.kv_bufs.fp16_slab = []i32{len: 64, init: i32(-1)}
+			m.kv_bufs.fp16_slab_pos = 0
 		}
 		if m.kv_bufs.sealkv_fp16 != unsafe { nil } {
 			for r in m.arena.regions {
@@ -1187,6 +1194,23 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim in
 	}
 }
 
+fn (m &Qwen4ExpModel) write_fp16_slot(phys int, val int, stage int) {
+	// Directed 4-byte H2D into the global (phys-indexed) page_fp16_slot table;
+	// a contiguous overwrite cannot scatter it, so each assignment is its own copy.
+	// Staging slot `stage` is rotated by the caller so queued copies never race a
+	// shared buffer; served steps sync per response, so the window cannot lapse.
+	if m.kv_bufs.page_fp16_slot == unsafe { nil } || m.kv_bufs.fp16_slab.len == 0 {
+		return
+	}
+	i := stage % m.kv_bufs.fp16_slab.len
+	unsafe {
+		pslab := &m.kv_bufs.fp16_slab[i]
+		pslab[0] = i32(val)
+		cuda.memcpy_async(voidptr(&m.kv_bufs.page_fp16_slot[phys]), voidptr(pslab), u64(4),
+			cuda.cuda_memcpy_host_to_device, m.streams.compute)
+	}
+}
+
 fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, bsz int, rows int, extra_tokens int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, desc_ptr &C.EsGraphDesc, out_buf voidptr) ! {
 	if m.act.q_buf == unsafe { nil } || m.act.attn_out == unsafe { nil } || lw.q_proj == unsafe { nil } || lw.k_proj == unsafe { nil } || lw.v_proj == unsafe { nil } {
 		return
@@ -1668,6 +1692,62 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		}
 		if m.kv_bufs.d_slots != unsafe { nil } && slot_host.len > 0 {
 			cuda.memcpy_async(voidptr(m.kv_bufs.d_slots), slot_host.data, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		}
+		// SealKV open-tail slot ring (P0 part 2). Sole writer of the global
+		// page_fp16_slot table; assigns exactly the decode-ring layout both readers
+		// expect: plane = slot*2 + {0=k,1=v} at stride page_size*num_kv_heads*head_dim
+		// (es_kv_ops.cu:60-61 append == es_nvfp4_sealkv.cu:190,200-201 decode).
+		// Decode-scoped only: prefill never assigns (architect's asymmetry ruling),
+		// leaving slot=-1 -> per-token NVFP4 fallback. Steady-state decodes assign
+		// nothing; copies fire only on page-boundary / context transitions.
+		if m.cfg.sealkv_enabled && m.kv_bufs.page_fp16_slot != unsafe { nil } && m.kv_bufs.fp16_ring.len >= 2
+			&& m.cfg.page_size > 0 && m.cfg.page_size <= 256 {
+			mut frontier_ok := !batch.is_prefill && bsz == 1 && rows == bsz && batch.block_table.len > 0
+			mut p_last := 0
+			mut phys_last := -1
+			if frontier_ok {
+				for q in batch.block_table.len - 1 .. 0 {
+					if batch.block_table[q] >= 0 {
+						p_last = q
+						phys_last = batch.block_table[q]
+						break
+					}
+				}
+				frontier_ok = phys_last >= 0
+			}
+			mut stage := m.kv_bufs.fp16_slab_pos
+			if !frontier_ok {
+				// Transition out of single-sequence decode (prefill, restart,
+				// batched/verify step): drop all claimed slots so no plane survives
+				// into a step whose layout we do not track.
+				for i in 0 .. m.kv_bufs.fp16_ring.len {
+					if m.kv_bufs.fp16_ring[i] >= 0 {
+						m.write_fp16_slot(m.kv_bufs.fp16_ring[i], -1, stage)
+						stage += 1
+						m.kv_bufs.fp16_ring[i] = -1
+					}
+				}
+			} else {
+				// bsz==1 => row 0; ring index = row*2 + (page parity).
+				tail_slot := p_last & 1
+				if m.kv_bufs.fp16_ring[tail_slot] != phys_last {
+					m.write_fp16_slot(phys_last, tail_slot, stage)
+					stage += 1
+					m.kv_bufs.fp16_ring[tail_slot] = phys_last
+				}
+				// Other-parity plane is kept only for the immediately previous page
+				// (legit rewind-revival; phys equality also covers prefix-sharing).
+				// Anything else is stale (possibly newer-parity page's data or a
+				// recycled phys) -> clear so readers fall back to NVFP4.
+				other_slot := (p_last + 1) & 1
+				phys_prev := if p_last >= 1 { batch.block_table[p_last - 1] } else { -1 }
+				if m.kv_bufs.fp16_ring[other_slot] >= 0 && m.kv_bufs.fp16_ring[other_slot] != phys_prev {
+					m.write_fp16_slot(m.kv_bufs.fp16_ring[other_slot], -1, stage)
+					stage += 1
+					m.kv_bufs.fp16_ring[other_slot] = -1
+				}
+			}
+			m.kv_bufs.fp16_slab_pos = stage % 1024
 		}
 	} else if batch.dry_run {
 		trace << 'embed:es_embed_lookup_f16(rows=${rows},dim=${hidden_dim},vocab=${vocab_size})'
