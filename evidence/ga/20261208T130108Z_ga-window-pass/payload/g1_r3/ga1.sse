@@ -1,0 +1,10 @@
+1796734877977154173	data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1796734877,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734877980416439	
+1796734877982762745	data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1796734877,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\n sentence why the sky is blue: the sky is blue because of the Earth's atmosphere, which contains nitrogen and oxygen molecules, and these molecules scatter light from the sun, making the sky appear blue.\n"},"finish_reason":null}]}
+1796734877984825090	
+1796734877986740578	data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1796734877,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+1796734877988613802	
+1796734877990611643	data: {"id":"chatcmpl-3","object":"chat.completion.chunk","created":1796734877,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":19,"completion_tokens":43,"total_tokens":62,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0,"loop_passes":1}}
+1796734877992644212	
+1796734877994611338	data: [DONE]
+1796734877996609901	

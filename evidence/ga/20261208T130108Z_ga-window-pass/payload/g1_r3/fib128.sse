@@ -1,0 +1,14 @@
+1796734880195269260	data: {"id":"chatcmpl-12","object":"chat.completion.chunk","created":1796734880,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734880197791589	
+1796734880199849104	data: {"id":"chatcmpl-12","object":"chat.completion.chunk","created":1796734880,"model":"engine-synthesis","choices":[{"index":0,"delta":{"content":"walker:\n"},"finish_reason":null}]}
+1796734880201698362	
+1796734880203562357	data: {"id":"chatcmpl-12","object":"chat.completion.chunk","created":1796734880,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\n: \n"},"finish_reason":null}]}
+1796734880205418371	
+1796734880207495501	data: {"id":"chatcmpl-12","object":"chat.completion.chunk","created":1796734880,"model":"engine-synthesis","choices":[{"index":0,"delta":{"content":"\n\n</think>\n\n:\n\nOkay, let's see. The user provided a function definition: def fibonacci(n). But that's not a valid Python function. The function is empty, and there's no code inside it. So I need to explain that the function doesn't exist and ask for more information. Maybe they meant to write a function but got it wrong. I should check if there's any code inside the function, but since there isn't, I need to inform them. Let me make sure to explain that the function is empty and ask for more details. That's the plan."},"finish_reason":null}]}
+1796734880209469530	
+1796734880211458456	data: {"id":"chatcmpl-12","object":"chat.completion.chunk","created":1796734880,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+1796734880213544978	
+1796734880215392704	data: {"id":"chatcmpl-12","object":"chat.completion.chunk","created":1796734880,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":125,"total_tokens":137,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0,"loop_passes":1}}
+1796734880217274598	
+1796734880219114495	data: [DONE]
+1796734880221000217	

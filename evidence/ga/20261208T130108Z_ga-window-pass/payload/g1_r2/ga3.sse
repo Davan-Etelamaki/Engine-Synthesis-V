@@ -1,0 +1,10 @@
+1796734872760954403	data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734872764009940	
+1796734872766560966	data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\n\nOkay, the user wants me to translate \"Good morning, how are you?\" into German. Let me start by breaking down the components.\n\n\"Good morning\" in German is \"Mittwoch\" or \"Guten Tag\". Wait, \"good morning\" is \"Guten Tag\" in German"},"finish_reason":null}]}
+1796734872769021053	
+1796734872771623025	data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+1796734872773640706	
+1796734872775578746	data: {"id":"chatcmpl-16","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":19,"completion_tokens":64,"total_tokens":83,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0,"loop_passes":1}}
+1796734872777689337	
+1796734872779791579	data: [DONE]
+1796734872781956652	

@@ -1,0 +1,12 @@
+1796734873737226425	data: {"id":"chatcmpl-20","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734873740681817	
+1796734873742990369	data: {"id":"chatcmpl-20","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{"content":":\n"},"finish_reason":null}]}
+1796734873745646844	
+1796734873748086058	data: {"id":"chatcmpl-20","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\nOkay, the user wants a haiku about winter. Let me start by recalling the traditional haiku structure. It's 17 syllables,  and  5 syllables. So, 17-5-17. \n\n \n\nFirst, I need to think about winter elements."},"finish_reason":null}]}
+1796734873750556153	
+1796734873752865399	data: {"id":"chatcmpl-20","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+1796734873755156489	
+1796734873757482054	data: {"id":"chatcmpl-20","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":15,"completion_tokens":64,"total_tokens":79,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0,"loop_passes":1}}
+1796734873759243218	
+1796734873761163297	data: [DONE]
+1796734873763097317	

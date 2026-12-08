@@ -1,0 +1,5 @@
+rows=13 good=13 lanes=1 anom=0 bad=0
+GA2_agg(sum_of_lane_rates)=2805.1 band200_250=OVER_BAND
+GA2_peak=279.9 bar_ge200=PASS
+GA2_median_lane=279.9 mean_lane=215.8 band50_60=CHECK_vs_mean
+TTFT_ms min=49.7 max=3606.1 n=13

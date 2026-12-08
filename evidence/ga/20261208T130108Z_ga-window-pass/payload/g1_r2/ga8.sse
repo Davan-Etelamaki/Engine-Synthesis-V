@@ -1,0 +1,14 @@
+1796734873857414236	data: {"id":"chatcmpl-21","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734873859555393	
+1796734873861415512	data: {"id":"chatcmpl-21","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{"content":":\n"},"finish_reason":null}]}
+1796734873863394082	
+1796734873865344660	data: {"id":"chatcmpl-21","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\n:\n"},"finish_reason":null}]}
+1796734873867271408	
+1796734873869356283	data: {"id":"chatcmpl-21","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{"content":"\n\n</think>\n\nA leap year has 366 days, not 365."},"finish_reason":null}]}
+1796734873871176566	
+1796734873873097535	data: {"id":"chatcmpl-21","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+1796734873874986166	
+1796734873876971141	data: {"id":"chatcmpl-21","object":"chat.completion.chunk","created":1796734873,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":21,"completion_tokens":24,"total_tokens":45,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0,"loop_passes":1}}
+1796734873878750661	
+1796734873880771681	data: [DONE]
+1796734873882601286	

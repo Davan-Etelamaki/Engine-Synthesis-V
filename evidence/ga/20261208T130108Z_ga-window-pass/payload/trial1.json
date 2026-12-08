@@ -1,0 +1,1 @@
+{"id":"cmpl-1","object":"text_completion","created":1796734869,"model":"engine-synthesis","choices":[{"index":0,"text":" Paris, and the capital of France is","finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":8,"total_tokens":13,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}

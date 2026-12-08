@@ -1,0 +1,12 @@
+1796734878678535059	data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1796734878,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734878681861548	
+1796734878684033582	data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1796734878,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\n"},"finish_reason":null}]}
+1796734878686023032	
+1796734878687912169	data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1796734878,"model":"engine-synthesis","choices":[{"index":0,"delta":{"content":"\n\nA train leaves at 3pm traveling 60 mph. How far by 5pm?\n\nThe answer is: 120 miles.\n\n**Step-by-Step Explanation:**\n\n1. **Determine the time difference between 3pm and  5pm.**\n   - From"},"finish_reason":null}]}
+1796734878689773834	
+1796734878691737930	data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1796734878,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+1796734878693829705	
+1796734878695849858	data: {"id":"chatcmpl-6","object":"chat.completion.chunk","created":1796734878,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":32,"completion_tokens":64,"total_tokens":96,"accepted_prediction_tokens":9,"rejected_prediction_tokens":31,"loop_passes":1}}
+1796734878697818814	
+1796734878699760942	data: [DONE]
+1796734878701736651	

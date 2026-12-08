@@ -1,0 +1,12 @@
+1796734879737636306	data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1796734879,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734879741004679	
+1796734879743109173	data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1796734879,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\n\n"},"finish_reason":null}]}
+1796734879745454485	
+1796734879747804747	data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1796734879,"model":"engine-synthesis","choices":[{"index":0,"delta":{"content":"\n\nOkay, the user provided a prompt about \" Once upon a time, in a distant land,\" and I need to respond. Let me start by understanding the query. The user is asking for a response to the prompt \"Once upon a time, in a distant land.\" \n\nFirst, I should"},"finish_reason":null}]}
+1796734879749834897	
+1796734879751813352	data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1796734879,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+1796734879753861739	
+1796734879755721319	data: {"id":"chatcmpl-11","object":"chat.completion.chunk","created":1796734879,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":18,"completion_tokens":64,"total_tokens":82,"accepted_prediction_tokens":1,"rejected_prediction_tokens":15,"loop_passes":1}}
+1796734879757747300	
+1796734879759530099	data: [DONE]
+1796734879761431313	

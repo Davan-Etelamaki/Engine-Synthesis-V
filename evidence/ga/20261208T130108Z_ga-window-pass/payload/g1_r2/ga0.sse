@@ -1,0 +1,12 @@
+1796734872119841878	data: {"id":"chatcmpl-13","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734872121870948	
+1796734872123747932	data: {"id":"chatcmpl-13","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\n<think>\n\n"},"finish_reason":null}]}
+1796734872125554785	
+1796734872127358826	data: {"id":"chatcmpl-13","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[{"index":0,"delta":{"content":"\n\nThe capital of France is Paris."},"finish_reason":null}]}
+1796734872129084488	
+1796734872131481004	data: {"id":"chatcmpl-13","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+1796734872133288370	
+1796734872135484084	data: {"id":"chatcmpl-13","object":"chat.completion.chunk","created":1796734872,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":13,"completion_tokens":14,"total_tokens":27,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0,"loop_passes":1}}
+1796734872137488024	
+1796734872139175248	data: [DONE]
+1796734872140818025	

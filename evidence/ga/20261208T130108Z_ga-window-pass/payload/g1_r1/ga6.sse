@@ -1,0 +1,10 @@
+1796734870964455056	data: {"id":"chatcmpl-8","object":"chat.completion.chunk","created":1796734870,"model":"engine-synthesis","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+1796734870966494081	
+1796734870968453148	data: {"id":"chatcmpl-8","object":"chat.completion.chunk","created":1796734870,"model":"engine-synthesis","choices":[{"index":0,"delta":{"reasoning_content":"\nOkay, the user is asking to select the name from the 'users' table. Let me think about how to approach this.\n\nFirst, I need to determine the structure of the table. The user mentioned 'users', so I should check the database schema. Typically, a users table might have columns like '"},"finish_reason":null}]}
+1796734870970249895	
+1796734870972352694	data: {"id":"chatcmpl-8","object":"chat.completion.chunk","created":1796734870,"model":"engine-synthesis","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+1796734870974430050	
+1796734870976363546	data: {"id":"chatcmpl-8","object":"chat.completion.chunk","created":1796734870,"model":"engine-synthesis","choices":[],"usage":{"prompt_tokens":13,"completion_tokens":64,"total_tokens":77,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0,"loop_passes":1}}
+1796734870978254797	
+1796734870980254002	data: [DONE]
+1796734870982286106	
