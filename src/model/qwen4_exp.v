@@ -1412,8 +1412,9 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim in
 }
 
 // ES_DEBUG_TAPS=<dir>: eager-leg activation dumps for PB-2 per-layer receipts.
-// ES_DEBUG_TAP_STAGES=<comma globs> selects stages ('*' prefix/suffix wildcards;
-// default 'all'). Raw little-endian .bin per (step, stage) + taps.csv index.
+// ES_DEBUG_TAP_STAGES=<comma globs> selects stages (single-'*' prefix/suffix/
+// infix globs, e.g. `L*:boundary_hidden,final:*,mtp${s}:in`; default 'all').
+// Raw little-endian .bin per (step, stage) + taps.csv index.
 // Graph-captured steps never enter the pipeline (can_graph), so taps are
 // eager-only by construction. Zero effect when ES_DEBUG_TAPS is unset.
 // Era-3 boot #4 probes (PM seq 2979 band probe; QA band contract seq 3063:
@@ -1508,11 +1509,22 @@ fn (m &Qwen4ExpModel) tap_selected(stage string) bool {
 		if pat == stage {
 			return true
 		}
-		if pat.starts_with('*') && stage.ends_with(pat[1..]) {
-			return true
+		// General single-'*' glob: `prefix*suffix` (covers leading/trailing-only
+		// wildcards too, e.g. `L*:boundary_hidden` for whole-population bisection).
+		mut si := -1
+		for i in 0..pat.len {
+			if pat[i] == u8(`*`) {
+				si = i
+				break
+			}
 		}
-		if pat.ends_with('*') && stage.starts_with(pat[..pat.len - 1]) {
-			return true
+		if si >= 0 {
+			prefix := pat[..si]
+			suffix := pat[si + 1..]
+			if stage.len >= prefix.len + suffix.len && stage.starts_with(prefix) && stage.ends_with(suffix) {
+				return true
+			}
+			continue
 		}
 	}
 	return false
@@ -2281,6 +2293,9 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		final_eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
 		last_hidden := unsafe { voidptr(u64(m.act.hidden) + u64(sample_start) * u64(hidden_dim) * 2) }
 		mut head_in := voidptr(last_hidden)
+		// Boot-#5 bisect: trunk-end hidden feeding the final norm (QA required
+		// trunk-end/lm_head-input taps; binary dumps, bsz-tier rows × 2048 f16).
+		m.tap_stage('final:hidden_pre', last_hidden, sample_rows, hidden_dim, false)!
 		if !is_dense_arch && m.hc_slots.streams_f32 != unsafe { nil } && m.act.final_hc_norm_w != unsafe { nil } {
 			streams_tail := unsafe { &f32(u64(m.hc_slots.streams_f32) + u64(sample_start) * u64(hc_mult) * u64(hidden_dim) * 4) }
 			rc_col := cuda.hc_collapse_f16(streams_tail, m.act.final_hc_norm_w, m.act.final_hc_down_w, m.act.final_hc_up_w, final_eps, m.act.normed, i32(sample_rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
@@ -2298,6 +2313,8 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			}
 			head_in = m.act.normed
 		}
+		// Boot-#5 bisect: tensor actually fed to lm_head (final-norm/collapse out).
+		m.tap_stage('final:head_in', head_in, sample_rows, hidden_dim, false)!
 		if m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } {
 			lm_lin := LinearTensor{
 				w: m.act.lm_head_w
@@ -2317,6 +2334,10 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			if rc_cast != 0 {
 				return error('cast_f16_to_f32 failed: rc=${rc_cast}')
 			}
+			// Boot-#5: full lm_head output row in f16 (pre-cast) — lets payload
+			// forensics compare f16 NaN pattern vs the f32 `0x7FFFFFFF` seen in
+			// [logits]/taps (cast-canonicalization question, JA/QA).
+			m.tap_stage('final:logits_f16', m.act.logits_f16, sample_rows, vocab_size, false)!
 			// Era-3 probe (JA seq 2986): one-shot finiteness/argmax receipt of the
 			// real lm_head logits before sampling — separates garbage-from-upstream
 			// from a dead lm_head read on the all-`!` face.
@@ -2442,6 +2463,11 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			return error('MTP draft head not active')
 		}
 		if is_full_mtp {
+			// Boot-#5 bisect (JB loop-top refinement): raw draft-feed input before
+			// any draft-head transform. At s=0 this is the untouched trunk feed, so
+			// finite s=0 + NaN s>0 localizes origin inside the draft path; NaN s=0
+			// proves trunk-origin. Rows/dtype mirror `mtp${s}:hidden`.
+			m.tap_stage('mtp${s}:in', cur_hidden, bsz, hidden_dim, false)!
 			// MTP-P1 (registry 1.3a): advance cache position per draft step.
 			// RoPE reads m.kv_bufs.d_positions (run_qsa_attention_step), the
 			// QSA indexer reads m.kv_bufs.d_seqlens, and kv_append/attention
