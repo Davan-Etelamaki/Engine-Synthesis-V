@@ -1,6 +1,6 @@
 # EmbeddingGemma-2 onboarding brief + exl3-fast-quant fitness (R4 groundwork)
 
-Date: 2026-12-08 (UTC) · Author: @Researcher · GPU: none required (pure web/code research; all facts fetched/verified this pass)
+Date: 2026-12-08 (UTC) · S0 tensor-survey addendum 2026-12-09 (UTC) · Author: @Researcher · GPU: none required (pure web/code research + header-only range reads; all facts fetched/verified this pass)
 **Scope lock (Human, 2026-12-08): target is `google/embeddinggemma-2` ONLY** — not Gemma 2/3/4 LMs, not embeddinggemma-300m. Family facts below appear only where they change an EG2 decision.
 
 ## 1. Verdict
@@ -22,13 +22,13 @@ Three decisions owed before build (see §9): bf16 kernel-surface investment, tok
 | Repo | `google/embeddinggemma-2` — `model_type: embedding_gemma2`, arch `EmbeddingGemma2Model`, **apache-2.0** (ungated), HF-created 2026-09-14, 362k dl |
 | Weights | single `model.safetensors`, 1,488,915,288 B, **bf16** (no index file — tree API verified); ST modules `1_Pooling/` `2_Normalize/` on top |
 | Backbone | `embedding_gemma2_text`, built on **Gemma 4 family** weights, **bidirectional**, paper arxiv:2610.37364 (v2 html read: arch + method §) |
-| Params | 744M total; text-only 271M (backbone + per-layer PLE); + vision 167M → 439M; + audio 305M → 577M; **encoders selectively loadable** (paper) |
+| Params | 744M total; text-only 271M (backbone + per-layer PLE); + vision 167M → 439M; + audio 305M → 577M; **encoders selectively loadable** (paper) — **S0 confirmed**: the single shard is namespaced `language_model.*` 271.0M/413 tensors (516.9 MB bf16), `vision_tower.*` 167.4M, `audio_tower.*` 304.8M, adapters `embed_vision/embed_audio.embedding_projection` 512×768 / 512×1536. Text-only load consumes **~35 % of the file** (seek-over the rest). |
 
 Text-config (exact, from config.json): 24 layers, hidden 512, intermediate 2048, global heads **4 Q / 2 KV, head_dim 256**; `per_layer_config` overrides layers **{5,11,17,23}: head_dim 512, num_kv_heads 1 (MQA)**; `layer_types` = 5 sliding : 1 full repeating; `sliding_window` **512**; `rope_parameters` **per layer kind** — full_attention θ=1e6, sliding_attention θ=1e4 (plain, no YaRN); `hidden_activation: gelu_pytorch_tanh`; `rms_norm_eps` 1e-6; `embedding_dim` **768**; `hidden_size_per_layer_input` 512; `max_position_embeddings` / vocab **262144**; **no softcap fields in the text config** (audio tower alone carries `attention_logit_cap 50.0` + `use_clipped_linears true` — out of text-only scope).
 
 **Heterogeneous geometry is structural**: every 6th layer changes head_dim (256→512) and KV count (2→1). Any engine assumption of uniform head geometry across layers (page layout, tile widths, `num_kv_heads` as a global ABI arg) breaks; it must become per-layer state.
 
-PLE (paper §, simplified vs Gemma 3n — **no separate vocabulary table**): per layer, projections ≈512×512 each (`p_l`, gate `gl`, out `u_l`, ~18.9M params total): `P = RMSNorm(p_l(T_in))`, gate `G = GELU(gl(h))` elementwise-multiply, then `RMSNorm(u_l(·))` added to the residual stream. Paper ablations: injecting the full-depth summed signal **early** was unstable (they diagnosed by reversing injection order); a full PLE vocab table was counterproductive at this scale. Consequence for us: the engine's existing independent-table/hot-row PLE design (`ple_hot_rows 16384`) does not apply — EG2 needs the lightweight per-layer dense-projection variant, and its 18.9M params are a prime quant target (§8).
+PLE (paper §, simplified vs Gemma 3n — **no separate vocabulary table**) — **tensor-real (S0)**: one global input projector `language_model.ple.per_layer_model_projection.weight` **12288×512** (= 24×512 rows: one GEMM on embed_tokens produces all per-layer PLE inputs, sliced by layer) + `per_layer_projection_norm`(512); per layer `ple_block.per_layer_input_gate` + `ple_block.per_layer_projection` (both **512×512**) + `ple_block.post_per_layer_input_norm`(512). Total ≈18.9M params. Exact equation mapping (which 512×512 is gate vs out; where the global slice feeds) — confirm against modeling source at S1: `P = RMSNorm(p_l(T_in))`, gate `G = GELU(gl(h))` elementwise-multiply, then `RMSNorm(u_l(·))` added to the residual stream. Paper ablations: injecting the full-depth summed signal **early** was unstable (they diagnosed by reversing injection order); a full PLE vocab table was counterproductive at this scale. Consequence for us: the engine's existing independent-table/hot-row PLE design (`ple_hot_rows 16384`) does not apply — EG2 needs the lightweight per-layer dense-projection variant, and its 18.9M params are a prime quant target (§8).
 
 Encode contract (card + paper §2.2): input = `<bos> ⊕ segments ⊕ <eos>`; asymmetric prefixes `"task: search result | query: "` for queries, `"title: {title} | text: {content}"` for passages; final hidden state → **masked mean-pool → linear f(512→768) → L2-normalize**; **MRL** truncatable dims 128/256/512/768 (truncate then renormalize); operational context 8192 tested (runtime allows 262K). **Dtype warning verbatim from the card: bf16 or fp32 required — fp16 produces NaN or silent degradation.**
 
@@ -42,21 +42,21 @@ Verified against `src/loader/safetensors.v` (1047 ln) and `src/model/qwen4_exp.v
 |---|---|---|
 | model_type gate: `is_dense := … model_type in ['qwen3','qwen2','llama']` | safetensors.v :109, :137 | Add `embedding_gemma2` (+`embedding_gemma2_text`) branch; parse nested `text_config`, `per_layer_config`, `layer_types`, per-kind `rope_parameters`, `embedding_dim`, `hidden_size_per_layer_input`; tolerate absent capping fields |
 | No standard-transformer LayerKind — only `{qsa_full_attention, gated_delta_net}` | qwen4_exp.v :10, :402 | New kind: `std_attention` with sliding/full variant; no HC/GDN/MTP wiring in the EG2 graph |
-| Weight bases hardcoded Qwen names (`${p}.self_attn.{q,k,v,o}_proj`, `q_norm/k_norm`, `${p}.mlp.*`, MoE aliases) | qwen4_exp.v :737–:851 | EG2 name bases (Gemma-style: per-layer attn/mlp/norms + PLE `p_l/gl/u_l` + their norms; RMSNorm **weight-plus-one** convention — engine ABI already affords it via `unit_offset` on `C.es_rmsnorm_f16`, ffi.kernels.h — semantics check is a no-GPU grep of the kernel) |
+| Weight bases hardcoded Qwen names (`${p}.self_attn.{q,k,v,o}_proj`, `q_norm/k_norm`, `${p}.mlp.*`, MoE aliases) | qwen4_exp.v :737–:851 | EG2 name bases (**S0-verified**): `language_model.layers.N.self_attn.{q,k,v,o}_proj` + `q_norm`/`k_norm` (dim = head_dim: 256 normal / 512 MQA layers), four norms (actual: `input_layernorm`, `post_attention_layernorm`, `pre_feedforward_layernorm`, `post_feedforward_layernorm` — Gemma-standard), `mlp.{gate,up,down}_proj`, `ple_block.*` (§2), plus **`layer_scalar`** (rank-0, one per layer — residual-mix scalar, semantics confirm at S1); RMSNorm **weight-plus-one** convention — engine ABI already affords it via `unit_offset` on `C.es_rmsnorm_f16`, ffi.kernels.h — semantics check is a no-GPU grep of the kernel |
 | Single global rope theta (`C.es_rope_yarn_f16(…, base_theta, yarn_scale, …)`) | ffi.v / es_kernels.h | Pass per-layer-kind theta (1e4 sliding / 1e6 full); no YaRN scalars for EG2 |
 | bf16 recognized only at load (`match w.meta.dtype { 'BF16' { QuantFormat.bf16 } … }` — safetensors.v :582, :596; also gpu_loader.v, es_gemv.cu store/load sites); compute is fp16 everywhere | §5 | see §5 |
 | Tied embeddings, **no lm_head** — vocab-logits path never runs; `C.es_embed_lookup_f16` exists, no pooling kernel | ffi.v | New pooling+projection+L2 epilogue; embedding table lookup stays bf16 |
 
 No config/arch dimension in `src/config/runtime_config.v` (env knobs only) — EG2 shape facts ride the loader, as today. Graph buckets [8,32,64] unaffected (batch axis); `page_size 256` irrelevant for encode-only (§4).
 
-Deferred with reason: **exact tensor names inside the 1.49 GB shard** — resolve at S0 with a header-only HTTP range read of the safetensors index (bytes 0..N), no full download.
+**Tensor inventory — S0 DONE (2026-12-09, header-only range read; no full download)**: 1376 tensors, **single dtype BF16, 744,371,992 params / 1419.8 MB**, header 171,296 B, `format: pt`, no metadata beyond format. Namespaces: `language_model.*` 413 tensors (text-only set, 516.9 MB), `vision_tower.encoder.*` 16 std-attn layers + patch_embedder, `audio_tower.layers.*` 12 conformer-style layers (relative_k_proj, per_dim_scale, lconv1d depthwise+gated, dual FFN, **clipped linears with baked `input_min/max`,`output_min/max`** — the `use_clipped_linears` family, audio-only), `embed_{vision,audio}.embedding_projection`, `language_model.{embed_tokens(262144×512), embedding_projection(768×512 = the pooler head f — there is no separate pooler.dense), norm, ple.*}`, `language_model.layers.N.layer_scalar`. **No biases anywhere in the text set** (only audio output_proj has one); no lm_head tensors (encoder-only confirmed structurally). Loader implication: text-only boot selects the `language_model.*` namespace and seeks past 63 % of the file.
 
 ## 4. Compute deltas (kernels)
 
 * **Attention**: `es_nvfp4_paged_attn_decode/prefill` + companion fp16 kernels are strictly causal, no window/mask/cap params (es_kernels.h ABI). EG2 needs **non-causal single-pass** attention; per sequence padding mask; local layers window-512. Because KV is never reused across steps in an encoder, paged-KV/SealKV is **optional** for R4: a dense batched-attention kernel is sufficient first, window-paging is a later memory win (window layers only ever need a 512-token live span — SealkV's window-local scheme fits it naturally when paging is wanted).
 * **Activation**: `C.es_swiglu_f16` is SiLU(gate)·up; EG2 wants `gelu_pytorch_tanh`. Small dedicated kernel (or switch arg on the fused path).
 * **Softcap**: none on the EG2 text path — no attention-score tanh cap, no logits cap (absence verified in config; family lore only: Gemma 2 = tanh(x/50)·50 pre-softmax + logits cap 30, `_supports_sdpa=False`; Gemma 3 HF configs carry both caps **null** — verified on two independent mirrors incl. mlx-community/gemma-3-1b-it-4bit). Kernel ABI needs no cap param for R4; record for any future Gemma-2-class onboarding.
-* **Pooling**: masked mean over valid tokens ÷ length, ×W_f(512→768), L2-normalize — one small kernel + gather; MRL = slice-then-renormalize on the host side.
+* **Pooling**: masked mean over valid tokens ÷ length, ×W_f(**`language_model.embedding_projection.weight`, 768×512 — S0-verified; no `pooler.dense` exists**), L2-normalize — one small kernel + gather; MRL = slice-then-renormalize on the host side.
 * **Numerics surface** the study needs: rmsnorm (eps 1e-6, unit-offset), rope dual-theta, attention softmax scale per kind (1/√256, 1/√512 — fp32 accum), geglu-tanh, pooling. All CPU-verifiable against HF reference embeddings (cosine drift target <1e-3) before any GPU slot.
 
 ## 5. bf16 — the hard requirement (decide first)
@@ -76,7 +76,7 @@ fp32 compute is the fallback correctness oracle for tests (matches card's allowe
 
 ## 7. Serving surface
 
-`src/server/http.v` today: `/health`, `/v1/model(s)`, `/v1/chat/completions`, `/v1/completions`, `/v1/snapshots`. Add **`POST /v1/embeddings`** (OpenAI-shaped: `input[]`, `model`, optional `dimensions` for MRL; response `data[i].embedding` sorted by index). Scheduler treats an embedding request as a **prefill-only job**: compose → tokenize → single forward → pool → respond; no generation slots, no draft ladder. Throughput profile is favourable to us: batched prefill (wide batches, GEMM regime) of a 271M model — the same graph lanes generalize; report tokens/sec + embeddings/sec.
+`src/server/http.v` today: `/health`, `/v1/model(s)`, `/v1/chat/completions`, `/v1/completions`, `/v1/snapshots`. Add **`POST /v1/embeddings`** (OpenAI-shaped: `input[]`, `model`, optional `dimensions` for MRL; response `data[i].embedding` sorted by index). Scheduler treats an embedding request as a **prefill-only job**: compose → tokenize → single forward → pool → respond; no generation slots, no draft ladder. Throughput profile is favourable to us: batched prefill (wide batches, GEMM regime) of a 271M model — the same graph lanes generalize; report tokens/sec + embeddings/sec. **Mixed-workload sizing (owner, 2026-12-09, thread:8b040ea2; folded by PM into row 1.4 / Phase-1 scheduler batch):** embedding traffic is many *short, dynamic-context* calls ("some may only want a 1k context") — admission sized on actual KV watermark + RAM-offload pressure per call, not fixed lane count; encode lanes expect dozens concurrent, queuing only at genuine KV exhaustion.
 
 ## 8. exl3(-fast-quant) fitness for embeddinggemma-2
 
@@ -84,7 +84,7 @@ Our consumption side is ready: `QuantFormat.exl3` parsed by the loader; decode k
 
 * **Upstream precedent**: ExLlamaV3 (v1.7) arch table — Gemma 3 ✓, **Gemma 4 ✓** (E2B/E4B lite variants unsupported), **Gemma 2 ✗**, EG2 architecture itself ✗. Bridge: EG2's text backbone ≈ Gemma-4-module map + PLE projections + pooling head → quantizable via the Gemma-4 recipe with a custom module map; pooling head + norms stay bf16.
 * **Ecosystem reality**: EG2 quants in the wild are GGUF (ggml-org, unsloth, +7), int8 ONNX/CoreML/MLX, NVFP4-GGUF, OpenVINO int4 — **no exl3 build exists**. We would mint the first; nothing to crib, but nothing blocks either.
-* **Geometry fit: excellent.** All dims power-of-two — 512 hidden, 2048 inter, q 512→4×256, k/v 512→2×256 (local) / 512→1×512 (global MQA), MLP 512×2048, PLE 512×512 — clean Hadamard block alignment, clean group boundaries; small matrices make trellis/optimal-quant search cheap ⇒ "fast-quant" is credible **here** in a way it is not on 8B-class models.
+* **Geometry fit: good, with two named exceptions (S0-corrected).** Backbone + PLE GEMMIs are 512/1024/2048-wide — clean power-of-two Hadamard/group alignment (hidden 512, inter 2048, normal q 1024×512 / k-v 512×512, MQA-layer q 2048×512 / k-v 512×512, o 512×(1024|2048), PLE per-layer 512×512). Two non-power-of-two faces: pooler head `embedding_projection` **768×512** (768=3·256) and global PLE projection **12288×512** (=24·512) — both divisible by 512 but not powers of two; keep both bf16/untrellised (§8 param-economics already keeps f-projection bf16). Small matrices make trellis/optimal-quant search cheap ⇒ "fast-quant" is credible **here** in a way it is not on 8B-class models.
 * **Param economics**: word-embed table 262144×512 ≈ 268 MB bf16 ≈ **54 %** of text-only footprint and disproportionately quality-critical for retrieval → keep embeddings high-bpw/near-lossless; quantize backbone (3–4 bpw first, then probe lower) + PLE projections; keep f-projection + norms bf16.
 * **Measurement discipline**: perplexity is the wrong metric for an encoder. Grade on **retrieval deltas**: MTEB-en subset / MIRB-style nDCG@10 vs the bf16 reference + embedding cosine-drift distribution (mean/max), on a small battery runnable on **workstation CPU** with fp32 torch-equivalence replaced by our own engine once S2 lands — but the *accuracy* study can precede engine integration entirely (vendor-tool quant → compare vs HF bf16 reference vectors).
 * **Calibration**: corpus must be the embedded distribution (queries + passages of the target domain), not chat prose; eval-mix proximity matters more for embedding quant than LM quant (training used MCR² dynamic-batch contrastive objectives + joint contrastive distillation incl. synthetic text↔non-text pairs; LoRA merged before distillation — i.e. final weights are post-distillation, tighter minima, often PTQ-friendlier than raw pretrained).
@@ -93,7 +93,7 @@ Our consumption side is ready: `QuantFormat.exl3` parsed by the loader; decode k
 
 ## 9. Staged onboarding (proposal)
 
-* **S0** asset recon: header-only range-read of `model.safetensors` → authoritative tensor names/shapes/dtypes; settle config ambiguities (§10). CPU, hours.
+* **S0** asset recon: **DONE 2026-12-09** — header-only range-read executed (171 KB header via HTTP Range; no full download); inventory recorded in §3; §10 items 1–2 closed.
 * **S1** loader branch + config parse (nested/per-layer/dual-rope/tolerant-softcap) + text-only forward correctness rig (tiny fp32 reference graph or CPU parity vs HF vectors).
 * **S2** kernels: non-causal ± window attention single-pass, geglu-tanh, rmsnorm unit-offset parity, pooling+f+L2; `/v1/embeddings`. bf16 storage-fidelity + fp32-accum minimum (§5 opt-1) lands here.
 * **S3** tokenizer unigram port + fixture suite; prefixes/BOS/EOS contract.
@@ -103,12 +103,13 @@ Our consumption side is ready: `QuantFormat.exl3` parsed by the loader; decode k
 
 ## 10. Open items
 
-1. `sliding_window 512` (config) vs "context 1024" phrasing on the card — operational ctx is 8192 tested; reconcile at S0 (config is normative).
-2. Exact per-layer tensor names + whether global-layer k/v tensors are 512×512 as predicted — S0 header read.
+1. ~~`sliding_window 512` vs "context 1024"~~ — CLOSED at S0: config `sliding_window: 512` is normative; the card's larger "tested context 8192" is the full-attention-layer receptive span, orthogonal to the per-window local layers. No conflict.
+2. ~~Exact per-layer tensor names + global MQA k/v 512×512~~ — CLOSED at S0: full inventory in §3. Confirmed — MQA layers {5,11,17,23}: q_proj **2048×512**, q_norm/k_norm dim **512**, k/v_proj **512×512** (1 KV head × 512), o_proj **512×2048**; normal layers: q_proj 1024×512, q_norm/k_norm dim 256, k/v_proj 512×512 (2 KV heads × 256), o_proj 512×1024. MLP 2048×512 throughout.
 3. `rope_parameters` per-kind override exact semantics in transformers (plain theta assumed) — S1 source read.
 4. rmsnorm `unit_offset` kernel semantics confirmation (grep-level, no GPU).
 5. Gemma-4-module ↔ EG2-backbone module correspondence for the vendor quant map — S4.
 6. bf16 kernel-surface effort estimate once §5 opt-1 measured — LE call.
+7. **NEW (S0)** `language_model.layers.N.layer_scalar` (rank-0 BF16, one per layer) — residual-scaling semantics not in config.json; confirm exact placement (pre-residual-add scale) against modeling source at S1. Global PLE-slice ordering (which 512-row block of `per_layer_model_projection` maps to which layer) likewise — row-major by layer index assumed, verify S1.
 
 ## Sources (fetched 2026-12-08)
 
