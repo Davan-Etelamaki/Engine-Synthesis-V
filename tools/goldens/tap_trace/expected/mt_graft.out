@@ -1,0 +1,11 @@
+MODE GOLDEN windows=1 golden_segments=1 (ordinal pairing)
+NOTE w0 in_norm@0: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@0: prefill_min=1 gold_rows=2 cov_min=1 viol_pf=false viol_dec=false
+buckets prefill early/mid/frontier viol=0/0/0 min=1/1/1
+buckets decode  early/mid/frontier viol=0/0/0 min=1/1/10
+bonus_257vsPrefill rows=256 viol=1 min=-0.6 (report-only)
+engine_extra_rows=257 primaries=1 cos_rows=1 trace_lines=3
+stage in_norm: gold_rows=2 viol_layers=0
+stage attn_out: gold_rows=0 viol_layers=0
+stage boundary_hidden: gold_rows=0 viol_layers=0
+MODE GOLDEN CLEAN
