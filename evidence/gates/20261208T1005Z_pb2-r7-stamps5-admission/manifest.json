@@ -1,0 +1,104 @@
+{
+  "schema": 1,
+  "supports": {
+    "thread": "thread:8b040ea2-2708-4a35-8fa8-6f04df976b24",
+    "decisions": [
+      "PB-2 ratified CLOSED (PM seq 1694); this pack is the r7-side evidence-admission layer for the regime finding",
+      "alignment-chain wording ratified verbatim (PM, message:b7b05754-c717-4e52-ba03-55260fe48a43)",
+      "LE re-tap-smoke refiled under determinism corroboration (LE concurrence)"
+    ]
+  },
+  "classification": "evidence-admission record (explicit four-element provenance disclosure + six-copy pt=256 convergence annex), NOT a freshly measured pack",
+  "provenance": {
+    "host": "ws workstation checkout (sampled from .scratch/qa/stamps5, QA-owned, read-only by BA)",
+    "tz": "UTC",
+    "run_window_utc": "batch spans pre-admission r7 finals-era runs; admission recomputation performed 2026-12-08 UTC",
+    "git_pin": "n/a (finals-mode variant; no traced binaries admitted)",
+    "binary_hashes": {
+      "runner_fix_sha256": "d9c8e977717b8d3b845312d3b53be35ef1231c09a6e877a83a7fd6c66526fc56",
+      "note": "forward-dated runner hardening - element 4 of the disclosure"
+    },
+    "tool_provenance": "finals-mode PB-2 runner variants (era-attributed by content; runner names evolve in place)",
+    "knobs": {
+      "prompt_tokens": "256 on every admitted row",
+      "families": "lp1 (4 rows), lp3 (2 rows), a_exhibit determinism pair, stamps2 combined ledger"
+    }
+  },
+  "grading": "BA recomputation annex: six ledgers across three batches byte-identical within family (lp1 x3 = 1b6af771d0d72b28a563d068e36fe9f8e2534f0d8f91ce013287f7bf6e84832e; lp3 x2 = dd7da985ab3b48422f5e5844b0240aae3b1c05aeb5868c80164946d4a604f5cb; a_exhibit x2 = aed4ff595e48a460d3afea8ab1421fce10a27a33e64d284fa4f4aca6dce6d1ee; stamps2 combined = 001cff23767be3a604a2da63df58f60b65e0b0c00e6c4b189c17575a66e7975e); full texts tracked in payload/ledgers_*/receipt.tsv",
+  "external_refs": [
+    "PM admission-wording ratification message:b7b05754-c717-4e52-ba03-55260fe48a43",
+    "PM PB-2 closure (seq 1694)"
+  ],
+  "backup_blobs": [
+    {
+      "name": "stamps2 corpus (26,654 files, ~2.6 GB)",
+      "sha256": "indexed by payload/stamps2_manifest_sha256.txt (digest 78630a2e3fe2f204f68630ad9324df961e81e38ce702e1f583e5d25d15288907)",
+      "bytes": 2665400000,
+      "note": "PM-verified backup root, zero truncated files, receipt.tsv intact"
+    }
+  ],
+  "backup_root": "$REPOS_ROOT/esv-evidence-backup/stamps2-20261208/",
+  "durable_backup_root": "$REPOS_ROOT/esv-evidence-backup/stamps2-20261208/",
+  "excluded_from_pack": [
+    "companion exhibit side-files (probe/req/serve) - remain in .scratch/qa/stamps5 working set and stamps2 backup root",
+    "dry/ and dry2/ full run dirs (only aligned receipts admitted)"
+  ],
+  "supersedes_paths": [],
+  "retention": "indefinite (provenance-disclosure layer for a closed gate)",
+  "files": {
+    "ledgers_dry_lp3_aligned/receipt.tsv": {
+      "sha256": "dd7da985ab3b48422f5e5844b0240aae3b1c05aeb5868c80164946d4a604f5cb",
+      "bytes": 830
+    },
+    "ledgers_stamps2_lp1_aligned/receipt.tsv": {
+      "sha256": "1b6af771d0d72b28a563d068e36fe9f8e2534f0d8f91ce013287f7bf6e84832e",
+      "bytes": 916
+    },
+    "ledgers_dry_lp1_aligned/receipt.tsv": {
+      "sha256": "1b6af771d0d72b28a563d068e36fe9f8e2534f0d8f91ce013287f7bf6e84832e",
+      "bytes": 916
+    },
+    "ADMISSION.md": {
+      "sha256": "3627d27a53ee9d0cdc64e05a76f94535eb82fac16cf8b86f7be99dea2ffdf127",
+      "bytes": 4938
+    },
+    "ledgers_stamps2_lp3_aligned/receipt.tsv": {
+      "sha256": "dd7da985ab3b48422f5e5844b0240aae3b1c05aeb5868c80164946d4a604f5cb",
+      "bytes": 830
+    },
+    "STEP_METHOD.txt": {
+      "sha256": "7f28ab0cf4f6c82b01fc766502b629e10040026330c5a1177fb892a8a4396712",
+      "bytes": 2640
+    },
+    "ledgers_stamps2/receipt.tsv": {
+      "sha256": "001cff23767be3a604a2da63df58f60b65e0b0c00e6c4b189c17575a66e7975e",
+      "bytes": 1789
+    },
+    "ledgers_dry2_lp3/receipt.tsv": {
+      "sha256": "dd7da985ab3b48422f5e5844b0240aae3b1c05aeb5868c80164946d4a604f5cb",
+      "bytes": 830
+    },
+    "ledgers_dry_a_exhibit/receipt.tsv": {
+      "sha256": "aed4ff595e48a460d3afea8ab1421fce10a27a33e64d284fa4f4aca6dce6d1ee",
+      "bytes": 43
+    },
+    "ledgers_dry2_lp1/receipt.tsv": {
+      "sha256": "1b6af771d0d72b28a563d068e36fe9f8e2534f0d8f91ce013287f7bf6e84832e",
+      "bytes": 916
+    },
+    "ledgers_stamps2_a_exhibit/receipt.tsv": {
+      "sha256": "aed4ff595e48a460d3afea8ab1421fce10a27a33e64d284fa4f4aca6dce6d1ee",
+      "bytes": 43
+    },
+    "stamps2_manifest_sha256.txt": {
+      "sha256": "78630a2e3fe2f204f68630ad9324df961e81e38ce702e1f583e5d25d15288907",
+      "bytes": 2701666
+    }
+  },
+  "path_convention": "files keys are relative to payload/",
+  "artifact_notes": {
+    "stamps2_manifest_sha256_txt": "2,701,666 B corpus index (26,654 entries) tracked so the pack is self-verifying against the backup root",
+    "STEP_METHOD_txt": "7-column receipt.tsv method capture; sha 7f28ab0cf4f6c82b01fc766502b629e10040026330c5a1177fb892a8a4396712 verified"
+  },
+  "custody": "all 12 payload files copied from the ws working set and hashed in-pack; manifest hashes recomputable from tracked files before citing"
+}

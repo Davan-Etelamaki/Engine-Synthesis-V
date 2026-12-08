@@ -1,0 +1,33 @@
+PB-2 stamps run-5 — step-numbering semantics & attribution (Lead Engineer, 2026-12-08, resolves LA item 2 / QA join precondition)
+
+STEP COUNTER: GLOBAL-MONOTONIC per server lifetime.
+- Code: src/model/qwen4_exp.v — `m.tap_step` is incremented at exactly ONE site, top of
+  `forward_step` (qwen4_exp.v:1683); no reset/assignment elsewhere (grep `tap_step =` -> none).
+  forward_step runs once per engine pass (prefill = 1, decode = 1 per spec-draft round), so step
+  ids ascend 1..N across ALL requests on a leg; per-leg maxima: lp1=170, lp3=82.
+- Arithmetic closure: bin/classes per step = 28 layers x {in_norm, attn_out, boundary_hidden} = 84.
+  lp1: 170 x 84 = 14,280 = taps.csv rows = files on disk. lp3: 82 x 84 = 6,888. Exact.
+  => filenames `<step>_<layer>_<stage>.bin` are globally unique per leg dir; QA (stage,step)
+  join is sound WITHOUT filename bump; no silent overwrite occurred in run 5.
+- moe_out: seam emits zero rows (verified: `grep -c ':moe_out' taps.csv` = 0). Skip-list symmetric
+  on golden side (driver pins same 84-class universe; golden-extra stages dropped). Pinned deviation.
+
+PRIMARY ATTRIBUTION (step_ranges.tsv): anchors = step ids carrying a rows==256 `*:in_norm`
+(prefill of a 256-token aligned prompt). Windows = consecutive anchor ranges; exact window step
+count = in_norm_rows / 28. Graded primaries = windows >= 40 steps, ordered per banked receipts:
+- lp1_aligned: fib = 39..82 (44 steps), fib_rw2 = 83..126 (44), fib_rw3 = 127..170 (44).
+  Anchor 37..38 = final mod-256 alignment probe (mt=1) — excluded from grading rows.
+- lp3_aligned: fib = 39..82 (44 steps); anchor 37..38 = alignment probe.
+Steps 1..36 = alignment-probe ladder (pt<256, no anchors) — probes never enter jsonl per QA contract.
+
+TRACE SEEDS: engine serve logs emit NO rewind/cache marker (vocabulary scan: zero hits for
+rewind/forced/rollback/prefix/reuse/hit) => lp1 rewind_event rows are RECEIPT-DERIVED: banked
+rows fib_rw2 + fib_rw3 are identical-prompt back-to-back forces by construction ->
+{"kind":"rewind_event","forced":true} x2, positions after leg_meta. Basis noted for QA contract
+amendment. leg_meta latched: lp1 loop_passes=1, lp3 loop_passes=3, a_exhibit loop_passes=1.
+
+PRODUCER SCHEMA CONFORMANCE: 7-col receipt.tsv (leg, id, http, time, pt, ct, pt_mod256) at root
++ per-leg splits (22/20/1 = 43); a_exhibit printf fused-row defect FIXED in wrapper vNext
+(routed through send(), mt=64) — run-5 root file retains the fused row (col 3 = "200 0.349149",
+cols 5-7 NA) and the per-leg a_exhibit split inherits it; positional classifiers should treat
+that single row leniently or exclude a_exhibit (ungraded).
