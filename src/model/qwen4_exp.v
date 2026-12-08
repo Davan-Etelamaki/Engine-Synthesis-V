@@ -5,6 +5,7 @@ import cuda
 import loader
 import math
 import multimodal
+import os
 
 pub enum LayerKind {
 	gated_delta_net
@@ -357,6 +358,14 @@ pub mut:
 	loop_state     LoopPassState
 	mtp_head       MtpHeadDesc
 	graph_runner   cuda.GraphBucketRunner
+pub mut:
+	// ES_DEBUG_TAPS dump seam (PB-2 per-layer receipts). Unset env => zero
+	// executable-line change: every tap site is behind `m.tap_dir.len > 0`.
+	tap_dir     string
+	tap_sel     []string // stage-name globs ('*' prefix/suffix); empty when tap_all
+	tap_all     bool
+	tap_checked bool
+	tap_step    int
 }
 
 pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, card_gib f64) !Qwen4ExpModel {
@@ -1194,6 +1203,78 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim in
 	}
 }
 
+// ES_DEBUG_TAPS=<dir>: eager-leg activation dumps for PB-2 per-layer receipts.
+// ES_DEBUG_TAP_STAGES=<comma globs> selects stages ('*' prefix/suffix wildcards;
+// default 'all'). Raw little-endian .bin per (step, stage) + taps.csv index.
+// Graph-captured steps never enter the pipeline (can_graph), so taps are
+// eager-only by construction. Zero effect when ES_DEBUG_TAPS is unset.
+fn (mut m Qwen4ExpModel) ensure_taps() {
+	if m.tap_checked {
+		return
+	}
+	m.tap_checked = true
+	dir := os.getenv_opt('ES_DEBUG_TAPS') or { '' }
+	if dir.len == 0 {
+		return
+	}
+	m.tap_dir = dir
+	os.mkdir_all(dir) or {}
+	sel := os.getenv_opt('ES_DEBUG_TAP_STAGES') or { 'all' }
+	if sel == 'all' {
+		m.tap_all = true
+		return
+	}
+	for pat in sel.split(',') {
+		p := pat.trim_space()
+		if p.len > 0 {
+			m.tap_sel << p
+		}
+	}
+	mut fh := os.create('${dir}/taps.csv') or { return }
+	fh.writeln('stage,step,file,rows,dtype') or {}
+	fh.close()
+}
+
+fn (m &Qwen4ExpModel) tap_selected(stage string) bool {
+	if m.tap_all {
+		return true
+	}
+	for pat in m.tap_sel {
+		if pat == stage {
+			return true
+		}
+		if pat.starts_with('*') && stage.ends_with(pat[1..]) {
+			return true
+		}
+		if pat.ends_with('*') && stage.starts_with(pat[..pat.len - 1]) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (mut m Qwen4ExpModel) tap_stage(stage string, src voidptr, rows int, dim int, is_f32 bool) ! {
+	if m.tap_dir.len == 0 || src == unsafe { nil } || rows <= 0 || dim <= 0 || !m.tap_selected(stage) {
+		return
+	}
+	elem_sz := if is_f32 { 4 } else { 2 }
+	nbytes := u64(rows) * u64(dim) * u64(elem_sz)
+	mut buf := []u8{len: int(nbytes)}
+	rc := m.streams.dma_d2h_sync(buf.data, src, nbytes)
+	if rc != 0 {
+		return error('tap d2h for ${stage} failed: rc=${rc}')
+	}
+	slug := stage.replace(':', '_')
+	fname := '${m.tap_dir}/${m.tap_step}_${slug}.bin'
+	os.write_bytes(fname, buf) or { return error('tap write ${fname} failed') }
+	mut cf := os.open_append('${m.tap_dir}/taps.csv') or {
+		return
+	}
+	dt := if is_f32 { 'f32' } else { 'f16' }
+	cf.writeln('${stage},${m.tap_step},${slug}.bin,${rows},${dt}') or {}
+	cf.close()
+}
+
 fn (m &Qwen4ExpModel) write_fp16_slot(phys int, val int, stage int) {
 	// Directed 4-byte H2D into the global (phys-indexed) page_fp16_slot table;
 	// a contiguous overwrite cannot scatter it, so each assignment is its own copy.
@@ -1433,6 +1514,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			}
 		}
 
+		if !batch.dry_run {
+			m.tap_stage('L${l.idx}:in_norm', m.act.normed, rows, hidden_dim, false)!
+		}
 		if l.kind == .gated_delta_net {
 			gdn_n++
 			staged_mode := if batch.staged_gdn && m.cfg.gdn_staged { i32(1) } else { i32(0) }
@@ -1481,6 +1565,13 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			qsa_layer_idx++
 		}
 
+		if !batch.dry_run {
+			if l.kind == .gated_delta_net {
+				m.tap_stage('L${l.idx}:gdn_out', m.act.normed, rows, hidden_dim, false)!
+			} else {
+				m.tap_stage('L${l.idx}:attn_out', m.act.normed, rows, hidden_dim, false)!
+			}
+		}
 		if l.has_hc_mix && !is_dense_arch {
 			gr_n++
 			if batch.dry_run {
@@ -1518,6 +1609,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					cuda.rmsnorm_f16(m.act.hidden, lw.post_norm_w, unsafe { nil }, m.act.normed, i32(rows), i32(hidden_dim), eps, 0, 0, m.streams.compute)
 				}
 				m.run_moe_exl3_block(lw, 'layer ${l.idx}', rows, hidden_dim, moe_inter_dim, shared_inter_dim, num_experts, top_k, prune)!
+				if !batch.dry_run {
+					m.tap_stage('L${l.idx}:moe_out', m.act.moe_out, rows, hidden_dim, false)!
+				}
 			}
 			if l.has_hc_mix && !is_dense_arch {
 				if batch.dry_run {
@@ -1561,11 +1655,26 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				}
 			}
 		}
+		if !batch.dry_run && m.tap_dir.len > 0 {
+			if l.has_hc_mix && !is_dense_arch && lw.attn_hc_norm_w != unsafe { nil } && m.act.residual != unsafe { nil } {
+				rc_tb := cuda.hc_collapse_f16(m.hc_slots.streams_f32, lw.attn_hc_norm_w, lw.attn_hc_down_w, lw.attn_hc_up_w, eps, m.act.residual, i32(rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+				if rc_tb != 0 {
+					return error('layer ${l.idx} tap boundary collapse failed: rc=${rc_tb}')
+				}
+				m.tap_stage('L${l.idx}:boundary_hidden', m.act.residual, rows, hidden_dim, false)!
+			} else {
+				m.tap_stage('L${l.idx}:boundary_hidden', m.act.hidden, rows, hidden_dim, false)!
+			}
+		}
 	}
 	return gdn_n, qsa_n, moe_n, gr_n
 }
 
 pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
+	m.ensure_taps()
+	if m.tap_dir.len > 0 {
+		m.tap_step++
+	}
 	if batch.token_ids.len == 0 {
 		return error('forward_step requires at least 1 token')
 	}
@@ -2070,6 +2179,9 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					cb: m.act.lm_head_cb
 					global_sc: m.act.lm_head_gsc
 				}
+				if !dry_run {
+					m.tap_stage('mtp${s}:hidden', m.mtp_head.next_hidden, bsz, hidden_dim, false)!
+				}
 				rc_lm := m.run_linear(m.mtp_head.next_hidden, lm_lin, m.act.logits_f16, bsz, hidden_dim, vocab_size)
 				if rc_lm != 0 {
 					return error('mtp lm_head failed: rc=${rc_lm}')
@@ -2077,6 +2189,9 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 				rc_cast := cuda.cast_f16_to_f32(m.act.logits_f16, m.mtp_head.logits_buf, i32(bsz * vocab_size), m.streams.compute)
 				if rc_cast != 0 {
 					return error('mtp cast_f16_to_f32 failed: rc=${rc_cast}')
+				}
+				if !dry_run {
+					m.tap_stage('mtp${s}:logits', m.mtp_head.logits_buf, bsz, vocab_size, true)!
 				}
 				rc_samp := cuda.sample_top_k_p(m.mtp_head.logits_buf, unsafe { nil }, unsafe { nil }, m.mtp_head.draft_tok_buf, unsafe { nil }, i32(bsz), i32(vocab_size), 0, f32(0.0), i32(1), f32(1.0), f32(1.0), f32(0.0), f32(0.0), u64(s + 1), m.streams.compute)
 				if rc_samp != 0 {
