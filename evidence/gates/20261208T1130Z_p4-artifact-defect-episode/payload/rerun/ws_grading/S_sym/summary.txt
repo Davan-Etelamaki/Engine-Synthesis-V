@@ -1,0 +1,8 @@
+== convergence (sequential re-runs, mt=64) ==
+p160 r1 5df3fd1763858ce2 64	length
+p160 r2 5df3fd1763858ce2 64	length
+p160 r3 5df3fd1763858ce2 64	length
+p384 r1 f0dc600e90169e04 64	length
+p384 r2 d915e2f43735070f 64	length
+p384 r3 74bb73b7d43b2926 64	length
+== burst-6 identical p127 (mt=40, concurrent) ==

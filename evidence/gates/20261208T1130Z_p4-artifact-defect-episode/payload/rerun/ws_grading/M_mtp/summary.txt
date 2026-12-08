@@ -1,0 +1,3 @@
+TRIAL_OK ct=8 fin=length bytes=31
+ROUNDS_UNSTABLE=0 passes=2
+ANOMALY_GREP_CLEAN

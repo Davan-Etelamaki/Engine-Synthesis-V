@@ -1,0 +1,21 @@
+BA independent trail-level cross-check of LA graded table + PM re-grade — P4/Mode-S rerun 20261208T11:27Z-11:48Z sm89-host :18891
+Method: shell/awk/jq on sm89-host-harvested trails (~/.scratch_la/p4_out -> read-only tar pipe) + ws .scratch/la/p4/out copy; no runner-log trust.
+
+1. CORPUS GRID (14 prompts x 64 tok, temp0, graphs-ON):
+   BA census: 10 MATCH / 4 DIFF; diff prompts: p127 p129 p160 p384
+   LA/PM ruled: 10 MATCH / 4 DIFF = p127 p129 p160 p384 (boundary/frontier-spanning).
+
+2. DIRECTION PROOF (attractor identity):
+   landing det.tsv: 3/3 rows STABLE (p127 4258ebb75c1cf804, p129 0b1a63714cda98ec, p255).
+   comparator det.tsv: p127 UNSTABLE 4258ebb75c1cf804->520da996f28c79f4, p129 UNSTABLE 0b1a63714cda98ec->639d65bedc75985e.
+   Trail fact: comparator FIRST-run hashes equal landing STABLE hashes -> landing stable attractor == comparator uncorrupted trajectory. Confirms diffs = Finding-A fix, not regression.
+
+3. MODE-S SYMMETRY: p127_b1..b6 .choices[0].text -> sha256 all = 7864173464f7cd14..., ct=40 finish=length (6/6). burst payload file is the only non-identical p127* path (request, not result). Matches LA claim + PM re-grade.
+
+4. MTP: M_mtp summary ROUNDS_UNSTABLE=0 passes=2 TRIAL_OK ct=8; boot.log/model pins per summary (bin 7d329a40.. lib ffe18f13..). Dead first attempt dir mtp_mtp_20261208T113740Z holds 'FAIL [mtp]: trial-zero-work' only -> corroborates LA runner-jq-bug disclosure; retained labeled-dead.
+
+5. HYGIENE: zero non-empty .err files across entire rerun tree (find -size +0c = 0 hits); all four boot.logs anomaly-clean per LA/PM; diag_result.txt (ws scratch, fault era) shows landing-eager/graphs finish=fault + prefix pair finish=length -> independent witness of artifact-defect diagnosis (engine fine, bad SASS).
+
+6. PIN AUDIT: landing leg bin/lib == rebind pins; comparator leg = resident pre-Finding-A pair (engine 372a6494.. + libes fd3a7467.., Dec-07 22:48), NOT r15-sealed 85064434.. (not resident on sm89-host). Disclosed by LA, accepted by PM; class conclusions unaffected.
+
+VERDICT: every table row independently corroborated at trail level. Approved as evidence custodian for pack incorporation.

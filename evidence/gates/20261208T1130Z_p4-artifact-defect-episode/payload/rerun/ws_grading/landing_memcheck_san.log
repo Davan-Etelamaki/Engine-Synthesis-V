@@ -1,0 +1,97 @@
+========= COMPUTE-SANITIZER
+[engine-synthesis] loaded 705 tensors (28 layers, gdn=0, qsa=28, kv_pages=384)
+[engine-synthesis] HTTP server listening on 127.0.0.1:18891 (served=engine-synthesis, cache_mode=NVFP4, auth=false)
+Listening on http://127.0.0.1:18891/
+========= CUDA API Error: Kernel (_ZN48_GLOBAL__N__c5425ea7_15_es_norm_rope_cu_92697da823embed_lookup_f16_kernelEPKiPK6__halfPS2_ii) cannot be found in library due to compilation error
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: es_embed_lookup_f16 [0x34cc2] in libes_kernels.so
+=========         Host Frame: model__Qwen4ExpModel__forward_step.constprop.0 [0xd26ef] in engine-synthesis
+=========         Host Frame: server____anon_fn_beb44298acda1c1a_0 [0x90421] in engine-synthesis
+=========         Host Frame: scheduler__Scheduler__step_batch [0x95e52] in engine-synthesis
+=========         Host Frame: server__Handler__run_scheduled_request [0x9af6f] in engine-synthesis
+=========         Host Frame: server__Handler__handle_completions.isra.0 [0x10148d] in engine-synthesis
+=========         Host Frame: server__Handler__handle.isra.0 [0x10d70e] in engine-synthesis
+=========         Host Frame: http__Handler__handle [0x177c7] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__handle_conn.part.0 [0xcf41d] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests [0x37e0e] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests_args_thread_wrapper.lto_priv.0 [0x16fcb] in engine-synthesis
+=========         Host Frame: GC_pthread_start_inner [0x15f087] in engine-synthesis
+=========         Host Frame: GC_call_with_stack_base [0x153520] in engine-synthesis
+=========         Host Frame: start_thread in pthread_create.c:454 [0xa3db9] in libc.so.6
+=========         Host Frame: __clone3 in clone3.S:78 [0x13758b] in libc.so.6
+========= 
+========= CUDA API Error: To get more information, use the CU_JIT_ERROR_LOG_BUFFER and CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES environment variables
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: es_embed_lookup_f16 [0x34cc2] in libes_kernels.so
+=========         Host Frame: model__Qwen4ExpModel__forward_step.constprop.0 [0xd26ef] in engine-synthesis
+=========         Host Frame: server____anon_fn_beb44298acda1c1a_0 [0x90421] in engine-synthesis
+=========         Host Frame: scheduler__Scheduler__step_batch [0x95e52] in engine-synthesis
+=========         Host Frame: server__Handler__run_scheduled_request [0x9af6f] in engine-synthesis
+=========         Host Frame: server__Handler__handle_completions.isra.0 [0x10148d] in engine-synthesis
+=========         Host Frame: server__Handler__handle.isra.0 [0x10d70e] in engine-synthesis
+=========         Host Frame: http__Handler__handle [0x177c7] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__handle_conn.part.0 [0xcf41d] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests [0x37e0e] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests_args_thread_wrapper.lto_priv.0 [0x16fcb] in engine-synthesis
+=========         Host Frame: GC_pthread_start_inner [0x15f087] in engine-synthesis
+=========         Host Frame: GC_call_with_stack_base [0x153520] in engine-synthesis
+=========         Host Frame: start_thread in pthread_create.c:454 [0xa3db9] in libc.so.6
+=========         Host Frame: __clone3 in clone3.S:78 [0x13758b] in libc.so.6
+========= 
+========= Program hit CUDA_ERROR_NO_BINARY_FOR_GPU (error 209) due to "no kernel image is available for execution on the device" on CUDA API call to cuLibraryGetKernel.
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: es_embed_lookup_f16 [0x34cc2] in libes_kernels.so
+=========         Host Frame: model__Qwen4ExpModel__forward_step.constprop.0 [0xd26ef] in engine-synthesis
+=========         Host Frame: server____anon_fn_beb44298acda1c1a_0 [0x90421] in engine-synthesis
+=========         Host Frame: scheduler__Scheduler__step_batch [0x95e52] in engine-synthesis
+=========         Host Frame: server__Handler__run_scheduled_request [0x9af6f] in engine-synthesis
+=========         Host Frame: server__Handler__handle_completions.isra.0 [0x10148d] in engine-synthesis
+=========         Host Frame: server__Handler__handle.isra.0 [0x10d70e] in engine-synthesis
+=========         Host Frame: http__Handler__handle [0x177c7] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__handle_conn.part.0 [0xcf41d] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests [0x37e0e] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests_args_thread_wrapper.lto_priv.0 [0x16fcb] in engine-synthesis
+=========         Host Frame: GC_pthread_start_inner [0x15f087] in engine-synthesis
+=========         Host Frame: GC_call_with_stack_base [0x153520] in engine-synthesis
+=========         Host Frame: start_thread in pthread_create.c:454 [0xa3db9] in libc.so.6
+=========         Host Frame: __clone3 in clone3.S:78 [0x13758b] in libc.so.6
+========= 
+========= Program hit cudaErrorNoKernelImageForDevice (error 209) due to "no kernel image is available for execution on the device" on CUDA API call to cudaLaunchKernel.
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: es_embed_lookup_f16 [0x34cc2] in libes_kernels.so
+=========         Host Frame: model__Qwen4ExpModel__forward_step.constprop.0 [0xd26ef] in engine-synthesis
+=========         Host Frame: server____anon_fn_beb44298acda1c1a_0 [0x90421] in engine-synthesis
+=========         Host Frame: scheduler__Scheduler__step_batch [0x95e52] in engine-synthesis
+=========         Host Frame: server__Handler__run_scheduled_request [0x9af6f] in engine-synthesis
+=========         Host Frame: server__Handler__handle_completions.isra.0 [0x10148d] in engine-synthesis
+=========         Host Frame: server__Handler__handle.isra.0 [0x10d70e] in engine-synthesis
+=========         Host Frame: http__Handler__handle [0x177c7] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__handle_conn.part.0 [0xcf41d] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests [0x37e0e] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests_args_thread_wrapper.lto_priv.0 [0x16fcb] in engine-synthesis
+=========         Host Frame: GC_pthread_start_inner [0x15f087] in engine-synthesis
+=========         Host Frame: GC_call_with_stack_base [0x153520] in engine-synthesis
+=========         Host Frame: start_thread in pthread_create.c:454 [0xa3db9] in libc.so.6
+=========         Host Frame: __clone3 in clone3.S:78 [0x13758b] in libc.so.6
+========= 
+========= Program hit cudaErrorNoKernelImageForDevice (error 209) due to "no kernel image is available for execution on the device" on CUDA API call to cudaGetLastError.
+=========     Saved host backtrace up to driver entry point at error
+=========         Host Frame: es_embed_lookup_f16 [0x34c7d] in libes_kernels.so
+=========         Host Frame: model__Qwen4ExpModel__forward_step.constprop.0 [0xd26ef] in engine-synthesis
+=========         Host Frame: server____anon_fn_beb44298acda1c1a_0 [0x90421] in engine-synthesis
+=========         Host Frame: scheduler__Scheduler__step_batch [0x95e52] in engine-synthesis
+=========         Host Frame: server__Handler__run_scheduled_request [0x9af6f] in engine-synthesis
+=========         Host Frame: server__Handler__handle_completions.isra.0 [0x10148d] in engine-synthesis
+=========         Host Frame: server__Handler__handle.isra.0 [0x10d70e] in engine-synthesis
+=========         Host Frame: http__Handler__handle [0x177c7] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__handle_conn.part.0 [0xcf41d] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests [0x37e0e] in engine-synthesis
+=========         Host Frame: http__HandlerWorker__process_requests_args_thread_wrapper.lto_priv.0 [0x16fcb] in engine-synthesis
+=========         Host Frame: GC_pthread_start_inner [0x15f087] in engine-synthesis
+=========         Host Frame: GC_call_with_stack_base [0x153520] in engine-synthesis
+=========         Host Frame: start_thread in pthread_create.c:454 [0xa3db9] in libc.so.6
+=========         Host Frame: __clone3 in clone3.S:78 [0x13758b] in libc.so.6
+========= 
+[engine-synthesis] job=1 finished=fault: embed_lookup_f16 failed: rc=2
+========= Error: couldn't find exit code.
+========= ERROR SUMMARY: 5 errors
