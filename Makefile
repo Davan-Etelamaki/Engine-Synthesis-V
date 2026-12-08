@@ -39,3 +39,6 @@ conformance:
 
 clean:
 	rm -rf bin
+
+test-v:
+	$(V) -prod test src/truth_conformance_test.v

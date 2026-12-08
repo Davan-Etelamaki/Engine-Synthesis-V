@@ -33,7 +33,7 @@ pub:
 	detail      string
 }
 
-fn decode_e4m3fn(b u8) f32 {
+pub fn decode_e4m3fn(b u8) f32 {
 	sign := if (b & 0x80) != 0 { f32(-1.0) } else { f32(1.0) }
 	exp := int((b >> 3) & 0x0f)
 	mant := int(b & 0x07)
@@ -46,13 +46,13 @@ fn decode_e4m3fn(b u8) f32 {
 	return sign * (f32(1.0) + f32(mant) / 8.0) * f32(math.pow(2.0, exp - 7))
 }
 
-fn decode_e2m1_nibble(n u8) f32 {
+pub fn decode_e2m1_nibble(n u8) f32 {
 	mags := [f32(0.0), 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 	mag := mags[int(n & 7)]
 	return if (n & 8) != 0 { -mag } else { mag }
 }
 
-fn splitmix64(x u64) u64 {
+pub fn splitmix64(x u64) u64 {
 	mut z := x ^ 0x9e3779b97f4a7c15
 	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
 	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
