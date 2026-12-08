@@ -120,6 +120,19 @@ pub fn allocate_device_arena(plan ArenaAllocator, dry_run bool) !DeviceArena {
 			allocated: false
 		}
 	}
+	// Boot-time capacity assert (registry 1.4): total arena plan vs the
+	// measured card must fail loud with named regions — previously oversized
+	// plans died at a bare `cudaMalloc rc=2` with no diagnostic.
+	free_b, total_b := cuda.mem_info_bytes() or { 0, 0 }
+	if total_b > 0 && plan.cursor > total_b {
+		mut big := plan.regions[0]
+		for r in plan.regions {
+			if r.size > big.size {
+				big = r
+			}
+		}
+		return error("boot capacity assert: arena plan ${plan.cursor} B exceeds device total ${total_b} B (free ${free_b} B); largest named region '${big.name}' ${big.size} B")
+	}
 	base := cuda.malloc_device(plan.cursor)!
 	for r in plan.regions {
 		reg_ptrs[r.name] = unsafe { voidptr(u64(base) + r.offset) }

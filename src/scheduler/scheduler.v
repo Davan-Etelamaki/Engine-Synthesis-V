@@ -136,6 +136,7 @@ pub mut:
 	recovery             recovery.RecoveryManager
 	prefill_rot          int
 	admission_hint       int
+	streams_row_cap      int
 	next_job_id          int = 1
 	forward_fn           ?ForwardFn
 	dry_run_accept_cap   int = -1
@@ -189,6 +190,14 @@ pub fn (mut s Scheduler) clear_forward_fn() {
 
 pub fn (mut s Scheduler) set_dry_run_accept_cap(cap int) {
 	s.dry_run_accept_cap = cap
+}
+
+// set_streams_row_cap wires the named streams band's row capacity
+// (registry 1.3b); see next_prefill_batch for how it clamps prefill chunks.
+pub fn (mut s Scheduler) set_streams_row_cap(cap int) {
+	if cap > 0 {
+		s.streams_row_cap = cap
+	}
 }
 
 pub fn select_graph_bucket(rows int, buckets []int) int {
@@ -348,6 +357,20 @@ pub fn (mut s Scheduler) next_prefill_batch() ([]int, int) {
 	}
 	if prefilling.len == 0 {
 		return []int{}, chunk
+	}
+	// Registry 1.3b: bound the batch's aggregate prefill rows to the named
+	// streams band ('act_scratch_and_graph_desc.streams_f32') row capacity.
+	// chunk_size (default 8192) exceeds it at prod geometry (819 rows); a
+	// chunk past the band writes into the moe/expert bands (long-prompt
+	// corruption). Capacity arrives from the model at wiring time; 0 = unset.
+	if s.streams_row_cap > 0 {
+		mut per_job := s.streams_row_cap / prefilling.len
+		if per_job < 1 {
+			per_job = 1
+		}
+		if per_job < chunk {
+			chunk = per_job
+		}
 	}
 	if has_gen && cfg.shared_chunk_size < cfg.chunk_size {
 		if cfg.shared_chunk_size < chunk {

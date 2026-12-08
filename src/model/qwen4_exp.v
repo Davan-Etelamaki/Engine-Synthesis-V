@@ -588,8 +588,9 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		if streams_band_off + streams_band_len > act_region_len {
 			return error("boot capacity assert: named region 'act_scratch_and_graph_desc' layout drift (streams band end ${streams_band_off + streams_band_len} B > ${act_region_len} B)")
 		}
-		if rc := m.streams_row_capacity(); rc > 0 && rc < m.cfg.page_size {
-			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.streams_f32' holds ${rc} rows < page_size ${m.cfg.page_size} (hidden=${m.manifest.cfg.hidden_size} hc=${m.manifest.cfg.hc_count})")
+		row_cap := m.streams_row_capacity()
+		if row_cap > 0 && row_cap < m.cfg.page_size {
+			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.streams_f32' holds ${row_cap} rows < page_size ${m.cfg.page_size} (hidden=${m.manifest.cfg.hidden_size} hc=${m.manifest.cfg.hc_count})")
 		}
 	}
 	if gdn_base := m.device_arena.region_ptr('gdn_base_and_stage') {

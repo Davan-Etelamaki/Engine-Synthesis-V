@@ -134,6 +134,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	}
 	store_ptr := &store
 	mut sched := scheduler.new_scheduler(cfg_store, store_ptr, pt)
+	if opts.model != unsafe { nil } {
+		// Registry 1.3b: clamp pure-prefill batch rows to the named streams
+		// band capacity the model reports (0 = unset keeps legacy behavior).
+		sched.set_streams_row_cap(opts.model.streams_row_capacity())
+	}
 	sched_ptr := &sched
 	if f := opts.forward_fn {
 		sched.set_forward_fn(f)
