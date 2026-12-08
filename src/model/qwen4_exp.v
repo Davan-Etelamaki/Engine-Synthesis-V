@@ -1271,7 +1271,7 @@ fn (mut m Qwen4ExpModel) tap_stage(stage string, src voidptr, rows int, dim int,
 		return
 	}
 	dt := if is_f32 { 'f32' } else { 'f16' }
-	cf.writeln('${stage},${m.tap_step},${slug}.bin,${rows},${dt}') or {}
+	cf.writeln('${stage},${m.tap_step},${m.tap_step}_${slug}.bin,${rows},${dt}') or {}
 	cf.close()
 }
 
@@ -1491,6 +1491,13 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				trace << 'L${l.idx}:ple_inject(rows=${rows},ngram=${m.manifest.cfg.ngram_size})'
 			} else {
 				m.execute_ple_injection(slot0, rows, hidden_dim, hc_mult, ple_emb)!
+				if m.tap_dir.len > 0 && l.has_hc_mix && !is_dense_arch && lw.attn_hc_norm_w != unsafe { nil } && m.hc_slots.streams_f32 != unsafe { nil } && m.act.residual != unsafe { nil } {
+					rc_tp := cuda.hc_collapse_f16(m.hc_slots.streams_f32, lw.attn_hc_norm_w, lw.attn_hc_down_w, lw.attn_hc_up_w, eps, m.act.residual, i32(rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
+					if rc_tp != 0 {
+						return error('layer ${l.idx} tap ple collapse failed: rc=${rc_tp}')
+					}
+					m.tap_stage('L${l.idx}:ple_injected', m.act.residual, rows, hidden_dim, false)!
+				}
 			}
 		}
 
