@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "phase": "COMPLETE minus QA GA receipts — gate result + flip step-0 incorporated; QA rehearsal/GA receipts append additively on arrival.",
+  "phase": "COMPLETE — P4/Mode-S gate PASS + annotations, flip step-0 witness, rerun trails, and QA GA-window close receipt (additive append @ this commit; canonical GA payload home evidence/ga/20261208T130108Z_ga-window-pass/ @ ba1b758)",
   "supports": {
     "thread": "thread:8b040ea2-2708-4a35-8fa8-6f04df976b24",
     "decisions": [
@@ -1381,6 +1381,10 @@
     "tools/run_p4.sh": {
       "sha256": "6c0efb1572a5a81b251f5a5961cd187771c22359c091bc08debb5f51cbe9cb66",
       "bytes": 5196
+    },
+    "inventory/ga_close_receipt.txt": {
+      "sha256": "ab23e4f1d0623a61a6a1e4650dec8e5934ebf2c78dc92da6090b4a55a04f7499",
+      "bytes": 3972
     }
   }
 }
