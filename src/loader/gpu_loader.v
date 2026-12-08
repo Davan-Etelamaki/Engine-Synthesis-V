@@ -89,7 +89,10 @@ pub fn plan_model_arenas(manifest ModelManifest, max_batch int, max_seq int, kv_
 		ptr_bytes := u64(n_moe_layers) * 9 * align_up(u64(manifest.cfg.num_experts) * 8, 256) + 1024 * 1024
 		a.reserve('moe_ptr_tables', ptr_bytes)!
 	}
-	a.reserve('act_scratch_and_graph_desc', 416 * 1024 * 1024)!
+	// 448 MiB: buffers up to +396 MiB, +416/+424 tail slots for the GDN ABI v2
+	// gate projections (rows x num_v_heads f16), carved in qwen4_exp.v
+	// init_device_arenas. Keep the memset there in sync.
+	a.reserve('act_scratch_and_graph_desc', 448 * 1024 * 1024)!
 	return a
 }
 

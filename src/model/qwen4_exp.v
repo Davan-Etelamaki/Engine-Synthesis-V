@@ -242,6 +242,8 @@ pub mut:
 	d_shared_gate    &f32 = unsafe { nil }
 	shared_inter_buf voidptr
 	shared_out_buf   voidptr
+	gdn_a_buf        voidptr // GDN ABI v2 decay gate: run_linear(gdn_a_lin) -> rows x num_v_heads f16
+	gdn_b_buf        voidptr // GDN ABI v2 beta gate: run_linear(gdn_b_lin) -> rows x num_v_heads f16
 }
 
 pub struct LoraPassOverlay {
@@ -551,6 +553,8 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.act.d_shared_gate = unsafe { &f32(b + 388 * 1024 * 1024) }
 		m.act.shared_inter_buf = unsafe { voidptr(b + 390 * 1024 * 1024) }
 		m.act.shared_out_buf = unsafe { voidptr(b + 396 * 1024 * 1024) }
+		m.act.gdn_a_buf = unsafe { voidptr(b + 416 * 1024 * 1024) }
+		m.act.gdn_b_buf = unsafe { voidptr(b + 424 * 1024 * 1024) }
 		m.mtp_head.streams_f32 = unsafe { &f32(b + 402 * 1024 * 1024) }
 		m.mtp_head.tok_emb_buf = unsafe { voidptr(b + 406 * 1024 * 1024) }
 		m.mtp_head.ones_f32 = unsafe { &f32(b + 410 * 1024 * 1024) }
@@ -620,7 +624,7 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	}
 	if !dry_run && cuda.is_cuda_enabled() {
 		if m.act.hidden != unsafe { nil } {
-			cuda.memset_async(m.act.hidden, 0, 416 * 1024 * 1024, m.streams.compute)
+			cuda.memset_async(m.act.hidden, 0, 448 * 1024 * 1024, m.streams.compute)
 		}
 		if m.mtp_head.ones_f32 != unsafe { nil } {
 			ones := []f32{len: 256, init: f32(1.0)}
@@ -1529,6 +1533,8 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 	gdn_k_dim := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
 	gdn_v_dim := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
 	gdn_is_sig := if m.manifest.cfg.output_gate_type == 'sigmoid' { i32(1) } else { i32(0) }
+	gdn_total := m.manifest.cfg.gdn_layer_count() // ABI v2: layer-term modulus for state strides
+	gdn_group := if gdn_k_heads > 0 && gdn_v_heads % gdn_k_heads == 0 { gdn_v_heads / gdn_k_heads } else { -1 }
 	slot0 := if batch.slot_ids.len > 0 { batch.slot_ids[0] } else { 0 }
 
 	for i, l in m.layers {
@@ -1577,7 +1583,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			gdn_n++
 			staged_mode := if batch.staged_gdn && m.cfg.gdn_staged { i32(1) } else { i32(0) }
 			if batch.dry_run {
-				trace << 'L${l.idx}:es_gdn_step_staged(bsz=${bsz},staged=${staged_mode})+gdn_gated_rmsnorm_f16'
+				trace << 'L${l.idx}:es_gdn_step_v2(bsz=${bsz},staged=${staged_mode})+gdn_gated_rmsnorm_f16'
 			} else if lw.gdn_qkvz != unsafe { nil } && lw.gdn_conv_w != unsafe { nil } && m.act.attn_out != unsafe { nil } {
 				qkv_dim := 2 * gdn_k_heads * gdn_k_dim + gdn_v_heads * gdn_v_dim
 				z_dim := gdn_v_heads * gdn_v_dim
@@ -1592,9 +1598,21 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					}
 				}
 				cuda.memset_async(m.act.attn_out, 0, u64(rows) * u64(z_dim) * 2, m.streams.compute)
-				rc := cuda.gdn_step_staged(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(gdn_k_heads), i32(gdn_k_dim), staged_mode, m.streams.compute)
+				// ABI v2: decay/beta gates are PROJECTED activations, computed here
+				// (hidden_dim -> num_v_heads per row) and passed as f16 scratch rows;
+				// the kernel consumes them directly instead of fabricating scalars from
+				// the z-gate mean (defect 1.2a).
+				rc_a := m.run_linear(m.act.normed, lw.gdn_a_lin, m.act.gdn_a_buf, rows, hidden_dim, gdn_v_heads)
+				if rc_a != 0 {
+					return error('layer ${l.idx} gdn_a_proj failed: rc=${rc_a}')
+				}
+				rc_b := m.run_linear(m.act.normed, lw.gdn_b_lin, m.act.gdn_b_buf, rows, hidden_dim, gdn_v_heads)
+				if rc_b != 0 {
+					return error('layer ${l.idx} gdn_b_proj failed: rc=${rc_b}')
+				}
+				rc := cuda.gdn_step_v2(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.act.gdn_a_buf, m.act.gdn_b_buf, lw.gdn_a_log, lw.gdn_dt_bias, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(gdn_k_heads), i32(gdn_k_dim), i32(gdn_v_heads), i32(gdn_v_dim), i32(gdn_total), i32(m.cfg.max_batch_size), i32(gdn_group), i32(gdn_n - 1), staged_mode, m.streams.compute)
 				if rc != 0 {
-					return error('layer ${l.idx} gdn_step_staged failed: rc=${rc}')
+					return error('layer ${l.idx} gdn_step_v2 failed: rc=${rc}')
 				}
 				mut o_in := m.act.attn_out
 				if lw.gdn_norm_w != unsafe { nil } && lw.gdn_z_lin.w != unsafe { nil } {
@@ -2319,9 +2337,14 @@ pub fn (mut m Qwen4ExpModel) commit_gdn_stage(bsz int, dry_run bool) ! {
 	if dry_run {
 		return
 	}
-	num_heads := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	head_dim := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	rc := cuda.gdn_step_staged(unsafe { nil }, unsafe { nil }, unsafe { nil }, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.kv_bufs.d_slots, unsafe { nil }, i32(bsz), 0, i32(num_heads), i32(head_dim), 3, m.streams.compute)
+	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
+	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
+	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
+	hvd := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	group := if lkh > 0 && lvh % lkh == 0 { lvh / lkh } else { -1 }
+	// ABI v2 mode 3: stage->base commit over all (layer, slot) pairs internally;
+	// qkv/out/gate pointers are unused and validated nullable in this mode.
+	rc := cuda.gdn_step_v2(unsafe { nil }, unsafe { nil }, unsafe { nil }, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, m.kv_bufs.d_slots, unsafe { nil }, i32(bsz), 0, i32(lkh), i32(hkd), i32(lvh), i32(hvd), i32(m.manifest.cfg.gdn_layer_count()), i32(m.cfg.max_batch_size), i32(group), 0, 3, m.streams.compute)
 	if rc != 0 {
 		return error('commit_gdn_stage failed: rc=${rc}')
 	}
