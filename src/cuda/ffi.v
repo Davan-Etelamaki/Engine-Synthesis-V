@@ -86,6 +86,7 @@ fn C.es_sample_top_k_p(logits &f32, d_history &i32, d_hist_lens &i32, d_out_toke
 fn C.es_mtp_draft_step(hidden voidptr, tok_emb voidptr, proj_w voidptr, norm_w voidptr, lm_head_w voidptr, next_hidden_out voidptr, logits_out &f32, draft_tok_out &i32, bsz i32, hidden_dim i32, vocab_size i32, rms_eps f32, stream voidptr) int
 fn C.es_embed_lookup_f16(d_token_ids &i32, embed_w voidptr, out voidptr, rows i32, hidden_dim i32, vocab_size i32, stream voidptr) int
 fn C.es_residual_add_f16(dst voidptr, addend voidptr, elems i32, stream voidptr) int
+fn C.es_gate_scaled_residual_add_f16(dst voidptr, addend voidptr, gate_row &f32, rows i32, hidden_dim i32, stream voidptr) int
 fn C.es_rmsnorm_per_head_f16(x voidptr, weight voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, stream voidptr) int
 fn C.es_cast_f16_to_f32(src voidptr, dst &f32, elems i32, stream voidptr) int
 fn C.es_hc_expand_f32(x_f16 voidptr, streams_f32 &f32, rows i32, hidden_dim i32, hc_mult i32, stream voidptr) int
@@ -371,6 +372,10 @@ pub fn embed_lookup_f16(d_token_ids &i32, embed_w voidptr, out voidptr, rows i32
 
 pub fn residual_add_f16(dst voidptr, addend voidptr, elems i32, stream Stream) int {
 	return C.es_residual_add_f16(dst, addend, elems, stream)
+}
+
+pub fn gate_scaled_residual_add_f16(dst voidptr, addend voidptr, gate_row &f32, rows i32, hidden_dim i32, stream Stream) int {
+	return C.es_gate_scaled_residual_add_f16(dst, addend, gate_row, rows, hidden_dim, stream)
 }
 
 pub fn rmsnorm_per_head_f16(x voidptr, weight voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, stream Stream) int {

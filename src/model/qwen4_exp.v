@@ -1272,7 +1272,16 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 			return error('${layer_label} paged_attn_prefill failed: rc=${rc_pa}')
 		}
 	} else {
-		rc_da := cuda.nvfp4_paged_attn_decode(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, unsafe { nil }, unsafe { nil }, desc_ptr, m.act.attn_out, i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
+		// SealKV FP16 open-tail: decode must read the FP16 sink tail through the
+		// same buffers kv_append_fp16 writes above; previously passed nil,nil,
+		// silently bypassing the tail path while sealkv_enabled defaulted true.
+		mut sk_ptr := m.kv_bufs.sealkv_fp16
+		mut sk_slot := m.kv_bufs.page_fp16_slot
+		if !m.cfg.sealkv_enabled || sk_ptr == unsafe { nil } || sk_slot == unsafe { nil } {
+			sk_ptr = unsafe { nil }
+			sk_slot = unsafe { nil }
+		}
+		rc_da := cuda.nvfp4_paged_attn_decode(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, sk_ptr, sk_slot, desc_ptr, m.act.attn_out, i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
 		if rc_da != 0 {
 			return error('${layer_label} paged_attn_decode failed: rc=${rc_da}')
 		}
@@ -1323,9 +1332,11 @@ fn (m &Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label str
 			if rc_sd != 0 {
 				return error('${layer_label} shared_expert.down_proj failed: rc=${rc_sd}')
 			}
-			rc_add := cuda.residual_add_f16(m.act.moe_out, m.act.shared_out_buf, i32(rows * hidden_dim), m.streams.compute)
+			// Multiply shared expert output by the router's per-row sigmoid gate
+			// (d_shared_gate, final value from es_moe_route — do NOT re-sigmoid).
+			rc_add := cuda.gate_scaled_residual_add_f16(m.act.moe_out, m.act.shared_out_buf, m.act.d_shared_gate, i32(rows), i32(hidden_dim), m.streams.compute)
 			if rc_add != 0 {
-				return error('${layer_label} shared_expert residual_add failed: rc=${rc_add}')
+				return error('${layer_label} shared_expert gate_scaled_residual_add failed: rc=${rc_add}')
 			}
 		}
 		return

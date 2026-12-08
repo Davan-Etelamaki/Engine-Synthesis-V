@@ -92,21 +92,27 @@ __global__ void rope_yarn_f16_kernel(
     float freq = 1.0f / powf(base_theta, (2.0f * (float)pair) / (float)rotary_dim);
     float inv_freq = freq;
     if (yarn_scale > 1.0f) {
+        // YaRN blend per exllamav3/util/rope.py: low-frequency dims (high pair
+        // index, gamma->1) interpolate toward freq/scale; high-frequency dims
+        // (gamma->0) keep the original freq. (Was inverted: gamma weighted the
+        // scaled term onto high frequencies.)
         float denom = fmaxf(high_freq_dim - low_freq_dim, 1e-5f);
         float gamma = fminf(fmaxf(((float)pair - low_freq_dim) / denom, 0.0f), 1.0f);
-        inv_freq = (1.0f - gamma) * (freq / yarn_scale) + gamma * freq;
+        inv_freq = gamma * (freq / yarn_scale) + (1.0f - gamma) * freq;
     }
 
     float angle = (float)pos * inv_freq;
     float c = cosf(angle) * yarn_attn_factor;
     float s = sinf(angle) * yarn_attn_factor;
 
-    // Rotate Q head
-    int64_t q_off = ((int64_t)row * num_q_heads + h) * head_dim;
-    float q0 = __half2float(q[q_off + pair]);
-    float q1 = __half2float(q[q_off + pair + half_rot]);
-    q[q_off + pair] = __float2half(q0 * c - q1 * s);
-    q[q_off + pair + half_rot] = __float2half(q1 * c + q0 * s);
+    // Rotate Q head (grid.y spans max(q,kv) heads; guard avoids OOB rows when kv > q)
+    if (h < num_q_heads) {
+        int64_t q_off = ((int64_t)row * num_q_heads + h) * head_dim;
+        float q0 = __half2float(q[q_off + pair]);
+        float q1 = __half2float(q[q_off + pair + half_rot]);
+        q[q_off + pair] = __float2half(q0 * c - q1 * s);
+        q[q_off + pair + half_rot] = __float2half(q1 * c + q0 * s);
+    }
 
     // Rotate K head when present
     if (k && h < num_kv_heads) {
@@ -339,8 +345,8 @@ es_status_t es_rope_yarn_f16(
     float orig_f = (orig_max_pos > 0) ? (float)orig_max_pos : 32768.0f;
     float bf = (beta_fast > 0.0f) ? beta_fast : 32.0f;
     float bs = (beta_slow > 0.0f) ? beta_slow : 1.0f;
-    float low_dim = ((float)rotary_dim * logf(orig_f / (bf * 2.0f * ES_PI))) / (2.0f * log_base);
-    float high_dim = ((float)rotary_dim * logf(orig_f / (bs * 2.0f * ES_PI))) / (2.0f * log_base);
+    float low_dim = floorf(((float)rotary_dim * logf(orig_f / (bf * 2.0f * ES_PI))) / (2.0f * log_base));
+    float high_dim = ceilf(((float)rotary_dim * logf(orig_f / (bs * 2.0f * ES_PI))) / (2.0f * log_base));
 
     int32_t max_heads = num_q_heads > num_kv_heads ? num_q_heads : num_kv_heads;
     dim3 grid((unsigned)rows, (unsigned)max_heads, 1);
@@ -401,6 +407,49 @@ es_status_t es_residual_add_f16(
     int blocks = (work + threads - 1) / threads;
     residual_add_f16_kernel<<<(unsigned)blocks, (unsigned)threads, 0, (cudaStream_t)stream>>>(
         (half*)dst, (const half*)addend, elems, use_half2);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+// dst[row*hidden + i] += gate[row] * addend[row*hidden + i]
+// gate[row] is a device-resident f32 (MoE shared-expert sigmoid gate).
+__global__ void gate_scaled_residual_add_f16_kernel(
+    half* __restrict__ dst,
+    const half* __restrict__ addend,
+    const float* __restrict__ gate_row,
+    int64_t work,
+    int32_t hidden_dim,
+    int32_t use_half2)
+{
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= work) return;
+    if (use_half2) {
+        int64_t elem = idx * 2;                     // hidden_dim is even -> same row
+        float g = __ldg(gate_row + elem / hidden_dim);
+        half2* d2 = reinterpret_cast<half2*>(dst);
+        const half2* a2 = reinterpret_cast<const half2*>(addend);
+        float2 df = __half22float2(d2[idx]);
+        float2 af = __half22float2(a2[idx]);
+        d2[idx] = __floats2half2_rn(df.x + g * af.x, df.y + g * af.y);
+    } else {
+        float g = __ldg(gate_row + idx / hidden_dim);
+        dst[idx] = __float2half_rn(__half2float(dst[idx]) + g * __half2float(addend[idx]));
+    }
+}
+
+es_status_t es_gate_scaled_residual_add_f16(
+    void* dst, const void* addend, const float* gate_row,
+    int32_t rows, int32_t hidden_dim, es_stream_t stream)
+{
+    if (!dst || !addend || !gate_row || rows <= 0 || hidden_dim <= 0) return ES_ERR_INVALID_ARG;
+    int64_t elems = (int64_t)rows * (int64_t)hidden_dim;
+    int32_t use_half2 = (((reinterpret_cast<uintptr_t>(dst) & 3) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(addend) & 3) == 0) &&
+                         ((hidden_dim % 2) == 0)) ? 1 : 0;
+    int64_t work = use_half2 ? (elems >> 1) : elems;
+    int threads = 256;
+    int64_t blocks = (work + threads - 1) / threads;
+    gate_scaled_residual_add_f16_kernel<<<(unsigned)blocks, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        (half*)dst, (const half*)addend, gate_row, work, hidden_dim, use_half2);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
