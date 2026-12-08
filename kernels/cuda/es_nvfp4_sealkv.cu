@@ -376,8 +376,13 @@ __global__ void nvfp4_mirror_page_kernel(
     int32_t page_idx, int32_t phys, int32_t slot,
     int32_t num_kv_heads, int32_t head_dim, int32_t page_size)
 {
-    const int seqlen = desc.d_cache_seqlens[0] + desc.extra_tokens;
-    const int tok_end = min(page_size, seqlen - page_idx * page_size);
+    // Full-page sweep: page-local source/destination indexing is in-range by
+    // construction, unused tail entries are overwritten by the same-stream
+    // exact-FP16 appends, and readers only consume tokens < seqlen. Deliberately
+    // no d_cache_seqlens/extra_tokens read: removes the dependency on a
+    // host-carried device pointer being populated at pass-top on every path.
+    (void)desc;
+    const int tok_end = page_size;
     if (tok_end <= 0) return;
     const int pairs_per_head = head_dim / 2;
     const int pairs_per_tok = num_kv_heads * pairs_per_head;
