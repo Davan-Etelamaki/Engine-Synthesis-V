@@ -24,6 +24,10 @@ Legend: ✔ = BA-verified in source @ `7c462e3`; ◐ = asserted (Human/LA), audi
    table in VRAM is wrong by definition. Phase 3.1 scope is therefore GPU-side COMPUTE for PLE
    projections/norms/conv1d fed from the offloaded table (overlap, batching) — table residency stays
    on host. VRAM-budget checks must keep the table out of the footprint.
+3. **EXL3 only — we never run BF16** (Human law, PM seq 2214). sm89-host has no Qwen4-35B EXL3 file yet
+   (only `qwen3-0.6b-testbed` under ~/models/exl3); path-or-acquisition ask is with the Human. Stale
+   `~/models/_incoming/Looped-Qwen4-BF16` = Dec-5 detritus, delete at Human's word. Disk reality for
+   provisioning: 8.0 G free; bulk consumers `~/Repos` 12 G, `~/.cache` 11 G (`~/.cache/v` regenerable).
 
 ## Phase 1 — P0 correctness
 | ID | Item | Status | Verified / anchor | Fix commit | Receipt |
