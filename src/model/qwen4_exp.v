@@ -1852,6 +1852,11 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				if rc != 0 {
 					return error('layer ${l.idx} gdn_step_v2 failed: rc=${rc}')
 				}
+				if !batch.dry_run {
+					// Raw v2 kernel output (pre z-gate/norm/out_proj): isolates
+					// kernel numerics from the consumer chain in the frontier scan.
+					m.tap_stage('L${l.idx}:gdn_raw', m.act.attn_out, rows, z_dim, false)!
+				}
 				mut o_in := m.act.attn_out
 				if lw.gdn_norm_w != unsafe { nil } && lw.gdn_z_lin.w != unsafe { nil } {
 					rc_gn := cuda.gdn_gated_rmsnorm_f16(m.act.attn_out, lw.gdn_norm_w, m.act.gate_buf, m.act.up_buf, i32(rows), i32(gdn_v_heads), i32(gdn_v_dim), eps, 0, gdn_is_sig, m.streams.compute)
