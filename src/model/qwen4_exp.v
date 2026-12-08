@@ -2,6 +2,7 @@ module model
 
 import config
 import cuda
+import encoding.binary
 import loader
 import math
 import multimodal
@@ -393,6 +394,8 @@ pub mut:
 	tap_all     bool
 	tap_checked bool
 	tap_step    int
+	// Era-3 (all-`!`) boot #4 probes: one-shot logits finiteness/argmax receipt.
+	logit_probe_done bool
 }
 
 pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, card_gib f64) !Qwen4ExpModel {
@@ -908,6 +911,7 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 				if rc_dt != 0 {
 					return error('layer ${idx} dt_bias f32 widening upload failed: rc=${rc_dt}')
 				}
+				m.probe_band('dt_bias', unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(idx) * 128) }, vals, idx)!
 			}
 		}
 		if m.gdn_bufs.a_log_f32 != unsafe { nil } {
@@ -927,6 +931,7 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 				if rc_al != 0 {
 					return error('layer ${idx} A_log f32 widening upload failed: rc=${rc_al}')
 				}
+				m.probe_band('a_log', unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(idx) * 128) }, vals, idx)!
 			}
 		}
 		// Fix-PR discriminator (spec item 4): in_proj_a/b must arrive as the
@@ -1411,6 +1416,63 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim in
 // default 'all'). Raw little-endian .bin per (step, stage) + taps.csv index.
 // Graph-captured steps never enter the pipeline (can_graph), so taps are
 // eager-only by construction. Zero effect when ES_DEBUG_TAPS is unset.
+// Era-3 boot #4 probes (PM seq 2979 band probe; QA band contract seq 3063:
+// bit-exact, no epsilon — hence raw 32-value vectors on one line per slot).
+fn (m &Qwen4ExpModel) probe_band(tag string, slot voidptr, vals &[]f32, idx int) ! {
+	if slot == unsafe { nil } || vals.len == 0 {
+		return
+	}
+	nbytes := u64(vals.len) * 4
+	mut rb := []u8{len: int(nbytes)}
+	rc := m.streams.dma_d2h_sync(rb.data, slot, nbytes)
+	if rc != 0 {
+		return error('layer ${idx} ${tag} band readback failed: rc=${rc}')
+	}
+	mut diffs := 0
+	mut out := ''
+	for j in 0..vals.len {
+		got := math.f32_from_bits(binary.little_endian_u32(rb[j * 4..j * 4 + 4]))
+		if got != vals[j] {
+			diffs += 1
+		}
+		if j > 0 {
+			out += ' '
+		}
+		out += got.str()
+	}
+	println('[bands] layer=${idx} ${tag} diffs=${diffs}/${vals.len} vals=${out}')
+}
+
+fn (mut m Qwen4ExpModel) probe_logits(logits voidptr, vocab int) {
+	if m.logit_probe_done || logits == unsafe { nil } || vocab <= 0 {
+		return
+	}
+	m.logit_probe_done = true
+	mut buf := []u8{len: vocab * 4}
+	rc := m.streams.dma_d2h_sync(buf.data, logits, u64(vocab) * 4)
+	if rc != 0 {
+		println('[logits] probe d2h failed rc=${rc}')
+		return
+	}
+	mut nonfinite := 0
+	mut amax := f32(0)
+	mut amax_i := 0
+	for j in 0..vocab {
+		bits := binary.little_endian_u32(buf[j * 4..j * 4 + 4])
+		// exponent all-ones ⇒ NaN or Inf (bit-exact finiteness test, no libm dep)
+		if (bits & 0x7F800000) == 0x7F800000 {
+			nonfinite += 1
+			continue
+		}
+		v := math.f32_from_bits(bits)
+		if j == 0 || v > amax {
+			amax = v
+			amax_i = j
+		}
+	}
+	println('[logits] row0 vocab=${vocab} nonfinite=${nonfinite} argmax=${amax_i} argmax_val=${amax}')
+}
+
 fn (mut m Qwen4ExpModel) ensure_taps() {
 	if m.tap_checked {
 		return
@@ -1770,6 +1832,21 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				rc_b := m.run_linear(m.act.normed, lw.gdn_b_lin, m.act.gdn_b_buf, rows, hidden_dim, gdn_v_heads)
 				if rc_b != 0 {
 					return error('layer ${l.idx} gdn_b_proj failed: rc=${rc_b}')
+				}
+				// Boot #4 G-T1 input-side seam (LA preferred path): tap the exact
+				// tensors fed to the v2 step kernel so gold reconstructs gdn_out
+				// host-side from boot #4's own bins (selector L*:*, eager-only).
+				m.tap_stage('L${l.idx}:gdn_qkv', m.act.q_buf, rows, qkv_dim, false)!
+				m.tap_stage('L${l.idx}:gdn_a', m.act.gdn_a_buf, rows, gdn_v_heads, false)!
+				m.tap_stage('L${l.idx}:gdn_b', m.act.gdn_b_buf, rows, gdn_v_heads, false)!
+				if lw.gdn_z_lin.w != unsafe { nil } {
+					m.tap_stage('L${l.idx}:gdn_z', m.act.gate_buf, rows, z_dim, false)!
+				}
+				// conv1d weights are load-time constants (qkv_dim x GDN_K=4, f16,
+				// row-major per kernel indexing) — one receipt per selected layer.
+				m.tap_stage('L${l.idx}:gdn_conv_w', lw.gdn_conv_w, qkv_dim, 4, false)!
+				if lw.gdn_conv_b != unsafe { nil } {
+					m.tap_stage('L${l.idx}:gdn_conv_b', lw.gdn_conv_b, qkv_dim, 1, false)!
 				}
 				rc := cuda.gdn_step_v2(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.act.gdn_a_buf, m.act.gdn_b_buf, unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(l.idx) * 128) }, unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(l.idx) * 128) }, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(gdn_k_heads), i32(gdn_k_dim), i32(gdn_v_heads), i32(gdn_v_dim), i32(gdn_total), i32(m.cfg.max_batch_size), i32(gdn_group), i32(gdn_n - 1), staged_mode, m.streams.compute)
 				if rc != 0 {
@@ -2235,6 +2312,10 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			if rc_cast != 0 {
 				return error('cast_f16_to_f32 failed: rc=${rc_cast}')
 			}
+			// Era-3 probe (JA seq 2986): one-shot finiteness/argmax receipt of the
+			// real lm_head logits before sampling — separates garbage-from-upstream
+			// from a dead lm_head read on the all-`!` face.
+			m.probe_logits(m.act.logits, i32(vocab_size))
 		}
 		rc_samp := cuda.sample_top_k_p(m.act.logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, i32(sample_rows), i32(vocab_size), 0, batch.temperature, i32(batch.top_k), batch.top_p, batch.rep_penalty, batch.freq_penalty, batch.pres_penalty, batch.rng_seed, m.streams.compute)
 		if rc_samp != 0 {
