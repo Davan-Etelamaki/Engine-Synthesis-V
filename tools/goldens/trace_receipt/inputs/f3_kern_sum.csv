@@ -1,0 +1,5 @@
+Time (%),Total Time (ns),Num Calls,Avg (ns),Name
+30.00,600000000,800,750000,"flashinfer::rmsnorm<<<grid, block>>>"
+25.00,400000000,200,2000000,mamba_chunk_scan (batch=8)
+15.00,200000000,50,4000000,"void very_long_kernel_name_template_example<double, float, half>(int, int)"
+10.00,100000000,900,111111,moe_gate_topk(int const*, int, int)

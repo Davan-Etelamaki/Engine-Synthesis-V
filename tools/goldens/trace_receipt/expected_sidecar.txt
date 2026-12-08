@@ -1,0 +1,12 @@
+traced tokens: 200  (all figures ms PER TOKEN)
+bucket                 ms/tok calls/tok note
+launch-family           4.000      0.2 cudaLaunchKernel/GraphLaunch
+sync                    4.000      0.3 stream/device/event sync
+copy/set                0.000      0.0 memcpy/memset
+alloc/free              0.000      0.0 malloc/free
+ALL host-API            8.000      0.5 full cuda_api_sum
+VERDICT(advisory): ALL host-API 8.000 ms/token -> LAUNCH/HOST-Dominated side of >=1.5 ms/tok bar
+
+top-15 host-API rows by total time:
+   50.00%     4.000 ms/tok      0.2 calls/tok  cudaLaunchKernel
+   50.00%     4.000 ms/tok      0.3 calls/tok  cudaStreamSynchronize

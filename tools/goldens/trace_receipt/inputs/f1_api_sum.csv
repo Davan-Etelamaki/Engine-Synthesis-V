@@ -1,0 +1,8 @@
+Time (%),Total Time (ns),Num Calls,Avg (ns),Name
+60.00,1200000000,5000,240000,cudaLaunchKernel (grid/block sized)
+20.00,400000000,100,4000000,cudaStreamSynchronize
+5.00,100000000,50,2000000,"cudaMemcpyAsync (Device DtoD), chunked"
+2.50,50000000,5,10000000,cudaMalloc
+1.50,30000000,3,10000000,cudaEventSynchronize (blocking)
+0.00,n/a,7,0,cudaGraphInstantiate
+1.00,20000000,4,5000000,cudaFree

@@ -1,0 +1,3 @@
+Time (%),Total Time (ns),Num Calls,Avg (ns),Name
+50.00,800000000,40,20000000,cudaLaunchKernel (saturation)
+50.00,800000000,60,13333333,cudaStreamSynchronize

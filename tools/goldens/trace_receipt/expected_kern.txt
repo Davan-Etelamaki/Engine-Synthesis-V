@@ -1,0 +1,22 @@
+traced tokens: 100  (all figures ms PER TOKEN)
+bucket                 ms/tok calls/tok note
+launch-family          12.000     50.0 cudaLaunchKernel/GraphLaunch
+sync                    4.300      1.0 stream/device/event sync
+copy/set                1.000      0.5 memcpy/memset
+alloc/free              0.700      0.1 malloc/free
+ALL host-API           18.000     51.6 full cuda_api_sum
+VERDICT(advisory): ALL host-API 18.000 ms/token -> LAUNCH/HOST-Dominated side of >=1.5 ms/tok bar
+
+top-15 host-API rows by total time:
+   60.00%    12.000 ms/tok     50.0 calls/tok  cudaLaunchKernel
+   20.00%     4.000 ms/tok      1.0 calls/tok  cudaStreamSynchronize
+    5.00%     1.000 ms/tok      0.5 calls/tok  cudaMemcpyAsync
+    2.50%     0.500 ms/tok      0.1 calls/tok  cudaMalloc
+    1.50%     0.300 ms/tok      0.0 calls/tok  cudaEventSynchronize
+    1.00%     0.200 ms/tok      0.0 calls/tok  cudaFree
+
+tools/goldens/trace_receipt/inputs/f3_kern_sum.csv: GPU-kernel busy 13.000 ms/token, 4 distinct kernels
+   30.00%     6.000 ms/tok      8.0 calls/tok  flashinfer::rmsnorm<<<grid, block>>>
+   25.00%     4.000 ms/tok      2.0 calls/tok  mamba_chunk_scan
+   15.00%     2.000 ms/tok      0.5 calls/tok  void very_long_kernel_name_template_example<double, float, h
+   10.00%     1.000 ms/tok      9.0 calls/tok  moe_gate_topk

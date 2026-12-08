@@ -1,0 +1,1 @@
+tools/goldens/trace_receipt/inputs/nocols.csv: missing columns ['Total Time (ns)'] (raw nsy CSV expected)

@@ -1,0 +1,1 @@
+tools/goldens/trace_receipt/inputs/junk.csv: no rows

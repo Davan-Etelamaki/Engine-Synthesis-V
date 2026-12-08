@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "tool": "tools/trace_receipt.v",
+  "tool_sha256": "10203c73530761a4ddb1fadbc5f4987a5e5c49c30e4211bb264b6fd1b9bdf9da",
+  "donor": {
+    "path": "$ARCHIVE_ROOT/20261208/trace_receipt.py",
+    "sha256": "97098c570d2d10b8e93c40ed7eaba96914f5de665eaf6cb1afc3f19a3205f1e9",
+    "lines": 98,
+    "execution": "NEVER executed (Human no-Python directive 2026-12-08); contract read statically"
+  },
+  "purpose": "QA receipt view: nsys cuda_api_sum / cuda_gpu_kern_sum CSVs -> host-API ms/token decomposition vs pre-registered 1.5 ms/tok bar (advisory; never grades a gate)",
+  "exit_codes": {
+    "0": "parsed ok",
+    "1": "empty csv | missing columns | no rows | token denominator unknown | unreadable input | infinity cell",
+    "2": "usage (argparse parity: missing positional, bad --tokens int, unknown flag)"
+  },
+  "build": "v -prod -o /tmp/trace_receipt tools/trace_receipt.v (V 0.5.3 e59da74; cache ritual rm -rf /tmp/vcache ~/.cache/v ~/.cache/vlang)",
+  "run": "bash tools/goldens/trace_receipt/battery.sh",
+  "cases": [
+    { "id": "basic", "note": "bucket math + fmt_name regex extraction + quoted-comma name + n/a-row skip + 1.5-bar verdict" },
+    { "id": "eqform", "note": "--tokens=N equals spaced form (same expected as basic)" },
+    { "id": "sidecar", "note": "trace_meta.json tokens intake via json2 (tokens 200)" },
+    { "id": "kern", "note": "--kern companion: busy-ms/token sum, top-10, >60-rune name cut60" },
+    { "id": "err_empty", "note": "empty csv rc1" },
+    { "id": "err_nocols", "note": "missing-columns list repr rc1" },
+    { "id": "err_norows", "note": "header-only rc1" },
+    { "id": "err_junk", "note": "all-rows-unparseable -> no rows rc1" },
+    { "id": "err_open", "note": "cannot open rc1" },
+    { "id": "err_notokens", "note": "denominator unknown rc1 (checked BEFORE csv load, donor order)" },
+    { "id": "err_tokens0", "note": "explicit --tokens 0 hits same guard" },
+    { "id": "usage_noargs", "note": "rc2" },
+    { "id": "usage_badint", "note": "rc2 invalid int" },
+    { "id": "usage_unknown", "note": "rc2 unknown flag" },
+    { "id": "usage_twopos", "note": "rc2 second positional" }
+  ],
+  "anchors": {
+    "f1_tokens_100": {
+      "launch_family": "1.2e9 ns = 12.000 ms/tok; 5000 calls = 50.0 calls/tok",
+      "sync": "(4e8+3e7) ns = 4.300; (100+3)/100 = 1.0",
+      "copy_set": "1e8 ns = 1.000; 50/100 = 0.5",
+      "alloc_free": "(5e7+2e7) = 0.700; 9/100 = 0.09 -> 0.1",
+      "all_host_api": "1.8e9 ns = 18.000; 5162/100 = 51.6",
+      "verdict": "18.000 >= 1.5 -> LAUNCH/HOST-Dominated side",
+      "kern_busy": "(6e8+4e8+2e8+1e8)/1e6/100 = 13.000 ms/token, 4 distinct kernels"
+    },
+    "format_laws": "row: '  %6.2f%%  %8.3f ms/tok  %7.1f calls/tok  name'; bucket: '%-18s %10.3f %8.1f %s'; stable desc-by-total sort (ties keep input order)"
+  },
+  "fidelity_notes": [
+    "python_float mirrors CPython float(): trim, sign, inf/infinity/nan, underscores-between-digits, strict grammar (no prefix parse); unparseable Total/Num cells skip the row (ValueError parity), unparseable Time (%) kills rc1 (donor uncaught-crash parity)",
+    "csv_records mirrors python csv.reader: doubled-quote escapes, embedded commas/newlines inside quotes, CRLF collapse, lone-CR separator",
+    "fmt_name mirrors re.match of 'ws*(cuda[letters]+|[word]+)ws*(' then 60-rune cut",
+    "docstring exit codes 2/3 aspirational in donor (never fire via sys.exit(message)); port implements ACTUAL donor semantics plus argparse-rc2 usage",
+    "expected_*.txt frozen from port output AFTER hand-derivation of every numeric field (see anchors); Python-era equivalence is by static contract, not executed cross-check (no-Python law)"
+  ]
+}
