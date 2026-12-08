@@ -108,7 +108,7 @@ Our consumption side is ready: `QuantFormat.exl3` parsed by the loader; decode k
 3. `rope_parameters` per-kind override exact semantics in transformers (plain theta assumed) — S1 source read.
 4. rmsnorm `unit_offset` kernel semantics confirmation (grep-level, no GPU).
 5. Gemma-4-module ↔ EG2-backbone module correspondence for the vendor quant map — S4.
-6. bf16 kernel-surface effort estimate once §5 opt-1 measured — LE call.
+6. bf16 kernel-surface effort estimate once §5 opt-1 measured — LE call. **Infra update (2026-12-09, `a3e8efe`):** `es_gemv_dense` landed dtype-parametric (f16 leg live; dtype=1 native-BF16 reserved → UNSUPPORTED) — the native-bf16 carve for EG2 extends this ABI without touching call sites; kernel-side surface still gated on opt-1.
 7. **NEW (S0)** `language_model.layers.N.layer_scalar` (rank-0 BF16, one per layer) — residual-scaling semantics not in config.json; confirm exact placement (pre-residual-add scale) against modeling source at S1. Global PLE-slice ordering (which 512-row block of `per_layer_model_projection` maps to which layer) likewise — row-major by layer index assumed, verify S1.
 
 ## Sources (fetched 2026-12-08)
