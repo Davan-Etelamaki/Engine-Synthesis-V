@@ -69,7 +69,10 @@ pub fn plan_model_arenas(manifest ModelManifest, max_batch int, max_seq int, kv_
 	a.reserve('kv_pool_nvfp4', u64(max_batch) * u64(max_seq) * kv_bytes_per_tok)!
 	kv_h := if manifest.cfg.num_key_value_heads > 0 { manifest.cfg.num_key_value_heads } else { 1 }
 	hd := if manifest.cfg.head_dim > 0 { manifest.cfg.head_dim } else { 128 }
-	a.reserve('sealkv_fp16_sink_tail', u64(max_batch) * 2 * 256 * u64(kv_h) * u64(hd) * 4)!
+	// Per-layer FP16 open tails: each paged-KV layer needs its own slot planes.
+	// Previously one shared region aliased every layer's tail (Phase-1 item 1).
+	kv_layers := manifest.cfg.kv_layer_count()
+	a.reserve('sealkv_fp16_sink_tail', u64(max_batch) * 2 * 256 * u64(kv_h) * u64(hd) * 4 * u64(kv_layers))!
 	has_gdn := manifest.cfg.linear_num_value_heads > 0 || manifest.cfg.model_type !in ['qwen3', 'qwen2', 'llama']
 	if has_gdn {
 		a.reserve('gdn_base_and_stage', u64(max_batch) * 6 * 108 * 1024 * 1024)!

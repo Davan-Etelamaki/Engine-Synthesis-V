@@ -32,12 +32,12 @@ es_status_t es_gemv_nvfp4(
 }
 
 es_status_t es_sealkv_seal_page(
-    const void* k_fp16, const void* v_fp16,
+    const void* sealkv_fp16, const int32_t* page_fp16_slot,
     void* k_nvfp4, void* k_scales_e4m3, void* k_mean_fp16,
     void* v_nvfp4, void* v_scales_e4m3,
     int32_t num_pages, int32_t page_size, int32_t num_kv_heads, int32_t head_dim,
     const int32_t* d_page_ids, es_stream_t stream) {
-    (void)k_fp16; (void)v_fp16; (void)k_nvfp4; (void)k_scales_e4m3; (void)k_mean_fp16;
+    (void)sealkv_fp16; (void)page_fp16_slot; (void)k_nvfp4; (void)k_scales_e4m3; (void)k_mean_fp16;
     (void)v_nvfp4; (void)v_scales_e4m3; (void)num_pages; (void)page_size;
     (void)num_kv_heads; (void)head_dim; (void)d_page_ids; (void)stream;
     return ES_ERR_UNSUPPORTED;
@@ -71,11 +71,12 @@ es_status_t es_nvfp4_mirror_page(
 
 es_status_t es_nvfp4_paged_attn_prefill(
     const void* q, const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
-    const void* v_nvfp4, const void* v_scales_e4m3, const EsGraphDesc* desc, void* out,
+    const void* v_nvfp4, const void* v_scales_e4m3, const void* sealkv_fp16,
+    const int32_t* page_fp16_slot, const EsGraphDesc* desc, void* out,
     int32_t total_tokens, int32_t num_q_heads, int32_t num_kv_heads,
     int32_t head_dim, int32_t page_size, float sm_scale, es_stream_t stream) {
     (void)q; (void)k_nvfp4; (void)k_scales_e4m3; (void)k_mean_fp16;
-    (void)v_nvfp4; (void)v_scales_e4m3; (void)desc; (void)out;
+    (void)v_nvfp4; (void)v_scales_e4m3; (void)sealkv_fp16; (void)page_fp16_slot; (void)desc; (void)out;
     (void)total_tokens; (void)num_q_heads; (void)num_kv_heads;
     (void)head_dim; (void)page_size; (void)sm_scale; (void)stream;
     return ES_ERR_UNSUPPORTED;

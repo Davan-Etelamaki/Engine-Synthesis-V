@@ -75,8 +75,8 @@ __device__ __forceinline__ float block_reduce_sum_warps(float val, float* sh_war
 }
 
 __global__ void sealkv_seal_kernel(
-    const half* __restrict__ k_fp16,
-    const half* __restrict__ v_fp16,
+    const half* __restrict__ sealkv_fp16,
+    const int32_t* __restrict__ page_fp16_slot,
     uint8_t* __restrict__ k_nvfp4,
     __nv_fp8_e4m3* __restrict__ k_scales,
     half* __restrict__ k_mean,
@@ -88,21 +88,27 @@ __global__ void sealkv_seal_kernel(
     int32_t head_dim)
 {
     int p_idx = blockIdx.x;
-    int pid = page_ids ? page_ids[p_idx] : p_idx;
+    int pid = page_ids ? page_ids[p_idx] : p_idx;  // physical page id
     if (pid < 0) return;
+    int slot = page_fp16_slot ? page_fp16_slot[pid] : -1;
+    if (slot < 0) return;  // page has no FP16 open tail — nothing to seal from
     int h = blockIdx.y;
     int d_blk = threadIdx.x;  // 16 elements per thread
     if (d_blk * 16 >= head_dim) return;
 
     int stride_tok = num_kv_heads * head_dim;
-    int64_t page_base = (int64_t)pid * page_size * stride_tok + (int64_t)h * head_dim + d_blk * 16;
+    // Unified FP16 sink layout (matches kv_append_fp16 / attention kernels):
+    // K plane at (slot*2+0), V plane at (slot*2+1), each plane
+    // page_size*num_kv_heads*head_dim halves — per-layer base chosen by the caller.
+    const int64_t slot_plane_stride = (int64_t)page_size * num_kv_heads * head_dim;
+    int64_t page_base = (int64_t)slot * 2 * slot_plane_stride + (int64_t)h * head_dim + d_blk * 16;
 
     // 1. Per-page K channel mean across page_size tokens (BMS)
     float mean_acc[16] = {0};
     for (int t = 0; t < page_size; ++t) {
         #pragma unroll
         for (int e = 0; e < 16; ++e) {
-            mean_acc[e] += __half2float(k_fp16[page_base + (int64_t)t * stride_tok + e]);
+            mean_acc[e] += __half2float(sealkv_fp16[page_base + (int64_t)t * stride_tok + e]);
         }
     }
     float inv_p = 1.0f / (float)page_size;
@@ -119,8 +125,8 @@ __global__ void sealkv_seal_kernel(
         float kamax = 0.0f, vamax = 0.0f;
         #pragma unroll
         for (int e = 0; e < 16; ++e) {
-            kv[e] = __half2float(k_fp16[page_base + (int64_t)t * stride_tok + e]) - mean_acc[e];
-            vv[e] = __half2float(v_fp16[page_base + (int64_t)t * stride_tok + e]);
+            kv[e] = __half2float(sealkv_fp16[page_base + (int64_t)t * stride_tok + e]) - mean_acc[e];
+            vv[e] = __half2float(sealkv_fp16[page_base + slot_plane_stride + (int64_t)t * stride_tok + e]);
             kamax = fmaxf(kamax, fabsf(kv[e]));
             vamax = fmaxf(vamax, fabsf(vv[e]));
         }
@@ -233,6 +239,8 @@ __global__ void nvfp4_paged_prefill_kernel(
     const half* __restrict__ k_mean,
     const uint8_t* __restrict__ v_nvfp4,
     const __nv_fp8_e4m3* __restrict__ v_scales,
+    const half* __restrict__ sealkv_fp16,
+    const int32_t* __restrict__ page_fp16_slot,
     EsGraphDesc desc,
     half* __restrict__ out,
     int32_t total_tokens,
@@ -272,16 +280,25 @@ __global__ void nvfp4_paged_prefill_kernel(
     float o_acc = 0.0f;
     int n_pages = (kv_limit + page_size - 1) / page_size;
     int blocks_per_head = head_dim / 16;
+    // SealKV FP16 open tail: same layout and branch condition as the decode kernel —
+    // K at (slot*2+0), V at (slot*2+1), each plane page_size*num_kv_heads*head_dim halves.
+    const int64_t slot_plane_stride = (int64_t)page_size * num_kv_heads * head_dim;
 
     for (int p = 0; p < n_pages; ++p) {
         int phys = desc.d_block_table[(int64_t)row * desc.max_seq_pages + p];
         if (phys < 0) continue;
+        int fp16_slot = (page_fp16_slot && sealkv_fp16) ? page_fp16_slot[phys] : -1;
         int tok_end = min(page_size, kv_limit - p * page_size);
         float km = (active_d && k_mean) ? __half2float(k_mean[((int64_t)phys * num_kv_heads + kvh) * head_dim + d]) : 0.0f;
 
         for (int t = 0; t < tok_end; ++t) {
             float kv = 0.0f, vv = 0.0f;
             if (active_d) {
+                if (fp16_slot >= 0) {
+                    int64_t tok_off = ((int64_t)t * num_kv_heads + kvh) * head_dim + d;
+                    kv = __half2float(sealkv_fp16[((int64_t)fp16_slot * 2 + 0) * slot_plane_stride + tok_off]);
+                    vv = __half2float(sealkv_fp16[((int64_t)fp16_slot * 2 + 1) * slot_plane_stride + tok_off]);
+                } else {
                 int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + (d / 2);
                 int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + (d / 16);
                 half2 kd = decode_e2m1x2(k_nvfp4[pk_off]);
@@ -290,6 +307,7 @@ __global__ void nvfp4_paged_prefill_kernel(
                 float v_elem = (d & 1) ? __half2float(vd.y) : __half2float(vd.x);
                 kv = k_elem * (float)k_scales[sc_off] + km;
                 vv = v_elem * (float)v_scales[sc_off];
+                }
             }
             float prod = block_reduce_sum_warps(qv * kv, sh_warps, num_warps);
             float score = prod * sm_scale;
@@ -311,13 +329,13 @@ __global__ void nvfp4_paged_prefill_kernel(
 extern "C" {
 
 es_status_t es_sealkv_seal_page(
-    const void* k_fp16, const void* v_fp16,
+    const void* sealkv_fp16, const int32_t* page_fp16_slot,
     void* k_nvfp4, void* k_scales_e4m3, void* k_mean_fp16,
     void* v_nvfp4, void* v_scales_e4m3,
     int32_t num_pages, int32_t page_size, int32_t num_kv_heads, int32_t head_dim,
     const int32_t* d_page_ids, es_stream_t stream)
 {
-    if (!k_fp16 || !v_fp16 || !k_nvfp4 || !k_scales_e4m3 || !k_mean_fp16 || !v_nvfp4 || !v_scales_e4m3 ||
+    if (!sealkv_fp16 || !k_nvfp4 || !k_scales_e4m3 || !k_mean_fp16 || !v_nvfp4 || !v_scales_e4m3 ||
         page_size <= 0 || num_kv_heads <= 0 || head_dim <= 0 || (head_dim % 16) != 0) {
         return ES_ERR_INVALID_ARG;
     }
@@ -325,7 +343,7 @@ es_status_t es_sealkv_seal_page(
     dim3 grid((unsigned)num_pages, (unsigned)num_kv_heads, 1);
     dim3 block((unsigned)(head_dim / 16), 1, 1);
     sealkv_seal_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
-        (const half*)k_fp16, (const half*)v_fp16,
+        (const half*)sealkv_fp16, page_fp16_slot,
         (uint8_t*)k_nvfp4, (__nv_fp8_e4m3*)k_scales_e4m3, (half*)k_mean_fp16,
         (uint8_t*)v_nvfp4, (__nv_fp8_e4m3*)v_scales_e4m3,
         d_page_ids, page_size, num_kv_heads, head_dim);
@@ -439,7 +457,9 @@ es_status_t es_nvfp4_mirror_page(
 
 es_status_t es_nvfp4_paged_attn_prefill(
     const void* q, const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
-    const void* v_nvfp4, const void* v_scales_e4m3, const EsGraphDesc* desc, void* out,
+    const void* v_nvfp4, const void* v_scales_e4m3,
+    const void* sealkv_fp16, const int32_t* page_fp16_slot,
+    const EsGraphDesc* desc, void* out,
     int32_t total_tokens, int32_t num_q_heads, int32_t num_kv_heads,
     int32_t head_dim, int32_t page_size, float sm_scale, es_stream_t stream)
 {
@@ -447,6 +467,8 @@ es_status_t es_nvfp4_paged_attn_prefill(
         num_q_heads <= 0 || num_kv_heads <= 0 || head_dim <= 0 || head_dim > 1024 || page_size <= 0) {
         return ES_ERR_INVALID_ARG;
     }
+    // The FP16 open-tail pair is optional as a unit: either both present or both null.
+    if ((!sealkv_fp16) != (!page_fp16_slot)) return ES_ERR_INVALID_ARG;
     if (total_tokens <= 0 || desc->active_rows <= 0) return ES_OK;
     int threads = ((head_dim + 31) / 32) * 32;
     dim3 grid((unsigned)total_tokens, (unsigned)num_q_heads, 1);
@@ -454,6 +476,7 @@ es_status_t es_nvfp4_paged_attn_prefill(
     nvfp4_paged_prefill_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
         (const half*)q, (const uint8_t*)k_nvfp4, (const __nv_fp8_e4m3*)k_scales_e4m3,
         (const half*)k_mean_fp16, (const uint8_t*)v_nvfp4, (const __nv_fp8_e4m3*)v_scales_e4m3,
+        (const half*)sealkv_fp16, page_fp16_slot,
         *desc, (half*)out, total_tokens, num_q_heads, num_kv_heads, head_dim, page_size, sm_scale);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }

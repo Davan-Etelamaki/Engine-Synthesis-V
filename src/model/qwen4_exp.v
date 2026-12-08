@@ -193,6 +193,10 @@ pub mut:
 	layer_km_stride  u64
 	layer_v_stride   u64
 	layer_vs_stride  u64
+	// Per-layer base stride into the FP16 open-tail region (see sealkv_fp16).
+	// Slot space stays global (page_fp16_slot maps phys page -> slot); each layer
+	// reads/writes its own planes at base + kv_idx * layer_sk_stride.
+	layer_sk_stride  u64
 }
 
 pub struct ActivationScratch {
@@ -573,11 +577,7 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.kv_bufs.v_nvfp4 = unsafe { voidptr(kb + k_part + ks_part + km_part) }
 		m.kv_bufs.v_scales_e4m3 = unsafe { voidptr(kb + k_part + ks_part + km_part + v_part) }
 		m.kv_bufs.qsa_k_pooled = unsafe { voidptr(kb + k_part + ks_part + km_part + v_part + vs_part) }
-		is_dense := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
-		mut n_kv_layers := if m.qsa_layers.len > 0 { m.qsa_layers.len } else { 1 }
-		if !is_dense && m.manifest.cfg.mtp_num_hidden_layers > 0 {
-			n_kv_layers += m.manifest.cfg.mtp_num_hidden_layers
-		}
+		n_kv_layers := m.manifest.cfg.kv_layer_count()
 		m.kv_bufs.kv_num_layers = n_kv_layers
 		m.kv_bufs.layer_k_stride = (k_part / u64(n_kv_layers)) & ~u64(255)
 		m.kv_bufs.layer_ks_stride = (ks_part / u64(n_kv_layers)) & ~u64(255)
@@ -587,6 +587,21 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	}
 	if sk_base := m.device_arena.region_ptr('sealkv_fp16_sink_tail') {
 		m.kv_bufs.sealkv_fp16 = sk_base
+		// Per-layer FP16 open tails (Phase-1 item 1): the region was formerly treated
+		// as one buffer shared by every layer, aliasing each layer's tail onto the
+		// same slots. Slot numbering stays global (page_fp16_slot maps phys -> slot);
+		// consumers index base + kv_idx * layer_sk_stride, mirroring the NVFP4 planes.
+		mut sk_sz := u64(0)
+		for r in m.arena.regions {
+			if r.name == 'sealkv_fp16_sink_tail' {
+				sk_sz = r.size
+				break
+			}
+		}
+		n_kv := m.manifest.cfg.kv_layer_count()
+		if sk_sz > 0 && n_kv > 0 {
+			m.kv_bufs.layer_sk_stride = (sk_sz / u64(n_kv)) & ~u64(255)
+		}
 	}
 	if !dry_run && cuda.is_cuda_enabled() {
 		if m.act.hidden != unsafe { nil } {
@@ -1356,6 +1371,13 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 	lk_mean := unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + u64(safe_kv_idx) * m.kv_bufs.layer_km_stride) }
 	lv_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + u64(safe_kv_idx) * m.kv_bufs.layer_v_stride) }
 	lv_scales := unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + u64(safe_kv_idx) * m.kv_bufs.layer_vs_stride) }
+	// Per-layer FP16 open-tail base (Phase-1 item 1): same safe_kv_idx striding as the
+	// NVFP4 planes above. Nil when SealKV is off or buffers are absent, which every
+	// consumer below treats as "no tail path, NVFP4 only".
+	mut l_sk := voidptr(0)
+	if m.cfg.sealkv_enabled && m.kv_bufs.sealkv_fp16 != unsafe { nil } && m.kv_bufs.layer_sk_stride > 0 {
+		l_sk = unsafe { voidptr(u64(m.kv_bufs.sealkv_fp16) + u64(safe_kv_idx) * m.kv_bufs.layer_sk_stride) }
+	}
 	if has_qsa && m.kv_bufs.qsa_k_pooled != unsafe { nil } {
 		if lw.idx_qk_lin.w != unsafe { nil } {
 			idx_h := if m.manifest.cfg.indexer_n_heads > 0 { m.manifest.cfg.indexer_n_heads } else { 4 }
@@ -1376,25 +1398,26 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 			return error('${layer_label} kv_append_nvfp4 failed: rc=${rc_kva}')
 		}
 	}
-	if m.cfg.sealkv_enabled && m.kv_bufs.sealkv_fp16 != unsafe { nil } {
-		cuda.kv_append_fp16(m.act.k_buf, m.act.v_buf, m.kv_bufs.sealkv_fp16, m.kv_bufs.page_fp16_slot, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
+	if m.cfg.sealkv_enabled && l_sk != unsafe { nil } {
+		cuda.kv_append_fp16(m.act.k_buf, m.act.v_buf, l_sk, m.kv_bufs.page_fp16_slot, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
 	}
 	if is_prefill || rows > bsz {
-		rc_pa := cuda.nvfp4_paged_attn_prefill(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, desc_ptr, m.act.attn_out, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
+		// Prefill must honor the same FP16 open-tail path as decode: the just-appended
+		// tokens live in the FP16 sink until their page seals, and reading them from
+		// NVFP4 instead desyncs prefill vs decode attention (Phase-1 item 1).
+		rc_pa := cuda.nvfp4_paged_attn_prefill(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, l_sk, m.kv_bufs.page_fp16_slot, desc_ptr, m.act.attn_out, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
 		if rc_pa != 0 {
 			return error('${layer_label} paged_attn_prefill failed: rc=${rc_pa}')
 		}
 	} else {
-		// SealKV FP16 open-tail: decode must read the FP16 sink tail through the
-		// same buffers kv_append_fp16 writes above; previously passed nil,nil,
-		// silently bypassing the tail path while sealkv_enabled defaulted true.
-		mut sk_ptr := m.kv_bufs.sealkv_fp16
+		// SealKV FP16 open-tail: decode reads the per-layer FP16 sink tail written by
+		// kv_append_fp16 above (l_sk is nil unless the tail path is active, in which
+		// case the kernel falls back to NVFP4 for every page).
 		mut sk_slot := m.kv_bufs.page_fp16_slot
-		if !m.cfg.sealkv_enabled || sk_ptr == unsafe { nil } || sk_slot == unsafe { nil } {
-			sk_ptr = unsafe { nil }
+		if l_sk == unsafe { nil } || sk_slot == unsafe { nil } {
 			sk_slot = unsafe { nil }
 		}
-		rc_da := cuda.nvfp4_paged_attn_decode(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, sk_ptr, sk_slot, desc_ptr, m.act.attn_out, i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
+		rc_da := cuda.nvfp4_paged_attn_decode(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, l_sk, sk_slot, desc_ptr, m.act.attn_out, i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
 		if rc_da != 0 {
 			return error('${layer_label} paged_attn_decode failed: rc=${rc_da}')
 		}
@@ -1902,14 +1925,15 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		// step's attention runs — eager, capture, or replay alike. Stream order puts
 		// the exact-FP16 appends (and replayed graph) after this kernel.
 		if !batch.is_prefill && !batch.dry_run && m.cfg.sealkv_enabled && m.kv_bufs.mirror_pending
-			&& m.kv_bufs.sealkv_fp16 != unsafe { nil } && m.kv_bufs.mirror_phys >= 0 {
+			&& m.kv_bufs.sealkv_fp16 != unsafe { nil } && m.kv_bufs.layer_sk_stride > 0 && m.kv_bufs.mirror_phys >= 0 {
 			for ki := 0; ki < m.qsa_layers.len; ki++ {
 				mk_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + u64(ki) * m.kv_bufs.layer_k_stride) }
 				mk_scales := unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + u64(ki) * m.kv_bufs.layer_ks_stride) }
 				mk_mean := unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + u64(ki) * m.kv_bufs.layer_km_stride) }
 				mv_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + u64(ki) * m.kv_bufs.layer_v_stride) }
 				mv_scales := unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + u64(ki) * m.kv_bufs.layer_vs_stride) }
-				rc_mp := cuda.nvfp4_mirror_page(mk_nvfp4, mk_scales, mk_mean, mv_nvfp4, mv_scales, m.kv_bufs.sealkv_fp16, &entry.desc, i32(m.kv_bufs.mirror_page), i32(m.kv_bufs.mirror_phys), i32(m.kv_bufs.mirror_slot), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
+				mk_fp16 := unsafe { voidptr(u64(m.kv_bufs.sealkv_fp16) + u64(ki) * m.kv_bufs.layer_sk_stride) }
+				rc_mp := cuda.nvfp4_mirror_page(mk_nvfp4, mk_scales, mk_mean, mv_nvfp4, mv_scales, mk_fp16, &entry.desc, i32(m.kv_bufs.mirror_page), i32(m.kv_bufs.mirror_phys), i32(m.kv_bufs.mirror_slot), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
 				if rc_mp != 0 {
 					return error('sealkv frontier mirror failed (kv layer ${ki}): rc=${rc_mp}')
 				}

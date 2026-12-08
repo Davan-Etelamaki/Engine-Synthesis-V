@@ -71,10 +71,12 @@ es_status_t es_gemv_nvfp4(
     int32_t n_dim,
     es_stream_t stream);
 
-/* SealKV: seal an FP16 settled KV page into NVFP4 with per-page K channel mean subtraction. */
+/* SealKV: seal a page's FP16 open-tail slots into NVFP4 with per-page K channel mean
+   subtraction. Reads the unified per-layer sealkv_fp16 arena ([slot*2]=K,[slot*2+1]=V)
+   resolved through page_fp16_slot[phys]; sealed NVFP4 planes stay physical-page indexed. */
 es_status_t es_sealkv_seal_page(
-    const void* k_fp16,
-    const void* v_fp16,
+    const void* sealkv_fp16,
+    const int32_t* page_fp16_slot,
     void* k_nvfp4,
     void* k_scales_e4m3,
     void* k_mean_fp16,
@@ -134,6 +136,8 @@ es_status_t es_nvfp4_paged_attn_prefill(    const void* q,
     const void* k_mean_fp16,
     const void* v_nvfp4,
     const void* v_scales_e4m3,
+    const void* sealkv_fp16,
+    const int32_t* page_fp16_slot,
     const EsGraphDesc* desc,
     void* out,
     int32_t total_tokens,

@@ -98,6 +98,34 @@ pub:
 	layer_types                    []string
 }
 
+// kv_layer_count is the single source of truth for how many model layers own a
+// paged-KV partition: full-attention layers (mirroring build_qwen4_exp's layer-kind
+// partition exactly), floored at 1, plus the MTP layer when the model carries one.
+// Both the loader's arena reservations and the runtime's per-layer KV/SealKV strides
+// divide by this so the two can never drift apart.
+pub fn (c &ModelConfig) kv_layer_count() int {
+	n_layers := if c.num_hidden_layers > 0 { c.num_hidden_layers } else { 48 }
+	interval := if c.full_attention_interval > 0 { c.full_attention_interval } else { 4 }
+	is_dense := c.linear_num_value_heads == 0 && c.model_type in ['qwen3', 'qwen2', 'llama']
+	mut n := 0
+	for i := 0; i < n_layers; i++ {
+		mut is_full := is_dense || ((i + 1) % interval == 0)
+		if !is_dense && i < c.layer_types.len {
+			is_full = c.layer_types[i] == 'full_attention'
+		}
+		if is_full {
+			n++
+		}
+	}
+	if n == 0 {
+		n = 1
+	}
+	if !is_dense && c.mtp_num_hidden_layers > 0 {
+		n += c.mtp_num_hidden_layers
+	}
+	return n
+}
+
 pub struct PleShardLoc {
 pub:
 	name      string
