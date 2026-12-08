@@ -499,6 +499,30 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	}
 }
 
+// Named-region layout inside the 'act_scratch_and_graph_desc' arena band
+// (registry 1.3b): the hyper-connection streams plane occupies
+// [streams_band_off, +streams_band_len) and moe_scratch begins right after.
+// Forward legs writing more than streams_row_capacity() rows spill past the
+// band end into the moe/expert bands (long-prompt corruption defect).
+const streams_band_off = u64(320) * 1024 * 1024
+const streams_band_len = u64(32) * 1024 * 1024
+const act_region_len = u64(416) * 1024 * 1024
+
+// streams_row_capacity is how many rows the named streams band
+// ('act_scratch_and_graph_desc.streams_f32') safely holds at the loaded
+// geometry (registry 1.3b): a row is hc_hidden f32, hc_hidden =
+// hc_count × hidden_size (matches the dma byte math in execute_ple_injection).
+// Returns 0 when geometry is unknown (dry/test fixtures); callers treat 0 as
+// "no clamp / no assert".
+pub fn (m &Qwen4ExpModel) streams_row_capacity() int {
+	hc := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
+	row_bytes := u64(hc) * u64(m.manifest.cfg.hidden_size) * 4
+	if row_bytes == 0 {
+		return 0
+	}
+	return int(streams_band_len / row_bytes)
+}
+
 pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	m.device_arena = loader.allocate_device_arena(m.arena, dry_run)!
 	if act_base := m.device_arena.region_ptr('act_scratch_and_graph_desc') {
@@ -546,8 +570,8 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.mtp_head.next_hidden = unsafe { voidptr(b + 288 * 1024 * 1024) }
 		m.mtp_head.logits_buf = unsafe { &f32(b + 300 * 1024 * 1024) }
 		m.mtp_head.draft_tok_buf = unsafe { &i32(b + 318 * 1024 * 1024) }
-		m.hc_slots.streams_f32 = unsafe { &f32(b + 320 * 1024 * 1024) }
-		m.act.moe_scratch = unsafe { voidptr(b + 352 * 1024 * 1024) }
+		m.hc_slots.streams_f32 = unsafe { &f32(b + streams_band_off) }
+		m.act.moe_scratch = unsafe { voidptr(b + streams_band_off + streams_band_len) }
 		m.act.d_expert_ids = unsafe { &i32(b + 384 * 1024 * 1024) }
 		m.act.d_expert_weights = unsafe { &f32(b + 386 * 1024 * 1024) }
 		m.act.d_shared_gate = unsafe { &f32(b + 388 * 1024 * 1024) }
@@ -559,6 +583,14 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.mtp_head.tok_emb_buf = unsafe { voidptr(b + 406 * 1024 * 1024) }
 		m.mtp_head.ones_f32 = unsafe { &f32(b + 410 * 1024 * 1024) }
 		m.mtp_head.d_tok_buf = unsafe { &i32(b + 412 * 1024 * 1024) }
+		// Boot-time capacity asserts (registry 1.3b/1.4): illegal band/chunk
+		// combos fail loud here, not as silent long-prompt corruption later.
+		if streams_band_off + streams_band_len > act_region_len {
+			return error("boot capacity assert: named region 'act_scratch_and_graph_desc' layout drift (streams band end ${streams_band_off + streams_band_len} B > ${act_region_len} B)")
+		}
+		if rc := m.streams_row_capacity(); rc > 0 && rc < m.cfg.page_size {
+			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.streams_f32' holds ${rc} rows < page_size ${m.cfg.page_size} (hidden=${m.manifest.cfg.hidden_size} hc=${m.manifest.cfg.hc_count})")
+		}
 	}
 	if gdn_base := m.device_arena.region_ptr('gdn_base_and_stage') {
 		// GDN ABI v2 (Phase-1 item 4): the four pointers below are PLANES of the
@@ -2173,6 +2205,19 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 		cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), src_streams, u64(bsz) * u64(hc_mult) * u64(hidden_dim) * 4, cuda.cuda_memcpy_device_to_device, m.streams.compute)
 	}
 
+	// MTP-P1 (registry 1.3a): the draft loop must not RoPE at the trunk row or
+	// rewrite one KV slot. Trunk forward uploads seq_lens = the per-row position
+	// of the token it just processed (forward() :1849-1854; callers pass
+	// positions == seq_lens == append index, http.v :249-250), so after that
+	// append the next token lives at base+1 and draft step s at base+1+s.
+	// Read the trunk values back once; the loop bumps positions + seqlens per step.
+	mut mtp_base_len := []i32{len: bsz}
+	mut mtp_pos := []i32{len: bsz}
+	mut mtp_len := []i32{len: bsz}
+	if !dry_run && is_full_mtp && m.kv_bufs.d_seqlens != unsafe { nil } {
+		m.streams.dma_d2h_sync(mtp_base_len.data, m.kv_bufs.d_seqlens, u64(bsz) * 4)
+	}
+
 	for s := 0; s < num_drafts; s++ {
 		if dry_run {
 			trace << 'mtp_step=${s}:es_mtp_draft_step(bsz=${bsz},dim=${hidden_dim},vocab=${vocab_size})'
@@ -2182,6 +2227,25 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			return error('MTP draft head not active')
 		}
 		if is_full_mtp {
+			// MTP-P1 (registry 1.3a): advance cache position per draft step.
+			// RoPE reads m.kv_bufs.d_positions (run_qsa_attention_step), the
+			// QSA indexer reads m.kv_bufs.d_seqlens, and kv_append/attention
+			// read desc.d_cache_seqlens — graph-bucket entries carry a private
+			// seqlens buffer (ffi.v get_or_alloc), so bump it independently.
+			// Same-stream async H2D keeps these ordered ahead of the step's kernels.
+			for b := 0; b < bsz; b++ {
+				mtp_pos[b] = mtp_base_len[b] + i32(s) + 1
+				mtp_len[b] = mtp_pos[b]
+			}
+			if m.kv_bufs.d_positions != unsafe { nil } {
+				cuda.memcpy_async(voidptr(m.kv_bufs.d_positions), mtp_pos.data, u64(bsz) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			}
+			if m.kv_bufs.d_seqlens != unsafe { nil } {
+				cuda.memcpy_async(voidptr(m.kv_bufs.d_seqlens), mtp_len.data, u64(bsz) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			}
+			if desc_val.d_cache_seqlens != unsafe { nil } && voidptr(desc_val.d_cache_seqlens) != voidptr(m.kv_bufs.d_seqlens) {
+				cuda.memcpy_async(voidptr(desc_val.d_cache_seqlens), mtp_len.data, u64(bsz) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			}
 			// 1. Embed cur_toks -> pre_fc_norm_embedding (unit_offset=1) -> fc_embedding
 			if m.mtp_head.d_tok_buf == unsafe { nil } || m.mtp_head.tok_emb_buf == unsafe { nil } || m.act.embed_w == unsafe { nil } {
 				return error('MTP embedding buffers not initialized')
