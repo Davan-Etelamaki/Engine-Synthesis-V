@@ -19,6 +19,9 @@
 
 **Verification law for this launch (Workspace rules):** no Python; grades from direct artifact inspection + compiled-V tooling; evidence lands under `evidence/<gate>/<UTCstamp>_<slug>/` with manifests; PIN ledger enforced at every launch (`PINS.txt` discipline); nothing trusted from log lines alone — artifacts gate success.
 
+**Board mirror (Tasks promoted 2026-12-09 07:05+08, PM3).** R-0 → task:ed62155d-1d20-4bf5-9368-e54df3cc92fc (@Lead Engineer) · R-1 → task:3d7d54a7-d293-4249-897e-7d976d26700b (@Researcher) · R-2 → task:15538595-3dce-41c7-8136-79fcebeea92d (@Lead Engineer) · R-3 → task:e7ab00bb-aa1a-4550-a282-f6813a89b404 (@Lead Engineer) · R-4 → task:fd1a1997-7d27-41ad-a8db-6dabac512a2a (@Lead Engineer) · R-5 → task:fa8f70eb-a452-47ea-95c8-fb2e47ae8f47 (@Documentation Specialist). Status transitions are recorded on the board; this file stays the scope/acceptance authority.
+Late-breaking facts folded in: boot #5 grading CLOSED by @Business Analyst 07:03+08 (tripple census reconciliation exact; row-selection at the L20 producer is the sharpened frame — 13-row prefill already 100 % NaN); @human authorized pruning of pre-existing Python/caches/build/dsh-test classes on sm89-host (07:02+08).
+
 **PM process corrections attached to this ledger.**
 1. One tracked requirements doc (this file) — status changes land as commits here, not only as thread prose.
 2. Launch queue mirrors on the team board when the project carries Tasks (board was empty all campaign; owner to promote R-items so state is machine-visible).
