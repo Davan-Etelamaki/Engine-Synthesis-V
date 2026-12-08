@@ -547,6 +547,21 @@ es_status_t es_moe_experts_exl3(
     int32_t cb,
     es_stream_t stream);
 
+/* Plain dense 16-bit GEMV (run_linear generic leg): y = x @ W^T, W row-major
+ * [n_dim,k_dim], no scale operands, fp32 accumulation. dtype: 0 = f16 device
+ * storage (BF16 sources are converted to f16 bits by staging); 1 = native
+ * bf16 storage, reserved (returns ES_ERR_UNSUPPORTED until a native path
+ * exists for R4/EG2). */
+es_status_t es_gemv_dense(
+    const void* x,
+    const void* w,
+    void* y,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
+    int32_t dtype,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

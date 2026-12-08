@@ -2,6 +2,7 @@ module loader
 
 import cuda
 import encoding.binary
+import math
 import os
 
 pub const arena_align = u64(2 * 1024 * 1024)
@@ -414,6 +415,60 @@ pub fn (mut l ShardLoader) load_host_f16_tensor(base_name string) ![]u16 {
 	for i := 0; i < n_elem; i++ {
 		v := binary.little_endian_u16(raw[i * 2..i * 2 + 2])
 		out[i] = if is_bf16 { bf16_bits_to_f16_bits(v) } else { v }
+	}
+	return out
+}
+
+fn f16_bits_to_f32(h u16) f32 {
+	// Exact host-side half->float; mirrors f16_u16_to_f32 in model/qwen4_exp.v
+	// (loader cannot import model). Handles zeros, subnormals, inf/nan.
+	sign := (u32(h) & 0x8000) << 16
+	exp := (u32(h) >> 10) & 0x1F
+	mant := u32(h) & 0x3FF
+	mut bits := u32(0)
+	if exp == 0 {
+		if mant == 0 {
+			bits = sign
+		} else {
+			mut mm := mant
+			mut ee := u32(127 - 14)
+			for (mm & 0x400) == 0 {
+				mm <<= 1
+				ee--
+			}
+			mm &= 0x3FF
+			bits = sign | (ee << 23) | (mm << 13)
+		}
+	} else if exp == 31 {
+		bits = sign | 0x7F800000 | (mant << 13)
+	} else {
+		bits = sign | ((exp + 112) << 23) | (mant << 13)
+	}
+	return math.f32_from_bits(bits)
+}
+
+// load_widened_f32 reads a small host tensor and returns exact f32 values.
+// GDN ABI v2 takes `const float*` for A_log/dt_bias; those ship BF16 in this
+// checkpoint and the generic 2-byte staging path converts BF16->f16 bits
+// (stage_loc_to_device), so feeding the staged device pointer to an f32 read
+// is garbage. BF16->f32 via bits<<16 is lossless; F16->f32 is exact.
+pub fn (mut l ShardLoader) load_widened_f32(base_name string) ![]f32 {
+	qdesc := l.manifest.resolve_quant_tensor(base_name) or {
+		return error('widened f32 tensor not found: ${base_name}')
+	}
+	if qdesc.weight.meta.dtype != 'BF16' && qdesc.weight.meta.dtype != 'F16' {
+		return error('load_widened_f32: unsupported dtype ${qdesc.weight.meta.dtype} for ${base_name} (expected BF16/F16)')
+	}
+	raw := l.read_loc_bytes_cached(qdesc.weight)!
+	if raw.len % 2 != 0 {
+		return error('load_widened_f32: odd byte count (${raw.len}) for ${base_name}')
+	}
+	n_elem := raw.len / 2
+	is_bf16 := qdesc.weight.meta.dtype == 'BF16'
+	mut out := []f32{len: n_elem}
+	for i := 0; i < n_elem; i++ {
+		v := binary.little_endian_u16(raw[i * 2..i * 2 + 2])
+		out[i] = if is_bf16 { math.f32_from_bits(u32(v) << 16) } else { f16_bits_to_f32(v) }
 	}
 	return out
 }

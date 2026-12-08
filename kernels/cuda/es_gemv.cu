@@ -1452,4 +1452,63 @@ es_status_t es_moe_experts_exl3(
     return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
+// --- Plain dense 16-bit GEMV: run_linear generic leg (es_gemv_dense) -----------
+// y[r,n] = sum_k x[r,k] * w[n,k]; W row-major [out,in]; no scale operands;
+// fp32 accumulation. x/y are f16. Staging converts BF16 checkpoints to f16
+// bits at upload (gpu_loader.v:351), so device storage is f16 today; dtype==1
+// (native bf16 storage) is reserved for R4/EG2 and rejected at runtime until
+// a native path exists.
+namespace {
+__global__ void gemv_dense_f16_kernel(
+    const half* __restrict__ x, const half* __restrict__ w, half* __restrict__ y,
+    int k_dim, int n_dim)
+{
+    const int col = blockIdx.x * 8 + threadIdx.y;
+    const int row = blockIdx.y;
+    if (col >= n_dim) return;
+    const half* xr = x + (size_t)row * k_dim;
+    const half* wr = w + (size_t)col * k_dim;
+    float acc = 0.f;
+    if ((k_dim & 7) == 0) {
+        const int k_vec = k_dim & ~7;
+        for (int k = threadIdx.x; k < k_vec; k += 32) {
+            const uint4 xv = *reinterpret_cast<const uint4*>(xr + k);
+            const uint4 wv = *reinterpret_cast<const uint4*>(wr + k);
+            const half2* xp = reinterpret_cast<const half2*>(&xv);
+            const half2* wp = reinterpret_cast<const half2*>(&wv);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 xf = __half22float2(xp[i]);
+                const float2 wf = __half22float2(wp[i]);
+                acc = fmaf(xf.x, wf.x, acc);
+                acc = fmaf(xf.y, wf.y, acc);
+            }
+        }
+    } else {
+        for (int k = threadIdx.x; k < k_dim; k += 32) {
+            acc = fmaf(__half2float(xr[k]), __half2float(wr[k]), acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (threadIdx.x == 0) y[(size_t)row * n_dim + col] = __float2half(acc);
+}
+}  // namespace
+
+es_status_t es_gemv_dense(
+    const void* x, const void* w, void* y,
+    int32_t rows, int32_t k_dim, int32_t n_dim, int32_t dtype,
+    es_stream_t stream)
+{
+    if (!x || !w || !y || k_dim <= 0 || n_dim <= 0) return ES_ERR_INVALID_ARG;
+    if (dtype == 1) return ES_ERR_UNSUPPORTED;  // native bf16 storage reserved (R4/EG2)
+    if (dtype != 0) return ES_ERR_INVALID_ARG;
+    if (rows <= 0) return ES_OK;
+    dim3 block(32, 8, 1);
+    dim3 grid((unsigned)((n_dim + 7) / 8), (unsigned)rows, 1);
+    gemv_dense_f16_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+        (const half*)x, (const half*)w, (half*)y, k_dim, n_dim);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
 }  // extern "C"

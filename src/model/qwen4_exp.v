@@ -161,6 +161,14 @@ pub mut:
 	base_ssm_state   voidptr
 	stage_conv_state voidptr
 	stage_ssm_state  voidptr
+	// Fix-PR (PM spec seq 2752) item 3: exact-f32 A_log/dt_bias bands for GDN
+	// ABI v2 (`const float*`). Checkpoint stores them BF16 [num_v_heads]; the
+	// staged 2-byte pointers (lw.gdn_a_log/gdn_dt_bias) would be garbage read
+	// as f32. Bands are indexed by ABSOLUTE layer idx, 32 f32 (128 B) per row;
+	// placed in the tail of 'act_scratch_and_graph_desc' (448 MiB reserved,
+	// gpu_loader.v) and filled by loader.load_widened_f32 at weight-load time.
+	a_log_f32   voidptr
+	dt_bias_f32 voidptr
 }
 
 pub struct KvRuntimeBuffers {
@@ -506,7 +514,11 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 // band end into the moe/expert bands (long-prompt corruption defect).
 const streams_band_off = u64(320) * 1024 * 1024
 const streams_band_len = u64(32) * 1024 * 1024
-const act_region_len = u64(416) * 1024 * 1024
+// Region length as RESERVED in loader/gpu_loader.v ('act_scratch_and_graph_desc',
+// 448 MiB since the ABI v2 tail-slot growth; memset-448 in init_device_arenas
+// keeps in sync). Was 416 — stale against the reservation and misled the 416/424
+// layout audit (JA re-verification + PM addendum, 2026-12-09).
+const act_region_len = u64(448) * 1024 * 1024
 
 // streams_row_capacity is how many rows the named streams band
 // ('act_scratch_and_graph_desc.streams_f32') safely holds at the loaded
@@ -579,6 +591,29 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.act.shared_out_buf = unsafe { voidptr(b + 396 * 1024 * 1024) }
 		m.act.gdn_a_buf = unsafe { voidptr(b + 416 * 1024 * 1024) }
 		m.act.gdn_b_buf = unsafe { voidptr(b + 424 * 1024 * 1024) }
+		// Fix-PR item 3 f32 param bands (see GdnRuntimeBuffers): absolute-layer-
+		// indexed, 128 B/slot, four-MiB bands at 432/436 — tail of the 448 MiB
+		// act reservation, above the 416 MiB streams-band assert constant.
+		m.gdn_bufs.a_log_f32 = unsafe { voidptr(b + 432 * 1024 * 1024) }
+		m.gdn_bufs.dt_bias_f32 = unsafe { voidptr(b + 436 * 1024 * 1024) }
+		// Layout audit (PM addendum, 2026-12-09): the 416/424 tail slots ARE
+		// owned by 'act_scratch_and_graph_desc' (reserved 448 MiB at
+		// gpu_loader.v + memset below); bound their worst-case extent so any
+		// future band growth trips the same class-error assert as the streams
+		// plane. gdn_a/b hold rows x num_v_heads f16; conservative rows cap is
+		// the full context window (prefill clamp binds tighter at runtime).
+		tail_rows_cap := u64(if m.cfg.max_seq_len > 0 { m.cfg.max_seq_len } else { 16384 })
+		tail_slot := tail_rows_cap * 32 * 2
+		if u64(416) * 1024 * 1024 + tail_slot > u64(424) * 1024 * 1024 {
+			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.gdn_a_buf' extends into gdn_b_buf band (rows_cap=${tail_rows_cap} -> ${tail_slot} B > 8 MiB)")
+		}
+		if u64(424) * 1024 * 1024 + tail_slot > u64(432) * 1024 * 1024 {
+			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.gdn_b_buf' extends into gdn f32 param bands (${tail_slot} B > 8 MiB)")
+		}
+		param_span := u64(if m.manifest.cfg.num_hidden_layers > 0 { m.manifest.cfg.num_hidden_layers } else { 64 }) * 128
+		if param_span > u64(8) * 1024 * 1024 {
+			return error("boot capacity assert: gdn f32 param bands exceed their 8 MiB tail (layers=${m.manifest.cfg.num_hidden_layers})")
+		}
 		m.mtp_head.streams_f32 = unsafe { &f32(b + 402 * 1024 * 1024) }
 		m.mtp_head.tok_emb_buf = unsafe { voidptr(b + 406 * 1024 * 1024) }
 		m.mtp_head.ones_f32 = unsafe { &f32(b + 410 * 1024 * 1024) }
@@ -835,6 +870,60 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 	gcb, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_cb_bases)
 	gdt, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_dt_bases)
 	gal, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_al_bases)
+	// Fix-PR (PM spec seq 2752) item 3: widen BF16 A_log/dt_bias to exact f32
+	// host-side (lossless bits<<16) and upload per-layer into the act-region
+	// f32 bands (slot stride = 32 f32, indexed by this absolute layer idx;
+	// consumed at gdn_step_v2 instead of the 2-byte staged pointers below).
+	if kind == .gated_delta_net && !sl.dry_run && cuda.is_cuda_enabled() {
+		if m.gdn_bufs.dt_bias_f32 != unsafe { nil } {
+			mut dt_name := ''
+			for bn in gdn_dt_bases {
+				if _ := m.manifest.resolve_quant_tensor(bn) {
+					dt_name = bn
+					break
+				}
+			}
+			if dt_name.len > 0 {
+				vals := sl.load_widened_f32(dt_name)!
+				if vals.len > 32 {
+					return error('layer ${idx}: ${vals.len} dt_bias values exceed 32-slot f32 band (num_v_heads geometry drift)')
+				}
+				rc_dt := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(idx) * 128) }, vals.data, u64(vals.len) * 4)
+				if rc_dt != 0 {
+					return error('layer ${idx} dt_bias f32 widening upload failed: rc=${rc_dt}')
+				}
+			}
+		}
+		if m.gdn_bufs.a_log_f32 != unsafe { nil } {
+			mut al_name := ''
+			for bn in gdn_al_bases {
+				if _ := m.manifest.resolve_quant_tensor(bn) {
+					al_name = bn
+					break
+				}
+			}
+			if al_name.len > 0 {
+				vals := sl.load_widened_f32(al_name)!
+				if vals.len > 32 {
+					return error('layer ${idx}: ${vals.len} A_log values exceed 32-slot f32 band (num_v_heads geometry drift)')
+				}
+				rc_al := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(idx) * 128) }, vals.data, u64(vals.len) * 4)
+				if rc_al != 0 {
+					return error('layer ${idx} A_log f32 widening upload failed: rc=${rc_al}')
+				}
+			}
+		}
+		// Fix-PR discriminator (spec item 4): in_proj_a/b must arrive as the
+		// bare pattern — w!=nil, !is_exl3, sc==nil — so run_linear routes them
+		// to the dense leg. Deviation (unexpected quant wrapper or scale ptr)
+		// is a staging/dispatch regression: fail boot, do not mis-feed v2.
+		a_bare := gdn_a_lin.w != unsafe { nil } && !gdn_a_lin.is_exl3 && gdn_a_lin.sc == unsafe { nil }
+		b_bare := gdn_b_lin.w != unsafe { nil } && !gdn_b_lin.is_exl3 && gdn_b_lin.sc == unsafe { nil }
+		if (gdn_a_lin.w != unsafe { nil } && !a_bare) || (gdn_b_lin.w != unsafe { nil } && !b_bare) {
+			return error('boot discriminator: layer ${idx} GDN gate projection not bare-pattern (a:{w=${gdn_a_lin.w != unsafe { nil }},exl3=${gdn_a_lin.is_exl3}} b:{w=${gdn_b_lin.w != unsafe { nil }},exl3=${gdn_b_lin.is_exl3}}) — dense-leg dispatch would mis-route')
+		}
+		println('DISCRIMINATOR_AB layer=${idx} a_bare=${a_bare} b_bare=${b_bare}')
+	}
 	gnw, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_nw_bases)
 	gdn_out_lin := m.load_linear_first(mut sl, gdn_o_bases)
 	mr, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, mr_bases)
@@ -1093,6 +1182,14 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		m.mtp_head.norm_w = mn_w
 		m.mtp_head.lm_head_w = lm_w
 		m.mtp_head.layer0 = m.load_block_weights(mut sl, 0, .qsa_full_attention, ['mtp.layers.0'], n_exp)!
+		// Fix-PR discriminator (spec item 4): mtp.fc_hidden/fc_embedding MUST
+		// arrive quantized-exl3 (deterministic name-winners, qwen4_exp assembly
+		// above) so the new dense leg in run_linear captures ZERO MTP GEMVs —
+		// the MTP decouple depends on this staying false.
+		if !fch.is_exl3 || !fce.is_exl3 {
+			return error('boot discriminator: mtp fc_hidden/fc_embed not exl3 (hidden_exl3=${fch.is_exl3} embed_exl3=${fce.is_exl3}) — dense leg would hijack the MTP projection')
+		}
+		println('DISCRIMINATOR_MTP fc_hidden_lin<-mtp.fc_hidden is_exl3=true bpw=${fch.bpw} fc_embed_lin<-mtp.fc_embedding is_exl3=true bpw=${fce.bpw}')
 	}
 	m.loaded_tensors = sl.loaded_count
 	return sl.loaded_count
@@ -1113,6 +1210,18 @@ fn (m &Qwen4ExpModel) run_linear(x voidptr, t LinearTensor, y voidptr, rows int,
 	}
 	if t.is_exl3 {
 		return cuda.gemv_exl3_had(x, t.w, t.suh, t.svh, m.act.work_x, y, i32(rows), i32(k_dim), i32(n_dim), i32(t.bpw), i32(t.cb), m.streams.compute)
+	}
+	// Dense leg for bare (unquantized) weights — registry fix-PR, PM ratified
+	// fix-law seq 2682: generic dispatch, no GDN special case. Every exl3 AND
+	// nvfp4 tensor carries a scale pointer, so !is_exl3 && sc==nil is
+	// unreachable on all previously-live paths (zero behavior change there);
+	// today this leg captures exactly the bare-F16 GDN in_proj_a/b (the
+	// rc=1 boot failure: they fell into es_gemv_nvfp4, whose entry guard on
+	// !w_scales_e4m3 returned ES_ERR_INVALID_ARG). Device dtype is f16 for
+	// every storable bare format (BF16 staging converts to f16 bits), so the
+	// dtype arg is 0; kernel-reserved dtype 1 awaits native BF16 storage (R4).
+	if t.sc == unsafe { nil } {
+		return cuda.gemv_dense(x, t.w, y, i32(rows), i32(k_dim), i32(n_dim), 0, m.streams.compute)
 	}
 	return cuda.gemv_nvfp4(x, t.w, t.sc, t.global_sc, y, i32(rows), i32(k_dim), i32(n_dim), m.streams.compute)
 }
@@ -1635,6 +1744,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				// (hidden_dim -> num_v_heads per row) and passed as f16 scratch rows;
 				// the kernel consumes them directly instead of fabricating scalars from
 				// the z-gate mean (defect 1.2a).
+				if m.gdn_bufs.a_log_f32 == unsafe { nil } || m.gdn_bufs.dt_bias_f32 == unsafe { nil } {
+					return error('layer ${l.idx}: gdn f32 param bands absent (ABI v2 requires widened A_log/dt_bias)')
+				}
 				rc_a := m.run_linear(m.act.normed, lw.gdn_a_lin, m.act.gdn_a_buf, rows, hidden_dim, gdn_v_heads)
 				if rc_a != 0 {
 					return error('layer ${l.idx} gdn_a_proj failed: rc=${rc_a}')
@@ -1643,7 +1755,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				if rc_b != 0 {
 					return error('layer ${l.idx} gdn_b_proj failed: rc=${rc_b}')
 				}
-				rc := cuda.gdn_step_v2(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.act.gdn_a_buf, m.act.gdn_b_buf, lw.gdn_a_log, lw.gdn_dt_bias, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(gdn_k_heads), i32(gdn_k_dim), i32(gdn_v_heads), i32(gdn_v_dim), i32(gdn_total), i32(m.cfg.max_batch_size), i32(gdn_group), i32(gdn_n - 1), staged_mode, m.streams.compute)
+				rc := cuda.gdn_step_v2(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.act.gdn_a_buf, m.act.gdn_b_buf, unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(l.idx) * 128) }, unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(l.idx) * 128) }, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(gdn_k_heads), i32(gdn_k_dim), i32(gdn_v_heads), i32(gdn_v_dim), i32(gdn_total), i32(m.cfg.max_batch_size), i32(gdn_group), i32(gdn_n - 1), staged_mode, m.streams.compute)
 				if rc != 0 {
 					return error('layer ${l.idx} gdn_step_v2 failed: rc=${rc}')
 				}

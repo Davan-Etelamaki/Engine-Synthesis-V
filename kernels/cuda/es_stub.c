@@ -31,6 +31,15 @@ es_status_t es_gemv_nvfp4(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_gemv_dense(
+    const void* x, const void* w, void* y,
+    int32_t rows, int32_t k_dim, int32_t n_dim, int32_t dtype,
+    es_stream_t stream) {
+    (void)x; (void)w; (void)y;
+    (void)rows; (void)k_dim; (void)n_dim; (void)dtype; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_sealkv_seal_page(
     const void* sealkv_fp16, const int32_t* page_fp16_slot,
     void* k_nvfp4, void* k_scales_e4m3, void* k_mean_fp16,

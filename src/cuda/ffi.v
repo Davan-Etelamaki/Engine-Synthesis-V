@@ -69,6 +69,7 @@ pub mut:
 fn C.es_gemv_exl3(x voidptr, w_packed voidptr, scales voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_per_weight i32, codebook_id i32, stream voidptr) int
 fn C.es_gemv_exl3_had(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_x voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, bits_per_weight i32, codebook_id i32, stream voidptr) int
 fn C.es_gemv_nvfp4(x voidptr, w_packed voidptr, w_scales_e4m3 voidptr, global_scale f32, y voidptr, rows i32, k_dim i32, n_dim i32, stream voidptr) int
+fn C.es_gemv_dense(x voidptr, w voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, dtype i32, stream voidptr) int
 fn C.es_sealkv_seal_page(sealkv_fp16 voidptr, page_fp16_slot &i32, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, num_pages i32, page_size i32, num_kv_heads i32, head_dim i32, d_page_ids &i32, stream voidptr) int
 fn C.es_nvfp4_paged_attn_decode(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, out voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, stream voidptr) int
 fn C.es_nvfp4_mirror_page(k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, desc &C.EsGraphDesc, page_idx i32, phys i32, slot i32, num_kv_heads i32, head_dim i32, page_size i32, stream voidptr) int
@@ -306,6 +307,13 @@ pub fn gemv_exl3_had(x voidptr, trellis voidptr, suh voidptr, svh voidptr, work_
 
 pub fn gemv_nvfp4(x voidptr, w_packed voidptr, w_scales_e4m3 voidptr, global_scale f32, y voidptr, rows i32, k_dim i32, n_dim i32, stream Stream) int {
 	return C.es_gemv_nvfp4(x, w_packed, w_scales_e4m3, global_scale, y, rows, k_dim, n_dim, stream)
+}
+
+// Dense 16-bit GEMV (generic run_linear leg): y = x @ W^T, W row-major [n,k],
+// no scales, fp32 accumulation. dtype 0 = f16 device storage (staging converts
+// BF16 sources to f16 bits); dtype 1 = native bf16, reserved (ES_ERR_UNSUPPORTED).
+pub fn gemv_dense(x voidptr, w voidptr, y voidptr, rows i32, k_dim i32, n_dim i32, dtype i32, stream Stream) int {
+	return C.es_gemv_dense(x, w, y, rows, k_dim, n_dim, dtype, stream)
 }
 
 pub fn sealkv_seal_page(sealkv_fp16 voidptr, page_fp16_slot &i32, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, num_pages i32, page_size i32, num_kv_heads i32, head_dim i32, d_page_ids &i32, stream Stream) int {
