@@ -122,8 +122,8 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.sealkv_tail_pages < 1 || cfg.sealkv_tail_pages > 16 {
 		return error('sealkv_tail_pages must be in 1..16, got ${cfg.sealkv_tail_pages}')
 	}
-	if cfg.loop_passes !in [1, 2] {
-		return error('loop_passes must be 1 or 2, got ${cfg.loop_passes}')
+	if cfg.loop_passes !in [1, 4] {
+		return error('loop_passes must be 1..4, got ${cfg.loop_passes}')
 	}
 	if cfg.mtp_draft_tokens < 0 || cfg.mtp_draft_tokens > 32 {
 		return error('mtp_draft_tokens must be in 0..32, got ${cfg.mtp_draft_tokens}')
@@ -343,7 +343,7 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.nvfp4_fast_dq = parse_bool(val)!
 		}
 		'loop_passes' {
-			cfg.loop_passes = parse_int_range(val, 1, 2, key)!
+			cfg.loop_passes = parse_int_range(val, 1, 4, key)!
 		}
 		'graph_buckets' {
 			cfg.graph_buckets = parse_buckets(val)!
