@@ -172,6 +172,14 @@ pub mut:
 	fp16_ring        []i32 // host mirror of per-row 2-slot open-tail ring, idx = row*2 + (page&1); -1 = unassigned
 	fp16_slab        []i32 // staging values for ring H2D copies (rotating slots avoid cross-copy races)
 	fp16_slab_pos    int
+	// Frontier mirror (Finding A fix): armed by the slot-ring block exactly when a
+	// physical page first receives its FP16 slot; consumed at the top of each pass by
+	// mirroring the page's already-resident tokens from the per-layer NVFP4 planes into
+	// that slot's K/V planes (pre-fill/replay-agnostic). Cleared at ring-entry each step.
+	mut mirror_pending bool
+	mut mirror_page    int  = -1
+	mut mirror_phys    int  = -1
+	mut mirror_slot    int  = -1
 	d_positions      &i32 = unsafe { nil }
 	d_seqlens        &i32 = unsafe { nil }
 	d_block_table    &i32 = unsafe { nil }
@@ -1818,6 +1826,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		// nothing; copies fire only on page-boundary / context transitions.
 		if m.cfg.sealkv_enabled && m.kv_bufs.page_fp16_slot != unsafe { nil } && m.kv_bufs.fp16_ring.len >= 2
 			&& m.cfg.page_size > 0 && m.cfg.page_size <= 256 {
+			m.kv_bufs.mirror_pending = false
 			mut frontier_ok := !batch.is_prefill && bsz == 1 && rows == bsz && batch.block_table.len > 0
 			mut p_last := 0
 			mut phys_last := -1
@@ -1850,6 +1859,13 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 					m.write_fp16_slot(phys_last, tail_slot, stage)
 					stage += 1
 					m.kv_bufs.fp16_ring[tail_slot] = phys_last
+					// Finding A: tokens already resident in this page (prefill-era or
+					// boundary-crossing) never mirrored into the plane; arm a one-shot
+					// full-page mirror consumed at the top of every pass below.
+					m.kv_bufs.mirror_pending = true
+					m.kv_bufs.mirror_page = p_last
+					m.kv_bufs.mirror_phys = phys_last
+					m.kv_bufs.mirror_slot = tail_slot
 				}
 				// Other-parity plane is kept only for the immediately previous page
 				// (legit rewind-revival; phys equality also covers prefix-sharing).
@@ -1881,6 +1897,24 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 
 	for pass_i := 0; pass_i < passes; pass_i++ {
 		m.loop_state.current_pass = pass_i
+		// Finding A fix: on the frontier-assignment step mirror the whole page from
+		// the per-layer NVFP4 planes into its freshly claimed FP16 slot before this
+		// step's attention runs — eager, capture, or replay alike. Stream order puts
+		// the exact-FP16 appends (and replayed graph) after this kernel.
+		if !batch.is_prefill && !batch.dry_run && m.cfg.sealkv_enabled && m.kv_bufs.mirror_pending
+			&& m.kv_bufs.sealkv_fp16 != unsafe { nil } && m.kv_bufs.mirror_phys >= 0 {
+			for ki := 0; ki < m.qsa_layers.len; ki++ {
+				mk_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + u64(ki) * m.kv_bufs.layer_k_stride) }
+				mk_scales := unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + u64(ki) * m.kv_bufs.layer_ks_stride) }
+				mk_mean := unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + u64(ki) * m.kv_bufs.layer_km_stride) }
+				mv_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + u64(ki) * m.kv_bufs.layer_v_stride) }
+				mv_scales := unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + u64(ki) * m.kv_bufs.layer_vs_stride) }
+				rc_mp := cuda.nvfp4_mirror_page(mk_nvfp4, mk_scales, mk_mean, mv_nvfp4, mv_scales, m.kv_bufs.sealkv_fp16, &entry.desc, i32(m.kv_bufs.mirror_page), i32(m.kv_bufs.mirror_phys), i32(m.kv_bufs.mirror_slot), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)
+				if rc_mp != 0 {
+					return error('sealkv frontier mirror failed (kv layer ${ki}): rc=${rc_mp}')
+				}
+			}
+		}
 		has_lora := pass_i < m.loop_state.overlays.len && m.loop_state.overlays[pass_i].active
 		if batch.dry_run {
 			trace << 'pass=${pass_i}(lora=${has_lora})'
