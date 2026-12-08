@@ -17,21 +17,70 @@
   "build": "v -prod -o /tmp/trace_receipt tools/trace_receipt.v (V 0.5.3 e59da74; cache ritual rm -rf /tmp/vcache ~/.cache/v ~/.cache/vlang)",
   "run": "bash tools/goldens/trace_receipt/battery.sh",
   "cases": [
-    { "id": "basic", "note": "bucket math + fmt_name regex extraction + quoted-comma name + n/a-row skip + 1.5-bar verdict" },
-    { "id": "eqform", "note": "--tokens=N equals spaced form (same expected as basic)" },
-    { "id": "sidecar", "note": "trace_meta.json tokens intake via json2 (tokens 200)" },
-    { "id": "kern", "note": "--kern companion: busy-ms/token sum, top-10, >60-rune name cut60" },
-    { "id": "err_empty", "note": "empty csv rc1" },
-    { "id": "err_nocols", "note": "missing-columns list repr rc1" },
-    { "id": "err_norows", "note": "header-only rc1" },
-    { "id": "err_junk", "note": "all-rows-unparseable -> no rows rc1" },
-    { "id": "err_open", "note": "cannot open rc1" },
-    { "id": "err_notokens", "note": "denominator unknown rc1 (checked BEFORE csv load, donor order)" },
-    { "id": "err_tokens0", "note": "explicit --tokens 0 hits same guard" },
-    { "id": "usage_noargs", "note": "rc2" },
-    { "id": "usage_badint", "note": "rc2 invalid int" },
-    { "id": "usage_unknown", "note": "rc2 unknown flag" },
-    { "id": "usage_twopos", "note": "rc2 second positional" }
+    {
+      "id": "basic",
+      "note": "bucket math + fmt_name regex extraction + quoted-comma name + n/a-row skip + 1.5-bar verdict"
+    },
+    {
+      "id": "eqform",
+      "note": "--tokens=N equals spaced form (same expected as basic)"
+    },
+    {
+      "id": "sidecar",
+      "note": "trace_meta.json tokens intake via json2 (tokens 200)"
+    },
+    {
+      "id": "kern",
+      "note": "--kern companion: busy-ms/token sum, top-10, >60-rune name cut60"
+    },
+    {
+      "id": "err_empty",
+      "note": "empty csv rc1"
+    },
+    {
+      "id": "err_nocols",
+      "note": "missing-columns list repr rc1"
+    },
+    {
+      "id": "err_norows",
+      "note": "header-only rc1"
+    },
+    {
+      "id": "err_junk",
+      "note": "all-rows-unparseable -> no rows rc1"
+    },
+    {
+      "id": "err_open",
+      "note": "cannot open rc1"
+    },
+    {
+      "id": "err_notokens",
+      "note": "denominator unknown rc1 (checked BEFORE csv load, donor order)"
+    },
+    {
+      "id": "err_tokens0",
+      "note": "explicit --tokens 0 hits same guard"
+    },
+    {
+      "id": "usage_noargs",
+      "note": "rc2"
+    },
+    {
+      "id": "usage_badint",
+      "note": "rc2 invalid int"
+    },
+    {
+      "id": "usage_unknown",
+      "note": "rc2 unknown flag"
+    },
+    {
+      "id": "usage_twopos",
+      "note": "rc2 second positional"
+    },
+    {
+      "id": "graphlaunch",
+      "note": "cudaGraphLaunch EXCLUDED from launch-family (donor regex fidelity) while INCLUDED in ALL host-API; stable tie order vs memcpy"
+    }
   ],
   "anchors": {
     "f1_tokens_100": {
@@ -43,13 +92,23 @@
       "verdict": "18.000 >= 1.5 -> LAUNCH/HOST-Dominated side",
       "kern_busy": "(6e8+4e8+2e8+1e8)/1e6/100 = 13.000 ms/token, 4 distinct kernels"
     },
-    "format_laws": "row: '  %6.2f%%  %8.3f ms/tok  %7.1f calls/tok  name'; bucket: '%-18s %10.3f %8.1f %s'; stable desc-by-total sort (ties keep input order)"
+    "format_laws": "row: '  %6.2f%%  %8.3f ms/tok  %7.1f calls/tok  name'; bucket: '%-18s %10.3f %8.1f %s'; stable desc-by-total sort (ties keep input order)",
+    "f4_graphlaunch_tokens_100": {
+      "launch_family": "1e9 ns = 10.000 ms/tok; 4000 calls = 40.0 calls/tok — cudaGraphLaunch (3e8 ns, 200 calls) EXCLUDED (inclusion would read 13.000/42.0)",
+      "sync": "4e8 ns = 4.000; 100/100 = 1.0",
+      "copy_set": "3e8 ns = 3.000; 50/100 = 0.5",
+      "all_host_api": "2.0e9 ns = 20.000; 4350/100 = 43.5 — graphlaunch INCLUDED",
+      "verdict": "20.000 >= 1.5 -> LAUNCH/HOST-Dominated side",
+      "tie_order": "cudaGraphLaunch ranks above cudaMemcpyAsync at equal 3e8 ns / 15.00% — stable sort keeps input order"
+    }
   },
   "fidelity_notes": [
     "python_float mirrors CPython float(): trim, sign, inf/infinity/nan, underscores-between-digits, strict grammar (no prefix parse); unparseable Total/Num cells skip the row (ValueError parity), unparseable Time (%) kills rc1 (donor uncaught-crash parity)",
     "csv_records mirrors python csv.reader: doubled-quote escapes, embedded commas/newlines inside quotes, CRLF collapse, lone-CR separator",
     "fmt_name mirrors re.match of 'ws*(cuda[letters]+|[word]+)ws*(' then 60-rune cut",
     "docstring exit codes 2/3 aspirational in donor (never fire via sys.exit(message)); port implements ACTUAL donor semantics plus argparse-rc2 usage",
-    "expected_*.txt frozen from port output AFTER hand-derivation of every numeric field (see anchors); Python-era equivalence is by static contract, not executed cross-check (no-Python law)"
+    "expected_*.txt frozen from port output AFTER hand-derivation of every numeric field (see anchors); Python-era equivalence is by static contract, not executed cross-check (no-Python law)",
+    "launch-family classification mirrors the donor regex Launch(Kernel|KernelEx|Grid|…): cudaGraphLaunch* does NOT match, its ns/calls land only in ALL host-API. Donor column note cudaLaunchKernel/GraphLaunch is misleading; do not read launch-family as all launch work. Frozen by the graphlaunch fixture (QA adversarial pass 2026-12-08).",
+    "Pathological-input deltas vs donor, mirrored deliberately (fuzz corpus, QA 2026-12-08): NaN Total cell kept as 0 ns with calls counted (donor dropped the row; nsys never emits NaN totals); sidecar tokens true -> rc1 (donor coerced int(True)=1); --tokens beyond i64 -> rc2 (donor proceeded on bigint)."
   ]
 }

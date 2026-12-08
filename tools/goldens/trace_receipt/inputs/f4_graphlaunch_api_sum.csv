@@ -1,0 +1,5 @@
+Time (%),Total Time (ns),Num Calls,Avg (ns),Name
+50.00,1000000000,4000,250000,cudaLaunchKernel
+15.00,300000000,200,1500000,cudaGraphLaunch (per-decode replay)
+20.00,400000000,100,4000000,cudaStreamSynchronize
+15.00,300000000,50,6000000,"cudaMemcpyAsync (DtoD), tiled"

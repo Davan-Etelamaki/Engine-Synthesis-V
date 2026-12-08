@@ -25,6 +25,7 @@ run_case() {
 
 IN=tools/goldens/trace_receipt/inputs
 
+run_case graphlaunch   $IN/f4_graphlaunch_api_sum.csv --tokens 100
 run_case basic        $IN/f1_api_sum.csv --tokens 100
 run_case eqform       $IN/f1_api_sum.csv --tokens=100
 run_case sidecar      $IN/sidecar/f2_api_sum.csv
@@ -50,6 +51,14 @@ anchor 'ALL host-API           18.000     51.6'   # 1.8e9/1e8; 5162/100 -> 51.6
 anchor 'VERDICT(advisory): ALL host-API 18.000 ms/token -> LAUNCH/HOST-Dominated side of >=1.5 ms/tok bar'
 anchor 'cudaMemcpyAsync'                          # quoted comma-name, regex ident extraction
 anchor 'cudaEventSynchronize'                     # cuda-prefix ident before ' ('
+
+# ---- graphlaunch fixture: launch-family exclusion fidelity (QA adversarial pass 2026-12-08) ----
+gl_out=$("$BIN" "$repo/$IN/f4_graphlaunch_api_sum.csv" --tokens 100 2>/dev/null) || true
+anchor_gl() { grep -qF "$1" <<<"$gl_out" || { echo "ANCHOR-FAIL(gl): $1"; fail=1; }; }
+anchor_gl 'launch-family          10.000     40.0'   # cudaGraphLaunch 3e8 ns / 200 calls EXCLUDED (inclusion would read 13.000/42.0)
+anchor_gl 'ALL host-API           20.000     43.5'   # cudaGraphLaunch INCLUDED in full sum: 2.0e9 ns /1e8; 4350/100
+anchor_gl '15.00%     3.000 ms/tok      2.0 calls/tok  cudaGraphLaunch'   # ranked row present; tie w/ memcpy keeps input order
+anchor_gl 'VERDICT(advisory): ALL host-API 20.000 ms/token'
 
 echo "BATTERY_FAIL=$fail"
 rm -rf "$work"
