@@ -1,0 +1,10 @@
+PINS 7ade150-dualarch 20261208T1120Z
+source_commit: 7ade150 (main, = 3674d4d + evidence packs + b4d7755 docs + 7ade150 sealkv full-page-mirror hardening)
+build: ws /tmp/landing, make build CUDA_ARCH="sm_89 sm_120" (build-cuda-all lib + engine), rc=0
+cuda: nvcc 13.4
+engine-synthesis sha256_12: 7d329a406056
+libes_kernels.so sha256_12: ffe18f13813e
+libes fatbin arch inventory:  10 sm_120; 10 sm_89;
+engine fatbin: none (host binary, kernels resident in libes)
+provenance: dual-arch pair; sm89-host(sm_89) and ws(sm_120) run identical bytes
+supersedes: landing-3674d4d-20261208 (sm_120-only artifact defect, inert history)

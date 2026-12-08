@@ -1,0 +1,6 @@
+# Defective pair — all three staged copies, sha256 (identical to PINS.txt pins)
+# ws  $REPOS_ROOT/esv-evidence-backup/landing-3674d4d-20261208/   (BA, this turn)
+# sm89-host ~/.scratch_la/p4_bin/                                                 (BA via ssh, this turn)
+# sm89-host ~/.scratch_le/landing_bin/                                            (BA via ssh, this turn)
+7d329a406056dc224a7ae89e7534e2ce7b48b3c228341fef6e325505d37e74ab  engine-synthesis
+e1a602c5a90c8aefed4b392b7370e9321d33786760a5fcc69aeee2aa6a93ff62  libes_kernels.so

@@ -1,0 +1,18 @@
+# BA independent fatbin inventory — $REPOS_ROOT/esv-evidence-backup/landing-3674d4d-20261208/libes_kernels.so
+# generated: 2026-12-08T11:19:45Z · tool: /usr/local/cuda-13.4/bin/cuobjdump (release 13.4)
+## cuobjdump --list-elf (raw):
+ELF file    1: libes_kernels.1.sm_120.cubin
+ELF file    2: libes_kernels.2.sm_120.cubin
+ELF file    3: libes_kernels.3.sm_120.cubin
+ELF file    4: libes_kernels.4.sm_120.cubin
+ELF file    5: libes_kernels.5.sm_120.cubin
+ELF file    6: libes_kernels.6.sm_120.cubin
+ELF file    7: libes_kernels.7.sm_120.cubin
+ELF file    8: libes_kernels.8.sm_120.cubin
+ELF file    9: libes_kernels.9.sm_120.cubin
+ELF file   10: libes_kernels.10.sm_120.cubin
+## arch inventory (standing line):
+sm_120
+## content hashes (BA recompute):
+7d329a406056dc224a7ae89e7534e2ce7b48b3c228341fef6e325505d37e74ab  engine-synthesis
+e1a602c5a90c8aefed4b392b7370e9321d33786760a5fcc69aeee2aa6a93ff62  libes_kernels.so

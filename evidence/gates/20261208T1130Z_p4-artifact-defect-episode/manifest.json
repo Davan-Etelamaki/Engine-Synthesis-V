@@ -1,0 +1,179 @@
+{
+  "schema": 1,
+  "phase": "COMPLETE minus inbound cross-refs: verdict + hazard review + dual-arch rebind receipts (BA-verified at three sites). Residual: LA P4/Mode S graded table + QA GA receipts on the new pair will be cross-referenced here at seal completion (P4 in flight at landing).",
+  "supports": {
+    "thread": "thread:8b040ea2-2708-4a35-8fa8-6f04df976b24",
+    "decisions": [
+      "P4 fault = artifact defect (sm_120-only fatbin on sm_89 host, cudaErrorNoKernelImageForDevice 209 -> rc=2), NOT a code regression; halt-before-brief never armed (LA message:903db9ac-6146-4ef3-b5db-bc59e5d95da2, 11:04Z)",
+      "fatbin arch inventory adopted as standing provenance line for every cross-host binary handoff in the flip chain (LA ruling; PM seq 1831/1850; QA adopted in GA/PB receipts seq 1839)",
+      "single dual-arch artifact family (sm_89+sm_120): gate-on-sm89-host bytes == ship-on-ws bytes; flip package bound to landing-7ade150-dualarch pair, deploy source = same bytes (PM seq 1860)",
+      "old landing-3674d4d-20261208/ copy-aside is inert history, never executes again (PM seq 1831); new PINS carries supersedes line",
+      "mirror hardening merged at 7ade150: single semantic change tok_end=page_size, deref dependency removed; BA static review vs hazard list PASS; LA diff sign-off APPROVED with non-blocking doc nit (stale wrapper comment, seq 1869); QA gate-zero PASSED on rebind pair (seq 1865); numerics-preserving by construction — da4d734eb510c411 replay baseline stays the mechanical net across the patch",
+      "environment law recorded: build-cuda-all rebuilds libes ONLY; engine rebuild requires make build CUDA_ARCH=\"sm_89 sm_120\" (LE, adopted by QA receipts)"
+    ]
+  },
+  "classification": "debug-episode evidence pack (P4 pre-flip probe falsification chain + remedial rebind receipts)",
+  "provenance": {
+    "host": "ws workstation + sm89-host (read-only ssh harvest of run outputs; no sm89-host edits)",
+    "tz": "UTC",
+    "run_window_utc": "2026-12-08 10:40Z-11:27Z (landing boot -> diag matrix -> LAUNCH_BLOCKING -> memcheck verdict -> rebind verifies -> P4 rerun launch)",
+    "git_pin": "defective pair built from 3674d4d in ws /tmp/landing via plain make (host-autodetect -> sm_120 only); rebind pair built from 7ade150 (origin/main linear: 4ec4291 -> b4d7755 -> 7ade150 -> d815e96 -> b925754)",
+    "binary_hashes": {
+      "engine_synthesis_defective": "7d329a406056dc224a7ae89e7534e2ce7b48b3c228341fef6e325505d37e74ab",
+      "libes_kernels_defective": "e1a602c5a90c8aefed4b392b7370e9321d33786760a5fcc69aeee2aa6a93ff62",
+      "engine_synthesis_rebind": "7d329a406056dc224a7ae89e7534e2ce7b48b3c228341fef6e325505d37e74ab (unchanged — host binary, no device code, no src delta)",
+      "libes_kernels_rebind": "ffe18f13813eaba2254a62fb57360d4c3847c4f7e1af381f663ad73bcc49c221",
+      "note": "defective pair identical across all three staged copies (BA-verified); rebind pair BA-verified at ws copy-aside + both sm89-host staged dirs (payload/inventory/bin_copies_new_hashes.txt, fatbin_inventory_new_dualarch.txt); fatbin inventories independently reproduced by LE, PM, QA, LA(sm89-host-side), BA on both pairs"
+    },
+    "tool_provenance": {
+      "run_p4_sh_sha256": "6c0efb1572a5a81b251f5a5961cd187771c22359c091bc08debb5f51cbe9cb66",
+      "diag_boot_sh_sha256": "c18d69487cae9e8fa13fdef0035961d6375dfa6112c31bbaffd7cf9c4fb74534",
+      "md5_match_LA_citations": true,
+      "cuobjdump": "/usr/local/cuda/bin/cuobjdump (release per inventory headers)"
+    }
+  },
+  "grading": "BA harvest integrity: san.log byte-identical to LA thread attachment (5d4bc190…, verified attachment-vs-sm89-host-original); diag_result.txt attachment byte-identical to sm89-host result.txt (dd918bdb…); tool md5s match LA citations; full payload hash-indexed below; rebind pair re-hashed at all three sites this turn",
+  "external_refs": [
+    "LA bisect verdict + arch-line ruling message:903db9ac-6146-4ef3-b5db-bc59e5d95da2",
+    "BA hazard-chain + fix-shape endorsement message:c16a4706-f322-419f-a9a3-3e60997556ad",
+    "LE fix-author steer (seq 1814); LE rebind receipt (seq 1855); PM alignment + window plan (seq 1831, 1850); PM flip-package binding + verify (seq 1860); QA corroboration + receipt adoption (seq 1839); QA gate-zero PASS on rebind (seq 1865); LA diff APPROVED + P4 rerun launched (seq 1869)",
+    "git oids: 3674d4d (defective build source), b4d7755, 7ade150 (hardening patch + rebind source), d815e96, b925754 (tips observed)"
+  ],
+  "backup_blobs": [
+    {
+      "name": "defective + rebind pair binaries (by-reference, NOT packed)",
+      "note": "hashed in-pack; defective copies inert"
+    }
+  ],
+  "durable_backup_root": "sm89-host $HOME/.scratch_la/p4_out/ (originals); ws $REPOS_ROOT/esv-evidence-backup/landing-3674d4d-20261208/ (inert) and landing-7ade150-dualarch-20261208/ (live flip-bound)",
+  "excluded_from_pack": [
+    "binary bytes of both pairs + comparator (by-reference; hashes in-pack)",
+    "p4_prompts bodies (14 files, hashed index in payload/inventory/p4_prompts_index.txt; bodies stay sm89-host-side)",
+    "LA inbound graded table + SSE/numeric trails from P4 rerun legs (cross-ref slot reserved at seal completion)",
+    "QA .scratch/qa/ga_kit working set (QA-owned receipts land separately)"
+  ],
+  "supersedes_paths": [],
+  "retention": "pending — indefinite once inbound P4/GA cross-refs are appended",
+  "files": {
+    "diag_20261208T104537Z/landing-eager.boot.log": {
+      "sha256": "cbf020c904224f10ee66c51068682e7e6b3fdbc0505ea34d43ee4c3f4928b36c",
+      "bytes": 303
+    },
+    "diag_20261208T104537Z/landing-eager.gen": {
+      "sha256": "8454a6c95b036a7aa5688548b12505c025856c6d9d55c215453223481359e5f9",
+      "bytes": 278
+    },
+    "diag_20261208T104537Z/landing-eager.models": {
+      "sha256": "1eb84e1c905c9cc2f300337188bdbebda6376456080e88ea7e0759c17ba25fe6",
+      "bytes": 268
+    },
+    "diag_20261208T104537Z/landing-graphs.boot.log": {
+      "sha256": "cbf020c904224f10ee66c51068682e7e6b3fdbc0505ea34d43ee4c3f4928b36c",
+      "bytes": 303
+    },
+    "diag_20261208T104537Z/landing-graphs.gen": {
+      "sha256": "191b8926b28dfec010a35b0665f6906f053c98289bb7d4171a33a09d9fb3390a",
+      "bytes": 278
+    },
+    "diag_20261208T104537Z/landing-graphs.models": {
+      "sha256": "2ef7859614cddff524920c9f4435a7f5a0909089696700291dc8b13f10190f82",
+      "bytes": 268
+    },
+    "diag_20261208T104537Z/prefix-eager.boot.log": {
+      "sha256": "f73854a24ac36b83c0383e89d8092fffd5b110fefdb0d24a79290c4e222953b5",
+      "bytes": 232
+    },
+    "diag_20261208T104537Z/prefix-eager.gen": {
+      "sha256": "5b113b59394f5e774d6269397e0a1cf30c59ed49797b6be4bc6dac2790a5e768",
+      "bytes": 305
+    },
+    "diag_20261208T104537Z/prefix-eager.models": {
+      "sha256": "af0e052edc98d3f66f605f3a7b16342ec542e785a93cf35b2759773a27215a8b",
+      "bytes": 268
+    },
+    "diag_20261208T104537Z/prefix-graphs.boot.log": {
+      "sha256": "f73854a24ac36b83c0383e89d8092fffd5b110fefdb0d24a79290c4e222953b5",
+      "bytes": 232
+    },
+    "diag_20261208T104537Z/prefix-graphs.gen": {
+      "sha256": "74d484e0515d2a4c13296230565bd52cc5c391ba6ac71f1f57c4b7fff462ea2b",
+      "bytes": 305
+    },
+    "diag_20261208T104537Z/prefix-graphs.models": {
+      "sha256": "a51e3b111086d0501843a5c2720fbc1e2a59dde19517438faa5daa94522e2351",
+      "bytes": 268
+    },
+    "diag_20261208T104537Z/result.txt": {
+      "sha256": "dd918bdb50bef715767880e4c4db54be453ddbf52ea4c4e49ffe84ba516121aa",
+      "bytes": 254
+    },
+    "diag_blocking_20261208T104710Z/boot.log": {
+      "sha256": "cbf020c904224f10ee66c51068682e7e6b3fdbc0505ea34d43ee4c3f4928b36c",
+      "bytes": 303
+    },
+    "EPISODE.md": {
+      "sha256": "1f989e09ae8401118fb3389adc4e1718be4101228914bf8e03acacd4ea6063a3",
+      "bytes": 9699
+    },
+    "inventory/bin_copies_hashes.txt": {
+      "sha256": "b600ede1e8b4f9fa93d0f61f03ece7f0c34bcf644e6645c5ee5f6fc4bb551b2c",
+      "bytes": 545
+    },
+    "inventory/bin_copies_new_hashes.txt": {
+      "sha256": "0b1fba0b1a2f4223661a836d5bdd8faba804dc949f3b7e5228fdbd2e44cef3fe",
+      "bytes": 466
+    },
+    "inventory/fatbin_inventory_new_dualarch.txt": {
+      "sha256": "3b6bf10a0f501ee918bda893fdf9e07996866b4c438892080324d0a7a2643296",
+      "bytes": 1200
+    },
+    "inventory/fatbin_inventory_ws_copy_aside.txt": {
+      "sha256": "425add0df0e39447f9f06f74715df89f4703175cae8e6da1d9e00a7d6d0f41a4",
+      "bytes": 930
+    },
+    "inventory/p4_prompts_index.txt": {
+      "sha256": "6772217fbb5d07f29812e347768040065051e54d89b4ac468d390a461fe995fc",
+      "bytes": 1050
+    },
+    "inventory/PINS_new_dualarch.txt": {
+      "sha256": "511fb7677d19f27b1338080efb1447cf99953f4b3e198933b11409da88774a89",
+      "bytes": 618
+    },
+    "landing_20261208T104048Z/boot.log": {
+      "sha256": "cbf020c904224f10ee66c51068682e7e6b3fdbc0505ea34d43ee4c3f4928b36c",
+      "bytes": 303
+    },
+    "landing_20261208T104048Z/models.json": {
+      "sha256": "afccebd1397da6549b9238c918abd6419bc31e3857a17a69d3563c62e8a91003",
+      "bytes": 268
+    },
+    "landing_20261208T104048Z/summary.txt": {
+      "sha256": "d6af5e19c35019f285c4ccd878ec20cee6a0aa70e97da3f8af50ec1fca6f098c",
+      "bytes": 98
+    },
+    "landing_20261208T104048Z/trial.json": {
+      "sha256": "c122605db33489e4ec0ca0369f4e0a173e47d2886ef8fd22f9cdb2a25c95a80e",
+      "bytes": 283
+    },
+    "memcheck_20261208T105221Z/boot.log": {
+      "sha256": "1ecfdb633759517ad805da8e61cf5258e5998790d2652b7ea8612ae60406073a",
+      "bytes": 100
+    },
+    "memcheck_20261208T105444Z/models.json": {
+      "sha256": "27f5c51f8f3a3f657b5e51f656901b0bfbfc8870a11eedbfb8645f3d14205134",
+      "bytes": 268
+    },
+    "memcheck_20261208T105444Z/san.log": {
+      "sha256": "5d4bc1903aa969dc0f644f337a590896bcc462abf12b7529aadc9a51c928d70d",
+      "bytes": 8735
+    },
+    "tools/diag_boot.sh": {
+      "sha256": "c18d69487cae9e8fa13fdef0035961d6375dfa6112c31bbaffd7cf9c4fb74534",
+      "bytes": 2004
+    },
+    "tools/run_p4.sh": {
+      "sha256": "6c0efb1572a5a81b251f5a5961cd187771c22359c091bc08debb5f51cbe9cb66",
+      "bytes": 5196
+    }
+  }
+}

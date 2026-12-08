@@ -1,0 +1,1 @@
+{"object":"list","data":[{"id":"engine-synthesis","object":"model","created":1796727285,"owned_by":"engine-synthesis","max_model_len":16384,"parameters":{"max_seq_len":16384,"max_batch_size":6,"cache_mode":"NVFP4","loop_passes":1,"draft_tokens":4,"hybrid_tokens":8}}]}
