@@ -126,6 +126,49 @@ pub fn (c &ModelConfig) kv_layer_count() int {
 	return n
 }
 
+// gdn_layer_count is the single source of truth for how many model layers own a
+// GDN state partition: every non-full-attention layer, i.e. the exact complement
+// of kv_layer_count()'s full set (mirrors build_qwen4_exp's layer-kind partition).
+// Loader arena reservations and runtime per-layer state strides divide by this
+// so the two can never drift apart (Phase-1 item 4, GDN ABI v2).
+pub fn (c &ModelConfig) gdn_layer_count() int {
+	n_layers := if c.num_hidden_layers > 0 { c.num_hidden_layers } else { 48 }
+	interval := if c.full_attention_interval > 0 { c.full_attention_interval } else { 4 }
+	is_dense := c.linear_num_value_heads == 0 && c.model_type in ['qwen3', 'qwen2', 'llama']
+	mut n := 0
+	for i := 0; i < n_layers; i++ {
+		mut is_full := is_dense || ((i + 1) % interval == 0)
+		if !is_dense && i < c.layer_types.len {
+			is_full = c.layer_types[i] == 'full_attention'
+		}
+		if !is_full {
+			n++
+		}
+	}
+	return n
+}
+
+// gdn_state_strides returns the per-(layer, slot) byte stride of the two GDN
+// state planes: conv state is fp16 [conv_channels, K] with
+// conv_channels = 2*k_heads*k_dim + v_heads*v_dim (q|k|v projection rows in
+// sequence, exllamav3 qwen3_next.py note), ssm state is fp32
+// [v_heads, k_dim, v_dim]. Region layout (base and stage copies identical):
+// plane of num_gdn_layers*slots strides, layer-major then slot-major,
+// conv plane followed by ssm plane. es_gdn_step_v2's kernel derives
+// (layer_idx, slot) addresses from its scalar geometry args with these same
+// formulas; the loader reserves exactly 2 * layers * slots * (conv + ssm).
+pub fn (c &ModelConfig) gdn_state_strides() (u64, u64) {
+	lkh := if c.linear_num_key_heads > 0 { c.linear_num_key_heads } else { 16 }
+	lvh := if c.linear_num_value_heads > 0 { c.linear_num_value_heads } else { 48 }
+	hkd := if c.linear_key_head_dim > 0 { c.linear_key_head_dim } else { 128 }
+	hvd := if c.linear_value_head_dim > 0 { c.linear_value_head_dim } else { 128 }
+	k := if c.linear_conv_kernel_dim > 0 { c.linear_conv_kernel_dim } else { 4 }
+	ch := u64(2 * lkh * hkd + lvh * hvd)
+	conv_stride := ch * u64(k) * 2
+	ssm_stride := u64(lvh) * u64(hkd) * u64(hvd) * 4
+	return conv_stride, ssm_stride
+}
+
 pub struct PleShardLoc {
 pub:
 	name      string

@@ -75,7 +75,14 @@ pub fn plan_model_arenas(manifest ModelManifest, max_batch int, max_seq int, kv_
 	a.reserve('sealkv_fp16_sink_tail', u64(max_batch) * 2 * 256 * u64(kv_h) * u64(hd) * 4 * u64(kv_layers))!
 	has_gdn := manifest.cfg.linear_num_value_heads > 0 || manifest.cfg.model_type !in ['qwen3', 'qwen2', 'llama']
 	if has_gdn {
-		a.reserve('gdn_base_and_stage', u64(max_batch) * 6 * 108 * 1024 * 1024)!
+		// GDN ABI v2 (Phase-1 item 4): per-(layer, slot) state planes, formula
+		// driven off the manifest geometry via the shared ModelConfig helpers —
+		// formerly one 648 MiB/slot band whose single pointer quad aliased every
+		// GDN layer's state (root cause of registry row 1.2).
+		n_gdn := u64(manifest.cfg.gdn_layer_count())
+		cs, ss := manifest.cfg.gdn_state_strides()
+		plane := n_gdn * u64(max_batch) * (cs + ss)
+		a.reserve('gdn_base_and_stage', plane * 2)!
 	}
 	if manifest.cfg.num_experts > 0 {
 		n_moe_layers := manifest.cfg.num_hidden_layers + manifest.cfg.mtp_num_hidden_layers + 1

@@ -171,6 +171,58 @@ es_status_t es_gdn_step_staged(
     int32_t staged_mode,
     es_stream_t stream);
 
+/* GDN ABI v2 (Phase-1 item 4, LA GDN_REFERENCE_SPEC.md SS9): true a/b/A_log/dt
+ * decay+beta semantics (no fabricated z-mean), per-layer x per-slot state
+ * planes (no cross-layer aliasing), asymmetric k/v head topology with separate
+ * z projection handled OUTSIDE this kernel (gdn_gated_rmsnorm stays in the call
+ * site with gate_buf), fp32 accumulation mandatory for recurrence/beta/g.
+ * qkv: [bsz, seqlen, (2*num_k_heads + num_v_heads) * head_dim] fp16 with the
+ *   q|k|v projection columns in that order (per exllamav3 qwen3_next conv-state
+ *   channel note); intra-block group-major-vs-flat ORDER is G-T2 fixture's call.
+ * conv_w: [conv_channels, K] fp16, conv_channels =
+ *   2*num_k_heads*head_k_dim + num_v_heads*head_v_dim; conv_b: [conv_channels]
+ *   or NULL (checkpoints without conv1d bias — caller resolves nil, kernel
+ *   zeroes the bias; name-collision fix, row 1.2 defect d).
+ * State addressing (binding, mirrors ModelConfig::gdn_state_strides): the four
+ *   state args are PLANE bases of one region laid out
+ *   [base_conv | base_ssm | stage_conv | stage_ssm]; per-(layer, slot) stride =
+ *   conv: conv_channels*K*sizeof(f16); ssm: num_v_heads*head_k_dim*head_v_dim
+ *   *sizeof(f32); plane = num_gdn_layers*slots*stride, layer-major then
+ *   slot-major: ptr = plane_base + (layer_idx*slots + slot)*stride.
+ * a_proj/b_proj: per-row projected [bsz*seqlen, num_v_heads] fp16 activations
+ *   (in_proj_a/in_proj_b applied by the caller; kernel converts to fp32).
+ * A_log/dt_bias: per-head checkpoint vectors [num_v_heads].
+ * staged_mode preserves v1 semantics (1 = init stage from base + run, 2 =
+ *   continue stage, 3 = commit stage -> base over all layers x slots with
+ *   qkv/out NULL), now gained the layer term via layer_idx.
+ * layer_idx is the GDN ordinal among GDN layers (0 .. num_gdn_layers-1). */
+es_status_t es_gdn_step_v2(
+    const void* qkv,
+    const void* conv_w,
+    const void* conv_b,
+    void* base_conv_state,
+    void* base_ssm_state,
+    void* stage_conv_state,
+    void* stage_ssm_state,
+    const void* a_proj,
+    const void* b_proj,
+    const void* A_log,
+    const void* dt_bias,
+    const int32_t* d_slots,
+    void* out,
+    int32_t bsz,
+    int32_t seqlen,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t group_factor,
+    int32_t layer_idx,
+    int32_t staged_mode,
+    es_stream_t stream);
+
 /* MoE routing + dynamic top_k confidence pruning + grouped GEMV (graph-safe, shared-mem routed).
  * expert_weights: [num_experts, hidden_dim, hidden_dim] fp16. */
 es_status_t es_moe_route_and_gemv(

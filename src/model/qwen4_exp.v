@@ -150,6 +150,11 @@ pub mut:
 	proj_m      int = 4
 }
 
+// GdnRuntimeBuffers holds the four PLANE bases of the GDN ABI v2 state region
+// (Phase-1 item 4): each plane spans num_gdn_layers * max_batch (slots),
+// layer-major then slot-major; the kernel derives per-(layer, slot) pointers
+// from its scalar geometry args. See ModelConfig::gdn_state_strides for the
+// binding layout contract and es_kernels.h es_gdn_step_v2.
 pub struct GdnRuntimeBuffers {
 pub mut:
 	base_conv_state  voidptr
@@ -552,10 +557,20 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.mtp_head.d_tok_buf = unsafe { &i32(b + 412 * 1024 * 1024) }
 	}
 	if gdn_base := m.device_arena.region_ptr('gdn_base_and_stage') {
+		// GDN ABI v2 (Phase-1 item 4): the four pointers below are PLANES of the
+		// per-(layer, slot) state region, sized by the same ModelConfig helpers
+		// the loader used (loader/gpu_loader.v). Kernel derives (layer_idx, slot)
+		// addresses internally; formerly one aliased pointer quad shared every
+		// GDN layer's conv+ssm state (registry row 1.2 root cause).
+		n_gdn := u64(m.manifest.cfg.gdn_layer_count())
+		cs, ss := m.manifest.cfg.gdn_state_strides()
+		slots := u64(m.cfg.max_batch_size)
+		conv_plane := n_gdn * slots * cs
+		plane := conv_plane + n_gdn * slots * ss
 		m.gdn_bufs.base_conv_state = gdn_base
-		m.gdn_bufs.base_ssm_state = unsafe { voidptr(u64(gdn_base) + 32 * 1024 * 1024) }
-		m.gdn_bufs.stage_conv_state = unsafe { voidptr(u64(gdn_base) + 256 * 1024 * 1024) }
-		m.gdn_bufs.stage_ssm_state = unsafe { voidptr(u64(gdn_base) + 288 * 1024 * 1024) }
+		m.gdn_bufs.base_ssm_state = unsafe { voidptr(u64(gdn_base) + conv_plane) }
+		m.gdn_bufs.stage_conv_state = unsafe { voidptr(u64(gdn_base) + plane) }
+		m.gdn_bufs.stage_ssm_state = unsafe { voidptr(u64(gdn_base) + plane + conv_plane) }
 	}
 	if kv_base := m.device_arena.region_ptr('kv_pool_nvfp4') {
 		mut kv_sz := u64(0)
@@ -735,7 +750,10 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 		gdn_a_bases << '${p}.linear_attn.in_proj_a'
 		gdn_b_bases << '${p}.linear_attn.in_proj_b'
 		gdn_cw_bases << '${p}.linear_attn.conv1d'
-		gdn_cb_bases << '${p}.linear_attn.dt_bias'
+		// dt_bias must NOT be a conv-bias candidate: name-wins-with-no-shape-check
+		// bound it to lw.gdn_conv_b in checkpoints with no conv1d bias key (Qwen4),
+		// feeding a 32-float tensor to a kernel indexing up to 2*dim+cidx (row 1.2
+		// defect d). Nil conv_b is the correct resolution — kernel zeroes the bias.
 		gdn_cb_bases << '${p}.linear_attn.conv1d_bias'
 		gdn_dt_bases << '${p}.linear_attn.dt_bias'
 		gdn_al_bases << '${p}.linear_attn.A_log'

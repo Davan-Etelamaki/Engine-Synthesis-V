@@ -97,6 +97,27 @@ es_status_t es_gdn_step_staged(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_gdn_step_v2(
+    const void* qkv, const void* conv_w, const void* conv_b,
+    void* base_conv_state, void* base_ssm_state,
+    void* stage_conv_state, void* stage_ssm_state,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t num_gdn_layers,
+    int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t staged_mode, es_stream_t stream) {
+    (void)qkv; (void)conv_w; (void)conv_b;
+    (void)base_conv_state; (void)base_ssm_state;
+    (void)stage_conv_state; (void)stage_ssm_state;
+    (void)a_proj; (void)b_proj; (void)A_log; (void)dt_bias;
+    (void)d_slots; (void)out; (void)bsz; (void)seqlen;
+    (void)num_k_heads; (void)head_k_dim; (void)num_v_heads; (void)head_v_dim;
+    (void)num_gdn_layers; (void)slots; (void)group_factor; (void)layer_idx;
+    (void)staged_mode; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_moe_route_and_gemv(
     const void* hidden, const void* router_logits, const void* expert_weights,
     void* out, int32_t rows, int32_t hidden_dim, int32_t num_experts,
