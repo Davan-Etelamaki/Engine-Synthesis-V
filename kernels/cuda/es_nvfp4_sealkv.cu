@@ -355,6 +355,83 @@ es_status_t es_nvfp4_paged_attn_decode(
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
+// SealKV frontier mirror (Finding A fix). When a physical page first receives an FP16
+// slot (decode step at/near the frontier), tokens already resident in that page —
+// prefill-era or boundary-crossing ones — never entered the FP16 plane, yet the decode
+// reader switches to the whole plane the moment page_fp16_slot[phys] >= 0 and would read
+// zeros for them. Mirror the existing page content from the per-layer NVFP4 planes into
+// the slot's K/V planes using the decode reader's exact fallback arithmetic
+// (decode_e2m1x2 + e4m3 block scale + fp16 k_mean add for K only), so the plane
+// bit-reproduces what the per-token fallback would have produced. Later appends polish
+// the freshest token with exact FP16 (they run after this kernel on the same stream).
+// Frontiers are a bsz==1 decode concept, hence row 0 for the sequence length.
+__global__ void nvfp4_mirror_page_kernel(
+    const uint8_t* __restrict__ k_nvfp4,
+    const __nv_fp8_e4m3* __restrict__ k_scales,
+    const half* __restrict__ k_mean,
+    const uint8_t* __restrict__ v_nvfp4,
+    const __nv_fp8_e4m3* __restrict__ v_scales,
+    half* __restrict__ sealkv_fp16,
+    const EsGraphDesc desc,
+    int32_t page_idx, int32_t phys, int32_t slot,
+    int32_t num_kv_heads, int32_t head_dim, int32_t page_size)
+{
+    const int seqlen = desc.d_cache_seqlens[0] + desc.extra_tokens;
+    const int tok_end = min(page_size, seqlen - page_idx * page_size);
+    if (tok_end <= 0) return;
+    const int pairs_per_head = head_dim / 2;
+    const int pairs_per_tok = num_kv_heads * pairs_per_head;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tok_end * pairs_per_tok) return;
+    const int t = idx / pairs_per_tok;
+    const int rem = idx - t * pairs_per_tok;
+    const int kvh = rem / pairs_per_head;
+    const int pr = rem - kvh * pairs_per_head;
+    const int blocks_per_head = head_dim / 16;
+    const int64_t pk_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * pairs_per_head)
+                         + (int64_t)kvh * pairs_per_head + pr;
+    const int64_t sc_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * blocks_per_head)
+                         + (int64_t)kvh * blocks_per_head + (pr / 8);
+    const float s_k = (float)k_scales[sc_off];
+    const float s_v = (float)v_scales[sc_off];
+    const half2 kd = decode_e2m1x2(k_nvfp4[pk_off]);
+    const half2 vd = decode_e2m1x2(v_nvfp4[pk_off]);
+    float km0 = 0.0f, km1 = 0.0f;
+    if (k_mean) {
+        const half* mp = k_mean + (((int64_t)phys * num_kv_heads + kvh) * head_dim) + (int64_t)pr * 2;
+        km0 = __half2float(mp[0]);
+        km1 = __half2float(mp[1]);
+    }
+    const half2 kh = __floats2half2_rn(__half2float(kd.x) * s_k + km0, __half2float(kd.y) * s_k + km1);
+    const half2 vh = __floats2half2_rn(__half2float(vd.x) * s_v, __half2float(vd.y) * s_v);
+    const int64_t stride = (int64_t)page_size * num_kv_heads * head_dim;
+    const int64_t tok_off = ((int64_t)t * num_kv_heads + kvh) * head_dim + (int64_t)pr * 2;
+    reinterpret_cast<half2*>(sealkv_fp16 + ((int64_t)slot * 2 + 0) * stride + tok_off)[0] = kh;
+    reinterpret_cast<half2*>(sealkv_fp16 + ((int64_t)slot * 2 + 1) * stride + tok_off)[0] = vh;
+}
+
+es_status_t es_nvfp4_mirror_page(
+    const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
+    const void* v_nvfp4, const void* v_scales_e4m3, void* sealkv_fp16,
+    const EsGraphDesc* desc, int32_t page_idx, int32_t phys, int32_t slot,
+    int32_t num_kv_heads, int32_t head_dim, int32_t page_size, es_stream_t stream)
+{
+    if (!k_nvfp4 || !k_scales_e4m3 || !v_nvfp4 || !v_scales_e4m3 || !sealkv_fp16 || !desc ||
+        page_idx < 0 || phys < 0 || slot < 0 || head_dim % 2 != 0 ||
+        num_kv_heads <= 0 || head_dim <= 0 || head_dim > 1024 || page_size <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    // Launch upper bound for a full page; the kernel clamps to the live sequence length.
+    const int total = page_size * num_kv_heads * (head_dim / 2);
+    const int threads = 256;
+    const int blocks = (total + threads - 1) / threads;
+    nvfp4_mirror_page_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)k_nvfp4, (const __nv_fp8_e4m3*)k_scales_e4m3, (const half*)k_mean_fp16,
+        (const uint8_t*)v_nvfp4, (const __nv_fp8_e4m3*)v_scales_e4m3, (half*)sealkv_fp16,
+        *desc, page_idx, phys, slot, num_kv_heads, head_dim, page_size);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
 es_status_t es_nvfp4_paged_attn_prefill(
     const void* q, const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
     const void* v_nvfp4, const void* v_scales_e4m3, const EsGraphDesc* desc, void* out,

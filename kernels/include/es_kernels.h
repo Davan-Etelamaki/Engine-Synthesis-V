@@ -107,9 +107,28 @@ es_status_t es_nvfp4_paged_attn_decode(
     float sm_scale,
     es_stream_t stream);
 
+/* Finding A fix: mirror one page's already-committed tokens from the per-layer
+ * NVFP4 planes into its freshly assigned FP16 slot (exact recompute of the
+ * decode reader's dequant path; the per-token fp16 append polishes the newest
+ * entry afterwards). Row-0/single-sequence descriptor. */
+es_status_t es_nvfp4_mirror_page(
+    const void* k_nvfp4,
+    const void* k_scales_e4m3,
+    const void* k_mean_fp16,
+    const void* v_nvfp4,
+    const void* v_scales_e4m3,
+    void* sealkv_fp16,
+    const EsGraphDesc* desc,
+    int32_t page_idx,
+    int32_t phys,
+    int32_t slot,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t page_size,
+    es_stream_t stream);
+
 /* NVFP4 paged attention prefill (causal flash-style over paged NVFP4 KV cache). */
-es_status_t es_nvfp4_paged_attn_prefill(
-    const void* q,
+es_status_t es_nvfp4_paged_attn_prefill(    const void* q,
     const void* k_nvfp4,
     const void* k_scales_e4m3,
     const void* k_mean_fp16,

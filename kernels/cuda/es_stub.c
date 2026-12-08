@@ -57,6 +57,18 @@ es_status_t es_nvfp4_paged_attn_decode(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_nvfp4_mirror_page(
+    const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
+    const void* v_nvfp4, const void* v_scales_e4m3, void* sealkv_fp16,
+    const EsGraphDesc* desc, int32_t page_idx, int32_t phys, int32_t slot,
+    int32_t num_kv_heads, int32_t head_dim, int32_t page_size, es_stream_t stream) {
+    (void)k_nvfp4; (void)k_scales_e4m3; (void)k_mean_fp16;
+    (void)v_nvfp4; (void)v_scales_e4m3; (void)sealkv_fp16;
+    (void)desc; (void)page_idx; (void)phys; (void)slot;
+    (void)num_kv_heads; (void)head_dim; (void)page_size; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_nvfp4_paged_attn_prefill(
     const void* q, const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
     const void* v_nvfp4, const void* v_scales_e4m3, const EsGraphDesc* desc, void* out,
