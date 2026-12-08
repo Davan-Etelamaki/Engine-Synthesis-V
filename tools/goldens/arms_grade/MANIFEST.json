@@ -1,0 +1,44 @@
+{
+  "purpose": "Equivalence goldens for tools/arms_grade.v — the V port of the quarantined score_arm_set.py (arm-set grader: integrity-meta, per-family paired speedups with bootstrap CI, four-way taxonomy, bars 1.30/1.30/1.15, rewind guard 1.28*1.10, BOOTSTRAP_N=10000 seed=12345).",
+  "tool": {
+    "path": "tools/arms_grade.v",
+    "sha256": "70673ffbec52a073157b7ced52ffc0868bb288286658f9bd338863e668b3be1c",
+    "build": "v -prod -o /tmp/arms_grade tools/arms_grade.v",
+    "donor": {
+      "path": "$ARCHIVE_ROOT/20261208/score_arm_set.py",
+      "sha256": "2847224d81dcf7bbc9fd0141485bb3f47e118801af4b4cf5dc2a931c81ee4515",
+      "lines": 516,
+      "note": "Byte-copied donor outside the repo (Python eradication, Human directive 2026-12-08). Donor is spec reference only; never executed."
+    }
+  },
+  "conventions": {
+    "exit_codes": "0 clean | N integrity-FAIL count | 1 selftest-red | 2 usage/no-data | 5 malformed JSON (loud abort, same ratified convention as tools/boot_pair.v and tools/receipt_check.v)",
+    "stdout": "byte-exact; all output is deterministic (no wall-clock or hostname in graded output)"
+  },
+  "cases": [
+    { "id": "boot3", "input": "evidence/boot/20261208T0250Z_arm-overnight-boots/payload/boot3_graphoff/runs.jsonl", "input_sha256": "b99cad12332fb294a9524af2686058b945cdbc893c356ffd8809c498e3a0136e", "args": ["--selftest"], "expected": "expected_boot3.txt", "expected_sha256": "baa1b8a9b09024804a9845411be3d5a29af0e044c52d450317e09c6d759cad33", "rc": 0 },
+    { "id": "rider", "input": "evidence/boot/20261208T0250Z_arm-overnight-boots/payload/post_rider_arm/runs.jsonl", "input_sha256": "4742ac90b1897ffca43a32b617820289d332d5c63df14cf6195fd2cb584a4c51", "args": ["--selftest"], "expected": "expected_rider.txt", "expected_sha256": "e67cd9758dfee41d7dcc1ee2677c1b0c13cd12f57e2135fe61be3db32f098cee", "rc": 0 },
+    { "id": "rider_tiers", "input": "evidence/boot/20261208T0250Z_arm-overnight-boots/payload/post_rider_arm/runs.jsonl", "input_sha256": "4742ac90b1897ffca43a32b617820289d332d5c63df14cf6195fd2cb584a4c51", "args": ["--tiers", "--selftest"], "expected": "expected_rider_tiers.txt", "expected_sha256": "449f54d17b2fbc91c4b33dc32275864c4e5485bd23038c543dcd3ecf6a0bfe52", "rc": 0, "note": "tier_fit echoes its input label verbatim (donor law); battery.sh runs from repo root with the relative tracked path so the label is deterministic." },
+    { "id": "runs_edge_bleed", "input": "evidence/fixtures/20261208T0250Z_grader-selftest-vectors/payload/runs_edge_bleed.jsonl", "args": ["--selftest"], "expected": "expected_runs_edge_bleed.txt", "rc": 0 },
+    { "id": "runs_edge_inproc", "input": "evidence/fixtures/20261208T0250Z_grader-selftest-vectors/payload/runs_edge_inproc.jsonl", "args": ["--selftest"], "expected": "expected_runs_edge_inproc.txt", "rc": 0 },
+    { "id": "runs_edge_majority36", "input": "evidence/fixtures/20261208T0250Z_grader-selftest-vectors/payload/runs_edge_majority36.jsonl", "args": ["--selftest"], "expected": "expected_runs_edge_majority36.txt", "rc": 0 },
+    { "id": "runs_edge_mask", "input": "evidence/fixtures/20261208T0250Z_grader-selftest-vectors/payload/runs_edge_mask.jsonl", "args": ["--selftest"], "expected": "expected_runs_edge_mask.txt", "rc": 0 },
+    { "id": "runs_edge_pass46", "input": "evidence/fixtures/20261208T0250Z_grader-selftest-vectors/payload/runs_edge_pass46.jsonl", "args": ["--selftest"], "expected": "expected_runs_edge_pass46.txt", "rc": 0 },
+    { "id": "runs_hot_graphs", "input": "evidence/fixtures/20261208T0250Z_grader-selftest-vectors/payload/runs_hot_graphs.jsonl", "args": ["--selftest"], "expected": "expected_runs_hot_graphs.txt", "rc": 0 },
+    { "id": "runs_inert_graphs", "input": "evidence/fixtures/20261208T0250Z_grader-selftest-vectors/payload/runs_inert_graphs.jsonl", "args": ["--selftest"], "expected": "expected_runs_inert_graphs.txt", "rc": 0 }
+  ],
+  "case_input_note": "Fixture payload shas are pinned by evidence/fixtures/20261208T0250Z_grader-selftest-vectors/manifest.json (inputs: 7 runs files + expected-detector vectors). Case inputs above are tracked in git; battery.sh references these tracked paths, no duplicate copies.",
+  "verification_basis": {
+    "line_exact_vs_python_stdout": [
+      "runs_edge_mask — verdict/order/lines byte-match Python-era stdout (anchor: post-regen equivalence battery 2026-12-07T22-11-51-848Z:149-171; unengaged-first emission order preserved)",
+      "runs_edge_majority36 — engagement-failed join, spec-vs-seq replicas 6/6, leg-(b) PASS bar 1.15, G7-bucket lines byte-match (same anchor)",
+      "runs_edge_pass46 — ALL-REQUIRED PASS + med=1.8225 lines byte-match (same anchor)",
+      "runs_edge_bleed — config-bleed 3/3 both variants byte-match",
+      "rider — regression replica line present (36/36 pairs, spec-vs-seq UNTESTED G7) and pricing NO-GO gate wording match"
+    ],
+    "structural": "Full port of integrity_meta/analyze/tier_fit/rider_pricing/selftest incl. all deliberate-red selftest vectors ([OK] on flipped by-source value, stripped truth-set field, compensating-mask hunt), taxonomy band edges (6 cases), usage rc=2, malformed rc=5, --md byte-identical to donor 2-line format.",
+    "statistical_draw_limitation": "Every Python-era arms-grader stdout observed in team archives prints degenerate bootstrap CIs (CI95=[m,m] — within-cell identical ratio rows ⇒ all 10 000 resample medians equal), so no non-degenerate CI interval from score_arm_set.py survives to diff against. Bootstrap draw fidelity is therefore certified TRANSITIVELY: arms_grade.v's mt_new/next_u32/drand/choice_idx(draw_idx)/median/boot_ci are byte-equivalent compositions of the implementations in tools/boot_pair.v, which reproduced score_boot_pair.py goldens byte-for-byte including non-degenerate CI95 midpoints (seed-independence check: boot_pair seed 0xB0A vs arms 12345 exercise the same code paths). Same rule applies to both donors: random.choices(pop, k=n) equal weights; draw_idx mirrors boot_pair.v's certified index rule exactly."
+  },
+  "supersedes": "Python-era invocations of score_arm_set.py (quarantined; not executed).",
+  "created": "2026-12-08T08:30Z-ish era, branch main lineage atop 35671a2"
+}

@@ -1,0 +1,55 @@
+[PASS] META dual-hash meta present & constant — engine=['4b58c3ca6cce'] kernels=['2eddd6b635de']
+== INTEGRITY ==
+  [PASS] truth set complete on all rows (law 35) — 72 rows
+  [PASS] tripwire: by-source sums == global counters — 0/72 mismatches
+  [PASS] windowed deltas non-negative — ok
+
+== GROUPS (graphs,arm,draft) ==
+
+== LEG REPORT (boot schema; no grading effect) ==
+  ONseq0                                 n=36 med_tok_s=289.5
+  ONspec4                                n=36 med_tok_s=289.6
+
+== PRE-REGISTERED BARS (per-family; SPLIT never averaged; CI = 10000-resample bootstrap) ==
+graphs ON-vs-OFF: UNTESTED (no comparator leg)
+spec-vs-seq: UNTESTED — arms are replicas (row-wise identical, 36/36 pairs); knob never engaged (G7)
+
+== SOURCE SHARES ==
+  none        acc=     0 (  0.0%) prop=      0
+  replay      acc=  1632 (100.0%) prop=  13440
+  gs_mtp_ride acc=     0 (  0.0%) prop=      0
+  mtp         acc=     0 (  0.0%) prop=      0
+  ngram       acc=     0 (  0.0%) prop=      0
+  >=2-source gate: FAIL — single-source (replay only) => I-5 scope=round-policy
+  acc_rate=0.1214
+
+== STEP PRICING (pooled) ==
+  proposed/completion=1.458 proposed/accepted=8.24 chain=0.12 tok/round tokens_per_forward=1.2152 (=comp/(comp-acc); ceiling §5 ā)
+  rewinds/token=1.28 estimator d_replay_hits/(dcomp-dacc)=0.0316 mtp_skip=96 replay_hits=240
+
+== VARIANT-FAMILY STRATIFICATION (mandatory — mix-shift guard) ==
+  V1  replay-active n=12 med_tok_s=  379.4 acc=  540 prop=  1344 rewinds=   804 rewinds/tok= 0.52
+  V2  replay-active n=12 med_tok_s=  383.3 acc= 1092 prop= 12096 rewinds= 11004 rewinds/tok= 7.16
+  V3  inert         n=12 med_tok_s=  279.1 acc=    0 prop=     0 rewinds=     0 rewinds/tok= 0.00
+  V4  inert         n=12 med_tok_s=  285.3 acc=    0 prop=     0 rewinds=     0 rewinds/tok= 0.00
+  V5  inert         n=12 med_tok_s=  293.5 acc=    0 prop=     0 rewinds=     0 rewinds/tok= 0.00
+  V6  inert         n=12 med_tok_s=  281.4 acc=    0 prop=     0 rewinds=     0 rewinds/tok= 0.00
+  family token weights: {'replay-active': 3072, 'inert': 6144} — any cross-arm effect must be compared WITHIN family, not pooled
+  [INFO] real-file hunt caught a pre-existing compensating mask
+
+== SELFTEST (deliberate-red + patch fixtures) ==
+  [OK] flipped by-source value
+  [OK] stripped truth-set field
+  [OK] compensating deltas hunt: synthetic two-arm fixture (+7/-7 flips row-wise screen)
+  [OK] clean control stays green
+  [OK] taxonomy band edges (6 cases)
+  [OK] §5b synth fit recovers a=2.0/4.5, b=0.5 within 0.05
+  [OK] §5b zero-x-variance fixture -> degenerate refusal (no fit)
+  [OK] §5b min-cell rule: 5-row cell excluded, 6-row kept
+  [OK] rider pricing executes on real file (no crash; gate text present)
+     · ln|0.0039 -> UNTESTED -> ok
+     · 0.996 -> REJECT -> ok
+     · 1.10 w/ CI excl 1 -> REAL-BUT-SUB-BAR -> ok
+     · 1.15 exactly, CI lo>1 -> PASS -> ok
+     · 1.20 median, CI straddles 1.0 -> REALNESS-UNCONFIRMED -> ok
+     · 1.20 median, CI lo 1.001 -> PASS -> ok
