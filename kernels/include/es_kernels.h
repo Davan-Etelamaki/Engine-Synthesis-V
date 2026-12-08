@@ -329,6 +329,15 @@ es_status_t es_residual_add_f16(
     int32_t elems,
     es_stream_t stream);
 
+/* In-place per-row gate-scaled residual add: dst[r,i] += gate_row[r] * addend[r,i] (FP16). */
+es_status_t es_gate_scaled_residual_add_f16(
+    void* dst,
+    const void* addend,
+    const float* gate_row,
+    int32_t rows,
+    int32_t hidden_dim,
+    es_stream_t stream);
+
 /* In-place per-head RMSNorm on [rows, num_heads, head_dim] FP16 with shared weight [head_dim]. */
 es_status_t es_rmsnorm_per_head_f16(
     void* x,
