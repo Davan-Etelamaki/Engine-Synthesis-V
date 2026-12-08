@@ -1,4 +1,5 @@
 #include "es_kernels.h"
+#include <stdio.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -1471,7 +1472,11 @@ __global__ void gemv_dense_f16_kernel(
     float acc = 0.f;
     if ((k_dim & 7) == 0) {
         const int k_vec = k_dim & ~7;
-        for (int k = threadIdx.x; k < k_vec; k += 32) {
+        // 16 B-aligned lanes: k must stay ≡ 0 (mod 8 elems). Row strides are
+        // 16 B multiples, so lane starts at threadIdx.x*8 with warp stride
+        // 32*8; full coverage preserved, every uint4 load aligned. (boot #2
+        // postmortem: k = threadIdx.x made 28/32 lanes misaligned -> 716.)
+        for (int k = threadIdx.x * 8; k < k_vec; k += 32 * 8) {
             const uint4 xv = *reinterpret_cast<const uint4*>(xr + k);
             const uint4 wv = *reinterpret_cast<const uint4*>(wr + k);
             const half2* xp = reinterpret_cast<const half2*>(&xv);
@@ -1508,7 +1513,12 @@ es_status_t es_gemv_dense(
     dim3 grid((unsigned)((n_dim + 7) / 8), (unsigned)rows, 1);
     gemv_dense_f16_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
         (const half*)x, (const half*)w, (half*)y, k_dim, n_dim);
-    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[es_gemv_dense] launch failed: %s\n", cudaGetErrorString(err));
+        return ES_ERR_CUDA;
+    }
+    return ES_OK;
 }
 
 }  // extern "C"

@@ -1,4 +1,5 @@
 // es_gdn_v2.cu — Gated Delta Net reference-faithful step/prefill/commit kernels.
+#include <stdio.h>
 // Implements the es_gdn_step_v2 ABI contract (es_kernels.h doc block; state-plane
 // layout per ModelConfig::gdn_state_strides). Registry row 1.2 replaces the legacy
 // staged path's three ABI defects: real per-v-head decay/beta from in_proj_a/b +
@@ -313,7 +314,12 @@ es_status_t es_gdn_step_v2(
             (half*)base_conv_state, (float*)base_ssm_state,
             (const half*)stage_conv_state, (const float*)stage_ssm_state,
             d_slots, slots, num_gdn_layers, conv_per_ls, ssm_per_ls);
-        return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+        const cudaError_t err_c = cudaGetLastError();
+        if (err_c != cudaSuccess) {
+            fprintf(stderr, "[es_gdn_step_v2:commit] launch failed: %s\n", cudaGetErrorString(err_c));
+            return ES_ERR_CUDA;
+        }
+        return ES_OK;
     }
 
     if (!qkv || !conv_w || !out || !a_proj || !b_proj || !A_log || !dt_bias ||
@@ -342,7 +348,12 @@ es_status_t es_gdn_step_v2(
         d_slots, (half*)out, seqlen,
         num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
         conv_per_ls, ssm_per_ls, slots, layer_idx);
-    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    const cudaError_t err_s = cudaGetLastError();
+    if (err_s != cudaSuccess) {
+        fprintf(stderr, "[es_gdn_step_v2:step] launch failed: %s\n", cudaGetErrorString(err_s));
+        return ES_ERR_CUDA;
+    }
+    return ES_OK;
 }
 
 }  // extern "C"

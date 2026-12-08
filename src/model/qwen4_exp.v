@@ -596,6 +596,16 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		// act reservation, above the 416 MiB streams-band assert constant.
 		m.gdn_bufs.a_log_f32 = unsafe { voidptr(b + 432 * 1024 * 1024) }
 		m.gdn_bufs.dt_bias_f32 = unsafe { voidptr(b + 436 * 1024 * 1024) }
+		// Boot-time alignment asserts (fix-PR follow-up gate (b), boot #2
+		// postmortem): every pointer feeding the dense/vector kernels must be
+		// 16 B aligned by construction; drift in the carve trips this, not a
+		// misaligned-address fault mid-decode.
+		align_mask := (u64(m.act.gdn_a_buf) | u64(m.act.gdn_b_buf)
+			| u64(m.gdn_bufs.a_log_f32) | u64(m.gdn_bufs.dt_bias_f32)) & u64(15)
+		if align_mask != 0 {
+			return error('boot alignment assert: GDN tail carve not 16 B aligned (mask=${align_mask})')
+		}
+		eprintln('[align] gdn tail carve + f32 bands 16B-aligned: OK')
 		// Layout audit (PM addendum, 2026-12-09): the 416/424 tail slots ARE
 		// owned by 'act_scratch_and_graph_desc' (reserved 448 MiB at
 		// gpu_loader.v + memset below); bound their worst-case extent so any
@@ -866,6 +876,12 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 	gdn_z_lin := m.load_linear_first(mut sl, gdn_z_bases)
 	gdn_a_lin := m.load_linear_first(mut sl, gdn_a_bases)
 	gdn_b_lin := m.load_linear_first(mut sl, gdn_b_bases)
+	// Boot-time alignment assert (fix-PR follow-up gate (b)): the dense GEMV
+	// vector leg reads uint4 (16 B) from these weight bases; stage_loc_to_device
+	// pads allocations to 256 B, so anything else here is layout drift.
+	if (unsafe { u64(gdn_a_lin.w) } | unsafe { u64(gdn_b_lin.w) }) & 15 != 0 {
+		return error('boot alignment assert: gdn in_proj_a/b weight base not 16 B aligned')
+	}
 	gcw, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_cw_bases)
 	gcb, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_cb_bases)
 	gdt, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_dt_bases)
