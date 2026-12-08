@@ -20,16 +20,17 @@
   "retention": "permanent-until-superseded",
   "files": {
     "meta.json": {
-      "sha256": "\\ba1d5e0afc50b3286a0a0d4bedfce4176a084f7ba0c48f0dcd041b1a8afa72fd",
+      "sha256": "ba1d5e0afc50b3286a0a0d4bedfce4176a084f7ba0c48f0dcd041b1a8afa72fd",
       "bytes": 212
     },
     "probes.jsonl": {
-      "sha256": "\\da4d734eb510c411cc9359d9e84a1c56f703b404ad3fff87126b3af283758e2d",
+      "sha256": "da4d734eb510c411cc9359d9e84a1c56f703b404ad3fff87126b3af283758e2d",
       "bytes": 8406
     },
     "sse.json": {
-      "sha256": "\\5a90a44bd9c2bc0a929eee17cdf4a4320fb19a26f5777ab4bbe24c8e8ad14285",
+      "sha256": "5a90a44bd9c2bc0a929eee17cdf4a4320fb19a26f5777ab4bbe24c8e8ad14285",
       "bytes": 119
     }
-  }
+  },
+  "path_convention": "files keys are relative to payload/"
 }

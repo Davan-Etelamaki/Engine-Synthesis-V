@@ -20,32 +20,33 @@
   "retention": "permanent-until-superseded",
   "files": {
     "runs_edge_bleed.jsonl": {
-      "sha256": "\\e8859b9101a961ad867aa1929dfe042a6629762f5d053d90c7c1303dacd3aece",
+      "sha256": "e8859b9101a961ad867aa1929dfe042a6629762f5d053d90c7c1303dacd3aece",
       "bytes": 73629
     },
     "runs_edge_inproc.jsonl": {
-      "sha256": "\\12e9caebef8a945dc18bd199809de7d710c452f13890d46cd61bffb0f896f3dc",
+      "sha256": "12e9caebef8a945dc18bd199809de7d710c452f13890d46cd61bffb0f896f3dc",
       "bytes": 73629
     },
     "runs_edge_majority36.jsonl": {
-      "sha256": "\\b302535d2c9245b1a4af9c4bba02652041c24df97026a13935df538568391cbe",
+      "sha256": "b302535d2c9245b1a4af9c4bba02652041c24df97026a13935df538568391cbe",
       "bytes": 72585
     },
     "runs_edge_mask.jsonl": {
-      "sha256": "\\1183ba06925de7b7f7302506cc32b44c39cbaea8c70c1f1b3610ccabb5c2b95b",
+      "sha256": "1183ba06925de7b7f7302506cc32b44c39cbaea8c70c1f1b3610ccabb5c2b95b",
       "bytes": 72585
     },
     "runs_edge_pass46.jsonl": {
-      "sha256": "\\b1a933b00b9f1a6181c10bcebc37d49ba12e8676d97ecd5ac367e910c546e74b",
+      "sha256": "b1a933b00b9f1a6181c10bcebc37d49ba12e8676d97ecd5ac367e910c546e74b",
       "bytes": 72585
     },
     "runs_hot_graphs.jsonl": {
-      "sha256": "\\a7706a8dcb74b5f3199f850ad7e75427cbaa990ce461cb2ee3c9ffea5029c1e8",
+      "sha256": "a7706a8dcb74b5f3199f850ad7e75427cbaa990ce461cb2ee3c9ffea5029c1e8",
       "bytes": 72585
     },
     "runs_inert_graphs.jsonl": {
-      "sha256": "\\08881816794933842775c6fabb3cc13914ccb4882db54195ef1118c3477c49f3",
+      "sha256": "08881816794933842775c6fabb3cc13914ccb4882db54195ef1118c3477c49f3",
       "bytes": 72585
     }
-  }
+  },
+  "path_convention": "files keys are relative to payload/"
 }

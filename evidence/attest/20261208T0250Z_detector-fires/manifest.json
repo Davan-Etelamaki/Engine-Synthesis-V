@@ -21,12 +21,13 @@
   "retention": "permanent-until-superseded",
   "files": {
     "lock_refusal_fire.txt": {
-      "sha256": "\\a0ba1924160f54bc7d445a82e37d52693ea20f131e4beea0b64422c4528063f4",
+      "sha256": "a0ba1924160f54bc7d445a82e37d52693ea20f131e4beea0b64422c4528063f4",
       "bytes": 283
     },
     "rider_phase1_head.patch": {
-      "sha256": "\\18cfa5349768ec0f936915f1b0e98ac3e2babb7c7dee1c4a6891338aa9c32bf0",
+      "sha256": "18cfa5349768ec0f936915f1b0e98ac3e2babb7c7dee1c4a6891338aa9c32bf0",
       "bytes": 13611
     }
-  }
+  },
+  "path_convention": "files keys are relative to payload/"
 }
