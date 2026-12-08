@@ -11,7 +11,7 @@
     "tz": "UTC",
     "git_pin": "n/a",
     "binary_hashes": {},
-    "tool": "score_boot_pair.py @ bc7a4e0 era",
+    "tool": "score_boot_pair.py @ bc7a4e0 era (python-era scorer, quarantined 20261208); certification chain since: arms_grade.v 70673ffbec52a073, boot_pair.v 5162703a4d0b4d5c, receipt_check.v 6e59bdd63beebd00 (content sha256 prefixes @ this pin)",
     "knobs": {}
   },
   "supersedes_paths": [
