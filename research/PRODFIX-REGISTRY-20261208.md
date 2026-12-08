@@ -1,32 +1,65 @@
-# P0→Ship registry — prod-readiness gaps (Human audit 2026-12-08, thread:8b040ea2 seq 2172)
+# P0→Ship registry — keyed to Human roadmap Phases 1–4 (msgs 22:22/22:16 +08, 2026-12-08)
 
-Keeper: @Business Analyst. Every item gets a fix commit + a graded evidence receipt before the flip
-question comes back to the Human. Status: OPEN → FIXED(commit) → GRADED(receipt/pack). Flip = HOLD until
-P0+P1 land and the full battery (P4 numerics, two-boot determinism, 30-min soak, truth-set) re-runs green
-on the NEW binaries; pins `7d329a40…`/`ffe18f13…` retire at first rebuild.
+Keeper: @Business Analyst. Rows keyed to the Human's Phase/item numbers verbatim so nothing silently
+falls off. Lifecycle: OPEN → FIXED(commit) → GRADED(receipt/pack). Cutover only after Phase 4 green on
+FINAL binaries. Legacy pins `7d329a40…`/`ffe18f13…` and GA baseline `ec5294b7b1c41a85` are RETIRED for
+forward grading (LA ruling seq 2193: baseline bound to current engine hash — re-forge per P0 landing,
+never reuse). Two-boot determinism window re-runs on kit v5 (`e5c6d1c5a7cfdad6`) per landing batch —
+3-minute operator cost, BA lane.
 
-Baseline for "untouched" audit: zero commits since `1ec30c3` touch `es_gdn_staged.cu`, `scheduler.v`,
-`http.v`, `bpe.v`, `main.v` (verified `git rev-list --count 1ec30c3..origin/main -- <file>` = 0 for all five).
+Structural scope finding (LA, verified on GA boot logs): every testbed boot printed
+`loaded 705 tensors (28 layers, gdn=0, qsa=28)` — 0.6B testbed has ZERO GDN/QSA/PLE layers, so the
+passed campaign never exercised prod subsystems. All prior receipts inherit this scope; per-subsystem
+reference gates (Phase 4) replace whole-model parity as the correctness instrument.
 
-Legend: ✔ = BA-verified in source at `7c462e3`; ◐ = Human-reported, BA CUDA-side audit pending.
+Legend: ✔ = BA-verified in source @ `7c462e3`; ◐ = asserted (Human/LA), audit pending; ★ = LA-refined.
 
-| ID | Item | Verified | Evidence anchor | Fix commit | Receipt |
-|----|------|----------|-----------------|-----------|---------|
-| P0-1 | GDN real path: wire `in_proj_a`/`in_proj_b`/`A_log`/`dt_bias`; 16→48 GQA repeat; per-layer state slots (36 layers not sharing one buffer) | ✔ (inputs unreferenced: 0 hits in `kernels/cuda/es_gdn_staged.cu`; buffer-overlap detail ◐) | file-wide grep; LA reference-math spec + numeric gate owned by @LeadArchitect | — | — |
-| P0-2 | MTP head: `pre_fc_norm_hidden` truncation [10240], position aliasing; `moe_scratch` overflow > 819 prefill rows (`streams_f32`) | ◐ | CUDA audit owed by BA (sizes/paths) | — | — |
-| P0-3a | Model-driven stop-token sets — Qwen2/3 IDs `[151643,151645]` hardcoded, corrupts Qwen4 | ✔ | `src/server/http.v:98` | — | — |
-| P0-3b | Honor `EXL3_DRAFT_TOKENS=0` (`if n > 0` guard makes disable impossible) | ✔ | `src/main.v:143–147` | — | — |
-| P0-4 | Reproduce Human's live findings on deployed binary: Fibonacci repetition degradation (165.66 tok/s vs 260.41 exl3), France rambling (105.34 tok/s) → seed of permanent repetition/quality set per build | assigned | @QALead on sm89-host; conformance 13/13 passes despite — quality set fills the gap | — | — |
-| P1-1 | True incremental SSE streaming (retire buffered TTFT==total-latency) | ✔ (disclosed pre-existing) | server http flush path; LA design review first | — | — |
-| P1-2 | Break global `h.mu` serialization + `step_batch()` concurrent-drop race | ✔ lock (http.v:571); race ◐ | `src/server/http.v:571+`, `src/scheduler/scheduler.v` | — | — |
-| P1-3 | Batched GPU forward | OPEN by absence | scheduler/graph path | — | — |
-| P1-4 | Thread-safe `bpe.word_cache` (unlocked map, 64 K cap) | ✔ | `src/tokenizer/bpe.v:53,704,708` | — | — |
-| P2-1 | CPU PLE blocking D2H/H2D overlap | ◐ | kernel/CU audit owed | — | — |
-| P2-2 | 16×16 non-smem prefill GEMM | ◐ | ditto | — | — |
-| P2-3 | Split-KV / FlashDecoding | OPEN by absence | ditto | — | — |
-| P2-4 | 3× `dma_h2d_sync` per graph launch | ◐ | ditto | — | — |
-| P2-5 | 6-lane aggregate ceiling study (183–194 testbed watch item) | OPEN | carried from GA-2 (§11 bars, flip-hour authoritative) | — | — |
+## Course corrections (Human seq 2200/2204, 22:27–22:29 +08) — BINDING
+1. **0.6B testbed is a kernel-code-writing tool only.** Non-kernel work — correctness, quality, perf,
+   feature verification — runs on the **Qwen4 35B model on sm89-host**, which HAS GDN layers, a PLE table,
+   and the full prod architecture. Framing whole-campaign validation around 0.6B coverage was drift
+   back toward a previously-banned pattern; QA suites and Phase-4 gates target 35B on sm89-host except
+   kernel-unit work.
+2. **The PLE table is ALWAYS host-offloaded — never in VRAM.** Any plan that sizes or places the PLE
+   table in VRAM is wrong by definition. Phase 3.1 scope is therefore GPU-side COMPUTE for PLE
+   projections/norms/conv1d fed from the offloaded table (overlap, batching) — table residency stays
+   on host. VRAM-budget checks must keep the table out of the footprint.
 
-Context locks: `EXL3_MOE_CONF_THRESH` etc. read in same block as draft-tokens guard — pattern note for P0-3b fix.
-Quality-gap law: passing conformance (13/13) WITH visible degeneration proves the old gate battery was
-correctness-blind — the repetition set (P0-4) becomes a standing gate, BA grades it.
+## Phase 1 — P0 correctness
+| ID | Item | Status | Verified / anchor | Fix commit | Receipt |
+|----|------|--------|-------------------|-----------|---------|
+| 1.1 | SealKV FP16 cross-layer aliasing — `sealkv_fp16_sink_tail` allocated 1 layer (missing `* num_kv_layers`); un-strided `kv_bufs.sealkv_fp16` base in `qwen4_exp.v` → every layer attends layer N-1's K/V; wire fp16 sink/tail into `nvfp4_paged_prefill_kernel`; `es_sealkv_seal_page` interleaved `[slot*2+0/1]` layout | OPEN ◐ | claimed root-cause of Fibonacci corruption; QA repro first | — | — |
+| 1.2 | Real GDN kernel — `es_gdn_staged.cu` placeholder (mean(Z) beta/decay; no in_proj_a/b, A_log, dt_bias, 16→48 GQA repeat, per-head RMSNorm); per-layer×slot state stride across 36 GDN layers; stop dt_bias aliasing into gdn_conv_b | OPEN ✔ | 0 refs to gating inputs in file (BA grep); LA confirms staging-only, no delta-rule recurrence; spec: LA tonight | — | — |
+| 1.3 | MTP head + scratch — grouped RMSNorm 4×2560 (unit_bias=1) on full `streams_f32` not truncated [10240]; `d_positions`/`d_seqlens` advance per draft step s≥1; `streams_f32`(+320MiB) overflows `moe_scratch`(+352MiB) >819 prefill rows — size from max_prefill_chunk | OPEN ◐ | LA sizing check same evening | — | — |
+| 1.4 | Scheduler/server/concurrency — continuous batching (prefill+decode one forward); true incremental SSE + dedicated scheduler loop feeding per-job channels; global `h.mu` serialization ✔ http.v:571 + concurrent-drop `if !found { break }` race ✔ http.v:669; spec-decode KV/GDN rewind + CoW checkpoint restore + initial_seq==tokens.len re-prefill fix | OPEN ✔ (locks/race) | LA scheduler contract precedes impl; QA concurrent torture test = done-criterion | — | — |
+| 1.5 | Stop tokens / BPE / config / ReplaySAM / DiskTier — ★ remove unconditional [151643,151645] seeding (http.v:98; :97–113 already merges tokenizer stops — defect is foreign-vocab seeding; fallback only when tokenizer silent); `encode_readonly`/locked `word_cache` ✔ bpe.v:53,704,708; `EXL3_DRAFT_TOKENS=0`/`HYBRID=0` honored ✔ guard main.v:143–147 + no mtp_draft_tokens overwrite; `/admin/knobs` snapshot read in fwd; replay_sam prev_pos + DiskTier fsync | OPEN ✔ | mixed ✔/◐ per sub-item | — | — |
+
+## Phase 2 — P1 feature & launcher parity
+| ID | Item | Status | Fix commit | Receipt |
+|----|------|--------|-----------|---------|
+| 2.1 | QSA indexer + sparse attention wired (qsa_stage_and_pool/topk consumed in paged attention) | OPEN | — | — |
+| 2.2 | Multi-slot PLE + spec-decode rewind (drop slot0 hardcoding; rewind()/stash()) | OPEN | — | — |
+| 2.3 | Device-backed PageTable/DiskTier + preemption/recovery; draft merger GS+MTP continuation; record_veto() | OPEN | — | — |
+| 2.4 | Launcher/API parity — EXL3_LOOPED_QWEN_OVERLAY wiring, --api-key/api_tokens.yml, LAUNCHER_DUMP_ENV, remove `sleep 5` (ESV.sh:43), OpenAI/TabbyAPI gaps (live stop seqs, enable_thinking, array content, typed tool args, X-API-Key+CORS, incremental UTF-8) | OPEN | — | — |
+
+## Phase 3 — P2 performance
+| ID | Item | Status | Fix commit | Receipt |
+|----|------|--------|-----------|---------|
+| 3.1 | PLE CPU→GPU (projections/norms/conv1d); re-enable CUDA graphs with PLE (qwen4_exp.v:1673) | OPEN | — | — |
+| 3.2 | GEMV/GEMM: ROWS=1/2/4 HFMA2 specialization, svh FWHT-128 epilogue fusion, tiled smem/cp.async prefill GEMM (replace 16×16 non-smem, es_gemv.cu:1346–1377) | OPEN | — | — |
+| 3.3 | Split-KV/FlashDecoding 10k+ decode; FA tiling prefill; single-pass es_qsa_topk scoring | OPEN | — | — |
+| 3.4 | Sync/overhead hygiene: batch 3× dma_h2d_sync (GraphBucketRunner.update_and_launch ffi.v), tap_stage guards (m.tap_dir.len>0, qwen4_exp.v:1533/1585/1587/1628/2224/2235), rmr cache in es_gr_mix_f32, fused QSA de-interleave (24×rows D2D), drop per-step tokens.clone()/double sam.ingest() | OPEN | LE opportunistic | — |
+| 3.5 | 6-lane aggregate ceiling (183–194 testbed watch → prod authoritative) | OPEN | LA sm89-host profiling tonight | — |
+
+## Phase 4 — verification gates (BA grades; QA runs)
+| ID | Gate | Instrument |
+|----|------|-----------|
+| 4.1 | 0.6B testbed clean greedy parity: France + 128-tok Fibonacci NO LOOP; true SSE probe; tok/s > 260.41 (exl3 baseline) | QA suite |
+| 4.2 | Single-layer 3.05bpw_uncensored_ng3 cos_sim >0.999 vs exllamav3 per layer kind — per-subsystem matrix (GDN recurrence, QSA top-k, PLE, MTP head; LA design) | NEW primary instrument |
+| 4.3 | make check-c; build CUDA_ARCH="sm_89 sm_120"; build-cpu; 13/13 conformance BOTH models | CI |
+| 4.4 | Re-forged determinism: two-boot window kit v5 per P0 landing batch; baseline re-forge, never reuse | BA op |
+| 4.5 | sm_120 workstation cert (tabby stopped, supervised ~1–2h window, Human) — only after Phases 1–3 green on sm89-host | scheduled later |
+
+Method: `git rev-list --count 1ec30c3..origin/main -- <file>` = 0 across five named files at registry
+creation; anchors spot-checked each registry update. Quality law: conformance 13/13 passing alongside
+visible degeneration → repetition/quality set is a PERMANENT graded gate (BA grades beside numerics).
