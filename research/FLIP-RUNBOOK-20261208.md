@@ -8,14 +8,15 @@ Every claim below was re-verified against the live ledger this turn — sources 
 ## Gate — nothing below starts before all four hold
 
 1. Phases 1–4 rows green on the **final** binaries and the GA re-forge window PASS (registry `research/PRODFIX-REGISTRY-20261208.md`: "Cutover only after Phase 4 green on FINAL binaries"; legacy pins `7d329a40…`/`ffe18f13…` and baseline `ec5294b7b1c41a85` are retired for forward grading).
-2. Flip package deployed into ws `bin/`: pair hashes = flip-package `PINS.txt`, with the standing fatbin arch inventory line (expect `10×sm_89 + 10×sm_120`, zero PTX — P4-episode provenance law).
+2. Flip package deployed into ws `bin/`: pair hashes = flip-package `PINS.txt`, with the standing fatbin arch inventory line (zero standalone PTX — P4-episode provenance law). *Erratum 2026-12-09: the pinned kit carries `11×sm_89 + 11×sm_120` (not 10+10) — the eleventh entry is documented kernel growth from the merge-set norm-rope family; zero PTX stands.*
 3. Supervised ws window open (~1–2 h, tabby stopped) — the Human's gate.
 4. PM's one-shot **@human flip message** = GO. No verbal substitute.
 
 ## 0. Witness (read-only, before touching anything)
 
 - Incumbent prod = TabbyAPI/EXL3, running foreground in the Human's launcher terminal: `$LAUNCHERS_DIR/launchQwen38-FlashNext-EXL3.sh` (`exec <venv>/bin/tabbyAPI --config …`).
-- Deployed pair: `cd $ESV_ROOT && sha256sum bin/engine-synthesis bin/libes_kernels.so` → match flip-package PINS.txt. Arch: `cuobjdump --list-elf bin/libes_kernels.so | grep -oE 'sm_[0-9]+' | sort | uniq -c` → `10 sm_89`, `10 sm_120`.
+- Deployed pair: `cd $ESV_ROOT && sha256sum bin/engine-synthesis bin/libes_kernels.so` → match flip-package PINS.txt. Arch: `cuobjdump --list-elf bin/libes_kernels.so | grep -oE 'sm_[0-9]+' | sort | uniq -c` → `11 sm_89`, `11 sm_120`, zero PTX (see gate §2 erratum).
+  *FINAL PAIR (staged 2026-12-09 21:15+08, OPS message:ea933e63): engine `7b12019ee23b57bb40688571171ed2403ec5fa6dddd36dfc30fa66399cf1f10f` + dual-arch libes `ae736530d3f44567af472e3e3dc0ffe64dbd5bc0a98af099d3641d26f3f3c809` (11×sm_89+11×sm_120, zero PTX; source `61c9004`). This replaces the earlier single-arch and Dec-8 figures; outgoing pair preserved as `*.pre-flip-20261209` siblings.*
   *Drafting-time state (16:39Z): deployed = engine `abbb69d5eb4dd77f…`, libes `b97e924639d19d9b…` — a post-step-0 rebuild, not yet the final pair. Re-deploy of the certified flip pair into `bin/` is part of the flip package.*
 - Launcher integrity: `sha256sum scripts/launchQwen38-FlashNext-ESV.sh` → sha16 `749f77b3542876dc` (content of commit `76a2ebf`; pins `LD_LIBRARY_PATH` to deployed `bin/`).
 - libes resolution proof: `LD_LIBRARY_PATH=$PWD/bin ldd bin/engine-synthesis | grep libes_kernels` → must resolve inside deployed `bin/`.
@@ -59,7 +60,7 @@ Capture-resolution proof first (step-0's ldd line, re-taken in deployed `bin/`),
 | DRY_RUN/`--plan`/port-guard/VRAM-wait behavior & defaults | `scripts/launchQwen38-FlashNext-ESV.sh`:9–14, 29–31, 33–35, 37–44, 46–55 | ✓ |
 | EXL3 rollback target exists, foreground tabbyAPI exec | `$LAUNCHERS_DIR/launchQwen38-FlashNext-EXL3.sh` (tail: `exec …/bin/tabbyAPI --config`) | ✓ |
 | `bin.pre-flip-20261208/` preserved + hashes; `bin/pre-taps-20261208/` beneath | live `ls` + `sha256sum`; EPISODE.md "Flip step-0 EXECUTED" ¶ | ✓ |
-| Deployed `bin/` ≠ retired pins (final pair re-deploy still owed) | `sha256sum bin/*` this turn vs PINS lineage | ⚠ noted §0 |
+| Deployed `bin/` = final dual-arch pair (staged 2026-12-09 21:15+08; see §0 FINAL PAIR) | `sha256sum bin/*` per OPS declaration vs `deploy_pins.txt` | ✓ |
 | GA hour recipe, §11 bars, rollback one-liner | `.scratch/qa/ga_kit/README.md` line 22; `evidence/ga/20261208T130108Z_ga-window-pass/verdict.md` §GA-2/§GA-3/OVERALL | ✓ |
 | Cutover rule + pin/baseline retirements | `research/PRODFIX-REGISTRY-20261208.md` header | ✓ |
 | Fatbin arch-inventory standing law | EPISODE.md "Remedy and standing ruling" | ✓ |
