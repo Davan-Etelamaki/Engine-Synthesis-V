@@ -1,8 +1,9 @@
 # R-5 Parity matrix — engine-synthesis-v vs incumbent TabbyAPI/EXL3 surface
 
 Purpose: endpoint-by-endpoint and knob-by-knob freeze of the client-visible and
-ops-visible surface carried across tonight's flip (:8888, per
-`FLIP-RUNBOOK-20261208.md`). One row per endpoint / parameter / knob.
+ops-visible surface carried across the flip (:8888, per `FLIP-RUNBOOK-20261208.md`;
+launch window per @human GATING ruling seq 3908 — after the review packages land,
+morning window). One row per endpoint / parameter / knob.
 Rule: every ❌ row is a **decision** — **shipped-green** (SG-n, lands before
 the flip) or an explicit owner decision with a visible date (D-n, §G). No
 silent gaps; no parked "deferral list" and no deprioritization — each D-n is
@@ -144,7 +145,7 @@ Remaining live-references (survive the stop, not incumbent-side): ESV-default sa
 
 Ship-green tonight: **SG-1** default-sampling alignment (§C, LE call) · **SG-2** `/v1/embeddings` (+`dimensions`) via R-1 · **SG-3** `/v1/responses` via R-4 · **SG-4** stream-chunk honesty via R-3 §3 · **SG-5** tool-call fixes found by §F-4 (conditional).
 
-Owned work — no deferrals, no deprioritization. Due date on every row below: **today / tonight's launch** (@human 09:12+08: every assigned task is a launch task, due ASAP); owners sequence their own steps inside the window, and tickets never argue timing. Items marked **pre-flip** must close before the flip window opens:
+Owned work — no deferrals, no deprioritization. Due date on every row below: **today / launch window** (@human 09:12+08: every assigned task is a launch task, due ASAP; window set by @human seq 3908 GATING ruling). Owners sequence their own steps inside the window, and tickets never argue timing. Items marked **pre-flip** must close before the flip window opens:
 - **D-1 vision/multimodal input** (incumbent `vision:true`) — **shipping tonight** per @human ruling 08:45+08; multimodal path lane assigned by @Project Manager; parity proof joins the acceptance battery when it lands.
 - **D-2 boot warmup parity** — owner: LE lane (ledger I-2 adopt); due today, ASAP.
 - **D-3 KV spill + disk-cache capacity equivalence** — owner: LE, graded against GA-soak long-context results; due today, ASAP.
