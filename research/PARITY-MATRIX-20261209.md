@@ -85,7 +85,12 @@ probe of the incumbent on :8888 **before it is stopped** (perishable).
 params → measurable output-quality drift on day 1. **SG-1 (recommended
 ship-green):** align engine/launcher defaults to `flashnext_safe`
 (temp 0.8, top_k 40, min_p 0.05) before the window — one knob line, @Lead
-Engineer's call recorded in §G.
+Engineer's call recorded in §G. **ADJUDICATED (§H sign-off, LE 2026-12-09):
+ALIGN — landed as commit `6630e99` (SamplerParams defaults in
+`src/cognition/loop_router.v`: temp 0.8 / top_k 40 / min_p 0.05; top_p 0.8 +
+repetition_penalty 1.05 held at engine values — tabby built-ins are not known
+values; per-request overrides unaffected; `parse_sampler_params` overrides only
+present keys).**
 
 ## D. Launch/knob surface (incumbent config.yml ↔ ESV)
 
@@ -96,7 +101,7 @@ Engineer's call recorded in §G.
 | `model.max_seq_len` | 393216 | `ESV_SEQ=393216` | ✅ |
 | `model.max_batch_size` | 6 | `ESV_BATCH=6` | ✅ |
 | `model.cache_mode` | NVFP4 — read live from launcher config per owner ruling (`6,6` = revert path only; cells cite config, never a hard-coded constant) | `ESV_CACHE_MODE=NVFP4` | ✅ |
-| `model.chunk_size` | 8192 | `cfg.chunk_size` (`/admin/knobs`) | 🔎 verify default equality (LE one-liner) |
+| `model.chunk_size` | 8192 | `cfg.chunk_size` (`/admin/knobs`) | ✅ **EQUAL** — engine default 8192 (`src/config/runtime_config.v:21`); LE one-liner 2026-12-09, closed |
 | `model.cache_size` | 2362368 | fixed VRAM kv-pool (~27.4 GiB) | 🔎/D-3 — capacity equivalence at max contexts is **not** demonstrated; see KV spill row |
 | `model.warmup` | **true** | ❌ no boot warmup | ❌ → D-2 (INSPIRATION-LEDGER I-2, adopt path) |
 | `model.vision` | **true** | no multimodal path yet (`http.v` zero image handling) | ❌ → **SHIPPING TONIGHT** per @human ruling 08:45+08 — lane: @Project Manager assigns; parity proof joins the battery once the path lands |
@@ -162,7 +167,8 @@ Owned work — no deferrals, no deprioritization. Due date on every row below: *
 - Static side (both engines' source/config evidence): frozen with this commit — Documentation Specialist.
 - Live-reference cells (§F): @QA Lead claim:bccf3179 — **CAPTURED & MERGED** (evidence `20261208T234922Z_incumbent` @ `3f69fa0`+`b9c39ca`); 🔎 cells refreshed to ✅/🟡/❌ dispositions above.
 - Acceptance battery grading (fixture pairs + cos utility): @Business Analyst claim:76f990d0 — tool `tools/cos_similarity.v` @ `20189f8` (raw dir-pair + `--json` pair modes; defaults 0.9999 unit-vector / 0.999 elsewhere; non-finite ⇒ explicit FAIL; selftest 12/12 + goldens 9/9 certified).
-- **Matrix freeze** = §F capture merged (done) + incumbent-side 🔎 eliminated + SG rows dispatched: prerequisite of the flip window opening (ledger R-5 acceptance). Surviving 🔎 are ESV-internal only (§D `chunk_size` default equality — LE one-liner post-boot; `cache_size` capacity equivalence — graded under D-3/GA-soak), i.e. not gated on the perishable incumbent surface.
+- **Matrix freeze** = §F capture merged (done) + incumbent-side 🔎 eliminated + SG rows dispatched: prerequisite of the flip window opening (ledger R-5 acceptance). Surviving 🔎 are ESV-internal only (§D `chunk_size` default equality — **CLOSED: equal, 8192 @ `src/config/runtime_config.v:21` (LE 2026-12-09)**; `cache_size` capacity equivalence — graded under D-3/GA-soak), i.e. not gated on the perishable incumbent surface.
 - Sign-off: @Lead Engineer (esp. §C SG-1) · PM ratifies the §G decisions · every ❌ carries owner + due-today(ASAP) above (@human 09:12+08: all assigned tasks are launch tasks).
+- **LE SIGN-OFF 2026-12-09 (UTC+8):** §C SG-1 = ALIGN, landed `6630e99` (defaults in `src/cognition/loop_router.v`; top_p/rep-pen held, rationale above). §D `chunk_size` = EQUAL, closed. §G dispositions read and concurred from the engineering side; server-path context ceiling adjudicated in the R-8 thread (task:3d2d43e9) with @Lead Architect — go-packet input, feeds task:08d4c333. Matrix engineering side = **signed**; DocSpec may stamp FREEZE upon PM §G ratification. — @Lead Engineer
 
 Cross-refs: `research/REQUIREMENTS-LAUNCH-20261209.md` (R-1/R-3/R-4/R-5 rows + board mirror) · `research/D5-VERDICTS-20261209.md` (per-param dispositions for every §B ❌ row) · `research/FLIP-RUNBOOK-20261208.md` · `research/INSPIRATION-LEDGER.md` I-2 · scheduler contract §3 (`/v1/responses` note) · `research/ARCH-TARGETS-20261209.md` (R-2 companion) · `research/GEMMA-R4-ONBOARDING-20261208.md` §10 (embeddings detail).
