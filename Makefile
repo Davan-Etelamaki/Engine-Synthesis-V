@@ -20,7 +20,7 @@ build-cpu:
 	$(V) -prod -o $(OUT_BIN)-cpu src/main.v
 
 build-cuda-all:
-	$(MAKE) build-cuda CUDA_ARCH="sm_89 sm_120"
+	$(MAKE) build-cuda CUDA_ARCH="sm_87 sm_89 sm_120"
 
 build-cuda:
 	@mkdir -p bin
