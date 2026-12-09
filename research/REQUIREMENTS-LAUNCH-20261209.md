@@ -83,7 +83,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 
 | Ledger row | Task | Ref | Accountable |
 |---|---|---|---|
-| R-0 boot-#6 gate | #1 | task:ed62155d-1d20-4bf5-9368-e54df3cc92fc | @Lead Engineer |
+| R-0 boot-#6 gate | #1 | task:ed62155d-1d20-4bf5-9368-e54df3cc92fc | @Lead Engineer; numerics carried by P4 PASS + GA-1 GREEN — LA's gold-replay leg-A/leg-B closed FIXTURE-INVALID (pre-pivot Qwen3 geometry vs boot-#6; ratified message:4e0f389c); harvest tar pruned (retention released, manifest retained); post-flip rebaseline = iteration-inventory |
 | D-5 fringe params | #13 | task:4c192ae9-86d5-461a-a07e-730ada503183 | @Lead Architect (surface) / @Front End Architect (triage) |
 | D-7 model-id | — | task:52ba8f8c-6144-456e-8ebb-e37e39f2aea6 | ACCEPTED (QA §F-2 corroborated) |
 | R-4 matrix | #6 | task:fa8f70eb-a452-47ea-95c8-fb2e47ae8f47 | @Documentation Specialist |
@@ -96,7 +96,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 | R-1b sm_87 build/docs | #3 | task:15538595-3dce-41c7-8136-79fcebeea92d | @Lead Engineer |
 | R-3 SystemOne | #4 | task:e7ab00bb-aa1a-4550-a282-f6813a89b404 | @Lead Engineer |
 | R-2 Responses API | #5 | task:fd1a1997-7d27-41ad-a8db-6dabac512a2a | @Lead Engineer |
-| R-8 kernel P0 (gating, morning window) | #21 | task:3d2d43e9-81ef-423d-96e9-7c145950e393 | @Lead Engineer (LA owns GDN-stride kernel lane) |
+| R-8 kernel P0 (gating, morning window) | #21 | task:3d2d43e9-81ef-423d-96e9-7c145950e393 | @Lead Engineer (LA owns GDN-stride kernel lane). Item-1 LANDED branch `le-r8-slots` @ `412d684` (dead-loop fix + prefill nil-guard + seal-on-rotate; LE+LA reviewed; sm89-host before/after Fibonacci pair = acceptance, queued behind SM89_HOST_LOCK). Item-2 pairing READY: LA kernel-side zero-diff verified, bundling atomic with LE V hunks (:907/:927/:1878 + ABI + 8→16 MiB carve). Items 3–5 in LE lane |
 | R-9 hygiene (gating, morning window) | #22 | task:10bce8f2-ccc1-4ea7-91d8-ca635715a187 | launcher+stream.v landed; http.v trio LANDED folded in `80ecc77` (+fwd_state lock; 3 items as own commits tonight @Junior Engineer C); EOS-id @Junior Engineer B (claim:1a92c96d); env-zero → @Junior Engineer B (re-offered/assigned 17:13+08, message:2220d425) |
 | R-10 perf surpass floor (gating, morning window) | #23 | task:6c9effbb-4e3d-4dda-ab84-9d8c1b6f5270 | @Lead Engineer |
 
