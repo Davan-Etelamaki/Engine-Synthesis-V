@@ -927,6 +927,480 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	return json_resp(.ok, body)
 }
 
+// ===== R-4 /v1/responses — thin adapter over the shared request core =====
+// Contract: LA adjudication thread:d6a06556 (2026-12-09). Semantic parity with
+// /v1/chat/completions is by construction: same ChatML render, same scheduler
+// core (run_scheduled_request), same usage counters. Deferred surface features
+// return a typed 400 (code unsupported_feature) at the seam — never silent
+// semantic drift. Items/parts are an open typed union; tonight exactly one
+// message item with one output_text part is emitted.
+
+fn responses_err(status http.Status, msg string, etype string, param string, code string) http.Response {
+	mut pb := 'null'
+	if param.len > 0 {
+		pb = jstr(param)
+	}
+	return json_resp(status, '{"error":{"message":${jstr(msg)},"type":${jstr(etype)},"param":${pb},"code":${jstr(code)}}}')
+}
+
+fn responses_err_from(err_str string, fallback_param string) http.Response {
+	parts := err_str.split('|')
+	if parts.len == 3 {
+		return responses_err(.bad_request, parts[2], 'invalid_request_error', parts[0], parts[1])
+	}
+	return responses_err(.bad_request, err_str, 'invalid_request_error', fallback_param, 'invalid_input')
+}
+
+// unsupported_from_raw probes the UNDECODED body for deferred surface
+// features (mandated ordering, review round 1): when json2.decode failed,
+// a body that still names a deferred feature must surface that feature as
+// the typed 400 instead of generic invalid_json. Presence-only heuristic —
+// value-sensitive checks run after a successful decode. Returns the
+// `param|code|message` sentinel or ''.
+fn unsupported_from_raw(raw string) string {
+	if raw.contains('"previous_response_id"') {
+		return 'previous_response_id|unsupported_feature|`previous_response_id` chaining is not supported yet (lands with R-5 server-side state).'
+	}
+	if raw.contains('"background"') {
+		return 'background|unsupported_feature|`background` mode is not supported yet.'
+	}
+	if raw.contains('"store"') {
+		return 'store|unsupported_feature|`store`: only `false` is supported (server-side storage lands with R-5).'
+	}
+	if raw.contains('"tools"') {
+		return 'tools|unsupported_feature|`tools` (function calling) is not supported on this surface yet.'
+	}
+	if raw.contains('"json_schema"') {
+		return 'text.format.type|unsupported_feature|`text.format.type` json_schema is not supported yet (json_schema ships with D-5 constrained decoding).'
+	}
+	return ''
+}
+
+fn (mut h Handler) next_hex_id(prefix string) string {
+	h.mu.@lock()
+	h.req_seq++
+	seq := h.req_seq
+	h.mu.unlock()
+	mut v := seq * u64(0x9E3779B97F4A7C15) ^ u64(time.now().unix_nano())
+	hexd := '0123456789abcdef'
+	mut buf := []u8{len: 24}
+	for i := 0; i < 24; i++ {
+		v ^= v << 13
+		v ^= v >> 7
+		v ^= v << 17
+		buf[23 - i] = hexd[int(v & 15)]
+	}
+	return '${prefix}_${buf.str()}'
+}
+
+// parse_responses_input maps `input` (string | typed items with string or
+// input_text-parts content) onto the same ChatMessage vector the chat path
+// renders. Propagated errors are shaped `param|code|message`.
+fn parse_responses_input(m map[string]json2.Any) ![]tokenizer.ChatMessage {
+	mut msgs := []tokenizer.ChatMessage{}
+	roles_ok := ['system', 'developer', 'user', 'assistant']
+	inp := m['input'] or {
+		return error('input|missing_required_parameter|Missing required parameter: `input`.')
+	}
+	match inp {
+		string {
+			if inp.len == 0 {
+				return error('input|invalid_input|`input` must be a non-empty string or a non-empty array of message items.')
+			}
+			msgs << tokenizer.ChatMessage{ role: 'user', content: inp }
+		}
+		[]json2.Any {
+			if inp.len == 0 {
+				return error('input|invalid_input|`input` must be a non-empty string or a non-empty array of message items.')
+			}
+			for item in inp {
+				im := match item {
+					map[string]json2.Any { item }
+					else {
+						return error('input|invalid_input|Every `input` item must be an object with `role` and `content`.')
+					}
+				}
+				role_any := im['role'] or {
+					return error('input|invalid_input|Every `input` item must carry a string `role`.')
+				}
+				role := match role_any {
+					string { role_any }
+					else {
+						return error('input|invalid_input|`role` must be a string.')
+					}
+				}
+				if !roles_ok.contains(role) {
+					return error('input|invalid_input|Unsupported role `${role}` in `input` item (allowed: system|developer|user|assistant).')
+				}
+				cont_any := im['content'] or {
+					return error('input|invalid_input|Every `input` item must carry `content`.')
+				}
+				mut text := ''
+				match cont_any {
+					string { text = cont_any }
+					[]json2.Any {
+						for part in cont_any {
+							pm := match part {
+								map[string]json2.Any { part }
+								else {
+									return error('input|invalid_input|`content` parts must be objects of shape {type:"input_text",text}.')
+								}
+							}
+							ptype_any := pm['type'] or {
+								json2.Any('')
+							}
+							ptype := match ptype_any {
+								string { ptype_any }
+								else {
+									''
+								}
+							}
+							if ptype != 'input_text' {
+								return error('input|unsupported_feature|Only `input_text` content parts are supported (got `${ptype}`).')
+							}
+							ptext_any := pm['text'] or {
+								json2.Any('')
+							}
+							ptext := match ptext_any {
+								string { ptext_any }
+								else {
+									return error('input|invalid_input|`text` inside an input_text part must be a string.')
+								}
+							}
+							text += ptext
+						}
+					}
+					else {
+						return error('input|invalid_input|`content` must be a string or an array of {type:"input_text",text} parts.')
+					}
+				}
+				msgs << tokenizer.ChatMessage{ role: role, content: text }
+			}
+		}
+		else {
+			return error('input|invalid_input|`input` must be a string or an array of message items.')
+		}
+	}
+	if msgs.len == 0 {
+		return error('input|invalid_input|`input` produced no messages.')
+	}
+	return msgs
+}
+
+fn resp_usage_json(prompt_toks int, comp_toks int) string {
+	return '{"input_tokens":${prompt_toks},"output_tokens":${comp_toks},"total_tokens":${prompt_toks + comp_toks}}'
+}
+
+fn resp_item_json(msg_id string, status string, text string) string {
+	return '{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":${jstr(status)},"content":[{"type":"output_text","text":${jstr(text)},"annotations":[]}]}'
+}
+
+fn resp_object_json(id string, created i64, srv_model string, status string, inc_reason string, err_msg string, item_json string, usage_json string) string {
+	mut sb := strings.new_builder(512)
+	sb.write_string('{"id":${jstr(id)},"object":"response","created":${created},"model":${jstr(srv_model)},"status":${jstr(status)}')
+	if inc_reason.len > 0 {
+		sb.write_string(',"incomplete_details":{"reason":${jstr(inc_reason)}}')
+	}
+	if err_msg.len > 0 {
+		sb.write_string(',"error":{"type":"error","message":${jstr(err_msg)}}')
+	}
+	sb.write_string(',"output":[${item_json}],"usage":${usage_json}}')
+	return sb.str()
+}
+
+fn sse_named_event(mut sb strings.Builder, event string, data string) {
+	sb.write_string('event: ${event}\ndata: ${data}\n\n')
+}
+
+fn (mut h Handler) handle_responses(req http.Request) http.Response {
+	if req.method != .post {
+		return err_resp(.method_not_allowed, 'Method not allowed', 'method_not_allowed')
+	}
+	cfg := h.cfg_store.snapshot()
+	mut m := (json2.decode[json2.Any](req.data) or {
+		// Review round 1 mandate: a malformed body that still names a deferred
+		// surface feature surfaces that feature as the typed error instead of
+		// generic invalid_json. Presence-only probe (values unavailable here).
+		enc := unsupported_from_raw(req.data)
+		if enc.len > 0 {
+			return responses_err_from(enc, '')
+		}
+		return responses_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '', 'invalid_json')
+	}).as_map()
+
+	// Unknown extra fields: ignore + log (client compatibility per the ruling).
+	known_fields := ['model', 'input', 'instructions', 'stream', 'temperature', 'top_p', 'max_output_tokens', 'stop', 'store', 'previous_response_id', 'tools', 'background', 'text', 'enable_thinking', 'preserve_thinking', 'chat_template', 'seed', 'top_k', 'min_p', 'repetition_penalty', 'presence_penalty', 'frequency_penalty']
+	mut unk := []string{}
+	for k, v in m {
+		_ = v
+		if !known_fields.contains(k) {
+			unk << k
+		}
+	}
+	if unk.len > 0 {
+		eprintln('[responses] ignoring unknown field(s): ${unk.join(",")}')
+	}
+	// Chat-specific aliases are not part of this surface: retire them so the
+	// shared sampler parser cannot silently consume them (canonical knob is
+	// max_output_tokens; canonical message carrier is input).
+	m.delete('max_tokens')
+	m.delete('max_completion_tokens')
+	m.delete('messages')
+
+	// model: optional; when present must be a string and name the served model.
+	mut model_name := cfg.served_name
+	if mo := m['model'] {
+		match mo {
+			string {
+				if mo != cfg.served_name {
+					return responses_err(.not_found, 'Model `${mo}` not found', 'invalid_request_error', 'model', 'model_not_found')
+				}
+				model_name = mo
+			}
+			else {
+				return responses_err(.bad_request, '`model` must be a string.', 'invalid_request_error', 'model', 'invalid_input')
+			}
+		}
+	}
+
+	// instructions: optional system prompt carried into the same ChatML render.
+	mut sys_instructions := ''
+	if ins := m['instructions'] {
+		match ins {
+			string { sys_instructions = ins }
+			else {
+				return responses_err(.bad_request, '`instructions` must be a string.', 'invalid_request_error', 'instructions', 'invalid_input')
+			}
+		}
+	}
+
+	mut stream := false
+	if st := m['stream'] {
+		match st {
+			bool { stream = st }
+			else {
+				return responses_err(.bad_request, '`stream` must be a boolean.', 'invalid_request_error', 'stream', 'invalid_input')
+			}
+		}
+	}
+
+	// Deferred features — honest typed 400 at the seam.
+	if 'previous_response_id' in m {
+		return responses_err(.bad_request, '`previous_response_id` chaining is not supported yet (lands with R-5 server-side state).', 'invalid_request_error', 'previous_response_id', 'unsupported_feature')
+	}
+	if bg := m['background'] {
+		match bg {
+			bool {
+				if bg {
+					return responses_err(.bad_request, '`background` mode is not supported yet.', 'invalid_request_error', 'background', 'unsupported_feature')
+				}
+			}
+			else {
+				return responses_err(.bad_request, '`background` must be a boolean.', 'invalid_request_error', 'background', 'invalid_input')
+			}
+		}
+	}
+	if sto := m['store'] {
+		match sto {
+			bool {
+				if sto {
+					return responses_err(.bad_request, '`store`: only `false` is supported (server-side storage lands with R-5).', 'invalid_request_error', 'store', 'unsupported_feature')
+				}
+			}
+			else {
+				return responses_err(.bad_request, '`store` must be a boolean.', 'invalid_request_error', 'store', 'invalid_input')
+			}
+		}
+	}
+	if ta := m['tools'] {
+		match ta {
+			[]json2.Any {
+				if ta.len > 0 {
+					return responses_err(.bad_request, '`tools` (function calling) is not supported on this surface yet.', 'invalid_request_error', 'tools', 'unsupported_feature')
+				}
+			}
+			else {
+				return responses_err(.bad_request, '`tools` must be an array.', 'invalid_request_error', 'tools', 'invalid_input')
+			}
+		}
+	}
+	if tx := m['text'] {
+		tm := match tx {
+			map[string]json2.Any { tx }
+			else {
+				return responses_err(.bad_request, '`text` must be an object.', 'invalid_request_error', 'text', 'invalid_input')
+			}
+		}
+		fv := tm['format'] or { json2.Any(map[string]json2.Any{}) }
+		fm := match fv {
+			map[string]json2.Any { fv }
+			else {
+				return responses_err(.bad_request, '`text.format` must be an object.', 'invalid_request_error', 'text.format', 'invalid_input')
+			}
+		}
+		ftype_any := fm['type'] or {
+			json2.Any('auto')
+		}
+		ftype := match ftype_any {
+			string { ftype_any }
+			else {
+				'auto'
+			}
+		}
+		if ftype != 'auto' && ftype != 'text' {
+			return responses_err(.bad_request, '`text.format.type` `${ftype}` is not supported yet (json_schema ships with D-5 constrained decoding).', 'invalid_request_error', 'text.format.type', 'unsupported_feature')
+		}
+	}
+
+	// Knob type/range validation before the shared sampler parser.
+	if tp := m['temperature'] {
+		mut tv := 0.0
+		match tp {
+			int { tv = f64(tp) }
+			f64 { tv = tp }
+			else {
+				return responses_err(.bad_request, '`temperature` must be a number.', 'invalid_request_error', 'temperature', 'invalid_input')
+			}
+		}
+		if tv < 0 || tv > 2 {
+			return responses_err(.bad_request, '`temperature` must be between 0 and 2.', 'invalid_request_error', 'temperature', 'out_of_range')
+		}
+	}
+	if pp := m['top_p'] {
+		mut pv := 0.0
+		match pp {
+			int { pv = f64(pp) }
+			f64 { pv = pp }
+			else {
+				return responses_err(.bad_request, '`top_p` must be a number.', 'invalid_request_error', 'top_p', 'invalid_input')
+			}
+		}
+		if pv <= 0 || pv > 1 {
+			return responses_err(.bad_request, '`top_p` must be between 0 (exclusive) and 1.', 'invalid_request_error', 'top_p', 'out_of_range')
+		}
+	}
+	if sp := m['stop'] {
+		match sp {
+			string {}
+			[]json2.Any {
+				for it in sp {
+					match it {
+						string {}
+						else {
+							return responses_err(.bad_request, '`stop` must be a string or an array of strings.', 'invalid_request_error', 'stop', 'invalid_input')
+						}
+					}
+				}
+			}
+			else {
+				return responses_err(.bad_request, '`stop` must be a string or an array of strings.', 'invalid_request_error', 'stop', 'invalid_input')
+			}
+		}
+	}
+
+	mut msgs := parse_responses_input(m) or {
+		return responses_err_from('${err}', 'input')
+	}
+	if sys_instructions.len > 0 {
+		msgs.insert(0, tokenizer.ChatMessage{ role: 'system', content: sys_instructions })
+	}
+
+	mut params := parse_sampler_params(m)
+	if mt := m['max_output_tokens'] {
+		mut n := 0
+		match mt {
+			int { n = mt }
+			else {
+				return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
+			}
+		}
+		if n <= 0 {
+			return responses_err(.bad_request, '`max_output_tokens` must be a positive integer.', 'invalid_request_error', 'max_output_tokens', 'out_of_range')
+		}
+		params.max_tokens = n
+		params = cognition.normalize_sampler_params(params)
+	}
+
+	// Same core as chat: same render, same loop-router defaults, same runner.
+	// Same core as chat: identical render incl. the extended-knob passthrough
+	// (keys mirror /v1/chat/completions exactly), identical loop-router path.
+	enable_think := (m['enable_thinking'] or { json2.Any(true) }).bool()
+	preserve_think := (m['preserve_thinking'] or { json2.Any(false) }).bool()
+	custom_tpl := (m['chat_template'] or { json2.Any('') }).str()
+	prompt := tokenizer.render_chat_prompt(msgs, []tokenizer.ChatTool{}, enable_think, preserve_think, custom_tpl)
+	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
+	loop_dec := router.resolve(enable_think, 0, ?bool(none))
+	deltas, prompt_toks, comp_toks, _acc_pred, _rej_pred, finish_reason := h.run_scheduled_request(prompt, params, loop_dec)
+
+	mut text_sb := strings.new_builder(256)
+	for d in deltas {
+		if d.content.len > 0 {
+			text_sb.write_string(d.content)
+		}
+	}
+	text := text_sb.str()
+
+	resp_id := h.next_hex_id('resp')
+	msg_id := h.next_hex_id('msg')
+	created := time.now().unix()
+	usage_json := resp_usage_json(prompt_toks, comp_toks)
+
+	mut status := 'completed'
+	mut inc_reason := ''
+	mut err_msg := ''
+	if finish_reason == 'length' {
+		status = 'incomplete'
+		inc_reason = 'max_output_tokens'
+	} else if finish_reason == 'error' {
+		status = 'failed'
+		err_msg = 'generation failed upstream'
+	}
+
+	if !stream {
+		if status == 'failed' {
+			return json_resp(.ok, resp_object_json(resp_id, created, model_name, status, '', err_msg, '', usage_json))
+		}
+		item_status := if status == 'incomplete' { 'incomplete' } else { 'completed' }
+		item_json := resp_item_json(msg_id, item_status, text)
+		return json_resp(.ok, resp_object_json(resp_id, created, model_name, status, inc_reason, '', item_json, usage_json))
+	}
+
+	// SSE: named-event ladder per contract §I6. Frame cadence mirrors the chat
+	// path at this revision (deltas from the scheduler core, flushed per step).
+	mut sb := strings.new_builder(4096)
+	mut sn := 0
+	sse_named_event(mut sb, 'response.created', '{"type":"response.created","sequence_number":${sn},"response":{"id":${jstr(resp_id)},"object":"response","created":${created},"model":${jstr(model_name)},"status":"in_progress","output":[]}}')
+	sn++
+	sse_named_event(mut sb, 'response.output_item.added', '{"type":"response.output_item.added","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}}')
+	sn++
+	sse_named_event(mut sb, 'response.content_part.added', '{"type":"response.content_part.added","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}')
+	sn++
+	for d in deltas {
+		if d.content.len > 0 {
+			sse_named_event(mut sb, 'response.output_text.delta', '{"type":"response.output_text.delta","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"content_index":0,"delta":${jstr(d.content)}}')
+	sn++
+		}
+	}
+	if status == 'failed' {
+		sse_named_event(mut sb, 'response.failed', '{"type":"response.failed","sequence_number":${sn},"error":{"type":"error","message":${jstr(err_msg)},"code":"server_error"},"response":${resp_object_json(resp_id, created, model_name, status, "", err_msg, "", usage_json)}}')
+	sn++
+		sb.write_string('data: [DONE]\n\n')
+		return text_resp(.ok, 'text/event-stream', sb.str())
+	}
+	item_status := if status == 'incomplete' { 'incomplete' } else { 'completed' }
+	sse_named_event(mut sb, 'response.output_text.done', '{"type":"response.output_text.done","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"content_index":0,"text":${jstr(text)}}')
+	sn++
+	sse_named_event(mut sb, 'response.content_part.done', '{"type":"response.content_part.done","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"content_index":0,"part":{"type":"output_text","text":${jstr(text)},"annotations":[]}}')
+	sn++
+	sse_named_event(mut sb, 'response.output_item.done', '{"type":"response.output_item.done","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"item":${resp_item_json(msg_id, item_status, text)}}')
+	sn++
+	item_json := resp_item_json(msg_id, item_status, text)
+	sse_named_event(mut sb, 'response.completed', '{"type":"response.completed","sequence_number":${sn},"response":${resp_object_json(resp_id, created, model_name, status, inc_reason, "", item_json, usage_json)}}')
+	sn++
+	sb.write_string('data: [DONE]\n\n')
+	return text_resp(.ok, 'text/event-stream', sb.str())
+}
+
 fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) http.Response {
 	h.mu.@lock()
 	defer {
@@ -1106,6 +1580,9 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 		'/v1/completions' {
 			return h.handle_completions(req)
 		}
+		'/v1/responses' {
+			return h.handle_responses(req)
+		}
 		'/v1/snapshots' {
 			return h.handle_snapshots(req, query)
 		}
@@ -1155,6 +1632,13 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 			return err_resp(.bad_request, 'method not allowed on /admin/app.js', 'method_not_allowed')
 		}
 		else {
+			if path.all_after('/v1/responses/') != path && path.starts_with('/v1/responses/') {
+				id := path.all_after('/v1/responses/')
+				if req.method == .get || req.method == .delete {
+					return responses_err(.not_found, 'Response `${id}` not found (server-side response storage lands with R-5).', 'invalid_request_error', '', 'resource_not_found')
+				}
+				return responses_err(.method_not_allowed, 'Only GET and DELETE are defined for /v1/responses/{{id}}.', 'invalid_request_error', '', 'method_not_allowed')
+			}
 			return err_resp(.not_found, 'Unknown endpoint ${path}', 'not_found')
 		}
 	}
