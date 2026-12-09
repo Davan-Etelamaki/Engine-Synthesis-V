@@ -159,10 +159,16 @@ pub fn (mut c StopClipper) feed(delta string) string {
 		return out
 	}
 
-	// 3. no match: emit everything except the holdback window
+	// 3. no match: emit everything except the holdback window.
+	// Review fix (Package 2, 2026-12-09): cut_utf is a *start index*, not a
+	// suffix length — the bytes to hold behind it are sb.len - cut_utf. The
+	// window is the max of the stop-prefix holdback and the UTF-8 tail hold.
 	mut hold := suffix_stop_prefix_len(sb, c.stops)
-	if cut_utf > 0 && (hold == 0 || cut_utf < hold) {
-		hold = cut_utf
+	if cut_utf > 0 {
+		uh := sb.len - cut_utf
+		if uh > hold {
+			hold = uh
+		}
 	}
 	if hold >= sb.len {
 		c.held = s
@@ -222,7 +228,18 @@ pub fn (mut d StreamDecoder) on_step(o StepOutput, detok fn (toks []u32) string)
 		content = d.clipper.feed(delta)
 	}
 	mut reason := o.finish_reason
-	if o.finished {
+	mut fin := o.finished
+	if !o.finished && d.clipper.stop_hit && !d.stopped {
+		// Review fix (Package 2, 2026-12-09): a stop-string clip mid-
+		// generation is a client-visible termination. Force finish_reason
+		// 'stop' and mark the frame finished even when the engine kept
+		// running the row — otherwise the stream emits past the stop
+		// (untruthful, I6).
+		fin = true
+		reason = 'stop'
+		d.stopped = true
+	}
+	if fin {
 		// release held tail unless a stop clip already terminated the text
 		if !d.stopped && !d.clipper.stop_hit {
 			content += d.clipper.flush()
@@ -234,7 +251,7 @@ pub fn (mut d StreamDecoder) on_step(o StepOutput, detok fn (toks []u32) string)
 	return FrameOut{
 		step_index:     u64(o.step_index)
 		content:        content
-		finished:       o.finished
+		finished:       fin
 		finish_reason:  reason
 		raw_new_tokens: o.new_tokens
 		error_msg:      o.error_msg
