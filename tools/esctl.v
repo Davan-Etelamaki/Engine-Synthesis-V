@@ -8,7 +8,8 @@ module main
 //  knobs [get | set k=v ...]     live runtime config via /admin/knobs (hot)
 //  loop-count [N]                read / set loop_passes via /admin/loop_count (hot)
 //  metrics [--json | --watch [secs]] [substring ...]
-//                                live /metrics (Prom text filtered, or ?format=json)
+//                                live /metrics (Prom text or ?format=json);
+//                                positional args filter by SERIES NAME in every mode
 //  raw <GET|POST> <path> [json]  generic endpoint passthrough
 // env: ESCTL_API_KEY falls back for -k. Defaults 127.0.0.1:8888.
 
@@ -154,6 +155,21 @@ fn is_digits(s string) bool {
 	return true
 }
 
+// series_name extracts the metric name from a raw Prometheus text line:
+// everything before the first '{' (labels) or ' ' (value). Filters match
+// series names only, never labels or values — the same semantics the
+// --json and --watch paths use (nit: one meaning per filter everywhere).
+fn series_name(line string) string {
+	mut end := line.len
+	for i, ch in line {
+		if ch == ` ` || ch == `{` {
+			end = i
+			break
+		}
+	}
+	return line[..end]
+}
+
 fn match_filter(line string, filters []string) bool {
 	if filters.len == 0 {
 		return true
@@ -212,11 +228,23 @@ fn metrics(ctx Ctx, args []string) {
 	if watch_secs == 0 {
 		text := ctx.get_or_die(path)
 		if json_out {
-			println(pretty(text))
+			// Series-name filtering in JSON mode too: one meaning per filter.
+			vals := json2.decode[map[string]f64](text) or { map[string]f64{} }
+			if vals.len == 0 {
+				println(pretty(text)) // unexpected shape — honest passthrough
+			} else {
+				mut kept := map[string]f64{}
+				for name, val in vals {
+					if match_filter(name, filters) {
+						kept[name] = val
+					}
+				}
+				println(pretty(json2.encode(kept)))
+			}
 		} else {
 			for line in text.split_into_lines() {
 				l := line.trim_space()
-				if l.len > 0 && !l.starts_with('#') && match_filter(l, filters) {
+				if l.len > 0 && !l.starts_with('#') && match_filter(series_name(l), filters) {
 					println(l)
 				}
 			}

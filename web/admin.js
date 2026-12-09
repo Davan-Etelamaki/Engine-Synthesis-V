@@ -160,8 +160,8 @@ async function loadKnobs() {
         el('knob_err').style.display = 'none';
         el('loop_set').disabled = false;
         el('epoch').textContent = String(snap.epoch);
-        el('who').textContent =
-            snap.served_name + ' :' + snap.port + ' @ ' + location.host;
+        whoLabel = snap.served_name + ' :' + snap.port + ' @ ' + location.host;
+        el('who').textContent = whoLabel + (lastIdle ? ' (idle)' : '');
         const grid = el('knobs');
         grid.textContent = '';
         loadedVals = {};
@@ -226,19 +226,23 @@ function clearKnobErrors() {
 // Extract the offending knob name from the engine's rejection message, e.g.
 // {"error":{"message":"invalid integer for chunk_size: banana","code":"invalid_knob"}}
 function attributeKnob(message) {
-    let m = /for ([a-z0-9_]+)/i.exec(message);
+    // Nit (d): anchored patterns for the exact shapes apply_knob_locked emits, then
+    // a longest-known-name fallback so 'shared_chunk_size' can never be stolen by
+    // the 'chunk_size' substring (old scan returned the first key in load order).
+    let m = /(?:invalid (?:integer|float) for|unknown knob:|requires restart:) ([a-z0-9_]+)/i.exec(message);
     if (m === null) {
-        m = /unknown knob: ([a-z0-9_]+)/i.exec(message);
+        m = /^([a-z0-9_]+) out of range/i.exec(message);
     }
     if (m !== null && loadedVals[m[1]] !== undefined) {
         return m[1];
     }
+    let best = '';
     for (const key in loadedVals) {
-        if (message.indexOf(key) >= 0) {
-            return key;
+        if (key.length > best.length && message.indexOf(key) >= 0) {
+            best = key;
         }
     }
-    return '';
+    return best;
 }
 async function applyKnobs() {
     if (surfaceDown) {
@@ -340,8 +344,17 @@ let timer = 0;
 let POLL_MS = 2000;
 let lastOkAt = 0; // ms since epoch of last successful /metrics
 let downSince = 0; // ms since epoch when /metrics last started failing
+let paused = false; // interval selector is 'off' — staleness aging must not nag
+let lastIdle = false;
+let whoLabel = 'connecting…'; // base host label; visible idle marker appends at render
 function showPollStatus() {
     const span = el('last_poll');
+    if (paused) {
+        // Nit (a): intentional pause is not staleness — hold the last data honestly.
+        span.textContent = 'polling paused — holding last data';
+        span.className = '';
+        return;
+    }
     if (lastOkAt === 0) {
         span.textContent = downSince > 0 ? 'endpoint down (' + String(downNote) + ')'
             : 'no successful poll yet';
@@ -350,7 +363,6 @@ function showPollStatus() {
     }
     const ago = Math.round((Date.now() - lastOkAt) / 1000);
     span.textContent = 'last successful poll ' + ago + ' s ago'
-        + (downSince > 0 ? '' : '')
         + (ago > 3 * (POLL_MS / 1000) ? ' — STALE' : '');
     span.className = ago > 3 * (POLL_MS / 1000) ? 'stale_amber' : '';
 }
@@ -406,9 +418,13 @@ async function pollMetrics() {
         el('stat_fail').style.display = 'none';
         lastMetrics = cur;
         lastTs = now;
-        // endpoint-alive-but-idle is shown distinctly from endpoint-down (handled above)
+        // Nit (e): endpoint-alive-but-idle stays distinct from endpoint-down, and the
+        // idle state is now VISIBLE next to the host label, not tooltip-only.
         const idle = lastTs > 0 && activity === 0 && names.length > 0;
-        el('who').title = idle ? 'engine idle at last poll' : 'engine active';
+        lastIdle = idle;
+        const who = el('who');
+        who.textContent = whoLabel + (idle ? ' (idle)' : '');
+        who.title = idle ? 'engine idle at last poll' : 'engine active';
         if (names.length === 0) {
             logLine('metrics: 0 series parsed');
         }
@@ -431,10 +447,12 @@ function reschedule() {
         timer = 0;
     }
     const sel = el('interval').value;
-    if (sel !== 'off') {
+    paused = sel === 'off';
+    if (!paused) {
         POLL_MS = Number(sel);
         timer = setInterval(pollMetrics, POLL_MS);
     }
+    showPollStatus(); // reflect pause/unpause immediately
 }
 // ---------- boot ----------
 function wire() {

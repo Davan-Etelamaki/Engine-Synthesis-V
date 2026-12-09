@@ -54,3 +54,9 @@ live stats/debug on both surfaces; stats read the engine's own `/metrics` direct
   absent from committed `scheduler.v` (R-3 spine fix still uncommitted at time of run). The run above used
   that in-flight `scheduler.v`/`stream.v` pair overlaid from the ws working tree, which is the composition
   the flip build will carry. This breakage is outside this patch and was disclosed on Main.
+
+## Micro-patch 2026-12-09 — FL nit batch (thread:da759728, rides kit-freeze)
+- Scope: (a) staleness aging pause-gated — selector 'off' shows "polling paused — holding last data", no false STALE nag; (b) dead ternary in showPollStatus removed; (d) attributeKnob anchored to the exact emit shapes (`invalid integer|float for X`, `unknown knob: X`, `requires restart: X`, `^X out of range`) + longest-known-name fallback so 'shared_chunk_size' can never be attributed to 'chunk_size'; (e) idle state now VISIBLE as "(idle)" beside the host label (tooltip kept); (f) esctl positional filters match SERIES NAMES in every mode — text mode via series_name() extraction (was whole-line), --json one-shot now actually filters (was ignored), --watch unchanged-semantics.
+- Pipeline: tools/admin-ui/build.sh (tsc 5.6.3, strict, es2019 outFile) → web/admin.js → gen_assets.sh → src/server/admin_assets.v (30,907 B).
+- sha256: web/admin.js e527d36e0dd1ffd3c728532bcd4ccc90fc8167c84e9748723dd75fa8ddc780b8; web/admin.html 313db6281bd6b52e94a810e1c05f82fab9fd6a0df8e37cd47626ff836094d6b0 (html byte-identical, unserved change).
+- Verification: tsc strict clean; `v -check tools/esctl.v` zero errors (pre-existing :329 slice-clone notice untouched); zero `v -check` diagnostics attributed to admin_assets.v. Full-program `v -check src/main.v` currently fails only on other members' uncommitted WIP (src/loader/safetensors.v +420, src/server/http.v +224) — outside this patch, composition noted above stands.
