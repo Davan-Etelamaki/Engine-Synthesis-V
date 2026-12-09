@@ -95,6 +95,23 @@ CREATE TABLE IF NOT EXISTS aggregates(
 	value TEXT,
 	PRIMARY KEY(run_key, key)
 );
+CREATE TABLE IF NOT EXISTS config_ns(
+	ns TEXT,
+	key TEXT,
+	value_type TEXT,
+	value TEXT,
+	updated_utc TEXT,
+	updated_by TEXT,
+	PRIMARY KEY(ns, key)
+);
+CREATE TABLE IF NOT EXISTS config_audit(
+	ns TEXT,
+	key TEXT,
+	old_value TEXT,
+	new_value TEXT,
+	who TEXT,
+	utc TEXT
+);
 "
 
 fn sha256_file(path string) !string {
@@ -363,7 +380,7 @@ fn selftest() {
 	os.write_file(os.join_path(corpus, 'gateX/20260101T0000Z_demo/manifest.json'), '{"ok": true}\n') or {}
 	os.write_file(os.join_path(corpus, 'gateX/20260101T0000Z_demo2.txt'), 'loose\n') or {}
 	mut ok := 0
-	let_checks := 9
+	let_checks := 12
 	cmd_init(db_path)
 	ok++ // init survivable = check 1 (file exists)
 	if !os.is_file(db_path) {
@@ -411,6 +428,24 @@ fn selftest() {
 		ok++
 	} // check 9: idempotent re-ingest
 	db2.close() or {}
+	// config layer: upsert + audit chain + type inference
+	cmd_config_set(db_path, 'knobs', 'k1', '42', 'st')
+	cmd_config_set(db_path, 'knobs', 'k1', 'abc', 'st')
+	mut db3 := connect_or_die(db_path)
+	row := db3.exec_map("SELECT value_type,value FROM config_ns WHERE ns='knobs' AND key='k1'") or { []map[string]string{} }
+	if row.len == 1 && row[0]['value'] == 'abc' && row[0]['value_type'] == 'string' {
+		ok++
+	} // check 10: config upsert keeps one row, value replaced
+	aud := db3.q_int("SELECT count(*) FROM config_audit WHERE ns='knobs' AND key='k1'") or { -1 }
+	aud_old := db3.exec_map("SELECT old_value,new_value FROM config_audit WHERE ns='knobs' AND key='k1' ORDER BY utc LIMIT 2") or { []map[string]string{} }
+	chain_ok := aud == 2 && aud_old.len == 2 && aud_old[0]['old_value'] == '' && aud_old[0]['new_value'] == '42' && aud_old[1]['old_value'] == '42' && aud_old[1]['new_value'] == 'abc'
+	if chain_ok {
+		ok++
+	} // check 11: audit chain records first-null then 42->abc
+	db3.close() or {}
+	if infer_type('42') == 'int' && infer_type('-1.5') == 'float' && infer_type('true') == 'bool' && infer_type('nope') == 'string' {
+		ok++
+	} // check 12: value-type inference int/float/bool/string
 	println('SELFTEST_RESULT ok=${ok}/${let_checks} ' + (if ok == let_checks { 'PASS' } else { 'FAIL' }))
 	if ok != let_checks {
 		exit(1)
@@ -438,8 +473,94 @@ fn spawn_verify(db_path string, root string) int {
 }
 
 fn usage() {
-	println('usage: evidence_db (--selftest | init --db P | ingest --db P --root DIR [--host H] | verify --db P --root DIR | summary --db P [--json] | runs --db P | artifacts --db P --run KEY)')
+	println('usage: evidence_db (--selftest | init --db P | ingest --db P --root DIR [--host H] | verify --db P --root DIR | summary --db P [--json] | runs --db P | artifacts --db P --run KEY | config-set --db P [--ns NS] [--who W] K V | config-get --db P [--ns NS] K | config-dump --db P [--ns NS])')
 	exit(2)
+}
+
+fn infer_type(v string) string {
+	if v == 'true' || v == 'false' {
+		return 'bool'
+	}
+	mut all_digit := v.len > 0
+	mut has_dot := false
+	for c in v.bytes() {
+		if !(c >= u8(48) && c <= u8(57)) && c != u8(46) && c != u8(45) {
+			all_digit = false
+			break
+		}
+		if c == u8(46) {
+			has_dot = true
+		}
+	}
+	if all_digit {
+		if has_dot {
+			return 'float'
+		}
+		return 'int'
+	}
+	return 'string'
+}
+
+fn json_val(v string) string {
+	t := infer_type(v)
+	if t == 'int' || t == 'float' || t == 'bool' {
+		return v
+	}
+	return '"' + v.replace('\\', '\\\\').replace('"', '\\"') + '"'
+}
+
+fn cmd_config_set(db_path, ns, key, val, who string) {
+	mut db := connect_or_die(db_path)
+	run_ddl(mut db)
+	rows := db.exec_map("SELECT value FROM config_ns WHERE ns='${esc(ns)}' AND key='${esc(key)}'") or {
+		die('config-get: ${err}')
+	}
+	old := if rows.len > 0 { rows[0]['value'] } else { '' }
+	now := time.utc().format_rfc3339()
+	w := if who.len > 0 { who } else { 'cli' }
+	vt := infer_type(val)
+	db.exec("INSERT INTO config_ns(ns,key,value_type,value,updated_utc,updated_by) VALUES('${esc(ns)}','${esc(key)}','${vt}','${esc(val)}','${now}','${esc(w)}') ON CONFLICT(ns,key) DO UPDATE SET value_type='${vt}', value='${esc(val)}', updated_utc='${now}', updated_by='${esc(w)}'") or {
+		die('config upsert: ${err}')
+	}
+	audit_old := if old.len > 0 { "'${esc(old)}'" } else { 'NULL' }
+	db.exec("INSERT INTO config_audit(ns,key,old_value,new_value,who,utc) VALUES('${esc(ns)}','${esc(key)}',${audit_old},'${esc(val)}','${esc(w)}','${now}')") or {
+		die('config audit: ${err}')
+	}
+	db.close() or {}
+	println('CONFIG_SET ns=${ns} ${key}=${val} type=${vt} who=${w}')
+}
+
+fn cmd_config_get(db_path, ns, key string) {
+	mut db := connect_or_die(db_path)
+	run_ddl(mut db)
+	rows := db.exec_map("SELECT value FROM config_ns WHERE ns='${esc(ns)}' AND key='${esc(key)}'") or {
+		die('config-get: ${err}')
+	}
+	if rows.len == 0 {
+		die('no such key: ${ns}/${key}')
+	}
+	println(rows[0]['value'])
+	db.close() or {}
+}
+
+fn cmd_config_dump(db_path, ns string) {
+	mut db := connect_or_die(db_path)
+	run_ddl(mut db)
+	rows := db.exec_map("SELECT key,value_type,value FROM config_ns WHERE ns='${esc(ns)}' ORDER BY key") or {
+		die('config-dump: ${err}')
+	}
+	mut out := '{'
+	mut first := true
+	for r in rows {
+		if !first {
+			out += ','
+		}
+		first = false
+		out += '"${r["key"]}":${json_val(r["value"])}'
+	}
+	out += '}'
+	println(out)
+	db.close() or {}
 }
 
 fn main() {
@@ -450,6 +571,9 @@ fn main() {
 	mut host := ""
 	mut key := ""
 	mut json := false
+	mut who := ""
+	mut ns := 'knobs'
+	mut pos := []string{}
 	mut i := 0
 	for i < args.len {
 		a := args[i]
@@ -484,13 +608,57 @@ fn main() {
 				key = args[i]
 			}
 			'--json' { json = true }
-			'init', 'ingest', 'verify', 'summary', 'runs', 'artifacts' { cmd = a }
-			else { usage() }
+			'--who' {
+				i++
+				if i >= args.len {
+					usage()
+				}
+				who = args[i]
+			}
+			'--ns' {
+				i++
+				if i >= args.len {
+					usage()
+				}
+				ns = args[i]
+			}
+			'init', 'ingest', 'verify', 'summary', 'runs', 'artifacts', 'config-set', 'config-get', 'config-dump' {
+				cmd = a
+			}
+			else {
+				if a.len > 0 && a[0] != u8(45) {
+					pos << a
+				} else {
+					usage()
+				}
+			}
 		}
 		i++
 	}
 	if cmd.len == 0 || db_p.len == 0 {
 		usage()
+	}
+	if cmd.starts_with('config') {
+		match cmd {
+			'config-set' {
+				if pos.len != 2 {
+					usage()
+				}
+				cmd_config_set(db_p, ns, pos[0], pos[1], who)
+				return
+			}
+			'config-get' {
+				if pos.len != 1 {
+					usage()
+				}
+				cmd_config_get(db_p, ns, pos[0])
+				return
+			}
+			'config-dump' {
+				cmd_config_dump(db_p, ns)
+				return
+			}
+		}
 	}
 	match cmd {
 		'init' { cmd_init(db_p) }
