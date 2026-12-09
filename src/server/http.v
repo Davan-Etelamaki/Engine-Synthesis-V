@@ -1367,12 +1367,15 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 
 	mut params := parse_sampler_params(m)
 	if mt := m['max_output_tokens'] {
-		mut n := 0
-		match mt {
-			int { n = mt }
-			else {
-				return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
-			}
+		// json2 decodes all JSON numbers as the f64 variant; accept integral
+		// f64, reject every other kind explicitly (wire ruling: typed 400s).
+		if !(mt is f64) {
+			return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
+		}
+		nf := mt.f64()
+		n := int(nf)
+		if nf - f64(n) != 0.0 {
+			return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
 		}
 		if n <= 0 {
 			return responses_err(.bad_request, '`max_output_tokens` must be a positive integer.', 'invalid_request_error', 'max_output_tokens', 'out_of_range')
