@@ -432,7 +432,7 @@ fn knob_err_resp(err string) http.Response {
 		return err_resp(.bad_request, msg, 'invalid_knob')
 	}
 	constraint := if v.constraint.len > 0 { v.constraint } else { '{}' }
-	return json_resp(.bad_request, '{"error":{"message":${jstr(msg)},"type":"invalid_request_error","code":"invalid_knob","param":${jstr(v.param)},"constraint":${constraint}}}')
+	return json_resp(.bad_request, '{"error":{"message":${jstr(msg)},"type":"invalid_request_error","code":"invalid_knob","reason":${jstr(v.code)},"param":${jstr(v.param)},"constraint":${constraint}}}')
 }
 
 fn parse_query_params(raw_url string) map[string]string {

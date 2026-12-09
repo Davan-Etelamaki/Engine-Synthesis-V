@@ -144,6 +144,18 @@ pub fn verify_admin_surface_conformance() ConformanceResult {
 		header: auth_hdr
 		data:   '{"bogus_knob":1}'
 	})
+	r_bool := h2.handle(http.Request{
+		method: .post
+		url:    '/admin/knobs'
+		header: auth_hdr
+		data:   '{"gdn_staged":"banana"}'
+	})
+	r_sname := h2.handle(http.Request{
+		method: .post
+		url:    '/admin/knobs'
+		header: auth_hdr
+		data:   '{"served_name":"   "}'
+	})
 
 	ok := r_page.status_code == 200 && r_page.body.contains('<title>ESV Console</title>')
 		&& r_page.body.contains('/admin/app.js')
@@ -183,11 +195,19 @@ pub fn verify_admin_surface_conformance() ConformanceResult {
 		&& r_coupled.body.contains('"param":"chunk_size"') && r_coupled.body.contains('"max":${live_msl}')
 		&& r_unknown.status_code == 400 && r_unknown.body.contains('unknown knob: bogus_knob')
 		&& r_unknown.body.contains('"valid_knobs":[') && r_unknown.body.contains('"chunk_size"')
+		&& r_lt_min.body.contains('"reason":"range"') && r_unknown.body.contains('"reason":"unknown_knob"')
+		// Parse rejects are attributed too (FE-A follow-up 1): bool parse and
+		// not-empty violations carry param + fine-grained reason, and the
+		// graded subclass rides the envelope as `reason` (follow-up 2).
+		&& r_bool.status_code == 400 && r_bool.body.contains('"param":"gdn_staged"')
+		&& r_bool.body.contains('"reason":"parse"') && r_bool.body.contains('"enum_values":["true","false"]')
+		&& r_sname.status_code == 400 && r_sname.body.contains('"param":"served_name"')
+		&& r_sname.body.contains('"reason":"not_empty"')
 
 	return ConformanceResult{
 		vector_name: 'admin_surface_pages_knobs_hotapply'
 		passed:      ok
 		max_abs_err: if ok { 0.0 } else { 1.0 }
-		detail:      'page=${r_page.status_code} js=${r_js.status_code} unauth=${r_knobs_unauth.status_code} hot999=${r_knobs_rb.body.contains('"chunk_size":999')} bad400=${r_bad.status_code} lc3=${r_lc_get.body.contains('"loop_passes":3')} ds=${has_ds} ds_miss=${ds_missing} flat_orph=${flat_orphans} lt400=${r_lt_min.status_code} over400=${r_over.status_code} coup400=${r_coupled.status_code}(msl=${live_msl}) unk400=${r_unknown.status_code}'
+		detail:      'page=${r_page.status_code} js=${r_js.status_code} unauth=${r_knobs_unauth.status_code} hot999=${r_knobs_rb.body.contains('"chunk_size":999')} bad400=${r_bad.status_code} lc3=${r_lc_get.body.contains('"loop_passes":3')} ds=${has_ds} ds_miss=${ds_missing} flat_orph=${flat_orphans} lt400=${r_lt_min.status_code} over400=${r_over.status_code} coup400=${r_coupled.status_code}(msl=${live_msl}) unk400=${r_unknown.status_code} bool400=${r_bool.status_code}(pr=${r_bool.body.contains('"reason":"parse"')}) sname400=${r_sname.status_code}(nr=${r_sname.body.contains('"reason":"not_empty"')})'
 	}
 }

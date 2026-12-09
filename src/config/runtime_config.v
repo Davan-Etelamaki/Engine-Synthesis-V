@@ -168,12 +168,12 @@ pub fn (mut s ConfigStore) snapshot() RuntimeConfig {
 	return snap
 }
 
-fn parse_bool(val string) !bool {
+fn parse_bool(val string, key string) !bool {
 	v := val.trim_space().to_lower()
 	return match v {
 		'1', 'true', 'yes', 'on' { true }
 		'0', 'false', 'no', 'off' { false }
-		else { error('invalid boolean value: ${val}') }
+		else { error(tag_violation('invalid boolean value: ${val}', key, 'parse', '{"enum_values":["true","false"]}')) }
 	}
 }
 
@@ -250,7 +250,7 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'served_name' {
 			clean := val.trim_space()
 			if clean.len == 0 {
-				return error('served_name must not be empty')
+				return error(tag_violation('served_name must not be empty', 'served_name', 'not_empty', '{"min_len":1}'))
 			}
 			cfg.served_name = clean
 		}
@@ -276,13 +276,13 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.hybrid_tokens = parse_desc_int(val, key)!
 		}
 		'gs_mmap_enabled' {
-			cfg.gs_mmap_enabled = parse_bool(val)!
+			cfg.gs_mmap_enabled = parse_bool(val, key)!
 		}
 		'gs_mtp_ride' {
-			cfg.gs_mtp_ride = parse_bool(val)!
+			cfg.gs_mtp_ride = parse_bool(val, key)!
 		}
 		'gs_union' {
-			cfg.gs_union = parse_bool(val)!
+			cfg.gs_union = parse_bool(val, key)!
 		}
 		'min_gs_draft_len' {
 			cfg.min_gs_draft_len = parse_desc_int(val, key)!
@@ -294,45 +294,45 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.replay_gate_rounds = parse_desc_int(val, key)!
 		}
 		'replay_relax_veto' {
-			cfg.replay_relax_veto = parse_bool(val)!
+			cfg.replay_relax_veto = parse_bool(val, key)!
 		}
 		'replay_skip_mtp' {
-			cfg.replay_skip_mtp = parse_bool(val)!
+			cfg.replay_skip_mtp = parse_bool(val, key)!
 		}
 		'replay_batch_cap' {
-			cfg.replay_batch_cap = parse_bool(val)!
+			cfg.replay_batch_cap = parse_bool(val, key)!
 		}
 		'dev_extents' {
 			// I-1 phase-1 gate. Live like the other rider knobs; graphs and
 			// captured buckets persist, so flip-off returns to eager verify.
-			cfg.dev_extents = parse_bool(val)!
+			cfg.dev_extents = parse_bool(val, key)!
 		}
 		'replay_ramp_cap' {
-			cfg.replay_ramp_cap = parse_bool(val)!
+			cfg.replay_ramp_cap = parse_bool(val, key)!
 		}
 		'sealkv_enabled' {
-			cfg.sealkv_enabled = parse_bool(val)!
+			cfg.sealkv_enabled = parse_bool(val, key)!
 		}
 		'sealkv_tail_pages' {
 			cfg.sealkv_tail_pages = parse_desc_int(val, key)!
 		}
 		'xpool_reclaim' {
-			cfg.xpool_reclaim = parse_bool(val)!
+			cfg.xpool_reclaim = parse_bool(val, key)!
 		}
 		'cow_snapshots' {
-			cfg.cow_snapshots = parse_bool(val)!
+			cfg.cow_snapshots = parse_bool(val, key)!
 		}
 		'gdn_staged' {
-			cfg.gdn_staged = parse_bool(val)!
+			cfg.gdn_staged = parse_bool(val, key)!
 		}
 		'dual_stream_dma' {
-			cfg.dual_stream_dma = parse_bool(val)!
+			cfg.dual_stream_dma = parse_bool(val, key)!
 		}
 		'ple_markov_pref' {
-			cfg.ple_markov_pref = parse_bool(val)!
+			cfg.ple_markov_pref = parse_bool(val, key)!
 		}
 		'moe_conf_topk' {
-			cfg.moe_conf_topk = parse_bool(val)!
+			cfg.moe_conf_topk = parse_bool(val, key)!
 		}
 		'moe_conf_thresh' {
 			md := knob_descriptors()['moe_conf_thresh']!
@@ -346,13 +346,13 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.moe_conf_thresh = f32(f)
 		}
 		'nvfp4_online' {
-			cfg.nvfp4_online = parse_bool(val)!
+			cfg.nvfp4_online = parse_bool(val, key)!
 		}
 		'nvfp4_fast_q' {
-			cfg.nvfp4_fast_q = parse_bool(val)!
+			cfg.nvfp4_fast_q = parse_bool(val, key)!
 		}
 		'nvfp4_fast_dq' {
-			cfg.nvfp4_fast_dq = parse_bool(val)!
+			cfg.nvfp4_fast_dq = parse_bool(val, key)!
 		}
 		'loop_passes' {
 			cfg.loop_passes = parse_desc_int(val, key)!
