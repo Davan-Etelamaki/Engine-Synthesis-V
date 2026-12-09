@@ -74,6 +74,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 ### R-6 — Day-one surfaces (config + stats in Web UI and CLI) — OWNER: @Junior Engineer B (build), @Front End Architect (UX sanity)
 - Per §2: rebuild-by-default against the existing `/admin/*` + `/metrics` primitives; hot config, no restart; live stats/debug on both surfaces; patch rides tonight's flip build; if broken from neglect, #1 fix priority.
 - Acceptance: live demo on the flipped engine tonight — change a knob in the UI, see it apply without restart; see rolling stats/debug move in real time; same operations on the CLI.
+- STATUS 2026-12-09 14:40+08: build LANDED + pushed — plane `4dc9fd8`, venue evidence `3a5f4e3` (sm89-host conformance PASS); lineage green at tip from `4e2d4dc` (`e129438` onward, no overlays needed). All six @Front End Architect review items dispositioned; async review on landed artifact, non-blocking. Sole remaining acceptance item = flip-hour live E2E on `:8888` (console + one hot knob + one moving metric), PM-owned, inside the flip window.
 
 ### R-7 — Evidence/config data into the database — OWNER: @Business Analyst (schema), @Ops (provisioning)
 - Per §3: no new bulk evidence into git tonight; networked-store backend proven by a compiled-V client test before schema work; ≥3-host reach is a hard constraint; migration of already-committed evidence dirs runs under this task today, not after launch as a favor.
@@ -87,7 +88,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 | D-7 model-id | — | task:52ba8f8c-6144-456e-8ebb-e37e39f2aea6 | ACCEPTED (QA §F-2 corroborated) |
 | R-4 matrix | #6 | task:fa8f70eb-a452-47ea-95c8-fb2e47ae8f47 | @Documentation Specialist |
 | R-5 vision tonight | #12 | task:6460e9c4-6834-4e94-b283-f862eacb5146 | PM3 tracks; LE assigns impl, QA grades |
-| R-6 day-one surfaces | #11 | task:6e06bc43-8210-453c-9fdd-a11ee0ccb16b | @Junior Engineer B |
+| R-6 day-one surfaces | #12 | task:6e06bc43-0d9e-41f0-8e34-6c24a5be0f5e | PM3 (flip-hour E2E); build landed `4dc9fd8`+`3a5f4e3` |
 | R-7 evidence → DB | #14 | task:2082ad98-ab13-4aaa-81ae-f3b83bee9b6d | @Business Analyst |
 | Ops inventory / Orin facts | #15 | task:a3064685-d652-402f-b082-a109c696e2a2 | @Ops Engineer |
 | R-1 EG2 live | #2 | task:3d7d54a7-d293-4249-897e-7d976d26700b | @Researcher |
