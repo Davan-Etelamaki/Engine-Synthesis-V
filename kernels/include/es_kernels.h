@@ -431,6 +431,20 @@ es_status_t es_rmsnorm_per_head_f16(
     int32_t unit_offset,
     es_stream_t stream);
 
+/* Grouped RMSNorm on FP32 [rows_total, group_dim] (row-major [row][group]), FP16 out.
+ * Slice s uses weight[s % num_groups] (weight is [num_groups, group_dim]).
+ * unit_offset adds 1.0 to each weight element (unit_bias convention). */
+es_status_t es_rmsnorm_grouped_f32_f16(
+    const void* x,
+    const void* weight,
+    void* out_f16,
+    int32_t rows_total,
+    int32_t num_groups,
+    int32_t group_dim,
+    float eps,
+    int32_t unit_offset,
+    es_stream_t stream);
+
 /* Cast FP16 vector to FP32: dst[i] = (float)src[i]. */
 es_status_t es_cast_f16_to_f32(
     const void* src,

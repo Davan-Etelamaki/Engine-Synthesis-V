@@ -130,8 +130,8 @@ pub:
 	d_down_trellis       &voidptr = unsafe { nil }
 	d_down_suh           &voidptr = unsafe { nil }
 	d_down_svh           &voidptr = unsafe { nil }
-	expert_bpw           int = 4
-	expert_cb            int = 2
+	expert_bpw           int      = 4
+	expert_cb            int      = 2
 	use_exl3             bool
 	bpw                  int = 4
 	codebook_id          int = 1
@@ -191,27 +191,27 @@ pub mut:
 	// physical page first receives its FP16 slot; consumed at the top of each pass by
 	// mirroring the page's already-resident tokens from the per-layer NVFP4 planes into
 	// that slot's K/V planes (pre-fill/replay-agnostic). Cleared at ring-entry each step.
-	mut mirror_pending bool
-	mut mirror_page    int  = -1
-	mut mirror_phys    int  = -1
-	mut mirror_slot    int  = -1
-	d_positions      &i32 = unsafe { nil }
-	d_seqlens        &i32 = unsafe { nil }
-	d_block_table    &i32 = unsafe { nil }
-	d_slots          &i32 = unsafe { nil }
-	max_blocks       int = 4096
-	qsa_cr           int = 16
-	qsa_topk         int = 64
-	kv_num_layers    int = 1
-	layer_k_stride   u64
-	layer_ks_stride  u64
-	layer_km_stride  u64
-	layer_v_stride   u64
-	layer_vs_stride  u64
+	mut     mirror_pending bool
+	mut     mirror_page    int  = -1
+	mut     mirror_phys    int  = -1
+	mut     mirror_slot    int  = -1
+	d_positions            &i32 = unsafe { nil }
+	d_seqlens              &i32 = unsafe { nil }
+	d_block_table          &i32 = unsafe { nil }
+	d_slots                &i32 = unsafe { nil }
+	max_blocks             int  = 4096
+	qsa_cr                 int  = 16
+	qsa_topk               int  = 64
+	kv_num_layers          int  = 1
+	layer_k_stride         u64
+	layer_ks_stride        u64
+	layer_km_stride        u64
+	layer_v_stride         u64
+	layer_vs_stride        u64
 	// Per-layer base stride into the FP16 open-tail region (see sealkv_fp16).
 	// Slot space stays global (page_fp16_slot maps phys page -> slot); each layer
 	// reads/writes its own planes at base + kv_idx * layer_sk_stride.
-	layer_sk_stride  u64
+	layer_sk_stride u64
 }
 
 pub struct ActivationScratch {
@@ -276,27 +276,29 @@ pub mut:
 
 pub struct MtpHeadDesc {
 pub mut:
-	active               bool
-	num_heads            int = 1
-	proj_w               voidptr
-	norm_w               voidptr
-	lm_head_w            voidptr
-	next_hidden          voidptr
-	logits_buf           &f32 = unsafe { nil }
-	draft_tok_buf        &i32 = unsafe { nil }
-	pre_fc_norm_hidden_w voidptr
-	pre_fc_norm_embed_w  voidptr
-	fc_hidden_lin        LinearTensor
-	fc_embed_lin         LinearTensor
-	mixer_hc_norm_w      voidptr
-	mixer_hc_down_w      voidptr
-	mixer_hc_up_w        voidptr
-	layer0               LayerRuntimeWeights
-	streams_f32          &f32 = unsafe { nil }
-	tok_emb_buf          voidptr
-	ones_f32             &f32 = unsafe { nil }
-	d_tok_buf            &i32 = unsafe { nil }
-	kv_layer_idx         int
+	active                 bool
+	num_heads              int = 1
+	proj_w                 voidptr
+	norm_w                 voidptr
+	lm_head_w              voidptr
+	next_hidden            voidptr
+	logits_buf             &f32 = unsafe { nil }
+	draft_tok_buf          &i32 = unsafe { nil }
+	pre_fc_norm_hidden_w   voidptr
+	pre_fc_norm_hidden_len int     // elems as loaded (hc_mult * hidden => grouped product geometry)
+	normed_streams_f16     voidptr // staging: grouped-norm f16 [bsz * hc_mult, hidden]
+	pre_fc_norm_embed_w    voidptr
+	fc_hidden_lin          LinearTensor
+	fc_embed_lin           LinearTensor
+	mixer_hc_norm_w        voidptr
+	mixer_hc_down_w        voidptr
+	mixer_hc_up_w          voidptr
+	layer0                 LayerRuntimeWeights
+	streams_f32            &f32 = unsafe { nil }
+	tok_emb_buf            voidptr
+	ones_f32               &f32 = unsafe { nil }
+	d_tok_buf              &i32 = unsafe { nil }
+	kv_layer_idx           int
 }
 
 pub struct PleRuntimeState {
@@ -387,7 +389,6 @@ pub mut:
 	loop_state     LoopPassState
 	mtp_head       MtpHeadDesc
 	graph_runner   cuda.GraphBucketRunner
-pub mut:
 	// ES_DEBUG_TAPS dump seam (PB-2 per-layer receipts). Unset env => zero
 	// executable-line change: every tap site is behind `m.tap_dir.len > 0`.
 	tap_dir     string
@@ -401,13 +402,21 @@ pub mut:
 
 pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, card_gib f64) !Qwen4ExpModel {
 	n_layers := if manifest.cfg.num_hidden_layers > 0 { manifest.cfg.num_hidden_layers } else { 48 }
-	interval := if manifest.cfg.full_attention_interval > 0 { manifest.cfg.full_attention_interval } else { 4 }
+	interval := if manifest.cfg.full_attention_interval > 0 {
+		manifest.cfg.full_attention_interval
+	} else {
+		4
+	}
 	mut layers := []LayerSpec{cap: n_layers}
 	mut gdn_layers := []int{}
 	mut qsa_layers := []int{}
 	mut lw := []LayerRuntimeWeights{cap: n_layers}
 
-	is_dense_attn := manifest.cfg.linear_num_value_heads == 0 && manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
+	is_dense_attn := manifest.cfg.linear_num_value_heads == 0 && manifest.cfg.model_type in [
+		'qwen3',
+		'qwen2',
+		'llama',
+	]
 	for i := 0; i < n_layers; i++ {
 		mut is_full := is_dense_attn || ((i + 1) % interval == 0)
 		if !is_dense_attn && i < manifest.cfg.layer_types.len {
@@ -421,16 +430,16 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 		}
 		has_ple := !is_dense_attn && ((i + 1) in manifest.cfg.ple_layer_ids)
 		layers << LayerSpec{
-			idx: i
-			kind: kind
-			has_qsa: !is_dense_attn && is_full
-			has_moe: manifest.cfg.num_experts > 0 || !is_dense_attn
-			has_hc_mix: !is_dense_attn
-			has_ple: has_ple
+			idx:         i
+			kind:        kind
+			has_qsa:     !is_dense_attn && is_full
+			has_moe:     manifest.cfg.num_experts > 0 || !is_dense_attn
+			has_hc_mix:  !is_dense_attn
+			has_ple:     has_ple
 			post_slot_b: (i % 2) == 1
 		}
 		lw << LayerRuntimeWeights{
-			idx: i
+			idx:  i
 			kind: kind
 		}
 	}
@@ -439,14 +448,22 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	if !is_dense_attn && manifest.cfg.mtp_num_hidden_layers > 0 {
 		n_attn += manifest.cfg.mtp_num_hidden_layers
 	}
-	kv_heads := if manifest.cfg.num_key_value_heads > 0 { manifest.cfg.num_key_value_heads } else { 4 }
+	kv_heads := if manifest.cfg.num_key_value_heads > 0 {
+		manifest.cfg.num_key_value_heads
+	} else {
+		4
+	}
 	h_dim := if manifest.cfg.head_dim > 0 { manifest.cfg.head_dim } else { 128 }
 	// Ensure 35% of kv_bytes_per_tok fits n_attn layers of K_nvfp4 (and 35% fits V_nvfp4, 6% fits scales).
 	per_tok_k_bytes := u64(n_attn) * u64(kv_heads) * u64(h_dim / 2)
 	needed_bpt := (per_tok_k_bytes * 100) / 35
 	kv_bpt := if needed_bpt > u64(12480) { needed_bpt } else { u64(12480) }
 	arena := loader.plan_model_arenas(manifest, cfg.max_batch_size, cfg.max_seq_len, kv_bpt, card_gib)!
-	max_pages := if cfg.page_size > 0 { (cfg.max_seq_len + cfg.page_size - 1) / cfg.page_size } else { 1536 }
+	max_pages := if cfg.page_size > 0 {
+		(cfg.max_seq_len + cfg.page_size - 1) / cfg.page_size
+	} else {
+		1536
+	}
 	yarn_fac := if manifest.cfg.rope_factor > 1.0 {
 		manifest.cfg.rope_factor
 	} else if is_dense_attn {
@@ -466,7 +483,11 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 			}
 		}
 		mut ple_tbl := loader.new_ple_table(manifest.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
-		ple_dim := if manifest.cfg.ple_embed_dim > 0 { manifest.cfg.ple_embed_dim } else { manifest.cfg.hidden_size }
+		ple_dim := if manifest.cfg.ple_embed_dim > 0 {
+			manifest.cfg.ple_embed_dim
+		} else {
+			manifest.cfg.hidden_size
+		}
 		if _ := ple_tbl.load_ple_metadata(&manifest, manifest.cfg.ngram_size, manifest.cfg.heads_per_ngram, ple_dim, manifest.cfg.eos_token_id) {
 			ple_row_bytes = ple_tbl.row_bytes
 		}
@@ -476,38 +497,42 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	mut overlays := []LoraPassOverlay{cap: 2}
 	overlays << LoraPassOverlay{
 		pass_idx: 0
-		active: false
+		active:   false
 	}
 	overlays << LoraPassOverlay{
 		pass_idx: 1
-		active: cfg.loop_passes >= 2
-		rank: 16
-		alpha: 1.0
+		active:   cfg.loop_passes >= 2
+		rank:     16
+		alpha:    1.0
 	}
 
 	return Qwen4ExpModel{
-		cfg: cfg
-		manifest: manifest
-		arena: arena
-		layers: layers
-		gdn_layers: gdn_layers
-		qsa_layers: qsa_layers
-		streams: cuda.new_stream_pair()
-		vision_idx: multimodal.build_vision_tensor_index(manifest)
-		yarn_fac: yarn_fac
+		cfg:           cfg
+		manifest:      manifest
+		arena:         arena
+		layers:        layers
+		gdn_layers:    gdn_layers
+		qsa_layers:    qsa_layers
+		streams:       cuda.new_stream_pair()
+		vision_idx:    multimodal.build_vision_tensor_index(manifest)
+		yarn_fac:      yarn_fac
 		layer_weights: lw
-		ple: ple_opt
+		ple:           ple_opt
 		ple_row_bytes: ple_row_bytes
-		loop_state: LoopPassState{
+		loop_state:    LoopPassState{
 			configured_passes: if cfg.loop_passes > 1 { cfg.loop_passes } else { 1 }
-			overlays: overlays
+			overlays:          overlays
 		}
-		mtp_head: MtpHeadDesc{
-			active: manifest.cfg.mtp_num_hidden_layers > 0
-			num_heads: if manifest.cfg.mtp_num_hidden_layers > 0 { manifest.cfg.mtp_num_hidden_layers } else { 1 }
+		mtp_head:      MtpHeadDesc{
+			active:       manifest.cfg.mtp_num_hidden_layers > 0
+			num_heads:    if manifest.cfg.mtp_num_hidden_layers > 0 {
+				manifest.cfg.mtp_num_hidden_layers
+			} else {
+				1
+			}
 			kv_layer_idx: qsa_layers.len
 		}
-		graph_runner: cuda.new_graph_bucket_runner(cfg.graph_buckets, max_pages)
+		graph_runner:  cuda.new_graph_bucket_runner(cfg.graph_buckets, max_pages)
 	}
 }
 
@@ -611,8 +636,8 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		// postmortem): every pointer feeding the dense/vector kernels must be
 		// 16 B aligned by construction; drift in the carve trips this, not a
 		// misaligned-address fault mid-decode.
-		align_mask := (u64(m.act.gdn_a_buf) | u64(m.act.gdn_b_buf)
-			| u64(m.gdn_bufs.a_log_f32) | u64(m.gdn_bufs.dt_bias_f32)) & u64(15)
+		align_mask := (u64(m.act.gdn_a_buf) | u64(m.act.gdn_b_buf) |
+			u64(m.gdn_bufs.a_log_f32) | u64(m.gdn_bufs.dt_bias_f32)) & u64(15)
 		if align_mask != 0 {
 			return error('boot alignment assert: GDN tail carve not 16 B aligned (mask=${align_mask})')
 		}
@@ -626,7 +651,11 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		// cap is 131 072 (full context up to that ceiling — prefill clamp
 		// binds tighter at runtime), which exactly fills each 16 MiB band and
 		// leaves 65 536 with 2x margin.
-		tail_rows_cap := u64(if m.cfg.max_seq_len > 0 && m.cfg.max_seq_len < 131072 { m.cfg.max_seq_len } else { 131072 })
+		tail_rows_cap := u64(if m.cfg.max_seq_len > 0 && m.cfg.max_seq_len < 131072 {
+			m.cfg.max_seq_len
+		} else {
+			131072
+		})
 		tail_slot := tail_rows_cap * 64 * 2
 		if u64(416) * 1024 * 1024 + tail_slot > u64(432) * 1024 * 1024 {
 			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.gdn_a_buf' extends into gdn_b_buf band (rows_cap=${tail_rows_cap} -> ${tail_slot} B > 16 MiB)")
@@ -634,11 +663,16 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		if u64(432) * 1024 * 1024 + tail_slot > u64(448) * 1024 * 1024 {
 			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.gdn_b_buf' extends into gdn f32 param bands (${tail_slot} B > 16 MiB)")
 		}
-		param_span := u64(if m.manifest.cfg.num_hidden_layers > 0 { m.manifest.cfg.num_hidden_layers } else { 64 }) * 256
+		param_span := u64(if m.manifest.cfg.num_hidden_layers > 0 {
+			m.manifest.cfg.num_hidden_layers
+		} else {
+			64
+		}) * 256
 		if param_span > u64(4) * 1024 * 1024 {
-			return error("boot capacity assert: gdn f32 param bands exceed their 4 MiB tail (layers=${m.manifest.cfg.num_hidden_layers})")
+			return error('boot capacity assert: gdn f32 param bands exceed their 4 MiB tail (layers=${m.manifest.cfg.num_hidden_layers})')
 		}
 		m.mtp_head.streams_f32 = unsafe { &f32(b + 402 * 1024 * 1024) }
+		m.mtp_head.normed_streams_f16 = unsafe { voidptr(b + 296 * 1024 * 1024) } // inside next_hidden band (288-300 MiB), far above its use
 		m.mtp_head.tok_emb_buf = unsafe { voidptr(b + 406 * 1024 * 1024) }
 		m.mtp_head.ones_f32 = unsafe { &f32(b + 410 * 1024 * 1024) }
 		m.mtp_head.d_tok_buf = unsafe { &i32(b + 412 * 1024 * 1024) }
@@ -776,15 +810,15 @@ fn (mut m Qwen4ExpModel) try_load_first(mut sl loader.ShardLoader, bases []strin
 fn (mut m Qwen4ExpModel) load_linear_first(mut sl loader.ShardLoader, bases []string) LinearTensor {
 	w, sc, suh, svh, is_exl3, bpw, cb, gsc, out_dim := m.try_load_first(mut sl, bases)
 	return LinearTensor{
-		w: w
-		sc: sc
-		suh: suh
-		svh: svh
-		is_exl3: is_exl3
-		bpw: bpw
-		cb: cb
+		w:         w
+		sc:        sc
+		suh:       suh
+		svh:       svh
+		is_exl3:   is_exl3
+		bpw:       bpw
+		cb:        cb
 		global_sc: gsc
-		out_dim: out_dim
+		out_dim:   out_dim
 	}
 }
 
@@ -1062,103 +1096,103 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 
 	pri := if kind == .qsa_full_attention { q_lin } else { gdn_lin }
 	return LayerRuntimeWeights{
-		idx: idx
-		kind: kind
-		in_norm_w: in_w
-		post_norm_w: post_w
-		q_proj: q_lin.w
-		q_scales: q_lin.sc
-		q_suh: q_lin.suh
-		q_svh: q_lin.svh
-		q_out_dim: q_lin.out_dim
-		k_proj: k_lin.w
-		k_scales: k_lin.sc
-		k_suh: k_lin.suh
-		k_svh: k_lin.svh
-		v_proj: v_lin.w
-		v_scales: v_lin.sc
-		v_suh: v_lin.suh
-		v_svh: v_lin.svh
-		o_proj: o_lin.w
-		o_scales: o_lin.sc
-		o_suh: o_lin.suh
-		o_svh: o_lin.svh
-		q_norm_w: qn
-		k_norm_w: kn
-		idx_q_proj: idx_qk_lin.w
-		idx_k_proj: ikn
-		idx_qk_lin: idx_qk_lin
-		idx_q_norm_w: iqn
-		idx_k_norm_w: ikn
-		gdn_qkvz: gdn_lin.w
-		gdn_scales: gdn_lin.sc
-		gdn_suh: gdn_lin.suh
-		gdn_svh: gdn_lin.svh
-		gdn_conv_w: gcw
-		gdn_conv_b: gcb
-		gdn_dt_bias: gdt
-		gdn_a_log: gal
-		gdn_norm_w: gnw
-		gdn_out: gdn_out_lin.w
-		gdn_out_scales: gdn_out_lin.sc
-		gdn_out_suh: gdn_out_lin.suh
-		gdn_out_svh: gdn_out_lin.svh
-		moe_router: mr
-		moe_experts: me
-		shared_gate: sg_lin.w
-		shared_up: su_lin.w
-		shared_down: sd_lin.w
+		idx:                  idx
+		kind:                 kind
+		in_norm_w:            in_w
+		post_norm_w:          post_w
+		q_proj:               q_lin.w
+		q_scales:             q_lin.sc
+		q_suh:                q_lin.suh
+		q_svh:                q_lin.svh
+		q_out_dim:            q_lin.out_dim
+		k_proj:               k_lin.w
+		k_scales:             k_lin.sc
+		k_suh:                k_lin.suh
+		k_svh:                k_lin.svh
+		v_proj:               v_lin.w
+		v_scales:             v_lin.sc
+		v_suh:                v_lin.suh
+		v_svh:                v_lin.svh
+		o_proj:               o_lin.w
+		o_scales:             o_lin.sc
+		o_suh:                o_lin.suh
+		o_svh:                o_lin.svh
+		q_norm_w:             qn
+		k_norm_w:             kn
+		idx_q_proj:           idx_qk_lin.w
+		idx_k_proj:           ikn
+		idx_qk_lin:           idx_qk_lin
+		idx_q_norm_w:         iqn
+		idx_k_norm_w:         ikn
+		gdn_qkvz:             gdn_lin.w
+		gdn_scales:           gdn_lin.sc
+		gdn_suh:              gdn_lin.suh
+		gdn_svh:              gdn_lin.svh
+		gdn_conv_w:           gcw
+		gdn_conv_b:           gcb
+		gdn_dt_bias:          gdt
+		gdn_a_log:            gal
+		gdn_norm_w:           gnw
+		gdn_out:              gdn_out_lin.w
+		gdn_out_scales:       gdn_out_lin.sc
+		gdn_out_suh:          gdn_out_lin.suh
+		gdn_out_svh:          gdn_out_lin.svh
+		moe_router:           mr
+		moe_experts:          me
+		shared_gate:          sg_lin.w
+		shared_up:            su_lin.w
+		shared_down:          sd_lin.w
 		shared_expert_gate_w: seg_w
-		sg_suh: sg_lin.suh
-		sg_svh: sg_lin.svh
-		su_suh: su_lin.suh
-		su_svh: su_lin.svh
-		sd_suh: sd_lin.suh
-		sd_svh: sd_lin.svh
-		hc_proj_h: ahi
-		hc_upx_h: ahu
-		hc_w_h: ahd
-		attn_hc_norm_w: ahn
-		attn_hc_down_w: ahd
-		attn_hc_up_w: ahu
-		attn_hc_inject_w: ahi
-		mlp_hc_norm_w: mhn
-		mlp_hc_down_w: mhd
-		mlp_hc_up_w: mhu
-		mlp_hc_inject_w: mhi
-		ple_key_proj_w: pk_w
-		ple_value_proj_w: pv_w
-		ple_norm_key_w: pnk_w
-		ple_norm_query_w: pnq_w
-		ple_norm_conv_w: pnc_w
-		ple_conv1d_w: pc_w
-		q_lin: q_lin
-		k_lin: k_lin
-		v_lin: v_lin
-		o_lin: o_lin
-		sg_lin: sg_lin
-		su_lin: su_lin
-		sd_lin: sd_lin
-		gdn_lin: gdn_lin
-		gdn_z_lin: gdn_z_lin
-		gdn_a_lin: gdn_a_lin
-		gdn_b_lin: gdn_b_lin
-		gdn_out_lin: gdn_out_lin
-		d_gate_trellis: d_gt
-		d_gate_suh: d_gsu
-		d_gate_svh: d_gsv
-		d_up_trellis: d_ut
-		d_up_suh: d_usu
-		d_up_svh: d_usv
-		d_down_trellis: d_dt
-		d_down_suh: d_dsu
-		d_down_svh: d_dsv
-		expert_bpw: exp_bpw
-		expert_cb: exp_cb
-		use_exl3: pri.is_exl3
-		bpw: pri.bpw
-		codebook_id: pri.cb
-		global_sc: pri.global_sc
+		sg_suh:               sg_lin.suh
+		sg_svh:               sg_lin.svh
+		su_suh:               su_lin.suh
+		su_svh:               su_lin.svh
+		sd_suh:               sd_lin.suh
+		sd_svh:               sd_lin.svh
+		hc_proj_h:            ahi
+		hc_upx_h:             ahu
+		hc_w_h:               ahd
+		attn_hc_norm_w:       ahn
+		attn_hc_down_w:       ahd
+		attn_hc_up_w:         ahu
+		attn_hc_inject_w:     ahi
+		mlp_hc_norm_w:        mhn
+		mlp_hc_down_w:        mhd
+		mlp_hc_up_w:          mhu
+		mlp_hc_inject_w:      mhi
+		ple_key_proj_w:       pk_w
+		ple_value_proj_w:     pv_w
+		ple_norm_key_w:       pnk_w
+		ple_norm_query_w:     pnq_w
+		ple_norm_conv_w:      pnc_w
+		ple_conv1d_w:         pc_w
+		q_lin:                q_lin
+		k_lin:                k_lin
+		v_lin:                v_lin
+		o_lin:                o_lin
+		sg_lin:               sg_lin
+		su_lin:               su_lin
+		sd_lin:               sd_lin
+		gdn_lin:              gdn_lin
+		gdn_z_lin:            gdn_z_lin
+		gdn_a_lin:            gdn_a_lin
+		gdn_b_lin:            gdn_b_lin
+		gdn_out_lin:          gdn_out_lin
+		d_gate_trellis:       d_gt
+		d_gate_suh:           d_gsu
+		d_gate_svh:           d_gsv
+		d_up_trellis:         d_ut
+		d_up_suh:             d_usu
+		d_up_svh:             d_usv
+		d_down_trellis:       d_dt
+		d_down_suh:           d_dsu
+		d_down_svh:           d_dsv
+		expert_bpw:           exp_bpw
+		expert_cb:            exp_cb
+		use_exl3:             pri.is_exl3
+		bpw:                  pri.bpw
+		codebook_id:          pri.cb
+		global_sc:            pri.global_sc
 	}
 }
 
@@ -1170,7 +1204,8 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	defer {
 		sl.cleanup()
 	}
-	emb_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.embed_tokens', 'model.language_model.embed_tokens'])
+	emb_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.embed_tokens',
+		'model.language_model.embed_tokens'])
 	m.act.embed_w = emb_w
 	n_exp := m.manifest.cfg.num_experts
 	for i := 0; i < m.layers.len; i++ {
@@ -1178,7 +1213,10 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		ml := 'model.layers.${i}'
 		m.layer_weights[i] = m.load_block_weights(mut sl, i, m.layers[i].kind, [lm, ml], n_exp)!
 	}
-	fn_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.language_model.norm', 'model.norm'])
+	fn_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, [
+		'model.language_model.norm',
+		'model.norm',
+	])
 	m.act.final_norm_w = fn_w
 	fhc_n, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.language_model.hyper_connection_mixer.hc_norm'])
 	fhc_d, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.language_model.hyper_connection_mixer.input_mix_weight_down'])
@@ -1197,14 +1235,19 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	m.act.lm_head_cb = lm_cb
 	m.act.lm_head_gsc = lm_gsc
 	if m.mtp_head.active {
-		pfh, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.pre_fc_norm_hidden'])
+		pfh, _, _, _, _, _, _, _, pfh_len := m.try_load_first(mut sl, ['mtp.pre_fc_norm_hidden'])
 		pfe, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.pre_fc_norm_embedding'])
 		fch := m.load_linear_first(mut sl, ['mtp.fc_hidden', 'mtp.layers.0.eh_proj'])
 		fce := m.load_linear_first(mut sl, ['mtp.fc_embedding'])
-		mn_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.hyper_connection_mixer.hc_norm', 'mtp.layers.0.norm'])
+		mn_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, [
+			'mtp.hyper_connection_mixer.hc_norm',
+			'mtp.layers.0.norm',
+		])
 		md_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.hyper_connection_mixer.input_mix_weight_down'])
 		mu_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.hyper_connection_mixer.input_mix_weight_up'])
 		m.mtp_head.pre_fc_norm_hidden_w = pfh
+		m.mtp_head.pre_fc_norm_hidden_len = pfh_len
+		println('[mtp] pre_fc_norm_hidden elems=${pfh_len} (grouped iff == hc_mult * hidden_dim)')
 		m.mtp_head.pre_fc_norm_embed_w = pfe
 		m.mtp_head.fc_hidden_lin = fch
 		m.mtp_head.fc_embed_lin = fce
@@ -1304,7 +1347,11 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim in
 	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
 	gate_scale := f32(1.0 / math.sqrt(f64(hidden_dim)))
 	dilation := if m.manifest.cfg.ngram_size > 0 { m.manifest.cfg.ngram_size } else { 3 }
-	k_sz := if m.manifest.cfg.ple_conv_kernel_size > 0 { m.manifest.cfg.ple_conv_kernel_size } else { 4 }
+	k_sz := if m.manifest.cfg.ple_conv_kernel_size > 0 {
+		m.manifest.cfg.ple_conv_kernel_size
+	} else {
+		4
+	}
 	win := if k_sz > 1 { (k_sz - 1) * dilation } else { 0 }
 
 	mut conv_st := m.ple_state.slot_conv_st[slot] or { []f32{len: win * hc_hidden} }
@@ -1375,7 +1422,13 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim in
 			g := dot * gate_scale
 			ag := if g < 0 { -g } else { g }
 			sq_g := f32(math.sqrt(f64(if ag > f32(1e-6) { ag } else { f32(1e-6) })))
-			ss := if g > 0 { sq_g } else if g < 0 { -sq_g } else { f32(0.0) }
+			ss := if g > 0 {
+				sq_g
+			} else if g < 0 {
+				-sq_g
+			} else {
+				f32(0.0)
+			}
 			sig := f32(1.0 / (1.0 + math.exp(f64(-ss))))
 			mut sq_c := f32(0.0)
 			for d := 0; d < hidden_dim; d++ {
@@ -1443,7 +1496,7 @@ fn (m &Qwen4ExpModel) probe_band(tag string, slot voidptr, vals &[]f32, idx int)
 	}
 	mut diffs := 0
 	mut out := ''
-	for j in 0..vals.len {
+	for j in 0 .. vals.len {
 		got := math.f32_from_bits(binary.little_endian_u32(rb[j * 4..j * 4 + 4]))
 		if got != vals[j] {
 			diffs += 1
@@ -1470,7 +1523,7 @@ fn (mut m Qwen4ExpModel) probe_logits(logits voidptr, vocab int) {
 	mut nonfinite := 0
 	mut amax := f32(0)
 	mut amax_i := 0
-	for j in 0..vocab {
+	for j in 0 .. vocab {
 		bits := binary.little_endian_u32(buf[j * 4..j * 4 + 4])
 		// exponent all-ones ⇒ NaN or Inf (bit-exact finiteness test, no libm dep)
 		if (bits & 0x7F800000) == 0x7F800000 {
@@ -1524,7 +1577,7 @@ fn (m &Qwen4ExpModel) tap_selected(stage string) bool {
 		// General single-'*' glob: `prefix*suffix` (covers leading/trailing-only
 		// wildcards too, e.g. `L*:boundary_hidden` for whole-population bisection).
 		mut si := -1
-		for i in 0..pat.len {
+		for i in 0 .. pat.len {
 			if pat[i] == u8(`*`) {
 				si = i
 				break
@@ -1678,9 +1731,21 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 	}
 	if has_qsa && m.kv_bufs.qsa_k_pooled != unsafe { nil } {
 		if lw.idx_qk_lin.w != unsafe { nil } {
-			idx_h := if m.manifest.cfg.indexer_n_heads > 0 { m.manifest.cfg.indexer_n_heads } else { 4 }
-			idx_kvh := if m.manifest.cfg.indexer_kv_heads > 0 { m.manifest.cfg.indexer_kv_heads } else { 1 }
-			idx_hd := if m.manifest.cfg.indexer_head_dim > 0 { m.manifest.cfg.indexer_head_dim } else { 128 }
+			idx_h := if m.manifest.cfg.indexer_n_heads > 0 {
+				m.manifest.cfg.indexer_n_heads
+			} else {
+				4
+			}
+			idx_kvh := if m.manifest.cfg.indexer_kv_heads > 0 {
+				m.manifest.cfg.indexer_kv_heads
+			} else {
+				1
+			}
+			idx_hd := if m.manifest.cfg.indexer_head_dim > 0 {
+				m.manifest.cfg.indexer_head_dim
+			} else {
+				128
+			}
 			idx_out := (idx_h + idx_kvh) * idx_hd
 			_ = m.run_linear(m.act.normed, lw.idx_qk_lin, m.act.up_buf, rows, hidden_dim, idx_out)
 			if lw.idx_q_norm_w != unsafe { nil } {
@@ -1805,24 +1870,64 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 	} else {
 		32768
 	}
-	theta := if m.manifest.cfg.rope_theta > 1.0 { m.manifest.cfg.rope_theta } else { f32(1000000.0) }
+	theta := if m.manifest.cfg.rope_theta > 1.0 {
+		m.manifest.cfg.rope_theta
+	} else {
+		f32(1000000.0)
+	}
 	sm_scale := f32(1.0 / math.sqrt(f64(head_dim)))
-	is_dense_arch := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
+	is_dense_arch := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in [
+		'qwen3',
+		'qwen2',
+		'llama',
+	]
 	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
-	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 { m.manifest.cfg.moe_intermediate_size } else { inter_dim }
-	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 { m.manifest.cfg.shared_expert_intermediate_size } else { moe_inter_dim }
-	gdn_k_heads := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	gdn_v_heads := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	gdn_k_dim := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	gdn_v_dim := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 {
+		m.manifest.cfg.moe_intermediate_size
+	} else {
+		inter_dim
+	}
+	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 {
+		m.manifest.cfg.shared_expert_intermediate_size
+	} else {
+		moe_inter_dim
+	}
+	gdn_k_heads := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	gdn_v_heads := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	gdn_k_dim := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	gdn_v_dim := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	gdn_is_sig := if m.manifest.cfg.output_gate_type == 'sigmoid' { i32(1) } else { i32(0) }
 	gdn_total := m.manifest.cfg.gdn_layer_count() // ABI v2: layer-term modulus for state strides
-	gdn_group := if gdn_k_heads > 0 && gdn_v_heads % gdn_k_heads == 0 { gdn_v_heads / gdn_k_heads } else { -1 }
+	gdn_group := if gdn_k_heads > 0 && gdn_v_heads % gdn_k_heads == 0 {
+		gdn_v_heads / gdn_k_heads
+	} else {
+		-1
+	}
 	slot0 := if batch.slot_ids.len > 0 { batch.slot_ids[0] } else { 0 }
 
 	for i, l in m.layers {
-		lw := if i < m.layer_weights.len { m.layer_weights[i] } else { LayerRuntimeWeights{ idx: i, kind: l.kind } }
+		lw := if i < m.layer_weights.len {
+			m.layer_weights[i]
+		} else {
+			LayerRuntimeWeights{ idx: i, kind: l.kind }
+		}
 		unit_bias := if !is_dense_arch && l.kind == .qsa_full_attention { i32(1) } else { i32(0) }
 
 		// Boot #6 intra-layer HC-chain taps (JA, PM dispatch R-0): full
@@ -2080,16 +2185,36 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	bsz := if batch.seq_lens.len > 0 { batch.seq_lens.len } else { 1 }
 	rows := batch.token_ids.len
 	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 { m.manifest.cfg.num_attention_heads } else { 16 }
-	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 { m.manifest.cfg.num_key_value_heads } else { 4 }
+	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 {
+		m.manifest.cfg.num_attention_heads
+	} else {
+		16
+	}
+	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 {
+		m.manifest.cfg.num_key_value_heads
+	} else {
+		4
+	}
 	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
 	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
-	inter_dim := if m.manifest.cfg.intermediate_size > 0 { m.manifest.cfg.intermediate_size } else { hidden_dim * 3 }
+	inter_dim := if m.manifest.cfg.intermediate_size > 0 {
+		m.manifest.cfg.intermediate_size
+	} else {
+		hidden_dim * 3
+	}
 	num_experts := if m.manifest.cfg.num_experts > 0 { m.manifest.cfg.num_experts } else { 128 }
-	top_k := if m.manifest.cfg.num_experts_per_tok > 0 { m.manifest.cfg.num_experts_per_tok } else { 8 }
+	top_k := if m.manifest.cfg.num_experts_per_tok > 0 {
+		m.manifest.cfg.num_experts_per_tok
+	} else {
+		8
+	}
 	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 151936 }
 	passes := if batch.loop_passes > 0 { batch.loop_passes } else { m.loop_state.configured_passes }
-	is_dense_arch := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in ['qwen3', 'qwen2', 'llama']
+	is_dense_arch := m.manifest.cfg.linear_num_value_heads == 0 && m.manifest.cfg.model_type in [
+		'qwen3',
+		'qwen2',
+		'llama',
+	]
 	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
 	slot0 := if batch.slot_ids.len > 0 { batch.slot_ids[0] } else { 0 }
@@ -2148,16 +2273,32 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 
 	bucket := if !batch.is_prefill { m.graph_runner.select_bucket(rows) } else { 0 }
 	gkey := cuda.GraphBucketKey{
-		bucket_rows: if bucket > 0 { bucket } else { rows }
+		bucket_rows:   if bucket > 0 { bucket } else { rows }
 		max_seq_pages: m.graph_runner.max_seq_pages
-		rows: if batch.dev_extents && rows > 1 { rows } else { 0 }
+		rows:          if batch.dev_extents && rows > 1 { rows } else { 0 }
 	}
 	mut entry := m.graph_runner.get_or_alloc(gkey)!
-	mut seq_host := if batch.seq_lens.len > 0 { batch.seq_lens.clone() } else { []i32{len: bsz, init: i32(rows)} }
-	mut bt_host := if batch.block_table.len > 0 { batch.block_table.clone() } else { []i32{len: bsz, init: i32(index)} }
-	mut slot_host := if batch.slot_ids.len > 0 { batch.slot_ids.clone() } else { []i32{len: bsz, init: i32(0)} }
+	mut seq_host := if batch.seq_lens.len > 0 {
+		batch.seq_lens.clone()
+	} else {
+		[]i32{len: bsz, init: i32(rows)}
+	}
+	mut bt_host := if batch.block_table.len > 0 {
+		batch.block_table.clone()
+	} else {
+		[]i32{len: bsz, init: i32(index)}
+	}
+	mut slot_host := if batch.slot_ids.len > 0 {
+		batch.slot_ids.clone()
+	} else {
+		[]i32{len: bsz, init: i32(0)}
+	}
 	if !batch.dry_run && cuda.is_cuda_enabled() {
-		mut pos_host := if batch.positions.len > 0 { batch.positions.clone() } else { []i32{len: rows, init: i32(index)} }
+		mut pos_host := if batch.positions.len > 0 {
+			batch.positions.clone()
+		} else {
+			[]i32{len: rows, init: i32(index)}
+		}
 		mut tok_host := []i32{len: rows, init: i32(batch.token_ids[index])}
 		entry.desc.active_rows = i32(bsz)
 		entry.desc.extra_tokens = i32(batch.extra_tokens)
@@ -2371,7 +2512,11 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			trace << 'final:es_rmsnorm_f16+lm_head+cast_f16_to_f32+es_sample_top_k_p(rows=${sample_rows},vocab=${vocab_size},top_k=${batch.top_k},top_p=${batch.top_p})'
 		}
 	} else if m.act.logits != unsafe { nil } && m.act.d_out_tokens != unsafe { nil } {
-		final_eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
+		final_eps := if m.manifest.cfg.rms_norm_eps > 0 {
+			m.manifest.cfg.rms_norm_eps
+		} else {
+			f32(1e-6)
+		}
 		last_hidden := unsafe { voidptr(u64(m.act.hidden) + u64(sample_start) * u64(hidden_dim) * 2) }
 		mut head_in := voidptr(last_hidden)
 		// Boot-#5 bisect: trunk-end hidden feeding the final norm (QA required
@@ -2398,13 +2543,13 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		m.tap_stage('final:head_in', head_in, sample_rows, hidden_dim, false)!
 		if m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } {
 			lm_lin := LinearTensor{
-				w: m.act.lm_head_w
-				sc: m.act.lm_head_sc
-				suh: m.act.lm_head_suh
-				svh: m.act.lm_head_svh
-				is_exl3: m.act.lm_head_exl3
-				bpw: m.act.lm_head_bpw
-				cb: m.act.lm_head_cb
+				w:         m.act.lm_head_w
+				sc:        m.act.lm_head_sc
+				suh:       m.act.lm_head_suh
+				svh:       m.act.lm_head_svh
+				is_exl3:   m.act.lm_head_exl3
+				bpw:       m.act.lm_head_bpw
+				cb:        m.act.lm_head_cb
 				global_sc: m.act.lm_head_gsc
 			}
 			rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, sample_rows, hidden_dim, vocab_size)
@@ -2442,19 +2587,19 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	}
 
 	return ForwardResult{
-		next_tokens: out_toks
-		logprobs: out_lps
+		next_tokens:     out_toks
+		logprobs:        out_lps
 		layers_executed: m.layers.len * passes
-		gdn_steps: total_gdn
-		qsa_steps: total_qsa
-		moe_steps: total_moe
-		gr_mix_steps: total_gr
+		gdn_steps:       total_gdn
+		qsa_steps:       total_qsa
+		moe_steps:       total_moe
+		gr_mix_steps:    total_gr
 		loop_passes_run: passes
-		graph_bucket: bucket
-		graph_replayed: replayed
-		ple_hits: ple_hits
-		ple_reads: ple_reads
-		trace_ops: trace
+		graph_bucket:    bucket
+		graph_replayed:  replayed
+		ple_hits:        ple_hits
+		ple_reads:       ple_reads
+		trace_ops:       trace
 	}
 }
 
@@ -2464,14 +2609,34 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	}
 	bsz := if prev_tokens.len > 0 { prev_tokens.len } else { 1 }
 	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 { m.manifest.cfg.num_attention_heads } else { 16 }
-	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 { m.manifest.cfg.num_key_value_heads } else { 4 }
+	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 {
+		m.manifest.cfg.num_attention_heads
+	} else {
+		16
+	}
+	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 {
+		m.manifest.cfg.num_key_value_heads
+	} else {
+		4
+	}
 	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
 	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
-	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 { m.manifest.cfg.moe_intermediate_size } else { 640 }
-	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 { m.manifest.cfg.shared_expert_intermediate_size } else { moe_inter_dim }
+	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 {
+		m.manifest.cfg.moe_intermediate_size
+	} else {
+		640
+	}
+	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 {
+		m.manifest.cfg.shared_expert_intermediate_size
+	} else {
+		moe_inter_dim
+	}
 	num_experts := if m.manifest.cfg.num_experts > 0 { m.manifest.cfg.num_experts } else { 512 }
-	top_k := if m.manifest.cfg.num_experts_per_tok > 0 { m.manifest.cfg.num_experts_per_tok } else { 10 }
+	top_k := if m.manifest.cfg.num_experts_per_tok > 0 {
+		m.manifest.cfg.num_experts_per_tok
+	} else {
+		10
+	}
 	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
 	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
 	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 {
@@ -2481,7 +2646,11 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	} else {
 		32768
 	}
-	theta := if m.manifest.cfg.rope_theta > 1.0 { m.manifest.cfg.rope_theta } else { f32(10000000.0) }
+	theta := if m.manifest.cfg.rope_theta > 1.0 {
+		m.manifest.cfg.rope_theta
+	} else {
+		f32(10000000.0)
+	}
 	sm_scale := f32(1.0 / math.sqrt(f64(head_dim)))
 	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
@@ -2496,17 +2665,17 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	}
 
 	gkey := cuda.GraphBucketKey{
-		bucket_rows: m.graph_runner.select_bucket(bsz)
+		bucket_rows:   m.graph_runner.select_bucket(bsz)
 		max_seq_pages: m.graph_runner.max_seq_pages
 	}
 	mut desc_val := C.EsGraphDesc{
-		active_rows: i32(bsz)
-		bucket_rows: i32(if gkey.bucket_rows > 0 { gkey.bucket_rows } else { bsz })
-		max_seq_pages: i32(m.graph_runner.max_seq_pages)
-		extra_tokens: 1
+		active_rows:     i32(bsz)
+		bucket_rows:     i32(if gkey.bucket_rows > 0 { gkey.bucket_rows } else { bsz })
+		max_seq_pages:   i32(m.graph_runner.max_seq_pages)
+		extra_tokens:    1
 		d_cache_seqlens: m.kv_bufs.d_seqlens
-		d_block_table: m.kv_bufs.d_block_table
-		d_row_ids: m.kv_bufs.d_slots
+		d_block_table:   m.kv_bufs.d_block_table
+		d_row_ids:       m.kv_bufs.d_slots
 	}
 	if entry := m.graph_runner.entries[gkey.str_key()] {
 		desc_val = entry.desc
@@ -2591,32 +2760,56 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			}
 
 			// 2. Collapse mtp_streams_f32 (or trunk stream tap) -> pre_fc_norm_hidden -> fc_hidden -> expand + add fc_embedding
+			// Product geometry (pre_fc_norm_hidden carries hc_mult * hidden weights): grouped
+			// per-stream RMSNorm directly on streams_f32 (f16 cast fused), fc_hidden over all
+			// bsz * hc_mult stream rows, broadcast fc_embedding add per stream. No collapse/expand.
+			grouped_pfh := m.mtp_head.pre_fc_norm_hidden_len > 0 && m.mtp_head.pre_fc_norm_hidden_len == hc_mult * hidden_dim && m.mtp_head.streams_f32 != unsafe { nil } && m.mtp_head.normed_streams_f16 != unsafe { nil } && m.mtp_head.pre_fc_norm_hidden_w != unsafe { nil }
+			if grouped_pfh {
+				rc_ng := cuda.rmsnorm_grouped_f32_f16(m.mtp_head.streams_f32, m.mtp_head.pre_fc_norm_hidden_w, m.mtp_head.normed_streams_f16, i32(bsz * hc_mult), i32(hc_mult), i32(hidden_dim), eps, 1, m.streams.compute)
+				if rc_ng != 0 {
+					return error('mtp grouped pre_fc_norm_hidden failed: rc=${rc_ng}')
+				}
+				rc_fh_g := m.run_linear(m.mtp_head.normed_streams_f16, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, bsz * hc_mult, hidden_dim, hidden_dim)
+				if rc_fh_g != 0 {
+					return error('mtp grouped fc_hidden failed: rc=${rc_fh_g}')
+				}
+				rc_ct := cuda.cast_f16_to_f32(m.mtp_head.next_hidden, m.mtp_head.streams_f32, i32(bsz * hc_mult * hidden_dim), m.streams.compute)
+				if rc_ct != 0 {
+					return error('mtp grouped fc cast failed: rc=${rc_ct}')
+				}
+				rc_add_g := cuda.gr_apply_f32(m.mtp_head.streams_f32, m.mtp_head.tok_emb_buf, m.mtp_head.ones_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+				if rc_add_g != 0 {
+					return error('mtp grouped stream embed add failed: rc=${rc_add_g}')
+				}
+			}
 			mut h_in := cur_hidden
-			if m.mtp_head.mixer_hc_norm_w != unsafe { nil } && m.mtp_head.streams_f32 != unsafe { nil } {
+			if !grouped_pfh && m.mtp_head.mixer_hc_norm_w != unsafe { nil } && m.mtp_head.streams_f32 != unsafe { nil } {
 				rc_col := cuda.hc_collapse_f16(m.mtp_head.streams_f32, m.mtp_head.mixer_hc_norm_w, m.mtp_head.mixer_hc_down_w, m.mtp_head.mixer_hc_up_w, eps, m.act.residual, i32(bsz), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
 				if rc_col == 0 {
 					h_in = m.act.residual
 				}
 			}
-			if m.mtp_head.pre_fc_norm_hidden_w != unsafe { nil } && h_in != unsafe { nil } {
-				rc_nh := cuda.rmsnorm_f16(h_in, m.mtp_head.pre_fc_norm_hidden_w, unsafe { nil }, m.act.normed, i32(bsz), i32(hidden_dim), eps, 0, 1, m.streams.compute)
-				if rc_nh != 0 {
-					return error('mtp pre_fc_norm_hidden failed: rc=${rc_nh}')
+			if !grouped_pfh {
+				if m.mtp_head.pre_fc_norm_hidden_w != unsafe { nil } && h_in != unsafe { nil } {
+					rc_nh := cuda.rmsnorm_f16(h_in, m.mtp_head.pre_fc_norm_hidden_w, unsafe { nil }, m.act.normed, i32(bsz), i32(hidden_dim), eps, 0, 1, m.streams.compute)
+					if rc_nh != 0 {
+						return error('mtp pre_fc_norm_hidden failed: rc=${rc_nh}')
+					}
+				} else if h_in != unsafe { nil } {
+					cuda.memcpy_async(m.act.normed, h_in, u64(bsz) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
 				}
-			} else if h_in != unsafe { nil } {
-				cuda.memcpy_async(m.act.normed, h_in, u64(bsz) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
-			}
-			rc_fh := m.run_linear(m.act.normed, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, bsz, hidden_dim, hidden_dim)
-			if rc_fh != 0 {
-				return error('mtp fc_hidden failed: rc=${rc_fh}')
-			}
-			rc_ex := cuda.hc_expand_f32(m.mtp_head.next_hidden, m.mtp_head.streams_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
-			if rc_ex != 0 {
-				return error('mtp hc_expand_f32 failed: rc=${rc_ex}')
-			}
-			rc_add_e := cuda.gr_apply_f32(m.mtp_head.streams_f32, m.mtp_head.tok_emb_buf, m.mtp_head.ones_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
-			if rc_add_e != 0 {
-				return error('mtp stream embed add failed: rc=${rc_add_e}')
+				rc_fh := m.run_linear(m.act.normed, m.mtp_head.fc_hidden_lin, m.mtp_head.next_hidden, bsz, hidden_dim, hidden_dim)
+				if rc_fh != 0 {
+					return error('mtp fc_hidden failed: rc=${rc_fh}')
+				}
+				rc_ex := cuda.hc_expand_f32(m.mtp_head.next_hidden, m.mtp_head.streams_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+				if rc_ex != 0 {
+					return error('mtp hc_expand_f32 failed: rc=${rc_ex}')
+				}
+				rc_add_e := cuda.gr_apply_f32(m.mtp_head.streams_f32, m.mtp_head.tok_emb_buf, m.mtp_head.ones_f32, i32(bsz), i32(hidden_dim), i32(hc_mult), m.streams.compute)
+				if rc_add_e != 0 {
+					return error('mtp stream embed add failed: rc=${rc_add_e}')
+				}
 			}
 
 			// 3. Execute mtp.layers.0 (4-stream HC -> QSA full attention + sigmoid gate -> HC apply -> HC mix -> 512-expert MoE + shared -> HC apply)
@@ -2657,13 +2850,13 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			}
 			if m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } && m.mtp_head.logits_buf != unsafe { nil } && m.mtp_head.draft_tok_buf != unsafe { nil } {
 				lm_lin := LinearTensor{
-					w: m.act.lm_head_w
-					sc: m.act.lm_head_sc
-					suh: m.act.lm_head_suh
-					svh: m.act.lm_head_svh
-					is_exl3: m.act.lm_head_exl3
-					bpw: m.act.lm_head_bpw
-					cb: m.act.lm_head_cb
+					w:         m.act.lm_head_w
+					sc:        m.act.lm_head_sc
+					suh:       m.act.lm_head_suh
+					svh:       m.act.lm_head_svh
+					is_exl3:   m.act.lm_head_exl3
+					bpw:       m.act.lm_head_bpw
+					cb:        m.act.lm_head_cb
 					global_sc: m.act.lm_head_gsc
 				}
 				if !dry_run {
@@ -2714,8 +2907,8 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 
 	return MtpDraftResult{
 		draft_tokens: drafts
-		steps_run: num_drafts
-		trace_ops: trace
+		steps_run:    num_drafts
+		trace_ops:    trace
 	}
 }
 
@@ -2723,10 +2916,26 @@ pub fn (mut m Qwen4ExpModel) commit_gdn_stage(bsz int, dry_run bool) ! {
 	if dry_run {
 		return
 	}
-	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-	hvd := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+	lkh := if m.manifest.cfg.linear_num_key_heads > 0 {
+		m.manifest.cfg.linear_num_key_heads
+	} else {
+		16
+	}
+	lvh := if m.manifest.cfg.linear_num_value_heads > 0 {
+		m.manifest.cfg.linear_num_value_heads
+	} else {
+		48
+	}
+	hkd := if m.manifest.cfg.linear_key_head_dim > 0 {
+		m.manifest.cfg.linear_key_head_dim
+	} else {
+		128
+	}
+	hvd := if m.manifest.cfg.linear_value_head_dim > 0 {
+		m.manifest.cfg.linear_value_head_dim
+	} else {
+		128
+	}
 	group := if lkh > 0 && lvh % lkh == 0 { lvh / lkh } else { -1 }
 	// ABI v2 mode 3: stage->base commit over all (layer, slot) pairs internally;
 	// qkv/out/gate pointers are unused and validated nullable in this mode.

@@ -91,6 +91,7 @@ fn C.es_embed_lookup_f16(d_token_ids &i32, embed_w voidptr, out voidptr, rows i3
 fn C.es_residual_add_f16(dst voidptr, addend voidptr, elems i32, stream voidptr) int
 fn C.es_gate_scaled_residual_add_f16(dst voidptr, addend voidptr, gate_row &f32, rows i32, hidden_dim i32, stream voidptr) int
 fn C.es_rmsnorm_per_head_f16(x voidptr, weight voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, stream voidptr) int
+fn C.es_rmsnorm_grouped_f32_f16(x voidptr, weight voidptr, out voidptr, rows_total i32, num_groups i32, group_dim i32, eps f32, unit_offset i32, stream voidptr) int
 fn C.es_cast_f16_to_f32(src voidptr, dst &f32, elems i32, stream voidptr) int
 fn C.es_hc_expand_f32(x_f16 voidptr, streams_f32 &f32, rows i32, hidden_dim i32, hc_mult i32, stream voidptr) int
 fn C.es_gr_mix_f32(streams_f32 &f32, hc_norm_w voidptr, down_w voidptr, up_w voidptr, inject_w voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream voidptr) int
@@ -231,14 +232,14 @@ pub fn new_stream_pair() StreamPair {
 		C.cudaEventCreateWithFlags(&ev, 2)
 		return StreamPair{
 			compute: c_st
-			dma: d_st
-			dma_ev: ev
+			dma:     d_st
+			dma_ev:  ev
 		}
 	}
 	return StreamPair{
 		compute: unsafe { nil }
-		dma: unsafe { nil }
-		dma_ev: unsafe { nil }
+		dma:     unsafe { nil }
+		dma_ev:  unsafe { nil }
 	}
 }
 
@@ -402,6 +403,10 @@ pub fn rmsnorm_per_head_f16(x voidptr, weight voidptr, rows i32, num_heads i32, 
 	return C.es_rmsnorm_per_head_f16(x, weight, rows, num_heads, head_dim, eps, unit_offset, stream)
 }
 
+pub fn rmsnorm_grouped_f32_f16(x voidptr, weight voidptr, out voidptr, rows_total i32, num_groups i32, group_dim i32, eps f32, unit_offset i32, stream Stream) int {
+	return C.es_rmsnorm_grouped_f32_f16(x, weight, out, rows_total, num_groups, group_dim, eps, unit_offset, stream)
+}
+
 pub fn cast_f16_to_f32(src voidptr, dst &f32, elems i32, stream Stream) int {
 	return C.es_cast_f16_to_f32(src, dst, elems, stream)
 }
@@ -481,9 +486,9 @@ pub fn new_graph_bucket_runner(buckets []int, max_seq_pages int) GraphBucketRunn
 	mut sorted := buckets.clone()
 	sorted.sort()
 	return GraphBucketRunner{
-		buckets: sorted
+		buckets:       sorted
 		max_seq_pages: max_seq_pages
-		entries: map[string]GraphBucketEntry{}
+		entries:       map[string]GraphBucketEntry{}
 	}
 }
 
@@ -511,18 +516,18 @@ pub fn (mut r GraphBucketRunner) get_or_alloc(key GraphBucketKey) !&GraphBucketE
 			d_rows = &i32(malloc_device(u64(key.bucket_rows) * 4)!)
 		}
 		r.entries[sk] = GraphBucketEntry{
-			key: key
-			desc: C.EsGraphDesc{
-				active_rows: 0
-				bucket_rows: i32(key.bucket_rows)
-				max_seq_pages: i32(key.max_seq_pages)
-				extra_tokens: 1
+			key:          key
+			desc:         C.EsGraphDesc{
+				active_rows:     0
+				bucket_rows:     i32(key.bucket_rows)
+				max_seq_pages:   i32(key.max_seq_pages)
+				extra_tokens:    1
 				d_cache_seqlens: d_seqlens
-				d_block_table: d_table
-				d_row_ids: d_rows
+				d_block_table:   d_table
+				d_row_ids:       d_rows
 			}
 			host_seqlens: []i32{len: key.bucket_rows}
-			host_table: []i32{len: key.bucket_rows * key.max_seq_pages}
+			host_table:   []i32{len: key.bucket_rows * key.max_seq_pages}
 			host_row_ids: []i32{len: key.bucket_rows}
 		}
 	}

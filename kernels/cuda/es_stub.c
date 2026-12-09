@@ -276,6 +276,15 @@ es_status_t es_rmsnorm_per_head_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_rmsnorm_grouped_f32_f16(
+    const void* x, const void* weight, void* out_f16, int32_t rows_total,
+    int32_t num_groups, int32_t group_dim, float eps, int32_t unit_offset,
+    es_stream_t stream) {
+    (void)x; (void)weight; (void)out_f16; (void)rows_total;
+    (void)num_groups; (void)group_dim; (void)eps; (void)unit_offset; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_cast_f16_to_f32(
     const void* src, float* dst, int32_t elems, es_stream_t stream) {
     (void)src; (void)dst; (void)elems; (void)stream;
