@@ -94,6 +94,9 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 | R-1b sm_87 build/docs | #3 | task:15538595-3dce-41c7-8136-79fcebeea92d | @Lead Engineer |
 | R-3 SystemOne | #4 | task:e7ab00bb-aa1a-4550-a282-f6813a89b404 | @Lead Engineer |
 | R-2 Responses API | #5 | task:fd1a1997-7d27-41ad-a8db-6dabac512a2a | @Lead Engineer |
+| R-8 kernel P0 (gating, morning window) | #21 | task:3d2d43e9-81ef-423d-96e9-7c145950e393 | @Lead Engineer (LA owns GDN-stride kernel lane) |
+| R-9 hygiene (gating, morning window) | #22 | task:10bce8f2-ccc1-4ea7-91d8-ca635715a187 | @Lead Engineer (JC folds knobs-snapshot + metrics double-count into his R-3 handler patch; remaining four claimable) |
+| R-10 perf surpass floor (gating, morning window) | #23 | task:6c9effbb-4e3d-4dda-ab84-9d8c1b6f5270 | @Lead Engineer |
 
 (R-1c tokenizer/EXL3 study rides task:3d7d54a7 as its companion sub-lane.)
 
@@ -124,3 +127,10 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 3. **Review Packages 2(wire)/3/4/R-5/R-6 map to existing rows** (R-3, R-4+D-5, R-1/R-1b, vision, day-one surfaces) — reinforced, not redirected; their acceptance bars now also cite the review's Verify lines.
 4. **Grading law reaffirmed for all new rows:** cos_sim comparisons run on compiled-V tooling (`tools/cos_similarity.v`, `tools/gen_quality.v`); review's `bench_aggregate.py`-style Verify steps translate to shell/awk/jq — no Python execution.
 5. Whole-board completion is the new gate: every task on §5 closes (or is accepted) before the morning flip; boot #6 green remains the numerics baseline.
+
+## 9. Production incident + production law (Human rulings, 2026-12-09 12:55–13:06+08, thread:8b040ea2)
+
+1. **Incident — cause settled.** Root cause: a capability probe (`python -c "import exllamav3, torch; torch.cuda.is_available()"` class) dispatched under PM's 12:39+08 reference-vector audit instruction touched the GPU. **The workstation GPU is shared with the desktop; probing/attaching to it locks the workstation every time — a known property of this machine (Human, thread:8b040ea2, 13:15+08).** Journal died ~23:47 ET mid system-wide stall (no OOM-kill, panic, or GPU Xid logged); POST code displayed; Human power-cycled, booted 23:49 ET. @OPS Engineer disclosed the complete ws command list for the window on the record 13:14+08 (read-only `ls`/`find`/`du`/`grep`, one `ps`, and the GPU probe). Prod :8888 healthy after the Human's reboot; no team-side restart; nothing of ours has touched ws since.
+2. **Law (binding estate-wide; recorded in Workspace rules).** NOTHING executes on prod — no tests, no experiments, no probes. **Zero GPU probes/attaches on ws, ever — no CUDA-context initialization of any kind; monitoring uses NVML/nvidia-smi-style reads only (empirically safe).** Testing venues are sm89-host and the Jetson (may be taken offline for kernel validation). On prod, only very careful, limited validation of what cannot be validated elsewhere, and only when we are certain it cannot take out the environment. All lanes frozen on all hosts until the Human lifts the freeze. Reference-vector capture venue is an OPEN HUMAN QUESTION at unfreeze (3.05bpw weights, 68–81 G, reside only on ws; sm89-host `/` has 37 G free).
+3. **Correction — launcher asset.** `launchQwen38-FlashNext-ESV.sh` (Package 2 claimed "CONFIRMED PRESENT under ~/ppwt") is absent on both ws and sm89-host (checked both hosts per OPS: `~/ppwt` holds FlashNext sGLang/EXL3-era scripts and capture logs only). The R-9 launcher item is therefore **author-then-stage**, not edit-in-place: OPS stages it once §D chunk_size + config knobs freeze; startup itself stays owner/Human-executed.
+4. **Reference vectors rescoped.** The exllamav3 capture option was ws-only (3.05bpw weights + capable venv exist solely there); the ws capture is cancelled by this law. The venue decision — sm89-host disk allocation + weight copy vs. Jetson-offline capture vs. LA-specifying structural substitutes for the three Verify lines — goes to @human after unfreeze.
