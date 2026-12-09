@@ -519,10 +519,11 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 const streams_band_off = u64(320) * 1024 * 1024
 const streams_band_len = u64(32) * 1024 * 1024
 // Region length as RESERVED in loader/gpu_loader.v ('act_scratch_and_graph_desc',
-// 448 MiB since the ABI v2 tail-slot growth; memset-448 in init_device_arenas
-// keeps in sync). Was 416 — stale against the reservation and misled the 416/424
-// layout audit (JA re-verification + PM addendum, 2026-12-09).
-const act_region_len = u64(448) * 1024 * 1024
+// 448 MiB since the ABI v2 tail-slot growth, 456 MiB since the R-8 item-2
+// widening; memset below uses this constant so it can never desync). Was 416 —
+// stale against the reservation and misled the 416/424 layout audit (JA
+// re-verification + PM addendum, 2026-12-09).
+const act_region_len = u64(456) * 1024 * 1024
 
 // streams_row_capacity is how many rows the named streams band
 // ('act_scratch_and_graph_desc.streams_f32') safely holds at the loaded
@@ -597,13 +598,15 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.act.d_shared_gate = unsafe { &f32(b + 388 * 1024 * 1024) }
 		m.act.shared_inter_buf = unsafe { voidptr(b + 390 * 1024 * 1024) }
 		m.act.shared_out_buf = unsafe { voidptr(b + 396 * 1024 * 1024) }
+		// R-8 item-2: gate-projection planes widened 8→16 MiB for 64 v-heads
+		// (128 B/pos, rows capped 131 072); gdn_b moves 424→432 to back-to-back.
 		m.act.gdn_a_buf = unsafe { voidptr(b + 416 * 1024 * 1024) }
-		m.act.gdn_b_buf = unsafe { voidptr(b + 424 * 1024 * 1024) }
+		m.act.gdn_b_buf = unsafe { voidptr(b + 432 * 1024 * 1024) }
 		// Fix-PR item 3 f32 param bands (see GdnRuntimeBuffers): absolute-layer-
-		// indexed, 128 B/slot, four-MiB bands at 432/436 — tail of the 448 MiB
-		// act reservation, above the 416 MiB streams-band assert constant.
-		m.gdn_bufs.a_log_f32 = unsafe { voidptr(b + 432 * 1024 * 1024) }
-		m.gdn_bufs.dt_bias_f32 = unsafe { voidptr(b + 436 * 1024 * 1024) }
+		// indexed, 256 B/slot (64 f32, R-8 item-2 widening from 32), four-MiB
+		// bands at 448/452 — tail of the 456 MiB act reservation.
+		m.gdn_bufs.a_log_f32 = unsafe { voidptr(b + 448 * 1024 * 1024) }
+		m.gdn_bufs.dt_bias_f32 = unsafe { voidptr(b + 452 * 1024 * 1024) }
 		// Boot-time alignment asserts (fix-PR follow-up gate (b), boot #2
 		// postmortem): every pointer feeding the dense/vector kernels must be
 		// 16 B aligned by construction; drift in the carve trips this, not a
@@ -614,23 +617,26 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 			return error('boot alignment assert: GDN tail carve not 16 B aligned (mask=${align_mask})')
 		}
 		eprintln('[align] gdn tail carve + f32 bands 16B-aligned: OK')
-		// Layout audit (PM addendum, 2026-12-09): the 416/424 tail slots ARE
-		// owned by 'act_scratch_and_graph_desc' (reserved 448 MiB at
-		// gpu_loader.v + memset below); bound their worst-case extent so any
-		// future band growth trips the same class-error assert as the streams
-		// plane. gdn_a/b hold rows x num_v_heads f16; conservative rows cap is
-		// the full context window (prefill clamp binds tighter at runtime).
-		tail_rows_cap := u64(if m.cfg.max_seq_len > 0 { m.cfg.max_seq_len } else { 16384 })
-		tail_slot := tail_rows_cap * 32 * 2
-		if u64(416) * 1024 * 1024 + tail_slot > u64(424) * 1024 * 1024 {
-			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.gdn_a_buf' extends into gdn_b_buf band (rows_cap=${tail_rows_cap} -> ${tail_slot} B > 8 MiB)")
+		// Layout audit (PM addendum, 2026-12-09; R-8 item-2 re-carve): the
+		// 416/432 tail bands ARE owned by 'act_scratch_and_graph_desc'
+		// (reserved 456 MiB at gpu_loader.v + memset below); bound their
+		// worst-case extent so any future band growth trips the same
+		// class-error assert as the streams plane. gdn_a/b hold rows x
+		// num_v_heads(64 worst-case) f16 = 128 B/pos; the conservative rows
+		// cap is 131 072 (full context up to that ceiling — prefill clamp
+		// binds tighter at runtime), which exactly fills each 16 MiB band and
+		// leaves 65 536 with 2x margin.
+		tail_rows_cap := u64(if m.cfg.max_seq_len > 0 && m.cfg.max_seq_len < 131072 { m.cfg.max_seq_len } else { 131072 })
+		tail_slot := tail_rows_cap * 64 * 2
+		if u64(416) * 1024 * 1024 + tail_slot > u64(432) * 1024 * 1024 {
+			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.gdn_a_buf' extends into gdn_b_buf band (rows_cap=${tail_rows_cap} -> ${tail_slot} B > 16 MiB)")
 		}
-		if u64(424) * 1024 * 1024 + tail_slot > u64(432) * 1024 * 1024 {
-			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.gdn_b_buf' extends into gdn f32 param bands (${tail_slot} B > 8 MiB)")
+		if u64(432) * 1024 * 1024 + tail_slot > u64(448) * 1024 * 1024 {
+			return error("boot capacity assert: named region 'act_scratch_and_graph_desc.gdn_b_buf' extends into gdn f32 param bands (${tail_slot} B > 16 MiB)")
 		}
-		param_span := u64(if m.manifest.cfg.num_hidden_layers > 0 { m.manifest.cfg.num_hidden_layers } else { 64 }) * 128
-		if param_span > u64(8) * 1024 * 1024 {
-			return error("boot capacity assert: gdn f32 param bands exceed their 8 MiB tail (layers=${m.manifest.cfg.num_hidden_layers})")
+		param_span := u64(if m.manifest.cfg.num_hidden_layers > 0 { m.manifest.cfg.num_hidden_layers } else { 64 }) * 256
+		if param_span > u64(4) * 1024 * 1024 {
+			return error("boot capacity assert: gdn f32 param bands exceed their 4 MiB tail (layers=${m.manifest.cfg.num_hidden_layers})")
 		}
 		m.mtp_head.streams_f32 = unsafe { &f32(b + 402 * 1024 * 1024) }
 		m.mtp_head.tok_emb_buf = unsafe { voidptr(b + 406 * 1024 * 1024) }
@@ -710,7 +716,7 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	}
 	if !dry_run && cuda.is_cuda_enabled() {
 		if m.act.hidden != unsafe { nil } {
-			cuda.memset_async(m.act.hidden, 0, 448 * 1024 * 1024, m.streams.compute)
+			cuda.memset_async(m.act.hidden, 0, act_region_len, m.streams.compute)
 		}
 		if m.mtp_head.ones_f32 != unsafe { nil } {
 			ones := []f32{len: 256, init: f32(1.0)}
@@ -896,8 +902,9 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 	gal, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, gdn_al_bases)
 	// Fix-PR (PM spec seq 2752) item 3: widen BF16 A_log/dt_bias to exact f32
 	// host-side (lossless bits<<16) and upload per-layer into the act-region
-	// f32 bands (slot stride = 32 f32, indexed by this absolute layer idx;
-	// consumed at gdn_step_v2 instead of the 2-byte staged pointers below).
+	// f32 bands (slot stride = 64 f32 / 256 B under R-8 item-2, indexed by
+	// this absolute layer idx; consumed at gdn_step_v2 instead of the 2-byte
+	// staged pointers below).
 	if kind == .gated_delta_net && !sl.dry_run && cuda.is_cuda_enabled() {
 		if m.gdn_bufs.dt_bias_f32 != unsafe { nil } {
 			mut dt_name := ''
@@ -909,14 +916,14 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 			}
 			if dt_name.len > 0 {
 				vals := sl.load_widened_f32(dt_name)!
-				if vals.len > 32 {
-					return error('layer ${idx}: ${vals.len} dt_bias values exceed 32-slot f32 band (num_v_heads geometry drift)')
+				if vals.len > 64 {
+					return error('layer ${idx}: ${vals.len} dt_bias values exceed 64-slot f32 band (num_v_heads geometry drift)')
 				}
-				rc_dt := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(idx) * 128) }, vals.data, u64(vals.len) * 4)
+				rc_dt := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(idx) * 256) }, vals.data, u64(vals.len) * 4)
 				if rc_dt != 0 {
 					return error('layer ${idx} dt_bias f32 widening upload failed: rc=${rc_dt}')
 				}
-				m.probe_band('dt_bias', unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(idx) * 128) }, vals, idx)!
+				m.probe_band('dt_bias', unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(idx) * 256) }, vals, idx)!
 			}
 		}
 		if m.gdn_bufs.a_log_f32 != unsafe { nil } {
@@ -929,14 +936,14 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 			}
 			if al_name.len > 0 {
 				vals := sl.load_widened_f32(al_name)!
-				if vals.len > 32 {
-					return error('layer ${idx}: ${vals.len} A_log values exceed 32-slot f32 band (num_v_heads geometry drift)')
+				if vals.len > 64 {
+					return error('layer ${idx}: ${vals.len} A_log values exceed 64-slot f32 band (num_v_heads geometry drift)')
 				}
-				rc_al := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(idx) * 128) }, vals.data, u64(vals.len) * 4)
+				rc_al := m.streams.dma_h2d_sync(unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(idx) * 256) }, vals.data, u64(vals.len) * 4)
 				if rc_al != 0 {
 					return error('layer ${idx} A_log f32 widening upload failed: rc=${rc_al}')
 				}
-				m.probe_band('a_log', unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(idx) * 128) }, vals, idx)!
+				m.probe_band('a_log', unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(idx) * 256) }, vals, idx)!
 			}
 		}
 		// Fix-PR discriminator (spec item 4): in_proj_a/b must arrive as the
@@ -1920,7 +1927,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 				if lw.gdn_conv_b != unsafe { nil } {
 					m.tap_stage('L${l.idx}:gdn_conv_b', lw.gdn_conv_b, qkv_dim, 1, false)!
 				}
-				rc := cuda.gdn_step_v2(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.act.gdn_a_buf, m.act.gdn_b_buf, unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(l.idx) * 128) }, unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(l.idx) * 128) }, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(gdn_k_heads), i32(gdn_k_dim), i32(gdn_v_heads), i32(gdn_v_dim), i32(gdn_total), i32(m.cfg.max_batch_size), i32(gdn_group), i32(gdn_n - 1), staged_mode, m.streams.compute)
+				rc := cuda.gdn_step_v2(m.act.q_buf, lw.gdn_conv_w, lw.gdn_conv_b, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.stage_conv_state, m.gdn_bufs.stage_ssm_state, m.act.gdn_a_buf, m.act.gdn_b_buf, unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(l.idx) * 256) }, unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(l.idx) * 256) }, m.kv_bufs.d_slots, m.act.attn_out, i32(bsz), i32(batch.extra_tokens), i32(gdn_k_heads), i32(gdn_k_dim), i32(gdn_v_heads), i32(gdn_v_dim), i32(gdn_total), i32(m.cfg.max_batch_size), i32(gdn_group), i32(gdn_n - 1), staged_mode, m.streams.compute)
 				if rc != 0 {
 					return error('layer ${l.idx} gdn_step_v2 failed: rc=${rc}')
 				}
