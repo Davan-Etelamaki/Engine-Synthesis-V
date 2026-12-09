@@ -212,6 +212,17 @@ pub mut:
 	// Slot space stays global (page_fp16_slot maps phys page -> slot); each layer
 	// reads/writes its own planes at base + kv_idx * layer_sk_stride.
 	layer_sk_stride u64
+	// R-8 item-4 (QSA indexer wiring): per-layer base stride into qsa_k_pooled.
+	// Before this stride existed every QSA layer pooled into one shared base and
+	// stomped the other layers' indexer views; striding mirrors the NVFP4 planes
+	// above (safe_kv_idx * layer_qsa_stride).
+	// qsa_indexer_ready is the load-time geometry/capacity gate stamped in the
+	// kv_pool init block: true only when the manifest indexer layout matches the
+	// pooled row width the top-k kernel assumes and the per-layer band fits the
+	// worst-case pool. false keeps the legacy main feed (warning printed once at
+	// load) — a gate miss must never become a broken read.
+	layer_qsa_stride  u64
+	qsa_indexer_ready bool
 }
 
 pub struct ActivationScratch {
@@ -729,6 +740,49 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.kv_bufs.layer_km_stride = (km_part / u64(n_kv_layers)) & ~u64(255)
 		m.kv_bufs.layer_v_stride = (v_part / u64(n_kv_layers)) & ~u64(255)
 		m.kv_bufs.layer_vs_stride = (vs_part / u64(n_kv_layers)) & ~u64(255)
+		// R-8 item-4: indexer pooled band = region remainder after the five NVFP4
+		// parts (38+6+6+38+6 percent leaves ~6 percent), strided like the planes above.
+		qsa_band := kv_sz - (k_part + ks_part + km_part + v_part + vs_part)
+		if n_kv_layers > 0 && qsa_band >= 256 {
+			m.kv_bufs.layer_qsa_stride = (qsa_band / u64(n_kv_layers)) & ~u64(255)
+		}
+		// Load-time indexer geometry witness + readiness gate (prints once per load).
+		// The top-k kernel reads the pooled band as one indexer kv-head row of
+		// cuda.qsa_idx_dim bytes (pinned by static_assert in es_qsa_topk.cu). Any
+		// mismatch (foreign manifest geometry, undersized band) leaves
+		// qsa_indexer_ready false and run_qsa_attention_step keeps the legacy main
+		// feed — a gate miss must never become a broken read.
+		gate_idx_h := if m.manifest.cfg.indexer_n_heads > 0 {
+			m.manifest.cfg.indexer_n_heads
+		} else {
+			4
+		}
+		gate_idx_kvh := if m.manifest.cfg.indexer_kv_heads > 0 {
+			m.manifest.cfg.indexer_kv_heads
+		} else {
+			1
+		}
+		gate_idx_hd := if m.manifest.cfg.indexer_head_dim > 0 {
+			m.manifest.cfg.indexer_head_dim
+		} else {
+			128
+		}
+		gate_ps_src := if m.cfg.page_size > 0 { m.cfg.page_size } else { 0 }
+		gate_ps := u64(gate_ps_src)
+		gate_cr_src := if m.kv_bufs.qsa_cr > 0 { m.kv_bufs.qsa_cr } else { 1 }
+		gate_cr := u64(gate_cr_src)
+		// Pooled bytes per layer: max_batch x max_blocks blocks x ceil(page_size/cr)
+		// pooled rows x idx_kvh * idx_hd e4m3 bytes per row (kernel indexes
+		// (b * max_blocks + blk), so the batch axis bounds the band walk too).
+		rows_per_page := (gate_ps + gate_cr - 1) / gate_cr
+		qsa_need := u64(m.cfg.max_batch_size) * u64(m.kv_bufs.max_blocks) * rows_per_page * u64(gate_idx_kvh) * u64(gate_idx_hd)
+		qsa_geo_ok := gate_ps > 0 && gate_idx_kvh == 1 && gate_idx_hd == cuda.qsa_idx_dim
+		qsa_ready := qsa_geo_ok && m.kv_bufs.layer_qsa_stride >= qsa_need
+		println('[qsa] idx_h=${gate_idx_h} idx_kvh=${gate_idx_kvh} idx_hd=${gate_idx_hd} band=${m.kv_bufs.layer_qsa_stride} need=${qsa_need} ready=${qsa_ready}')
+		if !qsa_ready {
+			println('[qsa] WARNING: indexer feed gate closed (geometry needs idx_kvh==1 && idx_hd==${cuda.qsa_idx_dim}, band >= need); legacy main feed retained')
+		}
+		m.kv_bufs.qsa_indexer_ready = qsa_ready
 	}
 	if sk_base := m.device_arena.region_ptr('sealkv_fp16_sink_tail') {
 		m.kv_bufs.sealkv_fp16 = sk_base
@@ -1729,8 +1783,25 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 	if m.cfg.sealkv_enabled && m.kv_bufs.sealkv_fp16 != unsafe { nil } && m.kv_bufs.layer_sk_stride > 0 {
 		l_sk = unsafe { voidptr(u64(m.kv_bufs.sealkv_fp16) + u64(safe_kv_idx) * m.kv_bufs.layer_sk_stride) }
 	}
-	if has_qsa && m.kv_bufs.qsa_k_pooled != unsafe { nil } {
-		if lw.idx_qk_lin.w != unsafe { nil } {
+	// R-8 item-4 (score-input wiring). Two defects fixed here:
+	//  (a) the indexer projection was computed into up_buf, normalized, and then
+	//      DISCARDED — the stage/topk pair was fed MAIN attention q_buf/k_buf
+	//      (head_dim 128) instead of the 64-wide indexer slices;
+	//  (b) every QSA layer pooled into one shared qsa_k_pooled base, so layers
+	//      stomped each other's pooled views. Now each layer writes its own
+	//      band (safe_kv_idx * layer_qsa_stride), and when the load-time gate
+	//      (qsa_indexer_ready, stamped in the kv_pool init block) says the
+	//      manifest indexer geometry matches the pooled row width the top-k
+	//      kernel assumes, stage/topk consume the real idx_q/idx_k slices:
+	//      projected -> per-head RMSNorm -> same RoPE as main K (positions come
+	//      from d_positions; the projector is position-less without it).
+	//      Gate-closed layouts keep the legacy main-q/k feed, now band-isolated.
+	// Attention itself still consumes the MAIN kv planes; qsa_topk_indices is
+	// read by the sparse-attention path (separate sub-item, cadence-safe).
+	if has_qsa && m.kv_bufs.qsa_k_pooled != unsafe { nil } && m.kv_bufs.layer_qsa_stride > 0 {
+		lqsa := unsafe { voidptr(u64(m.kv_bufs.qsa_k_pooled) + u64(safe_kv_idx) * m.kv_bufs.layer_qsa_stride) }
+		mut fed := false
+		if m.kv_bufs.qsa_indexer_ready && lw.idx_qk_lin.w != unsafe { nil } {
 			idx_h := if m.manifest.cfg.indexer_n_heads > 0 {
 				m.manifest.cfg.indexer_n_heads
 			} else {
@@ -1744,16 +1815,41 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 			idx_hd := if m.manifest.cfg.indexer_head_dim > 0 {
 				m.manifest.cfg.indexer_head_dim
 			} else {
-				128
+				cuda.qsa_idx_dim // gate guarantees this equals the kernel's QSA_IDX_DIM
 			}
 			idx_out := (idx_h + idx_kvh) * idx_hd
-			_ = m.run_linear(m.act.normed, lw.idx_qk_lin, m.act.up_buf, rows, hidden_dim, idx_out)
+			rc_idx := m.run_linear(m.act.normed, lw.idx_qk_lin, m.act.up_buf, rows, hidden_dim, idx_out)
+			if rc_idx != 0 {
+				return error('${layer_label} idx_qk projection failed: rc=${rc_idx}')
+			}
+			// Per-head RMSNorm on the projected indexer Q slice (weights: idx_q_norm_w
+			// confirmed present in LayerRuntimeWeights).
 			if lw.idx_q_norm_w != unsafe { nil } {
 				_ = cuda.rmsnorm_per_head_f16(m.act.up_buf, lw.idx_q_norm_w, i32(rows), i32(idx_h), i32(idx_hd), eps, 1, m.streams.compute)
 			}
+			// The indexer K slice sits right after the idx_h Q heads in up_buf.
+			idx_k_slice := unsafe { voidptr(u64(m.act.up_buf) + u64(rows * idx_h * idx_hd) * 2) }
+			if lw.idx_k_norm_w != unsafe { nil } {
+				_ = cuda.rmsnorm_per_head_f16(idx_k_slice, lw.idx_k_norm_w, i32(rows), i32(idx_kvh), i32(idx_hd), eps, 1, m.streams.compute)
+			}
+			// Same YaRN RoPE as main K so dot-product locality survives compression.
+			rc_irope := cuda.rope_yarn_f16(m.act.up_buf, idx_k_slice, m.kv_bufs.d_positions, i32(rows), i32(idx_h), i32(idx_kvh), i32(idx_hd), i32(idx_hd), theta, m.yarn_fac, 1.0, 32.0, 1.0, i32(orig_max), m.streams.compute)
+			if rc_irope != 0 {
+				return error('${layer_label} indexer rope failed: rc=${rc_irope}')
+			}
+			// Stage-only mode: nil NVFP4 planes skip raw staging, pooled e4m3
+			// accumulate runs on the indexer slice into this layer's band.
+			cuda.qsa_stage_and_pool(idx_k_slice, nil, nil, lqsa, m.kv_bufs.d_seqlens, m.kv_bufs.d_block_table, i32(bsz), i32(extra_tokens), i32(m.graph_runner.max_seq_pages), i32(m.kv_bufs.max_blocks), i32(idx_kvh), i32(idx_hd), i32(m.cfg.page_size), i32(m.kv_bufs.qsa_cr), m.streams.compute)
+			cuda.qsa_topk(m.act.up_buf, lqsa, m.kv_bufs.d_seqlens, m.kv_bufs.qsa_topk_indices, i32(bsz), i32(m.kv_bufs.qsa_topk), i32(m.cfg.page_size), m.streams.compute)
+			fed = true
 		}
-		cuda.qsa_stage_and_pool(m.act.k_buf, lk_nvfp4, lk_scales, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.d_block_table, i32(bsz), i32(extra_tokens), i32(m.graph_runner.max_seq_pages), i32(m.kv_bufs.max_blocks), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), i32(m.kv_bufs.qsa_cr), m.streams.compute)
-		cuda.qsa_topk(m.act.q_buf, m.kv_bufs.qsa_k_pooled, m.kv_bufs.d_seqlens, m.kv_bufs.qsa_topk_indices, i32(bsz), i32(m.kv_bufs.qsa_topk), i32(m.cfg.page_size), m.streams.compute)
+		if !fed {
+			// Legacy main-q/k feed (gate-closed geometry or missing projector),
+			// now isolated per layer. rc-drop policy is deliberate: the CPU stub
+			// path in test-v must not regress; the pooled view stays best-effort.
+			cuda.qsa_stage_and_pool(m.act.k_buf, lk_nvfp4, lk_scales, lqsa, m.kv_bufs.d_seqlens, m.kv_bufs.d_block_table, i32(bsz), i32(extra_tokens), i32(m.graph_runner.max_seq_pages), i32(m.kv_bufs.max_blocks), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), i32(m.kv_bufs.qsa_cr), m.streams.compute)
+			cuda.qsa_topk(m.act.q_buf, lqsa, m.kv_bufs.d_seqlens, m.kv_bufs.qsa_topk_indices, i32(bsz), i32(m.kv_bufs.qsa_topk), i32(m.cfg.page_size), m.streams.compute)
+		}
 	}
 	if m.kv_bufs.k_nvfp4 != unsafe { nil } {
 		rc_kva := cuda.kv_append_nvfp4(m.act.k_buf, m.act.v_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, desc_ptr, i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), m.streams.compute)

@@ -7,6 +7,9 @@
 namespace {
 
 constexpr int32_t QSA_IDX_DIM = 64;
+// Lockstep: V-side cuda.qsa_idx_dim (src/cuda/ffi.v) and the qwen4_exp load-time
+// indexer gate assume this pooled row width. Change both sides together.
+static_assert(QSA_IDX_DIM == 64, "QSA pooled row width must equal cuda.qsa_idx_dim (V side)");
 
 __global__ void qsa_topk_kernel(
     const half* __restrict__ q_idx,

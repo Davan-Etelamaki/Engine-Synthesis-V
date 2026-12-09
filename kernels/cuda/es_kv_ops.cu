@@ -164,8 +164,9 @@ __global__ void qsa_stage_and_pool_kernel(
             kamax = fmaxf(kamax, fabsf(kv[e]));
         }
 
-        // 1. Store raw_k in NVFP4 paged pool
-        if (p_idx < max_seq_pages) {
+        // 1. Store raw_k in NVFP4 paged pool. Nil planes = stage-only mode
+        //    (indexer pooled band update, no raw staging) — see launcher.
+        if (k_nvfp4 && k_scales && p_idx < max_seq_pages) {
             int phys = d_block_table[(int64_t)b * max_seq_pages + p_idx];
             if (phys >= 0) {
                 __nv_fp8_e4m3 ks = __nv_fp8_e4m3(fminf(kamax / 6.0f, 448.0f));
@@ -253,7 +254,10 @@ es_status_t es_qsa_stage_and_pool(
     int32_t max_blocks, int32_t num_kv_heads, int32_t head_dim,
     int32_t page_size, int32_t cr, es_stream_t stream)
 {
-    if (!k_new || !k_nvfp4 || !k_scales_e4m3 || !k_pooled_e4m3 || !d_block_table ||
+    // Stage-only mode: k_nvfp4/k_scales_e4m3 may BOTH be nil (indexer pooled-band
+    // update without raw NVFP4 staging). Either-but-not-both is still a bug.
+    if (!k_new || !k_pooled_e4m3 || !d_block_table ||
+        ((k_nvfp4 == nullptr) != (k_scales_e4m3 == nullptr)) ||
         num_kv_heads <= 0 || head_dim <= 0 || (head_dim % 16) != 0 || page_size <= 0 || cr <= 0) {
         return ES_ERR_INVALID_ARG;
     }

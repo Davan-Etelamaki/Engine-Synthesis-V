@@ -347,6 +347,12 @@ pub fn moe_route_and_gemv(hidden voidptr, router_logits voidptr, expert_weights 
 	return C.es_moe_route_and_gemv(hidden, router_logits, expert_weights, out, rows, hidden_dim, num_experts, top_k, conf_prune_thresh, stream)
 }
 
+// Pooled indexer-K row width (elements). MUST match QSA_IDX_DIM in
+// kernels/cuda/es_qsa_topk.cu (pinned there by static_assert); qwen4_exp's
+// load-time indexer-readiness gate compares manifest indexer_head_dim to this
+// and keeps the legacy feed when the geometry disagrees.
+pub const qsa_idx_dim = 64
+
 pub fn qsa_topk(q_idx voidptr, k_idx voidptr, d_seqlens &i32, d_topk_indices &i32, bsz i32, top_k i32, page_size i32, stream Stream) int {
 	return C.es_qsa_topk(q_idx, k_idx, d_seqlens, d_topk_indices, bsz, top_k, page_size, stream)
 }
