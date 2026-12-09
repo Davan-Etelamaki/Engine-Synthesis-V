@@ -42,3 +42,15 @@ live stats/debug on both surfaces; stats read the engine's own `/metrics` direct
 - `web/admin.html` sha256 `313db6281bd6b52e94a810e1c05f82fab9fd6a0df8e37cd47626ff836094d6b0`
 - `web/admin.js`   sha256 `dcf2c927814848a443a158d2a914871cd9c4504dfc5bffe06a423f0b6d1af1d6`
 - `src/server/admin_assets.v` 29,491 B, regenerated with the pair above.
+
+## Run-tier result (sm89-host venue, 2026-12-09 ~06:30 ET)
+
+- Venue: sm89-host, V 0.5.3 `4da86ed`, fresh native sha256 clone (object-format probed `sha256`) of main tip
+  `4dc9fd8` (this commit) via a 14.8 MB git bundle over ssh — ws sshd is not LAN-reachable and nothing
+  executed on ws.
+- `v -prod test src/truth_conformance_test.v` (the `make test-v` invocation): **PASS, 1 file passed, RC=0**
+  (log retained at `~/r6-venue/test-v.log` on sm89-host; output small enough to stay venue-side per data law).
+- Condition: tip alone does not compile — upstream `src/scheduler/stream.v` references `StepOutput.step_index`,
+  absent from committed `scheduler.v` (R-3 spine fix still uncommitted at time of run). The run above used
+  that in-flight `scheduler.v`/`stream.v` pair overlaid from the ws working tree, which is the composition
+  the flip build will carry. This breakage is outside this patch and was disclosed on Main.
