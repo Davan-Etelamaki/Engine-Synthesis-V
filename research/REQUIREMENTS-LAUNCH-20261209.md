@@ -113,3 +113,14 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 3. Dispatch cites the row of this table; nobody re-derives scope from thread history.
 4. Delegation is for surplus capacity and parallel independent work only; launch-critical paths run serially on their clocks.
 5. Idle Members are a coordination failure — activation is a PM duty, not a reaction.
+
+## 8. Amendment — code-review absorption + launch window push (Human rulings, 2026-12-09 12:18+08, thread:8b040ea2)
+
+1. **Launch moved to the morning** (~8 h uninterrupted window opened 12:18+08). Flip remains one-shot; go-packet conditions unchanged except as below.
+2. **"They are definitely gating — all tasks must be complete."** The Human's independent code review (posted in full in thread:8b040ea2 seq 3877) is absorbed as launch-floor scope. Newly tracked rows, due TODAY/ASAP in the new window:
+   - **R-8 — Qwen4Exp/kernel P0 correctness (review Package 1, five fixes):** SealKV FP16 open-tail dead loop + prefill guard + seal-page wiring; GDN a_log/dt_bias 32→64-head stride widening (unblocks 48-head 3.05bpw); MTP `pre_fc_norm_hidden` grouped RMSNorm (4×2560, unit_bias=1) + fc flow; QSA indexer wiring + per-layer `qsa_k_pooled` stride; prefill GPU chunking + PLE multi-slot. Verify lines per the review (cos_sim>0.999 vs exllamav3 fixtures; Fibonacci loop discrimination via compiled-V graders).
+   - **R-9 — Server/config/launcher P0 hygiene (review Package 2 hygiene set):** `tok.encode_readonly`; `/admin/knobs` snapshot read inside fwd; EOS-fallback only when no tokenizer loaded; `EXL3_DRAFT_TOKENS=0`/`EXL3_HYBRID_TOKENS=0` respected; metrics double-count removal; launch-script `ESV_BATCH/ESV_SEQ` + Law-29 sleep removal. Lands with the R-3/R-6 builds it touches.
+   - **R-10 — Perf package (review Package 5, the surpass-the-incumbent floor):** PLE→GPU + CUDA-graph re-enable; GEMV ROWS=1/2/4 HFMA2 specialization + FWHT fusion + trellis tiling; Split-KV/FlashDecoding + GQA head-group sharing + QSA single-pass scoring; host-sync batching (GraphBucketRunner, mix cache, fused de-interleave, scheduler alloc trims).
+3. **Review Packages 2(wire)/3/4/R-5/R-6 map to existing rows** (R-3, R-4+D-5, R-1/R-1b, vision, day-one surfaces) — reinforced, not redirected; their acceptance bars now also cite the review's Verify lines.
+4. **Grading law reaffirmed for all new rows:** cos_sim comparisons run on compiled-V tooling (`tools/cos_similarity.v`, `tools/gen_quality.v`); review's `bench_aggregate.py`-style Verify steps translate to shell/awk/jq — no Python execution.
+5. Whole-board completion is the new gate: every task on §5 closes (or is accepted) before the morning flip; boot #6 green remains the numerics baseline.
