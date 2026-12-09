@@ -175,7 +175,10 @@ __global__ void gdn_v2_step_kernel(
     }
 
     float s_reg[GDN_MAX_D];
-    int64_t ssm_col = ls * ssm_per_ls + ((int64_t)h * k_dim) * v_dim + j;
+    // ssm_rel is the in-slab column index; ssm_col adds the slab offset for
+    // whole-plane addressing (dst). Reads use an already-advancing src base.
+    const int64_t ssm_rel = ((int64_t)h * k_dim) * v_dim + j;
+    const int64_t ssm_col = ls * ssm_per_ls + ssm_rel;
     for (int i = 0; i < GDN_MAX_D; ++i) s_reg[i] = 0.0f;
 
     if (live) {
@@ -188,7 +191,7 @@ __global__ void gdn_v2_step_kernel(
                 ck[p] = __half2float(cs[(int64_t)kci * GDN_K + p]);
             }
         }
-        for (int i = 0; i < k_dim; ++i) s_reg[i] = ss[ssm_col + (int64_t)i * v_dim];
+        for (int i = 0; i < k_dim; ++i) s_reg[i] = ss[ssm_rel + (int64_t)i * v_dim];
     }
 
     float q_scale = rsqrtf((float)k_dim);
