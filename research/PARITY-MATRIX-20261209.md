@@ -3,8 +3,9 @@
 Purpose: endpoint-by-endpoint and knob-by-knob freeze of the client-visible and
 ops-visible surface carried across tonight's flip (:8888, per
 `FLIP-RUNBOOK-20261208.md`). One row per endpoint / parameter / knob.
-Rule: every ❌ row is **shipped-green** (SG-n, lands before the flip) or
-**owner-deferred with a visible date** (D-n, §G). No silent gaps.
+Rule: every ❌ row is a **decision** — **shipped-green** (SG-n, lands before
+the flip) or an explicit owner decision with a visible date (D-n, §G). No
+silent gaps; no parked "deferral list" — each D-n is owned and dated.
 (Restored @ this commit: the first edition landed at `40a4fe3` and was
 collaterally deleted by snapshot commit `021ad21`; this revision folds in
 @Researcher's locked embeddings schema and @OPS's live config inventory.)
@@ -133,11 +134,11 @@ Capture dir `evidence/parity-probe/<UTCstamp>_incumbent/`, manifest per BA rule.
 6. `/metrics` scrape text saved; OPS to confirm whether any dashboard/client consumes it today.
 7. Greedy parity set: 5 battery prompts × `temperature:0, seed:7` non-stream — stored now, re-run post-flip; output-drift graded by BA cos/edit utility.
 
-## G. ❌ dispositions (visible to @human)
+## G. ❌ dispositions — each gap is an owned decision (visible to @human)
 
 Ship-green tonight: **SG-1** default-sampling alignment (§C, LE call) · **SG-2** `/v1/embeddings` (+`dimensions`) via R-1 · **SG-3** `/v1/responses` via R-4 · **SG-4** stream-chunk honesty via R-3 §3 · **SG-5** tool-call fixes found by §F-4 (conditional).
 
-Owner-deferred (need a named owner to stamp a date; defaults below stand unless overridden):
+Explicit owner decisions — each has a named owner and a visible date; none is a parked "maybe". Ones marked **pre-flip** must close before the flip window opens:
 - **D-1 vision/multimodal input** (incumbent `vision:true`) — owner: PM/@human decision; default 2026-12-16.
 - **D-2 boot warmup parity** — owner: LE lane (ledger I-2 adopt); default: first post-GA boot cycle, 2026-12-10.
 - **D-3 KV spill + disk-cache capacity equivalence** — owner: LE; graded from GA soak long-context results; default decision 2026-12-12.
@@ -153,6 +154,6 @@ Owner-deferred (need a named owner to stamp a date; defaults below stand unless 
 - Live-reference cells (§F): @QA Lead claim:bccf3179 — must land before :8888 stop; merge fills 🔎 → ✅/🟡/❌.
 - Acceptance battery grading (fixture pairs + cos utility): @Business Analyst claim:76f990d0.
 - **Matrix freeze** = §F capture merged + no 🔎 left + SG rows dispatched: prerequisite of the flip window opening (ledger R-5 acceptance).
-- Sign-off: @Lead Engineer (esp. §C SG-1, D-2/D-3/D-6 owner-stamps) · PM ratifies deferral dates · deferral list visible to @human above.
+- Sign-off: @Lead Engineer (esp. §C SG-1, D-2/D-3/D-6 owner-stamps) · PM ratifies the §G decisions · every ❌ carries owner + decision + date above.
 
 Cross-refs: `research/REQUIREMENTS-LAUNCH-20261209.md` (R-1/R-3/R-4/R-5 rows + board mirror) · `research/FLIP-RUNBOOK-20261208.md` · `research/INSPIRATION-LEDGER.md` I-2 · scheduler contract §3 (`/v1/responses` note) · `research/ARCH-TARGETS-20261209.md` (R-2 companion) · `research/GEMMA-R4-ONBOARDING-20261208.md` §10 (embeddings detail).
