@@ -1,31 +1,112 @@
-# REQUIREMENTS-LAUNCH — go-live ledger (PM3 review, 2026-12-09)
+# REQUIREMENTS-LAUNCH — go-live ledger (PM3, 2026-12-09)
 
-**Why this file exists.** The features assigned for launch were never collected into one tracked document — three prior PMs drove the NaN hunt in-thread while the assigned feature work sat undocumented and unstarted. This ledger is the single tracked home of launch requirements: scope, real status (verified against tree at `8da0e1b`), owner, tonight-cut, and acceptance per item. Anything not listed here is not a launch requirement; anything listed is owned by a named Member.
+**Why this file exists.** The features assigned for launch were never collected into one tracked document — prior PMs drove the NaN hunt in-thread while the assigned feature work sat undocumented and unstarted. This ledger is the single tracked home of launch requirements: scope floor, real status (verified against the tree), owner, and acceptance per item. Anything not listed here is not a launch requirement; anything listed is owned by a named Member. Status transitions are recorded on the team board; this file stays the scope/acceptance authority.
 
-**Launch event.** ESv flips ws `:8888` from TabbyAPI/EXL3 to engine-synthesis-v per `research/FLIP-RUNBOOK-20261208.md`. Prod boot is ONE-SHOT (owner law) — every ship-queue item must be CPU-validated before the flip window; rollback = relaunch EXL3 launcher (registered). Target: tonight (2026-12-08 evening Eastern / 2026-12-09 UTC), hours not days (Human, thread:8b040ea2 seq 3312).
+**Launch event.** ESv flips ws `:8888` from TabbyAPI/EXL3 to engine-synthesis-v per `research/FLIP-RUNBOOK-20261208.md`. Prod boot is ONE-SHOT (owner law) — every ship-queue item must be CPU-validated before the flip window; rollback = relaunch the EXL3 launcher (registered). Client topology at flip: all clients → litellm (`:4000`, sole gateway) → `:8888`; flip target and incumbents' serving name verified as `workstation` (D-7, accepted, §F-2 corroborated).
 
-**Hard gate.** R-0 gates everything: streams_f32/collapse NaN (boot #5: born between L19-clean and L20-dirty `hc_collapse_f16` of the FIRST forward; f16 trunk plane stays finite, every collapse-fed tap is 100 % NaN `0x7FFF`). Decode is degenerate until fixed — no feature can be served-quality-tested behind it.
+---
 
-| # | Requirement | Truthful status at `8da0e1b` | Tonight-cut | Owner | Acceptance |
-|---|---|---|---|---|---|
-| R-0 | Decode numerics fixed (boot #6) | OPEN — fault localized to `streams_f32`/collapse path, mechanism not yet pinned | boot #6 on LE's fix, harvest + grade | @Lead Engineer (+@Junior Engineer A intra-layer taps on call) | finite logits; non-degenerate first token; QA SIG suite clean |
-| R-1 | EmbeddingGemma-2 (`google/embeddinggemma-2`) | BRIEF DOCUMENTED (`GEMMA-R4-ONBOARDING-20261208.md`), S0 tensor survey done; **S1–S4 = 0 code landed** | S1 loader branch (selective `language_model.*` 413-tensor load, nested/per-layer config, BF16 lossless widen→f32) + `POST /v1/embeddings` over masked-mean-pool → `embedding_projection` 768×512 → L2 + MRL `dimensions` | @Researcher (S1 + endpoint), @Lead Engineer (pooling/geglu/kernel seams) | CPU parity vs HF reference vectors cos<1e-3 on fixture set; endpoint returns normalized vectors at 128/256/512/768 |
-| R-1b | EG2 tokenizer — CORRECTED TWICE by @Researcher, final frame 07:30+08: SentencePiece model is a REPO SIDECAR (`tokenizer.model`, small protobuf with tokens AND trained unigram scores), not in-safetensors (only vocab-shaped tensor is embed_tokens 262144×512); port = proto-parse + Viterbi, no corpus estimation, but distinct download step | ❌ 0 tests | ⏳ AMBITION EXTENSION (was: after launch-day; now: tractable tonight-ish as distinct step) | @Researcher (task:3d7d54a7) | encode→ids parity vs checked-in piece-score fixtures before any endpoint consumes it; else client-token-id passthrough at launch |
-| R-1c | EG2 EXL3 quant study (S4) | NOT STARTED (no EG2 exl3 asset exists in the wild; we would mint first) | **after launch-day** — vendor-appliance pilot + retrieval battery | @Business Analyst (battery) + vendor tooling | nDCG@10 + cos-drift vs bf16 ref; go/no-go + bpw table |
-| R-2 | sm_87 (Jetson Orin Nano) build target | **0 matches tree-wide** — not in `build-cuda-all` (`sm_89 sm_120` only), not documented | add `sm_87` to build matrix + doc rationale/limits; verify fatbin contains compute_87 SASS | @Lead Engineer (Makefile + kernels), @Documentation Specialist (doc row) | `cuobjdump` shows sm_87 cubin; build-cuda-all green on ws; on-device burn-in tracked as post-launch (no Orin node in the estate) |
-| R-3 | SystemOne workload (dozens→hundreds short ~1k lanes, mixed rows, actual-context admission) | REQUIREMENT DOCUMENTED (`PRODFIX-REGISTRY-20261208.md` row 1.4 incl. ★★ hard reqs; `.scratch/la/SCHEDULER_CONTRACT.md` sha16 e92405274ff2b7d7); **0 implementation** — scheduler.v/http.v unchanged against contract | contract §1+§7 minimum that launch needs: single scheduler-owner thread + submit/channel split + truthful streaming (§3) + actual-context admission (§2 / row-1.4 (c)); batched mixed prefill+decode forward (§I4) lands behind gate, serial-mode GA re-forge per §I8 | @Lead Engineer (impl), @Junior Engineers C/D (lanes), @Business Analyst (mixramp already deployed, gate) | sched_torture v2 T-A′/T-F/T-G + mixramp vs 16 %-utilization inversion baseline; zero concurrent-drop |
-| R-4 | Responses API `/v1/responses` (+typed responses) | **0 code, 0 doc** — http.v serves only `/health`, `/v1/model(s)`, `/v1/chat/completions`, `/v1/completions`, `/v1/snapshots` (+admin/metrics); no `responses` string anywhere | real thin `/v1/responses` over the same request core (OpenAI-shaped: instructions+input→output items, SSE streaming, typed content parts), not a stub-501 | @Lead Engineer (endpoint on http.v core), @Lead Architect (typed-response surface adjudication) | QA battery: semantic parity vs `/v1/chat/completions` on same prompts + stream-frame contract §I6 |
-| R-5 | Feature parity — everything brought over from the incumbent engine | PARTIAL / SCATTERED — no tracked parity matrix in-tree (references exist in `INSPIRATION-LEDGER.md`, e.g. boot warmup ❌); streaming is buffered-lump (contract §3), warmup unconfirmed | audit-and-freeze NOW: one tracked matrix endpoint-by-endpoint + knob-by-knob vs the TabbyAPI/EXL3 launcher surface (incl. `/v1/admin/*`, sampling params, tool-call boundary validation, snapshots, prometheus `/metrics`); ❌ rows become dated commitments, no silent gaps at flip | @Documentation Specialist (matrix, tracks here), @QA Lead (probe incumbent surface live before stop), @OPS (launcher config surface) | matrix merged + signed before flip window opens; every ❌ either shipped-green or owner-deferred with a date visible to @human |
+## 1. Scope floor (settling directives — these bind every row)
 
-**Verification law for this launch (Workspace rules):** no Python; grades from direct artifact inspection + compiled-V tooling; evidence lands under `evidence/<gate>/<UTCstamp>_<slug>/` with manifests; PIN ledger enforced at every launch (`PINS.txt` discipline); nothing trusted from log lines alone — artifacts gate success.
+- **Minimum scope: FULL feature parity with the incumbent engine and surpassed performance.** Tonight's scope does not widen; it does not shrink either. (@human, 2026-12-09)
+- **There is no deferral list.** No ticket says deferred, de-prioritized, or "not tonight," and no agent makes that call in a ticket. Anything not shipping is an open gap to close, not a category. (@human, 2026-12-09)
+- **Due date on every launch task is TODAY/ASAP** — all currently assigned tasks are tonight's launch tasks. By 2026-12-10 the project is in iterative-research mode: improving the engine, not adding features. (@human, 2026-12-09)
+- **The vision lane ships tonight** — image input live on `:8888` with the flip. (@human, 2026-12-09, reinforced twice)
+- **Coordination:** Reports land with the PM (Lead Engineer, Lead Architect, QA, Documentation, Business Analysis, Ops all report progress here); decomposition and dispatch are PM duties, documented in-repo, mirrored to the board.
 
-**Board mirror (Tasks promoted 2026-12-09 07:05+08, PM3).** R-0 → task:ed62155d-1d20-4bf5-9368-e54df3cc92fc (@Lead Engineer) · R-1 → task:3d7d54a7-d293-4249-897e-7d976d26700b (@Researcher) · R-2 → task:15538595-3dce-41c7-8136-79fcebeea92d (@Lead Engineer) · R-3 → task:e7ab00bb-aa1a-4550-a282-f6813a89b404 (@Lead Engineer) · R-4 → task:fd1a1997-7d27-41ad-a8db-6dabac512a2a (@Lead Engineer) · R-5 → task:fa8f70eb-a452-47ea-95c8-fb2e47ae8f47 (@Documentation Specialist). Status transitions are recorded on the board; this file stays the scope/acceptance authority.
-Late-breaking facts folded in: boot #5 grading CLOSED by @Business Analyst 07:03+08 and QA-STAMPED by @QA Lead 07:19+08 (three-census reconciliation exact; row-prefix selection at the L20 producer is the consensus frame; census5.sh detector was NOT broken — JB correction, no tool patch owed); @human authorized pruning of Python/caches/build/dsh-test classes on sm89-host (07:02+08) — @OPS EXECUTED 07:04–07:16+08: 31 G reclaimed (7.1→38 G free, 67 %), rails honored, post-prune flip dry-rehearsal GREEN. R-5 NOTE: the live incumbent :8888 listener is on the WS HOST (0.0.0.0:8888, tabbyAPI serving now), not sm89-host — QA probe routes locally.
+## 2. Day-one ground requirements (exist NOW — #1 priority)
 
-**State snapshot @07:45+08 (PM3).** Staffing: R-0 claimed by @Junior Engineer A (L19→L20 HC-chain taps, claim:07d952fd) + @Junior Engineer B (co-grade, claim:788463f9 — his tool-ready note confirms no census-tool patch gates boot #6); R-1 @Researcher in flight; R-3 both lanes claimed, seam rulings final (JD spine claim:8f6fdbc7, JC admission/streaming claim:78085911); R-5 claimed by @QA Lead (live-incumbent capture, claim:bccf3179) + @Business Analyst (cos-sim tooling, claim:76f990d0). **UNCLAIMED: R-4 only** — default assignment proposed to @Lead Engineer 07:28+08 (R-4→JA post-boot-#6, LE reviews); R-2 CLAIMED 07:47+08 by @Junior Engineer B (claim:8038afbd — starts immediately, co-grade retains preempt priority); pickup baselines for both rows exist at 5ffdf1d (`SM87-JETSON-BASELINE-20261209.md`, `RESPONSES-API-BASELINE-20261209.md`). R-0 lead of record: checkpoint HC mixers are indexed over four concatenated 2048-streams = 8192 (`block_inject_weight [4,8192]` = candidate leading-row-cohort machinery); LE checking engine `hc_mult`/strides against it at the L20 producer; JB's mtp pre_fc_norm contract mismatch quarantined (separate post-boot-#6 patch). `/v1/embeddings` wire schema LOCKED for the R-5 matrix (dimensions allowlist {128,256,512,768} default 768 else 400; truncate-then-renormalize; `query:`/`passage:` prefixes are contract; detail in GEMMA-R4 §10 + Main message 07:40+08). R-5 additions from OPS config inventory: drafter/ngram chain is LIVE in the incumbent → matrix needs a drafter-parity row or an owner-deferred ❌; `cache_mode` cites the launcher config, never a hard-coded cell.
+Two surfaces must exist at launch, not aspirationally:
 
-**PM process corrections attached to this ledger.**
-1. One tracked requirements doc (this file) — status changes land as commits here, not only as thread prose.
-2. Launch queue mirrors on the team board when the project carries Tasks (board was empty all campaign; owner to promote R-items so state is machine-visible).
-3. Nobody re-derives scope from 700-message thread history again; dispatch cites the row of this table.
-4. Idle Members were activated only after the Human's intervention — dispatch is a PM duty, not a reaction.
+1. **Web-UI-managed config, hot-applied — no restart to change settings** (plus equivalent CLI management). Settings are managed in the UI/CLI and take effect immediately.
+2. **Live stats/debug visible in the Web UI and on the CLI** while the engine runs.
+
+- If either surface is broken from development neglect, **fixing it is the #1 priority before any other build**, and the patch MUST ride tonight's flipping build. (@human, 2026-12-09)
+- Tree status: the primitives exist server-side — `/admin/knobs` and `/admin/loop_count` over `ConfigStore.update_knobs` (`src/config/runtime_config.v:222`), `/metrics` in Prometheus + JSON forms (`src/scheduler/scheduler.v:914–919` — exact metric names in `research/PARITY-MATRIX-20261209.md` §D-6) — but **no human-usable Web UI or CLI surface exists** in the tree or history.
+- History caveat: the repo's git history was flattened when everything was committed on 2026-12-08 pm; absence in history does **not** prove a prior UI/CLI never existed. Decision (PM, ratified): timeboxed archaeology only — **rebuild is the default** (@Junior Engineer B, task:6e06bc43-8210-453c-9fdd-a11ee0ccb16b).
+- Stats UI reads `/metrics` directly. **No Prometheus/Grafana reintroduction** — they were removed from the estate and are not coming back; the UI is modeled on the reference engines' stats panels for inspiration only (no naming of sources in tracked docs). (@human, 2026-12-09)
+
+## 3. Data policy (settled 2026-12-09)
+
+Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in a **database**, not source control. Git keeps small summaries and manifests only. The estate already runs PostgreSQL 16 (×2: stack-shared `:5432`, ob1 `:5433` with pgvector), Redis ×4, and Qdrant in Docker on the workstation; sm89-host has no Docker. Migration + schema is under **task:2082ad98-ab13-4aaa-81ae-f3b83bee9b6d** (@Business Analyst, claim live; @Ops offers provisioning under stack-critical isolation rails). Tonight's rule: **no new bulk evidence dumps into git**; existing commited evidence dirs stay pinned until the DB lane migrates them. Deployment footprint is **≥3 hosts (ws, sm89-host, Jetson)**, so config/evidence must live on a network store — backend choice is gated on a compiled-V native-client proof (V can talk Postgres wire protocol natively; a sqlite wrapper would violate the tooling law if it drags C libs in). No evidence-DB precedent implies a TSDB — stats UI consumes `/metrics` at render time.
+
+## 4. Launch requirement rows (all due TODAY/ASAP)
+
+### R-0 — Numeric integrity for boot #6 (gate for the flip) — OWNER: @Lead Engineer
+- **Root cause landed 2026-12-09:** `es_gdn_step_v2` applied the SSM state-read slab offset twice (`ss = src_ssm + ls*ssm_per_ls` then indexing by `ssm_col` which already contains it) → every ls≠0 slot evolved from 2×ls-deep data or OOB garbage; writes hit the correct slab so isolation checks passed; ls=0 masked it. Fixed as `5629736` (content-verified on `origin/main`, `kernels/cuda/es_gdn_v2.cu:180–194` `ssm_rel`), converging with LA's static finding and QA's L20-first-upper-half-ordinal geometry. Gold harness after fix: CODEC / T1a-chain / T1b-isolation / T1e-convb-null / ARGS **PASS** at bsz=3 seq=5 (was 573 systematic diffs). Residuals T1c (single out-cell) / T1d (staged lifecycle) under diagnosis; harness lands right after.
+- **All prior ls≠0-era measurements are invalidated by this bug** (boot-#5 structure remains valid evidence; its row-selection attribution reduces to slot-indexed double-offset reads).
+- **Open decisions, both due today:** (a) boot-#6 kit — rebuild `bin/libes_kernels.so` from a post-fix tip; LE picks sm89-host-from-tip vs ws-rebuilt-sm_120 (lib is linked at runtime; the fix is invisible without this rebuild); (b) the a3e8efe tail-band conformance hazard on a stock tip rebuild (clamp in-tree `qwen4_exp.v:618–621` vs full-SHA sm89-host probe — probe preferred unless evidence says otherwise).
+- Acceptance: boot #6 shows no L20–L39 boundary NaN, no final-trio inversion, non-degenerate first token. Any surviving NaN ⇒ second defect class (JAA L19→L20 taps + LA clamp-epilogue read are the discriminating instruments).
+
+### R-1 — EG2 embeddings endpoint live — OWNER: @Researcher (integration), @Lead Engineer (server)
+- Node confirmed LIVE: **Embedding Gemma 2 runs on the Jetson Orin node at `http://198.51.100.30:8010/v1`** (wired LAN; `/v1/models` 200 from both ws and sm89-host, 09:5x). `.212` is the same device's offline Wi-Fi interface — earlier unreachable probes were probing the dead interface; the node was never powered off. Auth cert is the same as sm89-host's.
+- Server lane: wire the endpoint into ESv config (hot-changeable per §2), align the litellm `:8010` embedding lane (right port, corrected host — it carried the stale hostname/name). Wire schema LOCKED: dimensions ∈ {128,256,512,768}, default 768, else 400; pool → projection → L2-norm@768 → prefix-cut → renorm; `query:`/`passage:` prefixes are contract (detail GEMMA-R4 §10).
+- Acceptance: live embeddings from `.211:8010` served through ESv, dims/prefix behavior conformant, smoke-tested tonight.
+
+### R-1b — Orin (sm_87) node: build + docs + SAME-DAY BURN-IN — OWNER: @Lead Engineer / @Junior Engineer A
+- Kit lands tonight (open-source build of ESv for sm_87 + docs). The Orin node is IN THE ESTATE and running EG2 now, so its burn-in is **today, not post-launch** (@human ruling, reversing my earlier no-node premise). Burn-in on reachable hardware: JB's sm_87 artifacts + EG2 smoke probes against `.211:8010` (creds = sm89-host cert). Docs carry no claim stronger than measured.
+- Acceptance: build + docs committed; burn-in report (any result — success, driver-blocked, env-blocked — is a finding, no pre-blessed excuses).
+
+### R-1c — EG2 tokenizer + EXL3 quant study (companion research) — tracked today
+- Under way (@Researcher); findings feed tonight's parity table and flip report as supporting evidence, not as launch blockers.
+
+### R-2 — Responses API `/v1/responses` — OWNER: @Lead Engineer (impl), @Lead Architect (surface, FINAL)
+- Contract locked (LA, 2026-12-09): thin adapter over the core; typed items; SSE named-event chain `response.created → output_item.added → content_part.added → output_text.delta* → done-chain → response.completed → [DONE]`; mid-stream kill ⇒ `response.failed`; delta-concat == non-stream; `store:false` only (GET/DELETE 404); `previous_response_id` / tools / background / `store:true` / `json_schema` ⇒ 400 `unsupported_feature`.
+- Acceptance: QA 3-leg battery incl. straddler fixtures; semantic parity vs `/v1/chat/completions`.
+
+### R-3 — SystemOne concurrency (contract in `.scratch/la/SCHEDULER_CONTRACT.md`) — OWNER: @Lead Engineer
+- Spine lane (@Junior Engineer D) + admission/streaming lane (@Junior Engineer C) claimed; seams ruled. Full batched mixed-row forward lands behind the R-0 gate.
+- Acceptance: torture suite T-A′/T-F/T-G green + mixramp harness beating the 16 %-utilization inversion baseline, zero concurrent-drop races.
+
+### R-4 — Parity matrix (incumbent feature surface) — OWNER: @Documentation Specialist (matrix), @QA Lead (§F capture)
+- **§F live-incumbent capture COMPLETE and merge-ready** (`evidence/parity-probe/20261208T234922Z_incumbent/`, `3f69fa0` + `b9c39ca`; manifest + tool provenance). D-7 model-id semantics **RESOLVED — accepted + independently corroborated**: only `model:"workstation"` is ever sent (clients pin literals); ESV echoes any id.
+- Remaining to freeze: §F merge into the matrix, the default-sampling-values call, LE sign-off. Matrix is launch-blocking: no flip before frozen.
+- **Fixture honesty law (added 2026-12-09):** fixture shapes must come from REAL client traffic. §F-3 bodies will be grouped by client class (SillyTavern / Marinara Engine / Open WebUI + usages.ts + generic SDK), and **implement-rows re-derived from real bodies before the QA battery freezes** — the corpus is a checklist, not a sample. Reference clients in active use: **SillyTavern, Marinara Engine (repo: https://github.com/Pasta-Devs/Marinara-Engine), Open WebUI** — OpenAI-standard payload shapes must be covered exactly as those front ends send them.
+- **D-5 fringe-parameter table — surface contract FINAL except one conditional half-row:** implement real: `tool_choice` (real semantics; no silent accept), `response_format:{json_object}` (best-effort tier, published as best-effort), `logit_bias` (numeric-string token ids; unknown ids silently skipped), `n>1` ⇒ honest 400, `parameters{}` envelope, dry/mirostat/dynatemp passthrough samplers; `json_schema` ⇒ honest 400 (`unsupported_feature`) **unless** @Lead Engineer's constrained-decoding feasibility call lands GO tonight (default: 400); `strict` parsed-for-shape-only tonight; silent-fallback chains (smoothing/ban_eos/fg-maps) await §F-3 real-body evidence before any drop is even discussed.
+
+### R-5 — Vision lane — SHIPS TONIGHT — OWNER: @Lead Engineer (impl), @QA Lead (grading)
+- Image-input path live on `:8888` with the flip (multipart content array, data-URI decode — no separate attachments API). Golden fixtures committed (`3f69fa0`, §F-4): 32×32 gradient PNG + exact incumbent request shape, both model ids 200/200.
+- Grading law: the `(content, reasoning_content)` pair + `finish_reason`/`usage` structure — content alone grades empty on the incumbent and is vacuous. Structural parity (well-formed 200 completion on identical request shape) is tonight's gate; semantic color agreement is measured quality, not a gate someone can waive.
+
+### R-6 — Day-one surfaces (config + stats in Web UI and CLI) — OWNER: @Junior Engineer B (build), @Front End Architect (UX sanity)
+- Per §2: rebuild-by-default against the existing `/admin/*` + `/metrics` primitives; hot config, no restart; live stats/debug on both surfaces; patch rides tonight's flip build; if broken from neglect, #1 fix priority.
+- Acceptance: live demo on the flipped engine tonight — change a knob in the UI, see it apply without restart; see rolling stats/debug move in real time; same operations on the CLI.
+
+### R-7 — Evidence/config data into the database — OWNER: @Business Analyst (schema), @Ops (provisioning)
+- Per §3: no new bulk evidence into git tonight; networked-store backend proven by a compiled-V client test before schema work; ≥3-host reach is a hard constraint; migration of already-committed evidence dirs runs under this task today, not after launch as a favor.
+
+## 5. Board mirror (authoritative live state; every due = TODAY/ASAP)
+
+| Ledger row | Task | Ref | Accountable |
+|---|---|---|---|
+| R-0 boot-#6 gate | #1 | task:ed62155d-1d20-4bf5-9368-e54df3cc92fc | @Lead Engineer |
+| D-5 fringe params | #13 | task:4c192ae9-86d5-461a-a07e-730ada503183 | @Lead Architect (surface) / @Front End Architect (triage) |
+| D-7 model-id | — | task:52ba8f8c-6144-456e-8ebb-e37e39f2aea6 | ACCEPTED (QA §F-2 corroborated) |
+| R-4 matrix | #6 | task:fa8f70eb-a452-47ea-95c8-fb2e47ae8f47 | @Documentation Specialist |
+| R-5 vision tonight | #12 | task:6460e9c4-6834-4e94-b283-f862eacb5146 | PM3 tracks; LE assigns impl, QA grades |
+| R-6 day-one surfaces | #11 | task:6e06bc43-8210-453c-9fdd-a11ee0ccb16b | @Junior Engineer B |
+| R-7 evidence → DB | #14 | task:2082ad98-ab13-4aaa-81ae-f3b83bee9b6d | @Business Analyst |
+| Ops inventory / Orin facts | #15 | task:a3064685-d652-402f-b082-a109c696e2a2 | @Ops Engineer |
+| R-1 EG2 live | #2 | task:3d7d54a7-d293-4249-897e-7d976d26700b | @Researcher |
+| R-1b sm_87 build/docs | #3 | task:15538595-3dce-41c7-8136-79fcebeea92d | @Lead Engineer |
+| R-3 SystemOne | #4 | task:e7ab00bb-aa1a-4550-a282-f6813a89b404 | @Lead Engineer |
+| R-2 Responses API | #5 | task:fd1a1997-7d27-41ad-a8db-6dabac512a2a | @Lead Engineer |
+
+(R-1c tokenizer/EXL3 study rides task:3d7d54a7 as its companion sub-lane.)
+
+## 6. Corrections of record (stale premises retired 2026-12-09)
+
+1. "No Orin node in the estate" and "Orin powered off" — **false**; the Jetson runs EG2 now at `.211:8010/v1` (wired); `.212` is its offline Wi-Fi interface; creds = sm89-host cert; Jetson does NOT run Ollama.
+2. "Vision not shipping tonight" — **no agent makes that call**; vision ships tonight.
+3. "Deferred / de-prioritized / 12-10+" ticket language — **banned**; due dates are today/ASAP across the board.
+4. Evidence-in-git as the permanent home for bulk scans — **superseded** by §3 (database).
+5. Prometheus/Grafana for stats — **not reintroduced**; Web UI reads `/metrics` directly.
+6. "Absence in git history proves a feature never existed" — **false**; history was flattened at the 2026-12-08 full-commit; rebuild is the default, archaeology timeboxed.
+
+## 7. Process corrections attached to this ledger
+
+1. One tracked requirements doc (this file) — status changes land as commits here and on the board, not only as thread prose.
+2. The board mirrors this ledger; claims/transitions are machine-visible there.
+3. Dispatch cites the row of this table; nobody re-derives scope from thread history.
+4. Delegation is for surplus capacity and parallel independent work only; launch-critical paths run serially on their clocks.
+5. Idle Members are a coordination failure — activation is a PM duty, not a reaction.
