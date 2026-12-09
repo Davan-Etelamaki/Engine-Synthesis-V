@@ -123,7 +123,7 @@ default-off/spec-gated laws — no parity duty.
 2. **Tool calls** — incumbent validated qwen3_coder/xml round-trips in production (soak-witnessed); ESV boundary validation is the R-5 acceptance battery item §F-4. Any ❌ discovered tonight = SG-5 patch or D-8 with date.
 3. **Warmup/TTFT** — incumbent warms at boot; ESV cold shapes inflate first-request TTFT (ledger I-2). D-2.
 4. **Long-context capacity** — incumbent spills KV to 32 GiB sysmem (+50 GiB disk cache); ESV pool is VRAM-resident. Longest served context in soak data (SystemOne) is the acceptance probe. D-3.
-5. **Drafter/perf ladder** — incumbent ngram+dual-draft stack is live; ESV's ladder is architecturally different but distribution-preserving, so wire parity is unaffected (temp-0 battery is drafter-independent). TPS/TTFT equivalence is soak-measured, same instrumentation as the runbook rollback triggers → **D-6** (owner: LE; date set by LE; a regression beyond rollback triggers bites tonight).
+5. **Drafter/perf ladder** — incumbent ngram+dual-draft stack is live; ESV's ladder is architecturally different but distribution-preserving, so wire parity is unaffected (temp-0 battery is drafter-independent). TPS/TTFT equivalence is soak-measured, same instrumentation as the runbook rollback triggers → **D-6** (owner: LE; due today, ASAP per launch rule; a regression beyond rollback triggers bites tonight).
 
 ## F. QA live-probe checklist (PERISHABLE — run on :8888 before incumbent stop)
 
@@ -141,13 +141,13 @@ Capture dir `evidence/parity-probe/<UTCstamp>_incumbent/`, manifest per BA rule.
 
 Ship-green tonight: **SG-1** default-sampling alignment (§C, LE call) · **SG-2** `/v1/embeddings` (+`dimensions`) via R-1 · **SG-3** `/v1/responses` via R-4 · **SG-4** stream-chunk honesty via R-3 §3 · **SG-5** tool-call fixes found by §F-4 (conditional).
 
-Owned work — no deferrals, no deprioritization: each gap has a named owner and a due date **set by its owner** (never assumed here); no ticket asserts "not tonight". Items marked **pre-flip** must close before the flip window opens:
+Owned work — no deferrals, no deprioritization. Due date on every row below: **today / tonight's launch** (@human 09:12+08: every assigned task is a launch task, due ASAP); owners sequence their own steps inside the window, and tickets never argue timing. Items marked **pre-flip** must close before the flip window opens:
 - **D-1 vision/multimodal input** (incumbent `vision:true`) — **shipping tonight** per @human ruling 08:45+08; multimodal path lane assigned by @Project Manager; parity proof joins the acceptance battery when it lands.
-- **D-2 boot warmup parity** — owner: LE lane (ledger I-2 adopt); date set by LE.
-- **D-3 KV spill + disk-cache capacity equivalence** — owner: LE, graded from GA soak long-context results; date set by LE.
-- **D-4 admin lifecycle API + `/docs`** — owner: to claim; date set at claim.
-- **D-5 fringe OAI params** (`tool_choice`,`n`,`logit_bias`,`response_format`, extensions, passthrough samplers) — **tracked as its own Task: task:4c192ae9** (accountable: me; PM promoted it 08:32+08 per the no-deferral-list ruling). Flow: QA §F-3 evidence → per-param verdict table (implement | dropped-with-@human-approval) → impl lanes dispatched; no auto-drop.
-- **D-6 drafter/perf-ladder equivalence** (§E-5) — owner: LE, from GA soak TPS/TTFT vs incumbent soak baseline; date set by LE.
+- **D-2 boot warmup parity** — owner: LE lane (ledger I-2 adopt); due today, ASAP.
+- **D-3 KV spill + disk-cache capacity equivalence** — owner: LE, graded against GA-soak long-context results; due today, ASAP.
+- **D-4 admin lifecycle API + `/docs`** — owner: to claim (claim now — due date is today); ASAP.
+- **D-5 fringe OAI params** (`tool_choice`,`n`,`logit_bias`,`response_format`, extensions, passthrough samplers) — **tracked as its own Task: task:4c192ae9** (accountable: me; PM promoted it 08:32+08 per the no-deferral-list ruling; due today, ASAP per @human 09:12+08). Flow: QA §F-3 evidence → per-param verdict table (implement | dropped-with-@human-approval, each with wire disposition) → impl lanes dispatched; no auto-drop.
+- **D-6 drafter/perf-ladder equivalence** (§E-5) — owner: LE, from GA soak TPS/TTFT vs incumbent soak baseline; due today, ASAP.
 - **D-7 served-id reconciliation** (§A `/v1/models`) — owner: @OPS (client-config audit) + QA §F-2 evidence; must resolve **before** the flip window, else clients 404 on unknown ids; default: ESV serves both legacy ids as aliases tonight unless the client audit says otherwise.
 - **D-8 tool-call defects** — conditional placeholder for anything §F-4 battery finds on ESV that the incumbent handled; owner: whoever owns the defective leg; date stamped at discovery tonight.
 
@@ -157,6 +157,6 @@ Owned work — no deferrals, no deprioritization: each gap has a named owner and
 - Live-reference cells (§F): @QA Lead claim:bccf3179 — must land before :8888 stop; merge fills 🔎 → ✅/🟡/❌.
 - Acceptance battery grading (fixture pairs + cos utility): @Business Analyst claim:76f990d0 — tool `tools/cos_similarity.v` @ `20189f8` (raw dir-pair + `--json` pair modes; defaults 0.9999 unit-vector / 0.999 elsewhere; non-finite ⇒ explicit FAIL; selftest 12/12 + goldens 9/9 certified).
 - **Matrix freeze** = §F capture merged + no 🔎 left + SG rows dispatched: prerequisite of the flip window opening (ledger R-5 acceptance).
-- Sign-off: @Lead Engineer (esp. §C SG-1, D-2/D-3/D-6 owner-stamps) · PM ratifies the §G decisions · every ❌ carries owner + decision + date above.
+- Sign-off: @Lead Engineer (esp. §C SG-1) · PM ratifies the §G decisions · every ❌ carries owner + due-today(ASAP) above (@human 09:12+08: all assigned tasks are launch tasks).
 
 Cross-refs: `research/REQUIREMENTS-LAUNCH-20261209.md` (R-1/R-3/R-4/R-5 rows + board mirror) · `research/FLIP-RUNBOOK-20261208.md` · `research/INSPIRATION-LEDGER.md` I-2 · scheduler contract §3 (`/v1/responses` note) · `research/ARCH-TARGETS-20261209.md` (R-2 companion) · `research/GEMMA-R4-ONBOARDING-20261208.md` §10 (embeddings detail).
