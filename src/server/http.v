@@ -40,6 +40,16 @@ pub:
 
 pub type InferenceHook = fn (prompt_tokens []u32, params cognition.SamplerParams, loop_dec cognition.LoopDecision) InferenceResult
 
+// Server-side (HTTP-layer) counters. The `hook_*` fields are the LEDGER FOR THE
+// INJECTION SEAM ONLY: `ServerOptions.infer_fn` produces an InferenceResult
+// without ever touching the scheduler, so those draft / greedy-speculative / GDN
+// events exist nowhere else. On the real scheduler paths the same events are
+// counted once, engine-wide, by `Scheduler.acc_a/acc_w/rewinds` and
+// `draft.MmapStore.gs_stats()`, and are NOT added here — previously they were
+// accumulated per request from InferenceResult and then ADDED to the scheduler
+// figures in handle_metrics, double-counting every event (and the owner-loop
+// path populated only one of the two ledgers). handle_metrics therefore sums two
+// disjoint populations: scheduler-global + injection-seam.
 pub struct ServerMetrics {
 pub mut:
 	mu                      sync.Mutex
@@ -47,14 +57,14 @@ pub mut:
 	active_jobs             int
 	prompt_tokens_total     u64
 	completion_tokens_total u64
-	draft_accepted_total    u64
-	draft_proposed_total    u64
-	gs_hits                 u64
-	gs_lookups              u64
+	hook_accepted_draft     u64
+	hook_proposed_draft     u64
+	hook_gs_hits            u64
+	hook_gs_lookups         u64
+	hook_gdn_discards       u64
 	ttft_ms_sum             f64
 	ttft_samples            u64
 	decode_ms_sum           f64
-	gdn_staged_discards     u64
 	disk_tier_bytes         u64
 }
 
@@ -732,6 +742,10 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 	mut ttft_ms := f64(time.sys_mono_now() - t_start) / 1e6
 	mut t_dec_start := time.sys_mono_now()
 
+	// Which ledger owns the speculative counters on `res`: the injection seam
+	// produced them (nowhere else they can be counted), or the scheduler did
+	// (already counted engine-wide, so they must NOT be added again here).
+	mut res_from_hook := false
 	mut res := InferenceResult{
 		chunks:            []string{}
 		completion_tokens: 0
@@ -739,6 +753,7 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 	}
 	if hook := h.opts.infer_fn {
 		res = hook(prompt_ids, params, loop_dec)
+		res_from_hook = true
 	} else if via_owner && job_id >= 0 {
 		// R-3 §3/I6: truthful incremental consumption. The loop publishes one
 		// frame per step boundary; every frame goes through this job's own
@@ -942,16 +957,22 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 		0
 	}
 
+	// Completion/latency series are request-level truth. The speculative series
+	// are folded in ONLY for injection-seam results, where the scheduler ledger
+	// is empty by construction; on the real paths they would double-count the
+	// scheduler's own engine-wide totals (see ServerMetrics).
 	h.metrics.mu.@lock()
 	h.metrics.completion_tokens_total += u64(comp_toks)
-	h.metrics.draft_accepted_total += u64(res.accepted_draft)
-	h.metrics.draft_proposed_total += u64(res.proposed_draft)
-	h.metrics.gs_hits += u64(res.gs_hits)
-	h.metrics.gs_lookups += u64(res.gs_lookups)
 	h.metrics.ttft_ms_sum += ttft_ms
 	h.metrics.ttft_samples++
 	h.metrics.decode_ms_sum += dec_ms
-	h.metrics.gdn_staged_discards += u64(res.gdn_discards)
+	if res_from_hook {
+		h.metrics.hook_accepted_draft += u64(res.accepted_draft)
+		h.metrics.hook_proposed_draft += u64(res.proposed_draft)
+		h.metrics.hook_gs_hits += u64(res.gs_hits)
+		h.metrics.hook_gs_lookups += u64(res.gs_lookups)
+		h.metrics.hook_gdn_discards += u64(res.gdn_discards)
+	}
 	h.metrics.mu.unlock()
 
 	mut has_tools := false
@@ -1703,11 +1724,6 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 
 	h.metrics.mu.@lock()
 	req_tot := h.metrics.requests_total
-	active_j := if h.metrics.active_jobs > sched_m.active_jobs {
-		h.metrics.active_jobs
-	} else {
-		sched_m.active_jobs
-	}
 	comp_toks := h.metrics.completion_tokens_total
 	dec_ms := h.metrics.decode_ms_sum
 	ttft_ms := if h.metrics.ttft_samples > 0 {
@@ -1715,22 +1731,41 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	} else {
 		0.0
 	}
-	acc_tot := h.metrics.draft_accepted_total + sched_m.acc_a
-	prop_tot := h.metrics.draft_proposed_total + sched_m.acc_w
+	hook_acc := h.metrics.hook_accepted_draft
+	hook_prop := h.metrics.hook_proposed_draft
+	hook_gs_h := h.metrics.hook_gs_hits
+	hook_gs_l := h.metrics.hook_gs_lookups
+	hook_gdn := h.metrics.hook_gdn_discards
+	h.metrics.mu.unlock()
+
+	// Two DISJOINT populations are summed, never two views of one event: the
+	// scheduler's engine-wide ledger (`sched_m`, snapshotted under h.mu above)
+	// plus the injection-seam ledger (results produced by ServerOptions.infer_fn,
+	// which the scheduler never observed). On any real path the seam ledger is
+	// zero, so these legacy gauges now equal the appended rider series by
+	// construction — es_draft_accepted_total / es_draft_proposed_total /
+	// es_gs_lookup_hits_total / es_gs_misses_total / es_rewinds_total — instead
+	// of sitting exactly one duplicate above them.
+	acc_tot := hook_acc + sched_m.acc_a
+	prop_tot := hook_prop + sched_m.acc_w
 	acc_rate := if prop_tot > 0 {
 		f64(acc_tot) / f64(prop_tot)
 	} else {
 		0.0
 	}
-	gs_h_tot := h.metrics.gs_hits + sched_m.gs_hits
-	gs_l_tot := h.metrics.gs_lookups + sched_m.gs_hits + sched_m.gs_misses
+	gs_h_tot := hook_gs_h + sched_m.gs_hits
+	gs_l_tot := hook_gs_l + sched_m.gs_hits + sched_m.gs_misses
 	gs_rate := if gs_l_tot > 0 {
 		f64(gs_h_tot) / f64(gs_l_tot)
 	} else {
 		0.0
 	}
-	gdn_discards := h.metrics.gdn_staged_discards + sched_m.rewinds
-	h.metrics.mu.unlock()
+	gdn_discards := hook_gdn + sched_m.rewinds
+	// Active-jobs gauge = the scheduler's own live job set, which is the truth
+	// under the owner loop (requests may be queued ahead of admission).
+	// h.metrics.active_jobs stays exactly what /health has always reported:
+	// in-flight HTTP requests.
+	active_j := sched_m.active_jobs
 
 	tok_per_sec := if dec_ms > 0.0 { f64(comp_toks) / (dec_ms / 1000.0) } else { 0.0 }
 	accept_hdr := req.header.get(.accept) or { '' }
