@@ -103,8 +103,7 @@ fn drain_arm(i int, ch chan scheduler.StepOutput, ref []u32, cancel_at int, jid 
 				prev_step = fr.step_index
 				got << fr.new_tokens
 				if cancel_at > 0 && !fired && rep.frames >= cancel_at && !fr.finished && jid >= 0 {
-					mut lo := loop
-					lo.cancel(jid)
+					loop.cancel(jid) // mut-receiver method through &ptr: legal, no mut binding needed
 					fired = true // fired once; now just drain to close
 				}
 				if fr.finished {
@@ -147,8 +146,7 @@ fn drain_arm(i int, ch chan scheduler.StepOutput, ref []u32, cancel_at int, jid 
 // reserved job id, per C's seam) then drain with parity checks. Spawn-safe:
 // no mutable non-reference args, owns all its state.
 fn lane_arm(i int, ref []u32, cancel_at int, loop &scheduler.OwnerLoop, out chan TaReport) {
-	mut lo := loop
-	ack := lo.submit_ack(scheduler.SubmitReq{
+	ack := loop.submit_ack(scheduler.SubmitReq{
 		prompt_tokens:  ta_prompt.clone()
 		max_new_tokens: ta_new_tokens
 	}) or {
@@ -199,8 +197,7 @@ fn reference_stream() []u32 {
 // probe_responsive — post-phase liveness: one more job through the loop,
 // drained on the main thread with a 5 s deadline + drain-to-close check.
 fn probe_responsive(lp &scheduler.OwnerLoop) bool {
-	mut lo := lp
-	ch := lo.submit(scheduler.SubmitReq{ prompt_tokens: ta_prompt.clone(), max_new_tokens: 2 }) or {
+	ch := lp.submit(scheduler.SubmitReq{ prompt_tokens: ta_prompt.clone(), max_new_tokens: 2 }) or {
 		return false
 	}
 	mut guard := 0
