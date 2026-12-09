@@ -51,51 +51,52 @@ pub:
 }
 
 pub struct ModelConfig {
-pub:
-	arch                           string
-	model_type                     string
-	num_hidden_layers              int
-	num_attention_heads            int
-	num_key_value_heads            int
-	head_dim                       int
-	rotary_dim                     int
-	hidden_size                    int
-	intermediate_size              int
-	moe_intermediate_size          int
-	shared_expert_intermediate_size int
-	num_experts                    int
-	num_experts_per_tok            int
-	full_attention_interval        int = 4
-	linear_num_key_heads           int
-	linear_num_value_heads         int
-	linear_key_head_dim            int
-	linear_value_head_dim          int
-	linear_conv_kernel_dim         int = 4
-	vocab_size                     int
-	max_position_embeddings        int
+
+pub mut:
+	arch                             string
+	model_type                       string
+	num_hidden_layers                int
+	num_attention_heads              int
+	num_key_value_heads              int
+	head_dim                         int
+	rotary_dim                       int
+	hidden_size                      int
+	intermediate_size                int
+	moe_intermediate_size            int
+	shared_expert_intermediate_size  int
+	num_experts                      int
+	num_experts_per_tok              int
+	full_attention_interval          int = 4
+	linear_num_key_heads             int
+	linear_num_value_heads           int
+	linear_key_head_dim              int
+	linear_value_head_dim            int
+	linear_conv_kernel_dim           int = 4
+	vocab_size                       int
+	max_position_embeddings          int
 	original_max_position_embeddings int
-	rms_norm_eps                   f32 = 1e-6
-	rope_theta                     f32 = 1000000.0
-	rope_factor                    f32 = 1.0
-	partial_rotary_factor          f32 = 1.0
-	hc_count                       int = 4
-	hc_lowrank                     int = 320
-	output_gate_type               string = 'silu'
-	indexer_n_heads                int
-	indexer_kv_heads               int = 1
-	indexer_head_dim               int
-	indexer_budget                 int
-	indexer_compress_ratio         int = 4
-	ple_layer_ids                  []int
-	ple_embed_dim                  int
-	ple_conv_kernel_size           int = 4
-	ngram_size                     int = 3
-	heads_per_ngram                int = 8
-	eos_token_id                   int = 248044
-	image_token_id                 int = 248056
-	mtp_num_hidden_layers          int
-	mtp_use_dedicated_embeddings   bool
-	layer_types                    []string
+	rms_norm_eps                     f32    = 1e-6
+	rope_theta                       f32    = 1000000.0
+	rope_factor                      f32    = 1.0
+	partial_rotary_factor            f32    = 1.0
+	hc_count                         int    = 4
+	hc_lowrank                       int    = 320
+	output_gate_type                 string = 'silu'
+	indexer_n_heads                  int
+	indexer_kv_heads                 int = 1
+	indexer_head_dim                 int
+	indexer_budget                   int
+	indexer_compress_ratio           int = 4
+	ple_layer_ids                    []int
+	ple_embed_dim                    int
+	ple_conv_kernel_size             int = 4
+	ngram_size                       int = 3
+	heads_per_ngram                  int = 8
+	eos_token_id                     int = 248044
+	image_token_id                   int = 248056
+	mtp_num_hidden_layers            int
+	mtp_use_dedicated_embeddings     bool
+	layer_types                      []string
 }
 
 // kv_layer_count is the single source of truth for how many model layers own a
@@ -267,18 +268,18 @@ pub fn open_safetensors_header(path string) !SafetensorsFile {
 		start := offs[0].u64()
 		end := offs[1].u64()
 		tensors[k] = TensorMeta{
-			name: k
-			dtype: dtype
-			shape: shape
+			name:   k
+			dtype:  dtype
+			shape:  shape
 			offset: start
 			length: if end >= start { end - start } else { 0 }
 		}
 	}
 	return SafetensorsFile{
-		path: path
+		path:        path
 		header_size: hdr_len
 		data_offset: 8 + hdr_len
-		tensors: tensors
+		tensors:     tensors
 	}
 }
 
@@ -289,7 +290,11 @@ pub fn load_model_config(dir string) !ModelConfig {
 	archs := root['architectures'] or { json2.Any([]json2.Any{}) }.as_array()
 	arch := if archs.len > 0 { archs[0].str() } else { 'unknown' }
 	model_type := root['model_type'] or { json2.Any('unknown') }.str()
-	tc := if 'text_config' in root { root['text_config'] or { json2.Any(root) }.as_map() } else { root }
+	tc := if 'text_config' in root {
+		root['text_config'] or { json2.Any(root) }.as_map()
+	} else {
+		root
+	}
 	rp := if 'rope_parameters' in tc {
 		tc['rope_parameters'] or { json2.Any(map[string]json2.Any{}) }.as_map()
 	} else {
@@ -377,61 +382,163 @@ pub fn load_model_config(dir string) !ModelConfig {
 		'silu'
 	}
 	return ModelConfig{
-		arch: arch
-		model_type: model_type
-		num_hidden_layers: (tc['num_hidden_layers'] or { json2.Any(0) }).int()
-		num_attention_heads: (tc['num_attention_heads'] or { json2.Any(0) }).int()
-		num_key_value_heads: (tc['num_key_value_heads'] or { json2.Any(0) }).int()
-		head_dim: head_dim
-		rotary_dim: if rot_dim > 0 { rot_dim } else { head_dim }
-		hidden_size: hidden_sz
-		intermediate_size: (tc['intermediate_size'] or { json2.Any(0) }).int()
-		moe_intermediate_size: (tc['moe_intermediate_size'] or { json2.Any(0) }).int()
-		shared_expert_intermediate_size: (tc['shared_expert_intermediate_size'] or { json2.Any(0) }).int()
-		num_experts: (tc['num_experts'] or { json2.Any(0) }).int()
-		num_experts_per_tok: (tc['num_experts_per_tok'] or { json2.Any(0) }).int()
-		full_attention_interval: if fai > 0 { fai } else { 4 }
-		linear_num_key_heads: (tc['linear_num_key_heads'] or { json2.Any(0) }).int()
-		linear_num_value_heads: (tc['linear_num_value_heads'] or { json2.Any(0) }).int()
-		linear_key_head_dim: (tc['linear_key_head_dim'] or { json2.Any(0) }).int()
-		linear_value_head_dim: (tc['linear_value_head_dim'] or { json2.Any(0) }).int()
-		linear_conv_kernel_dim: if l_conv > 0 { l_conv } else { 4 }
-		vocab_size: (tc['vocab_size'] or { json2.Any(0) }).int()
-		max_position_embeddings: (tc['max_position_embeddings'] or { json2.Any(0) }).int()
+		arch:                             arch
+		model_type:                       model_type
+		num_hidden_layers:                (tc['num_hidden_layers'] or { json2.Any(0) }).int()
+		num_attention_heads:              (tc['num_attention_heads'] or { json2.Any(0) }).int()
+		num_key_value_heads:              (tc['num_key_value_heads'] or { json2.Any(0) }).int()
+		head_dim:                         head_dim
+		rotary_dim:                       if rot_dim > 0 { rot_dim } else { head_dim }
+		hidden_size:                      hidden_sz
+		intermediate_size:                (tc['intermediate_size'] or { json2.Any(0) }).int()
+		moe_intermediate_size:            (tc['moe_intermediate_size'] or { json2.Any(0) }).int()
+		shared_expert_intermediate_size:  (tc['shared_expert_intermediate_size'] or { json2.Any(0) }).int()
+		num_experts:                      (tc['num_experts'] or { json2.Any(0) }).int()
+		num_experts_per_tok:              (tc['num_experts_per_tok'] or { json2.Any(0) }).int()
+		full_attention_interval:          if fai > 0 { fai } else { 4 }
+		linear_num_key_heads:             (tc['linear_num_key_heads'] or { json2.Any(0) }).int()
+		linear_num_value_heads:           (tc['linear_num_value_heads'] or { json2.Any(0) }).int()
+		linear_key_head_dim:              (tc['linear_key_head_dim'] or { json2.Any(0) }).int()
+		linear_value_head_dim:            (tc['linear_value_head_dim'] or { json2.Any(0) }).int()
+		linear_conv_kernel_dim:           if l_conv > 0 { l_conv } else { 4 }
+		vocab_size:                       (tc['vocab_size'] or { json2.Any(0) }).int()
+		max_position_embeddings:          (tc['max_position_embeddings'] or { json2.Any(0) }).int()
 		original_max_position_embeddings: orig_max_pos
-		rms_norm_eps: if rms_eps > 0 { rms_eps } else { f32(1e-6) }
-		rope_theta: if rope_theta > 1.0 { rope_theta } else { f32(1000000.0) }
-		rope_factor: if rope_factor > 0.0 { rope_factor } else { f32(1.0) }
-		partial_rotary_factor: if partial_rot > 0.0 { partial_rot } else { f32(1.0) }
-		hc_count: if hc_count > 0 { hc_count } else { 4 }
-		hc_lowrank: if hc_lowrank > 0 { hc_lowrank } else { 320 }
-		output_gate_type: gate_type
-		indexer_n_heads: (tc['indexer_n_heads'] or { json2.Any(0) }).int()
-		indexer_kv_heads: if idx_kv > 0 { idx_kv } else { 1 }
-		indexer_head_dim: (tc['indexer_head_dim'] or { json2.Any(0) }).int()
-		indexer_budget: (tc['indexer_budget'] or { json2.Any(0) }).int()
-		indexer_compress_ratio: if idx_cr > 0 { idx_cr } else { 4 }
-		ple_layer_ids: ple_ids
-		ple_embed_dim: if ple_edim > 0 { ple_edim } else { hidden_sz }
-		ple_conv_kernel_size: if ple_conv > 0 { ple_conv } else { 4 }
-		ngram_size: if ngram_sz > 0 { ngram_sz } else { 3 }
-		heads_per_ngram: if heads_pg > 0 { heads_pg } else { 8 }
-		eos_token_id: eos_id
-		image_token_id: img_tok
-		mtp_num_hidden_layers: (tc['mtp_num_hidden_layers'] or { json2.Any(0) }).int()
-		mtp_use_dedicated_embeddings: (tc['mtp_use_dedicated_embeddings'] or { json2.Any(false) }).bool()
-		layer_types: layer_types
+		rms_norm_eps:                     if rms_eps > 0 { rms_eps } else { f32(1e-6) }
+		rope_theta:                       if rope_theta > 1.0 { rope_theta } else { f32(1000000.0) }
+		rope_factor:                      if rope_factor > 0.0 { rope_factor } else { f32(1.0) }
+		partial_rotary_factor:            if partial_rot > 0.0 { partial_rot } else { f32(1.0) }
+		hc_count:                         if hc_count > 0 { hc_count } else { 4 }
+		hc_lowrank:                       if hc_lowrank > 0 { hc_lowrank } else { 320 }
+		output_gate_type:                 gate_type
+		indexer_n_heads:                  (tc['indexer_n_heads'] or { json2.Any(0) }).int()
+		indexer_kv_heads:                 if idx_kv > 0 { idx_kv } else { 1 }
+		indexer_head_dim:                 (tc['indexer_head_dim'] or { json2.Any(0) }).int()
+		indexer_budget:                   (tc['indexer_budget'] or { json2.Any(0) }).int()
+		indexer_compress_ratio:           if idx_cr > 0 { idx_cr } else { 4 }
+		ple_layer_ids:                    ple_ids
+		ple_embed_dim:                    if ple_edim > 0 { ple_edim } else { hidden_sz }
+		ple_conv_kernel_size:             if ple_conv > 0 { ple_conv } else { 4 }
+		ngram_size:                       if ngram_sz > 0 { ngram_sz } else { 3 }
+		heads_per_ngram:                  if heads_pg > 0 { heads_pg } else { 8 }
+		eos_token_id:                     eos_id
+		image_token_id:                   img_tok
+		mtp_num_hidden_layers:            (tc['mtp_num_hidden_layers'] or { json2.Any(0) }).int()
+		mtp_use_dedicated_embeddings:     (tc['mtp_use_dedicated_embeddings'] or { json2.Any(false) }).bool()
+		layer_types:                      layer_types
 	}
 }
 
+// Text-set gate for embedding_gemma2 (R-1): the shard carries 963 audio/vision
+// tensors beside the 413 language_model.* weights (S0 census,
+// research/GEMMA-R4-ONBOARDING-20261208.md §addendum). Header-level structural
+// check ONLY — count, dtype purity, and the critical shapes (pooler 768x512,
+// PLE global projector 12288x512, embed table 262144x512). Any defect refuses
+// the manifest outright instead of serving a broken embedding model.
+fn eg2_check_text_set(shards []SafetensorsFile) !void {
+	mut n_text := 0
+	mut n_bad_dtype := 0
+	mut have_proj := false
+	mut have_ple := false
+	mut have_emb := false
+	for s in shards {
+		for tn, t in s.tensors {
+			if !t.name.starts_with('language_model.') {
+				continue
+			}
+			n_text += 1
+			if t.dtype != 'BF16' {
+				n_bad_dtype += 1
+			}
+			if t.name == 'language_model.embedding_projection.weight' {
+				have_proj = t.shape.len == 2 && t.shape[0] == 768 && t.shape[1] == 512
+			} else if t.name == 'language_model.ple.per_layer_emb.global_projector.weight' {
+				have_ple = t.shape.len == 2 && t.shape[0] == 12288 && t.shape[1] == 512
+			} else if t.name == 'language_model.model.embed_tokens.weight' {
+				have_emb = t.shape.len == 2 && t.shape[0] == 262_144 && t.shape[1] == 512
+			}
+		}
+	}
+	if n_text != 413 {
+		return error('embedding_gemma2 text set has ${n_text}/413 language_model.* tensors in ${dir_ls_hint(shards)}')
+	}
+	if n_bad_dtype > 0 {
+		return error('embedding_gemma2 text set: ${n_bad_dtype} tensors not BF16 (fp16 NaN-poisons this model)')
+	}
+	if !have_proj {
+		return error('embedding_gemma2: embedding_projection.weight missing or not 768x512')
+	}
+	if !have_ple {
+		return error('embedding_gemma2: ple.per_layer_emb.global_projector.weight missing or not 12288x512')
+	}
+	if !have_emb {
+		return error('embedding_gemma2: model.embed_tokens.weight missing or not 262144x512')
+	}
+}
+
+fn dir_ls_hint(shards []SafetensorsFile) string {
+	if shards.len > 0 {
+		return shards[0].path
+	}
+	return '<no shards>'
+}
+
 pub fn load_model_manifest(dir string) !ModelManifest {
-	cfg := load_model_config(dir)!
+	mut cfg := load_model_config(dir)!
+	// EmbeddingGemma-2 overlay (R-1): load_model_config's Qwen-derived defaults
+	// pick the wrong layer polarity for EG2 (layer%4==0 == full vs EG2's
+	// 5-sliding:1-full cycle) and never read intermediate_size; the generic
+	// loader also miscounts KV layers for EG2 (gdn_layer_count treats every
+	// non-indexed layer as linear/GDN and yields 0 -> no KV buffers at all,
+	// while EG2 needs 24 KV-capable layers, 4 of them windowed-full). Fixup
+	// keyed on model_type; per-layer heterogeneous head geometry stays in
+	// src/model/embedding_gemma2.v (eg2_head_dim/eg2_num_kv_heads/
+	// eg2_rope_theta_for), NOT on cfg.
+	if cfg.model_type == 'embedding_gemma2' {
+		cfg.arch = 'EmbeddingGemma2Model'
+		cfg.num_hidden_layers = 24
+		cfg.num_attention_heads = 4
+		cfg.num_key_value_heads = 2 // NORMAL layers; MQA slots override via eg2_num_kv_heads
+		cfg.head_dim = 256 // NORMAL layers; MQA slots override via eg2_head_dim
+		cfg.rotary_dim = 256
+		cfg.hidden_size = 512
+		if cfg.intermediate_size <= 0 {
+			cfg.intermediate_size = 2048
+		}
+		cfg.full_attention_interval = 5
+		cfg.vocab_size = 262_144
+		cfg.max_position_embeddings = 262_144
+		cfg.original_max_position_embeddings = 262_144
+		cfg.rms_norm_eps = f32(1e-6)
+		cfg.rope_theta = f32(1e6) // full-layer theta; sliding layers use eg2_rope_theta_for
+		cfg.rope_factor = f32(1.0)
+		cfg.partial_rotary_factor = f32(0.5)
+		cfg.hc_count = 0
+		cfg.hc_lowrank = 0
+		cfg.output_gate_type = 'gelu_new'
+		cfg.ple_layer_ids = []
+		cfg.ple_embed_dim = 512
+		cfg.eos_token_id = 1 // EG2 tokenizer <eos> id (generic default is a Qwen id)
+		cfg.mtp_num_hidden_layers = 0
+		cfg.mtp_use_dedicated_embeddings = false
+		mut lt := []string{cap: 24}
+		for l := 0; l < 24; l++ {
+			lt << if (l + 1) % 5 == 0 { 'full_attention' } else { 'sliding_attention' }
+		}
+		cfg.layer_types = lt
+	}
 	entries := os.ls(dir)!
 	mut names := []string{}
 	for e in entries {
 		if e.ends_with('.safetensors') {
 			names << e
 		}
+	}
+	// Single-shard narrowing for embedding_gemma2: only model.safetensors feeds
+	// the text encoder; stray shards (index files never qualify, but a copied
+	// ngram_embedding sidecar could) are dropped from the manifest entirely.
+	if cfg.model_type == 'embedding_gemma2' && 'model.safetensors' in names {
+		names = ['model.safetensors']
 	}
 	names.sort()
 	mut shards := []SafetensorsFile{cap: names.len}
@@ -446,12 +553,15 @@ pub fn load_model_manifest(dir string) !ModelManifest {
 		}
 		shards << st
 	}
+	if cfg.model_type == 'embedding_gemma2' {
+		eg2_check_text_set(shards)!
+	}
 	return ModelManifest{
-		dir: dir
-		cfg: cfg
-		shards: shards
+		dir:         dir
+		cfg:         cfg
+		shards:      shards
 		total_bytes: total_bytes
-		ple_path: ple_path
+		ple_path:    ple_path
 	}
 }
 
@@ -460,10 +570,10 @@ pub fn (m &ModelManifest) build_tensor_index() map[string]TensorLoc {
 	for si, s in m.shards {
 		for name, meta in s.tensors {
 			idx[name] = TensorLoc{
-				shard_idx: si
-				shard_path: s.path
+				shard_idx:   si
+				shard_path:  s.path
 				data_offset: s.data_offset
-				meta: meta
+				meta:        meta
 			}
 		}
 	}
@@ -474,10 +584,10 @@ pub fn (m &ModelManifest) find_tensor(name string) ?TensorLoc {
 	for si, s in m.shards {
 		if meta := s.tensors[name] {
 			return TensorLoc{
-				shard_idx: si
-				shard_path: s.path
+				shard_idx:   si
+				shard_path:  s.path
 				data_offset: s.data_offset
-				meta: meta
+				meta:        meta
 			}
 		}
 	}
@@ -490,10 +600,10 @@ pub fn (m &ModelManifest) find_tensors_prefix(prefix string) []TensorLoc {
 		for name, meta in s.tensors {
 			if name.starts_with(prefix) {
 				out << TensorLoc{
-					shard_idx: si
-					shard_path: s.path
+					shard_idx:   si
+					shard_path:  s.path
 					data_offset: s.data_offset
-					meta: meta
+					meta:        meta
 				}
 			}
 		}
@@ -534,26 +644,26 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 			0
 		}
 		return QuantTensorDesc{
-			base_name: base_name
-			fmt: .exl3
-			weight: w
-			scales: m.find_tensor('${base_name}.scales')
-			suh: m.find_tensor('${base_name}.suh')
-			svh: m.find_tensor('${base_name}.svh')
+			base_name:       base_name
+			fmt:             .exl3
+			weight:          w
+			scales:          m.find_tensor('${base_name}.scales')
+			suh:             m.find_tensor('${base_name}.suh')
+			svh:             m.find_tensor('${base_name}.svh')
 			bits_per_weight: if bpw > 0 && bpw <= 16 { bpw } else { 4 }
-			codebook_id: cb_id
+			codebook_id:     cb_id
 		}
 	}
 	if w := m.find_tensor('${base_name}.q_weight') {
 		return QuantTensorDesc{
-			base_name: base_name
-			fmt: .exl3
-			weight: w
-			scales: m.find_tensor('${base_name}.scales')
-			suh: m.find_tensor('${base_name}.suh')
-			svh: m.find_tensor('${base_name}.svh')
+			base_name:       base_name
+			fmt:             .exl3
+			weight:          w
+			scales:          m.find_tensor('${base_name}.scales')
+			suh:             m.find_tensor('${base_name}.suh')
+			svh:             m.find_tensor('${base_name}.svh')
 			bits_per_weight: 4
-			codebook_id: 1
+			codebook_id:     1
 		}
 	}
 	// 2. Check NVFP4 naming (.weight_packed + .weight_scale + optional .weight_global_scale)
@@ -568,11 +678,11 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 			}
 		}
 		return QuantTensorDesc{
-			base_name: base_name
-			fmt: .nvfp4
-			weight: w
-			scales: m.find_tensor('${base_name}.weight_scale')
-			global_scale: g_scale
+			base_name:       base_name
+			fmt:             .nvfp4
+			weight:          w
+			scales:          m.find_tensor('${base_name}.weight_scale')
+			global_scale:    g_scale
 			bits_per_weight: 4
 		}
 	}
@@ -585,9 +695,9 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 		}
 		return QuantTensorDesc{
 			base_name: base_name
-			fmt: fmt
-			weight: w
-			scales: m.find_tensor('${base_name}.weight_scale_inv')
+			fmt:       fmt
+			weight:    w
+			scales:    m.find_tensor('${base_name}.weight_scale_inv')
 		}
 	}
 	// 4. Direct raw tensor name (e.g. linear_attn.A_log, linear_attn.dt_bias)
@@ -599,8 +709,8 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 		}
 		return QuantTensorDesc{
 			base_name: base_name
-			fmt: fmt
-			weight: w
+			fmt:       fmt
+			weight:    w
 		}
 	}
 	return none
@@ -609,18 +719,18 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov_active bool) PleTable {
 	mut f := os.open(file_path) or { os.File{} }
 	return PleTable{
-		file_path: file_path
-		data_offset: data_offset
-		hot_rows_cap: hot_rows_cap
+		file_path:     file_path
+		data_offset:   data_offset
+		hot_rows_cap:  hot_rows_cap
 		markov_active: markov_active
-		file_open: os.is_file(file_path)
-		fd: f
-		hot_cache: map[u32][]u8{}
-		hot_freq: map[u32]u32{}
-		hot_tick: map[u32]u64{}
+		file_open:     os.is_file(file_path)
+		fd:            f
+		hot_cache:     map[u32][]u8{}
+		hot_freq:      map[u32]u32{}
+		hot_tick:      map[u32]u64{}
 		vram_hot_ptrs: map[u32]voidptr{}
 		markov_counts: map[u32]map[u32]u32{}
-		markov_top: map[u32][]u32{}
+		markov_top:    map[u32][]u32{}
 	}
 }
 
@@ -844,7 +954,11 @@ pub fn (mut p PleTable) load_ple_metadata(manifest &ModelManifest, ngram_size in
 	p.ngram_size = if ngram_size > 1 { ngram_size } else { 3 }
 	p.heads_per_ngram = if heads_per_ngram > 0 { heads_per_ngram } else { 8 }
 	p.num_heads = (p.ngram_size - 1) * p.heads_per_ngram
-	p.head_dim = if ple_embed_dim > 0 && p.num_heads > 0 { ple_embed_dim / p.num_heads } else { 160 }
+	p.head_dim = if ple_embed_dim > 0 && p.num_heads > 0 {
+		ple_embed_dim / p.num_heads
+	} else {
+		160
+	}
 	p.eos_token_id = i64(eos_token_id)
 
 	off_meta := ple_shard.tensors['${prefix}.head_offsets'] or {
@@ -872,10 +986,10 @@ pub fn (mut p PleTable) load_ple_metadata(manifest &ModelManifest, ngram_size in
 			nr := if tm.shape.len >= 1 { tm.shape[0] } else { i64(0) }
 			rw := if tm.shape.len >= 2 { int(tm.shape[1]) } else { 31 }
 			shards << PleShardLoc{
-				name: sname
-				offset: tm.offset
-				length: tm.length
-				num_rows: nr
+				name:      sname
+				offset:    tm.offset
+				length:    tm.length
+				num_rows:  nr
 				row_words: rw
 			}
 			total += nr
@@ -889,10 +1003,10 @@ pub fn (mut p PleTable) load_ple_metadata(manifest &ModelManifest, ngram_size in
 			nr := if tm.shape.len >= 1 { tm.shape[0] } else { i64(0) }
 			rw := if tm.shape.len >= 2 { int(tm.shape[1]) } else { 31 }
 			shards << PleShardLoc{
-				name: '${prefix}.trellis'
-				offset: tm.offset
-				length: tm.length
-				num_rows: nr
+				name:      '${prefix}.trellis'
+				offset:    tm.offset
+				length:    tm.length
+				num_rows:  nr
 				row_words: rw
 			}
 			total = nr
