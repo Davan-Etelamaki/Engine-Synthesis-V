@@ -7,12 +7,17 @@ pub:
 	enable_thinking bool
 }
 
+// Server-default sampling = incumbent flashnext_safe profile (parity-matrix
+// SG-1, 2026-12-09): temp 0.8 / top_k 40 / min_p 0.05. top_p and repetition
+// left at engine values — incumbent built-ins uncaptured; definitive values
+// read at flip hour (matrix §C). These are struct defaults; parse_sampler_params
+// (src/server/http.v) overrides only keys present in the request.
 pub struct SamplerParams {
 pub mut:
-	temperature        f32 = 0.7
+	temperature        f32 = 0.8
 	top_p              f32 = 0.8
-	top_k              int = 20
-	min_p              f32
+	top_k              int = 40
+	min_p              f32 = 0.05
 	repetition_penalty f32 = 1.05
 	presence_penalty   f32
 	frequency_penalty  f32
