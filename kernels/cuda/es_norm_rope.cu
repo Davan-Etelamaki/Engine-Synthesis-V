@@ -249,6 +249,44 @@ __global__ void rmsnorm_per_head_f16_kernel(
     }
 }
 
+// Grouped RMSNorm reading FP32 streams [rows_total, group_dim] laid out as
+// [row][group] and writing FP16. Slice s belongs to group s % num_groups,
+// selecting weight[g * group_dim + d]. Combines the per-stream f32->f16 cast
+// with the groupwise norm (Qwen4Exp MTP pre_fc_norm_hidden, 4 x hidden).
+__global__ void rmsnorm_grouped_f32_f16_kernel(
+    const float* __restrict__ x,
+    const half* __restrict__ weight,
+    half* __restrict__ out,
+    int32_t group_dim,
+    int32_t num_groups,
+    float eps,
+    int32_t unit_offset)
+{
+    __shared__ float sh_warps[32];
+    int64_t slice_idx = (int64_t)blockIdx.x;
+    int tid = threadIdx.x;
+    int num_warps = (blockDim.x + 31) >> 5;
+    const float* row_ptr = x + slice_idx * (int64_t)group_dim;
+    half* out_ptr = out + slice_idx * (int64_t)group_dim;
+    const half* w_ptr = weight + (slice_idx % num_groups) * (int64_t)group_dim;
+
+    float sq_sum = 0.0f;
+    for (int d = tid; d < group_dim; d += blockDim.x) {
+        float v = row_ptr[d];
+        sq_sum += v * v;
+    }
+
+    float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
+    float inv_rms = rsqrtf(total_sq / (float)group_dim + eps);
+    float bias = unit_offset ? 1.0f : 0.0f;
+
+    for (int d = tid; d < group_dim; d += blockDim.x) {
+        float v = row_ptr[d];
+        float w = weight ? (__half2float(w_ptr[d]) + bias) : 1.0f;
+        out_ptr[d] = __float2half_rn(v * inv_rms * w);
+    }
+}
+
 __global__ void cast_f16_to_f32_kernel(
     const half* __restrict__ src,
     float* __restrict__ dst,
@@ -466,6 +504,22 @@ es_status_t es_rmsnorm_per_head_f16(
     }
     rmsnorm_per_head_f16_kernel<<<(unsigned)total_slices, (unsigned)threads, 0, (cudaStream_t)stream>>>(
         (half*)x, (const half*)weight, head_dim, eps, unit_offset);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_rmsnorm_grouped_f32_f16(
+    const void* x, const void* weight, void* out_f16, int32_t rows_total,
+    int32_t num_groups, int32_t group_dim, float eps, int32_t unit_offset,
+    es_stream_t stream)
+{
+    if (!x || !out_f16 || num_groups <= 0 || group_dim <= 0) return ES_ERR_INVALID_ARG;
+    if (rows_total <= 0) return ES_OK;
+    int threads = 256;
+    if (group_dim < threads) {
+        threads = ((group_dim + 31) / 32) * 32;
+    }
+    rmsnorm_grouped_f32_f16_kernel<<<(unsigned)rows_total, (unsigned)threads, 0, (cudaStream_t)stream>>>(
+        (const float*)x, (const half*)weight, (half*)out_f16, group_dim, num_groups, eps, unit_offset);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 

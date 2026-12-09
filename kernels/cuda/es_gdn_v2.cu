@@ -35,6 +35,11 @@ namespace {
 
 constexpr int GDN_K = 4;        // causal conv width (linear_conv_kernel_dim)
 constexpr int GDN_MAX_D = 128;  // max head dim (register/shared sizing)
+// R-8 item-2 (2026-12-09): server path uploads A_log/dt_bias into 64-slot f32
+// bands (256 B/layer act-region carve, qwen4_exp.v init_device_arenas); the
+// kernel contract caps v-heads at that band capacity so an over-wide geometry
+// fails at the ABI boundary instead of reading past the band.
+constexpr int GDN_MAX_V_HEADS = 64;
 
 __device__ __forceinline__ float silu_f(float x) {
     return x / (1.0f + expf(-x));
@@ -292,7 +297,7 @@ es_status_t es_gdn_step_v2(
     int32_t slots, int32_t group_factor, int32_t layer_idx,
     int32_t staged_mode, es_stream_t stream)
 {
-    if (num_k_heads <= 0 || num_v_heads <= 0 ||
+    if (num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads > GDN_MAX_V_HEADS ||
         head_k_dim <= 0 || head_k_dim > GDN_MAX_D ||
         head_v_dim <= 0 || head_v_dim > GDN_MAX_D ||
         head_k_dim != head_v_dim ||                    // block model contracts equality

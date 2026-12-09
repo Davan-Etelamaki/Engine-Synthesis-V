@@ -1341,9 +1341,8 @@ fn case_args(mut dev Dev) !bool {
 
 // REALGEO: real Qwen4 geometry (kh=16/kd=128/vh=32/vd=128/gf=2/30 layers/16
 // slots, bsz=1 seq=8), bands seeded inside JE-A's measured envelopes.
-fn case_realgeo() !bool {
-	g := geo_new(16, 128, 32, 128, 2, 30, 16, 1, 8)
-	mut c := Case{ name: 'REALGEO' }
+fn run_realgeo(label string, g Geo) !bool {
+	mut c := Case{ name: label }
 	mut f := fix_make(1234, g)
 	mut r2 := rand_new(4242)
 	for h in 0..g.vh {
@@ -1351,7 +1350,7 @@ fn case_realgeo() !bool {
 		f.dt_bias[h] = r2.f(16.2812, -10.5)
 	}
 	mut dev := dev_new(g) or {
-		println('GOLD-GDN REALGEO SKIP device alloc failed: ${err}')
+		println('GOLD-GDN ${label} SKIP device alloc failed: ${err}')
 		return true
 	}
 	mut bc := f.base_c.clone()
@@ -1435,6 +1434,20 @@ fn case_realgeo() !bool {
 	return c.report()
 }
 
+fn case_realgeo() !bool {
+	return run_realgeo('REALGEO', geo_new(16, 128, 32, 128, 2, 30, 16, 1, 8))
+}
+
+// R-8 item-2 (2026-12-09): boot-#6 GDN geometry widened to 48 v-heads
+// (kh=16, gf=3, vh=48, kdim=vdim=128, 30 gdn layers, 16 slots). Acceptance
+// line: REALGEO48 L0.out cos>0.999 vs the op-mirroring fp32 host reference
+// — cmp_out_cos enforces the 0.999 floor per row and the GDN_MAX_V_HEADS=64
+// ABI cap is exercised in-range by this same case. Fixture seeds mirror
+// REALGEO so deltas across head counts isolate head-width effects only.
+fn case_realgeo48() !bool {
+	return run_realgeo('REALGEO48', geo_new(16, 128, 48, 128, 3, 30, 16, 1, 8))
+}
+
 // ================================== main ======================================
 
 fn main() {
@@ -1461,6 +1474,7 @@ fn main() {
 	dev.free()
 	if !quick {
 		ok = (case_realgeo() or { println('GOLD-GDN io error: ${err}'); false }) && ok
+		ok = (case_realgeo48() or { println('GOLD-GDN io error: ${err}'); false }) && ok
 	}
 	println('GOLD-GDN OVERALL ${if ok { 'GREEN' } else { 'RED' }}')
 	exit(if ok { 0 } else { 1 })
