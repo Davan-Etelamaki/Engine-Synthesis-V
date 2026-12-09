@@ -347,7 +347,9 @@ fn run_shutdown_under_load(reports chan TaReport) {
 	o.start()
 	wf := &WFlag{}
 	go watchdog(60000, 'shutdown-under-load', wf)
-	mut chs := []chan scheduler.StepOutput{}
+	// Handler-realistic shape: each consumer attaches at its own submit
+	// (cold backlog with no consumer attached can legitimately park the
+	// owner — bounded-plane policy, see owner_loop.v data-plane note).
 	for i in 0..ta_live {
 		ack := o.submit_ack(scheduler.SubmitReq{
 			prompt_tokens:  ta_prompt.clone()
@@ -355,11 +357,8 @@ fn run_shutdown_under_load(reports chan TaReport) {
 		}) or {
 			panic('T-A′ FAIL rc4: shutdown-arm submit ${i} rejected: ${err.msg()}')
 		}
-		chs << ack.ch
-	}
-	for i in 0..ta_live {
 		// ref empty, cancel_at 0: shutdown lanes only assert clean close
-		go drain_arm(i, chs[i], []u32{}, 0, -1, o, reports)
+		go drain_arm(i, ack.ch, []u32{}, 0, -1, o, reports)
 	}
 	o.stop() // immediately: sweep must unblock every lane
 	all := collect_reports(reports, ta_live, 'shutdown')

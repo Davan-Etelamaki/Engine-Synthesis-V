@@ -457,10 +457,15 @@ fn (mut o OwnerLoop) handle_cmd(cmd OwnerCmd) {
 			// Data plane gets bounded burst tolerance (pairs with the
 			// buffered command plane): the owner must never sit blocked
 			// in a frame push while a consumer is mid-command, or the
-			// cross-cycle deadlock recurs. Ordering/completeness are
-			// untouched — buffered chans preserve FIFO and drain fully
-			// before the close edge.
-			ch := chan StepOutput{cap: 8}
+			// cross-cycle deadlock recurs. 64 frames per lane exceeds any
+			// contract-legitimate per-job emission (tokens + terminal
+			// frame ≪ 64), so steady-state owners never park; a deeper
+			// backlog means a pathological slow consumer, where parking
+			// the owner is the intended backpressure (documented: lanes
+			// attach their drains at submit time, as http handlers do).
+			// Ordering/completeness untouched — buffered chans preserve
+			// FIFO and drain fully before the close edge.
+			ch := chan StepOutput{cap: 64}
 			cmd.out_slot <- ch
 			o.outs[job_id] = ch
 			o.pending[job_id] = cmd.req
