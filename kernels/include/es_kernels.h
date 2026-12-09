@@ -191,7 +191,14 @@ es_status_t es_gdn_step_staged(
  *   slot-major: ptr = plane_base + (layer_idx*slots + slot)*stride.
  * a_proj/b_proj: per-row projected [bsz*seqlen, num_v_heads] fp16 activations
  *   (in_proj_a/in_proj_b applied by the caller; kernel converts to fp32).
- * A_log/dt_bias: per-head checkpoint vectors [num_v_heads].
+ * A_log/dt_bias: per-head f32 checkpoint vectors [num_v_heads], capped at
+ *   num_v_heads <= 64 (GDN_MAX_V_HEADS). Server path feeds per-layer pointers
+ *   into the act-region f32 bands: 256 B/layer (64 f32 slots), bands at
+ *   +448/+452 MiB of the 456 MiB 'act_scratch_and_graph_desc' reservation
+ *   (R-8 item-2 widening from 128 B/layer at +432/+436 of 448, 2026-12-09);
+ *   band pointers are V-computed, the kernel only indexes [0, num_v_heads).
+ *   Gate-projection planes a_proj/b_proj are 16 MiB each (+416/+432),
+ *   sized rows x num_v_heads f16 = 128 B/pos with rows capped 131 072.
  * staged_mode preserves v1 semantics (1 = init stage from base + run, 2 =
  *   continue stage, 3 = commit stage -> base over all layers x slots with
  *   qkv/out NULL), now gained the layer term via layer_idx.
