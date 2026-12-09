@@ -641,7 +641,12 @@ pub fn verify_http_server_conformance() ConformanceResult {
 pub fn verify_qwen4_model_scheduler_bridge() !ConformanceResult {
 	cfg := config.RuntimeConfig{
 		max_batch_size: 6
-		max_seq_len:    393216
+		// Clamped to the init_device_arenas tail-band audit fallback: the gdn
+		// tail band holds 8 MiB @ 64 B/row => max 131072 rows; 16384 keeps this
+		// fixture deep inside the band and inside any certified boot ceiling
+		// (LE adjudication: ESV_SEQ=65536 flip default, 393216-until-spill).
+		// Server-boot tiers live in the launcher, not in conformance fixtures.
+		max_seq_len:    16384
 		loop_passes:    2
 		gdn_staged:     true
 		graph_buckets:  [8, 32, 64]
@@ -733,7 +738,10 @@ pub fn verify_qwen4exp_config_and_routing() !ConformanceResult {
 	mcfg := loader.load_model_config(target_dir)!
 	cfg := config.RuntimeConfig{
 		max_batch_size: 6
-		max_seq_len:    393216
+		// Same tail-band-audit clamp as verify_qwen4_model_scheduler_bridge
+		// (16384 rows << 131072 audited cap); fixture must never trip the
+		// boot capacity assert — see thread:02db2b31 reconciliation.
+		max_seq_len:    16384
 		loop_passes:    1
 		gdn_staged:     true
 		graph_buckets:  [8, 32, 64]

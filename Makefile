@@ -34,8 +34,11 @@ check-c:
 plan:
 	$(V) run src/main.v --plan
 
-conformance:
-	$(V) run src/main.v --conformance
+# Leg-printing conformance route: run the BUILT binary (interpreted `v run`
+# link-fails without the full cuda link set — target defect, fixed here by
+# routing through build). Runs on test venues (sm89-host/Jetson), never on prod.
+conformance: build
+	./bin/engine-synthesis --conformance
 
 clean:
 	rm -rf bin
