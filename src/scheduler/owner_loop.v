@@ -134,6 +134,13 @@ mut:
 	outs map[int]chan StepOutput
 	// waiting FIFO (§2): ids submitted but not yet admitted.
 	waiting []int
+	// Queueing spine (§2 deferred admit): the loop reserves a job id at
+	// submit time and holds the request HERE until the row's admission
+	// boundary executes it (submit_request_at). Saturated lanes therefore
+	// queue — they are never rejected by the transport-layer batch cap
+	// (concurrent-drop regression class). Owner-thread-only (I1); every
+	// exit path (admit-time failure, cancel, shutdown sweep) deletes.
+	pending map[int]SubmitReq
 	// §2 preemption discipline: a job may be preempted once before it is
 	// checkpointed; the sink tracks victims here so "newest NON-YET-
 	// checkpointed victim" never double-steals one row. Owner-thread-only
@@ -183,6 +190,7 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	o.inbox = chan OwnerCmd{}
 	o.outs = map[int]chan StepOutput{}
 	o.waiting = []int{}
+	o.pending = map[int]SubmitReq{}
 	o.checkpointed = map[int]bool{}
 	o.mode = mode
 	// R-3 integration (launch cut §2/1.4(c)): the spine admits through C's
@@ -260,7 +268,9 @@ pub fn (mut o OwnerLoop) stop() {
 
 // submit posts a request and returns the created per-job out-channel.
 // Handler-side half of the §7.2 split: no scheduler mutation happens here.
-// Returns an error if the loop rejected the job (cap exceeded / unknown).
+// Since the deferred-admit queue landed, an armed loop always accepts (the
+// request waits in the loop's FIFO until its admission boundary); an error
+// only means the loop itself is down (closed inbox/slot).
 pub fn (mut o OwnerLoop) submit(req SubmitReq) !chan StepOutput {
 	ack := chan int{}
 	slot := chan chan StepOutput{}
@@ -336,10 +346,39 @@ fn (mut o OwnerLoop) run() {
 		// 2. Snapshot knobs once for this boundary (I2) and build StepCtx.
 		ctx := o.build_step_ctx()
 		// 3. Admission at the step boundary (§2 seam; default = FIFO cap).
-		//    Admitted ids leave the waiting FIFO; they stay in sched.jobs
-		//    and are stepped by step_batch (today's intake semantics).
+		//    Admitted ids leave the waiting FIFO and are SUBMITTED to the
+		//    scheduler at this same boundary (3b) — deferred admit, so
+		//    saturation is absorbed as queueing, never as rejection.
 		admitted := o.admit_fn(&ctx)
 		if admitted.len > 0 {
+			// 3b. Execute admits in FIFO order: pinned-id submit of the
+			//     held request. Failure (pages/GDN exhausted at the
+			//     boundary despite preflight) is TRUTHFUL: a finished
+			//     error frame on the job's channel, then retire — never
+			//     a silent drop.
+			for pid in o.waiting {
+				if pid !in admitted || pid !in o.pending {
+					continue
+				}
+				unsafe { o.sched.submit_request_at(o.pending[pid], pid, false) } or {
+					if ch := o.outs[pid] {
+						ch <- StepOutput{
+							job_id:        pid
+							finished:      true
+							finish_reason: 'error'
+							error_msg:     'admit-time submit failed: ${err.msg()}'
+						}
+						ch.close()
+						o.outs.delete(pid)
+						mut aa3 := unsafe { o.adm }
+						aa3.retire(pid)
+						o.checkpointed.delete(pid)
+					}
+					o.pending.delete(pid)
+					continue
+				}
+				o.pending.delete(pid)
+			}
 			o.waiting = o.waiting.filter(it !in admitted)
 		}
 		// 4. Drive exactly one step over the existing per-job forward_fn
@@ -377,6 +416,7 @@ fn (mut o OwnerLoop) run() {
 		o.checkpointed.delete(jid)
 	}
 	o.outs.clear()
+	o.pending.clear()
 	o.inbox.close()
 }
 
@@ -403,20 +443,33 @@ fn (mut o OwnerLoop) drain_inbox() {
 fn (mut o OwnerLoop) handle_cmd(cmd OwnerCmd) {
 	match cmd.kind {
 		.submit {
-			job_id := unsafe { o.sched.submit_request(cmd.req) } or { -1 }
-			if job_id >= 0 {
-				ch := chan StepOutput{}
-				cmd.out_slot <- ch
-				o.outs[job_id] = ch
-				o.waiting << job_id
-			} else {
-				// closed slot signals failure to the handler
-				cmd.out_slot.close()
-			}
+			// §2 queueing submit: reserve the id on the owner thread and
+			// enqueue; the scheduler-side submit is deferred to the row's
+			// admission boundary (run() step 3b). Saturation queues — it
+			// never rejects (concurrent-drop class eliminated at the spine).
+			job_id := unsafe { o.sched.reserve_job_id() }
+			ch := chan StepOutput{}
+			cmd.out_slot <- ch
+			o.outs[job_id] = ch
+			o.pending[job_id] = cmd.req
+			o.waiting << job_id
 			cmd.ack <- job_id
 		}
 		.cancel {
-			if unsafe { o.sched.cancel_request(cmd.job_id) } {
+			if cmd.job_id in o.pending {
+				// Queued row never admitted: drop the held request and
+				// close owner-side (I3). No scheduler-side cancel needed —
+				// the job does not exist yet.
+				o.pending.delete(cmd.job_id)
+				o.waiting = o.waiting.filter(it != cmd.job_id)
+				if ch := o.outs[cmd.job_id] {
+					ch.close()
+					o.outs.delete(cmd.job_id)
+					mut aa2 := unsafe { o.adm }
+					aa2.retire(cmd.job_id)
+					o.checkpointed.delete(cmd.job_id)
+				}
+			} else if unsafe { o.sched.cancel_request(cmd.job_id) } {
 				if ch := o.outs[cmd.job_id] {
 					ch.close()
 					o.outs.delete(cmd.job_id)

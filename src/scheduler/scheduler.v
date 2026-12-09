@@ -231,6 +231,26 @@ fn (mut s Scheduler) ensure_free_pages(need int) bool {
 }
 
 pub fn (mut s Scheduler) submit_request(req SubmitReq) !int {
+	// Legacy handler-driven entry (toggle-off path): auto id + soft batch cap.
+	return s.submit_request_at(req, -1, true)
+}
+
+// reserve_job_id — monotone id allocation for the owner loop's queueing path
+// (contract §2 deferred-admit). Bumps next_job_id so no later auto submit
+// collides with the reserved id. Owner-thread use only (I1).
+pub fn (mut s Scheduler) reserve_job_id() int {
+	id := s.next_job_id
+	s.next_job_id++
+	return id
+}
+
+// submit_request_at — admission-boundary execution. `wanted_id` < 0 keeps
+// auto numbering; >= 0 pins the id reserved upfront. `enforce_cap` gates the
+// soft max_batch_size refusal: batch sizing is owned by step-boundary
+// admission (contract §2), so the owner loop's deferred submits must not be
+// secondarily refused by the transport layer — capacity fights are settled
+// by admission (with §2 forced-admit preemption), never by silent drops.
+pub fn (mut s Scheduler) submit_request_at(req SubmitReq, wanted_id int, enforce_cap bool) !int {
 	cfg := s.cfg_store.snapshot()
 	if req.prompt_tokens.len == 0 {
 		return error('prompt_tokens must not be empty')
@@ -238,14 +258,19 @@ pub fn (mut s Scheduler) submit_request(req SubmitReq) !int {
 	if req.prompt_tokens.len > cfg.max_seq_len {
 		return error('prompt length ${req.prompt_tokens.len} exceeds max_seq_len ${cfg.max_seq_len}')
 	}
-	if s.jobs.len >= cfg.max_batch_size {
+	if enforce_cap && s.jobs.len >= cfg.max_batch_size {
 		return error('scheduler batch full (${s.jobs.len}/${cfg.max_batch_size})')
 	}
 	if !s.ensure_free_pages(1) {
 		return error('no KV pages available for new request')
 	}
-	job_id := s.next_job_id
-	s.next_job_id++
+	mut job_id := wanted_id
+	if job_id < 0 {
+		job_id = s.next_job_id
+	}
+	if job_id >= s.next_job_id {
+		s.next_job_id = job_id + 1
+	}
 	gdn_slot := s.gdn_mgr.alloc_slot()!
 	mut gdn_state := kv.new_gdn_slot_state(gdn_slot, unsafe { nil }, unsafe { nil })
 	gdn_state.staged_mode = cfg.gdn_staged
