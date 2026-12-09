@@ -1,0 +1,1 @@
+{"detail":"The metrics endpoint is disabled. Set network.enable_metrics to true in config.yml to enable it."}

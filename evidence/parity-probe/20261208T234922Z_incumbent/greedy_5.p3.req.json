@@ -1,0 +1,1 @@
+{"model":"3.05bpw_uncensored_ng3","messages":[{"role":"user","content":"List the first 10 prime numbers, one per line."}],"max_tokens":320,"temperature":0,"seed":7}

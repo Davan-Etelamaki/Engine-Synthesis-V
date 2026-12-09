@@ -1,0 +1,18 @@
+[15.485] : ping - 2026-12-09 00:31:59.302751+00:00
+[15.485] 
+[19.055] data: {"id": "chatcmpl-f7f757c5294941a1ae07d0a5d45ae3f5", "object": "chat.completion.chunk", "created": 1796776322, "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "The"}, "finish_reason": null}], "model": "3.05bpw_uncensored_ng3"}
+[19.055] 
+[19.108] data: {"id": "chatcmpl-f7f757c5294941a1ae07d0a5d45ae3f5", "object": "chat.completion.chunk", "created": 1796776322, "choices": [{"index": 0, "delta": {"reasoning_content": " user"}, "finish_reason": null}], "model": "3.05bpw_uncensored_ng3"}
+[19.108] 
+[19.131] data: {"id": "chatcmpl-f7f757c5294941a1ae07d0a5d45ae3f5", "object": "chat.completion.chunk", "created": 1796776322, "choices": [{"index": 0, "delta": {"reasoning_content": " wants"}, "finish_reason": null}], "model": "3.05bpw_uncensored_ng3"}
+[19.131] 
+[19.153] data: {"id": "chatcmpl-f7f757c5294941a1ae07d0a5d45ae3f5", "object": "chat.completion.chunk", "created": 1796776322, "choices": [{"index": 0, "delta": {"reasoning_content": " me"}, "finish_reason": null}], "model": "3.05bpw_uncensored_ng3"}
+[19.153] 
+[19.174] data: {"id": "chatcmpl-f7f757c5294941a1ae07d0a5d45ae3f5", "object": "chat.completion.chunk", "created": 1796776322, "choices": [{"index": 0, "delta": {"reasoning_content": " to"}, "finish_reason": null}], "model": "3.05bpw_uncensored_ng3"}
+[19.174] 
+[19.196] data: {"id": "chatcmpl-f7f757c5294941a1ae07d0a5d45ae3f5", "object": "chat.completion.chunk", "created": 1796776323, "choices": [{"index": 0, "delta": {"reasoning_content": " say"}, "finish_reason": null}], "model": "3.05bpw_uncensored_ng3"}
+[19.196] 
+[19.196] data: {"id": "chatcmpl-f7f757c5294941a1ae07d0a5d45ae3f5", "object": "chat.completion.chunk", "created": 1796776323, "choices": [{"index": 0, "delta": {}, "finish_reason": "length", "eos_reason": "max_new_tokens"}], "model": "3.05bpw_uncensored_ng3", "timings": {"cache_n": 0, "prompt_n": 13, "prompt_ms": 30.0, "prompt_per_token_ms": 2.3076923076923075, "prompt_per_second": 433.33333333333337, "predicted_n": 6, "predicted_ms": 160.0, "predicted_per_token_ms": 26.666666666666668, "predicted_per_second": 37.5}}
+[19.196] 
+[19.196] data: [DONE]
+[19.196] 

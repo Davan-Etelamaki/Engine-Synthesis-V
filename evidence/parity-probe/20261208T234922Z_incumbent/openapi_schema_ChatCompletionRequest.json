@@ -1,0 +1,1059 @@
+{
+  "properties": {
+    "max_tokens": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Max Tokens",
+      "description": "Aliases: max_length",
+      "examples": [
+        150
+      ]
+    },
+    "min_tokens": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Min Tokens",
+      "description": "Aliases: min_length",
+      "examples": [
+        0
+      ]
+    },
+    "stop": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Stop",
+      "description": "Aliases: stop_sequence"
+    },
+    "banned_strings": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Banned Strings"
+    },
+    "banned_tokens": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Banned Tokens",
+      "description": "Aliases: custom_token_bans",
+      "examples": [
+        [
+          128,
+          330
+        ]
+      ]
+    },
+    "allowed_tokens": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Allowed Tokens",
+      "description": "Aliases: allowed_token_ids",
+      "examples": [
+        [
+          128,
+          330
+        ]
+      ]
+    },
+    "token_healing": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Token Healing"
+    },
+    "temperature": {
+      "anyOf": [
+        {
+          "type": "number",
+          "maximum": 10.0,
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Temperature",
+      "examples": [
+        1.0
+      ]
+    },
+    "temperature_last": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Temperature Last"
+    },
+    "smoothing_factor": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Smoothing Factor"
+    },
+    "top_k": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": -1.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Top K"
+    },
+    "top_p": {
+      "anyOf": [
+        {
+          "type": "number",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Top P",
+      "examples": [
+        1.0
+      ]
+    },
+    "top_a": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Top A"
+    },
+    "min_p": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Min P"
+    },
+    "tfs": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Tfs",
+      "examples": [
+        1.0
+      ]
+    },
+    "typical": {
+      "anyOf": [
+        {
+          "type": "number",
+          "maximum": 1.0,
+          "exclusiveMinimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Typical",
+      "description": "Aliases: typical_p",
+      "examples": [
+        1.0
+      ]
+    },
+    "skew": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Skew",
+      "examples": [
+        0.0
+      ]
+    },
+    "xtc_probability": {
+      "anyOf": [
+        {
+          "type": "number",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Xtc Probability"
+    },
+    "xtc_threshold": {
+      "anyOf": [
+        {
+          "type": "number",
+          "maximum": 1.0,
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Xtc Threshold"
+    },
+    "frequency_penalty": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Frequency Penalty"
+    },
+    "presence_penalty": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Presence Penalty"
+    },
+    "repetition_penalty": {
+      "anyOf": [
+        {
+          "type": "number",
+          "exclusiveMinimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Repetition Penalty",
+      "description": "Aliases: rep_pen",
+      "examples": [
+        1.0
+      ]
+    },
+    "penalty_range": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Penalty Range",
+      "description": "Aliases: repetition_range, repetition_penalty_range, rep_pen_range"
+    },
+    "repetition_decay": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Repetition Decay"
+    },
+    "dry_multiplier": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dry Multiplier",
+      "description": "DRY repetition penalty scale. 0 disables DRY.",
+      "examples": [
+        0.8
+      ]
+    },
+    "dry_base": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dry Base",
+      "description": "Base of the exponential DRY penalty growth per repeated token.",
+      "examples": [
+        1.75
+      ]
+    },
+    "dry_allowed_length": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dry Allowed Length",
+      "description": "Longest repeated sequence DRY leaves unpenalized.",
+      "examples": [
+        2
+      ]
+    },
+    "dry_range": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dry Range",
+      "description": "Number of recent tokens DRY scans. 0 means the whole context.",
+      "examples": [
+        0
+      ]
+    },
+    "dry_penalty_last_n": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dry Penalty Last N",
+      "description": "llama.cpp-style DRY window: -1 scans the whole context, 0 disables DRY, a positive value scans that many recent tokens. Takes precedence over dry_range.",
+      "examples": [
+        -1
+      ]
+    },
+    "dry_sequence_breakers": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Dry Sequence Breakers",
+      "description": "Strings that repeated sequences cannot span; every token containing one of them is a breaker. An empty list uses the backend's default set (punctuation, brackets, quotes, newlines and special tokens).",
+      "examples": [
+        [
+          "\n",
+          ":",
+          "\"",
+          "*"
+        ]
+      ]
+    },
+    "mirostat_mode": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Mirostat Mode"
+    },
+    "mirostat_tau": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Mirostat Tau",
+      "examples": [
+        1.5
+      ]
+    },
+    "mirostat_eta": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Mirostat Eta",
+      "examples": [
+        0.3
+      ]
+    },
+    "add_bos_token": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Add Bos Token"
+    },
+    "ban_eos_token": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Ban Eos Token",
+      "description": "Aliases: ignore_eos",
+      "examples": [
+        false
+      ]
+    },
+    "logit_bias": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Logit Bias",
+      "examples": [
+        {
+          "1": 10,
+          "2": 50
+        }
+      ]
+    },
+    "json_schema": {
+      "anyOf": [
+        {},
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Json Schema"
+    },
+    "regex_pattern": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Regex Pattern"
+    },
+    "grammar_string": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Grammar String",
+      "description": "Constrain generation with a context-free grammar in Lark or llama.cpp GBNF syntax (auto-detected)."
+    },
+    "max_temp": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Max Temp",
+      "description": "Aliases: dynatemp_high",
+      "examples": [
+        1.0
+      ]
+    },
+    "min_temp": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Min Temp",
+      "description": "Aliases: dynatemp_low",
+      "examples": [
+        1.0
+      ]
+    },
+    "temp_exponent": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Temp Exponent",
+      "examples": [
+        1.0
+      ]
+    },
+    "logprobs": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Logprobs"
+    },
+    "top_logprobs": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Top Logprobs"
+    },
+    "adaptive_target": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Adaptive Target"
+    },
+    "adaptive_decay": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Adaptive Decay"
+    },
+    "loop_detect": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Loop Detect",
+      "description": "ExLlamaV3 only. Stops generation when the output settles into repeating the same text. The older name loop_detect_window is accepted, where any window size means on and 0 means off."
+    },
+    "loop_detect_error": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Loop Detect Error",
+      "description": "ExLlamaV3 only. Fail the request when loop detection stops the generation: an HTTP 500 with error code loop_detected, or an error event once a stream has started. Otherwise the output so far is returned with finish_reason \"repetition\"."
+    },
+    "reasoning_override": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Reasoning Override",
+      "description": "Sampler settings that apply only while the model is reasoning, e.g. {\"temperature\": 1.0, \"banned_strings\": [\"but wait,\"]}. Settings left out are the same as for the rest of the response. Chat completions only.",
+      "examples": [
+        {
+          "temperature": 1.0
+        }
+      ]
+    },
+    "model": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Model"
+    },
+    "stream": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Stream",
+      "default": false
+    },
+    "stream_options": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/ChatCompletionStreamOptions"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "response_format": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/CompletionResponseFormat"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "n": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1.0
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "N"
+    },
+    "return_progress": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Return Progress",
+      "description": "Stream prompt processing progress (default: False). In stream mode, emits chunks carrying a top-level prompt_progress object with total, cache, processed and time_ms during prefill, in llama.cpp's format.",
+      "default": false
+    },
+    "stop_after_output": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Stop After Output",
+      "description": "End the generation at the first text it produces (default: False), with finish_reason length. One token usually produces text, but a character split across tokens or the start of a possible stop string takes several, and max_tokens would cut those off. Use this to step through a generation.",
+      "default": false
+    },
+    "best_of": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Best Of",
+      "description": "Not parsed. Only used for OAI compliance."
+    },
+    "echo": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Echo",
+      "description": "Not parsed. Only used for OAI compliance.",
+      "default": false
+    },
+    "suffix": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Suffix",
+      "description": "Not parsed. Only used for OAI compliance."
+    },
+    "user": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "User",
+      "description": "Not parsed. Only used for OAI compliance."
+    },
+    "messages": {
+      "items": {
+        "$ref": "#/components/schemas/ChatCompletionMessage"
+      },
+      "type": "array",
+      "title": "Messages"
+    },
+    "prompt_template": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prompt Template"
+    },
+    "add_generation_prompt": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Add Generation Prompt",
+      "default": true
+    },
+    "template_vars": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Template Vars",
+      "description": "Aliases: chat_template_kwargs",
+      "default": {}
+    },
+    "reasoning_effort": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Reasoning Effort",
+      "description": "Reasoning effort hint, forwarded to the chat template as the reasoning_effort variable. Accepted values depend on the model. An explicit reasoning_effort in template_vars takes precedence."
+    },
+    "enable_thinking": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Enable Thinking",
+      "description": "Reasoning toggle, forwarded to the chat template as the enable_thinking variable. An explicit enable_thinking in template_vars takes precedence."
+    },
+    "verbosity": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Verbosity",
+      "description": "Response verbosity hint, forwarded to the chat template as the verbosity variable. An explicit verbosity in template_vars takes precedence."
+    },
+    "reasoning": {
+      "anyOf": [
+        {
+          "$ref": "#/components/schemas/ReasoningOptions"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "OpenRouter / OpenAI Responses style reasoning options. reasoning.effort and reasoning.enabled map to the reasoning_effort and enable_thinking template variables; the flat top-level fields take precedence. reasoning.max_tokens sets the reasoning token budget, superseded by the flat reasoning_budget_tokens field."
+    },
+    "reasoning_budget_tokens": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Reasoning Budget Tokens",
+      "description": "Aliases: reasoning_budget, thinking_budget, thinking_token_budget. Token budget for reasoning content: when exceeded, the server forces the end of the reasoning phase so the model answers with what it has. 0 ends reasoning as soon as it starts; a negative value or None defers to the server-side default (unlimited if unset). Requires a model with a configured reasoning format."
+    },
+    "reasoning_budget_message": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Reasoning Budget Message",
+      "description": "Text injected before the end-of-reasoning tokens when the reasoning budget is exhausted (default: none, configurable server-side)."
+    },
+    "response_prefix": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Response Prefix"
+    },
+    "continue_final_message": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "enum": [
+            "content",
+            "reasoning_content",
+            "reasoning",
+            "thinking"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Continue Final Message",
+      "description": "Continue the final message instead of starting a new one. true continues its reasoning if it has reasoning and no content, otherwise its content; naming a field continues that field.",
+      "default": false
+    },
+    "tools": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/components/schemas/ToolSpec"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Tools"
+    },
+    "functions": {
+      "anyOf": [
+        {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Functions"
+    },
+    "tool_choice": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "none",
+            "auto",
+            "required"
+          ]
+        },
+        {
+          "$ref": "#/components/schemas/NamedToolChoice"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Tool Choice"
+    },
+    "parallel_tool_calls": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Parallel Tool Calls",
+      "default": true
+    }
+  },
+  "type": "object",
+  "required": [
+    "messages"
+  ],
+  "title": "ChatCompletionRequest"
+}
