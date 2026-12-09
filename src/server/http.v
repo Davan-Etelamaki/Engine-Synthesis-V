@@ -6,6 +6,7 @@ import draft
 import json2
 import kv
 import model
+import multimodal
 import net.http
 import os
 import scheduler
@@ -512,6 +513,33 @@ fn parse_tools(req_map map[string]json2.Any) []tokenizer.ChatTool {
 	return out
 }
 
+fn ingest_chat_image(url string) tokenizer.ChatImage {
+	if url.len == 0 {
+		return tokenizer.ChatImage{
+			format: 'empty'
+		}
+	}
+	if img := multimodal.decode_data_uri(url) {
+		return tokenizer.ChatImage{
+			format: 'png_rgb'
+			width:  img.width
+			height: img.height
+			rgb:    img.rgb
+		}
+	} else {
+		eprintln('[http] image_url passthrough: ${err}')
+		mark := if url.starts_with('data:') {
+			comma := url.index(',') or { -1 }
+			if comma > 5 { url[5 .. comma] } else { 'data' }
+		} else {
+			'remote_url'
+		}
+		return tokenizer.ChatImage{
+			format: mark
+		}
+	}
+}
+
 fn parse_messages(req_map map[string]json2.Any) []tokenizer.ChatMessage {
 	msgs_any := (req_map['messages'] or { json2.Any([]json2.Any{}) }).as_array()
 	mut msgs := []tokenizer.ChatMessage{cap: msgs_any.len}
@@ -535,13 +563,50 @@ fn parse_messages(req_map map[string]json2.Any) []tokenizer.ChatMessage {
 				}
 			}
 		}
+		// OpenAI-style content: plain string, or a parts array with
+		// {type:text} + {type:image_url} parts. Text parts are concatenated
+		// (newline-separated) so the prompt text survives rendering; image
+		// parts are decoded best-effort and ride along on the message.
+		cval := mm['content'] or { json2.Any('') }
+		mut content_str := ''
+		mut images := []tokenizer.ChatImage{}
+		match cval {
+			string { content_str = cval }
+			[]json2.Any {
+				for part in cval {
+					pmap := part.as_map()
+					pkind := (pmap['type'] or { json2.Any('') }).str()
+					match pkind {
+						'text' {
+							txt := (pmap['text'] or { json2.Any('') }).str()
+							if content_str.len > 0 && txt.len > 0 {
+								content_str += '\n'
+							}
+							content_str += txt
+						}
+						'image_url' {
+							iv := pmap['image_url'] or { json2.Any(map[string]json2.Any{}) }
+							url_s := match iv {
+								map[string]json2.Any { (iv['url'] or { json2.Any('') }).str() }
+								string { iv }
+								else { '' }
+							}
+							images << ingest_chat_image(url_s)
+						}
+						else {}
+					}
+				}
+			}
+			else { content_str = cval.str() }
+		}
 		msgs << tokenizer.ChatMessage{
 			role:              (mm['role'] or { json2.Any('user') }).str()
-			content:           (mm['content'] or { json2.Any('') }).str()
+			content:           content_str
 			reasoning_content: (mm['reasoning_content'] or { json2.Any('') }).str()
 			tool_calls:        tcalls
 			tool_call_id:      (mm['tool_call_id'] or { json2.Any('') }).str()
 			name:              (mm['name'] or { json2.Any('') }).str()
+			images:            images
 		}
 	}
 	return msgs

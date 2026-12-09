@@ -18,6 +18,17 @@ pub:
 	arguments string
 }
 
+// ChatImage carries one ingested image_url part. Decoded PNGs arrive as
+// RGB24 scanlines (rgb); anything else is a format-marked pass-through so
+// the request still answers 200 with its text parts intact.
+pub struct ChatImage {
+pub:
+	format   string // 'png_rgb' when decoded, else source media type or origin marker
+	width    int
+	height   int
+	rgb      []u8 // RGB24 row-major when decodable; empty on pass-through
+}
+
 pub struct ChatMessage {
 pub:
 	role              string
@@ -26,6 +37,7 @@ pub:
 	tool_calls        []ChatToolCall
 	tool_call_id      string
 	name              string
+	images            []ChatImage
 }
 
 pub struct ChatToolFunction {
