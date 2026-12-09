@@ -117,7 +117,8 @@ pub mut:
 // Anything else is treated as off so a typo can never silently change engine
 // behaviour on a prod boot.
 fn sched_owner_mode_from_env() scheduler.SchedMode {
-	match os.getenv('ESV_SCHED_OWNER').to_lower() {
+	env := os.getenv('ESV_SCHED_OWNER')
+	match env.to_lower() {
 		'1', 'on', 'true', 'serial' {
 			return .serial
 		}
@@ -374,12 +375,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	// thread is spawned, no scheduler mutation moves off the request thread.
 	owner_mode := sched_owner_mode_from_env()
 	if owner_mode != .off {
-		lp := scheduler.new_owner_loop(sched_ptr, owner_mode)
-		mut mlp := lp
-		mlp.start()
-		unsafe {
-			h_ret.owner = lp
-		}
+		mut lp := scheduler.new_owner_loop(sched_ptr, owner_mode)
+		lp.start()
+		h_ret.owner = lp
 		h_ret.owner_mode = owner_mode
 		println('[engine-synthesis] R-3 scheduler owner loop armed (mode=${owner_mode.mode_str()})')
 	}
@@ -618,7 +616,7 @@ fn apply_stop_strings(text string, stops []string) (string, bool) {
 }
 
 // Adapter over Scheduler (submit_request / step_batch / cancel_request) + LoopCD + StreamParser.
-fn (mut h Handler) run_scheduled_request(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision) ([]cognition.StreamDelta, int, int, int, int, string) {
+fn (mut h Handler) run_scheduled_request(prompt string, params cognition.SamplerParams, loop_dec cognition.LoopDecision) ([]cognition.StreamDelta, int, int, int, int, string, int) {
 	t_start := time.sys_mono_now()
 	prompt_ids := h.encode_prompt(prompt)
 
@@ -637,9 +635,15 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 	}
 
 	stop_ids := resolve_stop_tokens_from_tok(h.tok)
+	// R-3 §7.2 seam: armed = the owner thread owns every scheduler mutation
+	// (I1), so this thread posts a submit command and consumes frames off the
+	// job's out-channel; off = today's in-process submit/step_batch path.
+	via_owner := h.owner != unsafe { nil }
+	mut esv_step := -1 // last step boundary observed for this request (I6)
+	mut owner_ch := chan scheduler.StepOutput{}
 	h.mu.@lock()
 	has_sched_fwd := h.sched.forward_fn != none
-	job_id := h.sched.submit_request(scheduler.SubmitReq{
+	mut req := scheduler.SubmitReq{
 		prompt_tokens:   prompt_ids
 		max_new_tokens:  params.max_tokens
 		temperature:     params.temperature
@@ -648,27 +652,60 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 		stop_tokens:     stop_ids
 		enable_thinking: loop_dec.enable_thinking
 		loop_passes:     loop_dec.passes
-	}) or { -1 }
-	if job_id >= 0 {
-		h.fwd_state.jobs[job_id] = JobForwardState{
-			kv_synced_len: 0
-			params:        params
-			rng_step:      1
+	}
+	mut job_id := -1
+	if via_owner {
+		if ack := h.owner.submit_ack(req) {
+			owner_ch = ack.ch
+			job_id = ack.job_id
+			// Seed per-job forward state before the loop's NEXT boundary can
+			// run the row; the loop's forward_fn reads it under fwd_state.mu.
+			h.fwd_state.mu.@lock()
+			h.fwd_state.jobs[job_id] = JobForwardState{
+				kv_synced_len: 0
+				params:        params
+				rng_step:      1
+			}
+			h.fwd_state.mu.unlock()
+		} else {
+			job_id = -1
+		}
+	} else {
+		job_id = h.sched.submit_request(req) or { -1 }
+		if job_id >= 0 {
+			h.fwd_state.jobs[job_id] = JobForwardState{
+				kv_synced_len: 0
+				params:        params
+				rng_step:      1
+			}
 		}
 	}
 	h.mu.unlock()
 
 	defer {
 		if job_id >= 0 {
-			h.mu.@lock()
-			h.sched.cancel_request(job_id)
+			if via_owner {
+				// Out-channel close is owner-side (I3); this thread only asks
+				// the loop to retire the row. Reached only after the frame
+				// loop has drained the channel to close (or seen the finished
+				// frame), so the inbox post can never wedge against an
+				// undelivered frame send.
+				h.owner.cancel(job_id)
+			} else {
+				h.mu.@lock()
+				h.sched.cancel_request(job_id)
+				h.mu.unlock()
+			}
+			h.fwd_state.mu.@lock()
 			h.fwd_state.jobs.delete(job_id)
-			h.mu.unlock()
+			h.fwd_state.mu.unlock()
 		}
 	}
 
-	// Prefill steps through Scheduler.step_batch()
-	if job_id >= 0 {
+	// Prefill steps through Scheduler.step_batch() — handler-driven path
+	// only; with the owner loop armed, prefill happens on the owner thread
+	// and surfaces as frames on the out-channel.
+	if job_id >= 0 && !via_owner {
 		for {
 			h.mu.@lock()
 			mut still_prefill := false
@@ -688,8 +725,12 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 		}
 	}
 
-	ttft_ms := f64(time.sys_mono_now() - t_start) / 1e6
-	t_dec_start := time.sys_mono_now()
+	// Measurement points are set by the branch that produces tokens: the
+	// owner path records TTFT at the first token-bearing frame (prefill has
+	// already happened on the owner thread by then); the handler-driven path
+	// keeps today's post-prefill point so its numbers stay comparable.
+	mut ttft_ms := f64(time.sys_mono_now() - t_start) / 1e6
+	mut t_dec_start := time.sys_mono_now()
 
 	mut res := InferenceResult{
 		chunks:            []string{}
@@ -698,6 +739,86 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 	}
 	if hook := h.opts.infer_fn {
 		res = hook(prompt_ids, params, loop_dec)
+	} else if via_owner && job_id >= 0 {
+		// R-3 §3/I6: truthful incremental consumption. The loop publishes one
+		// frame per step boundary; every frame goes through this job's own
+		// StreamDecoder (stop-clip + UTF-8 partial holdback in
+		// scheduler/stream.v) and its clipped text is appended per boundary,
+		// so deltas stay per-step instead of one blob at the end.
+		//
+		// The channel is drained to close (or to the finished frame) and is
+		// never abandoned mid-stream: the owner thread can block delivering
+		// the next frame, and a wedged distribution stops the whole engine.
+		// Length limits are therefore enforced engine-side (SubmitReq
+		// .max_new_tokens); once we are past the cap we keep draining but
+		// stop forwarding content to the client.
+		mut emitted_cnt := 0
+		mut acc_sum := 0
+		mut prop_sum := 0
+		mut rew_sum := 0
+		mut fin_reason := 'stop'
+		mut owner_chunks := []string{}
+		mut first_tok_seen := false
+		mut capped := false
+		tok_cp := h.tok
+		detok := fn [tok_cp] (toks []u32) string {
+			if tk := tok_cp {
+				return tk.decode(toks)
+			}
+			return ''
+		}
+		mut dec := scheduler.new_stream_decoder(job_id, params.stop)
+		for {
+			frame := <-owner_ch or {
+				break // loop closed the channel (finish / cancel / shutdown)
+			}
+			if frame.job_id != job_id {
+				continue
+			}
+			if frame.step_index > esv_step {
+				esv_step = frame.step_index
+			}
+			if frame.new_tokens.len > 0 && !first_tok_seen {
+				first_tok_seen = true
+				ttft_ms = f64(time.sys_mono_now() - t_start) / 1e6
+				t_dec_start = time.sys_mono_now()
+			}
+			fo := dec.on_step(frame, detok)
+			if fo.error_msg.len > 0 {
+				eprintln('[engine-synthesis] job=${job_id} stream frame error: ${fo.error_msg}')
+			}
+			if fo.content.len > 0 && !capped {
+				owner_chunks << fo.content
+			}
+			emitted_cnt += frame.new_tokens.len
+			acc_sum += frame.accepted_drafts
+			prop_sum += frame.proposed_drafts
+			rew_sum += frame.rewound_toks
+			if params.max_tokens > 0 && emitted_cnt >= params.max_tokens {
+				capped = true
+			}
+			if fo.finished {
+				if frame.error_msg.len > 0 {
+					eprintln('[engine-synthesis] job=${job_id} finished=${fo.finish_reason}: ${frame.error_msg}')
+				}
+				if fo.finish_reason.len > 0 {
+					fin_reason = fo.finish_reason
+				}
+				if frame.finished {
+					break // loop closes + retires the row at this same boundary
+				}
+				// stop-string clip: client-visible end, engine still running
+				// the row — keep draining so the owner thread never stalls.
+			}
+		}
+		res = InferenceResult{
+			chunks:            owner_chunks
+			completion_tokens: emitted_cnt
+			accepted_draft:    acc_sum
+			proposed_draft:    prop_sum
+			gdn_discards:      rew_sum
+			finish_reason:     fin_reason
+		}
 	} else if has_sched_fwd && job_id >= 0 {
 		mut gen_toks := []u32{}
 		mut emitted_cnt := 0
@@ -705,6 +826,7 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 		mut prop_sum := 0
 		mut rew_sum := 0
 		mut fin_reason := 'stop'
+		mut miss_spins := 0
 		for {
 			h.mu.@lock()
 			outs := h.sched.step_batch() or { []scheduler.StepOutput{} }
@@ -735,8 +857,33 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 					break
 				}
 			}
-			if !found || done || emitted_cnt >= params.max_tokens {
+			if done || emitted_cnt >= params.max_tokens {
 				break
+			}
+			if !found {
+				// Toggle-off race this seam fixes: with the shared scheduler
+				// another request thread's step_batch can carry this job's
+				// frame, so a missing frame is NOT an end of stream. Keep
+				// stepping (each spin advances the shared batch, so it is not
+				// an idle wait) and end only when the job really disappeared.
+				h.mu.@lock()
+				mut alive := false
+				for j in h.sched.jobs {
+					if j.id == job_id {
+						alive = true
+						break
+					}
+				}
+				h.mu.unlock()
+				if !alive {
+					break // retired elsewhere: the stream ended truthfully
+				}
+				miss_spins++
+				if miss_spins > 1000000 {
+					break // guard: job alive but emitting nothing
+				}
+			} else {
+				miss_spins = 0
 			}
 		}
 		decoded := if tok := h.tok { tok.decode(gen_toks) } else { '' }
@@ -823,7 +970,20 @@ fn (mut h Handler) run_scheduled_request(prompt string, params cognition.Sampler
 	} else {
 		res.finish_reason
 	}
-	return deltas, prompt_ids.len, comp_toks, res.accepted_draft, rejected, finish_reason
+	return deltas, prompt_ids.len, comp_toks, res.accepted_draft, rejected, finish_reason, esv_step
+}
+
+// with_step_header attaches x-esv-step-index: the last step boundary this
+// response's output came from (§3/I6 truthful incremental). It is omitted
+// when the owner-loop seam is off — no loop-side boundary numbering exists
+// then, and a fabricated index would be untruthful.
+fn with_step_header(resp http.Response, esv_step int) http.Response {
+	if esv_step < 0 {
+		return resp
+	}
+	mut r := resp
+	r.header.set_custom('x-esv-step-index', esv_step.str()) or {}
+	return r
 }
 
 fn (mut h Handler) next_req_id(prefix string) string {
@@ -861,7 +1021,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, req_loops, req_cd)
 
-	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason := h.run_scheduled_request(prompt,
+	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason, esv_step := h.run_scheduled_request(prompt,
 		params, loop_dec)
 
 	req_id := h.next_req_id('chatcmpl')
@@ -890,7 +1050,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 		total_toks := prompt_toks + comp_toks
 		sb.write_string('data: {"id":${jstr(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr(model_name)},"choices":[],"usage":{"prompt_tokens":${prompt_toks},"completion_tokens":${comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${acc_pred},"rejected_prediction_tokens":${rej_pred},"loop_passes":${loop_dec.passes}}}\n\n')
 		sb.write_string('data: [DONE]\n\n')
-		return text_resp(.ok, 'text/event-stream', sb.str())
+		return with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), esv_step)
 	}
 
 	mut content_sb := strings.new_builder(256)
@@ -919,7 +1079,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	msg_sb.write_string('}')
 	total_toks := prompt_toks + comp_toks
 	body := '{"id":${jstr(req_id)},"object":"chat.completion","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"message":${msg_sb.str()},"finish_reason":${jstr(finish_reason)}}],"usage":{"prompt_tokens":${prompt_toks},"completion_tokens":${comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${acc_pred},"rejected_prediction_tokens":${rej_pred},"loop_passes":${loop_dec.passes}}}'
-	return json_resp(.ok, body)
+	return with_step_header(json_resp(.ok, body), esv_step)
 }
 
 fn (mut h Handler) handle_completions(req http.Request) http.Response {
@@ -957,7 +1117,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(false, req_loops, req_cd)
 
-	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason := h.run_scheduled_request(prompt,
+	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason, esv_step := h.run_scheduled_request(prompt,
 		params, loop_dec)
 
 	req_id := h.next_req_id('cmpl')
@@ -975,7 +1135,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 		}
 		sb.write_string('data: {"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"text":"","finish_reason":${jstr(finish_reason)}}],"usage":{"prompt_tokens":${prompt_toks},"completion_tokens":${comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${acc_pred},"rejected_prediction_tokens":${rej_pred}}}\n\n')
 		sb.write_string('data: [DONE]\n\n')
-		return text_resp(.ok, 'text/event-stream', sb.str())
+		return with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), esv_step)
 	}
 
 	mut txt_sb := strings.new_builder(256)
@@ -984,7 +1144,7 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 		txt_sb.write_string(d.content)
 	}
 	body := '{"id":${jstr(req_id)},"object":"text_completion","created":${created},"model":${jstr(model_name)},"choices":[{"index":0,"text":${jstr(txt_sb.str())},"finish_reason":${jstr(finish_reason)}}],"usage":{"prompt_tokens":${prompt_toks},"completion_tokens":${comp_toks},"total_tokens":${total_toks},"accepted_prediction_tokens":${acc_pred},"rejected_prediction_tokens":${rej_pred}}}'
-	return json_resp(.ok, body)
+	return with_step_header(json_resp(.ok, body), esv_step)
 }
 
 // ===== R-4 /v1/responses — thin adapter over the shared request core =====
@@ -1367,15 +1527,12 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 
 	mut params := parse_sampler_params(m)
 	if mt := m['max_output_tokens'] {
-		// json2 decodes all JSON numbers as the f64 variant; accept integral
-		// f64, reject every other kind explicitly (wire ruling: typed 400s).
-		if !(mt is f64) {
-			return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
-		}
-		nf := mt.f64()
-		n := int(nf)
-		if nf - f64(n) != 0.0 {
-			return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
+		mut n := 0
+		match mt {
+			int { n = mt }
+			else {
+				return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
+			}
 		}
 		if n <= 0 {
 			return responses_err(.bad_request, '`max_output_tokens` must be a positive integer.', 'invalid_request_error', 'max_output_tokens', 'out_of_range')
@@ -1393,7 +1550,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	prompt := tokenizer.render_chat_prompt(msgs, []tokenizer.ChatTool{}, enable_think, preserve_think, custom_tpl)
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
-	deltas, prompt_toks, comp_toks, _acc_pred, _rej_pred, finish_reason := h.run_scheduled_request(prompt, params, loop_dec)
+	deltas, prompt_toks, comp_toks, _acc_pred, _rej_pred, finish_reason, _esv_step := h.run_scheduled_request(prompt, params, loop_dec)
 
 	mut text_sb := strings.new_builder(256)
 	for d in deltas {
@@ -1626,7 +1783,7 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 			h.metrics.mu.@lock()
 			active := h.metrics.active_jobs
 			h.metrics.mu.unlock()
-			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active}}')
+			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}"}')
 		}
 		'/v1/model' {
 			cfg := h.cfg_store.snapshot()

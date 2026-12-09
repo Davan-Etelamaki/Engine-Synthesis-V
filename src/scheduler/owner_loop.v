@@ -282,8 +282,40 @@ pub fn (mut o OwnerLoop) submit(req SubmitReq) !chan StepOutput {
 	return ch
 }
 
-pub fn (mut o OwnerLoop) cancel(job_id int) {
-	o.inbox <- OwnerCmd{ kind: .cancel, job_id: job_id }
+// OwnerSubmitAck — submit()'s out-channel plus the loop-assigned job id.
+// The http.v seam needs the id before the first frame arrives: per-job
+// forward state (sampler params, kv_synced_len) lives server-side keyed by
+// job id and must be seeded before the owner thread's NEXT boundary can run
+// the row — submit()'s channel alone leaves that window unattributable.
+pub struct OwnerSubmitAck {
+pub:
+	ch     chan StepOutput
+	job_id int
+}
+
+// submit_ack — identical handshake to submit() (slot-first receive order,
+// reject path drains the ack) but surfaces the job id from the ack instead
+// of discarding it. Additive: submit()'s ABI is unchanged.
+pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
+	ack := chan int{}
+	slot := chan chan StepOutput{}
+	o.inbox <- OwnerCmd{
+		kind:     .submit
+		req:      req
+		ack:      ack
+		out_slot: slot
+	}
+	ch := <-slot or {
+		_ = <-ack // drain the reject ack so the owner thread never stalls
+		return error('scheduler rejected submit (unknown/cap/fault)')
+	}
+	jid := <-ack or {
+		return error('owner loop closed before acking submit')
+	}
+	return OwnerSubmitAck{ ch: ch, job_id: jid }
+}
+
+pub fn (mut o OwnerLoop) cancel(job_id int) {	o.inbox <- OwnerCmd{ kind: .cancel, job_id: job_id }
 }
 
 pub fn (mut o OwnerLoop) preempt(job_id int) {
