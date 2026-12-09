@@ -1564,14 +1564,19 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	}
 
 	mut params := parse_sampler_params(m)
-	if mt := m['max_output_tokens'] {
-		mut n := 0
-		match mt {
-			int { n = mt }
-			else {
-				return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
-			}
+	if mt_opt := m['max_output_tokens'] {
+		// json2 decodes every JSON number as the f64 variant; `match .. { int }` never
+		// binds a decoded number, so the old int-only arm rejected every valid cap
+		// (launch-review Package 3 / AC2). Validate the f64 variant; reject non-numeric
+		// and non-integral values with the same taxonomy.
+		if !(mt_opt is f64) {
+			return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
 		}
+		nf := mt_opt.f64()
+		if nf - f64(int(nf)) != 0.0 {
+			return responses_err(.bad_request, '`max_output_tokens` must be an integer.', 'invalid_request_error', 'max_output_tokens', 'invalid_input')
+		}
+		mut n := int(nf)
 		if n <= 0 {
 			return responses_err(.bad_request, '`max_output_tokens` must be a positive integer.', 'invalid_request_error', 'max_output_tokens', 'out_of_range')
 		}
