@@ -94,8 +94,8 @@ pub mut:
 	opts      ServerOptions
 	metrics   &ServerMetrics
 	fwd_state &LiveForwardState = &LiveForwardState{}
-	next_job  int = 1
-	req_seq   u64 = 1
+	next_job  int               = 1
+	req_seq   u64               = 1
 	mu        sync.Mutex
 	// R-3 §7.2 handler seam — the single scheduler-owner thread, constructed
 	// only when ESV_SCHED_OWNER arms it (unset/0 = toggle-off spine default,
@@ -194,10 +194,57 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				st.kv_synced_len = 0
 			}
 			is_first_prefill := st.kv_synced_len == 0 && inp.prefix.len > 1
-			unsynced := if st.kv_synced_len < inp.prefix.len {
+			mut unsynced := if st.kv_synced_len < inp.prefix.len {
 				inp.prefix[st.kv_synced_len..]
 			} else {
 				[]u32{}
+			}
+			// R-8 item-5: the scheduler's prefill chunker (next_prefill_batch)
+			// sizes CPU bookkeeping only — step_batch never calls forward_fn on
+			// prefill, so this leg used to write the ENTIRE unsynced prompt into
+			// the named streams band at once and overflow streams_f32 past
+			// streams_row_capacity(). Flush row-cap-sized continuation legs
+			// (is_prefill, eager) so the verify leg below stays inside the band.
+			// Prompts within capacity take the untouched fast path.
+			if !is_dry {
+				mut room := mdl.streams_row_capacity() - inp.draft_tokens.len
+				if room < 1 {
+					room = 1
+				}
+				if unsynced.len > room {
+					pages_pre := pt_ref.seq_pages[inp.job_id] or { []int{} }
+					mut bt := []i32{cap: pages_pre.len}
+					for pid in pages_pre {
+						bt << i32(pid)
+					}
+					seed_pre := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
+					mut off := 0
+					for unsynced.len - off > room {
+						seg := unsynced[off..off + room].clone()
+						mut pos := []i32{len: seg.len}
+						for k2 := 0; k2 < seg.len; k2++ {
+							pos[k2] = i32(st.kv_synced_len + off + k2)
+						}
+						_ = mdl.forward_step(model.ForwardBatch{
+							token_ids:      seg
+							positions:      pos
+							seq_lens:       [i32(st.kv_synced_len + off)]
+							block_table:    bt
+							extra_tokens:   seg.len
+							sample_last_n:  1
+							is_prefill:     true
+							staged_gdn:     cfg.gdn_staged
+							loop_passes:    inp.loop_passes
+							rng_seed:       seed_pre ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ u64(off)
+							dry_run:        false
+							dev_extents:    false
+							use_cuda_graph: false
+						})!
+						off += room
+					}
+					unsynced = unsynced[off..]
+					st.kv_synced_len += off
+				}
 			}
 			mut batch_toks := []u32{cap: unsynced.len + inp.draft_tokens.len}
 			batch_toks << unsynced
@@ -288,8 +335,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					seed_ok = true
 				}
 				if seed_ok {
-					canon_seed := seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ (st.rng_step
-						+ 0xA5A5A5A5A5A5A5A5)
+					canon_seed := seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ (st.rng_step +
+						0xA5A5A5A5A5A5A5A5)
 					st.rng_step++
 					if canon := mdl.forward_step(model.ForwardBatch{
 						token_ids:      [seed_tok]
@@ -1337,19 +1384,24 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'Method not allowed', 'method_not_allowed')
 	}
 	cfg := h.cfg_store.snapshot()
-	mut m := (json2.decode[json2.Any](req.data) or {
-		// Review round 1 mandate: a malformed body that still names a deferred
-		// surface feature surfaces that feature as the typed error instead of
-		// generic invalid_json. Presence-only probe (values unavailable here).
-		enc := unsupported_from_raw(req.data)
-		if enc.len > 0 {
-			return responses_err_from(enc, '')
+	mut m := (
+		json2.decode[json2.Any](req.data) or {
+			// Review round 1 mandate: a malformed body that still names a deferred
+			// surface feature surfaces that feature as the typed error instead of
+			// generic invalid_json. Presence-only probe (values unavailable here).
+			enc := unsupported_from_raw(req.data)
+			if enc.len > 0 {
+				return responses_err_from(enc, '')
+			}
+			return responses_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '', 'invalid_json')
 		}
-		return responses_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '', 'invalid_json')
-	}).as_map()
+	).as_map()
 
 	// Unknown extra fields: ignore + log (client compatibility per the ruling).
-	known_fields := ['model', 'input', 'instructions', 'stream', 'temperature', 'top_p', 'max_output_tokens', 'stop', 'store', 'previous_response_id', 'tools', 'background', 'text', 'enable_thinking', 'preserve_thinking', 'chat_template', 'seed', 'top_k', 'min_p', 'repetition_penalty', 'presence_penalty', 'frequency_penalty']
+	known_fields := ['model', 'input', 'instructions', 'stream', 'temperature', 'top_p',
+		'max_output_tokens', 'stop', 'store', 'previous_response_id', 'tools', 'background', 'text',
+		'enable_thinking', 'preserve_thinking', 'chat_template', 'seed', 'top_k', 'min_p',
+		'repetition_penalty', 'presence_penalty', 'frequency_penalty']
 	mut unk := []string{}
 	for k, v in m {
 		_ = v
@@ -1358,7 +1410,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		}
 	}
 	if unk.len > 0 {
-		eprintln('[responses] ignoring unknown field(s): ${unk.join(",")}')
+		eprintln('[responses] ignoring unknown field(s): ${unk.join(',')}')
 	}
 	// Chat-specific aliases are not part of this surface: retire them so the
 	// shared sampler parser cannot silently consume them (canonical knob is
@@ -1598,12 +1650,12 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	for d in deltas {
 		if d.content.len > 0 {
 			sse_named_event(mut sb, 'response.output_text.delta', '{"type":"response.output_text.delta","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"content_index":0,"delta":${jstr(d.content)}}')
-	sn++
+			sn++
 		}
 	}
 	if status == 'failed' {
-		sse_named_event(mut sb, 'response.failed', '{"type":"response.failed","sequence_number":${sn},"error":{"type":"error","message":${jstr(err_msg)},"code":"server_error"},"response":${resp_object_json(resp_id, created, model_name, status, "", err_msg, "", usage_json)}}')
-	sn++
+		sse_named_event(mut sb, 'response.failed', '{"type":"response.failed","sequence_number":${sn},"error":{"type":"error","message":${jstr(err_msg)},"code":"server_error"},"response":${resp_object_json(resp_id, created, model_name, status, '', err_msg, '', usage_json)}}')
+		sn++
 		sb.write_string('data: [DONE]\n\n')
 		return text_resp(.ok, 'text/event-stream', sb.str())
 	}
@@ -1615,7 +1667,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	sse_named_event(mut sb, 'response.output_item.done', '{"type":"response.output_item.done","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"item":${resp_item_json(msg_id, item_status, text)}}')
 	sn++
 	item_json := resp_item_json(msg_id, item_status, text)
-	sse_named_event(mut sb, 'response.completed', '{"type":"response.completed","sequence_number":${sn},"response":${resp_object_json(resp_id, created, model_name, status, inc_reason, "", item_json, usage_json)}}')
+	sse_named_event(mut sb, 'response.completed', '{"type":"response.completed","sequence_number":${sn},"response":${resp_object_json(resp_id, created, model_name, status, inc_reason, '', item_json, usage_json)}}')
 	sn++
 	sb.write_string('data: [DONE]\n\n')
 	return text_resp(.ok, 'text/event-stream', sb.str())

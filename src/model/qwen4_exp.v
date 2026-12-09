@@ -1382,7 +1382,13 @@ fn f16_u16_to_f32(h u16) f32 {
 	return *unsafe { &f32(&bits) }
 }
 
-fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim int, hc_mult int, ple_emb []f32) ! {
+// execute_ple_injection injects PLE contributions into the streams plane for
+// a flat rows-major batch. R-8 item-5: `slots` carries one slot id per
+// sequence (ForwardBatch.slot_ids convention — uniform rows per sequence,
+// rows % slots.len == 0). Conv state is keyed PER SLOT so concurrent
+// sequences never bleed context through each other's window; empty/misaligned
+// vectors fall back to the legacy whole-batch slot-0 behavior bit-for-bit.
+fn (mut m Qwen4ExpModel) execute_ple_injection(slots []i32, rows int, hidden_dim int, hc_mult int, ple_emb []f32) ! {
 	if !m.ple_state.loaded || ple_emb.len == 0 || m.hc_slots.streams_f32 == unsafe { nil } {
 		return
 	}
@@ -1408,121 +1414,139 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(slot int, rows int, hidden_dim in
 	}
 	win := if k_sz > 1 { (k_sz - 1) * dilation } else { 0 }
 
-	mut conv_st := m.ple_state.slot_conv_st[slot] or { []f32{len: win * hc_hidden} }
-	if conv_st.len < win * hc_hidden {
-		conv_st = []f32{len: win * hc_hidden}
-	}
-	mut gated_hist := []f32{len: (win + rows) * hc_hidden}
-	for t := 0; t < win; t++ {
-		for c := 0; c < hc_hidden; c++ {
-			gated_hist[t * hc_hidden + c] = conv_st[t * hc_hidden + c]
-		}
-	}
-
 	mut key := []f32{len: hc_hidden}
 	mut val := []f32{len: hidden_dim}
 	mut q_normed := []f32{len: hidden_dim}
 	mut k_normed := []f32{len: hidden_dim}
 
-	for r := 0; r < rows; r++ {
-		emb_off := r * ple_dim
-		for out_i := 0; out_i < hc_hidden; out_i++ {
-			mut acc := f32(0.0)
-			w_off := out_i * ple_dim
-			for k := 0; k < ple_dim; k++ {
-				acc += ple_emb[emb_off + k] * f16_u16_to_f32(m.ple_state.key_proj_f16[w_off + k])
-			}
-			key[out_i] = acc
-		}
-		for out_i := 0; out_i < hidden_dim; out_i++ {
-			mut acc := f32(0.0)
-			w_off := out_i * ple_dim
-			for k := 0; k < ple_dim; k++ {
-				acc += ple_emb[emb_off + k] * f16_u16_to_f32(m.ple_state.val_proj_f16[w_off + k])
-			}
-			val[out_i] = acc
-		}
-		for h := 0; h < hc_mult; h++ {
-			base := h * hidden_dim
-			s_base := r * hc_hidden + base
-			mut sq_k := f32(0.0)
-			mut sq_q := f32(0.0)
-			for d := 0; d < hidden_dim; d++ {
-				kv := key[base + d]
-				qv := streams[s_base + d]
-				sq_k += kv * kv
-				sq_q += qv * qv
-			}
-			inv_k := f32(1.0 / math.sqrt(f64(sq_k / f32(hidden_dim) + eps)))
-			inv_q := f32(1.0 / math.sqrt(f64(sq_q / f32(hidden_dim) + eps)))
-			mut dot := f32(0.0)
-			for d := 0; d < hidden_dim; d++ {
-				nk_w := if base + d < m.ple_state.norm_key_f16.len {
-					f32(1.0) + f16_u16_to_f32(m.ple_state.norm_key_f16[base + d])
-				} else {
-					f32(1.0)
-				}
-				nq_w := if base + d < m.ple_state.norm_qry_f16.len {
-					f32(1.0) + f16_u16_to_f32(m.ple_state.norm_qry_f16[base + d])
-				} else {
-					f32(1.0)
-				}
-				kn := key[base + d] * inv_k * nk_w
-				qn := streams[s_base + d] * inv_q * nq_w
-				k_normed[d] = kn
-				q_normed[d] = qn
-				dot += qn * kn
-			}
-			g := dot * gate_scale
-			ag := if g < 0 { -g } else { g }
-			sq_g := f32(math.sqrt(f64(if ag > f32(1e-6) { ag } else { f32(1e-6) })))
-			ss := if g > 0 {
-				sq_g
-			} else if g < 0 {
-				-sq_g
-			} else {
-				f32(0.0)
-			}
-			sig := f32(1.0 / (1.0 + math.exp(f64(-ss))))
-			mut sq_c := f32(0.0)
-			for d := 0; d < hidden_dim; d++ {
-				gv := sig * val[d]
-				streams[s_base + d] += gv
-				sq_c += gv * gv
-			}
-			inv_c := f32(1.0 / math.sqrt(f64(sq_c / f32(hidden_dim) + eps)))
-			for d := 0; d < hidden_dim; d++ {
-				gv := sig * val[d]
-				nc_w := if base + d < m.ple_state.norm_cnv_f16.len {
-					f32(1.0) + f16_u16_to_f32(m.ple_state.norm_cnv_f16[base + d])
-				} else {
-					f32(1.0)
-				}
-				gated_hist[(win + r) * hc_hidden + base + d] = gv * inv_c * nc_w
-			}
-		}
-		if k_sz > 0 && m.ple_state.conv1d_f16.len >= hc_hidden * k_sz {
-			for c := 0; c < hc_hidden; c++ {
-				mut conv_sum := f32(0.0)
-				for tap := 0; tap < k_sz; tap++ {
-					src_t := (win + r) - (k_sz - 1 - tap) * dilation
-					if src_t >= 0 {
-						conv_sum += gated_hist[src_t * hc_hidden + c] * f16_u16_to_f32(m.ple_state.conv1d_f16[c * k_sz + tap])
-					}
-				}
-				silu_c := conv_sum / f32(1.0 + math.exp(f64(-conv_sum)))
-				streams[r * hc_hidden + c] += silu_c
-			}
-		}
+	// Uniform segmentation per ForwardBatch convention: slot_ids carries one
+	// id per sequence and rows divide evenly across sequences. Legacy callers
+	// (empty slots) collapse to a single slot-0 segment — bit-for-bit former
+	// behavior.
+	nseg := if slots.len > 0 && rows % slots.len == 0 {
+		slots.len
+	} else {
+		1
 	}
-	if win > 0 {
+	rps := rows / nseg
+	for si := 0; si < nseg; si++ {
+		slot := if slots.len > 0 {
+			slots[si]
+		} else {
+			0
+		}
+		mut conv_st := m.ple_state.slot_conv_st[slot] or { []f32{len: win * hc_hidden} }
+		if conv_st.len < win * hc_hidden {
+			conv_st = []f32{len: win * hc_hidden}
+		}
+		mut gated_hist := []f32{len: (win + rps) * hc_hidden}
 		for t := 0; t < win; t++ {
-			src_t := rows + t
 			for c := 0; c < hc_hidden; c++ {
-				conv_st[t * hc_hidden + c] = gated_hist[src_t * hc_hidden + c]
+				gated_hist[t * hc_hidden + c] = conv_st[t * hc_hidden + c]
 			}
 		}
-		m.ple_state.slot_conv_st[slot] = conv_st
+
+		for lr := 0; lr < rps; lr++ {
+			r_abs := si * rps + lr
+			emb_off := r_abs * ple_dim
+			for out_i := 0; out_i < hc_hidden; out_i++ {
+				mut acc := f32(0.0)
+				w_off := out_i * ple_dim
+				for k := 0; k < ple_dim; k++ {
+					acc += ple_emb[emb_off + k] * f16_u16_to_f32(m.ple_state.key_proj_f16[w_off + k])
+				}
+				key[out_i] = acc
+			}
+			for out_i := 0; out_i < hidden_dim; out_i++ {
+				mut acc := f32(0.0)
+				w_off := out_i * ple_dim
+				for k := 0; k < ple_dim; k++ {
+					acc += ple_emb[emb_off + k] * f16_u16_to_f32(m.ple_state.val_proj_f16[w_off + k])
+				}
+				val[out_i] = acc
+			}
+			for h := 0; h < hc_mult; h++ {
+				base := h * hidden_dim
+				s_base := r_abs * hc_hidden + base
+				mut sq_k := f32(0.0)
+				mut sq_q := f32(0.0)
+				for d := 0; d < hidden_dim; d++ {
+					kv := key[base + d]
+					qv := streams[s_base + d]
+					sq_k += kv * kv
+					sq_q += qv * qv
+				}
+				inv_k := f32(1.0 / math.sqrt(f64(sq_k / f32(hidden_dim) + eps)))
+				inv_q := f32(1.0 / math.sqrt(f64(sq_q / f32(hidden_dim) + eps)))
+				mut dot := f32(0.0)
+				for d := 0; d < hidden_dim; d++ {
+					nk_w := if base + d < m.ple_state.norm_key_f16.len {
+						f32(1.0) + f16_u16_to_f32(m.ple_state.norm_key_f16[base + d])
+					} else {
+						f32(1.0)
+					}
+					nq_w := if base + d < m.ple_state.norm_qry_f16.len {
+						f32(1.0) + f16_u16_to_f32(m.ple_state.norm_qry_f16[base + d])
+					} else {
+						f32(1.0)
+					}
+					kn := key[base + d] * inv_k * nk_w
+					qn := streams[s_base + d] * inv_q * nq_w
+					k_normed[d] = kn
+					q_normed[d] = qn
+					dot += qn * kn
+				}
+				g := dot * gate_scale
+				ag := if g < 0 { -g } else { g }
+				sq_g := f32(math.sqrt(f64(if ag > f32(1e-6) { ag } else { f32(1e-6) })))
+				ss := if g > 0 {
+					sq_g
+				} else if g < 0 {
+					-sq_g
+				} else {
+					f32(0.0)
+				}
+				sig := f32(1.0 / (1.0 + math.exp(f64(-ss))))
+				mut sq_c := f32(0.0)
+				for d := 0; d < hidden_dim; d++ {
+					gv := sig * val[d]
+					streams[s_base + d] += gv
+					sq_c += gv * gv
+				}
+				inv_c := f32(1.0 / math.sqrt(f64(sq_c / f32(hidden_dim) + eps)))
+				for d := 0; d < hidden_dim; d++ {
+					gv := sig * val[d]
+					nc_w := if base + d < m.ple_state.norm_cnv_f16.len {
+						f32(1.0) + f16_u16_to_f32(m.ple_state.norm_cnv_f16[base + d])
+					} else {
+						f32(1.0)
+					}
+					gated_hist[(win + lr) * hc_hidden + base + d] = gv * inv_c * nc_w
+				}
+			}
+			if k_sz > 0 && m.ple_state.conv1d_f16.len >= hc_hidden * k_sz {
+				for c := 0; c < hc_hidden; c++ {
+					mut conv_sum := f32(0.0)
+					for tap := 0; tap < k_sz; tap++ {
+						src_t := (win + lr) - (k_sz - 1 - tap) * dilation
+						if src_t >= 0 {
+							conv_sum += gated_hist[src_t * hc_hidden + c] * f16_u16_to_f32(m.ple_state.conv1d_f16[c * k_sz + tap])
+						}
+					}
+					silu_c := conv_sum / f32(1.0 + math.exp(f64(-conv_sum)))
+					streams[r_abs * hc_hidden + c] += silu_c
+				}
+			}
+		}
+		if win > 0 {
+			for t := 0; t < win; t++ {
+				src_t := rps + t
+				for c := 0; c < hc_hidden; c++ {
+					conv_st[t * hc_hidden + c] = gated_hist[src_t * hc_hidden + c]
+				}
+			}
+			m.ple_state.slot_conv_st[slot] = conv_st
+		}
 	}
 	rc_h2d := m.streams.dma_h2d_sync(voidptr(m.hc_slots.streams_f32), streams.data, bytes)
 	if rc_h2d != 0 {
@@ -2016,8 +2040,6 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 	} else {
 		-1
 	}
-	slot0 := if batch.slot_ids.len > 0 { batch.slot_ids[0] } else { 0 }
-
 	for i, l in m.layers {
 		lw := if i < m.layer_weights.len {
 			m.layer_weights[i]
@@ -2041,7 +2063,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			if batch.dry_run {
 				trace << 'L${l.idx}:ple_inject(rows=${rows},ngram=${m.manifest.cfg.ngram_size})'
 			} else {
-				m.execute_ple_injection(slot0, rows, hidden_dim, hc_mult, ple_emb)!
+				m.execute_ple_injection(batch.slot_ids, rows, hidden_dim, hc_mult, ple_emb)!
 				if m.tap_dir.len > 0 && l.has_hc_mix && !is_dense_arch && lw.attn_hc_norm_w != unsafe { nil } && m.hc_slots.streams_f32 != unsafe { nil } && m.act.residual != unsafe { nil } {
 					rc_tp := cuda.hc_collapse_f16(m.hc_slots.streams_f32, lw.attn_hc_norm_w, lw.attn_hc_down_w, lw.attn_hc_up_w, eps, m.act.residual, i32(rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
 					if rc_tp != 0 {
@@ -2313,46 +2335,63 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	]
 	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
-	slot0 := if batch.slot_ids.len > 0 { batch.slot_ids[0] } else { 0 }
 
 	mut trace := []string{}
 	mut ple_emb := []f32{}
 	if mut ple := m.ple {
 		if ple.metadata_loaded {
 			ctx := ple.ngram_size - 1
-			mut hist := []i64{len: ctx + rows}
-			prev := m.ple_state.slot_id_hist[slot0] or { []i64{len: ctx, init: ple.eos_token_id} }
-			for c := 0; c < ctx; c++ {
-				hist[c] = if c < prev.len { prev[c] } else { ple.eos_token_id }
-			}
-			mm_tok := i64(m.manifest.cfg.image_token_id)
-			for idx, tok in batch.token_ids {
-				hist[ctx + idx] = if tok >= 10_000_000 { mm_tok } else { i64(tok) }
-			}
-			row_ids := ple.compute_ngram_row_ids(hist)
 			ple_dim := ple.num_heads * ple.head_dim
 			ple_emb = []f32{len: rows * ple_dim}
-			if ple.file_open {
-				for t := 0; t < rows; t++ {
-					for h := 0; h < ple.num_heads; h++ {
-						gid := row_ids[t * ple.num_heads + h]
-						packed := ple.fetch_shard_row(gid) or { []u8{} }
-						if packed.len >= ple.row_bytes {
-							decoded := ple.dequant_trellis_row_f32(packed, h)
-							dst_base := t * ple_dim + h * ple.head_dim
-							for d := 0; d < ple.head_dim; d++ {
-								ple_emb[dst_base + d] = decoded[d]
+			mm_tok := i64(m.manifest.cfg.image_token_id)
+			// R-8 item-5: per-sequence ngram context. Rows divide uniformly
+			// across batch.slot_ids sequences (empty vector = legacy single
+			// slot-0 batch: identical op-order, zero drift).
+			nseg := if batch.slot_ids.len > 0 && rows % batch.slot_ids.len == 0 {
+				batch.slot_ids.len
+			} else {
+				1
+			}
+			rps := rows / nseg
+			for si := 0; si < nseg; si++ {
+				slot := if batch.slot_ids.len > 0 {
+					batch.slot_ids[si]
+				} else {
+					0
+				}
+				mut hist := []i64{len: ctx + rps}
+				prev := m.ple_state.slot_id_hist[slot] or { []i64{len: ctx, init: ple.eos_token_id} }
+				for c := 0; c < ctx; c++ {
+					hist[c] = if c < prev.len { prev[c] } else { ple.eos_token_id }
+				}
+				base := si * rps
+				for k := 0; k < rps; k++ {
+					tok := batch.token_ids[base + k]
+					hist[ctx + k] = if tok >= 10_000_000 { mm_tok } else { i64(tok) }
+				}
+				row_ids := ple.compute_ngram_row_ids(hist)
+				if ple.file_open {
+					for t := 0; t < rps; t++ {
+						for h := 0; h < ple.num_heads; h++ {
+							gid := row_ids[t * ple.num_heads + h]
+							packed := ple.fetch_shard_row(gid) or { []u8{} }
+							if packed.len >= ple.row_bytes {
+								decoded := ple.dequant_trellis_row_f32(packed, h)
+								dst_base := (base + t) * ple_dim + h * ple.head_dim
+								for d := 0; d < ple.head_dim; d++ {
+									ple_emb[dst_base + d] = decoded[d]
+								}
 							}
 						}
 					}
 				}
-			}
-			if ctx > 0 {
-				mut next_prev := []i64{len: ctx}
-				for c := 0; c < ctx; c++ {
-					next_prev[c] = hist[rows + c]
+				if ctx > 0 {
+					mut next_prev := []i64{len: ctx}
+					for c := 0; c < ctx; c++ {
+						next_prev[c] = hist[rps + c]
+					}
+					m.ple_state.slot_id_hist[slot] = next_prev
 				}
-				m.ple_state.slot_id_hist[slot0] = next_prev
 			}
 		} else {
 			for idx, tok in batch.token_ids {
