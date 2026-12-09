@@ -183,10 +183,49 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	o.inbox = chan OwnerCmd{}
 	o.outs = map[int]chan StepOutput{}
 	o.waiting = []int{}
+	o.checkpointed = map[int]bool{}
 	o.mode = mode
-	o.admit_fn = default_admit
+	// R-3 integration (launch cut §2/1.4(c)): the spine admits through C's
+	// page-budget preflight bridge. my_admission fails open to default_admit
+	// when unwired, and the whole OwnerLoop is only constructed behind
+	// ESV_SCHED_OWNER=1 at the http.v seam (§7.2), so toggle-off default is
+	// untouched. Sink enforces the §2 victim law (newest non-checkpointed).
+	o.admit_fn = my_admission
+	o.forced_sink = default_forced_sink
 	o.sched = unsafe { sched }
 	return o
+}
+
+// default_forced_sink — §2 preemption-debt executor. Each id in `forced`
+// was admitted only because the I5 starvation bound expired, possibly past
+// the page budget; the debt is paid by preempting the NEWEST NOT-YET-
+// CHECKPOINTED running victims (contract §2 / preempt_job law), one steal
+// per victim (OwnerLoop.checkpointed). Any residue — no eligible victim
+// left — is recorded as forced_debt telemetry for the T-F torture rather
+// than silently dropped. Runs synchronously on the owner thread inside the
+// admit call, so unchecked mutation of loop state is I1-safe.
+fn default_forced_sink(forced []int, ctx &StepCtx) {
+	mut lp := unsafe { ctx.loop_ref }
+	sched := unsafe { ctx.sched }
+	if lp == unsafe { nil } || sched == unsafe { nil } {
+		return
+	}
+	mut debt := forced.len
+	for i := ctx.running_set.len - 1; i >= 0 && debt > 0; i-- {
+		victim := ctx.running_set[i]
+		if victim in forced || lp.checkpointed[victim] {
+			continue
+		}
+		unsafe { sched.preempt_job(victim) } or { continue }
+		lp.checkpointed[victim] = true
+		debt -= 1
+	}
+	lp.forced_debt += debt
+}
+
+// preemption_debt exposes unresolved §2 page debt (T-F assertion hook).
+pub fn (o &OwnerLoop) preemption_debt() int {
+	return o.forced_debt
 }
 
 pub fn (mut o OwnerLoop) set_admission_fn(f AdmissionFn) {
@@ -231,11 +270,16 @@ pub fn (mut o OwnerLoop) submit(req SubmitReq) !chan StepOutput {
 		ack:      ack
 		out_slot: slot
 	}
-	id := <-ack
-	if id < 0 {
-		return error('scheduler rejected submit (${id})')
+	// Receive in the loop's SEND order (out_slot first, then ack). Both
+	// channels are unbuffered on this build: reading ack first deadlocks
+	// the handler and the owner thread against each other (handle_cmd
+	// parks on `cmd.out_slot <- ch` while the handler parks on `<-ack`).
+	ch := <-slot or {
+		_ = <-ack // drain the reject ack so the owner thread never stalls
+		return error('scheduler rejected submit (unknown/cap/fault)')
 	}
-	return <-slot
+	_ = <-ack // job id; identical to ch's first frame StepOutput.job_id
+	return ch
 }
 
 pub fn (mut o OwnerLoop) cancel(job_id int) {
@@ -281,14 +325,24 @@ fn (mut o OwnerLoop) run() {
 				if out.finished {
 					ch.close()
 					o.outs.delete(out.job_id)
+					// Retire discipline (C's seam): admission ages and the
+					// checkpointed-victim mark die with the job id, so ids
+					// never leak across reuse.
+					mut aa := unsafe { o.adm }
+					aa.retire(out.job_id)
+					o.checkpointed.delete(out.job_id)
 				}
 			}
 		}
 		o.step_no++
 	}
-	// Retire: close every live out-channel so handlers unblock.
-	for ch in o.outs.values() {
+	// Retire: close every live out-channel so handlers unblock, and drop
+	// per-id admission/checkpoint state with them (I3, owner-side only).
+	for jid, ch in o.outs {
 		ch.close()
+		mut aa := unsafe { o.adm }
+		aa.retire(jid)
+		o.checkpointed.delete(jid)
 	}
 	o.outs.clear()
 	o.inbox.close()
@@ -334,6 +388,9 @@ fn (mut o OwnerLoop) handle_cmd(cmd OwnerCmd) {
 				if ch := o.outs[cmd.job_id] {
 					ch.close()
 					o.outs.delete(cmd.job_id)
+					mut aa := unsafe { o.adm }
+					aa.retire(cmd.job_id)
+					o.checkpointed.delete(cmd.job_id)
 				}
 				if cmd.job_id in o.waiting {
 					o.waiting = o.waiting.filter(it != cmd.job_id)
@@ -366,6 +423,7 @@ fn (mut o OwnerLoop) build_step_ctx() StepCtx {
 		adm:          o.adm
 		sched:        o.sched
 		forced_sink:  o.forced_sink
+		loop_ref:     unsafe { &o } // default_forced_sink victim bookkeeping
 	}
 }
 
@@ -380,7 +438,10 @@ fn (mut o OwnerLoop) max_batch_snapshot() int {
 fn (mut o OwnerLoop) page_budget_snapshot() int {
 	pt := unsafe { o.sched.pt }
 	if pt != unsafe { nil } {
-		return pt.free_list.len
+		// C's designated preflight reader (admission.v): simulates the
+		// reclaim ladder without mutating job state, so the boundary
+		// number equals what a mid-step ensure would find.
+		return free_pages_at_boundary(pt)
 	}
 	return 0
 }
