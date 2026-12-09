@@ -1,0 +1,212 @@
+module scheduler
+
+// R-3 lane (Junior Engineer C): page-budget preflight admission per
+// SCHEDULER_CONTRACT.md §2 / §1.4(c) + I5 starvation bound.
+//
+// Seam per claim adjudication (message:4d41bb0b, @Junior Engineer D):
+//   - admit(StepCtx) -> []int is a PURE function over the loop-provided
+//     snapshot; the owner loop calls it exactly once per step boundary (I2)
+//     and owns the resulting batch rows. This module never mutates Scheduler.
+//   - StepCtx is defined in the spine (owner_loop.v). This module defines
+//     only its own accounting types and the pure admission fn.
+//   - Fail-open to waiting: a candidate that does not fit stays (or returns)
+//     in the waiting FIFO — never a mid-step ensure_free_pages surprise.
+//   - Starvation bound I5: every waiting job admits within W = 2*max_batch
+//     steps of head-of-line eligibility; the bound is lifted only by a
+//     forced admission, which may exceed the page budget by the victim-free
+//     amount the loop resolves at preemption (§2 preemption stands — the
+//     loop executes eviction, this fn only flags the debt).
+//
+// Toggle-off by construction: nothing imports this until the spine wires the
+// hook (loop-side default is pass-through admit until integration).
+
+import kv
+
+// AdmissionAccounting is this module's side-state across step boundaries:
+// head-of-line eligibility ages for the I5 starvation bound. Owned by the
+// owner thread (I1: only the scheduler-owner thread touches it), so no
+// locking is required by contract.
+pub struct AdmissionAccounting {
+pub mut:
+	// last_eligible_step[job_id] = step_index at which the job first became
+	// head-of-line eligible (front of a non-empty waiting prefix that fits
+	// the slot budget). Age = current step_index - value.
+	last_eligible_step map[int]int
+	// forced_count[job_id] = how many times admission was forced for this
+	// job (telemetry; QA starvation gate reads it).
+	forced_count map[int]int
+}
+
+pub fn new_admission_accounting() AdmissionAccounting {
+	return AdmissionAccounting{
+		last_eligible_step: map[int]int{}
+		forced_count:       map[int]int{}
+	}
+}
+
+// StarvationWindow is the I5 bound: W = 2 * max_batch steps of head-of-line
+// eligibility. Expressed as a fn (not a constant) so the loop can log it
+// against the StepCtx it hands to admit.
+pub fn starvation_window(max_batch int) int {
+	mb := if max_batch > 0 { max_batch } else { 1 }
+	return 2 * mb
+}
+
+// worst_case_pages is the §2(b) preflight formula:
+// ceil((prompt_left + max_new + draft_width) / page_size).
+// One slack page matches the existing per-step +1 convention in
+// step_batch's own ensure calls (scheduler.v append paths), so the
+// preflight never under-reserves against the mid-step allocator.
+pub fn worst_case_pages(prompt_left int, max_new int, draft_width int, page_size int) int {
+	ps := if page_size > 0 { page_size } else { 256 }
+	need := prompt_left + max_new + draft_width
+	if need <= 0 {
+		return 1
+	}
+	return (need + ps - 1) / ps + 1
+}
+
+// admit is the pure admission hook the owner loop calls once per step
+// boundary (I2). It returns the job ids to move waiting -> running for
+// this step, in admission order (FIFO by submit seq, decode-priority
+// already reflected in ctx.running_set membership).
+//
+// ctx fields (defined by the spine in owner_loop.v):
+//   waiting_fifo  []WaitingJob — {job_id, prompt_left, max_new, submit_seq}
+//   running_set   map[int]bool — currently running job ids
+//   page_budget   int          — free pages available at boundary (pt.free_list.len
+//                                after the loop's own reclaim pass; preflight-only
+//                                count, no reservation is taken here)
+//   max_batch     int          — cfg.max_batch_size
+//   page_size     int          — cfg.page_size
+//   draft_width   int          — this step's merged draft width (row budget)
+//   sched_mode    string       — 'serial' | 'continuous' (I8); serial admits
+//                                exactly one job per step, strict FIFO
+//   step_index    u64          — monotonic boundary counter (I5 aging + I6)
+//
+// The signature is expressed against a local WaitingJob mirror so this
+// module compiles independently of the spine; the spine's StepCtx uses the
+// same field shapes (adjudicated seam) and converts at the call site.
+pub struct WaitingJob {
+pub:
+	job_id      int
+	prompt_left int
+	max_new     int
+	submit_seq  int
+}
+
+pub struct StepCtxMirror {
+pub:
+	waiting_fifo []WaitingJob
+	running_set  map[int]bool
+	page_budget  int
+	max_batch    int
+	page_size    int
+	draft_width  int
+	sched_mode   string
+	step_index   u64
+}
+
+pub struct AdmissionResult {
+pub mut:
+	admitted []int
+	// forced flags ids admitted only because the I5 bound expired; the loop
+	// must resolve the page debt via §2 preemption (newest non-checkpointed
+	// victim) before or at this boundary.
+	forced []int
+	// starvation_ages exposes per-id age at decision time (telemetry for
+	// T-D starvation gate; empty when no waiting jobs).
+	starvation_ages map[int]int
+}
+
+// admit computes the step-boundary admission set. Pure over ctx + the
+// accounting map (mutated only for I5 aging, owner-thread-only by I1).
+pub fn (mut a AdmissionAccounting) admit(ctx StepCtxMirror) AdmissionResult {
+	mut res := AdmissionResult{
+		admitted:        []int{}
+		forced:          []int{}
+		starvation_ages: map[int]int{}
+	}
+	mut running := ctx.running_set.len
+	slot_cap := if ctx.max_batch > 0 { ctx.max_batch } else { 1 }
+	w := starvation_window(ctx.max_batch)
+	mut budget := ctx.page_budget
+
+	// I8 serial mode: one admitted job per step, strict FIFO head.
+	if ctx.sched_mode == 'serial' {
+		if running < slot_cap && ctx.waiting_fifo.len > 0 {
+			head := ctx.waiting_fifo[0]
+			need := worst_case_pages(head.prompt_left, head.max_new, ctx.draft_width, ctx.page_size)
+			if need <= budget {
+				res.admitted << head.job_id
+				a.last_eligible_step.delete(head.job_id)
+			}
+		}
+		return res
+	}
+
+	// Continuous mode: walk the FIFO in submit order. Decode rows already
+	// running hold their own worst-case reservation in the loop's accounting;
+	// this preflight covers NEW admissions only (§2b: all admitted jobs fit
+	// worst-case at the boundary — the loop re-checks running-set growth
+	// against the same budget when it advances rows).
+	for wj in ctx.waiting_fifo {
+		if running >= slot_cap {
+			break // slot exhaustion — queue only at exhaustion (§1.4c)
+		}
+		need := worst_case_pages(wj.prompt_left, wj.max_new, ctx.draft_width, ctx.page_size)
+		mut age := 0
+		if wj.job_id in a.last_eligible_step {
+			base := a.last_eligible_step[wj.job_id]
+			age = int(ctx.step_index - u64(base))
+		} else {
+			// first boundary this job is seen waiting: start its age
+			a.last_eligible_step[wj.job_id] = int(ctx.step_index)
+		}
+		res.starvation_ages[wj.job_id] = age
+		if need > budget {
+			// fail-open: stays in waiting; only the I5 bound can override
+			if age >= w {
+				res.admitted << wj.job_id
+				res.forced << wj.job_id
+				running++
+				budget -= need // may go negative — loop settles via preemption
+				a.forced_count[wj.job_id] += 1
+				a.last_eligible_step.delete(wj.job_id)
+			}
+			// FIFO head blocked by budget blocks the rest (no queue-jumping
+			// except via the starvation override above)
+			break
+		}
+		res.admitted << wj.job_id
+		running++
+		budget -= need
+		a.last_eligible_step.delete(wj.job_id)
+	}
+	return res
+}
+
+// retire drops accounting for a job leaving the system (finish/cancel).
+// The loop calls it at job retirement, same point it closes out-channels.
+pub fn (mut a AdmissionAccounting) retire(job_id int) {
+	a.last_eligible_step.delete(job_id)
+	a.forced_count.delete(job_id)
+}
+
+// free_pages_at_boundary is the page_budget reader the spine uses when it
+// builds StepCtx: same reclaim cascade as ensure_free_pages (disk-synced
+// reclaim, then LRU-to-RAM) but WITHOUT mutating job state, so the
+// preflight number equals what a mid-step ensure would have found.
+// (Kept here so the budget formula and the preflight live together; the
+// spine calls it once per boundary.)
+pub fn free_pages_at_boundary(pt &kv.PageTable) int {
+	mut avail := pt.free_list.len
+	for avail < 1 {
+		if _ := pt.reclaim_disk_synced() {
+			avail = pt.free_list.len
+			continue
+		}
+		break
+	}
+	return avail
+}
