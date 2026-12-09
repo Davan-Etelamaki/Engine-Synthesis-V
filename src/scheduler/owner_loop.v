@@ -187,7 +187,13 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	aa.forced_count = new_admission_accounting().forced_count
 	mut o := &OwnerLoop{}
 	o.adm = aa
-	o.inbox = chan OwnerCmd{}
+	// Command plane is bounded-buffered (T-A′ storm finding, 2026-12-09):
+	// with a rendezvous inbox, a lane issuing cancel() between frames
+	// deadlocked against the owner's step-5 frame push into that lane's
+	// out-channel (lane parks on inbox send, owner parks on frame send —
+	// cross-cycle, permanent). Capacity is the overload bound: deeper
+	// bursts apply honest backpressure (sender waits), never drop.
+	o.inbox = chan OwnerCmd{cap: 1024}
 	o.outs = map[int]chan StepOutput{}
 	o.waiting = []int{}
 	o.pending = map[int]SubmitReq{}
@@ -448,7 +454,13 @@ fn (mut o OwnerLoop) handle_cmd(cmd OwnerCmd) {
 			// admission boundary (run() step 3b). Saturation queues — it
 			// never rejects (concurrent-drop class eliminated at the spine).
 			job_id := unsafe { o.sched.reserve_job_id() }
-			ch := chan StepOutput{}
+			// Data plane gets bounded burst tolerance (pairs with the
+			// buffered command plane): the owner must never sit blocked
+			// in a frame push while a consumer is mid-command, or the
+			// cross-cycle deadlock recurs. Ordering/completeness are
+			// untouched — buffered chans preserve FIFO and drain fully
+			// before the close edge.
+			ch := chan StepOutput{cap: 8}
 			cmd.out_slot <- ch
 			o.outs[job_id] = ch
 			o.pending[job_id] = cmd.req
