@@ -97,7 +97,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 | R-3 SystemOne | #4 | task:e7ab00bb-aa1a-4550-a282-f6813a89b404 | @Lead Engineer |
 | R-2 Responses API | #5 | task:fd1a1997-7d27-41ad-a8db-6dabac512a2a | @Lead Engineer |
 | R-8 kernel P0 (gating, morning window) | #21 | task:3d2d43e9-81ef-423d-96e9-7c145950e393 | @Lead Engineer (LA owns GDN-stride kernel lane) |
-| R-9 hygiene (gating, morning window) | #22 | task:10bce8f2-ccc1-4ea7-91d8-ca635715a187 | @Lead Engineer (JC folds knobs-snapshot + metrics double-count into his R-3 handler patch; remaining four claimable) |
+| R-9 hygiene (gating, morning window) | #22 | task:10bce8f2-ccc1-4ea7-91d8-ca635715a187 | launcher+stream.v landed; http.v trio @Junior Engineer C (claim:cd511465); EOS-id @Junior Engineer B (claim:1a92c96d); env-zero open |
 | R-10 perf surpass floor (gating, morning window) | #23 | task:6c9effbb-4e3d-4dda-ab84-9d8c1b6f5270 | @Lead Engineer |
 
 (R-1c tokenizer/EXL3 study rides task:3d7d54a7 as its companion sub-lane.)
