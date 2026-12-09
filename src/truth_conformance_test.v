@@ -49,6 +49,7 @@ fn test_static_surface() {
 	assert truth.verify_bpe_and_template_conformance().passed
 	assert truth.verify_loop_router_conformance().passed
 	assert truth.verify_http_server_conformance().passed
+	assert truth.verify_admin_surface_conformance().passed
 }
 
 fn test_missing_golden_is_loud() {

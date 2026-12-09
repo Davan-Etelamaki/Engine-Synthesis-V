@@ -383,6 +383,10 @@ fn (mut h Handler) check_auth(req http.Request, path string) bool {
 	if expected.len == 0 || path == '/health' {
 		return true
 	}
+	// Static console assets are shell-only (no engine data); data endpoints stay guarded.
+	if req.method == .get && (path == '/admin' || path == '/admin/app.js') {
+		return true
+	}
 	auth := req.header.get(.authorization) or { return false }
 	if auth.len <= 7 || auth[..7].to_lower() != 'bearer ' {
 		return false
@@ -1137,6 +1141,18 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 		}
 		'/metrics' {
 			return h.handle_metrics(req, query)
+		}
+		'/admin' {
+			if req.method == .get {
+				return text_resp(.ok, 'text/html; charset=utf-8', admin_html())
+			}
+			return err_resp(.bad_request, 'method not allowed on /admin', 'method_not_allowed')
+		}
+		'/admin/app.js' {
+			if req.method == .get {
+				return text_resp(.ok, 'application/javascript; charset=utf-8', admin_js())
+			}
+			return err_resp(.bad_request, 'method not allowed on /admin/app.js', 'method_not_allowed')
 		}
 		else {
 			return err_resp(.not_found, 'Unknown endpoint ${path}', 'not_found')

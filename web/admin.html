@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESV Console</title>
+<style>
+:root { color-scheme: dark; --bg:#10141a; --fg:#d8dee9; --dim:#7b8696; --acc:#4fa3ff; --bad:#ff5d5d; --ok:#3ddc84; --pan:#1a2029; --bd:#2a3340; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,Menlo,Consolas,monospace; }
+header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:8px 14px; border-bottom:1px solid var(--bd); background:var(--pan); }
+header b { color:var(--acc); }
+header .grow { flex:1; }
+header span.meta { color:var(--dim); }
+input,select,button { background:#0b0f14; color:var(--fg); border:1px solid var(--bd); border-radius:4px; padding:4px 7px; font:inherit; }
+button { cursor:pointer; }
+button:disabled { opacity:.45; cursor:default; }
+button.primary { border-color:var(--acc); color:var(--acc); }
+main { display:grid; grid-template-columns: 1fr 1fr; gap:12px; padding:12px; }
+@media (max-width: 980px) { main { grid-template-columns: 1fr; } }
+section { background:var(--pan); border:1px solid var(--bd); border-radius:6px; padding:10px 12px; }
+h2 { margin:0 0 8px; font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); }
+.krow { display:grid; grid-template-columns: 1fr 190px; gap:8px; align-items:center; padding:2px 0; border-bottom:1px dashed #202836; }
+.krow span { color:var(--fg); overflow-wrap:anywhere; }
+table { border-collapse:collapse; width:100%; }
+th,td { text-align:left; padding:2px 8px 2px 0; border-bottom:1px dashed #202836; white-space:nowrap; }
+td.bad { color:var(--bad); font-weight:bold; }
+#ring { max-height:120px; overflow-y:auto; color:var(--dim); font-size:12px; }
+.badge { color:var(--ok); }
+#stat_fail { display:none; color:var(--bad); }
+.fail_banner { display:none; margin:12px; padding:10px; border:1px solid var(--bad); border-radius:6px; color:var(--bad); }
+.krow.dirty { border-left:2px solid #d7a53c; padding-left:6px; }
+.kmeta { color:var(--dim); font-size:11px; }
+.kerr { color:var(--bad); font-size:11px; display:none; overflow-wrap:anywhere; }
+#knob_err { display:none; margin:8px 0; padding:8px 10px; border:1px solid var(--bad); border-radius:6px; color:var(--bad); }
+.stale_amber { color:#d7a53c; }
+.stale_bad { color:var(--bad); }
+input:focus-visible, select:focus-visible, button:focus-visible { outline:2px solid var(--acc); }
+</style>
+</head>
+<body>
+<header>
+  <b>ESV Console</b>
+  <span class="meta" id="who">connecting…</span>
+  <span class="meta">epoch <span class="badge" id="epoch">–</span></span>
+  <span class="grow"></span>
+  <label>API key <input id="apikey" type="password" size="14" autocomplete="off"></label>
+  <label>host <select id="hostjump"></select></label>
+</header>
+<div class="fail_banner" id="stat_fail">metrics unreachable — engine down, restarting, or API key missing (see log)</div>
+<main>
+  <section aria-label="settings">
+    <h2>Settings (hot — no restart)</h2>
+    <p><button id="reload_knobs">Reload</button>
+       <button id="apply" class="primary" disabled>Apply changes</button>
+       <label>loop_passes <input id="loop_n" type="number" min="1" style="width:64px"></label>
+       <button id="loop_set">Set loop</button></p>
+    <div id="knob_err"></div>
+    <div id="knobs"><span class="meta">awaiting /admin/knobs…</span></div>
+  </section>
+  <section aria-label="stats">
+    <h2>Live stats &amp; debug</h2>
+    <p><label>poll <select id="interval">
+      <option value="off">paused</option>
+      <option value="1000">1 s</option>
+      <option value="2000" selected>2 s</option>
+      <option value="5000">5 s</option>
+    </select></label>
+    <span class="meta">last poll: <span id="last_poll">–</span></span></p>
+    <table aria-label="metrics"><thead><tr><th>series</th><th>value</th><th>Δ rate</th></tr></thead>
+    <tbody id="stats"></tbody></table>
+    <h2>Log</h2>
+    <div id="ring"></div>
+  </section>
+</main>
+<script src="/admin/app.js" defer></script>
+</body>
+</html>
