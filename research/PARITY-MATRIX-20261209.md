@@ -86,7 +86,7 @@ params → measurable output-quality drift on day 1. **SG-1 (recommended
 ship-green):** align engine/launcher defaults to `flashnext_safe`
 (temp 0.8, top_k 40, min_p 0.05) before the window — one knob line, @Lead
 Engineer's call recorded in §G. **ADJUDICATED (§H sign-off, LE 2026-12-09):
-ALIGN — landed as commit `6630e99` (SamplerParams defaults in
+ALIGN — landed as commit `6df1775` (rebased from `6630e99`) (SamplerParams defaults in
 `src/cognition/loop_router.v`: temp 0.8 / top_k 40 / min_p 0.05; top_p 0.8 +
 repetition_penalty 1.05 held at engine values — tabby built-ins are not known
 values; per-request overrides unaffected; `parse_sampler_params` overrides only
