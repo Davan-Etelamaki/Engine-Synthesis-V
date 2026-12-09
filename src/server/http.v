@@ -206,20 +206,25 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			// streams_row_capacity(). Flush row-cap-sized continuation legs
 			// (is_prefill, eager) so the verify leg below stays inside the band.
 			// Prompts within capacity take the untouched fast path.
-			if !is_dry {
-				mut room := mdl.streams_row_capacity() - inp.draft_tokens.len
+			// row_cap == 0 (geometry unknown: dry/test/odd builds) => no clamp,
+			// legacy single-leg path; code-enforced so no 1-token-leg degradation.
+			row_cap := mdl.streams_row_capacity()
+			if !is_dry && row_cap > 0 {
+				mut room := row_cap - inp.draft_tokens.len
 				if room < 1 {
 					room = 1
 				}
 				if unsynced.len > room {
-					pages_pre := pt_ref.seq_pages[inp.job_id] or { []int{} }
-					mut bt := []i32{cap: pages_pre.len}
-					for pid in pages_pre {
-						bt << i32(pid)
-					}
 					seed_pre := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
 					mut off := 0
 					for unsynced.len - off > room {
+						// Re-read the block table per leg: page allocation can lag
+						// the prompt, and a stale snapshot would miss later pages.
+						pages_pre := pt_ref.seq_pages[inp.job_id] or { []int{} }
+						mut bt := []i32{cap: pages_pre.len}
+						for pid in pages_pre {
+							bt << i32(pid)
+						}
 						seg := unsynced[off..off + room].clone()
 						mut pos := []i32{len: seg.len}
 						for k2 := 0; k2 < seg.len; k2++ {
