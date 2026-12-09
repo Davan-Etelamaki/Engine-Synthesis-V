@@ -19,7 +19,7 @@ pub:
 }
 
 pub struct StepOutput {
-pub:
+pub mut:
 	job_id          int
 	new_tokens      []u32
 	finished        bool
@@ -31,6 +31,10 @@ pub:
 	draft_source    draft.DraftSource
 	graph_bucket    int
 	error_msg       string
+	// step_index: monotone scheduler step boundary at which this frame was
+	// produced (contract §3/I6 — feeds x-esv-step-index). Zero for frames
+	// produced outside the owner loop (today's handler-driven path).
+	step_index int
 }
 
 pub struct ForwardVerifyInput {
