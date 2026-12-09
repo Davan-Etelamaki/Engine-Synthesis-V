@@ -1,1 +1,0 @@
-{"id":"cmpl-1","object":"text_completion","created":1796729424,"model":"engine-synthesis","choices":[{"index":0,"text":" \n\nOkay, I need to answer the","finish_reason":"length"}],"usage":{"prompt_tokens":2324,"completion_tokens":8,"total_tokens":2332,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}

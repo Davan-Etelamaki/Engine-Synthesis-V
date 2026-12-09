@@ -1,1 +1,0 @@
-{"id":"cmpl-12","object":"text_completion","created":1796729292,"model":"engine-synthesis","choices":[{"index":0,"text":"1111111111111111111111111111111111111111111111111111111111111111","finish_reason":"length"}],"usage":{"prompt_tokens":5512,"completion_tokens":64,"total_tokens":5576,"accepted_prediction_tokens":95,"rejected_prediction_tokens":73}}

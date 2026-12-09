@@ -1,1 +1,0 @@
-{"id":"cmpl-1","object":"text_completion","created":1796726741,"model":"engine-synthesis","choices":[{"index":0,"text":"","finish_reason":"fault"}],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}

@@ -1,1 +1,0 @@
-{"id":"cmpl-1","object":"text_completion","created":1796730275,"model":"engine-synthesis","choices":[{"index":0,"text":"128) The quarterly module gamma","finish_reason":"length"}],"usage":{"prompt_tokens":2698,"completion_tokens":8,"total_tokens":2706,"accepted_prediction_tokens":0,"rejected_prediction_tokens":24}}

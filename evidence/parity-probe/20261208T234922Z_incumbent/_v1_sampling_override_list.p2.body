@@ -1,1 +1,0 @@
-{"selected_preset":"flashnext_safe","overrides":{"temperature":{"override":0.8,"force":false},"top_k":{"override":40,"force":false},"min_p":{"override":0.05,"force":false}},"model_preset":null,"model_overrides":{},"presets":["flashnext_safe","sample_preset","safe_defaults"]}

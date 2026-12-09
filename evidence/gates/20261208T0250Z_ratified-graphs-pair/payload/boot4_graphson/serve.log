@@ -1,3 +1,0 @@
-[engine-synthesis] loaded 705 tensors (28 layers, gdn=0, qsa=28, kv_pages=384)
-[engine-synthesis] HTTP server listening on 127.0.0.1:18889 (served=engine-synthesis, cache_mode=NVFP4, auth=false)
-Listening on http://127.0.0.1:18889/

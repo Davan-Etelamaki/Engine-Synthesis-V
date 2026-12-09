@@ -1,6 +1,0 @@
-data: {"id":"cmpl-22","object":"text_completion","created":1796729549,"model":"engine-synthesis","choices":[{"index":0,"text":"[\"uersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersuersursursursuersuersuersuersursursursuersuersuersuersuersuersuersuersuersursursursuersuersursursursuersursursursuersuersursursursuersuersursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursursurs","finish_reason":null}]}
-
-data: {"id":"cmpl-22","object":"text_completion","created":1796729549,"model":"engine-synthesis","choices":[{"index":0,"text":"","finish_reason":"length"}],"usage":{"prompt_tokens":2984,"completion_tokens":128,"total_tokens":3112,"accepted_prediction_tokens":91,"rejected_prediction_tokens":157}}
-
-data: [DONE]
-

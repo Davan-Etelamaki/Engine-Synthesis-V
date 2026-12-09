@@ -1,1 +1,0 @@
-{"id":"cmpl-1","object":"text_completion","created":1796726744,"model":"engine-synthesis","choices":[{"index":0,"text":" I'm going to be a bit of","finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":8,"total_tokens":11,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}

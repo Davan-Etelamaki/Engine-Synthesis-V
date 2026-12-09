@@ -1,1 +1,0 @@
-{"model":"engine-synthesis","prompt":"Write a short Python function to compute Fibonacci numbers iteratively:\n","stream":true,"max_tokens":128,"temperature":0,"seed":42,"stream_options":{"include_usage":true}}
