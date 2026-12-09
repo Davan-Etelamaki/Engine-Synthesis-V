@@ -193,13 +193,22 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		mut mdl := opts.model
 		mut pt_ref := pt
 		is_dry := opts.dry_run
-		fwd := fn [mut mdl, mut pt_ref, mut fwd_state, cfg, is_dry, stop_ids] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		// R-9: the forward path reads the LIVE config instead of the boot-time copy.
+		// Capturing the store by reference (not the snapshot) keeps every knob change
+		// made through ConfigStore.update_knobs -- zero restart -- visible to the next
+		// forward boundary, while each invocation still runs against one coherent
+		// snapshot taken at its own top (I2: knobs never tear mid-step).
+		cs_ref := &cfg_store
+		fwd := fn [mut mdl, mut pt_ref, mut fwd_state, cs_ref, is_dry, stop_ids] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
 			// Seeded state is registered by the submitting handler thread;
 			// under the armed owner loop this read runs on the owner thread,
 			// so the map access is its own critical section (not h.mu).
 			fwd_state.mu.@lock()
 			mut st := fwd_state.jobs[inp.job_id] or { JobForwardState{} }
 			fwd_state.mu.unlock()
+			// Per-boundary knob snapshot: gdn_staged / dev_extents / graph_buckets /
+			// mtp_draft_tokens below all reflect the config as of THIS forward pass.
+			cfg := cs_ref.snapshot()
 			if st.kv_synced_len > inp.prefix.len {
 				st.kv_synced_len = 0
 			}
