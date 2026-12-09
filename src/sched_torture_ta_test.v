@@ -20,16 +20,20 @@ module main
 //      must close (owner-side sweep), no handler wedges.
 //   4. §2 debt ledger: preemption_debt() == 0 under ample budgets; loop
 //      responsive after each tier.
-// No idle waits (workspace rule): this V build misflags any `timeout:`
-// select branch (checker_comptime duplicate-timeout bug at e59da74), so
-// every bounded wait is `else` + time.ticks() (milliseconds) deadlines.
-// Duration constants are nanoseconds — NEVER mix them with ticks() deltas.
+// NO IDLE WAITS (workspace rule) and NO select: this V build (e59da74)
+// misflags any `timeout:` branch, and select with a busy `else` neither
+// blocks on pending values nor reliably wakes for them (empirical: queued
+// reports starved while the poll branch ran; blocking recv takes both —
+// verified on sm89-host). Fairness pattern here: BLOCKING `<-ch or {}` for every
+// real edge, plus per-phase WATCHDOG goroutines (shared done-flag poll +
+// ticks() budget in ms) that abort the run on stall — never trust an
+// absence-of-reports as absence-of-hangs.
 //
 // Run: sm89-host-side from the repo root (imports need the src/ module graph,
 // same rule as truth_conformance_test.v): `$HOME/.local/opt/v/v -prod test
-// src/sched_torture_ta_test.v` (plain interpreted `v test` also fine).
-// Green = test passes. Failure panics carry the class: rc2 tier-arm ·
-// rc3 storm · rc4 shutdown · rc5 wedge/timeout · rc6 reference-arm.
+// src/sched_torture_ta_test.v`. Green = test passes. Failure panics carry
+// the class: rc2 tier-arm · rc3 storm · rc4 shutdown · rc5 wedge/watchdog ·
+// rc6 reference-arm · rc7 early close.
 // ---------------------------------------------------------------------------
 
 import scheduler
@@ -37,8 +41,6 @@ import config
 import kv
 import draft
 import time
-
-const ta_poll = 2 * time.millisecond
 
 const ta_tiers = [8, 16, 32, 64]
 const ta_max_batch = 6
@@ -52,8 +54,8 @@ mut:
 	lane         int
 	ok           bool
 	frames       int
-	closed_clean bool // channel close observed (I3 owner-side)
-	hung         bool // recv deadline breached
+	closed_clean bool // owner-side close observed (I3)
+	hung         bool // unused now: stall detection is the watchdog's job
 	err_frames   int
 	note         string
 }
@@ -62,12 +64,34 @@ fn ta_fail(rc int, msg string) {
 	panic('T-A′ FAIL rc${rc}: ${msg}')
 }
 
-// drain_arm — per-lane drain to owner-side close, with 10 s/recv hang guard,
-// step_index monotonicity, optional mid-stream self-cancel (cancel_at frames;
-// fired once, then drain-to-close), and greedy parity vs the serial
-// reference (prefix-parity for cancel-abandoned lanes — V has no slice ==,
-// elementwise loops only). Zero-value frame (job_id == 0; real ids are
-// reserved from 1) marks owner-side close. Posts one TaReport, never hangs.
+// watchdog — phase insurance: abort the run if the phase does not raise its
+// done flag within budget_ms. Shared-flag poll + sleep loop only: this V
+// build has no reliable non-blocking recv (try_recv absent, select broken),
+// time.ticks() = ms. Single-writer/single-reader bool through a heap pointer.
+struct WFlag {
+mut:
+	done bool
+}
+
+fn watchdog(budget_ms i64, desc string, f &WFlag) {
+	mut t0 := time.ticks()
+	for {
+		if unsafe { f.done } {
+			return // phase completed
+		}
+		if time.ticks() - t0 > budget_ms {
+			ta_fail(5, '${desc}: watchdog — no completion within ${budget_ms} ms')
+		}
+		time.sleep(10 * time.millisecond)
+	}
+}
+
+// drain_arm — per-lane drain to owner-side close via BLOCKING receives
+// (`or {}` = close edge). Checks step_index monotonicity, optional mid-stream
+// self-cancel (fired once, then drain-to-close), and greedy parity vs the
+// serial reference (prefix parity for cancel-abandoned lanes). Zero-value
+// frame (job_id == 0; real ids reserve from 1) is a defensive close marker
+// too. Posts one TaReport; a genuine hang is caught by the phase watchdog.
 fn drain_arm(i int, ch chan scheduler.StepOutput, ref []u32, cancel_at int, jid int,
 	loop &scheduler.OwnerLoop, out chan TaReport) {
 	mut rep := TaReport{ lane: i }
@@ -77,49 +101,38 @@ fn drain_arm(i int, ch chan scheduler.StepOutput, ref []u32, cancel_at int, jid 
 	mut done := false
 	mut fin := false
 	mut fired := false
-	mut t0 := time.ticks()
 	for !done {
 		guard++
 		if guard > 10000 {
 			rep.note = 'frame ceiling breached'
 			break
 		}
-		select {
-			fr := <-ch {
-				t0 = time.ticks()
-				rep.frames++ // real reads only — poll iterations must not inflate it
-				if fr.job_id == 0 && fr.new_tokens.len == 0 && !fr.finished {
-					done = true
-					rep.closed_clean = true
-					break
-				}
-				if fr.error_msg.len > 0 {
-					rep.err_frames++
-				}
-				if fr.step_index < prev_step {
-					rep.note = 'step_index regressed at frame ${rep.frames}'
-					done = true
-				}
-				prev_step = fr.step_index
-				got << fr.new_tokens
-				if cancel_at > 0 && !fired && rep.frames >= cancel_at && !fr.finished && jid >= 0 {
-					loop.cancel(jid) // mut-receiver method through &ptr: legal, no mut binding needed
-					fired = true // fired once; now just drain to close
-				}
-				if fr.finished {
-					// drain-to-close invariant: a finished frame must be
-					// followed by owner-side close — keep reading until it.
-					fin = true
-				}
-			}
-			else {
-				if time.ticks() - t0 > 10000 {
-					rep.hung = true
-					rep.note = 'recv stalled > 10 s after ${rep.frames} frames'
-					done = true
-				}
-				time.sleep(ta_poll)
-			}
+		fr := <-ch or {
+			done = true
+			rep.closed_clean = true
+			break
+		}
+		rep.frames++ // real reads only
+		if fr.job_id == 0 && fr.new_tokens.len == 0 && !fr.finished {
+			done = true
+			rep.closed_clean = true
+			break
+		}
+		if fr.error_msg.len > 0 {
+			rep.err_frames++
+		}
+		if fr.step_index < prev_step {
+			rep.note = 'step_index regressed at frame ${rep.frames}'
+			done = true
+		}
+		prev_step = fr.step_index
+		got << fr.new_tokens
+		if cancel_at > 0 && !fired && rep.frames >= cancel_at && !fr.finished && jid >= 0 {
+			loop.cancel(jid) // mut-receiver method straight through &ptr
+			fired = true
+		}
+		if fr.finished {
+			fin = true // drain-to-close invariant: keep reading until close
 		}
 	}
 	// parity: full stream for finished lanes, PREFIX for cancel-abandoned ones
@@ -195,45 +208,39 @@ fn reference_stream() []u32 {
 }
 
 // probe_responsive — post-phase liveness: one more job through the loop,
-// drained on the main thread with a 5 s deadline + drain-to-close check.
+// drained on the main thread (blocking, bounded by dg ceiling; the phase
+// watchdog is the hang insurance). Drain-to-close is asserted: the close
+// must arrive after the finished frame.
 fn probe_responsive(lp &scheduler.OwnerLoop) bool {
 	ch := lp.submit(scheduler.SubmitReq{ prompt_tokens: ta_prompt.clone(), max_new_tokens: 2 }) or {
 		return false
 	}
-	mut guard := 0
 	mut ok := false
-	mut t0 := time.ticks()
+	mut dg := 0
 	for {
-		guard++
-		if guard > 5000 {
+		dg++
+		if dg > 500 {
 			return false
 		}
-		select {
-			fr := <-ch {
-				t0 = time.ticks()
-				if fr.finished {
-					ok = true
-					// drain-to-close shape: keep pumping until owner-side close
-					mut dg := 0
-					for {
-						dg++
-						if dg > 100 {
-							return false
-						}
-						_ = <-ch or {
-							return ok
-						}
-					}
-				}
-			}
-			else {
-				if time.ticks() - t0 > 5000 {
-					return false
-				}
-				time.sleep(ta_poll)
-			}
+		fr := <-ch or {
+			return ok // finished frame seen AND owner-side close arrived
+		}
+		if fr.finished {
+			ok = true
 		}
 	}
+}
+
+fn collect_reports(reports chan TaReport, n int, desc string) []TaReport {
+	mut got := []TaReport{}
+	for _ in 0..n {
+		r := <-reports or {
+			ta_fail(7, '${desc}: reports channel closed early (${got.len}/${n} seen)')
+			return got // unreachable: ta_fail panics
+		}
+		got << r
+	}
+	return got
 }
 
 fn run_tier(tier int, ref []u32, reports chan TaReport) {
@@ -244,31 +251,21 @@ fn run_tier(tier int, ref []u32, reports chan TaReport) {
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
+	wf := &WFlag{}
+	go watchdog(60000, 'tier ${tier}', wf)
 	// concurrent submit from N goroutines (inbox race arm), then drain
 	for i in 0..tier {
 		go lane_arm(i, ref.clone(), 0, o, reports)
 	}
-	// collect tier reports with a watchdog: 30 s of silence = wedge
+	all := collect_reports(reports, tier, 'tier ${tier}')
 	mut ok_n := 0
 	mut fail_n := 0
-	mut t0 := time.ticks()
-	for i in 0..tier {
-		select {
-			r := <-reports {
-				t0 = time.ticks()
-				if r.ok {
-					ok_n++
-				} else {
-					fail_n++
-					println('  lane ${r.lane}: frames=${r.frames} closed=${r.closed_clean} hung=${r.hung} errs=${r.err_frames} note=${r.note}')
-				}
-			}
-			else {
-				if time.ticks() - t0 > 30000 {
-					ta_fail(5, 'tier ${tier}: watchdog — no lane report for 30 s (collected ${i}/${tier})')
-				}
-				time.sleep(ta_poll)
-			}
+	for r in all {
+		if r.ok {
+			ok_n++
+		} else {
+			fail_n++
+			println('  lane ${r.lane}: frames=${r.frames} closed=${r.closed_clean} hung=${r.hung} errs=${r.err_frames} note=${r.note}')
 		}
 	}
 	if fail_n > 0 {
@@ -281,6 +278,7 @@ fn run_tier(tier int, ref []u32, reports chan TaReport) {
 		ta_fail(2, 'tier ${tier}: loop unresponsive after drain')
 	}
 	println('  tier ${tier}: ${ok_n}/${tier} lanes parity-clean, debt=0, responsive ✓')
+	unsafe { wf.done = true }
 	o.stop()
 }
 
@@ -292,6 +290,8 @@ fn run_cancel_storm(ref []u32, reports chan TaReport) {
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
+	wf := &WFlag{}
+	go watchdog(60000, 'storm', wf)
 	// bogus cancels up front: unknown ids must be inert no-ops
 	o.cancel(999997)
 	o.cancel(999998)
@@ -301,37 +301,26 @@ fn run_cancel_storm(ref []u32, reports chan TaReport) {
 		ca := if i % 2 == 1 { 4 + i % 5 } else { 0 }
 		go lane_arm(i, ref.clone(), ca, o, reports)
 	}
+	all := collect_reports(reports, ta_storm, 'storm')
 	mut survivors := 0
 	mut abandoned := 0
 	mut fail_n := 0
-	mut t0 := time.ticks()
-	for i in 0..ta_storm {
-		select {
-			r := <-reports {
-				t0 = time.ticks()
-				mut good := !r.hung && r.closed_clean && r.err_frames == 0
-				if r.note.len > 0 {
-					good = false
-					println('  storm lane ${r.lane}: ${r.note} (frames=${r.frames})')
-				}
-				// survivors must be full-parity; abandoned lanes checked
-				// prefix parity inside drain_arm (note covers divergence)
-				if good {
-					if r.frames >= ta_new_tokens {
-						survivors++
-					} else {
-						abandoned++
-					}
-				} else {
-					fail_n++
-				}
+	for r in all {
+		mut good := !r.hung && r.closed_clean && r.err_frames == 0
+		if r.note.len > 0 {
+			good = false
+			println('  storm lane ${r.lane}: ${r.note} (frames=${r.frames})')
+		}
+		// survivors must be full-parity; abandoned lanes prefix-parity-checked
+		// inside drain_arm (divergence lands in note)
+		if good {
+			if r.frames >= ta_new_tokens {
+				survivors++
+			} else {
+				abandoned++
 			}
-			else {
-				if time.ticks() - t0 > 30000 {
-					ta_fail(5, 'storm: watchdog — no lane report for 30 s (collected ${i}/${ta_storm})')
-				}
-				time.sleep(ta_poll)
-			}
+		} else {
+			fail_n++
 		}
 	}
 	if fail_n > 0 || survivors < ta_storm / 2 {
@@ -341,6 +330,7 @@ fn run_cancel_storm(ref []u32, reports chan TaReport) {
 		ta_fail(3, 'storm: loop unresponsive after ${abandoned} cancels')
 	}
 	println('  storm: ${survivors} survived, ${abandoned} cancelled clean, bogus ids inert, responsive ✓')
+	unsafe { wf.done = true }
 	o.stop()
 }
 
@@ -355,6 +345,8 @@ fn run_shutdown_under_load(reports chan TaReport) {
 	sa.set_dry_run_accept_cap(0)
 	mut o := scheduler.new_owner_loop(&sa, .serial)
 	o.start()
+	wf := &WFlag{}
+	go watchdog(60000, 'shutdown-under-load', wf)
 	mut chs := []chan scheduler.StepOutput{}
 	for i in 0..ta_live {
 		ack := o.submit_ack(scheduler.SubmitReq{
@@ -370,32 +362,22 @@ fn run_shutdown_under_load(reports chan TaReport) {
 		go drain_arm(i, chs[i], []u32{}, 0, -1, o, reports)
 	}
 	o.stop() // immediately: sweep must unblock every lane
+	all := collect_reports(reports, ta_live, 'shutdown')
 	mut closed := 0
 	mut fail_n := 0
-	mut t0 := time.ticks()
-	for i in 0..ta_live {
-		select {
-			r := <-reports {
-				t0 = time.ticks()
-				if r.closed_clean && !r.hung {
-					closed++
-				} else {
-					fail_n++
-					println('  shutdown lane ${r.lane}: closed=${r.closed_clean} hung=${r.hung} note=${r.note}')
-				}
-			}
-			else {
-				if time.ticks() - t0 > 30000 {
-					ta_fail(5, 'shutdown: watchdog — ${closed}/${ta_live} unblocked after stop()')
-				}
-				time.sleep(ta_poll)
-			}
+	for r in all {
+		if r.closed_clean && !r.hung {
+			closed++
+		} else {
+			fail_n++
+			println('  shutdown lane ${r.lane}: closed=${r.closed_clean} hung=${r.hung} note=${r.note}')
 		}
 	}
 	if fail_n > 0 || closed != ta_live {
 		ta_fail(4, 'shutdown sweep: ${closed}/${ta_live} channels closed cleanly, ${fail_n} failed')
 	}
 	println('  shutdown-under-load: all ${ta_live} channels owner-side closed ✓')
+	unsafe { wf.done = true }
 }
 
 fn test_torture_ta_prime() {
