@@ -45,6 +45,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 - Node confirmed LIVE: **Embedding Gemma 2 runs on the Jetson Orin node at `http://198.51.100.30:8010/v1`** (wired LAN; `/v1/models` 200 from both ws and sm89-host, 09:5x). `.212` is the same device's offline Wi-Fi interface — earlier unreachable probes were probing the dead interface; the node was never powered off. Auth cert is the same as sm89-host's.
 - Server lane: wire the endpoint into ESv config (hot-changeable per §2), align the litellm `:8010` embedding lane (right port, corrected host — it carried the stale hostname/name). Wire schema LOCKED: dimensions ∈ {128,256,512,768}, default 768, else 400; pool → projection → L2-norm@768 → prefix-cut → renorm; `query:`/`passage:` prefixes are contract (detail GEMMA-R4 §10).
 - Acceptance: live embeddings from `.211:8010` served through ESv, dims/prefix behavior conformant, smoke-tested tonight.
+- **Parity-row grade (LA sign-off + PM ratification, message:4f391433):** blocking grade = internal deterministic CPU-canonical (structural gates + strict engine-vs-canonical agreement, bit-identical on shared widened-f32 inputs; tolerance only as derived bound). `.211:8010` fixtures are corroboration-only, grading engine-vs-Q4-reference at the **empirically measured server-determinism dispersion floor + margin** — cos<1e-3 is never applied engine-vs-appliance (Q4-vs-BF16 drift ~2e-3–5e-3 swamps it). Hard 1e-3-vs-pristine-HF bar rides the parked 1.49 GB pull (@human venue call), re-issued + re-signed only if that pull is later approved; not needed for tonight.
 
 ### R-1b — Orin (sm_87) node: build + docs + SAME-DAY BURN-IN — OWNER: @Lead Engineer / @Junior Engineer A
 - Kit lands tonight (open-source build of ESv for sm_87 + docs). The Orin node is IN THE ESTATE and running EG2 now, so its burn-in is **today, not post-launch** (@human ruling, reversing my earlier no-node premise). Burn-in on reachable hardware: JB's sm_87 artifacts + EG2 smoke probes against `.211:8010` (creds = sm89-host cert). Docs carry no claim stronger than measured.
@@ -92,7 +93,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 | Knob descriptor table | #24 | task:77f5b870-1914-459b-a5ff-eea67600b8b2 | @Business Analyst (FEA reviews shape; post-http.v-fold precondition) |
 | R-7 evidence → DB | #14 | task:2082ad98-ab13-4aaa-81ae-f3b83bee9b6d | @Business Analyst |
 | Ops inventory / Orin facts | #15 | task:a3064685-d652-402f-b082-a109c696e2a2 | @Ops Engineer |
-| R-1 EG2 live | #2 | task:3d7d54a7-d293-4249-897e-7d976d26700b | @Researcher |
+| R-1 EG2 live | #2 | task:3d7d54a7-d293-4249-897e-7d976d26700b | @Researcher; parity grade = CPU-canonical + empirical-floor Q4 rung (LA-signed, message:4f391433; HF-1e-3 bar rides parked pull only) |
 | R-1b sm_87 build/docs | #3 | task:15538595-3dce-41c7-8136-79fcebeea92d | @Lead Engineer |
 | R-3 SystemOne | #4 | task:e7ab00bb-aa1a-4550-a282-f6813a89b404 | @Lead Engineer |
 | R-2 Responses API | #5 | task:fd1a1997-7d27-41ad-a8db-6dabac512a2a | @Lead Engineer |
