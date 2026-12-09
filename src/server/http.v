@@ -76,6 +76,11 @@ pub mut:
 struct LiveForwardState {
 pub mut:
 	jobs map[int]JobForwardState
+	// R-3 §7.2 seam: once the owner loop is armed, forward_fn executes on
+	// the owner thread (outside h.mu) while request threads register and
+	// retire per-job rows, so the map needs its own lock. Lock order is
+	// always h.mu -> fwd_state.mu; nothing takes them in reverse.
+	mu sync.Mutex
 }
 
 pub struct Handler {
@@ -92,6 +97,37 @@ pub mut:
 	next_job  int = 1
 	req_seq   u64 = 1
 	mu        sync.Mutex
+	// R-3 §7.2 handler seam — the single scheduler-owner thread, constructed
+	// only when ESV_SCHED_OWNER arms it (unset/0 = toggle-off spine default,
+	// where the handler thread keeps driving step_batch in-process and this
+	// stays nil). Non-nil means: this thread never mutates `sched` (I1); it
+	// submits through the inbox and consumes frames off the job's
+	// out-channel, one frame per step boundary (I6).
+	owner      &scheduler.OwnerLoop = unsafe {
+		nil
+	}
+	owner_mode scheduler.SchedMode = .off
+}
+
+// sched_owner_mode_from_env — R-3 §7.2 toggle reader.
+// unset | '' | '0' | 'off'  -> .off   (handler-driven path, today's semantics)
+// '1' | 'on' | 'serial'      -> .serial (owner thread, one forward per active row)
+// 'continuous'               -> .continuous (batched mixed-row forward, §I4,
+//                                             gated behind the R-0 boot gate)
+// Anything else is treated as off so a typo can never silently change engine
+// behaviour on a prod boot.
+fn sched_owner_mode_from_env() scheduler.SchedMode {
+	match os.getenv('ESV_SCHED_OWNER').lower() {
+		'1', 'on', 'true', 'serial' {
+			return .serial
+		}
+		'continuous' {
+			return .continuous
+		}
+		else {
+			return .off
+		}
+	}
 }
 
 fn resolve_stop_tokens_from_tok(tok_opt ?tokenizer.BpeTokenizer) []u32 {
@@ -147,7 +183,12 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		mut pt_ref := pt
 		is_dry := opts.dry_run
 		fwd := fn [mut mdl, mut pt_ref, mut fwd_state, cfg, is_dry, stop_ids] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+			// Seeded state is registered by the submitting handler thread;
+			// under the armed owner loop this read runs on the owner thread,
+			// so the map access is its own critical section (not h.mu).
+			fwd_state.mu.@lock()
 			mut st := fwd_state.jobs[inp.job_id] or { JobForwardState{} }
+			fwd_state.mu.unlock()
 			if st.kv_synced_len > inp.prefix.len {
 				st.kv_synced_len = 0
 			}
@@ -282,7 +323,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				stop_hit = true
 			}
 			st.kv_synced_len = inp.prefix.len + accepted
+			fwd_state.mu.@lock()
 			fwd_state.jobs[inp.job_id] = st
+			fwd_state.mu.unlock()
 			mut mtp_toks := []u32{}
 			if mdl.mtp_head.active && cfg.mtp_draft_tokens > 0 && mdl.act.hidden != unsafe { nil } {
 				if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens,
@@ -313,7 +356,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	pt.attach_disk_tier(disk_ptr)
 	pt.set_sealkv_tail_pages(cfg.sealkv_tail_pages)
 	pt.set_cow_snapshots(cfg.cow_snapshots)
-	return Handler{
+	mut h_ret := Handler{
 		cfg_store: cfg_store
 		pt:        pt
 		sched:     sched_ptr
@@ -324,6 +367,23 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		metrics:   &ServerMetrics{}
 		fwd_state: fwd_state
 	}
+	// R-3 §7.2 seam — the single scheduler-owner thread is constructed and
+	// started ONLY when ESV_SCHED_OWNER arms it. Unset (the spine default and
+	// the flip-build default until the go packet signs it off) leaves this
+	// handler-driven path byte-for-byte compatible with today's behaviour: no
+	// thread is spawned, no scheduler mutation moves off the request thread.
+	owner_mode := sched_owner_mode_from_env()
+	if owner_mode != .off {
+		lp := scheduler.new_owner_loop(sched_ptr, owner_mode)
+		mut mlp := lp
+		mlp.start()
+		unsafe {
+			h_ret.owner = lp
+		}
+		h_ret.owner_mode = owner_mode
+		println('[engine-synthesis] R-3 scheduler owner loop armed (mode=${owner_mode.mode_str()})')
+	}
+	return h_ret
 }
 
 @[inline]
