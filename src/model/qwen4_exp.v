@@ -186,6 +186,7 @@ pub mut:
 	fp16_ring        []i32 // host mirror of per-row 2-slot open-tail ring, idx = row*2 + (page&1); -1 = unassigned
 	fp16_slab        []i32 // staging values for ring H2D copies (rotating slots avoid cross-copy races)
 	fp16_slab_pos    int
+	d_seal_ids       &i32 = unsafe { nil } // device page-id staging for sealkv_seal_page (cold path)
 	// Frontier mirror (Finding A fix): armed by the slot-ring block exactly when a
 	// physical page first receives its FP16 slot; consumed at the top of each pass by
 	// mirroring the page's already-resident tokens from the per-layer NVFP4 planes into
@@ -576,6 +577,10 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		m.kv_bufs.d_slots = unsafe { &i32(b + 264 * 1024 * 1024) }
 		m.kv_bufs.page_fp16_slot = unsafe { &i32(b + 268 * 1024 * 1024) }
 		m.kv_bufs.qsa_topk_indices = unsafe { &i32(b + 272 * 1024 * 1024) }
+		// seal-page id staging carved from the tail of the 8 MiB d_block_table
+		// reservation (max_blocks 4096 ints = 16 KiB live; 64 KiB offset clears
+		// every legitimate table with 48 KiB slack).
+		m.kv_bufs.d_seal_ids = unsafe { &i32(b + 256 * 1024 * 1024 + 64 * 1024) }
 		if m.manifest.cfg.indexer_compress_ratio > 0 {
 			m.kv_bufs.qsa_cr = m.manifest.cfg.indexer_compress_ratio
 		}
@@ -1569,6 +1574,38 @@ fn (m &Qwen4ExpModel) write_fp16_slot(phys int, val int, stage int) {
 	}
 }
 
+fn (m &Qwen4ExpModel) seal_fp16_page(phys int, num_kv_heads int, head_dim int) ! {
+	// Seal a fully-resident open-tail page into the per-layer NVFP4 planes with its
+	// per-page K channel means written to k_mean_fp16 (es_sealkv_seal_page). Cold
+	// path: fires once per page rotation out of the ring, one page per call. The
+	// caller invokes this while page_fp16_slot[phys] still maps the FP16 plane,
+	// which the kernel uses as the source locator. Stream order puts every prior
+	// append into the snapshot; the unmap is queued only after this returns.
+	if m.kv_bufs.sealkv_fp16 == unsafe { nil } || m.kv_bufs.k_nvfp4 == unsafe { nil }
+		|| m.kv_bufs.page_fp16_slot == unsafe { nil } || m.kv_bufs.d_seal_ids == unsafe { nil }
+		|| m.kv_bufs.layer_sk_stride == 0 {
+		return
+	}
+	// Blocking single-int upload: synchronous, so a stack buffer is safe and no
+	// rotating staging slot is consumed (write_fp16_slot's async batch needs those).
+	mut idv := i32(phys)
+	if m.streams.dma_h2d_sync(voidptr(m.kv_bufs.d_seal_ids), voidptr(&idv), u64(4)) != 0 {
+		return error('sealkv seal ids upload failed (phys ${phys})')
+	}
+	for ki := 0; ki < m.qsa_layers.len; ki++ {
+		mk_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + u64(ki) * m.kv_bufs.layer_k_stride) }
+		mk_scales := unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + u64(ki) * m.kv_bufs.layer_ks_stride) }
+		mk_mean := unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + u64(ki) * m.kv_bufs.layer_km_stride) }
+		mv_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.v_nvfp4) + u64(ki) * m.kv_bufs.layer_v_stride) }
+		mv_scales := unsafe { voidptr(u64(m.kv_bufs.v_scales_e4m3) + u64(ki) * m.kv_bufs.layer_vs_stride) }
+		mk_fp16 := unsafe { voidptr(u64(m.kv_bufs.sealkv_fp16) + u64(ki) * m.kv_bufs.layer_sk_stride) }
+		rc_sp := cuda.sealkv_seal_page(mk_fp16, m.kv_bufs.page_fp16_slot, mk_nvfp4, mk_scales, mk_mean, mv_nvfp4, mv_scales, i32(1), i32(m.cfg.page_size), i32(num_kv_heads), i32(head_dim), m.kv_bufs.d_seal_ids, m.streams.compute)
+		if rc_sp != 0 {
+			return error('sealkv seal failed (kv layer ${ki}, phys ${phys}): rc=${rc_sp}')
+		}
+	}
+}
+
 fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label string, has_qsa bool, kv_idx int, bsz int, rows int, extra_tokens int, hidden_dim int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, eps f32, theta f32, orig_max int, sm_scale f32, unit_bias i32, is_prefill bool, desc_ptr &C.EsGraphDesc, out_buf voidptr) ! {
 	if m.act.q_buf == unsafe { nil } || m.act.attn_out == unsafe { nil } || lw.q_proj == unsafe { nil } || lw.k_proj == unsafe { nil } || lw.v_proj == unsafe { nil } {
 		return
@@ -1659,7 +1696,15 @@ fn (m &Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_label
 		// Prefill must honor the same FP16 open-tail path as decode: the just-appended
 		// tokens live in the FP16 sink until their page seals, and reading them from
 		// NVFP4 instead desyncs prefill vs decode attention (Phase-1 item 1).
-		rc_pa := cuda.nvfp4_paged_attn_prefill(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, l_sk, m.kv_bufs.page_fp16_slot, desc_ptr, m.act.attn_out, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
+		// Slot table is meaningful only when this layer owns an FP16 sink plane;
+		// pass nil otherwise so every page reads NVFP4 (same guard as the decode
+		// branch below — passing the raw table with l_sk nil let the kernel consult
+		// slots for a plane that does not exist).
+		mut sk_slot_pf := m.kv_bufs.page_fp16_slot
+		if l_sk == unsafe { nil } || sk_slot_pf == unsafe { nil } {
+			sk_slot_pf = unsafe { nil }
+		}
+		rc_pa := cuda.nvfp4_paged_attn_prefill(m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales, l_sk, sk_slot_pf, desc_ptr, m.act.attn_out, i32(rows), i32(num_q_heads), i32(num_kv_heads), i32(head_dim), i32(m.cfg.page_size), sm_scale, m.streams.compute)
 		if rc_pa != 0 {
 			return error('${layer_label} paged_attn_prefill failed: rc=${rc_pa}')
 		}
@@ -2163,7 +2208,11 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			mut p_last := 0
 			mut phys_last := -1
 			if frontier_ok {
-				for q in batch.block_table.len - 1 .. 0 {
+				// Descending scan must be a C-style loop: V's `a .. b` range ascends
+				// and is end-exclusive, so `len - 1 .. 0` ran ZERO times — phys_last
+				// stayed -1, frontier_ok collapsed every step, and the open-tail ring
+				// was torn down each decode (P0 dead loop, review Package 1).
+				for q := batch.block_table.len - 1; q >= 0; q -= 1 {
 					if batch.block_table[q] >= 0 {
 						p_last = q
 						phys_last = batch.block_table[q]
@@ -2206,6 +2255,13 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				other_slot := (p_last + 1) & 1
 				phys_prev := if p_last >= 1 { batch.block_table[p_last - 1] } else { -1 }
 				if m.kv_bufs.fp16_ring[other_slot] >= 0 && m.kv_bufs.fp16_ring[other_slot] != phys_prev {
+					// Rotate-out: this plane's page is no longer the frontier nor its
+					// immediate predecessor, so it is fully resident. Seal it into the
+					// NVFP4 planes (populating k_mean_fp16) BEFORE dropping the slot,
+					// while page_fp16_slot[phys] still locates the plane — readers then
+					// fall back to an honest page-mean quantization instead of the
+					// zero-mean per-token append (review Package 1, seal wiring).
+					m.seal_fp16_page(m.kv_bufs.fp16_ring[other_slot], num_kv_heads, head_dim)!
 					m.write_fp16_slot(m.kv_bufs.fp16_ring[other_slot], -1, stage)
 					stage += 1
 					m.kv_bufs.fp16_ring[other_slot] = -1
