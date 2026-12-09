@@ -1,0 +1,34 @@
+{
+  "gate": "cos-similarity-v-certification",
+  "created_utc": "2026-12-09T00:40Z",
+  "author": "Business Analyst (member:88d1b454)",
+  "tool": {
+    "source": "tools/cos_similarity.v",
+    "source_sha256_16": "1c0f5621ca512b42",
+    "build": "v -prod -o /tmp/cos_similarity tools/cos_similarity.v (V 0.5.3, ~/.local/bin/v)",
+    "binary_sha256_16_freeze": "3b7a40e66d38586b",
+    "selftest": "SELFTEST_RESULT ok=12/10 checks incl. JSON modes (rc 0)"
+  },
+  "interface_ruling": "R-5, Documentation Specialist, message:0c72d3a1 — JSON adapter for paired response artifacts (embedding arrays, common prefix, temp0/seed7); non-finite forces explicit FAIL; cos reserved for vector tensors (embeddings 0.9999 prefix-renormalized unit, 0.999 elsewhere). Text-pair grading (exact/edit distance) is out of scope for this tool.",
+  "fixtures_note": "Synthetic known-answer fixtures only (Human ruling 2026-12-09 08:2x+08: bulk data out of git; fixtures are byte-level synthetic, tracking cost < 1 KiB). Real boot dumps (e.g. boot-#5 taps) are graded out-of-band, never committed.",
+  "payload_sha256_16": {
+    "clean_ref.f16": "df5841b1f3e41c40",
+    "clean_cand.f16": "df5841b1f3e41c40",
+    "poison_ref.f16": "5388a3a531fcdb47",
+    "poison_cand.f16": "df5841b1f3e41c40",
+    "embed_ref.json": "c5b93b826caa9618",
+    "embed_cand.json": "94014338bf2aca96",
+    "embed_nan.json": "382a1f9c40933f53",
+    "dirpair_ref/a.f16": "df5841b1f3e41c40",
+    "dirpair_ref/b.f16": "5388a3a531fcdb47",
+    "dirpair_cand/a.f16": "df5841b1f3e41c40",
+    "dirpair_cand/b.f16": "df5841b1f3e41c40"
+  },
+  "fixture_semantics": {
+    "clean_ref/cand.f16": "four f16 words 0x3C00,0x4000,0x4200,0x4400 = [1,2,32,128] LE; dim=2 -> 2 rows, ref==cand => cos 1.0 both rows",
+    "poison_ref.f16": "word1 replaced by 0x7E00 (qNaN) => row0 non-finite => bad=1 => FAIL, row1 PASS",
+    "embed_*": "scientific-notation vs decimal equality (9.5e-5 == 0.000095) => PASS; null element => nan => FAIL"
+  },
+  "certification_surface": "tools/goldens/cos_similarity/battery.sh: 9 cases byte-exact stdout + rc parity (rc grid: 0 pass, N failing pairs, 2 usage/die) against tools/goldens/cos_similarity/expected_*.txt; plus in-binary --selftest 12/12. New tool: no Python-era predecessor stdout exists (cos scoring was ad-hoc awk in boot-#5 era); equivalence basis = known-answer construction above.",
+  "real_data_smoke": "boot-#5 taps (untracked, ws /tmp/boot5/taps): 10_L0_boundary_hidden.bin self-pair PASS rows=264192; 10_L20_boundary_hidden.bin self-pair FAIL bad=43008 (matches step-10 poisoning fraction). Dir mode + rc propagation verified same run."
+}

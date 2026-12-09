@@ -1,0 +1,3 @@
+usage: cos_similarity (--selftest | REF CAND [--dim N] [--dtype f16|f32] [--threshold T] | REF CAND --json [--key NAME] [--threshold T]))
+  REF/CAND: aligned files or flat dirs (same names, same layout); --json reads numeric arrays under "NAME" (default embedding) from JSON files, common prefix compared.
+  per-row cos, min/mean reported; non-finite or below-threshold => FAIL. rc=failing pairs.

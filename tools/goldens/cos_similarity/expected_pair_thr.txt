@@ -1,0 +1,2 @@
+clean_ref.f16	rows=2	min_cos=1.000000e+00	mean_cos=1.000000e+00	below=0	bad=0	thr=9.999e-01	PASS
+OVERALL PASS
