@@ -591,8 +591,18 @@ fn parse_sampler_params(req_map map[string]json2.Any) cognition.SamplerParams {
 }
 
 fn (mut h Handler) encode_prompt(prompt string) []u32 {
-	if mut tok := h.tok {
-		ids := tok.encode(prompt)
+	if tok := h.tok {
+		// R-9: the request path must never mutate the tokenizer. `word_cache` lives
+		// inside the shared BpeTokenizer (every `?BpeTokenizer` copy aliases the same
+		// map), and `encode` writes into it, so two request threads — or a request
+		// thread and the owner loop's lane — encoding concurrently raced on an
+		// unsynchronised map. `encode_readonly` runs the same BPE walk and reads the
+		// cache without writing it, which makes the tokenizer immutable after
+		// `new_handler` boot for every threaded path. Consequence priced in: the memo
+		// stays cold in server mode, so a cold-word prompt pays the merge work it
+		// would have cached. If a profile ever puts tokenisation on the critical
+		// path, the fix is a boot-warmed or per-thread cache, not a lock here.
+		ids := tok.encode_readonly(prompt)
 		if ids.len > 0 {
 			return ids
 		}
