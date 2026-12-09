@@ -65,3 +65,6 @@ Capture-resolution proof first (step-0's ldd line, re-taken in deployed `bin/`),
 | Cutover rule + pin/baseline retirements | `research/PRODFIX-REGISTRY-20261208.md` header | ✓ |
 | Fatbin arch-inventory standing law | EPISODE.md "Remedy and standing ruling" | ✓ |
 | `prod_health.sh` tabby-era blindness post-flip | script head: `pgrep -f "[m]ain\.py\|[/]bin/[t]abbyAPI"` | ⚠ flagged §3 |
+
+## ERRATUM 2026-12-09 late night — flip VETOED / shelved (external audit NO-GO, @human ruling message chain 23:19–23:23+08)
+Tonight's flip does not execute. :8888 stays on the incumbent; the staged dual-arch pair in `bin/` is untouched and inert. The procedure below REMAINS VALID as the future flip recipe but is GATED behind the new launch floor (registry "External audit verdict" section): FULL 6-sequence + dynamic-context + FULL-content-window validation on sm89-host Qwen4-35B and Jetson, D-5 parity closed, and measured perf superiority vs the sm89-host 35B incumbent baseline — full feature parity, full validation, no partial batches. The §launch-config note (`ESL_BATCH=1 ESL_SEQ=65536`) is now explicitly a blocker to clear via the spill tier (task:08d4c333), not an acceptable prod config at flip time.
