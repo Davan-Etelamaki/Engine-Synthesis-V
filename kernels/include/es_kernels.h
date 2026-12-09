@@ -583,6 +583,48 @@ es_status_t es_gemv_dense(
     int32_t dtype,
     es_stream_t stream);
 
+/* ── R-10(1): fused PLE injection (es_ple.cu) ───────────────────────────── */
+/* Whole-pass PLE injection over segment-major rows: row r belongs to slot
+ * slot_ids[r/rps] with intra-segment index i = r%rps; tmp buffers are
+ * [rows][*] f32. Phase A projections (key/val from ple_emb through f16
+ * weight packs + RMSNorm-style unit-offset gains), Phase B gate/modulation
+ * into streams, Phase C causal conv1d with rolling state (silu), Phase D
+ * next-arena ring update + per-segment D2D copyback into state. Disable legs
+ * with conv1d == NULL || k_sz <= 0 (conv) and win <= 0 (state update).
+ * Requires streams_f32 device pointer; CPU builds resolve via stub to
+ * ES_ERR_UNSUPPORTED and callers must fall back to the CPU path. */
+es_status_t es_ple_inject_f32(
+    float* streams_f32,
+    const float* ple_emb,
+    const void* key_proj,
+    const void* val_proj,
+    const void* norm_key,
+    const void* norm_qry,
+    const void* norm_cnv,
+    const void* conv1d,
+    float* tmp_key,
+    float* tmp_val,
+    float* tmp_gated,
+    float* state,
+    float* state_next,
+    const int32_t* slot_ids,
+    int32_t rows,
+    int32_t rps,
+    int32_t nseg,
+    int32_t ple_dim,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    int32_t win,
+    int32_t k_sz,
+    int32_t dilation,
+    int32_t norm_key_len,
+    int32_t norm_qry_len,
+    int32_t norm_cnv_len,
+    int32_t conv_len,
+    float eps,
+    float gate_scale,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

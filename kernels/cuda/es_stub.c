@@ -376,3 +376,21 @@ es_status_t es_moe_experts_exl3(
     (void)inter_dim; (void)top_k; (void)bpw; (void)cb; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_ple_inject_f32(
+    float* streams_f32, const float* ple_emb, const void* key_proj, const void* val_proj,
+    const void* norm_key, const void* norm_qry, const void* norm_cnv, const void* conv1d,
+    float* tmp_key, float* tmp_val, float* tmp_gated, float* state, float* state_next,
+    const int32_t* slot_ids, int32_t rows, int32_t rps, int32_t nseg,
+    int32_t ple_dim, int32_t hidden_dim, int32_t hc_mult, int32_t win, int32_t k_sz,
+    int32_t dilation, int32_t norm_key_len, int32_t norm_qry_len, int32_t norm_cnv_len,
+    int32_t conv_len, float eps, float gate_scale, es_stream_t stream) {
+    (void)streams_f32; (void)ple_emb; (void)key_proj; (void)val_proj;
+    (void)norm_key; (void)norm_qry; (void)norm_cnv; (void)conv1d;
+    (void)tmp_key; (void)tmp_val; (void)tmp_gated; (void)state; (void)state_next;
+    (void)slot_ids; (void)rows; (void)rps; (void)nseg;
+    (void)ple_dim; (void)hidden_dim; (void)hc_mult; (void)win; (void)k_sz;
+    (void)dilation; (void)norm_key_len; (void)norm_qry_len; (void)norm_cnv_len;
+    (void)conv_len; (void)eps; (void)gate_scale; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}

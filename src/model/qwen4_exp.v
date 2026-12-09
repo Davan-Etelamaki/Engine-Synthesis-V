@@ -324,6 +324,39 @@ pub mut:
 	conv1d_f16   []u16
 	slot_id_hist map[int][]i64
 	slot_conv_st map[int][]f32
+	// R-10(1) fused-GPU injection state (es_ple_inject_f32). The d_*_proj/*
+	// weight pointers ALIAS the loader-arena f16 tensors returned by
+	// try_load_first at load time (zero uploads; never freed here, same
+	// lifetime as the model). Scratch + rolling-state arenas are owned here,
+	// allocated ONCE at first eligible forward from frozen geometry so
+	// CUDA-graph captures embed stable pointers.
+	d_key_proj     voidptr = unsafe { nil }
+	d_val_proj     voidptr = unsafe { nil }
+	d_norm_key     voidptr = unsafe { nil }
+	d_norm_qry     voidptr = unsafe { nil }
+	d_norm_cnv     voidptr = unsafe { nil }
+	d_conv1d       voidptr = unsafe { nil }
+	d_tmp          voidptr = unsafe { nil } // [tmp_key | tmp_val | tmp_gated | ple_emb] f32
+	d_tmp_key      voidptr = unsafe { nil }
+	d_tmp_val      voidptr = unsafe { nil }
+	d_tmp_gated    voidptr = unsafe { nil }
+	d_ple_emb      voidptr = unsafe { nil }
+	d_state        voidptr = unsafe { nil } // [ple_slots_cap][win][hc_hidden] f32, zero-init
+	d_state_next   voidptr = unsafe { nil }
+	d_slot_ids     voidptr = unsafe { nil } // [ple_slots_cap] i32, restaged per forward
+	ple_slots_cap  int     = 64
+	ple_gpu        bool // CUDA build + weights device-side + geometry sane
+	scratch_rows   int  // rows baked into d_tmp (0 = not allocated yet)
+	geom_ple_dim   int  // frozen at bake (mismatch => decline / raise)
+	geom_hidden    int
+	geom_hc_mult   int
+	geom_win       int
+	staged_rows    int // rows staged for the current forward (0 = none)
+	staged_nseg    int
+	staged_rps     int
+	staged_ple_dim int
+	gpu_ready      bool // staging valid for this forward; dispatcher may use GPU
+	engaged        bool // GPU injection has run at least once (sticky: conv state lives in d_state)
 }
 
 pub struct ForwardBatch {
@@ -587,6 +620,102 @@ pub fn (m &Qwen4ExpModel) streams_row_capacity() int {
 		}
 	}
 	return cap
+}
+
+// ---- R-10(1) fused-GPU PLE injection -------------------------------------
+
+// ple_gpu_active reports whether fused-GPU PLE injection is eligible at all:
+// weights device-side, CUDA enabled, override env clear. Per-forward staging
+// (gpu_ready) is checked separately by the dispatcher. ES_PLE_CPU=1 forces
+// the legacy CPU path for grading and A-B evidence; GPU is the default.
+pub fn (m &Qwen4ExpModel) ple_gpu_active() bool {
+	if !m.ple_state.loaded || !m.ple_state.ple_gpu || !cuda.is_cuda_enabled() {
+		return false
+	}
+	if os.getenv('ES_PLE_CPU') == '1' {
+		return false
+	}
+	return true
+}
+
+// ple_ensure_scratch allocates the fused-injection arenas exactly once.
+// Geometry (ple_dim / hidden / hc_mult / conv window) is a property of the
+// loaded config and freezes at first allocation; a later call with different
+// geometry declines, and raises once the GPU path is engaged (conv history
+// lives in d_state, so switching mid-run would inject stale windows). Row
+// capacity comes from the streams clamp so no healthy forward outgrows the
+// baked arenas — CUDA graphs embed these pointers and must never observe a
+// reallocation. Returns true when the arenas serve `rows` rows.
+pub fn (mut m Qwen4ExpModel) ple_ensure_scratch(rows int, ple_dim int, hidden_dim int, hc_mult int, win int) !bool {
+	hc_hidden := hc_mult * hidden_dim
+	if m.ple_state.scratch_rows > 0 && (m.ple_state.geom_ple_dim != ple_dim || m.ple_state.geom_hidden != hidden_dim
+		|| m.ple_state.geom_hc_mult != hc_mult || m.ple_state.geom_win != win) {
+		if m.ple_state.engaged {
+			return error('ple gpu geometry changed mid-run (${m.ple_state.geom_ple_dim}/${m.ple_state.geom_hidden}/${m.ple_state.geom_hc_mult}/${m.ple_state.geom_win} -> ${ple_dim}/${hidden_dim}/${hc_mult}/${win})')
+		}
+		return false
+	}
+	if rows <= 0 || ple_dim <= 0 || hc_hidden <= 0 {
+		return false
+	}
+	if m.ple_state.scratch_rows == 0 {
+		mut cap_rows := m.streams_row_capacity()
+		if cap_rows < rows {
+			cap_rows = rows
+		}
+		if cap_rows <= 0 {
+			return false // unknown row clamp: stay on the CPU path
+		}
+		align256 := fn (x u64) u64 { return (x + 255) / 256 * 256 }
+		key_bytes := u64(cap_rows) * u64(hc_hidden) * 4
+		val_bytes := u64(cap_rows) * u64(hidden_dim) * 4
+		gated_bytes := u64(cap_rows) * u64(hc_hidden) * 4
+		emb_bytes := u64(cap_rows) * u64(ple_dim) * 4
+		off_key := u64(0)
+		off_val := align256(key_bytes)
+		off_gated := off_val + align256(val_bytes)
+		off_emb := off_gated + align256(gated_bytes)
+		tmp_bytes := off_emb + align256(emb_bytes)
+		d_tmp := cuda.malloc_device(tmp_bytes)!
+		slots := u64(m.ple_state.ple_slots_cap)
+		state_bytes := slots * u64(win) * u64(hc_hidden) * 4
+		mut d_state := unsafe { voidptr(nil) }
+		mut d_state_next := unsafe { voidptr(nil) }
+		if win > 0 {
+			d_state = cuda.malloc_device(state_bytes)!
+			d_state_next = cuda.malloc_device(state_bytes)!
+			rc_z1 := cuda.memset_async(d_state, 0, state_bytes, m.streams.compute)
+			rc_z2 := cuda.memset_async(d_state_next, 0, state_bytes, m.streams.compute)
+			if rc_z1 != 0 || rc_z2 != 0 {
+				return error('ple gpu state zero-init failed (${rc_z1}/${rc_z2})')
+			}
+		}
+		d_slot_ids := cuda.malloc_device(slots * 4)!
+		rc_sync := cuda.stream_synchronize(m.streams.compute)
+		if rc_sync != 0 {
+			return error('ple gpu scratch sync failed (${rc_sync})')
+		}
+		m.ple_state.d_tmp = d_tmp
+		m.ple_state.d_tmp_key = unsafe { voidptr(u64(d_tmp) + off_key) }
+		m.ple_state.d_tmp_val = unsafe { voidptr(u64(d_tmp) + off_val) }
+		m.ple_state.d_tmp_gated = unsafe { voidptr(u64(d_tmp) + off_gated) }
+		m.ple_state.d_ple_emb = unsafe { voidptr(u64(d_tmp) + off_emb) }
+		m.ple_state.d_state = d_state
+		m.ple_state.d_state_next = d_state_next
+		m.ple_state.d_slot_ids = d_slot_ids
+		m.ple_state.scratch_rows = cap_rows
+		m.ple_state.geom_ple_dim = ple_dim
+		m.ple_state.geom_hidden = hidden_dim
+		m.ple_state.geom_hc_mult = hc_mult
+		m.ple_state.geom_win = win
+	}
+	if rows > m.ple_state.scratch_rows {
+		if m.ple_state.engaged {
+			return error('ple gpu rows ${rows} exceed baked capacity ${m.ple_state.scratch_rows}')
+		}
+		return false
+	}
+	return true
 }
 
 pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
@@ -1158,6 +1287,22 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 			m.ple_state.norm_qry_f16 = sl.load_host_f16_tensor('${pp}.norm_query') or { []u16{} }
 			m.ple_state.norm_cnv_f16 = sl.load_host_f16_tensor('${pp}.norm_conv') or { []u16{} }
 			m.ple_state.conv1d_f16 = sl.load_host_f16_tensor('${pp}.conv1d') or { []u16{} }
+			// R-10(1): the try_load_first handles above ARE the device-side f16
+			// weight tensors (loader arena, lives as long as the model). Keep
+			// them so injection runs as fused kernels with zero uploads. Host
+			// slices stay loaded above: they define the per-element norm bounds
+			// the kernels respect and back the CPU fallback.
+			$if cuda ? {
+				if pv_w != unsafe { nil } && pnk_w != unsafe { nil } && pnq_w != unsafe { nil } && pnc_w != unsafe { nil } && pc_w != unsafe { nil } {
+					m.ple_state.d_key_proj = pk_w
+					m.ple_state.d_val_proj = pv_w
+					m.ple_state.d_norm_key = pnk_w
+					m.ple_state.d_norm_qry = pnq_w
+					m.ple_state.d_norm_cnv = pnc_w
+					m.ple_state.d_conv1d = pc_w
+					m.ple_state.ple_gpu = true
+				}
+			}
 		}
 	}
 

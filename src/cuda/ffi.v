@@ -101,6 +101,7 @@ fn C.es_attn_sigmoid_gate_f16(q_interleaved voidptr, attn_in voidptr, attn_out v
 fn C.es_gdn_gated_rmsnorm_f16(x_f16 voidptr, weight_f16 voidptr, z_f16 voidptr, out_f16 voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, is_sigmoid i32, stream voidptr) int
 fn C.es_moe_topk_f32(hidden_f16 voidptr, gate_w_f16 voidptr, out_expert_ids &i32, out_weights &f32, out_shared_gate &f32, shared_gate_w_f16 voidptr, rows i32, hidden_dim i32, num_experts i32, top_k i32, conf_prune_thresh f32, stream voidptr) int
 fn C.es_moe_experts_exl3(hidden_f16 voidptr, d_expert_ids &i32, d_weights &f32, d_gate_trellis &voidptr, d_gate_suh &voidptr, d_gate_svh &voidptr, d_up_trellis &voidptr, d_up_suh &voidptr, d_up_svh &voidptr, d_down_trellis &voidptr, d_down_suh &voidptr, d_down_svh &voidptr, scratch voidptr, out_f16 voidptr, rows i32, hidden_dim i32, inter_dim i32, top_k i32, bpw i32, cb i32, stream voidptr) int
+fn C.es_ple_inject_f32(streams_f32 &f32, ple_emb &f32, key_proj voidptr, val_proj voidptr, norm_key voidptr, norm_qry voidptr, norm_cnv voidptr, conv1d voidptr, tmp_key &f32, tmp_val &f32, tmp_gated &f32, state &f32, state_next &f32, slot_ids &i32, rows i32, rps i32, nseg i32, ple_dim i32, hidden_dim i32, hc_mult i32, win i32, k_sz i32, dilation i32, norm_key_len i32, norm_qry_len i32, norm_cnv_len i32, conv_len i32, eps f32, gate_scale f32, stream voidptr) int
 
 pub fn is_cuda_enabled() bool {
 	$if cuda ? {
@@ -403,6 +404,10 @@ pub fn residual_add_f16(dst voidptr, addend voidptr, elems i32, stream Stream) i
 
 pub fn gate_scaled_residual_add_f16(dst voidptr, addend voidptr, gate_row &f32, rows i32, hidden_dim i32, stream Stream) int {
 	return C.es_gate_scaled_residual_add_f16(dst, addend, gate_row, rows, hidden_dim, stream)
+}
+
+pub fn ple_inject_f32(streams_f32 &f32, ple_emb &f32, key_proj voidptr, val_proj voidptr, norm_key voidptr, norm_qry voidptr, norm_cnv voidptr, conv1d voidptr, tmp_key &f32, tmp_val &f32, tmp_gated &f32, state &f32, state_next &f32, slot_ids &i32, rows i32, rps i32, nseg i32, ple_dim i32, hidden_dim i32, hc_mult i32, win i32, k_sz i32, dilation i32, norm_key_len i32, norm_qry_len i32, norm_cnv_len i32, conv_len i32, eps f32, gate_scale f32, stream Stream) int {
+	return C.es_ple_inject_f32(streams_f32, ple_emb, key_proj, val_proj, norm_key, norm_qry, norm_cnv, conv1d, tmp_key, tmp_val, tmp_gated, state, state_next, slot_ids, rows, rps, nseg, ple_dim, hidden_dim, hc_mult, win, k_sz, dilation, norm_key_len, norm_qry_len, norm_cnv_len, conv_len, eps, gate_scale, stream)
 }
 
 pub fn rmsnorm_per_head_f16(x voidptr, weight voidptr, rows i32, num_heads i32, head_dim i32, eps f32, unit_offset i32, stream Stream) int {
