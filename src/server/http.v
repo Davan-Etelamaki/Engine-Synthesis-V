@@ -1202,15 +1202,16 @@ fn (mut h Handler) next_hex_id(prefix string) string {
 	seq := h.req_seq
 	h.mu.unlock()
 	mut v := seq * u64(0x9E3779B97F4A7C15) ^ u64(time.now().unix_nano())
-	hexd := '0123456789abcdef'
-	mut buf := []u8{len: 24}
+	hexd := "0123456789abcdef"
+	mut out := '${prefix}_'
 	for i := 0; i < 24; i++ {
 		v ^= v << 13
 		v ^= v >> 7
 		v ^= v << 17
-		buf[23 - i] = hexd[int(v & 15)]
+		ix := int(v & 15)
+		out += hexd[ix..ix + 1]
 	}
-	return '${prefix}_${buf.str()}'
+	return out
 }
 
 // parse_responses_input maps `input` (string | typed items with string or
@@ -1550,7 +1551,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	prompt := tokenizer.render_chat_prompt(msgs, []tokenizer.ChatTool{}, enable_think, preserve_think, custom_tpl)
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
-	deltas, prompt_toks, comp_toks, _acc_pred, _rej_pred, finish_reason, _esv_step := h.run_scheduled_request(prompt, params, loop_dec)
+	deltas, prompt_toks, comp_toks, _acc_pred, _rej_pred, finish_reason, esv_step := h.run_scheduled_request(prompt, params, loop_dec)
 
 	mut text_sb := strings.new_builder(256)
 	for d in deltas {
@@ -1571,18 +1572,18 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	if finish_reason == 'length' {
 		status = 'incomplete'
 		inc_reason = 'max_output_tokens'
-	} else if finish_reason == 'error' {
+	} else if finish_reason == 'error' || finish_reason == 'fault' {
 		status = 'failed'
 		err_msg = 'generation failed upstream'
 	}
 
 	if !stream {
 		if status == 'failed' {
-			return json_resp(.ok, resp_object_json(resp_id, created, model_name, status, '', err_msg, '', usage_json))
+			return with_step_header(json_resp(.ok, resp_object_json(resp_id, created, model_name, status, '', err_msg, '', usage_json)), esv_step)
 		}
 		item_status := if status == 'incomplete' { 'incomplete' } else { 'completed' }
 		item_json := resp_item_json(msg_id, item_status, text)
-		return json_resp(.ok, resp_object_json(resp_id, created, model_name, status, inc_reason, '', item_json, usage_json))
+		return with_step_header(json_resp(.ok, resp_object_json(resp_id, created, model_name, status, inc_reason, '', item_json, usage_json)), esv_step)
 	}
 
 	// SSE: named-event ladder per contract §I6. Frame cadence mirrors the chat
@@ -1605,7 +1606,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		sse_named_event(mut sb, 'response.failed', '{"type":"response.failed","sequence_number":${sn},"error":{"type":"error","message":${jstr(err_msg)},"code":"server_error"},"response":${resp_object_json(resp_id, created, model_name, status, "", err_msg, "", usage_json)}}')
 	sn++
 		sb.write_string('data: [DONE]\n\n')
-		return text_resp(.ok, 'text/event-stream', sb.str())
+		return with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), esv_step)
 	}
 	item_status := if status == 'incomplete' { 'incomplete' } else { 'completed' }
 	sse_named_event(mut sb, 'response.output_text.done', '{"type":"response.output_text.done","sequence_number":${sn},"item_id":${jstr(msg_id)},"output_index":0,"content_index":0,"text":${jstr(text)}}')
@@ -1618,7 +1619,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	sse_named_event(mut sb, 'response.completed', '{"type":"response.completed","sequence_number":${sn},"response":${resp_object_json(resp_id, created, model_name, status, inc_reason, "", item_json, usage_json)}}')
 	sn++
 	sb.write_string('data: [DONE]\n\n')
-	return text_resp(.ok, 'text/event-stream', sb.str())
+	return with_step_header(text_resp(.ok, 'text/event-stream', sb.str()), esv_step)
 }
 
 fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) http.Response {
