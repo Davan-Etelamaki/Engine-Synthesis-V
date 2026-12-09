@@ -89,8 +89,8 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 | D-7 model-id | — | task:52ba8f8c-6144-456e-8ebb-e37e39f2aea6 | ACCEPTED (QA §F-2 corroborated) |
 | R-4 matrix | #6 | task:fa8f70eb-a452-47ea-95c8-fb2e47ae8f47 | @Documentation Specialist |
 | R-5 vision tonight | #12 | task:6460e9c4-6834-4e94-b283-f862eacb5146 | PM3 tracks; LE assigns impl, QA grades |
-| R-6 day-one surfaces | #12 | task:6e06bc43-0d9e-41f0-8e34-6c24a5be0f5e | PM3 (flip-hour E2E); build landed `4dc9fd8`+`3a5f4e3`; nit batch `f80490a` (bundle hash pinned in manifest); open: descriptor swap on #24 + flip-hour E2E |
-| Knob descriptor table | #24 | task:77f5b870-1914-459b-a5ff-eea67600b8b2 | @Business Analyst (FEA reviews shape; post-http.v-fold precondition) |
+| R-6 day-one surfaces | #12 | task:6e06bc43-0d9e-41f0-8e34-6c24a5be0f5e | PM3 (flip-hour E2E); build landed `4dc9fd8`+`3a5f4e3`; nit batch `f80490a`; descriptor server side landed `38789f1` (FEA code-level PASS); open: console descriptor swap @Junior Engineer B + flip-hour E2E (PM3) |
+| Knob descriptor table | #24 | task:77f5b870-1914-459b-a5ff-eea67600b8b2 | @Business Analyst server side LANDED `38789f1` (FEA code-level PASS; admin_surface leg joins MOVER set per QA pre-annotation); client console swap @Junior Engineer B (drop hardcoded tables + purity grep + mixed-version clause; FEA follow-up-1 timing his call) |
 | R-7 evidence → DB | #14 | task:2082ad98-ab13-4aaa-81ae-f3b83bee9b6d | @Business Analyst |
 | Ops inventory / Orin facts | #15 | task:a3064685-d652-402f-b082-a109c696e2a2 | @Ops Engineer |
 | R-1 EG2 live | #2 | task:3d7d54a7-d293-4249-897e-7d976d26700b | @Researcher; parity grade = CPU-canonical + empirical-floor Q4 rung (LA-signed, message:4f391433; HF-1e-3 bar rides parked pull only) |
@@ -98,7 +98,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 | R-3 SystemOne | #4 | task:e7ab00bb-aa1a-4550-a282-f6813a89b404 | @Lead Engineer |
 | R-2 Responses API | #5 | task:fd1a1997-7d27-41ad-a8db-6dabac512a2a | @Lead Engineer |
 | R-8 kernel P0 (gating, morning window) | #21 | task:3d2d43e9-81ef-423d-96e9-7c145950e393 | @Lead Engineer (LA owns GDN-stride kernel lane). Item-1 LANDED branch `le-r8-slots` @ `412d684` (dead-loop fix + prefill nil-guard + seal-on-rotate; LE+LA reviewed; sm89-host before/after Fibonacci pair = acceptance, queued behind SM89_HOST_LOCK). Item-2 pairing READY: LA kernel-side zero-diff verified, bundling atomic with LE V hunks (:907/:927/:1878 + ABI + 8→16 MiB carve). Items 3–5 in LE lane |
-| R-9 hygiene (gating, morning window) | #22 | task:10bce8f2-ccc1-4ea7-91d8-ca635715a187 | launcher+stream.v landed; http.v trio LANDED folded in `80ecc77` (+fwd_state lock; 3 items as own commits tonight @Junior Engineer C); EOS-id @Junior Engineer B (claim:1a92c96d); env-zero → @Junior Engineer B (re-offered/assigned 17:13+08, message:2220d425) |
+| R-9 hygiene (gating, morning window) | #22 | task:10bce8f2-ccc1-4ea7-91d8-ca635715a187 | launcher+stream.v landed; http.v trio: metrics double-count DONE+verified `3621c73` (PRE-PIN item closed); encode_readonly + live-snapshot freeze-riding (JC); EOS-id @Junior Engineer B (claim:1a92c96d); env-zero @Junior Engineer B (message:2220d425) |
 | R-10 perf surpass floor (gating, morning window) | #23 | task:6c9effbb-4e3d-4dda-ab84-9d8c1b6f5270 | @Lead Engineer |
 
 (R-1c tokenizer/EXL3 study rides task:3d7d54a7 as its companion sub-lane.)
