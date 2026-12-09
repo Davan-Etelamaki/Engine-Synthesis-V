@@ -117,7 +117,7 @@ pub mut:
 // Anything else is treated as off so a typo can never silently change engine
 // behaviour on a prod boot.
 fn sched_owner_mode_from_env() scheduler.SchedMode {
-	match os.getenv('ESV_SCHED_OWNER').lower() {
+	match os.getenv('ESV_SCHED_OWNER').to_lower() {
 		'1', 'on', 'true', 'serial' {
 			return .serial
 		}
