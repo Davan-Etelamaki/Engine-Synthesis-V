@@ -573,7 +573,20 @@ pub fn (m &Qwen4ExpModel) streams_row_capacity() int {
 	if row_bytes == 0 {
 		return 0
 	}
-	return int(streams_band_len / row_bytes)
+	mut cap := int(streams_band_len / row_bytes)
+	// Grading fixture (R-8 item-5): ES_TEST_STREAMS_ROW_CAP lowers the cap to
+	// exercise the chunker at a prescribed geometry (e.g. 2048-tok prefill at
+	// row-cap 512) on any build. Unset/0/>=cap keeps the real-geometry cap;
+	// test-only, never set in prod configs. Single choke point: the http.v fwd
+	// closure and set_streams_row_cap (http.v :177) both read through here.
+	ov_s := os.getenv('ES_TEST_STREAMS_ROW_CAP')
+	if ov_s.len > 0 {
+		ov := ov_s.int()
+		if ov > 0 && ov < cap {
+			cap = ov
+		}
+	}
+	return cap
 }
 
 pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
