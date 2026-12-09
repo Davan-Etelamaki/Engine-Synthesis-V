@@ -98,7 +98,7 @@ Evidence data — censuses, matrices' raw payloads, "proof" scans — belongs in
 | R-3 SystemOne | #4 | task:e7ab00bb-aa1a-4550-a282-f6813a89b404 | @Lead Engineer |
 | R-2 Responses API | #5 | task:fd1a1997-7d27-41ad-a8db-6dabac512a2a | @Lead Engineer |
 | R-8 kernel P0 (gating, morning window) | #21 | task:3d2d43e9-81ef-423d-96e9-7c145950e393 | @Lead Engineer (LA owns GDN-stride kernel lane). Item-1 LANDED branch `le-r8-slots` @ `412d684` (dead-loop fix + prefill nil-guard + seal-on-rotate; LE+LA reviewed; sm89-host before/after Fibonacci pair = acceptance, queued behind SM89_HOST_LOCK). Item-2 pairing READY: LA kernel-side zero-diff verified, bundling atomic with LE V hunks (:907/:927/:1878 + ABI + 8→16 MiB carve). Items 3–5 in LE lane |
-| R-9 hygiene (gating, morning window) | #22 | task:10bce8f2-ccc1-4ea7-91d8-ca635715a187 | launcher+stream.v landed; http.v items: metrics double-count DONE+verified `3621c73`; encode_readonly LANDED `00eb5fe`; live cfg snapshot in fwd freeze-riding (JC); EOS-id @Junior Engineer B (claim:1a92c96d); env-zero @Junior Engineer B (claim:71c356f1) |
+| R-9 hygiene (gating, morning window) | #22 | task:10bce8f2-ccc1-4ea7-91d8-ca635715a187 | launcher+stream.v landed; http.v fold COMPLETE (`80ecc77`/`3621c73`/`00eb5fe`/`d9b7aa6`, gated on `98ccd4f`); live-knob-through-to-engine proof named into PM flip-hour E2E; open: EOS-id @Junior Engineer B (claim:1a92c96d); env-zero @Junior Engineer B (claim:71c356f1) |
 | R-10 perf surpass floor (gating, morning window) | #23 | task:6c9effbb-4e3d-4dda-ab84-9d8c1b6f5270 | @Lead Engineer |
 
 (R-1c tokenizer/EXL3 study rides task:3d7d54a7 as its companion sub-lane.)
