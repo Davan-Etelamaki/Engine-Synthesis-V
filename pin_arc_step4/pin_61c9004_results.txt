@@ -1,0 +1,66 @@
+=== tier 32768 ===
+engine-synthesis --plan (CPU-only) | batch=1 ctx=32768
+  weights   : 48.78 GiB
+  kv_pool   : 0.38 GiB
+  recurrent : 0.53 GiB
+  staging   : 0.31 GiB
+  reserve   : 6.00 GiB
+  spare     : 39.60 GiB (card=95.60 GiB, fits=true)
+  buckets   : [8, 32, 64]
+  roofline  : 0k=427.3 | 64k=325.1 | max=369.2 step/s
+RC=0
+=== tier 65536 ===
+engine-synthesis --plan (CPU-only) | batch=1 ctx=65536
+  weights   : 48.78 GiB
+  kv_pool   : 0.76 GiB
+  recurrent : 0.53 GiB
+  staging   : 0.31 GiB
+  reserve   : 6.00 GiB
+  spare     : 39.22 GiB (card=95.60 GiB, fits=true)
+  buckets   : [8, 32, 64]
+  roofline  : 0k=427.3 | 64k=325.1 | max=325.1 step/s
+RC=0
+=== tier 131072 ===
+engine-synthesis --plan (CPU-only) | batch=1 ctx=131072
+  weights   : 48.78 GiB
+  kv_pool   : 1.52 GiB
+  recurrent : 0.53 GiB
+  staging   : 0.31 GiB
+  reserve   : 6.00 GiB
+  spare     : 38.46 GiB (card=95.60 GiB, fits=true)
+  buckets   : [8, 32, 64]
+  roofline  : 0k=427.3 | 64k=325.1 | max=262.3 step/s
+RC=0
+=== tier 196608 ===
+engine-synthesis --plan (CPU-only) | batch=1 ctx=196608
+  weights   : 48.78 GiB
+  kv_pool   : 2.29 GiB
+  recurrent : 0.53 GiB
+  staging   : 0.31 GiB
+  reserve   : 6.00 GiB
+  spare     : 37.69 GiB (card=95.60 GiB, fits=true)
+  buckets   : [8, 32, 64]
+  roofline  : 0k=427.3 | 64k=325.1 | max=219.8 step/s
+RC=0
+=== tier 262144 ===
+engine-synthesis --plan (CPU-only) | batch=1 ctx=262144
+  weights   : 48.78 GiB
+  kv_pool   : 3.05 GiB
+  recurrent : 0.53 GiB
+  staging   : 0.31 GiB
+  reserve   : 6.00 GiB
+  spare     : 36.93 GiB (card=95.60 GiB, fits=true)
+  buckets   : [8, 32, 64]
+  roofline  : 0k=427.3 | 64k=325.1 | max=189.2 step/s
+RC=0
+=== tier 393216 ===
+engine-synthesis --plan (CPU-only) | batch=1 ctx=393216
+  weights   : 48.78 GiB
+  kv_pool   : 4.57 GiB
+  recurrent : 0.53 GiB
+  staging   : 0.31 GiB
+  reserve   : 6.00 GiB
+  spare     : 35.41 GiB (card=95.60 GiB, fits=true)
+  buckets   : [8, 32, 64]
+  roofline  : 0k=427.3 | 64k=325.1 | max=148.0 step/s
+RC=0

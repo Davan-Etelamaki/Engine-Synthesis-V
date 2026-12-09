@@ -1,0 +1,49 @@
+== OPS pin leg START utc=2026-12-09T12:32:35Z req_tip=61c9004 lock_owner_check:
+(lock file not readable/not present)
+DISK_AVAIL_BEFORE: 38587043840
+== FETCH+DETACH
+From https://github.com/Davan-Etelamaki/Engine-Synthesis-V
+ * branch            main       -> FETCH_HEAD
+   d1e5653..9e7c410  main       -> origin/main
+HEAD=61c9004f9961af404928e64d274627934f3e2747a98e01ab6a4935dc4152deb9 OBJFMT=sha256 TRACKED_DIRTY=0
+== MAKE BUILD sm_89
+BUILD_RC=0 (log: $HOME/.scratch_ops/pin_61c9004_build.log tail:)
+/usr/local/cuda-13.4/bin/nvcc -O3 -std=c++20 --shared -Xcompiler -fPIC -gencode arch=compute_89,code=sm_89 -I kernels/include \
+	kernels/cuda/es_gdn_staged.cu kernels/cuda/es_gdn_v2.cu kernels/cuda/es_gemv.cu kernels/cuda/es_gr_mix.cu kernels/cuda/es_kv_ops.cu kernels/cuda/es_moe_route.cu kernels/cuda/es_norm_rope.cu kernels/cuda/es_nvfp4_sealkv.cu kernels/cuda/es_qsa_topk.cu kernels/cuda/es_sample_mtp.cu -o bin/libes_kernels.so
+$HOME/.local/bin/v -d cuda -prod -o bin/engine-synthesis src/main.v
+== SIX-TIER --PLAN LADDER (frozen tiers)
+=== tier 32768 ===
+  spare     : 39.60 GiB (card=95.60 GiB, fits=true)
+RC=0
+=== tier 65536 ===
+  spare     : 39.22 GiB (card=95.60 GiB, fits=true)
+RC=0
+=== tier 131072 ===
+  spare     : 38.46 GiB (card=95.60 GiB, fits=true)
+RC=0
+=== tier 196608 ===
+  spare     : 37.69 GiB (card=95.60 GiB, fits=true)
+RC=0
+=== tier 262144 ===
+  spare     : 36.93 GiB (card=95.60 GiB, fits=true)
+RC=0
+=== tier 393216 ===
+  spare     : 35.41 GiB (card=95.60 GiB, fits=true)
+RC=0
+LADDER_SUMMARY: 6 / 6 tiers RC=0
+== TEST-V CANONICAL SUITE (second witness)
+TESTV_RC=0 (tail: pass line)
+OK      55.452 ms $HOME/.scratch_ops/ladder_d1e5653/src/truth_conformance_test.v
+Summary for all V _test.v files: 1 passed, 1 total. Elapsed time: 12345 ms, on 1 job. Comptime: 12288 ms. Runtime: 55 ms.
+== CHECK-C HYGIENE
+CHECKC_RC=0
+== FRESH PINS
+# PINS @ 61c9004f9961af404928e64d274627934f3e2747a98e01ab6a4935dc4152deb9 (UTC 2026-12-09T12:33:15Z, sm89-host, CUDA_ARCH=sm_89, build_rc=0 checkc_rc=0)
+84fa81bc1476b5d8585418fde9ac7a8483004e720f1b6e456bc87600dc7d0fef  ./bin/engine-synthesis
+0791aac4797527bf16952eb48de3f1fa2c0533cac7e5143b3e44f6564a0e1ffa  ./bin/libes_kernels.so
+d4fa38e3dce3a344e61ca8d2530bb478b4c11e85c83f5cc11c1fb4b6c8b1c6d2  $HOME/models/exl3/Qwen4-35B-A3B-SAGE-REXL3-3.27bpw/model-00001-of-00003.safetensors
+0
+GDN_FATBIN_SYMBOLS_LIST_NA
+DISK_AVAIL_AFTER: 38586441728
+CLONE_BYTES: 26769833
+== OPS pin leg DONE utc=2026-12-09T12:33:42Z

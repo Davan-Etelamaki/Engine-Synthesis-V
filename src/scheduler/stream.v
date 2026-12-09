@@ -120,7 +120,9 @@ pub fn (mut c StopClipper) feed(delta string) string {
 	mut sb := s.bytes()
 
 	// 1. hold back an incomplete UTF-8 tail (up to 3 bytes)
-	mut cut_utf := 0
+	mut cut_utf := -1 // -1 = no incomplete tail; >=0 = hold-back start index
+	// (0 means HOLD EVERYTHING: the whole buffer is an incomplete sequence —
+	// a 0-as-sentinel bug leaked exactly such deltas, caught by T-G g3b.)
 	if sb.len > 0 {
 		last := sb.len - 1
 		// walk back to the start of the last code point
@@ -152,7 +154,7 @@ pub fn (mut c StopClipper) feed(delta string) string {
 		mut out := s[..idx]
 		// cut_utf < idx means an incomplete UTF-8 tail sits before the match;
 		// hold the bytes between it and the clip point.
-		if cut_utf > 0 && cut_utf < idx {
+		if cut_utf >= 0 && cut_utf < idx {
 			out = s[..cut_utf]
 			c.held = s[cut_utf..idx]
 		}
@@ -164,7 +166,7 @@ pub fn (mut c StopClipper) feed(delta string) string {
 	// suffix length — the bytes to hold behind it are sb.len - cut_utf. The
 	// window is the max of the stop-prefix holdback and the UTF-8 tail hold.
 	mut hold := suffix_stop_prefix_len(sb, c.stops)
-	if cut_utf > 0 {
+	if cut_utf >= 0 {
 		uh := sb.len - cut_utf
 		if uh > hold {
 			hold = uh

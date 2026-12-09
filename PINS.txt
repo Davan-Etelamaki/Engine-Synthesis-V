@@ -1,0 +1,7 @@
+GDN fix-PR pair — src a3e8efe (main, native sha256) — built 2026-12-08T19:08Z on ws
+engine  d3dbaf4c846b
+libes   567b408b0931
+fatbin inventory (cuobjdump --list-elf): 11x sm_89 + 11x sm_120
+supersedes: retired boot#1 pair c10f62c219ce / 1dde1bd1a777
+contents: bin/engine-synthesis, bin/libes_kernels.so
+serve env: EXL3_MODEL_PATH=/mnt/windows/models/Qwen4-35B-A3B-SAGE-REXL3-3.27bpw EXL3_PORT=18892 EXL3_HOST=127.0.0.1 EXL3_MAX_SEQ=16384 EXL3_SCHED_MODE=serial LD_LIBRARY_PATH=$PWD

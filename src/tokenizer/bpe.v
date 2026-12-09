@@ -51,6 +51,18 @@ pub mut:
 	byte_to_rune   map[u8]rune
 	rune_to_byte   map[rune]u8
 	word_cache     map[string][]u32
+	// SentencePiece (EG2) mode. When is_spiece, encode_plain runs Viterbi over
+	// the trained unigram trie instead of BPE merges. Trie nodes are parallel
+	// vectors: children[node][byte] -> child node, terminal[node] = vocab id
+	// (u32 max = not terminal). sp_byte_id maps raw bytes covered only by
+	// <0xNN> byte pieces. sp_unk_id is <unk>.
+pub mut:
+	is_spiece        bool
+	sp_children      []map[u8]int
+	sp_terminal      []u32
+	sp_piece_score   []f64
+	sp_byte_id       map[u8]u32
+	sp_unk_id        u32
 }
 
 pub fn build_byte_unicode() (map[u8]rune, map[rune]u8) {
@@ -771,7 +783,11 @@ pub fn (mut t BpeTokenizer) encode(text string) []u32 {
 			continue
 		}
 		next_pos := t.next_added_candidate(text, pos + 1)
-		ids << t.encode_plain(text[pos..next_pos])
+		if t.is_spiece {
+			ids << sp_encode_plain(&t, text[pos..next_pos])
+		} else {
+			ids << t.encode_plain(text[pos..next_pos])
+		}
 		pos = next_pos
 	}
 	return ids

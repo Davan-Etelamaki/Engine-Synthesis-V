@@ -1,0 +1,6 @@
+# PINS @ 61c9004f9961af404928e64d274627934f3e2747a98e01ab6a4935dc4152deb9 (UTC 2026-12-09T12:33:15Z, sm89-host, CUDA_ARCH=sm_89, build_rc=0 checkc_rc=0)
+84fa81bc1476b5d8585418fde9ac7a8483004e720f1b6e456bc87600dc7d0fef  ./bin/engine-synthesis
+0791aac4797527bf16952eb48de3f1fa2c0533cac7e5143b3e44f6564a0e1ffa  ./bin/libes_kernels.so
+d4fa38e3dce3a344e61ca8d2530bb478b4c11e85c83f5cc11c1fb4b6c8b1c6d2  $HOME/models/exl3/Qwen4-35B-A3B-SAGE-REXL3-3.27bpw/model-00001-of-00003.safetensors
+0
+GDN_FATBIN_SYMBOLS_LIST_NA
