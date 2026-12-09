@@ -182,9 +182,19 @@ fn parse_int_range(val string, min_v int, max_v int, name string) !int {
 		return error('invalid integer for ${name}: ${val}')
 	}
 	if parsed < min_v || parsed > max_v {
-		return error('${name} out of range [${min_v}..${max_v}]: ${parsed}')
+		return error(tag_violation('${name} out of range [${min_v}..${max_v}]: ${parsed}',
+			name, 'range', '{"min":${min_v},"max":${max_v}}'))
 	}
 	return parsed
+}
+
+// parse_desc_int validates an int knob against its descriptor's static bounds —
+// the descriptor table is the single source; the 400 cites the served bounds.
+fn parse_desc_int(val string, key string) !int {
+	d := knob_descriptors()[key] or {
+		return error('unknown knob: ${key}')
+	}
+	return parse_int_range(val, int(d.min_v), int(d.max_v), key)!
 }
 
 fn parse_buckets(val string) ![]int {
@@ -199,7 +209,7 @@ fn parse_buckets(val string) ![]int {
 		if t.len == 0 {
 			continue
 		}
-		v := parse_int_range(t, 1, 8192, 'graph_buckets')!
+		v := parse_int_range(t, int(knob_descriptors()['graph_buckets']!.min_v), int(knob_descriptors()['graph_buckets']!.max_v), 'graph_buckets')!
 		out << v
 	}
 	if out.len == 0 {
@@ -248,22 +258,22 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.api_key = val
 		}
 		'chunk_size' {
-			v := parse_int_range(val, 64, cfg.max_seq_len, key)!
+			v := parse_int_range(val, int(knob_descriptors()['chunk_size']!.min_v), cfg.max_seq_len, key)!
 			cfg.chunk_size = v
 			if cfg.shared_chunk_size > v {
 				cfg.shared_chunk_size = v
 			}
 		}
 		'shared_chunk_size' {
-			cfg.shared_chunk_size = parse_int_range(val, 64, cfg.chunk_size, key)!
+			cfg.shared_chunk_size = parse_int_range(val, int(knob_descriptors()['shared_chunk_size']!.min_v), cfg.chunk_size, key)!
 		}
 		'draft_tokens', 'mtp_draft_tokens' {
-			v := parse_int_range(val, 0, 32, key)!
+			v := parse_desc_int(val, key)!
 			cfg.draft_tokens = v
 			cfg.mtp_draft_tokens = v
 		}
 		'hybrid_tokens' {
-			cfg.hybrid_tokens = parse_int_range(val, 1, 64, key)!
+			cfg.hybrid_tokens = parse_desc_int(val, key)!
 		}
 		'gs_mmap_enabled' {
 			cfg.gs_mmap_enabled = parse_bool(val)!
@@ -275,13 +285,13 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.gs_union = parse_bool(val)!
 		}
 		'min_gs_draft_len' {
-			cfg.min_gs_draft_len = parse_int_range(val, 1, 32, key)!
+			cfg.min_gs_draft_len = parse_desc_int(val, key)!
 		}
 		'replay_max_tokens' {
-			cfg.replay_max_tokens = parse_int_range(val, 1, 4096, key)!
+			cfg.replay_max_tokens = parse_desc_int(val, key)!
 		}
 		'replay_gate_rounds' {
-			cfg.replay_gate_rounds = parse_int_range(val, 0, 16, key)!
+			cfg.replay_gate_rounds = parse_desc_int(val, key)!
 		}
 		'replay_relax_veto' {
 			cfg.replay_relax_veto = parse_bool(val)!
@@ -304,7 +314,7 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.sealkv_enabled = parse_bool(val)!
 		}
 		'sealkv_tail_pages' {
-			cfg.sealkv_tail_pages = parse_int_range(val, 1, 16, key)!
+			cfg.sealkv_tail_pages = parse_desc_int(val, key)!
 		}
 		'xpool_reclaim' {
 			cfg.xpool_reclaim = parse_bool(val)!
@@ -325,11 +335,13 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.moe_conf_topk = parse_bool(val)!
 		}
 		'moe_conf_thresh' {
+			md := knob_descriptors()['moe_conf_thresh']!
 			f := strconv.atof64(val.trim_space()) or {
 				return error('invalid float for moe_conf_thresh: ${val}')
 			}
-			if f < 0.0 || f > 1.0 {
-				return error('moe_conf_thresh out of range [0.0..1.0]: ${f}')
+			if f < md.min_v || f > md.max_v {
+				return error(tag_violation('moe_conf_thresh out of range [${fmt_num(md.min_v)}..${fmt_num(md.max_v)}]: ${f}',
+					'moe_conf_thresh', 'range', '{"min":${fmt_num(md.min_v)},"max":${fmt_num(md.max_v)}}'))
 			}
 			cfg.moe_conf_thresh = f32(f)
 		}
@@ -343,27 +355,33 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.nvfp4_fast_dq = parse_bool(val)!
 		}
 		'loop_passes' {
-			cfg.loop_passes = parse_int_range(val, 1, 4, key)!
+			cfg.loop_passes = parse_desc_int(val, key)!
 		}
 		'graph_buckets' {
 			cfg.graph_buckets = parse_buckets(val)!
 		}
 		'disk_tier_limit_gb' {
-			gb := parse_int_range(val, 0, 16384, key)!
+			gb := parse_desc_int(val, key)!
 			cfg.disk_tier_limit_gb = gb
 			cfg.disk_cache_mb = gb * 1024
 		}
 		'disk_cache_mb' {
-			mb := parse_int_range(val, 0, 16384 * 1024, key)!
+			mb := parse_desc_int(val, key)!
 			cfg.disk_cache_mb = mb
 			cfg.disk_tier_limit_gb = (mb + 1023) / 1024
 		}
 		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'contexts', 'page_size',
 		'ple_hot_rows', 'sysmem_kv_mb', 'gs_mmap_path', 'disk_tier_path' {
-			return error('boot-hard knob requires restart: ${key}')
+			return error(tag_violation('boot-hard knob requires restart: ${key}', key,
+				'boot_hard', '{}'))
 		}
 		else {
-			return error('unknown knob: ${key}')
+			// Descriptor table is the single source for the valid-name list
+			// (unknown-knob 400 enumerates it — server-side counterpart of the
+			// unknown-tool-pin precedent, thread:6afb3cd1 rubric).
+			valid := str_arr_json(knob_names_sorted())
+			return error(tag_violation('unknown knob: ${key} (valid knobs: ${knob_names_sorted().join(', ')})',
+				key, 'unknown_knob', '{"valid_knobs":${valid}}'))
 		}
 	}
 }

@@ -419,6 +419,22 @@ fn err_resp(status http.Status, msg string, code string) http.Response {
 	return json_resp(status, '{"error":{"message":${jstr(msg)},"type":"invalid_request_error","code":${jstr(code)}}}')
 }
 
+// knob_err_resp — structured knob-rejection 400 (thread:6afb3cd1 rubric,
+// message:7c7da2fb): violations tagged server-side in config carry param +
+// a machine-readable constraint so the console attributes without prose
+// parsing and esctl can branch on code+param. Untagged (legacy) messages
+// keep the plain envelope; the message text is verbatim either way so the
+// admin_surface substring pins stay byte-passing. One error grammar with
+// D-5's sealed envelope shape.
+fn knob_err_resp(err string) http.Response {
+	msg, tagged, v := config.split_violation('${err}')
+	if !tagged {
+		return err_resp(.bad_request, msg, 'invalid_knob')
+	}
+	constraint := if v.constraint.len > 0 { v.constraint } else { '{}' }
+	return json_resp(.bad_request, '{"error":{"message":${jstr(msg)},"type":"invalid_request_error","code":"invalid_knob","param":${jstr(v.param)},"constraint":${constraint}}}')
+}
+
 fn parse_query_params(raw_url string) map[string]string {
 	mut out := map[string]string{}
 	if !raw_url.contains('?') {
@@ -1852,12 +1868,19 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 					updates[k] = v.str()
 				}
 				ep := h.cfg_store.update_knobs(updates) or {
-					return err_resp(.bad_request, '${err}', 'invalid_knob')
+					return knob_err_resp('${err}')
 				}
 				return json_resp(.ok, '{"ok":true,"epoch":${ep}}')
 			}
 			cfg := h.cfg_store.snapshot()
-			return json_resp(.ok, '{"epoch":${cfg.epoch},"port":${cfg.port},"served_name":${jstr(cfg.served_name)},"max_batch_size":${cfg.max_batch_size},"contexts":${cfg.contexts},"max_seq_len":${cfg.max_seq_len},"chunk_size":${cfg.chunk_size},"shared_chunk_size":${cfg.shared_chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"gs_mmap_enabled":${cfg.gs_mmap_enabled},"gs_mtp_ride":${cfg.gs_mtp_ride},"gs_union":${cfg.gs_union},"min_gs_draft_len":${cfg.min_gs_draft_len},"replay_max_tokens":${cfg.replay_max_tokens},"replay_gate_rounds":${cfg.replay_gate_rounds},"replay_relax_veto":${cfg.replay_relax_veto},"replay_skip_mtp":${cfg.replay_skip_mtp},"replay_batch_cap":${cfg.replay_batch_cap},"dev_extents":${cfg.dev_extents},"graph_buckets_empty":${cfg.graph_buckets.len == 0},"replay_ramp_cap":${cfg.replay_ramp_cap},"moe_conf_topk":${cfg.moe_conf_topk},"moe_conf_thresh":${cfg.moe_conf_thresh:.3f},"nvfp4_online":${cfg.nvfp4_online},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"sealkv_tail_pages":${cfg.sealkv_tail_pages},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}')
+			mut gb_csv := ''
+			for b in cfg.graph_buckets {
+				if gb_csv.len > 0 {
+					gb_csv += ','
+				}
+				gb_csv += b.str()
+			}
+			return json_resp(.ok, '{"epoch":${cfg.epoch},"port":${cfg.port},"served_name":${jstr(cfg.served_name)},"max_batch_size":${cfg.max_batch_size},"contexts":${cfg.contexts},"max_seq_len":${cfg.max_seq_len},"chunk_size":${cfg.chunk_size},"shared_chunk_size":${cfg.shared_chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"gs_mmap_enabled":${cfg.gs_mmap_enabled},"gs_mtp_ride":${cfg.gs_mtp_ride},"gs_union":${cfg.gs_union},"min_gs_draft_len":${cfg.min_gs_draft_len},"replay_max_tokens":${cfg.replay_max_tokens},"replay_gate_rounds":${cfg.replay_gate_rounds},"replay_relax_veto":${cfg.replay_relax_veto},"replay_skip_mtp":${cfg.replay_skip_mtp},"replay_batch_cap":${cfg.replay_batch_cap},"dev_extents":${cfg.dev_extents},"graph_buckets_empty":${cfg.graph_buckets.len == 0},"replay_ramp_cap":${cfg.replay_ramp_cap},"moe_conf_topk":${cfg.moe_conf_topk},"moe_conf_thresh":${cfg.moe_conf_thresh:.3f},"nvfp4_online":${cfg.nvfp4_online},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"sealkv_tail_pages":${cfg.sealkv_tail_pages},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged},"mtp_draft_tokens":${cfg.mtp_draft_tokens},"dual_stream_dma":${cfg.dual_stream_dma},"ple_markov_pref":${cfg.ple_markov_pref},"nvfp4_fast_q":${cfg.nvfp4_fast_q},"nvfp4_fast_dq":${cfg.nvfp4_fast_dq},"graph_buckets":${jstr(gb_csv)},"disk_tier_limit_gb":${cfg.disk_tier_limit_gb},"disk_cache_mb":${cfg.disk_cache_mb},"descriptors":${config.knob_descriptors_json()}}')
 		}
 		'/admin/loop_count' {
 			if req.method == .post {
@@ -1866,7 +1889,7 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 				}).as_map()
 				n := (m['loop_count'] or { m['loop_passes'] or { json2.Any(1) } }).str()
 				ep := h.cfg_store.set_knob('loop_passes', n) or {
-					return err_resp(.bad_request, '${err}', 'invalid_knob')
+					return knob_err_resp('${err}')
 				}
 				return json_resp(.ok, '{"ok":true,"loop_passes":${n.int()},"epoch":${ep}}')
 			}
