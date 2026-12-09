@@ -104,3 +104,6 @@ id_sweep_qwen4-35b-testbed,POST,/v1/chat/completions,200,"{"id":"cmpl-ae3b68cbc6
 id_sweep_workstation,POST,/v1/chat/completions,200,"{"id":"cmpl-b73d6788516248ca9f26ff1a2ecd4330","choices":[{"index":0,"finish_reason":"length","eos_reason":"max_new_tokens","stop_str":null,"message":{"role":"assistant","content":"","reasoning_content":"The user simply wants","tool_calls":null,"tool_call_id":null},"logprobs":null}],"created":1796779"
 vision_workstation,POST,/v1/chat/completions,200,"{"id":"cmpl-267bdabd4c4b44d2b0f8163723dd9ca0","choices":[{"index":0,"finish_reason":"length","eos_reason":"max_new_tokens","stop_str":null,"message":{"role":"assistant","content":"","reasoning_content":"The user wants a single-word answer describing the colors in the image. The image shows a gradien"
 vision_hf_Qwen3.5-0.8B-exl3-4.00bpw,POST,/v1/chat/completions,200,"{"id":"cmpl-37597144935e4fd88ae816c0be5bb8a1","choices":[{"index":0,"finish_reason":"length","eos_reason":"max_new_tokens","stop_str":null,"message":{"role":"assistant","content":"","reasoning_content":"The user wants a single-word answer describing the colors in the image. The image shows a gradien"
+admin_knobs,GET,/knobs,200,""
+admin_loop,GET,/loop,409,""
+v1_templates,GET,/v1_templates,200,""
