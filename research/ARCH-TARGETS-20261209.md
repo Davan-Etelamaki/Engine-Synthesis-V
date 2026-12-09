@@ -68,7 +68,7 @@ compile out below sm_120 — the `#else` generic branch becomes the live path:
    the dual-arch verification laws are unmodified and simply have no sm_87
    hardware to apply to yet.
 
-## E. Deferral (visible)
+## E. Follow-ups (visible — owner + re-entry trigger, nothing parked)
 
 - **sm_87 burn-in** — owner: @human hardware provisioning (no device ⇒ no
   date). Re-entry trigger: first Orin-class node → deployed-verification

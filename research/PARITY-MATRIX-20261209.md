@@ -60,7 +60,7 @@ probe of the incumbent on :8888 **before it is stopped** (perishable).
 | `logit_bias` | 🔎 §F-3 | absent | ❌ → D-5 |
 | `response_format` | 🔎 §F-3 | absent | ❌ → D-5 |
 | `add_generation_prompt`, `return_full_text` (extensions) | 🔎 §F-3 | absent | ❌ → D-5 |
-| passthrough samplers (dry/mirostat/dynatemp/fg/smoothing/ban) | accepted per tabby sampler schema | absent (server preset replaces) | ❌ → D-5 — justified only if §F-3 shows clients send them |
+| passthrough samplers (dry/mirostat/dynatemp/fg/smoothing/ban) | accepted per tabby sampler schema | absent (server preset replaces) | ❌ → D-5 (task:4c192ae9): implement, or drop only with explicit @human blessing — §F-3 evidence sizes the set |
 | unknown-field strictness | 422 reject (pydantic) | silently tolerated | 🟡 documented behavior change (more forgiving; flag in release note) |
 | `chat_template` override | n/a | parsed | ➕ |
 | `enable_thinking` / `preserve_thinking` | `reasoning: true` server-side | per-request params | ➕/✅ |
@@ -143,7 +143,7 @@ Explicit owner decisions — each has a named owner and a visible date; none is 
 - **D-2 boot warmup parity** — owner: LE lane (ledger I-2 adopt); default: first post-GA boot cycle, 2026-12-10.
 - **D-3 KV spill + disk-cache capacity equivalence** — owner: LE; graded from GA soak long-context results; default decision 2026-12-12.
 - **D-4 admin lifecycle API + `/docs`** — owner: unclaimed; default 2026-12-16 (no operational loss: launcher/runbook covers restart).
-- **D-5 fringe OAI params** (`tool_choice`,`n`,`logit_bias`,`response_format`, extensions, passthrough samplers) — owner: DOC (me) after §F-3 evidence; default: drop from scope if §F-3 shows no client sends them.
+- **D-5 fringe OAI params** (`tool_choice`,`n`,`logit_bias`,`response_format`, extensions, passthrough samplers) — **tracked as its own Task: task:4c192ae9** (accountable: me; PM promoted it 08:32+08 per the no-deferral-list ruling). Flow: QA §F-3 evidence → per-param verdict table (implement | dropped-with-@human-approval) → impl lanes dispatched; no auto-drop.
 - **D-6 drafter/perf-ladder equivalence** (§E-5) — owner: LE from GA soak TPS/TTFT vs incumbent soak baseline; default decision 2026-12-12 (no wire impact; a perf regression beyond runbook rollback triggers reopens it tonight).
 - **D-7 served-id reconciliation** (§A `/v1/models`) — owner: @OPS (client-config audit) + QA §F-2 evidence; must resolve **before** the flip window, else clients 404 on unknown ids; default: ESV serves both legacy ids as aliases tonight unless the client audit says otherwise.
 - **D-8 tool-call defects** — conditional placeholder for anything §F-4 battery finds on ESV that the incumbent handled; owner: whoever owns the defective leg; date stamped at discovery tonight.
