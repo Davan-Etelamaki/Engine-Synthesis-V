@@ -442,7 +442,7 @@ fn eg2_check_text_set(shards []SafetensorsFile) !void {
 	mut have_ple := false
 	mut have_emb := false
 	for s in shards {
-		for tn, t in s.tensors {
+		for _, t in s.tensors {
 			if !t.name.starts_with('language_model.') {
 				continue
 			}
