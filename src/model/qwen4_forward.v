@@ -98,6 +98,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		m.codec_sealkv_step_dispatch(rows, seq0, batch.is_prefill, batch.dry_run)
 		m.fused_ops_step_dispatch(rows, seq0, batch.is_prefill, batch.dry_run)
 		m.block_factor_step_dispatch(rows, seq0, batch.is_prefill, batch.dry_run)
+		m.mxfp4_splitd_step_dispatch(rows, seq0, batch.is_prefill, batch.dry_run)
 	}
 	prof_pre := if m.prof.active && rows > 1 { m.prof } else { StageProfiler{} }
 	dims := m.model_dims()

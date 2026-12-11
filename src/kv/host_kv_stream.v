@@ -2,6 +2,7 @@ module kv
 
 import cuda
 import math
+import os
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@ fn C.memcpy(dst voidptr, src voidptr, n u64) voidptr
 pub const host_kv_slab_bytes = u64(2 * 1024 * 1024)
 pub const elastic_vmm_slab_bytes = u64(2 * 1024 * 1024)
 const host_kv_madv_hugepage = 14
+const elastic_vmm_synthetic_zero_handle = u64(0x7a65726f50616765)
 
 @[inline]
 pub fn host_kv_page_key(seq_id u64, page_idx int) u64 {
@@ -496,26 +498,30 @@ pub fn merge_split_kv_partials(out_a []f32, lse_a f32, out_b []f32, lse_b f32) (
 	return merged, lse_merged
 }
 
-// ElasticVmmPool tracks 2 MiB granularity retained virtual/physical slabs for
-// zero-fragmentation long-context growth and VRAM lending, backed by CUDA Driver
-// VMM (cuda.vmm_available/vmm_reserve_va/vmm_create_physical/vmm_map_chunk/vmm_unmap_chunk)
-// with clean fallback when !cuda.vmm_available().
+// ElasticVmmPool tracks 2 MiB granularity retained virtual/physical slabs using
+// a sparse slab_id -> physical handle table and a single shared physical zero page
+// mapped across all unallocated virtual slabs (CUDA Graph / speculative read safe),
+// backed by CUDA Driver VMM with clean fallback when !cuda.vmm_available().
 pub struct ElasticVmmPool {
 pub:
 	slab_bytes u64 = elastic_vmm_slab_bytes
 	max_slabs  int
 pub mut:
-	reserved_slabs      int
-	active_slabs        int
-	free_retained_slabs int
-	peak_slabs          int
-	total_allocs        u64
-	total_releases      u64
-	total_reclaims      u64
-	vmm_backed          bool
-	va_base             u64
-	va_reserved_bytes   u64
-	phys_handles        []u64
+	reserved_slabs        int
+	active_slabs          int
+	free_retained_slabs   int
+	peak_slabs            int
+	total_allocs          u64
+	total_releases        u64
+	total_reclaims        u64
+	vmm_backed            bool
+	va_base               u64
+	va_reserved_bytes     u64
+	zero_page_handle      u64
+	mapped_phys           map[int]u64
+	active_slab_ids       map[int]bool
+	retained_free_ids     []int
+	next_synthetic_handle u64 = 1
 }
 
 pub fn new_elastic_vmm_pool(max_bytes u64) ElasticVmmPool {
@@ -532,19 +538,197 @@ pub fn new_elastic_vmm_pool(max_bytes u64) ElasticVmmPool {
 	max_s := int(max_bytes / slab_sz)
 	eff_max := if max_s > 0 { max_s } else { 0 }
 	mut pool := ElasticVmmPool{
-		slab_bytes:   slab_sz
-		max_slabs:    eff_max
-		phys_handles: []u64{}
+		slab_bytes:            slab_sz
+		max_slabs:             eff_max
+		mapped_phys:           map[int]u64{}
+		active_slab_ids:       map[int]bool{}
+		retained_free_ids:     []int{}
+		next_synthetic_handle: 1
+	}
+	if eff_max > 0 {
+		pool.zero_page_handle = elastic_vmm_synthetic_zero_handle
 	}
 	if eff_max > 0 && cuda.vmm_available() {
 		va_sz := u64(eff_max) * slab_sz
 		if va := cuda.vmm_reserve_va(va_sz, slab_sz) {
-			pool.va_base = va
-			pool.va_reserved_bytes = va_sz
-			pool.vmm_backed = true
+			if zero_h := cuda.vmm_create_physical(slab_sz, 0) {
+				mut mapped_zero := 0
+				mut zero_ok := true
+				for i := 0; i < eff_max; i++ {
+					chunk_va := va + u64(i) * slab_sz
+					if cuda.vmm_map_chunk(chunk_va, slab_sz, zero_h, 0) != 0 {
+						zero_ok = false
+						break
+					}
+					mapped_zero++
+				}
+				if zero_ok {
+					if cuda.is_cuda_enabled() {
+						_ = cuda.memset_async(unsafe { voidptr(va) }, 0, slab_sz, cuda.Stream(unsafe { nil }))
+					}
+					pool.va_base = va
+					pool.va_reserved_bytes = va_sz
+					pool.zero_page_handle = zero_h
+					pool.vmm_backed = true
+				} else {
+					for i := 0; i < mapped_zero; i++ {
+						_ = cuda.vmm_unmap_chunk(va + u64(i) * slab_sz, slab_sz)
+					}
+					_ = cuda.vmm_release_physical(zero_h)
+					_ = cuda.vmm_free_va(va, va_sz)
+				}
+			} else {
+				_ = cuda.vmm_free_va(va, va_sz)
+			}
 		}
 	}
 	return pool
+}
+
+fn (mut v ElasticVmmPool) remove_retained_free_id(slab_id int) bool {
+	for i := 0; i < v.retained_free_ids.len; i++ {
+		if v.retained_free_ids[i] == slab_id {
+			v.retained_free_ids.delete(i)
+			return true
+		}
+	}
+	return false
+}
+
+fn (v &ElasticVmmPool) find_unmapped_slab_id() int {
+	if v.max_slabs <= 0 {
+		return -1
+	}
+	for sid := 0; sid < v.max_slabs; sid++ {
+		if sid !in v.mapped_phys {
+			return sid
+		}
+	}
+	return -1
+}
+
+// map_slab maps a specific virtual slab index to a real physical allocation (or
+// reclaims it from the retained free list) without disturbing any other slab.
+pub fn (mut v ElasticVmmPool) map_slab(slab_id int) !u64 {
+	if slab_id < 0 || (v.max_slabs > 0 && slab_id >= v.max_slabs) {
+		return error('ElasticVmmPool slab_id ${slab_id} out of range [0, ${v.max_slabs})')
+	}
+	if slab_id in v.active_slab_ids {
+		return error('ElasticVmmPool slab_id ${slab_id} is already active')
+	}
+	if existing_h := v.mapped_phys[slab_id] {
+		if v.remove_retained_free_id(slab_id) {
+			v.free_retained_slabs--
+		}
+		v.active_slab_ids[slab_id] = true
+		v.active_slabs++
+		v.total_allocs++
+		if v.active_slabs > v.peak_slabs {
+			v.peak_slabs = v.active_slabs
+		}
+		return existing_h
+	}
+	if v.max_slabs > 0 && v.reserved_slabs + 1 > v.max_slabs {
+		return error('ElasticVmmPool budget exceeded: reserved=${v.reserved_slabs} + new=1 > max=${v.max_slabs}')
+	}
+	mut handle := u64(0)
+	if v.vmm_backed {
+		chunk_va := v.va_base + u64(slab_id) * v.slab_bytes
+		handle = cuda.vmm_create_physical(v.slab_bytes, 0)!
+		_ = cuda.vmm_unmap_chunk(chunk_va, v.slab_bytes)
+		if cuda.vmm_map_chunk(chunk_va, v.slab_bytes, handle, 0) != 0 {
+			_ = cuda.vmm_unmap_chunk(chunk_va, v.slab_bytes)
+			if v.zero_page_handle != 0 {
+				_ = cuda.vmm_map_chunk(chunk_va, v.slab_bytes, v.zero_page_handle, 0)
+			}
+			_ = cuda.vmm_release_physical(handle)
+			return error('cuda.vmm_map_chunk failed for slab ${slab_id}')
+		}
+	} else {
+		handle = v.next_synthetic_handle
+		v.next_synthetic_handle++
+	}
+	v.mapped_phys[slab_id] = handle
+	v.active_slab_ids[slab_id] = true
+	v.reserved_slabs++
+	v.active_slabs++
+	v.total_allocs++
+	if v.active_slabs > v.peak_slabs {
+		v.peak_slabs = v.active_slabs
+	}
+	return handle
+}
+
+// release_slab marks a specific live slab as retained-free so it can be reused
+// immediately or selectively reclaimed by reclaim_to_budget without touching live slabs.
+pub fn (mut v ElasticVmmPool) release_slab(slab_id int) bool {
+	if slab_id !in v.active_slab_ids {
+		return false
+	}
+	v.active_slab_ids.delete(slab_id)
+	v.retained_free_ids << slab_id
+	v.active_slabs--
+	v.free_retained_slabs++
+	v.total_releases++
+	return true
+}
+
+// unmap_slab immediately unmaps a specific virtual slab, restores the shared
+// physical zero page at its VA range, and releases its physical handle.
+pub fn (mut v ElasticVmmPool) unmap_slab(slab_id int) bool {
+	handle := v.mapped_phys[slab_id] or { return false }
+	if slab_id in v.active_slab_ids {
+		v.active_slab_ids.delete(slab_id)
+		v.active_slabs--
+		v.total_releases++
+	} else if v.remove_retained_free_id(slab_id) {
+		v.free_retained_slabs--
+	}
+	v.mapped_phys.delete(slab_id)
+	if v.vmm_backed {
+		chunk_va := v.va_base + u64(slab_id) * v.slab_bytes
+		_ = cuda.vmm_unmap_chunk(chunk_va, v.slab_bytes)
+		if v.zero_page_handle != 0 {
+			_ = cuda.vmm_map_chunk(chunk_va, v.slab_bytes, v.zero_page_handle, 0)
+		}
+		_ = cuda.vmm_release_physical(handle)
+	}
+	v.reserved_slabs--
+	v.total_reclaims++
+	return true
+}
+
+// resolve_slab_handle returns the physical allocation handle backing virtual
+// slab_id: its dedicated handle if mapped, or zero_page_handle if unallocated.
+pub fn (v &ElasticVmmPool) resolve_slab_handle(slab_id int) u64 {
+	if slab_id < 0 || (v.max_slabs > 0 && slab_id >= v.max_slabs) {
+		return 0
+	}
+	if h := v.mapped_phys[slab_id] {
+		return h
+	}
+	return v.zero_page_handle
+}
+
+// is_slab_zero_backed reports whether an in-bounds virtual slab currently maps
+// to the shared physical zero page.
+pub fn (v &ElasticVmmPool) is_slab_zero_backed(slab_id int) bool {
+	if slab_id < 0 || (v.max_slabs > 0 && slab_id >= v.max_slabs) {
+		return false
+	}
+	return slab_id !in v.mapped_phys && v.zero_page_handle != 0
+}
+
+// live_physical_slab_count returns the number of dedicated physical slabs
+// currently mapped in mapped_phys (excluding the shared zero page).
+pub fn (v &ElasticVmmPool) live_physical_slab_count() int {
+	return v.mapped_phys.len
+}
+
+// total_physical_alloc_count returns live_physical_slab_count + 1 for the
+// shared physical zero page when present.
+pub fn (v &ElasticVmmPool) total_physical_alloc_count() int {
+	return v.mapped_phys.len + if v.zero_page_handle != 0 { 1 } else { 0 }
 }
 
 pub fn (mut v ElasticVmmPool) reserve_slabs(count int) !int {
@@ -556,35 +740,78 @@ pub fn (mut v ElasticVmmPool) reserve_slabs(count int) !int {
 	if v.max_slabs > 0 && v.reserved_slabs + need_new > v.max_slabs {
 		return error('ElasticVmmPool budget exceeded: reserved=${v.reserved_slabs} + new=${need_new} > max=${v.max_slabs}')
 	}
-	if v.vmm_backed && need_new > 0 {
-		mut mapped_now := 0
-		for i := 0; i < need_new; i++ {
-			slot := v.reserved_slabs + i
-			chunk_va := v.va_base + u64(slot) * v.slab_bytes
-			handle := cuda.vmm_create_physical(v.slab_bytes, 0) or {
-				for k := 0; k < mapped_now; k++ {
-					rb_slot := v.reserved_slabs + mapped_now - 1 - k
-					rb_va := v.va_base + u64(rb_slot) * v.slab_bytes
-					rb_h := v.phys_handles.pop()
-					_ = cuda.vmm_unmap_chunk(rb_va, v.slab_bytes)
-					_ = cuda.vmm_release_physical(rb_h)
+	mut newly_mapped := []int{cap: need_new}
+	for _ in 0 .. need_new {
+		sid := v.find_unmapped_slab_id()
+		if sid < 0 {
+			for rb_sid in newly_mapped {
+				if rb_h := v.mapped_phys[rb_sid] {
+					v.mapped_phys.delete(rb_sid)
+					if v.vmm_backed {
+						rb_va := v.va_base + u64(rb_sid) * v.slab_bytes
+						_ = cuda.vmm_unmap_chunk(rb_va, v.slab_bytes)
+						if v.zero_page_handle != 0 {
+							_ = cuda.vmm_map_chunk(rb_va, v.slab_bytes, v.zero_page_handle, 0)
+						}
+						_ = cuda.vmm_release_physical(rb_h)
+					}
+				}
+			}
+			return error('ElasticVmmPool has no unmapped virtual slab slots available')
+		}
+		mut handle := u64(0)
+		if v.vmm_backed {
+			chunk_va := v.va_base + u64(sid) * v.slab_bytes
+			handle = cuda.vmm_create_physical(v.slab_bytes, 0) or {
+				for rb_sid in newly_mapped {
+					if rb_h := v.mapped_phys[rb_sid] {
+						v.mapped_phys.delete(rb_sid)
+						rb_va := v.va_base + u64(rb_sid) * v.slab_bytes
+						_ = cuda.vmm_unmap_chunk(rb_va, v.slab_bytes)
+						if v.zero_page_handle != 0 {
+							_ = cuda.vmm_map_chunk(rb_va, v.slab_bytes, v.zero_page_handle, 0)
+						}
+						_ = cuda.vmm_release_physical(rb_h)
+					}
 				}
 				return err
 			}
+			_ = cuda.vmm_unmap_chunk(chunk_va, v.slab_bytes)
 			if cuda.vmm_map_chunk(chunk_va, v.slab_bytes, handle, 0) != 0 {
-				_ = cuda.vmm_release_physical(handle)
-				for k := 0; k < mapped_now; k++ {
-					rb_slot := v.reserved_slabs + mapped_now - 1 - k
-					rb_va := v.va_base + u64(rb_slot) * v.slab_bytes
-					rb_h := v.phys_handles.pop()
-					_ = cuda.vmm_unmap_chunk(rb_va, v.slab_bytes)
-					_ = cuda.vmm_release_physical(rb_h)
+				_ = cuda.vmm_unmap_chunk(chunk_va, v.slab_bytes)
+				if v.zero_page_handle != 0 {
+					_ = cuda.vmm_map_chunk(chunk_va, v.slab_bytes, v.zero_page_handle, 0)
 				}
-				return error('cuda.vmm_map_chunk failed for slab ${slot}')
+				_ = cuda.vmm_release_physical(handle)
+				for rb_sid in newly_mapped {
+					if rb_h := v.mapped_phys[rb_sid] {
+						v.mapped_phys.delete(rb_sid)
+						rb_va := v.va_base + u64(rb_sid) * v.slab_bytes
+						_ = cuda.vmm_unmap_chunk(rb_va, v.slab_bytes)
+						if v.zero_page_handle != 0 {
+							_ = cuda.vmm_map_chunk(rb_va, v.slab_bytes, v.zero_page_handle, 0)
+						}
+						_ = cuda.vmm_release_physical(rb_h)
+					}
+				}
+				return error('cuda.vmm_map_chunk failed for slab ${sid}')
 			}
-			v.phys_handles << handle
-			mapped_now++
+		} else {
+			handle = v.next_synthetic_handle
+			v.next_synthetic_handle++
 		}
+		v.mapped_phys[sid] = handle
+		newly_mapped << sid
+	}
+	for _ in 0 .. reuse {
+		if v.retained_free_ids.len == 0 {
+			break
+		}
+		sid := v.retained_free_ids.pop()
+		v.active_slab_ids[sid] = true
+	}
+	for sid in newly_mapped {
+		v.active_slab_ids[sid] = true
 	}
 	v.free_retained_slabs -= reuse
 	v.reserved_slabs += need_new
@@ -601,10 +828,18 @@ pub fn (mut v ElasticVmmPool) release_slabs(count int) int {
 		return 0
 	}
 	rel := if count < v.active_slabs { count } else { v.active_slabs }
-	v.active_slabs -= rel
-	v.free_retained_slabs += rel
-	v.total_releases += u64(rel)
-	return rel
+	mut ids := []int{cap: v.active_slab_ids.len}
+	for sid, _ in v.active_slab_ids {
+		ids << sid
+	}
+	ids.sort()
+	mut released := 0
+	for i := ids.len - 1; i >= 0 && released < rel; i-- {
+		if v.release_slab(ids[i]) {
+			released++
+		}
+	}
+	return released
 }
 
 pub fn (mut v ElasticVmmPool) reclaim_to_budget(budget_slabs int) int {
@@ -614,38 +849,52 @@ pub fn (mut v ElasticVmmPool) reclaim_to_budget(budget_slabs int) int {
 	}
 	excess := v.reserved_slabs - target
 	reclaim := if excess < v.free_retained_slabs { excess } else { v.free_retained_slabs }
-	if v.vmm_backed && reclaim > 0 {
-		for _ in 0 .. reclaim {
-			if v.phys_handles.len == 0 {
-				break
-			}
-			slot := v.phys_handles.len - 1
-			chunk_va := v.va_base + u64(slot) * v.slab_bytes
-			handle := v.phys_handles.pop()
+	mut reclaimed := 0
+	for _ in 0 .. reclaim {
+		if v.retained_free_ids.len == 0 {
+			break
+		}
+		sid := v.retained_free_ids.pop()
+		handle := v.mapped_phys[sid] or { continue }
+		v.mapped_phys.delete(sid)
+		if v.vmm_backed {
+			chunk_va := v.va_base + u64(sid) * v.slab_bytes
 			_ = cuda.vmm_unmap_chunk(chunk_va, v.slab_bytes)
+			if v.zero_page_handle != 0 {
+				_ = cuda.vmm_map_chunk(chunk_va, v.slab_bytes, v.zero_page_handle, 0)
+			}
 			_ = cuda.vmm_release_physical(handle)
 		}
+		v.free_retained_slabs--
+		v.reserved_slabs--
+		v.total_reclaims++
+		reclaimed++
 	}
-	v.free_retained_slabs -= reclaim
-	v.reserved_slabs -= reclaim
-	v.total_reclaims += u64(reclaim)
-	return reclaim
+	return reclaimed
 }
 
 pub fn (mut v ElasticVmmPool) close() {
 	if v.vmm_backed {
-		for i := v.phys_handles.len - 1; i >= 0; i-- {
-			chunk_va := v.va_base + u64(i) * v.slab_bytes
+		for sid := 0; sid < v.max_slabs; sid++ {
+			chunk_va := v.va_base + u64(sid) * v.slab_bytes
 			_ = cuda.vmm_unmap_chunk(chunk_va, v.slab_bytes)
-			_ = cuda.vmm_release_physical(v.phys_handles[i])
 		}
-		v.phys_handles.clear()
+		for _, handle in v.mapped_phys {
+			_ = cuda.vmm_release_physical(handle)
+		}
+		if v.zero_page_handle != 0 {
+			_ = cuda.vmm_release_physical(v.zero_page_handle)
+		}
 		if v.va_base != 0 {
 			_ = cuda.vmm_free_va(v.va_base, v.va_reserved_bytes)
 			v.va_base = 0
 		}
 		v.vmm_backed = false
 	}
+	v.mapped_phys = map[int]u64{}
+	v.active_slab_ids = map[int]bool{}
+	v.retained_free_ids.clear()
+	v.zero_page_handle = 0
 	v.reserved_slabs = 0
 	v.active_slabs = 0
 	v.free_retained_slabs = 0
@@ -657,6 +906,68 @@ pub fn (v &ElasticVmmPool) reserved_bytes() u64 {
 
 pub fn (v &ElasticVmmPool) active_bytes() u64 {
 	return u64(v.active_slabs) * v.slab_bytes
+}
+
+// parse_proc_meminfo_available_bytes extracts MemAvailable from Linux /proc/meminfo
+// text and converts KiB to bytes.
+pub fn parse_proc_meminfo_available_bytes(meminfo_content string) ?u64 {
+	for raw_line in meminfo_content.split_into_lines() {
+		line := raw_line.trim_space()
+		if line.starts_with('MemAvailable:') {
+			rest := line.all_after('MemAvailable:').trim_space()
+			fields := rest.fields()
+			if fields.len == 0 {
+				return none
+			}
+			kb := fields[0].u64()
+			if kb == 0 && fields[0] != '0' {
+				return none
+			}
+			return kb * u64(1024)
+		}
+	}
+	return none
+}
+
+// read_proc_meminfo_available_bytes reads /proc/meminfo and returns MemAvailable in bytes.
+pub fn read_proc_meminfo_available_bytes() ?u64 {
+	content := os.read_file('/proc/meminfo') or { return none }
+	return parse_proc_meminfo_available_bytes(content)
+}
+
+// effective_vmm_free_bytes_with_memavail computes effective free device memory
+// bytes, substituting min(mem_available, total_bytes) on unified-memory integrated
+// GPUs where cudaMemGetInfo excludes reclaimable OS page cache.
+pub fn effective_vmm_free_bytes_with_memavail(cuda_free u64, total_bytes u64, mem_available u64, is_integrated bool) u64 {
+	if is_integrated {
+		return if mem_available < total_bytes { mem_available } else { total_bytes }
+	}
+	return cuda_free
+}
+
+// effective_vmm_free_bytes computes effective free device memory bytes using
+// Linux /proc/meminfo MemAvailable on integrated/unified-memory GPUs.
+pub fn effective_vmm_free_bytes(cuda_free u64, total_bytes u64, is_integrated bool) u64 {
+	if is_integrated {
+		mem_avail := read_proc_meminfo_available_bytes() or { return cuda_free }
+		return effective_vmm_free_bytes_with_memavail(cuda_free, total_bytes, mem_avail, true)
+	}
+	return cuda_free
+}
+
+// usable_vmm_bytes applies the utilization headroom cap (default 0.95) to
+// effective free memory: max(0, effective_free - floor((1 - u_max) * total_bytes)).
+pub fn usable_vmm_bytes(effective_free u64, total_bytes u64, max_utilization f64) u64 {
+	u_max := if max_utilization > 0.0 && max_utilization <= 1.0 {
+		max_utilization
+	} else {
+		0.95
+	}
+	reserve := u64(math.floor((1.0 - u_max) * f64(total_bytes)))
+	if effective_free <= reserve {
+		return 0
+	}
+	return effective_free - reserve
 }
 
 // ---- D7-05: Post-Decode KV Snapshotting + shouldKeepDecoded Hygiene Gate + Post-[DONE] Copy ----

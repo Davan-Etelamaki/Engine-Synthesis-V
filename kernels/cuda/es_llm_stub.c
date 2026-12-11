@@ -2497,3 +2497,200 @@ es_status_t es_thin_m_apage_dual_attn_f16(
     (void)watchdog_faults; (void)trigger_watchdog_test; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_moe_nvfp4_dynamic_quant_f16(
+    const void* x_f16, uint8_t* out_fp4, uint8_t* out_sf_ue4m3,
+    float* out_token_scales, int32_t rows, int32_t K, es_stream_t stream) {
+    (void)x_f16; (void)out_fp4; (void)out_sf_ue4m3; (void)out_token_scales;
+    (void)rows; (void)K; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_ue8m0_ceil_scale_quant_f16(
+    const void* x_f16, uint8_t* out_q, uint8_t* out_sf_ue8m0, float* out_sf_inv,
+    int32_t active_rows, int32_t padded_rows, int32_t K, int32_t is_fp8,
+    es_stream_t stream) {
+    (void)x_f16; (void)out_q; (void)out_sf_ue8m0; (void)out_sf_inv;
+    (void)active_rows; (void)padded_rows; (void)K; (void)is_fp8; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_lora_interleaved_w4a4_mma_f16(
+    const uint8_t* a_fp4, const uint8_t* a_sf_ue4m3, const uint8_t* b_fp4,
+    const uint8_t* b_sf_ue4m3, const void* lora_a_f16, const void* lora_u_f16,
+    void* out_f16, int32_t M, int32_t N, int32_t K, int32_t R, float alpha,
+    float lora_scale, es_stream_t stream) {
+    (void)a_fp4; (void)a_sf_ue4m3; (void)b_fp4; (void)b_sf_ue4m3;
+    (void)lora_a_f16; (void)lora_u_f16; (void)out_f16; (void)M; (void)N;
+    (void)K; (void)R; (void)alpha; (void)lora_scale; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_mxfp4_fp8_int8_dequant_f16(
+    const uint32_t* w_fp4_u32, const uint32_t* sf_ue8m0_u32, uint8_t* out_q8,
+    int32_t num_groups, int32_t mode_int8, int32_t exp_bias_shift,
+    es_stream_t stream) {
+    (void)w_fp4_u32; (void)sf_ue8m0_u32; (void)out_q8; (void)num_groups;
+    (void)mode_int8; (void)exp_bias_shift; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_sm120_multiwarp_mxmma_f16(
+    const uint8_t* a_fp4, const uint8_t* a_sf, const uint8_t* b_fp4,
+    const uint8_t* b_sf, void* out_f16, int32_t M, int32_t N, int32_t K,
+    int32_t scale_vec_mode, float alpha, es_stream_t stream) {
+    (void)a_fp4; (void)a_sf; (void)b_fp4; (void)b_sf; (void)out_f16;
+    (void)M; (void)N; (void)K; (void)scale_vec_mode; (void)alpha; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_swap_ab_masked_moe_gemm_f16(
+    const uint8_t* a_fp4, const uint8_t* a_sf_ue4m3, const uint8_t* b_fp4,
+    const uint8_t* b_sf_ue4m3, const int32_t* masked_m, void* out_f16,
+    int32_t num_experts, int32_t m_max, int32_t N, int32_t K, float alpha,
+    es_stream_t stream) {
+    (void)a_fp4; (void)a_sf_ue4m3; (void)b_fp4; (void)b_sf_ue4m3;
+    (void)masked_m; (void)out_f16; (void)num_experts; (void)m_max;
+    (void)N; (void)K; (void)alpha; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_exl3_dual_dp4a_mul1_gemv_f16(
+    const void* x_f16, const uint32_t* trellis_u32, void* y_f16, int32_t M,
+    int32_t K, int32_t N, int32_t bits2, int32_t residual_mode,
+    es_stream_t stream) {
+    (void)x_f16; (void)trellis_u32; (void)y_f16; (void)M; (void)K; (void)N;
+    (void)bits2; (void)residual_mode; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_exl3_coop_decode_moe_f16(
+    const void* x_f16, const int32_t* expert_ids, const float* routing_weights,
+    const uint32_t* const* gate_trellis, const uint32_t* const* up_trellis,
+    const uint32_t* const* down_trellis, const void* const* gate_suh,
+    const void* const* gate_svh, const void* const* up_svh,
+    const void* const* down_suh, const void* const* down_svh,
+    const void* shared_gate_w_f16, const void* shared_out_f16, void* out_f16,
+    float* scratch_f32, int32_t* scratch_i32, int32_t bsz, int32_t top_k,
+    int32_t hidden_dim, int32_t inter_dim, int32_t bits2, int32_t gated,
+    es_stream_t stream) {
+    (void)x_f16; (void)expert_ids; (void)routing_weights; (void)gate_trellis;
+    (void)up_trellis; (void)down_trellis; (void)gate_suh; (void)gate_svh;
+    (void)up_svh; (void)down_suh; (void)down_svh; (void)shared_gate_w_f16;
+    (void)shared_out_f16; (void)out_f16; (void)scratch_f32; (void)scratch_i32;
+    (void)bsz; (void)top_k; (void)hidden_dim; (void)inter_dim; (void)bits2;
+    (void)gated; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_attn_log2_cond_rescale_f16(
+    const void* q, const void* k, const void* v, void* out,
+    uint64_t* d_rescale_cnt, uint64_t* d_tile_cnt, int32_t bsz, int32_t q_len,
+    int32_t kv_len, int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim,
+    float sm_scale, float fp8_v_scale, int32_t causal, int32_t q_offset,
+    es_stream_t stream) {
+    (void)q; (void)k; (void)v; (void)out; (void)d_rescale_cnt; (void)d_tile_cnt;
+    (void)bsz; (void)q_len; (void)kv_len; (void)num_q_heads; (void)num_kv_heads;
+    (void)head_dim; (void)sm_scale; (void)fp8_v_scale; (void)causal;
+    (void)q_offset; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_attn_splitd_m4n2_f16(
+    const void* q, const void* k, const void* v, void* out, int32_t bsz,
+    int32_t q_len, int32_t kv_len, int32_t num_q_heads, int32_t num_kv_heads,
+    int32_t head_dim, float sm_scale, int32_t causal, int32_t q_offset,
+    es_stream_t stream) {
+    (void)q; (void)k; (void)v; (void)out; (void)bsz; (void)q_len; (void)kv_len;
+    (void)num_q_heads; (void)num_kv_heads; (void)head_dim; (void)sm_scale;
+    (void)causal; (void)q_offset; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_cauchy_schwarz_build_err_f16(
+    const void* keys_exact, const int8_t* keys_q8, const float* row_scales,
+    float* out_err_pad, int32_t num_rows, int32_t dim, es_stream_t stream) {
+    (void)keys_exact; (void)keys_q8; (void)row_scales; (void)out_err_pad;
+    (void)num_rows; (void)dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_cauchy_schwarz_cert_topk_f16(
+    const void* queries, const int8_t* keys_q8, const float* row_scales,
+    const float* err_pad, const void* keys_exact, int32_t* out_indices,
+    float* out_scores, int32_t* out_refined_cnt, int32_t num_queries,
+    int32_t num_rows, int32_t dim, int32_t top_k,
+    int32_t disable_cert_refinement, es_stream_t stream) {
+    (void)queries; (void)keys_q8; (void)row_scales; (void)err_pad;
+    (void)keys_exact; (void)out_indices; (void)out_scores;
+    (void)out_refined_cnt; (void)num_queries; (void)num_rows; (void)dim;
+    (void)top_k; (void)disable_cert_refinement; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_longrope_freq_switch_guard_f16(
+    const void* x, void* out, const int32_t* positions,
+    const float* short_factors, const float* long_factors,
+    int32_t* d_active_regime, int32_t* d_mismatch_flag, int32_t num_tokens,
+    int32_t num_heads, int32_t head_dim, int32_t rotary_dim, float base_theta,
+    int32_t original_max_pos, int32_t total_seq_len, int32_t cached_regime_id,
+    int32_t lock_long_regime, es_stream_t stream) {
+    (void)x; (void)out; (void)positions; (void)short_factors; (void)long_factors;
+    (void)d_active_regime; (void)d_mismatch_flag; (void)num_tokens;
+    (void)num_heads; (void)head_dim; (void)rotary_dim; (void)base_theta;
+    (void)original_max_pos; (void)total_seq_len; (void)cached_regime_id;
+    (void)lock_long_regime; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gdn_euler_tree_conv1d_f32(
+    const float* in_proj, const float* conv_state, const float* conv_weight,
+    const float* conv_bias, const int32_t* parent, float* out_conv, int32_t bsz,
+    int32_t tree_size, int32_t channels, int32_t apply_silu,
+    es_stream_t stream) {
+    (void)in_proj; (void)conv_state; (void)conv_weight; (void)conv_bias;
+    (void)parent; (void)out_conv; (void)bsz; (void)tree_size; (void)channels;
+    (void)apply_silu; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gdn_euler_tree_wy_verify_f32(
+    const float* q, const float* k, const float* v, const float* g,
+    const float* beta, const float* h0, const int32_t* trie_start,
+    const int32_t* trie_end, float* out, int32_t bsz, int32_t tree_size,
+    int32_t num_k_heads, int32_t num_v_heads, int32_t head_dim_k,
+    int32_t head_dim_v, es_stream_t stream) {
+    (void)q; (void)k; (void)v; (void)g; (void)beta; (void)h0; (void)trie_start;
+    (void)trie_end; (void)out; (void)bsz; (void)tree_size; (void)num_k_heads;
+    (void)num_v_heads; (void)head_dim_k; (void)head_dim_v; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gdn_decay_halflife_telemetry_f32(
+    const float* a_log, const float* dt_bias, const float* in_proj_a,
+    const float* in_proj_b, const int32_t* token_pos, const float* state,
+    int32_t state_pos, float* out_lambda_static, float* out_beta_open,
+    float* out_g_mean, float* out_half_life, float* out_state_rms,
+    float* out_bucket_rms_sum, uint32_t* out_bucket_rms_cnt,
+    float* out_bucket_beta_sum, float* out_bucket_g_sum,
+    uint32_t* out_bucket_tok_cnt, int32_t num_heads, int32_t num_tokens,
+    int32_t head_dim_k, int32_t head_dim_v, es_stream_t stream) {
+    (void)a_log; (void)dt_bias; (void)in_proj_a; (void)in_proj_b;
+    (void)token_pos; (void)state; (void)state_pos; (void)out_lambda_static;
+    (void)out_beta_open; (void)out_g_mean; (void)out_half_life;
+    (void)out_state_rms; (void)out_bucket_rms_sum; (void)out_bucket_rms_cnt;
+    (void)out_bucket_beta_sum; (void)out_bucket_g_sum;
+    (void)out_bucket_tok_cnt; (void)num_heads; (void)num_tokens;
+    (void)head_dim_k; (void)head_dim_v; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_philox_gumbel_max_sample_f32(
+    int32_t* out_tokens, float* out_gumbel_noise, uint32_t* out_revidx_offset,
+    uint32_t* out_revidx_word, const float* logits_f32, int32_t batch_size,
+    int32_t vocab_size, float temperature, uint64_t seed, void* stream) {
+    (void)out_tokens; (void)out_gumbel_noise; (void)out_revidx_offset;
+    (void)out_revidx_word; (void)logits_f32; (void)batch_size;
+    (void)vocab_size; (void)temperature; (void)seed; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}

@@ -19,8 +19,11 @@ __device__ __forceinline__ float splitmix64_u01(uint64_t x) {
     x ^= x >> 27;
     x *= 0x94d049bb133111ebULL;
     x ^= x >> 31;
-    // Map upper 24 bits to [0, 1)
-    return (float)(x >> 40) * (1.0f / 16777216.0f);
+    // Clamp upper 24 bits to [1, 2^24 - 1] -> [2^-24, 1 - 2^-24] so -log(-log(u)) is strictly finite.
+    uint32_t hi24 = (uint32_t)(x >> 40);
+    if (hi24 == 0u) hi24 = 1u;
+    if (hi24 > 0x00FFFFFFu) hi24 = 0x00FFFFFFu;
+    return (float)hi24 * 5.9604644775390625e-8f;
 }
 
 __device__ __forceinline__ float sample_block_sum(float val, float* sh_warps, int num_warps) {
@@ -3456,5 +3459,213 @@ extern "C" int es_spec_leviathan_accept_f32(
     if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
     spec_leviathan_accept_stage2_f32<<<1, 64, 0, cu_stream>>>(
         out_accepted_count, logits_f32, draft_tokens, draft_len, vocab, temperature, (uint64_t)seed);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+namespace {
+
+constexpr uint32_t PHILOX_M4X32_0 = 0xD2511F53u;
+constexpr uint32_t PHILOX_M4X32_1 = 0xCD9E8D57u;
+constexpr uint32_t PHILOX_W32_0   = 0x9E3779B9u;
+constexpr uint32_t PHILOX_W32_1   = 0xBB67AE85u;
+constexpr uint32_t PHILOX_GUMBEL_BLOCK_SIZE = 1024u;
+
+__device__ __forceinline__ void philox4x32_10_device(
+    uint32_t offset,
+    uint32_t batch_row,
+    uint64_t seed,
+    uint32_t out_w[4])
+{
+    uint32_t c0 = offset;
+    uint32_t c1 = batch_row;
+    uint32_t c2 = 0u;
+    uint32_t c3 = 0u;
+    uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFULL);
+    uint32_t k1 = (uint32_t)(seed >> 32);
+
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        uint64_t p0 = (uint64_t)PHILOX_M4X32_0 * (uint64_t)c0;
+        uint64_t p1 = (uint64_t)PHILOX_M4X32_1 * (uint64_t)c2;
+        uint32_t hi0 = (uint32_t)(p0 >> 32);
+        uint32_t lo0 = (uint32_t)(p0 & 0xFFFFFFFFu);
+        uint32_t hi1 = (uint32_t)(p1 >> 32);
+        uint32_t lo1 = (uint32_t)(p1 & 0xFFFFFFFFu);
+        uint32_t n0 = hi1 ^ c1 ^ k0;
+        uint32_t n1 = lo1;
+        uint32_t n2 = hi0 ^ c3 ^ k1;
+        uint32_t n3 = lo0;
+        c0 = n0;
+        c1 = n1;
+        c2 = n2;
+        c3 = n3;
+        if (r < 9) {
+            k0 += PHILOX_W32_0;
+            k1 += PHILOX_W32_1;
+        }
+    }
+    out_w[0] = c0;
+    out_w[1] = c1;
+    out_w[2] = c2;
+    out_w[3] = c3;
+}
+
+__device__ __forceinline__ float philox_word_to_open_u01(uint32_t w) {
+    uint32_t hi24 = w >> 8;
+    if (hi24 == 0u) hi24 = 1u;
+    // hi24 in [1, 2^24 - 1] -> exact FP32 in [2^-24, 1 - 2^-24].
+    return (float)hi24 * 5.9604644775390625e-8f;
+}
+
+__device__ __forceinline__ float philox_word_to_gumbel_f32(uint32_t w) {
+    float u = philox_word_to_open_u01(w);
+    return -logf(-logf(u));
+}
+
+__device__ __forceinline__ void philox_gumbel_revidx_device(
+    uint32_t logit_idx,
+    uint32_t vocab_size,
+    uint32_t* out_offset,
+    uint32_t* out_word)
+{
+    uint32_t tid = logit_idx % PHILOX_GUMBEL_BLOCK_SIZE;
+    uint32_t blk = logit_idx / PHILOX_GUMBEL_BLOCK_SIZE;
+    uint32_t stride = (vocab_size + 4u * PHILOX_GUMBEL_BLOCK_SIZE - 1u) / (4u * PHILOX_GUMBEL_BLOCK_SIZE);
+    *out_offset = stride * tid + (blk >> 2);
+    *out_word = blk & 3u;
+}
+
+__global__ void philox_gumbel_max_sample_kernel(
+    int32_t* __restrict__ out_tokens,
+    float* __restrict__ out_gumbel_noise,
+    uint32_t* __restrict__ out_revidx_offset,
+    uint32_t* __restrict__ out_revidx_word,
+    const float* __restrict__ logits_f32,
+    int32_t vocab_size,
+    float temperature,
+    uint64_t seed)
+{
+    __shared__ float sh_val[32];
+    __shared__ int32_t sh_idx[32];
+    __shared__ float sh_gumbel[32];
+
+    const uint32_t b = (uint32_t)blockIdx.x;
+    const uint32_t tid = (uint32_t)threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t v_u32 = (uint32_t)vocab_size;
+    const uint32_t stride = (v_u32 + 4u * PHILOX_GUMBEL_BLOCK_SIZE - 1u) / (4u * PHILOX_GUMBEL_BLOCK_SIZE);
+    const float* row = logits_f32 + (size_t)b * (size_t)vocab_size;
+    const bool greedy = (temperature <= 0.0f);
+    const float inv_temp = greedy ? 1.0f : (1.0f / temperature);
+
+    float best_score = -INFINITY;
+    int32_t best_id = -1;
+    float best_gumbel = 0.0f;
+
+    for (uint32_t g = 0u; g < stride; ++g) {
+        uint32_t offset = stride * tid + g;
+        uint32_t w[4];
+        philox4x32_10_device(offset, b, seed, w);
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t blk = (g << 2) + k;
+            uint32_t id = blk * PHILOX_GUMBEL_BLOCK_SIZE + tid;
+            if (id < v_u32) {
+                float lv = row[id];
+                if (isfinite(lv)) {
+                    float g_noise = greedy ? 0.0f : philox_word_to_gumbel_f32(w[k]);
+                    float score = greedy ? lv : (lv * inv_temp + g_noise);
+                    int32_t id_i32 = (int32_t)id;
+                    if (score > best_score || (score == best_score && (best_id < 0 || id_i32 < best_id))) {
+                        best_score = score;
+                        best_id = id_i32;
+                        best_gumbel = g_noise;
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_score, m);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_id, m);
+        float og = __shfl_xor_sync(0xFFFFFFFFu, best_gumbel, m);
+        if (ov > best_score || (ov == best_score && oi >= 0 && (best_id < 0 || oi < best_id))) {
+            best_score = ov;
+            best_id = oi;
+            best_gumbel = og;
+        }
+    }
+    if (lane == 0u) {
+        sh_val[warp_id] = best_score;
+        sh_idx[warp_id] = best_id;
+        sh_gumbel[warp_id] = best_gumbel;
+    }
+    __syncthreads();
+
+    if (warp_id == 0u) {
+        float wv = sh_val[lane];
+        int32_t wi = sh_idx[lane];
+        float wg = sh_gumbel[lane];
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, m);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, m);
+            float og = __shfl_xor_sync(0xFFFFFFFFu, wg, m);
+            if (ov > wv || (ov == wv && oi >= 0 && (wi < 0 || oi < wi))) {
+                wv = ov;
+                wi = oi;
+                wg = og;
+            }
+        }
+        if (lane == 0u) {
+            int32_t chosen = (wi >= 0) ? wi : 0;
+            out_tokens[b] = chosen;
+            if (out_gumbel_noise) {
+                out_gumbel_noise[b] = (wi >= 0) ? wg : 0.0f;
+            }
+            if (out_revidx_offset || out_revidx_word) {
+                uint32_t rev_off = 0u;
+                uint32_t rev_word = 0u;
+                philox_gumbel_revidx_device((uint32_t)chosen, v_u32, &rev_off, &rev_word);
+                if (out_revidx_offset) out_revidx_offset[b] = rev_off;
+                if (out_revidx_word) out_revidx_word[b] = rev_word;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" int es_philox_gumbel_max_sample_f32(
+    int32_t* out_tokens,
+    float* out_gumbel_noise,
+    uint32_t* out_revidx_offset,
+    uint32_t* out_revidx_word,
+    const float* logits_f32,
+    int32_t batch_size,
+    int32_t vocab_size,
+    float temperature,
+    uint64_t seed,
+    void* stream)
+{
+    if (!out_tokens || !logits_f32 || batch_size < 0 || vocab_size <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (batch_size == 0) {
+        return ES_OK;
+    }
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    philox_gumbel_max_sample_kernel<<<(unsigned)batch_size, PHILOX_GUMBEL_BLOCK_SIZE, 0, cu_stream>>>(
+        out_tokens,
+        out_gumbel_noise,
+        out_revidx_offset,
+        out_revidx_word,
+        logits_f32,
+        vocab_size,
+        temperature,
+        seed);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
