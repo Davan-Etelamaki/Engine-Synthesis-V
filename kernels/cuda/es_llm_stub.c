@@ -2694,3 +2694,157 @@ int es_philox_gumbel_max_sample_f32(
     (void)vocab_size; (void)temperature; (void)seed; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_fused_smooth_nvfp4_lora_down_f16(
+    const void* x, const void* smooth, const void* lora_down, void* qout,
+    void* oscales, float* lora_act, int32_t* d_regime_flag, int32_t M,
+    int32_t K, int32_t R, int32_t k_splits, float global_scale,
+    es_stream_t stream) {
+    (void)x; (void)smooth; (void)lora_down; (void)qout; (void)oscales;
+    (void)lora_act; (void)d_regime_flag; (void)M; (void)K; (void)R;
+    (void)k_splits; (void)global_scale; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_streamk_grouped_moe_expbias_f16(
+    const void* x, const void* w_e2m1, const void* w_scales,
+    const int32_t* expert_offsets, void* y, float* partial_accum,
+    int32_t* tile_counters, int32_t* d_tile_k_audit, int32_t* d_align_err_flag,
+    int32_t num_experts, int32_t total_tokens, int32_t N, int32_t K,
+    int32_t num_ctas, es_stream_t stream) {
+    (void)x; (void)w_e2m1; (void)w_scales; (void)expert_offsets; (void)y;
+    (void)partial_accum; (void)tile_counters; (void)d_tile_k_audit;
+    (void)d_align_err_flag; (void)num_experts; (void)total_tokens; (void)N;
+    (void)K; (void)num_ctas; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_fp8_w8a8_twolevel_fp32_promo_f16(
+    const void* a_fp8, const void* b_fp8, const float* scale_a,
+    const float* scale_b, void* y, float* d_out_amax, int32_t M, int32_t N,
+    int32_t K, int32_t disable_twolevel_promo, es_stream_t stream) {
+    (void)a_fp8; (void)b_fp8; (void)scale_a; (void)scale_b; (void)y;
+    (void)d_out_amax; (void)M; (void)N; (void)K; (void)disable_twolevel_promo;
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_nvfp4_schur_replay_scale_f32(
+    const float* w_f32, const float* hessian_blocks, void* qout,
+    void* scales_e4m3, float* out_losses, int32_t M, int32_t K,
+    float global_scale, float base_damping, int32_t disable_schur_replay,
+    es_stream_t stream) {
+    (void)w_f32; (void)hessian_blocks; (void)qout; (void)scales_e4m3;
+    (void)out_losses; (void)M; (void)K; (void)global_scale; (void)base_damping;
+    (void)disable_schur_replay; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_wht_reg_shuffle_pow2_f16(
+    const void* x_in, void* x_out, const float* mean_in, float* mean_out,
+    int32_t num_rows, int32_t mean_rows, int32_t d_orig, int32_t d_pad,
+    es_stream_t stream) {
+    (void)x_in; (void)x_out; (void)mean_in; (void)mean_out; (void)num_rows;
+    (void)mean_rows; (void)d_orig; (void)d_pad; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
+    const void* q, const void* k_early, const void* v_early,
+    const void* k_tail_q, const void* v_tail_q, const void* k_tail_scales,
+    const void* v_tail_scales, void* out, float* out_lse, int32_t bsz,
+    int32_t q_len, int32_t kv_len, int32_t n_early, int32_t num_q_heads,
+    int32_t num_kv_heads, int32_t head_dim, float sm_scale, int32_t causal,
+    int32_t q_offset, int32_t tail_mode, es_stream_t stream) {
+    (void)q; (void)k_early; (void)v_early; (void)k_tail_q; (void)v_tail_q;
+    (void)k_tail_scales; (void)v_tail_scales; (void)out; (void)out_lse;
+    (void)bsz; (void)q_len; (void)kv_len; (void)n_early; (void)num_q_heads;
+    (void)num_kv_heads; (void)head_dim; (void)sm_scale; (void)causal;
+    (void)q_offset; (void)tail_mode; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gdn_cell_parallel_ranked_scan_f32(
+    const int64_t* write_cell_keys, const int64_t* read_cell_keys,
+    const float* k, const float* v, const float* q, const float* alpha,
+    const float* beta, const float* phi_w, const float* phi_r,
+    float* cell_states, float* out, int32_t* out_stats, int32_t seq_len,
+    int32_t cells_per_token, int32_t dim, int32_t num_cells_cap,
+    float crossover_ratio, int32_t force_mode, es_stream_t stream) {
+    (void)write_cell_keys; (void)read_cell_keys; (void)k; (void)v; (void)q;
+    (void)alpha; (void)beta; (void)phi_w; (void)phi_r; (void)cell_states;
+    (void)out; (void)out_stats; (void)seq_len; (void)cells_per_token;
+    (void)dim; (void)num_cells_cap; (void)crossover_ratio; (void)force_mode;
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_moe_reap_corouting_audit_f32(
+    const int32_t* topk_ids, const float* topk_weights,
+    const float* expert_out_norms, const float* router_probs,
+    float* reap_importance, int32_t* expert_counts, float* corouting_lift,
+    float* layer_metrics, int32_t* pruned_mask, int32_t* out_guard_counts,
+    int32_t num_tokens, int32_t num_experts, int32_t top_k,
+    int32_t min_cooccur, float prune_weight_thresh, es_stream_t stream) {
+    (void)topk_ids; (void)topk_weights; (void)expert_out_norms;
+    (void)router_probs; (void)reap_importance; (void)expert_counts;
+    (void)corouting_lift; (void)layer_metrics; (void)pruned_mask;
+    (void)out_guard_counts; (void)num_tokens; (void)num_experts; (void)top_k;
+    (void)min_cooccur; (void)prune_weight_thresh; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_quant_fragility_qdq_audit_f32(
+    const float* base_logits, const float* quant_logits, const float* act_orig,
+    const float* act_quant, float* out_metrics, int32_t seq_len,
+    int32_t vocab_size, int32_t num_rows, int32_t channels,
+    float deployed_global_scale, es_stream_t stream) {
+    (void)base_logits; (void)quant_logits; (void)act_orig; (void)act_quant;
+    (void)out_metrics; (void)seq_len; (void)vocab_size; (void)num_rows;
+    (void)channels; (void)deployed_global_scale; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_mtp_chain_graph_stage_meta_i32(
+    const int64_t* packed_inputs, const int32_t* page_table,
+    const int32_t* full_to_swa_map, int32_t* positions,
+    int32_t* mrope_positions, int32_t* out_loc, int32_t* kv_lens,
+    int32_t* indptr, int32_t* gather_kv_indices, int32_t active_bs,
+    int32_t padded_bs, int32_t num_steps, int32_t dummy_row,
+    int32_t num_table_rows, int32_t max_seq_len, int32_t max_gather_total,
+    int32_t shared_kv_readonly, es_stream_t stream) {
+    (void)packed_inputs; (void)page_table; (void)full_to_swa_map;
+    (void)positions; (void)mrope_positions; (void)out_loc; (void)kv_lens;
+    (void)indptr; (void)gather_kv_indices; (void)active_bs; (void)padded_bs;
+    (void)num_steps; (void)dummy_row; (void)num_table_rows; (void)max_seq_len;
+    (void)max_gather_total; (void)shared_kv_readonly; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_kdtree_dual_bound_prune_f32(
+    const float* node_centroids, const double* node_radii,
+    const float* node_aabb_min, const float* node_aabb_max,
+    const int32_t* node_left, const int32_t* node_right,
+    const int32_t* node_leaf_offset, const int32_t* node_leaf_count,
+    const int32_t* leaf_row_ids, const float* keys, const float* queries,
+    int32_t* out_topk_ids, float* out_topk_scores, int32_t* out_decoded_rows,
+    int32_t* out_pruned_nodes, int32_t num_queries, int32_t num_keys,
+    int32_t num_nodes, int32_t dim, int32_t top_k, es_stream_t stream) {
+    (void)node_centroids; (void)node_radii; (void)node_aabb_min;
+    (void)node_aabb_max; (void)node_left; (void)node_right;
+    (void)node_leaf_offset; (void)node_leaf_count; (void)leaf_row_ids;
+    (void)keys; (void)queries; (void)out_topk_ids; (void)out_topk_scores;
+    (void)out_decoded_rows; (void)out_pruned_nodes; (void)num_queries;
+    (void)num_keys; (void)num_nodes; (void)dim; (void)top_k; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kv_affine8_lut32_score_f32(
+    const uint8_t* codes, const float* scales, const float* precomputed_m,
+    const float* queries, float* out_scores, int32_t num_queries,
+    int32_t num_keys, int32_t dim, es_stream_t stream) {
+    (void)codes; (void)scales; (void)precomputed_m; (void)queries;
+    (void)out_scores; (void)num_queries; (void)num_keys; (void)dim;
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}

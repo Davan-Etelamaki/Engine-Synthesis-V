@@ -3259,6 +3259,206 @@ int es_philox_gumbel_max_sample_f32(
     uint64_t seed,
     void* stream);
 
+/* Stream-K MoE, FP8 two-level promotion, Schur-replay NVFP4, WHT, hybrid sink attn */
+es_status_t es_fused_smooth_nvfp4_lora_down_f16(
+    const void* x,
+    const void* smooth,
+    const void* lora_down,
+    void* qout,
+    void* oscales,
+    float* lora_act,
+    int32_t* d_regime_flag,
+    int32_t M,
+    int32_t K,
+    int32_t R,
+    int32_t k_splits,
+    float global_scale,
+    es_stream_t stream);
+
+es_status_t es_streamk_grouped_moe_expbias_f16(
+    const void* x,
+    const void* w_e2m1,
+    const void* w_scales,
+    const int32_t* expert_offsets,
+    void* y,
+    float* partial_accum,
+    int32_t* tile_counters,
+    int32_t* d_tile_k_audit,
+    int32_t* d_align_err_flag,
+    int32_t num_experts,
+    int32_t total_tokens,
+    int32_t N,
+    int32_t K,
+    int32_t num_ctas,
+    es_stream_t stream);
+
+es_status_t es_fp8_w8a8_twolevel_fp32_promo_f16(
+    const void* a_fp8,
+    const void* b_fp8,
+    const float* scale_a,
+    const float* scale_b,
+    void* y,
+    float* d_out_amax,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t disable_twolevel_promo,
+    es_stream_t stream);
+
+es_status_t es_nvfp4_schur_replay_scale_f32(
+    const float* w_f32,
+    const float* hessian_blocks,
+    void* qout,
+    void* scales_e4m3,
+    float* out_losses,
+    int32_t M,
+    int32_t K,
+    float global_scale,
+    float base_damping,
+    int32_t disable_schur_replay,
+    es_stream_t stream);
+
+es_status_t es_wht_reg_shuffle_pow2_f16(
+    const void* x_in,
+    void* x_out,
+    const float* mean_in,
+    float* mean_out,
+    int32_t num_rows,
+    int32_t mean_rows,
+    int32_t d_orig,
+    int32_t d_pad,
+    es_stream_t stream);
+
+es_status_t es_attn_hybrid_sink_fp16_tail_q_f16(
+    const void* q,
+    const void* k_early,
+    const void* v_early,
+    const void* k_tail_q,
+    const void* v_tail_q,
+    const void* k_tail_scales,
+    const void* v_tail_scales,
+    void* out,
+    float* out_lse,
+    int32_t bsz,
+    int32_t q_len,
+    int32_t kv_len,
+    int32_t n_early,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    float sm_scale,
+    int32_t causal,
+    int32_t q_offset,
+    int32_t tail_mode,
+    es_stream_t stream);
+
+/* Cell-parallel ranked GDN scan, MoE REAP audit, QDQ fragility, MTP stage, KD-tree & LUT32 */
+es_status_t es_gdn_cell_parallel_ranked_scan_f32(
+    const int64_t* write_cell_keys,
+    const int64_t* read_cell_keys,
+    const float* k,
+    const float* v,
+    const float* q,
+    const float* alpha,
+    const float* beta,
+    const float* phi_w,
+    const float* phi_r,
+    float* cell_states,
+    float* out,
+    int32_t* out_stats,
+    int32_t seq_len,
+    int32_t cells_per_token,
+    int32_t dim,
+    int32_t num_cells_cap,
+    float crossover_ratio,
+    int32_t force_mode,
+    es_stream_t stream);
+
+es_status_t es_moe_reap_corouting_audit_f32(
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const float* expert_out_norms,
+    const float* router_probs,
+    float* reap_importance,
+    int32_t* expert_counts,
+    float* corouting_lift,
+    float* layer_metrics,
+    int32_t* pruned_mask,
+    int32_t* out_guard_counts,
+    int32_t num_tokens,
+    int32_t num_experts,
+    int32_t top_k,
+    int32_t min_cooccur,
+    float prune_weight_thresh,
+    es_stream_t stream);
+
+es_status_t es_quant_fragility_qdq_audit_f32(
+    const float* base_logits,
+    const float* quant_logits,
+    const float* act_orig,
+    const float* act_quant,
+    float* out_metrics,
+    int32_t seq_len,
+    int32_t vocab_size,
+    int32_t num_rows,
+    int32_t channels,
+    float deployed_global_scale,
+    es_stream_t stream);
+
+es_status_t es_mtp_chain_graph_stage_meta_i32(
+    const int64_t* packed_inputs,
+    const int32_t* page_table,
+    const int32_t* full_to_swa_map,
+    int32_t* positions,
+    int32_t* mrope_positions,
+    int32_t* out_loc,
+    int32_t* kv_lens,
+    int32_t* indptr,
+    int32_t* gather_kv_indices,
+    int32_t active_bs,
+    int32_t padded_bs,
+    int32_t num_steps,
+    int32_t dummy_row,
+    int32_t num_table_rows,
+    int32_t max_seq_len,
+    int32_t max_gather_total,
+    int32_t shared_kv_readonly,
+    es_stream_t stream);
+
+es_status_t es_kv_kdtree_dual_bound_prune_f32(
+    const float* node_centroids,
+    const double* node_radii,
+    const float* node_aabb_min,
+    const float* node_aabb_max,
+    const int32_t* node_left,
+    const int32_t* node_right,
+    const int32_t* node_leaf_offset,
+    const int32_t* node_leaf_count,
+    const int32_t* leaf_row_ids,
+    const float* keys,
+    const float* queries,
+    int32_t* out_topk_ids,
+    float* out_topk_scores,
+    int32_t* out_decoded_rows,
+    int32_t* out_pruned_nodes,
+    int32_t num_queries,
+    int32_t num_keys,
+    int32_t num_nodes,
+    int32_t dim,
+    int32_t top_k,
+    es_stream_t stream);
+
+es_status_t es_kv_affine8_lut32_score_f32(
+    const uint8_t* codes,
+    const float* scales,
+    const float* precomputed_m,
+    const float* queries,
+    float* out_scores,
+    int32_t num_queries,
+    int32_t num_keys,
+    int32_t dim,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
