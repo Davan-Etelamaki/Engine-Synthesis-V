@@ -90,7 +90,10 @@ V_TEST_SRCS := \
 	src/proof_sched_riccati_mtp_test.v \
 	src/proof_hier_kv_recgen_test.v \
 	src/model/qwen4_codec_sealkv_dispatch_test.v \
-	src/model/qwen4_fused_ops_dispatch_test.v
+	src/model/qwen4_fused_ops_dispatch_test.v \
+	src/model/qwen4_block_factor_dispatch_test.v \
+	src/proof_linucb_cohort_ctrl_test.v \
+	src/proof_csr_ple_value_index_test.v
 CUDA_TEST_DIR := build/tests/$(ARCH_KEY)
 CUDA_TEST_SRCS := $(sort $(wildcard tests/cuda/test_*.cu))
 CUDA_TEST_BINS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%,$(CUDA_TEST_SRCS))
@@ -215,7 +218,7 @@ check-scripts: build
 	@untested_v=$$(find src -name '*.v' ! -name '*_test.v' | sort | while read -r f; do fns=$$(grep -E '^(pub )?fn ' "$$f" | sed -E 's/.*fn (\([^)]*\) )?([a-zA-Z0-9_]+)\(.*/\2/' | sort -u); [ -z "$$fns" ] && continue; hit=0; for fn in $$fns; do if grep -rqw "$$fn" src/*_test.v src/*/*_test.v 2>/dev/null; then hit=1; break; fi; done; if [ "$$hit" -eq 0 ]; then echo "$$f"; fi; done); if [ -n "$$untested_v" ]; then echo "FAIL: V source modules with zero test hits:"; printf '%s\n' "$$untested_v"; exit 1; fi; echo "[check-scripts] 100% V source module coverage verified"
 
 test-model-gpu: bin/libes_kernels.so
-	LD_LIBRARY_PATH=$(CURDIR)/bin $(V) -path "src:@vlib:@vmodules" -d cuda -prod test src/model/model_gpu_integration_test.v src/model/embedding_gemma2_gpu_test.v src/model/qwen4_mtp_ple_slot_gpu_test.v src/model/qwen4_verify_weights_ple_gpu_test.v src/model/math_proofs_model_gpu_test.v src/model/proof_model_ext_gpu_test.v src/cuda/ffi_ext_kernels_gpu_test.v src/cuda/ffi_codec_sealkv_gpu_test.v src/cuda/ffi_fused_ops_gpu_test.v
+	LD_LIBRARY_PATH=$(CURDIR)/bin $(V) -path "src:@vlib:@vmodules" -d cuda -prod test src/model/model_gpu_integration_test.v src/model/embedding_gemma2_gpu_test.v src/model/qwen4_mtp_ple_slot_gpu_test.v src/model/qwen4_verify_weights_ple_gpu_test.v src/model/math_proofs_model_gpu_test.v src/model/proof_model_ext_gpu_test.v src/cuda/ffi_ext_kernels_gpu_test.v src/cuda/ffi_codec_sealkv_gpu_test.v src/cuda/ffi_fused_ops_gpu_test.v src/cuda/ffi_block_factor_ops_gpu_test.v
 
 test-cuda-bench-gate: test-cuda-build
 	./scripts/bench/check_cuda_microbench.sh $(firstword $(CUDA_ARCH))

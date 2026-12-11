@@ -2499,3 +2499,83 @@ es_status_t es_cumulant_hull_attn_f16(
     (void)head_dim; (void)sm_scale; (void)tau_bg; (void)c_max; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_binary_xor4_factored_gemv_f16(
+    const void* x_f16, const void* s_g_f16, const uint32_t* u_bits,
+    const void* s_l_f16, const uint32_t* v_bits, const void* s_h_f16,
+    void* z_scratch_f16, void* y_f16, int32_t M, int32_t K, int32_t R,
+    int32_t N, es_stream_t stream) {
+    (void)x_f16; (void)s_g_f16; (void)u_bits; (void)s_l_f16; (void)v_bits;
+    (void)s_h_f16; (void)z_scratch_f16; (void)y_f16; (void)M; (void)K;
+    (void)R; (void)N; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_moe_swiglu_kronecker_had_nvfp4_f16(
+    const void* gate_f16, const void* up_f16, const int32_t* token_idx,
+    const float* router_w, const int8_t* rad_signs, uint8_t* out_q,
+    uint8_t* out_scales, int32_t T, int32_t Q, int32_t N, es_stream_t stream) {
+    (void)gate_f16; (void)up_f16; (void)token_idx; (void)router_w;
+    (void)rad_signs; (void)out_q; (void)out_scales; (void)T; (void)Q;
+    (void)N; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gdn_single_pass_kq_step_f32(
+    float* state, float* ring_snapshots, const float* k_in, const float* q_in,
+    const float* v_in, const float* gamma_in, const float* beta_in,
+    float* o_out, int32_t BH, int32_t Dk, int32_t Dv, int32_t ring_slot,
+    int32_t ring_cap, es_stream_t stream) {
+    (void)state; (void)ring_snapshots; (void)k_in; (void)q_in; (void)v_in;
+    (void)gamma_in; (void)beta_in; (void)o_out; (void)BH; (void)Dk; (void)Dv;
+    (void)ring_slot; (void)ring_cap; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_householder_qr_beta_lloydmax_f32(
+    const float* in_a, float* out_q, float* work_r, int32_t qr_dim,
+    float* out_centroids, int32_t num_levels, int32_t lloyd_iters,
+    const float* k_in, const float* v_in, int8_t* k_q, uint16_t* k_scale_f16,
+    uint8_t* v_q, uint16_t* v_scale_f16, int32_t* contract_err_count,
+    int32_t kv_rows, int32_t kv_dim, es_stream_t stream) {
+    (void)in_a; (void)out_q; (void)work_r; (void)qr_dim; (void)out_centroids;
+    (void)num_levels; (void)lloyd_iters; (void)k_in; (void)v_in; (void)k_q;
+    (void)k_scale_f16; (void)v_q; (void)v_scale_f16; (void)contract_err_count;
+    (void)kv_rows; (void)kv_dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_kronecker_lstm_chunk_f32(
+    const float* q_in, const float* k_in, const float* v_in, const float* g_in,
+    const float* beta_in, const float* c_in, float* state, float* o_out,
+    int32_t BH, int32_t T, int32_t K, int32_t V, int32_t chunk_size,
+    int32_t allow_neg_eig, float beta_max, es_stream_t stream) {
+    (void)q_in; (void)k_in; (void)v_in; (void)g_in; (void)beta_in; (void)c_in;
+    (void)state; (void)o_out; (void)BH; (void)T; (void)K; (void)V;
+    (void)chunk_size; (void)allow_neg_eig; (void)beta_max; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_thin_m_apage_dual_attn_f16(
+    const void* thin_a_f16, const void* thin_b_f16, void* thin_c_f16,
+    int32_t thin_M, int32_t thin_N, int32_t thin_K, const void* q_f16,
+    void* k_cache_f16, void* v_cache_f16, const void* k_new_f16,
+    const void* v_new_f16, const float* cos_pos, const float* sin_pos,
+    float* split_partial_o, float* split_partial_m, float* split_partial_l,
+    void* o_out_f16, int32_t B, int32_t Hq, int32_t Hkv, int32_t seq_len,
+    int32_t max_seq, int32_t head_dim, int32_t sm_count, int32_t max_splits,
+    int32_t* out_selected_mode, int32_t* out_selected_splits, void* trace_buf,
+    uint32_t* trace_cursor, uint32_t trace_cap, uint32_t watchdog_limit,
+    uint32_t* watchdog_faults, int32_t trigger_watchdog_test,
+    es_stream_t stream) {
+    (void)thin_a_f16; (void)thin_b_f16; (void)thin_c_f16; (void)thin_M;
+    (void)thin_N; (void)thin_K; (void)q_f16; (void)k_cache_f16;
+    (void)v_cache_f16; (void)k_new_f16; (void)v_new_f16; (void)cos_pos;
+    (void)sin_pos; (void)split_partial_o; (void)split_partial_m;
+    (void)split_partial_l; (void)o_out_f16; (void)B; (void)Hq; (void)Hkv;
+    (void)seq_len; (void)max_seq; (void)head_dim; (void)sm_count;
+    (void)max_splits; (void)out_selected_mode; (void)out_selected_splits;
+    (void)trace_buf; (void)trace_cursor; (void)trace_cap; (void)watchdog_limit;
+    (void)watchdog_faults; (void)trigger_watchdog_test; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}

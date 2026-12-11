@@ -25,6 +25,7 @@ pub enum ArchFamily {
 	mistral_large4
 	mimo_vl
 	embedding_gemma2
+	kronecker_lstm
 	custom_plugin
 }
 
@@ -43,8 +44,10 @@ pub:
 	has_moe           bool
 	has_gdn           bool
 	has_qsa           bool
-	has_ple           bool
-	is_encoder_only   bool
+	has_ple                  bool
+	has_kronecker_recurrence bool
+	has_vector_decay         bool
+	is_encoder_only          bool
 }
 
 pub struct ArchFamilyDescriptor {
@@ -297,6 +300,18 @@ pub fn new_default_arch_registry() ArchRegistry {
 			caps:               ArchCapabilities{
 				is_encoder_only: true
 				has_swa:         true
+			}
+		},
+		ArchFamilyDescriptor{
+			family:             .kronecker_lstm
+			id:                 'kronecker_lstm'
+			hf_architectures:   ['KroneckerLSTMForCausalLM', 'KroneckerRecurrentForCausalLM']
+			gguf_arch:          'kronecker_lstm'
+			default_rope_theta: 0.0
+			caps:               ArchCapabilities{
+				has_kronecker_recurrence: true
+				has_vector_decay:         true
+				has_swa:                  true
 			}
 		},
 	]
