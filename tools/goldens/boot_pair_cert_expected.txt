@@ -1,0 +1,35 @@
+var  tier   n_on  n_off med_rtio grade                  flags
+V1   hi        6      6    1.005 SUB-BAR(in-ci-1.0)      DRIFT(on-half)
+V1   lo        6      6    1.033 REAL-BUT-SUB-BAR        
+V1   mid       6      6    1.005 REAL-BUT-SUB-BAR        
+V2   hi        6      6    0.971 REJECT                  DRIFT(on-half)
+V2   lo        6      6    1.024 REAL-BUT-SUB-BAR        
+V2   mid       6      6    1.004 REAL-BUT-SUB-BAR        
+V3   hi        6      6    1.059 SUB-BAR(in-ci-1.0)      DRIFT(on-half)
+V3   lo        6      6    1.022 SUB-BAR(in-ci-1.0)      
+V3   mid       6      6    1.006 SUB-BAR(in-ci-1.0)      
+V4   hi        6      6    1.119 SUB-BAR(in-ci-1.0)      DRIFT(on-half)
+V4   lo        6      6    1.031 REAL-BUT-SUB-BAR        
+V4   mid       6      6    1.008 SUB-BAR(in-ci-1.0)      
+V5   hi        6      6    1.521 PASS                    DRIFT(on-half)
+V5   lo        6      6    1.039 REAL-BUT-SUB-BAR        
+V5   mid       6      6    1.007 SUB-BAR(in-ci-1.0)      
+V6   hi        6      6    1.152 SUB-BAR(ci straddles)   
+V6   lo        6      6    1.029 SUB-BAR(in-ci-1.0)      
+V6   mid       6      6    1.007 REAL-BUT-SUB-BAR        
+
+leg R ON-boot: 12 rows
+  V1 rnd1 ctl=16.5 rider=15.2 tok/s ratio=0.923 acc_d 96.0->88.0 gs_ride_acc=n/a
+  V1 rnd2 ctl=16.5 rider=16.5 tok/s ratio=0.999 acc_d 96.0->96.0 gs_ride_acc=n/a
+  V1 rnd3 ctl=16.5 rider=16.5 tok/s ratio=1.000 acc_d 96.0->96.0 gs_ride_acc=n/a
+  V2 rnd1 ctl=32.2 rider=32.2 tok/s ratio=0.999 acc_d 158.0->158.0 gs_ride_acc=n/a
+  V2 rnd2 ctl=32.2 rider=32.2 tok/s ratio=1.000 acc_d 158.0->158.0 gs_ride_acc=n/a
+  V2 rnd3 ctl=32.2 rider=32.2 tok/s ratio=1.000 acc_d 158.0->158.0 gs_ride_acc=n/a
+
+leg R OFF-boot: 12 rows
+  V1 rnd1 ctl=16.4 rider=15.6 tok/s ratio=0.949 acc_d 96.0->96.0 gs_ride_acc=n/a
+  V1 rnd2 ctl=16.4 rider=16.4 tok/s ratio=0.999 acc_d 96.0->96.0 gs_ride_acc=n/a
+  V1 rnd3 ctl=16.4 rider=16.4 tok/s ratio=0.999 acc_d 96.0->96.0 gs_ride_acc=n/a
+  V2 rnd1 ctl=32.1 rider=32.0 tok/s ratio=0.998 acc_d 158.0->158.0 gs_ride_acc=n/a
+  V2 rnd2 ctl=32.0 rider=32.1 tok/s ratio=1.002 acc_d 158.0->158.0 gs_ride_acc=n/a
+  V2 rnd3 ctl=32.0 rider=32.1 tok/s ratio=1.001 acc_d 158.0->158.0 gs_ride_acc=n/a

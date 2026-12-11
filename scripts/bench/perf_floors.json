@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "suites": {
+    "ws_sm120": [
+      {
+        "name": "d0_decode_tps",
+        "jq_path": ".metrics.d0_long_decode_tps",
+        "op": ">=",
+        "floor": 195,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "prefill_10k_tps",
+        "jq_path": ".metrics.prefill_cold_tps",
+        "op": ">=",
+        "floor": 11200,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "warm_ttft_ms",
+        "jq_path": ".metrics.prefill_warm_ttft_ms",
+        "op": "<=",
+        "floor": 95,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "d3_ev_off_decode_tps",
+        "jq_path": ".metrics.d3_ev_off_decode_tps",
+        "op": ">=",
+        "floor": 248,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "d3_ev_on_decode_tps",
+        "jq_path": ".metrics.d3_ev_on_decode_tps",
+        "op": ">=",
+        "floor": 255,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "d3_ev_on_accept_pct",
+        "jq_path": ".metrics.d3_ev_on_accept_pct",
+        "op": ">=",
+        "floor": 48.0,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "d3_ev_on_replay_accept_pct",
+        "jq_path": ".metrics.d3_ev_on_replay_accept_pct",
+        "op": ">=",
+        "floor": 80.0,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "lane2_agg_tps",
+        "jq_path": ".metrics.lane2_agg_tps",
+        "op": ">=",
+        "floor": 245,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "lane4_agg_tps",
+        "jq_path": ".metrics.lane4_agg_tps",
+        "op": ">=",
+        "floor": 350,
+        "max_rel_drop_pct": 8.0
+      }
+    ],
+    "sm89-host_sm89": [
+      {
+        "name": "warm_long_decode_tps",
+        "jq_path": ".metrics.warm_long_decode_tps",
+        "op": ">=",
+        "floor": 145,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "prefill_2k_tps",
+        "jq_path": ".metrics.prefill_2k_tps",
+        "op": ">=",
+        "floor": 7900,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "d3_ev_on_decode_tps",
+        "jq_path": ".metrics.d3_ev_on_decode_tps",
+        "op": ">=",
+        "floor": 160,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "d3_ev_on_accept_pct",
+        "jq_path": ".metrics.d3_ev_on_accept_pct",
+        "op": ">=",
+        "floor": 50.0,
+        "max_rel_drop_pct": 8.0
+      }
+    ],
+    "s1_ws_sm120": [
+      {
+        "name": "s1_ok_pct",
+        "jq_path": ".s1_ok_pct",
+        "op": "==",
+        "floor": 100
+      },
+      {
+        "name": "s1_rps",
+        "jq_path": ".s1_rps",
+        "op": ">=",
+        "floor": 8.0,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "dec_ok_pct",
+        "jq_path": ".dec_ok_pct",
+        "op": "==",
+        "floor": 100
+      },
+      {
+        "name": "dec_rps",
+        "jq_path": ".dec_rps",
+        "op": ">=",
+        "floor": 7.0,
+        "max_rel_drop_pct": 8.0
+      }
+    ],
+    "s1_sm89-host_sm89": [
+      {
+        "name": "s1_ok_pct",
+        "jq_path": ".s1_ok_pct",
+        "op": "==",
+        "floor": 100
+      },
+      {
+        "name": "s1_rps",
+        "jq_path": ".s1_rps",
+        "op": ">=",
+        "floor": 8.5,
+        "max_rel_drop_pct": 8.0
+      },
+      {
+        "name": "dec_ok_pct",
+        "jq_path": ".dec_ok_pct",
+        "op": "==",
+        "floor": 100
+      },
+      {
+        "name": "dec_rps",
+        "jq_path": ".dec_rps",
+        "op": ">=",
+        "floor": 8.0,
+        "max_rel_drop_pct": 8.0
+      }
+    ]
+  }
+}

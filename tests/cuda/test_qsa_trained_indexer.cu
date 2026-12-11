@@ -1,0 +1,373 @@
+#include "test_common.cuh"
+#include <algorithm>
+#include <numeric>
+#include <utility>
+
+extern "C" int es_qsa_indexer_compress_4tok_f16(
+    void* dst_blocks_f16,
+    const void* src_keys_f16,
+    int num_tokens,
+    int n_heads,
+    int head_dim,
+    int compress_ratio,
+    void* stream);
+
+extern "C" int es_qsa_indexer_score_topk_f16(
+    int* out_block_ids,
+    float* out_scores,
+    int* hot_page_recency,
+    const void* q_idx_f16,
+    const void* k_blocks_f16,
+    const void* head_weights_f16,
+    int num_blocks,
+    int n_heads,
+    int head_dim,
+    int top_k,
+    int page_blocks,
+    int token_pos,
+    void* stream);
+
+namespace {
+
+static std::vector<double> cpu_ref_scores_fp64(
+    const std::vector<half>& q_idx,
+    const std::vector<half>& k_blocks,
+    const std::vector<half>* head_weights,
+    int num_blocks,
+    int n_heads,
+    int head_dim)
+{
+    std::vector<double> scores(num_blocks, 0.0);
+    for (int b = 0; b < num_blocks; ++b) {
+        double acc = 0.0;
+        for (int h = 0; h < n_heads; ++h) {
+            double dot = 0.0;
+            for (int d = 0; d < head_dim; ++d) {
+                double qv = (double)f16_to_f32(q_idx[(size_t)h * head_dim + d]);
+                double kv = (double)f16_to_f32(k_blocks[((size_t)b * n_heads + h) * head_dim + d]);
+                dot += qv * kv;
+            }
+            double relu = (dot > 0.0) ? dot : 0.0;
+            double w = head_weights ? (double)f16_to_f32((*head_weights)[h]) : 1.0;
+            acc += w * relu;
+        }
+        scores[b] = acc;
+    }
+    return scores;
+}
+
+static std::vector<float> cpu_ref_scores_fp32(
+    const std::vector<half>& q_idx,
+    const std::vector<half>& k_blocks,
+    const std::vector<half>* head_weights,
+    int num_blocks,
+    int n_heads,
+    int head_dim)
+{
+    std::vector<float> scores(num_blocks, 0.0f);
+    for (int b = 0; b < num_blocks; ++b) {
+        float acc = 0.0f;
+        for (int h = 0; h < n_heads; ++h) {
+            float dot = 0.0f;
+            for (int d = 0; d < head_dim; ++d) {
+                float qv = f16_to_f32(q_idx[(size_t)h * head_dim + d]);
+                float kv = f16_to_f32(k_blocks[((size_t)b * n_heads + h) * head_dim + d]);
+                dot += qv * kv;
+            }
+            float relu = (dot > 0.0f) ? dot : 0.0f;
+            float w = head_weights ? f16_to_f32((*head_weights)[h]) : 1.0f;
+            acc += w * relu;
+        }
+        scores[b] = acc;
+    }
+    return scores;
+}
+
+static void test_compress_4tok(int& fail_count) {
+    const int num_tokens = 2048;
+    const int n_heads = 4;
+    const int head_dim = 128;
+    const int cr = 4;
+    const int num_blocks = num_tokens / cr;
+
+    Xorshift32 rng(0x51A001u);
+    std::vector<half> h_src((size_t)num_tokens * n_heads * head_dim);
+    fill_rand_f16(h_src, rng, -2.0f, 2.0f);
+
+    std::vector<float> ref_f32((size_t)num_blocks * n_heads * head_dim, 0.0f);
+    for (int b = 0; b < num_blocks; ++b) {
+        for (int h = 0; h < n_heads; ++h) {
+            for (int d = 0; d < head_dim; ++d) {
+                double sum = 0.0;
+                for (int t = 0; t < cr; ++t) {
+                    int tok = b * cr + t;
+                    sum += (double)f16_to_f32(h_src[((size_t)tok * n_heads + h) * head_dim + d]);
+                }
+                ref_f32[((size_t)b * n_heads + h) * head_dim + d] = (float)(sum / (double)cr);
+            }
+        }
+    }
+
+    half* d_src = nullptr;
+    half* d_dst = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_src, h_src.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_dst, ref_f32.size() * sizeof(half)));
+    CUDA_CHECK(cudaMemcpy(d_src, h_src.data(), h_src.size() * sizeof(half), cudaMemcpyHostToDevice));
+
+    CudaTimer timer;
+    float us = timer.measure_us([&]() {
+        int rc = es_qsa_indexer_compress_4tok_f16(d_dst, d_src, num_tokens, n_heads, head_dim, cr, nullptr);
+        if (rc != 0) {
+            std::fprintf(stderr, "es_qsa_indexer_compress_4tok_f16 failed: rc=%d\n", rc);
+            std::exit(1);
+        }
+    }, 2, 10);
+
+    std::vector<half> h_dst(ref_f32.size());
+    CUDA_CHECK(cudaMemcpy(h_dst.data(), d_dst, h_dst.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    ErrStats st = compute_err_f16(h_dst.data(), ref_f32.data(), h_dst.size());
+    bool pass = (st.max_abs < 2e-3f);
+    report_case("qsa_indexer_compress_4tok_f16", pass, st.max_abs, st.rel_l2, us,
+                (double)(h_src.size() + h_dst.size()) * sizeof(half),
+                (double)h_src.size(), fail_count);
+    std::printf("\n");
+
+    CUDA_CHECK(cudaFree(d_src));
+    CUDA_CHECK(cudaFree(d_dst));
+}
+
+static void test_score_topk_distinct(int& fail_count) {
+    const int num_blocks = 1536;
+    const int n_heads = 4;
+    const int head_dim = 128;
+    const int top_k = 128;
+
+    Xorshift32 rng(0x51A002u);
+    std::vector<half> h_q((size_t)n_heads * head_dim);
+    std::vector<half> h_k((size_t)num_blocks * n_heads * head_dim);
+    std::vector<half> h_w(n_heads);
+    fill_rand_f16(h_q, rng, -1.0f, 1.0f);
+    fill_rand_f16(h_k, rng, -1.0f, 1.0f);
+    fill_rand_f16(h_w, rng, 0.25f, 1.75f);
+
+    auto ref_fp64 = cpu_ref_scores_fp64(h_q, h_k, &h_w, num_blocks, n_heads, head_dim);
+    std::vector<int> order(num_blocks);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (ref_fp64[a] != ref_fp64[b]) return ref_fp64[a] > ref_fp64[b];
+        return a < b;
+    });
+
+    half *d_q = nullptr, *d_k = nullptr, *d_w = nullptr;
+    int* d_ids = nullptr;
+    float* d_scores = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_ids, top_k * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_scores, top_k * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(half), cudaMemcpyHostToDevice));
+
+    CudaTimer timer;
+    float us = timer.measure_us([&]() {
+        int rc = es_qsa_indexer_score_topk_f16(
+            d_ids, d_scores, nullptr, d_q, d_k, d_w,
+            num_blocks, n_heads, head_dim, top_k, 0, 0, nullptr);
+        if (rc != 0) {
+            std::fprintf(stderr, "es_qsa_indexer_score_topk_f16 failed: rc=%d\n", rc);
+            std::exit(1);
+        }
+    }, 2, 10);
+
+    std::vector<int> h_ids(top_k);
+    std::vector<float> h_scores(top_k);
+    CUDA_CHECK(cudaMemcpy(h_ids.data(), d_ids, top_k * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_scores.data(), d_scores, top_k * sizeof(float), cudaMemcpyDeviceToHost));
+
+    int id_mismatches = 0;
+    float max_score_err = 0.0f;
+    double num = 0.0, den = 0.0;
+    for (int i = 0; i < top_k; ++i) {
+        if (h_ids[i] != order[i]) ++id_mismatches;
+        float ref_s = (float)ref_fp64[order[i]];
+        float d = std::fabs(h_scores[i] - ref_s);
+        if (d > max_score_err) max_score_err = d;
+        num += (double)d * (double)d;
+        den += (double)ref_s * (double)ref_s;
+    }
+    float rel_l2 = (float)std::sqrt(num / (den + 1e-24));
+    bool pass = (id_mismatches == 0 && max_score_err < 1e-3f);
+    report_case("qsa_indexer_score_topk_distinct", pass, max_score_err, rel_l2, us,
+                (double)(h_k.size() + h_q.size()) * sizeof(half),
+                2.0 * (double)num_blocks * n_heads * head_dim, fail_count);
+    std::printf("  id_mismatches=%d\n", id_mismatches);
+
+    // Also verify head_weights_f16 == NULL (implicit 1.0f weight) and num_blocks < top_k.
+    const int small_blocks = 37;
+    auto ref_nullw = cpu_ref_scores_fp64(h_q, h_k, nullptr, small_blocks, n_heads, head_dim);
+    std::vector<int> small_order(small_blocks);
+    std::iota(small_order.begin(), small_order.end(), 0);
+    std::sort(small_order.begin(), small_order.end(), [&](int a, int b) {
+        if (ref_nullw[a] != ref_nullw[b]) return ref_nullw[a] > ref_nullw[b];
+        return a < b;
+    });
+    int rc_nw = es_qsa_indexer_score_topk_f16(
+        d_ids, d_scores, nullptr, d_q, d_k, nullptr,
+        small_blocks, n_heads, head_dim, top_k, 0, 0, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(h_ids.data(), d_ids, small_blocks * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_scores.data(), d_scores, small_blocks * sizeof(float), cudaMemcpyDeviceToHost));
+    int nw_mismatches = (rc_nw != 0) ? 1 : 0;
+    float nw_max_err = 0.0f;
+    for (int i = 0; i < small_blocks; ++i) {
+        if (h_ids[i] != small_order[i]) ++nw_mismatches;
+        float d = std::fabs(h_scores[i] - (float)ref_nullw[small_order[i]]);
+        if (d > nw_max_err) nw_max_err = d;
+    }
+    bool nw_pass = (nw_mismatches == 0 && nw_max_err < 1e-3f);
+    report_case("qsa_indexer_score_topk_nullw_small", nw_pass, nw_max_err, 0.0f, 0.0f, 0.0, 0.0, fail_count);
+    std::printf("  id_mismatches=%d\n", nw_mismatches);
+
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k));
+    CUDA_CHECK(cudaFree(d_w));
+    CUDA_CHECK(cudaFree(d_ids));
+    CUDA_CHECK(cudaFree(d_scores));
+}
+
+static void test_tie_breaking_and_hot_page_recency(int& fail_count) {
+    const int num_blocks = 1280; // spans 3 bitonic chunks (0..511, 512..1023, 1024..1279)
+    const int n_heads = 4;
+    const int head_dim = 128;
+    const int top_k = 64;
+    const int page_blocks = 64;
+    const int num_pages = (num_blocks + page_blocks - 1) / page_blocks;
+
+    // Build deterministic query = all +1.0f, head weights = [1.0, 0.5, 0.25, 0.75]
+    std::vector<half> h_q((size_t)n_heads * head_dim, f32_to_f16(1.0f));
+    std::vector<half> h_w = {f32_to_f16(1.0f), f32_to_f16(0.5f), f32_to_f16(0.25f), f32_to_f16(0.75f)};
+    std::vector<half> h_k((size_t)num_blocks * n_heads * head_dim, f32_to_f16(-0.5f)); // default negative -> ReLU=0
+
+    // Assign exact quantized score tiers so many blocks tie across chunk boundaries:
+    // Tier A (highest): 12 blocks across all 3 chunks -> all must appear first, strictly ascending by block ID.
+    // Tier B (second):  80 blocks across all 3 chunks -> lowest 52 IDs must fill slots 12..63, strictly ascending!
+    auto set_block_const = [&](int b, float val) {
+        half hv = f32_to_f16(val);
+        for (int h = 0; h < n_heads; ++h) {
+            for (int d = 0; d < head_dim; ++d) {
+                h_k[((size_t)b * n_heads + h) * head_dim + d] = hv;
+            }
+        }
+    };
+
+    const int tier_a_ids[] = {1200, 1025, 900, 515, 512, 400, 256, 128, 64, 19, 7, 2};
+    for (int id : tier_a_ids) set_block_const(id, 0.5f);
+
+    for (int i = 0; i < 80; ++i) {
+        int id = 3 + i * 15; // spans 3 .. 1188 across all 3 chunks
+        if (id < num_blocks) {
+            bool is_a = false;
+            for (int aid : tier_a_ids) if (aid == id) is_a = true;
+            if (!is_a) set_block_const(id, 0.25f);
+        }
+    }
+
+    auto ref_fp32 = cpu_ref_scores_fp32(h_q, h_k, &h_w, num_blocks, n_heads, head_dim);
+    std::vector<int> order(num_blocks);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (ref_fp32[a] != ref_fp32[b]) return ref_fp32[a] > ref_fp32[b];
+        return a < b;
+    });
+
+    // Prepare pre-existing hot_page_recency bitmap with mixed values (<, ==, > token_pos)
+    std::vector<int> h_recency_init(num_pages, -1);
+    h_recency_init[0] = 5000; // already newer than token_pos=4096 -> must remain 5000
+    h_recency_init[2] = 1024; // older than token_pos=4096 -> if touched, must become 4096
+    h_recency_init[5] = 4096; // equal
+
+    const int token_pos_1 = 4096;
+    const int token_pos_2 = 4607; // simulating prefill-tail warm-up over last 512 prompt tokens
+
+    std::vector<int> ref_recency = h_recency_init;
+    for (int i = 0; i < top_k; ++i) {
+        int pg = order[i] / page_blocks;
+        ref_recency[pg] = std::max(ref_recency[pg], token_pos_1);
+    }
+    for (int i = 0; i < top_k; ++i) {
+        int pg = order[i] / page_blocks;
+        ref_recency[pg] = std::max(ref_recency[pg], token_pos_2);
+    }
+
+    half *d_q = nullptr, *d_k = nullptr, *d_w = nullptr;
+    int *d_ids = nullptr, *d_recency = nullptr;
+    float* d_scores = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_ids, top_k * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_scores, top_k * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_recency, num_pages * sizeof(int)));
+    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_recency, h_recency_init.data(), num_pages * sizeof(int), cudaMemcpyHostToDevice));
+
+    int rc1 = es_qsa_indexer_score_topk_f16(
+        d_ids, d_scores, d_recency, d_q, d_k, d_w,
+        num_blocks, n_heads, head_dim, top_k, page_blocks, token_pos_1, nullptr);
+    int rc2 = es_qsa_indexer_score_topk_f16(
+        d_ids, d_scores, d_recency, d_q, d_k, d_w,
+        num_blocks, n_heads, head_dim, top_k, page_blocks, token_pos_2, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<int> h_ids(top_k);
+    std::vector<float> h_scores(top_k);
+    std::vector<int> h_recency(num_pages);
+    CUDA_CHECK(cudaMemcpy(h_ids.data(), d_ids, top_k * sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_scores.data(), d_scores, top_k * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_recency.data(), d_recency, num_pages * sizeof(int), cudaMemcpyDeviceToHost));
+
+    int tie_mismatches = (rc1 != 0 || rc2 != 0) ? 1 : 0;
+    float max_err = 0.0f;
+    for (int i = 0; i < top_k; ++i) {
+        if (h_ids[i] != order[i]) ++tie_mismatches;
+        float d = std::fabs(h_scores[i] - ref_fp32[order[i]]);
+        if (d > max_err) max_err = d;
+    }
+    bool tie_pass = (tie_mismatches == 0 && max_err < 1e-4f);
+    report_case("qsa_indexer_tiebreak_lowest_block_id", tie_pass, max_err, 0.0f, 0.0f, 0.0, 0.0, fail_count);
+    std::printf("  tie_mismatches=%d\n", tie_mismatches);
+
+    int recency_mismatches = 0;
+    for (int p = 0; p < num_pages; ++p) {
+        if (h_recency[p] != ref_recency[p]) {
+            ++recency_mismatches;
+            std::fprintf(stderr, "  recency mismatch page=%d got=%d ref=%d\n", p, h_recency[p], ref_recency[p]);
+        }
+    }
+    bool rec_pass = (recency_mismatches == 0);
+    report_case("qsa_indexer_hot_page_recency", rec_pass, (float)recency_mismatches, 0.0f, 0.0f, 0.0, 0.0, fail_count);
+    std::printf("  recency_mismatches=%d\n", recency_mismatches);
+
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k));
+    CUDA_CHECK(cudaFree(d_w));
+    CUDA_CHECK(cudaFree(d_ids));
+    CUDA_CHECK(cudaFree(d_scores));
+    CUDA_CHECK(cudaFree(d_recency));
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    (void)parse_test_args(argc, argv);
+    int fail_count = 0;
+    test_compress_4tok(fail_count);
+    test_score_topk_distinct(fail_count);
+    test_tie_breaking_and_hot_page_recency(fail_count);
+    std::printf("SUMMARY: %s (failures=%d)\n", fail_count == 0 ? "ALL PASS" : "FAILED", fail_count);
+    return fail_count == 0 ? 0 : 1;
+}

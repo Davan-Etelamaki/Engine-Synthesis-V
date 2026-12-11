@@ -1,0 +1,4 @@
+{"kind":"leg_meta","loop_passes":1}
+{"kind":"layer_cos","layer":0,"cos":1}
+{"kind":"layer_cos","layer":0,"cos":1}
+{"kind":"measurement","arm":"fib","seq":0,"dt_ms":23.662,"tok_count":128}

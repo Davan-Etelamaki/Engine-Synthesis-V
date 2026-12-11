@@ -1,0 +1,370 @@
+module cognition
+
+fn test_stream_parser_literal_tool_call_prose_streams_during_feed() {
+	// Single-chunk literal `<tool_call>` followed by non-XML/non-JSON prose must
+	// stream immediately as `content` during `feed()`, not buffer until `flush()`.
+	mut p1 := StreamParser{}
+	d1 := p1.feed('<tool_call> is an XML tag used by models')
+	assert d1.len == 1
+	assert d1[0].tool_call == none
+	assert d1[0].content == '<tool_call> is an XML tag used by models'
+	assert !p1.in_tool
+	assert p1.buf.len == 0
+	assert p1.flush().len == 0
+
+	// Multi-chunk streaming: `<tool_call>` holds until disambiguating token arrives,
+	// then immediately flushes as `content` during `feed()` and subsequent chunks stream live.
+	mut p2 := StreamParser{}
+	d2a := p2.feed('<tool_call>')
+	assert d2a.len == 0
+	assert p2.in_tool
+
+	d2b := p2.feed(' is an XML tag')
+	assert d2b.len == 1
+	assert d2b[0].tool_call == none
+	assert d2b[0].content == '<tool_call> is an XML tag'
+	assert !p2.in_tool
+	assert p2.buf.len == 0
+
+	d2c := p2.feed(' used by models')
+	assert d2c.len == 1
+	assert d2c[0].content == ' used by models'
+	assert p2.flush().len == 0
+
+	// Partial `<` prefix that diverges from `<function=` / `</tool_call>` also releases during `feed()`.
+	mut p3 := StreamParser{}
+	assert p3.feed('<tool_call><f').len == 0
+	assert p3.in_tool
+	d3 := p3.feed('oo>bar')
+	assert d3.len == 1
+	assert d3[0].tool_call == none
+	assert d3[0].content == '<tool_call><foo>bar'
+	assert !p3.in_tool
+	assert p3.flush().len == 0
+}
+
+fn make_non_repeating_chunk(chunk_idx int, size int) string {
+	mut out := []u8{cap: size}
+	mut v := u32(chunk_idx * 131 + 17)
+	for i := 0; i < size; i++ {
+		v = v * u32(1664525) + u32(1013904223)
+		out << u8(`a` + ((v >> 16) % u32(26)))
+	}
+	return out.bytestr()
+}
+
+fn test_stream_parser_runaway_unclosed_tool_call_flushes_incrementally() {
+	// Runaway unclosed XML `<tool_call><function=write_file><parameter=content>`
+	// exceeding 128 KiB must flush during `feed()` instead of buffering forever.
+	mut p := StreamParser{}
+	d0 := p.feed('<tool_call><function=write_file><parameter=content>')
+	assert d0.len == 0
+	assert p.in_tool
+	assert p.tool_name == 'write_file'
+	assert p.cur_param == 'content'
+
+	mut flushed_during_feed := false
+	mut flushed_bytes := 0
+	for i in 0 .. 33 {
+		chunk := make_non_repeating_chunk(i, 4096)
+		deltas := p.feed(chunk)
+		if i < 32 {
+			// Up to and including 128 KiB (32 * 4096 = 131072) stays buffered.
+			assert deltas.len == 0
+		} else {
+			// Chunk 33 crosses 128 KiB -> must flush immediately during `feed()`.
+			assert deltas.len == 1
+			assert deltas[0].tool_call == none
+			assert deltas[0].content.len == 33 * 4096
+			flushed_during_feed = true
+			flushed_bytes += deltas[0].content.len
+		}
+	}
+	assert flushed_during_feed
+	assert flushed_bytes == 33 * 4096
+	assert !p.in_tool
+	assert p.tool_name == ''
+	assert p.cur_param == ''
+	assert p.buf.len == 0
+	assert p.close_scan_pos == 0
+
+	// Subsequent chunks after cap recovery stream immediately as `content`.
+	tail_deltas := p.feed('trailing prose after cap')
+	assert tail_deltas.len == 1
+	assert tail_deltas[0].content == 'trailing prose after cap'
+	assert p.flush().len == 0
+
+	// Runaway unclosed JSON `<tool_call>{...` exceeding 128 KiB also flushes during `feed()`.
+	mut pj := StreamParser{}
+	assert pj.feed('<tool_call>{"name":"write_file","arguments":{"content":"').len == 0
+	assert pj.in_tool
+	mut json_flushed := false
+	for i in 0 .. 33 {
+		chunk := make_non_repeating_chunk(100 + i, 4096)
+		deltas := pj.feed(chunk)
+		if deltas.len > 0 {
+			assert deltas[0].tool_call == none
+			assert deltas[0].content.starts_with('<tool_call>{"name":"write_file"')
+			json_flushed = true
+			break
+		}
+	}
+	assert json_flushed
+	assert !pj.in_tool
+	assert pj.close_scan_pos == 0
+	assert pj.feed('after_json_cap').len == 1
+	assert pj.flush().len == 0
+}
+
+fn test_stream_parser_normal_xml_and_json_tool_calls_unchanged() {
+	// 1. Normal XML tool call (single chunk + streamed across tag boundaries).
+	xml_payload := 'before<tool_call>\n<function=write_file>\n<parameter=path>\nfoo.v\n</parameter>\n<parameter=content>\nfn main() {}\n</parameter>\n</function>\n</tool_call>after'
+	mut px := StreamParser{}
+	dx := px.feed(xml_payload)
+	assert dx.len == 3
+	assert dx[0].content == 'before'
+	tcx := dx[1].tool_call or {
+		assert false, 'expected XML tool call'
+		return
+	}
+	assert tcx.name == 'write_file'
+	assert tcx.args['path'] == 'foo.v'
+	assert tcx.args['content'] == 'fn main() {}'
+	assert dx[2].content == 'after'
+	assert px.flush().len == 0
+
+	// Streamed XML tool call in 5-byte chunks.
+	mut px_stream := StreamParser{}
+	mut xml_content := ''
+	mut xml_calls := []ParsedToolCall{}
+	for i := 0; i < xml_payload.len; i += 5 {
+		end := if i + 5 < xml_payload.len { i + 5 } else { xml_payload.len }
+		for d in px_stream.feed(xml_payload[i..end]) {
+			if d.content.len > 0 {
+				xml_content += d.content
+			}
+			if tc := d.tool_call {
+				xml_calls << tc
+			}
+		}
+	}
+	for d in px_stream.flush() {
+		if d.content.len > 0 {
+			xml_content += d.content
+		}
+		if tc := d.tool_call {
+			xml_calls << tc
+		}
+	}
+	assert xml_content == 'beforeafter'
+	assert xml_calls.len == 1
+	assert xml_calls[0].name == 'write_file'
+	assert xml_calls[0].args['path'] == 'foo.v'
+	assert xml_calls[0].args['content'] == 'fn main() {}'
+
+	// 2. Normal JSON tool call (single chunk + streamed across tag boundaries).
+	json_payload := 'pre<tool_call>\n{"name":"get_weather","arguments":{"city":"Helsinki","days":3}}\n</tool_call>post'
+	mut pj := StreamParser{}
+	dj := pj.feed(json_payload)
+	assert dj.len == 3
+	assert dj[0].content == 'pre'
+	tcj := dj[1].tool_call or {
+		assert false, 'expected JSON tool call'
+		return
+	}
+	assert tcj.name == 'get_weather'
+	assert tcj.args['city'] == 'Helsinki'
+	assert tcj.args['days'] == '3'
+	assert dj[2].content == 'post'
+	assert pj.flush().len == 0
+
+	// Streamed JSON tool call in 4-byte chunks.
+	mut pj_stream := StreamParser{}
+	mut json_content := ''
+	mut json_calls := []ParsedToolCall{}
+	for i := 0; i < json_payload.len; i += 4 {
+		end := if i + 4 < json_payload.len { i + 4 } else { json_payload.len }
+		for d in pj_stream.feed(json_payload[i..end]) {
+			if d.content.len > 0 {
+				json_content += d.content
+			}
+			if tc := d.tool_call {
+				json_calls << tc
+			}
+		}
+	}
+	for d in pj_stream.flush() {
+		if d.content.len > 0 {
+			json_content += d.content
+		}
+		if tc := d.tool_call {
+			json_calls << tc
+		}
+	}
+	assert json_content == 'prepost'
+	assert json_calls.len == 1
+	assert json_calls[0].name == 'get_weather'
+	assert json_calls[0].args['city'] == 'Helsinki'
+	assert json_calls[0].args['days'] == '3'
+}
+
+fn test_stream_parser_monotonic_close_scan_pos() {
+	mut p := StreamParser{}
+	assert p.close_scan_pos == 0
+	assert p.feed('<tool_call>{"name":"write_file","arguments":{"body":"').len == 0
+	assert p.in_tool
+	pos1 := p.close_scan_pos
+	assert pos1 > 0
+
+	// Feed multiple non-repeating chunks; close_scan_pos must advance monotonically.
+	mut prev := pos1
+	for i in 0 .. 6 {
+		chunk := make_non_repeating_chunk(200 + i, 512)
+		assert p.feed(chunk).len == 0
+		assert p.close_scan_pos > prev
+		assert p.close_scan_pos == p.buf.len
+		prev = p.close_scan_pos
+	}
+
+	// Split `</tool_call>` right across two chunks so scan_start = max(0, close_scan_pos - 16)
+	// must catch the closing tag spanning the boundary and reset close_scan_pos to 0.
+	assert p.feed('"}}</tool_').len == 0
+	assert p.close_scan_pos > prev
+	deltas := p.feed('call>done')
+	assert deltas.len == 2
+	tc := deltas[0].tool_call or {
+		assert false, 'expected completed JSON tool call across split close tag'
+		return
+	}
+	assert tc.name == 'write_file'
+	assert tc.args['body'].len == 6 * 512
+	assert deltas[1].content == 'done'
+	assert !p.in_tool
+	assert p.close_scan_pos == 0
+}
+
+fn test_stream_parser_has_tools_false_passthrough() {
+	mut p := StreamParser{
+		has_tools: false
+	}
+	payload := 'intro <tool_call>{"name":"rm","arguments":{"path":"/"}}</tool_call> and <tool_call><function=sh><parameter=cmd>ls</parameter></function></tool_call>'
+	deltas := p.feed(payload)
+	assert deltas.len == 1
+	assert deltas[0].tool_call == none
+	assert deltas[0].content == payload
+	assert !p.in_tool
+	assert p.flush().len == 0
+
+	// Partial `<tool` prefix must not be held back when has_tools == false, while `<think>` still works.
+	mut p2 := StreamParser{
+		has_tools: false
+	}
+	d1 := p2.feed('look at <tool')
+	assert d1.len == 1
+	assert d1[0].content == 'look at <tool'
+	d2 := p2.feed('_call> tag <think>secret</think>answer')
+	mut reasoning := ''
+	mut content := ''
+	for d in d2 {
+		assert d.tool_call == none
+		reasoning += d.reasoning
+		content += d.content
+	}
+	assert reasoning == 'secret'
+	assert content == '_call> tag answer'
+	assert p2.flush().len == 0
+}
+
+fn test_detect_arg_repetition_loop_and_parser_wiring() {
+	// Positive controls: period 16, 64, 128 repeated 4 consecutive times at tail.
+	pat16 := '0123456789abcdef'
+	assert detect_arg_repetition_loop(pat16.repeat(4))
+	assert detect_arg_repetition_loop('prefix noise before loop ' + pat16.repeat(4))
+
+	pat64 := make_non_repeating_chunk(77, 64)
+	assert detect_arg_repetition_loop('{"body":"' + pat64.repeat(4))
+
+	pat128 := make_non_repeating_chunk(88, 128)
+	assert detect_arg_repetition_loop(pat128.repeat(4))
+
+	// Negative controls: too short, < 4 reps, period < 16, normal non-repeating text.
+	assert !detect_arg_repetition_loop('')
+	assert !detect_arg_repetition_loop(pat16.repeat(3))
+	assert !detect_arg_repetition_loop('short_15_bytes_'.repeat(5))
+	assert !detect_arg_repetition_loop(make_non_repeating_chunk(99, 1024))
+	assert !detect_arg_repetition_loop(pat16.repeat(4) + 'X') // tail broken by non-matching byte
+
+	// Wired into StreamParser (XML open tool call): aborts/flushes cleanly without looping forever.
+	mut px := StreamParser{}
+	assert px.feed('<tool_call><function=edit><parameter=text>start ').len == 0
+	assert px.in_tool
+	loop_unit := 'repeat_this_arg_chunk_0123456789'
+	assert px.feed(loop_unit).len == 0
+	assert px.feed(loop_unit).len == 0
+	assert px.feed(loop_unit).len == 0
+	flushed_x := px.feed(loop_unit)
+	assert flushed_x.len == 1
+	assert flushed_x[0].tool_call == none
+	assert flushed_x[0].content.contains(loop_unit)
+	assert !px.in_tool
+	assert px.close_scan_pos == 0
+	assert px.feed('recovered').len == 1
+
+	// Wired into StreamParser (JSON open tool call): aborts/flushes cleanly.
+	mut pj := StreamParser{}
+	assert pj.feed('<tool_call>{"name":"edit","arguments":{"text":"').len == 0
+	assert pj.in_tool
+	assert pj.feed(loop_unit.repeat(3)).len == 0
+	flushed_j := pj.feed(loop_unit)
+	assert flushed_j.len == 1
+	assert flushed_j[0].tool_call == none
+	assert flushed_j[0].content.starts_with('<tool_call>{"name":"edit"')
+	assert !pj.in_tool
+	assert pj.close_scan_pos == 0
+}
+
+fn test_normalize_tool_args_json_contract() {
+	schema := '{
+		"type": "object",
+		"properties": {
+			"count": { "type": "integer" },
+			"ratio": { "type": "number" },
+			"enabled": { "type": "boolean" },
+			"meta": { "type": "object" },
+			"tags": { "type": "array" },
+			"label": { "type": "string" }
+		}
+	}'
+	out := normalize_tool_args_json({
+		'count':   '42'
+		'ratio':   '-3.25'
+		'enabled': 'TRUE'
+		'meta':    '{"k": "v, }", "n": 1, }'
+		'tags':    '["a", "b", ]'
+		'label':   '123'
+	}, schema)
+	assert out == '{"count":42,"enabled":true,"label":"123","meta":{"k": "v, }", "n": 1 },"ratio":-3.25,"tags":["a", "b" ]}'
+
+	// Repair missing single closing brace/bracket (with trailing comma too).
+	out_repair := normalize_tool_args_json({
+		'meta': '{"a": 1,'
+		'tags': '[10, 20,'
+	}, schema)
+	assert out_repair == '{"meta":{"a": 1},"tags":[10, 20]}'
+
+	// Invalid integer/boolean/object values fall back safely to JSON-quoted strings.
+	out_bad := normalize_tool_args_json({
+		'count':   'not_an_int'
+		'enabled': 'maybe'
+		'meta':    'plain text'
+	}, schema)
+	assert out_bad == '{"count":"not_an_int","enabled":"maybe","meta":"plain text"}'
+
+	// Empty schema_json falls back safely to untyped JSON encoding.
+	out_empty := normalize_tool_args_json({
+		'a': '7'
+		'b': 'false'
+		'c': 'hello'
+	}, '')
+	assert out_empty == '{"a":7,"b":false,"c":"hello"}'
+}

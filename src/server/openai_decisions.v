@@ -1,0 +1,775 @@
+module server
+
+import cognition
+import json2
+import math
+import net.http
+import strings
+import tokenizer
+
+const oai_dec_max_questions = 400
+const oai_dec_min_choices = 2
+const oai_dec_max_choices = 255
+const oai_dec_min_levels = 2
+const oai_dec_max_levels = 10
+const oai_dec_max_parallel = 32
+
+fn oai_dec_err(status http.Status, msg string, err_type string, param string, code string) http.Response {
+	p_json := if param.len > 0 { jstr(param) } else { 'null' }
+	c_json := if code.len > 0 { jstr(code) } else { 'null' }
+	body := '{"error":{"message":${jstr(msg)},"type":${jstr(err_type)},"param":${p_json},"code":${c_json}}}'
+	return json_resp(status, body)
+}
+
+fn parse_oai_text_parts(arr []json2.Any, field_name string) !string {
+	mut sb := strings.new_builder(128)
+	for idx, item in arr {
+		pm := match item {
+			map[string]json2.Any { item }
+			else { return error('${field_name}[${idx}] must be an object') }
+		}
+		pt_any := pm['type'] or {
+			return error('${field_name}[${idx}] missing required field `type`')
+		}
+		ptype := match pt_any {
+			string { pt_any }
+			else { return error('${field_name}[${idx}].type must be a string') }
+		}
+		match ptype {
+			'input_image' {
+				return error('image inputs are not supported by this text-only model')
+			}
+			'input_text', 'text' {
+				txt_any := pm['text'] or {
+					return error('${field_name}[${idx}] missing required field `text`')
+				}
+				txt := match txt_any {
+					string { txt_any }
+					else { return error('${field_name}[${idx}].text must be a string') }
+				}
+				if sb.len > 0 {
+					sb.write_u8(`\n`)
+				}
+				sb.write_string(txt)
+			}
+			'input_json' {
+				data_any := pm['data'] or {
+					return error('${field_name}[${idx}] missing required field `data`')
+				}
+				if sb.len > 0 {
+					sb.write_u8(`\n`)
+				}
+				sb.write_string(data_any.json_str())
+			}
+			else {
+				return error('unsupported content part type `${ptype}` in ${field_name}[${idx}]')
+			}
+		}
+	}
+	return sb.str()
+}
+
+fn format_oai_decisions_input(in_any json2.Any) !string {
+	match in_any {
+		string {
+			if in_any.trim_space().len == 0 {
+				return error('`input` must be a non-empty string or array')
+			}
+			return in_any
+		}
+		[]json2.Any {
+			if in_any.len == 0 {
+				return error('`input` array must not be empty')
+			}
+			mut sb := strings.new_builder(256)
+			for idx, item in in_any {
+				im := match item {
+					map[string]json2.Any { item }
+					else { return error('`input[${idx}]` must be an object') }
+				}
+				mut item_type := ''
+				if t_any := im['type'] {
+					item_type = match t_any {
+						string { t_any }
+						else { return error('`input[${idx}].type` must be a string') }
+					}
+				}
+				if item_type == 'input_image' {
+					return error('image inputs are not supported by this text-only model')
+				}
+				if item_type in ['function_call', 'custom_tool_call'] {
+					call_id := if cid := im['call_id'] {
+						match cid {
+							string { cid }
+							else { return error('`input[${idx}].call_id` must be a string') }
+						}
+					} else {
+						''
+					}
+					name_any := im['name'] or {
+						return error('`input[${idx}]` missing required field `name`')
+					}
+					name := match name_any {
+						string { name_any }
+						else { return error('`input[${idx}].name` must be a string') }
+					}
+					args_str := if a_any := im['arguments'] {
+						match a_any {
+							string { a_any }
+							else { a_any.json_str() }
+						}
+					} else {
+						''
+					}
+					if sb.len > 0 {
+						sb.write_u8(`\n`)
+					}
+					if call_id.len > 0 {
+						sb.write_string('[${item_type} name=${name} call_id=${call_id}]\n')
+					} else {
+						sb.write_string('[${item_type} name=${name}]\n')
+					}
+					sb.write_string(args_str)
+					continue
+				}
+				if item_type in ['function_call_output', 'custom_tool_call_output'] {
+					call_id := if cid := im['call_id'] {
+						match cid {
+							string { cid }
+							else { return error('`input[${idx}].call_id` must be a string') }
+						}
+					} else {
+						''
+					}
+					out_any := im['output'] or {
+						return error('`input[${idx}]` missing required field `output`')
+					}
+					out_str := match out_any {
+						string { out_any }
+						else { out_any.json_str() }
+					}
+					if sb.len > 0 {
+						sb.write_u8(`\n`)
+					}
+					if call_id.len > 0 {
+						sb.write_string('[${item_type} call_id=${call_id}]\n')
+					} else {
+						sb.write_string('[${item_type}]\n')
+					}
+					sb.write_string(out_str)
+					continue
+				}
+				if role_any := im['role'] {
+					role := match role_any {
+						string { role_any }
+						else { return error('`input[${idx}].role` must be a string') }
+					}
+					if role !in ['user', 'assistant', 'system', 'developer'] {
+						return error('`input[${idx}].role` has invalid value `${role}`')
+					}
+					content_any := im['content'] or {
+						return error('`input[${idx}]` missing required field `content`')
+					}
+					content_txt := match content_any {
+						string {
+							content_any
+						}
+						[]json2.Any {
+							parse_oai_text_parts(content_any, 'input[${idx}].content')!
+						}
+						else {
+							return error('`input[${idx}].content` must be a string or array')
+						}
+					}
+					if sb.len > 0 {
+						sb.write_u8(`\n`)
+					}
+					sb.write_string('[${role}]\n')
+					sb.write_string(content_txt)
+					continue
+				}
+				return error('`input[${idx}]` must specify a valid `role` or tool call `type`')
+			}
+			res := sb.str()
+			if res.trim_space().len == 0 {
+				return error('`input` rendered to empty text')
+			}
+			return res
+		}
+		else {
+			return error('`input` must be a string or array')
+		}
+	}
+}
+
+struct OaiDecisionChoice {
+	value_json string
+	display    string
+	desc       string
+}
+
+struct OaiDecisionLevel {
+	label string
+	desc  string
+}
+
+struct OaiDecisionQuestion {
+	qtype        string
+	name         string
+	instructions string
+	choices      []OaiDecisionChoice
+	levels       []OaiDecisionLevel
+}
+
+struct OaiDecisionEvalResult {
+	answer_json  string
+	input_tokens int
+	err_msg      string
+}
+
+fn parse_oai_choice_value(val_any json2.Any, q_idx int, c_idx int) !(string, string) {
+	match val_any {
+		string {
+			if val_any.trim_space().len == 0 {
+				return error('questions[${q_idx}].choices[${c_idx}].value must be non-empty')
+			}
+			return jstr(val_any), val_any
+		}
+		bool {
+			s := if val_any { 'true' } else { 'false' }
+			return s, s
+		}
+		int {
+			s := val_any.str()
+			return s, s
+		}
+		i64 {
+			s := val_any.str()
+			return s, s
+		}
+		u64 {
+			s := val_any.str()
+			return s, s
+		}
+		f64 {
+			if math.is_nan(val_any) || math.is_inf(val_any, 0) {
+				return error('questions[${q_idx}].choices[${c_idx}].value must be finite')
+			}
+			s := '${val_any}'
+			return s, s
+		}
+		f32 {
+			if math.is_nan(f64(val_any)) || math.is_inf(f64(val_any), 0) {
+				return error('questions[${q_idx}].choices[${c_idx}].value must be finite')
+			}
+			s := '${val_any}'
+			return s, s
+		}
+		else {
+			return error('questions[${q_idx}].choices[${c_idx}].value must be a string, boolean, or number')
+		}
+	}
+}
+
+fn parse_oai_decisions_questions(q_any json2.Any) ![]OaiDecisionQuestion {
+	q_arr := match q_any {
+		[]json2.Any { q_any }
+		else { return error('`questions` must be an array') }
+	}
+	if q_arr.len == 0 {
+		return error('`questions` must contain at least 1 question')
+	}
+	if q_arr.len > oai_dec_max_questions {
+		return error('`questions` exceeds maximum of ${oai_dec_max_questions}')
+	}
+	mut out := []OaiDecisionQuestion{cap: q_arr.len}
+	for q_idx, item in q_arr {
+		qm := match item {
+			map[string]json2.Any { item }
+			else { return error('questions[${q_idx}] must be an object') }
+		}
+		qt_any := qm['type'] or {
+			return error('questions[${q_idx}] missing required field `type`')
+		}
+		qtype := match qt_any {
+			string { qt_any }
+			else { return error('questions[${q_idx}].type must be a string') }
+		}
+		if qtype !in ['predicate', 'choice', 'score'] {
+			return error('questions[${q_idx}].type `${qtype}` is invalid (expected predicate, choice, or score)')
+		}
+		mut qname := ''
+		if n_any := qm['name'] {
+			match n_any {
+				string { qname = n_any }
+				json2.Null {}
+				else { return error('questions[${q_idx}].name must be a string') }
+			}
+		}
+		inst_any := qm['instructions'] or {
+			return error('questions[${q_idx}] missing required field `instructions`')
+		}
+		inst := match inst_any {
+			string {
+				inst_any
+			}
+			[]json2.Any {
+				parse_oai_text_parts(inst_any, 'questions[${q_idx}].instructions')!
+			}
+			else {
+				return error('questions[${q_idx}].instructions must be a string or array')
+			}
+		}
+		if inst.trim_space().len == 0 {
+			return error('questions[${q_idx}].instructions must be non-empty')
+		}
+
+		match qtype {
+			'predicate' {
+				out << OaiDecisionQuestion{
+					qtype:        qtype
+					name:         qname
+					instructions: inst
+				}
+			}
+			'choice' {
+				ch_any := qm['choices'] or {
+					return error('questions[${q_idx}] missing required field `choices`')
+				}
+				ch_arr := match ch_any {
+					[]json2.Any { ch_any }
+					else { return error('questions[${q_idx}].choices must be an array') }
+				}
+				if ch_arr.len < oai_dec_min_choices || ch_arr.len > oai_dec_max_choices {
+					return error('questions[${q_idx}].choices must have between ${oai_dec_min_choices} and ${oai_dec_max_choices} items (got ${ch_arr.len})')
+				}
+				mut choices := []OaiDecisionChoice{cap: ch_arr.len}
+				for c_idx, c_item in ch_arr {
+					match c_item {
+						string {
+							if c_item.trim_space().len == 0 {
+								return error('questions[${q_idx}].choices[${c_idx}] must be non-empty')
+							}
+							choices << OaiDecisionChoice{
+								value_json: jstr(c_item)
+								display:    c_item
+								desc:       ''
+							}
+						}
+						map[string]json2.Any {
+							v_any := c_item['value'] or {
+								return error('questions[${q_idx}].choices[${c_idx}] missing required field `value`')
+							}
+							vj, vd := parse_oai_choice_value(v_any, q_idx, c_idx)!
+							mut desc := ''
+							if d_any := c_item['description'] {
+								match d_any {
+									string { desc = d_any }
+									json2.Null {}
+									else { return error('questions[${q_idx}].choices[${c_idx}].description must be a string') }
+								}
+							}
+							choices << OaiDecisionChoice{
+								value_json: vj
+								display:    vd
+								desc:       desc
+							}
+						}
+						else {
+							return error('questions[${q_idx}].choices[${c_idx}] must be a string or object')
+						}
+					}
+				}
+				out << OaiDecisionQuestion{
+					qtype:        qtype
+					name:         qname
+					instructions: inst
+					choices:      choices
+				}
+			}
+			else {
+				// score
+				lv_any := qm['levels'] or {
+					return error('questions[${q_idx}] missing required field `levels`')
+				}
+				lv_arr := match lv_any {
+					[]json2.Any { lv_any }
+					else { return error('questions[${q_idx}].levels must be an array') }
+				}
+				if lv_arr.len < oai_dec_min_levels || lv_arr.len > oai_dec_max_levels {
+					return error('questions[${q_idx}].levels must have between ${oai_dec_min_levels} and ${oai_dec_max_levels} items (got ${lv_arr.len})')
+				}
+				mut levels := []OaiDecisionLevel{cap: lv_arr.len}
+				for l_idx, l_item in lv_arr {
+					match l_item {
+						string {
+							if l_item.trim_space().len == 0 {
+								return error('questions[${q_idx}].levels[${l_idx}] must be non-empty')
+							}
+							levels << OaiDecisionLevel{
+								label: l_item
+								desc:  ''
+							}
+						}
+						map[string]json2.Any {
+							mut label := ''
+							if lb_any := l_item['label'] {
+								match lb_any {
+									string { label = lb_any }
+									json2.Null {}
+									else { return error('questions[${q_idx}].levels[${l_idx}].label must be a string') }
+								}
+							}
+							mut desc := ''
+							if d_any := l_item['description'] {
+								match d_any {
+									string { desc = d_any }
+									json2.Null {}
+									else { return error('questions[${q_idx}].levels[${l_idx}].description must be a string') }
+								}
+							}
+							if label.trim_space().len == 0 {
+								if desc.trim_space().len > 0 {
+									label = desc
+								} else {
+									return error('questions[${q_idx}].levels[${l_idx}] missing non-empty `label`')
+								}
+							}
+							levels << OaiDecisionLevel{
+								label: label
+								desc:  desc
+							}
+						}
+						else {
+							return error('questions[${q_idx}].levels[${l_idx}] must be a string or object')
+						}
+					}
+				}
+				out << OaiDecisionQuestion{
+					qtype:        qtype
+					name:         qname
+					instructions: inst
+					levels:       levels
+				}
+			}
+		}
+	}
+	return out
+}
+
+fn (mut h Handler) eval_oai_decision_question(shared_prefix string, q OaiDecisionQuestion) OaiDecisionEvalResult {
+	mut pb := strings.new_builder(shared_prefix.len + 256)
+	// Place shared_prefix FIRST so RadixTree caches the `input` KV pages across all questions.
+	pb.write_string(shared_prefix)
+	pb.write_string('Question:\n')
+	pb.write_string(q.instructions)
+	pb.write_u8(`\n`)
+
+	name_field := if q.name.len > 0 { ',"name":${jstr(q.name)}' } else { '' }
+
+	match q.qtype {
+		'predicate' {
+			pb.write_string('Answer with Yes or No:')
+			prompt := tokenizer.render_chat_prompt([
+				tokenizer.ChatMessage{
+					role:    'user'
+					content: pb.str()
+				},
+			], []tokenizer.ChatTool{}, false, false, '')
+
+			mut cand_ids := []u32{}
+			mut is_yes := []bool{}
+			mut seen_t := map[u32]bool{}
+			for tok_s in ['Yes', 'yes'] {
+				ids := h.encode_prompt(tok_s)
+				if ids.len > 0 && ids[0] !in seen_t {
+					seen_t[ids[0]] = true
+					cand_ids << ids[0]
+					is_yes << true
+				}
+			}
+			for tok_s in ['No', 'no'] {
+				ids := h.encode_prompt(tok_s)
+				if ids.len > 0 && ids[0] !in seen_t {
+					seen_t[ids[0]] = true
+					cand_ids << ids[0]
+					is_yes << false
+				}
+			}
+			logits, in_toks, _, _ := h.run_decision_logits(prompt, cand_ids) or {
+				return OaiDecisionEvalResult{
+					err_msg: '${err}'
+				}
+			}
+			mut yes_vals := []f64{}
+			mut no_vals := []f64{}
+			for i := 0; i < logits.len && i < is_yes.len; i++ {
+				if is_yes[i] {
+					yes_vals << f64(logits[i])
+				} else {
+					no_vals << f64(logits[i])
+				}
+			}
+			lse_yes := s1_log_sum_exp(yes_vals)
+			lse_no := s1_log_sum_exp(no_vals)
+			mx := if lse_yes > lse_no { lse_yes } else { lse_no }
+			ey := sanitize_f64(math.exp(lse_yes - mx))
+			en := sanitize_f64(math.exp(lse_no - mx))
+			mut p_true := if ey + en > 0.0 { sanitize_f64(ey / (ey + en)) } else { 0.5 }
+			if p_true < 0.0 {
+				p_true = 0.0
+			} else if p_true > 1.0 {
+				p_true = 1.0
+			}
+			return OaiDecisionEvalResult{
+				answer_json:  '{"type":"predicate"${name_field},"probability":${p_true:.6f}}'
+				input_tokens: in_toks
+			}
+		}
+		'choice' {
+			markers, cand_ids := h.build_choice_markers(q.choices.len) or {
+				return OaiDecisionEvalResult{
+					err_msg: '${err}'
+				}
+			}
+			pb.write_string('Choices:\n')
+			for i, c in q.choices {
+				if c.desc.len > 0 {
+					pb.write_string('${markers[i]}: ${c.display} — ${c.desc}\n')
+				} else {
+					pb.write_string('${markers[i]}: ${c.display}\n')
+				}
+			}
+			pb.write_string('Answer with the single marker:')
+			prompt := tokenizer.render_chat_prompt([
+				tokenizer.ChatMessage{
+					role:    'user'
+					content: pb.str()
+				},
+			], []tokenizer.ChatTool{}, false, false, '')
+
+			logits, in_toks, _, _ := h.run_decision_logits(prompt, cand_ids) or {
+				return OaiDecisionEvalResult{
+					err_msg: '${err}'
+				}
+			}
+			probs, best_idx, conf := s1_softmax_and_confidence(logits)
+			mut probs_sb := strings.new_builder(128)
+			probs_sb.write_u8(`[`)
+			for i, c in q.choices {
+				if i > 0 {
+					probs_sb.write_u8(`,`)
+				}
+				p := if i < probs.len { probs[i] } else { 0.0 }
+				probs_sb.write_string('{"value":${c.value_json},"probability":${p:.6f}}')
+			}
+			probs_sb.write_u8(`]`)
+			chosen_json := if best_idx < q.choices.len {
+				q.choices[best_idx].value_json
+			} else {
+				q.choices[0].value_json
+			}
+			return OaiDecisionEvalResult{
+				answer_json:  '{"type":"choice"${name_field},"choice":${chosen_json},"probabilities":${probs_sb.str()},"confidence":${conf:.6f}}'
+				input_tokens: in_toks
+			}
+		}
+		else {
+			// score
+			pb.write_string('Scale:\n')
+			mut cand_ids := []u32{cap: q.levels.len}
+			for i, lv in q.levels {
+				if lv.desc.len > 0 && lv.desc != lv.label {
+					pb.write_string('${i}: ${lv.label} — ${lv.desc}\n')
+				} else {
+					pb.write_string('${i}: ${lv.label}\n')
+				}
+				ids := h.encode_prompt('${i}')
+				cand_ids << if ids.len > 0 { ids[0] } else { u32(i + 1) }
+			}
+			pb.write_string('Answer with a single digit from 0 to ${q.levels.len - 1}:')
+			prompt := tokenizer.render_chat_prompt([
+				tokenizer.ChatMessage{
+					role:    'user'
+					content: pb.str()
+				},
+			], []tokenizer.ChatTool{}, false, false, '')
+
+			logits, in_toks, _, _ := h.run_decision_logits(prompt, cand_ids) or {
+				return OaiDecisionEvalResult{
+					err_msg: '${err}'
+				}
+			}
+			probs, _, conf := s1_softmax_and_confidence(logits)
+			mut expected_score := 0.0
+			mut probs_sb := strings.new_builder(128)
+			probs_sb.write_u8(`[`)
+			for i, lv in q.levels {
+				if i > 0 {
+					probs_sb.write_u8(`,`)
+				}
+				p := if i < probs.len { sanitize_f64(probs[i]) } else { 0.0 }
+				expected_score += f64(i) * p
+				probs_sb.write_string('{"value":${i},"label":${jstr(lv.label)},"probability":${p:.6f}}')
+			}
+			expected_score = sanitize_f64(expected_score)
+			probs_sb.write_u8(`]`)
+			return OaiDecisionEvalResult{
+				answer_json:  '{"type":"score"${name_field},"score":${expected_score:.6f},"probabilities":${probs_sb.str()},"confidence":${sanitize_f64(conf):.6f}}'
+				input_tokens: in_toks
+			}
+		}
+	}
+}
+
+fn (mut h Handler) handle_openai_decisions(req http.Request) http.Response {
+	if req.method != .post {
+		return oai_dec_err(.method_not_allowed, 'POST required on /v1/decisions', 'invalid_request_error',
+			'', 'method_not_allowed')
+	}
+	decoded := json2.decode[json2.Any](req.data) or {
+		return oai_dec_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '',
+			'invalid_json')
+	}
+	req_map := match decoded {
+		map[string]json2.Any { decoded }
+		else {
+			return oai_dec_err(.bad_request, 'Request body must be a JSON object', 'invalid_request_error',
+				'', 'invalid_json')
+		}
+	}
+
+	cfg := h.cfg_store.snapshot()
+	mut resolved_model := cfg.served_name
+	if mo := req_map['model'] {
+		match mo {
+			string {
+				if mo.trim_space().len == 0 {
+					return oai_dec_err(.bad_request, '`model` must be a non-empty string',
+						'invalid_request_error', 'model', 'invalid_model')
+				}
+				if mo == cfg.served_name || mo == 'gpt-6-luna' {
+					resolved_model = cfg.served_name
+				} else {
+					return oai_dec_err(.not_found, 'The model `${mo}` does not exist',
+						'invalid_request_error', 'model', 'model_not_found')
+				}
+			}
+			json2.Null {}
+			else {
+				return oai_dec_err(.bad_request, '`model` must be a string', 'invalid_request_error',
+					'model', 'invalid_type')
+			}
+		}
+	}
+
+	in_any := req_map['input'] or {
+		return oai_dec_err(.bad_request, 'Missing required parameter: `input`', 'invalid_request_error',
+			'input', 'missing_required_parameter')
+	}
+	formatted_input := format_oai_decisions_input(in_any) or {
+		return oai_dec_err(.bad_request, '${err}', 'invalid_request_error', 'input', 'invalid_value')
+	}
+
+	q_any := req_map['questions'] or {
+		return oai_dec_err(.bad_request, 'Missing required parameter: `questions`', 'invalid_request_error',
+			'questions', 'missing_required_parameter')
+	}
+	questions := parse_oai_decisions_questions(q_any) or {
+		return oai_dec_err(.bad_request, '${err}', 'invalid_request_error', 'questions',
+			'invalid_value')
+	}
+
+	shared_prefix := 'Input:\n${formatted_input}\n\n'
+
+	radix_before := if h.opts.infer_fn == none && h.sched != unsafe { nil } {
+		h.sched.radix_prefix_tokens_atomic()
+	} else {
+		u64(0)
+	}
+
+	mut results := []OaiDecisionEvalResult{len: questions.len}
+	// Evaluate question 0 first to warm the shared `input` prefix in RadixTree.
+	results[0] = h.eval_oai_decision_question(shared_prefix, questions[0])
+
+	// Bounded parallel fan-out for questions[1..] in batches of up to min(max_batch_size, 32).
+	if questions.len > 1 {
+		mut batch_cap := cfg.max_batch_size
+		if batch_cap <= 0 || batch_cap > oai_dec_max_parallel {
+			batch_cap = oai_dec_max_parallel
+		}
+		mut start_idx := 1
+		for start_idx < questions.len {
+			mut end_idx := start_idx + batch_cap
+			if end_idx > questions.len {
+				end_idx = questions.len
+			}
+			mut threads := []thread OaiDecisionEvalResult{cap: end_idx - start_idx}
+			for i := start_idx; i < end_idx; i++ {
+				q_item := questions[i]
+				mut h_ptr := &h
+				threads << spawn fn [mut h_ptr, shared_prefix, q_item] () OaiDecisionEvalResult {
+					return h_ptr.eval_oai_decision_question(shared_prefix, q_item)
+				}()
+			}
+			for offset, th in threads {
+				results[start_idx + offset] = th.wait()
+			}
+			start_idx = end_idx
+		}
+	}
+
+	radix_after := if h.opts.infer_fn == none && h.sched != unsafe { nil } {
+		h.sched.radix_prefix_tokens_atomic()
+	} else {
+		radix_before
+	}
+
+	mut total_in := 0
+	mut ans_sb := strings.new_builder(256)
+	ans_sb.write_u8(`[`)
+	for i, r in results {
+		if r.err_msg.len > 0 {
+			if r.err_msg.contains('overloaded') {
+				return oai_dec_err(.service_unavailable, 'Scheduler capacity exceeded',
+					'server_error', '', 'overloaded')
+			}
+			return oai_dec_err(.internal_server_error, 'Decision evaluation failed for question ${i}: ${r.err_msg}',
+				'server_error', '', 'internal_error')
+		}
+		total_in += r.input_tokens
+		if i > 0 {
+			ans_sb.write_u8(`,`)
+		}
+		ans_sb.write_string(r.answer_json)
+	}
+	ans_sb.write_u8(`]`)
+
+	// Report actual RadixTree prefix-cache hits observed during this request (or 0 if none).
+	mut cached_toks := if radix_after > radix_before {
+		int(radix_after - radix_before)
+	} else {
+		0
+	}
+	if cached_toks > total_in {
+		cached_toks = total_in
+	}
+	cache_write_toks := if cached_toks > 0 && results.len > 0 {
+		if results[0].input_tokens < total_in - cached_toks {
+			results[0].input_tokens
+		} else {
+			total_in - cached_toks
+		}
+	} else {
+		0
+	}
+
+	dec_id := h.next_hex_id('dec')
+	body := '{"id":${jstr(dec_id)},"object":"decision","model":${jstr(resolved_model)},"answers":${ans_sb.str()},"usage":{"input_tokens":${total_in},"input_tokens_details":{"cached_tokens":${cached_toks},"cache_write_tokens":${cache_write_toks}},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":${total_in}}}'
+
+	budget := h.compute_budget_for_request(total_in, cognition.SamplerParams{ max_tokens: 1 },
+		false, RequestForwardExtras{
+		is_decision_only: true
+	})
+	return with_budget_headers(json_resp(.ok, body), budget)
+}

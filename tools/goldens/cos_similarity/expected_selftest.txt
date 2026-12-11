@@ -1,0 +1,15 @@
+SELFTEST ok  identical_f32
+SELFTEST ok  orthogonal_zero
+SELFTEST ok  antiparallel_neg1
+SELFTEST ok  f16_vs_f32_roundtrip
+SELFTEST ok  nan_forces_fail
+SELFTEST ok  mixed_rows_below_count
+SELFTEST ok  zero_vectors_equal
+SELFTEST ok  empty_guard
+SELFTEST ok  inf_forces_fail
+SELFTEST ok  f16_subnormal_decode
+embedding[0:4]	rows=1	min_cos=1.000000e+00	mean_cos=1.000000e+00	below=0	bad=0	thr=9.99e-01	PASS
+SELFTEST ok  json_embedding_pair_pass
+embedding[0:3]	rows=1	min_cos=nan	mean_cos=nan	below=0	bad=1	thr=9.99e-01	FAIL
+SELFTEST ok  json_null_forces_fail
+SELFTEST_RESULT ok=12/12

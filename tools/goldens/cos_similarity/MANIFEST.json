@@ -1,0 +1,22 @@
+{
+  "tool": "cos_similarity",
+  "source": "tools/cos_similarity.v",
+  "build": "v -prod -o /tmp/cos_similarity tools/cos_similarity.v",
+  "cases": [
+    { "id": "selftest", "args": ["--selftest"], "expected": "expected_selftest.txt", "rc": 0 },
+    { "id": "pair_clean", "input": "evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/clean_ref.f16", "args": ["evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/clean_cand.f16", "--dim", "2"], "expected": "expected_pair_clean.txt", "rc": 0 },
+    { "id": "pair_poison", "input": "evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/poison_ref.f16", "args": ["evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/poison_cand.f16", "--dim", "2"], "expected": "expected_pair_poison.txt", "rc": 1 },
+    { "id": "pair_thr", "input": "evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/clean_ref.f16", "args": ["evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/clean_cand.f16", "--dim", "2", "--threshold", "0.9999"], "expected": "expected_pair_thr.txt", "rc": 0 },
+    { "id": "dirpair", "input": "evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/dirpair_ref", "args": ["evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/dirpair_cand", "--dim", "2"], "expected": "expected_dirpair.txt", "rc": 1 },
+    { "id": "json_pass", "input": "evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/embed_ref.json", "args": ["evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/embed_cand.json", "--json"], "expected": "expected_json_pass.txt", "rc": 0 },
+    { "id": "json_nan", "input": "evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/embed_ref.json", "args": ["evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/embed_nan.json", "--json"], "expected": "expected_json_nan.txt", "rc": 1 },
+    { "id": "usage", "args": [], "expected": "expected_usage.txt", "rc": 2 },
+    { "id": "missing", "args": ["evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/nope_a.f16", "evidence/fixtures/20261209T0040Z_cos-similarity-vectors/payload/nope_b.f16", "--dim", "2"], "expected": "expected_missing.txt", "rc": 2 }
+  ],
+  "case_input_note": "All case inputs are tracked synthetic fixtures under evidence/fixtures/20261209T0040Z_cos-similarity-vectors/ (manifest.json pins fixture shas + semantics). Bulk capture data stays out of git per Human ruling 2026-12-09 08:2x+08.",
+  "verification_basis": {
+    "known_answer": "New tool (no Python-era predecessor stdout). Certification = in-binary --selftest 12/12 (orthogonal/antiparallel/roundtrip/qNaN/+Inf/subnormal/empty-guard/JSON-prefix/JSON-null cases with hand-computed expected values) + byte-exact battery over known-answer fixtures (f16 roundtrip values enumerated in fixture manifest).",
+    "real_data_smoke": "boot-#5 taps: finite L0 bin self-pair PASS (rows=264192); poisoned L20 bin self-pair explicit FAIL bad=43008, rc propagation and dir-pair mode verified 2026-12-09 (details in fixture manifest)."
+  },
+  "freeze": "expected_*.txt frozen from binary 3b7a40e66d38586b (v -prod) 2026-12-09T00:45Z-ish; source sha 1c0f5621ca512b42."
+}

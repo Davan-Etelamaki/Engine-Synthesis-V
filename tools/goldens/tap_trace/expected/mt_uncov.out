@@ -1,0 +1,2 @@
+MODE GOLDEN windows=1 golden_segments=1 (ordinal pairing)
+NOTE w0 in_norm@0: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool

@@ -1,0 +1,2 @@
+usage: trace_receipt.v <prefix>_cuda_api_sum.csv [--tokens N] [--kern CSV...]
+trace_receipt.v: error: unrecognized argument: tools/goldens/trace_receipt/inputs/plain.csv

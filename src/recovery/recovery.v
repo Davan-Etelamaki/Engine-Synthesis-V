@@ -1,0 +1,202 @@
+module recovery
+
+import draft
+import os
+import sync
+
+pub enum FaultAction {
+	reap_job
+	quarantine_store
+	reset_cuda_graph
+	graceful_drain
+}
+
+pub struct FaultRecord {
+pub:
+	job_id  int
+	stage   string
+	message string
+	action  FaultAction
+}
+
+pub struct RecoveryStats {
+pub:
+	total_faults     int
+	job_faults       int
+	mmap_quarantines int
+	graph_resets     int
+	eager_fallback   bool
+	quarantined_jobs int
+}
+
+pub struct RecoveryManager {
+pub:
+	backup_dir string = '/tmp/es_quarantine'
+pub mut:
+	faults           []FaultRecord
+	quarantined_jobs map[int]FaultRecord
+	eager_fallback   bool
+	graph_resets     int
+	mmap_quarantines int
+	job_faults       int
+	mu               &sync.Mutex = sync.new_mutex()
+}
+
+pub fn new_recovery_manager(backup_dir string) RecoveryManager {
+	dir := if backup_dir.trim_space().len > 0 { backup_dir } else { '/tmp/es_quarantine' }
+	return RecoveryManager{
+		backup_dir: dir
+		faults: []FaultRecord{}
+		quarantined_jobs: map[int]FaultRecord{}
+		mu: sync.new_mutex()
+	}
+}
+
+pub fn quarantine_corrupt_file(path string, backup_dir string) !string {
+	if !os.exists(path) {
+		return error('missing target to quarantine: ${path}')
+	}
+	os.mkdir_all(backup_dir)!
+	base := os.join_path(backup_dir, os.file_name(path) + '.corrupt')
+	mut dst := base
+	mut suffix := 1
+	for os.exists(dst) {
+		dst = '${base}.${suffix}'
+		suffix++
+	}
+	os.mv(path, dst)!
+	return dst
+}
+
+pub fn decide_recovery(stage string) FaultAction {
+	return match stage {
+		'cuda_graph_capture' { .reset_cuda_graph }
+		'mmap_store_load' { .quarantine_store }
+		'shutdown' { .graceful_drain }
+		else { .reap_job }
+	}
+}
+
+pub const max_fault_records = 1024
+
+fn (mut r RecoveryManager) append_fault_locked(rec FaultRecord) {
+	if r.faults.len >= max_fault_records {
+		drop := r.faults.len - max_fault_records + 1
+		r.faults = r.faults[drop..].clone()
+	}
+	r.faults << rec
+}
+
+pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, message string) FaultRecord {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	rec := FaultRecord{
+		job_id: job_id
+		stage: stage
+		message: message
+		action: decide_recovery(stage)
+	}
+	r.append_fault_locked(rec)
+	if job_id >= 0 {
+		r.quarantined_jobs[job_id] = rec
+	}
+	r.job_faults++
+	return rec
+}
+
+pub fn (mut r RecoveryManager) is_job_quarantined(job_id int) bool {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	return job_id in r.quarantined_jobs
+}
+
+pub fn (mut r RecoveryManager) clear_job_fault(job_id int) {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	r.quarantined_jobs.delete(job_id)
+}
+
+pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int) !(string, draft.MmapStore) {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	mut quarantined := ''
+	if os.exists(path) {
+		quarantined = quarantine_corrupt_file(path, r.backup_dir)!
+	}
+	r.mmap_quarantines++
+	r.append_fault_locked(FaultRecord{
+		job_id: -1
+		stage: 'mmap_store_load'
+		message: 'quarantined ${path} -> ${quarantined}'
+		action: .quarantine_store
+	})
+	store := draft.open_mmap_file(path, cap)!
+	return quarantined, store
+}
+
+pub fn (mut r RecoveryManager) handle_graph_capture_failure(err_msg string) FaultRecord {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	r.eager_fallback = true
+	r.graph_resets++
+	rec := FaultRecord{
+		job_id: -1
+		stage: 'cuda_graph_capture'
+		message: err_msg
+		action: .reset_cuda_graph
+	}
+	r.append_fault_locked(rec)
+	return rec
+}
+
+pub fn (mut r RecoveryManager) is_eager_fallback() bool {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	return r.eager_fallback
+}
+
+pub fn (mut r RecoveryManager) clear_eager_fallback() {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	r.eager_fallback = false
+}
+
+pub fn (mut r RecoveryManager) recent_faults(limit int) []FaultRecord {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	if limit <= 0 || r.faults.len <= limit {
+		return r.faults.clone()
+	}
+	return r.faults[r.faults.len - limit..].clone()
+}
+
+pub fn (mut r RecoveryManager) stats() RecoveryStats {
+	r.mu.@lock()
+	defer {
+		r.mu.unlock()
+	}
+	return RecoveryStats{
+		total_faults: r.faults.len
+		job_faults: r.job_faults
+		mmap_quarantines: r.mmap_quarantines
+		graph_resets: r.graph_resets
+		eager_fallback: r.eager_fallback
+		quarantined_jobs: r.quarantined_jobs.len
+	}
+}

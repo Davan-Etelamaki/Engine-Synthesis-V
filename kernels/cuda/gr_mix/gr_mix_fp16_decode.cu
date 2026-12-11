@@ -1,0 +1,399 @@
+#include "gr_mix_common.cuh"
+
+namespace {
+
+__global__ void gr_norm_streams_to_f16_kernel(
+    const float* __restrict__ streams_f32,
+    const half* __restrict__ hc_norm_w,
+    half* __restrict__ norm_s_f16,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    float rms_eps)
+{
+    __shared__ float sh_warps[32];
+    int h = (int)blockIdx.x;
+    int r = (int)blockIdx.y;
+    if (h >= hc_mult) return;
+
+    int tid = (int)threadIdx.x;
+    int num_warps = (blockDim.x + 31) >> 5;
+    int64_t offset = ((int64_t)r * hc_mult + h) * hidden_dim;
+    const float* s_ptr = streams_f32 + offset;
+    const half* nw_ptr = hc_norm_w ? (hc_norm_w + (int64_t)h * hidden_dim) : nullptr;
+    half* dst_base = norm_s_f16;
+    half* dst_ptr = dst_base + offset;
+
+    bool vec4_s = ((hidden_dim & 3) == 0) && ((reinterpret_cast<uintptr_t>(s_ptr) & 15) == 0);
+    gr_pdl_wait();
+    float sq = 0.0f;
+    if (vec4_s) {
+        const float4* s4 = reinterpret_cast<const float4*>(s_ptr);
+        int d4_lim = hidden_dim >> 2;
+        for (int c = tid; c < d4_lim; c += blockDim.x) {
+            float4 v = s4[c];
+            sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+        }
+    } else {
+        for (int d = tid; d < hidden_dim; d += blockDim.x) {
+            float v = s_ptr[d];
+            sq = fmaf(v, v, sq);
+        }
+    }
+    float total_sq = gr_block_sum(sq, sh_warps, num_warps);
+    float rmr = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
+
+    bool vec8_ok = ((hidden_dim & 7) == 0) &&
+                   ((reinterpret_cast<uintptr_t>(s_ptr) & 15) == 0) &&
+                   ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0) &&
+                   (!nw_ptr || ((reinterpret_cast<uintptr_t>(nw_ptr) & 15) == 0));
+
+    if (vec8_ok) {
+        const float4* s4 = reinterpret_cast<const float4*>(s_ptr);
+        const uint4* nw8 = nw_ptr ? reinterpret_cast<const uint4*>(nw_ptr) : nullptr;
+        uint4* dst8 = reinterpret_cast<uint4*>(dst_ptr);
+        int d8_lim = hidden_dim >> 3;
+        for (int c = tid; c < d8_lim; c += blockDim.x) {
+            float4 v0 = s4[c << 1];
+            float4 v1 = s4[(c << 1) + 1];
+            half2 h0, h1, h2, h3;
+            if (nw8) {
+                uint4 nv = nw8[c];
+                float2 n0 = __half22float2(*reinterpret_cast<const half2*>(&nv.x));
+                float2 n1 = __half22float2(*reinterpret_cast<const half2*>(&nv.y));
+                float2 n2 = __half22float2(*reinterpret_cast<const half2*>(&nv.z));
+                float2 n3 = __half22float2(*reinterpret_cast<const half2*>(&nv.w));
+                h0 = __floats2half2_rn(v0.x * rmr * (1.0f + n0.x), v0.y * rmr * (1.0f + n0.y));
+                h1 = __floats2half2_rn(v0.z * rmr * (1.0f + n1.x), v0.w * rmr * (1.0f + n1.y));
+                h2 = __floats2half2_rn(v1.x * rmr * (1.0f + n2.x), v1.y * rmr * (1.0f + n2.y));
+                h3 = __floats2half2_rn(v1.z * rmr * (1.0f + n3.x), v1.w * rmr * (1.0f + n3.y));
+            } else {
+                h0 = __floats2half2_rn(v0.x * rmr, v0.y * rmr);
+                h1 = __floats2half2_rn(v0.z * rmr, v0.w * rmr);
+                h2 = __floats2half2_rn(v1.x * rmr, v1.y * rmr);
+                h3 = __floats2half2_rn(v1.z * rmr, v1.w * rmr);
+            }
+            uint4 out;
+            out.x = *reinterpret_cast<const uint32_t*>(&h0);
+            out.y = *reinterpret_cast<const uint32_t*>(&h1);
+            out.z = *reinterpret_cast<const uint32_t*>(&h2);
+            out.w = *reinterpret_cast<const uint32_t*>(&h3);
+            dst8[c] = out;
+        }
+    } else {
+        for (int d = tid; d < hidden_dim; d += blockDim.x) {
+            float nw = nw_ptr ? (1.0f + __half2float(nw_ptr[d])) : 1.0f;
+            dst_ptr[d] = __float2half_rn(s_ptr[d] * rmr * nw);
+        }
+    }
+    gr_pdl_trigger();
+}
+
+__global__ __launch_bounds__(128) void gr_mix_down_splitk_f16_kernel(
+    const half* __restrict__ down_w,
+    const half* __restrict__ inject_w,
+    float* __restrict__ post_out,
+    float* __restrict__ t_out,
+    int32_t k_dim,
+    int32_t hc_mult,
+    int32_t lowrank,
+    int32_t total_m,
+    float inv_hc,
+    GrStaticBufs bufs)
+{
+    int warp = (int)(threadIdx.x >> 5);
+    int lane = (int)(threadIdx.x & 31);
+    int num_warps = (int)(blockDim.x >> 5);
+    int j = (int)blockIdx.x * num_warps + warp;
+    int sk = (int)blockIdx.y;
+    int r = (int)blockIdx.z;
+    gr_pdl_wait();
+    if (j < total_m) {
+        const half* s_row = bufs.norm_s_f16 + (int64_t)r * k_dim;
+        const half* w_row = (j < lowrank)
+            ? (down_w + (int64_t)j * k_dim)
+            : (inject_w + (int64_t)(j - lowrank) * k_dim);
+
+        float f_acc = 0.0f;
+        bool vec8_ok = ((k_dim & 7) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(s_row) & 15) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(w_row) & 15) == 0);
+        if (vec8_ok) {
+            int k8 = k_dim >> 3;
+            int chunk = (k8 + GR_DECODE_SPLIT_K - 1) / GR_DECODE_SPLIT_K;
+            int c_start = sk * chunk;
+            int c_end = c_start + chunk;
+            if (c_end > k8) c_end = k8;
+
+            const uint4* s8 = reinterpret_cast<const uint4*>(s_row);
+            const uint4* w8 = reinterpret_cast<const uint4*>(w_row);
+            half2 z = __float2half2_rn(0.0f);
+            half2 acc0 = z, acc1 = z, acc2 = z, acc3 = z;
+            int it = 0;
+            int c = c_start + lane;
+            for (; c + 32 < c_end; c += 64) {
+                uint4 sv0 = s8[c];
+                uint4 wv0 = __ldcs(w8 + c);
+                uint4 sv1 = s8[c + 32];
+                uint4 wv1 = __ldcs(w8 + c + 32);
+                acc0 = __hfma2(*reinterpret_cast<const half2*>(&sv0.x), *reinterpret_cast<const half2*>(&wv0.x), acc0);
+                acc1 = __hfma2(*reinterpret_cast<const half2*>(&sv0.y), *reinterpret_cast<const half2*>(&wv0.y), acc1);
+                acc2 = __hfma2(*reinterpret_cast<const half2*>(&sv0.z), *reinterpret_cast<const half2*>(&wv0.z), acc2);
+                acc3 = __hfma2(*reinterpret_cast<const half2*>(&sv0.w), *reinterpret_cast<const half2*>(&wv0.w), acc3);
+                acc0 = __hfma2(*reinterpret_cast<const half2*>(&sv1.x), *reinterpret_cast<const half2*>(&wv1.x), acc0);
+                acc1 = __hfma2(*reinterpret_cast<const half2*>(&sv1.y), *reinterpret_cast<const half2*>(&wv1.y), acc1);
+                acc2 = __hfma2(*reinterpret_cast<const half2*>(&sv1.z), *reinterpret_cast<const half2*>(&wv1.z), acc2);
+                acc3 = __hfma2(*reinterpret_cast<const half2*>(&sv1.w), *reinterpret_cast<const half2*>(&wv1.w), acc3);
+                it += 2;
+                if ((it & 7) == 0) {
+                    f_acc += gr_flush_hfma2_4(acc0, acc1, acc2, acc3);
+                }
+            }
+            for (; c < c_end; c += 32) {
+                uint4 sv = s8[c];
+                uint4 wv = __ldcs(w8 + c);
+                acc0 = __hfma2(*reinterpret_cast<const half2*>(&sv.x), *reinterpret_cast<const half2*>(&wv.x), acc0);
+                acc1 = __hfma2(*reinterpret_cast<const half2*>(&sv.y), *reinterpret_cast<const half2*>(&wv.y), acc1);
+                acc2 = __hfma2(*reinterpret_cast<const half2*>(&sv.z), *reinterpret_cast<const half2*>(&wv.z), acc2);
+                acc3 = __hfma2(*reinterpret_cast<const half2*>(&sv.w), *reinterpret_cast<const half2*>(&wv.w), acc3);
+                if ((++it & 7) == 0) {
+                    f_acc += gr_flush_hfma2_4(acc0, acc1, acc2, acc3);
+                }
+            }
+            if (it & 7) {
+                f_acc += gr_flush_hfma2_4(acc0, acc1, acc2, acc3);
+            }
+        } else {
+            int chunk = (k_dim + GR_DECODE_SPLIT_K - 1) / GR_DECODE_SPLIT_K;
+            int k_start = sk * chunk;
+            int k_end = k_start + chunk;
+            if (k_end > k_dim) k_end = k_dim;
+            for (int k = k_start + lane; k < k_end; k += 32) {
+                f_acc = fmaf(__half2float(s_row[k]), __half2float(w_row[k]), f_acc);
+            }
+        }
+
+        f_acc = gr_warp_sum(f_acc);
+        if (lane == 0) {
+            int64_t row_part_off = (int64_t)r * GR_DECODE_SPLIT_K * total_m;
+            bufs.down_partials[row_part_off + (int64_t)sk * total_m + j] = f_acc;
+            __threadfence();
+            int done_idx = r * total_m + j;
+            int done = atomicAdd(&bufs.splitk_done[done_idx], 1) + 1;
+            if (done == GR_DECODE_SPLIT_K) {
+                atomicExch(&bufs.splitk_done[done_idx], 0);
+                __threadfence();
+                float dot = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < GR_DECODE_SPLIT_K; ++s) {
+                    dot += __ldcg(&bufs.down_partials[row_part_off + (int64_t)s * total_m + j]);
+                }
+                float scaled = dot * inv_hc;
+                if (j < lowrank) {
+                    float t_val = scaled / (1.0f + expf(-scaled));
+                    bufs.t_f16[(int64_t)r * lowrank + j] = __float2half_rn(t_val);
+                    if (t_out) t_out[(int64_t)r * lowrank + j] = t_val;
+                } else if (post_out) {
+                    post_out[(int64_t)r * hc_mult + (j - lowrank)] = 2.0f / (1.0f + expf(-scaled));
+                }
+            }
+        }
+    }
+    gr_pdl_trigger();
+}
+
+__global__ __launch_bounds__(64) void gr_mix_up_decode_f16_kernel(
+    const half* __restrict__ up_w,
+    half* __restrict__ mixed_f16,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    int32_t lowrank,
+    GrStaticBufs bufs)
+{
+    __shared__ alignas(16) half sh_t[GR_DECODE_MAX_M];
+    __shared__ alignas(16) half sh_out[8];
+
+    int tid = (int)threadIdx.x;
+    int r = (int)blockIdx.y;
+    const half* t_src = bufs.t_f16 + (int64_t)r * lowrank;
+    gr_pdl_wait();
+
+    if (((lowrank & 7) == 0) && ((reinterpret_cast<uintptr_t>(t_src) & 15) == 0)) {
+        int lr8 = lowrank >> 3;
+        const uint4* src8 = reinterpret_cast<const uint4*>(t_src);
+        uint4* dst8 = reinterpret_cast<uint4*>(sh_t);
+        for (int i = tid; i < lr8; i += (int)blockDim.x) {
+            dst8[i] = src8[i];
+        }
+    } else if (((lowrank & 1) == 0) && ((reinterpret_cast<uintptr_t>(t_src) & 3) == 0)) {
+        int lr2 = lowrank >> 1;
+        const half2* src2 = reinterpret_cast<const half2*>(t_src);
+        half2* dst2 = reinterpret_cast<half2*>(sh_t);
+        for (int i = tid; i < lr2; i += (int)blockDim.x) {
+            dst2[i] = src2[i];
+        }
+    } else {
+        for (int i = tid; i < lowrank; i += (int)blockDim.x) {
+            sh_t[i] = t_src[i];
+        }
+    }
+    __syncthreads();
+
+    // 8-lane sub-warps per output d (8 outputs/CTA for 64 threads).
+    int subwarp = tid >> 3;
+    int slane = tid & 7;
+    int d = (int)blockIdx.x * 8 + subwarp;
+    bool valid_d = (d < hidden_dim);
+
+    bool vec8_lr = ((lowrank & 7) == 0) && ((reinterpret_cast<uintptr_t>(up_w) & 15) == 0);
+    bool vec2_lr = ((lowrank & 1) == 0) && ((reinterpret_cast<uintptr_t>(up_w) & 3) == 0);
+    int lr8 = lowrank >> 3;
+    int lr2 = lowrank >> 1;
+    const half* norm_s_row = bufs.norm_s_f16 + (int64_t)r * hc_mult * hidden_dim;
+    float mixed_sum = 0.0f;
+    half2 z = __float2half2_rn(0.0f);
+
+    for (int32_t h = 0; h < hc_mult; ++h) {
+        float g_acc = 0.0f;
+        if (valid_d) {
+            const half* up_row = up_w + ((int64_t)h * hidden_dim + d) * lowrank;
+            if (vec8_lr) {
+                const uint4* u8 = reinterpret_cast<const uint4*>(up_row);
+                const uint4* t8 = reinterpret_cast<const uint4*>(sh_t);
+                half2 acc0 = z, acc1 = z, acc2 = z, acc3 = z;
+                if (lr8 <= 64) {
+                    int i = slane;
+                    for (; i + 8 < lr8; i += 16) {
+                        uint4 uv0 = __ldcs(u8 + i);
+                        uint4 tv0 = t8[i];
+                        uint4 uv1 = __ldcs(u8 + i + 8);
+                        uint4 tv1 = t8[i + 8];
+                        acc0 = __hfma2(*reinterpret_cast<const half2*>(&tv0.x), *reinterpret_cast<const half2*>(&uv0.x), acc0);
+                        acc1 = __hfma2(*reinterpret_cast<const half2*>(&tv0.y), *reinterpret_cast<const half2*>(&uv0.y), acc1);
+                        acc2 = __hfma2(*reinterpret_cast<const half2*>(&tv0.z), *reinterpret_cast<const half2*>(&uv0.z), acc2);
+                        acc3 = __hfma2(*reinterpret_cast<const half2*>(&tv0.w), *reinterpret_cast<const half2*>(&uv0.w), acc3);
+                        acc0 = __hfma2(*reinterpret_cast<const half2*>(&tv1.x), *reinterpret_cast<const half2*>(&uv1.x), acc0);
+                        acc1 = __hfma2(*reinterpret_cast<const half2*>(&tv1.y), *reinterpret_cast<const half2*>(&uv1.y), acc1);
+                        acc2 = __hfma2(*reinterpret_cast<const half2*>(&tv1.z), *reinterpret_cast<const half2*>(&uv1.z), acc2);
+                        acc3 = __hfma2(*reinterpret_cast<const half2*>(&tv1.w), *reinterpret_cast<const half2*>(&uv1.w), acc3);
+                    }
+                    for (; i < lr8; i += 8) {
+                        uint4 uv = __ldcs(u8 + i);
+                        uint4 tv = t8[i];
+                        acc0 = __hfma2(*reinterpret_cast<const half2*>(&tv.x), *reinterpret_cast<const half2*>(&uv.x), acc0);
+                        acc1 = __hfma2(*reinterpret_cast<const half2*>(&tv.y), *reinterpret_cast<const half2*>(&uv.y), acc1);
+                        acc2 = __hfma2(*reinterpret_cast<const half2*>(&tv.z), *reinterpret_cast<const half2*>(&uv.z), acc2);
+                        acc3 = __hfma2(*reinterpret_cast<const half2*>(&tv.w), *reinterpret_cast<const half2*>(&uv.w), acc3);
+                    }
+                    g_acc = gr_flush_hfma2_4(acc0, acc1, acc2, acc3);
+                } else {
+                    int it = 0;
+                    for (int i = slane; i < lr8; i += 8) {
+                        uint4 uv = __ldcs(u8 + i);
+                        uint4 tv = t8[i];
+                        acc0 = __hfma2(*reinterpret_cast<const half2*>(&tv.x), *reinterpret_cast<const half2*>(&uv.x), acc0);
+                        acc1 = __hfma2(*reinterpret_cast<const half2*>(&tv.y), *reinterpret_cast<const half2*>(&uv.y), acc1);
+                        acc2 = __hfma2(*reinterpret_cast<const half2*>(&tv.z), *reinterpret_cast<const half2*>(&uv.z), acc2);
+                        acc3 = __hfma2(*reinterpret_cast<const half2*>(&tv.w), *reinterpret_cast<const half2*>(&uv.w), acc3);
+                        if ((++it & 7) == 0) {
+                            g_acc += gr_flush_hfma2_4(acc0, acc1, acc2, acc3);
+                        }
+                    }
+                    if (it & 7) {
+                        g_acc += gr_flush_hfma2_4(acc0, acc1, acc2, acc3);
+                    }
+                }
+            } else if (vec2_lr) {
+                const half2* u2 = reinterpret_cast<const half2*>(up_row);
+                const half2* t2 = reinterpret_cast<const half2*>(sh_t);
+                half2 acc = z;
+                int it = 0;
+                for (int i = slane; i < lr2; i += 8) {
+                    acc = __hfma2(t2[i], u2[i], acc);
+                    if ((++it & 7) == 0) {
+                        float2 f = __half22float2(acc);
+                        g_acc += f.x + f.y;
+                        acc = z;
+                    }
+                }
+                if (it & 7) {
+                    float2 f = __half22float2(acc);
+                    g_acc += f.x + f.y;
+                }
+            } else {
+                for (int i = slane; i < lowrank; i += 8) {
+                    g_acc = fmaf(__half2float(sh_t[i]), __half2float(up_row[i]), g_acc);
+                }
+            }
+        }
+        g_acc = gr_subwarp8_sum(g_acc);
+        if (valid_d && slane == 0) {
+            float gate = 1.0f / (1.0f + expf(-g_acc));
+            float normed = __half2float(norm_s_row[(int64_t)h * hidden_dim + d]);
+            mixed_sum = fmaf(gate, normed, mixed_sum);
+        }
+    }
+
+    if (valid_d && slane == 0) {
+        sh_out[subwarp] = __float2half_rn(mixed_sum / (float)hc_mult);
+    }
+    __syncthreads();
+
+    int d_base = (int)blockIdx.x * 8;
+    half* dst_ptr = mixed_f16 + (int64_t)r * hidden_dim + d_base;
+    if (d_base + 8 <= hidden_dim && ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0)) {
+        if (tid == 0) {
+            *reinterpret_cast<uint4*>(dst_ptr) = *reinterpret_cast<const uint4*>(sh_out);
+        }
+    } else if (tid < 8 && d_base + tid < hidden_dim) {
+        dst_ptr[tid] = sh_out[tid];
+    }
+    gr_pdl_trigger();
+}
+
+}  // namespace
+
+es_status_t gr_launch_norm_streams_to_f16(
+    const float* streams_f32, const void* hc_norm_w, half* norm_s_f16,
+    int32_t rows, int32_t hidden_dim, int32_t hc_mult, float rms_eps,
+    cudaStream_t stream)
+{
+    dim3 norm_grid((unsigned)hc_mult, (unsigned)rows, 1);
+    gr_norm_streams_to_f16_kernel<<<norm_grid, 256, 0, stream>>>(
+        streams_f32, (const half*)hc_norm_w, norm_s_f16, hidden_dim, hc_mult, rms_eps);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t gr_launch_decode_fast_path(
+    const float* streams_f32, const void* hc_norm_w, const void* down_w,
+    const void* up_w, const void* inject_w, float rms_eps, float* post_out,
+    void* mixed_f16, float* t_out, int32_t rows, int32_t hidden_dim,
+    int32_t hc_mult, int32_t lowrank, cudaStream_t cu_stream)
+{
+    int32_t total_m = lowrank + (inject_w && post_out ? hc_mult : 0);
+    int32_t k_hc = hc_mult * hidden_dim;
+    GrStaticBufs bufs = get_gr_static_bufs();
+
+    // Step A: Normalize streams into static norm_s_f16 arena.
+    dim3 norm_grid((unsigned)hc_mult, (unsigned)rows, 1);
+    if (launch_kernel_pdl(
+            gr_norm_streams_to_f16_kernel, norm_grid, dim3(256), 0, cu_stream,
+            streams_f32, (const half*)hc_norm_w, bufs.norm_s_f16, hidden_dim, hc_mult, rms_eps) != cudaSuccess) {
+        return ES_ERR_CUDA;
+    }
+
+    // Step B: Split-K (4) down + optional inject GEMV with fused atomic finalize.
+    dim3 splitk_grid((unsigned)((total_m + 3) / 4), (unsigned)GR_DECODE_SPLIT_K, (unsigned)rows);
+    if (launch_kernel_pdl(
+            gr_mix_down_splitk_f16_kernel, splitk_grid, dim3(128), 0, cu_stream,
+            (const half*)down_w, (const half*)inject_w, post_out, t_out,
+            k_hc, hc_mult, lowrank, total_m, 1.0f / (float)hc_mult, bufs) != cudaSuccess) {
+        return ES_ERR_CUDA;
+    }
+
+    // Step C: Up GEMV with 8-lane sub-warps reading vectorized sh_t + pre-normalized norm_s_f16.
+    dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)rows, 1);
+    return launch_kernel_pdl(
+               gr_mix_up_decode_f16_kernel, up_grid, dim3(64), 0, cu_stream,
+               (const half*)up_w, (half*)mixed_f16, hidden_dim, hc_mult, lowrank, bufs) == cudaSuccess
+               ? ES_OK : ES_ERR_CUDA;
+}

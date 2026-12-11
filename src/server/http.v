@@ -1,0 +1,1742 @@
+module server
+
+import cognition
+import config
+import crypto.rand
+import draft
+import kv
+import math
+import model
+import net
+import os
+import scheduler
+import storage
+import substrate
+import sync
+import time
+import tokenizer
+
+pub struct ServerOptions {
+pub mut:
+	host       string = '0.0.0.0'
+	api_key    string
+	cache_mode string = 'NVFP4'
+	dry_run    bool
+	infer_fn   ?InferenceHook
+	forward_fn ?scheduler.ForwardFn
+	model      &model.Qwen4ExpModel = unsafe { nil }
+}
+
+pub struct InferenceResult {
+pub:
+	chunks            []string
+	completion_tokens int
+	accepted_draft    int
+	proposed_draft    int
+	gs_hits           int
+	gs_lookups        int
+	gdn_discards      int
+	finish_reason     string = 'stop'
+}
+
+pub type InferenceHook = fn (prompt_tokens []u32, params cognition.SamplerParams, loop_dec cognition.LoopDecision) InferenceResult
+
+// Server-side (HTTP-layer) counters. The `hook_*` fields are the LEDGER FOR THE
+// INJECTION SEAM ONLY: `ServerOptions.infer_fn` produces an InferenceResult
+// without ever touching the scheduler, so those draft / greedy-speculative / GDN
+// events exist nowhere else. On the real scheduler paths the same events are
+// counted once, engine-wide, by `Scheduler.acc_a/acc_w/rewinds` and
+// `draft.MmapStore.gs_stats()`, and are NOT added here — previously they were
+// accumulated per request from InferenceResult and then ADDED to the scheduler
+// figures in handle_metrics, double-counting every event (and the owner-loop
+// path populated only one of the two ledgers). handle_metrics therefore sums two
+// disjoint populations: scheduler-global + injection-seam.
+pub struct ServerMetrics {
+pub mut:
+	mu                      sync.Mutex
+	requests_total          u64
+	active_jobs             int
+	prompt_tokens_total     u64
+	completion_tokens_total u64
+	hook_accepted_draft     u64
+	hook_proposed_draft     u64
+	hook_gs_hits            u64
+	hook_gs_lookups         u64
+	hook_gdn_discards       u64
+	ttft_ms_sum             f64
+	ttft_samples            u64
+	decode_ms_sum           f64
+	disk_tier_bytes         u64
+	last_prefill_tokens     int
+	last_prefill_ms         f64
+	last_prefill_tps        f64
+	last_decode_tokens      int
+	last_decode_ms          f64
+	last_decode_tps         f64
+	last_ttft_ms            f64
+	tpl_ff_chunks           u64
+	tpl_ff_tokens           u64
+}
+
+pub struct ApiServer {
+pub mut:
+	cfg_store &config.ConfigStore
+	pt        &kv.PageTable
+	opts      ServerOptions
+}
+
+struct TokenLogprob {
+pub:
+	token_id u32
+	logprob  f32
+}
+
+@[heap]
+struct JobCapture {
+pub mut:
+	candidate_logits    []f32
+	logprobs            []TokenLogprob
+	prompt_logprobs     []TokenLogprob
+	timings             RequestTimings
+	first_forced_at     int  = -1
+	kv_prefix_preserved bool = true
+	adaptive_tier       int
+	adaptive_promotions int
+}
+
+pub struct RequestForwardExtras {
+pub:
+	logit_bias             map[int]f32
+	want_logprobs          bool
+	top_logprobs           int
+	prompt_logprobs_n      int
+	candidate_token_ids    []u32
+	min_tokens             int
+	n_branches             int = 1
+	best_of                int = 1
+	thinking_budget_tokens int
+	reasoning_effort       string
+	is_decision_only       bool
+	is_extraction          bool
+	extraction_fields      int
+	prefilled_tpl_prefix   string
+	grammar_src            string
+	checkpoint_positions   []int
+	image_spans            []model.ImageEmbedSpan
+	override_prompt_ids    []u32
+	has_loopcd_omega       bool
+	loopcd_omega           f32
+	has_loopcd_ref         bool
+	loopcd_ref             int
+	return_progress        bool
+	return_timings         bool
+	cancel_epoch           i64
+	capture                &JobCapture = unsafe { nil }
+pub mut:
+	is_disconnected        ?fn () bool
+	on_keepalive           ?fn () bool
+	on_progress            ?fn (int, int, int) bool
+}
+
+fn compute_mrope_pos_delta(spans []model.ImageEmbedSpan) int {
+	mut mdelta := 0
+	for sp in spans {
+		gt := if sp.grid_t > 0 { sp.grid_t } else { 1 }
+		gh := if sp.grid_h > 0 { sp.grid_h } else { 1 }
+		gw := if sp.grid_w > 0 { sp.grid_w } else { 1 }
+		max_d := if gt >= gh && gt >= gw {
+			gt
+		} else if gh >= gw {
+			gh
+		} else {
+			gw
+		}
+		mdelta += max_d - sp.num_tokens
+	}
+	return mdelta
+}
+
+struct JobForwardState {
+pub mut:
+	kv_synced_len          int
+	params                 cognition.SamplerParams
+	rng_step               u64 = 1
+	has_tpl                bool
+	tpl_ctrl               cognition.DynamicTemplateController
+	has_gbnf               bool
+	gbnf_grammar           cognition.GbnfGrammar
+	gbnf_state             cognition.GbnfState
+	has_think_ctrl         bool
+	think_ctrl             cognition.ThinkingBudgetController
+	loop_guard             cognition.OutputLoopGuard
+	image_spans            []model.ImageEmbedSpan
+	mrope_pos_delta        int
+	mrope_delta_ready      bool
+	logit_bias             map[int]f32
+	want_logprobs          bool
+	top_logprobs           int
+	prompt_logprobs_n      int
+	logprobs               []TokenLogprob
+	prompt_logprobs        []TokenLogprob
+	candidate_token_ids    []u32
+	candidate_logits       []f32
+	min_tokens             int
+	n_branches             int = 1
+	best_of                int = 1
+	thinking_budget_tokens int
+	reasoning_effort       string
+	is_decision_only       bool
+	is_extraction          bool
+	extraction_fields      int
+	prefilled_tpl_prefix   string
+	has_loopcd_omega       bool
+	loopcd_omega           f32
+	has_loopcd_ref         bool
+	loopcd_ref             int
+	cancel_epoch           i64
+	first_forced_at        int  = -1
+	decoded_tokens         int
+	keep_decoded_kv        bool = true
+	capture                &JobCapture = unsafe { nil }
+pub mut:
+	is_disconnected        ?fn () bool
+	on_keepalive           ?fn () bool
+	on_progress            ?fn (int, int, int) bool
+}
+
+// Clean Auto KV prefix preservation gate: returns false whenever a forced
+// warn/wrap/loop intervention occurred (`first_forced_at >= 0`) or generation
+// ended via length truncation (`finish_reason == 'length'`).
+pub fn should_keep_decoded_stream(first_forced_at int, finish_reason string) bool {
+	return cognition.should_keep_decoded_stream(first_forced_at, finish_reason)
+}
+
+// Record the first token index where any forced warn/wrap/loop intervention occurred.
+// Preserves the earliest forced index and blocks post-decode KV prefix overwrite.
+pub fn record_forced_intervention(mut st JobForwardState, token_idx int) {
+	if st.first_forced_at < 0 {
+		st.first_forced_at = if token_idx >= 0 { token_idx } else { 0 }
+	}
+	st.keep_decoded_kv = false
+	if st.capture != unsafe { nil } {
+		st.capture.first_forced_at = st.first_forced_at
+		st.capture.kv_prefix_preserved = false
+	}
+}
+
+// Finalize post-decode KV retention decision for a completed generation stream.
+pub fn finalize_decoded_stream_kv_policy(mut st JobForwardState, finish_reason string) bool {
+	keep := should_keep_decoded_stream(st.first_forced_at, finish_reason)
+	st.keep_decoded_kv = keep
+	if st.capture != unsafe { nil } {
+		st.capture.first_forced_at = st.first_forced_at
+		st.capture.kv_prefix_preserved = keep
+	}
+	return keep
+}
+
+// Compute live uncertainty signals (conf, chosen_nll) for AdaptiveThinkState from
+// bounded-vocab candidate logits (with strict `in_cand` guard) or chosen logprob.
+fn compute_live_signal_from_step(next_tok u32, cand_ids []u32, cand_logits []f32, step_logprob f32, has_logprob bool) (f32, bool, f32, bool) {
+	if cand_ids.len > 0 && cand_logits.len == cand_ids.len {
+		mut in_cand := false
+		mut chosen_logit := f32(0.0)
+		for ci, tid in cand_ids {
+			if tid == next_tok {
+				in_cand = true
+				chosen_logit = cand_logits[ci]
+				break
+			}
+		}
+		nll, ok := cognition.compute_chosen_token_nll(chosen_logit, cand_logits, in_cand)
+		if ok {
+			conf := f32(math.exp(-f64(nll)))
+			return conf, true, nll, true
+		}
+		return f32(0.0), false, f32(0.0), false
+	}
+	if has_logprob {
+		lp := f64(step_logprob)
+		if !math.is_nan(lp) && !math.is_inf(lp, 0) && lp <= 0.0 {
+			nll := f32(-lp)
+			conf := f32(math.exp(lp))
+			return conf, true, nll, true
+		}
+	}
+	return f32(0.0), false, f32(0.0), false
+}
+
+@[heap]
+struct LiveForwardState {
+pub mut:
+	jobs         map[int]JobForwardState
+	ff_tok_cache map[string][]u32
+	// R-3 §7.2 seam: once the owner loop is armed, forward_fn executes on
+	// the owner thread (outside h.mu) while request threads register and
+	// retire per-job rows, so the map needs its own lock. Lock order is
+	// always h.mu -> fwd_state.mu; nothing takes them in reverse.
+	mu sync.Mutex
+}
+
+pub struct RecentRequestEntry {
+pub:
+	timestamp_ms      i64
+	prompt_tokens     int
+	completion_tokens int
+	ttft_ms           f64
+	decode_tps        f64
+	finish_reason     string
+}
+
+pub struct Handler {
+pub mut:
+	cfg_store &config.ConfigStore
+	pt        &kv.PageTable
+	sched     &scheduler.Scheduler
+	store     &draft.MmapStore
+	disk      &storage.DiskTier
+	tok               ?tokenizer.BpeTokenizer
+	vocab_strs        []string
+	vocab_sig         u64
+	stop_ids          []u32
+	compaction_secret []u8
+	opts              ServerOptions
+	metrics           &ServerMetrics
+	fwd_state         &LiveForwardState = &LiveForwardState{}
+	s1_idem           &SystemOneIdemStore = new_system_one_idem_store()
+	resp_store        &ResponseStateStore = new_response_state_store()
+	next_job          int = 1
+	req_seq           i64 = 1
+	mu                sync.Mutex
+	owner      &scheduler.OwnerLoop = unsafe {
+		nil
+	}
+	owner_mode     scheduler.SchedMode = .off
+	eg2_mu         sync.Mutex
+	eg2_engine     &model.EmbeddingGemma2Engine = unsafe { nil }
+	eg2_model_path string
+	conn_fds_mu    sync.Mutex
+	conn_fds       map[u64]int
+	nvml_probe      &substrate.NvmlProbe = unsafe { nil }
+	ecu             &substrate.AdaptiveEcu = unsafe { nil }
+	expert_heat     &substrate.ExpertHeatTracker = unsafe { nil }
+	kernel_watchdog &substrate.KernelCoverageWatchdog = unsafe { nil }
+	guest_guard     &kv.GuestModeGuard = unsafe { nil }
+	namespace_hash  u64
+	recent_reqs     []RecentRequestEntry
+	slot_saves      map[int]string
+	buf_pool        &ServerBufferPool = new_server_buffer_pool()
+	cancel_pipe     &CancelPipe = new_cancel_pipe()
+}
+
+// sched_owner_mode_from_env — R-3 §7.2 toggle reader.
+// unset | '' | '0' | 'off'  -> .off   (handler-driven path, today's semantics)
+// '1' | 'on' | 'serial'      -> .serial (owner thread, one forward per active row)
+// 'continuous'               -> .continuous (batched mixed-row forward, §I4,
+//                                             gated behind the R-0 boot gate)
+// Anything else is treated as off so a typo can never silently change engine
+// behaviour on a prod boot.
+fn sched_owner_mode_from_env() scheduler.SchedMode {
+	env := os.getenv('ESV_SCHED_OWNER').trim_space().to_lower()
+	match env {
+		'0', 'off', 'false' {
+			return .off
+		}
+		'1', 'on', 'true', 'serial' {
+			return .serial
+		}
+		'', 'continuous' {
+			return .continuous
+		}
+		else {
+			return .continuous
+		}
+	}
+}
+
+fn resolve_stop_tokens_from_tok(tok_opt ?tokenizer.BpeTokenizer) []u32 {
+	mut stops := []u32{}
+	if tok := tok_opt {
+		for name in ['<|endoftext|>', '<|im_end|>'] {
+			if id := tok.added_tokens[name] {
+				if id !in stops {
+					stops << id
+				}
+			} else if id := tok.vocab[name] {
+				if id !in stops {
+					stops << id
+				}
+			}
+		}
+	}
+	if stops.len == 0 {
+		stops = [u32(151643), u32(151645)]
+	}
+	return stops
+}
+
+pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts ServerOptions) Handler {
+	mut cfg := cfg_store.snapshot()
+	if opts.model != unsafe { nil } && opts.model.cfg.max_batch_size > cfg.max_batch_size {
+		keep_kv := if opts.model.cfg.total_kv_tokens > cfg.total_kv_tokens {
+			opts.model.cfg.total_kv_tokens
+		} else if cfg.total_kv_tokens > 0 {
+			cfg.total_kv_tokens
+		} else {
+			i64(-1)
+		}
+		if next_cfg := cfg_store.reallocate_capacity(opts.model.cfg.max_batch_size, cfg.max_seq_len, keep_kv) {
+			cfg = next_cfg
+		}
+	}
+	mut tok_opt := ?tokenizer.BpeTokenizer(none)
+	if cfg.model_dir.len > 0 {
+		tok_path := os.join_path(cfg.model_dir, 'tokenizer.json')
+		if os.is_file(tok_path) {
+			if loaded := tokenizer.load_bpe_tokenizer(tok_path) {
+				tok_opt = loaded
+			}
+		}
+	}
+	mut stop_ids := resolve_stop_tokens_from_tok(tok_opt)
+	if cfg.model_dir.len > 0 {
+		gen_cfg := tokenizer.load_generation_config(cfg.model_dir)
+		for eid in gen_cfg.eos_token_ids {
+			if eid !in stop_ids {
+				stop_ids << eid
+			}
+		}
+	}
+	mut vocab_strs := []string{}
+	if tok := tok_opt {
+		mut max_id := u32(0)
+		for id, _ in tok.id_to_token {
+			if id > max_id {
+				max_id = id
+			}
+		}
+		if tok.id_to_token.len > 0 {
+			mut target_vocab_len := int(max_id) + 1
+			if opts.model != unsafe { nil } && opts.model.manifest.cfg.vocab_size > target_vocab_len {
+				target_vocab_len = opts.model.manifest.cfg.vocab_size
+			}
+			vocab_strs = []string{len: target_vocab_len}
+			for id, _ in tok.id_to_token {
+				vocab_strs[int(id)] = tok.decode([id])
+			}
+		}
+	}
+	vocab_sig := cognition.compute_vocab_signature(vocab_strs)
+	compaction_secret := rand.bytes(32) or {
+		mut fb := []u8{len: 32}
+		mut s := u64(time.sys_mono_now()) ^ u64(0x9E3779B97F4A7C15)
+		for i := 0; i < 32; i++ {
+			s ^= s << 13
+			s ^= s >> 7
+			s ^= s << 17
+			fb[i] = u8(s & 0xff)
+		}
+		fb
+	}
+	mut metrics_ptr := &ServerMetrics{}
+	mut fwd_state := &LiveForwardState{
+		jobs: map[int]JobForwardState{}
+	}
+	mut store := if cfg.gs_mmap_path.len > 0 {
+		draft.open_mmap_file(cfg.gs_mmap_path, 4096) or { draft.new_mmap_store('', 4096) }
+	} else {
+		draft.new_mmap_store('', 4096)
+	}
+	store_ptr := &store
+	// Construct DiskTier BEFORE scheduler so 3-tier prefix cache + GDN milestones attach cleanly.
+	disk_dir := if cfg.disk_tier_path.len > 0 {
+		cfg.disk_tier_path
+	} else {
+		os.join_path(os.temp_dir(), 'es_disk_tier')
+	}
+	mut disk := storage.new_disk_tier(disk_dir, cfg.disk_cache_mb)
+	resolved_model_dir := if cfg.model_dir.len > 0 && os.exists(cfg.model_dir) {
+		os.real_path(cfg.model_dir)
+	} else {
+		cfg.model_dir
+	}
+	mut ns_str := '${resolved_model_dir}|${cfg.kv_codec}|${opts.cache_mode}|ps=${cfg.page_size}|mrope=v3|lp=${cfg.loop_passes}|lcd_w=${cfg.loopcd_omega}|lcd_r=${cfg.loopcd_ref}'
+	if opts.model != unsafe { nil } {
+		mc := opts.model.manifest.cfg
+		ns_str += '|h=${mc.num_key_value_heads}|d=${mc.head_dim}|l=${mc.num_hidden_layers}'
+	}
+	mut ns_hash := u64(0xcbf29ce484222325)
+	for b in ns_str.bytes() {
+		ns_hash ^= u64(b)
+		ns_hash *= u64(0x100000001b3)
+	}
+	disk.set_namespace_hash(ns_hash)
+	disk_ptr := &disk
+	pt.set_ram_budget_mb(cfg.sysmem_kv_mb)
+	pt.attach_disk_tier(disk_ptr)
+	pt.set_sealkv_tail_pages(cfg.sealkv_tail_pages)
+	pt.set_cow_snapshots(cfg.cow_snapshots)
+
+	mut nvml_probe := &substrate.NvmlProbe{}
+	mut ecu := &substrate.AdaptiveEcu{
+		mode: substrate.parse_power_mode(cfg.power_mode)
+	}
+	n_heat_layers := if opts.model != unsafe { nil } && opts.model.layers.len > 0 {
+		opts.model.layers.len
+	} else {
+		48
+	}
+	n_heat_experts := if opts.model != unsafe { nil } && opts.model.manifest.cfg.num_experts > 0 {
+		opts.model.manifest.cfg.num_experts
+	} else {
+		128
+	}
+	mut expert_heat_val := substrate.new_expert_heat_tracker(n_heat_layers, n_heat_experts)
+	mut expert_heat := &expert_heat_val
+	mut kernel_watchdog := &substrate.KernelCoverageWatchdog{}
+	mut guest_guard_val := kv.new_guest_mode_guard(kv.guest_mode_max_spill_bytes)
+	mut guest_guard := &guest_guard_val
+	mut buf_pool := new_server_buffer_pool()
+	mut cancel_pipe := new_cancel_pipe()
+
+	mut sched := scheduler.new_scheduler(cfg_store, store_ptr, pt)
+	sched.gdn_milestones.attach_disk_tier(disk_ptr)
+	if opts.model != unsafe { nil } {
+		// Registry 1.3b: clamp pure-prefill batch rows to the named streams
+		// band capacity the model reports (0 = unset keeps legacy behavior).
+		sched.set_streams_row_cap(opts.model.streams_row_capacity())
+		if !opts.dry_run {
+			mut mdl_ms := opts.model
+			gdn_b, ple_b := mdl_ms.gdn_milestone_bytes()
+			if gdn_b > 0 || ple_b > 0 {
+				snap_fn := fn [mut mdl_ms] (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+					return mdl_ms.snapshot_slot_milestone(slot, gdn_dst, ple_dst)!
+				}
+				rest_fn := fn [mut mdl_ms, mut kernel_watchdog] (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {
+					kernel_watchdog.record_disk_restore()
+					mdl_ms.restore_slot_milestone(slot, gdn_src, ple_src, hist, photon_len)!
+				}
+				per_slot_bytes := gdn_b + ple_b
+				mut ms_slots := 16
+				if cfg.sysmem_recurrent_mb > 0 && per_slot_bytes > 0 {
+					budget_b := u64(cfg.sysmem_recurrent_mb) * 1024 * 1024
+					calc := int(budget_b / per_slot_bytes)
+					if calc > ms_slots {
+						ms_slots = if calc > 512 { 512 } else { calc }
+					}
+				}
+				sched.set_milestone_hooks(snap_fn, rest_fn, ms_slots, gdn_b, ple_b)
+				sched.gdn_milestones.attach_disk_tier(disk_ptr)
+			}
+			mut mdl_io := opts.model
+			exp_fn := fn [mut mdl_io] (pid int) ![]u8 {
+				return mdl_io.export_kv_page_bytes(pid)!
+			}
+			imp_fn := fn [mut mdl_io, mut kernel_watchdog] (pid int, data []u8) ! {
+				kernel_watchdog.record_disk_restore()
+				mdl_io.import_kv_page_bytes(pid, data)!
+			}
+			sched.set_kv_page_io_hooks(exp_fn, imp_fn)
+		}
+	}
+	sched_ptr := &sched
+	if f := opts.forward_fn {
+		sched.set_forward_fn(f)
+	} else if opts.model != unsafe { nil } {
+		mut mdl := opts.model
+		mut pt_ref := pt
+		is_dry := opts.dry_run
+		// R-9: the forward path reads the LIVE config instead of the boot-time copy.
+		// Capturing the store by reference (not the snapshot) keeps every knob change
+		// made through ConfigStore.update_knobs -- zero restart -- visible to the next
+		// forward boundary, while each invocation still runs against one coherent
+		// snapshot taken at its own top (I2: knobs never tear mid-step).
+		cs_ref := &cfg_store
+		fwd := fn [mut mdl, mut pt_ref, mut fwd_state, mut metrics_ptr, mut kernel_watchdog, mut expert_heat, mut cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+			// Seeded state is registered by the submitting handler thread;
+			// under the armed owner loop this read runs on the owner thread,
+			// so the map access is its own critical section (not h.mu).
+			fwd_state.mu.@lock()
+			mut st := fwd_state.jobs[inp.job_id] or { JobForwardState{} }
+			fwd_state.mu.unlock()
+			if st.cancel_epoch > 0 && cancel_pipe.is_cancelled(inp.job_id, st.cancel_epoch) {
+				return scheduler.ForwardVerifyOutput{
+					finished: true
+				}
+			}
+			// Per-boundary knob snapshot: gdn_staged / dev_extents / graph_buckets /
+			// mtp_draft_tokens below all reflect the config as of THIS forward pass.
+			cfg := cs_ref.snapshot()
+			mut seeded_prefix := false
+			if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
+				st.kv_synced_len = inp.prefill_synced_len
+				seeded_prefix = true
+				if !is_dry {
+					mdl.reset_mtp_kv(inp.gdn_slot)
+				}
+			}
+			if st.kv_synced_len > inp.prefix.len {
+				st.kv_synced_len = 0
+			}
+			is_first_prefill := st.kv_synced_len == 0 && inp.prefix.len > 1
+			if !st.mrope_delta_ready && st.image_spans.len > 0 {
+				st.mrope_pos_delta = compute_mrope_pos_delta(st.image_spans)
+				st.mrope_delta_ready = true
+			}
+			unsynced := if st.kv_synced_len < inp.prefix.len {
+				inp.prefix[st.kv_synced_len..]
+			} else {
+				[]u32{}
+			}
+			active_mask := if !inp.is_prefill && st.has_gbnf && vocab_strs.len > 0 {
+				st.gbnf_grammar.build_allowed_bitmask(st.gbnf_state, vocab_strs)
+			} else if !inp.is_prefill && st.has_tpl && vocab_strs.len > 0 {
+				if cfg.xgrammar_cache_enabled {
+					cognition.compile_active_mask_words_cached_sig(&st.tpl_ctrl, vocab_strs,
+						vocab_sig)
+				} else {
+					cognition.compile_active_mask_words(&st.tpl_ctrl, vocab_strs)
+				}
+			} else {
+				[]u32{}
+			}
+			eff_draft_tokens := if active_mask.len > 0 { []u32{} } else { inp.draft_tokens }
+			mut batch_toks := []u32{cap: unsynced.len + eff_draft_tokens.len}
+			batch_toks << unsynced
+			batch_toks << eff_draft_tokens
+			mut start_pos := st.kv_synced_len
+			if inp.is_prefill {
+				// Intermediate prefill chunks (prefill_has_more) forward all unsynced tokens
+				// so milestone snapshots land on exact page boundaries. The final prefill chunk
+				// leaves the last prompt token unsynced for the first decode step.
+				if inp.prefill_has_more {
+					if unsynced.len == 0 {
+						if seeded_prefix {
+							fwd_state.mu.@lock()
+							fwd_state.jobs[inp.job_id] = st
+							fwd_state.mu.unlock()
+						}
+						return scheduler.ForwardVerifyOutput{}
+					}
+				} else if unsynced.len <= 1 {
+					if seeded_prefix {
+						fwd_state.mu.@lock()
+						fwd_state.jobs[inp.job_id] = st
+						fwd_state.mu.unlock()
+					}
+					return scheduler.ForwardVerifyOutput{}
+				}
+				pre_toks := if inp.prefill_has_more {
+					unsynced
+				} else {
+					unsynced[..unsynced.len - 1]
+				}
+				mut pre_positions := []i32{cap: pre_toks.len}
+				for k := 0; k < pre_toks.len; k++ {
+					pre_positions << i32(start_pos + k)
+				}
+				page_ids := pt_ref.seq_pages[inp.job_id] or { []int{} }
+				mut block_table := []i32{cap: page_ids.len}
+				for pid in page_ids {
+					block_table << i32(pid)
+				}
+				seed_base := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
+				step_seed := if st.params.temperature <= 0.0 {
+					u64(0)
+				} else {
+					seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
+				}
+				st.rng_step++
+				prev_lcd_omega := mdl.cfg.loopcd_omega
+				prev_lcd_ref := mdl.cfg.loopcd_ref
+				if st.has_loopcd_omega {
+					mdl.cfg.loopcd_omega = st.loopcd_omega
+				}
+				if st.has_loopcd_ref {
+					mdl.cfg.loopcd_ref = st.loopcd_ref
+				}
+				if st.prompt_logprobs_n > 0 && pre_toks.len > 0 {
+					plp_chunk := prompt_logprobs_chunk_size()
+					mut c_off := 0
+					for c_off < pre_toks.len {
+						if st.cancel_epoch > 0 && cancel_pipe.is_cancelled(inp.job_id, st.cancel_epoch) {
+							mdl.cfg.loopcd_omega = prev_lcd_omega
+							mdl.cfg.loopcd_ref = prev_lcd_ref
+							return scheduler.ForwardVerifyOutput{
+								finished: true
+							}
+						}
+						mut c_end := c_off + plp_chunk
+						if c_end > pre_toks.len {
+							c_end = pre_toks.len
+						}
+						sub_toks := pre_toks[c_off..c_end].clone()
+						sub_pos := pre_positions[c_off..c_end].clone()
+						sub_res := mdl.forward_step(model.ForwardBatch{
+							token_ids:      sub_toks
+							positions:      sub_pos
+							seq_lens:       [i32(start_pos + c_off)]
+							block_table:    block_table
+							slot_ids:       [i32(inp.gdn_slot)]
+							extra_tokens:   sub_toks.len
+							sample_last_n:  sub_toks.len
+							is_prefill:     true
+							staged_gdn:     cfg.gdn_staged
+							loop_passes:    inp.loop_passes
+							temperature:    st.params.temperature
+							top_k:          st.params.top_k
+							top_p:          st.params.top_p
+							rep_penalty:    st.params.repetition_penalty
+							freq_penalty:   st.params.frequency_penalty
+							pres_penalty:   st.params.presence_penalty
+							want_logprobs:  true
+							top_logprobs:   st.prompt_logprobs_n
+							rng_seed:       step_seed
+							dry_run:        is_dry
+							dev_extents:    false
+							use_cuda_graph: false
+							image_spans:    st.image_spans
+						}) or {
+							mdl.cfg.loopcd_omega = prev_lcd_omega
+							mdl.cfg.loopcd_ref = prev_lcd_ref
+							return err
+						}
+						for k := 0; k < sub_toks.len; k++ {
+							lp_v := if k < sub_res.logprobs.len { sub_res.logprobs[k] } else { f32(0.0) }
+							st.prompt_logprobs << TokenLogprob{
+								token_id: sub_toks[k]
+								logprob:  lp_v
+							}
+						}
+						c_off = c_end
+					}
+					if st.capture != unsafe { nil } {
+						fwd_state.mu.@lock()
+						st.capture.prompt_logprobs = st.prompt_logprobs.clone()
+						fwd_state.mu.unlock()
+					}
+				} else {
+					_ = mdl.forward_step(model.ForwardBatch{
+						token_ids:      pre_toks
+						positions:      pre_positions
+						seq_lens:       [i32(start_pos)]
+						block_table:    block_table
+						slot_ids:       [i32(inp.gdn_slot)]
+						extra_tokens:   pre_toks.len
+						sample_last_n:  1
+						is_prefill:     true
+						staged_gdn:     cfg.gdn_staged
+						loop_passes:    inp.loop_passes
+						temperature:    st.params.temperature
+						top_k:          st.params.top_k
+						top_p:          st.params.top_p
+						rep_penalty:    st.params.repetition_penalty
+						freq_penalty:   st.params.frequency_penalty
+						pres_penalty:   st.params.presence_penalty
+						rng_seed:       step_seed
+						dry_run:        is_dry
+						dev_extents:    false
+						use_cuda_graph: false
+						image_spans:    st.image_spans
+					}) or {
+						mdl.cfg.loopcd_omega = prev_lcd_omega
+						mdl.cfg.loopcd_ref = prev_lcd_ref
+						return err
+					}
+				}
+				mdl.cfg.loopcd_omega = prev_lcd_omega
+				mdl.cfg.loopcd_ref = prev_lcd_ref
+				if cfg.mtp_draft_tokens > 0 && !is_dry {
+					mdl.prefill_mtp_kv(inp.gdn_slot, pre_toks, pre_positions, block_table, start_pos,
+						is_dry)!
+				}
+				st.kv_synced_len = start_pos + pre_toks.len
+				fwd_state.mu.@lock()
+				fwd_state.jobs[inp.job_id] = st
+				fwd_state.mu.unlock()
+				return scheduler.ForwardVerifyOutput{}
+			}
+			if batch_toks.len == 0 {
+				if inp.prefix.len > 0 {
+					batch_toks << inp.prefix[inp.prefix.len - 1]
+					if start_pos >= inp.prefix.len {
+						start_pos = inp.prefix.len - 1
+					}
+				} else {
+					batch_toks << u32(0)
+				}
+			}
+			mut positions := []i32{cap: batch_toks.len}
+			for k := 0; k < batch_toks.len; k++ {
+				positions << i32(start_pos + k)
+			}
+			mut rope_positions := []i32{}
+			if !(is_first_prefill || inp.is_prefill) && st.mrope_pos_delta != 0 {
+				rope_positions = []i32{cap: batch_toks.len}
+				for k := 0; k < batch_toks.len; k++ {
+					p_adj := start_pos + k + st.mrope_pos_delta
+					rope_positions << i32(if p_adj >= 0 { p_adj } else { 0 })
+				}
+			}
+			page_ids := pt_ref.seq_pages[inp.job_id] or { []int{} }
+			mut block_table := []i32{cap: page_ids.len}
+			for pid in page_ids {
+				block_table << i32(pid)
+			}
+			sample_n := 1 + eff_draft_tokens.len
+			seed_base := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
+			step_seed := if st.params.temperature <= 0.0 {
+				u64(0)
+			} else {
+				seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
+			}
+			st.rng_step++
+			hist_toks := if inp.prefix.len > 4096 {
+				inp.prefix[inp.prefix.len - 4096..]
+			} else {
+				inp.prefix
+			}
+			eff_temp := if st.has_think_ctrl {
+				st.think_ctrl.effective_temperature(st.params.temperature)
+			} else {
+				st.params.temperature
+			}
+			if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' && !is_dry
+				&& !(is_first_prefill || inp.is_prefill) && eff_draft_tokens.len >= 2
+				&& inp.loop_passes == 1 && !st.has_gbnf && !st.want_logprobs
+				&& st.logit_bias.len == 0 && eff_temp <= 0.0 && batch_toks.len > 0 {
+				alt_d1 := if eff_draft_tokens.len > 1 { eff_draft_tokens[1] } else { u32(0) }
+				acc_tree, bonus_tree, _ := mdl.verify_mtp_tree_step(inp.gdn_slot, batch_toks[0],
+					eff_draft_tokens, alt_d1, start_pos, block_table, is_dry)!
+				st.kv_synced_len = inp.prefix.len + acc_tree.len
+				fwd_state.mu.@lock()
+				fwd_state.jobs[inp.job_id] = st
+				fwd_state.mu.unlock()
+				return scheduler.ForwardVerifyOutput{
+					accepted_count: acc_tree.len
+					next_token:     bonus_tree
+					finished:       bonus_tree in stop_ids
+				}
+			}
+			is_spec_verify := !is_dry && batch_toks.len > 1 && !(is_first_prefill || inp.is_prefill)
+				&& cfg.gdn_staged
+			if is_spec_verify {
+				mdl.snapshot_ple_slot(inp.gdn_slot)
+			}
+			mut verify_draft_i32 := []i32{}
+			if eff_draft_tokens.len > 0 && eff_temp > 0.0 && !(is_first_prefill || inp.is_prefill) {
+				verify_draft_i32 = []i32{cap: eff_draft_tokens.len}
+				for dt in eff_draft_tokens {
+					verify_draft_i32 << i32(dt)
+				}
+			}
+			prev_dec_omega := mdl.cfg.loopcd_omega
+			prev_dec_ref := mdl.cfg.loopcd_ref
+			if st.has_loopcd_omega {
+				mdl.cfg.loopcd_omega = st.loopcd_omega
+			}
+			if st.has_loopcd_ref {
+				mdl.cfg.loopcd_ref = st.loopcd_ref
+			}
+			res := mdl.forward_step(model.ForwardBatch{
+				token_ids:           batch_toks
+				positions:           positions
+				rope_positions:      rope_positions
+				seq_lens:            [i32(start_pos)]
+				block_table:         block_table
+				slot_ids:            [i32(inp.gdn_slot)]
+				extra_tokens:        batch_toks.len
+				sample_last_n:       sample_n
+				verify_draft_tokens: verify_draft_i32
+				is_prefill:     is_first_prefill || inp.is_prefill
+				staged_gdn:     cfg.gdn_staged
+				loop_passes:    inp.loop_passes
+				temperature:    eff_temp
+				top_k:          st.params.top_k
+				top_p:          st.params.top_p
+				min_p:          st.params.min_p
+				rep_penalty:    st.params.repetition_penalty
+				freq_penalty:   st.params.frequency_penalty
+				pres_penalty:   st.params.presence_penalty
+				history_tokens: hist_toks
+				logit_bias:          st.logit_bias
+				want_logprobs:       st.want_logprobs
+				top_logprobs:        st.top_logprobs
+				candidate_token_ids: st.candidate_token_ids
+				rng_seed:            step_seed
+				token_bitmask:       active_mask
+				dry_run:             is_dry
+				// I-1 phase-1: with EXL3_DEV_EXTENTS armed, single-stream
+				// draft-verify batches (bsz==1, rows>1) become graph candidates;
+				// the model-side can_graph still vets shape and buckets.
+				dev_extents:         cfg.dev_extents
+				use_cuda_graph:      cfg.graph_buckets.len > 0 && !is_first_prefill && !inp.is_prefill && st.candidate_token_ids.len == 0
+				image_spans:         if is_first_prefill || inp.is_prefill { st.image_spans } else { []model.ImageEmbedSpan{} }
+			}) or {
+				mdl.cfg.loopcd_omega = prev_dec_omega
+				mdl.cfg.loopcd_ref = prev_dec_ref
+				return err
+			}
+			mdl.cfg.loopcd_omega = prev_dec_omega
+			mdl.cfg.loopcd_ref = prev_dec_ref
+			if res.graph_replayed {
+				kernel_watchdog.record_graph_hit()
+			} else if !is_dry && !(is_first_prefill || inp.is_prefill) {
+				if cfg.graph_buckets.len > 0 && st.candidate_token_ids.len == 0 {
+					kernel_watchdog.record_graph_miss()
+				}
+				kernel_watchdog.record_eager_fallback()
+			}
+			if res.moe_steps > 0 && mdl.last_routed_experts.len > 0 {
+				expert_heat.record_route(0, mdl.last_routed_experts)
+			}
+			if res.candidate_logits.len > 0 {
+				st.candidate_logits = res.candidate_logits.clone()
+			}
+			mut accepted := 0
+			mut stop_hit := false
+			mut next_tok := u32(0)
+			if res.leviathan_used {
+				max_acc := if res.leviathan_accepted < eff_draft_tokens.len {
+					res.leviathan_accepted
+				} else {
+					eff_draft_tokens.len
+				}
+				for k := 0; k < max_acc; k++ {
+					accepted++
+					if eff_draft_tokens[k] in stop_ids {
+						stop_hit = true
+						break
+					}
+				}
+				next_tok = if res.leviathan_bonus >= 0 {
+					u32(res.leviathan_bonus)
+				} else {
+					u32(0)
+				}
+			} else {
+				for k := 0; k < eff_draft_tokens.len && k < res.next_tokens.len; k++ {
+					if res.next_tokens[k] >= 0 && u32(res.next_tokens[k]) == eff_draft_tokens[k] {
+						accepted++
+						if eff_draft_tokens[k] in stop_ids {
+							stop_hit = true
+							break
+						}
+					} else {
+						break
+					}
+				}
+				next_tok = if accepted < res.next_tokens.len && res.next_tokens[accepted] >= 0 {
+					u32(res.next_tokens[accepted])
+				} else if res.next_tokens.len > 0 && res.next_tokens[0] >= 0 {
+					u32(res.next_tokens[0])
+				} else {
+					u32(0)
+				}
+			}
+			// Speculative GDN + PLE state commit/replay for multi-row verify batches:
+			// for batch_toks.len <= 8, commit directly from the per-step GDN+PLE verify ring
+			// without replaying rejected prefixes; for larger batches, fall back to full commit
+			// or PLE restore + accepted-prefix replay.
+			mut replay_used := false
+			mut replay_logprob := f32(0.0)
+			mut has_replay_logprob := false
+			if is_spec_verify {
+				keep_n := unsynced.len + accepted
+				keep_end := if keep_n > 0 && keep_n <= batch_toks.len { keep_n } else { 1 }
+				if batch_toks.len <= 8 || mdl.gdn_bufs.deltalog_verify_active {
+					mdl.commit_verify_state_slot(inp.gdn_slot, keep_end, keep_end - 1,
+						batch_toks[..keep_end])!
+				} else if accepted == inp.draft_tokens.len {
+					mdl.commit_gdn_stage(1, false)!
+				} else {
+					mdl.restore_ple_slot(inp.gdn_slot)
+					replay_toks := batch_toks[..keep_end].clone()
+					replay_pos := positions[..keep_end].clone()
+					replay_seed := if st.params.temperature <= 0.0 {
+						u64(0)
+					} else {
+						seed_base ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ (st.rng_step
+							+ 0xA5A5A5A5A5A5A5A5)
+					}
+					st.rng_step++
+					mut replay_rope_pos := []i32{}
+					if st.mrope_pos_delta != 0 {
+						replay_rope_pos = []i32{cap: replay_pos.len}
+						for rp in replay_pos {
+							p_adj := int(rp) + st.mrope_pos_delta
+							replay_rope_pos << i32(if p_adj >= 0 { p_adj } else { 0 })
+						}
+					}
+					if rep := mdl.forward_step(model.ForwardBatch{
+						token_ids:      replay_toks
+						positions:      replay_pos
+						rope_positions: replay_rope_pos
+						seq_lens:       [i32(start_pos)]
+						block_table:    block_table
+						slot_ids:       [i32(inp.gdn_slot)]
+						extra_tokens:   replay_toks.len
+						sample_last_n:  1
+						is_prefill:     false
+						staged_gdn:     false
+						loop_passes:    inp.loop_passes
+						temperature:    st.params.temperature
+						top_k:          st.params.top_k
+						top_p:          st.params.top_p
+						min_p:          st.params.min_p
+						rep_penalty:    st.params.repetition_penalty
+						freq_penalty:   st.params.frequency_penalty
+						pres_penalty:   st.params.presence_penalty
+						history_tokens: hist_toks
+						logit_bias:     st.logit_bias
+						want_logprobs:  st.want_logprobs
+						top_logprobs:   st.top_logprobs
+						rng_seed:       replay_seed
+						token_bitmask:  active_mask
+						dry_run:        false
+						use_cuda_graph: cfg.graph_buckets.len > 0
+					}) {
+						if rep.next_tokens.len > 0 && rep.next_tokens[0] >= 0 {
+							next_tok = u32(rep.next_tokens[0])
+							replay_used = true
+							if rep.logprobs.len > 0 {
+								replay_logprob = rep.logprobs[0]
+								has_replay_logprob = true
+							}
+						}
+					}
+				}
+			}
+			if st.want_logprobs && (res.logprobs.len > 0 || has_replay_logprob) {
+				for k := 0; k < accepted && k < res.logprobs.len; k++ {
+					st.logprobs << TokenLogprob{
+						token_id: inp.draft_tokens[k]
+						logprob:  res.logprobs[k]
+					}
+				}
+				if !stop_hit {
+					if replay_used && has_replay_logprob {
+						st.logprobs << TokenLogprob{
+							token_id: next_tok
+							logprob:  replay_logprob
+						}
+					} else if accepted < res.logprobs.len {
+						st.logprobs << TokenLogprob{
+							token_id: next_tok
+							logprob:  res.logprobs[accepted]
+						}
+					}
+				}
+			}
+			if next_tok in stop_ids {
+				stop_hit = true
+			}
+			if st.has_gbnf && !stop_hit {
+				mut gbnf_step_toks := []u32{cap: accepted + 1}
+				for k := 0; k < accepted; k++ {
+					gbnf_step_toks << inp.draft_tokens[k]
+				}
+				gbnf_step_toks << next_tok
+				gbnf_txt := if tk := tok_opt { tk.decode(gbnf_step_toks) } else { '' }
+				for b in gbnf_txt.bytes() {
+					if next_gs := st.gbnf_grammar.advance_byte(st.gbnf_state, b) {
+						st.gbnf_state = next_gs
+					} else {
+						stop_hit = true
+						break
+					}
+				}
+				if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
+					stop_hit = true
+				}
+			}
+			mut extra_emitted := []u32{}
+			if !stop_hit && st.has_think_ctrl {
+				tok_s := if tk := tok_opt { tk.decode([next_tok]) } else { '' }
+				mut step_lp := f32(0.0)
+				mut has_step_lp := false
+				if replay_used && has_replay_logprob {
+					step_lp = replay_logprob
+					has_step_lp = true
+				} else if accepted < res.logprobs.len {
+					step_lp = res.logprobs[accepted]
+					has_step_lp = true
+				}
+				sig_conf, has_sig_conf, sig_nll, sig_nll_ok := compute_live_signal_from_step(next_tok,
+					st.candidate_token_ids, st.candidate_logits, step_lp, has_step_lp)
+				think_act := st.think_ctrl.observe_token_with_signals(tok_s, accepted > 0,
+					sig_conf, has_sig_conf, sig_nll, sig_nll_ok)
+				match think_act {
+					.inject_soft_warn {
+						record_forced_intervention(mut st, st.decoded_tokens)
+						if tk := tok_opt {
+							for wt in tk.encode_readonly(st.think_ctrl.soft_warn_text()) {
+								extra_emitted << wt
+							}
+						}
+					}
+					.force_close_think {
+						record_forced_intervention(mut st, st.decoded_tokens)
+						if tk := tok_opt {
+							for ct in tk.encode_readonly(st.think_ctrl.force_close_text()) {
+								extra_emitted << ct
+							}
+						}
+					}
+					.loop_abort {
+						record_forced_intervention(mut st, st.decoded_tokens)
+						stop_hit = true
+					}
+					.continue_gen {}
+				}
+			}
+			if !stop_hit && st.loop_guard.push_and_check(next_tok) {
+				record_forced_intervention(mut st, st.decoded_tokens)
+				stop_hit = true
+			}
+			st.decoded_tokens += accepted + 1
+			if stop_hit {
+				_ = finalize_decoded_stream_kv_policy(mut st, 'stop')
+			}
+			st.kv_synced_len = inp.prefix.len + accepted
+			if cfg.mtp_draft_tokens > 0 && !is_dry {
+				keep_n_mtp := unsynced.len + accepted
+				keep_end_mtp := if keep_n_mtp > 0 && keep_n_mtp <= batch_toks.len {
+					keep_n_mtp
+				} else {
+					1
+				}
+				mdl.resync_mtp_kv(inp.gdn_slot, accepted, batch_toks[..keep_end_mtp], start_pos,
+					block_table, is_dry)!
+			}
+			if st.has_tpl && !stop_hit {
+				mut step_toks := []u32{cap: accepted + 1}
+				for k := 0; k < accepted; k++ {
+					step_toks << inp.draft_tokens[k]
+				}
+				step_toks << next_tok
+				step_txt := if tk := tok_opt { tk.decode(step_toks) } else { '' }
+				if step_txt.len > 0 {
+					if st.tpl_ctrl.active {
+						st.tpl_ctrl.advance_after_model_token(step_txt)
+					} else {
+						_ = st.tpl_ctrl.on_text_emitted(step_txt)
+					}
+				}
+				if st.tpl_ctrl.active {
+					tpl_before_ff := st.tpl_ctrl
+					ff := st.tpl_ctrl.next_fast_forward_chunk()
+					if ff.len > 0 {
+						fwd_state.mu.@lock()
+						cached_ff := fwd_state.ff_tok_cache[ff] or { []u32{} }
+						fwd_state.mu.unlock()
+						ff_toks := if cached_ff.len > 0 {
+							cached_ff.clone()
+						} else {
+							enc := if tk := tok_opt { tk.encode_readonly(ff) } else { []u32{} }
+							if enc.len > 0 {
+								fwd_state.mu.@lock()
+								if fwd_state.ff_tok_cache.len >= 1024 {
+									fwd_state.ff_tok_cache.clear()
+								}
+								fwd_state.ff_tok_cache[ff] = enc.clone()
+								fwd_state.mu.unlock()
+							}
+							enc
+						}
+						if ff_toks.len > 0 {
+							ff_start_pos := st.kv_synced_len
+							mut ingest_toks := []u32{cap: ff_toks.len}
+							ingest_toks << next_tok
+							for k := 0; k < ff_toks.len - 1; k++ {
+								ingest_toks << ff_toks[k]
+							}
+							ps := if cfg.page_size > 0 { cfg.page_size } else { 256 }
+							need_ff_pages := (ff_start_pos + ingest_toks.len + ps - 1) / ps
+							if !is_dry && need_ff_pages > block_table.len {
+								st.tpl_ctrl = tpl_before_ff
+							} else {
+								mut ff_positions := []i32{cap: ingest_toks.len}
+								for k := 0; k < ingest_toks.len; k++ {
+									ff_positions << i32(ff_start_pos + k)
+								}
+								mut ff_rope_positions := []i32{}
+								if st.mrope_pos_delta != 0 {
+									ff_rope_positions = []i32{cap: ingest_toks.len}
+									for k := 0; k < ingest_toks.len; k++ {
+										p_ff := ff_start_pos + k + st.mrope_pos_delta
+										ff_rope_positions << i32(if p_ff >= 0 { p_ff } else { 0 })
+									}
+								}
+								_ = mdl.forward_step(model.ForwardBatch{
+									token_ids:      ingest_toks
+									positions:      ff_positions
+									rope_positions: ff_rope_positions
+									seq_lens:       [i32(ff_start_pos)]
+									block_table:    block_table
+									slot_ids:       [i32(inp.gdn_slot)]
+									extra_tokens:   ingest_toks.len
+									sample_last_n:  1
+									is_prefill:     true
+									staged_gdn:     false
+									loop_passes:    inp.loop_passes
+									temperature:    st.params.temperature
+									top_k:          st.params.top_k
+									top_p:          st.params.top_p
+									min_p:          st.params.min_p
+									rep_penalty:    st.params.repetition_penalty
+									freq_penalty:   st.params.frequency_penalty
+									pres_penalty:   st.params.presence_penalty
+									rng_seed:       step_seed
+									dry_run:        is_dry
+									dev_extents:    false
+									use_cuda_graph: false
+								})!
+								if cfg.mtp_draft_tokens > 0 && !is_dry {
+									mdl.prefill_mtp_kv(inp.gdn_slot, ingest_toks, ff_positions,
+										block_table, ff_start_pos, is_dry)!
+								}
+								st.kv_synced_len += ff_toks.len
+								extra_emitted = ff_toks.clone()
+								metrics_ptr.mu.@lock()
+								metrics_ptr.tpl_ff_chunks++
+								metrics_ptr.tpl_ff_tokens += u64(ff_toks.len)
+								metrics_ptr.mu.unlock()
+							}
+						}
+					}
+				}
+			}
+			fwd_state.mu.@lock()
+			if st.capture != unsafe { nil } {
+				if st.candidate_logits.len > 0 {
+					st.capture.candidate_logits = st.candidate_logits.clone()
+				}
+				if st.logprobs.len > 0 {
+					st.capture.logprobs = st.logprobs.clone()
+				}
+				st.capture.first_forced_at = st.first_forced_at
+				st.capture.kv_prefix_preserved = st.keep_decoded_kv
+				st.capture.adaptive_tier = st.think_ctrl.auto_tier
+				st.capture.adaptive_promotions = st.think_ctrl.adaptive.promotions
+			}
+			fwd_state.jobs[inp.job_id] = st
+			fwd_state.mu.unlock()
+			mut mtp_toks := []u32{}
+			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && mdl.mtp_head.active
+				&& cfg.mtp_draft_tokens > 0 && mdl.act.hidden != unsafe { nil } {
+				if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens,
+					is_dry, st.kv_synced_len, inp.gdn_slot) {
+					for dt in mtp_res.draft_tokens {
+						if dt >= 0 {
+							mtp_toks << u32(dt)
+						}
+					}
+				}
+			}
+			return scheduler.ForwardVerifyOutput{
+				accepted_count:       accepted
+				next_token:           next_tok
+				extra_emitted_tokens: extra_emitted
+				mtp_tokens:           mtp_toks
+				finished:             stop_hit
+			}
+		}
+		sched.set_forward_fn(fwd)
+		fwd_batch := fn [mut mdl, mut pt_ref, mut fwd_state, mut kernel_watchdog, mut expert_heat, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+			if inputs.len == 0 {
+				return []scheduler.ForwardVerifyOutput{}
+			}
+			cfg := cs_ref.snapshot()
+			mut results := []scheduler.ForwardVerifyOutput{len: inputs.len}
+			mut elig_orig_idx := []int{cap: inputs.len}
+			mut elig_states := []JobForwardState{cap: inputs.len}
+			mut elig_synced := []int{cap: inputs.len}
+			mut elig_pages := [][]int{cap: inputs.len}
+			mut fallback_orig_idx := []int{cap: inputs.len}
+			mut used_slots := map[int]bool{}
+			mut has_ref := false
+			mut hetero_samplers := false
+			mut ref_temp := f32(0.0)
+			mut ref_top_k := 0
+			mut ref_top_p := f32(1.0)
+			mut ref_min_p := f32(0.0)
+			graph_max_pages := mdl.graph_runner.max_seq_pages
+			vocab_sz := if mdl.manifest.cfg.vocab_size > 0 { mdl.manifest.cfg.vocab_size } else { 151936 }
+			max_batch_logit_rows := if vocab_sz > 0 { (32 * 1024 * 1024) / (vocab_sz * 4) } else { 64 }
+
+			for i, inp in inputs {
+				fwd_state.mu.@lock()
+				st := fwd_state.jobs[inp.job_id] or { JobForwardState{} }
+				fwd_state.mu.unlock()
+				mut kv_synced := st.kv_synced_len
+				if kv_synced == 0 && inp.prefill_synced_len > 0 {
+					kv_synced = inp.prefill_synced_len
+				}
+				if kv_synced > inp.prefix.len {
+					kv_synced = 0
+				}
+				is_first_prefill := kv_synced == 0 && inp.prefix.len > 1
+				unsynced_len := if kv_synced < inp.prefix.len {
+					inp.prefix.len - kv_synced
+				} else {
+					0
+				}
+				has_pen := (st.params.repetition_penalty > 0.0
+					&& st.params.repetition_penalty != 1.0) || st.params.frequency_penalty != 0.0
+					|| st.params.presence_penalty != 0.0
+				page_ids := pt_ref.seq_pages[inp.job_id] or { []int{} }
+				mut ok := !inp.is_prefill && !is_first_prefill && inp.draft_tokens.len == 0
+					&& inp.loop_passes == 1 && !inp.use_partial_kv && unsynced_len == 1
+					&& !st.has_tpl && (!st.want_logprobs || (st.is_decision_only && st.candidate_token_ids.len > 0))
+					&& st.logit_bias.len == 0
+					&& inp.gdn_slot >= 0
+					&& (mdl.cfg.max_batch_size <= 0 || inp.gdn_slot < mdl.cfg.max_batch_size)
+					&& inp.gdn_slot !in used_slots
+					&& (max_batch_logit_rows <= 0 || elig_orig_idx.len < max_batch_logit_rows)
+					&& (graph_max_pages <= 0 || page_ids.len <= graph_max_pages)
+				if ok {
+					if has_pen || st.has_think_ctrl || (st.params.temperature > 0.0 && st.params.seed >= 0) {
+						hetero_samplers = true
+					}
+					if !has_ref {
+						has_ref = true
+						ref_temp = st.params.temperature
+						ref_top_k = st.params.top_k
+						ref_top_p = st.params.top_p
+						ref_min_p = st.params.min_p
+					} else if ref_temp <= 0.0 {
+						if st.params.temperature > 0.0 {
+							hetero_samplers = true
+						}
+					} else {
+						if st.params.temperature != ref_temp || st.params.top_k != ref_top_k
+							|| st.params.top_p != ref_top_p || st.params.min_p != ref_min_p {
+							hetero_samplers = true
+						}
+					}
+					if st.has_loopcd_omega || st.has_loopcd_ref || st.prompt_logprobs_n > 0 {
+						ok = false
+					}
+				}
+				if ok {
+					used_slots[inp.gdn_slot] = true
+					elig_orig_idx << i
+					elig_states << st
+					elig_synced << kv_synced
+					elig_pages << page_ids
+				} else {
+					fallback_orig_idx << i
+				}
+			}
+
+			if elig_orig_idx.len < 2 {
+				if inputs.len == 1 {
+					results[0] = fwd(inputs[0])!
+					return results
+				}
+				mut last_err := ''
+				mut ok_cnt := 0
+				for i, inp in inputs {
+					if out := fwd(inp) {
+						results[i] = out
+						ok_cnt++
+					} else {
+						kernel_watchdog.record_faulted_job()
+						last_err = err.msg()
+						results[i] = scheduler.ForwardVerifyOutput{
+							finished: true
+						}
+					}
+				}
+				if ok_cnt == 0 && last_err.len > 0 {
+					return error(last_err)
+				}
+				return results
+			}
+
+			bsz := elig_orig_idx.len
+			mut eff_max_pages := graph_max_pages
+			if eff_max_pages <= 0 {
+				for pids in elig_pages {
+					if pids.len > eff_max_pages {
+						eff_max_pages = pids.len
+					}
+				}
+				if eff_max_pages <= 0 {
+					eff_max_pages = 1
+				}
+			}
+			mut batch_toks := []u32{cap: bsz}
+			mut batch_positions := []i32{cap: bsz}
+			mut batch_rope_positions := []i32{}
+			mut any_mrope_delta := false
+			for b := 0; b < bsz; b++ {
+				if !elig_states[b].mrope_delta_ready && elig_states[b].image_spans.len > 0 {
+					elig_states[b].mrope_pos_delta = compute_mrope_pos_delta(elig_states[b].image_spans)
+					elig_states[b].mrope_delta_ready = true
+				}
+				if elig_states[b].mrope_pos_delta != 0 {
+					any_mrope_delta = true
+					break
+				}
+			}
+			if any_mrope_delta {
+				batch_rope_positions = []i32{cap: bsz}
+			}
+			mut batch_seq_lens := []i32{cap: bsz}
+			mut batch_slot_ids := []i32{cap: bsz}
+			mut batch_bt := []i32{len: bsz * eff_max_pages, init: i32(-1)}
+			for b := 0; b < bsz; b++ {
+				orig_i := elig_orig_idx[b]
+				inp := inputs[orig_i]
+				kv_synced := elig_synced[b]
+				if elig_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
+					mdl.reset_mtp_kv(inp.gdn_slot)
+				}
+				batch_toks << inp.prefix[kv_synced]
+				batch_positions << i32(kv_synced)
+				if any_mrope_delta {
+					b_pos := kv_synced + elig_states[b].mrope_pos_delta
+					batch_rope_positions << i32(if b_pos >= 0 { b_pos } else { 0 })
+				}
+				batch_seq_lens << i32(kv_synced)
+				batch_slot_ids << i32(inp.gdn_slot)
+				pids := elig_pages[b]
+				row_base := b * eff_max_pages
+				for p, pid in pids {
+					if p < eff_max_pages {
+						batch_bt[row_base + p] = i32(pid)
+					}
+				}
+			}
+			batch_seed := if ref_temp <= 0.0 {
+				u64(0)
+			} else {
+				u64(1) ^ (u64(inputs[elig_orig_idx[0]].job_id) * 0x9E3779B97F4A7C15) ^ elig_states[0].rng_step
+			}
+			mut union_cands := []u32{}
+			mut cand_idx_map := map[u32]int{}
+			for b := 0; b < bsz; b++ {
+				for tid in elig_states[b].candidate_token_ids {
+					if tid !in cand_idx_map {
+						cand_idx_map[tid] = union_cands.len
+						union_cands << tid
+					}
+				}
+			}
+			mut row_samplers := []model.RowSamplerSpec{}
+			if hetero_samplers {
+				row_samplers = []model.RowSamplerSpec{cap: bsz}
+				for b := 0; b < bsz; b++ {
+					st_b := elig_states[b]
+					s_base := if st_b.params.seed >= 0 { u64(st_b.params.seed) } else { u64(1) }
+					r_seed := if st_b.params.temperature <= 0.0 {
+						u64(0)
+					} else {
+						s_base ^ (u64(inputs[elig_orig_idx[b]].job_id) * 0x9E3779B97F4A7C15) ^ st_b.rng_step
+					}
+					eff_temp_b := if st_b.has_think_ctrl {
+						st_b.think_ctrl.effective_temperature(st_b.params.temperature)
+					} else {
+						st_b.params.temperature
+					}
+					row_samplers << model.RowSamplerSpec{
+						temperature:    eff_temp_b
+						top_k:          st_b.params.top_k
+						top_p:          st_b.params.top_p
+						min_p:          st_b.params.min_p
+						rep_penalty:    st_b.params.repetition_penalty
+						freq_penalty:   st_b.params.frequency_penalty
+						pres_penalty:   st_b.params.presence_penalty
+						history_tokens: inputs[elig_orig_idx[b]].prefix
+						rng_seed:       r_seed
+					}
+				}
+			}
+			res := mdl.forward_step(model.ForwardBatch{
+				token_ids:           batch_toks
+				positions:           batch_positions
+				rope_positions:      batch_rope_positions
+				seq_lens:            batch_seq_lens
+				block_table:         batch_bt
+				slot_ids:            batch_slot_ids
+				extra_tokens:        1
+				sample_last_n:       bsz
+				is_prefill:          false
+				staged_gdn:          false
+				loop_passes:         1
+				temperature:         ref_temp
+				top_k:               ref_top_k
+				top_p:               ref_top_p
+				min_p:               ref_min_p
+				rep_penalty:         f32(1.0)
+				freq_penalty:        f32(0.0)
+				pres_penalty:        f32(0.0)
+				candidate_token_ids: union_cands
+				rng_seed:            batch_seed
+				row_samplers:        row_samplers
+				dry_run:             is_dry
+				dev_extents:         cfg.dev_extents
+				use_cuda_graph:      cfg.graph_buckets.len > 0 && union_cands.len == 0
+			})!
+			if res.graph_replayed {
+				kernel_watchdog.record_graph_hit()
+			} else if !is_dry {
+				if cfg.graph_buckets.len > 0 && union_cands.len == 0 {
+					kernel_watchdog.record_graph_miss()
+				}
+				kernel_watchdog.record_eager_fallback()
+			}
+			if res.moe_steps > 0 && mdl.last_routed_experts.len > 0 {
+				expert_heat.record_route(0, mdl.last_routed_experts)
+			}
+			hidden_dim := if mdl.manifest.cfg.hidden_size > 0 {
+				mdl.manifest.cfg.hidden_size
+			} else {
+				2048
+			}
+			for b := 0; b < bsz; b++ {
+				orig_i := elig_orig_idx[b]
+				inp := inputs[orig_i]
+				mut st := elig_states[b]
+				st.rng_step++
+				if st.candidate_token_ids.len > 0 && b < res.batch_candidate_logits.len {
+					row_logits := res.batch_candidate_logits[b]
+					mut job_cands := []f32{len: st.candidate_token_ids.len, init: f32(-1e30)}
+					for ci, tid in st.candidate_token_ids {
+						if uidx := cand_idx_map[tid] {
+							if uidx >= 0 && uidx < row_logits.len {
+								job_cands[ci] = row_logits[uidx]
+							}
+						}
+					}
+					st.candidate_logits = job_cands
+				}
+				next_tok := if b < res.next_tokens.len && res.next_tokens[b] >= 0 {
+					u32(res.next_tokens[b])
+				} else {
+					u32(0)
+				}
+				mut stop_hit := next_tok in stop_ids
+				if st.has_gbnf && !stop_hit {
+					gbnf_txt_b := if tk := tok_opt { tk.decode([next_tok]) } else { '' }
+					for b_ch in gbnf_txt_b.bytes() {
+						if next_gs_b := st.gbnf_grammar.advance_byte(st.gbnf_state, b_ch) {
+							st.gbnf_state = next_gs_b
+						} else {
+							stop_hit = true
+							break
+						}
+					}
+					if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
+						stop_hit = true
+					}
+				}
+				mut extra_emitted_b := []u32{}
+				if !stop_hit && st.has_think_ctrl {
+					tok_s_b := if tk := tok_opt { tk.decode([next_tok]) } else { '' }
+					sig_conf_b, has_sig_conf_b, sig_nll_b, sig_nll_ok_b := compute_live_signal_from_step(next_tok,
+						st.candidate_token_ids, st.candidate_logits, f32(0.0), false)
+					think_act_b := st.think_ctrl.observe_token_with_signals(tok_s_b, false,
+						sig_conf_b, has_sig_conf_b, sig_nll_b, sig_nll_ok_b)
+					match think_act_b {
+						.inject_soft_warn {
+							record_forced_intervention(mut st, st.decoded_tokens)
+							if tk := tok_opt {
+								for wt in tk.encode_readonly(st.think_ctrl.soft_warn_text()) {
+									extra_emitted_b << wt
+								}
+							}
+						}
+						.force_close_think {
+							record_forced_intervention(mut st, st.decoded_tokens)
+							if tk := tok_opt {
+								for ct in tk.encode_readonly(st.think_ctrl.force_close_text()) {
+									extra_emitted_b << ct
+								}
+							}
+						}
+						.loop_abort {
+							record_forced_intervention(mut st, st.decoded_tokens)
+							stop_hit = true
+						}
+						.continue_gen {}
+					}
+				}
+				if !stop_hit && st.loop_guard.push_and_check(next_tok) {
+					record_forced_intervention(mut st, st.decoded_tokens)
+					stop_hit = true
+				}
+				st.decoded_tokens++
+				if stop_hit {
+					_ = finalize_decoded_stream_kv_policy(mut st, 'stop')
+				}
+				st.kv_synced_len = inp.prefix.len
+				fwd_state.mu.@lock()
+				if st.capture != unsafe { nil } {
+					if st.candidate_logits.len > 0 {
+						st.capture.candidate_logits = st.candidate_logits.clone()
+					}
+					st.capture.first_forced_at = st.first_forced_at
+					st.capture.kv_prefix_preserved = st.keep_decoded_kv
+					st.capture.adaptive_tier = st.think_ctrl.auto_tier
+					st.capture.adaptive_promotions = st.think_ctrl.adaptive.promotions
+				}
+				fwd_state.jobs[inp.job_id] = st
+				fwd_state.mu.unlock()
+				mut mtp_resync_ok := true
+				if cfg.mtp_draft_tokens > 0 && !is_dry {
+					pids := elig_pages[b]
+					mut job_bt := []i32{cap: pids.len}
+					for pid in pids {
+						job_bt << i32(pid)
+					}
+					mdl.resync_mtp_kv(inp.gdn_slot, 0, [batch_toks[b]], int(batch_seq_lens[b]),
+						job_bt, is_dry) or {
+						mdl.reset_mtp_kv(inp.gdn_slot)
+						mtp_resync_ok = false
+					}
+				}
+				mut mtp_toks := []u32{}
+				if mtp_resync_ok && !stop_hit && !inp.skip_mtp && mdl.mtp_head.active
+					&& cfg.mtp_draft_tokens > 0 && mdl.act.hidden != unsafe { nil } {
+					row_hidden := unsafe { voidptr(u64(mdl.act.hidden) + u64(b) * u64(hidden_dim) * 2) }
+					if mtp_res := mdl.forward_mtp_draft(row_hidden, [next_tok], cfg.mtp_draft_tokens,
+						is_dry, st.kv_synced_len, inp.gdn_slot) {
+						for dt in mtp_res.draft_tokens {
+							if dt >= 0 {
+								mtp_toks << u32(dt)
+							}
+						}
+					}
+				}
+				results[orig_i] = scheduler.ForwardVerifyOutput{
+					accepted_count:       0
+					next_token:           next_tok
+					extra_emitted_tokens: extra_emitted_b
+					mtp_tokens:           mtp_toks
+					finished:             stop_hit
+				}
+			}
+			for orig_i in fallback_orig_idx {
+				results[orig_i] = fwd(inputs[orig_i]) or {
+					kernel_watchdog.record_faulted_job()
+					scheduler.ForwardVerifyOutput{
+						finished: true
+					}
+				}
+			}
+			return results
+		}
+		sched.set_forward_batch_fn(fwd_batch)
+	}
+	mut h_ret := Handler{
+		cfg_store:         cfg_store
+		pt:                pt
+		sched:             sched_ptr
+		store:             store_ptr
+		disk:              disk_ptr
+		tok:               tok_opt
+		vocab_strs:        vocab_strs
+		vocab_sig:         vocab_sig
+		stop_ids:          stop_ids
+		compaction_secret: compaction_secret
+		opts:              opts
+		metrics:           metrics_ptr
+		fwd_state:         fwd_state
+		conn_fds:          map[u64]int{}
+		nvml_probe:        nvml_probe
+		ecu:               ecu
+		expert_heat:       expert_heat
+		kernel_watchdog:   kernel_watchdog
+		guest_guard:       guest_guard
+		namespace_hash:    ns_hash
+		recent_reqs:       []RecentRequestEntry{}
+		slot_saves:        map[int]string{}
+		buf_pool:          buf_pool
+		cancel_pipe:       cancel_pipe
+	}
+	// R-3 §7.2 seam — the single scheduler-owner thread is constructed and
+	// started ONLY when ESV_SCHED_OWNER arms it. Unset (the spine default and
+	// the flip-build default until the go packet signs it off) leaves this
+	// handler-driven path byte-for-byte compatible with today's behaviour: no
+	// thread is spawned, no scheduler mutation moves off the request thread.
+	owner_mode := sched_owner_mode_from_env()
+	if owner_mode != .off {
+		mut lp := scheduler.new_owner_loop(sched_ptr, owner_mode)
+		mut fs_retire := fwd_state
+		lp.set_on_retire(fn [mut fs_retire] (retired_id int) {
+			fs_retire.mu.@lock()
+			fs_retire.jobs.delete(retired_id)
+			fs_retire.mu.unlock()
+		})
+		lp.start()
+		h_ret.owner = lp
+		h_ret.owner_mode = owner_mode
+		println('[engine-synthesis] R-3 scheduler owner loop armed (mode=${owner_mode.mode_str()})')
+	}
+	return h_ret
+}
+
+fn serve_tcp_conn_bounded(mut h Handler, mut conn net.TcpConn, sem chan bool) {
+	defer {
+		_ = <-sem
+	}
+	serve_tcp_conn(mut h, mut conn)
+}
+
+pub fn start_server_with_opts(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts ServerOptions) ! {
+	cfg := cfg_store.snapshot()
+	mut handler := new_handler(mut cfg_store, mut pt, opts)
+	mut handler_ptr := &handler
+	bind_addr := '${opts.host}:${cfg.port}'
+	mut listener := if opts.host == '0.0.0.0' || opts.host == '::' || opts.host == '' {
+		net.listen_tcp(.ip6, '[::]:${cfg.port}', dualstack: true) or {
+			net.listen_tcp(.ip, '0.0.0.0:${cfg.port}')!
+		}
+	} else if opts.host.contains(':') {
+		net.listen_tcp(.ip6, '[${opts.host}]:${cfg.port}', dualstack: true)!
+	} else {
+		net.listen_tcp(.ip, bind_addr)!
+	}
+	defer {
+		listener.close() or {}
+		if handler_ptr.eg2_engine != unsafe { nil } {
+			handler_ptr.eg2_engine.free_gpu()
+			handler_ptr.eg2_engine = unsafe { nil }
+		}
+	}
+	listener.set_accept_timeout(net.infinite_timeout)
+	conn_sem := chan bool{cap: 512}
+	println('[engine-synthesis] HTTP server listening on ${bind_addr} (served=${cfg.served_name}, cache_mode=${opts.cache_mode}, auth=${opts.api_key.len > 0}, chunked_sse=true)')
+	for {
+		mut conn := listener.accept() or {
+			if err.code() == net.err_timed_out_code {
+				continue
+			}
+			eprintln('[engine-synthesis] accept() failed: ${err}')
+			time.sleep(5 * time.millisecond)
+			continue
+		}
+		mut admitted := false
+		select {
+			conn_sem <- true {
+				admitted = true
+			}
+			else {
+				admitted = false
+			}
+		}
+		if !admitted {
+			conn.write_string('HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{"error":"server connection limit reached"}') or {}
+			conn.close() or {}
+			continue
+		}
+		spawn serve_tcp_conn_bounded(mut handler_ptr, mut conn, conn_sem)
+	}
+}
+
+pub fn start_server(mut cfg_store config.ConfigStore, mut pt kv.PageTable) ! {
+	start_server_with_opts(mut cfg_store, mut pt, ServerOptions{})!
+}

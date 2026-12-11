@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "timestamp": "2026-12-10T21:51:39Z",
+  "sha12": "d5e2520fa3c9",
+  "host": "sm120-rtx6000",
+  "arch": "sm_120",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+  "regime": "ws_single_boot",
+  "model": "3.05bpw_uncensored_ng3",
+  "gates": {
+    "gate1_boot_kv": true,
+    "gate2_d0_baseline": true,
+    "gate3_prefill_cache": true,
+    "gate3_needle_recall": true,
+    "gate3_cache_hit": true,
+    "gate4_d3_hybrid_mtp": true,
+    "gate5_multilane": true,
+    "gate6_structured_tools": true,
+    "gate6_json_valid": true,
+    "gate6_tool_call": true,
+    "all_passed": true
+  },
+  "metrics": {
+    "boot_ms": 12218.51,
+    "kv_pool_tokens": 2359296,
+    "d0_long_decode_tps": 214.15,
+    "d0_long_ttft_ms": 42.817,
+    "d0_long_itl_p50_ms": 4.656,
+    "d0_long_itl_p95_ms": 4.812,
+    "prefill_cold_tokens": 10412,
+    "prefill_cold_ms": 843.681,
+    "prefill_cold_tps": 12341.162,
+    "prefill_cold_e2e_ms": 889.898,
+    "prefill_warm_ttft_ms": 76.237,
+    "prefill_cache_speedup": 11.14,
+    "d3_ev_off_decode_tps": 259.65,
+    "d3_ev_off_accept_pct": 47.77,
+    "d3_ev_off_speedup": 1.212,
+    "d3_ev_off_replay_accept_pct": 48.5,
+    "d3_ev_on_decode_tps": 282.17,
+    "d3_ev_on_accept_pct": 54.3,
+    "d3_ev_on_speedup": 1.318,
+    "d3_ev_on_replay_accept_pct": 83.33,
+    "lane2_agg_tps": 279.29,
+    "lane4_agg_tps": 391.29,
+    "d3_ev_off": {
+      "paris_exact_match": true,
+      "decode_tps": 259.65,
+      "accept_pct": 47.77,
+      "accepted_tokens": 150,
+      "proposed_tokens": 314,
+      "speedup_vs_d0": 1.212,
+      "itl_p50_ms": 9.297,
+      "itl_p95_ms": 9.547,
+      "replay_accept_pct": 48.5,
+      "replay_proposed": 233
+    },
+    "d3_ev_on": {
+      "paris_exact_match": true,
+      "decode_tps": 282.17,
+      "accept_pct": 54.3,
+      "accepted_tokens": 158,
+      "proposed_tokens": 291,
+      "speedup_vs_d0": 1.318,
+      "itl_p50_ms": 9.283,
+      "itl_p95_ms": 9.623,
+      "replay_accept_pct": 83.33,
+      "replay_proposed": 138
+    },
+    "multilane_2": {
+      "lanes": 2,
+      "wall_ms": 687.465,
+      "ok_lanes": 2,
+      "total_tokens": 192,
+      "per_lane_tps": [
+        156.06,
+        156.92
+      ],
+      "agg_tps": 279.29
+    },
+    "multilane_4": {
+      "lanes": 4,
+      "wall_ms": 981.361,
+      "ok_lanes": 4,
+      "total_tokens": 384,
+      "per_lane_tps": [
+        106.84,
+        113.05,
+        109.72,
+        113.8
+      ],
+      "agg_tps": 391.29
+    },
+    "esv_profile_stages": {
+      "total_ms": 59.610,
+      "ple_ms": 2.090,
+      "gr_mix_ms": 3.250,
+      "gdn_proj_ms": 4.740,
+      "gdn_recur_ms": 2.920,
+      "qsa_proj_ms": 1.700,
+      "qsa_attn_ms": 4.800,
+      "moe_route_ms": 1.340,
+      "moe_experts_ms": 36.650,
+      "shared_expert_ms": 2.120,
+      "lm_head_sample_ms": 0.000
+    }
+  }
+}

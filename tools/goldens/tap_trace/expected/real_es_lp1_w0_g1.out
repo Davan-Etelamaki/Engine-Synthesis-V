@@ -1,0 +1,177 @@
+MODE GOLDEN windows=1 golden_segments=1 (ordinal pairing)
+NOTE w0 attn_out@0: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@0: prefill_min=0.9240334823000521 gold_rows=127 cov_min=0.966838289868669 viol_pf=true viol_dec=true
+NOTE w0 attn_out@1: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@1: prefill_min=0.6955455939936718 gold_rows=127 cov_min=0.8625305360061563 viol_pf=true viol_dec=true
+NOTE w0 attn_out@10: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@10: prefill_min=0.17876156235167245 gold_rows=127 cov_min=0.4316629171624049 viol_pf=true viol_dec=true
+NOTE w0 attn_out@11: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@11: prefill_min=0.17478682286920977 gold_rows=127 cov_min=0.35895263777253894 viol_pf=true viol_dec=true
+NOTE w0 attn_out@12: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@12: prefill_min=0.17612444627257082 gold_rows=127 cov_min=0.31434894820523945 viol_pf=true viol_dec=true
+NOTE w0 attn_out@13: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@13: prefill_min=-0.04467389230651004 gold_rows=127 cov_min=0.36450953496411326 viol_pf=true viol_dec=true
+NOTE w0 attn_out@14: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@14: prefill_min=-0.1277693540024072 gold_rows=127 cov_min=0.23516407759398322 viol_pf=true viol_dec=true
+NOTE w0 attn_out@15: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@15: prefill_min=0.2881300260689261 gold_rows=127 cov_min=0.34674227051451706 viol_pf=true viol_dec=true
+NOTE w0 attn_out@16: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@16: prefill_min=0.28054276581163967 gold_rows=127 cov_min=0.5364678459940422 viol_pf=true viol_dec=true
+NOTE w0 attn_out@17: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@17: prefill_min=0.592104157532938 gold_rows=127 cov_min=0.716685939623953 viol_pf=true viol_dec=true
+NOTE w0 attn_out@18: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@18: prefill_min=0.593900197208459 gold_rows=127 cov_min=0.6841561320354691 viol_pf=true viol_dec=true
+NOTE w0 attn_out@19: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@19: prefill_min=0.4239697371166909 gold_rows=127 cov_min=0.8178547072328821 viol_pf=true viol_dec=true
+NOTE w0 attn_out@2: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@2: prefill_min=0.44368447643487563 gold_rows=127 cov_min=0.803035092992652 viol_pf=true viol_dec=true
+NOTE w0 attn_out@20: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@20: prefill_min=0.7536339601750568 gold_rows=127 cov_min=0.8930901096982342 viol_pf=true viol_dec=true
+NOTE w0 attn_out@21: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@21: prefill_min=0.5570734999375104 gold_rows=127 cov_min=0.8616176686526911 viol_pf=true viol_dec=true
+NOTE w0 attn_out@22: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@22: prefill_min=0.6214727966079032 gold_rows=127 cov_min=0.7719037141035708 viol_pf=true viol_dec=true
+NOTE w0 attn_out@23: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@23: prefill_min=0.3759563859972543 gold_rows=127 cov_min=0.7347947325430951 viol_pf=true viol_dec=true
+NOTE w0 attn_out@24: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@24: prefill_min=0.7615408242465513 gold_rows=127 cov_min=0.8783553483227928 viol_pf=true viol_dec=true
+NOTE w0 attn_out@25: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@25: prefill_min=0.6929684557349365 gold_rows=127 cov_min=0.851886016394344 viol_pf=true viol_dec=true
+NOTE w0 attn_out@26: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@26: prefill_min=0.6996797685015917 gold_rows=127 cov_min=0.8197697130854099 viol_pf=true viol_dec=true
+NOTE w0 attn_out@27: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@27: prefill_min=0.6374663782156161 gold_rows=127 cov_min=0.8552286571184475 viol_pf=true viol_dec=true
+NOTE w0 attn_out@3: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@3: prefill_min=0.5630612837589937 gold_rows=127 cov_min=0.7893315814262388 viol_pf=true viol_dec=true
+NOTE w0 attn_out@4: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@4: prefill_min=0.5943959261433678 gold_rows=127 cov_min=0.8223374180895626 viol_pf=true viol_dec=true
+NOTE w0 attn_out@5: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@5: prefill_min=0.6062689834185573 gold_rows=127 cov_min=0.8527757283594245 viol_pf=true viol_dec=true
+NOTE w0 attn_out@6: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@6: prefill_min=0.6804113825911918 gold_rows=127 cov_min=0.8609828468658486 viol_pf=true viol_dec=true
+NOTE w0 attn_out@7: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@7: prefill_min=-0.11508127078108457 gold_rows=127 cov_min=0.4278711867046699 viol_pf=true viol_dec=true
+NOTE w0 attn_out@8: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@8: prefill_min=0.07951984939825273 gold_rows=127 cov_min=0.37376686838483614 viol_pf=true viol_dec=true
+NOTE w0 attn_out@9: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 attn_out@9: prefill_min=0.144970423084268 gold_rows=127 cov_min=0.3854399505742543 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@0: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@0: prefill_min=0.8828293510635961 gold_rows=127 cov_min=0.9677944794068484 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@1: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@1: prefill_min=0.86746737450894 gold_rows=127 cov_min=0.9652093162903945 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@10: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@10: prefill_min=0.3373928241722572 gold_rows=127 cov_min=0.7019517706129234 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@11: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@11: prefill_min=0.22052095043560999 gold_rows=127 cov_min=0.7068885122669675 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@12: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@12: prefill_min=0.23784938370379685 gold_rows=127 cov_min=0.6608107700498261 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@13: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@13: prefill_min=0.27251359192009694 gold_rows=127 cov_min=0.6910914302984063 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@14: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@14: prefill_min=0.6092994970418186 gold_rows=127 cov_min=0.6965977124842511 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@15: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@15: prefill_min=0.549450225306693 gold_rows=127 cov_min=0.6627978503161448 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@16: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@16: prefill_min=0.5393914849153405 gold_rows=127 cov_min=0.6551205321611774 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@17: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@17: prefill_min=0.6561572472741083 gold_rows=127 cov_min=0.7189493496412371 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@18: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@18: prefill_min=0.6744783737099046 gold_rows=127 cov_min=0.7598629034644434 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@19: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@19: prefill_min=0.673671601526785 gold_rows=127 cov_min=0.7987112473439146 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@2: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@2: prefill_min=0.8284918156609126 gold_rows=127 cov_min=0.9540197616032767 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@20: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@20: prefill_min=0.775699978458992 gold_rows=127 cov_min=0.8814961672844119 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@21: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@21: prefill_min=0.8262051039302514 gold_rows=127 cov_min=0.9127997348639996 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@22: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@22: prefill_min=0.8459425382686812 gold_rows=127 cov_min=0.9327168543272127 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@23: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@23: prefill_min=0.8452647442899671 gold_rows=127 cov_min=0.9406030521129906 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@24: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@24: prefill_min=0.8540877901200918 gold_rows=127 cov_min=0.9549923839258035 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@25: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@25: prefill_min=0.8727422087337755 gold_rows=127 cov_min=0.955054465208851 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@26: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@26: prefill_min=0.8583000188172566 gold_rows=127 cov_min=0.9642502765558177 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@27: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@27: prefill_min=0.7442223969767099 gold_rows=127 cov_min=0.9311245747211462 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@3: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@3: prefill_min=0.8264840239635004 gold_rows=127 cov_min=0.9364560043701338 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@4: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@4: prefill_min=0.8107239802377592 gold_rows=127 cov_min=0.9610182408274688 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@5: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@5: prefill_min=0.7800840395735366 gold_rows=127 cov_min=0.9489649747674705 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@6: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@6: prefill_min=0.5036532991922889 gold_rows=127 cov_min=0.8563246437088351 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@7: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@7: prefill_min=0.18450594324884664 gold_rows=127 cov_min=0.7112525186723586 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@8: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@8: prefill_min=0.4866414827771574 gold_rows=127 cov_min=0.662855933937718 viol_pf=true viol_dec=true
+NOTE w0 boundary_hidden@9: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 boundary_hidden@9: prefill_min=0.522283305673026 gold_rows=127 cov_min=0.6798587954520459 viol_pf=true viol_dec=true
+NOTE w0 in_norm@0: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@0: prefill_min=1 gold_rows=127 cov_min=1 viol_pf=false viol_dec=false
+NOTE w0 in_norm@1: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@1: prefill_min=0.8504206578647888 gold_rows=127 cov_min=0.9637325654470661 viol_pf=true viol_dec=true
+NOTE w0 in_norm@10: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@10: prefill_min=0.46781864021632497 gold_rows=127 cov_min=0.6636455958543996 viol_pf=true viol_dec=true
+NOTE w0 in_norm@11: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@11: prefill_min=0.35093135523941393 gold_rows=127 cov_min=0.6383799058628776 viol_pf=true viol_dec=true
+NOTE w0 in_norm@12: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@12: prefill_min=0.1804547153419431 gold_rows=127 cov_min=0.5628673213728146 viol_pf=true viol_dec=true
+NOTE w0 in_norm@13: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@13: prefill_min=0.23000375139849463 gold_rows=127 cov_min=0.5514837857465928 viol_pf=true viol_dec=true
+NOTE w0 in_norm@14: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@14: prefill_min=0.22211094783982607 gold_rows=127 cov_min=0.5607240139588836 viol_pf=true viol_dec=true
+NOTE w0 in_norm@15: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@15: prefill_min=0.39905021204181723 gold_rows=127 cov_min=0.6153235974997278 viol_pf=true viol_dec=true
+NOTE w0 in_norm@16: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@16: prefill_min=0.423159296028152 gold_rows=127 cov_min=0.6056017566713106 viol_pf=true viol_dec=true
+NOTE w0 in_norm@17: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@17: prefill_min=0.41969677496785257 gold_rows=127 cov_min=0.6133084649900244 viol_pf=true viol_dec=true
+NOTE w0 in_norm@18: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@18: prefill_min=0.5460030164016162 gold_rows=127 cov_min=0.7159895673608901 viol_pf=true viol_dec=true
+NOTE w0 in_norm@19: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@19: prefill_min=0.6232957871003004 gold_rows=127 cov_min=0.7530178884254238 viol_pf=true viol_dec=true
+NOTE w0 in_norm@2: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@2: prefill_min=0.8285586398177202 gold_rows=127 cov_min=0.9527212502141087 viol_pf=true viol_dec=true
+NOTE w0 in_norm@20: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@20: prefill_min=0.7275967184371469 gold_rows=127 cov_min=0.8178279906997881 viol_pf=true viol_dec=true
+NOTE w0 in_norm@21: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@21: prefill_min=0.7552757152328503 gold_rows=127 cov_min=0.8558879534626731 viol_pf=true viol_dec=true
+NOTE w0 in_norm@22: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@22: prefill_min=0.8078146476011892 gold_rows=127 cov_min=0.8981640536023499 viol_pf=true viol_dec=true
+NOTE w0 in_norm@23: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@23: prefill_min=0.8221440312698237 gold_rows=127 cov_min=0.9194364853419698 viol_pf=true viol_dec=true
+NOTE w0 in_norm@24: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@24: prefill_min=0.8024170176577613 gold_rows=127 cov_min=0.9081275922487143 viol_pf=true viol_dec=true
+NOTE w0 in_norm@25: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@25: prefill_min=0.7958925228607677 gold_rows=127 cov_min=0.9055473494471121 viol_pf=true viol_dec=true
+NOTE w0 in_norm@26: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@26: prefill_min=0.7794575676387212 gold_rows=127 cov_min=0.921388645900933 viol_pf=true viol_dec=true
+NOTE w0 in_norm@27: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@27: prefill_min=0.7861247850580151 gold_rows=127 cov_min=0.9253986400610407 viol_pf=true viol_dec=true
+NOTE w0 in_norm@3: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@3: prefill_min=0.7733741798329581 gold_rows=127 cov_min=0.9440719202365867 viol_pf=true viol_dec=true
+NOTE w0 in_norm@4: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@4: prefill_min=0.817984027010846 gold_rows=127 cov_min=0.9312422966509402 viol_pf=true viol_dec=true
+NOTE w0 in_norm@5: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@5: prefill_min=0.7790485805986604 gold_rows=127 cov_min=0.9541356338039128 viol_pf=true viol_dec=true
+NOTE w0 in_norm@6: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@6: prefill_min=0.7691531730699407 gold_rows=127 cov_min=0.9298977833445831 viol_pf=true viol_dec=true
+NOTE w0 in_norm@7: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@7: prefill_min=0.442295132357401 gold_rows=127 cov_min=0.8070246810351122 viol_pf=true viol_dec=true
+NOTE w0 in_norm@8: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@8: prefill_min=0.16024775678180908 gold_rows=127 cov_min=0.5913109981367669 viol_pf=true viol_dec=true
+NOTE w0 in_norm@9: anchor grafted 255+1 -> 256 (steps 1+2); graft file dropped from decode pool
+w0 in_norm@9: prefill_min=0.41299470571475594 gold_rows=127 cov_min=0.5830030642465663 viol_pf=true viol_dec=true
+buckets prefill early/mid/frontier viol=14141/5893/1162 min=-0.1277693540024072/0.31357807678237265/0.4817751002389943
+buckets decode  early/mid/frontier viol=3569/3486/3486 min=0.37376686838483614/0.23516407759398322/0.5989176527396659
+bonus_257vsPrefill rows=150528 viol=150331 min=-0.5712321758693903 (report-only)
+engine_extra_rows=162960 primaries=3 cos_rows=84 trace_lines=90
+stage in_norm: gold_rows=3556 viol_layers=27
+stage attn_out: gold_rows=3556 viol_layers=28
+stage boundary_hidden: gold_rows=3556 viol_layers=28
+VIOLATIONS=83 layer-rows -> FAIL

@@ -1,0 +1,5 @@
+{"kind":"measurement","arm":"a","seq":1,"dt_ms":1.0,"tok_count":5,"cached_tokens":0}
+{"kind":"measurement","arm":"a","seq":1,"dt_ms":1.00,"tok_count":5,"cached_tokens":0}
+{"kind":"layer_cos","layer":0,"cos":1}
+{"kind":"rewind_event","forced":true}
+{"kind":"leg_meta","loop_passes":3}

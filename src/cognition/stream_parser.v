@@ -1,0 +1,973 @@
+module cognition
+
+import json2
+import strings
+
+pub struct ParsedToolCall {
+pub:
+	name string
+	args map[string]string
+}
+
+pub struct ToolCallDelta {
+pub:
+	index     int
+	name      string
+	arg_key   string
+	arg_delta string
+	is_start  bool
+	is_end    bool
+}
+
+pub struct StreamDelta {
+pub:
+	content         string
+	reasoning       string
+	tool_call       ?ParsedToolCall
+	tool_call_delta ?ToolCallDelta
+}
+
+pub struct StreamParser {
+pub mut:
+	buf                string
+	in_think           bool
+	in_tool            bool
+	has_tools          bool = true
+	stream_tool_deltas bool
+	tool_call_index    int
+	tool_name          string
+	cur_param          string
+	param_depth        int
+	param_emitted_len  int
+	args               map[string]string
+	arg_order          []string
+	param_scan_pos     int
+	close_scan_pos     int
+	param_in_double    bool
+	param_in_single    bool
+	param_in_bt        bool
+	param_escaped      bool
+}
+
+pub fn new_streaming_tool_parser() StreamParser {
+	return StreamParser{
+		has_tools:          true
+		stream_tool_deltas: true
+	}
+}
+
+// Detect runaway argument repetition loops: returns true if the tail of `s` ends
+// with any repeating substring of length 16..128 repeated >= 4 consecutive times.
+pub fn detect_arg_repetition_loop(s string) bool {
+	n := s.len
+	if n < 64 {
+		return false
+	}
+	max_p := if n / 4 < 128 { n / 4 } else { 128 }
+	for p := 16; p <= max_p; p++ {
+		base := n - p
+		mut matched := true
+		for rep := 1; rep < 4; rep++ {
+			off := base - rep * p
+			for i := 0; i < p; i++ {
+				if s[off + i] != s[base + i] {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+fn json_quote_str(s string) string {
+	mut sb := strings.new_builder(s.len + 2)
+	sb.write_u8(`"`)
+	for i := 0; i < s.len; i++ {
+		ch := s[i]
+		match ch {
+			`"` {
+				sb.write_string('\\"')
+			}
+			`\\` {
+				sb.write_string('\\\\')
+			}
+			`\n` {
+				sb.write_string('\\n')
+			}
+			`\r` {
+				sb.write_string('\\r')
+			}
+			`\t` {
+				sb.write_string('\\t')
+			}
+			0x08 {
+				sb.write_string('\\b')
+			}
+			0x0c {
+				sb.write_string('\\f')
+			}
+			else {
+				if ch < 0x20 {
+					sb.write_string('\\u00')
+					hex := '0123456789abcdef'
+					sb.write_u8(hex[(ch >> 4) & 0x0f])
+					sb.write_u8(hex[ch & 0x0f])
+				} else {
+					sb.write_u8(ch)
+				}
+			}
+		}
+	}
+	sb.write_u8(`"`)
+	return sb.str()
+}
+
+fn is_valid_json_int_lit(t string) bool {
+	if t.len == 0 {
+		return false
+	}
+	mut i := 0
+	if t[i] == `-` {
+		i++
+		if i >= t.len {
+			return false
+		}
+	}
+	if t[i] == `0` {
+		return i + 1 == t.len
+	}
+	if t[i] < `1` || t[i] > `9` {
+		return false
+	}
+	i++
+	for i < t.len {
+		if t[i] < `0` || t[i] > `9` {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+fn is_valid_json_num_lit(t string) bool {
+	if t.len == 0 {
+		return false
+	}
+	mut i := 0
+	if t[i] == `-` {
+		i++
+		if i >= t.len {
+			return false
+		}
+	}
+	if t[i] == `0` {
+		i++
+	} else if t[i] >= `1` && t[i] <= `9` {
+		i++
+		for i < t.len && t[i] >= `0` && t[i] <= `9` {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < t.len && t[i] == `.` {
+		i++
+		if i >= t.len || t[i] < `0` || t[i] > `9` {
+			return false
+		}
+		for i < t.len && t[i] >= `0` && t[i] <= `9` {
+			i++
+		}
+	}
+	if i < t.len && (t[i] == `e` || t[i] == `E`) {
+		i++
+		if i < t.len && (t[i] == `+` || t[i] == `-`) {
+			i++
+		}
+		if i >= t.len || t[i] < `0` || t[i] > `9` {
+			return false
+		}
+		for i < t.len && t[i] >= `0` && t[i] <= `9` {
+			i++
+		}
+	}
+	return i == t.len
+}
+
+fn strip_trailing_json_commas(s string) string {
+	mut sb := strings.new_builder(s.len)
+	mut in_str := false
+	mut escaped := false
+	for i := 0; i < s.len; i++ {
+		ch := s[i]
+		if in_str {
+			sb.write_u8(ch)
+			if escaped {
+				escaped = false
+			} else if ch == `\\` {
+				escaped = true
+			} else if ch == `"` {
+				in_str = false
+			}
+			continue
+		}
+		if ch == `"` {
+			in_str = true
+			sb.write_u8(ch)
+			continue
+		}
+		if ch == `,` {
+			mut j := i + 1
+			for j < s.len && (s[j] == ` ` || s[j] == `\t` || s[j] == `\n` || s[j] == `\r`) {
+				j++
+			}
+			if j < s.len && (s[j] == `}` || s[j] == `]`) {
+				continue
+			}
+		}
+		sb.write_u8(ch)
+	}
+	return sb.str()
+}
+
+fn repair_json_container(trimmed string, expected_type string) ?string {
+	want_obj := expected_type == 'object'
+	want_arr := expected_type == 'array'
+	if !want_obj && !want_arr {
+		return none
+	}
+	open_ch := if want_obj { u8(`{`) } else { u8(`[`) }
+	close_str := if want_obj { '}' } else { ']' }
+	if trimmed.len == 0 || trimmed[0] != open_ch {
+		return none
+	}
+	mut candidates := []string{cap: 2}
+	cleaned := strip_trailing_json_commas(trimmed)
+	candidates << cleaned
+	if !cleaned.ends_with(close_str) {
+		candidates << strip_trailing_json_commas(trimmed + close_str)
+	}
+	for cand in candidates {
+		if decoded := json2.decode[json2.Any](cand) {
+			if want_obj && decoded is map[string]json2.Any {
+				return cand
+			}
+			if want_arr && decoded is []json2.Any {
+				return cand
+			}
+		}
+	}
+	return none
+}
+
+fn encode_json_untyped_fallback(v string) string {
+	t := v.trim_space()
+	if t == 'true' || t == 'false' || t == 'null' {
+		return t
+	}
+	if t.len > 0 && (t[0] == `{` || t[0] == `[`) {
+		if _ := json2.decode[json2.Any](t) {
+			return t
+		}
+	}
+	if is_valid_json_num_lit(t) {
+		return t
+	}
+	return json_quote_str(v)
+}
+
+// ToolCallOutputContract: normalize parsed tool arguments into valid JSON adhering to
+// top-level `"properties"` types from `schema_json` (falling back safely when empty),
+// including `$ref`/`anyOf`/`oneOf`, code-fence stripping, double-encoded unwrapping,
+// quoted scalar unquoting, and scalar-to-array coercion.
+pub fn normalize_tool_args_json(args map[string]string, schema_json string) string {
+	return coerce_tool_args_json(args, schema_json)
+}
+
+pub fn is_valid_tool_boundary(tail string) bool {
+	trimmed := tail.trim_left(' \n\r\t')
+	return trimmed.len == 0 || trimmed.starts_with('<parameter=')
+		|| trimmed.starts_with('</function>') || trimmed.starts_with('</func>')
+		|| trimmed.starts_with('</tool_call>') || trimmed.starts_with('</tool_calls>')
+		|| trimmed.starts_with('</toolcall>') || trimmed.starts_with('</function_call>')
+}
+
+@[inline]
+fn is_confirmed_tool_boundary(trimmed_tail string) bool {
+	return trimmed_tail.starts_with('<parameter=') || trimmed_tail.starts_with('</function>')
+		|| trimmed_tail.starts_with('</func>') || trimmed_tail.starts_with('</tool_call>')
+		|| trimmed_tail.starts_with('</tool_calls>') || trimmed_tail.starts_with('</toolcall>')
+		|| trimmed_tail.starts_with('</function_call>')
+}
+
+// Strong structural boundary required for mid-stream unpaired-quote recovery so
+// 1-byte streaming of quoted literals like `s = "</parameter></tool_call>"` or
+// `s = "</parameter></function>"` never closes before the closing quote arrives.
+fn is_strong_unpaired_quote_boundary(trimmed_tail string) bool {
+	if trimmed_tail.starts_with('</function>') {
+		after_fn := trimmed_tail[11..].trim_left(' \n\r\t')
+		return after_fn.starts_with('</tool_call>')
+	}
+	if trimmed_tail.starts_with('<parameter=') {
+		if gt := trimmed_tail.index_after('>', 11) {
+			if _ := trimmed_tail.index_after('</parameter>', gt + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@[inline]
+fn is_ascii_alnum(b u8) bool {
+	return (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`) || b == `_`
+}
+
+// Advance incremental quote-nesting state over `s[start..limit]`.
+fn advance_quote_state(s string, start int, limit int, in_d bool, in_s bool, in_bt bool, esc bool) (bool, bool, bool, bool) {
+	mut d := in_d
+	mut sg := in_s
+	mut bt := in_bt
+	mut e := esc
+	end := if limit < s.len { limit } else { s.len }
+	for i := start; i < end; i++ {
+		ch := s[i]
+		if e {
+			e = false
+			continue
+		}
+		if (d || sg || bt) && ch == `\\` {
+			e = true
+			continue
+		}
+		if ch == `"` && !sg && !bt {
+			d = !d
+		} else if ch == `\`` && !d && !sg {
+			bt = !bt
+		} else if ch == `'` && !d && !bt {
+			if sg {
+				sg = false
+			} else if i == 0 || !is_ascii_alnum(s[i - 1]) {
+				sg = true
+			}
+		}
+	}
+	return d, sg, bt, e
+}
+
+// O(N) single-pass scan for the real closing `</parameter>` tag, ignoring tags inside
+// quoted strings, nested `<parameter=...>...</parameter>` blocks, or non-boundary prose,
+// while recovering cleanly from unpaired quotes (e.g. `5"`, `'em`) when followed by a
+// confirmed structural XML tag boundary.
+pub fn find_valid_param_close(s string, allow_unclosed_quote bool) int {
+	return find_valid_param_close_incremental(s, 0, false, false, false, false, 1, allow_unclosed_quote)
+}
+
+fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init_s bool, init_bt bool, init_esc bool, init_depth int, allow_unclosed_quote bool) int {
+	mut pos := start_pos
+	mut q_pos := start_pos
+	mut in_d := init_d
+	mut in_s := init_s
+	mut in_bt := init_bt
+	mut esc := init_esc
+	mut depth := init_depth
+	mut fallback_close := -1
+
+	for pos < s.len {
+		next_open := s.index_after('<parameter=', pos) or { s.len }
+		next_close := s.index_after('</parameter>', pos) or { break }
+		if next_open < next_close {
+			in_d, in_s, in_bt, esc = advance_quote_state(s, q_pos, next_open, in_d, in_s,
+				in_bt, esc)
+			q_pos = next_open
+			if !allow_unclosed_quote && (in_d || in_s || in_bt) {
+				pos = next_open + 11
+				continue
+			}
+			depth++
+			pos = next_open + 11
+			continue
+		}
+		in_d, in_s, in_bt, esc = advance_quote_state(s, q_pos, next_close, in_d, in_s, in_bt,
+			esc)
+		q_pos = next_close
+		tail := s[next_close + 12..]
+		trimmed_tail := tail.trim_left(' \n\r\t')
+		if !allow_unclosed_quote && (in_d || in_s || in_bt) {
+			// Remember the first `</parameter>` followed by a confirmed structural boundary
+			// ONLY when the active quote is genuinely unpaired in the remaining buffer
+			// (so `s = "</parameter></tool_call>"` is preserved while `5"` / `'em` cannot deadlock).
+			quote_reclosed := (in_d && tail.contains('"')) || (in_s && tail.contains("'"))
+				|| (in_bt && tail.contains('`'))
+			if !quote_reclosed && depth == 1 && fallback_close < 0
+				&& is_strong_unpaired_quote_boundary(trimmed_tail) {
+				fallback_close = next_close
+			}
+			pos = next_close + 12
+			continue
+		}
+		if depth > 1 {
+			depth--
+			pos = next_close + 12
+			continue
+		}
+		if trimmed_tail.len == 0 && !allow_unclosed_quote {
+			return -1
+		}
+		// If tail starts with a partial closing tag prefix like `</f` or `</t` or `<para`, hold back while streaming.
+		if !allow_unclosed_quote && trimmed_tail.starts_with('<')
+			&& ('</function>'.starts_with(trimmed_tail) || '</tool_call>'.starts_with(trimmed_tail)
+				|| '<parameter='.starts_with(trimmed_tail)) && trimmed_tail !in [
+			'</function>',
+			'</tool_call>',
+		] && !is_confirmed_tool_boundary(trimmed_tail) {
+			return -1
+		}
+		if is_valid_tool_boundary(tail) {
+			return next_close
+		}
+		pos = next_close + 12
+	}
+	if fallback_close >= 0 {
+		return fallback_close
+	}
+	return -1
+}
+
+// Parse JSON-format tool call inside `<tool_call>{...}</tool_call>`.
+fn parse_json_tool_call(raw string) ?ParsedToolCall {
+	trimmed := raw.trim_space()
+	if !trimmed.starts_with('{') {
+		return none
+	}
+	decoded := json2.decode[json2.Any](trimmed) or { return none }
+	if decoded !is map[string]json2.Any {
+		return none
+	}
+	obj := decoded as map[string]json2.Any
+	name := (obj['name'] or { return none }).str().trim_space()
+	if name.len == 0 {
+		return none
+	}
+	mut args := map[string]string{}
+	if args_any := obj['arguments'] {
+		match args_any {
+			map[string]json2.Any {
+				for k, v in args_any {
+					args[k] = match v {
+						string { v }
+						else { v.json_str() }
+					}
+				}
+			}
+			string {
+				if inner := json2.decode[json2.Any](args_any) {
+					if inner is map[string]json2.Any {
+						for k, v in inner as map[string]json2.Any {
+							args[k] = match v {
+								string { v }
+								else { v.json_str() }
+							}
+						}
+					}
+				}
+			}
+			else {}
+		}
+	}
+	return ParsedToolCall{
+		name: name
+		args: args
+	}
+}
+
+// Trailing partial-tag holdback: returns split index before any `<...` prefix of `tags`, or `s.len`.
+fn partial_tag_split(s string, tags []string) int {
+	last_lt := s.last_index('<') or { return s.len }
+	suffix := s[last_lt..]
+	for tag in tags {
+		if tag.starts_with(suffix) && suffix.len < tag.len {
+			return last_lt
+		}
+	}
+	return s.len
+}
+
+fn match_tool_call_opener_len(s string) int {
+	for tag in ['<tool_call>', '<tool_calls>', '<toolcall>', '<function_call>'] {
+		if s.starts_with(tag) {
+			return tag.len
+		}
+	}
+	return 0
+}
+
+fn find_next_tool_call_opener(s string) int {
+	mut best := s.len
+	for tag in ['<tool_call>', '<tool_calls>', '<toolcall>', '<function_call>'] {
+		if idx := s.index(tag) {
+			if idx < best {
+				best = idx
+			}
+		}
+	}
+	return best
+}
+
+fn find_tool_call_closer(s string, scan_start int) (int, int) {
+	mut best := -1
+	mut clen := 0
+	for tag in ['</tool_call>', '</tool_calls>', '</toolcall>', '</function_call>'] {
+		if idx := s.index_after(tag, scan_start) {
+			if best < 0 || idx < best {
+				best = idx
+				clen = tag.len
+			}
+		}
+	}
+	return best, clen
+}
+
+fn match_tool_call_closer_len(s string) int {
+	for tag in ['</tool_call>', '</tool_calls>', '</toolcall>', '</function_call>'] {
+		if s.starts_with(tag) {
+			return tag.len
+		}
+	}
+	return 0
+}
+
+// Parse `<function=NAME>`, `<func=NAME>`, or `<function name="NAME">`.
+fn find_function_opener(s string) (int, int, string) {
+	for prefix in ['<function=', '<func='] {
+		if fs := s.index(prefix) {
+			if gt := s.index_after('>', fs + prefix.len) {
+				name := s[fs + prefix.len..gt].trim_space().trim('"\'')
+				return fs, gt + 1, name
+			}
+		}
+	}
+	if fs := s.index('<function ') {
+		if gt := s.index_after('>', fs + 10) {
+			inside := s[fs + 10..gt].trim_space()
+			if inside.starts_with('name=') {
+				name := inside[5..].trim_space().trim('"\'')
+				return fs, gt + 1, name
+			}
+		}
+	}
+	return -1, 0, ''
+}
+
+fn trim_bounded_xml_param_whitespace(raw string) string {
+	mut val := raw
+	if val.starts_with('\r\n') {
+		val = val[2..]
+	} else if val.starts_with('\n') {
+		val = val[1..]
+	}
+	if val.ends_with('\r\n') {
+		val = val[..val.len - 2]
+	} else if val.ends_with('\n') {
+		val = val[..val.len - 1]
+	}
+	// Empty-XML whitespace handling: if the entire body was only spaces/tabs/newlines, return ''.
+	if val.len > 0 && val.trim(' \t\r\n').len == 0 && raw.trim(' \t\r\n').len == 0 {
+		return ''
+	}
+	return val
+}
+
+fn (mut p StreamParser) reset_param_scan() {
+	p.param_scan_pos = 0
+	p.param_emitted_len = 0
+	p.param_in_double = false
+	p.param_in_single = false
+	p.param_in_bt = false
+	p.param_escaped = false
+}
+
+pub fn (mut p StreamParser) feed(chunk string) []StreamDelta {
+	p.buf += chunk
+	return p.drain(false)
+}
+
+pub fn (mut p StreamParser) flush() []StreamDelta {
+	mut out := p.drain(true)
+	if p.buf.len > 0 {
+		if p.in_think {
+			out << StreamDelta{
+				reasoning: p.buf
+			}
+		} else {
+			out << StreamDelta{
+				content: p.buf
+			}
+		}
+		p.buf = ''
+		p.close_scan_pos = 0
+	}
+	return out
+}
+
+fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
+	mut out := []StreamDelta{}
+	for p.buf.len > 0 {
+		if !p.in_think && !p.in_tool {
+			if p.buf.starts_with('<think>') {
+				p.in_think = true
+				p.buf = p.buf[7..]
+				continue
+			}
+			open_tc_len := if p.has_tools { match_tool_call_opener_len(p.buf) } else { 0 }
+			if open_tc_len > 0 {
+				p.in_tool = true
+				p.tool_name = ''
+				p.cur_param = ''
+				p.param_depth = 0
+				p.args = map[string]string{}
+				p.arg_order = []string{}
+				p.close_scan_pos = 0
+				p.reset_param_scan()
+				p.buf = p.buf[open_tc_len..]
+				continue
+			}
+			ti := p.buf.index('<think>') or { p.buf.len }
+			ci := if p.has_tools { find_next_tool_call_opener(p.buf) } else { p.buf.len }
+			cut := if ti < ci { ti } else { ci }
+			if cut == p.buf.len {
+				if is_eof {
+					out << StreamDelta{
+						content: p.buf
+					}
+					p.buf = ''
+					break
+				}
+				hold_tags := if p.has_tools {
+					['<think>', '<tool_call>', '<tool_calls>', '<toolcall>', '<function_call>']
+				} else {
+					['<think>']
+				}
+				split := partial_tag_split(p.buf, hold_tags)
+				if split < p.buf.len {
+					if split > 0 {
+						out << StreamDelta{
+							content: p.buf[..split]
+						}
+						p.buf = p.buf[split..]
+					}
+					break
+				}
+				out << StreamDelta{
+					content: p.buf
+				}
+				p.buf = ''
+				break
+			}
+			if cut > 0 {
+				out << StreamDelta{
+					content: p.buf[..cut]
+				}
+				p.buf = p.buf[cut..]
+			}
+		} else if p.in_think {
+			if end_i := p.buf.index('</think>') {
+				if end_i > 0 {
+					out << StreamDelta{
+						reasoning: p.buf[..end_i]
+					}
+				}
+				p.in_think = false
+				p.buf = p.buf[end_i + 8..]
+				continue
+			}
+			if is_eof {
+				out << StreamDelta{
+					reasoning: p.buf
+				}
+				p.buf = ''
+				break
+			}
+			split := partial_tag_split(p.buf, ['</think>'])
+			if split < p.buf.len {
+				if split > 0 {
+					out << StreamDelta{
+						reasoning: p.buf[..split]
+					}
+					p.buf = p.buf[split..]
+				}
+				break
+			}
+			out << StreamDelta{
+				reasoning: p.buf
+			}
+			p.buf = ''
+			break
+		} else {
+			// Inside <tool_call>...</tool_call>: support both XML <function=NAME> and JSON {...}.
+			if p.tool_name.len == 0 {
+				trimmed_tc := p.buf.trim_left(' \n\r\t')
+				mut is_json_cand := false
+				if trimmed_tc.len > 0 {
+					is_xml_cand := trimmed_tc.starts_with('<function=')
+						|| '<function='.starts_with(trimmed_tc)
+						|| trimmed_tc.starts_with('<func=') || '<func='.starts_with(trimmed_tc)
+						|| trimmed_tc.starts_with('<function ')
+						|| '<function '.starts_with(trimmed_tc)
+						|| match_tool_call_closer_len(trimmed_tc) > 0
+						|| '</tool_call>'.starts_with(trimmed_tc)
+						|| '</tool_calls>'.starts_with(trimmed_tc)
+						|| '</toolcall>'.starts_with(trimmed_tc)
+						|| '</function_call>'.starts_with(trimmed_tc)
+					is_json_cand = trimmed_tc.starts_with('{')
+					if !is_xml_cand && !is_json_cand {
+						// Literal `<tool_call>` mention in prose/code, not an actual tool call.
+						p.in_tool = false
+						p.close_scan_pos = 0
+						out << StreamDelta{
+							content: '<tool_call>' + p.buf
+						}
+						p.buf = ''
+						continue
+					}
+				}
+				scan_start := if p.close_scan_pos > 16 { p.close_scan_pos - 16 } else { 0 }
+				fs, fn_end, fn_name := if is_json_cand {
+					-1, 0, ''
+				} else {
+					find_function_opener(p.buf)
+				}
+				close_tc, close_tc_len := find_tool_call_closer(p.buf, scan_start)
+				if fs >= 0 && (close_tc < 0 || fs < close_tc) {
+					p.tool_name = fn_name
+					p.buf = p.buf[fn_end..]
+					p.close_scan_pos = 0
+					p.reset_param_scan()
+					if p.stream_tool_deltas {
+						out << StreamDelta{
+							tool_call_delta: ToolCallDelta{
+								index:    p.tool_call_index
+								name:     p.tool_name
+								is_start: true
+							}
+						}
+					}
+					continue
+				}
+				if close_tc >= 0 {
+					inner := p.buf[..close_tc]
+					p.in_tool = false
+					p.close_scan_pos = 0
+					p.buf = p.buf[close_tc + close_tc_len..]
+					if tc := parse_json_tool_call(inner) {
+						if p.stream_tool_deltas {
+							out << StreamDelta{
+								tool_call_delta: ToolCallDelta{
+									index:    p.tool_call_index
+									name:     tc.name
+									is_start: true
+									is_end:   true
+								}
+							}
+							p.tool_call_index++
+						}
+						out << StreamDelta{
+							tool_call: tc
+						}
+					} else if inner.trim_space().len > 0 {
+						out << StreamDelta{
+							content: inner
+						}
+					}
+					continue
+				}
+				if p.buf.len > p.close_scan_pos {
+					p.close_scan_pos = p.buf.len
+				}
+				if is_eof || p.buf.len > 131072 || (!is_eof && detect_arg_repetition_loop(p.buf)) {
+					p.in_tool = false
+					p.close_scan_pos = 0
+					if tc := parse_json_tool_call(p.buf) {
+						out << StreamDelta{
+							tool_call: tc
+						}
+					} else if p.buf.len > 0 {
+						out << StreamDelta{
+							content: if is_eof { p.buf } else { '<tool_call>' + p.buf }
+						}
+					}
+					p.buf = ''
+				}
+				break
+			}
+			if !is_eof && (p.buf.len > 131072 || detect_arg_repetition_loop(p.buf)) {
+				// Runaway unclosed or repeating tool-call safety cap: flush cleanly instead of looping forever.
+				p.in_tool = false
+				p.tool_name = ''
+				p.cur_param = ''
+				p.param_depth = 0
+				p.args = map[string]string{}
+				p.close_scan_pos = 0
+				p.reset_param_scan()
+				out << StreamDelta{
+					content: p.buf
+				}
+				p.buf = ''
+				continue
+			}
+			if p.cur_param.len == 0 {
+				trimmed := p.buf.trim_left(' \n\r\t')
+				close_tc_len := match_tool_call_closer_len(trimmed)
+				if close_tc_len > 0 {
+					p.in_tool = false
+					p.close_scan_pos = 0
+					p.buf = trimmed[close_tc_len..]
+					if p.stream_tool_deltas {
+						out << StreamDelta{
+							tool_call_delta: ToolCallDelta{
+								index:  p.tool_call_index
+								name:   p.tool_name
+								is_end: true
+							}
+						}
+						p.tool_call_index++
+					}
+					out << StreamDelta{
+						tool_call: ParsedToolCall{
+							name: p.tool_name
+							args: p.args.clone()
+						}
+					}
+					p.tool_name = ''
+					p.args = map[string]string{}
+					p.arg_order = []string{}
+					p.reset_param_scan()
+					continue
+				}
+				if trimmed.starts_with('</function>') {
+					p.buf = trimmed[11..]
+					continue
+				}
+				if trimmed.starts_with('</func>') {
+					p.buf = trimmed[7..]
+					continue
+				}
+				ps := trimmed.index('<parameter=') or { break }
+				gt := trimmed.index_after('>', ps) or { break }
+				p.cur_param = trimmed[ps + 11..gt].trim_space()
+				p.param_depth = 1
+				p.buf = trimmed[gt + 1..]
+				p.reset_param_scan()
+				continue
+			}
+			mut close_idx := find_valid_param_close_incremental(p.buf, p.param_scan_pos,
+				p.param_in_double, p.param_in_single, p.param_in_bt, p.param_escaped,
+				p.param_depth, false)
+			if close_idx < 0 && is_eof {
+				close_idx = find_valid_param_close(p.buf, true)
+			}
+			if close_idx < 0 {
+				// Advance incremental scan watermark up to the safe tail before any potential tag.
+				safe_end := if p.buf.len > 12 { p.buf.len - 12 } else { 0 }
+				if safe_end > p.param_scan_pos {
+					// Only advance past bytes that contain no `</parameter>` or `<parameter=` tags.
+					next_c := p.buf.index_after('</parameter>', p.param_scan_pos) or { safe_end }
+					next_o := p.buf.index_after('<parameter=', p.param_scan_pos) or { safe_end }
+					mut adv := safe_end
+					if next_c < adv {
+						adv = next_c
+					}
+					if next_o < adv {
+						adv = next_o
+					}
+					if adv > p.param_scan_pos {
+						p.param_in_double, p.param_in_single, p.param_in_bt, p.param_escaped = advance_quote_state(p.buf,
+							p.param_scan_pos, adv, p.param_in_double, p.param_in_single,
+							p.param_in_bt, p.param_escaped)
+						p.param_scan_pos = adv
+					}
+				}
+				// Live incremental argument delta emission when enabled.
+				// Hold back any trailing `\r`/`\n` at the watermark so a bounded newline
+				// immediately before `</parameter>` is never prematurely emitted.
+				if p.stream_tool_deltas && p.param_scan_pos > p.param_emitted_len {
+					mut emit_start := p.param_emitted_len
+					if emit_start == 0 && p.buf.len > 0 && p.buf[0] == `\n` {
+						emit_start = 1
+					}
+					mut emit_end := p.param_scan_pos
+					if emit_end > emit_start && p.buf[emit_end - 1] == `\n` {
+						emit_end--
+					}
+					if emit_end > emit_start && p.buf[emit_end - 1] == `\r` {
+						emit_end--
+					}
+					if emit_end > emit_start {
+						delta_slice := p.buf[emit_start..emit_end]
+						out << StreamDelta{
+							tool_call_delta: ToolCallDelta{
+								index:     p.tool_call_index
+								name:      p.tool_name
+								arg_key:   p.cur_param
+								arg_delta: delta_slice
+							}
+						}
+						p.param_emitted_len = emit_end
+					}
+				}
+				break
+			}
+			raw_val := p.buf[..close_idx]
+			val := trim_bounded_xml_param_whitespace(raw_val)
+			if p.stream_tool_deltas {
+				// Emit any remaining unemitted tail of this parameter value.
+				mut rem_start := p.param_emitted_len
+				mut rem_end := close_idx
+				if rem_start == 0 && rem_end > 0 && raw_val[0] == `\n` {
+					rem_start = 1
+				}
+				if rem_end > rem_start && raw_val[rem_end - 1] == `\n` {
+					rem_end--
+				}
+				if rem_end > rem_start {
+					out << StreamDelta{
+						tool_call_delta: ToolCallDelta{
+							index:     p.tool_call_index
+							name:      p.tool_name
+							arg_key:   p.cur_param
+							arg_delta: raw_val[rem_start..rem_end]
+						}
+					}
+				}
+			}
+			if p.cur_param !in p.args {
+				p.arg_order << p.cur_param
+			}
+			p.args[p.cur_param] = val
+			p.cur_param = ''
+			p.param_depth = 0
+			p.reset_param_scan()
+			p.buf = p.buf[close_idx + 12..]
+		}
+	}
+	return out
+}
+
+// D3-15 live wiring: translate multi-family wire dialect into canonical Qwen
+// markup and parse via StreamParser.
+pub fn parse_with_wire_dialect(raw string, dialect WireDialect, has_tools bool) ([]StreamDelta, WireTranslationResult) {
+	tr := translate_wire_dialect(raw, dialect)
+	mut sp := StreamParser{
+		has_tools: has_tools
+	}
+	mut out := sp.feed(tr.canonical_text)
+	out << sp.flush()
+	return out, tr
+}

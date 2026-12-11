@@ -1,0 +1,718 @@
+module substrate
+
+import math
+import os
+import strings
+import sync
+import time
+
+#flag linux -ldl
+#include <dlfcn.h>
+
+fn C.dlopen(filename &char, flags int) voidptr
+fn C.dlsym(handle voidptr, symbol &char) voidptr
+fn C.dlclose(handle voidptr) int
+
+const rtld_lazy = 0x00001
+const rtld_local = 0x00000
+const nvml_success = 0
+const nvml_temperature_gpu = u32(0)
+const nvml_clock_sm = u32(1)
+const shm_telemetry_size = 4096
+
+struct NvmlUtilization {
+	gpu    u32
+	memory u32
+}
+
+struct NvmlMemory {
+	total u64
+	free  u64
+	used  u64
+}
+
+type FnNvmlInit = fn () int
+type FnNvmlShutdown = fn () int
+type FnNvmlDeviceGetHandleByIndex = fn (u32, &voidptr) int
+type FnNvmlDeviceGetUtilizationRates = fn (voidptr, &NvmlUtilization) int
+type FnNvmlDeviceGetTemperature = fn (voidptr, u32, &u32) int
+type FnNvmlDeviceGetPowerUsage = fn (voidptr, &u32) int
+type FnNvmlDeviceGetEnforcedPowerLimit = fn (voidptr, &u32) int
+type FnNvmlDeviceGetClockInfo = fn (voidptr, u32, &u32) int
+type FnNvmlDeviceGetMemoryInfo = fn (voidptr, &NvmlMemory) int
+type FnNvmlDeviceGetThrottleReasons = fn (voidptr, &u64) int
+
+pub struct NvmlSample {
+pub:
+	available      bool
+	gated_reason   string
+	gpu_util_pct   int
+	mem_util_pct   int
+	temp_c         int
+	power_w        f64
+	power_limit_w  f64
+	sm_clock_mhz   int
+	vram_used_mib  u64
+	vram_total_mib u64
+	throttle_mask  u64
+}
+
+pub struct NvmlProbe {
+mut:
+	mu                sync.Mutex
+	initialized       bool
+	available         bool
+	gated_reason      string
+	lib_handle        voidptr
+	dev_handle        voidptr
+	fn_shutdown       voidptr
+	fn_util           voidptr
+	fn_temp           voidptr
+	fn_power          voidptr
+	fn_power_limit    voidptr
+	fn_clock          voidptr
+	fn_mem            voidptr
+	fn_throttle       voidptr
+}
+
+// desktop_compositor_present detects an active desktop session (X11 or Wayland)
+// so NVML never attaches to a Workstation desktop GPU.
+pub fn desktop_compositor_present() bool {
+	if os.getenv('DISPLAY').trim_space().len > 0 {
+		return true
+	}
+	if os.getenv('WAYLAND_DISPLAY').trim_space().len > 0 {
+		return true
+	}
+	if x11_entries := os.ls('/tmp/.X11-unix') {
+		if x11_entries.len > 0 {
+			return true
+		}
+	}
+	if run_users := os.ls('/run/user') {
+		for uid_dir in run_users {
+			user_path := os.join_path('/run/user', uid_dir)
+			entries := os.ls(user_path) or { continue }
+			for e in entries {
+				if e.starts_with('wayland-') {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// nvml_allowed returns true ONLY when ESV_DISABLE_NVML != '1' AND either
+// ESV_ENABLE_NVML == '1' or no desktop display/compositor is present.
+pub fn nvml_allowed() bool {
+	if os.getenv('ESV_DISABLE_NVML').trim_space() == '1' {
+		return false
+	}
+	if os.getenv('ESV_ENABLE_NVML').trim_space() == '1' {
+		return true
+	}
+	return !desktop_compositor_present()
+}
+
+pub fn (mut p NvmlProbe) init(device_index u32) bool {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	if p.initialized {
+		return p.available
+	}
+	p.initialized = true
+	if os.getenv('ESV_DISABLE_NVML').trim_space() == '1' {
+		p.available = false
+		p.gated_reason = 'disabled_by_env'
+		return false
+	}
+	if !nvml_allowed() {
+		p.available = false
+		p.gated_reason = 'desktop_safe'
+		return false
+	}
+	handle := C.dlopen(c'libnvidia-ml.so.1', rtld_lazy | rtld_local)
+	if handle == unsafe { nil } {
+		p.available = false
+		p.gated_reason = 'libnvidia_ml_missing'
+		return false
+	}
+	mut sym_init := C.dlsym(handle, c'nvmlInit_v2')
+	if sym_init == unsafe { nil } {
+		sym_init = C.dlsym(handle, c'nvmlInit')
+	}
+	mut sym_dev := C.dlsym(handle, c'nvmlDeviceGetHandleByIndex_v2')
+	if sym_dev == unsafe { nil } {
+		sym_dev = C.dlsym(handle, c'nvmlDeviceGetHandleByIndex')
+	}
+	if sym_init == unsafe { nil } || sym_dev == unsafe { nil } {
+		C.dlclose(handle)
+		p.available = false
+		p.gated_reason = 'nvml_symbols_missing'
+		return false
+	}
+	init_fn := unsafe { FnNvmlInit(sym_init) }
+	if init_fn() != nvml_success {
+		C.dlclose(handle)
+		p.available = false
+		p.gated_reason = 'nvml_init_failed'
+		return false
+	}
+	dev_fn := unsafe { FnNvmlDeviceGetHandleByIndex(sym_dev) }
+	mut dev := unsafe { nil }
+	if dev_fn(device_index, &dev) != nvml_success || dev == unsafe { nil } {
+		sym_sd := C.dlsym(handle, c'nvmlShutdown')
+		if sym_sd != unsafe { nil } {
+			sd_fn := unsafe { FnNvmlShutdown(sym_sd) }
+			sd_fn()
+		}
+		C.dlclose(handle)
+		p.available = false
+		p.gated_reason = 'nvml_device_missing'
+		return false
+	}
+	p.lib_handle = handle
+	p.dev_handle = dev
+	p.fn_shutdown = C.dlsym(handle, c'nvmlShutdown')
+	p.fn_util = C.dlsym(handle, c'nvmlDeviceGetUtilizationRates')
+	p.fn_temp = C.dlsym(handle, c'nvmlDeviceGetTemperature')
+	p.fn_power = C.dlsym(handle, c'nvmlDeviceGetPowerUsage')
+	p.fn_power_limit = C.dlsym(handle, c'nvmlDeviceGetEnforcedPowerLimit')
+	p.fn_clock = C.dlsym(handle, c'nvmlDeviceGetClockInfo')
+	p.fn_mem = C.dlsym(handle, c'nvmlDeviceGetMemoryInfo')
+	p.fn_throttle = C.dlsym(handle, c'nvmlDeviceGetCurrentClocksThrottleReasons')
+	p.available = true
+	p.gated_reason = ''
+	return true
+}
+
+pub fn (mut p NvmlProbe) sample() NvmlSample {
+	if !p.initialized {
+		p.init(0)
+	}
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	if !p.available || p.dev_handle == unsafe { nil } {
+		return NvmlSample{
+			available:    false
+			gated_reason: if p.gated_reason.len > 0 { p.gated_reason } else { 'desktop_safe' }
+		}
+	}
+	mut gpu_util := 0
+	mut mem_util := 0
+	if p.fn_util != unsafe { nil } {
+		mut u := NvmlUtilization{}
+		f := unsafe { FnNvmlDeviceGetUtilizationRates(p.fn_util) }
+		if f(p.dev_handle, &u) == nvml_success {
+			gpu_util = int(u.gpu)
+			mem_util = int(u.memory)
+		}
+	}
+	mut temp_c := 0
+	if p.fn_temp != unsafe { nil } {
+		mut t := u32(0)
+		f := unsafe { FnNvmlDeviceGetTemperature(p.fn_temp) }
+		if f(p.dev_handle, nvml_temperature_gpu, &t) == nvml_success {
+			temp_c = int(t)
+		}
+	}
+	mut power_w := 0.0
+	if p.fn_power != unsafe { nil } {
+		mut mw := u32(0)
+		f := unsafe { FnNvmlDeviceGetPowerUsage(p.fn_power) }
+		if f(p.dev_handle, &mw) == nvml_success {
+			power_w = f64(mw) / 1000.0
+		}
+	}
+	mut power_limit_w := 0.0
+	if p.fn_power_limit != unsafe { nil } {
+		mut mw := u32(0)
+		f := unsafe { FnNvmlDeviceGetEnforcedPowerLimit(p.fn_power_limit) }
+		if f(p.dev_handle, &mw) == nvml_success {
+			power_limit_w = f64(mw) / 1000.0
+		}
+	}
+	mut sm_clock_mhz := 0
+	if p.fn_clock != unsafe { nil } {
+		mut clk := u32(0)
+		f := unsafe { FnNvmlDeviceGetClockInfo(p.fn_clock) }
+		if f(p.dev_handle, nvml_clock_sm, &clk) == nvml_success {
+			sm_clock_mhz = int(clk)
+		}
+	}
+	mut vram_used_mib := u64(0)
+	mut vram_total_mib := u64(0)
+	if p.fn_mem != unsafe { nil } {
+		mut m := NvmlMemory{}
+		f := unsafe { FnNvmlDeviceGetMemoryInfo(p.fn_mem) }
+		if f(p.dev_handle, &m) == nvml_success {
+			vram_used_mib = m.used / (1024 * 1024)
+			vram_total_mib = m.total / (1024 * 1024)
+		}
+	}
+	mut throttle_mask := u64(0)
+	if p.fn_throttle != unsafe { nil } {
+		mut mask := u64(0)
+		f := unsafe { FnNvmlDeviceGetThrottleReasons(p.fn_throttle) }
+		if f(p.dev_handle, &mask) == nvml_success {
+			throttle_mask = mask
+		}
+	}
+	return NvmlSample{
+		available:      true
+		gpu_util_pct:   gpu_util
+		mem_util_pct:   mem_util
+		temp_c:         temp_c
+		power_w:        power_w
+		power_limit_w:  power_limit_w
+		sm_clock_mhz:   sm_clock_mhz
+		vram_used_mib:  vram_used_mib
+		vram_total_mib: vram_total_mib
+		throttle_mask:  throttle_mask
+	}
+}
+
+pub fn (mut p NvmlProbe) close() {
+	p.mu.@lock()
+	defer {
+		p.mu.unlock()
+	}
+	if p.available && p.fn_shutdown != unsafe { nil } {
+		sd_fn := unsafe { FnNvmlShutdown(p.fn_shutdown) }
+		sd_fn()
+	}
+	if p.lib_handle != unsafe { nil } {
+		C.dlclose(p.lib_handle)
+	}
+	p.lib_handle = unsafe { nil }
+	p.dev_handle = unsafe { nil }
+	p.available = false
+	p.initialized = false
+}
+
+pub fn (s &NvmlSample) to_json() string {
+	return '{"available":${s.available},"gated_reason":"${s.gated_reason}","gpu_util_pct":${s.gpu_util_pct},"mem_util_pct":${s.mem_util_pct},"temp_c":${s.temp_c},"power_w":${s.power_w:.1f},"power_limit_w":${s.power_limit_w:.1f},"sm_clock_mhz":${s.sm_clock_mhz},"vram_used_mib":${s.vram_used_mib},"vram_total_mib":${s.vram_total_mib},"throttle_mask":${s.throttle_mask}}'
+}
+
+// ---------- Zero-VRAM /dev/shm 4 KiB Lock-Free Telemetry Snapshot ----------
+
+pub fn shm_telemetry_path(port int) string {
+	return '/dev/shm/esv_telemetry_${port}.shm'
+}
+
+// write_shm_telemetry writes a fixed 4096-byte snapshot (16-byte header + JSON payload)
+// into /dev/shm/esv_telemetry_<port>.shm via atomic rename for lock-free readers.
+pub fn write_shm_telemetry(port int, payload_json string) !string {
+	path := shm_telemetry_path(port)
+	if !os.is_dir('/dev/shm') {
+		return error('/dev/shm unavailable')
+	}
+	tmp_path := '${path}.tmp.${os.getpid()}'
+	mut buf := []u8{len: shm_telemetry_size}
+	// Header: 4B magic "ESV1", 4B payload_len (LE), 8B unix_ms (LE)
+	buf[0] = `E`
+	buf[1] = `S`
+	buf[2] = `V`
+	buf[3] = `1`
+	max_payload := shm_telemetry_size - 16
+	payload_len := if payload_json.len > max_payload { max_payload } else { payload_json.len }
+	buf[4] = u8(payload_len & 0xff)
+	buf[5] = u8((payload_len >> 8) & 0xff)
+	buf[6] = u8((payload_len >> 16) & 0xff)
+	buf[7] = u8((payload_len >> 24) & 0xff)
+	ts_ms := u64(time.now().unix_milli())
+	for i := 0; i < 8; i++ {
+		buf[8 + i] = u8((ts_ms >> (i * 8)) & 0xff)
+	}
+	for i := 0; i < payload_len; i++ {
+		buf[16 + i] = payload_json[i]
+	}
+	os.write_file_array(tmp_path, buf)!
+	os.mv(tmp_path, path) or {
+		os.rm(tmp_path) or {}
+		return err
+	}
+	return path
+}
+
+pub fn read_shm_telemetry(port int) !string {
+	path := shm_telemetry_path(port)
+	raw := os.read_bytes(path)!
+	if raw.len < 16 || raw[0] != `E` || raw[1] != `S` || raw[2] != `V` || raw[3] != `1` {
+		return error('invalid shm telemetry header')
+	}
+	plen := int(u32(raw[4]) | (u32(raw[5]) << 8) | (u32(raw[6]) << 16) | (u32(raw[7]) << 24))
+	if plen < 0 || 16 + plen > raw.len {
+		return error('invalid shm telemetry length')
+	}
+	return raw[16..16 + plen].bytestr()
+}
+
+// ---------- Two-Tier Adaptive Thermal/Power ECU ----------
+
+pub enum PowerMode {
+	full
+	auto_mode
+	eco
+}
+
+pub fn parse_power_mode(s string) PowerMode {
+	match s.trim_space().to_lower() {
+		'full', 'max', 'performance' { return .full }
+		'eco', 'quiet', 'low' { return .eco }
+		else { return .auto_mode }
+	}
+}
+
+pub struct EcuAction {
+pub:
+	throttle_level   int
+	target_max_batch int
+	chunk_size_scale f32 = 1.0
+	inter_step_yield bool
+	reason           string
+}
+
+pub struct AdaptiveEcu {
+pub mut:
+	mode            PowerMode = .auto_mode
+	last_temp_c     int
+	smoothed_temp_c f32
+	throttled_steps u64
+	has_sample      bool
+}
+
+pub fn (mut ecu AdaptiveEcu) evaluate(temp_c int, active_batch int, is_prefill bool) EcuAction {
+	ecu.last_temp_c = temp_c
+	if !ecu.has_sample {
+		ecu.smoothed_temp_c = f32(temp_c)
+		ecu.has_sample = true
+	} else {
+		ecu.smoothed_temp_c = 0.7 * ecu.smoothed_temp_c + 0.3 * f32(temp_c)
+	}
+	eff_batch := if active_batch > 0 { active_batch } else { 1 }
+	match ecu.mode {
+		.full {
+			return EcuAction{
+				throttle_level:   0
+				target_max_batch: eff_batch
+				chunk_size_scale: 1.0
+				inter_step_yield: false
+				reason:           'full_mode'
+			}
+		}
+		.auto_mode {
+			if temp_c > 82 {
+				ecu.throttled_steps++
+				half := if eff_batch / 2 > 0 { eff_batch / 2 } else { 1 }
+				return EcuAction{
+					throttle_level:   2
+					target_max_batch: half
+					chunk_size_scale: 0.5
+					inter_step_yield: true
+					reason:           'auto_hot_throttle'
+				}
+			}
+			if temp_c > 75 {
+				ecu.throttled_steps++
+				return EcuAction{
+					throttle_level:   1
+					target_max_batch: eff_batch
+					chunk_size_scale: 0.75
+					inter_step_yield: is_prefill
+					reason:           'auto_warm_smooth'
+				}
+			}
+			return EcuAction{
+				throttle_level:   0
+				target_max_batch: eff_batch
+				chunk_size_scale: 1.0
+				inter_step_yield: false
+				reason:           'auto_nominal'
+			}
+		}
+		.eco {
+			if temp_c > 74 {
+				ecu.throttled_steps++
+				half := if eff_batch / 2 > 0 { eff_batch / 2 } else { 1 }
+				return EcuAction{
+					throttle_level:   2
+					target_max_batch: half
+					chunk_size_scale: 0.4
+					inter_step_yield: true
+					reason:           'eco_hot_throttle'
+				}
+			}
+			if temp_c > 65 {
+				ecu.throttled_steps++
+				return EcuAction{
+					throttle_level:   1
+					target_max_batch: eff_batch
+					chunk_size_scale: 0.65
+					inter_step_yield: is_prefill
+					reason:           'eco_warm_smooth'
+				}
+			}
+			return EcuAction{
+				throttle_level:   0
+				target_max_batch: eff_batch
+				chunk_size_scale: 1.0
+				inter_step_yield: false
+				reason:           'eco_nominal'
+			}
+		}
+	}
+}
+
+// ---------- MoE Expert Heat Tracker ----------
+
+pub struct ExpertHeatEntry {
+pub:
+	expert_id int
+	hits      u64
+	share_pct f64
+}
+
+pub struct ExpertHeatTracker {
+pub mut:
+	num_layers   int
+	num_experts  int
+	total_routes u64
+	expert_hits  []u64
+	layer_hits   [][]u64
+}
+
+pub fn new_expert_heat_tracker(num_layers int, num_experts int) ExpertHeatTracker {
+	nl := if num_layers > 0 { num_layers } else { 1 }
+	ne := if num_experts > 0 { num_experts } else { 1 }
+	mut lh := [][]u64{len: nl}
+	for i := 0; i < nl; i++ {
+		lh[i] = []u64{len: ne}
+	}
+	return ExpertHeatTracker{
+		num_layers:  nl
+		num_experts: ne
+		expert_hits: []u64{len: ne}
+		layer_hits:  lh
+	}
+}
+
+pub fn (mut t ExpertHeatTracker) record_route(layer_idx int, expert_ids []int) {
+	if layer_idx < 0 || layer_idx >= t.num_layers {
+		return
+	}
+	for eid in expert_ids {
+		if eid >= 0 && eid < t.num_experts {
+			t.expert_hits[eid]++
+			t.layer_hits[layer_idx][eid]++
+			t.total_routes++
+		}
+	}
+}
+
+pub fn (t &ExpertHeatTracker) top_experts(k int) []ExpertHeatEntry {
+	if t.num_experts <= 0 || t.total_routes == 0 {
+		return []ExpertHeatEntry{}
+	}
+	mut entries := []ExpertHeatEntry{cap: t.num_experts}
+	tot := f64(t.total_routes)
+	for eid := 0; eid < t.num_experts; eid++ {
+		h := t.expert_hits[eid]
+		if h > 0 {
+			entries << ExpertHeatEntry{
+				expert_id: eid
+				hits:      h
+				share_pct: (f64(h) / tot) * 100.0
+			}
+		}
+	}
+	entries.sort(a.hits > b.hits)
+	if k > 0 && entries.len > k {
+		return entries[..k]
+	}
+	return entries
+}
+
+// layer_entropy returns the normalized Shannon entropy [0.0, 1.0] of expert
+// selections in layer_idx (1.0 = perfectly uniform across all experts).
+pub fn (t &ExpertHeatTracker) layer_entropy(layer_idx int) f64 {
+	if layer_idx < 0 || layer_idx >= t.num_layers || t.num_experts <= 1 {
+		return 0.0
+	}
+	mut sum := u64(0)
+	for h in t.layer_hits[layer_idx] {
+		sum += h
+	}
+	if sum == 0 {
+		return 0.0
+	}
+	mut ent := 0.0
+	tot := f64(sum)
+	for h in t.layer_hits[layer_idx] {
+		if h > 0 {
+			p := f64(h) / tot
+			ent -= p * math.log2(p)
+		}
+	}
+	max_ent := math.log2(f64(t.num_experts))
+	if max_ent <= 0.0 {
+		return 0.0
+	}
+	return ent / max_ent
+}
+
+pub fn (t &ExpertHeatTracker) to_json(top_k int) string {
+	top := t.top_experts(top_k)
+	mut sb := strings.new_builder(512)
+	sb.write_string('{"num_layers":${t.num_layers},"num_experts":${t.num_experts},"total_routes":${t.total_routes},"top_experts":[')
+	for i, e in top {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_string('{"expert_id":${e.expert_id},"hits":${e.hits},"share_pct":${e.share_pct:.2f}}')
+	}
+	sb.write_string('],"layer_entropy":[')
+	for l := 0; l < t.num_layers; l++ {
+		if l > 0 {
+			sb.write_u8(`,`)
+		}
+		ent := t.layer_entropy(l)
+		sb.write_string('${ent:.4f}')
+	}
+	sb.write_string(']}')
+	return sb.str()
+}
+
+// ---------- Live 3-Layer Silicon Watchdog (KernelCoverageWatchdog) ----------
+
+pub struct KernelLaunchStat {
+pub mut:
+	launches            u64
+	total_us            f64
+	max_us              f64
+	total_grid_blocks   u64
+	sm_starved_launches u64
+}
+
+pub struct KernelCoverageWatchdog {
+pub mut:
+	graph_hits       u64
+	graph_misses     u64
+	eager_fallbacks  u64
+	vision_calls     u64
+	disk_restores    u64
+	faulted_jobs     u64
+	sm_count         int = 128
+	sm_starved_total u64
+	per_kernel       map[string]KernelLaunchStat
+}
+
+pub fn (mut w KernelCoverageWatchdog) record_graph_hit() {
+	w.graph_hits++
+}
+
+pub fn (mut w KernelCoverageWatchdog) record_graph_miss() {
+	w.graph_misses++
+}
+
+pub fn (mut w KernelCoverageWatchdog) record_eager_fallback() {
+	w.eager_fallbacks++
+}
+
+pub fn (mut w KernelCoverageWatchdog) record_vision_call() {
+	w.vision_calls++
+}
+
+pub fn (mut w KernelCoverageWatchdog) record_disk_restore() {
+	w.disk_restores++
+}
+
+pub fn (mut w KernelCoverageWatchdog) record_faulted_job() {
+	w.faulted_jobs++
+}
+
+// record_kernel_launch tracks per-kernel launch counts, latency, and SM-starvation
+// (grid_blocks > 0 && grid_blocks < sm_count / 2) for /debug/kernel-coverage.
+pub fn (mut w KernelCoverageWatchdog) record_kernel_launch(name string, grid_blocks int, duration_us f64) {
+	if name.len == 0 {
+		return
+	}
+	dur := if duration_us > 0.0 { duration_us } else { 0.0 }
+	gb := if grid_blocks > 0 { grid_blocks } else { 0 }
+	sms := if w.sm_count > 0 { w.sm_count } else { 128 }
+	starved := gb > 0 && gb < (sms / 2)
+	mut st := w.per_kernel[name]
+	st.launches++
+	st.total_us += dur
+	if dur > st.max_us {
+		st.max_us = dur
+	}
+	st.total_grid_blocks += u64(gb)
+	if starved {
+		st.sm_starved_launches++
+		w.sm_starved_total++
+	}
+	w.per_kernel[name] = st
+}
+
+// reset clears all coarse and per-kernel coverage counters (/debug/kernel-coverage/reset).
+pub fn (mut w KernelCoverageWatchdog) reset() {
+	w.graph_hits = 0
+	w.graph_misses = 0
+	w.eager_fallbacks = 0
+	w.vision_calls = 0
+	w.disk_restores = 0
+	w.faulted_jobs = 0
+	w.sm_starved_total = 0
+	w.per_kernel.clear()
+}
+
+pub fn (w &KernelCoverageWatchdog) status() string {
+	if w.faulted_jobs > 0 {
+		return 'warn'
+	}
+	total_steps := w.graph_hits + w.graph_misses + w.eager_fallbacks
+	if total_steps > 0 && w.eager_fallbacks > w.graph_hits {
+		return 'warn'
+	}
+	if w.sm_starved_total > 0 {
+		mut total_k := u64(0)
+		for _, st in w.per_kernel {
+			total_k += st.launches
+		}
+		if total_k > 0 && w.sm_starved_total * 2 > total_k {
+			return 'warn'
+		}
+	}
+	return 'ok'
+}
+
+pub fn (w &KernelCoverageWatchdog) to_json() string {
+	tot_g := w.graph_hits + w.graph_misses
+	hit_rate := if tot_g > 0 { f64(w.graph_hits) / f64(tot_g) } else { 0.0 }
+	return '{"status":"${w.status()}","graph_hits":${w.graph_hits},"graph_misses":${w.graph_misses},"graph_hit_rate":${hit_rate:.4f},"eager_fallbacks":${w.eager_fallbacks},"vision_calls":${w.vision_calls},"disk_restores":${w.disk_restores},"faulted_jobs":${w.faulted_jobs}}'
+}
+
+pub fn (w &KernelCoverageWatchdog) to_detailed_json() string {
+	tot_g := w.graph_hits + w.graph_misses
+	hit_rate := if tot_g > 0 { f64(w.graph_hits) / f64(tot_g) } else { 0.0 }
+	mut keys := w.per_kernel.keys()
+	keys.sort()
+	mut sb := strings.new_builder(512)
+	sb.write_string('{"status":"${w.status()}","graph_hits":${w.graph_hits},"graph_misses":${w.graph_misses},"graph_hit_rate":${hit_rate:.4f},"eager_fallbacks":${w.eager_fallbacks},"vision_calls":${w.vision_calls},"disk_restores":${w.disk_restores},"faulted_jobs":${w.faulted_jobs},"sm_count":${w.sm_count},"sm_starved_total":${w.sm_starved_total},"per_kernel":{')
+	for i, k in keys {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		st := w.per_kernel[k]
+		avg_us := if st.launches > 0 { st.total_us / f64(st.launches) } else { 0.0 }
+		sb.write_string('"${k}":{"launches":${st.launches},"avg_us":${avg_us:.2f},"max_us":${st.max_us:.2f},"sm_starved":${st.sm_starved_launches}}')
+	}
+	sb.write_string('}}')
+	return sb.str()
+}

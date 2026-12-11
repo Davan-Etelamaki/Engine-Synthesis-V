@@ -1,0 +1,235 @@
+module planner
+
+import config
+import kv
+import loader
+import os
+
+pub struct PlanReport {
+pub:
+	weights_gib          f64
+	kv_pool_gib          f64
+	recurrent_gib        f64
+	staging_gib          f64
+	reserve_gib          f64
+	total_needed_gib     f64
+	card_gib             f64
+	spare_gib            f64
+	fits                 bool
+	roofline_0k_tps      f64
+	roofline_64k_tps     f64
+	roofline_max_tps     f64
+	buckets              []int
+	total_context_tokens i64
+	total_kv_pages       int
+	sysmem_kv_gib        f64
+	disk_tier_gib        f64
+	sealkv_enabled       bool
+	nvfp4_online         bool
+	gdn_staged           bool
+	kv_codec             string
+	recommended_buckets  []int
+	host_plan            HostMemoryPlan
+	from_manifest        bool
+}
+
+pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) PlanReport {
+	// Inspect actual --model-dir safetensors manifest when present; fall back to
+	// Qwen4Exp 3.05bpw defaults only when no model directory is provided.
+	mut weights_gib := 48.78
+	mut num_kv_layers := 12
+	mut num_kv_heads := 4
+	mut head_dim := 256
+	mut ple_file_bytes := u64(0)
+	mut from_manifest := false
+	if cfg.model_dir.len > 0 {
+		if m := loader.load_model_manifest(cfg.model_dir) {
+			if m.total_bytes > 0 {
+				weights_gib = f64(m.total_bytes) / f64(u64(1) << 30)
+				from_manifest = true
+			}
+			if m.cfg.num_hidden_layers > 0 {
+				num_kv_layers = if m.cfg.full_attention_interval > 0 {
+					m.cfg.num_hidden_layers / m.cfg.full_attention_interval
+				} else {
+					m.cfg.num_hidden_layers
+				}
+				if num_kv_layers < 1 {
+					num_kv_layers = 1
+				}
+			}
+			if m.cfg.num_key_value_heads > 0 {
+				num_kv_heads = m.cfg.num_key_value_heads
+			}
+			if m.cfg.head_dim > 0 {
+				head_dim = m.cfg.head_dim
+			}
+			if m.ple_path.len > 0 && os.is_file(m.ple_path) {
+				ple_file_bytes = u64(os.file_size(m.ple_path))
+			}
+			if cfg.embed_host && m.cfg.vocab_size > 0 && m.cfg.hidden_size > 0 {
+				embed_gib := f64(u64(m.cfg.vocab_size) * u64(m.cfg.hidden_size) * 2) / f64(u64(1) << 30)
+				if weights_gib > embed_gib {
+					weights_gib -= embed_gib
+				}
+			}
+		}
+	}
+	if cfg.kva_split_layer >= 0 && cfg.kva_split_layer < num_kv_layers {
+		num_kv_layers = if cfg.kva_split_layer > 0 { cfg.kva_split_layer } else { 1 }
+	}
+	codec := kv.parse_kv_codec(cfg.kv_codec)
+	ctx_count := if cfg.contexts > 0 { cfg.contexts } else { cfg.max_batch_size }
+	pool_tokens_i64 := config.total_context_tokens(cfg)
+	pool_tokens := f64(pool_tokens_i64)
+	mut bytes_per_tok := if from_manifest || cfg.kv_codec != 'nvfp4' {
+		kv.kv_codec_bytes_per_token(codec, num_kv_layers, num_kv_heads, head_dim)
+	} else if cfg.sealkv_enabled {
+		12480.0
+	} else {
+		49152.0
+	}
+	if cfg.kv_resident_tokens > 0 && f64(cfg.kv_resident_tokens) < pool_tokens {
+		bytes_per_tok *= f64(cfg.kv_resident_tokens) / pool_tokens
+	}
+	kv_pool_gib := (pool_tokens * bytes_per_tok) / f64(u64(1) << 30)
+	recurrent_gib := f64(ctx_count) * 0.53
+	mut staging_gib := if cfg.gdn_staged { 0.31 } else { 0.12 }
+	if cfg.prefill_head_alias && staging_gib > 0.08 {
+		staging_gib -= 0.06
+	}
+	reserve_gib := if cfg.vram_reserve_gib > 0.0 { cfg.vram_reserve_gib } else { 6.00 }
+	total := weights_gib + kv_pool_gib + recurrent_gib + staging_gib + reserve_gib
+	spare := card_gib - total
+
+	// HBM bandwidth-bound single-step read estimate (active MoE weights + recurrent state)
+	active_read_gb := 2.60
+	kv_64k_gb := (65536.0 * bytes_per_tok) / 1e9
+	kv_max_gb := (f64(cfg.max_seq_len) * bytes_per_tok) / 1e9
+	page_sz := if cfg.page_size > 0 { cfg.page_size } else { 256 }
+	total_pages := int(pool_tokens_i64 / i64(page_sz))
+	disk_gb := if cfg.disk_tier_limit_gb > 0 {
+		f64(cfg.disk_tier_limit_gb) * 1000.0 / 1024.0
+	} else {
+		f64(cfg.disk_cache_mb) / 1024.0
+	}
+	rec_buckets := recommend_buckets(cfg.max_batch_size, cfg.mtp_draft_tokens)
+	host_plan := plan_host_memory(card_gib, ple_file_bytes)
+
+	return PlanReport{
+		weights_gib: weights_gib
+		kv_pool_gib: kv_pool_gib
+		recurrent_gib: recurrent_gib
+		staging_gib: staging_gib
+		reserve_gib: reserve_gib
+		total_needed_gib: total
+		card_gib: card_gib
+		spare_gib: spare
+		fits: spare >= 0.0
+		roofline_0k_tps: (hbm_bw_gbs / active_read_gb) * 0.62
+		roofline_64k_tps: (hbm_bw_gbs / (active_read_gb + kv_64k_gb)) * 0.62
+		roofline_max_tps: (hbm_bw_gbs / (active_read_gb + kv_max_gb)) * 0.62
+		buckets: cfg.graph_buckets.clone()
+		total_context_tokens: pool_tokens_i64
+		total_kv_pages: total_pages
+		sysmem_kv_gib: f64(cfg.sysmem_kv_mb) / 1024.0
+		disk_tier_gib: disk_gb
+		sealkv_enabled: cfg.sealkv_enabled
+		nvfp4_online: cfg.nvfp4_online
+		gdn_staged: cfg.gdn_staged
+		kv_codec: kv.kv_codec_name(codec)
+		recommended_buckets: rec_buckets
+		host_plan: host_plan
+		from_manifest: from_manifest
+	}
+}
+
+pub fn validate_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) !PlanReport {
+	config.validate_config(cfg)!
+	rep := compute_plan(cfg, card_gib, hbm_bw_gbs)
+	if !rep.fits {
+		return error('plan exceeds card VRAM: need ${rep.total_needed_gib:.2f} GiB > ${rep.card_gib:.2f} GiB')
+	}
+	return rep
+}
+
+pub fn recommend_buckets(max_batch int, max_draft int) []int {
+	max_rows := max_batch * (max_draft + 1)
+	mut buckets := [8, 32, 64]
+	if max_rows > 64 {
+		mut b := 128
+		for b < max_rows && b <= 1024 {
+			buckets << b
+			b *= 2
+		}
+		if buckets[buckets.len - 1] < max_rows {
+			buckets << max_rows
+		}
+	}
+	return buckets
+}
+
+pub struct HostMemoryPlan {
+pub:
+	mem_available_gib         f64
+	ple_cached_gib            f64
+	effective_avail_gib       f64
+	recommend_low_ram_offload bool
+	recommended_prefill_rows  int
+}
+
+fn parse_meminfo_kb(meminfo_text string, key string) u64 {
+	prefix := '${key}:'
+	for line in meminfo_text.split_into_lines() {
+		if line.starts_with(prefix) {
+			rest := line[prefix.len..].trim_space()
+			fields := rest.fields()
+			if fields.len > 0 {
+				return fields[0].u64()
+			}
+		}
+	}
+	return 0
+}
+
+pub fn plan_host_memory_from_meminfo(meminfo_text string, vram_gib f64, ple_file_bytes u64) HostMemoryPlan {
+	avail_kb := parse_meminfo_kb(meminfo_text, 'MemAvailable')
+	cached_kb := parse_meminfo_kb(meminfo_text, 'Cached')
+	mem_available_gib := f64(avail_kb) / (1024.0 * 1024.0)
+	cached_gib := f64(cached_kb) / (1024.0 * 1024.0)
+	ple_gib := f64(ple_file_bytes) / f64(u64(1) << 30)
+	ple_cached_gib := if ple_gib < cached_gib { ple_gib } else { cached_gib }
+	effective_avail_gib := if mem_available_gib > ple_cached_gib {
+		mem_available_gib - ple_cached_gib
+	} else {
+		0.0
+	}
+	recommended_prefill_rows := if vram_gib >= 48.0 { 8192 } else { 4096 }
+	return HostMemoryPlan{
+		mem_available_gib:         mem_available_gib
+		ple_cached_gib:            ple_cached_gib
+		effective_avail_gib:       effective_avail_gib
+		recommend_low_ram_offload: effective_avail_gib < 42.0
+		recommended_prefill_rows:  recommended_prefill_rows
+	}
+}
+
+// Rolemem PLE-aware MemAvailable accounting + GPU-parametric prefill row tiling.
+pub fn plan_host_memory(vram_gib f64, ple_file_bytes u64) HostMemoryPlan {
+	meminfo := os.read_file('/proc/meminfo') or { '' }
+	return plan_host_memory_from_meminfo(meminfo, vram_gib, ple_file_bytes)
+}
+
+pub fn print_plan(r PlanReport, cfg config.RuntimeConfig) {
+	src := if r.from_manifest { 'manifest' } else { 'default' }
+	println('engine-synthesis --plan (CPU-only, source=${src}) | batch=${cfg.max_batch_size} ctx=${cfg.max_seq_len} codec=${r.kv_codec}')
+	println('  weights   : ${r.weights_gib:.2f} GiB (embed_host=${cfg.embed_host})')
+	println('  kv_pool   : ${r.kv_pool_gib:.2f} GiB (pages=${r.total_kv_pages}, resident=${cfg.kv_resident_tokens}, kva_split=${cfg.kva_split_layer})')
+	println('  recurrent : ${r.recurrent_gib:.2f} GiB')
+	println('  staging   : ${r.staging_gib:.2f} GiB (prefill_head_alias=${cfg.prefill_head_alias})')
+	println('  reserve   : ${r.reserve_gib:.2f} GiB')
+	println('  spare     : ${r.spare_gib:.2f} GiB (card=${r.card_gib:.2f} GiB, fits=${r.fits})')
+	println('  buckets   : ${r.buckets} (recommended=${r.recommended_buckets})')
+	println('  host_ram  : avail=${r.host_plan.mem_available_gib:.1f} GiB effective=${r.host_plan.effective_avail_gib:.1f} GiB low_ram_offload=${r.host_plan.recommend_low_ram_offload} prefill_rows=${r.host_plan.recommended_prefill_rows}')
+	println('  roofline  : 0k=${r.roofline_0k_tps:.1f} | 64k=${r.roofline_64k_tps:.1f} | max=${r.roofline_max_tps:.1f} step/s')
+}

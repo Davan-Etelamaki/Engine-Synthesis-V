@@ -1,0 +1,6 @@
+{"kind":"leg_meta","loop_passes":3}
+{"kind":"rewind_event","forced":false}
+{"kind":"layer_cos","layer":0,"cos":0.99998}
+{"kind":"layer_cos","layer":1,"cos":0.9987}
+{"kind":"measurement","arm":"A","seq":1,"dt_ms":10.1,"tok_count":64,"cached_tokens":0}
+{"kind":"measurement","arm":"B","seq":1,"dt_ms":10.2,"tok_count":64,"cached_tokens":0}

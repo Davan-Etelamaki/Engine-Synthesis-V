@@ -1,0 +1,2 @@
+poison_ref.f16	rows=2	min_cos=1e+00	mean_cos=1e+00	below=0	bad=1	thr=9.99e-01	FAIL
+OVERALL FAIL(1)

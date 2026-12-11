@@ -1,0 +1,860 @@
+#include "es_kernels.h"
+#include "common/es_pdl.cuh"
+#include <cooperative_groups.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <math.h>
+#include <stdint.h>
+
+namespace {
+
+// ============================================================================
+// Batch Singleton-Expert Sharing
+// Reduces unique expert weight loads at high batch (>= min_rows_thresh) by
+// redirecting singleton experts (count == 1) to an already-active popular
+// expert (count >= 2) when the router logit delta is within max_logit_delta,
+// preserving exact L1 weight sum per row.
+// ============================================================================
+__global__ void moe_singleton_share_f32_kernel(
+    int32_t* __restrict__ expert_ids,
+    float* __restrict__ expert_weights,
+    const float* __restrict__ router_logits,
+    int32_t rows,
+    int32_t top_k,
+    int32_t num_experts,
+    float max_logit_delta,
+    int32_t* __restrict__ out_swapped_count)
+{
+    extern __shared__ int32_t sh_counts[];
+    const int tid = (int)threadIdx.x;
+
+    for (int e = tid; e < num_experts; e += (int)blockDim.x) {
+        sh_counts[e] = 0;
+    }
+    __syncthreads();
+
+    const int total_slots = rows * top_k;
+    for (int idx = tid; idx < total_slots; idx += (int)blockDim.x) {
+        int32_t eid = expert_ids[idx];
+        if (eid >= 0 && eid < num_experts) {
+            atomicAdd(&sh_counts[eid], 1);
+        }
+    }
+    __syncthreads();
+
+    int local_swaps = 0;
+    for (int r = tid; r < rows; r += (int)blockDim.x) {
+        int32_t* r_ids = expert_ids + (int64_t)r * top_k;
+        float* r_wts = expert_weights + (int64_t)r * top_k;
+        const float* r_logits = router_logits + (int64_t)r * num_experts;
+
+        float orig_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            orig_sum += r_wts[k];
+        }
+
+        bool row_changed = false;
+        for (int k = 0; k < top_k; ++k) {
+            int32_t eid = r_ids[k];
+            if (eid < 0 || eid >= num_experts) continue;
+            if (sh_counts[eid] != 1) continue;
+
+            float orig_l = r_logits[eid];
+            float best_l = -1e30f;
+            int32_t best_alt = -1;
+
+            for (int e = 0; e < num_experts; ++e) {
+                if (sh_counts[e] < 2) continue;
+                float cand_l = r_logits[e];
+                if (orig_l - cand_l > max_logit_delta) continue;
+
+                bool already_in_row = false;
+                for (int j = 0; j < top_k; ++j) {
+                    if (r_ids[j] == e) {
+                        already_in_row = true;
+                        break;
+                    }
+                }
+                if (already_in_row) continue;
+
+                if (cand_l > best_l || (cand_l == best_l && (best_alt < 0 || e < best_alt))) {
+                    best_l = cand_l;
+                    best_alt = e;
+                }
+            }
+
+            if (best_alt >= 0) {
+                r_ids[k] = best_alt;
+                // Update weight proportionally by exp(best_l - orig_l)
+                r_wts[k] = r_wts[k] * expf(best_l - orig_l);
+                row_changed = true;
+                ++local_swaps;
+            }
+        }
+
+        if (row_changed && orig_sum > 0.0f) {
+            float new_sum = 0.0f;
+            for (int k = 0; k < top_k; ++k) new_sum += r_wts[k];
+            if (new_sum > 0.0f) {
+                float scale = orig_sum / new_sum;
+                for (int k = 0; k < top_k; ++k) r_wts[k] *= scale;
+            }
+        }
+    }
+
+    if (out_swapped_count && local_swaps > 0) {
+        atomicAdd(out_swapped_count, local_swaps);
+    }
+}
+
+// ============================================================================
+// Cache-Conditioned MoE Routing, Soft-Route Post-Pass, & Expert-Keep
+// ============================================================================
+__global__ void moe_route_prior_soft_keep_f32_kernel(
+    const float* __restrict__ router_logits,
+    const uint8_t* __restrict__ resident_mask,
+    const float* __restrict__ prior_bias,
+    int32_t* __restrict__ out_expert_ids,
+    float* __restrict__ out_weights,
+    int32_t rows,
+    int32_t num_experts,
+    int32_t top_k,
+    float resident_bonus,
+    float soft_route_thresh,
+    int32_t keep_top_m)
+{
+    const int r = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (r >= rows) return;
+
+    const float* logits = router_logits + (int64_t)r * num_experts;
+    int32_t* dst_ids = out_expert_ids + (int64_t)r * top_k;
+    float* dst_wts = out_weights + (int64_t)r * top_k;
+
+    constexpr int MAX_K = 32;
+    int32_t ids[MAX_K];
+    float vals[MAX_K];
+    const int k_lim = top_k < MAX_K ? top_k : MAX_K;
+
+    // 1. Top-K over cache-conditioned logits
+    for (int k = 0; k < k_lim; ++k) {
+        ids[k] = -1;
+        vals[k] = -1e30f;
+    }
+
+    for (int e = 0; e < num_experts; ++e) {
+        float v = logits[e];
+        if (resident_mask && resident_mask[e]) v += resident_bonus;
+        if (prior_bias) v += prior_bias[e];
+
+        // Insert into sorted descending top-k with deterministic smaller-id tie-break
+        int pos = -1;
+        for (int k = 0; k < k_lim; ++k) {
+            if (v > vals[k] || (v == vals[k] && (ids[k] < 0 || e < ids[k]))) {
+                pos = k;
+                break;
+            }
+        }
+        if (pos >= 0) {
+            for (int j = k_lim - 1; j > pos; --j) {
+                vals[j] = vals[j - 1];
+                ids[j] = ids[j - 1];
+            }
+            vals[pos] = v;
+            ids[pos] = e;
+        }
+    }
+
+    // 2. Softmax over selected top-k
+    float max_v = vals[0];
+    float sum_exp = 0.0f;
+    float probs[MAX_K];
+    for (int k = 0; k < k_lim; ++k) {
+        probs[k] = (ids[k] >= 0) ? expf(vals[k] - max_v) : 0.0f;
+        sum_exp += probs[k];
+    }
+    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (int k = 0; k < k_lim; ++k) {
+        probs[k] *= inv_sum;
+    }
+
+    // 3. Soft-route post-pass + expert-keep:
+    // Slots [0, keep_top_m) are unconditionally protected.
+    // Slots [keep_top_m, k_lim) that are non-resident and have prob < soft_route_thresh
+    // may be swapped to the highest-scoring resident expert not already selected.
+    if (resident_mask && soft_route_thresh > 0.0f) {
+        int m_keep = keep_top_m < 0 ? 0 : (keep_top_m > k_lim ? k_lim : keep_top_m);
+        bool swapped = false;
+        for (int k = m_keep; k < k_lim; ++k) {
+            int32_t eid = ids[k];
+            if (eid < 0 || resident_mask[eid]) continue;
+            if (probs[k] >= soft_route_thresh) continue;
+
+            float best_rv = -1e30f;
+            int32_t best_re = -1;
+            for (int e = 0; e < num_experts; ++e) {
+                if (!resident_mask[e]) continue;
+                bool used = false;
+                for (int j = 0; j < k_lim; ++j) {
+                    if (ids[j] == e) { used = true; break; }
+                }
+                if (used) continue;
+                float v = logits[e] + resident_bonus + (prior_bias ? prior_bias[e] : 0.0f);
+                if (v > best_rv || (v == best_rv && (best_re < 0 || e < best_re))) {
+                    best_rv = v;
+                    best_re = e;
+                }
+            }
+            if (best_re >= 0) {
+                ids[k] = best_re;
+                vals[k] = best_rv;
+                swapped = true;
+            }
+        }
+        if (swapped) {
+            float mx = -1e30f;
+            for (int k = 0; k < k_lim; ++k) {
+                if (ids[k] >= 0 && vals[k] > mx) mx = vals[k];
+            }
+            float se = 0.0f;
+            for (int k = 0; k < k_lim; ++k) {
+                probs[k] = (ids[k] >= 0) ? expf(vals[k] - mx) : 0.0f;
+                se += probs[k];
+            }
+            float is = (se > 0.0f) ? (1.0f / se) : 0.0f;
+            for (int k = 0; k < k_lim; ++k) probs[k] *= is;
+        }
+    }
+
+    for (int k = 0; k < k_lim; ++k) {
+        dst_ids[k] = ids[k];
+        dst_wts[k] = probs[k];
+    }
+}
+
+// ============================================================================
+// 1-Layer-Ahead Speculative Expert Lookahead Router
+// Computes batch-aggregated next-layer router scores and selects top prefetch_k
+// experts to prefetch into L2 / VRAM cache.
+// ============================================================================
+__global__ void moe_more_lookahead_stage1_kernel(
+    const half* __restrict__ hidden_f16,
+    const half* __restrict__ next_router_w_f16,
+    float* __restrict__ expert_scores,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t num_experts)
+{
+    const int e = (int)blockIdx.x * (int)blockDim.y + (int)threadIdx.y;
+    const int lane = (int)threadIdx.x;
+    if (e >= num_experts) return;
+
+    const half* w_row = next_router_w_f16 + (int64_t)e * hidden_dim;
+    float max_score = -1e30f;
+    for (int r = 0; r < rows; ++r) {
+        const half* x_row = hidden_f16 + (int64_t)r * hidden_dim;
+        float acc = 0.0f;
+        for (int k = lane; k < hidden_dim; k += 32) {
+            acc += __half2float(x_row[k]) * __half2float(w_row[k]);
+        }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            acc += __shfl_xor_sync(0xFFFFFFFFu, acc, m);
+        }
+        if (acc > max_score) max_score = acc;
+    }
+    if (lane == 0) {
+        expert_scores[e] = max_score;
+    }
+}
+
+__global__ void moe_more_lookahead_topk_kernel(
+    const float* __restrict__ expert_scores,
+    int32_t* __restrict__ out_prefetch_ids,
+    float* __restrict__ out_prefetch_scores,
+    int32_t num_experts,
+    int32_t prefetch_k)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    // Deterministic selection of top prefetch_k experts
+    for (int k = 0; k < prefetch_k; ++k) {
+        float best_v = -1e30f;
+        int32_t best_e = -1;
+        for (int e = 0; e < num_experts; ++e) {
+            bool used = false;
+            for (int j = 0; j < k; ++j) {
+                if (out_prefetch_ids[j] == e) { used = true; break; }
+            }
+            if (used) continue;
+            float v = expert_scores[e];
+            if (v > best_v || (v == best_v && (best_e < 0 || e < best_e))) {
+                best_v = v;
+                best_e = e;
+            }
+        }
+        out_prefetch_ids[k] = best_e;
+        if (out_prefetch_scores) out_prefetch_scores[k] = best_v;
+    }
+}
+
+// ============================================================================
+// Fused MoE Router + Shared-Expert Gate/Up SwiGLU
+// Grid.y = rows. BlockIdx.x == 0 computes router top-k + softmax for row;
+// BlockIdx.x >= 1 computes shared-expert gate/up SwiGLU columns for row.
+// ============================================================================
+__global__ void moe_fused_router_shared_gu_kernel(
+    const half* __restrict__ hidden_f16,
+    const half* __restrict__ router_w_f16,
+    const half* __restrict__ shared_gate_w_f16,
+    const half* __restrict__ shared_up_w_f16,
+    int32_t* __restrict__ out_expert_ids,
+    float* __restrict__ out_expert_weights,
+    half* __restrict__ out_shared_swiglu_f16,
+    int32_t hidden_dim,
+    int32_t shared_inter_dim,
+    int32_t num_experts,
+    int32_t top_k)
+{
+    const int row = (int)blockIdx.y;
+    const half* x = hidden_f16 + (int64_t)row * hidden_dim;
+    const int lane = (int)threadIdx.x & 31;
+    const int warp = (int)threadIdx.x >> 5;
+    constexpr int WARPS = 4;
+
+    if (blockIdx.x == 0) {
+        // Router block: compute all expert logits, then warp 0 selects top-k + softmax
+        extern __shared__ float sh_logits[];
+        for (int e = warp; e < num_experts; e += WARPS) {
+            const half* rw = router_w_f16 + (int64_t)e * hidden_dim;
+            float acc = 0.0f;
+            for (int k = lane; k < hidden_dim; k += 32) {
+                acc += __half2float(x[k]) * __half2float(rw[k]);
+            }
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) {
+                acc += __shfl_xor_sync(0xFFFFFFFFu, acc, m);
+            }
+            if (lane == 0) sh_logits[e] = acc;
+        }
+        __syncthreads();
+
+        if (threadIdx.x == 0) {
+            constexpr int MAX_K = 32;
+            int32_t ids[MAX_K];
+            float vals[MAX_K];
+            int k_lim = top_k < MAX_K ? top_k : MAX_K;
+            for (int k = 0; k < k_lim; ++k) { ids[k] = -1; vals[k] = -1e30f; }
+
+            for (int e = 0; e < num_experts; ++e) {
+                float v = sh_logits[e];
+                int pos = -1;
+                for (int k = 0; k < k_lim; ++k) {
+                    if (v > vals[k] || (v == vals[k] && (ids[k] < 0 || e < ids[k]))) {
+                        pos = k;
+                        break;
+                    }
+                }
+                if (pos >= 0) {
+                    for (int j = k_lim - 1; j > pos; --j) {
+                        vals[j] = vals[j - 1];
+                        ids[j] = ids[j - 1];
+                    }
+                    vals[pos] = v;
+                    ids[pos] = e;
+                }
+            }
+            float mx = vals[0];
+            float sum = 0.0f;
+            for (int k = 0; k < k_lim; ++k) {
+                vals[k] = (ids[k] >= 0) ? expf(vals[k] - mx) : 0.0f;
+                sum += vals[k];
+            }
+            float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            int32_t* dst_ids = out_expert_ids + (int64_t)row * top_k;
+            float* dst_wts = out_expert_weights + (int64_t)row * top_k;
+            for (int k = 0; k < k_lim; ++k) {
+                dst_ids[k] = ids[k];
+                dst_wts[k] = vals[k] * inv;
+            }
+        }
+        return;
+    }
+
+    // Shared-expert Gate/Up SwiGLU blocks (blockIdx.x >= 1)
+    const int col = ((int)blockIdx.x - 1) * WARPS + warp;
+    if (col >= shared_inter_dim) return;
+
+    const half* wg = shared_gate_w_f16 + (int64_t)col * hidden_dim;
+    const half* wu = shared_up_w_f16 + (int64_t)col * hidden_dim;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int k = lane; k < hidden_dim; k += 32) {
+        float xv = __half2float(x[k]);
+        acc_g += xv * __half2float(wg[k]);
+        acc_u += xv * __half2float(wu[k]);
+    }
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        acc_g += __shfl_xor_sync(0xFFFFFFFFu, acc_g, m);
+        acc_u += __shfl_xor_sync(0xFFFFFFFFu, acc_u, m);
+    }
+    if (lane == 0) {
+        float silu = acc_g / (1.0f + expf(-acc_g));
+        out_shared_swiglu_f16[(int64_t)row * shared_inter_dim + col] = __float2half_rn(silu * acc_u);
+    }
+}
+
+// ============================================================================
+// Weight-Major SwapAB MoE GEMV (M = 1..8), Coalesced uint4 Loads
+// Reads each weight row W[n, 0..K-1] ONCE via 128-bit uint4 vector loads and
+// accumulates outputs for all M tokens simultaneously in registers.
+// ============================================================================
+template <int MAX_M>
+__global__ __launch_bounds__(128)
+void moe_monomoe_swapab_f16_kernel(
+    const half* __restrict__ x_f16,
+    const half* __restrict__ w_f16,
+    half* __restrict__ y_f16,
+    int32_t M,
+    int32_t N,
+    int32_t K)
+{
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int n = (int)blockIdx.x * 4 + warp;
+    if (n >= N) return;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    const half* w_row = w_f16 + (int64_t)n * K;
+    const bool aligned_u4 = ((K & 7) == 0) &&
+                            ((((uintptr_t)x_f16) & 15u) == 0u) &&
+                            ((((uintptr_t)w_f16) & 15u) == 0u);
+    if (aligned_u4) {
+        const int k_vec = K >> 3;  // 8 halfs = 16 bytes = uint4
+        for (int kv = lane; kv < k_vec; kv += 32) {
+            const uint4 wv = reinterpret_cast<const uint4*>(w_row)[kv];
+            const half2* wh = reinterpret_cast<const half2*>(&wv);
+            const float2 w0 = __half22float2(wh[0]);
+            const float2 w1 = __half22float2(wh[1]);
+            const float2 w2 = __half22float2(wh[2]);
+            const float2 w3 = __half22float2(wh[3]);
+
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    const uint4 xv = reinterpret_cast<const uint4*>(x_f16 + (int64_t)m * K)[kv];
+                    const half2* xh = reinterpret_cast<const half2*>(&xv);
+                    const float2 x0 = __half22float2(xh[0]);
+                    const float2 x1 = __half22float2(xh[1]);
+                    const float2 x2 = __half22float2(xh[2]);
+                    const float2 x3 = __half22float2(xh[3]);
+                    acc[m] = fmaf(x0.x, w0.x, acc[m]);
+                    acc[m] = fmaf(x0.y, w0.y, acc[m]);
+                    acc[m] = fmaf(x1.x, w1.x, acc[m]);
+                    acc[m] = fmaf(x1.y, w1.y, acc[m]);
+                    acc[m] = fmaf(x2.x, w2.x, acc[m]);
+                    acc[m] = fmaf(x2.y, w2.y, acc[m]);
+                    acc[m] = fmaf(x3.x, w3.x, acc[m]);
+                    acc[m] = fmaf(x3.y, w3.y, acc[m]);
+                }
+            }
+        }
+    } else {
+        for (int k = lane; k < K; k += 32) {
+            float wv = __half2float(w_row[k]);
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    acc[m] = fmaf(__half2float(x_f16[(int64_t)m * K + k]), wv, acc[m]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+            }
+            if (lane == 0) {
+                y_f16[(int64_t)m * N + n] = __float2half_rn(v);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Expert L2 Cache Prefetch Warmup Kernel
+// Issues non-blocking L2 cache prefetches on 128-byte cache-line strides.
+// ============================================================================
+__global__ void moe_prefetch_l2_kernel(
+    const void* const* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ expert_ids,
+    int32_t num_ids,
+    size_t bytes_per_expert)
+{
+    const int idx = (int)blockIdx.x;
+    if (idx >= num_ids) return;
+    const int32_t eid = expert_ids[idx];
+    if (eid < 0) return;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(expert_ptrs[eid]);
+    if (!base) return;
+
+    const size_t stride = (size_t)blockDim.x * 128ULL;
+    for (size_t off = (size_t)threadIdx.x * 128ULL; off < bytes_per_expert; off += stride) {
+        const uint8_t* addr = base + off;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("prefetch.global.L2 [%0];\n" :: "l"(addr));
+#else
+        (void)addr;
+#endif
+    }
+}
+
+// ============================================================================
+// Thread-Block Cluster DSMEM Router (4-CTA Cluster + mapa.shared::cluster)
+// Splits hidden_dim across 4 CTAs in a cluster. Each CTA computes partial
+// router dot-products for all experts into its shared memory, synchronizes
+// the cluster, then CTA 0 gathers & sums across all 4 CTAs' DSMEM via
+// cluster.map_shared_rank() (mapa.shared::cluster) and emits top-k + softmax.
+// ============================================================================
+__global__ void moe_cluster_router_dsmem_f16_kernel(
+    const half* __restrict__ hidden_f16,
+    const half* __restrict__ router_w_f16,
+    int32_t* __restrict__ out_expert_ids,
+    float* __restrict__ out_expert_weights,
+    int32_t hidden_dim,
+    int32_t num_experts,
+    int32_t top_k)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    const unsigned int rank = cluster.block_rank();
+    const unsigned int cluster_sz = cluster.num_blocks();
+#else
+    const unsigned int rank = 0u;
+    const unsigned int cluster_sz = 1u;
+#endif
+
+    const int row = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x & 31;
+    const int warp = (int)threadIdx.x >> 5;
+    constexpr int WARPS = 4;
+
+    extern __shared__ float sh_partial[];
+
+    const int k_chunk = (hidden_dim + (int)cluster_sz - 1) / (int)cluster_sz;
+    const int k_begin = (int)rank * k_chunk;
+    const int k_end = (k_begin + k_chunk < hidden_dim) ? (k_begin + k_chunk) : hidden_dim;
+
+    const half* x = hidden_f16 + (int64_t)row * hidden_dim;
+
+    for (int e = warp; e < num_experts; e += WARPS) {
+        const half* rw = router_w_f16 + (int64_t)e * hidden_dim;
+        float acc = 0.0f;
+        for (int k = k_begin + lane; k < k_end; k += 32) {
+            acc += __half2float(x[k]) * __half2float(rw[k]);
+        }
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            acc += __shfl_xor_sync(0xFFFFFFFFu, acc, m);
+        }
+        if (lane == 0) {
+            sh_partial[e] = acc;
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cluster.sync();
+#else
+    __syncthreads();
+#endif
+
+    // Rank 0 reduces partial logits across all cluster CTAs using DSMEM (mapa.shared::cluster)
+    if (rank == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        for (int e = (int)threadIdx.x; e < num_experts; e += (int)blockDim.x) {
+            float total = sh_partial[e];
+            for (unsigned int peer = 1; peer < cluster_sz; ++peer) {
+                const float* peer_smem = cluster.map_shared_rank(sh_partial, peer);
+                total += peer_smem[e];
+            }
+            sh_partial[e] = total;
+        }
+        __syncthreads();
+#endif
+
+        if (threadIdx.x == 0) {
+            constexpr int MAX_K = 32;
+            int32_t ids[MAX_K];
+            float vals[MAX_K];
+            const int k_lim = top_k < MAX_K ? top_k : MAX_K;
+            for (int k = 0; k < k_lim; ++k) { ids[k] = -1; vals[k] = -1e30f; }
+
+            for (int e = 0; e < num_experts; ++e) {
+                float v = sh_partial[e];
+                int pos = -1;
+                for (int k = 0; k < k_lim; ++k) {
+                    if (v > vals[k] || (v == vals[k] && (ids[k] < 0 || e < ids[k]))) {
+                        pos = k;
+                        break;
+                    }
+                }
+                if (pos >= 0) {
+                    for (int j = k_lim - 1; j > pos; --j) {
+                        vals[j] = vals[j - 1];
+                        ids[j] = ids[j - 1];
+                    }
+                    vals[pos] = v;
+                    ids[pos] = e;
+                }
+            }
+
+            float mx = vals[0];
+            float sum = 0.0f;
+            for (int k = 0; k < k_lim; ++k) {
+                vals[k] = (ids[k] >= 0) ? expf(vals[k] - mx) : 0.0f;
+                sum += vals[k];
+            }
+            float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
+            int32_t* dst_ids = out_expert_ids + (int64_t)row * top_k;
+            float* dst_wts = out_expert_weights + (int64_t)row * top_k;
+            for (int k = 0; k < k_lim; ++k) {
+                dst_ids[k] = ids[k];
+                dst_wts[k] = vals[k] * inv;
+            }
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cluster.sync();
+#endif
+}
+
+}  // namespace
+
+extern "C" {
+
+es_status_t es_moe_singleton_share_f32(
+    int32_t* expert_ids,
+    float* expert_weights,
+    const float* router_logits,
+    int32_t rows,
+    int32_t top_k,
+    int32_t num_experts,
+    int32_t min_rows_thresh,
+    float max_logit_delta,
+    int32_t* out_swapped_count,
+    es_stream_t stream)
+{
+    if (!expert_ids || !expert_weights || !router_logits ||
+        rows < 0 || top_k <= 0 || num_experts <= 0 || max_logit_delta < 0.0f) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (out_swapped_count) {
+        cudaError_t cerr = cudaMemsetAsync(out_swapped_count, 0, sizeof(int32_t), (cudaStream_t)stream);
+        if (cerr != cudaSuccess) return ES_ERR_CUDA;
+    }
+    if (rows < min_rows_thresh || rows <= 1) {
+        return ES_OK;
+    }
+    const size_t smem_bytes = (size_t)num_experts * sizeof(int32_t);
+    if (smem_bytes > 48000u) return ES_ERR_UNSUPPORTED;
+
+    moe_singleton_share_f32_kernel<<<1, 256, smem_bytes, (cudaStream_t)stream>>>(
+        expert_ids, expert_weights, router_logits,
+        rows, top_k, num_experts, max_logit_delta, out_swapped_count);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_moe_route_prior_soft_keep_f32(
+    const float* router_logits,
+    const uint8_t* resident_mask,
+    const float* prior_bias,
+    int32_t* out_expert_ids,
+    float* out_weights,
+    int32_t rows,
+    int32_t num_experts,
+    int32_t top_k,
+    float resident_bonus,
+    float soft_route_thresh,
+    int32_t keep_top_m,
+    es_stream_t stream)
+{
+    if (!router_logits || !out_expert_ids || !out_weights ||
+        rows <= 0 || num_experts <= 0 || top_k <= 0 || top_k > 32 || top_k > num_experts) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const int threads = 128;
+    const int blocks = (rows + threads - 1) / threads;
+    moe_route_prior_soft_keep_f32_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        router_logits, resident_mask, prior_bias,
+        out_expert_ids, out_weights,
+        rows, num_experts, top_k, resident_bonus, soft_route_thresh, keep_top_m);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_moe_more_lookahead_f16(
+    const void* hidden_f16,
+    const void* next_router_w_f16,
+    float* scratch_scores_f32,
+    int32_t* out_prefetch_ids,
+    float* out_prefetch_scores,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t num_experts,
+    int32_t prefetch_k,
+    es_stream_t stream)
+{
+    if (!hidden_f16 || !next_router_w_f16 || !scratch_scores_f32 || !out_prefetch_ids ||
+        rows <= 0 || hidden_dim <= 0 || num_experts <= 0 ||
+        prefetch_k <= 0 || prefetch_k > num_experts) {
+        return ES_ERR_INVALID_ARG;
+    }
+    dim3 block(32, 4, 1);
+    dim3 grid((unsigned)((num_experts + 3) / 4), 1, 1);
+    moe_more_lookahead_stage1_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+        (const half*)hidden_f16, (const half*)next_router_w_f16,
+        scratch_scores_f32, rows, hidden_dim, num_experts);
+    if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+
+    moe_more_lookahead_topk_kernel<<<1, 1, 0, (cudaStream_t)stream>>>(
+        scratch_scores_f32, out_prefetch_ids, out_prefetch_scores, num_experts, prefetch_k);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_moe_fused_router_shared_gu_f16(
+    const void* hidden_f16,
+    const void* router_w_f16,
+    const void* shared_gate_w_f16,
+    const void* shared_up_w_f16,
+    int32_t* out_expert_ids,
+    float* out_expert_weights,
+    void* out_shared_swiglu_f16,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t shared_inter_dim,
+    int32_t num_experts,
+    int32_t top_k,
+    es_stream_t stream)
+{
+    if (!hidden_f16 || !router_w_f16 || !shared_gate_w_f16 || !shared_up_w_f16 ||
+        !out_expert_ids || !out_expert_weights || !out_shared_swiglu_f16 ||
+        rows <= 0 || hidden_dim <= 0 || shared_inter_dim <= 0 ||
+        num_experts <= 0 || top_k <= 0 || top_k > 32 || top_k > num_experts) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const size_t smem_bytes = (size_t)num_experts * sizeof(float);
+    if (smem_bytes > 48000u) return ES_ERR_UNSUPPORTED;
+
+    const int shared_blocks = (shared_inter_dim + 3) / 4;
+    dim3 grid((unsigned)(1 + shared_blocks), (unsigned)rows, 1);
+    dim3 block(128, 1, 1);
+    moe_fused_router_shared_gu_kernel<<<grid, block, smem_bytes, (cudaStream_t)stream>>>(
+        (const half*)hidden_f16, (const half*)router_w_f16,
+        (const half*)shared_gate_w_f16, (const half*)shared_up_w_f16,
+        out_expert_ids, out_expert_weights, (half*)out_shared_swiglu_f16,
+        hidden_dim, shared_inter_dim, num_experts, top_k);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_moe_monomoe_swapab_f16(
+    const void* x_f16,
+    const void* w_f16,
+    void* y_f16,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    es_stream_t stream)
+{
+    if (!x_f16 || !w_f16 || !y_f16 || M <= 0 || M > 8 || N <= 0 || K <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    dim3 grid((unsigned)((N + 3) / 4), 1, 1);
+    dim3 block(128, 1, 1);
+    if (M <= 4) {
+        moe_monomoe_swapab_f16_kernel<4><<<grid, block, 0, (cudaStream_t)stream>>>(
+            (const half*)x_f16, (const half*)w_f16, (half*)y_f16, M, N, K);
+    } else {
+        moe_monomoe_swapab_f16_kernel<8><<<grid, block, 0, (cudaStream_t)stream>>>(
+            (const half*)x_f16, (const half*)w_f16, (half*)y_f16, M, N, K);
+    }
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_moe_prefetch_l2(
+    const void* const* expert_ptrs,
+    const int32_t* expert_ids,
+    int32_t num_ids,
+    size_t bytes_per_expert,
+    es_stream_t stream)
+{
+    if (!expert_ptrs || !expert_ids || num_ids < 0) return ES_ERR_INVALID_ARG;
+    if (num_ids == 0 || bytes_per_expert == 0) return ES_OK;
+    moe_prefetch_l2_kernel<<<(unsigned)num_ids, 128, 0, (cudaStream_t)stream>>>(
+        expert_ptrs, expert_ids, num_ids, bytes_per_expert);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_moe_cluster_router_dsmem_f16(
+    const void* hidden_f16,
+    const void* router_w_f16,
+    int32_t* out_expert_ids,
+    float* out_expert_weights,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t num_experts,
+    int32_t top_k,
+    es_stream_t stream)
+{
+    if (!hidden_f16 || !router_w_f16 || !out_expert_ids || !out_expert_weights ||
+        rows <= 0 || hidden_dim <= 0 || num_experts <= 0 ||
+        top_k <= 0 || top_k > 32 || top_k > num_experts) {
+        return ES_ERR_INVALID_ARG;
+    }
+    const size_t smem_bytes = (size_t)num_experts * sizeof(float);
+    if (smem_bytes > 48000u) return ES_ERR_UNSUPPORTED;
+
+    int dev = 0;
+    int major = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    }
+    const unsigned int cluster_x = (major >= 9) ? 4u : 1u;
+
+    dim3 grid(cluster_x, (unsigned)rows, 1u);
+    dim3 block(128u, 1u, 1u);
+    if (cluster_x > 1u) {
+        cudaLaunchAttribute attrs[1];
+        attrs[0].id = cudaLaunchAttributeClusterDimension;
+        attrs[0].val.clusterDim.x = cluster_x;
+        attrs[0].val.clusterDim.y = 1u;
+        attrs[0].val.clusterDim.z = 1u;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = grid;
+        cfg.blockDim = block;
+        cfg.dynamicSmemBytes = smem_bytes;
+        cfg.stream = (cudaStream_t)stream;
+        cfg.attrs = attrs;
+        cfg.numAttrs = 1;
+        cudaError_t err = cudaLaunchKernelEx(
+            &cfg, moe_cluster_router_dsmem_f16_kernel,
+            (const half*)hidden_f16, (const half*)router_w_f16,
+            out_expert_ids, out_expert_weights,
+            hidden_dim, num_experts, top_k);
+        return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    }
+    moe_cluster_router_dsmem_f16_kernel<<<grid, block, smem_bytes, (cudaStream_t)stream>>>(
+        (const half*)hidden_f16, (const half*)router_w_f16,
+        out_expert_ids, out_expert_weights,
+        hidden_dim, num_experts, top_k);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
+
+}  // extern "C"

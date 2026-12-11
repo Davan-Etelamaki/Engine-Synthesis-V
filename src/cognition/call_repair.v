@@ -1,0 +1,675 @@
+module cognition
+
+import json2
+import strings
+import tokenizer
+
+// CallRepairResult reports the outcome of repairing a model-emitted tool call
+// against the offered tool schemas and recent conversation tool history.
+pub struct CallRepairResult {
+pub:
+	name     string
+	args     map[string]string
+	repaired bool
+	reason   string
+}
+
+// SchemaPropSpec captures resolved JSON Schema metadata for coercion (`$ref`, `anyOf`, `oneOf`).
+struct SchemaPropSpec {
+	primary_type string
+	branch_types []string
+	nullable     bool
+}
+
+fn resolve_schema_ref(root map[string]json2.Any, ref_str string) ?map[string]json2.Any {
+	if !ref_str.starts_with('#/') {
+		return none
+	}
+	parts := ref_str[2..].split('/')
+	mut cur := json2.Any(root)
+	for raw_part in parts {
+		part := raw_part.replace('~1', '/').replace('~0', '~')
+		if cur is map[string]json2.Any {
+			m := cur as map[string]json2.Any
+			cur = m[part] or { return none }
+		} else {
+			return none
+		}
+	}
+	if cur is map[string]json2.Any {
+		return cur as map[string]json2.Any
+	}
+	return none
+}
+
+fn collect_schema_prop_spec(root map[string]json2.Any, node map[string]json2.Any, depth int) SchemaPropSpec {
+	if depth > 12 {
+		return SchemaPropSpec{}
+	}
+	if ref_any := node[r'$ref'] {
+		ref_s := ref_any.str().trim_space()
+		if resolved := resolve_schema_ref(root, ref_s) {
+			return collect_schema_prop_spec(root, resolved, depth + 1)
+		}
+	}
+	mut types := []string{}
+	mut nullable := false
+	if t_any := node['type'] {
+		match t_any {
+			string {
+				t := t_any.trim_space().to_lower()
+				if t == 'null' {
+					nullable = true
+				} else if t.len > 0 {
+					types << t
+				}
+			}
+			[]json2.Any {
+				for item in t_any {
+					t := item.str().trim_space().to_lower()
+					if t == 'null' {
+						nullable = true
+					} else if t.len > 0 && t !in types {
+						types << t
+					}
+				}
+			}
+			else {}
+		}
+	}
+	for union_key in ['anyOf', 'oneOf'] {
+		if u_any := node[union_key] {
+			if u_any is []json2.Any {
+				for br in u_any as []json2.Any {
+					if br is map[string]json2.Any {
+						sub := collect_schema_prop_spec(root, br as map[string]json2.Any,
+							depth + 1)
+						if sub.nullable {
+							nullable = true
+						}
+						for bt in sub.branch_types {
+							if bt !in types {
+								types << bt
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if types.len == 0 {
+		if 'properties' in node {
+			types << 'object'
+		} else if 'items' in node {
+			types << 'array'
+		}
+	}
+	primary := if types.len > 0 { types[0] } else { '' }
+	return SchemaPropSpec{
+		primary_type: primary
+		branch_types: types
+		nullable:     nullable
+	}
+}
+
+fn extract_schema_prop_specs(schema_json string) map[string]SchemaPropSpec {
+	mut out := map[string]SchemaPropSpec{}
+	trimmed := schema_json.trim_space()
+	if trimmed.len == 0 {
+		return out
+	}
+	decoded := json2.decode[json2.Any](trimmed) or { return out }
+	if decoded !is map[string]json2.Any {
+		return out
+	}
+	mut root := decoded as map[string]json2.Any
+	if params := root['parameters'] {
+		if params is map[string]json2.Any {
+			root = params as map[string]json2.Any
+		}
+	}
+	if props_any := root['properties'] {
+		if props_any is map[string]json2.Any {
+			props := props_any as map[string]json2.Any
+			for k, v in props {
+				if v is map[string]json2.Any {
+					out[k] = collect_schema_prop_spec(root, v as map[string]json2.Any, 0)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Strip markdown code fences (```json ... ``` or ``` ... ```) around a JSON value.
+pub fn strip_markdown_code_fence(s string) string {
+	trimmed := s.trim_space()
+	if !trimmed.starts_with('```') {
+		return trimmed
+	}
+	mut start := 3
+	// Skip optional language tag on opening fence line (e.g. ```json\n)
+	for start < trimmed.len && trimmed[start] != `\n` && trimmed[start] != `\r` {
+		start++
+	}
+	for start < trimmed.len && (trimmed[start] == `\n` || trimmed[start] == `\r`) {
+		start++
+	}
+	mut end := trimmed.len
+	if trimmed.ends_with('```') && end - 3 >= start {
+		end -= 3
+	}
+	return trimmed[start..end].trim_space()
+}
+
+// Strip balanced outer quotes (`"..."` or `'...'`) when a scalar was mistakenly quoted.
+fn strip_outer_quotes(s string) string {
+	t := s.trim_space()
+	if t.len >= 2 {
+		if (t[0] == `"` && t[t.len - 1] == `"`) || (t[0] == `'` && t[t.len - 1] == `'`) {
+			return t[1..t.len - 1].trim_space()
+		}
+	}
+	return t
+}
+
+// Unwrap double-encoded JSON string (e.g. `"{\"a\":1}"` -> `{"a":1}` or `"[1,2]"` -> `[1,2]`).
+fn unwrap_double_encoded_json(s string) string {
+	mut cur := strip_markdown_code_fence(s)
+	for _ in 0 .. 2 {
+		if cur.len >= 2 && cur[0] == `"` && cur[cur.len - 1] == `"` {
+			if decoded := json2.decode[string](cur) {
+				inner := strip_markdown_code_fence(decoded)
+				if inner.len > 0 && (inner[0] == `{` || inner[0] == `[`) {
+					cur = inner
+					continue
+				}
+			}
+		}
+		break
+	}
+	return cur
+}
+
+// Coerce a single raw argument string according to a single JSON Schema type.
+// Returns (json_literal, matched_cleanly).
+fn coerce_value_for_type(raw_v string, expected string) (string, bool) {
+	cleaned := strip_markdown_code_fence(raw_v)
+	unquoted := strip_outer_quotes(cleaned)
+	match expected {
+		'integer' {
+			if is_valid_json_int_lit(cleaned) {
+				return cleaned, true
+			}
+			if is_valid_json_int_lit(unquoted) {
+				return unquoted, true
+			}
+			// Handle float-formatted integer like "42.0"
+			if is_valid_json_num_lit(unquoted) && unquoted.ends_with('.0') {
+				int_part := unquoted[..unquoted.len - 2]
+				if is_valid_json_int_lit(int_part) {
+					return int_part, true
+				}
+			}
+			return json_quote_str(raw_v), false
+		}
+		'number' {
+			if is_valid_json_num_lit(cleaned) {
+				return cleaned, true
+			}
+			if is_valid_json_num_lit(unquoted) {
+				return unquoted, true
+			}
+			return json_quote_str(raw_v), false
+		}
+		'boolean' {
+			low := unquoted.to_lower()
+			if low == 'true' || low == 'yes' || low == '1' || low == 'on' {
+				return 'true', true
+			}
+			if low == 'false' || low == 'no' || low == '0' || low == 'off' {
+				return 'false', true
+			}
+			return json_quote_str(raw_v), false
+		}
+		'null' {
+			if unquoted.to_lower() == 'null' || unquoted.len == 0 {
+				return 'null', true
+			}
+			return json_quote_str(raw_v), false
+		}
+		'object' {
+			unwrapped := unwrap_double_encoded_json(cleaned)
+			if repaired := repair_json_container(unwrapped, 'object') {
+				return repaired, true
+			}
+			return json_quote_str(raw_v), false
+		}
+		'array' {
+			unwrapped := unwrap_double_encoded_json(cleaned)
+			if repaired := repair_json_container(unwrapped, 'array') {
+				return repaired, true
+			}
+			// Coerce a single non-empty scalar into a 1-element array.
+			if cleaned.len > 0 {
+				return '[' + encode_json_untyped_fallback(cleaned) + ']', true
+			}
+			return '[]', true
+		}
+		'string' {
+			return json_quote_str(raw_v), true
+		}
+		else {
+			return encode_json_untyped_fallback(raw_v), true
+		}
+	}
+}
+
+// Coerce raw tool arguments against a full JSON Schema supporting `$ref`, `anyOf`,
+// `oneOf`, nullable types, code-fence stripping, double-encoded JSON unwrapping,
+// quoted scalar unquoting, and scalar-to-array coercion.
+// If `key_order` is non-empty, keys in `key_order` are emitted in that exact order
+// (preserving live emission order for KV prefix-cache stability), followed by any
+// remaining keys sorted lexicographically.
+pub fn coerce_tool_args_json_ordered(args map[string]string, key_order []string, schema_json string) string {
+	specs := extract_schema_prop_specs(schema_json)
+	mut keys := []string{cap: args.len}
+	mut seen := map[string]bool{}
+	for k in key_order {
+		if k in args && !seen[k] {
+			seen[k] = true
+			keys << k
+		}
+	}
+	mut rest := []string{}
+	for k, _ in args {
+		if !seen[k] {
+			rest << k
+		}
+	}
+	rest.sort()
+	for k in rest {
+		keys << k
+	}
+
+	mut sb := strings.new_builder(128)
+	sb.write_u8(`{`)
+	for i, k in keys {
+		if i > 0 {
+			sb.write_u8(`,`)
+		}
+		raw_v := args[k] or { '' }
+		sb.write_string(json_quote_str(k))
+		sb.write_u8(`:`)
+		if spec := specs[k] {
+			trimmed := raw_v.trim_space()
+			if spec.nullable && (trimmed.to_lower() == 'null' || trimmed.len == 0)
+				&& spec.primary_type != 'string' {
+				sb.write_string('null')
+				continue
+			}
+			if spec.branch_types.len == 1 {
+				lit, _ := coerce_value_for_type(raw_v, spec.branch_types[0])
+				sb.write_string(lit)
+				continue
+			}
+			if spec.branch_types.len > 1 {
+				// Try non-string branches first so "42" / "true" / "[1,2]" coerce cleanly
+				// in `anyOf`/`oneOf` unions, falling back to string.
+				mut chosen := ''
+				mut matched := false
+				for bt in spec.branch_types {
+					if bt == 'string' {
+						continue
+					}
+					lit, ok := coerce_value_for_type(raw_v, bt)
+					if ok {
+						chosen = lit
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					if 'string' in spec.branch_types {
+						chosen = json_quote_str(raw_v)
+					} else {
+						chosen, _ = coerce_value_for_type(raw_v, spec.primary_type)
+					}
+				}
+				sb.write_string(chosen)
+				continue
+			}
+		}
+		sb.write_string(encode_json_untyped_fallback(raw_v))
+	}
+	sb.write_u8(`}`)
+	return sb.str()
+}
+
+pub fn coerce_tool_args_json(args map[string]string, schema_json string) string {
+	return coerce_tool_args_json_ordered(args, []string{}, schema_json)
+}
+
+fn normalize_tool_ident(name string) string {
+	mut sb := strings.new_builder(name.len)
+	for i := 0; i < name.len; i++ {
+		ch := name[i]
+		if (ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`) {
+			sb.write_u8(ch)
+		} else if ch >= `A` && ch <= `Z` {
+			sb.write_u8(ch + 32)
+		}
+	}
+	return sb.str()
+}
+
+fn levenshtein_distance(a string, b string) int {
+	if a.len == 0 {
+		return b.len
+	}
+	if b.len == 0 {
+		return a.len
+	}
+	if a == b {
+		return 0
+	}
+	mut prev := []int{len: b.len + 1}
+	mut curr := []int{len: b.len + 1}
+	for j := 0; j <= b.len; j++ {
+		prev[j] = j
+	}
+	for i := 1; i <= a.len; i++ {
+		curr[0] = i
+		for j := 1; j <= b.len; j++ {
+			cost := if a[i - 1] == b[j - 1] { 0 } else { 1 }
+			del := prev[j] + 1
+			ins := curr[j - 1] + 1
+			sub := prev[j - 1] + cost
+			mut best := del
+			if ins < best {
+				best = ins
+			}
+			if sub < best {
+				best = sub
+			}
+			curr[j] = best
+		}
+		for j := 0; j <= b.len; j++ {
+			prev[j] = curr[j]
+		}
+	}
+	return prev[b.len]
+}
+
+fn tool_synonym_groups() [][]string {
+	return [
+		['bash', 'shell', 'exec', 'execute', 'run_command', 'run_shell', 'terminal', 'cmd', 'sh'],
+		['read', 'read_file', 'view_file', 'cat', 'open_file', 'get_file'],
+		['write', 'write_file', 'create_file', 'save_file', 'put_file'],
+		['edit', 'edit_file', 'replace', 'replace_in_file', 'patch', 'apply_patch', 'str_replace'],
+		['grep', 'search', 'ripgrep', 'rg', 'find_in_files', 'grep_search', 'search_files'],
+		['glob', 'find_files', 'list_files', 'list_dir', 'ls', 'find_by_name'],
+		['web_search', 'search_web', 'google_search', 'internet_search'],
+		['fetch', 'web_fetch', 'fetch_url', 'http_get', 'read_url'],
+	]
+}
+
+fn param_synonym_groups() [][]string {
+	return [
+		['path', 'file_path', 'filepath', 'filename', 'file', 'target_file'],
+		['command', 'cmd', 'shell_command', 'script'],
+		['content', 'contents', 'text', 'body', 'data'],
+		['query', 'pattern', 'regex', 'search_term', 'q'],
+		['old_string', 'old_str', 'old_text', 'target', 'search'],
+		['new_string', 'new_str', 'new_text', 'replacement', 'replace'],
+		['directory', 'dir', 'folder', 'cwd', 'working_directory', 'root'],
+	]
+}
+
+fn repair_param_keys(args map[string]string, schema_json string) (map[string]string, bool) {
+	specs := extract_schema_prop_specs(schema_json)
+	if specs.len == 0 || args.len == 0 {
+		return args.clone(), false
+	}
+	mut out := map[string]string{}
+	mut changed := false
+	syn_groups := param_synonym_groups()
+	for k, v in args {
+		if k in specs {
+			out[k] = v
+			continue
+		}
+		// 1. Normalized case/separator match
+		nk := normalize_tool_ident(k)
+		mut mapped := ''
+		for sk, _ in specs {
+			if normalize_tool_ident(sk) == nk {
+				mapped = sk
+				break
+			}
+		}
+		// 2. Synonym group match
+		if mapped.len == 0 {
+			for grp in syn_groups {
+				mut k_in_grp := false
+				for g in grp {
+					if normalize_tool_ident(g) == nk {
+						k_in_grp = true
+						break
+					}
+				}
+				if k_in_grp {
+					for sk, _ in specs {
+						nsk := normalize_tool_ident(sk)
+						for g in grp {
+							if normalize_tool_ident(g) == nsk && sk !in args {
+								mapped = sk
+								break
+							}
+						}
+						if mapped.len > 0 {
+							break
+						}
+					}
+				}
+				if mapped.len > 0 {
+					break
+				}
+			}
+		}
+		// 3. Edit distance <= 1 for typos
+		if mapped.len == 0 && nk.len >= 3 {
+			for sk, _ in specs {
+				if sk !in args && levenshtein_distance(nk, normalize_tool_ident(sk)) <= 1 {
+					mapped = sk
+					break
+				}
+			}
+		}
+		if mapped.len > 0 {
+			out[mapped] = v
+			changed = true
+		} else {
+			out[k] = v
+		}
+	}
+	return out, changed
+}
+
+// Infer a missing or unoffered tool name from its argument keys and recent tool history.
+pub fn infer_tool_name_from_history(args map[string]string, offered_tools []tokenizer.ChatTool, recent_history []string) string {
+	if offered_tools.len == 0 {
+		return ''
+	}
+	if offered_tools.len == 1 && args.len == 0 {
+		return offered_tools[0].function.name
+	}
+	mut best_name := ''
+	mut best_score := 0
+	mut best_hist_idx := -1
+	for t in offered_tools {
+		specs := extract_schema_prop_specs(t.function.parameters)
+		mut score := 0
+		for k, _ in args {
+			if k in specs {
+				score += 4
+			} else {
+				nk := normalize_tool_ident(k)
+				for sk, _ in specs {
+					if normalize_tool_ident(sk) == nk {
+						score += 3
+						break
+					}
+				}
+			}
+		}
+		mut hist_idx := -1
+		if score > 0 {
+			// Tie-break in favor of most recently invoked tool in conversation history.
+			for hi := recent_history.len - 1; hi >= 0; hi-- {
+				if recent_history[hi] == t.function.name {
+					hist_idx = hi
+					score += 1
+					break
+				}
+			}
+		}
+		if score > best_score || (score > 0 && score == best_score && hist_idx > best_hist_idx) {
+			best_score = score
+			best_hist_idx = hist_idx
+			best_name = t.function.name
+		}
+	}
+	if best_score > 0 {
+		return best_name
+	}
+	// If no arg keys matched, fall back to the most recent offered tool in history.
+	for hi := recent_history.len - 1; hi >= 0; hi-- {
+		cand := recent_history[hi]
+		for t in offered_tools {
+			if t.function.name == cand {
+				return cand
+			}
+		}
+	}
+	return ''
+}
+
+// Repair an emitted tool call against `offered_tools` and `recent_history`:
+// 1. Exact match -> repair parameter keys only if needed
+// 2. Normalized case/separator match (e.g. `readFile` -> `read_file`)
+// 3. Built-in synonym group mapping (e.g. `bash` -> `run_command`)
+// 4. Edit-distance <= 2 misspelling recovery (e.g. `raed_file` -> `read_file`)
+// 5. History + argument-schema inference when name is empty or unoffered
+pub fn repair_tool_call(tc ParsedToolCall, offered_tools []tokenizer.ChatTool, recent_history []string) CallRepairResult {
+	if offered_tools.len == 0 {
+		return CallRepairResult{
+			name:     tc.name
+			args:     tc.args.clone()
+			repaired: false
+		}
+	}
+	// 1. Exact match
+	for t in offered_tools {
+		if t.function.name == tc.name {
+			new_args, args_changed := repair_param_keys(tc.args, t.function.parameters)
+			return CallRepairResult{
+				name:     t.function.name
+				args:     new_args
+				repaired: args_changed
+				reason:   if args_changed { 'param_key_repaired' } else { '' }
+			}
+		}
+	}
+	norm_in := normalize_tool_ident(tc.name)
+	// 2. Case/separator-normalized match
+	if norm_in.len > 0 {
+		for t in offered_tools {
+			if normalize_tool_ident(t.function.name) == norm_in {
+				new_args, _ := repair_param_keys(tc.args, t.function.parameters)
+				return CallRepairResult{
+					name:     t.function.name
+					args:     new_args
+					repaired: true
+					reason:   'normalized_name_match'
+				}
+			}
+		}
+	}
+	// 3. Synonym group mapping
+	if norm_in.len > 0 {
+		for grp in tool_synonym_groups() {
+			mut in_grp := false
+			for g in grp {
+				if normalize_tool_ident(g) == norm_in {
+					in_grp = true
+					break
+				}
+			}
+			if !in_grp {
+				continue
+			}
+			for t in offered_tools {
+				nt := normalize_tool_ident(t.function.name)
+				for g in grp {
+					if normalize_tool_ident(g) == nt {
+						new_args, _ := repair_param_keys(tc.args, t.function.parameters)
+						return CallRepairResult{
+							name:     t.function.name
+							args:     new_args
+							repaired: true
+							reason:   'synonym_match'
+						}
+					}
+				}
+			}
+		}
+	}
+	// 4. Edit-distance <= 2 misspelling recovery
+	if norm_in.len >= 3 {
+		mut best_dist := 3
+		mut best_tool := tokenizer.ChatTool{}
+		mut found := false
+		for t in offered_tools {
+			nt := normalize_tool_ident(t.function.name)
+			d := levenshtein_distance(norm_in, nt)
+			if d < best_dist {
+				best_dist = d
+				best_tool = t
+				found = true
+			}
+		}
+		if found {
+			new_args, _ := repair_param_keys(tc.args, best_tool.function.parameters)
+			return CallRepairResult{
+				name:     best_tool.function.name
+				args:     new_args
+				repaired: true
+				reason:   'fuzzy_name_match'
+			}
+		}
+	}
+	// 5. History + argument-schema inference
+	inferred := infer_tool_name_from_history(tc.args, offered_tools, recent_history)
+	if inferred.len > 0 {
+		mut schema := ''
+		for t in offered_tools {
+			if t.function.name == inferred {
+				schema = t.function.parameters
+				break
+			}
+		}
+		new_args, _ := repair_param_keys(tc.args, schema)
+		return CallRepairResult{
+			name:     inferred
+			args:     new_args
+			repaired: true
+			reason:   'history_schema_inferred'
+		}
+	}
+	return CallRepairResult{
+		name:     tc.name
+		args:     tc.args.clone()
+		repaired: false
+	}
+}

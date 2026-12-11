@@ -1,0 +1,5 @@
+pairs=2 joined_rows=3 dropped=0 skipped_notes=1
+stage in_norm: pairs=1 rows=2 dropped=0 viol_pairs=1
+stage attn_out: pairs=1 rows=1 dropped=0 viol_pairs=0
+stage boundary_hidden: pairs=0 rows=0 dropped=0 viol_pairs=0
+primaries=1 cos_rows=2 trace_lines=4 -> @WORK@/ms_viol/es/trace.jsonl

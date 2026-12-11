@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "timestamp": "2026-12-10T21:50:06Z",
+  "sha12": "d5e2520fa3c9",
+  "host": "sm89-rtx4090",
+  "arch": "sm_89",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "regime": "sm89_single_boot",
+  "model": "Qwen4-35B-A3B-SAGE-REXL3-3.27bpw",
+  "gates": {
+    "gate1_boot": true,
+    "gate2_short_paris": true,
+    "gate3_warm_long_192": true,
+    "gate4_prefill_2k_needle": true,
+    "gate5_d3_hybrid_mtp": true,
+    "all_passed": true
+  },
+  "metrics": {
+    "boot_ms": 6565.85,
+    "warm_long_decode_tps": 150.66,
+    "warm_long_ttft_ms": 32.941,
+    "warm_long_itl_p50_ms": 6.929,
+    "warm_long_itl_p95_ms": 8.280,
+    "prefill_2k_tokens": 2212,
+    "prefill_2k_ms": 254.161,
+    "prefill_2k_tps": 8703.138,
+    "d3_ev_on_paris_exact_match": true,
+    "d3_ev_on_decode_tps": 160.75,
+    "d3_ev_on_accept_pct": 70.09,
+    "d3_ev_on_speedup": 1.067,
+    "d3_ev_on": {
+      "paris_exact_match": true,
+      "decode_tps": 160.75,
+      "ttft_ms": 34.504,
+      "itl_p50_ms": 11.772,
+      "itl_p95_ms": 13.646,
+      "completion_tokens": 192,
+      "accept_pct": 70.09,
+      "accepted_tokens": 82,
+      "proposed_tokens": 117,
+      "speedup_vs_d0": 1.067
+    },
+    "esv_profile_stages": {
+      "total_ms": 7.020,
+      "ple_ms": 1.000,
+      "gr_mix_ms": 1.110,
+      "gdn_proj_ms": 1.460,
+      "gdn_recur_ms": 0.290,
+      "qsa_proj_ms": 0.480,
+      "qsa_attn_ms": 0.190,
+      "moe_route_ms": 0.520,
+      "moe_experts_ms": 1.610,
+      "shared_expert_ms": 0.000,
+      "lm_head_sample_ms": 0.360
+    }
+  }
+}

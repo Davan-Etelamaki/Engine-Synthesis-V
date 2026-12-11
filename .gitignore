@@ -1,0 +1,13 @@
+bin/
+build/
+*.o
+*.so
+*.pyc
+__pycache__/
+
+.deja/
+
+.scratch/
+bench_results/
+
+vendor/

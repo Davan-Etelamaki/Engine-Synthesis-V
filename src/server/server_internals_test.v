@@ -1,0 +1,527 @@
+module server
+
+import config
+import json2
+import kv
+import math
+import net.http
+import time
+import tokenizer
+
+fn si_approx_eq(a f64, b f64, eps f64) bool {
+	return math.abs(a - b) <= eps
+}
+
+fn si_new_handler() (&config.ConfigStore, Handler) {
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	mut pt := kv.new_page_table(16, 256, true, true)
+	h := new_handler(mut cs, mut pt, ServerOptions{})
+	return cs, h
+}
+
+fn si_assert_valid_distribution(probs []f64) {
+	assert probs.len > 0
+	mut sum := 0.0
+	for p in probs {
+		assert !math.is_nan(p)
+		assert !math.is_inf(p, 0)
+		assert p >= 0.0 && p <= 1.0
+		sum += p
+	}
+	assert si_approx_eq(sum, 1.0, 1e-9)
+}
+
+// ===== s1_softmax_and_confidence & s1_log_sum_exp =====
+
+fn test_s1_softmax_non_finite_and_edge_cases() {
+	// Empty input
+	probs_empty, idx_empty, conf_empty := s1_softmax_and_confidence([]f32{})
+	assert probs_empty.len == 0
+	assert idx_empty == 0
+	assert conf_empty == 0.0
+
+	// Single-element input
+	probs_one, idx_one, conf_one := s1_softmax_and_confidence([f32(-5.25)])
+	si_assert_valid_distribution(probs_one)
+	assert probs_one.len == 1
+	assert si_approx_eq(probs_one[0], 1.0, 1e-12)
+	assert idx_one == 0
+	assert si_approx_eq(conf_one, 1.0, 1e-12)
+
+	// Mixed NaN, +Inf, -Inf, and a single finite value
+	mixed := [f32(math.nan()), f32(math.inf(1)), f32(math.inf(-1)), f32(1.0)]
+	probs_mix, idx_mix, conf_mix := s1_softmax_and_confidence(mixed)
+	si_assert_valid_distribution(probs_mix)
+	assert probs_mix.len == 4
+	assert probs_mix[0] == 0.0
+	assert probs_mix[1] == 0.0
+	assert probs_mix[2] == 0.0
+	assert si_approx_eq(probs_mix[3], 1.0, 1e-12)
+	assert idx_mix == 3
+	assert !math.is_nan(conf_mix) && !math.is_inf(conf_mix, 0)
+	assert si_approx_eq(conf_mix, 1.0, 1e-12)
+
+	// All non-finite -> safe uniform fallback
+	all_bad := [f32(math.nan()), f32(math.inf(1)), f32(math.inf(-1))]
+	probs_bad, idx_bad, conf_bad := s1_softmax_and_confidence(all_bad)
+	si_assert_valid_distribution(probs_bad)
+	assert probs_bad.len == 3
+	for p in probs_bad {
+		assert si_approx_eq(p, 1.0 / 3.0, 1e-12)
+	}
+	assert idx_bad == 0
+	assert conf_bad == 0.0
+}
+
+fn test_s1_softmax_extreme_uniform_and_ordering() {
+	// Extreme positive logits: [1e30, 1e30 - 1.0] (must not overflow exp to +Inf)
+	probs_hi, idx_hi, conf_hi := s1_softmax_and_confidence([f32(1e30), f32(1e30 - 1.0)])
+	si_assert_valid_distribution(probs_hi)
+	assert idx_hi == 0
+	assert !math.is_nan(conf_hi) && !math.is_inf(conf_hi, 0)
+	assert conf_hi >= 0.0 && conf_hi <= 1.0
+
+	// Extreme negative logits: [-1e30, -1e30] (must not underflow to 0/0 NaN)
+	probs_lo, idx_lo, conf_lo := s1_softmax_and_confidence([f32(-1e30), f32(-1e30)])
+	si_assert_valid_distribution(probs_lo)
+	assert si_approx_eq(probs_lo[0], 0.5, 1e-12)
+	assert si_approx_eq(probs_lo[1], 0.5, 1e-12)
+	assert idx_lo == 0
+	assert si_approx_eq(conf_lo, 0.0, 1e-12)
+
+	// Uniform logits -> exact uniform distribution and 0 confidence
+	probs_u, idx_u, conf_u := s1_softmax_and_confidence([f32(2.5), f32(2.5), f32(2.5), f32(2.5)])
+	si_assert_valid_distribution(probs_u)
+	for p in probs_u {
+		assert si_approx_eq(p, 0.25, 1e-12)
+	}
+	assert idx_u == 0
+	assert si_approx_eq(conf_u, 0.0, 1e-12)
+
+	// Argmax and confidence ordering: larger gap -> strictly higher confidence
+	probs_mild, idx_mild, conf_mild := s1_softmax_and_confidence([f32(1.0), f32(3.0), f32(2.0)])
+	si_assert_valid_distribution(probs_mild)
+	assert idx_mild == 1
+	assert probs_mild[1] > probs_mild[2]
+	assert probs_mild[2] > probs_mild[0]
+	assert si_approx_eq(conf_mild, probs_mild[1] - probs_mild[2], 1e-12)
+
+	probs_sharp, idx_sharp, conf_sharp := s1_softmax_and_confidence([f32(1.0), f32(6.0), f32(2.0)])
+	si_assert_valid_distribution(probs_sharp)
+	assert idx_sharp == 1
+	assert conf_sharp > conf_mild
+	assert conf_sharp <= 1.0
+}
+
+fn test_s1_log_sum_exp_invariants() {
+	// Empty input -> finite floor
+	empty_lse := s1_log_sum_exp([]f64{})
+	assert !math.is_nan(empty_lse) && !math.is_inf(empty_lse, 0)
+	assert empty_lse == -1e30
+
+	// Mixed NaN, +Inf, -Inf, and finite 1.0 -> exact 1.0
+	mix_lse := s1_log_sum_exp([math.nan(), math.inf(1), math.inf(-1), 1.0])
+	assert !math.is_nan(mix_lse) && !math.is_inf(mix_lse, 0)
+	assert si_approx_eq(mix_lse, 1.0, 1e-12)
+
+	// All non-finite -> finite floor
+	bad_lse := s1_log_sum_exp([math.nan(), math.inf(1), math.inf(-1)])
+	assert !math.is_nan(bad_lse) && !math.is_inf(bad_lse, 0)
+	assert bad_lse == -1e30
+
+	// Extreme positive & negative inputs -> zero overflow/underflow
+	hi_lse := s1_log_sum_exp([1e30, 1e30 - 1.0])
+	assert !math.is_nan(hi_lse) && !math.is_inf(hi_lse, 0)
+	assert hi_lse >= 1e30
+
+	lo_lse := s1_log_sum_exp([-1e30, -1e30])
+	assert !math.is_nan(lo_lse) && !math.is_inf(lo_lse, 0)
+	assert lo_lse <= -1e30 + 1.0
+
+	// Single element -> identity
+	one_lse := s1_log_sum_exp([4.25])
+	assert si_approx_eq(one_lse, 4.25, 1e-12)
+
+	// Uniform -> v + ln(n)
+	unif_lse := s1_log_sum_exp([2.0, 2.0, 2.0, 2.0])
+	assert si_approx_eq(unif_lse, 2.0 + math.log(4.0), 1e-12)
+
+	// Exact two-element value
+	pair_lse := s1_log_sum_exp([1.0, 2.0])
+	assert si_approx_eq(pair_lse, 2.0 + math.log(1.0 + math.exp(-1.0)), 1e-12)
+	assert pair_lse > 2.0
+}
+
+// ===== sanitize_f64 & sanitize_f32 =====
+
+fn test_sanitize_f64_and_f32() {
+	// Non-finite f64 -> 0.0
+	for v in [math.nan(), math.inf(1), math.inf(-1)] {
+		s := sanitize_f64(v)
+		assert !math.is_nan(s)
+		assert !math.is_inf(s, 0)
+		assert s == 0.0
+	}
+	// Finite f64 preserved
+	for v in [0.0, 1.25, -42.5, 1e300, -1e-300] {
+		assert sanitize_f64(v) == v
+	}
+
+	// Non-finite f32 -> 0.0
+	for v in [f32(math.nan()), f32(math.inf(1)), f32(math.inf(-1))] {
+		s := sanitize_f32(v)
+		assert !math.is_nan(f64(s))
+		assert !math.is_inf(f64(s), 0)
+		assert s == f32(0.0)
+	}
+	// Finite f32 preserved
+	for v in [f32(0.0), f32(3.5), f32(-99.25), f32(1e30)] {
+		assert sanitize_f32(v) == v
+	}
+}
+
+// ===== response_store.v =====
+
+fn test_response_store_put_get_delete_and_eviction() {
+	mut st := new_response_state_store()
+	st.max_entries = 3
+	now := time.now().unix()
+
+	// Empty ID ignored / missing returns none
+	st.put(StoredResponse{
+		id:         ''
+		created_at: now
+	})
+	assert st.entries.len == 0
+	assert st.get('') == none
+	assert st.get('resp_missing') == none
+	assert !st.delete('')
+	assert !st.delete('resp_missing')
+
+	// Put and get basic records
+	for i in 1 .. 4 {
+		st.put(StoredResponse{
+			id:          'resp_${i}'
+			created_at:  now
+			model:       'test-model'
+			status:      'completed'
+			output_text: 'answer ${i}'
+			stored:      true
+		})
+	}
+	assert st.entries.len == 3
+	r2 := st.get('resp_2') or { panic('expected resp_2') }
+	assert r2.output_text == 'answer 2'
+
+	// Overwriting resp_1 updates payload and refreshes its order to newest
+	st.put(StoredResponse{
+		id:          'resp_1'
+		created_at:  now
+		model:       'test-model'
+		status:      'completed'
+		output_text: 'answer 1 updated'
+		stored:      true
+	})
+	assert st.entries.len == 3
+	r1 := st.get('resp_1') or { panic('expected updated resp_1') }
+	assert r1.output_text == 'answer 1 updated'
+
+	// Put 4th item at capacity=3 -> oldest (resp_2) evicted, resp_1 kept because it was refreshed
+	st.put(StoredResponse{
+		id:          'resp_4'
+		created_at:  now
+		model:       'test-model'
+		status:      'completed'
+		output_text: 'answer 4'
+		stored:      true
+	})
+	assert st.entries.len == 3
+	assert st.get('resp_2') == none
+	assert st.get('resp_3') != none
+	assert st.get('resp_1') != none
+	assert st.get('resp_4') != none
+
+	// Delete existing
+	assert st.delete('resp_3')
+	assert st.get('resp_3') == none
+	assert st.entries.len == 2
+
+	// TTL eviction on get
+	st.ttl_sec = 60
+	st.put(StoredResponse{
+		id:          'resp_expired'
+		created_at:  now - 120
+		model:       'test-model'
+		status:      'completed'
+		output_text: 'stale'
+		stored:      true
+	})
+	assert st.get('resp_expired') == none
+
+	// Byte-budget eviction keeps newest item when max_bytes is exceeded
+	mut bst := new_response_state_store()
+	bst.max_entries = 10
+	bst.max_bytes = 600
+	bst.put(StoredResponse{
+		id:          'b1'
+		created_at:  now
+		output_text: 'x'.repeat(200)
+	})
+	bst.put(StoredResponse{
+		id:          'b2'
+		created_at:  now
+		output_text: 'y'.repeat(200)
+	})
+	assert bst.get('b1') == none
+	assert bst.get('b2') != none
+}
+
+fn test_response_store_previous_response_id_chain() {
+	_, mut h := si_new_handler()
+	now := time.now().unix()
+
+	// Seed turn 1 in store
+	h.resp_store.put(StoredResponse{
+		id:          'resp_turn_1'
+		created_at:  now
+		model:       'test-model'
+		status:      'completed'
+		messages:    [
+			tokenizer.ChatMessage{
+				role:    'user'
+				content: 'hello turn 1'
+			},
+			tokenizer.ChatMessage{
+				role:    'assistant'
+				content: 'reply turn 1'
+			},
+		]
+		output_text: 'reply turn 1'
+		stored:      true
+	})
+
+	// Turn 2 references resp_turn_1
+	req2_map := decode_json_object('{"input":"follow up turn 2","previous_response_id":"resp_turn_1"}') or {
+		panic(err)
+	}
+	prep2 := h.prepare_responses_prompt(req2_map, none, true) or { panic(err) }
+	assert prep2.previous_response_id == 'resp_turn_1'
+	assert prep2.msgs.len == 3
+	assert prep2.msgs[0].role == 'user' && prep2.msgs[0].content == 'hello turn 1'
+	assert prep2.msgs[1].role == 'assistant' && prep2.msgs[1].content == 'reply turn 1'
+	assert prep2.msgs[2].role == 'user' && prep2.msgs[2].content == 'follow up turn 2'
+
+	// Store turn 2 and chain turn 3
+	mut turn2_msgs := prep2.msgs.clone()
+	turn2_msgs << tokenizer.ChatMessage{
+		role:    'assistant'
+		content: 'reply turn 2'
+	}
+	h.resp_store.put(StoredResponse{
+		id:                   'resp_turn_2'
+		created_at:           now
+		model:                'test-model'
+		status:               'completed'
+		messages:             turn2_msgs
+		output_text:          'reply turn 2'
+		previous_response_id: 'resp_turn_1'
+		stored:               true
+	})
+
+	req3_map := decode_json_object('{"input":"turn 3 question","previous_response_id":"resp_turn_2"}') or {
+		panic(err)
+	}
+	prep3 := h.prepare_responses_prompt(req3_map, none, true) or { panic(err) }
+	assert prep3.previous_response_id == 'resp_turn_2'
+	assert prep3.msgs.len == 5
+	assert prep3.msgs[4].content == 'turn 3 question'
+
+	// Missing previous_response_id must fail with previous_response_not_found
+	bad_req := decode_json_object('{"input":"hi","previous_response_id":"resp_does_not_exist"}') or {
+		panic(err)
+	}
+	mut got_missing_err := false
+	_ = h.prepare_responses_prompt(bad_req, none, true) or {
+		got_missing_err = '${err}'.contains('previous_response_not_found')
+		PreparedResponsesRequest{}
+	}
+	assert got_missing_err
+}
+
+// ===== token_counting.v =====
+
+fn test_token_counting_and_compaction_format() {
+	// format_messages_for_compaction edge cases
+	assert format_messages_for_compaction([]tokenizer.ChatMessage{}) == ''
+	formatted := format_messages_for_compaction([
+		tokenizer.ChatMessage{
+			role:    'user'
+			content: 'check weather'
+		},
+		tokenizer.ChatMessage{
+			role:       'assistant'
+			content:    'calling tool'
+			tool_calls: [
+				tokenizer.ChatToolCall{
+					name:      'get_weather'
+					arguments: '{"city":"NYC"}'
+				},
+			]
+		},
+	])
+	assert formatted.contains('[user]: check weather')
+	assert formatted.contains('[assistant]: calling tool (tool_call get_weather({"city":"NYC"}))')
+
+	_, mut h := si_new_handler()
+
+	// /v1/responses/input_tokens: method check, invalid JSON, and exact token count
+	resp_get := h.handle_responses_input_tokens(http.Request{
+		method: .get
+	})
+	assert resp_get.status_code == 405
+
+	resp_bad := h.handle_responses_input_tokens(http.Request{
+		method: .post
+		data:   '{not json'
+	})
+	assert resp_bad.status_code == 400
+
+	req_body := '{"input":"hello world"}'
+	resp_ok := h.handle_responses_input_tokens(http.Request{
+		method: .post
+		data:   req_body
+	})
+	assert resp_ok.status_code == 200
+	parsed := decode_json_object(resp_ok.body) or { panic(err) }
+	assert (parsed['object'] or { json2.Any('') }).str() == 'response.input_tokens'
+	req_m := decode_json_object(req_body) or { panic(err) }
+	prep := h.prepare_responses_prompt(req_m, none, true) or { panic(err) }
+	expected_toks := h.encode_prompt_tokens(prep.prompt).len
+	assert (parsed['input_tokens'] or { json2.Any(0) }).int() == expected_toks
+	assert expected_toks > 0
+	assert (resp_ok.header.get_custom('X-ESV-Max-Context-Tokens') or { '' }).int() > 0
+
+	// Longer input strictly increases token count
+	resp_long := h.handle_responses_input_tokens(http.Request{
+		method: .post
+		data:   '{"input":"hello world with extra tokens appended here"}'
+	})
+	assert resp_long.status_code == 200
+	parsed_long := decode_json_object(resp_long.body) or { panic(err) }
+	assert (parsed_long['input_tokens'] or { json2.Any(0) }).int() > expected_toks
+
+	// /v1/messages/count_tokens: method check, empty messages error, valid count
+	anth_get := h.handle_anthropic_count_tokens(http.Request{
+		method: .get
+	})
+	assert anth_get.status_code == 405
+
+	anth_empty := h.handle_anthropic_count_tokens(http.Request{
+		method: .post
+		data:   '{"messages":[]}'
+	})
+	assert anth_empty.status_code == 400
+
+	anth_ok := h.handle_anthropic_count_tokens(http.Request{
+		method: .post
+		data:   '{"messages":[{"role":"user","content":"count me"}]}'
+	})
+	assert anth_ok.status_code == 200
+	anth_parsed := decode_json_object(anth_ok.body) or { panic(err) }
+	assert (anth_parsed['input_tokens'] or { json2.Any(0) }).int() > 0
+}
+
+// ===== embeddings_parity.v =====
+
+fn test_cosine_similarity_and_l2_normalization_invariants() {
+	// Identical vectors -> 1.0
+	assert si_approx_eq(cosine_similarity([f32(1.0), 0.0, 0.0], [f32(1.0), 0.0, 0.0]), 1.0,
+		1e-9)
+	// Orthogonal vectors -> 0.0
+	assert si_approx_eq(cosine_similarity([f32(1.0), 0.0], [f32(0.0), 1.0]), 0.0, 1e-9)
+	// Opposite vectors -> -1.0
+	assert si_approx_eq(cosine_similarity([f32(3.0), -4.0], [f32(-3.0), 4.0]), -1.0, 1e-9)
+
+	// Scale / L2 normalization invariance: cos(a, b) == cos(k1*a, k2*b) for k1,k2 > 0
+	a := [f32(1.0), 2.0, 3.0]
+	b := [f32(4.0), -1.0, 2.0]
+	a_scaled := [f32(10.0), 20.0, 30.0]
+	b_scaled := [f32(2.0), -0.5, 1.0]
+	sim_ab := cosine_similarity(a, b)
+	sim_scaled := cosine_similarity(a_scaled, b_scaled)
+	assert si_approx_eq(sim_ab, sim_scaled, 1e-6)
+	assert sim_ab >= -1.0 && sim_ab <= 1.0
+
+	// Empty and zero vectors -> 0.0 (no NaN)
+	assert cosine_similarity([]f32{}, []f32{}) == 0.0
+	assert cosine_similarity([f32(0.0), 0.0], [f32(1.0), 2.0]) == 0.0
+
+	// Mismatched length uses min(a.len, b.len)
+	assert si_approx_eq(cosine_similarity([f32(1.0), 0.0, 99.0], [f32(1.0), 0.0]), 1.0, 1e-9)
+
+	// Non-finite elements -> sanitized 0.0, never NaN/Inf
+	nan_sim := cosine_similarity([f32(math.nan()), 1.0], [f32(1.0), 1.0])
+	assert !math.is_nan(nan_sim) && !math.is_inf(nan_sim, 0)
+	assert nan_sim == 0.0
+}
+
+fn test_embeddings_parity_token_id_decode_and_batch_validation() {
+	_, mut h := si_new_handler()
+
+	// decode_token_id_array in byte-ID fallback mode (id = byte + 1)
+	decoded := h.decode_token_id_array([json2.Any(int(`A`) + 1), json2.Any(i64(`B`) + 1),
+		json2.Any(f64(`C`) + 1.0)]) or { panic('expected decode') }
+	assert decoded == 'ABC'
+
+	// Negative, fractional, or non-numeric elements must return none
+	assert h.decode_token_id_array([json2.Any(-1)]) == none
+	assert h.decode_token_id_array([json2.Any(1.5)]) == none
+	assert h.decode_token_id_array([json2.Any('abc')]) == none
+
+	// /tokenize parity: empty string, text/prompt/content aliases
+	tok_empty := h.handle_tokenize(http.Request{
+		method: .post
+		data:   '{"text":""}'
+	})
+	assert tok_empty.status_code == 200
+	te_map := decode_json_object(tok_empty.body) or { panic(err) }
+	assert (te_map['length'] or { json2.Any(-1) }).int() == 0
+
+	tok_hi := h.handle_tokenize(http.Request{
+		method: .post
+		data:   '{"prompt":"hello"}'
+	})
+	assert tok_hi.status_code == 200
+	th_map := decode_json_object(tok_hi.body) or { panic(err) }
+	assert (th_map['length'] or { json2.Any(0) }).int() == 5
+
+	// /v1/embeddings validation: method, empty input, invalid dimensions
+	assert h.handle_embeddings(http.Request{ method: .get }).status_code == 405
+	assert h.handle_embeddings(http.Request{
+		method: .post
+		data:   '{"input":[]}'
+	}).status_code == 400
+	bad_dim := h.handle_embeddings(http.Request{
+		method: .post
+		data:   '{"input":["a","b"],"dimensions":300}'
+	})
+	assert bad_dim.status_code == 400
+	assert bad_dim.body.contains('invalid_dimension')
+
+	// /v1/rerank validation: method, empty query/docs, invalid dimensions
+	assert h.handle_rerank(http.Request{ method: .get }).status_code == 405
+	assert h.handle_rerank(http.Request{
+		method: .post
+		data:   '{"query":"","documents":["d1"]}'
+	}).status_code == 400
+	assert h.handle_rerank(http.Request{
+		method: .post
+		data:   '{"query":"q","documents":[]}'
+	}).status_code == 400
+	bad_rerank_dim := h.handle_rerank(http.Request{
+		method: .post
+		data:   '{"query":"q","documents":["d1"],"dimensions":999}'
+	})
+	assert bad_rerank_dim.status_code == 400
+	assert bad_rerank_dim.body.contains('invalid_dimension')
+}
