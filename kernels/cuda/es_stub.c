@@ -2930,3 +2930,74 @@ es_status_t es_kv_affine8_lut32_score_f32(
     (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_epilogue_nextlayer_nvfp4_quant_f16(
+    const float* acc_f32, const float* wcscales, const float* bias,
+    const float* smooth_next, void* out_f16, uint8_t* out_q_e2m1,
+    uint8_t* out_scales_e4m3, uint32_t* tile_counters, int32_t rows,
+    int32_t cols, int32_t had_block_size, float global_scale,
+    es_stream_t stream) {
+    (void)acc_f32; (void)wcscales; (void)bias; (void)smooth_next;
+    (void)out_f16; (void)out_q_e2m1; (void)out_scales_e4m3; (void)tile_counters;
+    (void)rows; (void)cols; (void)had_block_size; (void)global_scale;
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_givens_rot_lop3_int4_dequant_f16(
+    const uint32_t* in_int4_packed, const void* in_f16, const float* scales,
+    const int32_t* pair_indices, const float* pair_angles,
+    const float* dxxt_corr, const int32_t* active_mask, void* out_f16,
+    int32_t rows, int32_t cols, int32_t group_size, int32_t k_rot,
+    int32_t reverse, int32_t is_routed_expert, es_stream_t stream) {
+    (void)in_int4_packed; (void)in_f16; (void)scales; (void)pair_indices;
+    (void)pair_angles; (void)dxxt_corr; (void)active_mask; (void)out_f16;
+    (void)rows; (void)cols; (void)group_size; (void)k_rot; (void)reverse;
+    (void)is_routed_expert; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_swizzle_atom_nhd_layout_f16(
+    const void* src_f16, void* dst_f16, int32_t* out_atom_bytes,
+    int32_t batch_size, int32_t seq_len, int32_t num_heads, int32_t head_dim,
+    int64_t src_stride_b, int64_t src_stride_n, int64_t src_stride_h,
+    int64_t dst_stride_b, int64_t dst_stride_n, int64_t dst_stride_h,
+    int32_t emit_swizzled, es_stream_t stream) {
+    (void)src_f16; (void)dst_f16; (void)out_atom_bytes; (void)batch_size;
+    (void)seq_len; (void)num_heads; (void)head_dim; (void)src_stride_b;
+    (void)src_stride_n; (void)src_stride_h; (void)dst_stride_b;
+    (void)dst_stride_n; (void)dst_stride_h; (void)emit_swizzled; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_raised_cosine_2d_bump_bridge_f32(
+    const float* write_coords, const float* read_coords,
+    const float* retention_logits, const float* backbone_hidden,
+    const float* bridge_readout, int32_t* out_write_cells,
+    float* out_write_phi, int32_t* out_read_cells, float* out_read_phi,
+    float* out_alpha, float* out_hidden, int32_t* out_cache_positions,
+    int32_t num_tokens, int32_t hidden_dim, int32_t bump_kind,
+    float bridge_gate_logit, int32_t num_soft_tokens,
+    int32_t num_prompt_tokens, es_stream_t stream) {
+    (void)write_coords; (void)read_coords; (void)retention_logits;
+    (void)backbone_hidden; (void)bridge_readout; (void)out_write_cells;
+    (void)out_write_phi; (void)out_read_cells; (void)out_read_phi;
+    (void)out_alpha; (void)out_hidden; (void)out_cache_positions;
+    (void)num_tokens; (void)hidden_dim; (void)bump_kind;
+    (void)bridge_gate_logit; (void)num_soft_tokens; (void)num_prompt_tokens;
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gpu_algo_r_reservoir_sketch_f16(
+    const void* acts_f16, double* abs_sum_f64, double* fire_counts_f64,
+    void* sketch_f16, int32_t n_tok, int32_t num_neurons,
+    int32_t reservoir_cap, int32_t top_k, int32_t domain_id,
+    int32_t num_domains, int64_t m_seen_before, uint64_t rng_seed,
+    int32_t store_abs, es_stream_t stream) {
+    (void)acts_f16; (void)abs_sum_f64; (void)fire_counts_f64; (void)sketch_f16;
+    (void)n_tok; (void)num_neurons; (void)reservoir_cap; (void)top_k;
+    (void)domain_id; (void)num_domains; (void)m_seen_before; (void)rng_seed;
+    (void)store_abs; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
