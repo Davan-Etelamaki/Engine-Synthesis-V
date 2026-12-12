@@ -359,7 +359,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 					m.ple_state.emb_bf16_dev = m.malloc_device_reclaim(cap_b)!
 					m.ple_state.emb_bf16_cap = cap_b
 				}
-				can_async_ple := batch.is_prefill && rows >= 32
+				can_async_ple := rows >= 32
 					&& !batch.dry_run && ple.mmap_ptr != unsafe { nil }
 					&& ple.rows_per_shard > 0 && ple.shards.len > 0 && ple.head_dim > 0
 					&& ple.row_bytes >= ple.head_dim * 2
@@ -734,11 +734,11 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			m.graph_runner.invalidate_captured()
 		}
 	}
-	use_qsa_topk_key := !batch.is_prefill && m.kv_bufs.qsa_batch_valid && (rows <= bsz || bsz == 1) && n_pages_key > qsa_topk_n_key && m.kv_bufs.qsa_topk_indices != unsafe { nil }
+	use_qsa_topk_key := !batch.is_prefill && m.kv_bufs.qsa_batch_valid && (rows <= bsz || bsz == 1) && n_pages_key >= qsa_topk_n_key * 2 && m.kv_bufs.qsa_topk_indices != unsafe { nil }
 	photon_chunk_bytes_key := u64(num_kv_heads) * u64(head_dim) * 2
 	max_photon_chunks_key := if photon_chunk_bytes_key > 0 { int(m.kv_bufs.photon_coarse_stride / photon_chunk_bytes_key) } else { 0 }
 	eff_photon_chunks_key := if m.photon_coarse_len_for(int(slot0)) < max_photon_chunks_key { m.photon_coarse_len_for(int(slot0)) } else { max_photon_chunks_key }
-	photon_active := !batch.is_prefill && m.cfg.photon_enabled && bsz == 1 && min_kv_key > 2048 && n_pages_key > qsa_topk_n_key
+	photon_active := !batch.is_prefill && !use_qsa_topk_key && m.cfg.photon_enabled && bsz == 1 && min_kv_key > 2048 && n_pages_key >= qsa_topk_n_key * 2
 		&& m.kv_bufs.photon_owner_slot == int(slot0) && m.kv_bufs.photon_k_coarse != unsafe { nil }
 		&& eff_photon_chunks_key > 0 && m.kv_bufs.qsa_topk_indices != unsafe { nil }
 	slot_baked_path := (m.gdn_bufs.verify_ckpt_active || (bsz == 1 && rows > 1 && m.ple_state.loaded)) && int(slot0) != 0

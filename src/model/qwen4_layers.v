@@ -232,7 +232,9 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 		m.prof.qsa_proj_us += t_qsa_attn0 - t_qsa_proj0
 	}
 	n_pages := if ps > 0 { (kv_len + ps - 1) / ps } else { 0 }
-	use_qsa_topk := has_qsa_active && m.kv_bufs.qsa_batch_valid && !is_prefill && (rows <= bsz || bsz == 1) && n_pages > qsa_topk_n && m.kv_bufs.qsa_topk_indices != unsafe { nil }
+	total_kv_wv := if kv_len >= start_pos { kv_len + rows } else { start_pos + rows }
+	use_wide_fa2 := !is_prefill && bsz == 1 && rows >= 32 && d_tree_mask == unsafe { nil } && total_kv_wv > 0 && total_kv_wv <= 65536 && head_dim <= 256 && (head_dim % 16) == 0 && (num_q_heads % num_kv_heads) == 0 && m.kv_bufs.d_block_table != unsafe { nil } && cuda.is_cuda_enabled()
+	use_qsa_topk := !use_wide_fa2 && has_qsa_active && m.kv_bufs.qsa_batch_valid && !is_prefill && (rows <= bsz || bsz == 1) && n_pages >= qsa_topk_n * 2 && m.kv_bufs.qsa_topk_indices != unsafe { nil }
 	mut photon_aux_pending := false
 	defer {
 		if photon_aux_pending {
@@ -330,7 +332,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 	mut o_pre_rotated := false
 	mut attn_fused_gate_had := false
 	mut use_photon_topk := false
-	if !is_prefill && m.cfg.photon_enabled && bsz == 1 && m.kv_bufs.photon_owner_slot == slot0 && kv_len > 2048 && n_pages > qsa_topk_n
+	if !is_prefill && !use_wide_fa2 && !use_qsa_topk && m.cfg.photon_enabled && bsz == 1 && m.kv_bufs.photon_owner_slot == slot0 && kv_len > 2048 && n_pages >= qsa_topk_n * 2
 		&& m.kv_bufs.photon_k_coarse != unsafe { nil } && m.kv_bufs.photon_coarse_stride > 0
 		&& m.kv_bufs.qsa_topk_indices != unsafe { nil } {
 		photon_chunk_bytes := u64(num_kv_heads) * u64(head_dim) * 2
@@ -404,7 +406,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 		}
 		o_out_buf = m.async_attn_y_buf(slot0, kv_idx, async_next_p)
 	}
-	if !is_prefill && bsz == 1 && rows >= 2 && rows <= gdn_proj_keep_max_rows {
+	if !is_prefill && bsz == 1 && rows >= 2 && rows <= gdn_proj_keep_max_rows && !use_wide_fa2 {
 		mut sk_slot := m.kv_bufs.page_fp16_slot
 		if l_sk == unsafe { nil } || sk_slot == unsafe { nil } {
 			sk_slot = unsafe { nil }
@@ -520,7 +522,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 				return error('${layer_label} nvfp4_paged_prefill_gqa_tc failed: rc=${rc_gqa}')
 			}
 			used_flat_fa2 = true
-		} else if is_prefill && rows > 1 && bsz == 1 && total_kv > 0 && total_kv <= 131072
+		} else if (is_prefill || use_wide_fa2) && rows > 1 && bsz == 1 && total_kv > 0 && total_kv <= 131072
 			&& head_dim <= 256 && (head_dim % 16) == 0 && (num_q_heads % num_kv_heads) == 0
 			&& m.kv_bufs.d_block_table != unsafe { nil } && cuda.is_cuda_enabled() {
 			need_flat := u64(total_kv) * u64(num_kv_heads) * u64(head_dim) * 2
@@ -557,7 +559,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 				if rc_dq != 0 {
 					return error('${layer_label} nvfp4_dequant_kv_layer_f16_kvarn failed: rc=${rc_dq}')
 				}
-				use_triangle_flat := m.cfg.triangle_mix_start_qsa > 0 && qsa_n >= m.cfg.triangle_mix_start_qsa && total_kv > 1536
+				use_triangle_flat := is_prefill && m.cfg.triangle_mix_start_qsa > 0 && qsa_n >= m.cfg.triangle_mix_start_qsa && total_kv > 1536
 				rc_fa := if use_triangle_flat {
 					cuda.flash_attn_prefill_triangle_f16(
 						m.act.q_buf, m.kv_bufs.flat_kv_k_buf, m.kv_bufs.flat_kv_v_buf,
