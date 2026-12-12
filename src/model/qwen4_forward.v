@@ -578,7 +578,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 					m.graph_runner.invalidate_captured()
 				}
 			} else {
-				if total_b > 0 && (m.kv_bufs.photon_k_coarse == unsafe { nil } || m.kv_bufs.photon_coarse_cap < total_b) {
+				if total_b > 0 && (m.kv_bufs.photon_k_coarse == unsafe { nil } || m.kv_bufs.photon_coarse_cap < total_b || (chunk_off > 0 && stride_b > m.kv_bufs.photon_coarse_stride)) {
 					old_pk := m.kv_bufs.photon_k_coarse
 					old_pv := m.kv_bufs.photon_v_coarse
 					old_stride := m.kv_bufs.photon_coarse_stride
@@ -633,14 +633,9 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 						m.set_photon_coarse_len(int(slot0), 0)
 						m.graph_runner.invalidate_captured()
 					}
-				} else if stride_b > m.kv_bufs.photon_coarse_stride && u64(photon_layers) * stride_b <= m.kv_bufs.photon_coarse_cap {
-					if chunk_off > 0 && prev_cl < chunk_off {
-						m.set_photon_coarse_len(int(slot0), 0)
-						m.graph_runner.invalidate_captured()
-					} else {
-						m.kv_bufs.photon_coarse_stride = stride_b
-						m.graph_runner.invalidate_captured()
-					}
+				} else if chunk_off == 0 && stride_b > m.kv_bufs.photon_coarse_stride && u64(photon_layers) * stride_b <= m.kv_bufs.photon_coarse_cap {
+					m.kv_bufs.photon_coarse_stride = stride_b
+					m.graph_runner.invalidate_captured()
 				}
 				if stride_b > 0 && m.kv_bufs.photon_k_coarse != unsafe { nil } && m.kv_bufs.photon_coarse_stride >= stride_b {
 					cur_cl := m.photon_coarse_len_for(int(slot0))
@@ -701,12 +696,14 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		if m.loopcd_ref_hidden == unsafe { nil } || m.loopcd_ref_cap < need_lcd_pre {
 			if m.loopcd_ref_hidden != unsafe { nil } {
 				cuda.stream_synchronize(m.streams.compute)
+				m.graph_runner.invalidate_captured()
 				cuda.free_device(m.loopcd_ref_hidden)
 				m.loopcd_ref_hidden = unsafe { nil }
 				m.loopcd_ref_cap = 0
 			}
 			m.loopcd_ref_hidden = cuda.malloc_device(need_lcd_pre)!
 			m.loopcd_ref_cap = need_lcd_pre
+			m.graph_runner.invalidate_captured()
 		}
 	}
 	use_qsa_topk_key := !batch.is_prefill && m.kv_bufs.qsa_batch_valid && rows <= bsz && n_pages_key > qsa_topk_n_key && m.kv_bufs.qsa_topk_indices != unsafe { nil }
@@ -2442,6 +2439,8 @@ fn (mut m Qwen4ExpModel) prepare_mrope_3d_positions(batch ForwardBatch, rows int
 	need_bytes := u64(rows) * 4
 	if m.kv_bufs.mrope_pos_t == unsafe { nil } || m.kv_bufs.mrope_cap < need_bytes {
 		if m.kv_bufs.mrope_pos_t != unsafe { nil } {
+			cuda.stream_synchronize(m.streams.compute)
+			m.graph_runner.invalidate_captured()
 			cuda.free_device(voidptr(m.kv_bufs.mrope_pos_t))
 		}
 		if m.kv_bufs.mrope_pos_h != unsafe { nil } {

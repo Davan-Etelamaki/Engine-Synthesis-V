@@ -9,6 +9,16 @@ import time
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "@VMODROOT/src/loader/scm_rights_helper.h"
+
+fn C.es_is_fuse_fs(path &char) int
+
+pub fn is_fuse_filesystem(path string) bool {
+	if path.len == 0 {
+		return false
+	}
+	return C.es_is_fuse_fs(path.str) != 0
+}
 
 const preload_chunk_bytes = u64(16 * 1024 * 1024)
 const preload_slab_pad = u64(64 * 1024)
@@ -1383,10 +1393,12 @@ pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_emb
 		return 0
 	}
 
-	num_workers := if plan.chunks.len < preload_max_workers {
+	is_fuse := is_fuse_filesystem(plan.chunks[0].shard_path)
+	max_w := if is_fuse { 1 } else { preload_max_workers }
+	num_workers := if plan.chunks.len < max_w {
 		plan.chunks.len
 	} else {
-		preload_max_workers
+		max_w
 	}
 	num_slabs := num_workers * 2
 	slab_bytes := preload_chunk_bytes + preload_slab_pad

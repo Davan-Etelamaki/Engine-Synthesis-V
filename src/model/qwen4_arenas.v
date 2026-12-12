@@ -1388,6 +1388,7 @@ fn (mut m Qwen4ExpModel) ensure_qsa_indexer_buffers(num_blocks int, idx_heads in
 	}
 	if m.kv_bufs.qsa_idx_k_blocks != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(m.kv_bufs.qsa_idx_k_blocks)
 		m.kv_bufs.qsa_idx_k_blocks = unsafe { nil }
 		m.kv_bufs.qsa_idx_scores = unsafe { nil }
@@ -1396,6 +1397,7 @@ fn (mut m Qwen4ExpModel) ensure_qsa_indexer_buffers(num_blocks int, idx_heads in
 		m.kv_bufs.qsa_idx_max_blocks = 0
 	}
 	ptr := cuda.malloc_device(need) or { return false }
+	m.graph_runner.invalidate_captured()
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	base := u64(ptr)
 	m.kv_bufs.qsa_idx_k_blocks = ptr
@@ -1413,9 +1415,12 @@ fn (mut m Qwen4ExpModel) ensure_specache_buffers(num_pages int, num_kv_heads int
 	if m.kv_bufs.specache_codes_2bit != unsafe { nil } && m.kv_bufs.specache_cap_pages >= num_pages {
 		return true
 	}
-	codes_bytes := align_up_256((u64(num_pages) * u64(num_kv_heads) * u64(head_dim) + 3) / 4)
-	sz_bytes := align_up_256(u64(num_pages) * u64(num_kv_heads) * 4)
-	sc_bytes := align_up_256(u64(num_pages) * 4)
+	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
+	max_seq_p := if m.cfg.max_seq_len > 0 { (m.cfg.max_seq_len + ps - 1) / ps } else { num_pages }
+	alloc_pages := if max_seq_p > num_pages { max_seq_p } else { num_pages }
+	codes_bytes := align_up_256((u64(alloc_pages) * u64(num_kv_heads) * u64(head_dim) + 3) / 4)
+	sz_bytes := align_up_256(u64(alloc_pages) * u64(num_kv_heads) * 4)
+	sc_bytes := align_up_256(u64(alloc_pages) * 4)
 	need := codes_bytes + sz_bytes + sc_bytes
 	free_b, _ := cuda.mem_info_bytes() or { return false }
 	if free_b <= need + m.optional_vram_floor_bytes() {
@@ -1423,6 +1428,7 @@ fn (mut m Qwen4ExpModel) ensure_specache_buffers(num_pages int, num_kv_heads int
 	}
 	if m.kv_bufs.specache_codes_2bit != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(voidptr(m.kv_bufs.specache_codes_2bit))
 		m.kv_bufs.specache_codes_2bit = unsafe { nil }
 		m.kv_bufs.specache_scale_zero = unsafe { nil }
@@ -1430,12 +1436,13 @@ fn (mut m Qwen4ExpModel) ensure_specache_buffers(num_pages int, num_kv_heads int
 		m.kv_bufs.specache_cap_pages = 0
 	}
 	ptr := cuda.malloc_device(need) or { return false }
+	m.graph_runner.invalidate_captured()
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	base := u64(ptr)
 	m.kv_bufs.specache_codes_2bit = unsafe { &u8(ptr) }
 	m.kv_bufs.specache_scale_zero = unsafe { voidptr(base + codes_bytes) }
 	m.kv_bufs.specache_scores = unsafe { &f32(base + codes_bytes + sz_bytes) }
-	m.kv_bufs.specache_cap_pages = num_pages
+	m.kv_bufs.specache_cap_pages = alloc_pages
 	return true
 }
 
@@ -1454,6 +1461,7 @@ fn (mut m Qwen4ExpModel) ensure_photon_fine_ring(tail_cap int, num_kv_heads int,
 	}
 	if m.kv_bufs.photon_fine_k_ring != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(m.kv_bufs.photon_fine_k_ring)
 		m.kv_bufs.photon_fine_k_ring = unsafe { nil }
 		m.kv_bufs.photon_fine_v_ring = unsafe { nil }
@@ -1461,6 +1469,7 @@ fn (mut m Qwen4ExpModel) ensure_photon_fine_ring(tail_cap int, num_kv_heads int,
 		m.kv_bufs.photon_tail_cap = 0
 	}
 	ptr := cuda.malloc_device(need) or { return false }
+	m.graph_runner.invalidate_captured()
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	m.kv_bufs.photon_fine_k_ring = ptr
 	m.kv_bufs.photon_fine_v_ring = unsafe { voidptr(u64(ptr) + plane) }
@@ -1476,8 +1485,11 @@ fn (mut m Qwen4ExpModel) ensure_pillar_buffers(num_pages int) bool {
 	if m.kv_bufs.pillar_ema_scores != unsafe { nil } && m.kv_bufs.pillar_cap_pages >= num_pages {
 		return true
 	}
-	sc_bytes := align_up_256(u64(num_pages) * 4)
-	idx_bytes := align_up_256(u64(num_pages) * 4)
+	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
+	max_seq_p := if m.cfg.max_seq_len > 0 { (m.cfg.max_seq_len + ps - 1) / ps } else { num_pages }
+	alloc_pages := if max_seq_p > num_pages { max_seq_p } else { num_pages }
+	sc_bytes := align_up_256(u64(alloc_pages) * 4)
+	idx_bytes := align_up_256(u64(alloc_pages) * 4)
 	need := sc_bytes + idx_bytes
 	free_b, _ := cuda.mem_info_bytes() or { return false }
 	if free_b <= need + m.optional_vram_floor_bytes() {
@@ -1485,16 +1497,18 @@ fn (mut m Qwen4ExpModel) ensure_pillar_buffers(num_pages int) bool {
 	}
 	if m.kv_bufs.pillar_ema_scores != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(voidptr(m.kv_bufs.pillar_ema_scores))
 		m.kv_bufs.pillar_ema_scores = unsafe { nil }
 		m.kv_bufs.pillar_topk_pages = unsafe { nil }
 		m.kv_bufs.pillar_cap_pages = 0
 	}
 	ptr := cuda.malloc_device(need) or { return false }
+	m.graph_runner.invalidate_captured()
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	m.kv_bufs.pillar_ema_scores = unsafe { &f32(ptr) }
 	m.kv_bufs.pillar_topk_pages = unsafe { &i32(u64(ptr) + sc_bytes) }
-	m.kv_bufs.pillar_cap_pages = num_pages
+	m.kv_bufs.pillar_cap_pages = alloc_pages
 	return true
 }
 
@@ -1529,8 +1543,11 @@ fn (mut m Qwen4ExpModel) ensure_srh_scores_buffer(num_q_heads int) bool {
 	ptr := cuda.malloc_device(need) or { return false }
 	cuda.memset_async(ptr, 0, need, m.streams.compute)
 	if m.kv_bufs.srh_head_scores != unsafe { nil } {
+		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(voidptr(m.kv_bufs.srh_head_scores))
 	}
+	m.graph_runner.invalidate_captured()
 	m.kv_bufs.srh_head_scores = unsafe { &f32(ptr) }
 	m.kv_bufs.srh_cap = num_q_heads
 	return true

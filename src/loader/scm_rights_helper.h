@@ -7,7 +7,15 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/vfs.h>
 #include <unistd.h>
+
+static inline int es_is_fuse_fs(const char* path) {
+    if (!path || !path[0]) return 0;
+    struct statfs st;
+    if (statfs(path, &st) != 0) return 0;
+    return ((unsigned long)st.f_type == 0x65735546UL) ? 1 : 0;
+}
 
 static inline int es_unix_listen(const char* path) {
     if (!path || !path[0]) return -1;

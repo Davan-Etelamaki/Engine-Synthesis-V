@@ -1483,7 +1483,9 @@ fn test_parallel_preload_and_weight_keeper() {
 	rn := C.pread(recv_fd, rbuf.data, 20, 0)
 	assert rn == 20 && rbuf.bytestr() == 'weight-keeper-scm-ok'
 
-	// 6. Error-path coverage for attach/daemon and CUDA VMM shareable FFI in CPU build
+	// 6. is_fuse_filesystem + error-path coverage for attach/daemon and CUDA VMM shareable FFI in CPU build
+	assert !loader.is_fuse_filesystem('')
+	_ = loader.is_fuse_filesystem(tmp_dir)
 	if _ := loader.try_attach_weight_keeper('', manifest, false) {
 		assert false, 'empty sock_path must error'
 	}

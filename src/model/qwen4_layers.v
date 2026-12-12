@@ -352,7 +352,8 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 				return error('${layer_label} photon_select_pages_f16 failed: rc=${rc_ps}')
 			}
 			if m.kv_bufs.pillar_ema_scores != unsafe { nil } && m.kv_bufs.pillar_topk_pages != unsafe { nil }
-				&& m.kv_bufs.pillar_cap_pages >= n_pages && m.kv_bufs.specache_scores != unsafe { nil } {
+				&& m.kv_bufs.pillar_cap_pages >= n_pages && m.kv_bufs.specache_scores != unsafe { nil }
+				&& m.kv_bufs.specache_cap_pages >= n_pages {
 				_ = cuda.pillar_accumulate_scores_f16(m.kv_bufs.specache_scores, m.kv_bufs.pillar_ema_scores, n_pages, f32(0.85), m.streams.compute)
 				_ = cuda.pillar_select_topk_pages(m.kv_bufs.pillar_ema_scores, m.kv_bufs.pillar_topk_pages, n_pages, qsa_topk_n, 2, 4, m.streams.compute)
 			}
