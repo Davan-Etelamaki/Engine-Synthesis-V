@@ -2232,7 +2232,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				cap_d = rem_ctx
 			}
 			if j.reserved_pages > 0 {
-				rem_res := j.reserved_pages * ps - j.seq_len
+				rem_res := j.prefix_synced_len + j.reserved_pages * ps - j.seq_len
 				if rem_res < cap_d {
 					cap_d = rem_res
 				}

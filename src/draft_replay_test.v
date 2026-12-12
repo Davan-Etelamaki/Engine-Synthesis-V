@@ -1440,3 +1440,67 @@ fn test_sticky_relock_survives_merge_with_mtp_guard() {
 	m_veto := draft.merge_drafts(mtp_disagree, []u32{}, sam_cand, st_ok)
 	assert !m_veto.used_replay
 }
+
+fn test_warm_prefix_hit_reserved_pages_preserves_drafting() {
+	scfg := config.RuntimeConfig{
+		page_size:             256
+		max_batch_size:        4
+		max_seq_len:           8192
+		chunk_size:            256
+		draft_mode:            'dflash'
+		draft_tokens:          8
+		mtp_draft_tokens:      7
+		hybrid_tokens:         7
+		replay_max_tokens:     255
+		suffix_replay_enabled: true
+		replay_skip_mtp:       true
+		graph_buckets:         [1, 2, 4, 8, 16, 32, 64, 128, 256]
+	}
+	budget := scheduler.compute_request_context_budget(scheduler.RequestBudgetInput{
+		prompt_tokens:        2953
+		cached_prefix_tokens: 2816
+		max_tokens:           1200
+		draft_tokens:         8
+		page_size:            256
+		model_max_seq_len:    8192
+	})
+	// Budget reserves only uncached tail + output pages (7 pages = 1792 < 2953).
+	assert budget.reserved_pages * 256 < 2953
+
+	mut cs := config.new_config_store(scfg)
+	mut store := draft.new_mmap_store('', 1024)
+	mut pt := kv.new_page_table(64, 256, true, true)
+	mut sched := scheduler.new_scheduler(cs, &store, &pt)
+	mut prompt := []u32{cap: 64}
+	for i in 0 .. 64 {
+		prompt << u32(4000 + i)
+	}
+	_ := sched.submit_request_at_with_cfg(scheduler.SubmitReq{
+		prompt_tokens:      prompt
+		max_new_tokens:     1200
+		reserved_pages:     budget.reserved_pages
+		max_context_tokens: budget.max_context_tokens
+	}, -1, true, scfg) or { panic(err) }
+	// Simulate warm Radix prefix-cache hit: prefix_synced_len=2816, seq_len=2953, ready to generate.
+	sched.jobs[0].prompt_left = 0
+	sched.jobs[0].is_generating = true
+	sched.jobs[0].prefix_synced_len = 2816
+	sched.jobs[0].seq_len = 2953
+	sched.jobs[0].last_mtp_tokens = [u32(7001), 7002, 7003, 7004, 7005, 7006, 7007]
+
+	mut seen_draft := 0
+	seen_p := &seen_draft
+	sched.set_forward_fn(fn [seen_p] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		unsafe {
+			*seen_p = inp.draft_tokens.len
+		}
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: inp.draft_tokens.len
+			next_token:     u32(7008)
+			finished:       false
+		}
+	})
+	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	sched.clear_forward_fn()
+	assert seen_draft == 7
+}

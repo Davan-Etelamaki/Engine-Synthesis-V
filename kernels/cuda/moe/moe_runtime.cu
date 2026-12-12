@@ -2167,8 +2167,8 @@ static cudaError_t launch_moe_exl3_mixed_cb(
             const char* env = getenv("EXL3_MOE_CUBLAS_GROUPED");
             cublas_grouped_env = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
         }
-        const bool can_grouped_moe = cublas_grouped_env && (rows >= 256) &&
-            (total_pairs >= 4096 || (top_k <= 8 && total_pairs >= 2048));
+        const bool can_grouped_moe = cublas_grouped_env && (rows >= 512) &&
+            (total_pairs >= 4096);
         if (can_grouped_moe && es_get_prefill_nvfp4_enabled() && moe_device_is_sm120_plus()) {
             cudaError_t nvfp4_err = cudaSuccess;
             if (es_internal::try_moe_exl3_nvfp4_prefill(
