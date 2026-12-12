@@ -11,104 +11,6 @@
 #include <limits>
 #include <vector>
 
-extern "C" {
-
-cudaError_t es_dflash2_tap_hc_mean_bf16(
-    const float* streams_f32,
-    const half* hidden_f16,
-    __nv_bfloat16* tap_out,
-    int bsz,
-    int rows,
-    int num_streams,
-    int hidden_dim,
-    int tap_slot,
-    int num_taps,
-    cudaStream_t stream);
-
-cudaError_t es_dflash2_dynamic_conv_bf16(
-    const __nv_bfloat16* x_in,
-    const __nv_bfloat16* base_kernel,
-    const __nv_bfloat16* dyn_proj_out,
-    __nv_bfloat16* x_out,
-    int bsz,
-    int block_size,
-    int hidden_dim,
-    int group_size,
-    int kernel_size,
-    cudaStream_t stream);
-
-cudaError_t es_dflash2_kv_ring_append_bf16(
-    const __nv_bfloat16* k_new,
-    const __nv_bfloat16* v_new,
-    __nv_bfloat16* k_ring,
-    __nv_bfloat16* v_ring,
-    const int32_t* slot_ids,
-    const int32_t* ring_pos,
-    int bsz,
-    int n_new,
-    int num_kv_heads,
-    int head_dim,
-    int ring_cap,
-    cudaStream_t stream);
-
-cudaError_t es_dflash2_bidir_sliding_attn_bf16(
-    const __nv_bfloat16* q_in,
-    const __nv_bfloat16* k_block,
-    const __nv_bfloat16* v_block,
-    const __nv_bfloat16* k_ring,
-    const __nv_bfloat16* v_ring,
-    const __nv_bfloat16* q_norm_w,
-    const __nv_bfloat16* k_norm_w,
-    const int32_t* slot_ids,
-    const int32_t* ctx_lens,
-    const int32_t* base_pos,
-    __nv_bfloat16* attn_out,
-    int bsz,
-    int block_size,
-    int num_q_heads,
-    int num_kv_heads,
-    int head_dim,
-    int ring_cap,
-    float rope_theta,
-    float rms_eps,
-    cudaStream_t stream);
-
-cudaError_t es_dflash2_select_chain_bf16(
-    const float* logits_f32,
-    const __nv_bfloat16* proj_hidden,
-    const __nv_bfloat16* pred_cb,
-    const __nv_bfloat16* succ_cb,
-    const int32_t* root_tokens,
-    int32_t* out_tokens,
-    float* out_probs,
-    float* out_sum_sq,
-    int bsz,
-    int block_size,
-    int vocab_size,
-    int selector_rank,
-    int top_k,
-    cudaStream_t stream);
-
-cudaError_t es_dflash2_select_tree_bf16(
-    const float* logits_f32,
-    const __nv_bfloat16* proj_hidden,
-    const __nv_bfloat16* pred_cb,
-    const __nv_bfloat16* succ_cb,
-    int32_t root_token,
-    int32_t* out_tokens,
-    int32_t* out_parents,
-    float* out_scores,
-    int* out_count,
-    int block_size,
-    int vocab_size,
-    int selector_rank,
-    int top_k,
-    int max_nodes,
-    int branch_factor,
-    cudaStream_t stream);
-
-}  // extern "C"
-
 namespace {
 
 inline void fill_rand_bf16(std::vector<__nv_bfloat16>& v, Xorshift32& rng,
@@ -262,9 +164,9 @@ static void test_tap_hc_mean(Xorshift32& rng) {
     CUDA_CHECK(cudaMemset(d_out, 0, h_out.size() * sizeof(__nv_bfloat16)));
 
     // Slot 2: 4-stream HC mean; Slot 4: FP16 fallback
-    CUDA_CHECK(es_dflash2_tap_hc_mean_bf16(
+    CUDA_CHECK((cudaError_t)es_dflash2_tap_hc_mean_bf16(
         d_streams, nullptr, d_out, bsz, rows, num_streams, hidden_dim, 2, num_taps, nullptr));
-    CUDA_CHECK(es_dflash2_tap_hc_mean_bf16(
+    CUDA_CHECK((cudaError_t)es_dflash2_tap_hc_mean_bf16(
         nullptr, d_hidden, d_out, bsz, rows, num_streams, hidden_dim, 4, num_taps, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
@@ -322,7 +224,7 @@ static void test_dynamic_conv(Xorshift32& rng) {
     CUDA_CHECK(cudaMemcpy(d_base, h_base.data(), h_base.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_dyn, h_dyn.data(), h_dyn.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
 
-    CUDA_CHECK(es_dflash2_dynamic_conv_bf16(
+    CUDA_CHECK((cudaError_t)es_dflash2_dynamic_conv_bf16(
         d_x, d_base, d_dyn, d_out, bsz, block_size, hidden_dim, group_size, kernel_size, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
@@ -402,7 +304,7 @@ static void test_kv_ring_append(Xorshift32& rng) {
     CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
-    CUDA_CHECK(es_dflash2_kv_ring_append_bf16(
+    CUDA_CHECK((cudaError_t)es_dflash2_kv_ring_append_bf16(
         d_kn, d_vn, d_kr, d_vr, d_slots, d_pos,
         bsz, n_new, num_kv_heads, head_dim, ring_cap, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -506,7 +408,7 @@ static void test_bidir_sliding_attn(Xorshift32& rng) {
     CUDA_CHECK(cudaMemcpy(d_ctx, h_ctx_lens.data(), h_ctx_lens.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_bpos, h_base_pos.data(), h_base_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
-    CUDA_CHECK(es_dflash2_bidir_sliding_attn_bf16(
+    CUDA_CHECK((cudaError_t)es_dflash2_bidir_sliding_attn_bf16(
         d_q, d_kb, d_vb, d_kr, d_vr, d_qw, d_kw,
         d_slots, d_ctx, d_bpos, d_out,
         bsz, block_size, num_q_heads, num_kv_heads, head_dim, ring_cap,
@@ -662,7 +564,7 @@ static void test_select_chain(Xorshift32& rng) {
     CUDA_CHECK(cudaMemcpy(d_succ, h_succ.data(), h_succ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_roots, h_roots.data(), h_roots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
-    CUDA_CHECK(es_dflash2_select_chain_bf16(
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_bf16(
         d_logits, d_proj, d_pred, d_succ, d_roots,
         d_tok, d_prob, d_ssq,
         bsz, block_size, vocab_size, selector_rank, top_k, nullptr));
@@ -806,7 +708,7 @@ static void test_select_tree(Xorshift32& rng) {
 
     const int budgets[] = {3, 5, 7, 11, 15};
     for (int max_nodes : budgets) {
-        CUDA_CHECK(es_dflash2_select_tree_bf16(
+        CUDA_CHECK((cudaError_t)es_dflash2_select_tree_bf16(
             d_logits, d_proj, d_pred, d_succ, root_token,
             d_tok, d_par, d_scores, d_cnt,
             block_size, vocab_size, selector_rank, top_k, max_nodes, branch_factor, nullptr));
