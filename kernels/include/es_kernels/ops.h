@@ -218,6 +218,14 @@ es_status_t es_sample_top_k_p_raw_f16(
     float temperature, int32_t top_k, float top_p, uint64_t rng_seed,
     int32_t* d_out_token, es_stream_t stream);
 
+/* Multi-row FP16 greedy argmax: d_out_tokens[r] = argmax_v logits_f16[r, v]. */
+es_status_t es_argmax_f16_rows(
+    const void* logits_f16,
+    int32_t* d_out_tokens,
+    int32_t rows,
+    int32_t vocab_size,
+    es_stream_t stream);
+
 /* Batched logit bias & INT8->FP16 GDN state dequant */
 es_status_t es_apply_logit_bias_f32(
     float* logits, const int32_t* d_ids, const float* d_deltas,

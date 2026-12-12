@@ -750,7 +750,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		long_kv:              !batch.is_prefill && max_kv_key >= 2048
 		photon_active:        photon_active
 		slot_id:              if slot_baked_path { int(slot0) } else { 0 }
-		rope_pos_active:      use_rope_positions
+		rope_pos_active:      use_rope_positions, dflash_active: !batch.is_prefill && batch.dflash_active && m.dflash_ready()
 	}
 	mut entry := m.graph_runner.get_or_alloc(gkey)!
 	mut seq_host := if batch.seq_lens.len > 0 {
@@ -1311,7 +1311,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 					}
 					g, q, mo, gr := m.execute_layer_pipeline(batch, bsz, rows, hidden_dim, num_q_heads, num_kv_heads, head_dim, rotary_dim, inter_dim, num_experts, top_k, ple_dim_cur, ple_emb, m.gdn_bufs.deltalog_verify_active, &exec_desc, mut trace)!
 				if full_graph {
-					// Fold final collapse/norm + lm_head + f16->f32 cast + 128-CTA greedy argmax
+					// Fold final collapse/norm + lm_head + direct FP16 multi-row greedy argmax
 					// into the same CUDA graph capture so the entire token/verify step executes in one launch.
 					final_eps := if m.manifest.cfg.rms_norm_eps > 0 {
 						m.manifest.cfg.rms_norm_eps
@@ -1364,15 +1364,9 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 						if rc_lm != 0 {
 							return error('lm_head linear (full_graph) failed: rc=${rc_lm}')
 						}
-						rc_cast := cuda.cast_f16_to_f32(m.act.logits_f16, m.act.logits, i32(rows * vocab_size), m.streams.compute)
-						if rc_cast != 0 {
-							return error('cast_f16_to_f32 (full_graph) failed: rc=${rc_cast}')
-						}
-						// Pass nil for d_out_logprob and constant seed 0 so es_sample_top_k_p
-						// selects the deterministic 128-CTA two-stage argmax kernel inside the graph.
-						rc_samp := cuda.sample_top_k_p(m.act.logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, unsafe { nil }, i32(rows), i32(vocab_size), 0, f32(0.0), i32(1), f32(1.0), f32(1.0), f32(0.0), f32(0.0), u64(0), m.streams.compute)
-						if rc_samp != 0 {
-							return error('sample_top_k_p (full_graph) failed: rc=${rc_samp}')
+						rc_arg := cuda.argmax_f16_rows(m.act.logits_f16, m.act.d_out_tokens, i32(rows), i32(vocab_size), m.streams.compute)
+						if rc_arg != 0 {
+							return error('argmax_f16_rows (full_graph) failed: rc=${rc_arg}')
 						}
 					}
 				}
@@ -1423,7 +1417,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			}
 		}
 	}
-	if !batch.dry_run && m.dflash_ready() && (batch.is_prefill || !batch.staged_gdn) && bsz <= dflash_max_batch {
+	if !batch.dry_run && batch.dflash_active && m.dflash_ready() && (batch.is_prefill || !batch.staged_gdn) && bsz <= dflash_max_batch {
 		if !m.dflash.scratch_ready || m.dflash.scratch_bsz < bsz {
 			m.ensure_dflash_runtime_buffers()!
 		}

@@ -134,7 +134,7 @@ fn (mut w SpecKvWiringState) plan_multimodal_prefill_window(chunk_start int, pro
 // on_stage_batch runs lightweight multimodal prefill boundary alignment and
 // async transfer / CUDA graph pool invariant checks during batch staging.
 fn (mut w SpecKvWiringState) on_stage_batch(step_idx int, prefill_n int, decode_n int, accept_rate f64) {
-	if !w.initialized {
+	if !w.initialized || (step_idx % 64) != 0 {
 		return
 	}
 	span := multimodal.ImageSpanMeta{

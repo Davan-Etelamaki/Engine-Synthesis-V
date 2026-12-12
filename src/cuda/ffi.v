@@ -202,6 +202,7 @@ fn C.es_lm_head_screen_argmax_f16(x_f16 voidptr, hi_nibbles &u8, scales_f16 void
 fn C.es_set_moe_ballot_verify_enabled(enabled i32)
 fn C.es_get_moe_ballot_verify_enabled() i32
 fn C.es_sample_top_k_p_raw_f16(logits_f16 voidptr, vocab_size i32, temperature f32, top_k i32, top_p f32, rng_seed u64, d_out_token &i32, stream voidptr) int
+fn C.es_argmax_f16_rows(logits_f16 voidptr, d_out_tokens &i32, rows i32, vocab_size i32, stream voidptr) int
 fn C.es_qsa_stage_and_pool_v2(k_new voidptr, k_pooled_minmax voidptr, d_seqlens &i32, d_slots &i32, bsz i32, new_tokens i32, max_blocks i32, num_kv_heads i32, head_dim i32, page_size i32, stream voidptr) int
 fn C.es_qsa_topk_v3(q_f16 voidptr, k_minmax_f16 voidptr, d_seqlens &i32, d_slots &i32, d_topk_indices &i32, bsz i32, max_blocks i32, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, topk_n i32, stream voidptr) int
 fn C.es_photon_tail_append_f16(k_new voidptr, v_new voidptr, k_fine_ring voidptr, v_fine_ring voidptr, d_positions &i32, rows i32, tail_cap i32, num_kv_heads i32, head_dim i32, stream voidptr) int
@@ -1035,19 +1036,18 @@ pub fn build_lm_head_screen_4bit_exl3(trellis voidptr, suh voidptr, svh voidptr,
 pub fn lm_head_screen_argmax_f16(x_f16 voidptr, hi_nibbles &u8, scales_f16 voidptr, full_trellis voidptr, full_suh voidptr, full_svh voidptr, k i32, n i32, bpw i32, cb i32, d_out_token &i32, stream Stream) int {
 	return C.es_lm_head_screen_argmax_f16(x_f16, hi_nibbles, scales_f16, full_trellis, full_suh, full_svh, k, n, bpw, cb, d_out_token, stream)
 }
-
 pub fn set_moe_ballot_verify_enabled(enabled int) {
 	C.es_set_moe_ballot_verify_enabled(i32(enabled))
 }
-
 pub fn get_moe_ballot_verify_enabled() int {
 	return int(C.es_get_moe_ballot_verify_enabled())
 }
-
 pub fn sample_top_k_p_raw_f16(logits_f16 voidptr, vocab_size i32, temperature f32, top_k i32, top_p f32, rng_seed u64, d_out_token &i32, stream Stream) int {
 	return C.es_sample_top_k_p_raw_f16(logits_f16, vocab_size, temperature, top_k, top_p, rng_seed, d_out_token, stream)
 }
-
+pub fn argmax_f16_rows(logits_f16 voidptr, d_out_tokens &i32, rows i32, vocab_size i32, stream Stream) int {
+	return C.es_argmax_f16_rows(logits_f16, d_out_tokens, rows, vocab_size, stream)
+}
 pub fn qsa_stage_and_pool_v2(k_new voidptr, k_pooled_minmax voidptr, d_seqlens &i32, d_slots &i32, bsz i32, new_tokens i32, max_blocks i32, num_kv_heads i32, head_dim i32, page_size i32, stream Stream) int {
 	return C.es_qsa_stage_and_pool_v2(k_new, k_pooled_minmax, d_seqlens, d_slots, bsz, new_tokens, max_blocks, num_kv_heads, head_dim, page_size, stream)
 }
@@ -1301,6 +1301,7 @@ pub:
 	photon_active        bool // true = PHOTON coarse-to-fine page selection active
 	slot_id              int  // >0 when verify_ckpt or multi-row PLE bakes slot0 into graph
 	rope_pos_active      bool // true = separate M-RoPE d_rope_positions active (non-fused KV append)
+	dflash_active        bool // true = DFlash2 target-layer tap active inside graph
 }
 
 pub fn (k GraphBucketKey) str_key() string {
@@ -1333,9 +1334,8 @@ pub fn (k GraphBucketKey) str_key() string {
 	if k.slot_id > 0 {
 		base += ':sl${k.slot_id}'
 	}
-	if k.rope_pos_active {
-		base += ':rp'
-	}
+	if k.rope_pos_active { base += ':rp' }
+	if k.dflash_active { base += ':df' }
 	return base
 }
 
@@ -1366,9 +1366,8 @@ pub fn (k GraphBucketKey) shape_key() string {
 	if k.photon_active {
 		base += ':ph'
 	}
-	if k.rope_pos_active {
-		base += ':rp'
-	}
+	if k.rope_pos_active { base += ':rp' }
+	if k.dflash_active { base += ':df' }
 	return base
 }
 

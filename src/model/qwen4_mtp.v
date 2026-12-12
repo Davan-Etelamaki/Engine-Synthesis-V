@@ -80,6 +80,7 @@ mut:
 	d_dyn_hot_blocks        &u16 = unsafe { nil }
 	cached_shortlist_blocks int
 	lm_head_w               voidptr
+	step_graph_warmed       bool
 }
 
 struct MtpPopPinnedSlot {
@@ -199,6 +200,7 @@ fn (mut m Qwen4ExpModel) ensure_mtp_dynamic_shortlist(hidden_dim int, vocab_size
 			m.mtp_head.step_graph = unsafe { nil }
 			m.mtp_head.step_exec = unsafe { nil }
 			m.mtp_head.step_graph_captured = false
+			cache.step_graph_warmed = false
 		}
 		cache.cached_shortlist_blocks = req_blocks
 	}
@@ -501,48 +503,18 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	cur_kv_len := m.mtp_kv_len(slot)
 	bsz := if prev_tokens.len > 0 { prev_tokens.len } else { 1 }
 	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 {
-		m.manifest.cfg.num_attention_heads
-	} else {
-		16
-	}
-	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 {
-		m.manifest.cfg.num_key_value_heads
-	} else {
-		4
-	}
+	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 { m.manifest.cfg.num_attention_heads } else { 16 }
+	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 { m.manifest.cfg.num_key_value_heads } else { 4 }
 	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
 	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
-	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 {
-		m.manifest.cfg.moe_intermediate_size
-	} else {
-		640
-	}
-	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 {
-		m.manifest.cfg.shared_expert_intermediate_size
-	} else {
-		moe_inter_dim
-	}
+	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 { m.manifest.cfg.moe_intermediate_size } else { 640 }
+	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 { m.manifest.cfg.shared_expert_intermediate_size } else { moe_inter_dim }
 	num_experts := if m.manifest.cfg.num_experts > 0 { m.manifest.cfg.num_experts } else { 512 }
-	top_k := if m.manifest.cfg.num_experts_per_tok > 0 {
-		m.manifest.cfg.num_experts_per_tok
-	} else {
-		10
-	}
+	top_k := if m.manifest.cfg.num_experts_per_tok > 0 { m.manifest.cfg.num_experts_per_tok } else { 10 }
 	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
 	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
-	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 {
-		m.manifest.cfg.original_max_position_embeddings
-	} else if m.manifest.cfg.max_position_embeddings > 0 {
-		m.manifest.cfg.max_position_embeddings
-	} else {
-		32768
-	}
-	theta := if m.manifest.cfg.rope_theta > 1.0 {
-		m.manifest.cfg.rope_theta
-	} else {
-		f32(10000000.0)
-	}
+	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 { m.manifest.cfg.original_max_position_embeddings } else if m.manifest.cfg.max_position_embeddings > 0 { m.manifest.cfg.max_position_embeddings } else { 32768 }
+	theta := if m.manifest.cfg.rope_theta > 1.0 { m.manifest.cfg.rope_theta } else { f32(10000000.0) }
 	sm_scale := f32(1.0 / math.sqrt(f64(head_dim)))
 	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
@@ -600,6 +572,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			m.mtp_head.step_graph = unsafe { nil }
 			m.mtp_head.step_exec = unsafe { nil }
 			m.mtp_head.step_graph_captured = false
+			m.mtp_hot_cache.step_graph_warmed = false
 		}
 		if !use_draft_32k {
 			dyn_hot, dyn_n, dyn_ok := m.ensure_mtp_dynamic_shortlist(hidden_dim, vocab_size)
@@ -613,9 +586,14 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 		}
 	}
 
+	grouped_pfh := m.mtp_head.pre_fc_norm_hidden_len > 0 && m.mtp_head.pre_fc_norm_hidden_len == hc_mult * hidden_dim && m.mtp_head.streams_f32 != unsafe { nil } && m.mtp_head.normed_streams_f16 != unsafe { nil } && m.mtp_head.pre_fc_norm_hidden_w != unsafe { nil }
 	if is_full_mtp && m.hc_slots.streams_f32 != unsafe { nil } && m.mtp_head.streams_f32 != unsafe { nil } {
 		src_streams := unsafe { voidptr(u64(m.hc_slots.streams_f32) + u64(m.hc_slots.last_offset) * u64(hc_mult) * u64(hidden_dim) * 4) }
 		cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), src_streams, u64(bsz) * u64(hc_mult) * u64(hidden_dim) * 4, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+	}
+	if is_full_mtp && !grouped_pfh && m.mtp_head.next_hidden != unsafe { nil } && cur_hidden != unsafe { nil } && cur_hidden != m.mtp_head.next_hidden {
+		cuda.memcpy_async(m.mtp_head.next_hidden, cur_hidden, u64(bsz) * u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+		cur_hidden = m.mtp_head.next_hidden
 	}
 
 	// Stage initial tokens and per-step RoPE positions / MTP KV cache lengths in pinned
@@ -718,9 +696,8 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			if desc_val.d_cache_seqlens != unsafe { nil } && voidptr(desc_val.d_cache_seqlens) != voidptr(m.kv_bufs.d_seqlens) {
 				cuda.memcpy_async(voidptr(desc_val.d_cache_seqlens), len_src, u64(bsz) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
 			}
-			grouped_pfh := m.mtp_head.pre_fc_norm_hidden_len > 0 && m.mtp_head.pre_fc_norm_hidden_len == hc_mult * hidden_dim && m.mtp_head.streams_f32 != unsafe { nil } && m.mtp_head.normed_streams_f16 != unsafe { nil } && m.mtp_head.pre_fc_norm_hidden_w != unsafe { nil }
 			use_mtp_argmax := bsz == 1 && m.act.lm_head_w != unsafe { nil } && m.act.lm_head_exl3 && (vocab_size & 127) == 0 && (hidden_dim & 15) == 0 && m.tap_dir.len == 0
-			can_mtp_graph := !mtp_graph_disabled && grouped_pfh && use_mtp_argmax && cuda.is_cuda_enabled() && !m.prof.active && m.cfg.graph_buckets.len > 0 && m.mtp_head.draft_tok_buf != unsafe { nil }
+			can_mtp_graph := !mtp_graph_disabled && (grouped_pfh || (m.mtp_head.streams_f32 != unsafe { nil } && m.mtp_head.next_hidden != unsafe { nil })) && use_mtp_argmax && cuda.is_cuda_enabled() && !m.prof.active && m.cfg.graph_buckets.len > 0 && m.mtp_head.draft_tok_buf != unsafe { nil }
 			use_mtp_int8 := m.cfg.hc_int8
 			step_dst := unsafe { &i32(u64(m.mtp_head.draft_tok_buf) + u64(s * bsz) * 4) }
 			if can_mtp_graph && m.mtp_head.step_graph_captured && m.mtp_head.step_exec != unsafe { nil } {
@@ -733,8 +710,8 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 				cur_hidden = m.mtp_head.next_hidden
 				continue
 			}
-			// Run s == 0 un-captured so lazy device scratches initialize before graph capture.
-			mut capturing_mtp := can_mtp_graph && !m.mtp_head.step_graph_captured && s > 0
+			// Warm up once un-captured so lazy device scratches initialize before graph capture.
+			mut capturing_mtp := can_mtp_graph && !m.mtp_head.step_graph_captured && m.mtp_hot_cache.step_graph_warmed
 			if capturing_mtp {
 				if m.graph_runner.capture_mu == unsafe { nil } {
 					m.graph_runner.capture_mu = sync.new_mutex()
@@ -941,8 +918,13 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 						return error('mtp cudaGraphLaunch(first) failed: rc=${rc_gl}')
 					}
 					cuda.memcpy_async(voidptr(step_dst), voidptr(m.mtp_head.d_tok_buf), u64(4), cuda.cuda_memcpy_device_to_device, m.streams.compute)
-				} else if s + 1 < num_drafts {
-					cuda.memcpy_async(voidptr(m.mtp_head.d_tok_buf), voidptr(step_dst), u64(bsz) * 4, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+				} else {
+					if can_mtp_graph && !mtp_graph_disabled && !m.mtp_head.step_graph_captured {
+						m.mtp_hot_cache.step_graph_warmed = true
+					}
+					if s + 1 < num_drafts {
+						cuda.memcpy_async(voidptr(m.mtp_head.d_tok_buf), voidptr(step_dst), u64(bsz) * 4, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+					}
 				}
 				wrote_drafts = true
 			} else if m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } && m.mtp_head.logits_buf != unsafe { nil } && m.mtp_head.draft_tok_buf != unsafe { nil } {
@@ -1077,6 +1059,26 @@ pub fn (mut m Qwen4ExpModel) reset_mtp_kv(slot int) {
 	m.set_mtp_last_draft_steps(slot, 0)
 }
 
+pub fn (mut m Qwen4ExpModel) reset_dflash2_kv(slot int) {
+	if slot < 0 || !m.dflash_ready() || m.device_arena.dry_run || !cuda.is_cuda_enabled()
+		|| !m.dflash.scratch_ready || slot >= m.dflash.ring_slots || m.dflash.ring_cap <= 0 {
+		return
+	}
+	slot_bytes := u64(m.dflash.ring_cap) * u64(m.dflash.cfg.num_key_value_heads) * u64(m.dflash.cfg.head_dim) * 2
+	if slot_bytes == 0 {
+		return
+	}
+	off := u64(slot) * slot_bytes
+	for li := 0; li < m.dflash.k_ring.len && li < m.dflash.v_ring.len; li++ {
+		if m.dflash.k_ring[li] != unsafe { nil } {
+			cuda.memset_async(unsafe { voidptr(u64(m.dflash.k_ring[li]) + off) }, 0, slot_bytes, m.streams.compute)
+		}
+		if m.dflash.v_ring[li] != unsafe { nil } {
+			cuda.memset_async(unsafe { voidptr(u64(m.dflash.v_ring[li]) + off) }, 0, slot_bytes, m.streams.compute)
+		}
+	}
+}
+
 fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, positions []i32, block_table []i32, kv_start int, streams_src &f32, shift_by_one bool, prev_stream_ptr voidptr, dry_run bool) ! {
 	n_toks := token_ids.len
 	if n_toks <= 0 || dry_run || !cuda.is_cuda_enabled() || !m.mtp_head.active {
@@ -1096,13 +1098,7 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
 	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
 	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
-	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 {
-		m.manifest.cfg.original_max_position_embeddings
-	} else if m.manifest.cfg.max_position_embeddings > 0 {
-		m.manifest.cfg.max_position_embeddings
-	} else {
-		32768
-	}
+	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 { m.manifest.cfg.original_max_position_embeddings } else if m.manifest.cfg.max_position_embeddings > 0 { m.manifest.cfg.max_position_embeddings } else { 32768 }
 	theta := if m.manifest.cfg.rope_theta > 1.0 { m.manifest.cfg.rope_theta } else { f32(10000000.0) }
 	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }

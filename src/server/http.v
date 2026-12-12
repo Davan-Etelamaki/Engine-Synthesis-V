@@ -81,6 +81,10 @@ pub mut:
 	dflash_trimmed_tokens_total u64
 	dflash_ctx_kv_appends_total u64
 	dflash_avg_draft_us         f64
+	step_fwd_us                 f64
+	step_commit_us              f64
+	step_aux_us                 f64
+	step_draft_us               f64
 	alarm_logged                map[string]bool
 }
 
@@ -854,6 +858,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				seeded_prefix = true
 				if !is_dry {
 					mdl.reset_mtp_kv(inp.gdn_slot)
+					mdl.reset_dflash2_kv(inp.gdn_slot)
 				}
 			}
 			if st.kv_synced_len > inp.prefix.len {
@@ -1032,6 +1037,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 						dry_run:             is_dry
 						dev_extents:         false
 						use_cuda_graph:      false
+						dflash_active:       cfg.draft_mode == 'dflash'
 						image_spans:         st.image_spans
 					}) or {
 						mdl.cfg.loopcd_omega = prev_lcd_omega
@@ -1147,6 +1153,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 						dry_run:        is_dry
 						dev_extents:    false
 						use_cuda_graph: false
+						dflash_active:  cfg.draft_mode == 'dflash'
 						image_spans:    st.image_spans
 					}) or {
 						mdl.cfg.loopcd_omega = prev_lcd_omega
@@ -1248,6 +1255,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			if st.has_loopcd_ref {
 				mdl.cfg.loopcd_ref = st.loopcd_ref
 			}
+			t_step_fwd0 := time.sys_mono_now()
 			res := mdl.forward_step(model.ForwardBatch{
 				token_ids:           batch_toks
 				positions:           positions
@@ -1259,7 +1267,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				sample_last_n:       sample_n
 				verify_draft_tokens: verify_draft_i32
 				is_prefill:     is_first_prefill || inp.is_prefill
-				staged_gdn:     cfg.gdn_staged
+				staged_gdn:     cfg.gdn_staged && is_spec_verify
 				loop_passes:    inp.loop_passes
 				temperature:    eff_temp
 				top_k:          st.params.top_k
@@ -1276,11 +1284,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				rng_seed:            step_seed
 				token_bitmask:       active_mask
 				dry_run:             is_dry
-				// I-1 phase-1: with EXL3_DEV_EXTENTS armed, single-stream
-				// draft-verify batches (bsz==1, rows>1) become graph candidates;
-				// the model-side can_graph still vets shape and buckets.
+				// With dev_extents armed, single-stream draft-verify batches become graph candidates.
 				dev_extents:         cfg.dev_extents
 				use_cuda_graph:      cfg.graph_buckets.len > 0 && !is_first_prefill && !inp.is_prefill && st.candidate_token_ids.len == 0
+				dflash_active:       cfg.draft_mode == 'dflash'
 				image_spans:         if is_first_prefill || inp.is_prefill { st.image_spans } else { []model.ImageEmbedSpan{} }
 			}) or {
 				mdl.cfg.loopcd_omega = prev_dec_omega
@@ -1289,6 +1296,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 			mdl.cfg.loopcd_omega = prev_dec_omega
 			mdl.cfg.loopcd_ref = prev_dec_ref
+			t_step_fwd_us := f64(time.sys_mono_now() - t_step_fwd0) / 1000.0
+			mut t_step_commit_us := f64(0.0)
+			mut t_step_aux_us := f64(0.0)
+			mut t_step_draft_us := f64(0.0)
 			if res.graph_replayed {
 				kernel_watchdog.record_graph_hit()
 			} else if !is_dry && !(is_first_prefill || inp.is_prefill) {
@@ -1352,6 +1363,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			mut replay_logprob := f32(0.0)
 			mut has_replay_logprob := false
 			if is_spec_verify {
+				t_cm0 := time.sys_mono_now()
 				keep_n := unsynced.len + accepted
 				keep_end := if keep_n > 0 && keep_n <= batch_toks.len { keep_n } else { 1 }
 				if mdl.gdn_bufs.proj_keep_active {
@@ -1409,6 +1421,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 						token_bitmask:  active_mask
 						dry_run:        false
 						use_cuda_graph: cfg.graph_buckets.len > 0
+						dflash_active:  cfg.draft_mode == 'dflash'
 					}) {
 						if rep.next_tokens.len > 0 && rep.next_tokens[0] >= 0 {
 							next_tok = u32(rep.next_tokens[0])
@@ -1420,6 +1433,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 						}
 					}
 				}
+				t_step_commit_us = f64(time.sys_mono_now() - t_cm0) / 1000.0
 			}
 			if st.want_logprobs && (res.logprobs.len > 0 || has_replay_logprob) {
 				for k := 0; k < accepted && k < res.logprobs.len; k++ {
@@ -1535,17 +1549,17 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			} else {
 				1
 			}
-			if !is_dry && mdl.dflash_ready() && cfg.gdn_staged && !inp.is_prefill && !is_first_prefill {
+			t_aux0 := time.sys_mono_now()
+			if !is_dry && cfg.draft_mode == 'dflash' && mdl.dflash_ready() && is_spec_verify && !inp.is_prefill && !is_first_prefill && !replay_used {
 				mdl.append_dflash2_context_kv([i32(inp.gdn_slot)], [i32(start_pos)], keep_end_mtp)!
 			}
-			if !is_dry && mdl.dflash_ready() {
-				metrics_ptr.mu.@lock()
-				metrics_ptr.dflash_ctx_kv_appends_total = mdl.dflash.ctx_kv_appends
-				metrics_ptr.mu.unlock()
-			}
-			if cfg.mtp_draft_tokens > 0 && !is_dry {
+			if cfg.draft_mode == 'mtp' && cfg.mtp_draft_tokens > 0 && !is_dry {
 				mdl.resync_mtp_kv(inp.gdn_slot, accepted, batch_toks[..keep_end_mtp], start_pos,
 					block_table, is_dry)!
+			}
+			t_step_aux_us = f64(time.sys_mono_now() - t_aux0) / 1000.0
+			if !is_dry && mdl.dflash_ready() {
+				metrics_ptr.sync_dflash_metrics(&mdl.dflash)
 			}
 			if st.has_tpl && !st.has_gbnf && !stop_hit {
 				mut step_toks := []u32{cap: accepted + 1}
@@ -1629,10 +1643,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 									dry_run:        is_dry
 									dev_extents:    false
 									use_cuda_graph: false
+									dflash_active:  cfg.draft_mode == 'dflash'
 								})!
 								if cfg.mtp_draft_tokens > 0 && !is_dry {
-									mdl.prefill_mtp_kv(inp.gdn_slot, ingest_toks, ff_positions,
-										block_table, ff_start_pos, is_dry)!
+									mdl.prefill_mtp_kv(inp.gdn_slot, ingest_toks, ff_positions, block_table, ff_start_pos, is_dry)!
 								}
 								st.kv_synced_len += ff_toks.len
 								extra_emitted = ff_toks.clone()
@@ -1663,21 +1677,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			mut mtp_toks := []u32{}
 			allow_draft_prop := cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
 				&& (cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0 || cfg.draft_tokens > 0)
-			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop
-				&& !is_dry {
+			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop && !is_dry {
+				t_dr0 := time.sys_mono_now()
 				if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
-					max_df := if mdl.dflash.cfg.block_size > 1 {
-						mdl.dflash.cfg.block_size - 1
-					} else {
-						7
-					}
-					df_cap := if cfg.draft_mode == 'dflash' || cfg.draft_tokens >= max_df {
-						max_df
-					} else if cfg.draft_tokens > 0 {
-						cfg.draft_tokens
-					} else {
-						max_df
-					}
+					max_df := if mdl.dflash.cfg.block_size > 1 { mdl.dflash.cfg.block_size - 1 } else { 7 }
+					df_cap := if cfg.draft_mode == 'dflash' || cfg.draft_tokens >= max_df || cfg.draft_tokens <= 0 { max_df } else { cfg.draft_tokens }
 					if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' {
 						max_nodes := if df_cap > 0 && df_cap <= 15 {
 							df_cap
@@ -1714,24 +1718,18 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 							eprintln('[engine-synthesis] dflash2 block proposal failed: ${err}')
 						}
 					}
-					metrics_ptr.mu.@lock()
-					metrics_ptr.dflash_drafts_total = mdl.dflash.total_drafts
-					metrics_ptr.dflash_trimmed_tokens_total = mdl.dflash.trimmed_tokens
-					metrics_ptr.dflash_ctx_kv_appends_total = mdl.dflash.ctx_kv_appends
-					if mdl.dflash.total_drafts > 0 {
-						metrics_ptr.dflash_avg_draft_us = mdl.dflash.total_draft_us / f64(mdl.dflash.total_drafts)
-					}
-					metrics_ptr.mu.unlock()
+					metrics_ptr.sync_dflash_metrics(&mdl.dflash)
 				} else if mdl.mtp_head.active && mdl.act.hidden != unsafe { nil } {
-					if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens,
-						is_dry, st.kv_synced_len, inp.gdn_slot) {
+					if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens, is_dry, st.kv_synced_len, inp.gdn_slot) {
 						for dt in mtp_res.draft_tokens {
-							if dt >= 0 {
-								mtp_toks << u32(dt)
-							}
+							if dt >= 0 { mtp_toks << u32(dt) }
 						}
 					}
 				}
+				t_step_draft_us = f64(time.sys_mono_now() - t_dr0) / 1000.0
+			}
+			if !is_dry && !(is_first_prefill || inp.is_prefill) {
+				metrics_ptr.record_step_us_ema(t_step_fwd_us, t_step_commit_us, t_step_aux_us, t_step_draft_us)
 			}
 			return scheduler.ForwardVerifyOutput{
 				accepted_count:       accepted
@@ -1893,6 +1891,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				kv_synced := elig_synced[b]
 				if elig_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
 					mdl.reset_mtp_kv(inp.gdn_slot)
+					mdl.reset_dflash2_kv(inp.gdn_slot)
 				}
 				batch_toks << inp.prefix[kv_synced]
 				batch_positions << i32(kv_synced)
@@ -1954,6 +1953,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					}
 				}
 			}
+			t_step_fwd0 := time.sys_mono_now()
 			res := mdl.forward_step(model.ForwardBatch{
 				token_ids:           batch_toks
 				positions:           batch_positions
@@ -1979,6 +1979,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				dry_run:             is_dry
 				dev_extents:         cfg.dev_extents
 				use_cuda_graph:      cfg.graph_buckets.len > 0 && union_cands.len == 0
+				dflash_active:       cfg.draft_mode == 'dflash'
 			})!
 			if res.graph_replayed {
 				kernel_watchdog.record_graph_hit()
@@ -2150,11 +2151,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 										}
 									}
 									s_base_ff := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
-									step_seed_ff := if st.params.temperature <= 0.0 {
-										u64(0)
-									} else {
-										s_base_ff ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
-									}
+									step_seed_ff := if st.params.temperature <= 0.0 { u64(0) } else { s_base_ff ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step }
 									_ = mdl.forward_step(model.ForwardBatch{
 										token_ids:      ingest_toks_b
 										positions:      ff_positions_b
@@ -2178,11 +2175,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 										dry_run:        is_dry
 										dev_extents:    false
 										use_cuda_graph: false
+										dflash_active:  cfg.draft_mode == 'dflash'
 									})!
 									if cfg.mtp_draft_tokens > 0 && !is_dry {
 										if !inp.skip_mtp {
-											mdl.prefill_mtp_kv(inp.gdn_slot, ingest_toks_b, ff_positions_b,
-												job_bt_ff, ff_start_pos_b, is_dry)!
+											mdl.prefill_mtp_kv(inp.gdn_slot, ingest_toks_b, ff_positions_b, job_bt_ff, ff_start_pos_b, is_dry)!
 										} else {
 											mdl.reset_mtp_kv(inp.gdn_slot)
 										}
@@ -2211,7 +2208,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				fwd_state.jobs[inp.job_id] = st
 				fwd_state.mu.unlock()
 				mut mtp_resync_ok := true
-				if !inp.skip_mtp && cfg.mtp_draft_tokens > 0 && !is_dry {
+				if !inp.skip_mtp && cfg.draft_mode == 'mtp' && cfg.mtp_draft_tokens > 0 && !is_dry {
 					pids := elig_pages[b]
 					mut job_bt := []i32{cap: pids.len}
 					for pid in pids {
@@ -2297,14 +2294,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				} else {
 					eprintln('[engine-synthesis] dflash2 batch proposal failed (bsz=${df_orig_idx.len}): ${err}')
 				}
-				metrics_ptr.mu.@lock()
-				metrics_ptr.dflash_drafts_total = mdl.dflash.total_drafts
-				metrics_ptr.dflash_trimmed_tokens_total = mdl.dflash.trimmed_tokens
-				metrics_ptr.dflash_ctx_kv_appends_total = mdl.dflash.ctx_kv_appends
-				if mdl.dflash.total_drafts > 0 {
-					metrics_ptr.dflash_avg_draft_us = mdl.dflash.total_draft_us / f64(mdl.dflash.total_drafts)
-				}
-				metrics_ptr.mu.unlock()
+				metrics_ptr.sync_dflash_metrics(&mdl.dflash)
 			}
 			for orig_i in fallback_orig_idx {
 				results[orig_i] = fwd(inputs[orig_i]) or {

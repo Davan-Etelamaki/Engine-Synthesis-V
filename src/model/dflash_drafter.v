@@ -119,11 +119,19 @@ pub mut:
 	d_out_tokens   &i32 = unsafe { nil }
 	d_out_probs    &f32 = unsafe { nil }
 	d_out_sum_sq   &f32 = unsafe { nil }
+	h_out_tokens   &i32 = unsafe { nil }
+	h_out_probs    &f32 = unsafe { nil }
+	h_out_sum_sq   &f32 = unsafe { nil }
 	d_tree_tokens  &i32 = unsafe { nil }
 	d_tree_parents &i32 = unsafe { nil }
 	d_tree_scores  &f32 = unsafe { nil }
 	d_tree_count   &int = unsafe { nil }
-	d_sel_scratch  voidptr
+	d_sel_scratch     voidptr
+	graph_bsz1        cuda.Graph     = unsafe { nil }
+	graph_exec_bsz1   cuda.GraphExec = unsafe { nil }
+	graph_bsz1_ready  bool
+	graph_bsz1_warmed bool
+	graph_bsz1_failed bool
 	confidence_thresh f32 = 0.05
 	total_drafts      u64
 	trimmed_tokens    u64
@@ -554,6 +562,9 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	d.d_out_tokens = &i32(cuda.malloc_device(tot_rows * 4)!)
 	d.d_out_probs = &f32(cuda.malloc_device(tot_rows * 4)!)
 	d.d_out_sum_sq = &f32(cuda.malloc_device(tot_rows * 4)!)
+	d.h_out_tokens = &i32(cuda.malloc_host_pinned(tot_rows * 4)!)
+	d.h_out_probs = &f32(cuda.malloc_host_pinned(tot_rows * 4)!)
+	d.h_out_sum_sq = &f32(cuda.malloc_host_pinned(tot_rows * 4)!)
 	d.d_tree_tokens = &i32(cuda.malloc_device(16 * 4)!)
 	d.d_tree_parents = &i32(cuda.malloc_device(16 * 4)!)
 	d.d_tree_scores = &f32(cuda.malloc_device(16 * 4)!)
@@ -590,6 +601,12 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 				cuda.free_device(p)
 			}
 		}
+		hptrs := [voidptr(d.h_out_tokens), voidptr(d.h_out_probs), voidptr(d.h_out_sum_sq)]
+		for p in hptrs {
+			if p != unsafe { nil } {
+				cuda.free_host_pinned(p)
+			}
+		}
 	}
 	d.k_ring.clear()
 	d.v_ring.clear()
@@ -620,6 +637,9 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 	d.d_out_tokens = unsafe { nil }
 	d.d_out_probs = unsafe { nil }
 	d.d_out_sum_sq = unsafe { nil }
+	d.h_out_tokens = unsafe { nil }
+	d.h_out_probs = unsafe { nil }
+	d.h_out_sum_sq = unsafe { nil }
 	d.d_tree_tokens = unsafe { nil }
 	d.d_tree_parents = unsafe { nil }
 	d.d_tree_scores = unsafe { nil }
@@ -628,6 +648,41 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 	d.scratch_bsz = 0
 	d.tap_cap_rows = 0
 	d.scratch_ready = false
+	if d.graph_bsz1 != unsafe { nil } || d.graph_exec_bsz1 != unsafe { nil } {
+		cuda.graph_destroy_pair(d.graph_bsz1, d.graph_exec_bsz1)
+		d.graph_bsz1 = unsafe { nil }
+		d.graph_exec_bsz1 = unsafe { nil }
+	}
+	d.graph_bsz1_ready = false
+	d.graph_bsz1_warmed = false
+	d.graph_bsz1_failed = false
+}
+
+// reset_dflash2_slot zeroes a single slot's circular KV ring slice across all draft layers.
+fn (mut d DFlashDrafter) reset_dflash2_slot(slot int) {
+	if !d.active || !d.scratch_ready || !cuda.is_cuda_enabled() {
+		return
+	}
+	if slot < 0 || slot >= d.ring_slots || d.ring_cap <= 0 {
+		return
+	}
+	kv_dim := u64(d.cfg.num_key_value_heads) * u64(d.cfg.head_dim)
+	slot_bytes := u64(d.ring_cap) * kv_dim * 2
+	if slot_bytes == 0 {
+		return
+	}
+	slot_off := u64(slot) * slot_bytes
+	stream := cuda.Stream(unsafe { nil })
+	for li in 0 .. d.k_ring.len {
+		if d.k_ring[li] != unsafe { nil } {
+			_ = cuda.memset_async(unsafe { voidptr(u64(d.k_ring[li]) + slot_off) }, 0,
+				slot_bytes, stream)
+		}
+		if li < d.v_ring.len && d.v_ring[li] != unsafe { nil } {
+			_ = cuda.memset_async(unsafe { voidptr(u64(d.v_ring[li]) + slot_off) }, 0,
+				slot_bytes, stream)
+		}
+	}
 }
 
 // capture_target_tap extracts the target hidden state into the drafter's tap buffer
@@ -905,6 +960,18 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 	}
 }
 
+fn (mut d DFlashDrafter) run_backbone_and_select_f16(bsz int, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, skip_root bool, stream cuda.Stream) ! {
+	d.run_backbone_gpu(bsz, embed_w, lm_head_fn, skip_root, false, stream)!
+	has_root_row := if skip_root { 0 } else { 1 }
+	rc_sel := cuda.dflash2_select_chain_f16(d.logits_f16_buf, d.sel_hidden_buf, d.sel_pred_cb,
+		d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
+		d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k,
+		has_root_row, d.d_sel_scratch, stream)
+	if rc_sel != 0 {
+		return error('dflash2_select_chain_f16 failed: rc=${rc_sel}')
+	}
+}
+
 pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, bsz int, stream cuda.Stream) !DFlashChainResult {
 	if !d.active || !d.gpu_ready {
 		return error('forward_draft_block: drafter not GPU-ready')
@@ -919,6 +986,11 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
 	t0 := time.sys_mono_now()
+	for b in 0 .. bsz {
+		if ctx_lens[b] == 0 && slot_ids[b] >= 0 {
+			d.reset_dflash2_slot(int(slot_ids[b]))
+		}
+	}
 	bsz_bytes := u64(bsz) * 4
 	_ = cuda.memcpy_async(d.d_root_tokens, root_tokens.data, bsz_bytes,
 		cuda.cuda_memcpy_host_to_device, stream)
@@ -931,33 +1003,73 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 
 	skip_root := bsz == 1 && d.cfg.block_size > 1
 	use_f32_fallback := d.logits_f16_buf == unsafe { nil }
-	d.run_backbone_gpu(bsz, embed_w, lm_head_fn, skip_root, use_f32_fallback, stream)!
-
-	has_root_row := if skip_root { 0 } else { 1 }
-	rc_sel := if use_f32_fallback {
-		cuda.dflash2_select_chain_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
-			d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
-			d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k, stream)
+	can_graph := bsz == 1 && cuda.is_cuda_enabled() && !d.graph_bsz1_failed && !use_f32_fallback
+	if can_graph && d.graph_bsz1_ready && d.graph_exec_bsz1 != unsafe { nil } {
+		rc_gl := cuda.graph_launch(d.graph_exec_bsz1, stream)
+		if rc_gl != 0 {
+			return error('dflash2 bsz=1 cudaGraphLaunch failed: rc=${rc_gl}')
+		}
+	} else if can_graph && d.graph_bsz1_warmed {
+		_ = cuda.stream_synchronize(stream)
+		rc_bc := cuda.stream_begin_capture(stream)
+		if rc_bc != 0 {
+			eprintln('[dflash] bsz=1 CUDA graph begin_capture failed: rc=${rc_bc}; falling back to eager')
+			d.graph_bsz1_failed = true
+			d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream)!
+		} else {
+			mut cap_err := ''
+			d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream) or {
+				cap_err = err.msg()
+			}
+			mut gr := cuda.Graph(unsafe { nil })
+			mut ex := cuda.GraphExec(unsafe { nil })
+			rc_ec := cuda.stream_end_capture_and_instantiate(stream, &gr, &ex)
+			if cap_err.len > 0 || rc_ec != 0 || ex == unsafe { nil } {
+				if gr != unsafe { nil } || ex != unsafe { nil } {
+					cuda.graph_destroy_pair(gr, ex)
+				}
+				eprintln('[dflash] bsz=1 CUDA graph capture failed (rc_ec=${rc_ec}, err=${cap_err}); falling back to eager')
+				d.graph_bsz1_failed = true
+				d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream)!
+			} else {
+				d.graph_bsz1 = gr
+				d.graph_exec_bsz1 = ex
+				d.graph_bsz1_ready = true
+				rc_gl := cuda.graph_launch(d.graph_exec_bsz1, stream)
+				if rc_gl != 0 {
+					return error('dflash2 bsz=1 cudaGraphLaunch(first) failed: rc=${rc_gl}')
+				}
+			}
+		}
 	} else {
-		cuda.dflash2_select_chain_f16(d.logits_f16_buf, d.sel_hidden_buf, d.sel_pred_cb,
-			d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
-			d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k,
-			has_root_row, d.d_sel_scratch, stream)
-	}
-	if rc_sel != 0 {
-		return error('dflash2_select_chain failed: rc=${rc_sel}')
+		if use_f32_fallback {
+			d.run_backbone_gpu(bsz, embed_w, lm_head_fn, false, true, stream)!
+			rc_sel := cuda.dflash2_select_chain_bf16(d.logits_f32_buf, d.sel_hidden_buf,
+				d.sel_pred_cb, d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs,
+				d.d_out_sum_sq, bsz, d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank,
+				d.cfg.selector_top_k, stream)
+			if rc_sel != 0 {
+				return error('dflash2_select_chain failed: rc=${rc_sel}')
+			}
+		} else {
+			d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream)!
+			if can_graph {
+				d.graph_bsz1_warmed = true
+			}
+		}
 	}
 	bs := d.cfg.block_size
 	n_draft := if bs > 1 { bs - 1 } else { 1 }
 	tot := bsz * n_draft
-	mut h_toks := []i32{len: tot}
-	mut h_probs := []f32{len: tot}
-	mut h_sq := []f32{len: tot}
-	_ = cuda.memcpy_async(h_toks.data, d.d_out_tokens, u64(tot) * 4,
+	if d.h_out_tokens == unsafe { nil } || d.h_out_probs == unsafe { nil }
+		|| d.h_out_sum_sq == unsafe { nil } {
+		return error('forward_draft_block: pinned host output buffers not allocated')
+	}
+	_ = cuda.memcpy_async(voidptr(d.h_out_tokens), d.d_out_tokens, u64(tot) * 4,
 		cuda.cuda_memcpy_device_to_host, stream)
-	_ = cuda.memcpy_async(h_probs.data, d.d_out_probs, u64(tot) * 4,
+	_ = cuda.memcpy_async(voidptr(d.h_out_probs), d.d_out_probs, u64(tot) * 4,
 		cuda.cuda_memcpy_device_to_host, stream)
-	_ = cuda.memcpy_async(h_sq.data, d.d_out_sum_sq, u64(tot) * 4,
+	_ = cuda.memcpy_async(voidptr(d.h_out_sum_sq), d.d_out_sum_sq, u64(tot) * 4,
 		cuda.cuda_memcpy_device_to_host, stream)
 	rc_sync := cuda.stream_synchronize(stream)
 	if rc_sync != 0 {
@@ -973,9 +1085,11 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 		mut bq := []f32{cap: n_draft}
 		for i in 0 .. n_draft {
 			idx := b * n_draft + i
-			bt << u32(h_toks[idx])
-			bp << h_probs[idx]
-			bq << h_sq[idx]
+			unsafe {
+				bt << u32(d.h_out_tokens[idx])
+				bp << d.h_out_probs[idx]
+				bq << d.h_out_sum_sq[idx]
+			}
 		}
 		out_toks << bt
 		out_probs << bp

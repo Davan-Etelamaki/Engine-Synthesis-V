@@ -1883,7 +1883,7 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			} else {
 				'{"status":"ok","graph_hits":0,"graph_misses":0,"graph_hit_rate":0.0000,"eager_fallbacks":0,"vision_calls":0,"disk_restores":0,"faulted_jobs":0}'
 			}
-			flags_json := '"kernel_flags":{"deterministic":${cuda.get_deterministic_mode()},"moe_ballot_verify":${cuda.get_moe_ballot_verify_enabled() != 0},"moe_lda":${cuda.get_moe_lda_enabled() != 0},"nvfp4_4over6":${cuda.get_nvfp4_4over6_enabled() != 0},"prefill_nvfp4":${cuda.get_prefill_nvfp4_enabled() != 0}}'
+			flags_json := '"kernel_flags":{"deterministic":${cuda.get_deterministic_mode()},"moe_ballot_verify":${cuda.get_moe_ballot_verify_enabled() != 0},"moe_lda":${cuda.get_moe_lda_enabled() != 0},"nvfp4_4over6":${cuda.get_nvfp4_4over6_enabled() != 0},"prefill_nvfp4":${cuda.get_prefill_nvfp4_enabled() != 0}},"step_us":{"fwd":${h.metrics.step_fwd_us:.1f},"commit":${h.metrics.step_commit_us:.1f},"aux":${h.metrics.step_aux_us:.1f},"draft":${h.metrics.step_draft_us:.1f}}'
 			body := if base_body.ends_with('}') {
 				'${base_body[..base_body.len - 1]},${flags_json}}'
 			} else {

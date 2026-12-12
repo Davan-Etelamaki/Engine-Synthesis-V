@@ -1642,7 +1642,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 			m.streams.join_aux()
 			m.async_attn.aux_in_flight = false
 		}
-		if !batch.dry_run && m.dflash_ready() {
+		if !batch.dry_run && batch.dflash_active && m.dflash_ready() {
 			tap_streams := if !is_dense_arch { m.hc_slots.streams_f32 } else { unsafe { &f32(nil) } }
 			tap_mult := if !is_dense_arch { hc_mult } else { 1 }
 			_ = m.dflash.capture_target_tap(tap_streams, m.act.hidden, bsz, cur_rows, tap_mult, hidden_dim, l.idx, m.streams.compute)!
@@ -1650,13 +1650,9 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 		if !batch.dry_run && m.tap_dir.len > 0 {
 			if l.has_hc_mix && !is_dense_arch && lw.attn_hc_norm_w != unsafe { nil } && m.act.residual != unsafe { nil } {
 				rc_tb := cuda.hc_collapse_f16(m.hc_slots.streams_f32, lw.attn_hc_norm_w, lw.attn_hc_down_w, lw.attn_hc_up_w, eps, m.act.residual, i32(cur_rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
-				if rc_tb != 0 {
-					return error('layer ${l.idx} tap boundary collapse failed: rc=${rc_tb}')
-				}
+				if rc_tb != 0 { return error('layer ${l.idx} tap boundary collapse failed: rc=${rc_tb}') }
 				m.tap_stage('L${l.idx}:boundary_hidden', m.act.residual, cur_rows, hidden_dim, false)!
-			} else {
-				m.tap_stage('L${l.idx}:boundary_hidden', m.act.hidden, cur_rows, hidden_dim, false)!
-			}
+			} else { m.tap_stage('L${l.idx}:boundary_hidden', m.act.hidden, cur_rows, hidden_dim, false)! }
 		}
 	}
 	m.act.last_prefill_rows = cur_rows

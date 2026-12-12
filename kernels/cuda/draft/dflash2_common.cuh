@@ -59,7 +59,9 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
         }
     }
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 template <int NUM_WARPS>
@@ -79,5 +81,7 @@ __device__ __forceinline__ float block_reduce_max(float val, float* smem) {
         }
     }
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }

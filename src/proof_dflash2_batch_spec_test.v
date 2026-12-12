@@ -2,9 +2,12 @@ module main
 
 import config
 import cuda
+import draft
+import kv
 import loader
 import math
 import model
+import scheduler
 
 fn test_dflash2_config_parsing_both_geometries() {
 	// Geometry A: d=2560, target_layer_ids=[5,15,25,35,45]
@@ -428,4 +431,122 @@ fn test_dflash2_validate_manifest_bindings_green_and_red() {
 	mut bad_failed := false
 	df_bad.validate_manifest_bindings() or { bad_failed = true }
 	assert bad_failed, 'unknown/misnamed tensor layers.0.dynamic_conv.base_kernel must fail validate_manifest_bindings'
+}
+
+struct DFlashWidthProbe {
+mut:
+	draft_lens []int
+}
+
+fn test_dflash2_width_not_truncated_by_ev_draft_or_adapt_k() {
+	// DFlash2 mode: 6-token parallel block proposal must NOT be chopped to 1 by ev_draft/adapt_k/smart_tree.
+	mut cs_df := config.new_config_store(config.RuntimeConfig{
+		draft_mode:        'dflash'
+		draft_tokens:      7
+		mtp_draft_tokens:  4
+		ev_draft_enabled:  true
+		spec_adapt_k:      true
+		spec_tree_enabled: true
+		page_size:         16
+		chunk_size:        64
+		max_batch_size:    4
+	})
+	mut pt_df := kv.new_page_table(64, 16, false, false)
+	mut st_df := draft.new_mmap_store('', 1024)
+	mut sa_df := scheduler.new_scheduler(cs_df, unsafe { &st_df }, &pt_df)
+	mut df_probe := &DFlashWidthProbe{}
+	sa_df.set_forward_fn(fn [mut df_probe] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		if inp.is_prefill {
+			return scheduler.ForwardVerifyOutput{
+				next_token: u32(500)
+				mtp_tokens: [u32(501), 502, 503, 504, 505, 506]
+			}
+		}
+		df_probe.draft_lens << inp.draft_tokens.len
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: inp.draft_tokens.len
+			next_token:     u32(600)
+			mtp_tokens:     [u32(601), 602, 603, 604, 605, 606]
+		}
+	})
+	_ = sa_df.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  [u32(10), 11, 12, 13, 14, 15, 16, 17]
+		max_new_tokens: 32
+	}) or {
+		assert false, 'dflash submit failed: ${err}'
+		return
+	}
+	_ = sa_df.step_batch() or {
+		assert false, 'dflash prefill step failed: ${err}'
+		return
+	}
+	_ = sa_df.step_batch() or {
+		assert false, 'dflash decode step 1 failed: ${err}'
+		return
+	}
+	_ = sa_df.step_batch() or {
+		assert false, 'dflash decode step 2 failed: ${err}'
+		return
+	}
+	assert df_probe.draft_lens.len == 2
+	assert df_probe.draft_lens[1] == 6, 'expected full 6-token DFlash2 proposal on decode step 2, got ${df_probe.draft_lens[1]}'
+
+	// Control: MTP mode with ev_draft_enabled + spec_adapt_k still applies width throttling.
+	mut cs_mtp := config.new_config_store(config.RuntimeConfig{
+		draft_mode:        'mtp'
+		draft_tokens:      7
+		mtp_draft_tokens:  6
+		ev_draft_enabled:  true
+		spec_adapt_k:      true
+		spec_tree_enabled: true
+		page_size:         16
+		chunk_size:        64
+		max_batch_size:    4
+	})
+	mut pt_mtp := kv.new_page_table(64, 16, false, false)
+	mut st_mtp := draft.new_mmap_store('', 1024)
+	mut sa_mtp := scheduler.new_scheduler(cs_mtp, unsafe { &st_mtp }, &pt_mtp)
+	mut mtp_probe := &DFlashWidthProbe{}
+	sa_mtp.set_forward_fn(fn [mut mtp_probe] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		if inp.is_prefill {
+			return scheduler.ForwardVerifyOutput{
+				next_token: u32(500)
+				mtp_tokens: [u32(501), 502, 503, 504, 505, 506]
+			}
+		}
+		mtp_probe.draft_lens << inp.draft_tokens.len
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: inp.draft_tokens.len
+			next_token:     u32(600)
+			mtp_tokens:     [u32(601), 602, 603, 604, 605, 606]
+		}
+	})
+	_ = sa_mtp.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  [u32(10), 11, 12, 13, 14, 15, 16, 17]
+		max_new_tokens: 32
+	}) or {
+		assert false, 'mtp submit failed: ${err}'
+		return
+	}
+	_ = sa_mtp.step_batch() or {
+		assert false, 'mtp prefill step failed: ${err}'
+		return
+	}
+	_ = sa_mtp.step_batch() or {
+		assert false, 'mtp decode step 1 failed: ${err}'
+		return
+	}
+	_ = sa_mtp.step_batch() or {
+		assert false, 'mtp decode step 2 failed: ${err}'
+		return
+	}
+	assert mtp_probe.draft_lens.len == 2
+	assert mtp_probe.draft_lens[1] < 6, 'expected MTP mode to remain throttled by ev_draft/adapt_k, got ${mtp_probe.draft_lens[1]}'
+}
+
+fn test_reset_dflash2_kv_safe_noop() {
+	mut m := model.Qwen4ExpModel{}
+	m.reset_dflash2_kv(-1)
+	m.reset_dflash2_kv(0)
+	assert !m.dflash.loaded
 }

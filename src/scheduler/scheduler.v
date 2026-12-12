@@ -2204,10 +2204,9 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					draft_tokens = st_cand.clone()
 				}
 			}
-			// SpeculationController online breakeven/width recommendation (deterministic when temp==0).
+			is_dflash := cfg.draft_mode == 'dflash'
 			if draft_tokens.len > 0 && !used_replay {
-				dflash_mode := cfg.draft_mode == 'dflash'
-				if !dflash_mode || (s.spec_ctrl.has_dflash && s.spec_ctrl.observations >= 8) {
+				if !is_dflash || (s.spec_ctrl.observations >= 16 && s.spec_ctrl.q.len > 0 && s.spec_ctrl.q[0] < 0.15) {
 					has_lkp := sm.draft.len > 0 || gs_cand.len > 0
 					lkp_len := if sm.draft.len > gs_cand.len { sm.draft.len } else { gs_cand.len }
 					spec_dec := if j.temperature == 0 {
@@ -2215,42 +2214,42 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					} else {
 						s.spec_ctrl.recommend(dec_n, has_lkp, lkp_len)
 					}
-					if spec_dec.policy == .plain {
-						if draft_tokens.len > 1 {
-							draft_tokens = draft_tokens[..1]
-						}
+					if spec_dec.policy == .plain && draft_tokens.len > 1 {
+						draft_tokens = draft_tokens[..1]
 					} else if spec_dec.draft_width > 0 && spec_dec.draft_width < draft_tokens.len {
 						draft_tokens = draft_tokens[..spec_dec.draft_width]
 					}
 				}
-			}
-			if s.ev_draft.enabled && draft_tokens.len > 0 && !used_replay {
-				opt_w := s.ev_draft.optimal_width(draft_tokens.len)
-				if opt_w < draft_tokens.len {
-					draft_tokens = draft_tokens[..opt_w]
-				}
-			}
-			if s.adapt_k_enabled && draft_tokens.len > 0 && !used_replay {
-				max_k := if draft_tokens.len > 8 { 8 } else { draft_tokens.len }
-				target_k := j.recommend_adapt_k(max_k)
-				if target_k > 0 && target_k < draft_tokens.len {
-					draft_tokens = draft_tokens[..target_k]
-				}
-			}
-			if s.ev_draft.enabled && s.smart_tree.enabled && draft_tokens.len > 0 && !used_replay {
-				mut keep := 1
-				mut p_acc := f32(1.0)
-				for d := 0; d < draft_tokens.len; d++ {
-					p_acc *= f32(s.ev_draft.cond_accept_prob(d))
-					if !s.smart_tree.should_expand(d, dec_n, p_acc) {
-						break
+				if !is_dflash {
+					if s.ev_draft.enabled {
+						opt_w := s.ev_draft.optimal_width(draft_tokens.len)
+						if opt_w < draft_tokens.len {
+							draft_tokens = draft_tokens[..opt_w]
+						}
 					}
-					if d + 1 > keep {
-						keep = d + 1
+					if s.adapt_k_enabled && draft_tokens.len > 0 {
+						max_k := if draft_tokens.len > 8 { 8 } else { draft_tokens.len }
+						target_k := j.recommend_adapt_k(max_k)
+						if target_k > 0 && target_k < draft_tokens.len {
+							draft_tokens = draft_tokens[..target_k]
+						}
 					}
-				}
-				if keep < draft_tokens.len {
-					draft_tokens = draft_tokens[..keep]
+					if s.ev_draft.enabled && s.smart_tree.enabled && draft_tokens.len > 0 {
+						mut keep := 1
+						mut p_acc := f32(1.0)
+						for d := 0; d < draft_tokens.len; d++ {
+							p_acc *= f32(s.ev_draft.cond_accept_prob(d))
+							if !s.smart_tree.should_expand(d, dec_n, p_acc) {
+								break
+							}
+							if d + 1 > keep {
+								keep = d + 1
+							}
+						}
+						if keep < draft_tokens.len {
+							draft_tokens = draft_tokens[..keep]
+						}
+					}
 				}
 			}
 			// Cap speculative draft_tokens.len to remaining_budget, ctx_limit, and reserved_pages.

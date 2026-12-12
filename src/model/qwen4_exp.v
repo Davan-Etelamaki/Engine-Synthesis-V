@@ -571,6 +571,7 @@ pub:
 	tree_mask           []u16
 	image_spans         []ImageEmbedSpan
 	verify_draft_tokens []i32
+	dflash_active       bool = true
 }
 
 pub struct ForwardResult {

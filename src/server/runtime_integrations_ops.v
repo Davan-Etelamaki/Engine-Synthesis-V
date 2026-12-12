@@ -288,3 +288,23 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 
 	return json_resp(.ok, '{"cmd_ok":${cmd_ok},"psi_some_avg10":${psi.some_avg10:.2f},"throttle":${throttle},"parked":${parked},"faults_contained":${rstats.total_faults},"free_boundary":${free_boundary},"preemption_debt":${debt},"ctrl_exec":${ctrl_exec},"pub_seq":${pub_seq},"got_slot":${got_slot},"topo_ok":${topo_ok},"sup_shut":${sup_shut},"reclaimed_orphans":${reclaimed_orphans},"sparse_enable":${sbg.requires_block_ranking},"free_b0":${free_b0},"view_b0":${view_b0},"ctr_val":${ctr_val},"ctr_lbl":${jstr(ctr_lbl)},"oracle_violations":${oracle_violations}}')
 }
+
+fn (mut m ServerMetrics) record_step_us_ema(fwd_us f64, commit_us f64, aux_us f64, draft_us f64) {
+	m.mu.@lock()
+	m.step_fwd_us = if m.step_fwd_us <= 0 { fwd_us } else { m.step_fwd_us * 0.8 + fwd_us * 0.2 }
+	m.step_commit_us = if m.step_commit_us <= 0 { commit_us } else { m.step_commit_us * 0.8 + commit_us * 0.2 }
+	m.step_aux_us = if m.step_aux_us <= 0 { aux_us } else { m.step_aux_us * 0.8 + aux_us * 0.2 }
+	m.step_draft_us = if m.step_draft_us <= 0 { draft_us } else { m.step_draft_us * 0.8 + draft_us * 0.2 }
+	m.mu.unlock()
+}
+
+fn (mut m ServerMetrics) sync_dflash_metrics(d &model.DFlashDrafter) {
+	m.mu.@lock()
+	m.dflash_drafts_total = d.total_drafts
+	m.dflash_trimmed_tokens_total = d.trimmed_tokens
+	m.dflash_ctx_kv_appends_total = d.ctx_kv_appends
+	if d.total_drafts > 0 {
+		m.dflash_avg_draft_us = d.total_draft_us / f64(d.total_drafts)
+	}
+	m.mu.unlock()
+}

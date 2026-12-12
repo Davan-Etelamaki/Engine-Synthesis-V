@@ -1325,6 +1325,13 @@ es_status_t es_sample_top_k_p_raw_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_argmax_f16_rows(
+    const void* logits_f16, int32_t* d_out_tokens,
+    int32_t rows, int32_t vocab_size, es_stream_t stream) {
+    (void)logits_f16; (void)d_out_tokens; (void)rows; (void)vocab_size; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_qsa_stage_and_pool_v2(
     const void* k_new, void* k_pooled_minmax, const int32_t* d_seqlens, const int32_t* d_slots,
     int32_t bsz, int32_t new_tokens, int32_t max_blocks,
