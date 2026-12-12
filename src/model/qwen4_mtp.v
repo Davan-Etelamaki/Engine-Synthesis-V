@@ -372,11 +372,14 @@ fn (mut m Qwen4ExpModel) sync_slot_supp_blocks_dev(slot int) (&i32, &i32) {
 }
 
 fn (mut m Qwen4ExpModel) ensure_draft_lm32k(hidden_dim int, vocab_size int) bool {
+	if !m.cfg.draft_lm_32k_enabled {
+		return false
+	}
 	if m.mtp_head.draft_lm32k_w_i8 != unsafe { nil } && m.mtp_head.draft_lm32k_sc_f16 != unsafe { nil }
 		&& m.mtp_head.draft_lm32k_ids != unsafe { nil } && m.mtp_head.draft_lm32k_lm_w == m.act.lm_head_w {
 		return true
 	}
-	if !m.cfg.draft_lm_32k_enabled || !m.act.lm_head_exl3 || m.act.lm_head_w == unsafe { nil }
+	if !m.act.lm_head_exl3 || m.act.lm_head_w == unsafe { nil }
 		|| m.mtp_head.draft_lm32k_tried || !cuda.is_cuda_enabled() || m.device_arena.dry_run
 		|| hidden_dim <= 0 || (hidden_dim & 127) != 0 || vocab_size < draft_lm32k_vocab {
 		return false

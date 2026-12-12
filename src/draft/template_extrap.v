@@ -3,68 +3,62 @@ module draft
 import contracts
 
 const tpl_slot_sentinel = u32(0xFFFFFFFF)
-const tpl_max_window = 512
-const tpl_max_lines = 16
-const tpl_max_period = 6
-const tpl_max_future_periods = 12
+const tpl_hex_sentinel = u32(0xFFFFFFFE)
+const tpl_max_window = 1536
+const tpl_max_lines = 48
+const tpl_max_period = 16
+const tpl_max_future_periods = 24
 const tpl_max_digits = 12
 
-// DigitVocabMap holds single-digit ('0'..'9') and control token IDs resolved once
+// DigitVocabMap holds single-digit ('0'..'9'), hex, and control token IDs resolved once
 // from the loaded tokenizer vocabulary for zero-allocation numeric template extrapolation.
 pub struct DigitVocabMap {
 pub:
-	digit_toks  [10]u32
+	digit_toks   [10]u32
 	tok_to_digit map[u32]int
-	tok_to_int  map[u32]i64
-	int_to_tok  map[i64]u32
-	newline_tok u32
-	minus_tok   u32
-	hash_tok    u32
-	has_minus   bool
-	has_hash    bool
-	ready       bool
+	tok_to_int   map[u32]i64
+	int_to_tok   map[i64]u32
+	is_hex_tok   map[u32]bool
+	newline_tok  u32
+	minus_tok    u32
+	hash_tok     u32
+	has_minus    bool
+	has_hash     bool
+	ready        bool
 }
 
 pub struct TemplateProposal {
 pub:
-	draft           []u32
-	matched_periods int
-	slot_count      int
-	period_len      int
-	source          string
+	draft             []u32
+	matched_periods   int
+	slot_count        int
+	period_len        int
+	has_nonconst_slot bool
+	source            string
 }
 
 pub struct TemplateExtrapolator {
 pub mut:
 	streak         int
-	cap            int = 15
+	cap            int = 63
 	hits           u64
 	total_proposed u64
 	total_accepted u64
 }
 
-fn new_digit_vocab_map(digit_toks [10]u32, newline_tok u32, minus_tok u32, hash_tok u32) DigitVocabMap {
-	mut t2d := map[u32]int{}
-	mut t2i := map[u32]i64{}
-	mut i2t := map[i64]u32{}
-	for d in 0 .. 10 {
-		tid := digit_toks[d]
-		t2d[tid] = d
-		t2i[tid] = i64(d)
-		i2t[i64(d)] = tid
+fn is_pure_ascii_hex(s string) bool {
+	if s.len == 0 || s.len > 6 {
+		return false
 	}
-	return DigitVocabMap{
-		digit_toks:   digit_toks
-		tok_to_digit: t2d
-		tok_to_int:   t2i
-		int_to_tok:   i2t
-		newline_tok:  newline_tok
-		minus_tok:    minus_tok
-		hash_tok:     hash_tok
-		has_minus:    minus_tok != 0
-		has_hash:     hash_tok != 0
-		ready:        true
+	for ch in s.bytes() {
+		is_d := ch >= `0` && ch <= `9`
+		is_lo := ch >= `a` && ch <= `f`
+		is_hi := ch >= `A` && ch <= `F`
+		if !is_d && !is_lo && !is_hi {
+			return false
+		}
 	}
+	return true
 }
 
 pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap {
@@ -76,6 +70,7 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 	mut t2d := map[u32]int{}
 	mut t2i := map[u32]i64{}
 	mut i2t := map[i64]u32{}
+	mut hex_tok := map[u32]bool{}
 	mut newline_tok := u32(0)
 	mut has_nl := false
 	mut minus_tok := u32(0)
@@ -88,6 +83,9 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 			continue
 		}
 		tid := u32(id_i)
+		if is_pure_ascii_hex(s) {
+			hex_tok[tid] = true
+		}
 		if s.len == 1 {
 			b := s[0]
 			if b >= `0` && b <= `9` {
@@ -139,6 +137,7 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 		tok_to_digit: t2d
 		tok_to_int:   t2i
 		int_to_tok:   i2t
+		is_hex_tok:   hex_tok
 		newline_tok:  newline_tok
 		minus_tok:    minus_tok
 		hash_tok:     hash_tok
@@ -148,16 +147,37 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 	}
 }
 
-pub fn (mut te TemplateExtrapolator) try_propose_gated(tokens []u32, dmap &DigitVocabMap, mtp_cand []u32, eff_replay_max int) []u32 {
-	tpl_cap := if te.streak >= 1 { contracts.snap_replay_width_to_bucket(te.cap, eff_replay_max) } else { 31 }
+fn leading_match_len(a []u32, b []u32) int {
+	lim := if a.len < b.len { a.len } else { b.len }
+	mut n := 0
+	for n < lim && a[n] == b[n] {
+		n++
+	}
+	return n
+}
+
+pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap &DigitVocabMap, mtp_cand []u32, replay_draft []u32, used_replay bool, full_copy_streak int, eff_replay_max int) []u32 {
+	cold_cap := if eff_replay_max < 63 { eff_replay_max } else { 63 }
+	tpl_cap := if te.streak >= 1 {
+		contracts.snap_replay_width_to_bucket(te.cap, eff_replay_max)
+	} else {
+		cold_cap
+	}
 	tp := te.propose(tokens, dmap, tpl_cap)
 	if tp.draft.len < 6 {
 		return []u32{}
 	}
-	ok := te.streak >= 1
-		|| (mtp_cand.len >= 1 && tp.draft[0] == mtp_cand[0]
-			&& (tp.matched_periods >= 3 || mtp_cand.len < 2 || tp.draft[1] == mtp_cand[1]))
-		|| (mtp_cand.len == 0 && tp.matched_periods >= 3)
+	tpl_agree := leading_match_len(tp.draft, mtp_cand)
+	sam_agree := if used_replay { leading_match_len(replay_draft, mtp_cand) } else { 0 }
+	ok := if !used_replay {
+		te.streak >= 1
+			|| (mtp_cand.len >= 1 && tpl_agree >= 1
+				&& (tp.matched_periods >= 3 || mtp_cand.len < 2 || tpl_agree >= 2))
+			|| (mtp_cand.len == 0 && tp.matched_periods >= 3)
+	} else {
+		tp.has_nonconst_slot && full_copy_streak < 2
+			&& (te.streak >= 1 || (mtp_cand.len >= 2 && tpl_agree > sam_agree && tpl_agree >= 2))
+	}
 	if !ok {
 		return []u32{}
 	}
@@ -176,7 +196,7 @@ pub fn (mut te TemplateExtrapolator) observe(proposed int, accepted int, max_tok
 		te.cap = contracts.next_replay_ladder_width(te.cap, max_tokens)
 	} else if accepted < 4 || accepted * 5 < proposed * 2 {
 		te.streak = 0
-		te.cap = 15
+		te.cap = 63
 	}
 }
 
@@ -185,6 +205,7 @@ struct ParsedTemplateBlock {
 	vals     []i64
 	widths   []int
 	zpad     []bool
+	hex_runs [][]u32
 }
 
 fn decompose_template_block(block []u32, dmap &DigitVocabMap) ParsedTemplateBlock {
@@ -192,22 +213,27 @@ fn decompose_template_block(block []u32, dmap &DigitVocabMap) ParsedTemplateBloc
 	mut vals := []i64{}
 	mut widths := []int{}
 	mut zpad := []bool{}
+	mut hex_runs := [][]u32{}
 	mut i := 0
 	for i < block.len {
 		tid := block[i]
-		// Skip hex color literals directly following '#' so '#05010f' stays literal.
+		// Capture hex color payload following '#' as a wildcard slot so varying '#hex' colors
+		// still match the surrounding template skeleton cleanly.
 		if dmap.has_hash && tid == dmap.hash_tok {
 			skel << tid
 			i++
-			mut hex_skip := 0
-			for i < block.len && hex_skip < 8 {
-				if block[i] in dmap.tok_to_digit {
-					skel << block[i]
+			mut hrun := []u32{}
+			for i < block.len && hrun.len < 6 {
+				if dmap.is_hex_tok[block[i]] {
+					hrun << block[i]
 					i++
-					hex_skip++
 				} else {
 					break
 				}
+			}
+			if hrun.len > 0 {
+				skel << tpl_hex_sentinel
+				hex_runs << hrun
 			}
 			continue
 		}
@@ -215,7 +241,6 @@ fn decompose_template_block(block []u32, dmap &DigitVocabMap) ParsedTemplateBloc
 		mut dig_start := i
 		if dmap.has_minus && tid == dmap.minus_tok && i + 1 < block.len
 			&& block[i + 1] in dmap.tok_to_digit {
-			// Only treat '-' as negative sign when not immediately preceded by a digit or slot.
 			prev_is_num := skel.len > 0
 				&& (skel[skel.len - 1] == tpl_slot_sentinel || skel[skel.len - 1] in dmap.tok_to_digit)
 			if !prev_is_num {
@@ -252,6 +277,7 @@ fn decompose_template_block(block []u32, dmap &DigitVocabMap) ParsedTemplateBloc
 		vals:     vals
 		widths:   widths
 		zpad:     zpad
+		hex_runs: hex_runs
 	}
 }
 
@@ -314,6 +340,161 @@ fn concat_lines(lines [][]u32, from int, count int) []u32 {
 	return out
 }
 
+fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVocabMap, eff_cap int) (TemplateProposal, bool) {
+	max_k := lines.len / period
+	if max_k < 2 {
+		return TemplateProposal{}, false
+	}
+	k_lim := if max_k > 6 { 6 } else { max_k }
+	last_start := lines.len - period
+	last_blk := decompose_template_block(concat_lines(lines, last_start, period), dmap)
+	if last_blk.skeleton.len < 6 {
+		return TemplateProposal{}, false
+	}
+	mut matched_blocks := [last_blk]
+	for b_i := 1; b_i < k_lim; b_i++ {
+		st_i := lines.len - (b_i + 1) * period
+		blk := decompose_template_block(concat_lines(lines, st_i, period), dmap)
+		if blk.skeleton == last_blk.skeleton && blk.vals.len == last_blk.vals.len
+			&& blk.hex_runs.len == last_blk.hex_runs.len {
+			matched_blocks << blk
+		} else {
+			break
+		}
+	}
+	if matched_blocks.len < 2 {
+		return TemplateProposal{}, false
+	}
+	k := matched_blocks.len
+	mut chrono := []ParsedTemplateBlock{cap: k}
+	for ci := k - 1; ci >= 0; ci-- {
+		chrono << matched_blocks[ci]
+	}
+	n_slots := last_blk.vals.len
+	mut slot_preds := [][]i64{len: n_slots}
+	mut slot_ok := []bool{len: n_slots}
+	mut const_slots := 0
+	mut has_nonconst := false
+	for s in 0 .. n_slots {
+		mut s_vals := []i64{cap: k}
+		for ci in 0 .. k {
+			s_vals << chrono[ci].vals[s]
+		}
+		pr := predict_poly_progression(s_vals, tpl_max_future_periods)
+		if pr.detected {
+			slot_preds[s] = pr.predictions
+			slot_ok[s] = true
+			if pr.degree == 0 {
+				const_slots++
+			} else {
+				has_nonconst = true
+			}
+		}
+	}
+	for s in 0 .. n_slots {
+		if slot_ok[s] || k != 2 {
+			continue
+		}
+		step := chrono[1].vals[s] - chrono[0].vals[s]
+		if step != 0 && step >= -1000 && step <= 1000
+			&& (const_slots >= 1 || last_blk.skeleton.len >= 10) {
+			mut preds := []i64{cap: tpl_max_future_periods}
+			mut cur := chrono[1].vals[s]
+			for _ in 0 .. tpl_max_future_periods {
+				cur += step
+				preds << cur
+			}
+			slot_preds[s] = preds
+			slot_ok[s] = true
+			has_nonconst = true
+		}
+	}
+	n_hex := last_blk.hex_runs.len
+	mut hex_ok := []bool{len: n_hex, init: true}
+	for h in 0 .. n_hex {
+		ref_run := chrono[0].hex_runs[h]
+		for ci in 1 .. k {
+			if chrono[ci].hex_runs[h] != ref_run {
+				hex_ok[h] = false
+				break
+			}
+		}
+	}
+	mut all_ok := true
+	for ok in slot_ok {
+		if !ok {
+			all_ok = false
+			break
+		}
+	}
+	if all_ok {
+		for ok in hex_ok {
+			if !ok {
+				all_ok = false
+				break
+			}
+		}
+	}
+	target_len := eff_cap + cur_partial.len
+	mut out := []u32{cap: target_len + 32}
+	n_emit := if all_ok { tpl_max_future_periods } else { 1 }
+	for fi in 0 .. n_emit {
+		mut s_idx := 0
+		mut h_idx := 0
+		mut stopped := false
+		for tok in last_blk.skeleton {
+			if tok == tpl_slot_sentinel {
+				if !slot_ok[s_idx] {
+					stopped = true
+					break
+				}
+				pv := slot_preds[s_idx][fi]
+				if !encode_int_to_digit_tokens(pv, last_blk.widths[s_idx],
+					last_blk.zpad[s_idx], dmap, mut out) {
+					stopped = true
+					break
+				}
+				s_idx++
+			} else if tok == tpl_hex_sentinel {
+				if !hex_ok[h_idx] {
+					stopped = true
+					break
+				}
+				out << last_blk.hex_runs[h_idx]
+				h_idx++
+			} else {
+				out << tok
+			}
+			if out.len >= target_len {
+				break
+			}
+		}
+		if stopped || out.len >= target_len {
+			break
+		}
+	}
+	if cur_partial.len > 0 {
+		if out.len <= cur_partial.len || out[..cur_partial.len] != cur_partial {
+			return TemplateProposal{}, false
+		}
+		out = out[cur_partial.len..].clone()
+	}
+	if out.len > eff_cap {
+		out = out[..eff_cap].clone()
+	}
+	if out.len < 6 {
+		return TemplateProposal{}, false
+	}
+	return TemplateProposal{
+		draft:             out
+		matched_periods:   k
+		slot_count:        n_slots
+		period_len:        period
+		has_nonconst_slot: has_nonconst
+		source:            'template'
+	}, all_ok
+}
+
 pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max_draft int) TemplateProposal {
 	if !dmap.ready || tokens.len < 8 || max_draft <= 0 {
 		return TemplateProposal{}
@@ -324,139 +505,43 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	}
 	lines, cur_partial := split_trailing_lines(tokens, dmap.newline_tok)
 	if lines.len >= 2 {
+		mut best_all_ok := TemplateProposal{}
+		mut best_all_ok_covered := 0
+		mut best_partial := TemplateProposal{}
 		for period in 1 .. tpl_max_period + 1 {
-			max_k := lines.len / period
-			if max_k < 2 {
+			prop, all_ok := evaluate_period(lines, cur_partial, period, dmap, eff_cap)
+			if prop.draft.len < 6 {
 				continue
 			}
-			k_lim := if max_k > 6 { 6 } else { max_k }
-			// Parse the most recent complete period block first.
-			last_start := lines.len - period
-			last_blk := decompose_template_block(concat_lines(lines, last_start, period), dmap)
-			if last_blk.skeleton.len < 6 {
-				continue
-			}
-			mut matched_blocks := [last_blk]
-			for b_i := 1; b_i < k_lim; b_i++ {
-				st_i := lines.len - (b_i + 1) * period
-				blk := decompose_template_block(concat_lines(lines, st_i, period), dmap)
-				if blk.skeleton == last_blk.skeleton && blk.vals.len == last_blk.vals.len {
-					matched_blocks << blk
-				} else {
-					break
+			covered := prop.period_len * prop.matched_periods
+			if all_ok && (period == 1 || prop.has_nonconst_slot) {
+				// Prefer the period that explains strictly more trailing lines (e.g. 2D 10-col
+				// row-wrap period=10 covers 20 lines vs period=1/2 covering only the last 10);
+				// break ties in favor of the smallest period (e.g. period=1 on a 1D list).
+				if covered > best_all_ok_covered {
+					best_all_ok = prop
+					best_all_ok_covered = covered
 				}
-			}
-			if matched_blocks.len < 2 {
-				continue
-			}
-			// Reverse into chronological order.
-			k := matched_blocks.len
-			mut chrono := []ParsedTemplateBlock{cap: k}
-			for ci := k - 1; ci >= 0; ci-- {
-				chrono << matched_blocks[ci]
-			}
-			n_slots := last_blk.vals.len
-			mut slot_preds := [][]i64{len: n_slots}
-			mut slot_ok := []bool{len: n_slots}
-			mut const_slots := 0
-			for s in 0 .. n_slots {
-				mut s_vals := []i64{cap: k}
-				for ci in 0 .. k {
-					s_vals << chrono[ci].vals[s]
-				}
-				pr := predict_poly_progression(s_vals, tpl_max_future_periods)
-				if pr.detected {
-					slot_preds[s] = pr.predictions
-					slot_ok[s] = true
-					if pr.degree == 0 {
-						const_slots++
-					}
-				}
-			}
-			// Allow 2-sample linear step when skeleton is rich or another slot is constant.
-			for s in 0 .. n_slots {
-				if slot_ok[s] || k != 2 {
-					continue
-				}
-				step := chrono[1].vals[s] - chrono[0].vals[s]
-				if step != 0 && step >= -1000 && step <= 1000
-					&& (const_slots >= 1 || last_blk.skeleton.len >= 10) {
-					mut preds := []i64{cap: tpl_max_future_periods}
-					mut cur := chrono[1].vals[s]
-					for _ in 0 .. tpl_max_future_periods {
-						cur += step
-						preds << cur
-					}
-					slot_preds[s] = preds
-					slot_ok[s] = true
-				}
-			}
-			mut all_slots_ok := true
-			for ok in slot_ok {
-				if !ok {
-					all_slots_ok = false
-					break
-				}
-			}
-			target_len := eff_cap + cur_partial.len
-			mut out := []u32{cap: target_len + 32}
-			n_emit := if all_slots_ok { tpl_max_future_periods } else { 1 }
-			for fi in 0 .. n_emit {
-				mut s_idx := 0
-				mut stopped := false
-				for tok in last_blk.skeleton {
-					if tok == tpl_slot_sentinel {
-						if !slot_ok[s_idx] {
-							stopped = true
-							break
-						}
-						pv := slot_preds[s_idx][fi]
-						if !encode_int_to_digit_tokens(pv, last_blk.widths[s_idx],
-							last_blk.zpad[s_idx], dmap, mut out) {
-							stopped = true
-							break
-						}
-						s_idx++
-					} else {
-						out << tok
-					}
-					if out.len >= target_len {
-						break
-					}
-				}
-				if stopped || out.len >= target_len {
-					break
-				}
-			}
-			if cur_partial.len > 0 {
-				if out.len <= cur_partial.len || out[..cur_partial.len] != cur_partial {
-					continue
-				}
-				out = out[cur_partial.len..].clone()
-			}
-			if out.len > eff_cap {
-				out = out[..eff_cap].clone()
-			}
-			if out.len >= 6 {
-				return TemplateProposal{
-					draft:           out
-					matched_periods: k
-					slot_count:      n_slots
-					period_len:      period
-					source:          'template'
-				}
+			} else if best_partial.draft.len == 0 {
+				best_partial = prop
 			}
 		}
+		if best_all_ok.draft.len >= 6 {
+			return best_all_ok
+		}
+		if best_partial.draft.len >= 6 {
+			return best_partial
+		}
 	}
-	// Fallback: inline polynomial numeric sequence via session_patterns.draft_numeric_tokens.
 	num_draft := draft_numeric_tokens(tokens, dmap.tok_to_int, dmap.int_to_tok, eff_cap)
 	if num_draft.len >= 4 {
 		return TemplateProposal{
-			draft:           num_draft
-			matched_periods: 2
-			slot_count:      1
-			period_len:      1
-			source:          'numeric'
+			draft:             num_draft
+			matched_periods:   2
+			slot_count:        1
+			period_len:        1
+			has_nonconst_slot: true
+			source:            'numeric'
 		}
 	}
 	return TemplateProposal{}

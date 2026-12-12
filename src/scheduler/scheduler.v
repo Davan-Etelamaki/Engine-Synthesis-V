@@ -2176,9 +2176,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			draft_tokens = merged.tokens
 			used_replay = merged.used_replay
 			draft_source = merged.source
-			if (!used_replay || (j.bandit.full_copy_streak == 0 && !sticky_relock && replay_matched < 24))
-				&& s.digit_vocab_map.ready && cfg.suffix_replay_enabled {
-				tpl_draft := j.tpl_extrap.try_propose_gated(j.tokens, &s.digit_vocab_map, mtp_cand, eff_replay_max)
+			if s.digit_vocab_map.ready && cfg.suffix_replay_enabled {
+				tpl_draft := j.tpl_extrap.try_propose_over_replay(j.tokens, &s.digit_vocab_map, mtp_cand, draft_tokens, used_replay, j.bandit.full_copy_streak, eff_replay_max)
 				if tpl_draft.len > 0 {
 					draft_tokens, used_replay, used_template, draft_source = tpl_draft.clone(), true, true, .replay
 					s.template_hits++
@@ -2288,6 +2287,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			use_partial_kv: use_partial
 			partial_kv_ratio: if use_partial { s.spec_pv.partial_kv_ratio } else { f32(1.0) }
 			skip_mtp: skip_mtp || job_bypass_mtp
+				|| (used_template && j.tpl_extrap.streak >= 1)
 				|| (used_replay && cfg.replay_skip_mtp
 					&& (j.bandit.full_copy_streak >= 1 || replay_matched >= 16))
 		}

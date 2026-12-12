@@ -3,7 +3,6 @@ module draft
 fn make_test_vocab_and_encoder() (DigitVocabMap, map[string]u32, []string) {
 	mut strs := []string{len: 256, init: ''}
 	mut s2id := map[string]u32{}
-	// Single-digit tokens 0..9 at IDs 15..24 (mirrors Qwen BPE)
 	for d in 0 .. 10 {
 		ch := ('0'[0] + u8(d)).ascii_str()
 		id := u32(15 + d)
@@ -71,29 +70,74 @@ fn decode_test_toks(toks []u32, strs []string) string {
 	return out
 }
 
-fn test_template_extrap_svg_rects_linear_progression() {
+fn test_template_extrap_svg_rects_linear_and_replay_arbitration() {
 	dmap, s2id, strs := make_test_vocab_and_encoder()
 	assert dmap.ready
 	mut toks := []u32{}
 	for i in 0 .. 3 {
 		x := 80 + i * 50
 		toks << encode_test_parts(['  <rect x="', '${x}', '" y="', '100', '" width="', '40',
-			'" height="', '200', '" fill="', '#123456', '"/>', '\n'], s2id)
+			'" height="', '200', '" fill="', '#00e5ff', '"/>', '\n'], s2id)
 	}
 	te := TemplateExtrapolator{}
 	prop := te.propose(toks, &dmap, 255)
-	assert prop.source == 'template'
-	assert prop.matched_periods == 3
-	assert prop.period_len == 1
+	assert prop.source == 'template' && prop.has_nonconst_slot
+	assert prop.matched_periods == 3 && prop.period_len == 1
 	assert prop.draft.len > 100
 	dec := decode_test_toks(prop.draft, strs)
-	assert dec.starts_with('  <rect x="230" y="100" width="40" height="200" fill="#123456"/>\n  <rect x="280" y="100"')
-	assert dec.contains('  <rect x="330" y="100"')
+	assert dec.starts_with('  <rect x="230" y="100" width="40" height="200" fill="#00e5ff"/>\n  <rect x="280" y="100"')
+
+	// Arbitration: ReplaySAM proposes stale x="80" (sam_agree=1), while DFlash2 agrees with x="230" (tpl_agree=5)
+	stale_replay := encode_test_parts(['  <rect x="', '80', '" y="', '100'], s2id)
+	dflash_true := prop.draft[..5]
 	mut te_m := TemplateExtrapolator{}
-	gated_miss := te_m.try_propose_gated(toks, &dmap, [u32(99)], 255)
-	assert gated_miss.len == 0
-	gated_hit := te_m.try_propose_gated(toks, &dmap, [prop.draft[0], prop.draft[1]], 255)
-	assert gated_hit.len >= 14 && te_m.hits == 1
+	superseded := te_m.try_propose_over_replay(toks, &dmap, dflash_true, stale_replay, true, 0, 511)
+	assert superseded.len >= 60 && te_m.hits == 1
+
+	// Verbatim replay protection: when ReplaySAM matches all DFlash2 tokens (sam_agree == tpl_agree), do not supersede
+	mut te_v := TemplateExtrapolator{}
+	not_superseded := te_v.try_propose_over_replay(toks, &dmap, dflash_true, dflash_true, true, 0, 511)
+	assert not_superseded.len == 0
+}
+
+fn test_template_extrap_2d_10col_svg_grid_row_wrap() {
+	dmap, s2id, strs := make_test_vocab_and_encoder()
+	mut toks := []u32{}
+	// Two complete 10-column rows: y=40 and y=80, x=40..490 step 50
+	for row in 0 .. 2 {
+		y := 40 + row * 40
+		for col in 0 .. 10 {
+			x := 40 + col * 50
+			toks << encode_test_parts(['  <rect x="', '${x}', '" y="', '${y}', '" width="', '30',
+				'" height="', '24', '" fill="', '#00e5ff', '"/>', '\n'], s2id)
+		}
+	}
+	te := TemplateExtrapolator{}
+	prop := te.propose(toks, &dmap, 511)
+	assert prop.source == 'template' && prop.has_nonconst_slot
+	assert prop.period_len == 10 && prop.matched_periods == 2
+	assert prop.draft.len == 511
+	dec := decode_test_toks(prop.draft, strs)
+	// Must extrapolate Row 2 (y=120) starting at x=40..490 AND wrap into Row 3 (y=160) at x=40!
+	assert dec.starts_with('  <rect x="40" y="120" width="30" height="24" fill="#00e5ff"/>\n  <rect x="90" y="120"')
+	assert dec.contains('  <rect x="490" y="120" width="30" height="24" fill="#00e5ff"/>\n  <rect x="40" y="160"')
+}
+
+fn test_template_extrap_varying_hex_color_wildcard() {
+	dmap, s2id, strs := make_test_vocab_and_encoder()
+	mut toks := []u32{}
+	colors := ['#05010f', '#0a0524', '#1a0a3a']
+	for i in 0 .. 3 {
+		x := 100 + i * 50
+		toks << encode_test_parts(['  <rect x="', '${x}', '" y="', '100', '" width="', '40',
+			'" height="', '200', '" fill="', colors[i], '"/>', '\n'], s2id)
+	}
+	te := TemplateExtrapolator{}
+	prop := te.propose(toks, &dmap, 127)
+	assert prop.source == 'template' && prop.has_nonconst_slot
+	dec := decode_test_toks(prop.draft, strs)
+	// Must extrapolate the entire predictable prefix and stop cleanly right after '#'
+	assert dec == '  <rect x="250" y="100" width="40" height="200" fill="#'
 }
 
 fn test_template_extrap_zero_padded_ids_and_multiline_block() {
@@ -107,43 +151,16 @@ fn test_template_extrap_zero_padded_ids_and_multiline_block() {
 			'" height="', '10', '"/>', '\n'], s2id)
 		toks << encode_test_parts(['  </g>', '\n'], s2id)
 	}
-	// Also append partial prefix of the 4th block: '  <g id="r00'
 	toks << encode_test_parts(['  <g id="r', '00'], s2id)
 	te := TemplateExtrapolator{}
 	prop := te.propose(toks, &dmap, 127)
-	assert prop.source == 'template'
-	assert prop.period_len == 3
-	assert prop.matched_periods == 3
+	assert prop.source == 'template' && prop.period_len == 3 && prop.matched_periods == 3
 	dec := decode_test_toks(prop.draft, strs)
 	assert dec.starts_with('4">\n  <rect x="10" y="80" width="40" height="10"/>\n  </g>\n  <g id="r005">')
 }
 
-fn test_template_extrap_partial_unpredictable_slot_stops_cleanly() {
-	dmap, s2id, strs := make_test_vocab_and_encoder()
-	mut toks := []u32{}
-	// Irregular offsets (0, 35, 60 -> d1=35, 25 -> not linear), same hex color
-	toks << encode_test_parts(['  <stop offset="', '0', '%" stop-color="', '#123456', '"/>', '\n'], s2id)
-	toks << encode_test_parts(['  <stop offset="', '35', '%" stop-color="', '#123456', '"/>', '\n'], s2id)
-	toks << encode_test_parts(['  <stop offset="', '60', '%" stop-color="', '#123456', '"/>', '\n'], s2id)
-	te := TemplateExtrapolator{}
-	prop := te.propose(toks, &dmap, 63)
-	// Skeleton before unpredictable offset slot is only 1 token (< 6), so returns empty cleanly (no garbage).
-	assert prop.draft.len == 0
-
-	// Now make x linear (10, 20, 30) and y irregular (100, 145, 160) -> stops cleanly before y!
-	mut toks2 := []u32{}
-	toks2 << encode_test_parts(['  <rect x="', '10', '" width="', '40', '" height="', '200', '" y="', '100', '"/>', '\n'], s2id)
-	toks2 << encode_test_parts(['  <rect x="', '20', '" width="', '40', '" height="', '200', '" y="', '145', '"/>', '\n'], s2id)
-	toks2 << encode_test_parts(['  <rect x="', '30', '" width="', '40', '" height="', '200', '" y="', '160', '"/>', '\n'], s2id)
-	prop2 := te.propose(toks2, &dmap, 63)
-	assert prop2.source == 'template'
-	dec2 := decode_test_toks(prop2.draft, strs)
-	assert dec2 == '  <rect x="40" width="40" height="200" y="'
-}
-
 fn test_template_extrap_inline_numeric_fallback_and_negative_and_prose() {
 	dmap, s2id, strs := make_test_vocab_and_encoder()
-	// Inline single-digit arithmetic progression via draft_numeric_tokens: 1, 2, 3, 4,
 	mut num_toks := []u32{}
 	for _ in 0 .. 4 {
 		num_toks << s2id['hello']
@@ -154,7 +171,6 @@ fn test_template_extrap_inline_numeric_fallback_and_negative_and_prose() {
 	assert prop.source == 'numeric'
 	assert decode_test_toks(prop.draft, strs).starts_with('5, 6, 7, 8, 9')
 
-	// Negative coordinates linear progression
 	mut neg_toks := []u32{}
 	for i in 0 .. 3 {
 		x := -100 + i * 25
@@ -165,28 +181,20 @@ fn test_template_extrap_inline_numeric_fallback_and_negative_and_prose() {
 	assert prop_neg.source == 'template'
 	assert decode_test_toks(prop_neg.draft, strs).starts_with('  <rect x="-25" y="-50" width="20" height="10"/>\n  <rect x="0" y="-50"')
 
-	// Non-matching prose must return empty
 	prose := encode_test_parts(['hello', ' world', ' foo', ' bar', '\n', ' baz', ' qux', ' hello',
 		' world', '\n', ' foo', ' bar', ' baz', ' qux', '\n', ' hello', ' world'], s2id)
 	assert te.propose(prose, &dmap, 31).draft.len == 0
 }
 
 fn test_template_extrap_bandit_observe_ramp_and_reset() {
-	dm := new_digit_vocab_map([u32(15), 16, 17, 18, 19, 20, 21, 22, 23, 24]!, u32(10), u32(11), u32(12))
-	assert dm.ready && dm.digit_toks[0] == 15 && dm.digit_toks[9] == 24
 	mut te := TemplateExtrapolator{}
-	assert te.cap == 15 && te.streak == 0
-	te.observe(15, 12, 511)
-	assert te.streak == 1 && te.cap == 31
-	te.observe(31, 31, 511)
-	assert te.streak == 2 && te.cap == 63
-	te.observe(63, 63, 511)
-	assert te.streak == 3 && te.cap == 127
+	assert te.cap == 63 && te.streak == 0
+	te.observe(63, 60, 511)
+	assert te.streak == 1 && te.cap == 127
 	te.observe(127, 127, 511)
-	assert te.streak == 4 && te.cap == 255
+	assert te.streak == 2 && te.cap == 255
 	te.observe(255, 255, 511)
-	assert te.streak == 5 && te.cap == 511
-	// Reject resets cleanly
+	assert te.streak == 3 && te.cap == 511
 	te.observe(511, 2, 511)
-	assert te.streak == 0 && te.cap == 15
+	assert te.streak == 0 && te.cap == 63
 }

@@ -792,7 +792,7 @@ pub fn (b &ReplayBandit) target_width(cfg ReplayConfig, matched int, n_replay_ro
 		ramp_initial_cap(eff_r, matched, cfg.ramp_cap)
 	}
 	if cfg.anchor_chunk {
-		match_cap := matched * 4
+		match_cap := if b.full_copy_streak >= 1 && matched >= 64 { matched * 8 } else { matched * 4 }
 		if w > match_cap {
 			w = match_cap
 		}
