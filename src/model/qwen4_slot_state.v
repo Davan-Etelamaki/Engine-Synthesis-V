@@ -806,18 +806,64 @@ pub fn (mut m Qwen4ExpModel) append_dflash2_context_kv(slot_ids []i32, ring_pos 
 	}
 }
 
-pub fn (mut m Qwen4ExpModel) propose_dflash2_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32) !DFlashChainResult {
-	if !m.dflash_ready() {
-		return error('propose_dflash2_block: drafter not GPU-ready')
+pub fn should_use_nvfp4_paged_prefill_gqa_tc(is_prefill bool, use_wide_fa2 bool, start_pos int, bsz int, head_dim int, num_q_heads int, num_kv_heads int, has_bt bool, cuda_on bool) bool {
+	return (is_prefill || use_wide_fa2) && start_pos > 0 && bsz == 1 && head_dim <= 256
+		&& num_kv_heads > 0 && (num_q_heads % num_kv_heads) == 0 && (num_q_heads / num_kv_heads) <= 8
+		&& has_bt && cuda_on
+}
+
+pub fn can_use_cuda_graph_for_rows(rows int, bsz int, bucket int, is_tree_verify bool, dry_run bool, has_images bool, prof_active bool, async_attn bool, use_cuda_graph bool, is_prefill bool, ple_loaded bool, ple_gpu_ready bool, has_candidates bool) bool {
+	return !dry_run && !has_images && (!is_tree_verify || rows <= 16) && !prof_active && !async_attn
+		&& use_cuda_graph && !is_prefill && bucket > 0 && (!ple_loaded || ple_gpu_ready)
+		&& !has_candidates && ((rows == bsz && rows >= 1 && rows <= bucket && rows <= 8)
+		|| (bsz == 1 && rows > 1 && rows <= bucket && rows <= 16))
+}
+
+pub fn graph_bucket_slot_key(bsz int, rows int, ple_loaded bool, slot0 int) int {
+	return if bsz == 1 && rows > 1 && ple_loaded && slot0 != 0 { slot0 } else { 0 }
+}
+
+pub fn build_verify_tree_from_parents(root_tok u32, draft_toks []u32, draft_parents []i32, base_pos int) ([]u32, []i32, []i32, []u16) {
+	if draft_parents.len == 0 || draft_parents.len != draft_toks.len {
+		alt_d1 := if draft_toks.len > 1 { draft_toks[1] } else { u32(0) }
+		return build_compact_verify_tree(root_tok, draft_toks, alt_d1, base_pos)
 	}
+	n_draft := if draft_toks.len > 15 { 15 } else { draft_toks.len }
+	n_nodes := 1 + n_draft
+	mut toks := []u32{cap: n_nodes}
+	mut pos := []i32{cap: n_nodes}
+	mut parents := []i32{cap: n_nodes}
+	toks << root_tok
+	pos << i32(base_pos)
+	parents << i32(-1)
+	for i := 0; i < n_draft; i++ {
+		r := i + 1
+		p := if draft_parents[i] >= 0 && int(draft_parents[i]) < r { int(draft_parents[i]) } else { 0 }
+		toks << draft_toks[i]
+		parents << i32(p)
+		pos << pos[p] + 1
+	}
+	mut masks := []u16{len: n_nodes}
+	for r := 0; r < n_nodes; r++ {
+		mut bits := u16(1 << r)
+		mut p := int(parents[r])
+		for hops := 0; hops < n_nodes && p >= 0 && p < n_nodes; hops++ {
+			bits |= u16(1 << p)
+			p = int(parents[p])
+		}
+		masks[r] = bits
+	}
+	return toks, pos, parents, masks
+}
+
+fn (mut m Qwen4ExpModel) build_dflash_lm_head_fn() fn (voidptr, voidptr, int) ! {
 	hidden_dim := m.manifest.cfg.hidden_size
 	vocab_size := m.manifest.cfg.vocab_size
 	use_draft_32k := m.ensure_draft_lm32k(hidden_dim, vocab_size)
 		&& m.mtp_head.draft_lm32k_w_i8 != unsafe { nil }
 		&& m.mtp_head.draft_lm32k_sc_f16 != unsafe { nil }
 		&& m.mtp_head.draft_lm32k_ids != unsafe { nil }
-		&& m.mtp_head.draft_lm32k_n > 0
-		&& m.mtp_head.draft_lm32k_n <= vocab_size
+		&& m.mtp_head.draft_lm32k_n > 0 && m.mtp_head.draft_lm32k_n <= vocab_size
 		&& (m.dflash.logits_f16_buf != unsafe { nil } || !m.dflash.scratch_ready)
 	if use_draft_32k {
 		draft_w_i8 := m.mtp_head.draft_lm32k_w_i8
@@ -825,34 +871,33 @@ pub fn (mut m Qwen4ExpModel) propose_dflash2_block(root_tokens []i32, slot_ids [
 		draft_n := m.mtp_head.draft_lm32k_n
 		stream := m.streams.compute
 		m.dflash.set_draft_vocab_map(draft_n, m.mtp_head.draft_lm32k_ids)
-		lm_head_fn := fn [draft_w_i8, draft_sc_f16, hidden_dim, draft_n, stream] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
+		return fn [draft_w_i8, draft_sc_f16, hidden_dim, draft_n, stream] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
 			rc := cuda.dflash2_draft_lm_head_32k_f16(x_in, draft_w_i8, draft_sc_f16, out_f16,
 				i32(n_rows), i32(hidden_dim), i32(draft_n), stream)
 			if rc != 0 {
 				return error('dflash draft_lm_head_32k_f16 failed: rc=${rc}')
 			}
 		}
-		return m.dflash.forward_draft_block(root_tokens, slot_ids, ctx_lens, base_pos, m.act.embed_w,
-			lm_head_fn, root_tokens.len, m.streams.compute)
 	}
 	m.dflash.set_draft_vocab_map(0, unsafe { nil })
 	lm_lin := LinearTensor{
-		w:         m.act.lm_head_w
-		sc:        m.act.lm_head_sc
-		suh:       m.act.lm_head_suh
-		svh:       m.act.lm_head_svh
-		is_exl3:   m.act.lm_head_exl3
-		bpw:       m.act.lm_head_bpw
-		cb:        m.act.lm_head_cb
-		global_sc: m.act.lm_head_gsc
+		w: m.act.lm_head_w, sc: m.act.lm_head_sc, suh: m.act.lm_head_suh, svh: m.act.lm_head_svh
+		is_exl3: m.act.lm_head_exl3, bpw: m.act.lm_head_bpw, cb: m.act.lm_head_cb, global_sc: m.act.lm_head_gsc
 	}
 	m_ref := unsafe { &Qwen4ExpModel(m) }
-	lm_head_fn := fn [m_ref, lm_lin, hidden_dim, vocab_size] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
+	return fn [m_ref, lm_lin, hidden_dim, vocab_size] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
 		rc := m_ref.run_linear(x_in, lm_lin, out_f16, n_rows, hidden_dim, vocab_size)
 		if rc != 0 {
 			return error('dflash lm_head run_linear failed: rc=${rc}')
 		}
 	}
+}
+
+pub fn (mut m Qwen4ExpModel) propose_dflash2_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32) !DFlashChainResult {
+	if !m.dflash_ready() {
+		return error('propose_dflash2_block: drafter not GPU-ready')
+	}
+	lm_head_fn := m.build_dflash_lm_head_fn()
 	return m.dflash.forward_draft_block(root_tokens, slot_ids, ctx_lens, base_pos, m.act.embed_w,
 		lm_head_fn, root_tokens.len, m.streams.compute)
 }
@@ -861,27 +906,47 @@ pub fn (mut m Qwen4ExpModel) propose_dflash2_tree(root_token i32, slot_id i32, c
 	if !m.dflash_ready() {
 		return error('propose_dflash2_tree: drafter not GPU-ready')
 	}
-	lm_lin := LinearTensor{
-		w:         m.act.lm_head_w
-		sc:        m.act.lm_head_sc
-		suh:       m.act.lm_head_suh
-		svh:       m.act.lm_head_svh
-		is_exl3:   m.act.lm_head_exl3
-		bpw:       m.act.lm_head_bpw
-		cb:        m.act.lm_head_cb
-		global_sc: m.act.lm_head_gsc
+	lm_head_fn := m.build_dflash_lm_head_fn()
+	eff_bf := if branch_factor > 0 { branch_factor } else { 4 }
+	return m.dflash.forward_draft_tree(root_token, slot_id, ctx_len, base_pos, m.act.embed_w,
+		lm_head_fn, max_nodes, eff_bf, m.streams.compute)
+}
+
+pub fn (mut m Qwen4ExpModel) verify_dflash_tree_step(slot int, root_tok u32, draft_toks []u32, draft_parents []i32, base_pos int, block_table []i32, dry_run bool) !([]u32, u32, []i32) {
+	if !m.cfg.spec_tree_enabled || draft_toks.len < 2 {
+		return []u32{}, u32(0), []i32{}
 	}
-	hidden_dim := m.manifest.cfg.hidden_size
-	vocab_size := m.manifest.cfg.vocab_size
-	m_ref := unsafe { &Qwen4ExpModel(m) }
-	lm_head_fn := fn [m_ref, lm_lin, hidden_dim, vocab_size] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
-		rc := m_ref.run_linear(x_in, lm_lin, out_f16, n_rows, hidden_dim, vocab_size)
-		if rc != 0 {
-			return error('dflash lm_head run_linear failed: rc=${rc}')
+	if draft_parents.len == 0 {
+		return m.verify_mtp_tree_step(slot, root_tok, draft_toks, draft_toks[1], base_pos, block_table, dry_run)
+	}
+	toks, pos, parents, masks := build_verify_tree_from_parents(root_tok, draft_toks, draft_parents, base_pos)
+	m.snapshot_ple_slot(slot)
+	res := m.forward_step(ForwardBatch{
+		token_ids: toks, positions: pos, seq_lens: [i32(base_pos)], block_table: block_table
+		slot_ids: [i32(slot)], extra_tokens: toks.len, sample_last_n: toks.len, is_prefill: false
+		staged_gdn: m.cfg.gdn_staged, temperature: 0.0, top_k: 1, top_p: 1.0, rep_penalty: 1.0
+		dry_run: dry_run, use_cuda_graph: false, dflash_active: m.dflash_ready()
+		tree_parent_idx: parents, tree_mask: masks
+	})!
+	path, accepted, bonus := verify_tree_greedy(toks, parents, res.next_tokens)
+	m.commit_tree_verify_state_slot(slot, base_pos, path)!
+	if !dry_run && m.dflash_ready() && path.len > 0 {
+		tap_cap := dflash_effective_tap_cap(m.dflash.tap_cap_rows)
+		if m.dflash.tap_buf != unsafe { nil } && toks.len <= tap_cap {
+			n_taps := if m.dflash.cfg.target_layer_ids.len > 0 { m.dflash.cfg.target_layer_ids.len } else { 5 }
+			row_bytes := u64(n_taps) * u64(m.dflash.cfg.hidden_size) * 2
+			for i := 1; i < path.len; i++ {
+				src_r := int(path[i])
+				if src_r != i && src_r > 0 && src_r < tap_cap {
+					dst_ptr := unsafe { voidptr(u64(m.dflash.tap_buf) + u64(i) * row_bytes) }
+					src_ptr := unsafe { voidptr(u64(m.dflash.tap_buf) + u64(src_r) * row_bytes) }
+					_ = cuda.memcpy_async(dst_ptr, src_ptr, row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+				}
+			}
+			m.append_dflash2_context_kv([i32(slot)], [i32(base_pos)], path.len)!
 		}
 	}
-	return m.dflash.forward_draft_tree(root_token, slot_id, ctx_len, base_pos, m.act.embed_w,
-		lm_head_fn, max_nodes, branch_factor, m.streams.compute)
+	return accepted, bonus, path
 }
 
 pub fn (mut m Qwen4ExpModel) commit_ple_verify_slot(slot int, keep_n int, accepted_row int, accepted_toks []u32) ! {

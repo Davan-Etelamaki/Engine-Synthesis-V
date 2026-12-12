@@ -1,12 +1,11 @@
 #include "gdn_common.cuh"
+#include <atomic>
 
 namespace {
 
 constexpr int GDN_DEC_V_TILE = 32;
-constexpr int GDN_DEC_V_VEC4 = 8;   // 8 threads x 4 cols = 32 v-cols per CTA
 constexpr int GDN_DEC_K_THREADS = 32;
 constexpr int GDN_DEC_K_PER_THREAD = GDN_MAX_D / GDN_DEC_K_THREADS; // 4 rows/thread -> 16 floats/thread
-constexpr int GDN_DEC_NUM_WARPS = (GDN_DEC_V_VEC4 * GDN_DEC_K_THREADS) / 32; // 8 warps
 constexpr int GDN_QK_DONE_CAP = 1024;
 constexpr int GDN_VHEAD_DONE_CAP = 512;
 constexpr float GDN_DEC_HAD128_SCALE = 0.08838834764831845f;  // 1 / sqrt(128)
@@ -41,6 +40,35 @@ __device__ __forceinline__ float es_warp_sum4_hi(
     const float pair1 = (upper16 ? v3 : v1) + __shfl_xor_sync(mask, upper16 ? v1 : v3, 16);
     const bool upper8 = (lane & 8) != 0;
     return (upper8 ? pair1 : pair0) + __shfl_xor_sync(mask, upper8 ? pair0 : pair1, 8);
+}
+
+template <int V_TILE>
+__device__ __forceinline__ void gdn_dec_store_warp_red(
+    float* sh_red, int warp_id, int tx, int ty, int lane,
+    float v0, float v1, float v2, float v3)
+{
+    float s = es_warp_sum4_hi(v0, v1, v2, v3, lane);
+    if constexpr (V_TILE == 32) {
+        sh_red[warp_id * 32 + (tx << 2) + (ty & 3)] = s;
+    } else {
+        s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+        if ((lane & 4) == 0) {
+            sh_red[warp_id * 16 + (tx << 2) + (lane >> 3)] = s;
+        }
+    }
+}
+
+template <int NUM_WARPS>
+__device__ __forceinline__ float gdn_dec_sum_warps(const float* base, int stride, int col) {
+    if constexpr (NUM_WARPS == 8) {
+        return ((base[0 * stride + col] + base[1 * stride + col])
+              + (base[2 * stride + col] + base[3 * stride + col]))
+             + ((base[4 * stride + col] + base[5 * stride + col])
+              + (base[6 * stride + col] + base[7 * stride + col]));
+    } else {
+        return (base[0 * stride + col] + base[1 * stride + col])
+             + (base[2 * stride + col] + base[3 * stride + col]);
+    }
 }
 
 __device__ __forceinline__ void gdn_dec_shuffle_had_f4x32(
@@ -213,8 +241,8 @@ __global__ void gdn_v2_qk_conv_update_kernel(
 // per (b, kg) to finish reading src_conv (via atomicAdd on g_gdn_qk_done, zero
 // spin-wait) persists q/k conv windows inline, eliminating the separate kernel launch.
 // ---------------------------------------------------------------------------
-template <bool CHECKPOINT, int WRITE_QK_CONV>
-__global__ __launch_bounds__(256, 2) void gdn_v2_step_kernel(
+template <bool CHECKPOINT, int WRITE_QK_CONV, int V_TILE = GDN_DEC_V_TILE>
+__global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_step_kernel(
     const half* __restrict__ qkv,
     const half* __restrict__ conv_w,
     const half* __restrict__ conv_b,          // nil => bias zero
@@ -234,34 +262,38 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_kernel(
     int32_t slots, int32_t layer_idx,
     int64_t step_conv_stride_elems, int64_t step_ssm_stride_elems)
 {
+    static_assert(V_TILE == 16 || V_TILE == 32, "V_TILE must be 16 or 32");
+    constexpr int V_VEC4 = V_TILE / 4;
+    constexpr int NUM_WARPS = (V_VEC4 * GDN_DEC_K_THREADS) / 32;
+
     extern __shared__ float smem[];
     float* sh_q      = smem;                                          // [k_dim]
     float* sh_k      = sh_q + k_dim;                                  // [k_dim]
-    float* sh_vv     = sh_k + k_dim;                                  // [32]
-    float* sh_red_v  = sh_vv + GDN_DEC_V_TILE;                        // [8 * 32]
-    float* sh_red_o  = sh_red_v + GDN_DEC_NUM_WARPS * GDN_DEC_V_TILE; // [8 * 32]
-    float* sh_scalar = sh_red_o + GDN_DEC_NUM_WARPS * GDN_DEC_V_TILE; // [2]
-    float* sh_warps  = sh_scalar + 2;                                 // [16] (8 q + 8 k)
+    float* sh_vv     = sh_k + k_dim;                                  // [V_TILE]
+    float* sh_red_v  = sh_vv + V_TILE;                                // [NUM_WARPS * V_TILE]
+    float* sh_red_o  = sh_red_v + NUM_WARPS * V_TILE;                 // [NUM_WARPS * V_TILE]
+    float* sh_scalar = sh_red_o + NUM_WARPS * V_TILE;                 // [3] (decay, beta, q.k)
+    float* sh_warps  = sh_scalar + 3;                                 // [3 * NUM_WARPS] (q2, k2, qk)
     __shared__ int sh_is_last;
 
     int b = blockIdx.x;
     int h = blockIdx.y;
     int vt = blockIdx.z;
     int kg = h / group_factor;
-    int tx = threadIdx.x;                                             // 0..7 (float4 chunk in V_TILE=32)
+    int tx = threadIdx.x;                                             // 0..V_VEC4-1
     int ty = threadIdx.y;                                             // 0..31 (k_dim slice)
-    int tid = ty * GDN_DEC_V_VEC4 + tx;                               // 0..255
+    int tid = ty * V_VEC4 + tx;
     int lane = tid & 31;
-    int warp_id = tid >> 5;                                           // 0..7
-    int j_base = vt * GDN_DEC_V_TILE + (tx << 2);                     // 4 contiguous v-cols
-    int j_conv = vt * GDN_DEC_V_TILE + tid;
+    int warp_id = tid >> 5;
+    int j_base = vt * V_TILE + (tx << 2);                             // 4 contiguous v-cols
+    int j_conv = vt * V_TILE + tid;
 
     int slot = d_slots ? d_slots[b] : b;
     bool slot_live = (slot >= 0 && slot < slots);
     bool v_any_active = (j_base < v_dim);
     bool v_full4 = (j_base + 3 < v_dim);
     bool qk_active = (tid < k_dim);
-    bool v_conv_active = (tid < GDN_DEC_V_TILE) && (j_conv < v_dim);
+    bool v_conv_active = (tid < V_TILE) && (j_conv < v_dim);
     bool v_live = slot_live && v_any_active;
     bool qk_live = slot_live && qk_active;
     bool v_conv_live = slot_live && v_conv_active;
@@ -354,7 +386,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_kernel(
         int64_t tok = (int64_t)b * seqlen + t;
         const half* row = qkv + tok * width;
 
-        if (tid < GDN_DEC_V_TILE) {
+        if (tid < V_TILE) {
             half xv = v_conv_live ? row[cvc] : __float2half(0.0f);
             float vv = v_conv_live ? silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
             sh_vv[tid] = vv;
@@ -366,24 +398,33 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_kernel(
             kv = silu_f(conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
         }
 
-        // Fused q/k L2 norm reduction + scalar prep in a single barrier.
+        // Fused q/k L2 norm + q.k dot reduction + scalar prep in a single barrier.
         float q2 = qv * qv;
         float k2 = kv * kv;
+        float qk = qv * kv;
         #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
             q2 += __shfl_xor_sync(0xFFFFFFFFu, q2, mask);
             k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
+            qk += __shfl_xor_sync(0xFFFFFFFFu, qk, mask);
         }
         if (lane == 0) {
             sh_warps[warp_id] = q2;
-            sh_warps[GDN_DEC_NUM_WARPS + warp_id] = k2;
+            sh_warps[NUM_WARPS + warp_id] = k2;
+            sh_warps[2 * NUM_WARPS + warp_id] = qk;
         }
-        if (tid == 0 && slot_live) {
-            float a_in = __half2float(a_proj[tok * v_heads + h]);
-            float b_in = __half2float(b_proj[tok * v_heads + h]);
-            float g    = -expf(A_log[h]) * softplus_f(a_in + dt_bias[h]);
-            sh_scalar[0] = expf(g);
-            sh_scalar[1] = sigmoid_f(b_in);
+        if (tid == 0) {
+            if (slot_live) {
+                float a_in = __half2float(a_proj[tok * v_heads + h]);
+                float b_in = __half2float(b_proj[tok * v_heads + h]);
+                float g    = -expf(A_log[h]) * softplus_f(a_in + dt_bias[h]);
+                sh_scalar[0] = expf(g);
+                sh_scalar[1] = sigmoid_f(b_in);
+            } else {
+                sh_scalar[0] = 0.0f;
+                sh_scalar[1] = 0.0f;
+                sh_scalar[2] = 0.0f;
+            }
         }
         __syncthreads();
 
@@ -400,50 +441,26 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_kernel(
         }
 
         if (qk_live) {
-            float qn = (sh_warps[0] + sh_warps[1]) + (sh_warps[2] + sh_warps[3])
-                     + (sh_warps[4] + sh_warps[5]) + (sh_warps[6] + sh_warps[7]);
-            float kn = (sh_warps[8] + sh_warps[9]) + (sh_warps[10] + sh_warps[11])
-                     + (sh_warps[12] + sh_warps[13]) + (sh_warps[14] + sh_warps[15]);
-            sh_q[tid] = (qv * rsqrtf(qn + 1e-6f)) * q_scale;
-            sh_k[tid] = kv * rsqrtf(kn + 1e-6f);
-        }
-        __syncthreads();
-
-        float decay = sh_scalar[0];
-        float beta  = sh_scalar[1];
-
-        float vp[4] = {0, 0, 0, 0};
-        if (v_live) {
-            #pragma unroll
-            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
-                int i = ty + m * GDN_DEC_K_THREADS;
-                if (i < k_dim) {
-                    float ki = sh_k[i];
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        s_reg[m][c] *= decay;
-                        vp[c] = fmaf(s_reg[m][c], ki, vp[c]);
-                    }
-                }
+            float qn = gdn_dec_sum_warps<NUM_WARPS>(sh_warps, 1, 0);
+            float kn = gdn_dec_sum_warps<NUM_WARPS>(sh_warps + NUM_WARPS, 1, 0);
+            float q_inv = rsqrtf(qn + 1e-6f) * q_scale;
+            float k_inv = rsqrtf(kn + 1e-6f);
+            sh_q[tid] = qv * q_inv;
+            sh_k[tid] = kv * k_inv;
+            if (tid == 0) {
+                float qk_raw = gdn_dec_sum_warps<NUM_WARPS>(sh_warps + 2 * NUM_WARPS, 1, 0);
+                sh_scalar[2] = qk_raw * q_inv * k_inv;
             }
         }
-        // Within warp: tx is bits 0..2, ty&3 is bits 3..4 -> masks 16, 8 reduce 4 ty values.
-        sh_red_v[warp_id * GDN_DEC_V_TILE + (tx << 2) + (ty & 3)] =
-            es_warp_sum4_hi(vp[0], vp[1], vp[2], vp[3], lane);
         __syncthreads();
 
-        float delta[4];
-        #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            int col_in_tile = (tx << 2) + c;
-            float v_pred = ((sh_red_v[0 * GDN_DEC_V_TILE + col_in_tile] + sh_red_v[1 * GDN_DEC_V_TILE + col_in_tile])
-                          + (sh_red_v[2 * GDN_DEC_V_TILE + col_in_tile] + sh_red_v[3 * GDN_DEC_V_TILE + col_in_tile]))
-                         + ((sh_red_v[4 * GDN_DEC_V_TILE + col_in_tile] + sh_red_v[5 * GDN_DEC_V_TILE + col_in_tile])
-                          + (sh_red_v[6 * GDN_DEC_V_TILE + col_in_tile] + sh_red_v[7 * GDN_DEC_V_TILE + col_in_tile]));
-            delta[c] = beta * (sh_vv[col_in_tile] - v_pred);
-        }
+        float decay  = sh_scalar[0];
+        float beta   = sh_scalar[1];
+        float kq_dot = sh_scalar[2];
 
-        float op[4] = {0, 0, 0, 0};
+        // Single-barrier algebraic recurrence: q^T S_new = q^T(gamma*S) + (q^T k) * delta^T.
+        float vp[4] = {0, 0, 0, 0};
+        float op_base[4] = {0, 0, 0, 0};
         if (v_live) {
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
@@ -453,22 +470,45 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_kernel(
                     float qi = sh_q[i];
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
-                        float sv = fmaf(ki, delta[c], s_reg[m][c]);
+                        float sv = s_reg[m][c] * decay;
                         s_reg[m][c] = sv;
-                        op[c] = fmaf(sv, qi, op[c]);
+                        vp[c] = fmaf(sv, ki, vp[c]);
+                        op_base[c] = fmaf(sv, qi, op_base[c]);
                     }
                 }
             }
         }
-        sh_red_o[warp_id * GDN_DEC_V_TILE + (tx << 2) + (ty & 3)] =
-            es_warp_sum4_hi(op[0], op[1], op[2], op[3], lane);
+        gdn_dec_store_warp_red<V_TILE>(sh_red_v, warp_id, tx, ty, lane, vp[0], vp[1], vp[2], vp[3]);
+        gdn_dec_store_warp_red<V_TILE>(sh_red_o, warp_id, tx, ty, lane, op_base[0], op_base[1], op_base[2], op_base[3]);
         __syncthreads();
 
+        float delta[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int col_in_tile = (tx << 2) + c;
+            float v_pred = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, col_in_tile);
+            delta[c] = beta * (sh_vv[col_in_tile] - v_pred);
+        }
+
+        if (v_live) {
+            #pragma unroll
+            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
+                int i = ty + m * GDN_DEC_K_THREADS;
+                if (i < k_dim) {
+                    float ki = sh_k[i];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        s_reg[m][c] = fmaf(ki, delta[c], s_reg[m][c]);
+                    }
+                }
+            }
+        }
+
         if (v_conv_live) {
-            float o_val = ((sh_red_o[0 * GDN_DEC_V_TILE + tid] + sh_red_o[1 * GDN_DEC_V_TILE + tid])
-                         + (sh_red_o[2 * GDN_DEC_V_TILE + tid] + sh_red_o[3 * GDN_DEC_V_TILE + tid]))
-                        + ((sh_red_o[4 * GDN_DEC_V_TILE + tid] + sh_red_o[5 * GDN_DEC_V_TILE + tid])
-                         + (sh_red_o[6 * GDN_DEC_V_TILE + tid] + sh_red_o[7 * GDN_DEC_V_TILE + tid]));
+            float v_pred_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, tid);
+            float o_base_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, tid);
+            float delta_t  = beta * (sh_vv[tid] - v_pred_t);
+            float o_val    = fmaf(delta_t, kq_dot, o_base_t);
             out[tok * out_row_dim + (int64_t)h * v_dim + j_conv] = __float2half(o_val);
         }
 
@@ -569,8 +609,8 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_kernel(
 // (4 halves/thread -> 64B contiguous per row across 8 threads, 4 rows/warp instead of 16),
 // unpacking into FP32 s_reg[4][4] (16 floats/thread, 0 spills).
 // ---------------------------------------------------------------------------
-template <bool CHECKPOINT, int WRITE_QK_CONV>
-__global__ __launch_bounds__(256, 2) void gdn_v2_step_f16state_kernel(
+template <bool CHECKPOINT, int WRITE_QK_CONV, int V_TILE = GDN_DEC_V_TILE>
+__global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_step_f16state_kernel(
     const half* __restrict__ qkv,
     const half* __restrict__ conv_w,
     const half* __restrict__ conv_b,          // nil => bias zero
@@ -596,34 +636,38 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_f16state_kernel(
     float norm_eps = 1e-6f,
     int32_t is_sigmoid = 0)
 {
+    static_assert(V_TILE == 16 || V_TILE == 32, "V_TILE must be 16 or 32");
+    constexpr int V_VEC4 = V_TILE / 4;
+    constexpr int NUM_WARPS = (V_VEC4 * GDN_DEC_K_THREADS) / 32;
+
     extern __shared__ float smem[];
     float* sh_q      = smem;                                          // [k_dim]
     float* sh_k      = sh_q + k_dim;                                  // [k_dim]
-    float* sh_vv     = sh_k + k_dim;                                  // [32]
-    float* sh_red_v  = sh_vv + GDN_DEC_V_TILE;                        // [8 * 32]
-    float* sh_red_o  = sh_red_v + GDN_DEC_NUM_WARPS * GDN_DEC_V_TILE; // [8 * 32]
-    float* sh_scalar = sh_red_o + GDN_DEC_NUM_WARPS * GDN_DEC_V_TILE; // [2]
-    float* sh_warps  = sh_scalar + 2;                                 // [16]
+    float* sh_vv     = sh_k + k_dim;                                  // [V_TILE]
+    float* sh_red_v  = sh_vv + V_TILE;                                // [NUM_WARPS * V_TILE]
+    float* sh_red_o  = sh_red_v + NUM_WARPS * V_TILE;                 // [NUM_WARPS * V_TILE]
+    float* sh_scalar = sh_red_o + NUM_WARPS * V_TILE;                 // [3] (decay, beta, q.k)
+    float* sh_warps  = sh_scalar + 3;                                 // [3 * NUM_WARPS]
     __shared__ int sh_is_last;
 
     int b = blockIdx.x;
     int h = blockIdx.y;
     int vt = blockIdx.z;
     int kg = h / group_factor;
-    int tx = threadIdx.x;                                             // 0..7 (uint2 chunk in V_TILE=32)
+    int tx = threadIdx.x;                                             // 0..V_VEC4-1
     int ty = threadIdx.y;                                             // 0..31 (k_dim slice)
-    int tid = ty * GDN_DEC_V_VEC4 + tx;                               // 0..255
+    int tid = ty * V_VEC4 + tx;
     int lane = tid & 31;
-    int warp_id = tid >> 5;                                           // 0..7
-    int j_base = vt * GDN_DEC_V_TILE + (tx << 2);                     // 4 contiguous v-cols
-    int j_conv = vt * GDN_DEC_V_TILE + tid;
+    int warp_id = tid >> 5;
+    int j_base = vt * V_TILE + (tx << 2);                             // 4 contiguous v-cols
+    int j_conv = vt * V_TILE + tid;
 
     int slot = d_slots ? d_slots[b] : b;
     bool slot_live = (slot >= 0 && slot < slots);
     bool v_any_active = (j_base < v_dim);
     bool v_full4 = (j_base + 3 < v_dim);
     bool qk_active = (tid < k_dim);
-    bool v_conv_active = (tid < GDN_DEC_V_TILE) && (j_conv < v_dim);
+    bool v_conv_active = (tid < V_TILE) && (j_conv < v_dim);
     bool v_live = slot_live && v_any_active;
     bool qk_live = slot_live && qk_active;
     bool v_conv_live = slot_live && v_conv_active;
@@ -718,7 +762,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_f16state_kernel(
         int64_t tok = (int64_t)b * seqlen + t;
         const half* row = qkv + tok * width;
 
-        if (tid < GDN_DEC_V_TILE) {
+        if (tid < V_TILE) {
             half xv = v_conv_live ? row[cvc] : __float2half(0.0f);
             float vv = v_conv_live ? silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
             sh_vv[tid] = vv;
@@ -732,21 +776,30 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_f16state_kernel(
 
         float q2 = qv * qv;
         float k2 = kv * kv;
+        float qk = qv * kv;
         #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
             q2 += __shfl_xor_sync(0xFFFFFFFFu, q2, mask);
             k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
+            qk += __shfl_xor_sync(0xFFFFFFFFu, qk, mask);
         }
         if (lane == 0) {
             sh_warps[warp_id] = q2;
-            sh_warps[GDN_DEC_NUM_WARPS + warp_id] = k2;
+            sh_warps[NUM_WARPS + warp_id] = k2;
+            sh_warps[2 * NUM_WARPS + warp_id] = qk;
         }
-        if (tid == 0 && slot_live) {
-            float a_in = __half2float(a_proj[tok * v_heads + h]);
-            float b_in = __half2float(b_proj[tok * v_heads + h]);
-            float g    = -expf(A_log[h]) * softplus_f(a_in + dt_bias[h]);
-            sh_scalar[0] = expf(g);
-            sh_scalar[1] = sigmoid_f(b_in);
+        if (tid == 0) {
+            if (slot_live) {
+                float a_in = __half2float(a_proj[tok * v_heads + h]);
+                float b_in = __half2float(b_proj[tok * v_heads + h]);
+                float g    = -expf(A_log[h]) * softplus_f(a_in + dt_bias[h]);
+                sh_scalar[0] = expf(g);
+                sh_scalar[1] = sigmoid_f(b_in);
+            } else {
+                sh_scalar[0] = 0.0f;
+                sh_scalar[1] = 0.0f;
+                sh_scalar[2] = 0.0f;
+            }
         }
         __syncthreads();
 
@@ -763,49 +816,26 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_f16state_kernel(
         }
 
         if (qk_live) {
-            float qn = (sh_warps[0] + sh_warps[1]) + (sh_warps[2] + sh_warps[3])
-                     + (sh_warps[4] + sh_warps[5]) + (sh_warps[6] + sh_warps[7]);
-            float kn = (sh_warps[8] + sh_warps[9]) + (sh_warps[10] + sh_warps[11])
-                     + (sh_warps[12] + sh_warps[13]) + (sh_warps[14] + sh_warps[15]);
-            sh_q[tid] = (qv * rsqrtf(qn + 1e-6f)) * rsqrtf((float)k_dim);
-            sh_k[tid] = kv * rsqrtf(kn + 1e-6f);
-        }
-        __syncthreads();
-
-        float decay = sh_scalar[0];
-        float beta  = sh_scalar[1];
-
-        float vp[4] = {0, 0, 0, 0};
-        if (v_live) {
-            #pragma unroll
-            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
-                int i = ty + m * GDN_DEC_K_THREADS;
-                if (i < k_dim) {
-                    float ki = sh_k[i];
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        s_reg[m][c] *= decay;
-                        vp[c] = fmaf(s_reg[m][c], ki, vp[c]);
-                    }
-                }
+            float qn = gdn_dec_sum_warps<NUM_WARPS>(sh_warps, 1, 0);
+            float kn = gdn_dec_sum_warps<NUM_WARPS>(sh_warps + NUM_WARPS, 1, 0);
+            float q_inv = rsqrtf(qn + 1e-6f) * rsqrtf((float)k_dim);
+            float k_inv = rsqrtf(kn + 1e-6f);
+            sh_q[tid] = qv * q_inv;
+            sh_k[tid] = kv * k_inv;
+            if (tid == 0) {
+                float qk_raw = gdn_dec_sum_warps<NUM_WARPS>(sh_warps + 2 * NUM_WARPS, 1, 0);
+                sh_scalar[2] = qk_raw * q_inv * k_inv;
             }
         }
-        sh_red_v[warp_id * GDN_DEC_V_TILE + (tx << 2) + (ty & 3)] =
-            es_warp_sum4_hi(vp[0], vp[1], vp[2], vp[3], lane);
         __syncthreads();
 
-        float delta[4];
-        #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            int col_in_tile = (tx << 2) + c;
-            float v_pred = ((sh_red_v[0 * GDN_DEC_V_TILE + col_in_tile] + sh_red_v[1 * GDN_DEC_V_TILE + col_in_tile])
-                          + (sh_red_v[2 * GDN_DEC_V_TILE + col_in_tile] + sh_red_v[3 * GDN_DEC_V_TILE + col_in_tile]))
-                         + ((sh_red_v[4 * GDN_DEC_V_TILE + col_in_tile] + sh_red_v[5 * GDN_DEC_V_TILE + col_in_tile])
-                          + (sh_red_v[6 * GDN_DEC_V_TILE + col_in_tile] + sh_red_v[7 * GDN_DEC_V_TILE + col_in_tile]));
-            delta[c] = beta * (sh_vv[col_in_tile] - v_pred);
-        }
+        float decay  = sh_scalar[0];
+        float beta   = sh_scalar[1];
+        float kq_dot = sh_scalar[2];
 
-        float op[4] = {0, 0, 0, 0};
+        // Single-barrier algebraic recurrence: q^T S_new = q^T(gamma*S) + (q^T k) * delta^T.
+        float vp[4] = {0, 0, 0, 0};
+        float op_base[4] = {0, 0, 0, 0};
         if (v_live) {
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
@@ -815,22 +845,45 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_f16state_kernel(
                     float qi = sh_q[i];
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
-                        float sv = fmaf(ki, delta[c], s_reg[m][c]);
+                        float sv = s_reg[m][c] * decay;
                         s_reg[m][c] = sv;
-                        op[c] = fmaf(sv, qi, op[c]);
+                        vp[c] = fmaf(sv, ki, vp[c]);
+                        op_base[c] = fmaf(sv, qi, op_base[c]);
                     }
                 }
             }
         }
-        sh_red_o[warp_id * GDN_DEC_V_TILE + (tx << 2) + (ty & 3)] =
-            es_warp_sum4_hi(op[0], op[1], op[2], op[3], lane);
+        gdn_dec_store_warp_red<V_TILE>(sh_red_v, warp_id, tx, ty, lane, vp[0], vp[1], vp[2], vp[3]);
+        gdn_dec_store_warp_red<V_TILE>(sh_red_o, warp_id, tx, ty, lane, op_base[0], op_base[1], op_base[2], op_base[3]);
         __syncthreads();
 
+        float delta[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int col_in_tile = (tx << 2) + c;
+            float v_pred = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, col_in_tile);
+            delta[c] = beta * (sh_vv[col_in_tile] - v_pred);
+        }
+
+        if (v_live) {
+            #pragma unroll
+            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
+                int i = ty + m * GDN_DEC_K_THREADS;
+                if (i < k_dim) {
+                    float ki = sh_k[i];
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        s_reg[m][c] = fmaf(ki, delta[c], s_reg[m][c]);
+                    }
+                }
+            }
+        }
+
         if (v_conv_live) {
-            float o_val = ((sh_red_o[0 * GDN_DEC_V_TILE + tid] + sh_red_o[1 * GDN_DEC_V_TILE + tid])
-                         + (sh_red_o[2 * GDN_DEC_V_TILE + tid] + sh_red_o[3 * GDN_DEC_V_TILE + tid]))
-                        + ((sh_red_o[4 * GDN_DEC_V_TILE + tid] + sh_red_o[5 * GDN_DEC_V_TILE + tid])
-                         + (sh_red_o[6 * GDN_DEC_V_TILE + tid] + sh_red_o[7 * GDN_DEC_V_TILE + tid]));
+            float v_pred_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, tid);
+            float o_base_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, tid);
+            float delta_t  = beta * (sh_vv[tid] - v_pred_t);
+            float o_val    = fmaf(delta_t, kq_dot, o_base_t);
             half o_h = __float2half(o_val);
             if (out) {
                 out[tok * out_row_dim + (int64_t)h * v_dim + j_conv] = o_h;
@@ -1055,6 +1108,113 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_f16state_kernel(
     gdn_pdl_trigger();
 }
 
+static int gdn_dec_num_sms() {
+    static std::atomic<int> cached[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 128;
+    int sms = cached[dev].load(std::memory_order_relaxed);
+    if (sms == 0) {
+        int attr = 0;
+        sms = (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && attr > 0)
+            ? attr : 128;
+        cached[dev].store(sms, std::memory_order_relaxed);
+    }
+    return sms;
+}
+
+template <int V_TILE>
+static cudaError_t gdn_launch_step_f32_vt(
+    bool do_ckpt, int qk_mode,
+    const void* qkv, const void* conv_w, const void* conv_b,
+    const half* src_conv, const float* src_ssm,
+    half* dst_conv, float* dst_ssm,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t gf,
+    int64_t conv_per_ls, int64_t ssm_per_ls, int32_t slots, int32_t layer_idx,
+    int64_t step_conv_stride_elems, int64_t step_ssm_stride_elems,
+    cudaStream_t cu_stream)
+{
+    constexpr int V_VEC4 = V_TILE / 4;
+    constexpr int NUM_WARPS = (V_VEC4 * GDN_DEC_K_THREADS) / 32;
+    int v_tiles = (head_v_dim + V_TILE - 1) / V_TILE;
+    dim3 grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
+    dim3 block((unsigned)V_VEC4, (unsigned)GDN_DEC_K_THREADS, 1);
+    size_t smem_bytes = ((size_t)(2 * head_k_dim)
+                       + (size_t)V_TILE
+                       + (size_t)(2 * NUM_WARPS * V_TILE)
+                       + 3 + (size_t)(3 * NUM_WARPS)) * sizeof(float);
+    auto run = [&](auto kernel, int64_t sc_str, int64_t ss_str) {
+        return gdn_launch_kernel_pdl(
+            kernel, grid, block, smem_bytes, cu_stream,
+            (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
+            src_conv, src_ssm, dst_conv, dst_ssm,
+            (const half*)a_proj, (const half*)b_proj,
+            (const float*)A_log, (const float*)dt_bias,
+            d_slots, (half*)out, seqlen,
+            num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
+            conv_per_ls, ssm_per_ls, slots, layer_idx, sc_str, ss_str);
+    };
+    if (do_ckpt) {
+        return (qk_mode == 1)
+            ? run(gdn_v2_step_kernel<true, 1, V_TILE>, step_conv_stride_elems, step_ssm_stride_elems)
+            : run(gdn_v2_step_kernel<true, 0, V_TILE>, step_conv_stride_elems, step_ssm_stride_elems);
+    }
+    if (qk_mode == 2) return run(gdn_v2_step_kernel<false, 2, V_TILE>, int64_t(0), int64_t(0));
+    return (qk_mode == 1)
+        ? run(gdn_v2_step_kernel<false, 1, V_TILE>, int64_t(0), int64_t(0))
+        : run(gdn_v2_step_kernel<false, 0, V_TILE>, int64_t(0), int64_t(0));
+}
+
+template <int V_TILE>
+static cudaError_t gdn_launch_step_f16_vt(
+    bool do_ckpt, int qk_mode,
+    const void* qkv, const void* conv_w, const void* conv_b,
+    const half* src_conv, const half* src_ssm,
+    half* dst_conv, half* dst_ssm,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t gf,
+    int64_t conv_per_ls, int64_t ssm_per_ls, int32_t slots, int32_t layer_idx,
+    int64_t step_conv_stride_elems, int64_t step_ssm_stride_elems,
+    const half* z_f16, const half* norm_w_f16, const half* suh_f16, half* out_had,
+    float norm_eps, int32_t is_sigmoid,
+    cudaStream_t cu_stream)
+{
+    constexpr int V_VEC4 = V_TILE / 4;
+    constexpr int NUM_WARPS = (V_VEC4 * GDN_DEC_K_THREADS) / 32;
+    int v_tiles = (head_v_dim + V_TILE - 1) / V_TILE;
+    dim3 grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
+    dim3 block((unsigned)V_VEC4, (unsigned)GDN_DEC_K_THREADS, 1);
+    size_t smem_bytes = ((size_t)(2 * head_k_dim)
+                       + (size_t)V_TILE
+                       + (size_t)(2 * NUM_WARPS * V_TILE)
+                       + 3 + (size_t)(3 * NUM_WARPS)) * sizeof(float);
+    auto run = [&](auto kernel, int64_t sc_str, int64_t ss_str) {
+        return gdn_launch_kernel_pdl(
+            kernel, grid, block, smem_bytes, cu_stream,
+            (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
+            src_conv, src_ssm, dst_conv, dst_ssm,
+            (const half*)a_proj, (const half*)b_proj,
+            (const float*)A_log, (const float*)dt_bias,
+            d_slots, (half*)out, seqlen,
+            num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
+            conv_per_ls, ssm_per_ls, slots, layer_idx, sc_str, ss_str,
+            z_f16, norm_w_f16, suh_f16, out_had, norm_eps, is_sigmoid);
+    };
+    if (do_ckpt) {
+        return (qk_mode == 1)
+            ? run(gdn_v2_step_f16state_kernel<true, 1, V_TILE>, step_conv_stride_elems, step_ssm_stride_elems)
+            : run(gdn_v2_step_f16state_kernel<true, 0, V_TILE>, step_conv_stride_elems, step_ssm_stride_elems);
+    }
+    if (qk_mode == 2) return run(gdn_v2_step_f16state_kernel<false, 2, V_TILE>, int64_t(0), int64_t(0));
+    return (qk_mode == 1)
+        ? run(gdn_v2_step_f16state_kernel<false, 1, V_TILE>, int64_t(0), int64_t(0))
+        : run(gdn_v2_step_f16state_kernel<false, 0, V_TILE>, int64_t(0), int64_t(0));
+}
+
 }  // namespace
 
 es_status_t gdn_launch_step_f32(
@@ -1069,76 +1229,26 @@ es_status_t gdn_launch_step_f32(
     int64_t step_conv_stride_elems, int64_t step_ssm_stride_elems,
     cudaStream_t cu_stream)
 {
-    int v_tiles = (head_v_dim + GDN_DEC_V_TILE - 1) / GDN_DEC_V_TILE;
-    dim3 grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
-    dim3 block((unsigned)GDN_DEC_V_VEC4, (unsigned)GDN_DEC_K_THREADS, 1);
     const bool do_ckpt = (step_conv_stride_elems > 0) || (step_ssm_stride_elems > 0);
     const int qk_mode = (dst_conv == nullptr)
         ? 0
         : ((src_conv != dst_conv)
             ? 1
             : ((!do_ckpt && (int64_t)bsz * num_k_heads <= GDN_QK_DONE_CAP) ? 2 : 0));
-    size_t smem_bytes = ((size_t)(2 * head_k_dim)
-                       + (size_t)GDN_DEC_V_TILE
-                       + (size_t)(2 * GDN_DEC_NUM_WARPS * GDN_DEC_V_TILE)
-                       + 2 + (size_t)(2 * GDN_DEC_NUM_WARPS)) * sizeof(float);
-    cudaError_t err_s = cudaSuccess;
-    if (do_ckpt) {
-        err_s = (qk_mode == 1)
-            ? gdn_launch_kernel_pdl(
-                gdn_v2_step_kernel<true, 1>, grid, block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                step_conv_stride_elems, step_ssm_stride_elems)
-            : gdn_launch_kernel_pdl(
-                gdn_v2_step_kernel<true, 0>, grid, block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                step_conv_stride_elems, step_ssm_stride_elems);
-    } else if (qk_mode == 2) {
-        err_s = gdn_launch_kernel_pdl(
-            gdn_v2_step_kernel<false, 2>, grid, block, smem_bytes, cu_stream,
-            (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-            src_conv, src_ssm, dst_conv, dst_ssm,
-            (const half*)a_proj, (const half*)b_proj,
-            (const float*)A_log, (const float*)dt_bias,
-            d_slots, (half*)out, seqlen,
+    const bool use_v16 = (int64_t)bsz * num_v_heads * ((head_v_dim + 31) / 32) < (int64_t)gdn_dec_num_sms();
+    cudaError_t err_s = use_v16
+        ? gdn_launch_step_f32_vt<16>(
+            do_ckpt, qk_mode, qkv, conv_w, conv_b, src_conv, src_ssm, dst_conv, dst_ssm,
+            a_proj, b_proj, A_log, dt_bias, d_slots, out, bsz, seqlen,
             num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
             conv_per_ls, ssm_per_ls, slots, layer_idx,
-            int64_t(0), int64_t(0));
-    } else {
-        err_s = (qk_mode == 1)
-            ? gdn_launch_kernel_pdl(
-                gdn_v2_step_kernel<false, 1>, grid, block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                int64_t(0), int64_t(0))
-            : gdn_launch_kernel_pdl(
-                gdn_v2_step_kernel<false, 0>, grid, block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                int64_t(0), int64_t(0));
-    }
+            step_conv_stride_elems, step_ssm_stride_elems, cu_stream)
+        : gdn_launch_step_f32_vt<32>(
+            do_ckpt, qk_mode, qkv, conv_w, conv_b, src_conv, src_ssm, dst_conv, dst_ssm,
+            a_proj, b_proj, A_log, dt_bias, d_slots, out, bsz, seqlen,
+            num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
+            conv_per_ls, ssm_per_ls, slots, layer_idx,
+            step_conv_stride_elems, step_ssm_stride_elems, cu_stream);
     if (err_s != cudaSuccess) {
         fprintf(stderr, "[es_gdn_step_v2:step] launch failed: %s\n", cudaGetErrorString(err_s));
         return ES_ERR_CUDA;
@@ -1184,75 +1294,22 @@ es_status_t gdn_launch_step_f16state(
         : ((src_conv != dst_conv)
             ? 1
             : ((!do_ckpt && (int64_t)bsz * num_k_heads <= GDN_QK_DONE_CAP) ? 2 : 0));
-    int v_tiles = (head_v_dim + GDN_DEC_V_TILE - 1) / GDN_DEC_V_TILE;
-    dim3 step_grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
-    dim3 step_block((unsigned)GDN_DEC_V_VEC4, (unsigned)GDN_DEC_K_THREADS, 1);
-    size_t smem_bytes = ((size_t)(2 * head_k_dim)
-                       + (size_t)GDN_DEC_V_TILE
-                       + (size_t)(2 * GDN_DEC_NUM_WARPS * GDN_DEC_V_TILE)
-                       + 2 + (size_t)(2 * GDN_DEC_NUM_WARPS)) * sizeof(float);
-    cudaError_t err_s = cudaSuccess;
-    if (do_ckpt) {
-        err_s = (qk_mode == 1)
-            ? gdn_launch_kernel_pdl(
-                gdn_v2_step_f16state_kernel<true, 1>, step_grid, step_block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                step_conv_stride_elems, step_ssm_stride_elems,
-                (const half*)nullptr, (const half*)nullptr, (const half*)nullptr, (half*)nullptr, 1e-6f, 0)
-            : gdn_launch_kernel_pdl(
-                gdn_v2_step_f16state_kernel<true, 0>, step_grid, step_block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                step_conv_stride_elems, step_ssm_stride_elems,
-                (const half*)nullptr, (const half*)nullptr, (const half*)nullptr, (half*)nullptr, 1e-6f, 0);
-    } else if (qk_mode == 2) {
-        err_s = gdn_launch_kernel_pdl(
-            gdn_v2_step_f16state_kernel<false, 2>, step_grid, step_block, smem_bytes, cu_stream,
-            (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-            src_conv, src_ssm, dst_conv, dst_ssm,
-            (const half*)a_proj, (const half*)b_proj,
-            (const float*)A_log, (const float*)dt_bias,
-            d_slots, (half*)out, seqlen,
+    const bool use_v16 = (int64_t)bsz * num_v_heads * ((head_v_dim + 31) / 32) < (int64_t)gdn_dec_num_sms();
+    cudaError_t err_s = use_v16
+        ? gdn_launch_step_f16_vt<16>(
+            do_ckpt, qk_mode, qkv, conv_w, conv_b, src_conv, src_ssm, dst_conv, dst_ssm,
+            a_proj, b_proj, A_log, dt_bias, d_slots, out, bsz, seqlen,
             num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
             conv_per_ls, ssm_per_ls, slots, layer_idx,
-            int64_t(0), int64_t(0),
-            (const half*)nullptr, (const half*)nullptr, (const half*)nullptr, (half*)nullptr, 1e-6f, 0);
-    } else {
-        err_s = (qk_mode == 1)
-            ? gdn_launch_kernel_pdl(
-                gdn_v2_step_f16state_kernel<false, 1>, step_grid, step_block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                int64_t(0), int64_t(0),
-                (const half*)nullptr, (const half*)nullptr, (const half*)nullptr, (half*)nullptr, 1e-6f, 0)
-            : gdn_launch_kernel_pdl(
-                gdn_v2_step_f16state_kernel<false, 0>, step_grid, step_block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                int64_t(0), int64_t(0),
-                (const half*)nullptr, (const half*)nullptr, (const half*)nullptr, (half*)nullptr, 1e-6f, 0);
-    }
+            step_conv_stride_elems, step_ssm_stride_elems,
+            nullptr, nullptr, nullptr, nullptr, 1e-6f, 0, cu_stream)
+        : gdn_launch_step_f16_vt<32>(
+            do_ckpt, qk_mode, qkv, conv_w, conv_b, src_conv, src_ssm, dst_conv, dst_ssm,
+            a_proj, b_proj, A_log, dt_bias, d_slots, out, bsz, seqlen,
+            num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
+            conv_per_ls, ssm_per_ls, slots, layer_idx,
+            step_conv_stride_elems, step_ssm_stride_elems,
+            nullptr, nullptr, nullptr, nullptr, 1e-6f, 0, cu_stream);
     if (err_s != cudaSuccess) {
         fprintf(stderr, "[es_gdn_step_v2_f16state:step] launch failed: %s\n", cudaGetErrorString(err_s));
         return ES_ERR_CUDA;
@@ -1340,54 +1397,22 @@ extern "C" es_status_t es_gdn_step_v2_f16state_fused_norm_had(
             : ((src_conv != dst_conv)
                 ? 1
                 : (((int64_t)bsz * num_k_heads <= GDN_QK_DONE_CAP) ? 2 : 0));
-        int v_tiles = (head_v_dim + GDN_DEC_V_TILE - 1) / GDN_DEC_V_TILE;
-        dim3 step_grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
-        dim3 step_block((unsigned)GDN_DEC_V_VEC4, (unsigned)GDN_DEC_K_THREADS, 1);
-        size_t smem_bytes = ((size_t)(2 * head_k_dim)
-                           + (size_t)GDN_DEC_V_TILE
-                           + (size_t)(2 * GDN_DEC_NUM_WARPS * GDN_DEC_V_TILE)
-                           + 2 + (size_t)(2 * GDN_DEC_NUM_WARPS)) * sizeof(float);
-        cudaError_t err_s = cudaSuccess;
-        if (qk_mode == 2) {
-            err_s = gdn_launch_kernel_pdl(
-                gdn_v2_step_f16state_kernel<false, 2>, step_grid, step_block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out_y_scratch, seqlen,
+        const bool use_v16 = (int64_t)bsz * num_v_heads * ((head_v_dim + 31) / 32) < (int64_t)gdn_dec_num_sms();
+        cudaError_t err_s = use_v16
+            ? gdn_launch_step_f16_vt<16>(
+                false, qk_mode, qkv, conv_w, conv_b, src_conv, src_ssm, dst_conv, dst_ssm,
+                a_proj, b_proj, A_log, dt_bias, d_slots, out_y_scratch, bsz, seqlen,
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                int64_t(0), int64_t(0),
+                conv_per_ls, ssm_per_ls, slots, layer_idx, int64_t(0), int64_t(0),
                 (const half*)z_f16, (const half*)norm_w_f16, (const half*)suh_f16, (half*)out_had,
-                norm_eps, is_sigmoid);
-        } else if (qk_mode == 1) {
-            err_s = gdn_launch_kernel_pdl(
-                gdn_v2_step_f16state_kernel<false, 1>, step_grid, step_block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out_y_scratch, seqlen,
+                norm_eps, is_sigmoid, cu_stream)
+            : gdn_launch_step_f16_vt<32>(
+                false, qk_mode, qkv, conv_w, conv_b, src_conv, src_ssm, dst_conv, dst_ssm,
+                a_proj, b_proj, A_log, dt_bias, d_slots, out_y_scratch, bsz, seqlen,
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                int64_t(0), int64_t(0),
+                conv_per_ls, ssm_per_ls, slots, layer_idx, int64_t(0), int64_t(0),
                 (const half*)z_f16, (const half*)norm_w_f16, (const half*)suh_f16, (half*)out_had,
-                norm_eps, is_sigmoid);
-        } else {
-            err_s = gdn_launch_kernel_pdl(
-                gdn_v2_step_f16state_kernel<false, 0>, step_grid, step_block, smem_bytes, cu_stream,
-                (const half*)qkv, (const half*)conv_w, (const half*)conv_b,
-                src_conv, src_ssm, dst_conv, dst_ssm,
-                (const half*)a_proj, (const half*)b_proj,
-                (const float*)A_log, (const float*)dt_bias,
-                d_slots, (half*)out_y_scratch, seqlen,
-                num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-                conv_per_ls, ssm_per_ls, slots, layer_idx,
-                int64_t(0), int64_t(0),
-                (const half*)z_f16, (const half*)norm_w_f16, (const half*)suh_f16, (half*)out_had,
-                norm_eps, is_sigmoid);
-        }
+                norm_eps, is_sigmoid, cu_stream);
         if (err_s != cudaSuccess) {
             fprintf(stderr, "[es_gdn_step_v2_f16state_fused_norm_had:step] launch failed: %s\n", cudaGetErrorString(err_s));
             return ES_ERR_CUDA;

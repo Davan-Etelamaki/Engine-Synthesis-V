@@ -95,25 +95,28 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
     const int32_t* __restrict__ topk_indices,
     int32_t topk_k)
 {
-    static_assert(Q_ROWS == 1 || Q_ROWS == 2, "Q_ROWS must be 1 (sparse) or 2 (dense)");
+    static_assert(Q_ROWS == 1 || Q_ROWS == 2 || Q_ROWS == 8, "Q_ROWS must be 1, 2, or 8");
     static_assert(MAX_HEAD_DIM == 128 || MAX_HEAD_DIM == 256, "MAX_HEAD_DIM must be 128 or 256");
 
     constexpr int NUM_WARPS = 4;
     constexpr int BK = 32;
     constexpr int K_STEPS = MAX_HEAD_DIM / 16;
-    constexpr int O_N_TILES = (MAX_HEAD_DIM / 8) / NUM_WARPS;
+    constexpr int O_N_TILES = (Q_ROWS == 8) ? (MAX_HEAD_DIM / 8) : ((MAX_HEAD_DIM / 8) / NUM_WARPS);
     constexpr int M_ROWS = 16;
+    constexpr int SH_S_ROWS = (Q_ROWS == 8) ? 1 : M_ROWS;
     constexpr int SH_S_STRIDE = BK + 4;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float sm_scale_log2 = sm_scale * LOG2E;
 
     __shared__ alignas(16) uint8_t sh_k_nvfp4[2][BK][MAX_HEAD_DIM / 2];
     __shared__ alignas(16) uint8_t sh_v_nvfp4[2][BK][MAX_HEAD_DIM / 2];
     __shared__ alignas(16) __nv_fp8_e4m3 sh_k_sc[2][BK][MAX_HEAD_DIM / 16];
     __shared__ alignas(16) __nv_fp8_e4m3 sh_v_sc[2][BK][MAX_HEAD_DIM / 16];
     __shared__ alignas(16) half sh_km[2][MAX_HEAD_DIM];
-    __shared__ alignas(16) float sh_s[M_ROWS][SH_S_STRIDE];
-    __shared__ float sh_m[M_ROWS];
-    __shared__ float sh_l[M_ROWS];
-    __shared__ float sh_alpha[M_ROWS];
+    __shared__ alignas(16) float sh_s[SH_S_ROWS][SH_S_STRIDE];
+    __shared__ float sh_m[SH_S_ROWS];
+    __shared__ float sh_l[SH_S_ROWS];
+    __shared__ float sh_alpha[SH_S_ROWS];
 
     // Reverse causal CTA launch order so longest causal query tiles launch first.
     const int q_tile = ((int)gridDim.x - 1) - (int)blockIdx.x;
@@ -130,10 +133,10 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
     const int group_id = lane >> 2;
     const int tid_in_group = lane & 3;
 
-    const int r0_idx = q_tile_start;
-    const int r1_idx = q_tile_start + 1;
+    const int r0_idx = (Q_ROWS == 8) ? (q_tile_start + warp_id * 2) : q_tile_start;
+    const int r1_idx = r0_idx + 1;
     const bool has_r0 = (r0_idx < rows) && (group_id < G);
-    const bool has_r1 = (Q_ROWS == 2) && (r1_idx < rows) && (group_id < G);
+    const bool has_r1 = (Q_ROWS >= 2) && (r1_idx < rows) && (group_id < G);
     const int qh = qh_base + group_id;
     const int64_t q_base0 = (int64_t)r0_idx * num_q_heads * head_dim + (int64_t)qh * head_dim;
     const int64_t q_base1 = (int64_t)r1_idx * num_q_heads * head_dim + (int64_t)qh * head_dim;
@@ -150,7 +153,7 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
             q_frag[ks][0] = 0u;
             q_frag[ks][2] = 0u;
         }
-        if constexpr (Q_ROWS == 2) {
+        if constexpr (Q_ROWS >= 2) {
             if (has_r1 && d0 < head_dim) {
                 q_frag[ks][1] = *reinterpret_cast<const uint32_t*>(q + q_base1 + d0);
                 q_frag[ks][3] = *reinterpret_cast<const uint32_t*>(q + q_base1 + d0 + 8);
@@ -164,12 +167,16 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
         }
     }
 
-    if (tid < M_ROWS) {
-        sh_m[tid] = -1e30f;
-        sh_l[tid] = 0.0f;
-        sh_alpha[tid] = 1.0f;
+    float reg_m0 = -1e30f, reg_m1 = -1e30f;
+    float reg_l0 = 0.0f, reg_l1 = 0.0f;
+    if constexpr (Q_ROWS < 8) {
+        if (tid < M_ROWS) {
+            sh_m[tid] = -1e30f;
+            sh_l[tid] = 0.0f;
+            sh_alpha[tid] = 1.0f;
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     float o_acc[O_N_TILES][4];
     #pragma unroll
@@ -326,6 +333,195 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
         resolve_tile(tile_idx, p, t_base, bk_valid, phys, fp16_slot);
 
         if (bk_valid > 0 && phys >= 0) {
+            if constexpr (Q_ROWS == 8) {
+                // Wide-verify Q_ROWS=8: each warp owns 2 Q-rows x G heads (16 rows) across all BK=32 keys,
+                // doing Q@K^T, in-register exp2f causal softmax (zero SMEM/barriers), and P@V directly.
+                float s_acc[4][4];
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int tok_loc = nt * 8 + group_id;
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    if (fp16_slot < 0) {
+                        #pragma unroll
+                        for (int ks = 0; ks < K_STEPS; ++ks) {
+                            if (ks * 16 < head_dim) {
+                                uint32_t b0 = 0u, b1 = 0u;
+                                if (tok_loc < bk_valid) {
+                                    uint8_t pk0 = sh_k_nvfp4[cur][tok_loc][ks * 8 + tid_in_group];
+                                    uint8_t pk1 = sh_k_nvfp4[cur][tok_loc][ks * 8 + tid_in_group + 4];
+                                    half2 ks_h2 = __half2half2(static_cast<half>(sh_k_sc[cur][tok_loc][ks]));
+                                    half2 km0 = *reinterpret_cast<const half2*>(&sh_km[cur][ks * 16 + tid_in_group * 2]);
+                                    half2 km1 = *reinterpret_cast<const half2*>(&sh_km[cur][ks * 16 + tid_in_group * 2 + 8]);
+                                    half2 kb0 = __hfma2(decode_e2m1x2(pk0), ks_h2, km0);
+                                    half2 kb1 = __hfma2(decode_e2m1x2(pk1), ks_h2, km1);
+                                    b0 = *reinterpret_cast<const uint32_t*>(&kb0);
+                                    b1 = *reinterpret_cast<const uint32_t*>(&kb1);
+                                }
+                                mma_m16n8k16_f32_f16(
+                                    s0, s1, s2, s3,
+                                    q_frag[ks][0], q_frag[ks][1], q_frag[ks][2], q_frag[ks][3],
+                                    b0, b1, s0, s1, s2, s3);
+                            }
+                        }
+                    } else {
+                        const int t_phys = t_base + tok_loc;
+                        const int64_t k_tok_base = ((int64_t)fp16_slot * 2 + 0) * slot_plane_stride +
+                                                   ((int64_t)t_phys * num_kv_heads + kvh) * head_dim;
+                        #pragma unroll
+                        for (int ks = 0; ks < K_STEPS; ++ks) {
+                            if (ks * 16 < head_dim) {
+                                uint32_t b0 = 0u, b1 = 0u;
+                                if (tok_loc < bk_valid) {
+                                    int d0 = ks * 16 + tid_in_group * 2;
+                                    b0 = *reinterpret_cast<const uint32_t*>(page_fp16_buf + k_tok_base + d0);
+                                    b1 = *reinterpret_cast<const uint32_t*>(page_fp16_buf + k_tok_base + d0 + 8);
+                                }
+                                mma_m16n8k16_f32_f16(
+                                    s0, s1, s2, s3,
+                                    q_frag[ks][0], q_frag[ks][1], q_frag[ks][2], q_frag[ks][3],
+                                    b0, b1, s0, s1, s2, s3);
+                            }
+                        }
+                    }
+                    s_acc[nt][0] = s0; s_acc[nt][1] = s1; s_acc[nt][2] = s2; s_acc[nt][3] = s3;
+                }
+
+                const int kv_pos_base = p * page_size + t_base;
+                const int valid0 = has_r0 ? min(bk_valid, min(kv_len, start_pos + r0_idx + 1) - kv_pos_base) : 0;
+                const int valid1 = has_r1 ? min(bk_valid, min(kv_len, start_pos + r1_idx + 1) - kv_pos_base) : 0;
+
+                float rmax0 = -1e30f, rmax1 = -1e30f;
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int c0 = nt * 8 + tid_in_group * 2;
+                    const int c1 = c0 + 1;
+                    s_acc[nt][0] = (c0 < valid0) ? (s_acc[nt][0] * sm_scale_log2) : -1e30f;
+                    s_acc[nt][1] = (c1 < valid0) ? (s_acc[nt][1] * sm_scale_log2) : -1e30f;
+                    s_acc[nt][2] = (c0 < valid1) ? (s_acc[nt][2] * sm_scale_log2) : -1e30f;
+                    s_acc[nt][3] = (c1 < valid1) ? (s_acc[nt][3] * sm_scale_log2) : -1e30f;
+                    rmax0 = fmaxf(rmax0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+                    rmax1 = fmaxf(rmax1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+                }
+                rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 2));
+                rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 1));
+                rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 2));
+                rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 1));
+
+                float alpha0 = 1.0f, alpha1 = 1.0f;
+                float m_new0 = reg_m0, m_new1 = reg_m1;
+                if (valid0 > 0) {
+                    m_new0 = fmaxf(reg_m0, rmax0);
+                    alpha0 = exp2f(reg_m0 - m_new0);
+                }
+                if (valid1 > 0) {
+                    m_new1 = fmaxf(reg_m1, rmax1);
+                    alpha1 = exp2f(reg_m1 - m_new1);
+                }
+
+                float rsum0 = 0.0f, rsum1 = 0.0f;
+                uint32_t pa[2][4];
+                #pragma unroll
+                for (int ks_i = 0; ks_i < 2; ++ks_i) {
+                    const int nt_a = ks_i * 2;
+                    const int nt_b = nt_a + 1;
+                    const int ca0 = nt_a * 8 + tid_in_group * 2;
+                    const int cb0 = nt_b * 8 + tid_in_group * 2;
+                    float p00 = (ca0 < valid0) ? exp2f(s_acc[nt_a][0] - m_new0) : 0.0f;
+                    float p01 = (ca0 + 1 < valid0) ? exp2f(s_acc[nt_a][1] - m_new0) : 0.0f;
+                    float p10 = (ca0 < valid1) ? exp2f(s_acc[nt_a][2] - m_new1) : 0.0f;
+                    float p11 = (ca0 + 1 < valid1) ? exp2f(s_acc[nt_a][3] - m_new1) : 0.0f;
+                    float q00 = (cb0 < valid0) ? exp2f(s_acc[nt_b][0] - m_new0) : 0.0f;
+                    float q01 = (cb0 + 1 < valid0) ? exp2f(s_acc[nt_b][1] - m_new0) : 0.0f;
+                    float q10 = (cb0 < valid1) ? exp2f(s_acc[nt_b][2] - m_new1) : 0.0f;
+                    float q11 = (cb0 + 1 < valid1) ? exp2f(s_acc[nt_b][3] - m_new1) : 0.0f;
+                    rsum0 += (p00 + p01) + (q00 + q01);
+                    rsum1 += (p10 + p11) + (q10 + q11);
+                    half2 h0 = __floats2half2_rn(p00, p01);
+                    half2 h1 = __floats2half2_rn(p10, p11);
+                    half2 h2 = __floats2half2_rn(q00, q01);
+                    half2 h3 = __floats2half2_rn(q10, q11);
+                    pa[ks_i][0] = *reinterpret_cast<const uint32_t*>(&h0);
+                    pa[ks_i][1] = *reinterpret_cast<const uint32_t*>(&h1);
+                    pa[ks_i][2] = *reinterpret_cast<const uint32_t*>(&h2);
+                    pa[ks_i][3] = *reinterpret_cast<const uint32_t*>(&h3);
+                }
+                rsum0 += __shfl_xor_sync(0xFFFFFFFFu, rsum0, 2);
+                rsum0 += __shfl_xor_sync(0xFFFFFFFFu, rsum0, 1);
+                rsum1 += __shfl_xor_sync(0xFFFFFFFFu, rsum1, 2);
+                rsum1 += __shfl_xor_sync(0xFFFFFFFFu, rsum1, 1);
+                if (valid0 > 0) {
+                    reg_l0 = reg_l0 * alpha0 + rsum0;
+                    reg_m0 = m_new0;
+                }
+                if (valid1 > 0) {
+                    reg_l1 = reg_l1 * alpha1 + rsum1;
+                    reg_m1 = m_new1;
+                }
+
+                #pragma unroll
+                for (int nt = 0; nt < O_N_TILES; ++nt) {
+                    o_acc[nt][0] *= alpha0;
+                    o_acc[nt][1] *= alpha0;
+                    o_acc[nt][2] *= alpha1;
+                    o_acc[nt][3] *= alpha1;
+                }
+
+                #pragma unroll
+                for (int ks_i = 0; ks_i < 2; ++ks_i) {
+                    const int k_step = ks_i * 16;
+                    const int t0 = k_step + tid_in_group * 2;
+                    const int t1 = t0 + 1;
+                    const int t2 = t0 + 8;
+                    const int t3 = t2 + 1;
+                    #pragma unroll
+                    for (int nt = 0; nt < O_N_TILES; ++nt) {
+                        const int col_base = nt * 8;
+                        if (col_base < head_dim) {
+                            const int d = col_base + group_id;
+                            uint32_t vb0 = 0u, vb1 = 0u;
+                            if (d < head_dim) {
+                                if (fp16_slot < 0) {
+                                    const int d_byte = d >> 1;
+                                    const int d_nib = d & 1;
+                                    const int d_blk = d >> 4;
+                                    uint8_t bt0 = (t0 < bk_valid) ? sh_v_nvfp4[cur][t0][d_byte] : 0u;
+                                    uint8_t bt1 = (t1 < bk_valid) ? sh_v_nvfp4[cur][t1][d_byte] : 0u;
+                                    uint8_t bt2 = (t2 < bk_valid) ? sh_v_nvfp4[cur][t2][d_byte] : 0u;
+                                    uint8_t bt3 = (t3 < bk_valid) ? sh_v_nvfp4[cur][t3][d_byte] : 0u;
+                                    uint8_t n0 = d_nib ? (bt0 >> 4) : (bt0 & 0x0Fu);
+                                    uint8_t n1 = d_nib ? (bt1 >> 4) : (bt1 & 0x0Fu);
+                                    uint8_t n2 = d_nib ? (bt2 >> 4) : (bt2 & 0x0Fu);
+                                    uint8_t n3 = d_nib ? (bt3 >> 4) : (bt3 & 0x0Fu);
+                                    half st0 = (t0 < bk_valid) ? static_cast<half>(sh_v_sc[cur][t0][d_blk]) : __float2half(0.0f);
+                                    half st1 = (t1 < bk_valid) ? static_cast<half>(sh_v_sc[cur][t1][d_blk]) : __float2half(0.0f);
+                                    half st2 = (t2 < bk_valid) ? static_cast<half>(sh_v_sc[cur][t2][d_blk]) : __float2half(0.0f);
+                                    half st3 = (t3 < bk_valid) ? static_cast<half>(sh_v_sc[cur][t3][d_blk]) : __float2half(0.0f);
+                                    half2 v01 = __hmul2(decode_e2m1x2((uint8_t)(n0 | (n1 << 4))), __halves2half2(st0, st1));
+                                    half2 v23 = __hmul2(decode_e2m1x2((uint8_t)(n2 | (n3 << 4))), __halves2half2(st2, st3));
+                                    vb0 = *reinterpret_cast<const uint32_t*>(&v01);
+                                    vb1 = *reinterpret_cast<const uint32_t*>(&v23);
+                                } else {
+                                    const int64_t v_plane = ((int64_t)fp16_slot * 2 + 1) * slot_plane_stride;
+                                    const int64_t v_tok_stride = (int64_t)num_kv_heads * head_dim;
+                                    const int64_t v_kvh_d = (int64_t)kvh * head_dim + d;
+                                    half vh0 = (t0 < bk_valid) ? page_fp16_buf[v_plane + (int64_t)(t_base + t0) * v_tok_stride + v_kvh_d] : __float2half(0.0f);
+                                    half vh1 = (t1 < bk_valid) ? page_fp16_buf[v_plane + (int64_t)(t_base + t1) * v_tok_stride + v_kvh_d] : __float2half(0.0f);
+                                    half vh2 = (t2 < bk_valid) ? page_fp16_buf[v_plane + (int64_t)(t_base + t2) * v_tok_stride + v_kvh_d] : __float2half(0.0f);
+                                    half vh3 = (t3 < bk_valid) ? page_fp16_buf[v_plane + (int64_t)(t_base + t3) * v_tok_stride + v_kvh_d] : __float2half(0.0f);
+                                    half2 v01 = __halves2half2(vh0, vh1);
+                                    half2 v23 = __halves2half2(vh2, vh3);
+                                    vb0 = *reinterpret_cast<const uint32_t*>(&v01);
+                                    vb1 = *reinterpret_cast<const uint32_t*>(&v23);
+                                }
+                            }
+                            mma_m16n8k16_f32_f16(
+                                o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3],
+                                pa[ks_i][0], pa[ks_i][1], pa[ks_i][2], pa[ks_i][3], vb0, vb1,
+                                o_acc[nt][0], o_acc[nt][1], o_acc[nt][2], o_acc[nt][3]);
+                        }
+                    }
+                }
+            } else {
             // 1. Q @ K^T with register-only NVFP4 -> FP16 dequantization directly into MMA B operand.
             const int n_base = warp_id * 8;
             const int tok_loc = n_base + group_id;
@@ -399,7 +595,7 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
                     sh_p_row[lane] = __float2half(0.0f);
                     if (lane == 0) sh_alpha[r] = 1.0f;
                 } else {
-                    float score = (lane < valid_for_q) ? (sh_s[r][lane] * sm_scale) : -1e30f;
+                    float score = (lane < valid_for_q) ? (sh_s[r][lane] * sm_scale_log2) : -1e30f;
                     float rmax = score;
                     #pragma unroll
                     for (int m = 16; m > 0; m >>= 1) {
@@ -407,8 +603,8 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
                     }
                     float m_old = sh_m[r];
                     float m_new = fmaxf(m_old, rmax);
-                    float alpha = expf(m_old - m_new);
-                    float w = (lane < valid_for_q) ? expf(score - m_new) : 0.0f;
+                    float alpha = exp2f(m_old - m_new);
+                    float w = (lane < valid_for_q) ? exp2f(score - m_new) : 0.0f;
                     __syncwarp();
                     sh_p_row[lane] = __float2half(w);
                     float rsum = w;
@@ -503,22 +699,27 @@ __global__ void nvfp4_paged_prefill_gqa_tc_kernel(
                     }
                 }
             }
+            }
         }
         __syncthreads();
     }
 
     // Write normalized FP16 outputs from registers directly to global memory.
-    const float inv_l0 = (sh_l[group_id] > 0.0f) ? (1.0f / sh_l[group_id]) : 0.0f;
-    const float inv_l1 = (Q_ROWS == 2 && sh_l[group_id + 8] > 0.0f) ? (1.0f / sh_l[group_id + 8]) : 0.0f;
+    const float inv_l0 = (Q_ROWS == 8)
+        ? ((reg_l0 > 0.0f) ? (1.0f / reg_l0) : 0.0f)
+        : ((sh_l[group_id] > 0.0f) ? (1.0f / sh_l[group_id]) : 0.0f);
+    const float inv_l1 = (Q_ROWS == 8)
+        ? ((reg_l1 > 0.0f) ? (1.0f / reg_l1) : 0.0f)
+        : ((Q_ROWS == 2 && sh_l[group_id + 8] > 0.0f) ? (1.0f / sh_l[group_id + 8]) : 0.0f);
 
     #pragma unroll
     for (int nt = 0; nt < O_N_TILES; ++nt) {
-        const int c0 = (warp_id * O_N_TILES + nt) * 8 + tid_in_group * 2;
+        const int c0 = ((Q_ROWS == 8) ? nt : (warp_id * O_N_TILES + nt)) * 8 + tid_in_group * 2;
         if (has_r0 && c0 < head_dim) {
             half2 o01 = __floats2half2_rn(o_acc[nt][0] * inv_l0, o_acc[nt][1] * inv_l0);
             *reinterpret_cast<uint32_t*>(out + q_base0 + c0) = *reinterpret_cast<const uint32_t*>(&o01);
         }
-        if constexpr (Q_ROWS == 2) {
+        if constexpr (Q_ROWS >= 2) {
             if (has_r1 && c0 < head_dim) {
                 half2 o23 = __floats2half2_rn(o_acc[nt][2] * inv_l1, o_acc[nt][3] * inv_l1);
                 *reinterpret_cast<uint32_t*>(out + q_base1 + c0) = *reinterpret_cast<const uint32_t*>(&o23);
@@ -557,6 +758,7 @@ __global__ void nvfp4_paged_prefill_tiled_kernel(
     constexpr int O_N_TILES_PER_WARP = (MAX_HEAD_DIM / 8) / WARPS_N;
     constexpr int SH_STRIDE = MAX_HEAD_DIM + 8;  // +8 halves padding => 0 bank conflicts for ldmatrix
     constexpr int SH_S_STRIDE = BK + 4;          // 36 floats = 144 B (16 B aligned, 0 bank conflicts)
+    const float sm_scale_log2 = sm_scale * 1.4426950408889634f;
 
     // Q is staged in registers (q_frag[K_STEPS][4]) via sh_kv at CTA entry;
     // sh_p aliases sh_s row-in-place after softmax, keeping static smem <= 28 KB for hd=256.
@@ -822,7 +1024,7 @@ __global__ void nvfp4_paged_prefill_tiled_kernel(
                     sh_p_row[lane] = __float2half(0.0f);
                     if (lane == 0) sh_alpha[r] = 1.0f;
                 } else {
-                    float score = (lane < valid_for_q) ? (sh_s[r][lane] * sm_scale) : -1e30f;
+                    float score = (lane < valid_for_q) ? (sh_s[r][lane] * sm_scale_log2) : -1e30f;
                     float rmax = score;
                     #pragma unroll
                     for (int m = 16; m > 0; m >>= 1) {
@@ -830,8 +1032,8 @@ __global__ void nvfp4_paged_prefill_tiled_kernel(
                     }
                     float m_old = sh_m[r];
                     float m_new = fmaxf(m_old, rmax);
-                    float alpha = expf(m_old - m_new);
-                    float w = (lane < valid_for_q) ? expf(score - m_new) : 0.0f;
+                    float alpha = exp2f(m_old - m_new);
+                    float w = (lane < valid_for_q) ? exp2f(score - m_new) : 0.0f;
                     __syncwarp();
                     sh_p_row[lane] = __float2half(w);
                     float rsum = w;
@@ -1190,7 +1392,8 @@ int es_nvfp4_paged_prefill_gqa_tc(
     }
 
     const bool use_sparse = (topk_indices != nullptr && topk_k > 0);
-    const int q_rows_per_tile = use_sparse ? 1 : 2;
+    const bool use_wide_q8 = !use_sparse && (rows >= 4);
+    const int q_rows_per_tile = use_sparse ? 1 : (use_wide_q8 ? 8 : 2);
     const int num_q_tiles = (rows + q_rows_per_tile - 1) / q_rows_per_tile;
     dim3 block(32u, 4u, 1u);
     dim3 grid((unsigned)num_q_tiles, (unsigned)num_kv_heads, 1u);
@@ -1213,6 +1416,24 @@ int es_nvfp4_paged_prefill_gqa_tc(
                 rows, start_pos, kv_len, max_seq_pages,
                 num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
                 topk_indices, topk_k);
+        }
+    } else if (use_wide_q8) {
+        if (head_dim <= 128) {
+            nvfp4_paged_prefill_gqa_tc_kernel<8, 128><<<grid, block, 0, cu_stream>>>(
+                (const half*)q, (const uint8_t*)k_nvfp4, (const __nv_fp8_e4m3*)k_scales,
+                (const half*)k_mean, (const uint8_t*)v_nvfp4, (const __nv_fp8_e4m3*)v_scales,
+                (const half*)page_fp16_buf, page_fp16_slot, block_table, (half*)out,
+                rows, start_pos, kv_len, max_seq_pages,
+                num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
+                nullptr, 0);
+        } else {
+            nvfp4_paged_prefill_gqa_tc_kernel<8, 256><<<grid, block, 0, cu_stream>>>(
+                (const half*)q, (const uint8_t*)k_nvfp4, (const __nv_fp8_e4m3*)k_scales,
+                (const half*)k_mean, (const uint8_t*)v_nvfp4, (const __nv_fp8_e4m3*)v_scales,
+                (const half*)page_fp16_buf, page_fp16_slot, block_table, (half*)out,
+                rows, start_pos, kv_len, max_seq_pages,
+                num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
+                nullptr, 0);
         }
     } else {
         if (head_dim <= 128) {

@@ -1761,6 +1761,9 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 		mut gr := voidptr(unsafe { nil })
 		rc_end := C.cudaStreamEndCapture(stream, &gr)
 		if rc_end != 0 {
+			if gr != unsafe { nil } {
+				C.cudaGraphDestroy(gr)
+			}
 			_ = C.cudaGetLastError()
 			if rc_end == cuda_err_memory_allocation || rc_end == cuda_err_not_permitted {
 				_ = r.evict_lru_half(key)
@@ -1787,9 +1790,7 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 			mut ex := voidptr(unsafe { nil })
 			mut rc_inst := C.cudaGraphInstantiate(&ex, gr, 0)
 			if rc_inst == cuda_err_memory_allocation || rc_inst == cuda_err_not_permitted {
-				// Self-heal on cudaErrorMemoryAllocation (2) or cudaErrorNotPermitted (800):
-				// evict half the least-recently-used captured graphs, tighten dynamic cap,
-				// and retry once before entering a short cooldown.
+				// Self-heal on OOM/not-permitted: evict half LRU, tighten cap, retry once.
 				_ = C.cudaGetLastError()
 				evicted := r.evict_lru_half(key)
 				if r.max_cached_graphs > 4 {
@@ -1800,9 +1801,7 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 					ex = unsafe { nil }
 					rc_inst = C.cudaGraphInstantiate(&ex, gr, 0)
 				}
-				if rc_inst != 0 {
-					r.tighten_cap_and_cooldown()
-				}
+				if rc_inst != 0 { r.tighten_cap_and_cooldown() }
 			}
 			if rc_inst != 0 {
 				_ = C.cudaGetLastError()

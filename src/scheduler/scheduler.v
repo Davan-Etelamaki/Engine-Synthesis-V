@@ -56,6 +56,7 @@ pub:
 	gdn_slot           int
 	prefix             []u32
 	draft_tokens       []u32
+	draft_parents      []i32
 	is_prefill         bool
 	prefill_len        int
 	prefill_synced_len int
@@ -131,9 +132,11 @@ pub fn (p &SpecPvPolicy) should_use_partial_verify(step int, seq_len int) bool {
 pub struct ForwardVerifyOutput {
 pub:
 	accepted_count       int
+	accepted_tokens      []u32
 	next_token           u32
 	extra_emitted_tokens []u32
 	mtp_tokens           []u32
+	mtp_parents          []i32
 	finished             bool
 }
 
@@ -202,6 +205,7 @@ pub mut:
 	finish_reason     string
 	last_draft_source draft.DraftSource = .none
 	last_mtp_tokens   []u32
+	last_mtp_parents  []i32
 	forced_draft_tokens []u32
 	accept_hist_mask    u16
 	accept_hist_count   int
@@ -2008,11 +2012,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		}
 
 		// Enforce per-request context limit before proposing/decoding.
-		ctx_limit := if j.max_context_tokens > 0 && j.max_context_tokens < cfg.max_seq_len {
-			j.max_context_tokens
-		} else {
-			cfg.max_seq_len
-		}
+		ctx_limit := if j.max_context_tokens > 0 && j.max_context_tokens < cfg.max_seq_len { j.max_context_tokens } else { cfg.max_seq_len }
 		if j.seq_len >= ctx_limit {
 			j.finished = true
 			j.finish_reason = 'length'
@@ -2285,6 +2285,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			gdn_slot: j.gdn_slot
 			prefix: j.tokens
 			draft_tokens: draft_tokens
+			draft_parents: if draft_source == .mtp && j.last_mtp_parents.len == draft_tokens.len { j.last_mtp_parents } else { []i32{} }
 			is_prefill: false
 			prefill_synced_len: j.prefix_synced_len
 			loop_passes: j.loop_passes
@@ -2357,13 +2358,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			s.dry_run_verify(j, draft_tokens)
 		}
 
-		accepted := if vout.accepted_count < 0 {
-			0
-		} else if vout.accepted_count > proposed {
-			proposed
-		} else {
-			vout.accepted_count
-		}
+		accepted := if vout.accepted_count < 0 { 0 } else if vout.accepted_count > proposed { proposed } else { vout.accepted_count }
 
 		// Collect emitted tokens (accepted drafts + bonus next_token unless stopped earlier),
 		// then cap at max_new_tokens & ctx_limit BEFORE committing/rewinding KV and GDN.
@@ -2371,7 +2366,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		mut hit_stop := vout.finished
 		mut accepted_kept := 0
 		for i := 0; i < accepted; i++ {
-			t := draft_tokens[i]
+			t := if i < vout.accepted_tokens.len { vout.accepted_tokens[i] } else { draft_tokens[i] }
 			if t in j.stop_tokens {
 				hit_stop = true
 				break
@@ -2403,11 +2398,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		}
 
 		// Cap emitted tokens at max_new_tokens and per-request context limit
-		ctx_limit := if j.max_context_tokens > 0 && j.max_context_tokens < cfg.max_seq_len {
-			j.max_context_tokens
-		} else {
-			cfg.max_seq_len
-		}
+		ctx_limit := if j.max_context_tokens > 0 && j.max_context_tokens < cfg.max_seq_len { j.max_context_tokens } else { cfg.max_seq_len }
 		mut remaining_budget := j.max_new_tokens - j.generated_tokens
 		rem_ctx := ctx_limit - j.seq_len
 		if rem_ctx < remaining_budget {
@@ -2472,6 +2463,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			j.generated_tokens++
 		}
 		j.last_mtp_tokens = vout.mtp_tokens.clone()
+		j.last_mtp_parents = vout.mtp_parents.clone()
 		j.ingest_sam_delta(j.tokens.len)
 		j.suffix_idx.update(j.tokens)
 		// Greedy freeze (decode side): same rule as the prefill site — a

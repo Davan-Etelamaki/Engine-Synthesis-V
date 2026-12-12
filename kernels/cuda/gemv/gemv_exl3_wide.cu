@@ -697,6 +697,89 @@ static cudaError_t launch_exl3_fast_wide_cb(
     }
 }
 
+template <int bits, int cb>
+__global__ __launch_bounds__(128, 3)
+void exl3_gemv_mma_nt8_kernel(
+    const half* __restrict__ X,
+    const uint32_t* __restrict__ B32,
+    const half* __restrict__ suh,
+    const half* __restrict__ svh,
+    half* __restrict__ Y,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
+    float* __restrict__ splitk_partials,
+    int32_t* __restrict__ splitk_done)
+{
+    __shared__ Exl3MmaSmem sh;
+    __shared__ int sh_last;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+
+    int32_t k_start = 0, k_end = k_dim;
+    if (splitk_partials != nullptr) {
+        const int sk = (int)blockIdx.y;
+        const int num_sk = (int)gridDim.y;
+        const int k_unit = (suh != nullptr) ? 128 : 64;
+        const int num_units = k_dim / k_unit;
+        const int u_per_sk = (num_units + num_sk - 1) / num_sk;
+        k_start = sk * u_per_sk * k_unit;
+        k_end = (sk + 1) * u_per_sk * k_unit;
+        if (k_end > k_dim) k_end = k_dim;
+    }
+
+    const int nt_base = (int)blockIdx.x * 8;
+    const int n0 = nt_base * 16;
+    const size_t col_base = (size_t)n0;
+
+    for (int m0 = 0, pass = 0; m0 < rows; m0 += 16, ++pass) {
+        const int cur_rows = (rows - m0 < 16) ? (rows - m0) : 16;
+        float acc[8][2][4];
+        exl3_mma_nt8_compute<bits, cb>(
+            X + (size_t)m0 * k_dim, B32, suh, cur_rows, k_dim, n_dim, nt_base, sh, acc, k_start, k_end);
+        const int done_idx = pass * (int)gridDim.x + (int)blockIdx.x;
+        exl3_mma_nt8_epilogue(
+            acc, sh, sh_last, m0, cur_rows, rows, n0, svh,
+            splitk_partials, splitk_done, done_idx, (size_t)n_dim, col_base,
+            [&](int row, es_half4 outv, int lane) {
+                es_store_128_half_warp(Y + (size_t)row * n_dim + n0, outv, lane);
+            });
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+}
+
+template <int bits>
+static cudaError_t launch_exl3_mma_nt8_inst(
+    dim3 grid, dim3 block, cudaStream_t stream,
+    const half* X, const uint32_t* B32, const half* suh, const half* svh, half* Y,
+    int32_t rows, int32_t k_dim, int32_t n_dim, int32_t cb,
+    float* splitk_partials, int32_t* splitk_done)
+{
+    switch (cb) {
+        case 0:
+            return es_internal::launch_kernel_pdl(
+                exl3_gemv_mma_nt8_kernel<bits, 0>,
+                grid, block, 0, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, splitk_partials, splitk_done);
+        case 1:
+            return es_internal::launch_kernel_pdl(
+                exl3_gemv_mma_nt8_kernel<bits, 1>,
+                grid, block, 0, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, splitk_partials, splitk_done);
+        case 2:
+            return es_internal::launch_kernel_pdl(
+                exl3_gemv_mma_nt8_kernel<bits, 2>,
+                grid, block, 0, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, splitk_partials, splitk_done);
+        default:
+            return cudaErrorInvalidValue;
+    }
+}
+
 }  // namespace
 
 namespace es_internal {
@@ -804,6 +887,36 @@ cudaError_t launch_exl3_splitk_finalize_svh(
     return launch_kernel_pdl(
         exl3_splitk_finalize_svh_kernel<EXL3_SPLITK_MAX>,
         grid, block, 0, stream, partials, svh, Y, n_dim);
+}
+
+cudaError_t launch_exl3_mma_had_cb(
+    int32_t bits,
+    dim3 grid, dim3 block, cudaStream_t stream,
+    const half* X, const uint32_t* B32, const half* suh, const half* svh, half* Y,
+    int32_t rows, int32_t k_dim, int32_t n_dim, int32_t cb)
+{
+    float* sk_buf = nullptr;
+    int32_t* sk_done = nullptr;
+    if (grid.y > 1) {
+        const size_t num_passes = (size_t)((rows + 15) / 16);
+        sk_buf = get_mma_splitk_buf();
+        sk_done = get_mma_splitk_done();
+        if (num_passes * (size_t)grid.x > (size_t)MMA_SPLITK_DONE_CAP ||
+            (size_t)grid.y * (size_t)rows * (size_t)n_dim > MMA_SPLITK_BUF_CAP ||
+            !sk_buf || !sk_done) {
+            grid.y = 1;
+            sk_buf = nullptr;
+            sk_done = nullptr;
+        }
+    }
+    switch (bits) {
+        case 3: return ::launch_exl3_mma_nt8_inst<3>(grid, block, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, cb, sk_buf, sk_done);
+        case 4: return ::launch_exl3_mma_nt8_inst<4>(grid, block, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, cb, sk_buf, sk_done);
+        case 5: return ::launch_exl3_mma_nt8_inst<5>(grid, block, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, cb, sk_buf, sk_done);
+        case 6: return ::launch_exl3_mma_nt8_inst<6>(grid, block, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, cb, sk_buf, sk_done);
+        case 8: return ::launch_exl3_mma_nt8_inst<8>(grid, block, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, cb, sk_buf, sk_done);
+        default: return cudaErrorInvalidValue;
+    }
 }
 
 }  // namespace es_internal

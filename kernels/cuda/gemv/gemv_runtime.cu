@@ -10,6 +10,8 @@ __device__ float g_lm_argmax_val[es_internal::LM_ARGMAX_MAX_BLOCKS];
 __device__ int32_t g_lm_argmax_idx[es_internal::LM_ARGMAX_MAX_BLOCKS];
 __device__ float g_exl3_splitk_buf[es_internal::EXL3_SPLITK_BUF_CAP];
 __device__ int32_t g_exl3_splitk_done[es_internal::EXL3_SPLITK_DONE_CAP];
+__device__ float g_mma_splitk_buf[2097152];
+__device__ int32_t g_mma_splitk_done[1024];
 __device__ float g_dense_splitk_f32[es_internal::DENSE_SPLITK_K * es_internal::DENSE_SPLITK_MAX_N];
 __device__ uint32_t g_fp8_scale_buf[4];
 
@@ -287,6 +289,32 @@ cublasHandle_t get_es_cublas_handle(cudaStream_t s) {
             return entries[i].handle;
         }
     }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                            cap_status != cudaStreamCaptureStatusNone);
+    if (capturing) {
+        cublasHandle_t h = fallback_handles[dev];
+        if (!h) {
+            for (int i = 0; i < count; ++i) {
+                if (entries[i].dev == dev && entries[i].handle) {
+                    h = entries[i].handle;
+                    break;
+                }
+            }
+        }
+        if (!h) return nullptr;
+        if (cublasSetStream(h, s) != CUBLAS_STATUS_SUCCESS) {
+            return nullptr;
+        }
+        return h;
+    }
+    if (!fallback_handles[dev]) {
+        cublasHandle_t fb = nullptr;
+        if (cublasCreate(&fb) == CUBLAS_STATUS_SUCCESS) {
+            cublasSetMathMode(fb, CUBLAS_DEFAULT_MATH);
+            fallback_handles[dev] = fb;
+        }
+    }
     if (count < MAX_STREAM_HANDLES) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
@@ -302,11 +330,7 @@ cublasHandle_t get_es_cublas_handle(cudaStream_t s) {
     }
     cublasHandle_t h = fallback_handles[dev];
     if (!h) {
-        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
-            return nullptr;
-        }
-        cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
-        fallback_handles[dev] = h;
+        return nullptr;
     }
     if (cublasSetStream(h, s) != CUBLAS_STATUS_SUCCESS) {
         return nullptr;
@@ -357,12 +381,19 @@ half* get_recon_f16_scratch(size_t need_bytes, cudaStream_t s) {
         ptrs[dev] = nullptr;
         caps[dev] = 0;
     }
+    const size_t max_b = get_recon_f16_max_bytes();
+    const size_t floor_b = (max_b >= (256ULL << 20)) ? (128ULL << 20) : (64ULL << 20);
+    size_t alloc_bytes = (need_bytes < floor_b) ? floor_b : need_bytes;
+    if (alloc_bytes > max_b) alloc_bytes = max_b;
     half* p = nullptr;
-    if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
-        return nullptr;
+    if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
+        if (alloc_bytes == need_bytes || cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            return nullptr;
+        }
+        alloc_bytes = need_bytes;
     }
     ptrs[dev] = p;
-    caps[dev] = need_bytes;
+    caps[dev] = alloc_bytes;
     return p;
 }
 
@@ -371,6 +402,7 @@ half* get_aux_f16_scratch(int slot, size_t need_bytes, cudaStream_t s) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
     constexpr size_t kAuxDecodeCapBytes = 4ULL * 1024ULL * 1024ULL;
+    constexpr size_t kAuxPrefillFloorBytes = 16ULL * 1024ULL * 1024ULL;
     static std::mutex mu;
     static half* decode_ptrs[2][16] = {};
     static half* prefill_ptrs[2][16] = {};
@@ -383,10 +415,15 @@ half* get_aux_f16_scratch(int slot, size_t need_bytes, cudaStream_t s) {
             cap_status != cudaStreamCaptureStatusNone) {
             return nullptr;
         }
-        half* p = nullptr;
-        if (cudaMalloc(&p, kAuxDecodeCapBytes) != cudaSuccess) return nullptr;
-        decode_ptrs[slot][dev] = p;
-        return p;
+        for (int sl = 0; sl < 2; ++sl) {
+            if (!decode_ptrs[sl][dev]) {
+                half* p = nullptr;
+                if (cudaMalloc(&p, kAuxDecodeCapBytes) == cudaSuccess) {
+                    decode_ptrs[sl][dev] = p;
+                }
+            }
+        }
+        return decode_ptrs[slot][dev];
     }
     if (prefill_caps[slot][dev] >= need_bytes) return prefill_ptrs[slot][dev];
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
@@ -400,10 +437,16 @@ half* get_aux_f16_scratch(int slot, size_t need_bytes, cudaStream_t s) {
         prefill_ptrs[slot][dev] = nullptr;
         prefill_caps[slot][dev] = 0;
     }
+    size_t alloc_bytes = (need_bytes < kAuxPrefillFloorBytes) ? kAuxPrefillFloorBytes : need_bytes;
     half* p = nullptr;
-    if (cudaMalloc(&p, need_bytes) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
+        if (alloc_bytes == need_bytes || cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            return nullptr;
+        }
+        alloc_bytes = need_bytes;
+    }
     prefill_ptrs[slot][dev] = p;
-    prefill_caps[slot][dev] = need_bytes;
+    prefill_caps[slot][dev] = alloc_bytes;
     return p;
 }
 
@@ -411,6 +454,7 @@ void* get_fp8_x_scratch(size_t need_bytes, cudaStream_t s) {
     if (need_bytes == 0) return nullptr;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    constexpr size_t kFp8XFloorBytes = 8ULL * 1024ULL * 1024ULL;
     static std::mutex mu;
     static void* ptrs[16] = {};
     static size_t caps[16] = {};
@@ -427,10 +471,16 @@ void* get_fp8_x_scratch(size_t need_bytes, cudaStream_t s) {
         ptrs[dev] = nullptr;
         caps[dev] = 0;
     }
+    size_t alloc_bytes = (need_bytes < kFp8XFloorBytes) ? kFp8XFloorBytes : need_bytes;
     void* p = nullptr;
-    if (cudaMalloc(&p, need_bytes) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
+        if (alloc_bytes == need_bytes || cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            return nullptr;
+        }
+        alloc_bytes = need_bytes;
+    }
     ptrs[dev] = p;
-    caps[dev] = need_bytes;
+    caps[dev] = alloc_bytes;
     return p;
 }
 
@@ -694,6 +744,18 @@ float* get_exl3_splitk_buf() {
 int32_t* get_exl3_splitk_done() {
     int32_t* p = nullptr;
     if (cudaGetSymbolAddress((void**)&p, g_exl3_splitk_done) != cudaSuccess) return nullptr;
+    return p;
+}
+
+float* get_mma_splitk_buf() {
+    float* p = nullptr;
+    if (cudaGetSymbolAddress((void**)&p, g_mma_splitk_buf) != cudaSuccess) return nullptr;
+    return p;
+}
+
+int32_t* get_mma_splitk_done() {
+    int32_t* p = nullptr;
+    if (cudaGetSymbolAddress((void**)&p, g_mma_splitk_done) != cudaSuccess) return nullptr;
     return p;
 }
 

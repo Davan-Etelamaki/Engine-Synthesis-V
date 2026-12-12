@@ -2,6 +2,7 @@
 // Supports both sm_89 and sm_120a targets with zero per-thread local stack usage.
 
 #include "dflash2_common.cuh"
+#include <mutex>
 
 namespace {
 
@@ -194,7 +195,114 @@ __global__ __launch_bounds__(kDFlash2AttnThreads) void dflash2_kv_ring_append_bf
 // ============================================================================
 
 constexpr int kDFlash2TiledAttnWarps = kDFlash2AttnThreads / 32;  // 4 warps (128 threads)
-constexpr int kDFlash2TiledAttnTileK = 16;
+
+struct DFlash2SplitKScratch {
+    float* o_part = nullptr;
+    size_t cap_o = 0;
+    float* ml_part = nullptr;
+    size_t cap_ml = 0;
+};
+
+static bool get_dflash2_splitk_scratch(
+    size_t need_o,
+    size_t need_ml,
+    cudaStream_t stream,
+    float** out_o,
+    float** out_ml)
+{
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    static std::mutex mu;
+    static DFlash2SplitKScratch bufs[16];
+    std::lock_guard<std::mutex> lock(mu);
+    DFlash2SplitKScratch& b = bufs[dev];
+
+    if (b.o_part != nullptr && b.cap_o >= need_o &&
+        b.ml_part != nullptr && b.cap_ml >= need_ml) {
+        *out_o = b.o_part;
+        *out_ml = b.ml_part;
+        return true;
+    }
+
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+
+    if (b.o_part == nullptr || b.cap_o < need_o) {
+        if (b.o_part) {
+            cudaStreamSynchronize(stream);
+            cudaFree(b.o_part);
+            b.o_part = nullptr;
+            b.cap_o = 0;
+        }
+        const size_t alloc_o = need_o < (4ULL << 20) ? (4ULL << 20) : need_o;
+        if (cudaMalloc(&b.o_part, alloc_o * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        b.cap_o = alloc_o;
+    }
+    if (b.ml_part == nullptr || b.cap_ml < need_ml) {
+        if (b.ml_part) {
+            cudaStreamSynchronize(stream);
+            cudaFree(b.ml_part);
+            b.ml_part = nullptr;
+            b.cap_ml = 0;
+        }
+        const size_t alloc_ml = need_ml < (1ULL << 18) ? (1ULL << 18) : need_ml;
+        if (cudaMalloc(&b.ml_part, alloc_ml * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        b.cap_ml = alloc_ml;
+    }
+    *out_o = b.o_part;
+    *out_ml = b.ml_part;
+    return true;
+}
+
+__device__ __forceinline__ float dflash2_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+__device__ __forceinline__ uint32_t dflash2_pack_bf16x2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
+    const uint16_t a = __bfloat16_as_ushort(lo);
+    const uint16_t b = __bfloat16_as_ushort(hi);
+    return (uint32_t)a | ((uint32_t)b << 16);
+}
+
+__device__ __forceinline__ uint32_t dflash2_pack_f32x2_bf16(float lo, float hi) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ void dflash2_mma_m16n8k16_bf16(
+    float (&d)[4],
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ float dflash2_quad_reduce_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+    return v;
+}
+
+__device__ __forceinline__ float dflash2_quad_reduce_sum(float v) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+    return v;
+}
 
 __device__ __forceinline__ int dflash2_ring_slot_index(
     int pos0,
@@ -253,7 +361,7 @@ __device__ __forceinline__ void apply_rmsnorm_rope_warp_regs(
 }
 
 template <int HD>
-__global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_attn_tiled_bf16_kernel(
+__global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_attn_splitk_mma_bf16_kernel(
     const __nv_bfloat16* __restrict__ q_in,
     const __nv_bfloat16* __restrict__ k_block,
     const __nv_bfloat16* __restrict__ v_block,
@@ -264,18 +372,314 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
     const int32_t* __restrict__ slot_ids,
     const int32_t* __restrict__ ctx_lens,
     const int32_t* __restrict__ base_pos,
+    float* __restrict__ o_part,
+    float* __restrict__ ml_part,
+    int bsz,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int ring_cap,
+    int launch_splits,
+    float rope_theta,
+    float rms_eps)
+{
+    constexpr int D_PER_LANE = HD / 32;
+    constexpr int VEC_PER_ROW = HD / 8;
+    constexpr int TOTAL_TILE_VECS = 16 * VEC_PER_ROW;
+    constexpr int K_STEPS = HD / 16;
+    constexpr int O_TILES_PER_WARP = (HD / 4) / 8;  // 2 for HD=64, 4 for HD=128, 8 for HD=256
+
+    const int q_tile   = (int)blockIdx.x;
+    const int kvh_b    = (int)blockIdx.y;
+    const int split_id = (int)blockIdx.z;
+    const int kvh      = kvh_b % num_kv_heads;
+    const int b        = kvh_b / num_kv_heads;
+    if (b >= bsz || kvh >= num_kv_heads || split_id >= launch_splits) {
+        return;
+    }
+
+    const int tid  = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid  = lane >> 2;  // 0..7
+    const int tlg  = lane & 3;   // 0..3
+
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int total_q   = block_size * gqa_ratio;
+    const int q_base    = q_tile * 16;
+    if (q_base >= total_q) {
+        return;
+    }
+
+    const int pos0 = (base_pos != nullptr) ? base_pos[b] : 0;
+    const int32_t slot = (slot_ids != nullptr) ? slot_ids[b] : -1;
+    int eff_ctx = (ctx_lens != nullptr) ? ctx_lens[b] : 0;
+    if (eff_ctx < 0) eff_ctx = 0;
+    if (eff_ctx > ring_cap) eff_ctx = ring_cap;
+    const bool has_ring = (slot >= 0 && eff_ctx > 0 && ring_cap > 0 && k_ring != nullptr && v_ring != nullptr);
+    if (!has_ring) eff_ctx = 0;
+
+    int active_splits = (eff_ctx >= 128) ? 32 : 8;
+    if (active_splits > launch_splits) active_splits = launch_splits;
+
+    const int total_kv = eff_ctx + block_size;
+    const int kv_per_split = (total_kv + active_splits - 1) / active_splits;
+    const int kv_start = split_id * kv_per_split;
+    const int kv_end = (kv_start + kv_per_split < total_kv) ? (kv_start + kv_per_split) : total_kv;
+
+    const int64_t q_blk_base = (int64_t)(b * num_kv_heads + kvh) * (int64_t)total_q;
+
+    if (split_id >= active_splits || kv_start >= kv_end) {
+        if (warp == 0 && tlg == 0) {
+            const int gq0 = q_base + gid;
+            const int gq1 = q_base + gid + 8;
+            if (gq0 < total_q) {
+                const int64_t ml_off = ((q_blk_base + gq0) * launch_splits + split_id) * 2;
+                ml_part[ml_off + 0] = -INFINITY;
+                ml_part[ml_off + 1] = 0.0f;
+            }
+            if (gq1 < total_q) {
+                const int64_t ml_off = ((q_blk_base + gq1) * launch_splits + split_id) * 2;
+                ml_part[ml_off + 0] = -INFINITY;
+                ml_part[ml_off + 1] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    alignas(16) __shared__ __nv_bfloat16 s_q[16][HD];
+    alignas(16) __shared__ __nv_bfloat16 s_k[16][HD];
+    alignas(16) __shared__ __nv_bfloat16 s_v[16][HD];
+
+    // Load 16 Q rows with fused RMSNorm + RoPE into s_q[16][HD]
+    for (int r = warp; r < 16; r += kDFlash2TiledAttnWarps) {
+        const int gq = q_base + r;
+        if (gq < total_q) {
+            const int qt = gq / gqa_ratio;
+            const int qh = kvh * gqa_ratio + (gq % gqa_ratio);
+            const int64_t q_off =
+                (((int64_t)b * (int64_t)block_size + (int64_t)qt) * (int64_t)num_q_heads + (int64_t)qh) * (int64_t)HD;
+            float q_reg[D_PER_LANE];
+            #pragma unroll
+            for (int i = 0; i < D_PER_LANE; ++i) {
+                q_reg[i] = bf16_to_f32(q_in[q_off + lane + i * 32]);
+            }
+            apply_rmsnorm_rope_warp_regs<HD>(q_reg, q_norm_w, pos0 + qt, rope_theta, rms_eps, lane);
+            #pragma unroll
+            for (int i = 0; i < D_PER_LANE; ++i) {
+                s_q[r][lane + i * 32] = f32_to_bf16(q_reg[i]);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < D_PER_LANE; ++i) {
+                s_q[r][lane + i * 32] = f32_to_bf16(0.0f);
+            }
+        }
+    }
+    __syncthreads();
+
+    const float scale_log2 = rsqrtf((float)HD) * 1.4426950408889634f;
+    float m_lo = -INFINITY;
+    float m_hi = -INFINITY;
+    float l_lo = 0.0f;
+    float l_hi = 0.0f;
+
+    float o_acc[O_TILES_PER_WARP][4];
+    #pragma unroll
+    for (int j = 0; j < O_TILES_PER_WARP; ++j) {
+        o_acc[j][0] = 0.0f;
+        o_acc[j][1] = 0.0f;
+        o_acc[j][2] = 0.0f;
+        o_acc[j][3] = 0.0f;
+    }
+
+    const int64_t kv_row_stride = (int64_t)num_kv_heads * (int64_t)HD;
+    const int64_t kvh_off       = (int64_t)kvh * (int64_t)HD;
+    const int64_t ring_slot_base = has_ring ? ((int64_t)slot * (int64_t)ring_cap * kv_row_stride + kvh_off) : 0;
+    const int p_start = has_ring ? dflash2_ring_slot_index(pos0, eff_ctx, 0, ring_cap) : 0;
+    const int64_t blk_batch_base = (int64_t)b * (int64_t)block_size * kv_row_stride + kvh_off;
+    const int warp_d0 = warp * (HD / 4);
+
+    for (int t0 = kv_start; t0 < kv_end; t0 += 16) {
+        const int tile_n = (kv_end - t0 < 16) ? (kv_end - t0) : 16;
+
+        // Cooperative vectorized load of s_v (and ring rows of s_k)
+        #pragma unroll
+        for (int u = tid; u < TOTAL_TILE_VECS; u += kDFlash2AttnThreads) {
+            const int r = u / VEC_PER_ROW;
+            const int v_idx = u & (VEC_PER_ROW - 1);
+            if (r < tile_n) {
+                const int kv_idx = t0 + r;
+                if (kv_idx < eff_ctx) {
+                    const int p_sum = p_start + kv_idx;
+                    const int p = (p_sum >= ring_cap) ? (p_sum - ring_cap) : p_sum;
+                    const int64_t kv_off = ring_slot_base + (int64_t)p * kv_row_stride;
+                    reinterpret_cast<uint4*>(&s_k[r][0])[v_idx] =
+                        reinterpret_cast<const uint4*>(k_ring + kv_off)[v_idx];
+                    reinterpret_cast<uint4*>(&s_v[r][0])[v_idx] =
+                        reinterpret_cast<const uint4*>(v_ring + kv_off)[v_idx];
+                } else {
+                    const int blk_t = kv_idx - eff_ctx;
+                    const int64_t kv_off = blk_batch_base + (int64_t)blk_t * kv_row_stride;
+                    reinterpret_cast<uint4*>(&s_v[r][0])[v_idx] =
+                        reinterpret_cast<const uint4*>(v_block + kv_off)[v_idx];
+                }
+            } else {
+                reinterpret_cast<uint4*>(&s_k[r][0])[v_idx] = make_uint4(0u, 0u, 0u, 0u);
+                reinterpret_cast<uint4*>(&s_v[r][0])[v_idx] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        // Fused K-RMSNorm + RoPE for any draft-block rows in this tile
+        if (t0 + tile_n > eff_ctx) {
+            for (int r = warp; r < tile_n; r += kDFlash2TiledAttnWarps) {
+                const int kv_idx = t0 + r;
+                if (kv_idx >= eff_ctx) {
+                    const int blk_t = kv_idx - eff_ctx;
+                    const int64_t kv_off = blk_batch_base + (int64_t)blk_t * kv_row_stride;
+                    float k_reg[D_PER_LANE];
+                    #pragma unroll
+                    for (int i = 0; i < D_PER_LANE; ++i) {
+                        k_reg[i] = bf16_to_f32(k_block[kv_off + lane + i * 32]);
+                    }
+                    apply_rmsnorm_rope_warp_regs<HD>(k_reg, k_norm_w, pos0 + blk_t, rope_theta, rms_eps, lane);
+                    #pragma unroll
+                    for (int i = 0; i < D_PER_LANE; ++i) {
+                        s_k[r][lane + i * 32] = f32_to_bf16(k_reg[i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // S = Q @ K^T via mma.m16n8k16 (2 N-tiles of 8 -> 16x16 scores)
+        float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int ks = 0; ks < K_STEPS; ++ks) {
+            const int k0 = ks * 16 + tlg * 2;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[gid][k0]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[gid + 8][k0]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[gid][k0 + 8]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[gid + 8][k0 + 8]);
+
+            const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_k[gid][k0]);
+            const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_k[gid][k0 + 8]);
+            dflash2_mma_m16n8k16_bf16(s0, a0, a1, a2, a3, b00, b01);
+
+            const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_k[gid + 8][k0]);
+            const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_k[gid + 8][k0 + 8]);
+            dflash2_mma_m16n8k16_bf16(s1, a0, a1, a2, a3, b10, b11);
+        }
+
+        const int c0 = tlg * 2;
+        const int c1 = c0 + 1;
+        const int c2 = c0 + 8;
+        const int c3 = c0 + 9;
+        s0[0] = (c0 < tile_n) ? (s0[0] * scale_log2) : -INFINITY;
+        s0[1] = (c1 < tile_n) ? (s0[1] * scale_log2) : -INFINITY;
+        s0[2] = (c0 < tile_n) ? (s0[2] * scale_log2) : -INFINITY;
+        s0[3] = (c1 < tile_n) ? (s0[3] * scale_log2) : -INFINITY;
+        s1[0] = (c2 < tile_n) ? (s1[0] * scale_log2) : -INFINITY;
+        s1[1] = (c3 < tile_n) ? (s1[1] * scale_log2) : -INFINITY;
+        s1[2] = (c2 < tile_n) ? (s1[2] * scale_log2) : -INFINITY;
+        s1[3] = (c3 < tile_n) ? (s1[3] * scale_log2) : -INFINITY;
+
+        // Online base-2 softmax via ex2.approx.f32
+        const float tile_m_lo = dflash2_quad_reduce_max(fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1])));
+        const float tile_m_hi = dflash2_quad_reduce_max(fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3])));
+        const float m_lo_new = fmaxf(m_lo, tile_m_lo);
+        const float m_hi_new = fmaxf(m_hi, tile_m_hi);
+
+        const float alpha_lo = (m_lo == -INFINITY) ? 0.0f : dflash2_ex2_approx(m_lo - m_lo_new);
+        const float alpha_hi = (m_hi == -INFINITY) ? 0.0f : dflash2_ex2_approx(m_hi - m_hi_new);
+
+        const float p00 = (s0[0] == -INFINITY) ? 0.0f : dflash2_ex2_approx(s0[0] - m_lo_new);
+        const float p01 = (s0[1] == -INFINITY) ? 0.0f : dflash2_ex2_approx(s0[1] - m_lo_new);
+        const float p10 = (s1[0] == -INFINITY) ? 0.0f : dflash2_ex2_approx(s1[0] - m_lo_new);
+        const float p11 = (s1[1] == -INFINITY) ? 0.0f : dflash2_ex2_approx(s1[1] - m_lo_new);
+
+        const float p02 = (s0[2] == -INFINITY) ? 0.0f : dflash2_ex2_approx(s0[2] - m_hi_new);
+        const float p03 = (s0[3] == -INFINITY) ? 0.0f : dflash2_ex2_approx(s0[3] - m_hi_new);
+        const float p12 = (s1[2] == -INFINITY) ? 0.0f : dflash2_ex2_approx(s1[2] - m_hi_new);
+        const float p13 = (s1[3] == -INFINITY) ? 0.0f : dflash2_ex2_approx(s1[3] - m_hi_new);
+
+        l_lo = l_lo * alpha_lo + dflash2_quad_reduce_sum((p00 + p01) + (p10 + p11));
+        l_hi = l_hi * alpha_hi + dflash2_quad_reduce_sum((p02 + p03) + (p12 + p13));
+        m_lo = m_lo_new;
+        m_hi = m_hi_new;
+
+        const uint32_t pa0 = dflash2_pack_f32x2_bf16(p00, p01);
+        const uint32_t pa1 = dflash2_pack_f32x2_bf16(p02, p03);
+        const uint32_t pa2 = dflash2_pack_f32x2_bf16(p10, p11);
+        const uint32_t pa3 = dflash2_pack_f32x2_bf16(p12, p13);
+
+        // Rescale O_acc and accumulate P @ V via mma.m16n8k16 for this warp's HD/4 columns
+        #pragma unroll
+        for (int j = 0; j < O_TILES_PER_WARP; ++j) {
+            o_acc[j][0] *= alpha_lo;
+            o_acc[j][1] *= alpha_lo;
+            o_acc[j][2] *= alpha_hi;
+            o_acc[j][3] *= alpha_hi;
+
+            const int col_v = warp_d0 + j * 8 + gid;
+            const uint32_t vb0 = dflash2_pack_bf16x2(s_v[c0][col_v], s_v[c1][col_v]);
+            const uint32_t vb1 = dflash2_pack_bf16x2(s_v[c2][col_v], s_v[c3][col_v]);
+            dflash2_mma_m16n8k16_bf16(o_acc[j], pa0, pa1, pa2, pa3, vb0, vb1);
+        }
+
+        if (t0 + 16 < kv_end) {
+            __syncthreads();
+        }
+    }
+
+    // Write partial O and (m, l) for this split
+    const int gq0 = q_base + gid;
+    const int gq1 = q_base + gid + 8;
+    if (gq0 < total_q) {
+        const int64_t o_base = ((q_blk_base + gq0) * launch_splits + split_id) * HD;
+        #pragma unroll
+        for (int j = 0; j < O_TILES_PER_WARP; ++j) {
+            const int d = warp_d0 + j * 8 + tlg * 2;
+            o_part[o_base + d + 0] = o_acc[j][0];
+            o_part[o_base + d + 1] = o_acc[j][1];
+        }
+        if (warp == 0 && tlg == 0) {
+            const int64_t ml_off = ((q_blk_base + gq0) * launch_splits + split_id) * 2;
+            ml_part[ml_off + 0] = m_lo;
+            ml_part[ml_off + 1] = l_lo;
+        }
+    }
+    if (gq1 < total_q) {
+        const int64_t o_base = ((q_blk_base + gq1) * launch_splits + split_id) * HD;
+        #pragma unroll
+        for (int j = 0; j < O_TILES_PER_WARP; ++j) {
+            const int d = warp_d0 + j * 8 + tlg * 2;
+            o_part[o_base + d + 0] = o_acc[j][2];
+            o_part[o_base + d + 1] = o_acc[j][3];
+        }
+        if (warp == 0 && tlg == 0) {
+            const int64_t ml_off = ((q_blk_base + gq1) * launch_splits + split_id) * 2;
+            ml_part[ml_off + 0] = m_hi;
+            ml_part[ml_off + 1] = l_hi;
+        }
+    }
+}
+
+template <int HD>
+__global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_attn_splitk_merge_bf16_kernel(
+    const float* __restrict__ o_part,
+    const float* __restrict__ ml_part,
+    const int32_t* __restrict__ ctx_lens,
     __nv_bfloat16* __restrict__ attn_out,
     int bsz,
     int block_size,
     int num_q_heads,
     int num_kv_heads,
     int ring_cap,
-    float rope_theta,
-    float rms_eps)
+    int launch_splits)
 {
     constexpr int D_PER_LANE = HD / 32;
-    constexpr int VEC_PER_ROW = HD / 8;
-    constexpr int TOTAL_TILE_VECS = kDFlash2TiledAttnTileK * VEC_PER_ROW;
 
     const int kvh = (int)blockIdx.y;
     const int b   = (int)blockIdx.z;
@@ -288,157 +692,60 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
     const int lane = tid & 31;
 
     const int gqa_ratio = num_q_heads / num_kv_heads;
-    const int total_q = block_size * gqa_ratio;
+    const int total_q   = block_size * gqa_ratio;
     const int gq = (int)blockIdx.x * kDFlash2TiledAttnWarps + warp;
-    const bool active_q = (gq < total_q);
-    const int qt = active_q ? (gq / gqa_ratio) : 0;
-    const int qh = active_q ? (kvh * gqa_ratio + (gq % gqa_ratio)) : 0;
+    if (gq >= total_q) {
+        return;
+    }
 
-    const int pos0 = (base_pos != nullptr) ? base_pos[b] : 0;
-    const int32_t slot = (slot_ids != nullptr) ? slot_ids[b] : -1;
     int eff_ctx = (ctx_lens != nullptr) ? ctx_lens[b] : 0;
     if (eff_ctx < 0) eff_ctx = 0;
     if (eff_ctx > ring_cap) eff_ctx = ring_cap;
+    int active_splits = (eff_ctx >= 128) ? 32 : 8;
+    if (active_splits > launch_splits) active_splits = launch_splits;
 
-    alignas(16) __shared__ __nv_bfloat16 s_k[kDFlash2TiledAttnTileK][HD];
-    alignas(16) __shared__ __nv_bfloat16 s_v[kDFlash2TiledAttnTileK][HD];
+    const int64_t q_global = (int64_t)(b * num_kv_heads + kvh) * (int64_t)total_q + (int64_t)gq;
+    const int64_t ml_base  = q_global * (int64_t)launch_splits * 2;
 
-    float q_reg[D_PER_LANE];
-    float acc_reg[D_PER_LANE];
+    float m_s = -INFINITY;
+    float l_s = 0.0f;
+    if (lane < active_splits) {
+        m_s = ml_part[ml_base + (int64_t)lane * 2 + 0];
+        l_s = ml_part[ml_base + (int64_t)lane * 2 + 1];
+    }
 
-    if (active_q) {
-        const int64_t q_off =
-            (((int64_t)b * (int64_t)block_size + (int64_t)qt) * (int64_t)num_q_heads + (int64_t)qh) * (int64_t)HD;
+    const float m_max = warp_reduce_max(m_s);
+    const bool valid_s = (lane < active_splits && l_s > 0.0f && m_max > -INFINITY);
+    const float scale_s = valid_s ? dflash2_ex2_approx(m_s - m_max) : 0.0f;
+    const float l_total = warp_reduce_sum(valid_s ? (scale_s * l_s) : 0.0f);
+    uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, valid_s);
+
+    float acc[D_PER_LANE];
+    #pragma unroll
+    for (int i = 0; i < D_PER_LANE; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    const int64_t o_q_base = q_global * (int64_t)launch_splits * (int64_t)HD;
+    while (active_mask != 0u) {
+        const int s = __ffs((int)active_mask) - 1;
+        active_mask &= active_mask - 1u;
+        const float w = __shfl_sync(0xFFFFFFFFu, scale_s, s);
+        const float* o_src = o_part + o_q_base + (int64_t)s * (int64_t)HD;
         #pragma unroll
         for (int i = 0; i < D_PER_LANE; ++i) {
-            q_reg[i] = bf16_to_f32(q_in[q_off + lane + i * 32]);
-            acc_reg[i] = 0.0f;
-        }
-        apply_rmsnorm_rope_warp_regs<HD>(q_reg, q_norm_w, pos0 + qt, rope_theta, rms_eps, lane);
-    }
-
-    const float scale = rsqrtf((float)HD);
-    float m_i = -INFINITY;
-    float l_i = 0.0f;
-
-    const int64_t kv_row_stride = (int64_t)num_kv_heads * (int64_t)HD;
-    const int64_t kvh_off       = (int64_t)kvh * (int64_t)HD;
-
-    // Phase A: Attend over valid circular context KV ring entries (already normalized + RoPE'd)
-    if (slot >= 0 && eff_ctx > 0 && ring_cap > 0 && k_ring != nullptr && v_ring != nullptr) {
-        const int64_t ring_slot_base = (int64_t)slot * (int64_t)ring_cap * kv_row_stride + kvh_off;
-        const int p_start = dflash2_ring_slot_index(pos0, eff_ctx, 0, ring_cap);
-
-        for (int t0 = 0; t0 < eff_ctx; t0 += kDFlash2TiledAttnTileK) {
-            const int tile_n = (eff_ctx - t0 < kDFlash2TiledAttnTileK) ? (eff_ctx - t0) : kDFlash2TiledAttnTileK;
-
-            #pragma unroll
-            for (int u = tid; u < TOTAL_TILE_VECS; u += kDFlash2AttnThreads) {
-                const int r = u / VEC_PER_ROW;
-                if (r < tile_n) {
-                    const int v_idx = u & (VEC_PER_ROW - 1);
-                    const int p_sum = p_start + t0 + r;
-                    const int p = (p_sum >= ring_cap) ? (p_sum - ring_cap) : p_sum;
-                    const int64_t kv_off = ring_slot_base + (int64_t)p * kv_row_stride;
-                    reinterpret_cast<uint4*>(&s_k[r][0])[v_idx] =
-                        reinterpret_cast<const uint4*>(k_ring + kv_off)[v_idx];
-                    reinterpret_cast<uint4*>(&s_v[r][0])[v_idx] =
-                        reinterpret_cast<const uint4*>(v_ring + kv_off)[v_idx];
-                }
-            }
-            __syncthreads();
-
-            if (active_q) {
-                for (int r = 0; r < tile_n; ++r) {
-                    float dot = 0.0f;
-                    #pragma unroll
-                    for (int i = 0; i < D_PER_LANE; ++i) {
-                        dot += q_reg[i] * bf16_to_f32(s_k[r][lane + i * 32]);
-                    }
-                    const float score = warp_reduce_sum(dot) * scale;
-
-                    const float m_new = fmaxf(m_i, score);
-                    const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-                    const float beta  = expf(score - m_new);
-                    l_i = l_i * alpha + beta;
-                    m_i = m_new;
-
-                    #pragma unroll
-                    for (int i = 0; i < D_PER_LANE; ++i) {
-                        acc_reg[i] = acc_reg[i] * alpha + beta * bf16_to_f32(s_v[r][lane + i * 32]);
-                    }
-                }
-            }
-            __syncthreads();
+            acc[i] += w * o_src[lane + i * 32];
         }
     }
 
-    // Phase B: Attend bidirectionally over all draft block tokens (fused K-RMSNorm + RoPE)
-    const int64_t blk_batch_base = (int64_t)b * (int64_t)block_size * kv_row_stride + kvh_off;
-
-    for (int b0 = 0; b0 < block_size; b0 += kDFlash2TiledAttnTileK) {
-        const int tile_n = (block_size - b0 < kDFlash2TiledAttnTileK) ? (block_size - b0) : kDFlash2TiledAttnTileK;
-
-        #pragma unroll
-        for (int u = tid; u < TOTAL_TILE_VECS; u += kDFlash2AttnThreads) {
-            const int r = u / VEC_PER_ROW;
-            if (r < tile_n) {
-                const int v_idx = u & (VEC_PER_ROW - 1);
-                const int64_t kv_off = blk_batch_base + (int64_t)(b0 + r) * kv_row_stride;
-                reinterpret_cast<uint4*>(&s_v[r][0])[v_idx] =
-                    reinterpret_cast<const uint4*>(v_block + kv_off)[v_idx];
-            }
-        }
-
-        for (int r = warp; r < tile_n; r += kDFlash2TiledAttnWarps) {
-            const int64_t kv_off = blk_batch_base + (int64_t)(b0 + r) * kv_row_stride;
-            float k_reg[D_PER_LANE];
-            #pragma unroll
-            for (int i = 0; i < D_PER_LANE; ++i) {
-                k_reg[i] = bf16_to_f32(k_block[kv_off + lane + i * 32]);
-            }
-            apply_rmsnorm_rope_warp_regs<HD>(k_reg, k_norm_w, pos0 + b0 + r, rope_theta, rms_eps, lane);
-            #pragma unroll
-            for (int i = 0; i < D_PER_LANE; ++i) {
-                s_k[r][lane + i * 32] = f32_to_bf16(k_reg[i]);
-            }
-        }
-        __syncthreads();
-
-        if (active_q) {
-            for (int r = 0; r < tile_n; ++r) {
-                float dot = 0.0f;
-                #pragma unroll
-                for (int i = 0; i < D_PER_LANE; ++i) {
-                    dot += q_reg[i] * bf16_to_f32(s_k[r][lane + i * 32]);
-                }
-                const float score = warp_reduce_sum(dot) * scale;
-
-                const float m_new = fmaxf(m_i, score);
-                const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-                const float beta  = expf(score - m_new);
-                l_i = l_i * alpha + beta;
-                m_i = m_new;
-
-                #pragma unroll
-                for (int i = 0; i < D_PER_LANE; ++i) {
-                    acc_reg[i] = acc_reg[i] * alpha + beta * bf16_to_f32(s_v[r][lane + i * 32]);
-                }
-            }
-        }
-        if (b0 + kDFlash2TiledAttnTileK < block_size) {
-            __syncthreads();
-        }
-    }
-
-    if (active_q) {
-        const int64_t q_off =
-            (((int64_t)b * (int64_t)block_size + (int64_t)qt) * (int64_t)num_q_heads + (int64_t)qh) * (int64_t)HD;
-        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        #pragma unroll
-        for (int i = 0; i < D_PER_LANE; ++i) {
-            attn_out[q_off + lane + i * 32] = f32_to_bf16(acc_reg[i] * inv_l);
-        }
+    const int qt = gq / gqa_ratio;
+    const int qh = kvh * gqa_ratio + (gq % gqa_ratio);
+    const int64_t q_off =
+        (((int64_t)b * (int64_t)block_size + (int64_t)qt) * (int64_t)num_q_heads + (int64_t)qh) * (int64_t)HD;
+    const float inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < D_PER_LANE; ++i) {
+        attn_out[q_off + lane + i * 32] = f32_to_bf16(acc[i] * inv_l);
     }
 }
 
@@ -799,41 +1106,59 @@ extern "C" int es_dflash2_bidir_sliding_attn_bf16(
     const bool aligned16 =
         (((uintptr_t)k_block | (uintptr_t)v_block |
           (uintptr_t)k_ring  | (uintptr_t)v_ring) & 15u) == 0u;
-    const bool use_tiled =
+    const bool use_splitk_mma =
         aligned16 &&
+        ((int64_t)num_kv_heads * (int64_t)bsz) <= 65535 &&
         num_kv_heads <= 65535 &&
         bsz <= 65535 &&
         total_q64 > 0 &&
         (head_dim == 64 || head_dim == 128 || head_dim == 256);
 
-    if (use_tiled) {
-        const dim3 block(kDFlash2AttnThreads);
-        const dim3 grid(
-            (unsigned)((total_q64 + kDFlash2TiledAttnWarps - 1) / kDFlash2TiledAttnWarps),
-            (unsigned)num_kv_heads,
-            (unsigned)bsz);
-        auto launch_tiled = [&]<int HD>() {
-            dflash2_bidir_sliding_attn_tiled_bf16_kernel<HD><<<grid, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                reinterpret_cast<const __nv_bfloat16*>(q_in),
-                reinterpret_cast<const __nv_bfloat16*>(k_block),
-                reinterpret_cast<const __nv_bfloat16*>(v_block),
-                reinterpret_cast<const __nv_bfloat16*>(k_ring),
-                reinterpret_cast<const __nv_bfloat16*>(v_ring),
-                reinterpret_cast<const __nv_bfloat16*>(q_norm_w),
-                reinterpret_cast<const __nv_bfloat16*>(k_norm_w),
-                slot_ids, ctx_lens, base_pos,
-                reinterpret_cast<__nv_bfloat16*>(attn_out),
-                bsz, block_size, num_q_heads, num_kv_heads, ring_cap,
-                rope_theta, rms_eps);
-        };
-        if (head_dim == 64) {
-            launch_tiled.template operator()<64>();
-        } else if (head_dim == 128) {
-            launch_tiled.template operator()<128>();
-        } else {
-            launch_tiled.template operator()<256>();
+    if (use_splitk_mma) {
+        const int launch_splits = (ring_cap >= 128) ? 32 : 8;
+        const size_t total_q_all = (size_t)bsz * (size_t)num_kv_heads * (size_t)total_q64;
+        const size_t need_o  = total_q_all * (size_t)launch_splits * (size_t)head_dim;
+        const size_t need_ml = total_q_all * (size_t)launch_splits * 2u;
+        float* o_part = nullptr;
+        float* ml_part = nullptr;
+        cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+        if (get_dflash2_splitk_scratch(need_o, need_ml, cu_stream, &o_part, &ml_part)) {
+            const dim3 block(kDFlash2AttnThreads);
+            const dim3 grid_s1(
+                (unsigned)((total_q64 + 15) / 16),
+                (unsigned)(num_kv_heads * bsz),
+                (unsigned)launch_splits);
+            const dim3 grid_s2(
+                (unsigned)((total_q64 + kDFlash2TiledAttnWarps - 1) / kDFlash2TiledAttnWarps),
+                (unsigned)num_kv_heads,
+                (unsigned)bsz);
+            auto launch_splitk = [&]<int HD>() {
+                dflash2_bidir_sliding_attn_splitk_mma_bf16_kernel<HD><<<grid_s1, block, 0, cu_stream>>>(
+                    reinterpret_cast<const __nv_bfloat16*>(q_in),
+                    reinterpret_cast<const __nv_bfloat16*>(k_block),
+                    reinterpret_cast<const __nv_bfloat16*>(v_block),
+                    reinterpret_cast<const __nv_bfloat16*>(k_ring),
+                    reinterpret_cast<const __nv_bfloat16*>(v_ring),
+                    reinterpret_cast<const __nv_bfloat16*>(q_norm_w),
+                    reinterpret_cast<const __nv_bfloat16*>(k_norm_w),
+                    slot_ids, ctx_lens, base_pos,
+                    o_part, ml_part,
+                    bsz, block_size, num_q_heads, num_kv_heads, ring_cap, launch_splits,
+                    rope_theta, rms_eps);
+                dflash2_bidir_sliding_attn_splitk_merge_bf16_kernel<HD><<<grid_s2, block, 0, cu_stream>>>(
+                    o_part, ml_part, ctx_lens,
+                    reinterpret_cast<__nv_bfloat16*>(attn_out),
+                    bsz, block_size, num_q_heads, num_kv_heads, ring_cap, launch_splits);
+            };
+            if (head_dim == 64) {
+                launch_splitk.template operator()<64>();
+            } else if (head_dim == 128) {
+                launch_splitk.template operator()<128>();
+            } else {
+                launch_splitk.template operator()<256>();
+            }
+            return (int)cudaGetLastError();
         }
-        return (int)cudaGetLastError();
     }
 
     const dim3 block(kDFlash2AttnThreads);

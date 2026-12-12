@@ -509,9 +509,8 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 				}
 			}
 			used_flat_fa2 = true
-		} else if is_prefill && start_pos > 0 && bsz == 1 && head_dim <= 256
-			&& (num_q_heads % num_kv_heads) == 0 && (num_q_heads / num_kv_heads) <= 8
-			&& m.kv_bufs.d_block_table != unsafe { nil } && cuda.is_cuda_enabled() {
+		} else if should_use_nvfp4_paged_prefill_gqa_tc(is_prefill, use_wide_fa2, start_pos, bsz,
+			head_dim, num_q_heads, num_kv_heads, m.kv_bufs.d_block_table != unsafe { nil }, cuda.is_cuda_enabled()) {
 			rc_gqa := cuda.nvfp4_paged_prefill_gqa_tc(
 				m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales,
 				l_sk, sk_slot_pf, m.kv_bufs.d_block_table, m.act.attn_out,

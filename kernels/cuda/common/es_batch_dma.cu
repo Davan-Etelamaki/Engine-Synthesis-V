@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <vector>
 
 extern "C" int es_memcpy_batch_async(
     void** dsts,
@@ -32,13 +33,35 @@ extern "C" int es_memcpy_batch_async(
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-    // cudaMemcpyBatchAsync requires a non-null stream in CUDA 13.x.
-    if (cu_stream != nullptr && sizeof(unsigned long long) == sizeof(size_t)) {
+    // cudaMemcpyBatchAsync requires an explicit non-default stream in CUDA 13.x.
+    const bool valid_batch_stream =
+        (cu_stream != nullptr) &&
+        (cu_stream != cudaStreamLegacy) &&
+        (cu_stream != cudaStreamPerThread);
+    if (valid_batch_stream && sizeof(unsigned long long) == sizeof(size_t)) {
+        constexpr uint64_t kOverlapMaxBytes = 128ULL * 1024ULL;
+        bool all_small = true;
+        bool needs_filter = false;
+        int valid_count = 0;
+        for (int i = 0; i < count; ++i) {
+            if (sizes[i] == 0ULL || dsts[i] == nullptr || srcs[i] == nullptr) {
+                needs_filter = true;
+                continue;
+            }
+            if (sizes[i] > kOverlapMaxBytes) {
+                all_small = false;
+            }
+            ++valid_count;
+        }
+        if (valid_count == 0) {
+            return ES_OK;
+        }
+
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess) {
             cudaMemcpyAttributes attr{};
             attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-            attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+            attr.flags = all_small ? cudaMemcpyFlagPreferOverlapWithCompute : cudaMemcpyFlagDefault;
             if (kind == 1) {
                 attr.srcLocHint.type = cudaMemLocationTypeHost;
                 attr.srcLocHint.id = 0;
@@ -55,12 +78,34 @@ extern "C" int es_memcpy_batch_async(
                 attr.dstLocHint.type = cudaMemLocationTypeDevice;
                 attr.dstLocHint.id = dev;
             }
+
+            void** batch_dsts = dsts;
+            const void** batch_srcs = srcs;
+            const size_t* batch_sizes = reinterpret_cast<const size_t*>(sizes);
+            std::vector<void*> filt_dsts;
+            std::vector<const void*> filt_srcs;
+            std::vector<size_t> filt_sizes;
+            if (needs_filter) {
+                filt_dsts.reserve((size_t)valid_count);
+                filt_srcs.reserve((size_t)valid_count);
+                filt_sizes.reserve((size_t)valid_count);
+                for (int i = 0; i < count; ++i) {
+                    if (sizes[i] == 0ULL || dsts[i] == nullptr || srcs[i] == nullptr) continue;
+                    filt_dsts.push_back(dsts[i]);
+                    filt_srcs.push_back(srcs[i]);
+                    filt_sizes.push_back((size_t)sizes[i]);
+                }
+                batch_dsts = filt_dsts.data();
+                batch_srcs = filt_srcs.data();
+                batch_sizes = filt_sizes.data();
+            }
+
             size_t attr_idx = 0;
             cudaError_t berr = cudaMemcpyBatchAsync(
-                dsts,
-                srcs,
-                reinterpret_cast<const size_t*>(sizes),
-                (size_t)count,
+                batch_dsts,
+                batch_srcs,
+                batch_sizes,
+                (size_t)valid_count,
                 &attr,
                 &attr_idx,
                 1,
@@ -75,7 +120,7 @@ extern "C" int es_memcpy_batch_async(
 #endif
 
     for (int i = 0; i < count; ++i) {
-        if (sizes[i] == 0ULL) continue;
+        if (sizes[i] == 0ULL || dsts[i] == nullptr || srcs[i] == nullptr) continue;
         cudaError_t err = cudaMemcpyAsync(dsts[i], srcs[i], (size_t)sizes[i], cu_kind, cu_stream);
         if (err != cudaSuccess) {
             return ES_ERR_CUDA;

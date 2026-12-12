@@ -1,4 +1,5 @@
 #include "gdn_common.cuh"
+#include <atomic>
 
 extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
     const void* qkv, const void* conv_w, const void* conv_b,
@@ -11,6 +12,17 @@ extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
     int32_t slots, int32_t group_factor, int32_t layer_idx,
     int32_t staged_mode, int32_t state_is_f16, es_stream_t stream);
 
+es_status_t gdn_launch_proj_replay_wy(
+    const half* keep_qkv, const half* keep_a, const half* keep_b,
+    const half* conv_hist_init, const half* conv_w, const half* conv_b,
+    const float* A_log, const float* dt_bias,
+    half* base_conv_state, void* base_ssm_state,
+    const int32_t* d_slots, int32_t slot, int32_t keep,
+    int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim,
+    int32_t gf, int32_t slots, int32_t layer_idx, int32_t state_is_f16,
+    void* scratch_base, cudaStream_t cu_stream);
+
 GdnWyScratch& gdn_wy_scratch() {
     static GdnWyScratch s;
     return s;
@@ -18,7 +30,15 @@ GdnWyScratch& gdn_wy_scratch() {
 
 namespace {
 
+static std::atomic<size_t> g_wy_fast_cap{0};
+static std::atomic<void*>  g_wy_fast_ptr{nullptr};
+
 static void* gdn_ensure_wy_scratch(size_t need_bytes, cudaStream_t cu_stream, const char* tag) {
+    // Lock-free hot path: avoid mutex and CUDA API overhead once capacity is sufficient.
+    if (g_wy_fast_cap.load(std::memory_order_acquire) >= need_bytes) {
+        void* p = g_wy_fast_ptr.load(std::memory_order_relaxed);
+        if (p) return p;
+    }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     bool is_capturing = (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
                          cap_status != cudaStreamCaptureStatusNone);
@@ -27,6 +47,8 @@ static void* gdn_ensure_wy_scratch(size_t need_bytes, cudaStream_t cu_stream, co
     if (sc.cap_bytes < need_bytes) {
         if (!is_capturing) {
             if (sc.ptr) {
+                g_wy_fast_cap.store(0, std::memory_order_release);
+                g_wy_fast_ptr.store(nullptr, std::memory_order_relaxed);
                 cudaStreamSynchronize(cu_stream);
                 cudaFree(sc.ptr);
                 sc.ptr = nullptr;
@@ -42,6 +64,10 @@ static void* gdn_ensure_wy_scratch(size_t need_bytes, cudaStream_t cu_stream, co
                         tag, need_bytes, cudaGetErrorString(err_m));
             }
         }
+    }
+    if (sc.ptr && sc.cap_bytes > 0) {
+        g_wy_fast_ptr.store(sc.ptr, std::memory_order_relaxed);
+        g_wy_fast_cap.store(sc.cap_bytes, std::memory_order_release);
     }
     return (sc.cap_bytes >= need_bytes) ? sc.ptr : nullptr;
 }
@@ -1085,10 +1111,35 @@ int es_gdn_proj_replay_v2(
     }
 
     const int32_t gf = (group_factor > 0) ? group_factor : (num_v_heads / num_k_heads);
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+
+    // Chunkwise WY state-only advancement for keep >= 32 (avoids 3*keep barriers).
+    // Temporarily keep exact sequential replay until WY state-only prep parity is fixed.
+    if (false && keep >= 32 && keep <= GDN_WY_MAX_SEG && head_k_dim == head_v_dim) {
+        const size_t sz_k  = align256((size_t)num_k_heads * keep * head_k_dim * sizeof(half));
+        const size_t sz_vu = align256((size_t)num_v_heads * keep * head_v_dim * sizeof(half));
+        const size_t sz_w  = align256((size_t)num_v_heads * keep * head_k_dim * sizeof(half));
+        const size_t sz_g  = align256((size_t)num_v_heads * keep * sizeof(float));
+        const size_t sz_b  = align256((size_t)num_v_heads * keep * sizeof(float));
+        const size_t need_bytes = sz_k + sz_vu + sz_w + sz_g + sz_b;
+
+        void* scratch_base = gdn_ensure_wy_scratch(need_bytes, cu_stream, "es_gdn_proj_replay_v2");
+        if (scratch_base) {
+            return (int)gdn_launch_proj_replay_wy(
+                (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
+                (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
+                (const float*)A_log, (const float*)dt_bias,
+                (half*)base_conv_state, base_ssm_state,
+                d_slots, slot, keep,
+                num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+                gf, slots, layer_idx, state_is_f16,
+                scratch_base, cu_stream);
+        }
+    }
+
     const int v_tiles = (head_v_dim + PK_V_TILE - 1) / PK_V_TILE;
     dim3 grid((unsigned)num_v_heads, (unsigned)v_tiles, 1);
     dim3 block((unsigned)PK_V_VEC4, (unsigned)PK_K_THREADS, 1);
-    cudaStream_t cu_stream = (cudaStream_t)stream;
 
     cudaError_t err = state_is_f16
         ? gdn_launch_kernel_pdl(

@@ -136,8 +136,8 @@ __device__ __forceinline__ void decode_process_token_vec(
     }
     float score = (dot + q_km_dot) * sm_scale;
     float m_new = fmaxf(m_max, score);
-    float alpha = expf(m_max - m_new);
-    float w = expf(score - m_new);
+    float alpha = exp2f(m_max - m_new);
+    float w = exp2f(score - m_new);
     l_sum = l_sum * alpha + w;
     float w_vs = w * vs;
     #pragma unroll
@@ -223,8 +223,8 @@ __device__ __forceinline__ void decode_process_token_fp16(
     }
     float score = dot * sm_scale;
     float m_new = fmaxf(m_max, score);
-    float alpha = expf(m_max - m_new);
-    float w = expf(score - m_new);
+    float alpha = exp2f(m_max - m_new);
+    float w = exp2f(score - m_new);
     l_sum = l_sum * alpha + w;
     #pragma unroll
     for (int b = 0; b < PAIRS; ++b) {
@@ -2080,8 +2080,8 @@ __global__ void nvfp4_paged_decode_splitkv_kernel(
         }
     }
 
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
+    sm_scale *= 1.4426950408889634f;
+    float m_max = -1e30f, l_sum = 0.0f;
     int n_pages = min((seqlen + page_size - 1) / page_size, desc.max_seq_pages);
     int blocks_per_head = head_dim / 16;
     int64_t slot_plane_stride = (int64_t)page_size * num_kv_heads * head_dim;
@@ -2153,7 +2153,7 @@ __global__ void nvfp4_paged_decode_splitkv_kernel(
         #pragma unroll
         for (int s = 0; s < SPLIT_Y; ++s) {
             if (sh_l[s] > 0.0f) {
-                scale_s[s] = expf(sh_m[s] - m_global);
+                scale_s[s] = exp2f(sh_m[s] - m_global);
                 l_global += sh_l[s] * scale_s[s];
             } else {
                 scale_s[s] = 0.0f;
@@ -2208,8 +2208,8 @@ __global__ void nvfp4_paged_decode_kernel(
     }
 
     float qv = active_d ? __half2float(q[(int64_t)row * num_q_heads * head_dim + qh * head_dim + d]) : 0.0f;
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
+    sm_scale *= 1.4426950408889634f;
+    float m_max = -1e30f, l_sum = 0.0f;
     float o_acc = 0.0f;
     int n_pages = min((seqlen + page_size - 1) / page_size, desc.max_seq_pages);
     int blocks_per_head = head_dim / 16;
@@ -2249,8 +2249,8 @@ __global__ void nvfp4_paged_decode_kernel(
             float prod = block_reduce_sum_warps(qv * kv, sh_warps, num_warps);
             float score = prod * sm_scale;
             float m_new = fmaxf(m_max, score);
-            float alpha = expf(m_max - m_new);
-            float w = expf(score - m_new);
+            float alpha = exp2f(m_max - m_new);
+            float w = exp2f(score - m_new);
             l_sum = l_sum * alpha + w;
             o_acc = o_acc * alpha + w * vv;
             m_max = m_new;

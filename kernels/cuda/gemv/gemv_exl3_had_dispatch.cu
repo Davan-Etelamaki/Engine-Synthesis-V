@@ -1,4 +1,5 @@
 #include "gemv/gemv_common.cuh"
+#include "gemv/gemv_wide_common.cuh"
 #include <stdlib.h>
 
 extern "C" int32_t es_get_prefill_nvfp4_enabled(void);
@@ -218,6 +219,37 @@ es_status_t es_gemv_exl3_had(
         det_band_env = (v && v[0] == '1') ? 1 : 0;
     }
 
+    const bool bpw_wide_ok =
+        (bits_per_weight == 3 || bits_per_weight == 4 || bits_per_weight == 5 ||
+         bits_per_weight == 6 || bits_per_weight == 8);
+    if (!det_band_env && rows >= 2 && rows <= 32 && bpw_wide_ok &&
+        ((n_dim >> 4) & 7) == 0 && (k_dim & 127) == 0) {
+        const half* fast_x = (const half*)x;
+        const half* fast_suh = (const half*)suh;
+        if (suh != nullptr && (size_t)rows * (size_t)k_dim <= es_internal::HAD_X_SCRATCH_CAP) {
+            half* d_had_x = es_internal::get_had_x_scratch();
+            if (d_had_x) {
+                if (es_internal::es_exl3_launch_had128(
+                        true, false, false, true,
+                        (const half*)x, d_had_x, (const half*)suh, r_scale,
+                        rows, k_dim, cu_stream) != cudaSuccess) {
+                    return ES_ERR_CUDA;
+                }
+                fast_x = d_had_x;
+                fast_suh = nullptr;
+            }
+        }
+        const int blocks_x = n_dim >> 7;
+        const int split_k = es_choose_mma_splitk(
+            blocks_x, k_dim, rows, (size_t)n_dim, get_had_sm_count(), fast_suh != nullptr);
+        dim3 mma_grid((unsigned)blocks_x, (unsigned)split_k, 1);
+        cudaError_t merr = es_internal::launch_exl3_mma_had_cb(
+            bits_per_weight, mma_grid, dim3(128, 1, 1), cu_stream,
+            fast_x, (const uint32_t*)trellis, fast_suh, (const half*)svh, (half*)y,
+            rows, k_dim, n_dim, codebook_id);
+        return merr == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    }
+
     constexpr int32_t MAX_DET_ROWS = 16;
     if (rows <= MAX_DET_ROWS && (det_band_env || rows < 16)) {
         int32_t ntiles = n_dim >> 4;
@@ -239,27 +271,16 @@ es_status_t es_gemv_exl3_had(
             }
         }
 
-        const bool bpw_wide_ok =
-            (bits_per_weight == 3 || bits_per_weight == 4 || bits_per_weight == 5 ||
-             bits_per_weight == 6 || bits_per_weight == 8);
-        if (!det_band_env && (rows == 1 || (rows <= 8 && ntiles >= 160)) && bpw_wide_ok &&
+        if (!det_band_env && rows == 1 && bpw_wide_ok &&
             (ntiles & 7) == 0 && (k_dim & 127) == 0) {
             const int blocks_x = ntiles >> 3;
             const int total_h128 = k_dim >> 7;
             const int split_k = choose_wide_splitk(blocks_x, total_h128, rows, bits_per_weight, n_dim);
             dim3 wide_grid((unsigned)blocks_x, (unsigned)split_k, 1);
-            cudaError_t werr = cudaSuccess;
-            if (rows == 1) {
-                werr = es_internal::launch_exl3_fast_wide_cb(
-                    bits_per_weight, 8, wide_grid, dim3(256, 1, 1), cu_stream,
-                    fast_x, (const uint32_t*)trellis, fast_suh, (const half*)svh, (half*)y,
-                    k_dim, n_dim, codebook_id);
-            } else {
-                werr = es_internal::launch_exl3_fast_wide_mr_cb(
-                    bits_per_weight, (rows <= 4) ? 4 : 8, wide_grid, dim3(256, 1, 1), cu_stream,
-                    fast_x, (const uint32_t*)trellis, fast_suh, (const half*)svh, (half*)y,
-                    rows, k_dim, n_dim, codebook_id);
-            }
+            cudaError_t werr = es_internal::launch_exl3_fast_wide_cb(
+                bits_per_weight, 8, wide_grid, dim3(256, 1, 1), cu_stream,
+                fast_x, (const uint32_t*)trellis, fast_suh, (const half*)svh, (half*)y,
+                k_dim, n_dim, codebook_id);
             return werr == cudaSuccess ? ES_OK : ES_ERR_CUDA;
         }
 

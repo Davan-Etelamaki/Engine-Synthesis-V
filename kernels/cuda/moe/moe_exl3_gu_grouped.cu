@@ -3,6 +3,21 @@
 
 namespace {
 
+static int32_t get_moe_gu_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 128;
+    static int32_t sm_counts[16] = {};
+    if (sm_counts[dev] == 0) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            sm_counts[dev] = (int32_t)sms;
+        } else {
+            sm_counts[dev] = 128;
+        }
+    }
+    return sm_counts[dev];
+}
+
 struct GuSplitKScratch {
     float* partials = nullptr;
     size_t cap_floats = 0;
@@ -261,11 +276,24 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     constexpr int SH_OUT_STRIDE = 128 + 8;  // 136 floats (16B aligned)
     constexpr int TILE_U32 = 8 * bits;
 
+    constexpr int GROUP_SIZE_M = 8;
+    const int num_pid_n = (int)gridDim.x;
+    const int num_pid_m = (int)gridDim.y;
+    const int pid = (int)blockIdx.y * num_pid_n + (int)blockIdx.x;
+    const int num_pid_in_group = GROUP_SIZE_M * num_pid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * GROUP_SIZE_M;
+    const int rem_m = num_pid_m - first_pid_m;
+    const int group_size_m = rem_m < GROUP_SIZE_M ? rem_m : GROUP_SIZE_M;
+    const int local_pid = pid - first_pid_m * num_pid_n;
+    const int pid_m = first_pid_m + (local_pid % group_size_m);
+    const int pid_n = local_pid / group_size_m;
+
     int num_tiles = *d_num_tiles;
-    if ((int)blockIdx.y >= num_tiles) return;
+    if (pid_m >= num_tiles) return;
 
     const int sk = (int)blockIdx.z;
-    int nb = (int)blockIdx.x;
+    int nb = pid_n;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int kl = lane & 3;
@@ -298,7 +326,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     int ch_end = ch_start + ch_per_sk;
     if (ch_end > num_chunks) ch_end = num_chunks;
 
-    for (int tile_idx = (int)blockIdx.y; tile_idx < num_tiles; tile_idx += (int)gridDim.y) {
+    for (int tile_idx = pid_m; tile_idx < num_tiles; tile_idx += num_pid_m) {
         int32_t eid = tile_eid[tile_idx];
         int32_t start = tile_start[tile_idx];
         int32_t len = tile_len[tile_idx];
@@ -820,6 +848,12 @@ cudaError_t launch_moe_gu_grouped_ex(
 {
     float* sk_partials = nullptr;
     int32_t eff_sk = split_k;
+    const int32_t rows = (top_k > 0) ? ((total_pairs + top_k - 1) / top_k) : total_pairs;
+    const int64_t total_tiles = (int64_t)gu_grid.x * (int64_t)gu_grid.y;
+    const int32_t num_sms = get_moe_gu_sm_count();
+    if (eff_sk > 1 && rows >= 5 && total_tiles >= (int64_t)num_sms) {
+        eff_sk = 1;
+    }
     if (eff_sk > 1 && d_expert_ids != nullptr && d_weights != nullptr && total_pairs > 0) {
         const size_t need = (size_t)total_pairs * (size_t)eff_sk * (size_t)inter_dim * 2u;
         sk_partials = get_gu_splitk_scratch(need, stream);

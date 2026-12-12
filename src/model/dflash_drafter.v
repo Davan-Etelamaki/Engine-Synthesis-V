@@ -50,6 +50,7 @@ pub const dflash_max_batch = 8
 pub const dflash_min_tap_cap_rows = 512
 pub const dflash_chain_block2_thresh = f32(0.75)
 pub const dflash_tree_buckets = [3, 5, 7, 11, 15]
+pub const dflash_tree_row_cost = f32(0.025)
 
 pub fn dflash_effective_tap_cap(tap_cap_rows int) int {
 	return if tap_cap_rows >= dflash_min_tap_cap_rows {
@@ -195,6 +196,7 @@ pub mut:
 	d_sel_scratch          voidptr
 	draft_short_vocab      int
 	draft_vocab_map        &i32 = unsafe { nil }
+	h_draft_vocab_map      []i32
 	graph_bsz1             cuda.Graph     = unsafe { nil }
 	graph_exec_bsz1        cuda.GraphExec = unsafe { nil }
 	graph_bsz1_ready       bool
@@ -1086,8 +1088,9 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 		lm_head_fn(d.x_norm_f16_buf, d.logits_f16_buf, int(total_rows))!
 	}
 	if cast_f32 {
+		eff_vocab := if d.draft_short_vocab > 0 && d.draft_vocab_map != unsafe { nil } { d.draft_short_vocab } else { d.cfg.vocab_size }
 		rc_c := cuda.cast_f16_to_f32(d.logits_f16_buf, d.logits_f32_buf,
-			total_rows * i32(d.cfg.vocab_size), stream)
+			total_rows * i32(eff_vocab), stream)
 		if rc_c != 0 {
 			return error('dflash logits cast failed: rc=${rc_c}')
 		}
@@ -1293,6 +1296,33 @@ pub fn dflash_tree_bucket(n int) int {
 	return 15
 }
 
+pub fn choose_tree_count(joint_probs []f32, row_cost f32) int {
+	if joint_probs.len < 3 {
+		return joint_probs.len
+	}
+	cost := if row_cost < 0.0 { f32(0.0) } else { row_cost }
+	mut best_k := dflash_tree_buckets[0]
+	mut best_ev := f32(-1.0)
+	mut cum_p := f32(0.0)
+	mut idx := 0
+	for b in dflash_tree_buckets {
+		if b > joint_probs.len {
+			break
+		}
+		for idx < b {
+			p := joint_probs[idx]
+			cum_p += if p < 0.0 { f32(0.0) } else if p > 1.0 { f32(1.0) } else { p }
+			idx++
+		}
+		ev := cum_p / (f32(1.0) + cost * f32(b - 1))
+		if ev > best_ev {
+			best_ev = ev
+			best_k = b
+		}
+	}
+	return best_k
+}
+
 pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx_len i32, base_pos i32, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, max_nodes int, branch_factor int, stream cuda.Stream) !DFlashTreeResult {
 	if !d.active || !d.gpu_ready {
 		return error('forward_draft_tree: drafter not GPU-ready')
@@ -1301,7 +1331,7 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
 	eff_max := if max_nodes > 0 && max_nodes <= 15 { max_nodes } else { 15 }
-	eff_bf := if branch_factor > 0 { branch_factor } else { 2 }
+	eff_bf := if branch_factor > 0 { branch_factor } else { 4 }
 	h_root := [root_token]
 	h_slot := [slot_id]
 	h_ctx := [i32(d.effective_ctx_len(int(slot_id), int(ctx_len), int(base_pos)))]
@@ -1313,12 +1343,21 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 
 	d.run_backbone_gpu(1, embed_w, lm_head_fn, false, true, stream)!
 
-	rc_tree := cuda.dflash2_select_tree_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
-		d.sel_succ_cb, root_token, d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores,
-		d.d_tree_count, d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank,
+	use_short_vocab := d.draft_short_vocab > 0 && d.draft_vocab_map != unsafe { nil }
+	eff_vocab := if use_short_vocab { d.draft_short_vocab } else { d.cfg.vocab_size }
+	pred_cb := if use_short_vocab { unsafe { nil } } else { d.sel_pred_cb }
+	succ_cb := if use_short_vocab { unsafe { nil } } else { d.sel_succ_cb }
+	rc_tree := cuda.dflash2_select_tree_bf16(d.logits_f32_buf, d.sel_hidden_buf, pred_cb,
+		succ_cb, root_token, d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores,
+		d.d_tree_count, d.cfg.block_size, eff_vocab, d.cfg.selector_rank,
 		d.cfg.selector_top_k, eff_max, eff_bf, stream)
 	if rc_tree != 0 {
 		return error('dflash2_select_tree_bf16 failed: rc=${rc_tree}')
+	}
+	if use_short_vocab && d.h_draft_vocab_map.len != d.draft_short_vocab {
+		d.h_draft_vocab_map = []i32{len: d.draft_short_vocab}
+		_ = cuda.memcpy_async(d.h_draft_vocab_map.data, voidptr(d.draft_vocab_map),
+			u64(d.draft_short_vocab) * 4, cuda.cuda_memcpy_device_to_host, stream)
 	}
 	mut h_cnt := [0]
 	mut h_toks := []i32{len: eff_max}
@@ -1337,17 +1376,20 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	}
 
 	mut n := h_cnt[0]
-	if n < 0 {
-		n = 0
-	}
-	if n > eff_max {
-		n = eff_max
+	if n < 0 { n = 0 }
+	if n > eff_max { n = eff_max }
+	if n >= 3 {
+		n = choose_tree_count(h_scores[..n], dflash_tree_row_cost)
 	}
 	mut toks := []u32{cap: n}
 	mut parents := []i32{cap: n}
 	mut scores := []f32{cap: n}
 	for i in 0 .. n {
-		toks << u32(h_toks[i])
+		mut tid := h_toks[i]
+		if i > 0 && use_short_vocab && tid >= 0 && int(tid) < d.h_draft_vocab_map.len {
+			tid = d.h_draft_vocab_map[tid]
+		}
+		toks << u32(tid)
 		parents << h_parents[i]
 		scores << h_scores[i]
 	}

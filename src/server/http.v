@@ -1363,20 +1363,22 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 			if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' && !is_dry
 				&& !(is_first_prefill || inp.is_prefill) && eff_draft_tokens.len >= 2
-				&& inp.loop_passes == 1 && !st.want_logprobs
-				&& st.logit_bias.len == 0 && eff_temp <= 0.0 && batch_toks.len > 0 {
-				alt_d1 := if eff_draft_tokens.len > 1 { eff_draft_tokens[1] } else { u32(0) }
-				acc_tree, bonus_tree, _ := mdl.verify_mtp_tree_step(inp.gdn_slot, batch_toks[0],
-					eff_draft_tokens, alt_d1, start_pos, block_table, is_dry)!
+				&& inp.loop_passes == 1 && !st.want_logprobs && st.logit_bias.len == 0 && eff_temp <= 0.0 && batch_toks.len > 0 {
+				acc_tree, bonus_tree, _ := mdl.verify_dflash_tree_step(inp.gdn_slot, batch_toks[0], eff_draft_tokens, inp.draft_parents, start_pos, block_table, is_dry)!
 				st.kv_synced_len = inp.prefix.len + acc_tree.len
+				stop_tree := bonus_tree in stop_ids
+				mut tree_mtp_toks, mut tree_mtp_parents := []u32{}, []i32{}
+				if !stop_tree && !inp.skip_mtp && cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
+					max_n := if cfg.draft_tokens > 0 && cfg.draft_tokens <= 15 { cfg.draft_tokens } else { 15 }
+					if tr := mdl.propose_dflash2_tree(i32(bonus_tree), i32(inp.gdn_slot), i32(st.kv_synced_len), i32(st.kv_synced_len), max_n, 4) {
+						if tr.tokens.len > 1 { tree_mtp_toks, tree_mtp_parents = tr.tokens[1..].clone(), tr.parents[1..].clone() }
+					}
+					metrics_ptr.sync_dflash_metrics(&mdl.dflash)
+				}
 				fwd_state.mu.@lock()
 				fwd_state.jobs[inp.job_id] = st
 				fwd_state.mu.unlock()
-				return scheduler.ForwardVerifyOutput{
-					accepted_count: acc_tree.len
-					next_token:     bonus_tree
-					finished:       bonus_tree in stop_ids
-				}
+				return scheduler.ForwardVerifyOutput{ accepted_count: acc_tree.len, accepted_tokens: acc_tree, next_token: bonus_tree, mtp_tokens: tree_mtp_toks, mtp_parents: tree_mtp_parents, finished: stop_tree }
 			}
 			is_spec_verify := !is_dry && batch_toks.len > 1 && !(is_first_prefill || inp.is_prefill)
 				&& cfg.gdn_staged
@@ -1763,7 +1765,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 			fwd_state.jobs[inp.job_id] = st
 			fwd_state.mu.unlock()
-			mut mtp_toks := []u32{}
+			mut mtp_toks, mut mtp_parents := []u32{}, []i32{}
 			allow_draft_prop := cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
 				&& (cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0 || cfg.draft_tokens > 0)
 			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop && !is_dry {
@@ -1774,9 +1776,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' {
 						max_nodes := if df_cap > 0 && df_cap <= 15 { df_cap } else { 15 }
 						if tree_res := mdl.propose_dflash2_tree(i32(next_tok), i32(inp.gdn_slot),
-							i32(st.kv_synced_len), i32(st.kv_synced_len), max_nodes, 2) {
-							for dt in tree_res.tokens {
-								mtp_toks << dt
+							i32(st.kv_synced_len), i32(st.kv_synced_len), max_nodes, 4) {
+							if tree_res.tokens.len > 1 {
+								mtp_toks, mtp_parents = tree_res.tokens[1..].clone(), tree_res.parents[1..].clone()
 							}
 						} else {
 							eprintln('[engine-synthesis] dflash2 tree proposal failed: ${err}')
@@ -1817,6 +1819,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				next_token:           next_tok
 				extra_emitted_tokens: extra_emitted
 				mtp_tokens:           mtp_toks
+				mtp_parents:          mtp_parents
 				finished:             stop_hit
 			}
 		}
@@ -2251,7 +2254,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					mdl.reset_mtp_kv(inp.gdn_slot)
 					mtp_resync_ok = false
 				}
-				mut mtp_toks := []u32{}
+				mut mtp_toks, mut mtp_parents := []u32{}, []i32{}
 				allow_draft_b := cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
 					&& (cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0 || cfg.draft_tokens > 0)
 				if !stop_hit && extra_emitted_b.len == 0 && !inp.skip_mtp && allow_draft_b

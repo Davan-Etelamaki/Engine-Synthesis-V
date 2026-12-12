@@ -2,6 +2,7 @@ module scheduler
 
 import config
 import substrate
+import sync
 import sync.stdatomic
 
 // ---------------------------------------------------------------------------
@@ -193,6 +194,9 @@ mut:
 	adm &AdmissionAccounting = unsafe { nil }
 	ecu substrate.AdaptiveEcu
 	nvml substrate.NvmlProbe
+	nvml_cache_mu sync.Mutex
+	nvml_cached_sample substrate.NvmlSample
+	nvml_refresh_inflight bool
 	ecu_last_action substrate.EcuAction
 	// Double-buffered overlap scheduler (D8-01) and pre-admission cancel set (D8-04).
 	overlap          OverlapScheduler
@@ -424,6 +428,31 @@ pub fn (mut o OwnerLoop) run_barrier(work fn ()) {
 	}
 }
 
+fn (mut o OwnerLoop) refresh_nvml_sample_async() {
+	fresh := o.nvml.sample()
+	o.nvml_cache_mu.@lock()
+	o.nvml_cached_sample = fresh
+	o.nvml_refresh_inflight = false
+	o.nvml_cache_mu.unlock()
+}
+
+// read_nvml_sample_cached returns the latest cached NVML sample without
+// blocking the owner loop, triggering at most one async refresh in flight.
+pub fn (mut o OwnerLoop) read_nvml_sample_cached() substrate.NvmlSample {
+	o.nvml_cache_mu.@lock()
+	samp := o.nvml_cached_sample
+	mut should_spawn := false
+	if !o.nvml_refresh_inflight && !o.is_closed() {
+		o.nvml_refresh_inflight = true
+		should_spawn = true
+	}
+	o.nvml_cache_mu.unlock()
+	if should_spawn {
+		go o.refresh_nvml_sample_async()
+	}
+	return samp
+}
+
 // start spawns the owner thread. Call exactly once, behind the
 // ESV_SCHED_OWNER toggle at the http.v seam. The loop thread is the sole
 // mutator of `sched` from this point on (I1).
@@ -434,6 +463,7 @@ pub fn (mut o OwnerLoop) start() {
 	stdatomic.store_i64(&o.closed_flag, 0)
 	o.started = true
 	o.alive = true
+	_ = o.read_nvml_sample_cached()
 	go o.run()
 }
 
@@ -586,7 +616,7 @@ fn (mut o OwnerLoop) run() {
 			if cs != unsafe { nil } {
 				snap_ecu := unsafe { cs.snapshot() }
 				o.ecu.mode = substrate.parse_power_mode(snap_ecu.power_mode)
-				samp := o.nvml.sample()
+				samp := o.read_nvml_sample_cached()
 				if samp.available && samp.temp_c > 0 {
 					mut has_pre := false
 					for j in unsafe { o.sched.jobs } {

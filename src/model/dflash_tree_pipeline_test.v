@@ -1,0 +1,122 @@
+module model
+
+import config
+
+fn test_should_use_nvfp4_paged_prefill_gqa_tc_routes_wide_fa2() {
+	// Prefill with start_pos > 0 routes to paged_prefill_gqa_tc
+	assert should_use_nvfp4_paged_prefill_gqa_tc(true, false, 64, 1, 128, 32, 4, true, true)
+	// Wide verify (use_wide_fa2=true, is_prefill=false, rows>=32) routes directly to paged_prefill_gqa_tc
+	assert should_use_nvfp4_paged_prefill_gqa_tc(false, true, 128, 1, 128, 32, 4, true, true)
+	// Rejected when start_pos == 0, bsz > 1, GQA ratio > 8, missing block table, or CUDA off
+	assert !should_use_nvfp4_paged_prefill_gqa_tc(false, true, 0, 1, 128, 32, 4, true, true)
+	assert !should_use_nvfp4_paged_prefill_gqa_tc(false, true, 128, 2, 128, 32, 4, true, true)
+	assert !should_use_nvfp4_paged_prefill_gqa_tc(false, true, 128, 1, 128, 36, 4, true, true)
+	assert !should_use_nvfp4_paged_prefill_gqa_tc(false, true, 128, 1, 128, 32, 4, false, true)
+	assert !should_use_nvfp4_paged_prefill_gqa_tc(false, true, 128, 1, 128, 32, 4, true, false)
+}
+
+fn test_can_use_cuda_graph_for_rows_unlocks_32_to_256_and_slot_key() {
+	// bsz=1 decode/spec verify rows=2..16 graph-safe (uses device d_seqlens); rows>=32 eager (use_wide_fa2 host start_pos)
+	assert can_use_cuda_graph_for_rows(8, 1, 8, false, false, false, false, false, true, false, false, false, false)
+	assert can_use_cuda_graph_for_rows(16, 1, 16, false, false, false, false, false, true, false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(32, 1, 32, false, false, false, false, false, true, false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(64, 1, 64, false, false, false, false, false, true, false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(256, 1, 256, false, false, false, false, false, true, false, false, false, false)
+	// Clamped above 16 or when profiling / prefill / tree_verify > 16
+	assert !can_use_cuda_graph_for_rows(257, 1, 512, false, false, false, false, false, true, false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(16, 1, 16, false, false, false, true, false, true, false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(32, 1, 32, true, false, false, false, false, true, false, false, false, false)
+	assert can_use_cuda_graph_for_rows(16, 1, 16, true, false, false, false, false, true, false, false, false, false)
+	// Multi-lane decode still allowed up to rows == bsz <= 8
+	assert can_use_cuda_graph_for_rows(8, 8, 8, false, false, false, false, false, true, false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(9, 9, 16, false, false, false, false, false, true, false, false, false, false)
+	// Slot key avoids fragmentation when ple_state.loaded is false
+	assert graph_bucket_slot_key(1, 16, false, 3) == 0
+	assert graph_bucket_slot_key(1, 1, true, 3) == 0
+	assert graph_bucket_slot_key(2, 2, true, 3) == 0
+	// Preserves slot0 only when bsz==1 && rows>1 && ple_loaded
+	assert graph_bucket_slot_key(1, 16, true, 3) == 3
+}
+
+fn test_choose_tree_count_ev_pruning_buckets() {
+	// High joint probabilities across all 15 nodes -> selects full bucket 15
+	high_probs := []f32{len: 15, init: f32(0.85)}
+	assert choose_tree_count(high_probs, dflash_tree_row_cost) == 15
+
+	// Sharp decay after 3 nodes -> prunes down to bucket 3
+	mut sharp := []f32{len: 15, init: f32(0.005)}
+	sharp[0] = 1.0
+	sharp[1] = 0.80
+	sharp[2] = 0.65
+	assert choose_tree_count(sharp, f32(0.05)) == 3
+
+	// Medium decay -> picks intermediate bucket 5 or 7
+	mut med := []f32{len: 15, init: f32(0.01)}
+	med[0] = 1.0
+	med[1] = 0.90
+	med[2] = 0.85
+	med[3] = 0.70
+	med[4] = 0.65
+	med[5] = 0.60
+	med[6] = 0.55
+	got_med := choose_tree_count(med, f32(0.04))
+	assert got_med == 7
+
+	// Short inputs pass through
+	assert choose_tree_count([]f32{}, dflash_tree_row_cost) == 0
+	assert choose_tree_count([f32(1.0), f32(0.8)], dflash_tree_row_cost) == 2
+}
+
+fn test_build_verify_tree_from_parents_16_node_branch_factor_4() {
+	// Root 100, 4 depth-1 children (parents=0), 4 depth-2 children (parents=1..4), 7 depth-3 children
+	draft_toks := [u32(10), 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36]
+	draft_pars := [i32(0), 0, 0, 0, 1, 2, 3, 4, 5, 5, 6, 7, 8, 8, 8]
+	toks, pos, pars, masks := build_verify_tree_from_parents(u32(100), draft_toks, draft_pars, 50)
+	assert toks.len == 16
+	assert toks[0] == u32(100)
+	assert pos[0] == 50
+	assert pars[0] == -1
+	assert masks[0] == u16(1)
+	// Depth-1 children at pos 51
+	for i in 1 .. 5 {
+		assert pos[i] == 51
+		assert pars[i] == 0
+		assert masks[i] == (u16(1) | u16(1 << i))
+	}
+	// Node 7 (tok 22) has parent 3 (tok 12) -> parent 0 (root 100)
+	assert toks[7] == u32(22)
+	assert pars[7] == 3
+	assert pos[7] == 52
+	assert masks[7] == (u16(1) | u16(1 << 3) | u16(1 << 7))
+	// Node 12 (tok 33) has parent 7 -> parent 3 -> parent 0
+	assert toks[12] == u32(33)
+	assert pars[12] == 7
+	assert pos[12] == 53
+	assert masks[12] == (u16(1) | u16(1 << 3) | u16(1 << 7) | u16(1 << 12))
+
+	// Greedy verify along winning branch 0 -> 3 (tok 12) -> 7 (tok 22) -> 12 (tok 33) -> bonus 999
+	mut target_next := []i32{len: 16, init: i32(555)}
+	target_next[0] = 12
+	target_next[3] = 22
+	target_next[7] = 33
+	target_next[12] = 999
+	path, acc, bonus := verify_tree_greedy(toks, pars, target_next)
+	assert path == [i32(0), 3, 7, 12]
+	assert acc == [u32(12), 22, 33]
+	assert bonus == u32(999)
+}
+
+fn test_verify_dflash_tree_step_disabled_returns_empty() {
+	mut m := Qwen4ExpModel{
+		cfg: config.RuntimeConfig{
+			spec_tree_enabled: false
+		}
+	}
+	acc, bonus, path := m.verify_dflash_tree_step(0, u32(10), [u32(11), 12], [i32(0), 1], 4, [i32(0)], true) or {
+		assert false, 'unexpected error: ${err}'
+		return
+	}
+	assert acc.len == 0
+	assert bonus == u32(0)
+	assert path.len == 0
+}

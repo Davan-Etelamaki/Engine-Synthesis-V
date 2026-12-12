@@ -1590,7 +1590,7 @@ pub fn (mut m Qwen4ExpModel) verify_mtp_tree_step(slot int, root_tok u32, draft_
 		top_p:           1.0
 		rep_penalty:     1.0
 		dry_run:         dry_run
-		use_cuda_graph:  false
+		use_cuda_graph:  false, dflash_active: m.dflash_ready()
 		tree_parent_idx: parents
 		tree_mask:       masks
 	})!

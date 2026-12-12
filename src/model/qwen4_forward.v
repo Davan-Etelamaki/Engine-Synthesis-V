@@ -740,7 +740,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	photon_active := !batch.is_prefill && !use_qsa_topk_key && m.cfg.photon_enabled && bsz == 1 && min_kv_key > 2048 && n_pages_key >= qsa_topk_n_key * 2
 		&& m.kv_bufs.photon_owner_slot == int(slot0) && m.kv_bufs.photon_k_coarse != unsafe { nil }
 		&& eff_photon_chunks_key > 0 && m.kv_bufs.qsa_topk_indices != unsafe { nil }
-	slot_baked_path := (m.gdn_bufs.verify_ckpt_active || (bsz == 1 && rows > 1 && m.ple_state.loaded)) && int(slot0) != 0
+	slot_key := graph_bucket_slot_key(bsz, rows, m.ple_state.loaded, int(slot0))
 	mut f16_chunk_cap := if vocab_size > 0 { (32 * 1024 * 1024) / (vocab_size * 2) } else { 1 }
 	if vocab_size > 0 && m.act_region_size() > 0 {
 		f16_cap := int(act_arena_layout(m.act_region_size()).q_buf_len / (u64(vocab_size) * 2))
@@ -748,8 +748,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	}
 	f16_chunk_cap = if f16_chunk_cap < 1 { 1 } else if f16_chunk_cap > 65536 { 65536 } else { f16_chunk_cap }
 	full_graph_max_rows := if vocab_size >= 4096 { 16 } else { 8 }
-	// Keep CUDA graphs on rows <= 16; wide rows (17..256) run eager for Tensor Core prefill/MoE.
-	mut can_graph := !batch.dry_run && batch.image_spans.len == 0 && (!is_tree_verify || rows <= 16) && !m.prof.active && !m.cfg.async_attn_enabled && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 && (!m.ple_state.loaded || m.ple_state.gpu_ready) && batch.candidate_token_ids.len == 0 && ((rows == bsz && rows >= 1 && rows <= bucket && rows <= 8) || (bsz == 1 && rows > 1 && rows <= bucket && rows <= 16))
+	mut can_graph := can_use_cuda_graph_for_rows(rows, bsz, bucket, is_tree_verify, batch.dry_run, batch.image_spans.len > 0, m.prof.active, m.cfg.async_attn_enabled, batch.use_cuda_graph, batch.is_prefill, m.ple_state.loaded, m.ple_state.gpu_ready, batch.candidate_token_ids.len > 0)
 	mut full_graph := can_graph && passes == 1 && (bsz == 1 || rows == bsz) && rows >= 1 && rows <= full_graph_max_rows && (batch.sample_last_n <= 0 || batch.sample_last_n == rows) && !batch.dry_run && batch.temperature <= 0.0 && batch.row_samplers.len == 0 && batch.token_bitmask.len == 0 && batch.logit_bias.len == 0 && !batch.want_logprobs && !has_penalties && m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } && m.act.logits != unsafe { nil } && m.act.d_out_tokens != unsafe { nil } && m.tap_dir.len == 0
 	use_rope_positions := !batch.dry_run && batch.image_spans.len == 0 && batch.rope_positions.len > 0 && m.kv_bufs.d_rope_positions != unsafe { nil }
 	gkey := cuda.GraphBucketKey{
@@ -763,7 +762,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		gdn_state_ef_enabled: m.cfg.gdn_state_ef_enabled && m.cfg.gdn_state_int8
 		long_kv:              !batch.is_prefill && max_kv_key >= 2048
 		photon_active:        photon_active
-		slot_id:              if slot_baked_path { int(slot0) } else { 0 }
+		slot_id:              slot_key
 		rope_pos_active:      use_rope_positions, dflash_active: !batch.is_prefill && batch.dflash_active && m.dflash_ready()
 	}
 	mut entry := m.graph_runner.get_or_alloc(gkey)!
