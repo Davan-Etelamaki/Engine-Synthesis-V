@@ -306,7 +306,8 @@ void exl3_gemv_fast_wide_kernel(
                         : make_uint4(0u, 0u, 0u, 0u);
                     dst[0] = wide_unpack_u4_slice(q0, 0, lane);
                     dst[1] = wide_unpack_u4_slice(q0, 1, lane);
-                    dst[2] = (lane < 16) ? wide_unpack_u4_slice(q0, 2, lane) : 0u;
+                    const uint32_t d2 = wide_unpack_u4_slice(q0, 2, lane);
+                    dst[2] = (lane < 16) ? d2 : 0u;
                 }
             } else {
                 #pragma unroll

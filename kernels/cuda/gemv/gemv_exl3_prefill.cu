@@ -600,7 +600,7 @@ void exl3_row_pow2_prescale_f16_kernel(
         float m = sh_max[0];
         #pragma unroll
         for (int w = 1; w < 8; ++w) m = fmaxf(m, sh_max[w]);
-        int32_t exp = (isfinite(m) && m > 5789.8f) ? (ilogbf(m / 5789.8f) + 1) : 0;
+        int32_t exp = (isfinite(m) && m > 512.0f) ? (ilogbf(m / 256.0f) + 1) : 0;
         if (exp < 0) exp = 0;
         sh_exp = exp;
         d_row_exp[r] = exp;
