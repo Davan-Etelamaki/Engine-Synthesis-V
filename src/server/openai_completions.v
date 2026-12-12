@@ -201,6 +201,8 @@ fn validate_and_compile_response_format_grammar(rf_type string, rfm map[string]j
 		} else {
 			actual_schema_str = js.json_str()
 		}
+	} else if sc := rfm['schema'] {
+		actual_schema_str = sc.json_str()
 	}
 	vres := cognition.validate_json_schema_grammar(actual_schema_str, cognition.GrammarLimits{})
 	if !vres.ok {
@@ -321,31 +323,14 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'Method not allowed', 'method_not_allowed')
 	}
 	cfg := h.cfg_store.snapshot()
-	req_map := decode_json_object(req.data) or {
+	raw_req_map := decode_json_object(req.data) or {
 		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 	}
+	req_map := unpack_extra_body(raw_req_map)
 
 	stream := if sv := req_map['stream'] { !(sv is json2.Null) && sv.bool() } else { false }
-	mut enable_think := true
-	mut enable_think_explicit := false
-	if et := req_map['enable_thinking'] {
-		if !(et is json2.Null) {
-			enable_think = et.bool()
-			enable_think_explicit = true
-		}
-	}
-	if ctk := req_map['chat_template_kwargs'] {
-		if !(ctk is json2.Null) {
-			ctk_map := ctk.as_map()
-			if et := ctk_map['enable_thinking'] {
-				if !(et is json2.Null) {
-					enable_think = et.bool()
-					enable_think_explicit = true
-				}
-			}
-		}
-	}
-	preserve_think := if pv := req_map['preserve_thinking'] { !(pv is json2.Null) && pv.bool() } else { false }
+	mut enable_think, enable_think_explicit, preserve_think := resolve_thinking_template_flags(req_map,
+		true)
 	custom_tpl := if cv := req_map['chat_template'] { if cv is json2.Null { '' } else { cv.str() } } else { '' }
 	req_loops := if lv := req_map['loop_passes'] { if lv is json2.Null { 0 } else { lv.int() } } else { 0 }
 	mut req_cd := ?bool(none)
@@ -380,7 +365,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	mut req_cap := &JobCapture{}
 	mut fwd_extras := with_capture_and_media(parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs),
 		req_cap, []model.ImageEmbedSpan{}, []u32{})
-	if !enable_think_explicit && fwd_extras.reasoning_effort == 'none' {
+	if !enable_think_explicit && is_thinking_disabled_effort(fwd_extras.reasoning_effort) {
 		enable_think = false
 	} else if !enable_think_explicit
 		&& (fwd_extras.reasoning_effort == 'auto' || fwd_extras.reasoning_effort == 'adaptive') {
@@ -456,7 +441,9 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	} else {
 		tools_json = anthropic_tools_to_template_json(tools)
 	}
-	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, preserve_think, custom_tpl)
+	prompt := h.apply_auto_truncation_if_needed(req_map, cfg.max_seq_len, mut msgs, tools,
+		enable_think, preserve_think, custom_tpl, tokenizer.render_chat_prompt(msgs, tools,
+		enable_think, preserve_think, custom_tpl))
 	if media.len > 0 {
 		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, media) or {
 			return err_resp(.bad_request, 'Multimodal input error: ${err}', 'invalid_multimodal_input')
@@ -464,11 +451,16 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 		fwd_extras = with_capture_and_media(fwd_extras, req_cap, mm_spans, mm_ids)
 	}
 
+	lb := eval_request_loop_breaker(mut h, msgs)
+	if lb.action == 'hardstop' {
+		return build_loop_hardstop_chat_resp(h.next_req_id('chatcmpl'), (req_map['model'] or { json2.Any(cfg.served_name) }).str(), stream, lb)
+	}
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, req_loops, req_cd)
 
-	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason, esv_step, lps, _, cached_prefix := h.run_scheduled_request_with_cache(prompt,
+	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, raw_finish_reason, esv_step, lps, _, cached_prefix := h.run_scheduled_request_with_cache(prompt,
 		params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras)
+	mut finish_reason := raw_finish_reason
 	if finish_reason == 'overloaded' {
 		return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 	}
@@ -578,40 +570,18 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 			}
 		}
 	}
-	// D3-15: Multi-family wire dialect translation for non-Qwen outputs.
-	wire_dialect_str := if wd := req_map['wire_dialect'] { if wd is json2.Null { '' } else { wd.str() } } else { '' }
-	wire_dialect := cognition.parse_wire_dialect(wire_dialect_str)
-	if tc_json_list.len == 0 && content_str.len > 0 {
-		detected_d := if wire_dialect == .auto_detect {
-			cognition.detect_wire_dialect(content_str)
-		} else {
-			wire_dialect
-		}
-		if detected_d != .qwen && detected_d != .auto_detect {
-			tr_deltas, _ := cognition.parse_with_wire_dialect(content_str, detected_d, !tool_choice_none)
-			mut tr_c := strings.new_builder(content_str.len)
-			mut tr_r := strings.new_builder(64)
-			for td in tr_deltas {
-				if td.content.len > 0 {
-					tr_c.write_string(td.content)
-				}
-				if td.reasoning.len > 0 {
-					tr_r.write_string(td.reasoning)
-				}
-				if tc := td.tool_call {
-					if tool_choice_none || (!parallel_tool_calls && tc_json_list.len >= 1) {
-						continue
-					}
-					idx := tc_json_list.len
-					parsed_tcs << tc
-					tc_json_list << encode_tool_call_json(tc, idx, 'call_${req_id}_${idx}')
-				}
-			}
-			content_str = tr_c.str()
-			if tr_r.len > 0 {
-				reason_str = if reason_str.len > 0 { reason_str + tr_r.str() } else { tr_r.str() }
-			}
-		}
+	wire_dialect := cognition.parse_wire_dialect(if wd := req_map['wire_dialect'] { if wd is json2.Null { '' } else { wd.str() } } else { '' })
+	wd_c, wd_r, wd_tcs := apply_nonstream_wire_dialect(req_map, content_str, reason_str,
+		tc_json_list.len == 0, tool_choice_none, parallel_tool_calls)
+	content_str = wd_c; reason_str = wd_r
+	for tc in wd_tcs {
+		idx := tc_json_list.len
+		parsed_tcs << tc
+		tc_json_list << encode_tool_call_json_with_schema(tc, idx, 'call_${req_id}_${idx}',
+			find_tool_schema_json(tools, tc.name))
+	}
+	if tc_json_list.len > 0 && finish_reason != 'tool_calls' {
+		finish_reason = 'tool_calls'
 	}
 	// D3-16: Opt-in Quorum-2 semantic consensus (via `quorum_consensus: true` or `-consensus` model alias).
 	req_model_alias := if mv := req_map['model'] { if mv is json2.Null { '' } else { mv.str() } } else { '' }
@@ -828,22 +798,17 @@ fn parse_completions_suffix(req_map map[string]json2.Any) !string {
 }
 
 fn parse_completions_zero_max_tokens(req_map map[string]json2.Any) !bool {
-	mt := req_map['max_tokens'] or { return false }
-	match mt {
-		json2.Null {
-			return false
-		}
-		int, i64, f64 {
-			v := mt.int()
-			if v < 0 {
-				return error('max_tokens must be >= 0')
-			}
-			return v == 0
-		}
-		else {
-			return error('max_tokens must be an integer')
-		}
+	mt := req_map['max_tokens'] or {
+		req_map['max_new_tokens'] or { return false }
 	}
+	if mt is json2.Null {
+		return false
+	}
+	v := parse_strict_int_any(mt) or { return error('max_tokens must be an integer') }
+	if v < 0 {
+		return error('max_tokens must be >= 0')
+	}
+	return v == 0
 }
 
 fn (mut h Handler) handle_completions(req http.Request) http.Response {
@@ -851,9 +816,10 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'Method not allowed', 'method_not_allowed')
 	}
 	cfg := h.cfg_store.snapshot()
-	req_map := decode_json_object(req.data) or {
+	raw_req_map := decode_json_object(req.data) or {
 		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 	}
+	req_map := unpack_extra_body(raw_req_map)
 
 	prompts := parse_completions_prompts(req_map) or {
 		return err_resp(.bad_request, err.msg(), 'invalid_prompt')
@@ -1029,36 +995,19 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 }
 
 fn (mut h Handler) stream_chat_completions(req http.Request, mut conn net.TcpConn) {
-	req_map := decode_json_object(req.data) or {
+	raw_req_map := decode_json_object(req.data) or {
 		write_http_response(mut conn, err_resp(.bad_request, 'Invalid JSON body', 'invalid_json'), false) or {}
 		return
 	}
-	h.stream_chat_completions_map(req_map, mut conn)
+	h.stream_chat_completions_map(unpack_extra_body(raw_req_map), mut conn)
 }
 
-fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut conn net.TcpConn) {
+fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut conn net.TcpConn) {
+	req_map := unpack_extra_body(raw_map)
 	cfg := h.cfg_store.snapshot()
 
-	mut enable_think := true
-	mut enable_think_explicit := false
-	if et := req_map['enable_thinking'] {
-		if !(et is json2.Null) {
-			enable_think = et.bool()
-			enable_think_explicit = true
-		}
-	}
-	if ctk := req_map['chat_template_kwargs'] {
-		if !(ctk is json2.Null) {
-			ctk_map := ctk.as_map()
-			if et := ctk_map['enable_thinking'] {
-				if !(et is json2.Null) {
-					enable_think = et.bool()
-					enable_think_explicit = true
-				}
-			}
-		}
-	}
-	preserve_think := if pv := req_map['preserve_thinking'] { !(pv is json2.Null) && pv.bool() } else { false }
+	mut enable_think, enable_think_explicit, preserve_think := resolve_thinking_template_flags(req_map,
+		true)
 	custom_tpl := if cv := req_map['chat_template'] { if cv is json2.Null { '' } else { cv.str() } } else { '' }
 	req_loops := if lv := req_map['loop_passes'] { if lv is json2.Null { 0 } else { lv.int() } } else { 0 }
 	mut req_cd := ?bool(none)
@@ -1091,7 +1040,7 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 	}
 	return_progress := parse_return_progress_opt(req_map, '')
 	mut fwd_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs)
-	if !enable_think_explicit && fwd_extras.reasoning_effort == 'none' {
+	if !enable_think_explicit && is_thinking_disabled_effort(fwd_extras.reasoning_effort) {
 		enable_think = false
 	} else if !enable_think_explicit
 		&& (fwd_extras.reasoning_effort == 'auto' || fwd_extras.reasoning_effort == 'adaptive') {
@@ -1172,7 +1121,9 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 	} else {
 		tools_json = anthropic_tools_to_template_json(tools)
 	}
-	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, preserve_think, custom_tpl)
+	prompt := h.apply_auto_truncation_if_needed(req_map, cfg.max_seq_len, mut msgs, tools,
+		enable_think, preserve_think, custom_tpl, tokenizer.render_chat_prompt(msgs, tools,
+		enable_think, preserve_think, custom_tpl))
 	if media.len > 0 {
 		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, media) or {
 			write_http_response(mut conn, err_resp(.bad_request, 'Multimodal input error: ${err}', 'invalid_multimodal_input'), false) or {}
@@ -1261,9 +1212,15 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 		}
 		mut tc_live := false
 		mut tc_live_ptr := &tc_live
+		mut tc_name := ''
+		mut tc_name_ptr := &tc_name
 		mut tc_cur_key := ''
 		mut tc_cur_key_ptr := &tc_cur_key
-		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, mut tc_live_ptr, mut tc_cur_key_ptr, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools] (d cognition.StreamDelta) bool {
+		mut tc_cur_val := ''
+		mut tc_cur_val_ptr := &tc_cur_val
+		mut tc_emitted_keys := 0
+		mut tc_emitted_keys_ptr := &tc_emitted_keys
+		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, mut tc_live_ptr, mut tc_name_ptr, mut tc_cur_key_ptr, mut tc_cur_val_ptr, mut tc_emitted_keys_ptr, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools] (d cognition.StreamDelta) bool {
 			if d.reasoning.len > 0 {
 				evt := '${choice_pfx}{"reasoning_content":${jstr(d.reasoning)},"reasoning":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n'
 				write_sse_chunk(mut conn_ptr, evt) or {
@@ -1304,7 +1261,10 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 					call_id := if ci == 0 { 'call_${req_id}_${idx}' } else { 'call_${req_id}_${ci}_${idx}' }
 					unsafe {
 						*tc_live_ptr = true
+						*tc_name_ptr = td.name
 						*tc_cur_key_ptr = ''
+						*tc_cur_val_ptr = ''
+						*tc_emitted_keys_ptr = 0
 					}
 					evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"id":${jstr(call_id)},"type":"function","function":{"name":${jstr(td.name)},"arguments":"{"}}]},"finish_reason":null}]}\n\n'
 					write_sse_chunk(mut conn_ptr, evt) or {
@@ -1315,24 +1275,33 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 				if unsafe { *tc_live_ptr } && td.arg_key.len > 0 && td.arg_delta.len > 0 {
 					idx := emit.tool_idx
 					cur_k := unsafe { *tc_cur_key_ptr }
-					mut frag := ''
+					schema := find_tool_schema_json(tools, unsafe { *tc_name_ptr })
 					if td.arg_key != cur_k {
+						mut frag := ''
+						mut em_cnt := unsafe { *tc_emitted_keys_ptr }
 						if cur_k.len > 0 {
-							frag += '",'
+							cur_v := unsafe { *tc_cur_val_ptr }
+							frag = if cur_v == '\x00STREAM' { '"' } else { format_streamed_tool_arg_pair(cur_k, cur_v, schema, em_cnt > 0) }
+							em_cnt++
+							unsafe { *tc_emitted_keys_ptr = em_cnt }
 						}
-						frag += '${jstr(td.arg_key)}:"${jstr_inner(td.arg_delta)}'
-						unsafe {
-							*tc_cur_key_ptr = td.arg_key
+						unsafe { *tc_cur_key_ptr = td.arg_key }
+						if tool_param_needs_scalar_coercion(schema, td.arg_key) {
+							unsafe { *tc_cur_val_ptr = td.arg_delta }
+						} else {
+							unsafe { *tc_cur_val_ptr = '\x00STREAM' }
+							pfx := if em_cnt > 0 { ',' } else { '' }
+							frag += '${pfx}${jstr(td.arg_key)}:"${json_escape_inner(td.arg_delta)}'
 						}
+						if frag.len > 0 {
+							evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${jstr(frag)}}}]},"finish_reason":null}]}\n\n'
+							write_sse_chunk(mut conn_ptr, evt) or { emit.write_ok = false; return false }
+						}
+					} else if unsafe { *tc_cur_val_ptr } == '\x00STREAM' {
+						evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${jstr(json_escape_inner(td.arg_delta))}}}]},"finish_reason":null}]}\n\n'
+						write_sse_chunk(mut conn_ptr, evt) or { emit.write_ok = false; return false }
 					} else {
-						frag = jstr_inner(td.arg_delta)
-					}
-					if frag.len > 0 {
-						evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${jstr(frag)}}}]},"finish_reason":null}]}\n\n'
-						write_sse_chunk(mut conn_ptr, evt) or {
-							emit.write_ok = false
-							return false
-						}
+						unsafe { *tc_cur_val_ptr = *tc_cur_val_ptr + td.arg_delta }
 					}
 				}
 			}
@@ -1341,6 +1310,8 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 					unsafe {
 						*tc_live_ptr = false
 						*tc_cur_key_ptr = ''
+						*tc_cur_val_ptr = ''
+						*tc_emitted_keys_ptr = 0
 					}
 					return true
 				}
@@ -1348,16 +1319,28 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 					unsafe {
 						*tc_live_ptr = false
 						*tc_cur_key_ptr = ''
+						*tc_cur_val_ptr = ''
+						*tc_emitted_keys_ptr = 0
 					}
 					return true
 				}
 				idx := emit.tool_idx
 				if unsafe { *tc_live_ptr } {
 					cur_k := unsafe { *tc_cur_key_ptr }
-					close_frag := if cur_k.len > 0 { '"}' } else { '}' }
+					cur_v := unsafe { *tc_cur_val_ptr }
+					em_cnt := unsafe { *tc_emitted_keys_ptr }
+					schema := find_tool_schema_json(tools, unsafe { *tc_name_ptr })
+					close_frag := if cur_k.len > 0 {
+						if cur_v == '\x00STREAM' { '"}' } else { format_streamed_tool_arg_pair(cur_k, cur_v, schema, em_cnt > 0) + '}' }
+					} else {
+						'}'
+					}
 					unsafe {
 						*tc_live_ptr = false
+						*tc_name_ptr = ''
 						*tc_cur_key_ptr = ''
+						*tc_cur_val_ptr = ''
+						*tc_emitted_keys_ptr = 0
 					}
 					emit.tool_idx++
 					evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${jstr(close_frag)}}}]},"finish_reason":null}]}\n\n'
@@ -1420,14 +1403,15 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 }
 
 fn (mut h Handler) stream_completions(req http.Request, mut conn net.TcpConn) {
-	req_map := decode_json_object(req.data) or {
+	raw_req_map := decode_json_object(req.data) or {
 		write_http_response(mut conn, err_resp(.bad_request, 'Invalid JSON body', 'invalid_json'), false) or {}
 		return
 	}
-	h.stream_completions_map(req_map, mut conn)
+	h.stream_completions_map(unpack_extra_body(raw_req_map), mut conn)
 }
 
-fn (mut h Handler) stream_completions_map(req_map map[string]json2.Any, mut conn net.TcpConn) {
+fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn net.TcpConn) {
+	req_map := unpack_extra_body(raw_map)
 	cfg := h.cfg_store.snapshot()
 
 	prompts := parse_completions_prompts(req_map) or {

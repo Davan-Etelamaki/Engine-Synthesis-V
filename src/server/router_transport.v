@@ -1141,10 +1141,10 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 		return apply_cors_for_req(sup_resp, req, path)
 	}
 	t0 := time.sys_mono_now()
-	resp := apply_cors_for_req(h.handle_route(req, path, query), req, path)
-	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
-	p3_st.record_live_request(req.method.str(), path, resp.status_code, elapsed_ms)
-	return resp
+	req_id := resolve_request_id(req)
+	resp := apply_request_id_header(apply_cors_for_req(h.handle_route(req, path, query), req, path), req_id)
+	p3_st.record_live_request(req.method.str(), path, resp.status_code, f64(time.sys_mono_now() - t0) / 1_000_000.0)
+	return log_http_completion(req, path, req_id, resp, t0)
 }
 
 fn is_loopback_host(host_raw string) bool {
@@ -2277,7 +2277,7 @@ fn sse_headers_string() string {
 }
 
 fn write_sse_headers(mut conn net.TcpConn) ! {
-	conn.write_string(sse_headers_string())!
+	conn.write_string(sse_headers_string_with_req_id(get_conn_request_id(conn.handle)))!
 }
 
 fn write_sse_chunk(mut conn net.TcpConn, data string) ! {
@@ -2670,21 +2670,7 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 					sse_map['return_progress'] = json2.Any(true)
 				}
 			}
-			match path {
-				'/v1/chat/completions' {
-					h.stream_chat_completions_map(sse_map, mut conn)
-				}
-				'/v1/completions' {
-					h.stream_completions_map(sse_map, mut conn)
-				}
-				'/v1/responses' {
-					h.stream_responses_map(sse_map, mut conn)
-				}
-				'/v1/messages', '/v1/v1/messages' {
-					h.stream_anthropic_messages_map(sse_map, mut conn)
-				}
-				else {}
-			}
+			h.dispatch_sse_with_req_id(req, path, sse_map, mut conn)
 			return
 		}
 

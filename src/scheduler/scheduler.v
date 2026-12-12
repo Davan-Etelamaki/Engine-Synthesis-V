@@ -569,8 +569,8 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 	if cfg.draft_tokens > spec_max_w {
 		spec_max_w = cfg.draft_tokens
 	}
-	if has_dflash_cfg && spec_max_w < 8 {
-		spec_max_w = 8
+	if has_dflash_cfg && spec_max_w < 15 {
+		spec_max_w = 15
 	}
 	mut ts := new_time_share_policy()
 	ts.window_cap = 0
@@ -2182,6 +2182,10 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					draft_tokens, used_replay, used_template, draft_source = tpl_draft.clone(), true, true, .replay
 					s.template_hits++
 				}
+			}
+			if !used_replay && !used_template && draft_tokens.len > 0 && cfg.suffix_replay_enabled {
+				vtail_cap := if eff_replay_max >= 31 { 31 } else { 15 }
+				draft_tokens = draft.splice_virtual_tail_suffix(j.tokens, draft_tokens, &j.sam, vtail_cap)
 			}
 			if sm.draft.len == 0 && gs_cand.len == 0 && draft_tokens.len == 0 {
 				st_cand := s.suffix_drafter.draft(j.tokens, cfg.hybrid_tokens, 0.5)

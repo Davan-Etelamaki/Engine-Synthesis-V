@@ -1,5 +1,6 @@
 module multimodal
 
+import compress.zlib
 import encoding.base64
 import encoding.binary
 import math
@@ -248,7 +249,7 @@ fn test_preprocess_qwen3_vl_image_invariants() {
 		image_std:           [f32(0.5), f32(0.5), f32(0.5)]!
 	}
 
-	patches, gt, gh, gw := preprocess_qwen3_vl_image(img, vcfg)
+	patches, gt, gh, gw := preprocess_qwen3_vl_image(img, vcfg) or { panic(err.msg()) }
 	assert gt == 1
 	assert gh == 4
 	assert gw == 4
@@ -1557,7 +1558,7 @@ fn test_d2_06_non_causal_span_split_cache_bypass_and_max_tokens() {
 		channels: 3
 		rgb:      []u8{len: 256 * 256 * 3, init: u8(100)}
 	}
-	_, gt, gh, gw := preprocess_qwen3_vl_image(img_256, vcfg_tight)
+	_, gt, gh, gw := preprocess_qwen3_vl_image(img_256, vcfg_tight) or { panic(err.msg()) }
 	merged_tokens := gt * (gh / 2) * (gw / 2)
 	assert merged_tokens <= 16 && merged_tokens > 0
 }
@@ -2304,8 +2305,8 @@ fn test_vision_encoder_cache_hit_refcount_pin_release_and_zero_bleed() {
 		channels: 3
 		rgb:      []u8{len: 32 * 32 * 3, init: u8(230)}
 	}
-	p1, _, gh1, gw1 := preprocess_qwen3_vl_image(img1, vcfg)
-	p2, _, gh2, gw2 := preprocess_qwen3_vl_image(img2, vcfg)
+	p1, _, gh1, gw1 := preprocess_qwen3_vl_image(img1, vcfg) or { panic(err.msg()) }
+	p2, _, gh2, gw2 := preprocess_qwen3_vl_image(img2, vcfg) or { panic(err.msg()) }
 	assert gh1 == gh2 && gw1 == gw2
 	k1 := vision_patch_f16_content_hash(gh1, gw1, p1)
 	k2 := vision_patch_f16_content_hash(gh2, gw2, p2)
@@ -2349,4 +2350,93 @@ fn test_vision_encoder_cache_hit_refcount_pin_release_and_zero_bleed() {
 	assert packed_out.len == 2
 	assert packed_out[0].embeds_f16 == emb1.embeds_f16
 	assert packed_out[1].embeds_f16 == emb2.embeds_f16
+}
+
+fn build_test_png_chunk(ctype string, payload []u8) []u8 {
+	mut out := []u8{cap: 12 + payload.len}
+	mut len_b := []u8{len: 4}
+	binary.big_endian_put_u32(mut len_b, u32(payload.len))
+	out << len_b
+	out << ctype.bytes()
+	out << payload
+	out << [u8(0), 0, 0, 0] // dummy CRC (not checked by pre-decode inflate guard)
+	return out
+}
+
+fn test_png_zlib_bomb_predecode_guard() {
+	// Craft a 16x16 RGB PNG (expected raw = (16*3+1)*16 = 784 bytes -> limit = 1 MiB)
+	// whose IDAT inflates to 2 MiB of zeros (classic zlib bomb).
+	mut ihdr := []u8{len: 13}
+	binary.big_endian_put_u32(mut ihdr[0..4], u32(16))
+	binary.big_endian_put_u32(mut ihdr[4..8], u32(16))
+	ihdr[8] = 8 // bit_depth
+	ihdr[9] = 2 // RGB
+
+	bomb_raw := []u8{len: 2 * 1024 * 1024}
+	bomb_z := zlib.compress(bomb_raw) or { panic(err.msg()) }
+	mut bomb_png := [u8(0x89), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+	bomb_png << build_test_png_chunk('IHDR', ihdr)
+	bomb_png << build_test_png_chunk('IDAT', bomb_z)
+	bomb_png << build_test_png_chunk('IEND', []u8{})
+
+	mut rejected := false
+	if _ := check_png_zlib_bomb(bomb_png) {
+	} else {
+		rejected = err.msg().contains('zlib bomb')
+	}
+	assert rejected
+
+	// decode_image_bytes must reject the bomb BEFORE stbi.load_from_memory.
+	mut dec_rejected := false
+	if _ := decode_image_bytes('image/png', bomb_png, 0, 0) {
+	} else {
+		dec_rejected = err.msg().contains('zlib bomb')
+	}
+	assert dec_rejected
+
+	// Benign 16x16 PNG (784 bytes raw) passes the guard cleanly.
+	ok_raw := []u8{len: (16 * 3 + 1) * 16}
+	ok_z := zlib.compress(ok_raw) or { panic(err.msg()) }
+	mut ok_png := [u8(0x89), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+	ok_png << build_test_png_chunk('IHDR', ihdr)
+	ok_png << build_test_png_chunk('IDAT', ok_z)
+	ok_png << build_test_png_chunk('IEND', []u8{})
+	check_png_zlib_bomb(ok_png) or { panic('benign PNG should pass: ${err}') }
+}
+
+fn test_qwen2_smart_resize_aspect_preserving_tiny_upscale_and_error_propagation() {
+	// Tiny 16x32 image with factor=28: uniform scale=ceil(28/16)=2 -> 32x64 -> 28x56 (exact 1:2 aspect ratio).
+	h, w := qwen2_smart_resize(16, 32, 28, 0, 1048576) or { panic(err.msg()) }
+	assert h == 28 && w == 56
+
+	// Extreme >200:1 aspect ratio must fail in qwen2_smart_resize AND propagate through preprocess_qwen3_vl_image.
+	mut sr_err := false
+	if _, _ := qwen2_smart_resize(1, 250, 28, 0, 1048576) {
+	} else {
+		sr_err = err.msg().contains('200:1')
+	}
+	assert sr_err
+
+	vcfg := VisionModelConfig{
+		patch_size:          16
+		temporal_patch_size: 2
+		spatial_merge_size:  2
+		min_pixels:          1024
+		max_pixels:          1048576
+		image_mean:          [f32(0.5), f32(0.5), f32(0.5)]!
+		image_std:           [f32(0.5), f32(0.5), f32(0.5)]!
+	}
+	extreme_img := DecodedImage{
+		mime:     'image/raw-rgb'
+		width:    500
+		height:   2
+		channels: 3
+		rgb:      []u8{len: 500 * 2 * 3}
+	}
+	mut pp_err := false
+	if _, _, _, _ := preprocess_qwen3_vl_image(extreme_img, vcfg) {
+	} else {
+		pp_err = err.msg().contains('200:1')
+	}
+	assert pp_err
 }

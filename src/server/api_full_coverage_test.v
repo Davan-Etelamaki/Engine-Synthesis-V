@@ -530,15 +530,15 @@ fn test_responses_compaction_hmac_and_parsers() {
 	assert rtjson.contains('"flat_fn"') && rtjson.contains('"nested_fn"')
 
 	// parse_responses_text_format
-	s_obj, rf_obj := parse_responses_text_format(decode_json_object('{"text":{"format":{"type":"json_object"}}}') or {
+	s_obj, rf_obj, g_obj := parse_responses_text_format(decode_json_object('{"text":{"format":{"type":"json_object"}}}') or {
 		panic('${err}')
 	}) or { panic('${err}') }
-	assert s_obj.contains('JSON object') && rf_obj.contains('json_object')
-	s_sch, rf_sch := parse_responses_text_format(decode_json_object('{"text":{"format":{"type":"json_schema","schema":{"type":"object"}}}}') or {
+	assert s_obj.contains('JSON object') && rf_obj.contains('json_object') && g_obj.len > 0
+	s_sch, rf_sch, g_sch := parse_responses_text_format(decode_json_object('{"text":{"format":{"type":"json_schema","schema":{"type":"object"}}}}') or {
 		panic('${err}')
 	}) or { panic('${err}') }
-	assert s_sch.contains('schema') && rf_sch.contains('json_schema')
-	if _, _ := parse_responses_text_format(decode_json_object('{"text":{"format":{"type":"xml"}}}') or {
+	assert s_sch.contains('schema') && rf_sch.contains('json_schema') && g_sch.len > 0
+	if _, _, _ := parse_responses_text_format(decode_json_object('{"text":{"format":{"type":"xml"}}}') or {
 		panic('${err}')
 	})
 	{

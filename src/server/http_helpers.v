@@ -1068,10 +1068,10 @@ pub fn parse_messages_with_media_validated(req_map map[string]json2.Any) !([]tok
 					else { args_val.json_str() }
 				}
 				tcalls << tokenizer.ChatToolCall{
-					id:        (tcm['id'] or { json2.Any('') }).str()
+					id:        sanitize_utf8((tcm['id'] or { json2.Any('') }).str())
 					call_type: (tcm['type'] or { json2.Any('function') }).str()
-					name:      (fnm['name'] or { json2.Any('') }).str()
-					arguments: args_str
+					name:      sanitize_utf8((fnm['name'] or { json2.Any('') }).str())
+					arguments: sanitize_utf8(args_str)
 				}
 			}
 		}
@@ -1079,20 +1079,20 @@ pub fn parse_messages_with_media_validated(req_map map[string]json2.Any) !([]tok
 		if c_any := mm['content'] {
 			match c_any {
 				string {
-					content_str = c_any
+					content_str = sanitize_utf8(c_any)
 				}
 				[]json2.Any {
 					mut csb := strings.new_builder(128)
 					for part in c_any {
 						match part {
 							string {
-								csb.write_string(part)
+								csb.write_string(sanitize_utf8(part))
 							}
 							else {
 								pm := part.as_map()
 								ptype := (pm['type'] or { json2.Any('text') }).str()
 								if ptype == 'text' || ptype == 'input_text' {
-									csb.write_string((pm['text'] or { json2.Any('') }).str())
+									csb.write_string(sanitize_utf8((pm['text'] or { json2.Any('') }).str()))
 								} else if att := extract_media_attachment(pm) {
 									multimodal.validate_media_role(role)!
 									midx := media.len
@@ -1107,17 +1107,17 @@ pub fn parse_messages_with_media_validated(req_map map[string]json2.Any) !([]tok
 					content_str = csb.str()
 				}
 				else {
-					content_str = c_any.str()
+					content_str = sanitize_utf8(c_any.str())
 				}
 			}
 		}
 		msgs << tokenizer.ChatMessage{
 			role:              role
 			content:           content_str
-			reasoning_content: (mm['reasoning_content'] or { json2.Any('') }).str()
+			reasoning_content: sanitize_utf8((mm['reasoning_content'] or { json2.Any('') }).str())
 			tool_calls:        tcalls
-			tool_call_id:      (mm['tool_call_id'] or { json2.Any('') }).str()
-			name:              (mm['name'] or { json2.Any('') }).str()
+			tool_call_id:      sanitize_utf8((mm['tool_call_id'] or { json2.Any('') }).str())
+			name:              sanitize_utf8((mm['name'] or { json2.Any('') }).str())
 		}
 	}
 	return msgs, media
@@ -1225,6 +1225,10 @@ pub fn (mut h Handler) prepare_multimodal_tokens(prompt string, media []MediaAtt
 	if cursor < prompt.len {
 		out_ids << h.encode_prompt(prompt[cursor..])
 	}
+	cfg := h.cfg_store.snapshot()
+	if spans.len > 0 && cfg.max_seq_len > 0 && out_ids.len > cfg.max_seq_len {
+		return apply_leave_out_image_eviction(out_ids, spans, 0, cfg.max_seq_len)
+	}
 	return out_ids, spans
 }
 
@@ -1287,58 +1291,18 @@ fn extract_grammar_spec(req_map map[string]json2.Any) string {
 
 fn parse_sampler_params(req_map map[string]json2.Any) cognition.SamplerParams {
 	mut p := cognition.SamplerParams{}
-	if v := req_map['temperature'] {
-		if !(v is json2.Null) {
-			p.temperature = v.f32()
-		}
-	}
-	if v := req_map['top_p'] {
-		if !(v is json2.Null) {
-			p.top_p = v.f32()
-		}
-	}
-	if v := req_map['top_k'] {
-		if !(v is json2.Null) {
-			p.top_k = v.int()
-		}
-	}
-	if v := req_map['min_p'] {
-		if !(v is json2.Null) {
-			p.min_p = v.f32()
-		}
-	}
-	if v := req_map['repetition_penalty'] {
-		if !(v is json2.Null) {
-			p.repetition_penalty = v.f32()
-		}
-	}
-	if v := req_map['presence_penalty'] {
-		if !(v is json2.Null) {
-			p.presence_penalty = v.f32()
-		}
-	}
-	if v := req_map['frequency_penalty'] {
-		if !(v is json2.Null) {
-			p.frequency_penalty = v.f32()
-		}
-	}
-	if v := req_map['seed'] {
-		if !(v is json2.Null) {
-			p.seed = v.i64()
-		}
-	}
+	if v := req_map['temperature'] { if f := parse_finite_f32_any(v) { p.temperature = f } }
+	if v := req_map['top_p'] { if f := parse_finite_f32_any(v) { p.top_p = f } }
+	if v := req_map['top_k'] { if n := parse_strict_int_any(v) { p.top_k = n } }
+	if v := req_map['min_p'] { if f := parse_finite_f32_any(v) { p.min_p = f } }
+	if v := req_map['repetition_penalty'] { if f := parse_finite_f32_any(v) { p.repetition_penalty = f } }
+	if v := req_map['presence_penalty'] { if f := parse_finite_f32_any(v) { p.presence_penalty = f } }
+	if v := req_map['frequency_penalty'] { if f := parse_finite_f32_any(v) { p.frequency_penalty = f } }
+	if v := req_map['seed'] { if s := parse_strict_i64_any(v) { p.seed = s } }
 	mut has_max_toks := false
-	if v := req_map['max_tokens'] {
-		if !(v is json2.Null) {
-			p.max_tokens = v.int()
-			has_max_toks = true
-		}
-	}
-	if !has_max_toks {
-		if v2 := req_map['max_completion_tokens'] {
-			if !(v2 is json2.Null) {
-				p.max_tokens = v2.int()
-			}
+	for mk in ['max_tokens', 'max_completion_tokens', 'max_new_tokens'] {
+		if !has_max_toks {
+			if v := req_map[mk] { if n := parse_strict_int_any(v) { p.max_tokens = n; has_max_toks = true } }
 		}
 	}
 	if s := req_map['stop'] {

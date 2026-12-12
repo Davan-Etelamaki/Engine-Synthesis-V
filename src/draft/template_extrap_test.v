@@ -198,3 +198,117 @@ fn test_template_extrap_bandit_observe_ramp_and_reset() {
 	te.observe(511, 2, 511)
 	assert te.streak == 0 && te.cap == 63
 }
+
+fn test_template_extrap_inline_decimal_and_cycling_palette() {
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): '.'
+		u32(14): ' '
+		u32(30): '<rect x="'
+		u32(31): '" y="'
+		u32(32): '" fill="'
+		u32(33): '"/>'
+		u32(34): '<path d="M '
+		u32(35): ' L '
+		u32(36): '<td>'
+		u32(37): '</td>'
+		u32(38): '>'
+		u32(39): '<'
+		u32(40): 'a'
+		u32(41): 'b'
+		u32(42): 'c'
+		u32(43): 'd'
+		u32(44): 'e'
+		u32(45): 'f'
+		u32(46): 'v="'
+		u32(47): '" '
+		u32(48): '/>'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready && dmap.has_dot
+	te := TemplateExtrapolator{}
+
+	// (a1) Inline SVG path without newlines: <path d="M 10 20 L 30 40 L 50 60 L 70 80
+	path_toks := encode_test_parts(['<path d="M ', '10', ' ', '20', ' L ', '30', ' ', '40',
+		' L ', '50', ' ', '60', ' L ', '70', ' ', '80', ' L '], s2id)
+	p_path := te.propose(path_toks, &dmap, 63)
+	assert p_path.source == 'template' && p_path.has_nonconst_slot
+	dec_path := decode_test_toks(p_path.draft, strs)
+	assert dec_path.starts_with('90 100 L 110 120')
+
+	// (a2) Inline <rect .../><rect .../> without newlines
+	mut rect_toks := []u32{}
+	for i in 0 .. 3 {
+		x := 10 + i * 20
+		rect_toks << encode_test_parts(['<rect x="', '${x}', '" y="', '5', '" fill="', '#ff0000',
+			'"/>'], s2id)
+	}
+	p_rect := te.propose(rect_toks, &dmap, 63)
+	assert p_rect.source == 'template' && p_rect.has_nonconst_slot
+	assert decode_test_toks(p_rect.draft, strs).starts_with('<rect x="70" y="5" fill="#ff0000"/><rect x="90"')
+
+	// (b) Fixed-point decimals across integer carries: 0.2, 0.4, 0.6, 0.8 -> 1.0, 1.2
+	mut dec_toks := []u32{}
+	for dv in ['0.2', '0.4', '0.6', '0.8'] {
+		dec_toks << encode_test_parts(['<rect x="', dv, '" y="', '1.5', '"/>', '\n'], s2id)
+	}
+	p_dec := te.propose(dec_toks, &dmap, 63)
+	assert p_dec.source == 'template' && p_dec.has_nonconst_slot
+	assert decode_test_toks(p_dec.draft, strs).starts_with('<rect x="1.0" y="1.5"/>\n<rect x="1.2" y="1.5"/>')
+
+	// (b2) Decimals 12.5, 15.0, 17.5 -> 20.0, 22.5
+	mut dec2_toks := []u32{}
+	for dv in ['12.5', '15.0', '17.5'] {
+		dec2_toks << encode_test_parts(['<rect x="', dv, '" y="', '10.0', '"/>', '\n'], s2id)
+	}
+	p_dec2 := te.propose(dec2_toks, &dmap, 63)
+	assert p_dec2.source == 'template' && p_dec2.has_nonconst_slot
+	assert decode_test_toks(p_dec2.draft, strs).starts_with('<rect x="20.0" y="10.0"/>\n<rect x="22.5" y="10.0"/>')
+
+	// (c) Periodic #hex palette cycling (period_c = 2: #ff0000, #00ff00, #ff0000, #00ff00 -> #ff0000, #00ff00)
+	mut cyc_toks := []u32{}
+	pal := ['#ff0000', '#00ff00', '#ff0000', '#00ff00']
+	for i in 0 .. 4 {
+		x := 10 + i * 10
+		cyc_toks << encode_test_parts(['<rect x="', '${x}', '" y="', '5', '" fill="', pal[i],
+			'"/>', '\n'], s2id)
+	}
+	p_cyc := te.propose(cyc_toks, &dmap, 95)
+	assert p_cyc.source == 'template' && p_cyc.has_nonconst_slot
+	dec_cyc := decode_test_toks(p_cyc.draft, strs)
+	assert dec_cyc.starts_with('<rect x="50" y="5" fill="#ff0000"/>\n<rect x="60" y="5" fill="#00ff00"/>')
+}
+
+fn test_replay_sam_match_consensus_and_virtual_tail_splice() {
+	// Prior records: [10, 11, 12, 13, 14, 15, <val1>, 20, 21, 22]
+	//                [10, 11, 12, 13, 14, 15, <val2>, 20, 21, 22]
+	// Anchor [10, 11] has >=2 prior occurrences that agree on [12, 13, 14, 15] and diverge at <val1>=100 vs <val2>=200!
+	mut sam := new_replay_sam(4096)
+	hist := [
+		u32(10), 11, 12, 13, 14, 15, 100, 20, 21, 22,
+		10, 11, 12, 13, 14, 15, 200, 20, 21, 22,
+	]
+	for t in hist {
+		sam.extend(t)
+	}
+	cons := sam.match_consensus([u32(99), 10, 11], 16)
+	assert cons == [u32(12), 13, 14, 15]
+
+	// Virtual-tail splice: neural draft ends on [10, 11], splice_virtual_tail_suffix appends invariant >=4-tok [12, 13, 14, 15]
+	spliced := splice_virtual_tail_suffix(hist, [u32(300), 10, 11], &sam, 15)
+	assert spliced == [u32(300), 10, 11, 12, 13, 14, 15]
+}

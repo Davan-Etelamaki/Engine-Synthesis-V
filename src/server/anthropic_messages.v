@@ -3,9 +3,12 @@ module server
 import cognition
 import crypto.sha256
 import json2
+import math
 import model
+import multimodal
 import net
 import net.http
+import strconv
 import strings
 import tokenizer
 
@@ -481,6 +484,15 @@ fn resolve_anthropic_enable_thinking(req_map map[string]json2.Any, default_mode 
 			enable_think = et.bool()
 		}
 	}
+	if ctk := req_map['chat_template_kwargs'] {
+		if ctk is map[string]json2.Any {
+			if et := (ctk as map[string]json2.Any)['enable_thinking'] {
+				if !(et is json2.Null) {
+					enable_think = et.bool()
+				}
+			}
+		}
+	}
 	if th := req_map['thinking'] {
 		if !(th is json2.Null) {
 			thm := th.as_map()
@@ -500,9 +512,10 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		return anthropic_err_resp(.method_not_allowed, 'invalid_request_error', 'POST required on /v1/messages')
 	}
 	cfg := h.cfg_store.snapshot()
-	req_map := decode_json_object(req.data) or {
+	raw_req_map := decode_json_object(req.data) or {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', 'Invalid JSON body')
 	}
+	req_map := unpack_extra_body(raw_req_map)
 
 	if !has_non_empty_anthropic_messages(req_map) {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', 'messages must be a non-empty array')
@@ -549,10 +562,15 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	}
 
 	enable_think := resolve_anthropic_enable_thinking(req_map, cfg.default_enable_thinking)
-	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, false, '')
+	_, _, preserve_think := resolve_thinking_template_flags(req_map, enable_think)
+	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, preserve_think, '')
 	_, ext_rf_json := extract_template_json(req_map)
 	response_format_json := if out_rf_json.len > 0 { out_rf_json } else { ext_rf_json }
 	tools_json := anthropic_tools_to_template_json(tools)
+	lb := eval_request_loop_breaker(mut h, msgs)
+	if lb.action == 'hardstop' {
+		return build_loop_hardstop_anthropic_resp(h.next_req_id('msg'), (req_map['model'] or { json2.Any(cfg.served_name) }).str(), lb)
+	}
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
 
@@ -619,7 +637,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	} else {
 		0
 	}
-	stop_reason := if matched_stop.len > 0 {
+	mut stop_reason := if matched_stop.len > 0 {
 		'stop_sequence'
 	} else {
 		match finish_reason {
@@ -741,31 +759,16 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 			anth_text = rep_txt
 		}
 	}
-	// D3-15: Multi-family wire dialect translation for Anthropic non-stream responses.
-	anth_wd_str := if wd := req_map['wire_dialect'] { if wd is json2.Null { '' } else { wd.str() } } else { '' }
-	anth_wd := cognition.parse_wire_dialect(anth_wd_str)
-	if anth_parsed_tcs.len == 0 && anth_text.len > 0 {
-		det := if anth_wd == .auto_detect { cognition.detect_wire_dialect(anth_text) } else { anth_wd }
-		if det != .qwen && det != .auto_detect {
-			tr_deltas, _ := cognition.parse_with_wire_dialect(anth_text, det, !is_anthropic_tool_choice_none(req_map))
-			mut tr_t := strings.new_builder(anth_text.len)
-			mut tr_r := strings.new_builder(64)
-			for td in tr_deltas {
-				if td.content.len > 0 {
-					tr_t.write_string(td.content)
-				}
-				if td.reasoning.len > 0 {
-					tr_r.write_string(td.reasoning)
-				}
-				if tc := td.tool_call {
-					anth_parsed_tcs << tc
-				}
-			}
-			anth_text = tr_t.str()
-			if tr_r.len > 0 {
-				anth_reason = if anth_reason.len > 0 { anth_reason + tr_r.str() } else { tr_r.str() }
-			}
-		}
+	wd_anth_t, wd_anth_r, anth_wd_tcs := apply_nonstream_wire_dialect(req_map, anth_text,
+		anth_reason, anth_parsed_tcs.len == 0, is_anthropic_tool_choice_none(req_map), allow_parallel_tools)
+	anth_text = wd_anth_t
+	anth_reason = wd_anth_r
+	if anth_wd_tcs.len > 0 {
+		anth_parsed_tcs << anth_wd_tcs
+	}
+	if !is_anthropic_tool_choice_none(req_map) && anth_parsed_tcs.len > 0
+		&& stop_reason != 'tool_use' {
+		stop_reason = 'tool_use'
 	}
 	if anth_reason.len > 0 {
 		sig := anthropic_thinking_signature(msg_id, anth_reason)
@@ -807,14 +810,15 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 }
 
 fn (mut h Handler) stream_anthropic_messages(req http.Request, mut conn net.TcpConn) {
-	req_map := decode_json_object(req.data) or {
+	raw_req_map := decode_json_object(req.data) or {
 		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'Invalid JSON body'), false) or {}
 		return
 	}
-	h.stream_anthropic_messages_map(req_map, mut conn)
+	h.stream_anthropic_messages_map(unpack_extra_body(raw_req_map), mut conn)
 }
 
-fn (mut h Handler) stream_anthropic_messages_map(req_map map[string]json2.Any, mut conn net.TcpConn) {
+fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, mut conn net.TcpConn) {
+	req_map := unpack_extra_body(raw_map)
 	cfg := h.cfg_store.snapshot()
 
 	if !has_non_empty_anthropic_messages(req_map) {
@@ -863,7 +867,8 @@ fn (mut h Handler) stream_anthropic_messages_map(req_map map[string]json2.Any, m
 		params = cognition.normalize_sampler_params(params)
 	}
 	enable_think := resolve_anthropic_enable_thinking(req_map, cfg.default_enable_thinking)
-	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, false, '')
+	_, _, preserve_think := resolve_thinking_template_flags(req_map, enable_think)
+	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, preserve_think, '')
 	_, ext_rf_json := extract_template_json(req_map)
 	response_format_json := if out_rf_json.len > 0 { out_rf_json } else { ext_rf_json }
 	tools_json := anthropic_tools_to_template_json(tools)
@@ -1054,7 +1059,7 @@ fn (mut h Handler) stream_anthropic_messages_map(req_map map[string]json2.Any, m
 	if !emit.write_ok {
 		return
 	}
-	stop_reason := if matched_stop.len > 0 {
+	mut stop_reason := if matched_stop.len > 0 {
 		'stop_sequence'
 	} else {
 		match finish_reason {
@@ -1077,4 +1082,340 @@ fn (mut h Handler) stream_anthropic_messages_map(req_map map[string]json2.Any, m
 	sse_named_event(mut sb, 'message_stop', '{"type":"message_stop"}')
 	write_sse_chunk(mut conn, sb.str()) or { return }
 	write_sse_end(mut conn) or {}
+}
+
+// ===== Shared R8 Request Parsing, Thinking Budget, Multimodal Eviction & Tool Helpers =====
+
+fn is_strict_float_str(s string) bool {
+	if s.len == 0 { return false }
+	mut i := if s[0] == `+` || s[0] == `-` { 1 } else { 0 }
+	if i >= s.len { return false }
+	mut digits := 0
+	for i < s.len && s[i] >= `0` && s[i] <= `9` { digits++; i++ }
+	if i < s.len && s[i] == `.` {
+		i++
+		for i < s.len && s[i] >= `0` && s[i] <= `9` { digits++; i++ }
+	}
+	if digits == 0 { return false }
+	if i < s.len && (s[i] == `e` || s[i] == `E`) {
+		i++
+		if i < s.len && (s[i] == `+` || s[i] == `-`) { i++ }
+		mut ed := 0
+		for i < s.len && s[i] >= `0` && s[i] <= `9` { ed++; i++ }
+		if ed == 0 { return false }
+	}
+	return i == s.len
+}
+
+// parse_finite_f32_any parses a numeric JSON value or numeric string into a finite f32,
+// trimming whitespace and rejecting NaN, Inf, and non-numeric strings instead of zeroing.
+pub fn parse_finite_f32_any(v json2.Any) ?f32 {
+	match v {
+		int { return f32(v) }
+		i64 { return f32(v) }
+		f32 { return if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) { none } else { v } }
+		f64 { return if math.is_nan(v) || math.is_inf(v, 0) { none } else { f32(v) } }
+		string {
+			s := v.trim_space()
+			low := s.to_lower()
+			if s.len == 0 || low in ['nan', '+nan', '-nan', 'inf', '+inf', '-inf', 'infinity', '+infinity', '-infinity'] || !is_strict_float_str(s) {
+				return none
+			}
+			parsed := strconv.atof64(s) or { return none }
+			return if math.is_nan(parsed) || math.is_inf(parsed, 0) { none } else { f32(parsed) }
+		}
+		else { return none }
+	}
+}
+
+fn parse_strict_i64_any(v json2.Any) ?i64 {
+	match v {
+		int { return i64(v) }
+		i64 { return v }
+		f64 { return if math.is_nan(v) || math.is_inf(v, 0) || math.floor(v) != v { none } else { i64(v) } }
+		f32 {
+			vf := f64(v)
+			return if math.is_nan(vf) || math.is_inf(vf, 0) || math.floor(vf) != vf { none } else { i64(vf) }
+		}
+		string {
+			s := v.trim_space()
+			if s.len == 0 { return none }
+			mut i := if s[0] == `+` || s[0] == `-` { 1 } else { 0 }
+			if i >= s.len { return none }
+			for i < s.len {
+				if s[i] < `0` || s[i] > `9` { return none }
+				i++
+			}
+			return strconv.parse_int(s, 10, 64) or { return none }
+		}
+		else { return none }
+	}
+}
+
+// parse_strict_int_any parses an exact integer JSON value or integer string into an int.
+pub fn parse_strict_int_any(v json2.Any) ?int {
+	n := parse_strict_i64_any(v) or { return none }
+	return if n < -2147483648 || n > 2147483647 { none } else { int(n) }
+}
+
+// unpack_extra_body lifts missing keys from `extra_body` and merges `chat_template_kwargs`.
+pub fn unpack_extra_body(raw map[string]json2.Any) map[string]json2.Any {
+	eb_any := raw['extra_body'] or { return raw }
+	if eb_any !is map[string]json2.Any { return raw }
+	mut out := raw.clone()
+	for k, v in eb_any as map[string]json2.Any {
+		if k == 'chat_template_kwargs' && v is map[string]json2.Any {
+			if existing := out['chat_template_kwargs'] {
+				if existing is map[string]json2.Any {
+					mut merged := (existing as map[string]json2.Any).clone()
+					for ck, cv in v as map[string]json2.Any {
+						if ck !in merged || merged[ck] or { json2.Any(json2.Null{}) } is json2.Null { merged[ck] = cv }
+					}
+					out['chat_template_kwargs'] = json2.Any(merged)
+					continue
+				}
+			}
+		}
+		if k !in out || out[k] or { json2.Any(json2.Null{}) } is json2.Null { out[k] = v }
+	}
+	return out
+}
+
+fn resolve_thinking_template_flags(req_map map[string]json2.Any, default_enable bool) (bool, bool, bool) {
+	mut enable_think := default_enable
+	mut enable_explicit := false
+	mut preserve_think := false
+	if et := req_map['enable_thinking'] {
+		if !(et is json2.Null) { enable_think = et.bool(); enable_explicit = true }
+	}
+	if pv := req_map['preserve_thinking'] {
+		if !(pv is json2.Null) { preserve_think = pv.bool() }
+	}
+	if ctk := req_map['chat_template_kwargs'] {
+		if ctk is map[string]json2.Any {
+			ctk_map := ctk as map[string]json2.Any
+			if et := ctk_map['enable_thinking'] {
+				if !(et is json2.Null) { enable_think = et.bool(); enable_explicit = true }
+			}
+			if pv := ctk_map['preserve_thinking'] {
+				if !(pv is json2.Null) { preserve_think = pv.bool() }
+			}
+		}
+	}
+	return enable_think, enable_explicit, preserve_think
+}
+
+fn is_thinking_disabled_effort(effort string) bool {
+	return effort.trim_space().to_lower() in ['none', 'off', 'disabled']
+}
+
+fn clamp_thinking_budget_for_max_tokens(budget int, max_tokens int, explicit_reserve int) int {
+	if budget <= 0 || max_tokens <= 0 { return budget }
+	mut reserve := explicit_reserve
+	if reserve <= 0 {
+		q := max_tokens / 4
+		reserve = if q < 256 { q } else { 256 }
+		if reserve < 16 && max_tokens >= 32 { reserve = 16 }
+	}
+	avail := max_tokens - reserve
+	return if avail <= 0 { 0 } else if budget > avail { avail } else { budget }
+}
+
+// resolve_thinking_budget_controller resolves fixed `reasoning_effort` levels to `budget_tokens`,
+// handles `none`/`off`/`disabled`, and clamps the budget against `max_tokens`.
+pub fn resolve_thinking_budget_controller(explicit_budget int, reasoning_effort string, max_tokens int, answer_temp f32, enable_thinking bool) (bool, cognition.ThinkingBudgetController) {
+	eff := reasoning_effort.trim_space().to_lower()
+	mut budget := explicit_budget
+	mut eff_enable := enable_thinking
+	if eff.len > 0 {
+		eb, ok := cognition.effort_to_budget_tokens(eff)
+		if ok {
+			if eb == 0 { eff_enable = false; budget = 0 } else if budget <= 0 { budget = eb }
+		}
+	}
+	if !eff_enable { budget = 0 } else if budget > 0 { budget = clamp_thinking_budget_for_max_tokens(budget, max_tokens, 0) }
+	if budget <= 0 && eff.len == 0 && answer_temp < 0.0 {
+		return false, cognition.ThinkingBudgetController{}
+	}
+	return true, cognition.new_thinking_budget_controller(budget, eff, answer_temp, eff_enable)
+}
+
+// format_streamed_tool_arg_pair applies schema coercion via normalize_tool_args_json
+// to a single streamed tool parameter and returns `"key":<coerced_value>`.
+pub fn format_streamed_tool_arg_pair(key string, val string, schema_json string, need_comma bool) string {
+	coerced_obj := cognition.normalize_tool_args_json({ key: val }, schema_json)
+	inner := if coerced_obj.len >= 2 && coerced_obj.starts_with('{') && coerced_obj.ends_with('}') {
+		coerced_obj[1..coerced_obj.len - 1]
+	} else {
+		'${jstr(key)}:${jstr(val)}'
+	}
+	return if need_comma { ',${inner}' } else { inner }
+}
+
+fn tool_param_needs_scalar_coercion(schema_json string, key string) bool {
+	if schema_json.len == 0 || key.len == 0 {
+		return false
+	}
+	raw := json2.decode[json2.Any](schema_json) or { return false }
+	if raw !is map[string]json2.Any {
+		return false
+	}
+	props_any := (raw as map[string]json2.Any)['properties'] or { return false }
+	if props_any !is map[string]json2.Any {
+		return false
+	}
+	prop_any := (props_any as map[string]json2.Any)[key] or { return false }
+	if prop_any !is map[string]json2.Any {
+		return false
+	}
+	t := ((prop_any as map[string]json2.Any)['type'] or { return false }).str()
+	return t in ['integer', 'number', 'boolean']
+}
+
+fn json_escape_inner(s string) string {
+	q := jstr(s)
+	return if q.len >= 2 { q[1..q.len - 1] } else { '' }
+}
+
+fn apply_nonstream_wire_dialect(req_map map[string]json2.Any, content string, reasoning string, no_existing_tcs bool, tool_choice_none bool, parallel_tool_calls bool) (string, string, []cognition.ParsedToolCall) {
+	mut out_tcs := []cognition.ParsedToolCall{}
+	if !no_existing_tcs || content.len == 0 { return content, reasoning, out_tcs }
+	wd_str := if wd := req_map['wire_dialect'] { if wd is json2.Null { '' } else { wd.str() } } else { '' }
+	wd := cognition.parse_wire_dialect(wd_str)
+	det := if wd == .auto_detect { cognition.detect_wire_dialect(content) } else { wd }
+	if det == .qwen || det == .auto_detect { return content, reasoning, out_tcs }
+	tr_deltas, _ := cognition.parse_with_wire_dialect(content, det, !tool_choice_none)
+	mut tr_c := strings.new_builder(content.len)
+	mut tr_r := strings.new_builder(64)
+	for td in tr_deltas {
+		if td.content.len > 0 { tr_c.write_string(td.content) }
+		if td.reasoning.len > 0 { tr_r.write_string(td.reasoning) }
+		if tc := td.tool_call {
+			if tool_choice_none || (!parallel_tool_calls && out_tcs.len >= 1) { continue }
+			out_tcs << tc
+		}
+	}
+	new_r := if tr_r.len > 0 { if reasoning.len > 0 { reasoning + tr_r.str() } else { tr_r.str() } } else { reasoning }
+	return tr_c.str(), new_r, out_tcs
+}
+
+// apply_leave_out_image_eviction uses multimodal.plan_leave_out_oldest_images to drop
+// oldest image spans when exceeding `max_images` or `max_seq_len`, shifting surviving spans.
+pub fn apply_leave_out_image_eviction(token_ids []u32, spans []model.ImageEmbedSpan, max_images int, max_seq_len int) ([]u32, []model.ImageEmbedSpan) {
+	if spans.len == 0 { return token_ids, spans }
+	mut total_span_toks := 0
+	mut entries := []multimodal.ImageEvictionEntry{cap: spans.len}
+	for i, sp in spans {
+		span_total := sp.num_tokens + 2
+		total_span_toks += span_total
+		entries << multimodal.ImageEvictionEntry{ index: i, img_hash: sp.img_hash, num_tokens: span_total }
+	}
+	mut max_img_toks := 0
+	if max_seq_len > 0 && token_ids.len > max_seq_len {
+		text_toks := token_ids.len - total_span_toks
+		max_img_toks = if max_seq_len > text_toks { max_seq_len - text_toks } else { 0 }
+	}
+	if max_images <= 0 && max_img_toks <= 0 && (max_seq_len <= 0 || token_ids.len <= max_seq_len) { return token_ids, spans }
+	plan := multimodal.plan_leave_out_oldest_images(entries, max_images, max_img_toks)
+	if plan.evicted_indices.len == 0 { return token_ids, spans }
+	mut evicted := map[int]bool{}
+	for idx in plan.evicted_indices { evicted[idx] = true }
+	mut new_ids := []u32{cap: token_ids.len}
+	mut new_spans := []model.ImageEmbedSpan{cap: plan.kept_indices.len}
+	mut pos := 0
+	for i, sp in spans {
+		span_lo := if sp.start_pos > 0 { sp.start_pos - 1 } else { 0 }
+		span_hi := if sp.start_pos + sp.num_tokens + 1 <= token_ids.len { sp.start_pos + sp.num_tokens + 1 } else { token_ids.len }
+		if span_lo > pos { new_ids << token_ids[pos..span_lo] }
+		if !evicted[i] {
+			new_start := new_ids.len + (sp.start_pos - span_lo)
+			new_ids << token_ids[span_lo..span_hi]
+			new_spans << model.ImageEmbedSpan{ ...sp, start_pos: new_start }
+		}
+		pos = span_hi
+	}
+	if pos < token_ids.len { new_ids << token_ids[pos..] }
+	return new_ids, new_spans
+}
+
+fn utf8_floor_boundary(s string, idx int) int {
+	if idx <= 0 { return 0 }
+	if idx >= s.len { return s.len }
+	mut i := idx
+	for i > 0 && (s[i] & 0xC0) == 0x80 { i-- }
+	return i
+}
+
+fn utf8_ceil_boundary(s string, idx int) int {
+	if idx <= 0 { return 0 }
+	if idx >= s.len { return s.len }
+	mut i := idx
+	for i < s.len && (s[i] & 0xC0) == 0x80 { i++ }
+	return i
+}
+
+// prune_oversized_tool_outputs_for_budget implements `truncation: "auto"` head+tail
+// pruning on oversized `tool` messages when the rendered prompt exceeds `max_seq_len`.
+pub fn prune_oversized_tool_outputs_for_budget(msgs []tokenizer.ChatMessage, max_seq_len int, encode_fn fn (string) []u32) ([]tokenizer.ChatMessage, bool) {
+	if max_seq_len <= 0 || msgs.len == 0 { return msgs, false }
+	mut out := msgs.clone()
+	mut changed := false
+	for pass := 0; pass < 8; pass++ {
+		mut total_toks := 0
+		mut biggest_idx := -1
+		mut biggest_len := 256
+		for i, m in out {
+			total_toks += encode_fn(m.content).len + 8
+			if m.role == 'tool' && m.content.len > biggest_len { biggest_len = m.content.len; biggest_idx = i }
+		}
+		if total_toks <= max_seq_len || biggest_idx < 0 { break }
+		orig := out[biggest_idx].content
+		target := if orig.len / 2 < 256 { 256 } else { orig.len / 2 }
+		head_end := utf8_floor_boundary(orig, target / 2)
+		tail_start := utf8_ceil_boundary(orig, orig.len - target / 2)
+		if head_end >= tail_start { break }
+		out[biggest_idx] = tokenizer.ChatMessage{
+			...out[biggest_idx]
+			content: '${orig[..head_end]}\n...[truncated ${tail_start - head_end} bytes]...\n${orig[tail_start..]}'
+		}
+		changed = true
+	}
+	return out, changed
+}
+
+fn (mut h Handler) apply_auto_truncation_if_needed(req_map map[string]json2.Any, max_seq_len int, mut msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, prompt string) string {
+	trunc_mode := if tv := req_map['truncation'] { if tv is json2.Null { '' } else { tv.str().trim_space().to_lower() } } else { '' }
+	if trunc_mode == 'auto' && max_seq_len > 0 && h.encode_prompt(prompt).len > max_seq_len {
+		pruned_msgs, pruned_ok := prune_oversized_tool_outputs_for_budget(msgs, max_seq_len, fn [mut h] (s string) []u32 {
+			return h.encode_prompt(s)
+		})
+		if pruned_ok {
+			msgs = pruned_msgs.clone()
+			return tokenizer.render_chat_prompt(msgs, tools, enable_think, preserve_think, custom_tpl)
+		}
+	}
+	return prompt
+}
+
+fn (mut st ResponsesStreamState) close_active_tool_item(send_event fn (string, string) bool, item_status string) bool {
+	idx := st.output_index
+	if st.tc_is_custom {
+		raw_inp := st.tc_args_sb.str()
+		if !st.emit(send_event, 'response.custom_tool_call_input.done', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"input":${jstr(raw_inp)}') { return false }
+		ctc_item := resp_custom_tool_call_item_json(st.tc_id, st.tc_call_id, st.tc_name, raw_inp, item_status)
+		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"item":${ctc_item}') { return false }
+		st.completed_items << ctc_item
+	} else {
+		close_frag := if st.tc_cur_key.len > 0 { '"}' } else { '}' }
+		st.tc_args_sb.write_string(close_frag)
+		final_args := st.tc_args_sb.str()
+		if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"delta":${jstr(close_frag)}') { return false }
+		if !st.emit(send_event, 'response.function_call_arguments.done', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"arguments":${jstr(final_args)}') { return false }
+		fc_item := resp_function_call_item_json(st.tc_id, st.tc_call_id, st.tc_name, final_args, item_status)
+		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"item":${fc_item}') { return false }
+		st.completed_items << fc_item
+	}
+	st.output_index++; st.tc_streaming = false; st.tc_id = ''; st.tc_call_id = ''; st.tc_name = ''
+	st.tc_is_custom = false; st.tc_param_idx = 0; st.tc_cur_key = ''; st.tc_args_sb = strings.new_builder(128)
+	return true
 }

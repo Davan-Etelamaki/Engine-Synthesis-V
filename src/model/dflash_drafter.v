@@ -1,14 +1,77 @@
 module model
 
+import cognition
 import contracts
 import cuda
 import json2
 import loader
 import os
+import sync
 import time
 
+@[heap]
+struct CjkHeadBlockCache {
+pub mut:
+	mu    sync.Mutex
+	ready bool
+	blk   cognition.CjkHeadBlock
+}
+
+const model_cjk_head_block_cache = &CjkHeadBlockCache{}
+
+pub fn set_cjk_head_block_vocab(vocab_strs []string) {
+	mut c := unsafe { model_cjk_head_block_cache }
+	c.mu.@lock()
+	defer { c.mu.unlock() }
+	if vocab_strs.len == 0 {
+		c.ready = false
+		c.blk = cognition.CjkHeadBlock{}
+		return
+	}
+	c.blk = cognition.build_cjk_head_block(vocab_strs, cognition.CjkHeadBlockConfig{
+		enabled: true
+	})
+	c.ready = true
+}
+
+pub fn apply_cached_cjk_head_block(mut logits []f32) bool {
+	mut c := unsafe { model_cjk_head_block_cache }
+	c.mu.@lock()
+	if !c.ready || c.blk.blocked_count == 0 {
+		c.mu.unlock()
+		return false
+	}
+	blk := c.blk
+	c.mu.unlock()
+	return blk.apply_cjk_mask(mut logits, '')
+}
+
 pub const dflash_max_batch = 8
+pub const dflash_min_tap_cap_rows = 512
+pub const dflash_chain_block2_thresh = f32(0.75)
 pub const dflash_tree_buckets = [3, 5, 7, 11, 15]
+
+pub fn dflash_effective_tap_cap(tap_cap_rows int) int {
+	return if tap_cap_rows >= dflash_min_tap_cap_rows {
+		tap_cap_rows
+	} else {
+		dflash_min_tap_cap_rows
+	}
+}
+
+pub fn dflash_should_chain_block2(b1_probs []f32, min_joint_prob f32) bool {
+	if b1_probs.len == 0 {
+		return false
+	}
+	mut joint := f32(1.0)
+	for p in b1_probs {
+		if p <= 0.0 {
+			return false
+		}
+		joint *= p
+	}
+	return joint >= min_joint_prob
+}
 
 pub struct DFlashConfig {
 pub:
@@ -538,7 +601,8 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	q_dim := u64(d.cfg.num_attention_heads) * u64(d.cfg.head_dim)
 	n_taps := u64(if d.cfg.target_layer_ids.len > 0 { d.cfg.target_layer_ids.len } else { 5 })
 	tot_rows := u64(eff_bsz) * bs
-	cap_rows_i := if ring_cap > 0 && ring_cap < 2048 { ring_cap } else { 2048 }
+	cap_rows_raw := if ring_cap > 0 && ring_cap < 2048 { ring_cap } else { 2048 }
+	cap_rows_i := dflash_effective_tap_cap(cap_rows_raw)
 	ctx_rows := if u64(cap_rows_i) > tot_rows { u64(cap_rows_i) } else { tot_rows }
 	conv_groups := if d.cfg.conv_group_size > 0 { h / u64(d.cfg.conv_group_size) } else { h / 16 }
 	conv_k := u64(if d.cfg.conv_kernel_size > 0 { d.cfg.conv_kernel_size } else { 2 })
@@ -765,7 +829,7 @@ pub fn (mut d DFlashDrafter) capture_target_tap(streams_f32 &f32, hidden_f16 voi
 	if !d.scratch_ready {
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
-	cap := if d.tap_cap_rows > 0 { d.tap_cap_rows } else { dflash_max_batch * 8 }
+	cap := dflash_effective_tap_cap(d.tap_cap_rows)
 	mut eff_rows := rows
 	mut eff_streams := unsafe { &f32(streams_f32) }
 	mut eff_hidden := unsafe { voidptr(hidden_f16) }
@@ -799,7 +863,7 @@ pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz
 	if !d.scratch_ready {
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
-	cap := if d.tap_cap_rows > 0 { d.tap_cap_rows } else { dflash_max_batch * 8 }
+	cap := dflash_effective_tap_cap(d.tap_cap_rows)
 	eff_new := if bsz * n_new > cap { cap / bsz } else { n_new }
 	if eff_new <= 0 {
 		return
@@ -1064,27 +1128,7 @@ fn (mut d DFlashDrafter) run_backbone_and_select_f16(bsz int, embed_w voidptr, l
 	}
 }
 
-pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, bsz int, stream cuda.Stream) !DFlashChainResult {
-	if !d.active || !d.gpu_ready {
-		return error('forward_draft_block: drafter not GPU-ready')
-	}
-	if bsz < 1 || bsz > dflash_max_batch {
-		return error('forward_draft_block: bsz=${bsz} out of range 1..${dflash_max_batch}')
-	}
-	if root_tokens.len < bsz || slot_ids.len < bsz || ctx_lens.len < bsz || base_pos.len < bsz {
-		return error('forward_draft_block: input arrays shorter than bsz=${bsz}')
-	}
-	if !d.scratch_ready || d.scratch_bsz < bsz {
-		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
-	}
-	t0 := time.sys_mono_now()
-	mut eff_ctx_lens := []i32{len: bsz}
-	for b in 0 .. bsz {
-		if ctx_lens[b] == 0 && slot_ids[b] >= 0 {
-			d.reset_dflash2_slot(int(slot_ids[b]))
-		}
-		eff_ctx_lens[b] = i32(d.effective_ctx_len(int(slot_ids[b]), int(ctx_lens[b]), int(base_pos[b])))
-	}
+fn (mut d DFlashDrafter) run_single_draft_block_gpu(root_tokens []i32, slot_ids []i32, eff_ctx_lens []i32, base_pos []i32, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, bsz int, stream cuda.Stream) !([][]u32, [][]f32, [][]f32) {
 	bsz_bytes := u64(bsz) * 4
 	_ = cuda.memcpy_async(d.d_root_tokens, root_tokens.data, bsz_bytes,
 		cuda.cuda_memcpy_host_to_device, stream)
@@ -1189,6 +1233,45 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 		out_toks << bt
 		out_probs << bp
 		out_sq << bq
+	}
+	return out_toks, out_probs, out_sq
+}
+
+pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, bsz int, stream cuda.Stream) !DFlashChainResult {
+	if !d.active || !d.gpu_ready {
+		return error('forward_draft_block: drafter not GPU-ready')
+	}
+	if bsz < 1 || bsz > dflash_max_batch {
+		return error('forward_draft_block: bsz=${bsz} out of range 1..${dflash_max_batch}')
+	}
+	if root_tokens.len < bsz || slot_ids.len < bsz || ctx_lens.len < bsz || base_pos.len < bsz {
+		return error('forward_draft_block: input arrays shorter than bsz=${bsz}')
+	}
+	if !d.scratch_ready || d.scratch_bsz < bsz {
+		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
+	}
+	t0 := time.sys_mono_now()
+	mut eff_ctx_lens := []i32{len: bsz}
+	for b in 0 .. bsz {
+		if ctx_lens[b] == 0 && slot_ids[b] >= 0 {
+			d.reset_dflash2_slot(int(slot_ids[b]))
+		}
+		eff_ctx_lens[b] = i32(d.effective_ctx_len(int(slot_ids[b]), int(ctx_lens[b]), int(base_pos[b])))
+	}
+	mut out_toks, mut out_probs, mut out_sq := d.run_single_draft_block_gpu(root_tokens, slot_ids,
+		eff_ctx_lens, base_pos, embed_w, lm_head_fn, bsz, stream)!
+	if bsz == 1 && out_toks.len == 1 && out_toks[0].len >= 7
+		&& dflash_should_chain_block2(out_probs[0], dflash_chain_block2_thresh) {
+		root2 := [i32(out_toks[0][out_toks[0].len - 1])]
+		base_pos2 := [i32(base_pos[0] + i32(out_toks[0].len))]
+		if b2_toks, b2_probs, b2_sq := d.run_single_draft_block_gpu(root2, slot_ids, eff_ctx_lens,
+			base_pos2, embed_w, lm_head_fn, 1, stream) {
+			if b2_toks.len == 1 && b2_toks[0].len > 0 {
+				out_toks[0] << b2_toks[0]
+				out_probs[0] << b2_probs[0]
+				out_sq[0] << b2_sq[0]
+			}
+		}
 	}
 	us := f64(time.sys_mono_now() - t0) / 1000.0
 	d.last_draft_us = us

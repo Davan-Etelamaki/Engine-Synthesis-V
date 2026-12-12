@@ -1,5 +1,7 @@
 module cognition
 
+import math
+
 // Server-default sampling profile: temp 0.8 / top_p 0.8 / top_k 40 / min_p 0.05.
 // Request parsers override only keys present in the request.
 pub struct SamplerParams {
@@ -18,23 +20,33 @@ pub mut:
 
 pub fn normalize_sampler_params(p SamplerParams) SamplerParams {
 	mut out := p
-	if out.temperature < 0.0 {
+	if math.is_nan(f64(out.temperature)) || math.is_inf(f64(out.temperature), 0) {
+		out.temperature = 0.8
+	} else if out.temperature < 0.0 {
 		out.temperature = 0.0
 	}
-	if out.top_p <= 0.0 || out.top_p > 1.0 {
+	if math.is_nan(f64(out.top_p)) || math.is_inf(f64(out.top_p), 0) || out.top_p <= 0.0
+		|| out.top_p > 1.0 {
 		out.top_p = 1.0
 	}
 	if out.top_k < 0 {
 		out.top_k = 0
 	}
-	if out.min_p < 0.0 {
+	if math.is_nan(f64(out.min_p)) || math.is_inf(f64(out.min_p), 0) || out.min_p < 0.0 {
 		out.min_p = 0.0
 	}
 	if out.min_p > 1.0 {
 		out.min_p = 1.0
 	}
-	if out.repetition_penalty <= 0.0 {
+	if math.is_nan(f64(out.repetition_penalty)) || math.is_inf(f64(out.repetition_penalty), 0)
+		|| out.repetition_penalty <= 0.0 {
 		out.repetition_penalty = 1.0
+	}
+	if math.is_nan(f64(out.presence_penalty)) || math.is_inf(f64(out.presence_penalty), 0) {
+		out.presence_penalty = 0.0
+	}
+	if math.is_nan(f64(out.frequency_penalty)) || math.is_inf(f64(out.frequency_penalty), 0) {
+		out.frequency_penalty = 0.0
 	}
 	if out.max_tokens <= 0 {
 		out.max_tokens = 1

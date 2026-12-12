@@ -191,12 +191,16 @@ static GrLtState& gr_lt_state() {
     return *st;
 }
 
-static float* gr_ensure_act_scales_locked(GrLtState& lts, int dev) {
+static float* gr_ensure_act_scales_locked(GrLtState& lts, int dev, cudaStream_t stream) {
     if (!lts.act_scales[dev]) {
+        if (gr_stream_is_capturing(stream)) return nullptr;
         void* p = nullptr;
-        if (cudaMalloc(&p, 256u) == cudaSuccess) {
-            lts.act_scales[dev] = reinterpret_cast<float*>(p);
-        }
+        if (cudaMalloc(&p, 256u) == cudaSuccess) lts.act_scales[dev] = reinterpret_cast<float*>(p);
+    }
+    if (!lts.ws_ptrs[dev] && !gr_stream_is_capturing(stream)) {
+        size_t want = 32ULL * 1024ULL * 1024ULL;
+        void* p = nullptr;
+        if (cudaMalloc(&p, want) == cudaSuccess) { lts.ws_ptrs[dev] = p; lts.ws_caps[dev] = want; }
     }
     return lts.act_scales[dev];
 }
@@ -227,24 +231,16 @@ static bool gr_get_or_quant_fp8_weight_locked(
         out_scale = it->second.d_scale_buf + 1;
         return true;
     }
+    if (gr_stream_is_capturing(stream)) return false;
     if (it != lts.weight_cache.end()) {
         cudaStreamSynchronize(stream);
         if (it->second.w_fp8) cudaFree(it->second.w_fp8);
         if (it->second.d_scale_buf) cudaFree(it->second.d_scale_buf);
         lts.weight_cache.erase(it);
     }
-
-    void* w_ptr = nullptr;
-    void* sc_ptr = nullptr;
-    if (cudaMalloc(&w_ptr, gr_align256(elems)) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
-    if (cudaMalloc(&sc_ptr, 256u) != cudaSuccess) {
-        cudaGetLastError();
-        cudaFree(w_ptr);
-        return false;
-    }
+    void* w_ptr = nullptr; void* sc_ptr = nullptr;
+    if (cudaMalloc(&w_ptr, gr_align256(elems)) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (cudaMalloc(&sc_ptr, 256u) != cudaSuccess) { cudaGetLastError(); cudaFree(w_ptr); return false; }
 
     uint8_t* w_fp8 = reinterpret_cast<uint8_t*>(w_ptr);
     float* sc_buf = reinterpret_cast<float*>(sc_ptr);
@@ -287,15 +283,12 @@ static bool gr_run_fp8_matmul_locked(
 
     GrLtState& lts = gr_lt_state();
     if (!lts.handles[dev]) {
-        if (api.create(&lts.handles[dev]) != CUBLAS_STATUS_SUCCESS) return false;
+        if (gr_stream_is_capturing(stream) || api.create(&lts.handles[dev]) != CUBLAS_STATUS_SUCCESS) return false;
     }
-    if (!lts.ws_ptrs[dev]) {
+    if (!lts.ws_ptrs[dev] && !gr_stream_is_capturing(stream)) {
         size_t want = 32ULL * 1024ULL * 1024ULL;
         void* p = nullptr;
-        if (cudaMalloc(&p, want) == cudaSuccess) {
-            lts.ws_ptrs[dev] = p;
-            lts.ws_caps[dev] = want;
-        }
+        if (cudaMalloc(&p, want) == cudaSuccess) { lts.ws_ptrs[dev] = p; lts.ws_caps[dev] = want; }
     }
     cublasLtHandle_t lt_h = lts.handles[dev];
     void* ws_ptr = lts.ws_ptrs[dev];
@@ -1539,7 +1532,7 @@ static es_status_t gr_mix_f32_impl(
                 const bool use_fp8_down = false;
 
                 GrLtState& lts = gr_lt_state();
-                float* act_scales = (use_fp8_up || use_fp8_down) ? gr_ensure_act_scales_locked(lts, dev) : nullptr;
+                float* act_scales = (use_fp8_up || use_fp8_down) ? gr_ensure_act_scales_locked(lts, dev, cu_stream) : nullptr;
                 const uint8_t* up_w_fp8 = nullptr;
                 const float* up_w_scale = nullptr;
                 const uint8_t* down_w_fp8 = nullptr;

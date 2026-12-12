@@ -698,12 +698,13 @@ fn parse_s1_questions(q_any json2.Any) ![]S1ParsedQuestion {
 			else { return error('question `${qid}` must be an object') }
 		}
 		qtype_any := qm['type'] or { return error('question `${qid}` missing required field `type`') }
-		qtype := match qtype_any {
+		qtype_raw := match qtype_any {
 			string { qtype_any }
 			else { return error('question `${qid}` field `type` must be a string') }
 		}
+		qtype := normalize_s1_qtype(qtype_raw)
 		if qtype !in ['noul', 'choice', 'score'] {
-			return error('question `${qid}` has invalid type `${qtype}` (expected noul, choice, or score)')
+			return error('question `${qid}` has invalid type `${qtype_raw}` (expected noul, bool, choice, or score)')
 		}
 		inst_any := qm['instructions'] or {
 			return error('question `${qid}` missing required field `instructions`')
@@ -730,24 +731,7 @@ fn parse_s1_questions(q_any json2.Any) ![]S1ParsedQuestion {
 				mut tc := ''
 				mut fc := ''
 				if crit_any := qm['criteria'] {
-					crit_map := match crit_any {
-						map[string]json2.Any { crit_any }
-						else { return error('question `${qid}` field `criteria` must be an object') }
-					}
-					for ck, cv in crit_map {
-						if ck != 'true' && ck != 'false' {
-							return error('question `${qid}` noul criteria key `${ck}` invalid (only true/false allowed)')
-						}
-						cv_str := match cv {
-							string { cv }
-							else { return error('question `${qid}` criteria value for `${ck}` must be a string') }
-						}
-						if ck == 'true' {
-							tc = cv_str
-						} else {
-							fc = cv_str
-						}
-					}
+					tc, fc = parse_s1_noul_criteria(qid, crit_any)!
 				}
 				out << S1ParsedQuestion{
 					id:           qid
@@ -827,11 +811,7 @@ fn parse_s1_questions(q_any json2.Any) ![]S1ParsedQuestion {
 				}
 				mut levels := []string{cap: lv_arr.len}
 				for idx, item in lv_arr {
-					ls := match item {
-						string { item }
-						else { return error('score question `${qid}` level ${idx} must be a non-null string') }
-					}
-					levels << ls
+					levels << parse_s1_score_level_item(qid, idx, item)!
 				}
 				out << S1ParsedQuestion{
 					id:           qid
@@ -1091,9 +1071,10 @@ fn (mut h Handler) eval_s1_question(state string, q S1ParsedQuestion) S1Question
 				p_true = 1.0
 			}
 			// Per spec: noul answer has NO confidence field.
+			diag := s1_diagnostics_json([p_true, 1.0 - p_true], logits)
 			return S1QuestionEvalResult{
 				id:           q.id
-				answer_json:  '{"type":"noul","noul":${p_true:.6f}}'
+				answer_json:  '{"type":"noul","noul":${p_true:.6f},${diag}}'
 				input_tokens: in_toks
 			}
 		}
@@ -1138,9 +1119,10 @@ fn (mut h Handler) eval_s1_question(state string, q S1ParsedQuestion) S1Question
 			}
 			probs_sb.write_string('}')
 			chosen := if best_idx < q.opt_names.len { q.opt_names[best_idx] } else { q.opt_names[0] }
+			diag := s1_diagnostics_json(probs, logits)
 			return S1QuestionEvalResult{
 				id:           q.id
-				answer_json:  '{"type":"choice","choice":${jstr(chosen)},"confidence":${conf:.6f},"probabilities":${probs_sb.str()}}'
+				answer_json:  '{"type":"choice","choice":${jstr(chosen)},"confidence":${conf:.6f},"probabilities":${probs_sb.str()},${diag}}'
 				input_tokens: in_toks
 			}
 		}
@@ -1185,9 +1167,10 @@ fn (mut h Handler) eval_s1_question(state string, q S1ParsedQuestion) S1Question
 			}
 			probs_sb.write_string('}')
 			legend_sb.write_string('}')
+			diag := s1_diagnostics_json(probs, logits)
 			return S1QuestionEvalResult{
 				id:           q.id
-				answer_json:  '{"type":"score","score":${expected_score:.6f},"confidence":${conf:.6f},"probabilities":${probs_sb.str()},"legend":${legend_sb.str()}}'
+				answer_json:  '{"type":"score","score":${expected_score:.6f},"confidence":${conf:.6f},"probabilities":${probs_sb.str()},"legend":${legend_sb.str()},${diag}}'
 				input_tokens: in_toks
 			}
 		}
@@ -1609,12 +1592,8 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		return s1_err_resp(.unprocessable_entity, 'invalid_request', 'Missing required field `state`',
 			req_id)
 	}
-	state := match state_any {
-		string { state_any }
-		else {
-			return s1_err_resp(.unprocessable_entity, 'invalid_request', '`state` must be a string',
-				req_id)
-		}
+	state := parse_s1_state_any(state_any) or {
+		return s1_err_resp(.unprocessable_entity, 'invalid_request', '${err}', req_id)
 	}
 	if state.trim_space().len == 0 {
 		return s1_err_resp(.unprocessable_entity, 'invalid_request', '`state` must be a non-empty string',

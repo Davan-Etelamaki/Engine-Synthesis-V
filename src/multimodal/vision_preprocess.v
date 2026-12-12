@@ -1,5 +1,6 @@
 module multimodal
 
+import compress.zlib
 import cuda
 import encoding.binary
 import math
@@ -268,6 +269,93 @@ fn has_encoded_image_magic(raw []u8) bool {
 	return false
 }
 
+struct PngInflateBudget {
+mut:
+	total    u64
+	limit    u64
+	exceeded bool
+}
+
+fn png_inflate_budget_cb(chunk []u8, userdata voidptr) int {
+	mut b := unsafe { &PngInflateBudget(userdata) }
+	b.total += u64(chunk.len)
+	if b.total > b.limit {
+		b.exceeded = true
+		return 0
+	}
+	return chunk.len
+}
+
+// Pre-decode PNG IDAT inflated-size guard against zlib bombs.
+// Rejects inflated IDAT payloads exceeding min(32 MiB, max(expected * 2, 1 MiB)).
+pub fn check_png_zlib_bomb(raw []u8) ! {
+	if raw.len < 8 || raw[0] != 0x89 || raw[1] != 0x50 || raw[2] != 0x4E || raw[3] != 0x47
+		|| raw[4] != 0x0D || raw[5] != 0x0A || raw[6] != 0x1A || raw[7] != 0x0A {
+		return
+	}
+	mut pos := 8
+	mut have_ihdr := false
+	mut expected := u64(0)
+	mut idat := []u8{}
+	max_raw_idat := 64 * 1024 * 1024
+	for pos + 12 <= raw.len {
+		clen := int(binary.big_endian_u32(raw[pos..pos + 4]))
+		if clen < 0 || pos + 12 + clen > raw.len {
+			break
+		}
+		ctype := raw[pos + 4..pos + 8].bytestr()
+		dstart := pos + 8
+		dend := dstart + clen
+		if ctype == 'IHDR' && clen >= 13 {
+			w := binary.big_endian_u32(raw[dstart..dstart + 4])
+			h := binary.big_endian_u32(raw[dstart + 4..dstart + 8])
+			bit_depth := raw[dstart + 8]
+			color_type := raw[dstart + 9]
+			channels := match color_type {
+				0, 3 { u64(1) }
+				2 { u64(3) }
+				4 { u64(2) }
+				6 { u64(4) }
+				else { u64(4) }
+			}
+			bd := if bit_depth > 0 { u64(bit_depth) } else { u64(8) }
+			row_bytes := (u64(w) * channels * bd + 7) / 8 + 1
+			expected = row_bytes * u64(h)
+			have_ihdr = true
+		} else if ctype == 'IDAT' {
+			if idat.len + clen > max_raw_idat {
+				return error('PNG IDAT stream exceeds 64 MiB raw size limit')
+			}
+			idat << raw[dstart..dend]
+		} else if ctype == 'IEND' {
+			break
+		}
+		pos = dend + 4
+	}
+	if !have_ihdr || idat.len == 0 {
+		return
+	}
+	two_x := expected * 2
+	floor_1m := u64(1024 * 1024)
+	cap_32m := u64(32 * 1024 * 1024)
+	mut limit := if two_x > floor_1m { two_x } else { floor_1m }
+	if limit > cap_32m {
+		limit = cap_32m
+	}
+	mut budget := PngInflateBudget{
+		limit: limit
+	}
+	zlib.decompress_with_callback(idat, png_inflate_budget_cb, voidptr(&budget)) or {
+		if budget.exceeded {
+			return error('PNG zlib bomb rejected: inflated IDAT size ${budget.total} exceeds limit ${limit} (expected ${expected} bytes)')
+		}
+		return
+	}
+	if budget.exceeded {
+		return error('PNG zlib bomb rejected: inflated IDAT size ${budget.total} exceeds limit ${limit} (expected ${expected} bytes)')
+	}
+}
+
 // Decode JPEG, PNG, WebP, BMP, GIF, TGA, PSD, PNM via libwebp / optional nvJPEG / stbi, with EXIF auto-rotation and raw RGB fallback.
 fn decode_image_bytes(mime string, raw []u8, fallback_w int, fallback_h int) !DecodedImage {
 	return decode_image_bytes_with_stream(mime, raw, fallback_w, fallback_h, cuda.Stream(unsafe { nil }))
@@ -280,6 +368,7 @@ fn decode_image_bytes_with_stream(mime string, raw []u8, fallback_w int, fallbac
 	if is_webp_magic(raw) || mime == 'image/webp' {
 		return decode_webp_libwebp(mime, raw)
 	}
+	check_png_zlib_bomb(raw)!
 	orient := parse_jpeg_exif_orientation(raw)
 
 	// Optional hardware nvJPEG fast path for JPEG inputs ONLY when a non-blocking stream is provided.
@@ -368,13 +457,28 @@ pub fn qwen2_smart_resize(h_in int, w_in int, factor int, min_pixels int, max_pi
 	if h_in <= 0 || w_in <= 0 || factor <= 0 {
 		return error('invalid smart_resize arguments: h=${h_in} w=${w_in} factor=${factor}')
 	}
-	// Clamp tiny images (< factor) up to factor instead of failing on small icons.
-	mut h := if h_in < factor { factor } else { h_in }
-	mut w := if w_in < factor { factor } else { w_in }
-	max_side := if h > w { h } else { w }
-	min_side := if h < w { h } else { w }
-	if f64(max_side) / f64(min_side) > 200.0 {
-		return error('aspect ratio exceeds 200:1 (${h}x${w})')
+	max_side_in := if h_in > w_in { h_in } else { w_in }
+	min_side_in := if h_in < w_in { h_in } else { w_in }
+	if f64(max_side_in) / f64(min_side_in) > 200.0 {
+		return error('aspect ratio exceeds 200:1 (${h_in}x${w_in})')
+	}
+	// Uniform integer upscale for tiny images (< factor) preserving aspect ratio.
+	mut h := h_in
+	mut w := w_in
+	if min_side_in < factor {
+		mut scale := (factor + min_side_in - 1) / min_side_in
+		if max_side_in * scale > 4096 {
+			s_dim := 4096 / max_side_in
+			scale = if s_dim > 1 { s_dim } else { 1 }
+		}
+		if max_pixels > 0 && i64(h_in) * i64(scale) * i64(w_in) * i64(scale) > i64(max_pixels) {
+			s_pix := int(math.floor(math.sqrt(f64(max_pixels) / f64(i64(h_in) * i64(w_in)))))
+			if s_pix < scale {
+				scale = if s_pix > 1 { s_pix } else { 1 }
+			}
+		}
+		h = h_in * scale
+		w = w_in * scale
 	}
 	mut h_bar := int(math.round(f64(h) / f64(factor))) * factor
 	mut w_bar := int(math.round(f64(w) / f64(factor))) * factor
@@ -708,7 +812,7 @@ pub fn build_vit_packed_layout(imgs []DecodedImage, vcfg VisionModelConfig, prec
 		if img.width <= 0 || img.height <= 0 || img.rgb.len < img.width * img.height * 3 {
 			return error('invalid image at batch index ${idx}: ${img.width}x${img.height}')
 		}
-		flat, gt, gh, gw := preprocess_qwen3_vl_image(img, vcfg)
+		flat, gt, gh, gw := preprocess_qwen3_vl_image(img, vcfg)!
 		seq_len := gt * gh * gw
 		merged_len := seq_len / merge_sq
 		inv_freq := qwen2_position_embedding_grid_2d(gt, gh, gw, vcfg.head_dim, merge, vcfg.rope_theta)
@@ -803,16 +907,14 @@ fn inject_deepstack_into_llm_hidden(mut llm_hidden []f32, img_start_pos int, num
 // Exact Qwen3-VL patch extraction in spatial-merge order:
 // (t, gh/merge, gw/merge, merge, merge, c, temporal_patch_size, ps, ps)
 // Returns (flatten_patches_f16, grid_t, grid_h, grid_w).
-pub fn preprocess_qwen3_vl_image(img DecodedImage, vcfg VisionModelConfig) ([]u16, int, int, int) {
+pub fn preprocess_qwen3_vl_image(img DecodedImage, vcfg VisionModelConfig) !([]u16, int, int, int) {
 	ps := if vcfg.patch_size > 0 { vcfg.patch_size } else { 16 }
 	tp := if vcfg.temporal_patch_size > 0 { vcfg.temporal_patch_size } else { 2 }
 	merge := if vcfg.spatial_merge_size > 0 { vcfg.spatial_merge_size } else { 2 }
 	factor := ps * merge
 
 	eff_min, eff_max := effective_min_max_pixels(vcfg)
-	new_h, new_w := qwen2_smart_resize(img.height, img.width, factor, eff_min, eff_max) or {
-		factor, factor
-	}
+	new_h, new_w := qwen2_smart_resize(img.height, img.width, factor, eff_min, eff_max)!
 	resized := resize_rgb_smart(img, new_h, new_w)
 
 	grid_t := 1

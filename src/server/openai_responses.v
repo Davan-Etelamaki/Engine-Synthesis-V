@@ -6,7 +6,6 @@ import crypto.rand
 import crypto.sha256
 import encoding.base64
 import json2
-import math
 import net
 import net.http
 import strings
@@ -263,17 +262,17 @@ fn parse_responses_tools(m map[string]json2.Any) !([]tokenizer.ChatTool, string,
 	return out, tools_json, custom_names
 }
 
-fn parse_responses_text_format(m map[string]json2.Any) !(string, string) {
-	tx := m['text'] or { return '', '' }
+fn parse_responses_text_format(m map[string]json2.Any) !(string, string, string) {
+	tx := m['text'] or { return '', '', '' }
 	tm := match tx {
 		map[string]json2.Any { tx }
-		json2.Null { return '', '' }
+		json2.Null { return '', '', '' }
 		else { return error('text|invalid_input|`text` must be an object.') }
 	}
-	fv := tm['format'] or { return '', '' }
+	fv := tm['format'] or { return '', '', '' }
 	fm := match fv {
 		map[string]json2.Any { fv }
-		json2.Null { return '', '' }
+		json2.Null { return '', '', '' }
 		else { return error('text.format|invalid_input|`text.format` must be an object.') }
 	}
 	ftype_any := fm['type'] or { json2.Any('auto') }
@@ -282,25 +281,18 @@ fn parse_responses_text_format(m map[string]json2.Any) !(string, string) {
 		else { 'auto' }
 	}
 	match ftype {
-		'auto', 'text' {
-			return '', ''
-		}
+		'auto', 'text' { return '', '', '' }
 		'json_object' {
-			return 'Respond with a valid JSON object only.', fv.json_str()
+			gsrc, _ := validate_and_compile_response_format_grammar('json_object', fm)
+			return 'Respond with a valid JSON object only.', fv.json_str(), gsrc
 		}
 		'json_schema' {
-			schema_str := if s := fm['schema'] {
-				s.json_str()
-			} else if js := fm['json_schema'] {
-				js.json_str()
-			} else {
-				'{}'
-			}
-			return 'Respond with valid JSON conforming to this schema: ${schema_str}', fv.json_str()
+			gsrc, verr_opt := validate_and_compile_response_format_grammar('json_schema', fm)
+			if verr := verr_opt { return error('text.format.schema|invalid_input|${verr.body}') }
+			schema_str := if s := fm['schema'] { s.json_str() } else if js := fm['json_schema'] { js.json_str() } else { '{}' }
+			return 'Respond with valid JSON conforming to this schema: ${schema_str}', fv.json_str(), gsrc
 		}
-		else {
-			return error('text.format.type|unsupported_feature|`text.format.type` `${ftype}` is not supported.')
-		}
+		else { return error('text.format.type|unsupported_feature|`text.format.type` `${ftype}` is not supported.') }
 	}
 }
 
@@ -589,6 +581,7 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 	if unk.len > 0 {
 		eprintln('[responses] ignoring unknown field(s): ${unk.join(",")}')
 	}
+	m = unpack_extra_body(m)
 	m.delete('max_tokens')
 	m.delete('max_completion_tokens')
 	m.delete('messages')
@@ -683,7 +676,7 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 	mut tools, parsed_tools_json, custom_tool_names := parse_responses_tools(m)!
 	tool_choice_none := is_openai_tool_choice_none(m)
 	parallel_tool_calls := parse_parallel_tool_calls(m)
-	fmt_sys_inst, fmt_rf_json := parse_responses_text_format(m)!
+	fmt_sys_inst, fmt_rf_json, fmt_gbnf_src := parse_responses_text_format(m)!
 	_, _, _, _ := parse_loopcd_overrides(m) or {
 		return error('loopcd_omega|invalid_input|${err.msg()}')
 	}
@@ -702,12 +695,10 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 
 	if tp := m['temperature'] {
 		if !(tp is json2.Null) {
-			mut tv := 0.0
-			match tp {
-				int { tv = f64(tp) }
-				f64 { tv = tp }
-				else { return error('temperature|invalid_input|`temperature` must be a number.') }
+			tv_f32 := parse_finite_f32_any(tp) or {
+				return error('temperature|invalid_input|`temperature` must be a number.')
 			}
+			tv := f64(tv_f32)
 			if tv < 0 || tv > 2 {
 				return error('temperature|out_of_range|`temperature` must be between 0 and 2.')
 			}
@@ -717,12 +708,10 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 	}
 	if pp := m['top_p'] {
 		if !(pp is json2.Null) {
-			mut pv := 0.0
-			match pp {
-				int { pv = f64(pp) }
-				f64 { pv = pp }
-				else { return error('top_p|invalid_input|`top_p` must be a number.') }
+			pv_f32 := parse_finite_f32_any(pp) or {
+				return error('top_p|invalid_input|`top_p` must be a number.')
 			}
+			pv := f64(pv_f32)
 			if pv <= 0 || pv > 1 {
 				return error('top_p|out_of_range|`top_p` must be between 0 (exclusive) and 1.')
 			}
@@ -794,35 +783,26 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 	mut params := parse_sampler_params(m)
 	if mt_opt := m['max_output_tokens'] {
 		if !(mt_opt is json2.Null) {
-			if !(mt_opt is f64) && !(mt_opt is int) && !(mt_opt is i64) {
+			n := parse_strict_int_any(mt_opt) or {
 				return error('max_output_tokens|invalid_input|`max_output_tokens` must be an integer.')
 			}
-			nf := mt_opt.f64()
-			if math.is_nan(nf) || math.is_inf(nf, 0) || math.floor(nf) != nf {
-				return error('max_output_tokens|invalid_input|`max_output_tokens` must be an integer.')
-			}
-			if nf < 1.0 || nf > 2147483647.0 {
+			if n < 1 {
 				return error('max_output_tokens|out_of_range|`max_output_tokens` must be a positive 32-bit integer.')
 			}
-			n := int(nf)
 			params.max_tokens = n
 			params = cognition.normalize_sampler_params(params)
 		}
 	}
 
 	mut fwd_extras := parse_request_budget_extras(m, map[int]f32{}, false, 0)
-	mut enable_think := true
-	mut enable_think_explicit := false
-	if et_any := m['enable_thinking'] {
-		if !(et_any is json2.Null) {
-			enable_think = et_any.bool()
-			enable_think_explicit = true
-		}
+	if fwd_extras.grammar_src.len == 0 && fmt_gbnf_src.len > 0 {
+		fwd_extras = with_grammar_src(fwd_extras, fmt_gbnf_src)
 	}
-	if !enable_think_explicit && fwd_extras.reasoning_effort == 'none' {
+	mut enable_think, enable_think_explicit, preserve_think := resolve_thinking_template_flags(m,
+		true)
+	if !enable_think_explicit && is_thinking_disabled_effort(fwd_extras.reasoning_effort) {
 		enable_think = false
 	}
-	preserve_think := if pv := m['preserve_thinking'] { !(pv is json2.Null) && pv.bool() } else { false }
 	custom_tpl := if cv := m['chat_template'] { if cv is json2.Null { '' } else { cv.str() } } else { '' }
 	ext_tools_json, ext_rf_json := extract_template_json(m)
 	tools_json := if tool_choice_none {
@@ -834,7 +814,9 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 	}
 	response_format_json := if fmt_rf_json.len > 0 { fmt_rf_json } else { ext_rf_json }
 	canon_tools := cognition.canonicalize_tools(tools)
-	prompt := tokenizer.render_chat_prompt(msgs, canon_tools, enable_think, preserve_think, custom_tpl)
+	prompt := h.apply_auto_truncation_if_needed(m, cfg.max_seq_len, mut msgs, canon_tools,
+		enable_think, preserve_think, custom_tpl, tokenizer.render_chat_prompt(msgs, canon_tools,
+		enable_think, preserve_think, custom_tpl))
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
 	if fwd_extras.grammar_src.len > 0 {
@@ -955,6 +937,7 @@ mut:
 	tc_is_custom                bool
 	tc_param_idx                int
 	tc_cur_key                  string
+	tc_args_sb                  strings.Builder = strings.new_builder(128)
 }
 
 fn (mut st ResponsesStreamState) emit(send_event fn (string, string) bool, ev_type string, body_fields string) bool {
@@ -1024,6 +1007,9 @@ fn (mut st ResponsesStreamState) close_active_item(send_event fn (string, string
 		st.active_id = ''
 		st.active_sb = strings.new_builder(128)
 		return true
+	}
+	if st.tc_streaming {
+		return st.close_active_tool_item(send_event, item_status)
 	}
 	return true
 }
@@ -1134,11 +1120,13 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				st.tc_is_custom = is_cust
 				st.tc_param_idx = 0
 				st.tc_cur_key = ''
+				st.tc_args_sb = strings.new_builder(128)
 				if is_cust {
 					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(item_id)},"call_id":${jstr(call_id)},"name":${jstr(td.name)},"input":"","status":"in_progress"}') {
 						return false
 					}
 				} else {
+					st.tc_args_sb.write_u8(`{`)
 					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(item_id)},"call_id":${jstr(call_id)},"name":${jstr(td.name)},"arguments":"","status":"in_progress"}') {
 						return false
 					}
@@ -1150,6 +1138,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			if st.tc_streaming && td.arg_key.len > 0 && td.arg_delta.len > 0 {
 				idx := st.output_index
 				if st.tc_is_custom {
+					st.tc_args_sb.write_string(td.arg_delta)
 					if !st.emit(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"delta":${jstr(td.arg_delta)}') {
 						return false
 					}
@@ -1166,6 +1155,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 						frag = jstr_inner(td.arg_delta)
 					}
 					if frag.len > 0 {
+						st.tc_args_sb.write_string(frag)
 						if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"delta":${jstr(frag)}') {
 							return false
 						}
@@ -1305,7 +1295,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 	}
 
 	item_status := if status == 'incomplete' { 'incomplete' } else { 'completed' }
-	if st.active_type.len > 0 {
+	if st.active_type.len > 0 || st.tc_streaming {
 		_ = st.close_active_item(send_event, item_status)
 	}
 	if !st.has_message_or_tool {
@@ -1427,7 +1417,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			parsed_tcs << tc
 		}
 	}
-	reasoning_txt := reason_sb.str()
+	mut reasoning_txt := reason_sb.str()
 	mut text := text_sb.str()
 	if !prep.tool_choice_none && prep.tools.len > 0 {
 		repaired_tcs, repaired_text, any_rep := finalize_tool_calls_with_repair(parsed_tcs, text,
@@ -1436,6 +1426,12 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			parsed_tcs = repaired_tcs.clone()
 			text = repaired_text
 		}
+	}
+	wd_t, wd_r, resp_wd_tcs := apply_nonstream_wire_dialect(m, text, reasoning_txt,
+		parsed_tcs.len == 0, prep.tool_choice_none, prep.parallel_tool_calls)
+	text = wd_t; reasoning_txt = wd_r
+	if resp_wd_tcs.len > 0 {
+		parsed_tcs << resp_wd_tcs
 	}
 	mut tcalls := []tokenizer.ChatToolCall{}
 	mut fc_items := []string{}

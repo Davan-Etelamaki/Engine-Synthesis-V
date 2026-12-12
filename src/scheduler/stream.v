@@ -107,6 +107,32 @@ fn suffix_stop_prefix_len(sb []u8, stops []string) int {
 	return best
 }
 
+fn incomplete_utf8_tail_start(sb []u8) int {
+	if sb.len == 0 {
+		return -1
+	}
+	last := sb.len - 1
+	mut i := last
+	for i > 0 && (sb[i] & 0xC0) == 0x80 {
+		i--
+	}
+	lead := sb[i]
+	mut need := 0
+	if lead & 0x80 == 0 {
+		need = 1
+	} else if lead & 0xE0 == 0xC0 {
+		need = 2
+	} else if lead & 0xF0 == 0xE0 {
+		need = 3
+	} else if lead & 0xF8 == 0xF0 {
+		need = 4
+	}
+	if last - i + 1 < need {
+		return i
+	}
+	return -1
+}
+
 // feed ingests one step-boundary delta (decoded text for tokens emitted in
 // that step) and returns the text safe to emit in the SSE frame for this
 // step. Multi-byte UTF-8 split across token boundaries is held too: a
@@ -120,29 +146,7 @@ pub fn (mut c StopClipper) feed(delta string) string {
 	mut sb := s.bytes()
 
 	// 1. hold back an incomplete UTF-8 tail (up to 3 bytes)
-	mut cut_utf := -1
-	if sb.len > 0 {
-		last := sb.len - 1
-		// walk back to the start of the last code point
-		mut i := last
-		for i > 0 && (sb[i] & 0xC0) == 0x80 {
-			i--
-		}
-		lead := sb[i]
-		mut need := 0
-		if lead & 0x80 == 0 {
-			need = 1
-		} else if lead & 0xE0 == 0xC0 {
-			need = 2
-		} else if lead & 0xF0 == 0xE0 {
-			need = 3
-		} else if lead & 0xF8 == 0xF0 {
-			need = 4
-		}
-		if last - i + 1 < need {
-			cut_utf = i
-		}
-	}
+	cut_utf := incomplete_utf8_tail_start(sb)
 
 	// 2. stop-string match over the full buffer (held + delta)
 	idx, st := earliest_stop(sb, c.stops)
@@ -179,11 +183,27 @@ pub fn (mut c StopClipper) feed(delta string) string {
 	return out
 }
 
-// flush releases any held tail at job end (finish/cancel/max_tokens): the
+// flush releases any held tail at job end (finish/cancel): the
 // held bytes were proven to complete no stop string, so they are content.
 pub fn (mut c StopClipper) flush() string {
 	out := c.held
 	c.held = ''
+	return out
+}
+
+// flush_complete_utf8 releases held bytes at length-truncated job end,
+// dropping any incomplete trailing UTF-8 byte sequence so max_tokens
+// cutting mid-codepoint never emits trailing U+FFFD.
+pub fn (mut c StopClipper) flush_complete_utf8() string {
+	out := c.held
+	c.held = ''
+	if out.len == 0 {
+		return ''
+	}
+	cut := incomplete_utf8_tail_start(out.bytes())
+	if cut >= 0 {
+		return out[..cut]
+	}
 	return out
 }
 
@@ -239,7 +259,11 @@ pub fn (mut d StreamDecoder) on_step(o StepOutput, detok fn (toks []u32) string)
 	if fin {
 		// release held tail unless a stop clip already terminated the text
 		if !d.stopped && !d.clipper.stop_hit {
-			content += d.clipper.flush()
+			if reason == 'length' {
+				content += d.clipper.flush_complete_utf8()
+			} else {
+				content += d.clipper.flush()
+			}
 		}
 		d.stopped = true
 	}

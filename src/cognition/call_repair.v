@@ -674,85 +674,147 @@ pub fn repair_tool_call(tc ParsedToolCall, offered_tools []tokenizer.ChatTool, r
 	}
 }
 
-// close_truncated_json_object balances open string quotes, trailing escapes/commas,
-// and unclosed `{` / `[` delimiters so a max_tokens-truncated JSON object parses cleanly.
-fn close_truncated_json_object(raw string) string {
-	trimmed := raw.trim_space()
-	if trimmed.len == 0 {
-		return ''
+// mask_markdown_code_spans replaces bytes inside fenced code blocks (line-start ```)
+// and inline backtick spans with spaces of identical byte length so byte offsets outside
+// code spans remain exact.
+fn mask_markdown_code_spans(raw string) string {
+	if !raw.contains('`') {
+		return raw
 	}
-	mut sb := strings.new_builder(trimmed.len + 16)
+	mut buf := raw.bytes()
+	mut i := 0
+	mut in_fence := false
+	mut in_inline := false
+	mut at_line_start := true
+	for i < buf.len {
+		ch := buf[i]
+		if in_fence {
+			if at_line_start && i + 2 < buf.len && buf[i] == `\`` && buf[i + 1] == `\``
+				&& buf[i + 2] == `\`` {
+				buf[i] = ` `
+				buf[i + 1] = ` `
+				buf[i + 2] = ` `
+				in_fence = false
+				at_line_start = false
+				i += 3
+				continue
+			}
+			at_line_start = ch == `\n`
+			if ch != `\n` {
+				buf[i] = ` `
+			}
+			i++
+			continue
+		}
+		if in_inline {
+			if ch == `\`` {
+				buf[i] = ` `
+				in_inline = false
+				at_line_start = false
+				i++
+				continue
+			}
+			if at_line_start && ch == `\n` {
+				in_inline = false
+				at_line_start = true
+				i++
+				continue
+			}
+			at_line_start = ch == `\n`
+			if ch != `\n` {
+				buf[i] = ` `
+			}
+			i++
+			continue
+		}
+		if at_line_start && i + 2 < buf.len && buf[i] == `\`` && buf[i + 1] == `\``
+			&& buf[i + 2] == `\`` {
+			buf[i] = ` `
+			buf[i + 1] = ` `
+			buf[i + 2] = ` `
+			in_fence = true
+			at_line_start = false
+			i += 3
+			continue
+		}
+		if ch == `\`` {
+			buf[i] = ` `
+			in_inline = true
+			at_line_start = false
+			i++
+			continue
+		}
+		at_line_start = ch == `\n`
+		i++
+	}
+	return buf.bytestr()
+}
+
+// is_json_structurally_balanced returns true iff `raw` contains at least one
+// JSON container (`{...}` or `[...]`) with all string quotes and container
+// delimiters strictly balanced and no dangling escape at EOF.
+pub fn is_json_structurally_balanced(raw string) bool {
+	trimmed := raw.trim_space()
+	if trimmed.len < 2 {
+		return false
+	}
 	mut stack := []u8{}
 	mut in_str := false
 	mut escaped := false
+	mut saw_container := false
 	for i := 0; i < trimmed.len; i++ {
 		ch := trimmed[i]
 		if in_str {
 			if escaped {
-				sb.write_u8(ch)
 				escaped = false
 				continue
 			}
 			if ch == `\\` {
-				// Drop a dangling lone backslash at EOF instead of escaping the closing quote.
-				if i + 1 == trimmed.len {
-					break
-				}
-				sb.write_u8(ch)
 				escaped = true
 				continue
 			}
-			sb.write_u8(ch)
 			if ch == `"` {
 				in_str = false
 			}
 			continue
 		}
-		sb.write_u8(ch)
 		if ch == `"` {
 			in_str = true
 		} else if ch == `{` {
+			saw_container = true
 			stack << `}`
 		} else if ch == `[` {
+			saw_container = true
 			stack << `]`
 		} else if ch == `}` || ch == `]` {
-			if stack.len > 0 && stack[stack.len - 1] == ch {
-				_ = stack.pop()
+			if stack.len == 0 || stack[stack.len - 1] != ch {
+				return false
 			}
+			_ = stack.pop()
 		}
 	}
-	if in_str {
-		sb.write_u8(`"`)
-	}
-	mut cur := sb.str().trim_right(' \t\r\n')
-	// Trim dangling trailing comma or colon before closing containers.
-	for cur.ends_with(',') {
-		cur = cur[..cur.len - 1].trim_right(' \t\r\n')
-	}
-	if cur.ends_with(':') {
-		cur += 'null'
-	}
-	mut out := strings.new_builder(cur.len + stack.len)
-	out.write_string(cur)
-	for i := stack.len - 1; i >= 0; i-- {
-		out.write_u8(stack[i])
-	}
-	return out.str()
+	return saw_container && !in_str && !escaped && stack.len == 0
 }
 
 // recover_truncated_tool_call extracts and repairs an unclosed `<tool_call>` JSON block
-// truncated by `max_tokens`, returning the repaired ParsedToolCall and the byte offset
-// of the `<tool_call>` tag so callers can strip the raw fragment from assistant content.
+// only when the JSON payload is structurally balanced (R3d safety policy: never silently
+// close and execute unbalanced truncated tool calls). Returns the repaired ParsedToolCall
+// and the byte offset of the `<tool_call>` tag so callers can strip the raw fragment.
 pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer.ChatTool, recent_history []string) (?ParsedToolCall, int) {
-	open_idx := raw_content.last_index('<tool_call>') or { return none, -1 }
-	if close_idx := raw_content.index_after('</tool_call>', open_idx + 11) {
+	masked := mask_markdown_code_spans(raw_content)
+	open_idx := masked.last_index('<tool_call>') or { return none, -1 }
+	if close_idx := masked.index_after('</tool_call>', open_idx + 11) {
 		if close_idx > open_idx {
 			return none, -1
 		}
 	}
 	payload := strip_markdown_code_fence(raw_content[open_idx + 11..])
 	brace_idx := payload.index('{') or { return none, -1 }
-	repaired_json := close_truncated_json_object(payload[brace_idx..])
+	json_slice := payload[brace_idx..].trim_space()
+	if !is_json_structurally_balanced(json_slice) {
+		return none, -1
+	}
+	repaired_json := strip_trailing_json_commas(json_slice)
 	if repaired_json.len == 0 {
 		return none, -1
 	}
@@ -803,12 +865,14 @@ pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer
 			}
 		}
 		string {
-			if sub := json2.decode[json2.Any](close_truncated_json_object(args_any)) {
-				if sub is map[string]json2.Any {
-					for k, v in sub as map[string]json2.Any {
-						args[k] = match v {
-							string { v }
-							else { v.json_str() }
+			if is_json_structurally_balanced(args_any) {
+				if sub := json2.decode[json2.Any](strip_trailing_json_commas(args_any)) {
+					if sub is map[string]json2.Any {
+						for k, v in sub as map[string]json2.Any {
+							args[k] = match v {
+								string { v }
+								else { v.json_str() }
+							}
 						}
 					}
 				}

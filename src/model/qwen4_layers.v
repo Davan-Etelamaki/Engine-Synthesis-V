@@ -823,7 +823,7 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 				m.last_routed_experts[0] = eid
 			}
 		}
-		if rows < 16 && lw.shared_expert_folded && lw.shared_expert_gate_w != unsafe { nil } {
+		if rows < 2 && lw.shared_expert_folded && lw.shared_expert_gate_w != unsafe { nil } {
 			rc_tk := cuda.moe_topk_with_shared_f32(m.act.normed, lw.moe_router, lw.shared_expert_gate_w, m.act.d_expert_ids, m.act.d_expert_weights, m.act.d_shared_gate, i32(rows), i32(hidden_dim), i32(num_experts), i32(top_k), 1, m.streams.compute)
 			if rc_tk != 0 {
 				return error('${layer_label} moe_topk_with_shared_f32 failed: rc=${rc_tk}')

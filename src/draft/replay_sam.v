@@ -1185,3 +1185,52 @@ pub fn (c &SmartTreeController) marginal_gain(depth int, batch_size int, accept_
 pub fn (c &SmartTreeController) should_expand(depth int, batch_size int, accept_prob f32) bool {
 	return c.marginal_gain(depth, batch_size, accept_prob) > 0.0
 }
+
+// match_consensus finds the longest invariant continuation scaffold prefix agreed upon by >=2
+// prior occurrences of the trailing anchor of `tokens`, stopping before the first varying token.
+pub fn (s &ReplaySAM) match_consensus(tokens []u32, max_draft int) []u32 {
+	if max_draft <= 0 || tokens.len < 2 || s.tokens.len < 4 {
+		return []u32{}
+	}
+	max_anchor := if tokens.len < 6 { tokens.len } else { 6 }
+	win_lo_base := if s.tokens.len > 2048 { s.tokens.len - 2048 } else { 0 }
+	for alen := max_anchor; alen >= 2; alen-- {
+		win_lo := if win_lo_base > alen { win_lo_base } else { alen }
+		mut hits := []int{cap: 6}
+		for cand := s.tokens.len - 1; cand >= win_lo; cand-- {
+			if matches_recent_tail(s.tokens, tokens, cand, alen) {
+				hits << cand
+				if hits.len >= 6 {
+					break
+				}
+			}
+		}
+		if hits.len < 2 {
+			continue
+		}
+		mut out := []u32{cap: max_draft}
+		for off := 0; off < max_draft; off++ {
+			p0 := hits[0] + off
+			if p0 >= s.tokens.len {
+				break
+			}
+			tok0 := s.tokens[p0]
+			mut all_agree := true
+			for hi := 1; hi < hits.len; hi++ {
+				pi := hits[hi] + off
+				if pi >= s.tokens.len || s.tokens[pi] != tok0 {
+					all_agree = false
+					break
+				}
+			}
+			if !all_agree {
+				break
+			}
+			out << tok0
+		}
+		if out.len > 0 {
+			return out
+		}
+	}
+	return []u32{}
+}

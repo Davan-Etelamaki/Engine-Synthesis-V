@@ -49,6 +49,9 @@ pub mut:
 	param_in_single    bool
 	param_in_bt        bool
 	param_escaped      bool
+	in_code_fence      bool
+	in_inline_code     bool
+	at_line_start      bool = true
 }
 
 pub fn new_streaming_tool_parser() StreamParser {
@@ -605,10 +608,20 @@ fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init
 // Parse JSON-format tool call inside `<tool_call>{...}</tool_call>`.
 fn parse_json_tool_call(raw string) ?ParsedToolCall {
 	trimmed := raw.trim_space()
-	if !trimmed.starts_with('{') {
-		return none
+	mut decoded := json2.Any(json2.Null{})
+	if trimmed.starts_with('{') {
+		if d := json2.decode[json2.Any](trimmed) {
+			decoded = d
+		}
 	}
-	decoded := json2.decode[json2.Any](trimmed) or { return none }
+	if decoded !is map[string]json2.Any {
+		unwrapped := strip_markdown_code_fence(trimmed)
+		if !unwrapped.starts_with('{') || !is_json_structurally_balanced(unwrapped) {
+			return none
+		}
+		cleaned := strip_trailing_json_commas(unwrapped)
+		decoded = json2.decode[json2.Any](cleaned) or { return none }
+	}
 	if decoded !is map[string]json2.Any {
 		return none
 	}
@@ -830,86 +843,153 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 	mut out := []StreamDelta{}
 	for p.buf.len > 0 {
 		if !p.in_think && !p.in_tool {
-			if p.buf.starts_with('<think>') {
-				p.in_think = true
-				p.think_started = true
-				p.buf = p.buf[7..]
-				continue
+			if !p.in_code_fence && !p.in_inline_code {
+				if p.buf.starts_with('<think>') {
+					p.in_think = true
+					p.think_started = true
+					p.at_line_start = false
+					p.buf = p.buf[7..]
+					continue
+				}
+				open_tc_len := if p.has_tools { match_tool_call_opener_len(p.buf) } else { 0 }
+				if open_tc_len > 0 {
+					p.in_tool = true
+					p.bare_fn_tool = false
+					p.tool_name = ''
+					p.cur_param = ''
+					p.param_depth = 0
+					p.args = map[string]string{}
+					p.arg_order = []string{}
+					p.close_scan_pos = 0
+					p.reset_param_scan()
+					p.at_line_start = false
+					p.buf = p.buf[open_tc_len..]
+					continue
+				}
+				if p.has_tools && (p.buf.starts_with('<function=') || p.buf.starts_with('<func=')
+					|| p.buf.starts_with('<function ')) {
+					p.in_tool = true
+					p.bare_fn_tool = true
+					p.tool_name = ''
+					p.cur_param = ''
+					p.param_depth = 0
+					p.args = map[string]string{}
+					p.arg_order = []string{}
+					p.close_scan_pos = 0
+					p.reset_param_scan()
+					p.at_line_start = false
+					continue
+				}
 			}
-			open_tc_len := if p.has_tools { match_tool_call_opener_len(p.buf) } else { 0 }
-			if open_tc_len > 0 {
-				p.in_tool = true
-				p.bare_fn_tool = false
-				p.tool_name = ''
-				p.cur_param = ''
-				p.param_depth = 0
-				p.args = map[string]string{}
-				p.arg_order = []string{}
-				p.close_scan_pos = 0
-				p.reset_param_scan()
-				p.buf = p.buf[open_tc_len..]
-				continue
+			hold_tags := if p.has_tools {
+				['<think>', '<tool_call>', '<tool_calls>', '<toolcall>', '<function_call>',
+					'<function=', '<func=', '<function ']
+			} else {
+				['<think>']
 			}
-			if p.has_tools && (p.buf.starts_with('<function=') || p.buf.starts_with('<func=')
-				|| p.buf.starts_with('<function ')) {
-				p.in_tool = true
-				p.bare_fn_tool = true
-				p.tool_name = ''
-				p.cur_param = ''
-				p.param_depth = 0
-				p.args = map[string]string{}
-				p.arg_order = []string{}
-				p.close_scan_pos = 0
-				p.reset_param_scan()
-				continue
-			}
-			ti := p.buf.index('<think>') or { p.buf.len }
-			mut ci := if p.has_tools { find_next_tool_call_opener(p.buf) } else { p.buf.len }
-			if p.has_tools {
-				for bare_tag in ['<function=', '<func=', '<function '] {
-					if bfi := p.buf.index(bare_tag) {
-						if bfi < ci {
-							ci = bfi
+			mut emit_end := p.buf.len
+			mut hit_special := false
+			mut hold_break := false
+			mut i := 0
+			for i < p.buf.len {
+				ch := p.buf[i]
+				if p.in_code_fence {
+					if p.at_line_start && ch == `\`` {
+						rem := p.buf[i..]
+						if rem.starts_with('```') {
+							emit_end = i + 3
+							p.in_code_fence = false
+							p.at_line_start = false
+							hit_special = true
+							break
+						}
+						if !is_eof && (rem == '`' || rem == '``') {
+							emit_end = i
+							hold_break = true
+							break
+						}
+					}
+					p.at_line_start = ch == `\n`
+					i++
+					continue
+				}
+				if p.in_inline_code {
+					if ch == `\`` {
+						p.in_inline_code = false
+						p.at_line_start = false
+						emit_end = i + 1
+						hit_special = true
+						break
+					}
+					if p.at_line_start && ch == `\n` {
+						p.in_inline_code = false
+						p.at_line_start = true
+						emit_end = i + 1
+						hit_special = true
+						break
+					}
+					p.at_line_start = ch == `\n`
+					i++
+					continue
+				}
+				if p.at_line_start && ch == `\`` {
+					rem := p.buf[i..]
+					if rem.starts_with('```') {
+						emit_end = i + 3
+						p.in_code_fence = true
+						p.at_line_start = false
+						hit_special = true
+						break
+					}
+					if !is_eof && (rem == '`' || rem == '``') {
+						emit_end = i
+						hold_break = true
+						break
+					}
+				}
+				if ch == `\`` {
+					p.in_inline_code = true
+					p.at_line_start = false
+					emit_end = i + 1
+					hit_special = true
+					break
+				}
+				if ch == `<` {
+					rem := p.buf[i..]
+					if rem.starts_with('<think>')
+						|| (p.has_tools && (match_tool_call_opener_len(rem) > 0
+						|| rem.starts_with('<function=') || rem.starts_with('<func=')
+						|| rem.starts_with('<function '))) {
+						emit_end = i
+						hit_special = true
+						break
+					}
+					if !is_eof {
+						mut is_prefix := false
+						for tag in hold_tags {
+							if tag.starts_with(rem) && rem.len < tag.len {
+								is_prefix = true
+								break
+							}
+						}
+						if is_prefix {
+							emit_end = i
+							hold_break = true
+							break
 						}
 					}
 				}
+				p.at_line_start = ch == `\n`
+				i++
 			}
-			cut := if ti < ci { ti } else { ci }
-			if cut == p.buf.len {
-				if is_eof {
-					out << StreamDelta{
-						content: p.buf
-					}
-					p.buf = ''
-					break
-				}
-				hold_tags := if p.has_tools {
-					['<think>', '<tool_call>', '<tool_calls>', '<toolcall>', '<function_call>',
-						'<function=', '<func=', '<function ']
-				} else {
-					['<think>']
-				}
-				split := partial_tag_split(p.buf, hold_tags)
-				if split < p.buf.len {
-					if split > 0 {
-						out << StreamDelta{
-							content: p.buf[..split]
-						}
-						p.buf = p.buf[split..]
-					}
-					break
-				}
+			if emit_end > 0 {
 				out << StreamDelta{
-					content: p.buf
+					content: p.buf[..emit_end]
 				}
-				p.buf = ''
+				p.buf = p.buf[emit_end..]
+			}
+			if hold_break || !hit_special {
 				break
-			}
-			if cut > 0 {
-				out << StreamDelta{
-					content: p.buf[..cut]
-				}
-				p.buf = p.buf[cut..]
 			}
 		} else if p.in_think {
 			if !p.think_started {

@@ -124,3 +124,30 @@ fn test_kld_accumulator_identical_and_shifted() {
 	assert rep_shift.kld_sym > 0.5
 	assert rep_shift.ppl > rep_same.ppl
 }
+
+fn test_dflash_tap_cap_floor_and_block2_chaining_and_cjk_cache() {
+	// Item 1: tap_cap_rows floor is 512 (never 64) so wide 63..511 verifies never wipe KV ring
+	assert dflash_effective_tap_cap(0) == 512
+	assert dflash_effective_tap_cap(64) == 512
+	assert dflash_effective_tap_cap(511) == 512
+	assert dflash_effective_tap_cap(512) == 512
+	assert dflash_effective_tap_cap(2048) == 2048
+
+	// Item 2: conditional block-2 chaining triggers iff prod(b1_probs) >= 0.75
+	assert !dflash_should_chain_block2([]f32{}, dflash_chain_block2_thresh)
+	high_probs := [f32(0.98), 0.97, 0.97, 0.97, 0.97, 0.97, 0.97] // ~0.816 >= 0.75
+	assert dflash_should_chain_block2(high_probs, dflash_chain_block2_thresh)
+	low_probs := [f32(0.92), 0.90, 0.90, 0.90, 0.90, 0.90, 0.90] // ~0.489 < 0.75
+	assert !dflash_should_chain_block2(low_probs, dflash_chain_block2_thresh)
+	zero_probs := [f32(0.99), 0.99, 0.0, 0.99, 0.99, 0.99, 0.99]
+	assert !dflash_should_chain_block2(zero_probs, dflash_chain_block2_thresh)
+
+	// Item 6: cached CjkHeadBlock built from real vocab masks CJK tokens and leaves ASCII intact
+	set_cjk_head_block_vocab(['hello', 'world', '你好', '世界', '123'])
+	mut logits := [f32(1.0), 2.0, 3.0, 4.0, 5.0]
+	masked := apply_cached_cjk_head_block(mut logits)
+	assert masked
+	assert logits[0] == f32(1.0) && logits[1] == f32(2.0) && logits[4] == f32(5.0)
+	assert logits[2] < f32(-1e20) && logits[3] < f32(-1e20)
+	set_cjk_head_block_vocab([]string{})
+}

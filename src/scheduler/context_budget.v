@@ -72,17 +72,18 @@ pub fn compute_request_context_budget(inp RequestBudgetInput) RequestContextBudg
 			ext = 4096
 		}
 		eff_out = ext
-	} else if eff_key == 'none' || eff_key == 'off' {
+	} else if eff_key == 'none' || eff_key == 'off' || eff_key == 'disabled' {
 		eff_out = 2048
 	} else if inp.thinking_budget_tokens > 0 {
 		eff_out = inp.thinking_budget_tokens + 1024
 	} else {
 		eff_out = match eff_key {
+			'minimal' { 512 }
 			'low' { 1024 }
-			'medium' { 4096 }
+			'medium', 'med' { 4096 }
 			'high' { 8192 }
-			'xhigh' { 16384 }
-			'auto' { 4096 }
+			'xhigh', 'max', 'maximum' { 32768 }
+			'auto', 'adaptive' { 4096 }
 			else { if !inp.enable_thinking { 2048 } else { 4096 } }
 		}
 	}

@@ -624,11 +624,17 @@ fn test_proof_call_repair_recovers_truncated_tool_call_on_max_tokens() {
 			}
 		},
 	]
-	// Truncated mid-JSON with misspelled tool name `raed_file` and synonym arg `path` -> `file_path`.
-	trunc_raw := 'Checking file...\n<tool_call>{"name":"raed_file","arguments":{"path":"/tmp/demo.txt","limit":10'
+	// R3d safety: unbalanced truncated JSON must NOT be silently closed and executed.
+	unbal_raw := 'Checking file...\n<tool_call>{"name":"raed_file","arguments":{"path":"/tmp/demo.txt","limit":10'
+	tcs_unbal, _, rep_unbal := server.finalize_tool_calls_with_repair([]cognition.ParsedToolCall{},
+		unbal_raw, 'length', offered, []string{})
+	assert !rep_unbal && tcs_unbal.len == 0, 'expected unbalanced truncated tool_call to be rejected under R3d safety'
+
+	// Balanced JSON missing only </tool_call> closer with misspelled tool name `raed_file` and synonym `path` -> `file_path`.
+	trunc_raw := 'Checking file...\n<tool_call>{"name":"raed_file","arguments":{"path":"/tmp/demo.txt","limit":10}}'
 	tcs, clean_content, repaired := server.finalize_tool_calls_with_repair([]cognition.ParsedToolCall{},
 		trunc_raw, 'length', offered, []string{})
-	assert repaired, 'expected truncated tool_call to be recovered and repaired'
+	assert repaired, 'expected balanced truncated-tag tool_call to be recovered and repaired'
 	assert tcs.len == 1, 'expected 1 recovered tool call, got ${tcs.len}'
 	assert tcs[0].name == 'read_file', 'expected repaired tool name read_file, got ${tcs[0].name}'
 	assert (tcs[0].args['file_path'] or { '' }) == '/tmp/demo.txt', 'expected repaired arg file_path=/tmp/demo.txt'

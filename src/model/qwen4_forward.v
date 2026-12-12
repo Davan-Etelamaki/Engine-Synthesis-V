@@ -1,6 +1,5 @@
 module model
 
-import cognition
 import contracts
 import cuda
 import kv as kvmod
@@ -233,7 +232,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				ple_emb = []f32{len: rows * ple_dim}
 			}
 			mut all_row_ids := []i64{}
-			is_tree_ple := !batch.is_prefill && bsz == 1 && batch.tree_parent_idx.len == rows && rows > 1 && rows <= 8
+			is_tree_ple := !batch.is_prefill && bsz == 1 && batch.tree_parent_idx.len == rows && rows > 1 && rows <= 16
 			if is_tree_ple {
 				m.ple_state.last_tree_toks = batch.token_ids.clone()
 				all_row_ids = []i64{len: rows * ple.num_heads}
@@ -804,6 +803,15 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			entry.desc.d_row_ids
 		}
 	}
+	mut meta_coalesced := false
+	orig_d_tok, orig_d_pos, orig_d_seq := m.act.d_token_ids, m.kv_bufs.d_positions, m.kv_bufs.d_seqlens
+	orig_d_bt, orig_d_slots, orig_d_loglen := m.kv_bufs.d_block_table, m.kv_bufs.d_slots, m.gdn_bufs.d_log_len
+	defer {
+		if meta_coalesced {
+			m.act.d_token_ids, m.kv_bufs.d_positions, m.kv_bufs.d_seqlens = orig_d_tok, orig_d_pos, orig_d_seq
+			m.kv_bufs.d_block_table, m.kv_bufs.d_slots, m.gdn_bufs.d_log_len = orig_d_bt, orig_d_slots, orig_d_loglen
+		}
+	}
 	if !batch.dry_run && cuda.is_cuda_enabled() {
 		pos_n := if batch.positions.len > 0 { batch.positions.len } else { rows }
 		tok_off := 0
@@ -811,64 +819,44 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		seq_off := pos_off + pos_n
 		bt_off := seq_off + seq_host.len
 		slot_off := bt_off + bt_host.len
-		loglen_n := if m.gdn_bufs.d_log_len != unsafe { nil } && m.gdn_bufs.host_log_len.len > 0 {
-			m.gdn_bufs.host_log_len.len
-		} else {
-			0
-		}
+		loglen_n := if m.gdn_bufs.d_log_len != unsafe { nil } && m.gdn_bufs.host_log_len.len > 0 { m.gdn_bufs.host_log_len.len } else { 0 }
 		loglen_off := slot_off + slot_host.len
-		total_meta_elems := loglen_off + loglen_n
-		need_meta_bytes := u64(total_meta_elems) * 4
+		need_meta_bytes := u64(loglen_off + loglen_n) * 4
 		meta_base, meta_half := m.acquire_step_meta_pinned(need_meta_bytes)!
 		mut meta_i32 := unsafe { &i32(meta_base) }
-		for i := 0; i < rows; i++ {
-			unsafe {
-				meta_i32[tok_off + i] = i32(batch.token_ids[i])
-			}
-		}
+		for i := 0; i < rows; i++ { unsafe { meta_i32[tok_off + i] = i32(batch.token_ids[i]) } }
 		if batch.positions.len > 0 {
-			for i := 0; i < pos_n; i++ {
-				unsafe {
-					meta_i32[pos_off + i] = batch.positions[i]
-				}
-			}
+			for i := 0; i < pos_n; i++ { unsafe { meta_i32[pos_off + i] = batch.positions[i] } }
 		} else {
-			for i := 0; i < pos_n; i++ {
-				unsafe {
-					meta_i32[pos_off + i] = i32(i)
-				}
-			}
+			for i := 0; i < pos_n; i++ { unsafe { meta_i32[pos_off + i] = i32(i) } }
 		}
-		for i := 0; i < seq_host.len; i++ {
-			unsafe {
-				meta_i32[seq_off + i] = seq_host[i]
-			}
-		}
-		for i := 0; i < bt_host.len; i++ {
-			unsafe {
-				meta_i32[bt_off + i] = bt_host[i]
-			}
-		}
-		for i := 0; i < slot_host.len; i++ {
-			unsafe {
-				meta_i32[slot_off + i] = slot_host[i]
-			}
-		}
-		for i := 0; i < loglen_n; i++ {
-			unsafe {
-				meta_i32[loglen_off + i] = i32(m.gdn_bufs.host_log_len[i])
-			}
-		}
-		tok_ptr := unsafe { voidptr(&meta_i32[tok_off]) }
-		pos_ptr := unsafe { voidptr(&meta_i32[pos_off]) }
-		seq_ptr := unsafe { voidptr(&meta_i32[seq_off]) }
-		bt_ptr := unsafe { voidptr(&meta_i32[bt_off]) }
-		slot_ptr := unsafe { voidptr(&meta_i32[slot_off]) }
-		loglen_ptr := unsafe { voidptr(&meta_i32[loglen_off]) }
+		for i := 0; i < seq_host.len; i++ { unsafe { meta_i32[seq_off + i] = seq_host[i] } }
+		for i := 0; i < bt_host.len; i++ { unsafe { meta_i32[bt_off + i] = bt_host[i] } }
+		for i := 0; i < slot_host.len; i++ { unsafe { meta_i32[slot_off + i] = slot_host[i] } }
+		for i := 0; i < loglen_n; i++ { unsafe { meta_i32[loglen_off + i] = i32(m.gdn_bufs.host_log_len[i]) } }
+		tok_ptr, pos_ptr, seq_ptr := unsafe { voidptr(&meta_i32[tok_off]) }, unsafe { voidptr(&meta_i32[pos_off]) }, unsafe { voidptr(&meta_i32[seq_off]) }
+		bt_ptr, slot_ptr, loglen_ptr := unsafe { voidptr(&meta_i32[bt_off]) }, unsafe { voidptr(&meta_i32[slot_off]) }, unsafe { voidptr(&meta_i32[loglen_off]) }
 		entry.desc.active_rows = i32(bsz)
 		entry.desc.extra_tokens = i32(batch.extra_tokens)
+		can_coalesce_h2d := !can_graph && need_meta_bytes > 0 && need_meta_bytes <= u64(2 * 1024 * 1024)
+			&& orig_d_tok != unsafe { nil } && orig_d_pos != unsafe { nil }
+			&& orig_d_seq != unsafe { nil } && orig_d_bt != unsafe { nil } && orig_d_slots != unsafe { nil }
+		if can_coalesce_h2d {
+			cuda.memcpy_async(voidptr(orig_d_pos), meta_base, need_meta_bytes, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			base_u64 := u64(orig_d_pos)
+			m.act.d_token_ids = unsafe { &i32(base_u64 + u64(tok_off) * 4) }
+			m.kv_bufs.d_positions = unsafe { &i32(base_u64 + u64(pos_off) * 4) }
+			m.kv_bufs.d_seqlens = unsafe { &i32(base_u64 + u64(seq_off) * 4) }
+			m.kv_bufs.d_block_table = unsafe { &i32(base_u64 + u64(bt_off) * 4) }
+			m.kv_bufs.d_slots = unsafe { &i32(base_u64 + u64(slot_off) * 4) }
+			if loglen_n > 0 { m.gdn_bufs.d_log_len = unsafe { &i32(base_u64 + u64(loglen_off) * 4) } }
+			exec_desc.d_cache_seqlens, exec_desc.d_block_table, exec_desc.d_row_ids = m.kv_bufs.d_seqlens, m.kv_bufs.d_block_table, m.kv_bufs.d_slots
+			meta_coalesced = true
+		}
 		if m.act.d_token_ids != unsafe { nil } {
-			cuda.memcpy_async(voidptr(m.act.d_token_ids), tok_ptr, u64(rows) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			if !meta_coalesced {
+				cuda.memcpy_async(voidptr(m.act.d_token_ids), tok_ptr, u64(rows) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			}
 			if m.act.embed_w != unsafe { nil } && m.act.hidden != unsafe { nil } {
 				rc_emb := cuda.embed_lookup_f16(m.act.d_token_ids, m.act.embed_w, m.act.hidden, i32(rows), i32(hidden_dim), i32(vocab_size), m.streams.compute)
 				if rc_emb != 0 {
@@ -918,7 +906,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				}
 			}
 		}
-		if m.kv_bufs.d_positions != unsafe { nil } && pos_n > 0 {
+		if !meta_coalesced && m.kv_bufs.d_positions != unsafe { nil } && pos_n > 0 {
 			cuda.memcpy_async(voidptr(m.kv_bufs.d_positions), pos_ptr, u64(pos_n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
 		}
 		if use_rope_positions {
@@ -928,18 +916,20 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				m.kv_bufs.rope_pos_active = true
 			}
 		}
-		if m.kv_bufs.d_seqlens != unsafe { nil } && seq_host.len > 0 {
-			cuda.memcpy_async(voidptr(m.kv_bufs.d_seqlens), seq_ptr, u64(seq_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
-		} else if entry.desc.d_cache_seqlens != unsafe { nil } && seq_host.len > 0 {
-			cuda.memcpy_async(voidptr(entry.desc.d_cache_seqlens), seq_ptr, u64(seq_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
-		}
-		if m.kv_bufs.d_block_table != unsafe { nil } && bt_host.len > 0 {
-			cuda.memcpy_async(voidptr(m.kv_bufs.d_block_table), bt_ptr, u64(bt_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
-		} else if entry.desc.d_block_table != unsafe { nil } && bt_host.len > 0 {
-			max_bt := int(entry.desc.bucket_rows) * int(entry.desc.max_seq_pages)
-			bt_copy := if bt_host.len < max_bt { bt_host.len } else { max_bt }
-			if bt_copy > 0 {
-				cuda.memcpy_async(voidptr(entry.desc.d_block_table), bt_ptr, u64(bt_copy) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		if !meta_coalesced {
+			if m.kv_bufs.d_seqlens != unsafe { nil } && seq_host.len > 0 {
+				cuda.memcpy_async(voidptr(m.kv_bufs.d_seqlens), seq_ptr, u64(seq_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			} else if entry.desc.d_cache_seqlens != unsafe { nil } && seq_host.len > 0 {
+				cuda.memcpy_async(voidptr(entry.desc.d_cache_seqlens), seq_ptr, u64(seq_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			}
+			if m.kv_bufs.d_block_table != unsafe { nil } && bt_host.len > 0 {
+				cuda.memcpy_async(voidptr(m.kv_bufs.d_block_table), bt_ptr, u64(bt_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			} else if entry.desc.d_block_table != unsafe { nil } && bt_host.len > 0 {
+				max_bt := int(entry.desc.bucket_rows) * int(entry.desc.max_seq_pages)
+				bt_copy := if bt_host.len < max_bt { bt_host.len } else { max_bt }
+				if bt_copy > 0 {
+					cuda.memcpy_async(voidptr(entry.desc.d_block_table), bt_ptr, u64(bt_copy) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+				}
 			}
 		}
 		if bsz == 1 && m.cfg.page_size > 0 && bt_host.len > 0 {
@@ -950,13 +940,15 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				m.set_mtp_max_kv_slots(sid, int(entry.desc.max_seq_pages) * m.cfg.page_size)
 			}
 		}
-		if m.kv_bufs.d_slots != unsafe { nil } && slot_host.len > 0 {
-			cuda.memcpy_async(voidptr(m.kv_bufs.d_slots), slot_ptr, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
-		} else if entry.desc.d_row_ids != unsafe { nil } && slot_host.len > 0 {
-			cuda.memcpy_async(voidptr(entry.desc.d_row_ids), slot_ptr, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
-		}
-		if m.gdn_bufs.d_log_len != unsafe { nil } && loglen_n > 0 {
-			cuda.memcpy_async(voidptr(m.gdn_bufs.d_log_len), loglen_ptr, u64(loglen_n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		if !meta_coalesced {
+			if m.kv_bufs.d_slots != unsafe { nil } && slot_host.len > 0 {
+				cuda.memcpy_async(voidptr(m.kv_bufs.d_slots), slot_ptr, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			} else if entry.desc.d_row_ids != unsafe { nil } && slot_host.len > 0 {
+				cuda.memcpy_async(voidptr(entry.desc.d_row_ids), slot_ptr, u64(slot_host.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			}
+			if m.gdn_bufs.d_log_len != unsafe { nil } && loglen_n > 0 {
+				cuda.memcpy_async(voidptr(m.gdn_bufs.d_log_len), loglen_ptr, u64(loglen_n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			}
 		}
 		if batch.is_prefill {
 			m.release_step_meta_pinned(meta_half)
@@ -2337,8 +2329,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				if out_batch_cand_logits.len > 0 {
 					out_cand_logits = out_batch_cand_logits[0].clone()
 					if m.cfg.cjk_head_block && out_cand_logits.len > 0 {
-						cjk_blk := cognition.build_cjk_head_block([]string{}, cognition.CjkHeadBlockConfig{ enabled: true })
-						_ = cjk_blk.apply_cjk_mask(mut out_cand_logits, '')
+						_ = apply_cached_cjk_head_block(mut out_cand_logits)
 					}
 				}
 			}
@@ -2372,8 +2363,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				if out_batch_cand_logits.len > 0 {
 					out_cand_logits = out_batch_cand_logits[0].clone()
 					if m.cfg.cjk_head_block && out_cand_logits.len > 0 {
-						cjk_blk := cognition.build_cjk_head_block([]string{}, cognition.CjkHeadBlockConfig{ enabled: true })
-						_ = cjk_blk.apply_cjk_mask(mut out_cand_logits, '')
+						_ = apply_cached_cjk_head_block(mut out_cand_logits)
 					}
 				}
 			}

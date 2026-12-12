@@ -317,9 +317,214 @@ pub fn audit_before_submit(response_text string, tools []ParsedToolCall, require
 			}
 		}
 	}
+	mut ic := new_stream_integrity_checker()
+	for f in ic.feed(response_text) {
+		fails << f
+	}
+	deg := score_degradation_axes(response_text)
+	if deg.degraded {
+		fails << 'holtzman_degradation'
+	}
 	return PreSubmitAuditResult{
 		passed:   fails.len == 0
 		failures: fails
+	}
+}
+
+// ---- Stream Integrity Checker (64-byte cross-chunk tail window) ----
+
+pub const stream_integrity_tail_bytes = 64
+
+pub struct StreamIntegrityChecker {
+mut:
+	tail     string
+	reported map[string]bool
+}
+
+pub fn new_stream_integrity_checker() StreamIntegrityChecker {
+	return StreamIntegrityChecker{
+		tail:     ''
+		reported: map[string]bool{}
+	}
+}
+
+fn is_disallowed_c0(b u8) bool {
+	if b >= 0x20 {
+		return false
+	}
+	// Allow \t (0x09), \n (0x0A), \x0c (0x0C), \r (0x0D), \x1b (0x1B).
+	return b != 0x09 && b != 0x0A && b != 0x0C && b != 0x0D && b != 0x1B
+}
+
+// Feeds a streaming chunk and returns any newly detected integrity violations
+// across the chunk and the 64-byte cross-chunk tail window.
+pub fn (mut c StreamIntegrityChecker) feed(chunk string) []string {
+	if chunk.len == 0 {
+		return []string{}
+	}
+	mut found := []string{}
+	// 1. Disallowed C0 control bytes in the new chunk.
+	if 'c0_control_byte' !in c.reported {
+		for b in chunk.bytes() {
+			if is_disallowed_c0(b) {
+				c.reported['c0_control_byte'] = true
+				found << 'c0_control_byte'
+				break
+			}
+		}
+	}
+	combined := c.tail + chunk
+	// 2. Mid-stream UTF-8 replacement character U+FFFD (EF BF BD).
+	if 'utf8_replacement_char' !in c.reported && combined.contains('\xef\xbf\xbd') {
+		c.reported['utf8_replacement_char'] = true
+		found << 'utf8_replacement_char'
+	}
+	// 3. Leaked ESV internal scaffold markers.
+	scaffold_markers := ['[Thinking budget', '[collapsed ', 'Loop abort:']
+	for m in scaffold_markers {
+		key := 'esv_scaffold_marker:${m}'
+		if key !in c.reported && combined.contains(m) {
+			c.reported[key] = true
+			found << key
+		}
+	}
+	if combined.len > stream_integrity_tail_bytes {
+		c.tail = combined[combined.len - stream_integrity_tail_bytes..]
+	} else {
+		c.tail = combined
+	}
+	return found
+}
+
+// ---- Holtzman Degradation Axes & Fullwidth ASCII Folding ----
+
+pub struct DegradationAxesScore {
+pub:
+	alphabet_run_len         int
+	word_period2_ratio       f64
+	unique_trigram_diversity f64
+	seq_rep_4                f64
+	degraded                 bool
+}
+
+// Folds Unicode fullwidth ASCII (U+FF01..U+FF5E -> 0x21..0x7E) and
+// ideographic space (U+3000 -> ' ') to canonical ASCII.
+pub fn fold_fullwidth_ascii(text string) string {
+	b := text.bytes()
+	mut sb := strings.new_builder(b.len)
+	mut i := 0
+	for i < b.len {
+		if i + 2 < b.len {
+			b0 := b[i]
+			b1 := b[i + 1]
+			b2 := b[i + 2]
+			// U+3000 (ideographic space): E3 80 80
+			if b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 {
+				sb.write_u8(` `)
+				i += 3
+				continue
+			}
+			// U+FF01..U+FF3F: EF BC 81..BF -> 0x21..0x5F
+			if b0 == 0xEF && b1 == 0xBC && b2 >= 0x81 && b2 <= 0xBF {
+				sb.write_u8(u8(b2 - 0x60))
+				i += 3
+				continue
+			}
+			// U+FF40..U+FF5E: EF BD 80..9E -> 0x60..0x7E
+			if b0 == 0xEF && b1 == 0xBD && b2 >= 0x80 && b2 <= 0x9E {
+				sb.write_u8(u8(b2 - 0x20))
+				i += 3
+				continue
+			}
+		}
+		sb.write_u8(b[i])
+		i++
+	}
+	return sb.str()
+}
+
+pub fn score_degradation_axes(text string) DegradationAxesScore {
+	folded := fold_fullwidth_ascii(text)
+	// 1. Alphabet run (longest contiguous ascending or descending ASCII letter run).
+	mut max_alpha_run := 0
+	mut asc_run := 0
+	mut desc_run := 0
+	mut prev_alpha := u8(0)
+	for ch in folded.bytes() {
+		mut lo := ch
+		if lo >= `A` && lo <= `Z` {
+			lo = u8(lo + 32)
+		}
+		if lo >= `a` && lo <= `z` {
+			if prev_alpha != 0 && lo == u8(prev_alpha + 1) {
+				asc_run++
+			} else {
+				asc_run = 1
+			}
+			if prev_alpha != 0 && prev_alpha == u8(lo + 1) {
+				desc_run++
+			} else {
+				desc_run = 1
+			}
+			if asc_run > max_alpha_run {
+				max_alpha_run = asc_run
+			}
+			if desc_run > max_alpha_run {
+				max_alpha_run = desc_run
+			}
+			prev_alpha = lo
+		} else {
+			asc_run = 0
+			desc_run = 0
+			prev_alpha = 0
+		}
+	}
+
+	// Tokenize folded text into lowercase whitespace words.
+	words := folded.to_lower().split_any(' \t\r\n').filter(it.len > 0)
+
+	// 2. Word period-2 attractor: fraction of positions i >= 2 where w[i] == w[i-2] && w[i] != w[i-1].
+	mut p2_hits := 0
+	if words.len >= 4 {
+		for i := 2; i < words.len; i++ {
+			if words[i] == words[i - 2] && words[i] != words[i - 1] {
+				p2_hits++
+			}
+		}
+	}
+	p2_ratio := if words.len >= 4 { f64(p2_hits) / f64(words.len - 2) } else { 0.0 }
+
+	// 3. Unique-trigram diversity (unique 3-word grams / total 3-word grams).
+	mut trigram_div := 1.0
+	if words.len >= 3 {
+		total_3 := words.len - 2
+		mut seen3 := map[string]bool{}
+		for i := 0; i < total_3; i++ {
+			seen3['${words[i]}\x1f${words[i + 1]}\x1f${words[i + 2]}'] = true
+		}
+		trigram_div = f64(seen3.len) / f64(total_3)
+	}
+
+	// 4. Holtzman 4-gram seq-rep (1 - unique 4-word grams / total 4-word grams).
+	mut seq_rep4 := 0.0
+	if words.len >= 4 {
+		total_4 := words.len - 3
+		mut seen4 := map[string]bool{}
+		for i := 0; i < total_4; i++ {
+			seen4['${words[i]}\x1f${words[i + 1]}\x1f${words[i + 2]}\x1f${words[i + 3]}'] = true
+		}
+		seq_rep4 = 1.0 - f64(seen4.len) / f64(total_4)
+	}
+
+	degraded := max_alpha_run >= 10 || (words.len >= 12 && p2_ratio >= 0.60)
+		|| (words.len >= 12 && trigram_div <= 0.35) || (words.len >= 16 && seq_rep4 >= 0.50)
+
+	return DegradationAxesScore{
+		alphabet_run_len:         max_alpha_run
+		word_period2_ratio:       p2_ratio
+		unique_trigram_diversity: trigram_div
+		seq_rep_4:                seq_rep4
+		degraded:                 degraded
 	}
 }
 

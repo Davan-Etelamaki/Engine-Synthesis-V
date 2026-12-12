@@ -1,8 +1,237 @@
 #include "moe/moe_common.cuh"
+#include <mutex>
 
 namespace {
 
-template <int bits, int cb, int TM = MOE_GROUP_TM>
+struct GuSplitKScratch {
+    float* partials = nullptr;
+    size_t cap_floats = 0;
+};
+
+static float* get_gu_splitk_scratch(size_t need_floats, cudaStream_t stream) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    static std::mutex mu;
+    static GuSplitKScratch bufs[16];
+    std::lock_guard<std::mutex> lock(mu);
+    GuSplitKScratch& b = bufs[dev];
+    if (b.partials != nullptr && b.cap_floats >= need_floats) return b.partials;
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    if (b.partials) {
+        cudaStreamSynchronize(stream);
+        cudaFree(b.partials);
+        b.partials = nullptr;
+        b.cap_floats = 0;
+    }
+    size_t alloc_floats = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
+    if (cudaMalloc(&b.partials, alloc_floats * sizeof(float)) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    b.cap_floats = alloc_floats;
+    return b.partials;
+}
+
+__global__ __launch_bounds__(256)
+void moe_group_fused_1cta_kernel(
+    const int32_t* __restrict__ d_expert_ids,
+    const float* __restrict__ d_weights,
+    int32_t* __restrict__ counts,
+    int32_t* __restrict__ offsets,
+    int32_t* __restrict__ tile_eid,
+    int32_t* __restrict__ tile_start,
+    int32_t* __restrict__ tile_len,
+    int32_t* __restrict__ d_num_tiles,
+    int32_t* __restrict__ sorted_pairs,
+    int32_t total_pairs,
+    int32_t tile_tm)
+{
+    constexpr int EPT = MOE_MAX_EXPERTS / 256;
+    __shared__ int32_t sh_counts[MOE_MAX_EXPERTS];
+    __shared__ int32_t sh_write_pos[MOE_MAX_EXPERTS];
+    __shared__ int32_t sh_pair_sum[256];
+    __shared__ int32_t sh_tile_sum[256];
+    __shared__ int32_t sh_eid[256];
+
+    const int tid = (int)threadIdx.x;
+    const int base = tid * EPT;
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        sh_counts[base + i] = 0;
+    }
+    __syncthreads();
+
+    for (int32_t p = tid; p < total_pairs; p += 256) {
+        const int32_t eid = d_expert_ids[p];
+        const float rw = d_weights[p];
+        if (eid >= 0 && eid < MOE_MAX_EXPERTS && rw != 0.0f) {
+            atomicAdd(&sh_counts[eid], 1);
+        }
+    }
+    __syncthreads();
+
+    int32_t c_loc[EPT];
+    int32_t p_sum = 0, t_sum = 0;
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        int32_t c = sh_counts[base + i];
+        c_loc[i] = c;
+        p_sum += c;
+        t_sum += (c + tile_tm - 1) / tile_tm;
+    }
+    sh_pair_sum[tid] = p_sum;
+    sh_tile_sum[tid] = t_sum;
+    __syncthreads();
+
+    if (tid == 0) {
+        int32_t p_acc = 0, t_acc = 0;
+        for (int i = 0; i < 256; ++i) {
+            int32_t pv = sh_pair_sum[i], tv = sh_tile_sum[i];
+            sh_pair_sum[i] = p_acc;
+            sh_tile_sum[i] = t_acc;
+            p_acc += pv;
+            t_acc += tv;
+        }
+        offsets[MOE_MAX_EXPERTS] = p_acc;
+        *d_num_tiles = t_acc;
+    }
+    __syncthreads();
+
+    int32_t p_cur = sh_pair_sum[tid];
+    int32_t t_cur = sh_tile_sum[tid];
+    #pragma unroll
+    for (int i = 0; i < EPT; ++i) {
+        int32_t e = base + i;
+        int32_t c = c_loc[i];
+        counts[e] = c;
+        offsets[e] = p_cur;
+        sh_write_pos[e] = p_cur;
+        int32_t rem = c, s = p_cur;
+        while (rem > 0) {
+            int32_t len = rem > tile_tm ? tile_tm : rem;
+            tile_eid[t_cur] = e;
+            tile_start[t_cur] = s;
+            tile_len[t_cur] = len;
+            t_cur += 1;
+            s += len;
+            rem -= len;
+        }
+        p_cur += c;
+    }
+    __syncthreads();
+
+    for (int32_t pbase = 0; pbase < total_pairs; pbase += 256) {
+        const int32_t chunk_len = (total_pairs - pbase < 256) ? (total_pairs - pbase) : 256;
+        const int32_t p = pbase + tid;
+        int32_t eid = -1;
+        if (tid < chunk_len) {
+            const int32_t raw_eid = d_expert_ids[p];
+            const float rw = d_weights[p];
+            if (raw_eid >= 0 && raw_eid < MOE_MAX_EXPERTS && rw != 0.0f) eid = raw_eid;
+        }
+        sh_eid[tid] = eid;
+        __syncthreads();
+
+        int32_t rank = 0;
+        bool is_last = true;
+        if (eid >= 0) {
+            #pragma unroll 8
+            for (int j = 0; j < chunk_len; ++j) {
+                if (sh_eid[j] == eid) {
+                    if (j < tid) ++rank;
+                    else if (j > tid) is_last = false;
+                }
+            }
+            sorted_pairs[sh_write_pos[eid] + rank] = p;
+        }
+        __syncthreads();
+        if (eid >= 0 && is_last) sh_write_pos[eid] += rank + 1;
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(128)
+void moe_gu_grouped_splitk_finalize_kernel(
+    const float* __restrict__ partials,
+    const int32_t* __restrict__ d_expert_ids,
+    const float* __restrict__ d_weights,
+    const void* const* __restrict__ d_gate_svh,
+    const void* const* __restrict__ d_up_svh,
+    half* __restrict__ act_buf,
+    int32_t total_pairs,
+    int32_t inter_dim,
+    int32_t split_k)
+{
+    __shared__ float sh_g[4][128];
+    __shared__ float sh_u[4][128];
+
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int pair = (int)blockIdx.y * 4 + warp;
+    if (pair >= total_pairs) return;
+
+    const int32_t eid = d_expert_ids[pair];
+    const float rw = d_weights[pair];
+    if (eid < 0 || eid >= MOE_MAX_EXPERTS || rw == 0.0f) return;
+
+    const int n0 = (int)blockIdx.x * 128;
+    const int c = lane * 4;
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    const int64_t pair_stride = (int64_t)inter_dim * 2;
+    const int64_t base_off = (int64_t)pair * split_k * pair_stride;
+
+    if (n0 + c + 4 <= inter_dim) {
+        for (int sk = 0; sk < split_k; ++sk) {
+            const float* pg = partials + base_off + (int64_t)sk * pair_stride + n0 + c;
+            const float* pu = pg + inter_dim;
+            float4 vg = *reinterpret_cast<const float4*>(pg);
+            float4 vu = *reinterpret_cast<const float4*>(pu);
+            g0 += vg.x; g1 += vg.y; g2 += vg.z; g3 += vg.w;
+            u0 += vu.x; u1 += vu.y; u2 += vu.z; u3 += vu.w;
+        }
+    } else {
+        for (int sk = 0; sk < split_k; ++sk) {
+            const float* pg = partials + base_off + (int64_t)sk * pair_stride + n0 + c;
+            const float* pu = pg + inter_dim;
+            if (n0 + c + 0 < inter_dim) { g0 += pg[0]; u0 += pu[0]; }
+            if (n0 + c + 1 < inter_dim) { g1 += pg[1]; u1 += pu[1]; }
+            if (n0 + c + 2 < inter_dim) { g2 += pg[2]; u2 += pu[2]; }
+            if (n0 + c + 3 < inter_dim) { g3 += pg[3]; u3 += pu[3]; }
+        }
+    }
+
+    sh_g[warp][c + 0] = g0; sh_g[warp][c + 1] = g1; sh_g[warp][c + 2] = g2; sh_g[warp][c + 3] = g3;
+    sh_u[warp][c + 0] = u0; sh_u[warp][c + 1] = u1; sh_u[warp][c + 2] = u2; sh_u[warp][c + 3] = u3;
+    __syncwarp();
+
+    const half* g_svh = d_gate_svh ? (const half*)d_gate_svh[eid] : nullptr;
+    const half* u_svh = d_up_svh ? (const half*)d_up_svh[eid] : nullptr;
+    float gv[4], uv[4];
+    moe_finalize_svh_128(sh_g[warp], g_svh, n0, lane, gv);
+    moe_finalize_svh_128(sh_u[warp], u_svh, n0, lane, uv);
+
+    es_half4 outv;
+    float s0 = (gv[0] / (1.0f + expf(-gv[0]))) * uv[0];
+    float s1 = (gv[1] / (1.0f + expf(-gv[1]))) * uv[1];
+    float s2 = (gv[2] / (1.0f + expf(-gv[2]))) * uv[2];
+    float s3 = (gv[3] / (1.0f + expf(-gv[3]))) * uv[3];
+    outv.x = __floats2half2_rn(s0, s1);
+    outv.y = __floats2half2_rn(s2, s3);
+
+    half* dst_row = act_buf + (int64_t)pair * inter_dim;
+    if (n0 + 128 <= inter_dim) {
+        es_store_128_half_warp(dst_row + n0, outv, lane);
+    } else if (n0 + c < inter_dim) {
+        ((es_half4*)(dst_row + n0))[lane] = outv;
+    }
+}
+
+template <int bits, int cb, int TM>
 __global__ __launch_bounds__(256, (bits == 0 || bits > 5) ? 1 : 2)
 void moe_exl3_gate_up_swiglu_grouped_kernel(
     const half* __restrict__ hidden_f16,
@@ -22,9 +251,12 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     int32_t inter_dim,
     int32_t top_k,
     const uint8_t* __restrict__ d_gate_bpw = nullptr,
-    const uint8_t* __restrict__ d_up_bpw = nullptr)
+    const uint8_t* __restrict__ d_up_bpw = nullptr,
+    float* __restrict__ gu_sk_partials = nullptr,
+    int32_t split_k = 1)
 {
-    static_assert(TM == 64, "Grouped MoE MMA kernel requires TM == 64 (4x m16n8k16 M-tiles)");
+    static_assert(TM == 16 || TM == 32 || TM == 64, "Grouped MoE MMA kernel requires TM in {16, 32, 64}");
+    constexpr int MT = TM / 16;
     constexpr int CHUNK_K = 128;
     constexpr int SH_OUT_STRIDE = 128 + 8;  // 136 floats (16B aligned)
     constexpr int TILE_U32 = 8 * bits;
@@ -32,6 +264,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     int num_tiles = *d_num_tiles;
     if ((int)blockIdx.y >= num_tiles) return;
 
+    const int sk = (int)blockIdx.z;
     int nb = (int)blockIdx.x;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -42,13 +275,12 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     int ntiles = inter_dim >> 4;
     bool nt_valid = (nt < ntiles);
 
-    // Dynamic smem: 2 * 64 * 16 uint4 = 32 KiB (total smem <= 35.3 KiB -> 2 CTAs/SM on sm_89 & sm_120a).
-    // When g_suh == u_suh, both halves serve as 2-stage cp.async double buffer.
-    // When g_suh != u_suh, stage 0 holds gate input and stage 1 aliases sh_xu_buf (1-stage cp.async).
-    // Epilogue staging (2 * 8 * 136 floats = 8,704 B) aliases stage 0 after the K-loop completes.
+    // Dynamic smem: max(2 * TM * 16 * 16 B, 2 * 8 * 136 * 4 B).
+    // Stage 0/1 serve as 2-stage cp.async double buffer when g_suh == u_suh;
+    // when g_suh != u_suh, stage 1 aliases sh_xu_buf. Epilogue aliases sh_dyn.
     extern __shared__ uint4 sh_dyn[];
-    uint4* sh_stage = sh_dyn;                        // [2][TM][16] uint4 (XOR-swizzled)
-    uint4* sh_xu_buf = sh_dyn + TM * 16;             // aliases stage 1 when g_suh != u_suh
+    uint4* sh_stage = sh_dyn;
+    uint4* sh_xu_buf = sh_dyn + TM * 16;
     float (*sh_out_g)[SH_OUT_STRIDE] = reinterpret_cast<float (*)[SH_OUT_STRIDE]>(sh_dyn);
     float (*sh_out_u)[SH_OUT_STRIDE] = reinterpret_cast<float (*)[SH_OUT_STRIDE]>(
         reinterpret_cast<float*>(sh_dyn) + 8 * SH_OUT_STRIDE);
@@ -59,6 +291,12 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
 
     [[maybe_unused]] const bool lane_in = (TILE_U32 >= 32 || lane < TILE_U32);
     constexpr float r_scale = 0.088388347648f;
+
+    const int num_chunks = (hidden_dim + CHUNK_K - 1) / CHUNK_K;
+    const int ch_per_sk = (num_chunks + split_k - 1) / split_k;
+    const int ch_start = sk * ch_per_sk;
+    int ch_end = ch_start + ch_per_sk;
+    if (ch_end > num_chunks) ch_end = num_chunks;
 
     for (int tile_idx = (int)blockIdx.y; tile_idx < num_tiles; tile_idx += (int)gridDim.y) {
         int32_t eid = tile_eid[tile_idx];
@@ -79,14 +317,10 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
         const half* u_suh = d_up_suh ? (const half*)d_up_suh[eid] : nullptr;
         const half* u_svh = d_up_svh ? (const half*)d_up_svh[eid] : nullptr;
 
-        float cg0_0[4] = {}, cg0_1[4] = {}, cg0_2[4] = {}, cg0_3[4] = {};
-        float cg1_0[4] = {}, cg1_1[4] = {}, cg1_2[4] = {}, cg1_3[4] = {};
-        float cu0_0[4] = {}, cu0_1[4] = {}, cu0_2[4] = {}, cu0_3[4] = {};
-        float cu1_0[4] = {}, cu1_1[4] = {}, cu1_2[4] = {}, cu1_3[4] = {};
-
-        const bool has_m1 = (len > 16);
-        const bool has_m2 = (len > 32);
-        const bool has_m3 = (len > 48);
+        float cg0[MT][4] = {};
+        float cg1[MT][4] = {};
+        float cu0[MT][4] = {};
+        float cu1[MT][4] = {};
 
         auto issue_load_chunk = [&](int stg, int k0_load) {
             int clen = hidden_dim - k0_load;
@@ -105,117 +339,63 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             es_cp_async_commit_group();
         };
 
-        auto mma_m4_k32 = [&](uint32_t b00_0, uint32_t b01_0, uint32_t b10_0, uint32_t b11_0,
+        auto mma_mt_k32 = [&](uint32_t b00_0, uint32_t b01_0, uint32_t b10_0, uint32_t b11_0,
                               uint32_t b00_1, uint32_t b01_1, uint32_t b10_1, uint32_t b11_1,
                               const uint4* src_x, int tk,
-                              float c0_0[4], float c0_1[4], float c0_2[4], float c0_3[4],
-                              float c1_0[4], float c1_1[4], float c1_2[4], float c1_3[4]) {
+                              float c0[MT][4], float c1[MT][4]) {
             int col16_0 = tk * 2 + (lane >> 4);
             int col16_1 = (tk + 1) * 2 + (lane >> 4);
             int r0 = lane & 15;
-            uint32_t a0, a1, a2, a3;
-            uint32_t d0, d1, d2, d3;
-            {
-                int rs = (r0 < len) ? r0 : 0;
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_0 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00_0, b01_0);
-                es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10_0, b11_0);
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_1 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3, b00_1, b01_1);
-                es_mma_m16n8k16_f16_acc(d2, d3, a0, a1, a2, a3, b10_1, b11_1);
-                es_mma_f16_flush(c0_0, d0, d1);
-                es_mma_f16_flush(c1_0, d2, d3);
-            }
-            if (has_m1) {
-                int rs = (r0 + 16 < len) ? (r0 + 16) : 0;
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_0 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00_0, b01_0);
-                es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10_0, b11_0);
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_1 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3, b00_1, b01_1);
-                es_mma_m16n8k16_f16_acc(d2, d3, a0, a1, a2, a3, b10_1, b11_1);
-                es_mma_f16_flush(c0_1, d0, d1);
-                es_mma_f16_flush(c1_1, d2, d3);
-            }
-            if (has_m2) {
-                int rs = (r0 + 32 < len) ? (r0 + 32) : 0;
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_0 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00_0, b01_0);
-                es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10_0, b11_0);
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_1 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3, b00_1, b01_1);
-                es_mma_m16n8k16_f16_acc(d2, d3, a0, a1, a2, a3, b10_1, b11_1);
-                es_mma_f16_flush(c0_2, d0, d1);
-                es_mma_f16_flush(c1_2, d2, d3);
-            }
-            if (has_m3) {
-                int rs = (r0 + 48 < len) ? (r0 + 48) : 0;
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_0 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00_0, b01_0);
-                es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10_0, b11_0);
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_1 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3, b00_1, b01_1);
-                es_mma_m16n8k16_f16_acc(d2, d3, a0, a1, a2, a3, b10_1, b11_1);
-                es_mma_f16_flush(c0_3, d0, d1);
-                es_mma_f16_flush(c1_3, d2, d3);
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                if (mt == 0 || len > mt * 16) {
+                    uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
+                    int r_idx = mt * 16 + r0;
+                    int rs = (r_idx < len) ? r_idx : 0;
+                    es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_0 ^ (rs & 7))]);
+                    es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00_0, b01_0);
+                    es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10_0, b11_0);
+                    es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_1 ^ (rs & 7))]);
+                    es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3, b00_1, b01_1);
+                    es_mma_m16n8k16_f16_acc(d2, d3, a0, a1, a2, a3, b10_1, b11_1);
+                    es_mma_f16_flush(c0[mt], d0, d1);
+                    es_mma_f16_flush(c1[mt], d2, d3);
+                }
             }
         };
 
-        auto mma_m4_k16 = [&](uint32_t b00, uint32_t b01, uint32_t b10, uint32_t b11,
+        auto mma_mt_k16 = [&](uint32_t b00, uint32_t b01, uint32_t b10, uint32_t b11,
                               const uint4* src_x, int tk,
-                              float c0_0[4], float c0_1[4], float c0_2[4], float c0_3[4],
-                              float c1_0[4], float c1_1[4], float c1_2[4], float c1_3[4]) {
+                              float c0[MT][4], float c1[MT][4]) {
             int col16 = tk * 2 + (lane >> 4);
             int r0 = lane & 15;
-            uint32_t a0, a1, a2, a3;
-            uint32_t d0, d1, d2, d3;
-            {
-                int rs = (r0 < len) ? r0 : 0;
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00, b01);
-                es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10, b11);
-                es_mma_f16_flush(c0_0, d0, d1);
-                es_mma_f16_flush(c1_0, d2, d3);
-            }
-            if (has_m1) {
-                int rs = (r0 + 16 < len) ? (r0 + 16) : 0;
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00, b01);
-                es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10, b11);
-                es_mma_f16_flush(c0_1, d0, d1);
-                es_mma_f16_flush(c1_1, d2, d3);
-            }
-            if (has_m2) {
-                int rs = (r0 + 32 < len) ? (r0 + 32) : 0;
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00, b01);
-                es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10, b11);
-                es_mma_f16_flush(c0_2, d0, d1);
-                es_mma_f16_flush(c1_2, d2, d3);
-            }
-            if (has_m3) {
-                int rs = (r0 + 48 < len) ? (r0 + 48) : 0;
-                es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
-                es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00, b01);
-                es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10, b11);
-                es_mma_f16_flush(c0_3, d0, d1);
-                es_mma_f16_flush(c1_3, d2, d3);
+            #pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                if (mt == 0 || len > mt * 16) {
+                    uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
+                    int r_idx = mt * 16 + r0;
+                    int rs = (r_idx < len) ? r_idx : 0;
+                    es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
+                    es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00, b01);
+                    es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10, b11);
+                    es_mma_f16_flush(c0[mt], d0, d1);
+                    es_mma_f16_flush(c1[mt], d2, d3);
+                }
             }
         };
 
-        const int num_chunks = (hidden_dim + CHUNK_K - 1) / CHUNK_K;
         const bool two_stage = (g_suh == u_suh);
         int stage = 0;
-        if (num_chunks > 0) {
-            issue_load_chunk(0, 0);
+        if (ch_start < ch_end) {
+            issue_load_chunk(0, ch_start * CHUNK_K);
         }
 
-        for (int ch = 0; ch < num_chunks; ++ch) {
+        for (int ch = ch_start; ch < ch_end; ++ch) {
             int k0 = ch * CHUNK_K;
             int chunk_len = hidden_dim - k0;
             if (chunk_len > CHUNK_K) chunk_len = CHUNK_K;
 
-            if (two_stage && ch + 1 < num_chunks) {
+            if (two_stage && ch + 1 < ch_end) {
                 issue_load_chunk(stage ^ 1, k0 + CHUNK_K);
                 es_cp_async_wait_group<1>();
             } else {
@@ -294,8 +474,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     const size_t slice_stride = (size_t)ntiles * TILE_U32;
 
                     if constexpr (bits >= 1 && bits <= 4) {
-                        uint32_t g_pf0 = 0u, g_pf1 = 0u;
-                        uint32_t u_pf0 = 0u, u_pf1 = 0u;
+                        uint32_t g_pf0 = 0u, g_pf1 = 0u, u_pf0 = 0u, u_pf1 = 0u;
                         if (lane_in) {
                             g_pf0 = __ldcs(g_trellis + tile_off + lane);
                             u_pf0 = __ldcs(u_trellis + tile_off + lane);
@@ -304,60 +483,42 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                 u_pf1 = __ldcs(u_trellis + tile_off + slice_stride + lane);
                             }
                         }
-
                         for (int tk = 0; tk < chunk_kt; tk += 2) {
-                            uint32_t cur_g0 = g_pf0, cur_g1 = g_pf1;
-                            uint32_t cur_u0 = u_pf0, cur_u1 = u_pf1;
+                            uint32_t cur_g0 = g_pf0, cur_g1 = g_pf1, cur_u0 = u_pf0, cur_u1 = u_pf1;
                             if (tk + 2 < chunk_kt && lane_in) {
                                 size_t off2 = tile_off + (size_t)(tk + 2) * slice_stride;
                                 g_pf0 = __ldcs(g_trellis + off2 + lane);
                                 u_pf0 = __ldcs(u_trellis + off2 + lane);
                                 if (tk + 3 < chunk_kt) {
-                                    size_t off3 = off2 + slice_stride;
-                                    g_pf1 = __ldcs(g_trellis + off3 + lane);
-                                    u_pf1 = __ldcs(u_trellis + off3 + lane);
+                                    g_pf1 = __ldcs(g_trellis + off2 + slice_stride + lane);
+                                    u_pf1 = __ldcs(u_trellis + off2 + slice_stride + lane);
                                 }
                             }
-
                             half2 f0_0[2], f1_0[2], f0_1[2], f1_1[2];
                             if (tk + 1 < chunk_kt) {
                                 es_dq_shfl<bits, cb>(cur_g0, lane, f0_0, f1_0);
                                 es_dq_shfl<bits, cb>(cur_g1, lane, f0_1, f1_1);
-                                mma_m4_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[1]),
-                                           cur_xg, tk, cg0_0, cg0_1, cg0_2, cg0_3, cg1_0, cg1_1, cg1_2, cg1_3);
-
+                                mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                           cur_xg, tk, cg0, cg1);
                                 es_dq_shfl<bits, cb>(cur_u0, lane, f0_0, f1_0);
                                 es_dq_shfl<bits, cb>(cur_u1, lane, f0_1, f1_1);
-                                mma_m4_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[1]),
-                                           cur_xu, tk, cu0_0, cu0_1, cu0_2, cu0_3, cu1_0, cu1_1, cu1_2, cu1_3);
+                                mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                           cur_xu, tk, cu0, cu1);
                             } else {
                                 es_dq_shfl<bits, cb>(cur_g0, lane, f0_0, f1_0);
-                                mma_m4_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           cur_xg, tk, cg0_0, cg0_1, cg0_2, cg0_3, cg1_0, cg1_1, cg1_2, cg1_3);
-
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           cur_xg, tk, cg0, cg1);
                                 es_dq_shfl<bits, cb>(cur_u0, lane, f0_0, f1_0);
-                                mma_m4_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           cur_xu, tk, cu0_0, cu0_1, cu0_2, cu0_3, cu1_0, cu1_1, cu1_2, cu1_3);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           cur_xu, tk, cu0, cu1);
                             }
                         }
                     } else if constexpr (bits == 5) {
@@ -366,55 +527,35 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                             half2 f0_0[2], f1_0[2], f0_1[2], f1_1[2];
                             if (tk + 1 < chunk_kt) {
                                 size_t off1 = off0 + slice_stride;
-                                uint32_t lo0 = __ldcs(g_trellis + off0 + lane);
-                                uint32_t hi0 = (lane < 8) ? __ldcs(g_trellis + off0 + 32 + lane) : 0u;
-                                uint32_t lo1 = __ldcs(g_trellis + off1 + lane);
-                                uint32_t hi1 = (lane < 8) ? __ldcs(g_trellis + off1 + 32 + lane) : 0u;
+                                uint32_t lo0 = __ldcs(g_trellis + off0 + lane), hi0 = (lane < 8) ? __ldcs(g_trellis + off0 + 32 + lane) : 0u;
+                                uint32_t lo1 = __ldcs(g_trellis + off1 + lane), hi1 = (lane < 8) ? __ldcs(g_trellis + off1 + 32 + lane) : 0u;
                                 es_dq5_shfl<cb>(lo0, hi0, lane, f0_0, f1_0);
                                 es_dq5_shfl<cb>(lo1, hi1, lane, f0_1, f1_1);
-                                mma_m4_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[1]),
-                                           cur_xg, tk, cg0_0, cg0_1, cg0_2, cg0_3, cg1_0, cg1_1, cg1_2, cg1_3);
-
-                                lo0 = __ldcs(u_trellis + off0 + lane);
-                                hi0 = (lane < 8) ? __ldcs(u_trellis + off0 + 32 + lane) : 0u;
-                                lo1 = __ldcs(u_trellis + off1 + lane);
-                                hi1 = (lane < 8) ? __ldcs(u_trellis + off1 + 32 + lane) : 0u;
+                                mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                           cur_xg, tk, cg0, cg1);
+                                lo0 = __ldcs(u_trellis + off0 + lane); hi0 = (lane < 8) ? __ldcs(u_trellis + off0 + 32 + lane) : 0u;
+                                lo1 = __ldcs(u_trellis + off1 + lane); hi1 = (lane < 8) ? __ldcs(u_trellis + off1 + 32 + lane) : 0u;
                                 es_dq5_shfl<cb>(lo0, hi0, lane, f0_0, f1_0);
                                 es_dq5_shfl<cb>(lo1, hi1, lane, f0_1, f1_1);
-                                mma_m4_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[1]),
-                                           cur_xu, tk, cu0_0, cu0_1, cu0_2, cu0_3, cu1_0, cu1_1, cu1_2, cu1_3);
+                                mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                           cur_xu, tk, cu0, cu1);
                             } else {
-                                uint32_t lo0 = __ldcs(g_trellis + off0 + lane);
-                                uint32_t hi0 = (lane < 8) ? __ldcs(g_trellis + off0 + 32 + lane) : 0u;
+                                uint32_t lo0 = __ldcs(g_trellis + off0 + lane), hi0 = (lane < 8) ? __ldcs(g_trellis + off0 + 32 + lane) : 0u;
                                 es_dq5_shfl<cb>(lo0, hi0, lane, f0_0, f1_0);
-                                mma_m4_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           cur_xg, tk, cg0_0, cg0_1, cg0_2, cg0_3, cg1_0, cg1_1, cg1_2, cg1_3);
-
-                                lo0 = __ldcs(u_trellis + off0 + lane);
-                                hi0 = (lane < 8) ? __ldcs(u_trellis + off0 + 32 + lane) : 0u;
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           cur_xg, tk, cg0, cg1);
+                                lo0 = __ldcs(u_trellis + off0 + lane); hi0 = (lane < 8) ? __ldcs(u_trellis + off0 + 32 + lane) : 0u;
                                 es_dq5_shfl<cb>(lo0, hi0, lane, f0_0, f1_0);
-                                mma_m4_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           cur_xu, tk, cu0_0, cu0_1, cu0_2, cu0_3, cu1_0, cu1_1, cu1_2, cu1_3);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           cur_xu, tk, cu0, cu1);
                             }
                         }
                     } else if constexpr (bits > 5) {
@@ -423,42 +564,28 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                             if (tk + 1 < chunk_kt) {
                                 moe_decode_tile<bits, cb>(g_trellis + tile_off, sh_tile[warp], lane, f0_0, f1_0);
                                 moe_decode_tile<bits, cb>(g_trellis + tile_off + slice_stride, sh_tile[warp], lane, f0_1, f1_1);
-                                mma_m4_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[1]),
-                                           cur_xg, tk, cg0_0, cg0_1, cg0_2, cg0_3, cg1_0, cg1_1, cg1_2, cg1_3);
-
+                                mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                           cur_xg, tk, cg0, cg1);
                                 moe_decode_tile<bits, cb>(u_trellis + tile_off, sh_tile[warp], lane, f0_0, f1_0);
                                 moe_decode_tile<bits, cb>(u_trellis + tile_off + slice_stride, sh_tile[warp], lane, f0_1, f1_1);
-                                mma_m4_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[1]),
-                                           cur_xu, tk, cu0_0, cu0_1, cu0_2, cu0_3, cu1_0, cu1_1, cu1_2, cu1_3);
+                                mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                           cur_xu, tk, cu0, cu1);
                                 tile_off += 2 * slice_stride;
                             } else {
                                 moe_decode_tile<bits, cb>(g_trellis + tile_off, sh_tile[warp], lane, f0_0, f1_0);
-                                mma_m4_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           cur_xg, tk, cg0_0, cg0_1, cg0_2, cg0_3, cg1_0, cg1_1, cg1_2, cg1_3);
-
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           cur_xg, tk, cg0, cg1);
                                 moe_decode_tile<bits, cb>(u_trellis + tile_off, sh_tile[warp], lane, f0_0, f1_0);
-                                mma_m4_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           cur_xu, tk, cu0_0, cu0_1, cu0_2, cu0_3, cu1_0, cu1_1, cu1_2, cu1_3);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           cur_xu, tk, cu0, cu1);
                                 tile_off += slice_stride;
                             }
                         }
@@ -471,51 +598,34 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                         size_t u_tile_off = ((size_t)kt_base * ntiles + nt) * u_tile_u32;
                         const size_t g_slice_stride = (size_t)ntiles * g_tile_u32;
                         const size_t u_slice_stride = (size_t)ntiles * u_tile_u32;
-
                         for (int tk = 0; tk < chunk_kt; tk += 2) {
                             half2 f0_0[2], f1_0[2], f0_1[2], f1_1[2];
                             if (tk + 1 < chunk_kt) {
                                 moe_decode_tile_dyn<cb>(g_bpw, g_trellis + g_tile_off, sh_tile[warp], lane, f0_0, f1_0);
                                 moe_decode_tile_dyn<cb>(g_bpw, g_trellis + g_tile_off + g_slice_stride, sh_tile[warp], lane, f0_1, f1_1);
-                                mma_m4_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[1]),
-                                           cur_xg, tk, cg0_0, cg0_1, cg0_2, cg0_3, cg1_0, cg1_1, cg1_2, cg1_3);
-
+                                mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                           cur_xg, tk, cg0, cg1);
                                 moe_decode_tile_dyn<cb>(u_bpw, u_trellis + u_tile_off, sh_tile[warp], lane, f0_0, f1_0);
                                 moe_decode_tile_dyn<cb>(u_bpw, u_trellis + u_tile_off + u_slice_stride, sh_tile[warp], lane, f0_1, f1_1);
-                                mma_m4_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_1[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_1[1]),
-                                           cur_xu, tk, cu0_0, cu0_1, cu0_2, cu0_3, cu1_0, cu1_1, cu1_2, cu1_3);
-
+                                mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                           cur_xu, tk, cu0, cu1);
                                 g_tile_off += 2 * g_slice_stride;
                                 u_tile_off += 2 * u_slice_stride;
                             } else {
                                 moe_decode_tile_dyn<cb>(g_bpw, g_trellis + g_tile_off, sh_tile[warp], lane, f0_0, f1_0);
-                                mma_m4_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           cur_xg, tk, cg0_0, cg0_1, cg0_2, cg0_3, cg1_0, cg1_1, cg1_2, cg1_3);
-
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           cur_xg, tk, cg0, cg1);
                                 moe_decode_tile_dyn<cb>(u_bpw, u_trellis + u_tile_off, sh_tile[warp], lane, f0_0, f1_0);
-                                mma_m4_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f0_0[1]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]),
-                                           *reinterpret_cast<const uint32_t*>(&f1_0[1]),
-                                           cur_xu, tk, cu0_0, cu0_1, cu0_2, cu0_3, cu1_0, cu1_1, cu1_2, cu1_3);
-
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                           cur_xu, tk, cu0, cu1);
                                 g_tile_off += g_slice_stride;
                                 u_tile_off += u_slice_stride;
                             }
@@ -526,72 +636,68 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             __syncthreads();
             if (two_stage) {
                 stage ^= 1;
-            } else if (ch + 1 < num_chunks) {
+            } else if (ch + 1 < ch_end) {
                 issue_load_chunk(0, (ch + 1) * CHUNK_K);
             }
         }
 
-        // Epilogue: finalize 8 tokens in parallel across all 8 warps (128 cols/CTA = exact 1 FWHT-128 block).
+        // Epilogue: finalize 8 tokens in parallel across all 8 warps.
         int c0 = warp * 16 + kl * 2;
-        for (int blk = 0; blk < 8; ++blk) {
+        constexpr int N_BLK = TM / 8;
+        for (int blk = 0; blk < N_BLK; ++blk) {
             int m_base = blk * 8;
             if (m_base >= len) break;
+            const int mt = blk >> 1;
+            const int hi = (blk & 1) << 1;
 
-            float g00, g01, g08, g09, u00, u01, u08, u09;
-            if (blk == 0) {
-                g00 = cg0_0[0]; g01 = cg0_0[1]; g08 = cg1_0[0]; g09 = cg1_0[1];
-                u00 = cu0_0[0]; u01 = cu0_0[1]; u08 = cu1_0[0]; u09 = cu1_0[1];
-            } else if (blk == 1) {
-                g00 = cg0_0[2]; g01 = cg0_0[3]; g08 = cg1_0[2]; g09 = cg1_0[3];
-                u00 = cu0_0[2]; u01 = cu0_0[3]; u08 = cu1_0[2]; u09 = cu1_0[3];
-            } else if (blk == 2) {
-                g00 = cg0_1[0]; g01 = cg0_1[1]; g08 = cg1_1[0]; g09 = cg1_1[1];
-                u00 = cu0_1[0]; u01 = cu0_1[1]; u08 = cu1_1[0]; u09 = cu1_1[1];
-            } else if (blk == 3) {
-                g00 = cg0_1[2]; g01 = cg0_1[3]; g08 = cg1_1[2]; g09 = cg1_1[3];
-                u00 = cu0_1[2]; u01 = cu0_1[3]; u08 = cu1_1[2]; u09 = cu1_1[3];
-            } else if (blk == 4) {
-                g00 = cg0_2[0]; g01 = cg0_2[1]; g08 = cg1_2[0]; g09 = cg1_2[1];
-                u00 = cu0_2[0]; u01 = cu0_2[1]; u08 = cu1_2[0]; u09 = cu1_2[1];
-            } else if (blk == 5) {
-                g00 = cg0_2[2]; g01 = cg0_2[3]; g08 = cg1_2[2]; g09 = cg1_2[3];
-                u00 = cu0_2[2]; u01 = cu0_2[3]; u08 = cu1_2[2]; u09 = cu1_2[3];
-            } else if (blk == 6) {
-                g00 = cg0_3[0]; g01 = cg0_3[1]; g08 = cg1_3[0]; g09 = cg1_3[1];
-                u00 = cu0_3[0]; u01 = cu0_3[1]; u08 = cu1_3[0]; u09 = cu1_3[1];
-            } else {
-                g00 = cg0_3[2]; g01 = cg0_3[3]; g08 = cg1_3[2]; g09 = cg1_3[3];
-                u00 = cu0_3[2]; u01 = cu0_3[3]; u08 = cu1_3[2]; u09 = cu1_3[3];
-            }
+            sh_out_g[lr0][c0]     = nt_valid ? cg0[mt][hi]     : 0.0f;
+            sh_out_g[lr0][c0 + 1] = nt_valid ? cg0[mt][hi + 1] : 0.0f;
+            sh_out_g[lr0][c0 + 8] = nt_valid ? cg1[mt][hi]     : 0.0f;
+            sh_out_g[lr0][c0 + 9] = nt_valid ? cg1[mt][hi + 1] : 0.0f;
 
-            sh_out_g[lr0][c0]     = nt_valid ? g00 : 0.0f;
-            sh_out_g[lr0][c0 + 1] = nt_valid ? g01 : 0.0f;
-            sh_out_g[lr0][c0 + 8] = nt_valid ? g08 : 0.0f;
-            sh_out_g[lr0][c0 + 9] = nt_valid ? g09 : 0.0f;
-
-            sh_out_u[lr0][c0]     = nt_valid ? u00 : 0.0f;
-            sh_out_u[lr0][c0 + 1] = nt_valid ? u01 : 0.0f;
-            sh_out_u[lr0][c0 + 8] = nt_valid ? u08 : 0.0f;
-            sh_out_u[lr0][c0 + 9] = nt_valid ? u09 : 0.0f;
+            sh_out_u[lr0][c0]     = nt_valid ? cu0[mt][hi]     : 0.0f;
+            sh_out_u[lr0][c0 + 1] = nt_valid ? cu0[mt][hi + 1] : 0.0f;
+            sh_out_u[lr0][c0 + 8] = nt_valid ? cu1[mt][hi]     : 0.0f;
+            sh_out_u[lr0][c0 + 9] = nt_valid ? cu1[mt][hi + 1] : 0.0f;
             __syncthreads();
 
             int m = m_base + warp;
             if (m < len) {
-                half* dst_row = act_buf + (int64_t)sh_pair[m] * inter_dim;
-                float gv[4], uv[4];
-                moe_finalize_svh_128(&sh_out_g[warp][0], g_svh, n0, lane, gv);
-                moe_finalize_svh_128(&sh_out_u[warp][0], u_svh, n0, lane, uv);
-                es_half4 outv;
-                float s0 = (gv[0] / (1.0f + expf(-gv[0]))) * uv[0];
-                float s1 = (gv[1] / (1.0f + expf(-gv[1]))) * uv[1];
-                float s2 = (gv[2] / (1.0f + expf(-gv[2]))) * uv[2];
-                float s3 = (gv[3] / (1.0f + expf(-gv[3]))) * uv[3];
-                outv.x = __floats2half2_rn(s0, s1);
-                outv.y = __floats2half2_rn(s2, s3);
-                if (n0 + 128 <= inter_dim) {
-                    es_store_128_half_warp(dst_row + n0, outv, lane);
-                } else if (n0 + lane * 4 < inter_dim) {
-                    ((es_half4*)(dst_row + n0))[lane] = outv;
+                if (gu_sk_partials != nullptr) {
+                    const int64_t p_off = ((int64_t)sh_pair[m] * split_k + sk) * ((int64_t)inter_dim * 2);
+                    float* dst_g = gu_sk_partials + p_off + n0;
+                    float* dst_u = dst_g + inter_dim;
+                    const int col = lane * 4;
+                    if (n0 + col + 4 <= inter_dim) {
+                        *reinterpret_cast<float4*>(dst_g + col) = make_float4(
+                            sh_out_g[warp][col], sh_out_g[warp][col + 1], sh_out_g[warp][col + 2], sh_out_g[warp][col + 3]);
+                        *reinterpret_cast<float4*>(dst_u + col) = make_float4(
+                            sh_out_u[warp][col], sh_out_u[warp][col + 1], sh_out_u[warp][col + 2], sh_out_u[warp][col + 3]);
+                    } else {
+                        for (int i = 0; i < 4; ++i) {
+                            if (n0 + col + i < inter_dim) {
+                                dst_g[col + i] = sh_out_g[warp][col + i];
+                                dst_u[col + i] = sh_out_u[warp][col + i];
+                            }
+                        }
+                    }
+                } else {
+                    half* dst_row = act_buf + (int64_t)sh_pair[m] * inter_dim;
+                    float gv[4], uv[4];
+                    moe_finalize_svh_128(&sh_out_g[warp][0], g_svh, n0, lane, gv);
+                    moe_finalize_svh_128(&sh_out_u[warp][0], u_svh, n0, lane, uv);
+                    es_half4 outv;
+                    float s0 = (gv[0] / (1.0f + expf(-gv[0]))) * uv[0];
+                    float s1 = (gv[1] / (1.0f + expf(-gv[1]))) * uv[1];
+                    float s2 = (gv[2] / (1.0f + expf(-gv[2]))) * uv[2];
+                    float s3 = (gv[3] / (1.0f + expf(-gv[3]))) * uv[3];
+                    outv.x = __floats2half2_rn(s0, s1);
+                    outv.y = __floats2half2_rn(s2, s3);
+                    if (n0 + 128 <= inter_dim) {
+                        es_store_128_half_warp(dst_row + n0, outv, lane);
+                    } else if (n0 + lane * 4 < inter_dim) {
+                        ((es_half4*)(dst_row + n0))[lane] = outv;
+                    }
                 }
             }
             __syncthreads();
@@ -599,8 +705,8 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     }
 }
 
-template <int bits, int cb>
-static cudaError_t launch_moe_gu_grouped(
+template <int bits, int cb, int TM>
+static cudaError_t launch_moe_gu_grouped_tm(
     cudaStream_t stream,
     dim3 gu_grid,
     const MoeRuntimeWorkspace& ws,
@@ -609,48 +715,70 @@ static cudaError_t launch_moe_gu_grouped(
     const void* const* d_up_trellis, const void* const* d_up_suh, const void* const* d_up_svh,
     half* act_buf,
     int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
-    const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw)
+    const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw,
+    float* gu_sk_partials, int32_t split_k)
 {
-    constexpr size_t gu_smem_bytes = (size_t)2 * MOE_GROUP_TM * 16 * sizeof(uint4);  // 32,768 B
+    constexpr size_t stage_bytes = (size_t)2 * TM * 16 * sizeof(uint4);
+    constexpr size_t epilog_bytes = (size_t)2 * 8 * 136 * sizeof(float);
+    constexpr size_t gu_smem_bytes = stage_bytes > epilog_bytes ? stage_bytes : epilog_bytes;
     static int attr_mask = 0;
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
         if ((attr_mask & (1 << dev)) == 0) {
             cudaError_t aerr = cudaFuncSetAttribute(
-                moe_exl3_gate_up_swiglu_grouped_kernel<bits, cb, MOE_GROUP_TM>,
+                moe_exl3_gate_up_swiglu_grouped_kernel<bits, cb, TM>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize,
                 (int)gu_smem_bytes);
             if (aerr != cudaSuccess) return aerr;
             attr_mask |= (1 << dev);
         }
     }
-    moe_exl3_gate_up_swiglu_grouped_kernel<bits, cb, MOE_GROUP_TM><<<gu_grid, 256, gu_smem_bytes, stream>>>(
+    moe_exl3_gate_up_swiglu_grouped_kernel<bits, cb, TM><<<gu_grid, 256, gu_smem_bytes, stream>>>(
         hidden_f16, ws.sorted_pairs, ws.tile_eid, ws.tile_start, ws.tile_len, ws.d_num_tiles,
         d_gate_trellis, d_gate_suh, d_gate_svh,
         d_up_trellis, d_up_suh, d_up_svh,
-        act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw);
+        act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, gu_sk_partials, split_k);
     return cudaGetLastError();
 }
 
-template <int cb>
-static cudaError_t launch_moe_gu_grouped_cb(
+template <int cb, int TM>
+static cudaError_t launch_moe_gu_grouped_cb_tm(
     int32_t bits, cudaStream_t stream, dim3 gu_grid, const MoeRuntimeWorkspace& ws,
     const half* hidden_f16,
     const void* const* d_gate_trellis, const void* const* d_gate_suh, const void* const* d_gate_svh,
     const void* const* d_up_trellis, const void* const* d_up_suh, const void* const* d_up_svh,
     half* act_buf, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
-    const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw)
+    const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw,
+    float* gu_sk_partials, int32_t split_k)
 {
     switch (bits) {
-        case 0: return launch_moe_gu_grouped<0, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw);
-        case 1: return launch_moe_gu_grouped<1, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr);
-        case 2: return launch_moe_gu_grouped<2, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr);
-        case 3: return launch_moe_gu_grouped<3, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr);
-        case 4: return launch_moe_gu_grouped<4, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr);
-        case 5: return launch_moe_gu_grouped<5, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr);
-        case 6: return launch_moe_gu_grouped<6, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr);
-        case 7: return launch_moe_gu_grouped<7, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr);
-        case 8: return launch_moe_gu_grouped<8, cb>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr);
+        case 0: return launch_moe_gu_grouped_tm<0, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, gu_sk_partials, split_k);
+        case 1: return launch_moe_gu_grouped_tm<1, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr, gu_sk_partials, split_k);
+        case 2: return launch_moe_gu_grouped_tm<2, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr, gu_sk_partials, split_k);
+        case 3: return launch_moe_gu_grouped_tm<3, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr, gu_sk_partials, split_k);
+        case 4: return launch_moe_gu_grouped_tm<4, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr, gu_sk_partials, split_k);
+        case 5: return launch_moe_gu_grouped_tm<5, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr, gu_sk_partials, split_k);
+        case 6: return launch_moe_gu_grouped_tm<6, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr, gu_sk_partials, split_k);
+        case 7: return launch_moe_gu_grouped_tm<7, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr, gu_sk_partials, split_k);
+        case 8: return launch_moe_gu_grouped_tm<8, cb, TM>(stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, nullptr, nullptr, gu_sk_partials, split_k);
+        default: return cudaErrorInvalidValue;
+    }
+}
+
+template <int TM>
+static cudaError_t launch_moe_gu_grouped_dispatch_tm(
+    int32_t bits, int32_t cb, cudaStream_t stream, dim3 gu_grid, const MoeRuntimeWorkspace& ws,
+    const half* hidden_f16,
+    const void* const* d_gate_trellis, const void* const* d_gate_suh, const void* const* d_gate_svh,
+    const void* const* d_up_trellis, const void* const* d_up_suh, const void* const* d_up_svh,
+    half* act_buf, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
+    const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw,
+    float* gu_sk_partials, int32_t split_k)
+{
+    switch (cb) {
+        case 0: return launch_moe_gu_grouped_cb_tm<0, TM>(bits, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, gu_sk_partials, split_k);
+        case 1: return launch_moe_gu_grouped_cb_tm<1, TM>(bits, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, gu_sk_partials, split_k);
+        case 2: return launch_moe_gu_grouped_cb_tm<2, TM>(bits, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, gu_sk_partials, split_k);
         default: return cudaErrorInvalidValue;
     }
 }
@@ -658,6 +786,67 @@ static cudaError_t launch_moe_gu_grouped_cb(
 }  // namespace
 
 namespace es_internal {
+
+cudaError_t launch_moe_group_fused_1cta(
+    cudaStream_t stream,
+    const MoeRuntimeWorkspace& ws,
+    const int32_t* d_expert_ids,
+    const float* d_weights,
+    int32_t total_pairs,
+    int32_t tile_tm)
+{
+    moe_group_fused_1cta_kernel<<<1, 256, 0, stream>>>(
+        d_expert_ids, d_weights, ws.counts, ws.offsets,
+        ws.tile_eid, ws.tile_start, ws.tile_len, ws.d_num_tiles,
+        ws.sorted_pairs, total_pairs, tile_tm);
+    return cudaGetLastError();
+}
+
+cudaError_t prealloc_moe_gu_splitk(int32_t max_rows, int32_t top_k, int32_t est_inter_dim, cudaStream_t stream) {
+    const int32_t sk_rows = max_rows < 64 ? max_rows : 64;
+    const size_t need = (size_t)sk_rows * (size_t)top_k * 4u * 2u * (size_t)est_inter_dim;
+    if (need == 0 || need * sizeof(float) > (64ULL << 20)) return cudaSuccess;
+    return get_gu_splitk_scratch(need, stream) ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
+cudaError_t launch_moe_gu_grouped_ex(
+    int32_t bits, int32_t cb, int32_t tile_tm, int32_t split_k, int32_t total_pairs,
+    cudaStream_t stream, dim3 gu_grid, const MoeRuntimeWorkspace& ws,
+    const half* hidden_f16, const int32_t* d_expert_ids, const float* d_weights,
+    const void* const* d_gate_trellis, const void* const* d_gate_suh, const void* const* d_gate_svh,
+    const void* const* d_up_trellis, const void* const* d_up_suh, const void* const* d_up_svh,
+    half* act_buf, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
+    const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw)
+{
+    float* sk_partials = nullptr;
+    int32_t eff_sk = split_k;
+    if (eff_sk > 1 && d_expert_ids != nullptr && d_weights != nullptr && total_pairs > 0) {
+        const size_t need = (size_t)total_pairs * (size_t)eff_sk * (size_t)inter_dim * 2u;
+        sk_partials = get_gu_splitk_scratch(need, stream);
+        if (!sk_partials) eff_sk = 1;
+    } else {
+        eff_sk = 1;
+    }
+    gu_grid.z = (unsigned)eff_sk;
+
+    cudaError_t err = cudaErrorInvalidValue;
+    if (tile_tm == 16) {
+        err = launch_moe_gu_grouped_dispatch_tm<16>(bits, cb, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, sk_partials, eff_sk);
+    } else if (tile_tm == 32) {
+        err = launch_moe_gu_grouped_dispatch_tm<32>(bits, cb, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, sk_partials, eff_sk);
+    } else {
+        err = launch_moe_gu_grouped_dispatch_tm<64>(bits, cb, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, sk_partials, eff_sk);
+    }
+    if (err != cudaSuccess) return err;
+
+    if (eff_sk > 1) {
+        dim3 fin_grid((unsigned)((inter_dim + 127) / 128), (unsigned)((total_pairs + 3) / 4), 1u);
+        moe_gu_grouped_splitk_finalize_kernel<<<fin_grid, 128, 0, stream>>>(
+            sk_partials, d_expert_ids, d_weights, d_gate_svh, d_up_svh, act_buf, total_pairs, inter_dim, eff_sk);
+        return cudaGetLastError();
+    }
+    return cudaSuccess;
+}
 
 cudaError_t launch_moe_gu_grouped(
     int32_t bits, int32_t cb,
@@ -668,12 +857,12 @@ cudaError_t launch_moe_gu_grouped(
     half* act_buf, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
     const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw)
 {
-    switch (cb) {
-        case 0: return launch_moe_gu_grouped_cb<0>(bits, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw);
-        case 1: return launch_moe_gu_grouped_cb<1>(bits, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw);
-        case 2: return launch_moe_gu_grouped_cb<2>(bits, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw);
-        default: return cudaErrorInvalidValue;
-    }
+    return launch_moe_gu_grouped_ex(
+        bits, cb, MOE_GROUP_TM, 1, 0, stream, gu_grid, ws,
+        hidden_f16, nullptr, nullptr,
+        d_gate_trellis, d_gate_suh, d_gate_svh,
+        d_up_trellis, d_up_suh, d_up_svh,
+        act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw);
 }
 
 }  // namespace es_internal

@@ -3152,8 +3152,13 @@ int main(int argc, char** argv) {
     run_router_case(1, 2048, 512, 10, args, fails);
     run_router_case(4096, 2048, 512, 10, args, fails);
 
-    run_experts_case(1, 512, 512, 8, 2, 4, args, fails);
-    run_experts_case(args.bench ? 256 : 64, 512, 512, 8, 2, 4, args, fails);
+    const int32_t moe_rows[] = {1, 2, 4, 8, 16, 32, 64};
+    for (int32_t r : moe_rows) {
+        run_experts_case(r, 512, 512, 8, 2, 4, args, fails);
+    }
+    if (args.bench) {
+        run_experts_case(256, 512, 512, 8, 2, 4, args, fails);
+    }
     run_moe_decode_evict_first_r1_r2_r4(args, fails);
     run_moe_decode_bit_exact_determinism(args, fails);
     run_moe_prefill_bit_exact_determinism(args, fails);

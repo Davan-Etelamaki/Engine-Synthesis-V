@@ -512,7 +512,7 @@ __global__ __launch_bounds__(128) void gr_norm_quant_split_decode_kernel(
     gr_pdl_trigger();
 }
 
-template <int R_TILE, int SPLIT_K>
+template <int R_TILE, int SPLIT_K, bool EXACT_INJECT_F16 = false>
 __global__ __launch_bounds__(128, (R_TILE <= 2) ? 6 : 4) void gr_mix_down_int8_splitk_v2_kernel(
     const int8_t* __restrict__ down_i8,
     const half* __restrict__ down_sc,
@@ -522,7 +522,8 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 6 : 4) void gr_mix_down_int8_s
     int32_t k_dim,
     int32_t lowrank,
     int32_t total_m,
-    GrStaticBufs bufs)
+    GrStaticBufs bufs,
+    const half* __restrict__ inject_f16 = nullptr)
 {
     int warp = (int)(threadIdx.x >> 5);
     int lane = (int)(threadIdx.x & 31);
@@ -532,6 +533,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 6 : 4) void gr_mix_down_int8_s
     int r_count = rows - r_base;
     if (r_count > R_TILE) r_count = R_TILE;
     bool valid_j = (j < total_m);
+    const bool is_exact_inj = EXACT_INJECT_F16 && valid_j && (j >= lowrank);
 
     int num_groups = (k_dim + 127) >> 7;
     int g_chunk = (num_groups + SPLIT_K - 1) / SPLIT_K;
@@ -550,7 +552,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 6 : 4) void gr_mix_down_int8_s
     bool has_pre0 = false;
     bool has_pre1 = false;
 
-    if (valid_j) {
+    if (valid_j && !is_exact_inj) {
         w_row = (j < lowrank)
             ? (down_i8 + (int64_t)j * k_dim)
             : (inject_i8 + (int64_t)(j - lowrank) * k_dim);
@@ -580,6 +582,56 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 6 : 4) void gr_mix_down_int8_s
     }
 
     if (valid_j) {
+        if constexpr (EXACT_INJECT_F16) {
+            if (is_exact_inj) {
+                const int k_start = g_start << 7;
+                int k_end = g_end << 7;
+                if (k_end > k_dim) k_end = k_dim;
+                const half* inj_row = inject_f16 + (int64_t)(j - lowrank) * k_dim;
+                const bool vec8_ok = ((k_start & 7) == 0) && ((k_end & 7) == 0) &&
+                    ((reinterpret_cast<uintptr_t>(inj_row) & 15) == 0) &&
+                    ((reinterpret_cast<uintptr_t>(bufs.norm_s_f16) & 15) == 0);
+                if (vec8_ok) {
+                    const uint4* w8 = reinterpret_cast<const uint4*>(inj_row);
+                    const int c0 = (k_start >> 3) + lane, c_end = k_end >> 3;
+                    for (int c = c0; c < c_end; c += 32) {
+                        uint4 wv = __ldg(w8 + c);
+                        float2 wf0 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
+                        float2 wf1 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
+                        float2 wf2 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
+                        float2 wf3 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
+                        #pragma unroll
+                        for (int rr = 0; rr < R_TILE; ++rr) {
+                            if (rr < r_count) {
+                                uint4 sv = __ldg(reinterpret_cast<const uint4*>(
+                                    bufs.norm_s_f16 + (int64_t)(r_base + rr) * k_dim) + c);
+                                float2 sf0 = __half22float2(*reinterpret_cast<const half2*>(&sv.x));
+                                float2 sf1 = __half22float2(*reinterpret_cast<const half2*>(&sv.y));
+                                float2 sf2 = __half22float2(*reinterpret_cast<const half2*>(&sv.z));
+                                float2 sf3 = __half22float2(*reinterpret_cast<const half2*>(&sv.w));
+                                f_acc[rr] = fmaf(sf0.x, wf0.x, fmaf(sf0.y, wf0.y, fmaf(sf1.x, wf1.x, fmaf(sf1.y, wf1.y,
+                                            fmaf(sf2.x, wf2.x, fmaf(sf2.y, wf2.y, fmaf(sf3.x, wf3.x, fmaf(sf3.y, wf3.y, f_acc[rr]))))))));
+                            }
+                        }
+                    }
+                } else {
+                    for (int d = k_start + lane; d < k_end; d += 32) {
+                        float wv = __half2float(__ldg(inj_row + d));
+                        #pragma unroll
+                        for (int rr = 0; rr < R_TILE; ++rr)
+                            if (rr < r_count) f_acc[rr] = fmaf(__half2float(__ldg(bufs.norm_s_f16 + (int64_t)(r_base + rr) * k_dim + d)), wv, f_acc[rr]);
+                    }
+                }
+                #pragma unroll
+                for (int rr = 0; rr < R_TILE; ++rr) {
+                    if (rr < r_count) {
+                        float dot = gr_warp_sum(f_acc[rr]);
+                        if (lane == 0) bufs.down_partials[(int64_t)(r_base + rr) * SPLIT_K * total_m + (int64_t)sk * total_m + j] = dot;
+                    }
+                }
+                gr_pdl_trigger(); return;
+            }
+        }
         if (vec16_ok) {
             const int4* w16 = reinterpret_cast<const int4*>(w_row);
 
@@ -848,7 +900,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
     int4 pre_u0 = make_int4(0, 0, 0, 0);
     int4 pre_u1 = make_int4(0, 0, 0, 0);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if constexpr (R_TILE <= 4 && SH_T_CAP <= 512) {
+    if constexpr (R_TILE <= 8 && SH_T_CAP <= 512) {
         if (repacked_vec16 && warp < hc_mult && (lowrank >> 4) >= 8) {
             int hd16 = hidden_dim >> 4;
             int lr16 = lowrank >> 4;
@@ -1077,7 +1129,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
             }
 
             int kt = 0;
-            if constexpr (R_TILE <= 4 && SH_T_CAP <= 512) {
+            if constexpr (R_TILE <= 8 && SH_T_CAP <= 512) {
                 if (lr16 >= 8) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
                     int4 cur0 = (h == warp) ? pre_u0 : __ldcs(tile_ptr + (0 + k_grp) * 16 + d_local);
@@ -1087,56 +1139,35 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                     int4 cur0 = __ldcs(tile_ptr + (0 + k_grp) * 16 + d_local);
                     int4 cur1 = __ldcs(tile_ptr + (4 + k_grp) * 16 + d_local);
 #endif
+                    auto accum_k8 = [&](int k_idx, const int4& w0, const int4& w1) {
+                        constexpr int PASS_R = (R_TILE > 4) ? 4 : R_TILE;
+                        #pragma unroll
+                        for (int rb = 0; rb < R_TILE; rb += PASS_R) {
+                            #pragma unroll
+                            for (int u = 0; u < PASS_R; ++u) {
+                                const int rr = rb + u;
+                                if (rr < r_count) {
+                                    const int4* t16 = reinterpret_cast<const int4*>(sh_t[rr]);
+                                    int acc = idot[rr];
+                                    int4 tv0 = t16[k_idx + k_grp + 0];
+                                    acc = __dp4a(tv0.x, w0.x, acc); acc = __dp4a(tv0.y, w0.y, acc);
+                                    acc = __dp4a(tv0.z, w0.z, acc); acc = __dp4a(tv0.w, w0.w, acc);
+                                    int4 tv1 = t16[k_idx + k_grp + 4];
+                                    acc = __dp4a(tv1.x, w1.x, acc); acc = __dp4a(tv1.y, w1.y, acc);
+                                    acc = __dp4a(tv1.z, w1.z, acc); acc = __dp4a(tv1.w, w1.w, acc);
+                                    idot[rr] = acc;
+                                }
+                            }
+                        }
+                    };
                     for (; kt + 15 < lr16; kt += 8) {
                         int4 nxt0 = __ldcs(tile_ptr + (kt + 8 + k_grp) * 16 + d_local);
                         int4 nxt1 = __ldcs(tile_ptr + (kt + 12 + k_grp) * 16 + d_local);
-                        #pragma unroll
-                        for (int rr = 0; rr < R_TILE; ++rr) {
-                            if (rr < r_count) {
-                                const int4* t16 = reinterpret_cast<const int4*>(sh_t[rr]);
-                                int acc = idot[rr];
-                                {
-                                    int4 tv = t16[kt + k_grp + 0];
-                                    acc = __dp4a(tv.x, cur0.x, acc);
-                                    acc = __dp4a(tv.y, cur0.y, acc);
-                                    acc = __dp4a(tv.z, cur0.z, acc);
-                                    acc = __dp4a(tv.w, cur0.w, acc);
-                                }
-                                {
-                                    int4 tv = t16[kt + k_grp + 4];
-                                    acc = __dp4a(tv.x, cur1.x, acc);
-                                    acc = __dp4a(tv.y, cur1.y, acc);
-                                    acc = __dp4a(tv.z, cur1.z, acc);
-                                    acc = __dp4a(tv.w, cur1.w, acc);
-                                }
-                                idot[rr] = acc;
-                            }
-                        }
+                        accum_k8(kt, cur0, cur1);
                         cur0 = nxt0;
                         cur1 = nxt1;
                     }
-                    #pragma unroll
-                    for (int rr = 0; rr < R_TILE; ++rr) {
-                        if (rr < r_count) {
-                            const int4* t16 = reinterpret_cast<const int4*>(sh_t[rr]);
-                            int acc = idot[rr];
-                            {
-                                int4 tv = t16[kt + k_grp + 0];
-                                acc = __dp4a(tv.x, cur0.x, acc);
-                                acc = __dp4a(tv.y, cur0.y, acc);
-                                acc = __dp4a(tv.z, cur0.z, acc);
-                                acc = __dp4a(tv.w, cur0.w, acc);
-                            }
-                            {
-                                int4 tv = t16[kt + k_grp + 4];
-                                acc = __dp4a(tv.x, cur1.x, acc);
-                                acc = __dp4a(tv.y, cur1.y, acc);
-                                acc = __dp4a(tv.z, cur1.z, acc);
-                                acc = __dp4a(tv.w, cur1.w, acc);
-                            }
-                            idot[rr] = acc;
-                        }
-                    }
+                    accum_k8(kt, cur0, cur1);
                     kt += 8;
                 }
             }
@@ -1351,25 +1382,21 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
 constexpr int GR_FUSED_VERIFY_MAX_ROWS = 16;
 constexpr int GR_FUSED_VERIFY_MAX_K = GR_INT8_SPLIT_K * 2560;
 constexpr int GR_FUSED_VERIFY_MAX_M = 512 + GR_INT8_SPLIT_K;
-__device__ alignas(16) half  g_gr_verify16_norm_s_f16[GR_FUSED_VERIFY_MAX_ROWS * GR_FUSED_VERIFY_MAX_K];
-__device__ alignas(16) float g_gr_verify16_down_partials[GR_FUSED_VERIFY_MAX_ROWS * GR_INT8_SPLIT_K * GR_FUSED_VERIFY_MAX_M];
-__device__ alignas(16) float g_gr_verify16_inject_f32[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_HC];
+__device__ alignas(16) half   g_gr_verify16_norm_s_f16[GR_FUSED_VERIFY_MAX_ROWS * GR_FUSED_VERIFY_MAX_K];
+__device__ alignas(16) float  g_gr_verify16_down_partials[GR_FUSED_VERIFY_MAX_ROWS * GR_INT8_SPLIT_K * GR_FUSED_VERIFY_MAX_M];
+__device__ alignas(16) float  g_gr_verify16_inject_f32[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_HC];
+__device__ alignas(16) int8_t g_gr_verify16_norm_s_i8[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_K];
+__device__ alignas(16) half   g_gr_verify16_norm_s_sc[GR_FUSED_VERIFY_MAX_ROWS * GR_DECODE_MAX_GROUPS];
 
 static GrStaticBufs get_gr_verify16_bufs() {
     static GrStaticBufs b = []() {
         GrStaticBufs out = get_gr_static_bufs();
-        void* p_norm = nullptr;
-        void* p_part = nullptr;
-        void* p_inj = nullptr;
-        if (cudaGetSymbolAddress(&p_norm, g_gr_verify16_norm_s_f16) == cudaSuccess) {
-            out.norm_s_f16 = reinterpret_cast<half*>(p_norm);
-        }
-        if (cudaGetSymbolAddress(&p_part, g_gr_verify16_down_partials) == cudaSuccess) {
-            out.down_partials = reinterpret_cast<float*>(p_part);
-        }
-        if (cudaGetSymbolAddress(&p_inj, g_gr_verify16_inject_f32) == cudaSuccess) {
-            out.inject_f32 = reinterpret_cast<float*>(p_inj);
-        }
+        void *p_norm = nullptr, *p_part = nullptr, *p_inj = nullptr, *p_i8 = nullptr, *p_sc = nullptr;
+        if (cudaGetSymbolAddress(&p_norm, g_gr_verify16_norm_s_f16) == cudaSuccess) out.norm_s_f16 = reinterpret_cast<half*>(p_norm);
+        if (cudaGetSymbolAddress(&p_part, g_gr_verify16_down_partials) == cudaSuccess) out.down_partials = reinterpret_cast<float*>(p_part);
+        if (cudaGetSymbolAddress(&p_inj, g_gr_verify16_inject_f32) == cudaSuccess) out.inject_f32 = reinterpret_cast<float*>(p_inj);
+        if (cudaGetSymbolAddress(&p_i8, g_gr_verify16_norm_s_i8) == cudaSuccess) out.norm_s_i8 = reinterpret_cast<int8_t*>(p_i8);
+        if (cudaGetSymbolAddress(&p_sc, g_gr_verify16_norm_s_sc) == cudaSuccess) out.norm_s_sc = reinterpret_cast<half*>(p_sc);
         return out;
     }();
     return b;
@@ -1778,10 +1805,10 @@ static es_status_t es_gr_mix_int8_impl(
                 (unsigned)GR_INT8_SPLIT_K,
                 (unsigned)((rows + RT - 1) / RT));
             return launch_kernel_pdl(
-                gr_mix_down_int8_splitk_v2_kernel<RT, GR_INT8_SPLIT_K>, splitk_grid, dim3(128), 0, cu_stream,
+                gr_mix_down_int8_splitk_v2_kernel<RT, GR_INT8_SPLIT_K, false>, splitk_grid, dim3(128), 0, cu_stream,
                 down_i8, (const half*)down_sc,
                 inject_i8, (const half*)inject_sc,
-                rows, (int32_t)k_hc, lowrank, total_m, bufs);
+                rows, (int32_t)k_hc, lowrank, total_m, bufs, (const half*)nullptr);
         };
         cudaError_t down_err = cudaSuccess;
         if (rows == 1) {
@@ -1829,6 +1856,77 @@ static es_status_t es_gr_mix_int8_impl(
         streams_f32, hc_norm_w, down_i8, down_sc, up_i8, up_sc,
         inject_i8, inject_sc, rms_eps, post_out, mixed_f16, dots_f32,
         rows, hidden_dim, hc_mult, lowrank, cu_stream);
+}
+
+template <bool EXACT_INJECT_F16>
+static es_status_t gr_apply_down_up_fast_impl(
+    float* streams_f32, const void* sublayer_out_f16, const float* prev_post_f32,
+    const void* next_hc_norm_w, const int8_t* down_i8, const void* down_sc,
+    const int8_t* up_i8, const void* up_sc,
+    const int8_t* inject_i8, const void* inject_sc, const void* inject_f16,
+    float rms_eps, float* post_out, void* mixed_f16, void* dots_f32,
+    int32_t rows, int32_t hidden_dim, int32_t hc_mult, int32_t lowrank,
+    int32_t total_m, cudaStream_t cu_stream)
+{
+    GrStaticBufs bufs = (rows <= GR_SMALL_MAX_ROWS) ? get_gr_static_bufs() : get_gr_verify16_bufs();
+    const int64_t k_hc = (int64_t)hc_mult * hidden_dim;
+    if (rows == 1) {
+        cudaError_t l1_err = (hidden_dim <= 2048)
+            ? launch_kernel_pdl(
+                gr_apply_norm_down_int8_pdl_kernel<256, EXACT_INJECT_F16>,
+                dim3((unsigned)((total_m + 7) / 8), (unsigned)hc_mult, 1u), dim3(256), 0, cu_stream,
+                streams_f32, (const half*)sublayer_out_f16, prev_post_f32, (const half*)next_hc_norm_w,
+                down_i8, (const half*)down_sc, inject_i8, (const half*)inject_sc, (const half*)inject_f16,
+                rms_eps, hidden_dim, hc_mult, lowrank, total_m, bufs)
+            : launch_kernel_pdl(
+                gr_apply_norm_down_int8_pdl_kernel<320, EXACT_INJECT_F16>,
+                dim3((unsigned)((total_m + 9) / 10), (unsigned)hc_mult, 1u), dim3(320), 0, cu_stream,
+                streams_f32, (const half*)sublayer_out_f16, prev_post_f32, (const half*)next_hc_norm_w,
+                down_i8, (const half*)down_sc, inject_i8, (const half*)inject_sc, (const half*)inject_f16,
+                rms_eps, hidden_dim, hc_mult, lowrank, total_m, bufs);
+        if (l1_err != cudaSuccess) return ES_ERR_CUDA;
+        cudaError_t l2_err = launch_kernel_pdl(
+            gr_mix_up_int8_decode_v2_kernel<1, 512, GR_INT8_SPLIT_K, true>,
+            dim3((unsigned)((hidden_dim + 7) / 8), 1u, 1u), dim3(128), 0, cu_stream,
+            up_i8, (const half*)up_sc, (const half*)nullptr, (const float*)bufs.down_partials,
+            post_out, (float*)dots_f32, bufs.inject_f32, (const half*)bufs.norm_s_f16, (half*)mixed_f16,
+            rows, hidden_dim, hc_mult, lowrank, total_m, streams_f32, (const half*)sublayer_out_f16, prev_post_f32);
+        return l2_err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    }
+
+    // rows=2..16: 1-pass apply+RMSNorm+INT8 quant ONCE per (h, r), then multi-row down (1x down_i8 read per 8 rows) + up.
+    dim3 norm_grid((unsigned)hc_mult, (unsigned)rows, 1u);
+    cudaError_t n_err = ((hidden_dim >> 7) <= 16)
+        ? launch_kernel_pdl(
+            gr_apply_norm_quant_int8_decode_singlepass_kernel<256>, norm_grid, dim3(256), 0, cu_stream,
+            streams_f32, (const half*)sublayer_out_f16, prev_post_f32,
+            (const half*)next_hc_norm_w, hidden_dim, hc_mult, rms_eps, bufs)
+        : launch_kernel_pdl(
+            gr_apply_norm_quant_int8_decode_singlepass_kernel<512>, norm_grid, dim3(512), 0, cu_stream,
+            streams_f32, (const half*)sublayer_out_f16, prev_post_f32,
+            (const half*)next_hc_norm_w, hidden_dim, hc_mult, rms_eps, bufs);
+    if (n_err != cudaSuccess) return ES_ERR_CUDA;
+
+    auto launch_down_up = [&](auto r_tile_tag) -> es_status_t {
+        constexpr int RT = decltype(r_tile_tag)::value;
+        dim3 splitk_grid((unsigned)((total_m + 3) / 4), (unsigned)GR_INT8_SPLIT_K, (unsigned)((rows + RT - 1) / RT));
+        cudaError_t d_err = launch_kernel_pdl(
+            gr_mix_down_int8_splitk_v2_kernel<RT, GR_INT8_SPLIT_K, EXACT_INJECT_F16>, splitk_grid, dim3(128), 0, cu_stream,
+            down_i8, (const half*)down_sc, inject_i8, (const half*)inject_sc,
+            rows, (int32_t)k_hc, lowrank, total_m, bufs, (const half*)inject_f16);
+        if (d_err != cudaSuccess) return ES_ERR_CUDA;
+        dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)((rows + RT - 1) / RT), 1u);
+        cudaError_t u_err = launch_kernel_pdl(
+            gr_mix_up_int8_decode_v2_kernel<RT, 512, GR_INT8_SPLIT_K, false>, up_grid, dim3(128), 0, cu_stream,
+            up_i8, (const half*)up_sc, (const half*)nullptr, (const float*)bufs.down_partials,
+            post_out, (float*)dots_f32, bufs.inject_f32, (const half*)bufs.norm_s_f16, (half*)mixed_f16,
+            rows, hidden_dim, hc_mult, lowrank, total_m,
+            (float*)nullptr, (const half*)nullptr, (const float*)nullptr);
+        return u_err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    };
+    if (rows == 2) return launch_down_up(std::integral_constant<int, 2>{});
+    if (rows <= 4) return launch_down_up(std::integral_constant<int, 4>{});
+    return launch_down_up(std::integral_constant<int, 8>{});
 }
 
 }  // namespace
@@ -1974,72 +2072,21 @@ es_status_t es_gr_apply_down_up_int8_f32(
         hidden_dim <= 0 || hc_mult <= 0 || lowrank <= 0) {
         return ES_ERR_INVALID_ARG;
     }
-    if (inject_i8 && post_out && !inject_sc) {
-        return ES_ERR_INVALID_ARG;
-    }
+    if (inject_i8 && post_out && !inject_sc) return ES_ERR_INVALID_ARG;
     if (rows <= 0) return ES_OK;
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
     int32_t total_m = lowrank + (inject_i8 && post_out ? hc_mult : 0);
     int64_t k_hc = (int64_t)hc_mult * hidden_dim;
 
-    if (rows >= 1 && rows <= GR_FUSED_VERIFY_MAX_ROWS &&
-        hc_mult == GR_INT8_SPLIT_K &&
-        (hidden_dim & 127) == 0 &&
-        hidden_dim <= 2560 &&
-        k_hc <= GR_DECODE_MAX_K &&
-        lowrank <= 512 &&
-        total_m <= GR_DECODE_MAX_M)
+    if (rows >= 1 && rows <= GR_FUSED_VERIFY_MAX_ROWS && hc_mult == GR_INT8_SPLIT_K &&
+        (hidden_dim & 127) == 0 && hidden_dim <= 2560 && k_hc <= GR_DECODE_MAX_K &&
+        lowrank <= 512 && total_m <= GR_DECODE_MAX_M)
     {
-        GrStaticBufs bufs = (rows <= GR_SMALL_MAX_ROWS) ? get_gr_static_bufs() : get_gr_verify16_bufs();
-        cudaError_t l1_err = cudaSuccess;
-        if (hidden_dim <= 2048) {
-            const int32_t n_down_blocks = (total_m + 7) / 8;
-            dim3 l1_grid((unsigned)n_down_blocks, (unsigned)hc_mult, (unsigned)rows);
-            l1_err = launch_kernel_pdl(
-                gr_apply_norm_down_int8_pdl_kernel<256, false>, l1_grid, dim3(256), 0, cu_stream,
-                streams_f32, (const half*)sublayer_out_f16, prev_post_f32,
-                (const half*)next_hc_norm_w,
-                down_i8, (const half*)down_sc,
-                inject_i8, (const half*)inject_sc, (const half*)nullptr,
-                rms_eps, hidden_dim, hc_mult, lowrank, total_m, bufs);
-        } else {
-            const int32_t n_down_blocks = (total_m + 9) / 10;
-            dim3 l1_grid((unsigned)n_down_blocks, (unsigned)hc_mult, (unsigned)rows);
-            l1_err = launch_kernel_pdl(
-                gr_apply_norm_down_int8_pdl_kernel<320, false>, l1_grid, dim3(320), 0, cu_stream,
-                streams_f32, (const half*)sublayer_out_f16, prev_post_f32,
-                (const half*)next_hc_norm_w,
-                down_i8, (const half*)down_sc,
-                inject_i8, (const half*)inject_sc, (const half*)nullptr,
-                rms_eps, hidden_dim, hc_mult, lowrank, total_m, bufs);
-        }
-        if (l1_err != cudaSuccess) return ES_ERR_CUDA;
-
-        auto launch_up_fused = [&](auto r_tile_tag) -> cudaError_t {
-            constexpr int RT = decltype(r_tile_tag)::value;
-            dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)((rows + RT - 1) / RT), 1u);
-            return launch_kernel_pdl(
-                gr_mix_up_int8_decode_v2_kernel<RT, 512, GR_INT8_SPLIT_K, true>, up_grid, dim3(128), 0, cu_stream,
-                up_i8, (const half*)up_sc,
-                (const half*)nullptr, (const float*)bufs.down_partials,
-                post_out, (float*)dots_f32, bufs.inject_f32,
-                (const half*)bufs.norm_s_f16,
-                (half*)mixed_f16,
-                rows, hidden_dim, hc_mult, lowrank, total_m,
-                streams_f32, (const half*)sublayer_out_f16, prev_post_f32);
-        };
-        cudaError_t l2_err = cudaSuccess;
-        if (rows == 1) {
-            l2_err = launch_up_fused(std::integral_constant<int, 1>{});
-        } else if (rows == 2) {
-            l2_err = launch_up_fused(std::integral_constant<int, 2>{});
-        } else if (rows <= 4) {
-            l2_err = launch_up_fused(std::integral_constant<int, 4>{});
-        } else {
-            l2_err = launch_up_fused(std::integral_constant<int, 8>{});
-        }
-        return l2_err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+        return gr_apply_down_up_fast_impl<false>(
+            streams_f32, sublayer_out_f16, prev_post_f32, next_hc_norm_w,
+            down_i8, down_sc, up_i8, up_sc, inject_i8, inject_sc, nullptr,
+            rms_eps, post_out, mixed_f16, dots_f32, rows, hidden_dim, hc_mult, lowrank, total_m, cu_stream);
     }
 
     es_status_t st = es_gr_apply_and_norm_quant_int8_f32(
@@ -2074,63 +2121,14 @@ es_status_t es_gr_apply_down_up_int8_f16inj_f32(
     int32_t total_m = lowrank + (do_post ? hc_mult : 0);
     int64_t k_hc = (int64_t)hc_mult * hidden_dim;
 
-    if (rows >= 1 && rows <= GR_FUSED_VERIFY_MAX_ROWS &&
-        hc_mult == GR_INT8_SPLIT_K &&
-        (hidden_dim & 127) == 0 &&
-        hidden_dim <= 2560 &&
-        k_hc <= GR_DECODE_MAX_K &&
-        lowrank <= 512 &&
-        total_m <= GR_DECODE_MAX_M)
+    if (rows >= 1 && rows <= GR_FUSED_VERIFY_MAX_ROWS && hc_mult == GR_INT8_SPLIT_K &&
+        (hidden_dim & 127) == 0 && hidden_dim <= 2560 && k_hc <= GR_DECODE_MAX_K &&
+        lowrank <= 512 && total_m <= GR_DECODE_MAX_M)
     {
-        GrStaticBufs bufs = (rows <= GR_SMALL_MAX_ROWS) ? get_gr_static_bufs() : get_gr_verify16_bufs();
-        cudaError_t l1_err = cudaSuccess;
-        if (hidden_dim <= 2048) {
-            const int32_t n_down_blocks = (total_m + 7) / 8;
-            dim3 l1_grid((unsigned)n_down_blocks, (unsigned)hc_mult, (unsigned)rows);
-            l1_err = launch_kernel_pdl(
-                gr_apply_norm_down_int8_pdl_kernel<256, true>, l1_grid, dim3(256), 0, cu_stream,
-                streams_f32, (const half*)sublayer_out_f16, prev_post_f32,
-                (const half*)next_hc_norm_w,
-                down_i8, (const half*)down_sc,
-                (const int8_t*)nullptr, (const half*)nullptr, (const half*)inject_f16,
-                rms_eps, hidden_dim, hc_mult, lowrank, total_m, bufs);
-        } else {
-            const int32_t n_down_blocks = (total_m + 9) / 10;
-            dim3 l1_grid((unsigned)n_down_blocks, (unsigned)hc_mult, (unsigned)rows);
-            l1_err = launch_kernel_pdl(
-                gr_apply_norm_down_int8_pdl_kernel<320, true>, l1_grid, dim3(320), 0, cu_stream,
-                streams_f32, (const half*)sublayer_out_f16, prev_post_f32,
-                (const half*)next_hc_norm_w,
-                down_i8, (const half*)down_sc,
-                (const int8_t*)nullptr, (const half*)nullptr, (const half*)inject_f16,
-                rms_eps, hidden_dim, hc_mult, lowrank, total_m, bufs);
-        }
-        if (l1_err != cudaSuccess) return ES_ERR_CUDA;
-
-        auto launch_up_fused = [&](auto r_tile_tag) -> cudaError_t {
-            constexpr int RT = decltype(r_tile_tag)::value;
-            dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)((rows + RT - 1) / RT), 1u);
-            return launch_kernel_pdl(
-                gr_mix_up_int8_decode_v2_kernel<RT, 512, GR_INT8_SPLIT_K, true>, up_grid, dim3(128), 0, cu_stream,
-                up_i8, (const half*)up_sc,
-                (const half*)nullptr, (const float*)bufs.down_partials,
-                post_out, (float*)dots_f32, bufs.inject_f32,
-                (const half*)bufs.norm_s_f16,
-                (half*)mixed_f16,
-                rows, hidden_dim, hc_mult, lowrank, total_m,
-                streams_f32, (const half*)sublayer_out_f16, prev_post_f32);
-        };
-        cudaError_t l2_err = cudaSuccess;
-        if (rows == 1) {
-            l2_err = launch_up_fused(std::integral_constant<int, 1>{});
-        } else if (rows == 2) {
-            l2_err = launch_up_fused(std::integral_constant<int, 2>{});
-        } else if (rows <= 4) {
-            l2_err = launch_up_fused(std::integral_constant<int, 4>{});
-        } else {
-            l2_err = launch_up_fused(std::integral_constant<int, 8>{});
-        }
-        return l2_err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+        return gr_apply_down_up_fast_impl<true>(
+            streams_f32, sublayer_out_f16, prev_post_f32, next_hc_norm_w,
+            down_i8, down_sc, up_i8, up_sc, nullptr, nullptr, inject_f16,
+            rms_eps, post_out, mixed_f16, dots_f32, rows, hidden_dim, hc_mult, lowrank, total_m, cu_stream);
     }
 
     es_status_t st = es_gr_apply_and_norm_quant_int8_f32(

@@ -355,9 +355,7 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	merge := if vcfg.spatial_merge_size > 0 { vcfg.spatial_merge_size } else { 2 }
 	factor := ps * merge
 	eff_min, eff_max := effective_min_max_pixels(vcfg)
-	new_h, new_w := qwen2_smart_resize(img.height, img.width, factor, eff_min, eff_max) or {
-		factor, factor
-	}
+	new_h, new_w := qwen2_smart_resize(img.height, img.width, factor, eff_min, eff_max)!
 	grid_t := 1
 	grid_h := new_h / ps
 	grid_w := new_w / ps
@@ -401,7 +399,7 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 		}
 	}
 	if !gpu_patchified {
-		patches_f16, _, _, _ := preprocess_qwen3_vl_image(img, vcfg)
+		patches_f16, _, _, _ := preprocess_qwen3_vl_image(img, vcfg)!
 		patch_content_key = vision_patch_f16_content_hash(grid_h, grid_w, patches_f16)
 		if cached_enc := ve.encoder_cache.get(patch_content_key) {
 			ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, cached_enc)

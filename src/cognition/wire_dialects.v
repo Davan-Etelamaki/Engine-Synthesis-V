@@ -70,10 +70,9 @@ pub fn detect_wire_dialect(raw string) WireDialect {
 	if raw.contains('[TOOL_CALLS]') || raw.contains('[THINK]') {
 		return .mistral
 	}
-	if raw.contains('<|thought|>') || raw.contains('call:') {
-		if raw.contains('<|thought|>') || (raw.contains('call:') && raw.contains('{') && raw.contains('}')) {
-			return .atem_gemma
-		}
+	if raw.contains('<|thought|>') || raw.contains('<|tool_call>') || raw.contains('<tool_call|>')
+		|| raw.contains('<|"|>') || has_gemma_call_opener(raw) {
+		return .atem_gemma
 	}
 	if raw.contains('<|tool_call|>') || raw.contains('<reasoning>') {
 		return .pipe_tool
@@ -252,49 +251,235 @@ fn translate_mistral(raw string) (string, int) {
 	return out, calls
 }
 
+fn has_gemma_call_opener(raw string) bool {
+	mut pos := 0
+	for {
+		idx := raw.index_after('call:', pos) or { return false }
+		brace := raw.index_after('{', idx + 5) or { return false }
+		name := raw[idx + 5..brace].trim_space()
+		if name.len > 0 && !name.contains(' ') && !name.contains('\n') && !name.contains('<') {
+			return true
+		}
+		pos = idx + 5
+	}
+	return false
+}
+
+struct GemmaParser {
+	src string
+mut:
+	pos int
+}
+
+fn (mut p GemmaParser) skip_ws() {
+	for p.pos < p.src.len {
+		ch := p.src[p.pos]
+		if ch == ` ` || ch == `\t` || ch == `\n` || ch == `\r` {
+			p.pos++
+		} else {
+			break
+		}
+	}
+}
+
+fn (p &GemmaParser) at_wrapper_end() bool {
+	return p.pos < p.src.len && p.src[p.pos..].starts_with('<tool_call|>')
+}
+
+fn (mut p GemmaParser) parse_string() string {
+	if p.src[p.pos..].starts_with('<|"|>') {
+		p.pos += 5
+		start := p.pos
+		if end := p.src.index_after('<|"|>', start) {
+			p.pos = end + 5
+			return p.src[start..end]
+		}
+		// Unclosed EOF recovery: stop before `<tool_call|>` if present.
+		if wend := p.src.index_after('<tool_call|>', start) {
+			p.pos = wend
+			return p.src[start..wend]
+		}
+		p.pos = p.src.len
+		return p.src[start..]
+	}
+	quote := p.src[p.pos]
+	p.pos++
+	mut sb := strings.new_builder(32)
+	for p.pos < p.src.len {
+		ch := p.src[p.pos]
+		if ch == `\\` && p.pos + 1 < p.src.len {
+			nxt := p.src[p.pos + 1]
+			match nxt {
+				`n` { sb.write_u8(`\n`) }
+				`r` { sb.write_u8(`\r`) }
+				`t` { sb.write_u8(`\t`) }
+				else { sb.write_u8(nxt) }
+			}
+			p.pos += 2
+			continue
+		}
+		if ch == quote {
+			p.pos++
+			break
+		}
+		sb.write_u8(ch)
+		p.pos++
+	}
+	return sb.str()
+}
+
+fn (mut p GemmaParser) parse_key() string {
+	p.skip_ws()
+	if p.pos >= p.src.len || p.at_wrapper_end() {
+		return ''
+	}
+	if p.src[p.pos..].starts_with('<|"|>') || p.src[p.pos] == `"` || p.src[p.pos] == `'` {
+		return p.parse_string()
+	}
+	start := p.pos
+	for p.pos < p.src.len && !p.at_wrapper_end() {
+		ch := p.src[p.pos]
+		if ch == `:` || ch == `,` || ch == `}` || ch == `]` || ch == ` ` || ch == `\t`
+			|| ch == `\n` || ch == `\r` {
+			break
+		}
+		p.pos++
+	}
+	return p.src[start..p.pos].trim_space()
+}
+
+fn (mut p GemmaParser) parse_value() string {
+	p.skip_ws()
+	if p.pos >= p.src.len || p.at_wrapper_end() {
+		return 'null'
+	}
+	if p.src[p.pos..].starts_with('<|"|>') || p.src[p.pos] == `"` || p.src[p.pos] == `'` {
+		return wire_json_escape(p.parse_string())
+	}
+	if p.src[p.pos] == `{` {
+		return p.parse_object()
+	}
+	if p.src[p.pos] == `[` {
+		return p.parse_array()
+	}
+	start := p.pos
+	for p.pos < p.src.len && !p.at_wrapper_end() {
+		ch := p.src[p.pos]
+		if ch == `,` || ch == `}` || ch == `]` || ch == `\n` || ch == `\r` {
+			break
+		}
+		p.pos++
+	}
+	tok := p.src[start..p.pos].trim_space()
+	if tok.len == 0 {
+		return 'null'
+	}
+	if tok == 'true' || tok == 'false' || tok == 'null' || wire_is_number(tok) {
+		return tok
+	}
+	return wire_json_escape(tok)
+}
+
+fn (mut p GemmaParser) parse_object() string {
+	if p.pos < p.src.len && p.src[p.pos] == `{` {
+		p.pos++
+	}
+	mut sb := strings.new_builder(64)
+	sb.write_u8(`{`)
+	mut count := 0
+	for p.pos < p.src.len {
+		p.skip_ws()
+		if p.pos >= p.src.len || p.at_wrapper_end() {
+			break
+		}
+		if p.src[p.pos] == `}` {
+			p.pos++
+			break
+		}
+		if p.src[p.pos] == `,` {
+			p.pos++
+			continue
+		}
+		k := p.parse_key()
+		p.skip_ws()
+		if k.len == 0 {
+			if p.pos < p.src.len && !p.at_wrapper_end() {
+				p.pos++
+			}
+			continue
+		}
+		mut v_json := 'null'
+		if p.pos < p.src.len && p.src[p.pos] == `:` {
+			p.pos++
+			v_json = p.parse_value()
+		}
+		if count > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_string(wire_json_escape(k))
+		sb.write_u8(`:`)
+		sb.write_string(v_json)
+		count++
+	}
+	sb.write_u8(`}`)
+	return sb.str()
+}
+
+fn (mut p GemmaParser) parse_array() string {
+	if p.pos < p.src.len && p.src[p.pos] == `[` {
+		p.pos++
+	}
+	mut sb := strings.new_builder(32)
+	sb.write_u8(`[`)
+	mut count := 0
+	for p.pos < p.src.len {
+		p.skip_ws()
+		if p.pos >= p.src.len || p.at_wrapper_end() {
+			break
+		}
+		if p.src[p.pos] == `]` {
+			p.pos++
+			break
+		}
+		if p.src[p.pos] == `,` {
+			p.pos++
+			continue
+		}
+		v_json := p.parse_value()
+		if count > 0 {
+			sb.write_u8(`,`)
+		}
+		sb.write_string(v_json)
+		count++
+	}
+	sb.write_u8(`]`)
+	return sb.str()
+}
+
 fn translate_atem_gemma(raw string) (string, int) {
 	mut out := raw.replace('<|thought|>', '<think>').replace('<|/thought|>', '</think>')
 	mut calls := 0
+	mut scan_pos := 0
 	for {
-		idx := out.index('call:') or { break }
+		idx := out.index_after('call:', scan_pos) or { break }
 		brace := out.index_after('{', idx + 5) or { break }
 		name := out[idx + 5..brace].trim_space()
-		if name.len == 0 || name.contains(' ') || name.contains('\n') {
-			break
+		if name.len == 0 || name.contains(' ') || name.contains('\n') || name.contains('<') {
+			scan_pos = idx + 5
+			continue
 		}
-		mut depth := 0
-		mut end_b := -1
-		for i := brace; i < out.len; i++ {
-			if out[i] == `{` {
-				depth++
-			} else if out[i] == `}` {
-				depth--
-				if depth == 0 {
-					end_b = i
-					break
-				}
-			}
+		mut gp := GemmaParser{
+			src: out
+			pos: brace
 		}
-		if end_b < 0 {
-			break
-		}
-		inner := out[brace + 1..end_b].trim_space()
-		mut params := map[string]string{}
-		if inner.len > 0 {
-			for part in inner.split(',') {
-				if colon := part.index(':') {
-					k := part[..colon].trim_space().trim('"\'')
-					v := part[colon + 1..].trim_space().trim('"\'')
-					if k.len > 0 {
-						params[k] = v
-					}
-				}
-			}
-		}
-		repl := wire_build_tool_call_tag(name, wire_map_to_json(params))
-		out = out[..idx] + repl + out[end_b + 1..]
+		args_json := gp.parse_object()
+		end_pos := gp.pos
+		repl := wire_build_tool_call_tag(name, args_json)
+		out = out[..idx] + repl + out[end_pos..]
+		scan_pos = idx + repl.len
 		calls++
 	}
+	out = out.replace('<|tool_call>', '').replace('<tool_call|>', '')
 	return out, calls
 }
 

@@ -375,7 +375,7 @@ fn test_bpe_split_multibyte_utf8_incremental_stream_decoder() {
 		step_index:    2
 	}, detok)
 	assert fr2.finished
-	assert fr2.content.len == 2 // flushed held bytes at EOF
+	assert fr2.content.len == 0 // incomplete trailing UTF-8 bytes dropped on length truncation (no trailing U+FFFD)
 }
 
 // ============================================================================

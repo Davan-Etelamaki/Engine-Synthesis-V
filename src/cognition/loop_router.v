@@ -428,7 +428,7 @@ pub fn effort_to_budget_tokens(effort string) (int, bool) {
 	}
 }
 
-fn clamp_thinking_budget_for_max_tokens(budget int, max_tokens int, explicit_reserve int) int {
+pub fn clamp_thinking_budget_for_max_tokens(budget int, max_tokens int, explicit_reserve int) int {
 	if budget <= 0 || max_tokens <= 0 {
 		return budget
 	}

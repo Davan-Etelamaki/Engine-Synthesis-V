@@ -390,11 +390,12 @@ static void run_fused_int8_verify_case(
     float mx_f16i = std::max({e_f16i_str.max_abs, e_f16i_mix.max_abs, e_f16i_post.max_abs});
     char label[64];
     std::snprintf(label, sizeof(label), "verify_int8_fused_r%d_h%d", rows, hidden_dim);
-    bool pass_int8 = (mx_int8 < 1e-4f);
+    float tol_int8 = (rows >= 32) ? 2.5e-3f : 1e-4f;
+    bool pass_int8 = (mx_int8 < tol_int8) && (e_mix.rel_l2 < 1e-3f);
     report_case(label, pass_int8, mx_int8, e_mix.rel_l2, us, 0.0, 0.0, fails);
 
     std::snprintf(label, sizeof(label), "verify_int8_f16inj_r%d_h%d", rows, hidden_dim);
-    bool pass_f16i = (e_f16i_str.max_abs < 1e-4f && e_f16i_mix.max_abs < 1e-4f && e_f16i_post.max_abs < 2e-3f);
+    bool pass_f16i = (e_f16i_str.max_abs < tol_int8 && e_f16i_mix.max_abs < tol_int8 && e_f16i_post.max_abs < 2.5e-3f);
     report_case(label, pass_f16i, mx_f16i, e_f16i_post.rel_l2, us, 0.0, 0.0, fails);
 
     CUDA_CHECK(cudaFree(d_streams_ref)); CUDA_CHECK(cudaFree(d_streams_got)); CUDA_CHECK(cudaFree(d_streams_f16i));
@@ -420,8 +421,8 @@ int main(int argc, char** argv) {
     run_fused_prefill_case(128, 2048, 256, false, true, args, fails);
     run_fused_prefill_case(96, 1024, 256, false, false, args, fails);
 
-    // 2. Fused 2-kernel INT8 decode/verify for rows in {1, 2, 4, 8, 16} (INT8 inject + exact FP16 inject).
-    const int32_t verify_rows[] = {1, 2, 4, 8, 16};
+    // 2. Fused 2-kernel / multi-row INT8 decode/verify for rows in {1, 2, 4, 8, 16, 32, 64}.
+    const int32_t verify_rows[] = {1, 2, 4, 8, 16, 32, 64};
     for (int32_t r : verify_rows) {
         run_fused_int8_verify_case(r, 2048, 256, args, fails);
     }

@@ -434,3 +434,31 @@ pub fn union_tri_proposers(neural DraftCandidate, suffix DraftCandidate, session
 		bypass_gpu_drafter: false
 	}
 }
+
+// splice_virtual_tail_suffix extends a neural draft spine (e.g. DFlash2 drafts) by querying
+// consensus scaffold and suffix matches on the virtual tail `[context, neural_draft...]`,
+// up to verify bucket 15 or 31.
+pub fn splice_virtual_tail_suffix(context []u32, neural_draft []u32, sam &ReplaySAM, max_total int) []u32 {
+	if neural_draft.len == 0 || sam.tokens.len < 8 {
+		return neural_draft
+	}
+	cap_w := if max_total >= 15 { 15 } else { max_total }
+	if cap_w <= neural_draft.len {
+		return neural_draft
+	}
+	ctx_take := if context.len > 32 { 32 } else { context.len }
+	mut vtail := []u32{cap: ctx_take + cap_w}
+	if ctx_take > 0 {
+		vtail << context[context.len - ctx_take..]
+	}
+	vtail << neural_draft
+	rem := cap_w - neural_draft.len
+	ext := sam.match_consensus(vtail, rem)
+	if ext.len < 4 {
+		return neural_draft
+	}
+	mut out := []u32{cap: neural_draft.len + ext.len}
+	out << neural_draft
+	out << ext
+	return out
+}

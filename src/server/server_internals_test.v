@@ -4,6 +4,7 @@ import config
 import json2
 import kv
 import math
+import model
 import net.http
 import time
 import tokenizer
@@ -594,4 +595,139 @@ fn test_batch_spec_lane_verify_bsz2_and_bsz4() {
 	assert da0 == 0 && dn0 == u32(77) && !ds0 && dk0 == i32(1)
 	da1, dn1, ds1, dk1 := verify_batch_spec_lane(res_dec, 1, 1, []u32{}, 0, stop_ids)
 	assert da1 == 0 && dn1 == u32(2) && ds1 && dk1 == i32(1)
+}
+
+fn test_r8_w1_numeric_parsing_extra_body_and_thinking_budget() {
+	// parse_finite_f32_any: numeric strings trimmed, NaN/Inf/invalid rejected.
+	assert (parse_finite_f32_any(json2.Any(' 0.75 ')) or { -1.0 }) == f32(0.75)
+	assert parse_finite_f32_any(json2.Any('nan')) == none
+	assert parse_finite_f32_any(json2.Any('inf')) == none
+	assert parse_finite_f32_any(json2.Any('-inf')) == none
+	assert parse_finite_f32_any(json2.Any('not_a_num')) == none
+	assert parse_finite_f32_any(json2.Any(math.nan())) == none
+	assert parse_finite_f32_any(json2.Any(math.inf(1))) == none
+
+	// parse_strict_int_any: exact int strings accepted, floats/invalid rejected.
+	assert (parse_strict_int_any(json2.Any(' 128 ')) or { -1 }) == 128
+	assert parse_strict_int_any(json2.Any('12.5')) == none
+	assert parse_strict_int_any(json2.Any('abc')) == none
+	assert parse_strict_int_any(json2.Any(12.5)) == none
+
+	// parse_sampler_params: invalid strings don't zero out defaults; max_new_tokens works.
+	pm := decode_json_object('{"temperature":"bad","top_p":" 0.9 ","max_new_tokens":"256"}') or {
+		panic(err)
+	}
+	sp := parse_sampler_params(pm)
+	assert sp.temperature == f32(0.8) // preserved default instead of zeroing
+	assert sp.top_p == f32(0.9)
+	assert sp.max_tokens == 256
+
+	// unpack_extra_body + chat_template_kwargs.{enable_thinking,preserve_thinking}.
+	raw_eb := decode_json_object('{"model":"m","extra_body":{"chat_template_kwargs":{"enable_thinking":false,"preserve_thinking":true},"max_new_tokens":"64"}}') or {
+		panic(err)
+	}
+	unpacked := unpack_extra_body(raw_eb)
+	en, en_exp, pres := resolve_thinking_template_flags(unpacked, true)
+	assert !en && en_exp && pres
+	assert parse_sampler_params(unpacked).max_tokens == 64
+
+	// resolve_thinking_budget_controller: effort -> budget_tokens + max_tokens clamp + off/disabled.
+	has_high, ctrl_high := resolve_thinking_budget_controller(0, 'high', 32768, -1.0, true)
+	assert has_high && ctrl_high.budget_tokens == 12288
+	has_clamped, ctrl_clamped := resolve_thinking_budget_controller(0, 'high', 512, -1.0, true)
+	assert has_clamped && ctrl_clamped.budget_tokens == 384 // 512 - 128 answer reserve
+	has_min, ctrl_min := resolve_thinking_budget_controller(0, 'minimal', 4096, -1.0, true)
+	assert has_min && ctrl_min.budget_tokens == 256
+	has_off, ctrl_off := resolve_thinking_budget_controller(0, 'off', 4096, -1.0, true)
+	assert has_off && ctrl_off.budget_tokens == 0
+	has_dis, ctrl_dis := resolve_thinking_budget_controller(0, 'disabled', 4096, -1.0, true)
+	assert has_dis && ctrl_dis.budget_tokens == 0
+}
+
+fn test_r8_w1_responses_gbnf_numeric_strings_and_eof_fc_closure() {
+	_, mut h := si_new_handler()
+
+	// Numeric strings on /v1/responses & GBNF compiled from text.format.
+	rm := decode_json_object('{"input":"hi","temperature":"0.5","top_p":"0.9","max_output_tokens":"64","text":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}}}') or {
+		panic(err)
+	}
+	prep := h.prepare_responses_prompt(rm, none, false) or { panic(err) }
+	assert prep.params.temperature == f32(0.5)
+	assert prep.params.top_p == f32(0.9)
+	assert prep.params.max_tokens == 64
+	assert prep.fwd_extras.grammar_src.len > 0
+
+	// Numeric string on /v1/completions max_tokens accepted.
+	cm := decode_json_object('{"prompt":"hi","max_tokens":"0"}') or { panic(err) }
+	zmt := parse_completions_zero_max_tokens(cm) or { panic(err) }
+	assert zmt
+
+	// Streaming /v1/responses closes active function_call item on EOF.
+	mut st := ResponsesStreamState{
+		tc_streaming: true
+		tc_id:        'fc_1'
+		tc_call_id:   'call_1'
+		tc_name:      'lookup'
+		tc_cur_key:   'q'
+	}
+	st.tc_args_sb.write_string('{"q":"abc')
+	mut ev_box := &SseEmitState{}
+	ok := st.close_active_item(fn [mut ev_box] (ev_type string, payload string) bool {
+		ev_box.text_sb.write_string('${ev_type}|${payload}\n')
+		return true
+	}, 'incomplete')
+	assert ok
+	assert !st.tc_streaming
+	ev_out := ev_box.text_sb.str()
+	assert ev_out.contains('response.function_call_arguments.delta|')
+	assert ev_out.contains('response.function_call_arguments.done|')
+	assert ev_out.contains('response.output_item.done|')
+	assert st.completed_items.len == 1 && st.completed_items[0].contains('"status":"incomplete"')
+
+	// Streamed chat tool arg pair applies normalize_tool_args_json schema coercion.
+	schema := '{"type":"object","properties":{"limit":{"type":"integer"},"exact":{"type":"boolean"}}}'
+	assert format_streamed_tool_arg_pair('limit', '10', schema, false) == '"limit":10'
+	assert format_streamed_tool_arg_pair('exact', 'true', schema, true) == ',"exact":true'
+}
+
+fn test_r8_w1_input_utf8_leave_out_images_and_truncation_auto() {
+	// Input-side UTF-8 sanitization in parse_messages_with_media_validated.
+	bad_str := [u8(`o`), `k`, 0xFF, 0xFE].bytestr()
+	mut req_m := map[string]json2.Any{}
+	mut msg_m := map[string]json2.Any{}
+	msg_m['role'] = json2.Any('user')
+	msg_m['content'] = json2.Any(bad_str)
+	req_m['messages'] = json2.Any([json2.Any(msg_m)])
+	msgs, _ := parse_messages_with_media_validated(req_m) or { panic(err) }
+	assert msgs.len == 1
+	assert msgs[0].content.starts_with('ok')
+	assert !msgs[0].content.bytes().contains(u8(0xFF))
+
+	// apply_leave_out_image_eviction drops oldest image span and shifts surviving start_pos.
+	// Layout: [1, 2, v_start(100), img0(101,102,103), v_end(104), 3, v_start(100), img1(201,202,203), v_end(104), 4]
+	toks := [u32(1), 2, 100, 101, 102, 103, 104, 3, 100, 201, 202, 203, 104, 4]
+	spans := [
+		model.ImageEmbedSpan{ start_pos: 3, num_tokens: 3, img_hash: 11 },
+		model.ImageEmbedSpan{ start_pos: 9, num_tokens: 3, img_hash: 22 },
+	]
+	new_toks, new_spans := apply_leave_out_image_eviction(toks, spans, 0, 10)
+	assert new_spans.len == 1
+	assert new_spans[0].img_hash == 22
+	assert new_spans[0].start_pos == 4 // shifted down by 5 tokens of evicted span 0
+	assert new_toks.len == 9
+
+	// prune_oversized_tool_outputs_for_budget trims head+tail of oversized tool outputs.
+	big_tool := 'HEAD_MARKER_' + 'x'.repeat(2000) + '_TAIL_MARKER'
+	in_msgs := [
+		tokenizer.ChatMessage{ role: 'user', content: 'analyze' },
+		tokenizer.ChatMessage{ role: 'tool', content: big_tool, tool_call_id: 'c1' },
+	]
+	pruned, changed := prune_oversized_tool_outputs_for_budget(in_msgs, 600, fn (s string) []u32 {
+		return []u32{len: s.len}
+	})
+	assert changed
+	assert pruned[1].content.len < big_tool.len
+	assert pruned[1].content.starts_with('HEAD_MARKER_')
+	assert pruned[1].content.ends_with('_TAIL_MARKER')
+	assert pruned[1].content.contains('...[truncated ')
 }

@@ -2557,3 +2557,38 @@ fn test_d9_06_residency_hot_swap_vram_conductor_and_default_hosts_hygiene() {
 	sabotaged := "const DEFAULT_HOSTS = [['this engine', ''], ['bad', 'http://example.invalid:8888']];"
 	assert !validate_default_hosts_clean(sabotaged)
 }
+
+fn test_stop_clipper_flush_complete_utf8_on_length() {
+	// 4-byte emoji U+1F600 = F0 9F 98 80; feed ASCII + first 2 bytes of emoji, then length-finish.
+	mut c := new_stop_clipper(['END'])
+	partial := [u8(`h`), `i`, 0xF0, 0x9F].bytestr()
+	emitted := c.feed(partial)
+	assert emitted == 'hi'
+	assert c.flush_complete_utf8() == ''
+
+	// StreamDecoder.on_step drops incomplete UTF-8 tail when finish_reason == "length".
+	mut dec := new_stream_decoder(1, []string{})
+	fr := dec.on_step(StepOutput{
+		job_id:        1
+		step_index:    1
+		new_tokens:    [u32(1)]
+		finished:      true
+		finish_reason: 'length'
+	}, fn (_ []u32) string {
+		return [u8(`o`), `k`, 0xE2, 0x82].bytestr()
+	})
+	assert fr.finished
+	assert fr.finish_reason == 'length'
+	assert fr.content == 'ok'
+}
+
+fn test_context_budget_reasoning_effort_sync() {
+	b_dis := compute_request_context_budget(RequestBudgetInput{ prompt_tokens: 100, reasoning_effort: 'disabled' })
+	assert b_dis.effective_max_output == 2048
+	b_min := compute_request_context_budget(RequestBudgetInput{ prompt_tokens: 100, reasoning_effort: 'minimal' })
+	assert b_min.effective_max_output == 512
+	b_high := compute_request_context_budget(RequestBudgetInput{ prompt_tokens: 100, reasoning_effort: 'high' })
+	assert b_high.effective_max_output == 8192
+	b_max := compute_request_context_budget(RequestBudgetInput{ prompt_tokens: 100, reasoning_effort: 'max' })
+	assert b_max.effective_max_output == 32768
+}

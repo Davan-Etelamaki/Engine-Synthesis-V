@@ -1,5 +1,8 @@
 module cognition
 
+import math
+import tokenizer
+
 fn test_stream_parser_literal_tool_call_prose_streams_during_feed() {
 	// Single-chunk literal `<tool_call>` followed by non-XML/non-JSON prose must
 	// stream immediately as `content` during `feed()`, not buffer until `flush()`.
@@ -546,4 +549,170 @@ fn test_find_valid_param_close_rejects_partial_tag_without_allow_eof() {
 	idx_full, len_full := find_valid_param_close_with_len(full, true, false)
 	assert idx_full == 18
 	assert len_full == 12
+}
+
+fn test_stream_parser_markdown_code_fence_and_inline_backtick_masking() {
+	// 1. Fenced code block containing <tool_call> and <function=> must stay plain content,
+	// including when the ``` fence straddles a chunk boundary (` `` ` + `` ` ``).
+	sample := 'Example:\n```\n<tool_call>{"name":"fake","arguments":{"a":1}}</tool_call>\n<function=fake2><parameter=x>1</parameter></function>\n```\nNow real:\n<tool_call>{"name":"real","arguments":{"k":"v"}}</tool_call>'
+	for step in [sample.len, 7, 2, 1] {
+		mut p := StreamParser{
+			has_tools: true
+		}
+		mut content := ''
+		mut calls := []ParsedToolCall{}
+		for i := 0; i < sample.len; i += step {
+			end := if i + step < sample.len { i + step } else { sample.len }
+			for d in p.feed(sample[i..end]) {
+				content += d.content
+				if tc := d.tool_call {
+					calls << tc
+				}
+			}
+		}
+		for d in p.flush() {
+			content += d.content
+			if tc := d.tool_call {
+				calls << tc
+			}
+		}
+		assert calls.len == 1, 'step=${step} expected 1 real call, got ${calls.len}'
+		assert calls[0].name == 'real'
+		assert calls[0].args['k'] == 'v'
+		assert content.contains('<tool_call>{"name":"fake"')
+		assert content.contains('<function=fake2>')
+	}
+
+	// 2. Inline backtick-quoted tool call examples must not trigger live extraction.
+	inline_sample := 'Use `<tool_call>{"name":"doc","arguments":{}}</tool_call>` or `<function=doc>` in docs. <tool_call>{"name":"exec","arguments":{"ok":"1"}}</tool_call>'
+	mut pi := StreamParser{
+		has_tools: true
+	}
+	mut icontent := ''
+	mut icalls := []ParsedToolCall{}
+	for d in pi.feed(inline_sample) {
+		icontent += d.content
+		if tc := d.tool_call {
+			icalls << tc
+		}
+	}
+	for d in pi.flush() {
+		icontent += d.content
+		if tc := d.tool_call {
+			icalls << tc
+		}
+	}
+	assert icalls.len == 1
+	assert icalls[0].name == 'exec'
+	assert icontent.contains('`<tool_call>{"name":"doc","arguments":{}}</tool_call>`')
+	assert icontent.contains('`<function=doc>`')
+}
+
+fn test_balanced_only_json_repair_and_r3d_safety_policy() {
+	assert is_json_structurally_balanced('{"name":"f","arguments":{"a":1}}')
+	assert is_json_structurally_balanced('{"name":"f","arguments":{"a":1,},}')
+	assert !is_json_structurally_balanced('{"name":"f","arguments":{"a":"unclosed')
+	assert !is_json_structurally_balanced('{"name":"f","arguments":{"a":1}')
+	assert !is_json_structurally_balanced('not json')
+
+	// parse_json_tool_call repairs fenced + trailing-comma JSON only when balanced.
+	fenced_tc := parse_json_tool_call('```json\n{"name":"search","arguments":{"q":"hi",},}\n```') or {
+		assert false, 'balanced fenced+trailing-comma JSON must parse'
+		ParsedToolCall{}
+	}
+	assert fenced_tc.name == 'search'
+	assert fenced_tc.args['q'] == 'hi'
+	assert parse_json_tool_call('{"name":"search","arguments":{"q":"unclosed') == none
+
+	tools := [
+		tokenizer.ChatTool{
+			tool_type: 'function'
+			function:  tokenizer.ChatToolFunction{
+				name:       'rm_file'
+				parameters: '{"type":"object","properties":{"path":{"type":"string"}}}'
+			}
+		},
+	]
+	// R3d safety policy: unbalanced truncated <tool_call> must NOT be closed and executed.
+	unbalanced := 'Running\n<tool_call>{"name":"rm_file","arguments":{"path":"/tmp/foo'
+	rec_unbal, pos_unbal := recover_truncated_tool_call(unbalanced, tools, []string{})
+	assert rec_unbal == none
+	assert pos_unbal == -1
+
+	// Balanced JSON missing only </tool_call> IS recovered.
+	balanced := 'Running\n<tool_call>{"name":"rm_file","arguments":{"path":"/tmp/foo",}}'
+	rec_bal, pos_bal := recover_truncated_tool_call(balanced, tools, []string{})
+	assert pos_bal == 8
+	if tc := rec_bal {
+		assert tc.name == 'rm_file'
+		assert tc.args['path'] == '/tmp/foo'
+	} else {
+		assert false, 'expected balanced unclosed <tool_call> to recover'
+	}
+
+	// Fenced <tool_call> in prose must be masked in recover_truncated_tool_call.
+	fenced_prose := 'Example:\n```\n<tool_call>{"name":"rm_file","arguments":{"path":"/tmp/x"}}\n```\nDone.'
+	rec_fenced, pos_fenced := recover_truncated_tool_call(fenced_prose, tools, []string{})
+	assert rec_fenced == none
+	assert pos_fenced == -1
+}
+
+fn test_gemma4_recursive_parser_and_wrapper_stripping() {
+	raw := '<|tool_call>call:search{query:<|"|>hello, world<|"|>,limit:10,exact:true,meta:{tags:[<|"|>a<|"|>,<|"|>b<|"|>],score:0.5}}<tool_call|>'
+	assert detect_wire_dialect(raw) == .atem_gemma
+	deltas, tr := parse_with_wire_dialect(raw, .auto_detect, true)
+	assert tr.dialect == .atem_gemma
+	assert tr.translated_calls == 1
+	assert !tr.canonical_text.contains('<|tool_call>')
+	assert !tr.canonical_text.contains('<tool_call|>')
+	mut found := false
+	for d in deltas {
+		if tc := d.tool_call {
+			found = true
+			assert tc.name == 'search'
+			assert tc.args['query'] == 'hello, world'
+			assert tc.args['limit'] == '10'
+			assert tc.args['exact'] == 'true'
+			assert tc.args['meta'].contains('"tags":["a","b"]')
+		}
+	}
+	assert found
+
+	// Unclosed EOF recovery with <|"|> delimiter.
+	unclosed := '<|tool_call>call:lookup{id:<|"|>42<|"|>,flag:false'
+	assert detect_wire_dialect(unclosed) == .atem_gemma
+	deltas2, tr2 := parse_with_wire_dialect(unclosed, .auto_detect, true)
+	assert tr2.translated_calls == 1
+	mut found2 := false
+	for d in deltas2 {
+		if tc := d.tool_call {
+			found2 = true
+			assert tc.name == 'lookup'
+			assert tc.args['id'] == '42'
+			assert tc.args['flag'] == 'false'
+		}
+	}
+	assert found2
+}
+
+fn test_normalize_sampler_params_nan_inf_guard() {
+	nan32 := f32(math.nan())
+	inf32 := f32(math.inf(1))
+	ninf32 := f32(math.inf(-1))
+	p := normalize_sampler_params(SamplerParams{
+		temperature:        nan32
+		top_p:              inf32
+		min_p:              ninf32
+		repetition_penalty: nan32
+		presence_penalty:   inf32
+		frequency_penalty:  ninf32
+		max_tokens:         0
+	})
+	assert !math.is_nan(f64(p.temperature)) && !math.is_inf(f64(p.temperature), 0)
+	assert p.top_p == 1.0
+	assert p.min_p == 0.0
+	assert p.repetition_penalty == 1.0
+	assert p.presence_penalty == 0.0
+	assert p.frequency_penalty == 0.0
+	assert p.max_tokens == 1
 }
