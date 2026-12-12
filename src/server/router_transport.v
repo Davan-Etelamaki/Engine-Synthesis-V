@@ -800,6 +800,62 @@ fn validate_request_path(raw_path string) ! {
 	}
 }
 
+fn extract_presented_api_key(req http.Request) string {
+	if xkey := req.header.get_custom('X-API-Key') {
+		t := xkey.trim_space()
+		if t.len > 0 {
+			return t
+		}
+	}
+	if xkey_lo := req.header.get_custom('x-api-key') {
+		t := xkey_lo.trim_space()
+		if t.len > 0 {
+			return t
+		}
+	}
+	if auth := req.header.get(.authorization) {
+		if auth.len > 7 && auth[..7].to_lower() == 'bearer ' {
+			return auth[7..].trim_space()
+		}
+	}
+	return ''
+}
+
+// check_scoped_auth enforces opt-in scoped API keys (read / inference / admin) when
+// Handler.scoped_auth is configured. Has zero impact when scoped_auth is empty.
+fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.Status, string) {
+	if !h.scoped_auth.is_configured() {
+		if h.check_auth(req, path) {
+			return true, .ok, ''
+		}
+		return false, .unauthorized, 'unauthorized'
+	}
+	norm_path := if path.len > 1 { path.trim_right('/') } else { path }
+	if req.method == .options || norm_path == '/health' || norm_path == '/ping' {
+		return true, .ok, ''
+	}
+	if req.method == .get && (norm_path == '/admin' || norm_path == '/admin/app.js') {
+		return true, .ok, ''
+	}
+	presented := extract_presented_api_key(req)
+	if presented.len == 0 {
+		return false, .unauthorized, 'unauthorized'
+	}
+	master_key := h.active_api_key()
+	if master_key.len > 0 && constant_time_eq(presented, master_key) {
+		return true, .ok, ''
+	}
+	req_scope := substrate.required_scope_for_route(req.method.str(), norm_path)
+	recognized, allowed := h.scoped_auth.authorize_status(presented, req_scope)
+	if !recognized {
+		return false, .unauthorized, 'unauthorized'
+	}
+	if !allowed {
+		return false, .forbidden, 'insufficient_scope'
+	}
+	return true, .ok, ''
+}
+
 pub fn (mut h Handler) handle(req http.Request) http.Response {
 	raw_path := req.url.all_before('?')
 	validate_request_path(raw_path) or {
@@ -816,8 +872,10 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 	if path != '/health' && !rate_limit_allow_client(request_client_key(req, 'local')) {
 		return apply_cors_for_req(err_resp(.too_many_requests, 'Rate limit exceeded', 'rate_limit_exceeded'), req, path)
 	}
-	if !h.check_auth(req, path) {
-		return apply_cors_for_req(err_resp(.unauthorized, 'Unauthorized', 'unauthorized'), req, path)
+	auth_ok, auth_status, auth_code := h.check_scoped_auth(req, path)
+	if !auth_ok {
+		auth_msg := if auth_status == .forbidden { 'Forbidden: insufficient API key scope' } else { 'Unauthorized' }
+		return apply_cors_for_req(err_resp(auth_status, auth_msg, auth_code), req, path)
 	}
 	mut p3_st := p3_compat_state()
 	if sup_resp := p3_st.check_supervisor_inference_gate(path) {
@@ -2178,9 +2236,13 @@ fn read_http1_request_checked(mut h Handler, mut reader io.BufferedReader, mut c
 		}
 	}
 	// Check auth BEFORE sending 100 Continue or buffering a large request body.
-	if req.method != .options && !h.check_auth(req, path) {
-		return req, strip_cors_if_sensitive(err_resp(.unauthorized, 'Unauthorized', 'unauthorized'),
-			path), true
+	if req.method != .options {
+		auth_ok, auth_status, auth_code := h.check_scoped_auth(req, path)
+		if !auth_ok {
+			auth_msg := if auth_status == .forbidden { 'Forbidden: insufficient API key scope' } else { 'Unauthorized' }
+			return req, strip_cors_if_sensitive(err_resp(auth_status, auth_msg, auth_code),
+				path), true
+		}
 	}
 	if exp := req.header.get(.expect) {
 		if exp.trim_space().to_lower() == '100-continue' {
@@ -2287,8 +2349,10 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 				write_http_response(mut conn, err_resp(.too_many_requests, 'Rate limit exceeded', 'rate_limit_exceeded'), false) or {}
 				return
 			}
-			if !h.check_auth(req, path) {
-				write_http_response(mut conn, err_resp(.unauthorized, 'Unauthorized', 'unauthorized'),
+			ws_auth_ok, ws_auth_status, ws_auth_code := h.check_scoped_auth(req, path)
+			if !ws_auth_ok {
+				ws_auth_msg := if ws_auth_status == .forbidden { 'Forbidden: insufficient API key scope' } else { 'Unauthorized' }
+				write_http_response(mut conn, err_resp(ws_auth_status, ws_auth_msg, ws_auth_code),
 					false) or {}
 				return
 			}
@@ -2312,8 +2376,10 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 				drain_before_close(mut conn, 65536)
 				return
 			}
-			if !h.check_auth(req, path) {
-				write_http_response_pooled(mut conn, mut h.buf_pool, err_resp(.unauthorized, 'Unauthorized', 'unauthorized'),
+			sse_auth_ok, sse_auth_status, sse_auth_code := h.check_scoped_auth(req, path)
+			if !sse_auth_ok {
+				sse_auth_msg := if sse_auth_status == .forbidden { 'Forbidden: insufficient API key scope' } else { 'Unauthorized' }
+				write_http_response_pooled(mut conn, mut h.buf_pool, err_resp(sse_auth_status, sse_auth_msg, sse_auth_code),
 					false) or {}
 				drain_before_close(mut conn, 65536)
 				return

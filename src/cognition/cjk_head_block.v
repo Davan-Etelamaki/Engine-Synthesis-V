@@ -177,6 +177,33 @@ pub fn (b &CjkHeadBlock) apply_to_logits(mut logits []f32) {
 	}
 }
 
+// apply_cjk_mask is a zero-allocation live entry point that enforces the CJK
+// head-block on `logits` in-place when `prompt_text` does not request CJK.
+// Returns true if the mask was applied, false if bypassed or disabled.
+pub fn (b &CjkHeadBlock) apply_cjk_mask(mut logits []f32, prompt_text string) bool {
+	if !b.should_apply(prompt_text) {
+		return false
+	}
+	b.apply_to_logits(mut logits)
+	return true
+}
+
+// apply_cjk_mask_raw applies the CJK head-block directly to a raw f32 logits
+// buffer without heap allocations. Returns true if applied.
+pub fn (b &CjkHeadBlock) apply_cjk_mask_raw(logits &f32, vocab_len int, prompt_text string) bool {
+	if logits == unsafe { nil } || vocab_len <= 0 || !b.should_apply(prompt_text) {
+		return false
+	}
+	for id in b.blocked_ids {
+		if id >= 0 && id < vocab_len {
+			unsafe {
+				logits[id] = f32(-1e30)
+			}
+		}
+	}
+	return true
+}
+
 // Return the compacted list of active (non-blocked) vocabulary row indices for LM-head screening.
 pub fn (b &CjkHeadBlock) active_row_indices() []int {
 	mut rows := []int{cap: b.vocab_size - b.blocked_count}

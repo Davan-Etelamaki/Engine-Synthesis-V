@@ -707,6 +707,36 @@ pub fn (c &SurvivalCurveCache) optimal_draft_len(slot_id int, step_durations_ms 
 	return best_k
 }
 
+// counterfactual_narrow_accepted returns the exact accepted count a narrower
+// speculative width `narrow_k` would have achieved given `accepted` tokens
+// accepted from a wider verification step: min(accepted, narrow_k).
+@[inline]
+pub fn counterfactual_narrow_accepted(accepted int, narrow_k int) int {
+	if accepted <= 0 || narrow_k <= 0 {
+		return 0
+	}
+	return if accepted < narrow_k { accepted } else { narrow_k }
+}
+
+// observe_counterfactual_narrow_blocks updates every bandit arm k in 1..min(proposed, arms.len)
+// using the exact free counterfactual reward min(accepted, k) / step_ms so narrower
+// candidate widths learn from wider verification steps at zero extra GPU cost.
+pub fn (mut b LinUcbBandit) observe_counterfactual_narrow_blocks(x [4]f64, proposed int, accepted int, step_ms f64) int {
+	if proposed <= 0 || b.arms.len == 0 {
+		return 0
+	}
+	dur := if is_finite_f64(step_ms) && step_ms > 1e-3 { step_ms } else { 10.0 }
+	max_k := if proposed < b.arms.len { proposed } else { b.arms.len }
+	mut updated := 0
+	for k := 1; k <= max_k; k++ {
+		cf_acc := counterfactual_narrow_accepted(accepted, k)
+		reward := f64(1 + cf_acc) / dur
+		b.update(k - 1, x, reward) or { continue }
+		updated++
+	}
+	return updated
+}
+
 // ============================================================================
 // 5. Coupon-Collector MoE Roofline Estimator + m_cap + Physical Layer Guard
 // ============================================================================

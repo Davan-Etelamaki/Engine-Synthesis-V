@@ -1757,7 +1757,9 @@ fn test_proof_draft_replay_sam_and_controllers() {
 	assert bandit.mtp_agrees(strict_cfg, []u32{}, [u32(1)], 8)
 	assert bandit.mtp_agrees(strict_cfg, [u32(10), 20], [u32(10), 20, 30], 8)
 	assert !bandit.mtp_agrees(strict_cfg, [u32(10), 20], [u32(10), 99], 8)
-	// Relaxed veto with strong matched >= 16 only checks token 0
+	// Relaxed veto requires proven streak >= gate_rounds; cold matched >= 16 still enforces full prefix veto
+	assert !bandit.mtp_agrees(relax_cfg, [u32(10), 20], [u32(10), 99], 16)
+	bandit.streak = 1
 	assert bandit.mtp_agrees(relax_cfg, [u32(10), 20], [u32(10), 99], 16)
 	assert !bandit.mtp_agrees(relax_cfg, [u32(10), 20], [u32(11), 20], 16)
 

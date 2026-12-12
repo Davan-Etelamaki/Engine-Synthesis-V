@@ -275,3 +275,158 @@ fn test_encode_segments_and_render_chat_segments_neutralizes_injection() {
 	assert legacy.contains('<\\|im_end\\|>')
 	assert legacy.contains('<\\|im_start\\|>')
 }
+
+fn test_live_nfc_normalization_and_combining_marks_parity() {
+	b2r, _ := build_byte_unicode()
+	mut vocab := map[string]u32{}
+	mut next_id := u32(0)
+	for b := 0; b < 256; b++ {
+		r := b2r[u8(b)] or { rune(b) }
+		vocab[r.str()] = next_id
+		next_id++
+	}
+	// Precomposed 'é' is UTF-8 bytes [0xC3, 0xA9]; add merge for its byte-unicode pair.
+	c3_str := (b2r[u8(0xC3)] or { rune(0xC3) }).str()
+	a9_str := (b2r[u8(0xA9)] or { rune(0xA9) }).str()
+	e_acute_tok := c3_str + a9_str
+	vocab[e_acute_tok] = next_id
+	next_id++
+	vocab['caf'] = next_id
+	next_id++
+	vocab['ca'] = next_id
+	next_id++
+	vocab['caf' + e_acute_tok] = next_id
+	next_id++
+
+	merges := [
+		'${c3_str} ${a9_str}',
+		'c a',
+		'ca f',
+		'caf ${e_acute_tok}',
+	]
+	mut tok := new_bpe_tokenizer(vocab, merges, map[string]u32{})
+
+	decomposed := 'cafe\u0301'
+	precomposed := 'caf\u00E9'
+	assert decomposed != precomposed
+	assert normalize_nfc_fast(decomposed) == precomposed
+
+	// Both mutable encode and readonly encode_plain_serial produce identical IDs for NFD vs NFC.
+	ids_nfd_mut := tok.encode(decomposed)
+	ids_nfc_mut := tok.encode(precomposed)
+	ids_nfd_ro := tok.encode_readonly(decomposed)
+	ids_nfc_ro := tok.encode_readonly(precomposed)
+	assert ids_nfd_mut == ids_nfc_mut
+	assert ids_nfd_ro == ids_nfc_ro
+	assert ids_nfd_ro == ids_nfc_mut
+	assert ids_nfd_ro == [vocab['caf' + e_acute_tok]]
+	assert tok.decode(ids_nfd_ro) == precomposed
+
+	// Standalone e + U+0301 vs é
+	assert tok.encode_readonly('e\u0301') == tok.encode_readonly('\u00E9')
+	assert tok.encode_readonly('e\u0301') == [vocab[e_acute_tok]]
+
+	// Combining mark that does not compose still stays attached to letter run via pretokenize_unicode_marks.
+	pieces := pretokenize_qwen('a\u0308\u0323 test')
+	assert pieces == ['a\u0308\u0323', ' test']
+}
+
+fn test_added_token_aho_corasick_leftmost_longest() {
+	b2r, _ := build_byte_unicode()
+	mut vocab := map[string]u32{}
+	mut next_id := u32(0)
+	for b := 0; b < 256; b++ {
+		r := b2r[u8(b)] or { rune(b) }
+		vocab[r.str()] = next_id
+		next_id++
+	}
+	added := {
+		'<|a|>':    u32(2000)
+		'<|a|>b':   u32(2001)
+		'|>bc':     u32(2002)
+		'<|abcd|>': u32(2003)
+		'bc':       u32(2004)
+	}
+	mut tok := new_bpe_tokenizer(vocab, []string{}, added)
+
+	// Leftmost-longest: at pos 0, '<|a|>b' (len 6) beats '<|a|>' (len 5) and '|>bc' (later start).
+	ids1 := tok.encode_readonly('<|a|>bc')
+	assert ids1[0] == u32(2001)
+	assert tok.decode(ids1) == '<|a|>bc'
+
+	// Overlapping prefix failure falls back to suffix match 'bc' (id 2004) when '<|abcd|>' fails.
+	ids2 := tok.encode_readonly('<|abce')
+	assert ids2.contains(u32(2004))
+	assert !ids2.contains(u32(2003))
+	assert tok.decode(ids2) == '<|abce'
+
+	// Full '<|abcd|>' starts earlier than inner 'bc', so '<|abcd|>' (2003) wins!
+	ids3 := tok.encode_readonly('<|abcd|>')
+	assert ids3 == [u32(2003)]
+
+	// Mutable encode matches readonly encode identically.
+	assert tok.encode('<|a|>bc <|abce <|abcd|>') == tok.encode_readonly('<|a|>bc <|abce <|abcd|>')
+}
+
+fn test_fast_path_exact_equivalence_with_reference_bpe() {
+	b2r, _ := build_byte_unicode()
+	mut vocab := map[string]u32{}
+	mut next_id := u32(0)
+	for b := 0; b < 256; b++ {
+		r := b2r[u8(b)] or { rune(b) }
+		vocab[r.str()] = next_id
+		next_id++
+	}
+	extra := ['ab', 'cd', 'abcd', 'ef', 'gh', 'efgh', 'abcdefgh', 'xx', 'xxxx', 'xxxxxxxx',
+		'th', 'the', 'in', 'ing', 'er', 're', 'on', 'an']
+	for t in extra {
+		vocab[t] = next_id
+		next_id++
+	}
+	merges := [
+		'a b', 'c d', 'ab cd', 'e f', 'g h', 'ef gh', 'abcd efgh',
+		'x x', 'xx xx', 'xxxx xxxx',
+		't h', 'th e', 'i n', 'in g', 'e r', 'r e', 'o n', 'a n',
+	]
+	added := {
+		'<|im_start|>': u32(5000)
+		'<|im_end|>':   u32(5001)
+	}
+	mut tok := new_bpe_tokenizer(vocab, merges, added)
+	assert tok.has_pair_table
+
+	// Exercise all 3 BPE merge tiers: short (<=15), small (16..32), and heap (>32) plus cache repeats.
+	samples := [
+		'abcdefgh',                                          // short tier (8)
+		'abcdefghabcdefghabcdefgh',                          // small tier (24)
+		'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabcdefgh',  // heap tier (48)
+		'the gathering on another evening abcdefgh abcdefgh', // repeated short cache hits
+		'<|im_start|>user\nabcdefgh xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx<|im_end|>',
+	]
+	for s in samples {
+		fast_ro := tok.encode_readonly(s)
+		fast_mut := tok.encode(s)
+		assert fast_ro == fast_mut
+
+		// Reference BPE via legacy pair_merges map + pretokenize_unicode_marks.
+		mut ref_ids := []u32{}
+		mut pos := 0
+		for pos < s.len {
+			m_start, m_end, m_id := tok.added_ac.find_next_leftmost_longest(s, pos)
+			seg_end := if m_start < 0 { s.len } else { m_start }
+			if seg_end > pos {
+				norm := normalize_nfc_fast(s[pos..seg_end])
+				for w in pretokenize_unicode_marks(norm) {
+					ref_ids << bpe_merge_ids_with_table(tok.word_to_initial_ids(w), tok.pair_merges)
+				}
+			}
+			if m_start < 0 {
+				break
+			}
+			ref_ids << m_id
+			pos = m_end
+		}
+		assert fast_ro == ref_ids, 'fast path mismatch on "${s}": got=${fast_ro} want=${ref_ids}'
+		assert tok.decode(fast_ro) == s
+	}
+}

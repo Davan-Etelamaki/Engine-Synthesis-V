@@ -2181,3 +2181,172 @@ fn test_d2_13_qwen_image_diffusion_dit_vae_and_edit() {
 		assert false, 'empty diffusion prompt must fail'
 	}
 }
+
+fn test_vision_encoder_cache_hit_refcount_pin_release_and_zero_bleed() {
+	// 1. Content-hash parity between byte view and little-endian FP16 view, plus grid-dim sensitivity.
+	patches_a := [u16(0x3C00), 0x4000, 0x4200, 0x4400]
+	mut bytes_a := []u8{cap: patches_a.len * 2}
+	for w in patches_a {
+		bytes_a << u8(w & 0xFF)
+		bytes_a << u8((w >> 8) & 0xFF)
+	}
+	h_a_u16 := vision_patch_f16_content_hash(4, 4, patches_a)
+	h_a_u8 := vision_patch_content_hash(4, 4, bytes_a)
+	assert h_a_u16 == h_a_u8
+
+	// Identical grid dims (4, 4) with a single flipped bit in patch bytes MUST produce a distinct hash.
+	patches_b := [u16(0x3C00), 0x4000, 0x4200, 0x4401]
+	h_b := vision_patch_f16_content_hash(4, 4, patches_b)
+	assert h_b != h_a_u16
+
+	// Identical patch bytes with different grid dims (2, 8) vs (4, 4) MUST produce a distinct hash.
+	h_a_alt_grid := vision_patch_f16_content_hash(2, 8, patches_a)
+	assert h_a_alt_grid != h_a_u16
+
+	// 2. Bounded LRU + per-request remaining-row refcount pin/consume/release.
+	mut cache := new_vision_encoder_cache(2, u64(1024 * 1024))
+	tok_a := EncodedImageTokens{
+		embeds_f16:  []u16{len: 16, init: u16(0x3C00)}
+		num_tokens:  4
+		hidden_size: 4
+		grid_t:      1
+		grid_h:      4
+		grid_w:      4
+		img_hash:    h_a_u16
+	}
+	tok_b := EncodedImageTokens{
+		embeds_f16:  []u16{len: 16, init: u16(0x4000)}
+		num_tokens:  4
+		hidden_size: 4
+		grid_t:      1
+		grid_h:      4
+		grid_w:      4
+		img_hash:    h_b
+	}
+	patches_c := [u16(0x4500), 0x4600, 0x4700, 0x4800]
+	h_c := vision_patch_f16_content_hash(4, 4, patches_c)
+	tok_c := EncodedImageTokens{
+		embeds_f16:  []u16{len: 16, init: u16(0x4200)}
+		num_tokens:  4
+		hidden_size: 4
+		grid_t:      1
+		grid_h:      4
+		grid_w:      4
+		img_hash:    h_c
+	}
+
+	assert cache.put(h_a_u16, tok_a)
+	assert cache.put(h_b, tok_b)
+	assert cache.len() == 2
+
+	// Pin entry A for two concurrent chunked-prefill requests (req 10: 4 rows, req 20: 2 rows).
+	assert cache.pin_rows(h_a_u16, 10, 4)
+	assert cache.pin_rows(h_a_u16, 20, 2)
+	assert cache.is_pinned(h_a_u16)
+	assert cache.pinned_rows(h_a_u16) == 6
+
+	// Touch B so A is oldest in LRU, then insert C: A is pinned so B MUST be evicted instead!
+	_ = cache.get(h_b) or { panic('expected hit for B') }
+	assert cache.put(h_c, tok_c)
+	assert cache.get(h_a_u16) != none
+	assert cache.get(h_c) != none
+	assert cache.get(h_b) == none
+	assert cache.evictions == 1
+
+	// Consume 2 rows for req 10 (2 remaining) -> still pinned.
+	rem1 := cache.consume_rows(h_a_u16, 10, 2)
+	assert rem1 == 2
+	assert cache.is_pinned(h_a_u16)
+	assert cache.pinned_rows(h_a_u16) == 4
+
+	// Consume remaining 2 rows for req 10 -> req 20 still holds 2 rows -> still pinned.
+	rem2 := cache.consume_rows(h_a_u16, 10, 2)
+	assert rem2 == 0
+	assert cache.is_pinned(h_a_u16)
+	assert cache.pinned_rows(h_a_u16) == 2
+
+	// Release req 20 -> A is now unpinned (0 rows) and becomes evictable!
+	cache.release_request(20)
+	assert !cache.is_pinned(h_a_u16)
+	assert cache.pinned_rows(h_a_u16) == 0
+
+	// Touch C so A is LRU, then re-insert B -> A is evicted cleanly.
+	_ = cache.get(h_c) or { panic('expected hit for C') }
+	assert cache.put(h_b, tok_b)
+	assert cache.get(h_a_u16) == none
+	assert cache.get(h_b) != none
+	assert cache.get(h_c) != none
+
+	// 3. Zero cross-image bleed through live VisionEncoder.encode_patches_cached & encode_images_packed_gpu.
+	vcfg := VisionModelConfig{
+		patch_size:          16
+		temporal_patch_size: 2
+		spatial_merge_size:  2
+		min_pixels:          1024
+		max_pixels:          1048576
+		out_hidden_size:     4
+	}
+	mut ve := VisionEncoder{
+		vcfg:          vcfg
+		encoder_cache: new_vision_encoder_cache(8, u64(1024 * 1024))
+	}
+	img1 := DecodedImage{
+		mime:     'image/raw-rgb'
+		width:    32
+		height:   32
+		channels: 3
+		rgb:      []u8{len: 32 * 32 * 3, init: u8(20)}
+	}
+	img2 := DecodedImage{
+		mime:     'image/raw-rgb'
+		width:    32
+		height:   32
+		channels: 3
+		rgb:      []u8{len: 32 * 32 * 3, init: u8(230)}
+	}
+	p1, _, gh1, gw1 := preprocess_qwen3_vl_image(img1, vcfg)
+	p2, _, gh2, gw2 := preprocess_qwen3_vl_image(img2, vcfg)
+	assert gh1 == gh2 && gw1 == gw2
+	k1 := vision_patch_f16_content_hash(gh1, gw1, p1)
+	k2 := vision_patch_f16_content_hash(gh2, gw2, p2)
+	assert k1 != k2
+
+	emb1 := EncodedImageTokens{
+		embeds_f16:  [u16(0x3C00), 0x3C00, 0x3C00, 0x3C00]
+		num_tokens:  1
+		hidden_size: 4
+		grid_t:      1
+		grid_h:      gh1
+		grid_w:      gw1
+		img_hash:    k1
+	}
+	emb2 := EncodedImageTokens{
+		embeds_f16:  [u16(0x4000), 0x4000, 0x4000, 0x4000]
+		num_tokens:  1
+		hidden_size: 4
+		grid_t:      1
+		grid_h:      gh2
+		grid_w:      gw2
+		img_hash:    k2
+	}
+	ve.encoder_cache.put(k1, emb1)
+	ve.encoder_cache.put(k2, emb2)
+
+	// encode_patches_cached hits cleanly on CPU without GPU and pins rows for req 77.
+	got1 := ve.encode_patches_cached(gh1, gw1, p1, 77) or { panic(err) }
+	got2 := ve.encode_patches_cached(gh2, gw2, p2, 77) or { panic(err) }
+	assert got1.embeds_f16 == emb1.embeds_f16
+	assert got2.embeds_f16 == emb2.embeds_f16
+	assert got1.embeds_f16 != got2.embeds_f16
+	assert ve.encoder_cache.pinned_rows(k1) == 1
+	assert ve.encoder_cache.pinned_rows(k2) == 1
+	ve.encoder_cache.release_request(77)
+	assert !ve.encoder_cache.is_pinned(k1)
+	assert !ve.encoder_cache.is_pinned(k2)
+
+	// encode_images_packed_gpu resolves both distinct same-grid images from cache with zero bleed!
+	packed_out := ve.encode_images_packed_gpu([img1, img2], .fp16) or { panic(err) }
+	assert packed_out.len == 2
+	assert packed_out[0].embeds_f16 == emb1.embeds_f16
+	assert packed_out[1].embeds_f16 == emb2.embeds_f16
+}

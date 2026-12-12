@@ -76,6 +76,17 @@ pub fn (mut a ArenaAllocator) reserve(name string, bytes u64) !ArenaRegion {
 	return reg
 }
 
+// default_vram_reserve_gib computes the proportional default VRAM reserve:
+// max(1.5 GiB, total_vram_gib / 32.0) when explicit_reserve_gib <= 0, honoring
+// any explicit positive --vram-reserve-gib override.
+pub fn default_vram_reserve_gib(explicit_reserve_gib f64, total_vram_gib f64) f64 {
+	if explicit_reserve_gib > 0.0 {
+		return explicit_reserve_gib
+	}
+	prop := total_vram_gib / 32.0
+	return if prop > 1.5 { prop } else { 1.5 }
+}
+
 pub fn plan_model_arenas(manifest ModelManifest, max_batch int, max_seq int, kv_bytes_per_tok u64, card_gib f64, total_kv_tokens i64, vram_reserve_gib f64) !ArenaAllocator {
 	return plan_model_arenas_with_opts(manifest, max_batch, max_seq, kv_bytes_per_tok, card_gib, total_kv_tokens, vram_reserve_gib, true, true)
 }
@@ -128,18 +139,10 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 		n_mtp := u64(if manifest.cfg.mtp_num_hidden_layers > 0 { manifest.cfg.mtp_num_hidden_layers } else { 0 })
 		hc_int8_headroom = (n_hc_layers + n_mtp) * 2 * full_blk_sz + (n_mtp + 1) * collapse_sz
 	}
-	reserve_gib := if vram_reserve_gib > 0.0 {
-		vram_reserve_gib
-	} else if card_gib >= 48.0 {
-		12.0
-	} else {
-		2.5
-	}
+	reserve_gib := default_vram_reserve_gib(vram_reserve_gib, card_gib)
 	base_kernel_headroom := u64(1280) * 1024 * 1024
 	reserve_bytes := u64(reserve_gib * f64(u64(1) << 30))
-	kernel_workspace_headroom := if card_gib >= 48.0 {
-		u64(2048) * 1024 * 1024 + reserve_bytes
-	} else if reserve_bytes > base_kernel_headroom {
+	kernel_workspace_headroom := if reserve_bytes > base_kernel_headroom {
 		reserve_bytes
 	} else {
 		base_kernel_headroom

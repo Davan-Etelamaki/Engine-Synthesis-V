@@ -105,7 +105,7 @@ fn (mut h Handler) format_prompt_logprobs_json(lps []TokenLogprob) string {
 	if lps.len == 0 {
 		return '[]'
 	}
-	mut sb := strings.new_builder(lps.len * 80 + 8)
+	mut sb := strings.new_builder(lps.len * 96 + 8)
 	sb.write_u8(`[`)
 	for i, lp in lps {
 		if i > 0 {
@@ -117,10 +117,99 @@ fn (mut h Handler) format_prompt_logprobs_json(lps []TokenLogprob) string {
 		}
 		tok_s := h.decode_logprob_token(lp.token_id)
 		val := sanitize_f32(lp.logprob)
-		sb.write_string('{"${lp.token_id}":{"logprob":${val:.6f},"rank":1,"decoded_token":${jstr(tok_s)}}}')
+		rk := if lp.rank > 0 { lp.rank } else { 1 }
+		sb.write_string('{"${lp.token_id}":{"logprob":${val:.6f},"rank":${rk},"decoded_token":${jstr(tok_s)}}')
+		mut top_rk := 1
+		for te in lp.top_tokens {
+			if te.token_id == lp.token_id {
+				top_rk++
+				continue
+			}
+			te_s := h.decode_logprob_token(te.token_id)
+			te_v := sanitize_f32(te.logprob)
+			sb.write_string(',"${te.token_id}":{"logprob":${te_v:.6f},"rank":${top_rk},"decoded_token":${jstr(te_s)}}')
+			top_rk++
+		}
+		sb.write_u8(`}`)
 	}
 	sb.write_u8(`]`)
 	return sb.str()
+}
+
+fn with_grammar_src(base RequestForwardExtras, grammar_src string) RequestForwardExtras {
+	return RequestForwardExtras{
+		logit_bias:             base.logit_bias
+		want_logprobs:          base.want_logprobs
+		top_logprobs:           base.top_logprobs
+		prompt_logprobs_n:      base.prompt_logprobs_n
+		candidate_token_ids:    base.candidate_token_ids
+		min_tokens:             base.min_tokens
+		n_branches:             base.n_branches
+		best_of:                base.best_of
+		thinking_budget_tokens: base.thinking_budget_tokens
+		reasoning_effort:       base.reasoning_effort
+		is_decision_only:       base.is_decision_only
+		is_extraction:          base.is_extraction
+		extraction_fields:      base.extraction_fields
+		prefilled_tpl_prefix:   base.prefilled_tpl_prefix
+		grammar_src:            grammar_src
+		checkpoint_positions:   base.checkpoint_positions
+		image_spans:            base.image_spans
+		override_prompt_ids:    base.override_prompt_ids
+		has_loopcd_omega:       base.has_loopcd_omega
+		loopcd_omega:           base.loopcd_omega
+		has_loopcd_ref:         base.has_loopcd_ref
+		loopcd_ref:             base.loopcd_ref
+		return_progress:        base.return_progress
+		return_timings:         base.return_timings
+		cancel_epoch:           base.cancel_epoch
+		capture:                base.capture
+		is_disconnected:        base.is_disconnected
+		on_keepalive:           base.on_keepalive
+		on_progress:            base.on_progress
+	}
+}
+
+fn extract_recent_tool_history(msgs []tokenizer.ChatMessage) []string {
+	mut hist := []string{}
+	for m in msgs {
+		for tc in m.tool_calls {
+			if tc.name.len > 0 {
+				hist << tc.name
+			}
+		}
+	}
+	return hist
+}
+
+fn validate_and_compile_response_format_grammar(rf_type string, rfm map[string]json2.Any) (string, ?http.Response) {
+	if rf_type == 'json_object' {
+		return cognition.json_object_gbnf_src(), none
+	}
+	if rf_type != 'json_schema' {
+		return '', none
+	}
+	mut actual_schema_str := '{}'
+	if js := rfm['json_schema'] {
+		if js is map[string]json2.Any {
+			jsm := js as map[string]json2.Any
+			if sc := jsm['schema'] {
+				actual_schema_str = sc.json_str()
+			} else {
+				actual_schema_str = js.json_str()
+			}
+		} else {
+			actual_schema_str = js.json_str()
+		}
+	}
+	vres := cognition.validate_json_schema_grammar(actual_schema_str, cognition.GrammarLimits{})
+	if !vres.ok {
+		return '', json_resp(.bad_request, vres.err.format_error_envelope())
+	}
+	gbnf_src := cognition.compile_json_schema_to_gbnf_src(actual_schema_str) or {
+		return '', err_resp(.bad_request, 'Invalid json_schema: ${err}', 'invalid_schema')
+	}
+	return gbnf_src, none
 }
 
 fn with_capture_and_media(base RequestForwardExtras, cap &JobCapture, mm_spans []model.ImageEmbedSpan, mm_ids []u32) RequestForwardExtras {
@@ -333,8 +422,21 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 						role:    'system'
 						content: 'Respond with a valid JSON object only.'
 					}
+					if fwd_extras.grammar_src.len == 0 {
+						gsrc, _ := validate_and_compile_response_format_grammar(rf_type, rfm)
+						if gsrc.len > 0 {
+							fwd_extras = with_grammar_src(fwd_extras, gsrc)
+						}
+					}
 				}
 				'json_schema' {
+					gsrc, verr_opt := validate_and_compile_response_format_grammar(rf_type, rfm)
+					if verr := verr_opt {
+						return verr
+					}
+					if fwd_extras.grammar_src.len == 0 && gsrc.len > 0 {
+						fwd_extras = with_grammar_src(fwd_extras, gsrc)
+					}
 					schema_str := if js := rfm['json_schema'] { js.json_str() } else { '{}' }
 					msgs << tokenizer.ChatMessage{
 						role:    'system'
@@ -458,6 +560,22 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	}
 	mut content_str := content_sb.str()
 	mut reason_str := reason_sb.str()
+	if !tool_choice_none && tools.len > 0 {
+		recent_tool_hist := extract_recent_tool_history(msgs)
+		repaired_tcs, repaired_content, any_rep := finalize_tool_calls_with_repair(parsed_tcs,
+			content_str, finish_reason, tools, recent_tool_hist)
+		if any_rep {
+			content_str = repaired_content
+			parsed_tcs = repaired_tcs.clone()
+			tc_json_list = []string{}
+			for idx, tc in parsed_tcs {
+				if !parallel_tool_calls && idx >= 1 {
+					break
+				}
+				tc_json_list << encode_tool_call_json(tc, idx, 'call_${req_id}_${idx}')
+			}
+		}
+	}
 	// D3-15: Multi-family wire dialect translation for non-Qwen outputs.
 	wire_dialect_str := if wd := req_map['wire_dialect'] { if wd is json2.Null { '' } else { wd.str() } } else { '' }
 	wire_dialect := cognition.parse_wire_dialect(wire_dialect_str)
@@ -658,6 +776,9 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	}
 	kv_keep := should_keep_decoded_stream(req_cap.first_forced_at, finish_reason)
 	final_resp.header.add_custom('X-ESV-KV-Prefix-Preserved', if kv_keep { 'true' } else { 'false' }) or {}
+	cache_why := compute_cache_why(cached_prefix, prompt_toks, if cached_prefix > 0 { 'vram' } else { 'miss' },
+		false, false)
+	final_resp.header.add_custom('X-ESV-Cache-Why', cache_why) or {}
 	if want_quorum {
 		final_resp.header.add_custom('X-ESV-Quorum-Reached', if quorum_reached { 'true' } else { 'false' }) or {}
 	}
@@ -1013,8 +1134,22 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 						role:    'system'
 						content: 'Respond with a valid JSON object only.'
 					}
+					if fwd_extras.grammar_src.len == 0 {
+						gsrc, _ := validate_and_compile_response_format_grammar(rf_type, rfm)
+						if gsrc.len > 0 {
+							fwd_extras = with_grammar_src(fwd_extras, gsrc)
+						}
+					}
 				}
 				'json_schema' {
+					gsrc, verr_opt := validate_and_compile_response_format_grammar(rf_type, rfm)
+					if verr := verr_opt {
+						write_http_response(mut conn, verr, false) or {}
+						return
+					}
+					if fwd_extras.grammar_src.len == 0 && gsrc.len > 0 {
+						fwd_extras = with_grammar_src(fwd_extras, gsrc)
+					}
 					schema_str := if js := rfm['json_schema'] { js.json_str() } else { '{}' }
 					msgs << tokenizer.ChatMessage{
 						role:    'system'

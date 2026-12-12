@@ -111,6 +111,19 @@ pub:
 	length   int
 }
 
+pub struct HostKvPoolStats {
+pub:
+	resident_pages   int
+	stored_pages     int
+	used_host_bytes  u64
+	max_host_bytes   u64
+	puts             u64
+	hits             u64
+	misses           u64
+	restores         u64
+	h2d_bytes_copied u64
+}
+
 // HostKvStreamPool manages active-sequence KV pages beyond --kv-resident VRAM budget
 // inside 2 MiB HugePage-advised host slabs, with hot-slot VRAM tracking and
 // selected-row prefill staging (hisparse-prefill-rows).
@@ -127,6 +140,11 @@ pub mut:
 	used_host_bytes    u64
 	alloc_slabs_count  int
 	hugepage_advisable int
+	puts               u64
+	hits               u64
+	misses             u64
+	restores           u64
+	h2d_bytes_copied   u64
 }
 
 pub fn new_host_kv_stream_pool(resident_budget_pages int, max_host_mb int) HostKvStreamPool {
@@ -202,6 +220,7 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 		if existing.length == data.len {
 			dst := unsafe { voidptr(u64(p.slabs[existing.slab_idx].base) + u64(existing.offset)) }
 			unsafe { C.memcpy(dst, data.data, need) }
+			p.puts++
 			return
 		}
 	}
@@ -220,6 +239,7 @@ pub fn (mut p HostKvStreamPool) put_page(seq_id u64, page_idx int, data []u8) ! 
 	unsafe { C.memcpy(dst, data.data, need) }
 	p.slabs[target_slab].used += need
 	p.used_host_bytes += u64(need)
+	p.puts++
 	p.pages[key] = HostPageEntry{
 		seq_id:   seq_id
 		page_idx: page_idx
@@ -238,6 +258,59 @@ pub fn (p &HostKvStreamPool) get_page(seq_id u64, page_idx int) ![]u8 {
 	src := unsafe { voidptr(u64(p.slabs[entry.slab_idx].base) + u64(entry.offset)) }
 	unsafe { C.memcpy(out.data, src, u64(entry.length)) }
 	return out
+}
+
+pub fn (mut p HostKvStreamPool) get_page_tracked(seq_id u64, page_idx int) ![]u8 {
+	bytes := p.get_page(seq_id, page_idx) or {
+		p.misses++
+		return err
+	}
+	p.hits++
+	p.restores++
+	return bytes
+}
+
+pub fn (mut p HostKvStreamPool) get_page_h2d_async(seq_id u64, page_idx int, dst_dev voidptr, stream cuda.Stream) !int {
+	key := host_kv_page_key(seq_id, page_idx)
+	entry := p.pages[key] or {
+		p.misses++
+		return error('host KV page not found for seq=${seq_id} page=${page_idx}')
+	}
+	src := unsafe { voidptr(u64(p.slabs[entry.slab_idx].base) + u64(entry.offset)) }
+	if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
+		// kind=1 is cudaMemcpyHostToDevice
+		rc := cuda.memcpy_async(dst_dev, src, u64(entry.length), 1, stream)
+		if rc != 0 {
+			return error('cudaMemcpyAsync H2D failed for seq=${seq_id} page=${page_idx} (rc=${rc})')
+		}
+		p.h2d_bytes_copied += u64(entry.length)
+	}
+	p.hits++
+	p.restores++
+	return entry.length
+}
+
+pub fn (mut p HostKvStreamPool) remove_page(seq_id u64, page_idx int) bool {
+	key := host_kv_page_key(seq_id, page_idx)
+	if key in p.pages {
+		p.pages.delete(key)
+		return true
+	}
+	return false
+}
+
+pub fn (p &HostKvStreamPool) stats() HostKvPoolStats {
+	return HostKvPoolStats{
+		resident_pages:   p.hot_tracker.resident_count()
+		stored_pages:     p.pages.len
+		used_host_bytes:  p.used_host_bytes
+		max_host_bytes:   p.max_host_bytes
+		puts:             p.puts
+		hits:             p.hits
+		misses:           p.misses
+		restores:         p.restores
+		h2d_bytes_copied: p.h2d_bytes_copied
+	}
 }
 
 pub fn (p &HostKvStreamPool) has_page(seq_id u64, page_idx int) bool {

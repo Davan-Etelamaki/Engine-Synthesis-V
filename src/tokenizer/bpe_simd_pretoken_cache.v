@@ -823,6 +823,26 @@ pub fn pack_short_pretoken_key(bytes []u8) !ShortPretokenKey {
 	}
 }
 
+pub fn pack_short_pretoken_str(s string) !ShortPretokenKey {
+	if s.len == 0 || s.len > short_pretoken_max_bytes {
+		return error('short pretoken length ${s.len} out of range 1..15')
+	}
+	mut lo := u64(0)
+	mut hi := u64(0)
+	for i := 0; i < s.len; i++ {
+		if i < 8 {
+			lo |= u64(s[i]) << u64(i * 8)
+		} else {
+			hi |= u64(s[i]) << u64((i - 8) * 8)
+		}
+	}
+	hi |= u64(s.len) << 56
+	return ShortPretokenKey{
+		lo: lo
+		hi: hi
+	}
+}
+
 @[inline]
 fn short_key_is_empty(k ShortPretokenKey) bool {
 	return (k.lo | k.hi) == 0
@@ -1032,6 +1052,104 @@ pub fn (mut c ShortPretokenCache) put(bytes []u8, ids []u32) bool {
 		return true
 	}
 	// Spill to append-only token arena.
+	off := c.token_arena.len
+	for id in ids {
+		c.token_arena << id
+	}
+	val_sp := (u64(ids.len) & u64(0x7F)) | short_cache_val_spill | (u64(off) << 32)
+	ext_sp := u64(ids.len)
+	c.insert_raw(key, val_sp, ext_sp)
+	return true
+}
+
+// get_str looks up a 1..15 byte string pretoken without allocating a []u8 copy.
+pub fn (c &ShortPretokenCache) get_str(s string) ?[]u32 {
+	if c.cap_slots <= 0 {
+		return none
+	}
+	key := pack_short_pretoken_str(s) or { return none }
+	mut idx := (hash_short_key(key) & c.mask) & (~u64(1))
+	for step := 0; step < c.cap_slots; step++ {
+		cur := c.entries[int(idx)]
+		if short_key_is_empty(cur.key) {
+			return none
+		}
+		if short_key_eq(cur.key, key) {
+			if (cur.val & short_cache_val_spill) == 0 {
+				return unpack_inline_tokens(cur.val, cur.ext)
+			}
+			off := int(cur.val >> 32)
+			n := int(cur.ext)
+			if off < 0 || n < 0 || off + n > c.token_arena.len {
+				return none
+			}
+			return c.token_arena[off..off + n].clone()
+		}
+		idx = (idx + 1) & c.mask
+	}
+	return none
+}
+
+// append_str looks up a 1..15 byte string pretoken and appends its cached token IDs
+// directly into `out` with zero intermediate slice allocation.
+pub fn (c &ShortPretokenCache) append_str(s string, mut out []u32) bool {
+	if c.cap_slots <= 0 {
+		return false
+	}
+	key := pack_short_pretoken_str(s) or { return false }
+	mut idx := (hash_short_key(key) & c.mask) & (~u64(1))
+	for step := 0; step < c.cap_slots; step++ {
+		cur := c.entries[int(idx)]
+		if short_key_is_empty(cur.key) {
+			return false
+		}
+		if short_key_eq(cur.key, key) {
+			if (cur.val & short_cache_val_spill) == 0 {
+				count := int(cur.val & u64(0x7F))
+				if count <= 0 || count > 4 {
+					return false
+				}
+				out << u32((cur.val >> 8) & u64(0xFFFFFF))
+				if count >= 2 {
+					out << u32(cur.val >> 32)
+				}
+				if count >= 3 {
+					out << u32(cur.ext & u64(0xFFFFFFFF))
+				}
+				if count >= 4 {
+					out << u32(cur.ext >> 32)
+				}
+				return true
+			}
+			off := int(cur.val >> 32)
+			n := int(cur.ext)
+			if off < 0 || n < 0 || off + n > c.token_arena.len {
+				return false
+			}
+			for i := 0; i < n; i++ {
+				out << c.token_arena[off + i]
+			}
+			return true
+		}
+		idx = (idx + 1) & c.mask
+	}
+	return false
+}
+
+// put_str inserts or updates a 1..15 byte string pretoken without allocating a []u8 copy.
+pub fn (mut c ShortPretokenCache) put_str(s string, ids []u32) bool {
+	if ids.len == 0 || c.cap_slots <= 0 {
+		return false
+	}
+	key := pack_short_pretoken_str(s) or { return false }
+	if (c.count + 1) * 4 > c.cap_slots * 3 {
+		c.grow()
+	}
+	val_in, ext_in, is_inline := pack_inline_tokens(ids)
+	if is_inline {
+		c.insert_raw(key, val_in, ext_in)
+		return true
+	}
 	off := c.token_arena.len
 	for id in ids {
 		c.token_arena << id

@@ -83,6 +83,32 @@ pub fn (p &LoopPassStatePool) get_pass(slot_id int, pass_idx int) !LoopPassState
 	return p.slots[idx]
 }
 
+// pass_kv_slot maps a logical (base_slot, pass_idx) pair to an isolated flat
+// KV/GDN slot index so recurrent passes never overwrite earlier-pass state.
+// Returns -1 when inputs are out of bounds.
+pub fn (p &LoopPassStatePool) pass_kv_slot(base_slot int, pass_idx int) int {
+	if base_slot < 0 || base_slot >= p.max_slots {
+		return -1
+	}
+	if p.max_passes <= 1 {
+		return if pass_idx == 0 { base_slot } else { -1 }
+	}
+	if pass_idx < 0 || pass_idx >= p.max_passes {
+		return -1
+	}
+	return base_slot * p.max_passes + pass_idx
+}
+
+// pass_qsa_page_base returns the starting QSA page offset for (base_slot, pass_idx),
+// or -1 when out of range.
+pub fn (p &LoopPassStatePool) pass_qsa_page_base(base_slot int, pass_idx int) int {
+	slot := p.pass_kv_slot(base_slot, pass_idx)
+	if slot < 0 {
+		return -1
+	}
+	return slot * p.qsa_pages_per_p
+}
+
 // rollback_slot resets all passes >= from_pass_idx for a slot while leaving earlier passes intact.
 pub fn (mut p LoopPassStatePool) rollback_slot(slot_id int, from_pass_idx int) !int {
 	if slot_id < 0 || slot_id >= p.max_slots {

@@ -42,6 +42,7 @@ $if cuda ? {
 	fn C.cudaStreamBeginCapture(stream voidptr, mode int) int
 	fn C.cudaStreamEndCapture(stream voidptr, pGraph &voidptr) int
 	fn C.cudaGraphInstantiate(pGraphExec &voidptr, graph voidptr, flags u64) int
+	fn C.cudaGraphExecUpdate(hGraphExec voidptr, hGraph voidptr, resultInfo voidptr) int
 	fn C.cudaGraphLaunch(graphExec voidptr, stream voidptr) int
 	fn C.cudaGraphExecDestroy(graphExec voidptr) int
 	fn C.cudaGraphDestroy(graph voidptr) int
@@ -144,6 +145,9 @@ fn C.es_ple_prealloc_verify(max_rows i32, hc_hidden i32, stream voidptr) int
 fn C.es_ple_inject_verify_f32(streams_f32 &f32, key_f16 voidptr, val_f16 voidptr, norm_key_w voidptr, norm_query_w voidptr, norm_conv_w voidptr, conv1d_w voidptr, conv_state &f32, d_slots &i32, rows i32, hidden_dim i32, hc_mult i32, conv_k i32, dilation i32, max_slots i32, eps f32, stream voidptr) int
 fn C.es_ple_commit_verify_f32(conv_state_dev voidptr, stage_conv_state_dev voidptr, keep_n i32, conv_win i32, hc_hidden i32, stream voidptr) int
 fn C.es_cast_bf16_to_f16(src_bf16 voidptr, dst_f16 voidptr, n i64, stream voidptr) int
+fn C.es_gdn_proj_keep_capture_v2(qkv voidptr, a_proj voidptr, b_proj voidptr, base_conv_state voidptr, keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, d_slots &i32, slot i32, rows i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, layer_idx i32, stream voidptr) int
+fn C.es_gdn_step_proj_keep_v2(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, spare_conv_state voidptr, spare_ssm_state voidptr, keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, rows i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream voidptr) int
+fn C.es_gdn_proj_replay_v2(keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, conv_w voidptr, conv_b voidptr, a_log voidptr, dt_bias voidptr, base_conv_state voidptr, base_ssm_state voidptr, d_slots &i32, slot i32, keep i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream voidptr) int
 fn C.es_gdn_step_v2_ckpt(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, step_conv_stride_elems i64, step_ssm_stride_elems i64, stream voidptr) int
 fn C.es_gdn_step_v2_f16state_ckpt(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, step_conv_stride_elems i64, step_ssm_stride_elems i64, stream voidptr) int
 fn C.es_moe_prealloc_workspace(max_rows i32, hidden_dim i32, top_k i32, stream voidptr) int
@@ -163,6 +167,8 @@ fn C.es_ple_inject_verify_slot_f32(streams_f32 &f32, key_f16 voidptr, val_f16 vo
 fn C.es_gdn_commit_step_all(base_conv voidptr, base_ssm voidptr, stage_conv voidptr, stage_ssm voidptr, step_idx i32, target_slot i32, max_slots i32, step_conv_stride_elems i64, step_ssm_stride_elems i64, conv_elems_per_slot i64, ssm_elems_per_slot i64, num_layers i32, stream voidptr) int
 fn C.es_gdn_commit_step_all_f16state(base_conv voidptr, base_ssm voidptr, stage_conv voidptr, stage_ssm voidptr, step_idx i32, target_slot i32, max_slots i32, step_conv_stride_elems i64, step_ssm_stride_elems i64, conv_elems_per_slot i64, ssm_elems_per_slot i64, num_layers i32, stream voidptr) int
 fn C.es_qk_norm_rope_kv_append_v3(q_f16 voidptr, k_f16 voidptr, v_f16 voidptr, q_norm_w voidptr, k_norm_w voidptr, d_positions &i32, d_block_table &i32, d_page_fp16_slot &i32, max_blocks i32, k_nvfp4 voidptr, k_scales voidptr, v_nvfp4 voidptr, v_scales voidptr, k_fp16_ring voidptr, v_fp16_ring voidptr, k_mean_fp16 voidptr, rows i32, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, tail_pages i32, rotary_dim i32, theta f32, yarn_factor f32, yarn_mscale f32, orig_max f32, eps f32, unit_offset i32, k_pooled_minmax voidptr, d_slots &i32, qsa_max_blocks i32, stream voidptr) int
+fn C.es_nvfp4_paged_attn_wide_verify(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, out voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, local_tail_pages i32, rows i32, stream voidptr) int
+fn C.es_nvfp4_paged_attn_wide_verify_gated(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, gate_buf voidptr, o_suh voidptr, out_had voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, local_tail_pages i32, rows i32, stream voidptr) int
 fn C.es_nvfp4_paged_attn_decode_mr_ex(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, out voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, rows i32, prefer_shared_kv i32, stream voidptr) int
 fn C.es_flash_attn_prefill_flat_f16(q_f16 voidptr, k_flat_f16 voidptr, v_flat_f16 voidptr, out_f16 voidptr, q_len i32, kv_len i32, num_q_heads i32, num_kv_heads i32, head_dim i32, sm_scale f32, causal_offset i32, stream voidptr) int
 fn C.es_nvfp4_paged_attn_decode_gated_suh_had(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, gate_buf voidptr, o_suh voidptr, out_had voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, stream voidptr) int
@@ -240,6 +246,20 @@ fn C.es_vision_bf16_to_f16(dst_f16 voidptr, src_bf16 voidptr, n int, stream void
 fn C.es_vision_split_qkv_f16(q_f16 voidptr, k_f16 voidptr, v_f16 voidptr, qkv_f16 voidptr, seq_len int, hidden_size int, stream voidptr) int
 fn C.es_vision_resize_norm_patchify_f16(dst_patches_f16 voidptr, src_rgb_u8 &u8, src_h int, src_w int, dst_h int, dst_w int, patch_size int, merge_size int, temporal_patch_size int, mean0 f32, mean1 f32, mean2 f32, inv_std0 f32, inv_std1 f32, inv_std2 f32, stream voidptr) int
 fn C.es_rope_mrope_3d_yarn_f16(q_f16 voidptr, k_f16 voidptr, pos_t &i32, pos_h &i32, pos_w &i32, n_toks int, n_q_heads int, n_kv_heads int, head_dim int, rot_dim int, sec_t int, sec_h int, sec_w int, rope_theta f32, yarn_factor f32, yarn_attn_factor f32, beta_fast f32, beta_slow f32, orig_max_pos int, stream voidptr) int
+fn C.es_dflash2_tap_hc_mean_bf16(streams_f32 &f32, hidden_f16 voidptr, tap_out voidptr, bsz int, rows int, num_streams int, hidden_dim int, tap_slot int, num_taps int, stream voidptr) int
+fn C.es_dflash2_dynamic_conv_bf16(x_in voidptr, base_kernel voidptr, dyn_proj_out voidptr, x_out voidptr, bsz int, block_size int, hidden_dim int, group_size int, kernel_size int, stream voidptr) int
+fn C.es_dflash2_kv_ring_append_bf16(k_new voidptr, v_new voidptr, k_ring voidptr, v_ring voidptr, slot_ids &i32, ring_pos &i32, bsz int, n_new int, num_kv_heads int, head_dim int, ring_cap int, stream voidptr) int
+fn C.es_dflash2_bidir_sliding_attn_bf16(q_in voidptr, k_block voidptr, v_block voidptr, k_ring voidptr, v_ring voidptr, q_norm_w voidptr, k_norm_w voidptr, slot_ids &i32, ctx_lens &i32, base_pos &i32, attn_out voidptr, bsz int, block_size int, num_q_heads int, num_kv_heads int, head_dim int, ring_cap int, rope_theta f32, rms_eps f32, stream voidptr) int
+fn C.es_dflash2_select_chain_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, vocab_size int, selector_rank int, top_k int, stream voidptr) int
+fn C.es_dflash2_select_tree_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, stream voidptr) int
+fn C.es_gdn_tree_verify_strahler_v2(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, parent_idx &i32, d_slots &i32, slot i32, keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, out voidptr, num_nodes i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream voidptr) int
+fn C.es_gdn_tree_keep_commit_v2(keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, conv_w voidptr, conv_b voidptr, a_log voidptr, dt_bias voidptr, base_conv_state voidptr, base_ssm_state voidptr, accepted_nodes &i32, d_slots &i32, slot i32, keep i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream voidptr) int
+fn C.es_gdn_proj_replay_many_v2(keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, conv_w voidptr, conv_b voidptr, a_log voidptr, dt_bias voidptr, base_conv_state voidptr, base_ssm_state voidptr, d_slots &i32, d_keep &i32, num_lanes i32, lane_proj_stride i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream voidptr) int
+fn C.es_nvfp4_paged_prefill_gqa_tc(q voidptr, k_nvfp4 voidptr, k_scales voidptr, k_mean voidptr, v_nvfp4 voidptr, v_scales voidptr, page_fp16_buf voidptr, page_fp16_slot &i32, block_table &i32, out voidptr, rows i32, start_pos i32, kv_len i32, max_seq_pages i32, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, topk_indices &i32, topk_k i32, stream voidptr) int
+fn C.es_gdn_prefill_kh_direct_v2(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, state_is_f16 i32, stream voidptr) int
+fn C.es_gdn_step_v2_fp8s_state(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, base_ssm_scales voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, stage_ssm_scales voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, mode i32, fp32_mask u64, stream voidptr) int
+fn C.es_gr_apply_and_norm_inject_prefill_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, inject_w voidptr, inject_is_bf16 i32, rms_eps f32, post_out &f32, rows i32, hidden_dim i32, hc_mult i32, stream voidptr) int
+fn C.es_gr_apply_down_up_int8_f16inj_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, down_i8 &i8, down_sc voidptr, up_i8 &i8, up_sc voidptr, inject_f16 voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream voidptr) int
 
 pub fn is_cuda_enabled() bool {
 	$if cuda ? {
@@ -795,6 +815,18 @@ pub fn cast_bf16_to_f16(src_bf16 voidptr, dst_f16 voidptr, n i64, stream Stream)
 	return C.es_cast_bf16_to_f16(src_bf16, dst_f16, n, stream)
 }
 
+pub fn gdn_proj_keep_capture_v2(qkv voidptr, a_proj voidptr, b_proj voidptr, base_conv_state voidptr, keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, d_slots &i32, slot i32, rows i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, layer_idx i32, stream Stream) int {
+	return C.es_gdn_proj_keep_capture_v2(qkv, a_proj, b_proj, base_conv_state, keep_qkv, keep_a, keep_b, conv_hist_init, d_slots, slot, rows, num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots, layer_idx, stream)
+}
+
+pub fn gdn_step_proj_keep_v2(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, spare_conv_state voidptr, spare_ssm_state voidptr, keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, rows i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream Stream) int {
+	return C.es_gdn_step_proj_keep_v2(qkv, conv_w, conv_b, base_conv_state, base_ssm_state, spare_conv_state, spare_ssm_state, keep_qkv, keep_a, keep_b, conv_hist_init, a_proj, b_proj, a_log, dt_bias, d_slots, out, rows, num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots, group_factor, layer_idx, state_is_f16, stream)
+}
+
+pub fn gdn_proj_replay_v2(keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, conv_w voidptr, conv_b voidptr, a_log voidptr, dt_bias voidptr, base_conv_state voidptr, base_ssm_state voidptr, d_slots &i32, slot i32, keep i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream Stream) int {
+	return C.es_gdn_proj_replay_v2(keep_qkv, keep_a, keep_b, conv_hist_init, conv_w, conv_b, a_log, dt_bias, base_conv_state, base_ssm_state, d_slots, slot, keep, num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots, group_factor, layer_idx, state_is_f16, stream)
+}
+
 pub fn gdn_step_v2_ckpt(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, step_conv_stride_elems i64, step_ssm_stride_elems i64, stream Stream) int {
 	return C.es_gdn_step_v2_ckpt(qkv, conv_w, conv_b, base_conv_state, base_ssm_state, stage_conv_state, stage_ssm_state, a_proj, b_proj, a_log, dt_bias, d_slots, out, bsz, seqlen, num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots, group_factor, layer_idx, staged_mode, step_conv_stride_elems, step_ssm_stride_elems, stream)
 }
@@ -869,6 +901,14 @@ pub fn gdn_commit_step_all_f16state(base_conv voidptr, base_ssm voidptr, stage_c
 
 pub fn qk_norm_rope_kv_append_v3(q_f16 voidptr, k_f16 voidptr, v_f16 voidptr, q_norm_w voidptr, k_norm_w voidptr, d_positions &i32, d_block_table &i32, d_page_fp16_slot &i32, max_blocks i32, k_nvfp4 voidptr, k_scales voidptr, v_nvfp4 voidptr, v_scales voidptr, k_fp16_ring voidptr, v_fp16_ring voidptr, k_mean_fp16 voidptr, rows i32, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, tail_pages i32, rotary_dim i32, theta f32, yarn_factor f32, yarn_mscale f32, orig_max f32, eps f32, unit_offset i32, k_pooled_minmax voidptr, d_slots &i32, qsa_max_blocks i32, stream Stream) int {
 	return C.es_qk_norm_rope_kv_append_v3(q_f16, k_f16, v_f16, q_norm_w, k_norm_w, d_positions, d_block_table, d_page_fp16_slot, max_blocks, k_nvfp4, k_scales, v_nvfp4, v_scales, k_fp16_ring, v_fp16_ring, k_mean_fp16, rows, num_q_heads, num_kv_heads, head_dim, page_size, tail_pages, rotary_dim, theta, yarn_factor, yarn_mscale, orig_max, eps, unit_offset, k_pooled_minmax, d_slots, qsa_max_blocks, stream)
+}
+
+pub fn nvfp4_paged_attn_wide_verify(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, out voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, local_tail_pages i32, rows i32, stream Stream) int {
+	return C.es_nvfp4_paged_attn_wide_verify(q, k_nvfp4, k_scales_e4m3, k_mean_fp16, v_nvfp4, v_scales_e4m3, sealkv_fp16, page_fp16_slot, desc, out, num_q_heads, num_kv_heads, head_dim, page_size, sm_scale, d_topk_indices, top_k, local_tail_pages, rows, stream)
+}
+
+pub fn nvfp4_paged_attn_wide_verify_gated(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, gate_buf voidptr, o_suh voidptr, out_had voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, local_tail_pages i32, rows i32, stream Stream) int {
+	return C.es_nvfp4_paged_attn_wide_verify_gated(q, k_nvfp4, k_scales_e4m3, k_mean_fp16, v_nvfp4, v_scales_e4m3, sealkv_fp16, page_fp16_slot, desc, gate_buf, o_suh, out_had, num_q_heads, num_kv_heads, head_dim, page_size, sm_scale, d_topk_indices, top_k, local_tail_pages, rows, stream)
 }
 
 pub fn nvfp4_paged_attn_decode_mr_ex(q voidptr, k_nvfp4 voidptr, k_scales_e4m3 voidptr, k_mean_fp16 voidptr, v_nvfp4 voidptr, v_scales_e4m3 voidptr, sealkv_fp16 voidptr, page_fp16_slot &i32, desc &C.EsGraphDesc, out voidptr, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, d_topk_indices &i32, top_k i32, rows i32, prefer_shared_kv i32, stream Stream) int {
@@ -1294,6 +1334,43 @@ pub fn (k GraphBucketKey) str_key() string {
 	return base
 }
 
+pub fn (k GraphBucketKey) shape_key() string {
+	mut base := if k.rows > 0 {
+		'${k.bucket_rows}:${k.max_seq_pages}:w${k.rows}'
+	} else {
+		'${k.bucket_rows}:${k.max_seq_pages}'
+	}
+	if k.bsz > 1 {
+		base += ':b${k.bsz}'
+	}
+	if k.full_greedy {
+		base += ':fg'
+	}
+	if k.staged_gdn {
+		base += ':sg'
+	}
+	if k.use_qsa_topk {
+		base += ':qsa'
+	}
+	if k.gdn_state_ef_enabled {
+		base += ':ef'
+	}
+	if k.long_kv {
+		base += ':lkv'
+	}
+	if k.photon_active {
+		base += ':ph'
+	}
+	if k.rope_pos_active {
+		base += ':rp'
+	}
+	return base
+}
+
+pub fn (k GraphBucketKey) moving_key() string {
+	return 'sl${k.slot_id}'
+}
+
 pub struct GraphBucketEntry {
 pub:
 	key GraphBucketKey
@@ -1314,16 +1391,25 @@ pub:
 	buckets       []int
 	max_seq_pages int
 pub mut:
-	max_cached_graphs  int         = 48
-	use_clock          u64
-	entries            map[string]GraphBucketEntry
-	capture_mu         &sync.Mutex = sync.new_mutex()
-	capture_locked     bool
-	cooldown_until_ms  i64
-	capture_fail_count int
-	cooldown_ms        i64 = 250
-	aux_stream         Stream
-	dma_stream         Stream
+	max_cached_graphs     int         = 48
+	tier_ways             int         = 4
+	sighting_need         int         = 2
+	use_clock             u64
+	entries               map[string]GraphBucketEntry
+	sightings             map[string]int
+	capture_mu            &sync.Mutex = sync.new_mutex()
+	capture_locked        bool
+	cooldown_until_ms     i64
+	capture_fail_count    int
+	cooldown_ms           i64 = 250
+	aux_stream            Stream
+	dma_stream            Stream
+	exec_update_hits      u64
+	exec_update_fallbacks u64
+	tier_evictions        u64
+	d_lane_slots          &i32 = unsafe { nil }
+	lane_table_cap        int
+	host_lane_slots       []i32
 }
 
 pub fn new_graph_bucket_runner(buckets []int, max_seq_pages int) GraphBucketRunner {
@@ -1333,7 +1419,97 @@ pub fn new_graph_bucket_runner(buckets []int, max_seq_pages int) GraphBucketRunn
 		buckets:       sorted
 		max_seq_pages: max_seq_pages
 		entries:       map[string]GraphBucketEntry{}
+		sightings:     map[string]int{}
 		capture_mu:    sync.new_mutex()
+	}
+}
+
+// should_capture gates graph capture behind a sighting threshold (default 2) so
+// one-shot transient shapes do not pollute the graph cache.
+pub fn (mut r GraphBucketRunner) should_capture(key GraphBucketKey) bool {
+	sk := key.str_key()
+	if e := r.entries[sk] {
+		if e.captured {
+			return false
+		}
+	}
+	need := if r.sighting_need > 0 { r.sighting_need } else { 1 }
+	cnt := (r.sightings[sk] or { 0 }) + 1
+	r.sightings[sk] = cnt
+	return cnt >= need
+}
+
+// stage_lane_table uploads per-lane slot IDs to a fixed device buffer so multi-lane
+// decode graphs can share a single shape entry without baking slot_id into the key.
+pub fn (mut r GraphBucketRunner) stage_lane_table(slots []i32, stream Stream) !&i32 {
+	if slots.len == 0 {
+		return r.d_lane_slots
+	}
+	r.host_lane_slots = slots.clone()
+	if !is_cuda_enabled() {
+		return r.d_lane_slots
+	}
+	if slots.len > r.lane_table_cap || r.d_lane_slots == unsafe { nil } {
+		mut new_cap := if r.lane_table_cap > 0 { r.lane_table_cap } else { 8 }
+		for new_cap < slots.len {
+			new_cap *= 2
+		}
+		new_ptr := &i32(malloc_device(u64(new_cap) * 4)!)
+		if r.d_lane_slots != unsafe { nil } {
+			r.invalidate_captured()
+			free_device(r.d_lane_slots)
+		}
+		r.d_lane_slots = new_ptr
+		r.lane_table_cap = new_cap
+	}
+	rc := memcpy_async(r.d_lane_slots, r.host_lane_slots.data, u64(slots.len) * 4,
+		cuda_memcpy_host_to_device, stream)
+	if rc != 0 {
+		return error('stage_lane_table H2D failed: rc=${rc}')
+	}
+	return r.d_lane_slots
+}
+
+// evict_shape_tier_if_full enforces a 2-tier (shape, moving) N-way LRU (default 4 ways
+// per shape_key) so moving variants cannot crowd out other shapes.
+fn (mut r GraphBucketRunner) evict_shape_tier_if_full(key GraphBucketKey) {
+	ways := if r.tier_ways > 0 { r.tier_ways } else { 4 }
+	target_shape := key.shape_key()
+	exclude_key := key.str_key()
+	for {
+		mut shape_n := 0
+		mut oldest_k := ''
+		mut oldest_ts := u64(0xFFFFFFFFFFFFFFFF)
+		for k, e in r.entries {
+			if k == exclude_key || !e.captured {
+				continue
+			}
+			if e.key.shape_key() != target_shape {
+				continue
+			}
+			shape_n++
+			if e.last_used < oldest_ts {
+				oldest_ts = e.last_used
+				oldest_k = k
+			}
+		}
+		if shape_n < ways || oldest_k.len == 0 {
+			break
+		}
+		mut ev := r.entries[oldest_k] or { break }
+		$if cuda ? {
+			if ev.exec != unsafe { nil } {
+				C.cudaGraphExecDestroy(ev.exec)
+				ev.exec = unsafe { nil }
+			}
+			if ev.graph != unsafe { nil } {
+				C.cudaGraphDestroy(ev.graph)
+				ev.graph = unsafe { nil }
+			}
+		}
+		ev.captured = false
+		r.entries[oldest_k] = ev
+		r.tier_evictions++
 	}
 }
 
@@ -1507,6 +1683,7 @@ pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream
 		r.capture_mu.unlock()
 		return error('cudaStreamBeginCapture(${key.str_key()}) deferred during self-heal cooldown')
 	}
+	r.evict_shape_tier_if_full(key)
 	r.evict_lru_if_full(key.str_key())
 	mut entry := r.get_or_alloc(key) or {
 		r.capture_mu.unlock()
@@ -1514,10 +1691,8 @@ pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream
 	}
 	r.sync_aux_and_dma_streams()
 	$if cuda ? {
-		if entry.exec != unsafe { nil } {
-			C.cudaGraphExecDestroy(entry.exec)
-			entry.exec = unsafe { nil }
-		}
+		// Preserve entry.exec across recapture so end_capture_and_instantiate can
+		// attempt an in-place cudaGraphExecUpdate before falling back to destroy+instantiate.
 		if entry.graph != unsafe { nil } {
 			C.cudaGraphDestroy(entry.graph)
 			entry.graph = unsafe { nil }
@@ -1585,34 +1760,51 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 			}
 			return error('cudaStreamEndCapture(${key.str_key()}) failed: rc=${rc_end}')
 		}
-		mut ex := voidptr(unsafe { nil })
-		mut rc_inst := C.cudaGraphInstantiate(&ex, gr, 0)
-		if rc_inst == cuda_err_memory_allocation || rc_inst == cuda_err_not_permitted {
-			// Self-heal on cudaErrorMemoryAllocation (2) or cudaErrorNotPermitted (800):
-			// evict half the least-recently-used captured graphs, tighten dynamic cap,
-			// and retry once before entering a short cooldown.
-			_ = C.cudaGetLastError()
-			evicted := r.evict_lru_half(key)
-			if r.max_cached_graphs > 4 {
-				next_cap := r.max_cached_graphs * 3 / 4
-				r.max_cached_graphs = if next_cap >= 4 { next_cap } else { 4 }
+		mut updated_in_place := false
+		if entry.exec != unsafe { nil } {
+			mut upd_info := [8]u64{}
+			rc_upd := C.cudaGraphExecUpdate(entry.exec, gr, voidptr(&upd_info[0]))
+			if rc_upd == 0 {
+				updated_in_place = true
+				r.exec_update_hits++
+				entry.graph = gr
+			} else {
+				_ = C.cudaGetLastError()
+				r.exec_update_fallbacks++
+				C.cudaGraphExecDestroy(entry.exec)
+				entry.exec = unsafe { nil }
 			}
-			if evicted > 0 {
-				ex = unsafe { nil }
-				rc_inst = C.cudaGraphInstantiate(&ex, gr, 0)
+		}
+		if !updated_in_place {
+			mut ex := voidptr(unsafe { nil })
+			mut rc_inst := C.cudaGraphInstantiate(&ex, gr, 0)
+			if rc_inst == cuda_err_memory_allocation || rc_inst == cuda_err_not_permitted {
+				// Self-heal on cudaErrorMemoryAllocation (2) or cudaErrorNotPermitted (800):
+				// evict half the least-recently-used captured graphs, tighten dynamic cap,
+				// and retry once before entering a short cooldown.
+				_ = C.cudaGetLastError()
+				evicted := r.evict_lru_half(key)
+				if r.max_cached_graphs > 4 {
+					next_cap := r.max_cached_graphs * 3 / 4
+					r.max_cached_graphs = if next_cap >= 4 { next_cap } else { 4 }
+				}
+				if evicted > 0 {
+					ex = unsafe { nil }
+					rc_inst = C.cudaGraphInstantiate(&ex, gr, 0)
+				}
+				if rc_inst != 0 {
+					r.tighten_cap_and_cooldown()
+				}
 			}
 			if rc_inst != 0 {
-				r.tighten_cap_and_cooldown()
+				_ = C.cudaGetLastError()
+				C.cudaGraphDestroy(gr)
+				entry.captured = false
+				return error('cudaGraphInstantiate(${key.str_key()}) failed: rc=${rc_inst}')
 			}
+			entry.graph = gr
+			entry.exec = ex
 		}
-		if rc_inst != 0 {
-			_ = C.cudaGetLastError()
-			C.cudaGraphDestroy(gr)
-			entry.captured = false
-			return error('cudaGraphInstantiate(${key.str_key()}) failed: rc=${rc_inst}')
-		}
-		entry.graph = gr
-		entry.exec = ex
 	}
 	_ = stream
 	r.capture_fail_count = 0
@@ -1620,6 +1812,28 @@ pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey,
 	r.use_clock++
 	entry.last_used = r.use_clock
 	entry.captured = true
+}
+
+// update_or_instantiate_cpu exercises the in-place exec update vs fallback
+// state machine on CPU builds for deterministic verification.
+pub fn (mut r GraphBucketRunner) update_or_instantiate_cpu(key GraphBucketKey, update_succeeds bool) !bool {
+	r.evict_shape_tier_if_full(key)
+	r.evict_lru_if_full(key.str_key())
+	mut entry := r.get_or_alloc(key)!
+	mut updated := false
+	if entry.captured {
+		if update_succeeds {
+			r.exec_update_hits++
+			updated = true
+		} else {
+			r.exec_update_fallbacks++
+			updated = false
+		}
+	}
+	r.use_clock++
+	entry.last_used = r.use_clock
+	entry.captured = true
+	return updated
 }
 
 pub fn (mut r GraphBucketRunner) abort_capture(stream Stream) {
@@ -1683,6 +1897,7 @@ pub fn (mut r GraphBucketRunner) invalidate_captured() {
 		}
 		entry.captured = false
 	}
+	r.sightings.clear()
 }
 
 pub fn (mut r GraphBucketRunner) destroy() {
@@ -1701,6 +1916,13 @@ pub fn (mut r GraphBucketRunner) destroy() {
 		entry.captured = false
 	}
 	r.entries.clear()
+	r.sightings.clear()
+	if r.d_lane_slots != unsafe { nil } {
+		free_device(r.d_lane_slots)
+		r.d_lane_slots = unsafe { nil }
+		r.lane_table_cap = 0
+	}
+	r.host_lane_slots.clear()
 }
 
 // CUDA Driver Virtual Memory Management (VMM) FFI loaded dynamically via
@@ -1938,4 +2160,94 @@ pub fn vmm_import_posix_fd(fd int) !u64 {
 		return error('cuMemImportFromShareableHandle(fd=${fd}) failed: rc=${rc}')
 	}
 	return handle
+}
+
+// --- Speculative block drafter FFI wrappers ---
+
+pub fn dflash2_tap_hc_mean_bf16(streams_f32 &f32, hidden_f16 voidptr, tap_out voidptr, bsz int, rows int, num_streams int, hidden_dim int, tap_slot int, num_taps int, stream Stream) int {
+	return C.es_dflash2_tap_hc_mean_bf16(streams_f32, hidden_f16, tap_out, bsz, rows, num_streams,
+		hidden_dim, tap_slot, num_taps, stream)
+}
+
+pub fn dflash2_dynamic_conv_bf16(x_in voidptr, base_kernel voidptr, dyn_proj_out voidptr, x_out voidptr, bsz int, block_size int, hidden_dim int, group_size int, kernel_size int, stream Stream) int {
+	return C.es_dflash2_dynamic_conv_bf16(x_in, base_kernel, dyn_proj_out, x_out, bsz, block_size,
+		hidden_dim, group_size, kernel_size, stream)
+}
+
+pub fn dflash2_kv_ring_append_bf16(k_new voidptr, v_new voidptr, k_ring voidptr, v_ring voidptr, slot_ids &i32, ring_pos &i32, bsz int, n_new int, num_kv_heads int, head_dim int, ring_cap int, stream Stream) int {
+	return C.es_dflash2_kv_ring_append_bf16(k_new, v_new, k_ring, v_ring, slot_ids, ring_pos, bsz,
+		n_new, num_kv_heads, head_dim, ring_cap, stream)
+}
+
+pub fn dflash2_bidir_sliding_attn_bf16(q_in voidptr, k_block voidptr, v_block voidptr, k_ring voidptr, v_ring voidptr, q_norm_w voidptr, k_norm_w voidptr, slot_ids &i32, ctx_lens &i32, base_pos &i32, attn_out voidptr, bsz int, block_size int, num_q_heads int, num_kv_heads int, head_dim int, ring_cap int, rope_theta f32, rms_eps f32, stream Stream) int {
+	return C.es_dflash2_bidir_sliding_attn_bf16(q_in, k_block, v_block, k_ring, v_ring, q_norm_w,
+		k_norm_w, slot_ids, ctx_lens, base_pos, attn_out, bsz, block_size, num_q_heads,
+		num_kv_heads, head_dim, ring_cap, rope_theta, rms_eps, stream)
+}
+
+pub fn dflash2_select_chain_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, vocab_size int, selector_rank int, top_k int, stream Stream) int {
+	return C.es_dflash2_select_chain_bf16(logits_f32, proj_hidden, pred_cb, succ_cb, root_tokens,
+		out_tokens, out_probs, out_sum_sq, bsz, block_size, vocab_size, selector_rank, top_k, stream)
+}
+
+pub fn dflash2_select_tree_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, stream Stream) int {
+	return C.es_dflash2_select_tree_bf16(logits_f32, proj_hidden, pred_cb, succ_cb, root_token,
+		out_tokens, out_parents, out_scores, out_count, block_size, vocab_size, selector_rank,
+		top_k, max_nodes, branch_factor, stream)
+}
+
+// --- GDN Strahler tree verification, commit, multi-lane replay, prefill & FP8S ---
+
+pub fn gdn_tree_verify_strahler_v2(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, parent_idx &i32, d_slots &i32, slot i32, keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, out voidptr, num_nodes i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream Stream) int {
+	return C.es_gdn_tree_verify_strahler_v2(qkv, conv_w, conv_b, base_conv_state, base_ssm_state,
+		a_proj, b_proj, a_log, dt_bias, parent_idx, d_slots, slot, keep_qkv, keep_a, keep_b,
+		conv_hist_init, out, num_nodes, num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+		num_gdn_layers, slots, group_factor, layer_idx, state_is_f16, stream)
+}
+
+pub fn gdn_tree_keep_commit_v2(keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, conv_w voidptr, conv_b voidptr, a_log voidptr, dt_bias voidptr, base_conv_state voidptr, base_ssm_state voidptr, accepted_nodes &i32, d_slots &i32, slot i32, keep i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream Stream) int {
+	return C.es_gdn_tree_keep_commit_v2(keep_qkv, keep_a, keep_b, conv_hist_init, conv_w, conv_b,
+		a_log, dt_bias, base_conv_state, base_ssm_state, accepted_nodes, d_slots, slot, keep,
+		num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots, group_factor,
+		layer_idx, state_is_f16, stream)
+}
+
+pub fn gdn_proj_replay_many_v2(keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, conv_w voidptr, conv_b voidptr, a_log voidptr, dt_bias voidptr, base_conv_state voidptr, base_ssm_state voidptr, d_slots &i32, d_keep &i32, num_lanes i32, lane_proj_stride i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream Stream) int {
+	return C.es_gdn_proj_replay_many_v2(keep_qkv, keep_a, keep_b, conv_hist_init, conv_w, conv_b,
+		a_log, dt_bias, base_conv_state, base_ssm_state, d_slots, d_keep, num_lanes,
+		lane_proj_stride, num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots,
+		group_factor, layer_idx, state_is_f16, stream)
+}
+
+pub fn nvfp4_paged_prefill_gqa_tc(q voidptr, k_nvfp4 voidptr, k_scales voidptr, k_mean voidptr, v_nvfp4 voidptr, v_scales voidptr, page_fp16_buf voidptr, page_fp16_slot &i32, block_table &i32, out voidptr, rows i32, start_pos i32, kv_len i32, max_seq_pages i32, num_q_heads i32, num_kv_heads i32, head_dim i32, page_size i32, sm_scale f32, topk_indices &i32, topk_k i32, stream Stream) int {
+	return C.es_nvfp4_paged_prefill_gqa_tc(q, k_nvfp4, k_scales, k_mean, v_nvfp4, v_scales,
+		page_fp16_buf, page_fp16_slot, block_table, out, rows, start_pos, kv_len, max_seq_pages,
+		num_q_heads, num_kv_heads, head_dim, page_size, sm_scale, topk_indices, topk_k, stream)
+}
+
+pub fn gdn_prefill_kh_direct_v2(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, state_is_f16 i32, stream Stream) int {
+	return C.es_gdn_prefill_kh_direct_v2(qkv, conv_w, conv_b, base_conv_state, base_ssm_state,
+		stage_conv_state, stage_ssm_state, a_proj, b_proj, a_log, dt_bias, d_slots, out, bsz,
+		seqlen, num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots,
+		group_factor, layer_idx, staged_mode, state_is_f16, stream)
+}
+
+pub fn gdn_step_v2_fp8s_state(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, base_ssm_scales voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, stage_ssm_scales voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out voidptr, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, mode i32, fp32_mask u64, stream Stream) int {
+	return C.es_gdn_step_v2_fp8s_state(qkv, conv_w, conv_b, base_conv_state, base_ssm_state,
+		base_ssm_scales, stage_conv_state, stage_ssm_state, stage_ssm_scales, a_proj, b_proj,
+		a_log, dt_bias, d_slots, out, bsz, seqlen, num_k_heads, head_k_dim, num_v_heads,
+		head_v_dim, num_gdn_layers, slots, group_factor, layer_idx, staged_mode, mode, fp32_mask,
+		stream)
+}
+
+pub fn gr_apply_and_norm_inject_prefill_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, inject_w voidptr, inject_is_bf16 i32, rms_eps f32, post_out &f32, rows i32, hidden_dim i32, hc_mult i32, stream Stream) int {
+	return C.es_gr_apply_and_norm_inject_prefill_f32(streams_f32, sublayer_out_f16, prev_post_f32,
+		next_hc_norm_w, inject_w, inject_is_bf16, rms_eps, post_out, rows, hidden_dim, hc_mult,
+		stream)
+}
+
+pub fn gr_apply_down_up_int8_f16inj_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, down_i8 &i8, down_sc voidptr, up_i8 &i8, up_sc voidptr, inject_f16 voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream Stream) int {
+	return C.es_gr_apply_down_up_int8_f16inj_f32(streams_f32, sublayer_out_f16, prev_post_f32,
+		next_hc_norm_w, down_i8, down_sc, up_i8, up_sc, inject_f16, rms_eps, post_out, mixed_f16,
+		dots_f32, rows, hidden_dim, hc_mult, lowrank, stream)
 }

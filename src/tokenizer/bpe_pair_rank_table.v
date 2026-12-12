@@ -1124,3 +1124,143 @@ pub fn encode_pretoken_with_ignore_merges(vocab map[string]u32, table &PairRankT
 	}
 	return bpe_merge_tiered(table, ids)
 }
+
+// ============================================================================
+// Leftmost-Longest Aho-Corasick Added-Token Automaton
+// ============================================================================
+
+pub struct AddedTokenAcNode {
+pub mut:
+	next      [256]int
+	depth     int
+	dict_link int = -1
+	match_id  u32
+	is_match  bool
+}
+
+pub struct AddedTokenAutomaton {
+pub mut:
+	nodes       []AddedTokenAcNode
+	has_entries bool
+}
+
+// new_added_token_automaton compiles an added-token map into a byte-indexed DFA
+// supporting O(N) leftmost-longest matching with a fast root-state skip loop.
+pub fn new_added_token_automaton(added map[string]u32) AddedTokenAutomaton {
+	if added.len == 0 {
+		return AddedTokenAutomaton{
+			nodes:       []AddedTokenAcNode{}
+			has_entries: false
+		}
+	}
+	mut nodes := []AddedTokenAcNode{cap: added.len * 8 + 1}
+	nodes << AddedTokenAcNode{
+		depth:     0
+		dict_link: -1
+	}
+	mut any_added := false
+	for tok, id in added {
+		if tok.len == 0 {
+			continue
+		}
+		any_added = true
+		mut cur := 0
+		for i := 0; i < tok.len; i++ {
+			b := tok[i]
+			mut nxt := nodes[cur].next[b]
+			if nxt == 0 {
+				nxt = nodes.len
+				nodes << AddedTokenAcNode{
+					depth:     nodes[cur].depth + 1
+					dict_link: -1
+				}
+				nodes[cur].next[b] = nxt
+			}
+			cur = nxt
+		}
+		nodes[cur].is_match = true
+		nodes[cur].match_id = id
+	}
+	if !any_added {
+		return AddedTokenAutomaton{
+			nodes:       []AddedTokenAcNode{}
+			has_entries: false
+		}
+	}
+	mut fail := []int{len: nodes.len, init: 0}
+	mut queue := []int{cap: nodes.len}
+	for b := 0; b < 256; b++ {
+		v := nodes[0].next[b]
+		if v > 0 {
+			fail[v] = 0
+			queue << v
+		}
+	}
+	mut q_head := 0
+	for q_head < queue.len {
+		u := queue[q_head]
+		q_head++
+		fu := fail[u]
+		for b := 0; b < 256; b++ {
+			v := nodes[u].next[b]
+			if v > 0 {
+				fv := nodes[fu].next[b]
+				fail[v] = fv
+				nodes[v].dict_link = if nodes[fv].is_match { fv } else { nodes[fv].dict_link }
+				queue << v
+			} else {
+				nodes[u].next[b] = nodes[fu].next[b]
+			}
+		}
+	}
+	return AddedTokenAutomaton{
+		nodes:       nodes
+		has_entries: true
+	}
+}
+
+// find_next_leftmost_longest finds the earliest-starting, and among ties longest,
+// added-token match in `text[start..]`. Returns (-1, -1, 0) if no match exists.
+pub fn (ac &AddedTokenAutomaton) find_next_leftmost_longest(text string, start int) (int, int, u32) {
+	if !ac.has_entries || start >= text.len || ac.nodes.len == 0 {
+		return -1, -1, u32(0)
+	}
+	mut state := 0
+	mut best_start := -1
+	mut best_end := -1
+	mut best_id := u32(0)
+	mut i := start
+	for i < text.len {
+		if state == 0 && best_start < 0 {
+			for i < text.len && ac.nodes[0].next[text[i]] == 0 {
+				i++
+			}
+			if i >= text.len {
+				break
+			}
+		}
+		state = ac.nodes[state].next[text[i]]
+		out_node := if ac.nodes[state].is_match { state } else { ac.nodes[state].dict_link }
+		if out_node >= 0 {
+			m_start := (i + 1) - ac.nodes[out_node].depth
+			m_end := i + 1
+			if best_start < 0 || m_start < best_start
+				|| (m_start == best_start && m_end > best_end) {
+				best_start = m_start
+				best_end = m_end
+				best_id = ac.nodes[out_node].match_id
+			}
+		}
+		if best_start >= 0 {
+			cur_start := (i + 1) - ac.nodes[state].depth
+			if cur_start > best_start {
+				return best_start, best_end, best_id
+			}
+		}
+		i++
+	}
+	if best_start >= 0 {
+		return best_start, best_end, best_id
+	}
+	return -1, -1, u32(0)
+}

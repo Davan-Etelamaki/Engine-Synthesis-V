@@ -2,6 +2,49 @@
 
 namespace {
 
+template <bool EVICT_FIRST>
+__device__ __forceinline__ uint4 moe_ld_w4(const uint32_t* ptr, uint64_t l2_pol) {
+    if constexpr (EVICT_FIRST) {
+        return es_ld_evict_first_u32x4(ptr, l2_pol);
+    } else {
+        (void)l2_pol;
+        return __ldcs(reinterpret_cast<const uint4*>(ptr));
+    }
+}
+
+__device__ __forceinline__ uint32_t moe_unpack_u4_tile24(const uint4& q, int tile_j, int lane) {
+    const int src = tile_j * 6 + (lane >> 2);
+    const int comp = lane & 3;
+    const uint32_t x = __shfl_sync(0xffffffffu, q.x, src);
+    const uint32_t y = __shfl_sync(0xffffffffu, q.y, src);
+    const uint32_t z = __shfl_sync(0xffffffffu, q.z, src);
+    const uint32_t w = __shfl_sync(0xffffffffu, q.w, src);
+    return (comp == 0) ? x : ((comp == 1) ? y : ((comp == 2) ? z : w));
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ uint32_t moe_gu_pdl_prefetch_u4(const uint32_t* ptr, uint64_t l2_pol) {
+    uint4 v;
+#if ES_USE_L2_CACHE_HINT
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(static_cast<unsigned long long>(l2_pol))
+        : "memory");
+#else
+    (void)l2_pol;
+    asm volatile(
+        "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr)
+        : "memory");
+#endif
+    uint32_t tag = (v.x ^ v.y) ^ (v.z ^ v.w);
+    asm volatile("" : "+r"(tag) :: "memory");
+    return tag;
+}
+#endif
+
 template <int cb, bool EVICT_FIRST>
 __device__ __forceinline__ void moe_gu_b3_wnt4_pipelined(
     const uint32_t* __restrict__ w_trellis,
@@ -36,36 +79,61 @@ __device__ __forceinline__ void moe_gu_b3_wnt4_pipelined(
     half2 h1[4] = {z2, z2, z2, z2};
 
     const uint64_t l2_pol = EVICT_FIRST ? es_evict_first_policy() : 0ULL;
-    uint32_t r0 = moe_ld_w<EVICT_FIRST>(tp + 0 * 32 + lane, l2_pol);
-    uint32_t r1 = moe_ld_w<EVICT_FIRST>(tp + 1 * 32 + lane, l2_pol);
-    uint32_t r2 = moe_ld_w<EVICT_FIRST>(tp + 2 * 32 + lane, l2_pol);
-
-    for (int i = 0; i < my_kt; ++i) {
-        tp += step_u32;
-        uint32_t n0, n1, n2;
-        if (i + 1 < my_kt) {
-            n0 = moe_ld_w<EVICT_FIRST>(tp + 0 * 32 + lane, l2_pol);
-            n1 = moe_ld_w<EVICT_FIRST>(tp + 1 * 32 + lane, l2_pol);
-            n2 = moe_ld_w<EVICT_FIRST>(tp + 2 * 32 + lane, l2_pol);
+    if ((((uintptr_t)w_trellis) & 15u) == 0u) {
+        uint4 q = (lane < 24) ? moe_ld_w4<EVICT_FIRST>(tp + lane * 4, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
+        for (int i = 0; i < my_kt; ++i) {
+            tp += step_u32;
+            uint4 q_next = make_uint4(0u, 0u, 0u, 0u);
+            if (i + 1 < my_kt && lane < 24) {
+                q_next = moe_ld_w4<EVICT_FIRST>(tp + lane * 4, l2_pol);
+            }
+            const int tk = warp + i * WK;
+            const half2 a0 = sh_x[tk * 8 + kl];
+            const half2 a1 = sh_x[tk * 8 + kl + 4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t wtj = moe_unpack_u4_tile24(q, j, lane);
+                half2 f0[2], f1[2];
+                es_dq_shfl<3, cb>(wtj, lane, f0, f1);
+                h0[j] = __hfma2(a0, f0[0], __hfma2(a1, f0[1], h0[j]));
+                h1[j] = __hfma2(a0, f1[0], __hfma2(a1, f1[1], h1[j]));
+            }
+            if (i + 1 < my_kt) {
+                q = q_next;
+            }
         }
+    } else {
+        uint32_t r0 = moe_ld_w<EVICT_FIRST>(tp + 0 * 32 + lane, l2_pol);
+        uint32_t r1 = moe_ld_w<EVICT_FIRST>(tp + 1 * 32 + lane, l2_pol);
+        uint32_t r2 = moe_ld_w<EVICT_FIRST>(tp + 2 * 32 + lane, l2_pol);
 
-        const int tk = warp + i * WK;
-        const half2 a0 = sh_x[tk * 8 + kl];
-        const half2 a1 = sh_x[tk * 8 + kl + 4];
-        uint32_t wt[4];
-        es_unpack4_3bpw(r0, r1, r2, lane, wt[0], wt[1], wt[2], wt[3]);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            half2 f0[2], f1[2];
-            es_dq_shfl<3, cb>(wt[j], lane, f0, f1);
-            h0[j] = __hfma2(a0, f0[0], __hfma2(a1, f0[1], h0[j]));
-            h1[j] = __hfma2(a0, f1[0], __hfma2(a1, f1[1], h1[j]));
-        }
+        for (int i = 0; i < my_kt; ++i) {
+            tp += step_u32;
+            uint32_t n0, n1, n2;
+            if (i + 1 < my_kt) {
+                n0 = moe_ld_w<EVICT_FIRST>(tp + 0 * 32 + lane, l2_pol);
+                n1 = moe_ld_w<EVICT_FIRST>(tp + 1 * 32 + lane, l2_pol);
+                n2 = moe_ld_w<EVICT_FIRST>(tp + 2 * 32 + lane, l2_pol);
+            }
 
-        if (i + 1 < my_kt) {
-            r0 = n0;
-            r1 = n1;
-            r2 = n2;
+            const int tk = warp + i * WK;
+            const half2 a0 = sh_x[tk * 8 + kl];
+            const half2 a1 = sh_x[tk * 8 + kl + 4];
+            uint32_t wt[4];
+            es_unpack4_3bpw(r0, r1, r2, lane, wt[0], wt[1], wt[2], wt[3]);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                half2 f0[2], f1[2];
+                es_dq_shfl<3, cb>(wt[j], lane, f0, f1);
+                h0[j] = __hfma2(a0, f0[0], __hfma2(a1, f0[1], h0[j]));
+                h1[j] = __hfma2(a0, f1[0], __hfma2(a1, f1[1], h1[j]));
+            }
+
+            if (i + 1 < my_kt) {
+                r0 = n0;
+                r1 = n1;
+                r2 = n2;
+            }
         }
     }
 
@@ -115,20 +183,39 @@ void moe_exl3_gate_up_splitk_kernel(
     int nt_base = nb * WNT;
     int ntiles = inter_dim >> 4;
 
-    es_internal::es_pdl_wait();
-
-    int32_t eid = d_expert_ids[(int64_t)r * top_k + k];
-    float rw = d_weights[(int64_t)r * top_k + k];
-    if (eid < 0 || rw == 0.0f) {
-        es_internal::es_pdl_trigger_block();
-        return;
-    }
-
     int total_h128 = hidden_dim >> 7;
     int h128_per_sk = (total_h128 + SPLIT_K - 1) / SPLIT_K;
     int k_start = (sk * h128_per_sk) << 7;
     int k_end = ((sk + 1) * h128_per_sk) << 7;
     if (k_end > hidden_dim) k_end = hidden_dim;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        const uint32_t* pf_ptr = (const uint32_t*)(proj ? d_up_trellis[0] : d_gate_trellis[0]);
+        if (pf_ptr != nullptr && (((uintptr_t)pf_ptr) & 15u) == 0u) {
+            const int pf_bpw = (bits > 0) ? bits : (proj ? (int)d_up_bpw[0] : (int)d_gate_bpw[0]);
+            const size_t tile_u32 = (size_t)(8 * pf_bpw);
+            const size_t total_u4 = ((size_t)(hidden_dim >> 4) * (size_t)ntiles * tile_u32) >> 2;
+            const size_t base_u4 = (((size_t)((k_start >> 4) + warp) * (size_t)ntiles + (size_t)nt_base) * tile_u32) >> 2;
+            const size_t idx_u4 = base_u4 + (size_t)lane;
+            if (idx_u4 < total_u4) {
+                pf_tag = moe_gu_pdl_prefetch_u4(pf_ptr + (idx_u4 << 2), es_evict_first_policy());
+            }
+        }
+    }
+#endif
+
+    es_internal::es_pdl_wait();
+
+    int32_t eid = d_expert_ids[(int64_t)r * top_k + k];
+    float rw = d_weights[(int64_t)r * top_k + k];
+    if (eid < 0 || rw == 0.0f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        return;
+    }
 
     __shared__ half2 sh_x[CHUNK_K / 2];
     __shared__ float sh_red[WK][64];
@@ -232,6 +319,12 @@ void moe_exl3_gate_up_splitk_kernel(
         if (k0 + CHUNK_K < k_end) __syncthreads();
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+
     int col_in_tile = lane >> 2;
     #pragma unroll
     for (int t = 0; t < WNT; ++t) {
@@ -255,7 +348,11 @@ void moe_exl3_gate_up_splitk_kernel(
         size_t base_off = ((size_t)(pair_idx * SPLIT_K + sk) * 2 + (size_t)proj) * (size_t)inter_dim + (size_t)(n0 + threadIdx.x);
         partials[base_off] = s;
     }
-    es_internal::es_pdl_trigger_block();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (__builtin_expect(hidden_dim < 0, 0)) {
+        partials[threadIdx.x] = __uint_as_float(pf_tag);
+    }
+#endif
 }
 
 template <int SPLIT_K>
@@ -275,19 +372,33 @@ void moe_exl3_gate_up_splitk_finalize_kernel(
     int r = (int)blockIdx.z;
     int64_t pair_idx = (int64_t)r * top_k + k;
 
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int n0 = nb * 128;
+    const int c4 = lane * 4;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        const half* pf_svh = (warp == 0)
+            ? (d_gate_svh ? (const half*)d_gate_svh[0] : nullptr)
+            : (d_up_svh ? (const half*)d_up_svh[0] : nullptr);
+        if (pf_svh != nullptr && n0 + 128 <= inter_dim && lane < 16 && ((((uintptr_t)(pf_svh + n0)) & 15u) == 0u)) {
+            pf_tag = moe_gu_pdl_prefetch_u4(reinterpret_cast<const uint32_t*>(pf_svh + n0) + lane * 4, es_evict_first_policy());
+        }
+    }
+#endif
+
     es_internal::es_pdl_wait();
 
     int32_t eid = d_expert_ids[pair_idx];
     float rw = d_weights[pair_idx];
     if (eid < 0 || rw == 0.0f) {
-        es_internal::es_pdl_trigger_block();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
         return;
     }
-
-    const int warp = (int)(threadIdx.x >> 5);
-    const int lane = (int)(threadIdx.x & 31);
-    const int n0 = nb * 128;
-    const int c4 = lane * 4;
 
     __shared__ float sh_u[128];
 
@@ -309,6 +420,12 @@ void moe_exl3_gate_up_splitk_finalize_kernel(
             if (n0 + c4 + 3 < inter_dim) v3 += partials[base_off + 3];
         }
     }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 
     const half* svh = (warp == 0)
         ? (d_gate_svh ? (const half*)d_gate_svh[eid] : nullptr)
@@ -351,7 +468,11 @@ void moe_exl3_gate_up_splitk_finalize_kernel(
             if (n0 + c4 + 3 < inter_dim) dst[3] = __float2half_rn(o3);
         }
     }
-    es_internal::es_pdl_trigger_block();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (__builtin_expect(inter_dim < 0, 0)) {
+        act_buf[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
+#endif
 }
 
 template <int bits, int cb, bool EVICT_FIRST>
@@ -382,12 +503,38 @@ void moe_exl3_gate_up_swiglu_kernel(
     int k = (int)blockIdx.y;
     int nb = (int)blockIdx.x;
 
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int kl = lane & 3;
+    int n0 = nb * 128;
+    int nt_base = nb * WNT;
+    int ntiles = inter_dim >> 4;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        const uint32_t* pf_ptr = (const uint32_t*)d_gate_trellis[0];
+        if (pf_ptr != nullptr && (((uintptr_t)pf_ptr) & 15u) == 0u) {
+            const int pf_bpw = (bits > 0) ? bits : (int)d_gate_bpw[0];
+            const size_t tile_u32 = (size_t)(8 * pf_bpw);
+            const size_t total_u4 = ((size_t)(hidden_dim >> 4) * (size_t)ntiles * tile_u32) >> 2;
+            const size_t base_u4 = (((size_t)warp * (size_t)ntiles + (size_t)nt_base) * tile_u32) >> 2;
+            const size_t idx_u4 = base_u4 + (size_t)lane;
+            if (idx_u4 < total_u4) {
+                pf_tag = moe_gu_pdl_prefetch_u4(pf_ptr + (idx_u4 << 2), es_evict_first_policy());
+            }
+        }
+    }
+#endif
+
     es_internal::es_pdl_wait();
 
     int32_t eid = d_expert_ids[(int64_t)r * top_k + k];
     float rw = d_weights[(int64_t)r * top_k + k];
     if (eid < 0 || rw == 0.0f) {
-        es_internal::es_pdl_trigger_block();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
         return;
     }
 
@@ -399,13 +546,6 @@ void moe_exl3_gate_up_swiglu_kernel(
     const half* u_svh = d_up_svh ? (const half*)d_up_svh[eid] : nullptr;
     [[maybe_unused]] const int g_bpw = (bits > 0) ? bits : (int)d_gate_bpw[eid];
     [[maybe_unused]] const int u_bpw = (bits > 0) ? bits : (int)d_up_bpw[eid];
-
-    int warp = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
-    int kl = lane & 3;
-    int n0 = nb * 128;
-    int nt_base = nb * WNT;
-    int ntiles = inter_dim >> 4;
     const half* x_row = hidden_f16 + (int64_t)r * hidden_dim;
 
     __shared__ half2 sh_xg[CHUNK_K / 2];
@@ -516,6 +656,12 @@ void moe_exl3_gate_up_swiglu_kernel(
         if (k0 + CHUNK_K < hidden_dim) __syncthreads();
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+
     int col_in_tile = lane >> 2;
     #pragma unroll
     for (int t = 0; t < WNT; ++t) {
@@ -561,7 +707,11 @@ void moe_exl3_gate_up_swiglu_kernel(
         float silu_g = gv / (1.0f + expf(-gv));
         act_buf[((int64_t)r * top_k + k) * inter_dim + n0 + threadIdx.x] = __float2half_rn(silu_g * uv);
     }
-    es_internal::es_pdl_trigger_block();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (__builtin_expect(hidden_dim < 0, 0)) {
+        act_buf[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
+#endif
 }
 
 template <int bits, int cb, bool EVICT_FIRST>

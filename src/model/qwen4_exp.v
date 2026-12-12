@@ -176,6 +176,7 @@ pub mut:
 // from its scalar geometry args. See ModelConfig::gdn_state_strides for the
 // binding layout contract and es_kernels.h es_gdn_step_v2.
 const gdn_max_verify_steps = 8
+const gdn_proj_keep_max_rows = 128
 
 pub struct GdnRuntimeBuffers {
 pub mut:
@@ -189,6 +190,18 @@ pub mut:
 	verify_ring_base       voidptr
 	verify_ring_bytes      u64
 	verify_ckpt_active     bool
+	proj_keep_base         voidptr
+	proj_keep_bytes        u64
+	proj_keep_cap_rows     int
+	proj_keep_qkv          voidptr
+	proj_keep_a            voidptr
+	proj_keep_b            voidptr
+	proj_keep_conv_hist    voidptr
+	proj_keep_qkv_stride   u64
+	proj_keep_ab_stride    u64
+	proj_keep_conv_stride  u64
+	proj_keep_active       bool
+	proj_keep_aux_pending  bool
 	deltalog_base          voidptr
 	deltalog_bytes         u64
 	deltalog_slots         int
@@ -214,6 +227,14 @@ pub mut:
 	stage_ssm_err_i4       &u8  = unsafe { nil }
 	slot_gdn_is_i8         []bool
 	slot_gdn_is_ef         []bool
+	ssm_fp8s_base          voidptr
+	ssm_fp8s_bytes         u64
+	ssm_fp8s_slots         int
+	base_ssm_fp8s          voidptr
+	base_ssm_fp8s_scales   voidptr
+	stage_ssm_fp8s         voidptr
+	stage_ssm_fp8s_scales  voidptr
+	slot_gdn_is_fp8s       []bool
 	// Fix-PR (PM spec seq 2752) item 3: exact-f32 A_log/dt_bias bands for GDN
 	// ABI v2 (`const float*`). Checkpoint stores them BF16 [num_v_heads]; the
 	// staged 2-byte pointers (lw.gdn_a_log/gdn_dt_bias) would be garbage read
@@ -979,6 +1000,18 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 
 pub fn (m &Qwen4ExpModel) has_vision_encoder() bool {
 	return m.vision_enc != unsafe { nil } && m.vision_idx.has_vision()
+}
+
+pub fn (m &Qwen4ExpModel) gdn_fp8s_active() bool {
+	return m.cfg.gdn_state_fp8s_mode > 0
+}
+
+pub fn (m &Qwen4ExpModel) gdn_fp32_mask() u64 {
+	return m.cfg.gdn_state_fp32_mask
+}
+
+pub fn (m &Qwen4ExpModel) dflash_ready() bool {
+	return m.dflash.active && m.dflash.gpu_ready
 }
 
 pub fn (mut m Qwen4ExpModel) encode_image_url(url string) !multimodal.EncodedImageTokens {

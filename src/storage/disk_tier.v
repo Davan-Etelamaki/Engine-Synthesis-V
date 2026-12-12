@@ -5,11 +5,14 @@ import os
 import sync
 import time
 
+#flag linux -Desv_uring_syscall=syscall
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 fn C.open(pathname &char, flags int, mode u32) int
@@ -23,6 +26,9 @@ fn C.free(ptr voidptr)
 fn C.memcpy(dst voidptr, src voidptr, n u64) voidptr
 fn C.memset(dst voidptr, c int, n u64) voidptr
 fn C.flock(fd int, operation int) int
+fn C.mmap(addr voidptr, length u64, prot int, flags int, fd int, offset i64) voidptr
+fn C.munmap(addr voidptr, length u64) int
+fn C.esv_uring_syscall(number i64, a1 u64, a2 u64, a3 u64, a4 u64, a5 u64, a6 u64) i64
 
 const disk_o_direct = 0x4000
 const disk_lock_ex = 2
@@ -153,15 +159,21 @@ pub:
 
 pub struct DiskTierStats {
 pub:
-	total_pages   int
-	used_bytes    u64
-	max_bytes     u64
-	segment_count int
-	hits          u64
-	misses        u64
-	writes        u64
-	evictions     u64
-	flushes       u64
+	total_pages          int
+	used_bytes           u64
+	max_bytes            u64
+	segment_count        int
+	hits                 u64
+	misses               u64
+	writes               u64
+	evictions            u64
+	flushes              u64
+	admit_after          int
+	admission_admitted   u64
+	admission_rejected   u64
+	branch_anchor_admits u64
+	io_uring_reads       u64
+	io_uring_fallbacks   u64
 }
 
 pub struct EchoPrefetchStats {
@@ -531,6 +543,14 @@ pub mut:
 	demand_reads_active   int
 	write_yields          u64
 	lock_fd               int = -1
+	admit_after           int = 2
+	admission_hits        map[u64]u32
+	branch_anchors        map[u64]bool
+	admission_admitted    u64
+	admission_rejected    u64
+	branch_anchor_admits  u64
+	io_uring_reads        u64
+	io_uring_fallbacks    u64
 	echo_stats            EchoPrefetchStats
 	prefetch_ring         DiskPrefetchRing = new_disk_prefetch_ring(4)
 	io_prio_mu            &sync.Mutex = sync.new_mutex()
@@ -556,6 +576,9 @@ pub fn new_disk_tier_with_o_direct(dir string, max_mb int, enable_o_direct bool)
 		deferred_unlink_paths: map[int]string{}
 		use_o_direct:          enable_o_direct
 		lock_fd:               -1
+		admit_after:           2
+		admission_hits:        map[u64]u32{}
+		branch_anchors:        map[u64]bool{}
 		prefetch_ring:         new_disk_prefetch_ring(4)
 		io_prio_mu:            sync.new_mutex()
 		mu:                    sync.new_rwmutex()
@@ -1578,15 +1601,21 @@ pub fn (dt &DiskTier) stats() DiskTierStats {
 		dt.mu.runlock()
 	}
 	return DiskTierStats{
-		total_pages: dt.page_index.len
-		used_bytes: dt.used_bytes
-		max_bytes: dt.max_bytes_limit()
-		segment_count: dt.segments.len
-		hits: dt.hits
-		misses: dt.misses
-		writes: dt.writes
-		evictions: dt.evictions
-		flushes: dt.flushes
+		total_pages:          dt.page_index.len
+		used_bytes:           dt.used_bytes
+		max_bytes:            dt.max_bytes_limit()
+		segment_count:        dt.segments.len
+		hits:                 dt.hits
+		misses:               dt.misses
+		writes:               dt.writes
+		evictions:            dt.evictions
+		flushes:              dt.flushes
+		admit_after:          dt.admit_after
+		admission_admitted:   dt.admission_admitted
+		admission_rejected:   dt.admission_rejected
+		branch_anchor_admits: dt.branch_anchor_admits
+		io_uring_reads:       dt.io_uring_reads
+		io_uring_fallbacks:   dt.io_uring_fallbacks
 	}
 }
 
@@ -2060,4 +2089,488 @@ pub fn (mut dt DiskTier) replay_harness_prefixes_on_boot(prefix_hashes []u64) in
 		return 0
 	}
 	return dt.prefetch_sparse_pages(prefix_hashes)
+}
+
+// ---- Admission Policy (admit_after + Branch-Point Anchors) ----
+
+pub fn (mut dt DiskTier) set_admit_after(threshold int) {
+	dt.mu.@lock()
+	dt.admit_after = if threshold > 0 { threshold } else { 1 }
+	dt.mu.unlock()
+}
+
+pub fn (mut dt DiskTier) record_prefix_access(phash u64) u32 {
+	if phash == 0 {
+		return 0
+	}
+	dt.mu.@lock()
+	hits := (dt.admission_hits[phash] or { u32(0) }) + 1
+	dt.admission_hits[phash] = hits
+	dt.mu.unlock()
+	return hits
+}
+
+// should_admit_page gates NVMe writes using admit_after (default 2) so 1-shot
+// prompts never thrash disk, while branch-point anchors admit immediately.
+pub fn (mut dt DiskTier) should_admit_page(phash u64, is_branch_anchor bool) bool {
+	if phash == 0 {
+		return false
+	}
+	dt.mu.@lock()
+	defer {
+		dt.mu.unlock()
+	}
+	if phash in dt.page_index {
+		return true
+	}
+	hits := (dt.admission_hits[phash] or { u32(0) }) + 1
+	dt.admission_hits[phash] = hits
+	if is_branch_anchor {
+		dt.branch_anchors[phash] = true
+		dt.branch_anchor_admits++
+		dt.admission_admitted++
+		return true
+	}
+	thresh := if dt.admit_after > 0 { u32(dt.admit_after) } else { u32(1) }
+	if hits >= thresh {
+		dt.admission_admitted++
+		return true
+	}
+	dt.admission_rejected++
+	return false
+}
+
+pub fn (dt &DiskTier) is_branch_anchor(phash u64) bool {
+	dt.mu.rlock()
+	defer {
+		dt.mu.runlock()
+	}
+	return dt.branch_anchors[phash] or { false }
+}
+
+// detect_branch_point_anchors returns block indices along a prefix chain where
+// hit count drops sharply (traffic branches off after block i).
+pub fn detect_branch_point_anchors(prefix_hit_counts []u32, min_drop_ratio f64) []int {
+	if prefix_hit_counts.len < 2 {
+		return []int{}
+	}
+	mut anchors := []int{}
+	for i := 0; i + 1 < prefix_hit_counts.len; i++ {
+		cur := prefix_hit_counts[i]
+		nxt := prefix_hit_counts[i + 1]
+		if cur > nxt && cur > 0 {
+			drop_ratio := f64(cur - nxt) / f64(cur)
+			if min_drop_ratio <= 0.0 || drop_ratio >= min_drop_ratio {
+				anchors << i
+			}
+		}
+	}
+	return anchors
+}
+
+pub fn (mut dt DiskTier) put_page_admitted(phash u64, data []u8, is_branch_anchor bool) !bool {
+	if !dt.should_admit_page(phash, is_branch_anchor) {
+		return false
+	}
+	dt.put_page(phash, data)!
+	return true
+}
+
+pub fn (mut dt DiskTier) put_page_admitted_with_tokens(phash u64, data []u8, token_ids []u32, is_branch_anchor bool) !bool {
+	if !dt.should_admit_page(phash, is_branch_anchor) {
+		return false
+	}
+	dt.put_page_with_tokens(phash, data, token_ids)!
+	return true
+}
+
+// ---- Direct-Syscall Linux io_uring Async Batch Read Path (with pread_all fallback) ----
+
+const uring_nr_setup = i64(425)
+const uring_nr_enter = i64(426)
+const uring_op_read = u8(22)
+const uring_enter_getevents = u32(1)
+const uring_feat_single_mmap = u32(1)
+const uring_off_sq_ring = i64(0x0)
+const uring_off_cq_ring = i64(0x8000000)
+const uring_off_sqes = i64(0x10000000)
+
+struct IoUringSqOffsets {
+mut:
+	head         u32
+	tail         u32
+	ring_mask    u32
+	ring_entries u32
+	flags        u32
+	dropped      u32
+	array        u32
+	resv1        u32
+	user_addr    u64
+}
+
+struct IoUringCqOffsets {
+mut:
+	head         u32
+	tail         u32
+	ring_mask    u32
+	ring_entries u32
+	overflow     u32
+	cqes         u32
+	flags        u32
+	resv1        u32
+	user_addr    u64
+}
+
+struct IoUringParams {
+mut:
+	sq_entries     u32
+	cq_entries     u32
+	flags          u32
+	sq_thread_cpu  u32
+	sq_thread_idle u32
+	features       u32
+	wq_fd          u32
+	resv           [3]u32
+	sq_off         IoUringSqOffsets
+	cq_off         IoUringCqOffsets
+}
+
+struct IoUringSqe {
+mut:
+	opcode    u8
+	flags     u8
+	ioprio    u16
+	fd        i32
+	off       u64
+	addr      u64
+	len       u32
+	rw_flags  u32
+	user_data u64
+	pad       [24]u8
+}
+
+struct IoUringCqe {
+mut:
+	user_data u64
+	res       i32
+	flags     u32
+}
+
+pub struct IoUringReadReq {
+pub:
+	fd     int = -1
+	path   string
+	offset u64
+	length int
+	dst    voidptr
+}
+
+pub struct IoUringReadResult {
+pub:
+	bytes_read      []int
+	used_io_uring   bool
+	fallback_reason string
+}
+
+fn next_pow2_u32(v int) u32 {
+	mut n := u32(1)
+	target := if v < 4 { u32(4) } else { u32(v) }
+	for n < target && n < u32(256) {
+		n <<= 1
+	}
+	return n
+}
+
+fn fallback_pread_batch(reqs []IoUringReadReq, reason string) IoUringReadResult {
+	mut out := []int{len: reqs.len, init: 0}
+	for i, req in reqs {
+		if req.length <= 0 || req.dst == unsafe { nil } {
+			continue
+		}
+		mut fd := req.fd
+		mut opened_tmp := false
+		if fd < 0 {
+			fd = C.open(&char(req.path.str), C.O_RDONLY, u32(0))
+			if fd < 0 {
+				continue
+			}
+			opened_tmp = true
+		}
+		out[i] = pread_all(fd, req.dst, req.length, req.offset)
+		if opened_tmp {
+			C.close(fd)
+		}
+	}
+	return IoUringReadResult{
+		bytes_read:      out
+		used_io_uring:   false
+		fallback_reason: reason
+	}
+}
+
+// io_uring_read_batch performs batched asynchronous reads using direct Linux
+// io_uring syscalls (__NR_io_uring_setup / __NR_io_uring_enter), automatically
+// falling back to pread_all when io_uring is unavailable (ENOSYS/EPERM/etc.).
+pub fn io_uring_read_batch(reqs []IoUringReadReq) IoUringReadResult {
+	if reqs.len == 0 {
+		return IoUringReadResult{
+			bytes_read:    []int{}
+			used_io_uring: false
+		}
+	}
+	$if !linux {
+		return fallback_pread_batch(reqs, 'non_linux')
+	}
+	mut params := IoUringParams{}
+	entries := next_pow2_u32(reqs.len)
+	ring_fd := int(C.esv_uring_syscall(uring_nr_setup, u64(entries), u64(voidptr(&params)), 0, 0,
+		0, 0))
+	if ring_fd < 0 {
+		return fallback_pread_batch(reqs, 'io_uring_setup_errno_${C.errno}')
+	}
+	defer {
+		C.close(ring_fd)
+	}
+	sq_ring_sz := u64(params.sq_off.array) + u64(params.sq_entries) * u64(4)
+	cq_ring_sz := u64(params.cq_off.cqes) + u64(params.cq_entries) * u64(sizeof(IoUringCqe))
+	single_mmap := (params.features & uring_feat_single_mmap) != 0
+	sq_map_sz := if single_mmap && cq_ring_sz > sq_ring_sz { cq_ring_sz } else { sq_ring_sz }
+	mut sq_ptr := C.mmap(unsafe { nil }, sq_map_sz, C.PROT_READ | C.PROT_WRITE, C.MAP_SHARED | C.MAP_POPULATE,
+		ring_fd, uring_off_sq_ring)
+	if sq_ptr == voidptr(-1) || sq_ptr == unsafe { nil } {
+		return fallback_pread_batch(reqs, 'mmap_sq_ring_failed')
+	}
+	mut cq_ptr := sq_ptr
+	if !single_mmap {
+		cq_ptr = C.mmap(unsafe { nil }, cq_ring_sz, C.PROT_READ | C.PROT_WRITE, C.MAP_SHARED | C.MAP_POPULATE,
+			ring_fd, uring_off_cq_ring)
+		if cq_ptr == voidptr(-1) || cq_ptr == unsafe { nil } {
+			C.munmap(sq_ptr, sq_map_sz)
+			return fallback_pread_batch(reqs, 'mmap_cq_ring_failed')
+		}
+	}
+	sqes_sz := u64(params.sq_entries) * u64(sizeof(IoUringSqe))
+	sqes_ptr := C.mmap(unsafe { nil }, sqes_sz, C.PROT_READ | C.PROT_WRITE, C.MAP_SHARED | C.MAP_POPULATE,
+		ring_fd, uring_off_sqes)
+	if sqes_ptr == voidptr(-1) || sqes_ptr == unsafe { nil } {
+		if !single_mmap {
+			C.munmap(cq_ptr, cq_ring_sz)
+		}
+		C.munmap(sq_ptr, sq_map_sz)
+		return fallback_pread_batch(reqs, 'mmap_sqes_failed')
+	}
+	defer {
+		C.munmap(sqes_ptr, sqes_sz)
+		if !single_mmap {
+			C.munmap(cq_ptr, cq_ring_sz)
+		}
+		C.munmap(sq_ptr, sq_map_sz)
+	}
+
+	mut fds := []int{len: reqs.len, init: -1}
+	mut opened_tmp := []bool{len: reqs.len, init: false}
+	defer {
+		for i := 0; i < fds.len; i++ {
+			if opened_tmp[i] && fds[i] >= 0 {
+				C.close(fds[i])
+			}
+		}
+	}
+
+	sq_tail_ptr := unsafe { &u32(u64(sq_ptr) + u64(params.sq_off.tail)) }
+	sq_mask := unsafe { *(&u32(u64(sq_ptr) + u64(params.sq_off.ring_mask))) }
+	sq_array := unsafe { &u32(u64(sq_ptr) + u64(params.sq_off.array)) }
+	sqes := unsafe { &IoUringSqe(sqes_ptr) }
+
+	cq_head_ptr := unsafe { &u32(u64(cq_ptr) + u64(params.cq_off.head)) }
+	cq_tail_ptr := unsafe { &u32(u64(cq_ptr) + u64(params.cq_off.tail)) }
+	cq_mask := unsafe { *(&u32(u64(cq_ptr) + u64(params.cq_off.ring_mask))) }
+	cqes := unsafe { &IoUringCqe(u64(cq_ptr) + u64(params.cq_off.cqes)) }
+
+	mut out := []int{len: reqs.len, init: 0}
+	max_batch := int(params.sq_entries)
+	mut cursor := 0
+	for cursor < reqs.len {
+		mut batch_submitted := 0
+		mut tail := unsafe { *sq_tail_ptr }
+		for cursor < reqs.len && batch_submitted < max_batch {
+			idx := cursor
+			cursor++
+			req := reqs[idx]
+			if req.length <= 0 || req.dst == unsafe { nil } {
+				continue
+			}
+			mut fd := req.fd
+			if fd < 0 {
+				fd = C.open(&char(req.path.str), C.O_RDONLY, u32(0))
+				if fd < 0 {
+					continue
+				}
+				opened_tmp[idx] = true
+			}
+			fds[idx] = fd
+			slot := tail & sq_mask
+			unsafe {
+				mut sqe := &sqes[slot]
+				C.memset(sqe, 0, u64(sizeof(IoUringSqe)))
+				sqe.opcode = uring_op_read
+				sqe.fd = i32(fd)
+				sqe.off = req.offset
+				sqe.addr = u64(req.dst)
+				sqe.len = u32(req.length)
+				sqe.user_data = u64(idx)
+				sq_array[slot] = slot
+			}
+			tail++
+			batch_submitted++
+		}
+		if batch_submitted == 0 {
+			continue
+		}
+		unsafe {
+			*sq_tail_ptr = tail
+		}
+		mut reaped := 0
+		mut to_submit := u32(batch_submitted)
+		for reaped < batch_submitted {
+			need := u32(batch_submitted - reaped)
+			erc := C.esv_uring_syscall(uring_nr_enter, u64(ring_fd), u64(to_submit), u64(need),
+				u64(uring_enter_getevents), 0, 0)
+			to_submit = 0
+			if erc < 0 {
+				if C.errno == C.EINTR {
+					continue
+				}
+				return fallback_pread_batch(reqs, 'io_uring_enter_errno_${C.errno}')
+			}
+			mut head := unsafe { *cq_head_ptr }
+			cq_tail := unsafe { *cq_tail_ptr }
+			for head != cq_tail {
+				cqe := unsafe { cqes[head & cq_mask] }
+				req_idx := int(cqe.user_data)
+				if req_idx >= 0 && req_idx < reqs.len {
+					if cqe.res > 0 {
+						got := int(cqe.res)
+						if got < reqs[req_idx].length && fds[req_idx] >= 0 {
+							rem := pread_all(fds[req_idx], unsafe { voidptr(u64(reqs[req_idx].dst) + u64(got)) },
+								reqs[req_idx].length - got, reqs[req_idx].offset + u64(got))
+							out[req_idx] = got + rem
+						} else {
+							out[req_idx] = got
+						}
+					} else {
+						out[req_idx] = 0
+					}
+				}
+				head++
+				reaped++
+			}
+			unsafe {
+				*cq_head_ptr = head
+			}
+		}
+	}
+	return IoUringReadResult{
+		bytes_read:    out
+		used_io_uring: true
+	}
+}
+
+// read_pages_batch_uring reads a batch of persisted pages via direct io_uring
+// (falling back to pread_all if unavailable), verifying CRC32C and SHA-256.
+pub fn (mut dt DiskTier) read_pages_batch_uring(hashes []u64) ([][]u8, bool) {
+	mut out := [][]u8{len: hashes.len}
+	if hashes.len == 0 {
+		return out, false
+	}
+	dt.begin_demand_read()
+	defer {
+		dt.end_demand_read()
+	}
+	mut reqs := []IoUringReadReq{cap: hashes.len}
+	mut req_orig_idx := []int{cap: hashes.len}
+	mut req_locs := []PageLoc{cap: hashes.len}
+	mut pinned_segs := []int{cap: hashes.len}
+	dt.mu.@lock()
+	for i, h in hashes {
+		if loc := dt.page_index[h] {
+			dt.access_tick++
+			dt.page_index[h] = PageLoc{
+				seg_id:      loc.seg_id
+				offset:      loc.offset
+				length:      loc.length
+				last_access: dt.access_tick
+				crc32:       loc.crc32
+				sha256_sum:  loc.sha256_sum
+				token_ids:   loc.token_ids
+			}
+			if loc.length <= 0 {
+				out[i] = []u8{}
+				dt.hits++
+				continue
+			}
+			fd := dt.seg_fds[loc.seg_id] or { -1 }
+			dt.acquire_seg_ref_locked(loc.seg_id)
+			pinned_segs << loc.seg_id
+			out[i] = []u8{len: loc.length}
+			reqs << IoUringReadReq{
+				fd:     fd
+				path:   dt.segment_path(loc.seg_id)
+				offset: loc.offset
+				length: loc.length
+				dst:    out[i].data
+			}
+			req_orig_idx << i
+			req_locs << loc
+		} else {
+			dt.misses++
+		}
+	}
+	dt.mu.unlock()
+	defer {
+		if pinned_segs.len > 0 {
+			dt.mu.@lock()
+			for seg_id in pinned_segs {
+				dt.release_seg_ref_locked(seg_id)
+			}
+			dt.mu.unlock()
+		}
+	}
+	if reqs.len == 0 {
+		return out, false
+	}
+	res := io_uring_read_batch(reqs)
+	mut hits_add := u64(0)
+	mut misses_add := u64(0)
+	for j, orig_i in req_orig_idx {
+		loc := req_locs[j]
+		got := if j < res.bytes_read.len { res.bytes_read[j] } else { 0 }
+		if got < loc.length {
+			out[orig_i] = []u8{}
+			misses_add++
+			continue
+		}
+		if loc.crc32 != 0 && crc32c(out[orig_i]) != loc.crc32 {
+			out[orig_i] = []u8{}
+			misses_add++
+			continue
+		}
+		if sha256_is_nonzero(loc.sha256_sum)
+			&& !sha256_equal(sha256_bytes32(out[orig_i]), loc.sha256_sum) {
+			out[orig_i] = []u8{}
+			misses_add++
+			continue
+		}
+		hits_add++
+	}
+	dt.mu.@lock()
+	dt.hits += hits_add
+	dt.misses += misses_add
+	if res.used_io_uring {
+		dt.io_uring_reads += u64(reqs.len)
+	} else {
+		dt.io_uring_fallbacks += u64(reqs.len)
+	}
+	dt.mu.unlock()
+	return out, res.used_io_uring
 }

@@ -58,8 +58,58 @@ pub:
 	svh              ?TensorLoc
 	global_scale_loc ?TensorLoc
 	global_scale     f32 = 1.0
-	bits_per_weight int = 16
-	codebook_id     int
+	bits_per_weight  int = 16
+	codebook_id      int
+	block_scale_rows int
+	block_scale_cols int
+}
+
+pub fn has_fp8_block_scale_128(q QuantTensorDesc) bool {
+	return q.fmt == .fp8_e4m3 && q.block_scale_rows == 128 && q.block_scale_cols == 128
+}
+
+// validate_shard_basename rejects path-traversal or nested shard names from
+// safetensors index files or directory listings.
+pub fn validate_shard_basename(shard string) ! {
+	if shard.len == 0 || shard.contains('/') || shard.contains('\\') || shard.contains('..') {
+		return error('unsafe shard basename rejected: ${shard}')
+	}
+}
+
+// trim_mmap_rss_1gib issues madvise(MADV_DONTNEED) in 1 GiB slices to release
+// cold page-cache pages from large mmap tables without stalling the VM subsystem.
+pub fn trim_mmap_rss_1gib(base voidptr, total_len u64) int {
+	if base == unsafe { nil } || total_len == 0 {
+		return 0
+	}
+	slice_bytes := u64(1) << 30
+	mut off := u64(0)
+	mut slices := 0
+	for off < total_len {
+		rem := total_len - off
+		len := if rem > slice_bytes { slice_bytes } else { rem }
+		_ = C.madvise(unsafe { voidptr(u64(base) + off) }, len, C.MADV_DONTNEED)
+		off += len
+		slices++
+	}
+	return slices
+}
+
+// ple_resident_admit checks whether a large mmap PLE table can safely reside
+// in host RAM while preserving at least reserve_headroom_bytes (default 1 GiB).
+pub fn ple_resident_admit(ple_bytes u64, avail_ram_bytes u64, reserve_headroom_bytes u64) bool {
+	if ple_bytes == 0 {
+		return false
+	}
+	headroom := if reserve_headroom_bytes > 0 { reserve_headroom_bytes } else { ple_min_headroom_bytes }
+	if avail_ram_bytes <= headroom {
+		return false
+	}
+	return ple_bytes <= (avail_ram_bytes - headroom)
+}
+
+pub fn (mut pt PleTable) trim_mmap_rss() int {
+	return trim_mmap_rss_1gib(pt.mmap_ptr, pt.mmap_len)
 }
 
 pub struct ModelConfig {
@@ -601,10 +651,46 @@ pub fn load_model_manifest(dir string) !ModelManifest {
 		}
 		cfg.layer_types = lt
 	}
+	// Validate any shard basenames declared in model.safetensors.index.json against path traversal.
+	idx_path := os.join_path(dir, 'model.safetensors.index.json')
+	if os.exists(idx_path) {
+		idx_txt := os.read_file(idx_path) or { '' }
+		if idx_txt.len > 0 {
+			idx_root := json2.decode[json2.Any](idx_txt)!.as_map()
+			if 'weight_map' in idx_root {
+				wm := (idx_root['weight_map'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+				for _, shard_any in wm {
+					validate_shard_basename(shard_any.str())!
+				}
+			}
+		}
+	}
+	// Validate optional trellis v4 manifest when present alongside model shards.
+	v4_path := os.join_path(dir, 'trellis_v4.json')
+	if os.exists(v4_path) {
+		v4_txt := os.read_file(v4_path)!
+		v4_root := json2.decode[json2.Any](v4_txt)!.as_map()
+		mut cb_arr := []u8{}
+		if 'expert_codebooks' in v4_root {
+			for item in (v4_root['expert_codebooks'] or { json2.Any([]json2.Any{}) }).as_array() {
+				cb_arr << u8(item.int())
+			}
+		}
+		hdr := TrellisManifestHeader{
+			format_version:          u32((v4_root['format_version'] or { json2.Any(4) }).int())
+			required_min_engine_ver: u32((v4_root['required_min_engine_ver'] or { json2.Any(1) }).int())
+			rotation_groups:         map[string]RotationGroup{}
+			expert_codebooks:        cb_arr
+			overlays:                []TrellisTensorOverlay{}
+			manifest_crc32:          u32((v4_root['manifest_crc32'] or { json2.Any(0) }).i64())
+		}
+		validate_trellis_v4_manifest(&hdr, u32(1), map[string]u32{}, u8(4))!
+	}
 	entries := os.ls(dir)!
 	mut names := []string{}
 	for e in entries {
 		if e.ends_with('.safetensors') {
+			validate_shard_basename(e)!
 			names << e
 		}
 	}
@@ -800,18 +886,36 @@ pub fn (m &ModelManifest) resolve_quant_tensor_meta(base_name string) ?QuantTens
 			bits_per_weight:  4
 		}
 	}
-	// 3. Check standard unquantized or FP8 weight
+	// 3. Check standard unquantized or FP8 weight (with optional [128, 128] FP32 weight_scale_inv)
 	if w := m.find_tensor('${base_name}.weight') {
 		fmt := match w.meta.dtype {
 			'BF16' { QuantFormat.bf16 }
 			'F8_E4M3' { QuantFormat.fp8_e4m3 }
 			else { QuantFormat.fp16 }
 		}
+		sc_opt := m.find_tensor('${base_name}.weight_scale_inv')
+		mut bs_r := 0
+		mut bs_c := 0
+		if sc := sc_opt {
+			if sc.meta.shape.len == 2 && w.meta.shape.len == 2 {
+				exp_r := (w.meta.shape[0] + 127) / 128
+				exp_c := (w.meta.shape[1] + 127) / 128
+				if sc.meta.shape[0] == exp_r && sc.meta.shape[1] == exp_c {
+					bs_r = 128
+					bs_c = 128
+				}
+			} else if sc.meta.dtype == 'F32' {
+				bs_r = 128
+				bs_c = 128
+			}
+		}
 		return QuantTensorDesc{
-			base_name: base_name
-			fmt:       fmt
-			weight:    w
-			scales:    m.find_tensor('${base_name}.weight_scale_inv')
+			base_name:        base_name
+			fmt:              fmt
+			weight:           w
+			scales:           sc_opt
+			block_scale_rows: bs_r
+			block_scale_cols: bs_c
 		}
 	}
 	// 4. Direct raw tensor name (e.g. linear_attn.A_log, linear_attn.dt_bias)

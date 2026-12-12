@@ -321,9 +321,34 @@ pub fn (m &Qwen4ExpModel) mxfp4_splitd_step_dispatch(rows int, seq_len int, is_p
 	if dry_run || rows <= 0 || !cuda.is_cuda_enabled() {
 		return
 	}
-	_ = seq_len
-	_ = is_prefill
-	_ = dispatch_mxfp4_exl3_gemm(Mxfp4Exl3GemmArgs{}, m.streams.compute)
-	_ = dispatch_splitd_attn_cert(SplitDAttnCertArgs{}, m.streams.compute)
-	_ = dispatch_euler_tree_gdn_sample(EulerTreeGdnSampleArgs{}, m.streams.compute)
+	dims := m.model_dims()
+	mxfp4_mode := if m.cfg.kv_codec == 'mxfp4_exl3' { 1 } else { 0 }
+	splitd_mode := if dims.head_dim > 256 && m.kv_bufs.flat_kv_k_buf != unsafe { nil }
+		&& m.kv_bufs.flat_kv_v_buf != unsafe { nil } && seq_len > 0 {
+		1
+	} else {
+		0
+	}
+	euler_mode := if !is_prefill && m.cfg.kv_codec == 'euler_tree_gdn' { 1 } else { 0 }
+	_ = dispatch_mxfp4_exl3_gemm(Mxfp4Exl3GemmArgs{
+		mode:  mxfp4_mode
+		x_f16: m.act.normed
+	}, m.streams.compute)
+	_ = dispatch_splitd_attn_cert(SplitDAttnCertArgs{
+		mode:         splitd_mode
+		q:            m.act.q_buf
+		k:            m.kv_bufs.flat_kv_k_buf
+		v:            m.kv_bufs.flat_kv_v_buf
+		out:          m.act.attn_out
+		bsz:          i32(1)
+		q_len:        i32(rows)
+		kv_len:       i32(seq_len)
+		num_q_heads:  i32(dims.num_q_heads)
+		num_kv_heads: i32(dims.num_kv_heads)
+		head_dim:     i32(dims.head_dim)
+	}, m.streams.compute)
+	_ = dispatch_euler_tree_gdn_sample(EulerTreeGdnSampleArgs{
+		mode:   euler_mode
+		parent: m.gdn_bufs.d_parent_idx
+	}, m.streams.compute)
 }

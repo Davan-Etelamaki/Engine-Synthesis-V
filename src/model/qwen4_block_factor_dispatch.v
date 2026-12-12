@@ -196,9 +196,55 @@ pub fn (m &Qwen4ExpModel) block_factor_step_dispatch(rows int, seq_len int, is_p
 	if dry_run || rows <= 0 || !cuda.is_cuda_enabled() {
 		return
 	}
-	_ = seq_len
-	_ = is_prefill
-	_ = dispatch_block_factor_gemv_moe(BlockFactorGemvMoeArgs{}, m.streams.compute)
-	_ = dispatch_block_factor_state_qr(BlockFactorStateQrArgs{}, m.streams.compute)
-	_ = dispatch_block_factor_dual_attn(BlockFactorDualAttnArgs{}, m.streams.compute)
+	dims := m.model_dims()
+	gemv_mode := if m.cfg.kv_codec == 'block_factor_xor4' {
+		1
+	} else if m.cfg.kv_codec == 'block_factor_moe' {
+		2
+	} else {
+		0
+	}
+	state_mode := if m.cfg.gdn_state_fp8s_mode > 0 && !is_prefill {
+		1
+	} else if m.cfg.kv_codec == 'block_factor_qr' {
+		2
+	} else if m.cfg.kv_codec == 'block_factor_klstm' {
+		3
+	} else {
+		0
+	}
+	dual_mode := if m.cfg.kv_codec == 'block_factor_dual' && seq_len > 0 { 1 } else { 0 }
+	_ = dispatch_block_factor_gemv_moe(BlockFactorGemvMoeArgs{
+		mode:          gemv_mode
+		x_f16:         m.act.normed
+		z_scratch_f16: m.act.work_x
+		y_f16:         m.act.attn_out
+		gate_f16:      m.act.gate_buf
+		up_f16:        m.act.up_buf
+		m_dim:         i32(rows)
+		k_dim:         i32(dims.hidden_dim)
+		n_dim:         i32(dims.inter_dim)
+	}, m.streams.compute)
+	_ = dispatch_block_factor_state_qr(BlockFactorStateQrArgs{
+		mode:    state_mode
+		bh:      i32(dims.gdn_v_heads)
+		t_len:   i32(rows)
+		d_k:     i32(dims.gdn_k_dim)
+		d_v:     i32(dims.gdn_v_dim)
+		kv_rows: i32(rows)
+		kv_dim:  i32(dims.head_dim)
+	}, m.streams.compute)
+	_ = dispatch_block_factor_dual_attn(BlockFactorDualAttnArgs{
+		mode:        dual_mode
+		q_f16:       m.act.q_buf
+		k_cache_f16: m.kv_bufs.flat_kv_k_buf
+		v_cache_f16: m.kv_bufs.flat_kv_v_buf
+		o_out_f16:   m.act.attn_out
+		b_dim:       i32(rows)
+		h_q:         i32(dims.num_q_heads)
+		h_kv:        i32(dims.num_kv_heads)
+		seq_len:     i32(seq_len)
+		max_seq:     i32(m.cfg.max_seq_len)
+		head_dim:    i32(dims.head_dim)
+	}, m.streams.compute)
 }

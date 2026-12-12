@@ -30,6 +30,8 @@ The following formats, codecs, and wire specifications are supported via clean-r
   - *Inspiration:* Self-speculative decoding for looped and depth-skip transformers with zero draft KV cache overhead.
 - **FlashMap: Flow Map Speculative Decoding** (`arXiv:2610.24365`)
   - *Inspiration:* Flow-map block and tree drafting concepts for lossless speculative decoding on hybrid attention + linear-attention models.
+- **DFlash — Block-Diffusion Speculative Drafting (`DFlash2DraftModel` compatibility)**
+  - *Inspiration:* Bidirectional sliding-window block-diffusion drafting with multi-layer hidden-state taps, grouped dynamic depthwise convolution, shared LM head, and rank-reduced predecessor/successor candidate selection (`kernels/cuda/draft/dflash2_kernels.cu`, `src/model/dflash_drafter.v`).
 - **SparseSpec / PillarAttn** (`arXiv:2512.01278`)
   - *Inspiration:* Verification-score EMA accumulation and top-k pillar page selection for sparse speculative attention (`kernels/cuda/kv/photon.cu`).
 

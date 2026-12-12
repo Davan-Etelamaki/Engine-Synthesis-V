@@ -83,6 +83,110 @@ pub fn hash_image_content_token(img_hash u64) u32 {
 	return u32(0x80000000) | u32((img_hash ^ (img_hash >> 32)) & 0x7fffffff)
 }
 
+pub struct RadixImageSpan {
+pub:
+	start_pos  int
+	num_tokens int
+	grid_t     int
+	grid_h     int
+	grid_w     int
+	img_hash   u64
+	embeds_f16 []u16
+}
+
+// hash_image_span_content computes a deterministic 64-bit FNV-1a digest of an
+// image/video span's grid geometry, explicit content hash, and patch embedding bytes.
+pub fn hash_image_span_content(grid_t int, grid_h int, grid_w int, img_hash u64, embeds_f16 []u16) u64 {
+	mut h := u64(0xcbf29ce484222325)
+	prime := u64(0x100000001b3)
+	dims := [u64(grid_t), u64(grid_h), u64(grid_w), img_hash, u64(embeds_f16.len)]
+	for v in dims {
+		for shift := 0; shift < 64; shift += 8 {
+			h ^= (v >> u64(shift)) & u64(0xff)
+			h *= prime
+		}
+	}
+	for e in embeds_f16 {
+		h ^= u64(e & u16(0xff))
+		h *= prime
+		h ^= u64((e >> 8) & u16(0xff))
+		h *= prime
+	}
+	h = splitmix64(h)
+	return if h == 0 { u64(1) } else { h }
+}
+
+@[inline]
+pub fn hash_image_span_key_u64_at(span_hash u64, offset int, orig_tok u32) u64 {
+	mixed := splitmix64(span_hash ^ (u64(u32(offset)) * u64(0x9e3779b97f4a7c15)) ^ u64(orig_tok))
+	return u64(0x8000000000000000) | (mixed & u64(0x7fffffffffffffff))
+}
+
+@[inline]
+pub fn hash_image_span_token_at(span_hash u64, offset int, orig_tok u32) u32 {
+	return hash_image_content_token(hash_image_span_key_u64_at(span_hash, offset, orig_tok))
+}
+
+// build_multimodal_radix_tokens returns a content-keyed token slice for RadixTree
+// lookup/insert where every image span placeholder token is replaced by a
+// deterministic content-derived token with bit31=1. prompt_ids is never mutated.
+pub fn build_multimodal_radix_tokens(prompt_ids []u32, spans []RadixImageSpan) []u32 {
+	if spans.len == 0 || prompt_ids.len == 0 {
+		return prompt_ids.clone()
+	}
+	mut out := prompt_ids.clone()
+	for span in spans {
+		if span.num_tokens <= 0 {
+			continue
+		}
+		span_hash := hash_image_span_content(span.grid_t, span.grid_h, span.grid_w, span.img_hash,
+			span.embeds_f16)
+		for off := 0; off < span.num_tokens; off++ {
+			pos := span.start_pos + off
+			if pos < 0 || pos >= out.len {
+				continue
+			}
+			out[pos] = hash_image_span_token_at(span_hash, off, prompt_ids[pos])
+		}
+	}
+	return out
+}
+
+// build_multimodal_radix_keys_u64 builds a 64-bit content-keyed token sequence
+// where text tokens have bit63=0 and image span tokens have bit63=1.
+pub fn build_multimodal_radix_keys_u64(prompt_ids []u32, spans []RadixImageSpan) []u64 {
+	mut out := []u64{len: prompt_ids.len}
+	for i, tok in prompt_ids {
+		out[i] = u64(tok)
+	}
+	for span in spans {
+		if span.num_tokens <= 0 {
+			continue
+		}
+		span_hash := hash_image_span_content(span.grid_t, span.grid_h, span.grid_w, span.img_hash,
+			span.embeds_f16)
+		for off := 0; off < span.num_tokens; off++ {
+			pos := span.start_pos + off
+			if pos < 0 || pos >= out.len {
+				continue
+			}
+			out[pos] = hash_image_span_key_u64_at(span_hash, off, prompt_ids[pos])
+		}
+	}
+	return out
+}
+
+pub fn (mut rt RadixTree) insert_prefix_multimodal(tokens []u32, spans []RadixImageSpan, page_ids []int, page_size int, gdn_checkpoint_id int, photon_coarse_len int) (int, []int) {
+	radix_toks := build_multimodal_radix_tokens(tokens, spans)
+	return rt.insert_prefix_with_state_tracked(radix_toks, page_ids, page_size, gdn_checkpoint_id,
+		photon_coarse_len)
+}
+
+pub fn (mut rt RadixTree) match_prefix_multimodal(tokens []u32, spans []RadixImageSpan, page_size int) RadixPrefixMatch {
+	radix_toks := build_multimodal_radix_tokens(tokens, spans)
+	return rt.match_prefix_full(radix_toks, page_size)
+}
+
 @[inline]
 pub fn chain_page_hash(parent_hash u64, block_hash u64) u64 {
 	mut h := splitmix64(parent_hash ^ 0x9e3779b97f4a7c15)

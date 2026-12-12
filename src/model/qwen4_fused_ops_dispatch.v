@@ -397,10 +397,33 @@ pub fn (m &Qwen4ExpModel) fused_ops_step_dispatch(rows int, seq_len int, is_pref
 	if dry_run || rows <= 0 || !cuda.is_cuda_enabled() {
 		return
 	}
-	_ = seq_len
-	_ = is_prefill
-	_ = dispatch_fused_quant_exl3(FusedQuantExl3Args{}, m.streams.compute)
-	_ = dispatch_fused_moe_gdn_lru(FusedMoeGdnLruArgs{}, m.streams.compute)
-	_ = dispatch_fused_norm_lora_gumbel(FusedNormLoraGumbelArgs{}, m.streams.compute)
-	_ = dispatch_fused_cumulant_trie(FusedCumulantTrieArgs{}, m.streams.compute)
+	dims := m.model_dims()
+	quant_mode := if m.cfg.kv_codec == 'fused_exl3_quant' { 1 } else { 0 }
+	moe_lru_mode := if m.cfg.kv_codec == 'fused_moe_lru' { 1 } else { 0 }
+	lora_mode := if m.cfg.lora_spec.len > 0 && m.cfg.kv_codec == 'fused_norm_lora' { 1 } else { 0 }
+	trie_mode := if !is_prefill && seq_len > 0 && m.cfg.kv_codec == 'fused_cumulant_trie' { 1 } else { 0 }
+	_ = dispatch_fused_quant_exl3(FusedQuantExl3Args{
+		mode:         quant_mode
+		token_ids:    m.act.d_token_ids
+		x_f16:        m.act.normed
+		residual_f16: m.act.residual
+		out_f16:      m.act.hidden
+	}, m.streams.compute)
+	_ = dispatch_fused_moe_gdn_lru(FusedMoeGdnLruArgs{
+		mode:        moe_lru_mode
+		req_experts: m.act.d_expert_ids
+	}, m.streams.compute)
+	_ = dispatch_fused_norm_lora_gumbel(FusedNormLoraGumbelArgs{
+		mode:     lora_mode
+		x:        m.act.normed
+		residual: m.act.residual
+		y:        m.act.hidden
+		rows:     i32(rows)
+		k_dim:    i32(dims.hidden_dim)
+		n_dim:    i32(dims.hidden_dim)
+	}, m.streams.compute)
+	_ = dispatch_fused_cumulant_trie(FusedCumulantTrieArgs{
+		mode:       trie_mode
+		batch_size: i32(rows)
+	}, m.streams.compute)
 }

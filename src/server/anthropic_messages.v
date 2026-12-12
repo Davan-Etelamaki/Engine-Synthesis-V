@@ -136,7 +136,7 @@ fn anthropic_err_resp(status http.Status, err_type string, msg string) http.Resp
 
 // ===== D1-10: Anthropic output_config.format / output_format JSON Schema Extraction =====
 
-fn parse_anthropic_output_config(req_map map[string]json2.Any) !(string, string) {
+fn parse_anthropic_output_config(req_map map[string]json2.Any) !(string, string, string) {
 	mut fmt_any := json2.Any(json2.Null{})
 	mut has_fmt := false
 	if oc := req_map['output_config'] {
@@ -162,7 +162,7 @@ fn parse_anthropic_output_config(req_map map[string]json2.Any) !(string, string)
 		}
 	}
 	if !has_fmt {
-		return '', ''
+		return '', '', ''
 	}
 	fm := match fmt_any {
 		map[string]json2.Any { fmt_any }
@@ -171,10 +171,10 @@ fn parse_anthropic_output_config(req_map map[string]json2.Any) !(string, string)
 	ftype := (fm['type'] or { json2.Any('text') }).str().trim_space().to_lower()
 	match ftype {
 		'text', '' {
-			return '', ''
+			return '', '', ''
 		}
 		'json_object' {
-			return 'Respond with a valid JSON object only.', '{"type":"json_object"}'
+			return 'Respond with a valid JSON object only.', '{"type":"json_object"}', cognition.json_object_gbnf_src()
 		}
 		'json_schema' {
 			schema_any := fm['schema'] or {
@@ -189,8 +189,15 @@ fn parse_anthropic_output_config(req_map map[string]json2.Any) !(string, string)
 				return error('output_config.format.schema must be a JSON object')
 			}
 			schema_str := schema_any.json_str()
+			vres := cognition.validate_json_schema_grammar(schema_str, cognition.GrammarLimits{})
+			if !vres.ok {
+				return error(vres.err.message)
+			}
+			gbnf_src := cognition.compile_json_schema_to_gbnf_src(schema_str) or {
+				return error('Invalid output_config.format.schema: ${err}')
+			}
 			norm_rf := '{"type":"json_schema","json_schema":{"name":"anthropic_output","schema":${schema_str}}}'
-			return 'Respond with valid JSON conforming to this schema: ${schema_str}', norm_rf
+			return 'Respond with valid JSON conforming to this schema: ${schema_str}', norm_rf, gbnf_src
 		}
 		else {
 			return error('Unsupported output_config.format.type: ${ftype}')
@@ -483,7 +490,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	allow_parallel_tools := apply_anthropic_tool_choice(req_map, mut tools, mut msgs) or {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg())
 	}
-	out_sys_inst, out_rf_json := parse_anthropic_output_config(req_map) or {
+	out_sys_inst, out_rf_json, out_gbnf_src := parse_anthropic_output_config(req_map) or {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg())
 	}
 	if out_sys_inst.len > 0 {
@@ -534,6 +541,9 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
 
 	mut fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
+	if fwd_extras.grammar_src.len == 0 && out_gbnf_src.len > 0 {
+		fwd_extras = with_grammar_src(fwd_extras, out_gbnf_src)
+	}
 	if fwd_extras.grammar_src.len > 0 {
 		_ = cognition.parse_gbnf(fwd_extras.grammar_src) or {
 			return anthropic_err_resp(.bad_request, 'invalid_request_error', 'Invalid GBNF grammar: ${err}')
@@ -706,6 +716,15 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	}
 	mut anth_text := text_sb.str()
 	mut anth_reason := reason_sb.str()
+	if !is_anthropic_tool_choice_none(req_map) && tools.len > 0 {
+		anth_hist := extract_recent_tool_history(msgs)
+		rep_tcs, rep_txt, any_rep := finalize_tool_calls_with_repair(anth_parsed_tcs, anth_text,
+			finish_reason, tools, anth_hist)
+		if any_rep {
+			anth_parsed_tcs = rep_tcs.clone()
+			anth_text = rep_txt
+		}
+	}
 	// D3-15: Multi-family wire dialect translation for Anthropic non-stream responses.
 	anth_wd_str := if wd := req_map['wire_dialect'] { if wd is json2.Null { '' } else { wd.str() } } else { '' }
 	anth_wd := cognition.parse_wire_dialect(anth_wd_str)
@@ -792,7 +811,7 @@ fn (mut h Handler) stream_anthropic_messages_map(req_map map[string]json2.Any, m
 		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false) or {}
 		return
 	}
-	out_sys_inst, out_rf_json := parse_anthropic_output_config(req_map) or {
+	out_sys_inst, out_rf_json, out_gbnf_src := parse_anthropic_output_config(req_map) or {
 		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false) or {}
 		return
 	}
@@ -846,6 +865,9 @@ fn (mut h Handler) stream_anthropic_messages_map(req_map map[string]json2.Any, m
 	mut conn_ptr := &conn
 
 	mut fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
+	if fwd_extras.grammar_src.len == 0 && out_gbnf_src.len > 0 {
+		fwd_extras = with_grammar_src(fwd_extras, out_gbnf_src)
+	}
 	if fwd_extras.grammar_src.len > 0 {
 		_ = cognition.parse_gbnf(fwd_extras.grammar_src) or {
 			write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', 'Invalid GBNF grammar: ${err}'), false) or {}

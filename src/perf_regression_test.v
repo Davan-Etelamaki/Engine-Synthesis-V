@@ -168,29 +168,36 @@ fn test_replay_bandit_anchor_chunk_and_hysteresis() {
 	w1 := b.target_width(cfg, 16, 1, 1)
 	assert w1 == 8, 'expected round 1 width 8, got ${w1}'
 
-	// Full accept 8/8 arms anchor-chunk mode and jumps directly to max_tokens (256).
+	// Full accept 8/8 arms anchor-chunk mode and steps up the ladder to 15 -> 31 -> 63 -> 127.
 	b.observe(cfg, 8, 8)
-	assert b.armed && b.streak == 1 && b.cap == 256 && b.width == 256
+	assert b.armed && b.streak == 1 && b.cap == 15 && b.width == 15
 	w2 := b.target_width(cfg, 16, 1, 1)
-	assert w2 == 256, 'expected round 2 anchor-chunk width 256, got ${w2}'
+	assert w2 == 15, 'expected round 2 anchor-chunk width 15, got ${w2}'
 
-	// Mid-chunk reject (120/256 >= 256/4): streak resets, hysteresis keeps gate open at 256.
-	b.observe(cfg, 256, 120)
-	assert b.streak == 0 && b.reject_streak == 0 && b.cap == 256
-	w3 := b.target_width(cfg, 16, 1, 1)
-	assert w3 == 256, 'expected hysteresis gate open at 256 after mid-chunk reject, got ${w3}'
+	b.observe(cfg, 15, 15)
+	assert b.cap == 31 && b.width == 31 && b.target_width(cfg, 16, 1, 1) == 31
+	b.observe(cfg, 31, 31)
+	assert b.cap == 63 && b.width == 63 && b.target_width(cfg, 16, 1, 1) == 63
+	b.observe(cfg, 63, 63)
+	assert b.cap == 127 && b.width == 127 && b.target_width(cfg, 32, 1, 1) == 127
 
-	// Severe reject (10/256 < 256/4): halves cap to 128 and hysteresis keeps gate open at 128.
-	b.observe(cfg, 256, 10)
-	assert b.streak == 0 && b.reject_streak == 0 && b.cap == 128 && b.width == 128
-	w4 := b.target_width(cfg, 16, 1, 1)
-	assert w4 == 128, 'expected hysteresis gate open at 128 after severe reject, got ${w4}'
+	// Mid-chunk reject (64/127 >= 127/4): streak resets, cap stays 127, re-entry caps at 31.
+	b.observe(cfg, 127, 64)
+	assert b.streak == 0 && b.reject_streak == 0 && b.cap == 127
+	w3 := b.target_width(cfg, 32, 1, 1)
+	assert w3 == 31, 'expected bounded hysteresis re-entry width 31 after mid-chunk reject, got ${w3}'
 
-	// Full accept 128/128 recovers 4x back to max_tokens (256).
-	b.observe(cfg, 128, 128)
-	assert b.streak == 1 && b.reject_streak == 0 && b.cap == 256 && b.width == 256
-	w5 := b.target_width(cfg, 16, 1, 1)
-	assert w5 == 256, 'expected 4x recovery back to 256, got ${w5}'
+	// Severe reject (10/127 < 127/4): halves cap to 63 and re-entry stays bounded at 31.
+	b.observe(cfg, 127, 10)
+	assert b.streak == 0 && b.reject_streak == 0 && b.cap == 63 && b.width == 63
+	w4 := b.target_width(cfg, 32, 1, 1)
+	assert w4 == 31, 'expected bounded hysteresis re-entry width 31 after severe reject, got ${w4}'
+
+	// Full accept 63/63 steps back up the ladder to 127.
+	b.observe(cfg, 63, 63)
+	assert b.streak == 1 && b.reject_streak == 0 && b.cap == 127 && b.width == 127
+	w5 := b.target_width(cfg, 32, 1, 1)
+	assert w5 == 127, 'expected ladder recovery back to 127, got ${w5}'
 }
 
 // ---------------------------------------------------------------------------

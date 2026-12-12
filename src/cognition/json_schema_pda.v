@@ -535,10 +535,8 @@ fn (mut c JsonSchemaGbnfCompiler) compile_node(node map[string]json2.Any, path s
 	}
 }
 
-// Compile a full JSON Schema (supporting `$ref`, `$defs`/`definitions`, `oneOf`, `anyOf`,
-// `allOf`, `NumBounds`, `additionalProperties`, `minItems`/`maxItems`, `enum`, `const`)
-// into a certified GBNF grammar + numeric-bounds table.
-pub fn compile_json_schema_to_gbnf_with_bounds(schema_json string) !(GbnfGrammar, map[string]NumBounds) {
+// Compile a full JSON Schema into a GBNF source string + numeric-bounds table.
+pub fn compile_json_schema_to_gbnf_src_with_bounds(schema_json string) !(string, map[string]NumBounds) {
 	decoded := json2.decode[json2.Any](schema_json.trim_space()) or {
 		return error('json_schema_pda: invalid schema JSON: ${err}')
 	}
@@ -556,8 +554,30 @@ pub fn compile_json_schema_to_gbnf_with_bounds(schema_json string) !(GbnfGrammar
 	root_rule := compiler.compile_node(root, '', 0)!
 	compiler.rules << 'root ::= ws ${root_rule} ws'
 	gbnf_src := compiler.rules.join('\n')
+	_ = parse_gbnf(gbnf_src)!
+	return gbnf_src, compiler.bounds_map
+}
+
+// Compile a JSON Schema into a validated GBNF source string suitable for RequestForwardExtras.grammar_src.
+pub fn compile_json_schema_to_gbnf_src(schema_json string) !string {
+	src, _ := compile_json_schema_to_gbnf_src_with_bounds(schema_json)!
+	return src
+}
+
+// Return a canonical GBNF grammar constraining output to a valid RFC 8259 JSON object.
+pub fn json_object_gbnf_src() string {
+	return compile_json_schema_to_gbnf_src('{"type":"object"}') or {
+		'ws ::= [ \\t\\n\\r]*\nroot ::= ws "{" ws "}" ws'
+	}
+}
+
+// Compile a full JSON Schema (supporting `$ref`, `$defs`/`definitions`, `oneOf`, `anyOf`,
+// `allOf`, `NumBounds`, `additionalProperties`, `minItems`/`maxItems`, `enum`, `const`)
+// into a certified GBNF grammar + numeric-bounds table.
+pub fn compile_json_schema_to_gbnf_with_bounds(schema_json string) !(GbnfGrammar, map[string]NumBounds) {
+	gbnf_src, bounds := compile_json_schema_to_gbnf_src_with_bounds(schema_json)!
 	grammar := parse_gbnf(gbnf_src)!
-	return grammar, compiler.bounds_map
+	return grammar, bounds
 }
 
 pub fn compile_json_schema_to_gbnf(schema_json string) !GbnfGrammar {

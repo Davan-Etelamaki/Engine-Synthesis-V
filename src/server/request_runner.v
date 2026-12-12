@@ -1,6 +1,8 @@
 module server
 
 import cognition
+import kv
+import model
 import os
 import scheduler
 import time
@@ -105,26 +107,61 @@ fn (mut h Handler) cached_stop_ids(ban_eos bool) []u32 {
 	return resolve_stop_tokens_from_tok(h.tok)
 }
 
+fn to_radix_image_spans(image_spans []model.ImageEmbedSpan) []kv.RadixImageSpan {
+	if image_spans.len == 0 {
+		return []kv.RadixImageSpan{}
+	}
+	mut spans := []kv.RadixImageSpan{cap: image_spans.len}
+	for sp in image_spans {
+		spans << kv.RadixImageSpan{
+			start_pos:  sp.start_pos
+			num_tokens: sp.num_tokens
+			grid_t:     sp.grid_t
+			grid_h:     sp.grid_h
+			grid_w:     sp.grid_w
+			img_hash:   sp.img_hash
+			embeds_f16: sp.embeds_f16
+		}
+	}
+	return spans
+}
+
+pub fn build_request_radix_tokens(prompt_ids []u32, image_spans []model.ImageEmbedSpan) []u32 {
+	if image_spans.len == 0 {
+		return prompt_ids
+	}
+	return kv.build_multimodal_radix_tokens(prompt_ids, to_radix_image_spans(image_spans))
+}
+
+pub fn build_request_radix_keys_u64(prompt_ids []u32, image_spans []model.ImageEmbedSpan) []u64 {
+	return kv.build_multimodal_radix_keys_u64(prompt_ids, to_radix_image_spans(image_spans))
+}
+
 fn (mut h Handler) match_radix_prefix_tokens(prompt_ids []u32) int {
+	return h.match_radix_prefix_tokens_multimodal(prompt_ids, []model.ImageEmbedSpan{})
+}
+
+fn (mut h Handler) match_radix_prefix_tokens_multimodal(prompt_ids []u32, image_spans []model.ImageEmbedSpan) int {
 	cfg_snap := h.cfg_store.snapshot()
 	ps := if cfg_snap.page_size > 0 { cfg_snap.page_size } else { 256 }
 	if prompt_ids.len <= ps {
 		return 0
 	}
+	radix_tokens := build_request_radix_tokens(prompt_ids, image_spans)
 	mut cached := 0
 	if h.owner != unsafe { nil } {
 		mut sched_ref := h.sched
 		mut out_ref := &cached
-		h.owner.run_barrier(fn [mut sched_ref, prompt_ids, ps, mut out_ref] () {
-			m_rad := sched_ref.radix_tree.match_prefix_full(prompt_ids, ps)
+		h.owner.run_barrier(fn [mut sched_ref, radix_tokens, ps, mut out_ref] () {
+			m_rad := sched_ref.radix_tree.match_prefix_full(radix_tokens, ps)
 			mut skip_toks := if m_rad.matched_tokens < m_rad.gdn_matched_tokens {
 				m_rad.matched_tokens
 			} else {
 				m_rad.gdn_matched_tokens
 			}
 			skip_toks = (skip_toks / ps) * ps
-			if skip_toks >= prompt_ids.len {
-				skip_toks = ((prompt_ids.len - 1) / ps) * ps
+			if skip_toks >= radix_tokens.len {
+				skip_toks = ((radix_tokens.len - 1) / ps) * ps
 			}
 			if skip_toks > 0 {
 				unsafe {
@@ -135,7 +172,7 @@ fn (mut h Handler) match_radix_prefix_tokens(prompt_ids []u32) int {
 		return cached
 	}
 	h.mu.@lock()
-	m_rad := h.sched.radix_tree.match_prefix_full(prompt_ids, ps)
+	m_rad := h.sched.radix_tree.match_prefix_full(radix_tokens, ps)
 	h.mu.unlock()
 	mut skip_toks := if m_rad.matched_tokens < m_rad.gdn_matched_tokens {
 		m_rad.matched_tokens
@@ -143,8 +180,8 @@ fn (mut h Handler) match_radix_prefix_tokens(prompt_ids []u32) int {
 		m_rad.gdn_matched_tokens
 	}
 	skip_toks = (skip_toks / ps) * ps
-	if skip_toks >= prompt_ids.len {
-		skip_toks = ((prompt_ids.len - 1) / ps) * ps
+	if skip_toks >= radix_tokens.len {
+		skip_toks = ((radix_tokens.len - 1) / ps) * ps
 	}
 	if skip_toks > 0 {
 		cached = skip_toks
@@ -247,21 +284,22 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 	mut owner_ch := chan scheduler.StepOutput{}
 	cfg_snap := h.cfg_store.snapshot()
 	ps := if cfg_snap.page_size > 0 { cfg_snap.page_size } else { 256 }
+	radix_tokens := build_request_radix_tokens(prompt_ids, extras.image_spans)
 	mut has_sched_fwd := false
 	mut cached_prefix := 0
 	if !via_owner {
 		h.mu.@lock()
 		has_sched_fwd = h.sched.forward_fn != none
-		if prompt_ids.len > ps {
-			m_rad := h.sched.radix_tree.match_prefix_full(prompt_ids, ps)
+		if radix_tokens.len > ps {
+			m_rad := h.sched.radix_tree.match_prefix_full(radix_tokens, ps)
 			mut skip_toks := if m_rad.matched_tokens < m_rad.gdn_matched_tokens {
 				m_rad.matched_tokens
 			} else {
 				m_rad.gdn_matched_tokens
 			}
 			skip_toks = (skip_toks / ps) * ps
-			if skip_toks >= prompt_ids.len {
-				skip_toks = ((prompt_ids.len - 1) / ps) * ps
+			if skip_toks >= radix_tokens.len {
+				skip_toks = ((radix_tokens.len - 1) / ps) * ps
 			}
 			if skip_toks > 0 {
 				cached_prefix = skip_toks
@@ -269,7 +307,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		}
 		h.mu.unlock()
 	} else {
-		cached_prefix = h.match_radix_prefix_tokens(prompt_ids)
+		cached_prefix = h.match_radix_prefix_tokens_multimodal(prompt_ids, extras.image_spans)
 	}
 	budget := scheduler.compute_request_context_budget(scheduler.RequestBudgetInput{
 		prompt_tokens:          prompt_ids.len
@@ -354,6 +392,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		loop_passes:          loop_dec.passes
 		reserved_pages:       budget.reserved_pages
 		max_context_tokens:   budget.max_context_tokens
+		disable_prefix_cache: extras.image_spans.len > 0
 		checkpoint_positions: extras.checkpoint_positions.clone()
 		on_seed:              if via_owner {
 			fn [mut fs_ref, seed_state] (jid int) {
@@ -977,21 +1016,22 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	mut owner_ch := chan scheduler.StepOutput{}
 	cfg_snap := h.cfg_store.snapshot()
 	ps := if cfg_snap.page_size > 0 { cfg_snap.page_size } else { 256 }
+	radix_tokens := build_request_radix_tokens(prompt_ids, extras.image_spans)
 	mut has_sched_fwd := false
 	mut cached_prefix := 0
 	if !via_owner {
 		h.mu.@lock()
 		has_sched_fwd = h.sched.forward_fn != none
-		if prompt_ids.len > ps {
-			m_rad := h.sched.radix_tree.match_prefix_full(prompt_ids, ps)
+		if radix_tokens.len > ps {
+			m_rad := h.sched.radix_tree.match_prefix_full(radix_tokens, ps)
 			mut skip_toks := if m_rad.matched_tokens < m_rad.gdn_matched_tokens {
 				m_rad.matched_tokens
 			} else {
 				m_rad.gdn_matched_tokens
 			}
 			skip_toks = (skip_toks / ps) * ps
-			if skip_toks >= prompt_ids.len {
-				skip_toks = ((prompt_ids.len - 1) / ps) * ps
+			if skip_toks >= radix_tokens.len {
+				skip_toks = ((radix_tokens.len - 1) / ps) * ps
 			}
 			if skip_toks > 0 {
 				cached_prefix = skip_toks
@@ -999,7 +1039,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		}
 		h.mu.unlock()
 	} else {
-		cached_prefix = h.match_radix_prefix_tokens(prompt_ids)
+		cached_prefix = h.match_radix_prefix_tokens_multimodal(prompt_ids, extras.image_spans)
 	}
 	budget := scheduler.compute_request_context_budget(scheduler.RequestBudgetInput{
 		prompt_tokens:          prompt_ids.len
@@ -1084,6 +1124,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		loop_passes:          loop_dec.passes
 		reserved_pages:       budget.reserved_pages
 		max_context_tokens:   budget.max_context_tokens
+		disable_prefix_cache: extras.image_spans.len > 0
 		checkpoint_positions: extras.checkpoint_positions.clone()
 		on_seed:              if via_owner {
 			fn [mut fs_ref, seed_state] (jid int) {

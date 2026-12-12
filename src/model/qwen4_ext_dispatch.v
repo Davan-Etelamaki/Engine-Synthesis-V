@@ -715,15 +715,54 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 	head_dim := if dims.head_dim > 0 { i32(dims.head_dim) } else { i32(128) }
 	eff_seq := if seq_len > 0 { i32(seq_len) } else { i32(1) }
 	plan := ext_select_runtime_plan(12, 0, 170, eff_seq, head_dim)
-	_ = is_prefill
-	_ = ext_dispatch_moe_routing(ExtMoeRoutingArgs{}, m.streams.compute)
-	_ = ext_dispatch_moe_sm120_mma_pdl(ExtMoeSm120Args{
-		sm_arch: plan.sm_arch
+	sm120_mode := if plan.sm_arch >= 120 && m.cfg.kv_codec == 'sm120_mma' { 1 } else { 0 }
+	moe_mode := if m.cfg.moe_conf_topk && m.cfg.kv_codec == 'ext_moe_route' { 1 } else { 0 }
+	gemv_mode := if m.cfg.kv_codec == 'ext_gemv_norm' { 1 } else { 0 }
+	lm_mode := if m.cfg.lm_head_screen_enabled && m.cfg.kv_codec == 'ext_lmhead' { 1 } else { 0 }
+	dma_mode := if m.cfg.aux_stream_overlap && m.cfg.kv_codec == 'ext_graph_dma' { 1 } else { 0 }
+	qsa_mode := if m.cfg.qsa_sparse_enabled && !is_prefill && m.cfg.kv_codec == 'ext_qsa_kv' { 1 } else { 0 }
+	gdn_mode := if m.cfg.gdn_state_fp8s_mode > 0 && m.cfg.kv_codec == 'ext_gdn' { 1 } else { 0 }
+	ncm_mode := if m.cfg.kv_codec == 'ext_ncm_vq' { 1 } else { 0 }
+	_ = ext_dispatch_moe_routing(ExtMoeRoutingArgs{
+		mode:           moe_mode
+		expert_ids:     m.act.d_expert_ids
+		expert_weights: m.act.d_expert_weights
+		hidden_f16:     m.act.normed
 	}, m.streams.compute)
-	_ = ext_dispatch_gemv_norm(ExtGemvNormArgs{}, m.streams.compute)
-	_ = ext_dispatch_lmhead_sampler(ExtLmHeadSamplerArgs{}, m.streams.compute)
-	_ = ext_dispatch_graph_dma(ExtGraphDmaArgs{}, m.streams.compute, m.streams.dma, m.streams.dma)
-	_ = ext_dispatch_qsa_kv(ExtQsaKvArgs{}, m.streams.compute)
-	_ = ext_dispatch_gdn(ExtGdnArgs{}, m.streams.compute)
-	_ = ext_dispatch_ncm_vq(ExtNcmVqArgs{}, m.streams.compute)
+	_ = ext_dispatch_moe_sm120_mma_pdl(ExtMoeSm120Args{
+		mode:       sm120_mode
+		sm_arch:    plan.sm_arch
+		expert_ids: m.act.d_expert_ids
+		x_f16:      m.act.normed
+	}, m.streams.compute)
+	_ = ext_dispatch_gemv_norm(ExtGemvNormArgs{
+		mode:         gemv_mode
+		x_f16:        m.act.normed
+		residual_f16: m.act.residual
+		out_f16:      m.act.hidden
+	}, m.streams.compute)
+	_ = ext_dispatch_lmhead_sampler(ExtLmHeadSamplerArgs{
+		mode:  lm_mode
+		x_f16: m.act.normed
+	}, m.streams.compute)
+	_ = ext_dispatch_graph_dma(ExtGraphDmaArgs{
+		mode: dma_mode
+		n:    rows
+	}, m.streams.compute, m.streams.dma, m.streams.dma)
+	_ = ext_dispatch_qsa_kv(ExtQsaKvArgs{
+		mode:     qsa_mode
+		q_in_f16: m.act.q_buf
+		k_in_f16: m.act.k_buf
+		v_in_f16: m.act.v_buf
+	}, m.streams.compute)
+	_ = ext_dispatch_gdn(ExtGdnArgs{
+		mode:   gdn_mode
+		q_bf16: m.act.q_buf
+		k_bf16: m.act.k_buf
+	}, m.streams.compute)
+	_ = ext_dispatch_ncm_vq(ExtNcmVqArgs{
+		mode:            ncm_mode
+		residual_in_f16: m.act.residual
+		num_pos:         i32(rows)
+	}, m.streams.compute)
 }

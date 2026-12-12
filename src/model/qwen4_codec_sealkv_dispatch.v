@@ -304,9 +304,34 @@ pub fn (m &Qwen4ExpModel) codec_sealkv_step_dispatch(rows int, seq_len int, is_p
 	if dry_run || rows <= 0 || !cuda.is_cuda_enabled() {
 		return
 	}
-	_ = seq_len
-	_ = is_prefill
-	_ = dispatch_quant_sealkv(CodecQuantSealArgs{}, m.streams.compute)
-	_ = dispatch_runtime_codec(RuntimeCodecArgs{}, m.streams.compute)
-	_ = dispatch_photon_qsa_loop(PhotonQsaLoopArgs{}, m.streams.compute)
+	dims := m.model_dims()
+	quant_mode := if m.cfg.sealkv_enabled && m.cfg.kv_codec == 'sealkv_packed' { 1 } else { 0 }
+	codec_mode := if m.cfg.aux_stream_overlap && m.cfg.kv_codec == 'green_codec' { 1 } else { 0 }
+	photon_mode := if m.cfg.photon_enabled && !is_prefill && seq_len > 2048 && m.cfg.kv_codec == 'photon_ie' {
+		1
+	} else {
+		0
+	}
+	_ = dispatch_quant_sealkv(CodecQuantSealArgs{
+		mode:    quant_mode
+		x:       m.act.normed
+		y:       m.act.attn_out
+		out_f16: m.act.attn_out
+	}, m.streams.compute)
+	_ = dispatch_runtime_codec(RuntimeCodecArgs{
+		mode:         codec_mode
+		transfer_sms: i32(4)
+		aux_sms:      i32(4)
+	}, m.streams.compute)
+	_ = dispatch_photon_qsa_loop(PhotonQsaLoopArgs{
+		mode:     photon_mode
+		q:        m.act.q_buf
+		k_fine:   m.kv_bufs.photon_fine_k_ring
+		v_fine:   m.kv_bufs.photon_fine_v_ring
+		k_coarse: m.kv_bufs.photon_k_coarse
+		v_coarse: m.kv_bufs.photon_v_coarse
+		out:      m.act.attn_out
+		k_in_f16: m.act.k_buf
+		head_dim: i32(dims.head_dim)
+	}, m.streams.compute)
 }

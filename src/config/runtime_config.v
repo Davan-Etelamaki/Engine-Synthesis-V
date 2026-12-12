@@ -31,7 +31,7 @@ pub mut:
 	gs_mtp_ride        bool   = true
 	gs_union           bool   = true
 	min_gs_draft_len   int    = 3
-	replay_max_tokens  int    = 256
+	replay_max_tokens  int    = 127
 	replay_gate_rounds int    = 1
 	replay_relax_veto  bool   = true
 	replay_skip_mtp    bool   = true
@@ -83,7 +83,7 @@ pub mut:
 	nvfp4_fast_q       bool   = true
 	nvfp4_fast_dq      bool   = true
 	loop_passes        int    = 1
-	graph_buckets      []int  = [1, 2, 4, 6, 8, 16, 32, 48, 64]
+	graph_buckets      []int  = [1, 2, 4, 6, 8, 16, 32, 48, 64, 128]
 	sysmem_kv_mb       int    = 32768
 	ev_draft_enabled       bool   = true
 	photon_enabled         bool   = true
@@ -112,6 +112,11 @@ pub mut:
 	lora_spec                        string
 	abl_proj_path                    string
 	draft_model_dir                  string
+	dflash_model_dir                 string
+	gdn_state_fp32_mask              u64
+	gdn_state_fp8s_mode              int
+	prefix_wait_ms                   int
+	cjk_head_block                   bool
 	kv_resident_tokens               int
 	embed_host                       bool
 	prefill_head_alias               bool
@@ -276,6 +281,11 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'lora_spec' { jstr(c.lora_spec) }
 		'abl_proj_path' { jstr(c.abl_proj_path) }
 		'draft_model_dir' { jstr(c.draft_model_dir) }
+		'dflash_model_dir' { jstr(c.dflash_model_dir) }
+		'gdn_state_fp32_mask' { '${c.gdn_state_fp32_mask}' }
+		'gdn_state_fp8s_mode' { '${c.gdn_state_fp8s_mode}' }
+		'prefix_wait_ms' { '${c.prefix_wait_ms}' }
+		'cjk_head_block' { '${c.cjk_head_block}' }
 		'kv_resident_tokens' { '${c.kv_resident_tokens}' }
 		'embed_host' { '${c.embed_host}' }
 		'prefill_head_alias' { '${c.prefill_head_alias}' }
@@ -491,6 +501,33 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.prefill_profile !in ['balanced', 'low_latency', 'throughput', 'eco'] {
 		return error('prefill_profile must be balanced, low_latency, throughput, or eco, got ${cfg.prefill_profile}')
 	}
+	if cfg.gdn_state_fp8s_mode < 0 || cfg.gdn_state_fp8s_mode > 2 {
+		return error('gdn_state_fp8s_mode must be in 0..2, got ${cfg.gdn_state_fp8s_mode}')
+	}
+	if cfg.prefix_wait_ms < 0 || cfg.prefix_wait_ms > 5000 {
+		return error('prefix_wait_ms must be in 0..5000, got ${cfg.prefix_wait_ms}')
+	}
+}
+
+// effective_vram_reserve_gib computes the default proportional VRAM reserve:
+// max(1.5 GiB, total_vram_gib / 32.0) when explicit_reserve_gib <= 0, honoring
+// any explicit positive --vram-reserve-gib override.
+pub fn effective_vram_reserve_gib(explicit_reserve_gib f64, total_vram_gib f64) f64 {
+	if explicit_reserve_gib > 0.0 {
+		return explicit_reserve_gib
+	}
+	prop := total_vram_gib / 32.0
+	return if prop > 1.5 { prop } else { 1.5 }
+}
+
+// validate_startup_kv_codec rejects unimplemented GPU KV codecs at startup
+// instead of silently falling back to NVFP4.
+pub fn validate_startup_kv_codec(raw string) ! {
+	c := raw.trim_space().to_lower()
+	if c in ['nvfp4', 'fp16'] {
+		return
+	}
+	return error('unsupported --kv-codec "${raw}": only implemented GPU paged KV codecs (nvfp4, fp16) are supported at startup')
 }
 
 pub fn apply_prefill_profile(mut cfg RuntimeConfig, raw_profile string) ! {
@@ -1026,12 +1063,36 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			}
 			cfg.ui_locale = v
 		}
+		'gdn_state_fp32_mask' {
+			s := val.trim_space()
+			parsed := if s.starts_with('0x') || s.starts_with('0X') {
+				strconv.parse_uint(s[2..], 16, 64) or {
+					return error(tag_violation('invalid uint64 for gdn_state_fp32_mask: ${val}',
+						key, 'parse', '{"type":"int"}'))
+				}
+			} else {
+				strconv.parse_uint(s, 10, 64) or {
+					return error(tag_violation('invalid uint64 for gdn_state_fp32_mask: ${val}',
+						key, 'parse', '{"type":"int"}'))
+				}
+			}
+			cfg.gdn_state_fp32_mask = parsed
+		}
+		'gdn_state_fp8s_mode' {
+			cfg.gdn_state_fp8s_mode = parse_desc_int(val, key)!
+		}
+		'prefix_wait_ms' {
+			cfg.prefix_wait_ms = parse_desc_int(val, key)!
+		}
+		'cjk_head_block' {
+			cfg.cjk_head_block = parse_bool(val, key)!
+		}
 		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'total_kv_tokens', 'contexts', 'page_size',
 		'ple_hot_rows', 'gs_mmap_path', 'disk_tier_path', 'weight_keeper_sock', 'gdn_state_f16',
 		'sysmem_recurrent_mb', 'sysmem_multimodal_mb', 'vision_enabled', 'ngram_ram', 'warmup',
 		'loop_overlay_path', 'kva_split_layer', 'lora_spec', 'abl_proj_path', 'draft_model_dir',
-		'kv_resident_tokens', 'embed_host', 'prefill_head_alias', 'kv_codec', 'pooling_mode',
-		'fault_log_path', 'request_log_path', 'request_log_max_mb', 'demo_tiny',
+		'dflash_model_dir', 'kv_resident_tokens', 'embed_host', 'prefill_head_alias', 'kv_codec',
+		'pooling_mode', 'fault_log_path', 'request_log_path', 'request_log_max_mb', 'demo_tiny',
 		'tls_cert_path', 'tls_key_path', 'usage_json_path', 'lifeline_ppid', 'ledger_path' {
 			return error(tag_violation('boot-hard knob requires restart: ${key}', key,
 				'boot_hard', '{}'))

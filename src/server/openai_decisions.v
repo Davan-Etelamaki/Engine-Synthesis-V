@@ -75,6 +75,9 @@ fn format_oai_decisions_input(in_any json2.Any) !string {
 			if in_any.trim_space().len == 0 {
 				return error('`input` must be a non-empty string or array')
 			}
+			if in_any.len > decisions_max_field_chars {
+				return error('`input` exceeds max ${decisions_max_field_chars} chars')
+			}
 			return in_any
 		}
 		[]json2.Any {
@@ -287,6 +290,11 @@ fn parse_oai_decisions_questions(q_any json2.Any) ![]OaiDecisionQuestion {
 		qm := match item {
 			map[string]json2.Any { item }
 			else { return error('questions[${q_idx}] must be an object') }
+		}
+		for qk, _ in qm {
+			if !is_allowed_question_key(qk) {
+				return error('unsupported question field `questions[${q_idx}].${qk}`')
+			}
 		}
 		qt_any := qm['type'] or {
 			return error('questions[${q_idx}] missing required field `type`')
@@ -636,6 +644,21 @@ fn (mut h Handler) handle_openai_decisions(req http.Request) http.Response {
 		else {
 			return oai_dec_err(.bad_request, 'Request body must be a JSON object', 'invalid_request_error',
 				'', 'invalid_json')
+		}
+	}
+	// Strict payload validation: enforce unknown-field rejection, field-length caps,
+	// and cross-product amplification limits before dispatching any inference work.
+	if 'inputs' in req_map {
+		_, verr_opt := validate_decisions_payload_strict(req.data)
+		if verr := verr_opt {
+			return oai_dec_err(.bad_request, verr.message, verr.err_type, verr.param, verr.code)
+		}
+	} else {
+		for k, _ in req_map {
+			if k != 'input' && !is_allowed_top_key(k) {
+				return oai_dec_err(.bad_request, 'unsupported top-level field `${k}`',
+					'invalid_request_error', k, 'unsupported_field')
+			}
 		}
 	}
 

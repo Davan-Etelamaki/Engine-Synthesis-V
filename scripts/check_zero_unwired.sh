@@ -7,11 +7,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 REPORT_ONLY=0
+SELF_TEST=0
 LIVE_COVERAGE_URL=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --report-only)
             REPORT_ONLY=1
+            shift
+            ;;
+        --self-test)
+            SELF_TEST=1
             shift
             ;;
         --live-coverage)
@@ -24,7 +29,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         -h|--help)
             cat <<'EOF'
-Usage: check_zero_unwired.sh [--report-only] [--live-coverage <BASE_URL>]
+Usage: check_zero_unwired.sh [--report-only] [--self-test] [--live-coverage <BASE_URL>]
 
 Checks Engine-Synthesis-V for unwired production symbols and static/live watchdogs:
   1. Every es_* export in kernels/include/es_kernels.h has a live non-test caller
@@ -68,6 +73,79 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
+
+check_empty_struct_dispatch() {
+    local scan_dir="$1"
+    (rg -n --glob '*.v' --glob '!*_test.v' \
+        '(dispatch_[a-zA-Z0-9_]+|ext_dispatch_[a-zA-Z0-9_]+|[a-zA-Z0-9_]+_step_dispatch)[[:space:]]*\([[:space:]]*[A-Z][a-zA-Z0-9_]*\{\}' \
+        "${scan_dir}" || true) | grep -Ev ':[0-9]+:[[:space:]]*//' || true
+}
+
+check_host_kv_write_only() {
+    local scan_dir="$1"
+    local puts gets
+    puts="$( (rg -n --glob '*.v' --glob '!*_test.v' --glob '!host_kv_stream.v' \
+        'host_kv_pool\.put_page[[:space:]]*\(' "${scan_dir}" || true) | grep -Ev ':[0-9]+:[[:space:]]*//' || true )"
+    gets="$( (rg -n --glob '*.v' --glob '!*_test.v' --glob '!host_kv_stream.v' \
+        'host_kv_pool\.get_page(_tracked|_h2d_async)?[[:space:]]*\(' "${scan_dir}" || true) | grep -Ev ':[0-9]+:[[:space:]]*//' || true )"
+    if [[ -n "${puts}" && -z "${gets}" ]]; then
+        printf '%s\n' "${puts}"
+    fi
+}
+
+if [[ "${SELF_TEST}" -eq 1 ]]; then
+    ST_DIR="${TMP_DIR}/self_test_src"
+    mkdir -p "${ST_DIR}/arm1" "${ST_DIR}/arm2" "${ST_DIR}/green"
+
+    # Sabotage Arm 1: empty-struct mode:0 no-op dispatcher call
+    cat > "${ST_DIR}/arm1/bad_dispatch.v" <<'EOF'
+module model
+fn bad_step() {
+	_ = dispatch_demo_ops(DemoOpsArgs{}, stream)
+}
+EOF
+    ARM1_HITS="$(check_empty_struct_dispatch "${ST_DIR}/arm1")"
+    if [[ -z "${ARM1_HITS}" ]]; then
+        echo "SELF-TEST FAIL: empty-struct dispatch watchdog did not fire RED on sabotaged input" >&2
+        exit 1
+    fi
+
+    # Sabotage Arm 2: write-only HostKvStreamPool (put_page without get_page*)
+    cat > "${ST_DIR}/arm2/bad_kv.v" <<'EOF'
+module kv
+fn bad_cache() {
+	pt.host_kv_pool.put_page(phash, 0, data) or {}
+}
+EOF
+    ARM2_HITS="$(check_host_kv_write_only "${ST_DIR}/arm2")"
+    if [[ -z "${ARM2_HITS}" ]]; then
+        echo "SELF-TEST FAIL: HostKvStreamPool write-only watchdog did not fire RED on sabotaged input" >&2
+        exit 1
+    fi
+
+    # Positive Control (GREEN): populated struct + read/write HostKvStreamPool
+    cat > "${ST_DIR}/green/good.v" <<'EOF'
+module kv
+fn good_step() {
+	_ = dispatch_demo_ops(DemoOpsArgs{ mode: 1 }, stream)
+	pt.host_kv_pool.put_page(phash, 0, data) or {}
+	_ = pt.host_kv_pool.get_page_tracked(phash, 0) or { []u8{} }
+}
+EOF
+    GREEN1_HITS="$(check_empty_struct_dispatch "${ST_DIR}/green")"
+    GREEN2_HITS="$(check_host_kv_write_only "${ST_DIR}/green")"
+    if [[ -n "${GREEN1_HITS}" || -n "${GREEN2_HITS}" ]]; then
+        echo "SELF-TEST FAIL: watchdog false-positive on clean positive control" >&2
+        exit 1
+    fi
+
+    echo "=== check_zero_unwired.sh --self-test ==="
+    echo "  [PASS] Arm 1 (empty-struct dispatch sabotage): RED fired as expected"
+    echo "  [PASS] Arm 2 (HostKvStreamPool write-only sabotage): RED fired as expected"
+    echo "  [PASS] Positive control (populated dispatch + read/write pool): GREEN"
+    echo "VERDICT: SELF-TEST GREEN"
+    exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Extract all pub fn from src/cuda/ffi*.v (free functions & receiver methods)
@@ -393,7 +471,21 @@ if [[ -f "${L2_HINT_FILE}" ]]; then
     fi
 fi
 
-# 4f. Optional live kernel-coverage watchdog
+# 4f. Zero empty-struct mode:0 no-op dispatcher calls in non-test src/
+EMPTY_DISPATCH_HITS="$(check_empty_struct_dispatch "${SRC_DIR}")"
+if [[ -n "${EMPTY_DISPATCH_HITS}" ]]; then
+    WATCHDOG_FAILS=$(( WATCHDOG_FAILS + 1 ))
+    printf '  [FAIL] empty-struct no-op dispatcher call in production src/:\n%s\n' "${EMPTY_DISPATCH_HITS}" >> "${WATCHDOG_REPORT}"
+fi
+
+# 4g. HostKvStreamPool must not be write-only (put_page without get_page*)
+HOST_KV_WO_HITS="$(check_host_kv_write_only "${SRC_DIR}")"
+if [[ -n "${HOST_KV_WO_HITS}" ]]; then
+    WATCHDOG_FAILS=$(( WATCHDOG_FAILS + 1 ))
+    printf '  [FAIL] HostKvStreamPool.put_page called without get_page* reader in production src/:\n%s\n' "${HOST_KV_WO_HITS}" >> "${WATCHDOG_REPORT}"
+fi
+
+# 4h. Optional live kernel-coverage watchdog
 if [[ -n "${LIVE_COVERAGE_URL}" ]]; then
     COV_JSON="${TMP_DIR}/live_cov.json"
     COV_CODE="$(curl -sS --max-time 15 -o "${COV_JSON}" -w '%{http_code}' "${LIVE_COVERAGE_URL%/}/debug/kernel-coverage" || printf '000')"

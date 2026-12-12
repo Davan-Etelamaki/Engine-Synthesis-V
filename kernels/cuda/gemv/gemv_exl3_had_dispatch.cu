@@ -9,9 +9,62 @@ bool es_exl3_try_nvfp4_prefill(
     int32_t rows, int32_t k_dim, int32_t n_dim,
     int32_t bits_per_weight, int32_t codebook_id,
     cudaStream_t stream, cudaError_t* out_err);
+
+cudaError_t es_exl3_pair_reconstruct_f16(
+    const uint32_t* trellis_words,
+    half* w_f16,
+    int32_t k_dim,
+    int32_t n_dim,
+    int32_t bits_x2,
+    int32_t pair_cb,
+    cudaStream_t stream);
+
+bool device_prefers_int8_prefill();
+
+bool try_exl3_int8_tc_prefill(
+    int32_t bits, int32_t cb,
+    const half* A, const uint32_t* B32, half* Y,
+    int32_t rows, int32_t k_dim, int32_t n_dim,
+    const int32_t* d_row_exp,
+    cudaStream_t stream, cudaError_t* out_err);
+
+int32_t* get_exl3_row_pow2_exp_scratch(int32_t rows, cudaStream_t stream);
+
+cudaError_t launch_exl3_row_pow2_prescale(
+    const half* x_in, half* x_out, int32_t* d_row_exp,
+    int32_t rows, int32_t k_dim, cudaStream_t stream);
+
+cudaError_t launch_exl3_row_pow2_unscale(
+    half* y, const int32_t* d_row_exp,
+    int32_t rows, int32_t n_dim, cudaStream_t stream);
 }  // namespace es_internal
 
 namespace {
+
+static cudaError_t dispatch_had128(
+    bool pre_scale,
+    bool post_scale,
+    bool use_w4,
+    bool use_pdl,
+    const half* input_ptr,
+    half* output_ptr,
+    const half* scale_ptr,
+    float r_scale,
+    int32_t rows,
+    int32_t dim,
+    cudaStream_t stream)
+{
+    if (rows >= 16 && !use_pdl && (dim & 127) == 0) {
+        const half* pre_p = pre_scale ? scale_ptr : nullptr;
+        const half* post_p = post_scale ? scale_ptr : nullptr;
+        es_status_t st = es_had128_tc_mma_f16(
+            input_ptr, output_ptr, pre_p, post_p, rows, dim, 1.0f, (es_stream_t)stream);
+        return (st == ES_OK) ? cudaSuccess : cudaErrorUnknown;
+    }
+    return es_internal::es_exl3_launch_had128(
+        pre_scale, post_scale, use_w4, use_pdl,
+        input_ptr, output_ptr, scale_ptr, r_scale, rows, dim, stream);
+}
 
 static int get_had_sm_count() {
     static int cached = 0;
@@ -67,7 +120,10 @@ es_status_t es_gemv_exl3_had(
     if (!x || !trellis || !y || k_dim <= 0 || n_dim <= 0 ||
         (k_dim & 15) != 0 || (n_dim & 15) != 0 ||
         bits_per_weight < 1 || bits_per_weight > 8 ||
-        codebook_id < 0 || codebook_id > 2) {
+        codebook_id < 0 || codebook_id > 4) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (codebook_id >= 3 && bits_per_weight > 6) {
         return ES_ERR_INVALID_ARG;
     }
     if (suh && ((k_dim & 127) != 0 || !work_x)) {
@@ -80,6 +136,81 @@ es_status_t es_gemv_exl3_had(
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
     constexpr float r_scale = 0.088388347648f;  // 1 / sqrt(128)
+
+    if (codebook_id == 3 || codebook_id == 4) {
+        int32_t* d_row_exp = nullptr;
+        const half* x_mat = (const half*)x;
+        if (suh) {
+            if (rows >= 16) {
+                d_row_exp = es_internal::get_exl3_row_pow2_exp_scratch(rows, cu_stream);
+                if (d_row_exp) {
+                    if (es_internal::launch_exl3_row_pow2_prescale(
+                            (const half*)x, (half*)work_x, d_row_exp, rows, k_dim, cu_stream) != cudaSuccess) {
+                        return ES_ERR_CUDA;
+                    }
+                    if (dispatch_had128(
+                            true, false, rows >= 64, false,
+                            (const half*)work_x, (half*)work_x, (const half*)suh, r_scale,
+                            rows, k_dim, cu_stream) != cudaSuccess) {
+                        return ES_ERR_CUDA;
+                    }
+                } else if (dispatch_had128(
+                               true, false, rows >= 64, false,
+                               (const half*)x, (half*)work_x, (const half*)suh, r_scale,
+                               rows, k_dim, cu_stream) != cudaSuccess) {
+                    return ES_ERR_CUDA;
+                }
+            } else if (dispatch_had128(
+                           true, false, false, false,
+                           (const half*)x, (half*)work_x, (const half*)suh, r_scale,
+                           rows, k_dim, cu_stream) != cudaSuccess) {
+                return ES_ERR_CUDA;
+            }
+            x_mat = (const half*)work_x;
+        }
+
+        const size_t recon_bytes = (size_t)k_dim * (size_t)n_dim * sizeof(half);
+        half* w_f16 = es_internal::get_recon_f16_scratch(recon_bytes, cu_stream);
+        cublasHandle_t cublas_h = w_f16 ? es_internal::get_es_cublas_handle(cu_stream) : nullptr;
+        if (!w_f16 || !cublas_h) return ES_ERR_CUDA;
+
+        const int32_t pair_cb = codebook_id - 3;
+        if (es_internal::es_exl3_pair_reconstruct_f16(
+                (const uint32_t*)trellis, w_f16, k_dim, n_dim,
+                bits_per_weight * 2, pair_cb, cu_stream) != cudaSuccess) {
+            return ES_ERR_CUDA;
+        }
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        cublasStatus_t cst = cublasGemmEx(
+            cublas_h,
+            CUBLAS_OP_N, CUBLAS_OP_N,
+            n_dim, rows, k_dim,
+            &alpha,
+            w_f16, CUDA_R_16F, n_dim,
+            x_mat, CUDA_R_16F, k_dim,
+            &beta,
+            y, CUDA_R_16F, n_dim,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (cst != CUBLAS_STATUS_SUCCESS) return ES_ERR_CUDA;
+
+        if (svh) {
+            if (dispatch_had128(
+                    false, true, rows >= 64, false,
+                    (const half*)y, (half*)y, (const half*)svh, r_scale,
+                    rows, n_dim, cu_stream) != cudaSuccess) {
+                return ES_ERR_CUDA;
+            }
+        }
+        if (d_row_exp) {
+            if (es_internal::launch_exl3_row_pow2_unscale(
+                    (half*)y, d_row_exp, rows, n_dim, cu_stream) != cudaSuccess) {
+                return ES_ERR_CUDA;
+            }
+        }
+        return ES_OK;
+    }
 
     static int det_band_env = -1;
     if (det_band_env < 0) {
@@ -227,14 +358,37 @@ es_status_t es_gemv_exl3_had(
         return ES_OK;
     }
 
-    if (rows >= 64 && (k_dim & 63) == 0 && es_get_prefill_nvfp4_enabled()) {
-        cudaError_t fp4_err = cudaSuccess;
-        if (es_internal::es_exl3_try_nvfp4_prefill(
-                (const half*)x, (const uint32_t*)trellis, (const half*)suh, (const half*)svh,
-                (half*)y, rows, k_dim, n_dim, bits_per_weight, codebook_id, cu_stream, &fp4_err)) {
-            return fp4_err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    int32_t* d_row_exp = nullptr;
+    const half* x_pre = (const half*)x;
+    if (suh && rows >= 16) {
+        d_row_exp = es_internal::get_exl3_row_pow2_exp_scratch(rows, cu_stream);
+        if (d_row_exp) {
+            if (es_internal::launch_exl3_row_pow2_prescale(
+                    (const half*)x, (half*)work_x, d_row_exp, rows, k_dim, cu_stream) != cudaSuccess) {
+                return ES_ERR_CUDA;
+            }
+            x_pre = (const half*)work_x;
         }
     }
+
+    if (rows >= 64 && (k_dim & 63) == 0 && es_get_prefill_nvfp4_enabled() &&
+        !es_internal::device_prefers_int8_prefill()) {
+        cudaError_t fp4_err = cudaSuccess;
+        if (es_internal::es_exl3_try_nvfp4_prefill(
+                x_pre, (const uint32_t*)trellis, (const half*)suh, (const half*)svh,
+                (half*)y, rows, k_dim, n_dim, bits_per_weight, codebook_id, cu_stream, &fp4_err)) {
+            if (fp4_err != cudaSuccess) return ES_ERR_CUDA;
+            if (d_row_exp) {
+                if (es_internal::launch_exl3_row_pow2_unscale(
+                        (half*)y, d_row_exp, rows, n_dim, cu_stream) != cudaSuccess) {
+                    return ES_ERR_CUDA;
+                }
+            }
+            return ES_OK;
+        }
+    }
+
+    const bool want_int8 = (rows >= 16) && es_internal::device_prefers_int8_prefill();
 
     static int prefill_fp8_env = -1;
     if (prefill_fp8_env < 0) {
@@ -242,7 +396,7 @@ es_status_t es_gemv_exl3_had(
         prefill_fp8_env = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
     }
     const bool want_fp8 =
-        (rows >= 16) && prefill_fp8_env && es_internal::device_supports_fp8_prefill();
+        !want_int8 && (rows >= 16) && prefill_fp8_env && es_internal::device_supports_fp8_prefill();
     uint32_t* d_fp8_scales = want_fp8 ? es_internal::get_fp8_scale_buf() : nullptr;
     void* w_fp8 = nullptr;
     void* x_fp8 = nullptr;
@@ -257,19 +411,19 @@ es_status_t es_gemv_exl3_had(
         }
     }
 
-    const half* x_mat = (const half*)x;
+    const half* x_mat = x_pre;
     if (suh) {
         if (try_fp8) {
             if (cudaMemsetAsync(d_fp8_scales, 0, sizeof(uint32_t), cu_stream) != cudaSuccess ||
                 es_internal::es_exl3_launch_had128_absmax(
-                    (const half*)x, (half*)work_x, (const half*)suh, r_scale,
+                    x_pre, (half*)work_x, (const half*)suh, r_scale,
                     rows, k_dim, d_fp8_scales, cu_stream) != cudaSuccess) {
                 return ES_ERR_CUDA;
             }
         } else {
-            if (es_internal::es_exl3_launch_had128(
+            if (dispatch_had128(
                     true, false, rows >= 64, false,
-                    (const half*)x, (half*)work_x, (const half*)suh, r_scale,
+                    x_pre, (half*)work_x, (const half*)suh, r_scale,
                     rows, k_dim, cu_stream) != cudaSuccess) {
                 return ES_ERR_CUDA;
             }
@@ -278,7 +432,20 @@ es_status_t es_gemv_exl3_had(
     }
 
     bool used_cublas = false;
-    if (try_fp8) {
+    bool unscaled_in_epilogue = false;
+    if (want_int8) {
+        cudaError_t i8_err = cudaSuccess;
+        const int32_t* ep_row_exp = (svh == nullptr) ? d_row_exp : nullptr;
+        if (es_internal::try_exl3_int8_tc_prefill(
+                bits_per_weight, codebook_id,
+                x_mat, (const uint32_t*)trellis, (half*)y,
+                rows, k_dim, n_dim, ep_row_exp, cu_stream, &i8_err)) {
+            if (i8_err != cudaSuccess) return ES_ERR_CUDA;
+            used_cublas = true;
+            unscaled_in_epilogue = (ep_row_exp != nullptr);
+        }
+    }
+    if (!used_cublas && try_fp8) {
         const size_t x_elems = (size_t)rows * (size_t)k_dim;
         cudaError_t ferr = cudaSuccess;
         if (!suh) {
@@ -380,10 +547,16 @@ es_status_t es_gemv_exl3_had(
     }
 
     if (svh) {
-        if (es_internal::es_exl3_launch_had128(
+        if (dispatch_had128(
                 false, true, rows >= 64, false,
                 (const half*)y, (half*)y, (const half*)svh, r_scale,
                 rows, n_dim, cu_stream) != cudaSuccess) {
+            return ES_ERR_CUDA;
+        }
+    }
+    if (d_row_exp && !unscaled_in_epilogue) {
+        if (es_internal::launch_exl3_row_pow2_unscale(
+                (half*)y, d_row_exp, rows, n_dim, cu_stream) != cudaSuccess) {
             return ES_ERR_CUDA;
         }
     }
@@ -398,7 +571,10 @@ es_status_t es_gemv_exl3_had_f16_scratch(
     if (!x || !trellis || !w_f16_scratch || !y || k_dim <= 0 || n_dim <= 0 ||
         (k_dim & 15) != 0 || (n_dim & 15) != 0 ||
         bits_per_weight < 1 || bits_per_weight > 8 ||
-        codebook_id < 0 || codebook_id > 2) {
+        codebook_id < 0 || codebook_id > 4) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (codebook_id >= 3 && bits_per_weight > 6) {
         return ES_ERR_INVALID_ARG;
     }
     if (suh && ((k_dim & 127) != 0 || !work_x)) {
@@ -412,27 +588,47 @@ es_status_t es_gemv_exl3_had_f16_scratch(
     cudaStream_t cu_stream = (cudaStream_t)stream;
     constexpr float r_scale = 0.088388347648f;
 
+    int32_t* d_row_exp = nullptr;
     const half* x_mat = (const half*)x;
     if (suh) {
-        if (es_internal::es_exl3_launch_had128(
+        const half* x_pre = (const half*)x;
+        if (rows >= 16) {
+            d_row_exp = es_internal::get_exl3_row_pow2_exp_scratch(rows, cu_stream);
+            if (d_row_exp) {
+                if (es_internal::launch_exl3_row_pow2_prescale(
+                        (const half*)x, (half*)work_x, d_row_exp, rows, k_dim, cu_stream) != cudaSuccess) {
+                    return ES_ERR_CUDA;
+                }
+                x_pre = (const half*)work_x;
+            }
+        }
+        if (dispatch_had128(
                 true, false, rows >= 64, false,
-                (const half*)x, (half*)work_x, (const half*)suh, r_scale,
+                x_pre, (half*)work_x, (const half*)suh, r_scale,
                 rows, k_dim, cu_stream) != cudaSuccess) {
             return ES_ERR_CUDA;
         }
         x_mat = (const half*)work_x;
     }
 
-    constexpr int NT_PER_BLK = 4;
-    int32_t ntiles = n_dim >> 4;
-    int32_t ktiles = k_dim >> 4;
-    dim3 recon_grid((unsigned)((ntiles + NT_PER_BLK - 1) / NT_PER_BLK), (unsigned)ktiles, 1);
-    dim3 recon_block(128, 1, 1);
     half* w_f16 = (half*)w_f16_scratch;
-    cudaError_t rerr = es_internal::launch_exl3_reconstruct_bits(
-        recon_grid, recon_block, cu_stream,
-        (const uint32_t*)trellis, w_f16, n_dim, bits_per_weight, codebook_id);
-    if (rerr != cudaSuccess) return ES_ERR_CUDA;
+    if (codebook_id == 3 || codebook_id == 4) {
+        if (es_internal::es_exl3_pair_reconstruct_f16(
+                (const uint32_t*)trellis, w_f16, k_dim, n_dim,
+                bits_per_weight * 2, codebook_id - 3, cu_stream) != cudaSuccess) {
+            return ES_ERR_CUDA;
+        }
+    } else {
+        constexpr int NT_PER_BLK = 4;
+        int32_t ntiles = n_dim >> 4;
+        int32_t ktiles = k_dim >> 4;
+        dim3 recon_grid((unsigned)((ntiles + NT_PER_BLK - 1) / NT_PER_BLK), (unsigned)ktiles, 1);
+        dim3 recon_block(128, 1, 1);
+        cudaError_t rerr = es_internal::launch_exl3_reconstruct_bits(
+            recon_grid, recon_block, cu_stream,
+            (const uint32_t*)trellis, w_f16, n_dim, bits_per_weight, codebook_id);
+        if (rerr != cudaSuccess) return ES_ERR_CUDA;
+    }
 
     struct ThreadLocalCublas {
         cublasHandle_t h = nullptr;
@@ -466,6 +662,8 @@ es_status_t es_gemv_exl3_had_f16_scratch(
         }
     }
     if (!used_cublas) {
+        if (codebook_id >= 3) return ES_ERR_CUDA;
+        constexpr int NT_PER_BLK = 4;
         dim3 mm_grid((unsigned)((n_dim / 16 + NT_PER_BLK - 1) / NT_PER_BLK), (unsigned)((rows + 15) / 16), 1);
         dim3 mm_block(128, 1, 1);
         cudaError_t err = es_internal::launch_exl3_trellis_cb(
@@ -475,10 +673,16 @@ es_status_t es_gemv_exl3_had_f16_scratch(
     }
 
     if (svh) {
-        if (es_internal::es_exl3_launch_had128(
+        if (dispatch_had128(
                 false, true, rows >= 64, false,
                 (const half*)y, (half*)y, (const half*)svh, r_scale,
                 rows, n_dim, cu_stream) != cudaSuccess) {
+            return ES_ERR_CUDA;
+        }
+    }
+    if (d_row_exp) {
+        if (es_internal::launch_exl3_row_pow2_unscale(
+                (half*)y, d_row_exp, rows, n_dim, cu_stream) != cudaSuccess) {
             return ES_ERR_CUDA;
         }
     }

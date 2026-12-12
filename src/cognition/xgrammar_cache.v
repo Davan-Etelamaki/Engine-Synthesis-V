@@ -274,6 +274,100 @@ pub fn (mut c CrossGrammarMaskCache) compile_active_mask_words_cached(ctrl &Dyna
 	return c.compile_active_mask_words_cached_sig(ctrl, vocab_strs, sig)
 }
 
+// gbnf_grammar_signature computes a deterministic 64-bit FNV-1a fingerprint over
+// a compiled GbnfGrammar so cross-request GBNF mask cache keys stay isolated per grammar.
+pub fn gbnf_grammar_signature(g &GbnfGrammar) u64 {
+	mut h := u64(14695981039346656037)
+	prime := u64(1099511628211)
+	h ^= u64(g.root_id)
+	h *= prime
+	h ^= u64(g.rules.len)
+	h *= prime
+	for r in g.rules {
+		h ^= u64(r.alts.len)
+		h *= prime
+		for alt in r.alts {
+			h ^= u64(alt.len)
+			h *= prime
+			for el in alt {
+				h ^= u64(int(el.kind))
+				h *= prime
+				if el.kind == .char_set {
+					for w in el.mask {
+						h ^= w
+						h *= prime
+					}
+				} else {
+					h ^= u64(el.rule_id)
+					h *= prime
+				}
+			}
+		}
+	}
+	return h
+}
+
+// gbnf_state_cache_key builds a canonical state-keyed cache key for a GbnfState,
+// grammar signature, and vocabulary signature.
+pub fn gbnf_state_cache_key(st GbnfState, grammar_sig u64, vocab_sig u64) string {
+	mut h := u64(14695981039346656037)
+	prime := u64(1099511628211)
+	h ^= u64(st.stacks.len)
+	h *= prime
+	for stack in st.stacks {
+		h ^= u64(stack.len)
+		h *= prime
+		for frame in stack {
+			h ^= u64(frame.rule_id)
+			h *= prime
+			h ^= u64(frame.alt_idx)
+			h *= prime
+			h ^= u64(frame.elem_idx)
+			h *= prime
+		}
+		h ^= u64(0x55aa)
+		h *= prime
+	}
+	return 'gbnf:${grammar_sig:016x}:${h:016x}:v=${vocab_sig:016x}'
+}
+
+// single_token_bitmask_words constructs a vocabulary bitmask allowing only `token_id`.
+pub fn single_token_bitmask_words(vocab_size int, token_id int) []u32 {
+	mut mask := new_vocab_bitmask(vocab_size)
+	if token_id >= 0 && token_id < vocab_size {
+		mask.set_allowed(token_id)
+	}
+	return mask.words
+}
+
+// compile_gbnf_mask_words_cached computes or retrieves the vocabulary bitmask for
+// `(g, st)` using forced-token fast path, CrossGrammarMaskCache, and TokenizerPrefixTree DFS.
+pub fn compile_gbnf_mask_words_cached(g &GbnfGrammar, st GbnfState, trie &TokenizerPrefixTree, vocab_strs []string, grammar_sig u64, vocab_sig u64) []u32 {
+	if st.stacks.len == 0 || vocab_strs.len == 0 {
+		return []u32{}
+	}
+	if trie != unsafe { nil } && trie.nodes.len > 0 {
+		forced := trie.forced_tokens_gbnf(g, st, 1)
+		if forced.len == 1 && forced[0] >= 0 && forced[0] < vocab_strs.len {
+			return single_token_bitmask_words(vocab_strs.len, forced[0])
+		}
+	}
+	gsig := if grammar_sig != 0 { grammar_sig } else { gbnf_grammar_signature(g) }
+	key := gbnf_state_cache_key(st, gsig, vocab_sig)
+	mut cache := unsafe { global_mask_cache() }
+	if cached := cache.get(key) {
+		return cached
+	}
+	words := if trie != unsafe { nil } && trie.nodes.len > 0 {
+		m, _ := trie.compile_gbnf_mask_trie(g, st)
+		m.words
+	} else {
+		g.build_allowed_bitmask(st, vocab_strs)
+	}
+	cache.put(key, words)
+	return words
+}
+
 // TagDispatchAction specifies the grammar transition triggered by a TagDispatchRule.
 pub enum TagDispatchAction {
 	none

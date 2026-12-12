@@ -119,8 +119,11 @@ void moe_sm120_nvfp4_grouped_mma_kernel(
     __shared__ alignas(16) uint8_t sh_sfb[8][4];   // 8 cols x 4 scales
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     __shared__ alignas(8) uint64_t mbar;
-    if (lane == 0) tma_mbarrier_init(&mbar, 1u);
-    __syncwarp();
+    if (lane == 0) {
+        tma_mbarrier_init(&mbar, 1u);
+    }
+    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+    __syncthreads();
     uint32_t parity = 0u;
 #endif
 
@@ -187,7 +190,7 @@ void moe_sm120_nvfp4_grouped_mma_kernel(
         }
         tma_mbarrier_wait_parity(&mbar, parity);
         parity ^= 1u;
-        __syncwarp();
+        __syncthreads();
 #else
         for (int r = lane; r < 16; r += 32) {
             int gr = row_start + m_local + r;
@@ -277,7 +280,10 @@ void moe_sm120_nvfp4_grouped_mma_kernel(
             c3 += p11 * sa1 * sb1;
         }
 #endif
-        __syncwarp();
+        __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#endif
     }
 
     const int gr0 = row_start + m_local + g;

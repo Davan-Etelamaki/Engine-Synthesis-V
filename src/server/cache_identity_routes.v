@@ -455,6 +455,25 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 
 // ---- D1-17: /v1/cache/{peek,release,clear,run} & Inline /v1/admin/hibernate ----
 
+pub fn compute_cache_why(matched_tokens int, total_tokens int, hit_tier string, cache_salt_applied bool, zdr_no_store bool) string {
+	if zdr_no_store {
+		return 'zdr_no_store'
+	}
+	if total_tokens <= 0 {
+		return 'empty_prompt'
+	}
+	if matched_tokens >= total_tokens {
+		return 'full_hit_${hit_tier}'
+	}
+	if matched_tokens > 0 {
+		return 'partial_hit_${hit_tier}'
+	}
+	if cache_salt_applied {
+		return 'cold_miss_salted'
+	}
+	return 'cold_miss'
+}
+
 pub fn (mut h Handler) handle_cache_peek(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/cache/peek', 'method_not_allowed')
@@ -536,7 +555,9 @@ pub fn (mut h Handler) handle_cache_peek(req http.Request) http.Response {
 	uncached := if total > matched_tokens { total - matched_tokens } else { 0 }
 	// Estimate ETA in ms: VRAM ~0.05ms/page, RAM ~0.6ms/page, Disk ~3.5ms/page, Prefill ~0.25ms/tok.
 	eta_ms := f64(vram_pages) * 0.05 + f64(ram_pages) * 0.6 + f64(disk_pages) * 3.5 + f64(uncached) * 0.25
-	body := '{"matched_tokens":${matched_tokens},"total_tokens":${total},"hit_ratio":${hit_ratio:.4f},"hit_tier":${jstr(hit_tier)},"vram_pages":${vram_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"eta_ms":${eta_ms:.2f},"effective_namespace":"${eff_ns:016x}","cache_salt_applied":${policy.cache_salt.len > 0}}'
+	cache_why := compute_cache_why(matched_tokens, total, hit_tier, policy.cache_salt.len > 0,
+		policy.zdr_no_store)
+	body := '{"matched_tokens":${matched_tokens},"total_tokens":${total},"hit_ratio":${hit_ratio:.4f},"hit_tier":${jstr(hit_tier)},"vram_pages":${vram_pages},"ram_pages":${ram_pages},"disk_pages":${disk_pages},"eta_ms":${eta_ms:.2f},"effective_namespace":"${eff_ns:016x}","cache_salt_applied":${policy.cache_salt.len > 0},"cache_why":${jstr(cache_why)},"prompt_cache":{"matched_tokens":${matched_tokens},"total_tokens":${total},"hit_ratio":${hit_ratio:.4f},"tier":${jstr(hit_tier)},"salt_applied":${policy.cache_salt.len > 0},"zdr_bypass":${policy.zdr_no_store},"why":${jstr(cache_why)}}}'
 	return json_resp(.ok, body)
 }
 

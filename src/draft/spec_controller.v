@@ -40,6 +40,7 @@ pub mut:
 	jacobi_width            DraftWidthController
 	capture_buf             DrafterCaptureBuffer
 	mtp_vocab_map           MtpVocabPruneMap
+	suffix_policy           SuffixPolicy
 }
 
 pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) SpeculationController {
@@ -81,6 +82,7 @@ pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) Specula
 		drafter_registry:   reg
 		jacobi_width:       new_draft_width_controller(2, w, if w >= 4 { 4 } else { w })
 		capture_buf:        new_drafter_capture_buffer(1024)
+		suffix_policy:      new_suffix_policy()
 	}
 }
 
@@ -432,4 +434,29 @@ pub fn (sc &SpeculationController) verify_gated_step(p []f64, q []f64, draft_tok
 		false
 	}
 	return verify_gated_proposal(p, q, draft_tok, gate_open, u_accept, u_fallback)
+}
+
+// Evaluates whether suffix replay beats neural draft throughput by the configured margin (>= 3%).
+pub fn (sc &SpeculationController) should_select_suffix(match_len int, suffix_width int, batch_size int) bool {
+	if suffix_width <= 0 {
+		return false
+	}
+	d := if sc.base_decode_ms > 1e-4 { sc.base_decode_ms } else { 10.0 }
+	bs := if batch_size > 0 { batch_size } else { 1 }
+	b_scale := if bs > 1 { 1.0 + 0.05 * f64(bs - 1) } else { 1.0 }
+	rc := sc.gamma * b_scale + sc.lookup_draft_cost_ms / d
+	mut neural_norm_tps := 1.0
+	if sc.spec_armed && (sc.has_dflash || sc.has_mtp) {
+		neural_policy := if sc.has_dflash { SpecPolicy.dflash } else { SpecPolicy.mtp }
+		_, best_tps, _, _ := sc.best_neural_width(neural_policy, bs)
+		if best_tps * d > neural_norm_tps {
+			neural_norm_tps = best_tps * d
+		}
+	}
+	return sc.suffix_policy.should_select_suffix(match_len, suffix_width, neural_norm_tps, rc)
+}
+
+// Updates the empirical 5-bucket Beta-geometric survival model from a verified suffix step.
+pub fn (mut sc SpeculationController) observe_suffix(match_len int, proposed int, accepted int) {
+	sc.suffix_policy.observe(match_len, proposed, accepted)
 }

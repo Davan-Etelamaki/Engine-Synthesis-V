@@ -1,5 +1,16 @@
 #include "gdn_common.cuh"
 
+extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
+    const void* qkv, const void* conv_w, const void* conv_b,
+    void* base_conv_state, void* base_ssm_state,
+    void* stage_conv_state, void* stage_ssm_state,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t num_gdn_layers,
+    int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t staged_mode, int32_t state_is_f16, es_stream_t stream);
+
 GdnWyScratch& gdn_wy_scratch() {
     static GdnWyScratch s;
     return s;
@@ -93,6 +104,22 @@ static es_status_t es_gdn_step_v2_impl(
     float* dst_ssm  = (staged_mode != 0) ? (float*)stage_ssm_state : (float*)base_ssm_state;
 
     const bool do_ckpt = (step_conv_stride_elems > 0) || (step_ssm_stride_elems > 0);
+
+    // 1-wave SM-scaled K-head-aligned direct recurrent prefill scan for
+    // NV=32, NK=16, D=128 (up to 512 tokens) and medium prefill lengths (< GDN_WY_CHUNK).
+    if (!do_ckpt && head_k_dim == GDN_MAX_D &&
+        ((num_v_heads == 32 && num_k_heads == 16 && seqlen >= 16 && seqlen <= 512) ||
+         (seqlen >= 16 && seqlen < GDN_WY_CHUNK))) {
+        return es_gdn_prefill_kh_direct_v2(
+            qkv, conv_w, conv_b,
+            base_conv_state, base_ssm_state,
+            stage_conv_state, stage_ssm_state,
+            a_proj, b_proj, A_log, dt_bias,
+            d_slots, out,
+            bsz, seqlen, num_k_heads, head_k_dim,
+            num_v_heads, head_v_dim, num_gdn_layers,
+            slots, gf, layer_idx, staged_mode, 0, stream);
+    }
 
     if (!do_ckpt && seqlen >= GDN_WY_CHUNK) {
         int32_t seg_cap = (bsz > 1) ? ((GDN_WY_MAX_SEG / bsz) & ~(GDN_WY_CHUNK - 1)) : GDN_WY_MAX_SEG;
@@ -228,6 +255,22 @@ static es_status_t es_gdn_step_v2_f16state_impl(
 
     const bool do_ckpt = (step_conv_stride_elems > 0) || (step_ssm_stride_elems > 0);
 
+    // 1-wave SM-scaled K-head-aligned direct recurrent prefill scan for
+    // NV=32, NK=16, D=128 (up to 512 tokens) and medium prefill lengths (< GDN_WY_CHUNK).
+    if (!do_ckpt && head_k_dim == GDN_MAX_D &&
+        ((num_v_heads == 32 && num_k_heads == 16 && seqlen >= 16 && seqlen <= 512) ||
+         (seqlen >= 16 && seqlen < GDN_WY_CHUNK))) {
+        return es_gdn_prefill_kh_direct_v2(
+            qkv, conv_w, conv_b,
+            base_conv_state, base_ssm_state,
+            stage_conv_state, stage_ssm_state,
+            a_proj, b_proj, A_log, dt_bias,
+            d_slots, out,
+            bsz, seqlen, num_k_heads, head_k_dim,
+            num_v_heads, head_v_dim, num_gdn_layers,
+            slots, gf, layer_idx, staged_mode, 1, stream);
+    }
+
     if (!do_ckpt && seqlen >= GDN_WY_CHUNK) {
         int32_t seg_cap = (bsz > 1) ? ((GDN_WY_MAX_SEG / bsz) & ~(GDN_WY_CHUNK - 1)) : GDN_WY_MAX_SEG;
         if (seg_cap < GDN_WY_CHUNK) seg_cap = GDN_WY_CHUNK;
@@ -301,6 +344,462 @@ static es_status_t es_gdn_step_v2_f16state_impl(
         bsz, seqlen, num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
         conv_per_ls, ssm_per_ls, slots, layer_idx,
         step_conv_stride_elems, step_ssm_stride_elems, cu_stream);
+}
+
+// ---------------------------------------------------------------------------
+// Projection-keep capture + single-launch replay kernels
+// ---------------------------------------------------------------------------
+
+constexpr int PK_V_TILE       = 32;
+constexpr int PK_V_VEC4       = 8;                               // 8 threads x 4 cols = 32 v-cols/CTA
+constexpr int PK_K_THREADS    = 32;                              // 8 x 32 = 256 threads (8 warps)
+constexpr int PK_K_PER_THREAD = GDN_MAX_D / PK_K_THREADS;        // 4 k-rows/thread -> 16 floats/thread
+constexpr int PK_NUM_WARPS    = (PK_V_VEC4 * PK_K_THREADS) / 32; // 8 warps
+
+__device__ __forceinline__ float pk_warp_sum4_hi(
+    float v0, float v1, float v2, float v3, int lane, unsigned mask = 0xFFFFFFFFu)
+{
+    const bool upper16 = (lane & 16) != 0;
+    const float pair0 = (upper16 ? v2 : v0) + __shfl_xor_sync(mask, upper16 ? v0 : v2, 16);
+    const float pair1 = (upper16 ? v3 : v1) + __shfl_xor_sync(mask, upper16 ? v1 : v3, 16);
+    const bool upper8 = (lane & 8) != 0;
+    return (upper8 ? pair1 : pair0) + __shfl_xor_sync(mask, upper8 ? pair0 : pair1, 8);
+}
+
+__device__ __forceinline__ void pk_load_conv4_h2(const half* ptr, half2& h0, half2& h1) {
+    if (((uintptr_t)ptr & 7u) == 0u) {
+        uint2 raw = *reinterpret_cast<const uint2*>(ptr);
+        h0 = *reinterpret_cast<const half2*>(&raw.x);
+        h1 = *reinterpret_cast<const half2*>(&raw.y);
+    } else {
+        h0 = __halves2half2(ptr[0], ptr[1]);
+        h1 = __halves2half2(ptr[2], ptr[3]);
+    }
+}
+
+__device__ __forceinline__ void pk_store_conv4_h2(half* ptr, half2 h0, half2 h1) {
+    if (((uintptr_t)ptr & 7u) == 0u) {
+        uint2 raw;
+        raw.x = *reinterpret_cast<const uint32_t*>(&h0);
+        raw.y = *reinterpret_cast<const uint32_t*>(&h1);
+        *reinterpret_cast<uint2*>(ptr) = raw;
+    } else {
+        ptr[0] = __low2half(h0);
+        ptr[1] = __high2half(h0);
+        ptr[2] = __low2half(h1);
+        ptr[3] = __high2half(h1);
+    }
+}
+
+__device__ __forceinline__ float pk_conv4_shift_dot_f32(
+    half2& c0, half2& c1, half2 w0, half2 w1, half x_new, float bias)
+{
+    c0 = __halves2half2(__high2half(c0), __low2half(c1));
+    c1 = __halves2half2(__high2half(c1), x_new);
+    float2 fc0 = __half22float2(c0);
+    float2 fc1 = __half22float2(c1);
+    float2 fw0 = __half22float2(w0);
+    float2 fw1 = __half22float2(w1);
+    return ((fc0.x * fw0.x + fc0.y * fw0.y) + (fc1.x * fw1.x + fc1.y * fw1.y)) + bias;
+}
+
+template <typename SsmT>
+__device__ __forceinline__ void pk_load_ssm4(const SsmT* ptr, float out[4]);
+
+template <>
+__device__ __forceinline__ void pk_load_ssm4<float>(const float* ptr, float out[4]) {
+    float4 v = *reinterpret_cast<const float4*>(ptr);
+    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+}
+
+template <>
+__device__ __forceinline__ void pk_load_ssm4<half>(const half* ptr, float out[4]) {
+    uint2 pkt = *reinterpret_cast<const uint2*>(ptr);
+    float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&pkt.x));
+    float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&pkt.y));
+    out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+}
+
+template <typename SsmT>
+__device__ __forceinline__ float pk_load_ssm1(const SsmT* ptr);
+
+template <>
+__device__ __forceinline__ float pk_load_ssm1<float>(const float* ptr) { return *ptr; }
+
+template <>
+__device__ __forceinline__ float pk_load_ssm1<half>(const half* ptr) { return __half2float(*ptr); }
+
+template <typename SsmT>
+__device__ __forceinline__ void pk_store_ssm4(SsmT* ptr, const float in[4]);
+
+template <>
+__device__ __forceinline__ void pk_store_ssm4<float>(float* ptr, const float in[4]) {
+    *reinterpret_cast<float4*>(ptr) = make_float4(in[0], in[1], in[2], in[3]);
+}
+
+template <>
+__device__ __forceinline__ void pk_store_ssm4<half>(half* ptr, const float in[4]) {
+    half2 h0 = __floats2half2_rn(in[0], in[1]);
+    half2 h1 = __floats2half2_rn(in[2], in[3]);
+    uint2 pkt;
+    pkt.x = *reinterpret_cast<const uint32_t*>(&h0);
+    pkt.y = *reinterpret_cast<const uint32_t*>(&h1);
+    *reinterpret_cast<uint2*>(ptr) = pkt;
+}
+
+template <typename SsmT>
+__device__ __forceinline__ void pk_store_ssm1(SsmT* ptr, float v);
+
+template <>
+__device__ __forceinline__ void pk_store_ssm1<float>(float* ptr, float v) { *ptr = v; }
+
+template <>
+__device__ __forceinline__ void pk_store_ssm1<half>(half* ptr, float v) { *ptr = __float2half_rn(v); }
+
+__global__ __launch_bounds__(256) void gdn_proj_keep_capture_kernel(
+    const half* __restrict__ qkv,
+    const half* __restrict__ a_proj,
+    const half* __restrict__ b_proj,
+    const half* __restrict__ base_conv_state,
+    half* __restrict__ keep_qkv,
+    half* __restrict__ keep_a,
+    half* __restrict__ keep_b,
+    half* __restrict__ conv_hist_init,
+    const int32_t* __restrict__ d_slots,
+    int32_t slot_arg,
+    int32_t rows,
+    int32_t conv_dim,
+    int32_t num_v_heads,
+    int32_t slots,
+    int32_t layer_idx)
+{
+    gdn_pdl_wait();
+
+    int slot = d_slots ? d_slots[0] : slot_arg;
+    if (slot < 0 || slot >= slots) {
+        gdn_pdl_trigger();
+        return;
+    }
+
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+
+    int64_t qkv_bytes = (int64_t)rows * conv_dim * (int64_t)sizeof(half);
+    int64_t ab_bytes  = (int64_t)rows * num_v_heads * (int64_t)sizeof(half);
+
+    copy_bytes_grid_strided(keep_qkv, qkv, qkv_bytes, tid, stride);
+    copy_bytes_grid_strided(keep_a, a_proj, ab_bytes, tid, stride);
+    copy_bytes_grid_strided(keep_b, b_proj, ab_bytes, tid, stride);
+
+    int64_t ls = (int64_t)layer_idx * slots + slot;
+    const half* src_c = base_conv_state + ls * ((int64_t)conv_dim * GDN_K);
+    for (int64_t c = tid; c < conv_dim; c += stride) {
+        const half* s = src_c + c * GDN_K;
+        half* dst = conv_hist_init + c * 3;
+        dst[0] = s[1];
+        dst[1] = s[2];
+        dst[2] = s[3];
+    }
+
+    gdn_pdl_trigger();
+}
+
+// Single-launch graphable replay kernel:
+// Replays `keep` accepted tokens from (keep_qkv, keep_a, keep_b, conv_hist_init)
+// onto untouched base_ssm_state + base_conv_state in-place.
+// grid = (num_v_heads, ceil(dv / 32), 1), block = (8, 32, 1) = 256 threads.
+template <typename SsmT>
+__global__ __launch_bounds__(256, 2) void gdn_proj_replay_kernel(
+    const half* __restrict__ keep_qkv,
+    const half* __restrict__ keep_a,
+    const half* __restrict__ keep_b,
+    const half* __restrict__ conv_hist_init,
+    const half* __restrict__ conv_w,
+    const half* __restrict__ conv_b,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    half* __restrict__ base_conv_state,
+    SsmT* __restrict__ base_ssm_state,
+    const int32_t* __restrict__ d_slots,
+    int32_t slot_arg,
+    int32_t keep,
+    int32_t kh,
+    int32_t dk,
+    int32_t vh,
+    int32_t dv,
+    int32_t gf,
+    int32_t slots,
+    int32_t layer_idx)
+{
+    gdn_pdl_wait();
+
+    __shared__ float sh_k[GDN_MAX_D];
+    __shared__ float sh_vv[PK_V_TILE];
+    __shared__ float sh_red_v[PK_NUM_WARPS * PK_V_TILE];
+    __shared__ float sh_warps[PK_NUM_WARPS];
+    __shared__ float sh_scalar[2];
+
+    const int slot = d_slots ? d_slots[0] : slot_arg;
+    if (slot < 0 || slot >= slots || keep <= 0) {
+        gdn_pdl_trigger();
+        return;
+    }
+
+    const int h  = blockIdx.x;
+    const int vt = blockIdx.y;
+    const int kg = h / gf;
+    const int tx = threadIdx.x;                 // 0..7 (4 v-cols/thread)
+    const int ty = threadIdx.y;                 // 0..31 (k-slice)
+    const int tid = ty * PK_V_VEC4 + tx;        // 0..255
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;               // 0..7
+    const int j_base = vt * PK_V_TILE + (tx << 2);
+    const int j_conv = vt * PK_V_TILE + tid;
+
+    const bool v_any_active  = (j_base < dv);
+    const bool v_full4       = (j_base + 3 < dv);
+    const bool k_active      = (tid < dk);
+    const bool v_conv_active = (tid < PK_V_TILE) && (j_conv < dv);
+
+    const int conv_dim = 2 * kh * dk + vh * dv;
+    const int64_t conv_per_ls = (int64_t)conv_dim * GDN_K;
+    const int64_t ssm_per_ls  = (int64_t)vh * dk * dv;
+    const int64_t ls = (int64_t)layer_idx * slots + slot;
+
+    const int cvc = v_col(h, j_conv, kh, dk, dv);
+    const int kci = k_col(kg, tid, kh, dk);
+
+    half2 cv0 = __float2half2_rn(0.0f), cv1 = __float2half2_rn(0.0f);
+    half2 ck0 = __float2half2_rn(0.0f), ck1 = __float2half2_rn(0.0f);
+    half2 wv0 = __float2half2_rn(0.0f), wv1 = __float2half2_rn(0.0f);
+    half2 wk0 = __float2half2_rn(0.0f), wk1 = __float2half2_rn(0.0f);
+    float bv = 0.0f, bk = 0.0f;
+
+    if (v_conv_active) {
+        pk_load_conv4_h2(conv_w + (int64_t)cvc * GDN_K, wv0, wv1);
+        if (conv_b) bv = __half2float(conv_b[cvc]);
+        const half* hv = conv_hist_init + (int64_t)cvc * 3;
+        cv0 = __halves2half2(__float2half(0.0f), hv[0]);
+        cv1 = __halves2half2(hv[1], hv[2]);
+    }
+    if (k_active) {
+        pk_load_conv4_h2(conv_w + (int64_t)kci * GDN_K, wk0, wk1);
+        if (conv_b) bk = __half2float(conv_b[kci]);
+        const half* hk = conv_hist_init + (int64_t)kci * 3;
+        ck0 = __halves2half2(__float2half(0.0f), hk[0]);
+        ck1 = __halves2half2(hk[1], hk[2]);
+    }
+
+    float neg_exp_a_log = 0.0f;
+    float dt_bias_h = 0.0f;
+    if (tid == 0) {
+        neg_exp_a_log = -expf(A_log[h]);
+        dt_bias_h = dt_bias[h];
+    }
+
+    SsmT* ss_head = base_ssm_state + ls * ssm_per_ls + (int64_t)h * dk * dv;
+    constexpr uintptr_t align_mask = (sizeof(SsmT) == 4) ? 15u : 7u;
+    const bool vec4_ok = v_any_active && v_full4 && ((dv & 3) == 0) &&
+                         (((uintptr_t)ss_head & align_mask) == 0u);
+
+    float s_reg[PK_K_PER_THREAD][4];
+    #pragma unroll
+    for (int m = 0; m < PK_K_PER_THREAD; ++m) {
+        s_reg[m][0] = 0.0f;
+        s_reg[m][1] = 0.0f;
+        s_reg[m][2] = 0.0f;
+        s_reg[m][3] = 0.0f;
+    }
+
+    if (v_any_active) {
+        if (vec4_ok) {
+            #pragma unroll
+            for (int m = 0; m < PK_K_PER_THREAD; ++m) {
+                int i = ty + m * PK_K_THREADS;
+                if (i < dk) {
+                    pk_load_ssm4<SsmT>(ss_head + (int64_t)i * dv + j_base, s_reg[m]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int m = 0; m < PK_K_PER_THREAD; ++m) {
+                int i = ty + m * PK_K_THREADS;
+                if (i < dk) {
+                    const SsmT* row_s = ss_head + (int64_t)i * dv;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (j_base + c < dv) {
+                            s_reg[m][c] = pk_load_ssm1<SsmT>(row_s + j_base + c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll 1
+    for (int t = 0; t < keep; ++t) {
+        const half* row = keep_qkv + (int64_t)t * conv_dim;
+
+        if (tid < PK_V_TILE) {
+            half xv = v_conv_active ? row[cvc] : __float2half(0.0f);
+            float vv = v_conv_active
+                ? silu_f(pk_conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv))
+                : 0.0f;
+            sh_vv[tid] = vv;
+        }
+
+        float kv = 0.0f;
+        if (k_active) {
+            kv = silu_f(pk_conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
+        }
+
+        float k2 = kv * kv;
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
+        }
+        if (lane == 0) {
+            sh_warps[warp_id] = k2;
+        }
+        if (tid == 0) {
+            float a_in = __half2float(keep_a[(int64_t)t * vh + h]);
+            float b_in = __half2float(keep_b[(int64_t)t * vh + h]);
+            float g = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
+            sh_scalar[0] = expf(g);
+            sh_scalar[1] = sigmoid_f(b_in);
+        }
+        __syncthreads();
+
+        if (k_active) {
+            float kn = (sh_warps[0] + sh_warps[1]) + (sh_warps[2] + sh_warps[3])
+                     + (sh_warps[4] + sh_warps[5]) + (sh_warps[6] + sh_warps[7]);
+            sh_k[tid] = kv * rsqrtf(kn + 1e-6f);
+        }
+        __syncthreads();
+
+        const float decay = sh_scalar[0];
+        const float beta  = sh_scalar[1];
+
+        float vp0 = 0.0f, vp1 = 0.0f, vp2 = 0.0f, vp3 = 0.0f;
+        if (v_any_active) {
+            #pragma unroll
+            for (int m = 0; m < PK_K_PER_THREAD; ++m) {
+                int i = ty + m * PK_K_THREADS;
+                if (i < dk) {
+                    float ki = sh_k[i];
+                    s_reg[m][0] *= decay;
+                    s_reg[m][1] *= decay;
+                    s_reg[m][2] *= decay;
+                    s_reg[m][3] *= decay;
+                    vp0 = fmaf(s_reg[m][0], ki, vp0);
+                    vp1 = fmaf(s_reg[m][1], ki, vp1);
+                    vp2 = fmaf(s_reg[m][2], ki, vp2);
+                    vp3 = fmaf(s_reg[m][3], ki, vp3);
+                }
+            }
+        }
+        sh_red_v[warp_id * PK_V_TILE + (tx << 2) + (ty & 3)] =
+            pk_warp_sum4_hi(vp0, vp1, vp2, vp3, lane);
+        __syncthreads();
+
+        float delta0, delta1, delta2, delta3;
+        {
+            const int c0 = (tx << 2);
+            float p0 = ((sh_red_v[0 * PK_V_TILE + c0 + 0] + sh_red_v[1 * PK_V_TILE + c0 + 0])
+                      + (sh_red_v[2 * PK_V_TILE + c0 + 0] + sh_red_v[3 * PK_V_TILE + c0 + 0]))
+                     + ((sh_red_v[4 * PK_V_TILE + c0 + 0] + sh_red_v[5 * PK_V_TILE + c0 + 0])
+                      + (sh_red_v[6 * PK_V_TILE + c0 + 0] + sh_red_v[7 * PK_V_TILE + c0 + 0]));
+            float p1 = ((sh_red_v[0 * PK_V_TILE + c0 + 1] + sh_red_v[1 * PK_V_TILE + c0 + 1])
+                      + (sh_red_v[2 * PK_V_TILE + c0 + 1] + sh_red_v[3 * PK_V_TILE + c0 + 1]))
+                     + ((sh_red_v[4 * PK_V_TILE + c0 + 1] + sh_red_v[5 * PK_V_TILE + c0 + 1])
+                      + (sh_red_v[6 * PK_V_TILE + c0 + 1] + sh_red_v[7 * PK_V_TILE + c0 + 1]));
+            float p2 = ((sh_red_v[0 * PK_V_TILE + c0 + 2] + sh_red_v[1 * PK_V_TILE + c0 + 2])
+                      + (sh_red_v[2 * PK_V_TILE + c0 + 2] + sh_red_v[3 * PK_V_TILE + c0 + 2]))
+                     + ((sh_red_v[4 * PK_V_TILE + c0 + 2] + sh_red_v[5 * PK_V_TILE + c0 + 2])
+                      + (sh_red_v[6 * PK_V_TILE + c0 + 2] + sh_red_v[7 * PK_V_TILE + c0 + 2]));
+            float p3 = ((sh_red_v[0 * PK_V_TILE + c0 + 3] + sh_red_v[1 * PK_V_TILE + c0 + 3])
+                      + (sh_red_v[2 * PK_V_TILE + c0 + 3] + sh_red_v[3 * PK_V_TILE + c0 + 3]))
+                     + ((sh_red_v[4 * PK_V_TILE + c0 + 3] + sh_red_v[5 * PK_V_TILE + c0 + 3])
+                      + (sh_red_v[6 * PK_V_TILE + c0 + 3] + sh_red_v[7 * PK_V_TILE + c0 + 3]));
+            delta0 = beta * (sh_vv[c0 + 0] - p0);
+            delta1 = beta * (sh_vv[c0 + 1] - p1);
+            delta2 = beta * (sh_vv[c0 + 2] - p2);
+            delta3 = beta * (sh_vv[c0 + 3] - p3);
+        }
+
+        if (v_any_active) {
+            #pragma unroll
+            for (int m = 0; m < PK_K_PER_THREAD; ++m) {
+                int i = ty + m * PK_K_THREADS;
+                if (i < dk) {
+                    float ki = sh_k[i];
+                    s_reg[m][0] = fmaf(ki, delta0, s_reg[m][0]);
+                    s_reg[m][1] = fmaf(ki, delta1, s_reg[m][1]);
+                    s_reg[m][2] = fmaf(ki, delta2, s_reg[m][2]);
+                    s_reg[m][3] = fmaf(ki, delta3, s_reg[m][3]);
+                }
+            }
+        }
+
+        if (t + 1 < keep) {
+            __syncthreads();
+        }
+    }
+
+    if (v_any_active) {
+        if (vec4_ok) {
+            #pragma unroll
+            for (int m = 0; m < PK_K_PER_THREAD; ++m) {
+                int i = ty + m * PK_K_THREADS;
+                if (i < dk) {
+                    pk_store_ssm4<SsmT>(ss_head + (int64_t)i * dv + j_base, s_reg[m]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int m = 0; m < PK_K_PER_THREAD; ++m) {
+                int i = ty + m * PK_K_THREADS;
+                if (i < dk) {
+                    SsmT* row_d = ss_head + (int64_t)i * dv;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (j_base + c < dv) {
+                            pk_store_ssm1<SsmT>(row_d + j_base + c, s_reg[m][c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (base_conv_state) {
+        half* dst_c = base_conv_state + ls * conv_per_ls;
+        if (v_conv_active) {
+            pk_store_conv4_h2(dst_c + (int64_t)cvc * GDN_K, cv0, cv1);
+        }
+        if (vt == 0 && h == kg * gf && k_active) {
+            pk_store_conv4_h2(dst_c + (int64_t)kci * GDN_K, ck0, ck1);
+
+            const int qci = q_col(kg, tid, kh, dk);
+            half nq[GDN_K];
+            #pragma unroll
+            for (int p = 0; p < GDN_K; ++p) {
+                int src_idx = keep - GDN_K + p;
+                if (src_idx < 0) {
+                    nq[p] = conv_hist_init[(int64_t)qci * 3 + (3 + src_idx)];
+                } else {
+                    nq[p] = keep_qkv[(int64_t)src_idx * conv_dim + qci];
+                }
+            }
+            pk_store_conv4_h2(
+                dst_c + (int64_t)qci * GDN_K,
+                __halves2half2(nq[0], nq[1]),
+                __halves2half2(nq[2], nq[3]));
+        }
+    }
+
+    gdn_pdl_trigger();
 }
 
 }  // namespace
@@ -401,6 +900,221 @@ es_status_t es_gdn_step_v2_f16state_ckpt(
         num_v_heads, head_v_dim, num_gdn_layers,
         slots, group_factor, layer_idx,
         staged_mode, step_conv_stride_elems, step_ssm_stride_elems, stream);
+}
+
+int es_gdn_proj_keep_capture_v2(
+    const void* qkv,
+    const void* a_proj,
+    const void* b_proj,
+    const void* base_conv_state,
+    void* keep_qkv,
+    void* keep_a,
+    void* keep_b,
+    void* conv_hist_init,
+    const int32_t* d_slots,
+    int32_t slot,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t layer_idx,
+    es_stream_t stream)
+{
+    if (rows < 0 || num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads > GDN_MAX_V_HEADS ||
+        head_k_dim <= 0 || head_k_dim > GDN_MAX_D ||
+        head_v_dim <= 0 || head_v_dim > GDN_MAX_D ||
+        num_gdn_layers <= 0 || slots <= 0 ||
+        layer_idx < 0 || layer_idx >= num_gdn_layers ||
+        (!d_slots && (slot < 0 || slot >= slots))) {
+        return (int)ES_ERR_INVALID_ARG;
+    }
+    if (rows == 0) return (int)ES_OK;
+    if (!qkv || !a_proj || !b_proj || !base_conv_state ||
+        !keep_qkv || !keep_a || !keep_b || !conv_hist_init) {
+        return (int)ES_ERR_INVALID_ARG;
+    }
+
+    const int32_t conv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
+    const int64_t qkv_vec = ((int64_t)rows * conv_dim * (int64_t)sizeof(half) + 15) >> 4;
+    const int64_t work = qkv_vec > conv_dim ? qkv_vec : conv_dim;
+    int blocks = (int)((work + 255) / 256);
+    if (blocks < 1) blocks = 1;
+    if (blocks > 512) blocks = 512;
+
+    cudaError_t err = gdn_launch_kernel_pdl(
+        gdn_proj_keep_capture_kernel,
+        dim3((unsigned)blocks, 1, 1),
+        dim3(256, 1, 1),
+        0,
+        (cudaStream_t)stream,
+        (const half*)qkv,
+        (const half*)a_proj,
+        (const half*)b_proj,
+        (const half*)base_conv_state,
+        (half*)keep_qkv,
+        (half*)keep_a,
+        (half*)keep_b,
+        (half*)conv_hist_init,
+        d_slots,
+        slot,
+        rows,
+        conv_dim,
+        num_v_heads,
+        slots,
+        layer_idx);
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[es_gdn_proj_keep_capture_v2] launch failed: %s\n", cudaGetErrorString(err));
+        return (int)ES_ERR_CUDA;
+    }
+    return (int)ES_OK;
+}
+
+int es_gdn_step_proj_keep_v2(
+    const void* qkv,
+    const void* conv_w,
+    const void* conv_b,
+    const void* base_conv_state,
+    const void* base_ssm_state,
+    void* spare_conv_state,
+    void* spare_ssm_state,
+    void* keep_qkv,
+    void* keep_a,
+    void* keep_b,
+    void* conv_hist_init,
+    const void* a_proj,
+    const void* b_proj,
+    const void* A_log,
+    const void* dt_bias,
+    const int32_t* d_slots,
+    void* out,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t group_factor,
+    int32_t layer_idx,
+    int32_t state_is_f16,
+    es_stream_t stream)
+{
+    if (rows < 0 || !spare_conv_state || !spare_ssm_state) {
+        return (int)ES_ERR_INVALID_ARG;
+    }
+    if (rows == 0) return (int)ES_OK;
+
+    int cap_st = es_gdn_proj_keep_capture_v2(
+        qkv, a_proj, b_proj, base_conv_state,
+        keep_qkv, keep_a, keep_b, conv_hist_init,
+        d_slots, 0, rows,
+        num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+        num_gdn_layers, slots, layer_idx, stream);
+    if (cap_st != (int)ES_OK) return cap_st;
+
+    // staged_mode = 1 reads base_{conv,ssm}_state read-only and writes end-of-window
+    // state into spare_{conv,ssm}_state, leaving base untouched for O(1) swap or replay.
+    es_status_t st = state_is_f16
+        ? es_gdn_step_v2_f16state_impl(
+              qkv, conv_w, conv_b,
+              const_cast<void*>(base_conv_state), const_cast<void*>(base_ssm_state),
+              spare_conv_state, spare_ssm_state,
+              a_proj, b_proj, A_log, dt_bias,
+              d_slots, out,
+              1, rows, num_k_heads, head_k_dim,
+              num_v_heads, head_v_dim, num_gdn_layers,
+              slots, group_factor, layer_idx,
+              1, 0, 0, stream)
+        : es_gdn_step_v2_impl(
+              qkv, conv_w, conv_b,
+              const_cast<void*>(base_conv_state), const_cast<void*>(base_ssm_state),
+              spare_conv_state, spare_ssm_state,
+              a_proj, b_proj, A_log, dt_bias,
+              d_slots, out,
+              1, rows, num_k_heads, head_k_dim,
+              num_v_heads, head_v_dim, num_gdn_layers,
+              slots, group_factor, layer_idx,
+              1, 0, 0, stream);
+    return (int)st;
+}
+
+int es_gdn_proj_replay_v2(
+    const void* keep_qkv,
+    const void* keep_a,
+    const void* keep_b,
+    const void* conv_hist_init,
+    const void* conv_w,
+    const void* conv_b,
+    const void* A_log,
+    const void* dt_bias,
+    void* base_conv_state,
+    void* base_ssm_state,
+    const int32_t* d_slots,
+    int32_t slot,
+    int32_t keep,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t group_factor,
+    int32_t layer_idx,
+    int32_t state_is_f16,
+    es_stream_t stream)
+{
+    if (keep < 0 || num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads > GDN_MAX_V_HEADS ||
+        head_k_dim <= 0 || head_k_dim > GDN_MAX_D ||
+        head_v_dim <= 0 || head_v_dim > GDN_MAX_D ||
+        num_gdn_layers <= 0 || slots <= 0 ||
+        layer_idx < 0 || layer_idx >= num_gdn_layers ||
+        (!d_slots && (slot < 0 || slot >= slots)) ||
+        (group_factor <= 0 && group_factor != -1) ||
+        (group_factor > 0 && num_k_heads * group_factor != num_v_heads) ||
+        (group_factor == -1 && (num_v_heads % num_k_heads) != 0)) {
+        return (int)ES_ERR_INVALID_ARG;
+    }
+    if (keep == 0) return (int)ES_OK;
+    if (!keep_qkv || !keep_a || !keep_b || !conv_hist_init ||
+        !conv_w || !A_log || !dt_bias ||
+        !base_conv_state || !base_ssm_state) {
+        return (int)ES_ERR_INVALID_ARG;
+    }
+
+    const int32_t gf = (group_factor > 0) ? group_factor : (num_v_heads / num_k_heads);
+    const int v_tiles = (head_v_dim + PK_V_TILE - 1) / PK_V_TILE;
+    dim3 grid((unsigned)num_v_heads, (unsigned)v_tiles, 1);
+    dim3 block((unsigned)PK_V_VEC4, (unsigned)PK_K_THREADS, 1);
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+
+    cudaError_t err = state_is_f16
+        ? gdn_launch_kernel_pdl(
+              gdn_proj_replay_kernel<half>, grid, block, 0, cu_stream,
+              (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
+              (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
+              (const float*)A_log, (const float*)dt_bias,
+              (half*)base_conv_state, (half*)base_ssm_state,
+              d_slots, slot, keep,
+              num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+              gf, slots, layer_idx)
+        : gdn_launch_kernel_pdl(
+              gdn_proj_replay_kernel<float>, grid, block, 0, cu_stream,
+              (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
+              (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
+              (const float*)A_log, (const float*)dt_bias,
+              (half*)base_conv_state, (float*)base_ssm_state,
+              d_slots, slot, keep,
+              num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+              gf, slots, layer_idx);
+
+    if (err != cudaSuccess) {
+        fprintf(stderr, "[es_gdn_proj_replay_v2] launch failed: %s\n", cudaGetErrorString(err));
+        return (int)ES_ERR_CUDA;
+    }
+    return (int)ES_OK;
 }
 
 }  // extern "C"

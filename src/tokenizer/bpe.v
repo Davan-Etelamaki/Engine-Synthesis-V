@@ -66,6 +66,10 @@ pub mut:
 	word_cache     map[string][]u32
 	segment_cache  map[string][]u32
 	shared_cache   &BpeWordCache = unsafe { nil }
+	pair_table     PairRankTable
+	has_pair_table bool
+	short_cache    ShortPretokenCache
+	added_ac       AddedTokenAutomaton
 }
 
 pub fn build_byte_unicode() (map[u8]rune, map[rune]u8) {
@@ -172,6 +176,12 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 			has_byte_id[b_int] = true
 		}
 	}
+	dense_prefix := if pair_merges.len >= 4096 { default_dense_prefix } else { 256 }
+	mut has_pair_table := false
+	pair_table := pair_rank_table_from_map(pair_merges, dense_prefix) or { PairRankTable{} }
+	if pair_table.dense_prefix > 0 {
+		has_pair_table = true
+	}
 	mut tok := BpeTokenizer{
 		vocab:          v
 		id_to_token:    id2tok
@@ -188,6 +198,10 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 		shared_cache:   &BpeWordCache{
 			items: map[string][]u32{}
 		}
+		pair_table:     pair_table
+		has_pair_table: has_pair_table
+		short_cache:    new_short_pretoken_cache(1024)
+		added_ac:       new_added_token_automaton(added)
 	}
 	// Pre-warm common chat/JSON/code words so encode_readonly starts hot.
 	warm_words := [' ', '  ', '\n', '\n\n', ':', '":', '",', ' {"', '{"', '"}', '}', '{', '[',
@@ -199,6 +213,9 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 		ids := tok.encode_word_uncached(w)
 		tok.word_cache[w] = ids
 		tok.shared_cache.items[w] = ids
+		if w.len > 0 && w.len <= short_pretoken_max_bytes {
+			tok.short_cache.put_str(w, ids)
+		}
 	}
 	return tok
 }
@@ -606,39 +623,11 @@ fn is_ws(r rune) bool {
 }
 
 @[inline]
-fn is_punct_or_sym(r rune) bool {
-	return !is_ws(r) && !is_letter(r) && !is_number(r)
-}
-
-@[inline]
 fn rune_ascii_lower(r rune) rune {
 	if r >= `A` && r <= `Z` {
 		return r + 32
 	}
 	return r
-}
-
-fn match_contraction(runes []rune, i int) int {
-	if runes[i] != `\`` && runes[i] != `'` {
-		return 0
-	}
-	if runes[i] != `'` {
-		return 0
-	}
-	if i + 2 < runes.len {
-		c1 := rune_ascii_lower(runes[i + 1])
-		c2 := rune_ascii_lower(runes[i + 2])
-		if (c1 == `r` && c2 == `e`) || (c1 == `v` && c2 == `e`) || (c1 == `l` && c2 == `l`) {
-			return 3
-		}
-	}
-	if i + 1 < runes.len {
-		c1 := rune_ascii_lower(runes[i + 1])
-		if c1 == `s` || c1 == `t` || c1 == `m` || c1 == `d` {
-			return 2
-		}
-	}
-	return 0
 }
 
 fn runes_to_str(runes []rune, start int, end int) string {
@@ -649,87 +638,10 @@ fn runes_to_str(runes []rune, start int, end int) string {
 	return sb.str()
 }
 
-// Qwen2/Qwen4 GPT-2 pre-tokenizer regex equivalent:
-// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// Qwen2/Qwen4 GPT-2 pre-tokenizer regex equivalent (with Unicode combining marks \p{M}):
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{M}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 pub fn pretokenize_qwen(text string) []string {
-	if text.len == 0 {
-		return []string{}
-	}
-	runes := text.runes()
-	mut pieces := []string{}
-	mut i := 0
-	for i < runes.len {
-		// 1. English contractions
-		clen := match_contraction(runes, i)
-		if clen > 0 {
-			pieces << runes_to_str(runes, i, i + clen)
-			i += clen
-			continue
-		}
-		r := runes[i]
-		// 2a. Letter run
-		if is_letter(r) {
-			mut j := i + 1
-			for j < runes.len && is_letter(runes[j]) {
-				j++
-			}
-			pieces << runes_to_str(runes, i, j)
-			i = j
-			continue
-		}
-		// 2b. Optional single non-[\r\n\p{L}\p{N}] prefix + letter run
-		if r != `\r` && r != `\n` && !is_number(r) && i + 1 < runes.len && is_letter(runes[i + 1]) {
-			mut j := i + 2
-			for j < runes.len && is_letter(runes[j]) {
-				j++
-			}
-			pieces << runes_to_str(runes, i, j)
-			i = j
-			continue
-		}
-		// 3. Single digit / Unicode number
-		if is_number(r) {
-			pieces << r.str()
-			i++
-			continue
-		}
-		// 4. Optional single space + punctuation/symbol run + trailing [\r\n]*
-		if is_punct_or_sym(r) || (r == ` ` && i + 1 < runes.len && is_punct_or_sym(runes[i + 1])) {
-			mut j := if r == ` ` { i + 1 } else { i }
-			for j < runes.len && is_punct_or_sym(runes[j]) {
-				j++
-			}
-			for j < runes.len && (runes[j] == `\r` || runes[j] == `\n`) {
-				j++
-			}
-			pieces << runes_to_str(runes, i, j)
-			i = j
-			continue
-		}
-		// 5/6/7. Whitespace runs
-		mut ws_end := i + 1
-		mut last_nl := if r == `\r` || r == `\n` { i + 1 } else { -1 }
-		for ws_end < runes.len && is_ws(runes[ws_end]) {
-			if runes[ws_end] == `\r` || runes[ws_end] == `\n` {
-				last_nl = ws_end + 1
-			}
-			ws_end++
-		}
-		if last_nl > 0 {
-			pieces << runes_to_str(runes, i, last_nl)
-			i = last_nl
-			continue
-		}
-		// No newline in whitespace run: `\s+(?!\S)` splits before the last whitespace char when followed by non-whitespace.
-		if ws_end < runes.len && ws_end - i > 1 {
-			pieces << runes_to_str(runes, i, ws_end - 1)
-			i = ws_end - 1
-			continue
-		}
-		pieces << runes_to_str(runes, i, ws_end)
-		i = ws_end
-	}
-	return pieces
+	return pretokenize_unicode_marks(text)
 }
 
 struct BpeMergeCand {
@@ -870,13 +782,13 @@ fn bpe_merge_ids_with_table(init_ids []u32, pair_merges map[u64]u64) []u32 {
 }
 
 fn (t &BpeTokenizer) bpe_merge_ids(init_ids []u32) []u32 {
+	if t.has_pair_table {
+		return bpe_merge_tiered(&t.pair_table, init_ids)
+	}
 	return bpe_merge_ids_with_table(init_ids, t.pair_merges)
 }
 
-fn (t &BpeTokenizer) encode_word_uncached(w string) []u32 {
-	if w.len == 0 {
-		return []u32{}
-	}
+fn (t &BpeTokenizer) word_to_initial_ids(w string) []u32 {
 	mut ids := []u32{cap: w.len}
 	for i := 0; i < w.len; i++ {
 		b := w[i]
@@ -895,14 +807,40 @@ fn (t &BpeTokenizer) encode_word_uncached(w string) []u32 {
 			}
 		}
 	}
-	return t.bpe_merge_ids(ids)
+	return ids
+}
+
+fn (t &BpeTokenizer) encode_word_uncached(w string) []u32 {
+	if w.len == 0 {
+		return []u32{}
+	}
+	return t.bpe_merge_ids(t.word_to_initial_ids(w))
+}
+
+fn (t &BpeTokenizer) encode_word_uncached_with_scratch(w string, mut scratch BpeMergeScratch) []u32 {
+	if w.len == 0 {
+		return []u32{}
+	}
+	ids := t.word_to_initial_ids(w)
+	if t.has_pair_table {
+		return bpe_merge_tiered_with_scratch(&t.pair_table, ids, mut scratch)
+	}
+	return bpe_merge_ids_with_table(ids, t.pair_merges)
 }
 
 fn (mut t BpeTokenizer) encode_word(w string) []u32 {
+	if w.len > 0 && w.len <= short_pretoken_max_bytes {
+		if cached := t.short_cache.get_str(w) {
+			return cached
+		}
+	}
 	if cached := t.word_cache[w] {
 		return cached
 	}
 	ids := t.encode_word_uncached(w)
+	if w.len > 0 && w.len <= short_pretoken_max_bytes && t.short_cache.count < 32768 {
+		t.short_cache.put_str(w, ids)
+	}
 	if t.word_cache.len < 65536 {
 		t.word_cache[w] = ids
 	}
@@ -983,23 +921,53 @@ fn split_plain_chunks(text string, max_chunks int) []string {
 	return chunks
 }
 
-pub fn (t &BpeTokenizer) encode_plain_serial(text string) []u32 {
-	if text.len == 0 {
+fn (t &BpeTokenizer) encode_plain_serial_normalized(norm string) []u32 {
+	if norm.len == 0 {
 		return []u32{}
 	}
-	words := pretokenize_qwen(text)
-	mut ids := []u32{cap: words.len}
-	for w in words {
-		ids << t.encode_word_readonly(w)
+	spans := pretokenize_word_parallel_spans(norm)
+	mut ids := []u32{cap: spans.len}
+	mut local_short := new_short_pretoken_cache(128)
+	mut scratch := BpeMergeScratch{}
+	for sp in spans {
+		w := norm[sp.start..sp.end]
+		if w.len > 0 && w.len <= short_pretoken_max_bytes {
+			if t.short_cache.append_str(w, mut ids) {
+				continue
+			}
+			if local_short.append_str(w, mut ids) {
+				continue
+			}
+			w_ids := t.encode_word_uncached_with_scratch(w, mut scratch)
+			if local_short.count < 4096 {
+				local_short.put_str(w, w_ids)
+			}
+			ids << w_ids
+			continue
+		}
+		if cached := t.word_cache[w] {
+			ids << cached
+			continue
+		}
+		ids << t.encode_word_uncached_with_scratch(w, mut scratch)
 	}
 	return ids
 }
 
+pub fn (t &BpeTokenizer) encode_plain_serial(text string) []u32 {
+	if text.len == 0 {
+		return []u32{}
+	}
+	norm := normalize_nfc_fast(text)
+	return t.encode_plain_serial_normalized(norm)
+}
+
 fn encode_chunk_worker(t &BpeTokenizer, chunk string) []u32 {
-	return t.encode_plain_serial(chunk)
+	return t.encode_plain_serial_normalized(chunk)
 }
 
 fn (t &BpeTokenizer) encode_plain_parallel(text string) []u32 {
+	norm := normalize_nfc_fast(text)
 	cpus := runtime.nr_cpus()
 	n_workers := if cpus > 8 {
 		8
@@ -1008,9 +976,9 @@ fn (t &BpeTokenizer) encode_plain_parallel(text string) []u32 {
 	} else {
 		1
 	}
-	chunks := split_plain_chunks(text, n_workers)
+	chunks := split_plain_chunks(norm, n_workers)
 	if chunks.len <= 1 {
-		return t.encode_plain_serial(text)
+		return t.encode_plain_serial_normalized(norm)
 	}
 	mut threads := []thread []u32{cap: chunks.len}
 	for ch in chunks {
@@ -1037,13 +1005,14 @@ fn (mut t BpeTokenizer) encode_plain(text string) []u32 {
 	if cached := t.segment_cache[text] {
 		return cached
 	}
-	ids := if text.len >= 4096 {
-		t.encode_plain_parallel(text)
+	norm := normalize_nfc_fast(text)
+	ids := if norm.len >= 4096 {
+		t.encode_plain_parallel(norm)
 	} else {
-		words := pretokenize_qwen(text)
-		mut local_ids := []u32{cap: words.len}
-		for w in words {
-			local_ids << t.encode_word(w)
+		spans := pretokenize_word_parallel_spans(norm)
+		mut local_ids := []u32{cap: spans.len}
+		for sp in spans {
+			local_ids << t.encode_word(norm[sp.start..sp.end])
 		}
 		local_ids
 	}
@@ -1057,24 +1026,13 @@ fn (mut t BpeTokenizer) encode_plain(text string) []u32 {
 }
 
 fn (t &BpeTokenizer) encode_word_readonly(w string) []u32 {
-	if cached := t.word_cache[w] {
-		return cached
-	}
-	if t.shared_cache != unsafe { nil } {
-		mut sc := unsafe { t.shared_cache }
-		sc.mu.rlock()
-		if cached := sc.items[w] {
-			sc.mu.runlock()
+	if w.len > 0 && w.len <= short_pretoken_max_bytes {
+		if cached := t.short_cache.get_str(w) {
 			return cached
 		}
-		sc.mu.runlock()
-		ids := t.encode_word_uncached(w)
-		sc.mu.@lock()
-		if sc.items.len < 65536 {
-			sc.items[w] = ids
-		}
-		sc.mu.unlock()
-		return ids
+	}
+	if cached := t.word_cache[w] {
+		return cached
 	}
 	return t.encode_word_uncached(w)
 }
@@ -1102,47 +1060,57 @@ fn (t &BpeTokenizer) match_added_at(text string, pos int) (string, u32) {
 }
 
 fn (t &BpeTokenizer) next_added_candidate(text string, start int) int {
-	for i := start; i < text.len; i++ {
-		if text[i] in t.added_by_first {
-			tok, _ := t.match_added_at(text, i)
-			if tok.len > 0 {
-				return i
-			}
-		}
+	m_start, _, _ := t.added_ac.find_next_leftmost_longest(text, start)
+	if m_start >= 0 {
+		return m_start
 	}
 	return text.len
 }
 
 pub fn (mut t BpeTokenizer) encode(text string) []u32 {
+	if text.len == 0 {
+		return []u32{}
+	}
+	if !t.added_ac.has_entries {
+		return t.encode_plain(text)
+	}
 	mut ids := []u32{}
 	mut pos := 0
 	for pos < text.len {
-		matched_tok, matched_id := t.match_added_at(text, pos)
-		if matched_tok.len > 0 {
-			ids << matched_id
-			pos += matched_tok.len
-			continue
+		m_start, m_end, m_id := t.added_ac.find_next_leftmost_longest(text, pos)
+		if m_start < 0 {
+			ids << t.encode_plain(text[pos..])
+			break
 		}
-		next_pos := t.next_added_candidate(text, pos + 1)
-		ids << t.encode_plain(text[pos..next_pos])
-		pos = next_pos
+		if m_start > pos {
+			ids << t.encode_plain(text[pos..m_start])
+		}
+		ids << m_id
+		pos = m_end
 	}
 	return ids
 }
 
 pub fn (t &BpeTokenizer) encode_readonly(text string) []u32 {
+	if text.len == 0 {
+		return []u32{}
+	}
+	if !t.added_ac.has_entries {
+		return t.encode_plain_readonly(text)
+	}
 	mut ids := []u32{}
 	mut pos := 0
 	for pos < text.len {
-		matched_tok, matched_id := t.match_added_at(text, pos)
-		if matched_tok.len > 0 {
-			ids << matched_id
-			pos += matched_tok.len
-			continue
+		m_start, m_end, m_id := t.added_ac.find_next_leftmost_longest(text, pos)
+		if m_start < 0 {
+			ids << t.encode_plain_readonly(text[pos..])
+			break
 		}
-		next_pos := t.next_added_candidate(text, pos + 1)
-		ids << t.encode_plain_readonly(text[pos..next_pos])
-		pos = next_pos
+		if m_start > pos {
+			ids << t.encode_plain_readonly(text[pos..m_start])
+		}
+		ids << m_id
+		pos = m_end
 	}
 	return ids
 }

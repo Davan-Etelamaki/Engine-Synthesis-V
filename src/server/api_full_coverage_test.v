@@ -2191,13 +2191,15 @@ fn test_d1_09_responses_encrypted_reasoning_namespace_and_custom_tools() {
 fn test_d1_10_anthropic_output_config_format() {
 	// 1. Logic correctness: output_config.format json_schema & output_format alias
 	oc_m := decode_json_object('{"output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}}') or { panic(err) }
-	sys_inst, rf_json := parse_anthropic_output_config(oc_m) or { panic(err) }
+	sys_inst, rf_json, gbnf_json := parse_anthropic_output_config(oc_m) or { panic(err) }
 	assert sys_inst.contains('Respond with valid JSON conforming to this schema:')
 	assert rf_json.contains('"type":"json_schema"') && rf_json.contains('"anthropic_output"')
+	assert gbnf_json.contains('root ::=') && gbnf_json.contains('city')
 
 	of_m := decode_json_object('{"output_format":{"type":"json_object"}}') or { panic(err) }
-	sys_obj, rf_obj := parse_anthropic_output_config(of_m) or { panic(err) }
+	sys_obj, rf_obj, gbnf_obj := parse_anthropic_output_config(of_m) or { panic(err) }
 	assert sys_obj.contains('valid JSON object') && rf_obj == '{"type":"json_object"}'
+	assert gbnf_obj.contains('root ::=')
 
 	// End-to-end /v1/messages verifies prompt carries schema instruction
 	mut saw_schema_prompt := false

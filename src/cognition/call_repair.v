@@ -673,3 +673,162 @@ pub fn repair_tool_call(tc ParsedToolCall, offered_tools []tokenizer.ChatTool, r
 		repaired: false
 	}
 }
+
+// close_truncated_json_object balances open string quotes, trailing escapes/commas,
+// and unclosed `{` / `[` delimiters so a max_tokens-truncated JSON object parses cleanly.
+fn close_truncated_json_object(raw string) string {
+	trimmed := raw.trim_space()
+	if trimmed.len == 0 {
+		return ''
+	}
+	mut sb := strings.new_builder(trimmed.len + 16)
+	mut stack := []u8{}
+	mut in_str := false
+	mut escaped := false
+	for i := 0; i < trimmed.len; i++ {
+		ch := trimmed[i]
+		if in_str {
+			if escaped {
+				sb.write_u8(ch)
+				escaped = false
+				continue
+			}
+			if ch == `\\` {
+				// Drop a dangling lone backslash at EOF instead of escaping the closing quote.
+				if i + 1 == trimmed.len {
+					break
+				}
+				sb.write_u8(ch)
+				escaped = true
+				continue
+			}
+			sb.write_u8(ch)
+			if ch == `"` {
+				in_str = false
+			}
+			continue
+		}
+		sb.write_u8(ch)
+		if ch == `"` {
+			in_str = true
+		} else if ch == `{` {
+			stack << `}`
+		} else if ch == `[` {
+			stack << `]`
+		} else if ch == `}` || ch == `]` {
+			if stack.len > 0 && stack[stack.len - 1] == ch {
+				_ = stack.pop()
+			}
+		}
+	}
+	if in_str {
+		sb.write_u8(`"`)
+	}
+	mut cur := sb.str().trim_right(' \t\r\n')
+	// Trim dangling trailing comma or colon before closing containers.
+	for cur.ends_with(',') {
+		cur = cur[..cur.len - 1].trim_right(' \t\r\n')
+	}
+	if cur.ends_with(':') {
+		cur += 'null'
+	}
+	mut out := strings.new_builder(cur.len + stack.len)
+	out.write_string(cur)
+	for i := stack.len - 1; i >= 0; i-- {
+		out.write_u8(stack[i])
+	}
+	return out.str()
+}
+
+// recover_truncated_tool_call extracts and repairs an unclosed `<tool_call>` JSON block
+// truncated by `max_tokens`, returning the repaired ParsedToolCall and the byte offset
+// of the `<tool_call>` tag so callers can strip the raw fragment from assistant content.
+pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer.ChatTool, recent_history []string) (?ParsedToolCall, int) {
+	open_idx := raw_content.last_index('<tool_call>') or { return none, -1 }
+	if close_idx := raw_content.index_after('</tool_call>', open_idx + 11) {
+		if close_idx > open_idx {
+			return none, -1
+		}
+	}
+	payload := strip_markdown_code_fence(raw_content[open_idx + 11..])
+	brace_idx := payload.index('{') or { return none, -1 }
+	repaired_json := close_truncated_json_object(payload[brace_idx..])
+	if repaired_json.len == 0 {
+		return none, -1
+	}
+	decoded := json2.decode[json2.Any](repaired_json) or { return none, -1 }
+	if decoded !is map[string]json2.Any {
+		return none, -1
+	}
+	obj := decoded as map[string]json2.Any
+	mut name := ''
+	if n_any := obj['name'] {
+		if n_any is string {
+			name = n_any.trim_space()
+		}
+	}
+	if name.len == 0 {
+		if fn_any := obj['function'] {
+			if fn_any is map[string]json2.Any {
+				if fn_n := (fn_any as map[string]json2.Any)['name'] {
+					if fn_n is string {
+						name = fn_n.trim_space()
+					}
+				}
+			}
+		}
+	}
+	mut args := map[string]string{}
+	mut args_any := json2.Any(json2.Null{})
+	if a := obj['arguments'] {
+		args_any = a
+	} else if a := obj['args'] {
+		args_any = a
+	} else if a := obj['parameters'] {
+		args_any = a
+	} else if fn_any := obj['function'] {
+		if fn_any is map[string]json2.Any {
+			if a := (fn_any as map[string]json2.Any)['arguments'] {
+				args_any = a
+			}
+		}
+	}
+	match args_any {
+		map[string]json2.Any {
+			for k, v in args_any {
+				args[k] = match v {
+					string { v }
+					else { v.json_str() }
+				}
+			}
+		}
+		string {
+			if sub := json2.decode[json2.Any](close_truncated_json_object(args_any)) {
+				if sub is map[string]json2.Any {
+					for k, v in sub as map[string]json2.Any {
+						args[k] = match v {
+							string { v }
+							else { v.json_str() }
+						}
+					}
+				}
+			}
+		}
+		else {}
+	}
+	if name.len == 0 && args.len == 0 {
+		return none, -1
+	}
+	raw_tc := ParsedToolCall{
+		name: name
+		args: args
+	}
+	rep := repair_tool_call(raw_tc, offered_tools, recent_history)
+	if rep.name.len == 0 {
+		return none, -1
+	}
+	return ParsedToolCall{
+		name: rep.name
+		args: rep.args
+	}, open_idx
+}

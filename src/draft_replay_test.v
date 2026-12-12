@@ -1,5 +1,6 @@
 module main
 
+import config
 import draft
 import loader
 import math
@@ -148,13 +149,26 @@ fn test_merge_drafts_priority_and_veto() {
 	mtp_conflict := [u32(99), 98, 97]
 	gs_ride := [u32(99), 98, 97, 96, 95]
 
-	// 1. Replay SAM wins when matched >= 16 even if MTP differs.
-	r1 := draft.merge_drafts(mtp_conflict, gs_ride, sam, draft.RowDraftState{
+	// 1a. Veto restored: matched == 16 with full_copy_streak == 0 and conflicting MTP -> replay vetoed.
+	r1_veto := draft.merge_drafts(mtp_conflict, gs_ride, sam, draft.RowDraftState{
 		cfg:     cfg
 		bandit:  draft.new_replay_bandit(8)
 		matched: 16
 	})
-	assert r1.source == .replay && r1.used_replay && r1.tokens.len == 8
+	assert r1_veto.source == .gs_mtp_ride && !r1_veto.used_replay
+
+	// 1b. Replay SAM skips MTP only when empirical SuffixPolicy is active with full_copy_streak >= 1.
+	mut b_confirmed := draft.new_replay_bandit(8)
+	b_confirmed.observe(cfg, 8, 8)
+	assert b_confirmed.full_copy_streak == 1
+	r1 := draft.merge_drafts(mtp_conflict, gs_ride, sam, draft.RowDraftState{
+		cfg:                  cfg
+		bandit:               b_confirmed
+		matched:              16
+		replay_skip_mtp:      true
+		suffix_policy_active: true
+	})
+	assert r1.source == .replay && r1.used_replay && r1.tokens.len == sam.len
 
 	// 2. Veto: matched == 8 (< 16), streak == 0, MTP disagrees -> replay vetoed, falls to GS-MTP-ride.
 	r2 := draft.merge_drafts(mtp_conflict, gs_ride, sam, draft.RowDraftState{
@@ -906,4 +920,256 @@ fn test_d6_09_offline_drafter_capture_tp_hessian_gptq_and_mtp_vocab_prune() {
 	}) {
 		assert false, 'target_vocab_size > full_vocab_size must fail'
 	}
+}
+
+fn test_replay_bandit_ladder_no_teleport_and_match_len_cap() {
+	cfg := draft.ReplayConfig{
+		hybrid_tokens: 7
+		max_tokens:    127
+		gate_rounds:   1
+		relax_veto:    true
+		skip_mtp:      true
+		batch_cap:     true
+		ramp_cap:      true
+		hyst:          true
+		anchor_chunk:  true
+	}
+	mut b := draft.new_replay_bandit(cfg.hybrid_tokens)
+	assert b.full_copy_streak == 0
+	// Before any full accept, target_width stays at hybrid_tokens (7).
+	assert b.target_width(cfg, 64, 1, 1) == 7
+
+	// Even with gate_rounds == 0 (unarmed cold hit), initial width must stay <= 31 (never 127/255).
+	cold_cfg := draft.ReplayConfig{
+		hybrid_tokens: 7
+		max_tokens:    127
+		gate_rounds:   0
+		anchor_chunk:  true
+	}
+	assert b.target_width(cold_cfg, 64, 1, 1) <= 31
+
+	// First full accept (7/7): NO 7 -> 255 teleport; widens strictly to 15 with full_copy_streak == 1.
+	b.observe(cfg, 7, 7)
+	assert b.full_copy_streak == 1
+	assert b.cap == 15 && b.width == 15
+	assert b.target_width(cfg, 64, 1, 1) == 15
+
+	// Subsequent confirmed full accepts widen strictly along {15, 31, 63, 127}.
+	b.observe(cfg, 15, 15)
+	assert b.full_copy_streak == 2 && b.cap == 31
+	assert b.target_width(cfg, 64, 1, 1) == 31
+
+	b.observe(cfg, 31, 31)
+	assert b.full_copy_streak == 3 && b.cap == 63
+	assert b.target_width(cfg, 64, 1, 1) == 63
+
+	b.observe(cfg, 63, 63)
+	assert b.full_copy_streak == 4 && b.cap == 127
+	assert b.target_width(cfg, 64, 1, 1) == 127
+
+	// Enforce width <= 4 * match_len even when b.cap == 127.
+	assert b.target_width(cfg, 7, 1, 1) == 28
+	assert b.target_width(cfg, 10, 1, 1) == 40
+	assert b.target_width(cfg, 16, 1, 1) == 64
+
+	// Partial accept resets full_copy_streak to 0 and prevents widening above 31 on next check.
+	b.observe(cfg, 63, 20)
+	assert b.full_copy_streak == 0
+	assert b.target_width(cfg, 64, 1, 1) <= 31
+}
+
+fn test_replay_bandit_zero_accept_and_non_replay_reset() {
+	cfg := draft.ReplayConfig{
+		hybrid_tokens: 7
+		max_tokens:    127
+		gate_rounds:   1
+		hyst:          true
+		anchor_chunk:  true
+	}
+	mut b := draft.new_replay_bandit(cfg.hybrid_tokens)
+	b.observe(cfg, 7, 7)
+	b.observe(cfg, 15, 15)
+	b.observe(cfg, 31, 31)
+	assert b.cap == 63 && b.full_copy_streak == 3
+
+	// 0-accept immediately increments reject_streak, cuts cap to hybrid_tokens, and resets full_copy_streak.
+	b.observe(cfg, 63, 0)
+	assert b.reject_streak == 1
+	assert b.cap == cfg.hybrid_tokens
+	assert b.width == cfg.hybrid_tokens
+	assert b.full_copy_streak == 0
+	assert b.target_width(cfg, 64, 1, 1) == cfg.hybrid_tokens
+
+	// Non-replay reset clears zombie cap and full_copy_streak immediately.
+	mut b2 := draft.new_replay_bandit(cfg.hybrid_tokens)
+	b2.observe(cfg, 7, 7)
+	b2.observe(cfg, 15, 15)
+	assert b2.cap == 31 && b2.full_copy_streak == 2
+	b2.reset_non_replay(cfg.hybrid_tokens)
+	assert b2.cap == cfg.hybrid_tokens
+	assert b2.width == cfg.hybrid_tokens
+	assert b2.replay_cap == cfg.hybrid_tokens
+	assert b2.streak == 0
+	assert b2.full_copy_streak == 0
+	assert b2.replay_streak == 0
+
+	// Zombie cap must NOT bypass MTP veto in merge_drafts.
+	mut b_zombie := draft.new_replay_bandit(7)
+	b_zombie.cap = 63
+	b_zombie.streak = 0
+	b_zombie.full_copy_streak = 0
+	sam := [u32(10), 11, 12, 13, 14, 15, 16, 17]
+	mtp_conflict := [u32(99), 98, 97]
+	res := draft.merge_drafts(mtp_conflict, []u32{}, sam, draft.RowDraftState{
+		cfg:                  cfg
+		bandit:               b_zombie
+		matched:              16
+		replay_skip_mtp:      true
+		suffix_policy_active: true
+	})
+	assert res.source == .mtp && !res.used_replay
+}
+
+fn test_suffix_index_dual_table_16way_longest_span_up_to_128() {
+	mut si := draft.new_suffix_index(8)
+
+	// Build a corpus where the same 8-token tail appears 10 times:
+	// occurrence #0 has a full 128-token prefix match followed by continuation [9000..9007];
+	// occurrences #1..#9 only share the last 8 tokens followed by decoys [8000+k..].
+	mut base_span := []u32{cap: 128}
+	for i in 0 .. 128 {
+		base_span << u32(1000 + i)
+	}
+	mut toks := []u32{cap: 600}
+	// Occurrence #0: full 128-token span + real continuation 9000..9007.
+	toks << base_span
+	for i in 0 .. 8 {
+		toks << u32(9000 + i)
+	}
+	// Occurrences #1..#9: 9 more recent occurrences sharing only the last 8 tokens + decoys.
+	for rep in 0 .. 9 {
+		toks << u32(50000 + rep) // break backward match before the 8-token tail
+		for i in 120 .. 128 {
+			toks << base_span[i]
+		}
+		for i in 0 .. 8 {
+			toks << u32(8000 + rep * 10 + i)
+		}
+	}
+	// Current query tail: full 128-token span -> 16-way ring must pick occurrence #0 (matched == 128).
+	toks << base_span
+	m := si.match_fast(toks, 8)
+	assert m.matched == 128, 'expected longest 128-token match across 16-way ring, got ${m.matched}'
+	assert m.draft.len == 8
+	for i in 0 .. 8 {
+		assert m.draft[i] == u32(9000 + i)
+	}
+
+	// Short 3-gram table catches 6-token matches (>= min_match=6) below 8-gram length.
+	mut si_short := draft.new_suffix_index(8)
+	mut s_toks := []u32{cap: 40}
+	for i in 0 .. 20 {
+		s_toks << u32(200 + i)
+	}
+	// Repeat 6 tokens (indices 4..9) -> continuation is 210..213.
+	for i in 4 .. 10 {
+		s_toks << u32(200 + i)
+	}
+	m6 := si_short.match_fast(s_toks, 4)
+	assert m6.matched == 6
+	assert m6.draft == [u32(210), 211, 212, 213]
+
+	// 5-token repeat (< min_match=6) must return empty match.
+	mut si_miss := draft.new_suffix_index(8)
+	mut s5 := []u32{cap: 30}
+	for i in 0 .. 20 {
+		s5 << u32(300 + i)
+	}
+	for i in 4 .. 9 {
+		s5 << u32(300 + i)
+	}
+	m5 := si_miss.match_fast(s5, 4)
+	assert m5.matched == 0 && m5.draft.len == 0
+}
+
+fn test_suffix_policy_5bucket_survival_and_margin() {
+	assert draft.suffix_policy_bucket(0) == 0
+	assert draft.suffix_policy_bucket(5) == 0
+	assert draft.suffix_policy_bucket(6) == 1
+	assert draft.suffix_policy_bucket(11) == 1
+	assert draft.suffix_policy_bucket(12) == 2
+	assert draft.suffix_policy_bucket(23) == 2
+	assert draft.suffix_policy_bucket(24) == 3
+	assert draft.suffix_policy_bucket(47) == 3
+	assert draft.suffix_policy_bucket(48) == 4
+	assert draft.suffix_policy_bucket(128) == 4
+
+	mut sp := draft.new_suffix_policy()
+	// Train bucket 4 (>=48) with high survival and bucket 1 (6..11) with repeated rejections.
+	for _ in 0 .. 10 {
+		sp.observe(64, 15, 15)
+		sp.observe(8, 7, 0)
+	}
+	assert sp.survival_prob(64) > 0.90
+	assert sp.survival_prob(8) < 0.30
+
+	// Exact +3% margin check: suffix selected iff suffix_tps >= neural_tps * 1.03.
+	rc := 0.05
+	tps_64 := sp.expected_throughput(64, 15, rc)
+	assert sp.should_select_suffix(64, 15, tps_64 / 1.04, rc)
+	assert !sp.should_select_suffix(64, 15, tps_64 / 1.02, rc)
+
+	// Wired through SpeculationController: poor suffix bucket loses to armed neural drafter,
+	// strong suffix bucket wins.
+	mut sc := draft.new_spec_controller(8, true, true)
+	for _ in 0 .. 15 {
+		sc.observe_suffix(64, 15, 15)
+		sc.observe_suffix(8, 7, 0)
+	}
+	assert sc.should_select_suffix(64, 15, 1)
+	assert !sc.should_select_suffix(8, 7, 1)
+}
+
+fn test_sticky_follow_advances_strictly_by_accepted_length() {
+	mut sam := draft.new_replay_sam(4096)
+	mut corpus := []u32{cap: 160}
+	for i in 0 .. 120 {
+		corpus << u32(4000 + i)
+	}
+	// Append 8-token suffix matching offset 10..18 -> continuation starts at 18.
+	for i in 10 .. 18 {
+		corpus << u32(4000 + i)
+	}
+	sam.ingest(corpus)
+
+	// Seed follow_pos via match_suffix_sam_tiled_seeded (unreachable before fix).
+	sm := sam.match_suffix_sam_tiled_seeded(8, 24)
+	assert sm.matched >= 8 && sm.draft.len == 24
+	assert sam.follow_pos == 18 && sam.follow_base_pos == 18
+
+	// Propose 24 tokens starting at 18, but only 5 are accepted -> cursor must advance to 23 (NOT 42).
+	sam.commit_follow(5)
+	assert sam.follow_pos == 23 && sam.follow_base_pos == 23
+
+	// Next sticky follow from anchor ending at 23 (corpus[19..23]) hits directly at 23.
+	m2 := sam.match_sticky_follow(corpus[19..23], 24)
+	assert m2.draft.len == 24
+	assert m2.draft[0] == u32(4023)
+	assert sam.follow_base_pos == 23
+
+	// Partial accept of 3 tokens advances follow_pos strictly to 26 (never overshoots to 47).
+	sam.commit_follow(3)
+	assert sam.follow_pos == 26
+
+	// Zero accept resets sticky cursor cleanly.
+	sam.commit_follow(0)
+	assert sam.follow_pos == -1 && sam.follow_streak == 0
+}
+
+fn test_runtime_config_wide_verify_graph_bucket_and_replay_cap() {
+	cfg := config.RuntimeConfig{}
+	assert cfg.replay_max_tokens == 127
+	assert 128 in cfg.graph_buckets
+	assert cfg.graph_buckets == [1, 2, 4, 6, 8, 16, 32, 48, 64, 128]
+	config.validate_config(cfg) or { assert false, 'default config failed validation: ${err}' }
 }

@@ -258,6 +258,49 @@ pub fn (mut r LoopAdapterRuntime) prepare_pass(pass_idx int, total_passes int) {
 	r.passes_run++
 }
 
+// LoopLayerStage partitions model layers into prelude (executed once before
+// recurrence), core (executed across recurrent passes), and coda (executed once
+// after the final recurrent pass).
+pub enum LoopLayerStage {
+	prelude
+	core
+	coda
+}
+
+// layer_stage classifies layer_idx within [0, total_layers) into prelude, core,
+// or coda using single-layer prelude and coda boundaries when total_layers >= 3.
+pub fn layer_stage(layer_idx int, total_layers int) LoopLayerStage {
+	if total_layers < 3 {
+		return .core
+	}
+	return layer_stage_with_bounds(layer_idx, total_layers, 1, 1)
+}
+
+// layer_stage_with_bounds classifies layer_idx with explicit prelude and coda
+// layer counts.
+pub fn layer_stage_with_bounds(layer_idx int, total_layers int, prelude_count int, coda_count int) LoopLayerStage {
+	if total_layers <= 0 {
+		return .core
+	}
+	pre := if prelude_count > 0 { prelude_count } else { 0 }
+	coda := if coda_count > 0 { coda_count } else { 0 }
+	if pre + coda >= total_layers {
+		return .core
+	}
+	if layer_idx < pre {
+		return .prelude
+	}
+	if layer_idx >= total_layers - coda {
+		return .coda
+	}
+	return .core
+}
+
+// pass_kv_slot delegates per-pass KV/GDN slot isolation to the runtime state pool.
+pub fn (r &LoopAdapterRuntime) pass_kv_slot(base_slot int, pass_idx int) int {
+	return r.state_pool.pass_kv_slot(base_slot, pass_idx)
+}
+
 // ============================================================================
 // QSA-boundary-only CrossPassMixer with delayed-HC preservation across GDN
 // ============================================================================

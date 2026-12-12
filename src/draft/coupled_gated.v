@@ -51,6 +51,38 @@ pub fn sample_coupled_gumbel(log_probs []f64, seed u64, seq_pos u64) (int, f64) 
 	return best_idx, best_val
 }
 
+// sample_coupled_gumbel_f32 is a zero-allocation live entry point over f32 logits.
+// When temp <= 0, returns greedy argmax; otherwise couples draft and target draws
+// via position-keyed Gumbel-max noise over scaled logits (constant logZ cancels).
+pub fn sample_coupled_gumbel_f32(logits []f32, temp f32, seed u64, seq_pos u64) (int, f64) {
+	if logits.len == 0 {
+		return -1, -1e300
+	}
+	if temp <= f32(0.0) {
+		mut best_idx := 0
+		mut best_val := f64(logits[0])
+		for i := 1; i < logits.len; i++ {
+			v := f64(logits[i])
+			if v > best_val {
+				best_val = v
+				best_idx = i
+			}
+		}
+		return best_idx, best_val
+	}
+	inv_t := 1.0 / f64(temp)
+	mut best_idx := 0
+	mut best_val := f64(logits[0]) * inv_t + gumbel_noise_for_pos(seed, seq_pos, 0)
+	for i := 1; i < logits.len; i++ {
+		val := f64(logits[i]) * inv_t + gumbel_noise_for_pos(seed, seq_pos, u64(i))
+		if val > best_val {
+			best_val = val
+			best_idx = i
+		}
+	}
+	return best_idx, best_val
+}
+
 // MirroredPenaltyRing maintains a committed 4096-token penalty ring plus a speculative
 // mirror window so draft-time and verify-time repetition/frequency/presence penalties
 // are bit-identical, and rollbacks leave committed counts completely untouched.

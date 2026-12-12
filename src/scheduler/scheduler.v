@@ -1,5 +1,6 @@
 module scheduler
 
+import cognition
 import config
 import draft
 import kv
@@ -146,6 +147,7 @@ mut:
 	used_replay  bool
 	draft_source draft.DraftSource
 	proposed     int
+	matched      int
 	use_partial  bool
 	input        ForwardVerifyInput
 	eligible     bool
@@ -207,6 +209,8 @@ pub mut:
 	adapt_k_target    int
 	priority          PriorityLane = .normal
 	prefix_hash       u64
+	parked_leader_job_id int = -1
+	parked_until_ms      i64
 }
 
 @[inline]
@@ -338,6 +342,15 @@ pub:
 	chashes  []u64
 }
 
+pub struct InFlightPrefixFill {
+pub mut:
+	job_id      int
+	salt_hash   u64
+	prefix_hash u64
+	target_len  int
+	started_ms  i64
+}
+
 pub struct Scheduler {
 pub mut:
 	cfg_store             &config.ConfigStore
@@ -401,6 +414,17 @@ pub mut:
 	ecu_sup               EcuSupervisor
 	placement_solver      PlacementSolver
 	cluster_ctrl          DistributedClusterController
+	in_flight_prefixes    []InFlightPrefixFill
+	prefix_wait_ms        i64 = 250
+	prefix_coalesce_min_gap int = 256
+	prefix_coalesce_parks u64
+	service_price         cognition.ServicePrice
+	cohort_bandit         cognition.LinUcbBandit
+	accept_drift          cognition.AdwinDriftDetector
+	cohort_fair_enabled   bool
+	decode_age_steps      int
+	cohort_prefill_yields u64
+	counterfactual_evals  u64
 }
 
 fn (mut s Scheduler) enqueue_pending_disk_persist(nch u64, ckpt_id int, page_ids []int, chashes []u64) {
@@ -561,8 +585,24 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 			per_kernel: map[string]substrate.KernelLaunchStat{}
 		}
 		ecu_sup:          new_ecu_supervisor(false)
-		placement_solver: new_placement_solver(false, HardwarePhysics{}, ModelPhysics{})
+		placement_solver: new_placement_solver(true, HardwarePhysics{}, ModelPhysics{})
 		cluster_ctrl:     new_distributed_cluster_controller()
+		service_price:    cognition.new_service_price(1.0, 1.0, 10.0, 0.05, 50.0) or {
+			cognition.ServicePrice{
+				log_price: 0.0
+				mass:      1.0
+				tau:       10.0
+				min_price: 0.05
+				max_price: 50.0
+			}
+		}
+		cohort_bandit:    cognition.new_linucb_bandit(4, 0.25, 1.0, 64) or {
+			cognition.LinUcbBandit{}
+		}
+		accept_drift:     cognition.new_adwin_detector(64, 8, cognition.adwin_default_delta) or {
+			cognition.AdwinDriftDetector{}
+		}
+		cohort_fair_enabled: true
 	}
 }
 
@@ -876,127 +916,117 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		if !restored_ms {
 			gdn_state.restore_checkpoint(req.snapshot_id) or {}
 		}
-	} else if has_prefix_match {
-		if rest_fn := s.on_restore_milestone {
-			m := matched_prefix
-			mut skip_toks := if m.matched_tokens < m.gdn_matched_tokens {
-				m.matched_tokens
+	} else {
+		mut vram_usable_toks := 0
+		if has_prefix_match {
+			mut vt := if matched_prefix.matched_tokens < matched_prefix.gdn_matched_tokens {
+				matched_prefix.matched_tokens
 			} else {
-				m.gdn_matched_tokens
+				matched_prefix.gdn_matched_tokens
 			}
-			skip_toks = (skip_toks / ps) * ps
+			vt = (vt / ps) * ps
 			max_skip := ((req.prompt_tokens.len - 1) / ps) * ps
-			if skip_toks > max_skip {
-				skip_toks = max_skip
+			if vt > max_skip {
+				vt = max_skip
 			}
-			if skip_toks > 0 && m.gdn_checkpoint_id >= 0 {
-				num_pages := skip_toks / ps
-				if num_pages > 0 && num_pages <= m.page_ids.len && num_pages <= m.node_indices.len
-					&& num_pages <= m.offloaded_hashes.len {
-					if slab := s.gdn_milestones.get_slot(m.gdn_checkpoint_id) {
-						if slab.seq_len == skip_toks {
-							mut off_pos := []int{}
-							mut need_hashes := []u64{}
-							for i := 0; i < num_pages; i++ {
-								if m.page_ids[i] < 0 && m.offloaded_hashes[i] != 0 {
-									off_pos << i
-									need_hashes << m.offloaded_hashes[i]
-								}
+			vram_usable_toks = vt
+		}
+		if !req.disable_prefix_cache && s.pt.disk_tier != unsafe { nil }
+			&& s.on_import_kv_page != none && s.on_restore_milestone != none
+			&& req.prompt_tokens.len > ps {
+			max_prefix_toks := ((req.prompt_tokens.len - 1) / ps) * ps
+			if max_prefix_toks >= ps && max_prefix_toks > vram_usable_toks {
+				chashes := kv.compute_block_chained_hashes(req.prompt_tokens[..max_prefix_toks], ps)
+				mut best_k := 0
+				for k := 0; k < chashes.len; k++ {
+					if !s.pt.disk_tier.has_page(chashes[k]) {
+						break
+					}
+					if s.gdn_milestones.has_disk_hash(chashes[k]) {
+						best_k = k + 1
+					}
+				}
+				if best_k * ps > vram_usable_toks {
+					want_hashes := chashes[..best_k]
+					payloads, _, _ := s.pt.load_offloaded_prefix_pages_batch(want_hashes)
+					mut all_present := payloads.len == best_k
+					if all_present {
+						for p in payloads {
+							if p.len == 0 {
+								all_present = false
+								break
 							}
-							mut prefix_pids := m.page_ids[..num_pages].clone()
-							mut all_vram_ok := true
-							if need_hashes.len > 0 {
-								all_vram_ok = false
-								if imp_fn := s.on_import_kv_page {
-									payloads, _, _ := s.pt.load_offloaded_prefix_pages_batch(need_hashes)
-									mut all_present := payloads.len == need_hashes.len
-									if all_present {
-										for p in payloads {
-											if p.len == 0 {
-												all_present = false
+						}
+					}
+					if all_present {
+						if imp_fn := s.on_import_kv_page {
+							if rest_fn := s.on_restore_milestone {
+								ckpt_id := s.next_ckpt_id
+								s.next_ckpt_id++
+								if slab := s.gdn_milestones.restore_slab_by_hash(chashes[best_k - 1],
+									ckpt_id) {
+									skip_toks := best_k * ps
+									if slab.seq_len == skip_toks && s.ensure_free_pages(best_k) {
+										mut new_pids := []int{cap: best_k}
+										mut import_ok := true
+										for i := 0; i < best_k; i++ {
+											pid := s.pt.alloc_page(i == 0) or {
+												import_ok = false
 												break
 											}
-										}
-									}
-									if !all_present {
-										for k := off_pos.len - 1; k >= 0; k-- {
-											if k >= payloads.len || payloads[k].len == 0 {
-												s.radix_tree.drop_offloaded_node(m.node_indices[off_pos[k]])
+											imp_fn(pid, payloads[i]) or {
+												s.pt.free_page(pid)
+												import_ok = false
+												break
 											}
+											s.pt.pages[pid].phash = want_hashes[i]
+											s.pt.pages[pid].tok_count = ps
+											new_pids << pid
 										}
-									} else {
-										for i := 0; i < num_pages; i++ {
-											nidx := m.node_indices[i]
-											if nidx > 0 && nidx < s.radix_tree.nodes.len {
-												s.radix_tree.nodes[nidx].ref_count++
+										if import_ok {
+											_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(
+												req.prompt_tokens[..skip_toks], new_pids, ps, ckpt_id,
+												slab.photon_coarse_len)
+											if newly_inserted.len > 0 {
+												s.pt.pin_pages(newly_inserted)
 											}
-										}
-										have_pages := s.ensure_free_pages(need_hashes.len)
-										mut promoted_pids := []int{cap: need_hashes.len}
-										mut promoted_nidxs := []int{cap: need_hashes.len}
-										mut promoted_ok := have_pages
-										if promoted_ok {
-											for k, pos in off_pos {
-												new_pid := s.pt.alloc_page(pos == 0) or {
-													promoted_ok = false
-													break
-												}
-												imp_fn(new_pid, payloads[k]) or {
-													s.pt.free_page(new_pid)
-													promoted_ok = false
-													break
-												}
-												s.pt.pages[new_pid].phash = need_hashes[k]
-												s.pt.pages[new_pid].tok_count = ps
-												promoted_pids << new_pid
-												promoted_nidxs << m.node_indices[pos]
-												prefix_pids[pos] = new_pid
-											}
-										}
-										for i := 0; i < num_pages; i++ {
-											nidx := m.node_indices[i]
-											if nidx > 0 && nidx < s.radix_tree.nodes.len
-												&& s.radix_tree.nodes[nidx].ref_count > 0 {
-												s.radix_tree.nodes[nidx].ref_count--
-											}
-										}
-										if promoted_ok {
-											for k := 0; k < promoted_pids.len; k++ {
-												s.radix_tree.promote_node_to_vram(promoted_nidxs[k],
-													promoted_pids[k])
-											}
-											all_vram_ok = true
-										} else {
-											for pid in promoted_pids {
+											for pid in new_pids {
 												s.pt.free_page(pid)
 											}
-										}
-									}
-								}
-							}
-							if all_vram_ok {
-								mut attached := true
-								s.pt.attach_prefix_pages(job_id, prefix_pids, skip_toks) or {
-									attached = false
-								}
-								if attached {
-									mut restored := true
-									rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
-										slab.photon_coarse_len) or {
-										restored = false
-									}
-									if restored {
-										page_ids = prefix_pids.clone()
-										initial_seq = skip_toks
-										s.radix_prefix_hits++
-										stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
-										ckpt_nidx := m.node_indices[num_pages - 1]
-										if ckpt_nidx > 0 && ckpt_nidx < s.radix_tree.nodes.len
-											&& s.radix_tree.nodes[ckpt_nidx].alive {
-											s.radix_tree.nodes[ckpt_nidx].reuse_hits++
+											canonical := s.radix_tree.match_prefix_full(
+												req.prompt_tokens[..skip_toks], ps)
+											attach_pids := if canonical.page_ids.len == best_k {
+												canonical.page_ids
+											} else {
+												new_pids
+											}
+											mut attached := true
+											s.pt.attach_prefix_pages(job_id, attach_pids, skip_toks) or {
+												attached = false
+											}
+											if attached {
+												mut restored := true
+												rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr,
+													slab.slot_id_hist, slab.photon_coarse_len) or {
+													restored = false
+												}
+												if restored {
+													page_ids = attach_pids.clone()
+													initial_seq = skip_toks
+													s.radix_prefix_hits++
+													stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
+												} else {
+													s.pt.free_sequence(job_id)
+												}
+											}
+										} else {
+											for pid in new_pids {
+												s.pt.free_page(pid)
+											}
+											s.gdn_milestones.evict_slot(ckpt_id)
 										}
 									} else {
-										s.pt.free_sequence(job_id)
+										s.gdn_milestones.evict_slot(ckpt_id)
 									}
 								}
 							}
@@ -1005,95 +1035,129 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 				}
 			}
 		}
-	} else if !req.disable_prefix_cache && matched_prefix.matched_tokens == 0
-		&& s.pt.disk_tier != unsafe { nil } && s.on_import_kv_page != none
-		&& s.on_restore_milestone != none && req.prompt_tokens.len > ps {
-		max_prefix_toks := ((req.prompt_tokens.len - 1) / ps) * ps
-		if max_prefix_toks >= ps {
-			chashes := kv.compute_block_chained_hashes(req.prompt_tokens[..max_prefix_toks], ps)
-			mut best_k := 0
-			for k := 0; k < chashes.len; k++ {
-				if !s.pt.disk_tier.has_page(chashes[k]) {
-					break
+		if initial_seq == 0 && has_prefix_match {
+			if rest_fn := s.on_restore_milestone {
+				m := matched_prefix
+				mut skip_toks := if m.matched_tokens < m.gdn_matched_tokens {
+					m.matched_tokens
+				} else {
+					m.gdn_matched_tokens
 				}
-				if s.gdn_milestones.has_disk_hash(chashes[k]) {
-					best_k = k + 1
+				skip_toks = (skip_toks / ps) * ps
+				max_skip := ((req.prompt_tokens.len - 1) / ps) * ps
+				if skip_toks > max_skip {
+					skip_toks = max_skip
 				}
-			}
-			if best_k > 0 {
-				want_hashes := chashes[..best_k]
-				payloads, _, _ := s.pt.load_offloaded_prefix_pages_batch(want_hashes)
-				mut all_present := payloads.len == best_k
-				if all_present {
-					for p in payloads {
-						if p.len == 0 {
-							all_present = false
-							break
-						}
-					}
-				}
-				if all_present {
-					if imp_fn := s.on_import_kv_page {
-						if rest_fn := s.on_restore_milestone {
-							ckpt_id := s.next_ckpt_id
-							s.next_ckpt_id++
-							if slab := s.gdn_milestones.restore_slab_by_hash(chashes[best_k - 1],
-								ckpt_id) {
-								skip_toks := best_k * ps
-								if slab.seq_len == skip_toks && s.ensure_free_pages(best_k) {
-									mut new_pids := []int{cap: best_k}
-									mut import_ok := true
-									for i := 0; i < best_k; i++ {
-										pid := s.pt.alloc_page(i == 0) or {
-											import_ok = false
-											break
-										}
-										imp_fn(pid, payloads[i]) or {
-											s.pt.free_page(pid)
-											import_ok = false
-											break
-										}
-										s.pt.pages[pid].phash = want_hashes[i]
-										s.pt.pages[pid].tok_count = ps
-										new_pids << pid
+				if skip_toks > 0 && m.gdn_checkpoint_id >= 0 {
+					num_pages := skip_toks / ps
+					if num_pages > 0 && num_pages <= m.page_ids.len && num_pages <= m.node_indices.len
+						&& num_pages <= m.offloaded_hashes.len {
+						if slab := s.gdn_milestones.get_slot(m.gdn_checkpoint_id) {
+							if slab.seq_len == skip_toks {
+								mut off_pos := []int{}
+								mut need_hashes := []u64{}
+								for i := 0; i < num_pages; i++ {
+									if m.page_ids[i] < 0 && m.offloaded_hashes[i] != 0 {
+										off_pos << i
+										need_hashes << m.offloaded_hashes[i]
 									}
-									if import_ok {
-										_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(
-											req.prompt_tokens[..skip_toks], new_pids, ps, ckpt_id,
-											slab.photon_coarse_len)
-										if newly_inserted.len > 0 {
-											s.pt.pin_pages(newly_inserted)
-										}
-										for pid in new_pids {
-											s.pt.free_page(pid)
-										}
-										mut attached := true
-										s.pt.attach_prefix_pages(job_id, new_pids, skip_toks) or {
-											attached = false
-										}
-										if attached {
-											mut restored := true
-											rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr,
-												slab.slot_id_hist, slab.photon_coarse_len) or {
-												restored = false
+								}
+								mut prefix_pids := m.page_ids[..num_pages].clone()
+								mut all_vram_ok := true
+								if need_hashes.len > 0 {
+									all_vram_ok = false
+									if imp_fn := s.on_import_kv_page {
+										payloads, _, _ := s.pt.load_offloaded_prefix_pages_batch(need_hashes)
+										mut all_present := payloads.len == need_hashes.len
+										if all_present {
+											for p in payloads {
+												if p.len == 0 {
+													all_present = false
+													break
+												}
 											}
-											if restored {
-												page_ids = new_pids.clone()
-												initial_seq = skip_toks
-												s.radix_prefix_hits++
-												stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
+										}
+										if !all_present {
+											for k := off_pos.len - 1; k >= 0; k-- {
+												if k >= payloads.len || payloads[k].len == 0 {
+													s.radix_tree.drop_offloaded_node(m.node_indices[off_pos[k]])
+												}
+											}
+										} else {
+											for i := 0; i < num_pages; i++ {
+												nidx := m.node_indices[i]
+												if nidx > 0 && nidx < s.radix_tree.nodes.len {
+													s.radix_tree.nodes[nidx].ref_count++
+												}
+											}
+											have_pages := s.ensure_free_pages(need_hashes.len)
+											mut promoted_pids := []int{cap: need_hashes.len}
+											mut promoted_nidxs := []int{cap: need_hashes.len}
+											mut promoted_ok := have_pages
+											if promoted_ok {
+												for k, pos in off_pos {
+													new_pid := s.pt.alloc_page(pos == 0) or {
+														promoted_ok = false
+														break
+													}
+													imp_fn(new_pid, payloads[k]) or {
+														s.pt.free_page(new_pid)
+														promoted_ok = false
+														break
+													}
+													s.pt.pages[new_pid].phash = need_hashes[k]
+													s.pt.pages[new_pid].tok_count = ps
+													promoted_pids << new_pid
+													promoted_nidxs << m.node_indices[pos]
+													prefix_pids[pos] = new_pid
+												}
+											}
+											for i := 0; i < num_pages; i++ {
+												nidx := m.node_indices[i]
+												if nidx > 0 && nidx < s.radix_tree.nodes.len
+													&& s.radix_tree.nodes[nidx].ref_count > 0 {
+													s.radix_tree.nodes[nidx].ref_count--
+												}
+											}
+											if promoted_ok {
+												for k := 0; k < promoted_pids.len; k++ {
+													s.radix_tree.promote_node_to_vram(promoted_nidxs[k],
+														promoted_pids[k])
+												}
+												all_vram_ok = true
 											} else {
-												s.pt.free_sequence(job_id)
+												for pid in promoted_pids {
+													s.pt.free_page(pid)
+												}
 											}
 										}
-									} else {
-										for pid in new_pids {
-											s.pt.free_page(pid)
-										}
-										s.gdn_milestones.evict_slot(ckpt_id)
 									}
-								} else {
-									s.gdn_milestones.evict_slot(ckpt_id)
+								}
+								if all_vram_ok {
+									mut attached := true
+									s.pt.attach_prefix_pages(job_id, prefix_pids, skip_toks) or {
+										attached = false
+									}
+									if attached {
+										mut restored := true
+										rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
+											slab.photon_coarse_len) or {
+											restored = false
+										}
+										if restored {
+											page_ids = prefix_pids.clone()
+											initial_seq = skip_toks
+											s.radix_prefix_hits++
+											stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
+											ckpt_nidx := m.node_indices[num_pages - 1]
+											if ckpt_nidx > 0 && ckpt_nidx < s.radix_tree.nodes.len
+												&& s.radix_tree.nodes[ckpt_nidx].alive {
+												s.radix_tree.nodes[ckpt_nidx].reuse_hits++
+											}
+										} else {
+											s.pt.free_sequence(job_id)
+										}
+									}
 								}
 							}
 						}
@@ -1129,6 +1193,24 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		'false' { false }
 		else { req.enable_thinking }
 	}
+	mut parked_leader := -1
+	mut parked_until := i64(0)
+	if !req.disable_prefix_cache && req.snapshot_id < 0 && prompt_left > 0 {
+		pf_hash, pf_target := compute_prefix_fill_key(tokens, ps, req.prefix_hash)
+		min_gap := if s.prefix_coalesce_min_gap > 0 { s.prefix_coalesce_min_gap } else { ps }
+		if pf_target >= ps && pf_target - initial_seq >= min_gap {
+			now_ms := time.now().unix_milli()
+			if leader_id := s.find_in_flight_leader(req.prefix_hash, pf_hash, initial_seq, now_ms) {
+				parked_leader = leader_id
+				wait_ms := if s.prefix_wait_ms > 0 { s.prefix_wait_ms } else { i64(250) }
+				parked_until = now_ms + wait_ms
+				s.prefix_coalesce_parks++
+			} else {
+				s.register_in_flight_prefix(job_id, req.prefix_hash, pf_hash, pf_target, now_ms)
+			}
+		}
+	}
+
 	s.jobs << Job{
 		id: job_id
 		prompt_left: prompt_left
@@ -1158,8 +1240,99 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		prefix_synced_len: initial_seq
 		priority: req.priority
 		prefix_hash: req.prefix_hash
+		parked_leader_job_id: parked_leader
+		parked_until_ms: parked_until
 	}
 	return job_id
+}
+
+fn compute_prefix_fill_key(tokens []u32, ps int, salt_hash u64) (u64, int) {
+	if ps <= 0 || tokens.len <= ps {
+		return 0, 0
+	}
+	target_len := ((tokens.len - 1) / ps) * ps
+	if target_len < ps {
+		return 0, 0
+	}
+	mut h := u64(14695981039346656037) ^ salt_hash
+	for i := 0; i < target_len; i++ {
+		h ^= u64(tokens[i])
+		h *= u64(1099511628211)
+	}
+	if h == 0 {
+		h = 1
+	}
+	return h, target_len
+}
+
+fn (s &Scheduler) is_leader_prefilling(job_id int) bool {
+	for j in s.jobs {
+		if j.id == job_id {
+			return !j.cancelled && !j.faulted && !j.finished && j.prompt_left > 0
+		}
+	}
+	return false
+}
+
+fn (s &Scheduler) find_in_flight_leader(salt_hash u64, prefix_hash u64, have_len int, now_ms i64) ?int {
+	min_gap := if s.prefix_coalesce_min_gap > 0 { s.prefix_coalesce_min_gap } else { 256 }
+	max_age := if s.prefix_wait_ms > 0 { s.prefix_wait_ms * 4 } else { i64(1000) }
+	for f in s.in_flight_prefixes {
+		if f.salt_hash == salt_hash && f.prefix_hash == prefix_hash
+			&& f.target_len - have_len >= min_gap && now_ms - f.started_ms <= max_age
+			&& s.is_leader_prefilling(f.job_id) {
+			return f.job_id
+		}
+	}
+	return none
+}
+
+fn (mut s Scheduler) register_in_flight_prefix(job_id int, salt_hash u64, prefix_hash u64, target_len int, now_ms i64) {
+	for i := 0; i < s.in_flight_prefixes.len; i++ {
+		if s.in_flight_prefixes[i].job_id == job_id {
+			s.in_flight_prefixes[i].salt_hash = salt_hash
+			s.in_flight_prefixes[i].prefix_hash = prefix_hash
+			s.in_flight_prefixes[i].target_len = target_len
+			s.in_flight_prefixes[i].started_ms = now_ms
+			return
+		}
+	}
+	s.in_flight_prefixes << InFlightPrefixFill{
+		job_id:      job_id
+		salt_hash:   salt_hash
+		prefix_hash: prefix_hash
+		target_len:  target_len
+		started_ms:  now_ms
+	}
+}
+
+fn (mut s Scheduler) complete_in_flight_prefix(leader_job_id int) {
+	mut kept := []InFlightPrefixFill{cap: s.in_flight_prefixes.len}
+	for f in s.in_flight_prefixes {
+		if f.job_id != leader_job_id {
+			kept << f
+		}
+	}
+	s.in_flight_prefixes = kept
+	for i := 0; i < s.jobs.len; i++ {
+		if s.jobs[i].parked_leader_job_id == leader_job_id {
+			s.jobs[i].parked_leader_job_id = -1
+			s.jobs[i].parked_until_ms = 0
+		}
+	}
+}
+
+pub fn (s &Scheduler) is_job_parked_on_prefix(job_id int) bool {
+	for j in s.jobs {
+		if j.id == job_id {
+			return j.parked_leader_job_id >= 0
+		}
+	}
+	return false
+}
+
+pub fn (s &Scheduler) active_in_flight_prefixes() int {
+	return s.in_flight_prefixes.len
 }
 
 pub fn (mut s Scheduler) cancel_request(id int) bool {
@@ -1207,6 +1380,7 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 }
 
 fn (mut s Scheduler) release_job_resources(j Job) {
+	s.complete_in_flight_prefix(j.id)
 	s.pt.free_sequence(j.id)
 	if j.gdn_slot >= 0 {
 		s.gdn_mgr.free_slot(j.gdn_slot) or {}
@@ -1249,14 +1423,24 @@ pub fn (mut s Scheduler) next_prefill_batch_with_cfg(cfg config.RuntimeConfig) (
 		s.admission_hint--
 		chunk = if cfg.page_size < chunk { cfg.page_size } else { chunk }
 	}
+	now_ms := time.now().unix_milli()
 	mut prefilling := []int{}
 	mut active_decodes := 0
 	mut max_pre_prompt := 0
-	for j in s.jobs {
+	for i := 0; i < s.jobs.len; i++ {
+		mut j := &s.jobs[i]
 		if j.cancelled || j.faulted || j.finished || s.side_lane.is_owner_borrowed(j.id) {
 			continue
 		}
 		if j.prompt_left > 0 {
+			if j.parked_leader_job_id >= 0 {
+				if now_ms >= j.parked_until_ms || !s.is_leader_prefilling(j.parked_leader_job_id) {
+					j.parked_leader_job_id = -1
+					j.parked_until_ms = 0
+				} else {
+					continue
+				}
+			}
 			prefilling << j.id
 			if j.prompt_left > max_pre_prompt {
 				max_pre_prompt = j.prompt_left
@@ -1268,7 +1452,41 @@ pub fn (mut s Scheduler) next_prefill_batch_with_cfg(cfg config.RuntimeConfig) (
 	has_gen := active_decodes > 0
 	if prefilling.len == 0 {
 		s.prefill_chunk_streak = 0
+		s.decode_age_steps = 0
 		return []int{}, chunk
+	}
+	if s.cohort_fair_enabled && has_gen {
+		decode_dur_ms := if s.last_step_ms > 1.0 { f64(s.last_step_ms) } else { 10.0 }
+		prefill_dur_ms := decode_dur_ms + f64(chunk) * 0.01
+		cur_price := s.service_price.price()
+		eff_age := if s.decode_age_steps > 0 {
+			f64(s.decode_age_steps)
+		} else if cur_price > 2.0 {
+			1.0
+		} else {
+			0.0
+		}
+		decode_cand := cognition.CohortCandidate{
+			cohort_id:        0
+			expected_value:   f64(active_decodes)
+			duration_ms:      decode_dur_ms
+			decode_age_price: 0.0
+		}
+		prefill_cand := cognition.CohortCandidate{
+			cohort_id:        1
+			expected_value:   f64(active_decodes) + f64(chunk) / 64.0
+			duration_ms:      prefill_dur_ms
+			decode_age_price: cur_price * 0.005 * eff_age
+		}
+		best_cohort := cognition.select_best_cohort([decode_cand, prefill_cand]) or { 1 }
+		if best_cohort == 0 {
+			s.decode_age_steps = 0
+			s.cohort_prefill_yields++
+			return []int{}, chunk
+		}
+		s.decode_age_steps++
+	} else {
+		s.decode_age_steps = 0
 	}
 	// D8-02: Time-share decode-debt yielding and short-prompt interval coalescing.
 	if s.time_share.should_yield_prefill(active_decodes) {
@@ -1735,6 +1953,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				j.ingest_sam_delta(j.prefill_ingested)
 				j.suffix_idx.update(j.tokens[..j.prefill_ingested])
 				j.is_generating = true
+				s.complete_in_flight_prefix(j.id)
 				if !j.disable_prefix_cache && cfg.uniprefill_keep_ratio >= f32(0.999)
 					&& s.on_snapshot_milestone == none {
 					_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(
@@ -1798,6 +2017,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		mut used_replay := false
 		mut draft_source := draft.DraftSource.none
 		mut job_bypass_mtp := false
+		mut replay_matched := 0
 		if j.forced_draft_tokens.len > 0 {
 			draft_tokens = j.forced_draft_tokens.clone()
 			j.forced_draft_tokens = []u32{}
@@ -1822,7 +2042,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		} else if draft_enabled && batch_suppress_spec && j.loop_passes == 1 {
 			// Multi-lane decode: batch normal lanes into one forward_batch_fn call
 			// instead of serializing per-lane speculation. Only peel off a lane for
-			// proven high-confidence long literal context replay (>= 16 matched tokens).
+			// proven high-confidence long literal context replay (>= 16 matched tokens),
+			// routed through target_width / effective_replay_cap / merge_drafts.
 			j.ingest_sam_delta(j.tokens.len)
 			if cfg.suffix_replay_enabled && j.bandit.streak >= rcfg.gate_rounds {
 				mut sm := draft.SuffixMatch{}
@@ -1831,28 +2052,58 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
 				}
 				if sm.matched < 16 {
-					sm = j.sam.match_suffix_sam_tiled(16, rcfg.max_tokens)
+					sm = j.sam.match_suffix_sam_tiled_seeded(16, rcfg.max_tokens)
+				}
+				if sm.matched < 16 {
+					sm = j.suffix_idx.match_fast(j.tokens, rcfg.max_tokens)
+					if sm.matched >= 16 && sm.match_pos >= 0 {
+						j.sam.seed_follow(sm.match_pos)
+					}
 				}
 				if sm.matched >= 16 && sm.draft.len > 0 {
-					draft_tokens = sm.draft.clone()
-					used_replay = true
-					draft_source = .replay
-					mut cap_d := j.max_new_tokens - j.generated_tokens
-					rem_ctx := ctx_limit - j.seq_len
-					if rem_ctx < cap_d {
-						cap_d = rem_ctx
+					peel_w := j.bandit.target_width(rcfg, sm.matched, replay_n, dec_n)
+					policy_ok := s.spec_ctrl.should_select_suffix(sm.matched, peel_w, dec_n)
+					peel_state := draft.RowDraftState{
+						row_id: idx
+						bandit: j.bandit
+						cfg: rcfg
+						gs_mtp_ride: false
+						gs_union: false
+						matched: sm.matched
+						n_replay_rows: replay_n
+						total_rows: dec_n
+						replay_cap: j.bandit.cap
+						replay_streak: j.bandit.streak
+						replay_ramp_cap: cfg.replay_ramp_cap
+						replay_relax_veto: cfg.replay_relax_veto
+						replay_batch_cap: cfg.replay_batch_cap
+						replay_skip_mtp: cfg.replay_skip_mtp
+						suffix_policy_active: policy_ok
 					}
-					if j.reserved_pages > 0 {
-						rem_res := j.reserved_pages * ps - j.seq_len
-						if rem_res < cap_d {
-							cap_d = rem_res
+					peel_mtp := if s.forward_fn != none { j.last_mtp_tokens } else { []u32{} }
+					merged_peel := draft.merge_drafts(peel_mtp, []u32{}, sm.draft, peel_state)
+					if merged_peel.used_replay && merged_peel.tokens.len > 0 {
+						draft_tokens = merged_peel.tokens
+						used_replay = true
+						draft_source = merged_peel.source
+						replay_matched = sm.matched
+						mut cap_d := j.max_new_tokens - j.generated_tokens
+						rem_ctx := ctx_limit - j.seq_len
+						if rem_ctx < cap_d {
+							cap_d = rem_ctx
 						}
-					}
-					if cap_d < 0 {
-						cap_d = 0
-					}
-					if draft_tokens.len > cap_d {
-						draft_tokens = draft_tokens[..cap_d]
+						if j.reserved_pages > 0 {
+							rem_res := j.reserved_pages * ps - j.seq_len
+							if rem_res < cap_d {
+								cap_d = rem_res
+							}
+						}
+						if cap_d < 0 {
+							cap_d = 0
+						}
+						if draft_tokens.len > cap_d {
+							draft_tokens = draft_tokens[..cap_d]
+						}
 					}
 				}
 			}
@@ -1869,12 +2120,16 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
 				}
 				if sm.matched < cfg.hybrid_tokens {
-					sm = j.sam.match_suffix_sam_tiled(cfg.hybrid_tokens, rcfg.max_tokens)
+					sm = j.sam.match_suffix_sam_tiled_seeded(cfg.hybrid_tokens, rcfg.max_tokens)
 				}
 				if sm.matched < cfg.hybrid_tokens {
 					sm = j.suffix_idx.match_fast(j.tokens, rcfg.max_tokens)
+					if sm.matched >= cfg.hybrid_tokens && sm.match_pos >= 0 {
+						j.sam.seed_follow(sm.match_pos)
+					}
 				}
 			}
+			replay_matched = sm.matched
 			mtp_cand := if skip_mtp || job_bypass_mtp {
 				[]u32{}
 			} else if s.forward_fn != none {
@@ -1902,6 +2157,12 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					gs_cand = raw_gs.clone()
 				}
 			}
+			suffix_w := if sm.matched >= cfg.hybrid_tokens {
+				j.bandit.target_width(rcfg, sm.matched, replay_n, dec_n)
+			} else {
+				0
+			}
+			policy_ok := suffix_w > 0 && s.spec_ctrl.should_select_suffix(sm.matched, suffix_w, dec_n)
 			row_state := draft.RowDraftState{
 				row_id: idx
 				bandit: j.bandit
@@ -1917,6 +2178,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				replay_relax_veto: cfg.replay_relax_veto
 				replay_batch_cap: cfg.replay_batch_cap
 				replay_skip_mtp: cfg.replay_skip_mtp
+				suffix_policy_active: policy_ok
 			}
 			merged := draft.merge_drafts(mtp_cand, gs_cand, sm.draft, row_state)
 			draft_tokens = merged.tokens
@@ -2033,6 +2295,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			used_replay: used_replay
 			draft_source: draft_source
 			proposed: proposed
+			matched: replay_matched
 			use_partial: use_partial
 			input: inp
 			eligible: eligible
@@ -2225,9 +2488,13 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			}
 			if used_replay {
 				j.bandit.observe(rcfg, proposed, accepted)
+				j.sam.commit_follow(accepted)
+				if j.temperature != 0 {
+					s.spec_ctrl.observe_suffix(p.matched, proposed, accepted)
+				}
 			} else {
-				j.bandit.streak = 0
-				j.bandit.replay_streak = 0
+				j.bandit.reset_non_replay(cfg.hybrid_tokens)
+				j.sam.commit_follow(0)
 				if s.adapt_k_enabled {
 					max_k := if cfg.mtp_draft_tokens > 0 {
 						if cfg.mtp_draft_tokens > 8 { 8 } else { cfg.mtp_draft_tokens }
@@ -2250,10 +2517,27 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				}
 				obs_ms := if s.last_step_ms > 0.0 { f64(s.last_step_ms) } else { 10.0 }
 				s.spec_ctrl.observe(obs_policy, proposed, accepted, obs_ms)
+				if s.cohort_bandit.arms.len > 0 {
+					ctx_x := [
+						1.0,
+						f64(dec_n) / 8.0,
+						f64(j.seq_len) / 4096.0,
+						f64(accepted) / f64(proposed),
+					]!
+					cf_n := s.cohort_bandit.observe_counterfactual_narrow_blocks(ctx_x, proposed,
+						accepted, obs_ms)
+					s.counterfactual_evals += u64(cf_n)
+					if s.accept_drift.max_window >= 4 {
+						drifted := s.accept_drift.observe(f64(accepted) / f64(proposed)) or { false }
+						if drifted {
+							s.cohort_bandit.reset_all()
+						}
+					}
+				}
 			}
 		} else {
-			j.bandit.streak = 0
-			j.bandit.replay_streak = 0
+			j.bandit.reset_non_replay(cfg.hybrid_tokens)
+			j.sam.commit_follow(0)
 			if j.temperature != 0 && s.last_step_ms > 0.0 {
 				s.spec_ctrl.observe(.plain, 0, 0, f64(s.last_step_ms))
 			}
@@ -2325,6 +2609,16 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 	s.time_share.record_step(prefill_ns, decode_ns)
 	step_ms := f32(step_now - step_t0) / f32(1e6)
 	s.last_step_ms = step_ms
+	if s.cohort_fair_enabled && (prefill_toks_step > 0 || decode_toks_step > 0) {
+		demand_rate := f64(pre_ids.len + dec_n)
+		cap_rate := f64(if decode_toks_step + prefill_toks_step / 64 > 0 {
+			decode_toks_step + prefill_toks_step / 64
+		} else {
+			1
+		})
+		dt := if step_ms > 0.001 { f64(step_ms) * 0.001 } else { 0.01 }
+		_ = s.service_price.observe(demand_rate, cap_rate, dt) or { s.service_price.price() }
+	}
 	_ = total_proposed_step
 	return outputs
 }

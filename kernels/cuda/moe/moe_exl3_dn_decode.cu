@@ -1,6 +1,81 @@
 #include "moe/moe_common.cuh"
+#include <mutex>
 
 namespace {
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ uint32_t moe_dn_pdl_prefetch_u4(const uint32_t* ptr, uint64_t l2_pol) {
+    uint4 v;
+#if ES_USE_L2_CACHE_HINT
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(static_cast<unsigned long long>(l2_pol))
+        : "memory");
+#else
+    (void)l2_pol;
+    asm volatile(
+        "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr)
+        : "memory");
+#endif
+    uint32_t tag = (v.x ^ v.y) ^ (v.z ^ v.w);
+    asm volatile("" : "+r"(tag) :: "memory");
+    return tag;
+}
+#endif
+
+static float* get_dn_det_scratch(size_t need_floats, cudaStream_t stream) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    static std::mutex mu;
+    static float* ptrs[16] = {};
+    static size_t caps[16] = {};
+    std::lock_guard<std::mutex> lock(mu);
+    if (caps[dev] >= need_floats && ptrs[dev] != nullptr) {
+        return ptrs[dev];
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    if (ptrs[dev] != nullptr) {
+        cudaFree(ptrs[dev]);
+        ptrs[dev] = nullptr;
+        caps[dev] = 0;
+    }
+    size_t alloc_floats = need_floats < 131072u ? 131072u : need_floats;
+    float* p = nullptr;
+    if (cudaMalloc(&p, alloc_floats * sizeof(float)) != cudaSuccess) {
+        return nullptr;
+    }
+    ptrs[dev] = p;
+    caps[dev] = alloc_floats;
+    return p;
+}
+
+__global__ __launch_bounds__(128)
+void moe_dn_det_reduce_to_f32_kernel(
+    const float* __restrict__ det_partials,
+    float* __restrict__ out_f32,
+    int32_t hidden_dim,
+    int32_t dn_nchunks,
+    int32_t total_contributors)
+{
+    const int nb = (int)blockIdx.x;
+    const int r = (int)blockIdx.y;
+    const int col = nb * 128 + (int)threadIdx.x;
+    if (col >= hidden_dim) return;
+
+    const int64_t chunk_base = ((int64_t)r * dn_nchunks + nb) * total_contributors * 128 + (int)threadIdx.x;
+    float sum = 0.0f;
+    for (int c = 0; c < total_contributors; ++c) {
+        sum += __ldcg(det_partials + chunk_base + (int64_t)c * 128);
+    }
+    out_f32[(int64_t)r * hidden_dim + col] = sum;
+}
 
 template <int cb, bool HALF_H2 = false, bool EVICT_FIRST = false>
 __device__ __forceinline__ void moe_dn_b3_wnt8_pipelined(
@@ -103,7 +178,7 @@ __device__ __forceinline__ void moe_dn_b3_wnt8_pipelined(
 }
 
 template <int bits, int cb, int SPLIT_K = 1, bool EVICT_FIRST = false>
-__global__ __launch_bounds__(256, (bits == 5 || bits == 3 || (cb == 0 && (bits == 0 || bits == 2))) ? 2 : 3)
+__global__ __launch_bounds__(256, (bits == 0 || bits == 3) ? 1 : ((bits == 5 || bits == 2) ? 2 : 3))
 void moe_exl3_down_accum_kernel(
     const half* __restrict__ act_buf,
     const int32_t* __restrict__ d_expert_ids,
@@ -124,6 +199,7 @@ void moe_exl3_down_accum_kernel(
     constexpr int WNT = 8;
     constexpr int CHUNK_K = 640;
     [[maybe_unused]] constexpr int TILE_U32 = 8 * bits;
+    (void)out_f32;
 
     const int nb = (int)blockIdx.x;
     const int k = (int)blockIdx.y;
@@ -146,20 +222,45 @@ void moe_exl3_down_accum_kernel(
         if (k_end > inter_dim) k_end = inter_dim;
     }
 
-    const bool use_det = (det_partials != nullptr && fused_out_f16 != nullptr && done_counters != nullptr);
     const int total_contributors = top_k * SPLIT_K;
     const int contrib_idx = k * SPLIT_K + sk;
+    const int dn_nchunks = (hidden_dim + 127) >> 7;
 
     __shared__ half2 sh_x[CHUNK_K / 2];
     __shared__ float sh_red[WK][128];
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    [[maybe_unused]] uint32_t pf_tag = 0u;
+    {
+        const uint32_t* pf_ptr = (const uint32_t*)d_down_trellis[0];
+        if (pf_ptr != nullptr && (((uintptr_t)pf_ptr) & 15u) == 0u &&
+            (bits > 0 || d_down_bpw != nullptr)) {
+            const int pf_bpw = (bits > 0) ? bits : (int)d_down_bpw[0];
+            const size_t tile_u32 = (size_t)(8 * pf_bpw);
+            const size_t total_u4 = ((size_t)(inter_dim >> 4) * (size_t)ntiles * tile_u32) >> 2;
+            const size_t base_u4 = (((size_t)((k_start >> 4) + warp) * (size_t)ntiles + (size_t)nt_base) * tile_u32) >> 2;
+            const size_t idx_u4 = base_u4 + (size_t)lane;
+            if (idx_u4 < total_u4) {
+                pf_tag = moe_dn_pdl_prefetch_u4(pf_ptr + (idx_u4 << 2), es_evict_first_policy());
+            }
+        }
+    }
+#endif
+
     es_internal::es_pdl_wait();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (__builtin_expect(hidden_dim < 0, 0)) {
+        det_partials[threadIdx.x] = __uint_as_float(pf_tag);
+    }
+#endif
 
     int32_t eid = d_expert_ids[rk_idx];
     float rw = d_weights[rk_idx];
     const bool active = (eid >= 0 && rw != 0.0f);
-    if (!active && !fused_out_f16) {
-        es_internal::es_pdl_trigger_block();
+    if (!active && !fused_out_f16 && det_partials == nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
         return;
     }
 
@@ -284,71 +385,39 @@ void moe_exl3_down_accum_kernel(
             const int n0 = nb * 128;
             float dv[4];
             moe_finalize_svh_warp(sh_red, d_svh, n0, lane, dv);
-            if (use_det) {
-                const int dn_nchunks = (hidden_dim + 127) >> 7;
-                const int64_t slot_off = (((int64_t)r * dn_nchunks + nb) * total_contributors + contrib_idx) * 128;
-                if (n0 + 128 <= hidden_dim) {
-                    float* p_slot = det_partials + slot_off + lane * 4;
-                    *reinterpret_cast<float4*>(p_slot) = make_float4(
-                        rw_out * dv[0], rw_out * dv[1], rw_out * dv[2], rw_out * dv[3]);
-                } else {
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        int col = n0 + lane * 4 + c;
-                        if (col < hidden_dim) {
-                            det_partials[slot_off + lane * 4 + c] = rw_out * dv[c];
-                        }
-                    }
-                }
+            const int64_t slot_off = (((int64_t)r * dn_nchunks + nb) * total_contributors + contrib_idx) * 128;
+            if (n0 + 128 <= hidden_dim) {
+                float* p_slot = det_partials + slot_off + lane * 4;
+                *reinterpret_cast<float4*>(p_slot) = make_float4(
+                    rw_out * dv[0], rw_out * dv[1], rw_out * dv[2], rw_out * dv[3]);
             } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-                if (n0 + 128 <= hidden_dim) {
-                    float* dp = &out_f32[(int64_t)r * hidden_dim + n0 + lane * 4];
-                    float a0 = rw_out * dv[0];
-                    float a1 = rw_out * dv[1];
-                    float a2 = rw_out * dv[2];
-                    float a3 = rw_out * dv[3];
-                    asm volatile(
-                        "red.global.add.v4.f32 [%0], {%1, %2, %3, %4};\n"
-                        :: "l"(dp), "f"(a0), "f"(a1), "f"(a2), "f"(a3)
-                        : "memory");
-                } else {
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        int col = n0 + lane * 4 + c;
-                        if (col < hidden_dim) {
-                            atomicAdd(&out_f32[(int64_t)r * hidden_dim + col], rw_out * dv[c]);
-                        }
-                    }
-                }
-#else
-                #pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    int col = n0 + lane * 4 + c;
-                    if (col < hidden_dim) {
-                        atomicAdd(&out_f32[(int64_t)r * hidden_dim + col], rw_out * dv[c]);
-                    }
-                }
-#endif
+                const int c0 = n0 + lane * 4;
+                if (c0 + 0 < hidden_dim) det_partials[slot_off + lane * 4 + 0] = rw_out * dv[0];
+                if (c0 + 1 < hidden_dim) det_partials[slot_off + lane * 4 + 1] = rw_out * dv[1];
+                if (c0 + 2 < hidden_dim) det_partials[slot_off + lane * 4 + 2] = rw_out * dv[2];
+                if (c0 + 3 < hidden_dim) det_partials[slot_off + lane * 4 + 3] = rw_out * dv[3];
             }
         }
-    } else if (use_det && warp == 0) {
+    } else if (warp == 0) {
         const int n0 = nb * 128;
-        const int dn_nchunks = (hidden_dim + 127) >> 7;
         const int64_t slot_off = (((int64_t)r * dn_nchunks + nb) * total_contributors + contrib_idx) * 128;
         if (n0 + 128 <= hidden_dim) {
             float* p_slot = det_partials + slot_off + lane * 4;
             *reinterpret_cast<float4*>(p_slot) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         } else {
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                int col = n0 + lane * 4 + c;
-                if (col < hidden_dim) {
-                    det_partials[slot_off + lane * 4 + c] = 0.0f;
-                }
-            }
+            const int c0 = n0 + lane * 4;
+            if (c0 + 0 < hidden_dim) det_partials[slot_off + lane * 4 + 0] = 0.0f;
+            if (c0 + 1 < hidden_dim) det_partials[slot_off + lane * 4 + 1] = 0.0f;
+            if (c0 + 2 < hidden_dim) det_partials[slot_off + lane * 4 + 2] = 0.0f;
+            if (c0 + 3 < hidden_dim) det_partials[slot_off + lane * 4 + 3] = 0.0f;
         }
     }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 
     if (fused_out_f16 != nullptr && done_counters != nullptr) {
         if (warp == 0) {
@@ -362,81 +431,42 @@ void moe_exl3_down_accum_kernel(
             }
             const bool is_last = (__shfl_sync(0xFFFFFFFFu, arrived, 0) == total_contributors - 1);
             if (is_last) {
-                if (use_det) {
-                    const int dn_nchunks = (hidden_dim + 127) >> 7;
-                    const int64_t chunk_base = ((int64_t)r * dn_nchunks + nb) * total_contributors * 128 + lane * 4;
-                    if (n0 + 128 <= hidden_dim) {
-                        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        for (int c = 0; c < total_contributors; ++c) {
-                            const float4 v = __ldcg(reinterpret_cast<const float4*>(
-                                det_partials + chunk_base + (int64_t)c * 128));
-                            acc.x += v.x;
-                            acc.y += v.y;
-                            acc.z += v.z;
-                            acc.w += v.w;
-                        }
-                        es_half4 h;
-                        h.x = __floats2half2_rn(acc.x, acc.y);
-                        h.y = __floats2half2_rn(acc.z, acc.w);
-                        es_store_128_half_warp(&fused_out_f16[(int64_t)r * hidden_dim + n0], h, lane);
-                    } else if (n0 + lane * 4 < hidden_dim) {
-                        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        for (int c = 0; c < total_contributors; ++c) {
-                            const float* src = det_partials + chunk_base + (int64_t)c * 128;
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                if (n0 + lane * 4 + j < hidden_dim) {
-                                    acc[j] += __ldcg(src + j);
-                                }
-                            }
-                        }
-                        half* dst = &fused_out_f16[(int64_t)r * hidden_dim + n0 + lane * 4];
-                        if (n0 + lane * 4 + 4 <= hidden_dim && ((((uintptr_t)dst) & 7) == 0)) {
-                            es_half4 h;
-                            h.x = __floats2half2_rn(acc[0], acc[1]);
-                            h.y = __floats2half2_rn(acc[2], acc[3]);
-                            *reinterpret_cast<es_half4*>(dst) = h;
-                        } else {
-                            #pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                if (n0 + lane * 4 + j < hidden_dim) {
-                                    dst[j] = __float2half_rn(acc[j]);
-                                }
-                            }
-                        }
+                const int64_t chunk_base = ((int64_t)r * dn_nchunks + nb) * total_contributors * 128 + lane * 4;
+                if (n0 + 128 <= hidden_dim) {
+                    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    for (int c = 0; c < total_contributors; ++c) {
+                        const float4 v = __ldcg(reinterpret_cast<const float4*>(
+                            det_partials + chunk_base + (int64_t)c * 128));
+                        acc.x += v.x;
+                        acc.y += v.y;
+                        acc.z += v.z;
+                        acc.w += v.w;
                     }
-                } else if (n0 + 128 <= hidden_dim) {
-                    float* p = &out_f32[(int64_t)r * hidden_dim + n0 + lane * 4];
-                    float4 v = __ldcg(reinterpret_cast<const float4*>(p));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                    asm volatile(
-                        "st.global.cg.v4.f32 [%0], {%1, %2, %3, %4};\n"
-                        :: "l"(p), "f"(0.0f), "f"(0.0f), "f"(0.0f), "f"(0.0f)
-                        : "memory");
-#else
-                    __stwt(reinterpret_cast<float4*>(p), make_float4(0.0f, 0.0f, 0.0f, 0.0f));
-#endif
                     es_half4 h;
-                    h.x = __floats2half2_rn(v.x, v.y);
-                    h.y = __floats2half2_rn(v.z, v.w);
+                    h.x = __floats2half2_rn(acc.x, acc.y);
+                    h.y = __floats2half2_rn(acc.z, acc.w);
                     es_store_128_half_warp(&fused_out_f16[(int64_t)r * hidden_dim + n0], h, lane);
                 } else if (n0 + lane * 4 < hidden_dim) {
-                    float* p = &out_f32[(int64_t)r * hidden_dim + n0 + lane * 4];
-                    float v0 = atomicExch(p + 0, 0.0f);
-                    float v1 = atomicExch(p + 1, 0.0f);
-                    float v2 = atomicExch(p + 2, 0.0f);
-                    float v3 = atomicExch(p + 3, 0.0f);
-                    half* dst = &fused_out_f16[(int64_t)r * hidden_dim + n0 + lane * 4];
-                    if ((((uintptr_t)dst) & 7) == 0) {
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    const int c0 = n0 + lane * 4;
+                    for (int c = 0; c < total_contributors; ++c) {
+                        const float* src = det_partials + chunk_base + (int64_t)c * 128;
+                        if (c0 + 0 < hidden_dim) a0 += __ldcg(src + 0);
+                        if (c0 + 1 < hidden_dim) a1 += __ldcg(src + 1);
+                        if (c0 + 2 < hidden_dim) a2 += __ldcg(src + 2);
+                        if (c0 + 3 < hidden_dim) a3 += __ldcg(src + 3);
+                    }
+                    half* dst = &fused_out_f16[(int64_t)r * hidden_dim + c0];
+                    if (c0 + 4 <= hidden_dim && ((((uintptr_t)dst) & 7) == 0)) {
                         es_half4 h;
-                        h.x = __floats2half2_rn(v0, v1);
-                        h.y = __floats2half2_rn(v2, v3);
+                        h.x = __floats2half2_rn(a0, a1);
+                        h.y = __floats2half2_rn(a2, a3);
                         *reinterpret_cast<es_half4*>(dst) = h;
                     } else {
-                        dst[0] = __float2half_rn(v0);
-                        dst[1] = __float2half_rn(v1);
-                        dst[2] = __float2half_rn(v2);
-                        dst[3] = __float2half_rn(v3);
+                        if (c0 + 0 < hidden_dim) dst[0] = __float2half_rn(a0);
+                        if (c0 + 1 < hidden_dim) dst[1] = __float2half_rn(a1);
+                        if (c0 + 2 < hidden_dim) dst[2] = __float2half_rn(a2);
+                        if (c0 + 3 < hidden_dim) dst[3] = __float2half_rn(a3);
                     }
                 }
                 __syncwarp();
@@ -448,7 +478,6 @@ void moe_exl3_down_accum_kernel(
             }
         }
     }
-    es_internal::es_pdl_trigger_block();
 }
 
 template <int bits, int cb, int SPLIT_K, bool EVICT_FIRST>
@@ -539,23 +568,42 @@ cudaError_t launch_moe_dn_decode(
         split_k = 1;
         dn_grid.z = 1;
     }
+    const int32_t dn_nchunks = (hidden_dim + 127) >> 7;
+    const int32_t rows = (split_k > 1) ? (int32_t)(dn_grid.z / (unsigned)split_k) : (int32_t)dn_grid.z;
+    const int32_t total_contributors = top_k * split_k;
+    const size_t need_det = (size_t)rows * (size_t)dn_nchunks * (size_t)total_contributors * 128u;
+    if (det_partials == nullptr) {
+        det_partials = get_dn_det_scratch(need_det, stream);
+        if (det_partials == nullptr) {
+            return cudaErrorMemoryAllocation;
+        }
+    }
+
+    cudaError_t err = cudaErrorInvalidValue;
     if (split_k == 2) {
         switch (cb) {
-            case 0: return launch_moe_dn_decode_cb<0, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials);
-            case 1: return launch_moe_dn_decode_cb<1, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials);
-            case 2: return launch_moe_dn_decode_cb<2, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials);
+            case 0: err = launch_moe_dn_decode_cb<0, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
+            case 1: err = launch_moe_dn_decode_cb<1, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
+            case 2: err = launch_moe_dn_decode_cb<2, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
             default: return cudaErrorInvalidValue;
         }
-    }
-    if (split_k == 1) {
+    } else if (split_k == 1) {
         switch (cb) {
-            case 0: return launch_moe_dn_decode_cb<0, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials);
-            case 1: return launch_moe_dn_decode_cb<1, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials);
-            case 2: return launch_moe_dn_decode_cb<2, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials);
+            case 0: err = launch_moe_dn_decode_cb<0, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
+            case 1: err = launch_moe_dn_decode_cb<1, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
+            case 2: err = launch_moe_dn_decode_cb<2, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
             default: return cudaErrorInvalidValue;
         }
     }
-    return cudaErrorInvalidValue;
+    if (err != cudaSuccess) return err;
+
+    if (fused_out_f16 == nullptr || done_counters == nullptr) {
+        dim3 red_grid((unsigned)dn_nchunks, (unsigned)rows, 1u);
+        moe_dn_det_reduce_to_f32_kernel<<<red_grid, 128, 0, stream>>>(
+            det_partials, d_out_f32, hidden_dim, dn_nchunks, total_contributors);
+        return cudaGetLastError();
+    }
+    return cudaSuccess;
 }
 
 }  // namespace es_internal

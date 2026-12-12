@@ -282,8 +282,13 @@ pub fn (m &Qwen4ExpModel) streamk_scan_step_dispatch(rows int, seq_len int, is_p
 	if dry_run || rows <= 0 || !cuda.is_cuda_enabled() {
 		return
 	}
-	_ = seq_len
-	_ = is_prefill
-	_ = dispatch_streamk_quant_wht(StreamKQuantWhtArgs{}, m.streams.compute)
-	_ = dispatch_ranked_scan_kdtree(RankedScanKdTreeArgs{}, m.streams.compute)
+	sk_mode := if m.cfg.lora_spec.len > 0 && m.cfg.kv_codec == 'streamk_lora_wht' { 1 } else { 0 }
+	scan_mode := if !is_prefill && seq_len > 0 && m.cfg.kv_codec == 'ranked_scan_kdtree' { 1 } else { 0 }
+	_ = dispatch_streamk_quant_wht(StreamKQuantWhtArgs{
+		mode: sk_mode
+		x:    m.act.normed
+	}, m.streams.compute)
+	_ = dispatch_ranked_scan_kdtree(RankedScanKdTreeArgs{
+		mode: scan_mode
+	}, m.streams.compute)
 }

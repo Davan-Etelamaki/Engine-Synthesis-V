@@ -3,6 +3,76 @@ module model
 import cuda
 import math
 import os
+import sync
+
+// MtpWindow tracks a sliding local KV anchor for the MTP draft head so
+// long-context prompts (32K-256K+) re-anchor cleanly onto the most recent
+// max_ctx/2 window instead of overflowing or disabling drafting.
+pub struct MtpWindow {
+pub:
+	max_ctx int = 32768
+pub mut:
+	pos_base       int
+	reanchor_count u64
+}
+
+pub fn new_mtp_window(max_ctx int) MtpWindow {
+	return MtpWindow{
+		max_ctx: if max_ctx > 0 { max_ctx } else { 32768 }
+	}
+}
+
+pub fn (mut w MtpWindow) reanchor_for_prompt(cur_kv_len int, needed_steps int) (int, bool) {
+	if w.max_ctx <= 0 {
+		rel := if cur_kv_len >= w.pos_base { cur_kv_len - w.pos_base } else { 0 }
+		return rel, false
+	}
+	steps := if needed_steps > 0 { needed_steps } else { 1 }
+	cur_rel := cur_kv_len - w.pos_base
+	if cur_rel + steps >= w.max_ctx {
+		keep := if w.max_ctx / 2 > 0 { w.max_ctx / 2 } else { 1 }
+		mut new_base := cur_kv_len - keep
+		if new_base < 0 {
+			new_base = 0
+		}
+		if steps < w.max_ctx {
+			min_base := cur_kv_len + steps - (w.max_ctx - 1)
+			if min_base > new_base {
+				new_base = min_base
+			}
+		}
+		w.pos_base = new_base
+		w.reanchor_count++
+		mut anchored := cur_kv_len - w.pos_base
+		if anchored < 0 {
+			anchored = 0
+		}
+		if anchored >= w.max_ctx {
+			anchored = w.max_ctx - 1
+		}
+		return anchored, true
+	}
+	mut rel := cur_rel
+	if rel < 0 {
+		rel = 0
+	}
+	return rel, false
+}
+
+pub fn (w &MtpWindow) local_kv_pos(abs_kv_pos int) int {
+	mut rel := abs_kv_pos - w.pos_base
+	if rel < 0 {
+		rel = 0
+	}
+	if w.max_ctx > 0 && rel >= w.max_ctx {
+		rel = w.max_ctx - 1
+	}
+	return rel
+}
+
+pub fn (mut w MtpWindow) reset() {
+	w.pos_base = 0
+}
 
 struct MtpHotBlocksCache {
 mut:
@@ -567,6 +637,12 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	mut mtp_pos := []i32{len: bsz}
 	mut mtp_len := []i32{len: bsz}
 	slot_max_kv := m.mtp_max_kv_slots_for(slot)
+	mut mtp_win := new_mtp_window(slot_max_kv)
+	effective_kv_base, _ := if slot_max_kv > 0 {
+		mtp_win.reanchor_for_prompt(cur_kv_len, num_drafts)
+	} else {
+		cur_kv_len, false
+	}
 	if is_full_mtp {
 		if m.mtp_head.d_tok_buf == unsafe { nil } || m.mtp_head.tok_emb_buf == unsafe { nil } || m.act.embed_w == unsafe { nil } {
 			return error('MTP embedding buffers not initialized')
@@ -582,7 +658,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 				}
 			}
 			for s := 0; s < num_drafts; s++ {
-				mut kv_pos := cur_kv_len + s
+				mut kv_pos := effective_kv_base + s
 				if slot_max_kv > 0 && kv_pos >= slot_max_kv {
 					kv_pos = slot_max_kv - 1
 				}
@@ -602,10 +678,15 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 
 	mut wrote_drafts := false
 	mut mtp_capture_active := false
+	mut mtp_capture_locked := false
 	mut mtp_graph_disabled := false
 	defer {
 		if mtp_capture_active {
 			abort_mtp_capture(m.streams.compute)
+		}
+		if mtp_capture_locked && m.graph_runner.capture_mu != unsafe { nil } {
+			mtp_capture_locked = false
+			m.graph_runner.capture_mu.unlock()
 		}
 	}
 	for s := 0; s < num_drafts; s++ {
@@ -624,7 +705,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 				pos_src = unsafe { voidptr(&meta_i32[pos_off + s * bsz]) }
 				len_src = unsafe { voidptr(&meta_i32[len_off + s * bsz]) }
 			} else {
-				mut kv_pos := cur_kv_len + s
+				mut kv_pos := effective_kv_base + s
 				if slot_max_kv > 0 && kv_pos >= slot_max_kv {
 					kv_pos = slot_max_kv - 1
 				}
@@ -662,10 +743,23 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			// Run s == 0 un-captured so lazy device scratches initialize before graph capture.
 			mut capturing_mtp := can_mtp_graph && !m.mtp_head.step_graph_captured && s > 0
 			if capturing_mtp {
+				if m.graph_runner.capture_mu == unsafe { nil } {
+					m.graph_runner.capture_mu = sync.new_mutex()
+				}
+				m.graph_runner.capture_mu.lock()
+				mtp_capture_locked = true
+				if m.graph_runner.aux_stream != unsafe { nil } {
+					cuda.stream_synchronize(m.graph_runner.aux_stream)
+				}
+				if m.graph_runner.dma_stream != unsafe { nil } {
+					cuda.stream_synchronize(m.graph_runner.dma_stream)
+				}
 				rc_bc := cuda.stream_begin_capture(m.streams.compute)
 				if rc_bc != 0 {
 					capturing_mtp = false
 					mtp_graph_disabled = true
+					mtp_capture_locked = false
+					m.graph_runner.capture_mu.unlock()
 				} else {
 					mtp_capture_active = true
 				}
@@ -835,6 +929,10 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					mut gr := cuda.Graph(unsafe { nil })
 					mut ex := cuda.GraphExec(unsafe { nil })
 					rc_ec := cuda.stream_end_capture_and_instantiate(m.streams.compute, &gr, &ex)
+					if mtp_capture_locked && m.graph_runner.capture_mu != unsafe { nil } {
+						mtp_capture_locked = false
+						m.graph_runner.capture_mu.unlock()
+					}
 					if rc_ec != 0 {
 						// Fall back to eager MTP execution on CUDA Graph capture failure instead of hard error.
 						mtp_graph_disabled = true

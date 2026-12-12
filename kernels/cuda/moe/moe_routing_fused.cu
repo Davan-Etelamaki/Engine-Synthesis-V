@@ -108,7 +108,70 @@ __global__ void moe_singleton_share_f32_kernel(
 }
 
 // ============================================================================
+// Warp-Cooperative Top-K + Softmax Helper (Zero Stack Spill)
+// Must be called by all 32 lanes of a single warp (lane = threadIdx.x & 31).
+// Mutates sh_logits[best_e] = -INFINITY for selected experts.
+// ============================================================================
+__device__ __forceinline__ void es_warp_topk_softmax_from_smem(
+    float* sh_logits,
+    int32_t* sh_top_ids,
+    float* sh_top_vals,
+    int32_t* dst_ids,
+    float* dst_wts,
+    int32_t num_experts,
+    int32_t top_k,
+    int lane)
+{
+    const int k_lim = top_k < 32 ? top_k : 32;
+    for (int k = 0; k < k_lim; ++k) {
+        float best_v = -1e30f;
+        int32_t best_e = -1;
+        for (int e = lane; e < num_experts; e += 32) {
+            float v = sh_logits[e];
+            if (v > best_v || (v == best_v && (best_e < 0 || e < best_e))) {
+                best_v = v;
+                best_e = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+            if (oe >= 0 && (best_e < 0 || ov > best_v || (ov == best_v && oe < best_e))) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            sh_top_ids[k] = best_e;
+            sh_top_vals[k] = best_v;
+            if (best_e >= 0) {
+                sh_logits[best_e] = -INFINITY;
+            }
+        }
+        __syncwarp();
+    }
+
+    const float mx = sh_top_vals[0];
+    float p = 0.0f;
+    if (lane < k_lim && sh_top_ids[lane] >= 0) {
+        p = expf(sh_top_vals[lane] - mx);
+    }
+    float sum = p;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    }
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    if (lane < k_lim) {
+        dst_ids[lane] = sh_top_ids[lane];
+        dst_wts[lane] = p * inv;
+    }
+}
+
+// ============================================================================
 // Cache-Conditioned MoE Routing, Soft-Route Post-Pass, & Expert-Keep
+// One warp per row (4 warps / 128 threads per CTA), zero local stack arrays.
 // ============================================================================
 __global__ void moe_route_prior_soft_keep_f32_kernel(
     const float* __restrict__ router_logits,
@@ -123,58 +186,73 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
     float soft_route_thresh,
     int32_t keep_top_m)
 {
-    const int r = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    constexpr int WARPS = 4;
+    constexpr int MAX_K = 32;
+    __shared__ int32_t sh_ids[WARPS][MAX_K];
+    __shared__ float sh_vals[WARPS][MAX_K];
+    __shared__ float sh_probs[WARPS][MAX_K];
+
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const int r = (int)blockIdx.x * WARPS + warp;
     if (r >= rows) return;
 
     const float* logits = router_logits + (int64_t)r * num_experts;
     int32_t* dst_ids = out_expert_ids + (int64_t)r * top_k;
     float* dst_wts = out_weights + (int64_t)r * top_k;
-
-    constexpr int MAX_K = 32;
-    int32_t ids[MAX_K];
-    float vals[MAX_K];
     const int k_lim = top_k < MAX_K ? top_k : MAX_K;
 
-    // 1. Top-K over cache-conditioned logits
+    // 1. Warp-cooperative top-K over cache-conditioned logits
     for (int k = 0; k < k_lim; ++k) {
-        ids[k] = -1;
-        vals[k] = -1e30f;
-    }
-
-    for (int e = 0; e < num_experts; ++e) {
-        float v = logits[e];
-        if (resident_mask && resident_mask[e]) v += resident_bonus;
-        if (prior_bias) v += prior_bias[e];
-
-        // Insert into sorted descending top-k with deterministic smaller-id tie-break
-        int pos = -1;
-        for (int k = 0; k < k_lim; ++k) {
-            if (v > vals[k] || (v == vals[k] && (ids[k] < 0 || e < ids[k]))) {
-                pos = k;
-                break;
+        float best_v = -1e30f;
+        int32_t best_e = -1;
+        for (int e = lane; e < num_experts; e += 32) {
+            bool used = false;
+            for (int j = 0; j < k; ++j) {
+                if (sh_ids[warp][j] == e) {
+                    used = true;
+                    break;
+                }
+            }
+            if (used) continue;
+            float v = logits[e];
+            if (resident_mask && resident_mask[e]) v += resident_bonus;
+            if (prior_bias) v += prior_bias[e];
+            if (v > best_v || (v == best_v && (best_e < 0 || e < best_e))) {
+                best_v = v;
+                best_e = e;
             }
         }
-        if (pos >= 0) {
-            for (int j = k_lim - 1; j > pos; --j) {
-                vals[j] = vals[j - 1];
-                ids[j] = ids[j - 1];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+            if (oe >= 0 && (best_e < 0 || ov > best_v || (ov == best_v && oe < best_e))) {
+                best_v = ov;
+                best_e = oe;
             }
-            vals[pos] = v;
-            ids[pos] = e;
         }
+        if (lane == 0) {
+            sh_ids[warp][k] = best_e;
+            sh_vals[warp][k] = best_v;
+        }
+        __syncwarp();
     }
 
-    // 2. Softmax over selected top-k
-    float max_v = vals[0];
-    float sum_exp = 0.0f;
-    float probs[MAX_K];
-    for (int k = 0; k < k_lim; ++k) {
-        probs[k] = (ids[k] >= 0) ? expf(vals[k] - max_v) : 0.0f;
-        sum_exp += probs[k];
-    }
-    float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
-    for (int k = 0; k < k_lim; ++k) {
-        probs[k] *= inv_sum;
+    // 2. Warp-cooperative softmax over selected top-k
+    {
+        const float max_v = sh_vals[warp][0];
+        float p = (lane < k_lim && sh_ids[warp][lane] >= 0) ? expf(sh_vals[warp][lane] - max_v) : 0.0f;
+        float sum_exp = p;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_exp += __shfl_xor_sync(0xFFFFFFFFu, sum_exp, off);
+        }
+        const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        if (lane < k_lim) {
+            sh_probs[warp][lane] = p * inv_sum;
+        }
+        __syncwarp();
     }
 
     // 3. Soft-route post-pass + expert-keep:
@@ -182,20 +260,23 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
     // Slots [keep_top_m, k_lim) that are non-resident and have prob < soft_route_thresh
     // may be swapped to the highest-scoring resident expert not already selected.
     if (resident_mask && soft_route_thresh > 0.0f) {
-        int m_keep = keep_top_m < 0 ? 0 : (keep_top_m > k_lim ? k_lim : keep_top_m);
+        const int m_keep = keep_top_m < 0 ? 0 : (keep_top_m > k_lim ? k_lim : keep_top_m);
         bool swapped = false;
         for (int k = m_keep; k < k_lim; ++k) {
-            int32_t eid = ids[k];
+            const int32_t eid = sh_ids[warp][k];
             if (eid < 0 || resident_mask[eid]) continue;
-            if (probs[k] >= soft_route_thresh) continue;
+            if (sh_probs[warp][k] >= soft_route_thresh) continue;
 
             float best_rv = -1e30f;
             int32_t best_re = -1;
-            for (int e = 0; e < num_experts; ++e) {
+            for (int e = lane; e < num_experts; e += 32) {
                 if (!resident_mask[e]) continue;
                 bool used = false;
                 for (int j = 0; j < k_lim; ++j) {
-                    if (ids[j] == e) { used = true; break; }
+                    if (sh_ids[warp][j] == e) {
+                        used = true;
+                        break;
+                    }
                 }
                 if (used) continue;
                 float v = logits[e] + resident_bonus + (prior_bias ? prior_bias[e] : 0.0f);
@@ -204,30 +285,47 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
                     best_re = e;
                 }
             }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, best_rv, off);
+                int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, best_re, off);
+                if (oe >= 0 && (best_re < 0 || ov > best_rv || (ov == best_rv && oe < best_re))) {
+                    best_rv = ov;
+                    best_re = oe;
+                }
+            }
             if (best_re >= 0) {
-                ids[k] = best_re;
-                vals[k] = best_rv;
+                if (lane == 0) {
+                    sh_ids[warp][k] = best_re;
+                    sh_vals[warp][k] = best_rv;
+                }
                 swapped = true;
+                __syncwarp();
             }
         }
         if (swapped) {
-            float mx = -1e30f;
-            for (int k = 0; k < k_lim; ++k) {
-                if (ids[k] >= 0 && vals[k] > mx) mx = vals[k];
+            float mx = (lane < k_lim && sh_ids[warp][lane] >= 0) ? sh_vals[warp][lane] : -1e30f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
             }
-            float se = 0.0f;
-            for (int k = 0; k < k_lim; ++k) {
-                probs[k] = (ids[k] >= 0) ? expf(vals[k] - mx) : 0.0f;
-                se += probs[k];
+            float p = (lane < k_lim && sh_ids[warp][lane] >= 0) ? expf(sh_vals[warp][lane] - mx) : 0.0f;
+            float se = p;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                se += __shfl_xor_sync(0xFFFFFFFFu, se, off);
             }
-            float is = (se > 0.0f) ? (1.0f / se) : 0.0f;
-            for (int k = 0; k < k_lim; ++k) probs[k] *= is;
+            const float is = (se > 0.0f) ? (1.0f / se) : 0.0f;
+            if (lane < k_lim) {
+                sh_probs[warp][lane] = p * is;
+            }
+            __syncwarp();
         }
     }
 
-    for (int k = 0; k < k_lim; ++k) {
-        dst_ids[k] = ids[k];
-        dst_wts[k] = probs[k];
+    if (lane < k_lim) {
+        dst_ids[lane] = sh_ids[warp][lane];
+        dst_wts[lane] = sh_probs[warp][lane];
     }
 }
 
@@ -337,44 +435,14 @@ __global__ void moe_fused_router_shared_gu_kernel(
         }
         __syncthreads();
 
-        if (threadIdx.x == 0) {
-            constexpr int MAX_K = 32;
-            int32_t ids[MAX_K];
-            float vals[MAX_K];
-            int k_lim = top_k < MAX_K ? top_k : MAX_K;
-            for (int k = 0; k < k_lim; ++k) { ids[k] = -1; vals[k] = -1e30f; }
-
-            for (int e = 0; e < num_experts; ++e) {
-                float v = sh_logits[e];
-                int pos = -1;
-                for (int k = 0; k < k_lim; ++k) {
-                    if (v > vals[k] || (v == vals[k] && (ids[k] < 0 || e < ids[k]))) {
-                        pos = k;
-                        break;
-                    }
-                }
-                if (pos >= 0) {
-                    for (int j = k_lim - 1; j > pos; --j) {
-                        vals[j] = vals[j - 1];
-                        ids[j] = ids[j - 1];
-                    }
-                    vals[pos] = v;
-                    ids[pos] = e;
-                }
-            }
-            float mx = vals[0];
-            float sum = 0.0f;
-            for (int k = 0; k < k_lim; ++k) {
-                vals[k] = (ids[k] >= 0) ? expf(vals[k] - mx) : 0.0f;
-                sum += vals[k];
-            }
-            float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
-            int32_t* dst_ids = out_expert_ids + (int64_t)row * top_k;
-            float* dst_wts = out_expert_weights + (int64_t)row * top_k;
-            for (int k = 0; k < k_lim; ++k) {
-                dst_ids[k] = ids[k];
-                dst_wts[k] = vals[k] * inv;
-            }
+        if (warp == 0) {
+            __shared__ int32_t sh_top_ids[32];
+            __shared__ float sh_top_vals[32];
+            es_warp_topk_softmax_from_smem(
+                sh_logits, sh_top_ids, sh_top_vals,
+                out_expert_ids + (int64_t)row * top_k,
+                out_expert_weights + (int64_t)row * top_k,
+                num_experts, top_k, lane);
         }
         return;
     }
@@ -590,45 +658,14 @@ __global__ void moe_cluster_router_dsmem_f16_kernel(
         __syncthreads();
 #endif
 
-        if (threadIdx.x == 0) {
-            constexpr int MAX_K = 32;
-            int32_t ids[MAX_K];
-            float vals[MAX_K];
-            const int k_lim = top_k < MAX_K ? top_k : MAX_K;
-            for (int k = 0; k < k_lim; ++k) { ids[k] = -1; vals[k] = -1e30f; }
-
-            for (int e = 0; e < num_experts; ++e) {
-                float v = sh_partial[e];
-                int pos = -1;
-                for (int k = 0; k < k_lim; ++k) {
-                    if (v > vals[k] || (v == vals[k] && (ids[k] < 0 || e < ids[k]))) {
-                        pos = k;
-                        break;
-                    }
-                }
-                if (pos >= 0) {
-                    for (int j = k_lim - 1; j > pos; --j) {
-                        vals[j] = vals[j - 1];
-                        ids[j] = ids[j - 1];
-                    }
-                    vals[pos] = v;
-                    ids[pos] = e;
-                }
-            }
-
-            float mx = vals[0];
-            float sum = 0.0f;
-            for (int k = 0; k < k_lim; ++k) {
-                vals[k] = (ids[k] >= 0) ? expf(vals[k] - mx) : 0.0f;
-                sum += vals[k];
-            }
-            float inv = sum > 0.0f ? (1.0f / sum) : 0.0f;
-            int32_t* dst_ids = out_expert_ids + (int64_t)row * top_k;
-            float* dst_wts = out_expert_weights + (int64_t)row * top_k;
-            for (int k = 0; k < k_lim; ++k) {
-                dst_ids[k] = ids[k];
-                dst_wts[k] = vals[k] * inv;
-            }
+        if (warp == 0) {
+            __shared__ int32_t sh_top_ids[32];
+            __shared__ float sh_top_vals[32];
+            es_warp_topk_softmax_from_smem(
+                sh_partial, sh_top_ids, sh_top_vals,
+                out_expert_ids + (int64_t)row * top_k,
+                out_expert_weights + (int64_t)row * top_k,
+                num_experts, top_k, lane);
         }
     }
 
@@ -692,7 +729,7 @@ es_status_t es_moe_route_prior_soft_keep_f32(
         return ES_ERR_INVALID_ARG;
     }
     const int threads = 128;
-    const int blocks = (rows + threads - 1) / threads;
+    const int blocks = (rows + 3) / 4;
     moe_route_prior_soft_keep_f32_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
         router_logits, resident_mask, prior_bias,
         out_expert_ids, out_weights,

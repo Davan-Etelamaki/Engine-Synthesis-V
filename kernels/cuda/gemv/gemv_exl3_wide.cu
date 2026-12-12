@@ -9,6 +9,64 @@ constexpr int32_t WIDE_SPLITK_DONE_CAP = 512;
 __device__ float g_wide_splitk_buf[WIDE_SPLITK_BUF_CAP];
 __device__ int32_t g_wide_splitk_done[WIDE_SPLITK_DONE_CAP];
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ uint32_t wide_pdl_prefetch_u4(const uint32_t* ptr, uint64_t l2_pol) {
+    uint4 v;
+#if ES_USE_L2_CACHE_HINT
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(static_cast<unsigned long long>(l2_pol))
+        : "memory");
+#else
+    (void)l2_pol;
+    asm volatile(
+        "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr)
+        : "memory");
+#endif
+    uint32_t tag = (v.x ^ v.y) ^ (v.z ^ v.w);
+    asm volatile("" : "+r"(tag) :: "memory");
+    return tag;
+}
+#endif
+
+__device__ __forceinline__ int32_t wide_atom_add_acq_rel_gpu(int32_t* addr, int32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    int32_t old;
+    asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], %2;\n"
+                 : "=r"(old)
+                 : "l"(addr), "r"(val)
+                 : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(addr, val);
+#endif
+}
+
+__device__ __forceinline__ void wide_st_release_gpu(int32_t* addr, int32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.release.gpu.s32 [%0], %1;\n"
+                 :: "l"(addr), "r"(val)
+                 : "memory");
+#else
+    *addr = val;
+    __threadfence();
+#endif
+}
+
+__device__ __forceinline__ uint32_t wide_unpack_u4_slice(const uint4& q, int slice_idx, int lane) {
+    const int src = (slice_idx << 3) + (lane >> 2);
+    const int comp = lane & 3;
+    const uint32_t x = __shfl_sync(0xffffffffu, q.x, src);
+    const uint32_t y = __shfl_sync(0xffffffffu, q.y, src);
+    const uint32_t z = __shfl_sync(0xffffffffu, q.z, src);
+    const uint32_t w = __shfl_sync(0xffffffffu, q.w, src);
+    return (comp == 0) ? x : ((comp == 1) ? y : ((comp == 2) ? z : w));
+}
+
 // Wide NT=8 (128 cols/CTA = exact 1 FWHT-128 block) decode kernel for rows == 1:
 // Supports bits 3, 4, 5, 6, 8 with optional in-kernel atomic Split-K and fused svh FWHT-128.
 template <int bits, int cb>
@@ -29,10 +87,6 @@ void exl3_gemv_fast_wide_nt8_kernel(
     __shared__ float sh_out[128];
     [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
-#endif
-
     int32_t k_start = 0, k_end = k_dim;
     if (splitk_partials != nullptr) {
         const int sk = (int)blockIdx.y;
@@ -46,8 +100,31 @@ void exl3_gemv_fast_wide_nt8_kernel(
 
     const int nt_base = (int)blockIdx.x * 8;
     const int n0 = nt_base * 16;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        constexpr int TILE_U32 = 8 * bits;
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int ntiles = n_dim >> 4;
+        const int kt0 = (k_start >> 4) + warp;
+        if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
+            const uint32_t* bp0 = B32 + ((size_t)kt0 * ntiles + nt_base) * TILE_U32;
+            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+        }
+    }
+    cudaGridDependencySynchronize();
+#endif
+
     exl3_wide_nt8_compute<bits, cb>(
         X, B32, suh, k_dim, n_dim, nt_base, sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 
     if (splitk_partials != nullptr) {
         if ((threadIdx.x >> 5) == 0) {
@@ -61,11 +138,11 @@ void exl3_gemv_fast_wide_nt8_kernel(
             reinterpret_cast<float4*>(splitk_partials + (size_t)sk * (size_t)n_dim + n0)[lane] =
                 make_float4(v0, v1, v2, v3);
             if (splitk_done != nullptr) {
-                __threadfence();
+                __threadfence_block();
                 __syncwarp();
                 int arrived = 0;
                 if (lane == 0) {
-                    arrived = atomicAdd(&splitk_done[blockIdx.x], 1);
+                    arrived = wide_atom_add_acq_rel_gpu(&splitk_done[blockIdx.x], 1);
                 }
                 const bool is_last = (__shfl_sync(0xffffffffu, arrived, 0) == (int)gridDim.y - 1);
                 if (is_last) {
@@ -85,9 +162,8 @@ void exl3_gemv_fast_wide_nt8_kernel(
                     es_store_128_half_warp(Y + n0, outv, lane);
                     __syncwarp();
                     if (lane == 0) {
-                        atomicExch(&splitk_done[blockIdx.x], 0);
+                        wide_st_release_gpu(&splitk_done[blockIdx.x], 0);
                     }
-                    __threadfence();
                 }
             }
         }
@@ -96,9 +172,10 @@ void exl3_gemv_fast_wide_nt8_kernel(
         es_half4 outv = exl3_wide_nt8_svh_warp0(sh_out, svh, n0, lane);
         es_store_128_half_warp(Y + n0, outv, lane);
     }
-    __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
+    if (__builtin_expect(k_dim < 0, 0)) {
+        Y[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
 #endif
 }
 
@@ -136,8 +213,20 @@ void exl3_gemv_fast_wide_kernel(
     float acc0[NT] = {};
     float acc1[NT] = {};
     const uint64_t l2_pol = es_evict_first_policy();
+    const bool aligned16 = ((((uintptr_t)B32) & 15u) == 0u);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    if (warp < (k_dim >> 4) && aligned16) {
+        const uint32_t* bp0 = B32 + ((size_t)warp * ntiles + nt_base) * TILE_U32;
+        constexpr int TOTAL_U4 = (NT * TILE_U32) >> 2;
+        if (lane < TOTAL_U4) {
+            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, l2_pol);
+        }
+    }
+    if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
+        Y[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
     cudaGridDependencySynchronize();
 #endif
 
@@ -187,16 +276,50 @@ void exl3_gemv_fast_wide_kernel(
 
         auto ld_wide = [&](int step, uint32_t dst[NW]) {
             const uint32_t* tp = bp + (size_t)step * WK * slice_stride;
-            #pragma unroll
-            for (int w = 0; w < NW; ++w) {
-                if constexpr (bits == 5) {
-                    if (NT == 2 && w == 2) {
-                        dst[w] = (lane < 16) ? es_ld_evict_first_u32(tp + 64 + lane, l2_pol) : 0u;
+            if (aligned16) {
+                if constexpr (bits == 4 && NT == 4) {
+                    const uint4 q = es_ld_evict_first_u32x4(tp + lane * 4, l2_pol);
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        dst[w] = wide_unpack_u4_slice(q, w, lane);
+                    }
+                } else if constexpr (bits == 4 && NT == 2) {
+                    const uint4 q = (lane < 16)
+                        ? es_ld_evict_first_u32x4(tp + lane * 4, l2_pol)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    dst[0] = wide_unpack_u4_slice(q, 0, lane);
+                    dst[1] = wide_unpack_u4_slice(q, 1, lane);
+                } else if constexpr (bits == 5 && NT == 4) {
+                    const uint4 q0 = es_ld_evict_first_u32x4(tp + lane * 4, l2_pol);
+                    const uint4 q1 = (lane < 8)
+                        ? es_ld_evict_first_u32x4(tp + 128 + lane * 4, l2_pol)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    #pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        dst[w] = wide_unpack_u4_slice(q0, w, lane);
+                    }
+                    dst[4] = wide_unpack_u4_slice(q1, 0, lane);
+                } else {
+                    // bits == 5 && NT == 2 (80 u32s = 20 uint4s)
+                    const uint4 q0 = (lane < 20)
+                        ? es_ld_evict_first_u32x4(tp + lane * 4, l2_pol)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                    dst[0] = wide_unpack_u4_slice(q0, 0, lane);
+                    dst[1] = wide_unpack_u4_slice(q0, 1, lane);
+                    dst[2] = (lane < 16) ? wide_unpack_u4_slice(q0, 2, lane) : 0u;
+                }
+            } else {
+                #pragma unroll
+                for (int w = 0; w < NW; ++w) {
+                    if constexpr (bits == 5) {
+                        if (NT == 2 && w == 2) {
+                            dst[w] = (lane < 16) ? es_ld_evict_first_u32(tp + 64 + lane, l2_pol) : 0u;
+                        } else {
+                            dst[w] = es_ld_evict_first_u32(tp + w * 32 + lane, l2_pol);
+                        }
                     } else {
                         dst[w] = es_ld_evict_first_u32(tp + w * 32 + lane, l2_pol);
                     }
-                } else {
-                    dst[w] = es_ld_evict_first_u32(tp + w * 32 + lane, l2_pol);
                 }
             }
         };
@@ -269,6 +392,12 @@ void exl3_gemv_fast_wide_kernel(
         if (k0 + CHUNK_K < k_dim) __syncthreads();
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
+
     const int col_in_tile = lane >> 2;
     #pragma unroll
     for (int t = 0; t < NT; ++t) {
@@ -293,9 +422,6 @@ void exl3_gemv_fast_wide_kernel(
         }
         Y[(size_t)nt_base * 16 + threadIdx.x] = __float2half_rn(sum);
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
-#endif
 }
 
 // Finalize cross-CTA Split-K partials for es_gemv_exl3_had (rows == 1..8)
@@ -316,6 +442,10 @@ void exl3_splitk_finalize_svh_kernel(
     half* Y_row = Y + (size_t)row * (size_t)n_dim;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    if (svh && n0 + 128 <= n_dim && lane < 16 && ((((uintptr_t)(svh + n0)) & 15u) == 0u)) {
+        pf_tag = wide_pdl_prefetch_u4(reinterpret_cast<const uint32_t*>(svh + n0) + lane * 4, es_evict_first_policy());
+    }
     cudaGridDependencySynchronize();
 #endif
 
@@ -330,6 +460,11 @@ void exl3_splitk_finalize_svh_kernel(
             v3 += p.w;
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (lane == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
     if (svh) {
         constexpr float r_scale = 0.088388347648f;
         float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
@@ -354,7 +489,9 @@ void exl3_splitk_finalize_svh_kernel(
         ((es_half4*)(Y_row + n0))[lane] = outv;
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
+    if (__builtin_expect(n_dim < 0, 0)) {
+        Y_row[lane] = __ushort_as_half((uint16_t)pf_tag);
+    }
 #endif
 }
 
@@ -377,10 +514,6 @@ void exl3_gemv_fast_wide_mr_kernel(
     __shared__ float sh_out[128];
     [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
-#endif
-
     int32_t k_start = 0, k_end = k_dim;
     if (splitk_partials != nullptr) {
         const int sk = (int)blockIdx.y;
@@ -394,9 +527,32 @@ void exl3_gemv_fast_wide_mr_kernel(
 
     const int nt_base = (int)blockIdx.x * 8;
     const int n0 = nt_base * 16;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        constexpr int TILE_U32 = 8 * bits;
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int ntiles = n_dim >> 4;
+        const int kt0 = (k_start >> 4) + warp;
+        if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
+            const uint32_t* bp0 = B32 + ((size_t)kt0 * ntiles + nt_base) * TILE_U32;
+            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+        }
+    }
+    cudaGridDependencySynchronize();
+#endif
+
     float acc0[MAX_ROWS][8], acc1[MAX_ROWS][8];
     exl3_wide_nt8_compute_mr<bits, cb, MAX_ROWS>(
         X, B32, suh, rows, k_dim, n_dim, nt_base, sh_x, &sh_tile[0][0], acc0, acc1, k_start, k_end);
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 
     if (splitk_partials != nullptr) {
         const int sk = (int)blockIdx.y;
@@ -416,11 +572,11 @@ void exl3_gemv_fast_wide_mr_kernel(
         }
         if ((threadIdx.x >> 5) == 0 && splitk_done != nullptr) {
             const int lane = threadIdx.x & 31;
-            __threadfence();
+            __threadfence_block();
             __syncwarp();
             int arrived = 0;
             if (lane == 0) {
-                arrived = atomicAdd(&splitk_done[blockIdx.x], 1);
+                arrived = wide_atom_add_acq_rel_gpu(&splitk_done[blockIdx.x], 1);
             }
             const bool is_last = (__shfl_sync(0xffffffffu, arrived, 0) == num_sk - 1);
             if (is_last) {
@@ -442,9 +598,8 @@ void exl3_gemv_fast_wide_mr_kernel(
                 }
                 __syncwarp();
                 if (lane == 0) {
-                    atomicExch(&splitk_done[blockIdx.x], 0);
+                    wide_st_release_gpu(&splitk_done[blockIdx.x], 0);
                 }
-                __threadfence();
             }
         }
     } else {
@@ -460,9 +615,10 @@ void exl3_gemv_fast_wide_mr_kernel(
             if (r + 1 < rows) __syncthreads();
         }
     }
-    __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
+    if (__builtin_expect(k_dim < 0, 0)) {
+        Y[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
 #endif
 }
 
@@ -551,6 +707,17 @@ cudaError_t launch_exl3_fast_wide_cb(
     int32_t k_dim, int32_t n_dim, int32_t cb)
 {
     if (nt == 8) {
+        // Zero-atomic N-split wave-fill when svh == nullptr (no 128-col FWHT required).
+        if (grid.y > 1 && svh == nullptr && (bits == 4 || bits == 5)) {
+            if (grid.y >= 4) {
+                dim3 nsplit_grid(grid.x * 4u, 1u, 1u);
+                if (bits == 4) return ::launch_exl3_fast_wide_cb<4, 2>(nsplit_grid, block, stream, X, B32, suh, nullptr, Y, k_dim, n_dim, cb);
+                return ::launch_exl3_fast_wide_cb<5, 2>(nsplit_grid, block, stream, X, B32, suh, nullptr, Y, k_dim, n_dim, cb);
+            }
+            dim3 nsplit_grid(grid.x * 2u, 1u, 1u);
+            if (bits == 4) return ::launch_exl3_fast_wide_cb<4, 4>(nsplit_grid, block, stream, X, B32, suh, nullptr, Y, k_dim, n_dim, cb);
+            return ::launch_exl3_fast_wide_cb<5, 4>(nsplit_grid, block, stream, X, B32, suh, nullptr, Y, k_dim, n_dim, cb);
+        }
         float* sk_buf = nullptr;
         int32_t* sk_done = nullptr;
         if (grid.y > 1) {

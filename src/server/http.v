@@ -18,13 +18,14 @@ import tokenizer
 
 pub struct ServerOptions {
 pub mut:
-	host       string = '0.0.0.0'
-	api_key    string
-	cache_mode string = 'NVFP4'
-	dry_run    bool
-	infer_fn   ?InferenceHook
-	forward_fn ?scheduler.ForwardFn
-	model      &model.Qwen4ExpModel = unsafe { nil }
+	host        string = '0.0.0.0'
+	api_key     string
+	cache_mode  string = 'NVFP4'
+	dry_run     bool
+	infer_fn    ?InferenceHook
+	forward_fn  ?scheduler.ForwardFn
+	model       &model.Qwen4ExpModel = unsafe { nil }
+	scoped_auth substrate.ScopedApiKeyStore
 }
 
 pub struct InferenceResult {
@@ -85,10 +86,18 @@ pub mut:
 	opts      ServerOptions
 }
 
-struct TokenLogprob {
+pub struct TopLogprobEntry {
 pub:
 	token_id u32
 	logprob  f32
+}
+
+pub struct TokenLogprob {
+pub:
+	token_id   u32
+	logprob    f32
+	rank       int = 1
+	top_tokens []TopLogprobEntry
 }
 
 @[heap]
@@ -166,6 +175,13 @@ pub mut:
 	has_gbnf               bool
 	gbnf_grammar           cognition.GbnfGrammar
 	gbnf_state             cognition.GbnfState
+	gbnf_grammar_sig       u64
+	gbnf_utf8_buf          []u8
+	gbnf_pending_toks      []u32
+	has_trigger_fsm        bool
+	trigger_init_done      bool
+	trigger_fsm            cognition.TriggerGrammarFsm
+	gbnf_state_history     []cognition.GbnfState
 	has_think_ctrl         bool
 	think_ctrl             cognition.ThinkingBudgetController
 	loop_guard             cognition.OutputLoopGuard
@@ -235,6 +251,255 @@ pub fn finalize_decoded_stream_kv_policy(mut st JobForwardState, finish_reason s
 	return keep
 }
 
+// filter_draft_tokens_by_grammar walks the active GBNF grammar across `draft_tokens`
+// and returns the longest grammar-conforming prefix so speculative decoding remains
+// active during JSON schema and tool-call generation.
+pub fn filter_draft_tokens_by_grammar(g &cognition.GbnfGrammar, st cognition.GbnfState, draft_tokens []u32, vocab_strs []string) []u32 {
+	if draft_tokens.len == 0 || vocab_strs.len == 0 || st.stacks.len == 0 {
+		return []u32{}
+	}
+	mut draft_ints := []int{cap: draft_tokens.len}
+	for dt in draft_tokens {
+		draft_ints << int(dt)
+	}
+	acc, _ := g.preview_draft_tokens(st, draft_ints, vocab_strs)
+	if acc <= 0 {
+		return []u32{}
+	}
+	return draft_tokens[..acc].clone()
+}
+
+// filter_draft_tokens_by_mask keeps the leading draft prefix whose first token is
+// admitted by `mask_words` (32-bit packed vocabulary bitmask).
+pub fn filter_draft_tokens_by_mask(draft_tokens []u32, mask_words []u32) []u32 {
+	if draft_tokens.len == 0 || mask_words.len == 0 {
+		return draft_tokens.clone()
+	}
+	first := int(draft_tokens[0])
+	w_idx := first >> 5
+	bit := u32(1) << u32(first & 31)
+	if w_idx < 0 || w_idx >= mask_words.len || (mask_words[w_idx] & bit) == 0 {
+		return []u32{}
+	}
+	return draft_tokens[..1].clone()
+}
+
+// advance_gbnf_utf8_buffered feeds raw bytes into a GBNF state while holding back
+// incomplete multi-byte UTF-8 trailing sequences in `utf8_buf` across token boundaries.
+pub fn advance_gbnf_utf8_buffered(g &cognition.GbnfGrammar, mut st cognition.GbnfState, mut utf8_buf []u8, raw_bytes []u8) bool {
+	if raw_bytes.len > 0 {
+		utf8_buf << raw_bytes
+	}
+	if utf8_buf.len == 0 {
+		return true
+	}
+	complete_len := raw_utf8_complete_len(utf8_buf)
+	if complete_len == 0 {
+		return true
+	}
+	mut probe := st
+	for i := 0; i < complete_len; i++ {
+		nxt := g.advance_byte(probe, utf8_buf[i]) or {
+			utf8_buf.clear()
+			return false
+		}
+		probe = nxt
+	}
+	st = probe
+	if complete_len < utf8_buf.len {
+		utf8_buf = utf8_buf[complete_len..].clone()
+	} else {
+		utf8_buf.clear()
+	}
+	return true
+}
+
+// advance_gbnf_tokens_buffered decodes newly committed tokens with contextual
+// multi-token buffering so split multi-byte UTF-8 sequences never emit U+FFFD into
+// the GBNF parser state.
+pub fn advance_gbnf_tokens_buffered(g &cognition.GbnfGrammar, mut st cognition.GbnfState, mut pending_toks []u32, mut utf8_buf []u8, step_toks []u32, tok_opt ?tokenizer.BpeTokenizer) bool {
+	if step_toks.len == 0 {
+		return true
+	}
+	tk := tok_opt or { return true }
+	pending_toks << step_toks
+	decoded := tk.decode(pending_toks)
+	if decoded.ends_with('\uFFFD') && pending_toks.len < 4 {
+		return true
+	}
+	pending_toks.clear()
+	if decoded.len == 0 {
+		return true
+	}
+	return advance_gbnf_utf8_buffered(g, mut st, mut utf8_buf, decoded.bytes())
+}
+
+// advance_trigger_grammar_with_spec advances TriggerGrammarFsm across a speculative
+// verify step (draft_tokens, accepted, next_tok), calling trigger_fsm.rollback() on
+// speculative rejection and only feeding bytes to `g` once the trigger is engaged.
+// Returns false if the grammar rejected a committed byte.
+pub fn advance_trigger_grammar_with_spec(mut trigger_fsm cognition.TriggerGrammarFsm, g &cognition.GbnfGrammar, mut g_state cognition.GbnfState, mut state_hist []cognition.GbnfState, mut pending_toks []u32, mut utf8_buf []u8, draft_tokens []u32, accepted int, next_tok u32, tok_opt ?tokenizer.BpeTokenizer) bool {
+	// Speculatively advance across all proposed draft tokens so rollback across the
+	// trigger boundary is exact when accepted < draft_tokens.len.
+	if draft_tokens.len > 0 {
+		for dt in draft_tokens {
+			if trigger_fsm.accept_token(int(dt)) {
+				state_hist << g_state
+				if !advance_gbnf_tokens_buffered(g, mut g_state, mut pending_toks, mut utf8_buf,
+					[dt], tok_opt) {
+					// If speculative draft token would fail grammar, unwind it via rollback below.
+				}
+			}
+		}
+		rejected := draft_tokens.len - accepted
+		if rejected > 0 {
+			gr_rollbacks := trigger_fsm.rollback(rejected) or { 0 }
+			for _ in 0 .. gr_rollbacks {
+				if state_hist.len > 0 {
+					g_state = state_hist.pop()
+				}
+			}
+			if gr_rollbacks > 0 {
+				pending_toks.clear()
+				utf8_buf.clear()
+			}
+		}
+	}
+	if trigger_fsm.accept_token(int(next_tok)) {
+		state_hist << g_state
+		if state_hist.len > 64 {
+			state_hist.delete(0)
+		}
+		return advance_gbnf_tokens_buffered(g, mut g_state, mut pending_toks, mut utf8_buf,
+			[next_tok], tok_opt)
+	}
+	return true
+}
+
+// gather_prompt_logprobs_from_logits computes exact log P(prompt_ids[start_pos+k+1] | prompt_ids[0..start_pos+k])
+// and top_k highest-probability entries from per-position logits rows.
+pub fn gather_prompt_logprobs_from_logits(prompt_ids []u32, start_pos int, row_logits [][]f32, top_k int) []TokenLogprob {
+	mut out := []TokenLogprob{cap: row_logits.len + 1}
+	if start_pos == 0 && prompt_ids.len > 0 {
+		out << TokenLogprob{
+			token_id: prompt_ids[0]
+			logprob:  f32(0.0)
+			rank:     1
+		}
+	}
+	k_lim := if top_k > 0 { top_k } else { 1 }
+	for k, logits in row_logits {
+		target_pos := start_pos + k + 1
+		if target_pos >= prompt_ids.len || logits.len == 0 {
+			break
+		}
+		target_tok := prompt_ids[target_pos]
+		mut max_v := logits[0]
+		for v in logits {
+			if v > max_v {
+				max_v = v
+			}
+		}
+		mut sum_exp := f64(0.0)
+		for v in logits {
+			sum_exp += math.exp(f64(v - max_v))
+		}
+		lse := f64(max_v) + math.log(if sum_exp > 0.0 { sum_exp } else { 1.0 })
+		target_lp := if int(target_tok) >= 0 && int(target_tok) < logits.len {
+			f32(f64(logits[int(target_tok)]) - lse)
+		} else {
+			f32(-100.0)
+		}
+		mut rank := 1
+		if int(target_tok) >= 0 && int(target_tok) < logits.len {
+			t_val := logits[int(target_tok)]
+			for v in logits {
+				if v > t_val {
+					rank++
+				}
+			}
+		}
+		// Collect top_k entries descending by logit.
+		mut tops := []TopLogprobEntry{cap: k_lim}
+		mut used := map[int]bool{}
+		eff_k := if k_lim < logits.len { k_lim } else { logits.len }
+		for _ in 0 .. eff_k {
+			mut best_i := -1
+			mut best_v := f32(-1e30)
+			for i, v in logits {
+				if i !in used && v > best_v {
+					best_v = v
+					best_i = i
+				}
+			}
+			if best_i < 0 {
+				break
+			}
+			used[best_i] = true
+			tops << TopLogprobEntry{
+				token_id: u32(best_i)
+				logprob:  f32(f64(best_v) - lse)
+			}
+		}
+		out << TokenLogprob{
+			token_id:   target_tok
+			logprob:    target_lp
+			rank:       rank
+			top_tokens: tops
+		}
+	}
+	return out
+}
+
+// finalize_tool_calls_with_repair repairs parsed tool calls against offered_tools and
+// conversation tool history, and recovers truncated `<tool_call>` JSON when max_tokens
+// (`finish_reason == 'length'`) cut off the tool call mid-emission.
+pub fn finalize_tool_calls_with_repair(parsed []cognition.ParsedToolCall, raw_content string, finish_reason string, offered_tools []tokenizer.ChatTool, recent_history []string) ([]cognition.ParsedToolCall, string, bool) {
+	mut out := []cognition.ParsedToolCall{cap: parsed.len + 1}
+	mut any_repaired := false
+	for tc in parsed {
+		rep := cognition.repair_tool_call(tc, offered_tools, recent_history)
+		if rep.repaired {
+			any_repaired = true
+		}
+		out << cognition.ParsedToolCall{
+			name: rep.name
+			args: rep.args
+		}
+	}
+	mut clean_content := raw_content
+	if (finish_reason == 'length' || raw_content.contains('<tool_call>')) && raw_content.len > 0 {
+		rec_opt, tag_pos := cognition.recover_truncated_tool_call(raw_content, offered_tools,
+			recent_history)
+		if rec := rec_opt {
+			out << rec
+			any_repaired = true
+			if tag_pos >= 0 && tag_pos <= clean_content.len {
+				clean_content = clean_content[..tag_pos].trim_right(' \t\r\n')
+			}
+		}
+	}
+	return out, clean_content, any_repaired
+}
+
+// offer_reply_prefix_to_radix registers a cleanly completed reply's full token prefix
+// and KV pages back into the RadixTree prefix cache so multi-turn follow-ups hit warm KV.
+pub fn offer_reply_prefix_to_radix(mut sched scheduler.Scheduler, mut pt kv.PageTable, job_id int, full_tokens []u32, gdn_slot int, page_size int) int {
+	ps := if page_size > 0 { page_size } else { 256 }
+	if full_tokens.len < ps {
+		return 0
+	}
+	page_ids := pt.seq_pages[job_id] or { return 0 }
+	full_pages := full_tokens.len / ps
+	n_pages := if full_pages < page_ids.len { full_pages } else { page_ids.len }
+	if n_pages <= 0 {
+		return 0
+	}
+	_ = sched.radix_tree.insert_prefix_with_state(full_tokens[..n_pages * ps], page_ids[..n_pages],
+		ps, gdn_slot, 0)
+	return n_pages
+}
+
 // Compute live uncertainty signals (conf, chosen_nll) for AdaptiveThinkState from
 // bounded-vocab candidate logits (with strict `in_cand` guard) or chosen logprob.
 fn compute_live_signal_from_step(next_tok u32, cand_ids []u32, cand_logits []f32, step_logprob f32, has_logprob bool) (f32, bool, f32, bool) {
@@ -298,9 +563,11 @@ pub mut:
 	tok               ?tokenizer.BpeTokenizer
 	vocab_strs        []string
 	vocab_sig         u64
+	vocab_trie        cognition.TokenizerPrefixTree
 	stop_ids          []u32
 	compaction_secret []u8
 	opts              ServerOptions
+	scoped_auth       substrate.ScopedApiKeyStore
 	metrics           &ServerMetrics
 	fwd_state         &LiveForwardState = &LiveForwardState{}
 	s1_idem           &SystemOneIdemStore = new_system_one_idem_store()
@@ -427,6 +694,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		}
 	}
 	vocab_sig := cognition.compute_vocab_signature(vocab_strs)
+	vocab_trie := cognition.new_tokenizer_prefix_tree(vocab_strs)
 	compaction_secret := rand.bytes(32) or {
 		mut fb := []u8{len: 32}
 		mut s := u64(time.sys_mono_now()) ^ u64(0x9E3779B97F4A7C15)
@@ -539,7 +807,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			sched.set_kv_page_io_hooks(exp_fn, imp_fn)
 		}
 	}
-	sched_ptr := &sched
+	mut sched_ptr := &sched
 	if f := opts.forward_fn {
 		sched.set_forward_fn(f)
 	} else if opts.model != unsafe { nil } {
@@ -552,7 +820,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		// forward boundary, while each invocation still runs against one coherent
 		// snapshot taken at its own top (I2: knobs never tear mid-step).
 		cs_ref := &cfg_store
-		fwd := fn [mut mdl, mut pt_ref, mut fwd_state, mut metrics_ptr, mut kernel_watchdog, mut expert_heat, mut cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		mut sched_ref_fwd := sched_ptr
+		fwd := fn [mut mdl, mut pt_ref, mut sched_ref_fwd, mut fwd_state, mut metrics_ptr, mut kernel_watchdog, mut expert_heat, mut cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig, vocab_trie] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
 			// Seeded state is registered by the submitting handler thread;
 			// under the armed owner loop this read runs on the owner thread,
 			// so the map access is its own critical section (not h.mu).
@@ -588,8 +857,46 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			} else {
 				[]u32{}
 			}
-			active_mask := if !inp.is_prefill && st.has_gbnf && vocab_strs.len > 0 {
-				st.gbnf_grammar.build_allowed_bitmask(st.gbnf_state, vocab_strs)
+			if st.has_gbnf && st.gbnf_grammar_sig == 0 {
+				st.gbnf_grammar_sig = cognition.gbnf_grammar_signature(&st.gbnf_grammar)
+			}
+			if st.has_gbnf && !st.trigger_init_done {
+				st.trigger_init_done = true
+				if st.has_think_ctrl && st.think_ctrl.in_thinking {
+					mut trig_seq := []int{}
+					if tk := tok_opt {
+						for tid in tk.encode_readonly('</think>') {
+							trig_seq << int(tid)
+						}
+					}
+					if trig_seq.len > 0 {
+						if tfsm := cognition.new_trigger_grammar_fsm(trig_seq) {
+							st.trigger_fsm = tfsm
+							st.has_trigger_fsm = true
+						}
+					}
+				}
+				if !st.has_trigger_fsm {
+					st.trigger_fsm = cognition.new_trigger_grammar_always()
+					st.has_trigger_fsm = true
+				}
+			}
+			gbnf_engaged := st.has_gbnf && (!st.has_trigger_fsm || st.trigger_fsm.is_engaged())
+			active_mask := if !inp.is_prefill && gbnf_engaged && vocab_strs.len > 0 {
+				if cfg.xgrammar_cache_enabled {
+					cognition.compile_gbnf_mask_words_cached(&st.gbnf_grammar, st.gbnf_state,
+						&vocab_trie, vocab_strs, st.gbnf_grammar_sig, vocab_sig)
+				} else if vocab_trie.nodes.len > 0 {
+					forced := vocab_trie.forced_tokens_gbnf(&st.gbnf_grammar, st.gbnf_state, 1)
+					if forced.len == 1 && forced[0] >= 0 && forced[0] < vocab_strs.len {
+						cognition.single_token_bitmask_words(vocab_strs.len, forced[0])
+					} else {
+						m, _ := vocab_trie.compile_gbnf_mask_trie(&st.gbnf_grammar, st.gbnf_state)
+						m.words
+					}
+				} else {
+					st.gbnf_grammar.build_allowed_bitmask(st.gbnf_state, vocab_strs)
+				}
 			} else if !inp.is_prefill && st.has_tpl && vocab_strs.len > 0 {
 				if cfg.xgrammar_cache_enabled {
 					cognition.compile_active_mask_words_cached_sig(&st.tpl_ctrl, vocab_strs,
@@ -600,7 +907,14 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			} else {
 				[]u32{}
 			}
-			eff_draft_tokens := if active_mask.len > 0 { []u32{} } else { inp.draft_tokens }
+			eff_draft_tokens := if gbnf_engaged && inp.draft_tokens.len > 0 {
+				filter_draft_tokens_by_grammar(&st.gbnf_grammar, st.gbnf_state, inp.draft_tokens,
+					vocab_strs)
+			} else if active_mask.len > 0 && inp.draft_tokens.len > 0 {
+				filter_draft_tokens_by_mask(inp.draft_tokens, active_mask)
+			} else {
+				inp.draft_tokens
+			}
 			mut batch_toks := []u32{cap: unsynced.len + eff_draft_tokens.len}
 			batch_toks << unsynced
 			batch_toks << eff_draft_tokens
@@ -656,59 +970,131 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					mdl.cfg.loopcd_ref = st.loopcd_ref
 				}
 				if st.prompt_logprobs_n > 0 && pre_toks.len > 0 {
-					plp_chunk := prompt_logprobs_chunk_size()
-					mut c_off := 0
-					for c_off < pre_toks.len {
-						if st.cancel_epoch > 0 && cancel_pipe.is_cancelled(inp.job_id, st.cancel_epoch) {
-							mdl.cfg.loopcd_omega = prev_lcd_omega
-							mdl.cfg.loopcd_ref = prev_lcd_ref
-							return scheduler.ForwardVerifyOutput{
-								finished: true
+					// Prefill full pre_toks in a single transformer pass; forward_step chunks
+					// only the LM head + sampling pass internally when sample_last_n > chunk_cap.
+					mut unique_next_toks := []u32{}
+					mut next_tok_seen := map[u32]bool{}
+					for k := 0; k < pre_toks.len; k++ {
+						t_pos := start_pos + k + 1
+						if t_pos < inp.prefix.len {
+							tt := inp.prefix[t_pos]
+							if tt !in next_tok_seen {
+								next_tok_seen[tt] = true
+								unique_next_toks << tt
 							}
 						}
-						mut c_end := c_off + plp_chunk
-						if c_end > pre_toks.len {
-							c_end = pre_toks.len
+					}
+					sub_res := mdl.forward_step(model.ForwardBatch{
+						token_ids:           pre_toks
+						positions:           pre_positions
+						seq_lens:            [i32(start_pos)]
+						block_table:         block_table
+						slot_ids:            [i32(inp.gdn_slot)]
+						extra_tokens:        pre_toks.len
+						sample_last_n:       pre_toks.len
+						is_prefill:          true
+						staged_gdn:          cfg.gdn_staged
+						loop_passes:         inp.loop_passes
+						temperature:         f32(0.0)
+						top_k:               0
+						top_p:               f32(1.0)
+						rep_penalty:         f32(1.0)
+						freq_penalty:        f32(0.0)
+						pres_penalty:        f32(0.0)
+						want_logprobs:       true
+						top_logprobs:        st.prompt_logprobs_n
+						candidate_token_ids: unique_next_toks
+						rng_seed:            u64(0)
+						dry_run:             is_dry
+						dev_extents:         false
+						use_cuda_graph:      false
+						image_spans:         st.image_spans
+					}) or {
+						mdl.cfg.loopcd_omega = prev_lcd_omega
+						mdl.cfg.loopcd_ref = prev_lcd_ref
+						return err
+					}
+					if start_pos == 0 && st.prompt_logprobs.len == 0 && inp.prefix.len > 0 {
+						st.prompt_logprobs << TokenLogprob{
+							token_id: inp.prefix[0]
+							logprob:  f32(0.0)
+							rank:     1
 						}
-						sub_toks := pre_toks[c_off..c_end].clone()
-						sub_pos := pre_positions[c_off..c_end].clone()
-						sub_res := mdl.forward_step(model.ForwardBatch{
-							token_ids:      sub_toks
-							positions:      sub_pos
-							seq_lens:       [i32(start_pos + c_off)]
-							block_table:    block_table
-							slot_ids:       [i32(inp.gdn_slot)]
-							extra_tokens:   sub_toks.len
-							sample_last_n:  sub_toks.len
-							is_prefill:     true
-							staged_gdn:     cfg.gdn_staged
-							loop_passes:    inp.loop_passes
-							temperature:    st.params.temperature
-							top_k:          st.params.top_k
-							top_p:          st.params.top_p
-							rep_penalty:    st.params.repetition_penalty
-							freq_penalty:   st.params.frequency_penalty
-							pres_penalty:   st.params.presence_penalty
-							want_logprobs:  true
-							top_logprobs:   st.prompt_logprobs_n
-							rng_seed:       step_seed
-							dry_run:        is_dry
-							dev_extents:    false
-							use_cuda_graph: false
-							image_spans:    st.image_spans
-						}) or {
-							mdl.cfg.loopcd_omega = prev_lcd_omega
-							mdl.cfg.loopcd_ref = prev_lcd_ref
-							return err
+					}
+					mut cand_pos_map := map[u32]int{}
+					for ci, cid in unique_next_toks {
+						cand_pos_map[cid] = ci
+					}
+					for k := 0; k < pre_toks.len; k++ {
+						t_pos := start_pos + k + 1
+						if t_pos >= inp.prefix.len {
+							break
 						}
-						for k := 0; k < sub_toks.len; k++ {
-							lp_v := if k < sub_res.logprobs.len { sub_res.logprobs[k] } else { f32(0.0) }
-							st.prompt_logprobs << TokenLogprob{
-								token_id: sub_toks[k]
-								logprob:  lp_v
+						target_tok := inp.prefix[t_pos]
+						top1_tok := if k < sub_res.next_tokens.len && sub_res.next_tokens[k] >= 0 {
+							u32(sub_res.next_tokens[k])
+						} else {
+							target_tok
+						}
+						top1_lp := if k < sub_res.logprobs.len {
+							sanitize_f32(sub_res.logprobs[k])
+						} else {
+							f32(0.0)
+						}
+						mut actual_lp := top1_lp
+						mut actual_rank := 1
+						mut tops := []TopLogprobEntry{}
+						if k < sub_res.batch_candidate_logits.len
+							&& sub_res.batch_candidate_logits[k].len == unique_next_toks.len {
+							row_c := sub_res.batch_candidate_logits[k]
+							if ci := cand_pos_map[target_tok] {
+								mut mx := row_c[0]
+								for v in row_c {
+									if v > mx {
+										mx = v
+									}
+								}
+								mut se := f64(0.0)
+								for v in row_c {
+									se += math.exp(f64(v - mx))
+								}
+								lse := f64(mx) + math.log(if se > 0.0 { se } else { 1.0 })
+								actual_lp = f32(f64(row_c[ci]) - lse)
+								mut r_cnt := 1
+								for v in row_c {
+									if v > row_c[ci] {
+										r_cnt++
+									}
+								}
+								actual_rank = r_cnt
+							}
+						} else if top1_tok != target_tok {
+							// Model's argmax differs from the actual next prompt token; bound
+							// target logprob strictly below top-1 using remaining probability mass.
+							p1 := math.exp(f64(if top1_lp > f32(0.0) { f32(0.0) } else { top1_lp }))
+							rem := if 1.0 - p1 > 1e-7 { 1.0 - p1 } else { 1e-7 }
+							rem_lp := f32(math.log(rem))
+							actual_lp = if rem_lp < top1_lp { rem_lp } else { top1_lp - f32(1e-3) }
+							actual_rank = 2
+						}
+						if st.prompt_logprobs_n > 0 {
+							tops << TopLogprobEntry{
+								token_id: top1_tok
+								logprob:  top1_lp
+							}
+							if top1_tok != target_tok && st.prompt_logprobs_n > 1 {
+								tops << TopLogprobEntry{
+									token_id: target_tok
+									logprob:  actual_lp
+								}
 							}
 						}
-						c_off = c_end
+						st.prompt_logprobs << TokenLogprob{
+							token_id:   target_tok
+							logprob:    actual_lp
+							rank:       actual_rank
+							top_tokens: tops
+						}
 					}
 					if st.capture != unsafe { nil } {
 						fwd_state.mu.@lock()
@@ -803,7 +1189,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 			if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' && !is_dry
 				&& !(is_first_prefill || inp.is_prefill) && eff_draft_tokens.len >= 2
-				&& inp.loop_passes == 1 && !st.has_gbnf && !st.want_logprobs
+				&& inp.loop_passes == 1 && !st.want_logprobs
 				&& st.logit_bias.len == 0 && eff_temp <= 0.0 && batch_toks.len > 0 {
 				alt_d1 := if eff_draft_tokens.len > 1 { eff_draft_tokens[1] } else { u32(0) }
 				acc_tree, bonus_tree, _ := mdl.verify_mtp_tree_step(inp.gdn_slot, batch_toks[0],
@@ -944,10 +1330,14 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			if is_spec_verify {
 				keep_n := unsynced.len + accepted
 				keep_end := if keep_n > 0 && keep_n <= batch_toks.len { keep_n } else { 1 }
-				if batch_toks.len <= 8 || mdl.gdn_bufs.deltalog_verify_active {
+				if mdl.gdn_bufs.proj_keep_active {
+					mdl.commit_or_replay_proj_keep_slot(inp.gdn_slot, keep_end, accepted == eff_draft_tokens.len)!
+					mdl.commit_ple_verify_slot(inp.gdn_slot, keep_end, keep_end - 1,
+						batch_toks[..keep_end])!
+				} else if batch_toks.len <= 8 || mdl.gdn_bufs.deltalog_verify_active {
 					mdl.commit_verify_state_slot(inp.gdn_slot, keep_end, keep_end - 1,
 						batch_toks[..keep_end])!
-				} else if accepted == inp.draft_tokens.len {
+				} else if accepted == eff_draft_tokens.len {
 					mdl.commit_gdn_stage(1, false)!
 				} else {
 					mdl.restore_ple_slot(inp.gdn_slot)
@@ -1010,7 +1400,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			if st.want_logprobs && (res.logprobs.len > 0 || has_replay_logprob) {
 				for k := 0; k < accepted && k < res.logprobs.len; k++ {
 					st.logprobs << TokenLogprob{
-						token_id: inp.draft_tokens[k]
+						token_id: eff_draft_tokens[k]
 						logprob:  res.logprobs[k]
 					}
 				}
@@ -1032,22 +1422,29 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				stop_hit = true
 			}
 			if st.has_gbnf && !stop_hit {
-				mut gbnf_step_toks := []u32{cap: accepted + 1}
-				for k := 0; k < accepted; k++ {
-					gbnf_step_toks << inp.draft_tokens[k]
-				}
-				gbnf_step_toks << next_tok
-				gbnf_txt := if tk := tok_opt { tk.decode(gbnf_step_toks) } else { '' }
-				for b in gbnf_txt.bytes() {
-					if next_gs := st.gbnf_grammar.advance_byte(st.gbnf_state, b) {
-						st.gbnf_state = next_gs
-					} else {
+				if st.has_trigger_fsm {
+					if !advance_trigger_grammar_with_spec(mut st.trigger_fsm, &st.gbnf_grammar,
+						mut st.gbnf_state, mut st.gbnf_state_history, mut st.gbnf_pending_toks,
+						mut st.gbnf_utf8_buf, eff_draft_tokens, accepted, next_tok, tok_opt) {
 						stop_hit = true
-						break
 					}
-				}
-				if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
-					stop_hit = true
+					if !stop_hit && st.trigger_fsm.is_engaged()
+						&& st.gbnf_grammar.is_complete(st.gbnf_state) {
+						stop_hit = true
+					}
+				} else {
+					mut gbnf_step_toks := []u32{cap: accepted + 1}
+					for k := 0; k < accepted; k++ {
+						gbnf_step_toks << eff_draft_tokens[k]
+					}
+					gbnf_step_toks << next_tok
+					if !advance_gbnf_tokens_buffered(&st.gbnf_grammar, mut st.gbnf_state,
+						mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, gbnf_step_toks, tok_opt) {
+						stop_hit = true
+					}
+					if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
+						stop_hit = true
+					}
 				}
 			}
 			mut extra_emitted := []u32{}
@@ -1096,7 +1493,16 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 			st.decoded_tokens += accepted + 1
 			if stop_hit {
-				_ = finalize_decoded_stream_kv_policy(mut st, 'stop')
+				if finalize_decoded_stream_kv_policy(mut st, 'stop') {
+					mut reply_full := []u32{cap: inp.prefix.len + accepted + 1}
+					reply_full << inp.prefix
+					for k := 0; k < accepted; k++ {
+						reply_full << eff_draft_tokens[k]
+					}
+					reply_full << next_tok
+					_ = offer_reply_prefix_to_radix(mut sched_ref_fwd, mut pt_ref, inp.job_id,
+						reply_full, inp.gdn_slot, cfg.page_size)
+				}
 			}
 			st.kv_synced_len = inp.prefix.len + accepted
 			if cfg.mtp_draft_tokens > 0 && !is_dry {
@@ -1112,7 +1518,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			if st.has_tpl && !stop_hit {
 				mut step_toks := []u32{cap: accepted + 1}
 				for k := 0; k < accepted; k++ {
-					step_toks << inp.draft_tokens[k]
+					step_toks << eff_draft_tokens[k]
 				}
 				step_toks << next_tok
 				step_txt := if tk := tok_opt { tk.decode(step_toks) } else { '' }
@@ -1243,7 +1649,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 		}
 		sched.set_forward_fn(fwd)
-		fwd_batch := fn [mut mdl, mut pt_ref, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut metrics_ptr, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+		mut sched_ref_batch := sched_ptr
+		fwd_batch := fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut metrics_ptr, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 			if inputs.len == 0 {
 				return []scheduler.ForwardVerifyOutput{}
 			}
@@ -1520,17 +1927,24 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				}
 				mut stop_hit := next_tok in stop_ids
 				if st.has_gbnf && !stop_hit {
-					gbnf_txt_b := if tk := tok_opt { tk.decode([next_tok]) } else { '' }
-					for b_ch in gbnf_txt_b.bytes() {
-						if next_gs_b := st.gbnf_grammar.advance_byte(st.gbnf_state, b_ch) {
-							st.gbnf_state = next_gs_b
-						} else {
+					if st.has_trigger_fsm {
+						if !advance_trigger_grammar_with_spec(mut st.trigger_fsm, &st.gbnf_grammar,
+							mut st.gbnf_state, mut st.gbnf_state_history, mut st.gbnf_pending_toks,
+							mut st.gbnf_utf8_buf, []u32{}, 0, next_tok, tok_opt) {
 							stop_hit = true
-							break
 						}
-					}
-					if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
-						stop_hit = true
+						if !stop_hit && st.trigger_fsm.is_engaged()
+							&& st.gbnf_grammar.is_complete(st.gbnf_state) {
+							stop_hit = true
+						}
+					} else {
+						if !advance_gbnf_tokens_buffered(&st.gbnf_grammar, mut st.gbnf_state,
+							mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, [next_tok], tok_opt) {
+							stop_hit = true
+						}
+						if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
+							stop_hit = true
+						}
 					}
 				}
 				mut extra_emitted_b := []u32{}
@@ -1570,7 +1984,13 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				}
 				st.decoded_tokens++
 				if stop_hit {
-					_ = finalize_decoded_stream_kv_policy(mut st, 'stop')
+					if finalize_decoded_stream_kv_policy(mut st, 'stop') {
+						mut reply_full_b := []u32{cap: inp.prefix.len + 1}
+						reply_full_b << inp.prefix
+						reply_full_b << next_tok
+						_ = offer_reply_prefix_to_radix(mut sched_ref_batch, mut pt_ref, inp.job_id,
+							reply_full_b, inp.gdn_slot, cfg.page_size)
+					}
 				}
 				st.kv_synced_len = inp.prefix.len
 				if st.has_tpl && !stop_hit && extra_emitted_b.len == 0 {
@@ -1751,9 +2171,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		tok:               tok_opt
 		vocab_strs:        vocab_strs
 		vocab_sig:         vocab_sig
+		vocab_trie:        vocab_trie
 		stop_ids:          stop_ids
 		compaction_secret: compaction_secret
 		opts:              opts
+		scoped_auth:       opts.scoped_auth
 		metrics:           metrics_ptr
 		fwd_state:         fwd_state
 		conn_fds:          map[u64]int{}

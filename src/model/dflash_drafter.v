@@ -5,16 +5,63 @@ import json2
 import loader
 import os
 
+pub const dflash_max_batch = 8
+pub const dflash_tree_buckets = [3, 5, 7, 11, 15]
+
 pub struct DFlashConfig {
 pub:
 	active                bool
 	kind                  string
 	num_hidden_layers     int = 5
-	block_size            int = 8
 	hidden_size           int = 2048
+	intermediate_size     int = 6144
+	num_attention_heads   int = 16
+	num_key_value_heads   int = 4
+	head_dim              int = 128
+	sliding_window        int = 2048
+	rope_theta            f32 = 10000.0
+	rms_norm_eps          f32 = 1e-6
+	block_size            int = 8
+	conv_group_size       int = 16
+	conv_kernel_size      int = 2
+	mask_token_id         int = 248077
+	selector_rank         int = 256
+	selector_top_k        int = 16
 	vocab_size            int = 248320
 	target_layer_ids      []int
 	host_pinned_codebooks bool
+}
+
+pub struct DFlashLayerWeights {
+pub mut:
+	input_layernorm_w          voidptr
+	post_attention_layernorm_w voidptr
+	q_proj_w                   voidptr
+	k_proj_w                   voidptr
+	v_proj_w                   voidptr
+	o_proj_w                   voidptr
+	q_norm_w                   voidptr
+	k_norm_w                   voidptr
+	conv_base_w                voidptr
+	conv_dyn_proj_w            voidptr
+	gate_proj_w                voidptr
+	up_proj_w                  voidptr
+	down_proj_w                voidptr
+}
+
+pub struct DFlashChainResult {
+pub:
+	tokens [][]u32
+	probs  [][]f32
+	sum_sq [][]f32
+}
+
+pub struct DFlashTreeResult {
+pub:
+	tokens  []u32
+	parents []i32
+	scores  []f32
+	bucket  int
 }
 
 pub struct DFlashDrafter {
@@ -25,20 +72,82 @@ pub mut:
 	loaded            bool
 	gpu_ready         bool
 	weight_ptrs       map[string]voidptr
+	pinned_ptrs       map[string]voidptr
+	target_layer_slot map[int]int
+	layers            []DFlashLayerWeights
+	fc_w              voidptr
+	hidden_norm_w     voidptr
+	norm_w            voidptr
+	sel_proj_w        voidptr
+	sel_pred_cb       voidptr
+	sel_succ_cb       voidptr
+	embed_w           voidptr
+	// Per-slot circular sliding KV ring ([num_layers] of [ring_slots, ring_cap, num_kv_heads, head_dim] BF16)
+	k_ring     []voidptr
+	v_ring     []voidptr
+	ring_slots int
+	ring_cap   int
+	// Reusable device scratch buffers
+	scratch_ready  bool
+	scratch_bsz    int
+	tap_buf        voidptr
+	ctx_proj_buf   voidptr
+	x_buf          voidptr
+	x_norm_buf     voidptr
+	conv_dyn_buf   voidptr
+	conv_out_buf   voidptr
+	q_buf          voidptr
+	k_buf          voidptr
+	v_buf          voidptr
+	attn_out_buf   voidptr
+	mlp_gate_buf   voidptr
+	mlp_up_buf     voidptr
+	mlp_out_buf    voidptr
+	logits_f16_buf voidptr
+	logits_f32_buf &f32 = unsafe { nil }
+	sel_hidden_buf voidptr
+	d_root_tokens  &i32 = unsafe { nil }
+	d_slot_ids     &i32 = unsafe { nil }
+	d_ctx_lens     &i32 = unsafe { nil }
+	d_base_pos     &i32 = unsafe { nil }
+	d_ring_pos     &i32 = unsafe { nil }
+	d_out_tokens   &i32 = unsafe { nil }
+	d_out_probs    &f32 = unsafe { nil }
+	d_out_sum_sq   &f32 = unsafe { nil }
+	d_tree_tokens  &i32 = unsafe { nil }
+	d_tree_parents &i32 = unsafe { nil }
+	d_tree_scores  &f32 = unsafe { nil }
+	d_tree_count   &int = unsafe { nil }
 	confidence_thresh f32 = 0.35
 	total_drafts      u64
 	trimmed_tokens    u64
 }
 
-pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafter {
-	trimmed := dir.trim_space()
-	if trimmed.len == 0 {
-		return DFlashDrafter{}
+fn json_int_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def int) int {
+	if key in sub {
+		v := (sub[key] or { json2.Any(def) }).int()
+		return if v > 0 { v } else { def }
 	}
-	cfg_path := os.join_path(trimmed, 'config.json')
-	txt := os.read_file(cfg_path) or {
-		return error('load_dflash_drafter: failed to read ${cfg_path}: ${err}')
+	if key in root {
+		v := (root[key] or { json2.Any(def) }).int()
+		return if v > 0 { v } else { def }
 	}
+	return def
+}
+
+fn json_f32_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def f32) f32 {
+	if key in sub {
+		v := (sub[key] or { json2.Any(def) }).f32()
+		return if v > 0.0 { v } else { def }
+	}
+	if key in root {
+		v := (root[key] or { json2.Any(def) }).f32()
+		return if v > 0.0 { v } else { def }
+	}
+	return def
+}
+
+pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashConfig {
 	root := json2.decode[json2.Any](txt)!.as_map()
 	sub := if 'dflash_config' in root {
 		root['dflash_config'] or { json2.Any(root) }.as_map()
@@ -52,42 +161,20 @@ pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafte
 	if archs.len > 0 {
 		arch_lower = archs[0].str().to_lower()
 	}
-	mut has_hfd := 'hfd' in root || 'hfd_metadata' in root || 'hfd' in sub
-	if !has_hfd {
-		entries := os.ls(trimmed) or { []string{} }
-		for entry in entries {
-			if entry.to_lower().ends_with('.hfd') {
-				has_hfd = true
-				break
-			}
-		}
-	}
+	has_hfd := 'hfd' in root || 'hfd_metadata' in root || 'hfd' in sub
 	kind := if has_hfd || model_type.contains('dfly') || drafter_type.contains('dfly')
 		|| arch_lower.contains('dfly') {
 		'dfly2'
 	} else {
 		'dflash2'
 	}
-	num_layers_raw := if 'num_hidden_layers' in sub {
-		(sub['num_hidden_layers'] or { json2.Any(5) }).int()
-	} else {
-		(root['num_hidden_layers'] or { json2.Any(5) }).int()
-	}
-	block_size_raw := if 'block_size' in sub {
-		(sub['block_size'] or { json2.Any(8) }).int()
-	} else {
-		(root['block_size'] or { json2.Any(8) }).int()
-	}
-	hidden_size_raw := if 'hidden_size' in sub {
-		(sub['hidden_size'] or { json2.Any(2048) }).int()
-	} else {
-		(root['hidden_size'] or { json2.Any(2048) }).int()
-	}
-	vocab_size_raw := if 'vocab_size' in sub {
-		(sub['vocab_size'] or { json2.Any(248320) }).int()
-	} else {
-		(root['vocab_size'] or { json2.Any(248320) }).int()
-	}
+	hidden_size := json_int_fallback(sub, root, 'hidden_size', 2048)
+	num_heads := json_int_fallback(sub, root, 'num_attention_heads', 16)
+	num_kv_heads := json_int_fallback(sub, root, 'num_key_value_heads', 4)
+	default_hd := if num_heads > 0 && hidden_size >= num_heads { hidden_size / num_heads } else { 128 }
+	head_dim := json_int_fallback(sub, root, 'head_dim', default_hd)
+	inter_default := hidden_size * 3
+	inter_size := json_int_fallback(sub, root, 'intermediate_size', inter_default)
 	mut target_ids := []int{}
 	raw_ids := if 'target_layer_ids' in sub {
 		(sub['target_layer_ids'] or { json2.Any([]json2.Any{}) }).as_array()
@@ -97,16 +184,56 @@ pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafte
 	for id_any in raw_ids {
 		target_ids << id_any.int()
 	}
-	manifest := loader.load_model_manifest(trimmed)!
-	cfg := DFlashConfig{
+	return DFlashConfig{
 		active:                true
 		kind:                  kind
-		num_hidden_layers:     if num_layers_raw > 0 { num_layers_raw } else { 5 }
-		block_size:            if block_size_raw > 0 { block_size_raw } else { 8 }
-		hidden_size:           if hidden_size_raw > 0 { hidden_size_raw } else { 2048 }
-		vocab_size:            if vocab_size_raw > 0 { vocab_size_raw } else { 248320 }
+		num_hidden_layers:     json_int_fallback(sub, root, 'num_hidden_layers', 5)
+		hidden_size:           hidden_size
+		intermediate_size:     inter_size
+		num_attention_heads:   num_heads
+		num_key_value_heads:   num_kv_heads
+		head_dim:              head_dim
+		sliding_window:        json_int_fallback(sub, root, 'sliding_window', 2048)
+		rope_theta:            json_f32_fallback(sub, root, 'rope_theta', f32(10000.0))
+		rms_norm_eps:          json_f32_fallback(sub, root, 'rms_norm_eps', f32(1e-6))
+		block_size:            json_int_fallback(sub, root, 'block_size', 8)
+		conv_group_size:       json_int_fallback(sub, root, 'conv_group_size', 16)
+		conv_kernel_size:      json_int_fallback(sub, root, 'conv_kernel_size', 2)
+		mask_token_id:         json_int_fallback(sub, root, 'mask_token_id', 248077)
+		selector_rank:         json_int_fallback(sub, root, 'selector_rank', 256)
+		selector_top_k:        json_int_fallback(sub, root, 'selector_top_k', 16)
+		vocab_size:            json_int_fallback(sub, root, 'vocab_size', 248320)
 		target_layer_ids:      target_ids
 		host_pinned_codebooks: host_pinned_codebooks
+	}
+}
+
+pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafter {
+	trimmed := dir.trim_space()
+	if trimmed.len == 0 {
+		return DFlashDrafter{}
+	}
+	cfg_path := os.join_path(trimmed, 'config.json')
+	txt := os.read_file(cfg_path) or {
+		return error('load_dflash_drafter: failed to read ${cfg_path}: ${err}')
+	}
+	mut cfg := parse_dflash_config_json(txt, host_pinned_codebooks)!
+	if cfg.kind != 'dfly2' {
+		entries := os.ls(trimmed) or { []string{} }
+		for entry in entries {
+			if entry.to_lower().ends_with('.hfd') {
+				cfg = DFlashConfig{
+					...cfg
+					kind: 'dfly2'
+				}
+				break
+			}
+		}
+	}
+	manifest := loader.load_model_manifest(trimmed)!
+	mut tap_map := map[int]int{}
+	for idx, lid in cfg.target_layer_ids {
+		tap_map[lid] = idx
 	}
 	return DFlashDrafter{
 		cfg:               cfg
@@ -114,8 +241,30 @@ pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafte
 		active:            true
 		loaded:            true
 		weight_ptrs:       map[string]voidptr{}
+		pinned_ptrs:       map[string]voidptr{}
+		target_layer_slot: tap_map
 		confidence_thresh: 0.35
 	}
+}
+
+fn (d &DFlashDrafter) lookup_weight(names []string) voidptr {
+	for n in names {
+		if p := d.weight_ptrs[n] {
+			if p != unsafe { nil } {
+				return p
+			}
+		}
+		if p := d.pinned_ptrs[n] {
+			if p != unsafe { nil } {
+				return p
+			}
+		}
+	}
+	return unsafe { nil }
+}
+
+fn is_selector_codebook_tensor(name string) bool {
+	return name.starts_with('candidate_selector.') && (name.contains('pred') || name.contains('succ') || name.contains('codebook'))
 }
 
 pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
@@ -130,6 +279,15 @@ pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
 			d.close()
 			return error('dflash load_gpu_weights: failed reading ${name}: ${err}')
 		}
+		if d.cfg.host_pinned_codebooks && is_selector_codebook_tensor(name) {
+			hp := cuda.malloc_host_pinned(u64(raw.len)) or {
+				d.close()
+				return error('dflash load_gpu_weights: host_pinned alloc failed for ${name}: ${err}')
+			}
+			unsafe { C.memcpy(hp, raw.data, uint(raw.len)) }
+			d.pinned_ptrs[name] = hp
+			continue
+		}
 		dev := cuda.malloc_device(u64(raw.len)) or {
 			d.close()
 			return error('dflash load_gpu_weights: malloc failed for ${name}: ${err}')
@@ -142,7 +300,513 @@ pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
 		}
 		d.weight_ptrs[name] = dev
 	}
+	d.bind_layer_weights()
 	d.gpu_ready = true
+}
+
+fn (mut d DFlashDrafter) bind_layer_weights() {
+	d.fc_w = d.lookup_weight(['fc.weight', 'model.fc.weight'])
+	d.hidden_norm_w = d.lookup_weight(['hidden_norm.weight', 'model.hidden_norm.weight'])
+	d.norm_w = d.lookup_weight(['norm.weight', 'model.norm.weight'])
+	d.embed_w = d.lookup_weight(['embed_tokens.weight', 'model.embed_tokens.weight'])
+	d.sel_proj_w = d.lookup_weight(['candidate_selector.proj.weight', 'candidate_selector.hidden_proj.weight'])
+	d.sel_pred_cb = d.lookup_weight(['candidate_selector.pred_codebook.weight', 'candidate_selector.pred_cb.weight', 'candidate_selector.pred_codebook'])
+	d.sel_succ_cb = d.lookup_weight(['candidate_selector.succ_codebook.weight', 'candidate_selector.succ_cb.weight', 'candidate_selector.succ_codebook'])
+
+	n_layers := if d.cfg.num_hidden_layers > 0 { d.cfg.num_hidden_layers } else { 5 }
+	d.layers = []DFlashLayerWeights{cap: n_layers}
+	for li in 0 .. n_layers {
+		p0 := 'layers.${li}'
+		p1 := 'model.layers.${li}'
+		d.layers << DFlashLayerWeights{
+			input_layernorm_w:          d.lookup_weight(['${p0}.input_layernorm.weight', '${p1}.input_layernorm.weight'])
+			post_attention_layernorm_w: d.lookup_weight(['${p0}.post_attention_layernorm.weight', '${p1}.post_attention_layernorm.weight'])
+			q_proj_w:                   d.lookup_weight(['${p0}.self_attn.q_proj.weight', '${p1}.self_attn.q_proj.weight'])
+			k_proj_w:                   d.lookup_weight(['${p0}.self_attn.k_proj.weight', '${p1}.self_attn.k_proj.weight'])
+			v_proj_w:                   d.lookup_weight(['${p0}.self_attn.v_proj.weight', '${p1}.self_attn.v_proj.weight'])
+			o_proj_w:                   d.lookup_weight(['${p0}.self_attn.o_proj.weight', '${p1}.self_attn.o_proj.weight'])
+			q_norm_w:                   d.lookup_weight(['${p0}.self_attn.q_norm.weight', '${p1}.self_attn.q_norm.weight'])
+			k_norm_w:                   d.lookup_weight(['${p0}.self_attn.k_norm.weight', '${p1}.self_attn.k_norm.weight'])
+			conv_base_w:                d.lookup_weight(['${p0}.dynamic_conv.base_kernel', '${p0}.dynamic_conv.base_kernel.weight', '${p1}.dynamic_conv.base_kernel'])
+			conv_dyn_proj_w:            d.lookup_weight(['${p0}.dynamic_conv.dyn_proj.weight', '${p1}.dynamic_conv.dyn_proj.weight'])
+			gate_proj_w:                d.lookup_weight(['${p0}.mlp.gate_proj.weight', '${p1}.mlp.gate_proj.weight'])
+			up_proj_w:                  d.lookup_weight(['${p0}.mlp.up_proj.weight', '${p1}.mlp.up_proj.weight'])
+			down_proj_w:                d.lookup_weight(['${p0}.mlp.down_proj.weight', '${p1}.mlp.down_proj.weight'])
+		}
+	}
+}
+
+pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) ! {
+	if !d.active || !cuda.is_cuda_enabled() {
+		return
+	}
+	eff_slots := if max_slots > 0 { max_slots } else { 1 }
+	eff_bsz := if max_bsz > 0 && max_bsz <= dflash_max_batch { max_bsz } else { dflash_max_batch }
+	ring_cap := if d.cfg.sliding_window > 0 { d.cfg.sliding_window } else { 2048 }
+	n_layers := if d.cfg.num_hidden_layers > 0 { d.cfg.num_hidden_layers } else { 5 }
+	if d.scratch_ready && d.ring_slots >= eff_slots && d.scratch_bsz >= eff_bsz {
+		return
+	}
+	d.free_runtime_buffers()
+
+	kv_dim := u64(d.cfg.num_key_value_heads) * u64(d.cfg.head_dim)
+	ring_layer_bytes := u64(eff_slots) * u64(ring_cap) * kv_dim * 2
+	d.k_ring = []voidptr{cap: n_layers}
+	d.v_ring = []voidptr{cap: n_layers}
+	for _ in 0 .. n_layers {
+		kr := cuda.malloc_device(ring_layer_bytes) or {
+			d.free_runtime_buffers()
+			return err
+		}
+		vr := cuda.malloc_device(ring_layer_bytes) or {
+			cuda.free_device(kr)
+			d.free_runtime_buffers()
+			return err
+		}
+		d.k_ring << kr
+		d.v_ring << vr
+	}
+	d.ring_slots = eff_slots
+	d.ring_cap = ring_cap
+
+	bs := u64(if d.cfg.block_size > 0 { d.cfg.block_size } else { 8 })
+	h := u64(if d.cfg.hidden_size > 0 { d.cfg.hidden_size } else { 2048 })
+	inter := u64(if d.cfg.intermediate_size > 0 { d.cfg.intermediate_size } else { int(h * 3) })
+	q_dim := u64(d.cfg.num_attention_heads) * u64(d.cfg.head_dim)
+	n_taps := u64(if d.cfg.target_layer_ids.len > 0 { d.cfg.target_layer_ids.len } else { 5 })
+	tot_rows := u64(eff_bsz) * bs
+	conv_groups := if d.cfg.conv_group_size > 0 { h / u64(d.cfg.conv_group_size) } else { h / 16 }
+	conv_k := u64(if d.cfg.conv_kernel_size > 0 { d.cfg.conv_kernel_size } else { 2 })
+	vocab := u64(if d.cfg.vocab_size > 0 { d.cfg.vocab_size } else { 248320 })
+	sel_rank := u64(if d.cfg.selector_rank > 0 { d.cfg.selector_rank } else { 256 })
+
+	d.tap_buf = cuda.malloc_device(tot_rows * n_taps * h * 2)!
+	d.ctx_proj_buf = cuda.malloc_device(tot_rows * h * 2)!
+	d.x_buf = cuda.malloc_device(tot_rows * h * 2)!
+	d.x_norm_buf = cuda.malloc_device(tot_rows * h * 2)!
+	d.conv_dyn_buf = cuda.malloc_device(tot_rows * conv_groups * conv_k * 2)!
+	d.conv_out_buf = cuda.malloc_device(tot_rows * h * 2)!
+	d.q_buf = cuda.malloc_device(tot_rows * q_dim * 2)!
+	d.k_buf = cuda.malloc_device(tot_rows * kv_dim * 2)!
+	d.v_buf = cuda.malloc_device(tot_rows * kv_dim * 2)!
+	d.attn_out_buf = cuda.malloc_device(tot_rows * q_dim * 2)!
+	d.mlp_gate_buf = cuda.malloc_device(tot_rows * inter * 2)!
+	d.mlp_up_buf = cuda.malloc_device(tot_rows * inter * 2)!
+	d.mlp_out_buf = cuda.malloc_device(tot_rows * h * 2)!
+	d.logits_f16_buf = cuda.malloc_device(tot_rows * vocab * 2)!
+	d.logits_f32_buf = &f32(cuda.malloc_device(tot_rows * vocab * 4)!)
+	d.sel_hidden_buf = cuda.malloc_device(tot_rows * sel_rank * 2)!
+	d.d_root_tokens = &i32(cuda.malloc_device(u64(eff_bsz) * 4)!)
+	d.d_slot_ids = &i32(cuda.malloc_device(u64(eff_bsz) * 4)!)
+	d.d_ctx_lens = &i32(cuda.malloc_device(u64(eff_bsz) * 4)!)
+	d.d_base_pos = &i32(cuda.malloc_device(u64(eff_bsz) * 4)!)
+	d.d_ring_pos = &i32(cuda.malloc_device(u64(eff_bsz) * 4)!)
+	d.d_out_tokens = &i32(cuda.malloc_device(tot_rows * 4)!)
+	d.d_out_probs = &f32(cuda.malloc_device(tot_rows * 4)!)
+	d.d_out_sum_sq = &f32(cuda.malloc_device(tot_rows * 4)!)
+	d.d_tree_tokens = &i32(cuda.malloc_device(16 * 4)!)
+	d.d_tree_parents = &i32(cuda.malloc_device(16 * 4)!)
+	d.d_tree_scores = &f32(cuda.malloc_device(16 * 4)!)
+	d.d_tree_count = &int(cuda.malloc_device(4)!)
+	d.scratch_bsz = eff_bsz
+	d.scratch_ready = true
+}
+
+fn (mut d DFlashDrafter) free_runtime_buffers() {
+	if cuda.is_cuda_enabled() {
+		for p in d.k_ring {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for p in d.v_ring {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		ptrs := [d.tap_buf, d.ctx_proj_buf, d.x_buf, d.x_norm_buf, d.conv_dyn_buf, d.conv_out_buf,
+			d.q_buf, d.k_buf, d.v_buf, d.attn_out_buf, d.mlp_gate_buf, d.mlp_up_buf, d.mlp_out_buf,
+			d.logits_f16_buf, voidptr(d.logits_f32_buf), d.sel_hidden_buf, voidptr(d.d_root_tokens),
+			voidptr(d.d_slot_ids), voidptr(d.d_ctx_lens), voidptr(d.d_base_pos),
+			voidptr(d.d_ring_pos), voidptr(d.d_out_tokens), voidptr(d.d_out_probs),
+			voidptr(d.d_out_sum_sq), voidptr(d.d_tree_tokens), voidptr(d.d_tree_parents),
+			voidptr(d.d_tree_scores), voidptr(d.d_tree_count)]
+		for p in ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+	}
+	d.k_ring.clear()
+	d.v_ring.clear()
+	d.ring_slots = 0
+	d.ring_cap = 0
+	d.tap_buf = unsafe { nil }
+	d.ctx_proj_buf = unsafe { nil }
+	d.x_buf = unsafe { nil }
+	d.x_norm_buf = unsafe { nil }
+	d.conv_dyn_buf = unsafe { nil }
+	d.conv_out_buf = unsafe { nil }
+	d.q_buf = unsafe { nil }
+	d.k_buf = unsafe { nil }
+	d.v_buf = unsafe { nil }
+	d.attn_out_buf = unsafe { nil }
+	d.mlp_gate_buf = unsafe { nil }
+	d.mlp_up_buf = unsafe { nil }
+	d.mlp_out_buf = unsafe { nil }
+	d.logits_f16_buf = unsafe { nil }
+	d.logits_f32_buf = unsafe { nil }
+	d.sel_hidden_buf = unsafe { nil }
+	d.d_root_tokens = unsafe { nil }
+	d.d_slot_ids = unsafe { nil }
+	d.d_ctx_lens = unsafe { nil }
+	d.d_base_pos = unsafe { nil }
+	d.d_ring_pos = unsafe { nil }
+	d.d_out_tokens = unsafe { nil }
+	d.d_out_probs = unsafe { nil }
+	d.d_out_sum_sq = unsafe { nil }
+	d.d_tree_tokens = unsafe { nil }
+	d.d_tree_parents = unsafe { nil }
+	d.d_tree_scores = unsafe { nil }
+	d.d_tree_count = unsafe { nil }
+	d.scratch_bsz = 0
+	d.scratch_ready = false
+}
+
+// capture_target_tap extracts the target hidden state into the drafter's tap buffer
+// when layer_idx is in cfg.target_layer_ids (O(1) fast skip otherwise).
+pub fn (mut d DFlashDrafter) capture_target_tap(streams_f32 &f32, hidden_f16 voidptr, bsz int, rows int, num_streams int, hidden_dim int, layer_idx int, stream cuda.Stream) !bool {
+	if !d.active || !d.gpu_ready {
+		return false
+	}
+	tap_slot := d.target_layer_slot[layer_idx] or { return false }
+	if !d.scratch_ready {
+		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
+	}
+	rc := cuda.dflash2_tap_hc_mean_bf16(streams_f32, hidden_f16, d.tap_buf, bsz, rows, num_streams,
+		hidden_dim, tap_slot, d.cfg.target_layer_ids.len, stream)
+	if rc != 0 {
+		return error('dflash2_tap_hc_mean_bf16(layer=${layer_idx}, slot=${tap_slot}) failed: rc=${rc}')
+	}
+	return true
+}
+
+// append_context_kv projects captured target taps into each draft layer's circular
+// sliding KV ring via es_dflash2_kv_ring_append_bf16.
+pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz int, n_new int, stream cuda.Stream) ! {
+	if !d.active || !d.gpu_ready || bsz <= 0 || n_new <= 0 {
+		return
+	}
+	if !d.scratch_ready {
+		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
+	}
+	total_rows := i32(bsz * n_new)
+	h := i32(d.cfg.hidden_size)
+	n_taps := if d.cfg.target_layer_ids.len > 0 { d.cfg.target_layer_ids.len } else { 5 }
+	kv_dim := i32(d.cfg.num_key_value_heads * d.cfg.head_dim)
+	if d.fc_w != unsafe { nil } {
+		rc_fc := cuda.gemv_dense(d.tap_buf, d.fc_w, d.ctx_proj_buf, total_rows, i32(n_taps) * h,
+			h, 1, stream)
+		if rc_fc != 0 {
+			return error('dflash append_context_kv fc_proj failed: rc=${rc_fc}')
+		}
+		if d.hidden_norm_w != unsafe { nil } {
+			rc_hn := cuda.rmsnorm_f16(d.ctx_proj_buf, d.hidden_norm_w, unsafe { nil },
+				d.ctx_proj_buf, total_rows, h, d.cfg.rms_norm_eps, 0, 0, stream)
+			if rc_hn != 0 {
+				return error('dflash append_context_kv hidden_norm failed: rc=${rc_hn}')
+			}
+		}
+	}
+	for li, lw in d.layers {
+		if li >= d.k_ring.len || li >= d.v_ring.len {
+			break
+		}
+		if lw.k_proj_w == unsafe { nil } || lw.v_proj_w == unsafe { nil } {
+			continue
+		}
+		rc_k := cuda.gemv_dense(d.ctx_proj_buf, lw.k_proj_w, d.k_buf, total_rows, h, kv_dim, 1,
+			stream)
+		if rc_k != 0 {
+			return error('dflash append_context_kv layer ${li} k_proj failed: rc=${rc_k}')
+		}
+		rc_v := cuda.gemv_dense(d.ctx_proj_buf, lw.v_proj_w, d.v_buf, total_rows, h, kv_dim, 1,
+			stream)
+		if rc_v != 0 {
+			return error('dflash append_context_kv layer ${li} v_proj failed: rc=${rc_v}')
+		}
+		rc_app := cuda.dflash2_kv_ring_append_bf16(d.k_buf, d.v_buf, d.k_ring[li], d.v_ring[li],
+			slot_ids, ring_pos, bsz, n_new, d.cfg.num_key_value_heads, d.cfg.head_dim, d.ring_cap,
+			stream)
+		if rc_app != 0 {
+			return error('dflash2_kv_ring_append_bf16(layer=${li}) failed: rc=${rc_app}')
+		}
+	}
+}
+
+fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, lm_head_w voidptr, stream cuda.Stream) ! {
+	bs := d.cfg.block_size
+	total_rows := i32(bsz * bs)
+	h := i32(d.cfg.hidden_size)
+	inter := i32(d.cfg.intermediate_size)
+	q_dim := i32(d.cfg.num_attention_heads * d.cfg.head_dim)
+	kv_dim := i32(d.cfg.num_key_value_heads * d.cfg.head_dim)
+	conv_groups := if d.cfg.conv_group_size > 0 { d.cfg.hidden_size / d.cfg.conv_group_size } else { d.cfg.hidden_size / 16 }
+	conv_dyn_dim := i32(conv_groups * d.cfg.conv_kernel_size)
+
+	for li, lw in d.layers {
+		if lw.input_layernorm_w != unsafe { nil } {
+			rc := cuda.rmsnorm_f16(d.x_buf, lw.input_layernorm_w, unsafe { nil }, d.x_norm_buf,
+				total_rows, h, d.cfg.rms_norm_eps, 0, 0, stream)
+			if rc != 0 {
+				return error('dflash layer ${li} input_layernorm failed: rc=${rc}')
+			}
+		}
+		// Bidirectional dynamic convolution
+		mut attn_in := d.x_norm_buf
+		if lw.conv_base_w != unsafe { nil } && lw.conv_dyn_proj_w != unsafe { nil } {
+			rc_dp := cuda.gemv_dense(d.x_norm_buf, lw.conv_dyn_proj_w, d.conv_dyn_buf, total_rows,
+				h, conv_dyn_dim, 1, stream)
+			if rc_dp != 0 {
+				return error('dflash layer ${li} conv_dyn_proj failed: rc=${rc_dp}')
+			}
+			rc_cv := cuda.dflash2_dynamic_conv_bf16(d.x_norm_buf, lw.conv_base_w, d.conv_dyn_buf,
+				d.conv_out_buf, bsz, bs, d.cfg.hidden_size, d.cfg.conv_group_size,
+				d.cfg.conv_kernel_size, stream)
+			if rc_cv != 0 {
+				return error('dflash2_dynamic_conv_bf16(layer=${li}) failed: rc=${rc_cv}')
+			}
+			attn_in = d.conv_out_buf
+		}
+		// Q/K/V projections + bidirectional sliding attention
+		if lw.q_proj_w != unsafe { nil } && lw.k_proj_w != unsafe { nil }
+			&& lw.v_proj_w != unsafe { nil } && lw.o_proj_w != unsafe { nil } {
+			rc_q := cuda.gemv_dense(attn_in, lw.q_proj_w, d.q_buf, total_rows, h, q_dim, 1, stream)
+			if rc_q != 0 {
+				return error('dflash layer ${li} q_proj failed: rc=${rc_q}')
+			}
+			rc_k := cuda.gemv_dense(attn_in, lw.k_proj_w, d.k_buf, total_rows, h, kv_dim, 1, stream)
+			if rc_k != 0 {
+				return error('dflash layer ${li} k_proj failed: rc=${rc_k}')
+			}
+			rc_v := cuda.gemv_dense(attn_in, lw.v_proj_w, d.v_buf, total_rows, h, kv_dim, 1, stream)
+			if rc_v != 0 {
+				return error('dflash layer ${li} v_proj failed: rc=${rc_v}')
+			}
+			kr := if li < d.k_ring.len { d.k_ring[li] } else { unsafe { nil } }
+			vr := if li < d.v_ring.len { d.v_ring[li] } else { unsafe { nil } }
+			rc_a := cuda.dflash2_bidir_sliding_attn_bf16(d.q_buf, d.k_buf, d.v_buf, kr, vr,
+				lw.q_norm_w, lw.k_norm_w, d.d_slot_ids, d.d_ctx_lens, d.d_base_pos, d.attn_out_buf,
+				bsz, bs, d.cfg.num_attention_heads, d.cfg.num_key_value_heads, d.cfg.head_dim,
+				d.ring_cap, d.cfg.rope_theta, d.cfg.rms_norm_eps, stream)
+			if rc_a != 0 {
+				return error('dflash2_bidir_sliding_attn_bf16(layer=${li}) failed: rc=${rc_a}')
+			}
+			rc_o := cuda.gemv_dense(d.attn_out_buf, lw.o_proj_w, d.mlp_out_buf, total_rows, q_dim,
+				h, 1, stream)
+			if rc_o != 0 {
+				return error('dflash layer ${li} o_proj failed: rc=${rc_o}')
+			}
+		}
+		// Post-attention norm + SwiGLU MLP
+		if lw.post_attention_layernorm_w != unsafe { nil } {
+			rc_pn := cuda.rmsnorm_f16(d.mlp_out_buf, lw.post_attention_layernorm_w, d.x_buf,
+				d.x_norm_buf, total_rows, h, d.cfg.rms_norm_eps, 1, 0, stream)
+			if rc_pn != 0 {
+				return error('dflash layer ${li} post_attn_norm failed: rc=${rc_pn}')
+			}
+		}
+		if lw.gate_proj_w != unsafe { nil } && lw.up_proj_w != unsafe { nil }
+			&& lw.down_proj_w != unsafe { nil } {
+			rc_g := cuda.gemv_dense(d.x_norm_buf, lw.gate_proj_w, d.mlp_gate_buf, total_rows, h,
+				inter, 1, stream)
+			if rc_g != 0 {
+				return error('dflash layer ${li} gate_proj failed: rc=${rc_g}')
+			}
+			rc_u := cuda.gemv_dense(d.x_norm_buf, lw.up_proj_w, d.mlp_up_buf, total_rows, h, inter,
+				1, stream)
+			if rc_u != 0 {
+				return error('dflash layer ${li} up_proj failed: rc=${rc_u}')
+			}
+			rc_s := cuda.swiglu_f16(d.mlp_gate_buf, d.mlp_up_buf, d.mlp_gate_buf, total_rows,
+				inter, stream)
+			if rc_s != 0 {
+				return error('dflash layer ${li} swiglu failed: rc=${rc_s}')
+			}
+			rc_d := cuda.gemv_dense(d.mlp_gate_buf, lw.down_proj_w, d.x_buf, total_rows, inter, h,
+				1, stream)
+			if rc_d != 0 {
+				return error('dflash layer ${li} down_proj failed: rc=${rc_d}')
+			}
+		}
+	}
+	if d.norm_w != unsafe { nil } {
+		rc_fn := cuda.rmsnorm_f16(d.x_buf, d.norm_w, unsafe { nil }, d.x_norm_buf, total_rows, h,
+			d.cfg.rms_norm_eps, 0, 0, stream)
+		if rc_fn != 0 {
+			return error('dflash final norm failed: rc=${rc_fn}')
+		}
+	}
+	if d.sel_proj_w != unsafe { nil } {
+		rc_sp := cuda.gemv_dense(d.x_norm_buf, d.sel_proj_w, d.sel_hidden_buf, total_rows, h,
+			i32(d.cfg.selector_rank), 1, stream)
+		if rc_sp != 0 {
+			return error('dflash selector proj failed: rc=${rc_sp}')
+		}
+	}
+	if lm_head_w != unsafe { nil } {
+		rc_lm := cuda.gemv_dense(d.x_norm_buf, lm_head_w, d.logits_f16_buf, total_rows, h,
+			i32(d.cfg.vocab_size), 0, stream)
+		if rc_lm != 0 {
+			return error('dflash lm_head failed: rc=${rc_lm}')
+		}
+		rc_c := cuda.cast_f16_to_f32(d.logits_f16_buf, d.logits_f32_buf,
+			total_rows * i32(d.cfg.vocab_size), stream)
+		if rc_c != 0 {
+			return error('dflash logits cast failed: rc=${rc_c}')
+		}
+	}
+}
+
+pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32, lm_head_w voidptr, bsz int, stream cuda.Stream) !DFlashChainResult {
+	if !d.active || !d.gpu_ready {
+		return error('forward_draft_block: drafter not GPU-ready')
+	}
+	if bsz < 1 || bsz > dflash_max_batch {
+		return error('forward_draft_block: bsz=${bsz} out of range 1..${dflash_max_batch}')
+	}
+	if root_tokens.len < bsz || slot_ids.len < bsz || ctx_lens.len < bsz || base_pos.len < bsz {
+		return error('forward_draft_block: input arrays shorter than bsz=${bsz}')
+	}
+	if !d.scratch_ready || d.scratch_bsz < bsz {
+		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
+	}
+	bsz_bytes := u64(bsz) * 4
+	_ = cuda.memcpy_async(d.d_root_tokens, root_tokens.data, bsz_bytes,
+		cuda.cuda_memcpy_host_to_device, stream)
+	_ = cuda.memcpy_async(d.d_slot_ids, slot_ids.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
+		stream)
+	_ = cuda.memcpy_async(d.d_ctx_lens, ctx_lens.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
+		stream)
+	_ = cuda.memcpy_async(d.d_base_pos, base_pos.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
+		stream)
+
+	d.run_backbone_gpu(bsz, lm_head_w, stream)!
+
+	rc_sel := cuda.dflash2_select_chain_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
+		d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
+		d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k, stream)
+	if rc_sel != 0 {
+		return error('dflash2_select_chain_bf16 failed: rc=${rc_sel}')
+	}
+	bs := d.cfg.block_size
+	n_draft := if bs > 1 { bs - 1 } else { 1 }
+	tot := bsz * n_draft
+	mut h_toks := []i32{len: tot}
+	mut h_probs := []f32{len: tot}
+	mut h_sq := []f32{len: tot}
+	_ = cuda.memcpy_async(h_toks.data, d.d_out_tokens, u64(tot) * 4,
+		cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.memcpy_async(h_probs.data, d.d_out_probs, u64(tot) * 4,
+		cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.memcpy_async(h_sq.data, d.d_out_sum_sq, u64(tot) * 4,
+		cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.stream_synchronize(stream)
+
+	mut out_toks := [][]u32{cap: bsz}
+	mut out_probs := [][]f32{cap: bsz}
+	mut out_sq := [][]f32{cap: bsz}
+	for b in 0 .. bsz {
+		mut bt := []u32{cap: n_draft}
+		mut bp := []f32{cap: n_draft}
+		mut bq := []f32{cap: n_draft}
+		for i in 0 .. n_draft {
+			idx := b * n_draft + i
+			bt << u32(h_toks[idx])
+			bp << h_probs[idx]
+			bq << h_sq[idx]
+		}
+		out_toks << bt
+		out_probs << bp
+		out_sq << bq
+	}
+	d.total_drafts += u64(bsz)
+	return DFlashChainResult{
+		tokens: out_toks
+		probs:  out_probs
+		sum_sq: out_sq
+	}
+}
+
+pub fn dflash_tree_bucket(n int) int {
+	for b in dflash_tree_buckets {
+		if n <= b {
+			return b
+		}
+	}
+	return 15
+}
+
+pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx_len i32, base_pos i32, lm_head_w voidptr, max_nodes int, branch_factor int, stream cuda.Stream) !DFlashTreeResult {
+	if !d.active || !d.gpu_ready {
+		return error('forward_draft_tree: drafter not GPU-ready')
+	}
+	if !d.scratch_ready {
+		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
+	}
+	eff_max := if max_nodes > 0 && max_nodes <= 15 { max_nodes } else { 15 }
+	eff_bf := if branch_factor > 0 { branch_factor } else { 2 }
+	h_slot := [slot_id]
+	h_ctx := [ctx_len]
+	h_pos := [base_pos]
+	_ = cuda.memcpy_async(d.d_slot_ids, h_slot.data, 4, cuda.cuda_memcpy_host_to_device, stream)
+	_ = cuda.memcpy_async(d.d_ctx_lens, h_ctx.data, 4, cuda.cuda_memcpy_host_to_device, stream)
+	_ = cuda.memcpy_async(d.d_base_pos, h_pos.data, 4, cuda.cuda_memcpy_host_to_device, stream)
+
+	d.run_backbone_gpu(1, lm_head_w, stream)!
+
+	rc_tree := cuda.dflash2_select_tree_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
+		d.sel_succ_cb, root_token, d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores,
+		d.d_tree_count, d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank,
+		d.cfg.selector_top_k, eff_max, eff_bf, stream)
+	if rc_tree != 0 {
+		return error('dflash2_select_tree_bf16 failed: rc=${rc_tree}')
+	}
+	mut h_cnt := [0]
+	mut h_toks := []i32{len: eff_max}
+	mut h_parents := []i32{len: eff_max}
+	mut h_scores := []f32{len: eff_max}
+	_ = cuda.memcpy_async(h_cnt.data, d.d_tree_count, 4, cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.memcpy_async(h_toks.data, d.d_tree_tokens, u64(eff_max) * 4,
+		cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.memcpy_async(h_parents.data, d.d_tree_parents, u64(eff_max) * 4,
+		cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.memcpy_async(h_scores.data, d.d_tree_scores, u64(eff_max) * 4,
+		cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.stream_synchronize(stream)
+
+	mut n := h_cnt[0]
+	if n < 0 {
+		n = 0
+	}
+	if n > eff_max {
+		n = eff_max
+	}
+	mut toks := []u32{cap: n}
+	mut parents := []i32{cap: n}
+	mut scores := []f32{cap: n}
+	for i in 0 .. n {
+		toks << u32(h_toks[i])
+		parents << h_parents[i]
+		scores << h_scores[i]
+	}
+	d.total_drafts++
+	return DFlashTreeResult{
+		tokens:  toks
+		parents: parents
+		scores:  scores
+		bucket:  dflash_tree_bucket(n)
+	}
 }
 
 pub fn (mut d DFlashDrafter) propose_block(candidate_tokens []u32, draft_probs []f32, sum_sq_probs []f32) ([]u32, []f32) {
@@ -161,14 +825,29 @@ pub fn (mut d DFlashDrafter) propose_block(candidate_tokens []u32, draft_probs [
 }
 
 pub fn (mut d DFlashDrafter) close() {
+	d.free_runtime_buffers()
 	if cuda.is_cuda_enabled() {
 		for _, ptr in d.weight_ptrs {
 			if ptr != unsafe { nil } {
 				cuda.free_device(ptr)
 			}
 		}
+		for _, ptr in d.pinned_ptrs {
+			if ptr != unsafe { nil } {
+				cuda.free_host_pinned(ptr)
+			}
+		}
 	}
 	d.weight_ptrs.clear()
+	d.pinned_ptrs.clear()
+	d.layers.clear()
+	d.fc_w = unsafe { nil }
+	d.hidden_norm_w = unsafe { nil }
+	d.norm_w = unsafe { nil }
+	d.sel_proj_w = unsafe { nil }
+	d.sel_pred_cb = unsafe { nil }
+	d.sel_succ_cb = unsafe { nil }
+	d.embed_w = unsafe { nil }
 	d.gpu_ready = false
 }
 

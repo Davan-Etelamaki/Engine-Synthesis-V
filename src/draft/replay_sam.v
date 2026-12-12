@@ -1,11 +1,17 @@
 module draft
 
 pub const default_sam_window = 262144
+pub const suffix_ring_ways = 16
+pub const suffix_short_k = 3
+pub const suffix_long_k = 8
+pub const suffix_min_match = 6
+pub const suffix_max_match = 128
+pub const suffix_policy_buckets = 5
 
 pub struct ReplayConfig {
 pub:
 	hybrid_tokens int  = 8
-	max_tokens    int  = 256
+	max_tokens    int  = 127
 	gate_rounds   int  = 1
 	relax_veto    bool = true
 	skip_mtp      bool = true
@@ -17,30 +23,147 @@ pub:
 
 pub struct ReplayBandit {
 pub mut:
-	streak        int
-	reject_streak int
-	width         int = 8
-	cap           int = 8
-	armed         bool
-	replay_cap    int = 8
-	replay_streak int
-	vetoes        u64
-	accepts       u64
-	proposals     u64
+	streak           int
+	full_copy_streak int
+	reject_streak    int
+	width            int = 8
+	cap              int = 8
+	armed            bool
+	replay_cap       int = 8
+	replay_streak    int
+	vetoes           u64
+	accepts          u64
+	proposals        u64
 }
 
 pub struct SuffixMatch {
 pub:
-	matched int
-	draft   []u32
+	matched   int
+	draft     []u32
+	match_pos int = -1
+}
+
+pub struct SuffixRingBucket {
+pub mut:
+	pos   [16]int
+	head  int
+	count int
+}
+
+@[inline]
+fn (mut rb SuffixRingBucket) push(end_idx int) {
+	rb.pos[rb.head] = end_idx
+	rb.head = (rb.head + 1) & (suffix_ring_ways - 1)
+	if rb.count < suffix_ring_ways {
+		rb.count++
+	}
 }
 
 pub struct SuffixIndex {
 pub:
-	ngram_len int = 8
+	ngram_len int = suffix_long_k
+	min_match int = suffix_min_match
+	max_match int = suffix_max_match
 pub mut:
-	last_pos map[u64]int
-	indexed  int
+	short_table map[u64]SuffixRingBucket
+	long_table  map[u64]SuffixRingBucket
+	indexed     int
+}
+
+// 5-bucket Beta-geometric empirical survival policy keyed by match_len:
+// buckets: <6, <12, <24, <48, >=48.
+pub struct SuffixPolicy {
+pub mut:
+	alpha        [5]f64 = [f64(1.0), 3.0, 6.0, 12.0, 20.0]!
+	beta         [5]f64 = [f64(3.0), 2.0, 2.0, 2.0, 2.0]!
+	observations [5]u64
+	min_margin   f64 = 0.03
+}
+
+pub fn new_suffix_policy() SuffixPolicy {
+	return SuffixPolicy{}
+}
+
+pub fn suffix_policy_bucket(match_len int) int {
+	if match_len < 6 {
+		return 0
+	}
+	if match_len < 12 {
+		return 1
+	}
+	if match_len < 24 {
+		return 2
+	}
+	if match_len < 48 {
+		return 3
+	}
+	return 4
+}
+
+pub fn (sp &SuffixPolicy) survival_prob(match_len int) f64 {
+	b := suffix_policy_bucket(match_len)
+	denom := sp.alpha[b] + sp.beta[b]
+	if denom <= 0.0 {
+		return 0.5
+	}
+	p := sp.alpha[b] / denom
+	if p < 0.0 {
+		return 0.0
+	}
+	if p > 0.995 {
+		return 0.995
+	}
+	return p
+}
+
+// Expected emitted tokens (1 bonus + geometric sum of accepted draft tokens) for width k.
+pub fn (sp &SuffixPolicy) expected_tokens(match_len int, k int) f64 {
+	if k <= 0 {
+		return 1.0
+	}
+	p := sp.survival_prob(match_len)
+	mut sum := 1.0
+	mut prod := 1.0
+	for _ in 0 .. k {
+		prod *= p
+		sum += prod
+	}
+	return sum
+}
+
+// Expected throughput per base decode step: E[tok] / (1 + rc * k).
+pub fn (sp &SuffixPolicy) expected_throughput(match_len int, k int, rc f64) f64 {
+	eff_k := if k > 0 { k } else { 0 }
+	eff_rc := if rc > 0.0 { rc } else { 0.0 }
+	cost := 1.0 + eff_rc * f64(eff_k)
+	return sp.expected_tokens(match_len, eff_k) / cost
+}
+
+// Selects suffix replay over neural draft only when expected throughput beats neural_tps by >= min_margin (default 3%).
+pub fn (sp &SuffixPolicy) should_select_suffix(match_len int, suffix_k int, neural_tps f64, rc f64) bool {
+	if suffix_k <= 0 {
+		return false
+	}
+	suffix_tps := sp.expected_throughput(match_len, suffix_k, rc)
+	margin := if sp.min_margin > 0.0 { sp.min_margin } else { 0.03 }
+	return suffix_tps >= neural_tps * (1.0 + margin)
+}
+
+pub fn (mut sp SuffixPolicy) observe(match_len int, proposed int, accepted int) {
+	if proposed <= 0 {
+		return
+	}
+	b := suffix_policy_bucket(match_len)
+	acc := if accepted < 0 { 0 } else if accepted > proposed { proposed } else { accepted }
+	if sp.alpha[b] + sp.beta[b] > 200.0 {
+		sp.alpha[b] *= 0.9
+		sp.beta[b] *= 0.9
+	}
+	sp.alpha[b] += f64(acc)
+	if acc < proposed {
+		sp.beta[b] += 1.0
+	}
+	sp.observations[b]++
 }
 
 pub struct SamState {
@@ -56,12 +179,13 @@ pub struct ReplaySAM {
 pub:
 	max_window int = default_sam_window
 pub mut:
-	states        []SamState
-	last          int
-	tokens        []u32
-	ingested      int
-	follow_pos    int = -1
-	follow_streak int
+	states          []SamState
+	last            int
+	tokens          []u32
+	ingested        int
+	follow_pos      int = -1
+	follow_base_pos int = -1
+	follow_streak   int
 }
 
 pub enum DraftSource {
@@ -84,10 +208,11 @@ pub mut:
 	total_rows      int
 	replay_cap      int = 8
 	replay_streak   int
-	replay_ramp_cap bool = true
-	replay_relax_veto bool = true
-	replay_batch_cap bool = true
-	replay_skip_mtp bool = true
+	replay_ramp_cap      bool = true
+	replay_relax_veto    bool = true
+	replay_batch_cap     bool = true
+	replay_skip_mtp      bool = true
+	suffix_policy_active bool
 }
 
 pub struct MergedDraft {
@@ -103,9 +228,13 @@ pub:
 }
 
 pub fn new_suffix_index(ngram_len int) SuffixIndex {
+	min_m := if ngram_len > 0 && ngram_len < suffix_min_match { ngram_len } else { suffix_min_match }
 	return SuffixIndex{
-		ngram_len: ngram_len
-		last_pos: map[u64]int{}
+		ngram_len: if ngram_len > 0 { ngram_len } else { suffix_long_k }
+		min_match: min_m
+		max_match: suffix_max_match
+		short_table: map[u64]SuffixRingBucket{}
+		long_table: map[u64]SuffixRingBucket{}
 	}
 }
 
@@ -120,40 +249,83 @@ fn hash_slice(tokens []u32, end_idx int, k int) u64 {
 }
 
 pub fn (mut si SuffixIndex) update(tokens []u32) {
-	k := si.ngram_len
-	if tokens.len < k {
+	if tokens.len < si.indexed {
+		si.short_table = map[u64]SuffixRingBucket{}
+		si.long_table = map[u64]SuffixRingBucket{}
+		si.indexed = 0
+	}
+	if tokens.len <= suffix_short_k {
 		return
 	}
-	mut start := if si.indexed > k - 1 { si.indexed } else { k - 1 }
+	start := if si.indexed > suffix_short_k - 1 { si.indexed } else { suffix_short_k - 1 }
 	for end_idx := start; end_idx < tokens.len - 1; end_idx++ {
-		h := hash_slice(tokens, end_idx, k)
-		si.last_pos[h] = end_idx
+		h3 := hash_slice(tokens, end_idx, suffix_short_k)
+		mut b3 := si.short_table[h3]
+		b3.push(end_idx)
+		si.short_table[h3] = b3
+		if end_idx >= suffix_long_k - 1 {
+			h8 := hash_slice(tokens, end_idx, suffix_long_k)
+			mut b8 := si.long_table[h8]
+			b8.push(end_idx)
+			si.long_table[h8] = b8
+		}
 	}
 	si.indexed = tokens.len - 1
 }
 
-// O(1) rolling-hash suffix lookup returning up to `want` continuation tokens.
-pub fn (mut si SuffixIndex) match_fast(tokens []u32, want int) SuffixMatch {
-	k := si.ngram_len
+@[inline]
+fn scan_ring_bucket(tokens []u32, rb SuffixRingBucket, min_m int, max_m int, best_m_in int, best_end_in int) (int, int) {
 	n := tokens.len
-	if n < k + 1 || want <= 0 {
+	mut best_m := best_m_in
+	mut best_end := best_end_in
+	for step := 0; step < rb.count; step++ {
+		slot := (rb.head - 1 - step + suffix_ring_ways) & (suffix_ring_ways - 1)
+		prev_end := rb.pos[slot]
+		if prev_end < min_m - 1 || prev_end >= n - 1 {
+			continue
+		}
+		mut m := 0
+		for m < max_m && prev_end - m >= 0 && tokens[prev_end - m] == tokens[n - 1 - m] {
+			m++
+		}
+		if m >= min_m {
+			if m > best_m || (m == best_m && prev_end > best_end) {
+				best_m = m
+				best_end = prev_end
+			}
+		}
+	}
+	return best_m, best_end
+}
+
+// Dual-table (3-gram + 8-gram) 16-way recency-ring suffix lookup selecting the
+// longest matching span up to max_match (128), breaking ties by recency.
+pub fn (mut si SuffixIndex) match_fast(tokens []u32, want int) SuffixMatch {
+	n := tokens.len
+	min_m := if si.min_match > 0 { si.min_match } else { suffix_min_match }
+	max_m := if si.max_match > 0 { si.max_match } else { suffix_max_match }
+	if n < min_m + 1 || want <= 0 {
 		return SuffixMatch{}
 	}
 	si.update(tokens)
-	h := hash_slice(tokens, n - 1, k)
-	prev_end := si.last_pos[h] or { return SuffixMatch{} }
-	if prev_end >= n - 1 {
+	mut best_m := 0
+	mut best_end := -1
+	if n >= suffix_long_k {
+		h8 := hash_slice(tokens, n - 1, suffix_long_k)
+		if rb8 := si.long_table[h8] {
+			best_m, best_end = scan_ring_bucket(tokens, rb8, min_m, max_m, best_m, best_end)
+		}
+	}
+	if best_m < suffix_long_k && n >= suffix_short_k {
+		h3 := hash_slice(tokens, n - 1, suffix_short_k)
+		if rb3 := si.short_table[h3] {
+			best_m, best_end = scan_ring_bucket(tokens, rb3, min_m, max_m, best_m, best_end)
+		}
+	}
+	if best_end < 0 {
 		return SuffixMatch{}
 	}
-	// Verify exact match of the k-gram + extend up to 16 tokens backward
-	mut m := 0
-	for m < 16 && prev_end - m >= 0 && tokens[prev_end - m] == tokens[n - 1 - m] {
-		m++
-	}
-	if m < k {
-		return SuffixMatch{}
-	}
-	best_start := prev_end + 1
+	best_start := best_end + 1
 	avail := n - best_start
 	if avail <= 0 {
 		return SuffixMatch{}
@@ -164,8 +336,9 @@ pub fn (mut si SuffixIndex) match_fast(tokens []u32, want int) SuffixMatch {
 		out << tokens[best_start + i]
 	}
 	return SuffixMatch{
-		matched: m
+		matched: best_m
 		draft: out
+		match_pos: best_start
 	}
 }
 
@@ -199,6 +372,7 @@ pub fn (mut sam ReplaySAM) reset() {
 	sam.tokens = []u32{}
 	sam.ingested = 0
 	sam.follow_pos = -1
+	sam.follow_base_pos = -1
 	sam.follow_streak = 0
 }
 
@@ -341,6 +515,48 @@ pub fn (sam &ReplaySAM) match_suffix_sam_tiled(min_match int, want int) SuffixMa
 	return sm
 }
 
+// Seeds follow_pos / follow_base_pos from a suffix hit position.
+pub fn (mut s ReplaySAM) seed_follow(best_start int) {
+	if best_start >= 0 && best_start < s.tokens.len {
+		s.follow_base_pos = best_start
+		s.follow_pos = best_start
+		if s.follow_streak == 0 {
+			s.follow_streak = 1
+		}
+	}
+}
+
+// Advances sticky follow cursor strictly by accepted token count on commit.
+pub fn (mut s ReplaySAM) commit_follow(accepted int) {
+	if s.follow_base_pos < 0 {
+		return
+	}
+	if accepted > 0 {
+		next_pos := s.follow_base_pos + accepted
+		if next_pos < s.tokens.len {
+			s.follow_pos = next_pos
+			s.follow_base_pos = next_pos
+		} else {
+			s.follow_pos = -1
+			s.follow_base_pos = -1
+			s.follow_streak = 0
+		}
+	} else {
+		s.follow_pos = -1
+		s.follow_base_pos = -1
+		s.follow_streak = 0
+	}
+}
+
+// Runs match_suffix_sam_tiled and seeds follow_pos on hit so subsequent rounds can follow.
+pub fn (mut s ReplaySAM) match_suffix_sam_tiled_seeded(min_match int, want int) SuffixMatch {
+	sm, best_start := s.match_suffix_sam_with_pos(min_match, want, true)
+	if sm.draft.len > 0 && best_start >= 0 {
+		s.seed_follow(best_start)
+	}
+	return sm
+}
+
 @[inline]
 fn matches_recent_tail(tokens []u32, recent []u32, cand int, anchor_len int) bool {
 	if anchor_len <= 0 || cand < anchor_len || cand >= tokens.len || recent.len < anchor_len {
@@ -402,10 +618,12 @@ pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) Suffix
 				out << s.tokens[hit_pos + i]
 			}
 			matched := matched_backward_count(s.tokens, recent, hit_pos)
+			s.follow_base_pos = hit_pos
 			s.follow_pos = hit_pos + take
 			return SuffixMatch{
 				matched: matched
 				draft:   out
+				match_pos: hit_pos
 			}
 		}
 	}
@@ -414,9 +632,14 @@ pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) Suffix
 	init_want := if max_draft < 24 { max_draft } else { 24 }
 	sm, best_start := s.match_suffix_sam_with_pos(anchor_len, init_want, false)
 	if sm.draft.len > 0 && best_start >= 0 && matches_recent_tail(s.tokens, recent, best_start, anchor_len) {
+		s.follow_base_pos = best_start
 		s.follow_pos = best_start + sm.draft.len
 		s.follow_streak = 1
-		return sm
+		return SuffixMatch{
+			matched: sm.matched
+			draft: sm.draft
+			match_pos: best_start
+		}
 	}
 
 	// 3. Fallback scan when `recent` was not appended to `s.tokens` (corpus-only SAM).
@@ -429,16 +652,19 @@ pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) Suffix
 				out << s.tokens[cand + i]
 			}
 			matched := matched_backward_count(s.tokens, recent, cand)
+			s.follow_base_pos = cand
 			s.follow_pos = cand + take
 			s.follow_streak = 1
 			return SuffixMatch{
 				matched: matched
 				draft:   out
+				match_pos: cand
 			}
 		}
 	}
 
 	s.follow_pos = -1
+	s.follow_base_pos = -1
 	s.follow_streak = 0
 	return SuffixMatch{}
 }
@@ -492,6 +718,29 @@ pub fn match_suffix(tokens []u32, min_match int, want int) SuffixMatch {
 	}
 }
 
+@[inline]
+fn next_replay_ladder_width(cur int, max_tokens int) int {
+	next_w := if cur < 15 {
+		15
+	} else if cur < 31 {
+		31
+	} else if cur < 63 {
+		63
+	} else {
+		127
+	}
+	return if next_w < max_tokens { next_w } else { max_tokens }
+}
+
+pub fn (mut b ReplayBandit) reset_non_replay(hybrid_tokens int) {
+	b.streak = 0
+	b.full_copy_streak = 0
+	b.replay_streak = 0
+	b.cap = hybrid_tokens
+	b.width = hybrid_tokens
+	b.replay_cap = hybrid_tokens
+}
+
 pub fn (b &ReplayBandit) target_width(cfg ReplayConfig, matched int, n_replay_rows int, total_rows int) int {
 	if matched < cfg.hybrid_tokens || b.reject_streak > 0 {
 		return cfg.hybrid_tokens
@@ -501,17 +750,23 @@ pub fn (b &ReplayBandit) target_width(cfg ReplayConfig, matched int, n_replay_ro
 	}
 	eff_r := effective_replay_cap(cfg.max_tokens, cfg.hybrid_tokens, n_replay_rows, total_rows, cfg.batch_cap)
 	mut w := if cfg.anchor_chunk {
-		if b.armed {
+		if b.full_copy_streak >= 1 && b.armed {
 			b.cap
 		} else {
-			eff_r
+			init_cap := if eff_r < 31 { eff_r } else { 31 }
+			if b.armed && b.cap < init_cap { b.cap } else { init_cap }
 		}
 	} else if b.armed {
 		b.cap
 	} else {
 		ramp_initial_cap(eff_r, matched, cfg.ramp_cap)
 	}
-	if !cfg.anchor_chunk && matched < 16 && !b.armed {
+	if cfg.anchor_chunk {
+		match_cap := matched * 4
+		if w > match_cap {
+			w = match_cap
+		}
+	} else if matched < 16 && !b.armed {
 		weak_cap := cfg.hybrid_tokens * 2
 		if w > weak_cap {
 			w = weak_cap
@@ -530,7 +785,7 @@ pub fn (b &ReplayBandit) mtp_agrees(cfg ReplayConfig, mtp_short []u32, replay_dr
 	if mtp_short.len == 0 || replay_draft.len == 0 {
 		return true
 	}
-	if cfg.relax_veto && (b.streak >= cfg.gate_rounds || matched >= 16) {
+	if cfg.relax_veto && b.streak >= cfg.gate_rounds && b.reject_streak == 0 {
 		return replay_draft[0] == mtp_short[0]
 	}
 	lim := if mtp_short.len < replay_draft.len { mtp_short.len } else { replay_draft.len }
@@ -552,19 +807,20 @@ pub fn (mut b ReplayBandit) observe(cfg ReplayConfig, proposed int, accepted int
 	b.accepts += u64(if accepted > 0 { accepted } else { 0 })
 	if accepted >= proposed {
 		b.streak++
+		b.full_copy_streak++
 		b.reject_streak = 0
 		if cfg.anchor_chunk {
-			if !was_armed {
-				b.cap = cfg.max_tokens
-				b.width = cfg.max_tokens
+			base := if !was_armed {
+				proposed
+			} else if b.cap > proposed {
+				b.cap
 			} else {
-				c4 := b.cap * 4
-				p2 := proposed * 2
-				next_cap := if c4 > p2 { c4 } else { p2 }
-				b.cap = if next_cap < cfg.max_tokens { next_cap } else { cfg.max_tokens }
-				w2 := if p2 > cfg.hybrid_tokens { p2 } else { cfg.hybrid_tokens }
-				b.width = if w2 < cfg.max_tokens { w2 } else { cfg.max_tokens }
+				proposed
 			}
+			next_w := next_replay_ladder_width(base, cfg.max_tokens)
+			clamped := if next_w > cfg.hybrid_tokens { next_w } else { cfg.hybrid_tokens }
+			b.cap = clamped
+			b.width = clamped
 		} else {
 			b.width = if proposed * 2 < cfg.max_tokens { proposed * 2 } else { cfg.max_tokens }
 			next_cap := b.cap * 2
@@ -575,33 +831,20 @@ pub fn (mut b ReplayBandit) observe(cfg ReplayConfig, proposed int, accepted int
 		}
 	} else {
 		b.streak = 0
-		if cfg.anchor_chunk && cfg.hyst {
-			half := if proposed / 2 > cfg.hybrid_tokens { proposed / 2 } else { cfg.hybrid_tokens }
-			b.width = half
-			if accepted <= 0 {
-				if b.cap > cfg.hybrid_tokens && proposed > cfg.hybrid_tokens {
-					b.cap = half
-					if b.cap <= cfg.hybrid_tokens {
-						b.reject_streak++
-					} else {
-						b.reject_streak = 0
-					}
-				} else {
-					b.reject_streak++
-					b.cap = cfg.hybrid_tokens
-					b.width = cfg.hybrid_tokens
-				}
-			} else if accepted < proposed / 4 {
-				b.reject_streak = 0
-				b.cap = half
-			} else {
-				b.reject_streak = 0
-				b.cap = if proposed > cfg.hybrid_tokens { proposed } else { cfg.hybrid_tokens }
-			}
-		} else if accepted <= 0 {
+		b.full_copy_streak = 0
+		if accepted <= 0 {
 			b.reject_streak++
 			b.width = cfg.hybrid_tokens
 			b.cap = cfg.hybrid_tokens
+		} else if cfg.anchor_chunk && cfg.hyst {
+			half := if proposed / 2 > cfg.hybrid_tokens { proposed / 2 } else { cfg.hybrid_tokens }
+			b.width = half
+			b.reject_streak = 0
+			if accepted < proposed / 4 {
+				b.cap = half
+			} else {
+				b.cap = if proposed > cfg.hybrid_tokens { proposed } else { cfg.hybrid_tokens }
+			}
 		} else {
 			b.reject_streak = 0
 			half := proposed / 2
@@ -622,6 +865,7 @@ pub fn (mut b ReplayBandit) observe(cfg ReplayConfig, proposed int, accepted int
 pub fn (mut b ReplayBandit) record_veto() {
 	b.vetoes++
 	b.streak = 0
+	b.full_copy_streak = 0
 	b.replay_streak = 0
 }
 
@@ -631,7 +875,7 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 	if cfg.max_tokens <= 0 {
 		cfg = ReplayConfig{
 			hybrid_tokens: 8
-			max_tokens: 256
+			max_tokens: 127
 			gate_rounds: 1
 			relax_veto: row_state.replay_relax_veto
 			skip_mtp: row_state.replay_skip_mtp
@@ -643,11 +887,9 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 	}
 	// 1. Replay SAM candidate
 	if (row_state.matched >= cfg.hybrid_tokens || row_state.matched >= 16) && sam_tokens.len > 0 {
-		agrees := if row_state.bandit.reject_streak > 0 && mtp_tokens.len > 0 {
-			sam_tokens[0] == mtp_tokens[0]
-		} else if row_state.matched >= 16
-			|| (row_state.replay_skip_mtp && (row_state.bandit.streak >= cfg.gate_rounds
-				|| (cfg.hyst && row_state.bandit.cap > cfg.hybrid_tokens))) {
+		skip_allowed := row_state.replay_skip_mtp && row_state.suffix_policy_active
+			&& row_state.bandit.full_copy_streak >= 1 && row_state.bandit.reject_streak == 0
+		agrees := if skip_allowed {
 			true
 		} else {
 			row_state.bandit.mtp_agrees(cfg, mtp_tokens, sam_tokens, row_state.matched)

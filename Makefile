@@ -102,7 +102,10 @@ V_TEST_SRCS := \
 	src/model/qwen4_streamk_scan_dispatch_test.v \
 	src/proof_ledger_parser_splade_test.v \
 	src/proof_margin_qualify_telemetry_test.v \
-	src/model/qwen4_givens_reservoir_dispatch_test.v
+	src/model/qwen4_givens_reservoir_dispatch_test.v \
+	src/proof_dflash2_batch_spec_test.v \
+	src/proof_math_full_audit_test.v \
+	src/proof_live_wiring_zero_dead_code_test.v
 CUDA_TEST_DIR := build/tests/$(ARCH_KEY)
 CUDA_TEST_SRCS := $(sort $(wildcard tests/cuda/test_*.cu))
 CUDA_TEST_BINS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%,$(CUDA_TEST_SRCS))

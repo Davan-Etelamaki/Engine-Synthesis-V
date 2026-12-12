@@ -257,6 +257,11 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['lora_spec'] = desc_hard_str('')
 	d['abl_proj_path'] = desc_hard_str('')
 	d['draft_model_dir'] = desc_hard_str('')
+	d['dflash_model_dir'] = desc_hard_str('')
+	d['gdn_state_fp32_mask'] = KnobDescriptor{ typ: 'int', unit: 'bitmask', min_v: 0, max_v: 18446744073709551615.0, step: 1, hot: true }
+	d['gdn_state_fp8s_mode'] = desc_int_unit('gdn_state_fp8s_mode', 0, 2, 'mode', true)
+	d['prefix_wait_ms'] = desc_int_unit('prefix_wait_ms', 0, 5000, 'ms', true)
+	d['cjk_head_block'] = desc_bool()
 	d['kv_resident_tokens'] = desc_hard_i('tokens', 0, 393216)
 	d['embed_host'] = KnobDescriptor{
 		typ:         'bool'

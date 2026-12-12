@@ -1,5 +1,6 @@
 module kv
 
+import cuda
 import storage
 
 pub enum PageTierState {
@@ -406,6 +407,10 @@ pub fn (mut pt PageTable) store_offloaded_prefix_page(phash u64, data []u8) ! {
 		tok_count: pt.page_size
 		last_access: pt.access_tick
 	}
+	if (pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0)
+		&& data.len > 0 {
+		pt.host_kv_pool.put_page(phash, 0, data) or {}
+	}
 	pt.ram_bytes_used += u64(data.len)
 	pt.ram_lru << phash
 	for pt.max_ram_bytes > 0 && pt.ram_bytes_used > pt.max_ram_bytes && pt.ram_lru.len > 1 {
@@ -418,10 +423,12 @@ pub fn (mut pt PageTable) store_offloaded_prefix_page(phash u64, data []u8) ! {
 		if pt.disk_tier != unsafe { nil } {
 			pt.demote_ram_to_disk(old_h) or {
 				pt.ram_pages.delete(old_h)
+				pt.host_kv_pool.remove_page(old_h, 0)
 				u64(0)
 			}
 		} else {
 			pt.ram_pages.delete(old_h)
+			pt.host_kv_pool.remove_page(old_h, 0)
 		}
 		pt.ram_bytes_used = if pt.ram_bytes_used >= old_sz {
 			pt.ram_bytes_used - old_sz
@@ -432,6 +439,11 @@ pub fn (mut pt PageTable) store_offloaded_prefix_page(phash u64, data []u8) ! {
 }
 
 pub fn (mut pt PageTable) load_offloaded_prefix_page(phash u64) !([]u8, bool) {
+	if pt.host_kv_pool.has_page(phash, 0) {
+		bytes := pt.host_kv_pool.get_page_tracked(phash, 0)!
+		pt.prefix_ram_hits++
+		return bytes, false
+	}
 	if rp := pt.ram_pages[phash] {
 		pt.prefix_ram_hits++
 		return rp.data.clone(), false
@@ -457,6 +469,20 @@ pub fn (mut pt PageTable) load_offloaded_prefix_pages_batch(phashes []u64) ([][]
 	for i, phash in phashes {
 		if phash == 0 {
 			continue
+		}
+		if pt.host_kv_pool.has_page(phash, 0) {
+			if bytes := pt.host_kv_pool.get_page_tracked(phash, 0) {
+				pt.access_tick++
+				if phash in pt.ram_pages {
+					pt.ram_pages[phash].last_access = pt.access_tick
+				}
+				pt.ram_lru << phash
+				results[i] = bytes
+				pt.prefix_ram_hits++
+				pt.restores++
+				ram_hits++
+				continue
+			}
 		}
 		if rp := pt.ram_pages[phash] {
 			pt.access_tick++
@@ -1064,6 +1090,7 @@ fn (mut pt PageTable) evict_ram_lru_if_needed(incoming_phash u64) {
 			pt.demote_ram_to_disk(oldest_k) or {}
 		}
 		pt.ram_pages.delete(oldest_k)
+		pt.host_kv_pool.remove_page(oldest_k, 0)
 	}
 }
 
@@ -1092,7 +1119,7 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 		data: p.data.clone()
 	}
 	if (pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0) && p.data.len > 0 {
-		pt.host_kv_pool.put_page(phash, phys_id, p.data) or {}
+		pt.host_kv_pool.put_page(phash, 0, p.data) or {}
 	}
 	pt.evictions_to_ram++
 	if pt.xpool_reclaim && pt.pages[phys_id].ref_count == 0 {
@@ -1105,16 +1132,106 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 }
 
 pub fn (mut pt PageTable) promote_from_ram(phash u64) !int {
-	rp := pt.ram_pages[phash] or { return error('page ${phash} not in RAM tier') }
-	pid := pt.alloc_page(rp.was_sink)!
+	mut was_sink := false
+	mut tok_count := 0
+	mut data := []u8{}
+	mut found := false
+	if rp := pt.ram_pages[phash] {
+		was_sink = rp.was_sink
+		tok_count = rp.tok_count
+		data = rp.data.clone()
+		found = true
+	}
+	if pt.host_kv_pool.has_page(phash, 0) {
+		host_bytes := pt.host_kv_pool.get_page_tracked(phash, 0)!
+		data = host_bytes.clone()
+		if tok_count <= 0 {
+			tok_count = if host_bytes.len / 4 <= pt.page_size {
+				host_bytes.len / 4
+			} else {
+				pt.page_size
+			}
+		}
+		found = true
+	}
+	if !found {
+		return error('page ${phash} not in RAM tier')
+	}
+	pid := pt.alloc_page(was_sink)!
 	pt.pages[pid].phash = phash
-	pt.pages[pid].tok_count = rp.tok_count
-	pt.pages[pid].data = rp.data.clone()
+	pt.pages[pid].tok_count = tok_count
+	pt.pages[pid].data = data
 	pt.pages[pid].tier = .vram
 	pt.pages[pid].disk_synced = false
 	pt.ram_pages.delete(phash)
+	pt.host_kv_pool.remove_page(phash, 0)
+	pt.prefix_ram_hits++
 	pt.restores++
 	return pid
+}
+
+// restore_page_from_host restores an evicted page stored in HostKvStreamPool
+// back into VRAM, updating hit/restore counters and hot-slot tracking.
+pub fn (mut pt PageTable) restore_page_from_host(seq_id u64, page_idx int, is_sink bool) !int {
+	data := pt.host_kv_pool.get_page_tracked(seq_id, page_idx)!
+	pid := pt.alloc_page(is_sink)!
+	tok_count := if data.len / 4 <= pt.page_size { data.len / 4 } else { pt.page_size }
+	pt.pages[pid].phash = seq_id
+	pt.pages[pid].tok_count = tok_count
+	pt.pages[pid].data = data
+	pt.pages[pid].tier = .vram
+	pt.pages[pid].disk_synced = false
+	_, _ = pt.host_kv_pool.touch_hot_slot(seq_id, page_idx)
+	pt.prefix_ram_hits++
+	pt.restores++
+	return pid
+}
+
+// restore_page_from_host_h2d restores a pinned host RAM page to VRAM, issuing an
+// async H2D copy when CUDA is enabled and dst_dev is non-nil, plus CPU buffer restore.
+pub fn (mut pt PageTable) restore_page_from_host_h2d(seq_id u64, page_idx int, is_sink bool, dst_dev voidptr, stream cuda.Stream) !int {
+	if cuda.is_cuda_enabled() && dst_dev != unsafe { nil } {
+		nbytes := pt.host_kv_pool.get_page_h2d_async(seq_id, page_idx, dst_dev, stream)!
+		pid := pt.alloc_page(is_sink)!
+		tok_count := if nbytes / 4 <= pt.page_size { nbytes / 4 } else { pt.page_size }
+		pt.pages[pid].phash = seq_id
+		pt.pages[pid].tok_count = tok_count
+		pt.pages[pid].tier = .vram
+		pt.pages[pid].disk_synced = false
+		_, _ = pt.host_kv_pool.touch_hot_slot(seq_id, page_idx)
+		pt.prefix_ram_hits++
+		pt.restores++
+		return pid
+	}
+	return pt.restore_page_from_host(seq_id, page_idx, is_sink)
+}
+
+// restore_prefix_from_host restores an offloaded prefix page keyed by phash from
+// HostKvStreamPool back into VRAM.
+pub fn (mut pt PageTable) restore_prefix_from_host(phash u64, is_sink bool) !int {
+	data := pt.host_kv_pool.get_page_tracked(phash, 0)!
+	mut was_sink := is_sink
+	mut tok_count := if data.len / 4 <= pt.page_size { data.len / 4 } else { pt.page_size }
+	if rp := pt.ram_pages[phash] {
+		was_sink = rp.was_sink || is_sink
+		if rp.tok_count > 0 {
+			tok_count = rp.tok_count
+		}
+		pt.ram_pages.delete(phash)
+	}
+	pid := pt.alloc_page(was_sink)!
+	pt.pages[pid].phash = phash
+	pt.pages[pid].tok_count = tok_count
+	pt.pages[pid].data = data
+	pt.pages[pid].tier = .vram
+	pt.pages[pid].disk_synced = false
+	pt.prefix_ram_hits++
+	pt.restores++
+	return pid
+}
+
+pub fn (pt &PageTable) host_kv_pool_stats() HostKvPoolStats {
+	return pt.host_kv_pool.stats()
 }
 
 pub fn (mut pt PageTable) evict_lru_to_ram() !int {
@@ -1295,6 +1412,7 @@ pub fn (mut pt PageTable) demote_to_disk_with_payload(pid int, payload_override 
 	dt.put_page(phash, payload)!
 	// Zero-redundancy: remove RAM copy once persisted to L3 disk tier
 	pt.ram_pages.delete(phash)
+	pt.host_kv_pool.remove_page(phash, 0)
 	pt.disk_pages[phash] = ArchivedPage{
 		phash: phash
 		tier: .disk
@@ -1319,6 +1437,7 @@ pub fn (mut pt PageTable) demote_ram_to_disk(phash u64) !u64 {
 	mut dt := unsafe { pt.disk_tier }
 	dt.put_page(phash, rp.data)!
 	pt.ram_pages.delete(phash)
+	pt.host_kv_pool.remove_page(phash, 0)
 	pt.disk_pages[phash] = ArchivedPage{
 		phash: phash
 		tier: .disk
@@ -1334,11 +1453,23 @@ pub fn (mut pt PageTable) restore_page(phash u64, is_sink bool) !int {
 	mut tok_count := 0
 	mut was_sink := is_sink
 	mut from_disk := false
-	if rp := pt.ram_pages[phash] {
+	if pt.host_kv_pool.has_page(phash, 0) {
+		data = pt.host_kv_pool.get_page_tracked(phash, 0)!
+		if rp := pt.ram_pages[phash] {
+			tok_count = rp.tok_count
+			was_sink = rp.was_sink || is_sink
+			pt.ram_pages.delete(phash)
+		} else {
+			tok_count = if data.len / 4 <= pt.page_size { data.len / 4 } else { pt.page_size }
+		}
+		pt.host_kv_pool.remove_page(phash, 0)
+		pt.prefix_ram_hits++
+	} else if rp := pt.ram_pages[phash] {
 		data = rp.data.clone()
 		tok_count = rp.tok_count
 		was_sink = rp.was_sink || is_sink
 		pt.ram_pages.delete(phash)
+		pt.prefix_ram_hits++
 	} else {
 		if pt.disk_tier == unsafe { nil } {
 			return error('page ${phash} not in RAM and no DiskTier attached')

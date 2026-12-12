@@ -141,6 +141,7 @@ All implementations in this repository are **clean-room native CUDA C++20 and V 
   - *FactorSpec* (`arXiv:2611.02297`) — Relational constraints for structured speculative drafting.
   - *Floodgates LoRA* (`arXiv:2611.33896`) — Zero-KV self-speculative decoding for looped and depth-skip transformers.
   - *FlashMap: Flow Map Speculative Decoding* (`arXiv:2610.24365`) — Flow-map block/tree drafting.
+  - *DFlash* — Bidirectional block-diffusion speculative drafting (`DFlash2DraftModel` format compatibility) with sliding-window attention and rank-reduced candidate selection.
   - *SparseSpec / PillarAttn* (`arXiv:2512.01278`) — Verification-score EMA and top-k pillar page selection.
 - **Attention, Prefill & KV Compression:**
   - *FlashAttention / FlashAttention-2* — Tri Dao et al. (IO-aware tiled exact attention).

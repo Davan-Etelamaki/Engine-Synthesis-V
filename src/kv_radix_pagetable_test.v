@@ -1657,3 +1657,249 @@ fn test_w5_04_ncm_mbr_and_unified_quorum2_consensus() {
 	assert cons_resp.body.contains('"selected_index":2') || cons_resp.body.contains('"selected_index":1')
 	assert !cons_resp.body.contains('"selected_index":3')
 }
+
+fn test_multimodal_image_radix_no_wrong_image_collision_and_same_image_hit() {
+	// Identical prompt template: 4 text prefix tokens + 4 image placeholder tokens + 4 text suffix tokens.
+	// Page size = 4 -> Block 0 = text prefix, Block 1 = image placeholders, Block 2 = text suffix.
+	prompt_ids := [u32(101), 102, 103, 104, 151655, 151655, 151655, 151655, 201, 202, 203, 204]
+	orig_snapshot := prompt_ids.clone()
+
+	span_img_a := kv.RadixImageSpan{
+		start_pos:  4
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   u64(0x1111222233334444)
+		embeds_f16: [u16(0x3c00), 0x4000, 0x4200, 0x4400]
+	}
+	// Identical grid dimensions and placeholder tokens, DIFFERENT image bytes.
+	span_img_b := kv.RadixImageSpan{
+		start_pos:  4
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   u64(0x9999aaaabbbbcccc)
+		embeds_f16: [u16(0x3c01), 0x4000, 0x4200, 0x4400]
+	}
+	// Identical grid dimensions and img_hash=0, differing only in a single patch u16 value.
+	span_img_c := kv.RadixImageSpan{
+		start_pos:  4
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   0
+		embeds_f16: [u16(0x3c00), 0x4000, 0x4200, 0x4401]
+	}
+
+	// Verify u64 key encoding sets bit63=1 ONLY on image span tokens and leaves prompt_ids untouched.
+	keys_a := kv.build_multimodal_radix_keys_u64(prompt_ids, [span_img_a])
+	keys_b := kv.build_multimodal_radix_keys_u64(prompt_ids, [span_img_b])
+	assert prompt_ids == orig_snapshot
+	assert keys_a.len == prompt_ids.len && keys_b.len == prompt_ids.len
+	for i := 0; i < 4; i++ {
+		assert (keys_a[i] & u64(0x8000000000000000)) == 0
+		assert keys_a[i] == u64(prompt_ids[i])
+		assert keys_a[i] == keys_b[i]
+	}
+	for i := 4; i < 8; i++ {
+		assert (keys_a[i] & u64(0x8000000000000000)) != 0
+		assert (keys_b[i] & u64(0x8000000000000000)) != 0
+		assert keys_a[i] != keys_b[i]
+	}
+
+	// Insert request A (with image A) into RadixTree.
+	mut rt := kv.new_radix_tree()
+	leaf_a, ins_a := rt.insert_prefix_multimodal(prompt_ids, [span_img_a], [10, 11, 12], 4, 5, 0)
+	assert leaf_a > 0 && ins_a == [10, 11, 12]
+
+	// (a) Different image B with identical template + identical grid MUST NOT match past image start (pos 4).
+	m_b := rt.match_prefix_multimodal(prompt_ids, [span_img_b], 4)
+	assert m_b.matched_tokens == 4, 'expected only pre-image text block (4 toks) to match, got ${m_b.matched_tokens}'
+	assert m_b.page_ids == [10]
+
+	// Different image C (even with img_hash=0, differing only in embeds_f16) MUST NOT match past image start.
+	m_c := rt.match_prefix_multimodal(prompt_ids, [span_img_c], 4)
+	assert m_c.matched_tokens == 4
+	assert m_c.page_ids == [10]
+
+	// When image starts at position 0, different image MUST match 0 tokens total.
+	span_pos0_a := kv.RadixImageSpan{
+		start_pos:  0
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   u64(0xaaaa)
+		embeds_f16: [u16(1), 2, 3, 4]
+	}
+	span_pos0_b := kv.RadixImageSpan{
+		start_pos:  0
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   u64(0xbbbb)
+		embeds_f16: [u16(5), 6, 7, 8]
+	}
+	mut rt0 := kv.new_radix_tree()
+	_, _ = rt0.insert_prefix_multimodal(prompt_ids, [span_pos0_a], [20, 21, 22], 4, 3, 0)
+	m_pos0_diff := rt0.match_prefix_multimodal(prompt_ids, [span_pos0_b], 4)
+	assert m_pos0_diff.matched_tokens == 0
+
+	// (b) Identical image A + identical prompt DOES hit the full prefix cache!
+	m_a := rt.match_prefix_multimodal(prompt_ids, [span_img_a], 4)
+	assert m_a.matched_tokens == 12
+	assert m_a.page_ids == [10, 11, 12]
+	assert m_a.gdn_checkpoint_id == 5
+
+	// Server request_runner helper matches the exact same content-keyed tokens.
+	srv_span_a := model.ImageEmbedSpan{
+		start_pos:  4
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   u64(0x1111222233334444)
+		embeds_f16: [u16(0x3c00), 0x4000, 0x4200, 0x4400]
+	}
+	srv_span_b := model.ImageEmbedSpan{
+		start_pos:  4
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   u64(0x9999aaaabbbbcccc)
+		embeds_f16: [u16(0x3c01), 0x4000, 0x4200, 0x4400]
+	}
+	req_toks_a := server.build_request_radix_tokens(prompt_ids, [srv_span_a])
+	req_toks_b := server.build_request_radix_tokens(prompt_ids, [srv_span_b])
+	assert rt.match_prefix_full(req_toks_a, 4).matched_tokens == 12
+	assert rt.match_prefix_full(req_toks_b, 4).matched_tokens == 4
+	assert prompt_ids == orig_snapshot
+}
+
+fn test_host_kv_stream_pool_evict_and_restore_hits() {
+	mut pt := kv.new_page_table(8, 4, true, false)
+	// Configure pinned host RAM pool (2 resident pages, 16 MiB host budget).
+	pt.configure_host_kv(8, 16)
+	defer {
+		pt.close_pools()
+	}
+
+	// 1. Append 12 tokens (3 pages of 4 tokens) so page 0..2 populate data and trigger hot-slot spill.
+	toks := [u32(10), 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120]
+	pids := pt.append_tokens_kv(42, toks) or { panic('append_tokens_kv failed: ${err}') }
+	assert pids.len == 3
+	orig_p1_bytes := pt.pages[pids[1]].data.clone()
+	assert orig_p1_bytes.len == 16
+
+	// 2. Demote page 1 to RAM -> writes into HostKvStreamPool under (phash, 0).
+	phash := pt.demote_to_ram(pids[1]) or { panic('demote_to_ram failed: ${err}') }
+	assert phash != 0
+	assert pt.host_kv_pool.has_page(phash, 0)
+	st_after_put := pt.host_kv_pool_stats()
+	assert st_after_put.puts >= 1
+	assert st_after_put.used_host_bytes > 0
+
+	// Clear ram_pages map copy to prove restore comes from HostKvStreamPool.get_page()!
+	pt.ram_pages.delete(phash)
+
+	// 3. Restore via restore_prefix_from_host -> exercises HostKvStreamPool.get_page() and restores exact bytes!
+	restored_pid := pt.restore_prefix_from_host(phash, false) or {
+		panic('restore_prefix_from_host failed: ${err}')
+	}
+	assert pt.pages[restored_pid].data == orig_p1_bytes
+	assert pt.pages[restored_pid].tier == .vram
+	assert pt.pages[restored_pid].tok_count == 4
+	st_after_restore := pt.host_kv_pool_stats()
+	assert st_after_restore.hits == 1
+	assert st_after_restore.restores == 1
+	assert pt.prefix_ram_hits >= 1
+
+	// 4. Direct sequence-page host put -> restore_page_from_host roundtrip.
+	seq_bytes := [u8(0xde), 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 1, 2, 3, 4, 5, 6, 7, 8]
+	pt.host_kv_pool.put_page(u64(777), 3, seq_bytes) or { panic('put_page failed: ${err}') }
+	pid_seq := pt.restore_page_from_host(u64(777), 3, false) or {
+		panic('restore_page_from_host failed: ${err}')
+	}
+	assert pt.pages[pid_seq].data == seq_bytes
+	assert pt.host_kv_pool_stats().hits == 2
+	assert pt.host_kv_pool_stats().restores == 2
+
+	// 5. Missing page increments misses cleanly.
+	mut missed := false
+	_ = pt.restore_page_from_host(u64(99999), 0, false) or {
+		missed = true
+		-1
+	}
+	assert missed
+	assert pt.host_kv_pool_stats().misses == 1
+}
+
+fn test_disk_tier_admit_after_branch_anchors_and_io_uring_batch_read() {
+	tmp_dir := os.join_path(os.temp_dir(), 'disk_tier_uring_admit_test_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	mut dt := storage.new_disk_tier(tmp_dir, 16)
+	defer {
+		dt.close_all()
+		os.rmdir_all(tmp_dir) or {}
+	}
+
+	// Default admit_after = 2 shields NVMe from 1-shot prompts.
+	assert dt.stats().admit_after == 2
+
+	p_oneshot := []u8{len: 8192, init: u8((index * 13 + 7) & 0xff)}
+	p_shared := []u8{len: 8192, init: u8((index * 17 + 3) & 0xff)}
+	p_anchor := []u8{len: 8192, init: u8((index * 23 + 11) & 0xff)}
+
+	// 1-shot prompt: first touch rejected (not persisted).
+	admitted_1 := dt.put_page_admitted(u64(0x1001), p_oneshot, false) or {
+		panic('put_page_admitted 1 failed: ${err}')
+	}
+	assert !admitted_1
+	assert !dt.has_page(u64(0x1001))
+
+	// Shared prefix: rejected on 1st touch, admitted on 2nd touch!
+	admitted_s1 := dt.put_page_admitted(u64(0x2002), p_shared, false) or {
+		panic('put_page_admitted s1 failed: ${err}')
+	}
+	assert !admitted_s1
+	assert !dt.has_page(u64(0x2002))
+	admitted_s2 := dt.put_page_admitted(u64(0x2002), p_shared, false) or {
+		panic('put_page_admitted s2 failed: ${err}')
+	}
+	assert admitted_s2
+	assert dt.has_page(u64(0x2002))
+
+	// Branch-point anchor detection: hit counts drop at index 1 (10->4) and index 3 (4->1).
+	anchors := storage.detect_branch_point_anchors([u32(10), 10, 4, 4, 1], 0.25)
+	assert anchors == [1, 3]
+
+	// Branch-point anchor admits immediately on 1st touch without waiting for admit_after=2.
+	admitted_a := dt.put_page_admitted(u64(0x3003), p_anchor, true) or {
+		panic('put_page_admitted anchor failed: ${err}')
+	}
+	assert admitted_a
+	assert dt.has_page(u64(0x3003))
+	assert dt.is_branch_anchor(u64(0x3003))
+
+	// Batch read via direct io_uring (with automatic pread_all fallback if kernel/sandbox denies io_uring).
+	pages, used_uring := dt.read_pages_batch_uring([u64(0x2002), u64(0x9999), u64(0x3003)])
+	assert pages.len == 3
+	assert pages[0] == p_shared
+	assert pages[1].len == 0
+	assert pages[2] == p_anchor
+
+	st := dt.stats()
+	assert st.admission_rejected == 2
+	assert st.admission_admitted == 2
+	assert st.branch_anchor_admits == 1
+	if used_uring {
+		assert st.io_uring_reads == 2
+	} else {
+		assert st.io_uring_fallbacks == 2
+	}
+}

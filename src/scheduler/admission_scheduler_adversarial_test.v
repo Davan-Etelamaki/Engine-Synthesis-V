@@ -1711,7 +1711,7 @@ fn test_replay_not_truncated_by_ev_draft_or_smart_tree() {
 		}
 		_ = sa.step_batch() or { panic('replay decode step ${step} failed: ${err}') }
 	}
-	assert rp.max_proposed >= 64, 'expected replay max_proposed >= 64 with ev_draft+smart_tree enabled, got ${rp.max_proposed}'
+	assert rp.max_proposed >= 63, 'expected replay max_proposed >= 63 with ev_draft+smart_tree enabled, got ${rp.max_proposed}'
 	assert sa.replay_hits >= 3, 'expected replay_hits >= 3, got ${sa.replay_hits}'
 }
 

@@ -651,6 +651,9 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		}
 		cuda.stream_synchronize(m.streams.compute)
 	}
+	if m.dflash.active && !m.dflash.gpu_ready && !dry_run {
+		m.dflash.load_gpu_weights(dry_run)!
+	}
 	return sl.loaded_count
 }
 

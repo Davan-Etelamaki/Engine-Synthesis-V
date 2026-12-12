@@ -299,7 +299,6 @@ __global__ void fused_smooth_nvfp4_lora_down_larger_kernel(
     if (t_begin >= t_end) return;
 
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    const int r_passes = (R + 31) >> 5;
 
     for (int kt = t_begin; kt < t_end; ++kt) {
         const int k0 = kt * kSmoothBK;
@@ -315,7 +314,8 @@ __global__ void fused_smooth_nvfp4_lora_down_larger_kernel(
         es_quant_nvfp4_tile64(x0, x1, smooth, qout, oscales, m, M, K, k0, lane, global_scale);
 
         const int k_len = (k0 + kSmoothBK <= K) ? kSmoothBK : (K - k0);
-        for (int p = 0; p < r_passes; ++p) {
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
             const int r = lane + (p << 5);
             if (r < R) {
                 float a = acc[p];
@@ -329,7 +329,8 @@ __global__ void fused_smooth_nvfp4_lora_down_larger_kernel(
         __syncwarp();
     }
 
-    for (int p = 0; p < r_passes; ++p) {
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
         const int r = lane + (p << 5);
         if (r < R) {
             atomicAdd(&lora_act[static_cast<size_t>(m) * R + r], acc[p]);
@@ -820,37 +821,39 @@ __device__ __forceinline__ bool es_cholesky_16x16_lower(const float A[16][16], f
 
 // Given H_damped = L L^T, compute H_inv = L^{-T} L^{-1} and upper Cholesky U of H_inv
 // (so U^T U = H_inv, used for sequential 16-column error feedback).
+// All 16x16 working matrices live in caller-provided shared memory (zero stack spill).
 __device__ __forceinline__ bool es_build_schur_factors(
-    const float H_raw[16][16],
+    const float* __restrict__ h_ptr,
     float base_damping,
     float S_norm[16][16],
     float U_fb[16][16],
+    float tmpA[16][16],
+    float tmpB[16][16],
     int& out_curv_exp)
 {
     float mean_diag = 0.0f;
-    for (int i = 0; i < 16; ++i) mean_diag += H_raw[i][i];
+    for (int i = 0; i < 16; ++i) mean_diag += h_ptr[i * 16 + i];
     mean_diag *= (1.0f / 16.0f);
     if (!(mean_diag > 0.0f)) mean_diag = 1.0f;
 
-    const float damp_ladder[4] = {
-        base_damping,
-        fmaxf(10.0f * base_damping, 0.1f),
-        fmaxf(100.0f * base_damping, 1.0f),
-        10.0f
-    };
-
-    float H_damped[16][16];
-    float L[16][16];
     bool ok = false;
-
     for (int d_idx = 0; d_idx < 4; ++d_idx) {
-        const float lam = damp_ladder[d_idx] * mean_diag;
+        float damp = base_damping;
+        if (d_idx == 1) {
+            damp = fmaxf(10.0f * base_damping, 0.1f);
+        } else if (d_idx == 2) {
+            damp = fmaxf(100.0f * base_damping, 1.0f);
+        } else if (d_idx == 3) {
+            damp = 10.0f;
+        }
+        const float lam = damp * mean_diag;
         for (int i = 0; i < 16; ++i) {
             for (int j = 0; j < 16; ++j) {
-                H_damped[i][j] = 0.5f * (H_raw[i][j] + H_raw[j][i]) + ((i == j) ? lam : 0.0f);
+                S_norm[i][j] = 0.5f * (h_ptr[i * 16 + j] + h_ptr[j * 16 + i]) +
+                               ((i == j) ? lam : 0.0f);
             }
         }
-        if (es_cholesky_16x16_lower(H_damped, L)) {
+        if (es_cholesky_16x16_lower(S_norm, tmpA)) {
             ok = true;
             break;
         }
@@ -858,42 +861,39 @@ __device__ __forceinline__ bool es_build_schur_factors(
     if (!ok) {
         for (int i = 0; i < 16; ++i) {
             for (int j = 0; j < 16; ++j) {
-                H_damped[i][j] = (i == j) ? 1.0f : 0.0f;
-                L[i][j] = (i == j) ? 1.0f : 0.0f;
+                S_norm[i][j] = (i == j) ? 1.0f : 0.0f;
+                tmpA[i][j] = (i == j) ? 1.0f : 0.0f;
             }
         }
     }
 
-    // Invert lower-triangular L -> Linv
-    float Linv[16][16];
+    // Invert lower-triangular L (tmpA) -> Linv (tmpB)
     for (int i = 0; i < 16; ++i) {
-        for (int j = 0; j < 16; ++j) Linv[i][j] = 0.0f;
-        Linv[i][i] = 1.0f / L[i][i];
+        for (int j = 0; j < 16; ++j) tmpB[i][j] = 0.0f;
+        tmpB[i][i] = 1.0f / tmpA[i][i];
         for (int j = 0; j < i; ++j) {
             float sum = 0.0f;
-            for (int k = j; k < i; ++k) sum += L[i][k] * Linv[k][j];
-            Linv[i][j] = -sum / L[i][i];
+            for (int k = j; k < i; ++k) sum += tmpA[i][k] * tmpB[k][j];
+            tmpB[i][j] = -sum / tmpA[i][i];
         }
     }
 
-    // H_inv = Linv^T * Linv
-    float Hinv[16][16];
+    // H_inv = Linv^T * Linv (tmpB -> tmpA)
     for (int i = 0; i < 16; ++i) {
         for (int j = 0; j < 16; ++j) {
             float s = 0.0f;
             for (int k = (i > j ? i : j); k < 16; ++k) {
-                s += Linv[k][i] * Linv[k][j];
+                s += tmpB[k][i] * tmpB[k][j];
             }
-            Hinv[i][j] = s;
+            tmpA[i][j] = s;
         }
     }
 
-    // Cholesky of Hinv = L_inv_f * L_inv_f^T => U_fb = L_inv_f^T (upper triangular)
-    float L_hinv[16][16];
-    if (es_cholesky_16x16_lower(Hinv, L_hinv)) {
+    // Cholesky of Hinv (tmpA) = L_hinv * L_hinv^T (tmpB) => U_fb = L_hinv^T (upper triangular)
+    if (es_cholesky_16x16_lower(tmpA, tmpB)) {
         for (int i = 0; i < 16; ++i) {
             for (int j = 0; j < 16; ++j) {
-                U_fb[i][j] = L_hinv[j][i];
+                U_fb[i][j] = tmpB[j][i];
             }
         }
     } else {
@@ -902,18 +902,18 @@ __device__ __forceinline__ bool es_build_schur_factors(
         }
     }
 
-    // Power-of-two normalization of S_G = H_damped for overflow-safe quadratic scoring.
+    // Power-of-two normalization of S_G = H_damped (in S_norm) for overflow-safe quadratic scoring.
     float max_s = 0.0f;
     for (int i = 0; i < 16; ++i) {
         for (int j = 0; j < 16; ++j) {
-            max_s = fmaxf(max_s, fabsf(H_damped[i][j]));
+            max_s = fmaxf(max_s, fabsf(S_norm[i][j]));
         }
     }
     float inv_curv = 1.0f;
     es_pow2_ceil_inv(max_s, out_curv_exp, inv_curv);
     for (int i = 0; i < 16; ++i) {
         for (int j = 0; j < 16; ++j) {
-            S_norm[i][j] = H_damped[i][j] * inv_curv;
+            S_norm[i][j] *= inv_curv;
         }
     }
     return ok;
@@ -941,32 +941,36 @@ __global__ void nvfp4_schur_replay_scale_kernel(
     __shared__ float sh_S_norm[16][16];
     __shared__ float sh_U_fb[16][16];
     __shared__ int sh_curv_exp;
+    __shared__ union {
+        struct {
+            float tmpA[16][16];
+            float tmpB[16][16];
+        } init;
+        float w0[128][17];
+    } sh_buf;
+    __shared__ float sh_work[128][17];
 
     const int g = blockIdx.x;
     const int num_groups = K >> 4;
     if (g >= num_groups) return;
 
     if (threadIdx.x == 0) {
-        float H_raw[16][16];
         const float* h_ptr = hessian_blocks + static_cast<size_t>(g) * 256;
-        for (int i = 0; i < 16; ++i) {
-            for (int j = 0; j < 16; ++j) {
-                H_raw[i][j] = h_ptr[i * 16 + j];
-            }
-        }
         int cexp = 0;
-        es_build_schur_factors(H_raw, base_damping, sh_S_norm, sh_U_fb, cexp);
+        es_build_schur_factors(
+            h_ptr, base_damping, sh_S_norm, sh_U_fb,
+            sh_buf.init.tmpA, sh_buf.init.tmpB, cexp);
         sh_curv_exp = cexp;
     }
     __syncthreads();
 
     // Enforce global_scale >= 2^-140 so min E4M3 (2^-9) * gs >= 2^-149 (no underflow to 0).
     const float gs = fmaxf(global_scale, ldexpf(1.0f, -140));
+    float* w0 = sh_buf.w0[threadIdx.x];
+    float* work = sh_work[threadIdx.x];
 
     for (int m = threadIdx.x; m < M; m += blockDim.x) {
-        float w0[16];
         const float* w_ptr = w_f32 + static_cast<size_t>(m) * K + (g << 4);
-        #pragma unroll
         for (int i = 0; i < 16; ++i) {
             w0[i] = w_ptr[i];
         }
@@ -988,41 +992,38 @@ __global__ void nvfp4_schur_replay_scale_kernel(
         }
 
         uint8_t best_code = es_f32_to_ue4m3_clamped(amax * gs * (1.0f / 6.0f), true);
-        uint8_t best_nibs[16];
+        uint64_t best_nibs_packed = 0ULL;
         float best_score_log2 = 1e30f;
         bool has_exact_zero = false;
 
         auto eval_candidate = [&](uint8_t code, bool do_replay,
-                                  uint8_t nibs_out[16], float& score_log2_out,
+                                  uint64_t& nibs_packed_out, float& score_log2_out,
                                   bool& zero_out) {
             const float cand_s = es_ue4m3_to_f32_safe(code) / gs;
             const float inv_s = 1.0f / cand_s;
-            float w_work[16];
-            float q_val[16];
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) w_work[i] = w0[i];
+            for (int i = 0; i < 16; ++i) work[i] = w0[i];
 
+            uint64_t packed = 0ULL;
+            float r_max = 0.0f;
             for (int j = 0; j < 16; ++j) {
-                const uint8_t nib = es_quant_e2m1_single(w_work[j] * inv_s);
-                nibs_out[j] = nib;
+                const float wj = work[j];
+                const uint8_t nib = es_quant_e2m1_single(wj * inv_s);
+                packed |= (static_cast<uint64_t>(nib & 0x0Fu) << (j * 4));
                 const float qv = es_internal::es_nvfp4_dequant_e2m1_scalar(nib) * cand_s;
-                q_val[j] = qv;
                 if (do_replay) {
                     const float ujj = sh_U_fb[j][j];
-                    const float err = (ujj > 1e-30f) ? ((w_work[j] - qv) / ujj) : 0.0f;
+                    const float err = (ujj > 1e-30f) ? ((wj - qv) / ujj) : 0.0f;
                     for (int k = j + 1; k < 16; ++k) {
-                        w_work[k] -= err * sh_U_fb[j][k];
+                        work[k] -= err * sh_U_fb[j][k];
                     }
                 }
+                // Slot j is never read again by replay; store residual r[j] = qv - w0[j] in-place.
+                const float rj = qv - w0[j];
+                work[j] = rj;
+                r_max = fmaxf(r_max, fabsf(rj));
             }
+            nibs_packed_out = packed;
 
-            float r[16];
-            float r_max = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                r[i] = q_val[i] - w0[i];
-                r_max = fmaxf(r_max, fabsf(r[i]));
-            }
             if (!(r_max > 0.0f)) {
                 zero_out = true;
                 score_log2_out = -1e30f;
@@ -1033,18 +1034,16 @@ __global__ void nvfp4_schur_replay_scale_kernel(
             float inv_row = 1.0f;
             es_pow2_ceil_inv(r_max, row_exp, inv_row);
 
-            float rn[16];
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) rn[i] = r[i] * inv_row;
+            for (int i = 0; i < 16; ++i) work[i] *= inv_row;
 
             // Overflow-safe normalized quadratic form: rn^T * S_norm * rn
             float q_norm = 0.0f;
             for (int i = 0; i < 16; ++i) {
                 float s_row = 0.0f;
                 for (int j = 0; j < 16; ++j) {
-                    s_row = __fmaf_rn(sh_S_norm[i][j], rn[j], s_row);
+                    s_row = __fmaf_rn(sh_S_norm[i][j], work[j], s_row);
                 }
-                q_norm = __fmaf_rn(rn[i], s_row, q_norm);
+                q_norm = __fmaf_rn(work[i], s_row, q_norm);
             }
             q_norm = fmaxf(q_norm, 1e-38f);
             // Exact monotone log2 score: log2(q_norm) + 2*row_exp + curv_exp (never overflows!)
@@ -1052,23 +1051,18 @@ __global__ void nvfp4_schur_replay_scale_kernel(
         };
 
         if (disable_schur_replay != 0) {
-            eval_candidate(best_code, false, best_nibs, best_score_log2, has_exact_zero);
+            eval_candidate(best_code, false, best_nibs_packed, best_score_log2, has_exact_zero);
         } else {
             // J = 3 fixed-code curvature proposals using pow2-normalized weights.
             int w_exp = 0;
             float inv_w = 1.0f;
             es_pow2_ceil_inv(amax, w_exp, inv_w);
-            float wn[16];
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) wn[i] = w0[i] * inv_w;
 
             float s_prop = amax * (1.0f / 6.0f);
             for (int it = 0; it < 3; ++it) {
-                float c_vec[16];
                 const float inv_sp = (s_prop > 0.0f) ? (1.0f / s_prop) : 0.0f;
-                #pragma unroll
                 for (int i = 0; i < 16; ++i) {
-                    c_vec[i] = es_internal::es_nvfp4_dequant_e2m1_scalar(
+                    work[i] = es_internal::es_nvfp4_dequant_e2m1_scalar(
                         es_quant_e2m1_single(w0[i] * inv_sp));
                 }
                 float num = 0.0f;
@@ -1076,10 +1070,10 @@ __global__ void nvfp4_schur_replay_scale_kernel(
                 for (int i = 0; i < 16; ++i) {
                     float sc_i = 0.0f;
                     for (int j = 0; j < 16; ++j) {
-                        sc_i = __fmaf_rn(sh_S_norm[i][j], c_vec[j], sc_i);
+                        sc_i = __fmaf_rn(sh_S_norm[i][j], work[j], sc_i);
                     }
-                    num = __fmaf_rn(wn[i], sc_i, num);
-                    den = __fmaf_rn(c_vec[i], sc_i, den);
+                    num = __fmaf_rn(w0[i] * inv_w, sc_i, num);
+                    den = __fmaf_rn(work[i], sc_i, den);
                 }
                 if (den > 1e-30f && num > 0.0f) {
                     s_prop = ldexpf(num / den, w_exp);
@@ -1093,30 +1087,28 @@ __global__ void nvfp4_schur_replay_scale_kernel(
             const int lo = (static_cast<int>(center_code) > 5) ? (static_cast<int>(center_code) - 4) : 1;
             const int hi = (static_cast<int>(center_code) + 4 < 126) ? (static_cast<int>(center_code) + 4) : 126;
 
-            uint8_t cand_nibs[16];
+            uint64_t cand_nibs_packed = 0ULL;
             float cand_score = 1e30f;
             bool cand_zero = false;
 
-            eval_candidate(base_code, true, best_nibs, best_score_log2, has_exact_zero);
+            eval_candidate(base_code, true, best_nibs_packed, best_score_log2, has_exact_zero);
             best_code = base_code;
 
             for (int c = lo; c <= hi; ++c) {
                 const uint8_t u = static_cast<uint8_t>(c);
-                eval_candidate(u, true, cand_nibs, cand_score, cand_zero);
+                eval_candidate(u, true, cand_nibs_packed, cand_score, cand_zero);
                 if (cand_zero || (!has_exact_zero && cand_score < best_score_log2)) {
                     has_exact_zero = cand_zero;
                     best_score_log2 = cand_score;
                     best_code = u;
-                    #pragma unroll
-                    for (int i = 0; i < 16; ++i) best_nibs[i] = cand_nibs[i];
+                    best_nibs_packed = cand_nibs_packed;
                 }
             }
         }
 
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            q_dst[i] = static_cast<uint8_t>((best_nibs[2 * i] & 0x0Fu) |
-                                            ((best_nibs[2 * i + 1] & 0x0Fu) << 4));
+            q_dst[i] = static_cast<uint8_t>((best_nibs_packed >> (i * 8)) & 0xFFu);
         }
         scales_e4m3[sc_idx] = best_code;
         if (out_losses != nullptr) {

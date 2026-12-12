@@ -128,7 +128,28 @@ pub fn (m &Qwen4ExpModel) givens_reservoir_step_dispatch(rows int, seq_len int, 
 	if dry_run || rows <= 0 || !cuda.is_cuda_enabled() {
 		return
 	}
-	_ = seq_len
-	_ = is_prefill
-	_ = dispatch_givens_reservoir(GivensReservoirArgs{}, m.streams.compute)
+	dims := m.model_dims()
+	gr_mode := if m.cfg.kv_codec == 'givens_epilogue' {
+		1
+	} else if m.cfg.kv_codec == 'givens_rot_int4' {
+		2
+	} else if m.cfg.kv_codec == 'swizzle_nhd' && !is_prefill {
+		3
+	} else {
+		0
+	}
+	_ = dispatch_givens_reservoir(GivensReservoirArgs{
+		mode:       gr_mode
+		in_f16:     m.act.normed
+		out_f16:    m.act.hidden
+		src_f16:    m.act.q_buf
+		dst_f16:    m.act.attn_out
+		rows:       i32(rows)
+		cols:       i32(dims.hidden_dim)
+		batch_size: i32(rows)
+		seq_len:    i32(seq_len)
+		num_heads:  i32(dims.num_q_heads)
+		head_dim:   i32(dims.head_dim)
+		hidden_dim: i32(dims.hidden_dim)
+	}, m.streams.compute)
 }

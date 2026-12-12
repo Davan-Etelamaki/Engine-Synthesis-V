@@ -147,10 +147,255 @@ __global__ void vision_rope_2d_f16_kernel(
 
 // Bidirectional multi-head SDPA with tiled K/V in shared memory and FP32 online softmax.
 // Layout: [seq_len, num_heads, head_dim], head_dim <= 128.
-// 4 warps (128 threads) per block, each warp computes 1 query row.
+// Tensor Core path (mma.sync.aligned.m16n8k16) for head_dim in {80, 128};
+// scalar fallback for arbitrary head_dim.
 constexpr int SDPA_WARPS = 4;
 constexpr int SDPA_BK = 32;
 constexpr int SDPA_MAX_D = 128;
+
+constexpr int SDPA_TC_WARPS = 4;
+constexpr int SDPA_TC_BM = 64;
+constexpr int SDPA_TC_BN = 32;
+
+__device__ __forceinline__ uint32_t vision_pack_f16x2(half a, half b) {
+    uint32_t lo = (uint32_t)__half_as_ushort(a);
+    uint32_t hi = (uint32_t)__half_as_ushort(b);
+    return lo | (hi << 16);
+}
+
+__device__ __forceinline__ uint32_t vision_pack_f32_to_f16x2(float a, float b) {
+    return vision_pack_f16x2(__float2half_rn(a), __float2half_rn(b));
+}
+
+__device__ __forceinline__ void vision_mma_m16n8k16_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1;
+#endif
+}
+
+template <int HEAD_DIM>
+__global__ void vision_sdpa_tc_f16_kernel(
+    half* __restrict__ out,
+    const half* __restrict__ q,
+    const half* __restrict__ k,
+    const half* __restrict__ v,
+    int seq_len,
+    int num_heads,
+    float scale)
+{
+    constexpr int SH_STRIDE = HEAD_DIM + 8;
+    constexpr int NUM_D_TILES = HEAD_DIM / 8;
+
+    __shared__ half sh_q[SDPA_TC_BM][SH_STRIDE];
+    __shared__ half sh_k[SDPA_TC_BN][SH_STRIDE];
+    __shared__ half sh_v[SDPA_TC_BN][SH_STRIDE];
+
+    const int h = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int block_q_base = (int)blockIdx.x * SDPA_TC_BM;
+    const int warp_q_off = warp_id * 16;
+    const int warp_q_base = block_q_base + warp_q_off;
+    const int64_t stride_s = (int64_t)num_heads * HEAD_DIM;
+    const int64_t head_off = (int64_t)h * HEAD_DIM;
+    const half h_zero = __float2half_rn(0.0f);
+
+    // Load Q tile [SDPA_TC_BM, HEAD_DIM] into shared memory once per block.
+    constexpr int total_q_elems = SDPA_TC_BM * HEAD_DIM;
+    for (int idx = tid; idx < total_q_elems; idx += SDPA_TC_WARPS * 32) {
+        int r = idx / HEAD_DIM;
+        int d = idx - r * HEAD_DIM;
+        int q_row = block_q_base + r;
+        sh_q[r][d] = (q_row < seq_len)
+            ? q[(int64_t)q_row * stride_s + head_off + d]
+            : h_zero;
+    }
+    __syncthreads();
+
+    float acc[NUM_D_TILES][4];
+    #pragma unroll
+    for (int dt = 0; dt < NUM_D_TILES; ++dt) {
+        acc[dt][0] = 0.0f;
+        acc[dt][1] = 0.0f;
+        acc[dt][2] = 0.0f;
+        acc[dt][3] = 0.0f;
+    }
+    float m0 = -1e30f;
+    float m1 = -1e30f;
+    float l0 = 0.0f;
+    float l1 = 0.0f;
+
+    constexpr int total_kv_elems = SDPA_TC_BN * HEAD_DIM;
+    for (int k_start = 0; k_start < seq_len; k_start += SDPA_TC_BN) {
+        for (int idx = tid; idx < total_kv_elems; idx += SDPA_TC_WARPS * 32) {
+            int r = idx / HEAD_DIM;
+            int d = idx - r * HEAD_DIM;
+            int k_row = k_start + r;
+            if (k_row < seq_len) {
+                int64_t kv_off = (int64_t)k_row * stride_s + head_off + d;
+                sh_k[r][d] = k[kv_off];
+                sh_v[r][d] = v[kv_off];
+            } else {
+                sh_k[r][d] = h_zero;
+                sh_v[r][d] = h_zero;
+            }
+        }
+        __syncthreads();
+
+        if (warp_q_base < seq_len) {
+            #pragma unroll
+            for (int kb = 0; kb < SDPA_TC_BN; kb += 16) {
+                int k_sub = k_start + kb;
+                if (k_sub >= seq_len) {
+                    break;
+                }
+
+                float s0_0 = 0.0f, s0_1 = 0.0f, s0_2 = 0.0f, s0_3 = 0.0f;
+                float s1_0 = 0.0f, s1_1 = 0.0f, s1_2 = 0.0f, s1_3 = 0.0f;
+
+                #pragma unroll
+                for (int kd = 0; kd < HEAD_DIM; kd += 16) {
+                    const int c0 = kd + 2 * tid_in_group;
+                    const int c8 = c0 + 8;
+                    uint32_t qa0 = vision_pack_f16x2(sh_q[warp_q_off + group_id][c0],
+                                                     sh_q[warp_q_off + group_id][c0 + 1]);
+                    uint32_t qa1 = vision_pack_f16x2(sh_q[warp_q_off + group_id + 8][c0],
+                                                     sh_q[warp_q_off + group_id + 8][c0 + 1]);
+                    uint32_t qa2 = vision_pack_f16x2(sh_q[warp_q_off + group_id][c8],
+                                                     sh_q[warp_q_off + group_id][c8 + 1]);
+                    uint32_t qa3 = vision_pack_f16x2(sh_q[warp_q_off + group_id + 8][c8],
+                                                     sh_q[warp_q_off + group_id + 8][c8 + 1]);
+
+                    uint32_t kb0_0 = vision_pack_f16x2(sh_k[kb + group_id][c0],
+                                                       sh_k[kb + group_id][c0 + 1]);
+                    uint32_t kb0_1 = vision_pack_f16x2(sh_k[kb + group_id][c8],
+                                                       sh_k[kb + group_id][c8 + 1]);
+                    vision_mma_m16n8k16_f32_f16(s0_0, s0_1, s0_2, s0_3,
+                                                qa0, qa1, qa2, qa3, kb0_0, kb0_1);
+
+                    uint32_t kb1_0 = vision_pack_f16x2(sh_k[kb + 8 + group_id][c0],
+                                                       sh_k[kb + 8 + group_id][c0 + 1]);
+                    uint32_t kb1_1 = vision_pack_f16x2(sh_k[kb + 8 + group_id][c8],
+                                                       sh_k[kb + 8 + group_id][c8 + 1]);
+                    vision_mma_m16n8k16_f32_f16(s1_0, s1_1, s1_2, s1_3,
+                                                qa0, qa1, qa2, qa3, kb1_0, kb1_1);
+                }
+
+                // Scale and mask out-of-bounds key positions.
+                const int col0 = k_sub + 2 * tid_in_group;
+                const int col1 = col0 + 1;
+                const int col2 = col0 + 8;
+                const int col3 = col0 + 9;
+                s0_0 = (col0 < seq_len) ? (s0_0 * scale) : -1e30f;
+                s0_1 = (col1 < seq_len) ? (s0_1 * scale) : -1e30f;
+                s0_2 = (col0 < seq_len) ? (s0_2 * scale) : -1e30f;
+                s0_3 = (col1 < seq_len) ? (s0_3 * scale) : -1e30f;
+                s1_0 = (col2 < seq_len) ? (s1_0 * scale) : -1e30f;
+                s1_1 = (col3 < seq_len) ? (s1_1 * scale) : -1e30f;
+                s1_2 = (col2 < seq_len) ? (s1_2 * scale) : -1e30f;
+                s1_3 = (col3 < seq_len) ? (s1_3 * scale) : -1e30f;
+
+                // Online softmax over the 4 lanes sharing each query row (group_id and group_id + 8).
+                float rm0 = fmaxf(fmaxf(s0_0, s0_1), fmaxf(s1_0, s1_1));
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 1));
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 2));
+                float new_m0 = fmaxf(m0, rm0);
+                float alpha0 = expf(m0 - new_m0);
+
+                float rm1 = fmaxf(fmaxf(s0_2, s0_3), fmaxf(s1_2, s1_3));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 1));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 2));
+                float new_m1 = fmaxf(m1, rm1);
+                float alpha1 = expf(m1 - new_m1);
+
+                float p0_0 = expf(s0_0 - new_m0);
+                float p0_1 = expf(s0_1 - new_m0);
+                float p0_2 = expf(s1_0 - new_m0);
+                float p0_3 = expf(s1_1 - new_m0);
+
+                float p1_0 = expf(s0_2 - new_m1);
+                float p1_1 = expf(s0_3 - new_m1);
+                float p1_2 = expf(s1_2 - new_m1);
+                float p1_3 = expf(s1_3 - new_m1);
+
+                float sum0 = p0_0 + p0_1 + p0_2 + p0_3;
+                sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 1);
+                sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 2);
+                l0 = l0 * alpha0 + sum0;
+                m0 = new_m0;
+
+                float sum1 = p1_0 + p1_1 + p1_2 + p1_3;
+                sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 1);
+                sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 2);
+                l1 = l1 * alpha1 + sum1;
+                m1 = new_m1;
+
+                uint32_t pa0 = vision_pack_f32_to_f16x2(p0_0, p0_1);
+                uint32_t pa1 = vision_pack_f32_to_f16x2(p1_0, p1_1);
+                uint32_t pa2 = vision_pack_f32_to_f16x2(p0_2, p0_3);
+                uint32_t pa3 = vision_pack_f32_to_f16x2(p1_2, p1_3);
+
+                const int vr0 = kb + 2 * tid_in_group;
+                const int vr8 = vr0 + 8;
+
+                #pragma unroll
+                for (int dt = 0; dt < NUM_D_TILES; ++dt) {
+                    acc[dt][0] *= alpha0;
+                    acc[dt][1] *= alpha0;
+                    acc[dt][2] *= alpha1;
+                    acc[dt][3] *= alpha1;
+
+                    const int d_col = dt * 8 + group_id;
+                    uint32_t vb0 = vision_pack_f16x2(sh_v[vr0][d_col], sh_v[vr0 + 1][d_col]);
+                    uint32_t vb1 = vision_pack_f16x2(sh_v[vr8][d_col], sh_v[vr8 + 1][d_col]);
+                    vision_mma_m16n8k16_f32_f16(
+                        acc[dt][0], acc[dt][1], acc[dt][2], acc[dt][3],
+                        pa0, pa1, pa2, pa3, vb0, vb1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int q_row0 = warp_q_base + group_id;
+    const int q_row1 = warp_q_base + group_id + 8;
+    const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    const float inv_l1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+
+    if (q_row0 < seq_len) {
+        half* o_ptr0 = out + (int64_t)q_row0 * stride_s + head_off;
+        #pragma unroll
+        for (int dt = 0; dt < NUM_D_TILES; ++dt) {
+            int col = dt * 8 + 2 * tid_in_group;
+            o_ptr0[col] = __float2half_rn(acc[dt][0] * inv_l0);
+            o_ptr0[col + 1] = __float2half_rn(acc[dt][1] * inv_l0);
+        }
+    }
+    if (q_row1 < seq_len) {
+        half* o_ptr1 = out + (int64_t)q_row1 * stride_s + head_off;
+        #pragma unroll
+        for (int dt = 0; dt < NUM_D_TILES; ++dt) {
+            int col = dt * 8 + 2 * tid_in_group;
+            o_ptr1[col] = __float2half_rn(acc[dt][2] * inv_l1);
+            o_ptr1[col + 1] = __float2half_rn(acc[dt][3] * inv_l1);
+        }
+    }
+}
 
 __global__ void vision_sdpa_f16_kernel(
     half* __restrict__ out,
@@ -546,9 +791,25 @@ int es_vision_sdpa_f16(
         return 0;
     }
     float scale = 1.0f / sqrtf((float)head_dim);
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    if (head_dim == 80) {
+        dim3 block(SDPA_TC_WARPS * 32, 1, 1);
+        dim3 grid((unsigned)((seq_len + SDPA_TC_BM - 1) / SDPA_TC_BM), (unsigned)num_heads, 1);
+        vision_sdpa_tc_f16_kernel<80><<<grid, block, 0, cu_stream>>>(
+            (half*)out_f16, (const half*)q_f16, (const half*)k_f16, (const half*)v_f16,
+            seq_len, num_heads, scale);
+        return (cudaGetLastError() == cudaSuccess) ? 0 : 2;
+    }
+    if (head_dim == 128) {
+        dim3 block(SDPA_TC_WARPS * 32, 1, 1);
+        dim3 grid((unsigned)((seq_len + SDPA_TC_BM - 1) / SDPA_TC_BM), (unsigned)num_heads, 1);
+        vision_sdpa_tc_f16_kernel<128><<<grid, block, 0, cu_stream>>>(
+            (half*)out_f16, (const half*)q_f16, (const half*)k_f16, (const half*)v_f16,
+            seq_len, num_heads, scale);
+        return (cudaGetLastError() == cudaSuccess) ? 0 : 2;
+    }
     dim3 block(SDPA_WARPS * 32, 1, 1);
     dim3 grid((unsigned)((seq_len + SDPA_WARPS - 1) / SDPA_WARPS), (unsigned)num_heads, 1);
-    cudaStream_t cu_stream = (cudaStream_t)stream;
     vision_sdpa_f16_kernel<<<grid, block, 0, cu_stream>>>(
         (half*)out_f16, (const half*)q_f16, (const half*)k_f16, (const half*)v_f16,
         seq_len, num_heads, head_dim, scale);

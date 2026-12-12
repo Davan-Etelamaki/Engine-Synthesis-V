@@ -1,0 +1,265 @@
+module main
+
+import config
+import cuda
+import loader
+import math
+import model
+
+fn test_dflash2_config_parsing_both_geometries() {
+	// Geometry A: d=2560, target_layer_ids=[5,15,25,35,45]
+	cfg_a_json := '{
+		"architectures": ["DFlash2DraftModel"],
+		"model_type": "dflash2",
+		"num_hidden_layers": 5,
+		"hidden_size": 2560,
+		"intermediate_size": 7680,
+		"num_attention_heads": 20,
+		"num_key_value_heads": 4,
+		"head_dim": 128,
+		"sliding_window": 2048,
+		"rope_theta": 10000.0,
+		"rms_norm_eps": 1e-6,
+		"block_size": 8,
+		"conv_group_size": 16,
+		"conv_kernel_size": 2,
+		"mask_token_id": 248077,
+		"selector_rank": 256,
+		"selector_top_k": 16,
+		"vocab_size": 248320,
+		"target_layer_ids": [5, 15, 25, 35, 45]
+	}'
+	cfg_a := model.parse_dflash_config_json(cfg_a_json, true) or {
+		assert false, 'failed parsing d=2560 config: ${err}'
+		return
+	}
+	assert cfg_a.active
+	assert cfg_a.kind == 'dflash2'
+	assert cfg_a.num_hidden_layers == 5
+	assert cfg_a.hidden_size == 2560
+	assert cfg_a.intermediate_size == 7680
+	assert cfg_a.num_attention_heads == 20
+	assert cfg_a.num_key_value_heads == 4
+	assert cfg_a.head_dim == 128
+	assert cfg_a.sliding_window == 2048
+	assert math.abs(f64(cfg_a.rope_theta) - 10000.0) < 1e-3
+	assert math.abs(f64(cfg_a.rms_norm_eps) - 1e-6) < 1e-9
+	assert cfg_a.block_size == 8
+	assert cfg_a.conv_group_size == 16
+	assert cfg_a.conv_kernel_size == 2
+	assert cfg_a.mask_token_id == 248077
+	assert cfg_a.selector_rank == 256
+	assert cfg_a.selector_top_k == 16
+	assert cfg_a.target_layer_ids == [5, 15, 25, 35, 45]
+	assert cfg_a.host_pinned_codebooks == true
+
+	// Geometry B: d=2048, target_layer_ids=[19,23,27,31,35] (nested under dflash_config)
+	cfg_b_json := '{
+		"architectures": ["DFlash2DraftModel"],
+		"dflash_config": {
+			"num_hidden_layers": 5,
+			"hidden_size": 2048,
+			"intermediate_size": 6144,
+			"num_attention_heads": 16,
+			"num_key_value_heads": 4,
+			"head_dim": 128,
+			"sliding_window": 2048,
+			"rope_theta": 10000.0,
+			"rms_norm_eps": 1e-6,
+			"block_size": 8,
+			"conv_group_size": 16,
+			"conv_kernel_size": 2,
+			"mask_token_id": 248077,
+			"selector_rank": 256,
+			"selector_top_k": 16,
+			"target_layer_ids": [19, 23, 27, 31, 35]
+		}
+	}'
+	cfg_b := model.parse_dflash_config_json(cfg_b_json, false) or {
+		assert false, 'failed parsing d=2048 config: ${err}'
+		return
+	}
+	assert cfg_b.active
+	assert cfg_b.hidden_size == 2048
+	assert cfg_b.intermediate_size == 6144
+	assert cfg_b.num_attention_heads == 16
+	assert cfg_b.num_key_value_heads == 4
+	assert cfg_b.target_layer_ids == [19, 23, 27, 31, 35]
+	assert cfg_b.host_pinned_codebooks == false
+
+	// Tree node bucket quantization into {3, 5, 7, 11, 15}
+	assert model.dflash_tree_bucket(1) == 3
+	assert model.dflash_tree_bucket(3) == 3
+	assert model.dflash_tree_bucket(4) == 5
+	assert model.dflash_tree_bucket(6) == 7
+	assert model.dflash_tree_bucket(9) == 11
+	assert model.dflash_tree_bucket(14) == 15
+	assert model.dflash_tree_bucket(20) == 15
+}
+
+fn test_graph_bucket_runner_2tier_lru_sighting_and_exec_update() {
+	mut r := cuda.new_graph_bucket_runner([1, 2, 4, 8], 64)
+	assert r.tier_ways == 4
+	assert r.sighting_need == 2
+
+	// 1. Sighting gate: requires sighting_need=2 sightings before capturing.
+	k0 := cuda.GraphBucketKey{
+		bucket_rows:   4
+		max_seq_pages: 64
+		rows:          4
+		slot_id:       0
+	}
+	assert r.should_capture(k0) == false
+	assert r.should_capture(k0) == true
+
+	// 2. Capture 4 moving variants of the same shape (slots 0..3) + 1 variant of a second shape.
+	other_shape := cuda.GraphBucketKey{
+		bucket_rows:   8
+		max_seq_pages: 64
+		rows:          8
+		slot_id:       0
+	}
+	_ = r.update_or_instantiate_cpu(other_shape, true) or {
+		assert false, 'other_shape capture failed: ${err}'
+		return
+	}
+	for sl in 0 .. 4 {
+		k := cuda.GraphBucketKey{
+			bucket_rows:   4
+			max_seq_pages: 64
+			rows:          4
+			slot_id:       sl
+		}
+		_ = r.update_or_instantiate_cpu(k, true) or {
+			assert false, 'slot ${sl} capture failed: ${err}'
+			return
+		}
+	}
+	assert r.tier_evictions == 0
+
+	// 3. Capturing a 5th moving variant (slot 4) for the same shape evicts the oldest
+	//    moving variant (slot 0) in that shape tier while preserving other_shape!
+	k4 := cuda.GraphBucketKey{
+		bucket_rows:   4
+		max_seq_pages: 64
+		rows:          4
+		slot_id:       4
+	}
+	_ = r.update_or_instantiate_cpu(k4, true) or {
+		assert false, 'slot 4 capture failed: ${err}'
+		return
+	}
+	assert r.tier_evictions == 1
+	e0 := r.entries[k0.str_key()] or { cuda.GraphBucketEntry{} }
+	e4 := r.entries[k4.str_key()] or { cuda.GraphBucketEntry{} }
+	eo := r.entries[other_shape.str_key()] or { cuda.GraphBucketEntry{} }
+	assert e0.captured == false
+	assert e4.captured == true
+	assert eo.captured == true
+
+	// 4. In-place cudaGraphExecUpdate hit vs fallback semantics on an existing captured entry.
+	hit := r.update_or_instantiate_cpu(k4, true) or {
+		assert false, 'in-place update hit failed: ${err}'
+		return
+	}
+	assert hit == true
+	assert r.exec_update_hits == 1
+	assert r.exec_update_fallbacks == 0
+
+	fb := r.update_or_instantiate_cpu(k4, false) or {
+		assert false, 'in-place update fallback failed: ${err}'
+		return
+	}
+	assert fb == false
+	assert r.exec_update_hits == 1
+	assert r.exec_update_fallbacks == 1
+
+	// 5. Device-staged lane table mirrors host lane slots cleanly on CPU.
+	_ = r.stage_lane_table([i32(0), 2, 5], unsafe { nil }) or {
+		assert false, 'stage_lane_table failed: ${err}'
+		return
+	}
+	assert r.host_lane_slots == [i32(0), 2, 5]
+	r.destroy()
+}
+
+fn test_proportional_vram_reserve_and_explicit_override() {
+	// 96 GiB -> 96 / 32 = 3.0 GiB
+	r96_cfg := config.effective_vram_reserve_gib(0.0, 96.0)
+	r96_ldr := loader.default_vram_reserve_gib(0.0, 96.0)
+	assert math.abs(r96_cfg - 3.0) < 1e-9
+	assert math.abs(r96_ldr - 3.0) < 1e-9
+
+	// 24 GiB -> max(1.5, 24 / 32 = 0.75) = 1.5 GiB
+	r24_cfg := config.effective_vram_reserve_gib(0.0, 24.0)
+	r24_ldr := loader.default_vram_reserve_gib(0.0, 24.0)
+	assert math.abs(r24_cfg - 1.5) < 1e-9
+	assert math.abs(r24_ldr - 1.5) < 1e-9
+
+	// Explicit --vram-reserve-gib override must be honored verbatim.
+	r_exp := loader.default_vram_reserve_gib(8.5, 96.0)
+	assert math.abs(r_exp - 8.5) < 1e-9
+}
+
+fn test_shard_basename_path_traversal_guard_and_ple_admit() {
+	// Valid basenames pass.
+	for ok_name in ['model.safetensors', 'model-00001-of-00004.safetensors', 'ngram_embedding.safetensors'] {
+		loader.validate_shard_basename(ok_name) or {
+			assert false, 'valid shard basename ${ok_name} was rejected: ${err}'
+		}
+	}
+
+	// Path traversal / nested / empty names are rejected.
+	for bad_name in ['', '../secret.safetensors', 'sub/model.safetensors', '/etc/passwd',
+		'a\\b.safetensors', 'model..safetensors'] {
+		mut rejected := false
+		loader.validate_shard_basename(bad_name) or { rejected = true }
+		assert rejected, 'unsafe shard basename "${bad_name}" should have been rejected'
+	}
+
+	// PLE resident admission respects headroom floor.
+	gib := u64(1) << 30
+	assert loader.ple_resident_admit(4 * gib, 8 * gib, 1 * gib) == true
+	assert loader.ple_resident_admit(8 * gib, 8 * gib, 1 * gib) == false
+	assert loader.ple_resident_admit(0, 8 * gib, 1 * gib) == false
+}
+
+fn test_startup_kv_codec_validation_and_new_knobs() {
+	// Implemented GPU paged KV codecs pass startup validation.
+	for ok_codec in ['nvfp4', 'fp16', 'NVFP4', 'FP16'] {
+		config.validate_startup_kv_codec(ok_codec) or {
+			assert false, 'supported kv_codec ${ok_codec} rejected at startup: ${err}'
+		}
+	}
+
+	// Unimplemented / unsupported codecs are rejected loudly at startup.
+	for bad_codec in ['fp8', 'fp8_e4m3', 'q8', 'k8v8', 'k8v4', 'k4v4', 'turbo4', 'tq3', 'tq4', 'bogus'] {
+		mut rejected := false
+		config.validate_startup_kv_codec(bad_codec) or { rejected = true }
+		assert rejected, 'unimplemented kv_codec "${bad_codec}" should be rejected at startup'
+	}
+
+	// New runtime knobs: hot-apply and boot-hard enforcement.
+	mut cs := config.new_config_store(config.RuntimeConfig{})
+	_ = cs.update_knobs({
+		'gdn_state_fp32_mask': '0xff'
+		'gdn_state_fp8s_mode': '2'
+		'prefix_wait_ms':      '15'
+		'cjk_head_block':      'true'
+	}) or {
+		assert false, 'hot-apply of new runtime knobs failed: ${err}'
+		return
+	}
+	snap := cs.snapshot()
+	assert snap.gdn_state_fp32_mask == u64(0xff)
+	assert snap.gdn_state_fp8s_mode == 2
+	assert snap.prefix_wait_ms == 15
+	assert snap.cjk_head_block == true
+
+	mut hard_rejected := false
+	_ = cs.set_knob('dflash_model_dir', '/tmp/dflash') or {
+		hard_rejected = true
+		u64(0)
+	}
+	assert hard_rejected
+}

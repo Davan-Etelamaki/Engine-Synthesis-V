@@ -334,3 +334,103 @@ pub fn build_engine_ctl_ssh_args(host string, user string, port int, action Remo
 		'engine-ctl-v1', subcmd,
 	]
 }
+
+pub enum ApiKeyScope {
+	read
+	inference
+	admin
+}
+
+pub struct ScopedApiKey {
+pub:
+	key_hash string
+	scopes   []ApiKeyScope
+	label    string
+}
+
+pub struct ScopedApiKeyStore {
+pub mut:
+	keys []ScopedApiKey
+}
+
+pub fn new_scoped_api_key_store() ScopedApiKeyStore {
+	return ScopedApiKeyStore{
+		keys: []ScopedApiKey{}
+	}
+}
+
+pub fn (mut s ScopedApiKeyStore) register_key(raw_key string, scopes []ApiKeyScope, label string) {
+	trimmed := raw_key.trim_space()
+	if trimmed.len == 0 || scopes.len == 0 {
+		return
+	}
+	s.keys << ScopedApiKey{
+		key_hash: sha256_hex_str(trimmed)
+		scopes:   scopes.clone()
+		label:    label
+	}
+}
+
+pub fn (s &ScopedApiKeyStore) is_configured() bool {
+	return s.keys.len > 0
+}
+
+fn scope_satisfies(granted ApiKeyScope, required ApiKeyScope) bool {
+	return match granted {
+		.admin { true }
+		.inference { required == .inference || required == .read }
+		.read { required == .read }
+	}
+}
+
+// authorize_status checks `presented_key` against registered scoped keys.
+// Returns (key_recognized, scope_allowed).
+pub fn (s &ScopedApiKeyStore) authorize_status(presented_key string, required ApiKeyScope) (bool, bool) {
+	if s.keys.len == 0 {
+		return true, true
+	}
+	trimmed := presented_key.trim_space()
+	if trimmed.len == 0 {
+		return false, false
+	}
+	cand_hash := sha256_hex_str(trimmed)
+	for k in s.keys {
+		if constant_time_eq(cand_hash, k.key_hash) {
+			for sc in k.scopes {
+				if scope_satisfies(sc, required) {
+					return true, true
+				}
+			}
+			return true, false
+		}
+	}
+	return false, false
+}
+
+pub fn (s &ScopedApiKeyStore) authorize(presented_key string, required ApiKeyScope) bool {
+	recognized, allowed := s.authorize_status(presented_key, required)
+	return recognized && allowed
+}
+
+pub fn required_scope_for_route(method string, raw_path string) ApiKeyScope {
+	m := method.trim_space().to_upper()
+	p := if raw_path.len > 1 { raw_path.trim_right('/') } else { raw_path }
+	if p.starts_with('/admin') || p.starts_with('/v1/admin') || p in ['/knobs', '/v1/knobs',
+		'/loop_count', '/sleep', '/wake', '/v1/cache/clear', '/v1/cache/release', '/v1/kv/import',
+		'/v1/kv/pivot'] {
+		return .admin
+	}
+	if p.starts_with('/slots/') && m == 'POST' {
+		return .admin
+	}
+	if p.starts_with('/v1/cache/run/') && m == 'DELETE' {
+		return .admin
+	}
+	if p in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
+		'/v1/v1/messages', '/v1/embeddings', '/v1/rerank', '/v1/decisions', '/v1/systemone',
+		'/evaluate', '/v1/prewarm', '/compact', '/v1/compact', '/v1/ws/prefill',
+		'/v1/responses/compact', '/v1/consensus/select'] {
+		return .inference
+	}
+	return .read
+}

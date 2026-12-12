@@ -1,9 +1,14 @@
 module main
 
 import cognition
+import config
 import draft
+import kv
 import math
+import model
+import os
 import scheduler
+import storage
 
 // ============================================================================
 // Proof: 3-priority AsyncTransferRing + CancelEpoch + bit-63 fault sentinel
@@ -508,4 +513,306 @@ fn test_proof_gauge_equilibration_g1_g3_skip_g4() {
 		cognition.GaugeGroup.g4_vo_hadamard,
 	]) or { g4_caught = true }
 	assert g4_caught, 'sabotage arm: G4 v<->o Hadamard must be rejected on gated attention'
+}
+
+// ============================================================================
+// Proof: MtpWindow sliding re-anchoring past max_ctx (32K -> 256K+)
+// ============================================================================
+
+fn test_proof_mtp_window_reanchors_cleanly_past_max_ctx() {
+	mut win := model.new_mtp_window(32768)
+	assert win.max_ctx == 32768
+	assert win.pos_base == 0
+
+	// Below max_ctx: no re-anchor required.
+	local0, re0 := win.reanchor_for_prompt(16000, 8)
+	assert !re0 && local0 == 16000 && win.pos_base == 0 && win.reanchor_count == 0
+
+	// Approaching max_ctx: re-anchors keeping max_ctx / 2 recent tokens.
+	local1, re1 := win.reanchor_for_prompt(32764, 8)
+	assert re1
+	assert win.reanchor_count == 1
+	assert local1 == 16384
+	assert win.pos_base == 32764 - 16384
+	assert local1 + 8 < win.max_ctx
+
+	// Advancing deep into 256K context re-anchors repeatedly without overflow.
+	mut prev_reanchors := win.reanchor_count
+	for pos := 40000; pos <= 262144; pos += 16384 {
+		loc, _ := win.reanchor_for_prompt(pos, 8)
+		assert loc >= 0 && loc + 8 < win.max_ctx
+		assert win.local_kv_pos(pos) == loc
+	}
+	assert win.reanchor_count > prev_reanchors
+}
+
+// ============================================================================
+// Proof: DiskTier deeper-prefix beats shallow 1-page VRAM match
+// ============================================================================
+
+fn test_proof_disk_tier_deeper_prefix_beats_shallow_vram_match() {
+	ps := 16
+	tmp_dir := os.join_path(os.temp_dir(), 'es_disk_deeper_prefix_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut dt := storage.new_disk_tier(tmp_dir, 64)
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		page_size:  ps
+		chunk_size: 64
+	})
+	mut ms := draft.new_mmap_store('', 64)
+	mut pt := kv.new_page_table(32, ps, true, true)
+	pt.attach_disk_tier(&dt)
+	mut s := scheduler.new_scheduler(cs, &ms, &pt)
+	s.gdn_milestones.attach_disk_tier(&dt)
+	assert s.placement_solver.enabled
+
+	s.set_milestone_hooks(
+		fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+			return [i64(slot)], 0
+		},
+		fn (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {},
+		16,
+		64,
+		64,
+	)
+	s.set_kv_page_io_hooks(
+		fn (pid int) ![]u8 {
+			return [u8(pid & 0xff), 1, 2, 3, 4, 5, 6, 7]
+		},
+		fn (pid int, data []u8) ! {
+			if data.len == 0 {
+				return error('empty payload')
+			}
+		},
+	)
+
+	// 4 full pages (64 tokens) + 4 tail tokens.
+	mut prompt := []u32{len: 68}
+	for i := 0; i < prompt.len; i++ {
+		prompt[i] = u32(1000 + i)
+	}
+
+	// Populate a shallow 1-page (16-token) VRAM radix match.
+	p0 := pt.alloc_page(true) or {
+		assert false, 'alloc_page failed: ${err}'
+		return
+	}
+	ckpt_vram := s.next_ckpt_id
+	s.next_ckpt_id++
+	_ = s.gdn_milestones.alloc_slot(ckpt_vram, ps, [i64(1)], 0) or {
+		assert false, 'alloc_slot vram failed'
+		return
+	}
+	_, pinned := s.radix_tree.insert_prefix_with_state_tracked(prompt[..ps], [p0], ps, ckpt_vram, 0)
+	if pinned.len > 0 {
+		pt.pin_pages(pinned)
+	}
+	pt.free_page(p0)
+
+	// Populate a deeper 3-page (48-token) prefix on DiskTier + GDN milestone disk cache.
+	chashes := kv.compute_block_chained_hashes(prompt[..ps * 4], ps)
+	for i := 0; i < 3; i++ {
+		dt.put_page(chashes[i], [u8(0xA0 + i), 1, 2, 3, 4, 5, 6, 7]) or {
+			assert false, 'dt.put_page failed: ${err}'
+			return
+		}
+	}
+	ckpt_disk := s.next_ckpt_id
+	s.next_ckpt_id++
+	disk_slab := s.gdn_milestones.alloc_slot(ckpt_disk, ps * 3, [i64(3)], 0) or {
+		assert false, 'alloc_slot disk failed'
+		return
+	}
+	assert s.gdn_milestones.persist_slab_by_hash(chashes[2], disk_slab)
+	s.gdn_milestones.evict_slot(ckpt_disk)
+
+	jid := s.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 4
+	}) or {
+		assert false, 'submit_request failed: ${err}'
+		return
+	}
+	mut matched_seq := -1
+	for j in s.jobs {
+		if j.id == jid {
+			matched_seq = j.seq_len
+		}
+	}
+	assert matched_seq == ps * 3, 'expected DiskTier 3-page (${ps * 3}) restore to beat 1-page VRAM (${ps}), got ${matched_seq}'
+}
+
+// ============================================================================
+// Proof: Single-flight prefix coalescing parks duplicate follower behind leader
+// ============================================================================
+
+fn test_proof_single_flight_prefix_coalescing_parks_follower() {
+	ps := 16
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		page_size:  ps
+		chunk_size: 32
+	})
+	mut ms := draft.new_mmap_store('', 64)
+	mut pt := kv.new_page_table(64, ps, true, true)
+	mut s := scheduler.new_scheduler(cs, &ms, &pt)
+	s.prefix_coalesce_min_gap = 32
+	s.prefix_wait_ms = 5000
+
+	mut prompt := []u32{len: 80}
+	for i := 0; i < prompt.len; i++ {
+		prompt[i] = u32(500 + i)
+	}
+
+	leader := s.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 4
+		prefix_hash:    0xCAFE
+	}) or {
+		assert false, 'leader submit failed: ${err}'
+		return
+	}
+	assert !s.is_job_parked_on_prefix(leader)
+	assert s.active_in_flight_prefixes() == 1
+
+	follower := s.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 4
+		prefix_hash:    0xCAFE
+	}) or {
+		assert false, 'follower submit failed: ${err}'
+		return
+	}
+	assert s.is_job_parked_on_prefix(follower)
+	assert s.prefix_coalesce_parks == 1
+
+	// While leader is prefilling, next_prefill_batch schedules only the leader.
+	pre_ids, _ := s.next_prefill_batch()
+	assert leader in pre_ids
+	assert follower !in pre_ids
+
+	// Step until leader finishes prefill; follower must unpark automatically.
+	for _ in 0 .. 4 {
+		_ = s.step_batch() or {
+			assert false, 'step_batch failed: ${err}'
+			return
+		}
+		if !s.is_job_parked_on_prefix(follower) {
+			break
+		}
+	}
+	assert !s.is_job_parked_on_prefix(follower)
+	assert s.active_in_flight_prefixes() == 0
+}
+
+// ============================================================================
+// Proof: ServicePrice proportional-fair cohort selection prevents decode starvation
+// ============================================================================
+
+fn test_proof_service_price_cohort_prevents_decode_starvation() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		page_size:           16
+		chunk_size:          512
+		shared_chunk_size:   512
+		prefill_yield_chunks: 0
+	})
+	mut ms := draft.new_mmap_store('', 64)
+	mut pt := kv.new_page_table(64, 16, true, true)
+	mut s := scheduler.new_scheduler(cs, &ms, &pt)
+	s.time_share.enabled = false
+
+	// Submit one short prompt and finish its prefill so it becomes an active decode job.
+	dec_id := s.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  [u32(1), 2, 3, 4]
+		max_new_tokens: 16
+	}) or {
+		assert false, 'decode submit failed: ${err}'
+		return
+	}
+	_ = s.step_batch() or {
+		assert false, 'decode prefill step failed: ${err}'
+		return
+	}
+
+	// Submit a heavy prefill job competing with the active decode.
+	mut big_prompt := []u32{len: 1024}
+	for i := 0; i < big_prompt.len; i++ {
+		big_prompt[i] = u32(100 + i)
+	}
+	pre_id := s.submit_request(scheduler.SubmitReq{
+		prompt_tokens:  big_prompt
+		max_new_tokens: 8
+	}) or {
+		assert false, 'prefill submit failed: ${err}'
+		return
+	}
+	_ = dec_id
+
+	// Under calm service price, prefill is admitted initially.
+	batch0, _ := s.next_prefill_batch()
+	assert pre_id in batch0
+
+	// Raise ServicePrice under congestion; proportional-fair cohort selection must
+	// yield prefill to protect the active decode job from starvation.
+	_ = s.service_price.rebase_upward(25.0) or {
+		assert false, 'rebase_upward failed: ${err}'
+		return
+	}
+	batch1, _ := s.next_prefill_batch()
+	assert batch1.len == 0
+	assert s.cohort_prefill_yields >= 1
+
+	// Also verify free counterfactual narrow-block scoring: min(accepted, narrow_k).
+	assert cognition.counterfactual_narrow_accepted(5, 2) == 2
+	assert cognition.counterfactual_narrow_accepted(2, 5) == 2
+	assert cognition.counterfactual_narrow_accepted(0, 4) == 0
+}
+
+// ============================================================================
+// Proof: LoopPassStatePool slot isolation + LoopLayerStage + live prep helpers
+// ============================================================================
+
+fn test_proof_loop_pass_pool_slot_isolation_and_live_prep() {
+	mut pool := kv.new_loop_pass_state_pool(4, 2, 4096, 8) or {
+		assert false, 'new_loop_pass_state_pool failed: ${err}'
+		return
+	}
+	// Pass-0 vs Pass-1 slots must map to distinct flat KV/GDN indices and QSA bases.
+	s0_p0 := pool.pass_kv_slot(0, 0)
+	s0_p1 := pool.pass_kv_slot(0, 1)
+	s1_p0 := pool.pass_kv_slot(1, 0)
+	s1_p1 := pool.pass_kv_slot(1, 1)
+	assert s0_p0 == 0 && s0_p1 == 1 && s1_p0 == 2 && s1_p1 == 3
+	assert s0_p0 != s0_p1 && s0_p1 != s1_p0
+	assert pool.pass_qsa_page_base(0, 0) == 0
+	assert pool.pass_qsa_page_base(0, 1) == 8
+	assert pool.pass_kv_slot(0, 2) == -1
+	assert pool.pass_kv_slot(-1, 0) == -1
+
+	// LoopAdapterRuntime delegates pass_kv_slot and classifies Prelude / Core / Coda.
+	rt := model.new_loop_adapter_runtime(4, 2, 2048, f32(0.5))
+	assert rt.pass_kv_slot(1, 0) == 2
+	assert rt.pass_kv_slot(1, 1) == 3
+	assert model.layer_stage(0, 32) == .prelude
+	assert model.layer_stage(15, 32) == .core
+	assert model.layer_stage(31, 32) == .coda
+
+	// Coupled Gumbel f32 live sampler is deterministic and greedy at temp=0.
+	logits_f32 := [f32(0.5), 2.5, -1.0, 1.0]
+	g_idx, _ := draft.sample_coupled_gumbel_f32(logits_f32, f32(0.0), 42, 7)
+	assert g_idx == 1
+	c1, v1 := draft.sample_coupled_gumbel_f32(logits_f32, f32(0.8), 42, 7)
+	c2, v2 := draft.sample_coupled_gumbel_f32(logits_f32, f32(0.8), 42, 7)
+	assert c1 == c2 && math.abs(v1 - v2) < 1e-12
+
+	// CjkHeadBlock live zero-alloc mask applies on Latin prompts and bypasses on CJK prompts.
+	blk := cognition.build_cjk_head_block(['hello', '世界', 'world'], cognition.CjkHeadBlockConfig{})
+	mut l_latin := [f32(1.0), 5.0, 2.0]
+	assert blk.apply_cjk_mask(mut l_latin, 'hello world') == true
+	assert l_latin[1] < f32(-1e20)
+	mut l_cjk := [f32(1.0), 5.0, 2.0]
+	assert blk.apply_cjk_mask(mut l_cjk, '你好世界') == false
+	assert l_cjk[1] == f32(5.0)
 }

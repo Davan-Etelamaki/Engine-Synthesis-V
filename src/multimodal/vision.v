@@ -487,6 +487,284 @@ pub fn (mut c MultimodalCache) insert_video_embeds(video_hash u64, tok EncodedVi
 	c.used_bytes += bytes
 }
 
+// ---- Content-Hash VisionEncoderCache (Bounded LRU + Per-Request Row Refcounts) ----
+
+const fnv1a_offset_64 = u64(0xcbf29ce484222325)
+const fnv1a_prime_64 = u64(0x100000001b3)
+
+@[inline]
+fn fnv1a_mix_u32_le(h u64, v u32) u64 {
+	mut acc := h
+	acc ^= u64(v & 0xFF)
+	acc *= fnv1a_prime_64
+	acc ^= u64((v >> 8) & 0xFF)
+	acc *= fnv1a_prime_64
+	acc ^= u64((v >> 16) & 0xFF)
+	acc *= fnv1a_prime_64
+	acc ^= u64((v >> 24) & 0xFF)
+	acc *= fnv1a_prime_64
+	return acc
+}
+
+// vision_patch_content_hash computes a 64-bit FNV-1a content hash of (grid_h, grid_w, patch_bytes).
+pub fn vision_patch_content_hash(grid_h int, grid_w int, patch_bytes []u8) u64 {
+	mut h := fnv1a_offset_64
+	h = fnv1a_mix_u32_le(h, u32(grid_h))
+	h = fnv1a_mix_u32_le(h, u32(grid_w))
+	for b in patch_bytes {
+		h ^= u64(b)
+		h *= fnv1a_prime_64
+	}
+	return h
+}
+
+// vision_patch_f16_content_hash computes the same 64-bit FNV-1a content hash over little-endian FP16 patch words.
+pub fn vision_patch_f16_content_hash(grid_h int, grid_w int, patches_f16 []u16) u64 {
+	mut h := fnv1a_offset_64
+	h = fnv1a_mix_u32_le(h, u32(grid_h))
+	h = fnv1a_mix_u32_le(h, u32(grid_w))
+	for w in patches_f16 {
+		h ^= u64(w & 0xFF)
+		h *= fnv1a_prime_64
+		h ^= u64((w >> 8) & 0xFF)
+		h *= fnv1a_prime_64
+	}
+	return h
+}
+
+pub struct VisionEncoderCacheEntry {
+pub mut:
+	key               u64
+	tokens            EncodedImageTokens
+	bytes             u64
+	remaining_rows    map[u64]int // request_id -> remaining unconsumed visual rows
+	total_pinned_rows int
+}
+
+pub struct VisionEncoderCache {
+pub:
+	max_entries int = 64
+	max_bytes   u64 = 512 * 1024 * 1024
+pub mut:
+	mu         &sync.Mutex = sync.new_mutex()
+	entries    map[u64]VisionEncoderCacheEntry
+	lru_order  []u64 // oldest at index 0, most-recently-used at end
+	used_bytes u64
+	hits       u64
+	misses     u64
+	evictions  u64
+}
+
+pub fn new_vision_encoder_cache(max_entries int, max_bytes u64) VisionEncoderCache {
+	return VisionEncoderCache{
+		max_entries: if max_entries > 0 { max_entries } else { 64 }
+		max_bytes:   max_bytes
+		mu:          sync.new_mutex()
+		entries:     map[u64]VisionEncoderCacheEntry{}
+		lru_order:   []u64{}
+	}
+}
+
+fn encoded_image_tokens_bytes(tok EncodedImageTokens) u64 {
+	mut b := u64(tok.embeds_f16.len) * 2
+	for feat in tok.deepstack_features {
+		b += u64(feat.len) * 2
+	}
+	return b
+}
+
+fn (mut c VisionEncoderCache) touch_lru_unlocked(key u64) {
+	for i, k in c.lru_order {
+		if k == key {
+			c.lru_order.delete(i)
+			c.lru_order << key
+			return
+		}
+	}
+	c.lru_order << key
+}
+
+fn (mut c VisionEncoderCache) evict_unpinned_unlocked(incoming_bytes u64, incoming_is_new bool) bool {
+	mut idx := 0
+	for idx < c.lru_order.len {
+		over_entries := c.max_entries > 0 && incoming_is_new && c.entries.len >= c.max_entries
+		over_bytes := c.max_bytes > 0 && c.used_bytes + incoming_bytes > c.max_bytes
+		if !over_entries && !over_bytes {
+			return true
+		}
+		cand_key := c.lru_order[idx]
+		entry := c.entries[cand_key] or {
+			c.lru_order.delete(idx)
+			continue
+		}
+		if entry.total_pinned_rows > 0 {
+			idx++
+			continue
+		}
+		c.lru_order.delete(idx)
+		if c.used_bytes >= entry.bytes {
+			c.used_bytes -= entry.bytes
+		} else {
+			c.used_bytes = 0
+		}
+		c.entries.delete(cand_key)
+		c.evictions++
+	}
+	over_entries := c.max_entries > 0 && incoming_is_new && c.entries.len >= c.max_entries
+	over_bytes := c.max_bytes > 0 && c.used_bytes + incoming_bytes > c.max_bytes
+	return !over_entries && !over_bytes
+}
+
+pub fn (mut c VisionEncoderCache) get(content_hash u64) ?EncodedImageTokens {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	entry := c.entries[content_hash] or {
+		c.misses++
+		return none
+	}
+	c.hits++
+	c.touch_lru_unlocked(content_hash)
+	return entry.tokens
+}
+
+pub fn (mut c VisionEncoderCache) put(content_hash u64, tok EncodedImageTokens) bool {
+	entry_bytes := encoded_image_tokens_bytes(tok)
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	if c.max_bytes > 0 && entry_bytes > c.max_bytes {
+		return false
+	}
+	if mut existing := c.entries[content_hash] {
+		old_bytes := existing.bytes
+		if c.used_bytes >= old_bytes {
+			c.used_bytes -= old_bytes
+		} else {
+			c.used_bytes = 0
+		}
+		if !c.evict_unpinned_unlocked(entry_bytes, false) {
+			c.used_bytes += old_bytes
+			return false
+		}
+		existing.tokens = tok
+		existing.bytes = entry_bytes
+		c.entries[content_hash] = existing
+		c.used_bytes += entry_bytes
+		c.touch_lru_unlocked(content_hash)
+		return true
+	}
+	if !c.evict_unpinned_unlocked(entry_bytes, true) {
+		return false
+	}
+	c.entries[content_hash] = VisionEncoderCacheEntry{
+		key:               content_hash
+		tokens:            tok
+		bytes:             entry_bytes
+		remaining_rows:    map[u64]int{}
+		total_pinned_rows: 0
+	}
+	c.lru_order << content_hash
+	c.used_bytes += entry_bytes
+	return true
+}
+
+// pin_rows pins `rows` remaining visual rows for `req_id` so chunked prefill cannot evict
+// the entry before all visual tokens for that request have been consumed.
+pub fn (mut c VisionEncoderCache) pin_rows(content_hash u64, req_id u64, rows int) bool {
+	if rows <= 0 {
+		return false
+	}
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	mut entry := c.entries[content_hash] or { return false }
+	prev := entry.remaining_rows[req_id] or { 0 }
+	entry.remaining_rows[req_id] = prev + rows
+	entry.total_pinned_rows += rows
+	c.entries[content_hash] = entry
+	c.touch_lru_unlocked(content_hash)
+	return true
+}
+
+// consume_rows decrements the remaining-row refcount for `req_id` by `consumed` and
+// returns the remaining row count for that request (0 once fully consumed).
+pub fn (mut c VisionEncoderCache) consume_rows(content_hash u64, req_id u64, consumed int) int {
+	if consumed <= 0 {
+		return 0
+	}
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	mut entry := c.entries[content_hash] or { return 0 }
+	cur := entry.remaining_rows[req_id] or { return 0 }
+	dec := if consumed >= cur { cur } else { consumed }
+	rem := cur - dec
+	if rem == 0 {
+		entry.remaining_rows.delete(req_id)
+	} else {
+		entry.remaining_rows[req_id] = rem
+	}
+	if entry.total_pinned_rows >= dec {
+		entry.total_pinned_rows -= dec
+	} else {
+		entry.total_pinned_rows = 0
+	}
+	c.entries[content_hash] = entry
+	return rem
+}
+
+// release_request clears all remaining-row pins held by `req_id` across all cached entries.
+pub fn (mut c VisionEncoderCache) release_request(req_id u64) {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	keys := c.entries.keys()
+	for k in keys {
+		mut entry := c.entries[k] or { continue }
+		if cur := entry.remaining_rows[req_id] {
+			entry.remaining_rows.delete(req_id)
+			if entry.total_pinned_rows >= cur {
+				entry.total_pinned_rows -= cur
+			} else {
+				entry.total_pinned_rows = 0
+			}
+			c.entries[k] = entry
+		}
+	}
+}
+
+pub fn (mut c VisionEncoderCache) is_pinned(content_hash u64) bool {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	entry := c.entries[content_hash] or { return false }
+	return entry.total_pinned_rows > 0
+}
+
+pub fn (mut c VisionEncoderCache) pinned_rows(content_hash u64) int {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	entry := c.entries[content_hash] or { return 0 }
+	return entry.total_pinned_rows
+}
+
+pub fn (mut c VisionEncoderCache) len() int {
+	c.mu.lock()
+	defer {
+		c.mu.unlock()
+	}
+	return c.entries.len
+}
+
 // ---- Vision Model Config (Qwen3-VL / Qwen4Exp / Qwen4Moe) ----
 
 pub enum VisionAttentionMode {
@@ -2985,9 +3263,10 @@ pub:
 	vidx       VisionTensorIndex
 	vcfg       VisionModelConfig
 pub mut:
-	gpu_stream cuda.Stream
-	cache      MultimodalCache
-	gpu_mu &sync.Mutex = sync.new_mutex()
+	gpu_stream    cuda.Stream
+	cache         MultimodalCache
+	encoder_cache VisionEncoderCache = new_vision_encoder_cache(64, 512 * 1024 * 1024)
+	gpu_mu        &sync.Mutex        = sync.new_mutex()
 }
 
 pub fn new_vision_encoder(model_dir string, manifest loader.ModelManifest, vidx VisionTensorIndex, fallback_out_hidden int, cache_mb int) VisionEncoder {
@@ -2999,14 +3278,16 @@ pub fn new_vision_encoder(model_dir string, manifest loader.ModelManifest, vidx 
 		|| vidx.find_tensor('visual.pos_embed.weight') != none {
 		vcfg.key_prefix = 'visual'
 	}
+	enc_cache_bytes := if cache_mb > 0 { u64(cache_mb) * 1024 * 1024 } else { u64(512) * 1024 * 1024 }
 	return VisionEncoder{
-		model_dir:  model_dir
-		manifest:   manifest
-		vidx:       vidx
-		vcfg:       vcfg
-		gpu_stream: cuda.stream_create_non_blocking()
-		gpu_mu:     sync.new_mutex()
-		cache:      new_multimodal_cache(ImagePatchConfig{
+		model_dir:     model_dir
+		manifest:      manifest
+		vidx:          vidx
+		vcfg:          vcfg
+		gpu_stream:    cuda.stream_create_non_blocking()
+		gpu_mu:        sync.new_mutex()
+		encoder_cache: new_vision_encoder_cache(64, enc_cache_bytes)
+		cache:         new_multimodal_cache(ImagePatchConfig{
 			enabled:         cache_mb > 0
 			sysmem_cache_mb: cache_mb
 			patch_size:      vcfg.patch_size
@@ -3332,6 +3613,13 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	patch_dim := 3 * tp * ps * ps
 	seq_len := grid_t * grid_h * grid_w
 
+	// Check content-hash VisionEncoderCache before launching the GPU vision tower.
+	content_key := vision_patch_content_hash(grid_h, grid_w, img.rgb)
+	if cached_enc := ve.encoder_cache.get(content_key) {
+		ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, cached_enc)
+		return cached_enc
+	}
+
 	d_patches := cuda.malloc_device(u64(seq_len) * u64(patch_dim) * 2)!
 	defer {
 		cuda.free_device(d_patches)
@@ -3339,6 +3627,7 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 
 	// Prefer fused GPU bicubic resize + normalize + spatial-merge patchify kernel.
 	mut gpu_patchified := false
+	mut patch_content_key := content_key
 	if img.rgb.len == img.width * img.height * 3 {
 		d_rgb := cuda.malloc_device(u64(img.rgb.len)) or { unsafe { nil } }
 		if d_rgb != unsafe { nil } {
@@ -3362,13 +3651,60 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	}
 	if !gpu_patchified {
 		patches_f16, _, _, _ := preprocess_qwen3_vl_image(img, vcfg)
+		patch_content_key = vision_patch_f16_content_hash(grid_h, grid_w, patches_f16)
+		if cached_enc := ve.encoder_cache.get(patch_content_key) {
+			ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, cached_enc)
+			return cached_enc
+		}
 		if cuda.memcpy_async(d_patches, patches_f16.data, u64(patches_f16.len) * 2, cuda.cuda_memcpy_host_to_device, stream) != 0 {
 			return error('H2D copy failed for vision patches')
 		}
 	}
 
 	result := ve.encode_device_patches_gpu(d_patches, grid_t, grid_h, grid_w, img_hash, stream)!
+	ve.encoder_cache.put(content_key, result)
+	if patch_content_key != content_key {
+		ve.encoder_cache.put(patch_content_key, result)
+	}
 	ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, result)
+	return result
+}
+
+// encode_patches_cached resolves preprocessed FP16 patches through VisionEncoderCache
+// keyed by (grid_h, grid_w, patch_bytes). When req_id != 0, pins num_tokens rows for
+// chunked-prefill reuse until consumed or released.
+pub fn (mut ve VisionEncoder) encode_patches_cached(grid_h int, grid_w int, patches_f16 []u16, req_id u64) !EncodedImageTokens {
+	key := vision_patch_f16_content_hash(grid_h, grid_w, patches_f16)
+	if cached := ve.encoder_cache.get(key) {
+		if req_id != 0 {
+			ve.encoder_cache.pin_rows(key, req_id, cached.num_tokens)
+		}
+		return cached
+	}
+	if !cuda.is_cuda_enabled() {
+		return error('VisionEncoder.encode_patches_cached requires CUDA build on cache miss')
+	}
+	if !ve.vidx.has_vision() {
+		return error('model has no vision tower tensors')
+	}
+	ve.gpu_mu.lock()
+	defer {
+		ve.gpu_mu.unlock()
+	}
+	stream := ve.gpu_stream
+	d_patches := cuda.malloc_device(u64(patches_f16.len) * 2)!
+	defer {
+		cuda.free_device(d_patches)
+	}
+	if cuda.memcpy_async(d_patches, patches_f16.data, u64(patches_f16.len) * 2,
+		cuda.cuda_memcpy_host_to_device, stream) != 0 {
+		return error('H2D copy failed for cached vision patches')
+	}
+	result := ve.encode_device_patches_gpu(d_patches, 1, grid_h, grid_w, key, stream)!
+	ve.encoder_cache.put(key, result)
+	if req_id != 0 {
+		ve.encoder_cache.pin_rows(key, req_id, result.num_tokens)
+	}
 	return result
 }
 
@@ -3651,9 +3987,33 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 	}
 }
 
-// Packed multi-image ViT batching entry point using VitPackedInputLayout.
+// Packed multi-image ViT batching entry point using VitPackedInputLayout and VisionEncoderCache.
 pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, precision VitComputePrecision) ![]EncodedImageTokens {
 	layout := build_vit_packed_layout(imgs, ve.vcfg, precision)!
+	out_h := ve.vcfg.out_hidden_size
+	mut slice_keys := []u64{len: layout.slices.len}
+	mut cached_results := []?EncodedImageTokens{len: layout.slices.len}
+	mut all_hits := true
+	for i, sl in layout.slices {
+		p_start := sl.patch_offset * layout.patch_dim
+		p_end := (sl.patch_offset + sl.patch_len) * layout.patch_dim
+		key := vision_patch_f16_content_hash(sl.grid_h, sl.grid_w, layout.packed_patches_f16[p_start..p_end])
+		slice_keys[i] = key
+		if hit := ve.encoder_cache.get(key) {
+			cached_results[i] = hit
+		} else {
+			all_hits = false
+		}
+	}
+	if all_hits {
+		mut packed_embeds := []u16{cap: layout.total_merged_tokens * out_h}
+		for item in cached_results {
+			if tok := item {
+				packed_embeds << tok.embeds_f16
+			}
+		}
+		return slice_packed_output(layout, packed_embeds, out_h)
+	}
 	if !cuda.is_cuda_enabled() {
 		return error('VisionEncoder.encode_images_packed_gpu requires CUDA build')
 	}
@@ -3673,12 +4033,16 @@ pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, prec
 		cuda.cuda_memcpy_host_to_device, stream) != 0 {
 		return error('H2D copy failed for packed vision patches')
 	}
-	out_h := ve.vcfg.out_hidden_size
 	mut packed_embeds := []u16{cap: layout.total_merged_tokens * out_h}
-	for sl in layout.slices {
+	for i, sl in layout.slices {
+		if hit := cached_results[i] {
+			packed_embeds << hit.embeds_f16
+			continue
+		}
 		patch_byte_off := u64(sl.patch_offset) * u64(layout.patch_dim) * 2
 		d_slice := voidptr(u64(d_patches) + patch_byte_off)
 		tok := ve.encode_device_patches_gpu(d_slice, sl.grid_t, sl.grid_h, sl.grid_w, sl.img_hash, stream)!
+		ve.encoder_cache.put(slice_keys[i], tok)
 		packed_embeds << tok.embeds_f16
 	}
 	return slice_packed_output(layout, packed_embeds, out_h)

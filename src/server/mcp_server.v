@@ -3,6 +3,7 @@ module server
 import cognition
 import json2
 import net.http
+import storage
 
 fn mcp_id_json(m map[string]json2.Any) string {
 	if v := m['id'] {
@@ -30,7 +31,8 @@ fn mcp_tools_list_json() string {
 		'{"name":"esv_knobs_get","description":"Read all current runtime configuration knobs and their descriptors.","inputSchema":{"type":"object","properties":{}}},' +
 		'{"name":"esv_knobs_set","description":"Hot-update one or more runtime knobs without restarting the engine.","inputSchema":{"type":"object","properties":{"knobs":{"type":"object","description":"Map of knob name to new value"}}}},' +
 		'{"name":"esv_benchmark","description":"Read live benchmark counters and 10-stage GPU profiler breakdown.","inputSchema":{"type":"object","properties":{}}},' +
-		'{"name":"esv_prewarm","description":"Tokenize and prewarm a prompt prefix to prime tokenizer and prefix caches.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Prompt text to prewarm"}},"required":["prompt"]}}' +
+		'{"name":"esv_prewarm","description":"Tokenize and prewarm a prompt prefix to prime tokenizer and prefix caches.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"Prompt text to prewarm"}},"required":["prompt"]}},' +
+		'{"name":"esv_csr_search","description":"Run embedding-pruned CSR proximity graph beam search over passages with on-demand embedding recomputation.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Query text"},"passages":{"type":"array","items":{"type":"string"},"description":"Passage strings to index and search"},"top_k":{"type":"integer","description":"Maximum number of nearest passages to return"}},"required":["query","passages"]}}' +
 		']}'
 }
 
@@ -147,6 +149,88 @@ fn (mut h Handler) dispatch_mcp_tool(id_json string, tool_name string, args map[
 			}
 			return mcp_tool_result(id_json, '{"ok":true,"chars":${prompt.len},"tokens":${toks.len},"prefilled":${prefilled}}',
 				false)
+		}
+		'esv_csr_search' {
+			query := if q := args['query'] { q.str() } else { '' }
+			if query.len == 0 {
+				return mcp_tool_result(id_json, '{"ok":false,"error":"query is required"}', true)
+			}
+			passages_any := args['passages'] or {
+				return mcp_tool_result(id_json, '{"ok":false,"error":"passages array is required"}',
+					true)
+			}
+			passages_arr := passages_any.as_array()
+			if passages_arr.len == 0 {
+				return mcp_tool_result(id_json, '{"ok":false,"error":"passages must be non-empty"}',
+					true)
+			}
+			mut raw_passages := [][]u8{cap: passages_arr.len}
+			for item in passages_arr {
+				raw_passages << item.str().bytes()
+			}
+			top_k_req := if tk := args['top_k'] { tk.int() } else { 5 }
+			top_k := if top_k_req > 0 && top_k_req <= raw_passages.len {
+				top_k_req
+			} else if raw_passages.len < 5 {
+				raw_passages.len
+			} else {
+				5
+			}
+			dim := 16
+			embed_bytes := fn (data []u8, d int) []f32 {
+				mut vec := []f32{len: d, init: f32(0.0)}
+				for i, b in data {
+					slot := (int(b) + i * 31) % d
+					vec[slot] += f32(1.0)
+				}
+				vec[0] += f32(1e-3)
+				return vec
+			}
+			mut nodes := []storage.CsrGraphNodeSpec{cap: raw_passages.len}
+			for i := 0; i < raw_passages.len; i++ {
+				mut nbs := []int{}
+				if i > 0 {
+					nbs << i - 1
+				}
+				if i + 1 < raw_passages.len {
+					nbs << i + 1
+				}
+				if i + 2 < raw_passages.len {
+					nbs << i + 2
+				}
+				nodes << storage.CsrGraphNodeSpec{
+					id:     i
+					levels: [nbs]
+				}
+			}
+			graph := storage.build_pruned_csr_graph(nodes, 0, dim) or {
+				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
+			}
+			pmap := storage.build_passage_offset_map(raw_passages)
+			q_vec := embed_bytes(query.bytes(), dim)
+			embed_fn := fn [dim, embed_bytes] (_ []int, batch_passages [][]u8) ![][]f32 {
+				mut out := [][]f32{cap: batch_passages.len}
+				for bp in batch_passages {
+					out << embed_bytes(bp, dim)
+				}
+				return out
+			}
+			hits, stats := storage.beam_search_on_demand(&graph, &pmap, q_vec, storage.BeamSearchConfig{
+				top_k:     top_k
+				ef_search: if top_k * 2 > 8 { top_k * 2 } else { 8 }
+			}, embed_fn) or {
+				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
+			}
+			mut hits_json := '['
+			for hi, hit in hits {
+				if hi > 0 {
+					hits_json += ','
+				}
+				hits_json += '{"passage_id":${hit.passage_id},"distance":${hit.distance:.6f}}'
+			}
+			hits_json += ']'
+			body := '{"ok":true,"hits":${hits_json},"recomputed_nodes":${stats.recomputed_nodes},"recomputed_batches":${stats.recomputed_batches}}'
+			return mcp_tool_result(id_json, body, false)
 		}
 		else {
 			return mcp_err_resp(id_json, -32602, 'Unknown tool: ${tool_name}')

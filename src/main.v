@@ -594,10 +594,15 @@ fn print_help() {
 	println('  --lora SPEC        LoRA adapter spec(s) path[:scale],...')
 	println('  --abl-proj PATH    Ablation projection sidecar safetensors path')
 	println('  --draft-model-dir PATH External DFlash2/DFly2 drafter model directory')
+	println('  --dflash-model-dir PATH External DFlash2/DFly2 drafter model directory (alias)')
+	println('  --gdn-state-fp32-mask M Bitmask of GDN layers kept in FP32 when FP8S state is active')
+	println('  --gdn-state-fp8s-mode N GDN FP8-scaled SSM state mode (0=off, 1=fp8s, 2=hybrid)')
+	println('  --prefix-wait-ms N     Shared-prefix batch coalescing wait budget in ms (0..5000)')
+	println('  --cjk-head-block       Block spurious CJK head tokens during non-CJK decode')
 	println('  --kv-resident N    Resident KV token floor (0..393216)')
 	println('  --embed-host [BOOL] Keep embedding table on host RAM')
 	println('  --prefill-head-alias [BOOL] Alias prefill LM-head staging buffer')
-	println('  --kv-codec CODEC   KV cache codec (nvfp4|fp8|q8|fp16|tq3|tq4)')
+	println('  --kv-codec CODEC   KV cache codec (nvfp4|fp16)')
 	println('  --power-mode MODE  Adaptive ECU power mode (full|auto|eco)')
 	println('  --deterministic [BOOL] Enable deterministic CUDA execution mode')
 	println('  --prefill-yield-chunks N Yield prefill every N chunks (0..64)')
@@ -1078,6 +1083,48 @@ fn main() {
 				i = ni
 				cfg.draft_model_dir = val
 			}
+			'--dflash-model-dir' {
+				val, ni := require_flag_val('--dflash-model-dir', has_eq, eq_val, args, i)
+				i = ni
+				cfg.dflash_model_dir = val
+			}
+			'--gdn-state-fp32-mask' {
+				val, ni := require_flag_val('--gdn-state-fp32-mask', has_eq, eq_val, args, i)
+				i = ni
+				s := val.trim_space()
+				mask := if s.starts_with('0x') || s.starts_with('0X') {
+					strconv.parse_uint(s[2..], 16, 64) or {
+						eprintln('[engine-synthesis] invalid --gdn-state-fp32-mask: ${val}')
+						exit(2)
+					}
+				} else {
+					strconv.parse_uint(s, 10, 64) or {
+						eprintln('[engine-synthesis] invalid --gdn-state-fp32-mask: ${val}')
+						exit(2)
+					}
+				}
+				cfg.gdn_state_fp32_mask = mask
+			}
+			'--gdn-state-fp8s-mode' {
+				val, ni := require_flag_val('--gdn-state-fp8s-mode', has_eq, eq_val, args, i)
+				i = ni
+				cfg.gdn_state_fp8s_mode = parse_cli_int_range('--gdn-state-fp8s-mode', val, 0, 2)
+			}
+			'--prefix-wait-ms' {
+				val, ni := require_flag_val('--prefix-wait-ms', has_eq, eq_val, args, i)
+				i = ni
+				cfg.prefix_wait_ms = parse_cli_int_range('--prefix-wait-ms', val, 0, 5000)
+			}
+			'--cjk-head-block' {
+				if has_eq {
+					cfg.cjk_head_block = parse_cli_bool('--cjk-head-block', eq_val)
+				} else if i + 1 < args.len && !args[i + 1].starts_with('--') {
+					i++
+					cfg.cjk_head_block = parse_cli_bool('--cjk-head-block', args[i])
+				} else {
+					cfg.cjk_head_block = true
+				}
+			}
 			'--kv-resident' {
 				val, ni := require_flag_val('--kv-resident', has_eq, eq_val, args, i)
 				i = ni
@@ -1107,8 +1154,8 @@ fn main() {
 				val, ni := require_flag_val('--kv-codec', has_eq, eq_val, args, i)
 				i = ni
 				codec := val.trim_space().to_lower()
-				if codec !in ['nvfp4', 'fp8', 'fp8_e4m3', 'q8', 'k8v8', 'k8v4', 'k4v4', 'turbo4', 'fp16', 'tq3', 'tq4'] {
-					eprintln('[engine-synthesis] --kv-codec must be nvfp4, fp8, fp8_e4m3, q8, k8v8, k8v4, k4v4, turbo4, fp16, tq3, or tq4, got: ${val}')
+				config.validate_startup_kv_codec(codec) or {
+					eprintln('[engine-synthesis] ${err}')
 					exit(2)
 				}
 				cfg.kv_codec = codec
@@ -1692,13 +1739,25 @@ fn main() {
 						qm.lora_stack = ls
 						println('[engine-synthesis] attached LoRA stack (adapters=${ls.adapters.len}, abl_proj=${ls.abl_proj.active})')
 					}
-					if snap.draft_model_dir.len > 0 {
-						df := model.load_dflash_drafter(snap.draft_model_dir, false) or {
+					dflash_dir := if snap.dflash_model_dir.len > 0 {
+						snap.dflash_model_dir
+					} else {
+						snap.draft_model_dir
+					}
+					if dflash_dir.len > 0 {
+						mut df := model.load_dflash_drafter(dflash_dir, false) or {
 							eprintln('[engine-synthesis] dflash drafter load error: ${err}')
 							exit(1)
 						}
+						df.load_gpu_weights(opts.dry_run) or {
+							eprintln('[engine-synthesis] dflash GPU weight load error: ${err}')
+							exit(1)
+						}
 						qm.dflash = df
-						println('[engine-synthesis] attached ${df.cfg.kind} drafter (layers=${df.cfg.num_hidden_layers}, block=${df.cfg.block_size})')
+						println('[engine-synthesis] attached ${df.cfg.kind} drafter (layers=${df.cfg.num_hidden_layers}, block=${df.cfg.block_size}, gpu=${df.gpu_ready})')
+					}
+					if snap.prefix_wait_ms > 0 || snap.cjk_head_block || snap.gdn_state_fp8s_mode > 0 {
+						println('[engine-synthesis] runtime options: prefix_wait_ms=${snap.prefix_wait_ms} cjk_head_block=${snap.cjk_head_block} gdn_fp8s_mode=${snap.gdn_state_fp8s_mode} fp32_mask=0x${snap.gdn_state_fp32_mask:x}')
 					}
 					if snap.warmup && !opts.dry_run && cuda.is_cuda_enabled() {
 						warm_shapes := run_boot_warmup(mut qm, snap) or {

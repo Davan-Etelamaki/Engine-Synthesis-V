@@ -1,6 +1,7 @@
 #include "es_kernels.h"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -40,7 +41,52 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 }
 #endif
 
-__global__ void had128_tc_mma_f16_kernel(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint4 had128_load_u4_scaled(
+    const half* __restrict__ x_blk,
+    const half* __restrict__ pre_blk,
+    int sub_lane)
+{
+    uint4 q = reinterpret_cast<const uint4*>(x_blk)[sub_lane];
+    if (pre_blk != nullptr) {
+        const uint4 p = reinterpret_cast<const uint4*>(pre_blk)[sub_lane];
+        half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&q.x), *reinterpret_cast<const half2*>(&p.x));
+        half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&q.y), *reinterpret_cast<const half2*>(&p.y));
+        half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&q.z), *reinterpret_cast<const half2*>(&p.z));
+        half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&q.w), *reinterpret_cast<const half2*>(&p.w));
+        q.x = *reinterpret_cast<const uint32_t*>(&h0);
+        q.y = *reinterpret_cast<const uint32_t*>(&h1);
+        q.z = *reinterpret_cast<const uint32_t*>(&h2);
+        q.w = *reinterpret_cast<const uint32_t*>(&h3);
+    }
+    return q;
+}
+
+__device__ __forceinline__ void had128_extract_b_frag(
+    const uint4& q,
+    int lane_base,
+    int g,
+    int t,
+    uint32_t& b0,
+    uint32_t& b1)
+{
+    const int src0 = lane_base + (g << 1);
+    const int src1 = src0 + 1;
+    const uint32_t x0 = __shfl_sync(0xffffffffu, q.x, src0);
+    const uint32_t y0 = __shfl_sync(0xffffffffu, q.y, src0);
+    const uint32_t z0 = __shfl_sync(0xffffffffu, q.z, src0);
+    const uint32_t w0 = __shfl_sync(0xffffffffu, q.w, src0);
+    const uint32_t x1 = __shfl_sync(0xffffffffu, q.x, src1);
+    const uint32_t y1 = __shfl_sync(0xffffffffu, q.y, src1);
+    const uint32_t z1 = __shfl_sync(0xffffffffu, q.z, src1);
+    const uint32_t w1 = __shfl_sync(0xffffffffu, q.w, src1);
+    b0 = (t == 0) ? x0 : ((t == 1) ? y0 : ((t == 2) ? z0 : w0));
+    b1 = (t == 0) ? x1 : ((t == 1) ? y1 : ((t == 2) ? z1 : w1));
+}
+#endif
+
+__global__ __launch_bounds__(128)
+void had128_tc_mma_f16_kernel(
     const half* __restrict__ x,
     half* __restrict__ y,
     const half* __restrict__ pre_scale,
@@ -52,57 +98,110 @@ __global__ void had128_tc_mma_f16_kernel(
     const int32_t blocks_per_row = cols >> 7;
     const int32_t total_blocks = rows * blocks_per_row;
     const int32_t warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (warp_global >= total_blocks) return;
+    const int32_t blk0 = warp_global << 1;
+    if (blk0 >= total_blocks) return;
+    const int32_t blk1 = blk0 + 1;
+    const bool has_blk1 = (blk1 < total_blocks);
 
-    const int32_t row = warp_global / blocks_per_row;
-    const int32_t blk = warp_global - row * blocks_per_row;
-    const int32_t col_base = blk << 7;
-    const int32_t row_off = row * cols + col_base;
-
+    const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2;  // 0..7
     const int t = lane & 3;   // 0..3
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    // Reshape x[0..127] as X[16 x 8] where X(r, c) = x[16 * c + r].
-    // B fragment of m16n8k16 holds (2*t, g), (2*t+1, g), (2*t+8, g), (2*t+9, g).
-    const int idx0 = (g << 4) + (t << 1);
-    const int idx1 = idx0 + 1;
-    const int idx2 = idx0 + 8;
-    const int idx3 = idx0 + 9;
+    __shared__ alignas(16) half sh_out[4][128];
 
-    float v0 = __half2float(x[row_off + idx0]);
-    float v1 = __half2float(x[row_off + idx1]);
-    float v2 = __half2float(x[row_off + idx2]);
-    float v3 = __half2float(x[row_off + idx3]);
-    if (pre_scale != nullptr) {
-        v0 *= __half2float(pre_scale[col_base + idx0]);
-        v1 *= __half2float(pre_scale[col_base + idx1]);
-        v2 *= __half2float(pre_scale[col_base + idx2]);
-        v3 *= __half2float(pre_scale[col_base + idx3]);
+    const int32_t row0 = blk0 / blocks_per_row;
+    const int32_t cbase0 = (blk0 - row0 * blocks_per_row) << 7;
+    const int64_t off0 = (int64_t)row0 * cols + cbase0;
+
+    int32_t row1 = 0;
+    int32_t cbase1 = 0;
+    int64_t off1 = 0;
+    if (has_blk1) {
+        row1 = blk1 / blocks_per_row;
+        cbase1 = (blk1 - row1 * blocks_per_row) << 7;
+        off1 = (int64_t)row1 * cols + cbase1;
     }
 
-    const uint32_t b0 = pack_h2_rn(v0, v1);
-    const uint32_t b1 = pack_h2_rn(v2, v3);
+    const bool aligned16 =
+        (((uintptr_t)x & 15u) == 0u) && (((uintptr_t)y & 15u) == 0u) &&
+        (pre_scale == nullptr || (((uintptr_t)pre_scale & 15u) == 0u)) &&
+        (post_scale == nullptr || (((uintptr_t)post_scale & 15u) == 0u));
 
-    // Stage 1: Z = (0.25 * H_16) * X  (orthonormal scaling prevents FP16 intermediate overflow)
+    uint32_t b0_0 = 0u, b1_0 = 0u;
+    uint32_t b0_1 = 0u, b1_1 = 0u;
+    if (aligned16) {
+        uint4 q = make_uint4(0u, 0u, 0u, 0u);
+        if (lane < 16) {
+            q = had128_load_u4_scaled(x + off0, pre_scale ? (pre_scale + cbase0) : nullptr, lane);
+        } else if (has_blk1) {
+            q = had128_load_u4_scaled(x + off1, pre_scale ? (pre_scale + cbase1) : nullptr, lane - 16);
+        }
+        had128_extract_b_frag(q, 0, g, t, b0_0, b1_0);
+        if (has_blk1) {
+            had128_extract_b_frag(q, 16, g, t, b0_1, b1_1);
+        }
+    } else {
+        const int idx0 = (g << 4) + (t << 1);
+        const int idx1 = idx0 + 1;
+        const int idx2 = idx0 + 8;
+        const int idx3 = idx0 + 9;
+        float v0 = __half2float(x[off0 + idx0]);
+        float v1 = __half2float(x[off0 + idx1]);
+        float v2 = __half2float(x[off0 + idx2]);
+        float v3 = __half2float(x[off0 + idx3]);
+        if (pre_scale != nullptr) {
+            v0 *= __half2float(pre_scale[cbase0 + idx0]);
+            v1 *= __half2float(pre_scale[cbase0 + idx1]);
+            v2 *= __half2float(pre_scale[cbase0 + idx2]);
+            v3 *= __half2float(pre_scale[cbase0 + idx3]);
+        }
+        b0_0 = pack_h2_rn(v0, v1);
+        b1_0 = pack_h2_rn(v2, v3);
+        if (has_blk1) {
+            float u0 = __half2float(x[off1 + idx0]);
+            float u1 = __half2float(x[off1 + idx1]);
+            float u2 = __half2float(x[off1 + idx2]);
+            float u3 = __half2float(x[off1 + idx3]);
+            if (pre_scale != nullptr) {
+                u0 *= __half2float(pre_scale[cbase1 + idx0]);
+                u1 *= __half2float(pre_scale[cbase1 + idx1]);
+                u2 *= __half2float(pre_scale[cbase1 + idx2]);
+                u3 *= __half2float(pre_scale[cbase1 + idx3]);
+            }
+            b0_1 = pack_h2_rn(u0, u1);
+            b1_1 = pack_h2_rn(u2, u3);
+        }
+    }
+
+    // Stage 1: Z = (0.25 * H_16) * X (ILP=2 across blk0 and blk1)
     constexpr float k_s1 = 0.25f;
     const uint32_t a0 = pack_h2_rn(k_s1 * had_sign(g, t << 1), k_s1 * had_sign(g, (t << 1) + 1));
     const uint32_t a1 = pack_h2_rn(k_s1 * had_sign(g + 8, t << 1), k_s1 * had_sign(g + 8, (t << 1) + 1));
     const uint32_t a2 = pack_h2_rn(k_s1 * had_sign(g, (t << 1) + 8), k_s1 * had_sign(g, (t << 1) + 9));
     const uint32_t a3 = pack_h2_rn(k_s1 * had_sign(g + 8, (t << 1) + 8), k_s1 * had_sign(g + 8, (t << 1) + 9));
 
-    float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f;
-    mma_m16n8k16_f32_f16(z0, z1, z2, z3, a0, a1, a2, a3, b0, b1, 0.0f, 0.0f, 0.0f, 0.0f);
+    float z0_0 = 0.0f, z1_0 = 0.0f, z2_0 = 0.0f, z3_0 = 0.0f;
+    float z0_1 = 0.0f, z1_1 = 0.0f, z2_1 = 0.0f, z3_1 = 0.0f;
+    mma_m16n8k16_f32_f16(z0_0, z1_0, z2_0, z3_0, a0, a1, a2, a3, b0_0, b1_0, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (has_blk1) {
+        mma_m16n8k16_f32_f16(z0_1, z1_1, z2_1, z3_1, a0, a1, a2, a3, b0_1, b1_1, 0.0f, 0.0f, 0.0f, 0.0f);
+    }
 
-    // Stage 2: Y = Z * H_8 using zero-padded 16x16 A2 and 16x8 B2 (zero shuffles, zero SMEM).
-    // D from Stage 1 (g, 2t..2t+1) and (g+8, 2t..2t+1) matches A2's a0, a1 fragment directly.
-    const uint32_t a2_0 = pack_h2_rn(z0, z1);
-    const uint32_t a2_1 = pack_h2_rn(z2, z3);
+    // Stage 2: Y = Z * H_8 (ILP=2 across blk0 and blk1)
     const uint32_t b2_0 = pack_h2_rn(had_sign(t << 1, g), had_sign((t << 1) + 1, g));
+    const uint32_t a2_00 = pack_h2_rn(z0_0, z1_0);
+    const uint32_t a2_10 = pack_h2_rn(z2_0, z3_0);
+    float y0_0 = 0.0f, y1_0 = 0.0f, y2_0 = 0.0f, y3_0 = 0.0f;
+    mma_m16n8k16_f32_f16(y0_0, y1_0, y2_0, y3_0, a2_00, a2_10, 0u, 0u, b2_0, 0u, 0.0f, 0.0f, 0.0f, 0.0f);
 
-    float y0 = 0.0f, y1 = 0.0f, y2 = 0.0f, y3 = 0.0f;
-    mma_m16n8k16_f32_f16(y0, y1, y2, y3, a2_0, a2_1, 0u, 0u, b2_0, 0u, 0.0f, 0.0f, 0.0f, 0.0f);
+    float y0_1 = 0.0f, y1_1 = 0.0f, y2_1 = 0.0f, y3_1 = 0.0f;
+    if (has_blk1) {
+        const uint32_t a2_01 = pack_h2_rn(z0_1, z1_1);
+        const uint32_t a2_11 = pack_h2_rn(z2_1, z3_1);
+        mma_m16n8k16_f32_f16(y0_1, y1_1, y2_1, y3_1, a2_01, a2_11, 0u, 0u, b2_0, 0u, 0.0f, 0.0f, 0.0f, 0.0f);
+    }
 
     // Total factor in y is 0.25 * H_128; multiply by (4 / sqrt(128)) * scale = (1 / (2*sqrt(2))) * scale.
     const float out_scale = scale * 0.3535533905932737622f;
@@ -111,59 +210,122 @@ __global__ void had128_tc_mma_f16_kernel(
     const int oidx2 = ((t << 1) << 4) + g + 8;
     const int oidx3 = (((t << 1) + 1) << 4) + g + 8;
 
-    y0 *= out_scale;
-    y1 *= out_scale;
-    y2 *= out_scale;
-    y3 *= out_scale;
-    if (post_scale != nullptr) {
-        y0 *= __half2float(post_scale[col_base + oidx0]);
-        y1 *= __half2float(post_scale[col_base + oidx1]);
-        y2 *= __half2float(post_scale[col_base + oidx2]);
-        y3 *= __half2float(post_scale[col_base + oidx3]);
+    y0_0 *= out_scale; y1_0 *= out_scale; y2_0 *= out_scale; y3_0 *= out_scale;
+    if (aligned16) {
+        sh_out[warp_id][oidx0] = __float2half_rn(y0_0);
+        sh_out[warp_id][oidx1] = __float2half_rn(y1_0);
+        sh_out[warp_id][oidx2] = __float2half_rn(y2_0);
+        sh_out[warp_id][oidx3] = __float2half_rn(y3_0);
+        __syncwarp();
+        if (lane < 16) {
+            uint4 oq = reinterpret_cast<const uint4*>(sh_out[warp_id])[lane];
+            if (post_scale != nullptr) {
+                const uint4 ps = reinterpret_cast<const uint4*>(post_scale + cbase0)[lane];
+                half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&oq.x), *reinterpret_cast<const half2*>(&ps.x));
+                half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&oq.y), *reinterpret_cast<const half2*>(&ps.y));
+                half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&oq.z), *reinterpret_cast<const half2*>(&ps.z));
+                half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&oq.w), *reinterpret_cast<const half2*>(&ps.w));
+                oq.x = *reinterpret_cast<const uint32_t*>(&h0);
+                oq.y = *reinterpret_cast<const uint32_t*>(&h1);
+                oq.z = *reinterpret_cast<const uint32_t*>(&h2);
+                oq.w = *reinterpret_cast<const uint32_t*>(&h3);
+            }
+            reinterpret_cast<uint4*>(y + off0)[lane] = oq;
+        }
+        if (has_blk1) {
+            __syncwarp();
+            y0_1 *= out_scale; y1_1 *= out_scale; y2_1 *= out_scale; y3_1 *= out_scale;
+            sh_out[warp_id][oidx0] = __float2half_rn(y0_1);
+            sh_out[warp_id][oidx1] = __float2half_rn(y1_1);
+            sh_out[warp_id][oidx2] = __float2half_rn(y2_1);
+            sh_out[warp_id][oidx3] = __float2half_rn(y3_1);
+            __syncwarp();
+            if (lane < 16) {
+                uint4 oq = reinterpret_cast<const uint4*>(sh_out[warp_id])[lane];
+                if (post_scale != nullptr) {
+                    const uint4 ps = reinterpret_cast<const uint4*>(post_scale + cbase1)[lane];
+                    half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&oq.x), *reinterpret_cast<const half2*>(&ps.x));
+                    half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&oq.y), *reinterpret_cast<const half2*>(&ps.y));
+                    half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&oq.z), *reinterpret_cast<const half2*>(&ps.z));
+                    half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&oq.w), *reinterpret_cast<const half2*>(&ps.w));
+                    oq.x = *reinterpret_cast<const uint32_t*>(&h0);
+                    oq.y = *reinterpret_cast<const uint32_t*>(&h1);
+                    oq.z = *reinterpret_cast<const uint32_t*>(&h2);
+                    oq.w = *reinterpret_cast<const uint32_t*>(&h3);
+                }
+                reinterpret_cast<uint4*>(y + off1)[lane] = oq;
+            }
+        }
+    } else {
+        if (post_scale != nullptr) {
+            y0_0 *= __half2float(post_scale[cbase0 + oidx0]);
+            y1_0 *= __half2float(post_scale[cbase0 + oidx1]);
+            y2_0 *= __half2float(post_scale[cbase0 + oidx2]);
+            y3_0 *= __half2float(post_scale[cbase0 + oidx3]);
+        }
+        y[off0 + oidx0] = __float2half_rn(y0_0);
+        y[off0 + oidx1] = __float2half_rn(y1_0);
+        y[off0 + oidx2] = __float2half_rn(y2_0);
+        y[off0 + oidx3] = __float2half_rn(y3_0);
+        if (has_blk1) {
+            y0_1 *= out_scale; y1_1 *= out_scale; y2_1 *= out_scale; y3_1 *= out_scale;
+            if (post_scale != nullptr) {
+                y0_1 *= __half2float(post_scale[cbase1 + oidx0]);
+                y1_1 *= __half2float(post_scale[cbase1 + oidx1]);
+                y2_1 *= __half2float(post_scale[cbase1 + oidx2]);
+                y3_1 *= __half2float(post_scale[cbase1 + oidx3]);
+            }
+            y[off1 + oidx0] = __float2half_rn(y0_1);
+            y[off1 + oidx1] = __float2half_rn(y1_1);
+            y[off1 + oidx2] = __float2half_rn(y2_1);
+            y[off1 + oidx3] = __float2half_rn(y3_1);
+        }
     }
-
-    y[row_off + oidx0] = __float2half_rn(y0);
-    y[row_off + oidx1] = __float2half_rn(y1);
-    y[row_off + oidx2] = __float2half_rn(y2);
-    y[row_off + oidx3] = __float2half_rn(y3);
 #else
-    // Fallback warp-shuffle FWHT-128 for pre-sm_80 architectures.
-    float h0 = __half2float(x[row_off + lane * 4 + 0]);
-    float h1 = __half2float(x[row_off + lane * 4 + 1]);
-    float h2 = __half2float(x[row_off + lane * 4 + 2]);
-    float h3 = __half2float(x[row_off + lane * 4 + 3]);
-    if (pre_scale != nullptr) {
-        h0 *= __half2float(pre_scale[col_base + lane * 4 + 0]);
-        h1 *= __half2float(pre_scale[col_base + lane * 4 + 1]);
-        h2 *= __half2float(pre_scale[col_base + lane * 4 + 2]);
-        h3 *= __half2float(pre_scale[col_base + lane * 4 + 3]);
+    (void)warp_id; (void)g; (void)t;
+    for (int b = 0; b < 2; ++b) {
+        const int32_t bi = blk0 + b;
+        if (bi >= total_blocks) break;
+        const int32_t row = bi / blocks_per_row;
+        const int32_t col_base = (bi - row * blocks_per_row) << 7;
+        const int64_t row_off = (int64_t)row * cols + col_base;
+        float h0 = __half2float(x[row_off + lane * 4 + 0]);
+        float h1 = __half2float(x[row_off + lane * 4 + 1]);
+        float h2 = __half2float(x[row_off + lane * 4 + 2]);
+        float h3 = __half2float(x[row_off + lane * 4 + 3]);
+        if (pre_scale != nullptr) {
+            h0 *= __half2float(pre_scale[col_base + lane * 4 + 0]);
+            h1 *= __half2float(pre_scale[col_base + lane * 4 + 1]);
+            h2 *= __half2float(pre_scale[col_base + lane * 4 + 2]);
+            h3 *= __half2float(pre_scale[col_base + lane * 4 + 3]);
+        }
+        float a0 = h0 + h1, a1 = h0 - h1, a2 = h2 + h3, a3 = h2 - h3;
+        h0 = a0 + a2; h1 = a1 + a3; h2 = a0 - a2; h3 = a1 - a3;
+        #pragma unroll
+        for (int stride = 1; stride < 32; stride <<= 1) {
+            float p0 = __shfl_xor_sync(0xffffffffu, h0, stride);
+            float p1 = __shfl_xor_sync(0xffffffffu, h1, stride);
+            float p2 = __shfl_xor_sync(0xffffffffu, h2, stride);
+            float p3 = __shfl_xor_sync(0xffffffffu, h3, stride);
+            float sgn = (lane & stride) ? -1.0f : 1.0f;
+            h0 = sgn * h0 + p0;
+            h1 = sgn * h1 + p1;
+            h2 = sgn * h2 + p2;
+            h3 = sgn * h3 + p3;
+        }
+        const float out_scale = scale * 0.08838834764831844055f;
+        h0 *= out_scale; h1 *= out_scale; h2 *= out_scale; h3 *= out_scale;
+        if (post_scale != nullptr) {
+            h0 *= __half2float(post_scale[col_base + lane * 4 + 0]);
+            h1 *= __half2float(post_scale[col_base + lane * 4 + 1]);
+            h2 *= __half2float(post_scale[col_base + lane * 4 + 2]);
+            h3 *= __half2float(post_scale[col_base + lane * 4 + 3]);
+        }
+        y[row_off + lane * 4 + 0] = __float2half_rn(h0);
+        y[row_off + lane * 4 + 1] = __float2half_rn(h1);
+        y[row_off + lane * 4 + 2] = __float2half_rn(h2);
+        y[row_off + lane * 4 + 3] = __float2half_rn(h3);
     }
-    float a0 = h0 + h1, a1 = h0 - h1, a2 = h2 + h3, a3 = h2 - h3;
-    h0 = a0 + a2; h1 = a1 + a3; h2 = a0 - a2; h3 = a1 - a3;
-    #pragma unroll
-    for (int stride = 1; stride < 32; stride <<= 1) {
-        float p0 = __shfl_xor_sync(0xffffffffu, h0, stride);
-        float p1 = __shfl_xor_sync(0xffffffffu, h1, stride);
-        float p2 = __shfl_xor_sync(0xffffffffu, h2, stride);
-        float p3 = __shfl_xor_sync(0xffffffffu, h3, stride);
-        float sgn = (lane & stride) ? -1.0f : 1.0f;
-        h0 = sgn * h0 + p0;
-        h1 = sgn * h1 + p1;
-        h2 = sgn * h2 + p2;
-        h3 = sgn * h3 + p3;
-    }
-    const float out_scale = scale * 0.08838834764831844055f;  // 1 / sqrt(128)
-    h0 *= out_scale; h1 *= out_scale; h2 *= out_scale; h3 *= out_scale;
-    if (post_scale != nullptr) {
-        h0 *= __half2float(post_scale[col_base + lane * 4 + 0]);
-        h1 *= __half2float(post_scale[col_base + lane * 4 + 1]);
-        h2 *= __half2float(post_scale[col_base + lane * 4 + 2]);
-        h3 *= __half2float(post_scale[col_base + lane * 4 + 3]);
-    }
-    y[row_off + lane * 4 + 0] = __float2half_rn(h0);
-    y[row_off + lane * 4 + 1] = __float2half_rn(h1);
-    y[row_off + lane * 4 + 2] = __float2half_rn(h2);
-    y[row_off + lane * 4 + 3] = __float2half_rn(h3);
 #endif
 }
 
@@ -185,17 +347,23 @@ __device__ __forceinline__ uint32_t dp4a_u32(uint32_t a, uint32_t b, uint32_t c)
 #endif
 }
 
-__device__ __forceinline__ half2 decode_pair_pmcgx(uint32_t w20) {
+__device__ __forceinline__ half2 round_pair_e4m3(half2 v) {
+    __nv_fp8x2_e4m3 q(v);
+    return static_cast<half2>(q);
+}
+
+__device__ __forceinline__ half2 decode_pair_pmcgx(uint32_t w20, bool apply_e4m3 = true) {
     uint32_t x0 = w20 * 0xCBAC1FEDu;
-    uint32_t x1 = w20 * 0x83DCD12Du;
+    uint32_t x1 = w20 * 0xBCA14C51u;
     asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x0));
     asm("lop3.b32 %0, %0, 0x8fff8fff, 0x3b603b60, 0x6a;" : "+r"(x1));
     const half2 h0 = *reinterpret_cast<const half2*>(&x0);
     const half2 h1 = *reinterpret_cast<const half2*>(&x1);
-    return __hadd2(__lows2half2(h0, h1), __highs2half2(h0, h1));
+    half2 res = __hadd2(h0, __lowhigh2highlow(h1));
+    return apply_e4m3 ? round_pair_e4m3(res) : res;
 }
 
-__device__ __forceinline__ half2 decode_pair_pmul1x(uint32_t w20) {
+__device__ __forceinline__ half2 decode_pair_pmul1x(uint32_t w20, bool apply_e4m3 = true) {
     const uint32_t x1 = w20 * 0x13755EC1u;
     const uint32_t x2 = w20 * 0xF8D9B559u;
     const uint32_t t0 = __byte_perm(x1, x2, 0x7610u);
@@ -206,12 +374,32 @@ __device__ __forceinline__ half2 decode_pair_pmul1x(uint32_t w20) {
     const half2 h01 = *reinterpret_cast<const half2*>(&pk);
     const uint32_t k_inv_u = 0x1eee1eeeu;
     const uint32_t k_bias_u = 0xc931c931u;
-    return __hfma2(h01,
-                   *reinterpret_cast<const half2*>(&k_inv_u),
-                   *reinterpret_cast<const half2*>(&k_bias_u));
+    half2 res = __hfma2(h01,
+                        *reinterpret_cast<const half2*>(&k_inv_u),
+                        *reinterpret_cast<const half2*>(&k_bias_u));
+    return apply_e4m3 ? round_pair_e4m3(res) : res;
 }
 
-__global__ void exl3_pair_codebook_dequant_f16_kernel(
+__device__ __forceinline__ uint32_t extract_pair_w20_msb_ring(
+    const uint32_t* __restrict__ tile_ptr,
+    int32_t tile_words,
+    int32_t bits_x2,
+    int32_t pair_idx)
+{
+    const int32_t total_bits = tile_words << 5;
+    int32_t first = bits_x2 * (pair_idx + 1) - 20;
+    first %= total_bits;
+    if (first < 0) first += total_bits;
+    const int32_t word_idx = first >> 5;
+    const int32_t bit_off = first & 31;
+    const int32_t next_word = (word_idx + 1 == tile_words) ? 0 : (word_idx + 1);
+    const uint32_t hi = tile_ptr[word_idx];
+    const uint32_t lo = tile_ptr[next_word];
+    return __funnelshift_l(lo, hi, bit_off) >> 12;
+}
+
+__global__ __launch_bounds__(128)
+void exl3_pair_codebook_dequant_f16_kernel(
     const uint32_t* __restrict__ trellis_words,
     const half* __restrict__ scales_f16,
     half2* __restrict__ out_f16x2,
@@ -227,18 +415,11 @@ __global__ void exl3_pair_codebook_dequant_f16_kernel(
 
     const int32_t tile_words = bits_x2 << 2;  // 16 * bits_x2 bytes = 4 * bits_x2 u32 words
     const uint32_t* tile_ptr = trellis_words + static_cast<size_t>(tile_idx) * tile_words;
+    const uint32_t w20 = extract_pair_w20_msb_ring(tile_ptr, tile_words, bits_x2, pair_idx);
 
-    const int32_t bit_pos = pair_idx * bits_x2;
-    const int32_t word_idx = bit_pos >> 5;
-    const int32_t bit_off = bit_pos & 31;
-    const int32_t next_word = (word_idx + 1 == tile_words) ? 0 : (word_idx + 1);
-
-    const uint32_t w_lo = tile_ptr[word_idx];
-    const uint32_t w_hi = tile_ptr[next_word];
-    const uint32_t raw = __funnelshift_r(w_lo, w_hi, bit_off);
-    const uint32_t w20 = raw & 0xFFFFFu;
-
-    half2 val = (codebook_id == 0) ? decode_pair_pmcgx(w20) : decode_pair_pmul1x(w20);
+    const bool apply_e4m3 = (codebook_id < 2);
+    const bool use_pmul = ((codebook_id & 1) != 0);
+    half2 val = use_pmul ? decode_pair_pmul1x(w20, apply_e4m3) : decode_pair_pmcgx(w20, apply_e4m3);
 
     float sc = global_scale;
     if (scales_f16 != nullptr) {
@@ -250,6 +431,34 @@ __global__ void exl3_pair_codebook_dequant_f16_kernel(
     }
 
     out_f16x2[static_cast<size_t>(tile_idx) * 128 + pair_idx] = val;
+}
+
+__global__ __launch_bounds__(128)
+void exl3_pair_reconstruct_matrix_f16_kernel(
+    const uint32_t* __restrict__ trellis_words,
+    half* __restrict__ w_f16,
+    int32_t k_dim,
+    int32_t n_dim,
+    int32_t bits_x2,
+    int32_t codebook_id)
+{
+    const int32_t ntiles = n_dim >> 4;
+    const int32_t kt = (int32_t)blockIdx.y;
+    const int32_t nt = (int32_t)blockIdx.x;
+    const int32_t pair_idx = (int32_t)threadIdx.x;
+    if (kt >= (k_dim >> 4) || nt >= ntiles || pair_idx >= 128) return;
+
+    const int32_t tile_idx = kt * ntiles + nt;
+    const int32_t tile_words = bits_x2 << 2;
+    const uint32_t* tile_ptr = trellis_words + static_cast<size_t>(tile_idx) * tile_words;
+    const uint32_t w20 = extract_pair_w20_msb_ring(tile_ptr, tile_words, bits_x2, pair_idx);
+
+    const bool use_pmul = ((codebook_id & 1) != 0);
+    const half2 val = use_pmul ? decode_pair_pmul1x(w20, true) : decode_pair_pmcgx(w20, true);
+
+    const int32_t r = (pair_idx << 1) >> 4;
+    const int32_t c = (pair_idx << 1) & 15;
+    *reinterpret_cast<half2*>(w_f16 + static_cast<size_t>(kt * 16 + r) * n_dim + nt * 16 + c) = val;
 }
 
 // ============================================================================
@@ -507,7 +716,7 @@ __global__ void lmhead_screen_p3_p2_kernel(
 // enforcing k_softcap_safe_ratio = 8.3f guard when softcap > 0.
 __global__ void lmhead_reduce_tau_kernel(int32_t num_ctas, int32_t top_k, float softcap) {
     if (threadIdx.x != 0) return;
-    float best[k_lm_max_topk];
+    __shared__ float best[k_lm_max_topk];
     for (int i = 0; i < top_k; ++i) best[i] = -1e30f;
 
     for (int b = 0; b < num_ctas; ++b) {
@@ -643,8 +852,8 @@ __global__ void lmhead_finalize_topk_kernel(
     int32_t* __restrict__ out_survivor_count)
 {
     if (threadIdx.x != 0) return;
-    float best_v[k_lm_max_topk];
-    int32_t best_id[k_lm_max_topk];
+    __shared__ float best_v[k_lm_max_topk];
+    __shared__ int32_t best_id[k_lm_max_topk];
     for (int i = 0; i < top_k; ++i) {
         best_v[i] = -1e30f;
         best_id[i] = -1;
@@ -679,6 +888,30 @@ __global__ void lmhead_finalize_topk_kernel(
 
 }  // namespace
 
+namespace es_internal {
+
+cudaError_t es_exl3_pair_reconstruct_f16(
+    const uint32_t* trellis_words,
+    half* w_f16,
+    int32_t k_dim,
+    int32_t n_dim,
+    int32_t bits_x2,
+    int32_t pair_cb,
+    cudaStream_t stream)
+{
+    if (!trellis_words || !w_f16 || k_dim <= 0 || n_dim <= 0 ||
+        (k_dim & 15) != 0 || (n_dim & 15) != 0 ||
+        bits_x2 < 1 || bits_x2 > 12 || (pair_cb != 0 && pair_cb != 1)) {
+        return cudaErrorInvalidValue;
+    }
+    dim3 grid((unsigned)(n_dim >> 4), (unsigned)(k_dim >> 4), 1u);
+    exl3_pair_reconstruct_matrix_f16_kernel<<<grid, 128, 0, stream>>>(
+        trellis_words, w_f16, k_dim, n_dim, bits_x2, pair_cb);
+    return cudaGetLastError();
+}
+
+}  // namespace es_internal
+
 extern "C" {
 
 es_status_t es_had128_tc_mma_f16(
@@ -695,8 +928,9 @@ es_status_t es_had128_tc_mma_f16(
         return ES_ERR_INVALID_ARG;
     }
     const int32_t total_blocks = rows * (cols >> 7);
+    const int32_t warps_needed = (total_blocks + 1) >> 1;
     const int32_t warps_per_cta = 4;
-    const int32_t grid = (total_blocks + warps_per_cta - 1) / warps_per_cta;
+    const int32_t grid = (warps_needed + warps_per_cta - 1) / warps_per_cta;
     had128_tc_mma_f16_kernel<<<grid, warps_per_cta * 32, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const half*>(x),
         reinterpret_cast<half*>(y),
@@ -720,7 +954,7 @@ es_status_t es_exl3_pair_codebook_dequant_f16(
 {
     if (trellis_bytes == nullptr || out_f16 == nullptr ||
         num_tiles <= 0 || bits_x2 < 1 || bits_x2 > 12 ||
-        (codebook_id != 0 && codebook_id != 1))
+        codebook_id < 0 || codebook_id > 3)
     {
         return ES_ERR_INVALID_ARG;
     }

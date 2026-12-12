@@ -4,13 +4,16 @@ import cognition
 import config
 import json2
 import kv
+import math
 import net
 import net.http
 import server
 import strings
+import substrate
 import sync
 import sync.stdatomic
 import time
+import tokenizer
 
 // =============================================================================
 // Independent strict RFC 3629 UTF-8 validator & SSE/TCP test helpers
@@ -466,4 +469,308 @@ fn test_proof_composed_utf8_json_safety_across_all_endpoints() {
 	assert st_msg_tcp == 200, 'messages TCP SSE failed: ${st_msg_tcp}'
 	_, _ = mp3_assert_sse_strict_utf8_and_json(body_msg_tcp, 'messages TCP SSE')
 	assert body_msg_tcp.contains('∫ω∞') && body_msg_tcp.contains(repl)
+}
+
+// =============================================================================
+// Proof 3: Structured Output json_schema Compilation, DoS Limits, Trie + Cache
+// =============================================================================
+
+fn test_proof_json_schema_bitmask_validation_and_limits() {
+	schema := '{"type":"object","properties":{"status":{"type":"string"},"count":{"type":"integer"}},"required":["status","count"],"additionalProperties":false}'
+	gbnf_src := cognition.compile_json_schema_to_gbnf_src(schema) or {
+		panic('compile_json_schema_to_gbnf_src failed: ${err}')
+	}
+	assert gbnf_src.contains('root ::=')
+	g := cognition.parse_gbnf(gbnf_src) or { panic('parse_gbnf failed: ${err}') }
+	st := g.new_state()
+
+	vocab := ['{', '}', '"status"', ':', '"ok"', ',', '"count"', '42', 'INVALID', ' ']
+	trie := cognition.new_tokenizer_prefix_tree(vocab)
+	vsig := cognition.compute_vocab_signature(vocab)
+	gsig := cognition.gbnf_grammar_signature(&g)
+	words1 := cognition.compile_gbnf_mask_words_cached(&g, st, &trie, vocab, gsig, vsig)
+	assert words1.len > 0
+	// '{' (id 0) and ' ' (id 9) must be allowed at root; 'INVALID' (id 8) must be masked out.
+	assert (words1[0] & (u32(1) << 0)) != 0, 'opening brace must be allowed at JSON object root'
+	assert (words1[0] & (u32(1) << 8)) == 0, 'INVALID token must be masked out at JSON object root'
+	// Second lookup hits CrossGrammarMaskCache and returns identical bitmask.
+	words2 := cognition.compile_gbnf_mask_words_cached(&g, st, &trie, vocab, gsig, vsig)
+	assert words2 == words1
+
+	// HTTP endpoint enforcement: >64 KiB, depth > 16, cyclic $ref, unsupported keyword -> 400.
+	noop_infer := fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) server.InferenceResult {
+		return server.InferenceResult{
+			chunks:            ['{"status":"ok","count":1}']
+			completion_tokens: 4
+			finish_reason:     'stop'
+		}
+	}
+	_, mut h := mp3_new_handler(noop_infer)
+
+	// 1. Valid json_schema returns 200 on both OpenAI and Anthropic endpoints.
+	ok_oai := '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"res","strict":true,"schema":${schema}}}}'
+	r_ok := h.handle(mp3_post_req('/v1/chat/completions', ok_oai))
+	assert r_ok.status_code == 200, 'valid json_schema failed: ${r_ok.status_code} ${r_ok.body}'
+
+	ok_anth := '{"model":"test-model","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":${schema}}}}'
+	r_anth_ok := h.handle(mp3_post_req('/v1/messages', ok_anth))
+	assert r_anth_ok.status_code == 200, 'valid anthropic output_config failed: ${r_anth_ok.status_code} ${r_anth_ok.body}'
+
+	// 2. Payload > 64 KiB -> 400 OpenAI error envelope.
+	big_pad := strings.repeat(`a`, 66000)
+	big_schema := '{"type":"object","description":"${big_pad}"}'
+	r_big := h.handle(mp3_post_req('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"big","schema":${big_schema}}}}'))
+	assert r_big.status_code == 400, 'expected 400 for >64KiB schema, got ${r_big.status_code}'
+	assert r_big.body.contains('grammar_limit_exceeded')
+
+	// 3. Nesting depth > 16 -> 400 OpenAI error envelope.
+	mut deep_sb := strings.new_builder(512)
+	for _ in 0 .. 20 {
+		deep_sb.write_string('{"type":"object","properties":{"a":')
+	}
+	deep_sb.write_string('{"type":"string"}')
+	for _ in 0 .. 20 {
+		deep_sb.write_string('}}')
+	}
+	r_deep := h.handle(mp3_post_req('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"deep","schema":${deep_sb.str()}}}}'))
+	assert r_deep.status_code == 400, 'expected 400 for depth>16 schema, got ${r_deep.status_code}'
+	assert r_deep.body.contains('grammar_limit_exceeded')
+
+	// 4. Cyclic $ref -> 400 OpenAI error envelope (and 400 on Anthropic /v1/messages).
+	cyc_schema := '{"\$defs":{"A":{"\$ref":"#/\$defs/B"},"B":{"\$ref":"#/\$defs/A"}},"\$ref":"#/\$defs/A"}'
+	r_cyc := h.handle(mp3_post_req('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"cyc","schema":${cyc_schema}}}}'))
+	assert r_cyc.status_code == 400, 'expected 400 for cyclic \$ref, got ${r_cyc.status_code}'
+	assert r_cyc.body.contains('unsupported_field')
+
+	r_anth_cyc := h.handle(mp3_post_req('/v1/messages', '{"model":"test-model","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":${cyc_schema}}}}'))
+	assert r_anth_cyc.status_code == 400, 'expected 400 for anthropic cyclic \$ref, got ${r_anth_cyc.status_code}'
+}
+
+// =============================================================================
+// Proof 4: Spec-Safe Grammar Draft Filtering Keeps Speculation Active
+// =============================================================================
+
+fn test_proof_spec_safe_grammar_preserves_valid_draft_prefix() {
+	schema := '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}'
+	g := cognition.compile_json_schema_to_gbnf(schema) or { panic('${err}') }
+	st := g.new_state()
+
+	vocab := ['{', '"ok"', ':', 'true', '}', 'GARBAGE']
+	// Draft proposes valid prefix `{"ok":true` followed by invalid `GARBAGE`.
+	draft := [u32(0), u32(1), u32(2), u32(3), u32(5)]
+	kept := server.filter_draft_tokens_by_grammar(&g, st, draft, vocab)
+	assert kept.len == 4, 'expected 4 valid grammar-conforming draft tokens, got ${kept.len}'
+	assert kept == [u32(0), u32(1), u32(2), u32(3)]
+}
+
+// =============================================================================
+// Proof 5: TriggerGrammarFsm Deferral, Speculative Rollback & UTF-8 Buffering
+// =============================================================================
+
+fn test_proof_trigger_grammar_fsm_rollback_and_utf8_buffering() {
+	// Trigger sequence representing `</think>` as two token IDs [100, 101].
+	mut tfsm := cognition.new_trigger_grammar_fsm([100, 101]) or { panic('${err}') }
+	assert !tfsm.is_engaged()
+
+	// Thinking tokens flow unconstrained before trigger closes.
+	assert !tfsm.accept_token(10)
+	assert !tfsm.accept_token(100) // partial match
+	assert !tfsm.is_engaged()
+
+	// Speculative draft straddles the trigger boundary: [101 (closes </think>), 200 (first grammar tok), 201 (second grammar tok)].
+	assert !tfsm.accept_token(101) // trigger completes on this token; grammar not fed for trigger token itself
+	assert tfsm.is_engaged()
+	assert tfsm.accept_token(200) // fed to grammar (1)
+	assert tfsm.accept_token(201) // fed to grammar (2)
+	assert tfsm.grammar_tokens_fed == 2
+
+	// Reject last 3 speculative tokens (straddling the trigger boundary) -> exact 2 grammar rollbacks, trigger disengages!
+	gr_rb := tfsm.rollback(3) or { panic('rollback failed: ${err}') }
+	assert gr_rb == 2, 'expected exactly 2 grammar rollbacks, got ${gr_rb}'
+	assert !tfsm.is_engaged(), 'trigger must disengage after rolling back closing token'
+	assert tfsm.grammar_tokens_fed == 0
+
+	// Now commit trigger cleanly and verify UTF-8 multi-byte boundary buffering in GBNF.
+	assert !tfsm.accept_token(101)
+	assert tfsm.is_engaged()
+
+	g := cognition.compile_json_schema_to_gbnf('{"type":"object","properties":{"s":{"type":"string"}},"required":["s"],"additionalProperties":false}') or {
+		panic('${err}')
+	}
+	mut gst := g.new_state()
+	mut utf8_buf := []u8{}
+	assert server.advance_gbnf_utf8_buffered(&g, mut gst, mut utf8_buf, '{"s":"'.bytes())
+	assert utf8_buf.len == 0
+	// Split 4-byte UTF-8 emoji U+1F600 (0xF0 0x9F 0x98 0x80) across two tokens.
+	assert server.advance_gbnf_utf8_buffered(&g, mut gst, mut utf8_buf, [u8(0xf0), u8(0x9f)])
+	assert utf8_buf.len == 2, 'incomplete multi-byte UTF-8 must be held back in utf8_buf'
+	assert server.advance_gbnf_utf8_buffered(&g, mut gst, mut utf8_buf, [u8(0x98), u8(0x80), u8(`"`), u8(`}`)])
+	assert utf8_buf.len == 0, 'completed UTF-8 sequence must flush cleanly'
+	assert g.is_complete(gst), 'GBNF grammar must reach complete state after split UTF-8 string'
+}
+
+// =============================================================================
+// Proof 6: Call Repair & Truncated <tool_call> JSON Recovery on max_tokens
+// =============================================================================
+
+fn test_proof_call_repair_recovers_truncated_tool_call_on_max_tokens() {
+	offered := [
+		tokenizer.ChatTool{
+			tool_type: 'function'
+			function:  tokenizer.ChatToolFunction{
+				name:        'read_file'
+				description: 'Read a file'
+				parameters:  '{"type":"object","properties":{"file_path":{"type":"string"},"limit":{"type":"integer"}},"required":["file_path"]}'
+			}
+		},
+	]
+	// Truncated mid-JSON with misspelled tool name `raed_file` and synonym arg `path` -> `file_path`.
+	trunc_raw := 'Checking file...\n<tool_call>{"name":"raed_file","arguments":{"path":"/tmp/demo.txt","limit":10'
+	tcs, clean_content, repaired := server.finalize_tool_calls_with_repair([]cognition.ParsedToolCall{},
+		trunc_raw, 'length', offered, []string{})
+	assert repaired, 'expected truncated tool_call to be recovered and repaired'
+	assert tcs.len == 1, 'expected 1 recovered tool call, got ${tcs.len}'
+	assert tcs[0].name == 'read_file', 'expected repaired tool name read_file, got ${tcs[0].name}'
+	assert (tcs[0].args['file_path'] or { '' }) == '/tmp/demo.txt', 'expected repaired arg file_path=/tmp/demo.txt'
+	assert (tcs[0].args['limit'] or { '' }) == '10'
+	assert clean_content == 'Checking file...', 'expected truncated tag stripped from content, got `${clean_content}`'
+}
+
+// =============================================================================
+// Proof 7: Exact Next-Prompt-Token prompt_logprobs Gathering
+// =============================================================================
+
+fn test_proof_prompt_logprobs_exact_next_token_and_top_k() {
+	// Prompt tokens [0, 2, 1]:
+	// - Position 0 predicts token 2 (row_logits[0]): argmax is token 3 (logit 4.0), actual next token 2 has logit 1.0!
+	// - Position 1 predicts token 1 (row_logits[1]): argmax is token 1 (logit 3.0), actual next token 1 has logit 3.0!
+	prompt_ids := [u32(0), u32(2), u32(1)]
+	row_logits := [
+		[f32(0.0), f32(0.0), f32(1.0), f32(4.0)],
+		[f32(0.0), f32(3.0), f32(0.0), f32(0.0)],
+	]
+	lps := server.gather_prompt_logprobs_from_logits(prompt_ids, 0, row_logits, 2)
+	assert lps.len == 3, 'expected 3 prompt_logprobs entries (null sentinel + 2 next tokens), got ${lps.len}'
+	assert lps[0].token_id == u32(0)
+
+	// Position 0 -> actual next prompt token is 2 (NOT argmax token 3!).
+	assert lps[1].token_id == u32(2)
+	assert lps[1].rank == 2, 'token 2 should have rank 2 behind argmax token 3, got ${lps[1].rank}'
+	lse0 := math.log(math.exp(0.0) + math.exp(0.0) + math.exp(1.0) + math.exp(4.0))
+	want_lp1 := f32(1.0 - lse0)
+	assert math.abs(f64(lps[1].logprob - want_lp1)) < 1e-4, 'expected exact logprob ${want_lp1}, got ${lps[1].logprob}'
+	assert lps[1].top_tokens.len == 2
+	assert lps[1].top_tokens[0].token_id == u32(3) // argmax first
+	assert lps[1].top_tokens[1].token_id == u32(2)
+
+	// Position 1 -> actual next prompt token is 1 (matches argmax).
+	assert lps[2].token_id == u32(1)
+	assert lps[2].rank == 1
+	lse1 := math.log(math.exp(0.0) + math.exp(3.0) + math.exp(0.0) + math.exp(0.0))
+	want_lp2 := f32(3.0 - lse1)
+	assert math.abs(f64(lps[2].logprob - want_lp2)) < 1e-4
+}
+
+// =============================================================================
+// Proof 8: Strict /v1/decisions, Scoped Auth (read/inference/admin), cache_why
+// =============================================================================
+
+fn test_proof_strict_decisions_scoped_auth_and_cache_why() {
+	mut scoped := substrate.new_scoped_api_key_store()
+	scoped.register_key('read-secret-key', [.read], 'reader')
+	scoped.register_key('infer-secret-key', [.inference], 'caller')
+	scoped.register_key('admin-secret-key', [.admin], 'ops')
+
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'test-model'
+		max_seq_len: 4096
+		page_size:   256
+	})
+	mut pt := kv.new_page_table(32, 256, true, true)
+	mut h := server.new_handler(mut cs, mut pt, server.ServerOptions{
+		scoped_auth: scoped
+		infer_fn:    fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) server.InferenceResult {
+			return server.InferenceResult{
+				chunks:            ['Yes']
+				completion_tokens: 1
+				finish_reason:     'stop'
+			}
+		}
+	})
+
+	// Missing key -> 401
+	r_no_auth := h.handle(http.Request{
+		method: .get
+		url:    '/v1/models'
+	})
+	assert r_no_auth.status_code == 401
+
+	mut read_hdr := http.new_header()
+	read_hdr.set(.authorization, 'Bearer read-secret-key')
+	mut infer_hdr := http.new_header()
+	infer_hdr.set(.authorization, 'Bearer infer-secret-key')
+	mut admin_hdr := http.new_header()
+	admin_hdr.set(.authorization, 'Bearer admin-secret-key')
+
+	// Read key allowed on /v1/models (200), forbidden on /v1/chat/completions (403) and /admin/knobs (403).
+	assert h.handle(http.Request{
+		method: .get
+		url:    '/v1/models'
+		header: read_hdr
+	}).status_code == 200
+	assert h.handle(http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		header: read_hdr
+		data:   '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+	}).status_code == 403
+	assert h.handle(http.Request{
+		method: .post
+		url:    '/admin/knobs'
+		header: read_hdr
+		data:   '{}'
+	}).status_code == 403
+
+	// Inference key allowed on /v1/chat/completions (200), forbidden on /admin/knobs (403).
+	r_inf := h.handle(http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		header: infer_hdr
+		data:   '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+	})
+	assert r_inf.status_code == 200
+	assert (r_inf.header.get_custom('X-ESV-Cache-Why') or { '' }).len > 0
+	assert h.handle(http.Request{
+		method: .post
+		url:    '/admin/knobs'
+		header: infer_hdr
+		data:   '{}'
+	}).status_code == 403
+
+	// Admin key allowed on /admin/knobs (200).
+	assert h.handle(http.Request{
+		method: .get
+		url:    '/admin/knobs'
+		header: admin_hdr
+	}).status_code == 200
+
+	// Strict /v1/decisions rejects unknown top-level field with 400 unsupported_field.
+	r_dec_bad := h.handle(http.Request{
+		method: .post
+		url:    '/v1/decisions'
+		header: infer_hdr
+		data:   '{"model":"test-model","input":"hello","bogus_field":123,"questions":[{"type":"predicate","instructions":"ok?"}]}'
+	})
+	assert r_dec_bad.status_code == 400 && r_dec_bad.body.contains('unsupported_field')
+
+	// /v1/cache/peek emits cache_why and prompt_cache diagnostic fields.
+	r_peek := h.handle(http.Request{
+		method: .post
+		url:    '/v1/cache/peek'
+		header: read_hdr
+		data:   '{"prompt":"hello world"}'
+	})
+	assert r_peek.status_code == 200
+	assert r_peek.body.contains('"cache_why":"cold_miss"')
+	assert r_peek.body.contains('"prompt_cache":{')
 }

@@ -563,6 +563,58 @@ es_status_t es_cast_bf16_to_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
+int es_gdn_proj_keep_capture_v2(
+    const void* qkv, const void* a_proj, const void* b_proj, const void* base_conv_state,
+    void* keep_qkv, void* keep_a, void* keep_b, void* conv_hist_init,
+    const int32_t* d_slots, int32_t slot, int32_t rows,
+    int32_t num_k_heads, int32_t head_k_dim, int32_t num_v_heads, int32_t head_v_dim,
+    int32_t num_gdn_layers, int32_t slots, int32_t layer_idx, es_stream_t stream) {
+    (void)qkv; (void)a_proj; (void)b_proj; (void)base_conv_state;
+    (void)keep_qkv; (void)keep_a; (void)keep_b; (void)conv_hist_init;
+    (void)d_slots; (void)slot; (void)rows;
+    (void)num_k_heads; (void)head_k_dim; (void)num_v_heads; (void)head_v_dim;
+    (void)num_gdn_layers; (void)slots; (void)layer_idx; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_gdn_step_proj_keep_v2(
+    const void* qkv, const void* conv_w, const void* conv_b,
+    const void* base_conv_state, const void* base_ssm_state,
+    void* spare_conv_state, void* spare_ssm_state,
+    void* keep_qkv, void* keep_a, void* keep_b, void* conv_hist_init,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out, int32_t rows,
+    int32_t num_k_heads, int32_t head_k_dim, int32_t num_v_heads, int32_t head_v_dim,
+    int32_t num_gdn_layers, int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t state_is_f16, es_stream_t stream) {
+    (void)qkv; (void)conv_w; (void)conv_b;
+    (void)base_conv_state; (void)base_ssm_state;
+    (void)spare_conv_state; (void)spare_ssm_state;
+    (void)keep_qkv; (void)keep_a; (void)keep_b; (void)conv_hist_init;
+    (void)a_proj; (void)b_proj; (void)A_log; (void)dt_bias;
+    (void)d_slots; (void)out; (void)rows;
+    (void)num_k_heads; (void)head_k_dim; (void)num_v_heads; (void)head_v_dim;
+    (void)num_gdn_layers; (void)slots; (void)group_factor; (void)layer_idx;
+    (void)state_is_f16; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_gdn_proj_replay_v2(
+    const void* keep_qkv, const void* keep_a, const void* keep_b, const void* conv_hist_init,
+    const void* conv_w, const void* conv_b, const void* A_log, const void* dt_bias,
+    void* base_conv_state, void* base_ssm_state, const int32_t* d_slots, int32_t slot, int32_t keep,
+    int32_t num_k_heads, int32_t head_k_dim, int32_t num_v_heads, int32_t head_v_dim,
+    int32_t num_gdn_layers, int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t state_is_f16, es_stream_t stream) {
+    (void)keep_qkv; (void)keep_a; (void)keep_b; (void)conv_hist_init;
+    (void)conv_w; (void)conv_b; (void)A_log; (void)dt_bias;
+    (void)base_conv_state; (void)base_ssm_state; (void)d_slots; (void)slot; (void)keep;
+    (void)num_k_heads; (void)head_k_dim; (void)num_v_heads; (void)head_v_dim;
+    (void)num_gdn_layers; (void)slots; (void)group_factor; (void)layer_idx;
+    (void)state_is_f16; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_gdn_step_v2_ckpt(
     const void* qkv, const void* conv_w, const void* conv_b,
     void* base_conv_state, void* base_ssm_state,
@@ -830,6 +882,40 @@ es_status_t es_qk_norm_rope_kv_append_v3(
     (void)theta; (void)yarn_factor; (void)yarn_mscale; (void)orig_max;
     (void)eps; (void)unit_offset; (void)k_pooled_minmax; (void)d_slots; (void)qsa_max_blocks;
     (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_nvfp4_paged_attn_wide_verify(
+    const void* q, const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
+    const void* v_nvfp4, const void* v_scales_e4m3, const void* sealkv_fp16,
+    const int32_t* page_fp16_slot, const EsGraphDesc* desc, void* out,
+    int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim,
+    int32_t page_size, float sm_scale, const int32_t* d_topk_indices, int32_t top_k,
+    int32_t local_tail_pages, int32_t rows, es_stream_t stream) {
+    (void)q; (void)k_nvfp4; (void)k_scales_e4m3; (void)k_mean_fp16;
+    (void)v_nvfp4; (void)v_scales_e4m3; (void)sealkv_fp16;
+    (void)page_fp16_slot; (void)desc; (void)out;
+    (void)num_q_heads; (void)num_kv_heads; (void)head_dim;
+    (void)page_size; (void)sm_scale; (void)d_topk_indices; (void)top_k;
+    (void)local_tail_pages; (void)rows; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_nvfp4_paged_attn_wide_verify_gated(
+    const void* q, const void* k_nvfp4, const void* k_scales_e4m3, const void* k_mean_fp16,
+    const void* v_nvfp4, const void* v_scales_e4m3, const void* sealkv_fp16,
+    const int32_t* page_fp16_slot, const EsGraphDesc* desc,
+    const void* gate_buf, const void* o_suh, void* out_had,
+    int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim,
+    int32_t page_size, float sm_scale, const int32_t* d_topk_indices, int32_t top_k,
+    int32_t local_tail_pages, int32_t rows, es_stream_t stream) {
+    (void)q; (void)k_nvfp4; (void)k_scales_e4m3; (void)k_mean_fp16;
+    (void)v_nvfp4; (void)v_scales_e4m3; (void)sealkv_fp16;
+    (void)page_fp16_slot; (void)desc;
+    (void)gate_buf; (void)o_suh; (void)out_had;
+    (void)num_q_heads; (void)num_kv_heads; (void)head_dim;
+    (void)page_size; (void)sm_scale; (void)d_topk_indices; (void)top_k;
+    (void)local_tail_pages; (void)rows; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
 
@@ -2999,5 +3085,219 @@ es_status_t es_gpu_algo_r_reservoir_sketch_f16(
     (void)n_tok; (void)num_neurons; (void)reservoir_cap; (void)top_k;
     (void)domain_id; (void)num_domains; (void)m_seen_before; (void)rng_seed;
     (void)store_abs; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_dflash2_tap_hc_mean_bf16(
+    const float* streams_f32, const void* hidden_f16, void* tap_out,
+    int bsz, int rows, int num_streams, int hidden_dim,
+    int tap_slot, int num_taps, es_stream_t stream) {
+    (void)streams_f32; (void)hidden_f16; (void)tap_out;
+    (void)bsz; (void)rows; (void)num_streams; (void)hidden_dim;
+    (void)tap_slot; (void)num_taps; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_dflash2_dynamic_conv_bf16(
+    const void* x_in, const void* base_kernel, const void* dyn_proj_out,
+    void* x_out, int bsz, int block_size, int hidden_dim,
+    int group_size, int kernel_size, es_stream_t stream) {
+    (void)x_in; (void)base_kernel; (void)dyn_proj_out; (void)x_out;
+    (void)bsz; (void)block_size; (void)hidden_dim;
+    (void)group_size; (void)kernel_size; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_dflash2_kv_ring_append_bf16(
+    const void* k_new, const void* v_new, void* k_ring, void* v_ring,
+    const int32_t* slot_ids, const int32_t* ring_pos,
+    int bsz, int n_new, int num_kv_heads, int head_dim, int ring_cap,
+    es_stream_t stream) {
+    (void)k_new; (void)v_new; (void)k_ring; (void)v_ring;
+    (void)slot_ids; (void)ring_pos; (void)bsz; (void)n_new;
+    (void)num_kv_heads; (void)head_dim; (void)ring_cap; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_dflash2_bidir_sliding_attn_bf16(
+    const void* q_in, const void* k_block, const void* v_block,
+    const void* k_ring, const void* v_ring,
+    const void* q_norm_w, const void* k_norm_w,
+    const int32_t* slot_ids, const int32_t* ctx_lens, const int32_t* base_pos,
+    void* attn_out, int bsz, int block_size, int num_q_heads, int num_kv_heads,
+    int head_dim, int ring_cap, float rope_theta, float rms_eps,
+    es_stream_t stream) {
+    (void)q_in; (void)k_block; (void)v_block; (void)k_ring; (void)v_ring;
+    (void)q_norm_w; (void)k_norm_w; (void)slot_ids; (void)ctx_lens; (void)base_pos;
+    (void)attn_out; (void)bsz; (void)block_size; (void)num_q_heads; (void)num_kv_heads;
+    (void)head_dim; (void)ring_cap; (void)rope_theta; (void)rms_eps; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_dflash2_select_chain_bf16(
+    const float* logits_f32, const void* proj_hidden,
+    const void* pred_cb, const void* succ_cb,
+    const int32_t* root_tokens, int32_t* out_tokens,
+    float* out_probs, float* out_sum_sq,
+    int bsz, int block_size, int vocab_size, int selector_rank, int top_k,
+    es_stream_t stream) {
+    (void)logits_f32; (void)proj_hidden; (void)pred_cb; (void)succ_cb;
+    (void)root_tokens; (void)out_tokens; (void)out_probs; (void)out_sum_sq;
+    (void)bsz; (void)block_size; (void)vocab_size; (void)selector_rank; (void)top_k;
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_dflash2_select_tree_bf16(
+    const float* logits_f32, const void* proj_hidden,
+    const void* pred_cb, const void* succ_cb,
+    int32_t root_token, int32_t* out_tokens, int32_t* out_parents,
+    float* out_scores, int* out_count,
+    int block_size, int vocab_size, int selector_rank, int top_k,
+    int max_nodes, int branch_factor, es_stream_t stream) {
+    (void)logits_f32; (void)proj_hidden; (void)pred_cb; (void)succ_cb;
+    (void)root_token; (void)out_tokens; (void)out_parents; (void)out_scores; (void)out_count;
+    (void)block_size; (void)vocab_size; (void)selector_rank; (void)top_k;
+    (void)max_nodes; (void)branch_factor; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_gdn_tree_verify_strahler_v2(
+    const void* qkv, const void* conv_w, const void* conv_b,
+    const void* base_conv_state, const void* base_ssm_state,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* parent_idx, const int32_t* d_slots, int32_t slot,
+    void* keep_qkv, void* keep_a, void* keep_b, void* conv_hist_init, void* out,
+    int32_t num_nodes, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t num_gdn_layers,
+    int32_t slots, int32_t group_factor, int32_t layer_idx, int32_t state_is_f16,
+    es_stream_t stream) {
+    (void)qkv; (void)conv_w; (void)conv_b; (void)base_conv_state; (void)base_ssm_state;
+    (void)a_proj; (void)b_proj; (void)A_log; (void)dt_bias; (void)parent_idx;
+    (void)d_slots; (void)slot; (void)keep_qkv; (void)keep_a; (void)keep_b;
+    (void)conv_hist_init; (void)out; (void)num_nodes; (void)num_k_heads; (void)head_k_dim;
+    (void)num_v_heads; (void)head_v_dim; (void)num_gdn_layers; (void)slots;
+    (void)group_factor; (void)layer_idx; (void)state_is_f16; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_gdn_tree_keep_commit_v2(
+    const void* keep_qkv, const void* keep_a, const void* keep_b,
+    const void* conv_hist_init, const void* conv_w, const void* conv_b,
+    const void* A_log, const void* dt_bias,
+    void* base_conv_state, void* base_ssm_state,
+    const int32_t* accepted_nodes, const int32_t* d_slots, int32_t slot, int32_t keep,
+    int32_t num_k_heads, int32_t head_k_dim, int32_t num_v_heads, int32_t head_v_dim,
+    int32_t num_gdn_layers, int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t state_is_f16, es_stream_t stream) {
+    (void)keep_qkv; (void)keep_a; (void)keep_b; (void)conv_hist_init;
+    (void)conv_w; (void)conv_b; (void)A_log; (void)dt_bias;
+    (void)base_conv_state; (void)base_ssm_state; (void)accepted_nodes;
+    (void)d_slots; (void)slot; (void)keep; (void)num_k_heads; (void)head_k_dim;
+    (void)num_v_heads; (void)head_v_dim; (void)num_gdn_layers; (void)slots;
+    (void)group_factor; (void)layer_idx; (void)state_is_f16; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_gdn_proj_replay_many_v2(
+    const void* keep_qkv, const void* keep_a, const void* keep_b,
+    const void* conv_hist_init, const void* conv_w, const void* conv_b,
+    const void* A_log, const void* dt_bias,
+    void* base_conv_state, void* base_ssm_state,
+    const int32_t* d_slots, const int32_t* d_keep,
+    int32_t num_lanes, int32_t lane_proj_stride,
+    int32_t num_k_heads, int32_t head_k_dim, int32_t num_v_heads, int32_t head_v_dim,
+    int32_t num_gdn_layers, int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t state_is_f16, es_stream_t stream) {
+    (void)keep_qkv; (void)keep_a; (void)keep_b; (void)conv_hist_init;
+    (void)conv_w; (void)conv_b; (void)A_log; (void)dt_bias;
+    (void)base_conv_state; (void)base_ssm_state; (void)d_slots; (void)d_keep;
+    (void)num_lanes; (void)lane_proj_stride; (void)num_k_heads; (void)head_k_dim;
+    (void)num_v_heads; (void)head_v_dim; (void)num_gdn_layers; (void)slots;
+    (void)group_factor; (void)layer_idx; (void)state_is_f16; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+int es_nvfp4_paged_prefill_gqa_tc(
+    const void* q, const void* k_nvfp4, const void* k_scales, const void* k_mean,
+    const void* v_nvfp4, const void* v_scales, const void* page_fp16_buf,
+    const int32_t* page_fp16_slot, const int32_t* block_table, void* out,
+    int32_t rows, int32_t start_pos, int32_t kv_len, int32_t max_seq_pages,
+    int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim, int32_t page_size,
+    float sm_scale, const int32_t* topk_indices, int32_t topk_k, void* stream) {
+    (void)q; (void)k_nvfp4; (void)k_scales; (void)k_mean; (void)v_nvfp4; (void)v_scales;
+    (void)page_fp16_buf; (void)page_fp16_slot; (void)block_table; (void)out;
+    (void)rows; (void)start_pos; (void)kv_len; (void)max_seq_pages;
+    (void)num_q_heads; (void)num_kv_heads; (void)head_dim; (void)page_size;
+    (void)sm_scale; (void)topk_indices; (void)topk_k; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gdn_prefill_kh_direct_v2(
+    const void* qkv, const void* conv_w, const void* conv_b,
+    void* base_conv_state, void* base_ssm_state,
+    void* stage_conv_state, void* stage_ssm_state,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t num_gdn_layers,
+    int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t staged_mode, int32_t state_is_f16, es_stream_t stream) {
+    (void)qkv; (void)conv_w; (void)conv_b;
+    (void)base_conv_state; (void)base_ssm_state;
+    (void)stage_conv_state; (void)stage_ssm_state;
+    (void)a_proj; (void)b_proj; (void)A_log; (void)dt_bias;
+    (void)d_slots; (void)out; (void)bsz; (void)seqlen;
+    (void)num_k_heads; (void)head_k_dim; (void)num_v_heads; (void)head_v_dim;
+    (void)num_gdn_layers; (void)slots; (void)group_factor; (void)layer_idx;
+    (void)staged_mode; (void)state_is_f16; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gdn_step_v2_fp8s_state(
+    const void* qkv, const void* conv_w, const void* conv_b,
+    void* base_conv_state, void* base_ssm_state, void* base_ssm_scales,
+    void* stage_conv_state, void* stage_ssm_state, void* stage_ssm_scales,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t num_gdn_layers,
+    int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t staged_mode, int32_t mode, uint64_t fp32_mask, es_stream_t stream) {
+    (void)qkv; (void)conv_w; (void)conv_b;
+    (void)base_conv_state; (void)base_ssm_state; (void)base_ssm_scales;
+    (void)stage_conv_state; (void)stage_ssm_state; (void)stage_ssm_scales;
+    (void)a_proj; (void)b_proj; (void)A_log; (void)dt_bias;
+    (void)d_slots; (void)out; (void)bsz; (void)seqlen;
+    (void)num_k_heads; (void)head_k_dim; (void)num_v_heads; (void)head_v_dim;
+    (void)num_gdn_layers; (void)slots; (void)group_factor; (void)layer_idx;
+    (void)staged_mode; (void)mode; (void)fp32_mask; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gr_apply_and_norm_inject_prefill_f32(
+    float* streams_f32, const void* sublayer_out_f16, const float* prev_post_f32,
+    const void* next_hc_norm_w, const void* inject_w, int32_t inject_is_bf16,
+    float rms_eps, float* post_out, int32_t rows, int32_t hidden_dim,
+    int32_t hc_mult, es_stream_t stream) {
+    (void)streams_f32; (void)sublayer_out_f16; (void)prev_post_f32;
+    (void)next_hc_norm_w; (void)inject_w; (void)inject_is_bf16;
+    (void)rms_eps; (void)post_out; (void)rows; (void)hidden_dim;
+    (void)hc_mult; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gr_apply_down_up_int8_f16inj_f32(
+    float* streams_f32, const void* sublayer_out_f16, const float* prev_post_f32,
+    const void* next_hc_norm_w, const int8_t* down_i8, const void* down_sc,
+    const int8_t* up_i8, const void* up_sc, const void* inject_f16,
+    float rms_eps, float* post_out, void* mixed_f16, void* dots_f32,
+    int32_t rows, int32_t hidden_dim, int32_t hc_mult, int32_t lowrank,
+    es_stream_t stream) {
+    (void)streams_f32; (void)sublayer_out_f16; (void)prev_post_f32;
+    (void)next_hc_norm_w; (void)down_i8; (void)down_sc;
+    (void)up_i8; (void)up_sc; (void)inject_f16;
+    (void)rms_eps; (void)post_out; (void)mixed_f16; (void)dots_f32;
+    (void)rows; (void)hidden_dim; (void)hc_mult; (void)lowrank; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
