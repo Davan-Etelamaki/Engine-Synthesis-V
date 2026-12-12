@@ -175,6 +175,7 @@ pub mut:
 	has_tpl                bool
 	tpl_ctrl               cognition.DynamicTemplateController
 	has_gbnf               bool
+	gbnf_completed         bool
 	gbnf_grammar           cognition.GbnfGrammar
 	gbnf_state             cognition.GbnfState
 	gbnf_grammar_sig       u64
@@ -859,6 +860,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			} else {
 				[]u32{}
 			}
+			if st.gbnf_completed {
+				return scheduler.ForwardVerifyOutput{
+					finished: true
+				}
+			}
 			if st.has_gbnf && st.gbnf_grammar_sig == 0 {
 				st.gbnf_grammar_sig = cognition.gbnf_grammar_signature(&st.gbnf_grammar)
 			}
@@ -909,11 +915,16 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			} else {
 				[]u32{}
 			}
-			eff_draft_tokens := if gbnf_engaged && inp.draft_tokens.len > 0 {
+			// ForwardBatch carries a single row-0 token_bitmask; when grammar/template
+			// masking is active, verify single-step (no multi-row bonus token with stale row-0 mask).
+			_ = if gbnf_engaged && inp.draft_tokens.len > 0 {
 				filter_draft_tokens_by_grammar(&st.gbnf_grammar, st.gbnf_state, inp.draft_tokens,
 					vocab_strs)
-			} else if active_mask.len > 0 && inp.draft_tokens.len > 0 {
-				filter_draft_tokens_by_mask(inp.draft_tokens, active_mask)
+			} else {
+				[]u32{}
+			}
+			eff_draft_tokens := if active_mask.len > 0 {
+				[]u32{}
 			} else {
 				inp.draft_tokens
 			}
@@ -1432,7 +1443,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					}
 					if !stop_hit && st.trigger_fsm.is_engaged()
 						&& st.gbnf_grammar.is_complete(st.gbnf_state) {
-						stop_hit = true
+						st.gbnf_completed = true
 					}
 				} else {
 					mut gbnf_step_toks := []u32{cap: accepted + 1}
@@ -1445,7 +1456,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 						stop_hit = true
 					}
 					if !stop_hit && st.gbnf_grammar.is_complete(st.gbnf_state) {
-						stop_hit = true
+						st.gbnf_completed = true
 					}
 				}
 			}
@@ -1517,7 +1528,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				mdl.resync_mtp_kv(inp.gdn_slot, accepted, batch_toks[..keep_end_mtp], start_pos,
 					block_table, is_dry)!
 			}
-			if st.has_tpl && !stop_hit {
+			if st.has_tpl && !st.has_gbnf && !stop_hit {
 				mut step_toks := []u32{cap: accepted + 1}
 				for k := 0; k < accepted; k++ {
 					step_toks << eff_draft_tokens[k]
@@ -2043,7 +2054,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					}
 				}
 				st.kv_synced_len = inp.prefix.len
-				if st.has_tpl && !stop_hit && extra_emitted_b.len == 0 {
+				if st.has_tpl && !st.has_gbnf && !stop_hit && extra_emitted_b.len == 0 {
 					step_txt_b := if tk := tok_opt { tk.decode([next_tok]) } else { '' }
 					if step_txt_b.len > 0 {
 						if st.tpl_ctrl.active {

@@ -349,7 +349,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		kv_synced_len:          0
 		params:                 params
 		rng_step:               1
-		has_tpl:                has_tpl
+		has_tpl:                has_tpl && !has_gbnf
 		tpl_ctrl:               tpl_ctrl
 		has_gbnf:               has_gbnf
 		gbnf_grammar:           gbnf_grammar
@@ -1081,7 +1081,7 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		kv_synced_len:          0
 		params:                 params
 		rng_step:               1
-		has_tpl:                has_tpl
+		has_tpl:                has_tpl && !has_gbnf
 		tpl_ctrl:               tpl_ctrl
 		has_gbnf:               has_gbnf
 		gbnf_grammar:           gbnf_grammar
