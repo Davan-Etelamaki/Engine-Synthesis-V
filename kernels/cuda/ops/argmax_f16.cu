@@ -8,7 +8,7 @@
 
 namespace {
 
-constexpr int ARGMAX_F16_MAX_ROWS = 64;
+constexpr int ARGMAX_F16_MAX_ROWS = 256;
 constexpr int ARGMAX_F16_GRID_X = 64;
 
 __device__ float g_argmax_f16_val[ARGMAX_F16_MAX_ROWS * ARGMAX_F16_GRID_X];

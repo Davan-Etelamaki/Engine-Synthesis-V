@@ -71,6 +71,8 @@ int main(int argc, char** argv) {
     check_case("argmax_f16_rows1_v248320", 1, 248320, true, fails);
     check_case("argmax_f16_rows4_v248320", 4, 248320, true, fails);
     check_case("argmax_f16_rows8_v248320", 8, 248320, false, fails);
+    check_case("argmax_f16_rows128_v248320", 128, 248320, true, fails);
+    check_case("argmax_f16_rows256_v248320", 256, 248320, true, fails);
     check_case("argmax_f16_rows4_v5003_unaligned", 4, 5003, true, fails);
     check_case("argmax_f16_rows4_v127_small", 4, 127, true, fails);
 

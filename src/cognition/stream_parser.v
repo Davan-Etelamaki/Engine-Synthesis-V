@@ -803,6 +803,18 @@ pub fn (mut p StreamParser) flush() []StreamDelta {
 			out << StreamDelta{
 				reasoning: p.buf
 			}
+		} else if p.in_tool && p.stream_tool_deltas && p.cur_param.len > 0 && p.param_emitted_len > 0 {
+			if p.param_emitted_len < p.buf.len {
+				out << StreamDelta{
+					tool_call_delta: ToolCallDelta{
+						index:     p.tool_call_index
+						name:      p.tool_name
+						arg_key:   p.cur_param
+						arg_delta: p.buf[p.param_emitted_len..]
+					}
+				}
+			}
+			p.param_emitted_len = p.buf.len
 		} else {
 			out << StreamDelta{
 				content: p.buf

@@ -1555,4 +1555,21 @@ fn test_gpu_cross_phase_cuda_graph_lifecycle() {
 	rc_lin := m_gr.run_linear_on_stream(m_gr.act.normed, LinearTensor{ w: m_gr.layer_weights[1].q_proj }, m_gr.act.q_buf, 1, m_gr.manifest.cfg.hidden_size, m_gr.manifest.cfg.hidden_size, m_gr.streams.compute)
 	assert rc_lin == 0
 	assert cuda.stream_synchronize(m_gr.streams.compute) == 0
+
+	// Phase 4: Wide verify rows=64 must bypass CUDA graph capture (eager Tensor Core path)
+	// and produce finite valid argmax tokens with zero corruption.
+	mut wide_toks := []u32{cap: 64}
+	mut wide_pos := []i32{cap: 64}
+	for i := 0; i < 64; i++ {
+		wide_toks << u32(10 + (i % 16))
+		wide_pos << i32(9 + i)
+	}
+	res_w64 := m_gr.forward_step(vwpg_greedy_batch(wide_toks, wide_pos, wide_pos, bt_s0, [i32(0)], 64, false, true)) or {
+		panic(err)
+	}
+	assert !res_w64.graph_replayed
+	assert res_w64.next_tokens.len == 64
+	for tok in res_w64.next_tokens {
+		assert tok >= 0 && tok < m_gr.manifest.cfg.vocab_size
+	}
 }

@@ -683,35 +683,35 @@ pub fn verify_http_server_conformance() ConformanceResult {
 		header: auth_hdr
 	})
 
-	ok := r_health.status_code == 200 && r_unauth.status_code == 401
-		&& r_models.status_code == 200 && r_models.body.contains('"engine-synthesis"')
-		&& r_model.status_code == 200 && r_model.body.contains('"cache_mode":"NVFP4"')
-		&& r_knobs.status_code == 200 && r_knobs.body.contains('"epoch":1')
-		&& r_lc.body.contains('"loop_passes":2') && r_lc_post.body.contains('"epoch":2')
-		&& r_snap_post.status_code == 200 && r_snap_get.body.contains('"active_snapshots":1')
-		&& r_snap_del.status_code == 200 && r_snap_del.body.contains('"active_snapshots":0')
-		&& r_sse.status_code == 200 && r_sse.body.contains('"reasoning_content":"ponder"')
-		&& r_sse.body.contains('"tool_calls"') && r_sse.body.contains('Helsinki')
-		&& r_sse.body.contains('data: [DONE]')
-		&& r_chat.status_code == 200 && r_chat.body.contains('"finish_reason":"tool_calls"')
-		&& r_chat.body.contains('"accepted_prediction_tokens":6')
-		&& r_cmpl.status_code == 200 && r_cmpl.body.contains('"object":"text_completion"')
-		&& r_met_prom.status_code == 200 && r_met_prom.body.contains('es_config_epoch 2')
-		&& r_met_json.status_code == 200 && r_met_json.body.contains('"draft_acc_rate":0.7500')
-		&& r_sched_chat.status_code == 200 && r_sched_chat.body.contains('"prompt_tokens":')
-		&& r_resp.status_code == 200 && r_resp.body.contains('"object":"response"')
-		&& r_resp_toks.status_code == 200 && r_resp_toks.body.contains('"object":"response.input_tokens"')
-		&& r_msg.status_code == 200 && r_msg.body.contains('"type":"message"')
-		&& r_s1.status_code == 200 && r_s1.body.contains('"answers":')
-		&& r_dec.status_code == 200 && r_dec.body.contains('"object":"decision"')
-		&& r_realloc.status_code == 200 && r_realloc.body.contains('"ok":true')
-		&& r_bench.status_code == 200 && r_bench.body.contains('"radix_prefix_hits":')
+	mut fail_tag := ''
+	if !(r_health.status_code == 200) { fail_tag += 'health ' }
+	if !(r_unauth.status_code == 401) { fail_tag += 'unauth ' }
+	if !(r_models.status_code == 200 && r_models.body.contains('"engine-synthesis"')) { fail_tag += 'models ' }
+	if !(r_model.status_code == 200 && r_model.body.contains('"cache_mode":"NVFP4"')) { fail_tag += 'model ' }
+	if !(r_knobs.status_code == 200 && r_knobs.body.contains('"epoch":1')) { fail_tag += 'knobs ' }
+	if !(r_lc.body.contains('"loop_passes":2') && r_lc_post.body.contains('"epoch":2')) { fail_tag += 'lc ' }
+	if !(r_snap_post.status_code == 200 && r_snap_get.body.contains('"active_snapshots":1')) { fail_tag += 'snap_get ' }
+	if !(r_snap_del.status_code == 200 && r_snap_del.body.contains('"active_snapshots":0')) { fail_tag += 'snap_del ' }
+	if !(r_sse.status_code == 200 && r_sse.body.contains('"reasoning_content":"ponder"') && r_sse.body.contains('"tool_calls"') && r_sse.body.contains('Helsinki') && r_sse.body.contains('data: [DONE]')) { fail_tag += 'sse ' }
+	if !(r_chat.status_code == 200 && r_chat.body.contains('"finish_reason":"tool_calls"') && r_chat.body.contains('"accepted_prediction_tokens":6')) { fail_tag += 'chat ' }
+	if !(r_cmpl.status_code == 200 && r_cmpl.body.contains('"object":"text_completion"')) { fail_tag += 'cmpl ' }
+	if !(r_met_prom.status_code == 200 && r_met_prom.body.contains('es_config_epoch 2')) { fail_tag += 'met_prom ' }
+	if !(r_met_json.status_code == 200 && r_met_json.body.contains('"draft_acc_rate":0.7500')) { fail_tag += 'met_json ' }
+	if !(r_sched_chat.status_code == 200 && r_sched_chat.body.contains('"prompt_tokens":')) { fail_tag += 'sched_chat ' }
+	if !(r_resp.status_code == 200 && r_resp.body.contains('"object":"response"')) { fail_tag += 'resp ' }
+	if !(r_resp_toks.status_code == 200 && r_resp_toks.body.contains('"object":"response.input_tokens"')) { fail_tag += 'resp_toks ' }
+	if !(r_msg.status_code == 200 && r_msg.body.contains('"type":"message"')) { fail_tag += 'msg ' }
+	if !(r_s1.status_code == 200 && r_s1.body.contains('"answers":')) { fail_tag += 's1 ' }
+	if !(r_dec.status_code == 200 && r_dec.body.contains('"object":"decision"')) { fail_tag += 'dec ' }
+	if !(r_realloc.status_code == 200 && r_realloc.body.contains('"ok":true')) { fail_tag += 'realloc ' }
+	if !(r_bench.status_code == 200 && r_bench.body.contains('"radix_prefix_hits":')) { fail_tag += 'bench ' }
+	ok := fail_tag.len == 0
 
 	return ConformanceResult{
 		vector_name: 'http_sse_knobs_snapshots_metrics'
 		passed:      ok
 		max_abs_err: if ok { 0.0 } else { 1.0 }
-		detail:      'auth=${r_unauth.status_code} epoch2=${r_lc_post.body.contains('"epoch":2')} sse=${r_sse.body.contains('data: [DONE]')} metrics=${r_met_json.status_code} resp=${r_resp.status_code} toks=${r_resp_toks.status_code} msg=${r_msg.status_code} s1=${r_s1.status_code} dec=${r_dec.status_code} realloc=${r_realloc.status_code} bench=${r_bench.status_code}'
+		detail:      'fail=[${fail_tag.trim_space()}] auth=${r_unauth.status_code} epoch2=${r_lc_post.body.contains('"epoch":2')} sse=${r_sse.body.contains('data: [DONE]')} metrics=${r_met_json.status_code} resp=${r_resp.status_code} toks=${r_resp_toks.status_code} msg=${r_msg.status_code} s1=${r_s1.status_code} dec=${r_dec.status_code} realloc=${r_realloc.status_code} bench=${r_bench.status_code}'
 	}
 }
 

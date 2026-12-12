@@ -8,7 +8,7 @@ constexpr int SPLITKV_MAX_ROW_SPLITS = 1024;
 constexpr int SPLITKV_MAX_QH = 32;
 constexpr int SPLITKV_MAX_SPLITS = 96;
 constexpr int SPLITKV_MAX_HD = 256;
-constexpr int WIDE_VERIFY_MAX_ROWS = 128;
+constexpr int WIDE_VERIFY_MAX_ROWS = 256;
 constexpr int WIDE_VERIFY_ROW_TILE = 4;
 
 static std::atomic<int32_t> g_sealkv_max_splits{0};

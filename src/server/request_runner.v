@@ -390,16 +390,14 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		}
 	}
 	mut job_id := -1
-	if via_owner {
+	if h.opts.infer_fn == none && via_owner {
 		// Never hold h.mu across owner.submit_ack(req); on_seed seeds fwd_state
 		// on the owner thread BEFORE admission, and on_retire deletes it on retirement.
 		if ack := h.owner.submit_ack(req) {
 			owner_ch = ack.ch
 			job_id = ack.job_id
-		} else {
-			job_id = -1
 		}
-	} else {
+	} else if h.opts.infer_fn == none {
 		h.mu.@lock()
 		job_id = h.sched.submit_request(req) or { -1 }
 		if job_id >= 0 {
@@ -1141,14 +1139,12 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		}
 	}
 	mut job_id := -1
-	if via_owner {
+	if h.opts.infer_fn == none && via_owner {
 		if ack := h.owner.submit_ack(req) {
 			owner_ch = ack.ch
 			job_id = ack.job_id
-		} else {
-			job_id = -1
 		}
-	} else {
+	} else if h.opts.infer_fn == none {
 		h.mu.@lock()
 		job_id = h.sched.submit_request(req) or { -1 }
 		if job_id >= 0 {

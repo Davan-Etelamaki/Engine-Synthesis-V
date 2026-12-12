@@ -215,6 +215,7 @@ pub mut:
 	replay_batch_cap     bool = true
 	replay_skip_mtp      bool = true
 	suffix_policy_active bool
+	sticky_relock_active bool
 }
 
 pub struct MergedDraft {
@@ -583,20 +584,20 @@ fn matched_backward_count(tokens []u32, recent []u32, cand int) int {
 	return m
 }
 
-// Sticky follow-place matching with 4-token +/-48 edit re-lock and adaptive 24/63 copy-row burst.
+// Sticky follow-place matching with 4-token +/-96 edit re-lock and progressive ladder burst up to max_draft.
 pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) SuffixMatch {
 	if max_draft <= 0 || recent.len == 0 || s.tokens.len == 0 {
 		return SuffixMatch{}
 	}
 	anchor_len := if recent.len >= 4 { 4 } else { recent.len }
 
-	// 1. Try sticky follow_pos directly, then +/-48 edit re-lock window.
+	// 1. Try sticky follow_pos directly, then +/-96 edit re-lock window.
 	if s.follow_pos >= 0 {
 		mut hit_pos := -1
 		if matches_recent_tail(s.tokens, recent, s.follow_pos, anchor_len) {
 			hit_pos = s.follow_pos
 		} else {
-			for delta := 1; delta <= 48; delta++ {
+			for delta := 1; delta <= 96; delta++ {
 				fwd := s.follow_pos + delta
 				if matches_recent_tail(s.tokens, recent, fwd, anchor_len) {
 					hit_pos = fwd
@@ -611,7 +612,15 @@ pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) Suffix
 		}
 		if hit_pos >= 0 {
 			s.follow_streak++
-			burst := if s.follow_streak >= 3 { 63 } else { 24 }
+			burst := if s.follow_streak >= 4 {
+				255
+			} else if s.follow_streak == 3 {
+				127
+			} else if s.follow_streak == 2 {
+				63
+			} else {
+				31
+			}
 			want := if max_draft < burst { max_draft } else { burst }
 			avail := s.tokens.len - hit_pos
 			take := if want < avail { want } else { avail }
@@ -631,7 +640,7 @@ pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) Suffix
 	}
 
 	// 2. Fallback to standard suffix automaton match and seed follow_pos on hit.
-	init_want := if max_draft < 24 { max_draft } else { 24 }
+	init_want := if max_draft < 63 { max_draft } else { 63 }
 	sm, best_start := s.match_suffix_sam_with_pos(anchor_len, init_want, false)
 	if sm.draft.len > 0 && best_start >= 0 && matches_recent_tail(s.tokens, recent, best_start, anchor_len) {
 		s.follow_base_pos = best_start
@@ -871,7 +880,12 @@ pub fn (mut b ReplayBandit) observe(cfg ReplayConfig, proposed int, accepted int
 			half := if proposed / 2 > cfg.hybrid_tokens { proposed / 2 } else { cfg.hybrid_tokens }
 			b.width = half
 			b.reject_streak = 0
-			if accepted < proposed / 4 {
+			if accepted >= 16 {
+				keep_w := if accepted * 2 > 63 { accepted * 2 } else { 63 }
+				clamped_k := if keep_w < proposed { keep_w } else { proposed }
+				b.cap = if clamped_k > cfg.hybrid_tokens { clamped_k } else { cfg.hybrid_tokens }
+				b.width = b.cap
+			} else if accepted < proposed / 4 {
 				b.cap = half
 			} else {
 				b.cap = if proposed > cfg.hybrid_tokens { proposed } else { cfg.hybrid_tokens }
@@ -917,8 +931,10 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 		}
 	}
 	// 1. Replay SAM candidate
-	if (row_state.matched >= cfg.hybrid_tokens || row_state.matched >= 16) && sam_tokens.len > 0 {
-		skip_allowed := row_state.replay_skip_mtp && row_state.suffix_policy_active
+	if (row_state.matched >= cfg.hybrid_tokens || row_state.matched >= 16
+		|| (row_state.sticky_relock_active && row_state.matched >= 4)) && sam_tokens.len > 0 {
+		skip_allowed := row_state.matched >= cfg.hybrid_tokens && row_state.replay_skip_mtp
+			&& row_state.suffix_policy_active
 			&& row_state.bandit.full_copy_streak >= 1 && row_state.bandit.reject_streak == 0
 		agrees := if skip_allowed {
 			true
@@ -926,7 +942,13 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 			row_state.bandit.mtp_agrees(cfg, mtp_tokens, sam_tokens, row_state.matched)
 		}
 		if agrees {
-			w := row_state.bandit.target_width(cfg, row_state.matched, row_state.n_replay_rows, row_state.total_rows)
+			eff_matched := if row_state.sticky_relock_active && row_state.matched >= 4
+				&& row_state.matched < cfg.hybrid_tokens {
+				cfg.hybrid_tokens
+			} else {
+				row_state.matched
+			}
+			w := row_state.bandit.target_width(cfg, eff_matched, row_state.n_replay_rows, row_state.total_rows)
 			lim := if w < sam_tokens.len { w } else { sam_tokens.len }
 			mut out := sam_tokens[..lim].clone()
 			if row_state.gs_union && gs_tokens.len > out.len && out.len < w {

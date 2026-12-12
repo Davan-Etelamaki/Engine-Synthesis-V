@@ -1802,9 +1802,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		&& (cfg.draft_mode == 'ngram' || cfg.draft_mode == 'dflash' || cfg.draft_tokens > 0 || cfg.mtp_draft_tokens > 0)
 	batch_suppress_spec := s.forward_batch_fn != none
 		&& (cfg.max_batch_size <= 0 || cfg.max_batch_size >= 2) && batchable_dec_n >= 2
-	skip_mtp := (draft_enabled
-		&& (cfg.draft_mode == 'ngram' || (rcfg.skip_mtp && dec_n > 0 && replay_n == dec_n)))
-		|| batch_suppress_spec
+	skip_mtp := (draft_enabled && cfg.draft_mode == 'ngram') || batch_suppress_spec
 	if skip_mtp {
 		s.mtp_skipped_steps++
 	}
@@ -2047,7 +2045,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				}
 				mut sm := draft.SuffixMatch{}
 				if j.sam.follow_pos >= 0 && j.tokens.len >= 4 {
-					recent_start := if j.tokens.len > 16 { j.tokens.len - 16 } else { 0 }
+					recent_start := if j.tokens.len > 128 { j.tokens.len - 128 } else { 0 }
 					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
 				}
 				if sm.matched < min_match {
@@ -2096,15 +2094,19 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			}
 			j.ingest_sam_delta(j.tokens.len)
 			mut sm := draft.SuffixMatch{}
+			mut sticky_relock := false
 			if cfg.suffix_replay_enabled {
 				if j.sam.follow_pos >= 0 && j.tokens.len >= 4 {
-					recent_start := if j.tokens.len > 16 { j.tokens.len - 16 } else { 0 }
+					recent_start := if j.tokens.len > 128 { j.tokens.len - 128 } else { 0 }
 					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
+					if sm.matched >= 4 && sm.draft.len > 0 && j.sam.follow_streak >= 1 {
+						sticky_relock = true
+					}
 				}
-				if sm.matched < cfg.hybrid_tokens {
+				if !sticky_relock && sm.matched < cfg.hybrid_tokens {
 					sm = j.sam.match_suffix_sam_tiled_seeded(cfg.hybrid_tokens, rcfg.max_tokens)
 				}
-				if sm.matched < cfg.hybrid_tokens {
+				if !sticky_relock && sm.matched < cfg.hybrid_tokens {
 					sm = j.suffix_idx.match_fast(j.tokens, rcfg.max_tokens)
 					if sm.matched >= cfg.hybrid_tokens && sm.match_pos >= 0 {
 						j.sam.seed_follow(sm.match_pos)
@@ -2161,6 +2163,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				replay_batch_cap: cfg.replay_batch_cap
 				replay_skip_mtp: cfg.replay_skip_mtp
 				suffix_policy_active: policy_ok
+				sticky_relock_active: sticky_relock
 			}
 			merged := draft.merge_drafts(mtp_cand, gs_cand, sm.draft, row_state)
 			draft_tokens = merged.tokens
@@ -2474,7 +2477,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			}
 			if used_replay {
 				j.bandit.observe(rcfg, proposed, accepted)
-				j.sam.commit_follow(accepted)
+				follow_adv := kept_drafts + if kept_bonus { 1 } else { 0 }
+				j.sam.commit_follow(follow_adv)
 				if j.temperature != 0 {
 					s.spec_ctrl.observe_suffix(p.matched, proposed, accepted)
 				}

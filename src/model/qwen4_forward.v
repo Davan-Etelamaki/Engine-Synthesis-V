@@ -748,8 +748,9 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		if f16_cap > 0 { f16_chunk_cap = f16_cap }
 	}
 	f16_chunk_cap = if f16_chunk_cap < 1 { 1 } else if f16_chunk_cap > 65536 { 65536 } else { f16_chunk_cap }
-	full_graph_max_rows := if vocab_size >= 4096 { gdn_proj_keep_max_rows } else { 8 }
-	mut can_graph := !batch.dry_run && batch.image_spans.len == 0 && (!is_tree_verify || rows <= 16) && !m.prof.active && !m.cfg.async_attn_enabled && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 && (!m.ple_state.loaded || m.ple_state.gpu_ready) && batch.candidate_token_ids.len == 0 && ((rows == bsz && rows >= 1 && rows <= bucket && rows <= 8) || (bsz == 1 && rows > 1 && rows <= bucket && rows <= gdn_proj_keep_max_rows))
+	full_graph_max_rows := if vocab_size >= 4096 { 16 } else { 8 }
+	// Keep CUDA graphs on rows <= 16; wide rows (17..256) run eager for Tensor Core prefill/MoE.
+	mut can_graph := !batch.dry_run && batch.image_spans.len == 0 && (!is_tree_verify || rows <= 16) && !m.prof.active && !m.cfg.async_attn_enabled && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 && (!m.ple_state.loaded || m.ple_state.gpu_ready) && batch.candidate_token_ids.len == 0 && ((rows == bsz && rows >= 1 && rows <= bucket && rows <= 8) || (bsz == 1 && rows > 1 && rows <= bucket && rows <= 16))
 	mut full_graph := can_graph && passes == 1 && (bsz == 1 || rows == bsz) && rows >= 1 && rows <= full_graph_max_rows && (batch.sample_last_n <= 0 || batch.sample_last_n == rows) && !batch.dry_run && batch.temperature <= 0.0 && batch.row_samplers.len == 0 && batch.token_bitmask.len == 0 && batch.logit_bias.len == 0 && !batch.want_logprobs && !has_penalties && m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } && m.act.logits != unsafe { nil } && m.act.d_out_tokens != unsafe { nil } && m.tap_dir.len == 0
 	use_rope_positions := !batch.dry_run && batch.image_spans.len == 0 && batch.rope_positions.len > 0 && m.kv_bufs.d_rope_positions != unsafe { nil }
 	gkey := cuda.GraphBucketKey{
@@ -1334,7 +1335,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 					}
 					mut head_in := m.act.hidden
 					if !is_dense_arch && m.hc_slots.streams_f32 != unsafe { nil } && m.act.final_hc_norm_w != unsafe { nil } {
-						rc_col := if m.cfg.hc_int8 && m.act.final_hc_down_i8 != unsafe { nil } && m.act.final_hc_up_i8 != unsafe { nil } {
+						rc_col := if m.cfg.hc_int8 && rows <= 15 && m.act.final_hc_down_i8 != unsafe { nil } && m.act.final_hc_up_i8 != unsafe { nil } {
 							cuda.gr_mix_int8_f32(m.hc_slots.streams_f32, m.act.final_hc_norm_w, m.act.final_hc_down_i8, m.act.final_hc_down_sc, m.act.final_hc_up_i8, m.act.final_hc_up_sc, unsafe { nil }, unsafe { nil }, final_eps, unsafe { nil }, m.act.normed, unsafe { nil }, i32(rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)
 						} else {
 							cuda.hc_collapse_f16(m.hc_slots.streams_f32, m.act.final_hc_norm_w, m.act.final_hc_down_w, m.act.final_hc_up_w, final_eps, m.act.normed, i32(rows), i32(hidden_dim), i32(hc_mult), i32(hc_lowrank), m.streams.compute)

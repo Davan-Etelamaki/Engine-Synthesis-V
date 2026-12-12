@@ -1328,3 +1328,115 @@ fn test_replay_full_chunk_255_ladder_bucket_snap_veto_and_skip_mtp() {
 	assert b_d1 == 0
 	sched2.clear_forward_batch_fn()
 }
+
+fn test_dflash2_resumes_immediately_after_replay_burst_ends() {
+	scfg := config.RuntimeConfig{
+		page_size:             256
+		max_batch_size:        4
+		max_seq_len:           1024
+		chunk_size:            256
+		draft_mode:            'dflash'
+		draft_tokens:          8
+		mtp_draft_tokens:      7
+		hybrid_tokens:         7
+		replay_max_tokens:     255
+		suffix_replay_enabled: true
+		replay_skip_mtp:       true
+		graph_buckets:         [1, 2, 4, 8, 16, 32, 64, 128, 256]
+	}
+	mut cs := config.new_config_store(scfg)
+	mut store := draft.new_mmap_store('', 1024)
+	mut pt := kv.new_page_table(16, 256, true, true)
+	mut sched := scheduler.new_scheduler(cs, &store, &pt)
+
+	mut prompt := []u32{cap: 80}
+	for i in 0 .. 32 {
+		prompt << u32(1000 + i)
+	}
+	for i in 0 .. 16 {
+		prompt << u32(2000 + i)
+	}
+	for i in 0 .. 20 {
+		prompt << u32(1000 + i)
+	}
+	_ := sched.submit_request_at_with_cfg(scheduler.SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 64
+	}, -1, true, scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+
+	// Step 1: replay hits and accepts -> skip_mtp == true, returns empty mtp_tokens.
+	mut step_no := 0
+	mut skip_hist := []bool{}
+	mut draft_hist := []int{}
+	step_p := &step_no
+	skip_p := &skip_hist
+	draft_p := &draft_hist
+	sched.set_forward_fn(fn [step_p, skip_p, draft_p] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		s := unsafe { *step_p }
+		unsafe {
+			*step_p = s + 1
+			(*skip_p) << inp.skip_mtp
+			(*draft_p) << inp.draft_tokens.len
+		}
+		if s == 0 {
+			// Replay burst accepts fully and advances into novel tokens.
+			return scheduler.ForwardVerifyOutput{
+				accepted_count: inp.draft_tokens.len
+				next_token:     u32(9001)
+				mtp_tokens:     []u32{}
+				finished:       false
+			}
+		}
+		// Subsequent non-replay steps: DFlash2 MUST NOT be skipped and must produce fresh drafts!
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: inp.draft_tokens.len
+			next_token:     u32(9002 + s)
+			mtp_tokens:     [u32(9100 + s), u32(9101 + s), u32(9102 + s), u32(9103 + s)]
+			finished:       false
+		}
+	})
+	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	sched.clear_forward_fn()
+
+	assert skip_hist.len == 3
+	assert skip_hist[0] == true // Step 0 used replay -> skipped DFlash2
+	assert skip_hist[1] == false // Step 1 missed replay -> MUST NOT skip DFlash2!
+	assert skip_hist[2] == false // Step 2 runs DFlash2 drafts
+	assert draft_hist[2] == 4 // DFlash2 resumed with 4 draft tokens!
+}
+
+fn test_sticky_relock_survives_merge_with_mtp_guard() {
+	cfg := draft.ReplayConfig{
+		hybrid_tokens: 7
+		max_tokens:    255
+		gate_rounds:   1
+		skip_mtp:      true
+		anchor_chunk:  true
+		hyst:          true
+	}
+	mut b := draft.new_replay_bandit(7)
+	b.observe(cfg, 31, 31) // arm bandit
+	sam_cand := []u32{len: 63, init: u32(500 + index)}
+	mtp_agree := [u32(500), 501, 502, 503]
+	mtp_disagree := [u32(999), 998, 997, 996]
+
+	st_ok := draft.RowDraftState{
+		bandit:               b
+		cfg:                  cfg
+		matched:              4 // 4-token sticky +/-96 edit re-lock (< hybrid_tokens=7)
+		n_replay_rows:        1
+		total_rows:           1
+		suffix_policy_active: true
+		sticky_relock_active: true
+	}
+	m_ok := draft.merge_drafts(mtp_agree, []u32{}, sam_cand, st_ok)
+	assert m_ok.used_replay
+	assert m_ok.tokens.len >= 7
+
+	// When MTP disagrees on a short 4-token sticky re-lock, replay is vetoed cleanly.
+	m_veto := draft.merge_drafts(mtp_disagree, []u32{}, sam_cand, st_ok)
+	assert !m_veto.used_replay
+}
