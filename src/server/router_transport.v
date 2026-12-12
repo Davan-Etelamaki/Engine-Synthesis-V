@@ -1246,7 +1246,7 @@ fn (mut h Handler) handle_telemetry(req http.Request) http.Response {
 			*up_ptr = up
 			*tp_ptr = pt_ref.pages.len
 			*rp_ptr = pt_ref.ram_pages.len
-			*dp_ptr = pt_ref.disk_pages.len
+			*dp_ptr = pt_ref.disk_prefix_pages_count()
 			*slots_ptr = s_arr
 		}
 	})
@@ -1461,7 +1461,7 @@ fn (mut h Handler) handle_cache_memory(req http.Request) http.Response {
 			*up_ptr = up
 			*tp_ptr = pt_ref.pages.len
 			*rp_ptr = pt_ref.ram_pages.len
-			*dp_ptr = pt_ref.disk_pages.len
+			*dp_ptr = pt_ref.disk_prefix_pages_count()
 			*db_ptr = if disk_ref != unsafe { nil } { disk_ref.stats().used_bytes } else { u64(0) }
 			*sm_ptr = sched_ref.metrics()
 		}

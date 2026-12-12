@@ -505,8 +505,12 @@ pub fn offer_reply_prefix_to_radix(mut sched scheduler.Scheduler, mut pt kv.Page
 	if n_pages <= 0 {
 		return 0
 	}
-	_ = sched.radix_tree.insert_prefix_with_state(full_tokens[..n_pages * ps], page_ids[..n_pages],
-		ps, gdn_slot, 0)
+	_ = gdn_slot
+	_, newly_inserted := sched.radix_tree.insert_prefix_with_state_tracked(full_tokens[..n_pages * ps],
+		page_ids[..n_pages], ps, -1, 0)
+	if newly_inserted.len > 0 {
+		pt.pin_pages(newly_inserted)
+	}
 	return n_pages
 }
 

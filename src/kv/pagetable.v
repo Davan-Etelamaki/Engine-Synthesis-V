@@ -448,7 +448,7 @@ pub fn (mut pt PageTable) load_offloaded_prefix_page(phash u64) !([]u8, bool) {
 		pt.prefix_ram_hits++
 		return rp.data.clone(), false
 	}
-	if pt.disk_tier != unsafe { nil } && phash in pt.disk_pages {
+	if pt.disk_tier != unsafe { nil } && (phash in pt.disk_pages || pt.disk_tier.has_page(phash)) {
 		mut dt := unsafe { pt.disk_tier }
 		bytes := dt.get_page(phash)!
 		pt.prefix_disk_hits++
@@ -563,7 +563,7 @@ pub fn (pt &PageTable) ram_prefix_pages_count() int {
 }
 
 pub fn (pt &PageTable) disk_prefix_pages_count() int {
-	return pt.disk_pages.len
+	return if pt.disk_tier != unsafe { nil } && pt.disk_tier.stats().total_pages > pt.disk_pages.len { pt.disk_tier.stats().total_pages } else { pt.disk_pages.len }
 }
 
 // reset re-initializes the page table in-place to num_pages free pages,

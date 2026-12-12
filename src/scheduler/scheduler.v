@@ -867,6 +867,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 			matched_prefix = s.radix_tree.match_prefix_full(req.prompt_tokens[..max_prefix_toks], ps)
 			has_prefix_match = matched_prefix.gdn_checkpoint_id >= 0
 				&& matched_prefix.gdn_matched_tokens > 0
+				&& s.gdn_milestones.contains(matched_prefix.gdn_checkpoint_id)
 		}
 	}
 

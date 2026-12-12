@@ -192,8 +192,11 @@ fn test_live_wiring_pagetable_host_kv_disk_tier_and_scheduler() {
 	mut sched := scheduler.new_scheduler(cs, &store, &pt)
 	full_toks := []u32{len: 32, init: u32(index + 100)}
 	_ = pt.append_tokens_kv(1, full_toks) or { panic(err) }
+	pids := pt.seq_pages[1] or { []int{} }
+	_ = sched.radix_tree.insert_prefix_with_state(full_toks, pids[..2], 16, 7, 0)
 	offered := server.offer_reply_prefix_to_radix(mut sched, mut pt, 1, full_toks, 0, 16)
 	assert offered == 2
+	assert sched.radix_tree.match_prefix_full(full_toks, 16).gdn_checkpoint_id == 7
 
 	mut sp := cognition.new_service_price(1.0, 2.0, 5.0, 0.05, 100.0) or { panic(err) }
 	new_p := sp.observe(10.0, 5.0, 0.5) or { panic(err) }
