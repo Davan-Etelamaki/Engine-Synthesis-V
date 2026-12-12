@@ -242,8 +242,13 @@ void test_graph_pdl_flush() {
         CUDA_CHECK(cudaGraphDestroy(g_homo));
     }
 
-    // 2. Mixed PDL + non-PDL chain:
-    //    node0 -(Default)-> node1 -(Programmatic PDL)-> node2 -(Default)-> node3
+    int dev = 0, cc_major = 0, cc_minor = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev));
+    CUDA_CHECK(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev));
+
+    // 2. Mixed PDL + non-PDL chain (sm_90+ only; on < sm_90 exercise Default-only chain):
+    //    node0 -(Default)-> node1 -(Programmatic PDL | Default)-> node2 -(Default)-> node3
     //    Initial 0.0 -> (+1) = 1.0 -> (*2) = 2.0 -> (+3) = 5.0 -> (*4) = 20.0
     {
         cudaGraph_t g_mix = nullptr;
@@ -260,8 +265,8 @@ void test_graph_pdl_flush() {
 
         cudaKernelNodeParams kp[4] = {};
         kp[0].func = reinterpret_cast<void*>(scale_add_kernel);
-        kp[1].func = reinterpret_cast<void*>(pdl_trigger_scale_add_kernel);
-        kp[2].func = reinterpret_cast<void*>(pdl_wait_scale_add_kernel);
+        kp[1].func = reinterpret_cast<void*>(cc_major >= 9 ? pdl_trigger_scale_add_kernel : scale_add_kernel);
+        kp[2].func = reinterpret_cast<void*>(cc_major >= 9 ? pdl_wait_scale_add_kernel : scale_add_kernel);
         kp[3].func = reinterpret_cast<void*>(scale_add_kernel);
         kp[0].kernelParams = args0;
         kp[1].kernelParams = args1;
@@ -276,10 +281,19 @@ void test_graph_pdl_flush() {
 
         void* from_arr[3] = { nodes[0], nodes[1], nodes[2] };
         void* to_arr[3] = { nodes[1], nodes[2], nodes[3] };
-        int32_t types[3] = { 0, 1, 0 };  // Default, Programmatic, Default
-        REQUIRE(es_graph_add_deps_flushed(g_mix, from_arr, to_arr, types, 3, &flushes) == ES_OK,
-                "mixed PDL add_deps_flushed failed");
-        REQUIRE(flushes == 3, "mixed {0, 1, 0} batch must flush 3 times");
+        if (cc_major >= 9) {
+            int32_t types[3] = { 0, 1, 0 };  // Default, Programmatic, Default
+            REQUIRE(es_graph_add_deps_flushed(g_mix, from_arr, to_arr, types, 3, &flushes) == ES_OK,
+                    "mixed PDL add_deps_flushed failed");
+            REQUIRE(flushes == 3, "mixed {0, 1, 0} batch must flush 3 times");
+        } else {
+            std::printf("  [SKIP] mixed PDL graph edge test requires sm_90+ (found sm_%d)\n",
+                        cc_major * 10 + cc_minor);
+            int32_t types[3] = { 0, 0, 0 };  // Default-only on < sm_90
+            REQUIRE(es_graph_add_deps_flushed(g_mix, from_arr, to_arr, types, 3, &flushes) == ES_OK,
+                    "default 3-edge add_deps_flushed failed");
+            REQUIRE(flushes == 1, "default {0, 0, 0} batch must flush once");
+        }
 
         // Verify exact edge annotations stored in graph.
         size_t num_edges = 0;
@@ -292,7 +306,7 @@ void test_graph_pdl_flush() {
         int prog_count = 0;
         int def_count = 0;
         for (size_t i = 0; i < num_edges; ++i) {
-            if (e_from[i] == nodes[1] && e_to[i] == nodes[2]) {
+            if (cc_major >= 9 && e_from[i] == nodes[1] && e_to[i] == nodes[2]) {
                 REQUIRE(e_data[i].type == cudaGraphDependencyTypeProgrammatic,
                         "edge 1->2 must retain Programmatic annotation");
                 ++prog_count;
@@ -302,7 +316,11 @@ void test_graph_pdl_flush() {
                 ++def_count;
             }
         }
-        REQUIRE(prog_count == 1 && def_count == 2, "expected 1 Programmatic and 2 Default edges");
+        if (cc_major >= 9) {
+            REQUIRE(prog_count == 1 && def_count == 2, "expected 1 Programmatic and 2 Default edges");
+        } else {
+            REQUIRE(prog_count == 0 && def_count == 3, "expected 3 Default edges on < sm_90");
+        }
 
         cudaGraphExec_t exec = nullptr;
         CUDA_CHECK(cudaGraphInstantiate(&exec, g_mix, 0));
@@ -313,14 +331,19 @@ void test_graph_pdl_flush() {
         std::vector<float> h_out(kN);
         CUDA_CHECK(cudaMemcpy(h_out.data(), d_buf, kN * sizeof(float), cudaMemcpyDeviceToHost));
         for (int i = 0; i < kN; ++i) {
-            REQUIRE(std::fabs(h_out[i] - 20.0f) < 1e-5f, "mixed PDL graph execution result mismatch");
+            REQUIRE(std::fabs(h_out[i] - 20.0f) < 1e-5f, "graph execution result mismatch");
         }
         CUDA_CHECK(cudaGraphExecDestroy(exec));
         CUDA_CHECK(cudaGraphDestroy(g_mix));
     }
 
     CUDA_CHECK(cudaFree(d_buf));
-    std::printf("  PASS graph_pdl_flush: homogeneous flushes=1, mixed PDL flushes=3, live graph output=20.0 exact\n");
+    if (cc_major >= 9) {
+        std::printf("  PASS graph_pdl_flush: homogeneous flushes=1, mixed PDL flushes=3, live graph output=20.0 exact\n");
+    } else {
+        std::printf("  PASS graph_pdl_flush: homogeneous flushes=1, default 3-edge flushes=1 (PDL skipped on sm_%d), live graph output=20.0 exact\n",
+                    cc_major * 10 + cc_minor);
+    }
 }
 
 void test_gdn_lossless_codec() {

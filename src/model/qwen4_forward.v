@@ -543,7 +543,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	} else {
 		0
 	}
-	use_deltalog_step := !batch.dry_run && !batch.is_prefill && rows > 1 && eff_dl_win > 0
+	use_deltalog_step := !batch.dry_run && !batch.is_prefill && !is_tree_verify && rows > 1 && eff_dl_win > 0
 		&& rows <= eff_dl_win && m.gdn_bufs.deltalog_k != unsafe { nil }
 		&& m.gdn_bufs.deltalog_window >= rows
 	m.gdn_bufs.deltalog_verify_active = use_deltalog_step && rows > 1 && batch.staged_gdn && m.cfg.gdn_staged
@@ -1364,9 +1364,14 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 						if rc_lm != 0 {
 							return error('lm_head linear (full_graph) failed: rc=${rc_lm}')
 						}
-						rc_arg := cuda.argmax_f16_rows(m.act.logits_f16, m.act.d_out_tokens, i32(rows), i32(vocab_size), m.streams.compute)
-						if rc_arg != 0 {
-							return error('argmax_f16_rows (full_graph) failed: rc=${rc_arg}')
+						if vocab_size >= 4096 {
+							rc_arg := cuda.argmax_f16_rows(m.act.logits_f16, m.act.d_out_tokens, i32(rows), i32(vocab_size), m.streams.compute)
+							if rc_arg != 0 { return error('argmax_f16_rows (full_graph) failed: rc=${rc_arg}') }
+						} else {
+							rc_cast := cuda.cast_f16_to_f32(m.act.logits_f16, m.act.logits, i32(rows * vocab_size), m.streams.compute)
+							if rc_cast != 0 { return error('cast_f16_to_f32 (full_graph) failed: rc=${rc_cast}') }
+							rc_s := cuda.sample_top_k_p(m.act.logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, i32(rows), i32(vocab_size), 0, f32(0.0), 1, f32(1.0), f32(1.0), f32(0.0), f32(0.0), u64(0), m.streams.compute)
+							if rc_s != 0 { return error('sample_top_k_p (full_graph) failed: rc=${rc_s}') }
 						}
 					}
 				}

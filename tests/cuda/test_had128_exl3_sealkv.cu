@@ -2,6 +2,7 @@
 #include "../../kernels/cuda/common/es_nvfp4_4over6.cuh"
 
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -347,19 +348,42 @@ inline float f16_bits_to_f32(uint16_t b) {
     return __half2float(half(raw));
 }
 
+inline float round_f32_via_e4m3(float v) {
+    __nv_fp8_e4m3 q(v);
+    return static_cast<float>(q);
+}
+
+inline uint32_t extract_pair_w20_msb_ref(
+    const uint32_t* tile_ptr, int32_t tile_words, int32_t bits_x2, int32_t pair_idx)
+{
+    const int32_t total_bits = tile_words << 5;
+    int32_t first = bits_x2 * (pair_idx + 1) - 20;
+    first %= total_bits;
+    if (first < 0) first += total_bits;
+    const int32_t word_idx = first >> 5;
+    const int32_t bit_off = first & 31;
+    const int32_t next_word = (word_idx + 1 == tile_words) ? 0 : (word_idx + 1);
+    const uint32_t hi = tile_ptr[word_idx];
+    const uint32_t lo = tile_ptr[next_word];
+    const uint32_t shifted = (bit_off == 0)
+        ? hi
+        : static_cast<uint32_t>(((static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo)) >> (32 - bit_off));
+    return shifted >> 12;
+}
+
 void cpu_decode_pair_ref(uint32_t w20, int codebook_id, float& v0, float& v1) {
-    if (codebook_id == 0) {
+    if ((codebook_id & 1) == 0) {
         // pmcgx
         uint32_t x0 = w20 * 0xCBAC1FEDu;
-        uint32_t x1 = w20 * 0x83DCD12Du;
+        uint32_t x1 = w20 * 0xBCA14C51u;
         x0 = (x0 & 0x8fff8fffu) ^ 0x3b603b60u;
         x1 = (x1 & 0x8fff8fffu) ^ 0x3b603b60u;
-        float a0 = f16_bits_to_f32(static_cast<uint16_t>(x0 & 0xFFFFu));
-        float b0 = f16_bits_to_f32(static_cast<uint16_t>(x0 >> 16));
-        float a1 = f16_bits_to_f32(static_cast<uint16_t>(x1 & 0xFFFFu));
-        float b1 = f16_bits_to_f32(static_cast<uint16_t>(x1 >> 16));
-        v0 = __half2float(__float2half_rn(a0 + b0));
-        v1 = __half2float(__float2half_rn(a1 + b1));
+        float lo0 = f16_bits_to_f32(static_cast<uint16_t>(x0 & 0xFFFFu));
+        float hi0 = f16_bits_to_f32(static_cast<uint16_t>(x0 >> 16));
+        float lo1 = f16_bits_to_f32(static_cast<uint16_t>(x1 & 0xFFFFu));
+        float hi1 = f16_bits_to_f32(static_cast<uint16_t>(x1 >> 16));
+        v0 = __half2float(__float2half_rn(lo0 + hi1));
+        v1 = __half2float(__float2half_rn(hi0 + lo1));
     } else {
         // pmul1x
         uint32_t x1 = w20 * 0x13755EC1u;
@@ -376,6 +400,10 @@ void cpu_decode_pair_ref(uint32_t w20, int codebook_id, float& v0, float& v1) {
         float k_bias = f16_bits_to_f32(0xc931u);
         v0 = __half2float(__float2half_rn(std::fmaf(h0, k_inv, k_bias)));
         v1 = __half2float(__float2half_rn(std::fmaf(h1, k_inv, k_bias)));
+    }
+    if (codebook_id < 2) {
+        v0 = round_f32_via_e4m3(v0);
+        v1 = round_f32_via_e4m3(v1);
     }
 }
 
@@ -417,14 +445,8 @@ void prove_exl3_pair_codebooks() {
                 const half hsc = __float2half_rn(gscale * __half2float(h_scales[t]));
                 const float fsc = __half2float(hsc);
                 for (int p = 0; p < 128; ++p) {
-                    const int bit_pos = p * bits_x2;
-                    const int word_idx = bit_pos >> 5;
-                    const int bit_off = bit_pos & 31;
-                    const int next_word = (word_idx + 1 == tile_words) ? 0 : (word_idx + 1);
-                    const uint64_t merged =
-                        (static_cast<uint64_t>(h_trellis[t * tile_words + next_word]) << 32) |
-                        static_cast<uint64_t>(h_trellis[t * tile_words + word_idx]);
-                    const uint32_t w20 = static_cast<uint32_t>((merged >> bit_off) & 0xFFFFFu);
+                    const uint32_t w20 = extract_pair_w20_msb_ref(
+                        h_trellis.data() + static_cast<size_t>(t) * tile_words, tile_words, bits_x2, p);
                     float r0 = 0.0f, r1 = 0.0f;
                     cpu_decode_pair_ref(w20, cb, r0, r1);
                     r0 = __half2float(__float2half_rn(r0 * fsc));

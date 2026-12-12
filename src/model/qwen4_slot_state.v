@@ -1059,7 +1059,10 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int
 				}
 			}
 		}
-		if m.gdn_bufs.deltalog_verify_active {
+		if m.gdn_bufs.proj_keep_active && eff_keep > 0 && m.gdn_bufs.proj_keep_base != unsafe { nil } {
+			m.gdn_bufs.deltalog_verify_active = false
+			m.commit_tree_verify_slot(slot, accept_path[0..eff_keep])!
+		} else if m.gdn_bufs.deltalog_verify_active {
 			m.gdn_bufs.deltalog_verify_active = false
 			for m.gdn_bufs.host_log_len.len <= slot {
 				m.gdn_bufs.host_log_len << 0
@@ -1073,8 +1076,6 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int
 					m.gdn_bufs.host_log_len[slot] += eff_keep
 				}
 			}
-		} else if m.gdn_bufs.proj_keep_active && eff_keep > 0 && m.gdn_bufs.proj_keep_base != unsafe { nil } {
-			m.commit_tree_verify_slot(slot, accept_path[0..eff_keep])!
 		}
 		if m.ple_state.loaded && m.ple_state.conv_state_dev != unsafe { nil }
 			&& m.ple_state.saved_slot_conv_valid[slot] && m.ple_state.stage_conv_state_dev[slot] != unsafe { nil } {

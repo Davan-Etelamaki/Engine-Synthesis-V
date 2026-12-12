@@ -2,6 +2,28 @@ module cuda
 
 import math
 
+$if cuda ? {
+	fn C.cudaGetDevice(device &int) int
+	fn C.cudaDeviceGetAttribute(value &int, attr int, device int) int
+}
+
+fn gpu_device_is_sm120_plus() bool {
+	$if cuda ? {
+		mut dev := 0
+		if C.cudaGetDevice(&dev) != 0 {
+			return false
+		}
+		mut major := 0
+		// cudaDevAttrComputeCapabilityMajor == 75
+		if C.cudaDeviceGetAttribute(&major, 75, dev) != 0 {
+			return false
+		}
+		return major >= 12
+	} $else {
+		return false
+	}
+}
+
 // Helper: encode f32 -> IEEE 754 FP16 bits (for small exact/normal test values)
 fn f32_to_f16_bits(x f32) u16 {
 	if x == 0.0 {
@@ -141,10 +163,16 @@ fn test_runtime_streams_events_dma_graph_vmm() {
 		assert vmm_free_va(va, gran) == 0
 	}
 
-	// Runtime feature toggles round-trip
+	// Runtime feature toggles round-trip (es_get_prefill_nvfp4_enabled gates on sm_120+)
 	orig_p4 := get_prefill_nvfp4_enabled()
 	set_prefill_nvfp4_enabled(1)
-	assert get_prefill_nvfp4_enabled() == 1
+	if gpu_device_is_sm120_plus() {
+		assert get_prefill_nvfp4_enabled() == 1
+	} else {
+		assert get_prefill_nvfp4_enabled() == 0
+	}
+	set_prefill_nvfp4_enabled(0)
+	assert get_prefill_nvfp4_enabled() == 0
 	set_prefill_nvfp4_enabled(orig_p4)
 
 	orig_bv := get_moe_ballot_verify_enabled()
