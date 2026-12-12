@@ -119,6 +119,8 @@ pub fn try_attach_weight_keeper(sock_path string, manifest ModelManifest, skip_e
 	if !cuda.is_cuda_enabled() || !cuda.vmm_available() {
 		return error('CUDA VMM unavailable for weight-keeper attach')
 	}
+	// Ensure CUDA runtime primary context is initialized before Driver VMM calls.
+	_, _ = cuda.mem_info_bytes() or { u64(0), u64(0) }
 	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
 	cfd := C.es_unix_connect(sock_path.str)
 	if cfd < 0 {
@@ -171,6 +173,8 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 	if !cuda.is_cuda_enabled() || !cuda.vmm_available() {
 		return error('weight-keeper requires CUDA VMM support')
 	}
+	// Ensure CUDA runtime primary context is initialized before Driver VMM calls.
+	_, _ = cuda.mem_info_bytes() or { u64(0), u64(0) }
 	t0 := time.sys_mono_now()
 	manifest := load_model_manifest(model_dir)!
 	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
