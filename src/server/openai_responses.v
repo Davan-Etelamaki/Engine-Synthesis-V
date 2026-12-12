@@ -897,7 +897,8 @@ fn resp_usage_json(prompt_toks int, comp_toks int, reasoning_toks int, cached_to
 
 fn resp_reasoning_item_json_enc(rs_id string, status string, text string, enc_content string) string {
 	enc_part := if enc_content.len > 0 { ',"encrypted_content":${jstr(enc_content)}' } else { '' }
-	return '{"type":"reasoning","id":${jstr(rs_id)},"status":${jstr(status)},"summary":[],"content":[{"type":"reasoning_text","text":${jstr(text)}}]${enc_part}}'
+	sum_part := if text.len > 0 { '[{"type":"summary_text","text":${jstr(text)}}]' } else { '[]' }
+	return '{"type":"reasoning","id":${jstr(rs_id)},"status":${jstr(status)},"summary":${sum_part},"content":[{"type":"reasoning_text","text":${jstr(text)}}]${enc_part}}'
 }
 
 fn resp_item_json(msg_id string, status string, text string) string {
@@ -984,6 +985,12 @@ fn (mut st ResponsesStreamState) close_active_item(send_event fn (string, string
 		txt := st.active_sb.str()
 		idx := st.output_index
 		aid := st.active_id
+		if !st.emit(send_event, 'response.reasoning_summary_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"text":${jstr(txt)}') {
+			return false
+		}
+		if !st.emit(send_event, 'response.reasoning_summary_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"part":{"type":"summary_text","text":${jstr(txt)}}') {
+			return false
+		}
 		if !st.emit(send_event, 'response.reasoning_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"text":${jstr(txt)}') {
 			return false
 		}
@@ -1069,6 +1076,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"reasoning","id":${jstr(rs_id)},"status":"in_progress","summary":[],"content":[]}') {
 					return false
 				}
+				if !st.emit(send_event, 'response.reasoning_summary_part.added', '"item_id":${jstr(rs_id)},"output_index":${idx},"summary_index":0,"part":{"type":"summary_text","text":""}') {
+					return false
+				}
 				if !st.emit(send_event, 'response.content_part.added', '"item_id":${jstr(rs_id)},"output_index":${idx},"content_index":0,"part":{"type":"reasoning_text","text":""}') {
 					return false
 				}
@@ -1078,6 +1088,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			}
 			st.active_sb.write_string(d.reasoning)
 			st.reasoning_sb.write_string(d.reasoning)
+			if !st.emit(send_event, 'response.reasoning_summary_text.delta', '"item_id":${jstr(st.active_id)},"output_index":${st.output_index},"summary_index":0,"delta":${jstr(d.reasoning)}') {
+				return false
+			}
 			if !st.emit(send_event, 'response.reasoning_text.delta', '"item_id":${jstr(st.active_id)},"output_index":${st.output_index},"content_index":0,"delta":${jstr(d.reasoning)}') {
 				return false
 			}

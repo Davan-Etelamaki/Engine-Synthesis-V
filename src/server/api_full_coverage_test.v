@@ -587,12 +587,17 @@ fn test_responses_chaining_integer_sampling_params_and_sse_lifecycle() {
 	assert (r2.header.get(.content_type) or { '' }).contains('text/event-stream')
 	i_created := r2.body.index('event: response.created\n') or { -1 }
 	i_inprog := r2.body.index('event: response.in_progress\n') or { -1 }
+	i_rs_added := r2.body.index('event: response.reasoning_summary_part.added\n') or { -1 }
+	i_rs_delta := r2.body.index('event: response.reasoning_summary_text.delta\n') or { -1 }
+	i_rs_done := r2.body.index('event: response.reasoning_summary_text.done\n') or { -1 }
 	i_rdelta := r2.body.index('event: response.reasoning_text.delta\n') or { -1 }
 	i_tdelta := r2.body.index('event: response.output_text.delta\n') or { -1 }
 	i_fdelta := r2.body.index('event: response.function_call_arguments.delta\n') or { -1 }
 	i_comp := r2.body.index('event: response.completed\n') or { -1 }
-	assert i_created >= 0 && i_inprog > i_created && i_rdelta > i_inprog && i_tdelta > i_rdelta
+	assert i_created >= 0 && i_inprog > i_created && i_rs_added > i_inprog && i_rs_delta > i_rs_added
+		&& i_rdelta > i_rs_delta && i_rs_done > i_rdelta && i_tdelta > i_rs_done
 		&& i_fdelta > i_tdelta && i_comp > i_fdelta
+	assert r2.body.contains('"summary":[{"type":"summary_text"')
 
 	// DELETE /v1/responses/{id} -> 200, then GET -> 404, DELETE -> 404
 	rd := h.handle(http.Request{

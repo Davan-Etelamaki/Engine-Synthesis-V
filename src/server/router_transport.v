@@ -647,9 +647,12 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	dec_ms := h.metrics.decode_ms_sum
 	ttft_ms := if h.metrics.ttft_samples > 0 {
 		h.metrics.ttft_ms_sum / f64(h.metrics.ttft_samples)
+	} else if h.metrics.last_ttft_ms > 0.0 {
+		h.metrics.last_ttft_ms
 	} else {
 		0.0
 	}
+	ld_tps := h.metrics.last_decode_tps
 	hook_acc := h.metrics.hook_accepted_draft
 	hook_prop := h.metrics.hook_proposed_draft
 	hook_gs_h := h.metrics.hook_gs_hits
@@ -694,7 +697,13 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	// in-flight HTTP requests.
 	active_j := sched_m.active_jobs
 
-	tok_per_sec := if dec_ms > 0.0 { f64(comp_toks) / (dec_ms / 1000.0) } else { 0.0 }
+	tok_per_sec := if dec_ms > 0.0 {
+		f64(comp_toks) / (dec_ms / 1000.0)
+	} else if ld_tps > 0.0 {
+		ld_tps
+	} else {
+		0.0
+	}
 	accept_hdr := req.header.get(.accept) or { '' }
 	want_json := (query['format'] or { '' }) == 'json' || accept_hdr.contains('application/json')
 	if want_json {
@@ -1872,8 +1881,8 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			radix_hits := sched_m.radix_prefix_hits
 			radix_toks := sched_m.radix_prefix_tokens
 			radix_pages := sched_m.radix_cached_pages
-			avg_ttft := if ttft_n > 0 { ttft_sum / f64(ttft_n) } else { 0.0 }
-			avg_dec_tps := if dec_sum > 0.0 { f64(comp_tot) / (dec_sum / 1000.0) } else { 0.0 }
+			avg_ttft := if ttft_n > 0 { ttft_sum / f64(ttft_n) } else if l_ttft > 0.0 { l_ttft } else { 0.0 }
+			avg_dec_tps := if dec_sum > 0.0 { f64(comp_tot) / (dec_sum / 1000.0) } else if ld_tps > 0.0 { ld_tps } else { 0.0 }
 			eff_kv := config.total_context_tokens(cfg)
 			return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"avg_ttft_ms":${avg_ttft:.3f},"avg_decode_tps":${avg_dec_tps:.3f},"last_prefill_tokens":${lp_tok},"last_prefill_ms":${lp_ms:.3f},"last_prefill_tps":${lp_tps:.3f},"last_decode_tokens":${ld_tok},"last_decode_ms":${ld_ms:.3f},"last_decode_tps":${ld_tps:.3f},"last_ttft_ms":${l_ttft:.3f},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"disk_tier_bytes":${disk_bytes},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"photon_enabled":${cfg.photon_enabled},"draft_tokens":${cfg.draft_tokens},"ev_draft_enabled":${cfg.ev_draft_enabled},"total_kv_tokens":${eff_kv},"profile_stages":${cfg.profile_stages},"stage_profiling_enabled":${sb.enabled},"stages":{"ple_ms":${sb.ple_ms:.3f},"gr_mix_ms":${sb.gr_mix_ms:.3f},"gdn_proj_ms":${sb.gdn_proj_ms:.3f},"gdn_recur_ms":${sb.gdn_recur_ms:.3f},"qsa_proj_ms":${sb.qsa_proj_ms:.3f},"qsa_attn_ms":${sb.qsa_attn_ms:.3f},"moe_route_ms":${sb.moe_route_ms:.3f},"moe_experts_ms":${sb.moe_experts_ms:.3f},"shared_expert_ms":${sb.shared_expert_ms:.3f},"lm_head_sample_ms":${sb.lm_head_sample_ms:.3f}}}')
 		}

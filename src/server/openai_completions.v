@@ -488,7 +488,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 		mut lp_sent := false
 		for d in deltas {
 			if d.reasoning.len > 0 {
-				sb.write_string('${chunk_pfx}{"index":0,"delta":{"reasoning_content":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n')
+				sb.write_string('${chunk_pfx}{"index":0,"delta":{"reasoning_content":${jstr(d.reasoning)},"reasoning":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n')
 			}
 			if d.content.len > 0 {
 				mut lp_part := ''
@@ -691,7 +691,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	mut msg_sb := strings.new_builder(256)
 	msg_sb.write_string('{"role":"assistant","content":${jstr(content_str)}')
 	if reason_str.len > 0 {
-		msg_sb.write_string(',"reasoning_content":${jstr(reason_str)}')
+		msg_sb.write_string(',"reasoning_content":${jstr(reason_str)},"reasoning":${jstr(reason_str)}')
 	}
 	if tc_json_list.len > 0 {
 		msg_sb.write_string(',"tool_calls":[${tc_json_list.join(',')}]')
@@ -747,7 +747,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 		mut c_msg := strings.new_builder(256)
 		c_msg.write_string('{"role":"assistant","content":${jstr(c_content_str)}')
 		if c_reason_str.len > 0 {
-			c_msg.write_string(',"reasoning_content":${jstr(c_reason_str)}')
+			c_msg.write_string(',"reasoning_content":${jstr(c_reason_str)},"reasoning":${jstr(c_reason_str)}')
 		}
 		if c_tcs.len > 0 {
 			c_msg.write_string(',"tool_calls":[${c_tcs.join(',')}]')
@@ -1259,7 +1259,7 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 		}
 		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none] (d cognition.StreamDelta) bool {
 			if d.reasoning.len > 0 {
-				evt := '${choice_pfx}{"reasoning_content":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n'
+				evt := '${choice_pfx}{"reasoning_content":${jstr(d.reasoning)},"reasoning":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n'
 				write_sse_chunk(mut conn_ptr, evt) or {
 					emit.write_ok = false
 					return false

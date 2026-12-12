@@ -545,6 +545,8 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		mut fin_reason := 'stop'
 		mut owner_chunks := []string{}
 		mut first_tok_seen := false
+		mut last_live_metric_ns := t_dec_start
+		mut last_live_emitted := 0
 		mut capped := false
 		tok_cp := h.tok
 		detok := fn [tok_cp] (toks []u32) string {
@@ -588,8 +590,17 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 			}
 			if frame.new_tokens.len > 0 && !first_tok_seen {
 				first_tok_seen = true
-				ttft_ms = f64(time.sys_mono_now() - t_start) / 1e6
-				t_dec_start = time.sys_mono_now()
+				first_ns := time.sys_mono_now()
+				ttft_ms = f64(first_ns - t_start) / 1e6
+				t_dec_start = first_ns
+				last_live_metric_ns = first_ns
+				last_live_emitted = 0
+				h.metrics.mu.@lock()
+				h.metrics.last_prefill_tokens = prompt_ids.len
+				h.metrics.last_prefill_ms = ttft_ms
+				h.metrics.last_prefill_tps = if ttft_ms > 0.0 { f64(prompt_ids.len) / (ttft_ms / 1000.0) } else { 0.0 }
+				h.metrics.last_ttft_ms = ttft_ms
+				h.metrics.mu.unlock()
 			}
 			fo := dec.on_step(frame, detok)
 			if fo.error_msg.len > 0 {
@@ -602,6 +613,21 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 			acc_sum += frame.accepted_drafts
 			prop_sum += frame.proposed_drafts
 			rew_sum += frame.rewound_toks
+			if first_tok_seen && emitted_cnt > last_live_emitted {
+				now_live_ns := time.sys_mono_now()
+				if now_live_ns >= last_live_metric_ns && now_live_ns - last_live_metric_ns >= u64(250_000_000) {
+					win_s := f64(now_live_ns - last_live_metric_ns) / 1e9
+					win_tps := if win_s > 0.0 { f64(emitted_cnt - last_live_emitted) / win_s } else { 0.0 }
+					live_dec_ms := f64(now_live_ns - t_dec_start) / 1e6
+					h.metrics.mu.@lock()
+					h.metrics.last_decode_tokens = emitted_cnt
+					h.metrics.last_decode_ms = live_dec_ms
+					h.metrics.last_decode_tps = win_tps
+					h.metrics.mu.unlock()
+					last_live_metric_ns = now_live_ns
+					last_live_emitted = emitted_cnt
+				}
+			}
 			if params.max_tokens > 0 && emitted_cnt >= params.max_tokens {
 				capped = true
 				if !cancel_sent {
@@ -1411,6 +1437,8 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		}
 	} else if via_owner && job_id >= 0 {
 		mut first_tok_seen := false
+		mut last_live_metric_ns := t_dec_start
+		mut last_live_emitted := 0
 		mut capped := false
 		tok_cp := h.tok
 		detok := fn [tok_cp] (toks []u32) string {
@@ -1490,8 +1518,17 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 			}
 			if frame.new_tokens.len > 0 && !first_tok_seen {
 				first_tok_seen = true
-				ttft_ms = f64(time.sys_mono_now() - t_start) / 1e6
-				t_dec_start = time.sys_mono_now()
+				first_ns := time.sys_mono_now()
+				ttft_ms = f64(first_ns - t_start) / 1e6
+				t_dec_start = first_ns
+				last_live_metric_ns = first_ns
+				last_live_emitted = 0
+				h.metrics.mu.@lock()
+				h.metrics.last_prefill_tokens = prompt_ids.len
+				h.metrics.last_prefill_ms = ttft_ms
+				h.metrics.last_prefill_tps = if ttft_ms > 0.0 { f64(prompt_ids.len) / (ttft_ms / 1000.0) } else { 0.0 }
+				h.metrics.last_ttft_ms = ttft_ms
+				h.metrics.mu.unlock()
 			}
 			fo := dec.on_step(frame, detok)
 			if fo.error_msg.len > 0 {
@@ -1537,6 +1574,21 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 			emitted_cnt += frame.new_tokens.len
 			acc_sum += frame.accepted_drafts
 			prop_sum += frame.proposed_drafts
+			if first_tok_seen && emitted_cnt > last_live_emitted {
+				now_live_ns := time.sys_mono_now()
+				if now_live_ns >= last_live_metric_ns && now_live_ns - last_live_metric_ns >= u64(250_000_000) {
+					win_s := f64(now_live_ns - last_live_metric_ns) / 1e9
+					win_tps := if win_s > 0.0 { f64(emitted_cnt - last_live_emitted) / win_s } else { 0.0 }
+					live_dec_ms := f64(now_live_ns - t_dec_start) / 1e6
+					h.metrics.mu.@lock()
+					h.metrics.last_decode_tokens = emitted_cnt
+					h.metrics.last_decode_ms = live_dec_ms
+					h.metrics.last_decode_tps = win_tps
+					h.metrics.mu.unlock()
+					last_live_metric_ns = now_live_ns
+					last_live_emitted = emitted_cnt
+				}
+			}
 			if params.max_tokens > 0 && emitted_cnt >= params.max_tokens {
 				capped = true
 				if !cancel_sent {
