@@ -108,3 +108,19 @@ pub fn lm_head_chunk_rows(remaining int, chunk_cap int) int
 {
 	return if remaining < chunk_cap { remaining } else { chunk_cap }
 }
+
+pub fn clamp_template_extrap_width(want int, max_draft int) int
+	requires want >= 0, want <= 4096, max_draft >= 0, max_draft <= 4096
+	ensures result >= 0, result <= 511, result <= max_draft
+{
+	cap := if max_draft > 511 { 511 } else { max_draft }
+	return if want < cap { want } else { cap }
+}
+
+pub fn template_digit_buf_bound(n_digits int, pad_width int) int
+	requires n_digits >= 1, n_digits <= 20, pad_width >= 0, pad_width <= 24
+	ensures result >= 1, result <= 24
+{
+	w := if pad_width > n_digits { pad_width } else { n_digits }
+	return if w > 24 { 24 } else { w }
+}

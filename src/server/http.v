@@ -880,6 +880,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	lane_admission.configure_lane('inference', lane_cap, false)
 
 	mut sched := scheduler.new_scheduler(cfg_store, store_ptr, pt)
+	if vocab_strs.len > 0 {
+		sched.set_digit_vocab_map(draft.build_digit_vocab_map_from_vocab_strs(vocab_strs))
+	}
 	sched.gdn_milestones.attach_disk_tier(disk_ptr)
 	if opts.model != unsafe { nil } {
 		// Registry 1.3b: clamp pure-prefill batch rows to the named streams

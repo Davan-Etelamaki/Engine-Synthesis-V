@@ -1505,3 +1505,71 @@ fn test_warm_prefix_hit_reserved_pages_preserves_drafting() {
 	sched.clear_forward_fn()
 	assert seen_draft == 7
 }
+
+fn test_scheduler_template_extrapolator_live_dispatch() {
+	scfg := config.RuntimeConfig{
+		page_size:             256
+		max_batch_size:        4
+		max_seq_len:           4096
+		chunk_size:            256
+		draft_mode:            'dflash'
+		draft_tokens:          8
+		mtp_draft_tokens:      7
+		hybrid_tokens:         7
+		replay_max_tokens:     511
+		suffix_replay_enabled: true
+	}
+	mut store := draft.new_mmap_store('', 1024)
+	mut pt := kv.new_page_table(64, 256, true, true)
+	mut cs := config.new_config_store(scfg)
+	mut sched := scheduler.new_scheduler(cs, &store, &pt)
+	mut vstrs := []string{len: 64, init: ''}
+	for d in 0 .. 10 {
+		vstrs[15 + d] = ('0'[0] + u8(d)).ascii_str()
+	}
+	vstrs[10] = '\n'
+	vstrs[11] = '-'
+	vstrs[12] = '#'
+	vstrs[30] = '  <rect x="'
+	vstrs[31] = '" y="'
+	vstrs[32] = '" width="'
+	vstrs[33] = '" height="'
+	vstrs[34] = '"/>'
+	dmap := draft.build_digit_vocab_map_from_vocab_strs(vstrs)
+	assert dmap.ready
+	sched.set_digit_vocab_map(dmap)
+
+	// 3 repeating <rect> lines with x=10, 20, 30 -> predicts x=40, 50, ...
+	mut prompt := []u32{}
+	for x_tens in [1, 2, 3] {
+		prompt << [u32(30), u32(15 + x_tens), u32(15), u32(31), u32(16), u32(15), u32(32), u32(19),
+			u32(15), u32(33), u32(17), u32(15), u32(34), u32(10)]
+	}
+	_ := sched.submit_request_at_with_cfg(scheduler.SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 256
+	}, -1, true, scfg) or { panic(err) }
+	sched.jobs[0].prompt_left = 0
+	sched.jobs[0].is_generating = true
+	sched.jobs[0].seq_len = prompt.len
+	// DFlash agrees on opening skeleton tokens [30, 19] ('  <rect x="4')
+	sched.jobs[0].last_mtp_tokens = [u32(30), u32(19), u32(15), u32(31), u32(16), u32(15), u32(32)]
+
+	mut seen_draft := 0
+	seen_p := &seen_draft
+	sched.set_forward_fn(fn [seen_p] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		unsafe {
+			*seen_p = inp.draft_tokens.len
+		}
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: inp.draft_tokens.len
+			next_token:     u32(30)
+			finished:       false
+		}
+	})
+	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	sched.clear_forward_fn()
+	assert seen_draft >= 14
+	assert sched.template_hits == 1
+	assert sched.jobs[0].tpl_extrap.streak == 1
+}

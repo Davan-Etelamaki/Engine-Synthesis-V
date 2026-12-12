@@ -114,3 +114,15 @@ fn test_lm_head_chunk_rows() {
 	assert lm_head_chunk_rows(65536, 1) == 1
 	assert lm_head_chunk_rows(65536, 65536) == 65536
 }
+
+fn test_template_extrap_contracts() {
+	assert clamp_template_extrap_width(0, 255) == 0
+	assert clamp_template_extrap_width(64, 255) == 64
+	assert clamp_template_extrap_width(1024, 511) == 511
+	assert clamp_template_extrap_width(1024, 4096) == 511
+	assert clamp_template_extrap_width(128, 31) == 31
+	assert template_digit_buf_bound(1, 0) == 1
+	assert template_digit_buf_bound(2, 4) == 4
+	assert template_digit_buf_bound(10, 2) == 10
+	assert template_digit_buf_bound(20, 24) == 24
+}

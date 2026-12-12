@@ -143,10 +143,11 @@ pub type ForwardBatchFn = fn (inputs []ForwardVerifyInput) ![]ForwardVerifyOutpu
 
 struct DecodePrep {
 mut:
-	idx          int
-	draft_tokens []u32
-	used_replay  bool
-	draft_source draft.DraftSource
+	idx           int
+	draft_tokens  []u32
+	used_replay   bool
+	used_template bool
+	draft_source  draft.DraftSource
 	proposed     int
 	matched      int
 	use_partial  bool
@@ -175,6 +176,7 @@ pub mut:
 	bandit            draft.ReplayBandit
 	suffix_idx        draft.SuffixIndex
 	sam               draft.ReplaySAM
+	tpl_extrap        draft.TemplateExtrapolator
 	gdn_state         kv.GdnSlotState
 	gdn_slot          int = -1
 	page_ids          []int
@@ -426,6 +428,12 @@ pub mut:
 	decode_age_steps      int
 	cohort_prefill_yields u64
 	counterfactual_evals  u64
+	digit_vocab_map       draft.DigitVocabMap
+	template_hits         u64
+}
+
+pub fn (mut s Scheduler) set_digit_vocab_map(m draft.DigitVocabMap) {
+	s.digit_vocab_map = m
 }
 
 fn (mut s Scheduler) enqueue_pending_disk_persist(nch u64, ckpt_id int, page_ids []int, chashes []u64) {
@@ -2022,6 +2030,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		// Decode phase: propose -> merge -> speculative KV/GDN advance -> verify -> accept/rewind
 		mut draft_tokens := []u32{}
 		mut used_replay := false
+		mut used_template := false
 		mut draft_source := draft.DraftSource.none
 		mut job_bypass_mtp := false
 		mut replay_matched := 0
@@ -2167,6 +2176,14 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			draft_tokens = merged.tokens
 			used_replay = merged.used_replay
 			draft_source = merged.source
+			if (!used_replay || (j.bandit.full_copy_streak == 0 && !sticky_relock && replay_matched < 24))
+				&& s.digit_vocab_map.ready && cfg.suffix_replay_enabled {
+				tpl_draft := j.tpl_extrap.try_propose_gated(j.tokens, &s.digit_vocab_map, mtp_cand, eff_replay_max)
+				if tpl_draft.len > 0 {
+					draft_tokens, used_replay, used_template, draft_source = tpl_draft.clone(), true, true, .replay
+					s.template_hits++
+				}
+			}
 			if sm.draft.len == 0 && gs_cand.len == 0 && draft_tokens.len == 0 {
 				st_cand := s.suffix_drafter.draft(j.tokens, cfg.hybrid_tokens, 0.5)
 				if st_cand.len > 0 {
@@ -2277,10 +2294,11 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		eligible := s.forward_batch_fn != none && proposed == 0 && j.loop_passes == 1
 			&& !use_partial
 		preps << DecodePrep{
-			idx: idx
-			draft_tokens: draft_tokens
-			used_replay: used_replay
-			draft_source: draft_source
+			idx:           idx
+			draft_tokens:  draft_tokens
+			used_replay:   used_replay
+			used_template: used_template
+			draft_source:  draft_source
 			proposed: proposed
 			matched: replay_matched
 			use_partial: use_partial
@@ -2474,11 +2492,15 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				j.adapt_bypass_steps = 8
 			}
 			if used_replay {
-				j.bandit.observe(rcfg, proposed, accepted)
-				follow_adv := kept_drafts + if kept_bonus { 1 } else { 0 }
-				j.sam.commit_follow(follow_adv)
-				if j.temperature != 0 {
-					s.spec_ctrl.observe_suffix(p.matched, proposed, accepted)
+				if p.used_template {
+					j.tpl_extrap.observe(proposed, accepted, eff_replay_max)
+				} else {
+					j.bandit.observe(rcfg, proposed, accepted)
+					follow_adv := kept_drafts + if kept_bonus { 1 } else { 0 }
+					j.sam.commit_follow(follow_adv)
+					if j.temperature != 0 {
+						s.spec_ctrl.observe_suffix(p.matched, proposed, accepted)
+					}
 				}
 			} else {
 				j.bandit.reset_non_replay(cfg.hybrid_tokens)
