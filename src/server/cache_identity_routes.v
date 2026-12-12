@@ -449,7 +449,11 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 	for t in compacted {
 		out_msgs << '{"role":${jstr(t.role)},"content":${jstr(t.content)},"tokens":${t.tokens}}'
 	}
-	body := '{"ok":true,"compacted":${plan.should_compact},"used_idle_summary":${used_idle},"watermark_tokens":${plan.watermark_tokens},"compacted_tokens":${plan.compacted_tokens},"kept_prefix_tokens":${plan.kept_prefix_tokens},"kept_tail_tokens":${plan.kept_tail_tokens},"kv_preserved_prefix_pages":${plan.kv_preserved_prefix_pages},"reason":${jstr(plan.reason)},"messages":[${out_msgs.join(',')}]}'
+	eff_ctx_len := if max_ctx > 0 { max_ctx } else { cfg.max_seq_len }
+	req_reply_toks := (m['max_tokens'] or { json2.Any(256) }).int()
+	eff_reply_toks, _ := clamp_or_reject_context_overflow(plan.compacted_tokens, req_reply_toks,
+		eff_ctx_len, 1, mode == 'auto')
+	body := '{"ok":true,"compacted":${plan.should_compact},"used_idle_summary":${used_idle},"watermark_tokens":${plan.watermark_tokens},"compacted_tokens":${plan.compacted_tokens},"effective_max_tokens":${eff_reply_toks},"kept_prefix_tokens":${plan.kept_prefix_tokens},"kept_tail_tokens":${plan.kept_tail_tokens},"kv_preserved_prefix_pages":${plan.kv_preserved_prefix_pages},"reason":${jstr(plan.reason)},"messages":[${out_msgs.join(',')}]}'
 	return json_resp(.ok, body)
 }
 

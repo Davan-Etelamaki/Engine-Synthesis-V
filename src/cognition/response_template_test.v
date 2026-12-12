@@ -1076,3 +1076,52 @@ fn test_xml_fast_forward_never_duplicates_pre_emitted_parameter_tag() {
 	assert ff3 == ''
 	assert !c3.active
 }
+
+fn test_xml_partial_param_close_tag_does_not_panic_and_closes_cleanly() {
+	tools_json := '[{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}]'
+
+	// Case 1: Partial `</parameter` arrives without `>` first, then `>` arrives next.
+	mut c1 := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	c1.attach_relational_constraints([
+		RelationalConstraint{
+			target_field: '_unused'
+			kind:         .const_val
+			literal:      'x'
+		},
+	])
+	assert c1.on_text_emitted('<tool_call>\n<function=write_file>') == 'write_file'
+	assert c1.next_fast_forward_chunk() == '\n<parameter=path>\n'
+	assert c1.awaiting_value
+
+	c1.advance_after_model_token('/tmp/demo_sort.py\n</parameter')
+	assert c1.awaiting_value
+	assert 'path' !in c1.emitted_fields
+
+	c1.advance_after_model_token('>')
+	assert !c1.awaiting_value
+	assert 'path' in c1.emitted_fields
+	assert c1.factorspec.recorded_values['path'] == '/tmp/demo_sort.py'
+	ff_next := c1.next_fast_forward_chunk()
+	assert ff_next == '\n<parameter=content>\n'
+
+	// Case 2: Full close tag plus next parameter open tag in a single chunk.
+	mut c2 := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	c2.attach_relational_constraints([
+		RelationalConstraint{
+			target_field: '_unused'
+			kind:         .const_val
+			literal:      'x'
+		},
+	])
+	assert c2.on_text_emitted('<tool_call>\n<function=write_file>') == 'write_file'
+	assert c2.next_fast_forward_chunk() == '\n<parameter=path>\n'
+	assert c2.awaiting_value
+
+	c2.advance_after_model_token('/tmp/demo_sort.py\n</parameter>\n<parameter=content>')
+	assert !c2.awaiting_value
+	assert 'path' in c2.emitted_fields
+	assert c2.factorspec.recorded_values['path'] == '/tmp/demo_sort.py'
+	ff2 := c2.next_fast_forward_chunk()
+	assert ff2 == '\n'
+	assert c2.awaiting_value
+}

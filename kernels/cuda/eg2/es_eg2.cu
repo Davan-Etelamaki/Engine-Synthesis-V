@@ -9,6 +9,7 @@
 //   - es_eg2_mean_pool_l2_f32: masked mean-pool + linear projection (768x512) + L2 normalize
 // Targets: sm_87, sm_89, sm_120 (pure FP32 + cuBLAS + standard CUDA math/shuffles).
 
+#include "es_kernels/eg2.h"
 #include "gemv/gemv_common.cuh"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>

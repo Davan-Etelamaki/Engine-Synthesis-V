@@ -193,31 +193,28 @@ __global__ void gemv_dense_bf16_kernel(
     int32_t k_dim,
     int32_t n_dim)
 {
-    const int col = blockIdx.x;
+    const int col = blockIdx.x * 8 + threadIdx.y;
     const int row = blockIdx.y;
     if (col >= n_dim || row >= rows) return;
     const __nv_bfloat16* xr = x + (size_t)row * k_dim;
     const __nv_bfloat16* wr = w + (size_t)col * k_dim;
     float acc = 0.0f;
     if ((((uintptr_t)xr | (uintptr_t)wr) & 15) == 0 && (k_dim & 7) == 0) {
-        const uint4* x4 = reinterpret_cast<const uint4*>(xr);
-        const uint4* w4 = reinterpret_cast<const uint4*>(wr);
+        const int4* x4 = reinterpret_cast<const int4*>(xr);
+        const int4* w4 = reinterpret_cast<const int4*>(wr);
         const int k8 = k_dim >> 3;
         for (int i = threadIdx.x; i < k8; i += 32) {
-            uint4 xv = x4[i];
-            uint4 wv = __ldcs(w4 + i);
-            float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
-            float2 b0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
-            float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
-            float2 b1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
-            float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
-            float2 b2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
-            float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
-            float2 b3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
-            acc = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, acc));
-            acc = fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, acc));
-            acc = fmaf(a2.x, b2.x, fmaf(a2.y, b2.y, acc));
-            acc = fmaf(a3.x, b3.x, fmaf(a3.y, b3.y, acc));
+            const int4 xv = x4[i];
+            const int4 wv = __ldcs(w4 + i);
+            const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 xf = __bfloat1622float2(xp[j]);
+                const float2 wf = __bfloat1622float2(wp[j]);
+                acc = fmaf(xf.x, wf.x, acc);
+                acc = fmaf(xf.y, wf.y, acc);
+            }
         }
     } else {
         for (int k = threadIdx.x; k < k_dim; k += 32) {
@@ -244,7 +241,7 @@ es_status_t es_gemv_dense(
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
     if (dtype == 1) {
-        if (rows >= 16) {
+        if (rows >= 2) {
             cublasHandle_t cublas_h = es_internal::get_es_cublas_handle(cu_stream);
             if (cublas_h) {
                 const float alpha = 1.0f;
@@ -263,7 +260,9 @@ es_status_t es_gemv_dense(
                 if (cst == CUBLAS_STATUS_SUCCESS) return ES_OK;
             }
         }
-        gemv_dense_bf16_kernel<<<dim3((unsigned)n_dim, (unsigned)rows, 1), 32, 0, cu_stream>>>(
+        dim3 block(32, 8, 1);
+        dim3 grid((unsigned)((n_dim + 7) / 8), (unsigned)rows, 1);
+        gemv_dense_bf16_kernel<<<grid, block, 0, cu_stream>>>(
             (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y,
             rows, k_dim, n_dim);
         cudaError_t err = cudaGetLastError();

@@ -969,11 +969,11 @@ pub fn (c &HsCache) has_block(layer_idx int, block_id int) bool {
 }
 
 pub fn (mut c HsCache) restore_block(layer_idx int, block_id int) ![]f32 {
-	key := hs_cache_key(layer_idx, block_id)
-	if key !in c.entries {
+	if !c.has_block(layer_idx, block_id) {
 		c.total_misses++
 		return error('HsCache miss for layer=${layer_idx} block=${block_id}')
 	}
+	key := hs_cache_key(layer_idx, block_id)
 	c.entries[key].restore_hits++
 	c.total_restores++
 	return c.entries[key].hidden.clone()

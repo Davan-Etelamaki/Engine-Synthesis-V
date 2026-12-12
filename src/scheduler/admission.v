@@ -126,7 +126,7 @@ pub:
 // rank_eviction_slot picks the best inactive, unpinned slot for reuse/eviction:
 // 1) exact prefix_hash match (warm prefix-affinity reuse), else
 // 2) coldest LRU (smallest last_used_step). Returns -1 if no slot is eligible.
-pub fn rank_eviction_slot(entries []SlotAffinityEntry, incoming_prefix_hash u64) int {
+fn rank_eviction_slot(entries []SlotAffinityEntry, incoming_prefix_hash u64) int {
 	mut best_match_slot := -1
 	mut best_match_step := u64(0)
 	mut coldest_slot := -1

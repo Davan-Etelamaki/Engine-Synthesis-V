@@ -701,6 +701,9 @@ pub fn pair_rank_table_from_map(pair_merges map[u64]u64, dense_prefix int) !Pair
 			merged_id: u32(v & 0xffffffff)
 		}
 	}
+	if dense_prefix == default_dense_prefix {
+		return new_pair_rank_table(entries)
+	}
 	return new_pair_rank_table_with_dense(entries, dense_prefix)
 }
 

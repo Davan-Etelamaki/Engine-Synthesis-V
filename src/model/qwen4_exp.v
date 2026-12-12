@@ -712,6 +712,8 @@ pub mut:
 	green_decode_stream  voidptr
 	green_prefill_stream voidptr
 	green_ctx_active     bool
+	ssm_l2_pinned        bool = true
+	ssm_l2_dwell         int
 	d_spec_bucket        &i32 = unsafe { nil }
 	d_spec_conf          &f32 = unsafe { nil }
 	d_screen_ids         &i32 = unsafe { nil }
@@ -951,7 +953,10 @@ pub fn build_qwen4_exp(cfg config.RuntimeConfig, manifest loader.ModelManifest, 
 	cuda.set_sealkv_max_splits(config.effective_sealkv_max_splits(eff_cfg))
 	arch_reg := new_default_arch_registry()
 	active_arch := arch_reg.resolve_by_hf_arch(manifest.cfg.model_type) or {
-		arch_reg.families[0]
+		arch_reg.resolve_by_gguf_arch(manifest.cfg.arch) or {
+			fams := arch_reg.list_families()
+			if fams.len > 0 { fams[0] } else { ArchFamilyDescriptor{} }
+		}
 	}
 	vision_tower := detect_vision_tower_family(manifest.cfg.model_type, []string{})
 	loop_passes_eff := if cfg.loop_passes > 1 { cfg.loop_passes } else { 1 }

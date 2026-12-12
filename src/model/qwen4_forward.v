@@ -93,7 +93,16 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		m.prof.active = false
 	}
 	if !batch.dry_run {
-		m.apply_l2_persist_mode(!batch.is_prefill)
+		if batch.is_prefill {
+			m.ssm_l2_pinned = false
+			m.ssm_l2_dwell = 0
+			m.apply_l2_persist_mode(false)
+		} else {
+			next_pin, next_dwell := should_pin_ssm_l2(bsz, m.ssm_l2_pinned, m.ssm_l2_dwell)
+			m.ssm_l2_pinned = next_pin
+			m.ssm_l2_dwell = next_dwell
+			m.apply_l2_persist_mode(next_pin)
+		}
 		seq0 := if batch.seq_lens.len > 0 { int(batch.seq_lens[0]) } else { rows }
 		m.ext_step_dispatch(rows, seq0, batch.is_prefill, batch.dry_run)
 		m.codec_sealkv_step_dispatch(rows, seq0, batch.is_prefill, batch.dry_run)
@@ -1416,7 +1425,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	}
 	if !batch.dry_run && m.dflash_ready() && (batch.is_prefill || !batch.staged_gdn) && bsz <= dflash_max_batch {
 		if !m.dflash.scratch_ready || m.dflash.scratch_bsz < bsz {
-			m.dflash.ensure_runtime_buffers(m.cfg.max_batch_size, dflash_max_batch)!
+			m.ensure_dflash_runtime_buffers()!
 		}
 		cap := if m.dflash.tap_cap_rows > 0 { m.dflash.tap_cap_rows } else { dflash_max_batch * 8 }
 		mut eff_new := if bsz == 1 { rows } else { batch.extra_tokens }

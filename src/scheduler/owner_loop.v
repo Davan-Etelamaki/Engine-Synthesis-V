@@ -196,6 +196,7 @@ mut:
 	ecu_last_action substrate.EcuAction
 	// Double-buffered overlap scheduler (D8-01) and pre-admission cancel set (D8-04).
 	overlap          OverlapScheduler
+	wiring           &SpecKvWiringState = unsafe { nil }
 	cancelled_wait   map[int]bool
 	ctrl_jobs_total  i64 // atomic counter
 	// unsafe: `sched` points at the Scheduler owned by the server thread
@@ -243,6 +244,7 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	o.checkpointed = map[int]bool{}
 	o.cancelled_wait = map[int]bool{}
 	o.overlap = new_overlap_scheduler()
+	o.wiring = new_spec_kv_wiring_state()
 	o.mode = mode
 	// R-3 integration (launch cut §2/1.4(c)): the spine admits through C's
 	// page-budget preflight bridge. my_admission fails open to default_admit
@@ -340,7 +342,7 @@ pub fn (o &OwnerLoop) step_index() int {
 	return int(stdatomic.load_i64(&o.step_no))
 }
 
-pub fn (o &OwnerLoop) overlap_stats() OverlapStats {
+fn (o &OwnerLoop) overlap_stats() OverlapStats {
 	return o.overlap.stats()
 }
 
@@ -611,6 +613,7 @@ fn (mut o OwnerLoop) run() {
 			o.cancelled_wait.clear()
 		}
 		ctx := o.build_step_ctx()
+		o.wiring.on_step_boundary(cur_step_pre, ctx.cfg.page_size, unsafe { o.sched.jobs.len })
 		// 3. Admission at the step boundary (§2 seam).
 		admitted := o.admit_fn(&ctx)
 		if admitted.len > 0 {
@@ -671,6 +674,7 @@ fn (mut o OwnerLoop) run() {
 		}
 		_ = o.overlap.prepare_next(ctx.step_index, stage_pre, stage_dec,
 			draft_width_ceiling(&ctx, unsafe { o.sched }), ctx.cfg.mtp_draft_tokens > 0, acc_rate)
+		o.wiring.on_stage_batch(ctx.step_index, stage_pre.len, stage_dec.len, acc_rate)
 		// 4. Drive exactly one step using the boundary's single config snapshot.
 		outs := unsafe { o.sched.step_batch_with_cfg(ctx.cfg) } or { []StepOutput{} }
 		_ = o.overlap.commit_and_swap()
@@ -679,7 +683,8 @@ fn (mut o OwnerLoop) run() {
 		}
 		// 5. Distribute frames non-blockingly to per-job out-channels; retire
 		//    finished jobs (owner-side close, I3).
-		cur_step := int(stdatomic.load_i64(&o.step_no))
+		cur_step := o.step_index()
+		o.wiring.on_step_outputs(cur_step, outs)
 		for out in outs {
 			mut fr := out
 			fr.step_index = cur_step
@@ -876,8 +881,8 @@ fn (mut o OwnerLoop) build_step_ctx() StepCtx {
 		}
 	}
 	return StepCtx{
-		step_index:   int(stdatomic.load_i64(&o.step_no))
-		sched_mode:   o.mode
+		step_index:   o.step_index()
+		sched_mode:   o.sched_mode()
 		max_batch:    max_b
 		page_budget:  o.page_budget_snapshot()
 		waiting_fifo: o.waiting.clone()

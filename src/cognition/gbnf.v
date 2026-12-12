@@ -443,6 +443,10 @@ fn (mut p GbnfParser) parse_alternation(in_group bool) ![][]GbnfElem {
 }
 
 pub fn parse_gbnf(src string) !GbnfGrammar {
+	vres := validate_ebnf_grammar(src, GrammarLimits{})
+	if !vres.ok {
+		return error('gbnf: ${vres.err.message}')
+	}
 	mut p := GbnfParser{
 		src:      src
 		rules:    []GbnfRule{}
@@ -809,7 +813,7 @@ pub fn (g &GbnfGrammar) preview_draft_tokens(st GbnfState, draft_ids []int, voca
 // Multi-row forked speculative grammar preview: evaluates multiple candidate draft
 // branches from the same grammar state `st` and returns the accepted prefix length
 // for each branch.
-pub fn (g &GbnfGrammar) preview_draft_branches(st GbnfState, branches [][]int, vocab_strs []string) []int {
+fn (g &GbnfGrammar) preview_draft_branches(st GbnfState, branches [][]int, vocab_strs []string) []int {
 	mut out := []int{cap: branches.len}
 	for br in branches {
 		acc, _ := g.preview_draft_tokens(st, br, vocab_strs)
@@ -884,7 +888,7 @@ pub:
 // Extract sorted allowed token IDs from a packed 32-bit bitmask.
 // Early-exits into full-vocab bitmask mode as soon as more than
 // `narrow_grammar_max_allowed` (4096) tokens are admissible.
-pub fn extract_narrow_allowed_ids(mask_words []u32, vocab_size int) NarrowGrammarState {
+fn extract_narrow_allowed_ids(mask_words []u32, vocab_size int) NarrowGrammarState {
 	if vocab_size <= 0 || mask_words.len == 0 {
 		return NarrowGrammarState{
 			use_narrow:  false
@@ -940,7 +944,7 @@ pub fn extract_narrow_allowed_ids(mask_words []u32, vocab_size int) NarrowGramma
 
 // Compute narrow allowed token IDs directly from a GBNF grammar state using
 // first-byte prefiltering and early-exit above `narrow_grammar_max_allowed`.
-pub fn (g &GbnfGrammar) narrow_allowed_ids(st GbnfState, vocab_strs []string, eos_id int) NarrowGrammarState {
+fn (g &GbnfGrammar) narrow_allowed_ids(st GbnfState, vocab_strs []string, eos_id int) NarrowGrammarState {
 	vocab_size := vocab_strs.len
 	if vocab_size <= 0 {
 		return NarrowGrammarState{
@@ -997,7 +1001,7 @@ pub fn (g &GbnfGrammar) narrow_allowed_ids(st GbnfState, vocab_strs []string, eo
 
 // Gather only the admissible logits (`<= 4096`) instead of scanning/masking
 // the full vocabulary.
-pub fn narrow_gather_logits(full_logits []f32, allowed_ids []int) []f32 {
+fn narrow_gather_logits(full_logits []f32, allowed_ids []int) []f32 {
 	mut out := []f32{len: allowed_ids.len}
 	for i, tid in allowed_ids {
 		if tid >= 0 && tid < full_logits.len {
@@ -1041,7 +1045,7 @@ struct NarrowCand {
 // Narrow-state exact FP64 softmax + top_k / min_p / top_p nucleus sampler over
 // `<= 4096` gathered logits. Matches full-vocab `-inf` bitmask sampling to FP64
 // machine precision while touching only `ns.allowed_ids.len` elements.
-pub fn narrow_sample_softmax(full_logits []f32, ns NarrowGrammarState, temperature f32, top_p f32, top_k int, min_p f32, u01 f64) (int, f64) {
+fn narrow_sample_softmax(full_logits []f32, ns NarrowGrammarState, temperature f32, top_p f32, top_k int, min_p f32, u01 f64) (int, f64) {
 	if !ns.use_narrow || ns.allowed_ids.len == 0 {
 		return -1, 0.0
 	}

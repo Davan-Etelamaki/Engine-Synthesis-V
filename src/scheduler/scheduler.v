@@ -554,7 +554,17 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 		panic('rider: DraftSource enum order drifted from metric src_labels (expected none,replay,gs_mtp_ride,mtp,ngram at 0..4)')
 	}
 	slot_cap := if cfg.max_batch_size > 0 { cfg.max_batch_size * 2 } else { 16 }
-	spec_max_w := if cfg.mtp_draft_tokens > 0 { cfg.mtp_draft_tokens } else { 8 }
+	has_dflash_cfg := cfg.draft_mode == 'dflash' || cfg.draft_model_dir.len > 0
+		|| cfg.dflash_model_dir.len > 0
+	mut spec_max_w := if cfg.mtp_draft_tokens > 0 { cfg.mtp_draft_tokens } else { 8 }
+	if cfg.draft_tokens > spec_max_w {
+		spec_max_w = cfg.draft_tokens
+	}
+	if has_dflash_cfg && spec_max_w < 8 {
+		spec_max_w = 8
+	}
+	mut ts := new_time_share_policy()
+	ts.window_cap = 0
 	return Scheduler{
 		cfg_store: cfg_store
 		jobs: []Job{}
@@ -566,17 +576,12 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 		recovery: recovery.new_recovery_manager('/tmp/es_quarantine')
 		ev_draft: draft.new_ev_draft_controller(cfg.replay_max_tokens, cfg.ev_draft_enabled)
 		smart_tree: draft.new_smart_tree_controller(cfg.spec_tree_enabled)
-		spec_ctrl: draft.new_spec_controller(spec_max_w, cfg.draft_model_dir.len > 0 || cfg.dflash_model_dir.len > 0, cfg.draft_mode != 'off')
+		spec_ctrl: draft.new_spec_controller(spec_max_w, has_dflash_cfg, cfg.draft_mode != 'off')
 		spec_pv: new_spec_pv_policy(cfg.sparse_spec_enabled)
 		suffix_drafter: draft.new_suffix_tree_drafter(draft.suffix_tree_max_depth, draft.suffix_tree_max_nodes)
 		adapt_k_enabled: cfg.spec_adapt_k
 		overlap: new_overlap_scheduler()
-		time_share: TimeSharePolicy{
-			enabled:      true
-			decode_share: 0.70
-			max_debt_ns:  200_000_000
-			window_cap:   0
-		}
+		time_share: ts
 		side_lane: new_side_lane_preemptor()
 		dispatch_guard: new_dispatch_guard(.blackwell_sm120)
 		stage_prof: substrate.new_stage_profiler(false)
@@ -606,7 +611,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 	}
 }
 
-pub fn (mut s Scheduler) apply_ecu_supervision(inp EcuInputSnapshot) EcuSupervisionVerdict {
+fn (mut s Scheduler) apply_ecu_supervision(inp EcuInputSnapshot) EcuSupervisionVerdict {
 	v := s.ecu_sup.evaluate(inp)
 	if s.ecu_sup.enabled {
 		s.ecu_chunk_scale = v.chunk_scale
@@ -615,7 +620,7 @@ pub fn (mut s Scheduler) apply_ecu_supervision(inp EcuInputSnapshot) EcuSupervis
 	return v
 }
 
-pub fn (mut s Scheduler) solve_placement_budget(c SolverConstraints) PlacementSolution {
+fn (mut s Scheduler) solve_placement_budget(c SolverConstraints) PlacementSolution {
 	sol := s.placement_solver.solve(c)
 	if s.placement_solver.enabled && sol.feasible {
 		if s.ecu_max_batch <= 0 || sol.optimal_batch < s.ecu_max_batch {
@@ -671,7 +676,7 @@ pub fn (mut s Scheduler) set_ev_draft_enabled(enabled bool) {
 	s.ev_draft.enabled = enabled
 }
 
-pub fn (mut s Scheduler) set_smart_tree_enabled(enabled bool) {
+fn (mut s Scheduler) set_smart_tree_enabled(enabled bool) {
 	s.smart_tree.enabled = enabled
 }
 
@@ -683,7 +688,7 @@ pub fn (mut s Scheduler) set_adapt_k_enabled(enabled bool) {
 	s.adapt_k_enabled = enabled
 }
 
-pub fn (mut s Scheduler) set_job_forced_draft(job_id int, toks []u32) {
+fn (mut s Scheduler) set_job_forced_draft(job_id int, toks []u32) {
 	for i := 0; i < s.jobs.len; i++ {
 		if s.jobs[i].id == job_id {
 			s.jobs[i].forced_draft_tokens = toks.clone()
@@ -1387,7 +1392,7 @@ fn (mut s Scheduler) release_job_resources(j Job) {
 	}
 }
 
-pub fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prompt int, utility_max_new int) !BorrowedSlotLease {
+fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prompt int, utility_max_new int) !BorrowedSlotLease {
 	for i := 0; i < s.jobs.len; i++ {
 		if !s.jobs[i].finished && !s.jobs[i].cancelled && !s.jobs[i].faulted
 			&& s.jobs[i].gdn_slot >= 0 {
@@ -1399,7 +1404,7 @@ pub fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prom
 	return error('no active job available for side-lane slot borrow')
 }
 
-pub fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
+fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
 	if !s.side_lane.active_lease.active {
 		return error('no active side-lane borrow lease')
 	}
@@ -2201,19 +2206,22 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			}
 			// SpeculationController online breakeven/width recommendation (deterministic when temp==0).
 			if draft_tokens.len > 0 && !used_replay {
-				has_lkp := sm.draft.len > 0 || gs_cand.len > 0
-				lkp_len := if sm.draft.len > gs_cand.len { sm.draft.len } else { gs_cand.len }
-				spec_dec := if j.temperature == 0 {
-					s.spec_ctrl.recommend_deterministic(dec_n, has_lkp, lkp_len)
-				} else {
-					s.spec_ctrl.recommend(dec_n, has_lkp, lkp_len)
-				}
-				if spec_dec.policy == .plain {
-					if draft_tokens.len > 1 {
-						draft_tokens = draft_tokens[..1]
+				dflash_mode := cfg.draft_mode == 'dflash'
+				if !dflash_mode || (s.spec_ctrl.has_dflash && s.spec_ctrl.observations >= 8) {
+					has_lkp := sm.draft.len > 0 || gs_cand.len > 0
+					lkp_len := if sm.draft.len > gs_cand.len { sm.draft.len } else { gs_cand.len }
+					spec_dec := if j.temperature == 0 {
+						s.spec_ctrl.recommend_deterministic(dec_n, has_lkp, lkp_len)
+					} else {
+						s.spec_ctrl.recommend(dec_n, has_lkp, lkp_len)
 					}
-				} else if spec_dec.draft_width > 0 && spec_dec.draft_width < draft_tokens.len {
-					draft_tokens = draft_tokens[..spec_dec.draft_width]
+					if spec_dec.policy == .plain {
+						if draft_tokens.len > 1 {
+							draft_tokens = draft_tokens[..1]
+						}
+					} else if spec_dec.draft_width > 0 && spec_dec.draft_width < draft_tokens.len {
+						draft_tokens = draft_tokens[..spec_dec.draft_width]
+					}
 				}
 			}
 			if s.ev_draft.enabled && draft_tokens.len > 0 && !used_replay {
@@ -2519,7 +2527,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			if j.temperature != 0 {
 				obs_policy := if used_replay {
 					draft.SpecPolicy.lookup
-				} else if s.spec_ctrl.has_dflash {
+				} else if cfg.draft_mode == 'dflash' || s.spec_ctrl.has_dflash {
 					draft.SpecPolicy.dflash
 				} else {
 					draft.SpecPolicy.mtp
@@ -2747,5 +2755,6 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_side_lane_borrows_total ${s.side_lane.borrows_total}\n')
 	sb.write_string('es_side_lane_restores_total ${s.side_lane.restores_total}\n')
 	sb.write_string('es_dispatch_guard_blocks_total ${s.dispatch_guard.blocks_total}\n')
+	sb.write_string('es_in_flight_prefixes ${s.active_in_flight_prefixes()}\n')
 	return sb.str()
 }

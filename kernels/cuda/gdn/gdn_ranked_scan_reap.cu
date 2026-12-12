@@ -1,4 +1,4 @@
-#include "es_kernels.h"
+#include "es_kernels/gdn.h"
 
 #include <cuda_runtime.h>
 #include <float.h>

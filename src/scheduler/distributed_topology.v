@@ -227,7 +227,7 @@ pub fn (link &TcpStageLink) sign_stage_frame(seq_ver u64, payload_hash string) s
 	return mac.hex()
 }
 
-pub fn (mut link TcpStageLink) verify_and_sync_peer(seq_ver u64, payload_hash string, mac_hex string) bool {
+fn (mut link TcpStageLink) verify_and_sync_peer(seq_ver u64, payload_hash string, mac_hex string) bool {
 	if link.hmac_secret.len == 0 {
 		return false
 	}
@@ -314,7 +314,7 @@ pub:
 	reason            string
 }
 
-pub fn evaluate_nvme_p2pdma(cfg NvmeP2pDmaConfig, vram_offset u64, size_bytes u64) P2pDmaVerdict {
+fn evaluate_nvme_p2pdma(cfg NvmeP2pDmaConfig, vram_offset u64, size_bytes u64) P2pDmaVerdict {
 	if size_bytes == 0 {
 		return P2pDmaVerdict{ use_direct_p2pdma: false, path: 'host_bounce_fallback', reason: 'zero_size' }
 	}
@@ -417,7 +417,7 @@ pub:
 	backend_label     string
 }
 
-pub fn (mut re ReplicaEngine) route_request(prefix_hash u64) ReplicaRouteDecision {
+fn (mut re ReplicaEngine) route_request(prefix_hash u64) ReplicaRouteDecision {
 	// 1) Prefer healthy replica with warm prefix_hash and lowest active load.
 	mut best_warm := -1
 	mut best_warm_load := 1_000_000_000
@@ -471,7 +471,7 @@ pub fn (mut re ReplicaEngine) route_request(prefix_hash u64) ReplicaRouteDecisio
 	}
 }
 
-pub fn (mut re ReplicaEngine) mark_fault_and_auto_heal(replica_id int) bool {
+fn (mut re ReplicaEngine) mark_fault_and_auto_heal(replica_id int) bool {
 	for i := 0; i < re.replicas.len; i++ {
 		if re.replicas[i].replica_id == replica_id {
 			re.replicas[i].healthy = false
@@ -505,7 +505,7 @@ pub:
 	transport           KvHandoffTransport
 }
 
-pub fn evaluate_1p1d_break_even(prompt_tokens int, kv_bytes_per_token u64, transport KvHandoffTransport, decode_interference_ms_per_1k f64) DisaggBreakEven {
+fn evaluate_1p1d_break_even(prompt_tokens int, kv_bytes_per_token u64, transport KvHandoffTransport, decode_interference_ms_per_1k f64) DisaggBreakEven {
 	bw_gbps := match transport {
 		.shm_split_engine { 48.0 }
 		.rdma_rocev2_qwen4 { 25.0 } // 200GbE RoCEv2
@@ -587,7 +587,7 @@ pub:
 	reason          string
 }
 
-pub fn assess_model_fit(weights_mb u64, kv_min_mb u64, scratch_mb u64, vram_total_mb u64, vram_reserve_mb u64, host_ram_avail_mb u64) ModelFitAssessment {
+fn assess_model_fit(weights_mb u64, kv_min_mb u64, scratch_mb u64, vram_total_mb u64, vram_reserve_mb u64, host_ram_avail_mb u64) ModelFitAssessment {
 	req := weights_mb + kv_min_mb + scratch_mb
 	avail := if vram_total_mb > vram_reserve_mb { vram_total_mb - vram_reserve_mb } else { u64(0) }
 	if req <= avail {
@@ -658,7 +658,7 @@ pub fn new_residency_controller(vram_total_mb u64, vram_reserve_mb u64) Residenc
 	}
 }
 
-pub fn (mut rc ResidencyController) register_model(slot ResidentModelSlot) {
+fn (mut rc ResidencyController) register_model(slot ResidentModelSlot) {
 	for i := 0; i < rc.slots.len; i++ {
 		if rc.slots[i].model_id == slot.model_id {
 			rc.slots[i] = slot
@@ -673,7 +673,7 @@ pub fn (mut rc ResidencyController) register_model(slot ResidentModelSlot) {
 
 // hot_swap switches the active model atomically without dropping in-flight
 // requests on the outgoing model slot.
-pub fn (mut rc ResidencyController) hot_swap(target_model_id string, now_sec i64) bool {
+fn (mut rc ResidencyController) hot_swap(target_model_id string, now_sec i64) bool {
 	for i := 0; i < rc.slots.len; i++ {
 		if rc.slots[i].model_id == target_model_id && rc.slots[i].loaded {
 			rc.active_model_id = target_model_id
@@ -687,7 +687,7 @@ pub fn (mut rc ResidencyController) hot_swap(target_model_id string, now_sec i64
 
 // resize_vram_reserve_live updates vram_reserve_mb without draining active
 // requests, rejecting only if the new reserve would collide with resident weights.
-pub fn (mut rc ResidencyController) resize_vram_reserve_live(new_reserve_mb u64) bool {
+fn (mut rc ResidencyController) resize_vram_reserve_live(new_reserve_mb u64) bool {
 	mut used := u64(0)
 	for s in rc.slots {
 		if s.loaded {
@@ -702,7 +702,7 @@ pub fn (mut rc ResidencyController) resize_vram_reserve_live(new_reserve_mb u64)
 }
 
 // evict_idle_models unloads inactive, non-active models whose idle time exceeds idle_unload_sec.
-pub fn (mut rc ResidencyController) evict_idle_models(now_sec i64) []string {
+fn (mut rc ResidencyController) evict_idle_models(now_sec i64) []string {
 	mut unloaded := []string{}
 	for i := 0; i < rc.slots.len; i++ {
 		if !rc.slots[i].loaded || rc.slots[i].active_reqs > 0 {
@@ -719,7 +719,7 @@ pub fn (mut rc ResidencyController) evict_idle_models(now_sec i64) []string {
 	return unloaded
 }
 
-pub fn (rc &ResidencyController) shadow_targets() []string {
+fn (rc &ResidencyController) shadow_targets() []string {
 	mut out := []string{}
 	for s in rc.slots {
 		if s.loaded && s.role == .shadow {

@@ -123,7 +123,7 @@ pub fn (mut c ExpertCacheTracker) record_and_ensure_resident(layer int, expert i
 		mut victim_step := u64(0xffffffffffffffff)
 		for s, rkey in c.slot_to_key {
 			re := c.entries[rkey] or { continue }
-			sc := c.decayed_score_for_entry(re)
+			sc := c.effective_score(re.layer, re.expert)
 			if sc < victim_score || (sc == victim_score && re.last_step < victim_step) {
 				victim_score = sc
 				victim_step = re.last_step

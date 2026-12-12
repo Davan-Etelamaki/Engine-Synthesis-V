@@ -226,7 +226,7 @@ fn extract_factorspec_from_schema_map(schema_map map[string]json2.Any) []Relatio
 
 // compile_factorspec_from_schema extracts FactorSpec RelationalConstraints from
 // a JSON Schema, OpenAI response_format, or tool parameters payload.
-pub fn compile_factorspec_from_schema(schema_json string) []RelationalConstraint {
+fn compile_factorspec_from_schema(schema_json string) []RelationalConstraint {
 	trimmed := schema_json.trim_space()
 	if trimmed.len == 0 {
 		return []RelationalConstraint{}

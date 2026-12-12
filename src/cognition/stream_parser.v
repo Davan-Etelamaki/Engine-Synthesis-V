@@ -495,11 +495,16 @@ fn advance_quote_state(s string, start int, limit int, in_d bool, in_s bool, in_
 // confirmed structural XML tag boundary.
 pub fn find_valid_param_close(s string, allow_unclosed_quote bool) int {
 	idx, _ := find_valid_param_close_incremental(s, 0, false, false, false, false, 1,
-		allow_unclosed_quote)
+		allow_unclosed_quote, false)
 	return idx
 }
 
-fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init_s bool, init_bt bool, init_esc bool, init_depth int, allow_unclosed_quote bool) (int, int) {
+pub fn find_valid_param_close_with_len(s string, allow_unclosed_quote bool, allow_eof bool) (int, int) {
+	return find_valid_param_close_incremental(s, 0, false, false, false, false, 1,
+		allow_unclosed_quote, allow_eof)
+}
+
+fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init_s bool, init_bt bool, init_esc bool, init_depth int, allow_unclosed_quote bool, allow_eof bool) (int, int) {
 	mut pos := start_pos
 	mut q_pos := start_pos
 	mut in_d := init_d
@@ -513,7 +518,7 @@ fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init
 	for pos < s.len {
 		no_s, no_end, _ := find_param_open_tag(s, pos)
 		next_open := if no_s >= 0 { no_s } else { s.len }
-		next_close, close_len := find_next_param_close_tag(s, pos, allow_unclosed_quote)
+		next_close, close_len := find_next_param_close_tag(s, pos, allow_eof)
 		if next_close < 0 && next_open >= s.len {
 			break
 		}
@@ -529,8 +534,9 @@ fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init
 			// at depth == 1 and has a single closing `</parameter>` followed by another boundary
 			// (no nested second `</parameter>`), implicitly close the current parameter at next_open.
 			if depth == 1 && next_close > no_end {
-				after_nc, _ := find_next_param_close_tag(s, next_close + close_len, allow_unclosed_quote)
-				if after_nc < 0 {
+				after_nc, _ := find_next_param_close_tag(s, next_close + close_len, allow_eof)
+				tail_after_nc := s[next_close + close_len..].trim_left(' \n\r\t')
+				if after_nc < 0 && (allow_eof || is_confirmed_tool_boundary(tail_after_nc)) {
 					return next_open, 0
 				}
 			}
@@ -1128,10 +1134,10 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 			}
 			mut close_idx, mut close_len := find_valid_param_close_incremental(p.buf,
 				p.param_scan_pos, p.param_in_double, p.param_in_single, p.param_in_bt,
-				p.param_escaped, p.param_depth, false)
+				p.param_escaped, p.param_depth, false, false)
 			if close_idx < 0 && is_eof {
 				close_idx, close_len = find_valid_param_close_incremental(p.buf, 0, false, false,
-					false, false, 1, true)
+					false, false, 1, true, true)
 			}
 			if close_idx < 0 && is_eof {
 				// EOF fallback: if a closing </function>, </func>, or </tool_call>/</toolcall>

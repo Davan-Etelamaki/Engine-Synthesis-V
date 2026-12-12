@@ -236,7 +236,7 @@ pub fn predict_poly_progression(values []i64, k int) PolyProgressionResult {
 // draft_numeric_tokens detects a polynomial numeric progression (with optional constant
 // delimiter stride 1..4, e.g. `1, 2, 3, 4,` or `1 2 3 4`) in the trailing token stream
 // and maps extrapolated integers back to token IDs via `int_to_tok`.
-pub fn draft_numeric_tokens(tokens []u32, tok_to_int map[u32]i64, int_to_tok map[i64]u32, max_tokens int) []u32 {
+fn draft_numeric_tokens(tokens []u32, tok_to_int map[u32]i64, int_to_tok map[i64]u32, max_tokens int) []u32 {
 	if tokens.len < 2 || max_tokens <= 0 {
 		return []u32{}
 	}

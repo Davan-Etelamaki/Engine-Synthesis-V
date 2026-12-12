@@ -1129,7 +1129,7 @@ fn test_d12_03_zero_unwired_and_static_watchdogs_green() {
 	rc, out := run_bash_script(['scripts/check_zero_unwired.sh'])
 	assert rc == 0, 'check_zero_unwired.sh failed (rc=${rc}): ${out}'
 	assert out.contains('TOTAL UNWIRED: 0')
-	assert out.contains('Static/Live watchdogs (no-py/no-sleep/no-fork/ISA): 0 failures')
+	assert out.contains('Static/Live watchdogs (no-py/no-sleep/no-fork/ISA/gates): 0 failures')
 
 	mk := os.read_file('Makefile') or { panic('cannot read Makefile: ${err}') }
 	assert mk.contains('./scripts/check_zero_unwired.sh')

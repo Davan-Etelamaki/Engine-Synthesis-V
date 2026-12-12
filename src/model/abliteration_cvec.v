@@ -64,7 +64,7 @@ fn normalize_unit_vec(v []f32) ![]f32 {
 
 // compute_fisher_lda_direction computes regularized diagonal Fisher-LDA separating direction:
 // w = normalize((mu_pos - mu_neg) / (var_pos + var_neg + reg_eps)).
-pub fn compute_fisher_lda_direction(pos_acts [][]f32, neg_acts [][]f32, reg_eps f32) ![]f32 {
+fn compute_fisher_lda_direction(pos_acts [][]f32, neg_acts [][]f32, reg_eps f32) ![]f32 {
 	if pos_acts.len == 0 || neg_acts.len == 0 {
 		return error('Fisher-LDA requires non-empty positive and negative activation sets')
 	}
@@ -153,7 +153,7 @@ pub fn apply_dual_abliteration(mut x []f32, dir AbliterationDirection) ! {
 
 // plan_weight_bake_orthogonalize computes W' = W - strength * (W u) u^T for offline/persistent
 // weight baking. At strength == 1.0, W' u == 0 for every output row.
-pub fn plan_weight_bake_orthogonalize(w_rows [][]f32, dir []f32, strength f32) ![][]f32 {
+fn plan_weight_bake_orthogonalize(w_rows [][]f32, dir []f32, strength f32) ![][]f32 {
 	if w_rows.len == 0 {
 		return error('empty weight matrix for abliteration bake')
 	}

@@ -243,7 +243,7 @@ fn write_ordered_json_value(s string, start int, mut sb strings.Builder) (int, b
 }
 
 // Extract top-level JSON object keys in their exact insertion order.
-pub fn extract_json_keys_in_order(raw string) []string {
+fn extract_json_keys_in_order(raw string) []string {
 	mut keys := []string{}
 	mut i := skip_ws_idx(raw, 0)
 	if i >= raw.len || raw[i] != `{` {
@@ -433,7 +433,7 @@ pub fn pin_billing_stamps(msgs []tokenizer.ChatMessage, pinned_stamp string) ([]
 
 // Full D3-06 prefix-stability pipeline: pin billing stamps, canonicalize historical
 // tool_calls preserving key order, and reorder parallel tool results by tool_call_id.
-pub fn canonicalize_chat_history(msgs []tokenizer.ChatMessage, pinned_billing_stamp string) ([]tokenizer.ChatMessage, string) {
+fn canonicalize_chat_history(msgs []tokenizer.ChatMessage, pinned_billing_stamp string) ([]tokenizer.ChatMessage, string) {
 	pinned_msgs, stamp := pin_billing_stamps(msgs, pinned_billing_stamp)
 	canon_msgs := canonicalize_history_tool_calls(pinned_msgs)
 	reordered := reorder_tool_results(canon_msgs)

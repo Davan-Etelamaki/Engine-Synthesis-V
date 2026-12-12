@@ -1,6 +1,7 @@
 #pragma once
 
-#include "es_kernels.h"
+#include "es_kernels/kv_attn.h"
+#include "es_kernels/kv_cache.h"
 #include "common/es_pdl.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>

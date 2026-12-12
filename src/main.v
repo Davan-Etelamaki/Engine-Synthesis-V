@@ -790,6 +790,7 @@ fn parse_cli_bool(flag string, raw string) bool {
 
 fn main() {
 	args := os.args[1..]
+	if server.maybe_run_cli_tool(args) { return }
 	mut cfg := config.RuntimeConfig{}
 	mut opts := server.ServerOptions{}
 	apply_env_overrides(mut cfg, mut opts)
@@ -799,7 +800,6 @@ fn main() {
 	mut kld_base_out := ''
 	mut kld_ref_path := ''
 	mut has_draft_mode_override := false
-
 	for i := 0; i < args.len; i++ {
 		arg := args[i]
 		key := if arg.contains('=') { arg.all_before('=') } else { arg }

@@ -19,7 +19,7 @@ fn (mut m Qwen4ExpModel) set_photon_coarse_len(slot int, val int) {
 	m.kv_bufs.photon_coarse_len[slot] = val
 }
 
-pub fn (mut m Qwen4ExpModel) score_next_token_logits(token_ids []u32, candidate_ids []u32, slot int, block_table []i32, start_pos int, dry_run bool) ![]f32 {
+fn (mut m Qwen4ExpModel) score_next_token_logits(token_ids []u32, candidate_ids []u32, slot int, block_table []i32, start_pos int, dry_run bool) ![]f32 {
 	mut scores := []f32{len: candidate_ids.len, init: f32(0.0)}
 	if candidate_ids.len == 0 || dry_run {
 		return scores
@@ -156,7 +156,7 @@ pub fn (mut m Qwen4ExpModel) snapshot_ple_slot(slot int) {
 	m.ple_state.saved_slot_conv_valid[slot] = true
 }
 
-pub fn (mut m Qwen4ExpModel) snapshot_ple_slot0() {
+fn (mut m Qwen4ExpModel) snapshot_ple_slot0() {
 	m.snapshot_ple_slot(0)
 }
 
@@ -195,7 +195,7 @@ pub fn (mut m Qwen4ExpModel) restore_ple_slot(slot int) {
 	}
 }
 
-pub fn (mut m Qwen4ExpModel) restore_ple_slot0() {
+fn (mut m Qwen4ExpModel) restore_ple_slot0() {
 	m.restore_ple_slot(0)
 }
 
@@ -579,6 +579,9 @@ pub fn (mut m Qwen4ExpModel) join_proj_keep_aux() {
 
 pub fn (mut m Qwen4ExpModel) commit_or_replay_proj_keep_slot(slot int, keep_end int, full_accept bool) ! {
 	m.gdn_bufs.proj_keep_active = false
+	if m.cfg.profile_stages && slot < 0 {
+		m.wire_model_mutable_integrations()
+	}
 	if slot < 0 || m.device_arena.dry_run || !cuda.is_cuda_enabled() {
 		return
 	}
@@ -788,7 +791,7 @@ pub fn (mut m Qwen4ExpModel) append_dflash2_context_kv(slot_ids []i32, ring_pos 
 		return
 	}
 	if !m.dflash.scratch_ready || m.dflash.scratch_bsz < bsz {
-		m.dflash.ensure_runtime_buffers(m.cfg.max_batch_size, dflash_max_batch)!
+		m.ensure_dflash_runtime_buffers()!
 	}
 	if m.dflash.d_slot_ids == unsafe { nil } || m.dflash.d_ring_pos == unsafe { nil } {
 		return
@@ -1021,7 +1024,7 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 	m.hc_slots.last_offset = if accepted_row >= 0 { accepted_row } else { 0 }
 }
 
-pub fn (mut m Qwen4ExpModel) commit_verify_state(keep_n int, accepted_row int, accepted_toks []u32) ! {
+fn (mut m Qwen4ExpModel) commit_verify_state(keep_n int, accepted_row int, accepted_toks []u32) ! {
 	m.commit_verify_state_slot(0, keep_n, accepted_row, accepted_toks)!
 }
 
@@ -1219,7 +1222,7 @@ pub fn (mut m Qwen4ExpModel) snapshot_slot_milestone(slot int, gdn_dst voidptr, 
 	return hist, coarse_len
 }
 
-pub fn (mut m Qwen4ExpModel) defer_milestone_snapshot_async(slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+fn (mut m Qwen4ExpModel) defer_milestone_snapshot_async(slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
 	if slot < 0 {
 		return error('defer_milestone_snapshot_async: invalid slot ${slot}')
 	}

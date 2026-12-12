@@ -340,7 +340,7 @@ pub fn write_shm_telemetry(port int, payload_json string) !string {
 	return path
 }
 
-pub fn read_shm_telemetry(port int) !string {
+fn read_shm_telemetry(port int) !string {
 	path := shm_telemetry_path(port)
 	raw := os.read_bytes(path)!
 	if raw.len < 16 || raw[0] != `E` || raw[1] != `S` || raw[2] != `V` || raw[3] != `1` {

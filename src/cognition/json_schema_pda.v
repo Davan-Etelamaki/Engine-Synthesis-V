@@ -751,7 +751,7 @@ pub fn (l &JsonSchemaLookahead) next_forced_tokens(vocab_strs []string, max_toke
 	return l.pda.forced_tokens(vocab_strs, max_tokens)
 }
 
-pub fn (l &JsonSchemaLookahead) preview_draft(draft_ids []int, vocab_strs []string) int {
+fn (l &JsonSchemaLookahead) preview_draft(draft_ids []int, vocab_strs []string) int {
 	if !l.pda.grammar_active {
 		return draft_ids.len
 	}
@@ -804,7 +804,7 @@ fn looks_like_latex_cmd(s string, slash_idx int) bool {
 
 // Repair unescaped LaTeX backslashes inside JSON string literals so structured math
 // responses (e.g. `{"expr": "\frac{1}{2} + \alpha"}`) parse cleanly as valid RFC 8259 JSON.
-pub fn repair_latex_json_escapes(raw string) string {
+fn repair_latex_json_escapes(raw string) string {
 	mut sb := strings.new_builder(raw.len + 16)
 	mut in_str := false
 	mut i := 0
@@ -862,7 +862,7 @@ pub:
 
 // Extract byte-aligned value spans for every top-level field of a JSON object
 // so server logprobs can be attributed to structured schema fields.
-pub fn extract_structured_logprob_spans(json_str string) []LogprobSpan {
+fn extract_structured_logprob_spans(json_str string) []LogprobSpan {
 	mut spans := []LogprobSpan{}
 	mut i := skip_ws_idx(json_str, 0)
 	if i >= json_str.len || json_str[i] != `{` {

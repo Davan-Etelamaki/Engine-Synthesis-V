@@ -1,0 +1,169 @@
+#ifndef ES_KERNELS_DRAFT_H
+#define ES_KERNELS_DRAFT_H
+
+#include "types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* DFlash-2 Speculative Draft Kernels */
+
+/* Speculative block drafter kernels (BF16 tap, dynamic conv, sliding KV ring, chain/tree select). */
+int es_dflash2_tap_hc_mean_bf16(
+    const float* streams_f32,
+    const void* hidden_f16,
+    void* tap_out,
+    int bsz,
+    int rows,
+    int num_streams,
+    int hidden_dim,
+    int tap_slot,
+    int num_taps,
+    es_stream_t stream);
+
+int es_dflash2_dynamic_conv_bf16(
+    const void* x_in,
+    const void* base_kernel,
+    const void* dyn_proj_out,
+    void* x_out,
+    int bsz,
+    int block_size,
+    int hidden_dim,
+    int group_size,
+    int kernel_size,
+    int side,
+    es_stream_t stream);
+
+int es_dflash2_kv_ring_append_bf16(
+    const void* k_new,
+    const void* v_new,
+    void* k_ring,
+    void* v_ring,
+    const void* k_norm_w,
+    const int32_t* slot_ids,
+    const int32_t* ring_pos,
+    int bsz,
+    int n_new,
+    int num_kv_heads,
+    int head_dim,
+    int ring_cap,
+    float rope_theta,
+    float rms_eps,
+    es_stream_t stream);
+
+int es_dflash2_bidir_sliding_attn_bf16(
+    const void* q_in,
+    const void* k_block,
+    const void* v_block,
+    const void* k_ring,
+    const void* v_ring,
+    const void* q_norm_w,
+    const void* k_norm_w,
+    const int32_t* slot_ids,
+    const int32_t* ctx_lens,
+    const int32_t* base_pos,
+    void* attn_out,
+    int bsz,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int ring_cap,
+    float rope_theta,
+    float rms_eps,
+    es_stream_t stream);
+
+int es_dflash2_select_chain_bf16(
+    const float* logits_f32,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    const int32_t* root_tokens,
+    int32_t* out_tokens,
+    float* out_probs,
+    float* out_sum_sq,
+    int bsz,
+    int block_size,
+    int vocab_size,
+    int selector_rank,
+    int top_k,
+    es_stream_t stream);
+
+int es_dflash2_select_tree_bf16(
+    const float* logits_f32,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    int32_t root_token,
+    int32_t* out_tokens,
+    int32_t* out_parents,
+    float* out_scores,
+    int* out_count,
+    int block_size,
+    int vocab_size,
+    int selector_rank,
+    int top_k,
+    int max_nodes,
+    int branch_factor,
+    es_stream_t stream);
+
+/* Embed draft block [root, mask, ..., mask] from FP16 table to BF16. */
+es_status_t es_dflash2_embed_block_bf16(
+    const int32_t* d_root_tokens,
+    int32_t mask_token_id,
+    const void* target_embed_f16,
+    void* x_out_bf16,
+    int32_t bsz,
+    int32_t block_size,
+    int32_t hidden_dim,
+    int32_t vocab_size,
+    es_stream_t stream);
+
+/* BF16 SwiGLU activation: out = silu(gate) * up in FP32. */
+es_status_t es_dflash2_swiglu_bf16(
+    const void* gate_bf16,
+    const void* up_bf16,
+    void* out_bf16,
+    int32_t rows,
+    int32_t inter_dim,
+    es_stream_t stream);
+
+/* BF16 in-place residual add: dst += addend in FP32. */
+es_status_t es_dflash2_residual_add_bf16(
+    void* dst_bf16,
+    const void* addend_bf16,
+    int32_t elems,
+    es_stream_t stream);
+
+/* BF16 to FP16 elementwise cast. */
+es_status_t es_dflash2_cast_bf16_to_f16(
+    const void* src_bf16,
+    void* dst_f16,
+    int32_t elems,
+    es_stream_t stream);
+
+/* 2-stage GPU-wide parallel Top-K + exact tail-LSE chain selector directly on FP16 logits. */
+int es_dflash2_select_chain_f16(
+    const void* logits_f16,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    const int32_t* root_tokens,
+    int32_t* out_tokens,
+    float* out_probs,
+    float* out_sum_sq,
+    int bsz,
+    int block_size,
+    int vocab_size,
+    int selector_rank,
+    int top_k,
+    int has_root_row,
+    void* scratch_buf,
+    es_stream_t stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ES_KERNELS_DRAFT_H */

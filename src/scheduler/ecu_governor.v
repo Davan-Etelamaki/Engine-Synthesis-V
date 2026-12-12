@@ -229,7 +229,7 @@ pub:
 	valid         bool
 }
 
-pub fn parse_cgroup_mem_value(raw string) u64 {
+fn parse_cgroup_mem_value(raw string) u64 {
 	s := raw.trim_space()
 	if s.len == 0 || s == 'max' {
 		return 0
@@ -481,7 +481,7 @@ pub:
 // plan_cpu_affinity assigns latency-critical owner threads to non-SMT P-cores
 // in preferred_numa/L3, HTTP worker threads to remaining P-cores, and
 // background spill/IO threads to E-cores (or secondary L3 domains).
-pub fn plan_cpu_affinity(cores []CpuCoreInfo, preferred_numa int, owner_count int, http_count int, bg_count int) AffinityPlan {
+fn plan_cpu_affinity(cores []CpuCoreInfo, preferred_numa int, owner_count int, http_count int, bg_count int) AffinityPlan {
 	if cores.len == 0 {
 		return AffinityPlan{ disjoint: true }
 	}
@@ -598,7 +598,7 @@ pub fn plan_cpu_affinity(cores []CpuCoreInfo, preferred_numa int, owner_count in
 	}
 }
 
-pub fn format_cpu_list(cpus []int) string {
+fn format_cpu_list(cpus []int) string {
 	mut parts := []string{cap: cpus.len}
 	for c in cpus {
 		parts << c.str()

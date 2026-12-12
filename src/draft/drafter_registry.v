@@ -56,7 +56,7 @@ pub fn (mut reg DrafterRegistry) register(p DrafterProfile) {
 	reg.profiles << p
 }
 
-pub fn (reg &DrafterRegistry) find(kind DrafterKind) ?DrafterProfile {
+fn (reg &DrafterRegistry) find(kind DrafterKind) ?DrafterProfile {
 	for p in reg.profiles {
 		if p.kind == kind {
 			return p

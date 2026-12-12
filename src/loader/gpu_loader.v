@@ -448,7 +448,10 @@ pub fn (mut a DeviceArena) reallocate_dynamic(kv_bytes u64, sealkv_bytes u64, gd
 		}
 		return
 	}
-	mut new_base := cuda.malloc_device(cur) or { unsafe { nil } }
+	mut new_base := unsafe { nil }
+	if a.can_grow_dynamic_arena(cur) {
+		new_base = cuda.malloc_device(cur) or { unsafe { nil } }
+	}
 	if new_base != unsafe { nil } {
 		if a.dynamic_allocated && a.dynamic_base_ptr != unsafe { nil } {
 			cuda.free_device(a.dynamic_base_ptr)
@@ -755,6 +758,15 @@ fn (mut l ShardLoader) ensure_shard_mapped(path string) ?voidptr {
 fn (mut l ShardLoader) read_loc_bytes_cached(loc TensorLoc) ![]u8 {
 	if loc.meta.length == 0 {
 		return []u8{}
+	}
+	if q4m := l.q4bin_manifest {
+		if loc.meta.name in q4m.entries {
+			if q4_raw := read_q4bin_tensor_o_direct(q4m, loc.meta.name) {
+				if u64(q4_raw.len) == loc.meta.length {
+					return q4_raw
+				}
+			}
+		}
 	}
 	if loc.shard_path !in l.open_files {
 		l.open_files[loc.shard_path] = os.open(loc.shard_path)!

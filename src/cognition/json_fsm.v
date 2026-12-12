@@ -439,7 +439,7 @@ pub fn (mut f JsonGrammarFsm) feed_str(s string) bool {
 	return true
 }
 
-pub fn (mut f JsonGrammarFsm) feed_bytes(b []u8) bool {
+fn (mut f JsonGrammarFsm) feed_bytes(b []u8) bool {
 	mut probe := *f
 	for ch in b {
 		if !probe.feed_byte(ch) {

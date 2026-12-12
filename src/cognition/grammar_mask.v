@@ -104,9 +104,9 @@ pub fn compile_json_mask(fsm JsonGrammarFsm, vocab []string) VocabBitmask {
 
 // compile_json_mask_words compiles a JSON grammar mask directly to packed []u32 words
 // for cuda.apply_token_bitmask_f32.
-pub fn compile_json_mask_words(fsm JsonGrammarFsm, vocab []string) []u32 {
+fn compile_json_mask_words(fsm JsonGrammarFsm, vocab []string) []u32 {
 	mask := compile_json_mask(fsm, vocab)
-	return mask.words
+	return mask.as_u32_words()
 }
 
 @[inline]
@@ -548,7 +548,7 @@ fn escape_json_key(k string) string {
 
 // try_fast_forward_json (llguidance style) emits the deterministic JSON syntax prefix
 // (`{"key":` or `,"key":`) when the next schema key is uniquely determined by FSM state.
-pub fn try_fast_forward_json(fsm JsonGrammarFsm, next_key string) string {
+fn try_fast_forward_json(fsm JsonGrammarFsm, next_key string) string {
 	if next_key.len == 0 || fsm.in_string || fsm.escaped || fsm.complete() {
 		return ''
 	}
@@ -575,7 +575,7 @@ fn strip_tool_call_wrappers_for_fsm(chunk string) string {
 
 // try_fast_forward_template pulls the next deterministic fast-forward chunk from
 // DynamicTemplateController and keeps JsonGrammarFsm synchronized with emitted JSON bytes.
-pub fn try_fast_forward_template(mut ctrl DynamicTemplateController, mut fsm JsonGrammarFsm) string {
+fn try_fast_forward_template(mut ctrl DynamicTemplateController, mut fsm JsonGrammarFsm) string {
 	syntax := ctrl.active_syntax
 	chunk := ctrl.next_fast_forward_chunk()
 	if chunk.len > 0 && syntax == .json {

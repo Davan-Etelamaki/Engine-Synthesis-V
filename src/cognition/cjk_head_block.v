@@ -151,7 +151,7 @@ pub fn (b &CjkHeadBlock) should_apply(prompt_text string) bool {
 }
 
 // Intersect an existing VocabBitmask in-place with the CJK head-block mask (O(V/32)).
-pub fn (b &CjkHeadBlock) apply_to_bitmask(mut mask VocabBitmask) {
+fn (b &CjkHeadBlock) apply_to_bitmask(mut mask VocabBitmask) {
 	if !b.cfg.enabled {
 		return
 	}
@@ -205,7 +205,7 @@ pub fn (b &CjkHeadBlock) apply_cjk_mask_raw(logits &f32, vocab_len int, prompt_t
 }
 
 // Return the compacted list of active (non-blocked) vocabulary row indices for LM-head screening.
-pub fn (b &CjkHeadBlock) active_row_indices() []int {
+fn (b &CjkHeadBlock) active_row_indices() []int {
 	mut rows := []int{cap: b.vocab_size - b.blocked_count}
 	for id := 0; id < b.vocab_size; id++ {
 		if b.allowed_mask.is_allowed(id) {

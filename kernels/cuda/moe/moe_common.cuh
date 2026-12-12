@@ -1,4 +1,5 @@
 #pragma once
+#include "es_kernels/moe.h"
 #include "gemv/gemv_common.cuh"
 #include "common/es_l2_hint.cuh"
 #include "common/es_pdl.cuh"

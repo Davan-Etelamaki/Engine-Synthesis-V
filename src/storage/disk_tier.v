@@ -619,6 +619,9 @@ pub fn (dt &DiskTier) has_active_demand_reads() bool {
 }
 
 pub fn (mut dt DiskTier) should_yield_background_write() bool {
+	if !dt.has_active_demand_reads() {
+		return false
+	}
 	dt.io_prio_mu.@lock()
 	defer {
 		dt.io_prio_mu.unlock()
@@ -1664,8 +1667,7 @@ pub fn (mut dt DiskTier) prefetch_sparse_pages(hashes []u64) int {
 	if hashes.len == 0 {
 		return 0
 	}
-	ticket := dt.issue_prefetch(hashes)
-	pages := dt.finish_prefetch(ticket)
+	pages, _ := dt.read_pages_batch_uring(hashes)
 	dt.mu.@lock()
 	defer {
 		dt.mu.unlock()

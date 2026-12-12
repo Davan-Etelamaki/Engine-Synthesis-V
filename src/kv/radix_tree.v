@@ -306,11 +306,12 @@ pub fn (mut rt RadixTree) insert_prefix_with_state_tracked(tokens []u32, page_id
 		cur = new_idx
 	}
 	if completed && cur > 0 {
-		if gdn_checkpoint_id >= 0 {
-			rt.nodes[cur].gdn_checkpoint_id = gdn_checkpoint_id
-		}
-		if photon_coarse_len > 0 {
-			rt.nodes[cur].photon_coarse_len = photon_coarse_len
+		if gdn_checkpoint_id >= 0 || photon_coarse_len > 0 {
+			_ = rt.attach_state(cur, gdn_checkpoint_id, if photon_coarse_len > 0 {
+				photon_coarse_len
+			} else {
+				-1
+			})
 		}
 	}
 	return if completed { cur } else { -1 }, inserted_pids
@@ -476,7 +477,7 @@ pub fn (mut rt RadixTree) evict_vram_lru_to_offload(need_pages int, phash_fn fn 
 			gdn_checkpoint_id: ckpt_id
 		}
 		rt.nodes[best_idx].page_id = -1
-		rt.nodes[best_idx].offloaded_phash = ph
+		_ = rt.mark_node_offloaded_ram(best_idx, ph)
 		if rt.total_pages > 0 {
 			rt.total_pages--
 		}

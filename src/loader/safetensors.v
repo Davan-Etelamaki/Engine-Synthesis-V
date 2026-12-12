@@ -716,19 +716,15 @@ pub fn load_model_manifest(dir string) !ModelManifest {
 	if cfg.model_type == 'embedding_gemma2' {
 		eg2_check_text_set(shards)!
 	}
+	tmp_manifest := ModelManifest{
+		shards: shards
+	}
+	tensor_index := tmp_manifest.build_tensor_index()
 	mut has_mtp_tensors := false
-	mut tensor_index := map[string]TensorLoc{}
-	for si, s in shards {
-		for name, meta in s.tensors {
-			if !has_mtp_tensors && name.starts_with('mtp.') {
-				has_mtp_tensors = true
-			}
-			tensor_index[name] = TensorLoc{
-				shard_idx:   si
-				shard_path:  s.path
-				data_offset: s.data_offset
-				meta:        meta
-			}
+	for name, _ in tensor_index {
+		if name.starts_with('mtp.') {
+			has_mtp_tensors = true
+			break
 		}
 	}
 	if cfg.mtp_num_hidden_layers > 0 || has_mtp_tensors {
@@ -939,7 +935,7 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 	if q.fmt == .nvfp4 {
 		if gs_loc := q.global_scale_loc {
 			mut g_scale := f32(1.0)
-			if raw := read_tensor_loc_bytes(gs_loc) {
+			if raw := m.read_tensor_bytes(gs_loc.meta.name) {
 				if raw.len >= 4 {
 					bits := binary.little_endian_u32(raw[..4])
 					g_scale = *unsafe { &f32(&bits) }
@@ -997,6 +993,7 @@ pub fn new_ple_table(file_path string, data_offset u64, hot_rows_cap int, markov
 
 pub fn (mut p PleTable) close() {
 	if p.mmap_ptr != unsafe { nil } && p.mmap_len > 0 {
+		_ = p.trim_mmap_rss()
 		C.munmap(p.mmap_ptr, p.mmap_len)
 		p.mmap_ptr = unsafe { nil }
 		p.mmap_len = 0
@@ -1007,11 +1004,28 @@ pub fn (mut p PleTable) close() {
 	}
 }
 
+fn read_host_mem_available_bytes() u64 {
+	raw := os.read_file('/proc/meminfo') or { return 0 }
+	for line in raw.split_into_lines() {
+		if line.starts_with('MemAvailable:') {
+			fields := line.fields()
+			if fields.len >= 2 {
+				return fields[1].u64() * 1024
+			}
+		}
+	}
+	return 0
+}
+
 pub fn (mut pt PleTable) preload_ram() int {
 	if pt.mmap_ptr == unsafe { nil } {
 		pt.try_mmap_and_advise()
 	}
 	if pt.mmap_ptr == unsafe { nil } || pt.mmap_len == 0 {
+		return 0
+	}
+	avail_ram := read_host_mem_available_bytes()
+	if avail_ram > 0 && !ple_resident_admit(pt.mmap_len, avail_ram, ple_min_headroom_bytes) {
 		return 0
 	}
 	mut advised := 0
@@ -1189,7 +1203,7 @@ fn (mut p PleTable) insert_hot_row(key u32, buf []u8) {
 
 pub fn (mut p PleTable) fetch_token_row(tok_id u32, row_bytes int) ![]u8 {
 	p.tick++
-	if tok_id in p.vram_hot_ptrs {
+	if p.is_vram_hot(tok_id) {
 		p.vram_hits++
 	}
 	if cached := p.hot_cache[tok_id] {
@@ -1451,7 +1465,7 @@ pub fn (p &PleTable) shard_row_offset(global_row i64) !(int, i64, u64) {
 pub fn (mut p PleTable) fetch_shard_row(global_row i64) ![]u8 {
 	p.tick++
 	key := u32(global_row)
-	if key in p.vram_hot_ptrs {
+	if p.is_vram_hot(key) {
 		p.vram_hits++
 	}
 	if cached := p.hot_cache[key] {

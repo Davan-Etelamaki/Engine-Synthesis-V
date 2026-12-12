@@ -428,9 +428,16 @@ awk -v calls_file="${PROD_SRC_CALLS}" -v live_out="${FFI_LIVE_NAMES}" -v unwired
 FFI_UNWIRED_COUNT=$(wc -l < "${FFI_UNWIRED}" | tr -d ' ')
 
 # ---------------------------------------------------------------------------
-# 2. Extract all es_* exports from kernels/include/es_kernels.h
+# 2. Extract all es_* exports from kernels/include/es_kernels.h and es_kernels/*.h
 # ---------------------------------------------------------------------------
 CUDA_EXPORTS="${TMP_DIR}/cuda_exports.txt"
+HEADER_FILES=("${HEADER_FILE}")
+HEADER_SPLIT_DIR="$(dirname "${HEADER_FILE}")/es_kernels"
+if [[ -d "${HEADER_SPLIT_DIR}" ]]; then
+    for _hf in "${HEADER_SPLIT_DIR}"/*.h; do
+        [[ -f "${_hf}" ]] && HEADER_FILES+=("${_hf}")
+    done
+fi
 awk '
     /^[[:space:]]*\/\// { next }
     /^[[:space:]]*\*/ { next }
@@ -446,7 +453,7 @@ awk '
             line = substr(line, RSTART + RLENGTH)
         }
     }
-' "${HEADER_FILE}" | sort -u > "${CUDA_EXPORTS}"
+' "${HEADER_FILES[@]}" | sort -u > "${CUDA_EXPORTS}"
 
 CUDA_TOTAL=$(wc -l < "${CUDA_EXPORTS}" | tr -d ' ')
 if [[ "${CUDA_TOTAL}" -eq 0 ]]; then

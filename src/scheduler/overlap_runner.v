@@ -43,7 +43,7 @@ pub:
 // plan_round_tail_split partitions a mixed prefill+decode round so decode rows
 // always fit inside chunk_cap and any excess prefill tokens defer cleanly to
 // the next buffered slot.
-pub fn plan_round_tail_split(total_prefill_toks int, decode_rows int, chunk_cap int) RoundTailPlan {
+fn plan_round_tail_split(total_prefill_toks int, decode_rows int, chunk_cap int) RoundTailPlan {
 	pre := if total_prefill_toks > 0 { total_prefill_toks } else { 0 }
 	dec := if decode_rows > 0 { decode_rows } else { 0 }
 	cap := if chunk_cap > 0 { chunk_cap } else { pre + dec }

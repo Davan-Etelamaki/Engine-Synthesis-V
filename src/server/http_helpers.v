@@ -1623,26 +1623,25 @@ fn build_template_controller(tools_json string, response_format_json string, ena
 	if tools_json.len == 0 && response_format_json.len == 0 {
 		return none
 	}
-	mut templates := map[string]cognition.ResponseTemplate{}
+	mut ctrl := cognition.new_dynamic_template_controller(map[string]cognition.ResponseTemplate{})
+	mut added := 0
 	if tools_json.len > 0 {
-		for k, v in cognition.parse_tools_to_templates(tools_json) {
-			templates[k] = v
-		}
+		added += ctrl.register_from_json(tools_json)
 	}
 	mut auto_schema_name := ''
 	if response_format_json.len > 0 {
 		rf_templates := cognition.parse_tools_to_templates(response_format_json)
 		for k, v in rf_templates {
-			templates[k] = v
+			ctrl.register(v)
+			added++
 			if auto_schema_name.len == 0 && response_format_json.contains('"json_schema"') {
 				auto_schema_name = k
 			}
 		}
 	}
-	if templates.len == 0 {
+	if added == 0 {
 		return none
 	}
-	mut ctrl := cognition.new_dynamic_template_controller(templates)
 	ctrl.set_thinking_enabled(enable_thinking)
 	if auto_schema_name.len > 0 {
 		ctrl.set_auto_activate(auto_schema_name)

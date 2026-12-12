@@ -334,7 +334,7 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 			// 3. Schmitt-trigger (+/-10% hysteresis) on online speculative breakeven e*.
 			_, _, best_e_acc, best_e_star := sc.best_neural_width(policy, 1)
 			if sc.spec_armed {
-				if best_e_acc <= 0.90 * best_e_star {
+				if sc.observations >= 8 && best_e_acc <= 0.90 * best_e_star {
 					sc.spec_armed = false
 				}
 			} else {
@@ -388,7 +388,7 @@ pub fn (sc &SpeculationController) recommend_from_registry(require_tree bool) ?D
 }
 
 // register_ncm_concept_drafter registers the NCM coarse-to-fine parallel drafter in the registry.
-pub fn (mut sc SpeculationController) register_ncm_concept_drafter(max_width int, cost_ms f64, accept_ema f64) {
+fn (mut sc SpeculationController) register_ncm_concept_drafter(max_width int, cost_ms f64, accept_ema f64) {
 	w := if max_width > 0 { max_width } else { sc.max_width }
 	c := if cost_ms > 0.0 { cost_ms } else { 0.18 }
 	a := if accept_ema < 0.0 { 0.0 } else if accept_ema > 1.0 { 1.0 } else { accept_ema }
@@ -407,7 +407,7 @@ pub fn (mut sc SpeculationController) register_ncm_concept_drafter(max_width int
 
 // effective_verify_rows computes the adaptive verify row budget:
 //   min(16, max(8, suffix_max_draft + 1)) when suffix speculation is enabled, else 8.
-pub fn effective_verify_rows(suffix_spec_on bool, suffix_max_draft int) int {
+fn effective_verify_rows(suffix_spec_on bool, suffix_max_draft int) int {
 	if !suffix_spec_on {
 		return 8
 	}
@@ -422,7 +422,7 @@ pub fn effective_verify_rows(suffix_spec_on bool, suffix_max_draft int) int {
 }
 
 // observe_jacobi_probe updates the controller's Jacobi free-prediction width controller.
-pub fn (mut sc SpeculationController) observe_jacobi_probe(curr_draft []u32) (int, JacobiProbeObservation) {
+fn (mut sc SpeculationController) observe_jacobi_probe(curr_draft []u32) (int, JacobiProbeObservation) {
 	return sc.jacobi_width.step_jacobi(curr_draft)
 }
 

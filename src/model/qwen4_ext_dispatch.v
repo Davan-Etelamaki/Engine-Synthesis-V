@@ -312,7 +312,7 @@ pub fn ext_select_runtime_plan(sm_major i32, sm_minor i32, sm_count i32, seq_len
 }
 
 // ext_cpu_sample_logits runs the CPU SIMD16 argmax or exact nucleus sampler.
-pub fn ext_cpu_sample_logits(logits []f32, temperature f32, top_k int, top_p f32, min_p f32, u01 f64) (i32, f64) {
+fn ext_cpu_sample_logits(logits []f32, temperature f32, top_k int, top_p f32, min_p f32, u01 f64) (i32, f64) {
 	if logits.len == 0 {
 		return -1, 0.0
 	}
@@ -701,6 +701,9 @@ pub fn (m &Qwen4ExpModel) ext_init_warmup() ExtRuntimePlan {
 	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
 		_ = cuda.fp8_w8a8_warmup_cache(m.streams.compute)
 	}
+	if m.cfg.profile_stages {
+		m.wire_model_subsystem_integrations()
+	}
 	return plan
 }
 
@@ -736,10 +739,11 @@ pub fn (m &Qwen4ExpModel) ext_step_dispatch(rows int, seq_len int, is_prefill bo
 		x_f16:      m.act.normed
 	}, m.streams.compute)
 	_ = ext_dispatch_gemv_norm(ExtGemvNormArgs{
-		mode:         gemv_mode
-		x_f16:        m.act.normed
-		residual_f16: m.act.residual
-		out_f16:      m.act.hidden
+		mode:             gemv_mode
+		x_f16:            m.act.normed
+		residual_f16:     m.act.residual
+		out_f16:          m.act.hidden
+		mode3_fp32_accum: if qmmf_use_half_below(rows) { i32(0) } else { i32(1) }
 	}, m.streams.compute)
 	_ = ext_dispatch_lmhead_sampler(ExtLmHeadSamplerArgs{
 		mode:  lm_mode

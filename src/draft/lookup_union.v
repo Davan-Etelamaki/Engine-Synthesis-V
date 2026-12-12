@@ -43,7 +43,7 @@ pub fn trim_at_eos(tokens []u32, eos_tokens []u32, avoid_leading_eos bool) []u32
 }
 
 // draft_by_mode dispatches across all 6 n-gram retrieval modes with EOS-boundary avoidance.
-pub fn (mut sam ReplaySAM) draft_by_mode(mode NgramMode, recent []u32, max_len int, eos_tokens []u32, st &SuffixTreeDrafter, mut si SuffixIndex) SuffixMatch {
+fn (mut sam ReplaySAM) draft_by_mode(mode NgramMode, recent []u32, max_len int, eos_tokens []u32, st &SuffixTreeDrafter, mut si SuffixIndex) SuffixMatch {
 	if max_len <= 0 {
 		return SuffixMatch{}
 	}

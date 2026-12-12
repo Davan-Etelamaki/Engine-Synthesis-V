@@ -80,6 +80,7 @@ pub mut:
 	dflash_drafts_total         u64
 	dflash_trimmed_tokens_total u64
 	dflash_ctx_kv_appends_total u64
+	dflash_avg_draft_us         f64
 	alarm_logged                map[string]bool
 }
 
@@ -599,6 +600,8 @@ pub mut:
 	slot_saves      map[int]string
 	buf_pool        &ServerBufferPool = new_server_buffer_pool()
 	cancel_pipe     &CancelPipe = new_cancel_pipe()
+	tenant_quotas   MultiKeyQuotaRegistry = new_multi_key_quota_registry()
+	lane_admission  &LaneAdmissionController = new_lane_admission_controller()
 }
 
 // sched_owner_mode_from_env — R-3 §7.2 toggle reader.
@@ -771,6 +774,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	mut guest_guard := &guest_guard_val
 	mut buf_pool := new_server_buffer_pool()
 	mut cancel_pipe := new_cancel_pipe()
+	mut tenant_quotas := new_multi_key_quota_registry()
+	mut lane_admission := new_lane_admission_controller()
+	lane_cap := u64(if cfg.max_batch_size > 0 { cfg.max_batch_size * 4 } else { 32 })
+	lane_admission.configure_lane('inference', lane_cap, false)
 
 	mut sched := scheduler.new_scheduler(cfg_store, store_ptr, pt)
 	sched.gdn_milestones.attach_disk_tier(disk_ptr)
@@ -922,6 +929,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			_ = if gbnf_engaged && inp.draft_tokens.len > 0 {
 				filter_draft_tokens_by_grammar(&st.gbnf_grammar, st.gbnf_state, inp.draft_tokens,
 					vocab_strs)
+			} else if active_mask.len > 0 && inp.draft_tokens.len > 0 {
+				filter_draft_tokens_by_mask(inp.draft_tokens, active_mask)
 			} else {
 				[]u32{}
 			}
@@ -1652,11 +1661,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			fwd_state.jobs[inp.job_id] = st
 			fwd_state.mu.unlock()
 			mut mtp_toks := []u32{}
-			allow_draft_prop := cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0
-				|| cfg.draft_tokens > 0
+			allow_draft_prop := cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
+				&& (cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0 || cfg.draft_tokens > 0)
 			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop
 				&& !is_dry {
-				if mdl.dflash_ready() {
+				if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 					max_df := if mdl.dflash.cfg.block_size > 1 {
 						mdl.dflash.cfg.block_size - 1
 					} else {
@@ -1709,6 +1718,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					metrics_ptr.dflash_drafts_total = mdl.dflash.total_drafts
 					metrics_ptr.dflash_trimmed_tokens_total = mdl.dflash.trimmed_tokens
 					metrics_ptr.dflash_ctx_kv_appends_total = mdl.dflash.ctx_kv_appends
+					if mdl.dflash.total_drafts > 0 {
+						metrics_ptr.dflash_avg_draft_us = mdl.dflash.total_draft_us / f64(mdl.dflash.total_drafts)
+					}
 					metrics_ptr.mu.unlock()
 				} else if mdl.mtp_head.active && mdl.act.hidden != unsafe { nil } {
 					if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens,
@@ -2215,11 +2227,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					mtp_resync_ok = false
 				}
 				mut mtp_toks := []u32{}
-				allow_draft_b := cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0
-					|| cfg.draft_tokens > 0
+				allow_draft_b := cfg.draft_mode != 'off' && cfg.draft_mode != 'ngram'
+					&& (cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0 || cfg.draft_tokens > 0)
 				if !stop_hit && extra_emitted_b.len == 0 && !inp.skip_mtp && allow_draft_b
 					&& !is_dry {
-					if mdl.dflash_ready() {
+					if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 						if df_orig_idx.len < model.dflash_max_batch {
 							df_orig_idx << orig_i
 							df_roots << i32(next_tok)
@@ -2246,7 +2258,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					finished:             stop_hit
 				}
 			}
-			if df_orig_idx.len > 0 && mdl.dflash_ready() {
+			if df_orig_idx.len > 0 && cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 				max_df_b := if mdl.dflash.cfg.block_size > 1 {
 					mdl.dflash.cfg.block_size - 1
 				} else {
@@ -2289,6 +2301,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				metrics_ptr.dflash_drafts_total = mdl.dflash.total_drafts
 				metrics_ptr.dflash_trimmed_tokens_total = mdl.dflash.trimmed_tokens
 				metrics_ptr.dflash_ctx_kv_appends_total = mdl.dflash.ctx_kv_appends
+				if mdl.dflash.total_drafts > 0 {
+					metrics_ptr.dflash_avg_draft_us = mdl.dflash.total_draft_us / f64(mdl.dflash.total_drafts)
+				}
 				metrics_ptr.mu.unlock()
 			}
 			for orig_i in fallback_orig_idx {
@@ -2330,6 +2345,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		slot_saves:        map[int]string{}
 		buf_pool:          buf_pool
 		cancel_pipe:       cancel_pipe
+		tenant_quotas:     tenant_quotas
+		lane_admission:    lane_admission
 	}
 	// R-3 §7.2 seam — the single scheduler-owner thread is constructed and
 	// started ONLY when ESV_SCHED_OWNER arms it. Unset (the spine default and

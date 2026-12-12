@@ -232,7 +232,7 @@ pub:
 	nudge_prompt string
 }
 
-pub fn check_stuck_escape(mut st StuckEscapeState, action_sig string) StuckEscapeVerdict {
+fn check_stuck_escape(mut st StuckEscapeState, action_sig string) StuckEscapeVerdict {
 	sig := action_sig.trim_space()
 	if sig.len == 0 {
 		return StuckEscapeVerdict{
@@ -334,7 +334,7 @@ pub:
 	max_mem_mb      int = 256
 }
 
-pub fn verify_python_sandbox_policy(code string) PythonSandboxVerdict {
+fn verify_python_sandbox_policy(code string) PythonSandboxVerdict {
 	mut reasons := []string{}
 	if code.trim_space().len == 0 {
 		reasons << 'empty_code'

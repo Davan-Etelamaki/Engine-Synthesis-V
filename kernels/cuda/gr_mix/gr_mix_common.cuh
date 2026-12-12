@@ -1,7 +1,7 @@
 #pragma once
 
 #include "common/es_pdl.cuh"
-#include "es_kernels.h"
+#include "es_kernels/gr_mix.h"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -323,7 +323,7 @@ pub fn (mut pt PageTable) configure_host_chats(sysmem_recurrent_mb int) {
 }
 
 pub fn (mut pt PageTable) configure_runtime_knobs(kv_codec_raw string, nvfp4_fast_q bool, nvfp4_fast_dq bool, dual_stream_dma bool, kva_split_layer int, prefill_head_alias bool, photon_enabled bool) {
-	pt.kv_codec = parse_kv_codec(kv_codec_raw)
+	pt.set_kv_codec(kv_codec_raw)
 	pt.nvfp4_fast_q = nvfp4_fast_q
 	pt.nvfp4_fast_dq = nvfp4_fast_dq
 	pt.dual_stream_dma = dual_stream_dma
@@ -462,6 +462,24 @@ pub fn (mut pt PageTable) load_offloaded_prefix_pages_batch(phashes []u64) ([][]
 	if phashes.len == 0 {
 		return results, 0, 0
 	}
+	if phashes.len == 1 && phashes[0] != 0 {
+		phash := phashes[0]
+		if bytes, from_disk := pt.load_offloaded_prefix_page(phash) {
+			results[0] = bytes
+			pt.restores++
+			if from_disk {
+				pt.store_offloaded_prefix_page(phash, bytes) or {}
+				return results, 0, 1
+			}
+			pt.access_tick++
+			if phash in pt.ram_pages {
+				pt.ram_pages[phash].last_access = pt.access_tick
+			}
+			pt.ram_lru << phash
+			return results, 1, 0
+		}
+		return results, 0, 0
+	}
 	mut ram_hits := 0
 	mut disk_hits := 0
 	mut disk_indices := []int{}
@@ -520,6 +538,14 @@ pub fn (mut pt PageTable) load_offloaded_prefix_pages_batch(phashes []u64) ([][]
 }
 
 pub fn (mut pt PageTable) flush_ram_to_disk() int {
+	if pt.branch_wb.pending.len > 0 {
+		ready := pt.branch_wb.drain_valid(&pt.provenance)
+		for t in ready {
+			if t.payload.len > 0 && t.branch_id != 0 {
+				pt.store_offloaded_prefix_page(t.branch_id, t.payload) or {}
+			}
+		}
+	}
 	if pt.disk_tier == unsafe { nil } {
 		return 0
 	}
@@ -533,7 +559,7 @@ pub fn (mut pt PageTable) flush_ram_to_disk() int {
 }
 
 pub fn (pt &PageTable) ram_prefix_pages_count() int {
-	return pt.ram_pages.len
+	return pt.ram_page_count()
 }
 
 pub fn (pt &PageTable) disk_prefix_pages_count() int {
@@ -591,10 +617,11 @@ fn chain_token_hash(prev_h u64, tok u32) u64 {
 }
 
 pub fn (mut pt PageTable) alloc_page(is_sink bool) !int {
-	if pt.free_list.len == 0 {
+	if pt.vram_free_count() == 0 {
 		return error('no free KV pages')
 	}
 	pid := pt.free_list.pop()
+	_ = pt.provenance.issue_stamp(pid)
 	pt.access_tick++
 	pt.pages[pid].ref_count = 1
 	pt.pages[pid].tier = .vram
@@ -616,7 +643,7 @@ pub fn (mut pt PageTable) alloc_page(is_sink bool) !int {
 		.nvfp4_sealed
 	}
 	if pt.vmm_pool.max_slabs > 0 {
-		used_pages := pt.pages.len - pt.free_list.len
+		used_pages := pt.vram_used_count()
 		want_slabs := (used_pages + 63) / 64
 		if want_slabs > pt.vmm_pool.active_slabs {
 			_ = pt.vmm_pool.reserve_slabs(want_slabs - pt.vmm_pool.active_slabs) or { pt.vmm_pool.active_slabs }
@@ -706,9 +733,10 @@ fn (mut pt PageTable) reset_page_to_free(pid int) {
 	pt.pages[pid].gdsf_base_l = 0.0
 	pt.pages[pid].data = []u8{}
 	pt.page_bounds.delete(pid)
+	pt.provenance.invalidate_page(pid)
 	pt.free_list << pid
 	if pt.vmm_pool.active_slabs > 0 {
-		used_pages := pt.pages.len - pt.free_list.len
+		used_pages := pt.vram_used_count()
 		want_slabs := (used_pages + 63) / 64
 		if pt.vmm_pool.active_slabs > want_slabs {
 			_ = pt.vmm_pool.release_slabs(pt.vmm_pool.active_slabs - want_slabs)
@@ -1037,6 +1065,9 @@ pub fn (mut pt PageTable) rewind(seq_id int, num_tokens int) !int {
 	pt.apply_sealkv_window(pids)
 	pt.seq_pages[seq_id] = pids
 	pt.seq_lens[seq_id] = new_len
+	if seq_id >= 0 {
+		pt.branch_wb.cancel_fence(u64(seq_id))
+	}
 	pt.photon_hier.rewind(num_tokens)
 	return new_len
 }
@@ -1121,6 +1152,7 @@ pub fn (mut pt PageTable) demote_to_ram(phys_id int) !u64 {
 	if (pt.host_kv_pool.max_host_bytes > 0 || pt.host_kv_pool.resident_budget_pages > 0) && p.data.len > 0 {
 		pt.host_kv_pool.put_page(phash, 0, p.data) or {}
 	}
+	_ = pt.mark_page_offloaded_copy(phys_id, true)
 	pt.evictions_to_ram++
 	if pt.xpool_reclaim && pt.pages[phys_id].ref_count == 0 {
 		pt.reset_page_to_free(phys_id)
@@ -1238,35 +1270,22 @@ pub fn (mut pt PageTable) evict_lru_to_ram() !int {
 	mut best_pid := -1
 	mut best_tick := u64(0xffffffffffffffff)
 	// First check unreferenced (ref_count == 0) pages that can be reclaimed to free_list immediately,
-	// then fall back to sealed interior / tail pages with ref_count == 1.
-	for pass := 0; pass < 3; pass++ {
-		for p in pt.pages {
-			if p.state == .free_page || p.tier != .vram {
-				continue
-			}
-			if pt.is_page_pinned_sys(p.page_id) {
-				continue
-			}
-			if pass == 0 {
-				if p.ref_count != 0 {
-					continue
-				}
-			} else if pass == 1 {
-				if p.ref_count != 1 || p.state != .nvfp4_sealed {
-					continue
-				}
-			} else {
-				if p.ref_count != 1 || p.state == .fp16_sink {
-					continue
-				}
-			}
-			if p.last_access < best_tick {
-				best_tick = p.last_access
-				best_pid = p.page_id
-			}
+	// then fall back to sealed interior / tail pages with ref_count == 1 via find_cold_vram_page.
+	for p in pt.pages {
+		if p.state == .free_page || p.tier != .vram || p.ref_count != 0 {
+			continue
 		}
-		if best_pid >= 0 {
-			break
+		if pt.is_page_pinned_sys(p.page_id) {
+			continue
+		}
+		if p.last_access < best_tick {
+			best_tick = p.last_access
+			best_pid = p.page_id
+		}
+	}
+	if best_pid < 0 {
+		if cold := pt.find_cold_vram_page() {
+			best_pid = cold
 		}
 	}
 	if best_pid < 0 {

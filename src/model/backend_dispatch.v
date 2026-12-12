@@ -198,7 +198,7 @@ pub fn select_runtime_backend(sm_arch int) BackendCapability {
 	return cat[cat.len - 1]
 }
 
-pub fn select_best_backend(available []BackendCapability, needs_fp8 bool, min_smem_bytes u32) !BackendCapability {
+fn select_best_backend(available []BackendCapability, needs_fp8 bool, min_smem_bytes u32) !BackendCapability {
 	mut best := BackendCapability{}
 	mut found := false
 	for b in available {
@@ -220,7 +220,7 @@ pub fn select_best_backend(available []BackendCapability, needs_fp8 bool, min_sm
 }
 
 // check_allocation enforces AMD RDNA UMA memory headroom so GPU allocations cannot starve OS RAM.
-pub fn (g &RdnaUmaGuard) check_allocation(requested_bytes u64, current_used_bytes u64) !bool {
+fn (g &RdnaUmaGuard) check_allocation(requested_bytes u64, current_used_bytes u64) !bool {
 	if g.total_uma_bytes <= g.os_reserve_bytes {
 		return error('RDNA UMA guard misconfigured: total=${g.total_uma_bytes} <= reserve=${g.os_reserve_bytes}')
 	}
@@ -235,7 +235,7 @@ pub fn (g &RdnaUmaGuard) check_allocation(requested_bytes u64, current_used_byte
 
 // vulkan_smem_preflight statically verifies Vulkan SPIR-V shared memory & workgroup bounds
 // before vkCreateComputePipelines to prevent driver crashes.
-pub fn vulkan_smem_preflight(kernel_smem_bytes u32, device_max_smem_bytes u32, workgroup_size u32) !bool {
+fn vulkan_smem_preflight(kernel_smem_bytes u32, device_max_smem_bytes u32, workgroup_size u32) !bool {
 	if workgroup_size == 0 || workgroup_size > 1024 {
 		return error('Vulkan preflight rejected invalid workgroup_size=${workgroup_size}')
 	}
@@ -245,7 +245,7 @@ pub fn vulkan_smem_preflight(kernel_smem_bytes u32, device_max_smem_bytes u32, w
 	return true
 }
 
-pub fn validate_seismic_plan(plan SeismicKernelPlan, cap BackendCapability) ! {
+fn validate_seismic_plan(plan SeismicKernelPlan, cap BackendCapability) ! {
 	if plan.tile_m == 0 || plan.tile_n == 0 || plan.tile_k == 0 {
 		return error('Seismic plan requires non-zero tile dimensions')
 	}
@@ -260,7 +260,7 @@ pub fn validate_seismic_plan(plan SeismicKernelPlan, cap BackendCapability) ! {
 	}
 }
 
-pub fn build_nvrtc_flags(sm_arch int, fast_math bool, use_fp8 bool) []string {
+fn build_nvrtc_flags(sm_arch int, fast_math bool, use_fp8 bool) []string {
 	arch := if sm_arch >= 120 { 'compute_120a' } else if sm_arch >= 80 { 'compute_${sm_arch}' } else { 'compute_89' }
 	mut flags := ['--gpu-architecture=${arch}', '--std=c++20']
 	if fast_math {
@@ -273,7 +273,7 @@ pub fn build_nvrtc_flags(sm_arch int, fast_math bool, use_fp8 bool) []string {
 }
 
 // CPU SIMD-friendly reference kernels (4-way unrolled dot product & RMSNorm).
-pub fn cpu_simd_dot_f32(a []f32, b []f32) !f32 {
+fn cpu_simd_dot_f32(a []f32, b []f32) !f32 {
 	if a.len != b.len {
 		return error('cpu_simd_dot_f32 len mismatch: ${a.len} != ${b.len}')
 	}
@@ -297,7 +297,7 @@ pub fn cpu_simd_dot_f32(a []f32, b []f32) !f32 {
 	return f32((s0 + s1) + (s2 + s3) + tail)
 }
 
-pub fn cpu_simd_rmsnorm_f32(x []f32, w []f32, eps f32) ![]f32 {
+fn cpu_simd_rmsnorm_f32(x []f32, w []f32, eps f32) ![]f32 {
 	if x.len == 0 || x.len != w.len {
 		return error('cpu_simd_rmsnorm_f32 invalid len: x=${x.len} w=${w.len}')
 	}
@@ -315,7 +315,7 @@ pub fn cpu_simd_rmsnorm_f32(x []f32, w []f32, eps f32) ![]f32 {
 
 // plan_dual_gpu_peer_graph validates a dual-GPU peer transfer topology and selects direct
 // peer CUDA Graph memcpy vs host-staged fallback.
-pub fn plan_dual_gpu_peer_graph(gpu_a int, gpu_b int, p2p_accessible bool, link_bw_gbps f64, payload_bytes u64) !DualGpuPeerGraphPlan {
+fn plan_dual_gpu_peer_graph(gpu_a int, gpu_b int, p2p_accessible bool, link_bw_gbps f64, payload_bytes u64) !DualGpuPeerGraphPlan {
 	if gpu_a < 0 || gpu_b < 0 {
 		return error('negative GPU ordinal in peer graph plan: (${gpu_a}, ${gpu_b})')
 	}

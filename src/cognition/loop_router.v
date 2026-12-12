@@ -13,7 +13,7 @@ pub:
 	early_exit_margin f32  = 0.85
 }
 
-pub fn (cfg &LoopLatentConfig) should_reuse_base_kv(pass int) bool {
+fn (cfg &LoopLatentConfig) should_reuse_base_kv(pass int) bool {
 	return cfg.share_base_kv && pass > 0
 }
 
@@ -367,7 +367,7 @@ pub fn should_keep_decoded_stream(first_forced_at int, finish_reason string) boo
 
 // Compute soft thinking landing budget as `max_tokens - effective_answer_reserve`
 // without imposing any ceiling on the answer phase when thinking finishes early.
-pub fn compute_auto_thinking_budget(max_tokens int, answer_reserve int) int {
+fn compute_auto_thinking_budget(max_tokens int, answer_reserve int) int {
 	if max_tokens <= 0 {
 		return 0
 	}
@@ -386,7 +386,7 @@ pub fn compute_auto_thinking_budget(max_tokens int, answer_reserve int) int {
 // Effective answer token limit after thinking ends: an early-ending think phase
 // leaves the entire remaining `max_tokens - think_tokens_used` budget for the answer
 // (never artificially clamped to `answer_reserve`).
-pub fn effective_answer_token_limit(max_tokens int, think_tokens_used int) int {
+fn effective_answer_token_limit(max_tokens int, think_tokens_used int) int {
 	if max_tokens <= 0 {
 		return 0
 	}
@@ -451,7 +451,7 @@ fn clamp_thinking_budget_for_max_tokens(budget int, max_tokens int, explicit_res
 // across OpenAI, Anthropic, vLLM, Qwen, DeepSeek, Gemini, and Ollama payloads,
 // resolves all 7 effort levels, and clamps thinking budget against short `max_tokens`
 // so an answer reserve is always preserved.
-pub fn parse_thinking_budget_request(req_json string, default_budget int, max_tokens int) ThinkingBudgetConfig {
+fn parse_thinking_budget_request(req_json string, default_budget int, max_tokens int) ThinkingBudgetConfig {
 	mut enable_thinking := true
 	mut budget := default_budget
 	mut effort := ''
@@ -788,7 +788,7 @@ pub fn (mut c ThinkingBudgetController) observe_token(tok_text string, draft_acc
 	return c.evaluate_budget_action(tok_text)
 }
 
-pub fn (mut c ThinkingBudgetController) observe_token_with_id(tok_id u32, tok_text string, draft_accepted bool) ThinkingAction {
+fn (mut c ThinkingBudgetController) observe_token_with_id(tok_id u32, tok_text string, draft_accepted bool) ThinkingAction {
 	if c.loop_guard.push_and_check(tok_id) {
 		c.loop_aborted = true
 		c.in_thinking = false
@@ -1055,7 +1055,7 @@ pub fn (mut g LoopGuard) check_tool_call(tc ParsedToolCall) bool {
 
 // History loop-collapse (D3-11): collapses consecutive identical assistant messages in
 // conversation history into a single message with a `[repeated N times]` marker.
-pub fn collapse_history_loops(msgs []tokenizer.ChatMessage) []tokenizer.ChatMessage {
+fn collapse_history_loops(msgs []tokenizer.ChatMessage) []tokenizer.ChatMessage {
 	mut out := []tokenizer.ChatMessage{cap: msgs.len}
 	mut i := 0
 	for i < msgs.len {
@@ -1117,7 +1117,7 @@ fn is_dry_breaker(tok int, breakers []int) bool {
 //   multiplier * base^(max_match_len - allowed_length)
 // when `max_match_len >= allowed_length`.
 // Returns the number of distinct tokens penalized.
-pub fn apply_dry_penalty(mut logits []f32, history []int, cfg DrySamplerConfig) int {
+fn apply_dry_penalty(mut logits []f32, history []int, cfg DrySamplerConfig) int {
 	if cfg.multiplier <= 0.0 || cfg.penalty_last_n == 0 || history.len < 2 || logits.len == 0 {
 		return 0
 	}
@@ -1179,7 +1179,7 @@ pub fn apply_dry_penalty(mut logits []f32, history []int, cfg DrySamplerConfig) 
 // Apply repetition, frequency, and presence penalties strictly over the last
 // `penalty_last_n` tokens (`0` = disabled, `-1` = full history).
 // Returns the number of distinct tokens penalized.
-pub fn apply_windowed_penalties(mut logits []f32, history []int, penalty_last_n int, rep_penalty f32, freq_penalty f32, pres_penalty f32) int {
+fn apply_windowed_penalties(mut logits []f32, history []int, penalty_last_n int, rep_penalty f32, freq_penalty f32, pres_penalty f32) int {
 	if penalty_last_n == 0 || history.len == 0 || logits.len == 0 {
 		return 0
 	}
@@ -1232,7 +1232,7 @@ pub:
 // Resolve `logit_bias` entries keyed either by integer token ID ("151645") or
 // by literal token text ("<|im_end|>", "Sorry") against `vocab_strs`.
 // Clamps biases to `[-max_abs_bias, +max_abs_bias]` and merges duplicate IDs.
-pub fn resolve_text_logit_bias(raw_bias map[string]f32, vocab_strs []string, max_abs_bias f32) []ResolvedLogitBias {
+fn resolve_text_logit_bias(raw_bias map[string]f32, vocab_strs []string, max_abs_bias f32) []ResolvedLogitBias {
 	cap_bias := if max_abs_bias > 0.0 { max_abs_bias } else { f32(100.0) }
 	mut merged := map[int]f32{}
 	mut text_to_id := map[string]int{}
@@ -1302,7 +1302,7 @@ pub fn resolve_text_logit_bias(raw_bias map[string]f32, vocab_strs []string, max
 	return out
 }
 
-pub fn apply_resolved_logit_bias(mut logits []f32, biases []ResolvedLogitBias) {
+fn apply_resolved_logit_bias(mut logits []f32, biases []ResolvedLogitBias) {
 	for b in biases {
 		if b.token_id >= 0 && b.token_id < logits.len {
 			logits[b.token_id] += b.bias
@@ -1421,7 +1421,7 @@ pub fn model_card_default_sampling(model_name string) ModelCardSamplingProfile {
 //     unconditionally override client request values.
 //   - Otherwise, starts from the model-card default profile and overrides only
 //     fields explicitly supplied in the request.
-pub fn resolve_effective_sampling(req SamplerParams, req_has_temp bool, req_has_top_p bool, req_has_top_k bool, req_has_min_p bool, model_name string, force_sampling bool, forced SamplerParams) SamplerParams {
+fn resolve_effective_sampling(req SamplerParams, req_has_temp bool, req_has_top_p bool, req_has_top_k bool, req_has_min_p bool, model_name string, force_sampling bool, forced SamplerParams) SamplerParams {
 	if force_sampling {
 		return normalize_sampler_params(forced)
 	}
@@ -1473,7 +1473,7 @@ fn dedup_valid_eos(raw []int, vocab_size int) []int {
 //   Tier 1: `generation_config.json` `eos_token_id`
 //   Tier 2: `config.json` `eos_token_id`
 //   Tier 3: Vocabulary probe for canonical end-of-turn / EOS sentinel strings
-pub fn resolve_eos_tokens_3tier(gen_config_eos []int, config_eos []int, vocab_strs []string, vocab_size int) EosResolutionResult {
+fn resolve_eos_tokens_3tier(gen_config_eos []int, config_eos []int, vocab_strs []string, vocab_size int) EosResolutionResult {
 	eff_v := if vocab_size > 0 { vocab_size } else { vocab_strs.len }
 	t1 := dedup_valid_eos(gen_config_eos, eff_v)
 	if t1.len > 0 {

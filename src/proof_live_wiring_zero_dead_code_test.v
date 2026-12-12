@@ -414,6 +414,9 @@ fn test_live_wiring_model_loader_graph_loop_cjk_and_ffi_coverage() {
 		unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0, f32(10000.0), f32(1e-6), st)
 	_ = cuda.dflash2_select_chain_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
 		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, st)
+	_ = cuda.dflash2_select_chain_f16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0,
+		unsafe { nil }, st)
 	_ = cuda.dflash2_select_tree_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
 		0, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0,
 		st)

@@ -1,4 +1,4 @@
-#include "es_kernels.h"
+#include "es_kernels/common.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>

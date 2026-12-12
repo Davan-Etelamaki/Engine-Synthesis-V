@@ -188,7 +188,7 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['draft_mode'] = KnobDescriptor{
 		typ:         'enum'
 		hot:         true
-		enum_values: ['mtp', 'ngram', 'off']
+		enum_values: ['mtp', 'dflash', 'ngram', 'off']
 	}
 	d['loopcd_omega'] = KnobDescriptor{ typ: 'float', unit: '', min_v: 0.0, max_v: 2.0, step: 0.05, hot: true }
 	d['loopcd_ref'] = desc_int(0, 4, true)

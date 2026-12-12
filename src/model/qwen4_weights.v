@@ -520,8 +520,12 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	if m.cfg.embed_host && !dry_run {
 		vocab_sz := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 151936 }
 		hid_sz := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-		if tbl := new_host_embed_table_uva(vocab_sz, hid_sz, 2, true, true) {
+		free_b, _ := cuda.mem_info_bytes() or { u64(0), u64(0) }
+		uva_plan := plan_uva_embed_offload(vocab_sz, hid_sz, 2, free_b, u64(2) * 1024 * 1024 * 1024)
+		if tbl := new_host_embed_table_uva(vocab_sz, hid_sz, 2, true, uva_plan.use_uva || m.cfg.embed_host) {
 			m.host_embed = tbl
+		} else if tbl_host := new_host_embed_table(vocab_sz, hid_sz, 2, true) {
+			m.host_embed = tbl_host
 		}
 	}
 	skip_embed_preload := m.host_embed.enabled && m.host_embed.uva_mapped && m.host_embed.dev_ptr != unsafe { nil }

@@ -309,23 +309,8 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 	} else {
 		cached_prefix = h.match_radix_prefix_tokens_multimodal(prompt_ids, extras.image_spans)
 	}
-	budget := scheduler.compute_request_context_budget(scheduler.RequestBudgetInput{
-		prompt_tokens:          prompt_ids.len
-		cached_prefix_tokens:   cached_prefix
-		max_tokens:             params.max_tokens
-		min_tokens:             extras.min_tokens
-		n:                      extras.n_branches
-		best_of:                extras.best_of
-		enable_thinking:        loop_dec.enable_thinking
-		thinking_budget_tokens: extras.thinking_budget_tokens
-		reasoning_effort:       extras.reasoning_effort
-		is_decision_only:       extras.is_decision_only
-		is_extraction:          extras.is_extraction
-		extraction_fields:      extras.extraction_fields
-		draft_tokens:           cfg_snap.draft_tokens
-		page_size:              cfg_snap.page_size
-		model_max_seq_len:      cfg_snap.max_seq_len
-	})
+	budget := h.compute_http_budget(prompt_ids.len, cached_prefix, params.max_tokens,
+		loop_dec.enable_thinking, extras)
 	mut gbnf_grammar := cognition.GbnfGrammar{}
 	mut gbnf_state := cognition.GbnfState{}
 	mut has_gbnf := false
@@ -1074,23 +1059,8 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	} else {
 		cached_prefix = h.match_radix_prefix_tokens_multimodal(prompt_ids, extras.image_spans)
 	}
-	budget := scheduler.compute_request_context_budget(scheduler.RequestBudgetInput{
-		prompt_tokens:          prompt_ids.len
-		cached_prefix_tokens:   cached_prefix
-		max_tokens:             params.max_tokens
-		min_tokens:             extras.min_tokens
-		n:                      extras.n_branches
-		best_of:                extras.best_of
-		enable_thinking:        loop_dec.enable_thinking
-		thinking_budget_tokens: extras.thinking_budget_tokens
-		reasoning_effort:       extras.reasoning_effort
-		is_decision_only:       extras.is_decision_only
-		is_extraction:          extras.is_extraction
-		extraction_fields:      extras.extraction_fields
-		draft_tokens:           cfg_snap.draft_tokens
-		page_size:              cfg_snap.page_size
-		model_max_seq_len:      cfg_snap.max_seq_len
-	})
+	budget := h.compute_http_budget(prompt_ids.len, cached_prefix, params.max_tokens,
+		loop_dec.enable_thinking, extras)
 	mut gbnf_grammar := cognition.GbnfGrammar{}
 	mut gbnf_state := cognition.GbnfState{}
 	mut has_gbnf := false
@@ -1327,9 +1297,13 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 
 	mut ttft_ms := f64(time.sys_mono_now() - t_start) / 1e6
 	mut t_dec_start := time.sys_mono_now()
-	mut parser := cognition.StreamParser{
-		has_tools:          h.opts.infer_fn != none || tools_json.len > 0
-		stream_tool_deltas: true
+	mut parser := if h.opts.infer_fn != none || tools_json.len > 0 {
+		cognition.new_streaming_tool_parser()
+	} else {
+		cognition.StreamParser{
+			has_tools:          false
+			stream_tool_deltas: true
+		}
 	}
 	mut has_tools := false
 	mut stop_hit := false

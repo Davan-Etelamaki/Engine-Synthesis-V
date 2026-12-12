@@ -216,7 +216,7 @@ pub fn (mut c DynamicTemplateController) set_auto_activate(name string) {
 
 // attach_relational_constraints configures FactorSpec (arXiv:2611.02297)
 // deterministic cross-field and schema-level speculative drafting rules.
-pub fn (mut c DynamicTemplateController) attach_relational_constraints(rules []RelationalConstraint) {
+fn (mut c DynamicTemplateController) attach_relational_constraints(rules []RelationalConstraint) {
 	c.factorspec.set_constraints(rules)
 }
 
@@ -660,7 +660,7 @@ pub fn (mut c DynamicTemplateController) next_fast_forward_chunk() string {
 // next_speculative_draft returns deterministic FactorSpec relational/const/singleton-enum
 // value drafts plus structural transitions (and mid-field date separators while awaiting
 // a date value).
-pub fn (mut c DynamicTemplateController) next_speculative_draft() string {
+fn (mut c DynamicTemplateController) next_speculative_draft() string {
 	if !c.active || c.complete || c.awaiting_optional_key {
 		return ''
 	}
@@ -1174,11 +1174,11 @@ pub fn (mut c DynamicTemplateController) advance_after_model_token(tok_text stri
 
 fn (mut c DynamicTemplateController) advance_xml_token(tok_text string) {
 	c.value_buf += tok_text
-	idx := find_valid_param_close(c.value_buf, true)
-	if idx < 0 {
+	idx, close_len := find_valid_param_close_with_len(c.value_buf, true, false)
+	if idx < 0 || close_len <= 0 || idx + close_len > c.value_buf.len {
 		return
 	}
-	tail := c.value_buf[idx + 12..]
+	tail := c.value_buf[idx + close_len..]
 	c.xml_need_leading_nl = tail.len == 0
 	post_nl := if tail.starts_with('\n') { tail[1..] } else { tail }
 	c.value_buf = c.value_buf[..idx].trim_space()

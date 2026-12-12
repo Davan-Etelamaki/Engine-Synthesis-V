@@ -111,6 +111,7 @@ CUDA_TEST_SRCS := $(sort $(wildcard tests/cuda/test_*.cu))
 CUDA_TEST_BINS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%,$(CUDA_TEST_SRCS))
 CUDA_OBJS := $(patsubst kernels/cuda/%.cu,$(OBJ_DIR)/%.o,$(CUDA_SRCS))
 CUDA_DEPS := $(CUDA_OBJS:.o=.d) $(C_EXTRA_OBJS:.o=.d)
+ES_KERNEL_HDRS := kernels/include/es_kernels.h $(wildcard kernels/include/es_kernels/*.h)
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra
 OUT_BIN = bin/engine-synthesis
 MODEL_DIR ?= $(HOME)/models/exl3/3.05bpw_uncensored_ng3
@@ -122,7 +123,7 @@ all: build
 src/server/admin_assets.v: web/admin.html web/admin.js
 	./tools/admin-ui/gen_assets.sh
 
-$(OUT_BIN): $(V_SRCS) kernels/include/es_kernels.h src/server/admin_assets.v bin/libes_kernels.so
+$(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v bin/libes_kernels.so
 	@mkdir -p bin
 	$(V) -d cuda -prod -o $(OUT_BIN) src/main.v
 
@@ -153,7 +154,7 @@ vision-fixtures: bin/gen-vision-fixtures
 verify-vision: vision-fixtures
 	./scripts/bench/validate_vision.sh
 
-build-cpu: $(V_SRCS) kernels/include/es_kernels.h src/server/admin_assets.v
+build-cpu: $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v
 	@mkdir -p bin
 	$(V) -prod -o $(OUT_BIN)-cpu src/main.v
 
@@ -184,7 +185,8 @@ build-cuda: bin/libes_kernels.so
 -include $(CUDA_DEPS)
 
 check-c:
-	$(CC) $(CFLAGS) -fsyntax-only kernels/include/es_kernels.h
+	$(CC) $(CFLAGS) -I kernels/include -fsyntax-only kernels/include/es_kernels.h
+	@for h in kernels/include/es_kernels/*.h; do $(CC) $(CFLAGS) -I kernels/include -fsyntax-only "$$h" || exit 1; done
 	$(CC) $(CFLAGS) -I kernels/include -fsyntax-only kernels/cuda/es_stub.c
 	@if [ -f kernels/cuda/es_llm_stub.c ]; then $(CC) $(CFLAGS) -I kernels/include -fsyntax-only kernels/cuda/es_llm_stub.c; fi
 
@@ -203,7 +205,7 @@ clean:
 test-v:
 	$(V) -path "src:@vlib:@vmodules" -prod test $(V_TEST_SRCS)
 
-$(CUDA_TEST_DIR)/%: tests/cuda/%.cu tests/cuda/test_common.cuh tests/cuda/exl3_ref.cuh kernels/include/es_kernels.h bin/libes_kernels.so
+$(CUDA_TEST_DIR)/%: tests/cuda/%.cu tests/cuda/test_common.cuh tests/cuda/exl3_ref.cuh $(ES_KERNEL_HDRS) bin/libes_kernels.so
 	@mkdir -p $(CUDA_TEST_DIR) $(TMPDIR) $(CCACHE_TEMPDIR)
 	$(NVCC) -O3 -std=c++20 -Xcompiler -Wall,-Wextra,-Werror $(CUDA_GENCODE) -I kernels/include -I tests/cuda $< -L bin -les_kernels -Xlinker -rpath,$(CURDIR)/bin -lcublas -lcublasLt -o $@
 
@@ -232,9 +234,11 @@ check-scripts: build check-contracts
 	@./scripts/check_public_hygiene.sh --self-test
 	@./scripts/check_symbol_coverage.sh
 	@./scripts/check_symbol_coverage.sh --self-test
+	@./scripts/check_no_monoliths.sh
+	@./scripts/check_no_monoliths.sh --self-test
 	@./scripts/e2e_verify.sh --self-test
 	@set +e; ./bin/engine-synthesis --no-such-flag >/dev/null 2>&1; rc=$$?; set -e; if [ "$$rc" -ne 2 ]; then echo "FAIL: expected exit 2 on invalid flag, got $$rc"; exit 1; fi
-	@missing=$$(awk '/^(es_status_t|void|int32_t|int64_t|size_t|uint64_t|float|int)[ \t]+es_[a-zA-Z0-9_]+\(/ { for(i=1;i<=NF;i++) if($$i ~ /^es_[a-zA-Z0-9_]+\(/) { sub(/\(.*/, "", $$i); print $$i } }' kernels/include/es_kernels.h | sort -u | while read -r fn; do grep -rq "\b$${fn}\b" tests/cuda/test_*.cu || echo "$$fn"; done); if [ -n "$$missing" ]; then echo "FAIL: untested es_* kernels in kernels/include/es_kernels.h:"; printf '%s\n' "$$missing"; exit 1; fi; echo "[check-scripts] 100% exported es_* CUDA kernel coverage verified"
+	@missing=$$(awk '/^(es_status_t|void|int32_t|int64_t|size_t|uint64_t|float|int)[ \t]+es_[a-zA-Z0-9_]+\(/ { for(i=1;i<=NF;i++) if($$i ~ /^es_[a-zA-Z0-9_]+\(/) { sub(/\(.*/, "", $$i); print $$i } }' kernels/include/es_kernels/*.h | sort -u | while read -r fn; do grep -rq "\b$${fn}\b" tests/cuda/test_*.cu || echo "$$fn"; done); if [ -n "$$missing" ]; then echo "FAIL: untested es_* kernels in kernels/include/es_kernels/*.h:"; printf '%s\n' "$$missing"; exit 1; fi; echo "[check-scripts] 100% exported es_* CUDA kernel coverage verified"
 	@untested_v=$$(find src -name '*.v' ! -name '*_test.v' | sort | while read -r f; do fns=$$(grep -E '^(pub )?fn ' "$$f" | sed -E 's/.*fn (\([^)]*\) )?([a-zA-Z0-9_]+)\(.*/\2/' | sort -u); [ -z "$$fns" ] && continue; hit=0; for fn in $$fns; do if grep -rqw "$$fn" src/*_test.v src/*/*_test.v 2>/dev/null; then hit=1; break; fi; done; if [ "$$hit" -eq 0 ]; then echo "$$f"; fi; done); if [ -n "$$untested_v" ]; then echo "FAIL: V source modules with zero test hits:"; printf '%s\n' "$$untested_v"; exit 1; fi; echo "[check-scripts] 100% V source module coverage verified"
 
 test-model-gpu: bin/libes_kernels.so

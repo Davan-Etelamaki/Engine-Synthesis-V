@@ -1,4 +1,5 @@
 #include "moe/moe_common.cuh"
+#include "es_kernels/ops.h"
 #include <cublasLt.h>
 #include <cuda_fp8.h>
 #include <dlfcn.h>

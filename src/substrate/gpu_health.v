@@ -190,11 +190,11 @@ pub fn new_gpu_health_probe(interval_s int, stall_timeout_s int, exit_on_dead bo
 }
 
 pub fn (mut p GpuHealthProbe) record_activity() {
+	p.set_activity_ns(time.now().unix_nano())
 	p.mu.@lock()
 	defer {
 		p.mu.unlock()
 	}
-	p.last_activity_ns = time.now().unix_nano()
 	if p.status == .stalled {
 		p.status = .healthy
 	}

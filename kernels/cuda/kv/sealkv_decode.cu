@@ -1,4 +1,5 @@
 #include "sealkv_common.cuh"
+#include "es_kernels/ops.h"
 #include <atomic>
 
 namespace {

@@ -4,8 +4,9 @@ set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "${REPO_ROOT}"
 
-echo "[pre-commit] Running wiring, GPU contract, and public hygiene gates..."
+echo "[pre-commit] Running wiring, GPU contract, public hygiene, and monolith gates..."
 ./scripts/check_zero_unwired.sh
 ./scripts/check_gpu_contracts.sh
 ./scripts/check_public_hygiene.sh
+./scripts/check_no_monoliths.sh
 echo "[pre-commit] ALL GATES GREEN"

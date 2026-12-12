@@ -975,9 +975,8 @@ pub fn (t &TokenizerPrefixTree) compile_json_mask_trie(fsm JsonGrammarFsm) (Voca
 
 fn (t &TokenizerPrefixTree) dfs_gbnf_mask(node_idx int, g &GbnfGrammar, st GbnfState, mut mask VocabBitmask, mut visited TrieVisitCounter) {
 	visited.count++
-	node := t.nodes[node_idx]
-	for ti := node.token_start; ti < node.token_end; ti++ {
-		mask.set_allowed(int(t.token_ids[ti]))
+	for tid in t.node_token_ids(node_idx) {
+		mask.set_allowed(int(tid))
 	}
 	if st.stacks.len == 0 {
 		return

@@ -129,7 +129,7 @@ pub fn compute_vocab_signature(vocab_strs []string) u64 {
 }
 
 // Backward-compatible alias for compute_vocab_signature.
-pub fn vocab_signature(vocab_strs []string) u64 {
+fn vocab_signature(vocab_strs []string) u64 {
 	return compute_vocab_signature(vocab_strs)
 }
 

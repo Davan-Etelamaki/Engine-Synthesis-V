@@ -70,6 +70,8 @@ pub mut:
 	has_pair_table bool
 	short_cache    ShortPretokenCache
 	added_ac       AddedTokenAutomaton
+	added_specs    []AddedTokenSpec
+	ignore_merges  bool
 }
 
 pub fn build_byte_unicode() (map[u8]rune, map[rune]u8) {
@@ -422,6 +424,9 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	mut vocab := map[string]u32{}
 	mut merge_list := []string{}
 	mut added := map[string]u32{}
+	mut added_specs := []AddedTokenSpec{}
+	mut has_strip_spec := false
+	mut ignore_merges := false
 	mut saw_vocab := false
 
 	for {
@@ -461,6 +466,8 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 						j.p++
 						mut tok_str := ''
 						mut tok_id := -1
+						mut tok_lstrip := false
+						mut tok_rstrip := false
 						for {
 							j.skip_ws()
 							if j.p >= j.s.len || j.s[j.p] == `}` {
@@ -478,12 +485,37 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 								tok_str = j.read_str()!
 							} else if ak == 'id' {
 								tok_id = j.read_int()!
+							} else if ak == 'lstrip' {
+								j.skip_ws()
+								if j.p + 4 <= j.s.len && j.s[j.p..j.p + 4] == 'true' {
+									tok_lstrip = true
+									j.p += 4
+								} else {
+									j.skip_val()!
+								}
+							} else if ak == 'rstrip' {
+								j.skip_ws()
+								if j.p + 4 <= j.s.len && j.s[j.p..j.p + 4] == 'true' {
+									tok_rstrip = true
+									j.p += 4
+								} else {
+									j.skip_val()!
+								}
 							} else {
 								j.skip_val()!
 							}
 						}
 						if tok_str.len > 0 && tok_id >= 0 {
 							added[tok_str] = u32(tok_id)
+							if tok_lstrip || tok_rstrip {
+								has_strip_spec = true
+							}
+							added_specs << AddedTokenSpec{
+								content: tok_str
+								id:      u32(tok_id)
+								lstrip:  tok_lstrip
+								rstrip:  tok_rstrip
+							}
 						}
 					} else {
 						j.skip_val()!
@@ -575,6 +607,14 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 					} else {
 						j.skip_val()!
 					}
+				} else if mk == 'ignore_merges' {
+					j.skip_ws()
+					if j.p + 4 <= j.s.len && j.s[j.p..j.p + 4] == 'true' {
+						ignore_merges = true
+						j.p += 4
+					} else {
+						j.skip_val()!
+					}
 				} else {
 					j.skip_val()!
 				}
@@ -586,7 +626,12 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	if !saw_vocab {
 		return error('tokenizer.json missing model.vocab')
 	}
-	return new_bpe_tokenizer(vocab, merge_list, added)
+	mut tok := new_bpe_tokenizer(vocab, merge_list, added)
+	if has_strip_spec {
+		tok.added_specs = added_specs
+	}
+	tok.ignore_merges = ignore_merges
+	return tok
 }
 
 @[inline]
@@ -813,6 +858,9 @@ fn (t &BpeTokenizer) word_to_initial_ids(w string) []u32 {
 fn (t &BpeTokenizer) encode_word_uncached(w string) []u32 {
 	if w.len == 0 {
 		return []u32{}
+	}
+	if t.ignore_merges && t.has_pair_table {
+		return encode_pretoken_with_ignore_merges(t.vocab, &t.pair_table, t.byte_id, t.has_byte_id, w, true)
 	}
 	return t.bpe_merge_ids(t.word_to_initial_ids(w))
 }
@@ -1071,6 +1119,17 @@ pub fn (mut t BpeTokenizer) encode(text string) []u32 {
 	if text.len == 0 {
 		return []u32{}
 	}
+	if t.added_specs.len > 0 {
+		mut ids := []u32{}
+		for seg in split_with_added_tokens(text, t.added_specs) {
+			if seg.is_added {
+				ids << seg.token_id
+			} else if seg.text.len > 0 {
+				ids << t.encode_plain(seg.text)
+			}
+		}
+		return ids
+	}
 	if !t.added_ac.has_entries {
 		return t.encode_plain(text)
 	}
@@ -1094,6 +1153,17 @@ pub fn (mut t BpeTokenizer) encode(text string) []u32 {
 pub fn (t &BpeTokenizer) encode_readonly(text string) []u32 {
 	if text.len == 0 {
 		return []u32{}
+	}
+	if t.added_specs.len > 0 {
+		mut ids := []u32{}
+		for seg in split_with_added_tokens(text, t.added_specs) {
+			if seg.is_added {
+				ids << seg.token_id
+			} else if seg.text.len > 0 {
+				ids << t.encode_plain_readonly(seg.text)
+			}
+		}
+		return ids
 	}
 	if !t.added_ac.has_entries {
 		return t.encode_plain_readonly(text)
@@ -1486,103 +1556,15 @@ pub fn render_chat_prompt(messages []ChatMessage, tools []ChatTool, enable_think
 		return render_custom_template_single_pass(custom_template, sys_txt, tools_block, user_txt, conv_sb.str(), enable_thinking)
 	}
 
-	mut last_query_idx := -1
-	for i := messages.len - 1; i >= 0; i-- {
-		if messages[i].role == 'user' {
-			last_query_idx = i
-			break
-		}
-	}
-
+	segs := render_chat_segments(messages, tools, enable_thinking, preserve_thinking, custom_template)
+	has_sys := messages.len > 0 && (messages[0].role == 'system' || messages[0].role == 'developer')
 	mut sb := strings.new_builder(1024)
-	mut start_idx := 0
-	if messages.len > 0 && (messages[0].role == 'system' || messages[0].role == 'developer') {
-		sb.write_string('<|im_start|>system\n')
-		sb.write_string(messages[0].content)
-		if tools_block.len > 0 {
-			if messages[0].content.len > 0 {
-				sb.write_string('\n\n')
-			}
-			sb.write_string(tools_block)
+	for seg_idx, seg in segs {
+		if seg.allow_special || (has_sys && seg_idx == 1 && seg.text == messages[0].content) {
+			sb.write_string(seg.text)
+		} else {
+			sb.write_string(escape_chat_control_tags(seg.text))
 		}
-		sb.write_string('<|im_end|>\n')
-		start_idx = 1
-	} else if tools_block.len > 0 {
-		sb.write_string('<|im_start|>system\n')
-		sb.write_string(tools_block)
-		sb.write_string('<|im_end|>\n')
-	}
-
-	mut i := start_idx
-	for i < messages.len {
-		m := messages[i]
-		if m.role == 'tool' {
-			// Group consecutive tool responses into a single user turn with <tool_response> blocks.
-			sb.write_string('<|im_start|>user')
-			for i < messages.len && messages[i].role == 'tool' {
-				sb.write_string('\n<tool_response>\n')
-				sb.write_string(escape_chat_control_tags(messages[i].content))
-				sb.write_string('\n</tool_response>')
-				i++
-			}
-			sb.write_string('<|im_end|>\n')
-			continue
-		}
-		if m.role == 'assistant' {
-			sb.write_string('<|im_start|>assistant\n')
-			keep_think := preserve_thinking || i > last_query_idx
-			mut content := m.content
-			mut reasoning := m.reasoning_content
-			if !keep_think {
-				content = strip_think_block(content)
-				reasoning = ''
-			} else if reasoning.len == 0 {
-				// Extract embedded <think> if caller passed raw content, preserving pre-<think> text.
-				if start_t := content.index('<think>') {
-					if end_t := content.index_after('</think>', start_t + 7) {
-						reasoning = content[start_t + 7..end_t].trim('\n')
-						prefix := content[..start_t]
-						suffix := content[end_t + 8..].trim_left('\n')
-						if prefix.len == 0 {
-							content = suffix
-						} else if suffix.len == 0 {
-							content = prefix.trim_right('\n')
-						} else {
-							content = prefix.trim_right('\n') + '\n' + suffix
-						}
-					}
-				}
-			}
-			if reasoning.len > 0 {
-				sb.write_string('<think>\n')
-				sb.write_string(escape_chat_control_tags(reasoning))
-				sb.write_string('\n</think>\n\n')
-			}
-			sb.write_string(escape_chat_control_tags(content))
-			if m.tool_calls.len > 0 {
-				for idx, tc in m.tool_calls {
-					if content.len > 0 || idx > 0 {
-						sb.write_string('\n')
-					}
-					sb.write_string(format_tool_call_xml(tc))
-				}
-			}
-			sb.write_string('<|im_end|>\n')
-			i++
-			continue
-		}
-		eff_role := if m.role == 'developer' { 'system' } else { m.role }
-		sb.write_string('<|im_start|>')
-		sb.write_string(eff_role)
-		sb.write_string('\n')
-		sb.write_string(escape_chat_control_tags(m.content))
-		sb.write_string('<|im_end|>\n')
-		i++
-	}
-
-	sb.write_string('<|im_start|>assistant\n')
-	if !enable_thinking {
-		sb.write_string('<think>\n\n</think>\n\n')
 	}
 	return sb.str()
 }

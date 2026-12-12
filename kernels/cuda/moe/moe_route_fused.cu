@@ -1,4 +1,4 @@
-#include "es_kernels.h"
+#include "es_kernels/moe.h"
 #include "common/es_pdl.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

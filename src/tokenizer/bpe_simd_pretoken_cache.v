@@ -1043,7 +1043,7 @@ pub fn (mut c ShortPretokenCache) put(bytes []u8, ids []u32) bool {
 	}
 	key := pack_short_pretoken_key(bytes) or { return false }
 	// Enforce load factor <= 0.75 before insert.
-	if (c.count + 1) * 4 > c.cap_slots * 3 {
+	if c.load_factor() >= 0.75 || (c.count + 1) * 4 > c.cap_slots * 3 {
 		c.grow()
 	}
 	val_in, ext_in, is_inline := pack_inline_tokens(ids)
@@ -1142,7 +1142,7 @@ pub fn (mut c ShortPretokenCache) put_str(s string, ids []u32) bool {
 		return false
 	}
 	key := pack_short_pretoken_str(s) or { return false }
-	if (c.count + 1) * 4 > c.cap_slots * 3 {
+	if c.load_factor() >= 0.75 || (c.count + 1) * 4 > c.cap_slots * 3 {
 		c.grow()
 	}
 	val_in, ext_in, is_inline := pack_inline_tokens(ids)

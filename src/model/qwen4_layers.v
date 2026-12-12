@@ -812,6 +812,9 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 		if num_experts > 0 {
 			eid := lw.idx % num_experts
 			_, _, _ = m.expert_cache.record_and_ensure_resident(lw.idx, eid)
+			if m.moe_managed.cfg.enabled {
+				_ = m.moe_managed.access_expert(lw.idx, eid)
+			}
 			if m.last_routed_experts.len == 0 {
 				m.last_routed_experts = [eid]
 			} else {

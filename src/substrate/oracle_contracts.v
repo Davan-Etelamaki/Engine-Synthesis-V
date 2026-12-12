@@ -223,7 +223,7 @@ pub:
 	gate_passed     bool
 }
 
-pub fn evaluate_regrade_suite(suite string, items []TaskRegradeItem, max_regressions int) RegradeReport {
+fn evaluate_regrade_suite(suite string, items []TaskRegradeItem, max_regressions int) RegradeReport {
 	mut base_p := 0
 	mut cand_p := 0
 	mut reg := 0
@@ -270,7 +270,7 @@ pub:
 	violations []string
 }
 
-pub fn validate_ui_test_manifest(scenarios []PlaywrightScenario) UiTestManifestVerdict {
+fn validate_ui_test_manifest(scenarios []PlaywrightScenario) UiTestManifestVerdict {
 	mut violations := []string{}
 	if scenarios.len == 0 {
 		violations << 'empty_scenarios'

@@ -4,6 +4,7 @@ import cuda
 import json2
 import loader
 import os
+import time
 
 pub const dflash_max_batch = 8
 pub const dflash_tree_buckets = [3, 5, 7, 11, 15]
@@ -122,10 +123,13 @@ pub mut:
 	d_tree_parents &i32 = unsafe { nil }
 	d_tree_scores  &f32 = unsafe { nil }
 	d_tree_count   &int = unsafe { nil }
-	confidence_thresh f32 = 0.35
+	d_sel_scratch  voidptr
+	confidence_thresh f32 = 0.05
 	total_drafts      u64
 	trimmed_tokens    u64
 	ctx_kv_appends    u64
+	last_draft_us     f64
+	total_draft_us    f64
 }
 
 fn json_int_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def int) int {
@@ -307,7 +311,7 @@ pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafte
 		weight_ptrs:       map[string]voidptr{}
 		pinned_ptrs:       map[string]voidptr{}
 		target_layer_slot: tap_map
-		confidence_thresh: 0.35
+		confidence_thresh: 0.05
 	}
 }
 
@@ -554,6 +558,8 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	d.d_tree_parents = &i32(cuda.malloc_device(16 * 4)!)
 	d.d_tree_scores = &f32(cuda.malloc_device(16 * 4)!)
 	d.d_tree_count = &int(cuda.malloc_device(4)!)
+	n_draft := if bs > 1 { bs - 1 } else { u64(1) }
+	d.d_sel_scratch = cuda.malloc_device(u64(eff_bsz) * n_draft * 32 * 288)!
 	d.scratch_bsz = eff_bsz
 	d.tap_cap_rows = int(ctx_rows)
 	d.scratch_ready = true
@@ -578,7 +584,7 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 			voidptr(d.d_slot_ids), voidptr(d.d_ctx_lens), voidptr(d.d_base_pos),
 			voidptr(d.d_ring_pos), voidptr(d.d_out_tokens), voidptr(d.d_out_probs),
 			voidptr(d.d_out_sum_sq), voidptr(d.d_tree_tokens), voidptr(d.d_tree_parents),
-			voidptr(d.d_tree_scores), voidptr(d.d_tree_count)]
+			voidptr(d.d_tree_scores), voidptr(d.d_tree_count), d.d_sel_scratch]
 		for p in ptrs {
 			if p != unsafe { nil } {
 				cuda.free_device(p)
@@ -618,6 +624,7 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 	d.d_tree_parents = unsafe { nil }
 	d.d_tree_scores = unsafe { nil }
 	d.d_tree_count = unsafe { nil }
+	d.d_sel_scratch = unsafe { nil }
 	d.scratch_bsz = 0
 	d.tap_cap_rows = 0
 	d.scratch_ready = false
@@ -717,7 +724,7 @@ pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz
 	d.ctx_kv_appends += u64(bsz * eff_new)
 }
 
-fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, stream cuda.Stream) ! {
+fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, skip_root_row bool, cast_f32 bool, stream cuda.Stream) ! {
 	bs := d.cfg.block_size
 	total_rows := i32(bsz * bs)
 	h := i32(d.cfg.hidden_size)
@@ -884,11 +891,17 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 	if rc_b2h != 0 {
 		return error('dflash cast_bf16_to_f16 failed: rc=${rc_b2h}')
 	}
-	lm_head_fn(d.x_norm_f16_buf, d.logits_f16_buf, int(total_rows))!
-	rc_c := cuda.cast_f16_to_f32(d.logits_f16_buf, d.logits_f32_buf,
-		total_rows * i32(d.cfg.vocab_size), stream)
-	if rc_c != 0 {
-		return error('dflash logits cast failed: rc=${rc_c}')
+	if skip_root_row && bsz == 1 && bs > 1 {
+		lm_head_fn(unsafe { voidptr(u64(d.x_norm_f16_buf) + u64(h) * 2) }, d.logits_f16_buf, bs - 1)!
+	} else {
+		lm_head_fn(d.x_norm_f16_buf, d.logits_f16_buf, int(total_rows))!
+	}
+	if cast_f32 {
+		rc_c := cuda.cast_f16_to_f32(d.logits_f16_buf, d.logits_f32_buf,
+			total_rows * i32(d.cfg.vocab_size), stream)
+		if rc_c != 0 {
+			return error('dflash logits cast failed: rc=${rc_c}')
+		}
 	}
 }
 
@@ -905,6 +918,7 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 	if !d.scratch_ready || d.scratch_bsz < bsz {
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
+	t0 := time.sys_mono_now()
 	bsz_bytes := u64(bsz) * 4
 	_ = cuda.memcpy_async(d.d_root_tokens, root_tokens.data, bsz_bytes,
 		cuda.cuda_memcpy_host_to_device, stream)
@@ -915,13 +929,23 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 	_ = cuda.memcpy_async(d.d_base_pos, base_pos.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
 		stream)
 
-	d.run_backbone_gpu(bsz, embed_w, lm_head_fn, stream)!
+	skip_root := bsz == 1 && d.cfg.block_size > 1
+	use_f32_fallback := d.logits_f16_buf == unsafe { nil }
+	d.run_backbone_gpu(bsz, embed_w, lm_head_fn, skip_root, use_f32_fallback, stream)!
 
-	rc_sel := cuda.dflash2_select_chain_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
-		d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
-		d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k, stream)
+	has_root_row := if skip_root { 0 } else { 1 }
+	rc_sel := if use_f32_fallback {
+		cuda.dflash2_select_chain_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
+			d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
+			d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k, stream)
+	} else {
+		cuda.dflash2_select_chain_f16(d.logits_f16_buf, d.sel_hidden_buf, d.sel_pred_cb,
+			d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
+			d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k,
+			has_root_row, d.d_sel_scratch, stream)
+	}
 	if rc_sel != 0 {
-		return error('dflash2_select_chain_bf16 failed: rc=${rc_sel}')
+		return error('dflash2_select_chain failed: rc=${rc_sel}')
 	}
 	bs := d.cfg.block_size
 	n_draft := if bs > 1 { bs - 1 } else { 1 }
@@ -957,6 +981,9 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 		out_probs << bp
 		out_sq << bq
 	}
+	us := f64(time.sys_mono_now() - t0) / 1000.0
+	d.last_draft_us = us
+	d.total_draft_us += us
 	d.total_drafts += u64(bsz)
 	return DFlashChainResult{
 		tokens: out_toks
@@ -992,7 +1019,7 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	_ = cuda.memcpy_async(d.d_ctx_lens, h_ctx.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 	_ = cuda.memcpy_async(d.d_base_pos, h_pos.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 
-	d.run_backbone_gpu(1, embed_w, lm_head_fn, stream)!
+	d.run_backbone_gpu(1, embed_w, lm_head_fn, false, true, stream)!
 
 	rc_tree := cuda.dflash2_select_tree_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
 		d.sel_succ_cb, root_token, d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores,

@@ -63,7 +63,7 @@ pub fn new_identity_cross_pass_mixer() CrossPassMixer {
 
 // sinkhorn_normalize projects mix_weights onto the Birkhoff polytope (doubly-stochastic),
 // guaranteeing spectral radius <= 1 so recurrent-depth passes cannot explode.
-pub fn (mut m CrossPassMixer) sinkhorn_normalize(iters int) ! {
+fn (mut m CrossPassMixer) sinkhorn_normalize(iters int) ! {
 	steps := if iters > 0 { iters } else { 16 }
 	for i := 0; i < loop_adapter_streams; i++ {
 		for j := 0; j < loop_adapter_streams; j++ {
@@ -168,7 +168,7 @@ fn get_u32_le(buf []u8, off int) u32 {
 }
 
 // encode_loop_adapter_sidecar_header serializes a loop_adapter_mlx sidecar header with SHA-256 digest.
-pub fn encode_loop_adapter_sidecar_header(s LoopAdapterMlxSidecar) []u8 {
+fn encode_loop_adapter_sidecar_header(s LoopAdapterMlxSidecar) []u8 {
 	mut body := []u8{cap: 64}
 	body << loop_adapter_mlx_magic.bytes()
 	put_u32_le(mut body, s.version)
@@ -181,7 +181,7 @@ pub fn encode_loop_adapter_sidecar_header(s LoopAdapterMlxSidecar) []u8 {
 }
 
 // parse_loop_adapter_sidecar_header validates magic, stream count (== 4), and SHA-256 integrity.
-pub fn parse_loop_adapter_sidecar_header(raw []u8) !LoopAdapterMlxSidecar {
+fn parse_loop_adapter_sidecar_header(raw []u8) !LoopAdapterMlxSidecar {
 	if raw.len < 56 {
 		return error('loop_adapter_mlx sidecar header too short: ${raw.len} < 56')
 	}
@@ -236,11 +236,13 @@ pub fn new_loop_adapter_runtime(max_slots int, num_passes int, hidden_dim int, o
 		hidden_dim:      u32(if hidden_dim > 0 { hidden_dim } else { 2048 })
 		checksum_sha256: 'default'
 	}
+	mixer := new_identity_cross_pass_mixer()
+	mixer.validate_stability(f32(1e-3)) or {}
 	return LoopAdapterRuntime{
 		enabled:    np > 1
 		num_passes: np
 		omega:      omega
-		mixer:      new_identity_cross_pass_mixer()
+		mixer:      mixer
 		sidecar:    sc
 		workspace:  ws
 		state_pool: pool

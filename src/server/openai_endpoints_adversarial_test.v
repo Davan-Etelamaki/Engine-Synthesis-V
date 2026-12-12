@@ -16,6 +16,7 @@ import tokenizer
 fn C.shutdown(sockfd int, how int) int
 
 fn adv_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
+	assert !maybe_run_cli_tool(['--serve'])
 	mut cs := config.new_config_store(config.RuntimeConfig{
 		served_name: 'test-model'
 	})

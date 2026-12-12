@@ -182,7 +182,7 @@ pub fn pf_auto(prompt_len int, active_decodes int, free_kv_pages int, page_size 
 // apply_kv_lease_bound computes a tight adaptive-ceiling KV page lease for a
 // new or growing request. Prevents any single request from monopolizing the
 // pool when concurrent jobs are active while preserving safety_reserve_pages.
-pub fn apply_kv_lease_bound(requested_pages int, active_pages int, total_pool_pages int, active_jobs int, safety_reserve_pages int) int {
+fn apply_kv_lease_bound(requested_pages int, active_pages int, total_pool_pages int, active_jobs int, safety_reserve_pages int) int {
 	if total_pool_pages <= 0 || requested_pages <= 0 {
 		return 0
 	}
@@ -232,7 +232,7 @@ pub:
 // estimate_hybrid_seat_budget computes the boot-time safe concurrent seat cap
 // for hybrid Attention + GDN/SSM models from free VRAM, KV cost per token, and
 // recurrent GDN slot state footprint.
-pub fn estimate_hybrid_seat_budget(inp SeatBudgetInput) SeatBudgetEstimate {
+fn estimate_hybrid_seat_budget(inp SeatBudgetInput) SeatBudgetEstimate {
 	frac := if inp.safety_fraction > 0.1 && inp.safety_fraction <= 1.0 {
 		inp.safety_fraction
 	} else {
@@ -299,7 +299,7 @@ pub:
 	reason           string
 }
 
-pub fn classify_gpu_class(compute_cap string, vram_gib f64, is_uma bool) GpuClass {
+fn classify_gpu_class(compute_cap string, vram_gib f64, is_uma bool) GpuClass {
 	if is_uma {
 		return .uma_shared
 	}

@@ -3149,6 +3149,20 @@ int es_dflash2_select_chain_bf16(
     return ES_ERR_UNSUPPORTED;
 }
 
+int es_dflash2_select_chain_f16(
+    const void* logits_f16, const void* proj_hidden,
+    const void* pred_cb, const void* succ_cb,
+    const int32_t* root_tokens, int32_t* out_tokens,
+    float* out_probs, float* out_sum_sq,
+    int bsz, int block_size, int vocab_size, int selector_rank, int top_k,
+    int has_root_row, void* scratch_buf, es_stream_t stream) {
+    (void)logits_f16; (void)proj_hidden; (void)pred_cb; (void)succ_cb;
+    (void)root_tokens; (void)out_tokens; (void)out_probs; (void)out_sum_sq;
+    (void)bsz; (void)block_size; (void)vocab_size; (void)selector_rank; (void)top_k;
+    (void)has_root_row; (void)scratch_buf; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 int es_dflash2_select_tree_bf16(
     const float* logits_f32, const void* proj_hidden,
     const void* pred_cb, const void* succ_cb,

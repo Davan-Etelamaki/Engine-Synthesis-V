@@ -244,7 +244,11 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 		num_tensors:       n_tensors
 		generation:        1
 	}
-	hdr_bytes := encode_scm_rights_header(wk_hdr)
+	mut registry := new_weight_keeper_registry()
+	registry.register_handle(wk_hdr)!
+	defer {
+		_ = registry.release_handle(fp)
+	}
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	gib := f64(alloc_sz) / (1024.0 * 1024.0 * 1024.0)
 	println('[weight-keeper] ready sock=${sock_path} fp=${fp[..12]} tensors=${n_tensors} bytes=${gib:.2f} GiB boot_ms=${elapsed_ms:.0f}')
@@ -260,14 +264,15 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 			continue
 		}
 		req_fp := req_fp_bytes.bytestr()
-		if req_fp == fp {
-			scm_send_fd(cfd, hdr_bytes, vmm_fd) or {
+		if warm := registry.acquire_warm(req_fp) {
+			warm_hdr := encode_scm_rights_header(warm)
+			scm_send_fd(cfd, warm_hdr, warm.vmm_fd) or {
 				eprintln('[weight-keeper] scm_send_fd failed: ${err}')
 			}
-			println('[weight-keeper] served warm VRAM handle fp=${fp[..12]} (${gib:.2f} GiB)')
+			println('[weight-keeper] served warm VRAM handle fp=${warm.model_fingerprint[..12]} (${gib:.2f} GiB) hits=${registry.hits}')
 			os.flush()
 		} else {
-			eprintln('[weight-keeper] rejected mismatched fp=${req_fp[..12]} (resident=${fp[..12]})')
+			eprintln('[weight-keeper] rejected mismatched fp=${req_fp[..12]} (resident=${fp[..12]}) misses=${registry.misses}')
 		}
 		C.close(cfd)
 	}

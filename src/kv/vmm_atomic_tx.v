@@ -150,7 +150,7 @@ pub fn (mut p VmmAtomicTxPool) allocate_page_atomic(page_id int) VmmTxResult {
 			err_msg:   'page_id out of range'
 		}
 	}
-	if p.quarantined_page_ids[page_id] {
+	if p.is_page_quarantined(page_id) {
 		return VmmTxResult{
 			committed:   false
 			page_id:     page_id
@@ -310,7 +310,7 @@ pub fn (mut p VmmAtomicTxPool) prealloc_background_step() int {
 	mut added := 0
 	for p.reserved_page_ids.len < p.max_reserved && p.free_page_ids.len > 0 {
 		pid := p.free_page_ids[p.free_page_ids.len - 1]
-		if p.quarantined_page_ids[pid] {
+		if p.is_page_quarantined(pid) {
 			_ = p.free_page_ids.pop()
 			continue
 		}
@@ -342,7 +342,7 @@ pub fn (mut p VmmAtomicTxPool) fast_alloc_page() !int {
 	p.prealloc_signals++
 	for p.free_page_ids.len > 0 {
 		pid := p.free_page_ids[p.free_page_ids.len - 1]
-		if p.quarantined_page_ids[pid] {
+		if p.is_page_quarantined(pid) {
 			_ = p.free_page_ids.pop()
 			continue
 		}
@@ -359,7 +359,7 @@ pub fn (mut p VmmAtomicTxPool) fast_alloc_page() !int {
 // unmapping when reserved.len < max_reserved. Returns true only when the page
 // was physically unmapped and released back to free_page_ids.
 pub fn (mut p VmmAtomicTxPool) fast_free_page(page_id int) !bool {
-	if p.quarantined_page_ids[page_id] {
+	if p.is_page_quarantined(page_id) {
 		return error('cannot free quarantined page')
 	}
 	if page_id !in p.live_page_handles {
@@ -396,7 +396,7 @@ pub fn (mut p VmmAtomicTxPool) close() int {
 	p.live_page_handles.clear()
 	p.reserved_page_ids.clear()
 
-	if p.failed_map_cleanup.len > 0 {
+	if p.retained_cleanup_count() > 0 {
 		p.total_releases += u64(p.failed_map_cleanup.len)
 		released += p.failed_map_cleanup.len
 		p.failed_map_cleanup.clear()

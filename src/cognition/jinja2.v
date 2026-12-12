@@ -1726,7 +1726,7 @@ pub fn render_chat_template_with_spans(template_src string, messages []tokenizer
 }
 
 // Render a Jinja2 chat template to a string (supporting `pure_content` mode).
-pub fn render_chat_template(template_src string, messages []tokenizer.ChatMessage, opts JinjaChatRenderOptions) !string {
+fn render_chat_template(template_src string, messages []tokenizer.ChatMessage, opts JinjaChatRenderOptions) !string {
 	res := render_chat_template_with_spans(template_src, messages, opts)!
 	return res.text
 }

@@ -151,7 +151,7 @@ pub fn fp8_e4m3_to_f32(b u8) f32 {
 	return sign * f32(val)
 }
 
-pub fn quantize_fp8_e4m3_vec(src []f32) ([]u8, f32) {
+fn quantize_fp8_e4m3_vec(src []f32) ([]u8, f32) {
 	if src.len == 0 {
 		return []u8{}, f32(1.0)
 	}
@@ -171,7 +171,7 @@ pub fn quantize_fp8_e4m3_vec(src []f32) ([]u8, f32) {
 	return out, scale
 }
 
-pub fn dequantize_fp8_e4m3_vec(src []u8, scale f32) []f32 {
+fn dequantize_fp8_e4m3_vec(src []u8, scale f32) []f32 {
 	mut out := []f32{len: src.len}
 	for i, b in src {
 		out[i] = fp8_e4m3_to_f32(b) * scale
@@ -180,7 +180,7 @@ pub fn dequantize_fp8_e4m3_vec(src []u8, scale f32) []f32 {
 }
 
 // K8 symmetric int8 quantization ([-127, 127]).
-pub fn quantize_k8_vec(src []f32) ([]i8, f32) {
+fn quantize_k8_vec(src []f32) ([]i8, f32) {
 	if src.len == 0 {
 		return []i8{}, f32(1.0)
 	}
@@ -206,7 +206,7 @@ pub fn quantize_k8_vec(src []f32) ([]i8, f32) {
 	return out, scale
 }
 
-pub fn dequantize_k8_vec(src []i8, scale f32) []f32 {
+fn dequantize_k8_vec(src []i8, scale f32) []f32 {
 	mut out := []f32{len: src.len}
 	for i, q in src {
 		out[i] = f32(q) * scale
@@ -321,7 +321,7 @@ fn nearest_lloyd_max_idx(z f32) u8 {
 	return u8(best_idx)
 }
 
-pub fn turbo4_encode_block128(src []f32) Turbo4Block128 {
+fn turbo4_encode_block128(src []f32) Turbo4Block128 {
 	mut blk := Turbo4Block128{}
 	mut y := []f32{len: 128}
 	n := if src.len < 128 { src.len } else { 128 }
@@ -373,7 +373,7 @@ pub fn turbo4_encode_block128(src []f32) Turbo4Block128 {
 	return blk
 }
 
-pub fn turbo4_decode_block128(blk Turbo4Block128) []f32 {
+fn turbo4_decode_block128(blk Turbo4Block128) []f32 {
 	mut out := []f32{len: 128}
 	if blk.sigma <= 1.0e-12 {
 		return out
@@ -435,7 +435,7 @@ pub mut:
 	bulk_flushes     u64
 }
 
-pub fn new_global_lru_kv_pool(capacity int) GlobalLruKvPool {
+fn new_global_lru_kv_pool(capacity int) GlobalLruKvPool {
 	cap_n := if capacity > 0 { capacity } else { 1 }
 	mut slots := []GlobalLruSlot{len: cap_n}
 	for i := 0; i < cap_n; i++ {
@@ -457,7 +457,7 @@ pub fn new_global_lru_kv_pool(capacity int) GlobalLruKvPool {
 
 // invalidate_all performs O(1) bulk invalidation via generation-counter bump
 // with zero per-slot scrub on flush.
-pub fn (mut p GlobalLruKvPool) invalidate_all() u64 {
+fn (mut p GlobalLruKvPool) invalidate_all() u64 {
 	p.generation++
 	p.head = -1
 	p.tail = -1
@@ -495,7 +495,7 @@ fn (mut p GlobalLruKvPool) push_head(idx int) {
 	p.head = idx
 }
 
-pub fn (p &GlobalLruKvPool) is_live(key u64) bool {
+fn (p &GlobalLruKvPool) is_live(key u64) bool {
 	idx := p.key_to_slot[key] or { return false }
 	if idx < 0 || idx >= p.slots.len {
 		return false
@@ -521,7 +521,7 @@ pub fn (mut p GlobalLruKvPool) access(key u64) ?int {
 	return idx
 }
 
-pub fn (mut p GlobalLruKvPool) allocate(key u64, layer_id int, req_id u64) (int, ?u64) {
+fn (mut p GlobalLruKvPool) allocate(key u64, layer_id int, req_id u64) (int, ?u64) {
 	if existing := p.access(key) {
 		p.slots[existing].layer_id = layer_id
 		p.slots[existing].req_id = req_id
@@ -560,7 +560,7 @@ pub fn (mut p GlobalLruKvPool) allocate(key u64, layer_id int, req_id u64) (int,
 	return slot_idx, evicted
 }
 
-pub fn (p &GlobalLruKvPool) live_len() int {
+fn (p &GlobalLruKvPool) live_len() int {
 	return p.live_count
 }
 
@@ -593,7 +593,7 @@ pub fn sylvester_hadamard_transform(src []f32) ![]f32 {
 }
 
 // Sylvester H256 specialized entry point (strict 256-dim orthogonal involution).
-pub fn sylvester_hadamard_256(src []f32) ![]f32 {
+fn sylvester_hadamard_256(src []f32) ![]f32 {
 	if src.len != 256 {
 		return error('sylvester_hadamard_256 requires len == 256, got ${src.len}')
 	}
@@ -615,7 +615,7 @@ pub fn fp16_split_hi_lo(val f32) (f32, f32) {
 }
 
 // Dual-FP16 split dot product (hi*hi + hi*lo + lo*hi + lo*lo) recovering near-FP32 accuracy.
-pub fn fp16_split_dot(a []f32, b []f32) f32 {
+fn fp16_split_dot(a []f32, b []f32) f32 {
 	n := if a.len < b.len { a.len } else { b.len }
 	mut acc := f64(0.0)
 	for i := 0; i < n; i++ {
@@ -695,7 +695,7 @@ pub:
 	sinkhorn_scale  f32
 }
 
-pub fn kvarn_quantize_kv(k []f32, v []f32, page_generation u64) !KVarNQuantizedBlock {
+fn kvarn_quantize_kv(k []f32, v []f32, page_generation u64) !KVarNQuantizedBlock {
 	if k.len == 0 || k.len != v.len || (k.len & (k.len - 1)) != 0 {
 		return error('kvarn_quantize_kv requires matching power-of-2 K/V lengths')
 	}
@@ -753,7 +753,7 @@ pub fn kvarn_quantize_kv(k []f32, v []f32, page_generation u64) !KVarNQuantizedB
 	}
 }
 
-pub fn kvarn_dequantize_checked(blk KVarNQuantizedBlock, expected_generation u64) !([]f32, []f32) {
+fn kvarn_dequantize_checked(blk KVarNQuantizedBlock, expected_generation u64) !([]f32, []f32) {
 	if blk.page_generation != expected_generation {
 		return error('KVarN recycled-page guard triggered: block gen=${blk.page_generation} != expected ${expected_generation}')
 	}
@@ -781,7 +781,7 @@ pub:
 	v_latent   []f32
 }
 
-pub fn dlsa_compress_kv(k []f32, v []f32, latent_dim int) !DlsaFlatBlock {
+fn dlsa_compress_kv(k []f32, v []f32, latent_dim int) !DlsaFlatBlock {
 	if k.len == 0 || k.len != v.len || latent_dim <= 0 || latent_dim > k.len || k.len % latent_dim != 0 {
 		return error('dlsa_compress_kv requires latent_dim dividing k.len (k=${k.len}, latent=${latent_dim})')
 	}
@@ -807,7 +807,7 @@ pub fn dlsa_compress_kv(k []f32, v []f32, latent_dim int) !DlsaFlatBlock {
 	}
 }
 
-pub fn dlsa_score_block(q []f32, blk DlsaFlatBlock) !f32 {
+fn dlsa_score_block(q []f32, blk DlsaFlatBlock) !f32 {
 	if q.len != blk.orig_dim {
 		return error('dlsa_score_block query dim ${q.len} != block orig_dim ${blk.orig_dim}')
 	}
@@ -833,7 +833,7 @@ pub:
 	angles_q   []u16
 }
 
-pub fn polar_quantize_vec(src []f32, angle_bits int) !PolarQuantBlock {
+fn polar_quantize_vec(src []f32, angle_bits int) !PolarQuantBlock {
 	if src.len == 0 || (src.len & 1) != 0 {
 		return error('polar_quantize_vec requires non-empty even length, got ${src.len}')
 	}
@@ -882,7 +882,7 @@ pub fn polar_quantize_vec(src []f32, angle_bits int) !PolarQuantBlock {
 	}
 }
 
-pub fn polar_dequantize_vec(blk PolarQuantBlock) []f32 {
+fn polar_dequantize_vec(blk PolarQuantBlock) []f32 {
 	pairs := blk.dim / 2
 	levels := f64(u32(1) << u32(blk.angle_bits))
 	mut out := []f32{len: blk.dim}
@@ -921,7 +921,7 @@ pub fn (p &MixedPrecisionKvPolicy) codec_for_layer(layer_idx int) KvCodec {
 	return p.layer_overrides[layer_idx] or { p.default_codec }
 }
 
-pub fn (p &MixedPrecisionKvPolicy) avg_bytes_per_pair() f64 {
+fn (p &MixedPrecisionKvPolicy) avg_bytes_per_pair() f64 {
 	mut sum := 0.0
 	for l := 0; l < p.num_layers; l++ {
 		sum += kv_codec_bytes_per_pair(p.codec_for_layer(l))

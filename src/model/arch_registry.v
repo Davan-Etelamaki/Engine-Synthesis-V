@@ -369,7 +369,7 @@ pub fn (r &ArchRegistry) list_families() []ArchFamilyDescriptor {
 }
 
 // mhc_sinkhorn_project projects an N x N matrix onto doubly-stochastic manifold (GLM-5.3 / DeepSeek mHC).
-pub fn mhc_sinkhorn_project(mat [][]f32, iters int) ![][]f32 {
+fn mhc_sinkhorn_project(mat [][]f32, iters int) ![][]f32 {
 	n := mat.len
 	if n == 0 {
 		return error('mhc_sinkhorn_project requires non-empty square matrix')
@@ -414,7 +414,7 @@ pub fn mhc_sinkhorn_project(mat [][]f32, iters int) ![][]f32 {
 }
 
 // block_attnres_weights computes numerically stable softmax depth-attention weights (Block AttnRes).
-pub fn block_attnres_weights(depth_logits []f32, temperature f32) ![]f32 {
+fn block_attnres_weights(depth_logits []f32, temperature f32) ![]f32 {
 	if depth_logits.len == 0 {
 		return error('block_attnres_weights requires non-empty logits')
 	}

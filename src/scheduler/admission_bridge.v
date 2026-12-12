@@ -21,7 +21,7 @@ module scheduler
 // my_admission is the AdmissionFn that drives AdmissionAccounting.admit.
 // The accounting instance is loop-owned (one per loop, on OwnerLoop.adm);
 // fail-open: no wiring yet => defer to the spine default.
-pub fn my_admission(ctx &StepCtx) []int {
+fn my_admission(ctx &StepCtx) []int {
 	adm := ctx.adm
 	sched := ctx.sched
 	if adm == unsafe { nil } || sched == unsafe { nil } {

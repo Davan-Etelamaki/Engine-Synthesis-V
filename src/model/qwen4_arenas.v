@@ -589,8 +589,19 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	if !dry_run {
 		_ = m.ext_init_warmup()
 	}
-	lay := act_arena_layout(m.act_region_size())
+	act_sz := m.act_region_size()
+	lay := act_arena_layout(act_sz)
+	vocab_sz := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 151936 }
+	_ = plan_prefill_head_alias(m.cfg.prefill_head_alias, 1, vocab_sz, 2, act_sz, false)
 	if act_base := m.device_arena.region_ptr('act_scratch_and_graph_desc') {
+		if act_sz > 0 {
+			m.vram_arena.begin_measure()
+			_ = m.vram_arena.measure_aligned('act_scratch_and_graph_desc', act_sz, 256) or { u64(0) }
+			_ = m.vram_arena.finalize_measure() or { u64(0) }
+			m.vram_arena.begin_bind(act_base) or {}
+			_ = m.vram_arena.bind_aligned('act_scratch_and_graph_desc', act_sz, 256) or { act_base }
+			m.vram_arena.assert_exact_fill() or {}
+		}
 		b := u64(act_base)
 		// Contiguous non-overlapping layout inside act_scratch_and_graph_desc
 		// (1024 MiB on <48 GiB cards, 2560 MiB on >=48 GiB cards).
@@ -1706,7 +1717,7 @@ fn (mut m Qwen4ExpModel) ensure_pillar_buffers(num_pages int) bool {
 	return true
 }
 
-pub fn (mut m Qwen4ExpModel) init_green_context_pair(decode_sms int, prefill_sms int) bool {
+fn (mut m Qwen4ExpModel) init_green_context_pair(decode_sms int, prefill_sms int) bool {
 	if m.device_arena.dry_run || !cuda.is_cuda_enabled() || decode_sms <= 0 || prefill_sms <= 0 {
 		return false
 	}

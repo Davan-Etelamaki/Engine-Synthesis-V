@@ -530,3 +530,20 @@ fn test_malformed_xml_variants_and_missing_param_close() {
 		}
 	}
 }
+
+fn test_find_valid_param_close_rejects_partial_tag_without_allow_eof() {
+	partial := '/tmp/demo_sort.py\n</parameter'
+	assert find_valid_param_close(partial, true) == -1
+	idx_no_eof, len_no_eof := find_valid_param_close_with_len(partial, true, false)
+	assert idx_no_eof == -1
+	assert len_no_eof == 0
+
+	idx_eof, len_eof := find_valid_param_close_with_len(partial, true, true)
+	assert idx_eof == 18
+	assert len_eof == 11
+
+	full := '/tmp/demo_sort.py\n</parameter>'
+	idx_full, len_full := find_valid_param_close_with_len(full, true, false)
+	assert idx_full == 18
+	assert len_full == 12
+}

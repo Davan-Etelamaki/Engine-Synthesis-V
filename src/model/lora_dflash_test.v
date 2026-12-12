@@ -62,14 +62,14 @@ fn test_causal_confidence_trim() {
 	assert kept_t == [u32(10), 20, 30]
 	assert kept_p.len == 3
 
-	// Mid-sequence drop:
-	// i=0: 0.9 * 0.85 = 0.765 >= 0.35 (keep 1)
-	// i=1: 0.72 * 0.60 = 0.432 >= 0.35 (keep 2)
-	// i=2: 0.36 * 0.50 = 0.180 < 0.35 (stop!)
+	// Mid-sequence drop (strictly causal: cum_prod is product of j < i):
+	// i=0: 1.0  * 0.85 = 0.850 >= 0.35 (keep 1), cum_prod -> 0.9
+	// i=1: 0.9  * 0.60 = 0.540 >= 0.35 (keep 2), cum_prod -> 0.72
+	// i=2: 0.72 * 0.40 = 0.288 <  0.35 (stop!)
 	// i=3: even if high, causal trim stopped at i=2.
 	toks2 := [u32(1), 2, 3, 4]
 	probs2 := [f32(0.9), 0.8, 0.5, 0.99]
-	sq2 := [f32(0.85), 0.60, 0.50, 0.99]
+	sq2 := [f32(0.85), 0.60, 0.40, 0.99]
 	kept_t2, kept_p2 := causal_confidence_trim(toks2, probs2, sq2, 0.35)
 	assert kept_t2 == [u32(1), 2]
 	assert kept_p2.len == 2

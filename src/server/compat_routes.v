@@ -1,5 +1,6 @@
 module server
 
+import config
 import crypto.sha256
 import encoding.base64
 import json2
@@ -473,7 +474,9 @@ fn (mut h Handler) handle_p3_vram(req http.Request) http.Response {
 	ec_mb := st.elastic_vision_ctrl.expert_cache_mb
 	lent := st.elastic_vision_ctrl.lent_vram_mb
 	st.mu.unlock()
-	return json_resp(.ok, '{"non_draining":true,"residency":${jstr(res)},"vram_total_mb":${tot},"vram_used_mb":${used},"vram_free_mb":${free_mb},"expert_cache_mb":${ec_mb},"vision_lent_vram_mb":${lent}}')
+	eff_res_gib := config.effective_vram_reserve_gib(h.cfg_store.snapshot().vram_reserve_gib,
+		f64(tot) / 1024.0)
+	return json_resp(.ok, '{"non_draining":true,"residency":${jstr(res)},"vram_total_mb":${tot},"vram_used_mb":${used},"vram_free_mb":${free_mb},"expert_cache_mb":${ec_mb},"vision_lent_vram_mb":${lent},"effective_vram_reserve_gib":${eff_res_gib:.2f}}')
 }
 
 fn (mut h Handler) handle_p3_instances(req http.Request, instance_id string) http.Response {
@@ -483,12 +486,26 @@ fn (mut h Handler) handle_p3_instances(req http.Request, instance_id string) htt
 		mut items := []string{}
 		mut keys := st.instances.keys()
 		keys.sort()
+		mut workers := []HrwWorkerNode{cap: keys.len}
 		for k in keys {
 			inst := st.instances[k]
 			items << '{"id":${jstr(inst.id)},"model":${jstr(inst.model_name)},"state":${jstr(inst.state)},"vram_mb":${inst.vram_mb},"created_at":${inst.created_at}}'
+			if inst.state == 'running' {
+				workers << HrwWorkerNode{
+					worker_id:       inst.id
+					worker_hash:     xxh3_64_mix(u64(inst.created_at))
+					ready_gpu_slots: 1
+				}
+			}
 		}
 		st.mu.unlock()
-		return json_resp(.ok, '{"instances":[${items.join(',')}],"count":${items.len}}')
+		mut pref_inst := ''
+		if workers.len > 0 {
+			if best := pick_hrw_worker(workers, h.namespace_hash) {
+				pref_inst = best.worker_id
+			}
+		}
+		return json_resp(.ok, '{"instances":[${items.join(',')}],"count":${items.len},"preferred_instance":${jstr(pref_inst)}}')
 	}
 	if req.method == .post {
 		m := decode_json_object(req.data) or {
@@ -1164,6 +1181,9 @@ pub fn (mut h Handler) try_handle_p3_route(req http.Request, path string, query 
 			}
 			if path.starts_with('/tool-media/') {
 				return h.handle_p3_mcp_hub(req, path)
+			}
+			if resp := h.try_handle_runtime_integration_route(req, path, query) {
+				return resp
 			}
 			return none
 		}

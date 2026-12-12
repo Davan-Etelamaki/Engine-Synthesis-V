@@ -270,7 +270,7 @@ pub fn detect_vision_tower_family(arch_or_model_type string, tensor_names []stri
 
 // compute_vision_grid_tokens returns (grid_t, merged_h, merged_w, total_tokens) enforcing
 // patch_size, spatial_merge, and spec.max_grid_tokens invariants.
-pub fn compute_vision_grid_tokens(spec VisionTowerSpec, width int, height int, frames int) !(int, int, int, int) {
+fn compute_vision_grid_tokens(spec VisionTowerSpec, width int, height int, frames int) !(int, int, int, int) {
 	if width <= 0 || height <= 0 || frames <= 0 {
 		return error('invalid vision dimensions: w=${width} h=${height} frames=${frames}')
 	}
@@ -312,7 +312,7 @@ fn mmproj_precision_rank(name_lower string) int {
 
 // discover_sibling_mmproj scans model_dir for a sibling mmproj / vision projector artifact
 // matching the target family and optional model_stem, rejecting path traversal.
-pub fn discover_sibling_mmproj(model_dir string, model_stem string, family VisionTowerFamily) !MmprojCandidate {
+fn discover_sibling_mmproj(model_dir string, model_stem string, family VisionTowerFamily) !MmprojCandidate {
 	if model_dir.len == 0 || model_dir.contains('..') {
 		return error('invalid model_dir for mmproj discovery: ${model_dir}')
 	}

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "es_kernels.h"
+#include "es_kernels/gdn.h"
 #include "common/es_pdl.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

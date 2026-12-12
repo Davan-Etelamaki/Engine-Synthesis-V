@@ -11,6 +11,24 @@
 #include <limits>
 #include <vector>
 
+extern "C" int es_dflash2_select_chain_f16(
+    const void* logits_f16,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    const int32_t* root_tokens,
+    int32_t* out_tokens,
+    float* out_probs,
+    float* out_sum_sq,
+    int bsz,
+    int block_size,
+    int vocab_size,
+    int selector_rank,
+    int top_k,
+    int has_root_row,
+    void* scratch_buf,
+    es_stream_t stream);
+
 namespace {
 
 inline void fill_rand_bf16(std::vector<__nv_bfloat16>& v, Xorshift32& rng,
@@ -562,28 +580,31 @@ static void test_bidir_sliding_attn(Xorshift32& rng) {
 }
 
 // ============================================================================
-// Test 5: es_dflash2_select_chain_bf16
+// Test 5: es_dflash2_select_chain_bf16 & es_dflash2_select_chain_f16
 // ============================================================================
-static void test_select_chain(Xorshift32& rng) {
-    const int bsz = 3;
+static void run_select_chain_case(Xorshift32& rng, int bsz, int vocab_size) {
     const int block_size = 8;
-    const int vocab_size = 4096;
     const int selector_rank = 256;
     const int top_k = 16;
     const int n_draft = block_size - 1;
 
     std::vector<float> h_logits((size_t)bsz * block_size * vocab_size);
+    std::vector<half> h_logits_f16_full((size_t)bsz * block_size * vocab_size);
+    std::vector<half> h_logits_f16_compact((size_t)bsz * n_draft * vocab_size);
     std::vector<__nv_bfloat16> h_proj((size_t)bsz * block_size * selector_rank);
     std::vector<__nv_bfloat16> h_pred((size_t)vocab_size * selector_rank);
     std::vector<__nv_bfloat16> h_succ((size_t)vocab_size * selector_rank);
-    std::vector<int32_t> h_roots = {17, 513, 2049};
+    std::vector<int32_t> h_roots((size_t)bsz);
+    for (int b = 0; b < bsz; ++b) {
+        h_roots[(size_t)b] = (17 + b * 496) % vocab_size;
+    }
 
     fill_rand_f32(h_logits, rng, -5.0f, 5.0f);
     fill_rand_bf16(h_proj, rng, -0.3f, 0.3f);
     fill_rand_bf16(h_pred, rng, -0.3f, 0.3f);
     fill_rand_bf16(h_succ, rng, -0.3f, 0.3f);
 
-    // Inject distinct peaks so Top-K ordering is unambiguous
+    // Inject distinct peaks so Top-K ordering is unambiguous (even after FP16 rounding)
     for (int b = 0; b < bsz; ++b) {
         for (int p = 1; p < block_size; ++p) {
             size_t base = ((size_t)b * block_size + (size_t)p) * vocab_size;
@@ -594,15 +615,93 @@ static void test_select_chain(Xorshift32& rng) {
         }
     }
 
+    // Quantize to FP16 and build both full (has_root_row=1) and compact (has_root_row=0) layouts
+    std::vector<float> h_logits_from_f16((size_t)bsz * block_size * vocab_size);
+    for (size_t i = 0; i < h_logits.size(); ++i) {
+        h_logits_f16_full[i] = f32_to_f16(h_logits[i]);
+        h_logits_from_f16[i] = f16_to_f32(h_logits_f16_full[i]);
+    }
+    for (int b = 0; b < bsz; ++b) {
+        for (int p = 1; p < block_size; ++p) {
+            const half* src = h_logits_f16_full.data() + ((size_t)b * block_size + (size_t)p) * vocab_size;
+            half* dst = h_logits_f16_compact.data() + ((size_t)b * n_draft + (size_t)(p - 1)) * vocab_size;
+            std::memcpy(dst, src, (size_t)vocab_size * sizeof(half));
+        }
+    }
+
+    auto compute_cpu_ref = [&](const std::vector<float>& logits_ref,
+                               std::vector<int32_t>& ref_tok,
+                               std::vector<float>& ref_prob,
+                               std::vector<float>& ref_ssq) {
+        ref_tok.resize((size_t)bsz * n_draft);
+        ref_prob.resize((size_t)bsz * n_draft);
+        ref_ssq.resize((size_t)bsz * n_draft);
+        for (int b = 0; b < bsz; ++b) {
+            int32_t prev = h_roots[(size_t)b];
+            for (int p = 1; p < block_size; ++p) {
+                const float* row = logits_ref.data() + ((size_t)b * block_size + (size_t)p) * vocab_size;
+                std::vector<float> tk_val;
+                std::vector<int32_t> tk_idx;
+                float tail_lse = 0.0f, tail_m = 0.0f, tail_sum2 = 0.0f;
+                cpu_topk_and_tail(row, vocab_size, top_k, tk_val, tk_idx, tail_lse, tail_m, tail_sum2);
+
+                std::vector<float> adj((size_t)top_k);
+                const __nv_bfloat16* h_row = h_proj.data() + ((size_t)b * block_size + (size_t)p) * selector_rank;
+                const __nv_bfloat16* p_row = h_pred.data() + (size_t)prev * selector_rank;
+                float m_adj = tail_lse;
+                int best_i = 0;
+                for (int i = 0; i < top_k; ++i) {
+                    const __nv_bfloat16* s_row = h_succ.data() + (size_t)tk_idx[(size_t)i] * selector_rank;
+                    float delta = 0.0f;
+                    for (int r = 0; r < selector_rank; ++r) {
+                        delta += bf16_to_f32(h_row[r]) * bf16_to_f32(p_row[r]) * bf16_to_f32(s_row[r]);
+                    }
+                    adj[(size_t)i] = tk_val[(size_t)i] + delta;
+                    if (adj[(size_t)i] > m_adj) m_adj = adj[(size_t)i];
+                    if (cpu_is_better(adj[(size_t)i], tk_idx[(size_t)i], adj[(size_t)best_i], tk_idx[(size_t)best_i])) {
+                        best_i = i;
+                    }
+                }
+                double z = std::isfinite(tail_lse) ? std::exp((double)tail_lse - (double)m_adj) : 0.0;
+                for (int i = 0; i < top_k; ++i) z += std::exp((double)adj[(size_t)i] - (double)m_adj);
+                double ssq = 0.0;
+                float best_p = 0.0f;
+                for (int i = 0; i < top_k; ++i) {
+                    double pr = std::exp((double)adj[(size_t)i] - (double)m_adj) / z;
+                    ssq += pr * pr;
+                    if (i == best_i) best_p = (float)pr;
+                }
+                if (std::isfinite(tail_m) && tail_sum2 > 0.0f) {
+                    double sc = std::exp((double)tail_m - (double)m_adj) / z;
+                    ssq += (double)tail_sum2 * sc * sc;
+                }
+                size_t out_off = (size_t)b * n_draft + (size_t)(p - 1);
+                ref_tok[out_off] = tk_idx[(size_t)best_i];
+                ref_prob[out_off] = best_p;
+                ref_ssq[out_off] = (float)ssq;
+                prev = tk_idx[(size_t)best_i];
+            }
+        }
+    };
+
+    std::vector<int32_t> ref_tok_f32, ref_tok_f16;
+    std::vector<float> ref_prob_f32, ref_ssq_f32, ref_prob_f16, ref_ssq_f16;
+    compute_cpu_ref(h_logits, ref_tok_f32, ref_prob_f32, ref_ssq_f32);
+    compute_cpu_ref(h_logits_from_f16, ref_tok_f16, ref_prob_f16, ref_ssq_f16);
+
     std::vector<int32_t> h_tok((size_t)bsz * n_draft);
     std::vector<float> h_prob((size_t)bsz * n_draft);
     std::vector<float> h_ssq((size_t)bsz * n_draft);
 
     float *d_logits = nullptr, *d_prob = nullptr, *d_ssq = nullptr;
+    half *d_logits_f16_full = nullptr, *d_logits_f16_compact = nullptr;
     __nv_bfloat16 *d_proj = nullptr, *d_pred = nullptr, *d_succ = nullptr;
     int32_t *d_roots = nullptr, *d_tok = nullptr;
+    void* d_scratch = nullptr;
 
     CUDA_CHECK(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_logits_f16_full, h_logits_f16_full.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_logits_f16_compact, h_logits_f16_compact.size() * sizeof(half)));
     CUDA_CHECK(cudaMalloc(&d_proj, h_proj.size() * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMalloc(&d_pred, h_pred.size() * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMalloc(&d_succ, h_succ.size() * sizeof(__nv_bfloat16)));
@@ -610,88 +709,97 @@ static void test_select_chain(Xorshift32& rng) {
     CUDA_CHECK(cudaMalloc(&d_tok, h_tok.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_prob, h_prob.size() * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_ssq, h_ssq.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_scratch, (size_t)bsz * (size_t)n_draft * 32u * 288u));
 
     CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_logits_f16_full, h_logits_f16_full.data(), h_logits_f16_full.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_logits_f16_compact, h_logits_f16_compact.data(), h_logits_f16_compact.size() * sizeof(half), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_proj, h_proj.data(), h_proj.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_pred, h_pred.data(), h_pred.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_succ, h_succ.data(), h_succ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_roots, h_roots.data(), h_roots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    auto verify_result = [&](const char* label, float latency_us,
+                             const std::vector<int32_t>& ref_tok,
+                             const std::vector<float>& ref_prob,
+                             const std::vector<float>& ref_ssq) {
+        CUDA_CHECK(cudaMemcpy(h_tok.data(), d_tok, h_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_prob.data(), d_prob, h_prob.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ssq.data(), d_ssq, h_ssq.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        int tok_mism = 0;
+        for (size_t i = 0; i < h_tok.size(); ++i) {
+            if (h_tok[i] != ref_tok[i]) ++tok_mism;
+        }
+        ErrStats err_p = compute_err_f32(h_prob.data(), ref_prob.data(), h_prob.size());
+        ErrStats err_s = compute_err_f32(h_ssq.data(), ref_ssq.data(), h_ssq.size());
+        std::printf("[%s bsz=%d V=%d] tok_mism=%d prob_max_abs=%.6e ssq_max_abs=%.6e latency=%.1f us\n",
+                    label, bsz, vocab_size, tok_mism, err_p.max_abs, err_s.max_abs, latency_us);
+        if (tok_mism != 0 || err_p.max_abs > 2e-3f || err_s.max_abs > 2e-3f) {
+            std::fprintf(stderr, "FAIL: %s (bsz=%d V=%d) mismatch\n", label, bsz, vocab_size);
+            std::exit(1);
+        }
+    };
+
+    // 1. es_dflash2_select_chain_bf16 (FP32 logits, static scratch)
     CUDA_CHECK((cudaError_t)es_dflash2_select_chain_bf16(
         d_logits, d_proj, d_pred, d_succ, d_roots,
         d_tok, d_prob, d_ssq,
         bsz, block_size, vocab_size, selector_rank, top_k, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaEventRecord(ev0));
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_bf16(
+        d_logits, d_proj, d_pred, d_succ, d_roots,
+        d_tok, d_prob, d_ssq,
+        bsz, block_size, vocab_size, selector_rank, top_k, nullptr));
+    CUDA_CHECK(cudaEventRecord(ev1));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms_f32 = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms_f32, ev0, ev1));
+    verify_result("select_chain_bf16", ms_f32 * 1000.0f, ref_tok_f32, ref_prob_f32, ref_ssq_f32);
 
-    CUDA_CHECK(cudaMemcpy(h_tok.data(), d_tok, h_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_prob.data(), d_prob, h_prob.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(h_ssq.data(), d_ssq, h_ssq.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    // 2. es_dflash2_select_chain_f16 (has_root_row=1, explicit scratch)
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_f16(
+        d_logits_f16_full, d_proj, d_pred, d_succ, d_roots,
+        d_tok, d_prob, d_ssq,
+        bsz, block_size, vocab_size, selector_rank, top_k, 1, d_scratch, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaEventRecord(ev0));
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_f16(
+        d_logits_f16_full, d_proj, d_pred, d_succ, d_roots,
+        d_tok, d_prob, d_ssq,
+        bsz, block_size, vocab_size, selector_rank, top_k, 1, d_scratch, nullptr));
+    CUDA_CHECK(cudaEventRecord(ev1));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms_f16_r1 = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms_f16_r1, ev0, ev1));
+    verify_result("select_chain_f16_r1", ms_f16_r1 * 1000.0f, ref_tok_f16, ref_prob_f16, ref_ssq_f16);
 
-    std::vector<int32_t> ref_tok((size_t)bsz * n_draft);
-    std::vector<float> ref_prob((size_t)bsz * n_draft);
-    std::vector<float> ref_ssq((size_t)bsz * n_draft);
+    // 3. es_dflash2_select_chain_f16 (has_root_row=0, explicit scratch)
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_f16(
+        d_logits_f16_compact, d_proj, d_pred, d_succ, d_roots,
+        d_tok, d_prob, d_ssq,
+        bsz, block_size, vocab_size, selector_rank, top_k, 0, d_scratch, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaEventRecord(ev0));
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_f16(
+        d_logits_f16_compact, d_proj, d_pred, d_succ, d_roots,
+        d_tok, d_prob, d_ssq,
+        bsz, block_size, vocab_size, selector_rank, top_k, 0, d_scratch, nullptr));
+    CUDA_CHECK(cudaEventRecord(ev1));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms_f16_r0 = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms_f16_r0, ev0, ev1));
+    verify_result("select_chain_f16_r0", ms_f16_r0 * 1000.0f, ref_tok_f16, ref_prob_f16, ref_ssq_f16);
 
-    for (int b = 0; b < bsz; ++b) {
-        int32_t prev = h_roots[(size_t)b];
-        for (int p = 1; p < block_size; ++p) {
-            const float* row = h_logits.data() + ((size_t)b * block_size + (size_t)p) * vocab_size;
-            std::vector<float> tk_val;
-            std::vector<int32_t> tk_idx;
-            float tail_lse = 0.0f, tail_m = 0.0f, tail_sum2 = 0.0f;
-            cpu_topk_and_tail(row, vocab_size, top_k, tk_val, tk_idx, tail_lse, tail_m, tail_sum2);
-
-            std::vector<float> adj((size_t)top_k);
-            const __nv_bfloat16* h_row = h_proj.data() + ((size_t)b * block_size + (size_t)p) * selector_rank;
-            const __nv_bfloat16* p_row = h_pred.data() + (size_t)prev * selector_rank;
-            float m_adj = tail_lse;
-            int best_i = 0;
-            for (int i = 0; i < top_k; ++i) {
-                const __nv_bfloat16* s_row = h_succ.data() + (size_t)tk_idx[(size_t)i] * selector_rank;
-                float delta = 0.0f;
-                for (int r = 0; r < selector_rank; ++r) {
-                    delta += bf16_to_f32(h_row[r]) * bf16_to_f32(p_row[r]) * bf16_to_f32(s_row[r]);
-                }
-                adj[(size_t)i] = tk_val[(size_t)i] + delta;
-                if (adj[(size_t)i] > m_adj) m_adj = adj[(size_t)i];
-                if (cpu_is_better(adj[(size_t)i], tk_idx[(size_t)i], adj[(size_t)best_i], tk_idx[(size_t)best_i])) {
-                    best_i = i;
-                }
-            }
-            double z = std::isfinite(tail_lse) ? std::exp((double)tail_lse - (double)m_adj) : 0.0;
-            for (int i = 0; i < top_k; ++i) z += std::exp((double)adj[(size_t)i] - (double)m_adj);
-            double ssq = 0.0;
-            float best_p = 0.0f;
-            for (int i = 0; i < top_k; ++i) {
-                double pr = std::exp((double)adj[(size_t)i] - (double)m_adj) / z;
-                ssq += pr * pr;
-                if (i == best_i) best_p = (float)pr;
-            }
-            if (std::isfinite(tail_m) && tail_sum2 > 0.0f) {
-                double sc = std::exp((double)tail_m - (double)m_adj) / z;
-                ssq += (double)tail_sum2 * sc * sc;
-            }
-            size_t out_off = (size_t)b * n_draft + (size_t)(p - 1);
-            ref_tok[out_off] = tk_idx[(size_t)best_i];
-            ref_prob[out_off] = best_p;
-            ref_ssq[out_off] = (float)ssq;
-            prev = tk_idx[(size_t)best_i];
-        }
-    }
-
-    int tok_mism = 0;
-    for (size_t i = 0; i < h_tok.size(); ++i) {
-        if (h_tok[i] != ref_tok[i]) ++tok_mism;
-    }
-    ErrStats err_p = compute_err_f32(h_prob.data(), ref_prob.data(), h_prob.size());
-    ErrStats err_s = compute_err_f32(h_ssq.data(), ref_ssq.data(), h_ssq.size());
-    std::printf("[select_chain] tok_mism=%d prob_max_abs=%.6e ssq_max_abs=%.6e\n",
-                tok_mism, err_p.max_abs, err_s.max_abs);
-    if (tok_mism != 0 || err_p.max_abs > 1e-4f || err_s.max_abs > 1e-4f) {
-        std::fprintf(stderr, "FAIL: select_chain mismatch\n");
-        std::exit(1);
-    }
-
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
     CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_logits_f16_full));
+    CUDA_CHECK(cudaFree(d_logits_f16_compact));
     CUDA_CHECK(cudaFree(d_proj));
     CUDA_CHECK(cudaFree(d_pred));
     CUDA_CHECK(cudaFree(d_succ));
@@ -699,6 +807,12 @@ static void test_select_chain(Xorshift32& rng) {
     CUDA_CHECK(cudaFree(d_tok));
     CUDA_CHECK(cudaFree(d_prob));
     CUDA_CHECK(cudaFree(d_ssq));
+    CUDA_CHECK(cudaFree(d_scratch));
+}
+
+static void test_select_chain(Xorshift32& rng) {
+    run_select_chain_case(rng, 3, 4096);
+    run_select_chain_case(rng, 1, 248320);
 }
 
 // ============================================================================

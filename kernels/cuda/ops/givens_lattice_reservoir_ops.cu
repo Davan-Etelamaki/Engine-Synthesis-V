@@ -1,4 +1,4 @@
-#include "es_kernels.h"
+#include "es_kernels/ops.h"
 #include "common/es_nvfp4_4over6.cuh"
 #include "common/es_pdl.cuh"
 

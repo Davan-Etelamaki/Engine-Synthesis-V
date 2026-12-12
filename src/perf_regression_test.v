@@ -103,8 +103,10 @@ fn test_replay_bandit_2x_ramp_and_overshoot_cap() {
 	mut b := draft.new_replay_bandit(cfg.hybrid_tokens)
 	assert b.width == 8 && b.cap == 8 && !b.armed
 
-	// Before gate_rounds is reached, width stays at hybrid_tokens (8).
-	assert b.target_width(cfg, 16, 1, 1) == 8
+	// Before gate_rounds is reached: weak match (< 12) stays at hybrid_tokens (8);
+	// strong verbatim match (>= 12) fast-starts up to min(31, matched*2).
+	assert b.target_width(cfg, 8, 1, 1) == 8
+	assert b.target_width(cfg, 16, 1, 1) == 31
 
 	// First full accept (8/8) arms bandit and ramps 2x to w == 16.
 	b.observe(cfg, 8, 8)
@@ -164,9 +166,10 @@ fn test_replay_bandit_anchor_chunk_and_hysteresis() {
 	mut b := draft.new_replay_bandit(cfg.hybrid_tokens)
 	assert b.width == 8 && b.cap == 8 && !b.armed
 
-	// Round 1: before gate_rounds is reached, width starts at hybrid_tokens (8).
+	// Round 1: weak match (< 12) starts at hybrid_tokens (8); strong match (16) fast-starts to 31.
+	assert b.target_width(cfg, 8, 1, 1) == 8
 	w1 := b.target_width(cfg, 16, 1, 1)
-	assert w1 == 8, 'expected round 1 width 8, got ${w1}'
+	assert w1 == 31, 'expected round 1 fast-start width 31, got ${w1}'
 
 	// Full accept 8/8 arms anchor-chunk mode and steps up the ladder to 15 -> 31 -> 63 -> 127.
 	b.observe(cfg, 8, 8)

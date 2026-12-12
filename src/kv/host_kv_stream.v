@@ -294,6 +294,7 @@ pub fn (mut p HostKvStreamPool) remove_page(seq_id u64, page_idx int) bool {
 	key := host_kv_page_key(seq_id, page_idx)
 	if key in p.pages {
 		p.pages.delete(key)
+		_ = p.hot_tracker.remove(key)
 		return true
 	}
 	return false
@@ -321,7 +322,7 @@ pub fn (mut p HostKvStreamPool) touch_hot_slot(seq_id u64, page_idx int) (bool, 
 	return p.hot_tracker.touch(host_kv_page_key(seq_id, page_idx))
 }
 
-pub fn (mut p HostKvStreamPool) stage_prefill_rows(seq_id u64, row_indices []int) {
+fn (mut p HostKvStreamPool) stage_prefill_rows(seq_id u64, row_indices []int) {
 	mut sorted := row_indices.clone()
 	sorted.sort()
 	mut dedup := []int{cap: sorted.len}
@@ -336,14 +337,14 @@ pub fn (mut p HostKvStreamPool) stage_prefill_rows(seq_id u64, row_indices []int
 	p.staged_prefill[seq_id] = dedup
 }
 
-pub fn (p &HostKvStreamPool) get_staged_prefill_rows(seq_id u64) []int {
+fn (p &HostKvStreamPool) get_staged_prefill_rows(seq_id u64) []int {
 	if rows := p.staged_prefill[seq_id] {
 		return rows.clone()
 	}
 	return []int{}
 }
 
-pub fn (mut p HostKvStreamPool) clear_staged_prefill_rows(seq_id u64) {
+fn (mut p HostKvStreamPool) clear_staged_prefill_rows(seq_id u64) {
 	p.staged_prefill.delete(seq_id)
 }
 
@@ -391,11 +392,7 @@ pub mut:
 
 pub fn new_host_chats_pool(max_mb int) HostChatsPool {
 	mb := if max_mb > 0 { max_mb } else { 0 }
-	return HostChatsPool{
-		max_mb:    mb
-		max_bytes: u64(mb) * 1024 * 1024
-		chats:     map[string]ChatStateSnapshot{}
-	}
+	return new_host_chats_pool_bytes(u64(mb) * 1024 * 1024)
 }
 
 pub fn new_host_chats_pool_bytes(max_bytes u64) HostChatsPool {
@@ -414,13 +411,8 @@ pub fn (mut p HostChatsPool) put_chat(chat_id string, gdn_state_bytes []u8, inde
 	if p.max_bytes > 0 && need > p.max_bytes {
 		return error('chat snapshot size ${need} exceeds HostChatsPool budget ${p.max_bytes}')
 	}
-	if existing := p.chats[chat_id] {
-		if p.used_bytes >= existing.total_bytes {
-			p.used_bytes -= existing.total_bytes
-		} else {
-			p.used_bytes = 0
-		}
-		p.chats.delete(chat_id)
+	if chat_id in p.chats {
+		_ = p.remove_chat(chat_id)
 	}
 	if p.max_bytes > 0 {
 		for p.used_bytes + need > p.max_bytes && p.chats.len > 0 {
@@ -459,7 +451,7 @@ pub fn (mut p HostChatsPool) put_chat(chat_id string, gdn_state_bytes []u8, inde
 	p.used_bytes += need
 }
 
-pub fn (mut p HostChatsPool) get_chat(chat_id string) ?ChatStateSnapshot {
+fn (mut p HostChatsPool) get_chat(chat_id string) ?ChatStateSnapshot {
 	snap := p.chats[chat_id] or {
 		p.misses++
 		return none
@@ -494,7 +486,7 @@ pub fn (p &HostChatsPool) len() int {
 
 // host_decode_attn_f32 computes exact online-softmax attention over host-RAM KV pages
 // and returns (output_vec, logsumexp) so it merges cleanly with GPU Split-KV partials.
-pub fn host_decode_attn_f32(q []f32, k_pages [][]f32, v_pages [][]f32, head_dim int, scale f32) ([]f32, f32) {
+fn host_decode_attn_f32(q []f32, k_pages [][]f32, v_pages [][]f32, head_dim int, scale f32) ([]f32, f32) {
 	if head_dim <= 0 || q.len < head_dim || k_pages.len == 0 || v_pages.len == 0 {
 		return []f32{len: if head_dim > 0 { head_dim } else { 0 }}, f32(-1e30)
 	}
@@ -801,7 +793,7 @@ pub fn (v &ElasticVmmPool) live_physical_slab_count() int {
 // total_physical_alloc_count returns live_physical_slab_count + 1 for the
 // shared physical zero page when present.
 pub fn (v &ElasticVmmPool) total_physical_alloc_count() int {
-	return v.mapped_phys.len + if v.zero_page_handle != 0 { 1 } else { 0 }
+	return v.live_physical_slab_count() + if v.zero_page_handle != 0 { 1 } else { 0 }
 }
 
 pub fn (mut v ElasticVmmPool) reserve_slabs(count int) !int {
@@ -880,16 +872,15 @@ pub fn (mut v ElasticVmmPool) reserve_slabs(count int) !int {
 		if v.retained_free_ids.len == 0 {
 			break
 		}
-		sid := v.retained_free_ids.pop()
-		v.active_slab_ids[sid] = true
+		sid := v.retained_free_ids[v.retained_free_ids.len - 1]
+		_ = v.map_slab(sid) or { break }
 	}
 	for sid in newly_mapped {
 		v.active_slab_ids[sid] = true
 	}
-	v.free_retained_slabs -= reuse
 	v.reserved_slabs += need_new
-	v.active_slabs += count
-	v.total_allocs += u64(count)
+	v.active_slabs += need_new
+	v.total_allocs += u64(need_new)
 	if v.active_slabs > v.peak_slabs {
 		v.peak_slabs = v.active_slabs
 	}
@@ -927,21 +918,10 @@ pub fn (mut v ElasticVmmPool) reclaim_to_budget(budget_slabs int) int {
 		if v.retained_free_ids.len == 0 {
 			break
 		}
-		sid := v.retained_free_ids.pop()
-		handle := v.mapped_phys[sid] or { continue }
-		v.mapped_phys.delete(sid)
-		if v.vmm_backed {
-			chunk_va := v.va_base + u64(sid) * v.slab_bytes
-			_ = cuda.vmm_unmap_chunk(chunk_va, v.slab_bytes)
-			if v.zero_page_handle != 0 {
-				_ = cuda.vmm_map_chunk(chunk_va, v.slab_bytes, v.zero_page_handle, 0)
-			}
-			_ = cuda.vmm_release_physical(handle)
+		sid := v.retained_free_ids[v.retained_free_ids.len - 1]
+		if v.unmap_slab(sid) {
+			reclaimed++
 		}
-		v.free_retained_slabs--
-		v.reserved_slabs--
-		v.total_reclaims++
-		reclaimed++
 	}
 	return reclaimed
 }

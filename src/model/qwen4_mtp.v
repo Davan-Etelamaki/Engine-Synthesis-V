@@ -43,14 +43,7 @@ pub fn (mut w MtpWindow) reanchor_for_prompt(cur_kv_len int, needed_steps int) (
 		}
 		w.pos_base = new_base
 		w.reanchor_count++
-		mut anchored := cur_kv_len - w.pos_base
-		if anchored < 0 {
-			anchored = 0
-		}
-		if anchored >= w.max_ctx {
-			anchored = w.max_ctx - 1
-		}
-		return anchored, true
+		return w.local_kv_pos(cur_kv_len), true
 	}
 	mut rel := cur_rel
 	if rel < 0 {
@@ -1060,7 +1053,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	}
 }
 
-pub fn (mut m Qwen4ExpModel) commit_mtp_kv(accepted int) {
+fn (mut m Qwen4ExpModel) commit_mtp_kv(accepted int) {
 	last_steps := m.mtp_last_draft_steps(0)
 	if last_steps <= 0 {
 		return

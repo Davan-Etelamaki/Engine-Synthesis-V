@@ -376,7 +376,14 @@ CUDA_TEST_FILES="${WORK_TMP}/cuda_test_files.txt"
 CUDA_COVERED_SYMS="${WORK_TMP}/cuda_covered_syms.txt"
 CUDA_NO_ASSERT_FILES="${WORK_TMP}/cuda_no_assert_files.txt"
 
-# Extract exported es_* function names from HEADER_FILE (ignoring comments, #define, typedef)
+# Extract exported es_* function names from HEADER_FILE and sibling es_kernels/*.h (ignoring comments, #define, typedef)
+HEADER_FILES=("${HEADER_FILE}")
+HEADER_SPLIT_DIR="$(dirname "${HEADER_FILE}")/es_kernels"
+if [[ -d "${HEADER_SPLIT_DIR}" ]]; then
+    for _hf in "${HEADER_SPLIT_DIR}"/*.h; do
+        [[ -f "${_hf}" ]] && HEADER_FILES+=("${_hf}")
+    done
+fi
 awk '
 BEGIN { in_blk = 0 }
 {
@@ -415,7 +422,7 @@ BEGIN { in_blk = 0 }
         print sym
     }
 }
-' "${HEADER_FILE}" | sort -u > "${CUDA_EXPORTS}"
+' "${HEADER_FILES[@]}" | sort -u > "${CUDA_EXPORTS}"
 
 CUDA_EXPORT_TOTAL=$(wc -l < "${CUDA_EXPORTS}" | tr -d ' ')
 if [[ "${CUDA_EXPORT_TOTAL}" -eq 0 ]]; then

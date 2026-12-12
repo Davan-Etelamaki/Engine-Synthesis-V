@@ -874,6 +874,11 @@ fn eg2_try_load_exl3_linear(manifest &loader.ModelManifest, base_suffix string, 
 // Skips vision/audio towers.
 pub fn load_embedding_gemma2(model_dir string) !EmbeddingGemma2Engine {
 	manifest := loader.load_model_manifest(model_dir)!
+	adapted_cfg := eg2_adapt_config(&manifest.cfg)
+	layer_types := eg2_layer_types()
+	if adapted_cfg.num_hidden_layers != layer_types.len {
+		return error('embedding_gemma2 config layer count mismatch: ${adapted_cfg.num_hidden_layers} != ${layer_types.len}')
+	}
 	tok_path := os.join_path(model_dir, 'tokenizer.json')
 	tok := tokenizer.load_unigram_tokenizer(tok_path)!
 

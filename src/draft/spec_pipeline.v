@@ -154,12 +154,7 @@ pub fn (mut q DFlashPrimeQueue) park_prefill(slot_id int, prompt_len int, tap_la
 		return false
 	}
 	// Replace any existing entry for the same slot_id.
-	for i := 0; i < q.entries.len; i++ {
-		if q.entries[i].slot_id == slot_id {
-			q.remove_at(i)
-			break
-		}
-	}
+	q.invalidate_slot(slot_id)
 	for q.entries.len >= q.max_entries || q.parked_bytes + host_bytes > q.max_parked_bytes {
 		if !q.evict_one_lowest() {
 			return false

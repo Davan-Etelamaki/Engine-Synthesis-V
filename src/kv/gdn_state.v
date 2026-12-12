@@ -343,7 +343,7 @@ pub fn (mut m GdnStateManager) restore_checkpoint(slot_id int, ckpt_id int) ! {
 	m.slots[slot_id].restore_checkpoint(ckpt_id)!
 }
 
-pub fn (m &GdnStateManager) active_slots() int {
+fn (m &GdnStateManager) active_slots() int {
 	return m.max_slots - m.free_ids.len
 }
 
@@ -353,7 +353,7 @@ pub mut:
 	suffix_len int  = 64
 }
 
-pub fn plan_tail_replay(prefix_tokens []u32, cfg TailReplayConfig) []u32 {
+fn plan_tail_replay(prefix_tokens []u32, cfg TailReplayConfig) []u32 {
 	if !cfg.enabled || prefix_tokens.len == 0 || cfg.suffix_len <= 0 {
 		return []u32{}
 	}
@@ -369,7 +369,7 @@ pub mut:
 	max_ram_slots int = 64
 }
 
-pub fn new_state_tier_cache(max_ram_slots int) StateTierCache {
+fn new_state_tier_cache(max_ram_slots int) StateTierCache {
 	cap := if max_ram_slots > 0 { max_ram_slots } else { 64 }
 	return StateTierCache{
 		ram_states: map[u64][]u16{}
@@ -377,7 +377,7 @@ pub fn new_state_tier_cache(max_ram_slots int) StateTierCache {
 	}
 }
 
-pub fn (mut c StateTierCache) evict_to_ram(hash u64, bf16_state []u16) {
+fn (mut c StateTierCache) evict_to_ram(hash u64, bf16_state []u16) {
 	if c.max_ram_slots > 0 && c.ram_states.len >= c.max_ram_slots && hash !in c.ram_states {
 		for k, _ in c.ram_states {
 			c.ram_states.delete(k)
@@ -387,7 +387,7 @@ pub fn (mut c StateTierCache) evict_to_ram(hash u64, bf16_state []u16) {
 	c.ram_states[hash] = bf16_state.clone()
 }
 
-pub fn (mut c StateTierCache) restore_from_ram(hash u64) ?[]u16 {
+fn (mut c StateTierCache) restore_from_ram(hash u64) ?[]u16 {
 	if state := c.ram_states[hash] {
 		out := state.clone()
 		c.ram_states.delete(hash)
@@ -869,7 +869,7 @@ pub fn (c &GdnMilestoneCache) count() int {
 
 // Periodic multi-checkpoint GDN prefill export: advances the slot through `tokens` and
 // exports a GdnCheckpoint every `checkpoint_interval` tokens (plus the final position).
-pub fn (mut s GdnSlotState) export_prefill_checkpoints(tokens []u32, checkpoint_interval int) []GdnCheckpoint {
+fn (mut s GdnSlotState) export_prefill_checkpoints(tokens []u32, checkpoint_interval int) []GdnCheckpoint {
 	if tokens.len == 0 {
 		return []GdnCheckpoint{}
 	}
@@ -900,7 +900,7 @@ pub:
 
 // Compute exact SWA (Sliding-Window Attention) replay-boundary retention anchors so a restored
 // recurrent checkpoint always has the last `window_size` tokens of KV available without re-prefill.
-pub fn compute_swa_replay_boundaries(checkpoint_positions []int, window_size int) []SwaReplayBoundary {
+fn compute_swa_replay_boundaries(checkpoint_positions []int, window_size int) []SwaReplayBoundary {
 	if checkpoint_positions.len == 0 || window_size <= 0 {
 		return []SwaReplayBoundary{}
 	}
@@ -962,7 +962,7 @@ pub fn (mut h TypedKvHistory) put(entry KvDomainEntry) {
 	h.counts[k] = (h.counts[k] or { 0 }) + 1
 }
 
-pub fn (h &TypedKvHistory) get_by_domain(domain KvDomainKind) []KvDomainEntry {
+fn (h &TypedKvHistory) get_by_domain(domain KvDomainKind) []KvDomainEntry {
 	mut out := []KvDomainEntry{}
 	for _, e in h.entries {
 		if e.domain == domain {
@@ -972,7 +972,7 @@ pub fn (h &TypedKvHistory) get_by_domain(domain KvDomainKind) []KvDomainEntry {
 	return out
 }
 
-pub fn (mut h TypedKvHistory) evict_domain_unpinned(domain KvDomainKind) int {
+fn (mut h TypedKvHistory) evict_domain_unpinned(domain KvDomainKind) int {
 	mut to_del := []u64{}
 	for k, e in h.entries {
 		if e.domain == domain && !e.pinned {
@@ -1041,7 +1041,7 @@ pub fn (mut t UnifiedRecurrentTape) rewind_to(target_pos int) int {
 	return dropped
 }
 
-pub fn (t &UnifiedRecurrentTape) latest_for(kind RecurrentTapeKind) ?RecurrentTapeFrame {
+fn (t &UnifiedRecurrentTape) latest_for(kind RecurrentTapeKind) ?RecurrentTapeFrame {
 	for i := t.frames.len - 1; i >= 0; i-- {
 		if t.frames[i].kind == kind {
 			return t.frames[i]

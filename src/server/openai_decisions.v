@@ -561,7 +561,14 @@ fn (mut h Handler) eval_oai_decision_question(shared_prefix string, q OaiDecisio
 					err_msg: '${err}'
 				}
 			}
-			probs, best_idx, conf := s1_softmax_and_confidence(logits)
+			raw_probs, best_idx, conf := s1_softmax_and_confidence(logits)
+			mut probs := raw_probs.clone()
+			if probs.len > 0 && !validate_decision_probabilities(probs) {
+				u := 1.0 / f64(probs.len)
+				for i := 0; i < probs.len; i++ {
+					probs[i] = u
+				}
+			}
 			mut probs_sb := strings.new_builder(128)
 			probs_sb.write_u8(`[`)
 			for i, c in q.choices {
@@ -608,7 +615,14 @@ fn (mut h Handler) eval_oai_decision_question(shared_prefix string, q OaiDecisio
 					err_msg: '${err}'
 				}
 			}
-			probs, _, conf := s1_softmax_and_confidence(logits)
+			raw_probs, _, conf := s1_softmax_and_confidence(logits)
+			mut probs := raw_probs.clone()
+			if probs.len > 0 && !validate_decision_probabilities(probs) {
+				u := 1.0 / f64(probs.len)
+				for i := 0; i < probs.len; i++ {
+					probs[i] = u
+				}
+			}
 			mut expected_score := 0.0
 			mut probs_sb := strings.new_builder(128)
 			probs_sb.write_u8(`[`)

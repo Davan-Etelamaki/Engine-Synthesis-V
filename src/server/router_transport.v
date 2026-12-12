@@ -135,7 +135,7 @@ pub fn (mut cp CancelPipe) unregister_job(job_id int, expected_epoch i64) {
 	cp.mu.unlock()
 }
 
-pub fn (mut cp CancelPipe) drain_pipe() int {
+fn (mut cp CancelPipe) drain_pipe() int {
 	rfd := cp.read_fd
 	if rfd < 0 {
 		return 0
@@ -837,6 +837,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	dflash_drafts := h.metrics.dflash_drafts_total
 	dflash_trimmed := h.metrics.dflash_trimmed_tokens_total
 	dflash_ctx_appends := h.metrics.dflash_ctx_kv_appends_total
+	dflash_avg_us := h.metrics.dflash_avg_draft_us
 	h.metrics.mu.unlock()
 
 	radix_hits := sched_m.radix_prefix_hits
@@ -887,7 +888,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	accept_hdr := req.header.get(.accept) or { '' }
 	want_json := (query['format'] or { '' }) == 'json' || accept_hdr.contains('application/json')
 	if want_json {
-		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
+		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"dflash_avg_draft_us":${dflash_avg_us:.2f},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
 	}
 	mut sb := strings.new_builder(512)
 	sb.write_string('# HELP es_tok_per_sec Decode throughput in tokens per second\n')
@@ -941,6 +942,9 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sb.write_string('# HELP es_dflash_ctx_kv_appends_total DFlash2 context KV ring token appends\n')
 	sb.write_string('# TYPE es_dflash_ctx_kv_appends_total counter\n')
 	sb.write_string('es_dflash_ctx_kv_appends_total ${dflash_ctx_appends}\n')
+	sb.write_string('# HELP es_dflash_avg_draft_us Mean DFlash2 draft latency in microseconds\n')
+	sb.write_string('# TYPE es_dflash_avg_draft_us gauge\n')
+	sb.write_string('es_dflash_avg_draft_us ${dflash_avg_us:.2f}\n')
 	sb.write_string('# HELP es_wiring_alarms_total Active runtime wiring/liveness alarms across all subsystems\n')
 	sb.write_string('# TYPE es_wiring_alarms_total gauge\n')
 	sb.write_string('es_wiring_alarms_total ${alarms.len}\n')
@@ -950,6 +954,19 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sb.write_string('es_sysmem_kv_mb ${cfg.sysmem_kv_mb}\n')
 	sb.write_string('es_sysmem_recurrent_mb ${cfg.sysmem_recurrent_mb}\n')
 	sb.write_string('es_disk_cache_mb ${cfg.disk_cache_mb}\n')
+	if h.lane_admission != unsafe { nil } {
+		if lane_st := h.lane_admission.lane_snapshot('inference') {
+			sb.write_string('# HELP es_lane_admission_in_flight Current in-flight items on the inference admission lane\n')
+			sb.write_string('# TYPE es_lane_admission_in_flight gauge\n')
+			sb.write_string('es_lane_admission_in_flight ${lane_st.in_flight_items}\n')
+			sb.write_string('# HELP es_lane_admission_admitted_total Total admitted requests on the inference lane\n')
+			sb.write_string('# TYPE es_lane_admission_admitted_total counter\n')
+			sb.write_string('es_lane_admission_admitted_total ${lane_st.admitted_count}\n')
+			sb.write_string('# HELP es_lane_admission_shadow_shed_total Total shadow-shed requests on the inference lane\n')
+			sb.write_string('# TYPE es_lane_admission_shadow_shed_total counter\n')
+			sb.write_string('es_lane_admission_shadow_shed_total ${lane_st.shadow_shed_count}\n')
+		}
+	}
 	sb.write_string('# BEGIN scheduler-global totals (export_prometheus)\n')
 	sb.write_string(rider_txt)
 	sb.write_string('# END scheduler-global totals\n')
@@ -1037,7 +1054,8 @@ fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.
 		return false, .unauthorized, 'unauthorized'
 	}
 	norm_path := if path.len > 1 { path.trim_right('/') } else { path }
-	if req.method == .options || norm_path == '/health' || norm_path == '/ping' {
+	if req.method == .options || norm_path == '/health' || norm_path == '/ping'
+		|| norm_path == '/ready' || norm_path == '/health/ready' {
 		return true, .ok, ''
 	}
 	if req.method == .get && (norm_path == '/admin' || norm_path == '/admin/app.js') {
@@ -1082,6 +1100,40 @@ pub fn (mut h Handler) handle(req http.Request) http.Response {
 	if !auth_ok {
 		auth_msg := if auth_status == .forbidden { 'Forbidden: insufficient API key scope' } else { 'Unauthorized' }
 		return apply_cors_for_req(err_resp(auth_status, auth_msg, auth_code), req, path)
+	}
+	mut acquired_tenant_key := ''
+	if h.tenant_quotas.tenants.len > 0 && path != '/health' && path != '/ping'
+		&& path != '/ready' && path != '/health/ready' {
+		presented := extract_presented_api_key(req)
+		if presented.len > 0 {
+			dec := h.tenant_quotas.authenticate_and_acquire_at(presented, '', i64(time.sys_mono_now()))
+			if !dec.allowed {
+				return apply_cors_for_req(err_resp(dec.status, 'Tenant quota or authentication rejected', dec.error_code), req, path)
+			}
+			acquired_tenant_key = presented
+		}
+	}
+	defer {
+		if acquired_tenant_key.len > 0 {
+			h.tenant_quotas.release_slot(acquired_tenant_key)
+		}
+	}
+	mut lane_res := LaneAdmissionReservation{
+		released: true
+	}
+	if h.lane_admission != unsafe { nil }
+		&& path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages', '/v1/decisions'] {
+		if res := h.lane_admission.admit('inference', 1) {
+			lane_res = res
+			if lane_res.outcome == .shed_enforced {
+				return apply_cors_for_req(err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), req, path)
+			}
+		}
+	}
+	defer {
+		if h.lane_admission != unsafe { nil } && !lane_res.released {
+			h.lane_admission.release(mut lane_res)
+		}
 	}
 	mut p3_st := p3_compat_state()
 	if sup_resp := p3_st.check_supervisor_inference_gate(path) {
@@ -1683,6 +1735,12 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 	match path {
 		'/ping' {
 			return h.handle_ping(req)
+		}
+		'/ready', '/health/ready' {
+			return h.handle_health_readiness(req)
+		}
+		'/v1/consensus/select' {
+			return h.handle_consensus_select(req)
 		}
 		'/health' {
 			if h.active_api_key().len > 0 && !h.has_valid_api_key(req) {
