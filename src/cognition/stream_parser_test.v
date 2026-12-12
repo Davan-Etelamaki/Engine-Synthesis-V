@@ -368,3 +368,62 @@ fn test_normalize_tool_args_json_contract() {
 	}, '')
 	assert out_empty == '{"a":7,"b":false,"c":"hello"}'
 }
+
+fn test_stream_parser_recovers_stuttered_parameter_open_tag() {
+	payloads := [
+		"<tool_call><function=run_command><parameter=description>Read punchlist ranked open items </parameter> <parameter<parameter=command> cd /tmp/work && wc -l notes.md && sed -n '1,120p' notes.md </parameter> </function> </tool_call>",
+		"<tool_call><function=run_command><parameter=description>Read punchlist ranked open items </parameter> <parameter <parameter=command> cd /tmp/work && wc -l notes.md && sed -n '1,120p' notes.md </parameter> </function> </tool_call>",
+	]
+	for payload in payloads {
+		for chunk_sz in [payload.len, 3, 1] {
+			for stream_deltas in [false, true] {
+				mut p := StreamParser{
+					stream_tool_deltas: stream_deltas
+				}
+				mut leaked_content := ''
+				mut calls := []ParsedToolCall{}
+				for off := 0; off < payload.len; off += chunk_sz {
+					end := if off + chunk_sz < payload.len { off + chunk_sz } else { payload.len }
+					for d in p.feed(payload[off..end]) {
+						leaked_content += d.content
+						if tc := d.tool_call {
+							calls << tc
+						}
+					}
+				}
+				for d in p.flush() {
+					leaked_content += d.content
+					if tc := d.tool_call {
+						calls << tc
+					}
+				}
+				assert leaked_content == ''
+				assert calls.len == 1
+				assert calls[0].name == 'run_command'
+				assert calls[0].args['description'].trim_space() == 'Read punchlist ranked open items'
+				assert calls[0].args['command'].trim_space() == "cd /tmp/work && wc -l notes.md && sed -n '1,120p' notes.md"
+			}
+		}
+	}
+
+	// Negative control: quoted literal `</parameter><parameter=fake>` must remain inside value.
+	quoted_payload := '<tool_call><function=echo><parameter=msg>\ns = "</parameter><parameter<parameter=fake>"\n</parameter></function></tool_call>'
+	mut pq := StreamParser{}
+	mut q_calls := []ParsedToolCall{}
+	mut q_content := ''
+	for d in pq.feed(quoted_payload) {
+		q_content += d.content
+		if tc := d.tool_call {
+			q_calls << tc
+		}
+	}
+	for d in pq.flush() {
+		q_content += d.content
+		if tc := d.tool_call {
+			q_calls << tc
+		}
+	}
+	assert q_content == ''
+	assert q_calls.len == 1
+	assert q_calls[0].args['msg'] == 's = "</parameter><parameter<parameter=fake>"'
+}

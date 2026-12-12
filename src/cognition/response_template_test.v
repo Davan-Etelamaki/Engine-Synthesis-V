@@ -1041,3 +1041,38 @@ fn test_xml_fast_forward_yields_for_optional_tool_fields() {
 	assert !ff2.contains('</function>')
 	assert !ctrl.active
 }
+
+fn test_xml_fast_forward_never_duplicates_pre_emitted_parameter_tag() {
+	tools_json := '[{"type":"function","function":{"name":"run_command","parameters":{"type":"object","properties":{"description":{"type":"string"},"command":{"type":"string"}},"required":["description","command"]}}}]'
+
+	// Case 1: Model already emitted ` <parameter` after `<function=run_command>` in one burst.
+	mut c1 := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	assert c1.on_text_emitted('<tool_call><function=run_command> <parameter') == 'run_command'
+	ff1 := c1.next_fast_forward_chunk()
+	assert ff1 == '=description>\n'
+	assert !ff1.contains('<parameter')
+
+	// Case 2: Model emits `</parameter>` then ` <parameter` before fast-forward runs.
+	c1.advance_after_model_token('Read punchlist ranked open items </parameter>')
+	c1.advance_after_model_token(' <parameter')
+	ff2 := c1.next_fast_forward_chunk()
+	assert ff2 == '=command>\n'
+	assert !ff2.contains('<parameter')
+
+	// Case 3: Model emits `</parameter> <parameter=command>` in a single speculative burst.
+	mut c2 := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	assert c2.on_text_emitted('<tool_call>\n<function=run_command>') == 'run_command'
+	assert c2.next_fast_forward_chunk() == '\n<parameter=description>\n'
+	c2.advance_after_model_token('Read items </parameter> <parameter=command>')
+	ff2_b := c2.next_fast_forward_chunk()
+	assert ff2_b == '\n'
+	assert !ff2_b.contains('<parameter')
+
+	// Case 4: Model chooses a different parameter order/name (`<parameter=command>` before `description`):
+	// controller MUST disarm cleanly instead of injecting colliding `<parameter=description>`.
+	mut c3 := new_dynamic_template_controller(parse_tools_to_templates(tools_json))
+	assert c3.on_text_emitted('<tool_call>\n<function=run_command> <parameter=command>') == 'run_command'
+	ff3 := c3.next_fast_forward_chunk()
+	assert ff3 == ''
+	assert !c3.active
+}

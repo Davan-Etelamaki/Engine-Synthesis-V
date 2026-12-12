@@ -291,9 +291,54 @@ pub fn normalize_tool_args_json(args map[string]string, schema_json string) stri
 	return coerce_tool_args_json(args, schema_json)
 }
 
+// match_stuttered_param_open returns the byte offset of `<parameter=` at the start
+// of `trimmed`, tolerating up to two stuttered `<parameter` prefixes (with optional
+// horizontal whitespace) immediately preceding `<parameter=`, or -1 if no match.
+fn match_stuttered_param_open(trimmed string) int {
+	if trimmed.starts_with('<parameter=') {
+		return 0
+	}
+	mut pos := 0
+	for _ in 0 .. 2 {
+		if pos + 10 <= trimmed.len && trimmed[pos..pos + 10] == '<parameter' {
+			mut next := pos + 10
+			if next < trimmed.len && trimmed[next] == `=` {
+				return pos
+			}
+			for next < trimmed.len && (trimmed[next] == ` ` || trimmed[next] == `\t`) {
+				next++
+			}
+			if next < trimmed.len && trimmed[next..].starts_with('<parameter=') {
+				return next
+			}
+			if next < trimmed.len && trimmed[next..].starts_with('<parameter') {
+				pos = next
+				continue
+			}
+		}
+		break
+	}
+	return -1
+}
+
+// is_partial_param_open_prefix reports whether `trimmed` is a streaming partial prefix
+// of `<parameter=` or a stuttered `<parameter<parameter=` opener that should be held back.
+fn is_partial_param_open_prefix(trimmed string) bool {
+	if '<parameter='.starts_with(trimmed) {
+		return true
+	}
+	if trimmed.starts_with('<parameter') {
+		rem := trimmed[10..].trim_left(' \t')
+		if rem.len > 0 && '<parameter='.starts_with(rem) {
+			return true
+		}
+	}
+	return false
+}
+
 pub fn is_valid_tool_boundary(tail string) bool {
 	trimmed := tail.trim_left(' \n\r\t')
-	return trimmed.len == 0 || trimmed.starts_with('<parameter=')
+	return trimmed.len == 0 || match_stuttered_param_open(trimmed) >= 0
 		|| trimmed.starts_with('</function>') || trimmed.starts_with('</func>')
 		|| trimmed.starts_with('</tool_call>') || trimmed.starts_with('</tool_calls>')
 		|| trimmed.starts_with('</toolcall>') || trimmed.starts_with('</function_call>')
@@ -301,7 +346,8 @@ pub fn is_valid_tool_boundary(tail string) bool {
 
 @[inline]
 fn is_confirmed_tool_boundary(trimmed_tail string) bool {
-	return trimmed_tail.starts_with('<parameter=') || trimmed_tail.starts_with('</function>')
+	return match_stuttered_param_open(trimmed_tail) >= 0
+		|| trimmed_tail.starts_with('</function>')
 		|| trimmed_tail.starts_with('</func>') || trimmed_tail.starts_with('</tool_call>')
 		|| trimmed_tail.starts_with('</tool_calls>') || trimmed_tail.starts_with('</toolcall>')
 		|| trimmed_tail.starts_with('</function_call>')
@@ -315,8 +361,9 @@ fn is_strong_unpaired_quote_boundary(trimmed_tail string) bool {
 		after_fn := trimmed_tail[11..].trim_left(' \n\r\t')
 		return after_fn.starts_with('</tool_call>')
 	}
-	if trimmed_tail.starts_with('<parameter=') {
-		if gt := trimmed_tail.index_after('>', 11) {
+	param_off := match_stuttered_param_open(trimmed_tail)
+	if param_off >= 0 {
+		if gt := trimmed_tail.index_after('>', param_off + 11) {
 			if _ := trimmed_tail.index_after('</parameter>', gt + 1) {
 				return true
 			}
@@ -421,10 +468,11 @@ fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init
 		if trimmed_tail.len == 0 && !allow_unclosed_quote {
 			return -1
 		}
-		// If tail starts with a partial closing tag prefix like `</f` or `</t` or `<para`, hold back while streaming.
+		// If tail starts with a partial closing tag prefix like `</f` or `</t` or `<para`
+		// (or stuttered `<parameter<para`), hold back while streaming.
 		if !allow_unclosed_quote && trimmed_tail.starts_with('<')
 			&& ('</function>'.starts_with(trimmed_tail) || '</tool_call>'.starts_with(trimmed_tail)
-				|| '<parameter='.starts_with(trimmed_tail)) && trimmed_tail !in [
+				|| is_partial_param_open_prefix(trimmed_tail)) && trimmed_tail !in [
 			'</function>',
 			'</tool_call>',
 		] && !is_confirmed_tool_boundary(trimmed_tail) {
@@ -859,7 +907,12 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					p.buf = trimmed[7..]
 					continue
 				}
-				ps := trimmed.index('<parameter=') or { break }
+				stut_off := match_stuttered_param_open(trimmed)
+				ps := if stut_off >= 0 {
+					stut_off
+				} else {
+					trimmed.index('<parameter=') or { break }
+				}
 				gt := trimmed.index_after('>', ps) or { break }
 				p.cur_param = trimmed[ps + 11..gt].trim_space()
 				p.param_depth = 1

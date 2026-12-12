@@ -491,7 +491,7 @@ pub fn (mut c DynamicTemplateController) on_text_emitted(delta string) string {
 				} else {
 					'</function>\n</tool_call>'
 				}
-				c.xml_need_leading_nl = !tail.starts_with('\n')
+				c.xml_need_leading_nl = tail.len == 0
 				post_nl := if tail.starts_with('\n') { tail[1..] } else { tail }
 				if post_nl.len > 0 {
 					c.pre_emitted_buf += post_nl
@@ -906,17 +906,28 @@ fn (mut c DynamicTemplateController) next_fast_forward_xml(use_factorspec bool) 
 	}
 	pre := c.pre_emitted_buf
 	c.pre_emitted_buf = ''
-	if full.starts_with(pre) {
-		return full[pre.len..]
+	pre_trim := pre.trim_left(' \t\r\n')
+	if pre_trim.len == 0 {
+		return if pre.len > 0 { full.trim_left('\n') } else { full }
 	}
-	if pre.starts_with(full) {
-		rest := pre[full.len..]
+	full_trim := full.trim_left(' \t\r\n')
+	if full_trim.starts_with(pre_trim) {
+		return full_trim[pre_trim.len..]
+	}
+	if pre_trim.starts_with(full_trim) {
+		rest := pre_trim[full_trim.len..]
 		if c.awaiting_value && rest.len > 0 {
 			c.advance_after_model_token(rest)
 		}
 		return ''
 	}
-	return full
+	// Pre-emitted XML diverged from the expected deterministic tag (e.g. model chose
+	// a different parameter name/order or closed </function>): disarm instead of
+	// injecting a colliding <parameter=...> tag.
+	c.active = false
+	c.awaiting_value = false
+	c.awaiting_optional_key = false
+	return ''
 }
 
 // close_current_xml_parameter closes the active Qwen4 XML parameter by emitting
@@ -1117,7 +1128,7 @@ pub fn (mut c DynamicTemplateController) advance_after_model_token(tok_text stri
 		return
 	}
 	if !c.awaiting_value {
-		if c.active_syntax == .json && !c.complete {
+		if !c.complete {
 			c.pre_emitted_buf += tok_text
 		}
 		return
@@ -1168,7 +1179,7 @@ fn (mut c DynamicTemplateController) advance_xml_token(tok_text string) {
 		return
 	}
 	tail := c.value_buf[idx + 12..]
-	c.xml_need_leading_nl = !tail.starts_with('\n')
+	c.xml_need_leading_nl = tail.len == 0
 	post_nl := if tail.starts_with('\n') { tail[1..] } else { tail }
 	c.value_buf = c.value_buf[..idx].trim_space()
 	c.finish_dynamic_field('')
