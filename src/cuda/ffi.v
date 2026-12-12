@@ -199,6 +199,7 @@ fn C.es_build_draft_lm_head_32k_exl3(trellis voidptr, suh voidptr, svh voidptr, 
 fn C.es_draft_lm_head_32k_argmax_v2(x_f16 voidptr, draft_w_i8 &i8, draft_scales_f16 voidptr, draft_token_ids &i32, draft_vocab_n i32, full_trellis voidptr, full_suh voidptr, full_svh voidptr, d_supp_blocks &i32, d_num_supp_blocks &i32, k i32, n i32, bpw i32, cb i32, d_out_token &i32, stream voidptr) int
 fn C.es_build_lm_head_screen_4bit_exl3(trellis voidptr, suh voidptr, svh voidptr, out_hi_nibbles &u8, out_scales_f16 voidptr, k i32, n i32, bpw i32, cb i32, stream voidptr) int
 fn C.es_lm_head_screen_argmax_f16(x_f16 voidptr, hi_nibbles &u8, scales_f16 voidptr, full_trellis voidptr, full_suh voidptr, full_svh voidptr, k i32, n i32, bpw i32, cb i32, d_out_token &i32, stream voidptr) int
+fn C.es_lm_head_screen_argmax_f16_rows(x_f16 voidptr, hi_nibbles &u8, scales_f16 voidptr, full_trellis voidptr, full_suh voidptr, full_svh voidptr, rows i32, k i32, n i32, bpw i32, cb i32, d_out_tokens &i32, stream voidptr) int
 fn C.es_set_moe_ballot_verify_enabled(enabled i32)
 fn C.es_get_moe_ballot_verify_enabled() i32
 fn C.es_sample_top_k_p_raw_f16(logits_f16 voidptr, vocab_size i32, temperature f32, top_k i32, top_p f32, rng_seed u64, d_out_token &i32, stream voidptr) int
@@ -1030,13 +1031,14 @@ pub fn build_draft_lm_head_32k_exl3(trellis voidptr, suh voidptr, svh voidptr, o
 pub fn draft_lm_head_32k_argmax_v2(x_f16 voidptr, draft_w_i8 &i8, draft_scales_f16 voidptr, draft_token_ids &i32, draft_vocab_n i32, full_trellis voidptr, full_suh voidptr, full_svh voidptr, d_supp_blocks &i32, d_num_supp_blocks &i32, k i32, n i32, bpw i32, cb i32, d_out_token &i32, stream Stream) int {
 	return C.es_draft_lm_head_32k_argmax_v2(x_f16, draft_w_i8, draft_scales_f16, draft_token_ids, draft_vocab_n, full_trellis, full_suh, full_svh, d_supp_blocks, d_num_supp_blocks, k, n, bpw, cb, d_out_token, stream)
 }
-
 pub fn build_lm_head_screen_4bit_exl3(trellis voidptr, suh voidptr, svh voidptr, out_hi_nibbles &u8, out_scales_f16 voidptr, k i32, n i32, bpw i32, cb i32, stream Stream) int {
 	return C.es_build_lm_head_screen_4bit_exl3(trellis, suh, svh, out_hi_nibbles, out_scales_f16, k, n, bpw, cb, stream)
 }
-
 pub fn lm_head_screen_argmax_f16(x_f16 voidptr, hi_nibbles &u8, scales_f16 voidptr, full_trellis voidptr, full_suh voidptr, full_svh voidptr, k i32, n i32, bpw i32, cb i32, d_out_token &i32, stream Stream) int {
 	return C.es_lm_head_screen_argmax_f16(x_f16, hi_nibbles, scales_f16, full_trellis, full_suh, full_svh, k, n, bpw, cb, d_out_token, stream)
+}
+pub fn lm_head_screen_argmax_f16_rows(x_f16 voidptr, hi_nibbles &u8, scales_f16 voidptr, full_trellis voidptr, full_suh voidptr, full_svh voidptr, rows i32, k i32, n i32, bpw i32, cb i32, d_out_tokens &i32, stream Stream) int {
+	return C.es_lm_head_screen_argmax_f16_rows(x_f16, hi_nibbles, scales_f16, full_trellis, full_suh, full_svh, rows, k, n, bpw, cb, d_out_tokens, stream)
 }
 pub fn set_moe_ballot_verify_enabled(enabled int) {
 	C.es_set_moe_ballot_verify_enabled(i32(enabled))
@@ -1439,7 +1441,7 @@ pub fn (mut r GraphBucketRunner) should_capture(key GraphBucketKey) bool {
 			return false
 		}
 	}
-	need := if r.sighting_need > 0 { r.sighting_need } else { 1 }
+	need := if key.rows >= 16 && key.rows == key.bucket_rows { 1 } else if r.sighting_need > 0 { r.sighting_need } else { 1 }
 	cnt := (r.sightings[sk] or { 0 }) + 1
 	r.sightings[sk] = cnt
 	return cnt >= need
@@ -2267,13 +2269,11 @@ pub fn gdn_step_v2_fp8s_state(qkv voidptr, conv_w voidptr, conv_b voidptr, base_
 		head_v_dim, num_gdn_layers, slots, group_factor, layer_idx, staged_mode, mode, fp32_mask,
 		stream)
 }
-
 pub fn gr_apply_and_norm_inject_prefill_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, inject_w voidptr, inject_is_bf16 i32, rms_eps f32, post_out &f32, rows i32, hidden_dim i32, hc_mult i32, stream Stream) int {
 	return C.es_gr_apply_and_norm_inject_prefill_f32(streams_f32, sublayer_out_f16, prev_post_f32,
 		next_hc_norm_w, inject_w, inject_is_bf16, rms_eps, post_out, rows, hidden_dim, hc_mult,
 		stream)
 }
-
 pub fn gr_apply_down_up_int8_f16inj_f32(streams_f32 &f32, sublayer_out_f16 voidptr, prev_post_f32 &f32, next_hc_norm_w voidptr, down_i8 &i8, down_sc voidptr, up_i8 &i8, up_sc voidptr, inject_f16 voidptr, rms_eps f32, post_out &f32, mixed_f16 voidptr, dots_f32 voidptr, rows i32, hidden_dim i32, hc_mult i32, lowrank i32, stream Stream) int {
 	return C.es_gr_apply_down_up_int8_f16inj_f32(streams_f32, sublayer_out_f16, prev_post_f32,
 		next_hc_norm_w, down_i8, down_sc, up_i8, up_sc, inject_f16, rms_eps, post_out, mixed_f16,

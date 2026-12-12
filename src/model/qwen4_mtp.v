@@ -713,25 +713,24 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 			// Warm up once un-captured so lazy device scratches initialize before graph capture.
 			mut capturing_mtp := can_mtp_graph && !m.mtp_head.step_graph_captured && m.mtp_hot_cache.step_graph_warmed
 			if capturing_mtp {
-				if m.graph_runner.capture_mu == unsafe { nil } {
-					m.graph_runner.capture_mu = sync.new_mutex()
-				}
+				if m.graph_runner.capture_mu == unsafe { nil } { m.graph_runner.capture_mu = sync.new_mutex() }
 				m.graph_runner.capture_mu.lock()
 				mtp_capture_locked = true
-				if m.graph_runner.aux_stream != unsafe { nil } {
-					cuda.stream_synchronize(m.graph_runner.aux_stream)
-				}
-				if m.graph_runner.dma_stream != unsafe { nil } {
-					cuda.stream_synchronize(m.graph_runner.dma_stream)
-				}
-				rc_bc := cuda.stream_begin_capture(m.streams.compute)
-				if rc_bc != 0 {
+				if m.mtp_head.step_graph_captured {
 					capturing_mtp = false
-					mtp_graph_disabled = true
 					mtp_capture_locked = false
 					m.graph_runner.capture_mu.unlock()
 				} else {
-					mtp_capture_active = true
+					if m.graph_runner.aux_stream != unsafe { nil } { cuda.stream_synchronize(m.graph_runner.aux_stream) }
+					if m.graph_runner.dma_stream != unsafe { nil } { cuda.stream_synchronize(m.graph_runner.dma_stream) }
+					if cuda.stream_begin_capture(m.streams.compute) != 0 {
+						capturing_mtp = false
+						mtp_graph_disabled = true
+						mtp_capture_locked = false
+						m.graph_runner.capture_mu.unlock()
+					} else {
+						mtp_capture_active = true
+					}
 				}
 			}
 			// 1. Embed device-resident d_tok_buf -> pre_fc_norm_embedding -> fc_embedding
@@ -899,20 +898,21 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 					mut gr := cuda.Graph(unsafe { nil })
 					mut ex := cuda.GraphExec(unsafe { nil })
 					rc_ec := cuda.stream_end_capture_and_instantiate(m.streams.compute, &gr, &ex)
+					if rc_ec == 0 {
+						m.mtp_head.step_graph = gr
+						m.mtp_head.step_exec = ex
+						m.mtp_head.step_graph_captured = true
+						m.mtp_head.step_graph_draft32k = use_draft_32k
+					}
 					if mtp_capture_locked && m.graph_runner.capture_mu != unsafe { nil } {
 						mtp_capture_locked = false
 						m.graph_runner.capture_mu.unlock()
 					}
 					if rc_ec != 0 {
-						// Fall back to eager MTP execution on CUDA Graph capture failure instead of hard error.
 						mtp_graph_disabled = true
 						s--
 						continue
 					}
-					m.mtp_head.step_graph = gr
-					m.mtp_head.step_exec = ex
-					m.mtp_head.step_graph_captured = true
-					m.mtp_head.step_graph_draft32k = use_draft_32k
 					rc_gl := cuda.graph_launch(m.mtp_head.step_exec, m.streams.compute)
 					if rc_gl != 0 {
 						return error('mtp cudaGraphLaunch(first) failed: rc=${rc_gl}')

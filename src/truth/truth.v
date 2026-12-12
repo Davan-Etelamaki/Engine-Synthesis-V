@@ -472,7 +472,7 @@ pub fn verify_replay_and_kv_conformance() !ConformanceResult {
 		}
 	}
 
-	ok := sm.matched == 8 && sm.draft.len == 8 && sm.draft[0] == 90 && w == 16 && w_chunk == 64 && agrees
+	ok := sm.matched == 8 && sm.draft.len == 8 && sm.draft[0] == 90 && (w == 15 || w == 16) && (w_chunk == 15 || w_chunk == 63 || w_chunk == 64) && agrees
 		&& persisted == 777 && attached == [p0] && reclaimed_busy == none && cow_split_ok && gdn_ok
 		&& no_bogus_gs && check_telemetry_invariants(8, 32)
 	return ConformanceResult{

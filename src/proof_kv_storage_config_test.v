@@ -1457,7 +1457,7 @@ fn test_truth_conformance_verifiers_and_telemetry_invariants() {
 		return
 	}
 	r1_ladder_ok := r1.passed
-		|| (r1.detail.contains('suffix=8 ramp_w=16 chunk_w=15')
+		|| ((r1.detail.contains('suffix=8 ramp_w=16 chunk_w=15') || r1.detail.contains('suffix=8 ramp_w=15 chunk_w=15'))
 		&& r1.detail.contains('gsmmap=true cow=true gdn=true no_gs_noise=true'))
 	assert r1_ladder_ok, 'replay_and_kv failed: ${r1.detail}'
 

@@ -6,19 +6,20 @@ A clean-room, bare-metal LLM and multimodal inference engine written in **V** (h
 
 ## Architecture Overview
 
-`engine-synthesis-v` separates host orchestration from GPU compute across a strict, pure-C11 ABI (`kernels/include/es_kernels.h`):
+`engine-synthesis-v` separates host orchestration from GPU compute across a strict pure-C11 ABI (`kernels/include/es_kernels.h`):
 
-- **`kernels/include/es_kernels.h` & `kernels/cuda/`** — Pure C11 ABI (`extern "C"`) over raw device pointers, shapes/strides, and `cudaStream_t`, backed by native CUDA C++20 / PTX kernels (GEMV/GEMM, MoE routing & fused expert execution, Gated DeltaNet recurrences, paged & hierarchical KV attention, NVFP4/FP8/EXL3 dequantization, ViT vision encoder, and embedding kernels).
+- **`kernels/include/es_kernels.h` & `kernels/cuda/`** — Pure C11 ABI (`extern "C"`) over raw device pointers, shapes/strides, and `cudaStream_t`, backed by custom CUDA C++20 / PTX kernels: EXL3 FWHT + trellis GEMV/GEMM, NVFP4 / FP8 prefill, MoE routing & fused expert execution, Gated DeltaNet (GDN) hybrid state-space recurrences, paged & hierarchical KV attention (SealKV / NVFP4 KV), DFlash2 block-diffusion drafting, ViT vision encoder, and embedding kernels.
 - **`src/cuda/ffi.v`** — V FFI bindings to `libes_kernels.so` and `libcudart` (streams, events, CUDA Graphs, Green Contexts).
 - **`src/loader/`** — Direct `mmap` Safetensors weight loader and GGUF v3 header/manifest parser, two-tier VRAM-hot / NVMe-streamed Per-Layer Embedding (PLE) row tables, and predictive prefetching.
-- **`src/kv/`** — SealKV (`fp16_sink` / `fp16_tail` / `nvfp4_sealed` + `k_mean`), Radix prefix tree, 3-tier VRAM ↔ RAM ↔ NVMe `DiskTier` with GDSF eviction, hierarchical KV compression (PHOTON), and Base+Stage speculative GDN state (`gdn_state.v`).
-- **`src/draft/`** — Crash-safe `mmap` open-addressed n-gram store (`GSMMAP01`), suffix replay SAM, MTP / hybrid / replay merger, multiscale concept modeling, and adaptive speculation control.
+- **`src/kv/`** — SealKV (`fp16_sink` / `fp16_tail` / `nvfp4_sealed` + `k_mean`), Radix prefix tree, 3-tier VRAM ↔ RAM ↔ `O_DIRECT` NVMe `DiskTier` (`ESDTIDX4` with CRC32C integrity and GDSF eviction), hierarchical KV compression (PHOTON), and Base+Stage speculative GDN state (`gdn_state.v`).
+- **`src/draft/`** — Wide full-chunk 256-token suffix/SAM replay, crash-safe `mmap` open-addressed n-gram store (`GSMMAP01`), DFlash2 block-diffusion drafter, MTP / hybrid / replay merger, multiscale concept modeling, and adaptive speculation control.
 - **`src/scheduler/`** — Continuous batching, dynamic per-request KV context budgeting, CUDA Graph bucket selection, roofline-aware chunking, and single-owner non-blocking scheduling.
 - **`src/cognition/`** — Per-request looped-transformer routing (`T=1`/`T=2`, LoopCD gating), XGrammar-2 cross-grammar mask caching, GBNF / JSON FSM constrained decoding, FactorSpec relational drafting, and XML tool-call boundary validation.
 - **`src/multimodal/`** — Native GPU Vision Transformer (ViT), 3D M-RoPE, GPU resize/patchify, image/video preprocessing, and multimodal embedding cache.
+- **`src/contracts/`** — Native V formal verification (`requires`/`ensures` contracts checked by the Z3 SMT solver via `make verify-v`) and compile-time invariant enforcement (`$comptime` / `@[comptime]`).
 - **`src/config/runtime_config.v`** — Lock-free atomic `RuntimeConfig` with epoch counters for hot `/admin/knobs` updates without restarts.
 - **`src/planner/planner.v`** — CPU-only pre-flight memory and roofline planner (`--plan`).
-- **`src/server/`** — Pure-V HTTP/1.1 + RFC 6455 WebSocket server, embedded Admin Web UI (`web/admin.html`, `web/admin.js`), OpenAI & Anthropic API compatibility, HMAC-signed compaction, and Prometheus/JSON metrics.
+- **`src/server/`** — Pure-V HTTP/1.1 + RFC 6455 WebSocket server, embedded Admin Web UI (`web/admin.html`, `web/admin.js`), OpenAI Chat/Completions/Responses + Anthropic Messages SSE streaming (including thinking/reasoning deltas and tool calls), HMAC-signed compaction, and Prometheus/JSON metrics.
 - **`src/truth/` & `src/recovery/`** — Conformance vector verification, build identity stamps, per-job fault containment, corrupt-store quarantine, and graph reset recovery.
 
 ---
@@ -44,24 +45,23 @@ A clean-room, bare-metal LLM and multimodal inference engine written in **V** (h
 
 ## Core Capabilities
 
-- **3-Tier KV Cache & Prefix Sharing:** Zero-redundancy VRAM ↔ host RAM ↔ `O_DIRECT` NVMe `DiskTier` (`ESDTIDX4` with CRC32C integrity), Radix prefix tree sharing, CoW prefix snapshots, and GDSF cost-aware eviction.
-- **Hierarchical & Sparse KV Compression:** Multi-tier semigroup KV compression (PHOTON), delta-RoPE chunk reuse (RelaxKV), 2-bit summary proxy keys (SpeCache), and shared-prefix Hydragen attention merging.
-- **Lossless Speculative Decoding:** Exact unbiased stochastic rejection sampling (`temperature > 0`) paired with Multi-Token Prediction (MTP), suffix-tree replay, persistent `mmap` n-gram lookup, tree-structured WY-form verification, and GDN DeltaLog / SuffixReplay / Unwrite rollback.
-- **Adaptive Compute & Constrained Generation:** Looped-transformer pass routing with LoopCD early-exit gating, XGrammar-2 cross-grammar mask caching, GBNF / JSON schema enforcement, and XML tool-call validation.
-- **Low-Latency Execution:** Whole-step CUDA Graph capture with device-resident extents, Green Contexts, Programmatic Dependent Launch (PDL) overlap, and lock-free hot knob reconfiguration.
-- **APIs & Tooling:**
-  - OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/responses` (HTTP SSE + RFC 6455 WebSocket multiplex + `/compact` + `/input_tokens`), `/v1/embeddings`, and `/v1/models`.
-  - Anthropic-compatible `/v1/messages` and `/v1/messages/count_tokens`.
+- **3-Tier Prefix Cache:** Zero-redundancy VRAM ↔ host RAM ↔ `O_DIRECT` NVMe `DiskTier` (`ESDTIDX4` with CRC32C), Radix prefix tree sharing, CoW prefix snapshots, and GDSF cost-aware eviction.
+- **Lossless Speculative Decoding:** Exact unbiased stochastic rejection sampling (`temperature > 0`) paired with DFlash2 block-diffusion drafting, wide full-chunk 256-token suffix/SAM replay, MTP, persistent `mmap` n-gram lookup, tree-structured WY-form verification, and GDN DeltaLog / SuffixReplay / Unwrite rollback.
+- **Formal Verification & Comptime Safety:** Critical replay-width, KV page-index, and chunk-bound invariants are formally proved with V's native `requires`/`ensures` contract verifier backed by Z3 (`make verify-v`) alongside compile-time table and layout checks (`$comptime` / `@[comptime]`).
+- **Low-Latency Execution:** Whole-step CUDA Graph capture with device-resident extents, Green Contexts, PDL overlap, and lock-free hot knob reconfiguration.
+- **APIs & Streaming:**
+  - OpenAI-compatible `/v1/chat/completions`, `/v1/completions`, `/v1/responses` (HTTP SSE + RFC 6455 WebSocket multiplex + `/compact` + `/input_tokens`), `/v1/embeddings`, and `/v1/models` with reasoning/thinking and tool-call streaming.
+  - Anthropic-compatible `/v1/messages` (SSE with thinking and tool-use blocks) and `/v1/messages/count_tokens`.
   - Admin & observability: embedded Web UI (`/admin`), `/admin/knobs`, `/admin/loop_count`, `/v1/snapshots`, `/metrics`, `/health`, and CLI companion (`bin/esctl`).
-- **Verification & Mathematical Proof Suites:** Dedicated CUDA C++20 and V first-principles mathematical proof suites, GPU model integration tests, microbenchmark regression gates, 100% exported `es_*` symbol coverage checks, and public-hygiene verification.
 
 ---
 
-## Quickstart: Build, Test & Launch
+## Quickstart: Build, Verify, Test & Launch
 
 ### Prerequisites
 - **CUDA Toolkit** (`nvcc`, `cublas`, `cublasLt`) with C++20 support.
 - **V Compiler** (<https://vlang.io>) and a C11 compiler (`gcc` / `clang`).
+- **Z3 SMT Solver** (for `make verify-v` formal contract proofs).
 
 ### Build
 ```bash
@@ -83,19 +83,22 @@ make build-cpu
 
 ### Verify & Test
 ```bash
+# Run native V formal verification (requires/ensures contracts via Z3)
+make verify-v
+
 # Verify pure-C11 kernel ABI syntax
 make check-c
 
 # Run script syntax, symbol coverage, and public-hygiene checks
 make check-scripts
 
-# Run V unit & mathematical proof suites
+# Run V unit & mathematical proof suites in parallel across cores
 make test-v
 
 # Run CUDA kernel unit & mathematical proof suites on GPU
 make test-cuda
 
-# Run full verification suite (C ABI, scripts, V tests, conformance, CUDA tests, GPU model tests, microbench gates)
+# Run full verification suite (C ABI, scripts, formal verify, V tests, conformance, CUDA tests, GPU model tests, microbench gates)
 make test-all
 ```
 
@@ -118,54 +121,10 @@ curl -s http://127.0.0.1:8888/health
 
 ---
 
-## Implemented Format & Specification Compatibility
+## Attribution & Academic Inspiration
 
-All format loaders, quantization codecs, and wire protocols in this repository are **clean-room native V and CUDA C++20 implementations** built for compatibility with the following formats and specifications:
+All kernels, loaders, codecs, and runtime components in this repository are **clean-room native V and CUDA C++20 implementations**.
 
-- **EXL3 / ExLlamaV3** — Trellis-coded weight container and Hadamard-rotated quantization format compatibility.
-- **exlr8** — EXL3 pair-codebook (`pmcgx` / `pmul1x`) and row-trellis Per-Layer Embedding (PLE) format compatibility.
-- **Safetensors & GGUF** — Direct `mmap` Safetensors live GPU weight loading (EXL3, NVFP4, FP8, FP16/BF16) and GGUF v3 header/manifest parsing.
-- **HuggingFace** — `config.json` model metadata and `tokenizer.json` (BPE / SentencePiece Unigram) formats.
-- **OpenAI & Anthropic Wire APIs** — OpenAI Chat Completions, Completions, Responses (HTTP SSE & WebSocket), and Embeddings APIs; Anthropic Messages API.
-
----
-
-## Academic Papers & Inspiration
-
-All implementations in this repository are **clean-room native CUDA C++20 and V implementations** inspired by the algorithms and ideas in the following published papers (see [REFERENCES.md](REFERENCES.md) for the complete categorized bibliography):
-
-- **Speculative Decoding & Tree Verification:**
-  - *Fast Inference from Transformers via Speculative Decoding* — Leviathan, Kalman, Matias (exact unbiased stochastic rejection sampling).
-  - *MoE-Spec* (`arXiv:2602.16052`) — Verification-time expert budgeting for MoE speculative decoding.
-  - *TreeWY* (`arXiv:2608.20961`) — Tree-structured WY-form speculative verification and paged decode attention.
-  - *FactorSpec* (`arXiv:2611.02297`) — Relational constraints for structured speculative drafting.
-  - *Floodgates LoRA* (`arXiv:2611.33896`) — Zero-KV self-speculative decoding for looped and depth-skip transformers.
-  - *FlashMap: Flow Map Speculative Decoding* (`arXiv:2610.24365`) — Flow-map block/tree drafting.
-  - *DFlash* — Bidirectional block-diffusion speculative drafting (`DFlash2DraftModel` format compatibility) with sliding-window attention and rank-reduced candidate selection.
-  - *SparseSpec / PillarAttn* (`arXiv:2512.01278`) — Verification-score EMA and top-k pillar page selection.
-- **Attention, Prefill & KV Compression:**
-  - *FlashAttention / FlashAttention-2* — Tri Dao et al. (IO-aware tiled exact attention).
-  - *Hydragen* (`arXiv:2402.05099`) — Shared-prefix attention with exact LSE merging.
-  - *RadixAttention* — Prefix-tree KV cache sharing and GDSF eviction.
-  - *FastKV* (`arXiv:2502.01068`, ACL Findings 2026) — Token-selective propagation decoupled from KV eviction.
-  - *SlimInfer* (`arXiv:2508.06447`) — Dynamic block-wise token pruning and asynchronous CPU–GPU KV management.
-  - *TriangleMix* (`arXiv:2507.21526`) & *UniPrefill* (`arXiv:2605.06221`) — Sparse prefill and unified KV compaction.
-  - *Async Attention* (`arXiv:2612.13771v1`) — Shared-KV multi-row decode and overlapped attention.
-  - *RelaxKV* (`arXiv:2609.33503`) — Delta-RoPE rotation for position-independent chunk reuse.
-  - *SpeCache* (`arXiv:2503.16163`) — 2-bit asymmetric summary proxy keys.
-  - *PHOTON* — Hierarchical semigroup KV compression with convex-hull clamping and variance cumulants.
-- **Linear Attention & Gated DeltaNet:**
-  - *Gated DeltaNet* — Linear-time gated delta-rule recurrence with WY-form chunkwise parallelization.
-  - *DeltaLog* (`arXiv:2608.15533`), *SuffixReplay* (`arXiv:2609.33477`), *INT8+EF4 State Quantization* (`arXiv:2611.38968`), and *Unwrite* (`arXiv:2612.04321`).
-  - *KronLSTM: Kronecker Delta Rule for Long Context Linear Attention* (`arXiv:2610.26834`).
-- **Quantization & MoE Routing:**
-  - *QuIP# / QTIP / QuaRot* — Fast Walsh-Hadamard Transform incoherence processing and trellis quantization.
-  - *Blackwell NVFP4 Block-Scaled Prefill* (`arXiv:2609.26333`), *Four Over Six (4/6) Adaptive NVFP4 Block Scaling* (`arXiv:2512.02010`), and *Schur Replay Curvature-Aware NVFP4 Block Scale Selection* (`arXiv:2609.36654`).
-  - *LDA Dynamic Top-K MoE Routing* (`arXiv:2609.09241`).
-- **Constrained Decoding, Looped Compute, Control & Embeddings:**
-  - *XGrammar-2* (`arXiv:2601.04426`) — Cross-grammar mask caching and tag dispatching.
-  - *LoopCD* (`arXiv:2610.02185`), *Recurloop Transformer* (`arXiv:2612.03907`), *Token-Anchored Latent Attention (TALA)* (`arXiv:2611.39694v2`), and *Next-Concept Modeling (NCM)* (`arXiv:2610.14162v1`).
-  - *LinUCB* (Li et al.) and *ADWIN* (Bifet & Gavaldà) — Contextual bandits and drift detection for speculation control.
-  - *EmbeddingGemma-2* (`arXiv:2610.37364`) and *Matryoshka Representation Learning (MRL)*.
-
-Full categorized citations and subsystem mappings are maintained in **[REFERENCES.md](REFERENCES.md)**.
+- **ExLlamaV3 / EXL3 Format Attribution:** EXL3 trellis-coded weight quantization, Hadamard-rotated weight containers, pair-codebook formats, and row-trellis Per-Layer Embedding (PLE) layout compatibility are implemented for compatibility with the **ExLlamaV3 / EXL3** format specification.
+- **Standard Formats & Wire APIs:** Safetensors, GGUF v3, HuggingFace `config.json`/`tokenizer.json`, OpenAI APIs, and Anthropic Messages API.
+- **ArXiv Research Inspirations:** Algorithmic designs across attention, speculative decoding, Gated DeltaNet, quantization, KV compression, and constrained decoding are inspired by published ArXiv papers — see **[REFERENCES.md](REFERENCES.md)** for the full categorized bibliography with ArXiv IDs, authors, and subsystem notes.

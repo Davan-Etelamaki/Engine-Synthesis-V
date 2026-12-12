@@ -2,6 +2,7 @@ module scheduler
 
 import cognition
 import config
+import contracts
 import draft
 import kv
 import recovery
@@ -1055,7 +1056,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 					skip_toks = max_skip
 				}
 				if skip_toks > 0 && m.gdn_checkpoint_id >= 0 {
-					num_pages := skip_toks / ps
+					num_pages := contracts.kv_page_index_bound(skip_toks, ps)
 					if num_pages > 0 && num_pages <= m.page_ids.len && num_pages <= m.node_indices.len
 						&& num_pages <= m.offloaded_hashes.len {
 						if slab := s.gdn_milestones.get_slot(m.gdn_checkpoint_id) {
@@ -1925,7 +1926,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 							|| (snap_toks % cfg.recurrent_checkpoint_interval_pp) == 0
 							|| j.prompt_left == 0
 						if should_snap_interval {
-							aligned_pages := snap_toks / ps
+							aligned_pages := contracts.kv_page_index_bound(snap_toks, ps)
 							if aligned_pages > 0 && aligned_pages <= j.page_ids.len {
 								existing := s.radix_tree.match_prefix_full(j.tokens[..snap_toks], ps)
 								already_cached := existing.page_ids.len == aligned_pages
@@ -2032,23 +2033,6 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			draft_tokens = j.forced_draft_tokens.clone()
 			j.forced_draft_tokens = []u32{}
 			draft_source = .replay
-			mut cap_d := j.max_new_tokens - j.generated_tokens
-			rem_ctx := ctx_limit - j.seq_len
-			if rem_ctx < cap_d {
-				cap_d = rem_ctx
-			}
-			if j.reserved_pages > 0 {
-				rem_res := j.reserved_pages * ps - j.seq_len
-				if rem_res < cap_d {
-					cap_d = rem_res
-				}
-			}
-			if cap_d < 0 {
-				cap_d = 0
-			}
-			if draft_tokens.len > cap_d {
-				draft_tokens = draft_tokens[..cap_d]
-			}
 		} else if draft_enabled && batch_suppress_spec && j.loop_passes == 1 {
 			// Multi-lane decode: batch normal lanes into one forward_batch_fn call
 			// instead of serializing per-lane speculation. Only peel off a lane for
@@ -2102,23 +2086,6 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 						used_replay = true
 						draft_source = merged_peel.source
 						replay_matched = sm.matched
-						mut cap_d := j.max_new_tokens - j.generated_tokens
-						rem_ctx := ctx_limit - j.seq_len
-						if rem_ctx < cap_d {
-							cap_d = rem_ctx
-						}
-						if j.reserved_pages > 0 {
-							rem_res := j.reserved_pages * ps - j.seq_len
-							if rem_res < cap_d {
-								cap_d = rem_res
-							}
-						}
-						if cap_d < 0 {
-							cap_d = 0
-						}
-						if draft_tokens.len > cap_d {
-							draft_tokens = draft_tokens[..cap_d]
-						}
 					}
 				}
 			}
@@ -2253,25 +2220,25 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 					}
 				}
 			}
-			// Cap speculative draft_tokens.len to remaining_budget, ctx_limit, and reserved_pages.
-			if draft_tokens.len > 0 {
-				mut cap_d := j.max_new_tokens - j.generated_tokens
-				rem_ctx := ctx_limit - j.seq_len
-				if rem_ctx < cap_d {
-					cap_d = rem_ctx
+		}
+		// Cap speculative draft_tokens.len to remaining_budget, ctx_limit, and reserved_pages.
+		if draft_tokens.len > 0 {
+			mut cap_d := j.max_new_tokens - j.generated_tokens
+			rem_ctx := ctx_limit - j.seq_len
+			if rem_ctx < cap_d {
+				cap_d = rem_ctx
+			}
+			if j.reserved_pages > 0 {
+				rem_res := j.reserved_pages * ps - j.seq_len
+				if rem_res < cap_d {
+					cap_d = rem_res
 				}
-				if j.reserved_pages > 0 {
-					rem_res := j.reserved_pages * ps - j.seq_len
-					if rem_res < cap_d {
-						cap_d = rem_res
-					}
-				}
-				if cap_d < 0 {
-					cap_d = 0
-				}
-				if draft_tokens.len > cap_d {
-					draft_tokens = draft_tokens[..cap_d]
-				}
+			}
+			if cap_d < 0 {
+				cap_d = 0
+			}
+			if draft_tokens.len > cap_d {
+				draft_tokens = draft_tokens[..cap_d]
 			}
 		}
 		proposed := draft_tokens.len
@@ -2303,6 +2270,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			use_partial_kv: use_partial
 			partial_kv_ratio: if use_partial { s.spec_pv.partial_kv_ratio } else { f32(1.0) }
 			skip_mtp: skip_mtp || job_bypass_mtp
+				|| (used_replay && cfg.replay_skip_mtp
+					&& (j.bandit.full_copy_streak >= 1 || replay_matched >= 16))
 		}
 		eligible := s.forward_batch_fn != none && proposed == 0 && j.loop_passes == 1
 			&& !use_partial

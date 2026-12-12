@@ -1763,7 +1763,7 @@ fn test_proof_draft_replay_sam_and_controllers() {
 	assert bandit.mtp_agrees(relax_cfg, [u32(10), 20], [u32(10), 99], 16)
 	bandit.streak = 1
 	assert bandit.mtp_agrees(relax_cfg, [u32(10), 20], [u32(10), 99], 16)
-	assert !bandit.mtp_agrees(relax_cfg, [u32(10), 20], [u32(11), 20], 16)
+	assert !bandit.mtp_agrees(relax_cfg, [u32(10), 20], [u32(11), 20], 12)
 
 	bandit.streak = 4
 	bandit.replay_streak = 4

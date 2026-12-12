@@ -187,6 +187,12 @@ es_status_t es_lm_head_screen_argmax_f16(
     int32_t k, int32_t n, int32_t bpw, int32_t cb,
     int32_t* d_out_token, es_stream_t stream);
 
+es_status_t es_lm_head_screen_argmax_f16_rows(
+    const void* x_f16, const uint8_t* hi_nibbles, const void* scales_f16,
+    const void* full_trellis, const void* full_suh, const void* full_svh,
+    int32_t rows, int32_t k, int32_t n, int32_t bpw, int32_t cb,
+    int32_t* d_out_tokens, es_stream_t stream);
+
 /* Wave R-D2: Four Over Six (4/6) NVFP4 + LDA MoE */
 void es_set_nvfp4_4over6_enabled(int en);
 

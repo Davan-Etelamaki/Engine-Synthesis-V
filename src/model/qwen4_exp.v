@@ -176,7 +176,7 @@ pub mut:
 // from its scalar geometry args. See ModelConfig::gdn_state_strides for the
 // binding layout contract and es_kernels.h es_gdn_step_v2.
 const gdn_max_verify_steps = 8
-const gdn_proj_keep_max_rows = 128
+const gdn_proj_keep_max_rows = 256
 
 pub struct GdnRuntimeBuffers {
 pub mut:

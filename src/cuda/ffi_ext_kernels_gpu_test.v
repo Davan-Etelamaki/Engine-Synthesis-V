@@ -980,6 +980,7 @@ fn test_ffi_remaining_abi_and_error_paths() {
 	assert draft_lm_head_32k_argmax_v2(n, n, n, n, 0, n, n, n, n, n, 0, 0, 4, 0, n, s) != -999
 	assert build_lm_head_screen_4bit_exl3(n, n, n, n, n, 0, 0, 4, 0, s) != -999
 	assert lm_head_screen_argmax_f16(n, n, n, n, n, n, 0, 0, 4, 0, n, s) != -999
+	assert lm_head_screen_argmax_f16_rows(n, n, n, n, n, n, 0, 0, 0, 4, 0, n, s) != -999
 	assert sample_top_k_p_raw_f16(n, 0, 1.0, 4, 0.9, u64(1), n, s) != -999
 	assert argmax_f16_rows(n, n, 0, 1, s) != -999
 	assert qsa_stage_and_pool_v2(n, n, n, n, 0, 0, 1, 1, 64, 16, s) != -999

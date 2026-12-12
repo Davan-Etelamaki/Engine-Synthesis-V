@@ -669,3 +669,49 @@ fn test_ncm_concept_and_adaptive_verify_rows_proof() {
 	assert effective_verify_rows(true, 15) == 16
 	assert effective_verify_rows(true, 32) == 16
 }
+
+fn test_replay_255_ladder_bucket_snap_and_dflash2_veto_invariants() {
+	// 1. 255-token full-chunk replay ladder via contracts.next_replay_ladder_width.
+	assert next_replay_ladder_width(0, 255) == 15
+	assert next_replay_ladder_width(15, 255) == 31
+	assert next_replay_ladder_width(31, 255) == 63
+	assert next_replay_ladder_width(63, 255) == 127
+	assert next_replay_ladder_width(127, 255) == 255
+	assert next_replay_ladder_width(127, 127) == 127
+
+	// 2. effective_replay_cap routed through contracts.effective_replay_cap_bound + edge cases.
+	assert effective_replay_cap(0, 7, 1, 4, true) == 0
+	assert effective_replay_cap(7, 16, 1, 4, true) == 7
+	assert effective_replay_cap(255, 7, 1, 4, true) == 63
+	assert effective_replay_cap(255, 7, 4, 4, true) == 255
+
+	// 3. target_width cold start at 31 for matched >= 16 and exact bucket-snapping.
+	cfg := ReplayConfig{
+		hybrid_tokens: 7
+		max_tokens:    255
+		gate_rounds:   1
+		relax_veto:    true
+		anchor_chunk:  true
+	}
+	mut b := new_replay_bandit(7)
+	assert b.target_width(cfg, 16, 1, 1) == 31
+	b.observe(cfg, 7, 7)
+	b.observe(cfg, 15, 15)
+	b.observe(cfg, 31, 31)
+	b.observe(cfg, 63, 63)
+	b.observe(cfg, 127, 127)
+	assert b.cap == 255
+	assert b.target_width(cfg, 64, 1, 1) == 255
+	assert b.target_width(cfg, 32, 1, 1) == 127
+	assert b.target_width(cfg, 16, 1, 1) == 63
+	assert b.target_width(cfg, 10, 1, 1) == 47
+	assert b.target_width(cfg, 7, 1, 1) == 31
+
+	// 4. DFlash2 8-token non-veto at matched >= 16 and prefix-3 rule at matched < 12.
+	mut bv := new_replay_bandit(7)
+	dflash8 := [u32(1), 2, 3, 90, 91, 92, 93, 94]
+	replay8 := [u32(1), 2, 3, 4, 5, 6, 7, 8]
+	assert bv.mtp_agrees(cfg, dflash8, [u32(99), 98, 97, 96, 95, 94, 93, 92], 16)
+	assert bv.mtp_agrees(cfg, dflash8, replay8, 8)
+	assert !bv.mtp_agrees(cfg, [u32(1), 2, 99, 4, 5, 6, 7, 8], replay8, 8)
+}

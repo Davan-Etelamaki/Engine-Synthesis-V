@@ -74,35 +74,31 @@ pub mut:
 	ignore_merges  bool
 }
 
+// Compile-time 256-entry GPT-2 byte-to-Unicode fixed lookup table (zero runtime loop init).
+pub const gpt2_byte_to_rune = [
+	rune(256), 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271,
+	272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287,
+	288, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+	64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+	80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+	96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+	112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 289,
+	290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 304, 305,
+	306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320, 321,
+	322, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 323, 174, 175,
+	176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+	192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+	208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+	224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+	240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255]!
+
 pub fn build_byte_unicode() (map[u8]rune, map[rune]u8) {
 	mut b2r := map[u8]rune{}
 	mut r2b := map[rune]u8{}
-	mut bs := []u8{}
-	for b in u8(33) .. u8(127) {
-		bs << b
-	}
-	for b in u8(161) .. u8(173) {
-		bs << b
-	}
-	for b in u8(174) .. u8(255) {
-		bs << b
-	}
-	bs << u8(255)
-	mut cs := []rune{}
-	for b in bs {
-		cs << rune(b)
-	}
-	mut n := 0
 	for b_int := 0; b_int < 256; b_int++ {
 		b := u8(b_int)
-		if b !in bs {
-			bs << b
-			cs << rune(256 + n)
-			n++
-		}
-	}
-	for i, b in bs {
-		r := cs[i]
+		r := gpt2_byte_to_rune[b_int]
 		b2r[b] = r
 		r2b[r] = b
 	}
@@ -171,8 +167,7 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 	mut byte_id := [256]u32{}
 	mut has_byte_id := [256]bool{}
 	for b_int := 0; b_int < 256; b_int++ {
-		b := u8(b_int)
-		r := b2r[b] or { rune(b) }
+		r := gpt2_byte_to_rune[b_int]
 		if id := v[r.str()] {
 			byte_id[b_int] = id
 			has_byte_id[b_int] = true
@@ -840,7 +835,7 @@ fn (t &BpeTokenizer) word_to_initial_ids(w string) []u32 {
 		if t.has_byte_id[b] {
 			ids << t.byte_id[b]
 		} else {
-			r := t.byte_to_rune[b] or { rune(b) }
+			r := gpt2_byte_to_rune[b]
 			if id := t.vocab[r.str()] {
 				ids << id
 			} else {
@@ -868,6 +863,9 @@ fn (t &BpeTokenizer) encode_word_uncached(w string) []u32 {
 fn (t &BpeTokenizer) encode_word_uncached_with_scratch(w string, mut scratch BpeMergeScratch) []u32 {
 	if w.len == 0 {
 		return []u32{}
+	}
+	if t.ignore_merges && t.has_pair_table {
+		return encode_pretoken_with_ignore_merges(t.vocab, &t.pair_table, t.byte_id, t.has_byte_id, w, true)
 	}
 	ids := t.word_to_initial_ids(w)
 	if t.has_pair_table {
@@ -1014,16 +1012,9 @@ fn encode_chunk_worker(t &BpeTokenizer, chunk string) []u32 {
 	return t.encode_plain_serial_normalized(chunk)
 }
 
-fn (t &BpeTokenizer) encode_plain_parallel(text string) []u32 {
-	norm := normalize_nfc_fast(text)
+fn (t &BpeTokenizer) encode_plain_parallel_normalized(norm string) []u32 {
 	cpus := runtime.nr_cpus()
-	n_workers := if cpus > 8 {
-		8
-	} else if cpus > 1 {
-		cpus
-	} else {
-		1
-	}
+	n_workers := if cpus > 8 { 8 } else if cpus > 1 { cpus } else { 1 }
 	chunks := split_plain_chunks(norm, n_workers)
 	if chunks.len <= 1 {
 		return t.encode_plain_serial_normalized(norm)
@@ -1046,6 +1037,10 @@ fn (t &BpeTokenizer) encode_plain_parallel(text string) []u32 {
 	return out
 }
 
+fn (t &BpeTokenizer) encode_plain_parallel(text string) []u32 {
+	return t.encode_plain_parallel_normalized(normalize_nfc_fast(text))
+}
+
 fn (mut t BpeTokenizer) encode_plain(text string) []u32 {
 	if text.len == 0 {
 		return []u32{}
@@ -1055,7 +1050,7 @@ fn (mut t BpeTokenizer) encode_plain(text string) []u32 {
 	}
 	norm := normalize_nfc_fast(text)
 	ids := if norm.len >= 4096 {
-		t.encode_plain_parallel(norm)
+		t.encode_plain_parallel_normalized(norm)
 	} else {
 		spans := pretokenize_word_parallel_spans(norm)
 		mut local_ids := []u32{cap: spans.len}

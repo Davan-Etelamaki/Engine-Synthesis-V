@@ -1903,3 +1903,105 @@ fn test_disk_tier_admit_after_branch_anchors_and_io_uring_batch_read() {
 		assert st.io_uring_fallbacks == 2
 	}
 }
+
+fn test_disk_tier_prefix_shadowing_recovers_deeper_disk_and_multimodal_no_collision() {
+	tmp_dir := os.join_path(os.temp_dir(), 'disk_tier_prefix_shadow_test_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	mut dt := storage.new_disk_tier(tmp_dir, 16)
+	defer {
+		dt.close_all()
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut pt := kv.new_page_table(16, 4, true, false)
+	pt.attach_disk_tier(&dt)
+
+	// 16 tokens = 4 blocks of page_size=4.
+	prompt := [u32(10), 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43]
+	chashes := kv.compute_block_chained_hashes(prompt, 4)
+	assert chashes.len == 4
+
+	// Persist all 4 blocks to DiskTier (L3).
+	mut payloads := [][]u8{}
+	for i := 0; i < 4; i++ {
+		p := []u8{len: 256, init: u8((i * 37 + index) & 0xff)}
+		payloads << p
+		dt.put_page(chashes[i], p) or { panic('dt.put_page ${i} failed: ${err}') }
+		assert pt.has_offloaded_prefix_page(chashes[i])
+	}
+	assert !pt.has_offloaded_prefix_page(0)
+	assert !pt.has_offloaded_prefix_page(u64(0xdeadbeefcafebabe))
+
+	// Insert all 4 blocks into RadixTree, then evict the 2 tail blocks from VRAM via evict_lru.
+	// Now VRAM only has a shallow 2-block prefix (8 tokens), while DiskTier has all 4 blocks (16 tokens).
+	mut rt := kv.new_radix_tree()
+	rt.insert_prefix(prompt, [1, 2, 3, 4], 4)
+	evicted := rt.evict_lru(2)
+	assert evicted == [4, 3] || evicted == [3, 4]
+
+	// Without tier awareness, VRAM-only match stops at 8 tokens (shallow VRAM shadows DiskTier!).
+	m_vram_only := rt.match_prefix_full(prompt, 4)
+	assert m_vram_only.matched_tokens == 8
+	assert m_vram_only.page_ids == [1, 2]
+
+	// With explicit match_prefix_with_tiers, deeper DiskTier blocks 2 & 3 are recovered (16 tokens)!
+	m_tiered := rt.match_prefix_with_tiers(prompt, 4, &pt)
+	assert m_tiered.matched_tokens == 16
+	assert m_tiered.page_ids == [1, 2, -1, -1]
+	assert m_tiered.offloaded_hashes == [u64(0), 0, chashes[2], chashes[3]]
+
+	// With tier_pt attached on RadixTree, match_prefix_full automatically recovers deeper DiskTier depth.
+	rt.tier_pt = &pt
+	m_auto := rt.match_prefix_full(prompt, 4)
+	assert m_auto.matched_tokens == 16
+	assert m_auto.page_ids == [1, 2, -1, -1]
+	assert m_auto.offloaded_hashes == [u64(0), 0, chashes[2], chashes[3]]
+
+	// Recovered DiskTier hashes load exact original bytes from PageTable/DiskTier.
+	restored, _, disk_hits := pt.load_offloaded_prefix_pages_batch(m_auto.offloaded_hashes[2..])
+	assert disk_hits == 2
+	assert restored.len == 2
+	assert restored[0] == payloads[2]
+	assert restored[1] == payloads[3]
+
+	// Multimodal content-hash isolation across VRAM + DiskTier:
+	// Identical placeholder tokens with DIFFERENT image content hashes NEVER collide on VRAM or DiskTier.
+	mm_prompt := [u32(101), 102, 103, 104, 151655, 151655, 151655, 151655, 201, 202, 203, 204]
+	span_a := kv.RadixImageSpan{
+		start_pos:  4
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   u64(0x1111222233334444)
+	}
+	span_b := kv.RadixImageSpan{
+		start_pos:  4
+		num_tokens: 4
+		grid_t:     1
+		grid_h:     2
+		grid_w:     2
+		img_hash:   u64(0x5555666677778888)
+	}
+	toks_a := kv.build_multimodal_radix_tokens(mm_prompt, [span_a])
+	ch_a := kv.compute_block_chained_hashes(toks_a, 4)
+	for i := 0; i < 3; i++ {
+		dt.put_page(ch_a[i], []u8{len: 128, init: u8(0xa0 + i)}) or { panic(err) }
+	}
+	mut rt_mm := kv.new_radix_tree()
+	rt_mm.tier_pt = &pt
+	// Insert only block 0 (shared text prefix) into VRAM; blocks 1..2 live only on DiskTier for image A.
+	_, _ = rt_mm.insert_prefix_multimodal(mm_prompt[..4], []kv.RadixImageSpan{}, [7], 4, -1, 0)
+	// Same image A recovers full 12 tokens across VRAM + DiskTier.
+	m_mm_a := rt_mm.match_prefix_multimodal(mm_prompt, [span_a], 4)
+	assert m_mm_a.matched_tokens == 12
+	assert m_mm_a.page_ids == [7, -1, -1]
+	assert m_mm_a.offloaded_hashes == [u64(0), ch_a[1], ch_a[2]]
+	// Different image B (identical placeholder tokens!) stops at block 0 (4 tokens) — ZERO collision!
+	m_mm_b := rt_mm.match_prefix_multimodal(mm_prompt, [span_b], 4)
+	assert m_mm_b.matched_tokens == 4
+	assert m_mm_b.page_ids == [7]
+	// Pure text with raw placeholder tokens also stops at block 0 (4 tokens) — ZERO collision!
+	m_mm_text := rt_mm.match_prefix_full(mm_prompt, 4)
+	assert m_mm_text.matched_tokens == 4
+	assert m_mm_text.page_ids == [7]
+}

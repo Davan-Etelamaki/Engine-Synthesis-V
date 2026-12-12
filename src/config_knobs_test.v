@@ -16,6 +16,8 @@ fn test_runtime_config_and_sampler_defaults() {
 	assert cfg.ev_draft_enabled == true
 	assert cfg.profile_stages == false
 	assert cfg.mtp_draft_tokens == 3
+	assert cfg.replay_max_tokens == 255
+	assert cfg.graph_buckets == [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
 	assert cfg.pooling_mode == 'mean'
 	cfg_last := config.RuntimeConfig{
 		pooling_mode: 'last'

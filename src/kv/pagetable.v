@@ -393,11 +393,7 @@ pub fn (mut pt PageTable) store_offloaded_prefix_page(phash u64, data []u8) ! {
 	}
 	if old_rp := pt.ram_pages[phash] {
 		old_len := u64(old_rp.data.len)
-		pt.ram_bytes_used = if pt.ram_bytes_used >= old_len {
-			pt.ram_bytes_used - old_len
-		} else {
-			0
-		}
+		pt.ram_bytes_used = if pt.ram_bytes_used >= old_len { pt.ram_bytes_used - old_len } else { 0 }
 	}
 	pt.access_tick++
 	pt.ram_pages[phash] = ArchivedPage{
@@ -430,12 +426,18 @@ pub fn (mut pt PageTable) store_offloaded_prefix_page(phash u64, data []u8) ! {
 			pt.ram_pages.delete(old_h)
 			pt.host_kv_pool.remove_page(old_h, 0)
 		}
-		pt.ram_bytes_used = if pt.ram_bytes_used >= old_sz {
-			pt.ram_bytes_used - old_sz
-		} else {
-			0
-		}
+		pt.ram_bytes_used = if pt.ram_bytes_used >= old_sz { pt.ram_bytes_used - old_sz } else { 0 }
 	}
+}
+
+pub fn (pt &PageTable) has_offloaded_prefix_page(phash u64) bool {
+	if phash == 0 {
+		return false
+	}
+	if pt.host_kv_pool.has_page(phash, 0) || phash in pt.ram_pages {
+		return true
+	}
+	return pt.disk_tier != unsafe { nil } && (phash in pt.disk_pages || pt.disk_tier.has_page(phash))
 }
 
 pub fn (mut pt PageTable) load_offloaded_prefix_page(phash u64) !([]u8, bool) {
@@ -1779,22 +1781,13 @@ pub fn (mut pt PageTable) enforce_os_ram_floor(avail_os_ram_bytes u64, floor_byt
 		} else {
 			pt.ram_pages.delete(best_k)
 		}
-		if pt.ram_bytes_used >= sz {
-			pt.ram_bytes_used -= sz
-		} else {
-			pt.ram_bytes_used = 0
-		}
+		pt.ram_bytes_used = if pt.ram_bytes_used >= sz { pt.ram_bytes_used - sz } else { 0 }
 		evicted++
 		reclaimed := if sz > 0 { sz } else { u64(1) }
-		if deficit <= reclaimed {
-			deficit = 0
-		} else {
-			deficit -= reclaimed
-		}
+		deficit = if deficit <= reclaimed { 0 } else { deficit - reclaimed }
 	}
 	return evicted
 }
-
 
 fn (rt &RadixTree) node_depth(node_idx int) int {
 	mut d := 0

@@ -549,6 +549,49 @@ void exl3_f16_absmax_kernel(
     }
 }
 
+__device__ __forceinline__ float exl3_row_absmax_f16(
+    const half* __restrict__ row_in, int32_t k_dim, int tid, bool aligned8)
+{
+    float local_max = 0.0f;
+    if (aligned8) {
+        const int n8 = k_dim >> 3;
+        const uint4* x4 = reinterpret_cast<const uint4*>(row_in);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        half2 hmax = __float2half2_rn(0.0f);
+        for (int i = tid; i < n8; i += 256) {
+            uint4 q = __ldcs(x4 + i);
+            half2 m0 = __hmax2(__habs2(*reinterpret_cast<const half2*>(&q.x)),
+                               __habs2(*reinterpret_cast<const half2*>(&q.y)));
+            half2 m1 = __hmax2(__habs2(*reinterpret_cast<const half2*>(&q.z)),
+                               __habs2(*reinterpret_cast<const half2*>(&q.w)));
+            hmax = __hmax2(hmax, __hmax2(m0, m1));
+        }
+        float2 mf = __half22float2(hmax);
+        local_max = fmaxf(mf.x, mf.y);
+#else
+        for (int i = tid; i < n8; i += 256) {
+            uint4 q = __ldcs(x4 + i);
+            float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
+            float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
+            float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&q.z));
+            float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&q.w));
+            float m0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+            float m1 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)));
+            local_max = fmaxf(local_max, fmaxf(m0, m1));
+        }
+#endif
+    } else {
+        for (int c = tid; c < k_dim; c += 256) {
+            local_max = fmaxf(local_max, fabsf(__half2float(row_in[c])));
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+    }
+    return local_max;
+}
+
 // Per-row lossless power-of-2 prescale before Hadamard-128:
 // exp = max(0, ilogb(amax / 5789.8f) + 1), scales input by 2^(-exp) so Hadamard-128
 // cannot saturate FP16 (5789.8f * sqrt(128) <= 65504.0f).
@@ -565,33 +608,9 @@ void exl3_row_pow2_prescale_f16_kernel(
     const int tid = (int)threadIdx.x;
     const half* row_in = x_in + (size_t)r * (size_t)k_dim;
     half* row_out = x_out + (size_t)r * (size_t)k_dim;
-
-    float local_max = 0.0f;
     const bool aligned8 =
         (((uintptr_t)row_in & 15u) == 0u) && (((uintptr_t)row_out & 15u) == 0u) && ((k_dim & 7) == 0);
-    if (aligned8) {
-        const int n8 = k_dim >> 3;
-        const uint4* x4 = reinterpret_cast<const uint4*>(row_in);
-        for (int i = tid; i < n8; i += 256) {
-            uint4 q = __ldcs(x4 + i);
-            float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
-            float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
-            float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&q.z));
-            float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&q.w));
-            float m0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
-            float m1 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)));
-            local_max = fmaxf(local_max, fmaxf(m0, m1));
-        }
-    } else {
-        for (int c = tid; c < k_dim; c += 256) {
-            local_max = fmaxf(local_max, fabsf(__half2float(row_in[c])));
-        }
-    }
-
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
-    }
+    const float local_max = exl3_row_absmax_f16(row_in, k_dim, tid, aligned8);
     __shared__ float sh_max[8];
     __shared__ int32_t sh_exp;
     if ((tid & 31) == 0) sh_max[tid >> 5] = local_max;
@@ -685,10 +704,8 @@ void exl3_row_pow2_unscale_f16_kernel(
 
 __device__ __forceinline__ uint32_t exl3_h2_to_i8x2_x32(half2 h) {
     const float2 f = __half22float2(h);
-    int32_t q0 = __float2int_rn(f.x * 32.0f);
-    int32_t q1 = __float2int_rn(f.y * 32.0f);
-    if (q0 > 127) q0 = 127; else if (q0 < -127) q0 = -127;
-    if (q1 > 127) q1 = 127; else if (q1 < -127) q1 = -127;
+    const int32_t q0 = max(-127, min(127, __float2int_rn(f.x * 32.0f)));
+    const int32_t q1 = max(-127, min(127, __float2int_rn(f.y * 32.0f)));
     return (static_cast<uint32_t>(static_cast<uint8_t>(q0))) |
            (static_cast<uint32_t>(static_cast<uint8_t>(q1)) << 8);
 }
@@ -707,32 +724,9 @@ void exl3_f16_to_i8_row_quant_kernel(
     const half* row_in = x_f16 + (size_t)r * (size_t)k_dim;
     int8_t* row_out = x_i8 + (size_t)r * (size_t)k_dim;
 
-    float local_max = 0.0f;
     const bool aligned8 =
         (((uintptr_t)row_in & 15u) == 0u) && (((uintptr_t)row_out & 7u) == 0u) && ((k_dim & 7) == 0);
-    if (aligned8) {
-        const int n8 = k_dim >> 3;
-        const uint4* x4 = reinterpret_cast<const uint4*>(row_in);
-        for (int i = tid; i < n8; i += 256) {
-            uint4 q = __ldcs(x4 + i);
-            float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
-            float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
-            float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&q.z));
-            float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&q.w));
-            float m0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
-            float m1 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)));
-            local_max = fmaxf(local_max, fmaxf(m0, m1));
-        }
-    } else {
-        for (int c = tid; c < k_dim; c += 256) {
-            local_max = fmaxf(local_max, fabsf(__half2float(row_in[c])));
-        }
-    }
-
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
-    }
+    const float local_max = exl3_row_absmax_f16(row_in, k_dim, tid, aligned8);
     __shared__ float sh_max[8];
     __shared__ float sh_inv_sc;
     if ((tid & 31) == 0) sh_max[tid >> 5] = local_max;
@@ -797,7 +791,7 @@ void exl3_reconstruct_i8_kernel(
     const int ntiles = n_dim >> 4;
     const int ktiles = k_dim >> 4;
 
-    alignas(16) __shared__ int8_t sh_w[16][64];
+    alignas(16) __shared__ int8_t sh_w[16][80];
     [[maybe_unused]] __shared__ uint32_t sh_tile[bits > 5 ? KT_PER_BLK : 1][bits > 5 ? 64 : 1];
 
     if (kt < ktiles && nt_src < ntiles) {

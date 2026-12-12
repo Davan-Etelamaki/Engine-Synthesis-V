@@ -1,9 +1,14 @@
 module model
 
 import cognition
+import contracts
 import cuda
 import kv as kvmod
 import loader
+
+fn (m &Qwen4ExpModel) lm_head_linear() LinearTensor {
+	return LinearTensor{ w: m.act.lm_head_w, sc: m.act.lm_head_sc, suh: m.act.lm_head_suh, svh: m.act.lm_head_svh, is_exl3: m.act.lm_head_exl3, bpw: m.act.lm_head_bpw, cb: m.act.lm_head_cb, global_sc: m.act.lm_head_gsc }
+}
 
 fn ple_stage_raw_bf16_fast_worker(mmap_base u64, mmap_len u64, data_offset u64, rows_per_shard i64, total_rows i64, row_bytes u64, shards_ptr &loader.PleShardLoc, num_shards int, row_ids &i64, dst_bf16 &u16, start_idx int, end_idx int, copy_bytes int) {
 	copy_u64 := u64(copy_bytes)
@@ -529,7 +534,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				m.dequant_slot_gdn_from_i8(sid)!
 			}
 		}
-		if !batch.is_prefill && rows == 1 && bsz == 1 && m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3 {
+		if !batch.is_prefill && rows >= 1 && rows <= 16 && bsz == 1 && m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3 {
 			_ = m.ensure_lm_head_screen(hidden_dim, vocab_size)
 		}
 		if m.gdn_fp8s_active() {
@@ -552,7 +557,9 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		m.ensure_verify_ring()
 	}
 	m.gdn_bufs.verify_ckpt_active = want_verify_ckpt && m.gdn_bufs.verify_conv_ring != unsafe { nil } && m.gdn_bufs.verify_ssm_ring != unsafe { nil }
-	want_proj_keep := ((!use_deltalog_step && !m.gdn_bufs.verify_ckpt_active) || is_tree_verify) && !batch.dry_run && !batch.is_prefill && bsz == 1 && rows > 1 && rows <= gdn_proj_keep_max_rows && ((batch.staged_gdn && m.cfg.gdn_staged) || is_tree_verify) && int(slot0) >= 0 && int(slot0) < m.cfg.max_batch_size
+	want_proj_keep_b1 := ((!use_deltalog_step && !m.gdn_bufs.verify_ckpt_active) || is_tree_verify) && bsz == 1 && rows > 1 && ((batch.staged_gdn && m.cfg.gdn_staged) || is_tree_verify) && int(slot0) >= 0 && int(slot0) < m.cfg.max_batch_size
+	want_proj_keep_bn := bsz > 1 && bsz <= 8 && batch.extra_tokens > 1 && batch.staged_gdn && m.cfg.gdn_staged
+	want_proj_keep := !batch.dry_run && !batch.is_prefill && rows <= gdn_proj_keep_max_rows && (want_proj_keep_b1 || want_proj_keep_bn)
 	if want_proj_keep {
 		m.ensure_proj_keep_arena(rows)
 	}
@@ -735,8 +742,15 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		&& m.kv_bufs.photon_owner_slot == int(slot0) && m.kv_bufs.photon_k_coarse != unsafe { nil }
 		&& eff_photon_chunks_key > 0 && m.kv_bufs.qsa_topk_indices != unsafe { nil }
 	slot_baked_path := (m.gdn_bufs.verify_ckpt_active || (bsz == 1 && rows > 1 && m.ple_state.loaded)) && int(slot0) != 0
+	mut f16_chunk_cap := if vocab_size > 0 { (32 * 1024 * 1024) / (vocab_size * 2) } else { 1 }
+	if vocab_size > 0 && m.act_region_size() > 0 {
+		f16_cap := int(act_arena_layout(m.act_region_size()).q_buf_len / (u64(vocab_size) * 2))
+		if f16_cap > 0 { f16_chunk_cap = f16_cap }
+	}
+	f16_chunk_cap = if f16_chunk_cap < 1 { 1 } else if f16_chunk_cap > 65536 { 65536 } else { f16_chunk_cap }
+	full_graph_max_rows := if vocab_size >= 4096 { gdn_proj_keep_max_rows } else { 8 }
 	mut can_graph := !batch.dry_run && batch.image_spans.len == 0 && (!is_tree_verify || rows <= 16) && !m.prof.active && !m.cfg.async_attn_enabled && batch.use_cuda_graph && !batch.is_prefill && bucket > 0 && (!m.ple_state.loaded || m.ple_state.gpu_ready) && batch.candidate_token_ids.len == 0 && ((rows == bsz && rows >= 1 && rows <= bucket && rows <= 8) || (bsz == 1 && rows > 1 && rows <= bucket && rows <= gdn_proj_keep_max_rows))
-	mut full_graph := can_graph && passes == 1 && (bsz == 1 || rows == bsz) && rows >= 1 && rows <= 8 && (batch.sample_last_n <= 0 || batch.sample_last_n == rows) && !batch.dry_run && batch.temperature <= 0.0 && batch.row_samplers.len == 0 && batch.token_bitmask.len == 0 && batch.logit_bias.len == 0 && !batch.want_logprobs && !has_penalties && m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } && m.act.logits != unsafe { nil } && m.act.d_out_tokens != unsafe { nil } && m.tap_dir.len == 0
+	mut full_graph := can_graph && passes == 1 && (bsz == 1 || rows == bsz) && rows >= 1 && rows <= full_graph_max_rows && (batch.sample_last_n <= 0 || batch.sample_last_n == rows) && !batch.dry_run && batch.temperature <= 0.0 && batch.row_samplers.len == 0 && batch.token_bitmask.len == 0 && batch.logit_bias.len == 0 && !batch.want_logprobs && !has_penalties && m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } && m.act.logits != unsafe { nil } && m.act.d_out_tokens != unsafe { nil } && m.tap_dir.len == 0
 	use_rope_positions := !batch.dry_run && batch.image_spans.len == 0 && batch.rope_positions.len > 0 && m.kv_bufs.d_rope_positions != unsafe { nil }
 	gkey := cuda.GraphBucketKey{
 		bucket_rows:          if batch.is_prefill { bsz } else if bucket > 0 { bucket } else { rows }
@@ -1338,36 +1352,35 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 						}
 						head_in = m.act.normed
 					}
-					if rows == 1 && bsz == 1 && m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3
+					if rows >= 1 && rows <= 16 && bsz == 1 && m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3
 						&& m.act.lm_head_screen_hi != unsafe { nil } && m.act.lm_head_screen_sc != unsafe { nil } {
-						rc_sc := cuda.lm_head_screen_argmax_f16(head_in, m.act.lm_head_screen_hi, m.act.lm_head_screen_sc, m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh, i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), m.act.d_out_tokens, m.streams.compute)
-						if rc_sc != 0 {
-							return error('lm_head_screen_argmax_f16 (full_graph) failed: rc=${rc_sc}')
+						rc_sc := if rows == 1 {
+							cuda.lm_head_screen_argmax_f16(head_in, m.act.lm_head_screen_hi, m.act.lm_head_screen_sc, m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh, i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), m.act.d_out_tokens, m.streams.compute)
+						} else {
+							cuda.lm_head_screen_argmax_f16_rows(head_in, m.act.lm_head_screen_hi, m.act.lm_head_screen_sc, m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh, i32(rows), i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), m.act.d_out_tokens, m.streams.compute)
 						}
+						if rc_sc != 0 { return error('lm_head_screen_argmax_f16 (full_graph) failed: rc=${rc_sc}') }
 					} else if rows == 1 && m.act.lm_head_exl3 && (vocab_size & 127) == 0 && (hidden_dim & 15) == 0 {
 						rc_arg := cuda.gemv_exl3_argmax_f16(head_in, m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh, m.act.d_out_tokens, i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), unsafe { &u16(nil) }, 0, m.streams.compute)
 						if rc_arg != 0 {
 							return error('gemv_exl3_argmax_f16 (full_graph) failed: rc=${rc_arg}')
 						}
 					} else {
-						lm_lin := LinearTensor{
-							w:         m.act.lm_head_w
-							sc:        m.act.lm_head_sc
-							suh:       m.act.lm_head_suh
-							svh:       m.act.lm_head_svh
-							is_exl3:   m.act.lm_head_exl3
-							bpw:       m.act.lm_head_bpw
-							cb:        m.act.lm_head_cb
-							global_sc: m.act.lm_head_gsc
-						}
-						rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, rows, hidden_dim, vocab_size)
-						if rc_lm != 0 {
-							return error('lm_head linear (full_graph) failed: rc=${rc_lm}')
-						}
+						lm_lin := m.lm_head_linear()
 						if vocab_size >= 4096 {
-							rc_arg := cuda.argmax_f16_rows(m.act.logits_f16, m.act.d_out_tokens, i32(rows), i32(vocab_size), m.streams.compute)
-							if rc_arg != 0 { return error('argmax_f16_rows (full_graph) failed: rc=${rc_arg}') }
+							for off := 0; off < rows; {
+								c_rows := contracts.lm_head_chunk_rows(rows - off, f16_chunk_cap)
+								c_head_in := unsafe { voidptr(u64(head_in) + u64(off) * u64(hidden_dim) * 2) }
+								c_out_tok := unsafe { &i32(u64(m.act.d_out_tokens) + u64(off) * 4) }
+								rc_lm := m.run_linear(c_head_in, lm_lin, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
+								if rc_lm != 0 { return error('lm_head linear (full_graph) failed: rc=${rc_lm}') }
+								rc_arg := cuda.argmax_f16_rows(m.act.logits_f16, c_out_tok, i32(c_rows), i32(vocab_size), m.streams.compute)
+								if rc_arg != 0 { return error('argmax_f16_rows (full_graph) failed: rc=${rc_arg}') }
+								off += c_rows
+							}
 						} else {
+							rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, rows, hidden_dim, vocab_size)
+							if rc_lm != 0 { return error('lm_head linear (full_graph) failed: rc=${rc_lm}') }
 							rc_cast := cuda.cast_f16_to_f32(m.act.logits_f16, m.act.logits, i32(rows * vocab_size), m.streams.compute)
 							if rc_cast != 0 { return error('cast_f16_to_f32 (full_graph) failed: rc=${rc_cast}') }
 							rc_s := cuda.sample_top_k_p(m.act.logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, i32(rows), i32(vocab_size), 0, f32(0.0), 1, f32(1.0), f32(1.0), f32(0.0), f32(0.0), u64(0), m.streams.compute)
@@ -1580,7 +1593,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			}
 			// Boot-#5 bisect: tensor actually fed to lm_head (final-norm/collapse out).
 			m.tap_stage('final:head_in', head_in, sample_rows, hidden_dim, false)!
-			can_screen_greedy := !batch.is_prefill && rows == 1 && bsz == 1 && sample_rows == 1
+			can_screen_greedy := !batch.is_prefill && rows >= 1 && rows <= 16 && bsz == 1 && sample_rows == rows
 				&& batch.temperature <= 0.0 && !has_penalties && batch.logit_bias.len == 0
 				&& batch.token_bitmask.len == 0 && !batch.want_logprobs
 				&& batch.candidate_token_ids.len == 0 && m.tap_dir.len == 0
@@ -1592,46 +1605,41 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				&& batch.token_bitmask.len == 0 && !batch.want_logprobs
 				&& batch.candidate_token_ids.len == 0 && m.tap_dir.len == 0
 				&& m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil }
+			can_f16_argmax_greedy := batch.temperature <= 0.0 && !has_penalties && batch.token_bitmask.len == 0
+				&& batch.logit_bias.len == 0 && !batch.want_logprobs && batch.row_samplers.len == 0
+				&& batch.candidate_token_ids.len == 0 && m.tap_dir.len == 0 && vocab_size >= 4096
+				&& m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil }
 			if can_screen_greedy {
-				rc_sc := cuda.lm_head_screen_argmax_f16(head_in, m.act.lm_head_screen_hi, m.act.lm_head_screen_sc, m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh, i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), m.act.d_out_tokens, m.streams.compute)
-				if rc_sc != 0 {
-					return error('lm_head_screen_argmax_f16 failed: rc=${rc_sc}')
+				rc_sc := if rows == 1 {
+					cuda.lm_head_screen_argmax_f16(head_in, m.act.lm_head_screen_hi, m.act.lm_head_screen_sc, m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh, i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), m.act.d_out_tokens, m.streams.compute)
+				} else {
+					cuda.lm_head_screen_argmax_f16_rows(head_in, m.act.lm_head_screen_hi, m.act.lm_head_screen_sc, m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh, i32(rows), i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), m.act.d_out_tokens, m.streams.compute)
 				}
+				if rc_sc != 0 { return error('lm_head_screen_argmax_f16 failed: rc=${rc_sc}') }
 				used_fast_sample = true
 			} else if can_raw_f16_sample {
-				lm_lin := LinearTensor{
-					w:         m.act.lm_head_w
-					sc:        m.act.lm_head_sc
-					suh:       m.act.lm_head_suh
-					svh:       m.act.lm_head_svh
-					is_exl3:   m.act.lm_head_exl3
-					bpw:       m.act.lm_head_bpw
-					cb:        m.act.lm_head_cb
-					global_sc: m.act.lm_head_gsc
-				}
+				lm_lin := m.lm_head_linear()
 				rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, 1, hidden_dim, vocab_size)
-				if rc_lm != 0 {
-					return error('lm_head linear (raw_f16) failed: rc=${rc_lm}')
-				}
+				if rc_lm != 0 { return error('lm_head linear (raw_f16) failed: rc=${rc_lm}') }
 				rc_raw := cuda.sample_top_k_p_raw_f16(m.act.logits_f16, i32(vocab_size), batch.temperature, i32(batch.top_k), batch.top_p, batch.rng_seed, m.act.d_out_tokens, m.streams.compute)
-				if rc_raw != 0 {
-					return error('sample_top_k_p_raw_f16 failed: rc=${rc_raw}')
+				if rc_raw != 0 { return error('sample_top_k_p_raw_f16 failed: rc=${rc_raw}') }
+				used_fast_sample = true
+			} else if can_f16_argmax_greedy {
+				lm_lin := m.lm_head_linear()
+				for off := 0; off < sample_rows; {
+					c_rows := contracts.lm_head_chunk_rows(sample_rows - off, f16_chunk_cap)
+					c_head_in := unsafe { voidptr(u64(head_in) + u64(off) * u64(hidden_dim) * 2) }
+					c_out_tok := unsafe { &i32(u64(m.act.d_out_tokens) + u64(off) * 4) }
+					rc_lm := m.run_linear(c_head_in, lm_lin, m.act.logits_f16, c_rows, hidden_dim, vocab_size)
+					if rc_lm != 0 { return error('lm_head linear (f16_argmax) failed: rc=${rc_lm}') }
+					rc_arg := cuda.argmax_f16_rows(m.act.logits_f16, c_out_tok, i32(c_rows), i32(vocab_size), m.streams.compute)
+					if rc_arg != 0 { return error('argmax_f16_rows (f16_argmax) failed: rc=${rc_arg}') }
+					off += c_rows
 				}
 				used_fast_sample = true
 			}
 			if !used_fast_sample && sample_rows > chunk_cap {
-				// Multi-chunk lm_head + sampling for wide replay verify batches (rows > chunk_cap).
-				// Keeps logits_f16 and logits within arena bounds while verifying all rows in order.
-				lm_lin_mc := LinearTensor{
-					w:         m.act.lm_head_w
-					sc:        m.act.lm_head_sc
-					suh:       m.act.lm_head_suh
-					svh:       m.act.lm_head_svh
-					is_exl3:   m.act.lm_head_exl3
-					bpw:       m.act.lm_head_bpw
-					cb:        m.act.lm_head_cb
-					global_sc: m.act.lm_head_gsc
-				}
+				lm_lin_mc := m.lm_head_linear()
 				mut lb_valid_mc := 0
 				if batch.logit_bias.len > 0 && cuda.is_cuda_enabled() && m.act.logits != unsafe { nil } {
 					for tok_id, bias in batch.logit_bias {
@@ -1981,16 +1989,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				}
 			} else if !used_fast_sample {
 				if m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil } {
-					lm_lin := LinearTensor{
-						w:         m.act.lm_head_w
-						sc:        m.act.lm_head_sc
-						suh:       m.act.lm_head_suh
-						svh:       m.act.lm_head_svh
-						is_exl3:   m.act.lm_head_exl3
-						bpw:       m.act.lm_head_bpw
-						cb:        m.act.lm_head_cb
-						global_sc: m.act.lm_head_gsc
-					}
+					lm_lin := m.lm_head_linear()
 					rc_lm := m.run_linear(head_in, lm_lin, m.act.logits_f16, sample_rows, hidden_dim, vocab_size)
 					if rc_lm != 0 {
 						return error('lm_head linear failed: rc=${rc_lm}')

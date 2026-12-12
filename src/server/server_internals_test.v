@@ -525,3 +525,73 @@ fn test_embeddings_parity_token_id_decode_and_batch_validation() {
 	assert bad_rerank_dim.status_code == 400
 	assert bad_rerank_dim.body.contains('invalid_dimension')
 }
+
+// ===== Batched speculative verify (c=2..8) =====
+
+fn test_batch_spec_draft_width_sizing_and_trimming() {
+	assert compute_batch_spec_draft_width([]int{}, 64) == 0
+	assert compute_batch_spec_draft_width([7], 64) == 0
+	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7, 7], 64) == 0
+	assert compute_batch_spec_draft_width([7, 0], 64) == 0
+	assert compute_batch_spec_draft_width([5, 6, 0, 4], 64) == 0
+
+	// bsz=2: min trimming and 7-token cap
+	assert compute_batch_spec_draft_width([7, 5], 64) == 5
+	assert compute_batch_spec_draft_width([12, 9], 64) == 7
+
+	// bsz=4: min across lanes + logit-row cap trimming
+	assert compute_batch_spec_draft_width([7, 6, 7, 4], 64) == 4
+	assert compute_batch_spec_draft_width([7, 7, 7, 7], 64) == 7
+	assert compute_batch_spec_draft_width([7, 7, 7, 7], 20) == 4
+
+	// bsz=8: 64-row cap and 55-row vocab cap (8*6=48 <= 55)
+	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 64) == 7
+	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 55) == 5
+	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 12) == 0
+}
+
+fn test_batch_spec_lane_verify_bsz2_and_bsz4() {
+	stop_ids := [u32(2)]
+
+	// bsz=2, min_draft=3, stride=4
+	res2 := [i32(10), 20, 99, 100, 50, 60, 70, 80]
+	acc0, nt0, sh0, kc0 := verify_batch_spec_lane(res2, 0, 4, [u32(10), 20, 30], 3, stop_ids)
+	assert acc0 == 2
+	assert nt0 == u32(99)
+	assert !sh0
+	assert kc0 == i32(3)
+
+	acc1, nt1, sh1, kc1 := verify_batch_spec_lane(res2, 1, 4, [u32(50), 60, 70, 71], 3, stop_ids)
+	assert acc1 == 3
+	assert nt1 == u32(80)
+	assert !sh1
+	assert kc1 == i32(4)
+
+	// bsz=4, min_draft=2, stride=3 (reject, stop on bonus, stop in draft, full accept with trimmed draft)
+	res4 := [i32(9), 10, 11, 20, 2, 99, 2, 31, 32, 40, 41, 42]
+	drafts4 := [
+		[u32(10), 11],
+		[u32(20), 21],
+		[u32(2), 31],
+		[u32(40), 41, 43],
+	]
+	mut keep_counts := []i32{len: 4}
+	mut accs := []int{len: 4}
+	mut nexts := []u32{len: 4}
+	mut stops := []bool{len: 4}
+	for b in 0 .. 4 {
+		a, n, s, k := verify_batch_spec_lane(res4, b, 3, drafts4[b], 2, stop_ids)
+		accs[b], nexts[b], stops[b], keep_counts[b] = a, n, s, k
+	}
+	assert accs == [0, 1, 1, 2]
+	assert nexts == [u32(9), u32(2), u32(31), u32(42)]
+	assert stops == [false, true, true, false]
+	assert keep_counts == [i32(1), i32(2), i32(2), i32(3)]
+
+	// Fast path min_draft=0, stride=1
+	res_dec := [i32(77), 2]
+	da0, dn0, ds0, dk0 := verify_batch_spec_lane(res_dec, 0, 1, []u32{}, 0, stop_ids)
+	assert da0 == 0 && dn0 == u32(77) && !ds0 && dk0 == i32(1)
+	da1, dn1, ds1, dk1 := verify_batch_spec_lane(res_dec, 1, 1, []u32{}, 0, stop_ids)
+	assert da1 == 0 && dn1 == u32(2) && ds1 && dk1 == i32(1)
+}

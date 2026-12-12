@@ -105,7 +105,9 @@ V_TEST_SRCS := \
 	src/model/qwen4_givens_reservoir_dispatch_test.v \
 	src/proof_dflash2_batch_spec_test.v \
 	src/proof_math_full_audit_test.v \
-	src/proof_live_wiring_zero_dead_code_test.v
+	src/proof_live_wiring_zero_dead_code_test.v \
+	src/contracts/contracts_test.v src/contracts/comptime_checks_test.v
+V_TEST_JOBS ?= 16
 CUDA_TEST_DIR := build/tests/$(ARCH_KEY)
 CUDA_TEST_SRCS := $(sort $(wildcard tests/cuda/test_*.cu))
 CUDA_TEST_BINS := $(patsubst tests/cuda/%.cu,$(CUDA_TEST_DIR)/%,$(CUDA_TEST_SRCS))
@@ -116,7 +118,7 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra
 OUT_BIN = bin/engine-synthesis
 MODEL_DIR ?= $(HOME)/models/exl3/3.05bpw_uncensored_ng3
 
-.PHONY: all build build-cpu build-cuda build-cuda-all build-orin-eg2 esctl ws-probe vision-fixtures verify-vision check-c check-scripts check-contracts plan conformance clean test-v test-cuda-build test-cuda test-cuda-bench test-model-gpu test-cuda-bench-gate test-all verify-mtp bench-ws bench-sm89-host bench-parity
+.PHONY: all build build-cpu build-cuda build-cuda-all build-orin-eg2 esctl ws-probe vision-fixtures verify-vision check-c check-scripts check-contracts verify-v plan conformance clean test-v test-cuda-build test-cuda test-cuda-bench test-model-gpu test-cuda-bench-gate test-all verify-mtp bench-ws bench-sm89-host bench-parity
 
 all: build
 
@@ -202,8 +204,12 @@ conformance: build
 clean:
 	rm -rf bin build
 
+verify-v:
+	$(V) -path "src:@vlib:@vmodules" verify src/contracts
+
 test-v:
-	$(V) -path "src:@vlib:@vmodules" test $(V_TEST_SRCS)
+	@mkdir -p "$${TMPDIR:-/tmp}"
+	@printf '%s\n' $(V_TEST_SRCS) | xargs -P $(V_TEST_JOBS) -I{} sh -c 'd=$$(mktemp -d "$${TMPDIR:-/tmp}/vtest.XXXXXX"); trap "rm -rf \"$$d\"" EXIT; VTMP="$$d" $(V) -path "src:@vlib:@vmodules" test "$$1"' _ {}
 
 $(CUDA_TEST_DIR)/%: tests/cuda/%.cu tests/cuda/test_common.cuh tests/cuda/exl3_ref.cuh $(ES_KERNEL_HDRS) bin/libes_kernels.so
 	@mkdir -p $(CUDA_TEST_DIR) $(TMPDIR) $(CCACHE_TEMPDIR)
@@ -242,12 +248,12 @@ check-scripts: build check-contracts
 	@untested_v=$$(find src -name '*.v' ! -name '*_test.v' | sort | while read -r f; do fns=$$(grep -E '^(pub )?fn ' "$$f" | sed -E 's/.*fn (\([^)]*\) )?([a-zA-Z0-9_]+)\(.*/\2/' | sort -u); [ -z "$$fns" ] && continue; hit=0; for fn in $$fns; do if grep -rqw "$$fn" src/*_test.v src/*/*_test.v 2>/dev/null; then hit=1; break; fi; done; if [ "$$hit" -eq 0 ]; then echo "$$f"; fi; done); if [ -n "$$untested_v" ]; then echo "FAIL: V source modules with zero test hits:"; printf '%s\n' "$$untested_v"; exit 1; fi; echo "[check-scripts] 100% V source module coverage verified"
 
 test-model-gpu: bin/libes_kernels.so
-	LD_LIBRARY_PATH=$(CURDIR)/bin $(V) -path "src:@vlib:@vmodules" -d cuda -prod test src/model/model_gpu_integration_test.v src/model/embedding_gemma2_gpu_test.v src/model/qwen4_mtp_ple_slot_gpu_test.v src/model/qwen4_verify_weights_ple_gpu_test.v src/model/math_proofs_model_gpu_test.v src/model/proof_model_ext_gpu_test.v src/cuda/ffi_ext_kernels_gpu_test.v src/cuda/ffi_codec_sealkv_gpu_test.v src/cuda/ffi_fused_ops_gpu_test.v src/cuda/ffi_block_factor_ops_gpu_test.v src/cuda/ffi_mxfp4_splitd_gdn_gpu_test.v src/cuda/ffi_streamk_ranked_scan_gpu_test.v src/cuda/ffi_givens_reservoir_gpu_test.v
+	LD_LIBRARY_PATH=$(CURDIR)/bin $(V) -path "src:@vlib:@vmodules" -d cuda -cc gcc -cflags -O0 test src/model/model_gpu_integration_test.v src/model/embedding_gemma2_gpu_test.v src/model/qwen4_mtp_ple_slot_gpu_test.v src/model/qwen4_verify_weights_ple_gpu_test.v src/model/math_proofs_model_gpu_test.v src/model/proof_model_ext_gpu_test.v src/cuda/ffi_ext_kernels_gpu_test.v src/cuda/ffi_codec_sealkv_gpu_test.v src/cuda/ffi_fused_ops_gpu_test.v src/cuda/ffi_block_factor_ops_gpu_test.v src/cuda/ffi_mxfp4_splitd_gdn_gpu_test.v src/cuda/ffi_streamk_ranked_scan_gpu_test.v src/cuda/ffi_givens_reservoir_gpu_test.v
 
 test-cuda-bench-gate: test-cuda-build
 	./scripts/bench/check_cuda_microbench.sh $(firstword $(CUDA_ARCH))
 
-test-all: check-c check-contracts check-scripts test-v conformance test-cuda test-model-gpu test-cuda-bench-gate
+test-all: check-c check-contracts check-scripts verify-v test-v conformance test-cuda test-model-gpu test-cuda-bench-gate
 
 verify-mtp: build
 	LD_LIBRARY_PATH=$(CURDIR)/bin ./bin/engine-synthesis --verify-mtp --model-dir "$(MODEL_DIR)"

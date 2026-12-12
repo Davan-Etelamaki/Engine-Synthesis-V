@@ -2,6 +2,7 @@ module main
 
 import config
 import draft
+import kv
 import loader
 import math
 import scheduler
@@ -149,11 +150,11 @@ fn test_merge_drafts_priority_and_veto() {
 	mtp_conflict := [u32(99), 98, 97]
 	gs_ride := [u32(99), 98, 97, 96, 95]
 
-	// 1a. Veto restored: matched == 16 with full_copy_streak == 0 and conflicting MTP -> replay vetoed.
+	// 1a. Veto restored: matched == 12 with full_copy_streak == 0 and conflicting MTP -> replay vetoed.
 	r1_veto := draft.merge_drafts(mtp_conflict, gs_ride, sam, draft.RowDraftState{
 		cfg:     cfg
 		bandit:  draft.new_replay_bandit(8)
-		matched: 16
+		matched: 12
 	})
 	assert r1_veto.source == .gs_mtp_ride && !r1_veto.used_replay
 
@@ -968,10 +969,10 @@ fn test_replay_bandit_ladder_no_teleport_and_match_len_cap() {
 	assert b.full_copy_streak == 4 && b.cap == 127
 	assert b.target_width(cfg, 64, 1, 1) == 127
 
-	// Enforce width <= 4 * match_len even when b.cap == 127.
-	assert b.target_width(cfg, 7, 1, 1) == 28
-	assert b.target_width(cfg, 10, 1, 1) == 40
-	assert b.target_width(cfg, 16, 1, 1) == 64
+	// Enforce width <= 4 * match_len snapped to exact graph buckets even when b.cap == 127.
+	assert b.target_width(cfg, 7, 1, 1) == 31
+	assert b.target_width(cfg, 10, 1, 1) == 47
+	assert b.target_width(cfg, 16, 1, 1) == 63
 
 	// Partial accept resets full_copy_streak to 0 and prevents widening above 31 on next check.
 	b.observe(cfg, 63, 20)
@@ -1024,7 +1025,7 @@ fn test_replay_bandit_zero_accept_and_non_replay_reset() {
 	res := draft.merge_drafts(mtp_conflict, []u32{}, sam, draft.RowDraftState{
 		cfg:                  cfg
 		bandit:               b_zombie
-		matched:              16
+		matched:              12
 		replay_skip_mtp:      true
 		suffix_policy_active: true
 	})
@@ -1169,8 +1170,161 @@ fn test_sticky_follow_advances_strictly_by_accepted_length() {
 
 fn test_runtime_config_wide_verify_graph_bucket_and_replay_cap() {
 	cfg := config.RuntimeConfig{}
-	assert cfg.replay_max_tokens == 127
-	assert 128 in cfg.graph_buckets
-	assert cfg.graph_buckets == [1, 2, 4, 6, 8, 16, 32, 48, 64, 128]
+	assert cfg.replay_max_tokens == 255
+	assert 256 in cfg.graph_buckets
+	assert cfg.graph_buckets == [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
 	config.validate_config(cfg) or { assert false, 'default config failed validation: ${err}' }
+}
+
+fn test_replay_full_chunk_255_ladder_bucket_snap_veto_and_skip_mtp() {
+	cfg := draft.ReplayConfig{
+		hybrid_tokens: 7
+		max_tokens:    255
+		gate_rounds:   1
+		relax_veto:    true
+		skip_mtp:      true
+		batch_cap:     true
+		ramp_cap:      true
+		hyst:          true
+		anchor_chunk:  true
+	}
+	mut b := draft.new_replay_bandit(cfg.hybrid_tokens)
+	// Cold hit with matched >= 16 starts directly at 31 (capped by eff_r).
+	assert b.target_width(cfg, 16, 1, 1) == 31
+	// Full-chunk 255 replay ladder: 15 -> 31 -> 63 -> 127 -> 255.
+	b.observe(cfg, 7, 7)
+	assert b.cap == 15 && b.target_width(cfg, 64, 1, 1) == 15
+	b.observe(cfg, 15, 15)
+	assert b.cap == 31 && b.target_width(cfg, 64, 1, 1) == 31
+	b.observe(cfg, 31, 31)
+	assert b.cap == 63 && b.target_width(cfg, 64, 1, 1) == 63
+	b.observe(cfg, 63, 63)
+	assert b.cap == 127 && b.target_width(cfg, 64, 1, 1) == 127
+	b.observe(cfg, 127, 127)
+	assert b.cap == 255 && b.target_width(cfg, 64, 1, 1) == 255
+
+	// Bucket-snapping across {7, 15, 31, 47, 63, 127, 255}.
+	assert b.target_width(cfg, 7, 1, 1) == 31
+	assert b.target_width(cfg, 10, 1, 1) == 47
+	assert b.target_width(cfg, 16, 1, 1) == 63
+	assert b.target_width(cfg, 32, 1, 1) == 127
+	assert b.target_width(cfg, 64, 1, 1) == 255
+
+	// DFlash2 8-token non-veto at matched >= 16 (reject_streak == 0) and prefix-3 rule at matched < 12.
+	mut b_veto := draft.new_replay_bandit(7)
+	mtp8 := [u32(10), 11, 12, 99, 98, 97, 96, 95]
+	replay8 := [u32(10), 11, 12, 13, 14, 15, 16, 17]
+	replay_diff := [u32(50), 51, 52, 53, 54, 55, 56, 57]
+	assert b_veto.mtp_agrees(cfg, mtp8, replay_diff, 16)
+	assert b_veto.mtp_agrees(cfg, mtp8, replay8, 8)
+	assert !b_veto.mtp_agrees(cfg, [u32(10), 11, 99, 13, 14, 15, 16, 17], replay8, 8)
+	assert b_veto.mtp_agrees(cfg, [u32(10), 99, 98, 97], replay8, 12)
+	assert !b_veto.mtp_agrees(cfg, [u32(99), 11, 12, 13], replay8, 12)
+	b_veto.reject_streak = 1
+	assert !b_veto.mtp_agrees(cfg, mtp8, replay_diff, 16)
+
+	// Scheduler sets skip_mtp=true on ForwardVerifyInput during active verbatim replay (matched >= 16).
+	scfg := config.RuntimeConfig{
+		page_size:             16
+		max_batch_size:        8
+		max_seq_len:           512
+		chunk_size:            128
+		draft_mode:            'dflash'
+		draft_tokens:          8
+		mtp_draft_tokens:      7
+		hybrid_tokens:         7
+		replay_max_tokens:     255
+		suffix_replay_enabled: true
+		replay_skip_mtp:       true
+		graph_buckets:         [1, 2, 4, 8, 16, 32, 48, 64, 128, 256]
+	}
+	mut cs := config.new_config_store(scfg)
+	mut store := draft.new_mmap_store('', 1024)
+	mut pt := kv.new_page_table(16, 128, true, true)
+	mut sched := scheduler.new_scheduler(cs, &store, &pt)
+	mut prompt := []u32{cap: 64}
+	for i in 0 .. 24 {
+		prompt << u32(1000 + i)
+	}
+	for i in 0 .. 16 {
+		prompt << u32(2000 + i)
+	}
+	for i in 0 .. 18 {
+		prompt << u32(1000 + i)
+	}
+	_ := sched.submit_request_at_with_cfg(scheduler.SubmitReq{
+		prompt_tokens:  prompt
+		max_new_tokens: 32
+	}, -1, true, scfg) or { panic(err) }
+	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+
+	mut saw_skip_mtp := false
+	mut saw_draft_len := 0
+	skip_ptr := &saw_skip_mtp
+	dlen_ptr := &saw_draft_len
+	sched.set_forward_fn(fn [skip_ptr, dlen_ptr] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		unsafe {
+			*skip_ptr = inp.skip_mtp
+			*dlen_ptr = inp.draft_tokens.len
+		}
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: inp.draft_tokens.len
+			next_token:     u32(1024)
+			finished:       false
+		}
+	})
+	_ = sched.step_batch_with_cfg(scfg) or { panic(err) }
+	assert saw_draft_len > 0
+	assert saw_skip_mtp
+	sched.clear_forward_fn()
+
+	// Batched c=2..8 speculative verify: 2 non-replay lanes with last_mtp_tokens batch together (capped to 7).
+	mut cs2 := config.new_config_store(scfg)
+	mut store2 := draft.new_mmap_store('', 1024)
+	mut pt2 := kv.new_page_table(16, 128, true, true)
+	mut sched2 := scheduler.new_scheduler(cs2, &store2, &pt2)
+	for lane in 0 .. 2 {
+		base := u32(3000 + lane * 100)
+		_ := sched2.submit_request_at_with_cfg(scheduler.SubmitReq{
+			prompt_tokens:  [base, base + 1, base + 2, base + 3]
+			max_new_tokens: 32
+		}, -1, true, scfg) or { panic(err) }
+	}
+	for _ in 0 .. 4 {
+		_ = sched2.step_batch_with_cfg(scfg) or { panic(err) }
+		if sched2.jobs[0].is_generating && sched2.jobs[1].is_generating {
+			break
+		}
+	}
+	sched2.jobs[0].last_mtp_tokens = [u32(1), 2, 3, 4, 5, 6, 7, 8, 9]
+	sched2.jobs[1].last_mtp_tokens = [u32(11), 12, 13, 14]
+	mut b_len := 0
+	mut b_d0 := 0
+	mut b_d1 := 0
+	blen_p := &b_len
+	bd0_p := &b_d0
+	bd1_p := &b_d1
+	sched2.set_forward_batch_fn(fn [blen_p, bd0_p, bd1_p] (inps []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+		unsafe {
+			*blen_p = inps.len
+			if inps.len >= 2 {
+				*bd0_p = inps[0].draft_tokens.len
+				*bd1_p = inps[1].draft_tokens.len
+			}
+		}
+		mut out := []scheduler.ForwardVerifyOutput{cap: inps.len}
+		for _ in inps {
+			out << scheduler.ForwardVerifyOutput{
+				accepted_count: 0
+				next_token:     u32(42)
+				finished:       false
+			}
+		}
+		return out
+	})
+	_ = sched2.step_batch_with_cfg(scfg) or { panic(err) }
+	assert b_len == 2
+	assert b_d0 == 0
+	assert b_d1 == 0
+	sched2.clear_forward_batch_fn()
 }

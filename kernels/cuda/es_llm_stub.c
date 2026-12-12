@@ -1216,6 +1216,17 @@ es_status_t es_lm_head_screen_argmax_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_lm_head_screen_argmax_f16_rows(
+    const void* x_f16, const uint8_t* hi_nibbles, const void* scales_f16,
+    const void* full_trellis, const void* full_suh, const void* full_svh,
+    int32_t rows, int32_t k, int32_t n, int32_t bpw, int32_t cb,
+    int32_t* d_out_tokens, es_stream_t stream) {
+    (void)x_f16; (void)hi_nibbles; (void)scales_f16; (void)full_trellis;
+    (void)full_suh; (void)full_svh; (void)rows; (void)k; (void)n; (void)bpw;
+    (void)cb; (void)d_out_tokens; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 void es_set_moe_ballot_verify_enabled(int32_t enabled) { (void)enabled; }
 int32_t es_get_moe_ballot_verify_enabled(void) { return 0; }
 

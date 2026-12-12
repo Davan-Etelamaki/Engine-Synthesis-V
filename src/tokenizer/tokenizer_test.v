@@ -439,3 +439,77 @@ fn test_fast_path_exact_equivalence_with_reference_bpe() {
 		assert tok.decode(fast_ro) == s
 	}
 }
+
+fn test_comptime_gpt2_byte_to_rune_table_exact_bijection_and_fast_bpe_parity() {
+	// Reference GPT-2 byte-to-unicode construction.
+	mut bs := []u8{}
+	for b in u8(33) .. u8(127) {
+		bs << b
+	}
+	for b in u8(161) .. u8(173) {
+		bs << b
+	}
+	for b in u8(174) .. u8(255) {
+		bs << b
+	}
+	bs << u8(255)
+	mut cs := []rune{}
+	for b in bs {
+		cs << rune(b)
+	}
+	mut n := 0
+	for b_int := 0; b_int < 256; b_int++ {
+		b := u8(b_int)
+		if b !in bs {
+			bs << b
+			cs << rune(256 + n)
+			n++
+		}
+	}
+	mut ref_b2r := map[u8]rune{}
+	for i, b in bs {
+		ref_b2r[b] = cs[i]
+	}
+
+	b2r, r2b := build_byte_unicode()
+	assert b2r.len == 256
+	assert r2b.len == 256
+	for b_int := 0; b_int < 256; b_int++ {
+		b := u8(b_int)
+		want_r := ref_b2r[b]
+		assert gpt2_byte_to_rune[b_int] == want_r
+		assert b2r[b] == want_r
+		assert r2b[want_r] == b
+	}
+	// Spot-check key GPT-2 sentinel codepoints.
+	assert gpt2_byte_to_rune[0] == rune(256)
+	assert gpt2_byte_to_rune[32] == rune(288)
+	assert gpt2_byte_to_rune[33] == rune(33)
+	assert gpt2_byte_to_rune[127] == rune(289)
+	assert gpt2_byte_to_rune[173] == rune(323)
+	assert gpt2_byte_to_rune[255] == rune(255)
+
+	// Verify live fast BPE (parallel + short cache + NFC) matches reference on >4KB text.
+	mut vocab := map[string]u32{}
+	mut next_id := u32(0)
+	for b_int := 0; b_int < 256; b_int++ {
+		vocab[gpt2_byte_to_rune[b_int].str()] = next_id
+		next_id++
+	}
+	vocab['ab'] = next_id
+	next_id++
+	vocab['abc'] = next_id
+	next_id++
+	mut tok := new_bpe_tokenizer(vocab, ['a b', 'ab c'], map[string]u32{})
+	mut long_txt := ''
+	for _ in 0 .. 300 {
+		long_txt += 'abc def ghi 12345\n'
+	}
+	assert long_txt.len >= 4096
+	ids_mut := tok.encode(long_txt)
+	ids_ro := tok.encode_readonly(long_txt)
+	ids_ser := tok.encode_plain_serial(long_txt)
+	assert ids_mut == ids_ro
+	assert ids_ro == ids_ser
+	assert tok.decode(ids_ro) == long_txt
+}

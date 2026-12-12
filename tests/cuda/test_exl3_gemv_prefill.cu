@@ -51,6 +51,21 @@ extern "C" es_status_t es_lm_head_screen_argmax_f16(
     int32_t* d_out_token,
     es_stream_t stream);
 
+extern "C" es_status_t es_lm_head_screen_argmax_f16_rows(
+    const void* x_f16,
+    const uint8_t* hi_nibbles,
+    const void* scales_f16,
+    const void* full_trellis,
+    const void* full_suh,
+    const void* full_svh,
+    int32_t rows,
+    int32_t k,
+    int32_t n,
+    int32_t bpw,
+    int32_t cb,
+    int32_t* d_out_tokens,
+    es_stream_t stream);
+
 namespace {
 
 __global__ void ref_gemm_f32_kernel(
@@ -1127,6 +1142,76 @@ void run_lm_head_screen_4bit_case(
                 rand_matches, num_rand, peak_matches, num_peak, graph_got, graph_ref,
                 us_full, us_screen, us_full / (us_screen > 1e-6f ? us_screen : 1e-6f));
 
+    // Part 3: Multi-row certified screened LM head (rows = 4, 8, 16) exact parity + CUDA graph + speedup.
+    const int32_t mr_list[3] = {4, 8, 16};
+    for (int mi = 0; mi < 3; ++mi) {
+        const int32_t mr = mr_list[mi];
+        std::vector<half> h_xm((size_t)mr * k_dim);
+        for (int32_t r = 0; r < mr; ++r) {
+            for (int i = 0; i < k_dim; ++i) {
+                if (r & 1) {
+                    h_xm[(size_t)r * k_dim + i] = f32_to_f16(0.30f * w_tok[i] * inv_rms + rng.next_f32(-0.20f, 0.20f));
+                } else {
+                    h_xm[(size_t)r * k_dim + i] = f32_to_f16(rng.next_f32(-0.35f, 0.35f));
+                }
+            }
+        }
+        half* d_xm = nullptr;
+        int32_t *d_toks_got = nullptr, *d_toks_ref = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_xm, h_xm.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_toks_got, (size_t)mr * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_toks_ref, (size_t)mr * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpy(d_xm, h_xm.data(), h_xm.size() * sizeof(half), cudaMemcpyHostToDevice));
+
+        std::vector<int32_t> h_ref_mr(mr, -1), h_got_mr(mr, -2), h_graph_mr(mr, -3);
+        for (int32_t r = 0; r < mr; ++r) {
+            ES_CHECK(es_gemv_exl3_argmax_f16(
+                d_xm + (size_t)r * k_dim, d_tr, d_suh, d_svh, d_toks_ref + r, k_dim, n_dim, bpw, 0, nullptr, 0, nullptr));
+        }
+        ES_CHECK(es_lm_head_screen_argmax_f16_rows(
+            d_xm, d_hi_nib, d_scr_scales, d_tr, d_suh, d_svh, mr, k_dim, n_dim, bpw, 0, d_toks_got, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(h_ref_mr.data(), d_toks_ref, (size_t)mr * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_got_mr.data(), d_toks_got, (size_t)mr * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+        cudaStream_t mstream = nullptr;
+        cudaGraph_t mgraph = nullptr;
+        cudaGraphExec_t mexec = nullptr;
+        CUDA_CHECK(cudaStreamCreate(&mstream));
+        CUDA_CHECK(cudaStreamBeginCapture(mstream, cudaStreamCaptureModeGlobal));
+        ES_CHECK(es_lm_head_screen_argmax_f16_rows(
+            d_xm, d_hi_nib, d_scr_scales, d_tr, d_suh, d_svh, mr, k_dim, n_dim, bpw, 0, d_toks_got, mstream));
+        CUDA_CHECK(cudaStreamEndCapture(mstream, &mgraph));
+        CUDA_CHECK(cudaGraphInstantiate(&mexec, mgraph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaMemsetAsync(d_toks_got, 0xFF, (size_t)mr * sizeof(int32_t), mstream));
+        CUDA_CHECK(cudaGraphLaunch(mexec, mstream));
+        CUDA_CHECK(cudaStreamSynchronize(mstream));
+        CUDA_CHECK(cudaMemcpy(h_graph_mr.data(), d_toks_got, (size_t)mr * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaGraphExecDestroy(mexec));
+        CUDA_CHECK(cudaGraphDestroy(mgraph));
+        CUDA_CHECK(cudaStreamDestroy(mstream));
+
+        int mr_match = 0, mr_graph_match = 0;
+        for (int32_t r = 0; r < mr; ++r) {
+            if (h_got_mr[r] == h_ref_mr[r]) ++mr_match;
+            if (h_graph_mr[r] == h_ref_mr[r]) ++mr_graph_match;
+        }
+        float us_mr = timer.measure_us([&]() {
+            ES_CHECK(es_lm_head_screen_argmax_f16_rows(
+                d_xm, d_hi_nib, d_scr_scales, d_tr, d_suh, d_svh, mr, k_dim, n_dim, bpw, 0, d_toks_got, nullptr));
+        }, args.warmup, args.iters);
+        bool mr_pass = (mr_match == mr && mr_graph_match == mr);
+        char mr_label[96];
+        std::snprintf(mr_label, sizeof(mr_label), "lm_screen4b_r%d_bpw%d_k%d_n%d", mr, bpw, k_dim, n_dim);
+        report_case(mr_label, mr_pass, mr_pass ? 0.0f : (float)(mr - mr_match), 0.0f, us_mr, screen_bytes, 0.0, fails);
+        std::printf("    screen4b_r%d: match=%d/%d graph=%d/%d | screen_mr=%.2f us (%.2fx vs %dx full)\n",
+                    mr, mr_match, mr, mr_graph_match, mr, us_mr,
+                    ((double)mr * (double)us_full) / (us_mr > 1e-6f ? (double)us_mr : 1e-6), mr);
+        CUDA_CHECK(cudaFree(d_xm));
+        CUDA_CHECK(cudaFree(d_toks_got));
+        CUDA_CHECK(cudaFree(d_toks_ref));
+    }
+
     CUDA_CHECK(cudaFree(d_x));
     CUDA_CHECK(cudaFree(d_suh));
     CUDA_CHECK(cudaFree(d_svh));
@@ -2084,6 +2169,11 @@ int main(int argc, char** argv) {
     run_draft_lm_head_32k_case(lm_k, lm_n, 32768, args.bench ? 64 : 32, lm_bpw, args, fails);
     run_lm_head_screen_4bit_case(lm_k, lm_n, lm_bpw, args, fails);
 
+    // Wide verify + prefill shapes (exercises sm_89 INT8 TC & sm_120 FP8/NVFP4 paths)
+    run_prefill_case(32, 2048, 2048, 4, args, fails);
+    run_prefill_case(64, 2048, 2048, 4, args, fails);
+    run_prefill_case(128, 2048, 2048, 4, args, fails);
+    run_prefill_case(256, 2048, 2048, 4, args, fails);
     run_prefill_case(512, 2048, 2048, 3, args, fails);
     run_prefill_case(512, 2048, 2048, 4, args, fails);
 

@@ -103,19 +103,19 @@ fn test_replay_bandit_2x_ramp_and_overshoot_cap() {
 	mut b := draft.new_replay_bandit(cfg.hybrid_tokens)
 	assert b.width == 8 && b.cap == 8 && !b.armed
 
-	// Before gate_rounds is reached: weak match (< 12) stays at hybrid_tokens (8);
-	// strong verbatim match (>= 12) fast-starts up to min(31, matched*2).
+	// Before gate_rounds is reached: weak match (< 12) stays at hybrid_tokens (8 -> snapped to 7);
+	// strong verbatim match (>= 12) fast-starts up to 31.
 	assert b.target_width(cfg, 8, 1, 1) == 8
 	assert b.target_width(cfg, 16, 1, 1) == 31
 
-	// First full accept (8/8) arms bandit and ramps 2x to w == 16.
+	// First full accept (8/8) arms bandit and ramps 2x to w == 15 (bucket-16 draft width).
 	b.observe(cfg, 8, 8)
 	assert b.armed && b.streak == 1 && b.width == 16 && b.cap == 16
 	w1 := b.target_width(cfg, 16, 1, 1)
-	assert w1 == 16, 'expected 2x ramp w == 16, got ${w1}'
+	assert w1 == 15, 'expected bucket-snapped ramp w == 15, got ${w1}'
 
-	// Continued full accepts ramp 2x per step (16 -> 32 -> 64 -> 128 -> 256) and cap at max_tokens.
-	expected_ramp := [32, 64, 128, 256, 256]
+	// Continued full accepts ramp per step (15 -> 31 -> 63 -> 127 -> 255) and cap at max_tokens.
+	expected_ramp := [31, 63, 127, 255, 255]
 	mut cur_w := w1
 	for exp_next in expected_ramp {
 		b.observe(cfg, cur_w, cur_w)
@@ -125,9 +125,9 @@ fn test_replay_bandit_2x_ramp_and_overshoot_cap() {
 		cur_w = next_w
 	}
 
-	// Overshoot cap: batch_cap restricts width proportionally to active replay rows.
+	// Overshoot cap: batch_cap restricts width proportionally to active replay rows (snapped to bucket-64 = 63).
 	w_batch := b.target_width(cfg, 16, 1, 4)
-	assert w_batch == 64, 'expected batch-capped width 64, got ${w_batch}'
+	assert w_batch == 63, 'expected batch-capped width 63, got ${w_batch}'
 
 	// Partial accept (>= proposed/4) backs off cap to min(proposed, accepted + ceil(accepted/2)).
 	b.observe(cfg, 64, 32)
@@ -148,7 +148,7 @@ fn test_replay_bandit_2x_ramp_and_overshoot_cap() {
 	// Unarmed weak match (< 16) is capped at hybrid_tokens * 2 (16), and ramp_initial_cap bounds initial width.
 	mut b_unarmed := draft.new_replay_bandit(cfg.hybrid_tokens)
 	b_unarmed.streak = 1
-	assert b_unarmed.target_width(cfg, 12, 1, 1) == 16
+	assert b_unarmed.target_width(cfg, 12, 1, 1) == 15
 	assert draft.ramp_initial_cap(256, 8, true) == 32
 	assert draft.ramp_initial_cap(256, 100, true) == 256
 }

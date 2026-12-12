@@ -31,7 +31,7 @@ pub mut:
 	gs_mtp_ride        bool   = true
 	gs_union           bool   = true
 	min_gs_draft_len   int    = 3
-	replay_max_tokens  int    = 127
+	replay_max_tokens  int    = 255
 	replay_gate_rounds int    = 1
 	replay_relax_veto  bool   = true
 	replay_skip_mtp    bool   = true
@@ -83,7 +83,7 @@ pub mut:
 	nvfp4_fast_q       bool   = true
 	nvfp4_fast_dq      bool   = true
 	loop_passes        int    = 1
-	graph_buckets      []int  = [1, 2, 4, 6, 8, 16, 32, 48, 64, 128]
+	graph_buckets      []int  = [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
 	sysmem_kv_mb       int    = 32768
 	ev_draft_enabled       bool   = true
 	photon_enabled         bool   = true

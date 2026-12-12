@@ -54,6 +54,7 @@ pub mut:
 	completed_fence_epoch    u64
 	gdsf_evictions           u64
 	compacted_interior_nodes u64
+	tier_pt                  &PageTable = unsafe { nil }
 }
 
 pub fn new_radix_tree() RadixTree {
@@ -348,6 +349,57 @@ pub fn (mut rt RadixTree) match_prefix(tokens []u32, page_size int) (int, []int)
 }
 
 pub fn (mut rt RadixTree) match_prefix_full(tokens []u32, page_size int) RadixPrefixMatch {
+	if rt.tier_pt != unsafe { nil } {
+		return rt.match_prefix_with_tiers(tokens, page_size, rt.tier_pt)
+	}
+	return rt.match_prefix_vram_only(tokens, page_size)
+}
+
+// match_prefix_with_tiers matches the deepest prefix across resident RadixTree
+// nodes and deeper RAM/DiskTier pages keyed by block chained hashes, preventing
+// a shallower VRAM prefix from shadowing deeper offloaded/disk-persisted pages.
+pub fn (mut rt RadixTree) match_prefix_with_tiers(tokens []u32, page_size int, pt &PageTable) RadixPrefixMatch {
+	base := rt.match_prefix_vram_only(tokens, page_size)
+	if pt == unsafe { nil } || page_size <= 0 || tokens.len < page_size {
+		return base
+	}
+	num_blocks := tokens.len / page_size
+	matched_blocks := base.page_ids.len
+	if matched_blocks >= num_blocks {
+		return base
+	}
+	chashes := compute_block_chained_hashes(tokens, page_size)
+	mut extra_hashes := []u64{}
+	for b := matched_blocks; b < num_blocks && b < chashes.len; b++ {
+		if !pt.has_offloaded_prefix_page(chashes[b]) {
+			break
+		}
+		extra_hashes << chashes[b]
+	}
+	if extra_hashes.len == 0 {
+		return base
+	}
+	mut page_ids := base.page_ids.clone()
+	mut node_indices := base.node_indices.clone()
+	mut offloaded_hashes := base.offloaded_hashes.clone()
+	for ch in extra_hashes {
+		page_ids << -1
+		node_indices << -1
+		offloaded_hashes << ch
+	}
+	return RadixPrefixMatch{
+		matched_tokens:     page_ids.len * page_size
+		page_ids:           page_ids
+		node_indices:       node_indices
+		offloaded_hashes:   offloaded_hashes
+		last_node_idx:      base.last_node_idx
+		gdn_checkpoint_id:  base.gdn_checkpoint_id
+		gdn_matched_tokens: base.gdn_matched_tokens
+		photon_coarse_len:  base.photon_coarse_len
+	}
+}
+
+fn (mut rt RadixTree) match_prefix_vram_only(tokens []u32, page_size int) RadixPrefixMatch {
 	if page_size <= 0 || tokens.len < page_size || rt.nodes.len == 0 {
 		return RadixPrefixMatch{}
 	}

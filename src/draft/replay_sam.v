@@ -1,5 +1,7 @@
 module draft
 
+import contracts
+
 pub const default_sam_window = 262144
 pub const suffix_ring_ways = 16
 pub const suffix_short_k = 3
@@ -720,16 +722,12 @@ pub fn match_suffix(tokens []u32, min_match int, want int) SuffixMatch {
 
 @[inline]
 fn next_replay_ladder_width(cur int, max_tokens int) int {
-	next_w := if cur < 15 {
-		15
-	} else if cur < 31 {
-		31
-	} else if cur < 63 {
-		63
-	} else {
-		127
+	if max_tokens < 1 {
+		return 0
 	}
-	return if next_w < max_tokens { next_w } else { max_tokens }
+	c := if cur < 0 { 0 } else { cur }
+	m := if max_tokens > 4096 { 4096 } else { max_tokens }
+	return contracts.next_replay_ladder_width(c, m)
 }
 
 pub fn (mut b ReplayBandit) reset_non_replay(hybrid_tokens int) {
@@ -747,11 +745,26 @@ pub fn (b &ReplayBandit) target_width(cfg ReplayConfig, matched int, n_replay_ro
 	}
 	eff_r := effective_replay_cap(cfg.max_tokens, cfg.hybrid_tokens, n_replay_rows, total_rows, cfg.batch_cap)
 	if b.streak < cfg.gate_rounds && !(cfg.hyst && b.cap > cfg.hybrid_tokens) {
+		if matched >= 16 {
+			mut w0 := if 31 > cfg.hybrid_tokens { 31 } else { cfg.hybrid_tokens }
+			if w0 > eff_r {
+				w0 = eff_r
+			}
+			if w0 >= 7 && eff_r >= 7 {
+				cap_r := if eff_r > 4096 { 4096 } else { eff_r }
+				return contracts.snap_replay_width_to_bucket(w0, cap_r)
+			}
+			return w0
+		}
 		if matched >= 12 {
 			fast_w := if matched * 2 < 31 { matched * 2 } else { 31 }
 			mut w0 := if fast_w > cfg.hybrid_tokens { fast_w } else { cfg.hybrid_tokens }
 			if w0 > eff_r {
 				w0 = eff_r
+			}
+			if w0 >= 7 && eff_r >= 7 {
+				cap_r := if eff_r > 4096 { 4096 } else { eff_r }
+				return contracts.snap_replay_width_to_bucket(w0, cap_r)
 			}
 			return w0
 		}
@@ -786,6 +799,10 @@ pub fn (b &ReplayBandit) target_width(cfg ReplayConfig, matched int, n_replay_ro
 	if w < cfg.hybrid_tokens {
 		w = cfg.hybrid_tokens
 	}
+	if w >= 7 && eff_r >= 7 {
+		cap_r := if eff_r > 4096 { 4096 } else { eff_r }
+		w = contracts.snap_replay_width_to_bucket(w, cap_r)
+	}
 	return w
 }
 
@@ -793,10 +810,16 @@ pub fn (b &ReplayBandit) mtp_agrees(cfg ReplayConfig, mtp_short []u32, replay_dr
 	if mtp_short.len == 0 || replay_draft.len == 0 {
 		return true
 	}
+	if matched >= 16 && b.reject_streak == 0 {
+		return true
+	}
 	if cfg.relax_veto && b.reject_streak == 0 && (b.streak >= cfg.gate_rounds || matched >= 12) {
 		return replay_draft[0] == mtp_short[0]
 	}
-	lim := if mtp_short.len < replay_draft.len { mtp_short.len } else { replay_draft.len }
+	mut lim := if mtp_short.len < replay_draft.len { mtp_short.len } else { replay_draft.len }
+	if lim > 3 {
+		lim = 3
+	}
 	for i := 0; i < lim; i++ {
 		if replay_draft[i] != mtp_short[i] {
 			return false

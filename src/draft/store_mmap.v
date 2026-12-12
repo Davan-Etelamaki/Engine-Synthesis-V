@@ -1,5 +1,6 @@
 module draft
 
+import contracts
 import encoding.binary
 import os
 
@@ -487,11 +488,16 @@ pub fn (mut s MmapStore) bump_epoch() u16 {
 }
 
 pub fn effective_replay_cap(base_r int, hybrid_h int, n_replay_rows int, total_rows int, batch_cap_on bool) int {
-	if !batch_cap_on || total_rows <= 0 || n_replay_rows <= 0 {
+	if !batch_cap_on || base_r < 1 || total_rows <= 0 || n_replay_rows <= 0 {
 		return base_r
 	}
-	scaled := (base_r * n_replay_rows) / total_rows
-	return if scaled > hybrid_h { scaled } else { hybrid_h }
+	if hybrid_h >= base_r {
+		return base_r
+	}
+	clamped_r := if base_r > 4096 { 4096 } else { base_r }
+	clamped_h := if hybrid_h < 1 { 1 } else if hybrid_h > clamped_r { clamped_r } else { hybrid_h }
+	clamped_tot := if total_rows > 1024 { 1024 } else { total_rows }
+	return contracts.effective_replay_cap_bound(clamped_r, clamped_h, n_replay_rows, clamped_tot, batch_cap_on)
 }
 
 pub fn ramp_initial_cap(base_r int, matched int, ramp_on bool) int {

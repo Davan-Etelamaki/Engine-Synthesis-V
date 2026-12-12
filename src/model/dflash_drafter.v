@@ -1,5 +1,6 @@
 module model
 
+import contracts
 import cuda
 import json2
 import loader
@@ -707,14 +708,23 @@ fn (d &DFlashDrafter) effective_ctx_len(slot int, req_ctx int, pos0 int) int {
 	if v <= 0 {
 		return 0
 	}
+	cap := if d.ring_cap > 0 { d.ring_cap } else if d.cfg.sliding_window > 0 { d.cfg.sliding_window } else { 2048 }
 	if pos0 == end_p {
-		return if req_ctx < v { req_ctx } else { v }
+		return contracts.clamp_dflash2_eff_ctx(req_ctx, v, cap)
 	}
 	if pos0 < end_p && pos0 > end_p - v {
 		avail := pos0 - (end_p - v)
-		return if req_ctx < avail { req_ctx } else { avail }
+		return contracts.clamp_dflash2_eff_ctx(req_ctx, avail, cap)
 	}
 	return 0
+}
+
+fn (d &DFlashDrafter) ring_slot_index(pos0 int, eff_ctx int, idx int) int {
+	cap := if d.ring_cap > 0 { d.ring_cap } else if d.cfg.sliding_window > 0 { d.cfg.sliding_window } else { 2048 }
+	if eff_ctx <= 0 || idx < 0 || idx >= eff_ctx || pos0 < eff_ctx {
+		return 0
+	}
+	return contracts.dflash2_ring_slot_index(pos0, eff_ctx, idx, cap)
 }
 
 // reset_dflash2_slot zeroes a single slot's circular KV ring slice across all draft layers.
