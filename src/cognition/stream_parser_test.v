@@ -427,3 +427,60 @@ fn test_stream_parser_recovers_stuttered_parameter_open_tag() {
 	assert q_calls.len == 1
 	assert q_calls[0].args['msg'] == 's = "</parameter><parameter<parameter=fake>"'
 }
+
+fn test_stream_parser_malformed_param_close_and_toolcall_variants() {
+	variants := [
+		"<tool_call><function=python_exec><parameter=code> import os; print(sorted(os.listdir('.')))</parameter><parameter=session_id>voxelcraft</parameter?</function></toolcall>",
+		"<function=python_exec><parameter=code> import os; print(sorted(os.listdir('.')))</parameter><parameter=session_id>voxelcraft</parameter?</function></toolcall>",
+		"<tool_call><function=python_exec><parameter=code> import os; print(sorted(os.listdir('.')))</parameter><parameter=session_id>voxelcraft</parameter</function></toolcall>",
+		"<tool_call><function=python_exec><parameter=code> import os; print(sorted(os.listdir('.')))</parameter><parameter=session_id>voxelcraft</function></toolcall>",
+	]
+	for payload in variants {
+		for chunk_sz in [payload.len, 1, 5] {
+			mut p := StreamParser{}
+			mut calls := []ParsedToolCall{}
+			mut leaked := ''
+			for i := 0; i < payload.len; i += chunk_sz {
+				end := if i + chunk_sz < payload.len { i + chunk_sz } else { payload.len }
+				for d in p.feed(payload[i..end]) {
+					leaked += d.content
+					if tc := d.tool_call {
+						calls << tc
+					}
+				}
+			}
+			for d in p.flush() {
+				leaked += d.content
+				if tc := d.tool_call {
+					calls << tc
+				}
+			}
+			assert leaked == '', 'leaked XML into content: ${leaked}'
+			assert calls.len == 1
+			assert calls[0].name == 'python_exec'
+			assert calls[0].args['code'].trim_space() == "import os; print(sorted(os.listdir('.')))"
+			assert calls[0].args['session_id'] == 'voxelcraft'
+		}
+	}
+
+	// Negative control: quoted malformed close tag inside a string value must stay intact.
+	quoted := '<tool_call><function=echo><parameter=msg>\ns = "</parameter?</function></toolcall>"\n</parameter></function></tool_call>'
+	mut pq := StreamParser{}
+	mut q_calls := []ParsedToolCall{}
+	mut q_leaked := ''
+	for d in pq.feed(quoted) {
+		q_leaked += d.content
+		if tc := d.tool_call {
+			q_calls << tc
+		}
+	}
+	for d in pq.flush() {
+		q_leaked += d.content
+		if tc := d.tool_call {
+			q_calls << tc
+		}
+	}
+	assert q_leaked == ''
+	assert q_calls.len == 1
+	assert q_calls[0].args['msg'] == 's = "</parameter?</function></toolcall>"'
+}

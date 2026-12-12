@@ -32,6 +32,7 @@ pub mut:
 	buf                string
 	in_think           bool
 	in_tool            bool
+	bare_fn_tool       bool
 	has_tools          bool = true
 	stream_tool_deltas bool
 	tool_call_index    int
@@ -359,17 +360,54 @@ fn is_confirmed_tool_boundary(trimmed_tail string) bool {
 fn is_strong_unpaired_quote_boundary(trimmed_tail string) bool {
 	if trimmed_tail.starts_with('</function>') {
 		after_fn := trimmed_tail[11..].trim_left(' \n\r\t')
-		return after_fn.starts_with('</tool_call>')
+		return match_tool_call_closer_len(after_fn) > 0
+	}
+	if trimmed_tail.starts_with('</func>') {
+		after_fn := trimmed_tail[7..].trim_left(' \n\r\t')
+		return match_tool_call_closer_len(after_fn) > 0
 	}
 	param_off := match_stuttered_param_open(trimmed_tail)
 	if param_off >= 0 {
 		if gt := trimmed_tail.index_after('>', param_off + 11) {
-			if _ := trimmed_tail.index_after('</parameter>', gt + 1) {
+			ci, _ := find_next_param_close_tag(trimmed_tail, gt + 1)
+			if ci >= 0 {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// Find the next `</parameter>` closing tag starting at `pos`, also tolerating a
+// single-character bracket typo (e.g. `</parameter?`) or missing `>` (`</parameter`)
+// when immediately followed by a confirmed structural XML tool boundary.
+fn find_next_param_close_tag(s string, pos int) (int, int) {
+	mut scan := pos
+	for scan < s.len {
+		idx := s.index_after('</parameter', scan) or { return -1, 0 }
+		after_stem := idx + 11
+		if after_stem >= s.len {
+			return -1, 0
+		}
+		ch := s[after_stem]
+		if ch == `>` {
+			return idx, 12
+		}
+		// Missing `>`: `</parameter` directly followed by structural boundary (e.g. `</function>`)
+		trimmed_no_gt := s[after_stem..].trim_left(' \n\r\t')
+		if is_confirmed_tool_boundary(trimmed_no_gt) {
+			return idx, 11
+		}
+		// Single non-alnum typo char (e.g. `</parameter?` or `</parameter/`) followed by boundary
+		if !is_ascii_alnum(ch) && after_stem + 1 < s.len {
+			trimmed_typo := s[after_stem + 1..].trim_left(' \n\r\t')
+			if is_confirmed_tool_boundary(trimmed_typo) {
+				return idx, 12
+			}
+		}
+		scan = after_stem
+	}
+	return -1, 0
 }
 
 @[inline]
@@ -414,10 +452,12 @@ fn advance_quote_state(s string, start int, limit int, in_d bool, in_s bool, in_
 // while recovering cleanly from unpaired quotes (e.g. `5"`, `'em`) when followed by a
 // confirmed structural XML tag boundary.
 pub fn find_valid_param_close(s string, allow_unclosed_quote bool) int {
-	return find_valid_param_close_incremental(s, 0, false, false, false, false, 1, allow_unclosed_quote)
+	idx, _ := find_valid_param_close_incremental(s, 0, false, false, false, false, 1,
+		allow_unclosed_quote)
+	return idx
 }
 
-fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init_s bool, init_bt bool, init_esc bool, init_depth int, allow_unclosed_quote bool) int {
+fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init_s bool, init_bt bool, init_esc bool, init_depth int, allow_unclosed_quote bool) (int, int) {
 	mut pos := start_pos
 	mut q_pos := start_pos
 	mut in_d := init_d
@@ -426,10 +466,14 @@ fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init
 	mut esc := init_esc
 	mut depth := init_depth
 	mut fallback_close := -1
+	mut fallback_len := 12
 
 	for pos < s.len {
 		next_open := s.index_after('<parameter=', pos) or { s.len }
-		next_close := s.index_after('</parameter>', pos) or { break }
+		next_close, close_len := find_next_param_close_tag(s, pos)
+		if next_close < 0 {
+			break
+		}
 		if next_open < next_close {
 			in_d, in_s, in_bt, esc = advance_quote_state(s, q_pos, next_open, in_d, in_s,
 				in_bt, esc)
@@ -445,48 +489,52 @@ fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init
 		in_d, in_s, in_bt, esc = advance_quote_state(s, q_pos, next_close, in_d, in_s, in_bt,
 			esc)
 		q_pos = next_close
-		tail := s[next_close + 12..]
+		tail := s[next_close + close_len..]
 		trimmed_tail := tail.trim_left(' \n\r\t')
 		if !allow_unclosed_quote && (in_d || in_s || in_bt) {
-			// Remember the first `</parameter>` followed by a confirmed structural boundary
-			// ONLY when the active quote is genuinely unpaired in the remaining buffer
-			// (so `s = "</parameter></tool_call>"` is preserved while `5"` / `'em` cannot deadlock).
 			quote_reclosed := (in_d && tail.contains('"')) || (in_s && tail.contains("'"))
 				|| (in_bt && tail.contains('`'))
 			if !quote_reclosed && depth == 1 && fallback_close < 0
 				&& is_strong_unpaired_quote_boundary(trimmed_tail) {
 				fallback_close = next_close
+				fallback_len = close_len
 			}
-			pos = next_close + 12
+			pos = next_close + close_len
 			continue
 		}
 		if depth > 1 {
 			depth--
-			pos = next_close + 12
+			pos = next_close + close_len
 			continue
 		}
 		if trimmed_tail.len == 0 && !allow_unclosed_quote {
-			return -1
+			return -1, 0
 		}
-		// If tail starts with a partial closing tag prefix like `</f` or `</t` or `<para`
-		// (or stuttered `<parameter<para`), hold back while streaming.
 		if !allow_unclosed_quote && trimmed_tail.starts_with('<')
-			&& ('</function>'.starts_with(trimmed_tail) || '</tool_call>'.starts_with(trimmed_tail)
+			&& ('</function>'.starts_with(trimmed_tail) || '</func>'.starts_with(trimmed_tail)
+				|| '</tool_call>'.starts_with(trimmed_tail)
+				|| '</toolcall>'.starts_with(trimmed_tail)
+				|| '</tool_calls>'.starts_with(trimmed_tail)
+				|| '</function_call>'.starts_with(trimmed_tail)
 				|| is_partial_param_open_prefix(trimmed_tail)) && trimmed_tail !in [
 			'</function>',
+			'</func>',
 			'</tool_call>',
+			'</toolcall>',
+			'</tool_calls>',
+			'</function_call>',
 		] && !is_confirmed_tool_boundary(trimmed_tail) {
-			return -1
+			return -1, 0
 		}
 		if is_valid_tool_boundary(tail) {
-			return next_close
+			return next_close, close_len
 		}
-		pos = next_close + 12
+		pos = next_close + close_len
 	}
 	if fallback_close >= 0 {
-		return fallback_close
+		return fallback_close, fallback_len
 	}
-	return -1
+	return -1, 0
 }
 
 // Parse JSON-format tool call inside `<tool_call>{...}</tool_call>`.
@@ -677,6 +725,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 			open_tc_len := if p.has_tools { match_tool_call_opener_len(p.buf) } else { 0 }
 			if open_tc_len > 0 {
 				p.in_tool = true
+				p.bare_fn_tool = false
 				p.tool_name = ''
 				p.cur_param = ''
 				p.param_depth = 0
@@ -687,8 +736,27 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				p.buf = p.buf[open_tc_len..]
 				continue
 			}
+			if p.has_tools && p.buf.starts_with('<function=') {
+				p.in_tool = true
+				p.bare_fn_tool = true
+				p.tool_name = ''
+				p.cur_param = ''
+				p.param_depth = 0
+				p.args = map[string]string{}
+				p.arg_order = []string{}
+				p.close_scan_pos = 0
+				p.reset_param_scan()
+				continue
+			}
 			ti := p.buf.index('<think>') or { p.buf.len }
-			ci := if p.has_tools { find_next_tool_call_opener(p.buf) } else { p.buf.len }
+			mut ci := if p.has_tools { find_next_tool_call_opener(p.buf) } else { p.buf.len }
+			if p.has_tools {
+				if bfi := p.buf.index('<function=') {
+					if bfi < ci {
+						ci = bfi
+					}
+				}
+			}
 			cut := if ti < ci { ti } else { ci }
 			if cut == p.buf.len {
 				if is_eof {
@@ -699,7 +767,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					break
 				}
 				hold_tags := if p.has_tools {
-					['<think>', '<tool_call>', '<tool_calls>', '<toolcall>', '<function_call>']
+					['<think>', '<tool_call>', '<tool_calls>', '<toolcall>', '<function_call>',
+						'<function=']
 				} else {
 					['<think>']
 				}
@@ -899,12 +968,46 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					p.reset_param_scan()
 					continue
 				}
-				if trimmed.starts_with('</function>') {
-					p.buf = trimmed[11..]
-					continue
-				}
-				if trimmed.starts_with('</func>') {
-					p.buf = trimmed[7..]
+				if trimmed.starts_with('</function>') || trimmed.starts_with('</func>') {
+					fn_close_len := if trimmed.starts_with('</function>') { 11 } else { 7 }
+					p.buf = trimmed[fn_close_len..]
+					if p.bare_fn_tool {
+						after_fn := p.buf.trim_left(' \n\r\t')
+						tc_cl := match_tool_call_closer_len(after_fn)
+						if tc_cl > 0 {
+							p.buf = after_fn[tc_cl..]
+						} else if !is_eof && (after_fn.len == 0 || (after_fn.starts_with('<')
+							&& ('</tool_call>'.starts_with(after_fn)
+							|| '</toolcall>'.starts_with(after_fn)
+							|| '</tool_calls>'.starts_with(after_fn)
+							|| '</function_call>'.starts_with(after_fn)))) {
+							p.buf = '</function>' + p.buf
+							break
+						}
+						p.in_tool = false
+						p.bare_fn_tool = false
+						p.close_scan_pos = 0
+						if p.stream_tool_deltas {
+							out << StreamDelta{
+								tool_call_delta: ToolCallDelta{
+									index:  p.tool_call_index
+									name:   p.tool_name
+									is_end: true
+								}
+							}
+							p.tool_call_index++
+						}
+						out << StreamDelta{
+							tool_call: ParsedToolCall{
+								name: p.tool_name
+								args: p.args.clone()
+							}
+						}
+						p.tool_name = ''
+						p.args = map[string]string{}
+						p.arg_order = []string{}
+						p.reset_param_scan()
+					}
 					continue
 				}
 				stut_off := match_stuttered_param_open(trimmed)
@@ -920,18 +1023,39 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				p.reset_param_scan()
 				continue
 			}
-			mut close_idx := find_valid_param_close_incremental(p.buf, p.param_scan_pos,
-				p.param_in_double, p.param_in_single, p.param_in_bt, p.param_escaped,
-				p.param_depth, false)
+			mut close_idx, mut close_len := find_valid_param_close_incremental(p.buf,
+				p.param_scan_pos, p.param_in_double, p.param_in_single, p.param_in_bt,
+				p.param_escaped, p.param_depth, false)
 			if close_idx < 0 && is_eof {
-				close_idx = find_valid_param_close(p.buf, true)
+				close_idx, close_len = find_valid_param_close_incremental(p.buf, 0, false, false,
+					false, false, 1, true)
+			}
+			if close_idx < 0 && is_eof {
+				// EOF fallback: if a closing </function>, </func>, or </tool_call>/</toolcall>
+				// tag is present without a valid </parameter> closer, close cur_param before it.
+				mut fb_end := -1
+				for tag in ['</function>', '</func>'] {
+					if ti := p.buf.index(tag) {
+						if fb_end < 0 || ti < fb_end {
+							fb_end = ti
+						}
+					}
+				}
+				tc_fb, _ := find_tool_call_closer(p.buf, 0)
+				if tc_fb >= 0 && (fb_end < 0 || tc_fb < fb_end) {
+					fb_end = tc_fb
+				}
+				if fb_end >= 0 {
+					close_idx = fb_end
+					close_len = 0
+				}
 			}
 			if close_idx < 0 {
 				// Advance incremental scan watermark up to the safe tail before any potential tag.
-				safe_end := if p.buf.len > 12 { p.buf.len - 12 } else { 0 }
+				safe_end := if p.buf.len > 14 { p.buf.len - 14 } else { 0 }
 				if safe_end > p.param_scan_pos {
-					// Only advance past bytes that contain no `</parameter>` or `<parameter=` tags.
-					next_c := p.buf.index_after('</parameter>', p.param_scan_pos) or { safe_end }
+					// Only advance past bytes that contain no `</parameter` or `<parameter=` tags.
+					next_c := p.buf.index_after('</parameter', p.param_scan_pos) or { safe_end }
 					next_o := p.buf.index_after('<parameter=', p.param_scan_pos) or { safe_end }
 					mut adv := safe_end
 					if next_c < adv {
@@ -1007,7 +1131,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 			p.cur_param = ''
 			p.param_depth = 0
 			p.reset_param_scan()
-			p.buf = p.buf[close_idx + 12..]
+			p.buf = p.buf[close_idx + close_len..]
 		}
 	}
 	return out
