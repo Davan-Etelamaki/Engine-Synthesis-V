@@ -31,6 +31,7 @@ pub struct StreamParser {
 pub mut:
 	buf                string
 	in_think           bool
+	think_started      bool
 	in_tool            bool
 	bare_fn_tool       bool
 	has_tools          bool = true
@@ -819,6 +820,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 		if !p.in_think && !p.in_tool {
 			if p.buf.starts_with('<think>') {
 				p.in_think = true
+				p.think_started = true
 				p.buf = p.buf[7..]
 				continue
 			}
@@ -898,6 +900,25 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				p.buf = p.buf[cut..]
 			}
 		} else if p.in_think {
+			if !p.think_started {
+				if p.buf.starts_with('<think>\n') {
+					p.buf = p.buf[8..]
+					p.think_started = true
+					continue
+				}
+				if p.buf == '<think>' && !is_eof {
+					break
+				}
+				if p.buf.starts_with('<think>') {
+					p.buf = p.buf[7..]
+					p.think_started = true
+					continue
+				}
+				if !is_eof && '<think>'.starts_with(p.buf) {
+					break
+				}
+				p.think_started = true
+			}
 			if end_i := p.buf.index('</think>') {
 				if end_i > 0 {
 					out << StreamDelta{

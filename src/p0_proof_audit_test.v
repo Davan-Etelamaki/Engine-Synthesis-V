@@ -173,7 +173,7 @@ fn test_p0_d1_02_slots_conservation_traversal_and_missing_restore() {
 fn test_p0_d1_03_logprobs_utf8_bytes_bounds_and_echo_prefix() {
 	_, mut h := p0_new_handler('', p0_mock_plain_infer)
 
-	r_chat := h.handle(p0_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":3}',
+	r_chat := h.handle(p0_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":3}',
 		''))
 	assert r_chat.status_code == 200
 	root := (json2.decode[json2.Any](r_chat.body) or { panic(err) }).as_map()

@@ -828,6 +828,7 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 
 	mut parser := cognition.StreamParser{
 		has_tools: h.opts.infer_fn != none || tools_json.len > 0
+		in_think:  prompt.ends_with('<think>\n') || prompt.ends_with('<think>')
 	}
 	mut deltas := []cognition.StreamDelta{}
 	mut stop_hit := matched_stop.len > 0
@@ -1300,11 +1301,9 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	mut parser := if h.opts.infer_fn != none || tools_json.len > 0 {
 		cognition.new_streaming_tool_parser()
 	} else {
-		cognition.StreamParser{
-			has_tools:          false
-			stream_tool_deltas: true
-		}
+		cognition.StreamParser{ has_tools: false, stream_tool_deltas: true }
 	}
+	parser.in_think = prompt.ends_with('<think>\n') || prompt.ends_with('<think>')
 	mut has_tools := false
 	mut stop_hit := false
 	mut matched_stop := ''

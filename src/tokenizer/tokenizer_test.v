@@ -82,6 +82,15 @@ fn test_chat_template_fixes() {
 		},
 	], true, false, '')
 	assert prompt.starts_with('<|im_start|>system\nBe concise.\n\n# Tools')
+	assert prompt.ends_with('<|im_start|>assistant\n<think>\n')
+
+	prompt_no_think := render_chat_prompt([
+		ChatMessage{
+			role:    'user'
+			content: 'Hi'
+		},
+	], []ChatTool{}, false, false, '')
+	assert prompt_no_think.ends_with('<|im_start|>assistant\n<think>\n\n</think>\n\n')
 
 	// Single-pass custom_template does NOT double-substitute `{{user}}` inside `sys_txt`.
 	custom := render_chat_prompt([

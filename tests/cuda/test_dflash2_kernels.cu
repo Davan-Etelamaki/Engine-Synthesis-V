@@ -29,6 +29,36 @@ extern "C" int es_dflash2_select_chain_f16(
     void* scratch_buf,
     es_stream_t stream);
 
+extern "C" int es_dflash2_select_chain_f16_mapped(
+    const void* logits_f16,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    const int32_t* root_tokens,
+    const int32_t* vocab_map,
+    int32_t* out_tokens,
+    float* out_probs,
+    float* out_sum_sq,
+    int bsz,
+    int block_size,
+    int short_vocab_size,
+    int full_vocab_size,
+    int selector_rank,
+    int top_k,
+    int has_root_row,
+    void* scratch_buf,
+    es_stream_t stream);
+
+extern "C" es_status_t es_dflash2_draft_lm_head_32k_f16(
+    const void* x_f16,
+    const int8_t* draft_w_i8,
+    const void* draft_scales_f16,
+    void* out_logits_f16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t draft_vocab_n,
+    es_stream_t stream);
+
 namespace {
 
 inline void fill_rand_bf16(std::vector<__nv_bfloat16>& v, Xorshift32& rng,
@@ -1187,6 +1217,440 @@ static void test_select_tree(Xorshift32& rng) {
     CUDA_CHECK(cudaFree(d_cnt));
 }
 
+static void test_select_chain_f16_mapped(Xorshift32& rng) {
+    const int bsz = 2;
+    const int block_size = 8;
+    const int n_draft = block_size - 1;
+    const int short_vocab = 4096;
+    const int full_vocab = 16384;
+    const int selector_rank = 256;
+    const int top_k = 16;
+
+    std::vector<int32_t> h_vmap((size_t)short_vocab);
+    std::vector<int32_t> h_vmap_bad((size_t)short_vocab);
+    for (int c = 0; c < short_vocab; ++c) {
+        h_vmap[(size_t)c] = (c * 3 + 1009) % full_vocab;
+        h_vmap_bad[(size_t)c] = (h_vmap[(size_t)c] + 1) % full_vocab;
+    }
+
+    std::vector<float> h_logits_f32((size_t)bsz * n_draft * short_vocab);
+    fill_rand_f32(h_logits_f32, rng, -5.0f, 5.0f);
+    for (int b = 0; b < bsz; ++b) {
+        for (int p = 0; p < n_draft; ++p) {
+            size_t base = ((size_t)b * n_draft + (size_t)p) * short_vocab;
+            for (int k = 0; k < top_k; ++k) {
+                int c = (b * 131 + p * 73 + k * 29 + 11) % short_vocab;
+                h_logits_f32[base + (size_t)c] = 8.0f - 0.15f * (float)k;
+            }
+        }
+    }
+
+    std::vector<half> h_logits_f16(h_logits_f32.size());
+    std::vector<float> h_logits_q(h_logits_f32.size());
+    for (size_t i = 0; i < h_logits_f32.size(); ++i) {
+        h_logits_f16[i] = __float2half_rn(h_logits_f32[i]);
+        h_logits_q[i] = __half2float(h_logits_f16[i]);
+    }
+
+    std::vector<__nv_bfloat16> h_proj((size_t)bsz * block_size * selector_rank);
+    std::vector<__nv_bfloat16> h_pred((size_t)full_vocab * selector_rank);
+    std::vector<__nv_bfloat16> h_succ((size_t)full_vocab * selector_rank);
+    fill_rand_bf16(h_proj, rng, -0.25f, 0.25f);
+    fill_rand_bf16(h_pred, rng, -0.25f, 0.25f);
+    fill_rand_bf16(h_succ, rng, -0.25f, 0.25f);
+
+    std::vector<int32_t> h_roots = {12345, 9876};
+
+    // CPU FP64 reference with vocab_map remap
+    std::vector<int32_t> ref_tok((size_t)bsz * n_draft);
+    std::vector<float> ref_prob((size_t)bsz * n_draft);
+    std::vector<float> ref_ssq((size_t)bsz * n_draft);
+    for (int b = 0; b < bsz; ++b) {
+        int32_t prev = h_roots[(size_t)b];
+        for (int p = 1; p < block_size; ++p) {
+            const float* row = h_logits_q.data() + ((size_t)b * n_draft + (size_t)(p - 1)) * short_vocab;
+            std::vector<float> tk_v;
+            std::vector<int32_t> tk_i;
+            float tail_lse = -std::numeric_limits<float>::infinity();
+            float tail_m = -std::numeric_limits<float>::infinity();
+            float tail_sum2 = 0.0f;
+            cpu_topk_and_tail(row, short_vocab, top_k, tk_v, tk_i, tail_lse, tail_m, tail_sum2);
+
+            const __nv_bfloat16* h_row = h_proj.data() + ((size_t)b * block_size + (size_t)p) * selector_rank;
+            const __nv_bfloat16* p_row = h_pred.data() + (size_t)prev * selector_rank;
+            std::vector<double> adj((size_t)top_k);
+            std::vector<int32_t> full_i((size_t)top_k);
+            double m_adj = (double)tail_lse;
+            int best_i = 0;
+            for (int i = 0; i < top_k; ++i) {
+                full_i[(size_t)i] = h_vmap[(size_t)tk_i[(size_t)i]];
+                const __nv_bfloat16* s_row = h_succ.data() + (size_t)full_i[(size_t)i] * selector_rank;
+                double delta = 0.0;
+                for (int r = 0; r < selector_rank; ++r) {
+                    delta += (double)bf16_to_f32(h_row[r]) * (double)bf16_to_f32(p_row[r]) * (double)bf16_to_f32(s_row[r]);
+                }
+                adj[(size_t)i] = (double)tk_v[(size_t)i] + delta;
+                if (adj[(size_t)i] > m_adj) m_adj = adj[(size_t)i];
+                if (cpu_is_better((float)adj[(size_t)i], full_i[(size_t)i], (float)adj[(size_t)best_i], full_i[(size_t)best_i])) {
+                    best_i = i;
+                }
+            }
+            double z = std::isfinite(tail_lse) ? std::exp((double)tail_lse - m_adj) : 0.0;
+            for (int i = 0; i < top_k; ++i) z += std::exp(adj[(size_t)i] - m_adj);
+            double sum_sq = 0.0;
+            double best_p = 0.0;
+            for (int i = 0; i < top_k; ++i) {
+                double pr = std::exp(adj[(size_t)i] - m_adj) / z;
+                sum_sq += pr * pr;
+                if (i == best_i) best_p = pr;
+            }
+            if (std::isfinite(tail_m) && tail_sum2 > 0.0f) {
+                double sc = std::exp((double)tail_m - m_adj) / z;
+                sum_sq += (double)tail_sum2 * sc * sc;
+            }
+            size_t out_off = (size_t)b * n_draft + (size_t)(p - 1);
+            ref_tok[out_off] = full_i[(size_t)best_i];
+            ref_prob[out_off] = (float)best_p;
+            ref_ssq[out_off] = (float)sum_sq;
+            prev = full_i[(size_t)best_i];
+        }
+    }
+
+    half* d_logits = nullptr;
+    __nv_bfloat16 *d_proj = nullptr, *d_pred = nullptr, *d_succ = nullptr;
+    int32_t *d_roots = nullptr, *d_vmap = nullptr, *d_tok = nullptr;
+    float *d_prob = nullptr, *d_ssq = nullptr;
+    void* d_scratch = nullptr;
+    const size_t scratch_bytes = (size_t)bsz * n_draft * 64 * 144;
+
+    CUDA_CHECK(cudaMalloc(&d_logits, h_logits_f16.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_proj, h_proj.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_pred, h_pred.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_succ, h_succ.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_roots, h_roots.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_vmap, h_vmap.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_tok, ref_tok.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_prob, ref_prob.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_ssq, ref_ssq.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_scratch, scratch_bytes));
+
+    CUDA_CHECK(cudaMemcpy(d_logits, h_logits_f16.data(), h_logits_f16.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_proj, h_proj.data(), h_proj.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pred, h_pred.data(), h_pred.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_succ, h_succ.data(), h_succ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_roots, h_roots.data(), h_roots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_vmap, h_vmap.data(), h_vmap.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_f16_mapped(
+        d_logits, d_proj, d_pred, d_succ, d_roots, d_vmap,
+        d_tok, d_prob, d_ssq,
+        bsz, block_size, short_vocab, full_vocab, selector_rank, top_k, 0, d_scratch, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<int32_t> got_tok(ref_tok.size());
+    std::vector<float> got_prob(ref_prob.size()), got_ssq(ref_ssq.size());
+    CUDA_CHECK(cudaMemcpy(got_tok.data(), d_tok, got_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_prob.data(), d_prob, got_prob.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_ssq.data(), d_ssq, got_ssq.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    int tok_mism = 0;
+    for (size_t i = 0; i < ref_tok.size(); ++i) {
+        if (got_tok[i] != ref_tok[i]) ++tok_mism;
+    }
+    ErrStats err_p = compute_err_f32(got_prob.data(), ref_prob.data(), ref_prob.size());
+    ErrStats err_s = compute_err_f32(got_ssq.data(), ref_ssq.data(), ref_ssq.size());
+    std::printf("[select_chain_f16_mapped V=%d->%d] tok_mism=%d prob_max_abs=%.6e ssq_max_abs=%.6e\n",
+                short_vocab, full_vocab, tok_mism, err_p.max_abs, err_s.max_abs);
+    if (tok_mism != 0 || err_p.max_abs >= 1e-6f || err_s.max_abs >= 1e-6f) {
+        std::fprintf(stderr, "FAIL: select_chain_f16_mapped mismatch\n");
+        std::exit(1);
+    }
+
+    // Sabotage arm: corrupt vocab_map and verify output tokens change
+    CUDA_CHECK(cudaMemcpy(d_vmap, h_vmap_bad.data(), h_vmap_bad.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_f16_mapped(
+        d_logits, d_proj, d_pred, d_succ, d_roots, d_vmap,
+        d_tok, d_prob, d_ssq,
+        bsz, block_size, short_vocab, full_vocab, selector_rank, top_k, 0, d_scratch, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<int32_t> bad_tok(ref_tok.size());
+    CUDA_CHECK(cudaMemcpy(bad_tok.data(), d_tok, bad_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    int sab_mism = 0;
+    for (size_t i = 0; i < ref_tok.size(); ++i) {
+        if (bad_tok[i] != ref_tok[i]) ++sab_mism;
+    }
+    std::printf("[select_chain_f16_mapped sabotage] changed_toks=%d/%zu\n", sab_mism, ref_tok.size());
+    if (sab_mism == 0) {
+        std::fprintf(stderr, "FAIL: select_chain_f16_mapped sabotage did not change output\n");
+        std::exit(1);
+    }
+
+    CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_proj));
+    CUDA_CHECK(cudaFree(d_pred));
+    CUDA_CHECK(cudaFree(d_succ));
+    CUDA_CHECK(cudaFree(d_roots));
+    CUDA_CHECK(cudaFree(d_vmap));
+    CUDA_CHECK(cudaFree(d_tok));
+    CUDA_CHECK(cudaFree(d_prob));
+    CUDA_CHECK(cudaFree(d_ssq));
+    CUDA_CHECK(cudaFree(d_scratch));
+}
+
+static void test_draft_lm_head_32k_f16(Xorshift32& rng) {
+    const int32_t rows = 7;
+    const int32_t k_dim = 512;
+    const int32_t draft_vocab_n = 1024;
+    const int32_t num_groups = k_dim / 128;
+
+    std::vector<half> h_x((size_t)rows * k_dim);
+    std::vector<int8_t> h_w((size_t)draft_vocab_n * k_dim);
+    std::vector<half> h_sc((size_t)draft_vocab_n * num_groups);
+    for (half& v : h_x) v = __float2half_rn(rng.next_f32(-1.0f, 1.0f));
+    for (int8_t& w : h_w) w = (int8_t)((int)(rng.next_u32() % 255u) - 127);
+    for (half& s : h_sc) s = __float2half_rn(rng.next_f32(0.01f, 0.05f));
+
+    // CPU reference matching per-128-elem x quantization + DP4A
+    std::vector<float> ref_out((size_t)rows * draft_vocab_n, 0.0f);
+    std::vector<int8_t> xq((size_t)rows * k_dim);
+    std::vector<float> xs((size_t)rows * num_groups);
+    for (int r = 0; r < rows; ++r) {
+        for (int g = 0; g < num_groups; ++g) {
+            float mx = 0.0f;
+            for (int j = 0; j < 128; ++j) {
+                float v = __half2float(h_x[(size_t)r * k_dim + g * 128 + j]);
+                mx = std::max(mx, std::fabs(v));
+            }
+            float sc = mx / 127.0f;
+            float inv = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
+            xs[(size_t)r * num_groups + g] = sc;
+            for (int j = 0; j < 128; ++j) {
+                float v = __half2float(h_x[(size_t)r * k_dim + g * 128 + j]);
+                int q = (int)std::nearbyintf(v * inv);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                xq[(size_t)r * k_dim + g * 128 + j] = (int8_t)q;
+            }
+        }
+    }
+    for (int r = 0; r < rows; ++r) {
+        for (int d = 0; d < draft_vocab_n; ++d) {
+            float acc = 0.0f;
+            for (int g = 0; g < num_groups; ++g) {
+                int32_t dp = 0;
+                for (int j = 0; j < 128; ++j) {
+                    dp += (int32_t)h_w[(size_t)d * k_dim + g * 128 + j] *
+                          (int32_t)xq[(size_t)r * k_dim + g * 128 + j];
+                }
+                acc += (float)dp * __half2float(h_sc[(size_t)d * num_groups + g]) * xs[(size_t)r * num_groups + g];
+            }
+            ref_out[(size_t)r * draft_vocab_n + d] = __half2float(__float2half_rn(acc));
+        }
+    }
+
+    half *d_x = nullptr, *d_sc = nullptr, *d_out = nullptr;
+    int8_t* d_w = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(int8_t)));
+    CUDA_CHECK(cudaMalloc(&d_sc, h_sc.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_out, ref_out.size() * sizeof(half)));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(int8_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(half), cudaMemcpyHostToDevice));
+
+    es_status_t st = es_dflash2_draft_lm_head_32k_f16(d_x, d_w, d_sc, d_out, rows, k_dim, draft_vocab_n, nullptr);
+    if (st != ES_OK) {
+        std::fprintf(stderr, "FAIL: es_dflash2_draft_lm_head_32k_f16 rc=%d\n", (int)st);
+        std::exit(1);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<half> got_h(ref_out.size());
+    std::vector<float> got_f(ref_out.size());
+    CUDA_CHECK(cudaMemcpy(got_h.data(), d_out, got_h.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < got_h.size(); ++i) got_f[i] = __half2float(got_h[i]);
+    ErrStats err = compute_err_f32(got_f.data(), ref_out.data(), ref_out.size());
+    std::printf("[draft_lm_head_32k_f16 R=%d K=%d V=%d] max_abs=%.6e rel=%.6e\n",
+                rows, k_dim, draft_vocab_n, err.max_abs, err.rel_l2);
+    if (err.max_abs > 1e-2f) {
+        std::fprintf(stderr, "FAIL: draft_lm_head_32k_f16 mismatch\n");
+        std::exit(1);
+    }
+
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_w));
+    CUDA_CHECK(cudaFree(d_sc));
+    CUDA_CHECK(cudaFree(d_out));
+}
+
+void test_bidir_sliding_attn_long_ctx_and_prefix_poison(Xorshift32& rng) {
+    // 1) Prefix-hit partial ring with all 2008 non-active slots poisoned with NaN
+    const int bsz = 1, block_size = 8, num_q_heads = 20, num_kv_heads = 4, head_dim = 128, ring_cap = 2048;
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const float rope_theta = 10000.0f, rms_eps = 1e-6f;
+    const double scale = 1.0 / std::sqrt((double)head_dim);
+
+    std::vector<__nv_bfloat16> h_q((size_t)block_size * num_q_heads * head_dim);
+    std::vector<__nv_bfloat16> h_kb((size_t)block_size * num_kv_heads * head_dim);
+    std::vector<__nv_bfloat16> h_vb((size_t)block_size * num_kv_heads * head_dim);
+    std::vector<__nv_bfloat16> h_kr((size_t)ring_cap * num_kv_heads * head_dim, __float2bfloat16(NAN));
+    std::vector<__nv_bfloat16> h_vr((size_t)ring_cap * num_kv_heads * head_dim, __float2bfloat16(NAN));
+    std::vector<__nv_bfloat16> h_qw(head_dim), h_kw(head_dim);
+    fill_rand_bf16(h_q, rng, -0.6f, 0.6f);
+    fill_rand_bf16(h_kb, rng, -0.6f, 0.6f);
+    fill_rand_bf16(h_vb, rng, -0.6f, 0.6f);
+    fill_rand_bf16(h_qw, rng, 0.7f, 1.3f);
+    fill_rand_bf16(h_kw, rng, 0.7f, 1.3f);
+
+    const int pos0 = 5040, eff_ctx_p = 40;
+    for (int idx = 0; idx < eff_ctx_p; ++idx) {
+        int p = (int)(((int64_t)pos0 - eff_ctx_p + idx) % ring_cap);
+        for (int kvh = 0; kvh < num_kv_heads; ++kvh) {
+            for (int d = 0; d < head_dim; ++d) {
+                size_t off = ((size_t)p * num_kv_heads + kvh) * head_dim + d;
+                h_kr[off] = __float2bfloat16(rng.next_f32(-0.5f, 0.5f));
+                h_vr[off] = __float2bfloat16(rng.next_f32(-0.5f, 0.5f));
+            }
+        }
+    }
+
+    __nv_bfloat16 *d_q = nullptr, *d_kb = nullptr, *d_vb = nullptr, *d_kr = nullptr, *d_vr = nullptr;
+    __nv_bfloat16 *d_qw = nullptr, *d_kw = nullptr, *d_out = nullptr;
+    int32_t *d_slots = nullptr, *d_ctx = nullptr, *d_bpos = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_kb, h_kb.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_vb, h_vb.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_kr, h_kr.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_vr, h_vr.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_qw, h_qw.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_kw, h_kw.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_out, h_q.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_slots, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_ctx, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_bpos, sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kb, h_kb.data(), h_kb.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_vb, h_vb.data(), h_vb.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kr, h_kr.data(), h_kr.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_vr, h_vr.data(), h_vr.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_qw, h_qw.data(), h_qw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_kw, h_kw.data(), h_kw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    int32_t h_s = 0, h_c = eff_ctx_p, h_p = pos0;
+    CUDA_CHECK(cudaMemcpy(d_slots, &h_s, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ctx, &h_c, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_bpos, &h_p, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK((cudaError_t)es_dflash2_bidir_sliding_attn_bf16(
+        d_q, d_kb, d_vb, d_kr, d_vr, d_qw, d_kw, d_slots, d_ctx, d_bpos, d_out,
+        bsz, block_size, num_q_heads, num_kv_heads, head_dim, ring_cap, rope_theta, rms_eps, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> h_out(h_q.size());
+    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    float max_abs_p = 0.0f;
+    int nonfinite = 0;
+    for (int qt = 0; qt < block_size; ++qt) {
+        for (int qh = 0; qh < num_q_heads; ++qh) {
+            int kvh = qh / gqa_ratio;
+            std::vector<float> qv(head_dim);
+            size_t q_off = ((size_t)qt * num_q_heads + qh) * head_dim;
+            for (int d = 0; d < head_dim; ++d) qv[d] = __bfloat162float(h_q[q_off + d]);
+            cpu_rmsnorm_rope(qv, h_qw.data(), head_dim, pos0 + qt, rope_theta, rms_eps);
+            std::vector<double> scores(eff_ctx_p + block_size);
+            double smax = -1e30;
+            for (int idx = 0; idx < eff_ctx_p; ++idx) {
+                int p = (int)(((int64_t)pos0 - eff_ctx_p + idx) % ring_cap);
+                size_t kv_off = ((size_t)p * num_kv_heads + kvh) * head_dim;
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += (double)qv[d] * (double)__bfloat162float(h_kr[kv_off + d]);
+                scores[idx] = dot * scale;
+                smax = std::max(smax, scores[idx]);
+            }
+            for (int kt = 0; kt < block_size; ++kt) {
+                std::vector<float> kv(head_dim);
+                size_t kv_off = ((size_t)kt * num_kv_heads + kvh) * head_dim;
+                for (int d = 0; d < head_dim; ++d) kv[d] = __bfloat162float(h_kb[kv_off + d]);
+                cpu_rmsnorm_rope(kv, h_kw.data(), head_dim, pos0 + kt, rope_theta, rms_eps);
+                double dot = 0.0;
+                for (int d = 0; d < head_dim; ++d) dot += (double)qv[d] * (double)kv[d];
+                scores[eff_ctx_p + kt] = dot * scale;
+                smax = std::max(smax, scores[eff_ctx_p + kt]);
+            }
+            double denom = 0.0;
+            std::vector<double> acc(head_dim, 0.0);
+            for (int idx = 0; idx < eff_ctx_p; ++idx) {
+                double w = std::exp(scores[idx] - smax);
+                denom += w;
+                int p = (int)(((int64_t)pos0 - eff_ctx_p + idx) % ring_cap);
+                size_t kv_off = ((size_t)p * num_kv_heads + kvh) * head_dim;
+                for (int d = 0; d < head_dim; ++d) acc[d] += w * (double)__bfloat162float(h_vr[kv_off + d]);
+            }
+            for (int kt = 0; kt < block_size; ++kt) {
+                double w = std::exp(scores[eff_ctx_p + kt] - smax);
+                denom += w;
+                size_t kv_off = ((size_t)kt * num_kv_heads + kvh) * head_dim;
+                for (int d = 0; d < head_dim; ++d) acc[d] += w * (double)__bfloat162float(h_vb[kv_off + d]);
+            }
+            for (int d = 0; d < head_dim; ++d) {
+                float gv = __bfloat162float(h_out[q_off + d]);
+                if (!std::isfinite(gv)) ++nonfinite;
+                max_abs_p = std::max(max_abs_p, std::fabs(gv - (float)(acc[d] / denom)));
+            }
+        }
+    }
+    std::printf("[bidir_sliding_attn_prefix_nan_poison] pos0=%d eff_ctx=%d nonfinite=%d max_abs=%.6f\n",
+                pos0, eff_ctx_p, nonfinite, max_abs_p);
+    if (nonfinite != 0 || max_abs_p > 2e-2f) {
+        std::fprintf(stderr, "FAIL: prefix NaN-poison safety failed\n");
+        std::exit(1);
+    }
+
+    // 2) Full long-context eff_ctx=2048 latency benchmark (Workstation shape: 20Q/4KV/HD=128/BS=8)
+    fill_rand_bf16(h_kr, rng, -0.5f, 0.5f);
+    fill_rand_bf16(h_vr, rng, -0.5f, 0.5f);
+    CUDA_CHECK(cudaMemcpy(d_kr, h_kr.data(), h_kr.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_vr, h_vr.data(), h_vr.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    h_c = ring_cap;
+    h_p = 3000;
+    CUDA_CHECK(cudaMemcpy(d_ctx, &h_c, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_bpos, &h_p, sizeof(int32_t), cudaMemcpyHostToDevice));
+    for (int i = 0; i < 5; ++i) {
+        CUDA_CHECK((cudaError_t)es_dflash2_bidir_sliding_attn_bf16(
+            d_q, d_kb, d_vb, d_kr, d_vr, d_qw, d_kw, d_slots, d_ctx, d_bpos, d_out,
+            bsz, block_size, num_q_heads, num_kv_heads, head_dim, ring_cap, rope_theta, rms_eps, nullptr));
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    CUDA_CHECK(cudaEventRecord(ev0));
+    const int iters = 50;
+    for (int i = 0; i < iters; ++i) {
+        CUDA_CHECK((cudaError_t)es_dflash2_bidir_sliding_attn_bf16(
+            d_q, d_kb, d_vb, d_kr, d_vr, d_qw, d_kw, d_slots, d_ctx, d_bpos, d_out,
+            bsz, block_size, num_q_heads, num_kv_heads, head_dim, ring_cap, rope_theta, rms_eps, nullptr));
+    }
+    CUDA_CHECK(cudaEventRecord(ev1));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+    std::printf("[bidir_sliding_attn_ctx2048_bench] 20Q/4KV/HD=128/BS=8 ctx=2048 latency=%.1f us/layer (5 layers=%.1f us)\n",
+                (ms * 1000.0f) / iters, (ms * 5000.0f) / iters);
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_kb));
+    CUDA_CHECK(cudaFree(d_vb));
+    CUDA_CHECK(cudaFree(d_kr));
+    CUDA_CHECK(cudaFree(d_vr));
+    CUDA_CHECK(cudaFree(d_qw));
+    CUDA_CHECK(cudaFree(d_kw));
+    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaFree(d_slots));
+    CUDA_CHECK(cudaFree(d_ctx));
+    CUDA_CHECK(cudaFree(d_bpos));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1201,7 +1665,10 @@ int main(int argc, char** argv) {
     test_kv_ring_append(rng);
     test_bidir_sliding_attn(rng);
     test_bidir_sliding_attn_phase_a_race(rng);
+    test_bidir_sliding_attn_long_ctx_and_prefix_poison(rng);
     test_select_chain(rng);
+    test_select_chain_f16_mapped(rng);
+    test_draft_lm_head_32k_f16(rng);
     test_select_tree(rng);
 
     std::printf("ALL DFLASH2 KERNEL TESTS PASSED%s\n", bench ? " (bench mode)" : "");

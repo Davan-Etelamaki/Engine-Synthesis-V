@@ -996,5 +996,7 @@ fn test_ffi_remaining_abi_and_error_paths() {
 	assert specache_pack_k_2bit(n, n, n, 0, 1, 64, s) != -999
 	assert specache_score_pages_2bit(n, n, n, n, 0, 1, 1, 64, s) != -999
 	assert rope_mrope_3d_yarn_f16(n, n, n, n, n, 0, 1, 1, 64, 64, 16, 8, 8, 10000.0, 1.0, 1.0, 32.0, 1.0, 4096, s) != -999
+	assert dflash2_select_chain_f16_mapped(n, n, n, n, n, n, n, n, n, 0, 2, 32, 64, 16, 4, 0, n, s) != -999
+	assert dflash2_draft_lm_head_32k_f16(n, n, n, n, 0, 128, 32, s) != -999
 	}
 }

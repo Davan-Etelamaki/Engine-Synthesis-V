@@ -58,7 +58,7 @@ void moe_ballot_dn_det_reduce_f32_kernel(
 
 static std::atomic<int32_t> g_moe_ballot_verify_enabled{0};
 
-constexpr int32_t MOE_BALLOT_MAX_SLOTS = 96;
+constexpr int32_t MOE_BALLOT_MAX_SLOTS = 128;
 
 __device__ __forceinline__ bool moe_ballot_claim_slots(
     const int32_t* __restrict__ d_expert_ids,
@@ -77,6 +77,7 @@ __device__ __forceinline__ bool moe_ballot_claim_slots(
     uint32_t m0 = 0u;
     uint32_t m1 = 0u;
     uint32_t m2 = 0u;
+    uint32_t m3 = 0u;
     {
         const int s0 = lane;
         const bool eq0 = (s0 < total_slots) && (d_expert_ids[s0] == my_eid) && (d_weights[s0] != 0.0f);
@@ -91,12 +92,18 @@ __device__ __forceinline__ bool moe_ballot_claim_slots(
             const bool eq2 = (s2 < total_slots) && (d_expert_ids[s2] == my_eid) && (d_weights[s2] != 0.0f);
             m2 = __ballot_sync(0xffffffffu, eq2);
         }
+        if (total_slots > 96) {
+            const int s3 = lane + 96;
+            const bool eq3 = (s3 < total_slots) && (d_expert_ids[s3] == my_eid) && (d_weights[s3] != 0.0f);
+            m3 = __ballot_sync(0xffffffffu, eq3);
+        }
     }
 
     const int32_t first_slot =
         m0 ? (__ffs((int)m0) - 1)
            : (m1 ? (32 + __ffs((int)m1) - 1)
-                 : (m2 ? (64 + __ffs((int)m2) - 1) : -1));
+                 : (m2 ? (64 + __ffs((int)m2) - 1)
+                       : (m3 ? (96 + __ffs((int)m3) - 1) : -1)));
     if (first_slot != my_slot) return false;
 
     if (threadIdx.x == 0) {
@@ -117,6 +124,12 @@ __device__ __forceinline__ bool moe_ballot_claim_slots(
         while (w) {
             int b = __ffs((int)w) - 1;
             sh_slots[cnt++] = 64 + b;
+            w &= (w - 1u);
+        }
+        w = m3;
+        while (w) {
+            int b = __ffs((int)w) - 1;
+            sh_slots[cnt++] = 96 + b;
             w &= (w - 1u);
         }
         sh_cnt = cnt;
@@ -1327,6 +1340,7 @@ cudaError_t launch_moe_ballot_gu(
     half* act_buf, int32_t rows, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
     const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw)
 {
+    if (rows * top_k > MOE_BALLOT_MAX_SLOTS) return cudaErrorInvalidValue;
     switch (cb) {
         case 0: return launch_moe_ballot_gu_cb<0, 4>(bits, stream, hidden_f16, d_expert_ids, d_weights, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, rows, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw);
         case 1: return launch_moe_ballot_gu_cb<1, 4>(bits, stream, hidden_f16, d_expert_ids, d_weights, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, rows, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw);
@@ -1342,6 +1356,7 @@ cudaError_t launch_moe_ballot_dn(
     float* d_out_f32, int32_t rows, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
     const uint8_t* d_down_bpw, half* fused_out_f16, int* done_counters, float* det_partials)
 {
+    if (rows * top_k > MOE_BALLOT_MAX_SLOTS) return cudaErrorInvalidValue;
     const int32_t dn_nchunks = (hidden_dim + 127) >> 7;
     const size_t need_det = (size_t)rows * (size_t)dn_nchunks * (size_t)top_k * 128u;
     if (det_partials == nullptr) {

@@ -2125,7 +2125,7 @@ static cudaError_t launch_moe_exl3_mixed_cb(
                            ws.cap_out_f32 >= out_elems &&
                            ws.counts != nullptr &&
                            ws.out_f32 != nullptr);
-    if (rows >= 12 && (!is_capturing || ws_ready)) {
+    if ((rows >= 9 || (rows >= 2 && total_pairs > 128)) && (!is_capturing || ws_ready)) {
         if (!ws_ready) {
             err = ws.ensure_group(total_pairs, stream);
             if (err != cudaSuccess) return err;
@@ -2242,7 +2242,7 @@ static cudaError_t launch_moe_exl3_mixed_cb(
     }
 
     if (es_get_moe_ballot_verify_enabled() &&
-        rows >= 2 && rows <= 8 && total_pairs <= 96 &&
+        rows >= 2 && rows <= 12 && total_pairs <= 128 &&
         out_elems <= MOE_DECODE_OUT_F32_CAP) {
         float* d_out_f32 = nullptr;
         int* d_done = nullptr;

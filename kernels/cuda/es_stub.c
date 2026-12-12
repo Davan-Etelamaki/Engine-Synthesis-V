@@ -3170,6 +3170,31 @@ int es_dflash2_select_chain_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
+int es_dflash2_select_chain_f16_mapped(
+    const void* logits_f16, const void* proj_hidden,
+    const void* pred_cb, const void* succ_cb,
+    const int32_t* root_tokens, const int32_t* vocab_map,
+    int32_t* out_tokens, float* out_probs, float* out_sum_sq,
+    int bsz, int block_size, int short_vocab_size, int full_vocab_size,
+    int selector_rank, int top_k, int has_root_row, void* scratch_buf,
+    es_stream_t stream) {
+    (void)logits_f16; (void)proj_hidden; (void)pred_cb; (void)succ_cb;
+    (void)root_tokens; (void)vocab_map; (void)out_tokens; (void)out_probs;
+    (void)out_sum_sq; (void)bsz; (void)block_size; (void)short_vocab_size;
+    (void)full_vocab_size; (void)selector_rank; (void)top_k; (void)has_root_row;
+    (void)scratch_buf; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_dflash2_draft_lm_head_32k_f16(
+    const void* x_f16, const int8_t* draft_w_i8,
+    const void* draft_scales_f16, void* out_logits_f16,
+    int32_t rows, int32_t k_dim, int32_t draft_vocab_n, es_stream_t stream) {
+    (void)x_f16; (void)draft_w_i8; (void)draft_scales_f16; (void)out_logits_f16;
+    (void)rows; (void)k_dim; (void)draft_vocab_n; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 int es_dflash2_select_tree_bf16(
     const float* logits_f32, const void* proj_hidden,
     const void* pred_cb, const void* succ_cb,

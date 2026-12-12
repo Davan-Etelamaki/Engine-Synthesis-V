@@ -550,3 +550,27 @@ fn test_reset_dflash2_kv_safe_noop() {
 	m.reset_dflash2_kv(0)
 	assert !m.dflash.loaded
 }
+
+fn test_dflash2_draft_vocab_map_state_and_fallback() {
+	mut d := model.DFlashDrafter{}
+	mut dummy_map := [i32(10), 20, 30, 40]
+	d.set_draft_vocab_map(32768, unsafe { &i32(dummy_map.data) })
+	assert d.draft_short_vocab == 32768
+	assert d.draft_vocab_map == unsafe { &i32(dummy_map.data) }
+
+	// Changing short_vocab invalidates cached bsz=1 graph state so it re-captures cleanly.
+	d.graph_bsz1_ready = true
+	d.graph_bsz1_warmed = true
+	d.graph_bsz1_short_vocab = 32768
+	d.set_draft_vocab_map(0, unsafe { nil })
+	assert d.draft_short_vocab == 0
+	assert d.draft_vocab_map == unsafe { nil }
+	assert !d.graph_bsz1_ready
+	assert !d.graph_bsz1_warmed
+
+	// Keeping the same short_vocab preserves graph readiness.
+	d.graph_bsz1_ready = true
+	d.graph_bsz1_short_vocab = 0
+	d.set_draft_vocab_map(0, unsafe { nil })
+	assert d.graph_bsz1_ready
+}

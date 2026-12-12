@@ -271,7 +271,7 @@ fn test_anthropic_messages_non_stream_stop_reasons_and_thinking_and_tools() {
 			finish_reason:     'stop'
 		}
 	})
-	r4 := h4.handle(cov_post('/v1/messages', '{"model":"test-model","messages":[{"role":"user","content":"Lookup 42"}]}'))
+	r4 := h4.handle(cov_post('/v1/messages', '{"model":"test-model","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Lookup 42"}]}'))
 	assert r4.status_code == 200
 	m4 := decode_json_object(r4.body) or { panic('${err}') }
 	assert (m4['stop_reason'] or { json2.Any('') }).str() == 'tool_use'
@@ -1829,14 +1829,14 @@ fn test_logprobs_bytes_top_logprobs_echo_and_cache_accounting() {
 	_, mut h := cov_new_handler(cov_p0_mock_infer)
 
 	// 1. /v1/chat/completions non-streaming with logprobs + top_logprobs
-	r_chat := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
+	r_chat := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
 	assert r_chat.status_code == 200
 	assert r_chat.body.contains('"prompt_tokens_details":{"cached_tokens":')
 	assert r_chat.body.contains('"bytes":[') && !r_chat.body.contains('"bytes":null')
 	assert r_chat.body.contains('"top_logprobs":[{')
 
 	// 2. /v1/chat/completions streaming with logprobs + top_logprobs
-	r_chat_s := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
+	r_chat_s := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model","enable_thinking":false,"stream":true,"messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":2}'))
 	assert r_chat_s.status_code == 200
 	assert r_chat_s.body.contains('"logprobs":{"content":[')
 	assert r_chat_s.body.contains('"prompt_tokens_details":{"cached_tokens":')
@@ -2177,13 +2177,13 @@ fn test_d1_09_responses_encrypted_reasoning_namespace_and_custom_tools() {
 			finish_reason:     'stop'
 		}
 	})
-	r_ct := h_ct.handle(cov_post('/v1/responses', '{"model":"test-model","input":"patch it","tools":[{"type":"custom","name":"apply_patch","description":"Patch tool"}]}'))
+	r_ct := h_ct.handle(cov_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"input":"patch it","tools":[{"type":"custom","name":"apply_patch","description":"Patch tool"}]}'))
 	assert r_ct.status_code == 200
 	assert r_ct.body.contains('"type":"custom_tool_call"')
 	assert r_ct.body.contains('"name":"apply_patch"')
 	assert r_ct.body.contains('"input":"*** Begin Patch"')
 
-	r_ct_sse := h_ct.handle(cov_post('/v1/responses', '{"model":"test-model","stream":true,"input":"patch it","tools":[{"type":"custom","name":"apply_patch"}]}'))
+	r_ct_sse := h_ct.handle(cov_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"stream":true,"input":"patch it","tools":[{"type":"custom","name":"apply_patch"}]}'))
 	assert r_ct_sse.status_code == 200
 	assert r_ct_sse.body.contains('event: response.custom_tool_call_input.delta')
 	assert r_ct_sse.body.contains('event: response.custom_tool_call_input.done')
@@ -2625,7 +2625,7 @@ fn test_d1_24_extensions_harness_proxy_and_400_enum_learning() {
 	assert r_lr.status_code == 200 && r_lr.body.contains('"low"') && r_lr.body.contains('"high"')
 
 	// 4. Live /v1/chat/completions wiring for D3-15 (DSML auto-translation) + D3-16 (-consensus Quorum-2 + audit header)
-	r_chat := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model-consensus","messages":[{"role":"user","content":"weather"}]}'))
+	r_chat := h.handle(cov_post('/v1/chat/completions', '{"model":"test-model-consensus","enable_thinking":false,"messages":[{"role":"user","content":"weather"}]}'))
 	assert r_chat.status_code == 200
 	assert r_chat.body.contains('"get_weather"') && r_chat.body.contains('Berlin')
 	assert (r_chat.header.get_custom('X-ESV-Quorum-Reached') or { '' }) == 'true'
@@ -2860,7 +2860,7 @@ fn test_responses_streaming_incremental_tool_call_deltas_and_schema_coercion() {
 			finish_reason:     'stop'
 		}
 	})
-	body := '{"model":"test-model","stream":true,"input":"write demo","tools":[{"type":"function","name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}}}}]}'
+	body := '{"model":"test-model","enable_thinking":false,"stream":true,"input":"write demo","tools":[{"type":"function","name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}}}}]}'
 	r := h.handle(cov_post('/v1/responses', body))
 	assert r.status_code == 200
 	assert r.body.contains('response.output_item.added')

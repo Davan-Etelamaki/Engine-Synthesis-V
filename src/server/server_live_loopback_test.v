@@ -226,13 +226,13 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	assert toks.len > 0
 
 	// 4. POST /v1/messages (non-stream + stream SSE)
-	st_a, _, body_a := lb_http_post(srv.addr, '/v1/messages', '{"model":"loopback-model","messages":[{"role":"user","content":"Hi"}]}')
+	st_a, _, body_a := lb_http_post(srv.addr, '/v1/messages', '{"model":"loopback-model","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Hi"}]}')
 	assert st_a == 200, 'POST /v1/messages failed: ${st_a} ${body_a}'
 	ma := decode_json_object(body_a) or { panic('bad /v1/messages json: ${err}') }
 	assert (ma['type'] or { json2.Any('') }).str() == 'message'
 	assert body_a.contains('Yes indeed')
 
-	st_as, hdr_as, body_as := lb_http_post(srv.addr, '/v1/messages', '{"model":"loopback-model","stream":true,"messages":[{"role":"user","content":"Hi"}]}')
+	st_as, hdr_as, body_as := lb_http_post(srv.addr, '/v1/messages', '{"model":"loopback-model","thinking":{"type":"disabled"},"stream":true,"messages":[{"role":"user","content":"Hi"}]}')
 	assert st_as == 200
 	assert hdr_as.to_lower().contains('text/event-stream')
 	assert hdr_as.to_lower().contains('transfer-encoding: chunked')
@@ -243,7 +243,7 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	assert sse_a.contains('event: message_stop\n')
 
 	// 5. POST /v1/responses (non-stream + GET + stream SSE + DELETE)
-	st_r, _, body_r := lb_http_post(srv.addr, '/v1/responses', '{"model":"loopback-model","input":"Hello","store":true}')
+	st_r, _, body_r := lb_http_post(srv.addr, '/v1/responses', '{"model":"loopback-model","enable_thinking":false,"input":"Hello","store":true}')
 	assert st_r == 200, 'POST /v1/responses failed: ${st_r} ${body_r}'
 	mr := decode_json_object(body_r) or { panic('bad /v1/responses json: ${err}') }
 	resp_id := (mr['id'] or { json2.Any('') }).str()
@@ -253,7 +253,7 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	st_rg, _, body_rg := lb_http_get(srv.addr, '/v1/responses/${resp_id}')
 	assert st_rg == 200 && body_rg.contains(resp_id)
 
-	st_rs, hdr_rs, body_rs := lb_http_post(srv.addr, '/v1/responses', '{"model":"loopback-model","previous_response_id":${jstr(resp_id)},"input":"Follow-up","stream":true}')
+	st_rs, hdr_rs, body_rs := lb_http_post(srv.addr, '/v1/responses', '{"model":"loopback-model","enable_thinking":false,"previous_response_id":${jstr(resp_id)},"input":"Follow-up","stream":true}')
 	assert st_rs == 200
 	assert hdr_rs.to_lower().contains('text/event-stream')
 	sse_r := lb_decode_chunked_body(body_rs)
@@ -347,7 +347,7 @@ fn test_live_tcp_loopback_websocket_upgrade_and_frames() {
 	assert op_pong == 0x0a && pay_pong.bytestr() == 'ping-check'
 
 	// 2. Send masked response.create text frame -> expect response.created .. response.completed
-	ws_msg := '{"type":"response.create","stream_id":"lane-1","model":"loopback-model","input":"Hello over WS"}'
+	ws_msg := '{"type":"response.create","stream_id":"lane-1","model":"loopback-model","enable_thinking":false,"input":"Hello over WS"}'
 	cli.write(lb_ws_encode_client_frame(0x01, ws_msg.bytes())) or { panic('${err}') }
 
 	mut seen_created := false

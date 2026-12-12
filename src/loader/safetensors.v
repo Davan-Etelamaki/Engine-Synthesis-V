@@ -1984,9 +1984,9 @@ pub fn (mut pt PleTable) ple_stage_raw_bf16_range(all_row_ids []i64, dst_bf16 &u
 					abs_off := pt.data_offset + pt.shards[s_idx].offset + u64(local) * u64(pt.row_bytes)
 					if abs_off + u64(copy_bytes) <= pt.mmap_len {
 						src_ptr = unsafe { voidptr(u64(pt.mmap_ptr) + abs_off) }
-						C.__builtin_prefetch(src_ptr, 0, 0)
-						if copy_bytes > 64 {
-							C.__builtin_prefetch(unsafe { voidptr(u64(src_ptr) + 64) }, 0, 0)
+						$if !tinyc {
+							C.__builtin_prefetch(src_ptr, 0, 0)
+							if copy_bytes > 64 { C.__builtin_prefetch(unsafe { voidptr(u64(src_ptr) + 64) }, 0, 0) }
 						}
 					}
 				}
@@ -2055,9 +2055,9 @@ pub fn (mut pt PleTable) ple_stage_raw_bf16_range(all_row_ids []i64, dst_bf16 &u
 						if abs_off + u64(copy_bytes) <= pt.mmap_len {
 							p := unsafe { voidptr(u64(pt.mmap_ptr) + abs_off) }
 							srcs[idx] = p
-							C.__builtin_prefetch(p, 0, 0)
-							if copy_bytes > 64 {
-								C.__builtin_prefetch(unsafe { voidptr(u64(p) + 64) }, 0, 0)
+							$if !tinyc {
+								C.__builtin_prefetch(p, 0, 0)
+								if copy_bytes > 64 { C.__builtin_prefetch(unsafe { voidptr(u64(p) + 64) }, 0, 0) }
 							}
 						}
 					}

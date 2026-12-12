@@ -343,7 +343,7 @@ fn test_responses_function_call_and_output_multiturn() {
 	})
 
 	// Turn 1: model emits function_call
-	req1 := '{"model":"test-model","input":"Weather in Paris?","store":true,"tools":[{"type":"function","name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}'
+	req1 := '{"model":"test-model","enable_thinking":false,"input":"Weather in Paris?","store":true,"tools":[{"type":"function","name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]}'
 	r1 := h.handle(adv_post('/v1/responses', req1))
 	assert r1.status_code == 200, 'turn 1 failed: ${r1.status_code} ${r1.body}'
 	m1 := decode_json_object(r1.body) or { panic('bad json: ${err}') }
@@ -363,7 +363,7 @@ fn test_responses_function_call_and_output_multiturn() {
 	assert fc_call_id.len > 0, 'turn 1 must emit function_call item with call_id: ${r1.body}'
 
 	// Turn 2: continuation via previous_response_id + function_call_output
-	req2 := '{"model":"test-model","previous_response_id":${jstr(resp1_id)},"input":[{"type":"function_call_output","call_id":${jstr(fc_call_id)},"output":"{\\"temp_c\\":22}"}]}'
+	req2 := '{"model":"test-model","enable_thinking":false,"previous_response_id":${jstr(resp1_id)},"input":[{"type":"function_call_output","call_id":${jstr(fc_call_id)},"output":"{\\"temp_c\\":22}"}]}'
 	r2 := h.handle(adv_post('/v1/responses', req2))
 	assert r2.status_code == 200, 'turn 2 failed: ${r2.status_code} ${r2.body}'
 	m2 := decode_json_object(r2.body) or { panic('bad json: ${err}') }
@@ -377,7 +377,7 @@ fn test_responses_function_call_and_output_multiturn() {
 	assert seen_prompts[1].contains('temp_c')
 
 	// Turn 3: explicit stateless function_call + function_call_output array
-	req3 := '{"model":"test-model","input":[{"role":"user","content":"Check Lyon"},{"type":"function_call","call_id":"call_manual_1","name":"get_weather","arguments":"{\\"city\\":\\"Lyon\\"}"},{"type":"function_call_output","call_id":"call_manual_1","output":"sunny"}]}'
+	req3 := '{"model":"test-model","enable_thinking":false,"input":[{"role":"user","content":"Check Lyon"},{"type":"function_call","call_id":"call_manual_1","name":"get_weather","arguments":"{\\"city\\":\\"Lyon\\"}"},{"type":"function_call_output","call_id":"call_manual_1","output":"sunny"}]}'
 	r3 := h.handle(adv_post('/v1/responses', req3))
 	assert r3.status_code == 200, 'stateless continuation failed: ${r3.status_code} ${r3.body}'
 	assert seen_prompts.len == 3
@@ -407,7 +407,7 @@ fn test_responses_max_output_tokens_incomplete() {
 	})
 
 	// Non-streaming incomplete
-	r := h.handle(adv_post('/v1/responses', '{"model":"test-model","input":"write a poem","max_output_tokens":3}'))
+	r := h.handle(adv_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"input":"write a poem","max_output_tokens":3}'))
 	assert r.status_code == 200, 'expected 200, got ${r.status_code}: ${r.body}'
 	m := decode_json_object(r.body) or { panic('bad json: ${err}') }
 	assert (m['status'] or { json2.Any('') }).str() == 'incomplete', 'expected incomplete status: ${r.body}'
@@ -415,7 +415,7 @@ fn test_responses_max_output_tokens_incomplete() {
 	assert (inc['reason'] or { json2.Any('') }).str() == 'max_output_tokens'
 
 	// Streaming incomplete
-	rs := h.handle(adv_post('/v1/responses', '{"model":"test-model","input":"write a poem","max_output_tokens":3,"stream":true}'))
+	rs := h.handle(adv_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"input":"write a poem","max_output_tokens":3,"stream":true}'))
 	assert rs.status_code == 200
 	assert rs.body.contains('event: response.created\n')
 	assert rs.body.contains('event: response.in_progress\n')
@@ -438,7 +438,7 @@ fn test_responses_streaming_sse_lifecycle() {
 		}
 	})
 
-	r := h.handle(adv_post('/v1/responses', '{"model":"test-model","input":"greet","stream":true}'))
+	r := h.handle(adv_post('/v1/responses', '{"model":"test-model","enable_thinking":false,"input":"greet","stream":true}'))
 	assert r.status_code == 200
 	assert (r.header.get(.content_type) or { '' }).contains('text/event-stream')
 
@@ -484,7 +484,7 @@ fn test_responses_streaming_sse_lifecycle() {
 	}
 
 	// Also verify over live loopback TCP (stream_responses_map)
-	body := '{"model":"test-model","input":"greet","stream":true}'
+	body := '{"model":"test-model","enable_thinking":false,"input":"greet","stream":true}'
 	raw_req := 'POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
 	raw_resp := adv_send_raw_http1(mut h, raw_req, false)
 	assert raw_resp.starts_with('HTTP/1.1 200 OK')
@@ -905,4 +905,50 @@ fn test_transport_malformed_percent_encoding_and_path_traversal() {
 		url:    '/admin/app.js'
 	})
 	assert r_ok2.status_code == 200
+}
+
+fn test_loopback_sse_streaming_thinking_all_three_endpoints() {
+	// Model starts directly inside `<think>` (no opening `<think>` token), emits reasoning, closes `</think>`, then emits content.
+	_, mut h := adv_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+		return InferenceResult{
+			chunks:            ['step one, ', 'step two', '</think>', 'Final ', 'answer']
+			completion_tokens: 5
+			finish_reason:     'stop'
+		}
+	})
+
+	// 1. /v1/chat/completions (default enable_thinking=true)
+	chat_body := '{"model":"test-model","stream":true,"messages":[{"role":"user","content":"Solve"}]}'
+	chat_raw := 'POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${chat_body.len}\r\nConnection: close\r\n\r\n${chat_body}'
+	chat_resp := adv_send_raw_http1(mut h, chat_raw, false)
+	assert chat_resp.starts_with('HTTP/1.1 200 OK'), 'chat SSE failed:\n${chat_resp}'
+	assert chat_resp.contains('"reasoning_content":"step one, "')
+	assert chat_resp.contains('"reasoning_content":"step two"')
+	assert chat_resp.contains('"content":"Final "')
+	assert chat_resp.contains('"content":"answer"')
+
+	// 2. /v1/responses (default enable_thinking=true)
+	resp_body := '{"model":"test-model","stream":true,"input":"Solve"}'
+	resp_raw := 'POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${resp_body.len}\r\nConnection: close\r\n\r\n${resp_body}'
+	resp_out := adv_send_raw_http1(mut h, resp_raw, false)
+	assert resp_out.starts_with('HTTP/1.1 200 OK'), 'responses SSE failed:\n${resp_out}'
+	assert resp_out.contains('event: response.reasoning_text.delta')
+	assert resp_out.contains('"delta":"step one, "')
+	assert resp_out.contains('event: response.output_text.delta')
+	assert resp_out.contains('"delta":"Final "')
+
+	// 3. /v1/messages (default from cfg.default_enable_thinking='auto' -> true, and adaptive)
+	for anth_body in [
+		'{"model":"test-model","stream":true,"messages":[{"role":"user","content":"Solve"}]}',
+		'{"model":"test-model","stream":true,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"Solve"}]}',
+	] {
+		anth_raw := 'POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${anth_body.len}\r\nConnection: close\r\n\r\n${anth_body}'
+		anth_out := adv_send_raw_http1(mut h, anth_raw, false)
+		assert anth_out.starts_with('HTTP/1.1 200 OK'), 'messages SSE failed:\n${anth_out}'
+		assert anth_out.contains('"type":"thinking_delta","thinking":"step one, "')
+		assert anth_out.contains('"type":"thinking_delta","thinking":"step two"')
+		assert anth_out.contains('"type":"signature_delta"')
+		assert anth_out.contains('"type":"text_delta","text":"Final "')
+		assert anth_out.contains('"type":"text_delta","text":"answer"')
+	}
 }

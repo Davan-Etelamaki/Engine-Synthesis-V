@@ -193,6 +193,255 @@ __global__ __launch_bounds__(kDFlash2AttnThreads) void dflash2_kv_ring_append_bf
 // 4. Bidirectional sliding-window attention with fused QK-RMSNorm + RoPE
 // ============================================================================
 
+constexpr int kDFlash2TiledAttnWarps = kDFlash2AttnThreads / 32;  // 4 warps (128 threads)
+constexpr int kDFlash2TiledAttnTileK = 16;
+
+__device__ __forceinline__ int dflash2_ring_slot_index(
+    int pos0,
+    int eff_ctx,
+    int idx,
+    int ring_cap)
+{
+    const int64_t raw_p = ((int64_t)pos0 - (int64_t)eff_ctx + (int64_t)idx) % (int64_t)ring_cap;
+    return (int)(raw_p < 0 ? (raw_p + (int64_t)ring_cap) : raw_p);
+}
+
+// Warp-local RMSNorm + half-split NEOX RoPE in registers.
+// Lane l holds dims [l, l + 32, ..., l + (HD/32 - 1)*32], so every RoPE pair
+// (d, d + HD/2) resides in the same thread for HD in {64, 128, 256}.
+template <int HD>
+__device__ __forceinline__ void apply_rmsnorm_rope_warp_regs(
+    float (&reg)[HD / 32],
+    const __nv_bfloat16* __restrict__ norm_w,
+    int pos,
+    float rope_theta,
+    float rms_eps,
+    int lane)
+{
+    constexpr int D_PER_LANE = HD / 32;
+    constexpr int HALF_D_PER_LANE = D_PER_LANE / 2;
+
+    float sq_sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < D_PER_LANE; ++i) {
+        sq_sum += reg[i] * reg[i];
+    }
+    const float total_sq = warp_reduce_sum(sq_sum);
+    const float rms_inv = rsqrtf(total_sq / (float)HD + rms_eps);
+
+    #pragma unroll
+    for (int i = 0; i < D_PER_LANE; ++i) {
+        const int d = lane + i * 32;
+        const float w = (norm_w != nullptr) ? bf16_to_f32(norm_w[d]) : 1.0f;
+        reg[i] = reg[i] * rms_inv * w;
+    }
+
+    const float log2_theta = log2f(rope_theta);
+    #pragma unroll
+    for (int j = 0; j < HALF_D_PER_LANE; ++j) {
+        const int d0 = lane + j * 32;
+        const float exponent = -2.0f * (float)d0 / (float)HD;
+        const float angle = (float)pos * exp2f(exponent * log2_theta);
+        float s_ang = 0.0f;
+        float c_ang = 0.0f;
+        __sincosf(angle, &s_ang, &c_ang);
+        const float x0 = reg[j];
+        const float x1 = reg[j + HALF_D_PER_LANE];
+        reg[j]                   = x0 * c_ang - x1 * s_ang;
+        reg[j + HALF_D_PER_LANE] = x1 * c_ang + x0 * s_ang;
+    }
+}
+
+template <int HD>
+__global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_attn_tiled_bf16_kernel(
+    const __nv_bfloat16* __restrict__ q_in,
+    const __nv_bfloat16* __restrict__ k_block,
+    const __nv_bfloat16* __restrict__ v_block,
+    const __nv_bfloat16* __restrict__ k_ring,
+    const __nv_bfloat16* __restrict__ v_ring,
+    const __nv_bfloat16* __restrict__ q_norm_w,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ ctx_lens,
+    const int32_t* __restrict__ base_pos,
+    __nv_bfloat16* __restrict__ attn_out,
+    int bsz,
+    int block_size,
+    int num_q_heads,
+    int num_kv_heads,
+    int ring_cap,
+    float rope_theta,
+    float rms_eps)
+{
+    constexpr int D_PER_LANE = HD / 32;
+    constexpr int VEC_PER_ROW = HD / 8;
+    constexpr int TOTAL_TILE_VECS = kDFlash2TiledAttnTileK * VEC_PER_ROW;
+
+    const int kvh = (int)blockIdx.y;
+    const int b   = (int)blockIdx.z;
+    if (b >= bsz || kvh >= num_kv_heads) {
+        return;
+    }
+
+    const int tid  = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int total_q = block_size * gqa_ratio;
+    const int gq = (int)blockIdx.x * kDFlash2TiledAttnWarps + warp;
+    const bool active_q = (gq < total_q);
+    const int qt = active_q ? (gq / gqa_ratio) : 0;
+    const int qh = active_q ? (kvh * gqa_ratio + (gq % gqa_ratio)) : 0;
+
+    const int pos0 = (base_pos != nullptr) ? base_pos[b] : 0;
+    const int32_t slot = (slot_ids != nullptr) ? slot_ids[b] : -1;
+    int eff_ctx = (ctx_lens != nullptr) ? ctx_lens[b] : 0;
+    if (eff_ctx < 0) eff_ctx = 0;
+    if (eff_ctx > ring_cap) eff_ctx = ring_cap;
+
+    alignas(16) __shared__ __nv_bfloat16 s_k[kDFlash2TiledAttnTileK][HD];
+    alignas(16) __shared__ __nv_bfloat16 s_v[kDFlash2TiledAttnTileK][HD];
+
+    float q_reg[D_PER_LANE];
+    float acc_reg[D_PER_LANE];
+
+    if (active_q) {
+        const int64_t q_off =
+            (((int64_t)b * (int64_t)block_size + (int64_t)qt) * (int64_t)num_q_heads + (int64_t)qh) * (int64_t)HD;
+        #pragma unroll
+        for (int i = 0; i < D_PER_LANE; ++i) {
+            q_reg[i] = bf16_to_f32(q_in[q_off + lane + i * 32]);
+            acc_reg[i] = 0.0f;
+        }
+        apply_rmsnorm_rope_warp_regs<HD>(q_reg, q_norm_w, pos0 + qt, rope_theta, rms_eps, lane);
+    }
+
+    const float scale = rsqrtf((float)HD);
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+
+    const int64_t kv_row_stride = (int64_t)num_kv_heads * (int64_t)HD;
+    const int64_t kvh_off       = (int64_t)kvh * (int64_t)HD;
+
+    // Phase A: Attend over valid circular context KV ring entries (already normalized + RoPE'd)
+    if (slot >= 0 && eff_ctx > 0 && ring_cap > 0 && k_ring != nullptr && v_ring != nullptr) {
+        const int64_t ring_slot_base = (int64_t)slot * (int64_t)ring_cap * kv_row_stride + kvh_off;
+        const int p_start = dflash2_ring_slot_index(pos0, eff_ctx, 0, ring_cap);
+
+        for (int t0 = 0; t0 < eff_ctx; t0 += kDFlash2TiledAttnTileK) {
+            const int tile_n = (eff_ctx - t0 < kDFlash2TiledAttnTileK) ? (eff_ctx - t0) : kDFlash2TiledAttnTileK;
+
+            #pragma unroll
+            for (int u = tid; u < TOTAL_TILE_VECS; u += kDFlash2AttnThreads) {
+                const int r = u / VEC_PER_ROW;
+                if (r < tile_n) {
+                    const int v_idx = u & (VEC_PER_ROW - 1);
+                    const int p_sum = p_start + t0 + r;
+                    const int p = (p_sum >= ring_cap) ? (p_sum - ring_cap) : p_sum;
+                    const int64_t kv_off = ring_slot_base + (int64_t)p * kv_row_stride;
+                    reinterpret_cast<uint4*>(&s_k[r][0])[v_idx] =
+                        reinterpret_cast<const uint4*>(k_ring + kv_off)[v_idx];
+                    reinterpret_cast<uint4*>(&s_v[r][0])[v_idx] =
+                        reinterpret_cast<const uint4*>(v_ring + kv_off)[v_idx];
+                }
+            }
+            __syncthreads();
+
+            if (active_q) {
+                for (int r = 0; r < tile_n; ++r) {
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < D_PER_LANE; ++i) {
+                        dot += q_reg[i] * bf16_to_f32(s_k[r][lane + i * 32]);
+                    }
+                    const float score = warp_reduce_sum(dot) * scale;
+
+                    const float m_new = fmaxf(m_i, score);
+                    const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+                    const float beta  = expf(score - m_new);
+                    l_i = l_i * alpha + beta;
+                    m_i = m_new;
+
+                    #pragma unroll
+                    for (int i = 0; i < D_PER_LANE; ++i) {
+                        acc_reg[i] = acc_reg[i] * alpha + beta * bf16_to_f32(s_v[r][lane + i * 32]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Phase B: Attend bidirectionally over all draft block tokens (fused K-RMSNorm + RoPE)
+    const int64_t blk_batch_base = (int64_t)b * (int64_t)block_size * kv_row_stride + kvh_off;
+
+    for (int b0 = 0; b0 < block_size; b0 += kDFlash2TiledAttnTileK) {
+        const int tile_n = (block_size - b0 < kDFlash2TiledAttnTileK) ? (block_size - b0) : kDFlash2TiledAttnTileK;
+
+        #pragma unroll
+        for (int u = tid; u < TOTAL_TILE_VECS; u += kDFlash2AttnThreads) {
+            const int r = u / VEC_PER_ROW;
+            if (r < tile_n) {
+                const int v_idx = u & (VEC_PER_ROW - 1);
+                const int64_t kv_off = blk_batch_base + (int64_t)(b0 + r) * kv_row_stride;
+                reinterpret_cast<uint4*>(&s_v[r][0])[v_idx] =
+                    reinterpret_cast<const uint4*>(v_block + kv_off)[v_idx];
+            }
+        }
+
+        for (int r = warp; r < tile_n; r += kDFlash2TiledAttnWarps) {
+            const int64_t kv_off = blk_batch_base + (int64_t)(b0 + r) * kv_row_stride;
+            float k_reg[D_PER_LANE];
+            #pragma unroll
+            for (int i = 0; i < D_PER_LANE; ++i) {
+                k_reg[i] = bf16_to_f32(k_block[kv_off + lane + i * 32]);
+            }
+            apply_rmsnorm_rope_warp_regs<HD>(k_reg, k_norm_w, pos0 + b0 + r, rope_theta, rms_eps, lane);
+            #pragma unroll
+            for (int i = 0; i < D_PER_LANE; ++i) {
+                s_k[r][lane + i * 32] = f32_to_bf16(k_reg[i]);
+            }
+        }
+        __syncthreads();
+
+        if (active_q) {
+            for (int r = 0; r < tile_n; ++r) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < D_PER_LANE; ++i) {
+                    dot += q_reg[i] * bf16_to_f32(s_k[r][lane + i * 32]);
+                }
+                const float score = warp_reduce_sum(dot) * scale;
+
+                const float m_new = fmaxf(m_i, score);
+                const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+                const float beta  = expf(score - m_new);
+                l_i = l_i * alpha + beta;
+                m_i = m_new;
+
+                #pragma unroll
+                for (int i = 0; i < D_PER_LANE; ++i) {
+                    acc_reg[i] = acc_reg[i] * alpha + beta * bf16_to_f32(s_v[r][lane + i * 32]);
+                }
+            }
+        }
+        if (b0 + kDFlash2TiledAttnTileK < block_size) {
+            __syncthreads();
+        }
+    }
+
+    if (active_q) {
+        const int64_t q_off =
+            (((int64_t)b * (int64_t)block_size + (int64_t)qt) * (int64_t)num_q_heads + (int64_t)qh) * (int64_t)HD;
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < D_PER_LANE; ++i) {
+            attn_out[q_off + lane + i * 32] = f32_to_bf16(acc_reg[i] * inv_l);
+        }
+    }
+}
+
 __global__ __launch_bounds__(kDFlash2AttnThreads) void dflash2_bidir_sliding_attn_bf16_kernel(
     const __nv_bfloat16* __restrict__ q_in,
     const __nv_bfloat16* __restrict__ k_block,
@@ -251,13 +500,14 @@ __global__ __launch_bounds__(kDFlash2AttnThreads) void dflash2_bidir_sliding_att
     float l_i = 0.0f;
 
     // Phase A: Attend over valid circular context KV ring entries (already normalized + RoPE'd)
-    if (slot >= 0 && eff_ctx > 0 && k_ring != nullptr && v_ring != nullptr) {
+    if (slot >= 0 && eff_ctx > 0 && ring_cap > 0 && k_ring != nullptr && v_ring != nullptr) {
         const int64_t ring_slot_base = (int64_t)slot * (int64_t)ring_cap * (int64_t)num_kv_heads * (int64_t)head_dim;
         const int64_t kv_row_stride  = (int64_t)num_kv_heads * (int64_t)head_dim;
         const int64_t kvh_off        = (int64_t)kvh * (int64_t)head_dim;
 
         for (int idx = 0; idx < eff_ctx; ++idx) {
-            const int64_t kv_off = ring_slot_base + (int64_t)idx * kv_row_stride + kvh_off;
+            const int p = dflash2_ring_slot_index(pos0, eff_ctx, idx, ring_cap);
+            const int64_t kv_off = ring_slot_base + (int64_t)p * kv_row_stride + kvh_off;
             float dot = 0.0f;
             for (int d = tid; d < head_dim; d += kDFlash2AttnThreads) {
                 dot += s_q[d] * bf16_to_f32(k_ring[kv_off + d]);
@@ -542,6 +792,48 @@ extern "C" int es_dflash2_bidir_sliding_attn_bf16(
         head_dim <= 0 || head_dim > kDFlash2MaxHeadDim || (head_dim & 1) != 0 ||
         ring_cap < 0 || rope_theta <= 0.0f) {
         return (int)cudaErrorInvalidValue;
+    }
+
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int64_t total_q64 = (int64_t)block_size * (int64_t)gqa_ratio;
+    const bool aligned16 =
+        (((uintptr_t)k_block | (uintptr_t)v_block |
+          (uintptr_t)k_ring  | (uintptr_t)v_ring) & 15u) == 0u;
+    const bool use_tiled =
+        aligned16 &&
+        num_kv_heads <= 65535 &&
+        bsz <= 65535 &&
+        total_q64 > 0 &&
+        (head_dim == 64 || head_dim == 128 || head_dim == 256);
+
+    if (use_tiled) {
+        const dim3 block(kDFlash2AttnThreads);
+        const dim3 grid(
+            (unsigned)((total_q64 + kDFlash2TiledAttnWarps - 1) / kDFlash2TiledAttnWarps),
+            (unsigned)num_kv_heads,
+            (unsigned)bsz);
+        auto launch_tiled = [&]<int HD>() {
+            dflash2_bidir_sliding_attn_tiled_bf16_kernel<HD><<<grid, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const __nv_bfloat16*>(q_in),
+                reinterpret_cast<const __nv_bfloat16*>(k_block),
+                reinterpret_cast<const __nv_bfloat16*>(v_block),
+                reinterpret_cast<const __nv_bfloat16*>(k_ring),
+                reinterpret_cast<const __nv_bfloat16*>(v_ring),
+                reinterpret_cast<const __nv_bfloat16*>(q_norm_w),
+                reinterpret_cast<const __nv_bfloat16*>(k_norm_w),
+                slot_ids, ctx_lens, base_pos,
+                reinterpret_cast<__nv_bfloat16*>(attn_out),
+                bsz, block_size, num_q_heads, num_kv_heads, ring_cap,
+                rope_theta, rms_eps);
+        };
+        if (head_dim == 64) {
+            launch_tiled.template operator()<64>();
+        } else if (head_dim == 128) {
+            launch_tiled.template operator()<128>();
+        } else {
+            launch_tiled.template operator()<256>();
+        }
+        return (int)cudaGetLastError();
     }
 
     const dim3 block(kDFlash2AttnThreads);

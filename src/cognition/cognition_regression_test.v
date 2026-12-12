@@ -160,3 +160,65 @@ fn test_factorspec_utf8_rune_prefix() {
 	d.record_value('full', '日本語テスト')
 	assert d.draft_for_field('short', 'string') == '"日本"'
 }
+
+fn test_stream_parser_pre_entered_think_streaming_and_redundant_open_strip() {
+	// 1. Pre-entered thinking (prompt ended with `<think>\n`): chunk 1 emits reasoning immediately,
+	//    `</think>` transitions cleanly to content and streaming tool calls.
+	mut p := StreamParser{
+		in_think:           true
+		has_tools:          true
+		stream_tool_deltas: true
+	}
+	d1 := p.feed('Step 1: ')
+	assert d1.len == 1 && d1[0].reasoning == 'Step 1: ' && d1[0].content == ''
+	d2 := p.feed('compute')
+	assert d2.len == 1 && d2[0].reasoning == 'compute' && d2[0].content == ''
+	d3 := p.feed('</think>Answer!<tool_call><function=ping><parameter=ok>true</parameter></function></tool_call>')
+	mut got_content := ''
+	mut got_tool := ''
+	mut got_tool_delta := false
+	for d in d3 {
+		got_content += d.content
+		if tc := d.tool_call {
+			got_tool = tc.name
+		}
+		if _ := d.tool_call_delta {
+			got_tool_delta = true
+		}
+	}
+	assert !p.in_think
+	assert got_content == 'Answer!'
+	assert got_tool == 'ping'
+	assert got_tool_delta
+
+	// 2. Redundant echoed `<think>\n` (split across chunks) at start of generation is stripped cleanly.
+	mut p2 := StreamParser{
+		in_think: true
+	}
+	assert p2.feed('<th').len == 0
+	assert p2.feed('ink>').len == 0
+	d2_3 := p2.feed('\ninner thought</think>final')
+	mut r2 := ''
+	mut c2 := ''
+	for d in d2_3 {
+		r2 += d.reasoning
+		c2 += d.content
+	}
+	assert r2 == 'inner thought'
+	assert !r2.contains('<think>')
+	assert c2 == 'final'
+
+	// 3. Redundant echoed `<think>` without newline is also stripped cleanly.
+	mut p3 := StreamParser{
+		in_think: true
+	}
+	d3_all := p3.feed('<think>brief</think>ok')
+	mut r3 := ''
+	mut c3 := ''
+	for d in d3_all {
+		r3 += d.reasoning
+		c3 += d.content
+	}
+	assert r3 == 'brief'
+	assert c3 == 'ok'
+}

@@ -1060,6 +1060,7 @@ pub fn (mut m Qwen4ExpModel) reset_mtp_kv(slot int) {
 }
 
 pub fn (mut m Qwen4ExpModel) reset_dflash2_kv(slot int) {
+	m.dflash.reset_dflash2_slot_meta(slot)
 	if slot < 0 || !m.dflash_ready() || m.device_arena.dry_run || !cuda.is_cuda_enabled()
 		|| !m.dflash.scratch_ready || slot >= m.dflash.ring_slots || m.dflash.ring_cap <= 0 {
 		return

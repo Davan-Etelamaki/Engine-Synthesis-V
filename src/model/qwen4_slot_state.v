@@ -799,12 +799,43 @@ pub fn (mut m Qwen4ExpModel) append_dflash2_context_kv(slot_ids []i32, ring_pos 
 	m.stage_aux_h2d_async(voidptr(m.dflash.d_slot_ids), slot_ids.data, u64(bsz) * 4)!
 	m.stage_aux_h2d_async(voidptr(m.dflash.d_ring_pos), ring_pos.data, u64(bsz) * 4)!
 	m.dflash.append_context_kv(m.dflash.d_slot_ids, m.dflash.d_ring_pos, bsz, n_new, m.streams.compute)!
+	cap := if m.dflash.tap_cap_rows > 0 { m.dflash.tap_cap_rows } else { dflash_max_batch * 8 }
+	eff_new := if bsz * n_new > cap { cap / bsz } else { n_new }
+	for b in 0 .. bsz {
+		m.dflash.note_ring_append(int(slot_ids[b]), int(ring_pos[b]), eff_new)
+	}
 }
 
 pub fn (mut m Qwen4ExpModel) propose_dflash2_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32) !DFlashChainResult {
 	if !m.dflash_ready() {
 		return error('propose_dflash2_block: drafter not GPU-ready')
 	}
+	hidden_dim := m.manifest.cfg.hidden_size
+	vocab_size := m.manifest.cfg.vocab_size
+	use_draft_32k := m.ensure_draft_lm32k(hidden_dim, vocab_size)
+		&& m.mtp_head.draft_lm32k_w_i8 != unsafe { nil }
+		&& m.mtp_head.draft_lm32k_sc_f16 != unsafe { nil }
+		&& m.mtp_head.draft_lm32k_ids != unsafe { nil }
+		&& m.mtp_head.draft_lm32k_n > 0
+		&& m.mtp_head.draft_lm32k_n <= vocab_size
+		&& (m.dflash.logits_f16_buf != unsafe { nil } || !m.dflash.scratch_ready)
+	if use_draft_32k {
+		draft_w_i8 := m.mtp_head.draft_lm32k_w_i8
+		draft_sc_f16 := m.mtp_head.draft_lm32k_sc_f16
+		draft_n := m.mtp_head.draft_lm32k_n
+		stream := m.streams.compute
+		m.dflash.set_draft_vocab_map(draft_n, m.mtp_head.draft_lm32k_ids)
+		lm_head_fn := fn [draft_w_i8, draft_sc_f16, hidden_dim, draft_n, stream] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
+			rc := cuda.dflash2_draft_lm_head_32k_f16(x_in, draft_w_i8, draft_sc_f16, out_f16,
+				i32(n_rows), i32(hidden_dim), i32(draft_n), stream)
+			if rc != 0 {
+				return error('dflash draft_lm_head_32k_f16 failed: rc=${rc}')
+			}
+		}
+		return m.dflash.forward_draft_block(root_tokens, slot_ids, ctx_lens, base_pos, m.act.embed_w,
+			lm_head_fn, root_tokens.len, m.streams.compute)
+	}
+	m.dflash.set_draft_vocab_map(0, unsafe { nil })
 	lm_lin := LinearTensor{
 		w:         m.act.lm_head_w
 		sc:        m.act.lm_head_sc
@@ -815,8 +846,6 @@ pub fn (mut m Qwen4ExpModel) propose_dflash2_block(root_tokens []i32, slot_ids [
 		cb:        m.act.lm_head_cb
 		global_sc: m.act.lm_head_gsc
 	}
-	hidden_dim := m.manifest.cfg.hidden_size
-	vocab_size := m.manifest.cfg.vocab_size
 	m_ref := unsafe { &Qwen4ExpModel(m) }
 	lm_head_fn := fn [m_ref, lm_lin, hidden_dim, vocab_size] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
 		rc := m_ref.run_linear(x_in, lm_lin, out_f16, n_rows, hidden_dim, vocab_size)

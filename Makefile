@@ -203,7 +203,7 @@ clean:
 	rm -rf bin build
 
 test-v:
-	$(V) -path "src:@vlib:@vmodules" -prod test $(V_TEST_SRCS)
+	$(V) -path "src:@vlib:@vmodules" test $(V_TEST_SRCS)
 
 $(CUDA_TEST_DIR)/%: tests/cuda/%.cu tests/cuda/test_common.cuh tests/cuda/exl3_ref.cuh $(ES_KERNEL_HDRS) bin/libes_kernels.so
 	@mkdir -p $(CUDA_TEST_DIR) $(TMPDIR) $(CCACHE_TEMPDIR)

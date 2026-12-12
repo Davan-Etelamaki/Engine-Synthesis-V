@@ -409,12 +409,14 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
     const __nv_bfloat16* __restrict__ pred_cb,
     const __nv_bfloat16* __restrict__ succ_cb,
     const int32_t* __restrict__ root_tokens,
+    const int32_t* __restrict__ vocab_map,
     int32_t* __restrict__ out_tokens,
     float* __restrict__ out_probs,
     float* __restrict__ out_sum_sq,
     int bsz,
     int block_size,
-    int vocab_size,
+    int short_vocab_size,
+    int full_vocab_size,
     int selector_rank,
     int top_k)
 {
@@ -439,7 +441,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
     __shared__ int32_t s_prev_tok;
     __shared__ int32_t s_global_cnt;
 
-    const int eff_k = (top_k < vocab_size) ? top_k : vocab_size;
+    const int eff_k = (top_k < short_vocab_size) ? top_k : short_vocab_size;
     const int n_draft = block_size - 1;
     const int total_cands = kDFlash2SelectChunks * eff_k;
     const int iter_end = ((total_cands + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
@@ -617,13 +619,19 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
             s_tail_lse = (total_tail_sum1 > 0.0f && global_m_tail != -INFINITY)
                              ? (global_m_tail + logf(total_tail_sum1))
                              : -INFINITY;
+            if (vocab_map != nullptr) {
+                for (int i = 0; i < eff_k; ++i) {
+                    const int32_t c = s_topk_idx[i];
+                    s_topk_idx[i] = (c >= 0 && c < short_vocab_size) ? vocab_map[c] : INT32_MAX;
+                }
+            }
         }
         __syncthreads();
 
         // 3. Apply rank-R codebook dot-product and exact softmax
         const int32_t prev_tok = s_prev_tok;
         const bool use_cb = (proj_hidden != nullptr && pred_cb != nullptr && succ_cb != nullptr &&
-                             selector_rank > 0 && prev_tok >= 0 && prev_tok < vocab_size);
+                             selector_rank > 0 && prev_tok >= 0 && prev_tok < full_vocab_size);
         const __nv_bfloat16* h_row = use_cb
             ? (proj_hidden + ((int64_t)b * (int64_t)block_size + (int64_t)pos) * (int64_t)selector_rank)
             : nullptr;
@@ -634,7 +642,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
         for (int i = 0; i < eff_k; ++i) {
             float delta = 0.0f;
             const int32_t cand = s_topk_idx[i];
-            if (use_cb && cand >= 0 && cand < vocab_size) {
+            if (use_cb && cand >= 0 && cand < full_vocab_size) {
                 const __nv_bfloat16* succ_row = succ_cb + (int64_t)cand * (int64_t)selector_rank;
                 float part = 0.0f;
                 for (int r = tid; r < selector_rank; r += kDFlash2BlockThreads) {
@@ -643,7 +651,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
                 delta = block_reduce_sum<kNumWarps>(part, s_reduce);
             }
             if (tid == 0) {
-                s_adj_logit[i] = (cand >= 0 && cand < vocab_size) ? (s_topk_val[i] + delta) : -INFINITY;
+                s_adj_logit[i] = (cand >= 0 && cand < full_vocab_size) ? (s_topk_val[i] + delta) : -INFINITY;
             }
         }
         __syncthreads();
@@ -683,9 +691,9 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
 
             const int out_off = b * n_draft + p_idx;
             const int32_t raw_tok = s_topk_idx[best_i];
-            const int32_t safe_tok = (raw_tok >= 0 && raw_tok < vocab_size) ? raw_tok : 0;
+            const int32_t safe_tok = (raw_tok >= 0 && raw_tok < full_vocab_size) ? raw_tok : 0;
             out_tokens[out_off] = safe_tok;
-            if (out_probs != nullptr)  out_probs[out_off]  = (raw_tok >= 0 && raw_tok < vocab_size) ? best_prob : 0.0f;
+            if (out_probs != nullptr)  out_probs[out_off]  = (raw_tok >= 0 && raw_tok < full_vocab_size) ? best_prob : 0.0f;
             if (out_sum_sq != nullptr) out_sum_sq[out_off] = sum_sq;
             s_prev_tok = safe_tok;
         }
@@ -925,6 +933,112 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_tree_bf16
     }
 }
 
+// ============================================================================
+// 3. Multi-row 32K INT8 Draft LM Head GEMV/GEMM (DP4A, 4-row weight reuse)
+// ============================================================================
+constexpr int kDraft32kMaxK = 8192;
+constexpr int kDraft32kRowTile = 4;
+
+__global__ __launch_bounds__(256, 2) void dflash2_draft_lm_head_32k_f16_kernel(
+    const half* __restrict__ x_f16,
+    const int8_t* __restrict__ draft_w_i8,
+    const half* __restrict__ draft_scales_f16,
+    half* __restrict__ out_logits_f16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t draft_vocab_n)
+{
+    alignas(16) __shared__ int32_t sh_xq[kDraft32kRowTile][kDraft32kMaxK / 4];
+    __shared__ float sh_xs[kDraft32kRowTile][kDraft32kMaxK / 128];
+
+    const int r_base = (int)blockIdx.y * kDraft32kRowTile;
+    const int r_cnt = ((rows - r_base) < kDraft32kRowTile) ? (rows - r_base) : kDraft32kRowTile;
+    if (r_cnt <= 0) {
+        return;
+    }
+
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int num_groups = k_dim >> 7;
+
+    for (int r = 0; r < r_cnt; ++r) {
+        const half* x_row = x_f16 + (size_t)(r_base + r) * (size_t)k_dim;
+        for (int g = warp; g < num_groups; g += 8) {
+            const uint2 raw = reinterpret_cast<const uint2*>(x_row + g * 128)[lane];
+            const half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
+            const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
+            const float2 lo = __half22float2(h0);
+            const float2 hi = __half22float2(h1);
+            float mx = fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(hi.x), fabsf(hi.y)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            }
+            const float xs = mx * (1.0f / 127.0f);
+            const float inv_xs = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
+            auto q8 = [&](float v) -> uint32_t {
+                int q = __float2int_rn(v * inv_xs);
+                if (q > 127) q = 127;
+                if (q < -127) q = -127;
+                return (uint32_t)(q & 0xFF);
+            };
+            sh_xq[r][g * 32 + lane] =
+                (int32_t)(q8(lo.x) | (q8(lo.y) << 8) | (q8(hi.x) << 16) | (q8(hi.y) << 24));
+            if (lane == 0) {
+                sh_xs[r][g] = xs;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int sub = lane >> 3;
+    const int pos = lane & 7;
+    const int32_t total_warps = (int32_t)gridDim.x * 8;
+    for (int32_t d = (int32_t)blockIdx.x * 8 + warp; d < draft_vocab_n; d += total_warps) {
+        const int8_t* w_row = draft_w_i8 + (size_t)d * (size_t)k_dim;
+        const half* s_row = draft_scales_f16 + (size_t)d * (size_t)num_groups;
+        float acc[kDraft32kRowTile] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int g_base = 0; g_base < num_groups; g_base += 4) {
+            const int g = g_base + sub;
+            int4 wv = {0, 0, 0, 0};
+            float ws = 0.0f;
+            if (g < num_groups) {
+                wv = reinterpret_cast<const int4*>(w_row + (size_t)g * 128)[pos];
+                ws = __half2float(s_row[g]);
+            }
+            #pragma unroll
+            for (int r = 0; r < kDraft32kRowTile; ++r) {
+                if (r >= r_cnt) break;
+                int32_t dp = 0;
+                if (g < num_groups) {
+                    const int4 xv = reinterpret_cast<const int4*>(&sh_xq[r][g * 32])[pos];
+                    dp = __dp4a(wv.x, xv.x, dp);
+                    dp = __dp4a(wv.y, xv.y, dp);
+                    dp = __dp4a(wv.z, xv.z, dp);
+                    dp = __dp4a(wv.w, xv.w, dp);
+                }
+                dp += __shfl_xor_sync(0xffffffffu, dp, 1);
+                dp += __shfl_xor_sync(0xffffffffu, dp, 2);
+                dp += __shfl_xor_sync(0xffffffffu, dp, 4);
+                if (pos == 0 && g < num_groups) {
+                    acc[r] = fmaf((float)dp, ws * sh_xs[r][g], acc[r]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < kDraft32kRowTile; ++r) {
+            if (r >= r_cnt) break;
+            acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], 8);
+            acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], 16);
+            if (lane == 0) {
+                out_logits_f16[(size_t)(r_base + r) * (size_t)draft_vocab_n + (size_t)d] =
+                    __float2half_rn(acc[r]);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 // ============================================================================
@@ -976,8 +1090,67 @@ extern "C" int es_dflash2_select_chain_bf16(
         reinterpret_cast<const __nv_bfloat16*>(proj_hidden),
         reinterpret_cast<const __nv_bfloat16*>(pred_cb),
         reinterpret_cast<const __nv_bfloat16*>(succ_cb),
-        root_tokens, out_tokens, out_probs, out_sum_sq,
-        bsz, block_size, vocab_size, selector_rank, top_k);
+        root_tokens, nullptr, out_tokens, out_probs, out_sum_sq,
+        bsz, block_size, vocab_size, vocab_size, selector_rank, top_k);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int es_dflash2_select_chain_f16_mapped(
+    const void* logits_f16,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    const int32_t* root_tokens,
+    const int32_t* vocab_map,
+    int32_t* out_tokens,
+    float* out_probs,
+    float* out_sum_sq,
+    int bsz,
+    int block_size,
+    int short_vocab_size,
+    int full_vocab_size,
+    int selector_rank,
+    int top_k,
+    int has_root_row,
+    void* scratch_buf,
+    es_stream_t stream)
+{
+    if (logits_f16 == nullptr || root_tokens == nullptr || out_tokens == nullptr ||
+        bsz <= 0 || block_size < 2 || short_vocab_size <= 0 ||
+        full_vocab_size < short_vocab_size ||
+        top_k <= 0 || top_k > kDFlash2MaxTopK) {
+        return (int)cudaErrorInvalidValue;
+    }
+
+    const int n_draft = block_size - 1;
+    DFlash2ChunkTopK* scratch = reinterpret_cast<DFlash2ChunkTopK*>(scratch_buf);
+    if (scratch == nullptr) {
+        const size_t need_bytes =
+            (size_t)bsz * (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK);
+        scratch = get_dflash2_select_scratch(need_bytes);
+        if (scratch == nullptr) {
+            return (int)cudaErrorMemoryAllocation;
+        }
+    }
+
+    const dim3 block(kDFlash2BlockThreads);
+    const dim3 grid1(kDFlash2SelectChunks, n_draft, bsz);
+    dflash2_select_chain_stage1_kernel<half><<<grid1, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const half*>(logits_f16), scratch,
+        bsz, block_size, short_vocab_size, top_k, has_root_row ? 1 : 0);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+
+    const dim3 grid2(bsz);
+    dflash2_select_chain_stage2_kernel<<<grid2, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        scratch,
+        reinterpret_cast<const __nv_bfloat16*>(proj_hidden),
+        reinterpret_cast<const __nv_bfloat16*>(pred_cb),
+        reinterpret_cast<const __nv_bfloat16*>(succ_cb),
+        root_tokens, vocab_map, out_tokens, out_probs, out_sum_sq,
+        bsz, block_size, short_vocab_size, full_vocab_size, selector_rank, top_k);
     return (int)cudaGetLastError();
 }
 
@@ -999,42 +1172,39 @@ extern "C" int es_dflash2_select_chain_f16(
     void* scratch_buf,
     es_stream_t stream)
 {
-    if (logits_f16 == nullptr || root_tokens == nullptr || out_tokens == nullptr ||
-        bsz <= 0 || block_size < 2 || vocab_size <= 0 ||
-        top_k <= 0 || top_k > kDFlash2MaxTopK) {
-        return (int)cudaErrorInvalidValue;
-    }
+    return es_dflash2_select_chain_f16_mapped(
+        logits_f16, proj_hidden, pred_cb, succ_cb,
+        root_tokens, nullptr, out_tokens, out_probs, out_sum_sq,
+        bsz, block_size, vocab_size, vocab_size, selector_rank, top_k,
+        has_root_row, scratch_buf, stream);
+}
 
-    const int n_draft = block_size - 1;
-    DFlash2ChunkTopK* scratch = reinterpret_cast<DFlash2ChunkTopK*>(scratch_buf);
-    if (scratch == nullptr) {
-        const size_t need_bytes =
-            (size_t)bsz * (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK);
-        scratch = get_dflash2_select_scratch(need_bytes);
-        if (scratch == nullptr) {
-            return (int)cudaErrorMemoryAllocation;
-        }
+extern "C" es_status_t es_dflash2_draft_lm_head_32k_f16(
+    const void* x_f16,
+    const int8_t* draft_w_i8,
+    const void* draft_scales_f16,
+    void* out_logits_f16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t draft_vocab_n,
+    es_stream_t stream)
+{
+    if (!x_f16 || !draft_w_i8 || !draft_scales_f16 || !out_logits_f16 ||
+        rows <= 0 || k_dim <= 0 || (k_dim & 127) != 0 || k_dim > kDraft32kMaxK ||
+        draft_vocab_n <= 0) {
+        return ES_ERR_INVALID_ARG;
     }
-
-    const dim3 block(kDFlash2BlockThreads);
-    const dim3 grid1(kDFlash2SelectChunks, n_draft, bsz);
-    dflash2_select_chain_stage1_kernel<half><<<grid1, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const half*>(logits_f16), scratch,
-        bsz, block_size, vocab_size, top_k, has_root_row ? 1 : 0);
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        return (int)err;
-    }
-
-    const dim3 grid2(bsz);
-    dflash2_select_chain_stage2_kernel<<<grid2, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-        scratch,
-        reinterpret_cast<const __nv_bfloat16*>(proj_hidden),
-        reinterpret_cast<const __nv_bfloat16*>(pred_cb),
-        reinterpret_cast<const __nv_bfloat16*>(succ_cb),
-        root_tokens, out_tokens, out_probs, out_sum_sq,
-        bsz, block_size, vocab_size, selector_rank, top_k);
-    return (int)cudaGetLastError();
+    int32_t grid_x = (draft_vocab_n + 7) >> 3;
+    if (grid_x > 1024) grid_x = 1024;
+    if (grid_x < 1) grid_x = 1;
+    const int32_t grid_y = (rows + kDraft32kRowTile - 1) / kDraft32kRowTile;
+    dflash2_draft_lm_head_32k_f16_kernel<<<dim3((unsigned)grid_x, (unsigned)grid_y, 1), dim3(256, 1, 1), 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const half*>(x_f16),
+        draft_w_i8,
+        reinterpret_cast<const half*>(draft_scales_f16),
+        reinterpret_cast<half*>(out_logits_f16),
+        rows, k_dim, draft_vocab_n);
+    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 
 extern "C" int es_dflash2_select_tree_bf16(

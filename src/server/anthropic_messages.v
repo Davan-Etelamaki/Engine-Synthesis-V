@@ -473,6 +473,28 @@ fn has_non_empty_anthropic_messages(req_map map[string]json2.Any) bool {
 	return false
 }
 
+fn resolve_anthropic_enable_thinking(req_map map[string]json2.Any, default_mode string) bool {
+	mode := default_mode.trim_space().to_lower()
+	mut enable_think := mode != 'false' && mode != 'off'
+	if et := req_map['enable_thinking'] {
+		if !(et is json2.Null) {
+			enable_think = et.bool()
+		}
+	}
+	if th := req_map['thinking'] {
+		if !(th is json2.Null) {
+			thm := th.as_map()
+			th_type := (thm['type'] or { json2.Any('') }).str().trim_space().to_lower()
+			if th_type == 'enabled' || th_type == 'adaptive' {
+				enable_think = true
+			} else if th_type == 'disabled' {
+				enable_think = false
+			}
+		}
+	}
+	return enable_think
+}
+
 fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	if req.method != .post {
 		return anthropic_err_resp(.method_not_allowed, 'invalid_request_error', 'POST required on /v1/messages')
@@ -526,13 +548,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		params = cognition.normalize_sampler_params(params)
 	}
 
-	mut enable_think := (req_map['enable_thinking'] or { json2.Any(false) }).bool()
-	if th := req_map['thinking'] {
-		thm := th.as_map()
-		if (thm['type'] or { json2.Any('') }).str() == 'enabled' {
-			enable_think = true
-		}
-	}
+	enable_think := resolve_anthropic_enable_thinking(req_map, cfg.default_enable_thinking)
 	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, false, '')
 	_, ext_rf_json := extract_template_json(req_map)
 	response_format_json := if out_rf_json.len > 0 { out_rf_json } else { ext_rf_json }
@@ -846,13 +862,7 @@ fn (mut h Handler) stream_anthropic_messages_map(req_map map[string]json2.Any, m
 		}
 		params = cognition.normalize_sampler_params(params)
 	}
-	mut enable_think := (req_map['enable_thinking'] or { json2.Any(false) }).bool()
-	if th := req_map['thinking'] {
-		thm := th.as_map()
-		if (thm['type'] or { json2.Any('') }).str() == 'enabled' {
-			enable_think = true
-		}
-	}
+	enable_think := resolve_anthropic_enable_thinking(req_map, cfg.default_enable_thinking)
 	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, false, '')
 	_, ext_rf_json := extract_template_json(req_map)
 	response_format_json := if out_rf_json.len > 0 { out_rf_json } else { ext_rf_json }

@@ -162,6 +162,38 @@ int es_dflash2_select_chain_f16(
     void* scratch_buf,
     es_stream_t stream);
 
+/* 2-stage FP16 chain selector over a short draft vocab with exact vocab-ID remap for codebooks. */
+int es_dflash2_select_chain_f16_mapped(
+    const void* logits_f16,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    const int32_t* root_tokens,
+    const int32_t* vocab_map,
+    int32_t* out_tokens,
+    float* out_probs,
+    float* out_sum_sq,
+    int bsz,
+    int block_size,
+    int short_vocab_size,
+    int full_vocab_size,
+    int selector_rank,
+    int top_k,
+    int has_root_row,
+    void* scratch_buf,
+    es_stream_t stream);
+
+/* Multi-row 32K INT8 draft LM head GEMM/GEMV producing FP16 logits [rows, draft_vocab_n]. */
+es_status_t es_dflash2_draft_lm_head_32k_f16(
+    const void* x_f16,
+    const int8_t* draft_w_i8,
+    const void* draft_scales_f16,
+    void* out_logits_f16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t draft_vocab_n,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

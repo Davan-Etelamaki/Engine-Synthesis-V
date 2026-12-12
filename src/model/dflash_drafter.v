@@ -86,10 +86,12 @@ pub mut:
 	sel_succ_cb       voidptr
 	embed_w           voidptr
 	// Per-slot circular sliding KV ring ([num_layers] of [ring_slots, ring_cap, num_kv_heads, head_dim] BF16)
-	k_ring     []voidptr
-	v_ring     []voidptr
-	ring_slots int
-	ring_cap   int
+	k_ring         []voidptr
+	v_ring         []voidptr
+	ring_slots     int
+	ring_cap       int
+	slot_valid_len []int
+	slot_ring_end  []int
 	// Reusable device scratch buffers
 	scratch_ready  bool
 	scratch_bsz    int
@@ -126,12 +128,15 @@ pub mut:
 	d_tree_parents &i32 = unsafe { nil }
 	d_tree_scores  &f32 = unsafe { nil }
 	d_tree_count   &int = unsafe { nil }
-	d_sel_scratch     voidptr
-	graph_bsz1        cuda.Graph     = unsafe { nil }
-	graph_exec_bsz1   cuda.GraphExec = unsafe { nil }
-	graph_bsz1_ready  bool
-	graph_bsz1_warmed bool
-	graph_bsz1_failed bool
+	d_sel_scratch          voidptr
+	draft_short_vocab      int
+	draft_vocab_map        &i32 = unsafe { nil }
+	graph_bsz1             cuda.Graph     = unsafe { nil }
+	graph_exec_bsz1        cuda.GraphExec = unsafe { nil }
+	graph_bsz1_ready       bool
+	graph_bsz1_warmed      bool
+	graph_bsz1_failed      bool
+	graph_bsz1_short_vocab int
 	confidence_thresh f32 = 0.05
 	total_drafts      u64
 	trimmed_tokens    u64
@@ -523,6 +528,8 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	}
 	d.ring_slots = eff_slots
 	d.ring_cap = ring_cap
+	d.slot_valid_len = []int{len: eff_slots}
+	d.slot_ring_end = []int{len: eff_slots}
 
 	bs := u64(if d.cfg.block_size > 0 { d.cfg.block_size } else { 8 })
 	h := u64(if d.cfg.hidden_size > 0 { d.cfg.hidden_size } else { 2048 })
@@ -658,8 +665,61 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 	d.graph_bsz1_failed = false
 }
 
+fn (mut d DFlashDrafter) reset_dflash2_slot_meta(slot int) {
+	if slot < 0 {
+		return
+	}
+	if slot < d.slot_valid_len.len {
+		d.slot_valid_len[slot] = 0
+	}
+	if slot < d.slot_ring_end.len {
+		d.slot_ring_end[slot] = 0
+	}
+}
+
+fn (mut d DFlashDrafter) note_ring_append(slot int, start_pos int, n_new int) {
+	if slot < 0 || n_new <= 0 {
+		return
+	}
+	for d.slot_valid_len.len <= slot {
+		d.slot_valid_len << 0
+		d.slot_ring_end << 0
+	}
+	cap := if d.ring_cap > 0 { d.ring_cap } else if d.cfg.sliding_window > 0 { d.cfg.sliding_window } else { 2048 }
+	cur_v := d.slot_valid_len[slot]
+	cur_end := d.slot_ring_end[slot]
+	mut next_v := n_new
+	if cur_v > 0 && start_pos == cur_end {
+		next_v = cur_v + n_new
+	} else if cur_v > 0 && start_pos < cur_end && start_pos >= cur_end - cur_v {
+		next_v = (start_pos - (cur_end - cur_v)) + n_new
+	}
+	d.slot_valid_len[slot] = if next_v > cap { cap } else { next_v }
+	d.slot_ring_end[slot] = start_pos + n_new
+}
+
+fn (d &DFlashDrafter) effective_ctx_len(slot int, req_ctx int, pos0 int) int {
+	if slot < 0 || req_ctx <= 0 || slot >= d.slot_valid_len.len {
+		return 0
+	}
+	v := d.slot_valid_len[slot]
+	end_p := d.slot_ring_end[slot]
+	if v <= 0 {
+		return 0
+	}
+	if pos0 == end_p {
+		return if req_ctx < v { req_ctx } else { v }
+	}
+	if pos0 < end_p && pos0 > end_p - v {
+		avail := pos0 - (end_p - v)
+		return if req_ctx < avail { req_ctx } else { avail }
+	}
+	return 0
+}
+
 // reset_dflash2_slot zeroes a single slot's circular KV ring slice across all draft layers.
 fn (mut d DFlashDrafter) reset_dflash2_slot(slot int) {
+	d.reset_dflash2_slot_meta(slot)
 	if !d.active || !d.scratch_ready || !cuda.is_cuda_enabled() {
 		return
 	}
@@ -960,13 +1020,35 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 	}
 }
 
+pub fn (mut d DFlashDrafter) set_draft_vocab_map(short_vocab int, vocab_map &i32) {
+	eff_short := if short_vocab > 0 && vocab_map != unsafe { nil } { short_vocab } else { 0 }
+	if d.graph_bsz1_ready && d.graph_bsz1_short_vocab != eff_short {
+		if d.graph_bsz1 != unsafe { nil } || d.graph_exec_bsz1 != unsafe { nil } {
+			cuda.graph_destroy_pair(d.graph_bsz1, d.graph_exec_bsz1)
+		}
+		d.graph_bsz1 = unsafe { nil }
+		d.graph_exec_bsz1 = unsafe { nil }
+		d.graph_bsz1_ready = false
+		d.graph_bsz1_warmed = false
+	}
+	d.draft_short_vocab = eff_short
+	d.draft_vocab_map = if eff_short > 0 { vocab_map } else { unsafe { nil } }
+}
+
 fn (mut d DFlashDrafter) run_backbone_and_select_f16(bsz int, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, skip_root bool, stream cuda.Stream) ! {
 	d.run_backbone_gpu(bsz, embed_w, lm_head_fn, skip_root, false, stream)!
 	has_root_row := if skip_root { 0 } else { 1 }
-	rc_sel := cuda.dflash2_select_chain_f16(d.logits_f16_buf, d.sel_hidden_buf, d.sel_pred_cb,
-		d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
-		d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k,
-		has_root_row, d.d_sel_scratch, stream)
+	rc_sel := if d.draft_short_vocab > 0 && d.draft_vocab_map != unsafe { nil } {
+		cuda.dflash2_select_chain_f16_mapped(d.logits_f16_buf, d.sel_hidden_buf, d.sel_pred_cb,
+			d.sel_succ_cb, d.d_root_tokens, d.draft_vocab_map, d.d_out_tokens, d.d_out_probs,
+			d.d_out_sum_sq, bsz, d.cfg.block_size, d.draft_short_vocab, d.cfg.vocab_size,
+			d.cfg.selector_rank, d.cfg.selector_top_k, has_root_row, d.d_sel_scratch, stream)
+	} else {
+		cuda.dflash2_select_chain_f16(d.logits_f16_buf, d.sel_hidden_buf, d.sel_pred_cb,
+			d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
+			d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank, d.cfg.selector_top_k,
+			has_root_row, d.d_sel_scratch, stream)
+	}
 	if rc_sel != 0 {
 		return error('dflash2_select_chain_f16 failed: rc=${rc_sel}')
 	}
@@ -986,17 +1068,19 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
 	t0 := time.sys_mono_now()
+	mut eff_ctx_lens := []i32{len: bsz}
 	for b in 0 .. bsz {
 		if ctx_lens[b] == 0 && slot_ids[b] >= 0 {
 			d.reset_dflash2_slot(int(slot_ids[b]))
 		}
+		eff_ctx_lens[b] = i32(d.effective_ctx_len(int(slot_ids[b]), int(ctx_lens[b]), int(base_pos[b])))
 	}
 	bsz_bytes := u64(bsz) * 4
 	_ = cuda.memcpy_async(d.d_root_tokens, root_tokens.data, bsz_bytes,
 		cuda.cuda_memcpy_host_to_device, stream)
 	_ = cuda.memcpy_async(d.d_slot_ids, slot_ids.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
 		stream)
-	_ = cuda.memcpy_async(d.d_ctx_lens, ctx_lens.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
+	_ = cuda.memcpy_async(d.d_ctx_lens, eff_ctx_lens.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
 		stream)
 	_ = cuda.memcpy_async(d.d_base_pos, base_pos.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
 		stream)
@@ -1035,6 +1119,7 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 				d.graph_bsz1 = gr
 				d.graph_exec_bsz1 = ex
 				d.graph_bsz1_ready = true
+				d.graph_bsz1_short_vocab = d.draft_short_vocab
 				rc_gl := cuda.graph_launch(d.graph_exec_bsz1, stream)
 				if rc_gl != 0 {
 					return error('dflash2 bsz=1 cudaGraphLaunch(first) failed: rc=${rc_gl}')
@@ -1126,7 +1211,7 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	eff_bf := if branch_factor > 0 { branch_factor } else { 2 }
 	h_root := [root_token]
 	h_slot := [slot_id]
-	h_ctx := [ctx_len]
+	h_ctx := [i32(d.effective_ctx_len(int(slot_id), int(ctx_len), int(base_pos)))]
 	h_pos := [base_pos]
 	_ = cuda.memcpy_async(d.d_root_tokens, h_root.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 	_ = cuda.memcpy_async(d.d_slot_ids, h_slot.data, 4, cuda.cuda_memcpy_host_to_device, stream)

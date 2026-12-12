@@ -1518,9 +1518,7 @@ pub fn render_chat_segments(msgs []ChatMessage, tools []ChatTool, enable_thinkin
 	}
 
 	push_segment(mut segs, '<|im_start|>assistant\n', true)
-	if !enable_thinking {
-		push_segment(mut segs, '<think>\n\n</think>\n\n', true)
-	}
+	push_segment(mut segs, if enable_thinking { '<think>\n' } else { '<think>\n\n</think>\n\n' }, true)
 	return segs
 }
 
