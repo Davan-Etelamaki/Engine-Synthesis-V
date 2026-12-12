@@ -400,6 +400,9 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 	if v := env_first(['EXL3_DISK_TIER_PATH', 'QWEN_EXL3_DISK_CACHE_DIR']) {
 		cfg.disk_tier_path = v
 	}
+	if v := env_first(['ESV_WEIGHT_KEEPER_SOCK']) {
+		cfg.weight_keeper_sock = v.trim_space()
+	}
 	if v := env_first(['GS_ENABLE']) {
 		if !parse_env_bool(v) {
 			cfg.gs_mmap_enabled = false
@@ -1267,6 +1270,14 @@ fn main() {
 				i = ni
 				cfg.ledger_path = val.trim_space()
 			}
+			'--weight-keeper' {
+				mode = 'weight_keeper'
+			}
+			'--weight-keeper-sock' {
+				val, ni := require_flag_val('--weight-keeper-sock', has_eq, eq_val, args, i)
+				i = ni
+				cfg.weight_keeper_sock = val.trim_space()
+			}
 			'--set' {
 				pair, ni := require_flag_val('--set', has_eq, eq_val, args, i)
 				i = ni
@@ -1370,6 +1381,21 @@ fn main() {
 				exit(1)
 			}
 			q.trace_layers()
+		}
+		'weight_keeper' {
+			if cfg.model_dir.len == 0 {
+				eprintln('[engine-synthesis] --weight-keeper requires --model-dir <path>')
+				exit(2)
+			}
+			sock := if cfg.weight_keeper_sock.len > 0 {
+				cfg.weight_keeper_sock
+			} else {
+				'/tmp/esv-weight-keeper.sock'
+			}
+			loader.run_weight_keeper_daemon(sock, cfg.model_dir, cfg.embed_host) or {
+				eprintln('[engine-synthesis] weight-keeper error: ${err}')
+				exit(1)
+			}
 		}
 		'inspect' {
 			if cfg.model_dir.len == 0 {

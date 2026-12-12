@@ -555,7 +555,20 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	if m.arena.resolved_max_batch > m.cfg.max_batch_size {
 		m.cfg.max_batch_size = m.arena.resolved_max_batch
 	}
-	m.device_arena = loader.allocate_device_arena(m.arena, dry_run)!
+	mut attached_warm := false
+	if !dry_run && cuda.is_cuda_enabled() && m.cfg.weight_keeper_sock.len > 0 {
+		if att := loader.try_attach_weight_keeper(m.cfg.weight_keeper_sock, m.manifest, m.cfg.embed_host) {
+			m.device_arena = loader.allocate_device_arena_with_external_weights(m.arena, att.va, att.size, att.handle, false)!
+			attached_warm = true
+			gib_wk := f64(att.size) / (1024.0 * 1024.0 * 1024.0)
+			println('[loader] attached warm VRAM weights via weight-keeper (${gib_wk:.2f} GiB, ${att.num_tensors} tensors, 0 disk I/O)')
+		} else {
+			eprintln('[loader] weight-keeper attach (${m.cfg.weight_keeper_sock}) skipped: ${err}; falling back to parallel NVMe load')
+		}
+	}
+	if !attached_warm {
+		m.device_arena = loader.allocate_device_arena(m.arena, dry_run)!
+	}
 	if !dry_run {
 		_ = m.ext_init_warmup()
 	}

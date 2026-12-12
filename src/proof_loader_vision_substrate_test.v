@@ -1331,3 +1331,174 @@ fn test_model_cpu_abliteration_eg2_loop_lora_qmmf() {
 	assert model.qmmf_use_half_below(600) == false
 	assert model.qmmf_use_half_below(601) == false
 }
+
+fn C.es_unix_listen(path &char) int
+fn C.es_unix_connect(path &char) int
+fn C.es_unix_accept(listen_fd int) int
+
+fn test_parallel_preload_and_weight_keeper() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_wk_test_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic('mkdir failed: ${err}') }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	shard_path := os.join_path(tmp_dir, 'model-00001-of-00001.safetensors')
+	// Build a shard with: embed_tokens (skippable), a BF16 tensor (0x3F80 = 1.0), and a large F16 tensor (>4096 B to test even-byte splitting).
+	mut embed_raw := []u8{len: 512, init: u8(0x22)}
+	mut bf16_raw := []u8{len: 8}
+	// 4 x BF16 1.0 (0x3F80 LE -> 0x80, 0x3F) -> should convert to F16 1.0 (0x3C00 LE -> 0x00, 0x3C)
+	for i := 0; i < 4; i++ {
+		bf16_raw[i * 2] = 0x80
+		bf16_raw[i * 2 + 1] = 0x3F
+	}
+	mut big_raw := []u8{len: 9000}
+	for i := 0; i < big_raw.len; i++ {
+		big_raw[i] = u8((i * 7 + 3) & 0xFF)
+	}
+	cov4_write_safetensors(shard_path, [
+		Cov4TensorSpec{
+			name:  'model.embed_tokens.weight'
+			dtype: 'F16'
+			shape: [i64(16), 16]
+			data:  embed_raw
+		},
+		Cov4TensorSpec{
+			name:  'model.layers.0.norm.weight'
+			dtype: 'BF16'
+			shape: [i64(4)]
+			data:  bf16_raw
+		},
+		Cov4TensorSpec{
+			name:  'model.layers.0.q_proj.trellis'
+			dtype: 'U8'
+			shape: [i64(9000)]
+			data:  big_raw
+		},
+	], map[string]string{}) or { panic('write shard failed: ${err}') }
+	os.write_file(os.join_path(tmp_dir, 'config.json'), '{"hidden_size":256,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"vocab_size":1024}') or {
+		panic('write config.json failed: ${err}')
+	}
+
+	manifest := loader.load_model_manifest(tmp_dir) or { panic('load_model_manifest failed: ${err}') }
+
+	// 1. plan_parallel_shard_preload: skip_embed_tokens=true skips embed_tokens and splits 9000B tensor across <=4096B chunks.
+	base := unsafe { voidptr(u64(0x100000)) }
+	plan := loader.plan_parallel_shard_preload(manifest, base, u64(64 * 1024), true, 4096) or {
+		panic('plan_parallel_shard_preload failed: ${err}')
+	}
+	assert plan.tensor_count == 2
+	assert 'model.embed_tokens.weight' !in plan.tensor_ptrs
+	assert 'model.layers.0.norm.weight' in plan.tensor_ptrs
+	assert 'model.layers.0.q_proj.trellis' in plan.tensor_ptrs
+	// 256-byte GPU alignment check
+	for _, ptr in plan.tensor_ptrs {
+		assert (u64(ptr) & 255) == 0
+	}
+	// 9000B split into 4096 + 4096 + 808 = 3 chunks + 1 chunk for BF16 norm = 4 chunks
+	assert plan.chunks.len == 4
+
+	// 2. pack_preload_chunk: verify BF16 -> F16 conversion and raw byte fidelity against the real shard file.
+	shard_bytes := os.read_bytes(shard_path) or { panic('read shard failed: ${err}') }
+	mut packed_norm := []u8{len: 256}
+	loader.pack_preload_chunk(unsafe { &u8(u64(shard_bytes.data) + plan.chunks[0].file_start) },
+		plan.chunks[0], packed_norm.data)
+	for i := 0; i < 4; i++ {
+		assert packed_norm[i * 2] == 0x00 && packed_norm[i * 2 + 1] == 0x3C
+	}
+	mut packed_big0 := []u8{len: int(plan.chunks[1].gpu_len)}
+	loader.pack_preload_chunk(unsafe { &u8(u64(shard_bytes.data) + plan.chunks[1].file_start) },
+		plan.chunks[1], packed_big0.data)
+	assert packed_big0 == big_raw[..4096]
+
+	// 3. allocate_device_arena_with_external_weights + populate_warm_device_ptrs + preload_shards_parallel (dry_run)
+	mut alloc := loader.new_arena_allocator(u64(8 * 1024 * 1024))
+	_ = alloc.reserve('weights', u64(64 * 1024)) or { panic(err) }
+	_ = alloc.reserve('act_scratch_and_graph_desc', u64(64 * 1024)) or { panic(err) }
+	mut arena := loader.allocate_device_arena_with_external_weights(alloc, u64(0x200000), u64(64 * 1024), u64(7), true) or {
+		panic('allocate_device_arena_with_external_weights failed: ${err}')
+	}
+	defer {
+		arena.free()
+	}
+	assert arena.weights_warm == true
+	assert u64(arena.region_ptr('weights') or { unsafe { nil } }) == u64(0x200000)
+	mut sl := loader.new_shard_loader(manifest, &arena, true)
+	defer {
+		sl.cleanup()
+	}
+	warm_n := sl.populate_warm_device_ptrs(true) or { panic('populate_warm_device_ptrs failed: ${err}') }
+	assert warm_n == 2
+	assert sl.loaded_count == 2
+	assert 'model.layers.0.q_proj.trellis' in sl.device_ptrs
+	sp := cuda.new_stream_pair()
+	pre_n := sl.preload_shards_parallel(&sp, true) or { panic('preload_shards_parallel(dry) failed: ${err}') }
+	assert pre_n == 0
+
+	// 4. compute_model_weight_fingerprint determinism & sensitivity
+	fp_a := loader.compute_model_weight_fingerprint(manifest, false)
+	fp_b := loader.compute_model_weight_fingerprint(manifest, false)
+	fp_c := loader.compute_model_weight_fingerprint(manifest, true)
+	assert fp_a.len == 64 && fp_a == fp_b && fp_a != fp_c
+
+	// 5. Real Unix domain socket SCM_RIGHTS FD passing roundtrip
+	sock_path := os.join_path(tmp_dir, 'wk.sock')
+	lfd := C.es_unix_listen(sock_path.str)
+	assert lfd >= 0
+	defer {
+		C.close(lfd)
+		os.rm(sock_path) or {}
+	}
+	cfd := C.es_unix_connect(sock_path.str)
+	assert cfd >= 0
+	defer {
+		C.close(cfd)
+	}
+	sfd := C.es_unix_accept(lfd)
+	assert sfd >= 0
+	defer {
+		C.close(sfd)
+	}
+	payload_file := os.join_path(tmp_dir, 'fd_payload.txt')
+	os.write_file(payload_file, 'weight-keeper-scm-ok') or { panic(err) }
+	mut f_send := os.open(payload_file) or { panic(err) }
+	defer {
+		f_send.close()
+	}
+	wk_hdr := loader.encode_scm_rights_header(loader.WeightKeeperHandle{
+		model_fingerprint: fp_a
+		vmm_fd:            f_send.fd
+		total_bytes:       u64(4096)
+		num_tensors:       2
+		generation:        1
+	})
+	loader.scm_send_fd(sfd, wk_hdr, f_send.fd) or { panic('scm_send_fd failed: ${err}') }
+	recv_hdr, recv_fd := loader.scm_recv_fd(cfd, 128) or { panic('scm_recv_fd failed: ${err}') }
+	assert recv_fd >= 0
+	defer {
+		C.close(recv_fd)
+	}
+	dec := loader.decode_scm_rights_header(recv_hdr, recv_fd) or { panic('decode_scm_rights_header failed: ${err}') }
+	assert dec.model_fingerprint == fp_a && dec.total_bytes == u64(4096) && dec.num_tensors == 2
+	mut rbuf := []u8{len: 20}
+	rn := C.pread(recv_fd, rbuf.data, 20, 0)
+	assert rn == 20 && rbuf.bytestr() == 'weight-keeper-scm-ok'
+
+	// 6. Error-path coverage for attach/daemon and CUDA VMM shareable FFI in CPU build
+	if _ := loader.try_attach_weight_keeper('', manifest, false) {
+		assert false, 'empty sock_path must error'
+	}
+	if _ := loader.run_weight_keeper_daemon('', tmp_dir, false) {
+		assert false, 'empty sock_path daemon must error'
+	}
+	if !cuda.is_cuda_enabled() {
+		if _ := cuda.vmm_create_physical_shareable(4096, 0) {
+			assert false, 'expected vmm_create_physical_shareable to error when CUDA disabled'
+		}
+		if _ := cuda.vmm_export_posix_fd(1) {
+			assert false, 'expected vmm_export_posix_fd to error when CUDA disabled'
+		}
+		if _ := cuda.vmm_import_posix_fd(1) {
+			assert false, 'expected vmm_import_posix_fd to error when CUDA disabled'
+		}
+	}
+}

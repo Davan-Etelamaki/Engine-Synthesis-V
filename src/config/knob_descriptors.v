@@ -221,6 +221,7 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['sysmem_kv_mb'] = desc_int_unit('sysmem_kv_mb', 0, 2097152, 'MiB', false)
 	d['gs_mmap_path'] = desc_hard_str('')
 	d['disk_tier_path'] = desc_hard_str('')
+	d['weight_keeper_sock'] = desc_hard_str('')
 	d['gdn_state_f16'] = KnobDescriptor{
 		typ:         'bool'
 		unit:        ''

@@ -524,7 +524,13 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 			m.host_embed = tbl
 		}
 	}
-	if m.host_embed.enabled && m.host_embed.uva_mapped && m.host_embed.dev_ptr != unsafe { nil } {
+	skip_embed_preload := m.host_embed.enabled && m.host_embed.uva_mapped && m.host_embed.dev_ptr != unsafe { nil }
+	if m.device_arena.weights_warm {
+		_ = sl.populate_warm_device_ptrs(skip_embed_preload)!
+	} else if !dry_run && cuda.is_cuda_enabled() {
+		_ = sl.preload_shards_parallel(&m.streams, skip_embed_preload)!
+	}
+	if skip_embed_preload {
 		m.act.embed_w = m.host_embed.dev_ptr
 	} else {
 		emb_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.embed_tokens',

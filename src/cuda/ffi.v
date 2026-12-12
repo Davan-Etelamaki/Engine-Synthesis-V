@@ -1734,16 +1734,22 @@ type FnCuMemMap = fn (ptr u64, size u64, offset u64, handle u64, flags u64) int
 type FnCuMemSetAccess = fn (ptr u64, size u64, desc &CuMemAccessDesc, count u64) int
 type FnCuMemUnmap = fn (ptr u64, size u64) int
 type FnCuMemRelease = fn (handle u64) int
+type FnCuMemExportToShareableHandle = fn (shareable_handle voidptr, handle u64, handle_type u32, flags u64) int
+type FnCuMemImportFromShareableHandle = fn (handle &u64, os_handle voidptr, sh_handle_type u32) int
+
+const cu_mem_handle_type_posix_fd = u32(1)
 
 struct VmmDriverApi {
-	reserve      voidptr
-	free_va      voidptr
-	granularity  voidptr
-	create_phys  voidptr
-	map_chunk    voidptr
-	set_access   voidptr
-	unmap_chunk  voidptr
-	release_phys voidptr
+	reserve       voidptr
+	free_va       voidptr
+	granularity   voidptr
+	create_phys   voidptr
+	map_chunk     voidptr
+	set_access    voidptr
+	unmap_chunk   voidptr
+	release_phys  voidptr
+	export_handle voidptr
+	import_handle voidptr
 }
 
 fn vmm_load_api() ?VmmDriverApi {
@@ -1755,14 +1761,16 @@ fn vmm_load_api() ?VmmDriverApi {
 		return none
 	}
 	api := VmmDriverApi{
-		reserve:      C.dlsym(h, c'cuMemAddressReserve')
-		free_va:      C.dlsym(h, c'cuMemAddressFree')
-		granularity:  C.dlsym(h, c'cuMemGetAllocationGranularity')
-		create_phys:  C.dlsym(h, c'cuMemCreate')
-		map_chunk:    C.dlsym(h, c'cuMemMap')
-		set_access:   C.dlsym(h, c'cuMemSetAccess')
-		unmap_chunk:  C.dlsym(h, c'cuMemUnmap')
-		release_phys: C.dlsym(h, c'cuMemRelease')
+		reserve:       C.dlsym(h, c'cuMemAddressReserve')
+		free_va:       C.dlsym(h, c'cuMemAddressFree')
+		granularity:   C.dlsym(h, c'cuMemGetAllocationGranularity')
+		create_phys:   C.dlsym(h, c'cuMemCreate')
+		map_chunk:     C.dlsym(h, c'cuMemMap')
+		set_access:    C.dlsym(h, c'cuMemSetAccess')
+		unmap_chunk:   C.dlsym(h, c'cuMemUnmap')
+		release_phys:  C.dlsym(h, c'cuMemRelease')
+		export_handle: C.dlsym(h, c'cuMemExportToShareableHandle')
+		import_handle: C.dlsym(h, c'cuMemImportFromShareableHandle')
 	}
 	if api.reserve == unsafe { nil } || api.free_va == unsafe { nil }
 		|| api.granularity == unsafe { nil } || api.create_phys == unsafe { nil }
@@ -1871,4 +1879,63 @@ pub fn vmm_release_physical(handle u64) int {
 	api := vmm_load_api() or { return es_err_unsupported }
 	f := unsafe { FnCuMemRelease(api.release_phys) }
 	return f(handle)
+}
+
+pub fn vmm_create_physical_shareable(size u64, device int) !u64 {
+	if !is_cuda_enabled() {
+		return error('CUDA disabled')
+	}
+	api := vmm_load_api() or { return error('CUDA driver VMM unavailable') }
+	prop := CuMemAllocationProp{
+		alloc_type:             cu_mem_allocation_type_pinned
+		requested_handle_types: cu_mem_handle_type_posix_fd
+		location:               CuMemLocation{
+			loc_type: cu_mem_location_type_device
+			id:       i32(device)
+		}
+	}
+	mut handle := u64(0)
+	f := unsafe { FnCuMemCreate(api.create_phys) }
+	rc := f(&handle, size, &prop, 0)
+	if rc != 0 {
+		return error('cuMemCreate(shareable, ${size}) failed: rc=${rc}')
+	}
+	return handle
+}
+
+pub fn vmm_export_posix_fd(handle u64) !int {
+	if !is_cuda_enabled() {
+		return error('CUDA disabled')
+	}
+	api := vmm_load_api() or { return error('CUDA driver VMM unavailable') }
+	if api.export_handle == unsafe { nil } {
+		return error('cuMemExportToShareableHandle unavailable')
+	}
+	mut fd := i32(-1)
+	f := unsafe { FnCuMemExportToShareableHandle(api.export_handle) }
+	rc := f(voidptr(&fd), handle, cu_mem_handle_type_posix_fd, 0)
+	if rc != 0 || fd < 0 {
+		return error('cuMemExportToShareableHandle failed: rc=${rc} fd=${fd}')
+	}
+	return int(fd)
+}
+
+pub fn vmm_import_posix_fd(fd int) !u64 {
+	if !is_cuda_enabled() {
+		return error('CUDA disabled')
+	}
+	if fd < 0 {
+		return error('invalid POSIX fd: ${fd}')
+	}
+	api := vmm_load_api() or { return error('CUDA driver VMM unavailable') }
+	if api.import_handle == unsafe { nil } {
+		return error('cuMemImportFromShareableHandle unavailable')
+	}
+	mut handle := u64(0)
+	f := unsafe { FnCuMemImportFromShareableHandle(api.import_handle) }
+	rc := f(&handle, unsafe { voidptr(u64(fd)) }, cu_mem_handle_type_posix_fd)
+	if rc != 0 || handle == 0 {
+		return error('cuMemImportFromShareableHandle(fd=${fd}) failed: rc=${rc}')
+	}
+	return handle
 }

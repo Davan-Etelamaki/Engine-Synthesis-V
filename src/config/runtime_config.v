@@ -91,6 +91,7 @@ pub mut:
 	sloweave_target_itl_ms int    = 150
 	disk_cache_mb          int    = 51200
 	disk_tier_path     string = '/tmp/es_disk_tier'
+	weight_keeper_sock string
 	disk_tier_limit_gb int    = 50
 	gs_mmap_path       string
 	sysmem_recurrent_mb              int    = 4096
@@ -255,6 +256,7 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'sysmem_kv_mb' { '${c.sysmem_kv_mb}' }
 		'gs_mmap_path' { jstr(c.gs_mmap_path) }
 		'disk_tier_path' { jstr(c.disk_tier_path) }
+		'weight_keeper_sock' { jstr(c.weight_keeper_sock) }
 		'gdn_state_f16' { '${c.gdn_state_f16}' }
 		'sysmem_recurrent_mb' { '${c.sysmem_recurrent_mb}' }
 		'recurrent_checkpoint_interval_pp' { '${c.recurrent_checkpoint_interval_pp}' }
@@ -1025,7 +1027,7 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			cfg.ui_locale = v
 		}
 		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'total_kv_tokens', 'contexts', 'page_size',
-		'ple_hot_rows', 'gs_mmap_path', 'disk_tier_path', 'gdn_state_f16',
+		'ple_hot_rows', 'gs_mmap_path', 'disk_tier_path', 'weight_keeper_sock', 'gdn_state_f16',
 		'sysmem_recurrent_mb', 'sysmem_multimodal_mb', 'vision_enabled', 'ngram_ram', 'warmup',
 		'loop_overlay_path', 'kva_split_layer', 'lora_spec', 'abl_proj_path', 'draft_model_dir',
 		'kv_resident_tokens', 'embed_host', 'prefill_head_alias', 'kv_codec', 'pooling_mode',

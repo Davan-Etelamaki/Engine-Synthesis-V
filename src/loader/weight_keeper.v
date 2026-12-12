@@ -1,0 +1,270 @@
+module loader
+
+import crypto.sha256
+import cuda
+import os
+import time
+
+#include "@VMODROOT/src/loader/scm_rights_helper.h"
+
+fn C.es_unix_listen(path &char) int
+fn C.es_unix_connect(path &char) int
+fn C.es_unix_accept(listen_fd int) int
+fn C.es_scm_send_fd(sock_fd int, payload &u8, payload_len int, pass_fd int) int
+fn C.es_scm_recv_fd(sock_fd int, out_payload &u8, max_payload int, out_fd &i32) int
+fn C.read(fd int, buf voidptr, count u64) i64
+fn C.write(fd int, buf voidptr, count u64) i64
+
+pub struct AttachedWeightArena {
+pub:
+	va          u64
+	size        u64
+	handle      u64
+	fingerprint string
+	num_tensors int
+}
+
+pub fn compute_model_weight_fingerprint(manifest ModelManifest, skip_embed_tokens bool) string {
+	mut shard_idxs := []int{cap: manifest.shards.len}
+	for si, s in manifest.shards {
+		if s.path != manifest.ple_path {
+			shard_idxs << si
+		}
+	}
+	shard_idxs.sort_with_compare(fn [manifest] (a &int, b &int) int {
+		pa := os.file_name(manifest.shards[*a].path)
+		pb := os.file_name(manifest.shards[*b].path)
+		if pa < pb {
+			return -1
+		}
+		if pa > pb {
+			return 1
+		}
+		return 0
+	})
+	mut h := sha256.new()
+	h.write('esv-wk-v1|skip_embed=${skip_embed_tokens}|'.bytes()) or {}
+	for si in shard_idxs {
+		s := manifest.shards[si]
+		fsize := os.file_size(s.path)
+		mut aligned_sum := u64(0)
+		mut tcount := 0
+		for name, tm in s.tensors {
+			if tm.length == 0 {
+				continue
+			}
+			if skip_embed_tokens && is_embed_tokens_tensor(name) {
+				continue
+			}
+			aligned_sum += align_up(tm.length, 256)
+			tcount++
+		}
+		line := '${os.file_name(s.path)}:${fsize}:${s.data_offset}:${tcount}:${aligned_sum}\n'
+		h.write(line.bytes()) or {}
+	}
+	return h.sum([]).hex()
+}
+
+pub fn scm_send_fd(sock_fd int, payload []u8, pass_fd int) ! {
+	if sock_fd < 0 || pass_fd < 0 || payload.len == 0 {
+		return error('scm_send_fd: invalid args (sock=${sock_fd} fd=${pass_fd} len=${payload.len})')
+	}
+	rc := C.es_scm_send_fd(sock_fd, payload.data, payload.len, pass_fd)
+	if rc != 0 {
+		return error('es_scm_send_fd failed: rc=${rc}')
+	}
+}
+
+pub fn scm_recv_fd(sock_fd int, max_payload int) !([]u8, int) {
+	if sock_fd < 0 || max_payload <= 0 {
+		return error('scm_recv_fd: invalid args (sock=${sock_fd} max=${max_payload})')
+	}
+	mut buf := []u8{len: max_payload}
+	mut fd := i32(-1)
+	n := C.es_scm_recv_fd(sock_fd, buf.data, max_payload, &fd)
+	if n <= 0 {
+		return error('es_scm_recv_fd failed: rc=${n}')
+	}
+	return buf[..n].clone(), int(fd)
+}
+
+fn read_exact_fd(fd int, count int) ![]u8 {
+	mut out := []u8{len: count}
+	mut got := 0
+	for got < count {
+		n := C.read(fd, unsafe { voidptr(u64(out.data) + u64(got)) }, u64(count - got))
+		if n <= 0 {
+			return error('short read on sock fd: got=${got}/${count}')
+		}
+		got += int(n)
+	}
+	return out
+}
+
+fn write_exact_fd(fd int, data []u8) ! {
+	mut sent := 0
+	for sent < data.len {
+		n := C.write(fd, unsafe { voidptr(u64(data.data) + u64(sent)) }, u64(data.len - sent))
+		if n <= 0 {
+			return error('short write on sock fd: sent=${sent}/${data.len}')
+		}
+		sent += int(n)
+	}
+}
+
+pub fn try_attach_weight_keeper(sock_path string, manifest ModelManifest, skip_embed_tokens bool) !AttachedWeightArena {
+	if sock_path.len == 0 {
+		return error('weight-keeper socket path is empty')
+	}
+	if !cuda.is_cuda_enabled() || !cuda.vmm_available() {
+		return error('CUDA VMM unavailable for weight-keeper attach')
+	}
+	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
+	cfd := C.es_unix_connect(sock_path.str)
+	if cfd < 0 {
+		return error('weight-keeper connect(${sock_path}) failed: rc=${cfd}')
+	}
+	defer {
+		C.close(cfd)
+	}
+	write_exact_fd(cfd, fp.bytes())!
+	hdr_bytes, passed_fd := scm_recv_fd(cfd, 128)!
+	if passed_fd < 0 {
+		return error('weight-keeper returned no VMM fd (fingerprint mismatch or daemon rejected)')
+	}
+	defer {
+		C.close(passed_fd)
+	}
+	wk := decode_scm_rights_header(hdr_bytes, passed_fd)!
+	if wk.model_fingerprint != fp {
+		return error('weight-keeper fingerprint mismatch: got ${wk.model_fingerprint[..12]} want ${fp[..12]}')
+	}
+	gran := cuda.vmm_alloc_granularity(0)!
+	map_sz := align_up(wk.total_bytes, gran)
+	handle := cuda.vmm_import_posix_fd(passed_fd)!
+	va := cuda.vmm_reserve_va(map_sz, gran) or {
+		_ = cuda.vmm_release_physical(handle)
+		return err
+	}
+	rc_map := cuda.vmm_map_chunk(va, map_sz, handle, 0)
+	if rc_map != 0 {
+		_ = cuda.vmm_free_va(va, map_sz)
+		_ = cuda.vmm_release_physical(handle)
+		return error('vmm_map_chunk(weight-keeper) failed: rc=${rc_map}')
+	}
+	return AttachedWeightArena{
+		va:          va
+		size:        map_sz
+		handle:      handle
+		fingerprint: fp
+		num_tensors: wk.num_tensors
+	}
+}
+
+pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_tokens bool) ! {
+	if sock_path.len == 0 {
+		return error('weight-keeper requires --weight-keeper-sock <path>')
+	}
+	if model_dir.len == 0 {
+		return error('weight-keeper requires --model-dir <dir>')
+	}
+	if !cuda.is_cuda_enabled() || !cuda.vmm_available() {
+		return error('weight-keeper requires CUDA VMM support')
+	}
+	t0 := time.sys_mono_now()
+	manifest := load_model_manifest(model_dir)!
+	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
+
+	// Plan exact aligned GPU weight bytes needed (deterministic layout).
+	dry_plan := plan_parallel_shard_preload(manifest, unsafe { nil }, 0, skip_embed_tokens, preload_chunk_bytes)!
+	if dry_plan.total_aligned == 0 {
+		return error('weight-keeper: model has 0 GPU weight bytes in ${model_dir}')
+	}
+	gran := cuda.vmm_alloc_granularity(0)!
+	alloc_sz := align_up(dry_plan.total_aligned, gran)
+
+	phys_handle := cuda.vmm_create_physical_shareable(alloc_sz, 0)!
+	va := cuda.vmm_reserve_va(alloc_sz, gran) or {
+		_ = cuda.vmm_release_physical(phys_handle)
+		return err
+	}
+	rc_map := cuda.vmm_map_chunk(va, alloc_sz, phys_handle, 0)
+	if rc_map != 0 {
+		_ = cuda.vmm_free_va(va, alloc_sz)
+		_ = cuda.vmm_release_physical(phys_handle)
+		return error('weight-keeper vmm_map_chunk failed: rc=${rc_map}')
+	}
+	defer {
+		_ = cuda.vmm_unmap_chunk(va, alloc_sz)
+		_ = cuda.vmm_release_physical(phys_handle)
+		_ = cuda.vmm_free_va(va, alloc_sz)
+	}
+
+	// Build a minimal DeviceArena wrapping the shareable VMM weights region and preload in parallel.
+	mut arena_plan := new_arena_allocator(alloc_sz)
+	_ = arena_plan.reserve('weights', alloc_sz)!
+	mut reg_ptrs := map[string]voidptr{}
+	reg_ptrs['weights'] = unsafe { voidptr(va) }
+	dev_arena := DeviceArena{
+		plan:        arena_plan
+		dry_run:     false
+		region_ptrs: reg_ptrs
+	}
+	mut sl := new_shard_loader(manifest, &dev_arena, false)
+	defer {
+		sl.cleanup()
+	}
+	mut streams := cuda.new_stream_pair()
+	defer {
+		streams.destroy()
+	}
+	n_tensors := sl.preload_shards_parallel(&streams, skip_embed_tokens)!
+	vmm_fd := cuda.vmm_export_posix_fd(phys_handle)!
+	defer {
+		C.close(vmm_fd)
+	}
+
+	lfd := C.es_unix_listen(sock_path.str)
+	if lfd < 0 {
+		return error('weight-keeper listen(${sock_path}) failed: rc=${lfd}')
+	}
+	defer {
+		C.close(lfd)
+		os.rm(sock_path) or {}
+	}
+
+	wk_hdr := WeightKeeperHandle{
+		model_fingerprint: fp
+		vmm_fd:            vmm_fd
+		total_bytes:       alloc_sz
+		num_tensors:       n_tensors
+		generation:        1
+	}
+	hdr_bytes := encode_scm_rights_header(wk_hdr)
+	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
+	gib := f64(alloc_sz) / (1024.0 * 1024.0 * 1024.0)
+	println('[weight-keeper] ready sock=${sock_path} fp=${fp[..12]} tensors=${n_tensors} bytes=${gib:.2f} GiB boot_ms=${elapsed_ms:.0f}')
+	os.flush()
+
+	for {
+		cfd := C.es_unix_accept(lfd)
+		if cfd < 0 {
+			continue
+		}
+		req_fp_bytes := read_exact_fd(cfd, 64) or {
+			C.close(cfd)
+			continue
+		}
+		req_fp := req_fp_bytes.bytestr()
+		if req_fp == fp {
+			scm_send_fd(cfd, hdr_bytes, vmm_fd) or {
+				eprintln('[weight-keeper] scm_send_fd failed: ${err}')
+			}
+			println('[weight-keeper] served warm VRAM handle fp=${fp[..12]} (${gib:.2f} GiB)')
+			os.flush()
+		} else {
+			eprintln('[weight-keeper] rejected mismatched fp=${req_fp[..12]} (resident=${fp[..12]})')
+		}
+		C.close(cfd)
+	}
+}
