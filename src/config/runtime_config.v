@@ -31,7 +31,7 @@ pub mut:
 	gs_mtp_ride        bool   = true
 	gs_union           bool   = true
 	min_gs_draft_len   int    = 3
-	replay_max_tokens  int    = 255
+	replay_max_tokens  int    = 511
 	replay_gate_rounds int    = 1
 	replay_relax_veto  bool   = true
 	replay_skip_mtp    bool   = true
@@ -58,7 +58,8 @@ pub mut:
 	lm_head_screen_enabled    bool = true
 	draft_lm_32k_enabled      bool = true
 	gdn_state_int8            bool = true
-	moe_ballot_verify_enabled bool = true
+	// Disabled by default: ballot verify measured 0.70-0.74x slower than standard MoE decode at rows=2..8.
+	moe_ballot_verify_enabled bool
 	spec_adapt_k              bool = true
 	aux_stream_overlap        bool = true
 	async_attn_enabled        bool

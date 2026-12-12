@@ -1074,7 +1074,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			m.kv_bufs.mirror_pending_phys.clear()
 			m.kv_bufs.mirror_pending_slots.clear()
 			mut stage := m.kv_bufs.fp16_slab_pos
-			if batch.is_prefill {
+			if batch.is_prefill || rows > m.cfg.page_size * bsz {
 				// Release the prefilling slot(s)' open FP16 pages without sealing stale pages
 				// from previously finished requests (which may have been reallocated to live slots).
 				start_pos_pre := if batch.positions.len > 0 { int(batch.positions[0]) } else { 0 }

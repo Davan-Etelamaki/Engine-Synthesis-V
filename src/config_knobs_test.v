@@ -16,7 +16,7 @@ fn test_runtime_config_and_sampler_defaults() {
 	assert cfg.ev_draft_enabled == true
 	assert cfg.profile_stages == false
 	assert cfg.mtp_draft_tokens == 3
-	assert cfg.replay_max_tokens == 255
+	assert cfg.replay_max_tokens == 511
 	assert cfg.graph_buckets == [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
 	assert cfg.pooling_mode == 'mean'
 	cfg_last := config.RuntimeConfig{
@@ -217,7 +217,7 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	assert rb_snap.lm_head_screen_enabled == true
 	assert rb_snap.draft_lm_32k_enabled == true
 	assert rb_snap.gdn_state_int8 == true
-	assert rb_snap.moe_ballot_verify_enabled == true
+	assert rb_snap.moe_ballot_verify_enabled == false
 	assert rb_snap.photon_enabled == true
 	assert rb_snap.spec_adapt_k == true
 	assert rb_snap.aux_stream_overlap == true
@@ -226,14 +226,14 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 		method: .post
 		url:    '/admin/knobs'
 		header: auth
-		data:   '{"lm_head_screen_enabled":false,"draft_lm_32k_enabled":false,"gdn_state_int8":false,"moe_ballot_verify_enabled":false,"spec_adapt_k":false,"aux_stream_overlap":false}'
+		data:   '{"lm_head_screen_enabled":false,"draft_lm_32k_enabled":false,"gdn_state_int8":false,"moe_ballot_verify_enabled":true,"spec_adapt_k":false,"aux_stream_overlap":false}'
 	})
 	assert r_rc.status_code == 200
 	rc_snap := cs.snapshot()
 	assert rc_snap.lm_head_screen_enabled == false
 	assert rc_snap.draft_lm_32k_enabled == false
 	assert rc_snap.gdn_state_int8 == false
-	assert rc_snap.moe_ballot_verify_enabled == false
+	assert rc_snap.moe_ballot_verify_enabled == true
 	assert rc_snap.spec_adapt_k == false
 	assert rc_snap.aux_stream_overlap == false
 
@@ -246,7 +246,7 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	assert r_rc_get.body.contains('"lm_head_screen_enabled":false')
 	assert r_rc_get.body.contains('"draft_lm_32k_enabled":false')
 	assert r_rc_get.body.contains('"gdn_state_int8":false')
-	assert r_rc_get.body.contains('"moe_ballot_verify_enabled":false')
+	assert r_rc_get.body.contains('"moe_ballot_verify_enabled":true')
 	assert r_rc_get.body.contains('"spec_adapt_k":false')
 	assert r_rc_get.body.contains('"aux_stream_overlap":false')
 

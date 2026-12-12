@@ -1593,9 +1593,8 @@ pub fn (mut s Scheduler) step(mtp_short []u32, simulated_accept int) StepSummary
 			}
 		}
 	}
-	eff_replay_max := if cfg.sealkv_enabled && cfg.page_size > 1
-		&& cfg.replay_max_tokens >= cfg.page_size {
-		cfg.page_size - 1
+	eff_replay_max := if cfg.replay_max_tokens > 511 {
+		511
 	} else {
 		cfg.replay_max_tokens
 	}
@@ -1765,9 +1764,8 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 	}
 	ps := if cfg.page_size > 0 { cfg.page_size } else { 256 }
 
-	eff_replay_max := if cfg.sealkv_enabled && cfg.page_size > 1
-		&& cfg.replay_max_tokens >= cfg.page_size {
-		cfg.page_size - 1
+	eff_replay_max := if cfg.replay_max_tokens > 511 {
+		511
 	} else {
 		cfg.replay_max_tokens
 	}

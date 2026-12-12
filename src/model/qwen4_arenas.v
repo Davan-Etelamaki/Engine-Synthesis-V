@@ -1053,7 +1053,7 @@ fn (mut m Qwen4ExpModel) ensure_proj_keep_arena(req_rows int) {
 	if n_gdn == 0 {
 		return
 	}
-	cap_rows := if req_rows <= 32 { 32 } else if req_rows <= 64 { 64 } else if req_rows <= 128 { 128 } else { gdn_proj_keep_max_rows }
+	cap_rows := if req_rows <= 32 { 32 } else if req_rows <= 64 { 64 } else if req_rows <= 128 { 128 } else if req_rows <= 256 { 256 } else { gdn_proj_keep_max_rows }
 	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
 	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
 	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }

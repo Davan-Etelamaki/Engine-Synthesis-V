@@ -1,8 +1,8 @@
 module contracts
 
 fn test_next_replay_ladder_width_full_range() {
-	for cur in 0 .. 256 {
-		w := next_replay_ladder_width(cur, 256)
+	for cur in 0 .. 512 {
+		w := next_replay_ladder_width(cur, 511)
 		expected := if cur < 15 {
 			15
 		} else if cur < 31 {
@@ -11,18 +11,21 @@ fn test_next_replay_ladder_width_full_range() {
 			63
 		} else if cur < 127 {
 			127
-		} else {
+		} else if cur < 255 {
 			255
+		} else {
+			511
 		}
 		assert w == expected
-		assert w >= 1 && w <= 255
+		assert w >= 1 && w <= 511
 	}
-	// Clamping to max_tokens below ladder rung and above 255.
+	// Clamping to max_tokens below ladder rung and above 511.
 	assert next_replay_ladder_width(0, 1) == 1
 	assert next_replay_ladder_width(0, 8) == 8
 	assert next_replay_ladder_width(15, 20) == 20
 	assert next_replay_ladder_width(63, 100) == 100
 	assert next_replay_ladder_width(200, 4096) == 255
+	assert next_replay_ladder_width(255, 4096) == 511
 }
 
 fn test_snap_replay_width_to_bucket() {
@@ -44,7 +47,9 @@ fn test_snap_replay_width_to_bucket() {
 	assert snap_replay_width_to_bucket(96, 256) == 127
 	assert snap_replay_width_to_bucket(191, 256) == 127
 	assert snap_replay_width_to_bucket(192, 256) == 255
-	assert snap_replay_width_to_bucket(512, 4096) == 255
+	assert snap_replay_width_to_bucket(383, 512) == 255
+	assert snap_replay_width_to_bucket(384, 512) == 511
+	assert snap_replay_width_to_bucket(512, 4096) == 511
 	// Respects max_tokens cap.
 	assert snap_replay_width_to_bucket(200, 100) == 63
 	assert snap_replay_width_to_bucket(20, 20) == 15

@@ -406,7 +406,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 		}
 		o_out_buf = m.async_attn_y_buf(slot0, kv_idx, async_next_p)
 	}
-	if !is_prefill && bsz == 1 && rows >= 2 && rows <= gdn_proj_keep_max_rows && !use_wide_fa2 {
+	if !is_prefill && bsz == 1 && rows >= 2 && rows <= 256 && !use_wide_fa2 {
 		mut sk_slot := m.kv_bufs.page_fp16_slot
 		if l_sk == unsafe { nil } || sk_slot == unsafe { nil } {
 			sk_slot = unsafe { nil }

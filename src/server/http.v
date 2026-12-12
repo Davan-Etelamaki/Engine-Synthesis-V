@@ -1626,12 +1626,14 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				1
 			}
 			t_aux0 := time.sys_mono_now()
-			if !is_dry && cfg.draft_mode == 'dflash' && mdl.dflash_ready() && is_spec_verify && !inp.is_prefill && !is_first_prefill && !replay_used {
+			if !is_dry && cfg.draft_mode == 'dflash' && mdl.dflash_ready() && is_spec_verify && !inp.is_prefill && !is_first_prefill {
 				tap_cap := if mdl.dflash.tap_cap_rows > 0 { mdl.dflash.tap_cap_rows } else { model.dflash_max_batch * 8 }
-				if keep_end_mtp > tap_cap {
-					mdl.reset_dflash2_kv(inp.gdn_slot)
-				} else {
+				if batch_toks.len <= tap_cap {
 					mdl.append_dflash2_context_kv([i32(inp.gdn_slot)], [i32(start_pos)], keep_end_mtp)!
+				} else if keep_end_mtp == batch_toks.len {
+					mdl.append_dflash2_context_kv([i32(inp.gdn_slot)], [i32(start_pos + keep_end_mtp - tap_cap)], tap_cap)!
+				} else {
+					mdl.reset_dflash2_kv(inp.gdn_slot)
 				}
 			}
 			if cfg.draft_mode == 'mtp' && cfg.mtp_draft_tokens > 0 && !is_dry {

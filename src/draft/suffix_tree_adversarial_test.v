@@ -1,5 +1,6 @@
 module draft
 
+import contracts
 import math
 
 fn test_suffix_tree_empty_single_and_all_identical_tokens() {
@@ -677,6 +678,8 @@ fn test_replay_255_ladder_bucket_snap_and_dflash2_veto_invariants() {
 	assert next_replay_ladder_width(31, 255) == 63
 	assert next_replay_ladder_width(63, 255) == 127
 	assert next_replay_ladder_width(127, 255) == 255
+	assert next_replay_ladder_width(255, 511) == 511
+	assert contracts.snap_replay_width_to_bucket(400, 511) == 511
 	assert next_replay_ladder_width(127, 127) == 127
 
 	// 2. effective_replay_cap routed through contracts.effective_replay_cap_bound + edge cases.
@@ -707,11 +710,13 @@ fn test_replay_255_ladder_bucket_snap_and_dflash2_veto_invariants() {
 	assert b.target_width(cfg, 10, 1, 1) == 47
 	assert b.target_width(cfg, 7, 1, 1) == 31
 
-	// 4. DFlash2 8-token non-veto at matched >= 16 and prefix-3 rule at matched < 12.
+	// 4. DFlash2 8-token non-veto at matched >= 24, token-0 agreement at matched=16, and prefix-3 rule at matched < 12.
 	mut bv := new_replay_bandit(7)
 	dflash8 := [u32(1), 2, 3, 90, 91, 92, 93, 94]
 	replay8 := [u32(1), 2, 3, 4, 5, 6, 7, 8]
-	assert bv.mtp_agrees(cfg, dflash8, [u32(99), 98, 97, 96, 95, 94, 93, 92], 16)
+	assert bv.mtp_agrees(cfg, dflash8, [u32(99), 98, 97, 96, 95, 94, 93, 92], 24)
+	assert !bv.mtp_agrees(cfg, dflash8, [u32(99), 98, 97, 96, 95, 94, 93, 92], 16)
+	assert bv.mtp_agrees(cfg, dflash8, [u32(1), 98, 97, 96, 95, 94, 93, 92], 16)
 	assert bv.mtp_agrees(cfg, dflash8, replay8, 8)
 	assert !bv.mtp_agrees(cfg, [u32(1), 2, 99, 4, 5, 6, 7, 8], replay8, 8)
 }

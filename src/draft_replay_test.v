@@ -1170,7 +1170,7 @@ fn test_sticky_follow_advances_strictly_by_accepted_length() {
 
 fn test_runtime_config_wide_verify_graph_bucket_and_replay_cap() {
 	cfg := config.RuntimeConfig{}
-	assert cfg.replay_max_tokens == 255
+	assert cfg.replay_max_tokens == 511
 	assert 256 in cfg.graph_buckets
 	assert cfg.graph_buckets == [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
 	config.validate_config(cfg) or { assert false, 'default config failed validation: ${err}' }
@@ -1210,18 +1210,19 @@ fn test_replay_full_chunk_255_ladder_bucket_snap_veto_and_skip_mtp() {
 	assert b.target_width(cfg, 32, 1, 1) == 127
 	assert b.target_width(cfg, 64, 1, 1) == 255
 
-	// DFlash2 8-token non-veto at matched >= 16 (reject_streak == 0) and prefix-3 rule at matched < 12.
+	// DFlash2 8-token non-veto at matched >= 24 (reject_streak == 0), token-0 at matched >= 12, and prefix-3 at matched < 12.
 	mut b_veto := draft.new_replay_bandit(7)
 	mtp8 := [u32(10), 11, 12, 99, 98, 97, 96, 95]
 	replay8 := [u32(10), 11, 12, 13, 14, 15, 16, 17]
 	replay_diff := [u32(50), 51, 52, 53, 54, 55, 56, 57]
-	assert b_veto.mtp_agrees(cfg, mtp8, replay_diff, 16)
+	assert b_veto.mtp_agrees(cfg, mtp8, replay_diff, 24)
+	assert !b_veto.mtp_agrees(cfg, mtp8, replay_diff, 16)
 	assert b_veto.mtp_agrees(cfg, mtp8, replay8, 8)
 	assert !b_veto.mtp_agrees(cfg, [u32(10), 11, 99, 13, 14, 15, 16, 17], replay8, 8)
 	assert b_veto.mtp_agrees(cfg, [u32(10), 99, 98, 97], replay8, 12)
 	assert !b_veto.mtp_agrees(cfg, [u32(99), 11, 12, 13], replay8, 12)
 	b_veto.reject_streak = 1
-	assert !b_veto.mtp_agrees(cfg, mtp8, replay_diff, 16)
+	assert !b_veto.mtp_agrees(cfg, mtp8, replay_diff, 24)
 
 	// Scheduler sets skip_mtp=true on ForwardVerifyInput during active verbatim replay (matched >= 16).
 	scfg := config.RuntimeConfig{

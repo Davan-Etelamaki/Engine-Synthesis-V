@@ -819,7 +819,7 @@ pub fn (b &ReplayBandit) mtp_agrees(cfg ReplayConfig, mtp_short []u32, replay_dr
 	if mtp_short.len == 0 || replay_draft.len == 0 {
 		return true
 	}
-	if matched >= 16 && b.reject_streak == 0 {
+	if matched >= 24 && b.reject_streak == 0 {
 		return true
 	}
 	if cfg.relax_veto && b.reject_streak == 0 && (b.streak >= cfg.gate_rounds || matched >= 12) {

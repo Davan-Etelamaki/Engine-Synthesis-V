@@ -6,7 +6,7 @@ module contracts
 
 pub fn next_replay_ladder_width(cur int, max_tokens int) int
 	requires cur >= 0, max_tokens >= 1, max_tokens <= 4096
-	ensures result >= 1, result <= max_tokens, result <= 255
+	ensures result >= 1, result <= max_tokens, result <= 511
 {
 	next_w := if cur < 15 {
 		15
@@ -16,19 +16,24 @@ pub fn next_replay_ladder_width(cur int, max_tokens int) int
 		63
 	} else if cur < 127 {
 		127
-	} else {
+	} else if cur < 255 {
 		255
+	} else {
+		511
 	}
 	return if next_w < max_tokens { next_w } else { max_tokens }
 }
 
 pub fn snap_replay_width_to_bucket(w int, max_tokens int) int
 	requires w >= 1, max_tokens >= 1, max_tokens <= 4096
-	ensures result >= 1, result <= max_tokens, result <= 255
+	ensures result >= 1, result <= max_tokens, result <= 511
 {
 	clamped := if w < max_tokens { w } else { max_tokens }
 	if max_tokens < 7 {
 		return clamped
+	}
+	if clamped > 383 && max_tokens >= 511 {
+		return 511
 	}
 	if clamped > 191 && max_tokens >= 255 {
 		return 255
