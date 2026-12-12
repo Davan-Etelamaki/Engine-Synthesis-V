@@ -85,8 +85,17 @@ interface StageMap {
 	[k: string]: number;
 }
 
+interface WiringAlarmItem {
+	subsystem: string;
+	code: string;
+	severity: string;
+	message: string;
+}
+
 interface BenchSnap {
 	epoch?: number;
+	wiring_alarms_total?: number;
+	wiring_alarms?: WiringAlarmItem[];
 	requests_total?: number;
 	prompt_tokens_total?: number;
 	completion_tokens_total?: number;
@@ -1396,6 +1405,18 @@ async function loadBenchmark(): Promise<void> {
 	try {
 		const b = await reqJson<BenchSnap>('/admin/benchmark', 'GET');
 		lastBench = b;
+		const alarmEl = document.getElementById('wiring_alarm_banner');
+		if (alarmEl) {
+			const alarms = Array.isArray(b.wiring_alarms) ? b.wiring_alarms : [];
+			if ((b.wiring_alarms_total ?? alarms.length) > 0 && alarms.length > 0) {
+				alarmEl.style.display = 'block';
+				alarmEl.textContent = 'WIRING / LIVENESS ALARM (' + String(alarms.length) + '):\n'
+					+ alarms.map((a) => '[' + a.severity + '][' + a.subsystem + '] ' + a.code + ': ' + a.message).join('\n');
+			} else {
+				alarmEl.style.display = 'none';
+				alarmEl.textContent = '';
+			}
+		}
 		meta.textContent = 'epoch ' + String(b.epoch ?? '–')
 			+ ' · photon=' + String(b.photon_enabled ?? false)
 			+ ' · ev_draft=' + String(b.ev_draft_enabled ?? false)

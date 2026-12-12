@@ -412,7 +412,7 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 	mut has_draft_mode_override := false
 	if v := env_first(['EXL3_DRAFT_MODE', 'QWEN_EXL3_DRAFT_MODE']) {
 		low := v.trim_space().to_lower()
-		if low in ['mtp', 'ngram', 'off'] {
+		if low in ['mtp', 'dflash', 'ngram', 'off'] {
 			cfg.draft_mode = low
 			has_draft_mode_override = true
 		} else if low == 'disabled' {
@@ -798,6 +798,7 @@ fn main() {
 	mut kld_corpus_path := ''
 	mut kld_base_out := ''
 	mut kld_ref_path := ''
+	mut has_draft_mode_override := false
 
 	for i := 0; i < args.len; i++ {
 		arg := args[i]
@@ -964,10 +965,12 @@ fn main() {
 				dm := val.trim_space().to_lower()
 				if dm == 'disabled' {
 					cfg.draft_mode = 'off'
-				} else if dm in ['mtp', 'ngram', 'off'] {
+					has_draft_mode_override = true
+				} else if dm in ['mtp', 'dflash', 'ngram', 'off'] {
 					cfg.draft_mode = dm
+					has_draft_mode_override = true
 				} else {
-					eprintln('[engine-synthesis] --draft-mode must be mtp, ngram, or off, got: ${val}')
+					eprintln('[engine-synthesis] --draft-mode must be mtp, dflash, ngram, or off, got: ${val}')
 					exit(2)
 				}
 			}
@@ -1345,6 +1348,10 @@ fn main() {
 				exit(2)
 			}
 		}
+	}
+
+	if !has_draft_mode_override && (cfg.dflash_model_dir.len > 0 || cfg.draft_model_dir.len > 0) {
+		cfg.draft_mode = 'dflash'
 	}
 
 	mut store := config.new_config_store(cfg)

@@ -484,3 +484,49 @@ fn test_stream_parser_malformed_param_close_and_toolcall_variants() {
 	assert q_calls.len == 1
 	assert q_calls[0].args['msg'] == 's = "</parameter?</function></toolcall>"'
 }
+
+fn test_malformed_xml_variants_and_missing_param_close() {
+	cases := [
+		// Bare <func=NAME> without <tool_call> wrapper
+		'<func=bash><parameter=cmd>ls -la</parameter></func>',
+		// Stuttered <tool_call><tool_call>
+		'<tool_call><tool_call><function=bash><parameter=cmd>ls -la</parameter></function></tool_call>',
+		// <parameter name="cmd"> attribute syntax
+		'<tool_call><function=bash><parameter name="cmd">ls -la</parameter></function></tool_call>',
+		// Missing </parameter> between consecutive params
+		'<tool_call><function=bash><parameter=cmd>ls -la<parameter=cwd>/tmp</parameter></function></tool_call>',
+		// Typo on </function? and </tool_call?
+		'<tool_call><function=bash><parameter=cmd>ls -la</parameter></function?</tool_call?',
+	]
+	for idx, raw in cases {
+		for step in [raw.len, 1] {
+			mut p := StreamParser{
+				has_tools: true
+			}
+			mut leaked := ''
+			mut calls := []ParsedToolCall{}
+			for i := 0; i < raw.len; i += step {
+				end := if i + step < raw.len { i + step } else { raw.len }
+				for d in p.feed(raw[i..end]) {
+					leaked += d.content
+					if tc := d.tool_call {
+						calls << tc
+					}
+				}
+			}
+			for d in p.flush() {
+				leaked += d.content
+				if tc := d.tool_call {
+					calls << tc
+				}
+			}
+			assert leaked == '', 'case ${idx} step=${step} leaked: ${leaked}'
+			assert calls.len == 1, 'case ${idx} step=${step} calls=${calls.len}'
+			assert calls[0].name == 'bash'
+			assert calls[0].args['cmd'] == 'ls -la'
+			if idx == 3 {
+				assert calls[0].args['cwd'] == '/tmp'
+			}
+		}
+	}
+}

@@ -224,40 +224,62 @@ static void test_dynamic_conv(Xorshift32& rng) {
     CUDA_CHECK(cudaMemcpy(d_base, h_base.data(), h_base.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_dyn, h_dyn.data(), h_dyn.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
 
-    CUDA_CHECK((cudaError_t)es_dflash2_dynamic_conv_bf16(
-        d_x, d_base, d_dyn, d_out, bsz, block_size, hidden_dim, group_size, kernel_size, nullptr));
-    CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    for (int side = 0; side < 2; ++side) {
+        CUDA_CHECK((cudaError_t)es_dflash2_dynamic_conv_bf16(
+            d_x, d_base, d_dyn, d_out, bsz, block_size, hidden_dim, group_size, kernel_size, side, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
 
-    for (int b = 0; b < bsz; ++b) {
-        for (int t = 0; t < block_size; ++t) {
-            for (int c = 0; c < hidden_dim; ++c) {
-                int g = c / group_size;
-                size_t dyn_base = (((size_t)b * block_size + (size_t)t) * num_groups + (size_t)g) * (size_t)(2 * kernel_size);
-                float acc = 0.0f;
-                for (int k = 0; k < kernel_size; ++k) {
-                    if (t - k >= 0) {
-                        float w = bf16_to_f32(h_base[(size_t)k * hidden_dim + (size_t)c]) +
-                                  bf16_to_f32(h_dyn[dyn_base + (size_t)k]);
-                        acc += w * bf16_to_f32(h_x[((size_t)b * block_size + (size_t)(t - k)) * hidden_dim + (size_t)c]);
+        for (int b = 0; b < bsz; ++b) {
+            for (int t = 0; t < block_size; ++t) {
+                for (int c = 0; c < hidden_dim; ++c) {
+                    int g = c / group_size;
+                    size_t tok_dyn_base = ((size_t)b * block_size + (size_t)t) * (size_t)(2 * kernel_size) * (size_t)num_groups;
+                    size_t side_base_k = (size_t)side * (size_t)kernel_size;
+                    float acc = 0.0f;
+                    for (int k = 0; k < kernel_size; ++k) {
+                        if (t - k >= 0) {
+                            float w = bf16_to_f32(h_base[(side_base_k + (size_t)k) * hidden_dim + (size_t)c]) +
+                                      bf16_to_f32(h_dyn[tok_dyn_base + (side_base_k + (size_t)k) * num_groups + (size_t)g]);
+                            acc += w * bf16_to_f32(h_x[((size_t)b * block_size + (size_t)(t - k)) * hidden_dim + (size_t)c]);
+                        }
                     }
-                    if (t + k < block_size) {
-                        float w = bf16_to_f32(h_base[(size_t)(kernel_size + k) * hidden_dim + (size_t)c]) +
-                                  bf16_to_f32(h_dyn[dyn_base + (size_t)(kernel_size + k)]);
-                        acc += w * bf16_to_f32(h_x[((size_t)b * block_size + (size_t)(t + k)) * hidden_dim + (size_t)c]);
-                    }
+                    h_ref[((size_t)b * block_size + (size_t)t) * hidden_dim + (size_t)c] = acc;
                 }
-                h_ref[((size_t)b * block_size + (size_t)t) * hidden_dim + (size_t)c] = acc;
             }
+        }
+
+        ErrStats err = compute_err_bf16(h_out.data(), h_ref.data(), h_out.size());
+        std::printf("[dynamic_conv side=%d] max_abs=%.6f rel_l2=%.6f\n", side, err.max_abs, err.rel_l2);
+        if (err.max_abs > 0.03f || err.rel_l2 > 0.005f) {
+            std::fprintf(stderr, "FAIL: dynamic_conv side=%d exceeded tolerance\n", side);
+            std::exit(1);
         }
     }
 
-    ErrStats err = compute_err_bf16(h_out.data(), h_ref.data(), h_out.size());
-    std::printf("[dynamic_conv] max_abs=%.6f rel_l2=%.6f\n", err.max_abs, err.rel_l2);
-    if (err.max_abs > 0.03f || err.rel_l2 > 0.005f) {
-        std::fprintf(stderr, "FAIL: dynamic_conv exceeded tolerance\n");
-        std::exit(1);
+    // Identity-init check: base_kernel[side, 0, :] = 1.0, base_kernel[side, 1, :] = 0.0, dyn = 0 => output == input
+    std::fill(h_base.begin(), h_base.end(), f32_to_bf16(0.0f));
+    for (int side = 0; side < 2; ++side) {
+        for (int c = 0; c < hidden_dim; ++c) {
+            h_base[((size_t)side * kernel_size + 0) * hidden_dim + (size_t)c] = f32_to_bf16(1.0f);
+        }
     }
+    std::fill(h_dyn.begin(), h_dyn.end(), f32_to_bf16(0.0f));
+    CUDA_CHECK(cudaMemcpy(d_base, h_base.data(), h_base.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dyn, h_dyn.data(), h_dyn.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    for (int side = 0; side < 2; ++side) {
+        CUDA_CHECK((cudaError_t)es_dflash2_dynamic_conv_bf16(
+            d_x, d_base, d_dyn, d_out, bsz, block_size, hidden_dim, group_size, kernel_size, side, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_out.size(); ++i) {
+            if (std::fabs(bf16_to_f32(h_out[i]) - bf16_to_f32(h_x[i])) > 1e-4f) {
+                std::fprintf(stderr, "FAIL: dynamic_conv identity-init side=%d mismatch at %zu\n", side, i);
+                std::exit(1);
+            }
+        }
+    }
+    std::printf("[dynamic_conv identity_init] PASS\n");
 
     CUDA_CHECK(cudaFree(d_x));
     CUDA_CHECK(cudaFree(d_base));
@@ -289,51 +311,81 @@ static void test_kv_ring_append(Xorshift32& rng) {
     fill_rand_bf16(h_k_new, rng, -1.0f, 1.0f);
     fill_rand_bf16(h_v_new, rng, -1.0f, 1.0f);
 
-    __nv_bfloat16 *d_kn = nullptr, *d_vn = nullptr, *d_kr = nullptr, *d_vr = nullptr;
+    const float rope_theta = 10000.0f;
+    const float rms_eps = 1e-6f;
+    std::vector<__nv_bfloat16> h_knw((size_t)head_dim);
+    fill_rand_bf16(h_knw, rng, 0.5f, 1.5f);
+
+    __nv_bfloat16 *d_kn = nullptr, *d_vn = nullptr, *d_kr = nullptr, *d_vr = nullptr, *d_knw = nullptr;
     int32_t *d_slots = nullptr, *d_pos = nullptr;
     CUDA_CHECK(cudaMalloc(&d_kn, h_k_new.size() * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMalloc(&d_vn, h_v_new.size() * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMalloc(&d_kr, h_k_ring.size() * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMalloc(&d_vr, h_v_ring.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_knw, h_knw.size() * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMalloc(&d_slots, h_slots.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_pos, h_pos.size() * sizeof(int32_t)));
     CUDA_CHECK(cudaMemcpy(d_kn, h_k_new.data(), h_k_new.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_vn, h_v_new.data(), h_v_new.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_kr, 0, h_k_ring.size() * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMemset(d_vr, 0, h_v_ring.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemcpy(d_knw, h_knw.data(), h_knw.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
 
     CUDA_CHECK((cudaError_t)es_dflash2_kv_ring_append_bf16(
-        d_kn, d_vn, d_kr, d_vr, d_slots, d_pos,
-        bsz, n_new, num_kv_heads, head_dim, ring_cap, nullptr));
+        d_kn, d_vn, d_kr, d_vr, d_knw, d_slots, d_pos,
+        bsz, n_new, num_kv_heads, head_dim, ring_cap, rope_theta, rms_eps, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(h_k_ring.data(), d_kr, h_k_ring.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(h_v_ring.data(), d_vr, h_v_ring.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
 
+    std::vector<float> h_k_ref_f32(h_k_ring.size(), 0.0f);
     for (int b = 0; b < bsz; ++b) {
         int slot = h_slots[(size_t)b];
         for (int t = 0; t < n_new; ++t) {
-            int p = (h_pos[(size_t)b] + t) % ring_cap;
-            for (int i = 0; i < kv_stride; ++i) {
-                size_t src = ((size_t)b * n_new + (size_t)t) * kv_stride + (size_t)i;
-                size_t dst = ((size_t)slot * ring_cap + (size_t)p) * kv_stride + (size_t)i;
-                h_k_ref[dst] = h_k_new[src];
-                h_v_ref[dst] = h_v_new[src];
+            int pos = h_pos[(size_t)b] + t;
+            int p = pos % ring_cap;
+            for (int kvh = 0; kvh < num_kv_heads; ++kvh) {
+                std::vector<float> kv((size_t)head_dim);
+                size_t src_h = ((size_t)b * n_new + (size_t)t) * kv_stride + (size_t)kvh * head_dim;
+                size_t dst_h = ((size_t)slot * ring_cap + (size_t)p) * kv_stride + (size_t)kvh * head_dim;
+                double sq = 0.0;
+                for (int d = 0; d < head_dim; ++d) {
+                    kv[(size_t)d] = bf16_to_f32(h_k_new[src_h + (size_t)d]);
+                    sq += (double)kv[(size_t)d] * (double)kv[(size_t)d];
+                    h_v_ref[dst_h + (size_t)d] = h_v_new[src_h + (size_t)d];
+                }
+                float inv_rms = 1.0f / std::sqrt((float)(sq / head_dim) + rms_eps);
+                for (int d = 0; d < head_dim; ++d) {
+                    kv[(size_t)d] *= inv_rms * bf16_to_f32(h_knw[(size_t)d]);
+                }
+                int half_d = head_dim / 2;
+                for (int i = 0; i < half_d; ++i) {
+                    float ang = (float)pos * std::pow(rope_theta, -2.0f * (float)i / (float)head_dim);
+                    float c = std::cos(ang), s = std::sin(ang);
+                    float x0 = kv[(size_t)i], x1 = kv[(size_t)(i + half_d)];
+                    kv[(size_t)i] = x0 * c - x1 * s;
+                    kv[(size_t)(i + half_d)] = x1 * c + x0 * s;
+                }
+                for (int d = 0; d < head_dim; ++d) {
+                    h_k_ref_f32[dst_h + (size_t)d] = kv[(size_t)d];
+                }
             }
         }
     }
 
-    size_t mism = 0;
-    for (size_t i = 0; i < h_k_ring.size(); ++i) {
-        if (std::memcmp(&h_k_ring[i], &h_k_ref[i], sizeof(__nv_bfloat16)) != 0 ||
-            std::memcmp(&h_v_ring[i], &h_v_ref[i], sizeof(__nv_bfloat16)) != 0) {
-            ++mism;
+    ErrStats k_err = compute_err_bf16(h_k_ring.data(), h_k_ref_f32.data(), h_k_ring.size());
+    size_t v_mism = 0;
+    for (size_t i = 0; i < h_v_ring.size(); ++i) {
+        if (std::memcmp(&h_v_ring[i], &h_v_ref[i], sizeof(__nv_bfloat16)) != 0) {
+            ++v_mism;
         }
     }
-    std::printf("[kv_ring_append] bit_mismatches=%zu\n", mism);
-    if (mism != 0) {
-        std::fprintf(stderr, "FAIL: kv_ring_append had %zu bit mismatches\n", mism);
+    std::printf("[kv_ring_append] k_max_abs=%.6f k_rel_l2=%.6f v_bit_mismatches=%zu\n",
+                k_err.max_abs, k_err.rel_l2, v_mism);
+    if (k_err.max_abs > 0.03f || k_err.rel_l2 > 0.01f || v_mism != 0) {
+        std::fprintf(stderr, "FAIL: kv_ring_append exceeded tolerance\n");
         std::exit(1);
     }
 
@@ -341,6 +393,7 @@ static void test_kv_ring_append(Xorshift32& rng) {
     CUDA_CHECK(cudaFree(d_vn));
     CUDA_CHECK(cudaFree(d_kr));
     CUDA_CHECK(cudaFree(d_vr));
+    CUDA_CHECK(cudaFree(d_knw));
     CUDA_CHECK(cudaFree(d_slots));
     CUDA_CHECK(cudaFree(d_pos));
 }

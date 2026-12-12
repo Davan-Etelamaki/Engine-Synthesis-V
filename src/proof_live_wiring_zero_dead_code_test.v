@@ -405,9 +405,10 @@ fn test_live_wiring_model_loader_graph_loop_cjk_and_ffi_coverage() {
 	_ = cuda.dflash2_tap_hc_mean_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, 0,
 		0, 0, 0, 0, 0, st)
 	_ = cuda.dflash2_dynamic_conv_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
-		0, 0, 0, 0, 0, st)
+		0, 0, 0, 0, 0, 0, st)
 	_ = cuda.dflash2_kv_ring_append_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil },
-		unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, st)
+		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0,
+		f32(10000.0), f32(1e-6), st)
 	_ = cuda.dflash2_bidir_sliding_attn_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil },
 		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
 		unsafe { nil }, unsafe { nil }, 0, 0, 0, 0, 0, 0, f32(10000.0), f32(1e-6), st)

@@ -112,22 +112,6 @@ fn (mut h Handler) next_hex_id(prefix string) string {
 	return out
 }
 
-fn encode_tool_args_json(args map[string]string) string {
-	mut arg_keys := args.keys()
-	arg_keys.sort()
-	mut sb := strings.new_builder(128)
-	sb.write_string('{')
-	for i, k in arg_keys {
-		if i > 0 {
-			sb.write_string(',')
-		}
-		v := args[k] or { '' }
-		sb.write_string('${jstr(k)}:${encode_json_typed_value(v)}')
-	}
-	sb.write_string('}')
-	return sb.str()
-}
-
 fn parse_responses_tools(m map[string]json2.Any) !([]tokenizer.ChatTool, string, map[string]bool) {
 	mut custom_names := map[string]bool{}
 	ta := m['tools'] or { return []tokenizer.ChatTool{}, '', custom_names }
@@ -964,6 +948,13 @@ mut:
 	write_ok                    bool = true
 	include_encrypted_reasoning bool
 	compaction_secret           []u8
+	tc_streaming                bool
+	tc_id                       string
+	tc_call_id                  string
+	tc_name                     string
+	tc_is_custom                bool
+	tc_param_idx                int
+	tc_cur_key                  string
 }
 
 fn (mut st ResponsesStreamState) emit(send_event fn (string, string) bool, ev_type string, body_fields string) bool {
@@ -1121,61 +1112,147 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				return false
 			}
 		}
-		if tc := d.tool_call {
+		if td := d.tool_call_delta {
 			if prep.tool_choice_none || (!prep.parallel_tool_calls && st.tool_calls.len >= 1) {
 				return true
 			}
-			if st.active_type.len > 0 {
+			if td.is_start && !st.tc_streaming {
+				if st.active_type.len > 0 {
+					if !st.close_active_item(send_event, 'completed') {
+						return false
+					}
+				}
+				call_id := h_ptr.next_hex_id('call')
+				is_cust := custom_names[td.name]
+				item_id := if is_cust { h_ptr.next_hex_id('ctc') } else { h_ptr.next_hex_id('fc') }
+				idx := st.output_index
+				st.has_message_or_tool = true
+				st.tc_streaming = true
+				st.tc_id = item_id
+				st.tc_call_id = call_id
+				st.tc_name = td.name
+				st.tc_is_custom = is_cust
+				st.tc_param_idx = 0
+				st.tc_cur_key = ''
+				if is_cust {
+					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(item_id)},"call_id":${jstr(call_id)},"name":${jstr(td.name)},"input":"","status":"in_progress"}') {
+						return false
+					}
+				} else {
+					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(item_id)},"call_id":${jstr(call_id)},"name":${jstr(td.name)},"arguments":"","status":"in_progress"}') {
+						return false
+					}
+					if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(item_id)},"output_index":${idx},"delta":"{"') {
+						return false
+					}
+				}
+			}
+			if st.tc_streaming && td.arg_key.len > 0 && td.arg_delta.len > 0 {
+				idx := st.output_index
+				if st.tc_is_custom {
+					if !st.emit(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"delta":${jstr(td.arg_delta)}') {
+						return false
+					}
+				} else {
+					mut frag := ''
+					if td.arg_key != st.tc_cur_key {
+						if st.tc_cur_key.len > 0 {
+							frag += '",'
+						}
+						frag += '${jstr(td.arg_key)}:"${jstr_inner(td.arg_delta)}'
+						st.tc_cur_key = td.arg_key
+						st.tc_param_idx++
+					} else {
+						frag = jstr_inner(td.arg_delta)
+					}
+					if frag.len > 0 {
+						if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"delta":${jstr(frag)}') {
+							return false
+						}
+					}
+				}
+			}
+		}
+		if tc := d.tool_call {
+			if prep.tool_choice_none || (!prep.parallel_tool_calls && st.tool_calls.len >= 1) {
+				st.tc_streaming = false
+				return true
+			}
+			if !st.tc_streaming && st.active_type.len > 0 {
 				if !st.close_active_item(send_event, 'completed') {
 					return false
 				}
 			}
-			args_json := encode_tool_args_json(tc.args)
-			call_id := h_ptr.next_hex_id('call')
+			rep := cognition.repair_tool_call(tc, prep.tools, []string{})
+			rep_tc := cognition.ParsedToolCall{
+				name: rep.name
+				args: rep.args
+			}
+			schema := find_tool_schema_json(prep.tools, rep.name)
+			args_json := cognition.normalize_tool_args_json(rep.args, schema)
+			was_streaming := st.tc_streaming
+			call_id := if was_streaming { st.tc_call_id } else { h_ptr.next_hex_id('call') }
 			idx := st.output_index
 			st.has_message_or_tool = true
 			st.tool_calls << tokenizer.ChatToolCall{
 				id:        call_id
 				call_type: 'function'
-				name:      tc.name
+				name:      rep.name
 				arguments: args_json
 			}
-			if custom_names[tc.name] {
-				ctc_id := h_ptr.next_hex_id('ctc')
-				raw_inp := extract_custom_tool_input(tc, args_json)
-				if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(ctc_id)},"call_id":${jstr(call_id)},"name":${jstr(tc.name)},"input":"","status":"in_progress"}') {
-					return false
-				}
-				if !st.emit(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(ctc_id)},"output_index":${idx},"delta":${jstr(raw_inp)}') {
-					return false
+			is_cust := if was_streaming { st.tc_is_custom } else { custom_names[rep.name] }
+			if is_cust {
+				ctc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('ctc') }
+				raw_inp := extract_custom_tool_input(rep_tc, args_json)
+				if !was_streaming {
+					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(ctc_id)},"call_id":${jstr(call_id)},"name":${jstr(rep.name)},"input":"","status":"in_progress"}') {
+						return false
+					}
+					if !st.emit(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(ctc_id)},"output_index":${idx},"delta":${jstr(raw_inp)}') {
+						return false
+					}
 				}
 				if !st.emit(send_event, 'response.custom_tool_call_input.done', '"item_id":${jstr(ctc_id)},"output_index":${idx},"input":${jstr(raw_inp)}') {
 					return false
 				}
-				ctc_item := resp_custom_tool_call_item_json(ctc_id, call_id, tc.name, raw_inp, 'completed')
+				ctc_item := resp_custom_tool_call_item_json(ctc_id, call_id, rep.name, raw_inp, 'completed')
 				if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(ctc_id)},"output_index":${idx},"item":${ctc_item}') {
 					return false
 				}
 				st.completed_items << ctc_item
 				st.output_index++
 			} else {
-				fc_id := h_ptr.next_hex_id('fc')
-				if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(fc_id)},"call_id":${jstr(call_id)},"name":${jstr(tc.name)},"arguments":"","status":"in_progress"}') {
-					return false
-				}
-				if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(fc_id)},"output_index":${idx},"delta":${jstr(args_json)}') {
-					return false
+				fc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('fc') }
+				if was_streaming {
+					close_frag := if st.tc_cur_key.len > 0 { '"}' } else { '}' }
+					if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(fc_id)},"output_index":${idx},"delta":${jstr(close_frag)}') {
+						return false
+					}
+				} else {
+					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(fc_id)},"call_id":${jstr(call_id)},"name":${jstr(rep.name)},"arguments":"","status":"in_progress"}') {
+						return false
+					}
+					if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(fc_id)},"output_index":${idx},"delta":${jstr(args_json)}') {
+						return false
+					}
 				}
 				if !st.emit(send_event, 'response.function_call_arguments.done', '"item_id":${jstr(fc_id)},"output_index":${idx},"arguments":${jstr(args_json)}') {
 					return false
 				}
-				fc_item := resp_function_call_item_json(fc_id, call_id, tc.name, args_json, 'completed')
+				fc_item := resp_function_call_item_json(fc_id, call_id, rep.name, args_json, 'completed')
 				if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(fc_id)},"output_index":${idx},"item":${fc_item}') {
 					return false
 				}
 				st.completed_items << fc_item
 				st.output_index++
 			}
+			st.tc_streaming = false
+			st.tc_id = ''
+			st.tc_call_id = ''
+			st.tc_name = ''
+			st.tc_is_custom = false
+			st.tc_param_idx = 0
+			st.tc_cur_key = ''
 		}
 		return true
 	}
@@ -1335,8 +1412,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 
 	mut reason_sb := strings.new_builder(128)
 	mut text_sb := strings.new_builder(256)
-	mut tcalls := []tokenizer.ChatToolCall{}
-	mut fc_items := []string{}
+	mut parsed_tcs := []cognition.ParsedToolCall{}
 	for d in deltas {
 		if d.reasoning.len > 0 {
 			reason_sb.write_string(d.reasoning)
@@ -1345,29 +1421,46 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			text_sb.write_string(d.content)
 		}
 		if tc := d.tool_call {
-			if prep.tool_choice_none || (!prep.parallel_tool_calls && tcalls.len >= 1) {
+			if prep.tool_choice_none || (!prep.parallel_tool_calls && parsed_tcs.len >= 1) {
 				continue
 			}
-			args_json := encode_tool_args_json(tc.args)
-			call_id := h.next_hex_id('call')
-			tcalls << tokenizer.ChatToolCall{
-				id:        call_id
-				call_type: 'function'
-				name:      tc.name
-				arguments: args_json
-			}
-			if prep.custom_tool_names[tc.name] {
-				ctc_id := h.next_hex_id('ctc')
-				raw_inp := extract_custom_tool_input(tc, args_json)
-				fc_items << resp_custom_tool_call_item_json(ctc_id, call_id, tc.name, raw_inp, 'completed')
-			} else {
-				fc_id := h.next_hex_id('fc')
-				fc_items << resp_function_call_item_json(fc_id, call_id, tc.name, args_json, 'completed')
-			}
+			parsed_tcs << tc
 		}
 	}
 	reasoning_txt := reason_sb.str()
-	text := text_sb.str()
+	mut text := text_sb.str()
+	if !prep.tool_choice_none && prep.tools.len > 0 {
+		repaired_tcs, repaired_text, any_rep := finalize_tool_calls_with_repair(parsed_tcs, text,
+			finish_reason, prep.tools, []string{})
+		if any_rep {
+			parsed_tcs = repaired_tcs.clone()
+			text = repaired_text
+		}
+	}
+	mut tcalls := []tokenizer.ChatToolCall{}
+	mut fc_items := []string{}
+	for tc in parsed_tcs {
+		if prep.tool_choice_none || (!prep.parallel_tool_calls && tcalls.len >= 1) {
+			break
+		}
+		schema := find_tool_schema_json(prep.tools, tc.name)
+		args_json := cognition.normalize_tool_args_json(tc.args, schema)
+		call_id := h.next_hex_id('call')
+		tcalls << tokenizer.ChatToolCall{
+			id:        call_id
+			call_type: 'function'
+			name:      tc.name
+			arguments: args_json
+		}
+		if prep.custom_tool_names[tc.name] {
+			ctc_id := h.next_hex_id('ctc')
+			raw_inp := extract_custom_tool_input(tc, args_json)
+			fc_items << resp_custom_tool_call_item_json(ctc_id, call_id, tc.name, raw_inp, 'completed')
+		} else {
+			fc_id := h.next_hex_id('fc')
+			fc_items << resp_function_call_item_json(fc_id, call_id, tc.name, args_json, 'completed')
+		}
+	}
 	reasoning_toks := if reasoning_txt.len > 0 { h.encode_prompt(reasoning_txt).len } else { 0 }
 	usage_json := resp_usage_json(prompt_toks, comp_toks, reasoning_toks, cached_prefix)
 

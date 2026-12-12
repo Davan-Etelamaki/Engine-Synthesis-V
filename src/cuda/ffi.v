@@ -247,8 +247,8 @@ fn C.es_vision_split_qkv_f16(q_f16 voidptr, k_f16 voidptr, v_f16 voidptr, qkv_f1
 fn C.es_vision_resize_norm_patchify_f16(dst_patches_f16 voidptr, src_rgb_u8 &u8, src_h int, src_w int, dst_h int, dst_w int, patch_size int, merge_size int, temporal_patch_size int, mean0 f32, mean1 f32, mean2 f32, inv_std0 f32, inv_std1 f32, inv_std2 f32, stream voidptr) int
 fn C.es_rope_mrope_3d_yarn_f16(q_f16 voidptr, k_f16 voidptr, pos_t &i32, pos_h &i32, pos_w &i32, n_toks int, n_q_heads int, n_kv_heads int, head_dim int, rot_dim int, sec_t int, sec_h int, sec_w int, rope_theta f32, yarn_factor f32, yarn_attn_factor f32, beta_fast f32, beta_slow f32, orig_max_pos int, stream voidptr) int
 fn C.es_dflash2_tap_hc_mean_bf16(streams_f32 &f32, hidden_f16 voidptr, tap_out voidptr, bsz int, rows int, num_streams int, hidden_dim int, tap_slot int, num_taps int, stream voidptr) int
-fn C.es_dflash2_dynamic_conv_bf16(x_in voidptr, base_kernel voidptr, dyn_proj_out voidptr, x_out voidptr, bsz int, block_size int, hidden_dim int, group_size int, kernel_size int, stream voidptr) int
-fn C.es_dflash2_kv_ring_append_bf16(k_new voidptr, v_new voidptr, k_ring voidptr, v_ring voidptr, slot_ids &i32, ring_pos &i32, bsz int, n_new int, num_kv_heads int, head_dim int, ring_cap int, stream voidptr) int
+fn C.es_dflash2_dynamic_conv_bf16(x_in voidptr, base_kernel voidptr, dyn_proj_out voidptr, x_out voidptr, bsz int, block_size int, hidden_dim int, group_size int, kernel_size int, side int, stream voidptr) int
+fn C.es_dflash2_kv_ring_append_bf16(k_new voidptr, v_new voidptr, k_ring voidptr, v_ring voidptr, k_norm_w voidptr, slot_ids &i32, ring_pos &i32, bsz int, n_new int, num_kv_heads int, head_dim int, ring_cap int, rope_theta f32, rms_eps f32, stream voidptr) int
 fn C.es_dflash2_bidir_sliding_attn_bf16(q_in voidptr, k_block voidptr, v_block voidptr, k_ring voidptr, v_ring voidptr, q_norm_w voidptr, k_norm_w voidptr, slot_ids &i32, ctx_lens &i32, base_pos &i32, attn_out voidptr, bsz int, block_size int, num_q_heads int, num_kv_heads int, head_dim int, ring_cap int, rope_theta f32, rms_eps f32, stream voidptr) int
 fn C.es_dflash2_select_chain_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, vocab_size int, selector_rank int, top_k int, stream voidptr) int
 fn C.es_dflash2_select_tree_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, stream voidptr) int
@@ -2173,14 +2173,14 @@ pub fn dflash2_tap_hc_mean_bf16(streams_f32 &f32, hidden_f16 voidptr, tap_out vo
 		hidden_dim, tap_slot, num_taps, stream)
 }
 
-pub fn dflash2_dynamic_conv_bf16(x_in voidptr, base_kernel voidptr, dyn_proj_out voidptr, x_out voidptr, bsz int, block_size int, hidden_dim int, group_size int, kernel_size int, stream Stream) int {
+pub fn dflash2_dynamic_conv_bf16(x_in voidptr, base_kernel voidptr, dyn_proj_out voidptr, x_out voidptr, bsz int, block_size int, hidden_dim int, group_size int, kernel_size int, side int, stream Stream) int {
 	return C.es_dflash2_dynamic_conv_bf16(x_in, base_kernel, dyn_proj_out, x_out, bsz, block_size,
-		hidden_dim, group_size, kernel_size, stream)
+		hidden_dim, group_size, kernel_size, side, stream)
 }
 
-pub fn dflash2_kv_ring_append_bf16(k_new voidptr, v_new voidptr, k_ring voidptr, v_ring voidptr, slot_ids &i32, ring_pos &i32, bsz int, n_new int, num_kv_heads int, head_dim int, ring_cap int, stream Stream) int {
-	return C.es_dflash2_kv_ring_append_bf16(k_new, v_new, k_ring, v_ring, slot_ids, ring_pos, bsz,
-		n_new, num_kv_heads, head_dim, ring_cap, stream)
+pub fn dflash2_kv_ring_append_bf16(k_new voidptr, v_new voidptr, k_ring voidptr, v_ring voidptr, k_norm_w voidptr, slot_ids &i32, ring_pos &i32, bsz int, n_new int, num_kv_heads int, head_dim int, ring_cap int, rope_theta f32, rms_eps f32, stream Stream) int {
+	return C.es_dflash2_kv_ring_append_bf16(k_new, v_new, k_ring, v_ring, k_norm_w, slot_ids,
+		ring_pos, bsz, n_new, num_kv_heads, head_dim, ring_cap, rope_theta, rms_eps, stream)
 }
 
 pub fn dflash2_bidir_sliding_attn_bf16(q_in voidptr, k_block voidptr, v_block voidptr, k_ring voidptr, v_ring voidptr, q_norm_w voidptr, k_norm_w voidptr, slot_ids &i32, ctx_lens &i32, base_pos &i32, attn_out voidptr, bsz int, block_size int, num_q_heads int, num_kv_heads int, head_dim int, ring_cap int, rope_theta f32, rms_eps f32, stream Stream) int {

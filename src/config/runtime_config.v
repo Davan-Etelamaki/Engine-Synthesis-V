@@ -459,8 +459,8 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.default_enable_thinking !in ['auto', 'true', 'false'] {
 		return error('default_enable_thinking must be auto, true, or false, got ${cfg.default_enable_thinking}')
 	}
-	if cfg.draft_mode !in ['mtp', 'ngram', 'off'] {
-		return error('draft_mode must be mtp, ngram, or off, got ${cfg.draft_mode}')
+	if cfg.draft_mode !in ['mtp', 'dflash', 'ngram', 'off'] {
+		return error('draft_mode must be mtp, dflash, ngram, or off, got ${cfg.draft_mode}')
 	}
 	if cfg.loopcd_omega < 0.0 || cfg.loopcd_omega > 2.0 {
 		return error('loopcd_omega must be in 0.0..2.0, got ${cfg.loopcd_omega}')
@@ -994,9 +994,9 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'draft_mode' {
 			v := val.trim_space().to_lower()
-			if v !in ['mtp', 'ngram', 'off'] {
-				return error(tag_violation('draft_mode must be mtp, ngram, or off: ${val}',
-					'draft_mode', 'enum_values', '{"enum_values":["mtp","ngram","off"]}'))
+			if v !in ['mtp', 'dflash', 'ngram', 'off'] {
+				return error(tag_violation('draft_mode must be mtp, dflash, ngram, or off: ${val}',
+					'draft_mode', 'enum_values', '{"enum_values":["mtp","dflash","ngram","off"]}'))
 			}
 			cfg.draft_mode = v
 		}

@@ -566,7 +566,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 		recovery: recovery.new_recovery_manager('/tmp/es_quarantine')
 		ev_draft: draft.new_ev_draft_controller(cfg.replay_max_tokens, cfg.ev_draft_enabled)
 		smart_tree: draft.new_smart_tree_controller(cfg.spec_tree_enabled)
-		spec_ctrl: draft.new_spec_controller(spec_max_w, cfg.draft_model_dir.len > 0, cfg.draft_mode != 'off')
+		spec_ctrl: draft.new_spec_controller(spec_max_w, cfg.draft_model_dir.len > 0 || cfg.dflash_model_dir.len > 0, cfg.draft_mode != 'off')
 		spec_pv: new_spec_pv_policy(cfg.sparse_spec_enabled)
 		suffix_drafter: draft.new_suffix_tree_drafter(draft.suffix_tree_max_depth, draft.suffix_tree_max_nodes)
 		adapt_k_enabled: cfg.spec_adapt_k
@@ -1792,7 +1792,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 		}
 	}
 	draft_enabled := cfg.draft_mode != 'off'
-		&& (cfg.draft_mode == 'ngram' || cfg.draft_tokens > 0 || cfg.mtp_draft_tokens > 0)
+		&& (cfg.draft_mode == 'ngram' || cfg.draft_mode == 'dflash' || cfg.draft_tokens > 0 || cfg.mtp_draft_tokens > 0)
 	batch_suppress_spec := s.forward_batch_fn != none
 		&& (cfg.max_batch_size <= 0 || cfg.max_batch_size >= 2) && batchable_dec_n >= 2
 	skip_mtp := (draft_enabled
@@ -1803,10 +1803,14 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 	}
 
 	// Estimate graph bucket for this batch step
+	dflash_active := cfg.draft_mode == 'dflash' || cfg.dflash_model_dir.len > 0
+		|| cfg.draft_model_dir.len > 0
 	mut max_w := if !draft_enabled || batch_suppress_spec {
 		0
 	} else if skip_mtp {
 		cfg.hybrid_tokens
+	} else if dflash_active && cfg.draft_tokens > cfg.mtp_draft_tokens {
+		cfg.draft_tokens
 	} else {
 		cfg.mtp_draft_tokens
 	}
@@ -2045,22 +2049,27 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			// proven high-confidence long literal context replay (>= 16 matched tokens),
 			// routed through target_width / effective_replay_cap / merge_drafts.
 			j.ingest_sam_delta(j.tokens.len)
-			if cfg.suffix_replay_enabled && j.bandit.streak >= rcfg.gate_rounds {
+			if cfg.suffix_replay_enabled {
+				min_match := if j.bandit.streak >= rcfg.gate_rounds {
+					cfg.hybrid_tokens
+				} else {
+					12
+				}
 				mut sm := draft.SuffixMatch{}
 				if j.sam.follow_pos >= 0 && j.tokens.len >= 4 {
 					recent_start := if j.tokens.len > 16 { j.tokens.len - 16 } else { 0 }
 					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
 				}
-				if sm.matched < 16 {
-					sm = j.sam.match_suffix_sam_tiled_seeded(16, rcfg.max_tokens)
+				if sm.matched < min_match {
+					sm = j.sam.match_suffix_sam_tiled_seeded(min_match, rcfg.max_tokens)
 				}
-				if sm.matched < 16 {
+				if sm.matched < min_match {
 					sm = j.suffix_idx.match_fast(j.tokens, rcfg.max_tokens)
-					if sm.matched >= 16 && sm.match_pos >= 0 {
+					if sm.matched >= min_match && sm.match_pos >= 0 {
 						j.sam.seed_follow(sm.match_pos)
 					}
 				}
-				if sm.matched >= 16 && sm.draft.len > 0 {
+				if sm.matched >= min_match && sm.draft.len > 0 {
 					peel_w := j.bandit.target_width(rcfg, sm.matched, replay_n, dec_n)
 					policy_ok := s.spec_ctrl.should_select_suffix(sm.matched, peel_w, dec_n)
 					peel_state := draft.RowDraftState{

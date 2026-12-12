@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+echo "[pre-commit] Running wiring, GPU contract, and public hygiene gates..."
+./scripts/check_zero_unwired.sh
+./scripts/check_gpu_contracts.sh
+./scripts/check_public_hygiene.sh
+echo "[pre-commit] ALL GATES GREEN"

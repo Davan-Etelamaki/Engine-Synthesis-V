@@ -745,10 +745,18 @@ pub fn (b &ReplayBandit) target_width(cfg ReplayConfig, matched int, n_replay_ro
 	if matched < cfg.hybrid_tokens || b.reject_streak > 0 {
 		return cfg.hybrid_tokens
 	}
+	eff_r := effective_replay_cap(cfg.max_tokens, cfg.hybrid_tokens, n_replay_rows, total_rows, cfg.batch_cap)
 	if b.streak < cfg.gate_rounds && !(cfg.hyst && b.cap > cfg.hybrid_tokens) {
+		if matched >= 12 {
+			fast_w := if matched * 2 < 31 { matched * 2 } else { 31 }
+			mut w0 := if fast_w > cfg.hybrid_tokens { fast_w } else { cfg.hybrid_tokens }
+			if w0 > eff_r {
+				w0 = eff_r
+			}
+			return w0
+		}
 		return cfg.hybrid_tokens
 	}
-	eff_r := effective_replay_cap(cfg.max_tokens, cfg.hybrid_tokens, n_replay_rows, total_rows, cfg.batch_cap)
 	mut w := if cfg.anchor_chunk {
 		if b.full_copy_streak >= 1 && b.armed {
 			b.cap
@@ -785,7 +793,7 @@ pub fn (b &ReplayBandit) mtp_agrees(cfg ReplayConfig, mtp_short []u32, replay_dr
 	if mtp_short.len == 0 || replay_draft.len == 0 {
 		return true
 	}
-	if cfg.relax_veto && b.streak >= cfg.gate_rounds && b.reject_streak == 0 {
+	if cfg.relax_veto && b.reject_streak == 0 && (b.streak >= cfg.gate_rounds || matched >= 12) {
 		return replay_draft[0] == mtp_short[0]
 	}
 	lim := if mtp_short.len < replay_draft.len { mtp_short.len } else { replay_draft.len }

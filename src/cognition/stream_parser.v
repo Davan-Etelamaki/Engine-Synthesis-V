@@ -296,20 +296,22 @@ pub fn normalize_tool_args_json(args map[string]string, schema_json string) stri
 // of `trimmed`, tolerating up to two stuttered `<parameter` prefixes (with optional
 // horizontal whitespace) immediately preceding `<parameter=`, or -1 if no match.
 fn match_stuttered_param_open(trimmed string) int {
-	if trimmed.starts_with('<parameter=') {
+	if trimmed.starts_with('<parameter=') || trimmed.starts_with('<parameter ')
+		|| trimmed.starts_with('<param=') || trimmed.starts_with('<param ') {
 		return 0
 	}
 	mut pos := 0
 	for _ in 0 .. 2 {
 		if pos + 10 <= trimmed.len && trimmed[pos..pos + 10] == '<parameter' {
 			mut next := pos + 10
-			if next < trimmed.len && trimmed[next] == `=` {
+			if next < trimmed.len && (trimmed[next] == `=` || trimmed[next] == ` `) {
 				return pos
 			}
 			for next < trimmed.len && (trimmed[next] == ` ` || trimmed[next] == `\t`) {
 				next++
 			}
-			if next < trimmed.len && trimmed[next..].starts_with('<parameter=') {
+			if next < trimmed.len && (trimmed[next..].starts_with('<parameter=')
+				|| trimmed[next..].starts_with('<parameter ')) {
 				return next
 			}
 			if next < trimmed.len && trimmed[next..].starts_with('<parameter') {
@@ -322,15 +324,49 @@ fn match_stuttered_param_open(trimmed string) int {
 	return -1
 }
 
+// Parse `<parameter=KEY>`, `<param=KEY>`, `<parameter name="KEY">`, or `<param name="KEY">`.
+fn find_param_open_tag(s string, pos int) (int, int, string) {
+	mut best_s := -1
+	mut best_end := 0
+	mut best_key := ''
+	for prefix in ['<parameter=', '<param='] {
+		if idx := s.index_after(prefix, pos) {
+			if gt := s.index_after('>', idx + prefix.len) {
+				if best_s < 0 || idx < best_s {
+					best_s = idx
+					best_end = gt + 1
+					best_key = s[idx + prefix.len..gt].trim_space().trim('"\'')
+				}
+			}
+		}
+	}
+	for prefix in ['<parameter ', '<param '] {
+		if idx := s.index_after(prefix, pos) {
+			if gt := s.index_after('>', idx + prefix.len) {
+				inside := s[idx + prefix.len..gt].trim_space()
+				if inside.starts_with('name=') {
+					if best_s < 0 || idx < best_s {
+						best_s = idx
+						best_end = gt + 1
+						best_key = inside[5..].trim_space().trim('"\'')
+					}
+				}
+			}
+		}
+	}
+	return best_s, best_end, best_key
+}
+
 // is_partial_param_open_prefix reports whether `trimmed` is a streaming partial prefix
 // of `<parameter=` or a stuttered `<parameter<parameter=` opener that should be held back.
 fn is_partial_param_open_prefix(trimmed string) bool {
-	if '<parameter='.starts_with(trimmed) {
+	if '<parameter='.starts_with(trimmed) || '<parameter '.starts_with(trimmed)
+		|| '<param='.starts_with(trimmed) {
 		return true
 	}
 	if trimmed.starts_with('<parameter') {
 		rem := trimmed[10..].trim_left(' \t')
-		if rem.len > 0 && '<parameter='.starts_with(rem) {
+		if rem.len > 0 && ('<parameter='.starts_with(rem) || '<parameter '.starts_with(rem)) {
 			return true
 		}
 	}
@@ -340,18 +376,15 @@ fn is_partial_param_open_prefix(trimmed string) bool {
 pub fn is_valid_tool_boundary(tail string) bool {
 	trimmed := tail.trim_left(' \n\r\t')
 	return trimmed.len == 0 || match_stuttered_param_open(trimmed) >= 0
-		|| trimmed.starts_with('</function>') || trimmed.starts_with('</func>')
-		|| trimmed.starts_with('</tool_call>') || trimmed.starts_with('</tool_calls>')
-		|| trimmed.starts_with('</toolcall>') || trimmed.starts_with('</function_call>')
+		|| match_func_closer_len(trimmed) > 0
+		|| match_tool_call_closer_len(trimmed) > 0
 }
 
 @[inline]
 fn is_confirmed_tool_boundary(trimmed_tail string) bool {
 	return match_stuttered_param_open(trimmed_tail) >= 0
-		|| trimmed_tail.starts_with('</function>')
-		|| trimmed_tail.starts_with('</func>') || trimmed_tail.starts_with('</tool_call>')
-		|| trimmed_tail.starts_with('</tool_calls>') || trimmed_tail.starts_with('</toolcall>')
-		|| trimmed_tail.starts_with('</function_call>')
+		|| match_func_closer_len(trimmed_tail) > 0
+		|| match_tool_call_closer_len(trimmed_tail) > 0
 }
 
 // Strong structural boundary required for mid-stream unpaired-quote recovery so
@@ -368,8 +401,8 @@ fn is_strong_unpaired_quote_boundary(trimmed_tail string) bool {
 	}
 	param_off := match_stuttered_param_open(trimmed_tail)
 	if param_off >= 0 {
-		if gt := trimmed_tail.index_after('>', param_off + 11) {
-			ci, _ := find_next_param_close_tag(trimmed_tail, gt + 1)
+		if gt := trimmed_tail.index_after('>', param_off + 7) {
+			ci, _ := find_next_param_close_tag(trimmed_tail, gt + 1, false)
 			if ci >= 0 {
 				return true
 			}
@@ -381,12 +414,15 @@ fn is_strong_unpaired_quote_boundary(trimmed_tail string) bool {
 // Find the next `</parameter>` closing tag starting at `pos`, also tolerating a
 // single-character bracket typo (e.g. `</parameter?`) or missing `>` (`</parameter`)
 // when immediately followed by a confirmed structural XML tool boundary.
-fn find_next_param_close_tag(s string, pos int) (int, int) {
+fn find_next_param_close_tag(s string, pos int, allow_eof bool) (int, int) {
 	mut scan := pos
 	for scan < s.len {
 		idx := s.index_after('</parameter', scan) or { return -1, 0 }
 		after_stem := idx + 11
 		if after_stem >= s.len {
+			if allow_eof {
+				return idx, 11
+			}
 			return -1, 0
 		}
 		ch := s[after_stem]
@@ -395,14 +431,20 @@ fn find_next_param_close_tag(s string, pos int) (int, int) {
 		}
 		// Missing `>`: `</parameter` directly followed by structural boundary (e.g. `</function>`)
 		trimmed_no_gt := s[after_stem..].trim_left(' \n\r\t')
-		if is_confirmed_tool_boundary(trimmed_no_gt) {
+		if is_confirmed_tool_boundary(trimmed_no_gt) || (allow_eof && trimmed_no_gt.len == 0) {
 			return idx, 11
 		}
-		// Single non-alnum typo char (e.g. `</parameter?` or `</parameter/`) followed by boundary
-		if !is_ascii_alnum(ch) && after_stem + 1 < s.len {
-			trimmed_typo := s[after_stem + 1..].trim_left(' \n\r\t')
-			if is_confirmed_tool_boundary(trimmed_typo) {
-				return idx, 12
+		// Single non-alnum typo char (e.g. `</parameter?` or `</parameter/`) followed by boundary or EOF
+		if !is_ascii_alnum(ch) {
+			if after_stem + 1 >= s.len {
+				if allow_eof {
+					return idx, 12
+				}
+			} else {
+				trimmed_typo := s[after_stem + 1..].trim_left(' \n\r\t')
+				if is_confirmed_tool_boundary(trimmed_typo) || (allow_eof && trimmed_typo.len == 0) {
+					return idx, 12
+				}
 			}
 		}
 		scan = after_stem
@@ -469,22 +511,38 @@ fn find_valid_param_close_incremental(s string, start_pos int, init_d bool, init
 	mut fallback_len := 12
 
 	for pos < s.len {
-		next_open := s.index_after('<parameter=', pos) or { s.len }
-		next_close, close_len := find_next_param_close_tag(s, pos)
-		if next_close < 0 {
+		no_s, no_end, _ := find_param_open_tag(s, pos)
+		next_open := if no_s >= 0 { no_s } else { s.len }
+		next_close, close_len := find_next_param_close_tag(s, pos, allow_unclosed_quote)
+		if next_close < 0 && next_open >= s.len {
 			break
 		}
-		if next_open < next_close {
+		if next_open < next_close || (next_close < 0 && next_open < s.len) {
 			in_d, in_s, in_bt, esc = advance_quote_state(s, q_pos, next_open, in_d, in_s,
 				in_bt, esc)
 			q_pos = next_open
 			if !allow_unclosed_quote && (in_d || in_s || in_bt) {
-				pos = next_open + 11
+				pos = no_end
 				continue
 			}
+			// Missing `</parameter>` recovery: if a new `<parameter=...>` appears outside quotes
+			// at depth == 1 and has a single closing `</parameter>` followed by another boundary
+			// (no nested second `</parameter>`), implicitly close the current parameter at next_open.
+			if depth == 1 && next_close > no_end {
+				after_nc, _ := find_next_param_close_tag(s, next_close + close_len, allow_unclosed_quote)
+				if after_nc < 0 {
+					return next_open, 0
+				}
+			}
+			if depth == 1 && next_close < 0 && allow_unclosed_quote {
+				return next_open, 0
+			}
 			depth++
-			pos = next_open + 11
+			pos = no_end
 			continue
+		}
+		if next_close < 0 {
+			break
 		}
 		in_d, in_s, in_bt, esc = advance_quote_state(s, q_pos, next_close, in_d, in_s, in_bt,
 			esc)
@@ -617,14 +675,45 @@ fn find_next_tool_call_opener(s string) int {
 	return best
 }
 
+fn match_func_closer_len(s string) int {
+	for stem in ['</function', '</func'] {
+		if s.starts_with(stem) {
+			if s.len > stem.len && s[stem.len] == `>` {
+				return stem.len + 1
+			}
+			if s.len == stem.len {
+				return stem.len
+			}
+			ch := s[stem.len]
+			if !is_ascii_alnum(ch) {
+				if s.len == stem.len + 1 {
+					return stem.len + 1
+				}
+				rem := s[stem.len + 1..].trim_left(' \n\r\t')
+				if rem.len == 0 || match_tool_call_closer_len(rem) > 0 {
+					return stem.len + 1
+				}
+			}
+		}
+	}
+	return 0
+}
+
 fn find_tool_call_closer(s string, scan_start int) (int, int) {
 	mut best := -1
 	mut clen := 0
-	for tag in ['</tool_call>', '</tool_calls>', '</toolcall>', '</function_call>'] {
-		if idx := s.index_after(tag, scan_start) {
-			if best < 0 || idx < best {
+	for stem in ['</tool_call', '</tool_calls', '</toolcall', '</function_call'] {
+		if idx := s.index_after(stem, scan_start) {
+			after := idx + stem.len
+			mut l := 0
+			if after < s.len && s[after] == `>` {
+				l = stem.len + 1
+			} else if after < s.len && !is_ascii_alnum(s[after]) {
+				l = stem.len + 1
+			}
+			if l > 0 && (best < 0 || idx < best) {
 				best = idx
-				clen = tag.len
+				clen = l
 			}
 		}
 	}
@@ -632,9 +721,14 @@ fn find_tool_call_closer(s string, scan_start int) (int, int) {
 }
 
 fn match_tool_call_closer_len(s string) int {
-	for tag in ['</tool_call>', '</tool_calls>', '</toolcall>', '</function_call>'] {
-		if s.starts_with(tag) {
-			return tag.len
+	for stem in ['</tool_call', '</tool_calls', '</toolcall', '</function_call'] {
+		if s.starts_with(stem) {
+			if s.len > stem.len && s[stem.len] == `>` {
+				return stem.len + 1
+			}
+			if s.len > stem.len && !is_ascii_alnum(s[stem.len]) {
+				return stem.len + 1
+			}
 		}
 	}
 	return 0
@@ -736,7 +830,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				p.buf = p.buf[open_tc_len..]
 				continue
 			}
-			if p.has_tools && p.buf.starts_with('<function=') {
+			if p.has_tools && (p.buf.starts_with('<function=') || p.buf.starts_with('<func=')
+				|| p.buf.starts_with('<function ')) {
 				p.in_tool = true
 				p.bare_fn_tool = true
 				p.tool_name = ''
@@ -751,9 +846,11 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 			ti := p.buf.index('<think>') or { p.buf.len }
 			mut ci := if p.has_tools { find_next_tool_call_opener(p.buf) } else { p.buf.len }
 			if p.has_tools {
-				if bfi := p.buf.index('<function=') {
-					if bfi < ci {
-						ci = bfi
+				for bare_tag in ['<function=', '<func=', '<function '] {
+					if bfi := p.buf.index(bare_tag) {
+						if bfi < ci {
+							ci = bfi
+						}
 					}
 				}
 			}
@@ -768,7 +865,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 				}
 				hold_tags := if p.has_tools {
 					['<think>', '<tool_call>', '<tool_calls>', '<toolcall>', '<function_call>',
-						'<function=']
+						'<function=', '<func=', '<function ']
 				} else {
 					['<think>']
 				}
@@ -831,6 +928,11 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 			// Inside <tool_call>...</tool_call>: support both XML <function=NAME> and JSON {...}.
 			if p.tool_name.len == 0 {
 				trimmed_tc := p.buf.trim_left(' \n\r\t')
+				stut_tc := match_tool_call_opener_len(trimmed_tc)
+				if stut_tc > 0 {
+					p.buf = trimmed_tc[stut_tc..]
+					continue
+				}
 				mut is_json_cand := false
 				if trimmed_tc.len > 0 {
 					is_xml_cand := trimmed_tc.starts_with('<function=')
@@ -838,6 +940,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 						|| trimmed_tc.starts_with('<func=') || '<func='.starts_with(trimmed_tc)
 						|| trimmed_tc.starts_with('<function ')
 						|| '<function '.starts_with(trimmed_tc)
+						|| '<tool_call>'.starts_with(trimmed_tc)
+						|| '<toolcall>'.starts_with(trimmed_tc)
 						|| match_tool_call_closer_len(trimmed_tc) > 0
 						|| '</tool_call>'.starts_with(trimmed_tc)
 						|| '</tool_calls>'.starts_with(trimmed_tc)
@@ -968,8 +1072,8 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					p.reset_param_scan()
 					continue
 				}
-				if trimmed.starts_with('</function>') || trimmed.starts_with('</func>') {
-					fn_close_len := if trimmed.starts_with('</function>') { 11 } else { 7 }
+				fn_close_len := match_func_closer_len(trimmed)
+				if fn_close_len > 0 && (is_eof || trimmed.len > fn_close_len || trimmed.ends_with('>')) {
 					p.buf = trimmed[fn_close_len..]
 					if p.bare_fn_tool {
 						after_fn := p.buf.trim_left(' \n\r\t')
@@ -1011,15 +1115,14 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					continue
 				}
 				stut_off := match_stuttered_param_open(trimmed)
-				ps := if stut_off >= 0 {
-					stut_off
-				} else {
-					trimmed.index('<parameter=') or { break }
+				search_from := if stut_off >= 0 { stut_off } else { 0 }
+				ps, pe, pkey := find_param_open_tag(trimmed, search_from)
+				if ps < 0 {
+					break
 				}
-				gt := trimmed.index_after('>', ps) or { break }
-				p.cur_param = trimmed[ps + 11..gt].trim_space()
+				p.cur_param = pkey
 				p.param_depth = 1
-				p.buf = trimmed[gt + 1..]
+				p.buf = trimmed[pe..]
 				p.reset_param_scan()
 				continue
 			}

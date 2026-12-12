@@ -131,10 +131,11 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_tap_hc_mean_bf16
 }
 
 // ============================================================================
-// 2. Grouped bidirectional dynamic depthwise convolution across draft block
+// 2. Grouped causal dynamic depthwise convolution across draft block
 // ============================================================================
-// base_kernel:  [2, kernel_size, hidden_dim]  (dir 0 = backward t-k, dir 1 = forward t+k)
-// dyn_proj_out: [bsz, block_size, num_groups, 2, kernel_size]
+// base_kernel:  [2, kernel_size, hidden_dim]  (side 0 = input conv, side 1 = output conv)
+// dyn_proj_out: [bsz, block_size, 2, kernel_size, num_groups]
+// Strictly causal taps: t_src = t - k for k = 0 .. kernel_size - 1 (zero-padded for t_src < 0).
 __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_dynamic_conv_bf16_kernel(
     const __nv_bfloat16* __restrict__ x_in,
     const __nv_bfloat16* __restrict__ base_kernel,
@@ -144,7 +145,8 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_dynamic_conv_bf1
     int block_size,
     int hidden_dim,
     int group_size,
-    int kernel_size)
+    int kernel_size,
+    int side)
 {
     const int c = (int)blockIdx.x * kDFlash2BlockThreads + (int)threadIdx.x;
     const int t = (int)blockIdx.y;
@@ -156,34 +158,21 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_dynamic_conv_bf1
     const int num_groups = hidden_dim / group_size;
     const int g = c / group_size;
     const int64_t x_batch_base = (int64_t)b * (int64_t)block_size * (int64_t)hidden_dim + c;
-    const int64_t dyn_base = (((int64_t)b * (int64_t)block_size + (int64_t)t) * (int64_t)num_groups + (int64_t)g) * (int64_t)(2 * kernel_size);
+    const int64_t tok_dyn_base = ((int64_t)b * (int64_t)block_size + (int64_t)t) * (int64_t)(2 * kernel_size) * (int64_t)num_groups;
+    const int64_t side_base_k  = (int64_t)side * (int64_t)kernel_size;
 
     float acc = 0.0f;
     for (int k = 0; k < kernel_size; ++k) {
-        // Direction 0: backward tap (t - k)
-        const int t_bwd = t - k;
-        if (t_bwd >= 0) {
+        const int t_src = t - k;
+        if (t_src >= 0) {
             float w = 0.0f;
             if (base_kernel != nullptr) {
-                w += bf16_to_f32(base_kernel[(int64_t)k * (int64_t)hidden_dim + c]);
+                w += bf16_to_f32(base_kernel[(side_base_k + (int64_t)k) * (int64_t)hidden_dim + c]);
             }
             if (dyn_proj_out != nullptr) {
-                w += bf16_to_f32(dyn_proj_out[dyn_base + k]);
+                w += bf16_to_f32(dyn_proj_out[tok_dyn_base + (side_base_k + (int64_t)k) * (int64_t)num_groups + g]);
             }
-            acc += w * bf16_to_f32(x_in[x_batch_base + (int64_t)t_bwd * (int64_t)hidden_dim]);
-        }
-
-        // Direction 1: forward tap (t + k)
-        const int t_fwd = t + k;
-        if (t_fwd < block_size) {
-            float w = 0.0f;
-            if (base_kernel != nullptr) {
-                w += bf16_to_f32(base_kernel[(int64_t)(kernel_size + k) * (int64_t)hidden_dim + c]);
-            }
-            if (dyn_proj_out != nullptr) {
-                w += bf16_to_f32(dyn_proj_out[dyn_base + kernel_size + k]);
-            }
-            acc += w * bf16_to_f32(x_in[x_batch_base + (int64_t)t_fwd * (int64_t)hidden_dim]);
+            acc += w * bf16_to_f32(x_in[x_batch_base + (int64_t)t_src * (int64_t)hidden_dim]);
         }
     }
 
@@ -191,44 +180,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_dynamic_conv_bf1
 }
 
 // ============================================================================
-// 3. Per-slot circular sliding KV ring append
-// ============================================================================
-__global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_kv_ring_append_bf16_kernel(
-    const __nv_bfloat16* __restrict__ k_new,
-    const __nv_bfloat16* __restrict__ v_new,
-    __nv_bfloat16* __restrict__ k_ring,
-    __nv_bfloat16* __restrict__ v_ring,
-    const int32_t* __restrict__ slot_ids,
-    const int32_t* __restrict__ ring_pos,
-    int bsz,
-    int n_new,
-    int kv_stride,
-    int ring_cap)
-{
-    const int idx = (int)blockIdx.x * kDFlash2BlockThreads + (int)threadIdx.x;
-    const int t = (int)blockIdx.y;
-    const int b = (int)blockIdx.z;
-    if (b >= bsz || t >= n_new || idx >= kv_stride) {
-        return;
-    }
-
-    const int32_t slot = slot_ids[b];
-    if (slot < 0) {
-        return;
-    }
-
-    const int64_t p64 = ((int64_t)ring_pos[b] + (int64_t)t) % (int64_t)ring_cap;
-    const int p = (int)(p64 < 0 ? (p64 + ring_cap) : p64);
-
-    const int64_t src_off = ((int64_t)b * (int64_t)n_new + (int64_t)t) * (int64_t)kv_stride + idx;
-    const int64_t dst_off = ((int64_t)slot * (int64_t)ring_cap + (int64_t)p) * (int64_t)kv_stride + idx;
-
-    k_ring[dst_off] = k_new[src_off];
-    v_ring[dst_off] = v_new[src_off];
-}
-
-// ============================================================================
-// 4. Bidirectional sliding-window attention with fused QK-RMSNorm + RoPE
+// Shared QK-RMSNorm + Half-Split NEOX RoPE helper (used by ring append & attn)
 // ============================================================================
 __device__ __forceinline__ void apply_rmsnorm_rope_smem(
     float* s_vec,
@@ -270,6 +222,66 @@ __device__ __forceinline__ void apply_rmsnorm_rope_smem(
     }
     __syncthreads();
 }
+
+// ============================================================================
+// 3. Per-slot circular sliding KV ring append with fused K-RMSNorm + RoPE
+// ============================================================================
+__global__ __launch_bounds__(kDFlash2AttnThreads) void dflash2_kv_ring_append_bf16_kernel(
+    const __nv_bfloat16* __restrict__ k_new,
+    const __nv_bfloat16* __restrict__ v_new,
+    __nv_bfloat16* __restrict__ k_ring,
+    __nv_bfloat16* __restrict__ v_ring,
+    const __nv_bfloat16* __restrict__ k_norm_w,
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ ring_pos,
+    int bsz,
+    int n_new,
+    int num_kv_heads,
+    int head_dim,
+    int ring_cap,
+    float rope_theta,
+    float rms_eps)
+{
+    const int kvh = (int)blockIdx.x;
+    const int t   = (int)blockIdx.y;
+    const int b   = (int)blockIdx.z;
+    const int tid = (int)threadIdx.x;
+    if (b >= bsz || t >= n_new || kvh >= num_kv_heads) {
+        return;
+    }
+
+    const int32_t slot = slot_ids[b];
+    if (slot < 0) {
+        return;
+    }
+
+    const int pos = (int)((int64_t)ring_pos[b] + (int64_t)t);
+    const int64_t p64 = (int64_t)pos % (int64_t)ring_cap;
+    const int p = (int)(p64 < 0 ? (p64 + ring_cap) : p64);
+
+    __shared__ float s_k[kDFlash2MaxHeadDim];
+    __shared__ float s_reduce[kDFlash2AttnThreads / 32];
+
+    const int64_t kv_stride = (int64_t)num_kv_heads * (int64_t)head_dim;
+    const int64_t src_off = ((int64_t)b * (int64_t)n_new + (int64_t)t) * kv_stride + (int64_t)kvh * (int64_t)head_dim;
+    const int64_t dst_off = ((int64_t)slot * (int64_t)ring_cap + (int64_t)p) * kv_stride + (int64_t)kvh * (int64_t)head_dim;
+
+    for (int d = tid; d < head_dim; d += kDFlash2AttnThreads) {
+        s_k[d] = bf16_to_f32(k_new[src_off + d]);
+        v_ring[dst_off + d] = v_new[src_off + d];
+    }
+    __syncthreads();
+
+    apply_rmsnorm_rope_smem(s_k, k_norm_w, s_reduce, head_dim, pos, rope_theta, rms_eps);
+
+    for (int d = tid; d < head_dim; d += kDFlash2AttnThreads) {
+        k_ring[dst_off + d] = f32_to_bf16(s_k[d]);
+    }
+}
+
+// ============================================================================
+// 4. Bidirectional sliding-window attention with fused QK-RMSNorm + RoPE
+// ============================================================================
 
 __global__ __launch_bounds__(kDFlash2AttnThreads) void dflash2_bidir_sliding_attn_bf16_kernel(
     const __nv_bfloat16* __restrict__ q_in,
@@ -1024,11 +1036,12 @@ extern "C" cudaError_t es_dflash2_dynamic_conv_bf16(
     int hidden_dim,
     int group_size,
     int kernel_size,
+    int side,
     cudaStream_t stream)
 {
     if (x_in == nullptr || x_out == nullptr || bsz <= 0 || block_size <= 0 ||
         hidden_dim <= 0 || group_size <= 0 || kernel_size <= 0 ||
-        (hidden_dim % group_size) != 0) {
+        (hidden_dim % group_size) != 0 || (side != 0 && side != 1)) {
         return cudaErrorInvalidValue;
     }
 
@@ -1038,7 +1051,7 @@ extern "C" cudaError_t es_dflash2_dynamic_conv_bf16(
 
     dflash2_dynamic_conv_bf16_kernel<<<grid, block, 0, stream>>>(
         x_in, base_kernel, dyn_proj_out, x_out,
-        bsz, block_size, hidden_dim, group_size, kernel_size);
+        bsz, block_size, hidden_dim, group_size, kernel_size, side);
     return cudaGetLastError();
 }
 
@@ -1047,6 +1060,7 @@ extern "C" cudaError_t es_dflash2_kv_ring_append_bf16(
     const __nv_bfloat16* v_new,
     __nv_bfloat16* k_ring,
     __nv_bfloat16* v_ring,
+    const __nv_bfloat16* k_norm_w,
     const int32_t* slot_ids,
     const int32_t* ring_pos,
     int bsz,
@@ -1054,25 +1068,26 @@ extern "C" cudaError_t es_dflash2_kv_ring_append_bf16(
     int num_kv_heads,
     int head_dim,
     int ring_cap,
+    float rope_theta,
+    float rms_eps,
     cudaStream_t stream)
 {
     if (k_new == nullptr || v_new == nullptr || k_ring == nullptr || v_ring == nullptr ||
         slot_ids == nullptr || ring_pos == nullptr ||
-        bsz <= 0 || n_new <= 0 || num_kv_heads <= 0 || head_dim <= 0 || ring_cap <= 0) {
+        bsz <= 0 || n_new <= 0 || num_kv_heads <= 0 || head_dim <= 0 ||
+        head_dim > kDFlash2MaxHeadDim || (head_dim & 1) != 0 || ring_cap <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    if (n_new > 65535 || bsz > 65535 || num_kv_heads > 65535) {
         return cudaErrorInvalidValue;
     }
 
-    const int64_t kv_stride_64 = (int64_t)num_kv_heads * (int64_t)head_dim;
-    if (kv_stride_64 <= 0 || kv_stride_64 > INT_MAX || n_new > 65535 || bsz > 65535) {
-        return cudaErrorInvalidValue;
-    }
-    const int kv_stride = (int)kv_stride_64;
-    const dim3 block(kDFlash2BlockThreads);
-    const dim3 grid((kv_stride + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads, n_new, bsz);
+    const dim3 block(kDFlash2AttnThreads);
+    const dim3 grid(num_kv_heads, n_new, bsz);
 
     dflash2_kv_ring_append_bf16_kernel<<<grid, block, 0, stream>>>(
-        k_new, v_new, k_ring, v_ring, slot_ids, ring_pos,
-        bsz, n_new, kv_stride, ring_cap);
+        k_new, v_new, k_ring, v_ring, k_norm_w, slot_ids, ring_pos,
+        bsz, n_new, num_kv_heads, head_dim, ring_cap, rope_theta, rms_eps);
     return cudaGetLastError();
 }
 

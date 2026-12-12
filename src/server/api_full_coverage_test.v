@@ -2763,3 +2763,111 @@ fn test_w5_01_w5_02_adaptive_think_kv_preservation_and_rejected_defaults() {
 	assert def_rc.answer_temp == f32(-1.0)
 	assert cognition.verify_rejected_optimizations_off(def_rc.answer_temp, os.getenv('DRAFT_CONFIDENCE'))
 }
+
+fn test_all_subsystem_wiring_alarms_and_healthy_green() {
+	// Healthy DFlash2 + DiskTier + vLLM histograms + 0 faults => 0 alarms
+	mut ok_cfg := config.RuntimeConfig{
+		draft_mode:       'dflash'
+		dflash_model_dir: '/models/dflash2'
+		draft_tokens:     8
+		disk_cache_mb:    8192
+	}
+	healthy := evaluate_wiring_alarms_from_input(WiringAlarmInput{
+		cfg:                  ok_cfg
+		has_model:            true
+		dflash_ready:         true
+		dflash_block_size:    8
+		dflash_drafts:        32
+		dflash_ctx_appends:   128
+		has_disk:             true
+		requests_total:       10
+		decode_tokens_total:  200
+		active_jobs:          1
+		faulted_jobs_total:   0
+		draft_proposed_total: 100
+		draft_accepted_total: 65
+		vllm_ttft_count:      10
+		eager_fallback:       false
+	})
+	assert healthy.len == 0, 'expected 0 alarms on healthy state, got ${healthy}'
+
+	// Broken state: every subsystem alarm must fire!
+	bad_cfg := config.RuntimeConfig{
+		draft_mode:       'dflash'
+		dflash_model_dir: '/models/dflash2'
+		draft_tokens:     3
+		disk_cache_mb:    8192
+	}
+	bad_a := evaluate_wiring_alarms_from_input(WiringAlarmInput{
+		cfg:                  bad_cfg
+		has_model:            true
+		dflash_ready:         true
+		dflash_block_size:    8
+		dflash_drafts:        20
+		dflash_ctx_appends:   0
+		has_disk:             false
+		requests_total:       10
+		decode_tokens_total:  200
+		active_jobs:          1
+		faulted_jobs_total:   2
+		draft_proposed_total: 23
+		draft_accepted_total: 0
+		vllm_ttft_count:      0
+		eager_fallback:       true
+	})
+	mut codes := map[string]bool{}
+	for a in bad_a {
+		codes[a.code] = true
+	}
+	assert codes['dflash_zero_context_kv']
+	assert codes['dflash_zero_acceptance']
+	assert codes['dflash_truncated_width']
+	assert codes['disk_tier_configured_not_mounted']
+	assert codes['vllm_histograms_inert']
+	assert codes['eager_fallback_stuck']
+	assert codes['faulted_jobs_nonzero']
+
+	// DFlash configured but not loaded + spec dead under load
+	not_loaded := evaluate_wiring_alarms_from_input(WiringAlarmInput{
+		cfg:                 ok_cfg
+		has_model:           true
+		dflash_ready:        false
+		has_disk:            true
+		requests_total:      1
+		decode_tokens_total: 128
+		active_jobs:         1
+		vllm_ttft_count:     1
+	})
+	mut nl_codes := map[string]bool{}
+	for a in not_loaded {
+		nl_codes[a.code] = true
+	}
+	assert nl_codes['dflash_configured_not_loaded']
+	assert nl_codes['spec_dead_under_load']
+}
+
+fn test_responses_streaming_incremental_tool_call_deltas_and_schema_coercion() {
+	_, mut h := cov_new_handler(fn (_p []u32, _s cognition.SamplerParams, _l cognition.LoopDecision) InferenceResult {
+		return InferenceResult{
+			chunks:            [
+				'<tool_call><function=write_file>',
+				'<parameter=path>src/demo.v</parameter>',
+				'<parameter=content>fn main() {\n    println("hello world from streaming tool call")\n    println("second line of streamed payload")\n}</parameter>',
+				'<parameter=overwrite>true</parameter>',
+				'</function></tool_call>',
+			]
+			completion_tokens: 40
+			finish_reason:     'stop'
+		}
+	})
+	body := '{"model":"test-model","stream":true,"input":"write demo","tools":[{"type":"function","name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"overwrite":{"type":"boolean"}}}}]}'
+	r := h.handle(cov_post('/v1/responses', body))
+	assert r.status_code == 200
+	assert r.body.contains('response.output_item.added')
+	assert r.body.contains('response.function_call_arguments.delta')
+	assert r.body.contains('response.function_call_arguments.done')
+	assert r.body.contains('\\"overwrite\\":true')
+	// Prove multiple incremental delta events fired before .done!
+	delta_cnt := r.body.count('event: response.function_call_arguments.delta')
+	assert delta_cnt >= 3, 'expected >=3 incremental function_call_arguments.delta events, got ${delta_cnt}'
+}

@@ -9,6 +9,7 @@ import model
 import net
 import net.http
 import os
+import scheduler
 import strings
 import substrate
 import sync
@@ -599,6 +600,179 @@ fn (mut h Handler) handle_kv_pivot(req http.Request) http.Response {
 	return json_resp(.ok, '{"ok":true,"status":"pivoted","snapshot_id":${jstr(snapshot_id)},"split_layer":${split_layer},"recommended_split_layer":${recommended},"prefill_load":${prefill_load:.4f},"decode_load":${decode_load:.4f}}')
 }
 
+pub struct WiringAlarm {
+pub:
+	subsystem string
+	code      string
+	severity  string
+	message   string
+}
+
+pub struct WiringAlarmInput {
+pub:
+	cfg                  config.RuntimeConfig
+	has_model            bool
+	dflash_ready         bool
+	dflash_block_size    int
+	dflash_drafts        u64
+	dflash_ctx_appends   u64
+	has_disk             bool
+	requests_total       u64
+	decode_tokens_total  u64
+	active_jobs          int
+	faulted_jobs_total   u64
+	draft_proposed_total u64
+	draft_accepted_total u64
+	vllm_ttft_count      u64
+	eager_fallback       bool
+}
+
+pub fn evaluate_wiring_alarms_from_input(inp WiringAlarmInput) []WiringAlarm {
+	mut alarms := []WiringAlarm{}
+	want_dflash := inp.cfg.dflash_model_dir.len > 0 || inp.cfg.draft_model_dir.len > 0
+		|| inp.cfg.draft_mode == 'dflash'
+	if want_dflash && !inp.dflash_ready && inp.has_model {
+		alarms << WiringAlarm{
+			subsystem: 'dflash'
+			code:      'dflash_configured_not_loaded'
+			severity:  'CRITICAL'
+			message:   'DFlash2 configured/requested but drafter is NOT GPU-ready'
+		}
+	}
+	if inp.dflash_ready && inp.dflash_drafts >= 4 && inp.dflash_ctx_appends == 0 {
+		alarms << WiringAlarm{
+			subsystem: 'dflash'
+			code:      'dflash_zero_context_kv'
+			severity:  'CRITICAL'
+			message:   'DFlash2 is drafting (${inp.dflash_drafts} calls) but context KV ring has 0 appends'
+		}
+	}
+	if inp.dflash_ready && inp.dflash_drafts >= 16 && inp.draft_proposed_total >= 16
+		&& inp.draft_accepted_total == 0 {
+		alarms << WiringAlarm{
+			subsystem: 'dflash'
+			code:      'dflash_zero_acceptance'
+			severity:  'CRITICAL'
+			message:   'DFlash2 has 0% acceptance across ${inp.draft_proposed_total} proposed tokens'
+		}
+	}
+	if inp.dflash_ready && inp.decode_tokens_total >= 32 && inp.dflash_drafts == 0 {
+		alarms << WiringAlarm{
+			subsystem: 'dflash'
+			code:      'dflash_drafts_inert'
+			severity:  'CRITICAL'
+			message:   'DFlash2 is GPU-ready but 0 drafts fired after ${inp.decode_tokens_total} decode tokens'
+		}
+	}
+	if inp.dflash_ready && inp.cfg.draft_mode == 'dflash' && inp.dflash_block_size > 2
+		&& inp.cfg.draft_tokens > 0 && inp.cfg.draft_tokens < inp.dflash_block_size - 1 {
+		alarms << WiringAlarm{
+			subsystem: 'dflash'
+			code:      'dflash_truncated_width'
+			severity:  'CRITICAL'
+			message:   'DFlash2 block_size=${inp.dflash_block_size} truncated by draft_tokens=${inp.cfg.draft_tokens}'
+		}
+	}
+	if inp.cfg.draft_mode != 'off' && inp.decode_tokens_total >= 64 && inp.draft_proposed_total == 0
+		&& inp.active_jobs <= 1 {
+		alarms << WiringAlarm{
+			subsystem: 'speculation'
+			code:      'spec_dead_under_load'
+			severity:  'CRITICAL'
+			message:   'Speculation armed (draft_mode=${inp.cfg.draft_mode}) but 0 draft tokens proposed after ${inp.decode_tokens_total} decode tokens'
+		}
+	}
+	if inp.cfg.disk_cache_mb > 0 && !inp.has_disk && inp.has_model {
+		alarms << WiringAlarm{
+			subsystem: 'storage'
+			code:      'disk_tier_configured_not_mounted'
+			severity:  'CRITICAL'
+			message:   'disk_cache_mb=${inp.cfg.disk_cache_mb} configured but DiskTier is not mounted'
+		}
+	}
+	if inp.requests_total >= 5 && inp.vllm_ttft_count == 0 {
+		alarms << WiringAlarm{
+			subsystem: 'telemetry'
+			code:      'vllm_histograms_inert'
+			severity:  'CRITICAL'
+			message:   '${inp.requests_total} requests served but vLLM TTFT histogram count is 0'
+		}
+	}
+	if inp.eager_fallback && inp.decode_tokens_total >= 32 {
+		alarms << WiringAlarm{
+			subsystem: 'recovery'
+			code:      'eager_fallback_stuck'
+			severity:  'CRITICAL'
+			message:   'CUDA graph recovery stuck in eager fallback after ${inp.decode_tokens_total} decode tokens'
+		}
+	}
+	if inp.faulted_jobs_total > 0 {
+		alarms << WiringAlarm{
+			subsystem: 'engine'
+			code:      'faulted_jobs_nonzero'
+			severity:  'CRITICAL'
+			message:   '${inp.faulted_jobs_total} faulted jobs recorded'
+		}
+	}
+	return alarms
+}
+
+fn wiring_alarms_json(alarms []WiringAlarm) string {
+	if alarms.len == 0 {
+		return '[]'
+	}
+	mut items := []string{cap: alarms.len}
+	for a in alarms {
+		items << '{"subsystem":${jstr(a.subsystem)},"code":${jstr(a.code)},"severity":${jstr(a.severity)},"message":${jstr(a.message)}}'
+	}
+	return '[${items.join(',')}]'
+}
+
+fn (mut h Handler) log_new_wiring_alarms(alarms []WiringAlarm) {
+	if alarms.len == 0 {
+		return
+	}
+	h.metrics.mu.@lock()
+	defer {
+		h.metrics.mu.unlock()
+	}
+	for a in alarms {
+		if !h.metrics.alarm_logged[a.code] {
+			h.metrics.alarm_logged[a.code] = true
+			eprintln('[WIRING-ALARM][${a.severity}][${a.subsystem}] ${a.code}: ${a.message}')
+		}
+	}
+}
+
+fn (mut h Handler) collect_wiring_alarms(cfg config.RuntimeConfig, sched_m scheduler.SchedulerMetrics, req_tot u64, acc_tot u64, prop_tot u64, dflash_drafts u64, dflash_ctx_appends u64, eager_fb bool) []WiringAlarm {
+	has_mdl := h.opts.model != unsafe { nil }
+	df_ready := has_mdl && h.opts.model.dflash_ready()
+	df_bs := if df_ready { h.opts.model.dflash.cfg.block_size } else { 0 }
+	mut p3 := p3_compat_state()
+	p3.mu.@lock()
+	vllm_ttft_n := p3.ttft_hist_count
+	p3.mu.unlock()
+	alarms := evaluate_wiring_alarms_from_input(WiringAlarmInput{
+		cfg:                  cfg
+		has_model:            has_mdl
+		dflash_ready:         df_ready
+		dflash_block_size:    df_bs
+		dflash_drafts:        dflash_drafts
+		dflash_ctx_appends:   dflash_ctx_appends
+		has_disk:             h.disk != unsafe { nil }
+		requests_total:       req_tot
+		decode_tokens_total:  sched_m.total_decode_tokens
+		active_jobs:          sched_m.active_jobs
+		faulted_jobs_total:   sched_m.faulted_jobs
+		draft_proposed_total: prop_tot
+		draft_accepted_total: acc_tot
+		vllm_ttft_count:      vllm_ttft_n
+		eager_fallback:       eager_fb
+	})
+	h.log_new_wiring_alarms(alarms)
+	return alarms
+}
+
 fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) http.Response {
 	cfg := h.cfg_store.snapshot()
 	mut used_pages := 0
@@ -662,6 +836,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	tpl_ff_toks := h.metrics.tpl_ff_tokens
 	dflash_drafts := h.metrics.dflash_drafts_total
 	dflash_trimmed := h.metrics.dflash_trimmed_tokens_total
+	dflash_ctx_appends := h.metrics.dflash_ctx_kv_appends_total
 	h.metrics.mu.unlock()
 
 	radix_hits := sched_m.radix_prefix_hits
@@ -697,6 +872,11 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	// in-flight HTTP requests.
 	active_j := sched_m.active_jobs
 
+	eager_fb := h.sched.recovery.is_eager_fallback()
+	alarms := h.collect_wiring_alarms(cfg, sched_m, req_tot, acc_tot, prop_tot, dflash_drafts,
+		dflash_ctx_appends, eager_fb)
+	alarms_json := wiring_alarms_json(alarms)
+
 	tok_per_sec := if dec_ms > 0.0 {
 		f64(comp_toks) / (dec_ms / 1000.0)
 	} else if ld_tps > 0.0 {
@@ -707,7 +887,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	accept_hdr := req.header.get(.accept) or { '' }
 	want_json := (query['format'] or { '' }) == 'json' || accept_hdr.contains('application/json')
 	if want_json {
-		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed}}')
+		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed},"dflash_ctx_kv_appends_total":${dflash_ctx_appends},"wiring_alarms_total":${alarms.len},"wiring_alarms":${alarms_json}}')
 	}
 	mut sb := strings.new_builder(512)
 	sb.write_string('# HELP es_tok_per_sec Decode throughput in tokens per second\n')
@@ -758,6 +938,15 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sb.write_string('# HELP es_dflash_trimmed_tokens_total DFlash2 draft tokens trimmed by confidence threshold\n')
 	sb.write_string('# TYPE es_dflash_trimmed_tokens_total counter\n')
 	sb.write_string('es_dflash_trimmed_tokens_total ${dflash_trimmed}\n')
+	sb.write_string('# HELP es_dflash_ctx_kv_appends_total DFlash2 context KV ring token appends\n')
+	sb.write_string('# TYPE es_dflash_ctx_kv_appends_total counter\n')
+	sb.write_string('es_dflash_ctx_kv_appends_total ${dflash_ctx_appends}\n')
+	sb.write_string('# HELP es_wiring_alarms_total Active runtime wiring/liveness alarms across all subsystems\n')
+	sb.write_string('# TYPE es_wiring_alarms_total gauge\n')
+	sb.write_string('es_wiring_alarms_total ${alarms.len}\n')
+	for a in alarms {
+		sb.write_string('es_wiring_alarm{subsystem="${a.subsystem}",code="${a.code}",severity="${a.severity}"} 1\n')
+	}
 	sb.write_string('es_sysmem_kv_mb ${cfg.sysmem_kv_mb}\n')
 	sb.write_string('es_sysmem_recurrent_mb ${cfg.sysmem_recurrent_mb}\n')
 	sb.write_string('es_disk_cache_mb ${cfg.disk_cache_mb}\n')
@@ -1502,7 +1691,16 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			cfg := h.cfg_store.snapshot()
 			h.metrics.mu.@lock()
 			active := h.metrics.active_jobs
+			h_req_tot := h.metrics.requests_total
+			h_hook_acc := h.metrics.hook_accepted_draft
+			h_hook_prop := h.metrics.hook_proposed_draft
+			h_df_drafts := h.metrics.dflash_drafts_total
+			h_df_ctx := h.metrics.dflash_ctx_kv_appends_total
 			h.metrics.mu.unlock()
+			h_sched_m := h.sched.metrics()
+			h_alarms := h.collect_wiring_alarms(cfg, h_sched_m, h_req_tot,
+				h_hook_acc + h_sched_m.acc_a, h_hook_prop + h_sched_m.acc_w, h_df_drafts,
+				h_df_ctx, h.sched.recovery.is_eager_fallback())
 			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
 			mut caps := ['"chat_completions"', '"completions"', '"responses"', '"anthropic_messages"',
 				'"streaming_sse"', '"prompt_progress"', '"prompt_logprobs"', '"timings"',
@@ -1510,7 +1708,7 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			if has_vision {
 				caps << '"vision"'
 			}
-			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","capabilities":[${caps.join(',')}]}')
+			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"capabilities":[${caps.join(',')}]}')
 		}
 		'/' {
 			return h.handle_ollama_root(req)
@@ -1855,6 +2053,10 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			l_ttft := h.metrics.last_ttft_ms
 			tpl_ff_chunks := h.metrics.tpl_ff_chunks
 			tpl_ff_toks := h.metrics.tpl_ff_tokens
+			b_hook_acc := h.metrics.hook_accepted_draft
+			b_hook_prop := h.metrics.hook_proposed_draft
+			b_df_drafts := h.metrics.dflash_drafts_total
+			b_df_ctx := h.metrics.dflash_ctx_kv_appends_total
 			h.metrics.mu.unlock()
 			mut sched_m := h.sched.metrics()
 			mut sb := model.StageBreakdown{}
@@ -1884,7 +2086,10 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			avg_ttft := if ttft_n > 0 { ttft_sum / f64(ttft_n) } else if l_ttft > 0.0 { l_ttft } else { 0.0 }
 			avg_dec_tps := if dec_sum > 0.0 { f64(comp_tot) / (dec_sum / 1000.0) } else if ld_tps > 0.0 { ld_tps } else { 0.0 }
 			eff_kv := config.total_context_tokens(cfg)
-			return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"avg_ttft_ms":${avg_ttft:.3f},"avg_decode_tps":${avg_dec_tps:.3f},"last_prefill_tokens":${lp_tok},"last_prefill_ms":${lp_ms:.3f},"last_prefill_tps":${lp_tps:.3f},"last_decode_tokens":${ld_tok},"last_decode_ms":${ld_ms:.3f},"last_decode_tps":${ld_tps:.3f},"last_ttft_ms":${l_ttft:.3f},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"disk_tier_bytes":${disk_bytes},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"photon_enabled":${cfg.photon_enabled},"draft_tokens":${cfg.draft_tokens},"ev_draft_enabled":${cfg.ev_draft_enabled},"total_kv_tokens":${eff_kv},"profile_stages":${cfg.profile_stages},"stage_profiling_enabled":${sb.enabled},"stages":{"ple_ms":${sb.ple_ms:.3f},"gr_mix_ms":${sb.gr_mix_ms:.3f},"gdn_proj_ms":${sb.gdn_proj_ms:.3f},"gdn_recur_ms":${sb.gdn_recur_ms:.3f},"qsa_proj_ms":${sb.qsa_proj_ms:.3f},"qsa_attn_ms":${sb.qsa_attn_ms:.3f},"moe_route_ms":${sb.moe_route_ms:.3f},"moe_experts_ms":${sb.moe_experts_ms:.3f},"shared_expert_ms":${sb.shared_expert_ms:.3f},"lm_head_sample_ms":${sb.lm_head_sample_ms:.3f}}}')
+			b_alarms := h.collect_wiring_alarms(cfg, sched_m, req_tot,
+				b_hook_acc + sched_m.acc_a, b_hook_prop + sched_m.acc_w, b_df_drafts, b_df_ctx,
+				h.sched.recovery.is_eager_fallback())
+			return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"avg_ttft_ms":${avg_ttft:.3f},"avg_decode_tps":${avg_dec_tps:.3f},"last_prefill_tokens":${lp_tok},"last_prefill_ms":${lp_ms:.3f},"last_prefill_tps":${lp_tps:.3f},"last_decode_tokens":${ld_tok},"last_decode_ms":${ld_ms:.3f},"last_decode_tps":${ld_tps:.3f},"last_ttft_ms":${l_ttft:.3f},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"disk_tier_bytes":${disk_bytes},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"photon_enabled":${cfg.photon_enabled},"draft_tokens":${cfg.draft_tokens},"ev_draft_enabled":${cfg.ev_draft_enabled},"total_kv_tokens":${eff_kv},"dflash_drafts_total":${b_df_drafts},"dflash_ctx_kv_appends_total":${b_df_ctx},"wiring_alarms_total":${b_alarms.len},"wiring_alarms":${wiring_alarms_json(b_alarms)},"profile_stages":${cfg.profile_stages},"stage_profiling_enabled":${sb.enabled},"stages":{"ple_ms":${sb.ple_ms:.3f},"gr_mix_ms":${sb.gr_mix_ms:.3f},"gdn_proj_ms":${sb.gdn_proj_ms:.3f},"gdn_recur_ms":${sb.gdn_recur_ms:.3f},"qsa_proj_ms":${sb.qsa_proj_ms:.3f},"qsa_attn_ms":${sb.qsa_attn_ms:.3f},"moe_route_ms":${sb.moe_route_ms:.3f},"moe_experts_ms":${sb.moe_experts_ms:.3f},"shared_expert_ms":${sb.shared_expert_ms:.3f},"lm_head_sample_ms":${sb.lm_head_sample_ms:.3f}}}')
 		}
 		'/metrics' {
 			return h.handle_metrics(req, query)

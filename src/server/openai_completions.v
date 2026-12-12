@@ -555,7 +555,8 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 			}
 			idx := tc_json_list.len
 			parsed_tcs << tc
-			tc_json_list << encode_tool_call_json(tc, idx, 'call_${req_id}_${idx}')
+			tc_json_list << encode_tool_call_json_with_schema(tc, idx, 'call_${req_id}_${idx}',
+				find_tool_schema_json(tools, tc.name))
 		}
 	}
 	mut content_str := content_sb.str()
@@ -572,7 +573,8 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 				if !parallel_tool_calls && idx >= 1 {
 					break
 				}
-				tc_json_list << encode_tool_call_json(tc, idx, 'call_${req_id}_${idx}')
+				tc_json_list << encode_tool_call_json_with_schema(tc, idx, 'call_${req_id}_${idx}',
+					find_tool_schema_json(tools, tc.name))
 			}
 		}
 	}
@@ -1257,7 +1259,11 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 			}
 			return true
 		}
-		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none] (d cognition.StreamDelta) bool {
+		mut tc_live := false
+		mut tc_live_ptr := &tc_live
+		mut tc_cur_key := ''
+		mut tc_cur_key_ptr := &tc_cur_key
+		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, mut tc_live_ptr, mut tc_cur_key_ptr, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools] (d cognition.StreamDelta) bool {
 			if d.reasoning.len > 0 {
 				evt := '${choice_pfx}{"reasoning_content":${jstr(d.reasoning)},"reasoning":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n'
 				write_sse_chunk(mut conn_ptr, evt) or {
@@ -1289,21 +1295,91 @@ fn (mut h Handler) stream_chat_completions_map(req_map map[string]json2.Any, mut
 					return false
 				}
 			}
+			if td := d.tool_call_delta {
+				if tool_choice_none || (!parallel_tool_calls && emit.tool_idx >= 1) {
+					return true
+				}
+				if td.is_start && !unsafe { *tc_live_ptr } {
+					idx := emit.tool_idx
+					call_id := if ci == 0 { 'call_${req_id}_${idx}' } else { 'call_${req_id}_${ci}_${idx}' }
+					unsafe {
+						*tc_live_ptr = true
+						*tc_cur_key_ptr = ''
+					}
+					evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"id":${jstr(call_id)},"type":"function","function":{"name":${jstr(td.name)},"arguments":"{"}}]},"finish_reason":null}]}\n\n'
+					write_sse_chunk(mut conn_ptr, evt) or {
+						emit.write_ok = false
+						return false
+					}
+				}
+				if unsafe { *tc_live_ptr } && td.arg_key.len > 0 && td.arg_delta.len > 0 {
+					idx := emit.tool_idx
+					cur_k := unsafe { *tc_cur_key_ptr }
+					mut frag := ''
+					if td.arg_key != cur_k {
+						if cur_k.len > 0 {
+							frag += '",'
+						}
+						frag += '${jstr(td.arg_key)}:"${jstr_inner(td.arg_delta)}'
+						unsafe {
+							*tc_cur_key_ptr = td.arg_key
+						}
+					} else {
+						frag = jstr_inner(td.arg_delta)
+					}
+					if frag.len > 0 {
+						evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${jstr(frag)}}}]},"finish_reason":null}]}\n\n'
+						write_sse_chunk(mut conn_ptr, evt) or {
+							emit.write_ok = false
+							return false
+						}
+					}
+				}
+			}
 			if tc := d.tool_call {
 				if tool_choice_none {
+					unsafe {
+						*tc_live_ptr = false
+						*tc_cur_key_ptr = ''
+					}
 					return true
 				}
 				if !parallel_tool_calls && emit.tool_idx >= 1 {
+					unsafe {
+						*tc_live_ptr = false
+						*tc_cur_key_ptr = ''
+					}
 					return true
 				}
 				idx := emit.tool_idx
-				call_id := if ci == 0 { 'call_${req_id}_${idx}' } else { 'call_${req_id}_${ci}_${idx}' }
-				tc_json := encode_tool_call_json(tc, idx, call_id)
-				emit.tool_idx++
-				evt := '${choice_pfx}{"tool_calls":[${tc_json}]},"finish_reason":null}]}\n\n'
-				write_sse_chunk(mut conn_ptr, evt) or {
-					emit.write_ok = false
-					return false
+				if unsafe { *tc_live_ptr } {
+					cur_k := unsafe { *tc_cur_key_ptr }
+					close_frag := if cur_k.len > 0 { '"}' } else { '}' }
+					unsafe {
+						*tc_live_ptr = false
+						*tc_cur_key_ptr = ''
+					}
+					emit.tool_idx++
+					evt := '${choice_pfx}{"tool_calls":[{"index":${idx},"function":{"arguments":${jstr(close_frag)}}}]},"finish_reason":null}]}\n\n'
+					write_sse_chunk(mut conn_ptr, evt) or {
+						emit.write_ok = false
+						return false
+					}
+				} else {
+					rep := cognition.repair_tool_call(tc, tools, []string{})
+					rep_tc := cognition.ParsedToolCall{
+						name: rep.name
+						args: rep.args
+					}
+					schema := find_tool_schema_json(tools, rep.name)
+					call_id := if ci == 0 { 'call_${req_id}_${idx}' } else { 'call_${req_id}_${ci}_${idx}' }
+					tc_json := encode_tool_call_json_with_schema(rep_tc, idx, call_id, schema)
+					emit.tool_idx++
+					evt := '${choice_pfx}{"tool_calls":[${tc_json}]},"finish_reason":null}]}\n\n'
+					write_sse_chunk(mut conn_ptr, evt) or {
+						emit.write_ok = false
+						return false
+					}
 				}
 			}
 			return true

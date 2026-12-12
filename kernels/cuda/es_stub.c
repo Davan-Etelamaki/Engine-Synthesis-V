@@ -3101,21 +3101,22 @@ int es_dflash2_tap_hc_mean_bf16(
 int es_dflash2_dynamic_conv_bf16(
     const void* x_in, const void* base_kernel, const void* dyn_proj_out,
     void* x_out, int bsz, int block_size, int hidden_dim,
-    int group_size, int kernel_size, es_stream_t stream) {
+    int group_size, int kernel_size, int side, es_stream_t stream) {
     (void)x_in; (void)base_kernel; (void)dyn_proj_out; (void)x_out;
     (void)bsz; (void)block_size; (void)hidden_dim;
-    (void)group_size; (void)kernel_size; (void)stream;
+    (void)group_size; (void)kernel_size; (void)side; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
 
 int es_dflash2_kv_ring_append_bf16(
     const void* k_new, const void* v_new, void* k_ring, void* v_ring,
-    const int32_t* slot_ids, const int32_t* ring_pos,
+    const void* k_norm_w, const int32_t* slot_ids, const int32_t* ring_pos,
     int bsz, int n_new, int num_kv_heads, int head_dim, int ring_cap,
-    es_stream_t stream) {
-    (void)k_new; (void)v_new; (void)k_ring; (void)v_ring;
+    float rope_theta, float rms_eps, es_stream_t stream) {
+    (void)k_new; (void)v_new; (void)k_ring; (void)v_ring; (void)k_norm_w;
     (void)slot_ids; (void)ring_pos; (void)bsz; (void)n_new;
-    (void)num_kv_heads; (void)head_dim; (void)ring_cap; (void)stream;
+    (void)num_kv_heads; (void)head_dim; (void)ring_cap;
+    (void)rope_theta; (void)rms_eps; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
 

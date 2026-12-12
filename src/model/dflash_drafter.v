@@ -125,6 +125,7 @@ pub mut:
 	confidence_thresh f32 = 0.35
 	total_drafts      u64
 	trimmed_tokens    u64
+	ctx_kv_appends    u64
 }
 
 fn json_int_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def int) int {
@@ -517,21 +518,23 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	q_dim := u64(d.cfg.num_attention_heads) * u64(d.cfg.head_dim)
 	n_taps := u64(if d.cfg.target_layer_ids.len > 0 { d.cfg.target_layer_ids.len } else { 5 })
 	tot_rows := u64(eff_bsz) * bs
+	cap_rows_i := if ring_cap > 0 && ring_cap < 2048 { ring_cap } else { 2048 }
+	ctx_rows := if u64(cap_rows_i) > tot_rows { u64(cap_rows_i) } else { tot_rows }
 	conv_groups := if d.cfg.conv_group_size > 0 { h / u64(d.cfg.conv_group_size) } else { h / 16 }
 	conv_k := u64(if d.cfg.conv_kernel_size > 0 { d.cfg.conv_kernel_size } else { 2 })
 	vocab := u64(if d.cfg.vocab_size > 0 { d.cfg.vocab_size } else { 248320 })
 	sel_rank := u64(if d.cfg.selector_rank > 0 { d.cfg.selector_rank } else { 256 })
 
-	d.tap_buf = cuda.malloc_device(tot_rows * n_taps * h * 2)!
-	d.ctx_proj_buf = cuda.malloc_device(tot_rows * h * 2)!
+	d.tap_buf = cuda.malloc_device(ctx_rows * n_taps * h * 2)!
+	d.ctx_proj_buf = cuda.malloc_device(ctx_rows * h * 2)!
 	d.x_buf = cuda.malloc_device(tot_rows * h * 2)!
 	d.x_norm_buf = cuda.malloc_device(tot_rows * h * 2)!
 	d.x_norm_f16_buf = cuda.malloc_device(tot_rows * h * 2)!
 	d.conv_dyn_buf = cuda.malloc_device(tot_rows * conv_groups * conv_k * 2 * 2)!
 	d.conv_out_buf = cuda.malloc_device(tot_rows * h * 2)!
 	d.q_buf = cuda.malloc_device(tot_rows * q_dim * 2)!
-	d.k_buf = cuda.malloc_device(tot_rows * kv_dim * 2)!
-	d.v_buf = cuda.malloc_device(tot_rows * kv_dim * 2)!
+	d.k_buf = cuda.malloc_device(ctx_rows * kv_dim * 2)!
+	d.v_buf = cuda.malloc_device(ctx_rows * kv_dim * 2)!
 	d.attn_out_buf = cuda.malloc_device(tot_rows * q_dim * 2)!
 	d.mlp_gate_buf = cuda.malloc_device(tot_rows * inter * 2)!
 	d.mlp_up_buf = cuda.malloc_device(tot_rows * inter * 2)!
@@ -552,7 +555,7 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	d.d_tree_scores = &f32(cuda.malloc_device(16 * 4)!)
 	d.d_tree_count = &int(cuda.malloc_device(4)!)
 	d.scratch_bsz = eff_bsz
-	d.tap_cap_rows = int(tot_rows)
+	d.tap_cap_rows = int(ctx_rows)
 	d.scratch_ready = true
 }
 
@@ -705,12 +708,13 @@ pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz
 			return error('dflash append_context_kv layer ${li} v_proj failed: rc=${rc_v}')
 		}
 		rc_app := cuda.dflash2_kv_ring_append_bf16(d.k_buf, d.v_buf, d.k_ring[li], d.v_ring[li],
-			slot_ids, ring_pos, bsz, eff_new, d.cfg.num_key_value_heads, d.cfg.head_dim, d.ring_cap,
-			stream)
+			lw.k_norm_w, slot_ids, ring_pos, bsz, eff_new, d.cfg.num_key_value_heads,
+			d.cfg.head_dim, d.ring_cap, d.cfg.rope_theta, d.cfg.rms_norm_eps, stream)
 		if rc_app != 0 {
 			return error('dflash2_kv_ring_append_bf16(layer=${li}) failed: rc=${rc_app}')
 		}
 	}
+	d.ctx_kv_appends += u64(bsz * eff_new)
 }
 
 fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, stream cuda.Stream) ! {
@@ -741,9 +745,10 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 				return error('dflash layer ${li} input_layernorm failed: rc=${rc}')
 			}
 		}
-		// Bidirectional dynamic convolution (attention)
+		// Causal dynamic depthwise convolution (attention input, side=0)
 		mut attn_in := d.x_norm_buf
-		if lw.attn_conv_base_w != unsafe { nil } && lw.attn_conv_proj_w != unsafe { nil } {
+		has_attn_conv := lw.attn_conv_base_w != unsafe { nil } && lw.attn_conv_proj_w != unsafe { nil }
+		if has_attn_conv {
 			rc_dp := cuda.gemv_dense(d.x_norm_buf, lw.attn_conv_proj_w, d.conv_dyn_buf, total_rows,
 				h, conv_dyn_dim, 1, stream)
 			if rc_dp != 0 {
@@ -751,9 +756,9 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 			}
 			rc_cv := cuda.dflash2_dynamic_conv_bf16(d.x_norm_buf, lw.attn_conv_base_w,
 				d.conv_dyn_buf, d.conv_out_buf, bsz, bs, d.cfg.hidden_size, d.cfg.conv_group_size,
-				d.cfg.conv_kernel_size, stream)
+				d.cfg.conv_kernel_size, 0, stream)
 			if rc_cv != 0 {
-				return error('dflash2_dynamic_conv_bf16(attn, layer=${li}) failed: rc=${rc_cv}')
+				return error('dflash2_dynamic_conv_bf16(attn_in, layer=${li}) failed: rc=${rc_cv}')
 			}
 			attn_in = d.conv_out_buf
 		}
@@ -787,17 +792,28 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 				return error('dflash layer ${li} o_proj failed: rc=${rc_o}')
 			}
 		}
-		// Post-attention norm (fused residual add d.x_buf += d.mlp_out_buf)
+		// Causal dynamic depthwise convolution (attention output, side=1) + fused post-attention norm
+		mut attn_res_in := d.mlp_out_buf
+		if has_attn_conv {
+			rc_cv_out := cuda.dflash2_dynamic_conv_bf16(d.mlp_out_buf, lw.attn_conv_base_w,
+				d.conv_dyn_buf, d.conv_out_buf, bsz, bs, d.cfg.hidden_size, d.cfg.conv_group_size,
+				d.cfg.conv_kernel_size, 1, stream)
+			if rc_cv_out != 0 {
+				return error('dflash2_dynamic_conv_bf16(attn_out, layer=${li}) failed: rc=${rc_cv_out}')
+			}
+			attn_res_in = d.conv_out_buf
+		}
 		if lw.post_attention_layernorm_w != unsafe { nil } {
-			rc_pn := cuda.rmsnorm_f16(d.mlp_out_buf, lw.post_attention_layernorm_w, d.x_buf,
+			rc_pn := cuda.rmsnorm_f16(attn_res_in, lw.post_attention_layernorm_w, d.x_buf,
 				d.x_norm_buf, total_rows, h, d.cfg.rms_norm_eps, 1, 2, stream)
 			if rc_pn != 0 {
 				return error('dflash layer ${li} post_attn_norm failed: rc=${rc_pn}')
 			}
 		}
-		// Bidirectional dynamic convolution (MLP)
+		// Causal dynamic depthwise convolution (MLP input, side=0)
 		mut mlp_in := d.x_norm_buf
-		if lw.mlp_conv_base_w != unsafe { nil } && lw.mlp_conv_proj_w != unsafe { nil } {
+		has_mlp_conv := lw.mlp_conv_base_w != unsafe { nil } && lw.mlp_conv_proj_w != unsafe { nil }
+		if has_mlp_conv {
 			rc_mp := cuda.gemv_dense(d.x_norm_buf, lw.mlp_conv_proj_w, d.conv_dyn_buf, total_rows,
 				h, conv_dyn_dim, 1, stream)
 			if rc_mp != 0 {
@@ -805,13 +821,13 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 			}
 			rc_mc := cuda.dflash2_dynamic_conv_bf16(d.x_norm_buf, lw.mlp_conv_base_w,
 				d.conv_dyn_buf, d.conv_out_buf, bsz, bs, d.cfg.hidden_size, d.cfg.conv_group_size,
-				d.cfg.conv_kernel_size, stream)
+				d.cfg.conv_kernel_size, 0, stream)
 			if rc_mc != 0 {
-				return error('dflash2_dynamic_conv_bf16(mlp, layer=${li}) failed: rc=${rc_mc}')
+				return error('dflash2_dynamic_conv_bf16(mlp_in, layer=${li}) failed: rc=${rc_mc}')
 			}
 			mlp_in = d.conv_out_buf
 		}
-		// SwiGLU MLP + BF16 residual add
+		// SwiGLU MLP + causal output conv (side=1) + BF16 residual add
 		if lw.gate_proj_w != unsafe { nil } && lw.up_proj_w != unsafe { nil }
 			&& lw.down_proj_w != unsafe { nil } {
 			rc_g := cuda.gemv_dense(mlp_in, lw.gate_proj_w, d.mlp_gate_buf, total_rows, h, inter,
@@ -834,7 +850,17 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 			if rc_d != 0 {
 				return error('dflash layer ${li} down_proj failed: rc=${rc_d}')
 			}
-			rc_ra := cuda.dflash2_residual_add_bf16(d.x_buf, d.mlp_out_buf, total_rows * h, stream)
+			mut mlp_res_in := d.mlp_out_buf
+			if has_mlp_conv {
+				rc_mc_out := cuda.dflash2_dynamic_conv_bf16(d.mlp_out_buf, lw.mlp_conv_base_w,
+					d.conv_dyn_buf, d.conv_out_buf, bsz, bs, d.cfg.hidden_size,
+					d.cfg.conv_group_size, d.cfg.conv_kernel_size, 1, stream)
+				if rc_mc_out != 0 {
+					return error('dflash2_dynamic_conv_bf16(mlp_out, layer=${li}) failed: rc=${rc_mc_out}')
+				}
+				mlp_res_in = d.conv_out_buf
+			}
+			rc_ra := cuda.dflash2_residual_add_bf16(d.x_buf, mlp_res_in, total_rows * h, stream)
 			if rc_ra != 0 {
 				return error('dflash layer ${li} residual_add_bf16 failed: rc=${rc_ra}')
 			}

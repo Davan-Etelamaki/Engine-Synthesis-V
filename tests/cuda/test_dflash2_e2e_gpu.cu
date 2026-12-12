@@ -118,25 +118,21 @@ static void cpu_dynamic_conv_f32(
     const std::vector<__nv_bfloat16>& base_k,
     const std::vector<float>& dyn_k,
     std::vector<float>& x_out,
-    int block_size, int hidden_dim, int group_size, int conv_k)
+    int block_size, int hidden_dim, int group_size, int conv_k, int side)
 {
     const int num_groups = hidden_dim / group_size;
     x_out.assign((size_t)block_size * (size_t)hidden_dim, 0.0f);
     for (int t = 0; t < block_size; ++t) {
         for (int c = 0; c < hidden_dim; ++c) {
             int g = c / group_size;
-            size_t dyn_base = ((size_t)t * (size_t)num_groups + (size_t)g) * (size_t)(2 * conv_k);
+            size_t tok_dyn_base = (size_t)t * (size_t)(2 * conv_k) * (size_t)num_groups;
+            size_t side_base_k = (size_t)side * (size_t)conv_k;
             double acc = 0.0;
             for (int k = 0; k < conv_k; ++k) {
                 if (t - k >= 0) {
-                    double w = (double)bf16_to_f32(base_k[(size_t)k * (size_t)hidden_dim + (size_t)c]) +
-                               (double)dyn_k[dyn_base + (size_t)k];
+                    double w = (double)bf16_to_f32(base_k[(side_base_k + (size_t)k) * (size_t)hidden_dim + (size_t)c]) +
+                               (double)dyn_k[tok_dyn_base + (side_base_k + (size_t)k) * (size_t)num_groups + (size_t)g];
                     acc += w * (double)x_in[(size_t)(t - k) * (size_t)hidden_dim + (size_t)c];
-                }
-                if (t + k < block_size) {
-                    double w = (double)bf16_to_f32(base_k[(size_t)(conv_k + k) * (size_t)hidden_dim + (size_t)c]) +
-                               (double)dyn_k[dyn_base + (size_t)(conv_k + k)];
-                    acc += w * (double)x_in[(size_t)(t + k) * (size_t)hidden_dim + (size_t)c];
                 }
             }
             x_out[(size_t)t * (size_t)hidden_dim + (size_t)c] = (float)acc;
@@ -510,7 +506,7 @@ static void test_invalid_arg_guards() {
         std::fprintf(stderr, "FAIL: tap_hc_mean null guard\n");
         std::exit(1);
     }
-    if (es_dflash2_kv_ring_append_bf16(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 64, 2, 32, 64, nullptr) != ES_ERR_INVALID_ARG) {
+    if (es_dflash2_kv_ring_append_bf16(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 1, 64, 2, 32, 64, 10000.0f, 1e-6f, nullptr) != ES_ERR_INVALID_ARG) {
         std::fprintf(stderr, "FAIL: kv_ring_append null guard\n");
         std::exit(1);
     }
@@ -756,7 +752,8 @@ int main() {
                                tap_cap, hidden_dim, kv_dim, 1, nullptr));
         CUDA_CHECK((cudaError_t)es_dflash2_kv_ring_append_bf16(
             d_ctx_k, d_ctx_v, d_layers[(size_t)l].k_ring, d_layers[(size_t)l].v_ring,
-            d_slot_ids, d_ring_pos, bsz, tap_cap, num_kv_heads, head_dim, ring_cap, nullptr));
+            d_layers[(size_t)l].k_norm_w, d_slot_ids, d_ring_pos, bsz, tap_cap,
+            num_kv_heads, head_dim, ring_cap, rope_theta, rms_eps, nullptr));
     }
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -772,10 +769,19 @@ int main() {
         cpu_gemm_f32(cpu_ctx_norm, h_layers[(size_t)l].k_proj_w, ck, tap_cap, hidden_dim, kv_dim);
         cpu_gemm_f32(cpu_ctx_norm, h_layers[(size_t)l].v_proj_w, cv, tap_cap, hidden_dim, kv_dim);
         for (int t = 0; t < tap_cap; ++t) {
-            int p = (ring_pos_val + t) % ring_cap;
-            for (int i = 0; i < kv_dim; ++i) {
-                cpu_k_ring[(size_t)l][(size_t)p * (size_t)kv_dim + (size_t)i] = ck[(size_t)t * (size_t)kv_dim + (size_t)i];
-                cpu_v_ring[(size_t)l][(size_t)p * (size_t)kv_dim + (size_t)i] = cv[(size_t)t * (size_t)kv_dim + (size_t)i];
+            int pos = ring_pos_val + t;
+            int p = pos % ring_cap;
+            for (int kvh = 0; kvh < num_kv_heads; ++kvh) {
+                std::vector<float> kv((size_t)head_dim);
+                for (int d = 0; d < head_dim; ++d) {
+                    kv[(size_t)d] = ck[(size_t)t * (size_t)kv_dim + (size_t)kvh * (size_t)head_dim + (size_t)d];
+                }
+                cpu_rmsnorm_rope(kv, h_layers[(size_t)l].k_norm_w.data(), head_dim, pos, rope_theta, rms_eps);
+                for (int d = 0; d < head_dim; ++d) {
+                    size_t off = (size_t)p * (size_t)kv_dim + (size_t)kvh * (size_t)head_dim + (size_t)d;
+                    cpu_k_ring[(size_t)l][off] = kv[(size_t)d];
+                    cpu_v_ring[(size_t)l][off] = cv[(size_t)t * (size_t)kv_dim + (size_t)kvh * (size_t)head_dim + (size_t)d];
+                }
             }
         }
     }
@@ -798,7 +804,7 @@ int main() {
 
         cpu_rmsnorm_f32(cpu_x, lw.in_norm_w, nullptr, h, block_size, hidden_dim, rms_eps, false);
         cpu_gemm_f32(h, lw.attn_kproj_w, dyn_k, block_size, hidden_dim, dyn_proj_dim);
-        cpu_dynamic_conv_f32(h, lw.attn_base_k, dyn_k, conv_out, block_size, hidden_dim, conv_group_size, conv_k);
+        cpu_dynamic_conv_f32(h, lw.attn_base_k, dyn_k, conv_out, block_size, hidden_dim, conv_group_size, conv_k, 0);
         cpu_gemm_f32(conv_out, lw.q_proj_w, q, block_size, hidden_dim, q_dim);
         cpu_gemm_f32(conv_out, lw.k_proj_w, kb, block_size, hidden_dim, kv_dim);
         cpu_gemm_f32(conv_out, lw.v_proj_w, vb, block_size, hidden_dim, kv_dim);
@@ -808,10 +814,11 @@ int main() {
             block_size, num_q_heads, num_kv_heads, head_dim,
             tap_cap, prefill_rows, rope_theta, rms_eps);
         cpu_gemm_f32(attn_out, lw.o_proj_w, o_out, block_size, q_dim, hidden_dim);
-        cpu_rmsnorm_f32(o_out, lw.post_norm_w, &cpu_x, h, block_size, hidden_dim, rms_eps, true);
+        cpu_dynamic_conv_f32(o_out, lw.attn_base_k, dyn_k, conv_out, block_size, hidden_dim, conv_group_size, conv_k, 1);
+        cpu_rmsnorm_f32(conv_out, lw.post_norm_w, &cpu_x, h, block_size, hidden_dim, rms_eps, true);
 
         cpu_gemm_f32(h, lw.mlp_kproj_w, dyn_k, block_size, hidden_dim, dyn_proj_dim);
-        cpu_dynamic_conv_f32(h, lw.mlp_base_k, dyn_k, conv_out, block_size, hidden_dim, conv_group_size, conv_k);
+        cpu_dynamic_conv_f32(h, lw.mlp_base_k, dyn_k, conv_out, block_size, hidden_dim, conv_group_size, conv_k, 0);
         cpu_gemm_f32(conv_out, lw.gate_proj_w, gate, block_size, hidden_dim, inter_dim);
         cpu_gemm_f32(conv_out, lw.up_proj_w, up, block_size, hidden_dim, inter_dim);
         act.resize((size_t)block_size * (size_t)inter_dim);
@@ -820,8 +827,9 @@ int main() {
             act[i] = (g / (1.0f + std::exp(-g))) * up[i];
         }
         cpu_gemm_f32(act, lw.down_proj_w, mlp_out, block_size, inter_dim, hidden_dim);
+        cpu_dynamic_conv_f32(mlp_out, lw.mlp_base_k, dyn_k, conv_out, block_size, hidden_dim, conv_group_size, conv_k, 1);
         for (size_t i = 0; i < cpu_x.size(); ++i) {
-            cpu_x[i] += mlp_out[i];
+            cpu_x[i] += conv_out[i];
         }
     }
 
@@ -879,7 +887,7 @@ int main() {
                                        block_size, hidden_dim, dyn_proj_dim, 1, nullptr));
                 CUDA_CHECK((cudaError_t)es_dflash2_dynamic_conv_bf16(
                     d_h_buf, dl.attn_base_k, d_dyn_k, d_conv_out,
-                    bsz, block_size, hidden_dim, conv_group_size, conv_k, nullptr));
+                    bsz, block_size, hidden_dim, conv_group_size, conv_k, 0, nullptr));
                 attn_in = d_conv_out;
             }
 
@@ -894,7 +902,14 @@ int main() {
                 rope_theta, rms_eps, nullptr));
 
             ES_CHECK(es_gemv_dense(d_attn_out, dl.o_proj_w, d_o_buf, block_size, q_dim, hidden_dim, 1, nullptr));
-            ES_CHECK(es_rmsnorm_f16(d_o_buf, dl.post_norm_w, d_x_buf, d_h_buf,
+            const __nv_bfloat16* attn_res_in = d_o_buf;
+            if (mode != SABOTAGE_SKIP_CONVS) {
+                CUDA_CHECK((cudaError_t)es_dflash2_dynamic_conv_bf16(
+                    d_o_buf, dl.attn_base_k, d_dyn_k, d_conv_out,
+                    bsz, block_size, hidden_dim, conv_group_size, conv_k, 1, nullptr));
+                attn_res_in = d_conv_out;
+            }
+            ES_CHECK(es_rmsnorm_f16(attn_res_in, dl.post_norm_w, d_x_buf, d_h_buf,
                                     block_size, hidden_dim, rms_eps, 1, 2, nullptr));
 
             const __nv_bfloat16* mlp_in = d_h_buf;
@@ -903,7 +918,7 @@ int main() {
                                        block_size, hidden_dim, dyn_proj_dim, 1, nullptr));
                 CUDA_CHECK((cudaError_t)es_dflash2_dynamic_conv_bf16(
                     d_h_buf, dl.mlp_base_k, d_dyn_k, d_conv_out,
-                    bsz, block_size, hidden_dim, conv_group_size, conv_k, nullptr));
+                    bsz, block_size, hidden_dim, conv_group_size, conv_k, 0, nullptr));
                 mlp_in = d_conv_out;
             }
 
@@ -920,7 +935,14 @@ int main() {
                 ES_CHECK(es_gemv_dense(d_act_buf, dl.down_proj_w, d_x_buf, block_size, inter_dim, hidden_dim, 1, nullptr));
             } else {
                 ES_CHECK(es_gemv_dense(d_act_buf, dl.down_proj_w, d_mlp_out, block_size, inter_dim, hidden_dim, 1, nullptr));
-                ES_CHECK(es_dflash2_residual_add_bf16(d_x_buf, d_mlp_out, block_size * hidden_dim, nullptr));
+                const __nv_bfloat16* mlp_res_in = d_mlp_out;
+                if (mode != SABOTAGE_SKIP_CONVS) {
+                    CUDA_CHECK((cudaError_t)es_dflash2_dynamic_conv_bf16(
+                        d_mlp_out, dl.mlp_base_k, d_dyn_k, d_conv_out,
+                        bsz, block_size, hidden_dim, conv_group_size, conv_k, 1, nullptr));
+                    mlp_res_in = d_conv_out;
+                }
+                ES_CHECK(es_dflash2_residual_add_bf16(d_x_buf, mlp_res_in, block_size * hidden_dim, nullptr));
             }
         }
 

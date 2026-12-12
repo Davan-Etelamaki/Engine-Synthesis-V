@@ -1469,9 +1469,30 @@ fn encode_json_typed_value(v string) string {
 	return jstr(v)
 }
 
-fn encode_tool_call_json(tc cognition.ParsedToolCall, idx int, call_id string) string {
-	args_json := cognition.normalize_tool_args_json(tc.args, '')
+fn find_tool_schema_json(offered_tools []tokenizer.ChatTool, name string) string {
+	for t in offered_tools {
+		if t.function.name == name {
+			return t.function.parameters
+		}
+	}
+	return ''
+}
+
+fn jstr_inner(s string) string {
+	q := jstr(s)
+	if q.len >= 2 {
+		return q[1..q.len - 1]
+	}
+	return ''
+}
+
+fn encode_tool_call_json_with_schema(tc cognition.ParsedToolCall, idx int, call_id string, schema_json string) string {
+	args_json := cognition.normalize_tool_args_json(tc.args, schema_json)
 	return '{"index":${idx},"id":${jstr(call_id)},"type":"function","function":{"name":${jstr(tc.name)},"arguments":${jstr(args_json)}}}'
+}
+
+fn encode_tool_call_json(tc cognition.ParsedToolCall, idx int, call_id string) string {
+	return encode_tool_call_json_with_schema(tc, idx, call_id, '')
 }
 
 fn extract_template_json(req_map map[string]json2.Any) (string, string) {

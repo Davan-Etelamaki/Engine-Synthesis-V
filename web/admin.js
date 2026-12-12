@@ -1098,33 +1098,46 @@ function renderStageProfiler(b) {
     box.appendChild(totRow);
 }
 async function loadBenchmark() {
-    var _a, _b, _c, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _w, _x, _y, _z, _0, _1, _2;
+    var _a, _b, _c, _f, _g, _h, _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _w, _x, _y, _z, _0, _1, _2, _3;
     const box = el('bench_body');
     const meta = el('bench_meta');
     try {
         const b = await reqJson('/admin/benchmark', 'GET');
         lastBench = b;
-        meta.textContent = 'epoch ' + String((_a = b.epoch) !== null && _a !== void 0 ? _a : '–')
-            + ' · photon=' + String((_b = b.photon_enabled) !== null && _b !== void 0 ? _b : false)
-            + ' · ev_draft=' + String((_c = b.ev_draft_enabled) !== null && _c !== void 0 ? _c : false)
-            + ' · draft=' + String((_f = b.draft_tokens) !== null && _f !== void 0 ? _f : 0)
-            + ' · kv=' + String((_g = b.total_kv_tokens) !== null && _g !== void 0 ? _g : 0);
+        const alarmEl = document.getElementById('wiring_alarm_banner');
+        if (alarmEl) {
+            const alarms = Array.isArray(b.wiring_alarms) ? b.wiring_alarms : [];
+            if (((_a = b.wiring_alarms_total) !== null && _a !== void 0 ? _a : alarms.length) > 0 && alarms.length > 0) {
+                alarmEl.style.display = 'block';
+                alarmEl.textContent = 'WIRING / LIVENESS ALARM (' + String(alarms.length) + '):\n'
+                    + alarms.map((a) => '[' + a.severity + '][' + a.subsystem + '] ' + a.code + ': ' + a.message).join('\n');
+            }
+            else {
+                alarmEl.style.display = 'none';
+                alarmEl.textContent = '';
+            }
+        }
+        meta.textContent = 'epoch ' + String((_b = b.epoch) !== null && _b !== void 0 ? _b : '–')
+            + ' · photon=' + String((_c = b.photon_enabled) !== null && _c !== void 0 ? _c : false)
+            + ' · ev_draft=' + String((_f = b.ev_draft_enabled) !== null && _f !== void 0 ? _f : false)
+            + ' · draft=' + String((_g = b.draft_tokens) !== null && _g !== void 0 ? _g : 0)
+            + ' · kv=' + String((_h = b.total_kv_tokens) !== null && _h !== void 0 ? _h : 0);
         box.textContent = '';
         const tbl = document.createElement('table');
         const tb = document.createElement('tbody');
-        addBenchRow(tb, 'Last prefill', ((_h = b.last_prefill_tps) !== null && _h !== void 0 ? _h : 0).toFixed(2) + ' tok/s ('
-            + String((_j = b.last_prefill_tokens) !== null && _j !== void 0 ? _j : 0) + ' tok / ' + ((_k = b.last_prefill_ms) !== null && _k !== void 0 ? _k : 0).toFixed(2) + ' ms)');
-        addBenchRow(tb, 'Last decode', ((_l = b.last_decode_tps) !== null && _l !== void 0 ? _l : 0).toFixed(2) + ' tok/s ('
-            + String((_m = b.last_decode_tokens) !== null && _m !== void 0 ? _m : 0) + ' tok / ' + ((_o = b.last_decode_ms) !== null && _o !== void 0 ? _o : 0).toFixed(2) + ' ms)');
-        addBenchRow(tb, 'Last / avg TTFT', ((_p = b.last_ttft_ms) !== null && _p !== void 0 ? _p : 0).toFixed(2) + ' ms / '
-            + ((_q = b.avg_ttft_ms) !== null && _q !== void 0 ? _q : 0).toFixed(2) + ' ms (' + String((_r = b.requests_total) !== null && _r !== void 0 ? _r : 0) + ' reqs)');
-        addBenchRow(tb, 'Radix prefix cache', String((_s = b.radix_prefix_hits) !== null && _s !== void 0 ? _s : 0) + ' hits · '
-            + String((_t = b.radix_prefix_tokens) !== null && _t !== void 0 ? _t : 0) + ' toks · ' + String((_u = b.radix_cached_pages) !== null && _u !== void 0 ? _u : 0) + ' pages');
-        addBenchRow(tb, 'KV budget / Totals', String((_w = b.total_kv_tokens) !== null && _w !== void 0 ? _w : 0) + ' kv_toks · '
-            + String((_x = b.prompt_tokens_total) !== null && _x !== void 0 ? _x : 0) + ' in / ' + String((_y = b.completion_tokens_total) !== null && _y !== void 0 ? _y : 0) + ' out');
-        if (((_z = b.tpl_ff_chunks) !== null && _z !== void 0 ? _z : 0) > 0 || ((_0 = b.tpl_ff_tokens) !== null && _0 !== void 0 ? _0 : 0) > 0) {
-            addBenchRow(tb, 'Template fast-fwd', String((_1 = b.tpl_ff_chunks) !== null && _1 !== void 0 ? _1 : 0) + ' chunks · '
-                + String((_2 = b.tpl_ff_tokens) !== null && _2 !== void 0 ? _2 : 0) + ' toks');
+        addBenchRow(tb, 'Last prefill', ((_j = b.last_prefill_tps) !== null && _j !== void 0 ? _j : 0).toFixed(2) + ' tok/s ('
+            + String((_k = b.last_prefill_tokens) !== null && _k !== void 0 ? _k : 0) + ' tok / ' + ((_l = b.last_prefill_ms) !== null && _l !== void 0 ? _l : 0).toFixed(2) + ' ms)');
+        addBenchRow(tb, 'Last decode', ((_m = b.last_decode_tps) !== null && _m !== void 0 ? _m : 0).toFixed(2) + ' tok/s ('
+            + String((_o = b.last_decode_tokens) !== null && _o !== void 0 ? _o : 0) + ' tok / ' + ((_p = b.last_decode_ms) !== null && _p !== void 0 ? _p : 0).toFixed(2) + ' ms)');
+        addBenchRow(tb, 'Last / avg TTFT', ((_q = b.last_ttft_ms) !== null && _q !== void 0 ? _q : 0).toFixed(2) + ' ms / '
+            + ((_r = b.avg_ttft_ms) !== null && _r !== void 0 ? _r : 0).toFixed(2) + ' ms (' + String((_s = b.requests_total) !== null && _s !== void 0 ? _s : 0) + ' reqs)');
+        addBenchRow(tb, 'Radix prefix cache', String((_t = b.radix_prefix_hits) !== null && _t !== void 0 ? _t : 0) + ' hits · '
+            + String((_u = b.radix_prefix_tokens) !== null && _u !== void 0 ? _u : 0) + ' toks · ' + String((_w = b.radix_cached_pages) !== null && _w !== void 0 ? _w : 0) + ' pages');
+        addBenchRow(tb, 'KV budget / Totals', String((_x = b.total_kv_tokens) !== null && _x !== void 0 ? _x : 0) + ' kv_toks · '
+            + String((_y = b.prompt_tokens_total) !== null && _y !== void 0 ? _y : 0) + ' in / ' + String((_z = b.completion_tokens_total) !== null && _z !== void 0 ? _z : 0) + ' out');
+        if (((_0 = b.tpl_ff_chunks) !== null && _0 !== void 0 ? _0 : 0) > 0 || ((_1 = b.tpl_ff_tokens) !== null && _1 !== void 0 ? _1 : 0) > 0) {
+            addBenchRow(tb, 'Template fast-fwd', String((_2 = b.tpl_ff_chunks) !== null && _2 !== void 0 ? _2 : 0) + ' chunks · '
+                + String((_3 = b.tpl_ff_tokens) !== null && _3 !== void 0 ? _3 : 0) + ' toks');
         }
         tbl.appendChild(tb);
         box.appendChild(tbl);

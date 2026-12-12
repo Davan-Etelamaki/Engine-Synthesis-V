@@ -206,11 +206,16 @@ check_dflash_metrics_file() {
 			faults_seen = 1
 			faults_val += $NF + 0.0
 		}
+		/^es_wiring_alarms_total(\{[^}]*\})?[[:space:]]+/ {
+			alarms_seen = 1
+			alarms_val += $NF + 0.0
+		}
 		END {
 			if (!drafts_seen) { print "MISSING_DRAFTS"; exit }
 			if (!faults_seen) { print "MISSING_FAULTS"; exit }
 			if (drafts_val <= 0) { printf "ZERO_DRAFTS:%g\n", drafts_val; exit }
 			if (faults_val != 0) { printf "NONZERO_FAULTS:%g\n", faults_val; exit }
+			if (alarms_seen && alarms_val != 0) { printf "NONZERO_ALARMS:%g\n", alarms_val; exit }
 			printf "OK:%g:%g\n", drafts_val, faults_val
 		}
 	' "$metrics_file")"

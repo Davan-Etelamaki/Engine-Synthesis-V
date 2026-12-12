@@ -936,8 +936,9 @@ fn test_replay_bandit_ladder_no_teleport_and_match_len_cap() {
 	}
 	mut b := draft.new_replay_bandit(cfg.hybrid_tokens)
 	assert b.full_copy_streak == 0
-	// Before any full accept, target_width stays at hybrid_tokens (7).
-	assert b.target_width(cfg, 64, 1, 1) == 7
+	// Before any full accept: short match (<12) stays at hybrid_tokens (7), strong match (>=12) fast-starts at <=31 (never 127/255).
+	assert b.target_width(cfg, 8, 1, 1) == 7
+	assert b.target_width(cfg, 64, 1, 1) == 31
 
 	// Even with gate_rounds == 0 (unarmed cold hit), initial width must stay <= 31 (never 127/255).
 	cold_cfg := draft.ReplayConfig{

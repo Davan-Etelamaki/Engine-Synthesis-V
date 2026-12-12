@@ -934,6 +934,13 @@ fn (mut h Handler) run_scheduled_request_full_meta(prompt string, params cogniti
 		h.metrics.tpl_ff_tokens += u64(ff_tokens_cnt)
 	}
 	h.metrics.mu.unlock()
+	tpot_nonstream_s := if comp_toks > 1 && dec_ms > 0.0 {
+		(dec_ms / 1000.0) / f64(comp_toks - 1)
+	} else {
+		-1.0
+	}
+	mut p3_ns := p3_compat_state()
+	p3_ns.observe_vllm_latency(ttft_ms / 1000.0, tpot_nonstream_s)
 
 	mut has_tools := false
 	for d in deltas {
@@ -1321,7 +1328,8 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 	mut ttft_ms := f64(time.sys_mono_now() - t_start) / 1e6
 	mut t_dec_start := time.sys_mono_now()
 	mut parser := cognition.StreamParser{
-		has_tools: h.opts.infer_fn != none || tools_json.len > 0
+		has_tools:          h.opts.infer_fn != none || tools_json.len > 0
+		stream_tool_deltas: true
 	}
 	mut has_tools := false
 	mut stop_hit := false
@@ -1831,6 +1839,13 @@ fn (mut h Handler) stream_scheduled_request_with_cache(prompt string, params cog
 		h.metrics.tpl_ff_tokens += u64(ff_tokens_cnt)
 	}
 	h.metrics.mu.unlock()
+	tpot_stream_s := if comp_toks > 1 && dec_ms > 0.0 {
+		(dec_ms / 1000.0) / f64(comp_toks - 1)
+	} else {
+		-1.0
+	}
+	mut p3_st := p3_compat_state()
+	p3_st.observe_vllm_latency(ttft_ms / 1000.0, tpot_stream_s)
 
 	finish_reason := if fin_reason == 'error' || fin_reason == 'fault' {
 		fin_reason

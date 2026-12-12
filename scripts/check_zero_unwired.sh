@@ -148,6 +148,82 @@ check_model_entrypoints_unwired() {
     done < "${ep_file}"
 }
 
+check_contradictory_gates() {
+    local scan_src_dir="$1"
+    local qfwd="${scan_src_dir}/model/qwen4_forward.v"
+    local sched="${scan_src_dir}/scheduler/scheduler.v"
+    local rrun="${scan_src_dir}/server/request_runner.v"
+    local oresp="${scan_src_dir}/server/openai_responses.v"
+    if [[ -f "${qfwd}" ]]; then
+        if grep -Eq 'm\.dflash_ready\(\)[[:space:]]*&&[[:space:]]*!batch\.staged_gdn' "${qfwd}"; then
+            echo "qwen4_forward.v: append_dflash2_context_kv gated by !batch.staged_gdn without batch.is_prefill"
+        fi
+    fi
+    if [[ -f "${sched}" ]]; then
+        if grep -Eq 'if cfg\.suffix_replay_enabled[[:space:]]*&&[[:space:]]*j\.bandit\.streak[[:space:]]*>=[[:space:]]*rcfg\.gate_rounds' "${sched}"; then
+            echo "scheduler.v: batch_suppress_spec wide replay deadlocked on j.bandit.streak >= rcfg.gate_rounds"
+        fi
+    fi
+    if [[ -f "${rrun}" ]]; then
+        if ! grep -q 'stream_tool_deltas:[[:space:]]*true' "${rrun}"; then
+            echo "request_runner.v: stream_tool_deltas: true missing from StreamParser in streaming path"
+        fi
+    fi
+    if [[ -f "${oresp}" ]]; then
+        if ! grep -q 'repair_tool_call' "${oresp}" || ! grep -q 'normalize_tool_args_json' "${oresp}"; then
+            echo "openai_responses.v: repair_tool_call or normalize_tool_args_json missing"
+        fi
+    fi
+}
+
+scan_repo_pub_fn_unwired() {
+    local scan_src_dir="$1"
+    local out_file="$2"
+    local file_list="${TMP_DIR}/all_v_non_test.txt"
+    find "${scan_src_dir}" -type f -name '*.v' ! -name '*_test.v' | sort > "${file_list}"
+    if [[ ! -s "${file_list}" ]]; then
+        : > "${out_file}"
+        return 0
+    fi
+    # Single-pass awk: collect pub fn definitions and call-like token counts across all non-test .v files.
+    xargs awk -v root="${scan_src_dir}/" '
+        {
+            line = $0
+            sub(/\/\/.*$/, "", line)
+            if (match(line, /^pub fn[[:space:]]+(\([^)]*\)[[:space:]]+)?([a-zA-Z0-9_]+)[[:space:]]*\(/)) {
+                tmp = substr(line, RSTART, RLENGTH)
+                sub(/^pub fn[[:space:]]+(\([^)]*\)[[:space:]]+)?/, "", tmp)
+                sub(/[[:space:]]*\($/, "", tmp)
+                rel = FILENAME
+                sub("^" root, "", rel)
+                mod = rel
+                sub(/\/.*/, "", mod)
+                if (tmp != "main" && tmp != "str" && tmp != "free" && tmp != "clone" && tmp != "init") {
+                    ndefs++
+                    def_fn[ndefs] = tmp
+                    def_mod[ndefs] = mod
+                    def_loc[ndefs] = rel ":" FNR
+                }
+            }
+            s = line
+            while (match(s, /[a-zA-Z0-9_]+[[:space:]]*\(/)) {
+                tok = substr(s, RSTART, RLENGTH)
+                sub(/[[:space:]]*\($/, "", tok)
+                calls[tok]++
+                s = substr(s, RSTART + RLENGTH)
+            }
+        }
+        END {
+            for (i = 1; i <= ndefs; i++) {
+                fn = def_fn[i]
+                if (calls[fn] <= 1) {
+                    print def_mod[i] "\t" fn "\t" def_loc[i]
+                }
+            }
+        }
+    ' < "${file_list}" | sort -u > "${out_file}"
+}
+
 if [[ "${SELF_TEST}" -eq 1 ]]; then
     ST_DIR="${TMP_DIR}/self_test_src"
     mkdir -p "${ST_DIR}/arm1" "${ST_DIR}/arm2" "${ST_DIR}/green"
@@ -234,10 +310,39 @@ EOF
         exit 1
     fi
 
+    # Sabotage Arm 4 (Check 7): contradictory DFlash2/replay/tool-delta gate
+    mkdir -p "${ST_DIR}/arm4/src/model" "${ST_DIR}/arm4/src/scheduler" "${ST_DIR}/arm4/src/server"
+    cat > "${ST_DIR}/arm4/src/model/qwen4_forward.v" <<'EOF'
+if !batch.dry_run && m.dflash_ready() && !batch.staged_gdn && bsz <= dflash_max_batch {
+EOF
+    cat > "${ST_DIR}/arm4/src/scheduler/scheduler.v" <<'EOF'
+if cfg.suffix_replay_enabled && j.bandit.streak >= rcfg.gate_rounds {
+EOF
+    ARM4_HITS="$(check_contradictory_gates "${ST_DIR}/arm4/src")"
+    if [[ -z "${ARM4_HITS}" ]]; then
+        echo "SELF-TEST FAIL: Check 7 (contradictory gate watchdog) did not fire RED on sabotage input" >&2
+        exit 1
+    fi
+
+    # Sabotage Arm 5 (Check 8): dead pub fn in module
+    mkdir -p "${ST_DIR}/arm5/src/demo"
+    cat > "${ST_DIR}/arm5/src/demo/dead.v" <<'EOF'
+module demo
+pub fn completely_unwired_dead_fn() int { return 42 }
+EOF
+    ARM5_OUT="${TMP_DIR}/arm5_unwired.txt"
+    scan_repo_pub_fn_unwired "${ST_DIR}/arm5/src" "${ARM5_OUT}"
+    if [[ ! -s "${ARM5_OUT}" ]]; then
+        echo "SELF-TEST FAIL: Check 8 (whole-repo pub fn dead-code scanner) did not fire RED on sabotage input" >&2
+        exit 1
+    fi
+
     echo "=== check_zero_unwired.sh --self-test ==="
     echo "  [PASS] Arm 1 (empty-struct dispatch sabotage): RED fired as expected"
     echo "  [PASS] Arm 2 (HostKvStreamPool write-only sabotage): RED fired as expected"
     echo "  [PASS] Arm 3 (Check 6 test-only wired model entrypoint sabotage): RED fired as expected"
+    echo "  [PASS] Arm 4 (Check 7 contradictory gate sabotage): RED fired as expected"
+    echo "  [PASS] Arm 5 (Check 8 whole-repo dead pub fn sabotage): RED fired as expected"
     echo "  [PASS] Positive control (populated dispatch + read/write pool + prod-wired model): GREEN"
     echo "VERDICT: SELF-TEST GREEN"
     exit 0
@@ -613,6 +718,34 @@ if [[ -n "${LIVE_COVERAGE_URL}" ]]; then
     fi
 fi
 
+# 4i. Check 7: Contradictory gate & pipeline wiring watchdog
+CONTRADICT_HITS="$(check_contradictory_gates "${SRC_DIR}")"
+if [[ -n "${CONTRADICT_HITS}" ]]; then
+    WATCHDOG_FAILS=$(( WATCHDOG_FAILS + 1 ))
+    printf '  [FAIL] Check 7 contradictory/unwired pipeline gate:\n%s\n' "${CONTRADICT_HITS}" >> "${WATCHDOG_REPORT}"
+fi
+
+# 4j. Check 8: Whole-repo pub fn dead-code ratchet across ALL src/ modules
+REPO_PUB_UNWIRED="${TMP_DIR}/repo_pub_unwired.txt"
+scan_repo_pub_fn_unwired "${SRC_DIR}" "${REPO_PUB_UNWIRED}"
+REPO_PUB_UNWIRED_COUNT="$(wc -l < "${REPO_PUB_UNWIRED}" | tr -d ' ')"
+RATCHET_FILE="${REPO_ROOT}/scripts/wiring_ratchet.baseline"
+RATCHET_BREACHES="${TMP_DIR}/ratchet_breaches.txt"
+: > "${RATCHET_BREACHES}"
+if [[ -f "${RATCHET_FILE}" ]]; then
+    while read -r mod max_allowed; do
+        [[ -n "${mod}" && "${mod:0:1}" != "#" ]] || continue
+        cur_cnt="$(awk -v m="${mod}" '$1 == m { c++ } END { print c + 0 }' "${REPO_PUB_UNWIRED}")"
+        if [[ "${cur_cnt}" -gt "${max_allowed}" ]]; then
+            printf '  [ALARM] module src/%s unwired pub fn=%s exceeds ratchet ceiling=%s\n' "${mod}" "${cur_cnt}" "${max_allowed}" >> "${RATCHET_BREACHES}"
+        fi
+    done < "${RATCHET_FILE}"
+fi
+if [[ -s "${RATCHET_BREACHES}" ]]; then
+    WATCHDOG_FAILS=$(( WATCHDOG_FAILS + 1 ))
+    cat "${RATCHET_BREACHES}" >> "${WATCHDOG_REPORT}"
+fi
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -622,7 +755,8 @@ echo "CUDA es_* exports (kernels/include/es_kernels.h): ${CUDA_UNWIRED_COUNT} un
 echo "FFI pub fn wrappers (src/cuda/ffi*.v):            ${FFI_UNWIRED_COUNT} unwired / ${FFI_TOTAL} total"
 echo "RuntimeConfig fields (src/config/runtime_config): ${CFG_UNWIRED_COUNT} unwired / ${CFG_TOTAL} total"
 echo "Model entrypoints (src/model/*.v):                ${MODEL_EP_UNWIRED_COUNT} unwired / ${MODEL_EP_TOTAL} total"
-echo "Static/Live watchdogs (no-py/no-sleep/no-fork/ISA): ${WATCHDOG_FAILS} failures"
+echo "Whole-repo pub fn ratchet (all src/* modules):    ${REPO_PUB_UNWIRED_COUNT} unwired (ratchet enforced)"
+echo "Static/Live watchdogs (no-py/no-sleep/no-fork/ISA/gates): ${WATCHDOG_FAILS} failures"
 echo "TOTAL UNWIRED: ${TOTAL_UNWIRED}"
 
 if [[ "${WATCHDOG_FAILS}" -gt 0 ]]; then
@@ -662,8 +796,11 @@ if [[ "${REPORT_ONLY}" -eq 1 ]]; then
 fi
 
 if [[ "${TOTAL_UNWIRED}" -gt 0 || "${WATCHDOG_FAILS}" -gt 0 ]]; then
-    echo ""
-    echo "VERDICT: RED (${TOTAL_UNWIRED} unwired items, ${WATCHDOG_FAILS} watchdog failures)"
+    echo "" >&2
+    echo "============================================================" >&2
+    echo "=== ALARM: UNWIRED / DEAD CODE DETECTED — BUILD BLOCKED ===" >&2
+    echo "============================================================" >&2
+    echo "VERDICT: RED (${TOTAL_UNWIRED} unwired items, ${WATCHDOG_FAILS} watchdog failures)" >&2
     exit 1
 fi
 

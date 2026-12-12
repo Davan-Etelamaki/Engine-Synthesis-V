@@ -126,7 +126,11 @@ $(OUT_BIN): $(V_SRCS) kernels/include/es_kernels.h src/server/admin_assets.v bin
 	@mkdir -p bin
 	$(V) -d cuda -prod -o $(OUT_BIN) src/main.v
 
-build: $(OUT_BIN)
+build:
+	@if [ "$${SKIP_WIRING_GATES:-0}" != "1" ]; then \
+		./scripts/check_zero_unwired.sh && ./scripts/check_gpu_contracts.sh; \
+	fi
+	$(MAKE) $(OUT_BIN)
 
 bin/esctl: tools/esctl.v
 	@mkdir -p bin

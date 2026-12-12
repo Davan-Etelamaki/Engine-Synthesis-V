@@ -3698,6 +3698,7 @@ int es_dflash2_dynamic_conv_bf16(
     int hidden_dim,
     int group_size,
     int kernel_size,
+    int side,
     es_stream_t stream);
 
 int es_dflash2_kv_ring_append_bf16(
@@ -3705,6 +3706,7 @@ int es_dflash2_kv_ring_append_bf16(
     const void* v_new,
     void* k_ring,
     void* v_ring,
+    const void* k_norm_w,
     const int32_t* slot_ids,
     const int32_t* ring_pos,
     int bsz,
@@ -3712,6 +3714,8 @@ int es_dflash2_kv_ring_append_bf16(
     int num_kv_heads,
     int head_dim,
     int ring_cap,
+    float rope_theta,
+    float rms_eps,
     es_stream_t stream);
 
 int es_dflash2_bidir_sliding_attn_bf16(

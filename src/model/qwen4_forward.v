@@ -1414,7 +1414,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			}
 		}
 	}
-	if !batch.dry_run && m.dflash_ready() && !batch.staged_gdn && bsz <= dflash_max_batch {
+	if !batch.dry_run && m.dflash_ready() && (batch.is_prefill || !batch.staged_gdn) && bsz <= dflash_max_batch {
 		if !m.dflash.scratch_ready || m.dflash.scratch_bsz < bsz {
 			m.dflash.ensure_runtime_buffers(m.cfg.max_batch_size, dflash_max_batch)!
 		}

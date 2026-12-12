@@ -79,6 +79,8 @@ pub mut:
 	tpl_ff_tokens               u64
 	dflash_drafts_total         u64
 	dflash_trimmed_tokens_total u64
+	dflash_ctx_kv_appends_total u64
+	alarm_logged                map[string]bool
 }
 
 pub struct ApiServer {
@@ -1518,13 +1520,21 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				}
 			}
 			st.kv_synced_len = inp.prefix.len + accepted
+			keep_n_mtp := unsynced.len + accepted
+			keep_end_mtp := if keep_n_mtp > 0 && keep_n_mtp <= batch_toks.len {
+				keep_n_mtp
+			} else {
+				1
+			}
+			if !is_dry && mdl.dflash_ready() && cfg.gdn_staged && !inp.is_prefill && !is_first_prefill {
+				mdl.append_dflash2_context_kv([i32(inp.gdn_slot)], [i32(start_pos)], keep_end_mtp)!
+			}
+			if !is_dry && mdl.dflash_ready() {
+				metrics_ptr.mu.@lock()
+				metrics_ptr.dflash_ctx_kv_appends_total = mdl.dflash.ctx_kv_appends
+				metrics_ptr.mu.unlock()
+			}
 			if cfg.mtp_draft_tokens > 0 && !is_dry {
-				keep_n_mtp := unsynced.len + accepted
-				keep_end_mtp := if keep_n_mtp > 0 && keep_n_mtp <= batch_toks.len {
-					keep_n_mtp
-				} else {
-					1
-				}
 				mdl.resync_mtp_kv(inp.gdn_slot, accepted, batch_toks[..keep_end_mtp], start_pos,
 					block_table, is_dry)!
 			}
@@ -1642,12 +1652,26 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			fwd_state.jobs[inp.job_id] = st
 			fwd_state.mu.unlock()
 			mut mtp_toks := []u32{}
-			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && cfg.mtp_draft_tokens > 0
+			allow_draft_prop := cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0
+				|| cfg.draft_tokens > 0
+			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && allow_draft_prop
 				&& !is_dry {
 				if mdl.dflash_ready() {
+					max_df := if mdl.dflash.cfg.block_size > 1 {
+						mdl.dflash.cfg.block_size - 1
+					} else {
+						7
+					}
+					df_cap := if cfg.draft_mode == 'dflash' || cfg.draft_tokens >= max_df {
+						max_df
+					} else if cfg.draft_tokens > 0 {
+						cfg.draft_tokens
+					} else {
+						max_df
+					}
 					if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' {
-						max_nodes := if cfg.mtp_draft_tokens > 0 && cfg.mtp_draft_tokens <= 15 {
-							cfg.mtp_draft_tokens
+						max_nodes := if df_cap > 0 && df_cap <= 15 {
+							df_cap
 						} else {
 							15
 						}
@@ -1668,9 +1692,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 								if df_res.tokens[0].len > kept_toks.len {
 									mdl.dflash.trimmed_tokens += u64(df_res.tokens[0].len - kept_toks.len)
 								}
-								limit := if cfg.mtp_draft_tokens > 0
-									&& kept_toks.len > cfg.mtp_draft_tokens {
-									cfg.mtp_draft_tokens
+								limit := if df_cap > 0 && kept_toks.len > df_cap {
+									df_cap
 								} else {
 									kept_toks.len
 								}
@@ -1685,6 +1708,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					metrics_ptr.mu.@lock()
 					metrics_ptr.dflash_drafts_total = mdl.dflash.total_drafts
 					metrics_ptr.dflash_trimmed_tokens_total = mdl.dflash.trimmed_tokens
+					metrics_ptr.dflash_ctx_kv_appends_total = mdl.dflash.ctx_kv_appends
 					metrics_ptr.mu.unlock()
 				} else if mdl.mtp_head.active && mdl.act.hidden != unsafe { nil } {
 					if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens,
@@ -2191,7 +2215,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					mtp_resync_ok = false
 				}
 				mut mtp_toks := []u32{}
-				if !stop_hit && extra_emitted_b.len == 0 && !inp.skip_mtp && cfg.mtp_draft_tokens > 0
+				allow_draft_b := cfg.draft_mode == 'dflash' || cfg.mtp_draft_tokens > 0
+					|| cfg.draft_tokens > 0
+				if !stop_hit && extra_emitted_b.len == 0 && !inp.skip_mtp && allow_draft_b
 					&& !is_dry {
 					if mdl.dflash_ready() {
 						if df_orig_idx.len < model.dflash_max_batch {
@@ -2221,6 +2247,18 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				}
 			}
 			if df_orig_idx.len > 0 && mdl.dflash_ready() {
+				max_df_b := if mdl.dflash.cfg.block_size > 1 {
+					mdl.dflash.cfg.block_size - 1
+				} else {
+					7
+				}
+				df_cap_b := if cfg.draft_mode == 'dflash' || cfg.draft_tokens >= max_df_b {
+					max_df_b
+				} else if cfg.draft_tokens > 0 {
+					cfg.draft_tokens
+				} else {
+					max_df_b
+				}
 				if df_res := mdl.propose_dflash2_block(df_roots, df_slots, df_ctx, df_ctx) {
 					for bi, oi in df_orig_idx {
 						if bi < df_res.tokens.len && df_res.tokens[bi].len > 0 {
@@ -2229,9 +2267,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 							if df_res.tokens[bi].len > kept_toks.len {
 								mdl.dflash.trimmed_tokens += u64(df_res.tokens[bi].len - kept_toks.len)
 							}
-							limit := if cfg.mtp_draft_tokens > 0
-								&& kept_toks.len > cfg.mtp_draft_tokens {
-								cfg.mtp_draft_tokens
+							limit := if df_cap_b > 0 && kept_toks.len > df_cap_b {
+								df_cap_b
 							} else {
 								kept_toks.len
 							}
@@ -2251,6 +2288,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				metrics_ptr.mu.@lock()
 				metrics_ptr.dflash_drafts_total = mdl.dflash.total_drafts
 				metrics_ptr.dflash_trimmed_tokens_total = mdl.dflash.trimmed_tokens
+				metrics_ptr.dflash_ctx_kv_appends_total = mdl.dflash.ctx_kv_appends
 				metrics_ptr.mu.unlock()
 			}
 			for orig_i in fallback_orig_idx {
