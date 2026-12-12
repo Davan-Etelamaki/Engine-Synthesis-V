@@ -1114,8 +1114,7 @@ int es_gdn_proj_replay_v2(
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
     // Chunkwise WY state-only advancement for keep >= 32 (avoids 3*keep barriers).
-    // Temporarily keep exact sequential replay until WY state-only prep parity is fixed.
-    if (false && keep >= 32 && keep <= GDN_WY_MAX_SEG && head_k_dim == head_v_dim) {
+    if (keep >= 32 && keep <= GDN_WY_MAX_SEG && head_k_dim == head_v_dim) {
         const size_t sz_k  = align256((size_t)num_k_heads * keep * head_k_dim * sizeof(half));
         const size_t sz_vu = align256((size_t)num_v_heads * keep * head_v_dim * sizeof(half));
         const size_t sz_w  = align256((size_t)num_v_heads * keep * head_k_dim * sizeof(half));

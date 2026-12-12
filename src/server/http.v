@@ -1363,7 +1363,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 			if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' && !is_dry
 				&& !(is_first_prefill || inp.is_prefill) && eff_draft_tokens.len >= 2
-				&& inp.loop_passes == 1 && !st.want_logprobs && st.logit_bias.len == 0 && eff_temp <= 0.0 && batch_toks.len > 0 {
+				&& inp.loop_passes == 1 && !st.want_logprobs && st.logit_bias.len == 0
+				&& st.params.temperature <= 0.0 && eff_temp <= 0.0 && batch_toks.len > 0 {
 				acc_tree, bonus_tree, _ := mdl.verify_dflash_tree_step(inp.gdn_slot, batch_toks[0], eff_draft_tokens, inp.draft_parents, start_pos, block_table, is_dry)!
 				st.kv_synced_len = inp.prefix.len + acc_tree.len
 				stop_tree := bonus_tree in stop_ids
@@ -1773,7 +1774,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 					max_df := if mdl.dflash.cfg.block_size > 1 { 2 * (mdl.dflash.cfg.block_size - 1) } else { 14 }
 					df_cap := if cfg.draft_mode == 'dflash' || cfg.draft_tokens >= max_df || cfg.draft_tokens <= 0 { max_df } else { cfg.draft_tokens }
-					if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' {
+					if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify'
+						&& st.params.temperature <= 0.0 && eff_temp <= 0.0 {
 						max_nodes := if df_cap > 0 && df_cap <= 15 { df_cap } else { 15 }
 						if tree_res := mdl.propose_dflash2_tree(i32(next_tok), i32(inp.gdn_slot),
 							i32(st.kv_synced_len), i32(st.kv_synced_len), max_nodes, 4) {

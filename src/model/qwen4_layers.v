@@ -509,7 +509,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 				}
 			}
 			used_flat_fa2 = true
-		} else if should_use_nvfp4_paged_prefill_gqa_tc(is_prefill, use_wide_fa2, start_pos, bsz,
+		} else if should_use_nvfp4_paged_prefill_gqa_tc(is_prefill, use_wide_fa2 && rows <= 128, start_pos, bsz,
 			head_dim, num_q_heads, num_kv_heads, m.kv_bufs.d_block_table != unsafe { nil }, cuda.is_cuda_enabled()) {
 			rc_gqa := cuda.nvfp4_paged_prefill_gqa_tc(
 				m.act.q_buf, lk_nvfp4, lk_scales, lk_mean, lv_nvfp4, lv_scales,
@@ -866,58 +866,39 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 		if m.prof.active {
 			m.prof.moe_route_us += t_me0 - t_mr0
 		}
+		has_shared := lw.shared_gate != unsafe { nil } && lw.shared_up != unsafe { nil } && lw.shared_down != unsafe { nil } && m.act.shared_inter_buf != unsafe { nil } && m.act.shared_out_buf != unsafe { nil }
+		overlap_shared := has_shared && m.cfg.aux_stream_overlap && m.streams.aux != unsafe { nil } && !m.async_attn.aux_in_flight
+		sh_stream := if overlap_shared { m.streams.aux } else { m.streams.compute }
+		mut aux_forked := false
+		defer { if aux_forked { m.streams.join_aux() } }
+		if overlap_shared { m.streams.fork_aux(); aux_forked = true }
 		rc_ex := cuda.moe_experts_exl3_mixed(m.act.normed, m.act.d_expert_ids, m.act.d_expert_weights, lw.d_gate_trellis, lw.d_gate_suh, lw.d_gate_svh, lw.d_up_trellis, lw.d_up_suh, lw.d_up_svh, lw.d_down_trellis, lw.d_down_suh, lw.d_down_svh, m.act.moe_scratch, m.act.moe_out, i32(rows), i32(hidden_dim), i32(moe_inter_dim), i32(top_k), i32(lw.routed_gate_up_bpw), i32(lw.routed_down_bpw), lw.d_gate_bpw, lw.d_up_bpw, lw.d_down_bpw, i32(lw.expert_cb), m.streams.compute)
-		if rc_ex != 0 {
-			return error('${layer_label} moe_experts_exl3 failed: rc=${rc_ex}')
-		}
-		t_se0 := m.prof_mark()
-		if m.prof.active {
-			m.prof.moe_experts_us += t_se0 - t_me0
-		}
-		if lw.shared_gate != unsafe { nil } && lw.shared_up != unsafe { nil } && lw.shared_down != unsafe { nil } && m.act.shared_inter_buf != unsafe { nil } && m.act.shared_out_buf != unsafe { nil } {
+		if rc_ex != 0 { return error('${layer_label} moe_experts_exl3 failed: rc=${rc_ex}') }
+		if has_shared {
 			rc_sg := if !is_prefill && rows == 1 && !lw.sg_lin.is_exl3 && lw.sg_lin.sc == unsafe { nil } && shared_inter_dim <= 2048 {
-				cuda.moe_expdec_smem_f16(m.act.gate_buf, m.act.normed, lw.sg_lin.w, rows, hidden_dim, shared_inter_dim, voidptr(m.streams.compute))
-			} else {
-				m.run_linear(m.act.normed, lw.sg_lin, m.act.gate_buf, rows, hidden_dim, shared_inter_dim)
-			}
-			if rc_sg != 0 {
-				return error('${layer_label} shared_expert.gate_proj failed: rc=${rc_sg}')
-			}
-			if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-				_ = m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.gate_proj', m.act.gate_buf, m.act.normed, rows, voidptr(m.streams.compute))
-			}
-			rc_su := m.run_linear(m.act.normed, lw.su_lin, m.act.up_buf, rows, hidden_dim, shared_inter_dim)
-			if rc_su != 0 {
-				return error('${layer_label} shared_expert.up_proj failed: rc=${rc_su}')
-			}
-			if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-				_ = m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.up_proj', m.act.up_buf, m.act.normed, rows, voidptr(m.streams.compute))
-			}
-			rc_sw := cuda.swiglu_f16(m.act.gate_buf, m.act.up_buf, m.act.shared_inter_buf, i32(rows), i32(shared_inter_dim), m.streams.compute)
-			if rc_sw != 0 {
-				return error('${layer_label} shared_expert swiglu_f16 failed: rc=${rc_sw}')
-			}
-			rc_sd := m.run_linear(m.act.shared_inter_buf, lw.sd_lin, m.act.shared_out_buf, rows, shared_inter_dim, hidden_dim)
-			if rc_sd != 0 {
-				return error('${layer_label} shared_expert.down_proj failed: rc=${rc_sd}')
-			}
-			if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-				_ = m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.down_proj', m.act.shared_out_buf, m.act.shared_inter_buf, rows, voidptr(m.streams.compute))
-			}
+				cuda.moe_expdec_smem_f16(m.act.gate_buf, m.act.normed, lw.sg_lin.w, rows, hidden_dim, shared_inter_dim, voidptr(sh_stream))
+			} else { m.run_linear_on_stream(m.act.normed, lw.sg_lin, m.act.gate_buf, rows, hidden_dim, shared_inter_dim, sh_stream) }
+			if rc_sg != 0 { return error('${layer_label} shared_expert.gate_proj failed: rc=${rc_sg}') }
+			if m.lora_stack.active && m.lora_stack.adapters.len > 0 { _ = m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.gate_proj', m.act.gate_buf, m.act.normed, rows, voidptr(sh_stream)) }
+			rc_su := m.run_linear_on_stream(m.act.normed, lw.su_lin, m.act.up_buf, rows, hidden_dim, shared_inter_dim, sh_stream)
+			if rc_su != 0 { return error('${layer_label} shared_expert.up_proj failed: rc=${rc_su}') }
+			if m.lora_stack.active && m.lora_stack.adapters.len > 0 { _ = m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.up_proj', m.act.up_buf, m.act.normed, rows, voidptr(sh_stream)) }
+			rc_sw := cuda.swiglu_f16(m.act.gate_buf, m.act.up_buf, m.act.shared_inter_buf, i32(rows), i32(shared_inter_dim), sh_stream)
+			if rc_sw != 0 { return error('${layer_label} shared_expert swiglu_f16 failed: rc=${rc_sw}') }
+			rc_sd := m.run_linear_on_stream(m.act.shared_inter_buf, lw.sd_lin, m.act.shared_out_buf, rows, shared_inter_dim, hidden_dim, sh_stream)
+			if rc_sd != 0 { return error('${layer_label} shared_expert.down_proj failed: rc=${rc_sd}') }
+			if m.lora_stack.active && m.lora_stack.adapters.len > 0 { _ = m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.down_proj', m.act.shared_out_buf, m.act.shared_inter_buf, rows, voidptr(sh_stream)) }
+			t_se0 := m.prof_mark()
+			if m.prof.active { m.prof.moe_experts_us += t_se0 - t_me0 }
+			if aux_forked { aux_forked = false; m.streams.join_aux() }
 			// Multiply shared expert output by the router's per-row sigmoid gate
 			// (d_shared_gate, final value from es_moe_route — do NOT re-sigmoid).
 			rc_add := if m.cfg.deterministic && m.act.moe_scratch != unsafe { nil } && lw.shared_expert_gate_w != unsafe { nil } {
 				cuda.moe_reduce_gated_shared_f16(m.act.moe_out, m.act.moe_out, m.act.d_expert_weights, m.act.shared_out_buf, voidptr(m.act.d_shared_gate), rows, 1, hidden_dim, true, voidptr(m.streams.compute))
-			} else {
-				cuda.gate_scaled_residual_add_f16(m.act.moe_out, m.act.shared_out_buf, m.act.d_shared_gate, i32(rows), i32(hidden_dim), m.streams.compute)
-			}
-			if rc_add != 0 {
-				return error('${layer_label} shared_expert gate_scaled_residual_add failed: rc=${rc_add}')
-			}
-			if m.prof.active {
-				m.prof.shared_expert_us += m.prof_mark() - t_se0
-			}
-		}
+			} else { cuda.gate_scaled_residual_add_f16(m.act.moe_out, m.act.shared_out_buf, m.act.d_shared_gate, i32(rows), i32(hidden_dim), m.streams.compute) }
+			if rc_add != 0 { return error('${layer_label} shared_expert gate_scaled_residual_add failed: rc=${rc_add}') }
+			if m.prof.active { m.prof.shared_expert_us += m.prof_mark() - t_se0 }
+		} else if m.prof.active { m.prof.moe_experts_us += m.prof_mark() - t_me0 }
 		return
 	}
 	if lw.moe_experts != unsafe { nil } {

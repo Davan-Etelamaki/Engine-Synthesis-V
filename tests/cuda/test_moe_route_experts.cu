@@ -353,8 +353,8 @@ void run_experts_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim,
     std::vector<half> h_out((size_t)rows * hidden_dim);
     CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
 
-    // Reference check on up to 8 rows for fast runtime.
-    const int32_t check_rows = std::min<int32_t>(rows, 8);
+    // Reference check on up to 16 rows for fast runtime (full coverage for rows <= 16).
+    const int32_t check_rows = std::min<int32_t>(rows, 16);
     const int32_t step = std::max<int32_t>(1, rows / check_rows);
     std::vector<float> ref_sub, got_sub_f;
     std::vector<half> got_sub;
@@ -3142,6 +3142,183 @@ void run_moe_decode_chunk_contiguous_multi_chunk_and_tail(const TestArgs& /*args
                 (float)total_diff_bits, worst_rel_l2, 0.0f, 0.0, 0.0, fails);
 }
 
+void run_moe_swap_ab_tm8_parity(const TestArgs& args, int& fails) {
+    // Parity cases covering TM=8 SWAP_AB (rows=2,4,8,15,16) for both GU and DN paths,
+    // including shared vs separate suh, multi-tile (>8 tokens/expert), and rows=8 Split-K.
+    struct CaseCfg {
+        int32_t rows;
+        int32_t hidden_dim;
+        int32_t inter_dim;
+        int32_t num_experts;
+        int32_t top_k;
+        bool shared_gu_suh;
+    };
+    const CaseCfg cases[] = {
+        {2,  512, 512,  4,  2, false},
+        {4,  512, 512,  4,  2, true},
+        {8,  512, 512,  4,  2, false},
+        {15, 512, 512,  4,  2, true},
+        {16, 512, 512,  4,  2, false},
+        {8, 2048, 512, 16, 10, false},
+    };
+    const int32_t bpw = 4;
+    bool all_ok = true;
+    float worst_abs = 0.0f;
+    float worst_rel = 0.0f;
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        const CaseCfg& c = cases[ci];
+        Xorshift32 rng(0x5AB8u + (uint32_t)ci * 97u);
+        const size_t gu_u32 = ((size_t)(c.hidden_dim >> 4) * (size_t)(c.inter_dim >> 4)) * (size_t)(8 * bpw);
+        const size_t dn_u32 = ((size_t)(c.inter_dim >> 4) * (size_t)(c.hidden_dim >> 4)) * (size_t)(8 * bpw);
+
+        struct Exp {
+            std::vector<uint32_t> g_tr, u_tr, d_tr;
+            std::vector<half> g_suh, g_svh, u_suh, u_svh, d_suh, d_svh;
+            std::vector<float> g_w, u_w, d_w;
+        };
+        std::vector<Exp> exps((size_t)c.num_experts);
+        std::vector<void*> h_g_tr(c.num_experts), h_g_suh(c.num_experts), h_g_svh(c.num_experts);
+        std::vector<void*> h_u_tr(c.num_experts), h_u_suh(c.num_experts), h_u_svh(c.num_experts);
+        std::vector<void*> h_d_tr(c.num_experts), h_d_suh(c.num_experts), h_d_svh(c.num_experts);
+
+        auto make_signs = [&](std::vector<half>& v, int32_t n, float sc) {
+            v.resize((size_t)n);
+            for (int i = 0; i < n; ++i) v[i] = f32_to_f16(((rng.next_u32() & 1u) ? 1.0f : -1.0f) * sc);
+        };
+        auto upload = [](const void* src, size_t bytes) -> void* {
+            void* p = nullptr;
+            CUDA_CHECK(cudaMalloc(&p, bytes));
+            CUDA_CHECK(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice));
+            return p;
+        };
+
+        for (int e = 0; e < c.num_experts; ++e) {
+            auto& ex = exps[e];
+            ex.g_tr.resize(gu_u32); ex.u_tr.resize(gu_u32); ex.d_tr.resize(dn_u32);
+            exl3_ref::fill_rand_trellis(ex.g_tr, rng);
+            exl3_ref::fill_rand_trellis(ex.u_tr, rng);
+            exl3_ref::fill_rand_trellis(ex.d_tr, rng);
+            make_signs(ex.g_suh, c.hidden_dim, 1.0f); make_signs(ex.g_svh, c.inter_dim, 0.25f);
+            if (c.shared_gu_suh) ex.u_suh = ex.g_suh;
+            else make_signs(ex.u_suh, c.hidden_dim, 1.0f);
+            make_signs(ex.u_svh, c.inter_dim, 0.25f);
+            make_signs(ex.d_suh, c.inter_dim, 1.0f);  make_signs(ex.d_svh, c.hidden_dim, 0.25f);
+            exl3_ref::dequant_exl3_cb0(ex.g_tr.data(), c.hidden_dim, c.inter_dim, bpw, ex.g_w);
+            exl3_ref::dequant_exl3_cb0(ex.u_tr.data(), c.hidden_dim, c.inter_dim, bpw, ex.u_w);
+            exl3_ref::dequant_exl3_cb0(ex.d_tr.data(), c.inter_dim, c.hidden_dim, bpw, ex.d_w);
+
+            h_g_tr[e]  = upload(ex.g_tr.data(), gu_u32 * 4);
+            h_g_suh[e] = upload(ex.g_suh.data(), (size_t)c.hidden_dim * 2);
+            h_g_svh[e] = upload(ex.g_svh.data(), (size_t)c.inter_dim * 2);
+            h_u_tr[e]  = upload(ex.u_tr.data(), gu_u32 * 4);
+            h_u_suh[e] = c.shared_gu_suh ? h_g_suh[e] : upload(ex.u_suh.data(), (size_t)c.hidden_dim * 2);
+            h_u_svh[e] = upload(ex.u_svh.data(), (size_t)c.inter_dim * 2);
+            h_d_tr[e]  = upload(ex.d_tr.data(), dn_u32 * 4);
+            h_d_suh[e] = upload(ex.d_suh.data(), (size_t)c.inter_dim * 2);
+            h_d_svh[e] = upload(ex.d_svh.data(), (size_t)c.hidden_dim * 2);
+        }
+
+        auto upload_ptrs = [&](const std::vector<void*>& ptrs) -> const void* const* {
+            void** d = nullptr;
+            CUDA_CHECK(cudaMalloc(&d, ptrs.size() * sizeof(void*)));
+            CUDA_CHECK(cudaMemcpy(d, ptrs.data(), ptrs.size() * sizeof(void*), cudaMemcpyHostToDevice));
+            return (const void* const*)d;
+        };
+        const void* const* d_g_tr  = upload_ptrs(h_g_tr);
+        const void* const* d_g_suh = upload_ptrs(h_g_suh);
+        const void* const* d_g_svh = upload_ptrs(h_g_svh);
+        const void* const* d_u_tr  = upload_ptrs(h_u_tr);
+        const void* const* d_u_suh = c.shared_gu_suh ? d_g_suh : upload_ptrs(h_u_suh);
+        const void* const* d_u_svh = upload_ptrs(h_u_svh);
+        const void* const* d_d_tr  = upload_ptrs(h_d_tr);
+        const void* const* d_d_suh = upload_ptrs(h_d_suh);
+        const void* const* d_d_svh = upload_ptrs(h_d_svh);
+
+        std::vector<half> h_hidden((size_t)c.rows * c.hidden_dim);
+        fill_rand_f16(h_hidden, rng, -0.3f, 0.3f);
+        std::vector<int32_t> h_ids((size_t)c.rows * c.top_k);
+        std::vector<float> h_wts((size_t)c.rows * c.top_k);
+        for (int r = 0; r < c.rows; ++r) {
+            float sum = 0.0f;
+            for (int k = 0; k < c.top_k; ++k) {
+                h_ids[(size_t)r * c.top_k + k] = (r + k) % c.num_experts;
+                float w = rng.next_f32(0.2f, 1.0f);
+                h_wts[(size_t)r * c.top_k + k] = w;
+                sum += w;
+            }
+            for (int k = 0; k < c.top_k; ++k) h_wts[(size_t)r * c.top_k + k] /= sum;
+        }
+
+        half *d_hidden = nullptr, *d_scratch = nullptr, *d_out = nullptr;
+        int32_t* d_ids = nullptr;
+        float* d_wts = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_hidden, h_hidden.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_wts, h_wts.size() * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_scratch, (size_t)c.rows * c.top_k * c.inter_dim * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_out, (size_t)c.rows * c.hidden_dim * sizeof(half)));
+        CUDA_CHECK(cudaMemcpy(d_hidden, h_hidden.data(), h_hidden.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        ES_CHECK(es_moe_prealloc_workspace(c.rows, c.hidden_dim, c.top_k, nullptr));
+        ES_CHECK(es_moe_experts_exl3(
+            d_hidden, d_ids, d_wts,
+            d_g_tr, d_g_suh, d_g_svh,
+            d_u_tr, d_u_suh, d_u_svh,
+            d_d_tr, d_d_suh, d_d_svh,
+            d_scratch, d_out,
+            c.rows, c.hidden_dim, c.inter_dim, c.top_k, bpw, 0, nullptr));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<half> h_out((size_t)c.rows * c.hidden_dim);
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
+
+        std::vector<float> ref_all((size_t)c.rows * c.hidden_dim, 0.0f);
+        std::vector<float> x_f((size_t)c.hidden_dim), g_out, u_out, act((size_t)c.inter_dim), d_out_v;
+        for (int r = 0; r < c.rows; ++r) {
+            for (int d = 0; d < c.hidden_dim; ++d) x_f[d] = f16_to_f32(h_hidden[(size_t)r * c.hidden_dim + d]);
+            for (int k = 0; k < c.top_k; ++k) {
+                int eid = h_ids[(size_t)r * c.top_k + k];
+                float wt = h_wts[(size_t)r * c.top_k + k];
+                const auto& ex = exps[eid];
+                ref_linear_had_vec(x_f.data(), ex.g_w, ex.g_suh, ex.g_svh, c.hidden_dim, c.inter_dim, g_out);
+                ref_linear_had_vec(x_f.data(), ex.u_w, ex.u_suh, ex.u_svh, c.hidden_dim, c.inter_dim, u_out);
+                for (int i = 0; i < c.inter_dim; ++i) {
+                    float gv = g_out[i];
+                    act[i] = (gv / (1.0f + std::exp(-gv))) * u_out[i];
+                }
+                ref_linear_had_vec(act.data(), ex.d_w, ex.d_suh, ex.d_svh, c.inter_dim, c.hidden_dim, d_out_v);
+                for (int d = 0; d < c.hidden_dim; ++d) ref_all[(size_t)r * c.hidden_dim + d] += wt * d_out_v[d];
+            }
+        }
+
+        ErrStats err = compute_err_f16(h_out.data(), ref_all.data(), ref_all.size());
+        worst_abs = std::max(worst_abs, err.max_abs);
+        worst_rel = std::max(worst_rel, err.rel_l2);
+        if (!(err.rel_l2 < 4.0e-2f && err.max_abs < 0.35f)) all_ok = false;
+
+        CUDA_CHECK(cudaFree(d_hidden)); CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_wts));
+        CUDA_CHECK(cudaFree(d_scratch)); CUDA_CHECK(cudaFree(d_out));
+        CUDA_CHECK(cudaFree((void*)d_g_tr)); CUDA_CHECK(cudaFree((void*)d_g_suh)); CUDA_CHECK(cudaFree((void*)d_g_svh));
+        CUDA_CHECK(cudaFree((void*)d_u_tr));
+        if (!c.shared_gu_suh) CUDA_CHECK(cudaFree((void*)d_u_suh));
+        CUDA_CHECK(cudaFree((void*)d_u_svh));
+        CUDA_CHECK(cudaFree((void*)d_d_tr)); CUDA_CHECK(cudaFree((void*)d_d_suh)); CUDA_CHECK(cudaFree((void*)d_d_svh));
+        for (int e = 0; e < c.num_experts; ++e) {
+            CUDA_CHECK(cudaFree(h_g_tr[e])); CUDA_CHECK(cudaFree(h_g_suh[e])); CUDA_CHECK(cudaFree(h_g_svh[e]));
+            CUDA_CHECK(cudaFree(h_u_tr[e]));
+            if (!c.shared_gu_suh) CUDA_CHECK(cudaFree(h_u_suh[e]));
+            CUDA_CHECK(cudaFree(h_u_svh[e]));
+            CUDA_CHECK(cudaFree(h_d_tr[e])); CUDA_CHECK(cudaFree(h_d_suh[e])); CUDA_CHECK(cudaFree(h_d_svh[e]));
+        }
+    }
+
+    (void)args;
+    report_case("moe_swap_ab_tm8_r2_4_8_15_16_parity", all_ok, worst_abs, worst_rel, 0.0f, 0.0, 0.0, fails);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3152,7 +3329,7 @@ int main(int argc, char** argv) {
     run_router_case(1, 2048, 512, 10, args, fails);
     run_router_case(4096, 2048, 512, 10, args, fails);
 
-    const int32_t moe_rows[] = {1, 2, 4, 8, 16, 32, 64};
+    const int32_t moe_rows[] = {1, 2, 4, 8, 15, 16, 32, 64};
     for (int32_t r : moe_rows) {
         run_experts_case(r, 512, 512, 8, 2, 4, args, fails);
     }
@@ -3188,6 +3365,7 @@ int main(int argc, char** argv) {
     run_moe_ballot_verify_det10(args, fails);
     run_moe_prefill_zero_memset_pruned_dirty_guard(args, fails);
     run_moe_decode_chunk_contiguous_multi_chunk_and_tail(args, fails);
+    run_moe_swap_ab_tm8_parity(args, fails);
 
     std::printf("=== Summary: %d failed ===\n", fails);
     return fails == 0 ? 0 : 1;

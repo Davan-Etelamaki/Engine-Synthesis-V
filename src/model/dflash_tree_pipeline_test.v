@@ -120,3 +120,22 @@ fn test_verify_dflash_tree_step_disabled_returns_empty() {
 	assert bonus == u32(0)
 	assert path.len == 0
 }
+
+fn test_dflash_tree_verify_cuda_graph_gate_and_wide_fa2_cap() {
+	// DFlash tree verify enables CUDA graph capture for 2..16 nodes when not in dry-run.
+	assert should_use_cuda_graph_for_dflash_tree_verify(3, false)
+	assert should_use_cuda_graph_for_dflash_tree_verify(16, false)
+	assert !should_use_cuda_graph_for_dflash_tree_verify(1, false)
+	assert !should_use_cuda_graph_for_dflash_tree_verify(17, false)
+	assert !should_use_cuda_graph_for_dflash_tree_verify(16, true)
+
+	// Combined with can_use_cuda_graph_for_rows: 16-node tree verify is graph-eligible, >16 is eager.
+	assert can_use_cuda_graph_for_rows(16, 1, 16, true, false, false, false, false,
+		should_use_cuda_graph_for_dflash_tree_verify(16, false), false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(17, 1, 32, true, false, false, false, false,
+		should_use_cuda_graph_for_dflash_tree_verify(17, false), false, false, false, false)
+
+	// Wide FA2 paged NVFP4 TC is capped at rows <= 128; rows >= 256 routes to flat flash_attn.
+	assert should_use_nvfp4_paged_prefill_gqa_tc(false, true && 128 <= 128, 128, 1, 128, 32, 4, true, true)
+	assert !should_use_nvfp4_paged_prefill_gqa_tc(false, true && 256 <= 128, 128, 1, 128, 32, 4, true, true)
+}

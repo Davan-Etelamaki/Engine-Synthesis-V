@@ -3,19 +3,15 @@
 
 namespace {
 
-static int32_t get_moe_gu_sm_count() {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 128;
-    static int32_t sm_counts[16] = {};
-    if (sm_counts[dev] == 0) {
-        int sms = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
-            sm_counts[dev] = (int32_t)sms;
-        } else {
-            sm_counts[dev] = 128;
-        }
-    }
-    return sm_counts[dev];
+__device__ __forceinline__ void moe_ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr)
+{
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(smem_addr)
+    );
 }
 
 struct GuSplitKScratch {
@@ -270,8 +266,9 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     float* __restrict__ gu_sk_partials = nullptr,
     int32_t split_k = 1)
 {
-    static_assert(TM == 16 || TM == 32 || TM == 64, "Grouped MoE MMA kernel requires TM in {16, 32, 64}");
-    constexpr int MT = TM / 16;
+    static_assert(TM == 8 || TM == 16 || TM == 32 || TM == 64, "Grouped MoE MMA kernel requires TM in {8, 16, 32, 64}");
+    constexpr bool SWAP_AB = (TM == 8);
+    constexpr int MT = SWAP_AB ? 1 : (TM / 16);
     constexpr int CHUNK_K = 128;
     constexpr int SH_OUT_STRIDE = 128 + 8;  // 136 floats (16B aligned)
     constexpr int TILE_U32 = 8 * bits;
@@ -346,9 +343,9 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
         const half* u_svh = d_up_svh ? (const half*)d_up_svh[eid] : nullptr;
 
         float cg0[MT][4] = {};
-        float cg1[MT][4] = {};
+        [[maybe_unused]] float cg1[MT][4] = {};
         float cu0[MT][4] = {};
-        float cu1[MT][4] = {};
+        [[maybe_unused]] float cu1[MT][4] = {};
 
         auto issue_load_chunk = [&](int stg, int k0_load) {
             int clen = hidden_dim - k0_load;
@@ -371,23 +368,34 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                               uint32_t b00_1, uint32_t b01_1, uint32_t b10_1, uint32_t b11_1,
                               const uint4* src_x, int tk,
                               float c0[MT][4], float c1[MT][4]) {
-            int col16_0 = tk * 2 + (lane >> 4);
-            int col16_1 = (tk + 1) * 2 + (lane >> 4);
-            int r0 = lane & 15;
-            #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                if (mt == 0 || len > mt * 16) {
-                    uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
-                    int r_idx = mt * 16 + r0;
-                    int rs = (r_idx < len) ? r_idx : 0;
-                    es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_0 ^ (rs & 7))]);
-                    es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00_0, b01_0);
-                    es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10_0, b11_0);
-                    es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_1 ^ (rs & 7))]);
-                    es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3, b00_1, b01_1);
-                    es_mma_m16n8k16_f16_acc(d2, d3, a0, a1, a2, a3, b10_1, b11_1);
-                    es_mma_f16_flush(c0[mt], d0, d1);
-                    es_mma_f16_flush(c1[mt], d2, d3);
+            if constexpr (SWAP_AB) {
+                (void)c1;
+                int col16 = tk * 2 + (lane >> 3);
+                int r0 = lane & 7;
+                int rs = (r0 < len) ? r0 : 0;
+                uint32_t x0_0, x1_0, x0_1, x1_1;
+                es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
+                es_mma_m16n8k16(c0[0], b00_0, b10_0, b01_0, b11_0, x0_0, x1_0);
+                es_mma_m16n8k16(c0[0], b00_1, b10_1, b01_1, b11_1, x0_1, x1_1);
+            } else {
+                int col16_0 = tk * 2 + (lane >> 4);
+                int col16_1 = (tk + 1) * 2 + (lane >> 4);
+                int r0 = lane & 15;
+                #pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    if (mt == 0 || len > mt * 16) {
+                        uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
+                        int r_idx = mt * 16 + r0;
+                        int rs = (r_idx < len) ? r_idx : 0;
+                        es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_0 ^ (rs & 7))]);
+                        es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00_0, b01_0);
+                        es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10_0, b11_0);
+                        es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16_1 ^ (rs & 7))]);
+                        es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3, b00_1, b01_1);
+                        es_mma_m16n8k16_f16_acc(d2, d3, a0, a1, a2, a3, b10_1, b11_1);
+                        es_mma_f16_flush(c0[mt], d0, d1);
+                        es_mma_f16_flush(c1[mt], d2, d3);
+                    }
                 }
             }
         };
@@ -395,19 +403,29 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
         auto mma_mt_k16 = [&](uint32_t b00, uint32_t b01, uint32_t b10, uint32_t b11,
                               const uint4* src_x, int tk,
                               float c0[MT][4], float c1[MT][4]) {
-            int col16 = tk * 2 + (lane >> 4);
-            int r0 = lane & 15;
-            #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                if (mt == 0 || len > mt * 16) {
-                    uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
-                    int r_idx = mt * 16 + r0;
-                    int rs = (r_idx < len) ? r_idx : 0;
-                    es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
-                    es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00, b01);
-                    es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10, b11);
-                    es_mma_f16_flush(c0[mt], d0, d1);
-                    es_mma_f16_flush(c1[mt], d2, d3);
+            if constexpr (SWAP_AB) {
+                (void)c1;
+                int col16 = tk * 2 + ((lane >> 3) & 1);
+                int r0 = lane & 7;
+                int rs = (r0 < len) ? r0 : 0;
+                uint32_t x0, x1;
+                moe_ldmatrix_x2(x0, x1, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
+                es_mma_m16n8k16(c0[0], b00, b10, b01, b11, x0, x1);
+            } else {
+                int col16 = tk * 2 + (lane >> 4);
+                int r0 = lane & 15;
+                #pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    if (mt == 0 || len > mt * 16) {
+                        uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
+                        int r_idx = mt * 16 + r0;
+                        int rs = (r_idx < len) ? r_idx : 0;
+                        es_ldmatrix_x4(a0, a1, a2, a3, &src_x[rs * 16 + (col16 ^ (rs & 7))]);
+                        es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3, b00, b01);
+                        es_mma_m16n8k16_f16_zero(d2, d3, a0, a1, a2, a3, b10, b11);
+                        es_mma_f16_flush(c0[mt], d0, d1);
+                        es_mma_f16_flush(c1[mt], d2, d3);
+                    }
                 }
             }
         };
@@ -670,23 +688,39 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
         }
 
         // Epilogue: finalize 8 tokens in parallel across all 8 warps.
-        int c0 = warp * 16 + kl * 2;
+        [[maybe_unused]] int c0 = warp * 16 + kl * 2;
         constexpr int N_BLK = TM / 8;
         for (int blk = 0; blk < N_BLK; ++blk) {
             int m_base = blk * 8;
             if (m_base >= len) break;
-            const int mt = blk >> 1;
-            const int hi = (blk & 1) << 1;
+            if constexpr (SWAP_AB) {
+                const int m_e0 = kl * 2;
+                const int m_e1 = kl * 2 + 1;
+                const int n_e0 = warp * 16 + lr0;
+                const int n_e1 = warp * 16 + lr0 + 8;
+                sh_out_g[m_e0][n_e0] = nt_valid ? cg0[0][0] : 0.0f;
+                sh_out_g[m_e1][n_e0] = nt_valid ? cg0[0][1] : 0.0f;
+                sh_out_g[m_e0][n_e1] = nt_valid ? cg0[0][2] : 0.0f;
+                sh_out_g[m_e1][n_e1] = nt_valid ? cg0[0][3] : 0.0f;
 
-            sh_out_g[lr0][c0]     = nt_valid ? cg0[mt][hi]     : 0.0f;
-            sh_out_g[lr0][c0 + 1] = nt_valid ? cg0[mt][hi + 1] : 0.0f;
-            sh_out_g[lr0][c0 + 8] = nt_valid ? cg1[mt][hi]     : 0.0f;
-            sh_out_g[lr0][c0 + 9] = nt_valid ? cg1[mt][hi + 1] : 0.0f;
+                sh_out_u[m_e0][n_e0] = nt_valid ? cu0[0][0] : 0.0f;
+                sh_out_u[m_e1][n_e0] = nt_valid ? cu0[0][1] : 0.0f;
+                sh_out_u[m_e0][n_e1] = nt_valid ? cu0[0][2] : 0.0f;
+                sh_out_u[m_e1][n_e1] = nt_valid ? cu0[0][3] : 0.0f;
+            } else {
+                const int mt = blk >> 1;
+                const int hi = (blk & 1) << 1;
 
-            sh_out_u[lr0][c0]     = nt_valid ? cu0[mt][hi]     : 0.0f;
-            sh_out_u[lr0][c0 + 1] = nt_valid ? cu0[mt][hi + 1] : 0.0f;
-            sh_out_u[lr0][c0 + 8] = nt_valid ? cu1[mt][hi]     : 0.0f;
-            sh_out_u[lr0][c0 + 9] = nt_valid ? cu1[mt][hi + 1] : 0.0f;
+                sh_out_g[lr0][c0]     = nt_valid ? cg0[mt][hi]     : 0.0f;
+                sh_out_g[lr0][c0 + 1] = nt_valid ? cg0[mt][hi + 1] : 0.0f;
+                sh_out_g[lr0][c0 + 8] = nt_valid ? cg1[mt][hi]     : 0.0f;
+                sh_out_g[lr0][c0 + 9] = nt_valid ? cg1[mt][hi + 1] : 0.0f;
+
+                sh_out_u[lr0][c0]     = nt_valid ? cu0[mt][hi]     : 0.0f;
+                sh_out_u[lr0][c0 + 1] = nt_valid ? cu0[mt][hi + 1] : 0.0f;
+                sh_out_u[lr0][c0 + 8] = nt_valid ? cu1[mt][hi]     : 0.0f;
+                sh_out_u[lr0][c0 + 9] = nt_valid ? cu1[mt][hi + 1] : 0.0f;
+            }
             __syncthreads();
 
             int m = m_base + warp;
@@ -848,12 +882,6 @@ cudaError_t launch_moe_gu_grouped_ex(
 {
     float* sk_partials = nullptr;
     int32_t eff_sk = split_k;
-    const int32_t rows = (top_k > 0) ? ((total_pairs + top_k - 1) / top_k) : total_pairs;
-    const int64_t total_tiles = (int64_t)gu_grid.x * (int64_t)gu_grid.y;
-    const int32_t num_sms = get_moe_gu_sm_count();
-    if (eff_sk > 1 && rows >= 5 && total_tiles >= (int64_t)num_sms) {
-        eff_sk = 1;
-    }
     if (eff_sk > 1 && d_expert_ids != nullptr && d_weights != nullptr && total_pairs > 0) {
         const size_t need = (size_t)total_pairs * (size_t)eff_sk * (size_t)inter_dim * 2u;
         sk_partials = get_gu_splitk_scratch(need, stream);
@@ -864,7 +892,9 @@ cudaError_t launch_moe_gu_grouped_ex(
     gu_grid.z = (unsigned)eff_sk;
 
     cudaError_t err = cudaErrorInvalidValue;
-    if (tile_tm == 16) {
+    if (tile_tm == 8) {
+        err = launch_moe_gu_grouped_dispatch_tm<8>(bits, cb, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, sk_partials, eff_sk);
+    } else if (tile_tm == 16) {
         err = launch_moe_gu_grouped_dispatch_tm<16>(bits, cb, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, sk_partials, eff_sk);
     } else if (tile_tm == 32) {
         err = launch_moe_gu_grouped_dispatch_tm<32>(bits, cb, stream, gu_grid, ws, hidden_f16, d_gate_trellis, d_gate_suh, d_gate_svh, d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, sk_partials, eff_sk);

@@ -336,6 +336,17 @@ static void run_fused_int8_verify_case(
         d_streams_f16i, d_sub, d_prev_post, d_nw,
         d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj,
         eps, d_post_f16i, d_mix_f16i, d_dots_f16i, rows, hidden_dim, hc_mult, lowrank, nullptr));
+
+    // Standalone multi-row es_gr_mix_int8_f32 path (exercises gr_mix_up_int8_decode_v2_kernel directly).
+    half* d_mix_direct = nullptr;
+    float* d_post_direct = nullptr;
+    float* d_dots_direct = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_mix_direct, (size_t)rows * hidden_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_post_direct, (size_t)rows * hc_mult * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_dots_direct, (size_t)rows * lowrank * sizeof(float)));
+    ES_CHECK(es_gr_mix_int8_f32(
+        d_streams_ref, d_nw, d_down_i8, d_down_sc, d_up_i8, d_up_sc, d_inj_i8, d_inj_sc,
+        eps, d_post_direct, d_mix_direct, d_dots_direct, rows, hidden_dim, hc_mult, lowrank, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<float> ref_streams((size_t)rows * k_dim), got_streams((size_t)rows * k_dim), f16i_streams((size_t)rows * k_dim);
@@ -343,6 +354,8 @@ static void run_fused_int8_verify_case(
     std::vector<float> ref_mix_f((size_t)rows * hidden_dim);
     std::vector<float> ref_post((size_t)rows * hc_mult), got_post((size_t)rows * hc_mult), f16i_post((size_t)rows * hc_mult);
     std::vector<float> ref_dots((size_t)rows * lowrank), got_dots((size_t)rows * lowrank);
+    std::vector<half> dir_mix_h((size_t)rows * hidden_dim);
+    std::vector<float> dir_post((size_t)rows * hc_mult), dir_dots((size_t)rows * lowrank);
 
     CUDA_CHECK(cudaMemcpy(ref_streams.data(), d_streams_ref, ref_streams.size() * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(got_streams.data(), d_streams_got, got_streams.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -355,6 +368,9 @@ static void run_fused_int8_verify_case(
     CUDA_CHECK(cudaMemcpy(f16i_post.data(), d_post_f16i, f16i_post.size() * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(ref_dots.data(), d_dots_ref, ref_dots.size() * sizeof(float), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(got_dots.data(), d_dots_got, got_dots.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(dir_mix_h.data(), d_mix_direct, dir_mix_h.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(dir_post.data(), d_post_direct, dir_post.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(dir_dots.data(), d_dots_direct, dir_dots.size() * sizeof(float), cudaMemcpyDeviceToHost));
     for (size_t i = 0; i < ref_mix_f.size(); ++i) ref_mix_f[i] = f16_to_f32(ref_mix_h[i]);
 
     // Host exact FP32 reference for exact FP16 inject_w post_out.
@@ -378,6 +394,10 @@ static void run_fused_int8_verify_case(
     ErrStats e_f16i_mix = compute_err_f16(f16i_mix_h.data(), ref_mix_f.data(), ref_mix_f.size());
     ErrStats e_f16i_post = compute_err_f32(f16i_post.data(), exact_post_ref.data(), exact_post_ref.size());
 
+    ErrStats e_dir_mix = compute_err_f16(dir_mix_h.data(), ref_mix_f.data(), ref_mix_f.size());
+    ErrStats e_dir_post = compute_err_f32(dir_post.data(), ref_post.data(), ref_post.size());
+    ErrStats e_dir_dots = compute_err_f32(dir_dots.data(), ref_dots.data(), ref_dots.size());
+
     CudaTimer timer;
     float us = timer.measure_us([&]() {
         ES_CHECK(es_gr_apply_down_up_int8_f32(
@@ -397,6 +417,14 @@ static void run_fused_int8_verify_case(
     std::snprintf(label, sizeof(label), "verify_int8_f16inj_r%d_h%d", rows, hidden_dim);
     bool pass_f16i = (e_f16i_str.max_abs < tol_int8 && e_f16i_mix.max_abs < tol_int8 && e_f16i_post.max_abs < 2.5e-3f);
     report_case(label, pass_f16i, mx_f16i, e_f16i_post.rel_l2, us, 0.0, 0.0, fails);
+
+    float mx_dir = std::max({e_dir_mix.max_abs, e_dir_post.max_abs, e_dir_dots.max_abs});
+    std::snprintf(label, sizeof(label), "verify_int8_direct_r%d_h%d", rows, hidden_dim);
+    float tol_dir = (rows >= 16) ? 2.5e-3f : 1e-4f;
+    bool pass_dir = (mx_dir < tol_dir) && (e_dir_mix.rel_l2 < 1e-3f);
+    report_case(label, pass_dir, mx_dir, e_dir_mix.rel_l2, us, 0.0, 0.0, fails);
+
+    CUDA_CHECK(cudaFree(d_mix_direct));  CUDA_CHECK(cudaFree(d_post_direct)); CUDA_CHECK(cudaFree(d_dots_direct));
 
     CUDA_CHECK(cudaFree(d_streams_ref)); CUDA_CHECK(cudaFree(d_streams_got)); CUDA_CHECK(cudaFree(d_streams_f16i));
     CUDA_CHECK(cudaFree(d_sub));         CUDA_CHECK(cudaFree(d_prev_post));
@@ -421,11 +449,12 @@ int main(int argc, char** argv) {
     run_fused_prefill_case(128, 2048, 256, false, true, args, fails);
     run_fused_prefill_case(96, 1024, 256, false, false, args, fails);
 
-    // 2. Fused 2-kernel / multi-row INT8 decode/verify for rows in {1, 2, 4, 8, 16, 32, 64}.
-    const int32_t verify_rows[] = {1, 2, 4, 8, 16, 32, 64};
+    // 2. Fused 2-kernel / cluster DSMEM / multi-row INT8 decode/verify for rows in {1, 2, 4, 8, 15, 16, 32, 64}.
+    const int32_t verify_rows[] = {1, 2, 4, 8, 15, 16, 32, 64};
     for (int32_t r : verify_rows) {
         run_fused_int8_verify_case(r, 2048, 256, args, fails);
     }
+    run_fused_int8_verify_case(4, 2560, 256, args, fails);
 
     if (fails != 0) {
         std::fprintf(stderr, "FAILED: %d cases\n", fails);

@@ -819,6 +819,10 @@ pub fn can_use_cuda_graph_for_rows(rows int, bsz int, bucket int, is_tree_verify
 		|| (bsz == 1 && rows > 1 && rows <= bucket && rows <= 16))
 }
 
+pub fn should_use_cuda_graph_for_dflash_tree_verify(rows int, dry_run bool) bool {
+	return !dry_run && rows > 1 && rows <= 16
+}
+
 pub fn graph_bucket_slot_key(bsz int, rows int, ple_loaded bool, slot0 int) int {
 	return if bsz == 1 && rows > 1 && ple_loaded && slot0 != 0 { slot0 } else { 0 }
 }
@@ -925,7 +929,8 @@ pub fn (mut m Qwen4ExpModel) verify_dflash_tree_step(slot int, root_tok u32, dra
 		token_ids: toks, positions: pos, seq_lens: [i32(base_pos)], block_table: block_table
 		slot_ids: [i32(slot)], extra_tokens: toks.len, sample_last_n: toks.len, is_prefill: false
 		staged_gdn: m.cfg.gdn_staged, temperature: 0.0, top_k: 1, top_p: 1.0, rep_penalty: 1.0
-		dry_run: dry_run, use_cuda_graph: false, dflash_active: m.dflash_ready()
+		dry_run: dry_run, use_cuda_graph: should_use_cuda_graph_for_dflash_tree_verify(toks.len, dry_run)
+		dflash_active: m.dflash_ready()
 		tree_parent_idx: parents, tree_mask: masks
 	})!
 	path, accepted, bonus := verify_tree_greedy(toks, parents, res.next_tokens)

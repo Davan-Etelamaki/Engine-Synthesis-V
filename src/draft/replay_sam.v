@@ -612,7 +612,15 @@ pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) Suffix
 		}
 		if hit_pos >= 0 {
 			s.follow_streak++
-			burst := if s.follow_streak >= 4 {
+			burst := if max_draft >= 511 {
+				if s.follow_streak >= 3 {
+					511
+				} else if s.follow_streak == 2 {
+					255
+				} else {
+					63
+				}
+			} else if s.follow_streak >= 4 {
 				255
 			} else if s.follow_streak == 3 {
 				127
@@ -857,7 +865,10 @@ pub fn (mut b ReplayBandit) observe(cfg ReplayConfig, proposed int, accepted int
 			} else {
 				proposed
 			}
-			next_w := next_replay_ladder_width(base, cfg.max_tokens)
+			mut next_w := next_replay_ladder_width(base, cfg.max_tokens)
+			if cfg.max_tokens >= 511 && b.streak >= 1 && base >= 63 && next_w < 255 {
+				next_w = 255
+			}
 			clamped := if next_w > cfg.hybrid_tokens { next_w } else { cfg.hybrid_tokens }
 			b.cap = clamped
 			b.width = clamped

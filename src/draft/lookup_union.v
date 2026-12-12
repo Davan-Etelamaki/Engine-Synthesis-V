@@ -442,7 +442,7 @@ pub fn splice_virtual_tail_suffix(context []u32, neural_draft []u32, sam &Replay
 	if neural_draft.len == 0 || sam.tokens.len < 8 {
 		return neural_draft
 	}
-	cap_w := if max_total >= 15 { 15 } else { max_total }
+	cap_w := if max_total > 31 { 31 } else { max_total }
 	if cap_w <= neural_draft.len {
 		return neural_draft
 	}

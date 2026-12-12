@@ -1062,8 +1062,8 @@ void gdn_proj_replay_wy_state_kernel(
     const int a_ld_col_off = (tx >> 4) * 8;
     const int b_ld_row_off = tx & 15;
     const int u_ld_col_off = (tx >> 4) * 8;
-    const int ks_ld_row_off = tx & 15;
-    const int ks_ld_col = ty * 16 + (tx >> 4) * 8;
+    const int ks_ld_row_off = ((tx >> 4) * 8) + (tx & 7);
+    const int ks_ld_col = ty * 16 + (((tx >> 3) & 1) * 8);
     const int out_r0 = m_tile + group_id;
     const int out_r1 = out_r0 + 8;
     const int ld_r_base = tid >> 4;

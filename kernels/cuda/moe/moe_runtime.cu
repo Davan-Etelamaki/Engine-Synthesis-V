@@ -1239,6 +1239,15 @@ static bool moe_device_is_sm120_plus() {
     return ok;
 }
 
+static int32_t moe_device_sm_count() {
+    int dev = 0, sms = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 128;
+    static int32_t cached[16] = {};
+    if (cached[dev] == 0)
+        cached[dev] = (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) ? (int32_t)sms : 128;
+    return cached[dev];
+}
+
 static bool run_moe_cublaslt_fp8_strided(
     const void* w_fp8_bmk,
     const void* x_fp8_bnk,
@@ -2083,13 +2092,9 @@ static bool try_moe_exl3_grouped_cublas(
     }
     return true;
 #else
-    (void)stream; (void)hidden_f16; (void)d_expert_ids; (void)d_weights;
-    (void)d_gate_trellis; (void)d_gate_suh; (void)d_gate_svh;
-    (void)d_up_trellis; (void)d_up_suh; (void)d_up_svh;
-    (void)d_down_trellis; (void)d_down_suh; (void)d_down_svh;
-    (void)out_f16; (void)rows; (void)hidden_dim; (void)inter_dim; (void)top_k;
-    (void)gate_up_bpw; (void)down_bpw;
-    (void)d_gate_bpw; (void)d_up_bpw; (void)d_down_bpw; (void)out_err;
+    (void)stream; (void)hidden_f16; (void)d_expert_ids; (void)d_weights; (void)d_gate_trellis; (void)d_gate_suh; (void)d_gate_svh;
+    (void)d_up_trellis; (void)d_up_suh; (void)d_up_svh; (void)d_down_trellis; (void)d_down_suh; (void)d_down_svh; (void)out_f16;
+    (void)rows; (void)hidden_dim; (void)inter_dim; (void)top_k; (void)gate_up_bpw; (void)down_bpw; (void)d_gate_bpw; (void)d_up_bpw; (void)d_down_bpw; (void)out_err;
     return false;
 #endif
 }
@@ -2127,7 +2132,7 @@ static cudaError_t launch_moe_exl3_mixed_cb(
             err = ws.ensure_out_f32(out_elems, stream);
             if (err != cudaSuccess) return err;
         }
-        const int32_t tile_tm = (rows <= 64) ? 16 : ((rows <= 256) ? 32 : MOE_GROUP_TM);
+        const int32_t tile_tm = (rows <= 16) ? 8 : ((rows <= 64) ? 16 : ((rows <= 256) ? 32 : MOE_GROUP_TM));
         if (total_pairs <= 2048) {
             err = es_internal::launch_moe_group_fused_1cta(stream, ws, d_expert_ids, d_weights, total_pairs, tile_tm);
             if (err != cudaSuccess) return err;
@@ -2192,11 +2197,17 @@ static cudaError_t launch_moe_exl3_mixed_cb(
             : (unsigned)(512 + (total_pairs / tile_tm) + 64);
         unsigned grid_y = (unsigned)((unsigned)total_pairs < max_gy ? (unsigned)total_pairs : max_gy);
         if (grid_y > 65535u) grid_y = 65535u;
-        const int32_t gu_sk = (tile_tm == 16 && hidden_dim >= 512) ? 4 : 1;
-        const int32_t dn_sk = (tile_tm == 16 && inter_dim >= 256) ? 2 : 1;
-        dim3 gu_grid((unsigned)((inter_dim + 127) / 128), grid_y, 1);
+        const unsigned gu_gx = (unsigned)((inter_dim + 127) / 128), dn_gx = (unsigned)((hidden_dim + 127) / 128);
+        const int64_t num_sms = (int64_t)moe_device_sm_count();
+        auto pick_sk = [&](int64_t tiles, int32_t k_dim) -> int32_t {
+            if (tile_tm > 16 || k_dim < 256) return 1;
+            if (tiles < num_sms * 2) return (k_dim >= 512) ? 4 : 2;
+            return (tiles < num_sms * 3) ? 2 : 1;
+        };
+        const int32_t gu_sk = pick_sk((int64_t)gu_gx * grid_y, hidden_dim);
+        const int32_t dn_sk = pick_sk((int64_t)dn_gx * grid_y, inter_dim);
         err = es_internal::launch_moe_gu_grouped_ex(
-            gate_up_bpw, cb, tile_tm, gu_sk, total_pairs, stream, gu_grid, ws,
+            gate_up_bpw, cb, tile_tm, gu_sk, total_pairs, stream, dim3(gu_gx, grid_y, 1), ws,
             hidden_f16, d_expert_ids, d_weights, d_gate_trellis, d_gate_suh, d_gate_svh,
             d_up_trellis, d_up_suh, d_up_svh, act_buf, hidden_dim, inter_dim, top_k,
             gate_up_bpw == 0 ? d_gate_bpw : nullptr, gate_up_bpw == 0 ? d_up_bpw : nullptr);
@@ -2206,13 +2217,9 @@ static cudaError_t launch_moe_exl3_mixed_cb(
         const size_t det_elems = (size_t)rows * (size_t)top_k * (size_t)hidden_dim;
         const bool use_det = (det_mode || det_elems * sizeof(half) <= (128ULL << 20)) &&
                              (ws.ensure_prefill_det_partials(det_elems, stream) == cudaSuccess);
-        if (!use_det) {
-            err = cudaMemsetAsync(ws.out_f32, 0, out_elems * sizeof(float), stream);
-            if (err != cudaSuccess) return err;
-        }
-        dim3 dn_grid((unsigned)((hidden_dim + 127) / 128), grid_y, 1);
+        if (!use_det && (err = cudaMemsetAsync(ws.out_f32, 0, out_elems * sizeof(float), stream)) != cudaSuccess) return err;
         err = es_internal::launch_moe_dn_grouped_ex(
-            down_bpw, cb, tile_tm, dn_sk, total_pairs, stream, dn_grid, ws,
+            down_bpw, cb, tile_tm, dn_sk, total_pairs, stream, dim3(dn_gx, grid_y, 1), ws,
             act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh,
             ws.out_f32, hidden_dim, inter_dim, top_k,
             down_bpw == 0 ? d_down_bpw : nullptr, use_det ? ws.prefill_det_partials : nullptr);
@@ -2501,6 +2508,5 @@ es_status_t es_moe_prealloc_workspace(
     (void)es_internal::prealloc_moe_dn_splitk(max_rows, top_k, hidden_dim, cu_stream);
     return ES_OK;
 }
-
 
 }  // extern "C"
