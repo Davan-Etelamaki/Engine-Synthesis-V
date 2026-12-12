@@ -263,3 +263,169 @@ fn test_startup_kv_codec_validation_and_new_knobs() {
 	}
 	assert hard_rejected
 }
+
+fn test_dflash2_real_model_configs_rope_theta_and_helpers() {
+	// Qwen3.8-Flash-Next-DFlash2: rope_theta nested under rope_parameters
+	q38_json := '{
+		"architectures": ["DFlash2DraftModel"],
+		"model_type": "dflash2",
+		"num_hidden_layers": 5,
+		"hidden_size": 2560,
+		"intermediate_size": 7680,
+		"num_attention_heads": 20,
+		"num_key_value_heads": 4,
+		"head_dim": 128,
+		"sliding_window": 2048,
+		"rope_parameters": {
+			"rope_theta": 10000
+		},
+		"rms_norm_eps": 1e-6,
+		"block_size": 8,
+		"conv_group_size": 16,
+		"conv_kernel_size": 2,
+		"mask_token_id": 248077,
+		"selector_rank": 256,
+		"selector_top_k": 16,
+		"vocab_size": 248320,
+		"target_layer_ids": [5, 15, 25, 35, 45]
+	}'
+	cfg_q38 := model.parse_dflash_config_json(q38_json, false) or {
+		assert false, 'failed parsing Qwen3.8-Flash-Next-DFlash2 config: ${err}'
+		return
+	}
+	assert math.abs(f64(cfg_q38.rope_theta) - 10000.0) < 1e-3
+	assert cfg_q38.num_key_value_heads == 4
+
+	// Qwen4-35B-A3B-DFlash2: rope_theta = 10000000, num_key_value_heads = 2
+	q4_json := '{
+		"architectures": ["DFlash2DraftModel"],
+		"model_type": "dflash2",
+		"num_hidden_layers": 5,
+		"hidden_size": 2048,
+		"intermediate_size": 6144,
+		"num_attention_heads": 16,
+		"num_key_value_heads": 2,
+		"head_dim": 128,
+		"sliding_window": 2048,
+		"rope_theta": 10000000,
+		"rms_norm_eps": 1e-6,
+		"block_size": 8,
+		"conv_group_size": 16,
+		"conv_kernel_size": 2,
+		"mask_token_id": 248077,
+		"selector_rank": 256,
+		"selector_top_k": 16,
+		"vocab_size": 248320,
+		"target_layer_ids": [19, 23, 27, 31, 35]
+	}'
+	cfg_q4 := model.parse_dflash_config_json(q4_json, true) or {
+		assert false, 'failed parsing Qwen4-35B-A3B-DFlash2 config: ${err}'
+		return
+	}
+	assert math.abs(f64(cfg_q4.rope_theta) - 10000000.0) < 1.0
+	assert cfg_q4.num_key_value_heads == 2
+
+	// Also verify rope_scaling.rope_theta fallback
+	rs_json := '{"model_type":"dflash2","rope_scaling":{"rope_theta":500000}}'
+	cfg_rs := model.parse_dflash_config_json(rs_json, false) or {
+		assert false, 'failed parsing rope_scaling config: ${err}'
+		return
+	}
+	assert math.abs(f64(cfg_rs.rope_theta) - 500000.0) < 1e-1
+
+	// Pure helper formulas
+	assert model.dflash_conv_dyn_dim(2560, 16, 2) == 640
+	assert model.dflash_conv_dyn_dim(2048, 16, 2) == 512
+	eff_rows, skip, ring_start := model.dflash_prefill_ring_window(0, 1200, 64)
+	assert eff_rows == 64
+	assert skip == 1136
+	assert ring_start == 1136
+	eff2, skip2, ring2 := model.dflash_prefill_ring_window(100, 32, 64)
+	assert eff2 == 32
+	assert skip2 == 0
+	assert ring2 == 100
+}
+
+fn build_valid_dflash2_tensor_index(n_layers int) map[string]loader.TensorLoc {
+	mut idx := map[string]loader.TensorLoc{}
+	base_names := [
+		'fc.weight',
+		'hidden_norm.weight',
+		'norm.weight',
+		'candidate_selector.hidden_projection.weight',
+		'candidate_selector.predecessor_codebook',
+		'candidate_selector.successor_codebook',
+	]
+	for n in base_names {
+		idx[n] = loader.TensorLoc{}
+	}
+	for li in 0 .. n_layers {
+		p := 'layers.${li}'
+		layer_names := [
+			'${p}.input_layernorm.weight',
+			'${p}.post_attention_layernorm.weight',
+			'${p}.self_attn.q_proj.weight',
+			'${p}.self_attn.k_proj.weight',
+			'${p}.self_attn.v_proj.weight',
+			'${p}.self_attn.o_proj.weight',
+			'${p}.self_attn.q_norm.weight',
+			'${p}.self_attn.k_norm.weight',
+			'${p}.attention_conv.base_kernel',
+			'${p}.attention_conv.kernel_projection.weight',
+			'${p}.mlp_conv.base_kernel',
+			'${p}.mlp_conv.kernel_projection.weight',
+			'${p}.mlp.gate_proj.weight',
+			'${p}.mlp.up_proj.weight',
+			'${p}.mlp.down_proj.weight',
+		]
+		for ln in layer_names {
+			idx[ln] = loader.TensorLoc{}
+		}
+	}
+	return idx
+}
+
+fn test_dflash2_validate_manifest_bindings_green_and_red() {
+	cfg := model.DFlashConfig{
+		active:            true
+		num_hidden_layers: 2
+	}
+	// GREEN: complete DFlash2 manifest
+	ok_idx := build_valid_dflash2_tensor_index(2)
+	df_ok := model.DFlashDrafter{
+		cfg:      cfg
+		manifest: loader.ModelManifest{
+			tensor_index: ok_idx
+		}
+	}
+	df_ok.validate_manifest_bindings() or {
+		assert false, 'valid DFlash2 manifest failed validation: ${err}'
+		return
+	}
+
+	// RED: missing required tensor
+	mut miss_idx := build_valid_dflash2_tensor_index(2)
+	miss_idx.delete('layers.1.mlp_conv.kernel_projection.weight')
+	df_miss := model.DFlashDrafter{
+		cfg:      cfg
+		manifest: loader.ModelManifest{
+			tensor_index: miss_idx
+		}
+	}
+	mut miss_failed := false
+	df_miss.validate_manifest_bindings() or { miss_failed = true }
+	assert miss_failed, 'missing required tensor must fail validate_manifest_bindings'
+
+	// RED: unknown / misnamed tensor (layers.0.dynamic_conv.base_kernel)
+	mut bad_idx := build_valid_dflash2_tensor_index(2)
+	bad_idx['layers.0.dynamic_conv.base_kernel'] = loader.TensorLoc{}
+	df_bad := model.DFlashDrafter{
+		cfg:      cfg
+		manifest: loader.ModelManifest{
+			tensor_index: bad_idx
+		}
+	}
+	mut bad_failed := false
+	df_bad.validate_manifest_bindings() or { bad_failed = true }
+	assert bad_failed, 'unknown/misnamed tensor layers.0.dynamic_conv.base_kernel must fail validate_manifest_bindings'
+}

@@ -252,6 +252,10 @@ fn C.es_dflash2_kv_ring_append_bf16(k_new voidptr, v_new voidptr, k_ring voidptr
 fn C.es_dflash2_bidir_sliding_attn_bf16(q_in voidptr, k_block voidptr, v_block voidptr, k_ring voidptr, v_ring voidptr, q_norm_w voidptr, k_norm_w voidptr, slot_ids &i32, ctx_lens &i32, base_pos &i32, attn_out voidptr, bsz int, block_size int, num_q_heads int, num_kv_heads int, head_dim int, ring_cap int, rope_theta f32, rms_eps f32, stream voidptr) int
 fn C.es_dflash2_select_chain_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, vocab_size int, selector_rank int, top_k int, stream voidptr) int
 fn C.es_dflash2_select_tree_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, stream voidptr) int
+fn C.es_dflash2_embed_block_bf16(d_root_tokens &i32, mask_token_id i32, target_embed_f16 voidptr, x_out_bf16 voidptr, bsz i32, block_size i32, hidden_dim i32, vocab_size i32, stream voidptr) int
+fn C.es_dflash2_swiglu_bf16(gate_bf16 voidptr, up_bf16 voidptr, out_bf16 voidptr, rows i32, inter_dim i32, stream voidptr) int
+fn C.es_dflash2_residual_add_bf16(dst_bf16 voidptr, addend_bf16 voidptr, elems i32, stream voidptr) int
+fn C.es_dflash2_cast_bf16_to_f16(src_bf16 voidptr, dst_f16 voidptr, elems i32, stream voidptr) int
 fn C.es_gdn_tree_verify_strahler_v2(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, parent_idx &i32, d_slots &i32, slot i32, keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, out voidptr, num_nodes i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream voidptr) int
 fn C.es_gdn_tree_keep_commit_v2(keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, conv_w voidptr, conv_b voidptr, a_log voidptr, dt_bias voidptr, base_conv_state voidptr, base_ssm_state voidptr, accepted_nodes &i32, d_slots &i32, slot i32, keep i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream voidptr) int
 fn C.es_gdn_proj_replay_many_v2(keep_qkv voidptr, keep_a voidptr, keep_b voidptr, conv_hist_init voidptr, conv_w voidptr, conv_b voidptr, a_log voidptr, dt_bias voidptr, base_conv_state voidptr, base_ssm_state voidptr, d_slots &i32, d_keep &i32, num_lanes i32, lane_proj_stride i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, state_is_f16 i32, stream voidptr) int
@@ -2194,6 +2198,23 @@ pub fn dflash2_select_tree_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb vo
 	return C.es_dflash2_select_tree_bf16(logits_f32, proj_hidden, pred_cb, succ_cb, root_token,
 		out_tokens, out_parents, out_scores, out_count, block_size, vocab_size, selector_rank,
 		top_k, max_nodes, branch_factor, stream)
+}
+
+pub fn dflash2_embed_block_bf16(d_root_tokens &i32, mask_token_id i32, target_embed_f16 voidptr, x_out_bf16 voidptr, bsz i32, block_size i32, hidden_dim i32, vocab_size i32, stream Stream) int {
+	return C.es_dflash2_embed_block_bf16(d_root_tokens, mask_token_id, target_embed_f16,
+		x_out_bf16, bsz, block_size, hidden_dim, vocab_size, stream)
+}
+
+pub fn dflash2_swiglu_bf16(gate_bf16 voidptr, up_bf16 voidptr, out_bf16 voidptr, rows i32, inter_dim i32, stream Stream) int {
+	return C.es_dflash2_swiglu_bf16(gate_bf16, up_bf16, out_bf16, rows, inter_dim, stream)
+}
+
+pub fn dflash2_residual_add_bf16(dst_bf16 voidptr, addend_bf16 voidptr, elems i32, stream Stream) int {
+	return C.es_dflash2_residual_add_bf16(dst_bf16, addend_bf16, elems, stream)
+}
+
+pub fn dflash2_cast_bf16_to_f16(src_bf16 voidptr, dst_f16 voidptr, elems i32, stream Stream) int {
+	return C.es_dflash2_cast_bf16_to_f16(src_bf16, dst_f16, elems, stream)
 }
 
 // --- GDN Strahler tree verification, commit, multi-lane replay, prefill & FP8S ---

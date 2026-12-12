@@ -389,13 +389,19 @@ fn test_live_wiring_model_loader_graph_loop_cjk_and_ffi_coverage() {
 		false
 	}
 	dr.append_context_kv(unsafe { nil }, unsafe { nil }, 1, 1, cuda.Stream(unsafe { nil })) or {}
-	_ = dr.forward_draft_block([i32(1)], [i32(0)], [i32(1)], [i32(0)], unsafe { nil }, 1,
+	noop_lm := fn (_ voidptr, _ voidptr, _ int) ! {}
+	_ = dr.forward_draft_block([i32(1)], [i32(0)], [i32(1)], [i32(0)], unsafe { nil }, noop_lm, 1,
 		cuda.Stream(unsafe { nil })) or { model.DFlashChainResult{} }
-	_ = dr.forward_draft_tree(i32(1), i32(0), i32(1), i32(0), unsafe { nil }, 4, 2,
+	_ = dr.forward_draft_tree(i32(1), i32(0), i32(1), i32(0), unsafe { nil }, noop_lm, 4, 2,
 		cuda.Stream(unsafe { nil })) or { model.DFlashTreeResult{} }
 
 	// CPU-stub CUDA FFI coverage for all newly added wrappers (zero GPU execution)
 	st := cuda.Stream(unsafe { nil })
+	_ = cuda.dflash2_embed_block_bf16(unsafe { nil }, 0, unsafe { nil }, unsafe { nil }, 0, 0,
+		0, 0, st)
+	_ = cuda.dflash2_swiglu_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, st)
+	_ = cuda.dflash2_residual_add_bf16(unsafe { nil }, unsafe { nil }, 0, st)
+	_ = cuda.dflash2_cast_bf16_to_f16(unsafe { nil }, unsafe { nil }, 0, st)
 	_ = cuda.dflash2_tap_hc_mean_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, 0,
 		0, 0, 0, 0, 0, st)
 	_ = cuda.dflash2_dynamic_conv_bf16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },

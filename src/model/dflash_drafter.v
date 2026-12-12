@@ -42,8 +42,10 @@ pub mut:
 	o_proj_w                   voidptr
 	q_norm_w                   voidptr
 	k_norm_w                   voidptr
-	conv_base_w                voidptr
-	conv_dyn_proj_w            voidptr
+	attn_conv_base_w           voidptr
+	attn_conv_proj_w           voidptr
+	mlp_conv_base_w            voidptr
+	mlp_conv_proj_w            voidptr
 	gate_proj_w                voidptr
 	up_proj_w                  voidptr
 	down_proj_w                voidptr
@@ -90,10 +92,12 @@ pub mut:
 	// Reusable device scratch buffers
 	scratch_ready  bool
 	scratch_bsz    int
+	tap_cap_rows   int
 	tap_buf        voidptr
 	ctx_proj_buf   voidptr
 	x_buf          voidptr
 	x_norm_buf     voidptr
+	x_norm_f16_buf voidptr
 	conv_dyn_buf   voidptr
 	conv_out_buf   voidptr
 	q_buf          voidptr
@@ -147,6 +151,65 @@ fn json_f32_fallback(sub map[string]json2.Any, root map[string]json2.Any, key st
 	return def
 }
 
+fn json_nested_f32(m map[string]json2.Any, parent_key string, child_key string) f32 {
+	if parent_key in m {
+		nested := (m[parent_key] or { return f32(0.0) }).as_map()
+		if child_key in nested {
+			v := (nested[child_key] or { json2.Any(f32(0.0)) }).f32()
+			if v > 0.0 {
+				return v
+			}
+		}
+	}
+	return f32(0.0)
+}
+
+fn json_rope_theta_fallback(sub map[string]json2.Any, root map[string]json2.Any, def f32) f32 {
+	if 'rope_theta' in sub {
+		v := (sub['rope_theta'] or { json2.Any(def) }).f32()
+		if v > 0.0 {
+			return v
+		}
+	}
+	if 'rope_theta' in root {
+		v := (root['rope_theta'] or { json2.Any(def) }).f32()
+		if v > 0.0 {
+			return v
+		}
+	}
+	for pk in ['rope_parameters', 'rope_scaling'] {
+		v_sub := json_nested_f32(sub, pk, 'rope_theta')
+		if v_sub > 0.0 {
+			return v_sub
+		}
+		v_root := json_nested_f32(root, pk, 'rope_theta')
+		if v_root > 0.0 {
+			return v_root
+		}
+	}
+	return def
+}
+
+pub fn dflash_conv_dyn_dim(hidden_size int, conv_group_size int, conv_kernel_size int) int {
+	if hidden_size <= 0 || conv_kernel_size <= 0 {
+		return 0
+	}
+	g_sz := if conv_group_size > 0 { conv_group_size } else { 16 }
+	groups := hidden_size / g_sz
+	return 2 * groups * conv_kernel_size
+}
+
+pub fn dflash_prefill_ring_window(start_pos int, rows int, cap int) (int, int, int) {
+	if rows <= 0 {
+		return 0, 0, start_pos
+	}
+	if cap > 0 && rows > cap {
+		skip := rows - cap
+		return cap, skip, start_pos + skip
+	}
+	return rows, 0, start_pos
+}
+
 pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashConfig {
 	root := json2.decode[json2.Any](txt)!.as_map()
 	sub := if 'dflash_config' in root {
@@ -194,7 +257,7 @@ pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashC
 		num_key_value_heads:   num_kv_heads
 		head_dim:              head_dim
 		sliding_window:        json_int_fallback(sub, root, 'sliding_window', 2048)
-		rope_theta:            json_f32_fallback(sub, root, 'rope_theta', f32(10000.0))
+		rope_theta:            json_rope_theta_fallback(sub, root, f32(10000.0))
 		rms_norm_eps:          json_f32_fallback(sub, root, 'rms_norm_eps', f32(1e-6))
 		block_size:            json_int_fallback(sub, root, 'block_size', 8)
 		conv_group_size:       json_int_fallback(sub, root, 'conv_group_size', 16)
@@ -301,7 +364,79 @@ pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
 		d.weight_ptrs[name] = dev
 	}
 	d.bind_layer_weights()
+	d.validate_manifest_bindings() or {
+		d.close()
+		return err
+	}
 	d.gpu_ready = true
+}
+
+fn check_manifest_req(index map[string]loader.TensorLoc, label string, names []string, mut matched map[string]bool, mut missing []string) {
+	for n in names {
+		if n in index {
+			matched[n] = true
+			return
+		}
+	}
+	missing << label
+}
+
+pub fn (d &DFlashDrafter) validate_manifest_bindings() ! {
+	mut matched := map[string]bool{}
+	mut missing := []string{}
+	idx := d.manifest.tensor_index
+	check_manifest_req(idx, 'fc', ['fc.weight', 'model.fc.weight'], mut matched, mut missing)
+	check_manifest_req(idx, 'hidden_norm', ['hidden_norm.weight', 'model.hidden_norm.weight'], mut matched, mut missing)
+	check_manifest_req(idx, 'norm', ['norm.weight', 'model.norm.weight'], mut matched, mut missing)
+	check_manifest_req(idx, 'sel_proj', ['candidate_selector.hidden_projection.weight', 'candidate_selector.proj.weight',
+		'candidate_selector.hidden_proj.weight'], mut matched, mut missing)
+	check_manifest_req(idx, 'sel_pred_cb', ['candidate_selector.predecessor_codebook', 'candidate_selector.pred_codebook.weight',
+		'candidate_selector.pred_codebook'], mut matched, mut missing)
+	check_manifest_req(idx, 'sel_succ_cb', ['candidate_selector.successor_codebook', 'candidate_selector.succ_codebook.weight',
+		'candidate_selector.succ_codebook'], mut matched, mut missing)
+	for opt_name in ['embed_tokens.weight', 'model.embed_tokens.weight'] {
+		if opt_name in idx {
+			matched[opt_name] = true
+		}
+	}
+	n_layers := if d.cfg.num_hidden_layers > 0 { d.cfg.num_hidden_layers } else { 5 }
+	for li in 0 .. n_layers {
+		p0 := 'layers.${li}'
+		p1 := 'model.layers.${li}'
+		check_manifest_req(idx, '${p0}.input_layernorm', ['${p0}.input_layernorm.weight', '${p1}.input_layernorm.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.post_attention_layernorm', ['${p0}.post_attention_layernorm.weight',
+			'${p1}.post_attention_layernorm.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.self_attn.q_proj', ['${p0}.self_attn.q_proj.weight', '${p1}.self_attn.q_proj.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.self_attn.k_proj', ['${p0}.self_attn.k_proj.weight', '${p1}.self_attn.k_proj.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.self_attn.v_proj', ['${p0}.self_attn.v_proj.weight', '${p1}.self_attn.v_proj.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.self_attn.o_proj', ['${p0}.self_attn.o_proj.weight', '${p1}.self_attn.o_proj.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.self_attn.q_norm', ['${p0}.self_attn.q_norm.weight', '${p1}.self_attn.q_norm.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.self_attn.k_norm', ['${p0}.self_attn.k_norm.weight', '${p1}.self_attn.k_norm.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.attention_conv.base_kernel', ['${p0}.attention_conv.base_kernel',
+			'${p1}.attention_conv.base_kernel'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.attention_conv.kernel_projection', ['${p0}.attention_conv.kernel_projection.weight',
+			'${p1}.attention_conv.kernel_projection.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.mlp_conv.base_kernel', ['${p0}.mlp_conv.base_kernel',
+			'${p1}.mlp_conv.base_kernel'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.mlp_conv.kernel_projection', ['${p0}.mlp_conv.kernel_projection.weight',
+			'${p1}.mlp_conv.kernel_projection.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.mlp.gate_proj', ['${p0}.mlp.gate_proj.weight', '${p1}.mlp.gate_proj.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.mlp.up_proj', ['${p0}.mlp.up_proj.weight', '${p1}.mlp.up_proj.weight'], mut matched, mut missing)
+		check_manifest_req(idx, '${p0}.mlp.down_proj', ['${p0}.mlp.down_proj.weight', '${p1}.mlp.down_proj.weight'], mut matched, mut missing)
+	}
+	if missing.len > 0 {
+		return error('dflash validate_manifest_bindings: missing required tensors: ${missing.join(", ")}')
+	}
+	mut unbound := []string{}
+	for name, _ in d.manifest.tensor_index {
+		if name !in matched {
+			unbound << name
+		}
+	}
+	if unbound.len > 0 {
+		unbound.sort()
+		return error('dflash validate_manifest_bindings: unbound/unknown tensors: ${unbound.join(", ")}')
+	}
 }
 
 fn (mut d DFlashDrafter) bind_layer_weights() {
@@ -309,9 +444,12 @@ fn (mut d DFlashDrafter) bind_layer_weights() {
 	d.hidden_norm_w = d.lookup_weight(['hidden_norm.weight', 'model.hidden_norm.weight'])
 	d.norm_w = d.lookup_weight(['norm.weight', 'model.norm.weight'])
 	d.embed_w = d.lookup_weight(['embed_tokens.weight', 'model.embed_tokens.weight'])
-	d.sel_proj_w = d.lookup_weight(['candidate_selector.proj.weight', 'candidate_selector.hidden_proj.weight'])
-	d.sel_pred_cb = d.lookup_weight(['candidate_selector.pred_codebook.weight', 'candidate_selector.pred_cb.weight', 'candidate_selector.pred_codebook'])
-	d.sel_succ_cb = d.lookup_weight(['candidate_selector.succ_codebook.weight', 'candidate_selector.succ_cb.weight', 'candidate_selector.succ_codebook'])
+	d.sel_proj_w = d.lookup_weight(['candidate_selector.hidden_projection.weight',
+		'candidate_selector.proj.weight', 'candidate_selector.hidden_proj.weight'])
+	d.sel_pred_cb = d.lookup_weight(['candidate_selector.predecessor_codebook',
+		'candidate_selector.pred_codebook.weight', 'candidate_selector.pred_codebook'])
+	d.sel_succ_cb = d.lookup_weight(['candidate_selector.successor_codebook',
+		'candidate_selector.succ_codebook.weight', 'candidate_selector.succ_codebook'])
 
 	n_layers := if d.cfg.num_hidden_layers > 0 { d.cfg.num_hidden_layers } else { 5 }
 	d.layers = []DFlashLayerWeights{cap: n_layers}
@@ -327,8 +465,10 @@ fn (mut d DFlashDrafter) bind_layer_weights() {
 			o_proj_w:                   d.lookup_weight(['${p0}.self_attn.o_proj.weight', '${p1}.self_attn.o_proj.weight'])
 			q_norm_w:                   d.lookup_weight(['${p0}.self_attn.q_norm.weight', '${p1}.self_attn.q_norm.weight'])
 			k_norm_w:                   d.lookup_weight(['${p0}.self_attn.k_norm.weight', '${p1}.self_attn.k_norm.weight'])
-			conv_base_w:                d.lookup_weight(['${p0}.dynamic_conv.base_kernel', '${p0}.dynamic_conv.base_kernel.weight', '${p1}.dynamic_conv.base_kernel'])
-			conv_dyn_proj_w:            d.lookup_weight(['${p0}.dynamic_conv.dyn_proj.weight', '${p1}.dynamic_conv.dyn_proj.weight'])
+			attn_conv_base_w:           d.lookup_weight(['${p0}.attention_conv.base_kernel', '${p1}.attention_conv.base_kernel', '${p0}.dynamic_conv.base_kernel'])
+			attn_conv_proj_w:           d.lookup_weight(['${p0}.attention_conv.kernel_projection.weight', '${p1}.attention_conv.kernel_projection.weight', '${p0}.dynamic_conv.dyn_proj.weight'])
+			mlp_conv_base_w:            d.lookup_weight(['${p0}.mlp_conv.base_kernel', '${p1}.mlp_conv.base_kernel'])
+			mlp_conv_proj_w:            d.lookup_weight(['${p0}.mlp_conv.kernel_projection.weight', '${p1}.mlp_conv.kernel_projection.weight'])
 			gate_proj_w:                d.lookup_weight(['${p0}.mlp.gate_proj.weight', '${p1}.mlp.gate_proj.weight'])
 			up_proj_w:                  d.lookup_weight(['${p0}.mlp.up_proj.weight', '${p1}.mlp.up_proj.weight'])
 			down_proj_w:                d.lookup_weight(['${p0}.mlp.down_proj.weight', '${p1}.mlp.down_proj.weight'])
@@ -363,6 +503,8 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 			d.free_runtime_buffers()
 			return err
 		}
+		_ = cuda.memset_async(kr, 0, ring_layer_bytes, cuda.Stream(unsafe { nil }))
+		_ = cuda.memset_async(vr, 0, ring_layer_bytes, cuda.Stream(unsafe { nil }))
 		d.k_ring << kr
 		d.v_ring << vr
 	}
@@ -384,7 +526,8 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	d.ctx_proj_buf = cuda.malloc_device(tot_rows * h * 2)!
 	d.x_buf = cuda.malloc_device(tot_rows * h * 2)!
 	d.x_norm_buf = cuda.malloc_device(tot_rows * h * 2)!
-	d.conv_dyn_buf = cuda.malloc_device(tot_rows * conv_groups * conv_k * 2)!
+	d.x_norm_f16_buf = cuda.malloc_device(tot_rows * h * 2)!
+	d.conv_dyn_buf = cuda.malloc_device(tot_rows * conv_groups * conv_k * 2 * 2)!
 	d.conv_out_buf = cuda.malloc_device(tot_rows * h * 2)!
 	d.q_buf = cuda.malloc_device(tot_rows * q_dim * 2)!
 	d.k_buf = cuda.malloc_device(tot_rows * kv_dim * 2)!
@@ -409,6 +552,7 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	d.d_tree_scores = &f32(cuda.malloc_device(16 * 4)!)
 	d.d_tree_count = &int(cuda.malloc_device(4)!)
 	d.scratch_bsz = eff_bsz
+	d.tap_cap_rows = int(tot_rows)
 	d.scratch_ready = true
 }
 
@@ -424,7 +568,8 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 				cuda.free_device(p)
 			}
 		}
-		ptrs := [d.tap_buf, d.ctx_proj_buf, d.x_buf, d.x_norm_buf, d.conv_dyn_buf, d.conv_out_buf,
+		ptrs := [d.tap_buf, d.ctx_proj_buf, d.x_buf, d.x_norm_buf, d.x_norm_f16_buf,
+			d.conv_dyn_buf, d.conv_out_buf,
 			d.q_buf, d.k_buf, d.v_buf, d.attn_out_buf, d.mlp_gate_buf, d.mlp_up_buf, d.mlp_out_buf,
 			d.logits_f16_buf, voidptr(d.logits_f32_buf), d.sel_hidden_buf, voidptr(d.d_root_tokens),
 			voidptr(d.d_slot_ids), voidptr(d.d_ctx_lens), voidptr(d.d_base_pos),
@@ -445,6 +590,7 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 	d.ctx_proj_buf = unsafe { nil }
 	d.x_buf = unsafe { nil }
 	d.x_norm_buf = unsafe { nil }
+	d.x_norm_f16_buf = unsafe { nil }
 	d.conv_dyn_buf = unsafe { nil }
 	d.conv_out_buf = unsafe { nil }
 	d.q_buf = unsafe { nil }
@@ -470,6 +616,7 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 	d.d_tree_scores = unsafe { nil }
 	d.d_tree_count = unsafe { nil }
 	d.scratch_bsz = 0
+	d.tap_cap_rows = 0
 	d.scratch_ready = false
 }
 
@@ -483,7 +630,24 @@ pub fn (mut d DFlashDrafter) capture_target_tap(streams_f32 &f32, hidden_f16 voi
 	if !d.scratch_ready {
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
-	rc := cuda.dflash2_tap_hc_mean_bf16(streams_f32, hidden_f16, d.tap_buf, bsz, rows, num_streams,
+	cap := if d.tap_cap_rows > 0 { d.tap_cap_rows } else { dflash_max_batch * 8 }
+	mut eff_rows := rows
+	mut eff_streams := unsafe { &f32(streams_f32) }
+	mut eff_hidden := unsafe { voidptr(hidden_f16) }
+	if bsz == 1 && rows > cap {
+		en, skip_i, _ := dflash_prefill_ring_window(0, rows, cap)
+		skip := u64(skip_i)
+		eff_rows = en
+		if eff_streams != unsafe { nil } {
+			eff_streams = unsafe { &f32(u64(eff_streams) + skip * u64(num_streams) * u64(hidden_dim) * 4) }
+		}
+		if eff_hidden != unsafe { nil } {
+			eff_hidden = unsafe { voidptr(u64(eff_hidden) + skip * u64(hidden_dim) * 2) }
+		}
+	} else if bsz > 1 && bsz * rows > cap {
+		eff_rows = if cap / bsz > 0 { cap / bsz } else { 1 }
+	}
+	rc := cuda.dflash2_tap_hc_mean_bf16(eff_streams, eff_hidden, d.tap_buf, bsz, eff_rows, num_streams,
 		hidden_dim, tap_slot, d.cfg.target_layer_ids.len, stream)
 	if rc != 0 {
 		return error('dflash2_tap_hc_mean_bf16(layer=${layer_idx}, slot=${tap_slot}) failed: rc=${rc}')
@@ -500,7 +664,12 @@ pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz
 	if !d.scratch_ready {
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
-	total_rows := i32(bsz * n_new)
+	cap := if d.tap_cap_rows > 0 { d.tap_cap_rows } else { dflash_max_batch * 8 }
+	eff_new := if bsz * n_new > cap { cap / bsz } else { n_new }
+	if eff_new <= 0 {
+		return
+	}
+	total_rows := i32(bsz * eff_new)
 	h := i32(d.cfg.hidden_size)
 	n_taps := if d.cfg.target_layer_ids.len > 0 { d.cfg.target_layer_ids.len } else { 5 }
 	kv_dim := i32(d.cfg.num_key_value_heads * d.cfg.head_dim)
@@ -512,7 +681,7 @@ pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz
 		}
 		if d.hidden_norm_w != unsafe { nil } {
 			rc_hn := cuda.rmsnorm_f16(d.ctx_proj_buf, d.hidden_norm_w, unsafe { nil },
-				d.ctx_proj_buf, total_rows, h, d.cfg.rms_norm_eps, 0, 0, stream)
+				d.ctx_proj_buf, total_rows, h, d.cfg.rms_norm_eps, 0, 2, stream)
 			if rc_hn != 0 {
 				return error('dflash append_context_kv hidden_norm failed: rc=${rc_hn}')
 			}
@@ -536,7 +705,7 @@ pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz
 			return error('dflash append_context_kv layer ${li} v_proj failed: rc=${rc_v}')
 		}
 		rc_app := cuda.dflash2_kv_ring_append_bf16(d.k_buf, d.v_buf, d.k_ring[li], d.v_ring[li],
-			slot_ids, ring_pos, bsz, n_new, d.cfg.num_key_value_heads, d.cfg.head_dim, d.ring_cap,
+			slot_ids, ring_pos, bsz, eff_new, d.cfg.num_key_value_heads, d.cfg.head_dim, d.ring_cap,
 			stream)
 		if rc_app != 0 {
 			return error('dflash2_kv_ring_append_bf16(layer=${li}) failed: rc=${rc_app}')
@@ -544,37 +713,47 @@ pub fn (mut d DFlashDrafter) append_context_kv(slot_ids &i32, ring_pos &i32, bsz
 	}
 }
 
-fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, lm_head_w voidptr, stream cuda.Stream) ! {
+fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, stream cuda.Stream) ! {
 	bs := d.cfg.block_size
 	total_rows := i32(bsz * bs)
 	h := i32(d.cfg.hidden_size)
 	inter := i32(d.cfg.intermediate_size)
 	q_dim := i32(d.cfg.num_attention_heads * d.cfg.head_dim)
 	kv_dim := i32(d.cfg.num_key_value_heads * d.cfg.head_dim)
-	conv_groups := if d.cfg.conv_group_size > 0 { d.cfg.hidden_size / d.cfg.conv_group_size } else { d.cfg.hidden_size / 16 }
-	conv_dyn_dim := i32(conv_groups * d.cfg.conv_kernel_size)
+	conv_dyn_dim := i32(dflash_conv_dyn_dim(d.cfg.hidden_size, d.cfg.conv_group_size,
+		d.cfg.conv_kernel_size))
+
+	eff_embed := if embed_w != unsafe { nil } { embed_w } else { d.embed_w }
+	if eff_embed == unsafe { nil } {
+		return error('dflash run_backbone_gpu: embed_w is nil')
+	}
+	rc_emb := cuda.dflash2_embed_block_bf16(d.d_root_tokens, i32(d.cfg.mask_token_id), eff_embed,
+		d.x_buf, i32(bsz), i32(bs), h, i32(d.cfg.vocab_size), stream)
+	if rc_emb != 0 {
+		return error('dflash2_embed_block_bf16 failed: rc=${rc_emb}')
+	}
 
 	for li, lw in d.layers {
 		if lw.input_layernorm_w != unsafe { nil } {
 			rc := cuda.rmsnorm_f16(d.x_buf, lw.input_layernorm_w, unsafe { nil }, d.x_norm_buf,
-				total_rows, h, d.cfg.rms_norm_eps, 0, 0, stream)
+				total_rows, h, d.cfg.rms_norm_eps, 0, 2, stream)
 			if rc != 0 {
 				return error('dflash layer ${li} input_layernorm failed: rc=${rc}')
 			}
 		}
-		// Bidirectional dynamic convolution
+		// Bidirectional dynamic convolution (attention)
 		mut attn_in := d.x_norm_buf
-		if lw.conv_base_w != unsafe { nil } && lw.conv_dyn_proj_w != unsafe { nil } {
-			rc_dp := cuda.gemv_dense(d.x_norm_buf, lw.conv_dyn_proj_w, d.conv_dyn_buf, total_rows,
+		if lw.attn_conv_base_w != unsafe { nil } && lw.attn_conv_proj_w != unsafe { nil } {
+			rc_dp := cuda.gemv_dense(d.x_norm_buf, lw.attn_conv_proj_w, d.conv_dyn_buf, total_rows,
 				h, conv_dyn_dim, 1, stream)
 			if rc_dp != 0 {
-				return error('dflash layer ${li} conv_dyn_proj failed: rc=${rc_dp}')
+				return error('dflash layer ${li} attn_conv_proj failed: rc=${rc_dp}')
 			}
-			rc_cv := cuda.dflash2_dynamic_conv_bf16(d.x_norm_buf, lw.conv_base_w, d.conv_dyn_buf,
-				d.conv_out_buf, bsz, bs, d.cfg.hidden_size, d.cfg.conv_group_size,
+			rc_cv := cuda.dflash2_dynamic_conv_bf16(d.x_norm_buf, lw.attn_conv_base_w,
+				d.conv_dyn_buf, d.conv_out_buf, bsz, bs, d.cfg.hidden_size, d.cfg.conv_group_size,
 				d.cfg.conv_kernel_size, stream)
 			if rc_cv != 0 {
-				return error('dflash2_dynamic_conv_bf16(layer=${li}) failed: rc=${rc_cv}')
+				return error('dflash2_dynamic_conv_bf16(attn, layer=${li}) failed: rc=${rc_cv}')
 			}
 			attn_in = d.conv_out_buf
 		}
@@ -608,41 +787,62 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, lm_head_w voidptr, stream cud
 				return error('dflash layer ${li} o_proj failed: rc=${rc_o}')
 			}
 		}
-		// Post-attention norm + SwiGLU MLP
+		// Post-attention norm (fused residual add d.x_buf += d.mlp_out_buf)
 		if lw.post_attention_layernorm_w != unsafe { nil } {
 			rc_pn := cuda.rmsnorm_f16(d.mlp_out_buf, lw.post_attention_layernorm_w, d.x_buf,
-				d.x_norm_buf, total_rows, h, d.cfg.rms_norm_eps, 1, 0, stream)
+				d.x_norm_buf, total_rows, h, d.cfg.rms_norm_eps, 1, 2, stream)
 			if rc_pn != 0 {
 				return error('dflash layer ${li} post_attn_norm failed: rc=${rc_pn}')
 			}
 		}
+		// Bidirectional dynamic convolution (MLP)
+		mut mlp_in := d.x_norm_buf
+		if lw.mlp_conv_base_w != unsafe { nil } && lw.mlp_conv_proj_w != unsafe { nil } {
+			rc_mp := cuda.gemv_dense(d.x_norm_buf, lw.mlp_conv_proj_w, d.conv_dyn_buf, total_rows,
+				h, conv_dyn_dim, 1, stream)
+			if rc_mp != 0 {
+				return error('dflash layer ${li} mlp_conv_proj failed: rc=${rc_mp}')
+			}
+			rc_mc := cuda.dflash2_dynamic_conv_bf16(d.x_norm_buf, lw.mlp_conv_base_w,
+				d.conv_dyn_buf, d.conv_out_buf, bsz, bs, d.cfg.hidden_size, d.cfg.conv_group_size,
+				d.cfg.conv_kernel_size, stream)
+			if rc_mc != 0 {
+				return error('dflash2_dynamic_conv_bf16(mlp, layer=${li}) failed: rc=${rc_mc}')
+			}
+			mlp_in = d.conv_out_buf
+		}
+		// SwiGLU MLP + BF16 residual add
 		if lw.gate_proj_w != unsafe { nil } && lw.up_proj_w != unsafe { nil }
 			&& lw.down_proj_w != unsafe { nil } {
-			rc_g := cuda.gemv_dense(d.x_norm_buf, lw.gate_proj_w, d.mlp_gate_buf, total_rows, h,
-				inter, 1, stream)
+			rc_g := cuda.gemv_dense(mlp_in, lw.gate_proj_w, d.mlp_gate_buf, total_rows, h, inter,
+				1, stream)
 			if rc_g != 0 {
 				return error('dflash layer ${li} gate_proj failed: rc=${rc_g}')
 			}
-			rc_u := cuda.gemv_dense(d.x_norm_buf, lw.up_proj_w, d.mlp_up_buf, total_rows, h, inter,
-				1, stream)
+			rc_u := cuda.gemv_dense(mlp_in, lw.up_proj_w, d.mlp_up_buf, total_rows, h, inter, 1,
+				stream)
 			if rc_u != 0 {
 				return error('dflash layer ${li} up_proj failed: rc=${rc_u}')
 			}
-			rc_s := cuda.swiglu_f16(d.mlp_gate_buf, d.mlp_up_buf, d.mlp_gate_buf, total_rows,
-				inter, stream)
+			rc_s := cuda.dflash2_swiglu_bf16(d.mlp_gate_buf, d.mlp_up_buf, d.mlp_gate_buf,
+				total_rows, inter, stream)
 			if rc_s != 0 {
-				return error('dflash layer ${li} swiglu failed: rc=${rc_s}')
+				return error('dflash layer ${li} swiglu_bf16 failed: rc=${rc_s}')
 			}
-			rc_d := cuda.gemv_dense(d.mlp_gate_buf, lw.down_proj_w, d.x_buf, total_rows, inter, h,
-				1, stream)
+			rc_d := cuda.gemv_dense(d.mlp_gate_buf, lw.down_proj_w, d.mlp_out_buf, total_rows,
+				inter, h, 1, stream)
 			if rc_d != 0 {
 				return error('dflash layer ${li} down_proj failed: rc=${rc_d}')
+			}
+			rc_ra := cuda.dflash2_residual_add_bf16(d.x_buf, d.mlp_out_buf, total_rows * h, stream)
+			if rc_ra != 0 {
+				return error('dflash layer ${li} residual_add_bf16 failed: rc=${rc_ra}')
 			}
 		}
 	}
 	if d.norm_w != unsafe { nil } {
 		rc_fn := cuda.rmsnorm_f16(d.x_buf, d.norm_w, unsafe { nil }, d.x_norm_buf, total_rows, h,
-			d.cfg.rms_norm_eps, 0, 0, stream)
+			d.cfg.rms_norm_eps, 0, 2, stream)
 		if rc_fn != 0 {
 			return error('dflash final norm failed: rc=${rc_fn}')
 		}
@@ -654,21 +854,19 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, lm_head_w voidptr, stream cud
 			return error('dflash selector proj failed: rc=${rc_sp}')
 		}
 	}
-	if lm_head_w != unsafe { nil } {
-		rc_lm := cuda.gemv_dense(d.x_norm_buf, lm_head_w, d.logits_f16_buf, total_rows, h,
-			i32(d.cfg.vocab_size), 0, stream)
-		if rc_lm != 0 {
-			return error('dflash lm_head failed: rc=${rc_lm}')
-		}
-		rc_c := cuda.cast_f16_to_f32(d.logits_f16_buf, d.logits_f32_buf,
-			total_rows * i32(d.cfg.vocab_size), stream)
-		if rc_c != 0 {
-			return error('dflash logits cast failed: rc=${rc_c}')
-		}
+	rc_b2h := cuda.dflash2_cast_bf16_to_f16(d.x_norm_buf, d.x_norm_f16_buf, total_rows * h, stream)
+	if rc_b2h != 0 {
+		return error('dflash cast_bf16_to_f16 failed: rc=${rc_b2h}')
+	}
+	lm_head_fn(d.x_norm_f16_buf, d.logits_f16_buf, int(total_rows))!
+	rc_c := cuda.cast_f16_to_f32(d.logits_f16_buf, d.logits_f32_buf,
+		total_rows * i32(d.cfg.vocab_size), stream)
+	if rc_c != 0 {
+		return error('dflash logits cast failed: rc=${rc_c}')
 	}
 }
 
-pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32, lm_head_w voidptr, bsz int, stream cuda.Stream) !DFlashChainResult {
+pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, bsz int, stream cuda.Stream) !DFlashChainResult {
 	if !d.active || !d.gpu_ready {
 		return error('forward_draft_block: drafter not GPU-ready')
 	}
@@ -691,7 +889,7 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 	_ = cuda.memcpy_async(d.d_base_pos, base_pos.data, bsz_bytes, cuda.cuda_memcpy_host_to_device,
 		stream)
 
-	d.run_backbone_gpu(bsz, lm_head_w, stream)!
+	d.run_backbone_gpu(bsz, embed_w, lm_head_fn, stream)!
 
 	rc_sel := cuda.dflash2_select_chain_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
 		d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs, d.d_out_sum_sq, bsz,
@@ -711,7 +909,10 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 		cuda.cuda_memcpy_device_to_host, stream)
 	_ = cuda.memcpy_async(h_sq.data, d.d_out_sum_sq, u64(tot) * 4,
 		cuda.cuda_memcpy_device_to_host, stream)
-	_ = cuda.stream_synchronize(stream)
+	rc_sync := cuda.stream_synchronize(stream)
+	if rc_sync != 0 {
+		return error('forward_draft_block stream_synchronize failed: rc=${rc_sync}')
+	}
 
 	mut out_toks := [][]u32{cap: bsz}
 	mut out_probs := [][]f32{cap: bsz}
@@ -747,7 +948,7 @@ pub fn dflash_tree_bucket(n int) int {
 	return 15
 }
 
-pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx_len i32, base_pos i32, lm_head_w voidptr, max_nodes int, branch_factor int, stream cuda.Stream) !DFlashTreeResult {
+pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx_len i32, base_pos i32, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, max_nodes int, branch_factor int, stream cuda.Stream) !DFlashTreeResult {
 	if !d.active || !d.gpu_ready {
 		return error('forward_draft_tree: drafter not GPU-ready')
 	}
@@ -756,14 +957,16 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	}
 	eff_max := if max_nodes > 0 && max_nodes <= 15 { max_nodes } else { 15 }
 	eff_bf := if branch_factor > 0 { branch_factor } else { 2 }
+	h_root := [root_token]
 	h_slot := [slot_id]
 	h_ctx := [ctx_len]
 	h_pos := [base_pos]
+	_ = cuda.memcpy_async(d.d_root_tokens, h_root.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 	_ = cuda.memcpy_async(d.d_slot_ids, h_slot.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 	_ = cuda.memcpy_async(d.d_ctx_lens, h_ctx.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 	_ = cuda.memcpy_async(d.d_base_pos, h_pos.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 
-	d.run_backbone_gpu(1, lm_head_w, stream)!
+	d.run_backbone_gpu(1, embed_w, lm_head_fn, stream)!
 
 	rc_tree := cuda.dflash2_select_tree_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
 		d.sel_succ_cb, root_token, d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores,
@@ -783,7 +986,10 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 		cuda.cuda_memcpy_device_to_host, stream)
 	_ = cuda.memcpy_async(h_scores.data, d.d_tree_scores, u64(eff_max) * 4,
 		cuda.cuda_memcpy_device_to_host, stream)
-	_ = cuda.stream_synchronize(stream)
+	rc_sync := cuda.stream_synchronize(stream)
+	if rc_sync != 0 {
+		return error('forward_draft_tree stream_synchronize failed: rc=${rc_sync}')
+	}
 
 	mut n := h_cnt[0]
 	if n < 0 {

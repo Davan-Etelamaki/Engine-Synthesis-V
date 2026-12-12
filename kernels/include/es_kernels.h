@@ -3770,6 +3770,41 @@ int es_dflash2_select_tree_bf16(
     int branch_factor,
     es_stream_t stream);
 
+/* Embed draft block [root, mask, ..., mask] from FP16 table to BF16. */
+es_status_t es_dflash2_embed_block_bf16(
+    const int32_t* d_root_tokens,
+    int32_t mask_token_id,
+    const void* target_embed_f16,
+    void* x_out_bf16,
+    int32_t bsz,
+    int32_t block_size,
+    int32_t hidden_dim,
+    int32_t vocab_size,
+    es_stream_t stream);
+
+/* BF16 SwiGLU activation: out = silu(gate) * up in FP32. */
+es_status_t es_dflash2_swiglu_bf16(
+    const void* gate_bf16,
+    const void* up_bf16,
+    void* out_bf16,
+    int32_t rows,
+    int32_t inter_dim,
+    es_stream_t stream);
+
+/* BF16 in-place residual add: dst += addend in FP32. */
+es_status_t es_dflash2_residual_add_bf16(
+    void* dst_bf16,
+    const void* addend_bf16,
+    int32_t elems,
+    es_stream_t stream);
+
+/* BF16 to FP16 elementwise cast. */
+es_status_t es_dflash2_cast_bf16_to_f16(
+    const void* src_bf16,
+    void* dst_f16,
+    int32_t elems,
+    es_stream_t stream);
+
 /* GDN Strahler tree verification, accepted-branch commit, and multi-lane projection replay. */
 int es_gdn_tree_verify_strahler_v2(
     const void* qkv,

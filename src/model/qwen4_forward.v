@@ -1414,11 +1414,45 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			}
 		}
 	}
-	if !batch.dry_run && m.dflash_ready() && !batch.staged_gdn && m.kv_bufs.d_slots != unsafe { nil }
-		&& m.kv_bufs.d_positions != unsafe { nil } && bsz <= dflash_max_batch {
-		n_ctx_new := if bsz == 1 { rows } else { batch.extra_tokens }
-		if n_ctx_new > 0 {
-			m.dflash.append_context_kv(m.kv_bufs.d_slots, m.kv_bufs.d_positions, bsz, n_ctx_new, m.streams.compute)!
+	if !batch.dry_run && m.dflash_ready() && !batch.staged_gdn && bsz <= dflash_max_batch {
+		if !m.dflash.scratch_ready || m.dflash.scratch_bsz < bsz {
+			m.dflash.ensure_runtime_buffers(m.cfg.max_batch_size, dflash_max_batch)!
+		}
+		cap := if m.dflash.tap_cap_rows > 0 { m.dflash.tap_cap_rows } else { dflash_max_batch * 8 }
+		mut eff_new := if bsz == 1 { rows } else { batch.extra_tokens }
+		mut ring_starts := []i32{len: bsz}
+		if bsz == 1 {
+			start_p := if batch.positions.len > 0 {
+				int(batch.positions[0])
+			} else if seq_host.len > 0 {
+				int(seq_host[0])
+			} else {
+				0
+			}
+			en, _, ring_start := dflash_prefill_ring_window(start_p, rows, cap)
+			eff_new = en
+			ring_starts[0] = i32(ring_start)
+		} else {
+			if bsz * eff_new > cap {
+				eff_new = if cap / bsz > 0 { cap / bsz } else { 1 }
+			}
+			for b := 0; b < bsz; b++ {
+				pos_idx := b * batch.extra_tokens
+				ring_starts[b] = if pos_idx < batch.positions.len {
+					batch.positions[pos_idx]
+				} else if b < seq_host.len {
+					seq_host[b]
+				} else {
+					i32(0)
+				}
+			}
+		}
+		if eff_new > 0 {
+			mut df_slots := []i32{len: bsz}
+			for b := 0; b < bsz; b++ {
+				df_slots[b] = if b < slot_host.len { slot_host[b] } else { i32(0) }
+			}
+			m.append_dflash2_context_kv(df_slots, ring_starts, eff_new)!
 		}
 	}
 	if use_deltalog_step && (!batch.staged_gdn || rows == 1) && rows < 64 {

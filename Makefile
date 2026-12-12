@@ -115,7 +115,7 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra
 OUT_BIN = bin/engine-synthesis
 MODEL_DIR ?= $(HOME)/models/exl3/3.05bpw_uncensored_ng3
 
-.PHONY: all build build-cpu build-cuda build-cuda-all build-orin-eg2 esctl ws-probe vision-fixtures verify-vision check-c check-scripts plan conformance clean test-v test-cuda-build test-cuda test-cuda-bench test-model-gpu test-cuda-bench-gate test-all verify-mtp bench-ws bench-sm89-host bench-parity
+.PHONY: all build build-cpu build-cuda build-cuda-all build-orin-eg2 esctl ws-probe vision-fixtures verify-vision check-c check-scripts check-contracts plan conformance clean test-v test-cuda-build test-cuda test-cuda-bench test-model-gpu test-cuda-bench-gate test-all verify-mtp bench-ws bench-sm89-host bench-parity
 
 all: build
 
@@ -217,9 +217,13 @@ test-cuda-bench: test-cuda-build
 		LD_LIBRARY_PATH=$(CURDIR)/bin "$$t" --bench || exit 1; \
 	done
 
-check-scripts: build
+check-contracts:
+	./scripts/check_gpu_contracts.sh && ./scripts/check_gpu_contracts.sh --self-test
+
+check-scripts: build check-contracts
 	@bash -n scripts/*.sh scripts/bench/*.sh
 	@./scripts/check_zero_unwired.sh
+	@./scripts/check_zero_unwired.sh --self-test
 	@./scripts/check_public_hygiene.sh
 	@./scripts/check_public_hygiene.sh --self-test
 	@./scripts/check_symbol_coverage.sh
@@ -235,7 +239,7 @@ test-model-gpu: bin/libes_kernels.so
 test-cuda-bench-gate: test-cuda-build
 	./scripts/bench/check_cuda_microbench.sh $(firstword $(CUDA_ARCH))
 
-test-all: check-c check-scripts test-v conformance test-cuda test-model-gpu test-cuda-bench-gate
+test-all: check-c check-contracts check-scripts test-v conformance test-cuda test-model-gpu test-cuda-bench-gate
 
 verify-mtp: build
 	LD_LIBRARY_PATH=$(CURDIR)/bin ./bin/engine-synthesis --verify-mtp --model-dir "$(MODEL_DIR)"

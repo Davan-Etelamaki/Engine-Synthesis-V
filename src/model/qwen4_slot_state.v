@@ -784,26 +784,72 @@ pub fn (mut m Qwen4ExpModel) append_dflash2_context_kv(slot_ids []i32, ring_pos 
 		return
 	}
 	bsz := if slot_ids.len < ring_pos.len { slot_ids.len } else { ring_pos.len }
-	if bsz <= 0 || n_new <= 0 || m.kv_bufs.d_slots == unsafe { nil } || m.kv_bufs.d_positions == unsafe { nil } {
+	if bsz <= 0 || n_new <= 0 {
 		return
 	}
-	m.stage_aux_h2d_async(voidptr(m.kv_bufs.d_slots), slot_ids.data, u64(bsz) * 4)!
-	m.stage_aux_h2d_async(voidptr(m.kv_bufs.d_positions), ring_pos.data, u64(bsz) * 4)!
-	m.dflash.append_context_kv(m.kv_bufs.d_slots, m.kv_bufs.d_positions, bsz, n_new, m.streams.compute)!
+	if !m.dflash.scratch_ready || m.dflash.scratch_bsz < bsz {
+		m.dflash.ensure_runtime_buffers(m.cfg.max_batch_size, dflash_max_batch)!
+	}
+	if m.dflash.d_slot_ids == unsafe { nil } || m.dflash.d_ring_pos == unsafe { nil } {
+		return
+	}
+	m.stage_aux_h2d_async(voidptr(m.dflash.d_slot_ids), slot_ids.data, u64(bsz) * 4)!
+	m.stage_aux_h2d_async(voidptr(m.dflash.d_ring_pos), ring_pos.data, u64(bsz) * 4)!
+	m.dflash.append_context_kv(m.dflash.d_slot_ids, m.dflash.d_ring_pos, bsz, n_new, m.streams.compute)!
 }
 
 pub fn (mut m Qwen4ExpModel) propose_dflash2_block(root_tokens []i32, slot_ids []i32, ctx_lens []i32, base_pos []i32) !DFlashChainResult {
 	if !m.dflash_ready() {
 		return error('propose_dflash2_block: drafter not GPU-ready')
 	}
-	return m.dflash.forward_draft_block(root_tokens, slot_ids, ctx_lens, base_pos, m.act.lm_head_w, root_tokens.len, m.streams.compute)
+	lm_lin := LinearTensor{
+		w:         m.act.lm_head_w
+		sc:        m.act.lm_head_sc
+		suh:       m.act.lm_head_suh
+		svh:       m.act.lm_head_svh
+		is_exl3:   m.act.lm_head_exl3
+		bpw:       m.act.lm_head_bpw
+		cb:        m.act.lm_head_cb
+		global_sc: m.act.lm_head_gsc
+	}
+	hidden_dim := m.manifest.cfg.hidden_size
+	vocab_size := m.manifest.cfg.vocab_size
+	m_ref := unsafe { &Qwen4ExpModel(m) }
+	lm_head_fn := fn [m_ref, lm_lin, hidden_dim, vocab_size] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
+		rc := m_ref.run_linear(x_in, lm_lin, out_f16, n_rows, hidden_dim, vocab_size)
+		if rc != 0 {
+			return error('dflash lm_head run_linear failed: rc=${rc}')
+		}
+	}
+	return m.dflash.forward_draft_block(root_tokens, slot_ids, ctx_lens, base_pos, m.act.embed_w,
+		lm_head_fn, root_tokens.len, m.streams.compute)
 }
 
 pub fn (mut m Qwen4ExpModel) propose_dflash2_tree(root_token i32, slot_id i32, ctx_len i32, base_pos i32, max_nodes int, branch_factor int) !DFlashTreeResult {
 	if !m.dflash_ready() {
 		return error('propose_dflash2_tree: drafter not GPU-ready')
 	}
-	return m.dflash.forward_draft_tree(root_token, slot_id, ctx_len, base_pos, m.act.lm_head_w, max_nodes, branch_factor, m.streams.compute)
+	lm_lin := LinearTensor{
+		w:         m.act.lm_head_w
+		sc:        m.act.lm_head_sc
+		suh:       m.act.lm_head_suh
+		svh:       m.act.lm_head_svh
+		is_exl3:   m.act.lm_head_exl3
+		bpw:       m.act.lm_head_bpw
+		cb:        m.act.lm_head_cb
+		global_sc: m.act.lm_head_gsc
+	}
+	hidden_dim := m.manifest.cfg.hidden_size
+	vocab_size := m.manifest.cfg.vocab_size
+	m_ref := unsafe { &Qwen4ExpModel(m) }
+	lm_head_fn := fn [m_ref, lm_lin, hidden_dim, vocab_size] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
+		rc := m_ref.run_linear(x_in, lm_lin, out_f16, n_rows, hidden_dim, vocab_size)
+		if rc != 0 {
+			return error('dflash lm_head run_linear failed: rc=${rc}')
+		}
+	}
+	return m.dflash.forward_draft_tree(root_token, slot_id, ctx_len, base_pos, m.act.embed_w,
+		lm_head_fn, max_nodes, branch_factor, m.streams.compute)
 }
 
 pub fn (mut m Qwen4ExpModel) commit_ple_verify_slot(slot int, keep_n int, accepted_row int, accepted_toks []u32) ! {

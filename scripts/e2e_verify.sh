@@ -13,6 +13,7 @@ MODE="all"
 OVERLAP_LANES="${OVERLAP_LANES:-2}"
 REPEAT_RUNS="${REPEAT_RUNS:-3}"
 MAX_LOGPROB_DELTA="${MAX_LOGPROB_DELTA:-0.02}"
+EXPECT_DFLASH=0
 
 usage() {
 	cat <<'EOF'
@@ -27,6 +28,7 @@ Options:
   --all                Run all 6 gates (default)
   --overlap-check      Run concurrent overlap NLL/output corruption oracle only
   --repeat-check       Run greedy repeatability / determinism oracle only
+  --expect-dflash      After decode probes, query /metrics and assert es_dflash_drafts_total > 0 and es_faulted_jobs_total == 0
   --self-test          Run offline positive + sabotaged negative-control proofs (no server required)
   --dry-run            Print gate plan and exit 0
   -h, --help           Show this help
@@ -41,6 +43,7 @@ while [[ $# -gt 0 ]]; do
 		--all) MODE="all"; shift ;;
 		--overlap-check) MODE="overlap"; shift ;;
 		--repeat-check) MODE="repeat"; shift ;;
+		--expect-dflash) EXPECT_DFLASH=1; shift ;;
 		--self-test) MODE="self_test"; shift ;;
 		--dry-run) MODE="dry_run"; shift ;;
 		-h|--help) usage; exit 0 ;;
@@ -188,6 +191,33 @@ compare_oracle_logits() {
 	[[ "$ok" == "1" ]]
 }
 
+# Pure bash/awk Prometheus /metrics oracle for --expect-dflash:
+# Asserts es_dflash_drafts_total > 0 and es_faulted_jobs_total == 0.
+check_dflash_metrics_file() {
+	local metrics_file="$1"
+	local res
+	res="$(awk '
+		/^[[:space:]]*#/ { next }
+		/^es_dflash_drafts_total(\{[^}]*\})?[[:space:]]+/ {
+			drafts_seen = 1
+			drafts_val += $NF + 0.0
+		}
+		/^es_faulted_jobs_total(\{[^}]*\})?[[:space:]]+/ {
+			faults_seen = 1
+			faults_val += $NF + 0.0
+		}
+		END {
+			if (!drafts_seen) { print "MISSING_DRAFTS"; exit }
+			if (!faults_seen) { print "MISSING_FAULTS"; exit }
+			if (drafts_val <= 0) { printf "ZERO_DRAFTS:%g\n", drafts_val; exit }
+			if (faults_val != 0) { printf "NONZERO_FAULTS:%g\n", faults_val; exit }
+			printf "OK:%g:%g\n", drafts_val, faults_val
+		}
+	' "$metrics_file")"
+	printf '%s\n' "$res"
+	[[ "$res" == OK:* ]]
+}
+
 run_self_test() {
 	local tmp
 	tmp="$(mktemp -d /tmp/esv_e2e_selftest_XXXXXX)"
@@ -271,6 +301,30 @@ run_self_test() {
 		pass "self-test oracle_logits RED sabotage arm detected top-1 flip"
 	fi
 
+	# 10. --expect-dflash metrics GREEN arm
+	printf '# TYPE es_dflash_drafts_total counter\nes_dflash_drafts_total 12\nes_faulted_jobs_total 0\n' > "${tmp}/metrics_ok.txt"
+	if check_dflash_metrics_file "${tmp}/metrics_ok.txt" >/dev/null; then
+		pass "self-test expect_dflash GREEN arm (drafts > 0, faulted_jobs == 0)"
+	else
+		fail "self-test expect_dflash GREEN arm unexpectedly failed"
+	fi
+
+	# 11. --expect-dflash metrics RED sabotage arm (zero drafts)
+	printf 'es_dflash_drafts_total 0\nes_faulted_jobs_total 0\n' > "${tmp}/metrics_zero.txt"
+	if check_dflash_metrics_file "${tmp}/metrics_zero.txt" >/dev/null; then
+		fail "self-test expect_dflash RED zero-drafts sabotage arm failed to detect zero drafts"
+	else
+		pass "self-test expect_dflash RED zero-drafts sabotage arm rejected zero drafts"
+	fi
+
+	# 12. --expect-dflash metrics RED sabotage arm (faulted jobs > 0)
+	printf 'es_dflash_drafts_total 5\nes_faulted_jobs_total 1\n' > "${tmp}/metrics_fault.txt"
+	if check_dflash_metrics_file "${tmp}/metrics_fault.txt" >/dev/null; then
+		fail "self-test expect_dflash RED faulted-jobs sabotage arm failed to detect faulted jobs"
+	else
+		pass "self-test expect_dflash RED faulted-jobs sabotage arm rejected faulted jobs"
+	fi
+
 	printf '=== e2e_verify.sh self-test summary: PASS=%d FAIL=%d ===\n' "$PASS_CNT" "$FAIL_CNT"
 	(( FAIL_CNT == 0 ))
 }
@@ -283,6 +337,9 @@ if [[ "$MODE" == "dry_run" ]]; then
 	echo "  Gate 4: overlap_check (${OVERLAP_LANES}-lane concurrent NLL/text corruption oracle)"
 	echo "  Gate 5: tool-order canonicalization & prefix-cache invariance"
 	echo "  Gate 6: 265K overflow cliff graceful handling + /debug/kernel-coverage zero-fault"
+	if (( EXPECT_DFLASH == 1 )); then
+		echo "  Gate 7 (--expect-dflash): /metrics asserts es_dflash_drafts_total > 0 and es_faulted_jobs_total == 0"
+	fi
 	exit 0
 fi
 
@@ -479,6 +536,21 @@ gate_6_overflow_and_coverage() {
 	fi
 }
 
+gate_dflash_metrics() {
+	local cm
+	cm="$(get_json "/metrics" "${TMP_DIR}/metrics.prom")"
+	if [[ "$cm" != "200" ]]; then
+		fail "Gate --expect-dflash: /metrics returned HTTP ${cm}"
+		return
+	fi
+	local res=""
+	if res="$(check_dflash_metrics_file "${TMP_DIR}/metrics.prom")"; then
+		pass "Gate --expect-dflash: /metrics clean (${res})"
+	else
+		fail "Gate --expect-dflash: /metrics contract failed (${res})"
+	fi
+}
+
 case "$MODE" in
 	overlap)
 		gate_4_overlap_check
@@ -495,6 +567,10 @@ case "$MODE" in
 		gate_6_overflow_and_coverage
 		;;
 esac
+
+if (( EXPECT_DFLASH == 1 )); then
+	gate_dflash_metrics
+fi
 
 printf '=== e2e_verify.sh Summary: PASS=%d SKIP=%d FAIL=%d ===\n' "$PASS_CNT" "$SKIP_CNT" "$FAIL_CNT"
 if (( FAIL_CNT > 0 )); then

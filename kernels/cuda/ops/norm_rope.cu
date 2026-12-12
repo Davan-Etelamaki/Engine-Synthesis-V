@@ -2,6 +2,7 @@
 #include "common/es_pdl.cuh"
 #include <cooperative_groups.h>
 #include "gemv/gemv_common.cuh"
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -1011,6 +1012,50 @@ es_status_t es_cluster_rmsnorm_mix_f16(
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
+__global__ void rmsnorm_bf16_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ residual,
+    __nv_bfloat16* __restrict__ out,
+    int32_t hidden_dim,
+    float eps,
+    int32_t add_residual)
+{
+    const int row = blockIdx.x;
+    const __nv_bfloat16* xr = x + (size_t)row * hidden_dim;
+    __nv_bfloat16* res = residual ? (residual + (size_t)row * hidden_dim) : nullptr;
+    __nv_bfloat16* yr = out + (size_t)row * hidden_dim;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
+        float v = __bfloat162float(xr[i]);
+        if (add_residual && res) {
+            v += __bfloat162float(res[i]);
+            res[i] = __float2bfloat16(v);
+        }
+        sum_sq += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+    __shared__ float warp_sums[8];
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) warp_sums[warp] = sum_sq;
+    __syncthreads();
+    if (warp == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float s = (lane < nw) ? warp_sums[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) warp_sums[0] = rsqrtf(s / (float)hidden_dim + eps);
+    }
+    __syncthreads();
+    const float inv_rms = warp_sums[0];
+    for (int i = threadIdx.x; i < hidden_dim; i += blockDim.x) {
+        float v = (add_residual && res) ? __bfloat162float(res[i]) : __bfloat162float(xr[i]);
+        float w = weight ? __bfloat162float(weight[i]) : 1.0f;
+        yr[i] = __float2bfloat16(v * inv_rms * w);
+    }
+}
+
 es_status_t es_rmsnorm_f16(
     const void* x, const void* weight, void* residual, void* out,
     int32_t rows, int32_t hidden_dim, float eps,
@@ -1021,6 +1066,12 @@ es_status_t es_rmsnorm_f16(
     int threads = 256;
     if (hidden_dim < threads) {
         threads = ((hidden_dim + 31) / 32) * 32;
+    }
+    if (unit_offset == 2) {
+        rmsnorm_bf16_kernel<<<dim3((unsigned)rows, 1, 1), dim3((unsigned)threads, 1, 1), 0, (cudaStream_t)stream>>>(
+            (const __nv_bfloat16*)x, (const __nv_bfloat16*)weight, (__nv_bfloat16*)residual, (__nv_bfloat16*)out,
+            hidden_dim, eps, add_residual);
+        return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }
     return es_internal::launch_kernel_pdl(
                rmsnorm_f16_kernel, dim3((unsigned)rows, 1, 1), dim3((unsigned)threads, 1, 1),

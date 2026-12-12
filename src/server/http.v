@@ -75,8 +75,10 @@ pub mut:
 	last_decode_ms          f64
 	last_decode_tps         f64
 	last_ttft_ms            f64
-	tpl_ff_chunks           u64
-	tpl_ff_tokens           u64
+	tpl_ff_chunks               u64
+	tpl_ff_tokens               u64
+	dflash_drafts_total         u64
+	dflash_trimmed_tokens_total u64
 }
 
 pub struct ApiServer {
@@ -1629,13 +1631,57 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			fwd_state.jobs[inp.job_id] = st
 			fwd_state.mu.unlock()
 			mut mtp_toks := []u32{}
-			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && mdl.mtp_head.active
-				&& cfg.mtp_draft_tokens > 0 && mdl.act.hidden != unsafe { nil } {
-				if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens,
-					is_dry, st.kv_synced_len, inp.gdn_slot) {
-					for dt in mtp_res.draft_tokens {
-						if dt >= 0 {
-							mtp_toks << u32(dt)
+			if !stop_hit && extra_emitted.len == 0 && !inp.skip_mtp && cfg.mtp_draft_tokens > 0
+				&& !is_dry {
+				if mdl.dflash_ready() {
+					if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' {
+						max_nodes := if cfg.mtp_draft_tokens > 0 && cfg.mtp_draft_tokens <= 15 {
+							cfg.mtp_draft_tokens
+						} else {
+							15
+						}
+						if tree_res := mdl.propose_dflash2_tree(i32(next_tok), i32(inp.gdn_slot),
+							i32(st.kv_synced_len), i32(st.kv_synced_len), max_nodes, 2) {
+							for dt in tree_res.tokens {
+								mtp_toks << dt
+							}
+						} else {
+							eprintln('[engine-synthesis] dflash2 tree proposal failed: ${err}')
+						}
+					} else {
+						if df_res := mdl.propose_dflash2_block([i32(next_tok)], [i32(inp.gdn_slot)],
+							[i32(st.kv_synced_len)], [i32(st.kv_synced_len)]) {
+							if df_res.tokens.len > 0 && df_res.tokens[0].len > 0 {
+								kept_toks, _ := model.causal_confidence_trim(df_res.tokens[0],
+									df_res.probs[0], df_res.sum_sq[0], mdl.dflash.confidence_thresh)
+								if df_res.tokens[0].len > kept_toks.len {
+									mdl.dflash.trimmed_tokens += u64(df_res.tokens[0].len - kept_toks.len)
+								}
+								limit := if cfg.mtp_draft_tokens > 0
+									&& kept_toks.len > cfg.mtp_draft_tokens {
+									cfg.mtp_draft_tokens
+								} else {
+									kept_toks.len
+								}
+								for ti := 0; ti < limit; ti++ {
+									mtp_toks << kept_toks[ti]
+								}
+							}
+						} else {
+							eprintln('[engine-synthesis] dflash2 block proposal failed: ${err}')
+						}
+					}
+					metrics_ptr.mu.@lock()
+					metrics_ptr.dflash_drafts_total = mdl.dflash.total_drafts
+					metrics_ptr.dflash_trimmed_tokens_total = mdl.dflash.trimmed_tokens
+					metrics_ptr.mu.unlock()
+				} else if mdl.mtp_head.active && mdl.act.hidden != unsafe { nil } {
+					if mtp_res := mdl.forward_mtp_draft(mdl.act.hidden, [next_tok], cfg.mtp_draft_tokens,
+						is_dry, st.kv_synced_len, inp.gdn_slot) {
+						for dt in mtp_res.draft_tokens {
+							if dt >= 0 {
+								mtp_toks << u32(dt)
+							}
 						}
 					}
 				}
@@ -1903,6 +1949,10 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			} else {
 				2048
 			}
+			mut df_orig_idx := []int{}
+			mut df_roots := []i32{}
+			mut df_slots := []i32{}
+			mut df_ctx := []i32{}
 			for b := 0; b < bsz; b++ {
 				orig_i := elig_orig_idx[b]
 				inp := inputs[orig_i]
@@ -2130,14 +2180,23 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					mtp_resync_ok = false
 				}
 				mut mtp_toks := []u32{}
-				if mtp_resync_ok && !stop_hit && !inp.skip_mtp && mdl.mtp_head.active
-					&& cfg.mtp_draft_tokens > 0 && mdl.act.hidden != unsafe { nil } {
-					row_hidden := unsafe { voidptr(u64(mdl.act.hidden) + u64(b) * u64(hidden_dim) * 2) }
-					if mtp_res := mdl.forward_mtp_draft(row_hidden, [next_tok], cfg.mtp_draft_tokens,
-						is_dry, st.kv_synced_len, inp.gdn_slot) {
-						for dt in mtp_res.draft_tokens {
-							if dt >= 0 {
-								mtp_toks << u32(dt)
+				if !stop_hit && extra_emitted_b.len == 0 && !inp.skip_mtp && cfg.mtp_draft_tokens > 0
+					&& !is_dry {
+					if mdl.dflash_ready() {
+						if df_orig_idx.len < model.dflash_max_batch {
+							df_orig_idx << orig_i
+							df_roots << i32(next_tok)
+							df_slots << i32(inp.gdn_slot)
+							df_ctx << i32(st.kv_synced_len)
+						}
+					} else if mtp_resync_ok && mdl.mtp_head.active && mdl.act.hidden != unsafe { nil } {
+						row_hidden := unsafe { voidptr(u64(mdl.act.hidden) + u64(b) * u64(hidden_dim) * 2) }
+						if mtp_res := mdl.forward_mtp_draft(row_hidden, [next_tok], cfg.mtp_draft_tokens,
+							is_dry, st.kv_synced_len, inp.gdn_slot) {
+							for dt in mtp_res.draft_tokens {
+								if dt >= 0 {
+									mtp_toks << u32(dt)
+								}
 							}
 						}
 					}
@@ -2149,6 +2208,39 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					mtp_tokens:           mtp_toks
 					finished:             stop_hit
 				}
+			}
+			if df_orig_idx.len > 0 && mdl.dflash_ready() {
+				if df_res := mdl.propose_dflash2_block(df_roots, df_slots, df_ctx, df_ctx) {
+					for bi, oi in df_orig_idx {
+						if bi < df_res.tokens.len && df_res.tokens[bi].len > 0 {
+							kept_toks, _ := model.causal_confidence_trim(df_res.tokens[bi],
+								df_res.probs[bi], df_res.sum_sq[bi], mdl.dflash.confidence_thresh)
+							if df_res.tokens[bi].len > kept_toks.len {
+								mdl.dflash.trimmed_tokens += u64(df_res.tokens[bi].len - kept_toks.len)
+							}
+							limit := if cfg.mtp_draft_tokens > 0
+								&& kept_toks.len > cfg.mtp_draft_tokens {
+								cfg.mtp_draft_tokens
+							} else {
+								kept_toks.len
+							}
+							mut lane_mtp := []u32{cap: limit}
+							for ti := 0; ti < limit; ti++ {
+								lane_mtp << kept_toks[ti]
+							}
+							results[oi] = scheduler.ForwardVerifyOutput{
+								...results[oi]
+								mtp_tokens: lane_mtp
+							}
+						}
+					}
+				} else {
+					eprintln('[engine-synthesis] dflash2 batch proposal failed (bsz=${df_orig_idx.len}): ${err}')
+				}
+				metrics_ptr.mu.@lock()
+				metrics_ptr.dflash_drafts_total = mdl.dflash.total_drafts
+				metrics_ptr.dflash_trimmed_tokens_total = mdl.dflash.trimmed_tokens
+				metrics_ptr.mu.unlock()
 			}
 			for orig_i in fallback_orig_idx {
 				results[orig_i] = fwd(inputs[orig_i]) or {

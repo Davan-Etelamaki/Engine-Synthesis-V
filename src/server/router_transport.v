@@ -657,6 +657,8 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	hook_gdn := h.metrics.hook_gdn_discards
 	tpl_ff_chunks := h.metrics.tpl_ff_chunks
 	tpl_ff_toks := h.metrics.tpl_ff_tokens
+	dflash_drafts := h.metrics.dflash_drafts_total
+	dflash_trimmed := h.metrics.dflash_trimmed_tokens_total
 	h.metrics.mu.unlock()
 
 	radix_hits := sched_m.radix_prefix_hits
@@ -696,7 +698,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	accept_hdr := req.header.get(.accept) or { '' }
 	want_json := (query['format'] or { '' }) == 'json' || accept_hdr.contains('application/json')
 	if want_json {
-		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks}}')
+		return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"tok_per_sec":${tok_per_sec:.3f},"ttft_ms":${ttft_ms:.3f},"draft_acc_rate":${acc_rate:.4f},"gs_hit_rate":${gs_rate:.4f},"active_jobs":${active_j},"xpool_pages":${used_pages},"disk_tier_bytes":${disk_bytes},"gdn_staged_discards":${gdn_discards},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"dflash_drafts_total":${dflash_drafts},"dflash_trimmed_tokens_total":${dflash_trimmed}}')
 	}
 	mut sb := strings.new_builder(512)
 	sb.write_string('# HELP es_tok_per_sec Decode throughput in tokens per second\n')
@@ -741,6 +743,12 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sb.write_string('# HELP es_tpl_ff_tokens DynamicTemplateController fast-forward tokens emitted\n')
 	sb.write_string('# TYPE es_tpl_ff_tokens counter\n')
 	sb.write_string('es_tpl_ff_tokens ${tpl_ff_toks}\n')
+	sb.write_string('# HELP es_dflash_drafts_total DFlash2 speculative draft proposals emitted\n')
+	sb.write_string('# TYPE es_dflash_drafts_total counter\n')
+	sb.write_string('es_dflash_drafts_total ${dflash_drafts}\n')
+	sb.write_string('# HELP es_dflash_trimmed_tokens_total DFlash2 draft tokens trimmed by confidence threshold\n')
+	sb.write_string('# TYPE es_dflash_trimmed_tokens_total counter\n')
+	sb.write_string('es_dflash_trimmed_tokens_total ${dflash_trimmed}\n')
 	sb.write_string('es_sysmem_kv_mb ${cfg.sysmem_kv_mb}\n')
 	sb.write_string('es_sysmem_recurrent_mb ${cfg.sysmem_recurrent_mb}\n')
 	sb.write_string('es_disk_cache_mb ${cfg.disk_cache_mb}\n')

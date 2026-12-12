@@ -3162,6 +3162,36 @@ int es_dflash2_select_tree_bf16(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_dflash2_embed_block_bf16(
+    const int32_t* d_root_tokens, int32_t mask_token_id,
+    const void* target_embed_f16, void* x_out_bf16,
+    int32_t bsz, int32_t block_size, int32_t hidden_dim, int32_t vocab_size,
+    es_stream_t stream) {
+    (void)d_root_tokens; (void)mask_token_id; (void)target_embed_f16; (void)x_out_bf16;
+    (void)bsz; (void)block_size; (void)hidden_dim; (void)vocab_size; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_dflash2_swiglu_bf16(
+    const void* gate_bf16, const void* up_bf16, void* out_bf16,
+    int32_t rows, int32_t inter_dim, es_stream_t stream) {
+    (void)gate_bf16; (void)up_bf16; (void)out_bf16;
+    (void)rows; (void)inter_dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_dflash2_residual_add_bf16(
+    void* dst_bf16, const void* addend_bf16, int32_t elems, es_stream_t stream) {
+    (void)dst_bf16; (void)addend_bf16; (void)elems; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_dflash2_cast_bf16_to_f16(
+    const void* src_bf16, void* dst_f16, int32_t elems, es_stream_t stream) {
+    (void)src_bf16; (void)dst_f16; (void)elems; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 int es_gdn_tree_verify_strahler_v2(
     const void* qkv, const void* conv_w, const void* conv_b,
     const void* base_conv_state, const void* base_ssm_state,

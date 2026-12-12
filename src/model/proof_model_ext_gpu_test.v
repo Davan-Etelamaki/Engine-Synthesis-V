@@ -260,14 +260,40 @@ fn test_dflash_gpu_weights_trim_and_eg2_loader() {
 		assert false, 'write dflash config failed: ${err}'
 		return
 	}
-	gpucov4_write_st(os.join_path(tmp_dir, 'model.safetensors'), [
-		GpuCov4Tensor{
-			name:  'dflash.proj.weight'
-			dtype: 'F16'
+	tiny_bf16 := gpucov4_u16_bytes([]u16{len: 16, init: u16(0x3f80)})
+	req_names := [
+		'fc.weight',
+		'hidden_norm.weight',
+		'norm.weight',
+		'candidate_selector.hidden_projection.weight',
+		'candidate_selector.predecessor_codebook',
+		'candidate_selector.successor_codebook',
+		'layers.0.input_layernorm.weight',
+		'layers.0.post_attention_layernorm.weight',
+		'layers.0.self_attn.q_proj.weight',
+		'layers.0.self_attn.k_proj.weight',
+		'layers.0.self_attn.v_proj.weight',
+		'layers.0.self_attn.o_proj.weight',
+		'layers.0.self_attn.q_norm.weight',
+		'layers.0.self_attn.k_norm.weight',
+		'layers.0.attention_conv.base_kernel',
+		'layers.0.attention_conv.kernel_projection.weight',
+		'layers.0.mlp_conv.base_kernel',
+		'layers.0.mlp_conv.kernel_projection.weight',
+		'layers.0.mlp.gate_proj.weight',
+		'layers.0.mlp.up_proj.weight',
+		'layers.0.mlp.down_proj.weight',
+	]
+	mut df_tensors := []GpuCov4Tensor{cap: req_names.len}
+	for tname in req_names {
+		df_tensors << GpuCov4Tensor{
+			name:  tname
+			dtype: 'BF16'
 			shape: [i64(4), 4]
-			data:  gpucov4_u16_bytes([]u16{len: 16, init: u16(0x3c00)})
-		},
-	]) or {
+			data:  tiny_bf16
+		}
+	}
+	gpucov4_write_st(os.join_path(tmp_dir, 'model.safetensors'), df_tensors) or {
 		assert false, 'write dflash safetensors failed: ${err}'
 		return
 	}
@@ -283,7 +309,10 @@ fn test_dflash_gpu_weights_trim_and_eg2_loader() {
 		return
 	}
 	assert df.gpu_ready == true
-	assert 'dflash.proj.weight' in df.weight_ptrs
+	assert 'fc.weight' in df.weight_ptrs
+	assert df.layers.len == 1
+	assert df.layers[0].attn_conv_base_w != unsafe { nil }
+	assert df.layers[0].mlp_conv_base_w != unsafe { nil }
 
 	// trim_draft: threshold 0.35 -> keeps first 2 tokens, trims 3rd
 	kept_t, kept_p := df.trim_draft([u32(10), 20, 30], [f32(0.9), 0.5, 0.2], [f32(0.8), 0.5, 0.1])

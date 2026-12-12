@@ -40,6 +40,10 @@ Checks Engine-Synthesis-V for unwired production symbols and static/live watchdo
   4. Static watchdogs: zero .py files, zero sleep in scripts/*.sh, no raw C.fork() in src/,
      zero cudaMallocManaged in kernels/, and ISA/CUDA-13.4 guard in es_l2_hint.cuh.
   5. Optional --live-coverage <BASE_URL>: live /debug/kernel-coverage zero-fault watchdog.
+  6. Production-only reachability of model entrypoints in src/model/*.v
+     (Qwen4ExpModel propose_/append_/capture_/forward_/verify_* and
+      DFlashDrafter capture_/append_/forward_/propose_*): every entrypoint
+     must have >= 1 non-comment call site in non-test production files.
 
 Options:
   --report-only              Print baseline counts and offending symbols, exit 0.
@@ -93,6 +97,57 @@ check_host_kv_write_only() {
     fi
 }
 
+extract_model_entrypoints() {
+    local scan_src_dir="$1"
+    local model_dir="${scan_src_dir}/model"
+    if [[ ! -d "${model_dir}" ]]; then
+        return 0
+    fi
+    (rg -n --glob '*.v' --glob '!*_test.v' \
+        '^pub fn \(mut (m Qwen4ExpModel|d DFlashDrafter)\) ((propose_|append_|capture_|forward_|verify_)[a-zA-Z0-9_]+)\b' \
+        "${model_dir}" || true) | awk -F: '
+        {
+            file = $1
+            lno = $2
+            rest = $0
+            sub(/^[^:]+:[0-9]+:/, "", rest)
+            if (rest ~ /^pub fn \(mut d DFlashDrafter\) verify_/) {
+                next
+            }
+            sub(/^pub fn \([^)]*\)[[:space:]]+/, "", rest)
+            if (match(rest, /^[a-zA-Z0-9_]+/)) {
+                fn = substr(rest, RSTART, RLENGTH)
+                print fn "\t" file ":" lno
+            }
+        }
+    ' | sort -u
+}
+
+check_model_entrypoints_unwired() {
+    local scan_src_dir="$1"
+    local ep_file="$2"
+    local fn loc hits
+    while IFS=$'\t' read -r fn loc; do
+        [[ -n "${fn}" ]] || continue
+        hits="$( (rg -n --glob '*.v' --glob '!*_test.v' "\b${fn}[[:space:]]*\(" "${scan_src_dir}" || true) \
+            | awk -v fn="${fn}" '
+                {
+                    line = $0
+                    sub(/^[^:]+:[0-9]+:/, "", line)
+                    if (line ~ /^[[:space:]]*\/\//) next
+                    if (line ~ /^[[:space:]]*pub fn /) next
+                    sub(/\/\/.*$/, "", line)
+                    if (match(line, "(^|[^a-zA-Z0-9_])" fn "[[:space:]]*\\(")) {
+                        print $0
+                    }
+                }
+            ' || true )"
+        if [[ -z "${hits}" ]]; then
+            printf '%s\t%s\n' "${fn}" "${loc}"
+        fi
+    done < "${ep_file}"
+}
+
 if [[ "${SELF_TEST}" -eq 1 ]]; then
     ST_DIR="${TMP_DIR}/self_test_src"
     mkdir -p "${ST_DIR}/arm1" "${ST_DIR}/arm2" "${ST_DIR}/green"
@@ -123,7 +178,33 @@ EOF
         exit 1
     fi
 
-    # Positive Control (GREEN): populated struct + read/write HostKvStreamPool
+    # Sabotage Arm 3 (Check 6): test-only wired model entrypoint (no production caller)
+    mkdir -p "${ST_DIR}/arm3/src/model"
+    cat > "${ST_DIR}/arm3/src/model/_sabotage_testonly_wire.v" <<'EOF'
+module model
+pub fn (mut m Qwen4ExpModel) propose_sabotage_unwired() {
+}
+EOF
+    cat > "${ST_DIR}/arm3/src/_sabotage_testonly_test.v" <<'EOF'
+module main
+fn test_sabotage_only_caller() {
+	m.propose_sabotage_unwired()
+}
+EOF
+    ARM3_EPS="${TMP_DIR}/arm3_eps.txt"
+    extract_model_entrypoints "${ST_DIR}/arm3/src" > "${ARM3_EPS}"
+    if [[ ! -s "${ARM3_EPS}" ]]; then
+        echo "SELF-TEST FAIL: Check 6 extractor found 0 model entrypoints on Arm 3 sabotage input" >&2
+        exit 1
+    fi
+    ARM3_UNWIRED="$(check_model_entrypoints_unwired "${ST_DIR}/arm3/src" "${ARM3_EPS}")"
+    if [[ -z "${ARM3_UNWIRED}" ]]; then
+        echo "SELF-TEST FAIL: Check 6 (production-only model reachability) did not fire RED on test-only wired sabotage" >&2
+        exit 1
+    fi
+
+    # Positive Control (GREEN): populated struct + read/write HostKvStreamPool + prod-wired model entrypoint
+    mkdir -p "${ST_DIR}/green/src/model"
     cat > "${ST_DIR}/green/good.v" <<'EOF'
 module kv
 fn good_step() {
@@ -132,9 +213,23 @@ fn good_step() {
 	_ = pt.host_kv_pool.get_page_tracked(phash, 0) or { []u8{} }
 }
 EOF
+    cat > "${ST_DIR}/green/src/model/good_model.v" <<'EOF'
+module model
+pub fn (mut m Qwen4ExpModel) propose_good_wired() {
+}
+EOF
+    cat > "${ST_DIR}/green/src/prod_caller.v" <<'EOF'
+module main
+fn prod_step() {
+	m.propose_good_wired()
+}
+EOF
     GREEN1_HITS="$(check_empty_struct_dispatch "${ST_DIR}/green")"
     GREEN2_HITS="$(check_host_kv_write_only "${ST_DIR}/green")"
-    if [[ -n "${GREEN1_HITS}" || -n "${GREEN2_HITS}" ]]; then
+    GREEN3_EPS="${TMP_DIR}/green3_eps.txt"
+    extract_model_entrypoints "${ST_DIR}/green/src" > "${GREEN3_EPS}"
+    GREEN3_UNWIRED="$(check_model_entrypoints_unwired "${ST_DIR}/green/src" "${GREEN3_EPS}")"
+    if [[ -n "${GREEN1_HITS}" || -n "${GREEN2_HITS}" || ! -s "${GREEN3_EPS}" || -n "${GREEN3_UNWIRED}" ]]; then
         echo "SELF-TEST FAIL: watchdog false-positive on clean positive control" >&2
         exit 1
     fi
@@ -142,7 +237,8 @@ EOF
     echo "=== check_zero_unwired.sh --self-test ==="
     echo "  [PASS] Arm 1 (empty-struct dispatch sabotage): RED fired as expected"
     echo "  [PASS] Arm 2 (HostKvStreamPool write-only sabotage): RED fired as expected"
-    echo "  [PASS] Positive control (populated dispatch + read/write pool): GREEN"
+    echo "  [PASS] Arm 3 (Check 6 test-only wired model entrypoint sabotage): RED fired as expected"
+    echo "  [PASS] Positive control (populated dispatch + read/write pool + prod-wired model): GREEN"
     echo "VERDICT: SELF-TEST GREEN"
     exit 0
 fi
@@ -425,7 +521,22 @@ done < "${CFG_FIELDS}"
 
 CFG_UNWIRED_COUNT=$(wc -l < "${CFG_UNWIRED}" | tr -d ' ')
 
-TOTAL_UNWIRED=$(( CUDA_UNWIRED_COUNT + FFI_UNWIRED_COUNT + CFG_UNWIRED_COUNT ))
+# ---------------------------------------------------------------------------
+# 6. Production-Only Reachability of Model Entrypoints (Zero Test-Only Wiring)
+# ---------------------------------------------------------------------------
+MODEL_EPS="${TMP_DIR}/model_entrypoints.txt"
+extract_model_entrypoints "${SRC_DIR}" > "${MODEL_EPS}"
+MODEL_EP_TOTAL=$(wc -l < "${MODEL_EPS}" | tr -d ' ')
+if [[ "${MODEL_EP_TOTAL}" -eq 0 ]]; then
+    echo "FATAL: extracted 0 model entrypoints from ${SRC_DIR}/model/*.v (extractor broken)" >&2
+    exit 2
+fi
+
+MODEL_EP_UNWIRED="${TMP_DIR}/model_entrypoints_unwired.txt"
+check_model_entrypoints_unwired "${SRC_DIR}" "${MODEL_EPS}" > "${MODEL_EP_UNWIRED}"
+MODEL_EP_UNWIRED_COUNT=$(wc -l < "${MODEL_EP_UNWIRED}" | tr -d ' ')
+
+TOTAL_UNWIRED=$(( CUDA_UNWIRED_COUNT + FFI_UNWIRED_COUNT + CFG_UNWIRED_COUNT + MODEL_EP_UNWIRED_COUNT ))
 
 # ---------------------------------------------------------------------------
 # 4. Static Watchdogs: zero .py, zero sleep in scripts, no-fork, no managed, ISA guard
@@ -510,6 +621,7 @@ echo "Repo: ${REPO_ROOT}"
 echo "CUDA es_* exports (kernels/include/es_kernels.h): ${CUDA_UNWIRED_COUNT} unwired / ${CUDA_TOTAL} total"
 echo "FFI pub fn wrappers (src/cuda/ffi*.v):            ${FFI_UNWIRED_COUNT} unwired / ${FFI_TOTAL} total"
 echo "RuntimeConfig fields (src/config/runtime_config): ${CFG_UNWIRED_COUNT} unwired / ${CFG_TOTAL} total"
+echo "Model entrypoints (src/model/*.v):                ${MODEL_EP_UNWIRED_COUNT} unwired / ${MODEL_EP_TOTAL} total"
 echo "Static/Live watchdogs (no-py/no-sleep/no-fork/ISA): ${WATCHDOG_FAILS} failures"
 echo "TOTAL UNWIRED: ${TOTAL_UNWIRED}"
 
@@ -535,6 +647,12 @@ if [[ "${CFG_UNWIRED_COUNT}" -gt 0 ]]; then
     echo ""
     echo "--- Unwired RuntimeConfig fields (${CFG_UNWIRED_COUNT}) ---"
     sed 's/^/  /' "${CFG_UNWIRED}"
+fi
+
+if [[ "${MODEL_EP_UNWIRED_COUNT}" -gt 0 ]]; then
+    echo ""
+    echo "--- Unwired Model entrypoints (${MODEL_EP_UNWIRED_COUNT}) ---"
+    sed "s|${REPO_ROOT}/||g; s/^/  /" "${MODEL_EP_UNWIRED}"
 fi
 
 if [[ "${REPORT_ONLY}" -eq 1 ]]; then
