@@ -1027,3 +1027,149 @@ fn test_server_http_start_server_bind_guards_and_live_loopback() {
 	assert resp_str.starts_with('HTTP/1.1 200 OK')
 	assert resp_str.contains('Final clean answer.')
 }
+
+fn test_multi_lane_batch_suppresses_spec_and_resumes_on_single_lane() {
+	cfg := config.RuntimeConfig{
+		page_size:        16
+		max_batch_size:   8
+		max_seq_len:      256
+		chunk_size:       64
+		draft_mode:       'mtp'
+		draft_tokens:     4
+		mtp_draft_tokens: 3
+		gs_mmap_enabled:  true
+		graph_buckets:    [1, 2, 4, 6, 8, 16]
+	}
+	mut cs := config.new_config_store(cfg)
+	mut store := draft.new_mmap_store('', 1024)
+	mut pt := kv.new_page_table(16, 128, true, true)
+	mut sched := scheduler.new_scheduler(cs, &store, &pt)
+
+	mut job_ids := []int{cap: 6}
+	for i := 0; i < 6; i++ {
+		base := u32(100 + i * 20)
+		jid := sched.submit_request_at_with_cfg(scheduler.SubmitReq{
+			prompt_tokens:  [base, base + 1, base + 2, base + 3]
+			max_new_tokens: 32
+		}, -1, true, cfg) or { panic('submit lane ${i} failed: ${err}') }
+		job_ids << jid
+	}
+	// Complete prefill for all 6 lanes
+	for _ in 0 .. 12 {
+		_ = sched.step_batch_with_cfg(cfg) or { panic('prefill step failed: ${err}') }
+		mut all_gen := true
+		for j in sched.jobs {
+			if j.prompt_left > 0 {
+				all_gen = false
+			}
+		}
+		if all_gen {
+			break
+		}
+	}
+	for j in sched.jobs {
+		assert j.is_generating
+	}
+
+	mut batch_calls := 0
+	mut last_batch_len := 0
+	mut batch_all_no_draft := true
+	mut batch_all_skip_mtp := true
+	mut serial_calls := 0
+	mut last_serial_skip_mtp := true
+	mut last_serial_draft_len := 0
+
+	batch_calls_ptr := &batch_calls
+	last_batch_len_ptr := &last_batch_len
+	batch_no_draft_ptr := &batch_all_no_draft
+	batch_skip_mtp_ptr := &batch_all_skip_mtp
+	serial_calls_ptr := &serial_calls
+	serial_skip_ptr := &last_serial_skip_mtp
+	serial_draft_ptr := &last_serial_draft_len
+
+	sched.set_forward_fn(fn [serial_calls_ptr, serial_skip_ptr, serial_draft_ptr] (inp scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput {
+		unsafe {
+			*serial_calls_ptr += 1
+			*serial_skip_ptr = inp.skip_mtp
+			*serial_draft_ptr = inp.draft_tokens.len
+		}
+		return scheduler.ForwardVerifyOutput{
+			accepted_count: 0
+			next_token:     77
+			mtp_tokens:     [u32(78), 79, 80]
+			finished:       false
+		}
+	})
+	sched.set_forward_batch_fn(fn [batch_calls_ptr, last_batch_len_ptr, batch_no_draft_ptr, batch_skip_mtp_ptr] (inps []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+		unsafe {
+			*batch_calls_ptr += 1
+			*last_batch_len_ptr = inps.len
+		}
+		mut res := []scheduler.ForwardVerifyOutput{cap: inps.len}
+		for inp in inps {
+			if inp.draft_tokens.len != 0 {
+				unsafe {
+					*batch_no_draft_ptr = false
+				}
+			}
+			if !inp.skip_mtp {
+				unsafe {
+					*batch_skip_mtp_ptr = false
+				}
+			}
+			res << scheduler.ForwardVerifyOutput{
+				accepted_count: 0
+				next_token:     55
+				finished:       false
+			}
+		}
+		return res
+	})
+
+	// Seed last_mtp_tokens on all 6 lanes to verify batch_suppress_spec overrides MTP drafting.
+	for idx := 0; idx < sched.jobs.len; idx++ {
+		sched.jobs[idx].last_mtp_tokens = [u32(91), 92, 93]
+	}
+
+	// 1. 6 concurrent lanes -> 1 batched call, 0 serial calls, bucket == 6
+	outs6 := sched.step_batch_with_cfg(cfg) or { panic('6-lane step failed: ${err}') }
+	assert outs6.len == 6
+	assert batch_calls == 1
+	assert last_batch_len == 6
+	assert serial_calls == 0
+	assert batch_all_no_draft
+	assert batch_all_skip_mtp
+	assert sched.last_graph_bucket == 6
+
+	// 2. Drop to 2 concurrent lanes -> still 1 batched call, 0 serial calls, bucket == 2
+	for i := 2; i < 6; i++ {
+		assert sched.cancel_request(job_ids[i])
+	}
+	outs2 := sched.step_batch_with_cfg(cfg) or { panic('2-lane step failed: ${err}') }
+	assert outs2.len == 2
+	assert batch_calls == 2
+	assert last_batch_len == 2
+	assert serial_calls == 0
+	assert batch_all_no_draft
+	assert batch_all_skip_mtp
+	assert sched.last_graph_bucket == 2
+
+	// 3. Drop to 1 lane -> resumes single-lane forward_fn with skip_mtp == false and MTP drafting
+	assert sched.cancel_request(job_ids[1])
+	outs1a := sched.step_batch_with_cfg(cfg) or { panic('1-lane step a failed: ${err}') }
+	assert outs1a.len == 1
+	assert batch_calls == 2
+	assert serial_calls == 1
+	assert !last_serial_skip_mtp
+	// Second single-lane step uses the mtp_tokens returned by step a
+	outs1b := sched.step_batch_with_cfg(cfg) or { panic('1-lane step b failed: ${err}') }
+	assert outs1b.len == 1
+	assert batch_calls == 2
+	assert serial_calls == 2
+	assert !last_serial_skip_mtp
+	assert last_serial_draft_len > 0
+
+	sched.clear_forward_batch_fn()
+	sched.clear_forward_fn()
+	assert sched.cancel_request(job_ids[0])
+}

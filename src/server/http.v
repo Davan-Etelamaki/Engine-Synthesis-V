@@ -1243,7 +1243,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 		}
 		sched.set_forward_fn(fwd)
-		fwd_batch := fn [mut mdl, mut pt_ref, mut fwd_state, mut kernel_watchdog, mut expert_heat, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+		fwd_batch := fn [mut mdl, mut pt_ref, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut metrics_ptr, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 			if inputs.len == 0 {
 				return []scheduler.ForwardVerifyOutput{}
 			}
@@ -1288,7 +1288,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				page_ids := pt_ref.seq_pages[inp.job_id] or { []int{} }
 				mut ok := !inp.is_prefill && !is_first_prefill && inp.draft_tokens.len == 0
 					&& inp.loop_passes == 1 && !inp.use_partial_kv && unsynced_len == 1
-					&& !st.has_tpl && (!st.want_logprobs || (st.is_decision_only && st.candidate_token_ids.len > 0))
+					&& !mdl.cfg.async_attn_enabled && (!st.want_logprobs || (st.is_decision_only && st.candidate_token_ids.len > 0))
 					&& st.logit_bias.len == 0
 					&& inp.gdn_slot >= 0
 					&& (mdl.cfg.max_batch_size <= 0 || inp.gdn_slot < mdl.cfg.max_batch_size)
@@ -1573,6 +1573,114 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 					_ = finalize_decoded_stream_kv_policy(mut st, 'stop')
 				}
 				st.kv_synced_len = inp.prefix.len
+				if st.has_tpl && !stop_hit && extra_emitted_b.len == 0 {
+					step_txt_b := if tk := tok_opt { tk.decode([next_tok]) } else { '' }
+					if step_txt_b.len > 0 {
+						if st.tpl_ctrl.active {
+							st.tpl_ctrl.advance_after_model_token(step_txt_b)
+						} else {
+							_ = st.tpl_ctrl.on_text_emitted(step_txt_b)
+						}
+					}
+					if st.tpl_ctrl.active {
+						tpl_before_ff_b := st.tpl_ctrl
+						ff_b := st.tpl_ctrl.next_fast_forward_chunk()
+						if ff_b.len > 0 {
+							fwd_state.mu.@lock()
+							cached_ff_b := fwd_state.ff_tok_cache[ff_b] or { []u32{} }
+							fwd_state.mu.unlock()
+							ff_toks_b := if cached_ff_b.len > 0 {
+								cached_ff_b.clone()
+							} else {
+								enc_b := if tk := tok_opt { tk.encode_readonly(ff_b) } else { []u32{} }
+								if enc_b.len > 0 {
+									fwd_state.mu.@lock()
+									if fwd_state.ff_tok_cache.len >= 1024 {
+										fwd_state.ff_tok_cache.clear()
+									}
+									fwd_state.ff_tok_cache[ff_b] = enc_b.clone()
+									fwd_state.mu.unlock()
+								}
+								enc_b
+							}
+							if ff_toks_b.len > 0 {
+								ff_start_pos_b := st.kv_synced_len
+								mut ingest_toks_b := []u32{cap: ff_toks_b.len}
+								ingest_toks_b << next_tok
+								for k := 0; k < ff_toks_b.len - 1; k++ {
+									ingest_toks_b << ff_toks_b[k]
+								}
+								ps_b := if cfg.page_size > 0 { cfg.page_size } else { 256 }
+								need_ff_pages_b := (ff_start_pos_b + ingest_toks_b.len + ps_b - 1) / ps_b
+								pids_ff := elig_pages[b]
+								if !is_dry && need_ff_pages_b > pids_ff.len {
+									st.tpl_ctrl = tpl_before_ff_b
+								} else {
+									mut job_bt_ff := []i32{cap: pids_ff.len}
+									for pid in pids_ff {
+										job_bt_ff << i32(pid)
+									}
+									mut ff_positions_b := []i32{cap: ingest_toks_b.len}
+									for k := 0; k < ingest_toks_b.len; k++ {
+										ff_positions_b << i32(ff_start_pos_b + k)
+									}
+									mut ff_rope_positions_b := []i32{}
+									if st.mrope_pos_delta != 0 {
+										ff_rope_positions_b = []i32{cap: ingest_toks_b.len}
+										for k := 0; k < ingest_toks_b.len; k++ {
+											p_ff_b := ff_start_pos_b + k + st.mrope_pos_delta
+											ff_rope_positions_b << i32(if p_ff_b >= 0 { p_ff_b } else { 0 })
+										}
+									}
+									s_base_ff := if st.params.seed >= 0 { u64(st.params.seed) } else { u64(1) }
+									step_seed_ff := if st.params.temperature <= 0.0 {
+										u64(0)
+									} else {
+										s_base_ff ^ (u64(inp.job_id) * 0x9E3779B97F4A7C15) ^ st.rng_step
+									}
+									_ = mdl.forward_step(model.ForwardBatch{
+										token_ids:      ingest_toks_b
+										positions:      ff_positions_b
+										rope_positions: ff_rope_positions_b
+										seq_lens:       [i32(ff_start_pos_b)]
+										block_table:    job_bt_ff
+										slot_ids:       [i32(inp.gdn_slot)]
+										extra_tokens:   ingest_toks_b.len
+										sample_last_n:  1
+										is_prefill:     true
+										staged_gdn:     false
+										loop_passes:    inp.loop_passes
+										temperature:    st.params.temperature
+										top_k:          st.params.top_k
+										top_p:          st.params.top_p
+										min_p:          st.params.min_p
+										rep_penalty:    st.params.repetition_penalty
+										freq_penalty:   st.params.frequency_penalty
+										pres_penalty:   st.params.presence_penalty
+										rng_seed:       step_seed_ff
+										dry_run:        is_dry
+										dev_extents:    false
+										use_cuda_graph: false
+									})!
+									if cfg.mtp_draft_tokens > 0 && !is_dry {
+										if !inp.skip_mtp {
+											mdl.prefill_mtp_kv(inp.gdn_slot, ingest_toks_b, ff_positions_b,
+												job_bt_ff, ff_start_pos_b, is_dry)!
+										} else {
+											mdl.reset_mtp_kv(inp.gdn_slot)
+										}
+									}
+									st.kv_synced_len += ff_toks_b.len
+									extra_emitted_b = ff_toks_b.clone()
+									metrics_ptr.mu.@lock()
+									metrics_ptr.tpl_ff_chunks++
+									metrics_ptr.tpl_ff_tokens += u64(ff_toks_b.len)
+									metrics_ptr.mu.unlock()
+								}
+							}
+						}
+					}
+				}
 				fwd_state.mu.@lock()
 				if st.capture != unsafe { nil } {
 					if st.candidate_logits.len > 0 {
@@ -1586,7 +1694,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				fwd_state.jobs[inp.job_id] = st
 				fwd_state.mu.unlock()
 				mut mtp_resync_ok := true
-				if cfg.mtp_draft_tokens > 0 && !is_dry {
+				if !inp.skip_mtp && cfg.mtp_draft_tokens > 0 && !is_dry {
 					pids := elig_pages[b]
 					mut job_bt := []i32{cap: pids.len}
 					for pid in pids {
@@ -1597,6 +1705,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 						mdl.reset_mtp_kv(inp.gdn_slot)
 						mtp_resync_ok = false
 					}
+				} else if cfg.mtp_draft_tokens > 0 && !is_dry {
+					mdl.reset_mtp_kv(inp.gdn_slot)
+					mtp_resync_ok = false
 				}
 				mut mtp_toks := []u32{}
 				if mtp_resync_ok && !stop_hit && !inp.skip_mtp && mdl.mtp_head.active

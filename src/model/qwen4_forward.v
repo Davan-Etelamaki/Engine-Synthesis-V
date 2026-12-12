@@ -709,7 +709,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			m.loopcd_ref_cap = need_lcd_pre
 		}
 	}
-	use_qsa_topk_key := !batch.is_prefill && rows <= bsz && n_pages_key > qsa_topk_n_key && m.kv_bufs.qsa_topk_indices != unsafe { nil }
+	use_qsa_topk_key := !batch.is_prefill && m.kv_bufs.qsa_batch_valid && rows <= bsz && n_pages_key > qsa_topk_n_key && m.kv_bufs.qsa_topk_indices != unsafe { nil }
 	photon_chunk_bytes_key := u64(num_kv_heads) * u64(head_dim) * 2
 	max_photon_chunks_key := if photon_chunk_bytes_key > 0 { int(m.kv_bufs.photon_coarse_stride / photon_chunk_bytes_key) } else { 0 }
 	eff_photon_chunks_key := if m.photon_coarse_len_for(int(slot0)) < max_photon_chunks_key { m.photon_coarse_len_for(int(slot0)) } else { max_photon_chunks_key }
@@ -1164,7 +1164,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 	m.kv_bufs.hydragen_active = false
 	m.kv_bufs.hydragen_shared_pages = 0
 	m.kv_bufs.hydragen_shared_len = 0
-	if !batch.dry_run && !batch.is_prefill && rows == bsz && bsz >= 2 && m.cfg.hydragen_prefix_enabled
+	if !batch.dry_run && !batch.is_prefill && !can_graph && !use_qsa_topk_key && rows == bsz && bsz >= 2 && m.cfg.hydragen_prefix_enabled
 		&& cuda.is_cuda_enabled() && m.kv_bufs.k_nvfp4 != unsafe { nil }
 		&& m.kv_bufs.d_block_table != unsafe { nil } && head_dim <= 256 && (head_dim % 16) == 0
 		&& m.cfg.page_size > 0 && bt_host.len > 0 {

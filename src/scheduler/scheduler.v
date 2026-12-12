@@ -1560,31 +1560,39 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 
 	mut dec_n := 0
 	mut replay_n := 0
+	mut batchable_dec_n := 0
 	for j in s.jobs {
 		if !j.cancelled && !j.faulted && !j.finished && j.is_generating {
 			dec_n++
 			if j.bandit.streak >= rcfg.gate_rounds {
 				replay_n++
 			}
+			if !s.side_lane.is_owner_borrowed(j.id) && j.loop_passes == 1
+				&& j.forced_draft_tokens.len == 0 {
+				batchable_dec_n++
+			}
 		}
 	}
 	draft_enabled := cfg.draft_mode != 'off'
 		&& (cfg.draft_mode == 'ngram' || cfg.draft_tokens > 0 || cfg.mtp_draft_tokens > 0)
-	skip_mtp := draft_enabled
-		&& (cfg.draft_mode == 'ngram' || (rcfg.skip_mtp && dec_n > 0 && replay_n == dec_n))
+	batch_suppress_spec := s.forward_batch_fn != none
+		&& (cfg.max_batch_size <= 0 || cfg.max_batch_size >= 2) && batchable_dec_n >= 2
+	skip_mtp := (draft_enabled
+		&& (cfg.draft_mode == 'ngram' || (rcfg.skip_mtp && dec_n > 0 && replay_n == dec_n)))
+		|| batch_suppress_spec
 	if skip_mtp {
 		s.mtp_skipped_steps++
 	}
 
 	// Estimate graph bucket for this batch step
-	mut max_w := if !draft_enabled {
+	mut max_w := if !draft_enabled || batch_suppress_spec {
 		0
 	} else if skip_mtp {
 		cfg.hybrid_tokens
 	} else {
 		cfg.mtp_draft_tokens
 	}
-	if draft_enabled {
+	if draft_enabled && !batch_suppress_spec {
 		for j in s.jobs {
 			if j.is_generating && j.bandit.cap > max_w {
 				max_w = j.bandit.cap
@@ -1811,6 +1819,43 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			if draft_tokens.len > cap_d {
 				draft_tokens = draft_tokens[..cap_d]
 			}
+		} else if draft_enabled && batch_suppress_spec && j.loop_passes == 1 {
+			// Multi-lane decode: batch normal lanes into one forward_batch_fn call
+			// instead of serializing per-lane speculation. Only peel off a lane for
+			// proven high-confidence long literal context replay (>= 16 matched tokens).
+			j.ingest_sam_delta(j.tokens.len)
+			if cfg.suffix_replay_enabled && j.bandit.streak >= rcfg.gate_rounds {
+				mut sm := draft.SuffixMatch{}
+				if j.sam.follow_pos >= 0 && j.tokens.len >= 4 {
+					recent_start := if j.tokens.len > 16 { j.tokens.len - 16 } else { 0 }
+					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
+				}
+				if sm.matched < 16 {
+					sm = j.sam.match_suffix_sam_tiled(16, rcfg.max_tokens)
+				}
+				if sm.matched >= 16 && sm.draft.len > 0 {
+					draft_tokens = sm.draft.clone()
+					used_replay = true
+					draft_source = .replay
+					mut cap_d := j.max_new_tokens - j.generated_tokens
+					rem_ctx := ctx_limit - j.seq_len
+					if rem_ctx < cap_d {
+						cap_d = rem_ctx
+					}
+					if j.reserved_pages > 0 {
+						rem_res := j.reserved_pages * ps - j.seq_len
+						if rem_res < cap_d {
+							cap_d = rem_res
+						}
+					}
+					if cap_d < 0 {
+						cap_d = 0
+					}
+					if draft_tokens.len > cap_d {
+						draft_tokens = draft_tokens[..cap_d]
+					}
+				}
+			}
 		} else if draft_enabled {
 			if j.adapt_bypass_steps > 0 {
 				j.adapt_bypass_steps--
@@ -1967,7 +2012,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 			j.gdn_state.advance_tokens(draft_tokens)
 		}
 
-		use_partial := s.spec_pv.should_use_partial_verify(j.generated_tokens, j.seq_len)
+		use_partial := proposed > 0 && s.spec_pv.should_use_partial_verify(j.generated_tokens, j.seq_len)
 		inp := ForwardVerifyInput{
 			job_id: j.id
 			gdn_slot: j.gdn_slot

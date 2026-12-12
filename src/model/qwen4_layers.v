@@ -263,7 +263,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 					}
 				}
 			}
-			if m.cfg.sparse_spec_enabled && lqsa_pooled != unsafe { nil } && n_pages > qsa_topk_n
+			if bsz == 1 && m.cfg.sparse_spec_enabled && lqsa_pooled != unsafe { nil } && n_pages > qsa_topk_n
 				&& m.kv_bufs.specache_codes_2bit != unsafe { nil } && m.kv_bufs.specache_cap_pages >= n_pages {
 				if is_prefill || (kv_len % ps) == 0 {
 					rc_sp := cuda.specache_pack_k_2bit(lqsa_pooled, m.kv_bufs.specache_codes_2bit, m.kv_bufs.specache_scale_zero, n_pages, num_kv_heads, head_dim, m.streams.compute)
