@@ -203,6 +203,12 @@ pub mut:
 	graph_bsz1_warmed      bool
 	graph_bsz1_failed      bool
 	graph_bsz1_short_vocab int
+	graph_tree             cuda.Graph     = unsafe { nil }
+	graph_exec_tree        cuda.GraphExec = unsafe { nil }
+	graph_tree_ready       bool
+	graph_tree_warmed      bool
+	graph_tree_failed      bool
+	graph_tree_short_vocab int
 	confidence_thresh f32 = 0.05
 	total_drafts      u64
 	trimmed_tokens    u64
@@ -684,52 +690,25 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 	}
 	d.k_ring.clear()
 	d.v_ring.clear()
-	d.ring_slots = 0
-	d.ring_cap = 0
-	d.tap_buf = unsafe { nil }
-	d.ctx_proj_buf = unsafe { nil }
-	d.x_buf = unsafe { nil }
-	d.x_norm_buf = unsafe { nil }
-	d.x_norm_f16_buf = unsafe { nil }
-	d.conv_dyn_buf = unsafe { nil }
-	d.conv_out_buf = unsafe { nil }
-	d.q_buf = unsafe { nil }
-	d.k_buf = unsafe { nil }
-	d.v_buf = unsafe { nil }
-	d.attn_out_buf = unsafe { nil }
-	d.mlp_gate_buf = unsafe { nil }
-	d.mlp_up_buf = unsafe { nil }
-	d.mlp_out_buf = unsafe { nil }
-	d.logits_f16_buf = unsafe { nil }
-	d.logits_f32_buf = unsafe { nil }
-	d.sel_hidden_buf = unsafe { nil }
-	d.d_root_tokens = unsafe { nil }
-	d.d_slot_ids = unsafe { nil }
-	d.d_ctx_lens = unsafe { nil }
-	d.d_base_pos = unsafe { nil }
-	d.d_ring_pos = unsafe { nil }
-	d.d_out_tokens = unsafe { nil }
-	d.d_out_probs = unsafe { nil }
-	d.d_out_sum_sq = unsafe { nil }
-	d.h_out_tokens = unsafe { nil }
-	d.h_out_probs = unsafe { nil }
-	d.h_out_sum_sq = unsafe { nil }
-	d.d_tree_tokens = unsafe { nil }
-	d.d_tree_parents = unsafe { nil }
-	d.d_tree_scores = unsafe { nil }
-	d.d_tree_count = unsafe { nil }
-	d.d_sel_scratch = unsafe { nil }
-	d.scratch_bsz = 0
-	d.tap_cap_rows = 0
-	d.scratch_ready = false
+	d.ring_slots, d.ring_cap, d.scratch_bsz, d.tap_cap_rows, d.scratch_ready = 0, 0, 0, 0, false
+	d.tap_buf, d.ctx_proj_buf, d.x_buf, d.x_norm_buf = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
+	d.x_norm_f16_buf, d.conv_dyn_buf, d.conv_out_buf, d.q_buf = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
+	d.k_buf, d.v_buf, d.attn_out_buf, d.mlp_gate_buf = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
+	d.mlp_up_buf, d.mlp_out_buf, d.logits_f16_buf, d.logits_f32_buf = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
+	d.sel_hidden_buf, d.d_root_tokens, d.d_slot_ids, d.d_ctx_lens = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
+	d.d_base_pos, d.d_ring_pos, d.d_out_tokens, d.d_out_probs = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
+	d.d_out_sum_sq, d.h_out_tokens, d.h_out_probs, d.h_out_sum_sq = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
+	d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores, d.d_tree_count, d.d_sel_scratch = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
 	if d.graph_bsz1 != unsafe { nil } || d.graph_exec_bsz1 != unsafe { nil } {
 		cuda.graph_destroy_pair(d.graph_bsz1, d.graph_exec_bsz1)
-		d.graph_bsz1 = unsafe { nil }
-		d.graph_exec_bsz1 = unsafe { nil }
+		d.graph_bsz1, d.graph_exec_bsz1 = unsafe { nil }, unsafe { nil }
 	}
-	d.graph_bsz1_ready = false
-	d.graph_bsz1_warmed = false
-	d.graph_bsz1_failed = false
+	d.graph_bsz1_ready, d.graph_bsz1_warmed, d.graph_bsz1_failed = false, false, false
+	if d.graph_tree != unsafe { nil } || d.graph_exec_tree != unsafe { nil } {
+		cuda.graph_destroy_pair(d.graph_tree, d.graph_exec_tree)
+		d.graph_tree, d.graph_exec_tree = unsafe { nil }, unsafe { nil }
+	}
+	d.graph_tree_ready, d.graph_tree_warmed, d.graph_tree_failed = false, false, false
 }
 
 fn (mut d DFlashDrafter) reset_dflash2_slot_meta(slot int) {
@@ -1100,16 +1079,58 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 pub fn (mut d DFlashDrafter) set_draft_vocab_map(short_vocab int, vocab_map &i32) {
 	eff_short := if short_vocab > 0 && vocab_map != unsafe { nil } { short_vocab } else { 0 }
 	if d.graph_bsz1_ready && d.graph_bsz1_short_vocab != eff_short {
-		if d.graph_bsz1 != unsafe { nil } || d.graph_exec_bsz1 != unsafe { nil } {
-			cuda.graph_destroy_pair(d.graph_bsz1, d.graph_exec_bsz1)
-		}
-		d.graph_bsz1 = unsafe { nil }
-		d.graph_exec_bsz1 = unsafe { nil }
-		d.graph_bsz1_ready = false
-		d.graph_bsz1_warmed = false
+		if d.graph_bsz1 != unsafe { nil } || d.graph_exec_bsz1 != unsafe { nil } { cuda.graph_destroy_pair(d.graph_bsz1, d.graph_exec_bsz1) }
+		d.graph_bsz1, d.graph_exec_bsz1, d.graph_bsz1_ready, d.graph_bsz1_warmed = unsafe { nil }, unsafe { nil }, false, false
+	}
+	if d.graph_tree_ready && d.graph_tree_short_vocab != eff_short {
+		if d.graph_tree != unsafe { nil } || d.graph_exec_tree != unsafe { nil } { cuda.graph_destroy_pair(d.graph_tree, d.graph_exec_tree) }
+		d.graph_tree, d.graph_exec_tree, d.graph_tree_ready, d.graph_tree_warmed = unsafe { nil }, unsafe { nil }, false, false
 	}
 	d.draft_short_vocab = eff_short
 	d.draft_vocab_map = if eff_short > 0 { vocab_map } else { unsafe { nil } }
+}
+
+fn (mut d DFlashDrafter) run_or_capture_graph(is_tree bool, stream cuda.Stream, body fn () !) ! {
+	ready := if is_tree { d.graph_tree_ready } else { d.graph_bsz1_ready }
+	exec := if is_tree { d.graph_exec_tree } else { d.graph_exec_bsz1 }
+	warmed := if is_tree { d.graph_tree_warmed } else { d.graph_bsz1_warmed }
+	tag := if is_tree { 'tree' } else { 'bsz=1' }
+	if ready && exec != unsafe { nil } {
+		rc := cuda.graph_launch(exec, stream)
+		if rc != 0 { return error('dflash2 ${tag} cudaGraphLaunch failed: rc=${rc}') }
+		return
+	}
+	if !warmed {
+		body()!
+		if is_tree { d.graph_tree_warmed = true } else { d.graph_bsz1_warmed = true }
+		return
+	}
+	_ = cuda.stream_synchronize(stream)
+	rc_bc := cuda.stream_begin_capture(stream)
+	if rc_bc != 0 {
+		eprintln('[dflash] ${tag} CUDA graph begin_capture failed: rc=${rc_bc}; falling back to eager')
+		if is_tree { d.graph_tree_failed = true } else { d.graph_bsz1_failed = true }
+		body()!
+		return
+	}
+	mut cap_err := ''
+	body() or { cap_err = err.msg() }
+	mut gr, mut ex := cuda.Graph(unsafe { nil }), cuda.GraphExec(unsafe { nil })
+	rc_ec := cuda.stream_end_capture_and_instantiate(stream, &gr, &ex)
+	if cap_err.len > 0 || rc_ec != 0 || ex == unsafe { nil } {
+		if gr != unsafe { nil } || ex != unsafe { nil } { cuda.graph_destroy_pair(gr, ex) }
+		eprintln('[dflash] ${tag} CUDA graph capture failed (rc_ec=${rc_ec}, err=${cap_err}); falling back to eager')
+		if is_tree { d.graph_tree_failed = true } else { d.graph_bsz1_failed = true }
+		body()!
+		return
+	}
+	if is_tree {
+		d.graph_tree, d.graph_exec_tree, d.graph_tree_ready, d.graph_tree_short_vocab = gr, ex, true, d.draft_short_vocab
+	} else {
+		d.graph_bsz1, d.graph_exec_bsz1, d.graph_bsz1_ready, d.graph_bsz1_short_vocab = gr, ex, true, d.draft_short_vocab
+	}
+	rc_gl := cuda.graph_launch(ex, stream)
+	if rc_gl != 0 { return error('dflash2 ${tag} cudaGraphLaunch(first) failed: rc=${rc_gl}') }
 }
 
 fn (mut d DFlashDrafter) run_backbone_and_select_f16(bsz int, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, skip_root bool, stream cuda.Stream) ! {
@@ -1145,60 +1166,20 @@ fn (mut d DFlashDrafter) run_single_draft_block_gpu(root_tokens []i32, slot_ids 
 	skip_root := bsz == 1 && d.cfg.block_size > 1
 	use_f32_fallback := d.logits_f16_buf == unsafe { nil }
 	can_graph := bsz == 1 && cuda.is_cuda_enabled() && !d.graph_bsz1_failed && !use_f32_fallback
-	if can_graph && d.graph_bsz1_ready && d.graph_exec_bsz1 != unsafe { nil } {
-		rc_gl := cuda.graph_launch(d.graph_exec_bsz1, stream)
-		if rc_gl != 0 {
-			return error('dflash2 bsz=1 cudaGraphLaunch failed: rc=${rc_gl}')
-		}
-	} else if can_graph && d.graph_bsz1_warmed {
-		_ = cuda.stream_synchronize(stream)
-		rc_bc := cuda.stream_begin_capture(stream)
-		if rc_bc != 0 {
-			eprintln('[dflash] bsz=1 CUDA graph begin_capture failed: rc=${rc_bc}; falling back to eager')
-			d.graph_bsz1_failed = true
-			d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream)!
-		} else {
-			mut cap_err := ''
-			d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream) or {
-				cap_err = err.msg()
-			}
-			mut gr := cuda.Graph(unsafe { nil })
-			mut ex := cuda.GraphExec(unsafe { nil })
-			rc_ec := cuda.stream_end_capture_and_instantiate(stream, &gr, &ex)
-			if cap_err.len > 0 || rc_ec != 0 || ex == unsafe { nil } {
-				if gr != unsafe { nil } || ex != unsafe { nil } {
-					cuda.graph_destroy_pair(gr, ex)
-				}
-				eprintln('[dflash] bsz=1 CUDA graph capture failed (rc_ec=${rc_ec}, err=${cap_err}); falling back to eager')
-				d.graph_bsz1_failed = true
-				d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream)!
-			} else {
-				d.graph_bsz1 = gr
-				d.graph_exec_bsz1 = ex
-				d.graph_bsz1_ready = true
-				d.graph_bsz1_short_vocab = d.draft_short_vocab
-				rc_gl := cuda.graph_launch(d.graph_exec_bsz1, stream)
-				if rc_gl != 0 {
-					return error('dflash2 bsz=1 cudaGraphLaunch(first) failed: rc=${rc_gl}')
-				}
-			}
-		}
+	if can_graph {
+		mut d_ref := unsafe { &DFlashDrafter(d) }
+		d.run_or_capture_graph(false, stream, fn [mut d_ref, bsz, embed_w, lm_head_fn, skip_root, stream] () ! {
+			d_ref.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream)!
+		})!
+	} else if use_f32_fallback {
+		d.run_backbone_gpu(bsz, embed_w, lm_head_fn, false, true, stream)!
+		rc_sel := cuda.dflash2_select_chain_bf16(d.logits_f32_buf, d.sel_hidden_buf,
+			d.sel_pred_cb, d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs,
+			d.d_out_sum_sq, bsz, d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank,
+			d.cfg.selector_top_k, stream)
+		if rc_sel != 0 { return error('dflash2_select_chain failed: rc=${rc_sel}') }
 	} else {
-		if use_f32_fallback {
-			d.run_backbone_gpu(bsz, embed_w, lm_head_fn, false, true, stream)!
-			rc_sel := cuda.dflash2_select_chain_bf16(d.logits_f32_buf, d.sel_hidden_buf,
-				d.sel_pred_cb, d.sel_succ_cb, d.d_root_tokens, d.d_out_tokens, d.d_out_probs,
-				d.d_out_sum_sq, bsz, d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank,
-				d.cfg.selector_top_k, stream)
-			if rc_sel != 0 {
-				return error('dflash2_select_chain failed: rc=${rc_sel}')
-			}
-		} else {
-			d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream)!
-			if can_graph {
-				d.graph_bsz1_warmed = true
-			}
-		}
+		d.run_backbone_and_select_f16(bsz, embed_w, lm_head_fn, skip_root, stream)!
 	}
 	bs := d.cfg.block_size
 	n_draft := if bs > 1 { bs - 1 } else { 1 }
@@ -1330,6 +1311,7 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	if !d.scratch_ready {
 		d.ensure_runtime_buffers(dflash_max_batch, dflash_max_batch)!
 	}
+	t0 := time.sys_mono_now()
 	eff_max := if max_nodes > 0 && max_nodes <= 15 { max_nodes } else { 15 }
 	eff_bf := if branch_factor > 0 { branch_factor } else { 4 }
 	h_root := [root_token]
@@ -1341,7 +1323,14 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	_ = cuda.memcpy_async(d.d_ctx_lens, h_ctx.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 	_ = cuda.memcpy_async(d.d_base_pos, h_pos.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 
-	d.run_backbone_gpu(1, embed_w, lm_head_fn, false, true, stream)!
+	if cuda.is_cuda_enabled() && !d.graph_tree_failed && d.logits_f16_buf != unsafe { nil } && d.logits_f32_buf != unsafe { nil } {
+		mut d_ref := unsafe { &DFlashDrafter(d) }
+		d.run_or_capture_graph(true, stream, fn [mut d_ref, embed_w, lm_head_fn, stream] () ! {
+			d_ref.run_backbone_gpu(1, embed_w, lm_head_fn, false, true, stream)!
+		})!
+	} else {
+		d.run_backbone_gpu(1, embed_w, lm_head_fn, false, true, stream)!
+	}
 
 	use_short_vocab := d.draft_short_vocab > 0 && d.draft_vocab_map != unsafe { nil }
 	eff_vocab := if use_short_vocab { d.draft_short_vocab } else { d.cfg.vocab_size }
@@ -1393,6 +1382,9 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 		parents << h_parents[i]
 		scores << h_scores[i]
 	}
+	us := f64(time.sys_mono_now() - t0) / 1000.0
+	d.last_draft_us = us
+	d.total_draft_us += us
 	d.total_drafts++
 	return DFlashTreeResult{
 		tokens:  toks
@@ -1400,6 +1392,23 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 		scores:  scores
 		bucket:  dflash_tree_bucket(n)
 	}
+}
+
+pub fn should_dispatch_dflash_tree_verify(spec_tree_enabled bool, kv_codec string, is_dry bool, is_prefill bool, draft_len int, parents_len int, loop_passes int, want_logprobs bool, logit_bias_len int, has_grammar bool, temp f32, eff_temp f32, rep_pen f32, pres_pen f32, freq_pen f32, has_think_ctrl bool, in_thinking bool, think_budget int, think_used int, batch_len int) bool {
+	if !spec_tree_enabled || is_dry || is_prefill || batch_len <= 0 { return false }
+	if kv_codec != 'tree_verify' { return false }
+	if draft_len < 2 || draft_len > 15 || parents_len != draft_len { return false }
+	if loop_passes != 1 || want_logprobs || logit_bias_len > 0 || has_grammar { return false }
+	if temp > 0.0 || eff_temp > 0.0 || rep_pen != 1.0 || pres_pen != 0.0 || freq_pen != 0.0 { return false }
+	if has_think_ctrl && in_thinking && think_budget > 0 && (think_budget - think_used) <= 16 { return false }
+	return true
+}
+
+pub fn truncate_tree_accepted_on_stop(acc []u32, bonus u32, stop_ids []u32) ([]u32, u32, bool) {
+	for k, tok in acc {
+		if tok in stop_ids { return acc[..k].clone(), tok, true }
+	}
+	return acc, bonus, bonus in stop_ids
 }
 
 pub fn (mut d DFlashDrafter) propose_block(candidate_tokens []u32, draft_probs []f32, sum_sq_probs []f32) ([]u32, []f32) {

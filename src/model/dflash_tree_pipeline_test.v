@@ -139,3 +139,50 @@ fn test_dflash_tree_verify_cuda_graph_gate_and_wide_fa2_cap() {
 	assert should_use_nvfp4_paged_prefill_gqa_tc(false, true && 128 <= 128, 128, 1, 128, 32, 4, true, true)
 	assert !should_use_nvfp4_paged_prefill_gqa_tc(false, true && 256 <= 128, 128, 1, 128, 32, 4, true, true)
 }
+
+fn test_should_dispatch_dflash_tree_verify_guards() {
+	// Gated on tree_verify; blocked for nvfp4 and fp16 until parallel tree selector lands.
+	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 15, 15, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 16)
+	assert !should_dispatch_dflash_tree_verify(true, 'fp16', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	// Wide linear drafts (empty draft_parents) and >15 draft tokens stay on linear verify.
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 0, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 16, 16, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 17)
+	// Grammar, penalties, and temperature > 0 stay on linear verify.
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, true, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.1, 0.0, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.2, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.2, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.6, 0.6, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.3, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	// Finite thinking budget within 16 tokens skips tree verify; >16 remaining and unlimited allow it.
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, true, 100, 84, 9)
+	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, true, 100, 83, 9)
+	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, true, 0, 500, 9)
+}
+
+fn test_truncate_tree_accepted_on_stop() {
+	// Stop token inside acc_tree truncates accepted prefix and promotes stop token to bonus.
+	acc1, bonus1, stop1 := truncate_tree_accepted_on_stop([u32(10), 20, 99, 30], u32(40), [u32(99), 100])
+	assert acc1 == [u32(10), 20]
+	assert bonus1 == u32(99)
+	assert stop1
+
+	// Stop token at index 0 yields empty accepted prefix.
+	acc2, bonus2, stop2 := truncate_tree_accepted_on_stop([u32(99), 20], u32(40), [u32(99)])
+	assert acc2.len == 0
+	assert bonus2 == u32(99)
+	assert stop2
+
+	// Stop token only in bonus preserves full accepted prefix.
+	acc3, bonus3, stop3 := truncate_tree_accepted_on_stop([u32(10), 20], u32(100), [u32(99), 100])
+	assert acc3 == [u32(10), 20]
+	assert bonus3 == u32(100)
+	assert stop3
+
+	// No stop token preserves accepted prefix and bonus with stop=false.
+	acc4, bonus4, stop4 := truncate_tree_accepted_on_stop([u32(10), 20], u32(30), [u32(99)])
+	assert acc4 == [u32(10), 20]
+	assert bonus4 == u32(30)
+	assert !stop4
+}

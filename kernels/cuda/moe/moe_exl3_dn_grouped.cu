@@ -208,7 +208,7 @@ void moe_dn_grouped_det_reduce_f32_kernel(
 }
 
 template <int bits, int cb, int TM>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, (TM == 8) ? 3 : 2)
 void moe_exl3_down_accum_grouped_kernel(
     const half* __restrict__ act_buf,
     const float* __restrict__ d_weights,
@@ -301,7 +301,6 @@ void moe_exl3_down_accum_grouped_kernel(
 
         const uint32_t* d_trellis = (const uint32_t*)d_down_trellis[eid];
         const half* d_suh = d_down_suh ? (const half*)d_down_suh[eid] : nullptr;
-        const half* d_svh = d_down_svh ? (const half*)d_down_svh[eid] : nullptr;
 
         float c0[MT][4] = {};
         [[maybe_unused]] float c1[MT][4] = {};
@@ -430,7 +429,61 @@ void moe_exl3_down_accum_grouped_kernel(
                     size_t tile_off = ((size_t)kt_base * ntiles + nt) * TILE_U32;
                     const size_t slice_stride = (size_t)ntiles * TILE_U32;
 
-                    if constexpr (bits >= 1 && bits <= 4) {
+                    if constexpr (SWAP_AB) {
+                        if constexpr (bits >= 1 && bits <= 4) {
+                            uint32_t d_pf = lane_in ? __ldcs(d_trellis + tile_off + lane) : 0u;
+                            for (int tk = 0; tk < chunk_kt; ++tk) {
+                                const uint32_t cur_d = d_pf;
+                                if (tk + 1 < chunk_kt && lane_in) {
+                                    d_pf = __ldcs(d_trellis + tile_off + (size_t)(tk + 1) * slice_stride + lane);
+                                }
+                                half2 f0[2], f1[2];
+                                es_dq_shfl<bits, cb>(cur_d, lane, f0, f1);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                           cur_x, tk);
+                            }
+                        } else if constexpr (bits == 5) {
+                            uint32_t d_lo = __ldcs(d_trellis + tile_off + lane);
+                            uint32_t d_hi = (lane < 8) ? __ldcs(d_trellis + tile_off + 32 + lane) : 0u;
+                            for (int tk = 0; tk < chunk_kt; ++tk) {
+                                const uint32_t cur_lo = d_lo;
+                                const uint32_t cur_hi = d_hi;
+                                if (tk + 1 < chunk_kt) {
+                                    const size_t off_n = tile_off + (size_t)(tk + 1) * slice_stride;
+                                    d_lo = __ldcs(d_trellis + off_n + lane);
+                                    if (lane < 8) d_hi = __ldcs(d_trellis + off_n + 32 + lane);
+                                }
+                                half2 f0[2], f1[2];
+                                es_dq5_shfl<cb>(cur_lo, cur_hi, lane, f0, f1);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                           cur_x, tk);
+                            }
+                        } else if constexpr (bits > 5) {
+                            for (int tk = 0; tk < chunk_kt; ++tk) {
+                                half2 f0[2], f1[2];
+                                moe_decode_tile<bits, cb>(d_trellis + tile_off, sh_tile[warp], lane, f0, f1);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                           cur_x, tk);
+                                tile_off += slice_stride;
+                            }
+                        } else {
+                            const int d_bpw = (int)d_down_bpw[eid];
+                            const size_t d_tile_u32 = (size_t)(8 * d_bpw);
+                            size_t d_tile_off = ((size_t)kt_base * ntiles + nt) * d_tile_u32;
+                            const size_t d_slice_stride = (size_t)ntiles * d_tile_u32;
+                            for (int tk = 0; tk < chunk_kt; ++tk) {
+                                half2 f0[2], f1[2];
+                                moe_decode_tile_dyn<cb>(d_bpw, d_trellis + d_tile_off, sh_tile[warp], lane, f0, f1);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                           cur_x, tk);
+                                d_tile_off += d_slice_stride;
+                            }
+                        }
+                    } else if constexpr (bits >= 1 && bits <= 4) {
                         uint32_t d_pf0 = 0u, d_pf1 = 0u;
                         if (lane_in) {
                             d_pf0 = __ldcs(d_trellis + tile_off + lane);
@@ -548,6 +601,7 @@ void moe_exl3_down_accum_grouped_kernel(
         }
 
         // Epilogue: finalize 8 tokens in parallel across all 8 warps.
+        const half* d_svh = d_down_svh ? (const half*)d_down_svh[eid] : nullptr;
         [[maybe_unused]] int col0 = warp * 16 + kl * 2;
         constexpr int N_BLK = TM / 8;
         for (int blk = 0; blk < N_BLK; ++blk) {

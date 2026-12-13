@@ -1,0 +1,583 @@
+module draft
+
+const tpl_grid_min_w = 2
+const tpl_grid_max_w = 32
+const tpl_grid_max_hex_cycle = 16
+const tpl_ml_min_lines = 2
+const tpl_ml_max_lines = 12
+
+// build_block_close_kinds classifies vocabulary tokens for structural multi-line block
+// closing tags (</g>, </div>, </tr>, </li>, </section>, </article>) across 1-, 2-, and
+// 3-token BPE splits:
+//   1..6:   complete closing tag token (optional surrounding spaces/tabs)
+//   11..16: closing tag without trailing '>' (e.g. "</div")
+//   21..26: bare tag name ("g", "div", "tr", "li", "section", "article")
+//   28:     pure horizontal whitespace (' ' / '\t')
+//   29:     "</" (optional leading horizontal whitespace)
+//   30:     ">" (optional trailing horizontal whitespace)
+//   31..36: bare tag name with trailing '>' ("g>", "div>", ...)
+fn build_block_close_kinds(vocab_strs []string) map[u32]u8 {
+	mut kinds := map[u32]u8{}
+	for id_i, s in vocab_strs {
+		if s.len == 0 || s.len > 24 {
+			continue
+		}
+		k := classify_block_close_tok(s)
+		if k != 0 {
+			kinds[u32(id_i)] = k
+		}
+	}
+	return kinds
+}
+
+fn classify_block_close_tok(s string) u8 {
+	mut lo := 0
+	mut hi := s.len
+	for lo < hi && (s[lo] == ` ` || s[lo] == `\t`) {
+		lo++
+	}
+	for hi > lo && (s[hi - 1] == ` ` || s[hi - 1] == `\t`) {
+		hi--
+	}
+	if lo == hi {
+		return u8(28)
+	}
+	t := s[lo..hi]
+	if lo == 0 && hi == s.len {
+		match t {
+			'g' { return u8(21) }
+			'div' { return u8(22) }
+			'tr' { return u8(23) }
+			'li' { return u8(24) }
+			'section' { return u8(25) }
+			'article' { return u8(26) }
+			'g>' { return u8(31) }
+			'div>' { return u8(32) }
+			'tr>' { return u8(33) }
+			'li>' { return u8(34) }
+			'section>' { return u8(35) }
+			'article>' { return u8(36) }
+			else {}
+		}
+	}
+	return match t {
+		'</g>' { u8(1) }
+		'</div>' { u8(2) }
+		'</tr>' { u8(3) }
+		'</li>' { u8(4) }
+		'</section>' { u8(5) }
+		'</article>' { u8(6) }
+		'</g' { u8(11) }
+		'</div' { u8(12) }
+		'</tr' { u8(13) }
+		'</li' { u8(14) }
+		'</section' { u8(15) }
+		'</article' { u8(16) }
+		'</' { u8(29) }
+		'>' { u8(30) }
+		else { u8(0) }
+	}
+}
+
+fn line_closing_tag_kind(line []u32, dmap &DigitVocabMap) u8 {
+	mut end := line.len
+	if end > 0 && line[end - 1] == dmap.newline_tok {
+		end--
+	}
+	mut p := 0
+	for p < end && dmap.block_close_kinds[line[p]] == 28 {
+		p++
+	}
+	for end > p && dmap.block_close_kinds[line[end - 1]] == 28 {
+		end--
+	}
+	rem := end - p
+	if rem == 1 {
+		k0 := dmap.block_close_kinds[line[p]]
+		if k0 >= 1 && k0 <= 6 {
+			return k0
+		}
+	} else if rem == 2 {
+		k0 := dmap.block_close_kinds[line[p]]
+		k1 := dmap.block_close_kinds[line[p + 1]]
+		if k0 >= 11 && k0 <= 16 && k1 == 30 {
+			return k0 - 10
+		}
+		if k0 == 29 && k1 >= 31 && k1 <= 36 {
+			return k1 - 30
+		}
+	} else if rem == 3 {
+		k0 := dmap.block_close_kinds[line[p]]
+		k1 := dmap.block_close_kinds[line[p + 1]]
+		k2 := dmap.block_close_kinds[line[p + 2]]
+		if k0 == 29 && k1 >= 21 && k1 <= 26 && k2 == 30 {
+			return k1 - 20
+		}
+	}
+	return u8(0)
+}
+
+// match_outer_grid_series tests whether series u follows u[i] = y0 + ((phase + i) / w) * dy
+// with dy != 0, returning (y0, dy, true) when every element matches.
+fn match_outer_grid_series(u []i64, w int, phase int) (i64, i64, bool) {
+	first_wrap := w - phase
+	if first_wrap <= 0 || first_wrap > u.len - 2 {
+		return 0, 0, false
+	}
+	y0 := u[0]
+	dy := u[first_wrap] - y0
+	if dy == 0 {
+		return 0, 0, false
+	}
+	for i, val in u {
+		if val != y0 + i64((phase + i) / w) * dy {
+			return 0, 0, false
+		}
+	}
+	return y0, dy, true
+}
+
+// match_inner_grid_series tests whether series v follows v[i] = x0 + ((phase + i) % w) * dx
+// with dx != 0, returning (x0, dx, true) when every element matches.
+fn match_inner_grid_series(v []i64, w int, phase int) (i64, i64, bool) {
+	first_wrap := w - phase
+	if first_wrap <= 0 || first_wrap > v.len - 2 {
+		return 0, 0, false
+	}
+	x0 := v[first_wrap]
+	dx := v[first_wrap + 1] - x0
+	if dx == 0 {
+		return 0, 0, false
+	}
+	for i, val in v {
+		if val != x0 + i64((phase + i) % w) * dx {
+			return 0, 0, false
+		}
+	}
+	return x0, dx, true
+}
+
+// detect_2d_grid_geometry searches numeric slot series for a 2D nested-loop (row, col)
+// progression with row width w in 2..32 and arbitrary starting phase in 0..w-1.
+// Locks on as soon as element w wraps and element w+1 confirms (x0 + dx, y0 + dy).
+fn detect_2d_grid_geometry(series [][]i64) (int, int, bool) {
+	if series.len < 2 || series[0].len < tpl_grid_min_w + 2 {
+		return 0, 0, false
+	}
+	n := series[0].len
+	for s_out, u in series {
+		mut first_wrap := -1
+		for i := 1; i < n; i++ {
+			if u[i] != u[0] {
+				first_wrap = i
+				break
+			}
+		}
+		if first_wrap < 1 || first_wrap > n - 2 {
+			continue
+		}
+		mut second_wrap := -1
+		for i := first_wrap + 1; i < n; i++ {
+			if u[i] != u[first_wrap] {
+				second_wrap = i
+				break
+			}
+		}
+		w := if second_wrap > first_wrap { second_wrap - first_wrap } else { first_wrap }
+		phase := if second_wrap > first_wrap { w - first_wrap } else { 0 }
+		if w < tpl_grid_min_w || w > tpl_grid_max_w || phase < 0 || phase >= w || n < w + 2 {
+			continue
+		}
+		_, _, outer_ok := match_outer_grid_series(u, w, phase)
+		if !outer_ok {
+			continue
+		}
+		for s_in, v in series {
+			if s_in == s_out {
+				continue
+			}
+			_, _, inner_ok := match_inner_grid_series(v, w, phase)
+			if inner_ok {
+				return w, phase, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+fn predict_2d_grid_series(v []i64, w int, phase int, count int) ([]i64, bool) {
+	n := v.len
+	if n == 0 {
+		return []i64{}, false
+	}
+	mut is_const := true
+	for i := 1; i < n; i++ {
+		if v[i] != v[0] {
+			is_const = false
+			break
+		}
+	}
+	if is_const {
+		return []i64{len: count, init: v[0]}, true
+	}
+	x0, dx, in_ok := match_inner_grid_series(v, w, phase)
+	if in_ok {
+		mut preds := []i64{cap: count}
+		for fi in 0 .. count {
+			preds << x0 + i64((phase + n + fi) % w) * dx
+		}
+		return preds, true
+	}
+	y0, dy, out_ok := match_outer_grid_series(v, w, phase)
+	if out_ok {
+		mut preds := []i64{cap: count}
+		for fi in 0 .. count {
+			preds << y0 + i64((phase + n + fi) / w) * dy
+		}
+		return preds, true
+	}
+	pr := predict_poly_progression(v, count)
+	if pr.detected {
+		return pr.predictions, true
+	}
+	return []i64{}, false
+}
+
+// evaluate_2d_grid_chunks detects 2D row-wrapping grids (width W in 2..32) over trailing
+// matching chunks and extrapolates inner/outer coordinates, 1D counters, decimals, and
+// cycling hex palettes across all future row wraps up to eff_cap.
+fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int, is_inline bool) TemplateProposal {
+	if chunks.len < tpl_grid_min_w + 2 {
+		return TemplateProposal{}
+	}
+	last_blk := decompose_template_block(chunks[chunks.len - 1], dmap)
+	min_skel := if is_inline { 3 } else { 6 }
+	if last_blk.skeleton.len < min_skel || last_blk.vals.len + last_blk.float_vals.len < 2 {
+		return TemplateProposal{}
+	}
+	mut rev_blocks := [last_blk]
+	for idx := chunks.len - 2; idx >= 0; idx-- {
+		blk := decompose_template_block(chunks[idx], dmap)
+		if blk.skeleton == last_blk.skeleton && blk.vals.len == last_blk.vals.len
+			&& blk.float_vals.len == last_blk.float_vals.len
+			&& blk.hex_runs.len == last_blk.hex_runs.len {
+			rev_blocks << blk
+		} else {
+			break
+		}
+	}
+	n := rev_blocks.len
+	if n < tpl_grid_min_w + 2 {
+		return TemplateProposal{}
+	}
+	mut chrono := []ParsedTemplateBlock{cap: n}
+	for ci := n - 1; ci >= 0; ci-- {
+		chrono << rev_blocks[ci]
+	}
+	n_slots := last_blk.vals.len
+	n_floats := last_blk.float_vals.len
+	mut all_series := [][]i64{cap: n_slots + n_floats}
+	for s in 0 .. n_slots {
+		mut sv := []i64{cap: n}
+		for ci in 0 .. n {
+			sv << chrono[ci].vals[s]
+		}
+		all_series << sv
+	}
+	mut float_fracs := []int{len: n_floats}
+	for fs in 0 .. n_floats {
+		mut max_fd := 1
+		for ci in 0 .. n {
+			if chrono[ci].float_fracs[fs] > max_fd {
+				max_fd = chrono[ci].float_fracs[fs]
+			}
+		}
+		float_fracs[fs] = max_fd
+		mut fv := []i64{cap: n}
+		for ci in 0 .. n {
+			fv << chrono[ci].float_vals[fs] * pow10_i64(max_fd - chrono[ci].float_fracs[fs])
+		}
+		all_series << fv
+	}
+	w, phase, found := detect_2d_grid_geometry(all_series)
+	if !found {
+		return TemplateProposal{}
+	}
+	mut slot_preds := [][]i64{len: n_slots}
+	mut slot_ok := []bool{len: n_slots}
+	mut all_ok := true
+	for s in 0 .. n_slots {
+		preds, ok := predict_2d_grid_series(all_series[s], w, phase, tpl_max_future_periods)
+		slot_preds[s] = preds
+		slot_ok[s] = ok
+		all_ok = all_ok && ok
+	}
+	mut float_preds := [][]i64{len: n_floats}
+	mut float_ok := []bool{len: n_floats}
+	for fs in 0 .. n_floats {
+		preds, ok := predict_2d_grid_series(all_series[n_slots + fs], w, phase, tpl_max_future_periods)
+		float_preds[fs] = preds
+		float_ok[fs] = ok
+		all_ok = all_ok && ok
+	}
+	n_hex := last_blk.hex_runs.len
+	mut hex_ok := []bool{len: n_hex}
+	mut hex_cycle := []int{len: n_hex, init: 1}
+	mut hex_by_row := []bool{len: n_hex}
+	for h in 0 .. n_hex {
+		mut is_const := true
+		for ci in 1 .. n {
+			if chrono[ci].hex_runs[h] != chrono[0].hex_runs[h] {
+				is_const = false
+				break
+			}
+		}
+		if is_const {
+			hex_ok[h] = true
+			continue
+		}
+		for pc in 2 .. tpl_grid_max_hex_cycle + 1 {
+			min_need := if pc <= 4 { pc + 1 } else { pc + 2 }
+			if n < min_need {
+				continue
+			}
+			mut cyc_ok := true
+			for ci in pc .. n {
+				if chrono[ci].hex_runs[h] != chrono[ci - pc].hex_runs[h] {
+					cyc_ok = false
+					break
+				}
+			}
+			if cyc_ok {
+				hex_ok[h] = true
+				hex_cycle[h] = pc
+				break
+			}
+		}
+		if !hex_ok[h] {
+			mut row_colors := [][]u32{}
+			mut row_uniform := true
+			for ci in 0 .. n {
+				r := (phase + ci) / w
+				if r >= row_colors.len {
+					row_colors << chrono[ci].hex_runs[h]
+				} else if chrono[ci].hex_runs[h] != row_colors[r] {
+					row_uniform = false
+					break
+				}
+			}
+			if row_uniform && row_colors.len >= 3 {
+				for pc in 2 .. 5 {
+					if row_colors.len < pc + 1 {
+						continue
+					}
+					mut rcyc := true
+					for r in pc .. row_colors.len {
+						if row_colors[r] != row_colors[r - pc] {
+							rcyc = false
+							break
+						}
+					}
+					if rcyc {
+						hex_ok[h] = true
+						hex_cycle[h] = pc
+						hex_by_row[h] = true
+						break
+					}
+				}
+			}
+		}
+		all_ok = all_ok && hex_ok[h]
+	}
+	target_len := eff_cap + cur_partial.len
+	mut out := []u32{cap: target_len + 32}
+	n_emit := if all_ok { tpl_max_future_periods } else { 1 }
+	for fi in 0 .. n_emit {
+		mut s_idx := 0
+		mut f_idx := 0
+		mut h_idx := 0
+		mut stopped := false
+		for tok in last_blk.skeleton {
+			if tok == tpl_slot_sentinel {
+				if !slot_ok[s_idx] || !encode_int_to_digit_tokens(slot_preds[s_idx][fi],
+					last_blk.widths[s_idx], last_blk.zpad[s_idx], dmap, mut out) {
+					stopped = true
+					break
+				}
+				s_idx++
+			} else if tok == tpl_float_sentinel {
+				if !float_ok[f_idx] || !encode_fixed_point_to_digit_tokens(float_preds[f_idx][fi],
+					float_fracs[f_idx], dmap, mut out) {
+					stopped = true
+					break
+				}
+				f_idx++
+			} else if tok == tpl_hex_sentinel {
+				if !hex_ok[h_idx] {
+					stopped = true
+					break
+				}
+				pc := hex_cycle[h_idx]
+				if hex_by_row[h_idx] {
+					target_r := ((phase + n + fi) / w) % pc
+					mut picked := chrono[0].hex_runs[h_idx]
+					for ci in 0 .. n {
+						if (phase + ci) / w == target_r {
+							picked = chrono[ci].hex_runs[h_idx]
+							break
+						}
+					}
+					out << picked
+				} else {
+					out << chrono[(n + fi) % pc].hex_runs[h_idx]
+				}
+				h_idx++
+			} else {
+				out << tok
+			}
+			if out.len >= target_len {
+				break
+			}
+		}
+		if stopped || out.len >= target_len {
+			break
+		}
+	}
+	if cur_partial.len > 0 {
+		if out.len <= cur_partial.len || out[..cur_partial.len] != cur_partial {
+			return TemplateProposal{}
+		}
+		out = out[cur_partial.len..].clone()
+	}
+	if out.len > eff_cap {
+		out = out[..eff_cap].clone()
+	}
+	min_out := if is_inline { 4 } else { 6 }
+	if out.len < min_out {
+		return TemplateProposal{}
+	}
+	matched_rows := if n >= 2 * w { n / w } else { 2 }
+	return TemplateProposal{
+		draft:             out
+		matched_periods:   matched_rows
+		slot_count:        n_slots + n_floats
+		period_len:        w
+		has_nonconst_slot: true
+		source:            'template'
+	}
+}
+
+// segment_multiline_closing_blocks groups trailing lines into repeating 2..12-line blocks
+// delimited by closing-tag lines (</g>, </div>, </tr>, </li>, </section>, </article>)
+// plus any multi-line partial block currently in progress after the last closing tag.
+fn segment_multiline_closing_blocks(lines [][]u32, cur_partial []u32, dmap &DigitVocabMap) ([][]u32, []u32, int) {
+	if lines.len < tpl_ml_min_lines * 2 || dmap.block_close_kinds.len == 0 {
+		return [][]u32{}, []u32{}, 0
+	}
+	mut last_close := -1
+	mut tag := u8(0)
+	for i := lines.len - 1; i >= 0; i-- {
+		k := line_closing_tag_kind(lines[i], dmap)
+		if k != 0 {
+			last_close = i
+			tag = k
+			break
+		}
+	}
+	if last_close < tpl_ml_min_lines {
+		return [][]u32{}, []u32{}, 0
+	}
+	mut close_idxs := []int{}
+	for i := 0; i <= last_close; i++ {
+		if line_closing_tag_kind(lines[i], dmap) == tag && lines[i] == lines[last_close] {
+			close_idxs << i
+		}
+	}
+	if close_idxs.len < 2 {
+		return [][]u32{}, []u32{}, 0
+	}
+	c_last := close_idxs[close_idxs.len - 1]
+	c_prev := close_idxs[close_idxs.len - 2]
+	blk_lines := c_last - c_prev
+	if blk_lines < tpl_ml_min_lines || blk_lines > tpl_ml_max_lines {
+		return [][]u32{}, []u32{}, 0
+	}
+	rem_lines := lines.len - 1 - c_last
+	if rem_lines >= blk_lines {
+		return [][]u32{}, []u32{}, 0
+	}
+	mut first_ci := close_idxs.len - 2
+	for first_ci > 0 && close_idxs[first_ci] - close_idxs[first_ci - 1] == blk_lines {
+		first_ci--
+	}
+	mut blocks := [][]u32{}
+	for ci := first_ci; ci < close_idxs.len; ci++ {
+		end_idx := close_idxs[ci]
+		start_idx := end_idx - blk_lines + 1
+		if start_idx >= 0 {
+			blocks << concat_lines(lines, start_idx, blk_lines)
+		}
+	}
+	if blocks.len < 2 {
+		return [][]u32{}, []u32{}, 0
+	}
+	mut blk_partial := []u32{}
+	if rem_lines > 0 {
+		blk_partial << concat_lines(lines, c_last + 1, rem_lines)
+	}
+	if cur_partial.len > 0 {
+		blk_partial << cur_partial
+	}
+	return blocks, blk_partial, blk_lines
+}
+
+fn evaluate_chunks_with_grid(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int, is_inline bool) TemplateProposal {
+	min_out := if is_inline { 4 } else { 6 }
+	grid_prop := evaluate_2d_grid_chunks(chunks, cur_partial, dmap, eff_cap, is_inline)
+	if grid_prop.draft.len >= min_out {
+		return grid_prop
+	}
+	if !is_inline {
+		blocks, blk_partial, _ := segment_multiline_closing_blocks(chunks, cur_partial, dmap)
+		if blocks.len >= tpl_grid_min_w + 2 {
+			ml_grid := evaluate_2d_grid_chunks(blocks, blk_partial, dmap, eff_cap, false)
+			if ml_grid.draft.len >= 6 {
+				return ml_grid
+			}
+		}
+	}
+	return evaluate_chunks(chunks, cur_partial, dmap, eff_cap, is_inline)
+}
+
+// evaluate_multiline_blocks extrapolates repeating 2..12-line HTML/SVG blocks delimited
+// by closing-tag lines, supporting deterministic numeric/coordinate progressions as well
+// as short-wildcard varying inner text slots both at block boundaries and mid-block.
+fn evaluate_multiline_blocks(lines [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
+	blocks, blk_partial, blk_lines := segment_multiline_closing_blocks(lines, cur_partial, dmap)
+	if blocks.len < 2 {
+		return TemplateProposal{}
+	}
+	prop, _ := evaluate_period(blocks, blk_partial, 1, dmap, eff_cap, false)
+	if prop.draft.len >= 6 {
+		return TemplateProposal{
+			draft:             prop.draft
+			matched_periods:   prop.matched_periods
+			slot_count:        prop.slot_count
+			period_len:        blk_lines
+			has_nonconst_slot: prop.has_nonconst_slot
+			source:            prop.source
+		}
+	}
+	wc_prop, wc_ok := evaluate_wildcard_period(blocks, blk_partial, 1, dmap, eff_cap, false)
+	if wc_ok && wc_prop.draft.len >= 4 {
+		return TemplateProposal{
+			draft:             wc_prop.draft
+			matched_periods:   wc_prop.matched_periods
+			slot_count:        wc_prop.slot_count
+			period_len:        blk_lines
+			has_nonconst_slot: wc_prop.has_nonconst_slot
+			source:            wc_prop.source
+		}
+	}
+	return TemplateProposal{}
+}

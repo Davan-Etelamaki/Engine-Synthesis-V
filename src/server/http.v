@@ -1361,17 +1361,20 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			} else {
 				st.params.temperature
 			}
-			if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify' && !is_dry
-				&& !(is_first_prefill || inp.is_prefill) && eff_draft_tokens.len >= 2
-				&& inp.loop_passes == 1 && !st.want_logprobs && st.logit_bias.len == 0
-				&& st.params.temperature <= 0.0 && eff_temp <= 0.0 && batch_toks.len > 0 {
-				acc_tree, bonus_tree, _ := mdl.verify_dflash_tree_step(inp.gdn_slot, batch_toks[0], eff_draft_tokens, inp.draft_parents, start_pos, block_table, is_dry)!
+			if model.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry,
+				is_first_prefill || inp.is_prefill, eff_draft_tokens.len, inp.draft_parents.len, inp.loop_passes,
+				st.want_logprobs, st.logit_bias.len, st.has_gbnf, st.params.temperature, eff_temp,
+				st.params.repetition_penalty, st.params.presence_penalty, st.params.frequency_penalty,
+				st.has_think_ctrl, st.think_ctrl.in_thinking, st.think_ctrl.budget_tokens, st.think_ctrl.think_tokens, batch_toks.len) {
+				raw_acc, raw_bonus, _ := mdl.verify_dflash_tree_step(inp.gdn_slot, batch_toks[0], eff_draft_tokens, inp.draft_parents, start_pos, block_table, is_dry)!
+				acc_tree, bonus_tree, mut stop_tree := model.truncate_tree_accepted_on_stop(raw_acc, raw_bonus, stop_ids)
 				st.kv_synced_len = inp.prefix.len + acc_tree.len
-				stop_tree := bonus_tree in stop_ids
+				mut extra_tree := []u32{}
+				if !stop_tree && observe_step_guards(mut st, acc_tree, acc_tree.len, bonus_tree, f32(0.0), false, tok_opt, mut extra_tree) { stop_tree = true }
+				st.decoded_tokens += acc_tree.len + 1
 				mut tree_mtp_toks, mut tree_mtp_parents := []u32{}, []i32{}
-				if !stop_tree && !inp.skip_mtp && cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
-					max_n := if cfg.draft_tokens > 0 && cfg.draft_tokens <= 15 { cfg.draft_tokens } else { 15 }
-					if tr := mdl.propose_dflash2_tree(i32(bonus_tree), i32(inp.gdn_slot), i32(st.kv_synced_len), i32(st.kv_synced_len), max_n, 4) {
+				if !stop_tree && extra_tree.len == 0 && !inp.skip_mtp && cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
+					if tr := mdl.propose_dflash2_tree(i32(bonus_tree), i32(inp.gdn_slot), i32(st.kv_synced_len), i32(st.kv_synced_len), 15, 4) {
 						if tr.tokens.len > 1 { tree_mtp_toks, tree_mtp_parents = tr.tokens[1..].clone(), tr.parents[1..].clone() }
 					}
 					metrics_ptr.sync_dflash_metrics(&mdl.dflash)
@@ -1379,7 +1382,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				fwd_state.mu.@lock()
 				fwd_state.jobs[inp.job_id] = st
 				fwd_state.mu.unlock()
-				return scheduler.ForwardVerifyOutput{ accepted_count: acc_tree.len, accepted_tokens: acc_tree, next_token: bonus_tree, mtp_tokens: tree_mtp_toks, mtp_parents: tree_mtp_parents, finished: stop_tree }
+				return scheduler.ForwardVerifyOutput{ accepted_count: acc_tree.len, accepted_tokens: acc_tree, next_token: bonus_tree, extra_emitted_tokens: extra_tree, mtp_tokens: tree_mtp_toks, mtp_parents: tree_mtp_parents, finished: stop_tree }
 			}
 			is_spec_verify := !is_dry && batch_toks.len > 1 && !(is_first_prefill || inp.is_prefill)
 				&& cfg.gdn_staged
@@ -1774,17 +1777,13 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 					max_df := if mdl.dflash.cfg.block_size > 1 { 2 * (mdl.dflash.cfg.block_size - 1) } else { 14 }
 					df_cap := if cfg.draft_mode == 'dflash' || cfg.draft_tokens >= max_df || cfg.draft_tokens <= 0 { max_df } else { cfg.draft_tokens }
-					if cfg.spec_tree_enabled && cfg.kv_codec == 'tree_verify'
-						&& st.params.temperature <= 0.0 && eff_temp <= 0.0 {
-						max_nodes := if df_cap > 0 && df_cap <= 15 { df_cap } else { 15 }
-						if tree_res := mdl.propose_dflash2_tree(i32(next_tok), i32(inp.gdn_slot),
-							i32(st.kv_synced_len), i32(st.kv_synced_len), max_nodes, 4) {
-							if tree_res.tokens.len > 1 {
-								mtp_toks, mtp_parents = tree_res.tokens[1..].clone(), tree_res.parents[1..].clone()
-							}
-						} else {
-							eprintln('[engine-synthesis] dflash2 tree proposal failed: ${err}')
-						}
+					if model.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry, false,
+						2, 2, 1, st.want_logprobs, st.logit_bias.len, st.has_gbnf, st.params.temperature, eff_temp,
+						st.params.repetition_penalty, st.params.presence_penalty, st.params.frequency_penalty,
+						st.has_think_ctrl, st.think_ctrl.in_thinking, st.think_ctrl.budget_tokens, st.think_ctrl.think_tokens, 1) {
+						if tree_res := mdl.propose_dflash2_tree(i32(next_tok), i32(inp.gdn_slot), i32(st.kv_synced_len), i32(st.kv_synced_len), 15, 4) {
+							if tree_res.tokens.len > 1 { mtp_toks, mtp_parents = tree_res.tokens[1..].clone(), tree_res.parents[1..].clone() }
+						} else { eprintln('[engine-synthesis] dflash2 tree proposal failed: ${err}') }
 					} else {
 						if df_res := mdl.propose_dflash2_block([i32(next_tok)], [i32(inp.gdn_slot)],
 							[i32(st.kv_synced_len)], [i32(st.kv_synced_len)]) {

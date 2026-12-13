@@ -587,3 +587,244 @@ fn test_template_extrap_svg_path_and_polygon_coord_progressions() {
 	assert res_poly_dec.source == 'svg_coord' && res_poly_dec.has_nonconst_slot
 	assert decode_test_toks(res_poly_dec.draft, strs).starts_with(' 25.5,27.75 30.5,30.25')
 }
+
+fn make_grid_multiline_test_vocab() (DigitVocabMap, map[string]u32, []string) {
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): '.'
+		u32(14): ' '
+		u32(25): ','
+		u32(26): '  '
+		u32(27): 'a'
+		u32(28): 'b'
+		u32(29): 'c'
+		u32(30): 'd'
+		u32(31): 'e'
+		u32(32): 'f'
+		u32(33): '  <rect x="'
+		u32(34): '" y="'
+		u32(35): '" width="'
+		u32(36): '" height="'
+		u32(37): '" fill="'
+		u32(38): '"/>'
+		u32(39): '  <rect id="tile-'
+		u32(40): '" x="'
+		u32(41): '<g transform="translate('
+		u32(42): ', '
+		u32(43): ')">'
+		u32(44): '  <rect width="'
+		u32(45): '  <text x="'
+		u32(46): '">'
+		u32(47): '</text>'
+		u32(48): '</g>'
+		u32(49): '<div class="card" id="card-'
+		u32(50): '  <h'
+		u32(51): '>'
+		u32(52): '</h'
+		u32(53): '  <p class="val">'
+		u32(54): '</p>'
+		u32(55): '</div>'
+		u32(56): 'Metric '
+		u32(57): 'Alpha'
+		u32(58): 'Beta'
+		u32(59): 'Gamma'
+		u32(60): '<section id="s-'
+		u32(61): '</'
+		u32(62): 'section'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	return dmap, s2id, strs
+}
+
+fn test_template_extrap_2d_grid_locks_at_elem_12_and_wraps_multi_rows() {
+	dmap, s2id, strs := make_grid_multiline_test_vocab()
+	te := TemplateExtrapolator{}
+
+	// Build 10x8 grid up to element 11 (row 0 = 10 elems, row 1 = 1 elem: x=0, y=100).
+	mut toks := []u32{}
+	for idx in 0 .. 11 {
+		x := (idx % 10) * 100
+		y := (idx / 10) * 100
+		toks << encode_test_parts(['  <rect x="', '${x}', '" y="', '${y}', '" width="', '80',
+			'" height="', '80', '" fill="', '#3b82f6', '"/>', '\n'], s2id)
+	}
+	// Element 11 alone has not yet confirmed x=x0+dx, y=y0+dy, so 2D grid must not lock on yet.
+	prop11 := te.propose(toks, &dmap, 511)
+	assert prop11.period_len != 10
+
+	// Add element 12 (idx=11: x=100, y=100) -> 2D grid locks on immediately!
+	toks << encode_test_parts(['  <rect x="', '100', '" y="', '100', '" width="', '80',
+		'" height="', '80', '" fill="', '#3b82f6', '"/>', '\n'], s2id)
+	prop12 := te.propose(toks, &dmap, 511)
+	assert prop12.source == 'template' && prop12.has_nonconst_slot
+	assert prop12.period_len == 10 && prop12.draft.len == 511
+	dec12 := decode_test_toks(prop12.draft, strs)
+	// Predicts remaining row 1, wraps to row 2 (x=900,y=100 -> x=0,y=200), and wraps to row 3!
+	assert dec12.starts_with('  <rect x="200" y="100" width="80" height="80" fill="#3b82f6"/>\n')
+	assert dec12.contains('  <rect x="900" y="100" width="80" height="80" fill="#3b82f6"/>\n  <rect x="0" y="200" width="80" height="80" fill="#3b82f6"/>\n  <rect x="100" y="200"')
+	assert dec12.contains('  <rect x="900" y="200" width="80" height="80" fill="#3b82f6"/>\n  <rect x="0" y="300"')
+
+	// At element 18 (row 0 = 10 elems, row 1 = 8 elems), 2D grid must supersede 1D linear
+	// and wrap x=900,y=100 -> x=0,y=200 instead of mispredicting x=1000,y=100!
+	for idx in 12 .. 18 {
+		x := (idx % 10) * 100
+		y := (idx / 10) * 100
+		toks << encode_test_parts(['  <rect x="', '${x}', '" y="', '${y}', '" width="', '80',
+			'" height="', '80', '" fill="', '#3b82f6', '"/>', '\n'], s2id)
+	}
+	prop18 := te.propose(toks, &dmap, 511)
+	assert prop18.period_len == 10 && prop18.draft.len == 511
+	dec18 := decode_test_toks(prop18.draft, strs)
+	assert dec18.starts_with('  <rect x="800" y="100" width="80" height="80" fill="#3b82f6"/>\n  <rect x="900" y="100" width="80" height="80" fill="#3b82f6"/>\n  <rect x="0" y="200"')
+	assert !dec18.contains('x="1000"')
+
+	// After 55 elements (window truncates row 0 with non-zero phase), 2D grid still locks on!
+	for idx in 18 .. 55 {
+		x := (idx % 10) * 100
+		y := (idx / 10) * 100
+		toks << encode_test_parts(['  <rect x="', '${x}', '" y="', '${y}', '" width="', '80',
+			'" height="', '80', '" fill="', '#3b82f6', '"/>', '\n'], s2id)
+	}
+	prop55 := te.propose(toks, &dmap, 511)
+	assert prop55.period_len == 10 && prop55.draft.len == 511
+	dec55 := decode_test_toks(prop55.draft, strs)
+	assert dec55.starts_with('  <rect x="500" y="500" width="80" height="80" fill="#3b82f6"/>\n')
+	assert dec55.contains('  <rect x="900" y="500" width="80" height="80" fill="#3b82f6"/>\n  <rect x="0" y="600"')
+}
+
+fn test_template_extrap_2d_grid_with_linear_index_palette_and_decimals() {
+	dmap, s2id, strs := make_grid_multiline_test_vocab()
+	te := TemplateExtrapolator{}
+
+	// 1. 4-col grid with 1D linear tile-id (1..6) AND 3-color cycling palette.
+	pal := ['#ef4444', '#3b82f6', '#10b981']
+	mut toks := []u32{}
+	for idx in 0 .. 6 {
+		x := (idx % 4) * 50
+		y := (idx / 4) * 60
+		toks << encode_test_parts(['  <rect id="tile-', '${idx + 1}', '" x="', '${x}', '" y="',
+			'${y}', '" fill="', pal[idx % 3], '"/>', '\n'], s2id)
+	}
+	prop := te.propose(toks, &dmap, 511)
+	assert prop.source == 'template' && prop.period_len == 4 && prop.has_nonconst_slot
+	dec := decode_test_toks(prop.draft, strs)
+	assert dec.starts_with('  <rect id="tile-7" x="100" y="60" fill="#ef4444"/>\n  <rect id="tile-8" x="150" y="60" fill="#3b82f6"/>\n  <rect id="tile-9" x="0" y="120" fill="#10b981"/>\n  <rect id="tile-10" x="50" y="120" fill="#ef4444"/>')
+
+	// 2. Fixed-precision decimal 2D grid (W=3: x=0.0, 1.5, 3.0; y=0.0, 2.5, 5.0).
+	xs := ['0.0', '1.5', '3.0']
+	ys := ['0.0', '2.5']
+	mut dec_toks := []u32{}
+	for idx in 0 .. 5 {
+		dec_toks << encode_test_parts(['  <rect x="', xs[idx % 3], '" y="', ys[idx / 3],
+			'" fill="', '#3b82f6', '"/>', '\n'], s2id)
+	}
+	p_dec := te.propose(dec_toks, &dmap, 255)
+	assert p_dec.source == 'template' && p_dec.period_len == 3
+	d_dec := decode_test_toks(p_dec.draft, strs)
+	assert d_dec.starts_with('  <rect x="3.0" y="2.5" fill="#3b82f6"/>\n  <rect x="0.0" y="5.0" fill="#3b82f6"/>\n  <rect x="1.5" y="5.0"')
+}
+
+fn test_template_extrap_multiline_svg_g_translate_blocks() {
+	dmap, s2id, strs := make_grid_multiline_test_vocab()
+	te := TemplateExtrapolator{}
+
+	// 1. 1D multi-line <g transform="translate(x, y)"> blocks (4 lines each), tested mid-block!
+	mut g_toks := []u32{}
+	for i in 0 .. 2 {
+		x := i * 100
+		g_toks << encode_test_parts(['<g transform="translate(', '${x}', ', ', '0', ')">', '\n'], s2id)
+		g_toks << encode_test_parts(['  <rect width="', '80', '" height="', '80', '" fill="', '#3b82f6', '"/>', '\n'], s2id)
+		g_toks << encode_test_parts(['  <text x="', '40', '" y="', '45', '">', '${i + 1}', '</text>', '\n'], s2id)
+		g_toks << encode_test_parts(['</g>', '\n'], s2id)
+	}
+	// Mid-block partial: first line of block 3 already emitted!
+	mut g_mid := g_toks.clone()
+	g_mid << encode_test_parts(['<g transform="translate(', '200', ', ', '0', ')">', '\n', '  <rect width="'], s2id)
+	p_mid := te.propose(g_mid, &dmap, 255)
+	assert p_mid.source == 'template' && p_mid.period_len == 4 && p_mid.has_nonconst_slot
+	dec_mid := decode_test_toks(p_mid.draft, strs)
+	assert dec_mid.starts_with('80" height="80" fill="#3b82f6"/>\n  <text x="40" y="45">3</text>\n</g>\n<g transform="translate(300, 0)">')
+
+	// 2. 2D grid of multi-line <g transform="translate(x, y)"> blocks (W=3, 5 blocks -> wraps!).
+	mut g2d := []u32{}
+	for idx in 0 .. 5 {
+		x := (idx % 3) * 100
+		y := (idx / 3) * 100
+		g2d << encode_test_parts(['<g transform="translate(', '${x}', ', ', '${y}', ')">', '\n'], s2id)
+		g2d << encode_test_parts(['  <rect width="', '80', '" height="', '80', '" fill="', '#3b82f6', '"/>', '\n'], s2id)
+		g2d << encode_test_parts(['  <text x="', '40', '" y="', '45', '">', '${idx + 1}', '</text>', '\n'], s2id)
+		g2d << encode_test_parts(['</g>', '\n'], s2id)
+	}
+	p_g2d := te.propose(g2d, &dmap, 511)
+	assert p_g2d.source == 'template' && p_g2d.period_len == 3 && p_g2d.has_nonconst_slot
+	dec_g2d := decode_test_toks(p_g2d.draft, strs)
+	assert dec_g2d.starts_with('<g transform="translate(200, 100)">\n  <rect width="80" height="80" fill="#3b82f6"/>\n  <text x="40" y="45">6</text>\n</g>\n<g transform="translate(0, 200)">')
+}
+
+fn test_template_extrap_multiline_html_cards_deterministic_and_wildcard() {
+	dmap, s2id, strs := make_grid_multiline_test_vocab()
+	te := TemplateExtrapolator{}
+
+	// 1. Fully deterministic multi-line HTML <div class="card"> (mid-block after line 1).
+	mut det_cards := []u32{}
+	for i in 1 .. 3 {
+		det_cards << encode_test_parts(['<div class="card" id="card-', '${i}', '">', '\n'], s2id)
+		det_cards << encode_test_parts(['  <h', '3', '>', 'Metric ', '${i}', '</h', '3', '>', '\n'], s2id)
+		det_cards << encode_test_parts(['  <p class="val">', '${i * 100}', '</p>', '\n'], s2id)
+		det_cards << encode_test_parts(['</div>', '\n'], s2id)
+	}
+	mut det_mid := det_cards.clone()
+	det_mid << encode_test_parts(['<div class="card" id="card-', '3', '">', '\n'], s2id)
+	p_det := te.propose(det_mid, &dmap, 255)
+	assert p_det.source == 'template' && p_det.period_len == 4 && p_det.has_nonconst_slot
+	dec_det := decode_test_toks(p_det.draft, strs)
+	assert dec_det.starts_with('  <h3>Metric 3</h3>\n  <p class="val">300</p>\n</div>\n<div class="card" id="card-4">\n  <h3>Metric 4</h3>\n  <p class="val">400</p>\n</div>\n')
+
+	// 2. Multi-line HTML <div class="card"> with varying inner text wildcard (Alpha / Beta).
+	mut wc_cards := []u32{}
+	titles := ['Alpha', 'Beta']
+	for i in 0 .. 2 {
+		wc_cards << encode_test_parts(['<div class="card" id="card-', '${i + 1}', '">', '\n'], s2id)
+		wc_cards << encode_test_parts(['  <h', '3', '>', titles[i], '</h', '3', '>', '\n'], s2id)
+		wc_cards << encode_test_parts(['  <p class="val">', '${(i + 1) * 100}', '</p>', '\n'], s2id)
+		wc_cards << encode_test_parts(['</div>', '\n'], s2id)
+	}
+	// At block boundary: extrapolates card-3 prefix and stops cleanly right before varying title!
+	p_wc := te.propose(wc_cards, &dmap, 127)
+	assert p_wc.source == 'wildcard' && p_wc.period_len == 4 && p_wc.has_nonconst_slot
+	assert decode_test_toks(p_wc.draft, strs) == '<div class="card" id="card-3">\n  <h3>'
+
+	// Mid-block after varying title Gamma + '</h': bridges through <p class="val">300</p> into card-4!
+	mut wc_mid := wc_cards.clone()
+	wc_mid << encode_test_parts(['<div class="card" id="card-', '3', '">', '\n'], s2id)
+	wc_mid << encode_test_parts(['  <h', '3', '>', 'Gamma', '</h'], s2id)
+	p_wc_mid := te.propose(wc_mid, &dmap, 127)
+	assert p_wc_mid.source == 'wildcard' && p_wc_mid.period_len == 4
+	assert decode_test_toks(p_wc_mid.draft, strs) == '3>\n  <p class="val">300</p>\n</div>\n<div class="card" id="card-4">\n  <h3>'
+
+	// 3. 3-token BPE closing tag split (['</', 'section', '>']) on multi-line <section> blocks.
+	mut sec_toks := []u32{}
+	for i in 1 .. 3 {
+		sec_toks << encode_test_parts(['<section id="s-', '${i}', '">', '\n'], s2id)
+		sec_toks << encode_test_parts(['  <p class="val">', '${i * 10}', '</p>', '\n'], s2id)
+		sec_toks << encode_test_parts(['</', 'section', '>', '\n'], s2id)
+	}
+	sec_toks << encode_test_parts(['<section id="s-', '3', '">', '\n'], s2id)
+	p_sec := te.propose(sec_toks, &dmap, 127)
+	assert p_sec.source == 'template' && p_sec.period_len == 3 && p_sec.has_nonconst_slot
+	assert decode_test_toks(p_sec.draft, strs).starts_with('  <p class="val">30</p>\n</section>\n<section id="s-4">')
+}

@@ -5,7 +5,7 @@ namespace {
 static __device__ int g_ple_slot_mode = 0;
 static __device__ int g_ple_slot0 = 0;
 
-__global__ void ple_inject_f32_kernel(
+__global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
     float* __restrict__ streams_f32,
     const half* __restrict__ key_f16,
     const half* __restrict__ val_f16,
@@ -47,6 +47,7 @@ __global__ void ple_inject_f32_kernel(
                          (!norm_query_w || (((uintptr_t)norm_query_w) & 7) == 0) &&
                          (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0);
     const int vec_dim = hidden_dim >> 2;
+    const bool reg_cache_ok = vec4_ok && (vec_dim <= (int)blockDim.x * 3);
 
     for (int r = r_start; r < r_end; ++r) {
         int slot = 0;
@@ -59,6 +60,150 @@ __global__ void ple_inject_f32_kernel(
         int64_t s_base = (int64_t)r * hc_hidden + base;
         int64_t k_base = (int64_t)r * hc_hidden + base;
         int64_t v_base = (int64_t)r * hidden_dim;
+
+        if (reg_cache_ok) {
+            float4* s4 = reinterpret_cast<float4*>(streams_f32 + s_base);
+            const half* kp = key_f16 + k_base;
+            const half* vp = val_f16 + v_base;
+            const half* nkp = norm_key_w ? (norm_key_w + base) : nullptr;
+            const half* nqp = norm_query_w ? (norm_query_w + base) : nullptr;
+            const half* ncp = norm_conv_w ? (norm_conv_w + base) : nullptr;
+            float4 reg_q[3];
+            float4 reg_k[3];
+
+            float lsq_k = 0.0f, lsq_q = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                int d4 = tid + i * (int)blockDim.x;
+                if (d4 < vec_dim) {
+                    float4 kv = load_half4_as_float4(kp + (d4 << 2));
+                    float4 qv = s4[d4];
+                    reg_k[i] = kv;
+                    reg_q[i] = qv;
+                    lsq_k = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, fmaf(kv.w, kv.w, lsq_k))));
+                    lsq_q = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, fmaf(qv.w, qv.w, lsq_q))));
+                }
+            }
+            float inv_k = rsqrtf(gr_block_sum(lsq_k, sh_warps, num_warps) / (float)hidden_dim + eps);
+            float inv_q = rsqrtf(gr_block_sum(lsq_q, sh_warps, num_warps) / (float)hidden_dim + eps);
+
+            float ldot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                int d4 = tid + i * (int)blockDim.x;
+                if (d4 < vec_dim) {
+                    float4 kv = reg_k[i];
+                    float4 qv = reg_q[i];
+                    float4 nkw = nkp ? load_half4_as_float4(nkp + (d4 << 2)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    float4 nqw = nqp ? load_half4_as_float4(nqp + (d4 << 2)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    ldot = fmaf(qv.x * inv_q * (1.0f + nqw.x), kv.x * inv_k * (1.0f + nkw.x), ldot);
+                    ldot = fmaf(qv.y * inv_q * (1.0f + nqw.y), kv.y * inv_k * (1.0f + nkw.y), ldot);
+                    ldot = fmaf(qv.z * inv_q * (1.0f + nqw.z), kv.z * inv_k * (1.0f + nkw.z), ldot);
+                    ldot = fmaf(qv.w * inv_q * (1.0f + nqw.w), kv.w * inv_k * (1.0f + nkw.w), ldot);
+                }
+            }
+            float dot = gr_block_sum(ldot, sh_warps, num_warps);
+            float g = dot * gate_scale;
+            float ag = fmaxf(fabsf(g), 1e-6f);
+            float ss = (g > 0.0f) ? sqrtf(ag) : ((g < 0.0f) ? -sqrtf(ag) : 0.0f);
+            float sig = 1.0f / (1.0f + expf(-ss));
+
+            float4 reg_v[3];
+            float lsq_c = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                int d4 = tid + i * (int)blockDim.x;
+                if (d4 < vec_dim) {
+                    float4 vv = load_half4_as_float4(vp + (d4 << 2));
+                    reg_v[i] = vv;
+                    float4 gv = make_float4(sig * vv.x, sig * vv.y, sig * vv.z, sig * vv.w);
+                    reg_q[i].x += gv.x;
+                    reg_q[i].y += gv.y;
+                    reg_q[i].z += gv.z;
+                    reg_q[i].w += gv.w;
+                    lsq_c = fmaf(gv.x, gv.x, fmaf(gv.y, gv.y, fmaf(gv.z, gv.z, fmaf(gv.w, gv.w, lsq_c))));
+                }
+            }
+            float inv_c = rsqrtf(gr_block_sum(lsq_c, sh_warps, num_warps) / (float)hidden_dim + eps);
+
+            if (conv1d_w && conv_k > 0) {
+                float scale = sig * inv_c;
+                if ((!conv_state || win == 0) && conv_k == 1 && (((uintptr_t)conv1d_w) & 7) == 0) {
+                    const half* cwp = conv1d_w + base;
+                    #pragma unroll
+                    for (int i = 0; i < 3; ++i) {
+                        int d4 = tid + i * (int)blockDim.x;
+                        if (d4 < vec_dim) {
+                            float4 vv = reg_v[i];
+                            float4 ncw = ncp ? load_half4_as_float4(ncp + (d4 << 2)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            float4 cw = load_half4_as_float4(cwp + (d4 << 2));
+                            float c0 = vv.x * scale * (1.0f + ncw.x) * cw.x;
+                            float c1 = vv.y * scale * (1.0f + ncw.y) * cw.y;
+                            float c2 = vv.z * scale * (1.0f + ncw.z) * cw.z;
+                            float c3 = vv.w * scale * (1.0f + ncw.w) * cw.w;
+                            reg_q[i].x += c0 / (1.0f + expf(-c0));
+                            reg_q[i].y += c1 / (1.0f + expf(-c1));
+                            reg_q[i].z += c2 / (1.0f + expf(-c2));
+                            reg_q[i].w += c3 / (1.0f + expf(-c3));
+                            s4[d4] = reg_q[i];
+                        }
+                    }
+                } else {
+                    int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
+                    #pragma unroll
+                    for (int i = 0; i < 3; ++i) {
+                        int d4 = tid + i * (int)blockDim.x;
+                        if (d4 < vec_dim) {
+                            float4 vv = reg_v[i];
+                            float4 ncw = ncp ? load_half4_as_float4(ncp + (d4 << 2)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            float gnv[4] = {
+                                vv.x * scale * (1.0f + ncw.x),
+                                vv.y * scale * (1.0f + ncw.y),
+                                vv.z * scale * (1.0f + ncw.z),
+                                vv.w * scale * (1.0f + ncw.w)
+                            };
+                            float silu_v[4];
+                            for (int lane4 = 0; lane4 < 4; ++lane4) {
+                                int d = (d4 << 2) + lane4;
+                                int c = base + d;
+                                float gn = gnv[lane4];
+                                float conv_sum = gn * __half2float(conv1d_w[(int64_t)c * conv_k + (conv_k - 1)]);
+                                if (conv_state && win > 0) {
+                                    for (int tap = 0; tap < conv_k - 1; ++tap) {
+                                        int hist_t = win - (conv_k - 1 - tap) * dilation;
+                                        if (hist_t >= 0 && hist_t < win) {
+                                            float hv = conv_state[slot_st_base + (int64_t)hist_t * hc_hidden + d];
+                                            conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
+                                        }
+                                    }
+                                    for (int t = 0; t < win - 1; ++t) {
+                                        conv_state[slot_st_base + (int64_t)t * hc_hidden + d] =
+                                            conv_state[slot_st_base + (int64_t)(t + 1) * hc_hidden + d];
+                                    }
+                                    conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
+                                }
+                                silu_v[lane4] = conv_sum / (1.0f + expf(-conv_sum));
+                            }
+                            reg_q[i].x += silu_v[0];
+                            reg_q[i].y += silu_v[1];
+                            reg_q[i].z += silu_v[2];
+                            reg_q[i].w += silu_v[3];
+                            s4[d4] = reg_q[i];
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 3; ++i) {
+                    int d4 = tid + i * (int)blockDim.x;
+                    if (d4 < vec_dim) {
+                        s4[d4] = reg_q[i];
+                    }
+                }
+            }
+            __syncthreads();
+            continue;
+        }
 
         float lsq_k = 0.0f, lsq_q = 0.0f;
         if (vec4_ok) {
@@ -212,6 +357,25 @@ __global__ void ple_inject_gate_gn_kernel(
 
     int tid = (int)threadIdx.x;
     int num_warps = (blockDim.x + 31) >> 5;
+    int hc_hidden = hc_mult * hidden_dim;
+    int base = h * hidden_dim;
+    int64_t s_base = (int64_t)r * hc_hidden + base;
+    int64_t k_base = (int64_t)r * hc_hidden + base;
+    int64_t v_base = (int64_t)r * hidden_dim;
+    float gate_scale = rsqrtf((float)hidden_dim);
+
+    const bool vec4_ok = ((hidden_dim & 3) == 0) &&
+                         ((((uintptr_t)streams_f32) & 15) == 0) &&
+                         ((((uintptr_t)gn_buf) & 15) == 0) &&
+                         ((((uintptr_t)key_f16) & 7) == 0) &&
+                         ((((uintptr_t)val_f16) & 7) == 0) &&
+                         (!norm_key_w || (((uintptr_t)norm_key_w) & 7) == 0) &&
+                         (!norm_query_w || (((uintptr_t)norm_query_w) & 7) == 0) &&
+                         (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0);
+    const int vec_dim = hidden_dim >> 2;
+    const bool reg_cache_ok = vec4_ok && (vec_dim <= (int)blockDim.x * 3);
+
+    gr_pdl_wait();
 
     // Classify slot layout across all rows: 0 = single slot, 1 = pairwise distinct, 2 = mixed.
     if (h == 0 && r == 0 && tid == 0) {
@@ -251,22 +415,91 @@ __global__ void ple_inject_gate_gn_kernel(
         g_ple_slot_mode = mode;
     }
 
-    int hc_hidden = hc_mult * hidden_dim;
-    int base = h * hidden_dim;
-    int64_t s_base = (int64_t)r * hc_hidden + base;
-    int64_t k_base = (int64_t)r * hc_hidden + base;
-    int64_t v_base = (int64_t)r * hidden_dim;
-    float gate_scale = rsqrtf((float)hidden_dim);
+    if (reg_cache_ok) {
+        float4* s4 = reinterpret_cast<float4*>(streams_f32 + s_base);
+        float4* gn4 = reinterpret_cast<float4*>(gn_buf + s_base);
+        const half* kp = key_f16 + k_base;
+        const half* vp = val_f16 + v_base;
+        const half* nkp = norm_key_w ? (norm_key_w + base) : nullptr;
+        const half* nqp = norm_query_w ? (norm_query_w + base) : nullptr;
+        const half* ncp = norm_conv_w ? (norm_conv_w + base) : nullptr;
+        float4 reg_q[3];
+        float4 reg_k[3];
 
-    const bool vec4_ok = ((hidden_dim & 3) == 0) &&
-                         ((((uintptr_t)streams_f32) & 15) == 0) &&
-                         ((((uintptr_t)gn_buf) & 15) == 0) &&
-                         ((((uintptr_t)key_f16) & 7) == 0) &&
-                         ((((uintptr_t)val_f16) & 7) == 0) &&
-                         (!norm_key_w || (((uintptr_t)norm_key_w) & 7) == 0) &&
-                         (!norm_query_w || (((uintptr_t)norm_query_w) & 7) == 0) &&
-                         (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0);
-    const int vec_dim = hidden_dim >> 2;
+        float lsq_k = 0.0f, lsq_q = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                float4 kv = load_half4_as_float4(kp + (d4 << 2));
+                float4 qv = s4[d4];
+                reg_k[i] = kv;
+                reg_q[i] = qv;
+                lsq_k = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, fmaf(kv.w, kv.w, lsq_k))));
+                lsq_q = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, fmaf(qv.w, qv.w, lsq_q))));
+            }
+        }
+        float inv_k = rsqrtf(gr_block_sum(lsq_k, sh_warps, num_warps) / (float)hidden_dim + eps);
+        float inv_q = rsqrtf(gr_block_sum(lsq_q, sh_warps, num_warps) / (float)hidden_dim + eps);
+
+        float ldot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                float4 kv = reg_k[i];
+                float4 qv = reg_q[i];
+                float4 nkw = nkp ? load_half4_as_float4(nkp + (d4 << 2)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 nqw = nqp ? load_half4_as_float4(nqp + (d4 << 2)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                ldot = fmaf(qv.x * inv_q * (1.0f + nqw.x), kv.x * inv_k * (1.0f + nkw.x), ldot);
+                ldot = fmaf(qv.y * inv_q * (1.0f + nqw.y), kv.y * inv_k * (1.0f + nkw.y), ldot);
+                ldot = fmaf(qv.z * inv_q * (1.0f + nqw.z), kv.z * inv_k * (1.0f + nkw.z), ldot);
+                ldot = fmaf(qv.w * inv_q * (1.0f + nqw.w), kv.w * inv_k * (1.0f + nkw.w), ldot);
+            }
+        }
+        float dot = gr_block_sum(ldot, sh_warps, num_warps);
+        float g = dot * gate_scale;
+        float ag = fmaxf(fabsf(g), 1e-6f);
+        float ss = (g > 0.0f) ? sqrtf(ag) : ((g < 0.0f) ? -sqrtf(ag) : 0.0f);
+        float sig = 1.0f / (1.0f + expf(-ss));
+
+        float4 reg_v[3];
+        float lsq_c = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                float4 vv = load_half4_as_float4(vp + (d4 << 2));
+                reg_v[i] = vv;
+                float4 gv = make_float4(sig * vv.x, sig * vv.y, sig * vv.z, sig * vv.w);
+                reg_q[i].x += gv.x;
+                reg_q[i].y += gv.y;
+                reg_q[i].z += gv.z;
+                reg_q[i].w += gv.w;
+                s4[d4] = reg_q[i];
+                lsq_c = fmaf(gv.x, gv.x, fmaf(gv.y, gv.y, fmaf(gv.z, gv.z, fmaf(gv.w, gv.w, lsq_c))));
+            }
+        }
+        float inv_c = rsqrtf(gr_block_sum(lsq_c, sh_warps, num_warps) / (float)hidden_dim + eps);
+
+        float scale = sig * inv_c;
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                float4 vv = reg_v[i];
+                float4 ncw = ncp ? load_half4_as_float4(ncp + (d4 << 2)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float4 gn;
+                gn.x = vv.x * scale * (1.0f + ncw.x);
+                gn.y = vv.y * scale * (1.0f + ncw.y);
+                gn.z = vv.z * scale * (1.0f + ncw.z);
+                gn.w = vv.w * scale * (1.0f + ncw.w);
+                gn4[d4] = gn;
+            }
+        }
+        gr_pdl_trigger();
+        return;
+    }
 
     float lsq_k = 0.0f, lsq_q = 0.0f;
     if (vec4_ok) {
@@ -366,6 +599,7 @@ __global__ void ple_inject_gate_gn_kernel(
             gn_buf[s_base + d] = __half2float(val_f16[v_base + d]) * scale * ncw;
         }
     }
+    gr_pdl_trigger();
 }
 
 __global__ void ple_conv1d_parallel_kernel(
@@ -381,9 +615,6 @@ __global__ void ple_conv1d_parallel_kernel(
     int32_t dilation,
     int32_t max_slots)
 {
-    int mode = g_ple_slot_mode;
-    if (mode == 2) return;
-
     int h = (int)blockIdx.x;
     int r = (int)blockIdx.y;
     if (h >= hc_mult || r >= rows) return;
@@ -393,6 +624,14 @@ __global__ void ple_conv1d_parallel_kernel(
     int base = h * hidden_dim;
     int win = (conv_k - 1) * dilation;
     int64_t s_base = (int64_t)r * hc_hidden + base;
+
+    gr_pdl_wait();
+
+    int mode = g_ple_slot_mode;
+    if (mode == 2) {
+        gr_pdl_trigger();
+        return;
+    }
 
     if (mode == 0) {
         int slot = g_ple_slot0;
@@ -484,6 +723,7 @@ __global__ void ple_conv1d_parallel_kernel(
             streams_f32[s_base + d] += conv_sum / (1.0f + expf(-conv_sum));
         }
     }
+    gr_pdl_trigger();
 }
 
 __global__ void ple_update_conv_state_kernel(
@@ -499,9 +739,6 @@ __global__ void ple_update_conv_state_kernel(
     int32_t dilation,
     int32_t max_slots)
 {
-    int mode = g_ple_slot_mode;
-    if (mode == 1) return;
-
     int h = (int)blockIdx.x;
     if (h >= hc_mult) return;
 
@@ -509,6 +746,14 @@ __global__ void ple_update_conv_state_kernel(
     int hc_hidden = hc_mult * hidden_dim;
     int base = h * hidden_dim;
     int win = (conv_k - 1) * dilation;
+
+    gr_pdl_wait();
+
+    int mode = g_ple_slot_mode;
+    if (mode == 1) {
+        gr_pdl_trigger();
+        return;
+    }
 
     if (mode == 0) {
         int slot = g_ple_slot0;
@@ -569,6 +814,7 @@ __global__ void ple_update_conv_state_kernel(
             __syncthreads();
         }
     }
+    gr_pdl_trigger();
 }
 
 }  // namespace
@@ -602,22 +848,27 @@ static es_status_t es_ple_inject_impl(
         float* gn_buf = reinterpret_cast<float*>(gr_ensure_workspace_locked(ws, gn_bytes, cu_stream));
         if (gn_buf) {
             dim3 par_grid((unsigned)hc_mult, (unsigned)rows, 1u);
-            ple_inject_gate_gn_kernel<<<par_grid, (unsigned)threads, 0, cu_stream>>>(
-                streams_f32, (const half*)key_f16, (const half*)val_f16,
-                (const half*)norm_key_w, (const half*)norm_query_w, (const half*)norm_conv_w,
-                gn_buf, d_slots, fixed_slot, rows, hidden_dim, hc_mult, max_slots, eps);
-            if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+            if (launch_kernel_pdl(
+                    ple_inject_gate_gn_kernel, par_grid, dim3((unsigned)threads), 0, cu_stream,
+                    streams_f32, (const half*)key_f16, (const half*)val_f16,
+                    (const half*)norm_key_w, (const half*)norm_query_w, (const half*)norm_conv_w,
+                    gn_buf, d_slots, fixed_slot, rows, hidden_dim, hc_mult, max_slots, eps) != cudaSuccess) {
+                return ES_ERR_CUDA;
+            }
 
-            ple_conv1d_parallel_kernel<<<par_grid, (unsigned)threads, 0, cu_stream>>>(
-                streams_f32, gn_buf, (const half*)conv1d_w, conv_state, d_slots,
-                rows, hidden_dim, hc_mult, conv_k, dilation, max_slots);
-            if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+            if (launch_kernel_pdl(
+                    ple_conv1d_parallel_kernel, par_grid, dim3((unsigned)threads), 0, cu_stream,
+                    streams_f32, gn_buf, (const half*)conv1d_w, conv_state, d_slots,
+                    rows, hidden_dim, hc_mult, conv_k, dilation, max_slots) != cudaSuccess) {
+                return ES_ERR_CUDA;
+            }
 
             dim3 upd_grid((unsigned)hc_mult, 1u, 1u);
-            ple_update_conv_state_kernel<<<upd_grid, (unsigned)threads, 0, cu_stream>>>(
-                streams_f32, gn_buf, (const half*)conv1d_w, conv_state, d_slots,
-                rows, hidden_dim, hc_mult, conv_k, dilation, max_slots);
-            return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+            return launch_kernel_pdl(
+                       ple_update_conv_state_kernel, upd_grid, dim3((unsigned)threads), 0, cu_stream,
+                       streams_f32, gn_buf, (const half*)conv1d_w, conv_state, d_slots,
+                       rows, hidden_dim, hc_mult, conv_k, dilation, max_slots) == cudaSuccess
+                       ? ES_OK : ES_ERR_CUDA;
         }
     }
 

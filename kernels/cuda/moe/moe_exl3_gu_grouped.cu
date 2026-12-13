@@ -14,6 +14,23 @@ __device__ __forceinline__ void moe_ldmatrix_x2(
     );
 }
 
+template <int cb>
+__device__ __noinline__ uint4 moe_decode_tile_dyn_u4(
+    int bits,
+    const uint32_t* __restrict__ tp,
+    uint32_t* sh_tile_warp,
+    int lane)
+{
+    half2 f0[2], f1[2];
+    moe_decode_tile_dyn<cb>(bits, tp, sh_tile_warp, lane, f0, f1);
+    uint4 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&f0[0]);
+    out.y = *reinterpret_cast<const uint32_t*>(&f0[1]);
+    out.z = *reinterpret_cast<const uint32_t*>(&f1[0]);
+    out.w = *reinterpret_cast<const uint32_t*>(&f1[1]);
+    return out;
+}
+
 struct GuSplitKScratch {
     float* partials = nullptr;
     size_t cap_floats = 0;
@@ -243,7 +260,7 @@ void moe_gu_grouped_splitk_finalize_kernel(
 }
 
 template <int bits, int cb, int TM>
-__global__ __launch_bounds__(256, (bits == 0 || bits > 5) ? 1 : 2)
+__global__ __launch_bounds__(256, (TM == 8) ? 3 : ((bits == 0 || bits > 5) ? 1 : 2))
 void moe_exl3_gate_up_swiglu_grouped_kernel(
     const half* __restrict__ hidden_f16,
     const int32_t* __restrict__ sorted_pairs,
@@ -312,6 +329,12 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
 
     __shared__ int32_t sh_pair[TM];
     __shared__ int32_t sh_row[TM];
+    [[maybe_unused]] __shared__ const uint32_t* sh_g_trellis;
+    [[maybe_unused]] __shared__ const uint32_t* sh_u_trellis;
+    [[maybe_unused]] __shared__ const half* sh_g_suh;
+    [[maybe_unused]] __shared__ const half* sh_u_suh;
+    [[maybe_unused]] __shared__ int32_t sh_eid;
+    [[maybe_unused]] __shared__ int32_t sh_bpw[2];
     [[maybe_unused]] __shared__ uint32_t sh_tile[(bits == 0 || bits > 5) ? 8 : 1][(bits == 0 || bits > 5) ? 64 : 1];
 
     [[maybe_unused]] const bool lane_in = (TILE_U32 >= 32 || lane < TILE_U32);
@@ -333,14 +356,27 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             sh_pair[threadIdx.x] = p;
             sh_row[threadIdx.x] = p / top_k;
         }
+        if constexpr (SWAP_AB) {
+            if (threadIdx.x == 0) {
+                sh_eid = eid;
+                sh_g_trellis = (const uint32_t*)d_gate_trellis[eid];
+                sh_u_trellis = (const uint32_t*)d_up_trellis[eid];
+                sh_g_suh = d_gate_suh ? (const half*)d_gate_suh[eid] : nullptr;
+                sh_u_suh = d_up_suh ? (const half*)d_up_suh[eid] : nullptr;
+                if constexpr (bits == 0) {
+                    sh_bpw[0] = (int32_t)d_gate_bpw[eid];
+                    sh_bpw[1] = (int32_t)d_up_bpw[eid];
+                }
+            }
+        }
         __syncthreads();
 
-        const uint32_t* g_trellis = (const uint32_t*)d_gate_trellis[eid];
-        const half* g_suh = d_gate_suh ? (const half*)d_gate_suh[eid] : nullptr;
-        const half* g_svh = d_gate_svh ? (const half*)d_gate_svh[eid] : nullptr;
-        const uint32_t* u_trellis = (const uint32_t*)d_up_trellis[eid];
-        const half* u_suh = d_up_suh ? (const half*)d_up_suh[eid] : nullptr;
-        const half* u_svh = d_up_svh ? (const half*)d_up_svh[eid] : nullptr;
+        [[maybe_unused]] const uint32_t* g_trellis_reg = SWAP_AB ? nullptr : (const uint32_t*)d_gate_trellis[eid];
+        [[maybe_unused]] const half* g_suh_reg = SWAP_AB ? nullptr : (d_gate_suh ? (const half*)d_gate_suh[eid] : nullptr);
+        [[maybe_unused]] const half* g_svh_reg = SWAP_AB ? nullptr : (d_gate_svh ? (const half*)d_gate_svh[eid] : nullptr);
+        [[maybe_unused]] const uint32_t* u_trellis_reg = SWAP_AB ? nullptr : (const uint32_t*)d_up_trellis[eid];
+        [[maybe_unused]] const half* u_suh_reg = SWAP_AB ? nullptr : (d_up_suh ? (const half*)d_up_suh[eid] : nullptr);
+        [[maybe_unused]] const half* u_svh_reg = SWAP_AB ? nullptr : (d_up_svh ? (const half*)d_up_svh[eid] : nullptr);
 
         float cg0[MT][4] = {};
         [[maybe_unused]] float cg1[MT][4] = {};
@@ -430,7 +466,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             }
         };
 
-        const bool two_stage = (g_suh == u_suh);
+        const bool two_stage = SWAP_AB ? (sh_g_suh == sh_u_suh) : (g_suh_reg == u_suh_reg);
         int stage = 0;
         if (ch_start < ch_end) {
             issue_load_chunk(0, ch_start * CHUNK_K);
@@ -451,6 +487,8 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
 
             uint4* cur_xg = sh_stage + stage * (TM * 16);
             uint4* cur_xu = sh_xu_buf;
+            const half* g_suh = SWAP_AB ? sh_g_suh : g_suh_reg;
+            const half* u_suh = SWAP_AB ? sh_u_suh : u_suh_reg;
 
             if (g_suh == nullptr && u_suh == nullptr) {
                 cur_xu = cur_xg;
@@ -519,7 +557,96 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     size_t tile_off = ((size_t)kt_base * ntiles + nt) * TILE_U32;
                     const size_t slice_stride = (size_t)ntiles * TILE_U32;
 
-                    if constexpr (bits >= 1 && bits <= 4) {
+                    if constexpr (SWAP_AB) {
+                        if constexpr (bits >= 1 && bits <= 4) {
+                            const uint32_t step_u32 = (uint32_t)slice_stride;
+                            const uint32_t* g_tp = sh_g_trellis + tile_off + lane;
+                            const uint32_t* u_tp = sh_u_trellis + tile_off + lane;
+                            uint32_t g_pf = lane_in ? __ldcs(g_tp) : 0u;
+                            uint32_t u_pf = lane_in ? __ldcs(u_tp) : 0u;
+                            for (int tk = 0; tk < chunk_kt; ++tk) {
+                                const uint32_t cur_g = g_pf;
+                                if (tk + 1 < chunk_kt && lane_in) {
+                                    g_tp += step_u32;
+                                    g_pf = __ldcs(g_tp);
+                                }
+                                half2 f0[2], f1[2];
+                                es_dq_shfl<bits, cb>(cur_g, lane, f0, f1);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                           cur_xg, tk, cg0, cg1);
+                                const uint32_t cur_u = u_pf;
+                                if (tk + 1 < chunk_kt && lane_in) {
+                                    u_tp += step_u32;
+                                    u_pf = __ldcs(u_tp);
+                                }
+                                es_dq_shfl<bits, cb>(cur_u, lane, f0, f1);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                           cur_xu, tk, cu0, cu1);
+                            }
+                        } else if constexpr (bits == 5) {
+                            const uint32_t step_u32 = (uint32_t)slice_stride;
+                            #pragma unroll 1
+                            for (int gu = 0; gu < 2; ++gu) {
+                                const uint32_t* tp = ((gu == 0) ? sh_g_trellis : sh_u_trellis) + tile_off;
+                                const uint4* cur_x = (gu == 0) ? cur_xg : cur_xu;
+                                for (int tk = 0; tk < chunk_kt; ++tk) {
+                                    half2 f0[2], f1[2];
+                                    const uint32_t lo0 = __ldcs(tp + lane);
+                                    const uint32_t hi0 = (lane < 8) ? __ldcs(tp + 32 + lane) : 0u;
+                                    es_dq5_shfl<cb>(lo0, hi0, lane, f0, f1);
+                                    if (gu == 0) {
+                                        mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                                   *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                                   cur_x, tk, cg0, cg1);
+                                    } else {
+                                        mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                                   *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                                   cur_x, tk, cu0, cu1);
+                                    }
+                                    tp += step_u32;
+                                }
+                            }
+                        } else if constexpr (bits > 5) {
+                            const uint32_t step_u32 = (uint32_t)slice_stride;
+                            const uint32_t* g_tp = sh_g_trellis + tile_off;
+                            const uint32_t* u_tp = sh_u_trellis + tile_off;
+                            for (int tk = 0; tk < chunk_kt; ++tk) {
+                                half2 f0[2], f1[2];
+                                moe_decode_tile<bits, cb>(g_tp, sh_tile[warp], lane, f0, f1);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                           cur_xg, tk, cg0, cg1);
+                                moe_decode_tile<bits, cb>(u_tp, sh_tile[warp], lane, f0, f1);
+                                mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0[0]), *reinterpret_cast<const uint32_t*>(&f0[1]),
+                                           *reinterpret_cast<const uint32_t*>(&f1[0]), *reinterpret_cast<const uint32_t*>(&f1[1]),
+                                           cur_xu, tk, cu0, cu1);
+                                g_tp += step_u32;
+                                u_tp += step_u32;
+                            }
+                        } else {
+                            #pragma unroll 1
+                            for (int gu = 0; gu < 2; ++gu) {
+                                const int bpw = sh_bpw[gu];
+                                const uint32_t* tp = ((gu == 0) ? sh_g_trellis : sh_u_trellis) +
+                                                     ((size_t)kt_base * ntiles + nt) * (size_t)(8 * bpw);
+                                const uint4* cur_x = (gu == 0 || two_stage) ? (sh_stage + stage * (TM * 16)) : sh_xu_buf;
+                                for (int tk = 0; tk < chunk_kt; ++tk) {
+                                    const uint4 w = moe_decode_tile_dyn_u4<cb>(bpw, tp, sh_tile[warp], lane);
+                                    if (gu == 0) {
+                                        mma_mt_k16(w.x, w.y, w.z, w.w, cur_x, tk, cg0, cg1);
+                                    } else {
+                                        mma_mt_k16(w.x, w.y, w.z, w.w, cur_x, tk, cu0, cu1);
+                                    }
+                                    tp += (uint32_t)(ntiles * 8 * bpw);
+                                }
+                            }
+                        }
+                    } else {
+                        const uint32_t* g_trellis = g_trellis_reg;
+                        const uint32_t* u_trellis = u_trellis_reg;
+                        if constexpr (bits >= 1 && bits <= 4) {
                         uint32_t g_pf0 = 0u, g_pf1 = 0u, u_pf0 = 0u, u_pf1 = 0u;
                         if (lane_in) {
                             g_pf0 = __ldcs(g_trellis + tile_off + lane);
@@ -676,6 +803,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                 u_tile_off += u_slice_stride;
                             }
                         }
+                        }
                     }
                 }
             }
@@ -688,6 +816,8 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
         }
 
         // Epilogue: finalize 8 tokens in parallel across all 8 warps.
+        const half* g_svh = SWAP_AB ? (d_gate_svh ? (const half*)d_gate_svh[sh_eid] : nullptr) : g_svh_reg;
+        const half* u_svh = SWAP_AB ? (d_up_svh ? (const half*)d_up_svh[sh_eid] : nullptr) : u_svh_reg;
         [[maybe_unused]] int c0 = warp * 16 + kl * 2;
         constexpr int N_BLK = TM / 8;
         for (int blk = 0; blk < N_BLK; ++blk) {

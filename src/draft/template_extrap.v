@@ -39,6 +39,7 @@ pub:
 	inline_after_delims   []u32
 	inline_before_delims  []u32
 	wildcard_close_delims []u32
+	block_close_kinds     map[u32]u8
 	ready                 bool
 }
 
@@ -228,6 +229,7 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 		inline_after_delims:   inline_after
 		inline_before_delims:  inline_before
 		wildcard_close_delims: wildcard_close
+		block_close_kinds:     build_block_close_kinds(vocab_strs)
 		ready:                 all_digits_ok
 	}
 }
@@ -1444,13 +1446,17 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 		return TemplateProposal{}
 	}
 	lines, cur_partial := split_trailing_lines(tokens, dmap.newline_tok)
-	nl_prop := evaluate_chunks(lines, cur_partial, dmap, eff_cap, false)
+	nl_prop := evaluate_chunks_with_grid(lines, cur_partial, dmap, eff_cap, false)
 	if nl_prop.draft.len >= 6 {
 		return nl_prop
 	}
+	ml_prop := evaluate_multiline_blocks(lines, cur_partial, dmap, eff_cap)
+	if ml_prop.draft.len >= 4 {
+		return ml_prop
+	}
 	for dt in dmap.inline_after_delims {
 		chunks, partial := split_trailing_by_delim(tokens, dt, false)
-		ip := evaluate_chunks(chunks, partial, dmap, eff_cap, true)
+		ip := evaluate_chunks_with_grid(chunks, partial, dmap, eff_cap, true)
 		if ip.draft.len >= 4 {
 			return ip
 		}

@@ -455,6 +455,7 @@ int main(int argc, char** argv) {
         run_fused_int8_verify_case(r, 2048, 256, args, fails);
     }
     run_fused_int8_verify_case(4, 2560, 256, args, fails);
+    run_fused_int8_verify_case(15, 2560, 256, args, fails);
 
     if (fails != 0) {
         std::fprintf(stderr, "FAILED: %d cases\n", fails);
