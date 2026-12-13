@@ -873,47 +873,26 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 			hex_ok[h] = true
 			continue
 		}
-		for pc in [2, 3, 4] {
-			if k < pc + 1 {
-				continue
-			}
-			mut cyc_ok := true
-			for ci in pc .. k {
-				if chrono[ci].slots.hex_runs[h] != chrono[ci - pc].slots.hex_runs[h] {
-					cyc_ok = false
-					break
-				}
-			}
-			if cyc_ok {
-				hex_ok[h], hex_cycle[h], has_nonconst = true, pc, true
-				break
-			}
+		mut h_seqs := [][]u32{cap: k}
+		for ci in 0 .. k {
+			h_seqs << chrono[ci].slots.hex_runs[h]
+		}
+		pc := detect_suffix_cycle_period(h_seqs, [2, 3, 4], false)
+		if pc > 0 {
+			hex_ok[h], hex_cycle[h], has_nonconst = true, pc, true
 		}
 	}
 	n_gaps := segments.len - 1
 	mut gap_ok := []bool{len: n_gaps}
 	mut gap_cycle := []int{len: n_gaps}
 	for g in 0 .. n_gaps {
-		if chrono[0].gaps[g].len == 0 {
-			continue
+		mut g_seqs := [][]u32{cap: k}
+		for ci in 0 .. k {
+			g_seqs << chrono[ci].gaps[g]
 		}
-		for pc in [2, 3, 4] {
-			if k < pc + 1 {
-				continue
-			}
-			mut cyc_ok := true
-			for ci in pc .. k {
-				if chrono[ci].gaps[g] != chrono[ci - pc].gaps[g] || chrono[ci].gaps[g].len == 0 {
-					cyc_ok = false
-					break
-				}
-			}
-			if cyc_ok {
-				gap_ok[g] = true
-				gap_cycle[g] = pc
-				has_nonconst = true
-				break
-			}
+		pc := detect_suffix_cycle_period(g_seqs, [2, 3, 4], true)
+		if pc > 0 {
+			gap_ok[g], gap_cycle[g], has_nonconst = true, pc, true
 		}
 	}
 	mut all_ok := true
@@ -956,7 +935,8 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 						}
 						fi_idx++
 					} else if tok == tpl_hex_sentinel {
-						out << chrono[(k + fi) % hex_cycle[hi]].slots.hex_runs[hi]
+						hpc := hex_cycle[hi]
+						out << chrono[k - hpc + (fi % hpc)].slots.hex_runs[hi]
 						hi++
 					} else {
 						out << tok
@@ -969,7 +949,8 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 					break
 				}
 				if m < n_gaps {
-					out << chrono[(k + fi) % gap_cycle[m]].gaps[m]
+					gpc := gap_cycle[m]
+					out << chrono[k - gpc + (fi % gpc)].gaps[m]
 					if out.len >= target_len {
 						break
 					}
@@ -1051,7 +1032,8 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 						hi++
 						continue
 					}
-					cur_buf << chrono[(k + fi) % hex_cycle[hi]].slots.hex_runs[hi]
+					hpc := hex_cycle[hi]
+					cur_buf << chrono[k - hpc + (fi % hpc)].slots.hex_runs[hi]
 					hi++
 				} else {
 					cur_buf << tok
@@ -1059,7 +1041,8 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 			}
 			if m < n_gaps {
 				if cur_ok && gap_ok[m] {
-					cur_buf << chrono[(k + fi) % gap_cycle[m]].gaps[m]
+					gpc := gap_cycle[m]
+					cur_buf << chrono[k - gpc + (fi % gpc)].gaps[m]
 				} else {
 					runs << cur_buf.clone()
 					rcomplete << cur_ok

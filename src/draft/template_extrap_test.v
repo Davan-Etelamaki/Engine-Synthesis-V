@@ -1657,3 +1657,170 @@ fn test_r20_w1_full_10x8_grid_svg_80_rects_hits_le_6() {
 	assert te_p.propose(prose, &dmap, 63).draft.len == 0
 	assert te_p.try_propose_over_replay(prose, &dmap, prose[..3], prose[..8], true, 0, 511).len == 0
 }
+
+fn test_r20_typo_poisoning_grid_and_json_cycle_regression() {
+	mut strs := []string{len: 200, init: ''}
+	mut s2id := map[string]u32{}
+	mut next_id := u32(1)
+	for d in 0 .. 10 {
+		s := '${d}'
+		strs[next_id] = s
+		s2id[s] = next_id
+		next_id++
+	}
+	fixed := [
+		'<', 'svg', ' viewBox', '="', ' ', '">\n', 'rect', ' x', ' y', '"', ' width="90"',
+		' height="90"', ' fill="#', '4f46e5', '4f26e5', '" />\n', '\n',
+		'[\n', '{"id": ', ', "code": "ITEM-', '", "score": ', ', "active": ', ', "tier": "',
+		'"},\n', 'true', 'false', 'ok', 'warn', 'err',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog.',
+	]
+	for s in fixed {
+		strs[next_id] = s
+		s2id[s] = next_id
+		next_id++
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready
+
+	// 1. Exact 10x8 SVG grid with single-char typo fill="#4f26e5" on Row 1 Col 0 (idx 10).
+	mut grid := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ', '1000', ' ',
+		'800', '">\n'], s2id)
+	for idx in 0 .. 80 {
+		x := (idx % 10) * 100
+		y := (idx / 10) * 100
+		grid << encode_test_parts(['<', 'rect', ' x', '="', '${x}', '"', ' y', '="', '${y}', '"',
+			' width="90"', ' height="90"', ' fill="#', if idx == 10 { '4f26e5' } else { '4f46e5' },
+			'" />\n'], s2id)
+	}
+	mut te_g := TemplateExtrapolator{}
+	mut sam_g := new_replay_sam(8192)
+	mut sam_g_hits := u64(0)
+	mut pos := 12
+	sam_g.ingest(grid[..pos])
+	for pos < grid.len {
+		rem := grid.len - pos
+		mtp_len := if rem < 3 { rem } else { 3 }
+		mtp_cand := grid[pos..pos + mtp_len].clone()
+		sm := sam_g.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te_g.try_propose_over_replay(grid[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < grid.len && tpl_draft[acc] == grid[pos + acc] {
+				acc++
+			}
+			te_g.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= grid.len { acc + 1 } else { grid.len - pos }
+			for k in 0 .. step {
+				sam_g.extend(grid[pos + k])
+			}
+			pos += step
+		} else if used_replay {
+			sam_g_hits++
+			mut acc := 0
+			for acc < sm.draft.len && pos + acc < grid.len && sm.draft[acc] == grid[pos + acc] {
+				acc++
+			}
+			step := if pos + acc + 1 <= grid.len { acc + 1 } else { grid.len - pos }
+			for k in 0 .. step {
+				sam_g.extend(grid[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= grid.len { mtp_len } else { grid.len - pos }
+			for k in 0 .. step {
+				sam_g.extend(grid[pos + k])
+			}
+			pos += step
+		}
+	}
+	assert te_g.hits <= 8, 'expected <= 8 template hits on 10x8 SVG grid with #4f26e5 typo, got te=${te_g.hits} sam=${sam_g_hits}'
+	assert te_g.hits + sam_g_hits <= 9, 'expected <= 9 total hits on 10x8 SVG grid with #4f26e5 typo, got te=${te_g.hits} sam=${sam_g_hits}'
+	assert te_g.total_accepted > u64(grid.len * 80 / 100)
+
+	// 2. Exact JSON objects with line-6 repeated "warn" typo shifting the 3-cycle ok->warn->err.
+	tiers := ['ok', 'warn', 'err']
+	mut json_toks := encode_test_parts(['[\n'], s2id)
+	for i in 1 .. 81 {
+		score := 95 + i * 5
+		active := if i % 2 == 1 { 'true' } else { 'false' }
+		tier := if i <= 5 {
+			tiers[(i - 1) % 3]
+		} else if i == 6 {
+			'warn'
+		} else {
+			tiers[(i - 5) % 3]
+		}
+		mut parts := ['{"id": ']
+		for ch in '${i}'.bytes() {
+			parts << ch.ascii_str()
+		}
+		parts << ', "code": "ITEM-'
+		for ch in '${i}'.bytes() {
+			parts << ch.ascii_str()
+		}
+		parts << '", "score": '
+		for ch in '${score}'.bytes() {
+			parts << ch.ascii_str()
+		}
+		parts << [', "active": ', active, ', "tier": "', tier, '"},\n']
+		json_toks << encode_test_parts(parts, s2id)
+	}
+	mut te_j := TemplateExtrapolator{}
+	mut sam_j := new_replay_sam(8192)
+	mut sam_j_hits := u64(0)
+	mut jpos := 1
+	sam_j.ingest(json_toks[..jpos])
+	for jpos < json_toks.len {
+		rem := json_toks.len - jpos
+		mtp_len := if rem < 3 { rem } else { 3 }
+		mtp_cand := json_toks[jpos..jpos + mtp_len].clone()
+		sm := sam_j.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te_j.try_propose_over_replay(json_toks[..jpos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && jpos + acc < json_toks.len
+				&& tpl_draft[acc] == json_toks[jpos + acc] {
+				acc++
+			}
+			te_j.observe(tpl_draft.len, acc, 511)
+			step := if jpos + acc + 1 <= json_toks.len { acc + 1 } else { json_toks.len - jpos }
+			for k in 0 .. step {
+				sam_j.extend(json_toks[jpos + k])
+			}
+			jpos += step
+		} else if used_replay {
+			sam_j_hits++
+			mut acc := 0
+			for acc < sm.draft.len && jpos + acc < json_toks.len
+				&& sm.draft[acc] == json_toks[jpos + acc] {
+				acc++
+			}
+			step := if jpos + acc + 1 <= json_toks.len { acc + 1 } else { json_toks.len - jpos }
+			for k in 0 .. step {
+				sam_j.extend(json_toks[jpos + k])
+			}
+			jpos += step
+		} else {
+			step := if jpos + mtp_len <= json_toks.len { mtp_len } else { json_toks.len - jpos }
+			for k in 0 .. step {
+				sam_j.extend(json_toks[jpos + k])
+			}
+			jpos += step
+		}
+	}
+	assert te_j.hits + sam_j_hits <= 10, 'expected <= 10 total hits on JSON objects with line-6 warn typo, got te=${te_j.hits} sam=${sam_j_hits}'
+	assert te_j.total_accepted > u64(json_toks.len * 80 / 100)
+
+	// 3. English prose zero-FP guard.
+	prose := encode_test_parts(['The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the',
+		' lazy', ' dog.', '\n', 'The', ' lazy', ' dog.', ' jumps', ' over', ' the', ' quick',
+		' brown', ' fox', '\n', 'The', ' quick'], s2id)
+	mut te_p := TemplateExtrapolator{}
+	assert te_p.propose(prose, &dmap, 63).draft.len == 0
+	assert te_p.try_propose_over_replay(prose, &dmap, prose[..3], prose[..8], true, 0, 511).len == 0
+}

@@ -490,7 +490,101 @@ fn predict_2d_grid_series(v []i64, w int, phase int, count int) ([]i64, bool) {
 	if pr.detected {
 		return pr.predictions, true
 	}
+	maj_v, maj_ok := detect_majority_const_i64(v)
+	if maj_ok {
+		return []i64{len: count, init: maj_v}, true
+	}
 	return []i64{}, false
+}
+
+// detect_majority_const_i64 returns the dominant value and true when n >= 4 and
+// at most 1 single-chunk outlier disagrees with the majority.
+fn detect_majority_const_i64(v []i64) (i64, bool) {
+	n := v.len
+	if n < 4 {
+		return 0, false
+	}
+	mut best_val := v[0]
+	mut best_cnt := 0
+	for i in 0 .. n {
+		mut cnt := 0
+		for j in 0 .. n {
+			if v[j] == v[i] {
+				cnt++
+			}
+		}
+		if cnt > best_cnt {
+			best_cnt = cnt
+			best_val = v[i]
+		}
+	}
+	if best_cnt >= n - 1 {
+		return best_val, true
+	}
+	return 0, false
+}
+
+// detect_majority_const_seq returns the dominant sequence and true when all elements match
+// or when n >= 4 and at most 1 single-chunk outlier disagrees with the majority.
+fn detect_majority_const_seq(seqs [][]u32) ([]u32, bool) {
+	n := seqs.len
+	if n == 0 {
+		return []u32{}, false
+	}
+	mut best_idx := 0
+	mut best_cnt := 0
+	for i in 0 .. n {
+		mut cnt := 0
+		for j in 0 .. n {
+			if seqs[j] == seqs[i] {
+				cnt++
+			}
+		}
+		if cnt > best_cnt {
+			best_cnt = cnt
+			best_idx = i
+		}
+	}
+	if best_cnt == n || (n >= 4 && best_cnt >= n - 1) {
+		return seqs[best_idx], true
+	}
+	return []u32{}, false
+}
+
+// detect_suffix_cycle_period checks if the trailing suffix of seqs repeats with a period
+// in periods. Requires a full-history match when k == pc + 1, or at least 2 consecutive
+// trailing period-matches when recovering after an earlier mismatch.
+fn detect_suffix_cycle_period(seqs [][]u32, periods []int, require_nonempty bool) int {
+	k := seqs.len
+	for pc in periods {
+		if k < pc + 1 {
+			continue
+		}
+		if require_nonempty {
+			mut any_empty := false
+			for ci := k - pc; ci < k; ci++ {
+				if seqs[ci].len == 0 {
+					any_empty = true
+					break
+				}
+			}
+			if any_empty {
+				continue
+			}
+		}
+		mut matched := 0
+		for ci := k - 1; ci >= pc; ci-- {
+			if (require_nonempty && seqs[ci - pc].len == 0) || seqs[ci] != seqs[ci - pc] {
+				break
+			}
+			matched++
+		}
+		min_need := if matched == k - pc { 1 } else { 2 }
+		if matched >= min_need {
+			return pc
+		}
+	}
+	return 0
 }
 
 // evaluate_2d_grid_chunks detects 2D row-wrapping grids (width W in 2..32) over trailing
@@ -634,16 +728,16 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 	mut hex_ok := []bool{len: n_hex}
 	mut hex_cycle := []int{len: n_hex, init: 1}
 	mut hex_by_row := []bool{len: n_hex}
+	mut hex_const_val := [][]u32{len: n_hex}
 	for h in 0 .. n_hex {
-		mut is_const := true
-		for ci in 1 .. n {
-			if chrono[ci].hex_runs[h] != chrono[0].hex_runs[h] {
-				is_const = false
-				break
-			}
+		mut h_seqs := [][]u32{cap: n}
+		for ci in 0 .. n {
+			h_seqs << chrono[ci].hex_runs[h]
 		}
-		if is_const {
+		maj_hex, maj_ok := detect_majority_const_seq(h_seqs)
+		if maj_ok {
 			hex_ok[h] = true
+			hex_const_val[h] = maj_hex
 			continue
 		}
 		for pc in 2 .. tpl_grid_max_hex_cycle + 1 {
@@ -739,8 +833,10 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 						}
 					}
 					out << picked
+				} else if pc == 1 {
+					out << hex_const_val[h_idx]
 				} else {
-					out << chrono[(n + fi) % pc].hex_runs[h_idx]
+					out << chrono[n - pc + (fi % pc)].hex_runs[h_idx]
 				}
 				h_idx++
 			} else {

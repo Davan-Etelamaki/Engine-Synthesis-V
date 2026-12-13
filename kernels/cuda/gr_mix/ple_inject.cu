@@ -5,7 +5,7 @@ namespace {
 static __device__ int g_ple_slot_mode = 0;
 static __device__ int g_ple_slot0 = 0;
 
-__global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
+__global__ __launch_bounds__(256, 1) void ple_inject_f32_kernel(
     float* __restrict__ streams_f32,
     const half* __restrict__ key_f16,
     const half* __restrict__ val_f16,
@@ -37,8 +37,6 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
     int base = h * hidden_dim;
     int win = (conv_k > 1 && dilation > 0) ? (conv_k - 1) * dilation : 0;
     float gate_scale = rsqrtf((float)hidden_dim);
-    gr_pdl_wait();
-
     const bool vec4_ok = ((hidden_dim & 3) == 0) &&
                          ((((uintptr_t)streams_f32) & 15) == 0) &&
                          ((((uintptr_t)key_f16) & 7) == 0) &&
@@ -48,6 +46,7 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                          (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0);
     const int vec_dim = hidden_dim >> 2;
     const bool reg_cache_ok = vec4_ok && (vec_dim <= (int)blockDim.x * 3);
+    gr_pdl_wait();
 
     for (int r = r_start; r < r_end; ++r) {
         int slot = 0;
@@ -145,6 +144,49 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                             reg_q[i].y += c1 / (1.0f + expf(-c1));
                             reg_q[i].z += c2 / (1.0f + expf(-c2));
                             reg_q[i].w += c3 / (1.0f + expf(-c3));
+                            s4[d4] = reg_q[i];
+                        }
+                    }
+                } else if (conv_k == 4 && conv_state && win > 0 &&
+                           ((((uintptr_t)conv_state) & 15) == 0) &&
+                           ((((uintptr_t)conv1d_w) & 7) == 0)) {
+                    float4* st4 = reinterpret_cast<float4*>(conv_state + (int64_t)slot * win * hc_hidden + base);
+                    const int64_t hc_vec = (int64_t)(hc_hidden >> 2);
+                    const int hist_t0 = win - 3 * dilation;
+                    const int hist_t1 = win - 2 * dilation;
+                    const int hist_t2 = win - 1 * dilation;
+                    const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    #pragma unroll
+                    for (int i = 0; i < 3; ++i) {
+                        int d4 = tid + i * (int)blockDim.x;
+                        if (d4 < vec_dim) {
+                            float4 vv = reg_v[i];
+                            float4 ncw = ncp ? load_half4_as_float4(ncp + (d4 << 2)) : zero4;
+                            float4 gn4 = make_float4(
+                                vv.x * scale * (1.0f + ncw.x),
+                                vv.y * scale * (1.0f + ncw.y),
+                                vv.z * scale * (1.0f + ncw.z),
+                                vv.w * scale * (1.0f + ncw.w));
+                            float4 h0 = (hist_t0 >= 0 && hist_t0 < win) ? st4[(int64_t)hist_t0 * hc_vec + d4] : zero4;
+                            float4 h1 = (hist_t1 >= 0 && hist_t1 < win) ? st4[(int64_t)hist_t1 * hc_vec + d4] : zero4;
+                            float4 h2 = (hist_t2 >= 0 && hist_t2 < win) ? st4[(int64_t)hist_t2 * hc_vec + d4] : zero4;
+                            int c0_idx = base + (d4 << 2);
+                            float4 w0 = load_half4_as_float4(conv1d_w + (int64_t)(c0_idx + 0) * 4);
+                            float cs0 = fmaf(h0.x, w0.x, fmaf(h1.x, w0.y, fmaf(h2.x, w0.z, gn4.x * w0.w)));
+                            float4 w1 = load_half4_as_float4(conv1d_w + (int64_t)(c0_idx + 1) * 4);
+                            float cs1 = fmaf(h0.y, w1.x, fmaf(h1.y, w1.y, fmaf(h2.y, w1.z, gn4.y * w1.w)));
+                            float4 w2 = load_half4_as_float4(conv1d_w + (int64_t)(c0_idx + 2) * 4);
+                            float cs2 = fmaf(h0.z, w2.x, fmaf(h1.z, w2.y, fmaf(h2.z, w2.z, gn4.z * w2.w)));
+                            float4 w3 = load_half4_as_float4(conv1d_w + (int64_t)(c0_idx + 3) * 4);
+                            float cs3 = fmaf(h0.w, w3.x, fmaf(h1.w, w3.y, fmaf(h2.w, w3.z, gn4.w * w3.w)));
+                            for (int t = 0; t < win - 1; ++t) {
+                                st4[(int64_t)t * hc_vec + d4] = st4[(int64_t)(t + 1) * hc_vec + d4];
+                            }
+                            st4[(int64_t)(win - 1) * hc_vec + d4] = gn4;
+                            reg_q[i].x += cs0 / (1.0f + expf(-cs0));
+                            reg_q[i].y += cs1 / (1.0f + expf(-cs1));
+                            reg_q[i].z += cs2 / (1.0f + expf(-cs2));
+                            reg_q[i].w += cs3 / (1.0f + expf(-cs3));
                             s4[d4] = reg_q[i];
                         }
                     }
@@ -624,6 +666,11 @@ __global__ void ple_conv1d_parallel_kernel(
     int base = h * hidden_dim;
     int win = (conv_k - 1) * dilation;
     int64_t s_base = (int64_t)r * hc_hidden + base;
+    const bool vec4_ok = ((hidden_dim & 3) == 0) &&
+                         ((((uintptr_t)streams_f32) & 15) == 0) &&
+                         ((((uintptr_t)gn_buf) & 15) == 0) &&
+                         ((((uintptr_t)conv_state) & 15) == 0);
+    const int vec_dim = hidden_dim >> 2;
 
     gr_pdl_wait();
 
@@ -636,11 +683,6 @@ __global__ void ple_conv1d_parallel_kernel(
     if (mode == 0) {
         int slot = g_ple_slot0;
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
-        const bool vec4_ok = ((hidden_dim & 3) == 0) &&
-                             ((((uintptr_t)streams_f32) & 15) == 0) &&
-                             ((((uintptr_t)gn_buf) & 15) == 0) &&
-                             ((((uintptr_t)conv_state) & 15) == 0);
-        const int vec_dim = hidden_dim >> 2;
 
         if (vec4_ok && conv_k == 4 && ((((uintptr_t)conv1d_w) & 7) == 0)) {
             const float4* tap_src[4];
@@ -746,6 +788,10 @@ __global__ void ple_update_conv_state_kernel(
     int hc_hidden = hc_mult * hidden_dim;
     int base = h * hidden_dim;
     int win = (conv_k - 1) * dilation;
+    const bool vec4_ok = ((hidden_dim & 3) == 0) &&
+                         ((((uintptr_t)gn_buf) & 15) == 0) &&
+                         ((((uintptr_t)conv_state) & 15) == 0);
+    const int vec_dim = hidden_dim >> 2;
 
     gr_pdl_wait();
 
@@ -758,11 +804,7 @@ __global__ void ple_update_conv_state_kernel(
     if (mode == 0) {
         int slot = g_ple_slot0;
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
-        const bool vec4_ok = ((hidden_dim & 3) == 0) &&
-                             ((((uintptr_t)gn_buf) & 15) == 0) &&
-                             ((((uintptr_t)conv_state) & 15) == 0);
         if (vec4_ok) {
-            int vec_dim = hidden_dim >> 2;
             for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
                 for (int t = 0; t < win; ++t) {
                     int src = rows + t;

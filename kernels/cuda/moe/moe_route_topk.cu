@@ -895,21 +895,25 @@ __global__ __launch_bounds__(128) void moe_topk_select_warp_f32_kernel(
     float conf_prune_thresh,
     int32_t lda_enabled)
 {
-    es_internal::es_pdl_wait();
     extern __shared__ float s_warp_logits[];
 
     int warp = (int)(threadIdx.x >> 5);
     int lane = (int)(threadIdx.x & 31);
     int row = (int)blockIdx.x * 4 + warp;
+    float* warp_smem = (num_experts > 512) ? (s_warp_logits + (size_t)warp * num_experts) : nullptr;
+    const float* row_logits = logits + (int64_t)row * num_experts;
+    int32_t* row_ids = out_expert_ids + (int64_t)row * out_stride;
+    float* row_wts = out_weights + (int64_t)row * out_stride;
+
+    es_internal::es_pdl_wait();
     if (row < rows) {
-        float* warp_smem = (num_experts > 512) ? (s_warp_logits + (size_t)warp * num_experts) : nullptr;
         moe_warp_topk_finalize(
-            logits + (int64_t)row * num_experts,
+            row_logits,
             nullptr,
             1,
             warp_smem,
-            out_expert_ids + (int64_t)row * out_stride,
-            out_weights + (int64_t)row * out_stride,
+            row_ids,
+            row_wts,
             nullptr,
             in_shared_gate,
             row,
@@ -936,15 +940,15 @@ __global__ void moe_router_gemv_f16_kernel(
     int32_t hidden_dim,
     int32_t num_experts)
 {
-    es_internal::es_pdl_wait();
     int row = (int)blockIdx.y;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int e = (int)blockIdx.x * 4 + warp;
     const half* h_row = hidden_f16 + (int64_t)row * hidden_dim;
+    const half* w_row = (e < num_experts) ? (gate_w_f16 + (int64_t)e * hidden_dim) : nullptr;
+    es_internal::es_pdl_wait();
 
-    if (e < num_experts) {
-        const half* w_row = gate_w_f16 + (int64_t)e * hidden_dim;
+    if (w_row != nullptr) {
         float dot = dot_f16_vec8_warp(h_row, w_row, hidden_dim, lane);
         if (lane == 0) {
             out_logits[(int64_t)row * num_experts + e] = dot;
@@ -966,12 +970,12 @@ __global__ void moe_shared_gate_f16_kernel(
     int32_t rows,
     int32_t hidden_dim)
 {
-    es_internal::es_pdl_wait();
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = (int)blockIdx.x * 4 + warp;
+    const half* h_row = hidden_f16 + (int64_t)row * hidden_dim;
+    es_internal::es_pdl_wait();
     if (row < rows) {
-        const half* h_row = hidden_f16 + (int64_t)row * hidden_dim;
         // Pass shared_gate_w_f16 as cached arg0 and h_row as streaming (__ldcs) arg1.
         float dot = dot_f16_vec8_warp(shared_gate_w_f16, h_row, hidden_dim, lane);
         if (lane == 0) {
@@ -1467,8 +1471,6 @@ __global__ __launch_bounds__(256) void moe_spec_budget_f32_kernel(
     int32_t num_experts,
     int32_t budget_b)
 {
-    es_internal::es_pdl_wait();
-
     extern __shared__ float sh_raw[];
     float* sh_score = sh_raw;
     uint8_t* sh_keep = reinterpret_cast<uint8_t*>(sh_score + num_experts);
@@ -1489,6 +1491,7 @@ __global__ __launch_bounds__(256) void moe_spec_budget_f32_kernel(
         sh_pinned_cnt = 0;
     }
     __syncthreads();
+    es_internal::es_pdl_wait();
 
     // Pin all routed experts of row 0.
     if (tid == 0) {

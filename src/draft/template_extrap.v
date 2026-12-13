@@ -613,21 +613,13 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 			hex_ok[h] = true
 			continue
 		}
-		for pc in [2, 3, 4] {
-			if k < pc + 1 {
-				continue
-			}
-			mut cyc_ok := true
-			for ci in pc .. k {
-				if chrono[ci].hex_runs[h] != chrono[ci - pc].hex_runs[h] {
-					cyc_ok = false
-					break
-				}
-			}
-			if cyc_ok {
-				hex_ok[h], hex_cycle[h], has_nonconst = true, pc, true
-				break
-			}
+		mut h_seqs := [][]u32{cap: k}
+		for ci in 0 .. k {
+			h_seqs << chrono[ci].hex_runs[h]
+		}
+		pc := detect_suffix_cycle_period(h_seqs, [2, 3, 4], false)
+		if pc > 0 {
+			hex_ok[h], hex_cycle[h], has_nonconst = true, pc, true
 		}
 	}
 	mut all_ok := true
@@ -679,7 +671,7 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 					break
 				}
 				pc := hex_cycle[h_idx]
-				out << chrono[(k + fi) % pc].hex_runs[h_idx]
+				out << chrono[k - pc + (fi % pc)].hex_runs[h_idx]
 				h_idx++
 			} else {
 				out << tok

@@ -155,8 +155,10 @@ pub:
 pub struct OwnerLoop {
 mut:
 	inbox       chan OwnerCmd
+	stopped     chan bool
 	alive       bool
 	started     bool
+	stop_sent   i64 // atomic: 1 once stop() has enqueued .shutdown
 	closed_flag i64 // atomic: 1 once shutdown begins or inbox is closed
 	mode        SchedMode
 	step_no     i64 // atomic counter
@@ -242,6 +244,7 @@ pub fn new_owner_loop(sched &Scheduler, mode SchedMode) &OwnerLoop {
 	// cross-cycle, permanent). Capacity is the overload bound: deeper
 	// bursts apply honest backpressure (sender waits), never drop.
 	o.inbox = chan OwnerCmd{cap: 1024}
+	o.stopped = chan bool{cap: 1}
 	o.outs = map[int]chan StepOutput{}
 	o.waiting = []int{}
 	o.pending = map[int]SubmitReq{}
@@ -460,6 +463,7 @@ pub fn (mut o OwnerLoop) start() {
 	if o.started {
 		return
 	}
+	stdatomic.store_i64(&o.stop_sent, 0)
 	stdatomic.store_i64(&o.closed_flag, 0)
 	o.started = true
 	o.alive = true
@@ -468,12 +472,16 @@ pub fn (mut o OwnerLoop) start() {
 }
 
 // stop asks the loop to retire (finishes the in-flight step, closes every
-// live out-channel so handlers unblock).
+// live out-channel so handlers unblock) and waits for the owner goroutine
+// to finish teardown before returning.
 pub fn (mut o OwnerLoop) stop() {
-	if !o.started || o.is_closed() {
+	if !o.started {
 		return
 	}
-	o.inbox <- OwnerCmd{ kind: .shutdown }
+	if stdatomic.add_i64(&o.stop_sent, 1) == 1 && !o.is_closed() {
+		o.inbox <- OwnerCmd{ kind: .shutdown }
+	}
+	_ = <-o.stopped
 }
 
 // submit posts a request and returns the created per-job out-channel.
@@ -585,6 +593,9 @@ fn (mut o OwnerLoop) send_frame_nonblocking(ch chan StepOutput, fr StepOutput) b
 
 // run — the owner loop. ONE thread executes every scheduler mutation.
 fn (mut o OwnerLoop) run() {
+	defer {
+		o.stopped.close()
+	}
 	for o.alive {
 		// 1. Drain inbox: apply every pending handler command before the
 		//    next step boundary.

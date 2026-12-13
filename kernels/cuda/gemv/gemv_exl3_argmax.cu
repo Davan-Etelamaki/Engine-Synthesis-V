@@ -3,7 +3,7 @@
 namespace {
 
 template <int bits, int cb>
-__global__ __launch_bounds__(256, (bits <= 4) ? 3 : 2)
+__global__ __launch_bounds__(256, (bits <= 4 && !(bits == 3 && cb == 2)) ? 3 : 2)
 void exl3_gemv_fast_wide_argmax_kernel(
     const half* __restrict__ X,
     const uint32_t* __restrict__ B32,
@@ -98,13 +98,13 @@ void exl3_argmax_stage2_kernel(
                          ((reinterpret_cast<uintptr_t>(block_vals) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(block_idxs) & 15) == 0);
     const int n4 = vec4_ok ? (num_blocks >> 2) : 0;
+    const float4* v4_ptr = reinterpret_cast<const float4*>(block_vals);
+    const int4* i4_ptr = reinterpret_cast<const int4*>(block_idxs);
 
     es_internal::es_pdl_wait();
 
     uint64_t best = 0ull;
     if (vec4_ok) {
-        const float4* v4_ptr = reinterpret_cast<const float4*>(block_vals);
-        const int4* i4_ptr = reinterpret_cast<const int4*>(block_idxs);
         #pragma unroll 2
         for (int i = tid; i < n4; i += 256) {
             float4 vv = __ldg(v4_ptr + i);
