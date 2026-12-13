@@ -122,6 +122,45 @@ fn skeletons_match_ws_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
 	return ws_edits <= 2
 }
 
+// match_partial_prefix_ws_tolerant aligns cur_partial against the start of out,
+// tolerating at most 2 inserted, deleted, or equivalent horizontal-whitespace tokens.
+// Returns the index in out where the remaining draft begins, or -1 on mismatch.
+fn match_partial_prefix_ws_tolerant(out []u32, cur_partial []u32, dmap &DigitVocabMap) int {
+	if cur_partial.len == 0 {
+		return 0
+	}
+	if cur_partial.len < out.len && out[..cur_partial.len] == cur_partial {
+		return cur_partial.len
+	}
+	mut i := 0
+	mut j := 0
+	mut ws_edits := 0
+	mut matched_non_ws := 0
+	for j < cur_partial.len {
+		if i < out.len && out[i] == cur_partial[j] {
+			if !is_horiz_ws_tok(out[i], dmap) {
+				matched_non_ws++
+			}
+			i++
+			j++
+			continue
+		}
+		if ws_edits >= 2 {
+			return -1
+		}
+		if is_horiz_ws_tok(cur_partial[j], dmap) {
+			j++
+			ws_edits++
+		} else {
+			return -1
+		}
+	}
+	if i == 0 || i >= out.len || (ws_edits > 0 && matched_non_ws == 0) {
+		return -1
+	}
+	return i
+}
+
 // choose_majority_skeleton prefers the clean prior skeleton when the newest block carries
 // an isolated 1-token whitespace typo so future proposals do not propagate the typo.
 fn choose_majority_skeleton(blocks []ParsedTemplateBlock) []u32 {
@@ -851,10 +890,11 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 		}
 	}
 	if cur_partial.len > 0 {
-		if out.len <= cur_partial.len || out[..cur_partial.len] != cur_partial {
+		matched_end := match_partial_prefix_ws_tolerant(out, cur_partial, dmap)
+		if matched_end < 0 || matched_end >= out.len {
 			return TemplateProposal{}
 		}
-		out = out[cur_partial.len..].clone()
+		out = out[matched_end..].clone()
 	}
 	if out.len > eff_cap {
 		out = out[..eff_cap].clone()

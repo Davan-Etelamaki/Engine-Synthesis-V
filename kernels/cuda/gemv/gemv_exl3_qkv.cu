@@ -27,6 +27,10 @@ __device__ __forceinline__ uint32_t qkv_pdl_prefetch_u4(const uint32_t* ptr, uin
 }
 #endif
 
+__device__ __forceinline__ int qkv_div_head_dim(int col, int head_dim) {
+    return ((head_dim & (head_dim - 1)) == 0) ? (col >> (__ffs(head_dim) - 1)) : (col / head_dim);
+}
+
 __device__ __forceinline__ void store_half4_safe(half* dst, es_half4 outv) {
     if ((((uintptr_t)dst) & 7) == 0) {
         *reinterpret_cast<es_half4*>(dst) = outv;
@@ -193,14 +197,14 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
                     es_half4 outv = exl3_wide_svh_f4_warp0(v0, v1, v2, v3, svh, n0, lane);
                     if (mode == 0) {
                         if ((head_dim & 127) == 0) {
-                            const int chunk_idx = n0 / head_dim;
+                            const int chunk_idx = qkv_div_head_dim(n0, head_dim);
                             const int h = chunk_idx >> 1;
                             const int in_off = n0 - chunk_idx * head_dim;
                             half* dst = ((chunk_idx & 1) ? gate_out : q_out) + (size_t)h * head_dim + in_off;
                             es_store_128_half_warp(dst, outv, lane);
                         } else {
                             const int col = n0 + lane * 4;
-                            const int chunk_idx = col / head_dim;
+                            const int chunk_idx = qkv_div_head_dim(col, head_dim);
                             const int h = chunk_idx >> 1;
                             const int in_off = col - chunk_idx * head_dim;
                             half* dst = ((chunk_idx & 1) ? gate_out : q_out) + (size_t)h * head_dim + in_off;
@@ -225,14 +229,14 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
                 half* q_row = q_out + (size_t)row * half_qn;
                 half* g_row = gate_out + (size_t)row * half_qn;
                 if ((head_dim & 127) == 0) {
-                    const int chunk_idx = n0 / head_dim;
+                    const int chunk_idx = qkv_div_head_dim(n0, head_dim);
                     const int h = chunk_idx >> 1;
                     const int in_off = n0 - chunk_idx * head_dim;
                     half* dst = ((chunk_idx & 1) ? g_row : q_row) + (size_t)h * head_dim + in_off;
                     es_store_128_half_warp(dst, outv, lane);
                 } else {
                     const int col = n0 + lane * 4;
-                    const int chunk_idx = col / head_dim;
+                    const int chunk_idx = qkv_div_head_dim(col, head_dim);
                     const int h = chunk_idx >> 1;
                     const int in_off = col - chunk_idx * head_dim;
                     half* dst = ((chunk_idx & 1) ? g_row : q_row) + (size_t)h * head_dim + in_off;
@@ -376,14 +380,14 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
                     es_half4 outv = exl3_wide_svh_f4_warp0(v0, v1, v2, v3, svh, n0, lane);
                     if (mode == 0) {
                         if ((head_dim & 127) == 0) {
-                            const int chunk_idx = n0 / head_dim;
+                            const int chunk_idx = qkv_div_head_dim(n0, head_dim);
                             const int h = chunk_idx >> 1;
                             const int in_off = n0 - chunk_idx * head_dim;
                             half* dst = ((chunk_idx & 1) ? gate_out : q_out) + (size_t)h * head_dim + in_off;
                             es_store_128_half_warp(dst, outv, lane);
                         } else {
                             const int col = n0 + lane * 4;
-                            const int chunk_idx = col / head_dim;
+                            const int chunk_idx = qkv_div_head_dim(col, head_dim);
                             const int h = chunk_idx >> 1;
                             const int in_off = col - chunk_idx * head_dim;
                             half* dst = ((chunk_idx & 1) ? gate_out : q_out) + (size_t)h * head_dim + in_off;
@@ -410,14 +414,14 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
             half* q_row = q_out + (size_t)row * half_qn;
             half* g_row = gate_out + (size_t)row * half_qn;
             if ((head_dim & 127) == 0) {
-                const int chunk_idx = n0 / head_dim;
+                const int chunk_idx = qkv_div_head_dim(n0, head_dim);
                 const int h = chunk_idx >> 1;
                 const int in_off = n0 - chunk_idx * head_dim;
                 half* dst = ((chunk_idx & 1) ? g_row : q_row) + (size_t)h * head_dim + in_off;
                 es_store_128_half_warp(dst, outv, lane);
             } else {
                 const int col = n0 + lane * 4;
-                const int chunk_idx = col / head_dim;
+                const int chunk_idx = qkv_div_head_dim(col, head_dim);
                 const int h = chunk_idx >> 1;
                 const int in_off = col - chunk_idx * head_dim;
                 half* dst = ((chunk_idx & 1) ? g_row : q_row) + (size_t)h * head_dim + in_off;
@@ -486,6 +490,11 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     const size_t col_base = (size_t)bx * 128;
     const int32_t half_qn = q_n >> 1;
     const bool hd_aligned128 = ((head_dim & 127) == 0);
+    const int lane_q = threadIdx.x & 31;
+    const int q_col = hd_aligned128 ? n0 : (n0 + lane_q * 4);
+    const int q_chunk_a = qkv_div_head_dim(q_col, head_dim);
+    const bool q_is_gate = (q_chunk_a & 1) != 0;
+    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -513,10 +522,7 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
 
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
-            const int q_col = hd_aligned128 ? n0 : (n0 + lane * 4);
-            const int q_chunk_a = q_col / head_dim;
-            const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
-            half* dst = ((q_chunk_a & 1) ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
+            half* dst = (q_is_gate ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
             if (hd_aligned128) {
                 es_store_128_half_warp(dst, outv, lane);
             } else {
@@ -602,6 +608,11 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     const size_t col_base = (size_t)bx * 128;
     const int32_t half_qn = q_n >> 1;
     const bool hd_aligned128 = ((head_dim & 127) == 0);
+    const int lane_q = threadIdx.x & 31;
+    const int q_col = hd_aligned128 ? n0 : (n0 + lane_q * 4);
+    const int q_chunk_a = qkv_div_head_dim(q_col, head_dim);
+    const bool q_is_gate = (q_chunk_a & 1) != 0;
+    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -628,10 +639,7 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
 
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
-            const int q_col = hd_aligned128 ? n0 : (n0 + lane * 4);
-            const int q_chunk_a = q_col / head_dim;
-            const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
-            half* dst = ((q_chunk_a & 1) ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
+            half* dst = (q_is_gate ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
             if (hd_aligned128) {
                 es_store_128_half_warp(dst, outv, lane);
             } else {

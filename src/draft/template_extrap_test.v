@@ -1913,3 +1913,93 @@ fn test_r22_10x8_grid_row0_to_row1_handoff_over_stale_sam_1tok_mtp() {
 	assert te_p.propose(prose, &dmap, 63).draft.len == 0
 	assert te_p.try_propose_over_replay(prose, &dmap, prose[..1], prose[..8], true, 0, 511).len == 0
 }
+
+fn test_r23_fresh_10x8_grid_svg_ws_typo_partial_recovery() {
+	// Reproduce exact Qwen4 tokenization of fresh_10x8_grid_svg.txt with stray double-space
+	// tokens (" ") in row 0 col 5 (before fill), row 0 col 8 (before x), and row 2 col 7 (before x).
+	vocab := [
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+		'<', 'svg', ' viewBox', '="', ' ', '">', '\n', 'rect', ' x', ' y', ' width', ' height',
+		' fill', '="#', 'f', 'e', '"', ' />', 'The', ' quick', ' brown', ' fox', ' jumps',
+		' over', ' the', ' lazy', ' dog.',
+	]
+	dmap := build_digit_vocab_map_from_vocab_strs(vocab)
+	mut s2id := map[string]u32{}
+	for i, s in vocab {
+		s2id[s] = u32(i)
+	}
+	mut grid := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ', '1', '0', '0',
+		'0', ' ', '8', '0', '0', '">', '\n'], s2id)
+	for row in 0 .. 6 {
+		for col in 0 .. 10 {
+			x_str := '${col * 100}'
+			y_str := '${row * 100}'
+			mut parts := ['<', 'rect']
+			if (row == 0 && col == 8) || (row == 2 && col == 7) {
+				parts << ' ' // stray double-space token before " x"
+			}
+			parts << [' x', '="']
+			for ch in x_str {
+				parts << ch.ascii_str()
+			}
+			parts << ['"', ' y', '="']
+			for ch in y_str {
+				parts << ch.ascii_str()
+			}
+			parts << ['"', ' width', '="', '9', '0', '"', ' height', '="', '9', '0', '"']
+			if row == 0 && col == 5 {
+				parts << ' ' // stray double-space token before " fill"
+			}
+			parts << [' fill', '="#', '4', 'f', '4', '6', 'e', '5', '"', ' />', '\n']
+			grid << encode_test_parts(parts, s2id)
+		}
+	}
+
+	// Direct partial-line recovery check right after stray space in row 2 col 7 ("<rect  ").
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(4096)
+	mut pos := 1
+	sam.extend(grid[0])
+	mut rep_hits := 0
+	for pos < grid.len {
+		ctx := grid[..pos].clone()
+		mtp_len := if grid.len - pos >= 5 { 5 } else { grid.len - pos }
+		mtp_cand := grid[pos..pos + mtp_len].clone()
+		rep_cand := sam.match_suffix_sam(3, 16).draft
+		used_replay := rep_cand.len > mtp_cand.len
+		te_cand := te.try_propose_over_replay(ctx, &dmap, mtp_cand, rep_cand, used_replay, 0, 511)
+		mut prop := []u32{}
+		mut src := 'mtp'
+		if te_cand.len > 0 {
+			prop = te_cand.clone()
+			src = 'te'
+		} else if used_replay {
+			prop = rep_cand.clone()
+			src = 'rep'
+			rep_hits++
+		} else {
+			prop = mtp_cand.clone()
+		}
+		mut acc := 0
+		for acc < prop.len && pos + acc < grid.len && prop[acc] == grid[pos + acc] {
+			acc++
+		}
+		adv := if pos + acc < grid.len { acc + 1 } else { acc }
+		if src == 'te' {
+			te.observe(prop.len, acc, 511)
+		}
+		for i in 0 .. adv {
+			sam.extend(grid[pos + i])
+		}
+		pos += adv
+	}
+	assert rep_hits <= 7, 'expected <= 7 ReplaySAM hits on 10x8 SVG grid with ws typos, got ${rep_hits}'
+	assert te.total_accepted > u64(grid.len * 85 / 100), 'expected >85% tokens accepted via TemplateExtrapolator, got ${te.total_accepted}/${grid.len}'
+
+	// English prose zero-FP guard with stray double-space in cur_partial.
+	prose := encode_test_parts(['The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the',
+		' lazy', ' dog.', '\n', 'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the',
+		' lazy', ' dog.', '\n', 'The', ' ', ' quick'], s2id)
+	mut te_p := TemplateExtrapolator{}
+	assert te_p.propose(prose, &dmap, 63).draft.len == 0
+}
