@@ -220,14 +220,8 @@ fn fast_template_ramp_width(cur int, max_tokens int) int {
 	if max_tokens < 1 {
 		return 0
 	}
-	next_w := if cur < 63 {
-		63
-	} else if cur < 255 {
-		255
-	} else {
-		511
-	}
-	lim := if max_tokens > 511 { 511 } else { max_tokens }
+	next_w := if cur < 63 { 63 } else if cur < 255 { 255 } else if cur < 511 { 511 } else { 1023 }
+	lim := if max_tokens > 1023 { 1023 } else { max_tokens }
 	return if next_w < lim { next_w } else { lim }
 }
 
@@ -279,7 +273,8 @@ pub fn (mut te TemplateExtrapolator) observe(proposed int, accepted int, max_tok
 	if (accepted >= 4 && accepted * 5 >= proposed * 3) || accepted >= 127 {
 		te.streak++
 		if accepted == proposed && proposed >= 48 {
-			te.cap = if max_tokens > 511 { 511 } else { max_tokens }
+			target := if proposed >= 255 { 1023 } else { 511 }
+			te.cap = if max_tokens > target { target } else { max_tokens }
 		} else {
 			te.cap = fast_template_ramp_width(te.cap, max_tokens)
 		}
@@ -1420,7 +1415,7 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	if !dmap.ready || tokens.len < 8 || max_draft <= 0 {
 		return TemplateProposal{}
 	}
-	eff_cap := contracts.clamp_template_extrap_width(max_draft, 511)
+	eff_cap := contracts.clamp_template_extrap_width(max_draft, 1023)
 	if eff_cap < 4 {
 		return TemplateProposal{}
 	}

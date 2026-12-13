@@ -831,9 +831,10 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 		boot_hidden := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
 		boot_hc := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 		boot_topk := if m.manifest.cfg.num_experts_per_tok > 0 { m.manifest.cfg.num_experts_per_tok } else { 10 }
-		_ = cuda.ple_prealloc_verify(i32(gdn_proj_keep_max_rows), i32(boot_hc * boot_hidden), m.streams.compute)
+		boot_prealloc_rows := i32(512)
+		_ = cuda.ple_prealloc_verify(boot_prealloc_rows, i32(boot_hc * boot_hidden), m.streams.compute)
 		if m.manifest.cfg.num_experts > 0 {
-			_ = cuda.moe_prealloc_workspace(i32(gdn_proj_keep_max_rows), i32(boot_hidden), i32(boot_topk + 1), m.streams.compute)
+			_ = cuda.moe_prealloc_workspace(boot_prealloc_rows, i32(boot_hidden), i32(boot_topk + 1), m.streams.compute)
 		}
 		// Pre-allocate LoopCD reference hidden buffer so CUDA Graph capture never hits lazy cudaMalloc.
 		if m.cfg.loopcd_omega > 0.0 && m.cfg.loop_passes > 1 {
@@ -1053,7 +1054,7 @@ fn (mut m Qwen4ExpModel) ensure_proj_keep_arena(req_rows int) {
 	if n_gdn == 0 {
 		return
 	}
-	cap_rows := if req_rows <= 32 { 32 } else if req_rows <= 64 { 64 } else if req_rows <= 128 { 128 } else if req_rows <= 256 { 256 } else { gdn_proj_keep_max_rows }
+	cap_rows := if req_rows <= 32 { 32 } else if req_rows <= 64 { 64 } else if req_rows <= 128 { 128 } else if req_rows <= 256 { 256 } else if req_rows <= 512 { 512 } else { gdn_proj_keep_max_rows }
 	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
 	dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
 	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }

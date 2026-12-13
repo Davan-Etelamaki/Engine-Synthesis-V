@@ -1170,7 +1170,7 @@ fn test_sticky_follow_advances_strictly_by_accepted_length() {
 
 fn test_runtime_config_wide_verify_graph_bucket_and_replay_cap() {
 	cfg := config.RuntimeConfig{}
-	assert cfg.replay_max_tokens == 511
+	assert cfg.replay_max_tokens == 1023
 	assert 256 in cfg.graph_buckets
 	assert cfg.graph_buckets == [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
 	config.validate_config(cfg) or { assert false, 'default config failed validation: ${err}' }

@@ -6,7 +6,7 @@ module contracts
 
 pub fn next_replay_ladder_width(cur int, max_tokens int) int
 	requires cur >= 0, max_tokens >= 1, max_tokens <= 4096
-	ensures result >= 1, result <= max_tokens, result <= 511
+	ensures result >= 1, result <= max_tokens, result <= 1023
 {
 	next_w := if cur < 15 {
 		15
@@ -18,19 +18,24 @@ pub fn next_replay_ladder_width(cur int, max_tokens int) int
 		127
 	} else if cur < 255 {
 		255
-	} else {
+	} else if cur < 511 {
 		511
+	} else {
+		1023
 	}
 	return if next_w < max_tokens { next_w } else { max_tokens }
 }
 
 pub fn snap_replay_width_to_bucket(w int, max_tokens int) int
 	requires w >= 1, max_tokens >= 1, max_tokens <= 4096
-	ensures result >= 1, result <= max_tokens, result <= 511
+	ensures result >= 1, result <= max_tokens, result <= 1023
 {
 	clamped := if w < max_tokens { w } else { max_tokens }
 	if max_tokens < 7 {
 		return clamped
+	}
+	if clamped > 767 && max_tokens >= 1023 {
+		return 1023
 	}
 	if clamped > 383 && max_tokens >= 511 {
 		return 511
@@ -111,9 +116,9 @@ pub fn lm_head_chunk_rows(remaining int, chunk_cap int) int
 
 pub fn clamp_template_extrap_width(want int, max_draft int) int
 	requires want >= 0, want <= 4096, max_draft >= 0, max_draft <= 4096
-	ensures result >= 0, result <= 511, result <= max_draft
+	ensures result >= 0, result <= 1023, result <= max_draft
 {
-	cap := if max_draft > 511 { 511 } else { max_draft }
+	cap := if max_draft > 1023 { 1023 } else { max_draft }
 	return if want < cap { want } else { cap }
 }
 

@@ -1,8 +1,8 @@
 module contracts
 
 fn test_next_replay_ladder_width_full_range() {
-	for cur in 0 .. 512 {
-		w := next_replay_ladder_width(cur, 511)
+	for cur in 0 .. 1024 {
+		w := next_replay_ladder_width(cur, 1023)
 		expected := if cur < 15 {
 			15
 		} else if cur < 31 {
@@ -13,19 +13,22 @@ fn test_next_replay_ladder_width_full_range() {
 			127
 		} else if cur < 255 {
 			255
-		} else {
+		} else if cur < 511 {
 			511
+		} else {
+			1023
 		}
 		assert w == expected
-		assert w >= 1 && w <= 511
+		assert w >= 1 && w <= 1023
 	}
-	// Clamping to max_tokens below ladder rung and above 511.
+	// Clamping to max_tokens below ladder rung and above 1023.
 	assert next_replay_ladder_width(0, 1) == 1
 	assert next_replay_ladder_width(0, 8) == 8
 	assert next_replay_ladder_width(15, 20) == 20
 	assert next_replay_ladder_width(63, 100) == 100
 	assert next_replay_ladder_width(200, 4096) == 255
 	assert next_replay_ladder_width(255, 4096) == 511
+	assert next_replay_ladder_width(511, 4096) == 1023
 }
 
 fn test_snap_replay_width_to_bucket() {
@@ -50,6 +53,9 @@ fn test_snap_replay_width_to_bucket() {
 	assert snap_replay_width_to_bucket(383, 512) == 255
 	assert snap_replay_width_to_bucket(384, 512) == 511
 	assert snap_replay_width_to_bucket(512, 4096) == 511
+	assert snap_replay_width_to_bucket(767, 1024) == 511
+	assert snap_replay_width_to_bucket(768, 1024) == 1023
+	assert snap_replay_width_to_bucket(1024, 4096) == 1023
 	// Respects max_tokens cap.
 	assert snap_replay_width_to_bucket(200, 100) == 63
 	assert snap_replay_width_to_bucket(20, 20) == 15
@@ -119,7 +125,8 @@ fn test_template_extrap_contracts() {
 	assert clamp_template_extrap_width(0, 255) == 0
 	assert clamp_template_extrap_width(64, 255) == 64
 	assert clamp_template_extrap_width(1024, 511) == 511
-	assert clamp_template_extrap_width(1024, 4096) == 511
+	assert clamp_template_extrap_width(1024, 1023) == 1023
+	assert clamp_template_extrap_width(1024, 4096) == 1023
 	assert clamp_template_extrap_width(128, 31) == 31
 	assert template_digit_buf_bound(1, 0) == 1
 	assert template_digit_buf_bound(2, 4) == 4

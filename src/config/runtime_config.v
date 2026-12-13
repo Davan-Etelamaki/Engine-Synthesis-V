@@ -31,7 +31,7 @@ pub mut:
 	gs_mtp_ride        bool   = true
 	gs_union           bool   = true
 	min_gs_draft_len   int    = 3
-	replay_max_tokens  int    = 511
+	replay_max_tokens  int    = 1023
 	replay_gate_rounds int    = 1
 	replay_relax_veto  bool   = true
 	replay_skip_mtp    bool   = true
