@@ -2,6 +2,7 @@
 // Supports both sm_89 and sm_120a targets with zero per-thread local stack usage.
 
 #include "dflash2_common.cuh"
+#include "common/es_pdl.cuh"
 #include <limits.h>
 #include <mutex>
 
@@ -1031,11 +1032,14 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
 }
 
 // ============================================================================
-// 3. Multi-row 32K INT8 Draft LM Head GEMV/GEMM (DP4A, 4-row weight reuse)
+// 3. Multi-row 32K INT8 Draft LM Head GEMV/GEMM (DP4A, 4/8-row weight reuse)
 // ============================================================================
 constexpr int kDraft32kMaxK = 8192;
-constexpr int kDraft32kRowTile = 4;
+constexpr int kDraft32kRowTile4 = 4;
+constexpr int kDraft32kRowTile8 = 8;
+constexpr int kDraft32kMaxK8 = 4096;
 
+template <int ROW_TILE, int MAX_K>
 __global__ __launch_bounds__(256, 2) void dflash2_draft_lm_head_32k_f16_kernel(
     const half* __restrict__ x_f16,
     const int8_t* __restrict__ draft_w_i8,
@@ -1045,95 +1049,101 @@ __global__ __launch_bounds__(256, 2) void dflash2_draft_lm_head_32k_f16_kernel(
     int32_t k_dim,
     int32_t draft_vocab_n)
 {
-    alignas(16) __shared__ int32_t sh_xq[kDraft32kRowTile][kDraft32kMaxK / 4];
-    __shared__ float sh_xs[kDraft32kRowTile][kDraft32kMaxK / 128];
+    alignas(16) __shared__ int32_t sh_xq[ROW_TILE][MAX_K / 4];
+    __shared__ float sh_xs[ROW_TILE][MAX_K / 128];
 
-    const int r_base = (int)blockIdx.y * kDraft32kRowTile;
-    const int r_cnt = ((rows - r_base) < kDraft32kRowTile) ? (rows - r_base) : kDraft32kRowTile;
-    if (r_cnt <= 0) {
-        return;
-    }
+    es_internal::es_pdl_wait();
 
-    const int warp = (int)(threadIdx.x >> 5);
-    const int lane = (int)(threadIdx.x & 31);
-    const int num_groups = k_dim >> 7;
+    const int r_base = (int)blockIdx.y * ROW_TILE;
+    const int r_cnt = ((rows - r_base) < ROW_TILE) ? (rows - r_base) : ROW_TILE;
+    if (r_cnt > 0) {
+        const int warp = (int)(threadIdx.x >> 5);
+        const int lane = (int)(threadIdx.x & 31);
+        const int num_groups = k_dim >> 7;
 
-    for (int r = 0; r < r_cnt; ++r) {
-        const half* x_row = x_f16 + (size_t)(r_base + r) * (size_t)k_dim;
-        for (int g = warp; g < num_groups; g += 8) {
-            const uint2 raw = reinterpret_cast<const uint2*>(x_row + g * 128)[lane];
-            const half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
-            const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
-            const float2 lo = __half22float2(h0);
-            const float2 hi = __half22float2(h1);
-            float mx = fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(hi.x), fabsf(hi.y)));
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
-            }
-            const float xs = mx * (1.0f / 127.0f);
-            const float inv_xs = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
-            auto q8 = [&](float v) -> uint32_t {
-                int q = __float2int_rn(v * inv_xs);
-                if (q > 127) q = 127;
-                if (q < -127) q = -127;
-                return (uint32_t)(q & 0xFF);
-            };
-            sh_xq[r][g * 32 + lane] =
-                (int32_t)(q8(lo.x) | (q8(lo.y) << 8) | (q8(hi.x) << 16) | (q8(hi.y) << 24));
-            if (lane == 0) {
-                sh_xs[r][g] = xs;
+        for (int r = 0; r < r_cnt; ++r) {
+            const half* x_row = x_f16 + (size_t)(r_base + r) * (size_t)k_dim;
+            for (int g = warp; g < num_groups; g += 8) {
+                const uint2 raw = reinterpret_cast<const uint2*>(x_row + g * 128)[lane];
+                const half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
+                const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
+                const float2 lo = __half22float2(h0);
+                const float2 hi = __half22float2(h1);
+                float mx = fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(hi.x), fabsf(hi.y)));
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+                }
+                const float xs = mx * (1.0f / 127.0f);
+                const float inv_xs = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
+                auto q8 = [&](float v) -> uint32_t {
+                    int q = __float2int_rn(v * inv_xs);
+                    if (q > 127) q = 127;
+                    if (q < -127) q = -127;
+                    return (uint32_t)(q & 0xFF);
+                };
+                sh_xq[r][g * 32 + lane] =
+                    (int32_t)(q8(lo.x) | (q8(lo.y) << 8) | (q8(hi.x) << 16) | (q8(hi.y) << 24));
+                if (lane == 0) {
+                    sh_xs[r][g] = xs;
+                }
             }
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    const int sub = lane >> 3;
-    const int pos = lane & 7;
-    const int32_t total_warps = (int32_t)gridDim.x * 8;
-    for (int32_t d = (int32_t)blockIdx.x * 8 + warp; d < draft_vocab_n; d += total_warps) {
-        const int8_t* w_row = draft_w_i8 + (size_t)d * (size_t)k_dim;
-        const half* s_row = draft_scales_f16 + (size_t)d * (size_t)num_groups;
-        float acc[kDraft32kRowTile] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-        for (int g_base = 0; g_base < num_groups; g_base += 4) {
-            const int g = g_base + sub;
-            int4 wv = {0, 0, 0, 0};
-            float ws = 0.0f;
-            if (g < num_groups) {
-                wv = reinterpret_cast<const int4*>(w_row + (size_t)g * 128)[pos];
-                ws = __half2float(s_row[g]);
-            }
+        const int sub = lane >> 3;
+        const int pos = lane & 7;
+        const int32_t total_warps = (int32_t)gridDim.x * 8;
+        for (int32_t d = (int32_t)blockIdx.x * 8 + warp; d < draft_vocab_n; d += total_warps) {
+            const int8_t* w_row = draft_w_i8 + (size_t)d * (size_t)k_dim;
+            const half* s_row = draft_scales_f16 + (size_t)d * (size_t)num_groups;
+            float acc[ROW_TILE];
             #pragma unroll
-            for (int r = 0; r < kDraft32kRowTile; ++r) {
-                if (r >= r_cnt) break;
-                int32_t dp = 0;
+            for (int r = 0; r < ROW_TILE; ++r) {
+                acc[r] = 0.0f;
+            }
+
+            for (int g_base = 0; g_base < num_groups; g_base += 4) {
+                const int g = g_base + sub;
+                int4 wv = {0, 0, 0, 0};
+                float ws = 0.0f;
                 if (g < num_groups) {
-                    const int4 xv = reinterpret_cast<const int4*>(&sh_xq[r][g * 32])[pos];
-                    dp = __dp4a(wv.x, xv.x, dp);
-                    dp = __dp4a(wv.y, xv.y, dp);
-                    dp = __dp4a(wv.z, xv.z, dp);
-                    dp = __dp4a(wv.w, xv.w, dp);
+                    wv = reinterpret_cast<const int4*>(w_row + (size_t)g * 128)[pos];
+                    ws = __half2float(s_row[g]);
                 }
-                dp += __shfl_xor_sync(0xffffffffu, dp, 1);
-                dp += __shfl_xor_sync(0xffffffffu, dp, 2);
-                dp += __shfl_xor_sync(0xffffffffu, dp, 4);
-                if (pos == 0 && g < num_groups) {
-                    acc[r] = fmaf((float)dp, ws * sh_xs[r][g], acc[r]);
+                #pragma unroll
+                for (int r = 0; r < ROW_TILE; ++r) {
+                    if (r >= r_cnt) break;
+                    int32_t dp = 0;
+                    if (g < num_groups) {
+                        const int4 xv = reinterpret_cast<const int4*>(&sh_xq[r][g * 32])[pos];
+                        dp = __dp4a(wv.x, xv.x, dp);
+                        dp = __dp4a(wv.y, xv.y, dp);
+                        dp = __dp4a(wv.z, xv.z, dp);
+                        dp = __dp4a(wv.w, xv.w, dp);
+                    }
+                    dp += __shfl_xor_sync(0xffffffffu, dp, 1);
+                    dp += __shfl_xor_sync(0xffffffffu, dp, 2);
+                    dp += __shfl_xor_sync(0xffffffffu, dp, 4);
+                    if (pos == 0 && g < num_groups) {
+                        acc[r] = fmaf((float)dp, ws * sh_xs[r][g], acc[r]);
+                    }
                 }
             }
-        }
-        #pragma unroll
-        for (int r = 0; r < kDraft32kRowTile; ++r) {
-            if (r >= r_cnt) break;
-            acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], 8);
-            acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], 16);
-            if (lane == 0) {
-                out_logits_f16[(size_t)(r_base + r) * (size_t)draft_vocab_n + (size_t)d] =
-                    __float2half_rn(acc[r]);
+            #pragma unroll
+            for (int r = 0; r < ROW_TILE; ++r) {
+                if (r >= r_cnt) break;
+                acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], 8);
+                acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], 16);
+                if (lane == 0) {
+                    out_logits_f16[(size_t)(r_base + r) * (size_t)draft_vocab_n + (size_t)d] =
+                        __float2half_rn(acc[r]);
+                }
             }
         }
     }
+
+    es_internal::es_pdl_trigger();
 }
 
 }  // namespace
@@ -1294,14 +1304,36 @@ extern "C" es_status_t es_dflash2_draft_lm_head_32k_f16(
     int32_t grid_x = (draft_vocab_n + 7) >> 3;
     if (grid_x > 1024) grid_x = 1024;
     if (grid_x < 1) grid_x = 1;
-    const int32_t grid_y = (rows + kDraft32kRowTile - 1) / kDraft32kRowTile;
-    dflash2_draft_lm_head_32k_f16_kernel<<<dim3((unsigned)grid_x, (unsigned)grid_y, 1), dim3(256, 1, 1), 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const half*>(x_f16),
-        draft_w_i8,
-        reinterpret_cast<const half*>(draft_scales_f16),
-        reinterpret_cast<half*>(out_logits_f16),
-        rows, k_dim, draft_vocab_n);
-    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    cudaError_t err;
+    if (rows >= 5 && k_dim <= kDraft32kMaxK8) {
+        const int32_t grid_y = (rows + kDraft32kRowTile8 - 1) / kDraft32kRowTile8;
+        err = es_internal::launch_kernel_pdl(
+            dflash2_draft_lm_head_32k_f16_kernel<kDraft32kRowTile8, kDraft32kMaxK8>,
+            dim3((unsigned)grid_x, (unsigned)grid_y, 1),
+            dim3(256, 1, 1),
+            0,
+            cu_stream,
+            reinterpret_cast<const half*>(x_f16),
+            draft_w_i8,
+            reinterpret_cast<const half*>(draft_scales_f16),
+            reinterpret_cast<half*>(out_logits_f16),
+            rows, k_dim, draft_vocab_n);
+    } else {
+        const int32_t grid_y = (rows + kDraft32kRowTile4 - 1) / kDraft32kRowTile4;
+        err = es_internal::launch_kernel_pdl(
+            dflash2_draft_lm_head_32k_f16_kernel<kDraft32kRowTile4, kDraft32kMaxK>,
+            dim3((unsigned)grid_x, (unsigned)grid_y, 1),
+            dim3(256, 1, 1),
+            0,
+            cu_stream,
+            reinterpret_cast<const half*>(x_f16),
+            draft_w_i8,
+            reinterpret_cast<const half*>(draft_scales_f16),
+            reinterpret_cast<half*>(out_logits_f16),
+            rows, k_dim, draft_vocab_n);
+    }
+    return (err == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 
 extern "C" int es_dflash2_select_tree_bf16(

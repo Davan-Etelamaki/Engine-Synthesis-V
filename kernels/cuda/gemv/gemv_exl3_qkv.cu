@@ -4,6 +4,29 @@
 
 namespace {
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ uint32_t qkv_pdl_prefetch_u4(const uint32_t* ptr, uint64_t l2_pol) {
+    uint4 v;
+#if ES_USE_L2_CACHE_HINT
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(static_cast<unsigned long long>(l2_pol))
+        : "memory");
+#else
+    (void)l2_pol;
+    asm volatile(
+        "ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr)
+        : "memory");
+#endif
+    uint32_t tag = (v.x ^ v.y) ^ (v.z ^ v.w);
+    asm volatile("" : "+r"(tag) :: "memory");
+    return tag;
+}
+#endif
+
 __device__ __forceinline__ void store_half4_safe(half* dst, es_half4 outv) {
     if ((((uintptr_t)dst) & 7) == 0) {
         *reinterpret_cast<es_half4*>(dst) = outv;
@@ -50,28 +73,45 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
     __shared__ float sh_out[128];
     [[maybe_unused]] __shared__ uint32_t sh_tile[(bits > 5) ? 8 : 1][(bits > 5) ? 64 : 1];
 
+    const int blocks_q = q_n >> 7;
+    const int blocks_k = k_n >> 7;
+    const int bx = (int)blockIdx.x;
+    const int row = (splitk_partials != nullptr) ? 0 : (int)blockIdx.y;
+    const half* X_row = X + (size_t)row * k_dim;
+
+    int32_t k_start = 0, k_end = k_dim;
+    if (splitk_partials != nullptr) {
+        const int sk = (int)blockIdx.y;
+        const int num_sk = (int)gridDim.y;
+        const int total_h128 = k_dim >> 7;
+        const int h128_per_sk = (total_h128 + num_sk - 1) / num_sk;
+        k_start = (sk * h128_per_sk) << 7;
+        k_end = ((sk + 1) * h128_per_sk) << 7;
+        if (k_end > k_dim) k_end = k_dim;
+    }
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        constexpr int TILE_U32 = 8 * bits;
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int kt0 = (k_start >> 4) + warp;
+        const uint32_t* pf_B = (bx < blocks_q) ? q_trellis : ((bx < blocks_q + blocks_k) ? k_trellis : v_trellis);
+        const int32_t pf_n = (bx < blocks_q) ? q_n : ((bx < blocks_q + blocks_k) ? k_n : v_n);
+        const int pf_blk = (bx < blocks_q) ? bx : ((bx < blocks_q + blocks_k) ? (bx - blocks_q) : (bx - blocks_q - blocks_k));
+        if (kt0 < (k_end >> 4) && (((uintptr_t)pf_B) & 15u) == 0u) {
+            const uint32_t* bp0 = pf_B + ((size_t)kt0 * (pf_n >> 4) + pf_blk * 8) * TILE_U32;
+            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+        }
+    }
+    if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
+        q_out[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
     cudaGridDependencySynchronize();
 #endif
 
     {
-        const int blocks_q = q_n >> 7;
-        const int blocks_k = k_n >> 7;
-        const int bx = (int)blockIdx.x;
-        const int row = (splitk_partials != nullptr) ? 0 : (int)blockIdx.y;
-        const half* X_row = X + (size_t)row * k_dim;
-
-        int32_t k_start = 0, k_end = k_dim;
-        if (splitk_partials != nullptr) {
-            const int sk = (int)blockIdx.y;
-            const int num_sk = (int)gridDim.y;
-            const int total_h128 = k_dim >> 7;
-            const int h128_per_sk = (total_h128 + num_sk - 1) / num_sk;
-            k_start = (sk * h128_per_sk) << 7;
-            k_end = ((sk + 1) * h128_per_sk) << 7;
-            if (k_end > k_dim) k_end = k_dim;
-        }
-
         if constexpr (bits <= 4) {
             if (bx < blocks_q) {
                 exl3_wide_nt8_compute<bits, cb>(
@@ -103,6 +143,11 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
                 sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 
     if ((threadIdx.x >> 5) == 0) {
         const int lane = threadIdx.x & 31;
@@ -211,10 +256,6 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
             }
         }
     }
-    __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
-#endif
 }
 
 template <int cb>
@@ -235,10 +276,6 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
     __shared__ float sh_red[8][128];
     __shared__ float sh_out[128];
     __shared__ uint32_t sh_tile[8][64];
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
-#endif
 
     const int blocks_q = q_n >> 7;
     const int blocks_k = k_n >> 7;
@@ -276,6 +313,23 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
     }
 
     const int nt_base = blk * 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int kt0 = (k_start >> 4) + warp;
+        if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
+            const uint32_t* bp0 = B32 + ((size_t)kt0 * (n_dim >> 4) + nt_base) * (size_t)(8 * bpw);
+            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+        }
+    }
+    if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
+        q_out[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
+    cudaGridDependencySynchronize();
+#endif
+
     switch (bpw) {
         case 3: exl3_wide_nt8_compute<3, cb>(X_row, B32, suh, k_dim, n_dim, nt_base, sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end); break;
         case 4: exl3_wide_nt8_compute<4, cb>(X_row, B32, suh, k_dim, n_dim, nt_base, sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end); break;
@@ -283,6 +337,11 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
         case 6: exl3_wide_nt8_compute<6, cb>(X_row, B32, suh, k_dim, n_dim, nt_base, sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end); break;
         default: exl3_wide_nt8_compute<8, cb>(X_row, B32, suh, k_dim, n_dim, nt_base, sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end); break;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 
     if (splitk_partials != nullptr) {
         if ((threadIdx.x >> 5) == 0) {
@@ -376,10 +435,6 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
             es_store_128_half_warp(v_out + (size_t)row * v_n + n0, outv, lane);
         }
     }
-    __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
-#endif
 }
 
 template <int bits, int cb>
@@ -398,10 +453,6 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
 {
     __shared__ Exl3MmaSmem sh;
     __shared__ int sh_last;
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
-#endif
 
     const int blocks_q = q_n >> 7;
     const int blocks_k = k_n >> 7;
@@ -440,6 +491,24 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
     const size_t col_base = (size_t)bx * 128;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        constexpr int TILE_U32 = 8 * bits;
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int kt0 = (k_start >> 4) + warp;
+        if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
+            const uint32_t* bp0 = B32 + ((size_t)kt0 * (n_dim >> 4) + nt_base) * TILE_U32;
+            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+        }
+    }
+    if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
+        q_out[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
+    cudaGridDependencySynchronize();
+#endif
+
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
             const int32_t half_qn = q_n >> 1;
@@ -471,17 +540,16 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
         float acc[8][2][4];
         exl3_mma_nt8_compute<bits, cb>(
             X + (size_t)m0 * k_dim, B32, suh, cur_rows, k_dim, n_dim, nt_base, sh, acc, k_start, k_end);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (m0 + 16 >= rows && threadIdx.x == 0) {
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
+#endif
         const int done_idx = pass * (int)gridDim.x + bx;
         exl3_mma_nt8_epilogue(
             acc, sh, sh_last, m0, cur_rows, rows, n0, svh,
             splitk_partials, splitk_done, done_idx, total_n, col_base, store_qkv_row);
     }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if (threadIdx.x == 0) {
-        cudaTriggerProgrammaticLaunchCompletion();
-    }
-#endif
 }
 
 template <int cb>
@@ -500,10 +568,6 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
 {
     __shared__ Exl3MmaSmem sh;
     __shared__ int sh_last;
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
-#endif
 
     const int blocks_q = q_n >> 7;
     const int blocks_k = k_n >> 7;
@@ -543,6 +607,23 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
     const size_t col_base = (size_t)bx * 128;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint32_t pf_tag = 0u;
+    {
+        const int warp = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int kt0 = (k_start >> 4) + warp;
+        if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
+            const uint32_t* bp0 = B32 + ((size_t)kt0 * (n_dim >> 4) + nt_base) * (size_t)(8 * bpw);
+            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+        }
+    }
+    if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
+        q_out[threadIdx.x] = __ushort_as_half((uint16_t)pf_tag);
+    }
+    cudaGridDependencySynchronize();
+#endif
+
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
             const int32_t half_qn = q_n >> 1;
@@ -580,17 +661,16 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
             case 6: exl3_mma_nt8_compute<6, cb>(X_pass, B32, suh, cur_rows, k_dim, n_dim, nt_base, sh, acc, k_start, k_end); break;
             default: exl3_mma_nt8_compute<8, cb>(X_pass, B32, suh, cur_rows, k_dim, n_dim, nt_base, sh, acc, k_start, k_end); break;
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (m0 + 16 >= rows && threadIdx.x == 0) {
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
+#endif
         const int done_idx = pass * (int)gridDim.x + bx;
         exl3_mma_nt8_epilogue(
             acc, sh, sh_last, m0, cur_rows, rows, n0, svh,
             splitk_partials, splitk_done, done_idx, total_n, col_base, store_qkv_row);
     }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if (threadIdx.x == 0) {
-        cudaTriggerProgrammaticLaunchCompletion();
-    }
-#endif
 }
 
 template <int cb>

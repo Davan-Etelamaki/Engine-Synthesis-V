@@ -828,3 +828,106 @@ fn test_template_extrap_multiline_html_cards_deterministic_and_wildcard() {
 	assert p_sec.source == 'template' && p_sec.period_len == 3 && p_sec.has_nonconst_slot
 	assert decode_test_toks(p_sec.draft, strs).starts_with('  <p class="val">30</p>\n</section>\n<section id="s-4">')
 }
+
+fn test_template_extrap_fresh_10x8_grid_svg_qwen_bpe_and_typo_recovery() {
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): ' '
+		u32(30): '<'
+		u32(31): 'svg'
+		u32(32): ' viewBox'
+		u32(33): '="'
+		u32(34): '">'
+		u32(35): 'rect'
+		u32(36): ' x'
+		u32(37): '"'
+		u32(38): ' y'
+		u32(39): ' width'
+		u32(40): ' height'
+		u32(41): ' fill'
+		u32(42): '="#'
+		u32(43): 'f'
+		u32(44): 'e'
+		u32(45): ' />'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready
+	te := TemplateExtrapolator{}
+
+	encode_rect := fn [s2id] (x int, y int) []u32 {
+		return encode_test_parts(['<', 'rect', ' x', '="', '${x}', '"', ' y', '="', '${y}', '"',
+			' width', '="', '90', '"', ' height', '="', '90', '"', ' fill', '="#', '4', 'f',
+			'46', 'e', '5', '"', ' />', '\n'], s2id)
+	}
+
+	mut toks := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ', '1000', ' ',
+		'800', '">', '\n'], s2id)
+	for idx in 0 .. 11 {
+		toks << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+	// Element 11 (x=0, y=100) must never emit bogus negative-x 2-point extrapolation.
+	p11 := te.propose(toks, &dmap, 511)
+	dec11 := decode_test_toks(p11.draft, strs)
+	assert !dec11.contains('x="-900"') && !dec11.contains('y="200"')
+
+	// Element 12 (x=100, y=100) locks 2D grid immediately and emits 511 exact tokens across multiple row wraps.
+	toks << encode_rect(100, 100)
+	p12 := te.propose(toks, &dmap, 511)
+	assert p12.source == 'template' && p12.period_len == 10 && p12.draft.len == 511
+	mut expected := []u32{}
+	for idx in 12 .. 35 {
+		expected << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+	assert p12.draft == expected[..511]
+	dec12 := decode_test_toks(p12.draft, strs)
+	assert dec12.starts_with('<rect x="200" y="100" width="90" height="90" fill="#4f46e5" />\n')
+	assert dec12.contains('<rect x="900" y="100" width="90" height="90" fill="#4f46e5" />\n<rect x="0" y="200"')
+
+	// At element 16 (x=500, y=100), 511 tokens spans TWO full row wraps (row 1->2 and row 2->3).
+	for idx in 12 .. 16 {
+		toks << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+	p16 := te.propose(toks, &dmap, 511)
+	assert p16.source == 'template' && p16.period_len == 10 && p16.draft.len == 511
+	dec16 := decode_test_toks(p16.draft, strs)
+	assert dec16.contains('<rect x="900" y="100" width="90" height="90" fill="#4f46e5" />\n<rect x="0" y="200"')
+	assert dec16.contains('<rect x="900" y="200" width="90" height="90" fill="#4f46e5" />\n<rect x="0" y="300"')
+
+	// Append rows through element 30, then inject the 1-line typo at element 31 (x=0, y=300 missing height=").
+	for idx in 16 .. 30 {
+		toks << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+	toks << encode_test_parts(['<', 'rect', ' x', '="', '0', '"', ' y', '="', '300', '"',
+		' width', '="', '90', '"', ' ', '90', '"', ' fill', '="#', '4', 'f', '46', 'e', '5', '"',
+		' />', '\n'], s2id)
+	for idx in 31 .. 41 {
+		toks << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+	// Element 41 (x=0, y=400) must not emit bogus x="-900".
+	p41 := te.propose(toks, &dmap, 511)
+	assert !decode_test_toks(p41.draft, strs).contains('x="-900"')
+
+	// Element 42 (x=100, y=400): only 1 wrap after typo with phase=1 -> must re-lock immediately!
+	toks << encode_rect(100, 400)
+	p42 := te.propose(toks, &dmap, 511)
+	assert p42.source == 'template' && p42.period_len == 10 && p42.draft.len == 511
+	mut exp_post := []u32{}
+	for idx in 42 .. 65 {
+		exp_post << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+	assert p42.draft == exp_post[..511]
+}

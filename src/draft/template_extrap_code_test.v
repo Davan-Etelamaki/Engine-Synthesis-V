@@ -445,3 +445,96 @@ fn test_code_extrap_sql_protobuf_markdown_and_prose_guards() {
 	assert evaluate_code_blocks(dialogue, lines_dlg, partial_dlg, &dmap, 63).draft.len == 0
 	assert te.propose(dialogue, &dmap, 63).draft.len == 0
 }
+
+fn test_code_extrap_creative_svg_and_html_structural_bridges() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'   ', '     ', ' <', ' </', 'linear', 'Gradient', ' id', '="', 'b', 'ld', 'A', 'B', 'C',
+		' x', ' y', '">', '>', 'stop', ' offset', '%"', ' stop', '-color', '="#', '"/>', '"/><',
+		'a', 'c', 'd', 'e', 'f', 'rect', ' width', ' height', ' fill',
+		' --', 'bg', 'surface', 'text', 'accent', ' #', 'ffffff', 'fa', 'ef',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. Multi-line <linearGradient> blocks with Qwen-BPE '="#' hex colors & generic </linearGradient> closing tag.
+	mut grad := []u32{}
+	ids := ['A', 'B']
+	c0 := ['1a2340', '241a45']
+	c1 := ['0e1530', '150f30']
+	c2 := ['070b1d', '0a0720']
+	for i in 0 .. 2 {
+		grad << enc_code(['   ', ' <', 'linear', 'Gradient', ' id', '="', 'b', 'ld', ids[i], '"',
+			' x', '1', '="', '0', '"', ' y', '1', '="', '0', '"', ' x', '2', '="', '1', '"',
+			' y', '2', '="', '0', '">', '\n'], s2id)
+		grad << enc_code(['     ', ' <', 'stop', ' offset', '="', '0', '%"', ' stop', '-color',
+			'="#', c0[i], '"/><', 'stop', ' offset', '="', '60', '%"', ' stop', '-color', '="#',
+			c1[i], '"/><', 'stop', ' offset', '="', '100', '%"', ' stop', '-color', '="#',
+			c2[i], '"/>', '\n'], s2id)
+		grad << enc_code(['   ', ' </', 'linear', 'Gradient', '>', '\n'], s2id)
+	}
+	p_g0 := te.propose(grad, &dmap, 127)
+	assert p_g0.source == 'wildcard' && p_g0.period_len == 3
+	assert dec_code(p_g0.draft, strs) == '    <linearGradient id="bld'
+
+	mut grad_mid1 := grad.clone()
+	grad_mid1 << enc_code(['   ', ' <', 'linear', 'Gradient', ' id', '="', 'b', 'ld', 'C', '"'], s2id)
+	p_g1 := te.propose(grad_mid1, &dmap, 127)
+	assert p_g1.source == 'wildcard'
+	assert dec_code(p_g1.draft, strs) == ' x1="0" y1="0" x2="1" y2="0">\n      <stop offset="0%" stop-color="#'
+
+	mut grad_mid2 := grad_mid1.clone()
+	grad_mid2 << enc_code([' x', '1', '="', '0', '"', ' y', '1', '="', '0', '"', ' x', '2', '="',
+		'1', '"', ' y', '2', '="', '0', '">', '\n', '     ', ' <', 'stop', ' offset', '="', '0',
+		'%"', ' stop', '-color', '="#', '123048', '"/><'], s2id)
+	p_g2 := te.propose(grad_mid2, &dmap, 127)
+	assert p_g2.source == 'wildcard'
+	assert dec_code(p_g2.draft, strs) == 'stop offset="60%" stop-color="#'
+
+	// 2. Non-linear <stop offset="..."> with varying '="#' hex colors: stops cleanly and bridges structurally.
+	mut stops := []u32{}
+	offs := ['0', '45', '80']
+	scols := ['050518', '121240', '2b1a55']
+	for i in 0 .. 3 {
+		stops << enc_code(['     ', ' <', 'stop', ' offset', '="', offs[i], '%"', ' stop',
+			'-color', '="#', scols[i], '"/>', '\n'], s2id)
+	}
+	p_s0 := te.propose(stops, &dmap, 63)
+	assert p_s0.source == 'wildcard'
+	assert dec_code(p_s0.draft, strs) == '      <stop offset="'
+
+	mut stops_end := stops.clone()
+	stops_end << enc_code(['     ', ' <', 'stop', ' offset', '="', '100', '%"', ' stop',
+		'-color', '="#', '4a2568', '"/>'], s2id)
+	p_s1 := te.propose(stops_end, &dmap, 63)
+	assert p_s1.source == 'wildcard'
+	assert dec_code(p_s1.draft, strs) == '\n      <stop offset="'
+
+	// 3. Creative SVG <rect> with unpredictable x, y, fill="#..." bridges constant width/height/fill skeleton.
+	mut rects := []u32{}
+	rxs := ['40', '115', '205', '270']
+	rys := ['210', '160', '240', '190']
+	rcols := ['1a2340', '241a45', '123048', '0e1530']
+	for i in 0 .. 4 {
+		rects << enc_code(['   ', ' <', 'rect', ' x', '="', rxs[i], '"', ' y', '="', rys[i], '"',
+			' width', '="', '90', '"', ' height', '="', '90', '"', ' fill', '="#', rcols[i],
+			'"/>', '\n'], s2id)
+	}
+	mut rects_mid := rects.clone()
+	rects_mid << enc_code(['   ', ' <', 'rect', ' x', '="', '365', '"', ' y', '="', '180', '"'], s2id)
+	p_rm := te.propose(rects_mid, &dmap, 63)
+	assert p_rm.source == 'wildcard'
+	assert dec_code(p_rm.draft, strs) == ' width="90" height="90" fill="#'
+
+	// 4. CSS custom properties with Qwen-BPE ' #' hex opener bridge across hex values into next '--'.
+	mut css := []u32{}
+	css << enc_code(['   ', ' --', 'bg', ':', ' #', 'f4f6', 'fa', ';', '\n'], s2id)
+	css << enc_code(['   ', ' --', 'surface', ':', ' #', 'ffffff', ';', '\n'], s2id)
+	css << enc_code(['   ', ' --', 'text', ':', ' #', '1e2433', ';', '\n'], s2id)
+	mut css_mid := css.clone()
+	css_mid << enc_code(['   ', ' --', 'accent', ':', ' #', '4f6df5'], s2id)
+	p_css := te.propose(css_mid, &dmap, 63)
+	assert p_css.draft.len == 0 // stops until ';' confirms hex end
+	css_mid << enc_code([';'], s2id)
+	p_css2 := te.propose(css_mid, &dmap, 63)
+	// After ';', bridges '\n    --' (3 tokens < 4 min_out, so safe no-op; verify no garbage).
+	assert p_css2.draft.len == 0 || dec_code(p_css2.draft, strs) == '\n    --'
+}

@@ -791,6 +791,26 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
     __shared__ float sh_wmax[4];
 
     int tid = (int)threadIdx.x;
+    int4 pre_u0 = make_int4(0, 0, 0, 0);
+    int4 pre_u1 = make_int4(0, 0, 0, 0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Issue first up_i8 tile loads before LUT init and gr_pdl_wait() to overlap with both.
+    if constexpr (R_TILE <= 8 && SH_T_CAP <= 512) {
+        const int pw = tid >> 5, pl = tid & 31;
+        if (((hidden_dim & 15) == 0) && ((lowrank & 15) == 0) &&
+            ((reinterpret_cast<uintptr_t>(up_i8) & 15) == 0) &&
+            pw < hc_mult && (lowrank >> 4) >= 8) {
+            const int d_blk0 = (int)blockIdx.x;
+            const int d_loc0 = ((d_blk0 & 1) << 3) + (pl & 7);
+            const int k_grp0 = pl >> 3;
+            const int4* tile0 = reinterpret_cast<const int4*>(up_i8)
+                + (((int64_t)pw * (hidden_dim >> 4) + (d_blk0 >> 1)) * (lowrank >> 4)) * 16;
+            pre_u0 = __ldcs(tile0 + (0 + k_grp0) * 16 + d_loc0);
+            pre_u1 = __ldcs(tile0 + (4 + k_grp0) * 16 + d_loc0);
+        }
+    }
+#endif
+
     gr_init_sigmoid_lut(sh_sig_lut, tid, 128);
     __syncthreads();
     int warp = tid >> 5;
@@ -811,24 +831,6 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
     bool valid_d = (d < hidden_dim);
     bool repacked = ((hidden_dim & 15) == 0) && ((lowrank & 15) == 0);
     bool repacked_vec16 = repacked && ((reinterpret_cast<uintptr_t>(up_i8) & 15) == 0);
-
-    // Preload first up_i8 tile BEFORE gr_pdl_wait() on SM90+ (PDL) so GDDR7 latency
-    // overlaps with down tail completion and the down_partials reduction preamble.
-    int4 pre_u0 = make_int4(0, 0, 0, 0);
-    int4 pre_u1 = make_int4(0, 0, 0, 0);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if constexpr (R_TILE <= 8 && SH_T_CAP <= 512) {
-        if (repacked_vec16 && warp < hc_mult && (lowrank >> 4) >= 8) {
-            int hd16 = hidden_dim >> 4;
-            int lr16 = lowrank >> 4;
-            const int4* u16_base = reinterpret_cast<const int4*>(up_i8);
-            const int4* tile0 = u16_base + (((int64_t)warp * hd16 + d_tile) * lr16) * 16;
-            pre_u0 = __ldcs(tile0 + (0 + k_grp) * 16 + d_local);
-            pre_u1 = __ldcs(tile0 + (4 + k_grp) * 16 + d_local);
-        }
-    }
-#endif
-
     gr_pdl_wait();
 
     // Reduce down_partials (or direct quantize of t_f16) into sh_t.
@@ -1023,12 +1025,10 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
 
     // 8 outputs/CTA: 4 k-groups (lane >> 3) x 8 consecutive outputs (lane & 7) per warp.
     // 8 contiguous int4 loads per k-group = 128B full cache-line coalescing, 2x CTA count for SM saturation.
-    if (k_grp == 0) {
+    if (k_grp == 0 && warp >= hc_mult) {
         #pragma unroll
         for (int rr = 0; rr < R_TILE; ++rr) {
-            if (rr < r_count) {
-                sh_mix[warp][rr][d_sub] = 0.0f;
-            }
+            if (rr < r_count) sh_mix[warp][rr][d_sub] = 0.0f;
         }
     }
 
@@ -1057,7 +1057,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                     float gate = gr_sigmoid_lut_lerp(g_acc, sh_sig_lut);
                     float normed = __half2float(gr_ldg_half(
                         norm_s_f16_in + (int64_t)r * hc_mult * hidden_dim + row_idx));
-                    sh_mix[warp][rr][d_sub] = fmaf(gate, normed, sh_mix[warp][rr][d_sub]);
+                    sh_mix[warp][rr][d_sub] = (h == warp) ? (gate * normed) : fmaf(gate, normed, sh_mix[warp][rr][d_sub]);
                 }
             }
         }
@@ -1493,7 +1493,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
     __shared__ alignas(16) int8_t sh_s_i8[R_TILE][MAX_GROUPS_H * 128];
     __shared__ float sh_s_sc[R_TILE][MAX_GROUPS_H];
     __shared__ float sh_warps[NUM_WARPS];
-    __shared__ float sh_cta[4][NUM_WARPS][R_TILE];
+    __shared__ float sh_cta[3][NUM_WARPS][R_TILE];
     __shared__ alignas(16) half sh_s_f16[EXACT_INJECT_F16 ? R_TILE : 1][EXACT_INJECT_F16 ? (MAX_GROUPS_H * 128) : 1];
 
     namespace cg = cooperative_groups;
@@ -1504,23 +1504,23 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
     const int r_base = (int)blockIdx.y * R_TILE;
     int r_count = rows - r_base;
     if (r_count > R_TILE) r_count = R_TILE;
-    const int tid = (int)threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g_per_h = hidden_dim >> 7;
-    const int j = group * NUM_WARPS + warp;
-    const bool valid_j = (j < total_m);
-    const bool is_exact_inj = EXACT_INJECT_F16 && (j >= lowrank) && (inject_f16 != nullptr);
-    const int k_dim = hc_mult * hidden_dim;
-    const int num_groups = hc_mult * g_per_h;
-    const int g_start = s * g_per_h;
-    const int g_end = g_start + g_per_h;
-    const int grp_in_warp = lane >> 3;
-    const int glane = lane & 7;
-    const int g0 = g_start + grp_in_warp;
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g_per_h = hidden_dim >> 7, j = group * NUM_WARPS + warp;
+    const bool valid_j = (j < total_m), is_exact_inj = EXACT_INJECT_F16 && (j >= lowrank) && (inject_f16 != nullptr);
+    const int k_dim = hc_mult * hidden_dim, num_groups = hc_mult * g_per_h;
+    const int g_start = s * g_per_h, g_end = g_start + g_per_h;
+    const int grp_in_warp = lane >> 3, glane = lane & 7, g0 = g_start + grp_in_warp;
+    const int64_t h_off = (int64_t)s * hidden_dim;
+    const half* nw_ptr = next_hc_norm_w ? (next_hc_norm_w + h_off) : nullptr;
+    const bool vec8_nw = (!nw_ptr || ((reinterpret_cast<uintptr_t>(nw_ptr) & 15) == 0));
+    const int half_warp = tid >> 4, hlane = tid & 15, d8_idx = (half_warp << 4) + hlane;
+    const bool valid_g = (half_warp < g_per_h);
+    const bool write_norm_f16 = (half_warp == group || (group == 0 && half_warp >= n_groups));
 
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
 
+    const uint4 nw_u4 = (valid_g && nw_ptr && vec8_nw)
+        ? __ldg(reinterpret_cast<const uint4*>(nw_ptr) + d8_idx) : make_uint4(0u, 0u, 0u, 0u);
     const int8_t* w_row = nullptr;
     const half* w_sc_row = nullptr;
     bool vec16_ok = false, has_pre0 = false, has_pre1 = false;
@@ -1544,15 +1544,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
 
     gr_pdl_wait();
 
-    const int64_t h_off = (int64_t)s * hidden_dim;
-    const half* nw_ptr = next_hc_norm_w ? (next_hc_norm_w + h_off) : nullptr;
-    const bool vec8_nw = (!nw_ptr || ((reinterpret_cast<uintptr_t>(nw_ptr) & 15) == 0));
-    const int half_warp = tid >> 4;
-    const int hlane = tid & 15;
-    const bool valid_g = (half_warp < g_per_h);
-    const int d8_idx = (half_warp << 4) + hlane;
-    const bool write_norm_f16 = (half_warp == group || (group == 0 && half_warp >= n_groups));
-
     for (int rr = 0; rr < r_count; ++rr) {
         const int r = r_base + rr;
         const int64_t offset = (int64_t)r * k_dim + h_off;
@@ -1572,7 +1563,16 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
         const float rmr = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
         float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         if (valid_g) {
-            gr_norm8_apply_weight(sv0, sv1, nw_ptr, d8_idx, vec8_nw, true, rmr, v);
+            if (nw_ptr && vec8_nw) {
+                float2 n0 = __half22float2(*reinterpret_cast<const half2*>(&nw_u4.x)), n1 = __half22float2(*reinterpret_cast<const half2*>(&nw_u4.y));
+                float2 n2 = __half22float2(*reinterpret_cast<const half2*>(&nw_u4.z)), n3 = __half22float2(*reinterpret_cast<const half2*>(&nw_u4.w));
+                v[0] = sv0.x * rmr * (1.0f + n0.x); v[1] = sv0.y * rmr * (1.0f + n0.y);
+                v[2] = sv0.z * rmr * (1.0f + n1.x); v[3] = sv0.w * rmr * (1.0f + n1.y);
+                v[4] = sv1.x * rmr * (1.0f + n2.x); v[5] = sv1.y * rmr * (1.0f + n2.y);
+                v[6] = sv1.z * rmr * (1.0f + n3.x); v[7] = sv1.w * rmr * (1.0f + n3.y);
+            } else {
+                gr_norm8_apply_weight(sv0, sv1, nw_ptr, d8_idx, false, true, rmr, v);
+            }
             if (write_norm_f16) gr_store_f16_8(bufs.norm_s_f16 + offset, d8_idx, v);
             if constexpr (EXACT_INJECT_F16) gr_store_f16_8(sh_s_f16[rr], d8_idx, v);
         }
@@ -1634,9 +1634,10 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
                         acc_g(g + 4, wv1);
                         wv0 = nxt0; wv1 = nxt1;
                     }
+                    int4 tail_wv = (g + 8 < g_end) ? __ldcs(w16 + ((g + 8) << 3) + glane) : make_int4(0, 0, 0, 0);
                     acc_g(g, wv0);
                     acc_g(g + 4, wv1);
-                    g += 8;
+                    if (g + 8 < g_end) { acc_g(g + 8, tail_wv); g += 12; } else { g += 8; }
                 } else if (has_pre0) {
                     acc_g(g, pre_wv0);
                     g += 4;
@@ -1660,14 +1661,17 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
         }
     }
 
-    asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
     if (valid_j) {
         #pragma unroll
         for (int rr = 0; rr < R_TILE; ++rr) {
-            if (rr < r_count) {
-                float dot = gr_warp_sum(f_acc[rr]);
-                if (lane == 0) *cluster.map_shared_rank(&sh_cta[s][warp][rr], 0) = dot;
-            }
+            if (rr < r_count) f_acc[rr] = gr_warp_sum(f_acc[rr]);
+        }
+    }
+    asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
+    if (s != 0 && valid_j && lane == 0) {
+        #pragma unroll
+        for (int rr = 0; rr < R_TILE; ++rr) {
+            if (rr < r_count) *cluster.map_shared_rank(&sh_cta[s - 1][warp][rr], 0) = f_acc[rr];
         }
     }
     cluster.sync();
@@ -1675,7 +1679,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
         #pragma unroll
         for (int rr = 0; rr < R_TILE; ++rr) {
             if (rr < r_count) {
-                float sum = sh_cta[0][warp][rr] + sh_cta[1][warp][rr] + sh_cta[2][warp][rr] + sh_cta[3][warp][rr];
+                float sum = f_acc[rr] + sh_cta[0][warp][rr] + sh_cta[1][warp][rr] + sh_cta[2][warp][rr];
                 bufs.down_partials[(int64_t)(r_base + rr) * total_m + j] = sum;
             }
         }

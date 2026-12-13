@@ -116,70 +116,82 @@ void moe_dn_grouped_splitk_finalize_kernel(
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
     const int pair = (int)blockIdx.y * 4 + warp;
-    if (pair >= total_pairs) return;
-
-    const int32_t eid = d_expert_ids[pair];
-    const float rw = d_weights[pair];
-    if (eid < 0 || eid >= MOE_MAX_EXPERTS || rw == 0.0f) return;
-
     const int nb = (int)blockIdx.x;
     const int n0 = nb * 128;
     const int c = lane * 4;
-    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     const int64_t base_off = (int64_t)pair * split_k * hidden_dim;
 
-    if (n0 + c + 4 <= hidden_dim) {
-        for (int sk = 0; sk < split_k; ++sk) {
-            float4 vd = *reinterpret_cast<const float4*>(partials + base_off + (int64_t)sk * hidden_dim + n0 + c);
-            v0 += vd.x; v1 += vd.y; v2 += vd.z; v3 += vd.w;
-        }
-    } else {
-        for (int sk = 0; sk < split_k; ++sk) {
-            const float* pd = partials + base_off + (int64_t)sk * hidden_dim + n0 + c;
-            if (n0 + c + 0 < hidden_dim) v0 += pd[0];
-            if (n0 + c + 1 < hidden_dim) v1 += pd[1];
-            if (n0 + c + 2 < hidden_dim) v2 += pd[2];
-            if (n0 + c + 3 < hidden_dim) v3 += pd[3];
+    int32_t eid = -1;
+    float rw = 0.0f;
+    const half* d_svh = nullptr;
+    if (pair < total_pairs) {
+        const int32_t raw_eid = d_expert_ids[pair];
+        const float raw_rw = d_weights[pair];
+        if (raw_eid >= 0 && raw_eid < MOE_MAX_EXPERTS && raw_rw != 0.0f) {
+            eid = raw_eid;
+            rw = raw_rw;
+            d_svh = d_down_svh ? (const half*)d_down_svh[eid] : nullptr;
         }
     }
 
-    sh_d[warp][c + 0] = v0; sh_d[warp][c + 1] = v1; sh_d[warp][c + 2] = v2; sh_d[warp][c + 3] = v3;
-    __syncwarp();
+    es_internal::es_pdl_wait();
 
-    const half* d_svh = d_down_svh ? (const half*)d_down_svh[eid] : nullptr;
-    float dv[4];
-    moe_finalize_svh_128(sh_d[warp], d_svh, n0, lane, dv);
+    if (eid >= 0) {
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
 
-    if (n0 + c < hidden_dim) {
-        if (det_partials != nullptr) {
-            half* dp = det_partials + (int64_t)pair * hidden_dim + n0 + c;
-            if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 7) == 0)) {
-                es_half4 h;
-                h.x = __floats2half2_rn(rw * dv[0], rw * dv[1]);
-                h.y = __floats2half2_rn(rw * dv[2], rw * dv[3]);
-                *reinterpret_cast<es_half4*>(dp) = h;
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    if (n0 + c + i < hidden_dim) dp[i] = __float2half_rn(rw * dv[i]);
-                }
+        if (n0 + c + 4 <= hidden_dim) {
+            for (int sk = 0; sk < split_k; ++sk) {
+                float4 vd = *reinterpret_cast<const float4*>(partials + base_off + (int64_t)sk * hidden_dim + n0 + c);
+                v0 += vd.x; v1 += vd.y; v2 += vd.z; v3 += vd.w;
             }
         } else {
-            float* dp = det_f32 + (int64_t)pair * hidden_dim + n0 + c;
-            if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
-                *reinterpret_cast<float4*>(dp) = make_float4(rw * dv[0], rw * dv[1], rw * dv[2], rw * dv[3]);
-            } else {
-                if (n0 + c + 0 < hidden_dim) dp[0] = rw * dv[0];
-                if (n0 + c + 1 < hidden_dim) dp[1] = rw * dv[1];
-                if (n0 + c + 2 < hidden_dim) dp[2] = rw * dv[2];
-                if (n0 + c + 3 < hidden_dim) dp[3] = rw * dv[3];
+            for (int sk = 0; sk < split_k; ++sk) {
+                const float* pd = partials + base_off + (int64_t)sk * hidden_dim + n0 + c;
+                if (n0 + c + 0 < hidden_dim) v0 += pd[0];
+                if (n0 + c + 1 < hidden_dim) v1 += pd[1];
+                if (n0 + c + 2 < hidden_dim) v2 += pd[2];
+                if (n0 + c + 3 < hidden_dim) v3 += pd[3];
             }
-            if (nb == 0 && lane == 0) {
-                pair_written[pair] = 1;
-                atomicMax(d_max_row, (pair / top_k) + 1);
+        }
+
+        sh_d[warp][c + 0] = v0; sh_d[warp][c + 1] = v1; sh_d[warp][c + 2] = v2; sh_d[warp][c + 3] = v3;
+        __syncwarp();
+
+        float dv[4];
+        moe_finalize_svh_128(sh_d[warp], d_svh, n0, lane, dv);
+
+        if (n0 + c < hidden_dim) {
+            if (det_partials != nullptr) {
+                half* dp = det_partials + (int64_t)pair * hidden_dim + n0 + c;
+                if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 7) == 0)) {
+                    es_half4 h;
+                    h.x = __floats2half2_rn(rw * dv[0], rw * dv[1]);
+                    h.y = __floats2half2_rn(rw * dv[2], rw * dv[3]);
+                    *reinterpret_cast<es_half4*>(dp) = h;
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (n0 + c + i < hidden_dim) dp[i] = __float2half_rn(rw * dv[i]);
+                    }
+                }
+            } else {
+                float* dp = det_f32 + (int64_t)pair * hidden_dim + n0 + c;
+                if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
+                    *reinterpret_cast<float4*>(dp) = make_float4(rw * dv[0], rw * dv[1], rw * dv[2], rw * dv[3]);
+                } else {
+                    if (n0 + c + 0 < hidden_dim) dp[0] = rw * dv[0];
+                    if (n0 + c + 1 < hidden_dim) dp[1] = rw * dv[1];
+                    if (n0 + c + 2 < hidden_dim) dp[2] = rw * dv[2];
+                    if (n0 + c + 3 < hidden_dim) dp[3] = rw * dv[3];
+                }
+                if (nb == 0 && lane == 0) {
+                    pair_written[pair] = 1;
+                    atomicMax(d_max_row, (pair / top_k) + 1);
+                }
             }
         }
     }
+    es_internal::es_pdl_trigger_block();
 }
 
 __global__ __launch_bounds__(128)
@@ -192,19 +204,20 @@ void moe_dn_grouped_det_reduce_f32_kernel(
     int32_t top_k)
 {
     const int32_t r = (int32_t)blockIdx.y;
-    if (r >= *d_max_row) return;
     const int32_t col = (int32_t)blockIdx.x * 128 + (int32_t)threadIdx.x;
-    if (col >= hidden_dim) return;
-
-    float sum = 0.0f;
     const int32_t pair_base = r * top_k;
-    for (int32_t k = 0; k < top_k; ++k) {
-        const int32_t p = pair_base + k;
-        if (pair_written[p]) {
-            sum += det_f32[(int64_t)p * hidden_dim + col];
+    es_internal::es_pdl_wait();
+    if (r < *d_max_row && col < hidden_dim) {
+        float sum = 0.0f;
+        for (int32_t k = 0; k < top_k; ++k) {
+            const int32_t p = pair_base + k;
+            if (pair_written[p]) {
+                sum += det_f32[(int64_t)p * hidden_dim + col];
+            }
         }
+        out_f32[(int64_t)r * hidden_dim + col] = sum;
     }
-    out_f32[(int64_t)r * hidden_dim + col] = sum;
+    es_internal::es_pdl_trigger_block();
 }
 
 template <int bits, int cb, int TM>
@@ -302,6 +315,8 @@ void moe_exl3_down_accum_grouped_kernel(
         const uint32_t* d_trellis = (const uint32_t*)d_down_trellis[eid];
         const half* d_suh = d_down_suh ? (const half*)d_down_suh[eid] : nullptr;
         const half* d_svh = d_down_svh ? (const half*)d_down_svh[eid] : nullptr;
+
+        if (tile_idx == pid_m) es_internal::es_pdl_wait();
 
         float c0[MT][4] = {};
         [[maybe_unused]] float c1[MT][4] = {};
@@ -627,6 +642,7 @@ void moe_exl3_down_accum_grouped_kernel(
             __syncthreads();
         }
     }
+    es_internal::es_pdl_trigger_block();
 }
 
 template <int bits, int cb, int TM>
@@ -638,12 +654,13 @@ static cudaError_t launch_moe_dn_grouped_tm(
     const uint8_t* d_down_bpw, half* det_partials, float* det_f32, uint8_t* pair_written,
     int32_t* d_max_row, float* dn_sk_partials, int32_t split_k)
 {
-    moe_exl3_down_accum_grouped_kernel<bits, cb, TM><<<dn_grid, 256, 0, stream>>>(
+    return es_internal::launch_kernel_pdl(
+        moe_exl3_down_accum_grouped_kernel<bits, cb, TM>,
+        dn_grid, dim3(256, 1, 1), 0, stream,
         act_buf, d_weights, ws.sorted_pairs, ws.tile_eid, ws.tile_start, ws.tile_len, ws.d_num_tiles,
         d_down_trellis, d_down_suh, d_down_svh,
         out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written,
         d_max_row, dn_sk_partials, split_k);
-    return cudaGetLastError();
 }
 
 template <int cb, int TM>
@@ -748,19 +765,19 @@ cudaError_t launch_moe_dn_grouped_ex(
 
     if (eff_sk > 1) {
         dim3 fin_grid((unsigned)((hidden_dim + 127) / 128), (unsigned)((total_pairs + 3) / 4), 1u);
-        moe_dn_grouped_splitk_finalize_kernel<<<fin_grid, 128, 0, stream>>>(
+        err = es_internal::launch_kernel_pdl(
+            moe_dn_grouped_splitk_finalize_kernel, fin_grid, dim3(128, 1, 1), 0, stream,
             sk_partials, d_expert_ids, d_weights, d_down_svh, total_pairs, hidden_dim, top_k, eff_sk,
             det_partials, det_f32, pair_written, d_max_row);
-        err = cudaGetLastError();
         if (err != cudaSuccess) return err;
     }
 
     if (det_partials == nullptr) {
         const int32_t max_rows = (int32_t)((cap_pairs + (size_t)top_k - 1u) / (size_t)top_k);
         dim3 red_grid((unsigned)((hidden_dim + 127) / 128), (unsigned)max_rows, 1u);
-        moe_dn_grouped_det_reduce_f32_kernel<<<red_grid, 128, 0, stream>>>(
+        return es_internal::launch_kernel_pdl(
+            moe_dn_grouped_det_reduce_f32_kernel, red_grid, dim3(128, 1, 1), 0, stream,
             det_f32, pair_written, d_max_row, out_f32, hidden_dim, top_k);
-        return cudaGetLastError();
     }
     return cudaSuccess;
 }

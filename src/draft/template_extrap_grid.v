@@ -30,6 +30,20 @@ fn build_block_close_kinds(vocab_strs []string) map[u32]u8 {
 	return kinds
 }
 
+fn is_xml_tag_ident(s string) bool {
+	if s.len == 0 || s.len > 20 {
+		return false
+	}
+	for ch in s.bytes() {
+		ok := (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`)
+			|| (ch >= `0` && ch <= `9`) || ch == `-` || ch == `_`
+		if !ok {
+			return false
+		}
+	}
+	return (s[0] >= `a` && s[0] <= `z`) || (s[0] >= `A` && s[0] <= `Z`)
+}
+
 fn classify_block_close_tok(s string) u8 {
 	mut lo := 0
 	mut hi := s.len
@@ -60,7 +74,7 @@ fn classify_block_close_tok(s string) u8 {
 			else {}
 		}
 	}
-	return match t {
+	fixed := match t {
 		'</g>' { u8(1) }
 		'</div>' { u8(2) }
 		'</tr>' { u8(3) }
@@ -77,6 +91,24 @@ fn classify_block_close_tok(s string) u8 {
 		'>' { u8(30) }
 		else { u8(0) }
 	}
+	if fixed != 0 {
+		return fixed
+	}
+	if t.len >= 4 && t.starts_with('</') && t.ends_with('>') && is_xml_tag_ident(t[2..t.len - 1]) {
+		return u8(7)
+	}
+	if t.len >= 3 && t.starts_with('</') && is_xml_tag_ident(t[2..]) {
+		return u8(17)
+	}
+	if lo == 0 && hi == s.len {
+		if t.len >= 2 && t.ends_with('>') && is_xml_tag_ident(t[..t.len - 1]) {
+			return u8(37)
+		}
+		if is_xml_tag_ident(t) {
+			return u8(27)
+		}
+	}
+	return u8(0)
 }
 
 fn line_closing_tag_kind(line []u32, dmap &DigitVocabMap) u8 {
@@ -94,24 +126,43 @@ fn line_closing_tag_kind(line []u32, dmap &DigitVocabMap) u8 {
 	rem := end - p
 	if rem == 1 {
 		k0 := dmap.block_close_kinds[line[p]]
-		if k0 >= 1 && k0 <= 6 {
+		if k0 >= 1 && k0 <= 7 {
 			return k0
 		}
 	} else if rem == 2 {
 		k0 := dmap.block_close_kinds[line[p]]
 		k1 := dmap.block_close_kinds[line[p + 1]]
-		if k0 >= 11 && k0 <= 16 && k1 == 30 {
+		if k0 >= 11 && k0 <= 17 && k1 == 30 {
 			return k0 - 10
 		}
-		if k0 == 29 && k1 >= 31 && k1 <= 36 {
+		if k0 == 29 && k1 >= 31 && k1 <= 37 {
 			return k1 - 30
 		}
 	} else if rem == 3 {
 		k0 := dmap.block_close_kinds[line[p]]
 		k1 := dmap.block_close_kinds[line[p + 1]]
 		k2 := dmap.block_close_kinds[line[p + 2]]
-		if k0 == 29 && k1 >= 21 && k1 <= 26 && k2 == 30 {
+		if k0 == 29 && k1 >= 21 && k1 <= 27 && k2 == 30 {
 			return k1 - 20
+		}
+		if k0 == 29 && k1 >= 21 && k1 <= 27 && k2 >= 31 && k2 <= 37 {
+			return u8(7)
+		}
+	} else if rem == 4 || rem == 5 {
+		k0 := dmap.block_close_kinds[line[p]]
+		kl := dmap.block_close_kinds[line[end - 1]]
+		if k0 == 29 && (kl == 30 || (kl >= 31 && kl <= 37)) {
+			mut mid_ok := true
+			for idx := p + 1; idx < end - 1; idx++ {
+				km := dmap.block_close_kinds[line[idx]]
+				if km < 21 || km > 27 {
+					mid_ok = false
+					break
+				}
+			}
+			if mid_ok {
+				return u8(7)
+			}
 		}
 	}
 	return u8(0)
@@ -183,22 +234,57 @@ fn detect_2d_grid_geometry(series [][]i64) (int, int, bool) {
 				break
 			}
 		}
-		w := if second_wrap > first_wrap { second_wrap - first_wrap } else { first_wrap }
-		phase := if second_wrap > first_wrap { w - first_wrap } else { 0 }
-		if w < tpl_grid_min_w || w > tpl_grid_max_w || phase < 0 || phase >= w || n < w + 2 {
-			continue
-		}
-		_, _, outer_ok := match_outer_grid_series(u, w, phase)
-		if !outer_ok {
-			continue
-		}
-		for s_in, v in series {
-			if s_in == s_out {
+		if second_wrap > first_wrap {
+			w := second_wrap - first_wrap
+			phase := w - first_wrap
+			if w < tpl_grid_min_w || w > tpl_grid_max_w || phase < 0 || phase >= w || n < w + 2 {
 				continue
 			}
-			_, _, inner_ok := match_inner_grid_series(v, w, phase)
-			if inner_ok {
-				return w, phase, true
+			_, _, outer_ok := match_outer_grid_series(u, w, phase)
+			if !outer_ok {
+				continue
+			}
+			for s_in, v in series {
+				if s_in == s_out {
+					continue
+				}
+				_, _, inner_ok := match_inner_grid_series(v, w, phase)
+				if inner_ok {
+					return w, phase, true
+				}
+			}
+		} else {
+			// Single wrap visible: infer starting phase from candidate inner series so
+			// recovery after a mid-row break or window truncation locks immediately.
+			for s_in, v in series {
+				if s_in == s_out {
+					continue
+				}
+				x0 := v[first_wrap]
+				dx := v[first_wrap + 1] - x0
+				if dx == 0 {
+					continue
+				}
+				diff := v[0] - x0
+				if diff % dx != 0 {
+					continue
+				}
+				phase := int(diff / dx)
+				w := first_wrap + phase
+				if w < tpl_grid_min_w || w > tpl_grid_max_w || phase < 0 || phase >= w {
+					continue
+				}
+				if (phase == 0 && n < w + 2) || (phase > 0 && first_wrap < 2) {
+					continue
+				}
+				_, _, outer_ok := match_outer_grid_series(u, w, phase)
+				if !outer_ok {
+					continue
+				}
+				_, _, inner_ok := match_inner_grid_series(v, w, phase)
+				if inner_ok {
+					return w, phase, true
+				}
 			}
 		}
 	}
@@ -531,6 +617,67 @@ fn segment_multiline_closing_blocks(lines [][]u32, cur_partial []u32, dmap &Digi
 	return blocks, blk_partial, blk_lines
 }
 
+// has_pending_2d_grid_wrap detects the exact 1-element-into-row-1 boundary (e.g. x=0..900,0
+// and y=0..0,100) where a 2D grid has wrapped once but not yet emitted its second element.
+// Suppressing multi-line period>=2 aliases here prevents bogus k==2 negative-step proposals.
+fn has_pending_2d_grid_wrap(chunks [][]u32, dmap &DigitVocabMap) bool {
+	if chunks.len < tpl_grid_min_w + 1 {
+		return false
+	}
+	last_blk := decompose_template_block(chunks[chunks.len - 1], dmap)
+	if last_blk.vals.len < 2 {
+		return false
+	}
+	mut rev_blocks := [last_blk]
+	for idx := chunks.len - 2; idx >= 0; idx-- {
+		blk := decompose_template_block(chunks[idx], dmap)
+		if blk.skeleton == last_blk.skeleton && blk.vals.len == last_blk.vals.len
+			&& blk.float_vals.len == last_blk.float_vals.len
+			&& blk.hex_runs.len == last_blk.hex_runs.len {
+			rev_blocks << blk
+		} else {
+			break
+		}
+	}
+	n := rev_blocks.len
+	if n < tpl_grid_min_w + 1 {
+		return false
+	}
+	mut has_stepped_outer := false
+	mut has_wrapped_inner := false
+	for s in 0 .. last_blk.vals.len {
+		// rev_blocks[0] is the newest (index n-1); rev_blocks[n-1] is oldest (index 0).
+		newest := rev_blocks[0].vals[s]
+		prev1 := rev_blocks[1].vals[s]
+		oldest := rev_blocks[n - 1].vals[s]
+		mut prev_const := true
+		for ri := 2; ri < n; ri++ {
+			if rev_blocks[ri].vals[s] != prev1 {
+				prev_const = false
+				break
+			}
+		}
+		if prev_const && newest != prev1 {
+			has_stepped_outer = true
+			continue
+		}
+		dx := prev1 - rev_blocks[2].vals[s]
+		if dx != 0 {
+			mut prev_lin := true
+			for ri := 2; ri < n - 1; ri++ {
+				if rev_blocks[ri].vals[s] - rev_blocks[ri + 1].vals[s] != dx {
+					prev_lin = false
+					break
+				}
+			}
+			if prev_lin && ((dx > 0 && newest <= oldest) || (dx < 0 && newest >= oldest)) {
+				has_wrapped_inner = true
+			}
+		}
+	}
+	return has_stepped_outer && has_wrapped_inner
+}
+
 fn evaluate_chunks_with_grid(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int, is_inline bool) TemplateProposal {
 	min_out := if is_inline { 4 } else { 6 }
 	grid_prop := evaluate_2d_grid_chunks(chunks, cur_partial, dmap, eff_cap, is_inline)
@@ -546,7 +693,11 @@ fn evaluate_chunks_with_grid(chunks [][]u32, cur_partial []u32, dmap &DigitVocab
 			}
 		}
 	}
-	return evaluate_chunks(chunks, cur_partial, dmap, eff_cap, is_inline)
+	prop := evaluate_chunks(chunks, cur_partial, dmap, eff_cap, is_inline)
+	if prop.period_len >= 2 && has_pending_2d_grid_wrap(chunks, dmap) {
+		return TemplateProposal{}
+	}
+	return prop
 }
 
 // evaluate_multiline_blocks extrapolates repeating 2..12-line HTML/SVG blocks delimited
@@ -557,7 +708,23 @@ fn evaluate_multiline_blocks(lines [][]u32, cur_partial []u32, dmap &DigitVocabM
 	if blocks.len < 2 {
 		return TemplateProposal{}
 	}
-	prop, _ := evaluate_period(blocks, blk_partial, 1, dmap, eff_cap, false)
+	prop, all_ok := evaluate_period(blocks, blk_partial, 1, dmap, eff_cap, false)
+	if all_ok && prop.draft.len >= 6 {
+		return TemplateProposal{
+			draft:             prop.draft
+			matched_periods:   prop.matched_periods
+			slot_count:        prop.slot_count
+			period_len:        blk_lines
+			has_nonconst_slot: prop.has_nonconst_slot
+			source:            prop.source
+		}
+	}
+	if dmap.code_vocab.ready {
+		cw := evaluate_code_cycle_wildcard(blocks, blk_partial, dmap, eff_cap, false, blk_lines)
+		if cw.draft.len >= 4 {
+			return cw
+		}
+	}
 	if prop.draft.len >= 6 {
 		return TemplateProposal{
 			draft:             prop.draft

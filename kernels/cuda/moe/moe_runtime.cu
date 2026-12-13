@@ -916,14 +916,14 @@ void moe_det_reduce_f16_to_f16_vec4_kernel(
     int32_t top_k,
     int32_t hidden_dim)
 {
-    es_internal::es_pdl_wait();
     const int32_t col4 = (int32_t)(blockIdx.x * 256u + threadIdx.x);
     const int32_t r = (int32_t)blockIdx.y;
     const int32_t h4 = hidden_dim >> 2;
+    const int64_t row_e_base = (int64_t)r * top_k;
+    const es_half4* base4 = reinterpret_cast<const es_half4*>(det_partials) + row_e_base * h4 + col4;
+    es_internal::es_pdl_wait();
     if (r < rows && col4 < h4) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        const int64_t row_e_base = (int64_t)r * top_k;
-        const es_half4* base4 = reinterpret_cast<const es_half4*>(det_partials) + row_e_base * h4 + col4;
         for (int k = 0; k < top_k; ++k) {
             if (d_expert_ids) {
                 const int32_t eid = d_expert_ids[row_e_base + k];
@@ -983,12 +983,13 @@ __global__ void moe_group_count_kernel(
     int32_t total_pairs)
 {
     int p = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    if (p >= total_pairs) return;
-    int32_t eid = d_expert_ids[p];
-    float rw = d_weights[p];
-    if (eid >= 0 && eid < MOE_MAX_EXPERTS && rw != 0.0f) {
-        atomicAdd(&counts[eid], 1);
+    es_internal::es_pdl_wait();
+    if (p < total_pairs) {
+        int32_t eid = d_expert_ids[p];
+        float rw = d_weights[p];
+        if (eid >= 0 && eid < MOE_MAX_EXPERTS && rw != 0.0f) atomicAdd(&counts[eid], 1);
     }
+    es_internal::es_pdl_trigger_block();
 }
 
 __global__ void moe_group_scan_tiles_kernel(
@@ -1009,8 +1010,8 @@ __global__ void moe_group_scan_tiles_kernel(
     int tid = (int)threadIdx.x;
     int base = tid * EPT;
     int32_t c_loc[EPT];
-    int32_t p_sum = 0;
-    int32_t t_sum = 0;
+    int32_t p_sum = 0, t_sum = 0;
+    es_internal::es_pdl_wait();
     #pragma unroll
     for (int i = 0; i < EPT; ++i) {
         int32_t c = counts[base + i];
@@ -1048,6 +1049,7 @@ __global__ void moe_group_scan_tiles_kernel(
         }
         p_cur += c;
     }
+    es_internal::es_pdl_trigger_block();
 }
 
 // Deterministic token-to-expert bucket scatter: processes pairs in strictly
@@ -1062,6 +1064,7 @@ __global__ __launch_bounds__(256) void moe_group_scatter_kernel(
 {
     __shared__ int32_t sh_eid[256];
     const int tid = (int)threadIdx.x;
+    es_internal::es_pdl_wait();
 
     for (int32_t base = 0; base < total_pairs; base += 256) {
         const int32_t chunk_len = (total_pairs - base < 256) ? (total_pairs - base) : 256;
@@ -1070,9 +1073,7 @@ __global__ __launch_bounds__(256) void moe_group_scatter_kernel(
         if (tid < chunk_len) {
             const int32_t raw_eid = d_expert_ids[p];
             const float rw = d_weights[p];
-            if (raw_eid >= 0 && raw_eid < MOE_MAX_EXPERTS && rw != 0.0f) {
-                eid = raw_eid;
-            }
+            if (raw_eid >= 0 && raw_eid < MOE_MAX_EXPERTS && rw != 0.0f) eid = raw_eid;
         }
         sh_eid[tid] = eid;
         __syncthreads();
@@ -1083,23 +1084,17 @@ __global__ __launch_bounds__(256) void moe_group_scatter_kernel(
             #pragma unroll 8
             for (int j = 0; j < chunk_len; ++j) {
                 if (sh_eid[j] == eid) {
-                    if (j < tid) {
-                        ++rank;
-                    } else if (j > tid) {
-                        is_last = false;
-                    }
+                    if (j < tid) ++rank;
+                    else if (j > tid) is_last = false;
                 }
             }
-            const int32_t pos = write_pos[eid] + rank;
-            sorted_pairs[pos] = p;
+            sorted_pairs[write_pos[eid] + rank] = p;
         }
         __syncthreads();
-
-        if (eid >= 0 && is_last) {
-            write_pos[eid] += rank + 1;
-        }
+        if (eid >= 0 && is_last) write_pos[eid] += rank + 1;
         __syncthreads();
     }
+    es_internal::es_pdl_trigger_block();
 }
 
 // CUDA 13.4+ cublasGemmGroupedBatchedEx hot-expert MoE prefill path (rows >= 512, uniform & mixed bpw).
@@ -2141,12 +2136,12 @@ static cudaError_t launch_moe_exl3_mixed_cb(
             if (err != cudaSuccess) return err;
             err = cudaMemsetAsync(ws.d_num_tiles, 0, sizeof(int32_t), stream);
             if (err != cudaSuccess) return err;
-            moe_group_count_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(d_expert_ids, d_weights, ws.counts, total_pairs);
-            if ((err = cudaGetLastError()) != cudaSuccess) return err;
-            moe_group_scan_tiles_kernel<<<1, 256, 0, stream>>>(ws.counts, ws.offsets, ws.write_pos, ws.tile_eid, ws.tile_start, ws.tile_len, ws.d_num_tiles, tile_tm);
-            if ((err = cudaGetLastError()) != cudaSuccess) return err;
-            moe_group_scatter_kernel<<<1, 256, 0, stream>>>(d_expert_ids, d_weights, ws.write_pos, ws.sorted_pairs, total_pairs);
-            if ((err = cudaGetLastError()) != cudaSuccess) return err;
+            err = es_internal::launch_kernel_pdl(moe_group_count_kernel, dim3((unsigned)((total_pairs + 255) / 256), 1, 1), dim3(256, 1, 1), 0, stream, d_expert_ids, d_weights, ws.counts, total_pairs);
+            if (err != cudaSuccess) return err;
+            err = es_internal::launch_kernel_pdl(moe_group_scan_tiles_kernel, dim3(1, 1, 1), dim3(256, 1, 1), 0, stream, ws.counts, ws.offsets, ws.write_pos, ws.tile_eid, ws.tile_start, ws.tile_len, ws.d_num_tiles, tile_tm);
+            if (err != cudaSuccess) return err;
+            err = es_internal::launch_kernel_pdl(moe_group_scatter_kernel, dim3(1, 1, 1), dim3(256, 1, 1), 0, stream, d_expert_ids, d_weights, ws.write_pos, ws.sorted_pairs, total_pairs);
+            if (err != cudaSuccess) return err;
         }
 
         static int moe_fp8_env = -1;
@@ -2201,8 +2196,8 @@ static cudaError_t launch_moe_exl3_mixed_cb(
         const int64_t num_sms = (int64_t)moe_device_sm_count();
         auto pick_sk = [&](int64_t tiles, int32_t k_dim) -> int32_t {
             if (tile_tm > 16 || k_dim < 256) return 1;
-            if (tiles < num_sms * 2) return (k_dim >= 512) ? 4 : 2;
-            return (tiles < num_sms * 3) ? 2 : 1;
+            if (tiles < num_sms) return (k_dim >= 512) ? 4 : 2;
+            return (tiles < num_sms * 2) ? 2 : 1;
         };
         const int32_t gu_sk = pick_sk((int64_t)gu_gx * grid_y, hidden_dim);
         const int32_t dn_sk = pick_sk((int64_t)dn_gx * grid_y, inter_dim);

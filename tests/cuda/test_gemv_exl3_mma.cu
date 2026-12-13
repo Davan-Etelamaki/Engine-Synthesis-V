@@ -285,14 +285,71 @@ void test_dual_and_qkv(int& fail_count, Xorshift32& rng) {
     CUDA_CHECK(cudaFree(d_tv));
 }
 
+void test_ws_gdn_timing(const TestArgs& args, int& fail_count, Xorshift32& rng) {
+    constexpr int32_t k_dim = 2560;
+    constexpr int32_t max_rows = 15;
+    constexpr int32_t bpw = 4;
+    const int32_t n_list[] = {8192, 2560};
+    const int32_t row_list[] = {8, 15};
+
+    std::vector<half> h_x((size_t)max_rows * k_dim), h_suh(k_dim);
+    fill_rand_f16(h_x, rng, -0.5f, 0.5f);
+    fill_rand_f16(h_suh, rng, -1.0f, 1.0f);
+
+    half *d_x = nullptr, *d_suh = nullptr, *d_work = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_suh, h_suh.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_work, h_x.size() * sizeof(half)));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), h_suh.size() * sizeof(half), cudaMemcpyHostToDevice));
+
+    CudaTimer timer;
+    for (int32_t n_dim : n_list) {
+        std::vector<half> h_svh(n_dim);
+        fill_rand_f16(h_svh, rng, -1.0f, 1.0f);
+        const size_t t_u32 = (size_t)(k_dim >> 4) * (size_t)(n_dim >> 4) * (size_t)(8 * bpw);
+        std::vector<uint32_t> h_t(t_u32);
+        exl3_ref::fill_rand_trellis(h_t, rng);
+
+        half *d_svh = nullptr, *d_y = nullptr;
+        uint32_t* d_t = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_svh, h_svh.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y, (size_t)max_rows * n_dim * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_t, t_u32 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemcpy(d_svh, h_svh.data(), h_svh.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_t, h_t.data(), t_u32 * sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+        for (int32_t rows : row_list) {
+            float us = timer.measure_us([&]() {
+                ES_CHECK(es_gemv_exl3_had(
+                    d_x, d_t, d_suh, d_svh, d_work, d_y, rows, k_dim, n_dim, bpw, 0, nullptr));
+            }, args.warmup, args.iters);
+            double bytes = (double)t_u32 * sizeof(uint32_t)
+                         + ((double)rows * k_dim + (double)rows * n_dim + (double)k_dim + (double)n_dim) * sizeof(half);
+            double flops = 2.0 * (double)rows * (double)k_dim * (double)n_dim;
+            char name[96];
+            std::snprintf(name, sizeof(name), "ws_gdn_had_bpw%d_r%d_k%d_n%d", bpw, rows, k_dim, n_dim);
+            report_case(name, us > 0.0f, 0.0f, 0.0f, us, bytes, flops, fail_count);
+        }
+        CUDA_CHECK(cudaFree(d_svh));
+        CUDA_CHECK(cudaFree(d_y));
+        CUDA_CHECK(cudaFree(d_t));
+    }
+
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_suh));
+    CUDA_CHECK(cudaFree(d_work));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    (void)parse_test_args(argc, argv);
+    TestArgs args = parse_test_args(argc, argv);
     int fail_count = 0;
     Xorshift32 rng(0x9A1B2C3Du);
     test_single_had(fail_count, rng);
     test_dual_and_qkv(fail_count, rng);
+    test_ws_gdn_timing(args, fail_count, rng);
     std::printf("test_gemv_exl3_mma: %s (fails=%d)\n", fail_count == 0 ? "PASS" : "FAIL", fail_count);
     return fail_count == 0 ? 0 : 1;
 }

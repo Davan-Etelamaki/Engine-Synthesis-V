@@ -75,6 +75,7 @@ void moe_group_fused_1cta_kernel(
         sh_counts[base + i] = 0;
     }
     __syncthreads();
+    es_internal::es_pdl_wait();
 
     for (int32_t p = tid; p < total_pairs; p += 256) {
         const int32_t eid = d_expert_ids[p];
@@ -163,6 +164,7 @@ void moe_group_fused_1cta_kernel(
         if (eid >= 0 && is_last) sh_write_pos[eid] += rank + 1;
         __syncthreads();
     }
+    es_internal::es_pdl_trigger_block();
 }
 
 __global__ __launch_bounds__(128)
@@ -183,63 +185,74 @@ void moe_gu_grouped_splitk_finalize_kernel(
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
     const int pair = (int)blockIdx.y * 4 + warp;
-    if (pair >= total_pairs) return;
-
-    const int32_t eid = d_expert_ids[pair];
-    const float rw = d_weights[pair];
-    if (eid < 0 || eid >= MOE_MAX_EXPERTS || rw == 0.0f) return;
-
     const int n0 = (int)blockIdx.x * 128;
     const int c = lane * 4;
-    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
     const int64_t pair_stride = (int64_t)inter_dim * 2;
     const int64_t base_off = (int64_t)pair * split_k * pair_stride;
 
-    if (n0 + c + 4 <= inter_dim) {
-        for (int sk = 0; sk < split_k; ++sk) {
-            const float* pg = partials + base_off + (int64_t)sk * pair_stride + n0 + c;
-            const float* pu = pg + inter_dim;
-            float4 vg = *reinterpret_cast<const float4*>(pg);
-            float4 vu = *reinterpret_cast<const float4*>(pu);
-            g0 += vg.x; g1 += vg.y; g2 += vg.z; g3 += vg.w;
-            u0 += vu.x; u1 += vu.y; u2 += vu.z; u3 += vu.w;
-        }
-    } else {
-        for (int sk = 0; sk < split_k; ++sk) {
-            const float* pg = partials + base_off + (int64_t)sk * pair_stride + n0 + c;
-            const float* pu = pg + inter_dim;
-            if (n0 + c + 0 < inter_dim) { g0 += pg[0]; u0 += pu[0]; }
-            if (n0 + c + 1 < inter_dim) { g1 += pg[1]; u1 += pu[1]; }
-            if (n0 + c + 2 < inter_dim) { g2 += pg[2]; u2 += pu[2]; }
-            if (n0 + c + 3 < inter_dim) { g3 += pg[3]; u3 += pu[3]; }
+    int32_t eid = -1;
+    const half* g_svh = nullptr;
+    const half* u_svh = nullptr;
+    if (pair < total_pairs) {
+        const int32_t raw_eid = d_expert_ids[pair];
+        const float rw = d_weights[pair];
+        if (raw_eid >= 0 && raw_eid < MOE_MAX_EXPERTS && rw != 0.0f) {
+            eid = raw_eid;
+            g_svh = d_gate_svh ? (const half*)d_gate_svh[eid] : nullptr;
+            u_svh = d_up_svh ? (const half*)d_up_svh[eid] : nullptr;
         }
     }
 
-    sh_g[warp][c + 0] = g0; sh_g[warp][c + 1] = g1; sh_g[warp][c + 2] = g2; sh_g[warp][c + 3] = g3;
-    sh_u[warp][c + 0] = u0; sh_u[warp][c + 1] = u1; sh_u[warp][c + 2] = u2; sh_u[warp][c + 3] = u3;
-    __syncwarp();
+    es_internal::es_pdl_wait();
 
-    const half* g_svh = d_gate_svh ? (const half*)d_gate_svh[eid] : nullptr;
-    const half* u_svh = d_up_svh ? (const half*)d_up_svh[eid] : nullptr;
-    float gv[4], uv[4];
-    moe_finalize_svh_128(sh_g[warp], g_svh, n0, lane, gv);
-    moe_finalize_svh_128(sh_u[warp], u_svh, n0, lane, uv);
+    if (eid >= 0) {
+        float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
 
-    es_half4 outv;
-    float s0 = (gv[0] / (1.0f + expf(-gv[0]))) * uv[0];
-    float s1 = (gv[1] / (1.0f + expf(-gv[1]))) * uv[1];
-    float s2 = (gv[2] / (1.0f + expf(-gv[2]))) * uv[2];
-    float s3 = (gv[3] / (1.0f + expf(-gv[3]))) * uv[3];
-    outv.x = __floats2half2_rn(s0, s1);
-    outv.y = __floats2half2_rn(s2, s3);
+        if (n0 + c + 4 <= inter_dim) {
+            for (int sk = 0; sk < split_k; ++sk) {
+                const float* pg = partials + base_off + (int64_t)sk * pair_stride + n0 + c;
+                const float* pu = pg + inter_dim;
+                float4 vg = *reinterpret_cast<const float4*>(pg);
+                float4 vu = *reinterpret_cast<const float4*>(pu);
+                g0 += vg.x; g1 += vg.y; g2 += vg.z; g3 += vg.w;
+                u0 += vu.x; u1 += vu.y; u2 += vu.z; u3 += vu.w;
+            }
+        } else {
+            for (int sk = 0; sk < split_k; ++sk) {
+                const float* pg = partials + base_off + (int64_t)sk * pair_stride + n0 + c;
+                const float* pu = pg + inter_dim;
+                if (n0 + c + 0 < inter_dim) { g0 += pg[0]; u0 += pu[0]; }
+                if (n0 + c + 1 < inter_dim) { g1 += pg[1]; u1 += pu[1]; }
+                if (n0 + c + 2 < inter_dim) { g2 += pg[2]; u2 += pu[2]; }
+                if (n0 + c + 3 < inter_dim) { g3 += pg[3]; u3 += pu[3]; }
+            }
+        }
 
-    half* dst_row = act_buf + (int64_t)pair * inter_dim;
-    if (n0 + 128 <= inter_dim) {
-        es_store_128_half_warp(dst_row + n0, outv, lane);
-    } else if (n0 + c < inter_dim) {
-        ((es_half4*)(dst_row + n0))[lane] = outv;
+        sh_g[warp][c + 0] = g0; sh_g[warp][c + 1] = g1; sh_g[warp][c + 2] = g2; sh_g[warp][c + 3] = g3;
+        sh_u[warp][c + 0] = u0; sh_u[warp][c + 1] = u1; sh_u[warp][c + 2] = u2; sh_u[warp][c + 3] = u3;
+        __syncwarp();
+
+        float gv[4], uv[4];
+        moe_finalize_svh_128(sh_g[warp], g_svh, n0, lane, gv);
+        moe_finalize_svh_128(sh_u[warp], u_svh, n0, lane, uv);
+
+        es_half4 outv;
+        float s0 = (gv[0] / (1.0f + expf(-gv[0]))) * uv[0];
+        float s1 = (gv[1] / (1.0f + expf(-gv[1]))) * uv[1];
+        float s2 = (gv[2] / (1.0f + expf(-gv[2]))) * uv[2];
+        float s3 = (gv[3] / (1.0f + expf(-gv[3]))) * uv[3];
+        outv.x = __floats2half2_rn(s0, s1);
+        outv.y = __floats2half2_rn(s2, s3);
+
+        half* dst_row = act_buf + (int64_t)pair * inter_dim;
+        if (n0 + 128 <= inter_dim) {
+            es_store_128_half_warp(dst_row + n0, outv, lane);
+        } else if (n0 + c < inter_dim) {
+            ((es_half4*)(dst_row + n0))[lane] = outv;
+        }
     }
+    es_internal::es_pdl_trigger_block();
 }
 
 template <int bits, int cb, int TM>
@@ -286,9 +299,6 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     const int pid_m = first_pid_m + (local_pid % group_size_m);
     const int pid_n = local_pid / group_size_m;
 
-    int num_tiles = *d_num_tiles;
-    if (pid_m >= num_tiles) return;
-
     const int sk = (int)blockIdx.z;
     int nb = pid_n;
     int warp = threadIdx.x >> 5;
@@ -322,6 +332,10 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     const int ch_start = sk * ch_per_sk;
     int ch_end = ch_start + ch_per_sk;
     if (ch_end > num_chunks) ch_end = num_chunks;
+
+    es_internal::es_pdl_wait();
+    int num_tiles = *d_num_tiles;
+    if (pid_m >= num_tiles) return;
 
     for (int tile_idx = pid_m; tile_idx < num_tiles; tile_idx += num_pid_m) {
         int32_t eid = tile_eid[tile_idx];
@@ -765,6 +779,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             __syncthreads();
         }
     }
+    es_internal::es_pdl_trigger_block();
 }
 
 template <int bits, int cb, int TM>
@@ -795,12 +810,13 @@ static cudaError_t launch_moe_gu_grouped_tm(
             attr_mask |= (1 << dev);
         }
     }
-    moe_exl3_gate_up_swiglu_grouped_kernel<bits, cb, TM><<<gu_grid, 256, gu_smem_bytes, stream>>>(
+    return es_internal::launch_kernel_pdl(
+        moe_exl3_gate_up_swiglu_grouped_kernel<bits, cb, TM>,
+        gu_grid, dim3(256, 1, 1), gu_smem_bytes, stream,
         hidden_f16, ws.sorted_pairs, ws.tile_eid, ws.tile_start, ws.tile_len, ws.d_num_tiles,
         d_gate_trellis, d_gate_suh, d_gate_svh,
         d_up_trellis, d_up_suh, d_up_svh,
         act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, gu_sk_partials, split_k);
-    return cudaGetLastError();
 }
 
 template <int cb, int TM>
@@ -857,11 +873,11 @@ cudaError_t launch_moe_group_fused_1cta(
     int32_t total_pairs,
     int32_t tile_tm)
 {
-    moe_group_fused_1cta_kernel<<<1, 256, 0, stream>>>(
+    return es_internal::launch_kernel_pdl(
+        moe_group_fused_1cta_kernel, dim3(1, 1, 1), dim3(256, 1, 1), 0, stream,
         d_expert_ids, d_weights, ws.counts, ws.offsets,
         ws.tile_eid, ws.tile_start, ws.tile_len, ws.d_num_tiles,
         ws.sorted_pairs, total_pairs, tile_tm);
-    return cudaGetLastError();
 }
 
 cudaError_t prealloc_moe_gu_splitk(int32_t max_rows, int32_t top_k, int32_t est_inter_dim, cudaStream_t stream) {
@@ -905,9 +921,9 @@ cudaError_t launch_moe_gu_grouped_ex(
 
     if (eff_sk > 1) {
         dim3 fin_grid((unsigned)((inter_dim + 127) / 128), (unsigned)((total_pairs + 3) / 4), 1u);
-        moe_gu_grouped_splitk_finalize_kernel<<<fin_grid, 128, 0, stream>>>(
+        return es_internal::launch_kernel_pdl(
+            moe_gu_grouped_splitk_finalize_kernel, fin_grid, dim3(128, 1, 1), 0, stream,
             sk_partials, d_expert_ids, d_weights, d_gate_svh, d_up_svh, act_buf, total_pairs, inter_dim, eff_sk);
-        return cudaGetLastError();
     }
     return cudaSuccess;
 }

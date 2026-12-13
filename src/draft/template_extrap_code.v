@@ -14,6 +14,7 @@ struct CodeVocabMap {
 	is_strong_anch  map[u32]bool
 	is_comma_or_tab map[u32]bool
 	flat_hdr_kind   map[u32]u8
+	ends_with_hash  map[u32]bool
 	ready           bool
 }
 
@@ -41,6 +42,7 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 	mut is_strong_anch := map[u32]bool{}
 	mut is_comma_or_tab := map[u32]bool{}
 	mut flat_hdr_kind := map[u32]u8{}
+	mut ends_with_hash := map[u32]bool{}
 
 	for id_i, s in vocab_strs {
 		if s.len == 0 {
@@ -97,6 +99,10 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 		if is_code_strong_anchor_str(t) {
 			is_strong_anch[tid] = true
 		}
+		if s == '#' || s.ends_with('="#') || s.ends_with(' #') || s.ends_with(':#')
+			|| s.ends_with("'#") {
+			ends_with_hash[tid] = true
+		}
 		hk := classify_code_flat_header_tok(t)
 		if hk != 0 {
 			flat_hdr_kind[tid] = hk
@@ -111,6 +117,7 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 		is_strong_anch:  is_strong_anch
 		is_comma_or_tab: is_comma_or_tab
 		flat_hdr_kind:   flat_hdr_kind
+		ends_with_hash:  ends_with_hash
 		ready:           true
 	}
 }
@@ -334,7 +341,7 @@ fn decompose_code_block(block []u32, dmap &DigitVocabMap) CodeDecompBlock {
 	mut i := 0
 	for i < block.len {
 		tid := block[i]
-		if dmap.has_hash && tid == dmap.hash_tok {
+		if (dmap.has_hash && tid == dmap.hash_tok) || dmap.code_vocab.ends_with_hash[tid] {
 			skel << tid
 			raw_starts << i
 			raw_ends << i + 1
@@ -494,7 +501,7 @@ fn align_code_skeletons(s0 []u32, s1 []u32, dmap &DigitVocabMap, is_inline bool)
 
 fn match_code_block_to_segments(blk CodeDecompBlock, segments [][]u32) (CodeMatchedBlock, bool) {
 	skel := blk.parsed.skeleton
-	if segments.len < 2 || skel.len < segments[0].len || skel[..segments[0].len] != segments[0] {
+	if segments.len < 1 || skel.len < segments[0].len || skel[..segments[0].len] != segments[0] {
 		return CodeMatchedBlock{}, false
 	}
 	mut pos, mut v_idx, mut f_idx, mut h_idx := 0, 0, 0, 0
@@ -588,6 +595,14 @@ fn evaluate_code_det_short(blocks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 		|| prev_blk.float_vals.len != last_blk.float_vals.len
 		|| prev_blk.hex_runs.len != last_blk.hex_runs.len {
 		return TemplateProposal{}
+	}
+	if blocks.len >= 3 {
+		prev2_blk := decompose_template_block(blocks[blocks.len - 3], dmap)
+		if prev2_blk.skeleton == last_blk.skeleton && prev2_blk.vals.len == last_blk.vals.len
+			&& prev2_blk.float_vals.len == last_blk.float_vals.len
+			&& prev2_blk.hex_runs.len == last_blk.hex_runs.len {
+			return TemplateProposal{}
+		}
 	}
 	n_slots := last_blk.vals.len
 	mut slot_preds := [][]i64{len: n_slots}
@@ -694,12 +709,19 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 	}
 	blk1 := decompose_code_block(blocks[blocks.len - 1], dmap)
 	blk0 := decompose_code_block(blocks[blocks.len - 2], dmap)
+	mut segments := [][]u32{}
 	if blk0.parsed.skeleton == blk1.parsed.skeleton {
-		return TemplateProposal{}
-	}
-	segments, aligned := align_code_skeletons(blk0.parsed.skeleton, blk1.parsed.skeleton, dmap, is_inline)
-	if !aligned {
-		return TemplateProposal{}
+		n_var := blk1.parsed.vals.len + blk1.parsed.float_vals.len + blk1.parsed.hex_runs.len
+		if blk1.parsed.skeleton.len < 4 || n_var < 1 {
+			return TemplateProposal{}
+		}
+		segments = [blk1.parsed.skeleton]
+	} else {
+		mut aligned := false
+		segments, aligned = align_code_skeletons(blk0.parsed.skeleton, blk1.parsed.skeleton, dmap, is_inline)
+		if !aligned {
+			return TemplateProposal{}
+		}
 	}
 	m1, ok1 := match_code_block_to_segments(blk1, segments)
 	m0, ok0 := match_code_block_to_segments(blk0, segments)
@@ -836,6 +858,9 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 	}
 
 	if all_ok {
+		if segments.len == 1 && n_hex == 0 {
+			return TemplateProposal{}
+		}
 		target_len := eff_cap + cur_partial.len
 		mut out := []u32{cap: target_len + 32}
 		for fi in 0 .. tpl_max_future_periods {
@@ -915,14 +940,30 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 		for m, seg in segments {
 			for tok in seg {
 				if tok == tpl_slot_sentinel {
-					if !slot_ok[si] || !encode_int_to_digit_tokens(slot_preds[si][fi], sl1.widths[si],
+					if !slot_ok[si] {
+						runs << cur_buf.clone()
+						rcomplete << cur_ok
+						cur_buf = []u32{}
+						cur_ok = true
+						si++
+						continue
+					}
+					if !encode_int_to_digit_tokens(slot_preds[si][fi], sl1.widths[si],
 						sl1.zpad[si], dmap, mut cur_buf) {
 						cur_ok = false
 						break
 					}
 					si++
 				} else if tok == tpl_float_sentinel {
-					if !float_ok[fi_idx] || !encode_fixed_point_to_digit_tokens(float_preds[fi_idx][fi],
+					if !float_ok[fi_idx] {
+						runs << cur_buf.clone()
+						rcomplete << cur_ok
+						cur_buf = []u32{}
+						cur_ok = true
+						fi_idx++
+						continue
+					}
+					if !encode_fixed_point_to_digit_tokens(float_preds[fi_idx][fi],
 						float_fracs[fi_idx], dmap, mut cur_buf) {
 						cur_ok = false
 						break
@@ -930,8 +971,12 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 					fi_idx++
 				} else if tok == tpl_hex_sentinel {
 					if !hex_ok[hi] {
-						cur_ok = false
-						break
+						runs << cur_buf.clone()
+						rcomplete << cur_ok
+						cur_buf = []u32{}
+						cur_ok = true
+						hi++
+						continue
 					}
 					cur_buf << chrono[(k + fi) % hex_cycle[hi]].slots.hex_runs[hi]
 					hi++
