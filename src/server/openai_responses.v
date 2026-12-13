@@ -1058,7 +1058,8 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 		return st.emit(send_event, 'response.in_progress', '"response":${in_prog}')
 	}
 
-	on_delta := fn [mut st, mut h_ptr, send_event, custom_names, prep] (d cognition.StreamDelta) bool {
+	mut srv_buf := &StreamServerToolBuf{}
+	on_delta := fn [mut st, mut h_ptr, mut srv_buf, send_event, custom_names, prep] (d cognition.StreamDelta) bool {
 		if d.reasoning.len > 0 {
 			if st.active_type != 'reasoning' {
 				if st.active_type.len > 0 {
@@ -1110,6 +1111,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			if !st.emit_delta(send_event, 'content', st.active_id, st.output_index, d.content) { return false }
 		}
 		if td := d.tool_call_delta {
+			if h_ptr.cfg_store.snapshot().server_tools_enabled && is_server_tool(td.name) { return true }
 			if prep.tool_choice_none || (!prep.parallel_tool_calls && st.tool_calls.len >= 1) {
 				return true
 			}
@@ -1167,6 +1169,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			}
 		}
 		if tc := d.tool_call {
+			if h_ptr.cfg_store.snapshot().server_tools_enabled && is_server_tool(tc.name) { srv_buf.tcs << tc; return true }
 			if prep.tool_choice_none || (!prep.parallel_tool_calls && st.tool_calls.len >= 1) {
 				st.tc_streaming = false
 				return true
@@ -1243,9 +1246,10 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 		return true
 	}
 
-	prompt_toks, comp_toks, _, _, finish_reason, esv_step, _, cached_prefix := h.stream_scheduled_request_with_cache(prep.prompt,
+	mut prompt_toks, mut comp_toks, _, _, mut finish_reason, esv_step, _, cached_prefix := h.stream_scheduled_request_with_cache(prep.prompt,
 		prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json,
 		run_extras, on_start, on_delta)
+	if srv_buf.tcs.len > 0 && st.tool_calls.len == 0 && st.write_ok { finish_reason, prompt_toks, comp_toks = h.stream_responses_server_tool_followup(prep, resp_id, send_event, mut st, srv_buf.tcs, prompt_toks, comp_toks) }
 
 	if finish_reason == 'overloaded' && !st.started {
 		eprintln('[engine-synthesis] /v1/responses overloaded stream=true resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')

@@ -4,6 +4,7 @@ import cognition
 import config
 import os
 import strings
+import tokenizer
 import x.json2
 
 fn make_test_tool_cfg() config.RuntimeConfig {
@@ -35,6 +36,31 @@ fn test_derive_conversation_id() {
 	assert id1.len == 16
 	assert id1 == id2
 	assert id1 != id3
+
+	assert derive_conversation_id_from_msgs([
+		tokenizer.ChatMessage{
+			role:    'user'
+			content: 'hi'
+		},
+	]) == 'unknown'
+	sys_id := derive_conversation_id_from_msgs([
+		tokenizer.ChatMessage{
+			role:    'system'
+			content: 'You are a helpful assistant.'
+		},
+		tokenizer.ChatMessage{
+			role:    'user'
+			content: 'hi'
+		},
+	])
+	assert sys_id == derive_conversation_id('You are a helpful assistant.')
+	dev_id := derive_conversation_id_from_msgs([
+		tokenizer.ChatMessage{
+			role:    'developer'
+			content: 'Dev prompt'
+		},
+	])
+	assert dev_id == derive_conversation_id('Dev prompt')
 }
 
 fn test_buffer_tool_result() {

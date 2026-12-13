@@ -958,7 +958,9 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		return true
 	}
 	anth_tc_none := is_anthropic_tool_choice_none(req_map)
-	on_delta := fn [mut emit, mut conn_ptr, msg_id, allow_parallel_tools, anth_tc_none] (d cognition.StreamDelta) bool {
+	mut srv_buf := &StreamServerToolBuf{}
+	srv_tools_on := cfg.server_tools_enabled
+	on_delta := fn [mut emit, mut conn_ptr, mut srv_buf, srv_tools_on, msg_id, allow_parallel_tools, anth_tc_none] (d cognition.StreamDelta) bool {
 		mut sb := strings.new_builder(256)
 		if d.reasoning.len > 0 {
 			if emit.blk_type != 'thinking' {
@@ -988,6 +990,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 			sse_named_event(mut sb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"text_delta","text":${jstr(d.content)}}}')
 		}
 		if tc := d.tool_call {
+			if srv_tools_on && is_server_tool(tc.name) { srv_buf.tcs << tc; return true }
 			if anth_tc_none {
 				return true
 			}
@@ -1048,7 +1051,7 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		}
 		return true
 	}
-	_, comp_toks, _, _, finish_reason, _, matched_stop, _ := h.stream_scheduled_request_with_cache(prompt, params,
+	_, mut comp_toks, _, _, finish_reason, _, matched_stop, _ := h.stream_scheduled_request_with_cache(prompt, params,
 		loop_dec, false, tools_json, response_format_json, fwd_extras, on_start, on_delta)
 	if finish_reason == 'overloaded' {
 		if !emit.headers_sent {
@@ -1071,6 +1074,9 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 			'stop_sequence' { 'stop_sequence' }
 			else { 'end_turn' }
 		}
+	}
+	if srv_buf.tcs.len > 0 && emit.tool_idx == 0 {
+		stop_reason, comp_toks = h.stream_anthropic_server_tool_followup(mut conn, mut emit, msg_id, msgs, tools, enable_think, params, loop_dec, tools_json, response_format_json, fwd_extras, srv_buf.tcs, comp_toks)
 	}
 	stop_seq_json := if matched_stop.len > 0 { jstr(matched_stop) } else { 'null' }
 	mut sb := strings.new_builder(512)

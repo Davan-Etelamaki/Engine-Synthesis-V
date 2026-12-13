@@ -1224,7 +1224,9 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		mut tc_cur_val_ptr := &tc_cur_val
 		mut tc_emitted_keys := 0
 		mut tc_emitted_keys_ptr := &tc_emitted_keys
-		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, mut tc_live_ptr, mut tc_name_ptr, mut tc_cur_key_ptr, mut tc_cur_val_ptr, mut tc_emitted_keys_ptr, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools] (d cognition.StreamDelta) bool {
+		mut srv_buf := &StreamServerToolBuf{}
+		srv_tools_on := cfg.server_tools_enabled
+		on_delta := fn [mut emit, mut conn_ptr, mut h_ptr, mut lp_cap, mut lp_cur_ptr, mut tc_live_ptr, mut tc_name_ptr, mut tc_cur_key_ptr, mut tc_cur_val_ptr, mut tc_emitted_keys_ptr, mut srv_buf, srv_tools_on, req_id, ci, choice_pfx, want_logprobs, top_logprobs, parallel_tool_calls, tool_choice_none, tools] (d cognition.StreamDelta) bool {
 			if d.reasoning.len > 0 {
 				evt := '${choice_pfx}{"reasoning_content":${jstr(d.reasoning)},"reasoning":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n'
 				write_sse_chunk(mut conn_ptr, evt) or {
@@ -1257,6 +1259,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 				}
 			}
 			if td := d.tool_call_delta {
+				if srv_tools_on && is_server_tool(td.name) { return true }
 				if tool_choice_none || (!parallel_tool_calls && emit.tool_idx >= 1) {
 					return true
 				}
@@ -1310,6 +1313,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 				}
 			}
 			if tc := d.tool_call {
+				if srv_tools_on && is_server_tool(tc.name) { srv_buf.tcs << tc; return true }
 				if tool_choice_none {
 					unsafe {
 						*tc_live_ptr = false
@@ -1372,8 +1376,11 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			return true
 		}
 
-		prompt_toks, comp_toks, acc_pred, rej_pred, finish_reason, _, _, cached_prefix := h.stream_scheduled_request_with_cache(prompt,
+		mut prompt_toks, mut comp_toks, mut acc_pred, mut rej_pred, mut finish_reason, _, _, cached_prefix := h.stream_scheduled_request_with_cache(prompt,
 			c_params, loop_dec, ban_eos, tools_json, response_format_json, c_extras, on_start, on_delta)
+		if srv_buf.tcs.len > 0 && emit.tool_idx == 0 && emit.write_ok {
+			finish_reason, prompt_toks, comp_toks, acc_pred, rej_pred = h.stream_chat_server_tool_followup(mut conn, mut emit, choice_pfx, msgs, tools, enable_think, preserve_think, custom_tpl, c_params, loop_dec, ban_eos, tools_json, response_format_json, c_extras, req_id, srv_buf.tcs, prompt_toks, comp_toks, acc_pred, rej_pred)
+		}
 		if finish_reason == 'overloaded' {
 			if !emit.headers_sent {
 				write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
