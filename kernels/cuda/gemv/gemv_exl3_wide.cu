@@ -684,8 +684,8 @@ static cudaError_t launch_exl3_fast_wide_cb(
     }
 }
 
-template <int bits, int cb>
-__global__ __launch_bounds__(128, 3)
+template <int bits, int cb, bool HAS_SUH>
+__global__ __launch_bounds__(128, HAS_SUH ? 3 : 4)
 void exl3_gemv_mma_nt8_kernel(
     const half* __restrict__ X,
     const uint32_t* __restrict__ B32,
@@ -705,7 +705,7 @@ void exl3_gemv_mma_nt8_kernel(
     if (splitk_partials != nullptr) {
         const int sk = (int)blockIdx.y;
         const int num_sk = (int)gridDim.y;
-        const int k_shift = (suh != nullptr) ? 7 : 6;
+        constexpr int k_shift = HAS_SUH ? 7 : 6;
         const int num_units = k_dim >> k_shift;
         const int u_per_sk = (num_units + num_sk - 1) / num_sk;
         k_start = (sk * u_per_sk) << k_shift;
@@ -736,11 +736,12 @@ void exl3_gemv_mma_nt8_kernel(
     cudaGridDependencySynchronize();
 #endif
 
+    const half* suh_arg = HAS_SUH ? suh : nullptr;
     for (int m0 = 0, pass = 0; m0 < rows; m0 += 16, ++pass) {
         const int cur_rows = (rows - m0 < 16) ? (rows - m0) : 16;
         float acc[8][2][4];
         exl3_mma_nt8_compute<bits, cb>(
-            X + (size_t)m0 * k_dim, B32, suh, cur_rows, k_dim, n_dim, nt_base, sh, acc, k_start, k_end);
+            X + (size_t)m0 * k_dim, B32, suh_arg, cur_rows, k_dim, n_dim, nt_base, sh, acc, k_start, k_end);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         if (m0 + 16 >= rows && threadIdx.x == 0) {
             cudaTriggerProgrammaticLaunchCompletion();
@@ -986,8 +987,8 @@ static cudaError_t launch_exl3_l1_mr_nt8_inst(
     }
 }
 
-template <int bits>
-static cudaError_t launch_exl3_mma_nt8_inst(
+template <int bits, bool HAS_SUH>
+static cudaError_t launch_exl3_mma_nt8_suh(
     dim3 grid, dim3 block, cudaStream_t stream,
     const half* X, const uint32_t* B32, const half* suh, const half* svh, half* Y,
     int32_t rows, int32_t k_dim, int32_t n_dim, int32_t cb,
@@ -996,19 +997,34 @@ static cudaError_t launch_exl3_mma_nt8_inst(
     switch (cb) {
         case 0:
             return es_internal::launch_kernel_pdl(
-                exl3_gemv_mma_nt8_kernel<bits, 0>,
+                exl3_gemv_mma_nt8_kernel<bits, 0, HAS_SUH>,
                 grid, block, 0, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, splitk_partials, splitk_done);
         case 1:
             return es_internal::launch_kernel_pdl(
-                exl3_gemv_mma_nt8_kernel<bits, 1>,
+                exl3_gemv_mma_nt8_kernel<bits, 1, HAS_SUH>,
                 grid, block, 0, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, splitk_partials, splitk_done);
         case 2:
             return es_internal::launch_kernel_pdl(
-                exl3_gemv_mma_nt8_kernel<bits, 2>,
+                exl3_gemv_mma_nt8_kernel<bits, 2, HAS_SUH>,
                 grid, block, 0, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, splitk_partials, splitk_done);
         default:
             return cudaErrorInvalidValue;
     }
+}
+
+template <int bits>
+static cudaError_t launch_exl3_mma_nt8_inst(
+    dim3 grid, dim3 block, cudaStream_t stream,
+    const half* X, const uint32_t* B32, const half* suh, const half* svh, half* Y,
+    int32_t rows, int32_t k_dim, int32_t n_dim, int32_t cb,
+    float* splitk_partials, int32_t* splitk_done)
+{
+    if (suh == nullptr) {
+        return launch_exl3_mma_nt8_suh<bits, false>(
+            grid, block, stream, X, B32, nullptr, svh, Y, rows, k_dim, n_dim, cb, splitk_partials, splitk_done);
+    }
+    return launch_exl3_mma_nt8_suh<bits, true>(
+        grid, block, stream, X, B32, suh, svh, Y, rows, k_dim, n_dim, cb, splitk_partials, splitk_done);
 }
 
 }  // namespace
@@ -1140,7 +1156,7 @@ cudaError_t launch_exl3_mma_had_cb(
             sk_done = nullptr;
         }
     }
-    if (rows >= 2 && rows <= 8 && suh == nullptr) {
+    if (rows >= 2 && rows <= 8 && suh == nullptr && n_dim < 2048) {
         if (rows <= 4) {
             switch (bits) {
                 case 3: return ::launch_exl3_l1_mr_nt8_inst<3, 4>(grid, block, stream, X, B32, svh, Y, rows, k_dim, n_dim, cb, sk_buf, sk_done);

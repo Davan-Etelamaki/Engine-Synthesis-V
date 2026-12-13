@@ -62,7 +62,7 @@ __device__ __forceinline__ void load_half8_as_float4x2(const half* p, float4& a,
     b = make_float4(f45.x, f45.y, f67.x, f67.y);
 }
 
-__global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
+__global__ __launch_bounds__(256, 2) void ple_inject_small_conv4_f32_kernel(
     float* __restrict__ streams_f32,
     const half* __restrict__ key_f16,
     const half* __restrict__ val_f16,
@@ -96,7 +96,6 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
     const half* ncp = norm_conv_w ? (norm_conv_w + base) : nullptr;
     const half* cw_base = conv1d_w + (int64_t)base * 4;
     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const bool active = (tid < vec_dim);
 
     gr_pdl_wait();
 
@@ -115,11 +114,19 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
     }
 
     float4* st4_s0 = reinterpret_cast<float4*>(conv_state + (int64_t)s0 * 3 * hc_hidden + base);
-    float4 h0 = zero4, h1 = zero4, h2 = zero4;
-    if (all_same && active) {
-        h0 = st4_s0[tid];
-        h1 = st4_s0[hc_vec + tid];
-        h2 = st4_s0[(hc_vec << 1) + tid];
+    float4 h0[2] = {zero4, zero4};
+    float4 h1[2] = {zero4, zero4};
+    float4 h2[2] = {zero4, zero4};
+    if (all_same) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                h0[i] = st4_s0[d4];
+                h1[i] = st4_s0[hc_vec + d4];
+                h2[i] = st4_s0[(hc_vec << 1) + d4];
+            }
+        }
     }
 
     for (int r = 0; r < rows; ++r) {
@@ -129,26 +136,35 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
         const half* kp = key_f16 + s_base;
         const half* vp = val_f16 + v_base;
 
-        float4 kv = zero4, qv = zero4;
+        float4 kv[2] = {zero4, zero4};
+        float4 qv[2] = {zero4, zero4};
         float lsq_k = 0.0f, lsq_q = 0.0f;
-        if (active) {
-            kv = load_half4_as_float4(kp + (tid << 2));
-            qv = s4[tid];
-            lsq_k = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
-            lsq_q = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                kv[i] = load_half4_as_float4(kp + (d4 << 2));
+                qv[i] = s4[d4];
+                lsq_k = fmaf(kv[i].x, kv[i].x, fmaf(kv[i].y, kv[i].y, fmaf(kv[i].z, kv[i].z, fmaf(kv[i].w, kv[i].w, lsq_k))));
+                lsq_q = fmaf(qv[i].x, qv[i].x, fmaf(qv[i].y, qv[i].y, fmaf(qv[i].z, qv[i].z, fmaf(qv[i].w, qv[i].w, lsq_q))));
+            }
         }
         float2 sq_kq = ple_block_sum2(lsq_k, lsq_q, sh_warps, num_warps);
         float inv_k = rsqrtf(sq_kq.x * inv_hidden + eps);
         float inv_q = rsqrtf(sq_kq.y * inv_hidden + eps);
 
         float ldot = 0.0f;
-        if (active) {
-            float4 nkw = nkp ? load_half4_as_float4(nkp + (tid << 2)) : zero4;
-            float4 nqw = nqp ? load_half4_as_float4(nqp + (tid << 2)) : zero4;
-            ldot = fmaf(qv.x * (1.0f + nqw.x), kv.x * (1.0f + nkw.x), ldot);
-            ldot = fmaf(qv.y * (1.0f + nqw.y), kv.y * (1.0f + nkw.y), ldot);
-            ldot = fmaf(qv.z * (1.0f + nqw.z), kv.z * (1.0f + nkw.z), ldot);
-            ldot = fmaf(qv.w * (1.0f + nqw.w), kv.w * (1.0f + nkw.w), ldot);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                float4 nkw = nkp ? load_half4_as_float4(nkp + (d4 << 2)) : zero4;
+                float4 nqw = nqp ? load_half4_as_float4(nqp + (d4 << 2)) : zero4;
+                ldot = fmaf(qv[i].x * (1.0f + nqw.x), kv[i].x * (1.0f + nkw.x), ldot);
+                ldot = fmaf(qv[i].y * (1.0f + nqw.y), kv[i].y * (1.0f + nkw.y), ldot);
+                ldot = fmaf(qv[i].z * (1.0f + nqw.z), kv[i].z * (1.0f + nkw.z), ldot);
+                ldot = fmaf(qv[i].w * (1.0f + nqw.w), kv[i].w * (1.0f + nkw.w), ldot);
+            }
         }
         float dot = gr_block_sum(ldot, sh_warps, num_warps);
         float g = dot * (inv_q * inv_k * gate_scale);
@@ -156,68 +172,86 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
         float ss = (g > 0.0f) ? sqrtf(ag) : ((g < 0.0f) ? -sqrtf(ag) : 0.0f);
         float sig = ple_sigmoid_f(ss);
 
-        float4 vv = zero4;
+        float4 vv[2] = {zero4, zero4};
         float lsq_v = 0.0f;
-        if (active) {
-            vv = load_half4_as_float4(vp + (tid << 2));
-            qv.x = fmaf(sig, vv.x, qv.x);
-            qv.y = fmaf(sig, vv.y, qv.y);
-            qv.z = fmaf(sig, vv.z, qv.z);
-            qv.w = fmaf(sig, vv.w, qv.w);
-            lsq_v = fmaf(vv.x, vv.x, fmaf(vv.y, vv.y, fmaf(vv.z, vv.z, vv.w * vv.w)));
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                vv[i] = load_half4_as_float4(vp + (d4 << 2));
+                qv[i].x = fmaf(sig, vv[i].x, qv[i].x);
+                qv[i].y = fmaf(sig, vv[i].y, qv[i].y);
+                qv[i].z = fmaf(sig, vv[i].z, qv[i].z);
+                qv[i].w = fmaf(sig, vv[i].w, qv[i].w);
+                lsq_v = fmaf(vv[i].x, vv[i].x, fmaf(vv[i].y, vv[i].y, fmaf(vv[i].z, vv[i].z, fmaf(vv[i].w, vv[i].w, lsq_v))));
+            }
         }
         float inv_c = rsqrtf((sig * sig) * gr_block_sum(lsq_v, sh_warps, num_warps) * inv_hidden + eps);
 
-        if (active) {
-            float scale = sig * inv_c;
-            float4 ncw = ncp ? load_half4_as_float4(ncp + (tid << 2)) : zero4;
-            float4 gn4 = make_float4(
-                vv.x * scale * (1.0f + ncw.x),
-                vv.y * scale * (1.0f + ncw.y),
-                vv.z * scale * (1.0f + ncw.z),
-                vv.w * scale * (1.0f + ncw.w));
-            float4 c0, c1, c2;
-            if (all_same) {
-                c0 = h0;
-                c1 = h1;
-                c2 = h2;
-                h0 = h1;
-                h1 = h2;
-                h2 = gn4;
-            } else {
-                int slot = d_slots ? d_slots[r] : 0;
-                if (slot < 0 || slot >= max_slots) slot = 0;
-                float4* st4 = reinterpret_cast<float4*>(conv_state + (int64_t)slot * 3 * hc_hidden + base);
-                c0 = st4[tid];
-                c1 = st4[hc_vec + tid];
-                c2 = st4[(hc_vec << 1) + tid];
-                st4[tid] = c1;
-                st4[hc_vec + tid] = c2;
-                st4[(hc_vec << 1) + tid] = gn4;
+        float scale = sig * inv_c;
+        int slot = 0;
+        float4* st4_r = nullptr;
+        if (!all_same) {
+            slot = d_slots ? d_slots[r] : 0;
+            if (slot < 0 || slot >= max_slots) slot = 0;
+            st4_r = reinterpret_cast<float4*>(conv_state + (int64_t)slot * 3 * hc_hidden + base);
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                float4 ncw = ncp ? load_half4_as_float4(ncp + (d4 << 2)) : zero4;
+                float4 gn4 = make_float4(
+                    vv[i].x * scale * (1.0f + ncw.x),
+                    vv[i].y * scale * (1.0f + ncw.y),
+                    vv[i].z * scale * (1.0f + ncw.z),
+                    vv[i].w * scale * (1.0f + ncw.w));
+                float4 c0, c1, c2;
+                if (all_same) {
+                    c0 = h0[i];
+                    c1 = h1[i];
+                    c2 = h2[i];
+                    h0[i] = h1[i];
+                    h1[i] = h2[i];
+                    h2[i] = gn4;
+                } else {
+                    c0 = st4_r[d4];
+                    c1 = st4_r[hc_vec + d4];
+                    c2 = st4_r[(hc_vec << 1) + d4];
+                    st4_r[d4] = c1;
+                    st4_r[hc_vec + d4] = c2;
+                    st4_r[(hc_vec << 1) + d4] = gn4;
+                }
+                const half* wp = cw_base + (int64_t)d4 * 16;
+                float4 w0, w1, w2, w3;
+                load_half8_as_float4x2(wp, w0, w1);
+                float cs0 = fmaf(c0.x, w0.x, fmaf(c1.x, w0.y, fmaf(c2.x, w0.z, gn4.x * w0.w)));
+                float cs1 = fmaf(c0.y, w1.x, fmaf(c1.y, w1.y, fmaf(c2.y, w1.z, gn4.y * w1.w)));
+                load_half8_as_float4x2(wp + 8, w2, w3);
+                float cs2 = fmaf(c0.z, w2.x, fmaf(c1.z, w2.y, fmaf(c2.z, w2.z, gn4.z * w2.w)));
+                float cs3 = fmaf(c0.w, w3.x, fmaf(c1.w, w3.y, fmaf(c2.w, w3.z, gn4.w * w3.w)));
+                qv[i].x += ple_silu_f(cs0);
+                qv[i].y += ple_silu_f(cs1);
+                qv[i].z += ple_silu_f(cs2);
+                qv[i].w += ple_silu_f(cs3);
+                s4[d4] = qv[i];
             }
-            const half* wp = cw_base + (int64_t)tid * 16;
-            float4 w0, w1, w2, w3;
-            load_half8_as_float4x2(wp, w0, w1);
-            float cs0 = fmaf(c0.x, w0.x, fmaf(c1.x, w0.y, fmaf(c2.x, w0.z, gn4.x * w0.w)));
-            float cs1 = fmaf(c0.y, w1.x, fmaf(c1.y, w1.y, fmaf(c2.y, w1.z, gn4.y * w1.w)));
-            load_half8_as_float4x2(wp + 8, w2, w3);
-            float cs2 = fmaf(c0.z, w2.x, fmaf(c1.z, w2.y, fmaf(c2.z, w2.z, gn4.z * w2.w)));
-            float cs3 = fmaf(c0.w, w3.x, fmaf(c1.w, w3.y, fmaf(c2.w, w3.z, gn4.w * w3.w)));
-            qv.x += ple_silu_f(cs0);
-            qv.y += ple_silu_f(cs1);
-            qv.z += ple_silu_f(cs2);
-            qv.w += ple_silu_f(cs3);
-            s4[tid] = qv;
         }
         if (r + 1 < rows) {
             __syncthreads();
         }
     }
 
-    if (all_same && active) {
-        st4_s0[tid] = h0;
-        st4_s0[hc_vec + tid] = h1;
-        st4_s0[(hc_vec << 1) + tid] = h2;
+    if (all_same) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int d4 = tid + i * (int)blockDim.x;
+            if (d4 < vec_dim) {
+                st4_s0[d4] = h0[i];
+                st4_s0[hc_vec + d4] = h1[i];
+                st4_s0[(hc_vec << 1) + d4] = h2[i];
+            }
+        }
     }
     gr_pdl_trigger();
 }
@@ -884,78 +918,95 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
     }
 
     if (mode == 0) {
+        if (r > 0 && r < win) {
+            gr_pdl_trigger();
+            return;
+        }
         int slot = g_ple_slot0;
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
 
-        if (vec4_ok && conv_k == 4 && ((((uintptr_t)conv1d_w) & 7) == 0)) {
-            const float4* tap_src[3];
-            #pragma unroll
-            for (int tap = 0; tap < 3; ++tap) {
-                int t = r - (3 - tap) * dilation;
-                if (t >= 0) {
-                    tap_src[tap] = reinterpret_cast<const float4*>(gn_buf + (int64_t)t * hc_hidden + base);
-                } else {
-                    int hist_t = win + t;
-                    tap_src[tap] = (hist_t >= 0 && hist_t < win)
-                        ? reinterpret_cast<const float4*>(conv_state + slot_st_base + (int64_t)hist_t * hc_hidden)
-                        : nullptr;
+        if (vec4_ok && conv_k == 4 && dilation == 1 && rows >= 3 && ((((uintptr_t)conv1d_w) & 15) == 0)) {
+            const half* cw_base = conv1d_w + (int64_t)base * 4;
+            const int hc_vec = hc_hidden >> 2;
+            int rr_start = (r == 0) ? 0 : r;
+            int rr_end = (r == 0) ? 3 : (r + 1);
+            #pragma unroll 1
+            for (int rr = rr_start; rr < rr_end; ++rr) {
+                const float4* gn_b = reinterpret_cast<const float4*>(gn_buf + base);
+                const float4* st_b = reinterpret_cast<const float4*>(conv_state + slot_st_base);
+                const float4* t0 = (rr >= 3) ? (gn_b + (int64_t)(rr - 3) * hc_vec) : (st_b + (int64_t)rr * hc_vec);
+                const float4* t1 = (rr >= 2) ? (gn_b + (int64_t)(rr - 2) * hc_vec) : (st_b + (int64_t)(rr + 1) * hc_vec);
+                const float4* t2 = (rr >= 1) ? (gn_b + (int64_t)(rr - 1) * hc_vec) : (st_b + (int64_t)2 * hc_vec);
+                const float4* t3 = gn_b + (int64_t)rr * hc_vec;
+                float4* sr = reinterpret_cast<float4*>(streams_f32 + (int64_t)rr * hc_hidden + base);
+                #pragma unroll 1
+                for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
+                    float4 h0 = t0[d4];
+                    float4 h1 = t1[d4];
+                    float4 h2 = t2[d4];
+                    float4 h3 = t3[d4];
+                    const half* wp = cw_base + (int64_t)d4 * 16;
+                    float4 w0 = load_half4_as_float4(wp);
+                    float cs0 = fmaf(h0.x, w0.x, fmaf(h1.x, w0.y, fmaf(h2.x, w0.z, h3.x * w0.w)));
+                    w0 = load_half4_as_float4(wp + 4);
+                    float cs1 = fmaf(h0.y, w0.x, fmaf(h1.y, w0.y, fmaf(h2.y, w0.z, h3.y * w0.w)));
+                    w0 = load_half4_as_float4(wp + 8);
+                    float cs2 = fmaf(h0.z, w0.x, fmaf(h1.z, w0.y, fmaf(h2.z, w0.z, h3.z * w0.w)));
+                    w0 = load_half4_as_float4(wp + 12);
+                    float cs3 = fmaf(h0.w, w0.x, fmaf(h1.w, w0.y, fmaf(h2.w, w0.z, h3.w * w0.w)));
+                    float4 sv = sr[d4];
+                    sv.x += ple_silu_f(cs0);
+                    sv.y += ple_silu_f(cs1);
+                    sv.z += ple_silu_f(cs2);
+                    sv.w += ple_silu_f(cs3);
+                    sr[d4] = sv;
                 }
             }
-            const float4* gn3 = reinterpret_cast<const float4*>(gn_buf + s_base);
-            float4* s4 = reinterpret_cast<float4*>(streams_f32 + s_base);
-            const half* cw_base = conv1d_w + (int64_t)base * 4;
-            const bool w16_ok = ((((uintptr_t)conv1d_w) & 15) == 0);
-            const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            #pragma unroll 1
-            for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
-                float4 h0 = tap_src[0] ? tap_src[0][d4] : zero4;
-                float4 h1 = tap_src[1] ? tap_src[1][d4] : zero4;
-                float4 h2 = tap_src[2] ? tap_src[2][d4] : zero4;
-                float4 h3 = gn3[d4];
-                const half* wp = cw_base + (int64_t)d4 * 16;
-                float4 w0, w1;
-                if (w16_ok) {
-                    load_half8_as_float4x2(wp, w0, w1);
-                } else {
-                    w0 = load_half4_as_float4(wp);
-                    w1 = load_half4_as_float4(wp + 4);
+            if (blockIdx.y == 0) {
+                int64_t st_off = (int64_t)g_ple_slot0 * win * hc_hidden + base;
+                const float4* gn_tail = reinterpret_cast<const float4*>(gn_buf + (int64_t)(rows - 3) * hc_hidden + base);
+                float4* st_b = reinterpret_cast<float4*>(conv_state + st_off);
+                #pragma unroll 1
+                for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
+                    st_b[d4] = gn_tail[d4];
+                    st_b[hc_vec + d4] = gn_tail[hc_vec + d4];
+                    st_b[(hc_vec << 1) + d4] = gn_tail[(hc_vec << 1) + d4];
                 }
-                float cs0 = fmaf(h0.x, w0.x, fmaf(h1.x, w0.y, fmaf(h2.x, w0.z, h3.x * w0.w)));
-                float cs1 = fmaf(h0.y, w1.x, fmaf(h1.y, w1.y, fmaf(h2.y, w1.z, h3.y * w1.w)));
-                float4 w2, w3;
-                if (w16_ok) {
-                    load_half8_as_float4x2(wp + 8, w2, w3);
-                } else {
-                    w2 = load_half4_as_float4(wp + 8);
-                    w3 = load_half4_as_float4(wp + 12);
-                }
-                float cs2 = fmaf(h0.z, w2.x, fmaf(h1.z, w2.y, fmaf(h2.z, w2.z, h3.z * w2.w)));
-                float cs3 = fmaf(h0.w, w3.x, fmaf(h1.w, w3.y, fmaf(h2.w, w3.z, h3.w * w3.w)));
-                float4 sv = s4[d4];
-                sv.x += ple_silu_f(cs0);
-                sv.y += ple_silu_f(cs1);
-                sv.z += ple_silu_f(cs2);
-                sv.w += ple_silu_f(cs3);
-                s4[d4] = sv;
             }
         } else {
-            for (int d = tid; d < hidden_dim; d += blockDim.x) {
-                int c = base + d;
-                float conv_sum = 0.0f;
-                for (int tap = 0; tap < conv_k; ++tap) {
-                    int t = r - (conv_k - 1 - tap) * dilation;
-                    float hv = 0.0f;
-                    if (t >= 0) {
-                        hv = gn_buf[(int64_t)t * hc_hidden + base + d];
-                    } else {
-                        int hist_t = win + t;
-                        if (hist_t >= 0 && hist_t < win) {
-                            hv = conv_state[slot_st_base + (int64_t)hist_t * hc_hidden + d];
+            int rr_start = (r == 0) ? 0 : r;
+            int rr_end = (r == 0) ? ((win < rows) ? win : rows) : (r + 1);
+            #pragma unroll 1
+            for (int rr = rr_start; rr < rr_end; ++rr) {
+                for (int d = tid; d < hidden_dim; d += blockDim.x) {
+                    int c = base + d;
+                    float conv_sum = 0.0f;
+                    for (int tap = 0; tap < conv_k; ++tap) {
+                        int t = rr - (conv_k - 1 - tap) * dilation;
+                        float hv = 0.0f;
+                        if (t >= 0) {
+                            hv = gn_buf[(int64_t)t * hc_hidden + base + d];
+                        } else {
+                            int hist_t = win + t;
+                            if (hist_t >= 0 && hist_t < win) {
+                                hv = conv_state[slot_st_base + (int64_t)hist_t * hc_hidden + d];
+                            }
                         }
+                        conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
                     }
-                    conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
+                    streams_f32[(int64_t)rr * hc_hidden + base + d] += ple_silu_f(conv_sum);
                 }
-                streams_f32[s_base + d] += ple_silu_f(conv_sum);
+            }
+            if (r == 0) {
+                for (int d = tid; d < hidden_dim; d += blockDim.x) {
+                    for (int t = 0; t < win; ++t) {
+                        int src = rows + t;
+                        float v = (src < win)
+                            ? conv_state[slot_st_base + (int64_t)src * hc_hidden + d]
+                            : gn_buf[(int64_t)(src - win) * hc_hidden + base + d];
+                        conv_state[slot_st_base + (int64_t)t * hc_hidden + d] = v;
+                    }
+                }
             }
         }
     } else {
@@ -963,7 +1014,7 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
         int slot = d_slots ? d_slots[r] : 0;
         if (slot < 0 || slot >= max_slots) slot = 0;
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
-        if (vec4_ok && conv_k == 4 && ((((uintptr_t)conv1d_w) & 7) == 0)) {
+        if (vec4_ok && conv_k == 4 && ((((uintptr_t)conv1d_w) & 15) == 0)) {
             float4* st4 = reinterpret_cast<float4*>(conv_state + slot_st_base);
             const float4* gn4p = reinterpret_cast<const float4*>(gn_buf + s_base);
             float4* s4 = reinterpret_cast<float4*>(streams_f32 + s_base);
@@ -972,7 +1023,6 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
             const int hist_t0 = win - 3 * dilation;
             const int hist_t1 = win - 2 * dilation;
             const int hist_t2 = win - 1 * dilation;
-            const bool w16_ok = ((((uintptr_t)conv1d_w) & 15) == 0);
             const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             #pragma unroll 1
             for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
@@ -991,24 +1041,14 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
                     st4[(int64_t)(win - 1) * hc_vec + d4] = gn4;
                 }
                 const half* wp = cw_base + (int64_t)d4 * 16;
-                float4 w0, w1;
-                if (w16_ok) {
-                    load_half8_as_float4x2(wp, w0, w1);
-                } else {
-                    w0 = load_half4_as_float4(wp);
-                    w1 = load_half4_as_float4(wp + 4);
-                }
+                float4 w0 = load_half4_as_float4(wp);
                 float cs0 = fmaf(h0.x, w0.x, fmaf(h1.x, w0.y, fmaf(h2.x, w0.z, gn4.x * w0.w)));
-                float cs1 = fmaf(h0.y, w1.x, fmaf(h1.y, w1.y, fmaf(h2.y, w1.z, gn4.y * w1.w)));
-                float4 w2, w3;
-                if (w16_ok) {
-                    load_half8_as_float4x2(wp + 8, w2, w3);
-                } else {
-                    w2 = load_half4_as_float4(wp + 8);
-                    w3 = load_half4_as_float4(wp + 12);
-                }
-                float cs2 = fmaf(h0.z, w2.x, fmaf(h1.z, w2.y, fmaf(h2.z, w2.z, gn4.z * w2.w)));
-                float cs3 = fmaf(h0.w, w3.x, fmaf(h1.w, w3.y, fmaf(h2.w, w3.z, gn4.w * w3.w)));
+                w0 = load_half4_as_float4(wp + 4);
+                float cs1 = fmaf(h0.y, w0.x, fmaf(h1.y, w0.y, fmaf(h2.y, w0.z, gn4.y * w0.w)));
+                w0 = load_half4_as_float4(wp + 8);
+                float cs2 = fmaf(h0.z, w0.x, fmaf(h1.z, w0.y, fmaf(h2.z, w0.z, gn4.z * w0.w)));
+                w0 = load_half4_as_float4(wp + 12);
+                float cs3 = fmaf(h0.w, w0.x, fmaf(h1.w, w0.y, fmaf(h2.w, w0.z, gn4.w * w0.w)));
                 float4 sv = s4[d4];
                 sv.x += ple_silu_f(cs0);
                 sv.y += ple_silu_f(cs1);
@@ -1060,85 +1100,40 @@ __global__ __launch_bounds__(256, 3) void ple_update_conv_state_kernel(
     int hc_hidden = hc_mult * hidden_dim;
     int base = h * hidden_dim;
     int win = (conv_k - 1) * dilation;
-    const bool vec4_ok = ((hidden_dim & 3) == 0) &&
-                         ((((uintptr_t)gn_buf) & 15) == 0) &&
-                         ((((uintptr_t)conv_state) & 15) == 0);
-    const int vec_dim = hidden_dim >> 2;
 
     gr_pdl_wait();
 
     int mode = g_ple_slot_mode;
-    if (mode == 1) {
+    if (mode != 2) {
         gr_pdl_trigger();
         return;
     }
 
-    if (mode == 0) {
-        int slot = g_ple_slot0;
+    // mode == 2: mixed-slot serial fallback.
+    for (int r = 0; r < rows; ++r) {
+        int slot = d_slots ? d_slots[r] : 0;
+        if (slot < 0 || slot >= max_slots) slot = 0;
+        int64_t s_base = (int64_t)r * hc_hidden + base;
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
-        if (vec4_ok) {
-            if (win == 3 && rows >= 3) {
-                const float4* src0 = reinterpret_cast<const float4*>(gn_buf + (int64_t)(rows - 3) * hc_hidden + base);
-                const float4* src1 = reinterpret_cast<const float4*>(gn_buf + (int64_t)(rows - 2) * hc_hidden + base);
-                const float4* src2 = reinterpret_cast<const float4*>(gn_buf + (int64_t)(rows - 1) * hc_hidden + base);
-                float4* dst0 = reinterpret_cast<float4*>(conv_state + slot_st_base);
-                float4* dst1 = reinterpret_cast<float4*>(conv_state + slot_st_base + (int64_t)hc_hidden);
-                float4* dst2 = reinterpret_cast<float4*>(conv_state + slot_st_base + (int64_t)2 * hc_hidden);
-                for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
-                    dst0[d4] = src0[d4];
-                    dst1[d4] = src1[d4];
-                    dst2[d4] = src2[d4];
-                }
-            } else {
-                for (int t = 0; t < win; ++t) {
-                    int src = rows + t;
-                    const float4* src_p = (src < win)
-                        ? reinterpret_cast<const float4*>(conv_state + slot_st_base + (int64_t)src * hc_hidden)
-                        : reinterpret_cast<const float4*>(gn_buf + (int64_t)(src - win) * hc_hidden + base);
-                    float4* dst_p = reinterpret_cast<float4*>(conv_state + slot_st_base + (int64_t)t * hc_hidden);
-                    for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
-                        dst_p[d4] = src_p[d4];
-                    }
+        for (int d = tid; d < hidden_dim; d += blockDim.x) {
+            float gn = gn_buf[s_base + d];
+            int c = base + d;
+            float conv_sum = gn * __half2float(conv1d_w[(int64_t)c * conv_k + (conv_k - 1)]);
+            for (int tap = 0; tap < conv_k - 1; ++tap) {
+                int hist_t = win - (conv_k - 1 - tap) * dilation;
+                if (hist_t >= 0 && hist_t < win) {
+                    float hv = conv_state[slot_st_base + (int64_t)hist_t * hc_hidden + d];
+                    conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
                 }
             }
-        } else {
-            for (int d = tid; d < hidden_dim; d += blockDim.x) {
-                for (int t = 0; t < win; ++t) {
-                    int src = rows + t;
-                    float v = (src < win)
-                        ? conv_state[slot_st_base + (int64_t)src * hc_hidden + d]
-                        : gn_buf[(int64_t)(src - win) * hc_hidden + base + d];
-                    conv_state[slot_st_base + (int64_t)t * hc_hidden + d] = v;
-                }
+            for (int t = 0; t < win - 1; ++t) {
+                conv_state[slot_st_base + (int64_t)t * hc_hidden + d] =
+                    conv_state[slot_st_base + (int64_t)(t + 1) * hc_hidden + d];
             }
+            conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
+            streams_f32[s_base + d] += ple_silu_f(conv_sum);
         }
-    } else {
-        // mode == 2: mixed-slot serial fallback.
-        for (int r = 0; r < rows; ++r) {
-            int slot = d_slots ? d_slots[r] : 0;
-            if (slot < 0 || slot >= max_slots) slot = 0;
-            int64_t s_base = (int64_t)r * hc_hidden + base;
-            int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
-            for (int d = tid; d < hidden_dim; d += blockDim.x) {
-                float gn = gn_buf[s_base + d];
-                int c = base + d;
-                float conv_sum = gn * __half2float(conv1d_w[(int64_t)c * conv_k + (conv_k - 1)]);
-                for (int tap = 0; tap < conv_k - 1; ++tap) {
-                    int hist_t = win - (conv_k - 1 - tap) * dilation;
-                    if (hist_t >= 0 && hist_t < win) {
-                        float hv = conv_state[slot_st_base + (int64_t)hist_t * hc_hidden + d];
-                        conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
-                    }
-                }
-                for (int t = 0; t < win - 1; ++t) {
-                    conv_state[slot_st_base + (int64_t)t * hc_hidden + d] =
-                        conv_state[slot_st_base + (int64_t)(t + 1) * hc_hidden + d];
-                }
-                conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
-                streams_f32[s_base + d] += ple_silu_f(conv_sum);
-            }
-            __syncthreads();
-        }
+        __syncthreads();
     }
     gr_pdl_trigger();
 }
@@ -1167,7 +1162,7 @@ static es_status_t es_ple_inject_impl(
     bool has_conv_state_dep = (conv1d_w != nullptr && conv_k > 0 && conv_state != nullptr && win > 0);
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
-    if (has_conv_state_dep && rows >= 16) {
+    if (has_conv_state_dep && rows >= 8) {
         size_t gn_elems = (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim;
         size_t gn_bytes = gn_elems * sizeof(float);
         float* gn_buf = nullptr;
@@ -1196,6 +1191,10 @@ static es_status_t es_ple_inject_impl(
                 return ES_ERR_CUDA;
             }
 
+            if (fixed_slot >= 0 || d_slots == nullptr) {
+                return ES_OK;
+            }
+
             dim3 upd_grid((unsigned)hc_mult, 1u, 1u);
             return launch_kernel_pdl(
                        ple_update_conv_state_kernel, upd_grid, dim3((unsigned)threads), 0, cu_stream,
@@ -1205,7 +1204,7 @@ static es_status_t es_ple_inject_impl(
         }
     }
 
-    if (has_conv_state_dep && rows < 16 && conv_k == 4 && dilation == 1 &&
+    if (has_conv_state_dep && rows < 8 && conv_k == 4 && dilation == 1 &&
         ((hidden_dim & 3) == 0) && ((hidden_dim >> 2) <= 512) &&
         ((((uintptr_t)streams_f32) & 15) == 0) &&
         ((((uintptr_t)conv_state) & 15) == 0) &&
@@ -1216,6 +1215,7 @@ static es_status_t es_ple_inject_impl(
         (!norm_query_w || (((uintptr_t)norm_query_w) & 7) == 0) &&
         (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0)) {
         int small_threads = ((hidden_dim >> 2) + 31) / 32 * 32;
+        if (small_threads > 256) small_threads = 256;
         if (small_threads < 32) small_threads = 32;
         dim3 small_grid((unsigned)hc_mult, 1u, 1u);
         return launch_kernel_pdl(
