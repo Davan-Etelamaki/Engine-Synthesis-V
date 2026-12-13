@@ -291,7 +291,6 @@ void moe_exl3_down_accum_grouped_kernel(
     alignas(16) __shared__ uint4 sh_stage[SH_STAGE_U4];
     float (*sh_out)[SH_OUT_STRIDE] = reinterpret_cast<float (*)[SH_OUT_STRIDE]>(sh_stage);
     __shared__ int32_t sh_pair[TM];
-    __shared__ int32_t sh_row[TM];
     __shared__ float sh_rw[TM];
     [[maybe_unused]] __shared__ uint32_t sh_tile[(bits == 0 || bits > 5) ? 8 : 1][(bits == 0 || bits > 5) ? 64 : 1];
 
@@ -313,7 +312,6 @@ void moe_exl3_down_accum_grouped_kernel(
         if ((int)threadIdx.x < len) {
             int32_t p = sorted_pairs[start + threadIdx.x];
             sh_pair[threadIdx.x] = p;
-            sh_row[threadIdx.x] = p / top_k;
             sh_rw[threadIdx.x] = d_weights[p];
         }
         const uint32_t* d_trellis = (const uint32_t*)d_down_trellis[eid];
@@ -457,15 +455,15 @@ void moe_exl3_down_accum_grouped_kernel(
                         uint32_t d_pf0 = 0u, d_pf1 = 0u;
                         if constexpr (bits == 3) {
                             if (__builtin_expect(chunk_kt == 8, 1)) {
+                                [[maybe_unused]] const int swap_base_swz = (lane >> 3) ^ rs_swap_swz;
                                 [[maybe_unused]] const int rs_m16 = ((lane & 15) < len) ? (lane & 15) : 0;
                                 [[maybe_unused]] const int rs_m16_row = rs_m16 * 16;
-                                [[maybe_unused]] const int rs_m16_swz = rs_m16 & 7;
-                                [[maybe_unused]] const int col_hi = lane >> 4;
+                                [[maybe_unused]] const int m16_base_swz = (lane >> 4) ^ (rs_m16 & 7);
                                 if (lane_in) {
                                     d_pf0 = __ldg(d_ptr);
                                     d_pf1 = __ldg(d_ptr + slice_stride);
                                 }
-                                #pragma unroll 1
+                                #pragma unroll
                                 for (int tk = 0; tk < 8; tk += 2) {
                                     uint32_t cur_d0 = d_pf0, cur_d1 = d_pf1;
                                     if (tk < 6) {
@@ -477,9 +475,8 @@ void moe_exl3_down_accum_grouped_kernel(
                                     }
                                     half2 f0_0[2], f1_0[2];
                                     if constexpr (SWAP_AB) {
-                                        int col16 = tk * 2 + (lane >> 3);
                                         uint32_t x0_0, x1_0, x0_1, x1_1;
-                                        es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_x[rs_swap_row + (col16 ^ rs_swap_swz)]);
+                                        es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_x[rs_swap_row + ((tk * 2) ^ swap_base_swz)]);
                                         es_dq_shfl<3, cb>(cur_d0, lane, f0_0, f1_0);
                                         es_mma_m16n8k16(c0[0],
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[0]),
@@ -495,8 +492,8 @@ void moe_exl3_down_accum_grouped_kernel(
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[1]),
                                                         x0_1, x1_1);
                                     } else if constexpr (TM == 16) {
-                                        const int x_idx0 = rs_m16_row + ((tk * 2 + col_hi) ^ rs_m16_swz);
-                                        const int x_idx1 = rs_m16_row + (((tk + 1) * 2 + col_hi) ^ rs_m16_swz);
+                                        const int x_idx0 = rs_m16_row + ((tk * 2) ^ m16_base_swz);
+                                        const int x_idx1 = rs_m16_row + (((tk + 1) * 2) ^ m16_base_swz);
                                         uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
                                         es_ldmatrix_x4(a0, a1, a2, a3, &cur_x[x_idx0]);
                                         es_dq_shfl<3, cb>(cur_d0, lane, f0_0, f1_0);
@@ -685,65 +682,66 @@ void moe_exl3_down_accum_grouped_kernel(
                 const int mt = blk >> 1;
                 const int hi = (blk & 1) << 1;
 
-                sh_out[lr0][col0]     = nt_valid ? c0[mt][hi]     : 0.0f;
-                sh_out[lr0][col0 + 1] = nt_valid ? c0[mt][hi + 1] : 0.0f;
-                sh_out[lr0][col0 + 8] = nt_valid ? c1[mt][hi]     : 0.0f;
-                sh_out[lr0][col0 + 9] = nt_valid ? c1[mt][hi + 1] : 0.0f;
+                *reinterpret_cast<float2*>(&sh_out[lr0][col0]) =
+                    nt_valid ? make_float2(c0[mt][hi], c0[mt][hi + 1]) : make_float2(0.0f, 0.0f);
+                *reinterpret_cast<float2*>(&sh_out[lr0][col0 + 8]) =
+                    nt_valid ? make_float2(c1[mt][hi], c1[mt][hi + 1]) : make_float2(0.0f, 0.0f);
             }
             __syncthreads();
 
             int m = m_base + warp;
             if (m < len) {
+                const int32_t p = sh_pair[m];
+                const int c = lane * 4;
+                const int col = n0 + c;
                 if (dn_sk_partials != nullptr) {
-                    float* dst = dn_sk_partials + ((int64_t)sh_pair[m] * split_k + sk) * hidden_dim + n0;
-                    const int c = lane * 4;
-                    if (n0 + c + 4 <= hidden_dim) {
-                        *reinterpret_cast<float4*>(dst + c) = make_float4(
-                            sh_out[warp][c], sh_out[warp][c + 1], sh_out[warp][c + 2], sh_out[warp][c + 3]);
+                    float* dst = dn_sk_partials + ((int64_t)p * split_k + sk) * hidden_dim + n0;
+                    if (col + 4 <= hidden_dim) {
+                        *reinterpret_cast<float4*>(dst + c) = *reinterpret_cast<const float4*>(&sh_out[warp][c]);
                     } else {
                         for (int i = 0; i < 4; ++i) {
-                            if (n0 + c + i < hidden_dim) dst[c + i] = sh_out[warp][c + i];
+                            if (col + i < hidden_dim) dst[c + i] = sh_out[warp][c + i];
                         }
                     }
                 } else {
                     float rw = sh_rw[m];
                     float dv[4];
                     moe_finalize_svh_128(&sh_out[warp][0], d_svh, n0, lane, dv);
+                    const int64_t row_off = (int64_t)p * hidden_dim + n0;
                     if (det_partials != nullptr) {
                         if (n0 + 128 <= hidden_dim) {
                             es_half4 h;
                             h.x = __floats2half2_rn(rw * dv[0], rw * dv[1]);
                             h.y = __floats2half2_rn(rw * dv[2], rw * dv[3]);
-                            es_store_128_half_warp(det_partials + (int64_t)sh_pair[m] * hidden_dim + n0, h, lane);
-                        } else if (n0 + lane * 4 < hidden_dim) {
-                            half* dp = det_partials + (int64_t)sh_pair[m] * hidden_dim + n0 + lane * 4;
-                            if (n0 + lane * 4 + 4 <= hidden_dim && (((uintptr_t)dp & 7) == 0)) {
+                            es_store_128_half_warp(det_partials + row_off, h, lane);
+                        } else if (col < hidden_dim) {
+                            half* dp = det_partials + row_off + c;
+                            if (col + 4 <= hidden_dim && (((uintptr_t)dp & 7) == 0)) {
                                 es_half4 h;
                                 h.x = __floats2half2_rn(rw * dv[0], rw * dv[1]);
                                 h.y = __floats2half2_rn(rw * dv[2], rw * dv[3]);
                                 *reinterpret_cast<es_half4*>(dp) = h;
                             } else {
                                 #pragma unroll
-                                for (int c = 0; c < 4; ++c) {
-                                    if (n0 + lane * 4 + c < hidden_dim) dp[c] = __float2half_rn(rw * dv[c]);
+                                for (int i = 0; i < 4; ++i) {
+                                    if (col + i < hidden_dim) dp[i] = __float2half_rn(rw * dv[i]);
                                 }
                             }
                         }
-                    } else if (n0 + lane * 4 < hidden_dim) {
-                        const int32_t p = sh_pair[m];
-                        float* dp = det_f32 + (int64_t)p * hidden_dim + n0 + lane * 4;
-                        if (n0 + lane * 4 + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
+                    } else if (col < hidden_dim) {
+                        float* dp = det_f32 + row_off + c;
+                        if (col + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
                             *reinterpret_cast<float4*>(dp) = make_float4(
                                 rw * dv[0], rw * dv[1], rw * dv[2], rw * dv[3]);
                         } else {
-                            if (n0 + lane * 4 + 0 < hidden_dim) dp[0] = rw * dv[0];
-                            if (n0 + lane * 4 + 1 < hidden_dim) dp[1] = rw * dv[1];
-                            if (n0 + lane * 4 + 2 < hidden_dim) dp[2] = rw * dv[2];
-                            if (n0 + lane * 4 + 3 < hidden_dim) dp[3] = rw * dv[3];
+                            if (col + 0 < hidden_dim) dp[0] = rw * dv[0];
+                            if (col + 1 < hidden_dim) dp[1] = rw * dv[1];
+                            if (col + 2 < hidden_dim) dp[2] = rw * dv[2];
+                            if (col + 3 < hidden_dim) dp[3] = rw * dv[3];
                         }
                         if (nb == 0 && lane == 0) {
                             pair_written[p] = 1;
-                            atomicMax(d_max_row, sh_row[m] + 1);
+                            atomicMax(d_max_row, (p / top_k) + 1);
                         }
                     }
                 }

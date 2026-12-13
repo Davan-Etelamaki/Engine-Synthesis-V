@@ -2101,3 +2101,92 @@ fn test_stray_newline_split_html_cards_and_prose_guard() {
 	assert te_p.propose(prose, &dmap, 63).draft.len == 0
 	assert te_p.try_propose_over_replay(prose, &dmap, prose[..3], prose[..8], true, 0, 511).len == 0
 }
+
+fn test_2d_grid_single_token_quote_typo_recovery_and_prose_zero_fp() {
+	mut vocab := ['<pad>', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '\n', ' ', '"', '""',
+		'<', 'rect', ' x', '="', ' y', ' width', ' height', ' fill', '="#', 'f', 'e', ' />',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog.', ' cat.',
+		'In', ' year', ' we', ' saw', ' birds', ' fly', ' south.']
+	dmap := build_digit_vocab_map_from_vocab_strs(vocab)
+	mut s2id := map[string]u32{}
+	for i, s in vocab {
+		s2id[s] = u32(i)
+	}
+
+	// Build a 10x4 SVG rect grid with a 1-token quote typo (`""` instead of `"`) on row 1 col 1.
+	mut grid_toks := []u32{}
+	for row in 0 .. 4 {
+		y_s := (row * 100).str()
+		for col in 0 .. 10 {
+			x_s := (col * 100).str()
+			mut parts := ['<', 'rect', ' x', '="']
+			for ch in x_s {
+				parts << ch.ascii_str()
+			}
+			parts << ['"', ' y', '="']
+			for ch in y_s {
+				parts << ch.ascii_str()
+			}
+			if row == 1 && col == 1 {
+				parts << '""'
+			} else {
+				parts << '"'
+			}
+			parts << [' width', '="', '9', '0', '"', ' height', '="', '9', '0', '"', ' fill', '="#',
+				'4', 'f', '4', '6', 'e', '5', '"', ' />', '\n']
+			grid_toks << encode_test_parts(parts, s2id)
+		}
+	}
+
+	// Simulate full decode with ReplaySAM + TemplateExtrapolator.
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut pos := 12
+	sam.ingest(grid_toks[..pos])
+	mut rep_hits := 0
+	for pos < grid_toks.len {
+		ctx := grid_toks[..pos].clone()
+		mtp_len := if grid_toks.len - pos >= 3 { 3 } else { grid_toks.len - pos }
+		mtp_cand := grid_toks[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		te_cand := te.try_propose_over_replay(ctx, &dmap, mtp_cand, sm.draft, used_replay, 0, 511)
+		mut prop := []u32{}
+		mut src := 'mtp'
+		if te_cand.len > 0 {
+			prop = te_cand.clone()
+			src = 'te'
+		} else if used_replay {
+			prop = sm.draft.clone()
+			src = 'rep'
+			rep_hits++
+		} else {
+			prop = mtp_cand.clone()
+		}
+		mut acc := 0
+		for acc < prop.len && pos + acc < grid_toks.len && prop[acc] == grid_toks[pos + acc] {
+			acc++
+		}
+		adv := if pos + acc < grid_toks.len { acc + 1 } else { acc }
+		if src == 'te' {
+			te.observe(prop.len, acc, 511)
+		}
+		for i in 0 .. adv {
+			sam.extend(grid_toks[pos + i])
+		}
+		pos += adv
+	}
+	assert rep_hits <= 6, 'expected <= 6 ReplaySAM hits on 10x4 SVG grid with 1-tok quote typo, got ${rep_hits}'
+	assert te.total_accepted > u64(grid_toks.len * 85 / 100), 'expected >85% tokens accepted via TemplateExtrapolator, got ${te.total_accepted}/${grid_toks.len}'
+
+	// English prose zero-FP guard with 1-token word/punctuation variation.
+	prose := encode_test_parts([
+		'In', ' year', ' ', '2', '0', '2', '1', ' we', ' saw', ' ', '3', ' birds', ' fly', ' south.', '\n',
+		'In', ' year', ' ', '2', '0', '2', '2', ' we', ' saw', ' ', '4', ' birds', ' fly', ' south.', '\n',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog.', '\n',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' cat.', '\n',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over',
+	], s2id)
+	mut te_p := TemplateExtrapolator{}
+	assert te_p.propose(prose, &dmap, 63).draft.len == 0
+}

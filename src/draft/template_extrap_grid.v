@@ -122,8 +122,77 @@ fn skeletons_match_ws_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
 	return ws_edits <= 2
 }
 
+fn is_tpl_sentinel(tok u32) bool {
+	return tok == tpl_slot_sentinel || tok == tpl_hex_sentinel || tok == tpl_float_sentinel
+}
+
+// skeletons_match_typo_tolerant extends ws-tolerant matching to tolerate an isolated
+// single-token non-sentinel literal typo (substitution, insertion, or deletion) on
+// structured templates (skeleton len >= 8) so a stray quote/punctuation typo does not
+// shatter 2D grid history.
+fn skeletons_match_typo_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
+	if skeletons_match_ws_tolerant(a, b, dmap) {
+		return true
+	}
+	if a.len < 8 || b.len < 8 {
+		return false
+	}
+	diff := a.len - b.len
+	if diff == 0 {
+		mut mismatches := 0
+		for i in 0 .. a.len {
+			if a[i] != b[i] {
+				if is_tpl_sentinel(a[i]) || is_tpl_sentinel(b[i]) {
+					return false
+				}
+				mismatches++
+				if mismatches > 1 {
+					return false
+				}
+			}
+		}
+		return mismatches == 1
+	}
+	if diff == 1 {
+		mut i := 0
+		mut j := 0
+		mut skipped := false
+		for i < a.len && j < b.len {
+			if a[i] == b[j] {
+				i++
+				j++
+			} else if !skipped && !is_tpl_sentinel(a[i]) {
+				skipped = true
+				i++
+			} else {
+				return false
+			}
+		}
+		return true
+	}
+	if diff == -1 {
+		mut i := 0
+		mut j := 0
+		mut skipped := false
+		for i < a.len && j < b.len {
+			if a[i] == b[j] {
+				i++
+				j++
+			} else if !skipped && !is_tpl_sentinel(b[j]) {
+				skipped = true
+				j++
+			} else {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // match_partial_prefix_ws_tolerant aligns cur_partial against the start of out,
-// tolerating at most 2 inserted, deleted, or equivalent horizontal-whitespace tokens.
+// tolerating at most 2 inserted, deleted, or equivalent horizontal-whitespace tokens,
+// or 1 isolated non-sentinel literal typo after >= 4 matched non-whitespace tokens.
 // Returns the index in out where the remaining draft begins, or -1 on mismatch.
 fn match_partial_prefix_ws_tolerant(out []u32, cur_partial []u32, dmap &DigitVocabMap) int {
 	if cur_partial.len == 0 {
@@ -135,6 +204,7 @@ fn match_partial_prefix_ws_tolerant(out []u32, cur_partial []u32, dmap &DigitVoc
 	mut i := 0
 	mut j := 0
 	mut ws_edits := 0
+	mut typo_edits := 0
 	mut matched_non_ws := 0
 	for j < cur_partial.len {
 		if i < out.len && out[i] == cur_partial[j] {
@@ -145,17 +215,28 @@ fn match_partial_prefix_ws_tolerant(out []u32, cur_partial []u32, dmap &DigitVoc
 			j++
 			continue
 		}
-		if ws_edits >= 2 {
-			return -1
-		}
-		if is_horiz_ws_tok(cur_partial[j], dmap) {
+		if ws_edits < 2 && is_horiz_ws_tok(cur_partial[j], dmap) {
 			j++
 			ws_edits++
-		} else {
-			return -1
+			continue
 		}
+		if matched_non_ws >= 4 && typo_edits == 0 && i < out.len {
+			if j + 1 == cur_partial.len
+				|| (i + 1 < out.len && out[i + 1] == cur_partial[j + 1]) {
+				i++
+				j++
+				typo_edits++
+				continue
+			}
+			if j + 1 < cur_partial.len && out[i] == cur_partial[j + 1] {
+				j++
+				typo_edits++
+				continue
+			}
+		}
+		return -1
 	}
-	if i == 0 || i >= out.len || (ws_edits > 0 && matched_non_ws == 0) {
+	if i == 0 || i >= out.len || ((ws_edits > 0 || typo_edits > 0) && matched_non_ws == 0) {
 		return -1
 	}
 	return i
@@ -639,11 +720,18 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 		return TemplateProposal{}
 	}
 	mut rev_blocks := [last_blk]
+	mut typo_blocks := 0
 	for idx := chunks.len - 2; idx >= 0; idx-- {
 		blk := decompose_template_block(chunks[idx], dmap)
-		if skeletons_match_ws_tolerant(blk.skeleton, last_blk.skeleton, dmap)
-			&& blk.vals.len == last_blk.vals.len && blk.float_vals.len == last_blk.float_vals.len
-			&& blk.hex_runs.len == last_blk.hex_runs.len {
+		if blk.vals.len != last_blk.vals.len || blk.float_vals.len != last_blk.float_vals.len
+			|| blk.hex_runs.len != last_blk.hex_runs.len {
+			break
+		}
+		if skeletons_match_ws_tolerant(blk.skeleton, last_blk.skeleton, dmap) {
+			rev_blocks << blk
+		} else if typo_blocks < 2
+			&& skeletons_match_typo_tolerant(blk.skeleton, last_blk.skeleton, dmap) {
+			typo_blocks++
 			rev_blocks << blk
 		} else {
 			break
@@ -990,11 +1078,18 @@ fn has_pending_2d_grid_wrap(chunks [][]u32, dmap &DigitVocabMap) bool {
 		return false
 	}
 	mut rev_blocks := [last_blk]
+	mut typo_blocks := 0
 	for idx := chunks.len - 2; idx >= 0; idx-- {
 		blk := decompose_template_block(chunks[idx], dmap)
-		if skeletons_match_ws_tolerant(blk.skeleton, last_blk.skeleton, dmap)
-			&& blk.vals.len == last_blk.vals.len && blk.float_vals.len == last_blk.float_vals.len
-			&& blk.hex_runs.len == last_blk.hex_runs.len {
+		if blk.vals.len != last_blk.vals.len || blk.float_vals.len != last_blk.float_vals.len
+			|| blk.hex_runs.len != last_blk.hex_runs.len {
+			break
+		}
+		if skeletons_match_ws_tolerant(blk.skeleton, last_blk.skeleton, dmap) {
+			rev_blocks << blk
+		} else if typo_blocks < 2
+			&& skeletons_match_typo_tolerant(blk.skeleton, last_blk.skeleton, dmap) {
+			typo_blocks++
 			rev_blocks << blk
 		} else {
 			break

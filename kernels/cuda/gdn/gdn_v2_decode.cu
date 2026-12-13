@@ -167,10 +167,11 @@ __device__ __forceinline__ void gdn_dec_store_ssm1<float>(float* ptr, float v) {
 template <>
 __device__ __forceinline__ void gdn_dec_store_ssm1<half>(half* ptr, float v) { *ptr = __float2half_rn(v); }
 
+template <bool ALIGNED = false>
 __device__ __forceinline__ void gdn_dec_store_out4(
     half* dst, float o0, float o1, float o2, float o3, int j_base, int v_dim)
 {
-    if (j_base + 3 < v_dim && (((uintptr_t)dst & 7u) == 0u)) {
+    if (ALIGNED || (j_base + 3 < v_dim && (((uintptr_t)dst & 7u) == 0u))) {
         half2 h0 = __floats2half2_rn(o0, o1);
         half2 h1 = __floats2half2_rn(o2, o3);
         uint2 pkt;
@@ -185,8 +186,9 @@ __device__ __forceinline__ void gdn_dec_store_out4(
     }
 }
 
+template <bool ALIGNED = false>
 __device__ __forceinline__ void load_conv4_h2(const half* ptr, half2& h0, half2& h1) {
-    if (((uintptr_t)ptr & 7u) == 0u) {
+    if (ALIGNED || (((uintptr_t)ptr & 7u) == 0u)) {
         uint2 raw = *reinterpret_cast<const uint2*>(ptr);
         h0 = *reinterpret_cast<const half2*>(&raw.x);
         h1 = *reinterpret_cast<const half2*>(&raw.y);
@@ -196,8 +198,9 @@ __device__ __forceinline__ void load_conv4_h2(const half* ptr, half2& h0, half2&
     }
 }
 
+template <bool ALIGNED = false>
 __device__ __forceinline__ void store_conv4_h2(half* ptr, half2 h0, half2 h1) {
-    if (((uintptr_t)ptr & 7u) == 0u) {
+    if (ALIGNED || (((uintptr_t)ptr & 7u) == 0u)) {
         uint2 raw;
         raw.x = *reinterpret_cast<const uint32_t*>(&h0);
         raw.y = *reinterpret_cast<const uint32_t*>(&h1);
@@ -321,8 +324,9 @@ template <
     int WRITE_QK_CONV,
     int V_TILE = GDN_DEC_V_TILE,
     bool FUSED_NORM_HAD = false,
-    bool CAPTURE_KEEP = false>
-__global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_step_impl_kernel(
+    bool CAPTURE_KEEP = false,
+    bool FIXED_D128 = FUSED_NORM_HAD>
+__global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 4 : 2) void gdn_v2_step_impl_kernel(
     const half* __restrict__ qkv,
     const half* __restrict__ conv_w,
     const half* __restrict__ conv_b,          // nil => bias zero
@@ -380,14 +384,14 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     const int j_base = vt * V_TILE + (tx << 2);
     const int j_conv = vt * V_TILE + tid;
 
-    const int eff_k_dim = FUSED_NORM_HAD ? 128 : k_dim;
-    const int eff_v_dim = FUSED_NORM_HAD ? 128 : v_dim;
+    const int eff_k_dim = FIXED_D128 ? 128 : k_dim;
+    const int eff_v_dim = FIXED_D128 ? 128 : v_dim;
     const int slot = d_slots ? d_slots[b] : b;
     const bool slot_live = (slot >= 0 && slot < slots);
-    const bool v_any_active = FUSED_NORM_HAD ? true : (j_base < eff_v_dim);
-    const bool v_full4 = FUSED_NORM_HAD ? true : (j_base + 3 < eff_v_dim);
-    const bool qk_active = (FUSED_NORM_HAD && V_TILE == 16) ? true : (tid < eff_k_dim);
-    const bool v_conv_active = FUSED_NORM_HAD ? (tid < V_TILE) : ((tid < V_TILE) && (j_conv < eff_v_dim));
+    const bool v_any_active = FIXED_D128 ? true : (j_base < eff_v_dim);
+    const bool v_full4 = FIXED_D128 ? true : (j_base + 3 < eff_v_dim);
+    const bool qk_active = (FIXED_D128 && V_TILE == 16) ? true : (tid < eff_k_dim);
+    const bool v_conv_active = FIXED_D128 ? (tid < V_TILE) : ((tid < V_TILE) && (j_conv < eff_v_dim));
     const bool v_live = slot_live && v_any_active;
     const bool qk_live = slot_live && qk_active;
     const bool v_conv_live = slot_live && v_conv_active;
@@ -412,12 +416,12 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     float bv = 0.0f, bq = 0.0f, bk = 0.0f;
 
     if (v_conv_live) {
-        load_conv4_h2(conv_w + (int64_t)cvc * GDN_K, wv0, wv1);
+        load_conv4_h2<FIXED_D128>(conv_w + (int64_t)cvc * GDN_K, wv0, wv1);
         if (conv_b) bv = __half2float(__ldg(conv_b + cvc));
     }
     if (qk_live) {
-        load_conv4_h2(conv_w + (int64_t)qci * GDN_K, wq0, wq1);
-        load_conv4_h2(conv_w + (int64_t)kci * GDN_K, wk0, wk1);
+        load_conv4_h2<FIXED_D128>(conv_w + (int64_t)qci * GDN_K, wq0, wq1);
+        load_conv4_h2<FIXED_D128>(conv_w + (int64_t)kci * GDN_K, wk0, wk1);
         if (conv_b) {
             bq = __half2float(__ldg(conv_b + qci));
             bk = __half2float(__ldg(conv_b + kci));
@@ -431,27 +435,27 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         for (int c = 0; c < 4; ++c) s_reg[m][c] = 0.0f;
     }
 
-    const int64_t ssm_head_off = ls * ssm_per_ls + (int64_t)h * k_dim * v_dim;
+    const int64_t ssm_head_off = ls * ssm_per_ls + (int64_t)h * eff_k_dim * eff_v_dim;
 
     if (slot_live) {
         const half* cs = src_conv + ls * conv_per_ls;
         if (v_conv_active) {
-            load_conv4_h2(cs + (int64_t)cvc * GDN_K, cv0, cv1);
+            load_conv4_h2<FIXED_D128>(cs + (int64_t)cvc * GDN_K, cv0, cv1);
         }
         if (qk_active) {
-            load_conv4_h2(cs + (int64_t)qci * GDN_K, cq0, cq1);
-            load_conv4_h2(cs + (int64_t)kci * GDN_K, ck0, ck1);
+            load_conv4_h2<FIXED_D128>(cs + (int64_t)qci * GDN_K, cq0, cq1);
+            load_conv4_h2<FIXED_D128>(cs + (int64_t)kci * GDN_K, ck0, ck1);
         }
         if (v_any_active) {
             const SsmT* ss_head = src_ssm + ssm_head_off;
-            const bool vec4_ok = v_full4 && ((eff_v_dim & 3) == 0) && (((uintptr_t)ss_head & SSM_ALIGN_MASK) == 0u);
+            const bool vec4_ok = FIXED_D128 || (v_full4 && ((eff_v_dim & 3) == 0) && (((uintptr_t)ss_head & SSM_ALIGN_MASK) == 0u));
             if (vec4_ok) {
                 const int s_stride = GDN_DEC_K_THREADS * eff_v_dim;
                 const SsmT* s_ptr = ss_head + ty * eff_v_dim + j_base;
                 #pragma unroll
                 for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                     int i = ty + m * GDN_DEC_K_THREADS;
-                    if (FUSED_NORM_HAD || i < eff_k_dim) {
+                    if (FIXED_D128 || i < eff_k_dim) {
                         gdn_dec_load_ssm4<SsmT>(s_ptr, s_reg[m]);
                     }
                     s_ptr += s_stride;
@@ -460,7 +464,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 #pragma unroll
                 for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                     int i = ty + m * GDN_DEC_K_THREADS;
-                    if (FUSED_NORM_HAD || i < eff_k_dim) {
+                    if (FIXED_D128 || i < eff_k_dim) {
                         const SsmT* row_s = ss_head + i * eff_v_dim;
                         #pragma unroll
                         for (int c = 0; c < 4; ++c) {
@@ -472,8 +476,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
     }
 
-    const float q_scale = rsqrtf((float)k_dim);
-    const int32_t out_row_dim = v_heads * v_dim;
+    const float q_scale = FIXED_D128 ? GDN_DEC_HAD128_SCALE : rsqrtf((float)k_dim);
+    const int32_t out_row_dim = v_heads * eff_v_dim;
     float neg_exp_a_log = 0.0f;
     float dt_bias_h = 0.0f;
     if (tid == 0 && slot_live) {
@@ -503,16 +507,24 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     }
 
     const int loop_seqlen = FUSED_NORM_HAD ? 1 : seqlen;
+    const int64_t tok_base = FUSED_NORM_HAD ? (int64_t)b : ((int64_t)b * seqlen);
+    const half* row = qkv + tok_base * width;
+    const half* a_ptr = a_proj + tok_base * v_heads + h;
+    const half* b_ptr = b_proj + tok_base * v_heads + h;
+    half* out_ptr = out ? (out + tok_base * out_row_dim + (int64_t)h * eff_v_dim + j_base) : nullptr;
+    half* keep_qkv_row = CAPTURE_KEEP ? (keep_qkv + tok_base * width) : nullptr;
+    half* keep_a_ptr = CAPTURE_KEEP ? (keep_a + tok_base * v_heads + h) : nullptr;
+    half* keep_b_ptr = CAPTURE_KEEP ? (keep_b + tok_base * v_heads + h) : nullptr;
+    half* wdst_ckpt = (CHECKPOINT && dst_conv) ? (dst_conv + ls * conv_per_ls) : nullptr;
+    SsmT* ds_head_ckpt = (CHECKPOINT && dst_ssm) ? (dst_ssm + ssm_head_off) : nullptr;
     #pragma unroll 1
     for (int t = 0; t < loop_seqlen; ++t) {
-        const int64_t tok = FUSED_NORM_HAD ? (int64_t)b : ((int64_t)b * seqlen + t);
-        const half* row = qkv + tok * width;
         float* sh_vv_t = FUSED_NORM_HAD ? sh_vv : (sh_vv + (t & 1) * V_TILE);
 
         if (tid < V_TILE) {
             half xv = v_conv_live ? __ldg(row + cvc) : __float2half(0.0f);
             if constexpr (CAPTURE_KEEP) {
-                if (v_conv_live) keep_qkv[tok * width + cvc] = xv;
+                if (v_conv_live) keep_qkv_row[cvc] = xv;
             }
             float vv = v_conv_live ? gdn_dec_silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
             sh_vv_t[tid] = vv;
@@ -524,8 +536,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             half xk = __ldg(row + kci);
             if constexpr (CAPTURE_KEEP) {
                 if (qk_writer) {
-                    keep_qkv[tok * width + qci] = xq;
-                    keep_qkv[tok * width + kci] = xk;
+                    keep_qkv_row[qci] = xq;
+                    keep_qkv_row[kci] = xk;
                 }
             }
             qv = gdn_dec_silu_f(conv4_shift_dot_f32(cq0, cq1, wq0, wq1, xq, bq));
@@ -550,12 +562,12 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
         if (tid == 0) {
             if (slot_live) {
-                half ha = __ldg(a_proj + tok * v_heads + h);
-                half hb = __ldg(b_proj + tok * v_heads + h);
+                half ha = __ldg(a_ptr);
+                half hb = __ldg(b_ptr);
                 if constexpr (CAPTURE_KEEP) {
                     if (vt == 0) {
-                        keep_a[tok * v_heads + h] = ha;
-                        keep_b[tok * v_heads + h] = hb;
+                        *keep_a_ptr = ha;
+                        *keep_b_ptr = hb;
                     }
                 }
                 float a_in = __half2float(ha);
@@ -604,25 +616,15 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         float vp[4] = {0, 0, 0, 0};
         float op_base[4] = {0, 0, 0, 0};
         float k_reg[GDN_DEC_K_PER_THREAD];
-        float q_reg[GDN_DEC_K_PER_THREAD];
-        const bool full_k = FUSED_NORM_HAD ? true : (k_dim == GDN_MAX_D);
+        const bool full_k = FIXED_D128 ? true : (k_dim == GDN_MAX_D);
         if (v_live) {
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
-                if (full_k || i < k_dim) {
-                    k_reg[m] = sh_k[i];
-                    q_reg[m] = sh_q[i];
-                } else {
-                    k_reg[m] = 0.0f;
-                    q_reg[m] = 0.0f;
-                }
-            }
-            #pragma unroll
-            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
-                const float ki = k_reg[m];
-                const float qi = q_reg[m];
-                if (full_k || (ty + m * GDN_DEC_K_THREADS) < k_dim) {
+                if (full_k || i < eff_k_dim) {
+                    const float ki = sh_k[i];
+                    const float qi = sh_q[i];
+                    k_reg[m] = ki;
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         float sv = s_reg[m][c] * decay;
@@ -635,6 +637,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                             op_base[c] = fmaf(sv, qi, op_base[c]);
                         }
                     }
+                } else {
+                    k_reg[m] = 0.0f;
                 }
             }
         }
@@ -655,8 +659,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
-                if (full_k || i < k_dim) {
-                    float ki = CHECKPOINT ? sh_k[i] : k_reg[m];
+                if (full_k || i < eff_k_dim) {
+                    const float ki = k_reg[m];
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         s_reg[m][c] = fmaf(ki, delta[c], s_reg[m][c]);
@@ -673,39 +677,38 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             float o2 = fmaf(delta[2], kq_dot, ob4.z);
             float o3 = fmaf(delta[3], kq_dot, ob4.w);
             if constexpr (FUSED_NORM_HAD) {
-                if (out) {
-                    gdn_dec_store_out4(out + tok * out_row_dim + (int64_t)h * v_dim + j_base, o0, o1, o2, o3, j_base, v_dim);
-                } else if (out_had && seqlen == 1 && v_dim == 128) {
-                    gdn_dec_store_out4(g_gdn_y_scratch + (int64_t)(b * v_heads + h) * 128 + j_base, o0, o1, o2, o3, j_base, 128);
+                if (out_ptr) {
+                    gdn_dec_store_out4<FIXED_D128>(out_ptr, o0, o1, o2, o3, j_base, eff_v_dim);
+                } else if (out_had && seqlen == 1 && eff_v_dim == 128) {
+                    gdn_dec_store_out4<true>(g_gdn_y_scratch + (int64_t)(b * v_heads + h) * 128 + j_base, o0, o1, o2, o3, j_base, 128);
                 }
             } else {
-                gdn_dec_store_out4(out + tok * out_row_dim + (int64_t)h * v_dim + j_base, o0, o1, o2, o3, j_base, v_dim);
+                gdn_dec_store_out4<FIXED_D128>(out_ptr, o0, o1, o2, o3, j_base, eff_v_dim);
             }
         }
 
         if constexpr (CHECKPOINT) {
-            if (step_conv_stride_elems > 0 && dst_conv) {
-                half* wdst = dst_conv + (int64_t)t * step_conv_stride_elems + ls * conv_per_ls;
+            if (step_conv_stride_elems > 0 && wdst_ckpt) {
                 if (v_conv_live) {
-                    store_conv4_h2(wdst + (int64_t)cvc * GDN_K, cv0, cv1);
+                    store_conv4_h2<FIXED_D128>(wdst_ckpt + (int64_t)cvc * GDN_K, cv0, cv1);
                 }
                 if constexpr (WRITE_QK_CONV == 1) {
                     if (qk_writer) {
-                        store_conv4_h2(wdst + (int64_t)qci * GDN_K, cq0, cq1);
-                        store_conv4_h2(wdst + (int64_t)kci * GDN_K, ck0, ck1);
+                        store_conv4_h2<FIXED_D128>(wdst_ckpt + (int64_t)qci * GDN_K, cq0, cq1);
+                        store_conv4_h2<FIXED_D128>(wdst_ckpt + (int64_t)kci * GDN_K, ck0, ck1);
                     }
                 }
+                wdst_ckpt += step_conv_stride_elems;
             }
-            if (step_ssm_stride_elems > 0 && dst_ssm && v_live) {
-                SsmT* ds_head = dst_ssm + (int64_t)t * step_ssm_stride_elems + ssm_head_off;
-                const bool vec4_ok = v_full4 && ((v_dim & 3) == 0) && (((uintptr_t)ds_head & SSM_ALIGN_MASK) == 0u);
+            if (step_ssm_stride_elems > 0 && ds_head_ckpt && v_live) {
+                const bool vec4_ok = FIXED_D128 || (v_full4 && ((eff_v_dim & 3) == 0) && (((uintptr_t)ds_head_ckpt & SSM_ALIGN_MASK) == 0u));
                 if (vec4_ok) {
-                    const int s_stride = GDN_DEC_K_THREADS * v_dim;
-                    SsmT* d_ptr = ds_head + ty * v_dim + j_base;
+                    const int s_stride = GDN_DEC_K_THREADS * eff_v_dim;
+                    SsmT* d_ptr = ds_head_ckpt + ty * eff_v_dim + j_base;
                     #pragma unroll
                     for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                         int i = ty + m * GDN_DEC_K_THREADS;
-                        if (i < k_dim) {
+                        if (FIXED_D128 || i < eff_k_dim) {
                             gdn_dec_store_ssm4<SsmT>(d_ptr, s_reg[m]);
                         }
                         d_ptr += s_stride;
@@ -714,15 +717,27 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                     #pragma unroll
                     for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                         int i = ty + m * GDN_DEC_K_THREADS;
-                        if (i < k_dim) {
-                            SsmT* row_d = ds_head + i * v_dim;
+                        if (FIXED_D128 || i < eff_k_dim) {
+                            SsmT* row_d = ds_head_ckpt + i * eff_v_dim;
                             #pragma unroll
                             for (int c = 0; c < 4; ++c) {
-                                if (j_base + c < v_dim) gdn_dec_store_ssm1<SsmT>(row_d + j_base + c, s_reg[m][c]);
+                                if (j_base + c < eff_v_dim) gdn_dec_store_ssm1<SsmT>(row_d + j_base + c, s_reg[m][c]);
                             }
                         }
                     }
                 }
+                ds_head_ckpt += step_ssm_stride_elems;
+            }
+        }
+        if constexpr (!FUSED_NORM_HAD) {
+            row += width;
+            a_ptr += v_heads;
+            b_ptr += v_heads;
+            if (out_ptr) out_ptr += out_row_dim;
+            if constexpr (CAPTURE_KEEP) {
+                keep_qkv_row += width;
+                keep_a_ptr += v_heads;
+                keep_b_ptr += v_heads;
             }
         }
     }
@@ -730,30 +745,30 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     if ((!CHECKPOINT || step_conv_stride_elems == 0) && dst_conv) {
         half* wdst = dst_conv + ls * conv_per_ls;
         if (v_conv_live) {
-            store_conv4_h2(wdst + (int64_t)cvc * GDN_K, cv0, cv1);
+            store_conv4_h2<FIXED_D128>(wdst + (int64_t)cvc * GDN_K, cv0, cv1);
         }
         if constexpr (WRITE_QK_CONV == 1) {
             if (qk_writer) {
-                store_conv4_h2(wdst + (int64_t)qci * GDN_K, cq0, cq1);
-                store_conv4_h2(wdst + (int64_t)kci * GDN_K, ck0, ck1);
+                store_conv4_h2<FIXED_D128>(wdst + (int64_t)qci * GDN_K, cq0, cq1);
+                store_conv4_h2<FIXED_D128>(wdst + (int64_t)kci * GDN_K, ck0, ck1);
             }
         } else if constexpr (WRITE_QK_CONV == 2) {
             if (sh_is_last && qk_live) {
-                store_conv4_h2(wdst + (int64_t)qci * GDN_K, cq0, cq1);
-                store_conv4_h2(wdst + (int64_t)kci * GDN_K, ck0, ck1);
+                store_conv4_h2<FIXED_D128>(wdst + (int64_t)qci * GDN_K, cq0, cq1);
+                store_conv4_h2<FIXED_D128>(wdst + (int64_t)kci * GDN_K, ck0, ck1);
             }
         }
     }
     if ((!CHECKPOINT || step_ssm_stride_elems == 0) && dst_ssm && v_live) {
         SsmT* ds_head = dst_ssm + ssm_head_off;
-        const bool vec4_ok = v_full4 && ((eff_v_dim & 3) == 0) && (((uintptr_t)ds_head & SSM_ALIGN_MASK) == 0u);
+        const bool vec4_ok = FIXED_D128 || (v_full4 && ((eff_v_dim & 3) == 0) && (((uintptr_t)ds_head & SSM_ALIGN_MASK) == 0u));
         if (vec4_ok) {
             const int s_stride = GDN_DEC_K_THREADS * eff_v_dim;
             SsmT* d_ptr = ds_head + ty * eff_v_dim + j_base;
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
-                if (FUSED_NORM_HAD || i < eff_k_dim) {
+                if (FIXED_D128 || i < eff_k_dim) {
                     gdn_dec_store_ssm4<SsmT>(d_ptr, s_reg[m]);
                 }
                 d_ptr += s_stride;
@@ -762,7 +777,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
-                if (FUSED_NORM_HAD || i < eff_k_dim) {
+                if (FIXED_D128 || i < eff_k_dim) {
                     SsmT* row_d = ds_head + i * eff_v_dim;
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
@@ -952,20 +967,41 @@ static cudaError_t gdn_launch_step_vt(
             (half*)nullptr, (half*)nullptr, (half*)nullptr, (half*)nullptr);
     };
     if constexpr (FUSED_NORM_HAD) {
-        if (qk_mode == 2) return run(gdn_v2_step_impl_kernel<SsmT, false, 2, V_TILE, true, false>, int64_t(0), int64_t(0));
+        if (qk_mode == 2) return run(gdn_v2_step_impl_kernel<SsmT, false, 2, V_TILE, true, false, true>, int64_t(0), int64_t(0));
         return (qk_mode == 1)
-            ? run(gdn_v2_step_impl_kernel<SsmT, false, 1, V_TILE, true, false>, int64_t(0), int64_t(0))
-            : run(gdn_v2_step_impl_kernel<SsmT, false, 0, V_TILE, true, false>, int64_t(0), int64_t(0));
+            ? run(gdn_v2_step_impl_kernel<SsmT, false, 1, V_TILE, true, false, true>, int64_t(0), int64_t(0))
+            : run(gdn_v2_step_impl_kernel<SsmT, false, 0, V_TILE, true, false, true>, int64_t(0), int64_t(0));
     } else {
+        constexpr uintptr_t SSM_ALIGN_MASK = (sizeof(SsmT) == 4) ? 15u : 7u;
+        const bool fixed_d128 = (head_k_dim == 128 && head_v_dim == 128)
+            && (((uintptr_t)src_ssm & SSM_ALIGN_MASK) == 0u)
+            && (!dst_ssm || (((uintptr_t)dst_ssm & SSM_ALIGN_MASK) == 0u))
+            && (!out || (((uintptr_t)out & 7u) == 0u))
+            && (((uintptr_t)conv_w & 7u) == 0u)
+            && (((uintptr_t)src_conv & 7u) == 0u)
+            && (!dst_conv || (((uintptr_t)dst_conv & 7u) == 0u))
+            && ((step_conv_stride_elems & 3) == 0)
+            && ((step_ssm_stride_elems & 3) == 0);
+        if (fixed_d128) {
+            if (do_ckpt) {
+                return (qk_mode == 1)
+                    ? run(gdn_v2_step_impl_kernel<SsmT, true, 1, V_TILE, false, false, true>, step_conv_stride_elems, step_ssm_stride_elems)
+                    : run(gdn_v2_step_impl_kernel<SsmT, true, 0, V_TILE, false, false, true>, step_conv_stride_elems, step_ssm_stride_elems);
+            }
+            if (qk_mode == 2) return run(gdn_v2_step_impl_kernel<SsmT, false, 2, V_TILE, false, false, true>, int64_t(0), int64_t(0));
+            return (qk_mode == 1)
+                ? run(gdn_v2_step_impl_kernel<SsmT, false, 1, V_TILE, false, false, true>, int64_t(0), int64_t(0))
+                : run(gdn_v2_step_impl_kernel<SsmT, false, 0, V_TILE, false, false, true>, int64_t(0), int64_t(0));
+        }
         if (do_ckpt) {
             return (qk_mode == 1)
-                ? run(gdn_v2_step_impl_kernel<SsmT, true, 1, V_TILE, false, false>, step_conv_stride_elems, step_ssm_stride_elems)
-                : run(gdn_v2_step_impl_kernel<SsmT, true, 0, V_TILE, false, false>, step_conv_stride_elems, step_ssm_stride_elems);
+                ? run(gdn_v2_step_impl_kernel<SsmT, true, 1, V_TILE, false, false, false>, step_conv_stride_elems, step_ssm_stride_elems)
+                : run(gdn_v2_step_impl_kernel<SsmT, true, 0, V_TILE, false, false, false>, step_conv_stride_elems, step_ssm_stride_elems);
         }
-        if (qk_mode == 2) return run(gdn_v2_step_impl_kernel<SsmT, false, 2, V_TILE, false, false>, int64_t(0), int64_t(0));
+        if (qk_mode == 2) return run(gdn_v2_step_impl_kernel<SsmT, false, 2, V_TILE, false, false, false>, int64_t(0), int64_t(0));
         return (qk_mode == 1)
-            ? run(gdn_v2_step_impl_kernel<SsmT, false, 1, V_TILE, false, false>, int64_t(0), int64_t(0))
-            : run(gdn_v2_step_impl_kernel<SsmT, false, 0, V_TILE, false, false>, int64_t(0), int64_t(0));
+            ? run(gdn_v2_step_impl_kernel<SsmT, false, 1, V_TILE, false, false, false>, int64_t(0), int64_t(0))
+            : run(gdn_v2_step_impl_kernel<SsmT, false, 0, V_TILE, false, false, false>, int64_t(0), int64_t(0));
     }
 }
 
