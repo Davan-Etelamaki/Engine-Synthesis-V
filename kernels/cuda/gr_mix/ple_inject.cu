@@ -62,7 +62,7 @@ __device__ __forceinline__ void load_half8_as_float4x2(const half* p, float4& a,
     b = make_float4(f45.x, f45.y, f67.x, f67.y);
 }
 
-__global__ __launch_bounds__(256, 2) void ple_inject_small_conv4_f32_kernel(
+__global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
     float* __restrict__ streams_f32,
     const half* __restrict__ key_f16,
     const half* __restrict__ val_f16,
@@ -98,36 +98,6 @@ __global__ __launch_bounds__(256, 2) void ple_inject_small_conv4_f32_kernel(
     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     gr_pdl_wait();
-
-    int s0 = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[0] : 0);
-    if (s0 < 0 || s0 >= max_slots) s0 = 0;
-    bool all_same = true;
-    if (fixed_slot < 0 && d_slots != nullptr && rows > 1) {
-        for (int i = 1; i < rows; ++i) {
-            int si = d_slots[i];
-            if (si < 0 || si >= max_slots) si = 0;
-            if (si != s0) {
-                all_same = false;
-                break;
-            }
-        }
-    }
-
-    float4* st4_s0 = reinterpret_cast<float4*>(conv_state + (int64_t)s0 * 3 * hc_hidden + base);
-    float4 h0[2] = {zero4, zero4};
-    float4 h1[2] = {zero4, zero4};
-    float4 h2[2] = {zero4, zero4};
-    if (all_same) {
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            int d4 = tid + i * (int)blockDim.x;
-            if (d4 < vec_dim) {
-                h0[i] = st4_s0[d4];
-                h1[i] = st4_s0[hc_vec + d4];
-                h2[i] = st4_s0[(hc_vec << 1) + d4];
-            }
-        }
-    }
 
     for (int r = 0; r < rows; ++r) {
         int64_t s_base = (int64_t)r * hc_hidden + base;
@@ -189,13 +159,9 @@ __global__ __launch_bounds__(256, 2) void ple_inject_small_conv4_f32_kernel(
         float inv_c = rsqrtf((sig * sig) * gr_block_sum(lsq_v, sh_warps, num_warps) * inv_hidden + eps);
 
         float scale = sig * inv_c;
-        int slot = 0;
-        float4* st4_r = nullptr;
-        if (!all_same) {
-            slot = d_slots ? d_slots[r] : 0;
-            if (slot < 0 || slot >= max_slots) slot = 0;
-            st4_r = reinterpret_cast<float4*>(conv_state + (int64_t)slot * 3 * hc_hidden + base);
-        }
+        int slot = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[r] : 0);
+        if (slot < 0 || slot >= max_slots) slot = 0;
+        float4* st4_r = reinterpret_cast<float4*>(conv_state + (int64_t)slot * 3 * hc_hidden + base);
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             int d4 = tid + i * (int)blockDim.x;
@@ -206,30 +172,20 @@ __global__ __launch_bounds__(256, 2) void ple_inject_small_conv4_f32_kernel(
                     vv[i].y * scale * (1.0f + ncw.y),
                     vv[i].z * scale * (1.0f + ncw.z),
                     vv[i].w * scale * (1.0f + ncw.w));
-                float4 c0, c1, c2;
-                if (all_same) {
-                    c0 = h0[i];
-                    c1 = h1[i];
-                    c2 = h2[i];
-                    h0[i] = h1[i];
-                    h1[i] = h2[i];
-                    h2[i] = gn4;
-                } else {
-                    c0 = st4_r[d4];
-                    c1 = st4_r[hc_vec + d4];
-                    c2 = st4_r[(hc_vec << 1) + d4];
-                    st4_r[d4] = c1;
-                    st4_r[hc_vec + d4] = c2;
-                    st4_r[(hc_vec << 1) + d4] = gn4;
-                }
+                float4 c0 = st4_r[d4];
+                float4 c1 = st4_r[hc_vec + d4];
+                float4 c2 = st4_r[(hc_vec << 1) + d4];
+                st4_r[d4] = c1;
+                st4_r[hc_vec + d4] = c2;
+                st4_r[(hc_vec << 1) + d4] = gn4;
                 const half* wp = cw_base + (int64_t)d4 * 16;
-                float4 w0, w1, w2, w3;
+                float4 w0, w1;
                 load_half8_as_float4x2(wp, w0, w1);
                 float cs0 = fmaf(c0.x, w0.x, fmaf(c1.x, w0.y, fmaf(c2.x, w0.z, gn4.x * w0.w)));
                 float cs1 = fmaf(c0.y, w1.x, fmaf(c1.y, w1.y, fmaf(c2.y, w1.z, gn4.y * w1.w)));
-                load_half8_as_float4x2(wp + 8, w2, w3);
-                float cs2 = fmaf(c0.z, w2.x, fmaf(c1.z, w2.y, fmaf(c2.z, w2.z, gn4.z * w2.w)));
-                float cs3 = fmaf(c0.w, w3.x, fmaf(c1.w, w3.y, fmaf(c2.w, w3.z, gn4.w * w3.w)));
+                load_half8_as_float4x2(wp + 8, w0, w1);
+                float cs2 = fmaf(c0.z, w0.x, fmaf(c1.z, w0.y, fmaf(c2.z, w0.z, gn4.z * w0.w)));
+                float cs3 = fmaf(c0.w, w1.x, fmaf(c1.w, w1.y, fmaf(c2.w, w1.z, gn4.w * w1.w)));
                 qv[i].x += ple_silu_f(cs0);
                 qv[i].y += ple_silu_f(cs1);
                 qv[i].z += ple_silu_f(cs2);
@@ -242,17 +198,7 @@ __global__ __launch_bounds__(256, 2) void ple_inject_small_conv4_f32_kernel(
         }
     }
 
-    if (all_same) {
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            int d4 = tid + i * (int)blockDim.x;
-            if (d4 < vec_dim) {
-                st4_s0[d4] = h0[i];
-                st4_s0[hc_vec + d4] = h1[i];
-                st4_s0[(hc_vec << 1) + d4] = h2[i];
-            }
-        }
-    }
+    __syncthreads();
     gr_pdl_trigger();
 }
 
@@ -776,6 +722,7 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
                 gn4[d4] = gn;
             }
         }
+        __syncthreads();
         gr_pdl_trigger();
         return;
     }
@@ -878,6 +825,7 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
             gn_buf[s_base + d] = __half2float(val_f16[v_base + d]) * scale * ncw;
         }
     }
+    __syncthreads();
     gr_pdl_trigger();
 }
 
@@ -1077,6 +1025,7 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
             }
         }
     }
+    __syncthreads();
     gr_pdl_trigger();
 }
 
@@ -1205,7 +1154,7 @@ static es_status_t es_ple_inject_impl(
     }
 
     if (has_conv_state_dep && rows < 8 && conv_k == 4 && dilation == 1 &&
-        ((hidden_dim & 3) == 0) && ((hidden_dim >> 2) <= 512) &&
+        ((hidden_dim & 3) == 0) && ((hidden_dim >> 2) <= 1024) &&
         ((((uintptr_t)streams_f32) & 15) == 0) &&
         ((((uintptr_t)conv_state) & 15) == 0) &&
         ((((uintptr_t)key_f16) & 7) == 0) &&
@@ -1215,7 +1164,7 @@ static es_status_t es_ple_inject_impl(
         (!norm_query_w || (((uintptr_t)norm_query_w) & 7) == 0) &&
         (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0)) {
         int small_threads = ((hidden_dim >> 2) + 31) / 32 * 32;
-        if (small_threads > 256) small_threads = 256;
+        if (small_threads > 512) small_threads = 512;
         if (small_threads < 32) small_threads = 32;
         dim3 small_grid((unsigned)hc_mult, 1u, 1u);
         return launch_kernel_pdl(

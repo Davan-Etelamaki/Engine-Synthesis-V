@@ -347,3 +347,133 @@ pub fn prefix_only_rescue(proposed []u32, gate_probs []f64, min_gate_prob f64) P
 		full_pass:      keep == proposed.len
 	}
 }
+
+// supports_coupled_tree_verify reports whether coupled non-greedy tree verification
+// can verify proposals at (temp, eff_temp) without dropping to linear verify.
+pub fn supports_coupled_tree_verify(temp f32, eff_temp f32) bool {
+	return temp >= f32(0.0) && eff_temp >= f32(0.0)
+}
+
+pub struct CoupledTreeVerifyResult {
+pub:
+	path       []i32
+	accepted   []u32
+	bonus      u32
+	non_greedy bool
+}
+
+// verify_tree_coupled_non_greedy performs lossless speculative tree verification
+// for temp > 0 using exact min(1, p(d)/q(d)) acceptance and residual sampling on
+// rejection, falling back to greedy argmax matching when temp <= 0.
+pub fn verify_tree_coupled_non_greedy(tree_toks []u32, parent_idx []i32, target_probs [][]f64, draft_probs [][]f64, temp f32, seed u64, base_pos u64) CoupledTreeVerifyResult {
+	if tree_toks.len == 0 || target_probs.len == 0 {
+		return CoupledTreeVerifyResult{
+			non_greedy: temp > f32(0.0)
+		}
+	}
+	mut path := [i32(0)]
+	mut accepted := []u32{cap: tree_toks.len}
+	mut bonus := u32(0)
+	mut cur := 0
+	is_non_greedy := temp > f32(0.0)
+	for d := 0; d < tree_toks.len; d++ {
+		if cur < 0 || cur >= target_probs.len || target_probs[cur].len == 0 {
+			break
+		}
+		mut children := []int{cap: 4}
+		for c := 1; c < tree_toks.len && c < parent_idx.len; c++ {
+			if int(parent_idx[c]) == cur {
+				children << c
+			}
+		}
+		if !is_non_greedy {
+			mut best_tok := 0
+			mut best_p := target_probs[cur][0]
+			for i := 1; i < target_probs[cur].len; i++ {
+				if target_probs[cur][i] > best_p {
+					best_p = target_probs[cur][i]
+					best_tok = i
+				}
+			}
+			mut matched := false
+			for c in children {
+				if tree_toks[c] == u32(best_tok) {
+					accepted << tree_toks[c]
+					path << i32(c)
+					cur = c
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				bonus = u32(best_tok)
+				break
+			}
+			continue
+		}
+		if children.len == 0 {
+			u_leaf := uniform_open_unit(seed ^ 0x9e3779b97f4a7c15, base_pos + u64(d), u64(cur))
+			bonus = u32(sample_categorical(target_probs[cur], u_leaf))
+			break
+		}
+		mut p_rem := target_probs[cur].clone()
+		mut matched := false
+		for c in children {
+			tok := int(tree_toks[c])
+			px := if tok >= 0 && tok < p_rem.len { p_rem[tok] } else { 0.0 }
+			qx := if cur < draft_probs.len && tok >= 0 && tok < draft_probs[cur].len {
+				draft_probs[cur][tok]
+			} else {
+				1.0
+			}
+			alpha := if qx <= 1e-15 {
+				if px > 0.0 { 1.0 } else { 0.0 }
+			} else if px >= qx {
+				1.0
+			} else {
+				px / qx
+			}
+			u_acc := uniform_open_unit(seed, base_pos + u64(d), u64(c))
+			if u_acc < alpha {
+				accepted << tree_toks[c]
+				path << i32(c)
+				cur = c
+				matched = true
+				break
+			}
+			if children.len == 1 && cur < draft_probs.len && draft_probs[cur].len == p_rem.len {
+				res_p, z := exact_residual_probs(p_rem, draft_probs[cur])
+				if z > 1e-15 {
+					p_rem = res_p.clone()
+				}
+			} else if tok >= 0 && tok < p_rem.len {
+				p_rem[tok] = if p_rem[tok] > qx { p_rem[tok] - qx } else { 0.0 }
+			}
+		}
+		if matched {
+			continue
+		}
+		mut sum_rem := 0.0
+		for v in p_rem {
+			if v > 0.0 {
+				sum_rem += v
+			}
+		}
+		u_fb := uniform_open_unit(seed ^ 0x9e3779b97f4a7c15, base_pos + u64(d), u64(cur))
+		if sum_rem > 1e-15 {
+			for i := 0; i < p_rem.len; i++ {
+				p_rem[i] /= sum_rem
+			}
+			bonus = u32(sample_categorical(p_rem, u_fb))
+		} else {
+			bonus = u32(sample_categorical(target_probs[cur], u_fb))
+		}
+		break
+	}
+	return CoupledTreeVerifyResult{
+		path:       path
+		accepted:   accepted
+		bonus:      bonus
+		non_greedy: is_non_greedy
+	}
+}

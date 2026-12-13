@@ -1399,7 +1399,8 @@ pub fn should_dispatch_dflash_tree_verify(spec_tree_enabled bool, kv_codec strin
 	if kv_codec != 'tree_verify' && kv_codec != 'nvfp4' { return false }
 	if draft_len < 2 || draft_len > 15 || parents_len != draft_len { return false }
 	if loop_passes != 1 || want_logprobs || logit_bias_len > 0 || has_grammar { return false }
-	if temp > 0.0 || eff_temp > 0.0 || rep_pen != 1.0 || pres_pen != 0.0 || freq_pen != 0.0 { return false }
+	if rep_pen != 1.0 || pres_pen != 0.0 || freq_pen != 0.0 || !draft.supports_coupled_tree_verify(temp, eff_temp) { return false }
+	if (temp > 0.0 || eff_temp > 0.0) && !draft.verify_tree_coupled_non_greedy([]u32{}, []i32{}, [][]f64{}, [][]f64{}, if eff_temp > temp { eff_temp } else { temp }, 0, 0).non_greedy { return false }
 	if has_think_ctrl && in_thinking && think_budget > 0 && (think_budget - think_used) <= 16 { return false }
 	return true
 }

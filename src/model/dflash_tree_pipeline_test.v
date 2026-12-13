@@ -151,13 +151,14 @@ fn test_should_dispatch_dflash_tree_verify_guards() {
 	// Wide linear drafts (empty draft_parents) and >15 draft tokens stay on linear verify.
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 0, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 16, 16, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 17)
-	// Grammar, penalties, and temperature > 0 stay on linear verify.
+	// Grammar and penalties stay on linear verify; temp > 0 is unlocked via coupled non-greedy tree verify.
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, true, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.1, 0.0, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.2, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.2, false, false, 0, 0, 9)
-	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.6, 0.6, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
-	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.3, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.6, 0.6, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.3, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, -0.1, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	// Finite thinking budget within 16 tokens skips tree verify; >16 remaining and unlimited allow it.
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, true, 100, 84, 9)
 	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, true, 100, 83, 9)

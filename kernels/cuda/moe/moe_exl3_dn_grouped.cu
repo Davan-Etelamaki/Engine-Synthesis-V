@@ -14,6 +14,39 @@ __device__ __forceinline__ void moe_ldmatrix_x2(
     );
 }
 
+__device__ __forceinline__ int32_t moe_dn_atom_add_acq_rel_gpu(int32_t* addr, int32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    int32_t old;
+    asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], %2;\n"
+                 : "=r"(old)
+                 : "l"(addr), "r"(val)
+                 : "memory");
+    return old;
+#else
+    __threadfence();
+    return atomicAdd(addr, val);
+#endif
+}
+
+__device__ __forceinline__ void moe_dn_st_release_gpu(int32_t* addr, int32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.global.release.gpu.s32 [%0], %1;\n"
+                 :: "l"(addr), "r"(val)
+                 : "memory");
+#else
+    *addr = val;
+    __threadfence();
+#endif
+}
+
+__device__ __forceinline__ void moe_dn_fence_acq_rel_gpu() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+#else
+    __threadfence();
+#endif
+}
+
 struct GroupedDetScratch {
     float* det_f32 = nullptr;
     size_t cap_f32 = 0;
@@ -22,6 +55,8 @@ struct GroupedDetScratch {
     int32_t* d_max_row = nullptr;
     float* sk_partials = nullptr;
     size_t cap_sk = 0;
+    int32_t* sk_done = nullptr;
+    size_t cap_sk_done = 0;
 };
 
 static std::mutex& grouped_dn_mu() {
@@ -70,133 +105,63 @@ static bool get_grouped_det_scratch(
     return true;
 }
 
-static float* get_dn_splitk_scratch(size_t need_floats, cudaStream_t stream) {
+static bool get_dn_splitk_scratch(
+    size_t need_floats, size_t need_done, cudaStream_t stream,
+    float** out_partials, int32_t** out_done)
+{
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
     std::lock_guard<std::mutex> lock(grouped_dn_mu());
     GroupedDetScratch& b = grouped_dn_buf(dev);
-    if (b.sk_partials != nullptr && b.cap_sk >= need_floats) return b.sk_partials;
+    const bool ok_partials = (b.sk_partials != nullptr && b.cap_sk >= need_floats);
+    const bool ok_done = (b.sk_done != nullptr && b.cap_sk_done >= need_done);
+    if (ok_partials && ok_done) {
+        *out_partials = b.sk_partials;
+        *out_done = b.sk_done;
+        return true;
+    }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
         cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
+        return false;
     }
-    if (b.sk_partials) {
-        cudaStreamSynchronize(stream);
-        cudaFree(b.sk_partials);
-        b.sk_partials = nullptr;
-        b.cap_sk = 0;
-    }
-    size_t alloc_floats = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
-    if (cudaMalloc(&b.sk_partials, alloc_floats * sizeof(float)) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    b.cap_sk = alloc_floats;
-    return b.sk_partials;
-}
-
-__global__ __launch_bounds__(128)
-void moe_dn_grouped_splitk_finalize_kernel(
-    const float* __restrict__ partials,
-    const int32_t* __restrict__ d_expert_ids,
-    const float* __restrict__ d_weights,
-    const void* const* __restrict__ d_down_svh,
-    int32_t total_pairs,
-    int32_t hidden_dim,
-    int32_t top_k,
-    int32_t split_k,
-    half* __restrict__ det_partials,
-    float* __restrict__ det_f32,
-    uint8_t* __restrict__ pair_written,
-    int32_t* __restrict__ d_max_row)
-{
-    __shared__ float sh_d[4][128];
-
-    const int warp = (int)(threadIdx.x >> 5);
-    const int lane = (int)(threadIdx.x & 31);
-    const int pair = (int)blockIdx.y * 4 + warp;
-    const int nb = (int)blockIdx.x;
-    const int n0 = nb * 128;
-    const int c = lane * 4;
-    const int64_t base_off = (int64_t)pair * split_k * hidden_dim;
-
-    int32_t eid = -1;
-    float rw = 0.0f;
-    const half* d_svh = nullptr;
-    if (pair < total_pairs) {
-        const int32_t raw_eid = d_expert_ids[pair];
-        const float raw_rw = d_weights[pair];
-        if (raw_eid >= 0 && raw_eid < MOE_MAX_EXPERTS && raw_rw != 0.0f) {
-            eid = raw_eid;
-            rw = raw_rw;
-            d_svh = d_down_svh ? (const half*)d_down_svh[eid] : nullptr;
+    if (!ok_partials) {
+        if (b.sk_partials) {
+            cudaStreamSynchronize(stream);
+            cudaFree(b.sk_partials);
+            b.sk_partials = nullptr;
+            b.cap_sk = 0;
         }
-    }
-
-    es_internal::es_pdl_wait();
-
-    if (eid >= 0) {
-        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-
-        if (n0 + c + 4 <= hidden_dim) {
-            for (int sk = 0; sk < split_k; ++sk) {
-                float4 vd = *reinterpret_cast<const float4*>(partials + base_off + (int64_t)sk * hidden_dim + n0 + c);
-                v0 += vd.x; v1 += vd.y; v2 += vd.z; v3 += vd.w;
-            }
-        } else {
-            for (int sk = 0; sk < split_k; ++sk) {
-                const float* pd = partials + base_off + (int64_t)sk * hidden_dim + n0 + c;
-                if (n0 + c + 0 < hidden_dim) v0 += pd[0];
-                if (n0 + c + 1 < hidden_dim) v1 += pd[1];
-                if (n0 + c + 2 < hidden_dim) v2 += pd[2];
-                if (n0 + c + 3 < hidden_dim) v3 += pd[3];
-            }
+        size_t alloc_floats = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
+        if (cudaMalloc(&b.sk_partials, alloc_floats * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
         }
-
-        sh_d[warp][c + 0] = v0; sh_d[warp][c + 1] = v1; sh_d[warp][c + 2] = v2; sh_d[warp][c + 3] = v3;
-        __syncwarp();
-
-        float dv[4];
-        moe_finalize_svh_128(sh_d[warp], d_svh, n0, lane, dv);
-
-        if (det_partials != nullptr) {
-            if (n0 + 128 <= hidden_dim) {
-                es_half4 h;
-                h.x = __floats2half2_rn(rw * dv[0], rw * dv[1]);
-                h.y = __floats2half2_rn(rw * dv[2], rw * dv[3]);
-                es_store_128_half_warp(det_partials + (int64_t)pair * hidden_dim + n0, h, lane);
-            } else if (n0 + c < hidden_dim) {
-                half* dp = det_partials + (int64_t)pair * hidden_dim + n0 + c;
-                if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 7) == 0)) {
-                    es_half4 h;
-                    h.x = __floats2half2_rn(rw * dv[0], rw * dv[1]);
-                    h.y = __floats2half2_rn(rw * dv[2], rw * dv[3]);
-                    *reinterpret_cast<es_half4*>(dp) = h;
-                } else {
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        if (n0 + c + i < hidden_dim) dp[i] = __float2half_rn(rw * dv[i]);
-                    }
-                }
-            }
-        } else if (n0 + c < hidden_dim) {
-            float* dp = det_f32 + (int64_t)pair * hidden_dim + n0 + c;
-            if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
-                *reinterpret_cast<float4*>(dp) = make_float4(rw * dv[0], rw * dv[1], rw * dv[2], rw * dv[3]);
-            } else {
-                if (n0 + c + 0 < hidden_dim) dp[0] = rw * dv[0];
-                if (n0 + c + 1 < hidden_dim) dp[1] = rw * dv[1];
-                if (n0 + c + 2 < hidden_dim) dp[2] = rw * dv[2];
-                if (n0 + c + 3 < hidden_dim) dp[3] = rw * dv[3];
-            }
-            if (nb == 0 && lane == 0) {
-                pair_written[pair] = 1;
-                atomicMax(d_max_row, (pair / top_k) + 1);
-            }
-        }
+        b.cap_sk = alloc_floats;
     }
-    es_internal::es_pdl_trigger_block();
+    if (!ok_done) {
+        if (b.sk_done) {
+            cudaStreamSynchronize(stream);
+            cudaFree(b.sk_done);
+            b.sk_done = nullptr;
+            b.cap_sk_done = 0;
+        }
+        size_t alloc_done = need_done < 65536ULL ? 65536ULL : need_done;
+        if (cudaMalloc(&b.sk_done, alloc_done * sizeof(int32_t)) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (cudaMemsetAsync(b.sk_done, 0, alloc_done * sizeof(int32_t), stream) != cudaSuccess) {
+            cudaGetLastError();
+            cudaFree(b.sk_done);
+            b.sk_done = nullptr;
+            return false;
+        }
+        b.cap_sk_done = alloc_done;
+    }
+    *out_partials = b.sk_partials;
+    *out_done = b.sk_done;
+    return true;
 }
 
 __global__ __launch_bounds__(128)
@@ -248,6 +213,7 @@ void moe_exl3_down_accum_grouped_kernel(
     uint8_t* __restrict__ pair_written = nullptr,
     int32_t* __restrict__ d_max_row = nullptr,
     float* __restrict__ dn_sk_partials = nullptr,
+    int32_t* __restrict__ dn_sk_done = nullptr,
     int32_t split_k = 1)
 {
     static_assert(TM == 8 || TM == 16 || TM == 32 || TM == 64, "Grouped MoE MMA kernel requires TM in {8, 16, 32, 64}");
@@ -694,16 +660,57 @@ void moe_exl3_down_accum_grouped_kernel(
                 const int32_t p = sh_pair[m];
                 const int c = lane * 4;
                 const int col = n0 + c;
+                bool do_finalize = true;
+                size_t done_idx = 0;
                 if (dn_sk_partials != nullptr) {
-                    float* dst = dn_sk_partials + ((int64_t)p * split_k + sk) * hidden_dim + n0;
+                    const int64_t base_off = (int64_t)p * split_k * hidden_dim;
+                    float* dst = dn_sk_partials + base_off + (int64_t)sk * hidden_dim + n0;
+                    float4 my_v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     if (col + 4 <= hidden_dim) {
-                        *reinterpret_cast<float4*>(dst + c) = *reinterpret_cast<const float4*>(&sh_out[warp][c]);
+                        my_v = *reinterpret_cast<const float4*>(&sh_out[warp][c]);
+                        *reinterpret_cast<float4*>(dst + c) = my_v;
                     } else {
-                        for (int i = 0; i < 4; ++i) {
-                            if (col + i < hidden_dim) dst[c + i] = sh_out[warp][c + i];
-                        }
+                        if (col + 0 < hidden_dim) { my_v.x = sh_out[warp][c + 0]; dst[c + 0] = my_v.x; }
+                        if (col + 1 < hidden_dim) { my_v.y = sh_out[warp][c + 1]; dst[c + 1] = my_v.y; }
+                        if (col + 2 < hidden_dim) { my_v.z = sh_out[warp][c + 2]; dst[c + 2] = my_v.z; }
+                        if (col + 3 < hidden_dim) { my_v.w = sh_out[warp][c + 3]; dst[c + 3] = my_v.w; }
                     }
-                } else {
+                    moe_dn_fence_acq_rel_gpu();
+                    __syncwarp();
+                    int arrived = 0;
+                    done_idx = (size_t)p * (size_t)num_pid_n + (size_t)nb;
+                    if (lane == 0) {
+                        arrived = moe_dn_atom_add_acq_rel_gpu(&dn_sk_done[done_idx], 1);
+                    }
+                    do_finalize = (__shfl_sync(0xffffffffu, arrived, 0) == split_k - 1);
+                    if (do_finalize) {
+                        moe_dn_fence_acq_rel_gpu();
+                        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                        if (col + 4 <= hidden_dim) {
+                            for (int s = 0; s < split_k; ++s) {
+                                float4 vd = (s == sk) ? my_v : __ldcg(
+                                    reinterpret_cast<const float4*>(dn_sk_partials + base_off + (int64_t)s * hidden_dim + col));
+                                v0 += vd.x; v1 += vd.y; v2 += vd.z; v3 += vd.w;
+                            }
+                        } else {
+                            for (int s = 0; s < split_k; ++s) {
+                                if (s == sk) {
+                                    v0 += my_v.x; v1 += my_v.y; v2 += my_v.z; v3 += my_v.w;
+                                } else {
+                                    const float* pd = dn_sk_partials + base_off + (int64_t)s * hidden_dim + col;
+                                    if (col + 0 < hidden_dim) v0 += __ldcg(pd + 0);
+                                    if (col + 1 < hidden_dim) v1 += __ldcg(pd + 1);
+                                    if (col + 2 < hidden_dim) v2 += __ldcg(pd + 2);
+                                    if (col + 3 < hidden_dim) v3 += __ldcg(pd + 3);
+                                }
+                            }
+                        }
+                        sh_out[warp][c + 0] = v0; sh_out[warp][c + 1] = v1;
+                        sh_out[warp][c + 2] = v2; sh_out[warp][c + 3] = v3;
+                        __syncwarp();
+                    }
+                }
+                if (do_finalize) {
                     float rw = sh_rw[m];
                     float dv[4];
                     moe_finalize_svh_128(&sh_out[warp][0], d_svh, n0, lane, dv);
@@ -744,6 +751,12 @@ void moe_exl3_down_accum_grouped_kernel(
                             atomicMax(d_max_row, (p / top_k) + 1);
                         }
                     }
+                    if (dn_sk_partials != nullptr) {
+                        __syncwarp();
+                        if (lane == 0) {
+                            moe_dn_st_release_gpu(&dn_sk_done[done_idx], 0);
+                        }
+                    }
                 }
             }
             if (blk + 1 < N_BLK || tile_idx + num_pid_m < num_tiles) {
@@ -751,6 +764,7 @@ void moe_exl3_down_accum_grouped_kernel(
             }
         }
     }
+    __syncthreads();
     es_internal::es_pdl_trigger_block();
 }
 
@@ -761,7 +775,7 @@ static cudaError_t launch_moe_dn_grouped_tm(
     const void* const* d_down_trellis, const void* const* d_down_suh, const void* const* d_down_svh,
     float* out_f32, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
     const uint8_t* d_down_bpw, half* det_partials, float* det_f32, uint8_t* pair_written,
-    int32_t* d_max_row, float* dn_sk_partials, int32_t split_k)
+    int32_t* d_max_row, float* dn_sk_partials, int32_t* dn_sk_done, int32_t split_k)
 {
     return es_internal::launch_kernel_pdl(
         moe_exl3_down_accum_grouped_kernel<bits, cb, TM>,
@@ -769,7 +783,7 @@ static cudaError_t launch_moe_dn_grouped_tm(
         act_buf, d_weights, ws.sorted_pairs, ws.tile_eid, ws.tile_start, ws.tile_len, ws.d_num_tiles,
         d_down_trellis, d_down_suh, d_down_svh,
         out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written,
-        d_max_row, dn_sk_partials, split_k);
+        d_max_row, dn_sk_partials, dn_sk_done, split_k);
 }
 
 template <int cb, int TM>
@@ -779,18 +793,18 @@ static cudaError_t launch_moe_dn_grouped_cb_tm(
     const void* const* d_down_trellis, const void* const* d_down_suh, const void* const* d_down_svh,
     float* out_f32, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
     const uint8_t* d_down_bpw, half* det_partials, float* det_f32, uint8_t* pair_written,
-    int32_t* d_max_row, float* dn_sk_partials, int32_t split_k)
+    int32_t* d_max_row, float* dn_sk_partials, int32_t* dn_sk_done, int32_t split_k)
 {
     switch (bits) {
-        case 0: return launch_moe_dn_grouped_tm<0, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 1: return launch_moe_dn_grouped_tm<1, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 2: return launch_moe_dn_grouped_tm<2, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 3: return launch_moe_dn_grouped_tm<3, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 4: return launch_moe_dn_grouped_tm<4, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 5: return launch_moe_dn_grouped_tm<5, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 6: return launch_moe_dn_grouped_tm<6, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 7: return launch_moe_dn_grouped_tm<7, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 8: return launch_moe_dn_grouped_tm<8, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
+        case 0: return launch_moe_dn_grouped_tm<0, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 1: return launch_moe_dn_grouped_tm<1, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 2: return launch_moe_dn_grouped_tm<2, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 3: return launch_moe_dn_grouped_tm<3, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 4: return launch_moe_dn_grouped_tm<4, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 5: return launch_moe_dn_grouped_tm<5, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 6: return launch_moe_dn_grouped_tm<6, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 7: return launch_moe_dn_grouped_tm<7, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 8: return launch_moe_dn_grouped_tm<8, cb, TM>(stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, nullptr, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
         default: return cudaErrorInvalidValue;
     }
 }
@@ -802,12 +816,12 @@ static cudaError_t launch_moe_dn_grouped_dispatch_tm(
     const void* const* d_down_trellis, const void* const* d_down_suh, const void* const* d_down_svh,
     float* out_f32, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
     const uint8_t* d_down_bpw, half* det_partials, float* det_f32, uint8_t* pair_written,
-    int32_t* d_max_row, float* dn_sk_partials, int32_t split_k)
+    int32_t* d_max_row, float* dn_sk_partials, int32_t* dn_sk_done, int32_t split_k)
 {
     switch (cb) {
-        case 0: return launch_moe_dn_grouped_cb_tm<0, TM>(bits, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 1: return launch_moe_dn_grouped_cb_tm<1, TM>(bits, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
-        case 2: return launch_moe_dn_grouped_cb_tm<2, TM>(bits, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, split_k);
+        case 0: return launch_moe_dn_grouped_cb_tm<0, TM>(bits, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 1: return launch_moe_dn_grouped_cb_tm<1, TM>(bits, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
+        case 2: return launch_moe_dn_grouped_cb_tm<2, TM>(bits, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, dn_sk_partials, dn_sk_done, split_k);
         default: return cudaErrorInvalidValue;
     }
 }
@@ -822,8 +836,11 @@ cudaError_t prealloc_moe_dn_splitk(int32_t max_rows, int32_t top_k, int32_t hidd
     if (need * sizeof(float) > (64ULL << 20)) {
         need = (size_t)sk_rows * (size_t)top_k * 2u * (size_t)hidden_dim;
     }
+    const size_t need_done = (size_t)sk_rows * (size_t)top_k * (size_t)((hidden_dim + 127) / 128);
     if (need == 0 || need * sizeof(float) > (64ULL << 20)) return cudaSuccess;
-    return get_dn_splitk_scratch(need, stream) ? cudaSuccess : cudaErrorMemoryAllocation;
+    float* partials = nullptr;
+    int32_t* done = nullptr;
+    return get_dn_splitk_scratch(need, need_done, stream, &partials, &done) ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 
 cudaError_t launch_moe_dn_grouped_ex(
@@ -850,11 +867,16 @@ cudaError_t launch_moe_dn_grouped_ex(
     }
 
     float* sk_partials = nullptr;
+    int32_t* sk_done = nullptr;
     int32_t eff_sk = split_k;
     if (eff_sk > 1 && d_expert_ids != nullptr && total_pairs > 0) {
         const size_t need = (size_t)total_pairs * (size_t)eff_sk * (size_t)hidden_dim;
-        sk_partials = get_dn_splitk_scratch(need, stream);
-        if (!sk_partials) eff_sk = 1;
+        const size_t need_done = (size_t)total_pairs * (size_t)dn_grid.x;
+        if (!get_dn_splitk_scratch(need, need_done, stream, &sk_partials, &sk_done)) {
+            sk_partials = nullptr;
+            sk_done = nullptr;
+            eff_sk = 1;
+        }
     } else {
         eff_sk = 1;
     }
@@ -862,24 +884,15 @@ cudaError_t launch_moe_dn_grouped_ex(
 
     cudaError_t err = cudaErrorInvalidValue;
     if (tile_tm == 8) {
-        err = launch_moe_dn_grouped_dispatch_tm<8>(bits, cb, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, sk_partials, eff_sk);
+        err = launch_moe_dn_grouped_dispatch_tm<8>(bits, cb, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, sk_partials, sk_done, eff_sk);
     } else if (tile_tm == 16) {
-        err = launch_moe_dn_grouped_dispatch_tm<16>(bits, cb, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, sk_partials, eff_sk);
+        err = launch_moe_dn_grouped_dispatch_tm<16>(bits, cb, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, sk_partials, sk_done, eff_sk);
     } else if (tile_tm == 32) {
-        err = launch_moe_dn_grouped_dispatch_tm<32>(bits, cb, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, sk_partials, eff_sk);
+        err = launch_moe_dn_grouped_dispatch_tm<32>(bits, cb, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, sk_partials, sk_done, eff_sk);
     } else {
-        err = launch_moe_dn_grouped_dispatch_tm<64>(bits, cb, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, sk_partials, eff_sk);
+        err = launch_moe_dn_grouped_dispatch_tm<64>(bits, cb, stream, dn_grid, ws, act_buf, d_weights, d_down_trellis, d_down_suh, d_down_svh, out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, det_partials, det_f32, pair_written, d_max_row, sk_partials, sk_done, eff_sk);
     }
     if (err != cudaSuccess) return err;
-
-    if (eff_sk > 1) {
-        dim3 fin_grid((unsigned)((hidden_dim + 127) / 128), (unsigned)((total_pairs + 3) / 4), 1u);
-        err = es_internal::launch_kernel_pdl(
-            moe_dn_grouped_splitk_finalize_kernel, fin_grid, dim3(128, 1, 1), 0, stream,
-            sk_partials, d_expert_ids, d_weights, d_down_svh, total_pairs, hidden_dim, top_k, eff_sk,
-            det_partials, det_f32, pair_written, d_max_row);
-        if (err != cudaSuccess) return err;
-    }
 
     if (det_partials == nullptr) {
         const int32_t max_rows = (int32_t)((cap_pairs + (size_t)top_k - 1u) / (size_t)top_k);
