@@ -447,7 +447,7 @@ void moe_exl3_down_accum_grouped_kernel(
                                     d_pf0 = __ldg(d_ptr);
                                     d_pf1 = __ldg(d_ptr + slice_stride);
                                 }
-                                #pragma unroll 1
+                                #pragma unroll
                                 for (int tk = 0; tk < 8; tk += 2) {
                                     uint32_t cur_d0 = d_pf0, cur_d1 = d_pf1;
                                     if (tk < 6) {

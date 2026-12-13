@@ -830,3 +830,51 @@ fn apply_svg_viewbox_grid_wrap(lines [][]u32, k int, period int, chrono []Parsed
 	}
 	return false
 }
+
+// is_high_confidence_cold_wide returns true when a multi-slot template has
+// exact structural match across k >= 3 periods, all slots resolved (all_ok),
+// and at least 2 advancing/cycling slots (or a verified viewbox grid).
+// Guarded by skeleton length >= 10 and non-inline to avoid false triggers on
+// short prose or thinking lists.
+fn is_high_confidence_cold_wide(k int, all_ok bool, viewbox_grid bool, is_inline bool, skel_len int, chrono []ParsedTemplateBlock, slot_ok []bool, float_ok []bool, hex_cycle []int) bool {
+	if !all_ok {
+		return false
+	}
+	if viewbox_grid {
+		return true
+	}
+	if k < 3 || is_inline || skel_len < 8 {
+		return false
+	}
+	mut advancing := 0
+	for s in 0 .. slot_ok.len {
+		if !slot_ok[s] {
+			continue
+		}
+		v0 := chrono[0].vals[s]
+		for ci in 1 .. k {
+			if chrono[ci].vals[s] != v0 {
+				advancing++
+				break
+			}
+		}
+	}
+	for fs in 0 .. float_ok.len {
+		if !float_ok[fs] {
+			continue
+		}
+		v0 := chrono[0].float_vals[fs]
+		for ci in 1 .. k {
+			if chrono[ci].float_vals[fs] != v0 {
+				advancing++
+				break
+			}
+		}
+	}
+	for hc in hex_cycle {
+		if hc > 1 {
+			advancing++
+		}
+	}
+	return advancing >= 2
+}

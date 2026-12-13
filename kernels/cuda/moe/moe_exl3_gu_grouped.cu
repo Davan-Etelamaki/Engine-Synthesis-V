@@ -597,7 +597,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                         g_pf1 = __ldg(g_ptr + slice_stride);
                                         u_pf1 = __ldg(u_ptr + slice_stride);
                                     }
-                                    #pragma unroll 1
+                                    #pragma unroll 2
                                     for (int tk = 0; tk < 8; tk += 2) {
                                         uint32_t cur_g0 = g_pf0, cur_g1 = g_pf1, cur_u0 = u_pf0, cur_u1 = u_pf1;
                                         if (tk < 6) {

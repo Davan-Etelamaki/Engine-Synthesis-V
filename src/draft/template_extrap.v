@@ -225,7 +225,7 @@ pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap 
 		cold_cap
 	}
 	mut tp := te.propose(tokens, dmap, tpl_cap)
-	if te.streak == 0 && tp.cold_wide && eff_replay_max > tpl_cap {
+	if tp.cold_wide && eff_replay_max > tpl_cap {
 		tp = te.propose(tokens, dmap, contracts.snap_replay_width_to_bucket(eff_replay_max, eff_replay_max))
 	}
 	min_prop := if tp.source == 'wildcard' || tp.source == 'svg_coord' { 4 } else { 6 }
@@ -705,7 +705,7 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 		slot_count:        n_slots + n_floats
 		period_len:        period
 		has_nonconst_slot: has_nonconst
-		cold_wide:         viewbox_grid && all_ok
+		cold_wide:         is_high_confidence_cold_wide(k, all_ok, viewbox_grid, is_inline, last_blk.skeleton.len, chrono, slot_ok, float_ok, hex_cycle)
 		source:            'template'
 	}, all_ok
 }

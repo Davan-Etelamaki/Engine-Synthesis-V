@@ -8,6 +8,32 @@ namespace {
 
 constexpr int GDN_W3_CHUNK32 = 32;
 
+// Warp-shuffle + single-barrier block sum for power-of-two blockDim.x <= 128 (<= 4 warps).
+// Every thread receives the identical block sum. Caller ensures sh_red has >= 4 floats.
+__device__ __forceinline__ float gdn_block_sum_le128(float val, float* sh_red, int tid, int n_threads)
+{
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_xor_sync(0xFFFFFFFFu, val, off);
+    }
+    if (n_threads <= 32) {
+        return val;
+    }
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        sh_red[warp_id] = val;
+    }
+    __syncthreads();
+    const int n_warps = n_threads >> 5;
+    float total = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        if (w < n_warps) total += sh_red[w];
+    }
+    return total;
+}
+
 // 1. GDN Deferred-Replay Flush:
 // Flushes `n_accepted` buffered (q, k, v, g, beta) steps into persistent SSM state
 // S [H, Dk, Dv] in a single kernel launch (zero state pollution from rejected draft tokens).
@@ -35,36 +61,29 @@ __global__ void gdn_deferred_replay_flush_f32_kernel(
     float s_val = S[s_idx];
 
     for (int t = 0; t < n_accepted; ++t) {
-        const float decay = expf(g_log[(int64_t)t * H + h]);
-        const float beta = b_log[(int64_t)t * H + h];
-        const float k_val = k_log[((int64_t)t * H + h) * Dk + dk];
-        const float q_val = q_log[((int64_t)t * H + h) * Dk + dk];
-        const float v_val = v_log[((int64_t)t * H + h) * Dv + dv];
+        const int64_t th = (int64_t)t * H + h;
+        const float decay = __expf(g_log[th]);
+        const float beta = b_log[th];
+        const int64_t qk_off = th * Dk + dk;
+        const float k_val = k_log[qk_off];
+        const float q_val = q_log[qk_off];
+        const float v_val = v_log[th * Dv + dv];
 
         s_val *= decay;
 
         // kv_mem = sum_dk (s_val * k_val)
-        sh_red[dk] = s_val * k_val;
-        __syncthreads();
-        for (int step = Dk >> 1; step > 0; step >>= 1) {
-            if (dk < step) sh_red[dk] += sh_red[dk + step];
-            __syncthreads();
-        }
-        const float delta = (v_val - sh_red[0]) * beta;
+        const float kv_mem = gdn_block_sum_le128(s_val * k_val, sh_red, dk, Dk);
+        const float delta = (v_val - kv_mem) * beta;
         s_val = fmaf(k_val, delta, s_val);
 
         if (y_out) {
-            sh_red[dk] = s_val * q_val;
-            __syncthreads();
-            for (int step = Dk >> 1; step > 0; step >>= 1) {
-                if (dk < step) sh_red[dk] += sh_red[dk + step];
-                __syncthreads();
-            }
+            if (Dk > 32) __syncthreads();
+            const float y_val = gdn_block_sum_le128(s_val * q_val, sh_red, dk, Dk);
             if (dk == 0) {
-                y_out[((int64_t)t * H + h) * Dv + dv] = sh_red[0];
+                y_out[th * Dv + dv] = y_val;
             }
         }
-        __syncthreads();
+        if (Dk > 32) __syncthreads();
     }
     S[s_idx] = s_val;
 }
@@ -136,33 +155,26 @@ __global__ void gdn_tree_spec_ssm_verify_f32_kernel(
         const int p = parent_idx[n];
         float s_val = (p < 0) ? S_root[local_off] : S_tree[(int64_t)p * state_stride + local_off];
 
-        const float decay = expf(g_tree[(int64_t)n * H + h]);
-        const float beta = b_tree[(int64_t)n * H + h];
-        const float k_val = k_tree[((int64_t)n * H + h) * Dk + dk];
-        const float q_val = q_tree[((int64_t)n * H + h) * Dk + dk];
-        const float v_val = v_tree[((int64_t)n * H + h) * Dv + dv];
+        const int64_t nh = (int64_t)n * H + h;
+        const float decay = __expf(g_tree[nh]);
+        const float beta = b_tree[nh];
+        const int64_t qk_off = nh * Dk + dk;
+        const float k_val = k_tree[qk_off];
+        const float q_val = q_tree[qk_off];
+        const float v_val = v_tree[nh * Dv + dv];
 
         s_val *= decay;
-        sh_red[dk] = s_val * k_val;
-        __syncthreads();
-        for (int step = Dk >> 1; step > 0; step >>= 1) {
-            if (dk < step) sh_red[dk] += sh_red[dk + step];
-            __syncthreads();
-        }
-        const float delta = (v_val - sh_red[0]) * beta;
+        const float kv_mem = gdn_block_sum_le128(s_val * k_val, sh_red, dk, Dk);
+        const float delta = (v_val - kv_mem) * beta;
         s_val = fmaf(k_val, delta, s_val);
         S_tree[(int64_t)n * state_stride + local_off] = s_val;
 
-        sh_red[dk] = s_val * q_val;
-        __syncthreads();
-        for (int step = Dk >> 1; step > 0; step >>= 1) {
-            if (dk < step) sh_red[dk] += sh_red[dk + step];
-            __syncthreads();
-        }
+        if (Dk > 32) __syncthreads();
+        const float y_val = gdn_block_sum_le128(s_val * q_val, sh_red, dk, Dk);
         if (dk == 0) {
-            y_tree[((int64_t)n * H + h) * Dv + dv] = sh_red[0];
+            y_tree[nh * Dv + dv] = y_val;
         }
-        __syncthreads();
+        if (Dk > 32) __syncthreads();
     }
 }
 
@@ -171,7 +183,7 @@ __global__ void gdn_tree_spec_ssm_verify_f32_kernel(
 // Uses WY triangular solve (I + L)^{-1} in shared memory for intra-chunk dependencies
 // and carries exact inter-chunk state S [H, Dk, Dv].
 // Grid: (H, Dv), Block: CHUNK=32 (1 warp per CTA for lockstep WY solve!).
-__global__ __launch_bounds__(GDN_W3_CHUNK32) void gdn_chunk32_bf16_splitk_wy_kernel(
+__global__ __launch_bounds__(GDN_W3_CHUNK32, 16) void gdn_chunk32_bf16_splitk_wy_kernel(
     float* __restrict__ S,                  // [H, Dk, Dv]
     const __nv_bfloat16* __restrict__ q_bf16,// [T, H, Dk]
     const __nv_bfloat16* __restrict__ k_bf16,// [T, H, Dk]
@@ -221,6 +233,7 @@ __global__ __launch_bounds__(GDN_W3_CHUNK32) void gdn_chunk32_bf16_splitk_wy_ker
 
         // Build strictly lower-triangular A[i][j] = beta_i * exp(g_cum[i] - g_cum[j]) * (k_i . k_j) for j < i
         // and rhs[i] = beta_i * (v_i - exp(g_cum[i]) * (S_prev . k_i)).
+        const int64_t k_stride_t = (int64_t)H * Dk;
         if (active) {
             const __nv_bfloat16* ki = k_bf16 + ((int64_t)t * H + h) * Dk;
             float s_dot_k = 0.0f;
@@ -228,15 +241,15 @@ __global__ __launch_bounds__(GDN_W3_CHUNK32) void gdn_chunk32_bf16_splitk_wy_ker
                 s_dot_k = fmaf(sh_S_col[dk], __bfloat162float(ki[dk]), s_dot_k);
             }
             const float gi = sh_g_cum[t_loc];
-            sh_u[t_loc] = sh_b[t_loc] * (sh_v[t_loc] - expf(gi) * s_dot_k);
+            sh_u[t_loc] = sh_b[t_loc] * (sh_v[t_loc] - __expf(gi) * s_dot_k);
 
-            for (int j = 0; j < t_loc; ++j) {
-                const __nv_bfloat16* kj = k_bf16 + ((int64_t)(base + j) * H + h) * Dk;
+            const __nv_bfloat16* kj = k_bf16 + ((int64_t)base * H + h) * Dk;
+            for (int j = 0; j < t_loc; ++j, kj += k_stride_t) {
                 float kk = 0.0f;
                 for (int dk = 0; dk < Dk; ++dk) {
                     kk = fmaf(__bfloat162float(ki[dk]), __bfloat162float(kj[dk]), kk);
                 }
-                sh_A[t_loc][j] = sh_b[t_loc] * expf(gi - sh_g_cum[j]) * kk;
+                sh_A[t_loc][j] = sh_b[t_loc] * __expf(gi - sh_g_cum[j]) * kk;
             }
         }
         __syncwarp();
@@ -261,14 +274,14 @@ __global__ __launch_bounds__(GDN_W3_CHUNK32) void gdn_chunk32_bf16_splitk_wy_ker
                 s_dot_q = fmaf(sh_S_col[dk], __bfloat162float(qi[dk]), s_dot_q);
             }
             const float gi = sh_g_cum[t_loc];
-            float yv = expf(gi) * s_dot_q;
-            for (int j = 0; j <= t_loc; ++j) {
-                const __nv_bfloat16* kj = k_bf16 + ((int64_t)(base + j) * H + h) * Dk;
+            float yv = __expf(gi) * s_dot_q;
+            const __nv_bfloat16* kj = k_bf16 + ((int64_t)base * H + h) * Dk;
+            for (int j = 0; j <= t_loc; ++j, kj += k_stride_t) {
                 float qk = 0.0f;
                 for (int dk = 0; dk < Dk; ++dk) {
                     qk = fmaf(__bfloat162float(qi[dk]), __bfloat162float(kj[dk]), qk);
                 }
-                yv = fmaf(expf(gi - sh_g_cum[j]) * qk, sh_u[j], yv);
+                yv = fmaf(__expf(gi - sh_g_cum[j]) * qk, sh_u[j], yv);
             }
             y_out[((int64_t)t * H + h) * Dv + dv] = yv;
         }
@@ -276,12 +289,13 @@ __global__ __launch_bounds__(GDN_W3_CHUNK32) void gdn_chunk32_bf16_splitk_wy_ker
 
         // Update inter-chunk state S_col[dk] = exp(g_end) * S_col[dk] + sum_{j < len} exp(g_end - g_cum[j]) * k_j[dk] * u_j.
         const float g_end = sh_g_cum[len - 1];
-        const float decay_end = expf(g_end);
+        const float decay_end = __expf(g_end);
         for (int dk = t_loc; dk < Dk; dk += GDN_W3_CHUNK32) {
             float acc = sh_S_col[dk] * decay_end;
-            for (int j = 0; j < len; ++j) {
-                const float kj_d = __bfloat162float(k_bf16[((int64_t)(base + j) * H + h) * Dk + dk]);
-                acc = fmaf(expf(g_end - sh_g_cum[j]) * kj_d, sh_u[j], acc);
+            const __nv_bfloat16* kj_ptr = k_bf16 + ((int64_t)base * H + h) * Dk + dk;
+            for (int j = 0; j < len; ++j, kj_ptr += k_stride_t) {
+                const float kj_d = __bfloat162float(*kj_ptr);
+                acc = fmaf(__expf(g_end - sh_g_cum[j]) * kj_d, sh_u[j], acc);
             }
             sh_S_col[dk] = acc;
         }
@@ -317,34 +331,27 @@ __global__ void gdn_per_key_channel_decay_pdl_f32_kernel(
     if (h >= H || dv >= Dv || dk >= Dk) return;
 
     extern __shared__ float sh_red[];
-    const int64_t s_idx = ((int64_t)h * Dk + dk) * Dv + dv;
-    const float decay_k = expf(g_kc[(int64_t)h * Dk + dk]);
-    const float k_val = k[(int64_t)h * Dk + dk];
-    const float q_val = q[(int64_t)h * Dk + dk];
+    const int64_t hk_off = (int64_t)h * Dk + dk;
+    const int64_t s_idx = hk_off * Dv + dv;
+    const float decay_k = __expf(g_kc[hk_off]);
+    const float k_val = k[hk_off];
+    const float q_val = q[hk_off];
     const float v_val = v[(int64_t)h * Dv + dv];
     const float b_val = beta[h];
 
     float s_decayed = S[s_idx] * decay_k;
 
-    sh_red[dk] = s_decayed * k_val;
-    __syncthreads();
-    for (int step = Dk >> 1; step > 0; step >>= 1) {
-        if (dk < step) sh_red[dk] += sh_red[dk + step];
-        __syncthreads();
-    }
-    const float delta = (v_val - sh_red[0]) * b_val;
+    const float kv_mem = gdn_block_sum_le128(s_decayed * k_val, sh_red, dk, Dk);
+    const float delta = (v_val - kv_mem) * b_val;
     const float s_new = fmaf(k_val, delta, s_decayed);
     S[s_idx] = s_new;
 
-    sh_red[dk] = s_new * q_val;
-    __syncthreads();
-    for (int step = Dk >> 1; step > 0; step >>= 1) {
-        if (dk < step) sh_red[dk] += sh_red[dk + step];
-        __syncthreads();
-    }
+    if (Dk > 32) __syncthreads();
+    const float y_val = gdn_block_sum_le128(s_new * q_val, sh_red, dk, Dk);
     if (dk == 0) {
-        y_out[(int64_t)h * Dv + dv] = sh_red[0];
+        y_out[(int64_t)h * Dv + dv] = y_val;
     }
+    __syncthreads();
     gdn_pdl_trigger();
 }
 

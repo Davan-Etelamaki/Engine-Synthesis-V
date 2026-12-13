@@ -2282,3 +2282,46 @@ fn test_template_extrap_viewbox_grid_cold_wide() {
 	draft_toks := te.try_propose_over_replay(toks, &dmap, mtp_cand, []u32{}, false, 0, 511)
 	assert draft_toks.len == 511, 'expected cold viewBox grid to propose wide (511), got ${draft_toks.len}'
 }
+
+fn test_template_extrap_multi_slot_cold_wide_and_prose_guard() {
+	vocab := [
+		'<div class="card" id="card-', '"><h3>Metric ', '</h3><p class="val">', '</p></div>', '\n',
+		'Step ', ': ', 'check', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+	]
+	dmap := build_digit_vocab_map_from_vocab_strs(vocab)
+	mut s2id := map[string]u32{}
+	for i, s in vocab {
+		s2id[s] = u32(i)
+	}
+	mut html_parts := []string{}
+	for i in 1 .. 4 {
+		html_parts << '<div class="card" id="card-'
+		for ch in '${i}' {
+			html_parts << ch.ascii_str()
+		}
+		html_parts << '"><h3>Metric '
+		for ch in '${i}' {
+			html_parts << ch.ascii_str()
+		}
+		html_parts << '</h3><p class="val">'
+		for ch in '${100 + (i - 1) * 10}' {
+			html_parts << ch.ascii_str()
+		}
+		html_parts << ['</p></div>', '\n']
+	}
+	html_toks := encode_test_parts(html_parts, s2id)
+	html_mtp := encode_test_parts(['<div class="card" id="card-', '4'], s2id)
+	mut te_html := TemplateExtrapolator{}
+	html_draft := te_html.try_propose_over_replay(html_toks, &dmap, html_mtp, []u32{}, false, 0, 511)
+	assert html_draft.len == 511, 'expected cold multi-slot HTML template (k=3, 3 advancing slots) to propose wide (511), got ${html_draft.len}'
+
+	mut prose_parts := []string{}
+	for i in 1 .. 4 {
+		prose_parts << ['Step ', '${i}', ': ', 'check', '\n']
+	}
+	prose_toks := encode_test_parts(prose_parts, s2id)
+	prose_mtp := encode_test_parts(['Step ', '4'], s2id)
+	mut te_prose := TemplateExtrapolator{}
+	prose_draft := te_prose.try_propose_over_replay(prose_toks, &dmap, prose_mtp, []u32{}, false, 0, 511)
+	assert prose_draft.len <= 63, 'expected single-slot short prose list NOT to trigger cold_wide, got ${prose_draft.len}'
+}

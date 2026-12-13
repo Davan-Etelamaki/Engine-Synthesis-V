@@ -42,13 +42,52 @@ __device__ __forceinline__ float qsa_block_sum(float v, float* sh_red, int d, in
     if (warp == 0) {
         float s = (lane < n_warps) ? sh_red[lane] : 0.0f;
         #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
+        for (int mask = 4; mask > 0; mask >>= 1) {
             s += __shfl_xor_sync(0xFFFFFFFFu, s, mask);
         }
         if (lane == 0) sh_red[0] = s;
     }
     __syncthreads();
     return sh_red[0];
+}
+
+__device__ __forceinline__ void qsa_block_sum2(
+    float v0, float v1, float* sh_red, int d, int n_threads, float& out0, float& out1)
+{
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
+        v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+    }
+    if (n_threads <= 32) {
+        out0 = v0;
+        out1 = v1;
+        return;
+    }
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    const int n_warps = (n_threads + 31) >> 5;
+    if (lane == 0) {
+        sh_red[warp] = v0;
+        sh_red[8 + warp] = v1;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float s0 = (lane < n_warps) ? sh_red[lane] : 0.0f;
+        float s1 = (lane < n_warps) ? sh_red[8 + lane] : 0.0f;
+        #pragma unroll
+        for (int mask = 4; mask > 0; mask >>= 1) {
+            s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, mask);
+            s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, mask);
+        }
+        if (lane == 0) {
+            sh_red[0] = s0;
+            sh_red[8] = s1;
+        }
+    }
+    __syncthreads();
+    out0 = sh_red[0];
+    out1 = sh_red[8];
 }
 
 __device__ __forceinline__ float qsa_block_max(float v, float* sh_red, int d, int n_threads) {
@@ -65,7 +104,7 @@ __device__ __forceinline__ float qsa_block_max(float v, float* sh_red, int d, in
     if (warp == 0) {
         float m = (lane < n_warps) ? sh_red[lane] : 0.0f;
         #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
+        for (int mask = 4; mask > 0; mask >>= 1) {
             m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, mask));
         }
         if (lane == 0) sh_red[0] = m;
@@ -81,7 +120,7 @@ __device__ __forceinline__ float qsa_block_max(float v, float* sh_red, int d, in
 //   4. Append raw post-norm+RoPE K into rollback-safe 16-slot raw-key ring
 //   5. Whenever (pos + 1) % 4 == 0, fuse 4-token block compression into FP8 E4M3 + scale
 // Grid: (n_heads, n_tok), Block: head_dim (power of 2, <= 256).
-__global__ void qsa_fused_prepare_ring_f16_kernel(
+__global__ __launch_bounds__(QSA_THREADS) void qsa_fused_prepare_ring_f16_kernel(
     const half* __restrict__ q_in,
     const half* __restrict__ k_in,
     const half* __restrict__ q_norm_w,
@@ -129,13 +168,12 @@ __global__ void qsa_fused_prepare_ring_f16_kernel(
     const float qv = __half2float(q_in[tok_h_off + d]);
     const float kv = __half2float(k_in[tok_h_off + d]);
 
-    // RMSNorm Q & K using warp-shuffle reductions.
-    const float q_sum = qsa_block_sum(qv * qv, sh_red, d, head_dim);
+    // RMSNorm Q & K fused into a single block reduction pass.
+    float q_sum, k_sum;
+    qsa_block_sum2(qv * qv, kv * kv, sh_red, d, head_dim, q_sum, k_sum);
     const float q_inv_rms = rsqrtf(fmaf(q_sum, inv_head_dim, eps));
-    sh_q[d] = (qv * q_inv_rms) * qw;
-
-    const float k_sum = qsa_block_sum(kv * kv, sh_red, d, head_dim);
     const float k_inv_rms = rsqrtf(fmaf(k_sum, inv_head_dim, eps));
+    sh_q[d] = (qv * q_inv_rms) * qw;
     sh_k[d] = (kv * k_inv_rms) * kw;
     __syncthreads();
 
@@ -151,7 +189,8 @@ __global__ void qsa_fused_prepare_ring_f16_kernel(
     q_out_f16[tok_h_off + d] = __float2half_rn(q_rot);
 
     // Store raw post-norm+RoPE K into rollback-safe 16-slot ring.
-    raw_k_ring[ring_off + d] = __float2half_rn(k_rot);
+    const half k_rot_h = __float2half_rn(k_rot);
+    raw_k_ring[ring_off + d] = k_rot_h;
 
     // Compute per-token-head absmax for FP8 E4M3 quantization of K.
     const float k_amax = qsa_block_max(fabsf(k_rot), sh_red, d, head_dim);
@@ -167,12 +206,13 @@ __global__ void qsa_fused_prepare_ring_f16_kernel(
     // or all prior 3 slots are already in raw_k_ring).
     if (((pos + 1) & (QSA_COMPRESS_RATIO - 1)) == 0 && k_blocks_fp8 && k_block_scales && n_tok == 1) {
         const int blk_id = pos / QSA_COMPRESS_RATIO;
-        float avg = 0.0f;
+        const int64_t ring_stride = (int64_t)n_heads * head_dim;
+        const int64_t h_off = (int64_t)h * head_dim + d;
+        float avg = __half2float(k_rot_h);
         #pragma unroll
-        for (int r = 0; r < QSA_COMPRESS_RATIO; ++r) {
+        for (int r = 1; r < QSA_COMPRESS_RATIO; ++r) {
             const int rslot = (pos - r) & QSA_RING_MASK;
-            const int64_t roff = ((int64_t)rslot * n_heads + h) * head_dim;
-            avg += __half2float(raw_k_ring[roff + d]);
+            avg += __half2float(raw_k_ring[(int64_t)rslot * ring_stride + h_off]);
         }
         avg *= (1.0f / (float)QSA_COMPRESS_RATIO);
 
@@ -189,7 +229,7 @@ __global__ void qsa_fused_prepare_ring_f16_kernel(
 }
 
 // Multi-token 4-tok block compression helper (called after multi-token prepare when n_tok > 1).
-__global__ void qsa_compress_ring_blocks_kernel(
+__global__ __launch_bounds__(QSA_THREADS) void qsa_compress_ring_blocks_kernel(
     const half* __restrict__ raw_k_ring,
     uint8_t* __restrict__ k_blocks_fp8,
     float* __restrict__ k_block_scales,
@@ -213,12 +253,13 @@ __global__ void qsa_compress_ring_blocks_kernel(
 
     es_internal::es_pdl_wait();
 
+    const int64_t ring_stride = (int64_t)n_heads * head_dim;
+    const int64_t h_off = (int64_t)h * head_dim + d;
     float avg = 0.0f;
     #pragma unroll
     for (int r = 0; r < QSA_COMPRESS_RATIO; ++r) {
         const int rslot = (blk_end_pos - r) & QSA_RING_MASK;
-        const int64_t roff = ((int64_t)rslot * n_heads + h) * head_dim;
-        avg += __half2float(raw_k_ring[roff + d]);
+        avg += __half2float(raw_k_ring[(int64_t)rslot * ring_stride + h_off]);
     }
     avg *= (1.0f / (float)QSA_COMPRESS_RATIO);
 
@@ -280,10 +321,28 @@ __global__ __launch_bounds__(QSA_BM32 * 4) void qsa_indexer_bm32_score_fp8_kerne
             const half* q_ptr = q_idx + (int64_t)h * head_dim;
             const uint8_t* k_ptr = k_blk_fp8 + ((int64_t)b * n_heads + h) * head_dim;
             float dot = 0.0f;
-            for (int d = lane_g; d < head_dim; d += 4) {
-                __nv_fp8_e4m3 f8;
-                f8.__x = k_ptr[d];
-                dot = fmaf(__half2float(q_ptr[d]), (float)f8, dot);
+            if ((head_dim & 15) == 0) {
+                for (int d = lane_g * 4; d < head_dim; d += 16) {
+                    const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_ptr + d);
+                    const uint2 q4 = *reinterpret_cast<const uint2*>(q_ptr + d);
+                    const float2 q01 = __half22float2(*reinterpret_cast<const half2*>(&q4.x));
+                    const float2 q23 = __half22float2(*reinterpret_cast<const half2*>(&q4.y));
+                    __nv_fp8_e4m3 f0, f1, f2, f3;
+                    f0.__x = static_cast<uint8_t>(k4);
+                    f1.__x = static_cast<uint8_t>(k4 >> 8);
+                    f2.__x = static_cast<uint8_t>(k4 >> 16);
+                    f3.__x = static_cast<uint8_t>(k4 >> 24);
+                    dot = fmaf(q01.x, (float)f0, dot);
+                    dot = fmaf(q01.y, (float)f1, dot);
+                    dot = fmaf(q23.x, (float)f2, dot);
+                    dot = fmaf(q23.y, (float)f3, dot);
+                }
+            } else {
+                for (int d = lane_g; d < head_dim; d += 4) {
+                    __nv_fp8_e4m3 f8;
+                    f8.__x = k_ptr[d];
+                    dot = fmaf(__half2float(q_ptr[d]), (float)f8, dot);
+                }
             }
             // Reduce across the 4-thread group for this block.
             dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
@@ -441,7 +500,7 @@ __global__ void qsa_radix_finalize_sort_kernel(
 
 // Sparse Verify Split-K Attention:
 // Pass 1: Each CTA computes one split of selected_blocks for (q_row, head).
-__global__ void qsa_sparse_verify_splitk_pass1_kernel(
+__global__ __launch_bounds__(QSA_THREADS) void qsa_sparse_verify_splitk_pass1_kernel(
     const half* __restrict__ q,               // [M, n_heads, head_dim]
     const half* __restrict__ k_cache,         // [total_tokens, n_kv_heads, head_dim]
     const half* __restrict__ v_cache,         // [total_tokens, n_kv_heads, head_dim]
@@ -475,25 +534,33 @@ __global__ void qsa_sparse_verify_splitk_pass1_kernel(
 
     es_internal::es_pdl_wait();
 
-    const float qv = __half2float(q_ptr[d]);
+    const float qv_scaled = __half2float(q_ptr[d]) * sm_scale;
+    const int32_t* sel_row = sel_blocks + (int64_t)m * top_k;
+    const int64_t kv_tok_stride = (int64_t)n_kv_heads * head_dim;
+    const int64_t kv_h_off = (int64_t)kv_h * head_dim + d;
 
     float m_i = -FLT_MAX;
     float l_i = 0.0f;
     float o_i = 0.0f;
 
     for (int bi = b_start; bi < b_end; ++bi) {
-        const int blk_id = sel_blocks[(int64_t)m * top_k + bi];
+        const int blk_id = sel_row[bi];
         if (blk_id < 0) continue;
-        for (int t = 0; t < block_tokens; ++t) {
-            const int tok = blk_id * block_tokens + t;
-            const int64_t kv_off = ((int64_t)tok * n_kv_heads + kv_h) * head_dim;
-            const float dot = qsa_block_sum(qv * __half2float(k_cache[kv_off + d]), sh_dot, d, head_dim);
-            const float score = dot * sm_scale;
-            const float m_new = fmaxf(m_i, score);
-            const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
-            const float p = expf(score - m_new);
+        int64_t kv_off = (int64_t)blk_id * block_tokens * kv_tok_stride + kv_h_off;
+        for (int t = 0; t < block_tokens; ++t, kv_off += kv_tok_stride) {
+            const float score = qsa_block_sum(qv_scaled * __half2float(k_cache[kv_off]), sh_dot, d, head_dim);
+            float alpha, p, m_new;
+            if (score > m_i) {
+                m_new = score;
+                alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - score);
+                p = 1.0f;
+            } else {
+                m_new = m_i;
+                alpha = 1.0f;
+                p = expf(score - m_i);
+            }
             l_i = fmaf(l_i, alpha, p);
-            o_i = fmaf(o_i, alpha, p * __half2float(v_cache[kv_off + d]));
+            o_i = fmaf(o_i, alpha, p * __half2float(v_cache[kv_off]));
             m_i = m_new;
         }
     }
@@ -506,7 +573,7 @@ __global__ void qsa_sparse_verify_splitk_pass1_kernel(
 }
 
 // Pass 2: Combine split-K partial outputs using exact log-sum-exp weights.
-__global__ void qsa_sparse_verify_splitk_combine_kernel(
+__global__ __launch_bounds__(QSA_THREADS) void qsa_sparse_verify_splitk_combine_kernel(
     const float* __restrict__ partial_o,
     const float* __restrict__ partial_lse,
     half* __restrict__ out_f16,
@@ -527,6 +594,7 @@ __global__ void qsa_sparse_verify_splitk_combine_kernel(
     es_internal::es_pdl_wait();
 
     float max_lse = -FLT_MAX;
+    #pragma unroll 4
     for (int sp = 0; sp < num_splits; ++sp) {
         max_lse = fmaxf(max_lse, lse_row[sp]);
     }
@@ -535,12 +603,14 @@ __global__ void qsa_sparse_verify_splitk_combine_kernel(
     } else {
         float sum_w = 0.0f;
         float acc = 0.0f;
-        for (int sp = 0; sp < num_splits; ++sp) {
+        const float* po_ptr = partial_o + po_base * head_dim + d;
+        #pragma unroll 4
+        for (int sp = 0; sp < num_splits; ++sp, po_ptr += head_dim) {
             float lse = lse_row[sp];
             if (lse == -FLT_MAX) continue;
             float w = expf(lse - max_lse);
             sum_w += w;
-            acc = fmaf(w, partial_o[(po_base + sp) * head_dim + d], acc);
+            acc = fmaf(w, *po_ptr, acc);
         }
         out_f16[out_off] = __float2half_rn(__fdividef(acc, sum_w));
     }

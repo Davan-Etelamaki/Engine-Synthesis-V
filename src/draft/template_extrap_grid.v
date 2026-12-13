@@ -999,6 +999,7 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 		slot_count:        n_slots + n_floats
 		period_len:        w
 		has_nonconst_slot: true
+		cold_wide:         matched_rows >= 3 && n_slots + n_floats >= 2
 		source:            'template'
 	}
 }

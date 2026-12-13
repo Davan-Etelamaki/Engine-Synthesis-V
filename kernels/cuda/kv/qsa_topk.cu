@@ -40,6 +40,92 @@ __device__ __forceinline__ uint32_t qsa_float_to_desc_key(float x) {
     return ~(u ^ mask);
 }
 
+// Vectorized 128-bit (uint4 = 16B) page scoring helpers for 128B coalescing.
+__device__ __forceinline__ float qsa_score_v1_page(
+    const __nv_fp8_e4m3* __restrict__ kp,
+    const float* __restrict__ sh_q)
+{
+    const uint4* kp4 = reinterpret_cast<const uint4*>(kp);
+    float dot = 0.0f;
+    #pragma unroll 1
+    for (int g = 0; g < QSA_IDX_DIM / 16; ++g) {
+        const uint4 v = __ldg(kp4 + g);
+        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+        const int base = g * 16;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t u = words[w];
+            __nv_fp8_e4m3 f0, f1, f2, f3;
+            f0.__x = static_cast<uint8_t>(u);
+            f1.__x = static_cast<uint8_t>(u >> 8);
+            f2.__x = static_cast<uint8_t>(u >> 16);
+            f3.__x = static_cast<uint8_t>(u >> 24);
+            dot = fmaf(sh_q[base + w * 4 + 0], (float)f0, dot);
+            dot = fmaf(sh_q[base + w * 4 + 1], (float)f1, dot);
+            dot = fmaf(sh_q[base + w * 4 + 2], (float)f2, dot);
+            dot = fmaf(sh_q[base + w * 4 + 3], (float)f3, dot);
+        }
+    }
+    return qsa_sanitize_score(dot);
+}
+
+__device__ __forceinline__ float qsa_score_v2_page(
+    const half* __restrict__ k_min,
+    const float* __restrict__ sh_q)
+{
+    const uint4* kmin4 = reinterpret_cast<const uint4*>(k_min);
+    const uint4* kmax4 = reinterpret_cast<const uint4*>(k_min + QSA_IDX_DIM);
+    float score = 0.0f;
+    #pragma unroll 1
+    for (int g = 0; g < QSA_IDX_DIM / 8; ++g) {
+        const uint4 mn = __ldg(kmin4 + g);
+        const uint4 mx = __ldg(kmax4 + g);
+        const uint32_t mnw[4] = {mn.x, mn.y, mn.z, mn.w};
+        const uint32_t mxw[4] = {mx.x, mx.y, mx.z, mx.w};
+        const int base = g * 8;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float2 kmn = __half22float2(*reinterpret_cast<const half2*>(&mnw[w]));
+            const float2 kmx = __half22float2(*reinterpret_cast<const half2*>(&mxw[w]));
+            const float q0 = sh_q[base + w * 2 + 0];
+            const float q1 = sh_q[base + w * 2 + 1];
+            score += fmaxf(q0 * kmn.x, q0 * kmx.x);
+            score += fmaxf(q1 * kmn.y, q1 * kmx.y);
+        }
+    }
+    return qsa_sanitize_score(score);
+}
+
+__device__ __forceinline__ float qsa_score_v3_page(
+    const half* __restrict__ k_min,
+    const float* __restrict__ sh_q_min,
+    const float* __restrict__ sh_q_max)
+{
+    const uint4* kmin4 = reinterpret_cast<const uint4*>(k_min);
+    const uint4* kmax4 = reinterpret_cast<const uint4*>(k_min + QSA_IDX_DIM);
+    float score = 0.0f;
+    #pragma unroll 1
+    for (int g = 0; g < QSA_IDX_DIM / 8; ++g) {
+        const uint4 mn = __ldg(kmin4 + g);
+        const uint4 mx = __ldg(kmax4 + g);
+        const uint32_t mnw[4] = {mn.x, mn.y, mn.z, mn.w};
+        const uint32_t mxw[4] = {mx.x, mx.y, mx.z, mx.w};
+        const int base = g * 8;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float2 kmn = __half22float2(*reinterpret_cast<const half2*>(&mnw[w]));
+            const float2 kmx = __half22float2(*reinterpret_cast<const half2*>(&mxw[w]));
+            const float qmn0 = sh_q_min[base + w * 2 + 0];
+            const float qmx0 = sh_q_max[base + w * 2 + 0];
+            const float qmn1 = sh_q_min[base + w * 2 + 1];
+            const float qmx1 = sh_q_max[base + w * 2 + 1];
+            score += fmaxf(fmaxf(qmn0 * kmn.x, qmn0 * kmx.x), fmaxf(qmx0 * kmn.x, qmx0 * kmx.x));
+            score += fmaxf(fmaxf(qmn1 * kmn.y, qmn1 * kmx.y), fmaxf(qmx1 * kmn.y, qmx1 * kmx.y));
+        }
+    }
+    return qsa_sanitize_score(score);
+}
+
 // 3-pass 11-bit AIR radix Top-K selector (11 + 11 + 10 = 32 bits).
 // Selects exact top `need_k` indices in [0, n_items) with lowest-index tie-breaking
 // (matching qsa_score_better), writing chosen indices into out_indices[0..need_k-1].
@@ -71,12 +157,9 @@ __device__ void qsa_radix_select_topk(
     uint32_t prefix_mask = 0u;
     int32_t rem_k = need_k;
 
-    constexpr int START_BITS[3] = {21, 10, 0};
-    constexpr uint32_t NUM_BKTS[3] = {2048u, 2048u, 1024u};
-
     for (int pass = 0; pass < 3; ++pass) {
-        const int start_bit = START_BITS[pass];
-        const uint32_t num_buckets = NUM_BKTS[pass];
+        const int start_bit = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const uint32_t num_buckets = (pass < 2) ? 2048u : 1024u;
         const uint32_t bucket_mask = num_buckets - 1u;
 
         for (uint32_t b = (uint32_t)tid; b < num_buckets; b += (uint32_t)nthreads) {
@@ -219,7 +302,7 @@ __device__ void qsa_radix_select_topk(
     __syncthreads();
 }
 
-__global__ void qsa_topk_kernel(
+__global__ __launch_bounds__(256) void qsa_topk_kernel(
     const half* __restrict__ q_idx,
     const __nv_fp8_e4m3* __restrict__ k_idx,
     const int32_t* __restrict__ d_seqlens,
@@ -286,13 +369,7 @@ __global__ void qsa_topk_kernel(
             if (p == 0 || p == n_pages - 1) {
                 sh_scores[p] = QSA_USED_SENTINEL;
             } else {
-                const __nv_fp8_e4m3* kp = k_idx + (base_page + p) * QSA_IDX_DIM;
-                float dot = 0.0f;
-                #pragma unroll 8
-                for (int d = 0; d < QSA_IDX_DIM; ++d) {
-                    dot = fmaf(sh_q[d], (float)kp[d], dot);
-                }
-                sh_scores[p] = qsa_sanitize_score(dot);
+                sh_scores[p] = qsa_score_v1_page(k_idx + (base_page + p) * QSA_IDX_DIM, sh_q);
             }
         }
         __syncthreads();
@@ -304,13 +381,7 @@ __global__ void qsa_topk_kernel(
             n_pages, k_cap - start_slot, sh_chosen + start_slot, sh_hist,
             [&](int p) -> float {
                 if (p == 0 || p == n_pages - 1) return QSA_USED_SENTINEL;
-                const __nv_fp8_e4m3* kp = k_idx + (base_page + p) * QSA_IDX_DIM;
-                float dot = 0.0f;
-                #pragma unroll 8
-                for (int d = 0; d < QSA_IDX_DIM; ++d) {
-                    dot = fmaf(sh_q[d], (float)kp[d], dot);
-                }
-                return qsa_sanitize_score(dot);
+                return qsa_score_v1_page(k_idx + (base_page + p) * QSA_IDX_DIM, sh_q);
             });
     }
 
@@ -346,7 +417,7 @@ __global__ void qsa_topk_kernel(
     es_internal::es_pdl_trigger_block();
 }
 
-__global__ void qsa_topk_v2_kernel(
+__global__ __launch_bounds__(256) void qsa_topk_v2_kernel(
     const half* __restrict__ q_f16,
     const half* __restrict__ k_minmax_f16,
     const int32_t* __restrict__ d_seqlens,
@@ -407,17 +478,7 @@ __global__ void qsa_topk_v2_kernel(
             if (p == 0 || p == n_pages - 1) {
                 sh_scores[p] = QSA_USED_SENTINEL;
             } else {
-                const half* k_min = k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM);
-                const half* k_max = k_min + QSA_IDX_DIM;
-                float score = 0.0f;
-                #pragma unroll 8
-                for (int d = 0; d < QSA_IDX_DIM; ++d) {
-                    float qv = sh_q[d];
-                    float s0 = qv * __half2float(k_min[d]);
-                    float s1 = qv * __half2float(k_max[d]);
-                    score += fmaxf(s0, s1);
-                }
-                sh_scores[p] = qsa_sanitize_score(score);
+                sh_scores[p] = qsa_score_v2_page(k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM), sh_q);
             }
         }
         __syncthreads();
@@ -429,17 +490,7 @@ __global__ void qsa_topk_v2_kernel(
             n_pages, k_cap - start_slot, sh_chosen + start_slot, sh_hist,
             [&](int p) -> float {
                 if (p == 0 || p == n_pages - 1) return QSA_USED_SENTINEL;
-                const half* k_min = k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM);
-                const half* k_max = k_min + QSA_IDX_DIM;
-                float score = 0.0f;
-                #pragma unroll 8
-                for (int d = 0; d < QSA_IDX_DIM; ++d) {
-                    float qv = sh_q[d];
-                    float s0 = qv * __half2float(k_min[d]);
-                    float s1 = qv * __half2float(k_max[d]);
-                    score += fmaxf(s0, s1);
-                }
-                return qsa_sanitize_score(score);
+                return qsa_score_v2_page(k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM), sh_q);
             });
     }
 
@@ -474,7 +525,7 @@ __global__ void qsa_topk_v2_kernel(
     es_internal::es_pdl_trigger_block();
 }
 
-__global__ void qsa_topk_v3_kernel(
+__global__ __launch_bounds__(256) void qsa_topk_v3_kernel(
     const half* __restrict__ q_f16,
     const half* __restrict__ k_minmax_f16,
     const int32_t* __restrict__ d_seqlens,
@@ -576,20 +627,8 @@ __global__ void qsa_topk_v3_kernel(
             if (pinned) {
                 sh_scores[p] = QSA_USED_SENTINEL;
             } else {
-                const half* k_min = k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM);
-                const half* k_max = k_min + QSA_IDX_DIM;
-                float score = 0.0f;
-                #pragma unroll 8
-                for (int c = 0; c < QSA_IDX_DIM; ++c) {
-                    float qmn = sh_q_min[c];
-                    float qmx = sh_q_max[c];
-                    float kmn = __half2float(k_min[c]);
-                    float kmx = __half2float(k_max[c]);
-                    float s0 = fmaxf(qmn * kmn, qmn * kmx);
-                    float s1 = fmaxf(qmx * kmn, qmx * kmx);
-                    score += fmaxf(s0, s1);
-                }
-                sh_scores[p] = qsa_sanitize_score(score);
+                sh_scores[p] = qsa_score_v3_page(
+                    k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM), sh_q_min, sh_q_max);
             }
         }
         __syncthreads();
@@ -604,20 +643,8 @@ __global__ void qsa_topk_v3_kernel(
                               (k_cap >= 2 && p == n_pages - 1) ||
                               (k_cap >= 3 && p == n_pages - 2);
                 if (pinned) return QSA_USED_SENTINEL;
-                const half* k_min = k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM);
-                const half* k_max = k_min + QSA_IDX_DIM;
-                float score = 0.0f;
-                #pragma unroll 8
-                for (int c = 0; c < QSA_IDX_DIM; ++c) {
-                    float qmn = sh_q_min[c];
-                    float qmx = sh_q_max[c];
-                    float kmn = __half2float(k_min[c]);
-                    float kmx = __half2float(k_max[c]);
-                    float s0 = fmaxf(qmn * kmn, qmn * kmx);
-                    float s1 = fmaxf(qmx * kmn, qmx * kmx);
-                    score += fmaxf(s0, s1);
-                }
-                return qsa_sanitize_score(score);
+                return qsa_score_v3_page(
+                    k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM), sh_q_min, sh_q_max);
             });
     }
 
@@ -657,7 +684,7 @@ __global__ void qsa_topk_v3_kernel(
 // (max_blocks > QSA_SH_MAX_PAGES). Scales across all SMs instead of single-CTA O(top_k*N).
 // ---------------------------------------------------------------------------
 template <bool IS_V3>
-__global__ void qsa_topk_stage1_chunk_kernel(
+__global__ __launch_bounds__(256) void qsa_topk_stage1_chunk_kernel(
     const half* __restrict__ q_f16,
     const half* __restrict__ k_minmax_f16,
     const int32_t* __restrict__ d_seqlens,
@@ -754,27 +781,11 @@ __global__ void qsa_topk_stage1_chunk_kernel(
             sh_scores[lp] = QSA_USED_SENTINEL;
         } else {
             const half* k_min = k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM);
-            const half* k_max = k_min + QSA_IDX_DIM;
-            float score = 0.0f;
             if constexpr (IS_V3) {
-                #pragma unroll 8
-                for (int c = 0; c < QSA_IDX_DIM; ++c) {
-                    float qmn = sh_q_min[c];
-                    float qmx = sh_q_max[c];
-                    float kmn = __half2float(k_min[c]);
-                    float kmx = __half2float(k_max[c]);
-                    float s0 = fmaxf(qmn * kmn, qmn * kmx);
-                    float s1 = fmaxf(qmx * kmn, qmx * kmx);
-                    score += fmaxf(s0, s1);
-                }
+                sh_scores[lp] = qsa_score_v3_page(k_min, sh_q_min, sh_q_max);
             } else {
-                #pragma unroll 8
-                for (int d = 0; d < QSA_IDX_DIM; ++d) {
-                    float qv = sh_q_min[d];
-                    score += fmaxf(qv * __half2float(k_min[d]), qv * __half2float(k_max[d]));
-                }
+                sh_scores[lp] = qsa_score_v2_page(k_min, sh_q_min);
             }
-            sh_scores[lp] = qsa_sanitize_score(score);
         }
     }
     __syncthreads();
@@ -801,7 +812,7 @@ __global__ void qsa_topk_stage1_chunk_kernel(
 }
 
 template <bool IS_V3>
-__global__ void qsa_topk_stage2_merge_kernel(
+__global__ __launch_bounds__(256) void qsa_topk_stage2_merge_kernel(
     const int32_t* __restrict__ d_seqlens,
     const int32_t* __restrict__ d_slots,
     int32_t* __restrict__ d_topk_indices,

@@ -60,13 +60,24 @@ __device__ __forceinline__ float4 gdn_dec_sum_warps4(const float* base, int stri
     const float4* b4 = reinterpret_cast<const float4*>(base + col0);
     const int s4 = stride >> 2;
     float4 a = b4[0];
-    #pragma unroll 1
-    for (int w = 1; w < NUM_WARPS; ++w) {
-        const float4 r = b4[w * s4];
-        a.x += r.x;
-        a.y += r.y;
-        a.z += r.z;
-        a.w += r.w;
+    if constexpr (NUM_WARPS == 4) {
+        #pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            const float4 r = b4[w * s4];
+            a.x += r.x;
+            a.y += r.y;
+            a.z += r.z;
+            a.w += r.w;
+        }
+    } else {
+        #pragma unroll 1
+        for (int w = 1; w < NUM_WARPS; ++w) {
+            const float4 r = b4[w * s4];
+            a.x += r.x;
+            a.y += r.y;
+            a.z += r.z;
+            a.w += r.w;
+        }
     }
     return a;
 }
@@ -306,6 +317,7 @@ __global__ void gdn_v2_qk_conv_update_kernel(
             store_conv4_h2(wdst + (int64_t)kci * GDN_K, nk0, nk1);
         }
     }
+    __syncthreads();
     gdn_pdl_trigger();
 }
 
@@ -361,7 +373,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
     constexpr int NUM_WARPS = (V_VEC4 * GDN_DEC_K_THREADS) / 32;
     constexpr uintptr_t SSM_ALIGN_MASK = (sizeof(SsmT) == 4) ? 15u : 7u;
 
-    const int k_dim_pad = (k_dim + 3) & ~3;
+    const int k_dim_pad = FIXED_D128 ? 128 : ((k_dim + 3) & ~3);
     extern __shared__ float smem[];
     float* sh_q      = smem;                                          // [k_dim_pad]
     float* sh_k      = sh_q + k_dim_pad;                              // [k_dim_pad]
@@ -480,9 +492,11 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
     const int32_t out_row_dim = v_heads * eff_v_dim;
     float neg_exp_a_log = 0.0f;
     float dt_bias_h = 0.0f;
-    if (tid == 0 && slot_live) {
-        neg_exp_a_log = -exp2f(__ldg(A_log + h) * 1.4426950408889634f);
-        dt_bias_h = __ldg(dt_bias + h);
+    if constexpr (!FUSED_NORM_HAD) {
+        if (tid == 0 && slot_live) {
+            neg_exp_a_log = -exp2f(__ldg(A_log + h) * 1.4426950408889634f);
+            dt_bias_h = __ldg(dt_bias + h);
+        }
     }
 
     gdn_pdl_wait();
@@ -509,12 +523,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
     const int loop_seqlen = FUSED_NORM_HAD ? 1 : seqlen;
     const int64_t tok_base = FUSED_NORM_HAD ? (int64_t)b : ((int64_t)b * seqlen);
     const half* row = qkv + tok_base * width;
-    const half* a_ptr = a_proj + tok_base * v_heads + h;
-    const half* b_ptr = b_proj + tok_base * v_heads + h;
-    half* out_ptr = out ? (out + tok_base * out_row_dim + (int64_t)h * eff_v_dim + j_base) : nullptr;
     half* keep_qkv_row = CAPTURE_KEEP ? (keep_qkv + tok_base * width) : nullptr;
-    half* keep_a_ptr = CAPTURE_KEEP ? (keep_a + tok_base * v_heads + h) : nullptr;
-    half* keep_b_ptr = CAPTURE_KEEP ? (keep_b + tok_base * v_heads + h) : nullptr;
     half* wdst_ckpt = (CHECKPOINT && dst_conv) ? (dst_conv + ls * conv_per_ls) : nullptr;
     SsmT* ds_head_ckpt = (CHECKPOINT && dst_ssm) ? (dst_ssm + ssm_head_off) : nullptr;
     #pragma unroll 1
@@ -563,17 +572,20 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
         }
         if (tid == 0) {
             if (slot_live) {
-                half ha = __ldg(a_ptr);
-                half hb = __ldg(b_ptr);
+                const int64_t ab_off = (tok_base + t) * v_heads + h;
+                half ha = __ldg(a_proj + ab_off);
+                half hb = __ldg(b_proj + ab_off);
                 if constexpr (CAPTURE_KEEP) {
                     if (vt == 0) {
-                        *keep_a_ptr = ha;
-                        *keep_b_ptr = hb;
+                        keep_a[ab_off] = ha;
+                        keep_b[ab_off] = hb;
                     }
                 }
                 float a_in = __half2float(ha);
                 float b_in = __half2float(hb);
-                float g    = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
+                float neg_ea = FUSED_NORM_HAD ? -exp2f(__ldg(A_log + h) * 1.4426950408889634f) : neg_exp_a_log;
+                float dtb    = FUSED_NORM_HAD ? __ldg(dt_bias + h) : dt_bias_h;
+                float g      = neg_ea * softplus_f(a_in + dtb);
                 sh_scalar_t[0] = __expf(g);
                 sh_scalar_t[1] = gdn_dec_sigmoid_f(b_in);
             } else {
@@ -616,7 +628,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
         // Single-barrier algebraic recurrence: q^T S_new = q^T(gamma*S) + (q^T k) * delta^T.
         float vp[4] = {0, 0, 0, 0};
         float op_base[4] = {0, 0, 0, 0};
-        float k_reg[GDN_DEC_K_PER_THREAD];
         const bool full_k = FIXED_D128 ? true : (k_dim == GDN_MAX_D);
         if (v_live) {
             #pragma unroll
@@ -625,7 +636,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
                 if (full_k || i < eff_k_dim) {
                     const float ki = sh_k[i];
                     const float qi = sh_q[i];
-                    k_reg[m] = ki;
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         float sv = s_reg[m][c] * decay;
@@ -638,8 +648,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
                             op_base[c] = fmaf(sv, qi, op_base[c]);
                         }
                     }
-                } else {
-                    k_reg[m] = 0.0f;
                 }
             }
         }
@@ -661,7 +669,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
                 if (full_k || i < eff_k_dim) {
-                    const float ki = k_reg[m];
+                    const float ki = sh_k[i];
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         s_reg[m][c] = fmaf(ki, delta[c], s_reg[m][c]);
@@ -677,14 +685,15 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
             float o1 = fmaf(delta[1], kq_dot, ob4.y);
             float o2 = fmaf(delta[2], kq_dot, ob4.z);
             float o3 = fmaf(delta[3], kq_dot, ob4.w);
+            half* out_t = out ? (out + (tok_base + t) * out_row_dim + (int64_t)h * eff_v_dim + j_base) : nullptr;
             if constexpr (FUSED_NORM_HAD) {
-                if (out_ptr) {
-                    gdn_dec_store_out4<FIXED_D128>(out_ptr, o0, o1, o2, o3, j_base, eff_v_dim);
+                if (out_t) {
+                    gdn_dec_store_out4<FIXED_D128>(out_t, o0, o1, o2, o3, j_base, eff_v_dim);
                 } else if (out_had && seqlen == 1 && eff_v_dim == 128) {
                     gdn_dec_store_out4<true>(g_gdn_y_scratch + (int64_t)(b * v_heads + h) * 128 + j_base, o0, o1, o2, o3, j_base, 128);
                 }
             } else {
-                gdn_dec_store_out4<FIXED_D128>(out_ptr, o0, o1, o2, o3, j_base, eff_v_dim);
+                gdn_dec_store_out4<FIXED_D128>(out_t, o0, o1, o2, o3, j_base, eff_v_dim);
             }
         }
 
@@ -732,13 +741,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
         }
         if constexpr (!FUSED_NORM_HAD) {
             row += width;
-            a_ptr += v_heads;
-            b_ptr += v_heads;
-            if (out_ptr) out_ptr += out_row_dim;
             if constexpr (CAPTURE_KEEP) {
                 keep_qkv_row += width;
-                keep_a_ptr += v_heads;
-                keep_b_ptr += v_heads;
             }
         }
     }
@@ -911,6 +915,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, (V_TILE == 16) ? 
             }
         }
     }
+    __syncthreads();
     gdn_pdl_trigger();
 }
 
