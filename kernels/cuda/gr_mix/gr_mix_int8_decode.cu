@@ -1534,6 +1534,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
 
     gr_pdl_wait();
 
+    const float inv_hidden = 1.0f / (float)hidden_dim;
     for (int rr = 0; rr < r_count; ++rr) {
         const int r = r_base + rr;
         const int64_t offset = (int64_t)r * k_dim + h_off;
@@ -1550,7 +1551,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
                  fmaf(sv1.x, sv1.x, fmaf(sv1.y, sv1.y, fmaf(sv1.z, sv1.z, sv1.w * sv1.w)))))));
         }
         const float total_sq = gr_block_sum_1sync<NUM_WARPS>(sq, sh_warps[rr & 1]);
-        const float rmr = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
+        const float rmr = rsqrtf(fmaf(total_sq, inv_hidden, rms_eps));
         float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         if (valid_g) {
             if (nw_ptr && vec8_nw) {

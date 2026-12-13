@@ -5,7 +5,7 @@ namespace {
 static __device__ int g_ple_slot_mode = 0;
 static __device__ int g_ple_slot0 = 0;
 
-__global__ __launch_bounds__(256, 1) void ple_inject_f32_kernel(
+__global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
     float* __restrict__ streams_f32,
     const half* __restrict__ key_f16,
     const half* __restrict__ val_f16,
@@ -179,10 +179,16 @@ __global__ __launch_bounds__(256, 1) void ple_inject_f32_kernel(
                             float cs2 = fmaf(h0.z, w2.x, fmaf(h1.z, w2.y, fmaf(h2.z, w2.z, gn4.z * w2.w)));
                             float4 w3 = load_half4_as_float4(conv1d_w + (int64_t)(c0_idx + 3) * 4);
                             float cs3 = fmaf(h0.w, w3.x, fmaf(h1.w, w3.y, fmaf(h2.w, w3.z, gn4.w * w3.w)));
-                            for (int t = 0; t < win - 1; ++t) {
-                                st4[(int64_t)t * hc_vec + d4] = st4[(int64_t)(t + 1) * hc_vec + d4];
+                            if (win == 3 && dilation == 1) {
+                                st4[d4] = h1;
+                                st4[hc_vec + d4] = h2;
+                                st4[(hc_vec << 1) + d4] = gn4;
+                            } else {
+                                for (int t = 0; t < win - 1; ++t) {
+                                    st4[(int64_t)t * hc_vec + d4] = st4[(int64_t)(t + 1) * hc_vec + d4];
+                                }
+                                st4[(int64_t)(win - 1) * hc_vec + d4] = gn4;
                             }
-                            st4[(int64_t)(win - 1) * hc_vec + d4] = gn4;
                             reg_q[i].x += cs0 / (1.0f + expf(-cs0));
                             reg_q[i].y += cs1 / (1.0f + expf(-cs1));
                             reg_q[i].z += cs2 / (1.0f + expf(-cs2));
@@ -191,47 +197,35 @@ __global__ __launch_bounds__(256, 1) void ple_inject_f32_kernel(
                         }
                     }
                 } else {
-                    int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
                     #pragma unroll
                     for (int i = 0; i < 3; ++i) {
                         int d4 = tid + i * (int)blockDim.x;
                         if (d4 < vec_dim) {
-                            float4 vv = reg_v[i];
-                            float4 ncw = ncp ? load_half4_as_float4(ncp + (d4 << 2)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                            float gnv[4] = {
-                                vv.x * scale * (1.0f + ncw.x),
-                                vv.y * scale * (1.0f + ncw.y),
-                                vv.z * scale * (1.0f + ncw.z),
-                                vv.w * scale * (1.0f + ncw.w)
-                            };
-                            float silu_v[4];
-                            for (int lane4 = 0; lane4 < 4; ++lane4) {
-                                int d = (d4 << 2) + lane4;
-                                int c = base + d;
-                                float gn = gnv[lane4];
-                                float conv_sum = gn * __half2float(conv1d_w[(int64_t)c * conv_k + (conv_k - 1)]);
-                                if (conv_state && win > 0) {
-                                    for (int tap = 0; tap < conv_k - 1; ++tap) {
-                                        int hist_t = win - (conv_k - 1 - tap) * dilation;
-                                        if (hist_t >= 0 && hist_t < win) {
-                                            float hv = conv_state[slot_st_base + (int64_t)hist_t * hc_hidden + d];
-                                            conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
-                                        }
-                                    }
-                                    for (int t = 0; t < win - 1; ++t) {
-                                        conv_state[slot_st_base + (int64_t)t * hc_hidden + d] =
-                                            conv_state[slot_st_base + (int64_t)(t + 1) * hc_hidden + d];
-                                    }
-                                    conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
-                                }
-                                silu_v[lane4] = conv_sum / (1.0f + expf(-conv_sum));
-                            }
-                            reg_q[i].x += silu_v[0];
-                            reg_q[i].y += silu_v[1];
-                            reg_q[i].z += silu_v[2];
-                            reg_q[i].w += silu_v[3];
                             s4[d4] = reg_q[i];
                         }
+                    }
+                    int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
+                    for (int d = tid; d < hidden_dim; d += blockDim.x) {
+                        float gv = sig * __half2float(val_f16[v_base + d]);
+                        float ncw = norm_conv_w ? (1.0f + __half2float(norm_conv_w[base + d])) : 1.0f;
+                        float gn = gv * inv_c * ncw;
+                        int c = base + d;
+                        float conv_sum = gn * __half2float(conv1d_w[(int64_t)c * conv_k + (conv_k - 1)]);
+                        if (conv_state && win > 0) {
+                            for (int tap = 0; tap < conv_k - 1; ++tap) {
+                                int hist_t = win - (conv_k - 1 - tap) * dilation;
+                                if (hist_t >= 0 && hist_t < win) {
+                                    float hv = conv_state[slot_st_base + (int64_t)hist_t * hc_hidden + d];
+                                    conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
+                                }
+                            }
+                            for (int t = 0; t < win - 1; ++t) {
+                                conv_state[slot_st_base + (int64_t)t * hc_hidden + d] =
+                                    conv_state[slot_st_base + (int64_t)(t + 1) * hc_hidden + d];
+                            }
+                            conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
+                        }
+                        streams_f32[s_base + d] += conv_sum / (1.0f + expf(-conv_sum));
                     }
                 }
             } else {

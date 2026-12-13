@@ -1824,3 +1824,92 @@ fn test_r20_typo_poisoning_grid_and_json_cycle_regression() {
 	assert te_p.propose(prose, &dmap, 63).draft.len == 0
 	assert te_p.try_propose_over_replay(prose, &dmap, prose[..3], prose[..8], true, 0, 511).len == 0
 }
+
+fn test_r22_10x8_grid_row0_to_row1_handoff_over_stale_sam_1tok_mtp() {
+	vocab := [
+		'<svg>\n', '  <rect x="', '" y="', '" width="', '" height="', '" fill="#', '"/>\n',
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+		'4f46e5', '10b981',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog.', '\n',
+	]
+	dmap := build_digit_vocab_map_from_vocab_strs(vocab)
+	mut s2id := map[string]u32{}
+	for i, s in vocab {
+		s2id[s] = u32(i)
+	}
+	mut grid := encode_test_parts(['<svg>\n'], s2id)
+	for r in 0 .. 8 {
+		for c in 0 .. 10 {
+			x := c * 100
+			y := r * 100
+			fill := '4f46e5'
+			mut parts := ['  <rect x="']
+			for ch in '${x}'.bytes() {
+				parts << ch.ascii_str()
+			}
+			parts << '" y="'
+			for ch in '${y}'.bytes() {
+				parts << ch.ascii_str()
+			}
+			parts << ['" width="', '9', '0', '" height="', '9', '0', '" fill="#', fill, '"/>\n']
+			grid << encode_test_parts(parts, s2id)
+		}
+	}
+
+	// Simulate clean 10x8 SVG grid with 1-token MTP at Row 1 after Row 0's 1D linear proposal
+	// misses at the Row 0->1 wrap (resetting te.streak to 0) while ReplaySAM returns stale Row 0 y="0".
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut sam_hits := u64(0)
+	mut pos := 1
+	sam.ingest(grid[..pos])
+	for pos < grid.len {
+		rem := grid.len - pos
+		mtp_len := if rem < 1 { rem } else { 1 }
+		mtp_cand := grid[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te.try_propose_over_replay(grid[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < grid.len && tpl_draft[acc] == grid[pos + acc] {
+				acc++
+			}
+			te.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= grid.len { acc + 1 } else { grid.len - pos }
+			for k in 0 .. step {
+				sam.extend(grid[pos + k])
+			}
+			pos += step
+		} else if used_replay {
+			sam_hits++
+			mut acc := 0
+			for acc < sm.draft.len && pos + acc < grid.len && sm.draft[acc] == grid[pos + acc] {
+				acc++
+			}
+			step := if pos + acc + 1 <= grid.len { acc + 1 } else { grid.len - pos }
+			for k in 0 .. step {
+				sam.extend(grid[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= grid.len { mtp_len } else { grid.len - pos }
+			for k in 0 .. step {
+				sam.extend(grid[pos + k])
+			}
+			pos += step
+		}
+	}
+	assert sam_hits <= 1, 'expected <= 1 stale SAM hit on clean 10x8 SVG grid with 1-tok MTP, got sam=${sam_hits} te=${te.hits}'
+	assert te.hits + sam_hits <= 8, 'expected <= 8 total hits on clean 10x8 SVG grid with 1-tok MTP, got te=${te.hits} sam=${sam_hits}'
+	assert te.total_accepted > u64(grid.len * 80 / 100)
+
+	// English prose zero-FP guard with 1-token MTP and stale ReplaySAM.
+	prose := encode_test_parts(['The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the',
+		' lazy', ' dog.', '\n', 'The', ' lazy', ' dog.', ' jumps', ' over', ' the', ' quick',
+		' brown', ' fox', '\n', 'The', ' quick'], s2id)
+	mut te_p := TemplateExtrapolator{}
+	assert te_p.propose(prose, &dmap, 63).draft.len == 0
+	assert te_p.try_propose_over_replay(prose, &dmap, prose[..1], prose[..8], true, 0, 511).len == 0
+}

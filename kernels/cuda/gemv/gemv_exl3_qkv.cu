@@ -55,7 +55,7 @@ static int get_qkv_sm_count() {
 }
 
 template <int bits, int cb>
-__global__ __launch_bounds__(256, (bits == 4) ? 3 : 2)
+__global__ __launch_bounds__(256, (bits == 3 || bits == 4) ? 3 : 2)
 void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
     const half* __restrict__ X,
     const uint32_t* __restrict__ q_trellis, const half* __restrict__ q_suh, const half* __restrict__ q_svh,
@@ -118,36 +118,20 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
 #endif
 
     {
-        if constexpr (bits <= 4) {
-            if (bx < blocks_q) {
-                exl3_wide_nt8_compute<bits, cb>(
-                    X_row, q_trellis, q_suh, k_dim, q_n, bx * 8,
-                    sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
-            } else if (bx < blocks_q + blocks_k) {
-                exl3_wide_nt8_compute<bits, cb>(
-                    X_row, k_trellis, k_suh, k_dim, k_n, (bx - blocks_q) * 8,
-                    sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
-            } else {
-                exl3_wide_nt8_compute<bits, cb>(
-                    X_row, v_trellis, v_suh, k_dim, v_n, (bx - blocks_q - blocks_k) * 8,
-                    sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
-            }
-        } else {
-            int blk = bx;
-            const uint32_t* B32 = q_trellis;
-            const half* suh = q_suh;
-            int32_t n_dim = q_n;
-            if (bx >= blocks_q + blocks_k) {
-                blk = bx - (blocks_q + blocks_k);
-                B32 = v_trellis; suh = v_suh; n_dim = v_n;
-            } else if (bx >= blocks_q) {
-                blk = bx - blocks_q;
-                B32 = k_trellis; suh = k_suh; n_dim = k_n;
-            }
-            exl3_wide_nt8_compute<bits, cb>(
-                X_row, B32, suh, k_dim, n_dim, blk * 8,
-                sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
+        int blk = bx;
+        const uint32_t* B32 = q_trellis;
+        const half* suh = q_suh;
+        int32_t n_dim = q_n;
+        if (bx >= blocks_q + blocks_k) {
+            blk = bx - (blocks_q + blocks_k);
+            B32 = v_trellis; suh = v_suh; n_dim = v_n;
+        } else if (bx >= blocks_q) {
+            blk = bx - blocks_q;
+            B32 = k_trellis; suh = k_suh; n_dim = k_n;
         }
+        exl3_wide_nt8_compute<bits, cb>(
+            X_row, B32, suh, k_dim, n_dim, blk * 8,
+            sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (threadIdx.x == 0) {
@@ -488,11 +472,11 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     if (splitk_partials != nullptr) {
         const int sk = (int)blockIdx.y;
         const int num_sk = (int)gridDim.y;
-        const int k_unit = (suh != nullptr) ? 128 : 64;
-        const int num_units = k_dim / k_unit;
+        const int k_shift = (suh != nullptr) ? 7 : 6;
+        const int num_units = k_dim >> k_shift;
         const int u_per_sk = (num_units + num_sk - 1) / num_sk;
-        k_start = sk * u_per_sk * k_unit;
-        k_end = (sk + 1) * u_per_sk * k_unit;
+        k_start = (sk * u_per_sk) << k_shift;
+        k_end = ((sk + 1) * u_per_sk) << k_shift;
         if (k_end > k_dim) k_end = k_dim;
     }
 
@@ -502,11 +486,6 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     const size_t col_base = (size_t)bx * 128;
     const int32_t half_qn = q_n >> 1;
     const bool hd_aligned128 = ((head_dim & 127) == 0);
-    const int lane_q = threadIdx.x & 31;
-    const int q_chunk_a = hd_aligned128 ? (n0 / head_dim) : ((n0 + lane_q * 4) / head_dim);
-    const bool q_is_gate = (q_chunk_a & 1) != 0;
-    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim
-        + (hd_aligned128 ? (n0 - q_chunk_a * head_dim) : ((n0 + lane_q * 4) - q_chunk_a * head_dim));
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -534,7 +513,10 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
 
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
-            half* dst = (q_is_gate ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
+            const int q_col = hd_aligned128 ? n0 : (n0 + lane * 4);
+            const int q_chunk_a = q_col / head_dim;
+            const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
+            half* dst = ((q_chunk_a & 1) ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
             if (hd_aligned128) {
                 es_store_128_half_warp(dst, outv, lane);
             } else {
@@ -606,11 +588,11 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     if (splitk_partials != nullptr) {
         const int sk = (int)blockIdx.y;
         const int num_sk = (int)gridDim.y;
-        const int k_unit = (suh != nullptr) ? 128 : 64;
-        const int num_units = k_dim / k_unit;
+        const int k_shift = (suh != nullptr) ? 7 : 6;
+        const int num_units = k_dim >> k_shift;
         const int u_per_sk = (num_units + num_sk - 1) / num_sk;
-        k_start = sk * u_per_sk * k_unit;
-        k_end = (sk + 1) * u_per_sk * k_unit;
+        k_start = (sk * u_per_sk) << k_shift;
+        k_end = ((sk + 1) * u_per_sk) << k_shift;
         if (k_end > k_dim) k_end = k_dim;
     }
 
@@ -620,11 +602,6 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     const size_t col_base = (size_t)bx * 128;
     const int32_t half_qn = q_n >> 1;
     const bool hd_aligned128 = ((head_dim & 127) == 0);
-    const int lane_q = threadIdx.x & 31;
-    const int q_chunk_a = hd_aligned128 ? (n0 / head_dim) : ((n0 + lane_q * 4) / head_dim);
-    const bool q_is_gate = (q_chunk_a & 1) != 0;
-    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim
-        + (hd_aligned128 ? (n0 - q_chunk_a * head_dim) : ((n0 + lane_q * 4) - q_chunk_a * head_dim));
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -651,7 +628,10 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
 
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
-            half* dst = (q_is_gate ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
+            const int q_col = hd_aligned128 ? n0 : (n0 + lane * 4);
+            const int q_chunk_a = q_col / head_dim;
+            const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
+            half* dst = ((q_chunk_a & 1) ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
             if (hd_aligned128) {
                 es_store_128_half_warp(dst, outv, lane);
             } else {
@@ -723,7 +703,7 @@ static cudaError_t launch_exl3_wide_qkv_deinterleave_cb(
     if (rows == 1) {
         const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
         const int sm = get_qkv_sm_count();
-        const int occ = (q_bpw == k_bpw && q_bpw == v_bpw && q_bpw == 4) ? 3 : 2;
+        const int occ = (q_bpw == k_bpw && q_bpw == v_bpw && (q_bpw == 3 || q_bpw == 4)) ? 3 : 2;
         const int wave_ctas = sm * occ;
         const int total_h128 = k_dim >> 7;
         int qkv_split_k = 1;

@@ -444,12 +444,15 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             const SsmT* ss_head = src_ssm + ssm_head_off;
             const bool vec4_ok = v_full4 && ((v_dim & 3) == 0) && (((uintptr_t)ss_head & SSM_ALIGN_MASK) == 0u);
             if (vec4_ok) {
+                const int s_stride = GDN_DEC_K_THREADS * v_dim;
+                const SsmT* s_ptr = ss_head + ty * v_dim + j_base;
                 #pragma unroll
                 for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                     int i = ty + m * GDN_DEC_K_THREADS;
                     if (i < k_dim) {
-                        gdn_dec_load_ssm4<SsmT>(ss_head + (i * v_dim + j_base), s_reg[m]);
+                        gdn_dec_load_ssm4<SsmT>(s_ptr, s_reg[m]);
                     }
+                    s_ptr += s_stride;
                 }
             } else {
                 #pragma unroll
@@ -597,21 +600,37 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         // Single-barrier algebraic recurrence: q^T S_new = q^T(gamma*S) + (q^T k) * delta^T.
         float vp[4] = {0, 0, 0, 0};
         float op_base[4] = {0, 0, 0, 0};
-        [[maybe_unused]] float k_reg[CHECKPOINT ? 1 : GDN_DEC_K_PER_THREAD];
+        float k_reg[GDN_DEC_K_PER_THREAD];
+        float q_reg[GDN_DEC_K_PER_THREAD];
+        const bool full_k = (k_dim == GDN_MAX_D);
         if (v_live) {
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
-                if (i < k_dim) {
-                    float ki = sh_k[i];
-                    float qi = sh_q[i];
-                    if constexpr (!CHECKPOINT) k_reg[m] = ki;
+                if (full_k || i < k_dim) {
+                    k_reg[m] = sh_k[i];
+                    q_reg[m] = sh_q[i];
+                } else {
+                    k_reg[m] = 0.0f;
+                    q_reg[m] = 0.0f;
+                }
+            }
+            #pragma unroll
+            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
+                const float ki = k_reg[m];
+                const float qi = q_reg[m];
+                if (full_k || (ty + m * GDN_DEC_K_THREADS) < k_dim) {
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         float sv = s_reg[m][c] * decay;
                         s_reg[m][c] = sv;
-                        vp[c] = fmaf(sv, ki, vp[c]);
-                        op_base[c] = fmaf(sv, qi, op_base[c]);
+                        if (m == 0) {
+                            vp[c] = sv * ki;
+                            op_base[c] = sv * qi;
+                        } else {
+                            vp[c] = fmaf(sv, ki, vp[c]);
+                            op_base[c] = fmaf(sv, qi, op_base[c]);
+                        }
                     }
                 }
             }
@@ -633,8 +652,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
-                if (i < k_dim) {
-                    float ki = CHECKPOINT ? sh_k[i] : k_reg[CHECKPOINT ? 0 : m];
+                if (full_k || i < k_dim) {
+                    float ki = CHECKPOINT ? sh_k[i] : k_reg[m];
                     #pragma unroll
                     for (int c = 0; c < 4; ++c) {
                         s_reg[m][c] = fmaf(ki, delta[c], s_reg[m][c]);
@@ -678,12 +697,15 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 SsmT* ds_head = dst_ssm + (int64_t)t * step_ssm_stride_elems + ssm_head_off;
                 const bool vec4_ok = v_full4 && ((v_dim & 3) == 0) && (((uintptr_t)ds_head & SSM_ALIGN_MASK) == 0u);
                 if (vec4_ok) {
+                    const int s_stride = GDN_DEC_K_THREADS * v_dim;
+                    SsmT* d_ptr = ds_head + ty * v_dim + j_base;
                     #pragma unroll
                     for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                         int i = ty + m * GDN_DEC_K_THREADS;
                         if (i < k_dim) {
-                            gdn_dec_store_ssm4<SsmT>(ds_head + (i * v_dim + j_base), s_reg[m]);
+                            gdn_dec_store_ssm4<SsmT>(d_ptr, s_reg[m]);
                         }
+                        d_ptr += s_stride;
                     }
                 } else {
                     #pragma unroll
@@ -846,12 +868,15 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         SsmT* ds_head = dst_ssm + ssm_head_off;
         const bool vec4_ok = v_full4 && ((v_dim & 3) == 0) && (((uintptr_t)ds_head & SSM_ALIGN_MASK) == 0u);
         if (vec4_ok) {
+            const int s_stride = GDN_DEC_K_THREADS * v_dim;
+            SsmT* d_ptr = ds_head + ty * v_dim + j_base;
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
                 if (i < k_dim) {
-                    gdn_dec_store_ssm4<SsmT>(ds_head + (i * v_dim + j_base), s_reg[m]);
+                    gdn_dec_store_ssm4<SsmT>(d_ptr, s_reg[m]);
                 }
+                d_ptr += s_stride;
             }
         } else {
             #pragma unroll
