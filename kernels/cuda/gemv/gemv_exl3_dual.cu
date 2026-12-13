@@ -718,15 +718,15 @@ void exl3_gemv_l1_mr_dual_same_kernel(
     dual_l1_mr_compute_core<bits, cb, MAX_ROWS>(
         X, B32, rows, k_dim, n_dim, nt_base, k_start, k_end, acc0, acc1);
 
+    dual_l1_mr_epilogue<MAX_ROWS>(
+        acc0, acc1, sh_out, svh, Y_out, rows, n_dim, n0, total_n, col_base,
+        splitk_partials, splitk_done);
+    __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (threadIdx.x == 0) {
         cudaTriggerProgrammaticLaunchCompletion();
     }
 #endif
-
-    dual_l1_mr_epilogue<MAX_ROWS>(
-        acc0, acc1, sh_out, svh, Y_out, rows, n_dim, n0, total_n, col_base,
-        splitk_partials, splitk_done);
 }
 
 template <int cb, int MAX_ROWS>
@@ -782,15 +782,15 @@ void exl3_gemv_l1_mr_dual_dyn_kernel(
         default: dual_l1_mr_compute_core<8, cb, MAX_ROWS>(X, B32, rows, k_dim, n_dim, nt_base, k_start, k_end, acc0, acc1); break;
     }
 
+    dual_l1_mr_epilogue<MAX_ROWS>(
+        acc0, acc1, sh_out, svh, Y_out, rows, n_dim, n0, total_n, col_base,
+        splitk_partials, splitk_done);
+    __syncthreads();
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (threadIdx.x == 0) {
         cudaTriggerProgrammaticLaunchCompletion();
     }
 #endif
-
-    dual_l1_mr_epilogue<MAX_ROWS>(
-        acc0, acc1, sh_out, svh, Y_out, rows, n_dim, n0, total_n, col_base,
-        splitk_partials, splitk_done);
 }
 
 template <int cb>

@@ -550,12 +550,6 @@ void exl3_gemv_fast_wide_mr_kernel(
     exl3_wide_nt8_compute_mr<bits, cb, MAX_ROWS>(
         X, B32, suh, rows, k_dim, n_dim, nt_base, sh_x, &sh_tile[0][0], acc0, acc1, k_start, k_end);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if (threadIdx.x == 0) {
-        cudaTriggerProgrammaticLaunchCompletion();
-    }
-#endif
-
     const bool use_splitk = (splitk_partials != nullptr);
     const int sk = use_splitk ? (int)blockIdx.y : 0;
     const int num_sk = use_splitk ? (int)gridDim.y : 1;
@@ -608,6 +602,12 @@ void exl3_gemv_fast_wide_mr_kernel(
             }
         }
     }
+    __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 }
 
 template <int bits, int MAX_ROWS>
@@ -888,12 +888,6 @@ void exl3_gemv_l1_mr_nt8_kernel(
         }
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if (threadIdx.x == 0) {
-        cudaTriggerProgrammaticLaunchCompletion();
-    }
-#endif
-
     const bool use_splitk = (splitk_partials != nullptr);
     const int sk = use_splitk ? (int)blockIdx.y : 0;
     const int num_sk = use_splitk ? (int)gridDim.y : 1;
@@ -960,6 +954,12 @@ void exl3_gemv_l1_mr_nt8_kernel(
             }
         }
     }
+    __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 }
 
 template <int bits, int MAX_ROWS>
