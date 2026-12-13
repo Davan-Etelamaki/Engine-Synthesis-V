@@ -1031,13 +1031,8 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 	on_start := fn [mut st, send_event, resp_id, created, prep] (_prompt_toks int) bool {
 		st.started = true
 		in_prog := resp_object_json(resp_id, created, prep.model_name, 'in_progress', '', '', '', '', '', prep.previous_response_id, prep.store_flag)
-		if !st.emit(send_event, 'response.created', '"response":${in_prog}') {
-			return false
-		}
-		if !st.emit(send_event, 'response.in_progress', '"response":${in_prog}') {
-			return false
-		}
-		return true
+		if !st.emit(send_event, 'response.created', '"response":${in_prog}') { return false }
+		return st.emit(send_event, 'response.in_progress', '"response":${in_prog}')
 	}
 
 	on_delta := fn [mut st, mut h_ptr, send_event, custom_names, prep] (d cognition.StreamDelta) bool {
@@ -1236,13 +1231,8 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				st.completed_items << fc_item
 				st.output_index++
 			}
-			st.tc_streaming = false
-			st.tc_id = ''
-			st.tc_call_id = ''
-			st.tc_name = ''
-			st.tc_is_custom = false
-			st.tc_param_idx = 0
-			st.tc_cur_key = ''
+			st.tc_streaming = false; st.tc_id = ''; st.tc_call_id = ''; st.tc_name = ''
+			st.tc_is_custom = false; st.tc_param_idx = 0; st.tc_cur_key = ''
 		}
 		return true
 	}
@@ -1252,9 +1242,11 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 		run_extras, on_start, on_delta)
 
 	if finish_reason == 'overloaded' && !st.started {
+		eprintln('[engine-synthesis] /v1/responses overloaded stream=true resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')
 		return StoredResponse{}, finish_reason, prompt_toks, comp_toks, esv_step, false
 	}
 	if !st.write_ok {
+		eprintln('[engine-synthesis] /v1/responses sse_write_failed resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} finish_reason=${finish_reason}')
 		return StoredResponse{}, finish_reason, prompt_toks, comp_toks, esv_step, false
 	}
 
@@ -1264,9 +1256,13 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 	if finish_reason == 'length' {
 		status = 'incomplete'
 		inc_reason = 'max_output_tokens'
-	} else if finish_reason == 'error' || finish_reason == 'fault' {
-		status = 'failed'
-		err_msg = 'generation failed upstream'
+		eprintln('[engine-synthesis] /v1/responses incomplete stream=true resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} reason=max_output_tokens')
+	} else if finish_reason in ['error', 'fault', 'cancelled'] {
+		eprintln('[engine-synthesis] /v1/responses abort stream=true resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} finish_reason=${finish_reason}')
+		if finish_reason != 'cancelled' {
+			status = 'failed'
+			err_msg = 'generation failed upstream'
+		}
 	}
 
 	reasoning_txt := st.reasoning_sb.str()
@@ -1370,10 +1366,12 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'Method not allowed', 'method_not_allowed')
 	}
 	m := decode_json_object(req.data) or {
+		eprintln('[engine-synthesis] /v1/responses invalid_json: ${err}')
 		return responses_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '', 'invalid_json')
 	}
 
 	prep := h.prepare_responses_prompt(m, none, false) or {
+		eprintln('[engine-synthesis] /v1/responses prepare_failed: ${err}')
 		return responses_err_from('${err}', 'input')
 	}
 
@@ -1397,6 +1395,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	deltas, prompt_toks, comp_toks, _acc_pred, _rej_pred, finish_reason, esv_step, _, _, cached_prefix := h.run_scheduled_request_with_cache(prep.prompt,
 		prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json, prep.fwd_extras)
 	if finish_reason == 'overloaded' {
+		eprintln('[engine-synthesis] /v1/responses overloaded stream=false resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')
 		return err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded')
 	}
 
@@ -1466,9 +1465,13 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	if finish_reason == 'length' {
 		status = 'incomplete'
 		inc_reason = 'max_output_tokens'
-	} else if finish_reason == 'error' || finish_reason == 'fault' {
-		status = 'failed'
-		err_msg = 'generation failed upstream'
+		eprintln('[engine-synthesis] /v1/responses incomplete stream=false resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} reason=max_output_tokens')
+	} else if finish_reason in ['error', 'fault', 'cancelled'] {
+		eprintln('[engine-synthesis] /v1/responses abort stream=false resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} finish_reason=${finish_reason}')
+		if finish_reason != 'cancelled' {
+			status = 'failed'
+			err_msg = 'generation failed upstream'
+		}
 	}
 
 	budget := h.compute_budget_for_request(prompt_toks, prep.params, prep.enable_think, prep.fwd_extras)
@@ -1528,6 +1531,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 
 fn (mut h Handler) stream_responses(req http.Request, mut conn net.TcpConn) {
 	m := decode_json_object(req.data) or {
+		eprintln('[engine-synthesis] /v1/responses invalid_json stream=true: ${err}')
 		write_http_response(mut conn, responses_err(.bad_request, 'Invalid JSON body', 'invalid_request_error', '', 'invalid_json'), false) or {}
 		return
 	}
@@ -1535,8 +1539,8 @@ fn (mut h Handler) stream_responses(req http.Request, mut conn net.TcpConn) {
 }
 
 fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.TcpConn) {
-
 	mut prep := h.prepare_responses_prompt(m, none, false) or {
+		eprintln('[engine-synthesis] /v1/responses prepare_failed stream=true: ${err}')
 		write_http_response(mut conn, responses_err_from('${err}', 'input'), false) or {}
 		return
 	}
@@ -1545,41 +1549,27 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 	created := time.now().unix()
 	mut emit := &SseEmitState{}
 	mut conn_ptr := &conn
-	prep.fwd_extras.is_disconnected = fn [conn_ptr] () bool {
-		return is_tcp_peer_closed(conn_ptr)
-	}
+	prep.fwd_extras.is_disconnected = fn [conn_ptr] () bool { return is_tcp_peer_closed(conn_ptr) }
 	prep.fwd_extras.on_keepalive = fn [mut emit, mut conn_ptr] () bool {
 		if !emit.headers_sent {
-			write_sse_headers(mut conn_ptr) or {
-				emit.write_ok = false
-				return false
-			}
+			write_sse_headers(mut conn_ptr) or { emit.write_ok = false; return false }
 			emit.headers_sent = true
 		}
-		write_sse_chunk(mut conn_ptr, ': keep-alive\n\n') or {
-			emit.write_ok = false
-			return false
-		}
+		write_sse_chunk(mut conn_ptr, ': keep-alive\n\n') or { emit.write_ok = false; return false }
 		return true
 	}
 
 	send_ev := fn [mut emit, mut conn_ptr] (ev_type string, payload string) bool {
 		if !emit.headers_sent {
-			write_sse_headers(mut conn_ptr) or {
-				emit.write_ok = false
-				return false
-			}
+			write_sse_headers(mut conn_ptr) or { emit.write_ok = false; return false }
 			emit.headers_sent = true
 		}
 		evt := 'event: ${ev_type}\ndata: ${payload}\n\n'
-		write_sse_chunk(mut conn_ptr, evt) or {
-			emit.write_ok = false
-			return false
-		}
+		write_sse_chunk(mut conn_ptr, evt) or { emit.write_ok = false; return false }
 		return true
 	}
 
-	_, finish_reason, _, _, _, ok := h.run_responses_stream(prep, resp_id, created, send_ev)
+	_, finish_reason, prompt_toks, comp_toks, _, ok := h.run_responses_stream(prep, resp_id, created, send_ev)
 	if !ok && finish_reason == 'overloaded' {
 		if !emit.headers_sent {
 			write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
@@ -1590,6 +1580,9 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 		return
 	}
 	if !emit.write_ok || !emit.headers_sent {
+		if !emit.write_ok && ok {
+			eprintln('[engine-synthesis] /v1/responses sse_write_failed resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks} finish_reason=${finish_reason}')
+		}
 		return
 	}
 	write_sse_end(mut conn) or {}

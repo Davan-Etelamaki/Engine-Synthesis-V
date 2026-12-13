@@ -1115,3 +1115,145 @@ fn test_template_extrap_fresh_html_40_cards_whitespace_typo_tolerance() {
 	assert te.hits <= 10
 	assert te.total_accepted > u64(full.len * 8 / 10)
 }
+
+fn test_template_extrap_minified_10x8_svg_grid_and_html_cards() {
+	// 1. Exact single-line minified 10x8 SVG grid (zero newlines) with ' />' + '<' + 'rect' BPE split.
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): ' '
+		u32(30): '<'
+		u32(31): 'svg'
+		u32(32): ' viewBox'
+		u32(33): '="'
+		u32(34): ' xmlns'
+		u32(35): 'http://www.w3.org/2000/svg'
+		u32(36): '">'
+		u32(37): 'rect'
+		u32(38): ' x'
+		u32(39): '"'
+		u32(40): ' y'
+		u32(41): ' width'
+		u32(42): ' height'
+		u32(43): ' fill'
+		u32(44): '="#'
+		u32(45): 'f'
+		u32(46): 'e'
+		u32(47): ' />'
+		u32(48): ' /><'
+		u32(49): '"><'
+		u32(50): 'div'
+		u32(51): ' class'
+		u32(52): 'card'
+		u32(53): ' id'
+		u32(54): 'card-'
+		u32(55): 'h'
+		u32(56): '>'
+		u32(57): 'Metric'
+		u32(58): '</'
+		u32(59): 'p'
+		u32(60): 'val'
+		u32(61): 'span'
+		u32(62): 'delta'
+		u32(63): '+'
+		u32(64): '%</'
+		u32(65): '><'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready
+
+	encode_rect := fn [s2id] (x int, y int) []u32 {
+		return encode_test_parts(['<', 'rect', ' x', '="', '${x}', '"', ' y', '="', '${y}', '"',
+			' width', '="', '90', '"', ' height', '="', '90', '"', ' fill', '="#', '4', 'f',
+			'4', '6', 'e', '5', '"', ' />'], s2id)
+	}
+	mut full_svg := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ', '1000',
+		' ', '800', '"', ' xmlns', '="', 'http://www.w3.org/2000/svg', '">'], s2id)
+	for idx in 0 .. 80 {
+		full_svg << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+
+	run_replay := fn [dmap] (full []u32, init_pos int) (u64, f64, u64) {
+		mut te := TemplateExtrapolator{}
+		mut sam := new_replay_sam(8192)
+		mut pos := init_pos
+		sam.ingest(full[..pos])
+		for pos < full.len {
+			rem := full.len - pos
+			mtp_len := if rem < 15 { rem } else { 15 }
+			mtp_cand := full[pos..pos + mtp_len].clone()
+			sm := sam.match_suffix_sam(6, 127)
+			used_replay := sm.matched >= 6 && sm.draft.len > 0
+			tpl_draft := te.try_propose_over_replay(full[..pos], &dmap, mtp_cand, sm.draft,
+				used_replay, 0, 511)
+			if tpl_draft.len > 0 {
+				mut acc := 0
+				for acc < tpl_draft.len && pos + acc < full.len && tpl_draft[acc] == full[pos + acc] {
+					acc++
+				}
+				te.observe(tpl_draft.len, acc, 511)
+				step := if pos + acc + 1 <= full.len { acc + 1 } else { full.len - pos }
+				for k in 0 .. step {
+					sam.extend(full[pos + k])
+				}
+				pos += step
+			} else {
+				step := if pos + mtp_len <= full.len { mtp_len } else { full.len - pos }
+				for k in 0 .. step {
+					sam.extend(full[pos + k])
+				}
+				pos += step
+			}
+		}
+		e_acc := if te.hits > 0 { f64(te.total_accepted) / f64(te.hits) } else { 0.0 }
+		return te.hits, e_acc, te.total_accepted
+	}
+
+	svg_hits, svg_e_acc, svg_acc := run_replay(full_svg, 16)
+	assert svg_hits >= 4 && svg_hits <= 10
+	assert svg_e_acc >= 120.0
+	assert svg_acc > u64(full_svg.len * 8 / 10)
+
+	// 2. Same minified 10x8 SVG grid with fused ' /><' boundary token.
+	mut full_svg_fused := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ',
+		'1000', ' ', '800', '"', ' xmlns', '="', 'http://www.w3.org/2000/svg', '"><'], s2id)
+	for idx in 0 .. 80 {
+		x := (idx % 10) * 100
+		y := (idx / 10) * 100
+		end_tok := if idx + 1 < 80 { ' /><' } else { ' />' }
+		full_svg_fused << encode_test_parts(['rect', ' x', '="', '${x}', '"', ' y', '="', '${y}',
+			'"', ' width', '="', '90', '"', ' height', '="', '90', '"', ' fill', '="#', '4', 'f',
+			'4', '6', 'e', '5', '"', end_tok], s2id)
+	}
+	fused_hits, fused_e_acc, fused_acc := run_replay(full_svg_fused, 16)
+	assert fused_hits >= 4 && fused_hits <= 10
+	assert fused_e_acc >= 120.0
+	assert fused_acc > u64(full_svg_fused.len * 8 / 10)
+
+	// 3. Minified single-line HTML cards (<div>...</div><div>...</div>) with multi-token '</' + 'div' + '><'.
+	mut full_cards := encode_test_parts(['<'], s2id)
+	for idx in 1 .. 41 {
+		end_tok := if idx < 40 { '><' } else { '>' }
+		full_cards << encode_test_parts(['div', ' class', '="', 'card', '"', ' id', '="', 'card-',
+			'${idx}', '"><', 'h', '3', '>', 'Metric', ' ', '${idx}', '</', 'h', '3', '><', 'p',
+			' class', '="', 'val', '">', '${90 + idx * 10}', '</', 'p', '><', 'span', ' class',
+			'="', 'delta', '">', '+', '${idx}', '%</', 'span', '>', '</', 'div', end_tok], s2id)
+	}
+	card_hits, card_e_acc, card_acc := run_replay(full_cards, 20)
+	assert card_hits >= 3 && card_hits <= 10
+	assert card_e_acc >= 120.0
+	assert card_acc > u64(full_cards.len * 8 / 10)
+}

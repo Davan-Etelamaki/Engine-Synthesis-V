@@ -1383,7 +1383,7 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 
 pub fn should_dispatch_dflash_tree_verify(spec_tree_enabled bool, kv_codec string, is_dry bool, is_prefill bool, draft_len int, parents_len int, loop_passes int, want_logprobs bool, logit_bias_len int, has_grammar bool, temp f32, eff_temp f32, rep_pen f32, pres_pen f32, freq_pen f32, has_think_ctrl bool, in_thinking bool, think_budget int, think_used int, batch_len int) bool {
 	if !spec_tree_enabled || is_dry || is_prefill || batch_len <= 0 { return false }
-	if kv_codec != 'tree_verify' { return false }
+	if kv_codec != 'tree_verify' && kv_codec != 'nvfp4' { return false }
 	if draft_len < 2 || draft_len > 15 || parents_len != draft_len { return false }
 	if loop_passes != 1 || want_logprobs || logit_bias_len > 0 || has_grammar { return false }
 	if temp > 0.0 || eff_temp > 0.0 || rep_pen != 1.0 || pres_pen != 0.0 || freq_pen != 0.0 { return false }

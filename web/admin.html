@@ -1512,6 +1512,373 @@ td.bad { color: var(--bad); font-weight: 700; }
 
 .math-frac-num { border-bottom: 1px solid currentColor; padding: 0 3px; }
 .math-frac-den { padding: 0 3px; }
+
+/* ---------- Overview Deck & Semantic Wrappers (Standard Mode) ---------- */
+.overview-deck {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 14px;
+}
+
+@media (max-width: 1040px) { .overview-deck { grid-template-columns: 1fr; } }
+
+.overview-col { display: contents; }
+.overview-deck .spark-grid { order: 1; grid-column: 1 / -1; margin-bottom: 0; }
+.overview-deck .ov-tier { order: 2; }
+.overview-deck .ov-stages { order: 3; }
+.overview-deck .ov-cap { order: 4; }
+.overview-deck .ov-bench { order: 5; }
+.overview-deck .ov-sm { order: 6; }
+.overview-deck .ov-expert { order: 7; }
+.overview-deck .ov-telemetry { order: 8; grid-column: 1 / -1; }
+.overview-deck .ov-connect { order: 9; grid-column: 1 / -1; }
+
+#telemetry_slots, #telemetry_recent { overflow-x: auto; }
+
+.chat-controls-box {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	flex: 1;
+	min-height: 0;
+}
+
+.cluster-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+	gap: 14px;
+}
+
+@media (max-width: 520px) { .cluster-grid { grid-template-columns: 1fr; } }
+
+/* Subtle thin scrollbars for cockpit panes */
+.overview-col, .chat-history-box, .chat-controls-box, .chat-messages,
+.chat-session-list, .knobs-grid, .table-scroll, .json-box, #ring, .connect-pre {
+	scrollbar-width: thin;
+	scrollbar-color: var(--border-bright) transparent;
+}
+
+.overview-col::-webkit-scrollbar, .chat-history-box::-webkit-scrollbar,
+.chat-controls-box::-webkit-scrollbar, .chat-messages::-webkit-scrollbar,
+.chat-session-list::-webkit-scrollbar, .knobs-grid::-webkit-scrollbar,
+.table-scroll::-webkit-scrollbar, .json-box::-webkit-scrollbar,
+#ring::-webkit-scrollbar, .connect-pre::-webkit-scrollbar {
+	width: 6px;
+	height: 6px;
+}
+
+.overview-col::-webkit-scrollbar-thumb, .chat-history-box::-webkit-scrollbar-thumb,
+.chat-controls-box::-webkit-scrollbar-thumb, .chat-messages::-webkit-scrollbar-thumb,
+.chat-session-list::-webkit-scrollbar-thumb, .knobs-grid::-webkit-scrollbar-thumb,
+.table-scroll::-webkit-scrollbar-thumb, .json-box::-webkit-scrollbar-thumb,
+#ring::-webkit-scrollbar-thumb, .connect-pre::-webkit-scrollbar-thumb {
+	background: var(--border-bright);
+	border-radius: 999px;
+}
+
+.overview-col::-webkit-scrollbar-track, .chat-history-box::-webkit-scrollbar-track,
+.chat-controls-box::-webkit-scrollbar-track, .chat-messages::-webkit-scrollbar-track,
+.chat-session-list::-webkit-scrollbar-track, .knobs-grid::-webkit-scrollbar-track,
+.table-scroll::-webkit-scrollbar-track, .json-box::-webkit-scrollbar-track,
+#ring::-webkit-scrollbar-track, .connect-pre::-webkit-scrollbar-track {
+	background: transparent;
+}
+
+/* ---------- Edge HUD: Ultra-Widescreen Panoramic Cockpit (manual override) ---------- */
+body.layout-edge { overflow-x: hidden; }
+body.layout-edge .topbar { padding: 5px 12px; flex-wrap: nowrap; gap: 6px 10px; }
+body.layout-edge .topbar .brand { font-size: 13px; gap: 7px; }
+body.layout-edge .topbar .who-pill { max-width: 280px; }
+body.layout-edge .topbar .tab-btn { padding: 4px 10px; font-size: 12px; min-height: 28px; }
+body.layout-edge .topbar .topbar-controls { flex-wrap: nowrap; gap: 6px; }
+body.layout-edge .topbar button,
+body.layout-edge .topbar select,
+body.layout-edge .topbar input { min-height: 28px; }
+body.layout-edge .workspace { max-width: none; padding: 6px 10px 8px; }
+body.layout-edge .panel { padding: 9px 11px; }
+body.layout-edge .panel-head { margin-bottom: 7px; gap: 6px; }
+body.layout-edge .panel-title { font-size: 11px; }
+
+body.layout-edge .kpi-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin-bottom: 5px; }
+body.layout-edge .kpi-card { padding: 6px 10px; gap: 1px; }
+body.layout-edge .kpi-label { font-size: 10px; }
+body.layout-edge .kpi-val { font-size: 19px; line-height: 1.15; }
+body.layout-edge .kpi-sub { font-size: 10.5px; gap: 4px; }
+body.layout-edge .silicon-strip { padding: 3px 10px; margin-bottom: 6px; gap: 6px 12px; font-size: 11px; min-height: 26px; }
+
+body.layout-edge .overview-deck {
+	display: grid;
+	grid-template-columns: 1.05fr 1.15fr 1.05fr 1.05fr;
+	gap: 10px;
+	height: calc(100vh - 156px);
+	min-height: 440px;
+	align-items: stretch;
+}
+body.layout-edge .overview-col {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-height: 0;
+	min-width: 0;
+	overflow-y: auto;
+	padding-right: 2px;
+}
+body.layout-edge .overview-col > * { order: 0; grid-column: auto; }
+body.layout-edge .overview-deck .spark-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 0; }
+body.layout-edge .spark-card { padding: 7px 9px; }
+body.layout-edge .spark-head { margin-bottom: 3px; }
+body.layout-edge .spark-svg { height: 40px; }
+body.layout-edge .spark-foot { margin-top: 2px; font-size: 10px; }
+body.layout-edge .tier-list { gap: 7px; }
+body.layout-edge .tier-item { padding: 7px 9px; }
+body.layout-edge .tier-head { margin-bottom: 4px; }
+body.layout-edge .bar-track { height: 6px; }
+body.layout-edge .tier-meta { margin-top: 4px; font-size: 10.5px; }
+body.layout-edge .ov-telemetry { flex: 1; }
+body.layout-edge .telemetry-split { grid-template-columns: 1fr; gap: 10px; }
+body.layout-edge .ov-telemetry table { font-size: 11px; }
+body.layout-edge .ov-telemetry th,
+body.layout-edge .ov-telemetry td { padding: 3px 6px 3px 0; }
+body.layout-edge .sm-grid { gap: 3px; margin-top: 4px; }
+body.layout-edge .sm-cell { height: 13px; }
+body.layout-edge .sm-legend { margin-top: 6px; }
+body.layout-edge .expert-row { grid-template-columns: 68px 1fr 68px; gap: 6px; margin-bottom: 4px; font-size: 10.5px; }
+body.layout-edge .stage-bars { gap: 4px; }
+body.layout-edge .stage-row { grid-template-columns: 108px 1fr 88px; gap: 6px; font-size: 11px; }
+body.layout-edge .stage-track { height: 6px; }
+body.layout-edge .stage-total { margin-top: 6px; padding-top: 6px; font-size: 11px; }
+body.layout-edge .cap_grid { gap: 6px 10px; margin-bottom: 8px; }
+body.layout-edge .dvr-controls { margin-top: 7px; padding-top: 7px; gap: 6px; font-size: 11px; }
+body.layout-edge .dvr-diff { margin-top: 6px; padding: 5px 8px; gap: 8px; font-size: 11px; }
+body.layout-edge .connect-tabs { gap: 4px; margin-bottom: 6px; }
+body.layout-edge .connect-tab { padding: 3px 8px; font-size: 11px; }
+body.layout-edge .connect-pre { padding: 7px 9px; font-size: 10.5px; max-height: 110px; overflow: auto; }
+
+body.layout-edge .chat-layout {
+	grid-template-columns: 300px 1fr 340px;
+	gap: 10px;
+	height: calc(100vh - 54px);
+	min-height: 440px;
+}
+body.layout-edge .chat-layout.artifact-open { grid-template-columns: 280px 1fr 300px 460px; }
+body.layout-edge .chat-sidebar { display: contents; }
+body.layout-edge .chat-history-box {
+	grid-column: 1;
+	grid-row: 1;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	padding: 10px 12px;
+	min-height: 0;
+	overflow-y: auto;
+}
+body.layout-edge .chat-session-list { max-height: none; flex: 1; }
+body.layout-edge .chat-main { grid-column: 2; grid-row: 1; min-height: 0; }
+body.layout-edge .chat-controls-box {
+	grid-column: 3;
+	grid-row: 1;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	padding: 10px 12px;
+	min-height: 0;
+	overflow-y: auto;
+}
+body.layout-edge .artifact-pane { grid-column: 4; grid-row: 1; min-height: 0; }
+
+body.layout-edge #tab-settings .panel {
+	height: calc(100vh - 54px);
+	min-height: 440px;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+}
+body.layout-edge .settings-toolbar { margin-bottom: 8px; padding-bottom: 8px; }
+body.layout-edge .cat-pills { margin-bottom: 8px; }
+body.layout-edge .knobs-grid {
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 4px 12px;
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	align-content: start;
+	padding-right: 4px;
+}
+body.layout-edge .krow { grid-template-columns: 1fr 160px; padding: 5px 8px; }
+
+body.layout-edge .metrics-layout {
+	grid-template-columns: 1.25fr 1fr;
+	gap: 10px;
+	height: calc(100vh - 96px);
+	min-height: 440px;
+	align-items: stretch;
+}
+body.layout-edge .metrics-layout > .panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+body.layout-edge .metrics-layout .table-scroll { flex: 1; max-height: none; }
+body.layout-edge .metrics-layout .stack-gap {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	grid-template-rows: 1fr 1fr;
+	gap: 10px;
+	min-height: 0;
+	overflow: hidden;
+}
+body.layout-edge .metrics-layout .stack-gap > .panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+body.layout-edge .metrics-layout .stack-gap > .panel:last-child { grid-column: 1 / -1; }
+body.layout-edge .metrics-layout .json-box,
+body.layout-edge .metrics-layout #ring { flex: 1; max-height: none; min-height: 0; }
+
+body.layout-edge .cluster-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+body.layout-edge .cluster-grid .json-box { max-height: 170px; }
+
+/* ---------- Edge HUD: Auto-Detection for Ultra-Widescreen & 32:9 Bar Displays ---------- */
+@media (min-width: 1920px) and (max-height: 920px), (min-width: 1800px) and (min-aspect-ratio: 21/9) {
+	body:not(.layout-standard) { overflow-x: hidden; }
+	body:not(.layout-standard) .topbar { padding: 5px 12px; flex-wrap: nowrap; gap: 6px 10px; }
+	body:not(.layout-standard) .topbar .brand { font-size: 13px; gap: 7px; }
+	body:not(.layout-standard) .topbar .who-pill { max-width: 280px; }
+	body:not(.layout-standard) .topbar .tab-btn { padding: 4px 10px; font-size: 12px; min-height: 28px; }
+	body:not(.layout-standard) .topbar .topbar-controls { flex-wrap: nowrap; gap: 6px; }
+	body:not(.layout-standard) .topbar button,
+	body:not(.layout-standard) .topbar select,
+	body:not(.layout-standard) .topbar input { min-height: 28px; }
+	body:not(.layout-standard) .workspace { max-width: none; padding: 6px 10px 8px; }
+	body:not(.layout-standard) .panel { padding: 9px 11px; }
+	body:not(.layout-standard) .panel-head { margin-bottom: 7px; gap: 6px; }
+	body:not(.layout-standard) .panel-title { font-size: 11px; }
+
+	body:not(.layout-standard) .kpi-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin-bottom: 5px; }
+	body:not(.layout-standard) .kpi-card { padding: 6px 10px; gap: 1px; }
+	body:not(.layout-standard) .kpi-label { font-size: 10px; }
+	body:not(.layout-standard) .kpi-val { font-size: 19px; line-height: 1.15; }
+	body:not(.layout-standard) .kpi-sub { font-size: 10.5px; gap: 4px; }
+	body:not(.layout-standard) .silicon-strip { padding: 3px 10px; margin-bottom: 6px; gap: 6px 12px; font-size: 11px; min-height: 26px; }
+
+	body:not(.layout-standard) .overview-deck {
+		display: grid;
+		grid-template-columns: 1.05fr 1.15fr 1.05fr 1.05fr;
+		gap: 10px;
+		height: calc(100vh - 156px);
+		min-height: 440px;
+		align-items: stretch;
+	}
+	body:not(.layout-standard) .overview-col {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+		min-height: 0;
+		min-width: 0;
+		overflow-y: auto;
+		padding-right: 2px;
+	}
+	body:not(.layout-standard) .overview-col > * { order: 0; grid-column: auto; }
+	body:not(.layout-standard) .overview-deck .spark-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 0; }
+	body:not(.layout-standard) .spark-card { padding: 7px 9px; }
+	body:not(.layout-standard) .spark-head { margin-bottom: 3px; }
+	body:not(.layout-standard) .spark-svg { height: 40px; }
+	body:not(.layout-standard) .spark-foot { margin-top: 2px; font-size: 10px; }
+	body:not(.layout-standard) .tier-list { gap: 7px; }
+	body:not(.layout-standard) .tier-item { padding: 7px 9px; }
+	body:not(.layout-standard) .tier-head { margin-bottom: 4px; }
+	body:not(.layout-standard) .bar-track { height: 6px; }
+	body:not(.layout-standard) .tier-meta { margin-top: 4px; font-size: 10.5px; }
+	body:not(.layout-standard) .ov-telemetry { flex: 1; }
+	body:not(.layout-standard) .telemetry-split { grid-template-columns: 1fr; gap: 10px; }
+	body:not(.layout-standard) .ov-telemetry table { font-size: 11px; }
+	body:not(.layout-standard) .ov-telemetry th,
+	body:not(.layout-standard) .ov-telemetry td { padding: 3px 6px 3px 0; }
+	body:not(.layout-standard) .sm-grid { gap: 3px; margin-top: 4px; }
+	body:not(.layout-standard) .sm-cell { height: 13px; }
+	body:not(.layout-standard) .sm-legend { margin-top: 6px; }
+	body:not(.layout-standard) .expert-row { grid-template-columns: 68px 1fr 68px; gap: 6px; margin-bottom: 4px; font-size: 10.5px; }
+	body:not(.layout-standard) .stage-bars { gap: 4px; }
+	body:not(.layout-standard) .stage-row { grid-template-columns: 108px 1fr 88px; gap: 6px; font-size: 11px; }
+	body:not(.layout-standard) .stage-track { height: 6px; }
+	body:not(.layout-standard) .stage-total { margin-top: 6px; padding-top: 6px; font-size: 11px; }
+	body:not(.layout-standard) .cap_grid { gap: 6px 10px; margin-bottom: 8px; }
+	body:not(.layout-standard) .dvr-controls { margin-top: 7px; padding-top: 7px; gap: 6px; font-size: 11px; }
+	body:not(.layout-standard) .dvr-diff { margin-top: 6px; padding: 5px 8px; gap: 8px; font-size: 11px; }
+	body:not(.layout-standard) .connect-tabs { gap: 4px; margin-bottom: 6px; }
+	body:not(.layout-standard) .connect-tab { padding: 3px 8px; font-size: 11px; }
+	body:not(.layout-standard) .connect-pre { padding: 7px 9px; font-size: 10.5px; max-height: 110px; overflow: auto; }
+
+	body:not(.layout-standard) .chat-layout {
+		grid-template-columns: 300px 1fr 340px;
+		gap: 10px;
+		height: calc(100vh - 54px);
+		min-height: 440px;
+	}
+	body:not(.layout-standard) .chat-layout.artifact-open { grid-template-columns: 280px 1fr 300px 460px; }
+	body:not(.layout-standard) .chat-sidebar { display: contents; }
+	body:not(.layout-standard) .chat-history-box {
+		grid-column: 1;
+		grid-row: 1;
+		background: var(--surface);
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		padding: 10px 12px;
+		min-height: 0;
+		overflow-y: auto;
+	}
+	body:not(.layout-standard) .chat-session-list { max-height: none; flex: 1; }
+	body:not(.layout-standard) .chat-main { grid-column: 2; grid-row: 1; min-height: 0; }
+	body:not(.layout-standard) .chat-controls-box {
+		grid-column: 3;
+		grid-row: 1;
+		background: var(--surface);
+		border: 1px solid var(--border);
+		border-radius: var(--radius);
+		padding: 10px 12px;
+		min-height: 0;
+		overflow-y: auto;
+	}
+	body:not(.layout-standard) .artifact-pane { grid-column: 4; grid-row: 1; min-height: 0; }
+
+	body:not(.layout-standard) #tab-settings .panel {
+		height: calc(100vh - 54px);
+		min-height: 440px;
+		display: flex;
+		flex-direction: column;
+		overflow: hidden;
+	}
+	body:not(.layout-standard) .settings-toolbar { margin-bottom: 8px; padding-bottom: 8px; }
+	body:not(.layout-standard) .cat-pills { margin-bottom: 8px; }
+	body:not(.layout-standard) .knobs-grid {
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 4px 12px;
+		flex: 1;
+		min-height: 0;
+		overflow-y: auto;
+		align-content: start;
+		padding-right: 4px;
+	}
+	body:not(.layout-standard) .krow { grid-template-columns: 1fr 160px; padding: 5px 8px; }
+
+	body:not(.layout-standard) .metrics-layout {
+		grid-template-columns: 1.25fr 1fr;
+		gap: 10px;
+		height: calc(100vh - 96px);
+		min-height: 440px;
+		align-items: stretch;
+	}
+	body:not(.layout-standard) .metrics-layout > .panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+	body:not(.layout-standard) .metrics-layout .table-scroll { flex: 1; max-height: none; }
+	body:not(.layout-standard) .metrics-layout .stack-gap {
+		display: grid;
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+		grid-template-rows: 1fr 1fr;
+		gap: 10px;
+		min-height: 0;
+		overflow: hidden;
+	}
+	body:not(.layout-standard) .metrics-layout .stack-gap > .panel { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+	body:not(.layout-standard) .metrics-layout .stack-gap > .panel:last-child { grid-column: 1 / -1; }
+	body:not(.layout-standard) .metrics-layout .json-box,
+	body:not(.layout-standard) .metrics-layout #ring { flex: 1; max-height: none; min-height: 0; }
+
+	body:not(.layout-standard) .cluster-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+	body:not(.layout-standard) .cluster-grid .json-box { max-height: 170px; }
+}
 </style>
 </head>
 <body>
@@ -1542,6 +1909,7 @@ td.bad { color: var(--bad); font-weight: 700; }
 	<span class="topbar-grow"></span>
 
 	<div class="topbar-controls">
+		<button id="layout_mode_btn" type="button" class="sm" title="Cycle layout mode: Auto / Edge 32:9 / Standard">Layout: Auto</button>
 		<label class="ctrl-group">API key <input id="apikey" type="password" size="13" autocomplete="off" placeholder="optional"></label>
 		<button id="apikey_clear" type="button" class="sm" title="Clear session API key">Clear</button>
 		<label class="ctrl-group">Host <select id="hostjump"></select></label>
@@ -1598,181 +1966,185 @@ td.bad { color: var(--bad); font-weight: 700; }
 			<span class="silicon-item">Mem Util <span class="silicon-val" id="nvml_mem_util">N/A</span></span>
 		</div>
 
-		<div class="spark-grid">
-			<div class="spark-card">
-				<div class="spark-head"><span class="spark-title">Decode tok/s</span><span class="spark-cur" id="sp_dec_val">0.0</span></div>
-				<svg class="spark-svg" id="sp_dec_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-				<div class="spark-foot"><span id="sp_dec_min">min 0</span><span id="sp_dec_max">max 0</span></div>
-			</div>
-			<div class="spark-card">
-				<div class="spark-head"><span class="spark-title">Active Slots</span><span class="spark-cur" id="sp_slot_val">0</span></div>
-				<svg class="spark-svg" id="sp_slot_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-				<div class="spark-foot"><span id="sp_slot_min">min 0</span><span id="sp_slot_max">max 0</span></div>
-			</div>
-			<div class="spark-card">
-				<div class="spark-head"><span class="spark-title">L1 KV Pool %</span><span class="spark-cur" id="sp_kv_val">0.0%</span></div>
-				<svg class="spark-svg" id="sp_kv_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-				<div class="spark-foot"><span id="sp_kv_min">min 0%</span><span id="sp_kv_max">max 0%</span></div>
-			</div>
-			<div class="spark-card">
-				<div class="spark-head"><span class="spark-title">Prefix Hits</span><span class="spark-cur" id="sp_pfx_val">0</span></div>
-				<svg class="spark-svg" id="sp_pfx_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
-				<div class="spark-foot"><span id="sp_pfx_min">min 0</span><span id="sp_pfx_max">max 0</span></div>
-			</div>
-		</div>
-
-		<div class="grid-2">
-			<div class="panel">
-				<div class="panel-head">
-					<h2 class="panel-title">3-Tier KV &amp; Prefix Memory Hierarchy</h2>
-					<span class="meta mono" id="mem_cache_mode">–</span>
-				</div>
-				<div class="tier-list">
-					<div class="tier-item">
-						<div class="tier-head">
-							<span class="tier-name"><span class="tier-tag l1">L1</span> VRAM KV Pool</span>
-							<span class="tier-pct" id="tier_l1_pct">0.0%</span>
-						</div>
-						<div class="bar-track"><div class="bar-fill l1" id="tier_l1_bar"></div></div>
-						<div class="tier-meta">
-							<span id="tier_l1_pages">0 / 0 pages</span>
-							<span id="tier_l1_detail">0 radix cached · 0 free</span>
-						</div>
+		<div class="overview-deck">
+			<div class="overview-col overview-col-1">
+				<div class="spark-grid">
+					<div class="spark-card">
+						<div class="spark-head"><span class="spark-title">Decode tok/s</span><span class="spark-cur" id="sp_dec_val">0.0</span></div>
+						<svg class="spark-svg" id="sp_dec_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+						<div class="spark-foot"><span id="sp_dec_min">min 0</span><span id="sp_dec_max">max 0</span></div>
 					</div>
-					<div class="tier-item">
-						<div class="tier-head">
-							<span class="tier-name"><span class="tier-tag l2">L2</span> System RAM Cache</span>
-							<span class="tier-pct" id="tier_l2_pct">0 pages</span>
-						</div>
-						<div class="bar-track"><div class="bar-fill l2" id="tier_l2_bar"></div></div>
-						<div class="tier-meta">
-							<span id="tier_l2_budget">KV 0 MiB · GDN 0 MiB</span>
-							<span id="tier_l2_hits">0 hits</span>
-						</div>
+					<div class="spark-card">
+						<div class="spark-head"><span class="spark-title">Active Slots</span><span class="spark-cur" id="sp_slot_val">0</span></div>
+						<svg class="spark-svg" id="sp_slot_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+						<div class="spark-foot"><span id="sp_slot_min">min 0</span><span id="sp_slot_max">max 0</span></div>
 					</div>
-					<div class="tier-item">
-						<div class="tier-head">
-							<span class="tier-name"><span class="tier-tag l3">L3</span> NVMe DiskTier</span>
-							<span class="tier-pct" id="tier_l3_pct">0.0%</span>
-						</div>
-						<div class="bar-track"><div class="bar-fill l3" id="tier_l3_bar"></div></div>
-						<div class="tier-meta">
-							<span id="tier_l3_budget">0.0 MiB / 0 MiB · 0 pages</span>
-							<span id="tier_l3_hits">0 hits</span>
-						</div>
+					<div class="spark-card">
+						<div class="spark-head"><span class="spark-title">L1 KV Pool %</span><span class="spark-cur" id="sp_kv_val">0.0%</span></div>
+						<svg class="spark-svg" id="sp_kv_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+						<div class="spark-foot"><span id="sp_kv_min">min 0%</span><span id="sp_kv_max">max 0%</span></div>
+					</div>
+					<div class="spark-card">
+						<div class="spark-head"><span class="spark-title">Prefix Hits</span><span class="spark-cur" id="sp_pfx_val">0</span></div>
+						<svg class="spark-svg" id="sp_pfx_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+						<div class="spark-foot"><span id="sp_pfx_min">min 0</span><span id="sp_pfx_max">max 0</span></div>
 					</div>
 				</div>
+
+				<div class="panel ov-tier">
+					<div class="panel-head">
+						<h2 class="panel-title">3-Tier KV &amp; Prefix Memory Hierarchy</h2>
+						<span class="meta mono" id="mem_cache_mode">–</span>
+					</div>
+					<div class="tier-list">
+						<div class="tier-item">
+							<div class="tier-head">
+								<span class="tier-name"><span class="tier-tag l1">L1</span> VRAM KV Pool</span>
+								<span class="tier-pct" id="tier_l1_pct">0.0%</span>
+							</div>
+							<div class="bar-track"><div class="bar-fill l1" id="tier_l1_bar"></div></div>
+							<div class="tier-meta">
+								<span id="tier_l1_pages">0 / 0 pages</span>
+								<span id="tier_l1_detail">0 radix cached · 0 free</span>
+							</div>
+						</div>
+						<div class="tier-item">
+							<div class="tier-head">
+								<span class="tier-name"><span class="tier-tag l2">L2</span> System RAM Cache</span>
+								<span class="tier-pct" id="tier_l2_pct">0 pages</span>
+							</div>
+							<div class="bar-track"><div class="bar-fill l2" id="tier_l2_bar"></div></div>
+							<div class="tier-meta">
+								<span id="tier_l2_budget">KV 0 MiB · GDN 0 MiB</span>
+								<span id="tier_l2_hits">0 hits</span>
+							</div>
+						</div>
+						<div class="tier-item">
+							<div class="tier-head">
+								<span class="tier-name"><span class="tier-tag l3">L3</span> NVMe DiskTier</span>
+								<span class="tier-pct" id="tier_l3_pct">0.0%</span>
+							</div>
+							<div class="bar-track"><div class="bar-fill l3" id="tier_l3_bar"></div></div>
+							<div class="tier-meta">
+								<span id="tier_l3_budget">0.0 MiB / 0 MiB · 0 pages</span>
+								<span id="tier_l3_hits">0 hits</span>
+							</div>
+						</div>
+					</div>
+				</div>
 			</div>
 
-			<div class="panel">
-				<div class="panel-head">
-					<h2 class="panel-title">Stage Profiler Breakdown (10 GPU Stages)</h2>
+			<div class="overview-col overview-col-2">
+				<div class="panel ov-telemetry">
+					<div class="panel-head">
+						<h2 class="panel-title">Active Slots &amp; Recent Requests (/v1/telemetry)</h2>
+						<div class="action-row">
+							<span class="meta mono" id="telemetry_state">polling…</span>
+							<button id="refresh_telemetry" type="button" class="sm">Refresh</button>
+						</div>
+					</div>
+					<div class="telemetry-split">
+						<div>
+							<h3 class="sub-heading">Active Slots</h3>
+							<div id="telemetry_slots"><span class="meta">awaiting /v1/telemetry…</span></div>
+						</div>
+						<div>
+							<h3 class="sub-heading">Recent Completed Requests</h3>
+							<div id="telemetry_recent"><span class="meta">awaiting /v1/telemetry…</span></div>
+						</div>
+					</div>
+				</div>
+			</div>
+
+			<div class="overview-col overview-col-3">
+				<div class="panel ov-sm">
+					<div class="panel-head">
+						<h2 class="panel-title">Live Per-SM Phase Grid</h2>
+						<span class="meta mono" id="sm_phase_meta">idle</span>
+					</div>
+					<div id="sm_phase_grid" class="sm-grid" aria-label="Per-SM phase activity"></div>
+					<div class="sm-legend">
+						<span><span class="sm-dot" style="background:rgba(167,139,250,0.75)"></span>Prefill</span>
+						<span><span class="sm-dot" style="background:rgba(56,189,248,0.75)"></span>Decode</span>
+						<span><span class="sm-dot" style="background:#0a0d12; border:1px solid var(--border)"></span>Idle</span>
+					</div>
+				</div>
+
+				<div class="panel ov-expert">
+					<div class="panel-head">
+						<h2 class="panel-title">MoE Expert Heat Map (/api/expert-heat)</h2>
+						<span class="meta mono" id="expert_heat_meta">polling…</span>
+					</div>
+					<div id="expert_heat_body"><span class="meta">awaiting /api/expert-heat…</span></div>
+				</div>
+			</div>
+
+			<div class="overview-col overview-col-4">
+				<div class="panel ov-stages">
+					<div class="panel-head">
+						<h2 class="panel-title">Stage Profiler Breakdown (10 GPU Stages)</h2>
+						<div class="action-row">
+							<span class="meta mono" id="stage_state">–</span>
+							<button id="toggle_profile_stages" type="button" class="sm primary">Toggle Profiling</button>
+						</div>
+					</div>
+					<div id="stage_bars" class="stage-bars">
+						<span class="meta">awaiting /admin/benchmark…</span>
+					</div>
+				</div>
+
+				<div class="panel ov-bench">
+					<div class="panel-head">
+						<h2 class="panel-title">Quick Live Bench &amp; Telemetry Summary</h2>
+						<div class="action-row">
+							<button id="refresh_bench" type="button" class="sm">Refresh</button>
+							<button id="run_bench" type="button" class="sm primary">Quick Live Bench</button>
+						</div>
+					</div>
+					<div class="meta mono" id="bench_meta" style="margin-bottom:8px;">–</div>
+					<div id="bench_body"><span class="meta">awaiting /admin/benchmark…</span></div>
+					<div class="dvr-controls">
+						<span class="panel-title">DVR A/B Diff</span>
+						<label class="ctrl-group">A <select id="dvr_run_a"></select></label>
+						<label class="ctrl-group">B <select id="dvr_run_b"></select></label>
+						<button id="dvr_clear" type="button" class="sm">Clear DVR</button>
+					</div>
+					<div id="dvr_diff_out" class="dvr-diff"><span class="meta">Run Quick Live Bench to record DVR history (ring of 16).</span></div>
+				</div>
+
+				<div class="panel ov-cap">
+					<div class="panel-head">
+						<h2 class="panel-title">Dynamic Capacity Reallocator (/admin/reallocate)</h2>
+						<span class="meta mono" id="realloc_status">–</span>
+					</div>
+					<div class="cap_grid">
+						<label>max_batch_size <input id="cap_batch" type="number" min="1" max="256" step="1"></label>
+						<label>max_seq_len <input id="cap_seq" type="number" min="64" max="393216" step="256"></label>
+						<label>total_kv_tokens <input id="cap_kv" type="number" min="0" step="1024"></label>
+						<label>vram_reserve_gib <input id="cap_vram" type="number" min="0" max="64" step="0.5"></label>
+					</div>
 					<div class="action-row">
-						<span class="meta mono" id="stage_state">–</span>
-						<button id="toggle_profile_stages" type="button" class="sm primary">Toggle Profiling</button>
+						<button id="realloc_btn" type="button" class="primary">Reallocate</button>
 					</div>
 				</div>
-				<div id="stage_bars" class="stage-bars">
-					<span class="meta">awaiting /admin/benchmark…</span>
-				</div>
-			</div>
-		</div>
 
-		<div class="grid-2">
-			<div class="panel">
-				<div class="panel-head">
-					<h2 class="panel-title">Dynamic Capacity Reallocator (/admin/reallocate)</h2>
-					<span class="meta mono" id="realloc_status">–</span>
-				</div>
-				<div class="cap_grid">
-					<label>max_batch_size <input id="cap_batch" type="number" min="1" max="256" step="1"></label>
-					<label>max_seq_len <input id="cap_seq" type="number" min="64" max="393216" step="256"></label>
-					<label>total_kv_tokens <input id="cap_kv" type="number" min="0" step="1024"></label>
-					<label>vram_reserve_gib <input id="cap_vram" type="number" min="0" max="64" step="0.5"></label>
-				</div>
-				<div class="action-row">
-					<button id="realloc_btn" type="button" class="primary">Reallocate</button>
-				</div>
-			</div>
-
-			<div class="panel">
-				<div class="panel-head">
-					<h2 class="panel-title">Quick Live Bench &amp; Telemetry Summary</h2>
-					<div class="action-row">
-						<button id="refresh_bench" type="button" class="sm">Refresh</button>
-						<button id="run_bench" type="button" class="sm primary">Quick Live Bench</button>
+				<div class="panel ov-connect">
+					<div class="panel-head">
+						<h2 class="panel-title">One-Click Coding Agent Connect</h2>
+						<div class="action-row">
+							<span class="meta mono" id="connect_target">–</span>
+							<button id="connect_copy" type="button" class="sm primary">Copy Snippet</button>
+						</div>
 					</div>
-				</div>
-				<div class="meta mono" id="bench_meta" style="margin-bottom:8px;">–</div>
-				<div id="bench_body"><span class="meta">awaiting /admin/benchmark…</span></div>
-				<div class="dvr-controls">
-					<span class="panel-title">DVR A/B Diff</span>
-					<label class="ctrl-group">A <select id="dvr_run_a"></select></label>
-					<label class="ctrl-group">B <select id="dvr_run_b"></select></label>
-					<button id="dvr_clear" type="button" class="sm">Clear DVR</button>
-				</div>
-				<div id="dvr_diff_out" class="dvr-diff"><span class="meta">Run Quick Live Bench to record DVR history (ring of 16).</span></div>
-			</div>
-		</div>
-
-		<div class="grid-2">
-			<div class="panel">
-				<div class="panel-head">
-					<h2 class="panel-title">Live Per-SM Phase Grid</h2>
-					<span class="meta mono" id="sm_phase_meta">idle</span>
-				</div>
-				<div id="sm_phase_grid" class="sm-grid" aria-label="Per-SM phase activity"></div>
-				<div class="sm-legend">
-					<span><span class="sm-dot" style="background:rgba(167,139,250,0.75)"></span>Prefill</span>
-					<span><span class="sm-dot" style="background:rgba(56,189,248,0.75)"></span>Decode</span>
-					<span><span class="sm-dot" style="background:#0a0d12; border:1px solid var(--border)"></span>Idle</span>
+					<div id="connect_tabs" class="connect-tabs" role="tablist" aria-label="Coding agent clients">
+						<button type="button" class="connect-tab active" data-agent="claude">Claude Code</button>
+						<button type="button" class="connect-tab" data-agent="codex">Codex</button>
+						<button type="button" class="connect-tab" data-agent="opencode">OpenCode</button>
+						<button type="button" class="connect-tab" data-agent="cline">Cline</button>
+					</div>
+					<pre id="connect_snippet" class="connect-pre"></pre>
 				</div>
 			</div>
-
-			<div class="panel">
-				<div class="panel-head">
-					<h2 class="panel-title">MoE Expert Heat Map (/api/expert-heat)</h2>
-					<span class="meta mono" id="expert_heat_meta">polling…</span>
-				</div>
-				<div id="expert_heat_body"><span class="meta">awaiting /api/expert-heat…</span></div>
-			</div>
-		</div>
-
-		<div class="panel" style="margin-bottom:14px;">
-			<div class="panel-head">
-				<h2 class="panel-title">Active Slots &amp; Recent Requests (/v1/telemetry)</h2>
-				<div class="action-row">
-					<span class="meta mono" id="telemetry_state">polling…</span>
-					<button id="refresh_telemetry" type="button" class="sm">Refresh</button>
-				</div>
-			</div>
-			<div class="telemetry-split">
-				<div>
-					<h3 class="sub-heading">Active Slots</h3>
-					<div id="telemetry_slots"><span class="meta">awaiting /v1/telemetry…</span></div>
-				</div>
-				<div>
-					<h3 class="sub-heading">Recent Completed Requests</h3>
-					<div id="telemetry_recent"><span class="meta">awaiting /v1/telemetry…</span></div>
-				</div>
-			</div>
-		</div>
-
-		<div class="panel">
-			<div class="panel-head">
-				<h2 class="panel-title">One-Click Coding Agent Connect</h2>
-				<div class="action-row">
-					<span class="meta mono" id="connect_target">–</span>
-					<button id="connect_copy" type="button" class="sm primary">Copy Snippet</button>
-				</div>
-			</div>
-			<div id="connect_tabs" class="connect-tabs" role="tablist" aria-label="Coding agent clients">
-				<button type="button" class="connect-tab active" data-agent="claude">Claude Code</button>
-				<button type="button" class="connect-tab" data-agent="codex">Codex</button>
-				<button type="button" class="connect-tab" data-agent="opencode">OpenCode</button>
-				<button type="button" class="connect-tab" data-agent="cline">Cline</button>
-			</div>
-			<pre id="connect_snippet" class="connect-pre"></pre>
 		</div>
 	</section>
 
@@ -1789,44 +2161,46 @@ td.bad { color: var(--bad); font-weight: 700; }
 					<div id="chat_session_list" class="chat-session-list"></div>
 				</div>
 
-				<details class="controls-details" open>
-					<summary>Inference Controls</summary>
-					<div class="controls-body">
-						<div class="action-row" style="justify-content:space-between;">
-							<span class="meta">Session parameters</span>
-							<button id="chat_clear" type="button" class="sm">Clear Chat</button>
-						</div>
+				<div class="chat-controls-box">
+					<details class="controls-details" open>
+						<summary>Inference Controls</summary>
+						<div class="controls-body">
+							<div class="action-row" style="justify-content:space-between;">
+								<span class="meta">Session parameters</span>
+								<button id="chat_clear" type="button" class="sm">Clear Chat</button>
+							</div>
 
-						<label class="field-col">
-							<span>System Prompt</span>
-							<textarea id="chat_system" placeholder="You are a concise, accurate assistant."></textarea>
-						</label>
-
-						<label class="toggle-row">
-							<span>Enable Thinking (&lt;think&gt;)</span>
-							<input id="chat_think" type="checkbox" checked>
-						</label>
-
-						<div class="field-row-2">
 							<label class="field-col">
-								<span>Temperature</span>
-								<input id="chat_temp" type="number" min="0" max="2" step="0.05" value="0.6">
+								<span>System Prompt</span>
+								<textarea id="chat_system" placeholder="You are a concise, accurate assistant."></textarea>
 							</label>
+
+							<label class="toggle-row">
+								<span>Enable Thinking (&lt;think&gt;)</span>
+								<input id="chat_think" type="checkbox" checked>
+							</label>
+
+							<div class="field-row-2">
+								<label class="field-col">
+									<span>Temperature</span>
+									<input id="chat_temp" type="number" min="0" max="2" step="0.05" value="0.6">
+								</label>
+								<label class="field-col">
+									<span>Top-P</span>
+									<input id="chat_top_p" type="number" min="0" max="1" step="0.05" value="0.95">
+								</label>
+							</div>
+
 							<label class="field-col">
-								<span>Top-P</span>
-								<input id="chat_top_p" type="number" min="0" max="1" step="0.05" value="0.95">
+								<span>Max Tokens</span>
+								<input id="chat_max_tokens" type="number" min="1" max="65536" step="64" value="1024">
 							</label>
 						</div>
+					</details>
 
-						<label class="field-col">
-							<span>Max Tokens</span>
-							<input id="chat_max_tokens" type="number" min="1" max="65536" step="64" value="1024">
-						</label>
+					<div class="meta mono" id="chat_model_info" style="margin-top:auto; padding-top:8px; border-top:1px dashed var(--border);">
+						endpoint: /v1/chat/completions (SSE)
 					</div>
-				</details>
-
-				<div class="meta mono" id="chat_model_info" style="margin-top:auto; padding-top:8px; border-top:1px dashed var(--border);">
-					endpoint: /v1/chat/completions (SSE)
 				</div>
 			</aside>
 
@@ -1971,7 +2345,7 @@ td.bad { color: var(--bad); font-weight: 700; }
 
 	<!-- ==================== TAB 5: CLUSTER & MULTI-GPU (D9-01..D9-06) ==================== -->
 	<section id="tab-cluster" class="tab-panel" aria-label="Cluster, Multi-GPU, Disaggregation and Residency">
-		<div class="grid-2" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(420px,1fr)); gap:14px;">
+		<div class="cluster-grid">
 			<!-- D9-01: Tensor Parallelism -->
 			<div class="panel" id="d9_tp_panel">
 				<div class="panel-head">

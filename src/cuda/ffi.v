@@ -1307,6 +1307,7 @@ pub:
 	slot_id              int  // >0 when verify_ckpt or multi-row PLE bakes slot0 into graph
 	rope_pos_active      bool // true = separate M-RoPE d_rope_positions active (non-fused KV append)
 	dflash_active        bool // true = DFlash2 target-layer tap active inside graph
+	tree_verify          bool // true = tree-verify QSA mask, GDN Strahler, PLE tree conv
 }
 
 pub fn (k GraphBucketKey) str_key() string {
@@ -1336,11 +1337,10 @@ pub fn (k GraphBucketKey) str_key() string {
 	if k.photon_active {
 		base += ':ph'
 	}
-	if k.slot_id > 0 {
-		base += ':sl${k.slot_id}'
-	}
+	if k.slot_id > 0 { base += ':sl${k.slot_id}' }
 	if k.rope_pos_active { base += ':rp' }
 	if k.dflash_active { base += ':df' }
+	if k.tree_verify { base += ':tv' }
 	return base
 }
 
@@ -1368,11 +1368,10 @@ pub fn (k GraphBucketKey) shape_key() string {
 	if k.long_kv {
 		base += ':lkv'
 	}
-	if k.photon_active {
-		base += ':ph'
-	}
+	if k.photon_active { base += ':ph' }
 	if k.rope_pos_active { base += ':rp' }
 	if k.dflash_active { base += ':df' }
+	if k.tree_verify { base += ':tv' }
 	return base
 }
 

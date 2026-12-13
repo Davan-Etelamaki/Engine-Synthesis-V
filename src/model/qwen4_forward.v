@@ -763,7 +763,7 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 		long_kv:              !batch.is_prefill && max_kv_key >= 2048
 		photon_active:        photon_active
 		slot_id:              slot_key
-		rope_pos_active:      use_rope_positions, dflash_active: !batch.is_prefill && batch.dflash_active && m.dflash_ready()
+		rope_pos_active:      use_rope_positions, dflash_active: !batch.is_prefill && batch.dflash_active && m.dflash_ready(), tree_verify: is_tree_verify
 	}
 	mut entry := m.graph_runner.get_or_alloc(gkey)!
 	mut seq_host := if batch.seq_lens.len > 0 {

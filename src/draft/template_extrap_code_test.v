@@ -860,3 +860,79 @@ fn test_code_extrap_creative_inline_tags_single_prior_and_css_lcp() {
 	], s2id)
 	assert te.propose(prose, &dmap, 63).draft.len == 0
 }
+
+fn test_code_extrap_creative_svg_stops_css_skip_mirror_and_guards() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'     ', '   ', ' <', '<', 'stop', ' offset', '="', '%', '"', ' stop', '-color', '="#',
+		'-opacity', ' />', '/>\n', '"/><', '"/>', ' --', 'primary', '-hover', 'danger', 'shadow',
+		'-lg', ':', ' ', ';', ';\n', ' #', 'rgba', '(', ')', 'px', 'def', 'foo', ' foo', 'bar', ' bar', 'return',
+		'{"', '":', '"}', 'The', ' quick', ' brown', ' fox', ' jumps', 'a', 'b', 'c', 'd', 'e', 'f',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. Multi-line <stop> tags: adjacent <stop> lines with different trailing attributes still
+	// predict the shared '<stop offset="' line-start prefix, and mid-line after stop-color="#..."
+	// falls back to the latest <stop> to bridge '" stop-opacity="'.
+	mut stops_mixed := enc_code([
+		'     ', ' <', 'stop', ' offset', '="', '0', '%', '"', ' stop', '-color', '="#', '050514',
+		'"', ' />', '\n',
+		'     ', ' <', 'stop', ' offset', '="', '30', '%', '"', ' stop', '-color', '="#', 'ffefb2',
+		'"', ' stop', '-opacity', '="', '0', '.', '8', '"', ' />', '\n',
+	], s2id)
+	p_start := te.propose(stops_mixed, &dmap, 63)
+	assert p_start.source == 'wildcard' && dec_code(p_start.draft, strs).starts_with('      <stop offset="')
+
+	// Mid-line after stop-color="#d99a42" following <stop> lines with mixed int/float stop-opacity
+	// and earlier <stop> lines without stop-opacity: falls back to latest <stop> and bridges '" stop-opacity="'.
+	mut stops_op := stops_mixed.clone()
+	stops_op << enc_code([
+		'     ', ' <', 'stop', ' offset', '="', '0', '%', '"', ' stop', '-color', '="#', 'ffffff',
+		'"', ' stop', '-opacity', '="', '1', '"', ' />', '\n',
+		'     ', ' <', 'stop', ' offset', '="', '70', '%', '"', ' stop', '-color', '="#', 'd99a42',
+	], s2id)
+	p_op := te.propose(stops_op, &dmap, 63)
+	assert p_op.source == 'wildcard' && dec_code(p_op.draft, strs) == '" stop-opacity="'
+
+	// 2. Inline fused '"/><' <stop> tags on one line.
+	inl_fused := enc_code([
+		'     ', ' <', 'stop', ' offset', '="', '0', '%', '"', ' stop', '-color', '="#', '1a1f3d',
+		'"/><', 'stop', ' offset', '="', '55', '%', '"', ' stop', '-color', '="#', '12152e',
+		'"/><', 'stop', ' offset', '="', '100', '%',
+	], s2id)
+	p_fused := te.propose(inl_fused, &dmap, 63)
+	assert p_fused.source == 'wildcard' && dec_code(p_fused.draft, strs) == '" stop-color="#'
+
+	// 3. CSS custom property mirror recovers after skipping --danger between --primary-hover and --shadow.
+	css_skip := enc_code([
+		'   ', ' --', 'primary', ':', ' #', '4f6df5', ';\n',
+		'   ', ' --', 'primary', '-hover', ':', ' #', '3d5ae8', ';\n',
+		'   ', ' --', 'danger', ':', ' #', 'e5484d', ';\n',
+		'   ', ' --', 'shadow', ':', ' ', '0', ' ', '1', 'px', ';\n',
+		'   ', ' --', 'shadow', '-lg', ':', ' ', '0', ' ', '10', 'px', ';\n',
+		'   ', ' --', 'primary', ':', ' #', '6c86ff', ';\n',
+		'   ', ' --', 'primary', '-hover', ':', ' #', '5a76f2', ';\n',
+		'   ', ' --', 'shadow', ':', ' ', '0', ' ', '1', 'px', ';\n',
+	], s2id)
+	p_css := te.propose(css_skip, &dmap, 63)
+	assert p_css.source == 'wildcard' && dec_code(p_css.draft, strs) == '    --shadow-lg: '
+
+	// 4. Zero false positives on prose, JSON, and Python.
+	prose_t := enc_code([
+		'The', ' quick', ' brown', ' fox', ' jumps', '\n',
+		'The', ' quick', ' fox', ' jumps', '\n',
+	], s2id)
+	assert te.propose(prose_t, &dmap, 63).draft.len == 0
+
+	json_t := enc_code([
+		'{"', 'foo', '":', ' ', '1', '}', '\n',
+		'{"', 'bar', '":', ' ', '2', '}', '\n',
+	], s2id)
+	assert te.propose(json_t, &dmap, 63).draft.len == 0
+
+	py_t := enc_code([
+		'def', ' foo', '(', ')', ':', '\n',
+		'   ', ' ', 'return', ' ', '1', '\n',
+		'def', ' bar', '(', ')', ':', '\n',
+	], s2id)
+	assert te.propose(py_t, &dmap, 63).draft.len == 0
+}

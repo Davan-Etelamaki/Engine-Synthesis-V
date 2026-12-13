@@ -142,9 +142,11 @@ fn test_dflash_tree_verify_cuda_graph_gate_and_wide_fa2_cap() {
 }
 
 fn test_should_dispatch_dflash_tree_verify_guards() {
-	// Gated on tree_verify; blocked for nvfp4 and fp16 until parallel tree selector lands.
-	assert !should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	// Allowed for nvfp4 and tree_verify when spec_tree_enabled is true; blocked for fp16 or when disabled.
+	assert should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 15, 15, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 16)
+	assert !should_dispatch_dflash_tree_verify(false, 'nvfp4', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(false, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'fp16', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	// Wide linear drafts (empty draft_parents) and >15 draft tokens stay on linear verify.
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 0, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)

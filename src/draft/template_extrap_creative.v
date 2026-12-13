@@ -10,6 +10,11 @@ struct CreativeVocabMap {
 	has_eq          map[u32]bool
 	is_hash_opener  map[u32]bool
 	is_self_close   map[u32]bool
+	is_self_close_lt map[u32]bool
+	is_slash_end    map[u32]bool
+	is_gt_lt        map[u32]bool
+	is_close_tag_lt map[u32]bool
+	is_ident_gt_lt  map[u32]bool
 	ends_code_term  map[u32]bool
 	ends_eq_quote   map[u32]bool
 	ready           bool
@@ -28,6 +33,11 @@ fn build_creative_vocab_map(vocab_strs []string) CreativeVocabMap {
 	mut has_eq := map[u32]bool{}
 	mut is_hash_opener := map[u32]bool{}
 	mut is_self_close := map[u32]bool{}
+	mut is_self_close_lt := map[u32]bool{}
+	mut is_slash_end := map[u32]bool{}
+	mut is_gt_lt := map[u32]bool{}
+	mut is_close_tag_lt := map[u32]bool{}
+	mut is_ident_gt_lt := map[u32]bool{}
 	mut ends_code_term := map[u32]bool{}
 	mut ends_eq_quote := map[u32]bool{}
 
@@ -41,7 +51,11 @@ fn build_creative_vocab_map(vocab_strs []string) CreativeVocabMap {
 			lo++
 		}
 		mut hi := s.len
+		mut has_nl := false
 		for hi > lo && (s[hi - 1] == ` ` || s[hi - 1] == `\t` || s[hi - 1] == `\n` || s[hi - 1] == `\r`) {
+			if s[hi - 1] == `\n` || s[hi - 1] == `\r` {
+				has_nl = true
+			}
 			hi--
 		}
 		if lo == hi {
@@ -75,6 +89,24 @@ fn build_creative_vocab_map(vocab_strs []string) CreativeVocabMap {
 		if t == '/>' || t == '"/>' {
 			is_self_close[tid] = true
 		}
+		if !has_nl {
+			if t == '/><' || t == '"/><' {
+				is_self_close_lt[tid] = true
+			}
+			if t == '/' || t == '"/' {
+				is_slash_end[tid] = true
+			}
+			if t == '><' || t == '"><' {
+				is_gt_lt[tid] = true
+			}
+			if t.len >= 5 && t.starts_with('</') && t.ends_with('><')
+				&& is_xml_tag_ident(t[2..t.len - 2]) {
+				is_close_tag_lt[tid] = true
+			}
+			if lo == 0 && t.len >= 3 && t.ends_with('><') && is_xml_tag_ident(t[..t.len - 2]) {
+				is_ident_gt_lt[tid] = true
+			}
+		}
 		if t.ends_with(';') || t.ends_with('>') || t.ends_with('{') || t.ends_with(')') {
 			ends_code_term[tid] = true
 		}
@@ -83,18 +115,23 @@ fn build_creative_vocab_map(vocab_strs []string) CreativeVocabMap {
 		}
 	}
 	return CreativeVocabMap{
-		starts_dbl_dash: starts_dbl_dash
-		has_colon:       has_colon
-		has_semi:        has_semi
-		is_lt_only:      is_lt_only
-		is_lt_tag:       is_lt_tag
-		is_tag_ident:    is_tag_ident
-		has_eq:          has_eq
-		is_hash_opener:  is_hash_opener
-		is_self_close:   is_self_close
-		ends_code_term:  ends_code_term
-		ends_eq_quote:   ends_eq_quote
-		ready:           true
+		starts_dbl_dash:  starts_dbl_dash
+		has_colon:        has_colon
+		has_semi:         has_semi
+		is_lt_only:       is_lt_only
+		is_lt_tag:        is_lt_tag
+		is_tag_ident:     is_tag_ident
+		has_eq:           has_eq
+		is_hash_opener:   is_hash_opener
+		is_self_close:    is_self_close
+		is_self_close_lt: is_self_close_lt
+		is_slash_end:     is_slash_end
+		is_gt_lt:         is_gt_lt
+		is_close_tag_lt:  is_close_tag_lt
+		is_ident_gt_lt:   is_ident_gt_lt
+		ends_code_term:   ends_code_term
+		ends_eq_quote:    ends_eq_quote
+		ready:            true
 	}
 }
 
@@ -184,8 +221,20 @@ fn extrapolate_css_prop_mirror(lines [][]u32, cur_partial []u32, dmap &DigitVoca
 		if !pj.valid || pj.key != last_p.key {
 			continue
 		}
-		pj_prev := parse_css_custom_prop_line(lines[j - 1], dmap)
-		if !pj_prev.valid || pj_prev.key != prev_p.key {
+		// Match prev_p either immediately before j or within 1..3 skipped properties in the same block.
+		mut prev_matched := false
+		min_prev := if j - 4 > 0 { j - 4 } else { 0 }
+		for k := j - 1; k >= min_prev; k-- {
+			pk := parse_css_custom_prop_line(lines[k], dmap)
+			if !pk.valid {
+				break
+			}
+			if pk.key == prev_p.key {
+				prev_matched = true
+				break
+			}
+		}
+		if !prev_matched {
 			continue
 		}
 		if j + 1 >= n - 2 {
@@ -244,10 +293,62 @@ fn extract_xml_tag_opener(toks []u32, dmap &DigitVocabMap) ([]u32, bool) {
 }
 
 // extrapolate_recent_tag_skeleton bridges deterministic attribute skeletons on non-adjacent
-// XML/SVG/HTML tag lines (e.g. <stop>, <linearGradient>, <rect>) across parent blocks.
+// XML/SVG/HTML tag lines (e.g. <stop>, <linearGradient>, <rect>) across parent blocks, and
+// predicts the shared tag+first-attribute prefix at line start after >=2 adjacent matching tags.
 fn extrapolate_recent_tag_skeleton(lines [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
 	cv := dmap.code_vocab.creative
-	if !cv.ready || lines.len < 1 || cur_partial.len < 2 {
+	if !cv.ready || lines.len < 1 {
+		return TemplateProposal{}
+	}
+	if cur_partial.len == 0 {
+		if lines.len < 2 {
+			return TemplateProposal{}
+		}
+		l1 := lines[lines.len - 1]
+		l0 := lines[lines.len - 2]
+		op1, ok1 := extract_xml_tag_opener(l1, dmap)
+		op0, ok0 := extract_xml_tag_opener(l0, dmap)
+		if !ok1 || !ok0 || op1 != op0 {
+			return TemplateProposal{}
+		}
+		mut has_eq1 := false
+		for tok in l1[op1.len..] {
+			if cv.has_eq[tok] {
+				has_eq1 = true
+				break
+			}
+		}
+		if !has_eq1 {
+			return TemplateProposal{}
+		}
+		pb1 := decompose_template_block(l1, dmap)
+		pb0 := decompose_template_block(l0, dmap)
+		lim := if pb1.skeleton.len < pb0.skeleton.len { pb1.skeleton.len } else { pb0.skeleton.len }
+		mut pfx := []u32{cap: 16}
+		for idx := 0; idx < lim && pfx.len < eff_cap; idx++ {
+			tok := pb1.skeleton[idx]
+			if tok != pb0.skeleton[idx] || tok == tpl_slot_sentinel || tok == tpl_float_sentinel
+				|| tok == tpl_hex_sentinel {
+				break
+			}
+			pfx << tok
+			if cv.ends_eq_quote[tok] || tok == dmap.newline_tok || dmap.ends_with_nl[tok] {
+				break
+			}
+		}
+		if pfx.len >= 4 {
+			return TemplateProposal{
+				draft:             pfx
+				matched_periods:   2
+				slot_count:        1
+				period_len:        1
+				has_nonconst_slot: true
+				source:            'wildcard'
+			}
+		}
+		return TemplateProposal{}
+	}
+	if cur_partial.len < 2 {
 		return TemplateProposal{}
 	}
 	opener, ok := extract_xml_tag_opener(cur_partial, dmap)
@@ -302,7 +403,7 @@ fn extrapolate_recent_tag_skeleton(lines [][]u32, cur_partial []u32, dmap &Digit
 			}
 		}
 	}
-	return TemplateProposal{}
+	return extrapolate_single_prior_tag_tail(rev_matches[0], opener.len, cur_partial, dmap, eff_cap)
 }
 
 // extrapolate_single_prior_tag_tail bridges the next deterministic attribute prefix (up to the
@@ -335,11 +436,13 @@ fn extrapolate_single_prior_tag_tail(prev []u32, opener_len int, cur_partial []u
 	if cs.len < opener_len + 2 || ps.len <= opener_len + 2 || ps[..opener_len] != cs[..opener_len] {
 		return TemplateProposal{}
 	}
-	// Align cur_partial skeleton onto prev skeleton, allowing short value gaps after '="'.
+	// Align cur_partial skeleton onto prev skeleton, allowing int/float equivalence and short value gaps.
 	mut pi := opener_len
 	mut ci := opener_len
 	for ci < cs.len && pi < ps.len {
-		if cs[ci] == ps[pi] {
+		if cs[ci] == ps[pi]
+			|| ((cs[ci] == tpl_slot_sentinel || cs[ci] == tpl_float_sentinel)
+				&& (ps[pi] == tpl_slot_sentinel || ps[pi] == tpl_float_sentinel)) {
 			ci++
 			pi++
 			continue
@@ -415,8 +518,12 @@ fn extrapolate_inline_xml_tag_wildcard(tokens []u32, dmap &DigitVocabMap, eff_ca
 	}
 	mut chunks := [][]u32{}
 	mut st := 0
+	mut used_lt_close := false
 	for i, tok in seg {
-		if cv.is_self_close[tok] {
+		if cv.is_self_close[tok] || cv.is_self_close_lt[tok] {
+			if cv.is_self_close_lt[tok] {
+				used_lt_close = true
+			}
 			mut c := seg[st..i + 1].clone()
 			if chunks.len == 0 {
 				mut p := 0
@@ -434,21 +541,36 @@ fn extrapolate_inline_xml_tag_wildcard(tokens []u32, dmap &DigitVocabMap, eff_ca
 	if chunks.len < 2 {
 		return TemplateProposal{}
 	}
-	if chunks[0][0] != chunks[1][0] && tokens_equiv_horiz_ws(chunks[0][0], chunks[1][0], dmap) {
+	if used_lt_close {
+		trim_inline_leading_wrapper(mut chunks, dmap)
+	} else if chunks[0][0] != chunks[1][0] && tokens_equiv_horiz_ws(chunks[0][0], chunks[1][0], dmap) {
 		chunks[0][0] = chunks[1][0]
 	}
 	cur_p := if st < seg.len { seg[st..] } else { []u32{} }
-	op0, ok0 := extract_xml_tag_opener(chunks[chunks.len - 1], dmap)
-	op1, ok1 := extract_xml_tag_opener(chunks[chunks.len - 2], dmap)
-	if !ok0 || !ok1 || op0 != op1 {
+	if !used_lt_close {
+		op0, ok0 := extract_xml_tag_opener(chunks[chunks.len - 1], dmap)
+		op1, ok1 := extract_xml_tag_opener(chunks[chunks.len - 2], dmap)
+		if !ok0 || !ok1 || op0 != op1 {
+			return TemplateProposal{}
+		}
+		prop := evaluate_code_cycle_wildcard(chunks, cur_p, dmap, eff_cap, true, 1)
+		if prop.draft.len >= 4 {
+			return prop
+		}
+		if cur_p.len >= op0.len && cur_p[..op0.len] == op0 {
+			return extrapolate_single_prior_tag_tail(chunks[chunks.len - 1], op0.len, cur_p, dmap, eff_cap)
+		}
+		return TemplateProposal{}
+	}
+	if chunks[chunks.len - 1][0] != chunks[chunks.len - 2][0] {
 		return TemplateProposal{}
 	}
 	prop := evaluate_code_cycle_wildcard(chunks, cur_p, dmap, eff_cap, true, 1)
 	if prop.draft.len >= 4 {
 		return prop
 	}
-	if cur_p.len >= op0.len && cur_p[..op0.len] == op0 {
-		return extrapolate_single_prior_tag_tail(chunks[chunks.len - 1], op0.len, cur_p, dmap, eff_cap)
+	if cur_p.len >= 1 && cur_p[0] == chunks[chunks.len - 1][0] {
+		return extrapolate_single_prior_tag_tail(chunks[chunks.len - 1], 1, cur_p, dmap, eff_cap)
 	}
 	return TemplateProposal{}
 }

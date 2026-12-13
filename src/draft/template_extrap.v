@@ -111,8 +111,10 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 		if s.contains('points="') || s.contains('d="') {
 			svg_openers[tid] = true
 		}
-		if s == '/>' || s == '"/>' || s == '>' || s == ', ' || s == '</tr>' || s == '</div>'
-			|| s == '</option>' || s == '</li>' {
+		if s == '/>' || s == ' />' || s == '"/>' || s == '" />' || s == '/><' || s == ' /><'
+			|| s == '"/><' || s == '" /><' || s == '>' || s == ', ' || s == '</tr>'
+			|| s == '</div>' || s == '</option>' || s == '</li>' || s == '</tr><'
+			|| s == '</div><' || s == '</option><' || s == '</li><' {
 			inline_after << tid
 		} else if s == '<' || s == ' L ' || s == ' C ' {
 			inline_before << tid
@@ -1425,6 +1427,10 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	ml_prop := evaluate_multiline_blocks(lines, cur_partial, dmap, eff_cap)
 	if ml_prop.draft.len >= 4 {
 		return ml_prop
+	}
+	inline_xml_prop := evaluate_inline_xml_siblings(tokens, dmap, eff_cap)
+	if inline_xml_prop.draft.len >= 4 {
+		return inline_xml_prop
 	}
 	for dt in dmap.inline_after_delims {
 		chunks, partial := split_trailing_by_delim(tokens, dt, false)

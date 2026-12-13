@@ -904,3 +904,200 @@ fn evaluate_multiline_blocks(lines [][]u32, cur_partial []u32, dmap &DigitVocabM
 	}
 	return TemplateProposal{}
 }
+
+// trim_inline_leading_wrapper strips a leading parent-container prefix (e.g. <svg ...>)
+// from the first non-matching inline sibling chunk when it contains the trailing sibling's
+// opener prefix, preserving element 0 for immediate 1D and 2D grid lock-on.
+fn trim_inline_leading_wrapper(mut chunks [][]u32, dmap &DigitVocabMap) {
+	if chunks.len < 2 {
+		return
+	}
+	ref := chunks[chunks.len - 1]
+	if ref.len < 4 {
+		return
+	}
+	cv := dmap.code_vocab.creative
+	pfx_len := if ref.len >= 2 { 2 } else { 1 }
+	pfx := ref[..pfx_len]
+	for i := chunks.len - 2; i >= 0; i-- {
+		c := chunks[i]
+		if c.len >= pfx_len && c[..pfx_len] == pfx {
+			continue
+		}
+		mut trimmed := false
+		for pos := c.len - pfx_len; pos >= 1; pos-- {
+			if c[pos..pos + pfx_len] == pfx && c.len - pos >= 4 {
+				chunks[i] = c[pos..].clone()
+				trimmed = true
+				break
+			}
+		}
+		if !trimmed && ref.len >= 3 && cv.is_lt_only[ref[0]] {
+			sub := ref[1..3]
+			for pos := c.len - 2; pos >= 1; pos-- {
+				if c[pos..pos + 2] == sub && cv.is_gt_lt[c[pos - 1]] && c.len - pos >= 3 {
+					mut rebuilt := []u32{cap: 1 + c.len - pos}
+					rebuilt << ref[0]
+					rebuilt << c[pos..]
+					chunks[i] = rebuilt
+					break
+				}
+			}
+		}
+		break
+	}
+}
+
+fn match_inline_closing_tag_at(seg []u32, i int, dmap &DigitVocabMap) int {
+	cv := dmap.code_vocab.creative
+	k0 := dmap.block_close_kinds[seg[i]]
+	if (k0 >= 1 && k0 <= 7) || cv.is_close_tag_lt[seg[i]] {
+		return 1
+	}
+	if i + 1 < seg.len {
+		k1 := dmap.block_close_kinds[seg[i + 1]]
+		if k0 >= 11 && k0 <= 17 && (k1 == 30 || cv.is_gt_lt[seg[i + 1]]) {
+			return 2
+		}
+		if k0 == 29 && ((k1 >= 31 && k1 <= 37) || cv.is_ident_gt_lt[seg[i + 1]]) {
+			return 2
+		}
+	}
+	if i + 2 < seg.len && k0 == 29 {
+		k1 := dmap.block_close_kinds[seg[i + 1]]
+		k2 := dmap.block_close_kinds[seg[i + 2]]
+		if k1 >= 21 && k1 <= 27 && (k2 == 30 || cv.is_gt_lt[seg[i + 2]]) {
+			return 3
+		}
+	}
+	return 0
+}
+
+// evaluate_inline_xml_siblings detects single-line/minified repeated XML/SVG/HTML sibling
+// elements delimited by self-closing tags (/>, " />", /><, " /><", or 2-token / + >/>)
+// or multi-token closing tags (</tag>, </tag><, </ + tag + >/>) without requiring newlines.
+fn evaluate_inline_xml_siblings(tokens []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
+	cv := dmap.code_vocab.creative
+	if !cv.ready || tokens.len < 8 {
+		return TemplateProposal{}
+	}
+	win_start := if tokens.len > tpl_max_window { tokens.len - tpl_max_window } else { 0 }
+	mut line_start := tokens.len
+	for line_start > win_start {
+		prev := tokens[line_start - 1]
+		if prev == dmap.newline_tok || dmap.ends_with_nl[prev] {
+			break
+		}
+		line_start--
+	}
+	seg := tokens[line_start..]
+	if seg.len < 8 {
+		return TemplateProposal{}
+	}
+
+	// Pass A: self-closing XML/SVG siblings (e.g. <rect ... /><rect ... />).
+	mut sc_chunks := [][]u32{}
+	mut st := 0
+	mut i := 0
+	for i < seg.len {
+		tok := seg[i]
+		if cv.is_self_close[tok] || cv.is_self_close_lt[tok] {
+			if i + 1 > st {
+				sc_chunks << seg[st..i + 1]
+			}
+			st = i + 1
+			i++
+		} else if i + 1 < seg.len && cv.is_slash_end[tok]
+			&& (dmap.block_close_kinds[seg[i + 1]] == 30 || cv.is_gt_lt[seg[i + 1]]) {
+			if i + 2 > st {
+				sc_chunks << seg[st..i + 2]
+			}
+			st = i + 2
+			i += 2
+		} else {
+			i++
+		}
+	}
+	if sc_chunks.len >= 2 {
+		sc_partial := if st < seg.len { seg[st..] } else { []u32{} }
+		if sc_chunks.len > tpl_max_lines {
+			sc_chunks = sc_chunks[sc_chunks.len - tpl_max_lines..]
+		}
+		trim_inline_leading_wrapper(mut sc_chunks, dmap)
+		sc_prop := evaluate_chunks_with_grid(sc_chunks, sc_partial, dmap, eff_cap, true)
+		if sc_prop.draft.len >= 4 {
+			return sc_prop
+		}
+	}
+
+	// Pass B: closing-tag XML/HTML siblings (e.g. <div>...</div><div>...</div>).
+	mut close_sigs := [][]u32{}
+	mut close_ends := [][]int{}
+	i = 0
+	for i < seg.len {
+		clen := match_inline_closing_tag_at(seg, i, dmap)
+		if clen > 0 {
+			sig := seg[i..i + clen]
+			end_pos := i + clen
+			mut found_idx := -1
+			for si, existing in close_sigs {
+				if existing == sig {
+					found_idx = si
+					break
+				}
+			}
+			if found_idx >= 0 {
+				close_ends[found_idx] << end_pos
+			} else if close_sigs.len < 12 {
+				close_sigs << sig.clone()
+				close_ends << [end_pos]
+			}
+			i = end_pos
+		} else {
+			i++
+		}
+	}
+	mut best := TemplateProposal{}
+	mut best_wc := TemplateProposal{}
+	for si := close_sigs.len - 1; si >= 0; si-- {
+		ends := close_ends[si]
+		if ends.len < 2 {
+			continue
+		}
+		mut chunks := [][]u32{cap: ends.len}
+		mut prev_end := 0
+		for ep in ends {
+			if ep > prev_end {
+				chunks << seg[prev_end..ep]
+			}
+			prev_end = ep
+		}
+		if chunks.len < 2 {
+			continue
+		}
+		cur_p := if prev_end < seg.len { seg[prev_end..] } else { []u32{} }
+		if chunks.len > tpl_max_lines {
+			chunks = chunks[chunks.len - tpl_max_lines..]
+		}
+		trim_inline_leading_wrapper(mut chunks, dmap)
+		prop := evaluate_chunks_with_grid(chunks, cur_p, dmap, eff_cap, true)
+		if prop.draft.len > best.draft.len
+			|| (prop.draft.len == best.draft.len && prop.draft.len >= 4
+				&& prop.period_len < best.period_len) {
+			best = prop
+		}
+		if best.draft.len < 4 {
+			wcp := evaluate_wildcard_chunks(chunks, cur_p, dmap, eff_cap, true)
+			if wcp.draft.len > best_wc.draft.len {
+				best_wc = wcp
+			}
+		}
+	}
+	if best.draft.len >= 4 {
+		return best
+	}
+	if best_wc.draft.len >= 4 {
+		return best_wc
+	}
+	return TemplateProposal{}
+}

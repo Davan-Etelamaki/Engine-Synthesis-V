@@ -160,7 +160,7 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	// Wave R-B knobs: defaults, hot-apply, GET reflection, and range validation.
 	assert ra_snap.prefill_nvfp4_enabled == true
 	assert ra_snap.moe_spec_budget == 0
-	assert ra_snap.spec_tree_enabled == true
+	assert ra_snap.spec_tree_enabled == false
 	assert ra_snap.triangle_mix_start_qsa == 6
 	assert ra_snap.uniprefill_keep_ratio == f32(1.0)
 

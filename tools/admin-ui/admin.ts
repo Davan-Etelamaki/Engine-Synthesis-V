@@ -241,7 +241,10 @@ interface BenchDvrEntry {
 
 const CHATS_STORAGE_KEY = 'esv_chats_v1';
 const BENCH_DVR_KEY = 'esv_bench_dvr_v1';
+const LAYOUT_MODE_STORAGE_KEY = 'esv_layout_mode';
 const BENCH_DVR_MAX = 16;
+
+type LayoutMode = 'auto' | 'edge' | 'standard';
 const MAX_IMAGE_EDGE = 1280;
 const DOC_EXT_RE = /\.(txt|md|json|csv|v|rs|ts|js|py|c|cu|h|sh|yml|yaml|toml|html|css)$/i;
 
@@ -448,7 +451,50 @@ function pushSpark(arr: number[], val: number): void {
 	}
 }
 
-// ---------- navigation tabs ----------
+// ---------- navigation tabs & layout mode ----------
+
+function readLayoutMode(): LayoutMode {
+	try {
+		const raw = localStorage.getItem(LAYOUT_MODE_STORAGE_KEY);
+		if (raw === 'edge' || raw === 'standard' || raw === 'auto') {
+			return raw;
+		}
+	} catch (_e) {
+		// storage blocked (private mode / sandbox)
+	}
+	return 'auto';
+}
+
+function applyLayoutMode(mode: LayoutMode, persist: boolean): void {
+	document.body.classList.toggle('layout-edge', mode === 'edge');
+	document.body.classList.toggle('layout-standard', mode === 'standard');
+	const btn = document.getElementById('layout_mode_btn') as HTMLButtonElement | null;
+	if (btn !== null) {
+		const label = mode === 'edge' ? 'Layout: Edge 32:9'
+			: mode === 'standard' ? 'Layout: Standard'
+			: 'Layout: Auto';
+		btn.textContent = label;
+		btn.dataset['layoutMode'] = mode;
+		btn.classList.toggle('primary', mode === 'edge');
+	}
+	if (persist) {
+		try {
+			localStorage.setItem(LAYOUT_MODE_STORAGE_KEY, mode);
+		} catch (_e) {
+			// storage blocked
+		}
+	}
+}
+
+function nextLayoutMode(cur: LayoutMode): LayoutMode {
+	if (cur === 'auto') {
+		return 'edge';
+	}
+	if (cur === 'edge') {
+		return 'standard';
+	}
+	return 'auto';
+}
 
 function switchTab(tabName: string): void {
 	const valid = ['overview', 'chat', 'settings', 'metrics', 'cluster'];
@@ -3337,6 +3383,18 @@ function wire(): void {
 	} catch (_e) { /* ignore */ }
 
 	// API Key
+	// Layout mode toggle (Auto / Edge 32:9 / Standard)
+	let curLayoutMode: LayoutMode = readLayoutMode();
+	applyLayoutMode(curLayoutMode, false);
+	const layoutBtn = document.getElementById('layout_mode_btn') as HTMLButtonElement | null;
+	if (layoutBtn !== null) {
+		layoutBtn.addEventListener('click', () => {
+			curLayoutMode = nextLayoutMode(curLayoutMode);
+			applyLayoutMode(curLayoutMode, true);
+			logLine('layout mode -> ' + curLayoutMode);
+		});
+	}
+
 	const keyInput = el<HTMLInputElement>('apikey');
 	keyInput.value = readStoredKey();
 	keyInput.addEventListener('change', () => {
