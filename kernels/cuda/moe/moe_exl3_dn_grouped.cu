@@ -187,6 +187,7 @@ void moe_dn_grouped_det_reduce_f32_kernel(
         }
         out_f32[(int64_t)r * hidden_dim + col] = sum;
     }
+    __syncthreads();
     es_internal::es_pdl_trigger_block();
 }
 
@@ -224,18 +225,25 @@ void moe_exl3_down_accum_grouped_kernel(
     constexpr int SH_OUT_STRIDE = 128 + 8;  // 136 floats (16B aligned)
     constexpr int TILE_U32 = 8 * bits;
 
-    constexpr int GROUP_SIZE_M = 8;
+    constexpr int GROUP_SIZE_M = (TM <= 16) ? 4 : 8;
+    constexpr int GROUP_SHIFT_M = (TM <= 16) ? 2 : 3;
     const int num_pid_n = (int)gridDim.x;
     const int num_pid_m = (int)gridDim.y;
     const int pid = (int)blockIdx.y * num_pid_n + (int)blockIdx.x;
-    const int num_pid_in_group = GROUP_SIZE_M * num_pid_n;
+    const int num_pid_in_group = num_pid_n << GROUP_SHIFT_M;
     const int group_id = pid / num_pid_in_group;
-    const int first_pid_m = group_id * GROUP_SIZE_M;
+    const int first_pid_m = group_id << GROUP_SHIFT_M;
     const int rem_m = num_pid_m - first_pid_m;
-    const int group_size_m = rem_m < GROUP_SIZE_M ? rem_m : GROUP_SIZE_M;
     const int local_pid = pid - first_pid_m * num_pid_n;
-    const int pid_m = first_pid_m + (local_pid % group_size_m);
-    const int pid_n = local_pid / group_size_m;
+    int pid_m, raw_pid_n;
+    if (rem_m >= GROUP_SIZE_M) {
+        pid_m = first_pid_m + (local_pid & (GROUP_SIZE_M - 1));
+        raw_pid_n = local_pid >> GROUP_SHIFT_M;
+    } else {
+        pid_m = first_pid_m + (local_pid % rem_m);
+        raw_pid_n = local_pid / rem_m;
+    }
+    const int pid_n = (group_id & 1) ? (num_pid_n - 1 - raw_pid_n) : raw_pid_n;
 
     int num_tiles = *d_num_tiles;
     if (pid_m >= num_tiles) return;
@@ -293,18 +301,28 @@ void moe_exl3_down_accum_grouped_kernel(
         float c0[MT][4] = {};
         [[maybe_unused]] float c1[MT][4] = {};
 
+        const int ld_col16 = (int)threadIdx.x & 15;
+        const int ld_m0 = (int)threadIdx.x >> 4;
+        [[maybe_unused]] const half* const ld_src_base =
+            (TM <= 16 && ld_m0 < len) ? (act_buf + (int64_t)sh_pair[ld_m0] * inter_dim + ld_col16 * 8) : nullptr;
+        [[maybe_unused]] const int ld_dst_off = ld_m0 * 16 + (ld_col16 ^ (ld_m0 & 7));
+
         auto issue_load_chunk = [&](int stg, int k0_load) {
             int clen = inter_dim - k0_load;
             if (clen > CHUNK_K) clen = CHUNK_K;
             int n_vec16 = clen >> 3;
             uint4* dst_stage = sh_stage + stg * (TM * 16);
-            int col16 = threadIdx.x & 15;
-            int m0 = threadIdx.x >> 4;
-            #pragma unroll
-            for (int m = m0; m < TM; m += 16) {
-                if (m < len && col16 < n_vec16) {
-                    const half* src = act_buf + (int64_t)sh_pair[m] * inter_dim + k0_load + col16 * 8;
-                    es_cp_async_cg_16(&dst_stage[m * 16 + (col16 ^ (m & 7))], src);
+            if constexpr (TM <= 16) {
+                if (ld_src_base != nullptr && ld_col16 < n_vec16) {
+                    es_cp_async_cg_16(&dst_stage[ld_dst_off], ld_src_base + k0_load);
+                }
+            } else {
+                #pragma unroll
+                for (int m = ld_m0; m < TM; m += 16) {
+                    if (m < len && ld_col16 < n_vec16) {
+                        const half* src = act_buf + (int64_t)sh_pair[m] * inter_dim + k0_load + ld_col16 * 8;
+                        es_cp_async_cg_16(&dst_stage[m * 16 + (ld_col16 ^ (m & 7))], src);
+                    }
                 }
             }
             es_cp_async_commit_group();
@@ -419,7 +437,7 @@ void moe_exl3_down_accum_grouped_kernel(
                     if constexpr (bits >= 1 && bits <= 4) {
                         const uint32_t* d_ptr = d_trellis + tile_off + lane;
                         uint32_t d_pf0 = 0u, d_pf1 = 0u;
-                        if constexpr (bits == 3) {
+                        if constexpr (bits == 3 || bits == 4) {
                             if (__builtin_expect(chunk_kt == 8, 1)) {
                                 [[maybe_unused]] const int swap_base_swz = (lane >> 3) ^ rs_swap_swz;
                                 [[maybe_unused]] const int rs_m16 = ((lane & 15) < len) ? (lane & 15) : 0;
@@ -443,14 +461,14 @@ void moe_exl3_down_accum_grouped_kernel(
                                     if constexpr (SWAP_AB) {
                                         uint32_t x0_0, x1_0, x0_1, x1_1;
                                         es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_x[rs_swap_row + ((tk * 2) ^ swap_base_swz)]);
-                                        es_dq_shfl<3, cb>(cur_d0, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_d0, lane, f0_0, f1_0);
                                         es_mma_m16n8k16(c0[0],
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[1]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[1]),
                                                         x0_0, x1_0);
-                                        es_dq_shfl<3, cb>(cur_d1, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_d1, lane, f0_0, f1_0);
                                         es_mma_m16n8k16(c0[0],
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[0]),
@@ -462,7 +480,7 @@ void moe_exl3_down_accum_grouped_kernel(
                                         const int x_idx1 = rs_m16_row + (((tk + 1) * 2) ^ m16_base_swz);
                                         uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
                                         es_ldmatrix_x4(a0, a1, a2, a3, &cur_x[x_idx0]);
-                                        es_dq_shfl<3, cb>(cur_d0, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_d0, lane, f0_0, f1_0);
                                         es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3,
                                                                  *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                                  *reinterpret_cast<const uint32_t*>(&f0_0[1]));
@@ -470,7 +488,7 @@ void moe_exl3_down_accum_grouped_kernel(
                                                                  *reinterpret_cast<const uint32_t*>(&f1_0[0]),
                                                                  *reinterpret_cast<const uint32_t*>(&f1_0[1]));
                                         es_ldmatrix_x4(a0, a1, a2, a3, &cur_x[x_idx1]);
-                                        es_dq_shfl<3, cb>(cur_d1, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_d1, lane, f0_0, f1_0);
                                         es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3,
                                                                 *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                                 *reinterpret_cast<const uint32_t*>(&f0_0[1]));
@@ -481,8 +499,8 @@ void moe_exl3_down_accum_grouped_kernel(
                                         es_mma_f16_flush(c1[0], d2, d3);
                                     } else {
                                         half2 f0_1[2], f1_1[2];
-                                        es_dq_shfl<3, cb>(cur_d0, lane, f0_0, f1_0);
-                                        es_dq_shfl<3, cb>(cur_d1, lane, f0_1, f1_1);
+                                        es_dq_shfl<bits, cb>(cur_d0, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_d1, lane, f0_1, f1_1);
                                         mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
                                                    *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
                                                    *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),

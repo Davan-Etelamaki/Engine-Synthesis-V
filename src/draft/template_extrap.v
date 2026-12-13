@@ -548,10 +548,10 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 			s_vals << chrono[ci].vals[s]
 		}
 		pr := predict_poly_progression(s_vals, tpl_max_future_periods)
-		if pr.detected {
-			slot_preds[s] = pr.predictions
-			slot_ok[s] = true
-			if pr.degree == 0 {
+		sp, sp_ok, sp_nc := predict_slot_with_shift_fallback(s_vals, pr, tpl_max_future_periods)
+		if sp_ok {
+			slot_preds[s], slot_ok[s] = sp, true
+			if !sp_nc {
 				const_slots++
 			} else {
 				has_nonconst = true
@@ -569,6 +569,7 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 			}
 		}
 	}
+	apply_svg_viewbox_grid_wrap(lines, k, period, chrono, dmap, mut slot_preds, slot_ok)
 	n_floats := last_blk.float_vals.len
 	mut float_preds := [][]i64{len: n_floats}
 	mut float_fracs := []int{len: n_floats}

@@ -2190,3 +2190,70 @@ fn test_2d_grid_single_token_quote_typo_recovery_and_prose_zero_fp() {
 	mut te_p := TemplateExtrapolator{}
 	assert te_p.propose(prose, &dmap, 63).draft.len == 0
 }
+
+fn test_template_extrap_svg_viewbox_row0_wrap() {
+	vocab := [
+		'<svg viewBox="', ' ', '">', '<rect x="', '" y="', '" width="', '" height="', '" />', '\n',
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+	]
+	dmap := build_digit_vocab_map_from_vocab_strs(vocab)
+	mut s2id := map[string]u32{}
+	for i, s in vocab {
+		s2id[s] = u32(i)
+	}
+	mut parts := ['<svg viewBox="', '0', ' ', '0', ' ', '1', '0', '0', '0', ' ', '8', '0', '0', '">', '\n']
+	for col in 0 .. 5 {
+		parts << ['<rect x="']
+		for ch in '${col * 100}' {
+			parts << ch.ascii_str()
+		}
+		parts << ['" y="', '0', '" width="', '9', '0', '" height="', '9', '0', '" />', '\n']
+	}
+	toks := encode_test_parts(parts, s2id)
+	te := TemplateExtrapolator{}
+	prop := te.propose(toks, &dmap, 255)
+	assert prop.source == 'template'
+	mut decoded := ''
+	for t in prop.draft {
+		decoded += vocab[int(t)]
+	}
+	assert decoded.contains('<rect x="900" y="0" width="90" height="90" />\n<rect x="0" y="100" width="90" height="90" />'), 'expected viewBox row-0 wrap, got: ${decoded}'
+}
+
+fn test_template_extrap_shifted_linear_recovery() {
+	vocab := [
+		'\tEntry{ id: ', ', port: ', ', weight: ', ' },', '\n',
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+	]
+	dmap := build_digit_vocab_map_from_vocab_strs(vocab)
+	mut s2id := map[string]u32{}
+	for i, s in vocab {
+		s2id[s] = u32(i)
+	}
+	ids := [20, 21, 22, 23, 24, 25, 23, 24]
+	mut parts := []string{}
+	for idx, id in ids {
+		parts << ['\tEntry{ id: ']
+		for ch in '${id}' {
+			parts << ch.ascii_str()
+		}
+		parts << [', port: ']
+		for ch in '${8020 + idx}' {
+			parts << ch.ascii_str()
+		}
+		parts << [', weight: ']
+		for ch in '${105 + idx * 5}' {
+			parts << ch.ascii_str()
+		}
+		parts << [' },', '\n']
+	}
+	toks := encode_test_parts(parts, s2id)
+	te := TemplateExtrapolator{}
+	prop := te.propose(toks, &dmap, 127)
+	assert prop.source == 'template'
+	mut decoded := ''
+	for t in prop.draft {
+		decoded += vocab[int(t)]
+	}
+	assert decoded.starts_with('\tEntry{ id: 25, port: 8028, weight: 145 },\n\tEntry{ id: 26, port: 8029, weight: 150 },'), 'expected shifted linear recovery to id 25/26, got: ${decoded}'
+}

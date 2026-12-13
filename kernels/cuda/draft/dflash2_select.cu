@@ -72,6 +72,32 @@ __device__ __forceinline__ void update_tail_stats(
     }
 }
 
+template <int kNumWarps>
+__device__ __forceinline__ void block_reduce_sum2_tid0(
+    float v1, float v2, float* s_buf1, float* s_buf2, float& out1, float& out2)
+{
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    v1 = warp_reduce_sum(v1);
+    v2 = warp_reduce_sum(v2);
+    if (lane == 0) {
+        s_buf1[warp] = v1;
+        s_buf2[warp] = v2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float w1 = (lane < kNumWarps) ? s_buf1[lane] : 0.0f;
+        float w2 = (lane < kNumWarps) ? s_buf2[lane] : 0.0f;
+        w1 = warp_reduce_sum(w1);
+        w2 = warp_reduce_sum(w2);
+        if (lane == 0) {
+            out1 = w1;
+            out2 = w2;
+        }
+    }
+}
+
 __device__ __forceinline__ bool is_better_cand(float va, int32_t ia, float vb, int32_t ib) {
     return (va > vb) || (va == vb && ia < ib);
 }
@@ -260,6 +286,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
     __shared__ float   s_topk_val[kDFlash2MaxTopK];
     __shared__ int32_t s_topk_idx[kDFlash2MaxTopK];
     __shared__ float   s_reduce[kNumWarps];
+    __shared__ float   s_reduce2[kNumWarps];
     __shared__ int32_t s_valid_cnt;
 
     if (b < bsz && p_idx < n_draft && chunk < kDFlash2SelectChunks) {
@@ -434,8 +461,8 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
                 scaled_sum1 = t_sum1 * sc;
                 scaled_sum2 = t_sum2 * (sc * sc);
             }
-            const float chunk_sum1 = block_reduce_sum<kNumWarps>(scaled_sum1, s_reduce);
-            const float chunk_sum2 = block_reduce_sum<kNumWarps>(scaled_sum2, s_reduce);
+            float chunk_sum1 = 0.0f, chunk_sum2 = 0.0f;
+            block_reduce_sum2_tid0<kNumWarps>(scaled_sum1, scaled_sum2, s_reduce, s_reduce2, chunk_sum1, chunk_sum2);
 
             if (tid < eff_k) {
                 out_c->vals[tid] = s_topk_val[tid];
@@ -482,6 +509,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_merge_sta
     __shared__ float   s_topk_val[kDFlash2MaxTopK];
     __shared__ int32_t s_topk_idx[kDFlash2MaxTopK];
     __shared__ float   s_reduce[kNumWarps];
+    __shared__ float   s_reduce2[kNumWarps];
     __shared__ int32_t s_global_cnt;
 
     if (b < bsz && p_idx < n_draft) {
@@ -605,10 +633,11 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_merge_sta
             scaled_sum1 = t_sum1 * sc;
             scaled_sum2 = t_sum2 * (sc * sc);
         }
-        const float total_tail_sum1 = block_reduce_sum<kNumWarps>(scaled_sum1, s_reduce);
-        const float total_tail_sum2 = block_reduce_sum<kNumWarps>(scaled_sum2, s_reduce);
+        float total_tail_sum1 = 0.0f, total_tail_sum2 = 0.0f;
+        block_reduce_sum2_tid0<kNumWarps>(
+            scaled_sum1, scaled_sum2, s_reduce, s_reduce2, total_tail_sum1, total_tail_sum2);
 
-        // All reads from chunks[0..31] completed before block_reduce_sum's trailing __syncthreads().
+        // All reads from chunks[0..31] completed before block_reduce_sum2_tid0's __syncthreads().
         if (tid < eff_k) {
             chunks[0].vals[tid] = s_topk_val[tid];
             const int32_t c = s_topk_idx[tid];
@@ -1188,23 +1217,21 @@ __global__ __launch_bounds__(256, 4) void dflash2_draft_lm_head_32k_f16_kernel(
                     if (pos == 0) ws_nxt = __half2float(s_row[g_nxt]);
                 }
 
-                const bool g_valid = (g_cur < num_groups);
-                #pragma unroll
-                for (int r = 0; r < ROW_TILE; ++r) {
-                    if (r >= r_cnt) break;
-                    int32_t dp = 0;
-                    if (g_valid) {
-                        const int4 xv = reinterpret_cast<const int4*>(&sh_xq[r * k_words + g_cur * 32])[pos];
-                        dp = __dp4a(wv_cur.x, xv.x, dp);
+                if (g_cur < num_groups) {
+                    #pragma unroll
+                    for (int r = 0; r < ROW_TILE; ++r) {
+                        const int re = (r < r_cnt) ? r : (r_cnt - 1);
+                        const int4 xv = reinterpret_cast<const int4*>(&sh_xq[re * k_words + g_cur * 32])[pos];
+                        int32_t dp = __dp4a(wv_cur.x, xv.x, 0);
                         dp = __dp4a(wv_cur.y, xv.y, dp);
                         dp = __dp4a(wv_cur.z, xv.z, dp);
                         dp = __dp4a(wv_cur.w, xv.w, dp);
-                    }
-                    dp += __shfl_xor_sync(0xffffffffu, dp, 1);
-                    dp += __shfl_xor_sync(0xffffffffu, dp, 2);
-                    dp += __shfl_xor_sync(0xffffffffu, dp, 4);
-                    if (pos == 0 && g_valid) {
-                        acc[r] = fmaf((float)dp, ws_cur * sh_xs[r * num_groups + g_cur], acc[r]);
+                        dp += __shfl_xor_sync(0xffffffffu, dp, 1);
+                        dp += __shfl_xor_sync(0xffffffffu, dp, 2);
+                        dp += __shfl_xor_sync(0xffffffffu, dp, 4);
+                        if (pos == 0) {
+                            acc[r] = fmaf((float)dp, ws_cur * sh_xs[re * num_groups + g_cur], acc[r]);
+                        }
                     }
                 }
 

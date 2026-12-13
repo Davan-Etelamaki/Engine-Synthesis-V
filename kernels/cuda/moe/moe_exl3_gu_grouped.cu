@@ -274,6 +274,7 @@ void moe_group_fused_1cta_kernel(
             __syncthreads();
         }
     }
+    __syncthreads();
     es_internal::es_pdl_trigger_block();
 }
 
@@ -309,7 +310,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     constexpr int SH_OUT_STRIDE = 128 + 8;  // 136 floats (16B aligned)
     constexpr int TILE_U32 = 8 * bits;
 
-    constexpr int GROUP_SIZE_M = 8;
+    constexpr int GROUP_SIZE_M = (TM <= 16) ? 4 : 8;
     const int num_pid_n = (int)gridDim.x;
     const int num_pid_m = (int)gridDim.y;
     const int pid = (int)blockIdx.y * num_pid_n + (int)blockIdx.x;
@@ -609,7 +610,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                         const uint32_t* g_ptr = g_trellis + tile_off + lane;
                         const uint32_t* u_ptr = u_trellis + tile_off + lane;
                         uint32_t g_pf0 = 0u, g_pf1 = 0u, u_pf0 = 0u, u_pf1 = 0u;
-                        if constexpr (bits == 3 && (TM == 8 || TM == 16)) {
+                        if constexpr ((bits == 3 || bits == 4) && (TM == 8 || TM == 16)) {
                             if (__builtin_expect(chunk_kt == 8, 1)) {
                                 if constexpr (SWAP_AB) {
                                     const int swap_base_swz = (lane >> 3) ^ rs_swap_swz;
@@ -636,14 +637,14 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                         const int x_idx = rs_swap_row + ((tk * 2) ^ swap_base_swz);
                                         uint32_t x0_0, x1_0, x0_1, x1_1;
                                         es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_xg[x_idx]);
-                                        es_dq_shfl<3, cb>(cur_g0, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_g0, lane, f0_0, f1_0);
                                         es_mma_m16n8k16(cg0[0],
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[1]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[1]),
                                                         x0_0, x1_0);
-                                        es_dq_shfl<3, cb>(cur_g1, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_g1, lane, f0_0, f1_0);
                                         es_mma_m16n8k16(cg0[0],
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[0]),
@@ -653,14 +654,14 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                         if (cur_xu != cur_xg) {
                                             es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_xu[x_idx]);
                                         }
-                                        es_dq_shfl<3, cb>(cur_u0, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_u0, lane, f0_0, f1_0);
                                         es_mma_m16n8k16(cu0[0],
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[1]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[1]),
                                                         x0_0, x1_0);
-                                        es_dq_shfl<3, cb>(cur_u1, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(cur_u1, lane, f0_0, f1_0);
                                         es_mma_m16n8k16(cu0[0],
                                                         *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                         *reinterpret_cast<const uint32_t*>(&f1_0[0]),
@@ -687,7 +688,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                         const int x_idx1 = rs_m16_row + (((tk + 1) * 2) ^ m16_base_swz);
                                         uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
                                         es_ldmatrix_x4(a0, a1, a2, a3, &cur_xg[x_idx0]);
-                                        es_dq_shfl<3, cb>(g_pf0, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(g_pf0, lane, f0_0, f1_0);
                                         es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3,
                                                                  *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                                  *reinterpret_cast<const uint32_t*>(&f0_0[1]));
@@ -695,7 +696,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                                                  *reinterpret_cast<const uint32_t*>(&f1_0[0]),
                                                                  *reinterpret_cast<const uint32_t*>(&f1_0[1]));
                                         es_ldmatrix_x4(a0, a1, a2, a3, &cur_xg[x_idx1]);
-                                        es_dq_shfl<3, cb>(g_pf1, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(g_pf1, lane, f0_0, f1_0);
                                         es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3,
                                                                 *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                                 *reinterpret_cast<const uint32_t*>(&f0_0[1]));
@@ -715,7 +716,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                         }
 
                                         es_ldmatrix_x4(a0, a1, a2, a3, &cur_xu[x_idx0]);
-                                        es_dq_shfl<3, cb>(u_pf0, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(u_pf0, lane, f0_0, f1_0);
                                         es_mma_m16n8k16_f16_zero(d0, d1, a0, a1, a2, a3,
                                                                  *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                                  *reinterpret_cast<const uint32_t*>(&f0_0[1]));
@@ -723,7 +724,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                                                  *reinterpret_cast<const uint32_t*>(&f1_0[0]),
                                                                  *reinterpret_cast<const uint32_t*>(&f1_0[1]));
                                         es_ldmatrix_x4(a0, a1, a2, a3, &cur_xu[x_idx1]);
-                                        es_dq_shfl<3, cb>(u_pf1, lane, f0_0, f1_0);
+                                        es_dq_shfl<bits, cb>(u_pf1, lane, f0_0, f1_0);
                                         es_mma_m16n8k16_f16_acc(d0, d1, a0, a1, a2, a3,
                                                                 *reinterpret_cast<const uint32_t*>(&f0_0[0]),
                                                                 *reinterpret_cast<const uint32_t*>(&f0_0[1]));

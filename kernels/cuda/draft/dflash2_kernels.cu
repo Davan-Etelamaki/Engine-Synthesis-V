@@ -353,6 +353,26 @@ __device__ __forceinline__ void dflash2_mma_m16n8k16_bf16(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ void dflash2_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr)
+{
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(addr));
+}
+
+__device__ __forceinline__ void dflash2_ldmatrix_x2_trans(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr)
+{
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(addr));
+}
+
 __device__ __forceinline__ float dflash2_quad_reduce_max(float v) {
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
     v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
@@ -639,23 +659,18 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
                 }
                 __syncthreads();
 
-                // S = Q @ K^T via mma.m16n8k16 (2 N-tiles of 8 -> 16x16 scores)
+                // S = Q @ K^T via ldmatrix.x4 + mma.m16n8k16 (2 N-tiles of 8 -> 16x16 scores)
                 float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const int ld_row = lane & 15;
+                const int ld_col_off = (lane >> 4) * 8;
                 #pragma unroll
                 for (int ks = 0; ks < K_STEPS; ++ks) {
-                    const int k0 = ks * 16 + tlg * 2;
-                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_q[gid][k0]);
-                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_q[gid + 8][k0]);
-                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_q[gid][k0 + 8]);
-                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_q[gid + 8][k0 + 8]);
-
-                    const uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_k[gid][k0]);
-                    const uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_k[gid][k0 + 8]);
+                    const int k_col = ks * 16 + ld_col_off;
+                    uint32_t a0, a1, a2, a3, b00, b10, b01, b11;
+                    dflash2_ldmatrix_x4(a0, a1, a2, a3, &s_q[ld_row][k_col]);
+                    dflash2_ldmatrix_x4(b00, b10, b01, b11, &s_k[ld_row][k_col]);
                     dflash2_mma_m16n8k16_bf16(s0, a0, a1, a2, a3, b00, b01);
-
-                    const uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_k[gid + 8][k0]);
-                    const uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_k[gid + 8][k0 + 8]);
                     dflash2_mma_m16n8k16_bf16(s1, a0, a1, a2, a3, b10, b11);
                 }
 
@@ -674,7 +689,7 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
                     s1[3] = (c3 < tile_n) ? (s1[3] * scale_log2) : -INFINITY;
                 }
 
-                // Online base-2 softmax via ex2.approx.f32
+                // Online base-2 softmax via ex2.approx.f32 (ex2(-inf) == 0.0f)
                 const float tile_m_lo = dflash2_quad_reduce_max(fmaxf(fmaxf(s0[0], s0[1]), fmaxf(s1[0], s1[1])));
                 const float tile_m_hi = dflash2_quad_reduce_max(fmaxf(fmaxf(s0[2], s0[3]), fmaxf(s1[2], s1[3])));
                 const float m_lo_new = fmaxf(m_lo, tile_m_lo);
@@ -682,15 +697,16 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
                 const float alpha_lo = (m_lo == -INFINITY) ? 0.0f : dflash2_ex2_approx(m_lo - m_lo_new);
                 const float alpha_hi = (m_hi == -INFINITY) ? 0.0f : dflash2_ex2_approx(m_hi - m_hi_new);
 
-                const bool full = (tile_n == 16);
-                const float p00 = (full || s0[0] != -INFINITY) ? dflash2_ex2_approx(s0[0] - m_lo_new) : 0.0f;
-                const float p01 = (full || s0[1] != -INFINITY) ? dflash2_ex2_approx(s0[1] - m_lo_new) : 0.0f;
-                const float p10 = (full || s1[0] != -INFINITY) ? dflash2_ex2_approx(s1[0] - m_lo_new) : 0.0f;
-                const float p11 = (full || s1[1] != -INFINITY) ? dflash2_ex2_approx(s1[1] - m_lo_new) : 0.0f;
-                const float p02 = (full || s0[2] != -INFINITY) ? dflash2_ex2_approx(s0[2] - m_hi_new) : 0.0f;
-                const float p03 = (full || s0[3] != -INFINITY) ? dflash2_ex2_approx(s0[3] - m_hi_new) : 0.0f;
-                const float p12 = (full || s1[2] != -INFINITY) ? dflash2_ex2_approx(s1[2] - m_hi_new) : 0.0f;
-                const float p13 = (full || s1[3] != -INFINITY) ? dflash2_ex2_approx(s1[3] - m_hi_new) : 0.0f;
+                const float m_lo_sub = (m_lo_new == -INFINITY) ? 0.0f : m_lo_new;
+                const float m_hi_sub = (m_hi_new == -INFINITY) ? 0.0f : m_hi_new;
+                const float p00 = dflash2_ex2_approx(s0[0] - m_lo_sub);
+                const float p01 = dflash2_ex2_approx(s0[1] - m_lo_sub);
+                const float p10 = dflash2_ex2_approx(s1[0] - m_lo_sub);
+                const float p11 = dflash2_ex2_approx(s1[1] - m_lo_sub);
+                const float p02 = dflash2_ex2_approx(s0[2] - m_hi_sub);
+                const float p03 = dflash2_ex2_approx(s0[3] - m_hi_sub);
+                const float p12 = dflash2_ex2_approx(s1[2] - m_hi_sub);
+                const float p13 = dflash2_ex2_approx(s1[3] - m_hi_sub);
 
                 l_lo = l_lo * alpha_lo + dflash2_quad_reduce_sum((p00 + p01) + (p10 + p11));
                 l_hi = l_hi * alpha_hi + dflash2_quad_reduce_sum((p02 + p03) + (p12 + p13));
@@ -702,7 +718,7 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
                 const uint32_t pa2 = dflash2_pack_f32x2_bf16(p10, p11);
                 const uint32_t pa3 = dflash2_pack_f32x2_bf16(p12, p13);
 
-                // Rescale O_acc and accumulate P @ V via mma.m16n8k16 for this warp's HD/4 columns
+                // Rescale O_acc and accumulate P @ V via ldmatrix.x2.trans + mma.m16n8k16
                 #pragma unroll
                 for (int j = 0; j < O_TILES_PER_WARP; ++j) {
                     o_acc[j][0] *= alpha_lo;
@@ -710,9 +726,8 @@ __global__ __launch_bounds__(kDFlash2AttnThreads, 4) void dflash2_bidir_sliding_
                     o_acc[j][2] *= alpha_hi;
                     o_acc[j][3] *= alpha_hi;
 
-                    const int col_v = warp_d0 + j * 8 + gid;
-                    const uint32_t vb0 = dflash2_pack_bf16x2(s_v[c0][col_v], s_v[c1][col_v]);
-                    const uint32_t vb1 = dflash2_pack_bf16x2(s_v[c2][col_v], s_v[c3][col_v]);
+                    uint32_t vb0, vb1;
+                    dflash2_ldmatrix_x2_trans(vb0, vb1, &s_v[ld_row][warp_d0 + j * 8]);
                     dflash2_mma_m16n8k16_bf16(o_acc[j], pa0, pa1, pa2, pa3, vb0, vb1);
                 }
 

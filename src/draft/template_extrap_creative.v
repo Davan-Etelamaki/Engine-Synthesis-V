@@ -746,3 +746,79 @@ fn evaluate_creative_blocks(tokens []u32, lines [][]u32, cur_partial []u32, dmap
 	}
 	return TemplateProposal{}
 }
+
+// Recover a linear slot progression after a single-line counter reset/glitch when the
+// trailing step matches a majority of adjacent differences in the observed window.
+fn predict_slot_with_shift_fallback(s_vals []i64, pr PolyProgressionResult, count int) ([]i64, bool, bool) {
+	if pr.detected {
+		return pr.predictions, true, pr.degree != 0
+	}
+	k := s_vals.len
+	if k < 4 {
+		return []i64{}, false, false
+	}
+	d_tail := s_vals[k - 1] - s_vals[k - 2]
+	if d_tail == 0 || d_tail < -1000 || d_tail > 1000 {
+		return []i64{}, false, false
+	}
+	mut same := 0
+	for i := 0; i + 1 < k; i++ {
+		if s_vals[i + 1] - s_vals[i] == d_tail {
+			same++
+		}
+	}
+	if same * 2 < k {
+		return []i64{}, false, false
+	}
+	mut preds := []i64{cap: count}
+	mut cur := s_vals[k - 1]
+	for _ in 0 .. count {
+		cur += d_tail
+		preds << cur
+	}
+	return preds, true, true
+}
+
+// Wrap row-0 SVG grid coordinates (x advancing, y constant) using an earlier
+// viewBox="0 0 W H" header when W and H are exact multiples of the x step.
+fn apply_svg_viewbox_grid_wrap(lines [][]u32, k int, period int, chrono []ParsedTemplateBlock, dmap &DigitVocabMap, mut slot_preds [][]i64, slot_ok []bool) {
+	if period != 1 || k < 2 || slot_ok.len < 2 || !slot_ok[0] || !slot_ok[1] {
+		return
+	}
+	if slot_preds[0].len < 2 || slot_preds[1].len < 2 {
+		return
+	}
+	dx := slot_preds[0][1] - slot_preds[0][0]
+	dy := slot_preds[1][1] - slot_preds[1][0]
+	if dx <= 0 || dy != 0 {
+		return
+	}
+	x0 := chrono[0].vals[0]
+	y0 := chrono[0].vals[1]
+	if x0 < 0 || x0 >= dx || y0 < 0 || y0 >= dx {
+		return
+	}
+	hdr_end := lines.len - k
+	for hi := hdr_end - 1; hi >= 0; hi-- {
+		hb := decompose_template_block(lines[hi], dmap)
+		if hb.vals.len != 4 || hb.vals[0] != 0 || hb.vals[1] != 0 {
+			continue
+		}
+		vw := hb.vals[2]
+		vh := hb.vals[3]
+		if vw < 2 * dx || vh < 2 * dx || vw % dx != 0 || vh % dx != 0 {
+			continue
+		}
+		cols := int(vw / dx)
+		rows := int(vh / dx)
+		if cols < 2 || cols > 64 || rows < 2 || rows > 64 || k >= cols {
+			continue
+		}
+		for fi in 0 .. slot_preds[0].len {
+			idx := k + fi
+			slot_preds[0][fi] = x0 + i64(idx % cols) * dx
+			slot_preds[1][fi] = y0 + i64(idx / cols) * dx
+		}
+		return
+	}
+}
