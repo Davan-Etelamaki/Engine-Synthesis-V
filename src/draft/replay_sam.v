@@ -612,7 +612,17 @@ pub fn (mut s ReplaySAM) match_sticky_follow(recent []u32, max_draft int) Suffix
 		}
 		if hit_pos >= 0 {
 			s.follow_streak++
-			burst := if max_draft >= 511 {
+			burst := if max_draft >= 1023 {
+				if s.follow_streak >= 4 {
+					1023
+				} else if s.follow_streak == 3 {
+					511
+				} else if s.follow_streak == 2 {
+					255
+				} else {
+					63
+				}
+			} else if max_draft >= 511 {
 				if s.follow_streak >= 3 {
 					511
 				} else if s.follow_streak == 2 {

@@ -216,12 +216,10 @@ fn leading_match_len(a []u32, b []u32) int {
 	return n
 }
 
-fn fast_template_ramp_width(cur int, max_tokens int) int {
-	if max_tokens < 1 {
-		return 0
-	}
-	next_w := if cur < 63 { 63 } else if cur < 255 { 255 } else if cur < 511 { 511 } else { 1023 }
+fn exp_copy_window_double(cur int, max_tokens int) int {
+	if max_tokens < 1 { return 0 }
 	lim := if max_tokens > 1023 { 1023 } else { max_tokens }
+	next_w := if cur < 63 { 63 } else if cur < 255 { 255 } else { cur * 2 + 1 }
 	return if next_w < lim { next_w } else { lim }
 }
 
@@ -270,22 +268,24 @@ pub fn (mut te TemplateExtrapolator) observe(proposed int, accepted int, max_tok
 	}
 	te.total_proposed += u64(proposed)
 	te.total_accepted += u64(accepted)
-	if (accepted >= 4 && accepted * 5 >= proposed * 3) || accepted >= 127 {
+	if accepted == proposed {
 		te.streak++
-		if accepted == proposed && proposed >= 48 {
-			target := if proposed >= 255 { 1023 } else { 511 }
-			te.cap = if max_tokens > target { target } else { max_tokens }
+		if proposed >= 255 {
+			te.cap = exp_copy_window_double(proposed, max_tokens)
+		} else if proposed >= 48 {
+			te.cap = if max_tokens > 511 { 511 } else { max_tokens }
 		} else {
-			te.cap = fast_template_ramp_width(te.cap, max_tokens)
+			te.cap = exp_copy_window_double(te.cap, if max_tokens > 511 { 511 } else { max_tokens })
 		}
+	} else if proposed > 511 {
+		te.streak = if accepted >= 63 { 1 } else { 0 }
+		te.cap = if accepted >= 63 { (if max_tokens < 255 { max_tokens } else { 255 }) } else { 63 }
+	} else if (accepted >= 4 && accepted * 5 >= proposed * 3) || accepted >= 127 {
+		te.streak++
+		te.cap = exp_copy_window_double(te.cap, if max_tokens > 511 { 511 } else { max_tokens })
 	} else if accepted < 63 && (accepted < 4 || accepted * 5 < proposed * 2) {
-		if te.streak >= 2 && accepted >= 32 {
-			te.streak = 1
-			te.cap = if max_tokens < 255 { max_tokens } else { 255 }
-		} else {
-			te.streak = 0
-			te.cap = 63
-		}
+		te.streak = if te.streak >= 2 && accepted >= 32 { 1 } else { 0 }
+		te.cap = if te.streak == 1 { (if max_tokens < 255 { max_tokens } else { 255 }) } else { 63 }
 	}
 }
 

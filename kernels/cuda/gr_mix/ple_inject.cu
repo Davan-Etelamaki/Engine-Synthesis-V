@@ -4,6 +4,17 @@ namespace {
 
 static __device__ int g_ple_slot_mode = 0;
 static __device__ int g_ple_slot0 = 0;
+constexpr size_t PLE_INJECT_STATIC_MAX_ELEMS = 16u * 4u * 4096u;
+static __device__ __align__(16) float g_ple_inject_gn[PLE_INJECT_STATIC_MAX_ELEMS];
+
+static float* ple_inject_static_gn_ptr() {
+    void* ptr = nullptr;
+    if (cudaGetSymbolAddress(&ptr, g_ple_inject_gn) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    return reinterpret_cast<float*>(ptr);
+}
 
 __device__ __forceinline__ float ple_silu_f(float x) {
     return __fdividef(x, 1.0f + __expf(-x));
@@ -996,11 +1007,18 @@ static es_status_t es_ple_inject_impl(
     bool has_conv_state_dep = (conv1d_w != nullptr && conv_k > 0 && conv_state != nullptr && win > 0);
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
-    if (has_conv_state_dep && rows >= 8 && !gr_stream_is_capturing(cu_stream)) {
-        size_t gn_bytes = (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim * sizeof(float);
-        GrWorkspace& ws = gr_workspace();
-        std::lock_guard<std::mutex> lock(ws.mu);
-        float* gn_buf = reinterpret_cast<float*>(gr_ensure_workspace_locked(ws, gn_bytes, cu_stream));
+    if (has_conv_state_dep && rows >= 2) {
+        size_t gn_elems = (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim;
+        size_t gn_bytes = gn_elems * sizeof(float);
+        float* gn_buf = nullptr;
+        if (gn_elems <= PLE_INJECT_STATIC_MAX_ELEMS) {
+            gn_buf = ple_inject_static_gn_ptr();
+        }
+        if (!gn_buf) {
+            GrWorkspace& ws = gr_workspace();
+            std::lock_guard<std::mutex> lock(ws.mu);
+            gn_buf = reinterpret_cast<float*>(gr_ensure_workspace_locked(ws, gn_bytes, cu_stream));
+        }
         if (gn_buf) {
             dim3 par_grid((unsigned)hc_mult, (unsigned)rows, 1u);
             if (launch_kernel_pdl(

@@ -165,3 +165,76 @@ fn test_replay_sam_sticky_follow_appended_stream() {
 	assert sam.follow_streak == 1
 	assert sam.follow_pos == 48
 }
+
+fn test_prob_deciles_and_staircut_merged_tree() {
+	mut pd := new_prob_deciles()
+	// Prior midpoint for bin 8 (~0.85)
+	p0 := pd.calibrate(f32(0.85))
+	assert p0 > f32(0.8) && p0 < f32(0.9)
+	// Observe 20 rejections in bin 8 -> calibrated hit rate drops sharply
+	for _ in 0 .. 20 {
+		pd.observe(f32(0.85), false)
+	}
+	assert pd.calibrate(f32(0.85)) < f32(0.25)
+
+	// Fresh deciles for merged DFlash2-spine + sibling + suffix admission
+	pd2 := new_prob_deciles()
+	plan := staircut_admit_merged_tree(
+		[u32(10), 11, 12],
+		[f32(0.95), 0.85, 0.75],
+		[u32(20), 21],
+		[i32(0), 1],
+		[f32(0.45), 0.05],
+		[u32(30), 31],
+		f32(0.85),
+		&pd2,
+		f32(0.08),
+		15,
+	)
+	// Spine (3) + high-EV sibling (1) + suffix chain (2) = 6 nodes; low-EV 0.05 sibling rejected
+	assert plan.tokens.len == 6
+	assert plan.tokens[0] == u32(10)
+	assert plan.tokens[3] == u32(20)
+	assert plan.tokens[4] == u32(30)
+	assert plan.ev > f32(1.0)
+}
+
+fn test_template_extrap_tensorfold_exp_doubling_and_reset() {
+	mut te := TemplateExtrapolator{
+		cap: 63
+	}
+	// 100% accept ramps cleanly and doubles 255 -> 511 -> 1023
+	te.observe(63, 63, 1023)
+	assert te.cap == 511 && te.streak == 1
+	te.observe(255, 255, 1023)
+	assert te.cap == 511 && te.streak == 2
+	te.observe(511, 511, 1023)
+	assert te.cap == 1023 && te.streak == 3
+	// Mismatch on 1023 (acc=755) must NOT stay at 1023: clamps to 255
+	te.observe(1023, 755, 1023)
+	assert te.cap == 255 && te.streak == 1
+	// Small mismatch resets cleanly to 63
+	te.observe(255, 17, 1023)
+	assert te.cap == 63 && te.streak == 0
+}
+
+fn test_replay_sam_sticky_follow_1023_burst() {
+	mut sam := new_replay_sam(4096)
+	mut corpus := []u32{cap: 2500}
+	for i in 0 .. 2500 {
+		corpus << u32(5000 + i)
+	}
+	sam.ingest(corpus)
+	// Seed follow_pos at 20 -> streak 1
+	m1 := sam.match_sticky_follow(corpus[16..20], 1023)
+	assert m1.draft.len == 63 && sam.follow_streak == 1
+	// streak 2 -> 255
+	m2 := sam.match_sticky_follow(corpus[79..83], 1023)
+	assert m2.draft.len == 255 && sam.follow_streak == 2
+	// streak 3 -> 511
+	m3 := sam.match_sticky_follow(corpus[334..338], 1023)
+	assert m3.draft.len == 511 && sam.follow_streak == 3
+	// streak 4 -> 1023
+	m4 := sam.match_sticky_follow(corpus[845..849], 1023)
+	assert m4.draft.len == 1023 && sam.follow_streak == 4
+}

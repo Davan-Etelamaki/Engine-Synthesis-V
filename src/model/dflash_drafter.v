@@ -3,6 +3,7 @@ module model
 import cognition
 import contracts
 import cuda
+import draft
 import json2
 import loader
 import os
@@ -139,6 +140,7 @@ pub mut:
 	active            bool
 	loaded            bool
 	gpu_ready         bool
+	prob_deciles      draft.ProbDeciles = draft.new_prob_deciles()
 	weight_ptrs       map[string]voidptr
 	pinned_ptrs       map[string]voidptr
 	target_layer_slot map[int]int
@@ -1369,17 +1371,16 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	if n < 0 { n = 0 }
 	if n > eff_max { n = eff_max }
 	min_spine := if d.cfg.block_size < n { d.cfg.block_size } else { n }
+	mut toks := []u32{len: n, init: u32(h_toks[index])}
+	mut parents := []i32{len: n, init: h_parents[index]}
+	mut scores := []f32{len: n, init: h_scores[index]}
 	if n >= 3 {
-		pruned := choose_tree_count(h_scores[..n], dflash_tree_row_cost)
-		n = if pruned < min_spine { min_spine } else { pruned }
-	}
-	mut toks := []u32{cap: n}
-	mut parents := []i32{cap: n}
-	mut scores := []f32{cap: n}
-	for i in 0 .. n {
-		toks << u32(h_toks[i])
-		parents << h_parents[i]
-		scores << h_scores[i]
+		plan := draft.staircut_admit_merged_tree(toks[..min_spine], scores[..min_spine], toks[min_spine..], parents[min_spine..], scores[min_spine..], []u32{}, f32(0.0), &d.prob_deciles, dflash_tree_row_cost, n)
+		pruned := if plan.tokens.len >= min_spine { plan.tokens.len } else { choose_tree_count(scores[..n], dflash_tree_row_cost) }
+		n = if pruned < min_spine { min_spine } else if pruned > n { n } else { pruned }
+		toks = toks[..n]
+		parents = parents[..n]
+		scores = scores[..n]
 	}
 	us := f64(time.sys_mono_now() - t0) / 1000.0
 	d.last_draft_us = us

@@ -41,6 +41,7 @@ pub mut:
 	capture_buf             DrafterCaptureBuffer
 	mtp_vocab_map           MtpVocabPruneMap
 	suffix_policy           SuffixPolicy
+	prob_deciles            ProbDeciles
 }
 
 pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) SpeculationController {
@@ -83,6 +84,7 @@ pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) Specula
 		jacobi_width:       new_draft_width_controller(2, w, if w >= 4 { 4 } else { w })
 		capture_buf:        new_drafter_capture_buffer(1024)
 		suffix_policy:      new_suffix_policy()
+		prob_deciles:       new_prob_deciles()
 	}
 }
 
@@ -459,4 +461,133 @@ pub fn (sc &SpeculationController) should_select_suffix(match_len int, suffix_wi
 // Updates the empirical 5-bucket Beta-geometric survival model from a verified suffix step.
 pub fn (mut sc SpeculationController) observe_suffix(match_len int, proposed int, accepted int) {
 	sc.suffix_policy.observe(match_len, proposed, accepted)
+}
+
+// Online 10-bin probability decile hit-rate calibrator (TandemEngine StairCut / ProbDeciles).
+pub struct ProbDeciles {
+pub mut:
+	hits  [10]f32
+	total [10]f32
+	decay f32 = 0.995
+}
+
+pub fn new_prob_deciles() ProbDeciles {
+	mut pd := ProbDeciles{}
+	for i in 0 .. 10 {
+		pd.total[i] = f32(4.0)
+		pd.hits[i] = f32(4.0) * (f32(i) + 0.5) / f32(10.0)
+	}
+	return pd
+}
+
+fn prob_decile_bin(p f32) int {
+	if p <= 0.0 {
+		return 0
+	}
+	if p >= 1.0 {
+		return 9
+	}
+	b := int(p * f32(10.0))
+	return if b < 0 { 0 } else if b > 9 { 9 } else { b }
+}
+
+pub fn (mut pd ProbDeciles) observe(raw_p f32, accepted bool) {
+	b := prob_decile_bin(raw_p)
+	pd.total[b] = pd.total[b] * pd.decay + f32(1.0)
+	pd.hits[b] = pd.hits[b] * pd.decay + if accepted { f32(1.0) } else { f32(0.0) }
+}
+
+pub fn (pd &ProbDeciles) calibrate(raw_p f32) f32 {
+	b := prob_decile_bin(raw_p)
+	if pd.total[b] <= f32(1e-6) {
+		return if raw_p < 0.0 { f32(0.0) } else if raw_p > 1.0 { f32(1.0) } else { raw_p }
+	}
+	cal := pd.hits[b] / pd.total[b]
+	return if cal < 0.0 { f32(0.0) } else if cal > 1.0 { f32(1.0) } else { cal }
+}
+
+pub struct MergedTreePlan {
+pub:
+	tokens  []u32
+	parents []i32
+	probs   []f32
+	ev      f32
+}
+
+// TandemEngine StairCut merged tree admission: combines DFlash2 spine, sibling branches,
+// and suffix/template continuation using ProbDeciles-calibrated expected value per verify row.
+pub fn staircut_admit_merged_tree(spine_toks []u32, spine_probs []f32, sib_toks []u32, sib_parents []i32, sib_probs []f32, suffix_toks []u32, suffix_prob f32, pd &ProbDeciles, row_cost f32, max_nodes int) MergedTreePlan {
+	if max_nodes <= 0 || spine_toks.len == 0 {
+		return MergedTreePlan{}
+	}
+	cost := if row_cost < 0.0 { f32(0.0) } else { row_cost }
+	mut toks := []u32{cap: max_nodes}
+	mut parents := []i32{cap: max_nodes}
+	mut probs := []f32{cap: max_nodes}
+	mut cum_q := f32(0.0)
+	// 1. Always admit spine root + calibrated spine chain up to max_nodes.
+	spine_lim := if spine_toks.len < max_nodes { spine_toks.len } else { max_nodes }
+	for i in 0 .. spine_lim {
+		raw_p := if i < spine_probs.len { spine_probs[i] } else { f32(0.5) }
+		q := pd.calibrate(raw_p)
+		if i > 0 {
+			cur_ev := (f32(1.0) + cum_q) / (f32(1.0) + cost * f32(toks.len - 1))
+			next_ev := (f32(1.0) + cum_q + q) / (f32(1.0) + cost * f32(toks.len))
+			if next_ev < cur_ev {
+				break
+			}
+		}
+		toks << spine_toks[i]
+		parents << if i == 0 { i32(-1) } else { i32(i - 1) }
+		probs << q
+		cum_q += q
+	}
+	// 2. Admit calibrated sibling branches when they improve StairCut EV.
+	for i in 0 .. sib_toks.len {
+		if toks.len >= max_nodes {
+			break
+		}
+		par := if i < sib_parents.len { sib_parents[i] } else { i32(0) }
+		if par < 0 || int(par) >= toks.len {
+			continue
+		}
+		raw_p := if i < sib_probs.len { sib_probs[i] } else { f32(0.25) }
+		q := pd.calibrate(raw_p)
+		cur_ev := (f32(1.0) + cum_q) / (f32(1.0) + cost * f32(toks.len - 1))
+		next_ev := (f32(1.0) + cum_q + q) / (f32(1.0) + cost * f32(toks.len))
+		if next_ev > cur_ev {
+			toks << sib_toks[i]
+			parents << par
+			probs << q
+			cum_q += q
+		}
+	}
+	// 3. Admit suffix/template continuation branch chained off root when it improves EV.
+	if suffix_toks.len > 0 && toks.len < max_nodes {
+		mut par := i32(0)
+		mut q_chain := pd.calibrate(suffix_prob)
+		for st in suffix_toks {
+			if toks.len >= max_nodes {
+				break
+			}
+			cur_ev := (f32(1.0) + cum_q) / (f32(1.0) + cost * f32(toks.len - 1))
+			next_ev := (f32(1.0) + cum_q + q_chain) / (f32(1.0) + cost * f32(toks.len))
+			if next_ev <= cur_ev {
+				break
+			}
+			toks << st
+			parents << par
+			probs << q_chain
+			cum_q += q_chain
+			par = i32(toks.len - 1)
+			q_chain *= f32(0.95)
+		}
+	}
+	final_ev := if toks.len > 0 { (f32(1.0) + cum_q) / (f32(1.0) + cost * f32(toks.len - 1)) } else { f32(0.0) }
+	return MergedTreePlan{
+		tokens:  toks
+		parents: parents
+		probs:   probs
+		ev:      final_ev
+	}
 }
