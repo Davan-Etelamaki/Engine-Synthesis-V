@@ -938,12 +938,18 @@ mut:
 	tc_param_idx                int
 	tc_cur_key                  string
 	tc_args_sb                  strings.Builder = strings.new_builder(128)
+	coal_phase_key              string
+	coal_kind                   string
+	coal_id                     string
+	coal_idx                    int
+	coal_sb                     strings.Builder = strings.new_builder(256)
+	coal_last_ns                i64
+	coal_phase_emits            int
 }
 
 fn (mut st ResponsesStreamState) emit(send_event fn (string, string) bool, ev_type string, body_fields string) bool {
-	if !st.write_ok {
-		return false
-	}
+	if !st.write_ok { return false }
+	if st.coal_sb.len > 0 && !st.flush_delta(send_event) { return false }
 	sn := st.seq_num
 	st.seq_num++
 	payload := '{"type":${jstr(ev_type)},"sequence_number":${sn},${body_fields}}'
@@ -954,63 +960,79 @@ fn (mut st ResponsesStreamState) emit(send_event fn (string, string) bool, ev_ty
 	return true
 }
 
+fn (mut st ResponsesStreamState) flush_delta(send_event fn (string, string) bool) bool {
+	if st.coal_sb.len == 0 { return true }
+	kind, id, idx := st.coal_kind, st.coal_id, st.coal_idx
+	chunk := st.coal_sb.str()
+	st.coal_sb = strings.new_builder(256)
+	st.coal_kind = ''
+	st.coal_last_ns = time.now().unix_nano()
+	return st.emit_delta_now(send_event, kind, id, idx, chunk)
+}
+
+fn (mut st ResponsesStreamState) emit_delta_now(send_event fn (string, string) bool, kind string, id string, idx int, chunk string) bool {
+	return match kind {
+		'reasoning' {
+			st.emit(send_event, 'response.reasoning_summary_text.delta', '"item_id":${jstr(id)},"output_index":${idx},"summary_index":0,"delta":${jstr(chunk)}')
+				&& st.emit(send_event, 'response.reasoning_text.delta', '"item_id":${jstr(id)},"output_index":${idx},"content_index":0,"delta":${jstr(chunk)}')
+		}
+		'content' { st.emit(send_event, 'response.output_text.delta', '"item_id":${jstr(id)},"output_index":${idx},"content_index":0,"delta":${jstr(chunk)}') }
+		'fc_args' { st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(id)},"output_index":${idx},"delta":${jstr(chunk)}') }
+		'ctc_input' { st.emit(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(id)},"output_index":${idx},"delta":${jstr(chunk)}') }
+		else { true }
+	}
+}
+
+fn (mut st ResponsesStreamState) emit_delta(send_event fn (string, string) bool, kind string, id string, idx int, text string) bool {
+	if text.len == 0 { return true }
+	phase_key := '${kind}:${id}'
+	if phase_key != st.coal_phase_key {
+		if !st.flush_delta(send_event) { return false }
+		st.coal_phase_key = phase_key
+		st.coal_phase_emits = 1
+		st.coal_last_ns = time.now().unix_nano()
+		return st.emit_delta_now(send_event, kind, id, idx, text)
+	}
+	if st.coal_phase_emits < 3 {
+		st.coal_phase_emits++
+		st.coal_last_ns = time.now().unix_nano()
+		return st.emit_delta_now(send_event, kind, id, idx, text)
+	}
+	st.coal_kind, st.coal_id, st.coal_idx = kind, id, idx
+	st.coal_sb.write_string(text)
+	if st.coal_sb.len >= 256 || (time.now().unix_nano() - st.coal_last_ns) >= 33_000_000 {
+		return st.flush_delta(send_event)
+	}
+	return true
+}
+
 fn (mut st ResponsesStreamState) close_active_item(send_event fn (string, string) bool, item_status string) bool {
 	if st.active_type == 'reasoning' {
-		txt := st.active_sb.str()
-		idx := st.output_index
-		aid := st.active_id
-		if !st.emit(send_event, 'response.reasoning_summary_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"text":${jstr(txt)}') {
-			return false
-		}
-		if !st.emit(send_event, 'response.reasoning_summary_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"part":{"type":"summary_text","text":${jstr(txt)}}') {
-			return false
-		}
-		if !st.emit(send_event, 'response.reasoning_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"text":${jstr(txt)}') {
-			return false
-		}
-		if !st.emit(send_event, 'response.content_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"part":{"type":"reasoning_text","text":${jstr(txt)}}') {
-			return false
-		}
-		enc_c := if st.include_encrypted_reasoning && txt.len > 0 {
-			sign_compaction_summary(st.compaction_secret, txt)
-		} else {
-			''
-		}
+		txt, idx, aid := st.active_sb.str(), st.output_index, st.active_id
+		if !st.emit(send_event, 'response.reasoning_summary_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"text":${jstr(txt)}') { return false }
+		if !st.emit(send_event, 'response.reasoning_summary_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"summary_index":0,"part":{"type":"summary_text","text":${jstr(txt)}}') { return false }
+		if !st.emit(send_event, 'response.reasoning_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"text":${jstr(txt)}') { return false }
+		if !st.emit(send_event, 'response.content_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"part":{"type":"reasoning_text","text":${jstr(txt)}}') { return false }
+		enc_c := if st.include_encrypted_reasoning && txt.len > 0 { sign_compaction_summary(st.compaction_secret, txt) } else { '' }
 		item_json := resp_reasoning_item_json_enc(aid, item_status, txt, enc_c)
-		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(aid)},"output_index":${idx},"item":${item_json}') {
-			return false
-		}
+		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(aid)},"output_index":${idx},"item":${item_json}') { return false }
 		st.completed_items << item_json
 		st.output_index++
-		st.active_type = ''
-		st.active_id = ''
-		st.active_sb = strings.new_builder(128)
+		st.active_type, st.active_id, st.active_sb = '', '', strings.new_builder(128)
 		return true
 	}
 	if st.active_type == 'message' {
-		txt := st.active_sb.str()
-		idx := st.output_index
-		aid := st.active_id
-		if !st.emit(send_event, 'response.output_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"text":${jstr(txt)}') {
-			return false
-		}
-		if !st.emit(send_event, 'response.content_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":${jstr(txt)},"annotations":[]}') {
-			return false
-		}
+		txt, idx, aid := st.active_sb.str(), st.output_index, st.active_id
+		if !st.emit(send_event, 'response.output_text.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"text":${jstr(txt)}') { return false }
+		if !st.emit(send_event, 'response.content_part.done', '"item_id":${jstr(aid)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":${jstr(txt)},"annotations":[]}') { return false }
 		item_json := resp_item_json(aid, item_status, txt)
-		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(aid)},"output_index":${idx},"item":${item_json}') {
-			return false
-		}
+		if !st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(aid)},"output_index":${idx},"item":${item_json}') { return false }
 		st.completed_items << item_json
 		st.output_index++
-		st.active_type = ''
-		st.active_id = ''
-		st.active_sb = strings.new_builder(128)
+		st.active_type, st.active_id, st.active_sb = '', '', strings.new_builder(128)
 		return true
 	}
-	if st.tc_streaming {
-		return st.close_active_tool_item(send_event, item_status)
-	}
+	if st.tc_streaming { return st.close_active_tool_item(send_event, item_status) }
 	return true
 }
 
@@ -1060,12 +1082,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			}
 			st.active_sb.write_string(d.reasoning)
 			st.reasoning_sb.write_string(d.reasoning)
-			if !st.emit(send_event, 'response.reasoning_summary_text.delta', '"item_id":${jstr(st.active_id)},"output_index":${st.output_index},"summary_index":0,"delta":${jstr(d.reasoning)}') {
-				return false
-			}
-			if !st.emit(send_event, 'response.reasoning_text.delta', '"item_id":${jstr(st.active_id)},"output_index":${st.output_index},"content_index":0,"delta":${jstr(d.reasoning)}') {
-				return false
-			}
+			if !st.emit_delta(send_event, 'reasoning', st.active_id, st.output_index, d.reasoning) { return false }
 		}
 		if d.content.len > 0 && !(st.active_type != 'message' && d.content.trim_space().len == 0) {
 			if st.active_type != 'message' {
@@ -1089,9 +1106,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			}
 			st.active_sb.write_string(d.content)
 			st.text_sb.write_string(d.content)
-			if !st.emit(send_event, 'response.output_text.delta', '"item_id":${jstr(st.active_id)},"output_index":${st.output_index},"content_index":0,"delta":${jstr(d.content)}') {
-				return false
-			}
+			if !st.emit_delta(send_event, 'content', st.active_id, st.output_index, d.content) { return false }
 		}
 		if td := d.tool_call_delta {
 			if prep.tool_choice_none || (!prep.parallel_tool_calls && st.tool_calls.len >= 1) {
@@ -1122,21 +1137,15 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 					}
 				} else {
 					st.tc_args_sb.write_u8(`{`)
-					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(item_id)},"call_id":${jstr(call_id)},"name":${jstr(td.name)},"arguments":"","status":"in_progress"}') {
-						return false
-					}
-					if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(item_id)},"output_index":${idx},"delta":"{"') {
-						return false
-					}
+					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(item_id)},"call_id":${jstr(call_id)},"name":${jstr(td.name)},"arguments":"","status":"in_progress"}') { return false }
+					if !st.emit_delta(send_event, 'fc_args', item_id, idx, '{') { return false }
 				}
 			}
 			if st.tc_streaming && td.arg_key.len > 0 && td.arg_delta.len > 0 {
 				idx := st.output_index
 				if st.tc_is_custom {
 					st.tc_args_sb.write_string(td.arg_delta)
-					if !st.emit(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"delta":${jstr(td.arg_delta)}') {
-						return false
-					}
+					if !st.emit_delta(send_event, 'ctc_input', st.tc_id, idx, td.arg_delta) { return false }
 				} else {
 					mut frag := ''
 					if td.arg_key != st.tc_cur_key {
@@ -1151,9 +1160,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 					}
 					if frag.len > 0 {
 						st.tc_args_sb.write_string(frag)
-						if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(st.tc_id)},"output_index":${idx},"delta":${jstr(frag)}') {
-							return false
-						}
+						if !st.emit_delta(send_event, 'fc_args', st.tc_id, idx, frag) { return false }
 					}
 				}
 			}
@@ -1210,9 +1217,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				fc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('fc') }
 				if was_streaming {
 					close_frag := if st.tc_cur_key.len > 0 { '"}' } else { '}' }
-					if !st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(fc_id)},"output_index":${idx},"delta":${jstr(close_frag)}') {
-						return false
-					}
+					if !st.emit_delta(send_event, 'fc_args', fc_id, idx, close_frag) { return false }
 				} else {
 					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(fc_id)},"call_id":${jstr(call_id)},"name":${jstr(rep.name)},"arguments":"","status":"in_progress"}') {
 						return false

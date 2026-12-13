@@ -731,3 +731,78 @@ fn test_r8_w1_input_utf8_leave_out_images_and_truncation_auto() {
 	assert pruned[1].content.ends_with('_TAIL_MARKER')
 	assert pruned[1].content.contains('...[truncated ')
 }
+
+fn test_r19_w1_responses_sse_delta_coalescing() {
+	mut st := ResponsesStreamState{}
+	mut ev_box := &SseEmitState{}
+	send_ev := fn [mut ev_box] (ev_type string, payload string) bool {
+		ev_box.text_sb.write_string('${ev_type}|${payload}\n')
+		return true
+	}
+	drain := fn [mut ev_box] () []string {
+		s := ev_box.text_sb.str().trim_space()
+		return if s.len == 0 { []string{} } else { s.split('\n') }
+	}
+
+	// 1. First 3 reasoning tokens flush immediately (0ms TTFT overhead + instant responsiveness).
+	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, 'think0')
+	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, 'think1')
+	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, 'think2')
+	mut evs := drain()
+	assert evs.len == 6
+	assert evs[0].starts_with('response.reasoning_summary_text.delta|')
+	assert evs[1].starts_with('response.reasoning_text.delta|')
+	assert evs[0].contains('"delta":"think0"')
+
+	// 2. Rapid subsequent reasoning deltas coalesce (<33ms, <256B).
+	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' a')
+	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' b')
+	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' c')
+	assert drain().len == 0 // still buffered
+
+	// 3. 33ms timer expiry flushes coalesced reasoning chunk.
+	st.coal_last_ns -= 35_000_000
+	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' d')
+	evs = drain()
+	assert evs.len == 2
+	assert evs[0].contains('"delta":" a b c d"')
+	assert evs[1].contains('"delta":" a b c d"')
+
+	// 4. Phase transition (reasoning -> content) flushes buffered reasoning before emitting first content token immediately.
+	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' tail')
+	assert drain().len == 0 // buffered
+	assert st.emit_delta(send_ev, 'content', 'msg_1', 1, 'Hi')
+	evs = drain()
+	assert evs.len == 3 // +2 reasoning flush, +1 immediate content first token
+	assert evs[0].contains('"delta":" tail"')
+	assert evs[2].starts_with('response.output_text.delta|')
+	assert evs[2].contains('"delta":"Hi"')
+
+	// Finish 3-delta content warmup, then verify 256-byte threshold flushes rapid content deltas.
+	assert st.emit_delta(send_ev, 'content', 'msg_1', 1, '!')
+	assert st.emit_delta(send_ev, 'content', 'msg_1', 1, ' ')
+	assert drain().len == 2
+	for _ in 0 .. 10 {
+		assert st.emit_delta(send_ev, 'content', 'msg_1', 1, '0123456789abcdef0123456789') // 26B each -> 260B at 10th
+	}
+	evs = drain()
+	assert evs.len == 1
+	assert evs[0].starts_with('response.output_text.delta|')
+
+	// 6. Tool call arg deltas: first 3 immediate, rapid deltas coalesced, non-delta emit flushes before .done.
+	assert st.emit_delta(send_ev, 'fc_args', 'fc_1', 2, '{')
+	assert st.emit_delta(send_ev, 'fc_args', 'fc_1', 2, '"a":1,')
+	assert st.emit_delta(send_ev, 'fc_args', 'fc_1', 2, '"b":')
+	evs = drain()
+	assert evs.len == 3
+	assert evs[0].starts_with('response.function_call_arguments.delta|')
+	assert st.emit_delta(send_ev, 'fc_args', 'fc_1', 2, '"v1"')
+	assert st.emit_delta(send_ev, 'fc_args', 'fc_1', 2, '}')
+	assert drain().len == 0 // buffered
+	assert st.emit(send_ev, 'response.function_call_arguments.done', '"item_id":"fc_1","output_index":2,"arguments":"{\\"a\\":1,\\"b\\":\\"v1\\"}"')
+	evs = drain()
+	assert evs.len == 2
+	assert evs[0].starts_with('response.function_call_arguments.delta|')
+	assert evs[0].contains('v1')
+	assert evs[1].starts_with('response.function_call_arguments.done|')
+}

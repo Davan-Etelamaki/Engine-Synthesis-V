@@ -220,9 +220,9 @@ fn test_template_extrap_bandit_observe_ramp_and_reset() {
 	p0 := te_live.try_propose_over_replay(toks, &dmap, []u32{}, []u32{}, false, 0, 511)
 	assert p0.len == 63
 	te_live.observe(p0.len, p0.len, 511)
-	assert te_live.streak == 1 && te_live.cap == 255
+	assert te_live.streak == 1 && te_live.cap == 511
 	p1 := te_live.try_propose_over_replay(toks, &dmap, []u32{}, []u32{}, false, 0, 511)
-	assert p1.len == 255
+	assert p1.len == 511
 	te_live.observe(p1.len, p1.len, 511)
 	assert te_live.streak == 2 && te_live.cap == 511
 	p2 := te_live.try_propose_over_replay(toks, &dmap, []u32{}, []u32{}, false, 0, 511)
@@ -1380,4 +1380,175 @@ fn test_template_extrap_r17_fresh_10x8_grid_svg_partial_wrap_and_ramp() {
 	assert te.hits >= 4 && te.hits <= 6
 	assert total_hits <= 8
 	assert te.total_accepted > u64(full.len * 85 / 100)
+}
+
+fn test_template_extrap_r19_short_mtp_grid_html_cards_and_prose_guard() {
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): ' '
+		u32(30): '<'
+		u32(31): 'svg'
+		u32(32): ' viewBox'
+		u32(33): '="'
+		u32(34): '">\n'
+		u32(35): 'rect'
+		u32(36): ' x'
+		u32(37): '"'
+		u32(38): ' y'
+		u32(39): ' width'
+		u32(40): ' height'
+		u32(41): ' fill'
+		u32(42): '="#'
+		u32(43): 'f'
+		u32(44): 'e'
+		u32(45): ' />\n'
+		u32(50): '<div'
+		u32(51): ' class="card" id="card-'
+		u32(52): '"><h3>Metric '
+		u32(53): '</h3><p class="val">'
+		u32(54): '</p><span class="delta">+'
+		u32(55): '%</span></div>\n'
+		u32(60): 'The'
+		u32(61): ' quick'
+		u32(62): ' brown'
+		u32(63): ' fox'
+		u32(64): ' jumps'
+		u32(65): ' over'
+		u32(66): ' the'
+		u32(67): ' lazy'
+		u32(68): ' dog.'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready
+
+	// 1. 10x8 SVG grid with realistic short MTP (3 tokens) + SAM fallback: total hits <= 8.
+	mut grid := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ', '1000', ' ',
+		'800', '">\n'], s2id)
+	for idx in 0 .. 59 {
+		x := (idx % 10) * 100
+		y := (idx / 10) * 100
+		grid << encode_test_parts(['<', 'rect', ' x', '="', '${x}', '"', ' y', '="', '${y}', '"',
+			' width', '="', '90', '"', ' height', '="', '90', '"', ' fill', '="#', '4', 'f',
+			'4', '6', 'e', '5', '"', ' />\n'], s2id)
+	}
+	mut te_g := TemplateExtrapolator{}
+	mut sam_g := new_replay_sam(8192)
+	mut sam_g_hits := u64(0)
+	mut pos := 12
+	sam_g.ingest(grid[..pos])
+	for pos < grid.len {
+		rem := grid.len - pos
+		mtp_len := if rem < 3 { rem } else { 3 }
+		mtp_cand := grid[pos..pos + mtp_len].clone()
+		sm := sam_g.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te_g.try_propose_over_replay(grid[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < grid.len && tpl_draft[acc] == grid[pos + acc] {
+				acc++
+			}
+			te_g.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= grid.len { acc + 1 } else { grid.len - pos }
+			for k in 0 .. step {
+				sam_g.extend(grid[pos + k])
+			}
+			pos += step
+		} else if used_replay {
+			sam_g_hits++
+			mut acc := 0
+			for acc < sm.draft.len && pos + acc < grid.len && sm.draft[acc] == grid[pos + acc] {
+				acc++
+			}
+			step := if pos + acc + 1 <= grid.len { acc + 1 } else { grid.len - pos }
+			for k in 0 .. step {
+				sam_g.extend(grid[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= grid.len { mtp_len } else { grid.len - pos }
+			for k in 0 .. step {
+				sam_g.extend(grid[pos + k])
+			}
+			pos += step
+		}
+	}
+	assert te_g.hits + sam_g_hits <= 8
+	assert te_g.total_accepted > u64(grid.len * 85 / 100)
+
+	// 2. HTML 40 cards with realistic short MTP (3 tokens) + full-block ramp 63->511: hits <= 4.
+	mut cards := []u32{}
+	for i in 1 .. 44 {
+		val := 90 + i * 10
+		cards << encode_test_parts(['<div', ' class="card" id="card-', '${i}', '"><h3>Metric ',
+			'${i}', '</h3><p class="val">', '${val}', '</p><span class="delta">+', '${i}',
+			'%</span></div>\n'], s2id)
+	}
+	mut te_c := TemplateExtrapolator{}
+	mut sam_c := new_replay_sam(8192)
+	mut sam_c_hits := u64(0)
+	pos = 0
+	for pos < cards.len {
+		rem := cards.len - pos
+		mtp_len := if rem < 3 { rem } else { 3 }
+		mtp_cand := cards[pos..pos + mtp_len].clone()
+		sm := sam_c.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te_c.try_propose_over_replay(cards[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < cards.len && tpl_draft[acc] == cards[pos + acc] {
+				acc++
+			}
+			te_c.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= cards.len { acc + 1 } else { cards.len - pos }
+			for k in 0 .. step {
+				sam_c.extend(cards[pos + k])
+			}
+			pos += step
+		} else if used_replay {
+			sam_c_hits++
+			mut acc := 0
+			for acc < sm.draft.len && pos + acc < cards.len && sm.draft[acc] == cards[pos + acc] {
+				acc++
+			}
+			step := if pos + acc + 1 <= cards.len { acc + 1 } else { cards.len - pos }
+			for k in 0 .. step {
+				sam_c.extend(cards[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= cards.len { mtp_len } else { cards.len - pos }
+			for k in 0 .. step {
+				sam_c.extend(cards[pos + k])
+			}
+			pos += step
+		}
+	}
+	assert te_c.hits + sam_c_hits <= 4
+	assert te_c.total_accepted > u64(cards.len * 85 / 100)
+
+	// 3. English prose zero-FP guard (both propose and try_propose_over_replay).
+	prose := encode_test_parts(['The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the',
+		' lazy', ' dog.', '\n', 'The', ' lazy', ' dog.', ' jumps', ' over', ' the', ' quick',
+		' brown', ' fox', '\n', 'The', ' quick'], s2id)
+	mut te_p := TemplateExtrapolator{}
+	assert te_p.propose(prose, &dmap, 63).draft.len == 0
+	assert te_p.try_propose_over_replay(prose, &dmap, prose[..3], prose[..8], true, 0, 511).len == 0
 }

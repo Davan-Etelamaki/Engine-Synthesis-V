@@ -64,8 +64,8 @@ void moe_group_fused_1cta_kernel(
     constexpr int EPT = MOE_MAX_EXPERTS / 256;
     __shared__ int32_t sh_counts[MOE_MAX_EXPERTS];
     __shared__ int32_t sh_write_pos[MOE_MAX_EXPERTS];
-    __shared__ int32_t sh_pair_sum[256];
-    __shared__ int32_t sh_tile_sum[256];
+    __shared__ int32_t sh_pair_sum[8];
+    __shared__ int32_t sh_tile_sum[8];
     __shared__ int32_t sh_eid[256];
 
     const int tid = (int)threadIdx.x;
@@ -612,39 +612,31 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     const size_t slice_stride = (size_t)ntiles * TILE_U32;
 
                     if constexpr (bits >= 1 && bits <= 4) {
-                        constexpr bool USE_L2_EF = (bits >= 4 && TM <= 32);
-                        [[maybe_unused]] const uint64_t l2_pol = USE_L2_EF ? es_evict_first_policy() : 0ULL;
-                        auto load_trellis = [&](const uint32_t* p) -> uint32_t {
-                            if constexpr (bits < 4) return __ldg(p);
-                            else if constexpr (USE_L2_EF) return es_ld_evict_first_u32(p, l2_pol);
-                            else return __ldcs(p);
-                        };
                         [[maybe_unused]] const int rs_swap = ((lane & 7) < len) ? (lane & 7) : 0;
                         [[maybe_unused]] const int rs_swap_row = rs_swap * 16;
                         [[maybe_unused]] const int rs_swap_swz = rs_swap & 7;
+                        const uint32_t* g_ptr = g_trellis + tile_off + lane;
+                        const uint32_t* u_ptr = u_trellis + tile_off + lane;
                         uint32_t g_pf0 = 0u, g_pf1 = 0u, u_pf0 = 0u, u_pf1 = 0u;
                         if (lane_in) {
-                            g_pf0 = load_trellis(g_trellis + tile_off + lane);
-                            u_pf0 = load_trellis(u_trellis + tile_off + lane);
-                        }
-                        if (chunk_kt > 1) {
-                            if (lane_in) {
-                                g_pf1 = load_trellis(g_trellis + tile_off + slice_stride + lane);
-                                u_pf1 = load_trellis(u_trellis + tile_off + slice_stride + lane);
+                            g_pf0 = __ldg(g_ptr);
+                            u_pf0 = __ldg(u_ptr);
+                            if (chunk_kt > 1) {
+                                g_pf1 = __ldg(g_ptr + slice_stride);
+                                u_pf1 = __ldg(u_ptr + slice_stride);
                             }
                         }
                         for (int tk = 0; tk < chunk_kt; tk += 2) {
                             uint32_t cur_g0 = g_pf0, cur_g1 = g_pf1, cur_u0 = u_pf0, cur_u1 = u_pf1;
                             if (tk + 2 < chunk_kt) {
-                                size_t off2 = tile_off + (size_t)(tk + 2) * slice_stride;
+                                g_ptr += 2 * slice_stride;
+                                u_ptr += 2 * slice_stride;
                                 if (lane_in) {
-                                    g_pf0 = load_trellis(g_trellis + off2 + lane);
-                                    u_pf0 = load_trellis(u_trellis + off2 + lane);
-                                }
-                                if (tk + 3 < chunk_kt) {
-                                    if (lane_in) {
-                                        g_pf1 = load_trellis(g_trellis + off2 + slice_stride + lane);
-                                        u_pf1 = load_trellis(u_trellis + off2 + slice_stride + lane);
+                                    g_pf0 = __ldg(g_ptr);
+                                    u_pf0 = __ldg(u_ptr);
+                                    if (tk + 3 < chunk_kt) {
+                                        g_pf1 = __ldg(g_ptr + slice_stride);
+                                        u_pf1 = __ldg(u_ptr + slice_stride);
                                     }
                                 }
                             }
@@ -714,19 +706,13 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                             }
                         }
                     } else if constexpr (bits == 5) {
-                        constexpr bool USE_L2_EF = (TM <= 32);
-                        [[maybe_unused]] const uint64_t l2_pol = USE_L2_EF ? es_evict_first_policy() : 0ULL;
-                        auto load5 = [&](const uint32_t* p) -> uint32_t {
-                            if constexpr (USE_L2_EF) return es_ld_evict_first_u32(p, l2_pol);
-                            else return __ldcs(p);
-                        };
                         for (int tk = 0; tk < chunk_kt; tk += 2) {
                             size_t off0 = tile_off + (size_t)tk * slice_stride;
                             half2 f0_0[2], f1_0[2], f0_1[2], f1_1[2];
                             if (tk + 1 < chunk_kt) {
                                 size_t off1 = off0 + slice_stride;
-                                uint32_t lo0 = load5(g_trellis + off0 + lane), hi0 = (lane < 8) ? load5(g_trellis + off0 + 32 + lane) : 0u;
-                                uint32_t lo1 = load5(g_trellis + off1 + lane), hi1 = (lane < 8) ? load5(g_trellis + off1 + 32 + lane) : 0u;
+                                uint32_t lo0 = __ldg(g_trellis + off0 + lane), hi0 = (lane < 8) ? __ldg(g_trellis + off0 + 32 + lane) : 0u;
+                                uint32_t lo1 = __ldg(g_trellis + off1 + lane), hi1 = (lane < 8) ? __ldg(g_trellis + off1 + 32 + lane) : 0u;
                                 es_dq5_shfl<cb>(lo0, hi0, lane, f0_0, f1_0);
                                 es_dq5_shfl<cb>(lo1, hi1, lane, f0_1, f1_1);
                                 mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
@@ -734,8 +720,8 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                            *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
                                            *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
                                            cur_xg, tk, cg0, cg1);
-                                lo0 = load5(u_trellis + off0 + lane); hi0 = (lane < 8) ? load5(u_trellis + off0 + 32 + lane) : 0u;
-                                lo1 = load5(u_trellis + off1 + lane); hi1 = (lane < 8) ? load5(u_trellis + off1 + 32 + lane) : 0u;
+                                lo0 = __ldg(u_trellis + off0 + lane); hi0 = (lane < 8) ? __ldg(u_trellis + off0 + 32 + lane) : 0u;
+                                lo1 = __ldg(u_trellis + off1 + lane); hi1 = (lane < 8) ? __ldg(u_trellis + off1 + 32 + lane) : 0u;
                                 es_dq5_shfl<cb>(lo0, hi0, lane, f0_0, f1_0);
                                 es_dq5_shfl<cb>(lo1, hi1, lane, f0_1, f1_1);
                                 mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
@@ -744,12 +730,12 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                            *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
                                            cur_xu, tk, cu0, cu1);
                             } else {
-                                uint32_t lo0 = load5(g_trellis + off0 + lane), hi0 = (lane < 8) ? load5(g_trellis + off0 + 32 + lane) : 0u;
+                                uint32_t lo0 = __ldg(g_trellis + off0 + lane), hi0 = (lane < 8) ? __ldg(g_trellis + off0 + 32 + lane) : 0u;
                                 es_dq5_shfl<cb>(lo0, hi0, lane, f0_0, f1_0);
                                 mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
                                            *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
                                            cur_xg, tk, cg0, cg1);
-                                lo0 = load5(u_trellis + off0 + lane); hi0 = (lane < 8) ? load5(u_trellis + off0 + 32 + lane) : 0u;
+                                lo0 = __ldg(u_trellis + off0 + lane); hi0 = (lane < 8) ? __ldg(u_trellis + off0 + 32 + lane) : 0u;
                                 es_dq5_shfl<cb>(lo0, hi0, lane, f0_0, f1_0);
                                 mma_mt_k16(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
                                            *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),

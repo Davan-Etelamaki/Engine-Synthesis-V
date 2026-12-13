@@ -5,8 +5,16 @@
 namespace {
 
 __device__ __forceinline__ int gr_dp4a_i4(int4 a, int4 b, int acc = 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    int acc0 = __dp4a(a.x, b.x, acc);
+    int acc1 = __dp4a(a.y, b.y, 0);
+    acc0 = __dp4a(a.z, b.z, acc0);
+    acc1 = __dp4a(a.w, b.w, acc1);
+    return acc0 + acc1;
+#else
     acc = __dp4a(a.x, b.x, acc); acc = __dp4a(a.y, b.y, acc);
     acc = __dp4a(a.z, b.z, acc); return __dp4a(a.w, b.w, acc);
+#endif
 }
 
 __device__ __forceinline__ float gr_dot_f16x8(uint4 a, uint4 b, float acc) {
@@ -18,8 +26,9 @@ __device__ __forceinline__ float gr_dot_f16x8(uint4 a, uint4 b, float acc) {
     float2 b1 = __half22float2(*reinterpret_cast<const half2*>(&b.y));
     float2 b2 = __half22float2(*reinterpret_cast<const half2*>(&b.z));
     float2 b3 = __half22float2(*reinterpret_cast<const half2*>(&b.w));
-    return fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, fmaf(a1.x, b1.x, fmaf(a1.y, b1.y,
-           fmaf(a2.x, b2.x, fmaf(a2.y, b2.y, fmaf(a3.x, b3.x, fmaf(a3.y, b3.y, acc))))))));
+    float acc0 = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, fmaf(a2.x, b2.x, fmaf(a2.y, b2.y, acc))));
+    float acc1 = fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, fmaf(a3.x, b3.x, a3.y * b3.y)));
+    return acc0 + acc1;
 }
 
 __device__ __forceinline__ void gr_load_apply8(
@@ -1226,6 +1235,7 @@ __global__ void gr_exact_inject_f16_from_streams_kernel(
     const int lane = tid & 31;
     const int64_t k_dim = (int64_t)hc_mult * hidden_dim;
     const float* s_row = streams_f32 + (int64_t)r * k_dim;
+    gr_pdl_wait();
     gr_compute_rmr(s_row, sh_rmr, sh_warps, hidden_dim, hc_mult, rms_eps);
 
     const float inv_hc = 1.0f / (float)hc_mult;
@@ -1251,6 +1261,7 @@ __global__ void gr_exact_inject_f16_from_streams_kernel(
             post_out[(int64_t)r * hc_mult + o] = __fdividef(2.0f, 1.0f + __expf(-scaled));
         }
     }
+    gr_pdl_trigger();
 }
 
 // PDL-preserving zero-barrier Launch 1 for decode/verify (rows = 1..16, hc_mult == GR_INT8_SPLIT_K,
@@ -1330,10 +1341,6 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_apply_norm_down_int8_pdl_
         }
     }
 
-    gr_pdl_wait();
-
-    // Single-pass Apply + RMSNorm + INT8 quant into sh_s_i8 / sh_s_sc (and sh_s_f16 when EXACT_INJECT_F16).
-    // streams_f32 is read-only here (committed race-free in Launch 2 after gr_pdl_wait()).
     const int64_t h_off = (int64_t)h * hidden_dim;
     const int64_t offset = (int64_t)r * k_dim + h_off;
     const float* s_ptr = streams_f32 + offset;
@@ -1342,12 +1349,16 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_apply_norm_down_int8_pdl_
     const bool vec4_s = ((reinterpret_cast<uintptr_t>(s_ptr) & 15) == 0);
     const bool vec8_sub = ((reinterpret_cast<uintptr_t>(sub_ptr) & 15) == 0);
     const bool vec8_nw = (!nw_ptr || ((reinterpret_cast<uintptr_t>(nw_ptr) & 15) == 0));
-
-    const float pw = __ldg(prev_post_f32 + (int64_t)r * hc_mult + h);
     const int half_warp = tid >> 4;
     const int hlane = tid & 15;
     const bool valid_g = (half_warp < g_per_h);
     const int d8_idx = (half_warp << 4) + hlane;
+
+    gr_pdl_wait();
+
+    // Single-pass Apply + RMSNorm + INT8 quant into sh_s_i8 / sh_s_sc (and sh_s_f16 when EXACT_INJECT_F16).
+    // streams_f32 is read-only here (committed race-free in Launch 2 after gr_pdl_wait()).
+    const float pw = __ldg(prev_post_f32 + (int64_t)r * hc_mult + h);
 
     float4 sv0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 sv1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1923,14 +1934,17 @@ es_status_t gr_launch_int8_up_general(
     int32_t hc_mult, int32_t lowrank, cudaStream_t stream)
 {
     dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)rows, 1);
-    gr_mix_up_int8_decode_v2_kernel<1, GR_DECODE_MAX_M, GR_INT8_SPLIT_K><<<up_grid, 128, 0, stream>>>(
-        up_i8, (const half*)up_sc,
-        t_f16, (const float*)nullptr,
-        (float*)nullptr, (float*)nullptr, (float*)nullptr,
-        norm_s_f16,
-        mixed_f16,
-        rows, hidden_dim, hc_mult, lowrank, lowrank);
-    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    return launch_kernel_pdl(
+               gr_mix_up_int8_decode_v2_kernel<1, GR_DECODE_MAX_M, GR_INT8_SPLIT_K>,
+               up_grid, dim3(128), 0, stream,
+               up_i8, (const half*)up_sc,
+               t_f16, (const float*)nullptr,
+               (float*)nullptr, (float*)nullptr, (float*)nullptr,
+               norm_s_f16,
+               mixed_f16,
+               rows, hidden_dim, hc_mult, lowrank, lowrank,
+               (float*)nullptr, (const half*)nullptr, (const float*)nullptr) == cudaSuccess
+               ? ES_OK : ES_ERR_CUDA;
 }
 
 extern "C" {
@@ -2126,10 +2140,12 @@ es_status_t es_gr_apply_down_up_int8_f16inj_f32(
         rows, hidden_dim, hc_mult, lowrank, stream);
     if (st != ES_OK) return st;
     if (do_post) {
-        gr_exact_inject_f16_from_streams_kernel<<<(unsigned)rows, 128u, 0, cu_stream>>>(
-            streams_f32, (const half*)next_hc_norm_w, (const half*)inject_f16,
-            post_out, rows, hidden_dim, hc_mult, rms_eps);
-        if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+        if (launch_kernel_pdl(
+                gr_exact_inject_f16_from_streams_kernel, dim3((unsigned)rows), dim3(128u), 0, cu_stream,
+                streams_f32, (const half*)next_hc_norm_w, (const half*)inject_f16,
+                post_out, rows, hidden_dim, hc_mult, rms_eps) != cudaSuccess) {
+            return ES_ERR_CUDA;
+        }
     }
     return ES_OK;
 }

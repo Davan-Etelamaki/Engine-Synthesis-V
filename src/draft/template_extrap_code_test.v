@@ -1156,3 +1156,128 @@ fn test_code_extrap_r17_creative_svg_stops_and_html_css_majority() {
 	], s2id)
 	assert te.propose(prose, &dmap, 63).draft.len == 0
 }
+
+fn test_code_extrap_r19_python_defs_and_csharp_props_short_mtp_replay() {
+	dmap, s2id, _ := make_code_test_vocab([
+		'RECORDS', ' =', ' [', '\n', '    ', "{'id': ", ", 'x': ", ", 'y': ", ", 'tag': 'row_",
+		"'},", ']', 'def', ' handler_', '(x:', ' int)', ' ->', ' int:', 'return', ' x', ' + ',
+		'public', ' class', ' MetricsDto', '{', '}', ' int', ' Metric', ' { get; set; } = ',
+		' { get set; } = ', ';', ' GetMetric(int id)', '        switch (id)', '        {',
+		'            case ', ': return Metric', '            default: return 0;', '        }',
+	])
+
+	// 1. fresh_python_defs: 50 RECORDS dicts + 20 def handler_N blocks with 3-token MTP + SAM.
+	mut py := enc_code(['RECORDS', ' =', ' [', '\n'], s2id)
+	for i in 1 .. 51 {
+		py << enc_code(['    ', "{'id': ", '${i}', ", 'x': ", '${i * 10}', ", 'y': ",
+			'${15 + i * 5}', ", 'tag': 'row_", '${i}', "'},", '\n'], s2id)
+	}
+	py << enc_code([']', '\n', '\n'], s2id)
+	for i in 1 .. 21 {
+		py << enc_code(['def', ' handler_', '${i}', '(x:', ' int)', ' ->', ' int:', '\n', '    ',
+			'return', ' x', ' + ', '1', '\n', '\n'], s2id)
+	}
+	mut te_py := TemplateExtrapolator{}
+	mut sam_py := new_replay_sam(8192)
+	mut sam_py_hits := u64(0)
+	mut pos := 0
+	for pos < py.len {
+		rem := py.len - pos
+		mtp_len := if rem < 3 { rem } else { 3 }
+		mtp_cand := py[pos..pos + mtp_len].clone()
+		sm := sam_py.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te_py.try_propose_over_replay(py[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < py.len && tpl_draft[acc] == py[pos + acc] {
+				acc++
+			}
+			te_py.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= py.len { acc + 1 } else { py.len - pos }
+			for k in 0 .. step {
+				sam_py.extend(py[pos + k])
+			}
+			pos += step
+		} else if used_replay {
+			sam_py_hits++
+			mut acc := 0
+			for acc < sm.draft.len && pos + acc < py.len && sm.draft[acc] == py[pos + acc] {
+				acc++
+			}
+			step := if pos + acc + 1 <= py.len { acc + 1 } else { py.len - pos }
+			for k in 0 .. step {
+				sam_py.extend(py[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= py.len { mtp_len } else { py.len - pos }
+			for k in 0 .. step {
+				sam_py.extend(py[pos + k])
+			}
+			pos += step
+		}
+	}
+	assert te_py.hits + sam_py_hits <= 8
+	assert te_py.total_accepted > u64(py.len * 80 / 100)
+
+	// 2. fresh_csharp_props: 50 MetricN properties (with typo on Metric23) + 30 switch cases.
+	mut cs := enc_code(['public', ' class', ' MetricsDto', '\n', '{', '\n'], s2id)
+	for i in 1 .. 51 {
+		prop_body := if i == 23 { ' { get set; } = ' } else { ' { get; set; } = ' }
+		cs << enc_code(['    ', 'public', ' int', ' Metric', '${i}', prop_body, '${i * 10}',
+			';', '\n'], s2id)
+	}
+	cs << enc_code(['\n', '    ', 'public', ' int', ' GetMetric(int id)', '\n', '    ', '{', '\n',
+		'        switch (id)', '\n', '        {', '\n'], s2id)
+	for i in 1 .. 31 {
+		cs << enc_code(['            case ', '${i}', ': return Metric', '${i}', ';', '\n'], s2id)
+	}
+	cs << enc_code(['            default: return 0;', '\n', '        }', '\n', '    ', '}', '\n',
+		'}', '\n'], s2id)
+	mut te_cs := TemplateExtrapolator{}
+	mut sam_cs := new_replay_sam(8192)
+	mut sam_cs_hits := u64(0)
+	pos = 0
+	for pos < cs.len {
+		rem := cs.len - pos
+		mtp_len := if rem < 3 { rem } else { 3 }
+		mtp_cand := cs[pos..pos + mtp_len].clone()
+		sm := sam_cs.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te_cs.try_propose_over_replay(cs[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < cs.len && tpl_draft[acc] == cs[pos + acc] {
+				acc++
+			}
+			te_cs.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= cs.len { acc + 1 } else { cs.len - pos }
+			for k in 0 .. step {
+				sam_cs.extend(cs[pos + k])
+			}
+			pos += step
+		} else if used_replay {
+			sam_cs_hits++
+			mut acc := 0
+			for acc < sm.draft.len && pos + acc < cs.len && sm.draft[acc] == cs[pos + acc] {
+				acc++
+			}
+			step := if pos + acc + 1 <= cs.len { acc + 1 } else { cs.len - pos }
+			for k in 0 .. step {
+				sam_cs.extend(cs[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= cs.len { mtp_len } else { cs.len - pos }
+			for k in 0 .. step {
+				sam_cs.extend(cs[pos + k])
+			}
+			pos += step
+		}
+	}
+	assert te_cs.hits + sam_cs_hits <= 9
+	assert te_cs.total_accepted > u64(cs.len * 75 / 100)
+}

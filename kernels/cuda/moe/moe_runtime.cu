@@ -919,18 +919,12 @@ void moe_det_reduce_f16_to_f16_vec8_kernel(
     const int32_t col8 = (int32_t)(blockIdx.x * 64u + threadIdx.x), r = (int32_t)blockIdx.y, h8 = hidden_dim >> 3;
     const int64_t row_e_base = (int64_t)r * top_k;
     const uint4* base8 = reinterpret_cast<const uint4*>(det_partials) + row_e_base * h8 + col8;
-    const int lane = (int)(threadIdx.x & 31);
-    bool ok = (r < rows && top_k <= 32 && lane < top_k) &&
-              (!d_expert_ids || ((uint32_t)d_expert_ids[row_e_base + lane] < (uint32_t)MOE_MAX_EXPERTS)) &&
-              (!d_weights || d_weights[row_e_base + lane] != 0.0f);
-    const uint32_t valid_mask = __ballot_sync(0xffffffffu, ok);
     es_internal::es_pdl_wait();
     if (r < rows && col8 < h8) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         for (int k = 0; k < top_k; ++k) {
-            if (top_k <= 32 ? !((valid_mask >> k) & 1u) :
-                ((d_expert_ids && (uint32_t)d_expert_ids[row_e_base + k] >= (uint32_t)MOE_MAX_EXPERTS) ||
-                 (d_weights && d_weights[row_e_base + k] == 0.0f))) continue;
+            if (d_expert_ids && (uint32_t)__ldg(d_expert_ids + row_e_base + k) >= (uint32_t)MOE_MAX_EXPERTS) continue;
+            if (d_weights && __ldg(d_weights + row_e_base + k) == 0.0f) continue;
             const uint4 q = base8[(int64_t)k * h8];
             const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
             const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&q.y));

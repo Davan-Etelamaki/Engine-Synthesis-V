@@ -500,6 +500,13 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     const int n0 = nt_base * 16;
     const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
     const size_t col_base = (size_t)bx * 128;
+    const int32_t half_qn = q_n >> 1;
+    const bool hd_aligned128 = ((head_dim & 127) == 0);
+    const int lane_q = threadIdx.x & 31;
+    const int q_chunk_a = hd_aligned128 ? (n0 / head_dim) : ((n0 + lane_q * 4) / head_dim);
+    const bool q_is_gate = (q_chunk_a & 1) != 0;
+    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim
+        + (hd_aligned128 ? (n0 - q_chunk_a * head_dim) : ((n0 + lane_q * 4) - q_chunk_a * head_dim));
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -524,14 +531,6 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     }
     cudaGridDependencySynchronize();
 #endif
-
-    const int32_t half_qn = q_n >> 1;
-    const bool hd_aligned128 = ((head_dim & 127) == 0);
-    const int lane_q = threadIdx.x & 31;
-    const int q_chunk_a = hd_aligned128 ? (n0 / head_dim) : ((n0 + lane_q * 4) / head_dim);
-    const bool q_is_gate = (q_chunk_a & 1) != 0;
-    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim
-        + (hd_aligned128 ? (n0 - q_chunk_a * head_dim) : ((n0 + lane_q * 4) - q_chunk_a * head_dim));
 
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
@@ -619,6 +618,13 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     const int n0 = nt_base * 16;
     const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
     const size_t col_base = (size_t)bx * 128;
+    const int32_t half_qn = q_n >> 1;
+    const bool hd_aligned128 = ((head_dim & 127) == 0);
+    const int lane_q = threadIdx.x & 31;
+    const int q_chunk_a = hd_aligned128 ? (n0 / head_dim) : ((n0 + lane_q * 4) / head_dim);
+    const bool q_is_gate = (q_chunk_a & 1) != 0;
+    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim
+        + (hd_aligned128 ? (n0 - q_chunk_a * head_dim) : ((n0 + lane_q * 4) - q_chunk_a * head_dim));
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -642,14 +648,6 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     }
     cudaGridDependencySynchronize();
 #endif
-
-    const int32_t half_qn = q_n >> 1;
-    const bool hd_aligned128 = ((head_dim & 127) == 0);
-    const int lane_q = threadIdx.x & 31;
-    const int q_chunk_a = hd_aligned128 ? (n0 / head_dim) : ((n0 + lane_q * 4) / head_dim);
-    const bool q_is_gate = (q_chunk_a & 1) != 0;
-    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim
-        + (hd_aligned128 ? (n0 - q_chunk_a * head_dim) : ((n0 + lane_q * 4) - q_chunk_a * head_dim));
 
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
@@ -826,17 +824,47 @@ void deinterleave_q_gate_f16_kernel(
     int32_t q_n,
     int32_t head_dim)
 {
-    const size_t total = (size_t)rows * (size_t)q_n;
+    const bool vec8 = ((head_dim & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(qg_in) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(q_out) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(gate_out) & 15u) == 0u);
     const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    const int32_t row = (int32_t)(idx / (size_t)q_n);
-    const int32_t col = (int32_t)(idx - (size_t)row * (size_t)q_n);
-    const int32_t half_qn = q_n >> 1;
-    const int32_t chunk_idx = col / head_dim;
-    const int32_t h = chunk_idx >> 1;
-    const int32_t in_off = col - chunk_idx * head_dim;
-    half* dst = (chunk_idx & 1) ? gate_out : q_out;
-    dst[(size_t)row * half_qn + (size_t)h * head_dim + in_off] = qg_in[idx];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+    if (vec8) {
+        const size_t total8 = ((size_t)rows * (size_t)q_n) >> 3;
+        if (idx < total8) {
+            const int32_t qn8 = q_n >> 3;
+            const int32_t hd8 = head_dim >> 3;
+            const int32_t row = (int32_t)(idx / (size_t)qn8);
+            const int32_t col8 = (int32_t)(idx - (size_t)row * (size_t)qn8);
+            const int32_t half_qn8 = qn8 >> 1;
+            const int32_t chunk_idx = col8 / hd8;
+            const int32_t h = chunk_idx >> 1;
+            const int32_t in_off8 = col8 - chunk_idx * hd8;
+            uint4* dst8 = reinterpret_cast<uint4*>((chunk_idx & 1) ? gate_out : q_out);
+            dst8[(size_t)row * half_qn8 + (size_t)h * hd8 + in_off8] =
+                reinterpret_cast<const uint4*>(qg_in)[idx];
+        }
+    } else {
+        const size_t total = (size_t)rows * (size_t)q_n;
+        if (idx < total) {
+            const int32_t row = (int32_t)(idx / (size_t)q_n);
+            const int32_t col = (int32_t)(idx - (size_t)row * (size_t)q_n);
+            const int32_t half_qn = q_n >> 1;
+            const int32_t chunk_idx = col / head_dim;
+            const int32_t h = chunk_idx >> 1;
+            const int32_t in_off = col - chunk_idx * head_dim;
+            half* dst = (chunk_idx & 1) ? gate_out : q_out;
+            dst[(size_t)row * half_qn + (size_t)h * head_dim + in_off] = qg_in[idx];
+        }
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (threadIdx.x == 0) {
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
+#endif
 }
 
 }  // namespace
@@ -894,10 +922,16 @@ es_status_t es_gemv_exl3_had_qkv_deinterleave(
 
     es_status_t st = es_gemv_exl3_had(x_f16, q_trellis, q_suh, q_svh, work_x, qg_tmp, rows, k, q_n, q_bpw, cb, stream);
     if (st != ES_OK) return st;
-    size_t total_q = (size_t)rows * (size_t)q_n;
-    deinterleave_q_gate_f16_kernel<<<(unsigned)((total_q + 255) / 256), 256, 0, cu_stream>>>(
-        qg_tmp, (half*)q_out_f16, (half*)gate_out_f16, rows, q_n, head_dim);
-    if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+    const bool deint_vec8 = ((head_dim & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(qg_tmp) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(q_out_f16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(gate_out_f16) & 15u) == 0u);
+    const size_t total_q = deint_vec8 ? (((size_t)rows * (size_t)q_n) >> 3) : ((size_t)rows * (size_t)q_n);
+    if (es_internal::launch_kernel_pdl(
+            deinterleave_q_gate_f16_kernel, dim3((unsigned)((total_q + 255) / 256)), dim3(256), 0, cu_stream,
+            qg_tmp, (half*)q_out_f16, (half*)gate_out_f16, rows, q_n, head_dim) != cudaSuccess) {
+        return ES_ERR_CUDA;
+    }
 
     st = es_gemv_exl3_had(x_f16, k_trellis, k_suh, k_svh, work_x, k_out_f16, rows, k, k_n, k_bpw, cb, stream);
     if (st != ES_OK) return st;

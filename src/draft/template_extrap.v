@@ -254,8 +254,13 @@ pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap 
 				&& (tp.matched_periods >= 3 || mtp_cand.len < 2 || tpl_agree >= 2))
 			|| (mtp_cand.len == 0 && tp.matched_periods >= 3)
 	} else {
+		tpl_beats_stale_sam := tp.source == 'template' && tp.matched_periods >= 2
+			&& mtp_cand.len >= 1 && tpl_agree == mtp_cand.len
+			&& replay_draft.len > mtp_cand.len
+			&& leading_match_len(tp.draft, replay_draft) < replay_draft.len
 		tp.has_nonconst_slot && full_copy_streak < 2
-			&& (streak_ok || (mtp_cand.len >= 2 && tpl_agree > sam_agree && tpl_agree >= 2))
+			&& (streak_ok || tpl_beats_stale_sam
+				|| (mtp_cand.len >= 2 && tpl_agree > sam_agree && tpl_agree >= 2))
 	}
 	if !ok {
 		return []u32{}
@@ -272,7 +277,11 @@ pub fn (mut te TemplateExtrapolator) observe(proposed int, accepted int, max_tok
 	te.total_accepted += u64(accepted)
 	if (accepted >= 4 && accepted * 5 >= proposed * 3) || accepted >= 127 {
 		te.streak++
-		te.cap = fast_template_ramp_width(te.cap, max_tokens)
+		if accepted == proposed && proposed >= 48 {
+			te.cap = if max_tokens > 511 { 511 } else { max_tokens }
+		} else {
+			te.cap = fast_template_ramp_width(te.cap, max_tokens)
+		}
 	} else if accepted < 63 && (accepted < 4 || accepted * 5 < proposed * 2) {
 		if te.streak >= 2 && accepted >= 32 {
 			te.streak = 1
