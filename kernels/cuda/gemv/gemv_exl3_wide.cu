@@ -111,13 +111,7 @@ void exl3_gemv_fast_wide_nt8_kernel(
         const int kt0 = (k_start >> 4) + warp;
         if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * ntiles + nt_base) * TILE_U32;
-            const uint64_t pol = es_evict_first_policy();
-            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, pol);
-            if constexpr (bits == 3) {
-                if (lane < 16) pf_tag ^= wide_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
-            } else if constexpr (bits >= 4) {
-                pf_tag ^= wide_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
-            }
+            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
         }
     }
     if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
@@ -185,7 +179,7 @@ void exl3_gemv_fast_wide_nt8_kernel(
 
 // Wide multi-N-tile decode kernel for rows == 1 (NT=2 or NT=4, bits == 4 or 5).
 template <int bits, int cb, int WK, int NT>
-__global__ __launch_bounds__(WK * 32, 3)
+__global__ __launch_bounds__(WK * 32)
 void exl3_gemv_fast_wide_kernel(
     const half* __restrict__ X,
     const uint32_t* __restrict__ B32,
@@ -201,6 +195,7 @@ void exl3_gemv_fast_wide_kernel(
         "wide kernel supports bits 4/5 with NT 2/4");
     constexpr int TILE_U32 = 8 * bits;
     constexpr int CHUNK_K = 2048;
+    constexpr int PF = 2;
     constexpr int NW = (bits == 4) ? NT : ((NT == 4) ? 5 : 3);
     constexpr float r_scale = 0.088388347648f;
 
@@ -328,12 +323,21 @@ void exl3_gemv_fast_wide_kernel(
             }
         };
 
-        if (my_kt > 0) {
-            uint32_t cur[NW];
-            ld_wide(0, cur);
-            for (int i = 0; i < my_kt; ++i) {
-                uint32_t nxt[NW];
-                if (i + 1 < my_kt) ld_wide(i + 1, nxt);
+        uint32_t pf[PF][NW];
+        #pragma unroll
+        for (int d = 0; d < PF; ++d) {
+            if (d < my_kt) ld_wide(d, pf[d]);
+        }
+
+        for (int ib = 0; ib < my_kt; ib += PF) {
+            #pragma unroll
+            for (int d = 0; d < PF; ++d) {
+                int i = ib + d;
+                if (i >= my_kt) break;
+                uint32_t cur[NW];
+                #pragma unroll
+                for (int w = 0; w < NW; ++w) cur[w] = pf[d][w];
+                if (i + PF < my_kt) ld_wide(i + PF, pf[d]);
 
                 int tk = warp + i * WK;
                 half2 a0 = sh_x[tk * 8 + kl];
@@ -373,21 +377,15 @@ void exl3_gemv_fast_wide_kernel(
                         hacc1[3] = __hfma2(a0, f1[0], __hfma2(a1, f1[1], hacc1[3]));
                     }
                 }
-                if ((i & 1) == 1 || i + 1 == my_kt) {
-                    #pragma unroll
-                    for (int t = 0; t < NT; ++t) {
-                        float2 fz0 = __half22float2(hacc0[t]);
-                        float2 fz1 = __half22float2(hacc1[t]);
-                        acc0[t] += fz0.x + fz0.y;
-                        acc1[t] += fz1.x + fz1.y;
-                        hacc0[t] = hzero;
-                        hacc1[t] = hzero;
-                    }
-                }
-                if (i + 1 < my_kt) {
-                    #pragma unroll
-                    for (int w = 0; w < NW; ++w) cur[w] = nxt[w];
-                }
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float2 fz0 = __half22float2(hacc0[t]);
+                float2 fz1 = __half22float2(hacc1[t]);
+                acc0[t] += fz0.x + fz0.y;
+                acc1[t] += fz1.x + fz1.y;
+                hacc0[t] = hzero;
+                hacc1[t] = hzero;
             }
         }
         if (k0 + CHUNK_K < k_dim) __syncthreads();
@@ -539,13 +537,7 @@ void exl3_gemv_fast_wide_mr_kernel(
         const int kt0 = (k_start >> 4) + warp;
         if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * ntiles + nt_base) * TILE_U32;
-            const uint64_t pol = es_evict_first_policy();
-            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, pol);
-            if constexpr (bits == 3) {
-                if (lane < 16) pf_tag ^= wide_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
-            } else if constexpr (bits >= 4) {
-                pf_tag ^= wide_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
-            }
+            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
         }
     }
     if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
@@ -744,13 +736,7 @@ void exl3_gemv_mma_nt8_kernel(
         const int kt0 = (k_start >> 4) + warp;
         if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * ntiles + nt_base) * TILE_U32;
-            const uint64_t pol = es_evict_first_policy();
-            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, pol);
-            if constexpr (bits == 3) {
-                if (lane < 16) pf_tag ^= wide_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
-            } else if constexpr (bits >= 4) {
-                pf_tag ^= wide_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
-            }
+            pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
         }
     }
     if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {

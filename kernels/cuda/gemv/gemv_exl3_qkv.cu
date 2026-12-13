@@ -55,7 +55,7 @@ static int get_qkv_sm_count() {
 }
 
 template <int bits, int cb>
-__global__ __launch_bounds__(256, (bits <= 4) ? 3 : 2)
+__global__ __launch_bounds__(256, (bits == 4) ? 3 : 2)
 void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
     const half* __restrict__ X,
     const uint32_t* __restrict__ q_trellis, const half* __restrict__ q_suh, const half* __restrict__ q_svh,
@@ -118,20 +118,36 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
 #endif
 
     {
-        int blk = bx;
-        const uint32_t* B32 = q_trellis;
-        const half* suh = q_suh;
-        int32_t n_dim = q_n;
-        if (bx >= blocks_q + blocks_k) {
-            blk = bx - (blocks_q + blocks_k);
-            B32 = v_trellis; suh = v_suh; n_dim = v_n;
-        } else if (bx >= blocks_q) {
-            blk = bx - blocks_q;
-            B32 = k_trellis; suh = k_suh; n_dim = k_n;
+        if constexpr (bits <= 4) {
+            if (bx < blocks_q) {
+                exl3_wide_nt8_compute<bits, cb>(
+                    X_row, q_trellis, q_suh, k_dim, q_n, bx * 8,
+                    sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
+            } else if (bx < blocks_q + blocks_k) {
+                exl3_wide_nt8_compute<bits, cb>(
+                    X_row, k_trellis, k_suh, k_dim, k_n, (bx - blocks_q) * 8,
+                    sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
+            } else {
+                exl3_wide_nt8_compute<bits, cb>(
+                    X_row, v_trellis, v_suh, k_dim, v_n, (bx - blocks_q - blocks_k) * 8,
+                    sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
+            }
+        } else {
+            int blk = bx;
+            const uint32_t* B32 = q_trellis;
+            const half* suh = q_suh;
+            int32_t n_dim = q_n;
+            if (bx >= blocks_q + blocks_k) {
+                blk = bx - (blocks_q + blocks_k);
+                B32 = v_trellis; suh = v_suh; n_dim = v_n;
+            } else if (bx >= blocks_q) {
+                blk = bx - blocks_q;
+                B32 = k_trellis; suh = k_suh; n_dim = k_n;
+            }
+            exl3_wide_nt8_compute<bits, cb>(
+                X_row, B32, suh, k_dim, n_dim, blk * 8,
+                sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
         }
-        exl3_wide_nt8_compute<bits, cb>(
-            X_row, B32, suh, k_dim, n_dim, blk * 8,
-            sh_x, sh_red, &sh_tile[0][0], sh_out, k_start, k_end);
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (threadIdx.x == 0) {
@@ -709,7 +725,7 @@ static cudaError_t launch_exl3_wide_qkv_deinterleave_cb(
     if (rows == 1) {
         const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
         const int sm = get_qkv_sm_count();
-        const int occ = (q_bpw == k_bpw && q_bpw == v_bpw && q_bpw <= 4) ? 3 : 2;
+        const int occ = (q_bpw == k_bpw && q_bpw == v_bpw && q_bpw == 4) ? 3 : 2;
         const int wave_ctas = sm * occ;
         const int total_h128 = k_dim >> 7;
         int qkv_split_k = 1;

@@ -36,6 +36,36 @@ static int get_device_sm_count() {
     return sms;
 }
 
+static int choose_bf16_mr_split_k(
+    int32_t n_tiles, int32_t rows, int32_t k_dim, size_t elems_per_split, float** out_buf)
+{
+    *out_buf = nullptr;
+    const int num_sms = get_device_sm_count();
+    if (n_tiles <= 0 || n_tiles * 2 > num_sms || k_dim < 256) return 1;
+    float* buf = get_bf16_mr_splitk_buf();
+    if (buf == nullptr) return 1;
+    const int want = num_sms / n_tiles;
+    int split_k = 1;
+    if (want >= 8 && k_dim >= 1024) split_k = 8;
+    else if (want >= 4 && k_dim >= 512) split_k = 4;
+    else if (want >= 2 && k_dim >= 256) split_k = 2;
+    while (split_k > 1 && (size_t)split_k * elems_per_split > kBf16MrSplitKCap) {
+        split_k >>= 1;
+    }
+    if (split_k > 1) *out_buf = buf;
+    return split_k;
+}
+
+__device__ __forceinline__ void es_cp_async_ca_16(void* smem_ptr, const void* gmem_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
+#else
+    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
+#endif
+}
+
 __device__ __forceinline__ void es_ldmatrix_x2(
     uint32_t& r0, uint32_t& r1, const void* smem_ptr)
 {
@@ -63,8 +93,8 @@ __device__ __forceinline__ void es_mma_m16n8k16_bf16_f32(
 }
 
 // Multi-row BF16 SWAP_AB TensorCore GEMM for rows in 2..16.
-// Each CTA computes 16 output columns x TM rows (TM=8 or 16), reading each
-// BF16 weight tile once across all rows with 2-stage cp.async pipelining.
+// Each CTA computes 16 output columns x TM rows (TM=8 or 16) with 3-stage
+// cp.async pipelining (kBk=128) and PDL weight prefetch before grid sync.
 template <int TM, int SPLIT_K>
 __global__ __launch_bounds__(128)
 void gemv_dense_bf16_mr_kernel(
@@ -76,20 +106,19 @@ void gemv_dense_bf16_mr_kernel(
     int32_t k_dim,
     int32_t n_dim)
 {
-    constexpr int kBk = 64;
-    constexpr int kSmemStride = 72;  // 64 + 8 bf16 padding (144 B)
+    constexpr int kBk = 128;
+    constexpr int kStages = 3;
+    constexpr int kSmemStride = 136;  // 128 + 8 bf16 padding (272 B)
     constexpr int kRowTiles = TM / 8;
 
     union SharedTile {
         struct {
-            alignas(16) uint16_t w[2][16][kSmemStride];
-            alignas(16) uint16_t x[2][TM][kSmemStride];
+            alignas(16) uint16_t w[kStages][16][kSmemStride];
+            alignas(16) uint16_t x[kStages][TM][kSmemStride];
         } pipe;
         alignas(16) float out[4][TM][16];
     };
     __shared__ SharedTile smem;
-
-    es_internal::es_pdl_wait();
 
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
@@ -97,35 +126,55 @@ void gemv_dense_bf16_mr_kernel(
     const int n_base = (int)blockIdx.x << 4;
     const int sk = (int)blockIdx.y;
 
-    const int k_tiles64 = (k_dim + kBk - 1) >> 6;
-    const int t_per_sk = (k_tiles64 + SPLIT_K - 1) / SPLIT_K;
-    const int k_start = (sk * t_per_sk) << 6;
-    int k_end = ((sk + 1) * t_per_sk) << 6;
+    const int k_tiles = (k_dim + kBk - 1) >> 7;
+    const int t_per_sk = (k_tiles + SPLIT_K - 1) / SPLIT_K;
+    const int k_start = (sk * t_per_sk) << 7;
+    int k_end = ((sk + 1) * t_per_sk) << 7;
     if (k_end > k_dim) k_end = k_dim;
 
-    auto load_stage = [&](int stage, int k_base) {
-        const int w_r = tid >> 3;
-        const int w_c = (tid & 7) << 3;
-        const int kw = k_base + w_c;
-        uint16_t* dst_w = &smem.pipe.w[stage][w_r][w_c];
-        if (kw < k_end) {
-            es_cp_async_cg_16(dst_w, w + (size_t)(n_base + w_r) * (size_t)k_dim + (size_t)kw);
-        } else {
-            *reinterpret_cast<uint4*>(dst_w) = make_uint4(0u, 0u, 0u, 0u);
-        }
+    const int load_r = tid >> 4;
+    const int load_c = (tid & 15) << 3;
+    const __nv_bfloat16* w_ptr0 = w + (size_t)(n_base + load_r) * (size_t)k_dim + (size_t)load_c;
+    const __nv_bfloat16* w_ptr1 = w_ptr0 + (size_t)8 * (size_t)k_dim;
+    const __nv_bfloat16* x_ptr0 = x + (size_t)load_r * (size_t)k_dim + (size_t)load_c;
+    const __nv_bfloat16* x_ptr1 = x_ptr0 + (size_t)8 * (size_t)k_dim;
 
-        if (tid < TM * 8) {
-            const int x_r = tid >> 3;
-            const int x_c = (tid & 7) << 3;
-            const int kx = k_base + x_c;
-            uint16_t* dst_x = &smem.pipe.x[stage][x_r][x_c];
-            if (x_r < rows && kx < k_end) {
-                es_cp_async_cg_16(dst_x, x + (size_t)x_r * (size_t)k_dim + (size_t)kx);
+    auto load_w_stage = [&](int stage, int k_base) {
+        const int kw = k_base + load_c;
+        uint16_t* dst_w0 = &smem.pipe.w[stage][load_r][load_c];
+        uint16_t* dst_w1 = &smem.pipe.w[stage][load_r + 8][load_c];
+        if (kw < k_end) {
+            es_cp_async_cg_16(dst_w0, w_ptr0 + k_base);
+            es_cp_async_cg_16(dst_w1, w_ptr1 + k_base);
+        } else {
+            *reinterpret_cast<uint4*>(dst_w0) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dst_w1) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    auto load_x_stage = [&](int stage, int k_base) {
+        const int kx = k_base + load_c;
+        uint16_t* dst_x0 = &smem.pipe.x[stage][load_r][load_c];
+        if (load_r < rows && kx < k_end) {
+            es_cp_async_ca_16(dst_x0, x_ptr0 + k_base);
+        } else {
+            *reinterpret_cast<uint4*>(dst_x0) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if constexpr (TM == 16) {
+            uint16_t* dst_x1 = &smem.pipe.x[stage][load_r + 8][load_c];
+            if (load_r + 8 < rows && kx < k_end) {
+                es_cp_async_ca_16(dst_x1, x_ptr1 + k_base);
             } else {
-                *reinterpret_cast<uint4*>(dst_x) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dst_x1) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
     };
+
+    const int num_iters = (k_end > k_start) ? ((k_end - k_start + kBk - 1) >> 7) : 0;
+    if (num_iters > 0) {
+        load_w_stage(0, k_start);
+    }
+    es_internal::es_pdl_wait();
 
     float acc[kRowTiles][4];
     #pragma unroll
@@ -136,43 +185,58 @@ void gemv_dense_bf16_mr_kernel(
         acc[rt][3] = 0.0f;
     }
 
-    const int num_iters = (k_end > k_start) ? ((k_end - k_start + kBk - 1) >> 6) : 0;
     if (num_iters > 0) {
-        load_stage(0, k_start);
+        load_x_stage(0, k_start);
         es_cp_async_commit_group();
+        if (num_iters > 1) {
+            load_w_stage(1, k_start + kBk);
+            load_x_stage(1, k_start + kBk);
+            es_cp_async_commit_group();
+        }
 
-        const int k_sub = warp << 4;
+        const int k_sub = warp << 5;
         const int w_ld_row = lane & 15;
         const int w_ld_col = k_sub + ((lane >> 4) << 3);
         const int x_ld_row = lane & 7;
         const int x_ld_col = k_sub + (((lane >> 3) & 1) << 3);
 
+        int cur = 0;
+        int pf = 2;
         for (int it = 0; it < num_iters; ++it) {
-            const int cur = it & 1;
-            const int nxt = cur ^ 1;
             if (it + 1 < num_iters) {
-                load_stage(nxt, k_start + (it + 1) * kBk);
-                es_cp_async_commit_group();
                 es_cp_async_wait_group<1>();
             } else {
                 es_cp_async_wait_group<0>();
             }
             __syncthreads();
 
-            uint32_t a0, a1, a2, a3;
-            es_ldmatrix_x4(a0, a1, a2, a3, &smem.pipe.w[cur][w_ld_row][w_ld_col]);
-
             #pragma unroll
-            for (int rt = 0; rt < kRowTiles; ++rt) {
-                uint32_t b0, b1;
-                es_ldmatrix_x2(b0, b1, &smem.pipe.x[cur][rt * 8 + x_ld_row][x_ld_col]);
-                es_mma_m16n8k16_bf16_f32(
-                    acc[rt][0], acc[rt][1], acc[rt][2], acc[rt][3],
-                    a0, a1, a2, a3, b0, b1,
-                    acc[rt][0], acc[rt][1], acc[rt][2], acc[rt][3]);
+            for (int ks = 0; ks < 2; ++ks) {
+                const int k_off = ks << 4;
+                uint32_t a0, a1, a2, a3;
+                es_ldmatrix_x4(a0, a1, a2, a3, &smem.pipe.w[cur][w_ld_row][w_ld_col + k_off]);
+
+                #pragma unroll
+                for (int rt = 0; rt < kRowTiles; ++rt) {
+                    uint32_t b0, b1;
+                    es_ldmatrix_x2(b0, b1, &smem.pipe.x[cur][rt * 8 + x_ld_row][x_ld_col + k_off]);
+                    es_mma_m16n8k16_bf16_f32(
+                        acc[rt][0], acc[rt][1], acc[rt][2], acc[rt][3],
+                        a0, a1, a2, a3, b0, b1,
+                        acc[rt][0], acc[rt][1], acc[rt][2], acc[rt][3]);
+                }
             }
-            __syncthreads();
+
+            if (it + 2 < num_iters) {
+                const int pf_k = k_start + (it + 2) * kBk;
+                load_w_stage(pf, pf_k);
+                load_x_stage(pf, pf_k);
+                es_cp_async_commit_group();
+            }
+            cur = (cur == 2) ? 0 : (cur + 1);
+            pf  = (pf  == 2) ? 0 : (pf  + 1);
         }
+        __syncthreads();
     }
 
     const int group_id = lane >> 2;
@@ -284,7 +348,8 @@ static cudaError_t launch_gemv_dense_bf16_mr(
 }
 
 // Multi-row fused Q+K+V BF16 SWAP_AB TensorCore GEMM for rows in 2..16.
-// Partitions q_dim + 2*kv_dim output N-tiles across gridDim.x into one launch.
+// Partitions q_dim + 2*kv_dim output N-tiles across gridDim.x with 3-stage
+// cp.async pipelining (kBk=128) and PDL weight prefetch before grid sync.
 template <int TM, int SPLIT_K>
 __global__ __launch_bounds__(128)
 void gemv_dense_bf16_qkv_mr_kernel(
@@ -301,20 +366,19 @@ void gemv_dense_bf16_qkv_mr_kernel(
     int32_t q_dim,
     int32_t kv_dim)
 {
-    constexpr int kBk = 64;
-    constexpr int kSmemStride = 72;  // 64 + 8 bf16 padding (144 B)
+    constexpr int kBk = 128;
+    constexpr int kStages = 3;
+    constexpr int kSmemStride = 136;  // 128 + 8 bf16 padding (272 B)
     constexpr int kRowTiles = TM / 8;
 
     union SharedTile {
         struct {
-            alignas(16) uint16_t w[2][16][kSmemStride];
-            alignas(16) uint16_t x[2][TM][kSmemStride];
+            alignas(16) uint16_t w[kStages][16][kSmemStride];
+            alignas(16) uint16_t x[kStages][TM][kSmemStride];
         } pipe;
         alignas(16) float out[4][TM][16];
     };
     __shared__ SharedTile smem;
-
-    es_internal::es_pdl_wait();
 
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
@@ -345,35 +409,55 @@ void gemv_dense_bf16_qkv_mr_kernel(
         n_base = (tile_idx - q_tiles - kv_tiles) << 4;
     }
 
-    const int k_tiles64 = (k_dim + kBk - 1) >> 6;
-    const int t_per_sk = (k_tiles64 + SPLIT_K - 1) / SPLIT_K;
-    const int k_start = (sk * t_per_sk) << 6;
-    int k_end = ((sk + 1) * t_per_sk) << 6;
+    const int k_tiles = (k_dim + kBk - 1) >> 7;
+    const int t_per_sk = (k_tiles + SPLIT_K - 1) / SPLIT_K;
+    const int k_start = (sk * t_per_sk) << 7;
+    int k_end = ((sk + 1) * t_per_sk) << 7;
     if (k_end > k_dim) k_end = k_dim;
 
-    auto load_stage = [&](int stage, int k_base) {
-        const int w_r = tid >> 3;
-        const int w_c = (tid & 7) << 3;
-        const int kw = k_base + w_c;
-        uint16_t* dst_w = &smem.pipe.w[stage][w_r][w_c];
-        if (kw < k_end) {
-            es_cp_async_cg_16(dst_w, w + (size_t)(n_base + w_r) * (size_t)k_dim + (size_t)kw);
-        } else {
-            *reinterpret_cast<uint4*>(dst_w) = make_uint4(0u, 0u, 0u, 0u);
-        }
+    const int load_r = tid >> 4;
+    const int load_c = (tid & 15) << 3;
+    const __nv_bfloat16* w_ptr0 = w + (size_t)(n_base + load_r) * (size_t)k_dim + (size_t)load_c;
+    const __nv_bfloat16* w_ptr1 = w_ptr0 + (size_t)8 * (size_t)k_dim;
+    const __nv_bfloat16* x_ptr0 = x + (size_t)load_r * (size_t)k_dim + (size_t)load_c;
+    const __nv_bfloat16* x_ptr1 = x_ptr0 + (size_t)8 * (size_t)k_dim;
 
-        if (tid < TM * 8) {
-            const int x_r = tid >> 3;
-            const int x_c = (tid & 7) << 3;
-            const int kx = k_base + x_c;
-            uint16_t* dst_x = &smem.pipe.x[stage][x_r][x_c];
-            if (x_r < rows && kx < k_end) {
-                es_cp_async_cg_16(dst_x, x + (size_t)x_r * (size_t)k_dim + (size_t)kx);
+    auto load_w_stage = [&](int stage, int k_base) {
+        const int kw = k_base + load_c;
+        uint16_t* dst_w0 = &smem.pipe.w[stage][load_r][load_c];
+        uint16_t* dst_w1 = &smem.pipe.w[stage][load_r + 8][load_c];
+        if (kw < k_end) {
+            es_cp_async_cg_16(dst_w0, w_ptr0 + k_base);
+            es_cp_async_cg_16(dst_w1, w_ptr1 + k_base);
+        } else {
+            *reinterpret_cast<uint4*>(dst_w0) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dst_w1) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    auto load_x_stage = [&](int stage, int k_base) {
+        const int kx = k_base + load_c;
+        uint16_t* dst_x0 = &smem.pipe.x[stage][load_r][load_c];
+        if (load_r < rows && kx < k_end) {
+            es_cp_async_ca_16(dst_x0, x_ptr0 + k_base);
+        } else {
+            *reinterpret_cast<uint4*>(dst_x0) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if constexpr (TM == 16) {
+            uint16_t* dst_x1 = &smem.pipe.x[stage][load_r + 8][load_c];
+            if (load_r + 8 < rows && kx < k_end) {
+                es_cp_async_ca_16(dst_x1, x_ptr1 + k_base);
             } else {
-                *reinterpret_cast<uint4*>(dst_x) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dst_x1) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
     };
+
+    const int num_iters = (k_end > k_start) ? ((k_end - k_start + kBk - 1) >> 7) : 0;
+    if (num_iters > 0) {
+        load_w_stage(0, k_start);
+    }
+    es_internal::es_pdl_wait();
 
     float acc[kRowTiles][4];
     #pragma unroll
@@ -384,43 +468,58 @@ void gemv_dense_bf16_qkv_mr_kernel(
         acc[rt][3] = 0.0f;
     }
 
-    const int num_iters = (k_end > k_start) ? ((k_end - k_start + kBk - 1) >> 6) : 0;
     if (num_iters > 0) {
-        load_stage(0, k_start);
+        load_x_stage(0, k_start);
         es_cp_async_commit_group();
+        if (num_iters > 1) {
+            load_w_stage(1, k_start + kBk);
+            load_x_stage(1, k_start + kBk);
+            es_cp_async_commit_group();
+        }
 
-        const int k_sub = warp << 4;
+        const int k_sub = warp << 5;
         const int w_ld_row = lane & 15;
         const int w_ld_col = k_sub + ((lane >> 4) << 3);
         const int x_ld_row = lane & 7;
         const int x_ld_col = k_sub + (((lane >> 3) & 1) << 3);
 
+        int cur = 0;
+        int pf = 2;
         for (int it = 0; it < num_iters; ++it) {
-            const int cur = it & 1;
-            const int nxt = cur ^ 1;
             if (it + 1 < num_iters) {
-                load_stage(nxt, k_start + (it + 1) * kBk);
-                es_cp_async_commit_group();
                 es_cp_async_wait_group<1>();
             } else {
                 es_cp_async_wait_group<0>();
             }
             __syncthreads();
 
-            uint32_t a0, a1, a2, a3;
-            es_ldmatrix_x4(a0, a1, a2, a3, &smem.pipe.w[cur][w_ld_row][w_ld_col]);
-
             #pragma unroll
-            for (int rt = 0; rt < kRowTiles; ++rt) {
-                uint32_t b0, b1;
-                es_ldmatrix_x2(b0, b1, &smem.pipe.x[cur][rt * 8 + x_ld_row][x_ld_col]);
-                es_mma_m16n8k16_bf16_f32(
-                    acc[rt][0], acc[rt][1], acc[rt][2], acc[rt][3],
-                    a0, a1, a2, a3, b0, b1,
-                    acc[rt][0], acc[rt][1], acc[rt][2], acc[rt][3]);
+            for (int ks = 0; ks < 2; ++ks) {
+                const int k_off = ks << 4;
+                uint32_t a0, a1, a2, a3;
+                es_ldmatrix_x4(a0, a1, a2, a3, &smem.pipe.w[cur][w_ld_row][w_ld_col + k_off]);
+
+                #pragma unroll
+                for (int rt = 0; rt < kRowTiles; ++rt) {
+                    uint32_t b0, b1;
+                    es_ldmatrix_x2(b0, b1, &smem.pipe.x[cur][rt * 8 + x_ld_row][x_ld_col + k_off]);
+                    es_mma_m16n8k16_bf16_f32(
+                        acc[rt][0], acc[rt][1], acc[rt][2], acc[rt][3],
+                        a0, a1, a2, a3, b0, b1,
+                        acc[rt][0], acc[rt][1], acc[rt][2], acc[rt][3]);
+                }
             }
-            __syncthreads();
+
+            if (it + 2 < num_iters) {
+                const int pf_k = k_start + (it + 2) * kBk;
+                load_w_stage(pf, pf_k);
+                load_x_stage(pf, pf_k);
+                es_cp_async_commit_group();
+            }
+            cur = (cur == 2) ? 0 : (cur + 1);
+            pf  = (pf  == 2) ? 0 : (pf  + 1);
         }
+        __syncthreads();
     }
 
     const int group_id = lane >> 2;
@@ -559,8 +658,8 @@ static cudaError_t launch_gemv_dense_bf16_qkv_mr(
 }
 
 // Multi-row fused gate_proj + up_proj + silu(gate)*up BF16 SWAP_AB TensorCore GEMM.
-// Loads x once per CTA into smem (2-stage cp.async), accumulates gate & up in registers,
-// applies SwiGLU in FP32, and writes BF16 directly.
+// Loads x once per CTA into smem (3-stage cp.async, kBk=128) with PDL weight prefetch,
+// accumulates gate & up in registers, applies SwiGLU in FP32, and writes BF16 directly.
 template <int TM, int SPLIT_K>
 __global__ __launch_bounds__(128)
 void gemv_dense_bf16_gate_up_swiglu_mr_kernel(
@@ -573,15 +672,16 @@ void gemv_dense_bf16_gate_up_swiglu_mr_kernel(
     int32_t k_dim,
     int32_t inter_dim)
 {
-    constexpr int kBk = 64;
-    constexpr int kSmemStride = 72;  // 64 + 8 bf16 padding (144 B)
+    constexpr int kBk = 128;
+    constexpr int kStages = 3;
+    constexpr int kSmemStride = 136;  // 128 + 8 bf16 padding (272 B)
     constexpr int kRowTiles = TM / 8;
 
     union SharedTile {
         struct {
-            alignas(16) uint16_t wg[2][16][kSmemStride];
-            alignas(16) uint16_t wu[2][16][kSmemStride];
-            alignas(16) uint16_t x[2][TM][kSmemStride];
+            alignas(16) uint16_t wg[kStages][16][kSmemStride];
+            alignas(16) uint16_t wu[kStages][16][kSmemStride];
+            alignas(16) uint16_t x[kStages][TM][kSmemStride];
         } pipe;
         struct {
             alignas(16) float g[4][TM][16];
@@ -590,47 +690,71 @@ void gemv_dense_bf16_gate_up_swiglu_mr_kernel(
     };
     __shared__ SharedTile smem;
 
-    es_internal::es_pdl_wait();
-
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int n_base = (int)blockIdx.x << 4;
     const int sk = (int)blockIdx.y;
 
-    const int k_tiles64 = (k_dim + kBk - 1) >> 6;
-    const int t_per_sk = (k_tiles64 + SPLIT_K - 1) / SPLIT_K;
-    const int k_start = (sk * t_per_sk) << 6;
-    int k_end = ((sk + 1) * t_per_sk) << 6;
+    const int k_tiles = (k_dim + kBk - 1) >> 7;
+    const int t_per_sk = (k_tiles + SPLIT_K - 1) / SPLIT_K;
+    const int k_start = (sk * t_per_sk) << 7;
+    int k_end = ((sk + 1) * t_per_sk) << 7;
     if (k_end > k_dim) k_end = k_dim;
 
-    auto load_stage = [&](int stage, int k_base) {
-        const int w_r = tid >> 3;
-        const int w_c = (tid & 7) << 3;
-        const int kw = k_base + w_c;
-        uint16_t* dst_wg = &smem.pipe.wg[stage][w_r][w_c];
-        uint16_t* dst_wu = &smem.pipe.wu[stage][w_r][w_c];
-        if (kw < k_end) {
-            const size_t w_off = (size_t)(n_base + w_r) * (size_t)k_dim + (size_t)kw;
-            es_cp_async_cg_16(dst_wg, wg + w_off);
-            es_cp_async_cg_16(dst_wu, wu + w_off);
-        } else {
-            *reinterpret_cast<uint4*>(dst_wg) = make_uint4(0u, 0u, 0u, 0u);
-            *reinterpret_cast<uint4*>(dst_wu) = make_uint4(0u, 0u, 0u, 0u);
-        }
+    const int load_r = tid >> 4;
+    const int load_c = (tid & 15) << 3;
+    const size_t w_row0_off = (size_t)(n_base + load_r) * (size_t)k_dim + (size_t)load_c;
+    const size_t w_row1_off = w_row0_off + (size_t)8 * (size_t)k_dim;
+    const __nv_bfloat16* wg_ptr0 = wg + w_row0_off;
+    const __nv_bfloat16* wg_ptr1 = wg + w_row1_off;
+    const __nv_bfloat16* wu_ptr0 = wu + w_row0_off;
+    const __nv_bfloat16* wu_ptr1 = wu + w_row1_off;
+    const __nv_bfloat16* x_ptr0 = x + (size_t)load_r * (size_t)k_dim + (size_t)load_c;
+    const __nv_bfloat16* x_ptr1 = x_ptr0 + (size_t)8 * (size_t)k_dim;
 
-        if (tid < TM * 8) {
-            const int x_r = tid >> 3;
-            const int x_c = (tid & 7) << 3;
-            const int kx = k_base + x_c;
-            uint16_t* dst_x = &smem.pipe.x[stage][x_r][x_c];
-            if (x_r < rows && kx < k_end) {
-                es_cp_async_cg_16(dst_x, x + (size_t)x_r * (size_t)k_dim + (size_t)kx);
+    auto load_w_stage = [&](int stage, int k_base) {
+        const int kw = k_base + load_c;
+        uint16_t* dst_wg0 = &smem.pipe.wg[stage][load_r][load_c];
+        uint16_t* dst_wg1 = &smem.pipe.wg[stage][load_r + 8][load_c];
+        uint16_t* dst_wu0 = &smem.pipe.wu[stage][load_r][load_c];
+        uint16_t* dst_wu1 = &smem.pipe.wu[stage][load_r + 8][load_c];
+        if (kw < k_end) {
+            es_cp_async_cg_16(dst_wg0, wg_ptr0 + k_base);
+            es_cp_async_cg_16(dst_wg1, wg_ptr1 + k_base);
+            es_cp_async_cg_16(dst_wu0, wu_ptr0 + k_base);
+            es_cp_async_cg_16(dst_wu1, wu_ptr1 + k_base);
+        } else {
+            *reinterpret_cast<uint4*>(dst_wg0) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dst_wg1) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dst_wu0) = make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(dst_wu1) = make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    auto load_x_stage = [&](int stage, int k_base) {
+        const int kx = k_base + load_c;
+        uint16_t* dst_x0 = &smem.pipe.x[stage][load_r][load_c];
+        if (load_r < rows && kx < k_end) {
+            es_cp_async_ca_16(dst_x0, x_ptr0 + k_base);
+        } else {
+            *reinterpret_cast<uint4*>(dst_x0) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if constexpr (TM == 16) {
+            uint16_t* dst_x1 = &smem.pipe.x[stage][load_r + 8][load_c];
+            if (load_r + 8 < rows && kx < k_end) {
+                es_cp_async_ca_16(dst_x1, x_ptr1 + k_base);
             } else {
-                *reinterpret_cast<uint4*>(dst_x) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dst_x1) = make_uint4(0u, 0u, 0u, 0u);
             }
         }
     };
+
+    const int num_iters = (k_end > k_start) ? ((k_end - k_start + kBk - 1) >> 7) : 0;
+    if (num_iters > 0) {
+        load_w_stage(0, k_start);
+    }
+    es_internal::es_pdl_wait();
 
     float acc_g[kRowTiles][4];
     float acc_u[kRowTiles][4];
@@ -646,55 +770,70 @@ void gemv_dense_bf16_gate_up_swiglu_mr_kernel(
         acc_u[rt][3] = 0.0f;
     }
 
-    const int num_iters = (k_end > k_start) ? ((k_end - k_start + kBk - 1) >> 6) : 0;
     if (num_iters > 0) {
-        load_stage(0, k_start);
+        load_x_stage(0, k_start);
         es_cp_async_commit_group();
+        if (num_iters > 1) {
+            load_w_stage(1, k_start + kBk);
+            load_x_stage(1, k_start + kBk);
+            es_cp_async_commit_group();
+        }
 
-        const int k_sub = warp << 4;
+        const int k_sub = warp << 5;
         const int w_ld_row = lane & 15;
         const int w_ld_col = k_sub + ((lane >> 4) << 3);
         const int x_ld_row = lane & 7;
         const int x_ld_col = k_sub + (((lane >> 3) & 1) << 3);
 
+        int cur = 0;
+        int pf = 2;
         for (int it = 0; it < num_iters; ++it) {
-            const int cur = it & 1;
-            const int nxt = cur ^ 1;
             if (it + 1 < num_iters) {
-                load_stage(nxt, k_start + (it + 1) * kBk);
-                es_cp_async_commit_group();
                 es_cp_async_wait_group<1>();
             } else {
                 es_cp_async_wait_group<0>();
             }
             __syncthreads();
 
-            uint32_t b0[kRowTiles], b1[kRowTiles];
             #pragma unroll
-            for (int rt = 0; rt < kRowTiles; ++rt) {
-                es_ldmatrix_x2(b0[rt], b1[rt], &smem.pipe.x[cur][rt * 8 + x_ld_row][x_ld_col]);
+            for (int ks = 0; ks < 2; ++ks) {
+                const int k_off = ks << 4;
+                uint32_t b0[kRowTiles], b1[kRowTiles];
+                #pragma unroll
+                for (int rt = 0; rt < kRowTiles; ++rt) {
+                    es_ldmatrix_x2(b0[rt], b1[rt], &smem.pipe.x[cur][rt * 8 + x_ld_row][x_ld_col + k_off]);
+                }
+
+                uint32_t a0, a1, a2, a3;
+                es_ldmatrix_x4(a0, a1, a2, a3, &smem.pipe.wg[cur][w_ld_row][w_ld_col + k_off]);
+                #pragma unroll
+                for (int rt = 0; rt < kRowTiles; ++rt) {
+                    es_mma_m16n8k16_bf16_f32(
+                        acc_g[rt][0], acc_g[rt][1], acc_g[rt][2], acc_g[rt][3],
+                        a0, a1, a2, a3, b0[rt], b1[rt],
+                        acc_g[rt][0], acc_g[rt][1], acc_g[rt][2], acc_g[rt][3]);
+                }
+
+                es_ldmatrix_x4(a0, a1, a2, a3, &smem.pipe.wu[cur][w_ld_row][w_ld_col + k_off]);
+                #pragma unroll
+                for (int rt = 0; rt < kRowTiles; ++rt) {
+                    es_mma_m16n8k16_bf16_f32(
+                        acc_u[rt][0], acc_u[rt][1], acc_u[rt][2], acc_u[rt][3],
+                        a0, a1, a2, a3, b0[rt], b1[rt],
+                        acc_u[rt][0], acc_u[rt][1], acc_u[rt][2], acc_u[rt][3]);
+                }
             }
 
-            uint32_t a0, a1, a2, a3;
-            es_ldmatrix_x4(a0, a1, a2, a3, &smem.pipe.wg[cur][w_ld_row][w_ld_col]);
-            #pragma unroll
-            for (int rt = 0; rt < kRowTiles; ++rt) {
-                es_mma_m16n8k16_bf16_f32(
-                    acc_g[rt][0], acc_g[rt][1], acc_g[rt][2], acc_g[rt][3],
-                    a0, a1, a2, a3, b0[rt], b1[rt],
-                    acc_g[rt][0], acc_g[rt][1], acc_g[rt][2], acc_g[rt][3]);
+            if (it + 2 < num_iters) {
+                const int pf_k = k_start + (it + 2) * kBk;
+                load_w_stage(pf, pf_k);
+                load_x_stage(pf, pf_k);
+                es_cp_async_commit_group();
             }
-
-            es_ldmatrix_x4(a0, a1, a2, a3, &smem.pipe.wu[cur][w_ld_row][w_ld_col]);
-            #pragma unroll
-            for (int rt = 0; rt < kRowTiles; ++rt) {
-                es_mma_m16n8k16_bf16_f32(
-                    acc_u[rt][0], acc_u[rt][1], acc_u[rt][2], acc_u[rt][3],
-                    a0, a1, a2, a3, b0[rt], b1[rt],
-                    acc_u[rt][0], acc_u[rt][1], acc_u[rt][2], acc_u[rt][3]);
-            }
-            __syncthreads();
+            cur = (cur == 2) ? 0 : (cur + 1);
+            pf  = (pf  == 2) ? 0 : (pf  + 1);
         }
+        __syncthreads();
     }
 
     const int group_id = lane >> 2;
@@ -1123,23 +1262,9 @@ es_status_t es_gemv_dense(
         if (rows >= 2 && rows <= 16 &&
             (k_dim & 15) == 0 && (n_dim & 15) == 0 &&
             (((uintptr_t)x | (uintptr_t)w) & 15) == 0) {
-            const int32_t n_tiles = n_dim >> 4;
-            const int num_sms = get_device_sm_count();
-            int split_k = 1;
             float* d_sk_buf = nullptr;
-            if (n_tiles < num_sms && k_dim >= 128) {
-                d_sk_buf = get_bf16_mr_splitk_buf();
-                if (d_sk_buf != nullptr) {
-                    const int want = (num_sms + n_tiles - 1) / n_tiles;
-                    if (want >= 8 && k_dim >= 512) split_k = 8;
-                    else if (want >= 4 && k_dim >= 256) split_k = 4;
-                    else if (want >= 2 && k_dim >= 128) split_k = 2;
-                    while (split_k > 1 &&
-                           (size_t)split_k * (size_t)rows * (size_t)n_dim > kBf16MrSplitKCap) {
-                        split_k >>= 1;
-                    }
-                }
-            }
+            const int split_k = choose_bf16_mr_split_k(
+                n_dim >> 4, rows, k_dim, (size_t)rows * (size_t)n_dim, &d_sk_buf);
             cudaError_t err = launch_gemv_dense_bf16_mr(
                 (const __nv_bfloat16*)x, (const __nv_bfloat16*)w, (__nv_bfloat16*)y,
                 d_sk_buf, rows, k_dim, n_dim, split_k, cu_stream);
@@ -1289,23 +1414,9 @@ es_status_t es_gemv_dense_bf16_qkv(
         (k_dim & 15) == 0 && (q_dim & 15) == 0 && (kv_dim & 15) == 0 &&
         (((uintptr_t)x | (uintptr_t)wq | (uintptr_t)wk | (uintptr_t)wv) & 15) == 0) {
         const int32_t total_n = q_dim + 2 * kv_dim;
-        const int32_t n_tiles = total_n >> 4;
-        const int num_sms = get_device_sm_count();
-        int split_k = 1;
         float* d_sk_buf = nullptr;
-        if (n_tiles < num_sms && k_dim >= 128) {
-            d_sk_buf = get_bf16_mr_splitk_buf();
-            if (d_sk_buf != nullptr) {
-                const int want = (num_sms + n_tiles - 1) / n_tiles;
-                if (want >= 8 && k_dim >= 512) split_k = 8;
-                else if (want >= 4 && k_dim >= 256) split_k = 4;
-                else if (want >= 2 && k_dim >= 128) split_k = 2;
-                while (split_k > 1 &&
-                       (size_t)split_k * (size_t)rows * (size_t)total_n > kBf16MrSplitKCap) {
-                    split_k >>= 1;
-                }
-            }
-        }
+        const int split_k = choose_bf16_mr_split_k(
+            total_n >> 4, rows, k_dim, (size_t)rows * (size_t)total_n, &d_sk_buf);
         cudaError_t err = launch_gemv_dense_bf16_qkv_mr(
             (const __nv_bfloat16*)x,
             (const __nv_bfloat16*)wq, (const __nv_bfloat16*)wk, (const __nv_bfloat16*)wv,
@@ -1342,23 +1453,9 @@ es_status_t es_gemv_dense_bf16_gate_up_swiglu(
     if (rows >= 2 && rows <= 16 &&
         (k_dim & 15) == 0 && (inter_dim & 15) == 0 &&
         (((uintptr_t)x | (uintptr_t)wg | (uintptr_t)wu) & 15) == 0) {
-        const int32_t n_tiles = inter_dim >> 4;
-        const int num_sms = get_device_sm_count();
-        int split_k = 1;
         float* d_sk_buf = nullptr;
-        if (n_tiles < num_sms && k_dim >= 128) {
-            d_sk_buf = get_bf16_mr_splitk_buf();
-            if (d_sk_buf != nullptr) {
-                const int want = (num_sms + n_tiles - 1) / n_tiles;
-                if (want >= 8 && k_dim >= 512) split_k = 8;
-                else if (want >= 4 && k_dim >= 256) split_k = 4;
-                else if (want >= 2 && k_dim >= 128) split_k = 2;
-                while (split_k > 1 &&
-                       2ULL * (size_t)split_k * (size_t)rows * (size_t)inter_dim > kBf16MrSplitKCap) {
-                    split_k >>= 1;
-                }
-            }
-        }
+        const int split_k = choose_bf16_mr_split_k(
+            inter_dim >> 4, rows, k_dim, 2ULL * (size_t)rows * (size_t)inter_dim, &d_sk_buf);
         cudaError_t err = launch_gemv_dense_bf16_gate_up_swiglu_mr(
             (const __nv_bfloat16*)x,
             (const __nv_bfloat16*)wg, (const __nv_bfloat16*)wu,

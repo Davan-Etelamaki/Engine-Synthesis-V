@@ -1310,31 +1310,19 @@ static es_status_t moe_topk_dispatch(
 
     if (rows <= kRouterMaxFusedRows && num_experts <= kRouterMaxExperts && top_k <= kRouterFastMaxTopK) {
         int32_t total_warps = num_experts + (has_shared ? 1 : 0);
-        // For multi-row decode (rows >= 2) with E <= 512, 1 warp/CTA with split_k=1 gives
-        // 513 CTAs (saturates all SMs), zero block barriers (PDL warp trigger), and halves partial traffic.
-        const bool use_1w_sk1 = (rows >= 2) && (total_warps >= 256) && (total_warps <= 513);
-        int32_t split_k = use_1w_sk1
-            ? 1
-            : ((hidden_dim >= 2048 && (hidden_dim & 7) == 0 && total_warps <= 513) ? 2 : 1);
+        // 2 warps/CTA (64 threads) with split_k=2 for hidden_dim >= 2048 maximizes SM occupancy and halves K-loop latency.
+        int32_t split_k = (hidden_dim >= 2048 && (hidden_dim & 7) == 0 && total_warps <= 513) ? 2 : 1;
         const half* sg_w = has_shared ? (const half*)shared_gate_w_f16 : nullptr;
         const int32_t hs = has_shared ? 1 : 0;
-        auto launch_v2 = [&](auto kfn, dim3 g, unsigned int b) {
-            return es_internal::launch_kernel_pdl(kfn, g, dim3(b, 1u, 1u), 0, cu_stream,
+        dim3 grid((unsigned int)((total_warps + 1) / 2), (unsigned)split_k, 1u);
+        auto launch_v2 = [&](auto kfn) {
+            return es_internal::launch_kernel_pdl(kfn, grid, dim3(64u, 1u, 1u), 0, cu_stream,
                 (const half*)hidden_f16, (const half*)gate_w_f16, sg_w, rows, hidden_dim, num_experts, hs, split_k);
         };
-        cudaError_t err = cudaSuccess;
-        if (use_1w_sk1) {
-            dim3 g((unsigned int)total_warps, 1u, 1u);
-            err = (rows <= 4) ? launch_v2(moe_router_gemv_splitk_v2_kernel<4, 1>, g, 32u)
-                : (rows <= 8) ? launch_v2(moe_router_gemv_splitk_v2_kernel<8, 1>, g, 32u)
-                : launch_v2(moe_router_gemv_splitk_v2_kernel<16, 1>, g, 32u);
-        } else {
-            dim3 g((unsigned int)((total_warps + 1) / 2), (unsigned)split_k, 1u);
-            err = (rows == 1) ? launch_v2(moe_router_gemv_splitk_v2_kernel<1, 2>, g, 64u)
-                : (rows <= 4) ? launch_v2(moe_router_gemv_splitk_v2_kernel<4, 2>, g, 64u)
-                : (rows <= 8) ? launch_v2(moe_router_gemv_splitk_v2_kernel<8, 2>, g, 64u)
-                : launch_v2(moe_router_gemv_splitk_v2_kernel<16, 2>, g, 64u);
-        }
+        cudaError_t err = (rows == 1) ? launch_v2(moe_router_gemv_splitk_v2_kernel<1, 2>)
+                        : (rows <= 4) ? launch_v2(moe_router_gemv_splitk_v2_kernel<4, 2>)
+                        : (rows <= 8) ? launch_v2(moe_router_gemv_splitk_v2_kernel<8, 2>)
+                                      : launch_v2(moe_router_gemv_splitk_v2_kernel<16, 2>);
         if (err != cudaSuccess) {
             return ES_ERR_CUDA;
         }

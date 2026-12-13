@@ -508,13 +508,13 @@ __device__ __forceinline__ void pk_load_ssm4(const SsmT* ptr, float out[4]);
 
 template <>
 __device__ __forceinline__ void pk_load_ssm4<float>(const float* ptr, float out[4]) {
-    float4 v = *reinterpret_cast<const float4*>(ptr);
+    float4 v = __ldcs(reinterpret_cast<const float4*>(ptr));
     out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
 }
 
 template <>
 __device__ __forceinline__ void pk_load_ssm4<half>(const half* ptr, float out[4]) {
-    uint2 pkt = *reinterpret_cast<const uint2*>(ptr);
+    uint2 pkt = __ldcs(reinterpret_cast<const uint2*>(ptr));
     float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&pkt.x));
     float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&pkt.y));
     out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
@@ -534,17 +534,22 @@ __device__ __forceinline__ void pk_store_ssm4(SsmT* ptr, const float in[4]);
 
 template <>
 __device__ __forceinline__ void pk_store_ssm4<float>(float* ptr, const float in[4]) {
-    *reinterpret_cast<float4*>(ptr) = make_float4(in[0], in[1], in[2], in[3]);
+    asm volatile(
+        "st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+        :: "l"(ptr), "f"(in[0]), "f"(in[1]), "f"(in[2]), "f"(in[3])
+        : "memory");
 }
 
 template <>
 __device__ __forceinline__ void pk_store_ssm4<half>(half* ptr, const float in[4]) {
     half2 h0 = __floats2half2_rn(in[0], in[1]);
     half2 h1 = __floats2half2_rn(in[2], in[3]);
-    uint2 pkt;
-    pkt.x = *reinterpret_cast<const uint32_t*>(&h0);
-    pkt.y = *reinterpret_cast<const uint32_t*>(&h1);
-    *reinterpret_cast<uint2*>(ptr) = pkt;
+    uint32_t x = *reinterpret_cast<const uint32_t*>(&h0);
+    uint32_t y = *reinterpret_cast<const uint32_t*>(&h1);
+    asm volatile(
+        "st.global.cs.v2.u32 [%0], {%1, %2};"
+        :: "l"(ptr), "r"(x), "r"(y)
+        : "memory");
 }
 
 template <typename SsmT>

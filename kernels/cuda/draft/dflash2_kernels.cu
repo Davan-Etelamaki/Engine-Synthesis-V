@@ -60,17 +60,17 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_dynamic_conv_bf1
     int kernel_size,
     int side)
 {
-    es_internal::es_pdl_wait();
     const int c = (int)blockIdx.x * kDFlash2BlockThreads + (int)threadIdx.x;
     const int t = (int)blockIdx.y;
     const int b = (int)blockIdx.z;
-    if (b < bsz && t < block_size && c < hidden_dim) {
-        const int num_groups = hidden_dim / group_size;
-        const int g = c / group_size;
-        const int64_t x_batch_base = (int64_t)b * (int64_t)block_size * (int64_t)hidden_dim + c;
-        const int64_t tok_dyn_base = ((int64_t)b * (int64_t)block_size + (int64_t)t) * (int64_t)(2 * kernel_size) * (int64_t)num_groups;
-        const int64_t side_base_k  = (int64_t)side * (int64_t)kernel_size;
-
+    const bool active = (b < bsz && t < block_size && c < hidden_dim);
+    const int num_groups = hidden_dim / group_size;
+    const int g = c / group_size;
+    const int64_t x_batch_base = (int64_t)b * (int64_t)block_size * (int64_t)hidden_dim + c;
+    const int64_t tok_dyn_base = ((int64_t)b * (int64_t)block_size + (int64_t)t) * (int64_t)(2 * kernel_size) * (int64_t)num_groups;
+    const int64_t side_base_k  = (int64_t)side * (int64_t)kernel_size;
+    es_internal::es_pdl_wait();
+    if (active) {
         float acc = 0.0f;
         for (int k = 0; k < kernel_size; ++k) {
             const int t_src = t - k;
@@ -925,13 +925,36 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_swiglu_bf16_kern
 // ============================================================================
 // 7. BF16 in-place residual add: dst += addend in FP32
 // ============================================================================
+__global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_residual_add_bf16_vec8_kernel(
+    __nv_bfloat16* __restrict__ dst_bf16,
+    const __nv_bfloat16* __restrict__ addend_bf16,
+    int32_t vec_elems)
+{
+    const int32_t i = (int32_t)blockIdx.x * kDFlash2BlockThreads + (int32_t)threadIdx.x;
+    es_internal::es_pdl_wait();
+    if (i < vec_elems) {
+        uint4 dv = reinterpret_cast<uint4*>(dst_bf16)[i];
+        const uint4 av = reinterpret_cast<const uint4*>(addend_bf16)[i];
+        __nv_bfloat162* dp = reinterpret_cast<__nv_bfloat162*>(&dv);
+        const __nv_bfloat162* ap = reinterpret_cast<const __nv_bfloat162*>(&av);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 df = __bfloat1622float2(dp[j]);
+            const float2 af = __bfloat1622float2(ap[j]);
+            dp[j] = __floats2bfloat162_rn(df.x + af.x, df.y + af.y);
+        }
+        reinterpret_cast<uint4*>(dst_bf16)[i] = dv;
+    }
+    es_internal::es_pdl_trigger();
+}
+
 __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_residual_add_bf16_kernel(
     __nv_bfloat16* __restrict__ dst_bf16,
     const __nv_bfloat16* __restrict__ addend_bf16,
     int32_t elems)
 {
-    es_internal::es_pdl_wait();
     const int32_t i = (int32_t)blockIdx.x * kDFlash2BlockThreads + (int32_t)threadIdx.x;
+    es_internal::es_pdl_wait();
     if (i < elems) {
         dst_bf16[i] = f32_to_bf16(bf16_to_f32(dst_bf16[i]) + bf16_to_f32(addend_bf16[i]));
     }
@@ -941,13 +964,37 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_residual_add_bf1
 // ============================================================================
 // 8. BF16 -> FP16 elementwise cast
 // ============================================================================
+__global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_cast_bf16_to_f16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ src_bf16,
+    half* __restrict__ dst_f16,
+    int32_t vec_elems)
+{
+    const int32_t i = (int32_t)blockIdx.x * kDFlash2BlockThreads + (int32_t)threadIdx.x;
+    es_internal::es_pdl_wait();
+    if (i < vec_elems) {
+        const uint4 sv = reinterpret_cast<const uint4*>(src_bf16)[i];
+        uint4 dv;
+        const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+        half2* dp = reinterpret_cast<half2*>(&dv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 sf = __bfloat1622float2(sp[j]);
+            const float c0 = isfinite(sf.x) ? fminf(fmaxf(sf.x, -65504.0f), 65504.0f) : 0.0f;
+            const float c1 = isfinite(sf.y) ? fminf(fmaxf(sf.y, -65504.0f), 65504.0f) : 0.0f;
+            dp[j] = __floats2half2_rn(c0, c1);
+        }
+        reinterpret_cast<uint4*>(dst_f16)[i] = dv;
+    }
+    es_internal::es_pdl_trigger();
+}
+
 __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_cast_bf16_to_f16_kernel(
     const __nv_bfloat16* __restrict__ src_bf16,
     half* __restrict__ dst_f16,
     int32_t elems)
 {
-    es_internal::es_pdl_wait();
     const int32_t i = (int32_t)blockIdx.x * kDFlash2BlockThreads + (int32_t)threadIdx.x;
+    es_internal::es_pdl_wait();
     if (i < elems) {
         const float v = bf16_to_f32(src_bf16[i]);
         const float clamped = isfinite(v) ? fminf(fmaxf(v, -65504.0f), 65504.0f) : 0.0f;
@@ -1251,6 +1298,18 @@ extern "C" es_status_t es_dflash2_residual_add_bf16(
         return ES_OK;
     }
 
+    if ((((uintptr_t)dst_bf16 | (uintptr_t)addend_bf16) & 15) == 0 && (elems & 7) == 0) {
+        const int32_t vec_elems = elems >> 3;
+        const int32_t blocks = (vec_elems + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads;
+        cudaError_t err = es_internal::launch_kernel_pdl(
+            dflash2_residual_add_bf16_vec8_kernel,
+            dim3((unsigned)blocks, 1, 1), dim3(kDFlash2BlockThreads, 1, 1), 0,
+            reinterpret_cast<cudaStream_t>(stream),
+            reinterpret_cast<__nv_bfloat16*>(dst_bf16),
+            reinterpret_cast<const __nv_bfloat16*>(addend_bf16), vec_elems);
+        return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    }
+
     const int32_t blocks = (elems + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads;
     cudaError_t err = es_internal::launch_kernel_pdl(
         dflash2_residual_add_bf16_kernel,
@@ -1272,6 +1331,18 @@ extern "C" es_status_t es_dflash2_cast_bf16_to_f16(
     }
     if (elems == 0) {
         return ES_OK;
+    }
+
+    if ((((uintptr_t)src_bf16 | (uintptr_t)dst_f16) & 15) == 0 && (elems & 7) == 0) {
+        const int32_t vec_elems = elems >> 3;
+        const int32_t blocks = (vec_elems + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads;
+        cudaError_t err = es_internal::launch_kernel_pdl(
+            dflash2_cast_bf16_to_f16_vec8_kernel,
+            dim3((unsigned)blocks, 1, 1), dim3(kDFlash2BlockThreads, 1, 1), 0,
+            reinterpret_cast<cudaStream_t>(stream),
+            reinterpret_cast<const __nv_bfloat16*>(src_bf16),
+            reinterpret_cast<half*>(dst_f16), vec_elems);
+        return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }
 
     const int32_t blocks = (elems + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads;
