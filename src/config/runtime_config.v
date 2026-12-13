@@ -51,7 +51,7 @@ pub mut:
 	mtp_shortlist_blocks   int
 	prefill_nvfp4_enabled  bool   = true
 	moe_spec_budget        int
-	spec_tree_enabled      bool   = false
+	spec_tree_enabled      bool
 	triangle_mix_start_qsa int    = 6
 	uniprefill_keep_ratio     f32  = 1.0
 	qsa_sparse_enabled        bool = true
