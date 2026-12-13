@@ -2257,3 +2257,28 @@ fn test_template_extrap_shifted_linear_recovery() {
 	}
 	assert decoded.starts_with('\tEntry{ id: 25, port: 8028, weight: 145 },\n\tEntry{ id: 26, port: 8029, weight: 150 },'), 'expected shifted linear recovery to id 25/26, got: ${decoded}'
 }
+
+fn test_template_extrap_viewbox_grid_cold_wide() {
+	vocab := [
+		'<svg viewBox="', ' ', '">', '<rect x="', '" y="', '" width="', '" height="', '" />', '\n',
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+	]
+	dmap := build_digit_vocab_map_from_vocab_strs(vocab)
+	mut s2id := map[string]u32{}
+	for i, s in vocab {
+		s2id[s] = u32(i)
+	}
+	mut parts := ['<svg viewBox="', '0', ' ', '0', ' ', '1', '0', '0', '0', ' ', '8', '0', '0', '">', '\n']
+	for col in 0 .. 2 {
+		parts << ['<rect x="']
+		for ch in '${col * 100}' {
+			parts << ch.ascii_str()
+		}
+		parts << ['" y="', '0', '" width="', '9', '0', '" height="', '9', '0', '" />', '\n']
+	}
+	toks := encode_test_parts(parts, s2id)
+	mtp_cand := encode_test_parts(['<rect x="', '2'], s2id)
+	mut te := TemplateExtrapolator{}
+	draft_toks := te.try_propose_over_replay(toks, &dmap, mtp_cand, []u32{}, false, 0, 511)
+	assert draft_toks.len == 511, 'expected cold viewBox grid to propose wide (511), got ${draft_toks.len}'
+}

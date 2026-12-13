@@ -52,6 +52,7 @@ pub:
 	slot_count        int
 	period_len        int
 	has_nonconst_slot bool
+	cold_wide         bool
 	source            string
 }
 
@@ -216,13 +217,6 @@ fn leading_match_len(a []u32, b []u32) int {
 	return n
 }
 
-fn exp_copy_window_double(cur int, max_tokens int) int {
-	if max_tokens < 1 { return 0 }
-	lim := if max_tokens > 1023 { 1023 } else { max_tokens }
-	next_w := if cur < 63 { 63 } else if cur < 255 { 255 } else { cur * 2 + 1 }
-	return if next_w < lim { next_w } else { lim }
-}
-
 pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap &DigitVocabMap, mtp_cand []u32, replay_draft []u32, used_replay bool, full_copy_streak int, eff_replay_max int) []u32 {
 	cold_cap := if eff_replay_max < 63 { eff_replay_max } else { 63 }
 	tpl_cap := if te.streak >= 1 {
@@ -230,7 +224,10 @@ pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap 
 	} else {
 		cold_cap
 	}
-	tp := te.propose(tokens, dmap, tpl_cap)
+	mut tp := te.propose(tokens, dmap, tpl_cap)
+	if te.streak == 0 && tp.cold_wide && eff_replay_max > tpl_cap {
+		tp = te.propose(tokens, dmap, contracts.snap_replay_width_to_bucket(eff_replay_max, eff_replay_max))
+	}
 	min_prop := if tp.source == 'wildcard' || tp.source == 'svg_coord' { 4 } else { 6 }
 	if tp.draft.len < min_prop {
 		return []u32{}
@@ -569,7 +566,7 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 			}
 		}
 	}
-	apply_svg_viewbox_grid_wrap(lines, k, period, chrono, dmap, mut slot_preds, slot_ok)
+	viewbox_grid := apply_svg_viewbox_grid_wrap(lines, k, period, chrono, dmap, mut slot_preds, slot_ok)
 	n_floats := last_blk.float_vals.len
 	mut float_preds := [][]i64{len: n_floats}
 	mut float_fracs := []int{len: n_floats}
@@ -708,6 +705,7 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 		slot_count:        n_slots + n_floats
 		period_len:        period
 		has_nonconst_slot: has_nonconst
+		cold_wide:         viewbox_grid && all_ok
 		source:            'template'
 	}, all_ok
 }

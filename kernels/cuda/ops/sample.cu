@@ -45,44 +45,34 @@ __device__ __forceinline__ float sample_block_sum(float val, float* sh_warps, in
     return sh_warps[0];
 }
 
+template <bool BROADCAST = true>
 __device__ __forceinline__ void sample_block_max_idx(
     float val, int32_t idx, float* sh_val, int32_t* sh_idx,
     int num_warps, float* out_val, int32_t* out_idx)
 {
-    int lane = threadIdx.x & 31;
-    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31, warp_id = threadIdx.x >> 5;
+    #pragma unroll
     for (int m = 16; m > 0; m >>= 1) {
         float ov = __shfl_xor_sync(0xFFFFFFFFu, val, m);
         int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, m);
-        if (ov > val || (ov == val && oi >= 0 && (idx < 0 || oi < idx))) {
-            val = ov;
-            idx = oi;
-        }
+        if (ov > val || (ov == val && oi >= 0 && (idx < 0 || oi < idx))) { val = ov; idx = oi; }
     }
-    if (lane == 0) {
-        sh_val[warp_id] = val;
-        sh_idx[warp_id] = idx;
-    }
+    if (lane == 0) { sh_val[warp_id] = val; sh_idx[warp_id] = idx; }
     __syncthreads();
     if (warp_id == 0) {
         float wv = (lane < num_warps) ? sh_val[lane] : -INFINITY;
         int32_t wi = (lane < num_warps) ? sh_idx[lane] : -1;
-        for (int m = 16; m > 0; m >>= 1) {
+        for (int m = (num_warps > 8 ? 16 : 4); m > 0; m >>= 1) {
             float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, m);
             int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, m);
-            if (ov > wv || (ov == wv && oi >= 0 && (wi < 0 || oi < wi))) {
-                wv = ov;
-                wi = oi;
-            }
+            if (ov > wv || (ov == wv && oi >= 0 && (wi < 0 || oi < wi))) { wv = ov; wi = oi; }
         }
         if (lane == 0) {
-            sh_val[0] = wv;
-            sh_idx[0] = wi;
+            if constexpr (BROADCAST) { sh_val[0] = wv; sh_idx[0] = wi; }
+            else { *out_val = wv; *out_idx = wi; }
         }
     }
-    __syncthreads();
-    *out_val = sh_val[0];
-    *out_idx = sh_idx[0];
+    if constexpr (BROADCAST) { __syncthreads(); *out_val = sh_val[0]; *out_idx = sh_idx[0]; }
 }
 
 __device__ __forceinline__ void argmax_accum_elem(
@@ -130,45 +120,62 @@ __device__ __forceinline__ void combine_max_idx_lse(
     }
 }
 
+template <bool BROADCAST = true>
 __device__ __forceinline__ void sample_block_max_idx_lse(
     float val, int32_t idx, float sum, float inv_temp,
     float* sh_val, int32_t* sh_idx, float* sh_sum,
     int num_warps, float* out_val, int32_t* out_idx, float* out_sum)
 {
-    int lane = threadIdx.x & 31;
-    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31, warp_id = threadIdx.x >> 5;
+    #pragma unroll
     for (int m = 16; m > 0; m >>= 1) {
-        float ov = __shfl_xor_sync(0xFFFFFFFFu, val, m);
-        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, m);
-        float os = __shfl_xor_sync(0xFFFFFFFFu, sum, m);
-        combine_max_idx_lse(val, idx, sum, ov, oi, os, inv_temp);
+        combine_max_idx_lse(val, idx, sum, __shfl_xor_sync(0xFFFFFFFFu, val, m),
+            __shfl_xor_sync(0xFFFFFFFFu, idx, m), __shfl_xor_sync(0xFFFFFFFFu, sum, m), inv_temp);
     }
-    if (lane == 0) {
-        sh_val[warp_id] = val;
-        sh_idx[warp_id] = idx;
-        sh_sum[warp_id] = sum;
-    }
+    if (lane == 0) { sh_val[warp_id] = val; sh_idx[warp_id] = idx; sh_sum[warp_id] = sum; }
     __syncthreads();
     if (warp_id == 0) {
         float wv = (lane < num_warps) ? sh_val[lane] : -INFINITY;
         int32_t wi = (lane < num_warps) ? sh_idx[lane] : -1;
         float ws = (lane < num_warps) ? sh_sum[lane] : 0.0f;
-        for (int m = 16; m > 0; m >>= 1) {
-            float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, m);
-            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, m);
-            float os = __shfl_xor_sync(0xFFFFFFFFu, ws, m);
-            combine_max_idx_lse(wv, wi, ws, ov, oi, os, inv_temp);
+        for (int m = (num_warps > 8 ? 16 : 4); m > 0; m >>= 1) {
+            combine_max_idx_lse(wv, wi, ws, __shfl_xor_sync(0xFFFFFFFFu, wv, m),
+                __shfl_xor_sync(0xFFFFFFFFu, wi, m), __shfl_xor_sync(0xFFFFFFFFu, ws, m), inv_temp);
         }
         if (lane == 0) {
-            sh_val[0] = wv;
-            sh_idx[0] = wi;
-            sh_sum[0] = ws;
+            if constexpr (BROADCAST) { sh_val[0] = wv; sh_idx[0] = wi; sh_sum[0] = ws; }
+            else { *out_val = wv; *out_idx = wi; *out_sum = ws; }
         }
     }
+    if constexpr (BROADCAST) { __syncthreads(); *out_val = sh_val[0]; *out_idx = sh_idx[0]; *out_sum = sh_sum[0]; }
+}
+
+__device__ __forceinline__ void sample_block_max_idx_lse_min_tid0(
+    float val, int32_t idx, float sum, float mn, float inv_temp,
+    float* sh_val, int32_t* sh_idx, float* sh_sum, float* sh_min,
+    int num_warps, float* out_val, int32_t* out_idx, float* out_sum, float* out_min)
+{
+    int lane = threadIdx.x & 31, warp_id = threadIdx.x >> 5;
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        mn = fminf(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, m));
+        combine_max_idx_lse(val, idx, sum, __shfl_xor_sync(0xFFFFFFFFu, val, m),
+            __shfl_xor_sync(0xFFFFFFFFu, idx, m), __shfl_xor_sync(0xFFFFFFFFu, sum, m), inv_temp);
+    }
+    if (lane == 0) { sh_val[warp_id] = val; sh_idx[warp_id] = idx; sh_sum[warp_id] = sum; sh_min[warp_id] = mn; }
     __syncthreads();
-    *out_val = sh_val[0];
-    *out_idx = sh_idx[0];
-    *out_sum = sh_sum[0];
+    if (warp_id == 0) {
+        float wv = (lane < num_warps) ? sh_val[lane] : -INFINITY;
+        int32_t wi = (lane < num_warps) ? sh_idx[lane] : -1;
+        float ws = (lane < num_warps) ? sh_sum[lane] : 0.0f;
+        float wm = (lane < num_warps) ? sh_min[lane] : INFINITY;
+        for (int m = (num_warps > 8 ? 16 : 4); m > 0; m >>= 1) {
+            wm = fminf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, m));
+            combine_max_idx_lse(wv, wi, ws, __shfl_xor_sync(0xFFFFFFFFu, wv, m),
+                __shfl_xor_sync(0xFFFFFFFFu, wi, m), __shfl_xor_sync(0xFFFFFFFFu, ws, m), inv_temp);
+        }
+        if (lane == 0) { *out_val = wv; *out_idx = wi; *out_sum = ws; *out_min = wm; }
+    }
 }
 
 constexpr int ARGMAX_GRID_X = 128;
@@ -300,7 +307,7 @@ __global__ void argmax_stage1_kernel(
     int32_t best_i = -1;
     if constexpr (NEED_LOGPROB) {
         float best_s = 0.0f;
-        sample_block_max_idx_lse(
+        sample_block_max_idx_lse<false>(
             lmax, lmax_id, lsum, inv_temp,
             sh_val, sh_idx, sh_sum, num_warps,
             &best_v, &best_i, &best_s);
@@ -311,7 +318,7 @@ __global__ void argmax_stage1_kernel(
             g_argmax_partial_sum[out_off] = best_s;
         }
     } else {
-        sample_block_max_idx(lmax, lmax_id, sh_val, sh_idx, num_warps, &best_v, &best_i);
+        sample_block_max_idx<false>(lmax, lmax_id, sh_val, sh_idx, num_warps, &best_v, &best_i);
         if (tid == 0) {
             int out_off = b * ARGMAX_GRID_X + cta;
             g_argmax_partial_val[out_off] = best_v;
@@ -343,7 +350,7 @@ __global__ void argmax_stage2_kernel(
     if constexpr (NEED_LOGPROB) {
         float s = (tid < ARGMAX_GRID_X) ? g_argmax_partial_sum[base + tid] : 0.0f;
         float gsum = 0.0f;
-        sample_block_max_idx_lse(
+        sample_block_max_idx_lse<false>(
             v, idx, s, inv_temp,
             sh_val, sh_idx, sh_sum, num_warps,
             &gmax, &gid, &gsum);
@@ -354,7 +361,7 @@ __global__ void argmax_stage2_kernel(
             }
         }
     } else {
-        sample_block_max_idx(v, idx, sh_val, sh_idx, num_warps, &gmax, &gid);
+        sample_block_max_idx<false>(v, idx, sh_val, sh_idx, num_warps, &gmax, &gid);
         if (tid == 0) {
             if (d_out_tokens) d_out_tokens[b] = (gid >= 0) ? gid : 0;
         }
@@ -369,6 +376,7 @@ __global__ void sample_stats_stage1_kernel(
     __shared__ float sh_val[32];
     __shared__ int32_t sh_idx[32];
     __shared__ float sh_sum[32];
+    __shared__ float sh_min[32];
 
     const int b = blockIdx.y;
     const int cta = blockIdx.x;
@@ -426,11 +434,11 @@ __global__ void sample_stats_stage1_kernel(
     float best_v = -INFINITY;
     int32_t best_i = -1;
     float best_s = 0.0f;
-    sample_block_max_idx_lse(
-        lmax, lmax_id, lsum, inv_temp,
-        sh_val, sh_idx, sh_sum, num_warps,
-        &best_v, &best_i, &best_s);
-    float best_min = sample_block_min(lmin, sh_val, num_warps);
+    float best_min = INFINITY;
+    sample_block_max_idx_lse_min_tid0(
+        lmax, lmax_id, lsum, lmin, inv_temp,
+        sh_val, sh_idx, sh_sum, sh_min, num_warps,
+        &best_v, &best_i, &best_s, &best_min);
     if (tid == 0) {
         const int out_off = b * ARGMAX_GRID_X + cta;
         g_argmax_partial_val[out_off] = best_v;
@@ -560,6 +568,7 @@ __global__ void sample_stats_stage2_kernel(
     __shared__ float sh_val[32];
     __shared__ int32_t sh_idx[32];
     __shared__ float sh_sum[32];
+    __shared__ float sh_min[32];
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
@@ -580,11 +589,11 @@ __global__ void sample_stats_stage2_kernel(
     float gmax = -INFINITY;
     int32_t gid = -1;
     float gsum = 0.0f;
-    sample_block_max_idx_lse(
-        v, idx, s, inv_temp,
-        sh_val, sh_idx, sh_sum, num_warps,
-        &gmax, &gid, &gsum);
-    float gmin = sample_block_min(mn, sh_val, num_warps);
+    float gmin = INFINITY;
+    sample_block_max_idx_lse_min_tid0(
+        v, idx, s, mn, inv_temp,
+        sh_val, sh_idx, sh_sum, sh_min, num_warps,
+        &gmax, &gid, &gsum, &gmin);
 
     if (tid == 0) {
         g_sample_strict_cnt[b] = 0u;
@@ -1042,8 +1051,6 @@ __global__ void sample_topk_finalize_kernel(
     float top_p,
     uint64_t rng_seed)
 {
-    __shared__ float sh_warps[32];
-    __shared__ int32_t sh_idx[32];
     __shared__ float sh_cand_val[SAMPLE_CAND_MAX];
     __shared__ int32_t sh_cand_id[SAMPLE_CAND_MAX];
     __shared__ float sh_sel_prob[256];
@@ -1055,7 +1062,6 @@ __global__ void sample_topk_finalize_kernel(
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const int num_warps = blockDim.x >> 5;
     const SampleRowState st = g_sample_state[b];
     if (st.done) return;
 
@@ -2541,7 +2547,7 @@ void raw_f16_argmax_stage1_kernel(const half* __restrict__ logits, int32_t vocab
 
     float best_v = -INFINITY;
     int32_t best_i = -1;
-    sample_block_max_idx(lmax, lmax_id, sh_val, sh_idx, num_warps, &best_v, &best_i);
+    sample_block_max_idx<false>(lmax, lmax_id, sh_val, sh_idx, num_warps, &best_v, &best_i);
     if (tid == 0) {
         g_raw_topk_val[cta] = best_v;
         g_raw_topk_idx[cta] = best_i;
@@ -2550,19 +2556,21 @@ void raw_f16_argmax_stage1_kernel(const half* __restrict__ logits, int32_t vocab
 
 __global__ __launch_bounds__(32)
 void raw_f16_argmax_stage2_kernel(int32_t* __restrict__ d_out_token) {
-    __shared__ float sh_val[32];
-    __shared__ int32_t sh_idx[32];
-
     const int tid = (int)threadIdx.x;
-    const int num_warps = (int)(blockDim.x >> 5);
-    const float v = (tid < RAW_TOPK_GRID_X) ? g_raw_topk_val[tid] : -INFINITY;
-    const int32_t i = (tid < RAW_TOPK_GRID_X) ? g_raw_topk_idx[tid] : -1;
+    float v = (tid < RAW_TOPK_GRID_X) ? g_raw_topk_val[tid] : -INFINITY;
+    int32_t i = (tid < RAW_TOPK_GRID_X) ? g_raw_topk_idx[tid] : -1;
 
-    float gmax = -INFINITY;
-    int32_t gid = -1;
-    sample_block_max_idx(v, i, sh_val, sh_idx, num_warps, &gmax, &gid);
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, v, m);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, i, m);
+        if (ov > v || (ov == v && oi >= 0 && (i < 0 || oi < i))) {
+            v = ov;
+            i = oi;
+        }
+    }
     if (tid == 0) {
-        *d_out_token = (gid >= 0) ? gid : 0;
+        *d_out_token = (i >= 0) ? i : 0;
     }
 }
 
@@ -2644,44 +2652,29 @@ void raw_f16_topk_stage1_kernel(
             }
             if (__ballot_sync(0xffffffffu, any_pass) == 0u) continue;
 
-            float vals[8];
-            int32_t ids[8];
-            if (any_pass) {
-                const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
-                const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
-                const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&raw.z));
-                const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&raw.w));
-                const int base = vi << 3;
-                vals[0] = f0.x; ids[0] = base + 0;
-                vals[1] = f0.y; ids[1] = base + 1;
-                vals[2] = f1.x; ids[2] = base + 2;
-                vals[3] = f1.y; ids[3] = base + 3;
-                vals[4] = f2.x; ids[4] = base + 4;
-                vals[5] = f2.y; ids[5] = base + 5;
-                vals[6] = f3.x; ids[6] = base + 6;
-                vals[7] = f3.y; ids[7] = base + 7;
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    vals[j] = -INFINITY;
-                    ids[j] = -1;
-                }
-            }
+            const int base = vi << 3;
+            int j_start = 0;
             if (!seeded) {
-                top_v = (ids[0] >= 0 && isfinite(vals[0])) ? vals[0] : -INFINITY;
-                top_i = (ids[0] >= 0 && isfinite(vals[0])) ? ids[0] : -1;
+                float v0 = any_pass ? __half2float(__low2half(*reinterpret_cast<const half2*>(&raw.x))) : -INFINITY;
+                int32_t id0 = any_pass ? base : -1;
+                top_v = (id0 >= 0 && isfinite(v0)) ? v0 : -INFINITY;
+                top_i = (id0 >= 0 && isfinite(v0)) ? id0 : -1;
                 raw_warp_bitonic_sort_desc(top_v, top_i, lane);
                 thresh = __shfl_sync(0xffffffffu, top_v, k_last);
                 seeded = true;
-                #pragma unroll
-                for (int j = 1; j < 8; ++j) {
-                    push_elem(vals[j], ids[j]);
+                j_start = 1;
+            }
+            #pragma unroll 1
+            for (int j = j_start; j < 8; ++j) {
+                float vj = -INFINITY;
+                int32_t idj = -1;
+                if (any_pass) {
+                    uint32_t word = (j < 4) ? ((j < 2) ? raw.x : raw.y) : ((j < 6) ? raw.z : raw.w);
+                    half2 h2 = *reinterpret_cast<const half2*>(&word);
+                    vj = __half2float((j & 1) ? __high2half(h2) : __low2half(h2));
+                    idj = base + j;
                 }
-            } else {
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    push_elem(vals[j], ids[j]);
-                }
+                push_elem(vj, idj);
             }
         }
         if (cta == 0 && warp == 0) {
@@ -2703,7 +2696,6 @@ void raw_f16_topk_stage1_kernel(
         raw_warp_bitonic_merge_top32(top_v, top_i, cv, ci, lane);
     }
 
-    __syncthreads();
     sh_cv[warp][lane] = top_v;
     sh_ci[warp][lane] = top_i;
     __syncthreads();

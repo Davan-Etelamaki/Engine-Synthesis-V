@@ -447,7 +447,7 @@ void moe_exl3_down_accum_grouped_kernel(
                                     d_pf0 = __ldg(d_ptr);
                                     d_pf1 = __ldg(d_ptr + slice_stride);
                                 }
-                                #pragma unroll
+                                #pragma unroll 1
                                 for (int tk = 0; tk < 8; tk += 2) {
                                     uint32_t cur_d0 = d_pf0, cur_d1 = d_pf1;
                                     if (tk < 6) {
@@ -654,14 +654,12 @@ void moe_exl3_down_accum_grouped_kernel(
             int m_base = blk * 8;
             if (m_base >= len) break;
             if constexpr (SWAP_AB) {
-                const int m_e0 = kl * 2;
-                const int m_e1 = kl * 2 + 1;
-                const int n_e0 = warp * 16 + lr0;
-                const int n_e1 = warp * 16 + lr0 + 8;
-                sh_out[m_e0][n_e0] = nt_valid ? c0[0][0] : 0.0f;
-                sh_out[m_e1][n_e0] = nt_valid ? c0[0][1] : 0.0f;
-                sh_out[m_e0][n_e1] = nt_valid ? c0[0][2] : 0.0f;
-                sh_out[m_e1][n_e1] = nt_valid ? c0[0][3] : 0.0f;
+                float* sr0 = &sh_out[kl * 2][warp * 16 + lr0];
+                float* sr1 = sr0 + SH_OUT_STRIDE;
+                sr0[0] = nt_valid ? c0[0][0] : 0.0f;
+                sr1[0] = nt_valid ? c0[0][1] : 0.0f;
+                sr0[8] = nt_valid ? c0[0][2] : 0.0f;
+                sr1[8] = nt_valid ? c0[0][3] : 0.0f;
             } else {
                 const int mt = blk >> 1;
                 const int hi = (blk & 1) << 1;

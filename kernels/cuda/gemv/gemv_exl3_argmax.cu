@@ -61,7 +61,7 @@ void exl3_gemv_fast_wide_argmax_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
             int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
                 best_v = ov;
                 best_i = oi;
             }
@@ -118,11 +118,13 @@ void exl3_argmax_stage2_kernel(
             uint64_t m = (m01 > m23) ? m01 : m23;
             if (m > best) best = m;
         }
+        #pragma unroll 1
         for (int i = (n4 << 2) + tid; i < num_blocks; i += 256) {
             uint64_t k = exl3_argmax_pack_key(__ldg(block_vals + i), __ldg(block_idxs + i));
             if (k > best) best = k;
         }
     } else {
+        #pragma unroll 1
         for (int i = tid; i < num_blocks; i += 256) {
             uint64_t k = exl3_argmax_pack_key(__ldg(block_vals + i), __ldg(block_idxs + i));
             if (k > best) best = k;

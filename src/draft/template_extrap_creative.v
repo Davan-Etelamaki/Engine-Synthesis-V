@@ -779,24 +779,31 @@ fn predict_slot_with_shift_fallback(s_vals []i64, pr PolyProgressionResult, coun
 	return preds, true, true
 }
 
+fn exp_copy_window_double(cur int, max_tokens int) int {
+	if max_tokens < 1 { return 0 }
+	lim := if max_tokens > 1023 { 1023 } else { max_tokens }
+	next_w := if cur < 63 { 63 } else if cur < 255 { 255 } else { cur * 2 + 1 }
+	return if next_w < lim { next_w } else { lim }
+}
+
 // Wrap row-0 SVG grid coordinates (x advancing, y constant) using an earlier
 // viewBox="0 0 W H" header when W and H are exact multiples of the x step.
-fn apply_svg_viewbox_grid_wrap(lines [][]u32, k int, period int, chrono []ParsedTemplateBlock, dmap &DigitVocabMap, mut slot_preds [][]i64, slot_ok []bool) {
+fn apply_svg_viewbox_grid_wrap(lines [][]u32, k int, period int, chrono []ParsedTemplateBlock, dmap &DigitVocabMap, mut slot_preds [][]i64, slot_ok []bool) bool {
 	if period != 1 || k < 2 || slot_ok.len < 2 || !slot_ok[0] || !slot_ok[1] {
-		return
+		return false
 	}
 	if slot_preds[0].len < 2 || slot_preds[1].len < 2 {
-		return
+		return false
 	}
 	dx := slot_preds[0][1] - slot_preds[0][0]
 	dy := slot_preds[1][1] - slot_preds[1][0]
 	if dx <= 0 || dy != 0 {
-		return
+		return false
 	}
 	x0 := chrono[0].vals[0]
 	y0 := chrono[0].vals[1]
 	if x0 < 0 || x0 >= dx || y0 < 0 || y0 >= dx {
-		return
+		return false
 	}
 	hdr_end := lines.len - k
 	for hi := hdr_end - 1; hi >= 0; hi-- {
@@ -819,6 +826,7 @@ fn apply_svg_viewbox_grid_wrap(lines [][]u32, k int, period int, chrono []Parsed
 			slot_preds[0][fi] = x0 + i64(idx % cols) * dx
 			slot_preds[1][fi] = y0 + i64(idx / cols) * dx
 		}
-		return
+		return true
 	}
+	return false
 }

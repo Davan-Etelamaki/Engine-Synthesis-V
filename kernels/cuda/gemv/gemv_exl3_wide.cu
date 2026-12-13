@@ -392,6 +392,7 @@ void exl3_gemv_fast_wide_kernel(
     }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __syncthreads();
     if (threadIdx.x == 0) {
         cudaTriggerProgrammaticLaunchCompletion();
     }
@@ -715,7 +716,6 @@ void exl3_gemv_mma_nt8_kernel(
 
     const int nt_base = (int)blockIdx.x * 8;
     const int n0 = nt_base * 16;
-    const size_t col_base = (size_t)n0;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -743,10 +743,14 @@ void exl3_gemv_mma_nt8_kernel(
         exl3_mma_nt8_compute<bits, cb>(
             X + (size_t)m0 * k_dim, B32, suh_arg, cur_rows, k_dim, n_dim, nt_base, sh, acc, k_start, k_end);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        if (m0 + 16 >= rows && threadIdx.x == 0) {
-            cudaTriggerProgrammaticLaunchCompletion();
+        if (m0 + 16 >= rows) {
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                cudaTriggerProgrammaticLaunchCompletion();
+            }
         }
 #endif
+        const size_t col_base = (size_t)n0;
         const int done_idx = pass * (int)gridDim.x + (int)blockIdx.x;
         exl3_mma_nt8_epilogue(
             acc, sh, sh_last, m0, cur_rows, rows, n0, svh,

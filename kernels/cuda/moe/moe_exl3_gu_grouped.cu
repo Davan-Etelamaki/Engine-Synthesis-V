@@ -507,11 +507,9 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     xv.y = __hmul2(xv.y, sg.y);
                     float v0 = __half2float(__low2half(xv.x)), v1 = __half2float(__high2half(xv.x));
                     float v2 = __half2float(__low2half(xv.y)), v3 = __half2float(__high2half(xv.y));
-                    float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
-                    float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
-                    es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                    xv.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
-                    xv.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
+                    moe_fwht128_warp(v0, v1, v2, v3, lane, r_scale);
+                    xv.x = __floats2half2_rn(v0, v1);
+                    xv.y = __floats2half2_rn(v2, v3);
                     rp[lane & 1] = xv;
                 }
                 cur_xu = cur_in;
@@ -520,39 +518,22 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                 bool did_parallel = false;
                 if constexpr (SWAP_AB) {
                     if (len <= 4) {
-                        if (warp < 4) {
-                            if (g_suh && warp < len) {
-                                es_half4 sg = ((const es_half4*)(g_suh + k0))[lane];
-                                int idx16 = warp * 16 + ((lane >> 1) ^ (warp & 7));
-                                es_half4 xv = reinterpret_cast<const es_half4*>(&cur_in[idx16])[lane & 1];
-                                xv.x = __hmul2(xv.x, sg.x);
-                                xv.y = __hmul2(xv.y, sg.y);
-                                float v0 = __half2float(__low2half(xv.x)), v1 = __half2float(__high2half(xv.x));
-                                float v2 = __half2float(__low2half(xv.y)), v3 = __half2float(__high2half(xv.y));
-                                float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
-                                float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
-                                es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                                xv.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
-                                xv.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
-                                reinterpret_cast<es_half4*>(&sh_xg_buf[idx16])[lane & 1] = xv;
-                            }
-                        } else {
-                            int m = warp - 4;
-                            if (u_suh && m < len) {
-                                es_half4 su = ((const es_half4*)(u_suh + k0))[lane];
-                                int idx16 = m * 16 + ((lane >> 1) ^ (m & 7));
-                                es_half4 xv = reinterpret_cast<const es_half4*>(&cur_in[idx16])[lane & 1];
-                                xv.x = __hmul2(xv.x, su.x);
-                                xv.y = __hmul2(xv.y, su.y);
-                                float v0 = __half2float(__low2half(xv.x)), v1 = __half2float(__high2half(xv.x));
-                                float v2 = __half2float(__low2half(xv.y)), v3 = __half2float(__high2half(xv.y));
-                                float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
-                                float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
-                                es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                                xv.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
-                                xv.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
-                                reinterpret_cast<es_half4*>(&sh_xu_buf[idx16])[lane & 1] = xv;
-                            }
+                        const bool is_up = (warp >= 4);
+                        const int m = is_up ? (warp - 4) : warp;
+                        const half* suh_ptr = is_up ? u_suh : g_suh;
+                        uint4* dst_buf = is_up ? sh_xu_buf : sh_xg_buf;
+                        if (suh_ptr && m < len) {
+                            es_half4 s = ((const es_half4*)(suh_ptr + k0))[lane];
+                            int idx16 = m * 16 + ((lane >> 1) ^ (m & 7));
+                            es_half4 xv = reinterpret_cast<const es_half4*>(&cur_in[idx16])[lane & 1];
+                            xv.x = __hmul2(xv.x, s.x);
+                            xv.y = __hmul2(xv.y, s.y);
+                            float v0 = __half2float(__low2half(xv.x)), v1 = __half2float(__high2half(xv.x));
+                            float v2 = __half2float(__low2half(xv.y)), v3 = __half2float(__high2half(xv.y));
+                            moe_fwht128_warp(v0, v1, v2, v3, lane, r_scale);
+                            xv.x = __floats2half2_rn(v0, v1);
+                            xv.y = __floats2half2_rn(v2, v3);
+                            reinterpret_cast<es_half4*>(&dst_buf[idx16])[lane & 1] = xv;
                         }
                         cur_xg = g_suh ? sh_xg_buf : cur_in;
                         cur_xu = u_suh ? sh_xu_buf : cur_in;
@@ -560,37 +541,33 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     }
                 }
                 if (!did_parallel) {
-                    es_half4 sg = g_suh ? ((const es_half4*)(g_suh + k0))[lane] : es_half4{};
-                    es_half4 su = u_suh ? ((const es_half4*)(u_suh + k0))[lane] : es_half4{};
                     for (int m = warp; m < len; m += 8) {
                         int idx16 = m * 16 + ((lane >> 1) ^ (m & 7));
                         es_half4* rpg = reinterpret_cast<es_half4*>(&cur_in[idx16]);
                         es_half4* rpu = reinterpret_cast<es_half4*>(&sh_xu_buf[idx16]);
                         es_half4 xv = rpg[lane & 1];
                         if (g_suh) {
+                            es_half4 sg = ((const es_half4*)(g_suh + k0))[lane];
                             es_half4 vg;
                             vg.x = __hmul2(xv.x, sg.x);
                             vg.y = __hmul2(xv.y, sg.y);
                             float v0 = __half2float(__low2half(vg.x)), v1 = __half2float(__high2half(vg.x));
                             float v2 = __half2float(__low2half(vg.y)), v3 = __half2float(__high2half(vg.y));
-                            float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
-                            float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
-                            es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                            vg.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
-                            vg.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
+                            moe_fwht128_warp(v0, v1, v2, v3, lane, r_scale);
+                            vg.x = __floats2half2_rn(v0, v1);
+                            vg.y = __floats2half2_rn(v2, v3);
                             rpg[lane & 1] = vg;
                         }
                         if (u_suh) {
+                            es_half4 su = ((const es_half4*)(u_suh + k0))[lane];
                             es_half4 vu;
                             vu.x = __hmul2(xv.x, su.x);
                             vu.y = __hmul2(xv.y, su.y);
                             float v0 = __half2float(__low2half(vu.x)), v1 = __half2float(__high2half(vu.x));
                             float v2 = __half2float(__low2half(vu.y)), v3 = __half2float(__high2half(vu.y));
-                            float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
-                            float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
-                            es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                            vu.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
-                            vu.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
+                            moe_fwht128_warp(v0, v1, v2, v3, lane, r_scale);
+                            vu.x = __floats2half2_rn(v0, v1);
+                            vu.y = __floats2half2_rn(v2, v3);
                             rpu[lane & 1] = vu;
                         } else {
                             rpu[lane & 1] = xv;
@@ -620,7 +597,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                         g_pf1 = __ldg(g_ptr + slice_stride);
                                         u_pf1 = __ldg(u_ptr + slice_stride);
                                     }
-                                    #pragma unroll 2
+                                    #pragma unroll 1
                                     for (int tk = 0; tk < 8; tk += 2) {
                                         uint32_t cur_g0 = g_pf0, cur_g1 = g_pf1, cur_u0 = u_pf0, cur_u1 = u_pf1;
                                         if (tk < 6) {
@@ -950,19 +927,20 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             int m_base = blk * 8;
             if (m_base >= len) break;
             if constexpr (SWAP_AB) {
-                const int m_e0 = kl * 2;
-                const int m_e1 = kl * 2 + 1;
                 const int n_e0 = warp * 16 + lr0;
-                const int n_e1 = warp * 16 + lr0 + 8;
-                sh_out_g[m_e0][n_e0] = nt_valid ? cg0[0][0] : 0.0f;
-                sh_out_g[m_e1][n_e0] = nt_valid ? cg0[0][1] : 0.0f;
-                sh_out_g[m_e0][n_e1] = nt_valid ? cg0[0][2] : 0.0f;
-                sh_out_g[m_e1][n_e1] = nt_valid ? cg0[0][3] : 0.0f;
+                float* gr0 = &sh_out_g[kl * 2][n_e0];
+                float* gr1 = gr0 + SH_OUT_STRIDE;
+                gr0[0] = nt_valid ? cg0[0][0] : 0.0f;
+                gr1[0] = nt_valid ? cg0[0][1] : 0.0f;
+                gr0[8] = nt_valid ? cg0[0][2] : 0.0f;
+                gr1[8] = nt_valid ? cg0[0][3] : 0.0f;
 
-                sh_out_u[m_e0][n_e0] = nt_valid ? cu0[0][0] : 0.0f;
-                sh_out_u[m_e1][n_e0] = nt_valid ? cu0[0][1] : 0.0f;
-                sh_out_u[m_e0][n_e1] = nt_valid ? cu0[0][2] : 0.0f;
-                sh_out_u[m_e1][n_e1] = nt_valid ? cu0[0][3] : 0.0f;
+                float* ur0 = &sh_out_u[kl * 2][n_e0];
+                float* ur1 = ur0 + SH_OUT_STRIDE;
+                ur0[0] = nt_valid ? cu0[0][0] : 0.0f;
+                ur1[0] = nt_valid ? cu0[0][1] : 0.0f;
+                ur0[8] = nt_valid ? cu0[0][2] : 0.0f;
+                ur1[8] = nt_valid ? cu0[0][3] : 0.0f;
             } else {
                 const int mt = blk >> 1;
                 const int hi = (blk & 1) << 1;
