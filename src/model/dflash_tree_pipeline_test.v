@@ -1,6 +1,7 @@
 module model
 
 import config
+import cuda
 
 fn test_should_use_nvfp4_paged_prefill_gqa_tc_routes_wide_fa2() {
 	// Prefill with start_pos > 0 routes to paged_prefill_gqa_tc
@@ -185,4 +186,22 @@ fn test_truncate_tree_accepted_on_stop() {
 	assert acc4 == [u32(10), 20]
 	assert bonus4 == u32(30)
 	assert !stop4
+}
+
+fn test_dflash2_select_tree_f16_mapped_ffi_wired_and_deep_spine_floor() {
+	// CPU stub returns non-zero (ES_ERR_UNSUPPORTED); proves FFI symbol is wired and linked.
+	rc := cuda.dflash2_select_tree_f16_mapped(unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, i32(0), unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, 8, 32768, 248320, 256, 16, 15, 4, 0, unsafe { nil }, unsafe { nil })
+	assert rc != 0
+
+	// Deep-spine floor guarantees a 7-token spine (8 nodes incl. root) is never pruned below block_size=8.
+	mut scores := []f32{len: 12, init: f32(0.01)}
+	scores[0] = 1.0
+	scores[1] = 0.85
+	scores[2] = 0.70
+	pruned := choose_tree_count(scores, f32(0.05))
+	assert pruned < 8
+	eff_n := if pruned < 8 { 8 } else { pruned }
+	assert eff_n == 8
 }

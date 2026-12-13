@@ -49,6 +49,28 @@ extern "C" int es_dflash2_select_chain_f16_mapped(
     void* scratch_buf,
     es_stream_t stream);
 
+extern "C" int es_dflash2_select_tree_f16_mapped(
+    const void* logits_f16,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    int32_t root_token,
+    const int32_t* vocab_map,
+    int32_t* out_tokens,
+    int32_t* out_parents,
+    float* out_scores,
+    int* out_count,
+    int block_size,
+    int short_vocab_size,
+    int full_vocab_size,
+    int selector_rank,
+    int top_k,
+    int max_nodes,
+    int branch_factor,
+    int has_root_row,
+    void* scratch_buf,
+    es_stream_t stream);
+
 extern "C" es_status_t es_dflash2_draft_lm_head_32k_f16(
     const void* x_f16,
     const int8_t* draft_w_i8,
@@ -92,15 +114,6 @@ inline ErrStats compute_err_bf16(const __nv_bfloat16* got, const float* ref, siz
 
 inline bool cpu_is_better(float va, int32_t ia, float vb, int32_t ib) {
     return (va > vb) || (va == vb && ia < ib);
-}
-
-inline int cpu_bucket_nodes(int n) {
-    if (n >= 15) return 15;
-    if (n >= 11) return 11;
-    if (n >= 7)  return 7;
-    if (n >= 5)  return 5;
-    if (n >= 3)  return 3;
-    return n > 0 ? n : 1;
 }
 
 static void cpu_topk_and_tail(
@@ -1045,8 +1058,155 @@ static void test_select_chain(Xorshift32& rng) {
 }
 
 // ============================================================================
-// Test 6: es_dflash2_select_tree_bf16 (best-first B=4, bucketed {3,5,7,11,15})
+// Test 6: es_dflash2_select_tree_bf16 & es_dflash2_select_tree_f16_mapped
+// (2-stage parallel + deep-spine guarantee + high-prob siblings at depths 1..4)
 // ============================================================================
+struct CpuTreeNode {
+    int32_t tok;
+    int32_t par;
+    int32_t dep;
+    float   scr;
+};
+
+static std::vector<CpuTreeNode> cpu_build_deep_spine_tree(
+    const std::vector<std::vector<float>>& pos_val,
+    const std::vector<std::vector<int32_t>>& pos_idx,
+    const std::vector<float>& pos_tail_lse,
+    const __nv_bfloat16* h_proj,
+    const __nv_bfloat16* h_pred,
+    const __nv_bfloat16* h_succ,
+    int32_t root_token,
+    int block_size,
+    int full_vocab_size,
+    int selector_rank,
+    int top_k,
+    int max_nodes,
+    int branch_factor)
+{
+    constexpr float kMinSibProb = 0.15f;
+    constexpr int   kMaxSibDep  = 4;
+    const int eff_b = std::min(branch_factor, top_k);
+    const int target_nodes = std::min(max_nodes, 15);
+    const int spine_nodes = std::min(block_size, target_nodes);
+
+    std::vector<CpuTreeNode> tree;
+    std::vector<CpuTreeNode> frontier;
+    tree.push_back({root_token, -1, 0, 1.0f});
+
+    auto eval_node = [&](int u, int next_pos, std::vector<float>& adj, std::vector<float>& probs) {
+        adj.resize((size_t)top_k);
+        probs.resize((size_t)top_k);
+        const int32_t prev = tree[(size_t)u].tok;
+        const bool use_cb = (h_proj != nullptr && h_pred != nullptr && h_succ != nullptr &&
+                             selector_rank > 0 && prev >= 0 && prev < full_vocab_size);
+        const __nv_bfloat16* h_row = use_cb ? (h_proj + (size_t)next_pos * selector_rank) : nullptr;
+        const __nv_bfloat16* p_row = use_cb ? (h_pred + (size_t)prev * selector_rank) : nullptr;
+        float m_adj = pos_tail_lse[(size_t)next_pos];
+        for (int i = 0; i < top_k; ++i) {
+            const int32_t cand = pos_idx[(size_t)next_pos][(size_t)i];
+            float delta = 0.0f;
+            if (use_cb && cand >= 0 && cand < full_vocab_size) {
+                const __nv_bfloat16* s_row = h_succ + (size_t)cand * selector_rank;
+                for (int r = 0; r < selector_rank; ++r) {
+                    delta += bf16_to_f32(h_row[r]) * bf16_to_f32(p_row[r]) * bf16_to_f32(s_row[r]);
+                }
+            }
+            adj[(size_t)i] = (cand >= 0 && cand < full_vocab_size)
+                                 ? (pos_val[(size_t)next_pos][(size_t)i] + delta)
+                                 : -std::numeric_limits<float>::infinity();
+            if (adj[(size_t)i] > m_adj) m_adj = adj[(size_t)i];
+        }
+        double z = std::isfinite(pos_tail_lse[(size_t)next_pos])
+                       ? std::exp((double)pos_tail_lse[(size_t)next_pos] - (double)m_adj)
+                       : 0.0;
+        for (int i = 0; i < top_k; ++i) z += std::exp((double)adj[(size_t)i] - (double)m_adj);
+        for (int i = 0; i < top_k; ++i) {
+            probs[(size_t)i] = (z > 0.0) ? (float)(std::exp((double)adj[(size_t)i] - (double)m_adj) / z) : 0.0f;
+        }
+    };
+
+    // Phase A: guaranteed greedy depth-(block_size-1) spine
+    for (int pos = 1; pos < spine_nodes; ++pos) {
+        const int u = pos - 1;
+        std::vector<float> adj, probs;
+        eval_node(u, pos, adj, probs);
+        int best_i = 0;
+        for (int i = 1; i < top_k; ++i) {
+            if (cpu_is_better(adj[(size_t)i], pos_idx[(size_t)pos][(size_t)i],
+                              adj[(size_t)best_i], pos_idx[(size_t)pos][(size_t)best_i])) {
+                best_i = i;
+            }
+        }
+        const int32_t raw_tok = pos_idx[(size_t)pos][(size_t)best_i];
+        const bool tok_ok = (raw_tok >= 0 && raw_tok < full_vocab_size);
+        tree.push_back({tok_ok ? raw_tok : 0, u, pos,
+                        tree[(size_t)u].scr * (tok_ok ? probs[(size_t)best_i] : 0.0f)});
+
+        if (pos <= kMaxSibDep && target_nodes > spine_nodes && eff_b > 1) {
+            std::vector<uint8_t> used((size_t)top_k, 0u);
+            used[(size_t)best_i] = 1u;
+            for (int bi = 1; bi < eff_b; ++bi) {
+                int sib_i = -1;
+                for (int i = 0; i < top_k; ++i) {
+                    if (used[(size_t)i] || probs[(size_t)i] < kMinSibProb) continue;
+                    const int32_t cand = pos_idx[(size_t)pos][(size_t)i];
+                    if (cand < 0 || cand >= full_vocab_size) continue;
+                    if (sib_i < 0 || cpu_is_better(probs[(size_t)i], cand,
+                                                   probs[(size_t)sib_i], pos_idx[(size_t)pos][(size_t)sib_i])) {
+                        sib_i = i;
+                    }
+                }
+                if (sib_i < 0) break;
+                used[(size_t)sib_i] = 1u;
+                frontier.push_back({pos_idx[(size_t)pos][(size_t)sib_i], u, pos,
+                                    tree[(size_t)u].scr * probs[(size_t)sib_i]});
+            }
+        }
+    }
+
+    // Phase B: best-first sibling expansion at depths 1..4
+    while ((int)tree.size() < target_nodes && !frontier.empty()) {
+        int best_f = 0;
+        for (int f = 1; f < (int)frontier.size(); ++f) {
+            const auto& a = frontier[(size_t)f];
+            const auto& b = frontier[(size_t)best_f];
+            bool better = (a.scr > b.scr) ||
+                          (a.scr == b.scr && a.par < b.par) ||
+                          (a.scr == b.scr && a.par == b.par && a.tok < b.tok);
+            if (better) best_f = f;
+        }
+        CpuTreeNode picked = frontier[(size_t)best_f];
+        frontier[(size_t)best_f] = frontier.back();
+        frontier.pop_back();
+        const int new_id = (int)tree.size();
+        tree.push_back(picked);
+
+        const int next_pos = picked.dep + 1;
+        if ((int)tree.size() < target_nodes && next_pos <= kMaxSibDep && next_pos < block_size) {
+            std::vector<float> adj, probs;
+            eval_node(new_id, next_pos, adj, probs);
+            std::vector<uint8_t> used((size_t)top_k, 0u);
+            for (int bi = 0; bi < eff_b; ++bi) {
+                int best_i = -1;
+                for (int i = 0; i < top_k; ++i) {
+                    if (used[(size_t)i] || probs[(size_t)i] < kMinSibProb) continue;
+                    const int32_t cand = pos_idx[(size_t)next_pos][(size_t)i];
+                    if (cand < 0 || cand >= full_vocab_size) continue;
+                    if (best_i < 0 || cpu_is_better(probs[(size_t)i], cand,
+                                                    probs[(size_t)best_i], pos_idx[(size_t)next_pos][(size_t)best_i])) {
+                        best_i = i;
+                    }
+                }
+                if (best_i < 0) break;
+                used[(size_t)best_i] = 1u;
+                frontier.push_back({pos_idx[(size_t)next_pos][(size_t)best_i], new_id, next_pos,
+                                    tree[(size_t)new_id].scr * probs[(size_t)best_i]});
+            }
+        }
+    }
+    return tree;
+}
+
 static void test_select_tree(Xorshift32& rng) {
     const int block_size = 8;
     const int vocab_size = 4096;
@@ -1060,22 +1220,23 @@ static void test_select_tree(Xorshift32& rng) {
     std::vector<__nv_bfloat16> h_pred((size_t)vocab_size * selector_rank);
     std::vector<__nv_bfloat16> h_succ((size_t)vocab_size * selector_rank);
 
-    fill_rand_f32(h_logits, rng, -5.0f, 5.0f);
+    fill_rand_f32(h_logits, rng, -5.0f, 1.0f);
     fill_rand_bf16(h_proj, rng, -0.25f, 0.25f);
     fill_rand_bf16(h_pred, rng, -0.25f, 0.25f);
     fill_rand_bf16(h_succ, rng, -0.25f, 0.25f);
 
+    // Inject two strong competing candidates at depths 1..4 so p >= 0.15 siblings form
     for (int p = 1; p < block_size; ++p) {
         size_t base = (size_t)p * vocab_size;
         for (int k = 0; k < top_k; ++k) {
             int tok = (p * 113 + k * 29 + 7) % vocab_size;
-            h_logits[base + (size_t)tok] = 8.0f - 0.2f * (float)k;
+            h_logits[base + (size_t)tok] = (k < 2) ? (10.0f - 0.35f * (float)k) : (7.0f - 0.25f * (float)k);
         }
     }
 
     float *d_logits = nullptr, *d_scores = nullptr;
     __nv_bfloat16 *d_proj = nullptr, *d_pred = nullptr, *d_succ = nullptr;
-    int32_t *d_tok = nullptr, *d_par = nullptr;
+    int32_t *d_tok = nullptr, *d_par = nullptr, *d_chain_tok = nullptr, *d_roots = nullptr;
     int *d_cnt = nullptr;
 
     CUDA_CHECK(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)));
@@ -1086,13 +1247,23 @@ static void test_select_tree(Xorshift32& rng) {
     CUDA_CHECK(cudaMalloc(&d_par, 15 * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_scores, 15 * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_chain_tok, (size_t)(block_size - 1) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_roots, sizeof(int32_t)));
 
     CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_proj, h_proj.data(), h_proj.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_pred, h_pred.data(), h_pred.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_succ, h_succ.data(), h_succ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_roots, &root_token, sizeof(int32_t), cudaMemcpyHostToDevice));
 
-    // Precompute CPU Top-K + tail_lse per position
+    // Verify spine matches es_dflash2_select_chain_bf16 bit-for-bit
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_bf16(
+        d_logits, d_proj, d_pred, d_succ, d_roots, d_chain_tok, nullptr, nullptr,
+        1, block_size, vocab_size, selector_rank, top_k, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<int32_t> chain_tok((size_t)(block_size - 1));
+    CUDA_CHECK(cudaMemcpy(chain_tok.data(), d_chain_tok, chain_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
     std::vector<std::vector<float>> pos_val((size_t)block_size);
     std::vector<std::vector<int32_t>> pos_idx((size_t)block_size);
     std::vector<float> pos_tail_lse((size_t)block_size, -std::numeric_limits<float>::infinity());
@@ -1118,91 +1289,31 @@ static void test_select_tree(Xorshift32& rng) {
         CUDA_CHECK(cudaMemcpy(got_par.data(), d_par, 15 * sizeof(int32_t), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(got_scr.data(), d_scores, 15 * sizeof(float), cudaMemcpyDeviceToHost));
 
-        // CPU best-first reference
-        struct FrNode { int32_t tok; int32_t par; int32_t dep; float scr; };
-        std::vector<FrNode> tree;
-        std::vector<FrNode> frontier;
-        const int target_nodes = cpu_bucket_nodes(max_nodes);
-        tree.push_back({root_token, -1, 0, 1.0f});
+        std::vector<CpuTreeNode> ref_tree = cpu_build_deep_spine_tree(
+            pos_val, pos_idx, pos_tail_lse, h_proj.data(), h_pred.data(), h_succ.data(),
+            root_token, block_size, vocab_size, selector_rank, top_k, max_nodes, branch_factor);
 
-        auto expand_node = [&](int u) {
-            int next_pos = tree[(size_t)u].dep + 1;
-            int32_t prev = tree[(size_t)u].tok;
-            const __nv_bfloat16* h_row = h_proj.data() + (size_t)next_pos * selector_rank;
-            const __nv_bfloat16* p_row = h_pred.data() + (size_t)prev * selector_rank;
-            std::vector<float> adj((size_t)top_k);
-            float m_adj = pos_tail_lse[(size_t)next_pos];
-            for (int i = 0; i < top_k; ++i) {
-                const __nv_bfloat16* s_row = h_succ.data() + (size_t)pos_idx[(size_t)next_pos][(size_t)i] * selector_rank;
-                float delta = 0.0f;
-                for (int r = 0; r < selector_rank; ++r) {
-                    delta += bf16_to_f32(h_row[r]) * bf16_to_f32(p_row[r]) * bf16_to_f32(s_row[r]);
-                }
-                adj[(size_t)i] = pos_val[(size_t)next_pos][(size_t)i] + delta;
-                if (adj[(size_t)i] > m_adj) m_adj = adj[(size_t)i];
-            }
-            double z = std::isfinite(pos_tail_lse[(size_t)next_pos])
-                           ? std::exp((double)pos_tail_lse[(size_t)next_pos] - (double)m_adj)
-                           : 0.0;
-            for (int i = 0; i < top_k; ++i) z += std::exp((double)adj[(size_t)i] - (double)m_adj);
-            std::vector<float> probs((size_t)top_k);
-            for (int i = 0; i < top_k; ++i) {
-                probs[(size_t)i] = (float)(std::exp((double)adj[(size_t)i] - (double)m_adj) / z);
-            }
-            std::vector<uint8_t> used((size_t)top_k, 0u);
-            for (int bi = 0; bi < branch_factor && bi < top_k; ++bi) {
-                int best_i = -1;
-                for (int i = 0; i < top_k; ++i) {
-                    if (used[(size_t)i]) continue;
-                    if (best_i < 0 || cpu_is_better(probs[(size_t)i], pos_idx[(size_t)next_pos][(size_t)i],
-                                                    probs[(size_t)best_i], pos_idx[(size_t)next_pos][(size_t)best_i])) {
-                        best_i = i;
-                    }
-                }
-                if (best_i < 0) break;
-                used[(size_t)best_i] = 1u;
-                frontier.push_back({pos_idx[(size_t)next_pos][(size_t)best_i], u, next_pos,
-                                    tree[(size_t)u].scr * probs[(size_t)best_i]});
-            }
-        };
-
-        if (block_size > 1 && target_nodes > 1) {
-            expand_node(0);
-        }
-        while ((int)tree.size() < target_nodes && !frontier.empty()) {
-            int best_f = 0;
-            for (int f = 1; f < (int)frontier.size(); ++f) {
-                const auto& a = frontier[(size_t)f];
-                const auto& b = frontier[(size_t)best_f];
-                bool better = (a.scr > b.scr) ||
-                              (a.scr == b.scr && a.par < b.par) ||
-                              (a.scr == b.scr && a.par == b.par && a.tok < b.tok);
-                if (better) best_f = f;
-            }
-            FrNode picked = frontier[(size_t)best_f];
-            frontier[(size_t)best_f] = frontier.back();
-            frontier.pop_back();
-            int new_id = (int)tree.size();
-            tree.push_back(picked);
-            if ((int)tree.size() < target_nodes && picked.dep + 1 < block_size) {
-                expand_node(new_id);
-            }
-        }
-
-        const int ref_cnt = cpu_bucket_nodes((int)tree.size());
+        const int ref_cnt = (int)ref_tree.size();
         int mism = (got_cnt != ref_cnt) ? 1 : 0;
         float max_scr_err = 0.0f;
         for (int i = 0; i < std::min(got_cnt, ref_cnt); ++i) {
-            if (got_tok[(size_t)i] != tree[(size_t)i].tok || got_par[(size_t)i] != tree[(size_t)i].par) {
+            if (got_tok[(size_t)i] != ref_tree[(size_t)i].tok || got_par[(size_t)i] != ref_tree[(size_t)i].par) {
                 ++mism;
             }
-            float d = std::fabs(got_scr[(size_t)i] - tree[(size_t)i].scr);
+            float d = std::fabs(got_scr[(size_t)i] - ref_tree[(size_t)i].scr);
             if (d > max_scr_err) max_scr_err = d;
         }
-        std::printf("[select_tree max=%d] count=%d (ref=%d) mism=%d scr_max_abs=%.6e\n",
+        // Deep-spine guarantee: nodes 1..min(block_size-1, max_nodes-1) match chain_tok
+        const int spine_draft = std::min(block_size - 1, max_nodes - 1);
+        for (int i = 0; i < spine_draft; ++i) {
+            if (got_tok[(size_t)(i + 1)] != chain_tok[(size_t)i] || got_par[(size_t)(i + 1)] != i) {
+                ++mism;
+            }
+        }
+        std::printf("[select_tree_bf16 max=%d] count=%d (ref=%d) mism=%d scr_max_abs=%.6e\n",
                     max_nodes, got_cnt, ref_cnt, mism, max_scr_err);
         if (mism != 0 || max_scr_err > 1e-4f) {
-            std::fprintf(stderr, "FAIL: select_tree mismatch for max_nodes=%d\n", max_nodes);
+            std::fprintf(stderr, "FAIL: select_tree_bf16 mismatch for max_nodes=%d\n", max_nodes);
             std::exit(1);
         }
     }
@@ -1215,6 +1326,191 @@ static void test_select_tree(Xorshift32& rng) {
     CUDA_CHECK(cudaFree(d_par));
     CUDA_CHECK(cudaFree(d_scores));
     CUDA_CHECK(cudaFree(d_cnt));
+    CUDA_CHECK(cudaFree(d_chain_tok));
+    CUDA_CHECK(cudaFree(d_roots));
+}
+
+static void test_select_tree_f16_mapped(Xorshift32& rng) {
+    const int block_size = 8;
+    const int n_draft = block_size - 1;
+    const int short_vocab = 32768;
+    const int full_vocab = 65536;
+    const int selector_rank = 256;
+    const int top_k = 16;
+    const int max_nodes = 15;
+    const int branch_factor = 4;
+    const int32_t root_token = 12345;
+
+    std::vector<int32_t> h_vmap((size_t)short_vocab);
+    std::vector<int32_t> h_vmap_bad((size_t)short_vocab);
+    for (int c = 0; c < short_vocab; ++c) {
+        h_vmap[(size_t)c] = (c * 2 + 1009) % full_vocab;
+        h_vmap_bad[(size_t)c] = (h_vmap[(size_t)c] + 1) % full_vocab;
+    }
+
+    std::vector<float> h_logits_f32((size_t)n_draft * short_vocab);
+    fill_rand_f32(h_logits_f32, rng, -5.0f, 1.0f);
+    for (int p = 0; p < n_draft; ++p) {
+        size_t base = (size_t)p * short_vocab;
+        for (int k = 0; k < top_k; ++k) {
+            int c = (p * 173 + k * 41 + 19) % short_vocab;
+            h_logits_f32[base + (size_t)c] = (k < 2) ? (10.0f - 0.35f * (float)k) : (6.5f - 0.25f * (float)k);
+        }
+    }
+
+    std::vector<half> h_logits_f16(h_logits_f32.size());
+    std::vector<float> h_logits_q(h_logits_f32.size());
+    for (size_t i = 0; i < h_logits_f32.size(); ++i) {
+        h_logits_f16[i] = __float2half_rn(h_logits_f32[i]);
+        h_logits_q[i] = __half2float(h_logits_f16[i]);
+    }
+
+    std::vector<__nv_bfloat16> h_proj((size_t)block_size * selector_rank);
+    std::vector<__nv_bfloat16> h_pred((size_t)full_vocab * selector_rank);
+    std::vector<__nv_bfloat16> h_succ((size_t)full_vocab * selector_rank);
+    fill_rand_bf16(h_proj, rng, -0.25f, 0.25f);
+    fill_rand_bf16(h_pred, rng, -0.25f, 0.25f);
+    fill_rand_bf16(h_succ, rng, -0.25f, 0.25f);
+
+    std::vector<std::vector<float>> pos_val((size_t)block_size);
+    std::vector<std::vector<int32_t>> pos_idx((size_t)block_size);
+    std::vector<float> pos_tail_lse((size_t)block_size, -std::numeric_limits<float>::infinity());
+    for (int p = 1; p < block_size; ++p) {
+        float tm = 0.0f, ts2 = 0.0f;
+        cpu_topk_and_tail(h_logits_q.data() + (size_t)(p - 1) * short_vocab, short_vocab, top_k,
+                          pos_val[(size_t)p], pos_idx[(size_t)p], pos_tail_lse[(size_t)p], tm, ts2);
+        for (int i = 0; i < top_k; ++i) {
+            pos_idx[(size_t)p][(size_t)i] = h_vmap[(size_t)pos_idx[(size_t)p][(size_t)i]];
+        }
+    }
+
+    std::vector<CpuTreeNode> ref_tree = cpu_build_deep_spine_tree(
+        pos_val, pos_idx, pos_tail_lse, h_proj.data(), h_pred.data(), h_succ.data(),
+        root_token, block_size, full_vocab, selector_rank, top_k, max_nodes, branch_factor);
+
+    half* d_logits = nullptr;
+    __nv_bfloat16 *d_proj = nullptr, *d_pred = nullptr, *d_succ = nullptr;
+    int32_t *d_vmap = nullptr, *d_tok = nullptr, *d_par = nullptr, *d_chain_tok = nullptr, *d_roots = nullptr;
+    float* d_scores = nullptr;
+    int* d_cnt = nullptr;
+    void* d_scratch = nullptr;
+    const size_t scratch_bytes = (size_t)n_draft * 32u * 288u;
+
+    CUDA_CHECK(cudaMalloc(&d_logits, h_logits_f16.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_proj, h_proj.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_pred, h_pred.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_succ, h_succ.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_vmap, h_vmap.size() * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_tok, 15 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_par, 15 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_scores, 15 * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_chain_tok, (size_t)n_draft * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_roots, sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_scratch, scratch_bytes));
+
+    CUDA_CHECK(cudaMemcpy(d_logits, h_logits_f16.data(), h_logits_f16.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_proj, h_proj.data(), h_proj.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pred, h_pred.data(), h_pred.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_succ, h_succ.data(), h_succ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_vmap, h_vmap.data(), h_vmap.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_roots, &root_token, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    // Reference chain output with vocab_map + bigram codebook
+    CUDA_CHECK((cudaError_t)es_dflash2_select_chain_f16_mapped(
+        d_logits, d_proj, d_pred, d_succ, d_roots, d_vmap,
+        d_chain_tok, nullptr, nullptr,
+        1, block_size, short_vocab, full_vocab, selector_rank, top_k, 0, d_scratch, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<int32_t> chain_tok((size_t)n_draft);
+    CUDA_CHECK(cudaMemcpy(chain_tok.data(), d_chain_tok, chain_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    // Warmup + timed run of es_dflash2_select_tree_f16_mapped
+    CUDA_CHECK((cudaError_t)es_dflash2_select_tree_f16_mapped(
+        d_logits, d_proj, d_pred, d_succ, root_token, d_vmap,
+        d_tok, d_par, d_scores, d_cnt,
+        block_size, short_vocab, full_vocab, selector_rank, top_k, max_nodes, branch_factor, 0, d_scratch, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    CUDA_CHECK(cudaEventRecord(ev0));
+    const int iters = 20;
+    for (int it = 0; it < iters; ++it) {
+        CUDA_CHECK((cudaError_t)es_dflash2_select_tree_f16_mapped(
+            d_logits, d_proj, d_pred, d_succ, root_token, d_vmap,
+            d_tok, d_par, d_scores, d_cnt,
+            block_size, short_vocab, full_vocab, selector_rank, top_k, max_nodes, branch_factor, 0, d_scratch, nullptr));
+    }
+    CUDA_CHECK(cudaEventRecord(ev1));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+
+    int got_cnt = 0;
+    std::vector<int32_t> got_tok(15), got_par(15);
+    std::vector<float> got_scr(15);
+    CUDA_CHECK(cudaMemcpy(&got_cnt, d_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_tok.data(), d_tok, 15 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_par.data(), d_par, 15 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_scr.data(), d_scores, 15 * sizeof(float), cudaMemcpyDeviceToHost));
+
+    const int ref_cnt = (int)ref_tree.size();
+    int mism = (got_cnt != ref_cnt) ? 1 : 0;
+    float max_scr_err = 0.0f;
+    for (int i = 0; i < std::min(got_cnt, ref_cnt); ++i) {
+        if (got_tok[(size_t)i] != ref_tree[(size_t)i].tok || got_par[(size_t)i] != ref_tree[(size_t)i].par) {
+            ++mism;
+        }
+        float d = std::fabs(got_scr[(size_t)i] - ref_tree[(size_t)i].scr);
+        if (d > max_scr_err) max_scr_err = d;
+    }
+    for (int i = 0; i < n_draft; ++i) {
+        if (got_tok[(size_t)(i + 1)] != chain_tok[(size_t)i] || got_par[(size_t)(i + 1)] != i) {
+            ++mism;
+        }
+    }
+    std::printf("[select_tree_f16_mapped V=%d->%d] count=%d (ref=%d) mism=%d scr_max_abs=%.6e latency=%.1f us\n",
+                short_vocab, full_vocab, got_cnt, ref_cnt, mism, max_scr_err, (ms * 1000.0f) / iters);
+    if (mism != 0 || max_scr_err > 1e-4f || got_cnt <= block_size) {
+        std::fprintf(stderr, "FAIL: select_tree_f16_mapped mismatch or missing siblings\n");
+        std::exit(1);
+    }
+
+    // Sabotage arm: corrupt vocab_map and verify full-vocab output tokens change
+    CUDA_CHECK(cudaMemcpy(d_vmap, h_vmap_bad.data(), h_vmap_bad.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK((cudaError_t)es_dflash2_select_tree_f16_mapped(
+        d_logits, d_proj, d_pred, d_succ, root_token, d_vmap,
+        d_tok, d_par, d_scores, d_cnt,
+        block_size, short_vocab, full_vocab, selector_rank, top_k, max_nodes, branch_factor, 0, d_scratch, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<int32_t> bad_tok(15);
+    CUDA_CHECK(cudaMemcpy(bad_tok.data(), d_tok, 15 * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    int sab_changed = 0;
+    for (int i = 1; i < got_cnt; ++i) {
+        if (bad_tok[(size_t)i] != got_tok[(size_t)i]) ++sab_changed;
+    }
+    std::printf("[select_tree_f16_mapped sabotage] changed_toks=%d/%d\n", sab_changed, got_cnt - 1);
+    if (sab_changed == 0) {
+        std::fprintf(stderr, "FAIL: select_tree_f16_mapped sabotage did not change output\n");
+        std::exit(1);
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+    CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_proj));
+    CUDA_CHECK(cudaFree(d_pred));
+    CUDA_CHECK(cudaFree(d_succ));
+    CUDA_CHECK(cudaFree(d_vmap));
+    CUDA_CHECK(cudaFree(d_tok));
+    CUDA_CHECK(cudaFree(d_par));
+    CUDA_CHECK(cudaFree(d_scores));
+    CUDA_CHECK(cudaFree(d_cnt));
+    CUDA_CHECK(cudaFree(d_chain_tok));
+    CUDA_CHECK(cudaFree(d_roots));
+    CUDA_CHECK(cudaFree(d_scratch));
 }
 
 static void test_select_chain_f16_mapped(Xorshift32& rng) {
@@ -1670,6 +1966,7 @@ int main(int argc, char** argv) {
     test_select_chain_f16_mapped(rng);
     test_draft_lm_head_32k_f16(rng);
     test_select_tree(rng);
+    test_select_tree_f16_mapped(rng);
 
     std::printf("ALL DFLASH2 KERNEL TESTS PASSED%s\n", bench ? " (bench mode)" : "");
     return 0;

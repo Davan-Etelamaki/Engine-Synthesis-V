@@ -183,6 +183,29 @@ int es_dflash2_select_chain_f16_mapped(
     void* scratch_buf,
     es_stream_t stream);
 
+/* 2-stage FP16 tree selector over a short/full draft vocab with vocab-ID remap and deep-spine guarantee. */
+int es_dflash2_select_tree_f16_mapped(
+    const void* logits_f16,
+    const void* proj_hidden,
+    const void* pred_cb,
+    const void* succ_cb,
+    int32_t root_token,
+    const int32_t* vocab_map,
+    int32_t* out_tokens,
+    int32_t* out_parents,
+    float* out_scores,
+    int* out_count,
+    int block_size,
+    int short_vocab_size,
+    int full_vocab_size,
+    int selector_rank,
+    int top_k,
+    int max_nodes,
+    int branch_factor,
+    int has_root_row,
+    void* scratch_buf,
+    es_stream_t stream);
+
 /* Multi-row 32K INT8 draft LM head GEMM/GEMV producing FP16 logits [rows, draft_vocab_n]. */
 es_status_t es_dflash2_draft_lm_head_32k_f16(
     const void* x_f16,

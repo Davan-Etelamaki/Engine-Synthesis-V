@@ -269,11 +269,11 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     extern __shared__ float smem[];
     float* sh_q      = smem;                                          // [k_dim]
     float* sh_k      = sh_q + k_dim;                                  // [k_dim]
-    float* sh_vv     = sh_k + k_dim;                                  // [V_TILE]
-    float* sh_red_v  = sh_vv + V_TILE;                                // [NUM_WARPS * V_TILE]
+    float* sh_vv     = sh_k + k_dim;                                  // [2 * V_TILE] double-buffered
+    float* sh_red_v  = sh_vv + 2 * V_TILE;                            // [NUM_WARPS * V_TILE]
     float* sh_red_o  = sh_red_v + NUM_WARPS * V_TILE;                 // [NUM_WARPS * V_TILE]
     float* sh_scalar = sh_red_o + NUM_WARPS * V_TILE;                 // [3] (decay, beta, q.k)
-    float* sh_warps  = sh_scalar + 3;                                 // [3 * NUM_WARPS] (q2, k2, qk)
+    float* sh_warps  = sh_scalar + 3;                                 // [3 * 4] (q2, k2, qk; k_dim <= 128)
     __shared__ int sh_is_last;
 
     int b = blockIdx.x;
@@ -378,6 +378,12 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
 
     float q_scale = rsqrtf((float)k_dim);
     int32_t out_row_dim = v_heads * v_dim;
+    float neg_exp_a_log = 0.0f;
+    float dt_bias_h = 0.0f;
+    if (tid == 0 && slot_live) {
+        neg_exp_a_log = -exp2f(A_log[h] * 1.4426950408889634f);
+        dt_bias_h = dt_bias[h];
+    }
 
     gdn_pdl_wait();
 
@@ -385,11 +391,12 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     for (int t = 0; t < seqlen; ++t) {
         int64_t tok = (int64_t)b * seqlen + t;
         const half* row = qkv + tok * width;
+        float* sh_vv_t = sh_vv + (t & 1) * V_TILE;
 
         if (tid < V_TILE) {
             half xv = v_conv_live ? row[cvc] : __float2half(0.0f);
             float vv = v_conv_live ? silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
-            sh_vv[tid] = vv;
+            sh_vv_t[tid] = vv;
         }
 
         float qv = 0.0f, kv = 0.0f;
@@ -399,26 +406,29 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
 
         // Fused q/k L2 norm + q.k dot reduction + scalar prep in a single barrier.
-        float q2 = qv * qv;
-        float k2 = kv * kv;
-        float qk = qv * kv;
-        #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-            q2 += __shfl_xor_sync(0xFFFFFFFFu, q2, mask);
-            k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
-            qk += __shfl_xor_sync(0xFFFFFFFFu, qk, mask);
-        }
-        if (lane == 0) {
-            sh_warps[warp_id] = q2;
-            sh_warps[NUM_WARPS + warp_id] = k2;
-            sh_warps[2 * NUM_WARPS + warp_id] = qk;
+        // k_dim <= 128 so only warps 0..3 hold active q/k elements.
+        if (warp_id < 4) {
+            float q2 = qv * qv;
+            float k2 = kv * kv;
+            float qk = qv * kv;
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                q2 += __shfl_xor_sync(0xFFFFFFFFu, q2, mask);
+                k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
+                qk += __shfl_xor_sync(0xFFFFFFFFu, qk, mask);
+            }
+            if (lane == 0) {
+                sh_warps[warp_id] = q2;
+                sh_warps[4 + warp_id] = k2;
+                sh_warps[8 + warp_id] = qk;
+            }
         }
         if (tid == 0) {
             if (slot_live) {
                 float a_in = __half2float(a_proj[tok * v_heads + h]);
                 float b_in = __half2float(b_proj[tok * v_heads + h]);
-                float g    = -expf(A_log[h]) * softplus_f(a_in + dt_bias[h]);
-                sh_scalar[0] = expf(g);
+                float g    = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
+                sh_scalar[0] = exp2f(g * 1.4426950408889634f);
                 sh_scalar[1] = sigmoid_f(b_in);
             } else {
                 sh_scalar[0] = 0.0f;
@@ -441,14 +451,14 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
 
         if (qk_live) {
-            float qn = gdn_dec_sum_warps<NUM_WARPS>(sh_warps, 1, 0);
-            float kn = gdn_dec_sum_warps<NUM_WARPS>(sh_warps + NUM_WARPS, 1, 0);
+            float qn = gdn_dec_sum_warps<4>(sh_warps, 1, 0);
+            float kn = gdn_dec_sum_warps<4>(sh_warps + 4, 1, 0);
             float q_inv = rsqrtf(qn + 1e-6f) * q_scale;
             float k_inv = rsqrtf(kn + 1e-6f);
             sh_q[tid] = qv * q_inv;
             sh_k[tid] = kv * k_inv;
             if (tid == 0) {
-                float qk_raw = gdn_dec_sum_warps<NUM_WARPS>(sh_warps + 2 * NUM_WARPS, 1, 0);
+                float qk_raw = gdn_dec_sum_warps<4>(sh_warps + 8, 1, 0);
                 sh_scalar[2] = qk_raw * q_inv * k_inv;
             }
         }
@@ -487,7 +497,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         for (int c = 0; c < 4; ++c) {
             int col_in_tile = (tx << 2) + c;
             float v_pred = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, col_in_tile);
-            delta[c] = beta * (sh_vv[col_in_tile] - v_pred);
+            delta[c] = beta * (sh_vv_t[col_in_tile] - v_pred);
         }
 
         if (v_live) {
@@ -507,7 +517,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         if (v_conv_live) {
             float v_pred_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, tid);
             float o_base_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, tid);
-            float delta_t  = beta * (sh_vv[tid] - v_pred_t);
+            float delta_t  = beta * (sh_vv_t[tid] - v_pred_t);
             float o_val    = fmaf(delta_t, kq_dot, o_base_t);
             out[tok * out_row_dim + (int64_t)h * v_dim + j_conv] = __float2half(o_val);
         }
@@ -552,7 +562,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 }
             }
         }
-        if (t + 1 < seqlen) __syncthreads();
     }
 
     if ((!CHECKPOINT || step_conv_stride_elems == 0) && dst_conv) {
@@ -643,11 +652,11 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     extern __shared__ float smem[];
     float* sh_q      = smem;                                          // [k_dim]
     float* sh_k      = sh_q + k_dim;                                  // [k_dim]
-    float* sh_vv     = sh_k + k_dim;                                  // [V_TILE]
-    float* sh_red_v  = sh_vv + V_TILE;                                // [NUM_WARPS * V_TILE]
+    float* sh_vv     = sh_k + k_dim;                                  // [2 * V_TILE] double-buffered
+    float* sh_red_v  = sh_vv + 2 * V_TILE;                            // [NUM_WARPS * V_TILE]
     float* sh_red_o  = sh_red_v + NUM_WARPS * V_TILE;                 // [NUM_WARPS * V_TILE]
     float* sh_scalar = sh_red_o + NUM_WARPS * V_TILE;                 // [3] (decay, beta, q.k)
-    float* sh_warps  = sh_scalar + 3;                                 // [3 * NUM_WARPS]
+    float* sh_warps  = sh_scalar + 3;                                 // [3 * 4] (q2, k2, qk; k_dim <= 128)
     __shared__ int sh_is_last;
 
     int b = blockIdx.x;
@@ -753,6 +762,14 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
     }
 
+    const float q_scale = rsqrtf((float)k_dim);
+    float neg_exp_a_log = 0.0f;
+    float dt_bias_h = 0.0f;
+    if (tid == 0 && slot_live) {
+        neg_exp_a_log = -exp2f(A_log[h] * 1.4426950408889634f);
+        dt_bias_h = dt_bias[h];
+    }
+
     gdn_pdl_wait();
 
     int32_t out_row_dim = v_heads * v_dim;
@@ -761,11 +778,12 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     for (int t = 0; t < seqlen; ++t) {
         int64_t tok = (int64_t)b * seqlen + t;
         const half* row = qkv + tok * width;
+        float* sh_vv_t = sh_vv + (t & 1) * V_TILE;
 
         if (tid < V_TILE) {
             half xv = v_conv_live ? row[cvc] : __float2half(0.0f);
             float vv = v_conv_live ? silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
-            sh_vv[tid] = vv;
+            sh_vv_t[tid] = vv;
         }
 
         float qv = 0.0f, kv = 0.0f;
@@ -774,26 +792,28 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             kv = silu_f(conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
         }
 
-        float q2 = qv * qv;
-        float k2 = kv * kv;
-        float qk = qv * kv;
-        #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-            q2 += __shfl_xor_sync(0xFFFFFFFFu, q2, mask);
-            k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
-            qk += __shfl_xor_sync(0xFFFFFFFFu, qk, mask);
-        }
-        if (lane == 0) {
-            sh_warps[warp_id] = q2;
-            sh_warps[NUM_WARPS + warp_id] = k2;
-            sh_warps[2 * NUM_WARPS + warp_id] = qk;
+        if (warp_id < 4) {
+            float q2 = qv * qv;
+            float k2 = kv * kv;
+            float qk = qv * kv;
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                q2 += __shfl_xor_sync(0xFFFFFFFFu, q2, mask);
+                k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
+                qk += __shfl_xor_sync(0xFFFFFFFFu, qk, mask);
+            }
+            if (lane == 0) {
+                sh_warps[warp_id] = q2;
+                sh_warps[4 + warp_id] = k2;
+                sh_warps[8 + warp_id] = qk;
+            }
         }
         if (tid == 0) {
             if (slot_live) {
                 float a_in = __half2float(a_proj[tok * v_heads + h]);
                 float b_in = __half2float(b_proj[tok * v_heads + h]);
-                float g    = -expf(A_log[h]) * softplus_f(a_in + dt_bias[h]);
-                sh_scalar[0] = expf(g);
+                float g    = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
+                sh_scalar[0] = exp2f(g * 1.4426950408889634f);
                 sh_scalar[1] = sigmoid_f(b_in);
             } else {
                 sh_scalar[0] = 0.0f;
@@ -816,14 +836,14 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
 
         if (qk_live) {
-            float qn = gdn_dec_sum_warps<NUM_WARPS>(sh_warps, 1, 0);
-            float kn = gdn_dec_sum_warps<NUM_WARPS>(sh_warps + NUM_WARPS, 1, 0);
-            float q_inv = rsqrtf(qn + 1e-6f) * rsqrtf((float)k_dim);
+            float qn = gdn_dec_sum_warps<4>(sh_warps, 1, 0);
+            float kn = gdn_dec_sum_warps<4>(sh_warps + 4, 1, 0);
+            float q_inv = rsqrtf(qn + 1e-6f) * q_scale;
             float k_inv = rsqrtf(kn + 1e-6f);
             sh_q[tid] = qv * q_inv;
             sh_k[tid] = kv * k_inv;
             if (tid == 0) {
-                float qk_raw = gdn_dec_sum_warps<NUM_WARPS>(sh_warps + 2 * NUM_WARPS, 1, 0);
+                float qk_raw = gdn_dec_sum_warps<4>(sh_warps + 8, 1, 0);
                 sh_scalar[2] = qk_raw * q_inv * k_inv;
             }
         }
@@ -862,7 +882,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         for (int c = 0; c < 4; ++c) {
             int col_in_tile = (tx << 2) + c;
             float v_pred = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, col_in_tile);
-            delta[c] = beta * (sh_vv[col_in_tile] - v_pred);
+            delta[c] = beta * (sh_vv_t[col_in_tile] - v_pred);
         }
 
         if (v_live) {
@@ -882,7 +902,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         if (v_conv_live) {
             float v_pred_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, tid);
             float o_base_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, tid);
-            float delta_t  = beta * (sh_vv[tid] - v_pred_t);
+            float delta_t  = beta * (sh_vv_t[tid] - v_pred_t);
             float o_val    = fmaf(delta_t, kq_dot, o_base_t);
             half o_h = __float2half(o_val);
             if (out) {
@@ -936,7 +956,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 }
             }
         }
-        if (t + 1 < seqlen) __syncthreads();
     }
 
     if (out_had != nullptr && seqlen == 1 && v_dim == 128) {
@@ -1142,9 +1161,9 @@ static cudaError_t gdn_launch_step_f32_vt(
     dim3 grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
     dim3 block((unsigned)V_VEC4, (unsigned)GDN_DEC_K_THREADS, 1);
     size_t smem_bytes = ((size_t)(2 * head_k_dim)
-                       + (size_t)V_TILE
+                       + (size_t)(2 * V_TILE)
                        + (size_t)(2 * NUM_WARPS * V_TILE)
-                       + 3 + (size_t)(3 * NUM_WARPS)) * sizeof(float);
+                       + 3 + 12) * sizeof(float);
     auto run = [&](auto kernel, int64_t sc_str, int64_t ss_str) {
         return gdn_launch_kernel_pdl(
             kernel, grid, block, smem_bytes, cu_stream,
@@ -1189,9 +1208,9 @@ static cudaError_t gdn_launch_step_f16_vt(
     dim3 grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
     dim3 block((unsigned)V_VEC4, (unsigned)GDN_DEC_K_THREADS, 1);
     size_t smem_bytes = ((size_t)(2 * head_k_dim)
-                       + (size_t)V_TILE
+                       + (size_t)(2 * V_TILE)
                        + (size_t)(2 * NUM_WARPS * V_TILE)
-                       + 3 + (size_t)(3 * NUM_WARPS)) * sizeof(float);
+                       + 3 + 12) * sizeof(float);
     auto run = [&](auto kernel, int64_t sc_str, int64_t ss_str) {
         return gdn_launch_kernel_pdl(
             kernel, grid, block, smem_bytes, cu_stream,

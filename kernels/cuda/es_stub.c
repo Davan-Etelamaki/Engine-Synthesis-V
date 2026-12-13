@@ -3220,6 +3220,23 @@ int es_dflash2_select_tree_bf16(
     return ES_ERR_UNSUPPORTED;
 }
 
+int es_dflash2_select_tree_f16_mapped(
+    const void* logits_f16, const void* proj_hidden,
+    const void* pred_cb, const void* succ_cb,
+    int32_t root_token, const int32_t* vocab_map,
+    int32_t* out_tokens, int32_t* out_parents,
+    float* out_scores, int* out_count,
+    int block_size, int short_vocab_size, int full_vocab_size,
+    int selector_rank, int top_k, int max_nodes, int branch_factor,
+    int has_root_row, void* scratch_buf, es_stream_t stream) {
+    (void)logits_f16; (void)proj_hidden; (void)pred_cb; (void)succ_cb;
+    (void)root_token; (void)vocab_map; (void)out_tokens; (void)out_parents;
+    (void)out_scores; (void)out_count; (void)block_size; (void)short_vocab_size;
+    (void)full_vocab_size; (void)selector_rank; (void)top_k; (void)max_nodes;
+    (void)branch_factor; (void)has_root_row; (void)scratch_buf; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_dflash2_embed_block_bf16(
     const int32_t* d_root_tokens, int32_t mask_token_id,
     const void* target_embed_f16, void* x_out_bf16,

@@ -1314,8 +1314,7 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	t0 := time.sys_mono_now()
 	eff_max := if max_nodes > 0 && max_nodes <= 15 { max_nodes } else { 15 }
 	eff_bf := if branch_factor > 0 { branch_factor } else { 4 }
-	h_root := [root_token]
-	h_slot := [slot_id]
+	h_root, h_slot := [root_token], [slot_id]
 	h_ctx := [i32(d.effective_ctx_len(int(slot_id), int(ctx_len), int(base_pos)))]
 	h_pos := [base_pos]
 	_ = cuda.memcpy_async(d.d_root_tokens, h_root.data, 4, cuda.cuda_memcpy_host_to_device, stream)
@@ -1323,42 +1322,41 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	_ = cuda.memcpy_async(d.d_ctx_lens, h_ctx.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 	_ = cuda.memcpy_async(d.d_base_pos, h_pos.data, 4, cuda.cuda_memcpy_host_to_device, stream)
 
-	if cuda.is_cuda_enabled() && !d.graph_tree_failed && d.logits_f16_buf != unsafe { nil } && d.logits_f32_buf != unsafe { nil } {
+	use_f16 := d.logits_f16_buf != unsafe { nil }
+	skip_root := use_f16 && d.cfg.block_size > 1
+	if cuda.is_cuda_enabled() && !d.graph_tree_failed && use_f16 {
 		mut d_ref := unsafe { &DFlashDrafter(d) }
-		d.run_or_capture_graph(true, stream, fn [mut d_ref, embed_w, lm_head_fn, stream] () ! {
-			d_ref.run_backbone_gpu(1, embed_w, lm_head_fn, false, true, stream)!
+		d.run_or_capture_graph(true, stream, fn [mut d_ref, embed_w, lm_head_fn, skip_root, stream] () ! {
+			d_ref.run_backbone_gpu(1, embed_w, lm_head_fn, skip_root, false, stream)!
 		})!
 	} else {
-		d.run_backbone_gpu(1, embed_w, lm_head_fn, false, true, stream)!
+		d.run_backbone_gpu(1, embed_w, lm_head_fn, skip_root, !use_f16, stream)!
 	}
 
 	use_short_vocab := d.draft_short_vocab > 0 && d.draft_vocab_map != unsafe { nil }
 	eff_vocab := if use_short_vocab { d.draft_short_vocab } else { d.cfg.vocab_size }
-	pred_cb := if use_short_vocab { unsafe { nil } } else { d.sel_pred_cb }
-	succ_cb := if use_short_vocab { unsafe { nil } } else { d.sel_succ_cb }
-	rc_tree := cuda.dflash2_select_tree_bf16(d.logits_f32_buf, d.sel_hidden_buf, pred_cb,
-		succ_cb, root_token, d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores,
-		d.d_tree_count, d.cfg.block_size, eff_vocab, d.cfg.selector_rank,
-		d.cfg.selector_top_k, eff_max, eff_bf, stream)
-	if rc_tree != 0 {
-		return error('dflash2_select_tree_bf16 failed: rc=${rc_tree}')
+	rc_tree := if use_f16 {
+		vmap := if use_short_vocab { d.draft_vocab_map } else { unsafe { nil } }
+		has_root_row := if skip_root { 0 } else { 1 }
+		cuda.dflash2_select_tree_f16_mapped(d.logits_f16_buf, d.sel_hidden_buf, d.sel_pred_cb,
+			d.sel_succ_cb, root_token, vmap, d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores,
+			d.d_tree_count, d.cfg.block_size, eff_vocab, d.cfg.vocab_size, d.cfg.selector_rank,
+			d.cfg.selector_top_k, eff_max, eff_bf, has_root_row, d.d_sel_scratch, stream)
+	} else {
+		cuda.dflash2_select_tree_bf16(d.logits_f32_buf, d.sel_hidden_buf, d.sel_pred_cb,
+			d.sel_succ_cb, root_token, d.d_tree_tokens, d.d_tree_parents, d.d_tree_scores,
+			d.d_tree_count, d.cfg.block_size, d.cfg.vocab_size, d.cfg.selector_rank,
+			d.cfg.selector_top_k, eff_max, eff_bf, stream)
 	}
-	if use_short_vocab && d.h_draft_vocab_map.len != d.draft_short_vocab {
-		d.h_draft_vocab_map = []i32{len: d.draft_short_vocab}
-		_ = cuda.memcpy_async(d.h_draft_vocab_map.data, voidptr(d.draft_vocab_map),
-			u64(d.draft_short_vocab) * 4, cuda.cuda_memcpy_device_to_host, stream)
+	if rc_tree != 0 {
+		return error('dflash2_select_tree failed: rc=${rc_tree}')
 	}
 	mut h_cnt := [0]
-	mut h_toks := []i32{len: eff_max}
-	mut h_parents := []i32{len: eff_max}
-	mut h_scores := []f32{len: eff_max}
+	mut h_toks, mut h_parents, mut h_scores := []i32{len: eff_max}, []i32{len: eff_max}, []f32{len: eff_max}
 	_ = cuda.memcpy_async(h_cnt.data, d.d_tree_count, 4, cuda.cuda_memcpy_device_to_host, stream)
-	_ = cuda.memcpy_async(h_toks.data, d.d_tree_tokens, u64(eff_max) * 4,
-		cuda.cuda_memcpy_device_to_host, stream)
-	_ = cuda.memcpy_async(h_parents.data, d.d_tree_parents, u64(eff_max) * 4,
-		cuda.cuda_memcpy_device_to_host, stream)
-	_ = cuda.memcpy_async(h_scores.data, d.d_tree_scores, u64(eff_max) * 4,
-		cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.memcpy_async(h_toks.data, d.d_tree_tokens, u64(eff_max) * 4, cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.memcpy_async(h_parents.data, d.d_tree_parents, u64(eff_max) * 4, cuda.cuda_memcpy_device_to_host, stream)
+	_ = cuda.memcpy_async(h_scores.data, d.d_tree_scores, u64(eff_max) * 4, cuda.cuda_memcpy_device_to_host, stream)
 	rc_sync := cuda.stream_synchronize(stream)
 	if rc_sync != 0 {
 		return error('forward_draft_tree stream_synchronize failed: rc=${rc_sync}')
@@ -1367,18 +1365,16 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	mut n := h_cnt[0]
 	if n < 0 { n = 0 }
 	if n > eff_max { n = eff_max }
+	min_spine := if d.cfg.block_size < n { d.cfg.block_size } else { n }
 	if n >= 3 {
-		n = choose_tree_count(h_scores[..n], dflash_tree_row_cost)
+		pruned := choose_tree_count(h_scores[..n], dflash_tree_row_cost)
+		n = if pruned < min_spine { min_spine } else { pruned }
 	}
 	mut toks := []u32{cap: n}
 	mut parents := []i32{cap: n}
 	mut scores := []f32{cap: n}
 	for i in 0 .. n {
-		mut tid := h_toks[i]
-		if i > 0 && use_short_vocab && tid >= 0 && int(tid) < d.h_draft_vocab_map.len {
-			tid = d.h_draft_vocab_map[tid]
-		}
-		toks << u32(tid)
+		toks << u32(h_toks[i])
 		parents << h_parents[i]
 		scores << h_scores[i]
 	}

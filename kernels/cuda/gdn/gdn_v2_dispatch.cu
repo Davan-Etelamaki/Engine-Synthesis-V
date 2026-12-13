@@ -151,7 +151,6 @@ static es_status_t es_gdn_step_v2_impl(
         int32_t seg_cap = (bsz > 1) ? ((GDN_WY_MAX_SEG / bsz) & ~(GDN_WY_CHUNK - 1)) : GDN_WY_MAX_SEG;
         if (seg_cap < GDN_WY_CHUNK) seg_cap = GDN_WY_CHUNK;
         int32_t max_seg = (seqlen < seg_cap) ? seqlen : seg_cap;
-        int32_t max_chunks = (max_seg + GDN_WY_CHUNK - 1) / GDN_WY_CHUNK;
 
         size_t sz_q  = align256((size_t)bsz * num_k_heads * max_seg * head_k_dim * sizeof(half));
         size_t sz_k  = align256((size_t)bsz * num_k_heads * max_seg * head_k_dim * sizeof(half));
@@ -301,7 +300,6 @@ static es_status_t es_gdn_step_v2_f16state_impl(
         int32_t seg_cap = (bsz > 1) ? ((GDN_WY_MAX_SEG / bsz) & ~(GDN_WY_CHUNK - 1)) : GDN_WY_MAX_SEG;
         if (seg_cap < GDN_WY_CHUNK) seg_cap = GDN_WY_CHUNK;
         int32_t max_seg = (seqlen < seg_cap) ? seqlen : seg_cap;
-        int32_t max_chunks = (max_seg + GDN_WY_CHUNK - 1) / GDN_WY_CHUNK;
 
         size_t sz_q  = align256((size_t)bsz * num_k_heads * max_seg * head_k_dim * sizeof(half));
         size_t sz_k  = align256((size_t)bsz * num_k_heads * max_seg * head_k_dim * sizeof(half));
@@ -376,11 +374,8 @@ static es_status_t es_gdn_step_v2_f16state_impl(
 // Projection-keep capture + single-launch replay kernels
 // ---------------------------------------------------------------------------
 
-constexpr int PK_V_TILE       = 32;
-constexpr int PK_V_VEC4       = 8;                               // 8 threads x 4 cols = 32 v-cols/CTA
-constexpr int PK_K_THREADS    = 32;                              // 8 x 32 = 256 threads (8 warps)
+constexpr int PK_K_THREADS    = 32;
 constexpr int PK_K_PER_THREAD = GDN_MAX_D / PK_K_THREADS;        // 4 k-rows/thread -> 16 floats/thread
-constexpr int PK_NUM_WARPS    = (PK_V_VEC4 * PK_K_THREADS) / 32; // 8 warps
 
 __device__ __forceinline__ float pk_warp_sum4_hi(
     float v0, float v1, float v2, float v3, int lane, unsigned mask = 0xFFFFFFFFu)
@@ -390,6 +385,49 @@ __device__ __forceinline__ float pk_warp_sum4_hi(
     const float pair1 = (upper16 ? v3 : v1) + __shfl_xor_sync(mask, upper16 ? v1 : v3, 16);
     const bool upper8 = (lane & 8) != 0;
     return (upper8 ? pair1 : pair0) + __shfl_xor_sync(mask, upper8 ? pair0 : pair1, 8);
+}
+
+template <int V_TILE>
+__device__ __forceinline__ void pk_store_warp_red(
+    float* sh_red, int warp_id, int tx, int ty, int lane,
+    float v0, float v1, float v2, float v3)
+{
+    float s = pk_warp_sum4_hi(v0, v1, v2, v3, lane);
+    if constexpr (V_TILE == 32) {
+        sh_red[warp_id * 32 + (tx << 2) + (ty & 3)] = s;
+    } else {
+        s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+        if ((lane & 4) == 0) {
+            sh_red[warp_id * 16 + (tx << 2) + (lane >> 3)] = s;
+        }
+    }
+}
+
+template <int NUM_WARPS>
+__device__ __forceinline__ float pk_sum_warps(const float* base, int stride, int col) {
+    if constexpr (NUM_WARPS == 8) {
+        return ((base[0 * stride + col] + base[1 * stride + col])
+              + (base[2 * stride + col] + base[3 * stride + col]))
+             + ((base[4 * stride + col] + base[5 * stride + col])
+              + (base[6 * stride + col] + base[7 * stride + col]));
+    } else {
+        return (base[0 * stride + col] + base[1 * stride + col])
+             + (base[2 * stride + col] + base[3 * stride + col]);
+    }
+}
+
+static int pk_num_sms() {
+    static std::atomic<int> cached[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 128;
+    int sms = cached[dev].load(std::memory_order_relaxed);
+    if (sms == 0) {
+        int attr = 0;
+        sms = (cudaDeviceGetAttribute(&attr, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && attr > 0)
+            ? attr : 128;
+        cached[dev].store(sms, std::memory_order_relaxed);
+    }
+    return sms;
 }
 
 __device__ __forceinline__ void pk_load_conv4_h2(const half* ptr, half2& h0, half2& h1) {
@@ -533,9 +571,9 @@ __global__ __launch_bounds__(256) void gdn_proj_keep_capture_kernel(
 // Single-launch graphable replay kernel:
 // Replays `keep` accepted tokens from (keep_qkv, keep_a, keep_b, conv_hist_init)
 // onto untouched base_ssm_state + base_conv_state in-place.
-// grid = (num_v_heads, ceil(dv / 32), 1), block = (8, 32, 1) = 256 threads.
-template <typename SsmT>
-__global__ __launch_bounds__(256, 2) void gdn_proj_replay_kernel(
+// grid = (num_v_heads, ceil(dv / V_TILE), 1), block = (V_TILE/4, 32, 1).
+template <typename SsmT, int V_TILE = 32>
+__global__ __launch_bounds__((V_TILE / 4) * PK_K_THREADS, 2) void gdn_proj_replay_kernel(
     const half* __restrict__ keep_qkv,
     const half* __restrict__ keep_a,
     const half* __restrict__ keep_b,
@@ -557,13 +595,56 @@ __global__ __launch_bounds__(256, 2) void gdn_proj_replay_kernel(
     int32_t slots,
     int32_t layer_idx)
 {
-    gdn_pdl_wait();
+    static_assert(V_TILE == 16 || V_TILE == 32, "V_TILE must be 16 or 32");
+    constexpr int V_VEC4    = V_TILE / 4;
+    constexpr int NUM_WARPS = (V_VEC4 * PK_K_THREADS) / 32;
 
     __shared__ float sh_k[GDN_MAX_D];
-    __shared__ float sh_vv[PK_V_TILE];
-    __shared__ float sh_red_v[PK_NUM_WARPS * PK_V_TILE];
-    __shared__ float sh_warps[PK_NUM_WARPS];
+    __shared__ float sh_vv[2 * V_TILE];
+    __shared__ float sh_red_v[NUM_WARPS * V_TILE];
+    __shared__ float sh_warps[4];
     __shared__ float sh_scalar[2];
+
+    const int h  = blockIdx.x;
+    const int vt = blockIdx.y;
+    const int kg = h / gf;
+    const int tx = threadIdx.x;                 // 0..V_VEC4-1 (4 v-cols/thread)
+    const int ty = threadIdx.y;                 // 0..31 (k-slice)
+    const int tid = ty * V_VEC4 + tx;
+    const int lane = tid & 31;
+    const int warp_id = tid >> 5;
+    const int j_base = vt * V_TILE + (tx << 2);
+    const int j_conv = vt * V_TILE + tid;
+
+    const bool v_any_active  = (j_base < dv);
+    const bool v_full4       = (j_base + 3 < dv);
+    const bool k_active      = (tid < dk);
+    const bool v_conv_active = (tid < V_TILE) && (j_conv < dv);
+
+    const int conv_dim = 2 * kh * dk + vh * dv;
+    const int cvc = v_col(h, j_conv, kh, dk, dv);
+    const int kci = k_col(kg, tid, kh, dk);
+
+    // Load immutable model weights before PDL wait so fetches overlap prior kernel.
+    half2 wv0 = __float2half2_rn(0.0f), wv1 = __float2half2_rn(0.0f);
+    half2 wk0 = __float2half2_rn(0.0f), wk1 = __float2half2_rn(0.0f);
+    float bv = 0.0f, bk = 0.0f;
+    if (v_conv_active) {
+        pk_load_conv4_h2(conv_w + (int64_t)cvc * GDN_K, wv0, wv1);
+        if (conv_b) bv = __half2float(conv_b[cvc]);
+    }
+    if (k_active) {
+        pk_load_conv4_h2(conv_w + (int64_t)kci * GDN_K, wk0, wk1);
+        if (conv_b) bk = __half2float(conv_b[kci]);
+    }
+    float neg_exp_a_log = 0.0f;
+    float dt_bias_h = 0.0f;
+    if (tid == 0) {
+        neg_exp_a_log = -exp2f(A_log[h] * 1.4426950408889634f);
+        dt_bias_h = dt_bias[h];
+    }
+
+    gdn_pdl_wait();
 
     const int slot = d_slots ? d_slots[0] : slot_arg;
     if (slot < 0 || slot >= slots || keep <= 0) {
@@ -571,56 +652,21 @@ __global__ __launch_bounds__(256, 2) void gdn_proj_replay_kernel(
         return;
     }
 
-    const int h  = blockIdx.x;
-    const int vt = blockIdx.y;
-    const int kg = h / gf;
-    const int tx = threadIdx.x;                 // 0..7 (4 v-cols/thread)
-    const int ty = threadIdx.y;                 // 0..31 (k-slice)
-    const int tid = ty * PK_V_VEC4 + tx;        // 0..255
-    const int lane = tid & 31;
-    const int warp_id = tid >> 5;               // 0..7
-    const int j_base = vt * PK_V_TILE + (tx << 2);
-    const int j_conv = vt * PK_V_TILE + tid;
-
-    const bool v_any_active  = (j_base < dv);
-    const bool v_full4       = (j_base + 3 < dv);
-    const bool k_active      = (tid < dk);
-    const bool v_conv_active = (tid < PK_V_TILE) && (j_conv < dv);
-
-    const int conv_dim = 2 * kh * dk + vh * dv;
     const int64_t conv_per_ls = (int64_t)conv_dim * GDN_K;
     const int64_t ssm_per_ls  = (int64_t)vh * dk * dv;
     const int64_t ls = (int64_t)layer_idx * slots + slot;
 
-    const int cvc = v_col(h, j_conv, kh, dk, dv);
-    const int kci = k_col(kg, tid, kh, dk);
-
     half2 cv0 = __float2half2_rn(0.0f), cv1 = __float2half2_rn(0.0f);
     half2 ck0 = __float2half2_rn(0.0f), ck1 = __float2half2_rn(0.0f);
-    half2 wv0 = __float2half2_rn(0.0f), wv1 = __float2half2_rn(0.0f);
-    half2 wk0 = __float2half2_rn(0.0f), wk1 = __float2half2_rn(0.0f);
-    float bv = 0.0f, bk = 0.0f;
-
     if (v_conv_active) {
-        pk_load_conv4_h2(conv_w + (int64_t)cvc * GDN_K, wv0, wv1);
-        if (conv_b) bv = __half2float(conv_b[cvc]);
         const half* hv = conv_hist_init + (int64_t)cvc * 3;
         cv0 = __halves2half2(__float2half(0.0f), hv[0]);
         cv1 = __halves2half2(hv[1], hv[2]);
     }
     if (k_active) {
-        pk_load_conv4_h2(conv_w + (int64_t)kci * GDN_K, wk0, wk1);
-        if (conv_b) bk = __half2float(conv_b[kci]);
         const half* hk = conv_hist_init + (int64_t)kci * 3;
         ck0 = __halves2half2(__float2half(0.0f), hk[0]);
         ck1 = __halves2half2(hk[1], hk[2]);
-    }
-
-    float neg_exp_a_log = 0.0f;
-    float dt_bias_h = 0.0f;
-    if (tid == 0) {
-        neg_exp_a_log = -expf(A_log[h]);
-        dt_bias_h = dt_bias[h];
     }
 
     SsmT* ss_head = base_ssm_state + ls * ssm_per_ls + (int64_t)h * dk * dv;
@@ -666,13 +712,14 @@ __global__ __launch_bounds__(256, 2) void gdn_proj_replay_kernel(
     #pragma unroll 1
     for (int t = 0; t < keep; ++t) {
         const half* row = keep_qkv + (int64_t)t * conv_dim;
+        float* sh_vv_t = sh_vv + (t & 1) * V_TILE;
 
-        if (tid < PK_V_TILE) {
+        if (tid < V_TILE) {
             half xv = v_conv_active ? row[cvc] : __float2half(0.0f);
             float vv = v_conv_active
                 ? silu_f(pk_conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv))
                 : 0.0f;
-            sh_vv[tid] = vv;
+            sh_vv_t[tid] = vv;
         }
 
         float kv = 0.0f;
@@ -680,26 +727,27 @@ __global__ __launch_bounds__(256, 2) void gdn_proj_replay_kernel(
             kv = silu_f(pk_conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
         }
 
-        float k2 = kv * kv;
-        #pragma unroll
-        for (int mask = 16; mask > 0; mask >>= 1) {
-            k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
-        }
-        if (lane == 0) {
-            sh_warps[warp_id] = k2;
+        if (warp_id < 4) {
+            float k2 = kv * kv;
+            #pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                k2 += __shfl_xor_sync(0xFFFFFFFFu, k2, mask);
+            }
+            if (lane == 0) {
+                sh_warps[warp_id] = k2;
+            }
         }
         if (tid == 0) {
             float a_in = __half2float(keep_a[(int64_t)t * vh + h]);
             float b_in = __half2float(keep_b[(int64_t)t * vh + h]);
             float g = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
-            sh_scalar[0] = expf(g);
+            sh_scalar[0] = exp2f(g * 1.4426950408889634f);
             sh_scalar[1] = sigmoid_f(b_in);
         }
         __syncthreads();
 
         if (k_active) {
-            float kn = (sh_warps[0] + sh_warps[1]) + (sh_warps[2] + sh_warps[3])
-                     + (sh_warps[4] + sh_warps[5]) + (sh_warps[6] + sh_warps[7]);
+            float kn = pk_sum_warps<4>(sh_warps, 1, 0);
             sh_k[tid] = kv * rsqrtf(kn + 1e-6f);
         }
         __syncthreads();
@@ -725,33 +773,20 @@ __global__ __launch_bounds__(256, 2) void gdn_proj_replay_kernel(
                 }
             }
         }
-        sh_red_v[warp_id * PK_V_TILE + (tx << 2) + (ty & 3)] =
-            pk_warp_sum4_hi(vp0, vp1, vp2, vp3, lane);
+        pk_store_warp_red<V_TILE>(sh_red_v, warp_id, tx, ty, lane, vp0, vp1, vp2, vp3);
         __syncthreads();
 
         float delta0, delta1, delta2, delta3;
         {
             const int c0 = (tx << 2);
-            float p0 = ((sh_red_v[0 * PK_V_TILE + c0 + 0] + sh_red_v[1 * PK_V_TILE + c0 + 0])
-                      + (sh_red_v[2 * PK_V_TILE + c0 + 0] + sh_red_v[3 * PK_V_TILE + c0 + 0]))
-                     + ((sh_red_v[4 * PK_V_TILE + c0 + 0] + sh_red_v[5 * PK_V_TILE + c0 + 0])
-                      + (sh_red_v[6 * PK_V_TILE + c0 + 0] + sh_red_v[7 * PK_V_TILE + c0 + 0]));
-            float p1 = ((sh_red_v[0 * PK_V_TILE + c0 + 1] + sh_red_v[1 * PK_V_TILE + c0 + 1])
-                      + (sh_red_v[2 * PK_V_TILE + c0 + 1] + sh_red_v[3 * PK_V_TILE + c0 + 1]))
-                     + ((sh_red_v[4 * PK_V_TILE + c0 + 1] + sh_red_v[5 * PK_V_TILE + c0 + 1])
-                      + (sh_red_v[6 * PK_V_TILE + c0 + 1] + sh_red_v[7 * PK_V_TILE + c0 + 1]));
-            float p2 = ((sh_red_v[0 * PK_V_TILE + c0 + 2] + sh_red_v[1 * PK_V_TILE + c0 + 2])
-                      + (sh_red_v[2 * PK_V_TILE + c0 + 2] + sh_red_v[3 * PK_V_TILE + c0 + 2]))
-                     + ((sh_red_v[4 * PK_V_TILE + c0 + 2] + sh_red_v[5 * PK_V_TILE + c0 + 2])
-                      + (sh_red_v[6 * PK_V_TILE + c0 + 2] + sh_red_v[7 * PK_V_TILE + c0 + 2]));
-            float p3 = ((sh_red_v[0 * PK_V_TILE + c0 + 3] + sh_red_v[1 * PK_V_TILE + c0 + 3])
-                      + (sh_red_v[2 * PK_V_TILE + c0 + 3] + sh_red_v[3 * PK_V_TILE + c0 + 3]))
-                     + ((sh_red_v[4 * PK_V_TILE + c0 + 3] + sh_red_v[5 * PK_V_TILE + c0 + 3])
-                      + (sh_red_v[6 * PK_V_TILE + c0 + 3] + sh_red_v[7 * PK_V_TILE + c0 + 3]));
-            delta0 = beta * (sh_vv[c0 + 0] - p0);
-            delta1 = beta * (sh_vv[c0 + 1] - p1);
-            delta2 = beta * (sh_vv[c0 + 2] - p2);
-            delta3 = beta * (sh_vv[c0 + 3] - p3);
+            float p0 = pk_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, c0 + 0);
+            float p1 = pk_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, c0 + 1);
+            float p2 = pk_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, c0 + 2);
+            float p3 = pk_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, c0 + 3);
+            delta0 = beta * (sh_vv_t[c0 + 0] - p0);
+            delta1 = beta * (sh_vv_t[c0 + 1] - p1);
+            delta2 = beta * (sh_vv_t[c0 + 2] - p2);
+            delta3 = beta * (sh_vv_t[c0 + 3] - p3);
         }
 
         if (v_any_active) {
@@ -766,10 +801,6 @@ __global__ __launch_bounds__(256, 2) void gdn_proj_replay_kernel(
                     s_reg[m][3] = fmaf(ki, delta3, s_reg[m][3]);
                 }
             }
-        }
-
-        if (t + 1 < keep) {
-            __syncthreads();
         }
     }
 
@@ -1137,29 +1168,55 @@ int es_gdn_proj_replay_v2(
         }
     }
 
-    const int v_tiles = (head_v_dim + PK_V_TILE - 1) / PK_V_TILE;
-    dim3 grid((unsigned)num_v_heads, (unsigned)v_tiles, 1);
-    dim3 block((unsigned)PK_V_VEC4, (unsigned)PK_K_THREADS, 1);
-
-    cudaError_t err = state_is_f16
-        ? gdn_launch_kernel_pdl(
-              gdn_proj_replay_kernel<half>, grid, block, 0, cu_stream,
-              (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
-              (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
-              (const float*)A_log, (const float*)dt_bias,
-              (half*)base_conv_state, (half*)base_ssm_state,
-              d_slots, slot, keep,
-              num_k_heads, head_k_dim, num_v_heads, head_v_dim,
-              gf, slots, layer_idx)
-        : gdn_launch_kernel_pdl(
-              gdn_proj_replay_kernel<float>, grid, block, 0, cu_stream,
-              (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
-              (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
-              (const float*)A_log, (const float*)dt_bias,
-              (half*)base_conv_state, (float*)base_ssm_state,
-              d_slots, slot, keep,
-              num_k_heads, head_k_dim, num_v_heads, head_v_dim,
-              gf, slots, layer_idx);
+    const bool use_v16 = (int64_t)num_v_heads * ((head_v_dim + 31) / 32) < (int64_t)pk_num_sms();
+    cudaError_t err;
+    if (use_v16) {
+        const int v_tiles = (head_v_dim + 15) / 16;
+        dim3 grid((unsigned)num_v_heads, (unsigned)v_tiles, 1);
+        dim3 block(4u, (unsigned)PK_K_THREADS, 1);
+        err = state_is_f16
+            ? gdn_launch_kernel_pdl(
+                  gdn_proj_replay_kernel<half, 16>, grid, block, 0, cu_stream,
+                  (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
+                  (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
+                  (const float*)A_log, (const float*)dt_bias,
+                  (half*)base_conv_state, (half*)base_ssm_state,
+                  d_slots, slot, keep,
+                  num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+                  gf, slots, layer_idx)
+            : gdn_launch_kernel_pdl(
+                  gdn_proj_replay_kernel<float, 16>, grid, block, 0, cu_stream,
+                  (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
+                  (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
+                  (const float*)A_log, (const float*)dt_bias,
+                  (half*)base_conv_state, (float*)base_ssm_state,
+                  d_slots, slot, keep,
+                  num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+                  gf, slots, layer_idx);
+    } else {
+        const int v_tiles = (head_v_dim + 31) / 32;
+        dim3 grid((unsigned)num_v_heads, (unsigned)v_tiles, 1);
+        dim3 block(8u, (unsigned)PK_K_THREADS, 1);
+        err = state_is_f16
+            ? gdn_launch_kernel_pdl(
+                  gdn_proj_replay_kernel<half, 32>, grid, block, 0, cu_stream,
+                  (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
+                  (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
+                  (const float*)A_log, (const float*)dt_bias,
+                  (half*)base_conv_state, (half*)base_ssm_state,
+                  d_slots, slot, keep,
+                  num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+                  gf, slots, layer_idx)
+            : gdn_launch_kernel_pdl(
+                  gdn_proj_replay_kernel<float, 32>, grid, block, 0, cu_stream,
+                  (const half*)keep_qkv, (const half*)keep_a, (const half*)keep_b,
+                  (const half*)conv_hist_init, (const half*)conv_w, (const half*)conv_b,
+                  (const float*)A_log, (const float*)dt_bias,
+                  (half*)base_conv_state, (float*)base_ssm_state,
+                  d_slots, slot, keep,
+                  num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+                  gf, slots, layer_idx);
+    }
 
     if (err != cudaSuccess) {
         fprintf(stderr, "[es_gdn_proj_replay_v2] launch failed: %s\n", cudaGetErrorString(err));

@@ -257,6 +257,7 @@ fn C.es_dflash2_select_chain_f16(logits_f16 voidptr, proj_hidden voidptr, pred_c
 fn C.es_dflash2_select_chain_f16_mapped(logits_f16 voidptr, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, vocab_map &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, short_vocab_size int, full_vocab_size int, selector_rank int, top_k int, has_root_row int, scratch_buf voidptr, stream voidptr) int
 fn C.es_dflash2_draft_lm_head_32k_f16(x_f16 voidptr, draft_w_i8 &i8, draft_scales_f16 voidptr, out_logits_f16 voidptr, rows i32, k_dim i32, draft_vocab_n i32, stream voidptr) int
 fn C.es_dflash2_select_tree_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, stream voidptr) int
+fn C.es_dflash2_select_tree_f16_mapped(logits_f16 voidptr, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, vocab_map &i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, short_vocab_size int, full_vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, has_root_row int, scratch_buf voidptr, stream voidptr) int
 fn C.es_dflash2_embed_block_bf16(d_root_tokens &i32, mask_token_id i32, target_embed_f16 voidptr, x_out_bf16 voidptr, bsz i32, block_size i32, hidden_dim i32, vocab_size i32, stream voidptr) int
 fn C.es_dflash2_swiglu_bf16(gate_bf16 voidptr, up_bf16 voidptr, out_bf16 voidptr, rows i32, inter_dim i32, stream voidptr) int
 fn C.es_dflash2_residual_add_bf16(dst_bf16 voidptr, addend_bf16 voidptr, elems i32, stream voidptr) int
@@ -2193,10 +2194,8 @@ pub fn dflash2_bidir_sliding_attn_bf16(q_in voidptr, k_block voidptr, v_block vo
 }
 
 pub fn dflash2_select_chain_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, vocab_size int, selector_rank int, top_k int, stream Stream) int {
-	return C.es_dflash2_select_chain_bf16(logits_f32, proj_hidden, pred_cb, succ_cb, root_tokens,
-		out_tokens, out_probs, out_sum_sq, bsz, block_size, vocab_size, selector_rank, top_k, stream)
+	return C.es_dflash2_select_chain_bf16(logits_f32, proj_hidden, pred_cb, succ_cb, root_tokens, out_tokens, out_probs, out_sum_sq, bsz, block_size, vocab_size, selector_rank, top_k, stream)
 }
-
 pub fn dflash2_select_chain_f16(logits_f16 voidptr, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_tokens &i32, out_tokens &i32, out_probs &f32, out_sum_sq &f32, bsz int, block_size int, vocab_size int, selector_rank int, top_k int, has_root_row int, scratch_buf voidptr, stream Stream) int {
 	return C.es_dflash2_select_chain_f16(logits_f16, proj_hidden, pred_cb, succ_cb, root_tokens, out_tokens, out_probs, out_sum_sq, bsz, block_size, vocab_size, selector_rank, top_k, has_root_row, scratch_buf, stream)
 }
@@ -2209,14 +2208,15 @@ pub fn dflash2_draft_lm_head_32k_f16(x_f16 voidptr, draft_w_i8 &i8, draft_scales
 pub fn dflash2_select_tree_bf16(logits_f32 &f32, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, stream Stream) int {
 	return C.es_dflash2_select_tree_bf16(logits_f32, proj_hidden, pred_cb, succ_cb, root_token, out_tokens, out_parents, out_scores, out_count, block_size, vocab_size, selector_rank, top_k, max_nodes, branch_factor, stream)
 }
+pub fn dflash2_select_tree_f16_mapped(logits_f16 voidptr, proj_hidden voidptr, pred_cb voidptr, succ_cb voidptr, root_token i32, vocab_map &i32, out_tokens &i32, out_parents &i32, out_scores &f32, out_count &int, block_size int, short_vocab_size int, full_vocab_size int, selector_rank int, top_k int, max_nodes int, branch_factor int, has_root_row int, scratch_buf voidptr, stream Stream) int {
+	return C.es_dflash2_select_tree_f16_mapped(logits_f16, proj_hidden, pred_cb, succ_cb, root_token, vocab_map, out_tokens, out_parents, out_scores, out_count, block_size, short_vocab_size, full_vocab_size, selector_rank, top_k, max_nodes, branch_factor, has_root_row, scratch_buf, stream)
+}
 pub fn dflash2_embed_block_bf16(d_root_tokens &i32, mask_token_id i32, target_embed_f16 voidptr, x_out_bf16 voidptr, bsz i32, block_size i32, hidden_dim i32, vocab_size i32, stream Stream) int {
 	return C.es_dflash2_embed_block_bf16(d_root_tokens, mask_token_id, target_embed_f16, x_out_bf16, bsz, block_size, hidden_dim, vocab_size, stream)
 }
-
 pub fn dflash2_swiglu_bf16(gate_bf16 voidptr, up_bf16 voidptr, out_bf16 voidptr, rows i32, inter_dim i32, stream Stream) int {
 	return C.es_dflash2_swiglu_bf16(gate_bf16, up_bf16, out_bf16, rows, inter_dim, stream)
 }
-
 pub fn dflash2_residual_add_bf16(dst_bf16 voidptr, addend_bf16 voidptr, elems i32, stream Stream) int {
 	return C.es_dflash2_residual_add_bf16(dst_bf16, addend_bf16, elems, stream)
 }

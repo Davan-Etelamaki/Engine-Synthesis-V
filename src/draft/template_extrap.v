@@ -17,6 +17,7 @@ const tpl_max_wild_slots = 4
 // DigitVocabMap holds single-digit ('0'..'9'), hex, and control token IDs resolved once
 // from the loaded tokenizer vocabulary for zero-allocation numeric template extrapolation.
 pub struct DigitVocabMap {
+	code_vocab CodeVocabMap
 pub:
 	digit_toks            [10]u32
 	tok_to_digit          map[u32]int
@@ -230,6 +231,7 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 		inline_before_delims:  inline_before
 		wildcard_close_delims: wildcard_close
 		block_close_kinds:     build_block_close_kinds(vocab_strs)
+		code_vocab:            build_code_vocab_map(vocab_strs)
 		ready:                 all_digits_ok
 	}
 }
@@ -1471,6 +1473,10 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	svg_prop := extrapolate_svg_coord_progression(tokens, dmap, eff_cap)
 	if svg_prop.draft.len >= 4 {
 		return svg_prop
+	}
+	code_prop := evaluate_code_blocks(tokens, lines, cur_partial, dmap, eff_cap)
+	if code_prop.draft.len >= 4 {
+		return code_prop
 	}
 	wc_prop := evaluate_wildcard_chunks(lines, cur_partial, dmap, eff_cap, false)
 	if wc_prop.draft.len >= 4 {

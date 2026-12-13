@@ -1768,10 +1768,8 @@ static es_status_t es_gr_mix_int8_impl(
             down_err = launch_down(std::integral_constant<int, 2>{});
         } else if (rows <= 4) {
             down_err = launch_down(std::integral_constant<int, 4>{});
-        } else if (rows <= 8) {
-            down_err = launch_down(std::integral_constant<int, 8>{});
         } else {
-            down_err = launch_down(std::integral_constant<int, 16>{});
+            down_err = launch_down(std::integral_constant<int, 8>{});
         }
         if (down_err != cudaSuccess) return ES_ERR_CUDA;
 
@@ -1823,11 +1821,12 @@ static es_status_t gr_apply_down_up_fast_impl(
 {
     GrStaticBufs bufs = (rows <= GR_SMALL_MAX_ROWS) ? get_gr_static_bufs() : get_gr_verify16_bufs();
     const int64_t k_hc = (int64_t)hc_mult * hidden_dim;
-    if (gr_device_supports_pdl() && rows <= 4) {
+    if (gr_device_supports_pdl()) {
         auto launch_cluster = [&](auto rt_tag) -> cudaError_t {
             constexpr int RT = decltype(rt_tag)::value;
+            unsigned ry = (unsigned)((rows + RT - 1) / RT);
             if (hidden_dim <= 2048) {
-                dim3 g((unsigned)((total_m + 7) / 8) * 4u, 1u, 1u);
+                dim3 g((unsigned)((total_m + 7) / 8) * 4u, ry, 1u);
                 return launch_kernel_cluster_pdl(
                     gr_norm_down_cluster_int8_kernel<256, RT, EXACT_INJECT_F16>,
                     g, dim3(256), 4u, 0, cu_stream,
@@ -1835,7 +1834,7 @@ static es_status_t gr_apply_down_up_fast_impl(
                     down_i8, (const half*)down_sc, inject_i8, (const half*)inject_sc, (const half*)inject_f16,
                     rms_eps, rows, hidden_dim, hc_mult, lowrank, total_m, bufs);
             }
-            dim3 g((unsigned)((total_m + 9) / 10) * 4u, 1u, 1u);
+            dim3 g((unsigned)((total_m + 9) / 10) * 4u, ry, 1u);
             return launch_kernel_cluster_pdl(
                 gr_norm_down_cluster_int8_kernel<320, RT, EXACT_INJECT_F16>,
                 g, dim3(320), 4u, 0, cu_stream,
@@ -1849,7 +1848,7 @@ static es_status_t gr_apply_down_up_fast_impl(
         if (l1_err != cudaSuccess) return ES_ERR_CUDA;
         auto launch_up1 = [&](auto rt_tag) -> cudaError_t {
             constexpr int RT = decltype(rt_tag)::value;
-            dim3 up_grid((unsigned)((hidden_dim + 7) / 8), 1u, 1u);
+            dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)((rows + RT - 1) / RT), 1u);
             return launch_kernel_pdl(
                 gr_mix_up_int8_decode_v2_kernel<RT, 512, 1, true>, up_grid, dim3(128), 0, cu_stream,
                 up_i8, (const half*)up_sc, (const half*)nullptr, (const float*)bufs.down_partials,
@@ -1859,7 +1858,8 @@ static es_status_t gr_apply_down_up_fast_impl(
         };
         cudaError_t l2_err = (rows == 1) ? launch_up1(std::integral_constant<int, 1>{})
                            : (rows == 2) ? launch_up1(std::integral_constant<int, 2>{})
-                                         : launch_up1(std::integral_constant<int, 4>{});
+                           : (rows <= 4) ? launch_up1(std::integral_constant<int, 4>{})
+                                         : launch_up1(std::integral_constant<int, 8>{});
         return l2_err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }
     if (rows == 1) {
@@ -1899,28 +1899,26 @@ static es_status_t gr_apply_down_up_fast_impl(
             (const half*)next_hc_norm_w, hidden_dim, hc_mult, rms_eps, bufs);
     if (n_err != cudaSuccess) return ES_ERR_CUDA;
 
-    auto launch_down_up = [&](auto d_rt_tag, auto u_rt_tag) -> es_status_t {
-        constexpr int D_RT = decltype(d_rt_tag)::value;
-        constexpr int U_RT = decltype(u_rt_tag)::value;
-        dim3 splitk_grid((unsigned)((total_m + 3) / 4), (unsigned)GR_INT8_SPLIT_K, (unsigned)((rows + D_RT - 1) / D_RT));
+    auto launch_down_up = [&](auto r_tile_tag) -> es_status_t {
+        constexpr int RT = decltype(r_tile_tag)::value;
+        dim3 splitk_grid((unsigned)((total_m + 3) / 4), (unsigned)GR_INT8_SPLIT_K, (unsigned)((rows + RT - 1) / RT));
         cudaError_t d_err = launch_kernel_pdl(
-            gr_mix_down_int8_splitk_v2_kernel<D_RT, GR_INT8_SPLIT_K, EXACT_INJECT_F16>, splitk_grid, dim3(128), 0, cu_stream,
+            gr_mix_down_int8_splitk_v2_kernel<RT, GR_INT8_SPLIT_K, EXACT_INJECT_F16>, splitk_grid, dim3(128), 0, cu_stream,
             down_i8, (const half*)down_sc, inject_i8, (const half*)inject_sc,
             rows, (int32_t)k_hc, lowrank, total_m, bufs, (const half*)inject_f16);
         if (d_err != cudaSuccess) return ES_ERR_CUDA;
-        dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)((rows + U_RT - 1) / U_RT), 1u);
+        dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)((rows + RT - 1) / RT), 1u);
         cudaError_t u_err = launch_kernel_pdl(
-            gr_mix_up_int8_decode_v2_kernel<U_RT, 512, GR_INT8_SPLIT_K, false>, up_grid, dim3(128), 0, cu_stream,
+            gr_mix_up_int8_decode_v2_kernel<RT, 512, GR_INT8_SPLIT_K, false>, up_grid, dim3(128), 0, cu_stream,
             up_i8, (const half*)up_sc, (const half*)nullptr, (const float*)bufs.down_partials,
             post_out, (float*)dots_f32, bufs.inject_f32, (const half*)bufs.norm_s_f16, (half*)mixed_f16,
             rows, hidden_dim, hc_mult, lowrank, total_m,
             (float*)nullptr, (const half*)nullptr, (const float*)nullptr);
         return u_err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     };
-    if (rows == 2) return launch_down_up(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
-    if (rows <= 4) return launch_down_up(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
-    if (rows <= 8) return launch_down_up(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{});
-    return launch_down_up(std::integral_constant<int, 16>{}, std::integral_constant<int, 8>{});
+    if (rows == 2) return launch_down_up(std::integral_constant<int, 2>{});
+    if (rows <= 4) return launch_down_up(std::integral_constant<int, 4>{});
+    return launch_down_up(std::integral_constant<int, 8>{});
 }
 
 }  // namespace

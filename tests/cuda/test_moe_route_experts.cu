@@ -3327,6 +3327,11 @@ int main(int argc, char** argv) {
     int fails = 0;
 
     run_router_case(1, 2048, 512, 10, args, fails);
+    run_router_case(4, 2048, 512, 10, args, fails);
+    run_router_case(8, 2048, 512, 10, args, fails);
+    run_router_case(9, 2048, 512, 10, args, fails);
+    run_router_case(15, 2048, 512, 10, args, fails);
+    run_router_case(16, 2048, 512, 10, args, fails);
     run_router_case(4096, 2048, 512, 10, args, fails);
 
     const int32_t moe_rows[] = {1, 2, 4, 8, 15, 16, 32, 64};

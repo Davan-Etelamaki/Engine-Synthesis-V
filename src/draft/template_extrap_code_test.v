@@ -1,0 +1,447 @@
+module draft
+
+fn make_code_test_vocab(extra []string) (DigitVocabMap, map[string]u32, []string) {
+	mut strs := []string{len: 40, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	base := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): '.'
+		u32(14): ' '
+		u32(25): ','
+		u32(26): ';'
+		u32(27): ':'
+		u32(28): '{'
+		u32(29): '}'
+		u32(30): '['
+		u32(31): ']'
+		u32(32): '('
+		u32(33): ')'
+		u32(34): '"'
+		u32(35): '\''
+		u32(36): '='
+		u32(37): '|'
+		u32(38): '  '
+		u32(39): '    '
+	}
+	for id, s in base {
+		strs[id] = s
+		s2id[s] = id
+	}
+	for s in extra {
+		if s.len == 0 || s in s2id {
+			continue
+		}
+		id := u32(strs.len)
+		strs << s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	return dmap, s2id, strs
+}
+
+fn enc_code(parts []string, s2id map[string]u32) []u32 {
+	mut out := []u32{}
+	for p in parts {
+		if id := s2id[p] {
+			out << id
+		} else {
+			for ch in p.bytes() {
+				out << s2id[ch.ascii_str()] or { panic('missing char token: ${ch.ascii_str()}') }
+			}
+		}
+	}
+	return out
+}
+
+fn dec_code(toks []u32, strs []string) string {
+	mut out := ''
+	for t in toks {
+		if int(t) < strs.len {
+			out += strs[t]
+		}
+	}
+	return out
+}
+
+fn test_code_extrap_json_1d_wildcard_cycling_enum_and_inline() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'  {', '    "id": ', '    "name": "', '    "status": "', '    "active": ',
+		'  },', '",', 'true', 'false', 'ok', 'warn', 'err', 'alpha', 'beta', 'gamma', 'delta',
+		'{"id": ', ', "status": "', '", "active": ', '},', ' {', '    "x": ', '    "y": ',
+	])
+	assert dmap.ready
+	te := TemplateExtrapolator{}
+
+	// 1. Multi-line JSON array of objects: 1D incrementing id + cycling status ("ok"|"warn"|"err") + cycling active (true|false).
+	statuses := ['ok', 'warn', 'err', 'ok']
+	actives := ['true', 'false', 'true', 'false']
+	mut cyc_toks := []u32{}
+	for i in 0 .. 4 {
+		cyc_toks << enc_code(['  {', '\n'], s2id)
+		cyc_toks << enc_code(['    "id": ', '${i + 1}', ',', '\n'], s2id)
+		cyc_toks << enc_code(['    "status": "', statuses[i], '",', '\n'], s2id)
+		cyc_toks << enc_code(['    "active": ', actives[i], '\n'], s2id)
+		cyc_toks << enc_code(['  },', '\n'], s2id)
+	}
+	p_cyc := te.propose(cyc_toks, &dmap, 127)
+	assert p_cyc.source == 'template' && p_cyc.has_nonconst_slot && p_cyc.period_len == 5
+	dec_cyc := dec_code(p_cyc.draft, strs)
+	assert dec_cyc.starts_with('  {\n    "id": 5,\n    "status": "warn",\n    "active": true\n  },\n  {\n    "id": 6,\n    "status": "err",\n    "active": false\n  },\n')
+
+	// 2. Multi-line JSON with varying "name" wildcard + cycling "active" (true|false), plus mid-block bridge across completed wildcard!
+	names := ['alpha', 'beta', 'gamma']
+	mut wc_toks := []u32{}
+	for i in 0 .. 3 {
+		wc_toks << enc_code(['  {', '\n'], s2id)
+		wc_toks << enc_code(['    "id": ', '${i + 1}', ',', '\n'], s2id)
+		wc_toks << enc_code(['    "name": "', names[i], '",', '\n'], s2id)
+		wc_toks << enc_code(['    "active": ', actives[i], '\n'], s2id)
+		wc_toks << enc_code(['  },', '\n'], s2id)
+	}
+	p_wc := te.propose(wc_toks, &dmap, 63)
+	assert p_wc.source == 'wildcard' && p_wc.has_nonconst_slot && p_wc.period_len == 5
+	assert dec_code(p_wc.draft, strs) == '  {\n    "id": 4,\n    "name": "'
+
+	// Bridge after "delta", -> predicts cycling "active": false, closes object, and starts id: 5!
+	mut wc_mid := wc_toks.clone()
+	wc_mid << enc_code(['  {', '\n', '    "id": ', '4', ',', '\n', '    "name": "', 'delta', '",'], s2id)
+	p_mid := te.propose(wc_mid, &dmap, 63)
+	assert p_mid.source == 'wildcard' && p_mid.period_len == 5
+	assert dec_code(p_mid.draft, strs) == '\n    "active": false\n  },\n  {\n    "id": 5,\n    "name": "'
+
+	// 3. Inline single-line JSON array with cycling status + 2-token BPE split '}' + ','.
+	mut in_toks := []u32{}
+	for i in 0 .. 4 {
+		if i == 0 {
+			in_toks << enc_code(['[', '{"id": ', '${i + 1}', ', "status": "', statuses[i], '"', '}', ','], s2id)
+		} else {
+			in_toks << enc_code([' ', '{"id": ', '${i + 1}', ', "status": "', statuses[i], '"', '}', ','], s2id)
+		}
+	}
+	p_in := te.propose(in_toks, &dmap, 63)
+	assert p_in.draft.len >= 4 && p_in.has_nonconst_slot
+	assert dec_code(p_in.draft, strs).starts_with(' {"id": 5, "status": "warn"},')
+
+	// 4. 2D grid of multi-line JSON objects (width=2: x in {0, 100}, y in {0, 50, ...}).
+	mut grid_toks := []u32{}
+	for row in 0 .. 2 {
+		for col in 0 .. 2 {
+			grid_toks << enc_code(['  {', '\n'], s2id)
+			grid_toks << enc_code(['    "x": ', '${col * 100}', ',', '\n'], s2id)
+			grid_toks << enc_code(['    "y": ', '${row * 50}', '\n'], s2id)
+			grid_toks << enc_code(['  },', '\n'], s2id)
+		}
+	}
+	p_grid := te.propose(grid_toks, &dmap, 127)
+	assert p_grid.source == 'template' && p_grid.has_nonconst_slot
+	assert dec_code(p_grid.draft, strs).starts_with('  {\n    "x": 0,\n    "y": 100\n  },\n  {\n    "x": 100,\n    "y": 100\n  },\n')
+}
+
+fn test_code_extrap_js_ts_csharp_cpp_java() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'const ', 'item', ' = ', 'label', 'interface ', 'Field', 'string', 'number',
+		'public ', 'public', 'int ', 'int', 'Prop', ' { get; set; }', 'case ', 'break;', 'return ',
+		'struct ', 'Node', 'int x;', 'int y;', '};', ' => ', 'val', 'Alpha', 'Beta', 'Gamma',
+		'Delta', 'one', 'two', 'three', 'foo', 'bar', 'baz', 'void ', 'handle', '() {',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. JavaScript: const declarations with varying string wildcard + incrementing id.
+	mut js_toks := []u32{}
+	js_toks << enc_code(['const ', 'item', '1', ' = ', '"', 'Alpha', '"', ';', '\n'], s2id)
+	js_toks << enc_code(['const ', 'item', '2', ' = ', '"', 'Beta', '"', ';', '\n'], s2id)
+	p_js := te.propose(js_toks, &dmap, 63)
+	assert p_js.source == 'wildcard' && p_js.has_nonconst_slot
+	assert dec_code(p_js.draft, strs) == 'const item3 = "'
+
+	// 2. TypeScript: interface fields with cycling type palette (string|number).
+	mut ts_toks := []u32{}
+	ts_types := ['string', 'number', 'string']
+	for i in 0 .. 3 {
+		ts_toks << enc_code(['  ', 'Field', '${i + 1}', ':', ' ', ts_types[i], ';', '\n'], s2id)
+	}
+	p_ts := te.propose(ts_toks, &dmap, 63)
+	assert p_ts.source == 'template' && p_ts.has_nonconst_slot
+	assert dec_code(p_ts.draft, strs).starts_with('  Field4: number;\n  Field5: string;\n')
+
+	// 3. C#: auto-properties { get; set; } with varying name wildcard + switch/case blocks.
+	mut cs_prop := []u32{}
+	cs_prop << enc_code(['  ', 'public', ' ', 'int', ' ', 'Alpha', ' { get; set; }', '\n'], s2id)
+	cs_prop << enc_code(['  ', 'public', ' ', 'int', ' ', 'Beta', ' { get; set; }', '\n'], s2id)
+	p_cs_prop := te.propose(cs_prop, &dmap, 63)
+	assert p_cs_prop.source == 'wildcard'
+	assert dec_code(p_cs_prop.draft, strs) == '  public int '
+
+	mut cs_sw := []u32{}
+	for i in 1 .. 3 {
+		cs_sw << enc_code(['  ', 'case ', '${i}', ':', '\n'], s2id)
+		cs_sw << enc_code(['    ', 'val', ' = ', '${i * 10}', ';', '\n'], s2id)
+		cs_sw << enc_code(['    ', 'break;', '\n'], s2id)
+	}
+	p_cs_sw := te.propose(cs_sw, &dmap, 63)
+	assert p_cs_sw.source == 'template' && p_cs_sw.has_nonconst_slot
+	assert dec_code(p_cs_sw.draft, strs).starts_with('  case 3:\n    val = 30;\n    break;\n  case 4:')
+
+	// 4. C/C++: structs delimited by '};' (2-token BPE split '}' + ';') + blank-line separation.
+	mut cpp_toks := []u32{}
+	for i in 1 .. 3 {
+		if i > 1 {
+			cpp_toks << enc_code(['\n'], s2id)
+		}
+		cpp_toks << enc_code(['struct ', 'Node', '${i}', ' ', '{', '\n'], s2id)
+		cpp_toks << enc_code(['  ', 'int ', 'val', ' = ', '${i * 100}', ';', '\n'], s2id)
+		cpp_toks << enc_code(['}', ';', '\n'], s2id)
+	}
+	p_cpp := te.propose(cpp_toks, &dmap, 63)
+	assert p_cpp.source == 'template' && p_cpp.has_nonconst_slot
+	assert dec_code(p_cpp.draft, strs).starts_with('\nstruct Node3 {\n  int val = 300;\n};\n')
+
+	// 5. Java: repeating methods with '}' closing delimiter and mid-block partial.
+	mut java_toks := []u32{}
+	for i in 1 .. 3 {
+		java_toks << enc_code(['  ', 'public ', 'void ', 'handle', '${i}', '() {', '\n'], s2id)
+		java_toks << enc_code(['    ', 'val', ' = ', '${i * 5}', ';', '\n'], s2id)
+		java_toks << enc_code(['  ', '}', '\n'], s2id)
+	}
+	java_toks << enc_code(['  ', 'public ', 'void ', 'handle', '3', '() {', '\n'], s2id)
+	p_java := te.propose(java_toks, &dmap, 63)
+	assert p_java.source == 'template' && p_java.has_nonconst_slot
+	assert dec_code(p_java.draft, strs).starts_with('    val = 15;\n  }\n  public void handle4() {\n')
+}
+
+fn test_code_extrap_rust_vlang_go() {
+	dmap, s2id, strs := make_code_test_vocab([
+		' => {', '  },', '  }', 'return ', 'pub fn ', 'fn ', 'mut ', 'struct ', 'enum ',
+		':=', '@[', '#[', 'derive(Debug)]', 'Item', 'Node', 'ID: ', 'Name: "', 'Val: ',
+		'alpha', 'beta', 'gamma', 'foo', 'bar', 'baz', 'x', 'y', 'i32', 'int', 'string',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. Rust match arms: N => { ... },
+	mut rs_match := []u32{}
+	for i in 1 .. 3 {
+		rs_match << enc_code(['  ', '${i}', ' => {', '\n'], s2id)
+		rs_match << enc_code(['    ', 'x', ' = ', '${i * 10}', ';', '\n'], s2id)
+		rs_match << enc_code(['  },', '\n'], s2id)
+	}
+	p_rs := te.propose(rs_match, &dmap, 63)
+	assert p_rs.source == 'template' && p_rs.has_nonconst_slot
+	assert dec_code(p_rs.draft, strs).starts_with('  3 => {\n    x = 30;\n  },\n  4 => {\n')
+
+	// 2. Rust #[derive(Debug)] struct blocks with varying field name wildcard.
+	mut rs_st := []u32{}
+	rs_names := ['alpha', 'beta']
+	for i in 0 .. 2 {
+		rs_st << enc_code(['#[', 'derive(Debug)]', '\n'], s2id)
+		rs_st << enc_code(['struct ', 'Item', '${i + 1}', ' ', '{', '\n'], s2id)
+		rs_st << enc_code(['  ', rs_names[i], ':', ' ', 'i32', ',', '\n'], s2id)
+		rs_st << enc_code(['}', '\n'], s2id)
+	}
+	p_rs_st := te.propose(rs_st, &dmap, 63)
+	assert p_rs_st.source == 'wildcard' && p_rs_st.has_nonconst_slot
+	assert dec_code(p_rs_st.draft, strs) == '#[derive(Debug)]\nstruct Item3 {\n  '
+
+	// 3. V-lang: pub fn with mut + := + struct + match arms N { ... }.
+	mut v_fn := []u32{}
+	for i in 1 .. 3 {
+		v_fn << enc_code(['pub fn ', 'foo', '${i}', '()', ' ', 'int', ' ', '{', '\n'], s2id)
+		v_fn << enc_code(['  ', 'mut ', 'x', ' ', ':=', ' ', '${i * 2}', '\n'], s2id)
+		v_fn << enc_code(['  ', 'return ', 'x', '\n'], s2id)
+		v_fn << enc_code(['}', '\n'], s2id)
+	}
+	p_vfn := te.propose(v_fn, &dmap, 63)
+	assert p_vfn.source == 'template' && p_vfn.has_nonconst_slot
+	assert dec_code(p_vfn.draft, strs).starts_with('pub fn foo3() int {\n  mut x := 6\n  return x\n}\n')
+
+	mut v_match := []u32{}
+	for i in 1 .. 3 {
+		v_match << enc_code(['  ', '${i}', ' ', '{', '\n'], s2id)
+		v_match << enc_code(['    ', 'y', ' = ', '${i * 100}', '\n'], s2id)
+		v_match << enc_code(['  }', '\n'], s2id)
+	}
+	p_vm := te.propose(v_match, &dmap, 63)
+	assert p_vm.source == 'template' && p_vm.has_nonconst_slot
+	assert dec_code(p_vm.draft, strs).starts_with('  3 {\n    y = 300\n  }\n  4 {\n')
+
+	// 4. Go: struct literals with varying Name wildcard.
+	mut go_toks := []u32{}
+	for i in 0 .. 2 {
+		go_toks << enc_code(['  ', 'Node', '{', '\n'], s2id)
+		go_toks << enc_code(['    ', 'ID: ', '${i + 1}', ',', '\n'], s2id)
+		go_toks << enc_code(['    ', 'Name: "', rs_names[i], '"', ',', '\n'], s2id)
+		go_toks << enc_code(['  },', '\n'], s2id)
+	}
+	p_go := te.propose(go_toks, &dmap, 63)
+	assert p_go.source == 'wildcard' && p_go.has_nonconst_slot
+	assert dec_code(p_go.draft, strs) == '  Node{\n    ID: 3,\n    Name: "'
+}
+
+fn test_code_extrap_python_yaml_toml() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'def ', 'handler_', '(x):', 'return ', 'elif', 'cmd', '==', 'run(', 'id: ', 'name: ',
+		'active: ', '[[items]]', 'id = ', 'name = "', 'true', 'false', 'alpha', 'beta', 'gamma',
+		'delta', '  - ', '    ', '  ', 'x + ', '":', '"id"', '"name"',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. Python indentation-scoped def blocks (preserving 4-space indent) + mid-block completion.
+	mut py_def := []u32{}
+	for i in 1 .. 3 {
+		py_def << enc_code(['def ', 'handler_', '${i}', '(x):', '\n'], s2id)
+		py_def << enc_code(['    ', 'return ', 'x + ', '${i * 10}', '\n'], s2id)
+	}
+	p_py := te.propose(py_def, &dmap, 63)
+	assert p_py.source == 'template' && p_py.has_nonconst_slot && p_py.period_len == 2
+	assert dec_code(p_py.draft, strs).starts_with('def handler_3(x):\n    return x + 30\ndef handler_4(x):\n')
+
+	// Mid-block after emitting def handler_3(x):\n -> completes indented body + handler_4!
+	mut py_mid := py_def.clone()
+	py_mid << enc_code(['def ', 'handler_', '3', '(x):', '\n'], s2id)
+	p_py_mid := te.propose(py_mid, &dmap, 63)
+	assert p_py_mid.source == 'template' && p_py_mid.period_len == 2
+	assert dec_code(p_py_mid.draft, strs).starts_with('    return x + 30\ndef handler_4(x):\n')
+
+	// 2. Python elif blocks with varying string wildcard + list-of-dicts.
+	mut py_elif := []u32{}
+	cmds := ['alpha', 'beta']
+	for i in 0 .. 2 {
+		py_elif << enc_code(['elif', ' ', 'cmd', ' ', '==', ' ', '"', cmds[i], '":', '\n'], s2id)
+		py_elif << enc_code(['    ', 'run(', '${i + 1}', ')', '\n'], s2id)
+	}
+	p_elif := te.propose(py_elif, &dmap, 63)
+	assert p_elif.source == 'wildcard' && p_elif.has_nonconst_slot && p_elif.period_len == 2
+	assert dec_code(p_elif.draft, strs) == 'elif cmd == "'
+
+	mut py_dicts := []u32{}
+	for i in 0 .. 2 {
+		py_dicts << enc_code(['    ', '{', '"id"', ':', ' ', '${i + 1}', ',', ' ', '"name"', ':', ' ', '"', cmds[i], '"', '}', ',', '\n'], s2id)
+	}
+	p_dicts := te.propose(py_dicts, &dmap, 63)
+	assert p_dicts.source == 'wildcard' && p_dicts.has_nonconst_slot
+	assert dec_code(p_dicts.draft, strs) == '    {"id": 3, "name": "'
+
+	// 3. YAML indentation-scoped list items with cycling boolean + varying name wildcard.
+	mut yaml_toks := []u32{}
+	y_names := ['alpha', 'beta', 'gamma']
+	y_bools := ['true', 'false', 'true']
+	for i in 0 .. 3 {
+		yaml_toks << enc_code(['  - ', 'id: ', '${i + 1}', '\n'], s2id)
+		yaml_toks << enc_code(['    ', 'name: ', y_names[i], '\n'], s2id)
+		yaml_toks << enc_code(['    ', 'active: ', y_bools[i], '\n'], s2id)
+	}
+	p_yaml := te.propose(yaml_toks, &dmap, 63)
+	assert p_yaml.source == 'wildcard' && p_yaml.has_nonconst_slot && p_yaml.period_len == 3
+	assert dec_code(p_yaml.draft, strs) == '  - id: 4\n    name: '
+
+	// 4. TOML [[items]] flat-header blocks separated by blank lines.
+	mut toml_toks := []u32{}
+	for i in 0 .. 2 {
+		if i > 0 {
+			toml_toks << enc_code(['\n'], s2id)
+		}
+		toml_toks << enc_code(['[[items]]', '\n'], s2id)
+		toml_toks << enc_code(['id = ', '${i + 1}', '\n'], s2id)
+		toml_toks << enc_code(['name = "', cmds[i], '"', '\n'], s2id)
+	}
+	p_toml := te.propose(toml_toks, &dmap, 63)
+	assert p_toml.source == 'wildcard' && p_toml.has_nonconst_slot && p_toml.period_len == 4
+	assert dec_code(p_toml.draft, strs) == '\n[[items]]\nid = 3\nname = "'
+}
+
+fn test_code_extrap_sql_protobuf_markdown_and_prose_guards() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'  (', ', \'', '\', \'', '\'),', 'admin', 'user', 'alice', 'bob', 'carol', 'dave',
+		'  string ', 'field_', ' = ', 'alpha', 'beta', 'gamma', 'delta',
+		'| ', ' | ', ' |', 'ok', 'warn', 'err', 'true', 'false',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' lazy', ' dog',
+		' slow', ' red', ' cat', ' walks', ' under', ' quiet', ' tree',
+		'In', ' the', ' morning', ' sun', ' rose', ' wind', ' blew', ' rain', ' fell',
+		'Hello', ' she', ' said', 'Goodbye', ' he', ' replied',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. SQL VALUES rows: incrementing id + varying name wildcard + cycling role ('admin'|'user').
+	mut sql_toks := []u32{}
+	users := ['alice', 'bob', 'carol']
+	roles := ['admin', 'user', 'admin']
+	for i in 0 .. 3 {
+		sql_toks << enc_code(['  ', '(', '${i + 1}', ',', ' ', '\'', users[i], '\', \'', roles[i], '\'),', '\n'], s2id)
+	}
+	p_sql := te.propose(sql_toks, &dmap, 63)
+	assert p_sql.source == 'wildcard' && p_sql.has_nonconst_slot
+	assert dec_code(p_sql.draft, strs) == '  (4, \''
+
+	// Bridge across 'dave', -> emits cycling role 'user' and starts row 5!
+	mut sql_mid := sql_toks.clone()
+	sql_mid << enc_code(['  ', '(', '4', ',', ' ', '\'', 'dave', '\', \''], s2id)
+	p_sql_mid := te.propose(sql_mid, &dmap, 63)
+	assert p_sql_mid.source == 'wildcard'
+	assert dec_code(p_sql_mid.draft, strs) == 'user\'),\n  (5, \''
+
+	// 2. Protobuf fields: deterministic AND varying field name wildcard + bridge.
+	mut pb_det := []u32{}
+	for i in 1 .. 4 {
+		pb_det << enc_code(['  string ', 'field_', '${i}', ' = ', '${i}', ';', '\n'], s2id)
+	}
+	p_pb_det := te.propose(pb_det, &dmap, 63)
+	assert p_pb_det.source == 'template' && p_pb_det.has_nonconst_slot
+	assert dec_code(p_pb_det.draft, strs).starts_with('  string field_4 = 4;\n  string field_5 = 5;\n')
+
+	mut pb_wc := []u32{}
+	pb_names := ['alpha', 'beta', 'gamma']
+	for i in 0 .. 3 {
+		pb_wc << enc_code(['  string ', pb_names[i], ' = ', '${i + 1}', ';', '\n'], s2id)
+	}
+	mut pb_mid := pb_wc.clone()
+	pb_mid << enc_code(['  string ', 'delta', ' = '], s2id)
+	p_pb_mid := te.propose(pb_mid, &dmap, 63)
+	assert p_pb_mid.source == 'wildcard' && p_pb_mid.has_nonconst_slot
+	assert dec_code(p_pb_mid.draft, strs) == '4;\n  string '
+
+	// 3. Markdown table rows: | 1 | alpha | ok | with cycling status + bridge.
+	mut md_toks := []u32{}
+	md_st := ['ok', 'warn', 'err', 'ok']
+	md_nm := ['alpha', 'beta', 'gamma', 'delta']
+	for i in 0 .. 4 {
+		md_toks << enc_code(['|', ' ', '${i + 1}', ' ', '|', ' ', md_nm[i], ' ', '|', ' ', md_st[i], ' ', '|', '\n'], s2id)
+	}
+	p_md := te.propose(md_toks, &dmap, 63)
+	assert p_md.source == 'wildcard' && p_md.has_nonconst_slot
+	assert dec_code(p_md.draft, strs) == '| 5 | '
+	mut md_mid := md_toks.clone()
+	md_mid << enc_code(['|', ' ', '5', ' ', '|', ' ', 'alice', ' ', '|'], s2id)
+	p_md_mid := te.propose(md_mid, &dmap, 63)
+	assert p_md_mid.source == 'wildcard'
+	assert dec_code(p_md_mid.draft, strs) == ' warn |\n| 6 | '
+
+	// 4. Negative prose controls: plain English prose & dialogue must NEVER trigger code extrapolation.
+	prose1 := enc_code([
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog', '.', '\n',
+		'The', ' slow', ' red', ' cat', ' walks', ' under', ' the', ' quiet', ' tree', '.', '\n',
+	], s2id)
+	assert te.propose(prose1, &dmap, 63).draft.len == 0
+
+	prose2 := enc_code([
+		'In', ' the', ' morning', ' the', ' sun', ' rose', '.', '\n',
+		'In', ' the', ' morning', ' the', ' wind', ' blew', '.', '\n',
+		'In', ' the', ' morning', ' the', ' rain', ' fell', '.', '\n',
+	], s2id)
+	lines_p2, partial_p2 := split_trailing_lines(prose2, dmap.newline_tok)
+	assert evaluate_code_blocks(prose2, lines_p2, partial_p2, &dmap, 63).draft.len == 0
+
+	dialogue := enc_code([
+		'"', 'Hello', ',', '"', ' she', ' said', '.', '\n',
+		'"', 'Goodbye', ',', '"', ' he', ' replied', '.', '\n',
+	], s2id)
+	lines_dlg, partial_dlg := split_trailing_lines(dialogue, dmap.newline_tok)
+	assert evaluate_code_blocks(dialogue, lines_dlg, partial_dlg, &dmap, 63).draft.len == 0
+	assert te.propose(dialogue, &dmap, 63).draft.len == 0
+}

@@ -21,7 +21,7 @@ constexpr int64_t kRouterMaxDynamicElems = 16384LL * 1024LL;
 constexpr int32_t kRouterSplitK = 4;
 constexpr int32_t kRouterMaxExperts = 1024;
 constexpr int32_t kRouterPartialStride = kRouterMaxExperts + 4;  // +1 for optional shared_gate, padded to 4-float (16B) alignment
-constexpr int32_t kRouterMaxFusedRows = 8;
+constexpr int32_t kRouterMaxFusedRows = 16;
 constexpr int32_t kRouterSharedScratchRows = 16384;
 __device__ alignas(256) float g_moe_router_logits[kRouterScratchElems];
 __device__ alignas(16) float g_moe_router_partials[kRouterMaxFusedRows * kRouterSplitK * kRouterPartialStride];
@@ -101,13 +101,11 @@ static cublasHandle_t moe_ensure_cublas_locked(MoeCublasState& st, cudaStream_t 
     return st.handle;
 }
 
-__device__ __forceinline__ float dot_f16_vec8_warp_splitk(
+__device__ __forceinline__ float dot_f16_vec8_warp(
     const half* __restrict__ h_row,
     const half* __restrict__ w_row,
     int32_t hidden_dim,
-    int lane,
-    int sk,
-    int split_k)
+    int lane)
 {
     float dot = 0.0f;
     bool vec8_ok = ((hidden_dim & 7) == 0) &&
@@ -115,16 +113,11 @@ __device__ __forceinline__ float dot_f16_vec8_warp_splitk(
                    ((reinterpret_cast<uintptr_t>(w_row) & 15) == 0);
     if (vec8_ok) {
         int n8 = hidden_dim >> 3;
-        int chunk = (n8 + split_k - 1) / split_k;
-        int c_start = sk * chunk;
-        int c_end = c_start + chunk;
-        if (c_end > n8) c_end = n8;
-
         const uint4* h4 = reinterpret_cast<const uint4*>(h_row);
         const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
         #pragma unroll 4
-        for (int c = c_start + lane; c < c_end; c += 32) {
+        for (int c = lane; c < n8; c += 32) {
             uint4 hv = h4[c];
             uint4 wv = __ldcs(w4 + c);
             float2 h0 = __half22float2(*reinterpret_cast<const half2*>(&hv.x));
@@ -145,24 +138,15 @@ __device__ __forceinline__ float dot_f16_vec8_warp_splitk(
                ((reinterpret_cast<uintptr_t>(h_row) & 3) == 0) &&
                ((reinterpret_cast<uintptr_t>(w_row) & 3) == 0)) {
         int n2 = hidden_dim >> 1;
-        int chunk = (n2 + split_k - 1) / split_k;
-        int c_start = sk * chunk;
-        int c_end = c_start + chunk;
-        if (c_end > n2) c_end = n2;
-
         const half2* h2 = reinterpret_cast<const half2*>(h_row);
         const half2* w2 = reinterpret_cast<const half2*>(w_row);
-        for (int c = c_start + lane; c < c_end; c += 32) {
+        for (int c = lane; c < n2; c += 32) {
             float2 hf = __half22float2(h2[c]);
             float2 wf = __half22float2(w2[c]);
             dot = fmaf(hf.x, wf.x, fmaf(hf.y, wf.y, dot));
         }
     } else {
-        int chunk = (hidden_dim + split_k - 1) / split_k;
-        int d_start = sk * chunk;
-        int d_end = d_start + chunk;
-        if (d_end > hidden_dim) d_end = hidden_dim;
-        for (int d = d_start + lane; d < d_end; d += 32) {
+        for (int d = lane; d < hidden_dim; d += 32) {
             dot = fmaf(__half2float(h_row[d]), __half2float(w_row[d]), dot);
         }
     }
@@ -171,15 +155,6 @@ __device__ __forceinline__ float dot_f16_vec8_warp_splitk(
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, m);
     }
     return dot;
-}
-
-__device__ __forceinline__ float dot_f16_vec8_warp(
-    const half* __restrict__ h_row,
-    const half* __restrict__ w_row,
-    int32_t hidden_dim,
-    int lane)
-{
-    return dot_f16_vec8_warp_splitk(h_row, w_row, hidden_dim, lane, 0, 1);
 }
 
 static std::atomic<int> g_moe_lda_enabled{1};
@@ -423,8 +398,8 @@ __device__ __forceinline__ void moe_warp_topk_finalize(
     }
 }
 
-// Zero-atomic router GEMV for decode rows = 1..8 with weight reuse across all rows
-// in a single __ldcs pass and __hfma2 inner-loop math, PDL-chained to 8-warp block top-k.
+// Zero-atomic router GEMV for decode rows = 1..16 with weight reuse across all rows
+// in a single __ldcs pass and __hfma2 inner-loop math, PDL-chained to warp top-k.
 template <int MAX_R, int WARPS_PER_CTA = 4>
 __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_kernel(
     const half* __restrict__ hidden_f16,
@@ -436,8 +411,6 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
     int32_t has_shared,
     int32_t split_k)
 {
-    es_internal::es_pdl_wait();
-
     int tid = (int)threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -451,25 +424,34 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
         w_row = shared_gate_w_f16;
     }
 
+    bool vec8_ok = (w_row != nullptr) &&
+                   ((hidden_dim & 7) == 0) &&
+                   ((reinterpret_cast<uintptr_t>(hidden_f16) & 15) == 0) &&
+                   ((reinterpret_cast<uintptr_t>(w_row) & 15) == 0);
+    int n8 = hidden_dim >> 3;
+    int c_start = 0;
+    int c_end = n8;
+    if (vec8_ok && split_k > 1) {
+        int chunk = (n8 + split_k - 1) / split_k;
+        c_start = sk * chunk;
+        c_end = c_start + chunk;
+        if (c_end > n8) c_end = n8;
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (vec8_ok && (c_start + lane) < c_end) {
+        const uint4* w4_pf = reinterpret_cast<const uint4*>(w_row) + c_start + lane;
+        asm volatile("prefetch.global.L1 [%0];\n" :: "l"(w4_pf));
+    }
+#endif
+
+    es_internal::es_pdl_wait();
+
     if (w_row != nullptr) {
         float acc[MAX_R];
         #pragma unroll
         for (int r = 0; r < MAX_R; ++r) acc[r] = 0.0f;
 
-        bool vec8_ok = ((hidden_dim & 7) == 0) &&
-                       ((reinterpret_cast<uintptr_t>(hidden_f16) & 15) == 0) &&
-                       ((reinterpret_cast<uintptr_t>(w_row) & 15) == 0);
         if (vec8_ok) {
-            int n8 = hidden_dim >> 3;
-            int c_start = 0;
-            int c_end = n8;
-            if (split_k > 1) {
-                int chunk = (n8 + split_k - 1) / split_k;
-                c_start = sk * chunk;
-                c_end = c_start + chunk;
-                if (c_end > n8) c_end = n8;
-            }
-
             const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
             const uint4* h4 = reinterpret_cast<const uint4*>(hidden_f16);
             if constexpr (MAX_R == 1) {
@@ -509,17 +491,18 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
                 }
                 acc[0] = a0 + a1;
             } else {
-                #pragma unroll 2
+                #pragma unroll 1
                 for (int c = c_start + lane; c < c_end; c += 32) {
                     uint4 wv = __ldcs(w4 + c);
                     const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
                     const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
                     const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
                     const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
+                    const uint4* hc = h4 + c;
                     #pragma unroll
                     for (int r = 0; r < MAX_R; ++r) {
                         if (r < rows) {
-                            uint4 hv = __ldg(h4 + (int64_t)r * n8 + c);
+                            uint4 hv = __ldg(hc + (int64_t)r * n8);
                             const half2 h0 = *reinterpret_cast<const half2*>(&hv.x);
                             const half2 h1 = *reinterpret_cast<const half2*>(&hv.y);
                             const half2 h2 = *reinterpret_cast<const half2*>(&hv.z);
@@ -589,6 +572,10 @@ __device__ __forceinline__ float moe_ordered_u32_to_f32(uint32_t u) {
     return __uint_as_float(u ^ mask);
 }
 
+__device__ __forceinline__ uint64_t moe_pack_key(float v, int e) {
+    return ((uint64_t)moe_f32_to_ordered_u32(v) << 16) | (uint64_t)(0xFFFFu - (uint32_t)e);
+}
+
 __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
     int32_t* __restrict__ out_expert_ids,
     float* __restrict__ out_weights,
@@ -604,12 +591,12 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
     int32_t lda_enabled,
     int32_t split_k)
 {
-    es_internal::es_pdl_wait();
     __shared__ float sh_top_v[kRouterFastMaxTopK];
     __shared__ int32_t sh_top_i[kRouterFastMaxTopK];
 
     int r = (int)blockIdx.x;
     if (r >= rows) {
+        es_internal::es_pdl_wait();
         es_internal::es_pdl_trigger_warp();
         return;
     }
@@ -620,6 +607,8 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
     int32_t* ids_out = out_expert_ids + (int64_t)r * out_stride;
     float* wts_out = out_weights + (int64_t)r * out_stride;
 
+    es_internal::es_pdl_wait();
+
     float sum_all_e = 0.0f;
     float max_l = -FLT_MAX;
     int my_id = -1;
@@ -627,29 +616,34 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
 
     if (num_experts <= 512) {
         uint64_t keys[16];
-        if (split_k == 1 && num_experts == 512) {
-            const float4* p4 = reinterpret_cast<const float4*>(partials_row_base);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                int base_e = (j * 32 + lane) * 4;
-                float4 v4 = p4[j * 32 + lane];
-                keys[j * 4 + 0] = ((uint64_t)moe_f32_to_ordered_u32(v4.x) << 16) | (uint64_t)(0xFFFFu - (uint32_t)(base_e + 0));
-                keys[j * 4 + 1] = ((uint64_t)moe_f32_to_ordered_u32(v4.y) << 16) | (uint64_t)(0xFFFFu - (uint32_t)(base_e + 1));
-                keys[j * 4 + 2] = ((uint64_t)moe_f32_to_ordered_u32(v4.z) << 16) | (uint64_t)(0xFFFFu - (uint32_t)(base_e + 2));
-                keys[j * 4 + 3] = ((uint64_t)moe_f32_to_ordered_u32(v4.w) << 16) | (uint64_t)(0xFFFFu - (uint32_t)(base_e + 3));
-            }
-        } else if (split_k == 2 && num_experts == 512) {
+        uint64_t lane_best = 0ull;
+        const bool vec4_ok = ((num_experts & 3) == 0);
+        const int n4 = num_experts >> 2;
+        if ((split_k == 1 || split_k == 2) && vec4_ok) {
             const float4* p4_0 = reinterpret_cast<const float4*>(partials_row_base);
             const float4* p4_1 = reinterpret_cast<const float4*>(partials_row_base + kRouterPartialStride);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                int base_e = (j * 32 + lane) * 4;
-                float4 a = p4_0[j * 32 + lane];
-                float4 b = p4_1[j * 32 + lane];
-                keys[j * 4 + 0] = ((uint64_t)moe_f32_to_ordered_u32(a.x + b.x) << 16) | (uint64_t)(0xFFFFu - (uint32_t)(base_e + 0));
-                keys[j * 4 + 1] = ((uint64_t)moe_f32_to_ordered_u32(a.y + b.y) << 16) | (uint64_t)(0xFFFFu - (uint32_t)(base_e + 1));
-                keys[j * 4 + 2] = ((uint64_t)moe_f32_to_ordered_u32(a.z + b.z) << 16) | (uint64_t)(0xFFFFu - (uint32_t)(base_e + 2));
-                keys[j * 4 + 3] = ((uint64_t)moe_f32_to_ordered_u32(a.w + b.w) << 16) | (uint64_t)(0xFFFFu - (uint32_t)(base_e + 3));
+                int v_idx = j * 32 + lane;
+                if (v_idx < n4) {
+                    int base_e = v_idx * 4;
+                    float4 v4 = p4_0[v_idx];
+                    if (split_k == 2) {
+                        float4 b = p4_1[v_idx];
+                        v4.x += b.x; v4.y += b.y; v4.z += b.z; v4.w += b.w;
+                    }
+                    uint64_t k0 = moe_pack_key(v4.x, base_e + 0);
+                    uint64_t k1 = moe_pack_key(v4.y, base_e + 1);
+                    uint64_t k2 = moe_pack_key(v4.z, base_e + 2);
+                    uint64_t k3 = moe_pack_key(v4.w, base_e + 3);
+                    keys[j * 4 + 0] = k0; lane_best = (k0 > lane_best) ? k0 : lane_best;
+                    keys[j * 4 + 1] = k1; lane_best = (k1 > lane_best) ? k1 : lane_best;
+                    keys[j * 4 + 2] = k2; lane_best = (k2 > lane_best) ? k2 : lane_best;
+                    keys[j * 4 + 3] = k3; lane_best = (k3 > lane_best) ? k3 : lane_best;
+                } else {
+                    keys[j * 4 + 0] = 0ull; keys[j * 4 + 1] = 0ull;
+                    keys[j * 4 + 2] = 0ull; keys[j * 4 + 3] = 0ull;
+                }
             }
         } else {
             #pragma unroll
@@ -666,7 +660,9 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
                         }
                         v = s;
                     }
-                    keys[i] = ((uint64_t)moe_f32_to_ordered_u32(v) << 16) | (uint64_t)(0xFFFFu - (uint32_t)e);
+                    uint64_t kv = ((uint64_t)moe_f32_to_ordered_u32(v) << 16) | (uint64_t)(0xFFFFu - (uint32_t)e);
+                    keys[i] = kv;
+                    lane_best = (kv > lane_best) ? kv : lane_best;
                 } else {
                     keys[i] = 0ull;
                 }
@@ -674,11 +670,7 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
         }
 
         for (int k = 0; k < top_k; ++k) {
-            uint64_t best = 0ull;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                best = (keys[i] > best) ? keys[i] : best;
-            }
+            uint64_t best = lane_best;
             #pragma unroll
             for (int m = 16; m > 0; m >>= 1) {
                 uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, m);
@@ -691,9 +683,15 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
                 my_val = moe_ordered_u32_to_f32((uint32_t)(best >> 16));
                 my_id = (int)(0xFFFFu - (uint32_t)(best & 0xFFFFu));
             }
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                if (keys[i] == best) keys[i] = 0ull;
+            if (k + 1 < top_k && lane_best == best) {
+                uint64_t nb = 0ull;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    uint64_t kv = (keys[i] == best) ? 0ull : keys[i];
+                    keys[i] = kv;
+                    nb = (kv > nb) ? kv : nb;
+                }
+                lane_best = nb;
             }
         }
 
@@ -1299,9 +1297,15 @@ static es_status_t moe_topk_dispatch(
                 (const half*)hidden_f16, (const half*)gate_w_f16,
                 has_shared ? (const half*)shared_gate_w_f16 : nullptr,
                 rows, hidden_dim, num_experts, has_shared ? 1 : 0, split_k);
-        } else {
+        } else if (rows <= 8) {
             err = es_internal::launch_kernel_pdl(
                 moe_router_gemv_splitk_v2_kernel<8, 2>, grid, dim3(64, 1, 1), 0, cu_stream,
+                (const half*)hidden_f16, (const half*)gate_w_f16,
+                has_shared ? (const half*)shared_gate_w_f16 : nullptr,
+                rows, hidden_dim, num_experts, has_shared ? 1 : 0, split_k);
+        } else {
+            err = es_internal::launch_kernel_pdl(
+                moe_router_gemv_splitk_v2_kernel<16, 2>, grid, dim3(64, 1, 1), 0, cu_stream,
                 (const half*)hidden_f16, (const half*)gate_w_f16,
                 has_shared ? (const half*)shared_gate_w_f16 : nullptr,
                 rows, hidden_dim, num_experts, has_shared ? 1 : 0, split_k);
@@ -1560,19 +1564,11 @@ __global__ __launch_bounds__(256) void moe_spec_budget_f32_kernel(
         float* r_wts = expert_weights + (int64_t)r * stride;
         float orig_sum = 0.0f;
         float kept_sum = 0.0f;
-        int32_t best_k = -1;
-        int32_t best_eid = -1;
-        float best_w = -1.0f;
         for (int k = 0; k < top_k; ++k) {
             int32_t eid = r_ids[k];
             float w = r_wts[k];
             if (eid >= 0 && eid < num_experts) {
                 orig_sum += w;
-                if (w > best_w) {
-                    best_w = w;
-                    best_k = k;
-                    best_eid = eid;
-                }
                 if (sh_keep[eid] != 0u) {
                     kept_sum += w;
                 } else {

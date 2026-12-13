@@ -70,8 +70,8 @@ void exl3_gemv_fast_wide_argmax_kernel(
             block_vals[blockIdx.x] = best_v;
             block_idxs[blockIdx.x] = best_i;
         }
+        es_internal::es_pdl_trigger_warp();
     }
-    es_internal::es_pdl_trigger_block();
 }
 
 __global__ __launch_bounds__(256)
@@ -83,20 +83,42 @@ void exl3_argmax_stage2_kernel(
 {
     __shared__ float sh_v[8];
     __shared__ int32_t sh_i[8];
-    const int warp = (int)(threadIdx.x >> 5);
-    const int lane = (int)(threadIdx.x & 31);
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool vec4_ok = (num_blocks >= 4) &&
+                         ((reinterpret_cast<uintptr_t>(block_vals) & 15) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(block_idxs) & 15) == 0);
+    const int n4 = vec4_ok ? (num_blocks >> 2) : 0;
 
     es_internal::es_pdl_wait();
 
     float best_v = -INFINITY;
     int32_t best_i = -1;
-    for (int i = (int)threadIdx.x; i < num_blocks; i += 256) {
-        float v = block_vals[i];
+    auto update_best = [&](float v, int32_t idx) __attribute__((always_inline)) {
         if (isnan(v)) v = -INFINITY;
-        int32_t idx = block_idxs[i];
         if (v > best_v || (v == best_v && idx >= 0 && (best_i < 0 || idx < best_i))) {
             best_v = v;
             best_i = idx;
+        }
+    };
+    if (vec4_ok) {
+        const float4* v4_ptr = reinterpret_cast<const float4*>(block_vals);
+        const int4* i4_ptr = reinterpret_cast<const int4*>(block_idxs);
+        for (int i = tid; i < n4; i += 256) {
+            float4 vv = __ldg(v4_ptr + i);
+            int4 ii = __ldg(i4_ptr + i);
+            update_best(vv.x, ii.x);
+            update_best(vv.y, ii.y);
+            update_best(vv.z, ii.z);
+            update_best(vv.w, ii.w);
+        }
+        for (int i = (n4 << 2) + tid; i < num_blocks; i += 256) {
+            update_best(__ldg(block_vals + i), __ldg(block_idxs + i));
+        }
+    } else {
+        for (int i = tid; i < num_blocks; i += 256) {
+            update_best(__ldg(block_vals + i), __ldg(block_idxs + i));
         }
     }
     #pragma unroll
@@ -129,8 +151,8 @@ void exl3_argmax_stage2_kernel(
         if (lane == 0) {
             d_out_tok[0] = (idx >= 0) ? idx : 0;
         }
+        es_internal::es_pdl_trigger_warp();
     }
-    es_internal::es_pdl_trigger_block();
 }
 
 template <int cb>
