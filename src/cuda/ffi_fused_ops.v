@@ -34,6 +34,10 @@ fn C.es_gpu_sort_verify_trie_u32(d_root_tokens &u32, d_candidates &u32, d_out_to
 fn C.es_fa2_bias_ssmax_f16(q voidptr, k voidptr, v voidptr, key_bias &f32, ssmax_sigma &f32, d_orig_pos &i32, d_kept_pos &i32, out voidptr, bsz i32, seqlen_q i32, seqlen_k i32, num_q_heads i32, num_kv_heads i32, head_dim i32, sm_scale f32, causal i32, ssmax_enabled i32, stream voidptr) int
 fn C.es_cumulant_hull_attn_f16(q voidptr, k_raw voidptr, v_raw voidptr, k_bg_mean voidptr, v_bg_mean voidptr, k_bg_var &f32, bg_n_eff &f32, bg_excluded &u8, k_bg_peak voidptr, v_bg_peak voidptr, k_rel voidptr, k_dc_mean voidptr, psi_cos &f32, psi_sin &f32, center_cos &f32, center_sin &f32, out voidptr, d_page_scores &f32, bsz i32, n_raw i32, n_bg i32, num_q_heads i32, num_kv_heads i32, head_dim i32, sm_scale f32, tau_bg f32, c_max f32, stream voidptr) int
 
+// Fused BF16 QKV and gate+up+SwiGLU GEMM
+fn C.es_gemv_dense_bf16_qkv(x voidptr, wq voidptr, wk voidptr, wv voidptr, out_q voidptr, out_k voidptr, out_v voidptr, rows i32, k_dim i32, q_dim i32, kv_dim i32, stream voidptr) int
+fn C.es_gemv_dense_bf16_gate_up_swiglu(x voidptr, wg voidptr, wu voidptr, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream voidptr) int
+
 // ============================================================================
 // Public V Wrappers (20 fused quantization, MoE/GDN, split-K/LoRA, KV ops)
 // ============================================================================
@@ -116,4 +120,12 @@ pub fn fa2_bias_ssmax_f16(q voidptr, k voidptr, v voidptr, key_bias &f32, ssmax_
 
 pub fn cumulant_hull_attn_f16(q voidptr, k_raw voidptr, v_raw voidptr, k_bg_mean voidptr, v_bg_mean voidptr, k_bg_var &f32, bg_n_eff &f32, bg_excluded &u8, k_bg_peak voidptr, v_bg_peak voidptr, k_rel voidptr, k_dc_mean voidptr, psi_cos &f32, psi_sin &f32, center_cos &f32, center_sin &f32, out voidptr, d_page_scores &f32, bsz i32, n_raw i32, n_bg i32, num_q_heads i32, num_kv_heads i32, head_dim i32, sm_scale f32, tau_bg f32, c_max f32, stream Stream) int {
 	return C.es_cumulant_hull_attn_f16(q, k_raw, v_raw, k_bg_mean, v_bg_mean, k_bg_var, bg_n_eff, bg_excluded, k_bg_peak, v_bg_peak, k_rel, k_dc_mean, psi_cos, psi_sin, center_cos, center_sin, out, d_page_scores, bsz, n_raw, n_bg, num_q_heads, num_kv_heads, head_dim, sm_scale, tau_bg, c_max, stream)
+}
+
+pub fn gemv_dense_bf16_qkv(x voidptr, wq voidptr, wk voidptr, wv voidptr, out_q voidptr, out_k voidptr, out_v voidptr, rows i32, k_dim i32, q_dim i32, kv_dim i32, stream Stream) int {
+	return C.es_gemv_dense_bf16_qkv(x, wq, wk, wv, out_q, out_k, out_v, rows, k_dim, q_dim, kv_dim, stream)
+}
+
+pub fn gemv_dense_bf16_gate_up_swiglu(x voidptr, wg voidptr, wu voidptr, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream Stream) int {
+	return C.es_gemv_dense_bf16_gate_up_swiglu(x, wg, wu, out_bf16, rows, k_dim, inter_dim, stream)
 }

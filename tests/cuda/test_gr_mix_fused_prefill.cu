@@ -437,6 +437,123 @@ static void run_fused_int8_verify_case(
     CUDA_CHECK(cudaFree(d_dots_ref));    CUDA_CHECK(cudaFree(d_dots_got));    CUDA_CHECK(cudaFree(d_dots_f16i));
 }
 
+static void run_ple_inject_multirow_case(
+    int32_t rows, int32_t hidden_dim, bool distinct_slots, bool use_graph,
+    const TestArgs& args, int& fails)
+{
+    Xorshift32 rng(0x5E10u ^ (uint32_t)(rows * 31 + hidden_dim * 11 + (distinct_slots ? 5 : 0) + (use_graph ? 17 : 0)));
+    const int32_t hc_mult = 4;
+    const int32_t hc_hidden = hc_mult * hidden_dim;
+    const int32_t conv_k = 4;
+    const int32_t dilation = 3;
+    const int32_t win = (conv_k - 1) * dilation;
+    const int32_t max_slots = std::max<int32_t>(16, rows);
+    const float eps = 1e-6f;
+
+    std::vector<float> h_streams((size_t)rows * hc_hidden);
+    std::vector<half> h_key((size_t)rows * hc_hidden);
+    std::vector<half> h_val((size_t)rows * hidden_dim);
+    std::vector<half> h_nk((size_t)hc_hidden), h_nq((size_t)hc_hidden), h_nc((size_t)hc_hidden);
+    std::vector<half> h_cw((size_t)hc_hidden * conv_k);
+    std::vector<float> h_st((size_t)max_slots * win * hc_hidden);
+    std::vector<int32_t> h_slots((size_t)rows);
+    fill_rand_f32(h_streams, rng, -0.4f, 0.4f);
+    fill_rand_f16(h_key, rng, -0.3f, 0.3f);
+    fill_rand_f16(h_val, rng, -0.3f, 0.3f);
+    fill_rand_f16(h_nk, rng, -0.1f, 0.1f);
+    fill_rand_f16(h_nq, rng, -0.1f, 0.1f);
+    fill_rand_f16(h_nc, rng, -0.1f, 0.1f);
+    fill_rand_f16(h_cw, rng, -0.2f, 0.2f);
+    fill_rand_f32(h_st, rng, -0.25f, 0.25f);
+    for (int32_t r = 0; r < rows; ++r) h_slots[(size_t)r] = distinct_slots ? r : 0;
+
+    float *d_s_ref = nullptr, *d_s_got = nullptr, *d_st_ref = nullptr, *d_st_got = nullptr;
+    half *d_key = nullptr, *d_val = nullptr, *d_nk = nullptr, *d_nq = nullptr, *d_nc = nullptr, *d_cw = nullptr;
+    int32_t* d_slots = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_s_ref, h_streams.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_s_got, h_streams.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_st_ref, h_st.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_st_got, h_st.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_key, h_key.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_val, h_val.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_nk, h_nk.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_nq, h_nq.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_nc, h_nc.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_cw, h_cw.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_slots, h_slots.size() * sizeof(int32_t)));
+
+    CUDA_CHECK(cudaMemcpy(d_s_ref, h_streams.data(), h_streams.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_s_got, h_streams.data(), h_streams.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_st_ref, h_st.data(), h_st.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_st_got, h_st.data(), h_st.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_key, h_key.data(), h_key.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_val, h_val.data(), h_val.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_nk, h_nk.data(), h_nk.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_nq, h_nq.data(), h_nq.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_nc, h_nc.data(), h_nc.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cw, h_cw.data(), h_cw.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    for (int32_t r = 0; r < rows; ++r) {
+        ES_CHECK(es_ple_inject_f32(
+            d_s_ref + (size_t)r * hc_hidden, d_key + (size_t)r * hc_hidden, d_val + (size_t)r * hidden_dim,
+            d_nk, d_nq, d_nc, d_cw, d_st_ref, d_slots + r,
+            1, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, nullptr));
+    }
+
+    if (use_graph) {
+        cudaStream_t cap_stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeGlobal));
+        ES_CHECK(es_ple_inject_f32(
+            d_s_got, d_key, d_val, d_nk, d_nq, d_nc, d_cw, d_st_got, d_slots,
+            rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, cap_stream));
+        CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphLaunch(exec, cap_stream));
+        CUDA_CHECK(cudaStreamSynchronize(cap_stream));
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaStreamDestroy(cap_stream));
+    } else {
+        ES_CHECK(es_ple_inject_f32(
+            d_s_got, d_key, d_val, d_nk, d_nq, d_nc, d_cw, d_st_got, d_slots,
+            rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, nullptr));
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> ref_s(h_streams.size()), got_s(h_streams.size());
+    std::vector<float> ref_st(h_st.size()), got_st(h_st.size());
+    CUDA_CHECK(cudaMemcpy(ref_s.data(), d_s_ref, ref_s.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_s.data(), d_s_got, got_s.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(ref_st.data(), d_st_ref, ref_st.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_st.data(), d_st_got, got_st.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    ErrStats es = compute_err_f32(got_s.data(), ref_s.data(), ref_s.size());
+    ErrStats est = compute_err_f32(got_st.data(), ref_st.data(), ref_st.size());
+    float mx = std::max(es.max_abs, est.max_abs);
+    CudaTimer timer;
+    float us = timer.measure_us([&]() {
+        ES_CHECK(es_ple_inject_f32(
+            d_s_got, d_key, d_val, d_nk, d_nq, d_nc, d_cw, d_st_got, d_slots,
+            rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, nullptr));
+    }, args.warmup, args.iters);
+    char label[64];
+    std::snprintf(label, sizeof(label), "ple_%s%s_r%d_h%d",
+                  distinct_slots ? "distinct" : "single",
+                  use_graph ? "_graph" : "", rows, hidden_dim);
+    report_case(label, mx < 2e-5f, mx, std::max(es.rel_l2, est.rel_l2), us, 0.0, 0.0, fails);
+
+    CUDA_CHECK(cudaFree(d_s_ref));  CUDA_CHECK(cudaFree(d_s_got));
+    CUDA_CHECK(cudaFree(d_st_ref)); CUDA_CHECK(cudaFree(d_st_got));
+    CUDA_CHECK(cudaFree(d_key));    CUDA_CHECK(cudaFree(d_val));
+    CUDA_CHECK(cudaFree(d_nk));     CUDA_CHECK(cudaFree(d_nq));
+    CUDA_CHECK(cudaFree(d_nc));     CUDA_CHECK(cudaFree(d_cw));
+    CUDA_CHECK(cudaFree(d_slots));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -457,6 +574,12 @@ int main(int argc, char** argv) {
     run_fused_int8_verify_case(4, 2560, 256, args, fails);
     run_fused_int8_verify_case(8, 2560, 256, args, fails);
     run_fused_int8_verify_case(15, 2560, 256, args, fails);
+
+    // 3. Multi-row PLE injection (single-slot, distinct-slot, and CUDA-graph capture) at H=2560.
+    run_ple_inject_multirow_case(8, 2560, false, false, args, fails);
+    run_ple_inject_multirow_case(8, 2560, true, true, args, fails);
+    run_ple_inject_multirow_case(15, 2560, false, true, args, fails);
+    run_ple_inject_multirow_case(15, 2560, true, true, args, fails);
 
     if (fails != 0) {
         std::fprintf(stderr, "FAILED: %d cases\n", fails);

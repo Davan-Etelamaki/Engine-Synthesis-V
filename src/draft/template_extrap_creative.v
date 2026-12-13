@@ -9,6 +9,9 @@ struct CreativeVocabMap {
 	is_tag_ident    map[u32]bool
 	has_eq          map[u32]bool
 	is_hash_opener  map[u32]bool
+	is_self_close   map[u32]bool
+	ends_code_term  map[u32]bool
+	ends_eq_quote   map[u32]bool
 	ready           bool
 }
 
@@ -24,6 +27,9 @@ fn build_creative_vocab_map(vocab_strs []string) CreativeVocabMap {
 	mut is_tag_ident := map[u32]bool{}
 	mut has_eq := map[u32]bool{}
 	mut is_hash_opener := map[u32]bool{}
+	mut is_self_close := map[u32]bool{}
+	mut ends_code_term := map[u32]bool{}
+	mut ends_eq_quote := map[u32]bool{}
 
 	for id_i, s in vocab_strs {
 		if s.len == 0 || s.len > 32 {
@@ -66,6 +72,15 @@ fn build_creative_vocab_map(vocab_strs []string) CreativeVocabMap {
 		if t == '#' || s.ends_with(' #') || s.ends_with(':#') {
 			is_hash_opener[tid] = true
 		}
+		if t == '/>' || t == '"/>' {
+			is_self_close[tid] = true
+		}
+		if t.ends_with(';') || t.ends_with('>') || t.ends_with('{') || t.ends_with(')') {
+			ends_code_term[tid] = true
+		}
+		if t.ends_with('="') || t.ends_with("='") || t.ends_with('="#') {
+			ends_eq_quote[tid] = true
+		}
 	}
 	return CreativeVocabMap{
 		starts_dbl_dash: starts_dbl_dash
@@ -76,6 +91,9 @@ fn build_creative_vocab_map(vocab_strs []string) CreativeVocabMap {
 		is_tag_ident:    is_tag_ident
 		has_eq:          has_eq
 		is_hash_opener:  is_hash_opener
+		is_self_close:   is_self_close
+		ends_code_term:  ends_code_term
+		ends_eq_quote:   ends_eq_quote
 		ready:           true
 	}
 }
@@ -229,7 +247,7 @@ fn extract_xml_tag_opener(toks []u32, dmap &DigitVocabMap) ([]u32, bool) {
 // XML/SVG/HTML tag lines (e.g. <stop>, <linearGradient>, <rect>) across parent blocks.
 fn extrapolate_recent_tag_skeleton(lines [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
 	cv := dmap.code_vocab.creative
-	if !cv.ready || lines.len < 2 || cur_partial.len < 2 {
+	if !cv.ready || lines.len < 1 || cur_partial.len < 2 {
 		return TemplateProposal{}
 	}
 	opener, ok := extract_xml_tag_opener(cur_partial, dmap)
@@ -252,6 +270,9 @@ fn extrapolate_recent_tag_skeleton(lines [][]u32, cur_partial []u32, dmap &Digit
 		if has_eq {
 			rev_matches << ln
 		}
+	}
+	if rev_matches.len == 1 {
+		return extrapolate_single_prior_tag_tail(rev_matches[0], opener.len, cur_partial, dmap, eff_cap)
 	}
 	if rev_matches.len < 2 {
 		return TemplateProposal{}
@@ -284,14 +305,248 @@ fn extrapolate_recent_tag_skeleton(lines [][]u32, cur_partial []u32, dmap &Digit
 	return TemplateProposal{}
 }
 
-fn evaluate_creative_blocks(lines [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
+// extrapolate_single_prior_tag_tail bridges the next deterministic attribute prefix (up to the
+// next value slot) when a tag line matches 1 prior XML/SVG/HTML tag with the same opener and
+// already shares an attribute key in cur_partial.
+fn extrapolate_single_prior_tag_tail(prev []u32, opener_len int, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
+	cv := dmap.code_vocab.creative
+	mut cur_eqs := 0
+	for tok in cur_partial[opener_len..] {
+		if cv.has_eq[tok] {
+			cur_eqs++
+		}
+	}
+	if cur_eqs == 0 {
+		return TemplateProposal{}
+	}
+	mut prev_eqs := 0
+	for tok in prev[opener_len..] {
+		if cv.has_eq[tok] {
+			prev_eqs++
+		}
+	}
+	if prev_eqs < 2 {
+		return TemplateProposal{}
+	}
+	pb := decompose_template_block(prev, dmap)
+	cb := decompose_template_block(cur_partial, dmap)
+	ps := pb.skeleton
+	cs := cb.skeleton
+	if cs.len < opener_len + 2 || ps.len <= opener_len + 2 || ps[..opener_len] != cs[..opener_len] {
+		return TemplateProposal{}
+	}
+	// Align cur_partial skeleton onto prev skeleton, allowing short value gaps after '="'.
+	mut pi := opener_len
+	mut ci := opener_len
+	for ci < cs.len && pi < ps.len {
+		if cs[ci] == ps[pi] {
+			ci++
+			pi++
+			continue
+		}
+		mut synced := false
+		for d_p := 0; d_p <= 6 && !synced; d_p++ {
+			for d_c := 0; d_c <= 6; d_c++ {
+				if d_p == 0 && d_c == 0 {
+					continue
+				}
+				if pi + d_p < ps.len && ci + d_c < cs.len && ps[pi + d_p] == cs[ci + d_c]
+					&& (cv.has_eq[ps[pi + d_p]]
+						|| (pi + d_p + 1 < ps.len && ci + d_c + 1 < cs.len
+							&& ps[pi + d_p + 1] == cs[ci + d_c + 1])) {
+					pi += d_p
+					ci += d_c
+					synced = true
+					break
+				}
+			}
+		}
+		if !synced {
+			return TemplateProposal{}
+		}
+	}
+	if ci != cs.len || pi >= ps.len {
+		return TemplateProposal{}
+	}
+	// Emit deterministic attribute tokens from ps[pi..] until the next numeric/hex/quoted value.
+	mut out := []u32{cap: 16}
+	for k := pi; k < ps.len && out.len < eff_cap; k++ {
+		tok := ps[k]
+		if tok == tpl_slot_sentinel || tok == tpl_float_sentinel || tok == tpl_hex_sentinel {
+			break
+		}
+		out << tok
+		if cv.ends_eq_quote[tok] || tok == dmap.newline_tok || dmap.ends_with_nl[tok] {
+			break
+		}
+	}
+	if out.len < 4 {
+		return TemplateProposal{}
+	}
+	return TemplateProposal{
+		draft:             out
+		matched_periods:   2
+		slot_count:        1
+		period_len:        1
+		has_nonconst_slot: true
+		source:            'wildcard'
+	}
+}
+
+// extrapolate_inline_xml_tag_wildcard bridges repeated self-closing XML/SVG tags on a single
+// line (e.g. <stop offset="0%" stop-color="#..."/><stop offset="55%" .../>).
+fn extrapolate_inline_xml_tag_wildcard(tokens []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
+	cv := dmap.code_vocab.creative
+	if !cv.ready || tokens.len < 12 {
+		return TemplateProposal{}
+	}
+	win_start := if tokens.len > 256 { tokens.len - 256 } else { 0 }
+	mut line_start := tokens.len
+	for line_start > win_start {
+		prev := tokens[line_start - 1]
+		if prev == dmap.newline_tok || dmap.ends_with_nl[prev] {
+			break
+		}
+		line_start--
+	}
+	seg := tokens[line_start..]
+	if seg.len < 10 {
+		return TemplateProposal{}
+	}
+	mut chunks := [][]u32{}
+	mut st := 0
+	for i, tok in seg {
+		if cv.is_self_close[tok] {
+			mut c := seg[st..i + 1].clone()
+			if chunks.len == 0 {
+				mut p := 0
+				for p < c.len && dmap.code_vocab.is_pure_ws[c[p]] {
+					p++
+				}
+				c = c[p..].clone()
+			}
+			if c.len >= 4 {
+				chunks << c
+			}
+			st = i + 1
+		}
+	}
+	if chunks.len < 2 {
+		return TemplateProposal{}
+	}
+	if chunks[0][0] != chunks[1][0] && tokens_equiv_horiz_ws(chunks[0][0], chunks[1][0], dmap) {
+		chunks[0][0] = chunks[1][0]
+	}
+	cur_p := if st < seg.len { seg[st..] } else { []u32{} }
+	op0, ok0 := extract_xml_tag_opener(chunks[chunks.len - 1], dmap)
+	op1, ok1 := extract_xml_tag_opener(chunks[chunks.len - 2], dmap)
+	if !ok0 || !ok1 || op0 != op1 {
+		return TemplateProposal{}
+	}
+	prop := evaluate_code_cycle_wildcard(chunks, cur_p, dmap, eff_cap, true, 1)
+	if prop.draft.len >= 4 {
+		return prop
+	}
+	if cur_p.len >= op0.len && cur_p[..op0.len] == op0 {
+		return extrapolate_single_prior_tag_tail(chunks[chunks.len - 1], op0.len, cur_p, dmap, eff_cap)
+	}
+	return TemplateProposal{}
+}
+
+// extrapolate_css_decl_and_code_lcp recalls the exact longest common prefix shared by >=2
+// prior code/CSS/HTML lines matching cur_partial (e.g. repeated CSS flex/border/var(--...)
+// idioms or JS DOM queries), strictly guarded against English prose.
+fn extrapolate_css_decl_and_code_lcp(lines [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
+	cv := dmap.code_vocab.creative
+	if !cv.ready || lines.len < 2 || cur_partial.len < 2 {
+		return TemplateProposal{}
+	}
+	mut p_ws := 0
+	for p_ws < cur_partial.len && dmap.code_vocab.is_pure_ws[cur_partial[p_ws]] {
+		p_ws++
+	}
+	if p_ws >= cur_partial.len {
+		return TemplateProposal{}
+	}
+	body_cur := cur_partial[p_ws..]
+	has_indent := p_ws > 0 || dmap.code_vocab.tok_lead_ws[cur_partial[0]] > 0
+	is_xml := cv.is_lt_tag[body_cur[0]] || cv.is_lt_only[body_cur[0]]
+	if !has_indent && !is_xml {
+		return TemplateProposal{}
+	}
+	mut has_anchor := is_xml
+	for tok in body_cur {
+		if cv.has_colon[tok] || cv.has_eq[tok] || cv.has_semi[tok] {
+			has_anchor = true
+			break
+		}
+	}
+	if !has_anchor {
+		return TemplateProposal{}
+	}
+	mut tails := [][]u32{}
+	for i := lines.len - 1; i >= 0 && tails.len < 8; i-- {
+		ln := lines[i]
+		mut end := ln.len
+		if end > 0 && (ln[end - 1] == dmap.newline_tok || dmap.code_vocab.is_pure_nl[ln[end - 1]]) {
+			end--
+		}
+		if end < body_cur.len + 4 || !cv.ends_code_term[ln[end - 1]] {
+			continue
+		}
+		mut lp := 0
+		for lp < end && dmap.code_vocab.is_pure_ws[ln[lp]] {
+			lp++
+		}
+		if lp + body_cur.len >= ln.len || ln[lp..lp + body_cur.len] != body_cur {
+			continue
+		}
+		tails << ln[lp + body_cur.len..]
+	}
+	if tails.len < 2 {
+		return TemplateProposal{}
+	}
+	mut lcp := tails[0].len
+	for ti := 1; ti < tails.len; ti++ {
+		lim := if tails[ti].len < lcp { tails[ti].len } else { lcp }
+		mut m := 0
+		for m < lim && tails[ti][m] == tails[0][m] {
+			m++
+		}
+		lcp = m
+	}
+	if lcp > eff_cap {
+		lcp = eff_cap
+	}
+	if lcp < 4 {
+		return TemplateProposal{}
+	}
+	return TemplateProposal{
+		draft:             tails[0][..lcp].clone()
+		matched_periods:   tails.len
+		slot_count:        1
+		period_len:        1
+		has_nonconst_slot: true
+		source:            'wildcard'
+	}
+}
+
+fn evaluate_creative_blocks(tokens []u32, lines [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
 	css_prop := extrapolate_css_prop_mirror(lines, cur_partial, dmap, eff_cap)
 	if css_prop.draft.len >= 4 {
 		return css_prop
 	}
+	inline_tag := extrapolate_inline_xml_tag_wildcard(tokens, dmap, eff_cap)
+	if inline_tag.draft.len >= 4 {
+		return inline_tag
+	}
 	tag_prop := extrapolate_recent_tag_skeleton(lines, cur_partial, dmap, eff_cap)
 	if tag_prop.draft.len >= 4 {
 		return tag_prop
+	}
+	lcp_prop := extrapolate_css_decl_and_code_lcp(lines, cur_partial, dmap, eff_cap)
+	if lcp_prop.draft.len >= 4 {
+		return lcp_prop
 	}
 	return TemplateProposal{}
 }

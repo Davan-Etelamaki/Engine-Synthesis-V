@@ -662,9 +662,10 @@ fn test_template_extrap_2d_grid_locks_at_elem_12_and_wraps_multi_rows() {
 		toks << encode_test_parts(['  <rect x="', '${x}', '" y="', '${y}', '" width="', '80',
 			'" height="', '80', '" fill="', '#3b82f6', '"/>', '\n'], s2id)
 	}
-	// Element 11 alone has not yet confirmed x=x0+dx, y=y0+dy, so 2D grid must not lock on yet.
+	// Element 11 (x=0, y=100) after 10 exact linear row-0 elements locks 2D grid immediately.
 	prop11 := te.propose(toks, &dmap, 511)
-	assert prop11.period_len != 10
+	assert prop11.source == 'template' && prop11.period_len == 10 && prop11.draft.len == 511
+	assert decode_test_toks(prop11.draft, strs).starts_with('  <rect x="100" y="100" width="80" height="80" fill="#3b82f6"/>\n')
 
 	// Add element 12 (idx=11: x=100, y=100) -> 2D grid locks on immediately!
 	toks << encode_test_parts(['  <rect x="', '100', '" y="', '100', '" width="', '80',
@@ -879,10 +880,11 @@ fn test_template_extrap_fresh_10x8_grid_svg_qwen_bpe_and_typo_recovery() {
 	for idx in 0 .. 11 {
 		toks << encode_rect((idx % 10) * 100, (idx / 10) * 100)
 	}
-	// Element 11 (x=0, y=100) must never emit bogus negative-x 2-point extrapolation.
+	// Element 11 (x=0, y=100) locks 2D grid immediately (no bogus negative-x 2-point extrapolation).
 	p11 := te.propose(toks, &dmap, 511)
 	dec11 := decode_test_toks(p11.draft, strs)
-	assert !dec11.contains('x="-900"') && !dec11.contains('y="200"')
+	assert p11.source == 'template' && p11.period_len == 10 && !dec11.contains('x="-900"')
+	assert dec11.starts_with('<rect x="100" y="100" width="90" height="90" fill="#4f46e5" />\n')
 
 	// Element 12 (x=100, y=100) locks 2D grid immediately and emits 511 exact tokens across multiple row wraps.
 	toks << encode_rect(100, 100)
@@ -1013,9 +1015,9 @@ fn test_template_extrap_fresh_10x8_grid_svg_fused_nl_replay_hits() {
 		}
 	}
 	e_acc := f64(te.total_accepted) / f64(te.hits)
-	assert te.hits >= 4 && te.hits <= 10
-	assert e_acc > 150.0
-	assert te.total_accepted > u64(full.len * 7 / 10)
+	assert te.hits >= 4 && te.hits <= 8
+	assert e_acc > 180.0
+	assert te.total_accepted > u64(full.len * 8 / 10)
 }
 
 fn test_template_extrap_fresh_html_40_cards_whitespace_typo_tolerance() {

@@ -653,3 +653,210 @@ fn test_code_extrap_level3_creative_svg_and_html_app_traces() {
 		' fox', ' --', ' note:', ' x', '\n', 'The', ' quick'], s2id)
 	assert te.propose(prose, &dmap, 63).draft.len == 0
 }
+
+fn test_code_extrap_fresh_json_objects_fused_nl_cycling_replay() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'[\n', '{"', 'id', '":', ' "', 'code', 'ITEM', '",', 'score', 'active', ' true', ' false',
+		'tier', 'ok', 'warn', 'err', '"},\n',
+	])
+	assert dmap.ready && dmap.ends_with_nl[s2id['"},\n']]
+
+	tiers := ['ok', 'warn', 'err']
+	encode_row := fn [s2id, tiers] (id_val int, score_val int, idx int) []u32 {
+		act := if idx % 2 == 0 { ' true' } else { ' false' }
+		tier := tiers[idx % 3]
+		return enc_code(['{"', 'id', '":', ' ', '${id_val}', ',', ' "', 'code', '":', ' "', 'ITEM',
+			'-', '${id_val}', '",', ' "', 'score', '":', ' ', '${score_val}', ',', ' "', 'active',
+			'":', act, ',', ' "', 'tier', '":', ' "', tier, '"},\n'], s2id)
+	}
+
+	mut full := enc_code(['[\n'], s2id)
+	for i in 0 .. 56 {
+		// Exact trace from fresh_json_objects.txt including line 31 model typo (id=28 at i=29).
+		id_val := if i == 29 { 28 } else if i >= 30 { i } else { i + 1 }
+		score_val := 100 + i * 5
+		full << encode_row(id_val, score_val, i)
+	}
+
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut pos := enc_code(['[\n'], s2id).len + encode_row(1, 100, 0).len + encode_row(2, 105, 1).len
+	sam.ingest(full[..pos])
+	mut hit_log := []string{}
+	for pos < full.len {
+		rem := full.len - pos
+		mtp_len := if rem < 15 { rem } else { 15 }
+		mtp_cand := full[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te.try_propose_over_replay(full[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < full.len && tpl_draft[acc] == full[pos + acc] {
+				acc++
+			}
+			hit_log << 'pos=${pos} prop=${tpl_draft.len} acc=${acc}'
+			te.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= full.len { acc + 1 } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= full.len { mtp_len } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		}
+	}
+	e_acc := if te.hits > 0 { f64(te.total_accepted) / f64(te.hits) } else { 0.0 }
+	_ = strs
+	_ = hit_log
+	assert te.hits >= 4 && te.hits <= 10
+	assert e_acc > 150.0
+	assert te.total_accepted > u64(full.len * 8 / 10)
+}
+
+fn test_code_extrap_fresh_python_defs_fused_ws_replay() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'RECORDS', ' =', ' [\n', '    ', "{'", 'id', "': ", "':", ', ', "'x", "'y", "'tag", "'row_",
+		"'},\n", ']\n\n', 'def', ' handler_', '(x:', ' int)', ' ->', ' int:\n', 'return', ' x',
+		' +', '\n\n',
+	])
+	assert dmap.ready && dmap.ends_with_nl[s2id["'},\n"]] && dmap.ends_with_nl[s2id['\n\n']]
+	assert tokens_equiv_horiz_ws(s2id["': "], s2id["':"], &dmap)
+
+	encode_rec := fn [s2id] (idx int, missing_y_space bool) []u32 {
+		y_sep := if missing_y_space { "':" } else { "': " }
+		return enc_code(['    ', "{'", 'id', "': ", '${idx}', ', ', "'x", "': ", '${idx * 10}',
+			', ', "'y", y_sep, '${15 + idx * 5}', ', ', "'tag", "': ", "'row_", '${idx}',
+			"'},\n"], s2id)
+	}
+	encode_def := fn [s2id] (idx int) []u32 {
+		return enc_code(['def', ' handler_', '${idx}', '(x:', ' int)', ' ->', ' int:\n', '    ',
+			'return', ' x', ' +', ' ', '1', '\n\n'], s2id)
+	}
+
+	// Direct check right after line 14 ('y':85): must match prior skeleton and emit clean 'y': 90.
+	mut prefix14 := enc_code(['RECORDS', ' =', ' [\n'], s2id)
+	for idx in 1 .. 15 {
+		prefix14 << encode_rec(idx, idx == 14)
+	}
+	te_chk := TemplateExtrapolator{}
+	p15 := te_chk.propose(prefix14, &dmap, 511)
+	assert p15.source == 'template' && p15.draft.len == 511
+	dec15 := dec_code(p15.draft, strs)
+	assert dec15.starts_with("    {'id': 15, 'x': 150, 'y': 90, 'tag': 'row_15'},\n")
+	assert !dec15.contains("'y':90")
+
+	// Full replay of RECORDS (1..50, with line 14 'y':85) + 20 def handler_N blocks.
+	mut full := enc_code(['RECORDS', ' =', ' [\n'], s2id)
+	for idx in 1 .. 51 {
+		full << encode_rec(idx, idx == 14)
+	}
+	full << enc_code([']\n\n'], s2id)
+	for idx in 1 .. 21 {
+		full << encode_def(idx)
+	}
+
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut pos := enc_code(['RECORDS', ' =', ' [\n'], s2id).len + encode_rec(1, false).len +
+		encode_rec(2, false).len
+	sam.ingest(full[..pos])
+	for pos < full.len {
+		rem := full.len - pos
+		mtp_len := if rem < 15 { rem } else { 15 }
+		mtp_cand := full[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te.try_propose_over_replay(full[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < full.len && tpl_draft[acc] == full[pos + acc] {
+				acc++
+			}
+			te.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= full.len { acc + 1 } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= full.len { mtp_len } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		}
+	}
+	e_acc := if te.hits > 0 { f64(te.total_accepted) / f64(te.hits) } else { 0.0 }
+	assert te.hits >= 4 && te.hits <= 9
+	assert e_acc > 170.0
+	assert te.total_accepted > u64(full.len * 8 / 10)
+}
+
+fn test_code_extrap_creative_inline_tags_single_prior_and_css_lcp() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'   ', '     ', ' <', '<', 'stop', ' offset', '="', '%', '"', ' stop', '-color', '="#',
+		'"/>', '"/>\n', 'pattern', ' id', 'win', 'Warm', 'Cool', ' width', ' height', ' pattern',
+		'Units', 'userSpaceOnUse', '>\n', 'display', ':', ' flex', ';', ' align', '-items',
+		' center', ' gap', 'px', ';\n', 'border', ' solid', ' var', '(--', 'border', ')', ';\n',
+		'background', 'surface', '-2', ' The', ' quick', ' brown', ' fox', 'note:', ' value',
+		'item', 'a', 'b', 'c', 'd', 'e', 'f',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. Inline self-closing SVG <stop .../><stop .../> tags on a single line (svg_chat_think line 28).
+	mut inline_stops := enc_code([
+		'     ', ' <', 'stop', ' offset', '="', '0', '%', '"', ' stop', '-color', '="#', '1a1f3d',
+		'"/>', '<', 'stop', ' offset', '="', '55', '%', '"', ' stop', '-color', '="#', '12152e',
+		'"/>', '<', 'stop', ' offset', '="', '100', '%',
+	], s2id)
+	p_inl := te.propose(inline_stops, &dmap, 63)
+	assert p_inl.source == 'wildcard'
+	assert dec_code(p_inl.draft, strs) == '" stop-color="#'
+
+	// 2. Single-prior XML tag bridge (<pattern id="winWarm" ...> -> <pattern id="winCool" ...>).
+	mut pat := enc_code([
+		'   ', ' <', 'pattern', ' id', '="', 'win', 'Warm', '"', ' width', '="', '14', '"',
+		' height', '="', '18', '"', ' pattern', 'Units', '="', 'userSpaceOnUse', '>\n',
+		'   ', ' <', 'pattern', ' id', '="', 'win', 'Cool', '"', ' width', '="', '12', '"',
+		' height', '="', '16',
+	], s2id)
+	p_pat := te.propose(pat, &dmap, 63)
+	assert p_pat.source == 'wildcard'
+	assert dec_code(p_pat.draft, strs) == '" patternUnits="'
+
+	// 3. CSS declaration LCP recall (html_app_think: non-adjacent display: flex and border: 1px solid var(--border);).
+	mut css := enc_code([
+		'    ', 'display', ':', ' flex', ';', ' align', '-items', ':', ' center', ';', ' gap', ':',
+		' ', '12', 'px', ';\n',
+		'    ', 'border', ':', ' ', '1', 'px', ' solid', ' var', '(--', 'border', ')', ';\n',
+		'    ', 'background', ':', ' var', '(--', 'surface', ')', ';\n',
+		'    ', 'display', ':', ' flex', ';', ' align', '-items', ':', ' center', ';', ' gap', ':',
+		' ', '6', 'px', ';\n',
+		'    ', 'border', ':', ' ', '1', 'px', ' solid', ' var', '(--', 'border', ')', ';\n',
+		'    ', 'display', ':',
+	], s2id)
+	p_flex := te.propose(css, &dmap, 63)
+	assert p_flex.source == 'wildcard'
+	assert dec_code(p_flex.draft, strs) == ' flex; align-items: center; gap: '
+
+	mut css_b := css[..css.len - 3].clone()
+	css_b << enc_code(['    ', 'border', ':'], s2id)
+	p_border := te.propose(css_b, &dmap, 63)
+	assert p_border.source == 'wildcard'
+	assert dec_code(p_border.draft, strs) == ' 1px solid var(--border);\n'
+
+	// 4. Anti-prose guard: indented prose lines with ':' but no code terminator must produce 0 proposals.
+	prose := enc_code([
+		'    ', 'note:', ' The', ' quick', ' brown', ' fox', '\n',
+		'    ', 'note:', ' The', ' quick', ' brown', ' value', '\n',
+		'    ', 'note:',
+	], s2id)
+	assert te.propose(prose, &dmap, 63).draft.len == 0
+}

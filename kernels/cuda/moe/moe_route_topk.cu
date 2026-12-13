@@ -437,12 +437,18 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
         c_end = c_start + chunk;
         if (c_end > n8) c_end = n8;
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if (vec8_ok && (c_start + lane) < c_end) {
-        const uint4* w4_pf = reinterpret_cast<const uint4*>(w_row) + c_start + lane;
-        asm volatile("prefetch.global.L1 [%0];\n" :: "l"(w4_pf));
+    const int c0 = c_start + lane;
+    uint4 pre_wv0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 pre_wv1 = make_uint4(0u, 0u, 0u, 0u);
+    if (vec8_ok && c0 < c_end) {
+        const uint4* w4_pre = reinterpret_cast<const uint4*>(w_row);
+        pre_wv0 = __ldcs(w4_pre + c0);
+        if constexpr (MAX_R == 1) {
+            if (c0 + 32 < c_end) {
+                pre_wv1 = __ldcs(w4_pre + c0 + 32);
+            }
+        }
     }
-#endif
 
     es_internal::es_pdl_wait();
 
@@ -456,12 +462,14 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
             const uint4* h4 = reinterpret_cast<const uint4*>(hidden_f16);
             if constexpr (MAX_R == 1) {
                 float a0 = 0.0f, a1 = 0.0f;
-                int c = c_start + lane;
+                int c = c0;
+                uint4 wv0 = pre_wv0;
+                uint4 wv1 = pre_wv1;
                 for (; c + 32 < c_end; c += 64) {
-                    uint4 wv0 = __ldcs(w4 + c);
-                    uint4 wv1 = __ldcs(w4 + c + 32);
                     uint4 hv0 = __ldg(h4 + c);
                     uint4 hv1 = __ldg(h4 + c + 32);
+                    uint4 nxt0 = (c + 64 < c_end) ? __ldcs(w4 + c + 64) : make_uint4(0u, 0u, 0u, 0u);
+                    uint4 nxt1 = (c + 96 < c_end) ? __ldcs(w4 + c + 96) : make_uint4(0u, 0u, 0u, 0u);
                     {
                         half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&hv0.x), *reinterpret_cast<const half2*>(&wv0.x));
                         half2 p1 = __hmul2(*reinterpret_cast<const half2*>(&hv0.y), *reinterpret_cast<const half2*>(&wv0.y));
@@ -478,9 +486,10 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
                         float2 pf = __half22float2(__hadd2(p0, p1));
                         a1 += pf.x + pf.y;
                     }
+                    wv0 = nxt0;
+                    wv1 = nxt1;
                 }
-                for (; c < c_end; c += 32) {
-                    uint4 wv0 = __ldcs(w4 + c);
+                if (c < c_end) {
                     uint4 hv0 = __ldg(h4 + c);
                     half2 p0 = __hmul2(*reinterpret_cast<const half2*>(&hv0.x), *reinterpret_cast<const half2*>(&wv0.x));
                     half2 p1 = __hmul2(*reinterpret_cast<const half2*>(&hv0.y), *reinterpret_cast<const half2*>(&wv0.y));
@@ -491,18 +500,19 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
                 }
                 acc[0] = a0 + a1;
             } else {
+                uint4 wv = pre_wv0;
                 #pragma unroll 1
-                for (int c = c_start + lane; c < c_end; c += 32) {
-                    uint4 wv = __ldcs(w4 + c);
+                for (int c = c0; c < c_end; c += 32) {
+                    uint4 wv_nxt = (c + 32 < c_end) ? __ldcs(w4 + c + 32) : make_uint4(0u, 0u, 0u, 0u);
                     const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
                     const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
                     const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
                     const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
-                    const uint4* hc = h4 + c;
+                    const uint4* hr = h4 + c;
                     #pragma unroll
                     for (int r = 0; r < MAX_R; ++r) {
                         if (r < rows) {
-                            uint4 hv = __ldg(hc + (int64_t)r * n8);
+                            uint4 hv = __ldg(hr);
                             const half2 h0 = *reinterpret_cast<const half2*>(&hv.x);
                             const half2 h1 = *reinterpret_cast<const half2*>(&hv.y);
                             const half2 h2 = *reinterpret_cast<const half2*>(&hv.z);
@@ -514,7 +524,9 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
                             float2 pf = __half22float2(__hadd2(p0, p1));
                             acc[r] += pf.x + pf.y;
                         }
+                        hr += n8;
                     }
+                    wv = wv_nxt;
                 }
             }
         } else {
@@ -552,7 +564,11 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
         }
     }
 
-    es_internal::es_pdl_trigger();
+    if constexpr (WARPS_PER_CTA == 1) {
+        es_internal::es_pdl_trigger_warp();
+    } else {
+        es_internal::es_pdl_trigger();
+    }
 }
 
 // Single-warp (32-thread, 0-__syncthreads()) register-resident top-K + softmax for decode rows = 1..8 (1 CTA per row).
@@ -609,10 +625,25 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
 
     es_internal::es_pdl_wait();
 
+    float sg_val = 0.0f;
+    if (lane == 0 && has_shared) {
+        float sg_dot = 0.0f;
+        if (split_k == 1) {
+            sg_dot = partials_row_base[num_experts];
+        } else {
+            for (int sk = 0; sk < split_k; ++sk) {
+                sg_dot += partials_row_base[sk * kRouterPartialStride + num_experts];
+            }
+        }
+        sg_val = 1.0f / (1.0f + expf(-sg_dot));
+    }
+
     float sum_all_e = 0.0f;
     float max_l = -FLT_MAX;
     int my_id = -1;
     float my_val = -FLT_MAX;
+    float my_ev = 0.0f;
+    float sum_e = 0.0f;
 
     if (num_experts <= 512) {
         uint64_t keys[16];
@@ -695,24 +726,35 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
             }
         }
 
+        my_ev = (lane < top_k && my_id >= 0) ? expf(my_val - max_l) : 0.0f;
+        sum_e = my_ev;
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, m);
+        }
+
         if (!norm_topk_prob) {
+            // Remaining non-top-k logits stay in keys[]; clear the final top-k winner before summing.
+            uint64_t last_best = lane_best;
+            #pragma unroll
+            for (int m = 16; m > 0; m >>= 1) {
+                uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, last_best, m);
+                last_best = (other > last_best) ? other : last_best;
+            }
             float lsum = 0.0f;
-            for (int e = lane; e < num_experts; e += 32) {
-                float v = 0.0f;
-                if (split_k == 1) {
-                    v = partials_row_base[e];
-                } else {
-                    for (int sk = 0; sk < split_k; ++sk) {
-                        v += partials_row_base[sk * kRouterPartialStride + e];
-                    }
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                uint64_t kv = keys[i];
+                if (kv != 0ull && kv != last_best) {
+                    float v = moe_ordered_u32_to_f32((uint32_t)(kv >> 16));
+                    lsum += expf(v - max_l);
                 }
-                lsum += expf(v - max_l);
             }
             #pragma unroll
             for (int m = 16; m > 0; m >>= 1) {
                 lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, m);
             }
-            sum_all_e = lsum;
+            sum_all_e = lsum + sum_e;
         }
     } else {
         // 32-thread stride fallback for num_experts > 512 (zero __syncthreads()).
@@ -763,6 +805,13 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
             my_val = sh_top_v[lane];
         }
 
+        my_ev = (lane < top_k && my_id >= 0) ? expf(my_val - max_l) : 0.0f;
+        sum_e = my_ev;
+        #pragma unroll
+        for (int m = 16; m > 0; m >>= 1) {
+            sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, m);
+        }
+
         if (!norm_topk_prob) {
             float lsum = 0.0f;
             for (int e = lane; e < num_experts; e += 32) {
@@ -784,13 +833,6 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
         }
     }
 
-    float my_ev = (lane < top_k && my_id >= 0) ? expf(my_val - max_l) : 0.0f;
-
-    float sum_e = my_ev;
-    #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, m);
-    }
     float denom = norm_topk_prob ? sum_e : sum_all_e;
     float inv_sum = 1.0f / (denom + 1e-20f);
     float my_w = (lane < top_k) ? (my_ev * inv_sum) : 0.0f;
@@ -819,20 +861,8 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
     }
 
     if (lane == 0) {
-        float sg_val = 0.0f;
-        if (has_shared) {
-            float sg_dot = 0.0f;
-            if (split_k == 1) {
-                sg_dot = partials_row_base[num_experts];
-            } else {
-                for (int sk = 0; sk < split_k; ++sk) {
-                    sg_dot += partials_row_base[sk * kRouterPartialStride + num_experts];
-                }
-            }
-            sg_val = 1.0f / (1.0f + expf(-sg_dot));
-            if (out_shared_gate != nullptr) {
-                out_shared_gate[r] = sg_val;
-            }
+        if (has_shared && out_shared_gate != nullptr) {
+            out_shared_gate[r] = sg_val;
         }
         if (append_shared) {
             if (has_shared) {
@@ -1280,35 +1310,30 @@ static es_status_t moe_topk_dispatch(
 
     if (rows <= kRouterMaxFusedRows && num_experts <= kRouterMaxExperts && top_k <= kRouterFastMaxTopK) {
         int32_t total_warps = num_experts + (has_shared ? 1 : 0);
-        // 2 warps/CTA (64 threads) gives 257 CTAs for E=512 (saturates all 188 SMs) with split_k=1.
-        int32_t split_k = (hidden_dim >= 2048 && (hidden_dim & 7) == 0 && total_warps <= 513) ? 2 : 1;
-        unsigned int grid_x = (unsigned int)((total_warps + 1) / 2);
-        dim3 grid(grid_x, (unsigned)split_k, 1);
+        // For multi-row decode (rows >= 2) with E <= 512, 1 warp/CTA with split_k=1 gives
+        // 513 CTAs (saturates all SMs), zero block barriers (PDL warp trigger), and halves partial traffic.
+        const bool use_1w_sk1 = (rows >= 2) && (total_warps >= 256) && (total_warps <= 513);
+        int32_t split_k = use_1w_sk1
+            ? 1
+            : ((hidden_dim >= 2048 && (hidden_dim & 7) == 0 && total_warps <= 513) ? 2 : 1);
+        const half* sg_w = has_shared ? (const half*)shared_gate_w_f16 : nullptr;
+        const int32_t hs = has_shared ? 1 : 0;
+        auto launch_v2 = [&](auto kfn, dim3 g, unsigned int b) {
+            return es_internal::launch_kernel_pdl(kfn, g, dim3(b, 1u, 1u), 0, cu_stream,
+                (const half*)hidden_f16, (const half*)gate_w_f16, sg_w, rows, hidden_dim, num_experts, hs, split_k);
+        };
         cudaError_t err = cudaSuccess;
-        if (rows == 1) {
-            err = es_internal::launch_kernel_pdl(
-                moe_router_gemv_splitk_v2_kernel<1, 2>, grid, dim3(64, 1, 1), 0, cu_stream,
-                (const half*)hidden_f16, (const half*)gate_w_f16,
-                has_shared ? (const half*)shared_gate_w_f16 : nullptr,
-                rows, hidden_dim, num_experts, has_shared ? 1 : 0, split_k);
-        } else if (rows <= 4) {
-            err = es_internal::launch_kernel_pdl(
-                moe_router_gemv_splitk_v2_kernel<4, 2>, grid, dim3(64, 1, 1), 0, cu_stream,
-                (const half*)hidden_f16, (const half*)gate_w_f16,
-                has_shared ? (const half*)shared_gate_w_f16 : nullptr,
-                rows, hidden_dim, num_experts, has_shared ? 1 : 0, split_k);
-        } else if (rows <= 8) {
-            err = es_internal::launch_kernel_pdl(
-                moe_router_gemv_splitk_v2_kernel<8, 2>, grid, dim3(64, 1, 1), 0, cu_stream,
-                (const half*)hidden_f16, (const half*)gate_w_f16,
-                has_shared ? (const half*)shared_gate_w_f16 : nullptr,
-                rows, hidden_dim, num_experts, has_shared ? 1 : 0, split_k);
+        if (use_1w_sk1) {
+            dim3 g((unsigned int)total_warps, 1u, 1u);
+            err = (rows <= 4) ? launch_v2(moe_router_gemv_splitk_v2_kernel<4, 1>, g, 32u)
+                : (rows <= 8) ? launch_v2(moe_router_gemv_splitk_v2_kernel<8, 1>, g, 32u)
+                : launch_v2(moe_router_gemv_splitk_v2_kernel<16, 1>, g, 32u);
         } else {
-            err = es_internal::launch_kernel_pdl(
-                moe_router_gemv_splitk_v2_kernel<16, 2>, grid, dim3(64, 1, 1), 0, cu_stream,
-                (const half*)hidden_f16, (const half*)gate_w_f16,
-                has_shared ? (const half*)shared_gate_w_f16 : nullptr,
-                rows, hidden_dim, num_experts, has_shared ? 1 : 0, split_k);
+            dim3 g((unsigned int)((total_warps + 1) / 2), (unsigned)split_k, 1u);
+            err = (rows == 1) ? launch_v2(moe_router_gemv_splitk_v2_kernel<1, 2>, g, 64u)
+                : (rows <= 4) ? launch_v2(moe_router_gemv_splitk_v2_kernel<4, 2>, g, 64u)
+                : (rows <= 8) ? launch_v2(moe_router_gemv_splitk_v2_kernel<8, 2>, g, 64u)
+                : launch_v2(moe_router_gemv_splitk_v2_kernel<16, 2>, g, 64u);
         }
         if (err != cudaSuccess) {
             return ES_ERR_CUDA;
@@ -1604,30 +1629,17 @@ int es_get_moe_lda_enabled(void) {
 }
 
 es_status_t es_moe_spec_budget_f32(
-    int32_t* expert_ids,
-    float* expert_weights,
-    int32_t rows,
-    int32_t stride,
-    int32_t top_k,
-    int32_t num_experts,
-    int32_t budget_b,
-    es_stream_t stream)
+    int32_t* expert_ids, float* expert_weights, int32_t rows, int32_t stride,
+    int32_t top_k, int32_t num_experts, int32_t budget_b, es_stream_t stream)
 {
     if (!expert_ids || !expert_weights || rows < 0 || stride <= 0 ||
-        top_k <= 0 || top_k > stride || num_experts <= 0) {
-        return ES_ERR_INVALID_ARG;
-    }
-    if (rows <= 1 || budget_b <= 0 || budget_b >= num_experts) {
-        return ES_OK;
-    }
+        top_k <= 0 || top_k > stride || num_experts <= 0) return ES_ERR_INVALID_ARG;
+    if (rows <= 1 || budget_b <= 0 || budget_b >= num_experts) return ES_OK;
     const size_t smem_bytes = (size_t)num_experts * (sizeof(float) + sizeof(uint8_t));
-    if (smem_bytes > 48000u) {
-        return ES_ERR_UNSUPPORTED;
-    }
+    if (smem_bytes > 48000u) return ES_ERR_UNSUPPORTED;
     cudaError_t err = es_internal::launch_kernel_pdl(
         moe_spec_budget_f32_kernel, dim3(1u, 1u, 1u), dim3(256u, 1u, 1u), smem_bytes,
-        (cudaStream_t)stream,
-        expert_ids, expert_weights, rows, stride, top_k, num_experts, budget_b);
+        (cudaStream_t)stream, expert_ids, expert_weights, rows, stride, top_k, num_experts, budget_b);
     return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
@@ -1637,31 +1649,19 @@ es_status_t es_moe_topk_f32(
     int32_t rows, int32_t hidden_dim, int32_t num_experts, int32_t top_k,
     float conf_prune_thresh, es_stream_t stream)
 {
-    return moe_topk_dispatch(
-        hidden_f16, gate_w_f16, out_expert_ids, out_weights,
-        out_shared_gate, shared_gate_w_f16,
-        rows, hidden_dim, num_experts, top_k,
+    return moe_topk_dispatch(hidden_f16, gate_w_f16, out_expert_ids, out_weights,
+        out_shared_gate, shared_gate_w_f16, rows, hidden_dim, num_experts, top_k,
         0, 1, conf_prune_thresh, (cudaStream_t)stream);
 }
 
 es_status_t es_moe_topk_with_shared_f32(
-    const void* hidden_f16,
-    const void* router_w_f16,
-    const void* shared_gate_w_f16,
-    int32_t* out_expert_ids,
-    float* out_weights,
-    float* out_shared_gate,
-    int32_t rows,
-    int32_t hidden_dim,
-    int32_t num_experts,
-    int32_t top_k,
-    int32_t norm_topk_prob,
-    void* stream)
+    const void* hidden_f16, const void* router_w_f16, const void* shared_gate_w_f16,
+    int32_t* out_expert_ids, float* out_weights, float* out_shared_gate,
+    int32_t rows, int32_t hidden_dim, int32_t num_experts, int32_t top_k,
+    int32_t norm_topk_prob, void* stream)
 {
-    return moe_topk_dispatch(
-        hidden_f16, router_w_f16, out_expert_ids, out_weights,
-        out_shared_gate, shared_gate_w_f16,
-        rows, hidden_dim, num_experts, top_k,
+    return moe_topk_dispatch(hidden_f16, router_w_f16, out_expert_ids, out_weights,
+        out_shared_gate, shared_gate_w_f16, rows, hidden_dim, num_experts, top_k,
         1, norm_topk_prob, 0.0f, (cudaStream_t)stream);
 }
 

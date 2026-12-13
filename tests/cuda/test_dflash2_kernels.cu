@@ -2175,6 +2175,231 @@ static void test_gemv_dense_bf16_mr_workstation(Xorshift32& rng) {
     run_gemv_dense_bf16_case(rng, 5, 80, 64, false);
 }
 
+static void run_gemv_dense_bf16_qkv_case(
+    Xorshift32& rng, int32_t rows, int32_t k_dim, int32_t q_dim, int32_t kv_dim, bool run_bench)
+{
+    std::vector<__nv_bfloat16> h_x((size_t)rows * k_dim);
+    std::vector<__nv_bfloat16> h_wq((size_t)q_dim * k_dim);
+    std::vector<__nv_bfloat16> h_wk((size_t)kv_dim * k_dim);
+    std::vector<__nv_bfloat16> h_wv((size_t)kv_dim * k_dim);
+    fill_rand_bf16(h_x, rng, -0.12f, 0.12f);
+    fill_rand_bf16(h_wq, rng, -0.12f, 0.12f);
+    fill_rand_bf16(h_wk, rng, -0.12f, 0.12f);
+    fill_rand_bf16(h_wv, rng, -0.12f, 0.12f);
+
+    __nv_bfloat16 *d_x = nullptr, *d_wq = nullptr, *d_wk = nullptr, *d_wv = nullptr;
+    __nv_bfloat16 *d_oq = nullptr, *d_ok = nullptr, *d_ov = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_wq, h_wq.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_wk, h_wk.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_wv, h_wv.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_oq, (size_t)rows * q_dim * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_ok, (size_t)rows * kv_dim * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_ov, (size_t)rows * kv_dim * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wq, h_wq.data(), h_wq.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wk, h_wk.data(), h_wk.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wv, h_wv.data(), h_wv.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    for (int i = 0; i < 5; ++i) {
+        ES_CHECK(es_gemv_dense_bf16_qkv(d_x, d_wq, d_wk, d_wv, d_oq, d_ok, d_ov, rows, k_dim, q_dim, kv_dim, nullptr));
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> h_oq((size_t)rows * q_dim);
+    std::vector<__nv_bfloat16> h_ok((size_t)rows * kv_dim);
+    std::vector<__nv_bfloat16> h_ov((size_t)rows * kv_dim);
+    CUDA_CHECK(cudaMemcpy(h_oq.data(), d_oq, h_oq.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_ok.data(), d_ok, h_ok.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_ov.data(), d_ov, h_ov.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+    auto check_proj = [&](const std::vector<__nv_bfloat16>& h_w,
+                          const std::vector<__nv_bfloat16>& h_y,
+                          int32_t n_dim, const char* tag) {
+        std::vector<int32_t> check_cols;
+        if (n_dim <= 512) {
+            for (int32_t c = 0; c < n_dim; ++c) check_cols.push_back(c);
+        } else {
+            for (int32_t c = 0; c < 32; ++c) check_cols.push_back(c);
+            for (int32_t c = 32; c < n_dim - 32; c += 17) check_cols.push_back(c);
+            for (int32_t c = n_dim - 32; c < n_dim; ++c) check_cols.push_back(c);
+        }
+        std::vector<float> got_f, ref_f32, ref_bf16;
+        got_f.reserve((size_t)rows * check_cols.size());
+        ref_f32.reserve((size_t)rows * check_cols.size());
+        ref_bf16.reserve((size_t)rows * check_cols.size());
+        for (int32_t r = 0; r < rows; ++r) {
+            const __nv_bfloat16* xr = h_x.data() + (size_t)r * k_dim;
+            for (int32_t c : check_cols) {
+                float acc = 0.0f;
+                const __nv_bfloat16* wr = h_w.data() + (size_t)c * k_dim;
+                for (int32_t k = 0; k < k_dim; ++k) {
+                    acc += bf16_to_f32(xr[k]) * bf16_to_f32(wr[k]);
+                }
+                got_f.push_back(bf16_to_f32(h_y[(size_t)r * n_dim + c]));
+                ref_f32.push_back(acc);
+                ref_bf16.push_back(bf16_to_f32(f32_to_bf16(acc)));
+            }
+        }
+        ErrStats err_bf16 = compute_err_f32(got_f.data(), ref_bf16.data(), ref_bf16.size());
+        ErrStats err_f32 = compute_err_f32(got_f.data(), ref_f32.data(), ref_f32.size());
+        if (err_f32.max_abs >= 2e-2f || err_bf16.rel_l2 >= 1e-3f) {
+            std::fprintf(stderr, "FAIL: gemv_dense_bf16_qkv[%s] R=%d K=%d Q=%d KV=%d max_abs=%.6e rel_bf16=%.6e\n",
+                         tag, rows, k_dim, q_dim, kv_dim, err_f32.max_abs, err_bf16.rel_l2);
+            std::exit(1);
+        }
+        return err_f32;
+    };
+
+    ErrStats eq = check_proj(h_wq, h_oq, q_dim, "Q");
+    ErrStats ek = check_proj(h_wk, h_ok, kv_dim, "K");
+    ErrStats ev = check_proj(h_wv, h_ov, kv_dim, "V");
+
+    if (run_bench) {
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        CUDA_CHECK(cudaEventCreate(&ev0));
+        CUDA_CHECK(cudaEventCreate(&ev1));
+        const int iters = 50;
+        CUDA_CHECK(cudaEventRecord(ev0));
+        for (int i = 0; i < iters; ++i) {
+            ES_CHECK(es_gemv_dense_bf16_qkv(d_x, d_wq, d_wk, d_wv, d_oq, d_ok, d_ov, rows, k_dim, q_dim, kv_dim, nullptr));
+        }
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        const float us = (ms * 1000.0f) / iters;
+        const int32_t total_n = q_dim + 2 * kv_dim;
+        const double bytes = ((double)total_n * (double)k_dim +
+                              (double)rows * (double)k_dim +
+                              (double)rows * (double)total_n) * 2.0;
+        const double gbps = (bytes / 1e9) / (us / 1e6);
+        std::printf("[gemv_dense_bf16_qkv R=%d K=%d Q=%d KV=%d] max_abs=(%.3e,%.3e,%.3e) latency=%.1f us (%.1f GB/s)\n",
+                    rows, k_dim, q_dim, kv_dim, eq.max_abs, ek.max_abs, ev.max_abs, us, gbps);
+        CUDA_CHECK(cudaEventDestroy(ev0));
+        CUDA_CHECK(cudaEventDestroy(ev1));
+    } else {
+        std::printf("[gemv_dense_bf16_qkv R=%d K=%d Q=%d KV=%d] max_abs=(%.3e,%.3e,%.3e) PASS\n",
+                    rows, k_dim, q_dim, kv_dim, eq.max_abs, ek.max_abs, ev.max_abs);
+    }
+
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_wq));
+    CUDA_CHECK(cudaFree(d_wk));
+    CUDA_CHECK(cudaFree(d_wv));
+    CUDA_CHECK(cudaFree(d_oq));
+    CUDA_CHECK(cudaFree(d_ok));
+    CUDA_CHECK(cudaFree(d_ov));
+}
+
+static void run_gemv_dense_bf16_gate_up_swiglu_case(
+    Xorshift32& rng, int32_t rows, int32_t k_dim, int32_t inter_dim, bool run_bench)
+{
+    std::vector<__nv_bfloat16> h_x((size_t)rows * k_dim);
+    std::vector<__nv_bfloat16> h_wg((size_t)inter_dim * k_dim);
+    std::vector<__nv_bfloat16> h_wu((size_t)inter_dim * k_dim);
+    fill_rand_bf16(h_x, rng, -0.12f, 0.12f);
+    fill_rand_bf16(h_wg, rng, -0.12f, 0.12f);
+    fill_rand_bf16(h_wu, rng, -0.12f, 0.12f);
+
+    __nv_bfloat16 *d_x = nullptr, *d_wg = nullptr, *d_wu = nullptr, *d_out = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_wg, h_wg.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_wu, h_wu.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_out, (size_t)rows * inter_dim * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wg, h_wg.data(), h_wg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wu, h_wu.data(), h_wu.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    for (int i = 0; i < 5; ++i) {
+        ES_CHECK(es_gemv_dense_bf16_gate_up_swiglu(d_x, d_wg, d_wu, d_out, rows, k_dim, inter_dim, nullptr));
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> h_out((size_t)rows * inter_dim);
+    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+    std::vector<int32_t> check_cols;
+    if (inter_dim <= 512) {
+        for (int32_t c = 0; c < inter_dim; ++c) check_cols.push_back(c);
+    } else {
+        for (int32_t c = 0; c < 32; ++c) check_cols.push_back(c);
+        for (int32_t c = 32; c < inter_dim - 32; c += 23) check_cols.push_back(c);
+        for (int32_t c = inter_dim - 32; c < inter_dim; ++c) check_cols.push_back(c);
+    }
+    std::vector<float> got_f, ref_f32, ref_bf16;
+    got_f.reserve((size_t)rows * check_cols.size());
+    ref_f32.reserve((size_t)rows * check_cols.size());
+    ref_bf16.reserve((size_t)rows * check_cols.size());
+    for (int32_t r = 0; r < rows; ++r) {
+        const __nv_bfloat16* xr = h_x.data() + (size_t)r * k_dim;
+        for (int32_t c : check_cols) {
+            float acc_g = 0.0f;
+            float acc_u = 0.0f;
+            const __nv_bfloat16* wgr = h_wg.data() + (size_t)c * k_dim;
+            const __nv_bfloat16* wur = h_wu.data() + (size_t)c * k_dim;
+            for (int32_t k = 0; k < k_dim; ++k) {
+                const float xv = bf16_to_f32(xr[k]);
+                acc_g += xv * bf16_to_f32(wgr[k]);
+                acc_u += xv * bf16_to_f32(wur[k]);
+            }
+            const float y = (acc_g / (1.0f + std::exp(-acc_g))) * acc_u;
+            got_f.push_back(bf16_to_f32(h_out[(size_t)r * inter_dim + c]));
+            ref_f32.push_back(y);
+            ref_bf16.push_back(bf16_to_f32(f32_to_bf16(y)));
+        }
+    }
+    ErrStats err_bf16 = compute_err_f32(got_f.data(), ref_bf16.data(), ref_bf16.size());
+    ErrStats err_f32 = compute_err_f32(got_f.data(), ref_f32.data(), ref_f32.size());
+
+    if (run_bench) {
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        CUDA_CHECK(cudaEventCreate(&ev0));
+        CUDA_CHECK(cudaEventCreate(&ev1));
+        const int iters = 50;
+        CUDA_CHECK(cudaEventRecord(ev0));
+        for (int i = 0; i < iters; ++i) {
+            ES_CHECK(es_gemv_dense_bf16_gate_up_swiglu(d_x, d_wg, d_wu, d_out, rows, k_dim, inter_dim, nullptr));
+        }
+        CUDA_CHECK(cudaEventRecord(ev1));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+        const float us = (ms * 1000.0f) / iters;
+        const double bytes = (2.0 * (double)inter_dim * (double)k_dim +
+                              (double)rows * (double)k_dim +
+                              (double)rows * (double)inter_dim) * 2.0;
+        const double gbps = (bytes / 1e9) / (us / 1e6);
+        std::printf("[gemv_dense_bf16_gate_up_swiglu R=%d K=%d I=%d] max_abs=%.6e rel_bf16=%.6e latency=%.1f us (%.1f GB/s)\n",
+                    rows, k_dim, inter_dim, err_f32.max_abs, err_bf16.rel_l2, us, gbps);
+        CUDA_CHECK(cudaEventDestroy(ev0));
+        CUDA_CHECK(cudaEventDestroy(ev1));
+    } else {
+        std::printf("[gemv_dense_bf16_gate_up_swiglu R=%d K=%d I=%d] max_abs=%.6e rel_bf16=%.6e PASS\n",
+                    rows, k_dim, inter_dim, err_f32.max_abs, err_bf16.rel_l2);
+    }
+
+    if (err_f32.max_abs >= 2e-2f || err_bf16.rel_l2 >= 2e-3f) {
+        std::fprintf(stderr, "FAIL: gemv_dense_bf16_gate_up_swiglu R=%d K=%d I=%d exceeded tolerance\n",
+                     rows, k_dim, inter_dim);
+        std::exit(1);
+    }
+
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_wg));
+    CUDA_CHECK(cudaFree(d_wu));
+    CUDA_CHECK(cudaFree(d_out));
+}
+
+static void test_gemv_dense_bf16_fused_workstation(Xorshift32& rng) {
+    run_gemv_dense_bf16_qkv_case(rng, 8, 2560, 2560, 512, true);
+    run_gemv_dense_bf16_qkv_case(rng, 1, 2560, 2560, 512, false);
+    run_gemv_dense_bf16_qkv_case(rng, 13, 2560, 2560, 512, false);
+    run_gemv_dense_bf16_gate_up_swiglu_case(rng, 8, 2560, 6912, true);
+    run_gemv_dense_bf16_gate_up_swiglu_case(rng, 1, 2560, 6912, false);
+    run_gemv_dense_bf16_gate_up_swiglu_case(rng, 13, 2560, 6912, false);
+}
+
 void test_bidir_sliding_attn_long_ctx_and_prefix_poison(Xorshift32& rng) {
     // 1) Prefix-hit partial ring with all 2008 non-active slots poisoned with NaN
     const int bsz = 1, block_size = 8, num_q_heads = 20, num_kv_heads = 4, head_dim = 128, ring_cap = 2048;
@@ -2364,6 +2589,7 @@ int main(int argc, char** argv) {
     test_draft_lm_head_32k_f16(rng);
     test_draft_lm_head_32k_workstation_bench(rng);
     test_gemv_dense_bf16_mr_workstation(rng);
+    test_gemv_dense_bf16_fused_workstation(rng);
     test_select_tree(rng);
     test_select_tree_f16_mapped(rng);
 

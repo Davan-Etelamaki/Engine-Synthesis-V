@@ -52,8 +52,13 @@ fn is_horiz_ws_tok(tok u32, dmap &DigitVocabMap) bool {
 	return (dmap.has_space && tok == dmap.space_tok) || dmap.code_vocab.is_pure_ws[tok]
 }
 
+fn tokens_equiv_horiz_ws(a u32, b u32, dmap &DigitVocabMap) bool {
+	ga := dmap.code_vocab.horiz_ws_group[a]
+	return ga != 0 && ga == dmap.code_vocab.horiz_ws_group[b]
+}
+
 // skeletons_match_ws_tolerant returns true when skeletons a and b are identical or differ
-// by at most 1 inserted, deleted, or substituted horizontal-whitespace token.
+// by at most 1 inserted, deleted, substituted, or fused horizontal-whitespace token.
 fn skeletons_match_ws_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
 	if a == b {
 		return true
@@ -80,7 +85,18 @@ fn skeletons_match_ws_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
 		} else if diff == -1 && is_horiz_ws_tok(b[j], dmap) {
 			j++
 			ws_edits++
-		} else if diff == 0 && is_horiz_ws_tok(a[i], dmap) && is_horiz_ws_tok(b[j], dmap) {
+		} else if diff == 1 && i + 1 < a.len && tokens_equiv_horiz_ws(a[i], b[j], dmap)
+			&& is_horiz_ws_tok(a[i + 1], dmap) {
+			i += 2
+			j++
+			ws_edits++
+		} else if diff == -1 && j + 1 < b.len && tokens_equiv_horiz_ws(a[i], b[j], dmap)
+			&& is_horiz_ws_tok(b[j + 1], dmap) {
+			i++
+			j += 2
+			ws_edits++
+		} else if diff == 0 && ((is_horiz_ws_tok(a[i], dmap) && is_horiz_ws_tok(b[j], dmap))
+			|| tokens_equiv_horiz_ws(a[i], b[j], dmap)) {
 			i++
 			j++
 			ws_edits++
@@ -287,7 +303,7 @@ fn line_closing_tag_kind(line []u32, dmap &DigitVocabMap) u8 {
 // with dy != 0, returning (y0, dy, true) when every element matches.
 fn match_outer_grid_series(u []i64, w int, phase int) (i64, i64, bool) {
 	first_wrap := w - phase
-	if first_wrap <= 0 || first_wrap > u.len - 2 {
+	if first_wrap <= 0 || first_wrap >= u.len {
 		return 0, 0, false
 	}
 	y0 := u[0]
@@ -307,11 +323,17 @@ fn match_outer_grid_series(u []i64, w int, phase int) (i64, i64, bool) {
 // with dx != 0, returning (x0, dx, true) when every element matches.
 fn match_inner_grid_series(v []i64, w int, phase int) (i64, i64, bool) {
 	first_wrap := w - phase
-	if first_wrap <= 0 || first_wrap > v.len - 2 {
+	if first_wrap <= 0 || first_wrap >= v.len {
 		return 0, 0, false
 	}
 	x0 := v[first_wrap]
-	dx := v[first_wrap + 1] - x0
+	dx := if first_wrap + 1 < v.len {
+		v[first_wrap + 1] - x0
+	} else if phase == 0 && first_wrap >= 3 && v[0] == x0 {
+		v[1] - v[0]
+	} else {
+		return 0, 0, false
+	}
 	if dx == 0 {
 		return 0, 0, false
 	}
@@ -325,7 +347,8 @@ fn match_inner_grid_series(v []i64, w int, phase int) (i64, i64, bool) {
 
 // detect_2d_grid_geometry searches numeric slot series for a 2D nested-loop (row, col)
 // progression with row width w in 2..32 and arbitrary starting phase in 0..w-1.
-// Locks on as soon as element w wraps and element w+1 confirms (x0 + dx, y0 + dy).
+// Locks on immediately at element w when phase==0 and row 0 has >=3 linear points, or at
+// element w+1 for arbitrary phase.
 fn detect_2d_grid_geometry(series [][]i64) (int, int, bool) {
 	if series.len < 2 || series[0].len < tpl_grid_min_w + 2 {
 		return 0, 0, false
@@ -339,7 +362,24 @@ fn detect_2d_grid_geometry(series [][]i64) (int, int, bool) {
 				break
 			}
 		}
-		if first_wrap < 1 || first_wrap > n - 2 {
+		if first_wrap < 1 || first_wrap >= n {
+			continue
+		}
+		if first_wrap == n - 1 {
+			if first_wrap >= 3 && first_wrap <= tpl_grid_max_w {
+				_, _, outer_ok := match_outer_grid_series(u, first_wrap, 0)
+				if outer_ok {
+					for s_in, v in series {
+						if s_in == s_out {
+							continue
+						}
+						_, _, inner_ok := match_inner_grid_series(v, first_wrap, 0)
+						if inner_ok {
+							return first_wrap, 0, true
+						}
+					}
+				}
+			}
 			continue
 		}
 		mut second_wrap := -1

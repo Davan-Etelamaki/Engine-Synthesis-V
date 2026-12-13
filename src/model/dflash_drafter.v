@@ -943,17 +943,10 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 		// Q/K/V projections + bidirectional sliding attention
 		if lw.q_proj_w != unsafe { nil } && lw.k_proj_w != unsafe { nil }
 			&& lw.v_proj_w != unsafe { nil } && lw.o_proj_w != unsafe { nil } {
-			rc_q := cuda.gemv_dense(attn_in, lw.q_proj_w, d.q_buf, total_rows, h, q_dim, 1, stream)
-			if rc_q != 0 {
-				return error('dflash layer ${li} q_proj failed: rc=${rc_q}')
-			}
-			rc_k := cuda.gemv_dense(attn_in, lw.k_proj_w, d.k_buf, total_rows, h, kv_dim, 1, stream)
-			if rc_k != 0 {
-				return error('dflash layer ${li} k_proj failed: rc=${rc_k}')
-			}
-			rc_v := cuda.gemv_dense(attn_in, lw.v_proj_w, d.v_buf, total_rows, h, kv_dim, 1, stream)
-			if rc_v != 0 {
-				return error('dflash layer ${li} v_proj failed: rc=${rc_v}')
+			rc_qkv := cuda.gemv_dense_bf16_qkv(attn_in, lw.q_proj_w, lw.k_proj_w, lw.v_proj_w,
+				d.q_buf, d.k_buf, d.v_buf, total_rows, h, q_dim, kv_dim, stream)
+			if rc_qkv != 0 {
+				return error('dflash layer ${li} qkv_proj failed: rc=${rc_qkv}')
 			}
 			kr := if li < d.k_ring.len { d.k_ring[li] } else { unsafe { nil } }
 			vr := if li < d.v_ring.len { d.v_ring[li] } else { unsafe { nil } }
@@ -1008,20 +1001,16 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 		// SwiGLU MLP + causal output conv (side=1) + BF16 residual add
 		if lw.gate_proj_w != unsafe { nil } && lw.up_proj_w != unsafe { nil }
 			&& lw.down_proj_w != unsafe { nil } {
-			rc_g := cuda.gemv_dense(mlp_in, lw.gate_proj_w, d.mlp_gate_buf, total_rows, h, inter,
-				1, stream)
-			if rc_g != 0 {
-				return error('dflash layer ${li} gate_proj failed: rc=${rc_g}')
-			}
-			rc_u := cuda.gemv_dense(mlp_in, lw.up_proj_w, d.mlp_up_buf, total_rows, h, inter, 1,
-				stream)
-			if rc_u != 0 {
-				return error('dflash layer ${li} up_proj failed: rc=${rc_u}')
-			}
-			rc_s := cuda.dflash2_swiglu_bf16(d.mlp_gate_buf, d.mlp_up_buf, d.mlp_gate_buf,
-				total_rows, inter, stream)
-			if rc_s != 0 {
-				return error('dflash layer ${li} swiglu_bf16 failed: rc=${rc_s}')
+			if cuda.gemv_dense_bf16_gate_up_swiglu(mlp_in, lw.gate_proj_w, lw.up_proj_w,
+				d.mlp_gate_buf, total_rows, h, inter, stream) != 0 {
+				if cuda.gemv_dense(mlp_in, lw.gate_proj_w, d.mlp_gate_buf, total_rows, h, inter,
+					1, stream) != 0
+					|| cuda.gemv_dense(mlp_in, lw.up_proj_w, d.mlp_up_buf, total_rows, h, inter,
+					1, stream) != 0
+					|| cuda.dflash2_swiglu_bf16(d.mlp_gate_buf, d.mlp_up_buf, d.mlp_gate_buf,
+					total_rows, inter, stream) != 0 {
+					return error('dflash layer ${li} gate_up_swiglu failed')
+				}
 			}
 			rc_d := cuda.gemv_dense(d.mlp_gate_buf, lw.down_proj_w, d.mlp_out_buf, total_rows,
 				inter, h, 1, stream)

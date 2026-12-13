@@ -102,6 +102,32 @@ es_status_t es_gemv_dense_dual(
     int32_t k,
     es_stream_t stream);
 
+/* Fused BF16 Q+K+V projection GEMM: partitions q_dim + 2*kv_dim across one launch. */
+es_status_t es_gemv_dense_bf16_qkv(
+    const void* x,
+    const void* wq,
+    const void* wk,
+    const void* wv,
+    void* out_q,
+    void* out_k,
+    void* out_v,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t q_dim,
+    int32_t kv_dim,
+    es_stream_t stream);
+
+/* Fused BF16 gate_proj + up_proj + silu(gate)*up GEMM in one launch. */
+es_status_t es_gemv_dense_bf16_gate_up_swiglu(
+    const void* x,
+    const void* wg,
+    const void* wu,
+    void* out_bf16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t inter_dim,
+    es_stream_t stream);
+
 /* Fused Q+Gate/K/V EXL3 Hadamard GEMV with on-the-fly Q/Gate de-interleave. */
 es_status_t es_gemv_exl3_had_qkv_deinterleave(
     const void* x_f16,

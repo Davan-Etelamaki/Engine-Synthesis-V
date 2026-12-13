@@ -3406,3 +3406,23 @@ es_status_t es_gr_apply_down_up_int8_f16inj_f32(
     (void)rows; (void)hidden_dim; (void)hc_mult; (void)lowrank; (void)stream;
     return ES_ERR_UNSUPPORTED;
 }
+
+es_status_t es_gemv_dense_bf16_qkv(
+    const void* x, const void* wq, const void* wk, const void* wv,
+    void* out_q, void* out_k, void* out_v,
+    int32_t rows, int32_t k_dim, int32_t q_dim, int32_t kv_dim,
+    es_stream_t stream) {
+    (void)x; (void)wq; (void)wk; (void)wv;
+    (void)out_q; (void)out_k; (void)out_v;
+    (void)rows; (void)k_dim; (void)q_dim; (void)kv_dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
+es_status_t es_gemv_dense_bf16_gate_up_swiglu(
+    const void* x, const void* wg, const void* wu, void* out_bf16,
+    int32_t rows, int32_t k_dim, int32_t inter_dim,
+    es_stream_t stream) {
+    (void)x; (void)wg; (void)wu; (void)out_bf16;
+    (void)rows; (void)k_dim; (void)inter_dim; (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}

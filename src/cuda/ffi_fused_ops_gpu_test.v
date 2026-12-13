@@ -417,3 +417,39 @@ fn test_fused_cumulant_ssmax_and_trie_kernels_gpu() {
 	assert cumulant_hull_attn_f16(d_lq, d_lkr, d_lvr, d_lkm, d_lvm, unsafe { &f32(d_lkv) }, unsafe { &f32(d_lneff) }, unsafe { &u8(d_lexcl) }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, d_lout, unsafe { &f32(d_lps) }, 1, 4, 2, 2, 2, 32, f32(0.1767767), f32(1.0), f32(10.0), s) == es_ok
 	assert stream_synchronize(s) == 0
 }
+
+fn test_fused_bf16_qkv_and_gate_up_swiglu_gpu() {
+	assert is_cuda_enabled()
+	s := Stream(unsafe { nil })
+
+	// 21. es_gemv_dense_bf16_qkv (R=8, K=64, Q=64, KV=32)
+	d_x := fo_alloc_zero(8 * 64 * 2)
+	d_wq := fo_alloc_zero(64 * 64 * 2)
+	d_wk := fo_alloc_zero(32 * 64 * 2)
+	d_wv := fo_alloc_zero(32 * 64 * 2)
+	d_oq := fo_alloc_zero(8 * 64 * 2)
+	d_ok := fo_alloc_zero(8 * 32 * 2)
+	d_ov := fo_alloc_zero(8 * 32 * 2)
+	defer {
+		free_device(d_x)
+		free_device(d_wq)
+		free_device(d_wk)
+		free_device(d_wv)
+		free_device(d_oq)
+		free_device(d_ok)
+		free_device(d_ov)
+	}
+	assert gemv_dense_bf16_qkv(d_x, d_wq, d_wk, d_wv, d_oq, d_ok, d_ov, 8, 64, 64, 32, s) == es_ok
+
+	// 22. es_gemv_dense_bf16_gate_up_swiglu (R=8, K=64, I=64)
+	d_wg := fo_alloc_zero(64 * 64 * 2)
+	d_wu := fo_alloc_zero(64 * 64 * 2)
+	d_osw := fo_alloc_zero(8 * 64 * 2)
+	defer {
+		free_device(d_wg)
+		free_device(d_wu)
+		free_device(d_osw)
+	}
+	assert gemv_dense_bf16_gate_up_swiglu(d_x, d_wg, d_wu, d_osw, 8, 64, 64, s) == es_ok
+	assert stream_synchronize(s) == 0
+}

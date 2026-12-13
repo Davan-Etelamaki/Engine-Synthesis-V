@@ -16,6 +16,7 @@ struct CodeVocabMap {
 	is_comma_or_tab map[u32]bool
 	flat_hdr_kind   map[u32]u8
 	ends_with_hash  map[u32]bool
+	horiz_ws_group  map[u32]u32
 	creative        CreativeVocabMap
 	ready           bool
 }
@@ -46,6 +47,8 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 	mut is_comma_or_tab := map[u32]bool{}
 	mut flat_hdr_kind := map[u32]u8{}
 	mut ends_with_hash := map[u32]bool{}
+	mut horiz_ws_group := map[u32]u32{}
+	mut ws_core_first := map[string]u32{}
 
 	for id_i, s in vocab_strs {
 		if s.len == 0 {
@@ -100,6 +103,15 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 			tok_lead_ws[tid] = lead_ws
 		}
 		t := s[lo..hi]
+		if !has_trail_nl && t.len <= 16 {
+			if prev_tid := ws_core_first[t] {
+				gid := prev_tid + 1
+				horiz_ws_group[prev_tid] = gid
+				horiz_ws_group[tid] = gid
+			} else {
+				ws_core_first[t] = tid
+			}
+		}
 		ck := classify_code_close_tok(t)
 		if ck != 0 {
 			close_tok_kind[tid] = ck
@@ -131,6 +143,7 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 		is_comma_or_tab: is_comma_or_tab
 		flat_hdr_kind:   flat_hdr_kind
 		ends_with_hash:  ends_with_hash
+		horiz_ws_group:  horiz_ws_group
 		creative:        build_creative_vocab_map(vocab_strs)
 		ready:           true
 	}
@@ -769,7 +782,16 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 		for ci in 0 .. k {
 			s_vals << chrono[ci].slots.vals[s]
 		}
-		p_vals, ok, nc := predict_series_i64(s_vals, tpl_max_future_periods, 1000)
+		mut p_vals, mut ok, mut nc := predict_series_i64(s_vals, tpl_max_future_periods, 1000)
+		if !ok && s_vals.len >= 4 {
+			for trim := 1; s_vals.len - trim >= 3; trim++ {
+				pr := predict_poly_progression(s_vals[trim..], tpl_max_future_periods)
+				if pr.detected && pr.degree <= 1 {
+					p_vals, ok, nc = pr.predictions, true, pr.degree > 0
+					break
+				}
+			}
+		}
 		if ok {
 			slot_preds[s], slot_ok[s] = p_vals, true
 			if nc {
@@ -793,7 +815,16 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 		for ci in 0 .. k {
 			f_vals << chrono[ci].slots.float_vals[fs] * pow10_i64(max_fd - chrono[ci].slots.float_fracs[fs])
 		}
-		p_vals, ok, nc := predict_series_i64(f_vals, tpl_max_future_periods, i64(1000) * pow10_i64(max_fd))
+		mut p_vals, mut ok, mut nc := predict_series_i64(f_vals, tpl_max_future_periods, i64(1000) * pow10_i64(max_fd))
+		if !ok && f_vals.len >= 4 {
+			for trim := 1; f_vals.len - trim >= 3; trim++ {
+				pr := predict_poly_progression(f_vals[trim..], tpl_max_future_periods)
+				if pr.detected && pr.degree <= 1 {
+					p_vals, ok, nc = pr.predictions, true, pr.degree > 0
+					break
+				}
+			}
+		}
 		if ok {
 			float_preds[fs], float_ok[fs] = p_vals, true
 			if nc {

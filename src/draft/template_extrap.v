@@ -243,14 +243,15 @@ pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap 
 	}
 	tpl_agree := leading_match_len(tp.draft, mtp_cand)
 	sam_agree := if used_replay { leading_match_len(replay_draft, mtp_cand) } else { 0 }
+	streak_ok := te.streak >= 1 && (mtp_cand.len == 0 || tpl_agree >= 1 || tp.matched_periods >= 3)
 	ok := if !used_replay {
-		te.streak >= 1
+		streak_ok
 			|| (mtp_cand.len >= 1 && tpl_agree >= 1
 				&& (tp.matched_periods >= 3 || mtp_cand.len < 2 || tpl_agree >= 2))
 			|| (mtp_cand.len == 0 && tp.matched_periods >= 3)
 	} else {
 		tp.has_nonconst_slot && full_copy_streak < 2
-			&& (te.streak >= 1 || (mtp_cand.len >= 2 && tpl_agree > sam_agree && tpl_agree >= 2))
+			&& (streak_ok || (mtp_cand.len >= 2 && tpl_agree > sam_agree && tpl_agree >= 2))
 	}
 	if !ok {
 		return []u32{}
@@ -268,7 +269,7 @@ pub fn (mut te TemplateExtrapolator) observe(proposed int, accepted int, max_tok
 	if accepted >= 4 && accepted * 5 >= proposed * 3 {
 		te.streak++
 		te.cap = fast_template_ramp_width(te.cap, max_tokens)
-	} else if accepted < 4 || accepted * 5 < proposed * 2 {
+	} else if accepted < 63 && (accepted < 4 || accepted * 5 < proposed * 2) {
 		te.streak = 0
 		te.cap = 63
 	}
@@ -1412,6 +1413,13 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	lines, cur_partial := split_trailing_lines(tokens, dmap)
 	nl_prop := evaluate_chunks_with_grid(lines, cur_partial, dmap, eff_cap, false)
 	if nl_prop.draft.len >= 6 {
+		if nl_prop.period_len >= 2 && nl_prop.matched_periods == 2 {
+			cyc_prop := evaluate_code_blocks(tokens, lines, cur_partial, dmap, eff_cap)
+			if cyc_prop.source == 'template' && cyc_prop.period_len == 1
+				&& cyc_prop.matched_periods >= 4 && cyc_prop.draft.len >= 6 {
+				return cyc_prop
+			}
+		}
 		return nl_prop
 	}
 	ml_prop := evaluate_multiline_blocks(lines, cur_partial, dmap, eff_cap)
@@ -1444,7 +1452,7 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	if code_prop.draft.len >= 4 {
 		return code_prop
 	}
-	creative_prop := evaluate_creative_blocks(lines, cur_partial, dmap, eff_cap)
+	creative_prop := evaluate_creative_blocks(tokens, lines, cur_partial, dmap, eff_cap)
 	if creative_prop.draft.len >= 4 {
 		return creative_prop
 	}

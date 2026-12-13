@@ -31,7 +31,7 @@ void exl3_gemv_fast_wide_argmax_kernel(
         constexpr int TILE_U32 = 8 * bits;
         if ((warp << 4) < k_dim && nt_base < ntiles) {
             const uint32_t* bp0 = B32 + ((size_t)warp * (size_t)ntiles + (size_t)nt_base) * (size_t)TILE_U32;
-            const uint32_t* pf_ptr = bp0 + (lane & 31);
+            const uint32_t* pf_ptr = bp0 + lane;
             asm volatile("prefetch.global.L1 [%0];\n" :: "l"(pf_ptr));
         }
     }
@@ -74,15 +74,23 @@ void exl3_gemv_fast_wide_argmax_kernel(
     }
 }
 
-__global__ __launch_bounds__(256)
+__device__ __forceinline__ uint64_t exl3_argmax_pack_key(float v, int32_t idx) {
+    if (idx < 0) return 0ull;
+    if (isnan(v)) v = -INFINITY;
+    uint32_t u = __float_as_uint(v);
+    uint32_t mask = -int32_t(u >> 31) | 0x80000000u;
+    uint32_t ord = u ^ mask;
+    return ((uint64_t)ord << 32) | (uint64_t)(0xFFFFFFFFu - (uint32_t)idx);
+}
+
+__global__ __launch_bounds__(256, 1)
 void exl3_argmax_stage2_kernel(
     const float* __restrict__ block_vals,
     const int32_t* __restrict__ block_idxs,
     int32_t num_blocks,
     int32_t* __restrict__ d_out_tok)
 {
-    __shared__ float sh_v[8];
-    __shared__ int32_t sh_i[8];
+    __shared__ uint64_t sh_key[8];
     const int tid = (int)threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -93,63 +101,52 @@ void exl3_argmax_stage2_kernel(
 
     es_internal::es_pdl_wait();
 
-    float best_v = -INFINITY;
-    int32_t best_i = -1;
-    auto update_best = [&](float v, int32_t idx) __attribute__((always_inline)) {
-        if (isnan(v)) v = -INFINITY;
-        if (v > best_v || (v == best_v && idx >= 0 && (best_i < 0 || idx < best_i))) {
-            best_v = v;
-            best_i = idx;
-        }
-    };
+    uint64_t best = 0ull;
     if (vec4_ok) {
         const float4* v4_ptr = reinterpret_cast<const float4*>(block_vals);
         const int4* i4_ptr = reinterpret_cast<const int4*>(block_idxs);
+        #pragma unroll 2
         for (int i = tid; i < n4; i += 256) {
             float4 vv = __ldg(v4_ptr + i);
             int4 ii = __ldg(i4_ptr + i);
-            update_best(vv.x, ii.x);
-            update_best(vv.y, ii.y);
-            update_best(vv.z, ii.z);
-            update_best(vv.w, ii.w);
+            uint64_t k0 = exl3_argmax_pack_key(vv.x, ii.x);
+            uint64_t k1 = exl3_argmax_pack_key(vv.y, ii.y);
+            uint64_t k2 = exl3_argmax_pack_key(vv.z, ii.z);
+            uint64_t k3 = exl3_argmax_pack_key(vv.w, ii.w);
+            uint64_t m01 = (k0 > k1) ? k0 : k1;
+            uint64_t m23 = (k2 > k3) ? k2 : k3;
+            uint64_t m = (m01 > m23) ? m01 : m23;
+            if (m > best) best = m;
         }
         for (int i = (n4 << 2) + tid; i < num_blocks; i += 256) {
-            update_best(__ldg(block_vals + i), __ldg(block_idxs + i));
+            uint64_t k = exl3_argmax_pack_key(__ldg(block_vals + i), __ldg(block_idxs + i));
+            if (k > best) best = k;
         }
     } else {
         for (int i = tid; i < num_blocks; i += 256) {
-            update_best(__ldg(block_vals + i), __ldg(block_idxs + i));
+            uint64_t k = exl3_argmax_pack_key(__ldg(block_vals + i), __ldg(block_idxs + i));
+            if (k > best) best = k;
         }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
-        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-        if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
-            best_v = ov;
-            best_i = oi;
-        }
+        uint64_t ok = __shfl_xor_sync(0xffffffffu, best, off);
+        if (ok > best) best = ok;
     }
     if (lane == 0) {
-        sh_v[warp] = best_v;
-        sh_i[warp] = best_i;
+        sh_key[warp] = best;
     }
     __syncthreads();
 
     if (warp == 0) {
-        float v = (lane < 8) ? sh_v[lane] : -INFINITY;
-        int32_t idx = (lane < 8) ? sh_i[lane] : -1;
+        uint64_t k = (lane < 8) ? sh_key[lane] : 0ull;
         #pragma unroll
         for (int off = 4; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, v, off);
-            int32_t oi = __shfl_xor_sync(0xffffffffu, idx, off);
-            if (ov > v || (ov == v && oi >= 0 && (idx < 0 || oi < idx))) {
-                v = ov;
-                idx = oi;
-            }
+            uint64_t ok = __shfl_xor_sync(0xffffffffu, k, off);
+            if (ok > k) k = ok;
         }
         if (lane == 0) {
-            d_out_tok[0] = (idx >= 0) ? idx : 0;
+            d_out_tok[0] = (k != 0ull) ? (int32_t)(0xFFFFFFFFu - (uint32_t)k) : 0;
         }
         es_internal::es_pdl_trigger_warp();
     }
