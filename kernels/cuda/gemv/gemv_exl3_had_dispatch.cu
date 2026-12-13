@@ -38,6 +38,17 @@ cudaError_t launch_exl3_row_pow2_prescale(
 cudaError_t launch_exl3_row_pow2_unscale(
     half* y, const int32_t* d_row_exp,
     int32_t rows, int32_t n_dim, cudaStream_t stream);
+
+cudaError_t es_had128_tc_mma_f16_pdl(
+    bool pre_scale,
+    bool post_scale,
+    bool use_pdl,
+    const half* x,
+    half* y,
+    const half* scale_ptr,
+    int32_t rows,
+    int32_t cols,
+    cudaStream_t stream);
 }  // namespace es_internal
 
 namespace {
@@ -55,12 +66,10 @@ static cudaError_t dispatch_had128(
     int32_t dim,
     cudaStream_t stream)
 {
-    if (rows >= 16 && !use_pdl && (dim & 127) == 0) {
-        const half* pre_p = pre_scale ? scale_ptr : nullptr;
-        const half* post_p = post_scale ? scale_ptr : nullptr;
-        es_status_t st = es_had128_tc_mma_f16(
-            input_ptr, output_ptr, pre_p, post_p, rows, dim, 1.0f, (es_stream_t)stream);
-        return (st == ES_OK) ? cudaSuccess : cudaErrorUnknown;
+    if (rows >= 2 && (dim & 127) == 0 && (pre_scale != post_scale)) {
+        return es_internal::es_had128_tc_mma_f16_pdl(
+            pre_scale, post_scale, use_pdl,
+            input_ptr, output_ptr, scale_ptr, rows, dim, stream);
     }
     return es_internal::es_exl3_launch_had128(
         pre_scale, post_scale, use_w4, use_pdl,
@@ -229,7 +238,7 @@ es_status_t es_gemv_exl3_had(
         if (suh != nullptr && (size_t)rows * (size_t)k_dim <= es_internal::HAD_X_SCRATCH_CAP) {
             half* d_had_x = es_internal::get_had_x_scratch();
             if (d_had_x) {
-                if (es_internal::es_exl3_launch_had128(
+                if (dispatch_had128(
                         true, false, false, true,
                         (const half*)x, d_had_x, (const half*)suh, r_scale,
                         rows, k_dim, cu_stream) != cudaSuccess) {
@@ -260,7 +269,7 @@ es_status_t es_gemv_exl3_had(
         if (n_dim >= 32768 && suh != nullptr && (size_t)rows * (size_t)k_dim <= es_internal::HAD_X_SCRATCH_CAP) {
             half* d_had_x = es_internal::get_had_x_scratch();
             if (d_had_x) {
-                if (es_internal::es_exl3_launch_had128(
+                if (dispatch_had128(
                         true, false, false, true,
                         (const half*)x, d_had_x, (const half*)suh, r_scale,
                         rows, k_dim, cu_stream) != cudaSuccess) {
@@ -369,7 +378,7 @@ es_status_t es_gemv_exl3_had(
         if (err != cudaSuccess) return ES_ERR_CUDA;
 
         if (svh && !svh_fused) {
-            if (es_internal::es_exl3_launch_had128(
+            if (dispatch_had128(
                     false, true, false, true,
                     (const half*)y, (half*)y, (const half*)svh, r_scale,
                     rows, n_dim, cu_stream) != cudaSuccess) {

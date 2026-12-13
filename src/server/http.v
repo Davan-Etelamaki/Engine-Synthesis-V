@@ -1042,24 +1042,14 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 			if st.has_gbnf && !st.trigger_init_done {
 				st.trigger_init_done = true
-				if st.has_think_ctrl && st.think_ctrl.in_thinking {
+				if (st.has_think_ctrl && st.think_ctrl.in_thinking) || st.in_think {
 					mut trig_seq := []int{}
-					if tk := tok_opt {
-						for tid in tk.encode_readonly('</think>') {
-							trig_seq << int(tid)
-						}
-					}
+					if tk := tok_opt { for tid in tk.encode_readonly('</think>') { trig_seq << int(tid) } }
 					if trig_seq.len > 0 {
-						if tfsm := cognition.new_trigger_grammar_fsm(trig_seq) {
-							st.trigger_fsm = tfsm
-							st.has_trigger_fsm = true
-						}
+						if tfsm := cognition.new_trigger_grammar_fsm(trig_seq) { st.trigger_fsm, st.has_trigger_fsm = tfsm, true }
 					}
 				}
-				if !st.has_trigger_fsm {
-					st.trigger_fsm = cognition.new_trigger_grammar_always()
-					st.has_trigger_fsm = true
-				}
+				if !st.has_trigger_fsm { st.trigger_fsm, st.has_trigger_fsm = cognition.new_trigger_grammar_always(), true }
 			}
 			gbnf_engaged := st.has_gbnf && (!st.has_trigger_fsm || st.trigger_fsm.is_engaged())
 			gbnf_forced := if !inp.is_prefill && gbnf_engaged && vocab_trie.nodes.len > 0 {
@@ -1365,7 +1355,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 			}
 			if model.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry,
 				is_first_prefill || inp.is_prefill, eff_draft_tokens.len, inp.draft_parents.len, inp.loop_passes,
-				st.want_logprobs, st.logit_bias.len, st.has_gbnf, st.params.temperature, eff_temp,
+				st.want_logprobs, st.logit_bias.len, gbnf_engaged, st.params.temperature, eff_temp,
 				st.params.repetition_penalty, st.params.presence_penalty, st.params.frequency_penalty,
 				st.has_think_ctrl, st.think_ctrl.in_thinking, st.think_ctrl.budget_tokens, st.think_ctrl.think_tokens, batch_toks.len) {
 				raw_acc, raw_bonus, _ := mdl.verify_dflash_tree_step(inp.gdn_slot, batch_toks[0], eff_draft_tokens, inp.draft_parents, start_pos, block_table, is_dry)!
@@ -1373,9 +1363,14 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				st.kv_synced_len = inp.prefix.len + acc_tree.len
 				mut extra_tree := []u32{}
 				if !stop_tree && observe_step_guards(mut st, acc_tree, acc_tree.len, bonus_tree, f32(0.0), false, tok_opt, mut extra_tree) { stop_tree = true }
+				if st.has_gbnf && !stop_tree && st.has_trigger_fsm {
+					if !advance_trigger_grammar_with_spec(mut st.trigger_fsm, &st.gbnf_grammar, mut st.gbnf_state, mut st.gbnf_state_history, mut st.gbnf_pending_toks, mut st.gbnf_utf8_buf, acc_tree, acc_tree.len, bonus_tree, tok_opt) { stop_tree = true }
+					if !stop_tree && st.trigger_fsm.is_engaged() && st.gbnf_grammar.is_complete(st.gbnf_state) { stop_tree = true }
+				}
 				st.decoded_tokens += acc_tree.len + 1
 				mut tree_mtp_toks, mut tree_mtp_parents := []u32{}, []i32{}
-				if !stop_tree && extra_tree.len == 0 && !inp.skip_mtp && cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
+				gbnf_engaged_tree := st.has_gbnf && (!st.has_trigger_fsm || st.trigger_fsm.is_engaged())
+				if !stop_tree && !gbnf_engaged_tree && extra_tree.len == 0 && !inp.skip_mtp && cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 					if tr := mdl.propose_dflash2_tree(i32(bonus_tree), i32(inp.gdn_slot), i32(st.kv_synced_len), i32(st.kv_synced_len), 15, 4) {
 						if tr.tokens.len > 1 { tree_mtp_toks, tree_mtp_parents = tr.tokens[1..].clone(), tr.parents[1..].clone() }
 					}
@@ -1779,8 +1774,9 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 				if cfg.draft_mode == 'dflash' && mdl.dflash_ready() {
 					max_df := if mdl.dflash.cfg.block_size > 1 { 2 * (mdl.dflash.cfg.block_size - 1) } else { 14 }
 					df_cap := if cfg.draft_mode == 'dflash' || cfg.draft_tokens >= max_df || cfg.draft_tokens <= 0 { max_df } else { cfg.draft_tokens }
+					gbnf_engaged_post := st.has_gbnf && (!st.has_trigger_fsm || st.trigger_fsm.is_engaged())
 					if model.should_dispatch_dflash_tree_verify(cfg.spec_tree_enabled, cfg.kv_codec, is_dry, false,
-						2, 2, 1, st.want_logprobs, st.logit_bias.len, st.has_gbnf, st.params.temperature, eff_temp,
+						2, 2, 1, st.want_logprobs, st.logit_bias.len, gbnf_engaged_post, st.params.temperature, eff_temp,
 						st.params.repetition_penalty, st.params.presence_penalty, st.params.frequency_penalty,
 						st.has_think_ctrl, st.think_ctrl.in_thinking, st.think_ctrl.budget_tokens, st.think_ctrl.think_tokens, 1) {
 						if tree_res := mdl.propose_dflash2_tree(i32(next_tok), i32(inp.gdn_slot), i32(st.kv_synced_len), i32(st.kv_synced_len), 15, 4) {

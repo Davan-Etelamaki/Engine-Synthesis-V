@@ -1,6 +1,7 @@
 module server
 
 import cognition
+import model
 import tokenizer
 
 fn make_guard_test_tokenizer() tokenizer.BpeTokenizer {
@@ -131,4 +132,49 @@ fn test_grammar_speculation_filter_and_forced_run_32() {
 
 	kept := filter_draft_tokens_by_grammar(&g, st0, [u32(0), 1, 2, 5, 4], vocab)
 	assert kept == [u32(0), 1, 2]
+}
+
+fn test_trigger_grammar_fsm_spec_straddle_and_tree_verify_lift() {
+	tok := make_guard_test_tokenizer()
+	tok_opt := ?tokenizer.BpeTokenizer(tok)
+	close_think_id := tok.added_tokens['</think>']
+	g := cognition.parse_gbnf('root ::= "{" "\\"ok\\"" ":" "1" "}"') or {
+		assert false, 'parse_gbnf failed: ${err}'
+		return
+	}
+	mut tfsm := cognition.new_trigger_grammar_fsm([int(close_think_id)]) or {
+		assert false, 'new_trigger_grammar_fsm failed: ${err}'
+		return
+	}
+	mut g_state := g.new_state()
+	mut state_hist := []cognition.GbnfState{}
+	mut pending := []u32{}
+	mut utf8_buf := []u8{}
+
+	// Before </think>, trigger grammar is not engaged so tree verify is NOT hard-disabled.
+	assert !tfsm.is_engaged()
+	assert model.should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, tfsm.is_engaged(), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0), true, true, 128,
+		10, 5)
+
+	// Speculative draft proposes [a, </think>, {"], only 1 accepted ('a'), bonus is 'b':
+	// rollback must unwind </think> and {" so grammar remains unengaged with 0 grammar tokens fed.
+	ok1 := advance_trigger_grammar_with_spec(mut tfsm, &g, mut g_state, mut state_hist, mut pending,
+		mut utf8_buf, [u32(1), close_think_id, u32(9)], 1, u32(2), tok_opt)
+	assert ok1
+	assert !tfsm.is_engaged()
+	assert tfsm.grammar_tokens_fed == 0
+
+	// Now accept </think> + '{"' + 'ok' + '":' + '1' with bonus '}': grammar engages and completes.
+	ok2 := advance_trigger_grammar_with_spec(mut tfsm, &g, mut g_state, mut state_hist, mut pending,
+		mut utf8_buf, [close_think_id, u32(9), u32(10), u32(11), u32(12)], 5, u32(13), tok_opt)
+	assert ok2
+	assert tfsm.is_engaged()
+	assert tfsm.grammar_tokens_fed == 5
+	assert g.is_complete(g_state)
+
+	// Once engaged, tree verify sees gbnf_engaged = true and defers to grammar-filtered decode.
+	assert !model.should_dispatch_dflash_tree_verify(true, 'nvfp4', false, false, 4, 4, 1, false,
+		0, tfsm.is_engaged(), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0), true, false, 128,
+		10, 5)
 }

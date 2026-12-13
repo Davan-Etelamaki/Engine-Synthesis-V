@@ -1,4 +1,5 @@
 #include "es_kernels/gemv.h"
+#include "common/es_pdl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -85,6 +86,7 @@ __device__ __forceinline__ void had128_extract_b_frag(
 }
 #endif
 
+template <bool HAS_PRE, bool HAS_POST, bool USE_PDL>
 __global__ __launch_bounds__(128)
 void had128_tc_mma_f16_kernel(
     const half* __restrict__ x,
@@ -99,7 +101,7 @@ void had128_tc_mma_f16_kernel(
     const int32_t total_blocks = rows * blocks_per_row;
     const int32_t warp_global = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int32_t blk0 = warp_global << 1;
-    if (blk0 >= total_blocks) return;
+    const bool active = (blk0 < total_blocks);
     const int32_t blk1 = blk0 + 1;
     const bool has_blk1 = (blk1 < total_blocks);
 
@@ -111,139 +113,116 @@ void had128_tc_mma_f16_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ alignas(16) half sh_out[4][128];
 
-    const int32_t row0 = blk0 / blocks_per_row;
-    const int32_t cbase0 = (blk0 - row0 * blocks_per_row) << 7;
-    const int64_t off0 = (int64_t)row0 * cols + cbase0;
+    if (active) {
+        const int32_t row0 = blk0 / blocks_per_row;
+        const int32_t cbase0 = (blk0 - row0 * blocks_per_row) << 7;
+        const int64_t off0 = (int64_t)row0 * cols + cbase0;
 
-    int32_t row1 = 0;
-    int32_t cbase1 = 0;
-    int64_t off1 = 0;
-    if (has_blk1) {
-        row1 = blk1 / blocks_per_row;
-        cbase1 = (blk1 - row1 * blocks_per_row) << 7;
-        off1 = (int64_t)row1 * cols + cbase1;
-    }
+        int32_t row1 = row0;
+        int32_t cbase1 = cbase0 + 128;
+        if (cbase1 == cols) {
+            cbase1 = 0;
+            ++row1;
+        }
+        const int64_t off1 = (int64_t)row1 * cols + cbase1;
 
-    const bool aligned16 =
-        (((uintptr_t)x & 15u) == 0u) && (((uintptr_t)y & 15u) == 0u) &&
-        (pre_scale == nullptr || (((uintptr_t)pre_scale & 15u) == 0u)) &&
-        (post_scale == nullptr || (((uintptr_t)post_scale & 15u) == 0u));
+        const bool aligned16 =
+            (((uintptr_t)x & 15u) == 0u) && (((uintptr_t)y & 15u) == 0u) &&
+            (!HAS_PRE || (((uintptr_t)pre_scale & 15u) == 0u)) &&
+            (!HAS_POST || (((uintptr_t)post_scale & 15u) == 0u));
 
-    uint32_t b0_0 = 0u, b1_0 = 0u;
-    uint32_t b0_1 = 0u, b1_1 = 0u;
-    if (aligned16) {
-        uint4 q = make_uint4(0u, 0u, 0u, 0u);
-        if (lane < 16) {
-            q = had128_load_u4_scaled(x + off0, pre_scale ? (pre_scale + cbase0) : nullptr, lane);
-        } else if (has_blk1) {
-            q = had128_load_u4_scaled(x + off1, pre_scale ? (pre_scale + cbase1) : nullptr, lane - 16);
-        }
-        had128_extract_b_frag(q, 0, g, t, b0_0, b1_0);
-        if (has_blk1) {
-            had128_extract_b_frag(q, 16, g, t, b0_1, b1_1);
-        }
-    } else {
-        const int idx0 = (g << 4) + (t << 1);
-        const int idx1 = idx0 + 1;
-        const int idx2 = idx0 + 8;
-        const int idx3 = idx0 + 9;
-        float v0 = __half2float(x[off0 + idx0]);
-        float v1 = __half2float(x[off0 + idx1]);
-        float v2 = __half2float(x[off0 + idx2]);
-        float v3 = __half2float(x[off0 + idx3]);
-        if (pre_scale != nullptr) {
-            v0 *= __half2float(pre_scale[cbase0 + idx0]);
-            v1 *= __half2float(pre_scale[cbase0 + idx1]);
-            v2 *= __half2float(pre_scale[cbase0 + idx2]);
-            v3 *= __half2float(pre_scale[cbase0 + idx3]);
-        }
-        b0_0 = pack_h2_rn(v0, v1);
-        b1_0 = pack_h2_rn(v2, v3);
-        if (has_blk1) {
-            float u0 = __half2float(x[off1 + idx0]);
-            float u1 = __half2float(x[off1 + idx1]);
-            float u2 = __half2float(x[off1 + idx2]);
-            float u3 = __half2float(x[off1 + idx3]);
-            if (pre_scale != nullptr) {
-                u0 *= __half2float(pre_scale[cbase1 + idx0]);
-                u1 *= __half2float(pre_scale[cbase1 + idx1]);
-                u2 *= __half2float(pre_scale[cbase1 + idx2]);
-                u3 *= __half2float(pre_scale[cbase1 + idx3]);
+        uint32_t b0_0 = 0u, b1_0 = 0u;
+        uint32_t b0_1 = 0u, b1_1 = 0u;
+        if (aligned16) {
+            uint4 q = make_uint4(0u, 0u, 0u, 0u);
+            if (lane < 16) {
+                q = had128_load_u4_scaled(x + off0, HAS_PRE ? (pre_scale + cbase0) : nullptr, lane);
+            } else if (has_blk1) {
+                q = had128_load_u4_scaled(x + off1, HAS_PRE ? (pre_scale + cbase1) : nullptr, lane - 16);
             }
-            b0_1 = pack_h2_rn(u0, u1);
-            b1_1 = pack_h2_rn(u2, u3);
-        }
-    }
-
-    // Stage 1: Z = (0.25 * H_16) * X (ILP=2 across blk0 and blk1)
-    constexpr float k_s1 = 0.25f;
-    const uint32_t a0 = pack_h2_rn(k_s1 * had_sign(g, t << 1), k_s1 * had_sign(g, (t << 1) + 1));
-    const uint32_t a1 = pack_h2_rn(k_s1 * had_sign(g + 8, t << 1), k_s1 * had_sign(g + 8, (t << 1) + 1));
-    const uint32_t a2 = pack_h2_rn(k_s1 * had_sign(g, (t << 1) + 8), k_s1 * had_sign(g, (t << 1) + 9));
-    const uint32_t a3 = pack_h2_rn(k_s1 * had_sign(g + 8, (t << 1) + 8), k_s1 * had_sign(g + 8, (t << 1) + 9));
-
-    float z0_0 = 0.0f, z1_0 = 0.0f, z2_0 = 0.0f, z3_0 = 0.0f;
-    float z0_1 = 0.0f, z1_1 = 0.0f, z2_1 = 0.0f, z3_1 = 0.0f;
-    mma_m16n8k16_f32_f16(z0_0, z1_0, z2_0, z3_0, a0, a1, a2, a3, b0_0, b1_0, 0.0f, 0.0f, 0.0f, 0.0f);
-    if (has_blk1) {
-        mma_m16n8k16_f32_f16(z0_1, z1_1, z2_1, z3_1, a0, a1, a2, a3, b0_1, b1_1, 0.0f, 0.0f, 0.0f, 0.0f);
-    }
-
-    // Stage 2: Y = Z * H_8 (ILP=2 across blk0 and blk1)
-    const uint32_t b2_0 = pack_h2_rn(had_sign(t << 1, g), had_sign((t << 1) + 1, g));
-    const uint32_t a2_00 = pack_h2_rn(z0_0, z1_0);
-    const uint32_t a2_10 = pack_h2_rn(z2_0, z3_0);
-    float y0_0 = 0.0f, y1_0 = 0.0f, y2_0 = 0.0f, y3_0 = 0.0f;
-    mma_m16n8k16_f32_f16(y0_0, y1_0, y2_0, y3_0, a2_00, a2_10, 0u, 0u, b2_0, 0u, 0.0f, 0.0f, 0.0f, 0.0f);
-
-    float y0_1 = 0.0f, y1_1 = 0.0f, y2_1 = 0.0f, y3_1 = 0.0f;
-    if (has_blk1) {
-        const uint32_t a2_01 = pack_h2_rn(z0_1, z1_1);
-        const uint32_t a2_11 = pack_h2_rn(z2_1, z3_1);
-        mma_m16n8k16_f32_f16(y0_1, y1_1, y2_1, y3_1, a2_01, a2_11, 0u, 0u, b2_0, 0u, 0.0f, 0.0f, 0.0f, 0.0f);
-    }
-
-    // Total factor in y is 0.25 * H_128; multiply by (4 / sqrt(128)) * scale = (1 / (2*sqrt(2))) * scale.
-    const float out_scale = scale * 0.3535533905932737622f;
-    const int oidx0 = ((t << 1) << 4) + g;
-    const int oidx1 = (((t << 1) + 1) << 4) + g;
-    const int oidx2 = ((t << 1) << 4) + g + 8;
-    const int oidx3 = (((t << 1) + 1) << 4) + g + 8;
-
-    y0_0 *= out_scale; y1_0 *= out_scale; y2_0 *= out_scale; y3_0 *= out_scale;
-    if (aligned16) {
-        sh_out[warp_id][oidx0] = __float2half_rn(y0_0);
-        sh_out[warp_id][oidx1] = __float2half_rn(y1_0);
-        sh_out[warp_id][oidx2] = __float2half_rn(y2_0);
-        sh_out[warp_id][oidx3] = __float2half_rn(y3_0);
-        __syncwarp();
-        if (lane < 16) {
-            uint4 oq = reinterpret_cast<const uint4*>(sh_out[warp_id])[lane];
-            if (post_scale != nullptr) {
-                const uint4 ps = reinterpret_cast<const uint4*>(post_scale + cbase0)[lane];
-                half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&oq.x), *reinterpret_cast<const half2*>(&ps.x));
-                half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&oq.y), *reinterpret_cast<const half2*>(&ps.y));
-                half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&oq.z), *reinterpret_cast<const half2*>(&ps.z));
-                half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&oq.w), *reinterpret_cast<const half2*>(&ps.w));
-                oq.x = *reinterpret_cast<const uint32_t*>(&h0);
-                oq.y = *reinterpret_cast<const uint32_t*>(&h1);
-                oq.z = *reinterpret_cast<const uint32_t*>(&h2);
-                oq.w = *reinterpret_cast<const uint32_t*>(&h3);
+            had128_extract_b_frag(q, 0, g, t, b0_0, b1_0);
+            if (has_blk1) {
+                had128_extract_b_frag(q, 16, g, t, b0_1, b1_1);
             }
-            reinterpret_cast<uint4*>(y + off0)[lane] = oq;
+        } else {
+            const int idx0 = (g << 4) + (t << 1);
+            const int idx1 = idx0 + 1;
+            const int idx2 = idx0 + 8;
+            const int idx3 = idx0 + 9;
+            float v0 = __half2float(x[off0 + idx0]);
+            float v1 = __half2float(x[off0 + idx1]);
+            float v2 = __half2float(x[off0 + idx2]);
+            float v3 = __half2float(x[off0 + idx3]);
+            if constexpr (HAS_PRE) {
+                v0 *= __half2float(pre_scale[cbase0 + idx0]);
+                v1 *= __half2float(pre_scale[cbase0 + idx1]);
+                v2 *= __half2float(pre_scale[cbase0 + idx2]);
+                v3 *= __half2float(pre_scale[cbase0 + idx3]);
+            }
+            b0_0 = pack_h2_rn(v0, v1);
+            b1_0 = pack_h2_rn(v2, v3);
+            if (has_blk1) {
+                float u0 = __half2float(x[off1 + idx0]);
+                float u1 = __half2float(x[off1 + idx1]);
+                float u2 = __half2float(x[off1 + idx2]);
+                float u3 = __half2float(x[off1 + idx3]);
+                if constexpr (HAS_PRE) {
+                    u0 *= __half2float(pre_scale[cbase1 + idx0]);
+                    u1 *= __half2float(pre_scale[cbase1 + idx1]);
+                    u2 *= __half2float(pre_scale[cbase1 + idx2]);
+                    u3 *= __half2float(pre_scale[cbase1 + idx3]);
+                }
+                b0_1 = pack_h2_rn(u0, u1);
+                b1_1 = pack_h2_rn(u2, u3);
+            }
         }
+
+        // Stage 1: Z = (0.25 * H_16) * X (ILP=2 across blk0 and blk1)
+        constexpr float k_s1 = 0.25f;
+        const uint32_t a0 = pack_h2_rn(k_s1 * had_sign(g, t << 1), k_s1 * had_sign(g, (t << 1) + 1));
+        const uint32_t a1 = pack_h2_rn(k_s1 * had_sign(g + 8, t << 1), k_s1 * had_sign(g + 8, (t << 1) + 1));
+        const uint32_t a2 = pack_h2_rn(k_s1 * had_sign(g, (t << 1) + 8), k_s1 * had_sign(g, (t << 1) + 9));
+        const uint32_t a3 = pack_h2_rn(k_s1 * had_sign(g + 8, (t << 1) + 8), k_s1 * had_sign(g + 8, (t << 1) + 9));
+
+        float z0_0 = 0.0f, z1_0 = 0.0f, z2_0 = 0.0f, z3_0 = 0.0f;
+        float z0_1 = 0.0f, z1_1 = 0.0f, z2_1 = 0.0f, z3_1 = 0.0f;
+        mma_m16n8k16_f32_f16(z0_0, z1_0, z2_0, z3_0, a0, a1, a2, a3, b0_0, b1_0, 0.0f, 0.0f, 0.0f, 0.0f);
         if (has_blk1) {
-            __syncwarp();
-            y0_1 *= out_scale; y1_1 *= out_scale; y2_1 *= out_scale; y3_1 *= out_scale;
-            sh_out[warp_id][oidx0] = __float2half_rn(y0_1);
-            sh_out[warp_id][oidx1] = __float2half_rn(y1_1);
-            sh_out[warp_id][oidx2] = __float2half_rn(y2_1);
-            sh_out[warp_id][oidx3] = __float2half_rn(y3_1);
+            mma_m16n8k16_f32_f16(z0_1, z1_1, z2_1, z3_1, a0, a1, a2, a3, b0_1, b1_1, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        // Stage 2: Y = Z * H_8 (ILP=2 across blk0 and blk1)
+        const uint32_t b2_0 = pack_h2_rn(had_sign(t << 1, g), had_sign((t << 1) + 1, g));
+        const uint32_t a2_00 = pack_h2_rn(z0_0, z1_0);
+        const uint32_t a2_10 = pack_h2_rn(z2_0, z3_0);
+        float y0_0 = 0.0f, y1_0 = 0.0f, y2_0 = 0.0f, y3_0 = 0.0f;
+        mma_m16n8k16_f32_f16(y0_0, y1_0, y2_0, y3_0, a2_00, a2_10, 0u, 0u, b2_0, 0u, 0.0f, 0.0f, 0.0f, 0.0f);
+
+        float y0_1 = 0.0f, y1_1 = 0.0f, y2_1 = 0.0f, y3_1 = 0.0f;
+        if (has_blk1) {
+            const uint32_t a2_01 = pack_h2_rn(z0_1, z1_1);
+            const uint32_t a2_11 = pack_h2_rn(z2_1, z3_1);
+            mma_m16n8k16_f32_f16(y0_1, y1_1, y2_1, y3_1, a2_01, a2_11, 0u, 0u, b2_0, 0u, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
+        // Total factor in y is 0.25 * H_128; multiply by (4 / sqrt(128)) * scale = (1 / (2*sqrt(2))) * scale.
+        const float out_scale = scale * 0.3535533905932737622f;
+        const int oidx0 = ((t << 1) << 4) + g;
+        const int oidx1 = (((t << 1) + 1) << 4) + g;
+        const int oidx2 = ((t << 1) << 4) + g + 8;
+        const int oidx3 = (((t << 1) + 1) << 4) + g + 8;
+
+        y0_0 *= out_scale; y1_0 *= out_scale; y2_0 *= out_scale; y3_0 *= out_scale;
+        if (aligned16) {
+            sh_out[warp_id][oidx0] = __float2half_rn(y0_0);
+            sh_out[warp_id][oidx1] = __float2half_rn(y1_0);
+            sh_out[warp_id][oidx2] = __float2half_rn(y2_0);
+            sh_out[warp_id][oidx3] = __float2half_rn(y3_0);
             __syncwarp();
             if (lane < 16) {
                 uint4 oq = reinterpret_cast<const uint4*>(sh_out[warp_id])[lane];
-                if (post_scale != nullptr) {
-                    const uint4 ps = reinterpret_cast<const uint4*>(post_scale + cbase1)[lane];
+                if constexpr (HAS_POST) {
+                    const uint4 ps = reinterpret_cast<const uint4*>(post_scale + cbase0)[lane];
                     half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&oq.x), *reinterpret_cast<const half2*>(&ps.x));
                     half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&oq.y), *reinterpret_cast<const half2*>(&ps.y));
                     half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&oq.z), *reinterpret_cast<const half2*>(&ps.z));
@@ -253,78 +232,112 @@ void had128_tc_mma_f16_kernel(
                     oq.z = *reinterpret_cast<const uint32_t*>(&h2);
                     oq.w = *reinterpret_cast<const uint32_t*>(&h3);
                 }
-                reinterpret_cast<uint4*>(y + off1)[lane] = oq;
+                reinterpret_cast<uint4*>(y + off0)[lane] = oq;
             }
-        }
-    } else {
-        if (post_scale != nullptr) {
-            y0_0 *= __half2float(post_scale[cbase0 + oidx0]);
-            y1_0 *= __half2float(post_scale[cbase0 + oidx1]);
-            y2_0 *= __half2float(post_scale[cbase0 + oidx2]);
-            y3_0 *= __half2float(post_scale[cbase0 + oidx3]);
-        }
-        y[off0 + oidx0] = __float2half_rn(y0_0);
-        y[off0 + oidx1] = __float2half_rn(y1_0);
-        y[off0 + oidx2] = __float2half_rn(y2_0);
-        y[off0 + oidx3] = __float2half_rn(y3_0);
-        if (has_blk1) {
-            y0_1 *= out_scale; y1_1 *= out_scale; y2_1 *= out_scale; y3_1 *= out_scale;
-            if (post_scale != nullptr) {
-                y0_1 *= __half2float(post_scale[cbase1 + oidx0]);
-                y1_1 *= __half2float(post_scale[cbase1 + oidx1]);
-                y2_1 *= __half2float(post_scale[cbase1 + oidx2]);
-                y3_1 *= __half2float(post_scale[cbase1 + oidx3]);
+            if (has_blk1) {
+                __syncwarp();
+                y0_1 *= out_scale; y1_1 *= out_scale; y2_1 *= out_scale; y3_1 *= out_scale;
+                sh_out[warp_id][oidx0] = __float2half_rn(y0_1);
+                sh_out[warp_id][oidx1] = __float2half_rn(y1_1);
+                sh_out[warp_id][oidx2] = __float2half_rn(y2_1);
+                sh_out[warp_id][oidx3] = __float2half_rn(y3_1);
+                __syncwarp();
+                if (lane < 16) {
+                    uint4 oq = reinterpret_cast<const uint4*>(sh_out[warp_id])[lane];
+                    if constexpr (HAS_POST) {
+                        const uint4 ps = reinterpret_cast<const uint4*>(post_scale + cbase1)[lane];
+                        half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&oq.x), *reinterpret_cast<const half2*>(&ps.x));
+                        half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&oq.y), *reinterpret_cast<const half2*>(&ps.y));
+                        half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&oq.z), *reinterpret_cast<const half2*>(&ps.z));
+                        half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&oq.w), *reinterpret_cast<const half2*>(&ps.w));
+                        oq.x = *reinterpret_cast<const uint32_t*>(&h0);
+                        oq.y = *reinterpret_cast<const uint32_t*>(&h1);
+                        oq.z = *reinterpret_cast<const uint32_t*>(&h2);
+                        oq.w = *reinterpret_cast<const uint32_t*>(&h3);
+                    }
+                    reinterpret_cast<uint4*>(y + off1)[lane] = oq;
+                }
             }
-            y[off1 + oidx0] = __float2half_rn(y0_1);
-            y[off1 + oidx1] = __float2half_rn(y1_1);
-            y[off1 + oidx2] = __float2half_rn(y2_1);
-            y[off1 + oidx3] = __float2half_rn(y3_1);
+        } else {
+            if constexpr (HAS_POST) {
+                y0_0 *= __half2float(post_scale[cbase0 + oidx0]);
+                y1_0 *= __half2float(post_scale[cbase0 + oidx1]);
+                y2_0 *= __half2float(post_scale[cbase0 + oidx2]);
+                y3_0 *= __half2float(post_scale[cbase0 + oidx3]);
+            }
+            y[off0 + oidx0] = __float2half_rn(y0_0);
+            y[off0 + oidx1] = __float2half_rn(y1_0);
+            y[off0 + oidx2] = __float2half_rn(y2_0);
+            y[off0 + oidx3] = __float2half_rn(y3_0);
+            if (has_blk1) {
+                y0_1 *= out_scale; y1_1 *= out_scale; y2_1 *= out_scale; y3_1 *= out_scale;
+                if constexpr (HAS_POST) {
+                    y0_1 *= __half2float(post_scale[cbase1 + oidx0]);
+                    y1_1 *= __half2float(post_scale[cbase1 + oidx1]);
+                    y2_1 *= __half2float(post_scale[cbase1 + oidx2]);
+                    y3_1 *= __half2float(post_scale[cbase1 + oidx3]);
+                }
+                y[off1 + oidx0] = __float2half_rn(y0_1);
+                y[off1 + oidx1] = __float2half_rn(y1_1);
+                y[off1 + oidx2] = __float2half_rn(y2_1);
+                y[off1 + oidx3] = __float2half_rn(y3_1);
+            }
         }
     }
 #else
     (void)warp_id; (void)g; (void)t;
-    for (int b = 0; b < 2; ++b) {
-        const int32_t bi = blk0 + b;
-        if (bi >= total_blocks) break;
-        const int32_t row = bi / blocks_per_row;
-        const int32_t col_base = (bi - row * blocks_per_row) << 7;
-        const int64_t row_off = (int64_t)row * cols + col_base;
-        float h0 = __half2float(x[row_off + lane * 4 + 0]);
-        float h1 = __half2float(x[row_off + lane * 4 + 1]);
-        float h2 = __half2float(x[row_off + lane * 4 + 2]);
-        float h3 = __half2float(x[row_off + lane * 4 + 3]);
-        if (pre_scale != nullptr) {
-            h0 *= __half2float(pre_scale[col_base + lane * 4 + 0]);
-            h1 *= __half2float(pre_scale[col_base + lane * 4 + 1]);
-            h2 *= __half2float(pre_scale[col_base + lane * 4 + 2]);
-            h3 *= __half2float(pre_scale[col_base + lane * 4 + 3]);
+    if (active) {
+        for (int b = 0; b < 2; ++b) {
+            const int32_t bi = blk0 + b;
+            if (bi >= total_blocks) break;
+            const int32_t row = bi / blocks_per_row;
+            const int32_t col_base = (bi - row * blocks_per_row) << 7;
+            const int64_t row_off = (int64_t)row * cols + col_base;
+            float h0 = __half2float(x[row_off + lane * 4 + 0]);
+            float h1 = __half2float(x[row_off + lane * 4 + 1]);
+            float h2 = __half2float(x[row_off + lane * 4 + 2]);
+            float h3 = __half2float(x[row_off + lane * 4 + 3]);
+            if constexpr (HAS_PRE) {
+                h0 *= __half2float(pre_scale[col_base + lane * 4 + 0]);
+                h1 *= __half2float(pre_scale[col_base + lane * 4 + 1]);
+                h2 *= __half2float(pre_scale[col_base + lane * 4 + 2]);
+                h3 *= __half2float(pre_scale[col_base + lane * 4 + 3]);
+            }
+            float a0 = h0 + h1, a1 = h0 - h1, a2 = h2 + h3, a3 = h2 - h3;
+            h0 = a0 + a2; h1 = a1 + a3; h2 = a0 - a2; h3 = a1 - a3;
+            #pragma unroll
+            for (int stride = 1; stride < 32; stride <<= 1) {
+                float p0 = __shfl_xor_sync(0xffffffffu, h0, stride);
+                float p1 = __shfl_xor_sync(0xffffffffu, h1, stride);
+                float p2 = __shfl_xor_sync(0xffffffffu, h2, stride);
+                float p3 = __shfl_xor_sync(0xffffffffu, h3, stride);
+                float sgn = (lane & stride) ? -1.0f : 1.0f;
+                h0 = sgn * h0 + p0;
+                h1 = sgn * h1 + p1;
+                h2 = sgn * h2 + p2;
+                h3 = sgn * h3 + p3;
+            }
+            const float out_scale = scale * 0.08838834764831844055f;
+            h0 *= out_scale; h1 *= out_scale; h2 *= out_scale; h3 *= out_scale;
+            if constexpr (HAS_POST) {
+                h0 *= __half2float(post_scale[col_base + lane * 4 + 0]);
+                h1 *= __half2float(post_scale[col_base + lane * 4 + 1]);
+                h2 *= __half2float(post_scale[col_base + lane * 4 + 2]);
+                h3 *= __half2float(post_scale[col_base + lane * 4 + 3]);
+            }
+            y[row_off + lane * 4 + 0] = __float2half_rn(h0);
+            y[row_off + lane * 4 + 1] = __float2half_rn(h1);
+            y[row_off + lane * 4 + 2] = __float2half_rn(h2);
+            y[row_off + lane * 4 + 3] = __float2half_rn(h3);
         }
-        float a0 = h0 + h1, a1 = h0 - h1, a2 = h2 + h3, a3 = h2 - h3;
-        h0 = a0 + a2; h1 = a1 + a3; h2 = a0 - a2; h3 = a1 - a3;
-        #pragma unroll
-        for (int stride = 1; stride < 32; stride <<= 1) {
-            float p0 = __shfl_xor_sync(0xffffffffu, h0, stride);
-            float p1 = __shfl_xor_sync(0xffffffffu, h1, stride);
-            float p2 = __shfl_xor_sync(0xffffffffu, h2, stride);
-            float p3 = __shfl_xor_sync(0xffffffffu, h3, stride);
-            float sgn = (lane & stride) ? -1.0f : 1.0f;
-            h0 = sgn * h0 + p0;
-            h1 = sgn * h1 + p1;
-            h2 = sgn * h2 + p2;
-            h3 = sgn * h3 + p3;
+    }
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if constexpr (USE_PDL) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            cudaTriggerProgrammaticLaunchCompletion();
         }
-        const float out_scale = scale * 0.08838834764831844055f;
-        h0 *= out_scale; h1 *= out_scale; h2 *= out_scale; h3 *= out_scale;
-        if (post_scale != nullptr) {
-            h0 *= __half2float(post_scale[col_base + lane * 4 + 0]);
-            h1 *= __half2float(post_scale[col_base + lane * 4 + 1]);
-            h2 *= __half2float(post_scale[col_base + lane * 4 + 2]);
-            h3 *= __half2float(post_scale[col_base + lane * 4 + 3]);
-        }
-        y[row_off + lane * 4 + 0] = __float2half_rn(h0);
-        y[row_off + lane * 4 + 1] = __float2half_rn(h1);
-        y[row_off + lane * 4 + 2] = __float2half_rn(h2);
-        y[row_off + lane * 4 + 3] = __float2half_rn(h3);
     }
 #endif
 }
@@ -910,6 +923,51 @@ cudaError_t es_exl3_pair_reconstruct_f16(
     return cudaGetLastError();
 }
 
+cudaError_t es_had128_tc_mma_f16_pdl(
+    bool pre_scale,
+    bool post_scale,
+    bool use_pdl,
+    const half* x,
+    half* y,
+    const half* scale_ptr,
+    int32_t rows,
+    int32_t cols,
+    cudaStream_t stream)
+{
+    if (!x || !y || rows <= 0 || cols <= 0 || (cols & 127) != 0) {
+        return cudaErrorInvalidValue;
+    }
+    const int32_t total_blocks = rows * (cols >> 7);
+    const int32_t warps_needed = (total_blocks + 1) >> 1;
+    const int32_t warps_per_cta = 4;
+    const dim3 grid((unsigned)((warps_needed + warps_per_cta - 1) / warps_per_cta), 1u, 1u);
+    const dim3 block((unsigned)(warps_per_cta * 32), 1u, 1u);
+    const half* pre_p = pre_scale ? scale_ptr : nullptr;
+    const half* post_p = post_scale ? scale_ptr : nullptr;
+
+    if (pre_scale && !post_scale) {
+        if (use_pdl) {
+            return launch_kernel_pdl(
+                had128_tc_mma_f16_kernel<true, false, true>,
+                grid, block, 0, stream, x, y, pre_p, post_p, rows, cols, 1.0f);
+        }
+        had128_tc_mma_f16_kernel<true, false, false><<<grid, block, 0, stream>>>(
+            x, y, pre_p, post_p, rows, cols, 1.0f);
+        return cudaGetLastError();
+    }
+    if (!pre_scale && post_scale) {
+        if (use_pdl) {
+            return launch_kernel_pdl(
+                had128_tc_mma_f16_kernel<false, true, true>,
+                grid, block, 0, stream, x, y, pre_p, post_p, rows, cols, 1.0f);
+        }
+        had128_tc_mma_f16_kernel<false, true, false><<<grid, block, 0, stream>>>(
+            x, y, pre_p, post_p, rows, cols, 1.0f);
+        return cudaGetLastError();
+    }
+    return cudaErrorInvalidValue;
+}
+
 }  // namespace es_internal
 
 extern "C" {
@@ -931,14 +989,24 @@ es_status_t es_had128_tc_mma_f16(
     const int32_t warps_needed = (total_blocks + 1) >> 1;
     const int32_t warps_per_cta = 4;
     const int32_t grid = (warps_needed + warps_per_cta - 1) / warps_per_cta;
-    had128_tc_mma_f16_kernel<<<grid, warps_per_cta * 32, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const half*>(x),
-        reinterpret_cast<half*>(y),
-        reinterpret_cast<const half*>(pre_scale),
-        reinterpret_cast<const half*>(post_scale),
-        rows,
-        cols,
-        scale);
+    const half* hx = reinterpret_cast<const half*>(x);
+    half* hy = reinterpret_cast<half*>(y);
+    const half* hpre = reinterpret_cast<const half*>(pre_scale);
+    const half* hpost = reinterpret_cast<const half*>(post_scale);
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    if (hpre && hpost) {
+        had128_tc_mma_f16_kernel<true, true, false><<<grid, warps_per_cta * 32, 0, s>>>(
+            hx, hy, hpre, hpost, rows, cols, scale);
+    } else if (hpre) {
+        had128_tc_mma_f16_kernel<true, false, false><<<grid, warps_per_cta * 32, 0, s>>>(
+            hx, hy, hpre, hpost, rows, cols, scale);
+    } else if (hpost) {
+        had128_tc_mma_f16_kernel<false, true, false><<<grid, warps_per_cta * 32, 0, s>>>(
+            hx, hy, hpre, hpost, rows, cols, scale);
+    } else {
+        had128_tc_mma_f16_kernel<false, false, false><<<grid, warps_per_cta * 32, 0, s>>>(
+            hx, hy, hpre, hpost, rows, cols, scale);
+    }
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 

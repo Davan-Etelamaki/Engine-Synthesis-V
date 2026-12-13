@@ -919,14 +919,16 @@ void moe_det_reduce_f16_to_f16_vec8_kernel(
     const int32_t col8 = (int32_t)(blockIdx.x * 64u + threadIdx.x), r = (int32_t)blockIdx.y, h8 = hidden_dim >> 3;
     const int64_t row_e_base = (int64_t)r * top_k;
     const uint4* base8 = reinterpret_cast<const uint4*>(det_partials) + row_e_base * h8 + col8;
+    const int32_t* eid_row = d_expert_ids ? (d_expert_ids + row_e_base) : nullptr;
+    const float* w_row = d_weights ? (d_weights + row_e_base) : nullptr;
     es_internal::es_pdl_wait();
     if (r < rows && col8 < h8) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         const uint4* p = base8;
-        #pragma unroll 4
+        #pragma unroll 1
         for (int k = 0; k < top_k; ++k, p += h8) {
-            if (d_expert_ids && (uint32_t)__ldg(d_expert_ids + row_e_base + k) >= (uint32_t)MOE_MAX_EXPERTS) continue;
-            if (d_weights && __ldg(d_weights + row_e_base + k) == 0.0f) continue;
+            if (eid_row && (uint32_t)__ldg(eid_row + k) >= (uint32_t)MOE_MAX_EXPERTS) continue;
+            if (w_row && __ldg(w_row + k) == 0.0f) continue;
             const uint4 q = __ldg(p);
             const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
             const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
@@ -961,14 +963,14 @@ void moe_det_reduce_f16_to_f16_kernel(
     if (r < rows && col < hidden_dim) {
         float acc = 0.0f;
         const int64_t row_e_base = (int64_t)r * top_k;
-        const int64_t row_base = row_e_base * hidden_dim + col;
-        for (int k = 0; k < top_k; ++k) {
-            if (d_expert_ids) {
-                const int32_t eid = d_expert_ids[row_e_base + k];
-                if (eid < 0 || eid >= MOE_MAX_EXPERTS) continue;
-            }
-            if (d_weights && d_weights[row_e_base + k] == 0.0f) continue;
-            acc += __half2float(det_partials[row_base + (int64_t)k * hidden_dim]);
+        const half* p = det_partials + row_e_base * hidden_dim + col;
+        const int32_t* eid_row = d_expert_ids ? (d_expert_ids + row_e_base) : nullptr;
+        const float* w_row = d_weights ? (d_weights + row_e_base) : nullptr;
+        #pragma unroll 1
+        for (int k = 0; k < top_k; ++k, p += hidden_dim) {
+            if (eid_row && (uint32_t)__ldg(eid_row + k) >= (uint32_t)MOE_MAX_EXPERTS) continue;
+            if (w_row && __ldg(w_row + k) == 0.0f) continue;
+            acc += __half2float(__ldg(p));
         }
         out_f16[(int64_t)r * hidden_dim + col] = __float2half_rn(acc);
     }

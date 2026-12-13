@@ -501,14 +501,16 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
                 acc[0] = a0 + a1;
             } else {
                 uint4 wv = pre_wv0;
+                const uint4* wp = w4 + c0;
+                const uint4* hp = h4 + c0;
                 #pragma unroll 1
-                for (int c = c0; c < c_end; c += 32) {
-                    uint4 wv_nxt = (c + 32 < c_end) ? __ldcs(w4 + c + 32) : make_uint4(0u, 0u, 0u, 0u);
+                for (int c = c0; c < c_end; c += 32, wp += 32, hp += 32) {
+                    uint4 wv_nxt = (c + 32 < c_end) ? __ldcs(wp + 32) : make_uint4(0u, 0u, 0u, 0u);
                     const half2 w0 = *reinterpret_cast<const half2*>(&wv.x);
                     const half2 w1 = *reinterpret_cast<const half2*>(&wv.y);
                     const half2 w2 = *reinterpret_cast<const half2*>(&wv.z);
                     const half2 w3 = *reinterpret_cast<const half2*>(&wv.w);
-                    const uint4* hr = h4 + c;
+                    const uint4* hr = hp;
                     #pragma unroll
                     for (int r = 0; r < MAX_R; ++r) {
                         if (r < rows) {
@@ -538,19 +540,20 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
                 d_end = d_start + chunk;
                 if (d_end > hidden_dim) d_end = hidden_dim;
             }
+            #pragma unroll 1
             for (int d = d_start + lane; d < d_end; d += 32) {
                 float wf = __half2float(w_row[d]);
                 #pragma unroll
                 for (int r = 0; r < MAX_R; ++r) {
-                    if (r < rows) {
-                        acc[r] = fmaf(__half2float(hidden_f16[(int64_t)r * hidden_dim + d]), wf, acc[r]);
-                    }
+                    if (r < rows) acc[r] = fmaf(__half2float(hidden_f16[(int64_t)r * hidden_dim + d]), wf, acc[r]);
                 }
             }
         }
 
+        float* dst = g_moe_router_partials + sk * kRouterPartialStride + e;
+        const int32_t dst_stride = split_k * kRouterPartialStride;
         #pragma unroll
-        for (int r = 0; r < MAX_R; ++r) {
+        for (int r = 0; r < MAX_R; ++r, dst += dst_stride) {
             if (r < rows) {
                 float dot = acc[r];
                 #pragma unroll
@@ -558,7 +561,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
                     dot += __shfl_xor_sync(0xFFFFFFFFu, dot, m);
                 }
                 if (lane == 0) {
-                    g_moe_router_partials[(r * split_k + sk) * kRouterPartialStride + e] = dot;
+                    *dst = dot;
                 }
             }
         }
@@ -646,11 +649,13 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
     float sum_e = 0.0f;
 
     if (num_experts <= 512) {
-        uint64_t keys[16];
-        uint64_t lane_best = 0ull;
-        const bool vec4_ok = ((num_experts & 3) == 0);
+        float vals[16];
+        uint32_t alive_mask = 0u;
+        float lane_best_v = -FLT_MAX;
+        int lane_best_slot = -1, lane_best_e = -1;
+        const bool use_vec4 = (split_k == 1 || split_k == 2) && ((num_experts & 3) == 0);
         const int n4 = num_experts >> 2;
-        if ((split_k == 1 || split_k == 2) && vec4_ok) {
+        if (use_vec4) {
             const float4* p4_0 = reinterpret_cast<const float4*>(partials_row_base);
             const float4* p4_1 = reinterpret_cast<const float4*>(partials_row_base + kRouterPartialStride);
             #pragma unroll
@@ -663,17 +668,17 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
                         float4 b = p4_1[v_idx];
                         v4.x += b.x; v4.y += b.y; v4.z += b.z; v4.w += b.w;
                     }
-                    uint64_t k0 = moe_pack_key(v4.x, base_e + 0);
-                    uint64_t k1 = moe_pack_key(v4.y, base_e + 1);
-                    uint64_t k2 = moe_pack_key(v4.z, base_e + 2);
-                    uint64_t k3 = moe_pack_key(v4.w, base_e + 3);
-                    keys[j * 4 + 0] = k0; lane_best = (k0 > lane_best) ? k0 : lane_best;
-                    keys[j * 4 + 1] = k1; lane_best = (k1 > lane_best) ? k1 : lane_best;
-                    keys[j * 4 + 2] = k2; lane_best = (k2 > lane_best) ? k2 : lane_best;
-                    keys[j * 4 + 3] = k3; lane_best = (k3 > lane_best) ? k3 : lane_best;
-                } else {
-                    keys[j * 4 + 0] = 0ull; keys[j * 4 + 1] = 0ull;
-                    keys[j * 4 + 2] = 0ull; keys[j * 4 + 3] = 0ull;
+                    float vv[4] = { isnan(v4.x) ? -FLT_MAX : v4.x, isnan(v4.y) ? -FLT_MAX : v4.y,
+                                    isnan(v4.z) ? -FLT_MAX : v4.z, isnan(v4.w) ? -FLT_MAX : v4.w };
+                    alive_mask |= (0xFu << (j * 4));
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        int slot = j * 4 + s, e = base_e + s;
+                        vals[slot] = vv[s];
+                        if (lane_best_slot < 0 || vv[s] > lane_best_v || (vv[s] == lane_best_v && e < lane_best_e)) {
+                            lane_best_v = vv[s]; lane_best_slot = slot; lane_best_e = e;
+                        }
+                    }
                 }
             }
         } else {
@@ -681,79 +686,62 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
             for (int i = 0; i < 16; ++i) {
                 int e = lane + i * 32;
                 if (e < num_experts) {
-                    float v;
-                    if (split_k == 1) {
-                        v = partials_row_base[e];
-                    } else {
-                        float s = 0.0f;
-                        for (int sk = 0; sk < split_k; ++sk) {
-                            s += partials_row_base[sk * kRouterPartialStride + e];
-                        }
-                        v = s;
+                    float v = partials_row_base[e];
+                    #pragma unroll 1
+                    for (int sk = 1; sk < split_k; ++sk) v += partials_row_base[sk * kRouterPartialStride + e];
+                    if (isnan(v)) v = -FLT_MAX;
+                    vals[i] = v;
+                    alive_mask |= (1u << i);
+                    if (lane_best_slot < 0 || v > lane_best_v || (v == lane_best_v && e < lane_best_e)) {
+                        lane_best_v = v; lane_best_slot = i; lane_best_e = e;
                     }
-                    uint64_t kv = ((uint64_t)moe_f32_to_ordered_u32(v) << 16) | (uint64_t)(0xFFFFu - (uint32_t)e);
-                    keys[i] = kv;
-                    lane_best = (kv > lane_best) ? kv : lane_best;
-                } else {
-                    keys[i] = 0ull;
                 }
             }
         }
 
+        uint64_t lane_best_key = (lane_best_slot >= 0) ? moe_pack_key(lane_best_v, lane_best_e) : 0ull;
         for (int k = 0; k < top_k; ++k) {
-            uint64_t best = lane_best;
+            uint64_t best = lane_best_key;
             #pragma unroll
             for (int m = 16; m > 0; m >>= 1) {
                 uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, best, m);
                 best = (other > best) ? other : best;
             }
-            if (k == 0) {
-                max_l = (best != 0ull) ? moe_ordered_u32_to_f32((uint32_t)(best >> 16)) : -FLT_MAX;
-            }
+            if (k == 0) max_l = (best != 0ull) ? moe_ordered_u32_to_f32((uint32_t)(best >> 16)) : -FLT_MAX;
             if (lane == k && best != 0ull) {
                 my_val = moe_ordered_u32_to_f32((uint32_t)(best >> 16));
                 my_id = (int)(0xFFFFu - (uint32_t)(best & 0xFFFFu));
             }
-            if (k + 1 < top_k && lane_best == best) {
-                uint64_t nb = 0ull;
-                #pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    uint64_t kv = (keys[i] == best) ? 0ull : keys[i];
-                    keys[i] = kv;
-                    nb = (kv > nb) ? kv : nb;
+            if (lane_best_key == best && lane_best_slot >= 0) {
+                alive_mask &= ~(1u << lane_best_slot);
+                if (k + 1 < top_k) {
+                    lane_best_v = -FLT_MAX; lane_best_slot = -1; lane_best_e = -1;
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        if ((alive_mask >> i) & 1u) {
+                            int e = use_vec4 ? (((i >> 2) * 32 + lane) * 4 + (i & 3)) : (lane + i * 32);
+                            float v = vals[i];
+                            if (lane_best_slot < 0 || v > lane_best_v || (v == lane_best_v && e < lane_best_e)) {
+                                lane_best_v = v; lane_best_slot = i; lane_best_e = e;
+                            }
+                        }
+                    }
+                    lane_best_key = (lane_best_slot >= 0) ? moe_pack_key(lane_best_v, lane_best_e) : 0ull;
                 }
-                lane_best = nb;
             }
         }
 
         my_ev = (lane < top_k && my_id >= 0) ? expf(my_val - max_l) : 0.0f;
         sum_e = my_ev;
         #pragma unroll
-        for (int m = 16; m > 0; m >>= 1) {
-            sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, m);
-        }
+        for (int m = 16; m > 0; m >>= 1) sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, m);
 
         if (!norm_topk_prob) {
-            // Remaining non-top-k logits stay in keys[]; clear the final top-k winner before summing.
-            uint64_t last_best = lane_best;
-            #pragma unroll
-            for (int m = 16; m > 0; m >>= 1) {
-                uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, last_best, m);
-                last_best = (other > last_best) ? other : last_best;
-            }
             float lsum = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                uint64_t kv = keys[i];
-                if (kv != 0ull && kv != last_best) {
-                    float v = moe_ordered_u32_to_f32((uint32_t)(kv >> 16));
-                    lsum += expf(v - max_l);
-                }
-            }
+            for (int i = 0; i < 16; ++i) if ((alive_mask >> i) & 1u) lsum += expf(vals[i] - max_l);
             #pragma unroll
-            for (int m = 16; m > 0; m >>= 1) {
-                lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, m);
-            }
+            for (int m = 16; m > 0; m >>= 1) lsum += __shfl_xor_sync(0xFFFFFFFFu, lsum, m);
             sum_all_e = lsum + sum_e;
         }
     } else {

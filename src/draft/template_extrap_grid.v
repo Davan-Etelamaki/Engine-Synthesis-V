@@ -194,7 +194,7 @@ fn skeletons_match_typo_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
 // tolerating at most 2 inserted, deleted, or equivalent horizontal-whitespace tokens,
 // or 1 isolated non-sentinel literal typo after >= 4 matched non-whitespace tokens.
 // Returns the index in out where the remaining draft begins, or -1 on mismatch.
-fn match_partial_prefix_ws_tolerant(out []u32, cur_partial []u32, dmap &DigitVocabMap) int {
+fn match_partial_prefix_ws_tolerant(out []u32, cur_partial []u32, dmap &DigitVocabMap, allow_ws_edits bool) int {
 	if cur_partial.len == 0 {
 		return 0
 	}
@@ -215,20 +215,21 @@ fn match_partial_prefix_ws_tolerant(out []u32, cur_partial []u32, dmap &DigitVoc
 			j++
 			continue
 		}
-		if ws_edits < 2 && is_horiz_ws_tok(cur_partial[j], dmap) {
+		if allow_ws_edits && ws_edits < 2 && is_horiz_ws_tok(cur_partial[j], dmap) {
 			j++
 			ws_edits++
 			continue
 		}
-		if matched_non_ws >= 4 && typo_edits == 0 && i < out.len {
-			if j + 1 == cur_partial.len
-				|| (i + 1 < out.len && out[i + 1] == cur_partial[j + 1]) {
+		if matched_non_ws >= 3 && typo_edits == 0 && i < out.len
+			&& out[i] !in dmap.tok_to_digit && cur_partial[j] !in dmap.tok_to_digit {
+			if i + 2 < out.len && j + 2 < cur_partial.len
+				&& out[i + 1] == cur_partial[j + 1] && out[i + 2] == cur_partial[j + 2] {
 				i++
 				j++
 				typo_edits++
 				continue
 			}
-			if j + 1 < cur_partial.len && out[i] == cur_partial[j + 1] {
+			if allow_ws_edits && j + 1 < cur_partial.len && out[i] == cur_partial[j + 1] {
 				j++
 				typo_edits++
 				continue
@@ -978,7 +979,7 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 		}
 	}
 	if cur_partial.len > 0 {
-		matched_end := match_partial_prefix_ws_tolerant(out, cur_partial, dmap)
+		matched_end := match_partial_prefix_ws_tolerant(out, cur_partial, dmap, true)
 		if matched_end < 0 || matched_end >= out.len {
 			return TemplateProposal{}
 		}

@@ -282,7 +282,8 @@ pub fn (mut te TemplateExtrapolator) observe(proposed int, accepted int, max_tok
 		te.cap = if accepted >= 63 { (if max_tokens < 255 { max_tokens } else { 255 }) } else { 63 }
 	} else if (accepted >= 4 && accepted * 5 >= proposed * 3) || accepted >= 127 {
 		te.streak++
-		te.cap = exp_copy_window_double(te.cap, if max_tokens > 511 { 511 } else { max_tokens })
+		cap_lim := if accepted >= 127 { max_tokens } else if max_tokens > 511 { 511 } else { max_tokens }
+		te.cap = exp_copy_window_double(te.cap, cap_lim)
 	} else if accepted < 63 && (accepted < 4 || accepted * 5 < proposed * 2) {
 		te.streak = if te.streak >= 2 && accepted >= 32 { 1 } else { 0 }
 		te.cap = if te.streak == 1 { (if max_tokens < 255 { max_tokens } else { 255 }) } else { 63 }
@@ -681,10 +682,17 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 		}
 	}
 	if cur_partial.len > 0 {
-		if out.len <= cur_partial.len || out[..cur_partial.len] != cur_partial {
+		matched_end := if has_nonconst {
+			match_partial_prefix_ws_tolerant(out, cur_partial, dmap, false)
+		} else if out.len > cur_partial.len && out[..cur_partial.len] == cur_partial {
+			cur_partial.len
+		} else {
+			-1
+		}
+		if matched_end < 0 {
 			return TemplateProposal{}, false
 		}
-		out = out[cur_partial.len..].clone()
+		out = out[matched_end..].clone()
 	}
 	if out.len > eff_cap {
 		out = out[..eff_cap].clone()
