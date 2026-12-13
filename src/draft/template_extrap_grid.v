@@ -1306,3 +1306,84 @@ fn evaluate_inline_xml_siblings(tokens []u32, dmap &DigitVocabMap, eff_cap int) 
 	}
 	return TemplateProposal{}
 }
+
+// heal_stray_newline_splits rejoins lines that were split mid-line by an isolated bare newline
+// token (common in long HTML/SVG generation) when surrounding lines share a dominant start token
+// and pre-newline closing token. Returns the healed (lines, cur_partial, changed).
+fn heal_stray_newline_splits(lines [][]u32, cur_partial []u32, dmap &DigitVocabMap) ([][]u32, []u32, bool) {
+	if lines.len < 3 {
+		return lines, cur_partial, false
+	}
+	win_start := if lines.len > 12 { lines.len - 12 } else { 0 }
+	mut start_counts := map[u32]int{}
+	mut end_counts := map[u32]int{}
+	for i := win_start; i < lines.len; i++ {
+		ln := lines[i]
+		if ln.len >= 3 && ln[ln.len - 1] == dmap.newline_tok {
+			start_counts[ln[0]] = start_counts[ln[0]] + 1
+			end_counts[ln[ln.len - 2]] = end_counts[ln[ln.len - 2]] + 1
+		}
+	}
+	mut anchor_tok := u32(0)
+	mut anchor_cnt := 0
+	for tok, cnt in start_counts {
+		if cnt > anchor_cnt {
+			anchor_tok = tok
+			anchor_cnt = cnt
+		}
+	}
+	mut close_tok := u32(0)
+	mut close_cnt := 0
+	for tok, cnt in end_counts {
+		if cnt > close_cnt {
+			close_tok = tok
+			close_cnt = cnt
+		}
+	}
+	if anchor_cnt < 2 || close_cnt < 2 {
+		return lines, cur_partial, false
+	}
+	mut out_lines := [][]u32{cap: lines.len}
+	mut healed := false
+	mut i := 0
+	for i < lines.len {
+		ln := lines[i]
+		is_trunc := ln.len >= 2 && ln[0] == anchor_tok && ln[ln.len - 1] == dmap.newline_tok
+			&& ln[ln.len - 2] != close_tok
+		if is_trunc && i + 1 < lines.len {
+			nxt := lines[i + 1]
+			if nxt.len >= 2 && nxt[0] != anchor_tok {
+				mut merged := []u32{cap: ln.len - 1 + nxt.len}
+				merged << ln[..ln.len - 1]
+				merged << nxt
+				out_lines << merged
+				healed = true
+				i += 2
+				continue
+			}
+		}
+		out_lines << ln
+		i++
+	}
+	if out_lines.len >= 2 {
+		last := out_lines[out_lines.len - 1]
+		last_is_trunc := last.len >= 2 && last[0] == anchor_tok
+			&& last[last.len - 1] == dmap.newline_tok && last[last.len - 2] != close_tok
+		if last_is_trunc && (cur_partial.len == 0 || cur_partial[0] != anchor_tok) {
+			mut merged_p := []u32{cap: last.len - 1 + cur_partial.len}
+			merged_p << last[..last.len - 1]
+			merged_p << cur_partial
+			return out_lines[..out_lines.len - 1], merged_p, true
+		}
+	}
+	return out_lines, cur_partial, healed
+}
+
+fn evaluate_healed_newline_chunks(lines [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {
+	h_lines, h_partial, healed := heal_stray_newline_splits(lines, cur_partial, dmap)
+	if !healed {
+		return TemplateProposal{}
+	}
+	h_prop := evaluate_chunks_with_grid(h_lines, h_partial, dmap, eff_cap, false)
+	return if h_prop.has_nonconst_slot { h_prop } else { TemplateProposal{} }
+}

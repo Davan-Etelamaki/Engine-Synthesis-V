@@ -1029,9 +1029,8 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
         if (valid_d) {
             int64_t row_idx = (int64_t)h * hidden_dim + d;
             float usc = __half2float(gr_ldg_half(up_sc + row_idx));
-            #pragma unroll
-            for (int rr = 0; rr < R_TILE; ++rr) {
-                if (((rr & 3) == k_grp) && rr < r_count) {
+            auto store_rr = [&](int rr, int idot_v) {
+                if (rr < r_count) {
                     int r = r_base + rr;
                     if constexpr (UPDATE_STREAMS) {
                         float pw = __ldg(prev_post_upd + (int64_t)r * hc_mult + h);
@@ -1039,27 +1038,39 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                         int64_t s_idx = (int64_t)r * hc_mult * hidden_dim + row_idx;
                         streams_f32_upd[s_idx] = fmaf(pw, sub_v, streams_f32_upd[s_idx]);
                     }
-                    float g_acc = (float)idot[rr] * (usc * sh_t_sc[rr]);
+                    float g_acc = (float)idot_v * (usc * sh_t_sc[rr]);
                     float gate = gr_fast_sigmoid(g_acc);
                     float normed = __half2float(gr_ldg_half(
                         norm_s_f16_in + (int64_t)r * hc_mult * hidden_dim + row_idx));
                     sh_mix[warp][rr][d_sub] = (h == warp) ? (gate * normed) : fmaf(gate, normed, sh_mix[warp][rr][d_sub]);
                 }
+            };
+            if constexpr (R_TILE <= 2) {
+                #pragma unroll
+                for (int rr = 0; rr < R_TILE; ++rr) {
+                    if ((rr & 3) == k_grp) store_rr(rr, idot[rr]);
+                }
+            } else if constexpr (R_TILE == 4) {
+                int v0 = (k_grp == 0) ? idot[0] : (k_grp == 1) ? idot[1] : (k_grp == 2) ? idot[2] : idot[3];
+                store_rr(k_grp, v0);
+            } else {
+                int v0 = (k_grp == 0) ? idot[0] : (k_grp == 1) ? idot[1] : (k_grp == 2) ? idot[2] : idot[3];
+                int v1 = (k_grp == 0) ? idot[4] : (k_grp == 1) ? idot[5] : (k_grp == 2) ? idot[6] : idot[7];
+                store_rr(k_grp, v0);
+                store_rr(k_grp + 4, v1);
             }
         }
     };
 
     if (repacked_vec16) {
-        int hd16 = hidden_dim >> 4;
-        int lr16 = lowrank >> 4;
+        const int hd16 = hidden_dim >> 4;
+        const int lr16 = lowrank >> 4;
         const int4* u16_base = reinterpret_cast<const int4*>(up_i8);
-
         for (int32_t h = warp; h < hc_mult; h += 4) {
             const int4* tile_ptr = u16_base + (((int64_t)h * hd16 + d_tile) * lr16) * 16;
             int idot[R_TILE];
             #pragma unroll
             for (int rr = 0; rr < R_TILE; ++rr) idot[rr] = 0;
-
             int kt = 0;
             if constexpr (R_TILE <= 8 && SH_T_CAP <= 512) {
                 if (lr16 >= 8) {
@@ -1072,18 +1083,11 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                     int4 cur1 = __ldcs(tile_ptr + (4 + k_grp) * 16 + d_local);
 #endif
                     auto accum_k8 = [&](int k_idx, const int4& w0, const int4& w1) {
-                        constexpr int PASS_R = (R_TILE > 4) ? 4 : R_TILE;
                         #pragma unroll
-                        for (int rb = 0; rb < R_TILE; rb += PASS_R) {
-                            #pragma unroll
-                            for (int u = 0; u < PASS_R; ++u) {
-                                const int rr = rb + u;
-                                if (rr < r_count) {
-                                    const int4* t16 = reinterpret_cast<const int4*>(sh_t[rr]);
-                                    int acc = gr_dp4a_i4(t16[k_idx + k_grp + 0], w0, idot[rr]);
-                                    idot[rr] = gr_dp4a_i4(t16[k_idx + k_grp + 4], w1, acc);
-                                }
-                            }
+                        for (int rr = 0; rr < R_TILE; ++rr) {
+                            const int4* t16 = reinterpret_cast<const int4*>(sh_t[rr]);
+                            int acc = gr_dp4a_i4(t16[k_idx + k_grp + 0], w0, idot[rr]);
+                            idot[rr] = gr_dp4a_i4(t16[k_idx + k_grp + 4], w1, acc);
                         }
                     };
                     for (; kt + 15 < lr16; kt += 8) {
@@ -1100,27 +1104,21 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                 int4 uv = __ldcs(tile_ptr + (kt + k_grp) * 16 + d_local);
                 #pragma unroll
                 for (int rr = 0; rr < R_TILE; ++rr) {
-                    if (rr < r_count) {
-                        const int4* t16 = reinterpret_cast<const int4*>(sh_t[rr]);
-                        idot[rr] = gr_dp4a_i4(t16[kt + k_grp], uv, idot[rr]);
-                    }
+                    idot[rr] = gr_dp4a_i4(reinterpret_cast<const int4*>(sh_t[rr])[kt + k_grp], uv, idot[rr]);
                 }
             }
             if (kt + k_grp < lr16) {
                 int4 uv = __ldcs(tile_ptr + (kt + k_grp) * 16 + d_local);
                 #pragma unroll
                 for (int rr = 0; rr < R_TILE; ++rr) {
-                    if (rr < r_count) {
-                        const int4* t16 = reinterpret_cast<const int4*>(sh_t[rr]);
-                        idot[rr] = gr_dp4a_i4(t16[kt + k_grp], uv, idot[rr]);
-                    }
+                    idot[rr] = gr_dp4a_i4(reinterpret_cast<const int4*>(sh_t[rr])[kt + k_grp], uv, idot[rr]);
                 }
             }
             finish_up_h(h, idot);
         }
     } else if (repacked) {
-        int hd16 = hidden_dim >> 4;
-        int lr16 = lowrank >> 4;
+        const int hd16 = hidden_dim >> 4;
+        const int lr16 = lowrank >> 4;
         for (int32_t h = warp; h < hc_mult; h += 4) {
             const int8_t* tile_ptr = up_i8 + ((((int64_t)h * hd16 + d_tile) * lr16) * 16) * 16;
             int idot[R_TILE];
@@ -1130,13 +1128,11 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                 const int8_t* up_k = tile_ptr + ((int64_t)kt * 16 + d_local) * 16;
                 #pragma unroll
                 for (int rr = 0; rr < R_TILE; ++rr) {
-                    if (rr < r_count) {
-                        const int8_t* tk = sh_t[rr] + (kt << 4);
-                        int acc = idot[rr];
-                        #pragma unroll
-                        for (int b = 0; b < 16; ++b) acc += (int)tk[b] * (int)up_k[b];
-                        idot[rr] = acc;
-                    }
+                    const int8_t* tk = sh_t[rr] + (kt << 4);
+                    int acc = idot[rr];
+                    #pragma unroll
+                    for (int b = 0; b < 16; ++b) acc += (int)tk[b] * (int)up_k[b];
+                    idot[rr] = acc;
                 }
             }
             finish_up_h(h, idot);
@@ -1146,15 +1142,12 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
             int idot[R_TILE];
             #pragma unroll
             for (int rr = 0; rr < R_TILE; ++rr) idot[rr] = 0;
-            int64_t row_idx = (int64_t)h * hidden_dim + d;
             if (valid_d) {
-                const int8_t* up_row = up_i8 + row_idx * lowrank;
+                const int8_t* up_row = up_i8 + ((int64_t)h * hidden_dim + d) * lowrank;
                 for (int i = k_grp; i < lowrank; i += 4) {
                     int uv = (int)up_row[i];
                     #pragma unroll
-                    for (int rr = 0; rr < R_TILE; ++rr) {
-                        if (rr < r_count) idot[rr] += (int)sh_t[rr][i] * uv;
-                    }
+                    for (int rr = 0; rr < R_TILE; ++rr) idot[rr] += (int)sh_t[rr][i] * uv;
                 }
             }
             finish_up_h(h, idot);
@@ -1589,7 +1582,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
                         uint4 wv = __ldg(w8 + c);
                         #pragma unroll
                         for (int rr = 0; rr < R_TILE; ++rr) {
-                            if (rr < r_count) f_acc[rr] = gr_dot_f16x8(reinterpret_cast<const uint4*>(sh_s_f16[rr])[c], wv, f_acc[rr]);
+                            f_acc[rr] = gr_dot_f16x8(reinterpret_cast<const uint4*>(sh_s_f16[rr])[c], wv, f_acc[rr]);
                         }
                     }
                 } else {
@@ -1597,7 +1590,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
                         float wv = __half2float(__ldg(inj_row + d));
                         #pragma unroll
                         for (int rr = 0; rr < R_TILE; ++rr) {
-                            if (rr < r_count) f_acc[rr] = fmaf(__half2float(sh_s_f16[rr][d]), wv, f_acc[rr]);
+                            f_acc[rr] = fmaf(__half2float(sh_s_f16[rr][d]), wv, f_acc[rr]);
                         }
                     }
                 }
@@ -1611,10 +1604,8 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
                     const float wsc = __half2float(gr_ldg_half(w_sc_row + g_idx));
                     #pragma unroll
                     for (int rr = 0; rr < R_TILE; ++rr) {
-                        if (rr < r_count) {
-                            int4 sv = reinterpret_cast<const int4*>(sh_s_i8[rr])[(gl << 3) + glane];
-                            f_acc[rr] = fmaf((float)gr_dp4a_i4(sv, wv), sh_s_sc[rr][gl] * wsc, f_acc[rr]);
-                        }
+                        int4 sv = reinterpret_cast<const int4*>(sh_s_i8[rr])[(gl << 3) + glane];
+                        f_acc[rr] = fmaf((float)gr_dp4a_i4(sv, wv), sh_s_sc[rr][gl] * wsc, f_acc[rr]);
                     }
                 };
                 int g = g0;

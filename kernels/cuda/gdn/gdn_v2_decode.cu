@@ -380,12 +380,14 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
     const int j_base = vt * V_TILE + (tx << 2);
     const int j_conv = vt * V_TILE + tid;
 
+    const int eff_k_dim = FUSED_NORM_HAD ? 128 : k_dim;
+    const int eff_v_dim = FUSED_NORM_HAD ? 128 : v_dim;
     const int slot = d_slots ? d_slots[b] : b;
     const bool slot_live = (slot >= 0 && slot < slots);
-    const bool v_any_active = (j_base < v_dim);
-    const bool v_full4 = (j_base + 3 < v_dim);
-    const bool qk_active = (tid < k_dim);
-    const bool v_conv_active = (tid < V_TILE) && (j_conv < v_dim);
+    const bool v_any_active = FUSED_NORM_HAD ? true : (j_base < eff_v_dim);
+    const bool v_full4 = FUSED_NORM_HAD ? true : (j_base + 3 < eff_v_dim);
+    const bool qk_active = (FUSED_NORM_HAD && V_TILE == 16) ? true : (tid < eff_k_dim);
+    const bool v_conv_active = FUSED_NORM_HAD ? (tid < V_TILE) : ((tid < V_TILE) && (j_conv < eff_v_dim));
     const bool v_live = slot_live && v_any_active;
     const bool qk_live = slot_live && qk_active;
     const bool v_conv_live = slot_live && v_conv_active;
@@ -442,14 +444,14 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
         if (v_any_active) {
             const SsmT* ss_head = src_ssm + ssm_head_off;
-            const bool vec4_ok = v_full4 && ((v_dim & 3) == 0) && (((uintptr_t)ss_head & SSM_ALIGN_MASK) == 0u);
+            const bool vec4_ok = v_full4 && ((eff_v_dim & 3) == 0) && (((uintptr_t)ss_head & SSM_ALIGN_MASK) == 0u);
             if (vec4_ok) {
-                const int s_stride = GDN_DEC_K_THREADS * v_dim;
-                const SsmT* s_ptr = ss_head + ty * v_dim + j_base;
+                const int s_stride = GDN_DEC_K_THREADS * eff_v_dim;
+                const SsmT* s_ptr = ss_head + ty * eff_v_dim + j_base;
                 #pragma unroll
                 for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                     int i = ty + m * GDN_DEC_K_THREADS;
-                    if (i < k_dim) {
+                    if (FUSED_NORM_HAD || i < eff_k_dim) {
                         gdn_dec_load_ssm4<SsmT>(s_ptr, s_reg[m]);
                     }
                     s_ptr += s_stride;
@@ -458,11 +460,11 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 #pragma unroll
                 for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                     int i = ty + m * GDN_DEC_K_THREADS;
-                    if (i < k_dim) {
-                        const SsmT* row_s = ss_head + i * v_dim;
+                    if (FUSED_NORM_HAD || i < eff_k_dim) {
+                        const SsmT* row_s = ss_head + i * eff_v_dim;
                         #pragma unroll
                         for (int c = 0; c < 4; ++c) {
-                            if (j_base + c < v_dim) s_reg[m][c] = gdn_dec_load_ssm1<SsmT>(row_s + j_base + c);
+                            if (j_base + c < eff_v_dim) s_reg[m][c] = gdn_dec_load_ssm1<SsmT>(row_s + j_base + c);
                         }
                     }
                 }
@@ -500,11 +502,12 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
     }
 
+    const int loop_seqlen = FUSED_NORM_HAD ? 1 : seqlen;
     #pragma unroll 1
-    for (int t = 0; t < seqlen; ++t) {
-        const int64_t tok = (int64_t)b * seqlen + t;
+    for (int t = 0; t < loop_seqlen; ++t) {
+        const int64_t tok = FUSED_NORM_HAD ? (int64_t)b : ((int64_t)b * seqlen + t);
         const half* row = qkv + tok * width;
-        float* sh_vv_t = sh_vv + (t & 1) * V_TILE;
+        float* sh_vv_t = FUSED_NORM_HAD ? sh_vv : (sh_vv + (t & 1) * V_TILE);
 
         if (tid < V_TILE) {
             half xv = v_conv_live ? __ldg(row + cvc) : __float2half(0.0f);
@@ -602,7 +605,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         float op_base[4] = {0, 0, 0, 0};
         float k_reg[GDN_DEC_K_PER_THREAD];
         float q_reg[GDN_DEC_K_PER_THREAD];
-        const bool full_k = (k_dim == GDN_MAX_D);
+        const bool full_k = FUSED_NORM_HAD ? true : (k_dim == GDN_MAX_D);
         if (v_live) {
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
@@ -724,8 +727,54 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
         }
     }
 
+    if ((!CHECKPOINT || step_conv_stride_elems == 0) && dst_conv) {
+        half* wdst = dst_conv + ls * conv_per_ls;
+        if (v_conv_live) {
+            store_conv4_h2(wdst + (int64_t)cvc * GDN_K, cv0, cv1);
+        }
+        if constexpr (WRITE_QK_CONV == 1) {
+            if (qk_writer) {
+                store_conv4_h2(wdst + (int64_t)qci * GDN_K, cq0, cq1);
+                store_conv4_h2(wdst + (int64_t)kci * GDN_K, ck0, ck1);
+            }
+        } else if constexpr (WRITE_QK_CONV == 2) {
+            if (sh_is_last && qk_live) {
+                store_conv4_h2(wdst + (int64_t)qci * GDN_K, cq0, cq1);
+                store_conv4_h2(wdst + (int64_t)kci * GDN_K, ck0, ck1);
+            }
+        }
+    }
+    if ((!CHECKPOINT || step_ssm_stride_elems == 0) && dst_ssm && v_live) {
+        SsmT* ds_head = dst_ssm + ssm_head_off;
+        const bool vec4_ok = v_full4 && ((eff_v_dim & 3) == 0) && (((uintptr_t)ds_head & SSM_ALIGN_MASK) == 0u);
+        if (vec4_ok) {
+            const int s_stride = GDN_DEC_K_THREADS * eff_v_dim;
+            SsmT* d_ptr = ds_head + ty * eff_v_dim + j_base;
+            #pragma unroll
+            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
+                int i = ty + m * GDN_DEC_K_THREADS;
+                if (FUSED_NORM_HAD || i < eff_k_dim) {
+                    gdn_dec_store_ssm4<SsmT>(d_ptr, s_reg[m]);
+                }
+                d_ptr += s_stride;
+            }
+        } else {
+            #pragma unroll
+            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
+                int i = ty + m * GDN_DEC_K_THREADS;
+                if (FUSED_NORM_HAD || i < eff_k_dim) {
+                    SsmT* row_d = ds_head + i * eff_v_dim;
+                    #pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (j_base + c < eff_v_dim) gdn_dec_store_ssm1<SsmT>(row_d + j_base + c, s_reg[m][c]);
+                    }
+                }
+            }
+        }
+    }
+
     if constexpr (FUSED_NORM_HAD) {
-        if (out_had != nullptr && seqlen == 1 && v_dim == 128) {
+        if (out_had != nullptr) {
             if (warp_id == 0) {
                 __threadfence();
                 __syncwarp();
@@ -842,52 +891,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                         atomicExch(&g_gdn_vhead_done[vh_idx], 0);
                     }
                     __threadfence();
-                }
-            }
-        }
-    }
-
-    if ((!CHECKPOINT || step_conv_stride_elems == 0) && dst_conv) {
-        half* wdst = dst_conv + ls * conv_per_ls;
-        if (v_conv_live) {
-            store_conv4_h2(wdst + (int64_t)cvc * GDN_K, cv0, cv1);
-        }
-        if constexpr (WRITE_QK_CONV == 1) {
-            if (qk_writer) {
-                store_conv4_h2(wdst + (int64_t)qci * GDN_K, cq0, cq1);
-                store_conv4_h2(wdst + (int64_t)kci * GDN_K, ck0, ck1);
-            }
-        } else if constexpr (WRITE_QK_CONV == 2) {
-            if (sh_is_last && qk_live) {
-                store_conv4_h2(wdst + (int64_t)qci * GDN_K, cq0, cq1);
-                store_conv4_h2(wdst + (int64_t)kci * GDN_K, ck0, ck1);
-            }
-        }
-    }
-    if ((!CHECKPOINT || step_ssm_stride_elems == 0) && dst_ssm && v_live) {
-        SsmT* ds_head = dst_ssm + ssm_head_off;
-        const bool vec4_ok = v_full4 && ((v_dim & 3) == 0) && (((uintptr_t)ds_head & SSM_ALIGN_MASK) == 0u);
-        if (vec4_ok) {
-            const int s_stride = GDN_DEC_K_THREADS * v_dim;
-            SsmT* d_ptr = ds_head + ty * v_dim + j_base;
-            #pragma unroll
-            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
-                int i = ty + m * GDN_DEC_K_THREADS;
-                if (i < k_dim) {
-                    gdn_dec_store_ssm4<SsmT>(d_ptr, s_reg[m]);
-                }
-                d_ptr += s_stride;
-            }
-        } else {
-            #pragma unroll
-            for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
-                int i = ty + m * GDN_DEC_K_THREADS;
-                if (i < k_dim) {
-                    SsmT* row_d = ds_head + i * v_dim;
-                    #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        if (j_base + c < v_dim) gdn_dec_store_ssm1<SsmT>(row_d + j_base + c, s_reg[m][c]);
-                    }
                 }
             }
         }

@@ -4,6 +4,15 @@ namespace {
 
 static __device__ int g_ple_slot_mode = 0;
 static __device__ int g_ple_slot0 = 0;
+static __device__ int g_ple_head_done[GR_DECODE_MAX_HC];
+
+__device__ __forceinline__ float ple_silu_f(float x) {
+    return __fdividef(x, 1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float ple_sigmoid_f(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+}
 
 __device__ __forceinline__ float2 ple_block_sum2(float v0, float v1, float* sh_warps, int num_warps) {
     int lane = threadIdx.x & 31;
@@ -145,7 +154,7 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
             float g = dot * (inv_q * inv_k * gate_scale);
             float ag = fmaxf(fabsf(g), 1e-6f);
             float ss = (g > 0.0f) ? sqrtf(ag) : ((g < 0.0f) ? -sqrtf(ag) : 0.0f);
-            float sig = 1.0f / (1.0f + expf(-ss));
+            float sig = ple_sigmoid_f(ss);
 
             float4 reg_v[3];
             float lsq_v = 0.0f;
@@ -179,10 +188,10 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                             float c1 = vv.y * scale * (1.0f + ncw.y) * cw.y;
                             float c2 = vv.z * scale * (1.0f + ncw.z) * cw.z;
                             float c3 = vv.w * scale * (1.0f + ncw.w) * cw.w;
-                            reg_q[i].x += c0 / (1.0f + expf(-c0));
-                            reg_q[i].y += c1 / (1.0f + expf(-c1));
-                            reg_q[i].z += c2 / (1.0f + expf(-c2));
-                            reg_q[i].w += c3 / (1.0f + expf(-c3));
+                            reg_q[i].x += ple_silu_f(c0);
+                            reg_q[i].y += ple_silu_f(c1);
+                            reg_q[i].z += ple_silu_f(c2);
+                            reg_q[i].w += ple_silu_f(c3);
                             s4[d4] = reg_q[i];
                         }
                     }
@@ -228,10 +237,10 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                                 }
                                 st4[(int64_t)(win - 1) * hc_vec + d4] = gn4;
                             }
-                            reg_q[i].x += cs0 / (1.0f + expf(-cs0));
-                            reg_q[i].y += cs1 / (1.0f + expf(-cs1));
-                            reg_q[i].z += cs2 / (1.0f + expf(-cs2));
-                            reg_q[i].w += cs3 / (1.0f + expf(-cs3));
+                            reg_q[i].x += ple_silu_f(cs0);
+                            reg_q[i].y += ple_silu_f(cs1);
+                            reg_q[i].z += ple_silu_f(cs2);
+                            reg_q[i].w += ple_silu_f(cs3);
                             s4[d4] = reg_q[i];
                         }
                     }
@@ -264,7 +273,7 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                             }
                             conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
                         }
-                        streams_f32[s_base + d] += conv_sum / (1.0f + expf(-conv_sum));
+                        streams_f32[s_base + d] += ple_silu_f(conv_sum);
                     }
                 }
             } else {
@@ -330,7 +339,7 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
         float g = dot * gate_scale;
         float ag = fmaxf(fabsf(g), 1e-6f);
         float ss = (g > 0.0f) ? sqrtf(ag) : ((g < 0.0f) ? -sqrtf(ag) : 0.0f);
-        float sig = 1.0f / (1.0f + expf(-ss));
+        float sig = ple_sigmoid_f(ss);
 
         float lsq_c = 0.0f;
         if (vec4_ok) {
@@ -371,10 +380,10 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                     float c2 = sig * vv.z * inv_c * (1.0f + ncw.z) * cw.z;
                     float c3 = sig * vv.w * inv_c * (1.0f + ncw.w) * cw.w;
                     float4 sv = s4[d4];
-                    sv.x += c0 / (1.0f + expf(-c0));
-                    sv.y += c1 / (1.0f + expf(-c1));
-                    sv.z += c2 / (1.0f + expf(-c2));
-                    sv.w += c3 / (1.0f + expf(-c3));
+                    sv.x += ple_silu_f(c0);
+                    sv.y += ple_silu_f(c1);
+                    sv.z += ple_silu_f(c2);
+                    sv.w += ple_silu_f(c3);
                     s4[d4] = sv;
                 }
             } else {
@@ -399,8 +408,7 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                         }
                         conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
                     }
-                    float silu_c = conv_sum / (1.0f + expf(-conv_sum));
-                    streams_f32[s_base + d] += silu_c;
+                    streams_f32[s_base + d] += ple_silu_f(conv_sum);
                 }
             }
         }
@@ -538,7 +546,7 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
         float g = dot * (inv_q * inv_k * gate_scale);
         float ag = fmaxf(fabsf(g), 1e-6f);
         float ss = (g > 0.0f) ? sqrtf(ag) : ((g < 0.0f) ? -sqrtf(ag) : 0.0f);
-        float sig = 1.0f / (1.0f + expf(-ss));
+        float sig = ple_sigmoid_f(ss);
 
         float4 reg_v[3];
         float lsq_v = 0.0f;
@@ -627,7 +635,7 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
     float g = dot * gate_scale;
     float ag = fmaxf(fabsf(g), 1e-6f);
     float ss = (g > 0.0f) ? sqrtf(ag) : ((g < 0.0f) ? -sqrtf(ag) : 0.0f);
-    float sig = 1.0f / (1.0f + expf(-ss));
+    float sig = ple_sigmoid_f(ss);
 
     float lsq_c = 0.0f;
     if (vec4_ok) {
@@ -678,7 +686,7 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
     gr_pdl_trigger();
 }
 
-__global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
+__global__ __launch_bounds__(256, 3) void ple_conv1d_parallel_kernel(
     float* __restrict__ streams_f32,
     const float* __restrict__ gn_buf,
     const half* __restrict__ conv1d_w,
@@ -689,8 +697,10 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
     int32_t hc_mult,
     int32_t conv_k,
     int32_t dilation,
-    int32_t max_slots)
+    int32_t max_slots,
+    int32_t fuse_state_update)
 {
+    __shared__ int sh_last;
     int h = (int)blockIdx.x;
     int r = (int)blockIdx.y;
     if (h >= hc_mult || r >= rows) return;
@@ -710,6 +720,33 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
 
     int mode = g_ple_slot_mode;
     if (mode == 2) {
+        if (fuse_state_update && r == 0) {
+            for (int rr = 0; rr < rows; ++rr) {
+                int slot = d_slots ? d_slots[rr] : 0;
+                if (slot < 0 || slot >= max_slots) slot = 0;
+                int64_t rs_base = (int64_t)rr * hc_hidden + base;
+                int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
+                for (int d = tid; d < hidden_dim; d += blockDim.x) {
+                    float gn = gn_buf[rs_base + d];
+                    int c = base + d;
+                    float conv_sum = gn * __half2float(conv1d_w[(int64_t)c * conv_k + (conv_k - 1)]);
+                    for (int tap = 0; tap < conv_k - 1; ++tap) {
+                        int hist_t = win - (conv_k - 1 - tap) * dilation;
+                        if (hist_t >= 0 && hist_t < win) {
+                            float hv = conv_state[slot_st_base + (int64_t)hist_t * hc_hidden + d];
+                            conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
+                        }
+                    }
+                    for (int t = 0; t < win - 1; ++t) {
+                        conv_state[slot_st_base + (int64_t)t * hc_hidden + d] =
+                            conv_state[slot_st_base + (int64_t)(t + 1) * hc_hidden + d];
+                    }
+                    conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
+                    streams_f32[rs_base + d] += ple_silu_f(conv_sum);
+                }
+                __syncthreads();
+            }
+        }
         gr_pdl_trigger();
         return;
     }
@@ -758,10 +795,10 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
                 float cs2 = fmaf(h0.z, w2.x, fmaf(h1.z, w2.y, fmaf(h2.z, w2.z, h3.z * w2.w)));
                 float cs3 = fmaf(h0.w, w3.x, fmaf(h1.w, w3.y, fmaf(h2.w, w3.z, h3.w * w3.w)));
                 float4 sv = s4[d4];
-                sv.x += cs0 / (1.0f + expf(-cs0));
-                sv.y += cs1 / (1.0f + expf(-cs1));
-                sv.z += cs2 / (1.0f + expf(-cs2));
-                sv.w += cs3 / (1.0f + expf(-cs3));
+                sv.x += ple_silu_f(cs0);
+                sv.y += ple_silu_f(cs1);
+                sv.z += ple_silu_f(cs2);
+                sv.w += ple_silu_f(cs3);
                 s4[d4] = sv;
             }
         } else {
@@ -781,7 +818,59 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
                     }
                     conv_sum = fmaf(hv, __half2float(conv1d_w[(int64_t)c * conv_k + tap]), conv_sum);
                 }
-                streams_f32[s_base + d] += conv_sum / (1.0f + expf(-conv_sum));
+                streams_f32[s_base + d] += ple_silu_f(conv_sum);
+            }
+        }
+        if (fuse_state_update) {
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                int arrived = atomicAdd(&g_ple_head_done[h], 1) + 1;
+                if (arrived == rows) {
+                    g_ple_head_done[h] = 0;
+                    sh_last = 1;
+                } else {
+                    sh_last = 0;
+                }
+            }
+            __syncthreads();
+            if (sh_last) {
+                if (vec4_ok) {
+                    if (win == 3 && rows >= 3) {
+                        const float4* src0 = reinterpret_cast<const float4*>(gn_buf + (int64_t)(rows - 3) * hc_hidden + base);
+                        const float4* src1 = reinterpret_cast<const float4*>(gn_buf + (int64_t)(rows - 2) * hc_hidden + base);
+                        const float4* src2 = reinterpret_cast<const float4*>(gn_buf + (int64_t)(rows - 1) * hc_hidden + base);
+                        float4* dst0 = reinterpret_cast<float4*>(conv_state + slot_st_base);
+                        float4* dst1 = reinterpret_cast<float4*>(conv_state + slot_st_base + (int64_t)hc_hidden);
+                        float4* dst2 = reinterpret_cast<float4*>(conv_state + slot_st_base + (int64_t)2 * hc_hidden);
+                        for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
+                            dst0[d4] = src0[d4];
+                            dst1[d4] = src1[d4];
+                            dst2[d4] = src2[d4];
+                        }
+                    } else {
+                        for (int t = 0; t < win; ++t) {
+                            int src = rows + t;
+                            const float4* src_p = (src < win)
+                                ? reinterpret_cast<const float4*>(conv_state + slot_st_base + (int64_t)src * hc_hidden)
+                                : reinterpret_cast<const float4*>(gn_buf + (int64_t)(src - win) * hc_hidden + base);
+                            float4* dst_p = reinterpret_cast<float4*>(conv_state + slot_st_base + (int64_t)t * hc_hidden);
+                            for (int d4 = tid; d4 < vec_dim; d4 += blockDim.x) {
+                                dst_p[d4] = src_p[d4];
+                            }
+                        }
+                    }
+                } else {
+                    for (int d = tid; d < hidden_dim; d += blockDim.x) {
+                        for (int t = 0; t < win; ++t) {
+                            int src = rows + t;
+                            float v = (src < win)
+                                ? conv_state[slot_st_base + (int64_t)src * hc_hidden + d]
+                                : gn_buf[(int64_t)(src - win) * hc_hidden + base + d];
+                            conv_state[slot_st_base + (int64_t)t * hc_hidden + d] = v;
+                        }
+                    }
+                }
             }
         }
     } else {
@@ -831,10 +920,10 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
                     st4[(int64_t)(win - 1) * hc_vec + d4] = gn4;
                 }
                 float4 sv = s4[d4];
-                sv.x += cs0 / (1.0f + expf(-cs0));
-                sv.y += cs1 / (1.0f + expf(-cs1));
-                sv.z += cs2 / (1.0f + expf(-cs2));
-                sv.w += cs3 / (1.0f + expf(-cs3));
+                sv.x += ple_silu_f(cs0);
+                sv.y += ple_silu_f(cs1);
+                sv.z += ple_silu_f(cs2);
+                sv.w += ple_silu_f(cs3);
                 s4[d4] = sv;
             }
         } else {
@@ -854,14 +943,14 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
                         conv_state[slot_st_base + (int64_t)(t + 1) * hc_hidden + d];
                 }
                 conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
-                streams_f32[s_base + d] += conv_sum / (1.0f + expf(-conv_sum));
+                streams_f32[s_base + d] += ple_silu_f(conv_sum);
             }
         }
     }
     gr_pdl_trigger();
 }
 
-__global__ __launch_bounds__(256, 4) void ple_update_conv_state_kernel(
+__global__ __launch_bounds__(256, 3) void ple_update_conv_state_kernel(
     float* __restrict__ streams_f32,
     const float* __restrict__ gn_buf,
     const half* __restrict__ conv1d_w,
@@ -956,7 +1045,7 @@ __global__ __launch_bounds__(256, 4) void ple_update_conv_state_kernel(
                         conv_state[slot_st_base + (int64_t)(t + 1) * hc_hidden + d];
                 }
                 conv_state[slot_st_base + (int64_t)(win - 1) * hc_hidden + d] = gn;
-                streams_f32[s_base + d] += conv_sum / (1.0f + expf(-conv_sum));
+                streams_f32[s_base + d] += ple_silu_f(conv_sum);
             }
             __syncthreads();
         }
@@ -1003,11 +1092,16 @@ static es_status_t es_ple_inject_impl(
                 return ES_ERR_CUDA;
             }
 
+            const int32_t fuse_state_update = (hc_mult <= GR_DECODE_MAX_HC) ? 1 : 0;
             if (launch_kernel_pdl(
                     ple_conv1d_parallel_kernel, par_grid, dim3((unsigned)threads), 0, cu_stream,
                     streams_f32, gn_buf, (const half*)conv1d_w, conv_state, d_slots,
-                    rows, hidden_dim, hc_mult, conv_k, dilation, max_slots) != cudaSuccess) {
+                    rows, hidden_dim, hc_mult, conv_k, dilation, max_slots,
+                    fuse_state_update) != cudaSuccess) {
                 return ES_ERR_CUDA;
+            }
+            if (fuse_state_update) {
+                return ES_OK;
             }
 
             dim3 upd_grid((unsigned)hc_mult, 1u, 1u);

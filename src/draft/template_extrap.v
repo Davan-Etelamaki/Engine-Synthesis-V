@@ -1425,7 +1425,10 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 		return TemplateProposal{}
 	}
 	lines, cur_partial := split_trailing_lines(tokens, dmap)
-	nl_prop := evaluate_chunks_with_grid(lines, cur_partial, dmap, eff_cap, false)
+	mut nl_prop := evaluate_chunks_with_grid(lines, cur_partial, dmap, eff_cap, false)
+	if nl_prop.draft.len < 6 {
+		nl_prop = evaluate_healed_newline_chunks(lines, cur_partial, dmap, eff_cap)
+	}
 	if nl_prop.draft.len >= 6 {
 		if nl_prop.period_len >= 2 && nl_prop.matched_periods == 2 {
 			cyc_prop := evaluate_code_blocks(tokens, lines, cur_partial, dmap, eff_cap)

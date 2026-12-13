@@ -2003,3 +2003,101 @@ fn test_r23_fresh_10x8_grid_svg_ws_typo_partial_recovery() {
 	mut te_p := TemplateExtrapolator{}
 	assert te_p.propose(prose, &dmap, 63).draft.len == 0
 }
+
+fn test_stray_newline_split_html_cards_and_prose_guard() {
+	vocab := [
+		'<div', ' class="', 'card', '" id="', 'card-', '"><h3>', 'Metric ', '</h3><p class="val">',
+		'</p><span class="delta">', '+', '%</span>', '</div>', '\n',
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog.',
+	]
+	mut s2id := map[string]u32{}
+	for idx, s in vocab {
+		s2id[s] = u32(idx)
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(vocab)
+	mut cards := []u32{}
+	for idx in 1 .. 36 {
+		id_s := '${idx}'
+		val_s := '${90 + idx * 10}'
+		mut parts := ['<div', ' class="']
+		if idx == 12 || idx == 27 {
+			parts << '\n'
+		}
+		parts << ['card', '" id="']
+		if idx == 32 {
+			parts << '\n'
+		}
+		parts << ['card-']
+		for ch in id_s {
+			parts << ch.ascii_str()
+		}
+		parts << ['"><h3>', 'Metric ']
+		for ch in id_s {
+			parts << ch.ascii_str()
+		}
+		if idx == 8 {
+			parts << '\n'
+		}
+		parts << ['</h3><p class="val">']
+		for ch in val_s {
+			parts << ch.ascii_str()
+		}
+		parts << ['</p><span class="delta">', '+']
+		for ch in id_s {
+			parts << ch.ascii_str()
+		}
+		parts << ['%</span>', '</div>', '\n']
+		cards << encode_test_parts(parts, s2id)
+	}
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut pos := 12
+	sam.ingest(cards[..pos])
+	mut rep_hits := 0
+	for pos < cards.len {
+		ctx := cards[..pos].clone()
+		mtp_len := if cards.len - pos >= 3 { 3 } else { cards.len - pos }
+		mtp_cand := cards[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		te_cand := te.try_propose_over_replay(ctx, &dmap, mtp_cand, sm.draft, used_replay, 0, 511)
+		mut prop := []u32{}
+		mut src := 'mtp'
+		if te_cand.len > 0 {
+			prop = te_cand.clone()
+			src = 'te'
+		} else if used_replay {
+			prop = sm.draft.clone()
+			src = 'rep'
+			rep_hits++
+		} else {
+			prop = mtp_cand.clone()
+		}
+		mut acc := 0
+		for acc < prop.len && pos + acc < cards.len && prop[acc] == cards[pos + acc] {
+			acc++
+		}
+		adv := if pos + acc < cards.len { acc + 1 } else { acc }
+		if src == 'te' {
+			te.observe(prop.len, acc, 511)
+		}
+		for i in 0 .. adv {
+			sam.extend(cards[pos + i])
+		}
+		pos += adv
+	}
+	assert rep_hits <= 4, 'expected <= 4 ReplaySAM hits on HTML cards with stray newlines, got ${rep_hits}'
+	assert te.total_accepted > u64(cards.len * 85 / 100), 'expected >85% tokens accepted via TemplateExtrapolator, got ${te.total_accepted}/${cards.len}'
+
+	// English prose zero-FP guard with stray mid-line newline splits.
+	prose := encode_test_parts([
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog.', '\n',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog.', '\n',
+		'The', ' quick', '\n', ' brown', ' fox', ' jumps', ' over', ' the', ' lazy', ' dog.', '\n',
+		'The', ' quick', '\n', ' brown',
+	], s2id)
+	mut te_p := TemplateExtrapolator{}
+	assert te_p.propose(prose, &dmap, 63).draft.len == 0
+	assert te_p.try_propose_over_replay(prose, &dmap, prose[..3], prose[..8], true, 0, 511).len == 0
+}
