@@ -1552,3 +1552,108 @@ fn test_template_extrap_r19_short_mtp_grid_html_cards_and_prose_guard() {
 	assert te_p.propose(prose, &dmap, 63).draft.len == 0
 	assert te_p.try_propose_over_replay(prose, &dmap, prose[..3], prose[..8], true, 0, 511).len == 0
 }
+
+fn test_r20_w1_full_10x8_grid_svg_80_rects_hits_le_6() {
+	mut strs := []string{len: 80}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		s := '${d}'
+		strs[d + 1] = s
+		s2id[s] = u32(d + 1)
+	}
+	fixed := {
+		u32(11): '\n'
+		u32(12): ' '
+		u32(13): '<'
+		u32(14): 'svg'
+		u32(15): ' viewBox'
+		u32(16): '="'
+		u32(17): '">\n'
+		u32(18): 'rect'
+		u32(19): ' x'
+		u32(20): '"'
+		u32(21): ' y'
+		u32(22): ' width="90"'
+		u32(23): ' height="90"'
+		u32(24): ' fill="#4f46e5"'
+		u32(25): ' />\n'
+		u32(29): 'The'
+		u32(30): ' quick'
+		u32(31): ' brown'
+		u32(32): ' fox'
+		u32(33): ' jumps'
+		u32(34): ' over'
+		u32(35): ' the'
+		u32(36): ' lazy'
+		u32(37): ' dog.'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready
+
+	// Exact 80-rect 10x8 SVG grid from ws_r19_samples/fresh_10x8_grid_svg.txt.
+	mut grid := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ', '1000', ' ',
+		'800', '">\n'], s2id)
+	for idx in 0 .. 80 {
+		x := (idx % 10) * 100
+		y := (idx / 10) * 100
+		grid << encode_test_parts(['<', 'rect', ' x', '="', '${x}', '"', ' y', '="', '${y}', '"',
+			' width="90"', ' height="90"', ' fill="#4f46e5"', ' />\n'], s2id)
+	}
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut sam_hits := u64(0)
+	mut pos := 12
+	sam.ingest(grid[..pos])
+	for pos < grid.len {
+		rem := grid.len - pos
+		mtp_len := if rem < 3 { rem } else { 3 }
+		mtp_cand := grid[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te.try_propose_over_replay(grid[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < grid.len && tpl_draft[acc] == grid[pos + acc] {
+				acc++
+			}
+			te.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= grid.len { acc + 1 } else { grid.len - pos }
+			for k in 0 .. step {
+				sam.extend(grid[pos + k])
+			}
+			pos += step
+		} else if used_replay {
+			sam_hits++
+			mut acc := 0
+			for acc < sm.draft.len && pos + acc < grid.len && sm.draft[acc] == grid[pos + acc] {
+				acc++
+			}
+			step := if pos + acc + 1 <= grid.len { acc + 1 } else { grid.len - pos }
+			for k in 0 .. step {
+				sam.extend(grid[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= grid.len { mtp_len } else { grid.len - pos }
+			for k in 0 .. step {
+				sam.extend(grid[pos + k])
+			}
+			pos += step
+		}
+	}
+	assert te.hits + sam_hits <= 6, 'expected <= 6 total hits on 80-rect 10x8 grid, got te=${te.hits} sam=${sam_hits}'
+	assert te.total_accepted > u64(grid.len * 88 / 100)
+
+	// English prose zero-FP guard.
+	prose := encode_test_parts(['The', ' quick', ' brown', ' fox', ' jumps', ' over', ' the',
+		' lazy', ' dog.', '\n', 'The', ' lazy', ' dog.', ' jumps', ' over', ' the', ' quick',
+		' brown', ' fox', '\n', 'The', ' quick'], s2id)
+	mut te_p := TemplateExtrapolator{}
+	assert te_p.propose(prose, &dmap, 63).draft.len == 0
+	assert te_p.try_propose_over_replay(prose, &dmap, prose[..3], prose[..8], true, 0, 511).len == 0
+}

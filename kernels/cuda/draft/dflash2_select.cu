@@ -754,6 +754,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_chain_
         }
         __syncthreads();
     }
+    es_internal::es_pdl_trigger();
 }
 
 // ============================================================================
@@ -1070,6 +1071,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
     if (tid == 0 && out_count != nullptr) {
         *out_count = final_count;
     }
+    es_internal::es_pdl_trigger();
 }
 
 // ============================================================================

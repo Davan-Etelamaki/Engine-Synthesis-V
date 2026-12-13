@@ -219,7 +219,11 @@ __device__ __forceinline__ float conv4_shift_dot_f32(
     float2 fc1 = __half22float2(c1);
     float2 fw0 = __half22float2(w0);
     float2 fw1 = __half22float2(w1);
-    return ((fc0.x * fw0.x + fc0.y * fw0.y) + (fc1.x * fw1.x + fc1.y * fw1.y)) + bias;
+    float s0 = fmaf(fc0.x, fw0.x, bias);
+    float s1 = fc0.y * fw0.y;
+    s0 = fmaf(fc1.x, fw1.x, s0);
+    s1 = fmaf(fc1.y, fw1.y, s1);
+    return s0 + s1;
 }
 
 template <bool CHECKPOINT>
@@ -235,27 +239,30 @@ __global__ void gdn_v2_qk_conv_update_kernel(
     int32_t slots, int32_t layer_idx,
     int64_t step_conv_stride_elems)
 {
+    const int b = blockIdx.x;
+    const int kg = blockIdx.y;
+    const int i = threadIdx.x;
+    const int slot = d_slots ? d_slots[b] : b;
+    const bool active = (i < k_dim) && (dst_conv != nullptr) && (slot >= 0 && slot < slots);
+    const int width = 2 * k_heads * k_dim + v_heads * v_dim;
+    const int64_t ls = (int64_t)layer_idx * slots + slot;
+    const int qci = q_col(kg, i, k_heads, k_dim);
+    const int kci = k_col(kg, i, k_heads, k_dim);
+    const half* cs = active ? (src_conv + ls * conv_per_ls) : nullptr;
+    const bool need_prior = active && ((CHECKPOINT && step_conv_stride_elems > 0) || (seqlen < GDN_K));
+    half2 nq0 = __float2half2_rn(0.0f), nq1 = __float2half2_rn(0.0f);
+    half2 nk0 = __float2half2_rn(0.0f), nk1 = __float2half2_rn(0.0f);
+    if (need_prior) {
+        load_conv4_h2(cs + (int64_t)qci * GDN_K, nq0, nq1);
+        load_conv4_h2(cs + (int64_t)kci * GDN_K, nk0, nk1);
+    }
+
     gdn_pdl_wait();
-    int b = blockIdx.x;
-    int kg = blockIdx.y;
-    int i = threadIdx.x;
-    int slot = d_slots ? d_slots[b] : b;
-    bool active = (i < k_dim) && (dst_conv != nullptr) && (slot >= 0 && slot < slots);
 
     if (active) {
-        int width = 2 * k_heads * k_dim + v_heads * v_dim;
-        int64_t ls = (int64_t)layer_idx * slots + slot;
-        int qci = q_col(kg, i, k_heads, k_dim);
-        int kci = k_col(kg, i, k_heads, k_dim);
-
-        const half* cs = src_conv + ls * conv_per_ls;
-
         bool did_ckpt = false;
         if constexpr (CHECKPOINT) {
             if (step_conv_stride_elems > 0) {
-                half2 nq0, nq1, nk0, nk1;
-                load_conv4_h2(cs + (int64_t)qci * GDN_K, nq0, nq1);
-                load_conv4_h2(cs + (int64_t)kci * GDN_K, nk0, nk1);
                 for (int t = 0; t < seqlen; ++t) {
                     int64_t tok = (int64_t)b * seqlen + t;
                     const half* row = qkv + tok * width;
@@ -273,7 +280,6 @@ __global__ void gdn_v2_qk_conv_update_kernel(
 
         if (!did_ckpt) {
             half* wdst = dst_conv + ls * conv_per_ls;
-            half2 nq0, nq1, nk0, nk1;
             if (seqlen >= GDN_K) {
                 int t_base = seqlen - GDN_K;
                 const half* r0 = qkv + ((int64_t)b * seqlen + (t_base + 0)) * width;
@@ -285,8 +291,6 @@ __global__ void gdn_v2_qk_conv_update_kernel(
                 nk0 = __halves2half2(r0[kci], r1[kci]);
                 nk1 = __halves2half2(r2[kci], r3[kci]);
             } else {
-                load_conv4_h2(cs + (int64_t)qci * GDN_K, nq0, nq1);
-                load_conv4_h2(cs + (int64_t)kci * GDN_K, nk0, nk1);
                 for (int t = 0; t < seqlen; ++t) {
                     const half* row = qkv + ((int64_t)b * seqlen + t) * width;
                     nq0 = __halves2half2(__high2half(nq0), __low2half(nq1));
@@ -768,22 +772,24 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                             }
                         }
 
-                        float sq = y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3;
+                        float sq0 = fmaf(y0, y0, y1 * y1);
+                        float sq1 = fmaf(y2, y2, y3 * y3);
+                        float sq = sq0 + sq1;
                         #pragma unroll
                         for (int m = 16; m > 0; m >>= 1) {
                             sq += __shfl_xor_sync(0xFFFFFFFFu, sq, m);
                         }
-                        float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + norm_eps);
+                        float inv_rms = rsqrtf(fmaf(sq, 1.0f / 128.0f, norm_eps));
 
                         float g0 = is_sigmoid ? gdn_dec_sigmoid_f(z0) : gdn_dec_silu_f(z0);
                         float g1 = is_sigmoid ? gdn_dec_sigmoid_f(z1) : gdn_dec_silu_f(z1);
                         float g2 = is_sigmoid ? gdn_dec_sigmoid_f(z2) : gdn_dec_silu_f(z2);
                         float g3 = is_sigmoid ? gdn_dec_sigmoid_f(z3) : gdn_dec_silu_f(z3);
 
-                        float v0 = y0 * inv_rms * w0 * g0 * s0;
-                        float v1 = y1 * inv_rms * w1 * g1 * s1;
-                        float v2 = y2 * inv_rms * w2 * g2 * s2;
-                        float v3 = y3 * inv_rms * w3 * g3 * s3;
+                        float v0 = (y0 * inv_rms) * ((w0 * s0) * g0);
+                        float v1 = (y1 * inv_rms) * ((w1 * s1) * g1);
+                        float v2 = (y2 * inv_rms) * ((w2 * s2) * g2);
+                        float v3 = (y3 * inv_rms) * ((w3 * s3) * g3);
 
                         float t0 = v0 + v1, d0 = v0 - v1;
                         float t1 = v2 + v3, d1 = v2 - v3;

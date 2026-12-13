@@ -618,12 +618,92 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                         const uint32_t* g_ptr = g_trellis + tile_off + lane;
                         const uint32_t* u_ptr = u_trellis + tile_off + lane;
                         uint32_t g_pf0 = 0u, g_pf1 = 0u, u_pf0 = 0u, u_pf1 = 0u;
-                        if (lane_in) {
-                            g_pf0 = __ldg(g_ptr);
-                            u_pf0 = __ldg(u_ptr);
-                            if (chunk_kt > 1) {
-                                g_pf1 = __ldg(g_ptr + slice_stride);
-                                u_pf1 = __ldg(u_ptr + slice_stride);
+                        if constexpr (bits == 3 && SWAP_AB) {
+                            if (__builtin_expect(chunk_kt == 8, 1)) {
+                                if (lane_in) {
+                                    g_pf0 = __ldg(g_ptr);
+                                    u_pf0 = __ldg(u_ptr);
+                                    g_pf1 = __ldg(g_ptr + slice_stride);
+                                    u_pf1 = __ldg(u_ptr + slice_stride);
+                                }
+                                #pragma unroll 2
+                                for (int tk = 0; tk < 8; tk += 2) {
+                                    uint32_t cur_g0 = g_pf0, cur_g1 = g_pf1, cur_u0 = u_pf0, cur_u1 = u_pf1;
+                                    if (tk < 6) {
+                                        g_ptr += 2 * slice_stride;
+                                        u_ptr += 2 * slice_stride;
+                                        if (lane_in) {
+                                            g_pf0 = __ldg(g_ptr);
+                                            u_pf0 = __ldg(u_ptr);
+                                            g_pf1 = __ldg(g_ptr + slice_stride);
+                                            u_pf1 = __ldg(u_ptr + slice_stride);
+                                        }
+                                    }
+                                    half2 f0_0[2], f1_0[2], f0_1[2], f1_1[2];
+                                    if constexpr (SWAP_AB) {
+                                        int col16 = tk * 2 + (lane >> 3);
+                                        int x_idx = rs_swap_row + (col16 ^ rs_swap_swz);
+                                        uint32_t x0_0, x1_0, x0_1, x1_1;
+                                        es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_xg[x_idx]);
+                                        es_dq_shfl<3, cb>(cur_g0, lane, f0_0, f1_0);
+                                        es_mma_m16n8k16(cg0[0],
+                                                        *reinterpret_cast<const uint32_t*>(&f0_0[0]),
+                                                        *reinterpret_cast<const uint32_t*>(&f1_0[0]),
+                                                        *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                                        *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                                        x0_0, x1_0);
+                                        es_dq_shfl<3, cb>(cur_g1, lane, f0_0, f1_0);
+                                        es_mma_m16n8k16(cg0[0],
+                                                        *reinterpret_cast<const uint32_t*>(&f0_0[0]),
+                                                        *reinterpret_cast<const uint32_t*>(&f1_0[0]),
+                                                        *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                                        *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                                        x0_1, x1_1);
+                                        if (cur_xu != cur_xg) {
+                                            es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_xu[x_idx]);
+                                        }
+                                        es_dq_shfl<3, cb>(cur_u0, lane, f0_0, f1_0);
+                                        es_mma_m16n8k16(cu0[0],
+                                                        *reinterpret_cast<const uint32_t*>(&f0_0[0]),
+                                                        *reinterpret_cast<const uint32_t*>(&f1_0[0]),
+                                                        *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                                        *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                                        x0_0, x1_0);
+                                        es_dq_shfl<3, cb>(cur_u1, lane, f0_0, f1_0);
+                                        es_mma_m16n8k16(cu0[0],
+                                                        *reinterpret_cast<const uint32_t*>(&f0_0[0]),
+                                                        *reinterpret_cast<const uint32_t*>(&f1_0[0]),
+                                                        *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                                        *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                                        x0_1, x1_1);
+                                    } else {
+                                        es_dq_shfl<3, cb>(cur_g0, lane, f0_0, f1_0);
+                                        es_dq_shfl<3, cb>(cur_g1, lane, f0_1, f1_1);
+                                        mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                                   *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                                   *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                                   *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                                   cur_xg, tk, cg0, cg1);
+                                        es_dq_shfl<3, cb>(cur_u0, lane, f0_0, f1_0);
+                                        es_dq_shfl<3, cb>(cur_u1, lane, f0_1, f1_1);
+                                        mma_mt_k32(*reinterpret_cast<const uint32_t*>(&f0_0[0]), *reinterpret_cast<const uint32_t*>(&f0_0[1]),
+                                                   *reinterpret_cast<const uint32_t*>(&f1_0[0]), *reinterpret_cast<const uint32_t*>(&f1_0[1]),
+                                                   *reinterpret_cast<const uint32_t*>(&f0_1[0]), *reinterpret_cast<const uint32_t*>(&f0_1[1]),
+                                                   *reinterpret_cast<const uint32_t*>(&f1_1[0]), *reinterpret_cast<const uint32_t*>(&f1_1[1]),
+                                                   cur_xu, tk, cu0, cu1);
+                                    }
+                                }
+                                chunk_kt = 0;
+                            }
+                        }
+                        if (chunk_kt > 0) {
+                            if (lane_in) {
+                                g_pf0 = __ldg(g_ptr);
+                                u_pf0 = __ldg(u_ptr);
+                                if (chunk_kt > 1) {
+                                    g_pf1 = __ldg(g_ptr + slice_stride);
+                                    u_pf1 = __ldg(u_ptr + slice_stride);
+                                }
                             }
                         }
                         for (int tk = 0; tk < chunk_kt; tk += 2) {

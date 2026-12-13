@@ -254,9 +254,9 @@ pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap 
 				&& (tp.matched_periods >= 3 || mtp_cand.len < 2 || tpl_agree >= 2))
 			|| (mtp_cand.len == 0 && tp.matched_periods >= 3)
 	} else {
-		tpl_beats_stale_sam := tp.source == 'template' && tp.matched_periods >= 2
-			&& mtp_cand.len >= 1 && tpl_agree == mtp_cand.len
-			&& replay_draft.len > mtp_cand.len
+		tpl_beats_stale_sam := tp.source == 'template'
+			&& (tp.matched_periods >= 3 || (tp.period_len >= 2 && tp.matched_periods >= 2))
+			&& mtp_cand.len >= 2 && tpl_agree == mtp_cand.len && replay_draft.len > mtp_cand.len
 			&& leading_match_len(tp.draft, replay_draft) < replay_draft.len
 		tp.has_nonconst_slot && full_copy_streak < 2
 			&& (streak_ok || tpl_beats_stale_sam

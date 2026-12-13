@@ -109,7 +109,7 @@ void exl3_gemv_fast_wide_nt8_kernel(
         const int lane = threadIdx.x & 31;
         const int ntiles = n_dim >> 4;
         const int kt0 = (k_start >> 4) + warp;
-        if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
+        if (kt0 < (k_end >> 4) && nt_base + 8 <= ntiles && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * ntiles + nt_base) * TILE_U32;
             pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
         }
@@ -535,7 +535,7 @@ void exl3_gemv_fast_wide_mr_kernel(
         const int lane = threadIdx.x & 31;
         const int ntiles = n_dim >> 4;
         const int kt0 = (k_start >> 4) + warp;
-        if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
+        if (kt0 < (k_end >> 4) && nt_base + 8 <= ntiles && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * ntiles + nt_base) * TILE_U32;
             pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
         }
@@ -734,7 +734,7 @@ void exl3_gemv_mma_nt8_kernel(
         const int lane = threadIdx.x & 31;
         const int ntiles = n_dim >> 4;
         const int kt0 = (k_start >> 4) + warp;
-        if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
+        if (kt0 < (k_end >> 4) && nt_base + 8 <= ntiles && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * ntiles + nt_base) * TILE_U32;
             pf_tag = wide_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
         }

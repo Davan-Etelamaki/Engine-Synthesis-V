@@ -1280,4 +1280,22 @@ fn test_code_extrap_r19_python_defs_and_csharp_props_short_mtp_replay() {
 	}
 	assert te_cs.hits + sam_cs_hits <= 9
 	assert te_cs.total_accepted > u64(cs.len * 75 / 100)
+
+	// 3. Guard tpl_beats_stale_sam: cold 1D template must not override SAM on 1-token MTP
+	// or 2-period post-typo matches (fresh_csharp_props Metric11 -> Metric10 regression).
+	mut typo_ctx := enc_code(['    ', 'public', ' int', ' Metric', '10', ' { get; set; } = ',
+		'120', ';', '\n', '    ', 'public', ' int', ' Metric', '11', ' { get; set; } = ', '130',
+		';', '\n'], s2id)
+	replay_stub := enc_code(['    ', 'public', ' int', ' Metric', '10', ' { get; set; } = ',
+		'100', ';', '\n'], s2id)
+	mut te_guard := TemplateExtrapolator{}
+	assert te_guard.try_propose_over_replay(typo_ctx, &dmap, replay_stub[..1], replay_stub,
+		true, 0, 511).len == 0
+	assert te_guard.try_propose_over_replay(typo_ctx, &dmap, replay_stub[..3], replay_stub,
+		true, 0, 511).len == 0
+	// After 3 clean consecutive periods with >=2-token MTP agreement, template overrides stale SAM.
+	typo_ctx << enc_code(['    ', 'public', ' int', ' Metric', '12', ' { get; set; } = ', '140',
+		';', '\n'], s2id)
+	assert te_guard.try_propose_over_replay(typo_ctx, &dmap, replay_stub[..3], replay_stub,
+		true, 0, 511).len >= 6
 }
