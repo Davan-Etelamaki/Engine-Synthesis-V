@@ -58,13 +58,13 @@ fn tokens_equiv_horiz_ws(a u32, b u32, dmap &DigitVocabMap) bool {
 }
 
 // skeletons_match_ws_tolerant returns true when skeletons a and b are identical or differ
-// by at most 1 inserted, deleted, substituted, or fused horizontal-whitespace token.
+// by at most 2 inserted, deleted, substituted, or fused horizontal-whitespace tokens.
 fn skeletons_match_ws_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
 	if a == b {
 		return true
 	}
 	diff := a.len - b.len
-	if diff < -1 || diff > 1 {
+	if diff < -2 || diff > 2 {
 		return false
 	}
 	mut i := 0
@@ -76,27 +76,28 @@ fn skeletons_match_ws_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
 			j++
 			continue
 		}
-		if ws_edits >= 1 {
+		if ws_edits >= 2 {
 			return false
 		}
-		if diff == 1 && is_horiz_ws_tok(a[i], dmap) {
+		rem_diff := (a.len - i) - (b.len - j)
+		if rem_diff > 0 && is_horiz_ws_tok(a[i], dmap) {
 			i++
 			ws_edits++
-		} else if diff == -1 && is_horiz_ws_tok(b[j], dmap) {
+		} else if rem_diff < 0 && is_horiz_ws_tok(b[j], dmap) {
 			j++
 			ws_edits++
-		} else if diff == 1 && i + 1 < a.len && tokens_equiv_horiz_ws(a[i], b[j], dmap)
+		} else if rem_diff > 0 && i + 1 < a.len && tokens_equiv_horiz_ws(a[i], b[j], dmap)
 			&& is_horiz_ws_tok(a[i + 1], dmap) {
 			i += 2
 			j++
 			ws_edits++
-		} else if diff == -1 && j + 1 < b.len && tokens_equiv_horiz_ws(a[i], b[j], dmap)
+		} else if rem_diff < 0 && j + 1 < b.len && tokens_equiv_horiz_ws(a[i], b[j], dmap)
 			&& is_horiz_ws_tok(b[j + 1], dmap) {
 			i++
 			j += 2
 			ws_edits++
-		} else if diff == 0 && ((is_horiz_ws_tok(a[i], dmap) && is_horiz_ws_tok(b[j], dmap))
-			|| tokens_equiv_horiz_ws(a[i], b[j], dmap)) {
+		} else if (is_horiz_ws_tok(a[i], dmap) && is_horiz_ws_tok(b[j], dmap))
+			|| tokens_equiv_horiz_ws(a[i], b[j], dmap) {
 			i++
 			j++
 			ws_edits++
@@ -104,13 +105,21 @@ fn skeletons_match_ws_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
 			return false
 		}
 	}
-	if i < a.len {
-		return ws_edits == 0 && a.len - i == 1 && is_horiz_ws_tok(a[i], dmap)
+	for i < a.len {
+		if ws_edits >= 2 || !is_horiz_ws_tok(a[i], dmap) {
+			return false
+		}
+		i++
+		ws_edits++
 	}
-	if j < b.len {
-		return ws_edits == 0 && b.len - j == 1 && is_horiz_ws_tok(b[j], dmap)
+	for j < b.len {
+		if ws_edits >= 2 || !is_horiz_ws_tok(b[j], dmap) {
+			return false
+		}
+		j++
+		ws_edits++
 	}
-	return ws_edits <= 1
+	return ws_edits <= 2
 }
 
 // choose_majority_skeleton prefers the clean prior skeleton when the newest block carries
@@ -540,7 +549,54 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 		}
 		all_series << fv
 	}
-	w, phase, found := detect_2d_grid_geometry(all_series)
+	mut w, mut phase, mut found := detect_2d_grid_geometry(all_series)
+	mut partial_wrap_lock := false
+	mut partial_vals := []i64{}
+	if !found && n >= 3 && n <= tpl_grid_max_w && n_floats == 0 && cur_partial.len >= 4 {
+		last_pt := cur_partial[cur_partial.len - 1]
+		last_is_num := last_pt in dmap.tok_to_digit
+			|| (dmap.has_dot && last_pt == dmap.dot_tok)
+			|| (dmap.has_minus && last_pt == dmap.minus_tok)
+		if !last_is_num {
+			cur_blk := decompose_template_block(cur_partial, dmap)
+			if cur_blk.vals.len >= 2 && cur_blk.vals.len <= n_slots
+				&& cur_blk.float_vals.len == 0 && cur_blk.skeleton.len < last_blk.skeleton.len
+				&& cur_blk.skeleton == last_blk.skeleton[..cur_blk.skeleton.len] {
+				mut ext_ok := true
+				mut ext_series := [][]i64{cap: n_slots}
+				for s in 0 .. n_slots {
+					mut sv := all_series[s].clone()
+					if s < cur_blk.vals.len {
+						sv << cur_blk.vals[s]
+					} else {
+						for ci in 1 .. n {
+							if all_series[s][ci] != all_series[s][0] {
+								ext_ok = false
+								break
+							}
+						}
+						if !ext_ok {
+							break
+						}
+						sv << all_series[s][0]
+					}
+					ext_series << sv
+				}
+				if ext_ok {
+					pw, pp, pfound := detect_2d_grid_geometry(ext_series)
+					if pfound && pp == 0 && pw == n {
+						w, phase, found = pw, pp, true
+						partial_wrap_lock = true
+						partial_vals = []i64{cap: n_slots}
+						for s in 0 .. n_slots {
+							partial_vals << ext_series[s][n]
+						}
+						all_series = ext_series.clone()
+					}
+				}
+			}
+		}
+	}
 	if !found {
 		return TemplateProposal{}
 	}
@@ -548,10 +604,23 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 	mut slot_ok := []bool{len: n_slots}
 	mut all_ok := true
 	for s in 0 .. n_slots {
-		preds, ok := predict_2d_grid_series(all_series[s], w, phase, tpl_max_future_periods)
-		slot_preds[s] = preds
-		slot_ok[s] = ok
-		all_ok = all_ok && ok
+		if partial_wrap_lock {
+			tail_preds, ok := predict_2d_grid_series(all_series[s], w, phase, tpl_max_future_periods - 1)
+			if ok {
+				mut combined := []i64{cap: tail_preds.len + 1}
+				combined << partial_vals[s]
+				combined << tail_preds
+				slot_preds[s] = combined
+				slot_ok[s] = true
+			} else {
+				all_ok = false
+			}
+		} else {
+			preds, ok := predict_2d_grid_series(all_series[s], w, phase, tpl_max_future_periods)
+			slot_preds[s] = preds
+			slot_ok[s] = ok
+			all_ok = all_ok && ok
+		}
 	}
 	mut float_preds := [][]i64{len: n_floats}
 	mut float_ok := []bool{len: n_floats}

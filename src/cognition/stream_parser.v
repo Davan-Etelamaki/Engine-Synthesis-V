@@ -1,6 +1,7 @@
 module cognition
 
 import json2
+import strconv
 import strings
 
 pub struct ParsedToolCall {
@@ -52,6 +53,13 @@ pub mut:
 	in_code_fence      bool
 	in_inline_code     bool
 	at_line_start      bool = true
+	json_tc_started    bool
+	json_tc_name       string
+	json_tc_in_args    bool
+	json_tc_done       bool
+	json_tc_pos        int
+	json_tc_key        string
+	json_tc_in_str     bool
 }
 
 pub fn new_streaming_tool_parser() StreamParser {
@@ -796,12 +804,118 @@ fn trim_bounded_xml_param_whitespace(raw string) string {
 }
 
 fn (mut p StreamParser) reset_param_scan() {
-	p.param_scan_pos = 0
-	p.param_emitted_len = 0
-	p.param_in_double = false
-	p.param_in_single = false
-	p.param_in_bt = false
-	p.param_escaped = false
+	p.param_scan_pos, p.param_emitted_len = 0, 0
+	p.param_in_double, p.param_in_single, p.param_in_bt, p.param_escaped = false, false, false, false
+}
+
+fn (mut p StreamParser) reset_json_tc_scan() {
+	p.json_tc_started, p.json_tc_in_args, p.json_tc_done, p.json_tc_in_str = false, false, false, false
+	p.json_tc_name, p.json_tc_key, p.json_tc_pos = '', '', 0
+}
+
+// Decode a JSON string escape at `s[i] == '\\'`; returns bytes consumed or 0 if incomplete before `limit`.
+fn decode_json_escape(s string, i int, limit int, mut sb strings.Builder) int {
+	if i + 1 >= limit { return 0 }
+	esc := s[i + 1]
+	if esc == `u` {
+		if i + 5 >= limit { return 0 }
+		cp := strconv.parse_uint(s[i + 2..i + 6], 16, 32) or { sb.write_u8(`u`); return 2 }
+		if cp >= 0xd800 && cp <= 0xdbff {
+			if i + 6 >= limit { return 0 }
+			if s[i + 6] == `\\` && (i + 11 >= limit) { return 0 }
+			if s[i + 6] == `\\` && s[i + 7] == `u` {
+				lo := strconv.parse_uint(s[i + 8..i + 12], 16, 32) or { u64(0) }
+				if lo >= 0xdc00 && lo <= 0xdfff { sb.write_string(rune(0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)).str()); return 12 }
+			}
+		}
+		sb.write_string(rune(cp).str()); return 6
+	}
+	sb.write_u8(match esc { `"` { `"` } `\\` { `\\` } `/` { `/` } `n` { `\n` } `r` { `\r` } `t` { `\t` } `b` { u8(0x08) } `f` { u8(0x0c) } else { esc } })
+	return 2
+}
+
+// Scan JSON string body starting at `start` (past opening `"`). Returns (decoded, next_pos, closed).
+fn scan_json_str_chunk(s string, start int, limit int) (string, int, bool) {
+	mut sb, mut i := strings.new_builder(32), start
+	for i < limit {
+		if s[i] == `"` { return sb.str(), i + 1, true }
+		if s[i] == `\\` {
+			n := decode_json_escape(s, i, limit, mut sb)
+			if n == 0 { break }
+			i += n
+		} else { sb.write_u8(s[i]); i++ }
+	}
+	return sb.str(), i, false
+}
+
+fn skip_json_value_end(s string, start int, limit int) (int, bool) {
+	if start >= limit { return 0, false }
+	if s[start] == `"` { _, ep, ok := scan_json_str_chunk(s, start + 1, limit); return ep, ok }
+	if s[start] == `{` || s[start] == `[` {
+		mut depth, mut in_s, mut esc := 0, false, false
+		for i := start; i < limit; i++ {
+			ch := s[i]
+			if in_s {
+				if esc { esc = false } else if ch == `\\` { esc = true } else if ch == `"` { in_s = false }
+			} else if ch == `"` { in_s = true } else if ch == `{` || ch == `[` { depth++ } else if ch == `}` || ch == `]` {
+				depth--; if depth == 0 { return i + 1, true }
+			}
+		}
+		return 0, false
+	}
+	for i := start; i < limit; i++ { if s[i] in [`,`, `}`, `]`, ` `, `\t`, `\r`, `\n`] { return i, true } }
+	return 0, false
+}
+
+fn (mut p StreamParser) scan_json_tool_call_deltas(limit int, mut out []StreamDelta) {
+	if p.json_tc_done || limit <= p.json_tc_pos { return }
+	s := p.buf
+	if p.json_tc_pos == 0 {
+		mut i := 0
+		for i < limit && s[i] in [` `, `\t`, `\r`, `\n`] { i++ }
+		if i >= limit { return }
+		if s[i] != `{` { p.json_tc_done = true; return }
+		p.json_tc_pos = i + 1
+	}
+	for p.json_tc_pos < limit && !p.json_tc_done {
+		if p.json_tc_in_str {
+			chunk, next_i, closed := scan_json_str_chunk(s, p.json_tc_pos, limit)
+			if chunk.len > 0 { out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: p.json_tc_name, arg_key: p.json_tc_key, arg_delta: chunk } } }
+			p.json_tc_pos = next_i
+			if closed { p.json_tc_in_str, p.json_tc_key = false, ''; continue }
+			return
+		}
+		mut pos := p.json_tc_pos
+		for pos < limit && s[pos] in [` `, `\t`, `\r`, `\n`, `,`] { pos++ }
+		if pos >= limit { p.json_tc_pos = pos; return }
+		if s[pos] == `}` { p.json_tc_pos, p.json_tc_in_args, p.json_tc_done = pos + 1, false, true; return }
+		if s[pos] != `"` { p.json_tc_done = true; return }
+		key, mut np, kok := scan_json_str_chunk(s, pos + 1, limit)
+		if !kok { p.json_tc_pos = pos; return }
+		for np < limit && s[np] in [` `, `\t`, `\r`, `\n`] { np++ }
+		if np >= limit { p.json_tc_pos = pos; return }
+		if s[np] != `:` { p.json_tc_done = true; return }
+		mut vp := np + 1
+		for vp < limit && s[vp] in [` `, `\t`, `\r`, `\n`] { vp++ }
+		if vp >= limit { p.json_tc_pos = pos; return }
+		if !p.json_tc_in_args && key == 'name' && s[vp] == `"` {
+			fn_name, ep, vok := scan_json_str_chunk(s, vp + 1, limit)
+			if !vok { p.json_tc_pos = pos; return }
+			p.json_tc_pos = ep
+			if !p.json_tc_started && fn_name.len > 0 {
+				p.json_tc_started, p.json_tc_name = true, fn_name
+				out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: fn_name, is_start: true } }
+			}
+		} else if !p.json_tc_in_args && (key == 'arguments' || key == 'parameters') && p.json_tc_started && s[vp] == `{` {
+			p.json_tc_in_args, p.json_tc_pos = true, vp + 1
+		} else if p.json_tc_in_args && s[vp] == `"` {
+			p.json_tc_key, p.json_tc_in_str, p.json_tc_pos = key, true, vp + 1
+		} else {
+			ep, vok := skip_json_value_end(s, vp, limit)
+			if !vok { p.json_tc_pos = pos; return }
+			p.json_tc_pos = ep
+		}
+	}
 }
 
 pub fn (mut p StreamParser) feed(chunk string) []StreamDelta {
@@ -835,6 +949,7 @@ pub fn (mut p StreamParser) flush() []StreamDelta {
 		}
 		p.buf = ''
 		p.close_scan_pos = 0
+		p.reset_json_tc_scan()
 	}
 	return out
 }
@@ -858,6 +973,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					p.tool_name = ''
 					p.cur_param = ''
 					p.param_depth = 0
+					p.reset_json_tc_scan()
 					p.args = map[string]string{}
 					p.arg_order = []string{}
 					p.close_scan_pos = 0
@@ -1071,6 +1187,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 						// Literal `<tool_call>` mention in prose/code, not an actual tool call.
 						p.in_tool = false
 						p.close_scan_pos = 0
+						p.reset_json_tc_scan()
 						out << StreamDelta{
 							content: '<tool_call>' + p.buf
 						}
@@ -1090,6 +1207,7 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					p.buf = p.buf[fn_end..]
 					p.close_scan_pos = 0
 					p.reset_param_scan()
+					p.reset_json_tc_scan()
 					if p.stream_tool_deltas {
 						out << StreamDelta{
 							tool_call_delta: ToolCallDelta{
@@ -1101,26 +1219,22 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					}
 					continue
 				}
+				if p.stream_tool_deltas && is_json_cand {
+					p.scan_json_tool_call_deltas(if close_tc >= 0 { close_tc } else { p.buf.len }, mut out)
+				}
 				if close_tc >= 0 {
 					inner := p.buf[..close_tc]
+					was_json_started := p.json_tc_started
 					p.in_tool = false
 					p.close_scan_pos = 0
+					p.reset_json_tc_scan()
 					p.buf = p.buf[close_tc + close_tc_len..]
 					if tc := parse_json_tool_call(inner) {
 						if p.stream_tool_deltas {
-							out << StreamDelta{
-								tool_call_delta: ToolCallDelta{
-									index:    p.tool_call_index
-									name:     tc.name
-									is_start: true
-									is_end:   true
-								}
-							}
+							out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: tc.name, is_start: !was_json_started, is_end: true } }
 							p.tool_call_index++
 						}
-						out << StreamDelta{
-							tool_call: tc
-						}
+						out << StreamDelta{ tool_call: tc }
 					} else if inner.trim_space().len > 0 {
 						out << StreamDelta{
 							content: inner
@@ -1132,12 +1246,16 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					p.close_scan_pos = p.buf.len
 				}
 				if is_eof || p.buf.len > 131072 || (!is_eof && detect_arg_repetition_loop(p.buf)) {
+					was_json_started := p.json_tc_started
 					p.in_tool = false
 					p.close_scan_pos = 0
+					p.reset_json_tc_scan()
 					if tc := parse_json_tool_call(p.buf) {
-						out << StreamDelta{
-							tool_call: tc
+						if p.stream_tool_deltas && was_json_started {
+							out << StreamDelta{ tool_call_delta: ToolCallDelta{ index: p.tool_call_index, name: tc.name, is_end: true } }
+							p.tool_call_index++
 						}
+						out << StreamDelta{ tool_call: tc }
 					} else if p.buf.len > 0 {
 						out << StreamDelta{
 							content: if is_eof { p.buf } else { '<tool_call>' + p.buf }

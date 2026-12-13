@@ -716,3 +716,129 @@ fn test_normalize_sampler_params_nan_inf_guard() {
 	assert p.frequency_penalty == 0.0
 	assert p.max_tokens == 1
 }
+
+fn test_stream_parser_json_tool_call_incremental_deltas_and_escapes() {
+	// Build an 8 KB+ HTML payload with quotes, backslashes, newlines, tabs, slashes, and unicode escapes.
+	mut html_raw := '<!DOCTYPE html>\n<html><head><title>"Demo" \\\\ Path\t</title></head><body>\n'
+	for i in 0 .. 120 {
+		html_raw += '<section data-id="${i}" class="row_${i % 7}">Line ${i}: C:\\work\\site/index.html & <span title="x">ok</span></section>\n'
+	}
+	html_raw += '</body></html>'
+	assert html_raw.len > 8192
+
+	// JSON-escape html_raw, also exercising \/ and \u003c escapes.
+	mut html_json := json_quote_str(html_raw)
+	html_json = html_json[1..html_json.len - 1]
+	payload := 'Intro<tool_call>\n{"name":"write_file","arguments":{"path":"site\\/index.html","content":"\\u003c!--hdr--\\u003e' +
+		html_json + '","note":"line1\\nline2\\t\\"quoted\\"\\\\end"}}\n</tool_call>Outro'
+	expected_content := '<!--hdr-->' + html_raw
+	expected_note := 'line1\nline2\t"quoted"\\end'
+
+	for chunk_sz in [1, 2, 3, 5] {
+		mut p := new_streaming_tool_parser()
+		mut prose := ''
+		mut start_cnt := 0
+		mut end_cnt := 0
+		mut deltas_before_close := 0
+		mut got_final_tc := false
+		mut streamed := map[string]string{}
+		mut final_calls := []ParsedToolCall{}
+
+		for off := 0; off < payload.len; off += chunk_sz {
+			end := if off + chunk_sz < payload.len { off + chunk_sz } else { payload.len }
+			for d in p.feed(payload[off..end]) {
+				prose += d.content
+				if td := d.tool_call_delta {
+					assert td.index == 0
+					assert td.name == 'write_file'
+					if td.is_start {
+						start_cnt++
+					}
+					if td.arg_key.len > 0 && td.arg_delta.len > 0 {
+						streamed[td.arg_key] = streamed[td.arg_key] + td.arg_delta
+						if !got_final_tc {
+							deltas_before_close++
+						}
+					}
+					if td.is_end {
+						end_cnt++
+						assert !td.is_start, 'must not re-emit is_start on </tool_call> after incremental start'
+					}
+				}
+				if tc := d.tool_call {
+					got_final_tc = true
+					final_calls << tc
+				}
+			}
+		}
+		for d in p.flush() {
+			prose += d.content
+			if tc := d.tool_call {
+				final_calls << tc
+			}
+		}
+		assert prose == 'IntroOutro'
+		assert start_cnt == 1, 'chunk_sz=${chunk_sz} start_cnt=${start_cnt}'
+		assert end_cnt == 1, 'chunk_sz=${chunk_sz} end_cnt=${end_cnt}'
+		assert deltas_before_close > 50, 'chunk_sz=${chunk_sz} expected many incremental deltas before </tool_call>, got ${deltas_before_close}'
+		assert final_calls.len == 1
+		assert final_calls[0].name == 'write_file'
+		assert final_calls[0].args['path'] == 'site/index.html'
+		assert final_calls[0].args['content'] == expected_content
+		assert final_calls[0].args['note'] == expected_note
+		assert streamed['path'] == final_calls[0].args['path']
+		assert streamed['content'] == final_calls[0].args['content']
+		assert streamed['note'] == final_calls[0].args['note']
+	}
+}
+
+fn test_stream_parser_json_tool_call_mixed_non_string_and_multi_call() {
+	payload := '<tool_call>{"name":"deploy","arguments":{"env":"prod","replicas":3,"dry_run":false,"meta":{"tag":"v1\\"}\\"","ports":[80,443]},"notes":"ready\\ngo","extra":null}}</tool_call>' +
+		'<tool_call>{"name":"notify","arguments":{"msg":"done"}}</tool_call>'
+	for chunk_sz in [1, 3, 5, payload.len] {
+		mut p := new_streaming_tool_parser()
+		mut starts := []string{}
+		mut ends := []int{}
+		mut arg_keys_seen := map[string]string{}
+		mut final_calls := []ParsedToolCall{}
+		for off := 0; off < payload.len; off += chunk_sz {
+			end := if off + chunk_sz < payload.len { off + chunk_sz } else { payload.len }
+			for d in p.feed(payload[off..end]) {
+				if td := d.tool_call_delta {
+					if td.is_start {
+						starts << '${td.index}:${td.name}'
+					}
+					if td.arg_key.len > 0 && td.arg_delta.len > 0 {
+						k := '${td.index}:${td.arg_key}'
+						arg_keys_seen[k] = arg_keys_seen[k] + td.arg_delta
+					}
+					if td.is_end {
+						assert !td.is_start
+						ends << td.index
+					}
+				}
+				if tc := d.tool_call {
+					final_calls << tc
+				}
+			}
+		}
+		assert p.flush().len == 0
+		assert starts == ['0:deploy', '1:notify']
+		assert ends == [0, 1]
+		assert final_calls.len == 2
+		assert final_calls[0].name == 'deploy'
+		assert final_calls[0].args['env'] == 'prod'
+		assert final_calls[0].args['replicas'] == '3'
+		assert final_calls[0].args['dry_run'] == 'false'
+		assert final_calls[0].args['notes'] == 'ready\ngo'
+		assert arg_keys_seen['0:env'] == 'prod'
+		assert arg_keys_seen['0:notes'] == 'ready\ngo'
+		assert '0:replicas' !in arg_keys_seen
+		assert '0:dry_run' !in arg_keys_seen
+		assert '0:meta' !in arg_keys_seen
+		assert '0:extra' !in arg_keys_seen
+		assert final_calls[1].name == 'notify'
+		assert final_calls[1].args['msg'] == 'done'
+		assert arg_keys_seen['1:msg'] == 'done'
+	}
+}

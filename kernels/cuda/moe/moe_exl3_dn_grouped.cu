@@ -315,11 +315,36 @@ void moe_exl3_down_accum_grouped_kernel(
             sh_row[threadIdx.x] = p / top_k;
             sh_rw[threadIdx.x] = d_weights[p];
         }
-        __syncthreads();
-
         const uint32_t* d_trellis = (const uint32_t*)d_down_trellis[eid];
         const half* d_suh = d_down_suh ? (const half*)d_down_suh[eid] : nullptr;
         const half* d_svh = d_down_svh ? (const half*)d_down_svh[eid] : nullptr;
+        [[maybe_unused]] const int rs_swap = ((lane & 7) < len) ? (lane & 7) : 0;
+        [[maybe_unused]] const int rs_swap_row = rs_swap * 16;
+        [[maybe_unused]] const int rs_swap_swz = rs_swap & 7;
+        __syncthreads();
+
+        // Prefetch first K=32 of static EXL3 weights before PDL wait so cold
+        // expert HBM fetches overlap with the prior kernel's epilogue.
+        [[maybe_unused]] const uint64_t l2_pol = (bits >= 4 && bits <= 5) ? es_evict_first_policy() : 0ULL;
+        [[maybe_unused]] uint32_t pre_d0 = 0u, pre_d1 = 0u;
+        if constexpr (bits >= 1 && bits <= 4) {
+            if (tile_idx == pid_m && nt_valid && ch_start < ch_end && lane_in) {
+                const int k0_first = ch_start * CHUNK_K;
+                const int clen0 = (inter_dim - k0_first > CHUNK_K) ? CHUNK_K : (inter_dim - k0_first);
+                const int ckt0 = clen0 >> 4;
+                if (ckt0 > 0) {
+                    const size_t s_stride = (size_t)ntiles * TILE_U32;
+                    const size_t t_off0 = ((size_t)(k0_first >> 4) * ntiles + nt) * TILE_U32;
+                    if constexpr (bits < 4) {
+                        pre_d0 = __ldg(d_trellis + t_off0 + lane);
+                        if (ckt0 > 1) pre_d1 = __ldg(d_trellis + t_off0 + s_stride + lane);
+                    } else {
+                        pre_d0 = es_ld_evict_first_u32(d_trellis + t_off0 + lane, l2_pol);
+                        if (ckt0 > 1) pre_d1 = es_ld_evict_first_u32(d_trellis + t_off0 + s_stride + lane, l2_pol);
+                    }
+                }
+            }
+        }
 
         if (tile_idx == pid_m) es_internal::es_pdl_wait();
 
@@ -451,16 +476,21 @@ void moe_exl3_down_accum_grouped_kernel(
                     const size_t slice_stride = (size_t)ntiles * TILE_U32;
 
                     if constexpr (bits >= 1 && bits <= 4) {
-                        auto load_trellis = [](const uint32_t* p) -> uint32_t {
+                        auto load_trellis = [&](const uint32_t* p) -> uint32_t {
                             if constexpr (bits < 4) return __ldg(p);
-                            else return __ldcs(p);
+                            else return es_ld_evict_first_u32(p, l2_pol);
                         };
                         uint32_t d_pf0 = 0u, d_pf1 = 0u;
-                        if (lane_in) {
-                            d_pf0 = load_trellis(d_trellis + tile_off + lane);
-                        }
-                        if (chunk_kt > 1) {
-                            if (lane_in) d_pf1 = load_trellis(d_trellis + tile_off + slice_stride + lane);
+                        if (tile_idx == pid_m && ch == ch_start) {
+                            d_pf0 = pre_d0;
+                            d_pf1 = pre_d1;
+                        } else {
+                            if (lane_in) {
+                                d_pf0 = load_trellis(d_trellis + tile_off + lane);
+                            }
+                            if (chunk_kt > 1) {
+                                if (lane_in) d_pf1 = load_trellis(d_trellis + tile_off + slice_stride + lane);
+                            }
                         }
                         for (int tk = 0; tk < chunk_kt; tk += 2) {
                             uint32_t cur_d0 = d_pf0, cur_d1 = d_pf1;
@@ -475,10 +505,8 @@ void moe_exl3_down_accum_grouped_kernel(
                             if (tk + 1 < chunk_kt) {
                                 if constexpr (SWAP_AB) {
                                     int col16 = tk * 2 + (lane >> 3);
-                                    int r0 = lane & 7;
-                                    int rs = (r0 < len) ? r0 : 0;
                                     uint32_t x0_0, x1_0, x0_1, x1_1;
-                                    es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_x[rs * 16 + (col16 ^ (rs & 7))]);
+                                    es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_x[rs_swap_row + (col16 ^ rs_swap_swz)]);
                                     es_dq_shfl<bits, cb>(cur_d0, lane, f0_0, f1_0);
                                     es_mma_m16n8k16(c0[0],
                                                     *reinterpret_cast<const uint32_t*>(&f0_0[0]),
@@ -510,24 +538,24 @@ void moe_exl3_down_accum_grouped_kernel(
                             }
                         }
                     } else if constexpr (bits == 5) {
-                        uint32_t d_lo0 = __ldcs(d_trellis + tile_off + lane);
-                        uint32_t d_hi0 = (lane < 8) ? __ldcs(d_trellis + tile_off + 32 + lane) : 0u;
+                        uint32_t d_lo0 = es_ld_evict_first_u32(d_trellis + tile_off + lane, l2_pol);
+                        uint32_t d_hi0 = (lane < 8) ? es_ld_evict_first_u32(d_trellis + tile_off + 32 + lane, l2_pol) : 0u;
                         uint32_t d_lo1 = 0u, d_hi1 = 0u;
                         if (chunk_kt > 1) {
                             size_t off1 = tile_off + slice_stride;
-                            d_lo1 = __ldcs(d_trellis + off1 + lane);
-                            if (lane < 8) d_hi1 = __ldcs(d_trellis + off1 + 32 + lane);
+                            d_lo1 = es_ld_evict_first_u32(d_trellis + off1 + lane, l2_pol);
+                            if (lane < 8) d_hi1 = es_ld_evict_first_u32(d_trellis + off1 + 32 + lane, l2_pol);
                         }
                         for (int tk = 0; tk < chunk_kt; tk += 2) {
                             uint32_t cur_lo0 = d_lo0, cur_hi0 = d_hi0, cur_lo1 = d_lo1, cur_hi1 = d_hi1;
                             if (tk + 2 < chunk_kt) {
                                 size_t off2 = tile_off + (size_t)(tk + 2) * slice_stride;
-                                d_lo0 = __ldcs(d_trellis + off2 + lane);
-                                if (lane < 8) d_hi0 = __ldcs(d_trellis + off2 + 32 + lane);
+                                d_lo0 = es_ld_evict_first_u32(d_trellis + off2 + lane, l2_pol);
+                                if (lane < 8) d_hi0 = es_ld_evict_first_u32(d_trellis + off2 + 32 + lane, l2_pol);
                                 if (tk + 3 < chunk_kt) {
                                     size_t off3 = off2 + slice_stride;
-                                    d_lo1 = __ldcs(d_trellis + off3 + lane);
-                                    if (lane < 8) d_hi1 = __ldcs(d_trellis + off3 + 32 + lane);
+                                    d_lo1 = es_ld_evict_first_u32(d_trellis + off3 + lane, l2_pol);
+                                    if (lane < 8) d_hi1 = es_ld_evict_first_u32(d_trellis + off3 + 32 + lane, l2_pol);
                                 }
                             }
                             half2 f0_0[2], f1_0[2], f0_1[2], f1_1[2];

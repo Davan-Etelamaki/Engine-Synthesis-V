@@ -936,3 +936,223 @@ fn test_code_extrap_creative_svg_stops_css_skip_mirror_and_guards() {
 	], s2id)
 	assert te.propose(py_t, &dmap, 63).draft.len == 0
 }
+
+fn test_code_extrap_r17_fresh_v_structs_ws_typos_and_hits() {
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): ' '
+		u32(14): '\t'
+		u32(30): 'const'
+		u32(31): ' entries'
+		u32(32): ' ='
+		u32(33): ' [\n'
+		u32(34): 'Entry'
+		u32(35): '{'
+		u32(36): ' id'
+		u32(37): ':'
+		u32(38): ','
+		u32(39): ' port'
+		u32(40): ' weight'
+		u32(41): 'weight'
+		u32(42): ' },\n'
+		u32(43): ']\n'
+		u32(44): 'pub'
+		u32(45): ' fn'
+		u32(46): ' route'
+		u32(47): '('
+		u32(48): 'id'
+		u32(49): ' int'
+		u32(50): ')'
+		u32(51): ' string'
+		u32(52): ' {\n'
+		u32(53): '\treturn'
+		u32(54): ' match'
+		u32(55): '\t\t'
+		u32(56): ' {'
+		u32(57): " '"
+		u32(58): 'node'
+		u32(59): '_'
+		u32(60): "' }\n"
+		u32(61): 'else'
+		u32(62): 'none'
+		u32(63): '\t}\n'
+		u32(64): '}\n'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready
+
+	encode_entry := fn [s2id] (idx int, miss_w_sp bool, extra_p_sp bool) []u32 {
+		mut parts := ['\t', 'Entry', '{', ' id', ':', ' ', '${idx}', ',']
+		if extra_p_sp {
+			parts << ' '
+		}
+		parts << [' port', ':', ' ', '${8000 + idx}', ',']
+		parts << if miss_w_sp { 'weight' } else { ' weight' }
+		parts << [':', ' ', '${5 + 5 * idx}', ' },\n']
+		return enc_code(parts, s2id)
+	}
+	encode_arm := fn [s2id] (idx int, dbl_sp bool) []u32 {
+		mut parts := ['\t\t', '${idx}', ' {', " '"]
+		if dbl_sp {
+			parts << [' ', ' ']
+		}
+		parts << ['node', '_', '${idx}', "' }\n"]
+		return enc_code(parts, s2id)
+	}
+
+	// Build exact R17 fresh_v_structs sample (line 41 missing space, lines 42..46 extra space, line 74 two spaces).
+	mut full := enc_code(['const', ' entries', ' =', ' [\n'], s2id)
+	for idx in 1 .. 46 {
+		full << encode_entry(idx, idx == 40, idx >= 41)
+	}
+	entry_41_end := full.len - encode_entry(42, false, true).len * 4
+	full << enc_code([']\n', '\n', 'pub', ' fn', ' route', '(', 'id', ' int', ')', ' string', ' {\n',
+		'\treturn', ' match', ' id', ' {\n'], s2id)
+	for idx in 1 .. 36 {
+		full << encode_arm(idx, idx == 24)
+	}
+	full << enc_code(['\t\t', 'else', ' {', " '", 'none', "' }\n", '\t}\n', '}\n'], s2id)
+
+	// Direct check: line 42 (extra space before port + restored space before weight = 2 ws diffs from line 41)
+	// still matches and extrapolates lines 43..46 cleanly.
+	te_probe := TemplateExtrapolator{}
+	p_l42 := te_probe.propose(full[..entry_41_end], &dmap, 255)
+	assert p_l42.source == 'template' && p_l42.draft.len >= 40
+	assert dec_code(p_l42.draft, strs).starts_with('\tEntry{ id: 42,  port: 8042, weight: 215 },\n')
+
+	// Direct check: line 74 ('  node_24' with 2 separate space tokens) matches and emits clean 'node_25'.
+	mut arms_to_24 := enc_code(['pub', ' fn', ' route', '(', 'id', ' int', ')', ' string', ' {\n',
+		'\treturn', ' match', ' id', ' {\n'], s2id)
+	for idx in 1 .. 25 {
+		arms_to_24 << encode_arm(idx, idx == 24)
+	}
+	p_a24 := te_probe.propose(arms_to_24, &dmap, 255)
+	assert p_a24.source == 'template' && p_a24.draft.len >= 40
+	assert dec_code(p_a24.draft, strs).starts_with("\t\t25 { 'node_25' }\n\t\t26 { 'node_26' }\n")
+
+	// End-to-end replay simulation across the entire file: <= 8 template hits.
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut pos := 4
+	sam.ingest(full[..pos])
+	for pos < full.len {
+		rem := full.len - pos
+		mtp_len := if rem < 15 { rem } else { 15 }
+		mtp_cand := full[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te.try_propose_over_replay(full[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < full.len && tpl_draft[acc] == full[pos + acc] {
+				acc++
+			}
+			te.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= full.len { acc + 1 } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= full.len { mtp_len } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		}
+	}
+	assert te.hits >= 4 && te.hits <= 8
+	assert te.total_accepted > u64(full.len * 75 / 100)
+}
+
+fn test_code_extrap_r17_creative_svg_stops_and_html_css_majority() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'      ', '<stop', ' offset', '="', '%"', ' ', ' stop', '-color', '="#', ' stop-opacity',
+		'"/>\n', '050518', '0d1030', '1a1a4a', 'fffbe0', 'ffeeb8', 'ffe9a0',
+		'    ', '   ', ' --', 'bg', 'surface', '-2', 'text', '-muted', ':', ' #', ';\n',
+		'f4f6fa', 'ffffff', 'eef1f6', '1e2430', '6b7686', '12151c', '1c212c', '252b38', 'e8ebf2',
+		'border', ' 1px', ' solid', ' var', '(--', 'border', ');\n', ' none',
+		'color', 'text', ' #fff',
+		'The', ' quick', ' brown', ' fox', ' jumps', ' over',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. SVG <stop> double-space alignment padding (0%"  stop-color) bridged cleanly to 1-space stop-color.
+	svg_stops := enc_code([
+		'      ', '<stop', ' offset', '="', '0', '%"', ' ', ' stop', '-color', '="#', '050518', '"/>\n',
+		'      ', '<stop', ' offset', '="', '45', '%"', ' stop', '-color', '="#', '0d1030', '"/>\n',
+		'      ', '<stop', ' offset', '="', '80',
+	], s2id)
+	p_stop := te.propose(svg_stops, &dmap, 63)
+	assert p_stop.source == 'wildcard'
+	assert dec_code(p_stop.draft, strs) == '%" stop-color="#'
+
+	// 2. Single-prior <stop> with double-space padding emits clean 1-space attribute bridge.
+	svg_single := enc_code([
+		'      ', '<stop', ' offset', '="', '0', '%"', ' ', ' stop', '-color', '="#', '050518', '"/>\n',
+		'      ', '<stop', ' offset', '="', '45',
+	], s2id)
+	p_single := te.propose(svg_single, &dmap, 63)
+	assert p_single.source == 'wildcard'
+	assert dec_code(p_single.draft, strs) == '%" stop-color="#'
+
+	// 3. CSS :root -> [data-theme="dark"] mirror reports matched_periods >= 3 after 3 mirrored props.
+	css_mirror := enc_code([
+		'   ', ' --', 'bg', ':', ' #', 'f4f6fa', ';\n',
+		'   ', ' --', 'surface', ':', ' #', 'ffffff', ';\n',
+		'   ', ' --', 'surface', '-2', ':', ' #', 'eef1f6', ';\n',
+		'   ', ' --', 'text', ':', ' #', '1e2430', ';\n',
+		'   ', ' --', 'text', '-muted', ':', ' #', '6b7686', ';\n',
+		'   ', ' --', 'bg', ':', ' #', '12151c', ';\n',
+		'   ', ' --', 'surface', ':', ' #', '1c212c', ';\n',
+		'   ', ' --', 'surface', '-2', ':', ' #', '252b38', ';\n',
+		'   ', ' --', 'text', ':', ' #', 'e8ebf2', ';\n',
+	], s2id)
+	p_mir := te.propose(css_mirror, &dmap, 63)
+	assert p_mir.source == 'wildcard' && p_mir.matched_periods >= 3
+	assert dec_code(p_mir.draft, strs) == '    --text-muted: #'
+
+	// 4. CSS repeated declaration majority recall ignores outlier (border: none; / color: #fff;).
+	css_border := enc_code([
+		'    ', 'border', ':', ' 1px', ' solid', ' var', '(--', 'border', ');\n',
+		'    ', 'border', ':', ' none', ';\n',
+		'    ', 'border', ':', ' 1px', ' solid', ' var', '(--', 'border', ');\n',
+		'    ', 'border', ':',
+	], s2id)
+	p_border := te.propose(css_border, &dmap, 63)
+	assert p_border.source == 'wildcard' && p_border.matched_periods == 2
+	assert dec_code(p_border.draft, strs) == ' 1px solid var(--border);\n'
+
+	css_color := enc_code([
+		'    ', 'color', ':', ' var', '(--', 'text', ');\n',
+		'    ', 'color', ':', ' var', '(--', 'text', ');\n',
+		'    ', 'color', ':', ' #fff', ';\n',
+		'    ', 'color', ':',
+	], s2id)
+	p_color := te.propose(css_color, &dmap, 63)
+	assert p_color.source == 'wildcard' && p_color.matched_periods == 2
+	assert dec_code(p_color.draft, strs) == ' var(--text);\n'
+
+	// 5. Zero false positives on English prose.
+	prose := enc_code([
+		'The', ' quick', ' brown', ' fox', ' jumps', '\n',
+		'The', ' quick', ' brown', ' fox', ' over', '\n',
+		'The', ' quick',
+	], s2id)
+	assert te.propose(prose, &dmap, 63).draft.len == 0
+}

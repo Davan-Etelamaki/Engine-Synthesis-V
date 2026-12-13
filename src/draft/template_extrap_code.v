@@ -739,12 +739,17 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 	blk1 := decompose_code_block(blocks[blocks.len - 1], dmap)
 	blk0 := decompose_code_block(blocks[blocks.len - 2], dmap)
 	mut segments := [][]u32{}
-	if blk0.parsed.skeleton == blk1.parsed.skeleton {
+	mut ws_single := false
+	same_slot_shape := blk0.parsed.vals.len == blk1.parsed.vals.len
+		&& blk0.parsed.float_vals.len == blk1.parsed.float_vals.len
+		&& blk0.parsed.hex_runs.len == blk1.parsed.hex_runs.len
+	if same_slot_shape && skeletons_match_ws_tolerant(blk0.parsed.skeleton, blk1.parsed.skeleton, dmap) {
 		n_var := blk1.parsed.vals.len + blk1.parsed.float_vals.len + blk1.parsed.hex_runs.len
 		if blk1.parsed.skeleton.len < 4 || n_var < 1 {
 			return TemplateProposal{}
 		}
 		segments = [blk1.parsed.skeleton]
+		ws_single = blk0.parsed.skeleton != blk1.parsed.skeleton
 	} else {
 		mut aligned := false
 		segments, aligned = align_code_skeletons(blk0.parsed.skeleton, blk1.parsed.skeleton, dmap, is_inline)
@@ -752,8 +757,29 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 			return TemplateProposal{}
 		}
 	}
-	m1, ok1 := match_code_block_to_segments(blk1, segments)
-	m0, ok0 := match_code_block_to_segments(blk0, segments)
+	match_blk := fn [segments, ws_single, blk1, dmap] (b CodeDecompBlock) (CodeMatchedBlock, bool) {
+		if ws_single {
+			if b.parsed.vals.len == blk1.parsed.vals.len
+				&& b.parsed.float_vals.len == blk1.parsed.float_vals.len
+				&& b.parsed.hex_runs.len == blk1.parsed.hex_runs.len
+				&& skeletons_match_ws_tolerant(b.parsed.skeleton, blk1.parsed.skeleton, dmap) {
+				return CodeMatchedBlock{
+					slots: WildcardBlockSlots{
+						vals:        b.parsed.vals
+						widths:      b.parsed.widths
+						zpad:        b.parsed.zpad
+						float_vals:  b.parsed.float_vals
+						float_fracs: b.parsed.float_fracs
+						hex_runs:    b.parsed.hex_runs
+					}
+				}, true
+			}
+			return CodeMatchedBlock{}, false
+		}
+		return match_code_block_to_segments(b, segments)
+	}
+	m1, ok1 := match_blk(blk1)
+	m0, ok0 := match_blk(blk0)
 	if !ok1 || !ok0 {
 		return TemplateProposal{}
 	}
@@ -761,7 +787,7 @@ fn evaluate_code_cycle_wildcard(blocks [][]u32, cur_partial []u32, dmap &DigitVo
 	mut rev_matched := [m1, m0]
 	for b_i := 2; b_i < k_lim; b_i++ {
 		blk := decompose_code_block(blocks[blocks.len - 1 - b_i], dmap)
-		mb, ok := match_code_block_to_segments(blk, segments)
+		mb, ok := match_blk(blk)
 		if !ok {
 			break
 		}

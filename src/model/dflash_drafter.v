@@ -915,13 +915,22 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 		return error('dflash2_embed_block_bf16 failed: rc=${rc_emb}')
 	}
 
+	mut pending_res := unsafe { nil }
 	for li, lw in d.layers {
 		if lw.input_layernorm_w != unsafe { nil } {
-			rc := cuda.rmsnorm_f16(d.x_buf, lw.input_layernorm_w, unsafe { nil }, d.x_norm_buf,
-				total_rows, h, d.cfg.rms_norm_eps, 0, 2, stream)
-			if rc != 0 {
-				return error('dflash layer ${li} input_layernorm failed: rc=${rc}')
+			rc := if pending_res != unsafe { nil } {
+				cuda.rmsnorm_f16(pending_res, lw.input_layernorm_w, d.x_buf, d.x_norm_buf,
+					total_rows, h, d.cfg.rms_norm_eps, 1, 2, stream)
+			} else {
+				cuda.rmsnorm_f16(d.x_buf, lw.input_layernorm_w, unsafe { nil }, d.x_norm_buf,
+					total_rows, h, d.cfg.rms_norm_eps, 0, 2, stream)
 			}
+			pending_res = unsafe { nil }
+			if rc != 0 { return error('dflash layer ${li} input_layernorm failed: rc=${rc}') }
+		} else if pending_res != unsafe { nil } {
+			rc_ra := cuda.dflash2_residual_add_bf16(d.x_buf, pending_res, total_rows * h, stream)
+			pending_res = unsafe { nil }
+			if rc_ra != 0 { return error('dflash layer ${li} residual_add_bf16 failed: rc=${rc_ra}') }
 		}
 		// Causal dynamic depthwise convolution (attention input, side=0)
 		mut attn_in := d.x_norm_buf
@@ -1027,33 +1036,36 @@ fn (mut d DFlashDrafter) run_backbone_gpu(bsz int, embed_w voidptr, lm_head_fn f
 				}
 				mlp_res_in = d.conv_out_buf
 			}
-			rc_ra := cuda.dflash2_residual_add_bf16(d.x_buf, mlp_res_in, total_rows * h, stream)
-			if rc_ra != 0 {
-				return error('dflash layer ${li} residual_add_bf16 failed: rc=${rc_ra}')
-			}
+			pending_res = mlp_res_in
 		}
 	}
 	if d.norm_w != unsafe { nil } {
-		rc_fn := cuda.rmsnorm_f16(d.x_buf, d.norm_w, unsafe { nil }, d.x_norm_buf, total_rows, h,
-			d.cfg.rms_norm_eps, 0, 2, stream)
-		if rc_fn != 0 {
-			return error('dflash final norm failed: rc=${rc_fn}')
+		rc_fn := if pending_res != unsafe { nil } {
+			cuda.rmsnorm_f16(pending_res, d.norm_w, d.x_buf, d.x_norm_buf, total_rows, h,
+				d.cfg.rms_norm_eps, 1, 2, stream)
+		} else {
+			cuda.rmsnorm_f16(d.x_buf, d.norm_w, unsafe { nil }, d.x_norm_buf, total_rows, h,
+				d.cfg.rms_norm_eps, 0, 2, stream)
 		}
+		if rc_fn != 0 { return error('dflash final norm failed: rc=${rc_fn}') }
+	} else if pending_res != unsafe { nil } {
+		rc_ra := cuda.dflash2_residual_add_bf16(d.x_buf, pending_res, total_rows * h, stream)
+		if rc_ra != 0 { return error('dflash final residual_add_bf16 failed: rc=${rc_ra}') }
 	}
 	if d.sel_proj_w != unsafe { nil } {
 		rc_sp := cuda.gemv_dense(d.x_norm_buf, d.sel_proj_w, d.sel_hidden_buf, total_rows, h,
 			i32(d.cfg.selector_rank), 1, stream)
-		if rc_sp != 0 {
-			return error('dflash selector proj failed: rc=${rc_sp}')
-		}
-	}
-	rc_b2h := cuda.dflash2_cast_bf16_to_f16(d.x_norm_buf, d.x_norm_f16_buf, total_rows * h, stream)
-	if rc_b2h != 0 {
-		return error('dflash cast_bf16_to_f16 failed: rc=${rc_b2h}')
+		if rc_sp != 0 { return error('dflash selector proj failed: rc=${rc_sp}') }
 	}
 	if skip_root_row && bsz == 1 && bs > 1 {
-		lm_head_fn(unsafe { voidptr(u64(d.x_norm_f16_buf) + u64(h) * 2) }, d.logits_f16_buf, bs - 1)!
+		row_off := u64(h) * 2
+		rc_b2h := cuda.dflash2_cast_bf16_to_f16(unsafe { voidptr(u64(d.x_norm_buf) + row_off) },
+			unsafe { voidptr(u64(d.x_norm_f16_buf) + row_off) }, (total_rows - 1) * h, stream)
+		if rc_b2h != 0 { return error('dflash cast_bf16_to_f16 failed: rc=${rc_b2h}') }
+		lm_head_fn(unsafe { voidptr(u64(d.x_norm_f16_buf) + row_off) }, d.logits_f16_buf, bs - 1)!
 	} else {
+		rc_b2h := cuda.dflash2_cast_bf16_to_f16(d.x_norm_buf, d.x_norm_f16_buf, total_rows * h, stream)
+		if rc_b2h != 0 { return error('dflash cast_bf16_to_f16 failed: rc=${rc_b2h}') }
 		lm_head_fn(d.x_norm_f16_buf, d.logits_f16_buf, int(total_rows))!
 	}
 	if cast_f32 {

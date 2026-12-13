@@ -1257,3 +1257,127 @@ fn test_template_extrap_minified_10x8_svg_grid_and_html_cards() {
 	assert card_e_acc >= 120.0
 	assert card_acc > u64(full_cards.len * 8 / 10)
 }
+
+fn test_template_extrap_r17_fresh_10x8_grid_svg_partial_wrap_and_ramp() {
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): ' '
+		u32(30): '<'
+		u32(31): 'svg'
+		u32(32): ' viewBox'
+		u32(33): '="'
+		u32(34): '">\n'
+		u32(35): 'rect'
+		u32(36): ' x'
+		u32(37): '"'
+		u32(38): ' y'
+		u32(39): ' width'
+		u32(40): ' height'
+		u32(41): ' fill'
+		u32(42): '="#'
+		u32(43): 'f'
+		u32(44): 'e'
+		u32(45): ' />\n'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready
+
+	encode_rect := fn [s2id] (x int, y int) []u32 {
+		return encode_test_parts(['<', 'rect', ' x', '="', '${x}', '"', ' y', '="', '${y}', '"',
+			' width', '="', '90', '"', ' height', '="', '90', '"', ' fill', '="#', '4', 'f',
+			'4', '6', 'e', '5', '"', ' />\n'], s2id)
+	}
+	mut row0 := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ', '1000', ' ',
+		'800', '">\n'], s2id)
+	for idx in 0 .. 10 {
+		row0 << encode_rect(idx * 100, 0)
+	}
+
+	// Mid-line Row 1 Col 0 lock-on once y="100" closes (trailing quote, not digit).
+	mut partial_ok := row0.clone()
+	partial_ok << encode_test_parts(['<', 'rect', ' x', '="', '0', '"', ' y', '="', '100', '"'], s2id)
+	te_probe := TemplateExtrapolator{}
+	p_wrap := te_probe.propose(partial_ok, &dmap, 511)
+	assert p_wrap.source == 'template' && p_wrap.period_len == 10 && p_wrap.draft.len == 511
+	dec_wrap := decode_test_toks(p_wrap.draft, strs)
+	assert dec_wrap.starts_with(' width="90" height="90" fill="#4f46e5" />\n<rect x="100" y="100"')
+	assert dec_wrap.contains('<rect x="900" y="100" width="90" height="90" fill="#4f46e5" />\n<rect x="0" y="200"')
+
+	// Guard: do not lock on while trailing y="1 digit is still incomplete.
+	mut partial_incomp := row0.clone()
+	partial_incomp << encode_test_parts(['<', 'rect', ' x', '="', '0', '"', ' y', '="', '1'], s2id)
+	p_incomp := te_probe.propose(partial_incomp, &dmap, 511)
+	assert p_incomp.period_len != 10
+
+	// observe() ramps cap to 511 when accepted >= 127 even below 60% of 255.
+	mut te_ramp := TemplateExtrapolator{streak: 1, cap: 255}
+	te_ramp.observe(255, 145, 511)
+	assert te_ramp.streak == 2 && te_ramp.cap == 511
+
+	// Full 60-line replay simulation with realistic SAM fallback: combined hits <= 8.
+	mut full := row0.clone()
+	for idx in 10 .. 59 {
+		full << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut sam_hits := u64(0)
+	mut pos := 12
+	sam.ingest(full[..pos])
+	for pos < full.len {
+		rem := full.len - pos
+		mtp_len := if rem < 15 { rem } else { 15 }
+		mtp_cand := full[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te.try_propose_over_replay(full[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < full.len && tpl_draft[acc] == full[pos + acc] {
+				acc++
+			}
+			te.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= full.len { acc + 1 } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		} else if used_replay {
+			sam_hits++
+			mut acc := 0
+			for acc < sm.draft.len && pos + acc < full.len && sm.draft[acc] == full[pos + acc] {
+				acc++
+			}
+			step := if pos + acc + 1 <= full.len { acc + 1 } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= full.len { mtp_len } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		}
+	}
+	total_hits := te.hits + sam_hits
+	assert te.hits >= 4 && te.hits <= 6
+	assert total_hits <= 8
+	assert te.total_accepted > u64(full.len * 85 / 100)
+}

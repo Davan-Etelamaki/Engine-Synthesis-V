@@ -244,6 +244,19 @@ fn extrapolate_css_prop_mirror(lines [][]u32, cur_partial []u32, dmap &DigitVoca
 		if !nxt.valid {
 			continue
 		}
+		mut matched_run := 2
+		mut a_idx := n - 3
+		mut b_idx := j - 2
+		for a_idx >= 0 && b_idx >= 0 && matched_run < 8 {
+			pa := parse_css_custom_prop_line(lines[a_idx], dmap)
+			pb := parse_css_custom_prop_line(lines[b_idx], dmap)
+			if !pa.valid || !pb.valid || pa.key != pb.key {
+				break
+			}
+			matched_run++
+			a_idx--
+			b_idx--
+		}
 		mut cand := []u32{cap: last_p.indent.len + nxt.key.len + nxt.opener.len}
 		cand << last_p.indent
 		cand << nxt.key
@@ -260,7 +273,7 @@ fn extrapolate_css_prop_mirror(lines [][]u32, cur_partial []u32, dmap &DigitVoca
 		if cand.len >= 4 {
 			return TemplateProposal{
 				draft:             cand
-				matched_periods:   2
+				matched_periods:   matched_run
 				slot_count:        1
 				period_len:        1
 				has_nonconst_slot: true
@@ -471,12 +484,17 @@ fn extrapolate_single_prior_tag_tail(prev []u32, opener_len int, cur_partial []u
 	if ci != cs.len || pi >= ps.len {
 		return TemplateProposal{}
 	}
-	// Emit deterministic attribute tokens from ps[pi..] until the next numeric/hex/quoted value.
+	// Emit deterministic attribute tokens from ps[pi..] until the next numeric/hex/quoted value,
+	// skipping redundant alignment padding spaces before an already-space-prefixed attribute token.
 	mut out := []u32{cap: 16}
 	for k := pi; k < ps.len && out.len < eff_cap; k++ {
 		tok := ps[k]
 		if tok == tpl_slot_sentinel || tok == tpl_float_sentinel || tok == tpl_hex_sentinel {
 			break
+		}
+		if is_horiz_ws_tok(tok, dmap) && k + 1 < ps.len
+			&& (dmap.code_vocab.tok_lead_ws[ps[k + 1]] > 0 || is_horiz_ws_tok(ps[k + 1], dmap)) {
+			continue
 		}
 		out << tok
 		if cv.ends_eq_quote[tok] || tok == dmap.newline_tok || dmap.ends_with_nl[tok] {
@@ -640,17 +658,73 @@ fn extrapolate_css_decl_and_code_lcp(lines [][]u32, cur_partial []u32, dmap &Dig
 	if lcp > eff_cap {
 		lcp = eff_cap
 	}
-	if lcp < 4 {
-		return TemplateProposal{}
+	if lcp >= 4 {
+		return TemplateProposal{
+			draft:             tails[0][..lcp].clone()
+			matched_periods:   tails.len
+			slot_count:        1
+			period_len:        1
+			has_nonconst_slot: true
+			source:            'wildcard'
+		}
 	}
-	return TemplateProposal{
-		draft:             tails[0][..lcp].clone()
-		matched_periods:   tails.len
-		slot_count:        1
-		period_len:        1
-		has_nonconst_slot: true
-		source:            'wildcard'
+	// When an outlier declaration (e.g. border: none;) shortens the all-tails LCP, recall
+	// the most frequent repeated exact tail (ties broken by recency) or the longest recent pair LCP.
+	mut best_idx := -1
+	mut best_cnt := 1
+	for ti := 0; ti < tails.len; ti++ {
+		if tails[ti].len < 4 {
+			continue
+		}
+		mut cnt := 1
+		for tj := ti + 1; tj < tails.len; tj++ {
+			if tails[tj] == tails[ti] {
+				cnt++
+			}
+		}
+		if cnt > best_cnt {
+			best_cnt = cnt
+			best_idx = ti
+		}
 	}
+	if best_idx >= 0 {
+		out_len := if tails[best_idx].len > eff_cap { eff_cap } else { tails[best_idx].len }
+		if out_len >= 4 {
+			return TemplateProposal{
+				draft:             tails[best_idx][..out_len].clone()
+				matched_periods:   best_cnt
+				slot_count:        1
+				period_len:        1
+				has_nonconst_slot: true
+				source:            'wildcard'
+			}
+		}
+	}
+	mut pair_lcp := 0
+	for ti := 1; ti < tails.len; ti++ {
+		lim := if tails[ti].len < tails[0].len { tails[ti].len } else { tails[0].len }
+		mut m := 0
+		for m < lim && tails[ti][m] == tails[0][m] {
+			m++
+		}
+		if m > pair_lcp {
+			pair_lcp = m
+		}
+	}
+	if pair_lcp > eff_cap {
+		pair_lcp = eff_cap
+	}
+	if pair_lcp >= 4 {
+		return TemplateProposal{
+			draft:             tails[0][..pair_lcp].clone()
+			matched_periods:   2
+			slot_count:        1
+			period_len:        1
+			has_nonconst_slot: true
+			source:            'wildcard'
+		}
+	}
+	return TemplateProposal{}
 }
 
 fn evaluate_creative_blocks(tokens []u32, lines [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_cap int) TemplateProposal {

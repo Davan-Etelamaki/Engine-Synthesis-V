@@ -245,7 +245,9 @@ pub fn (mut te TemplateExtrapolator) try_propose_over_replay(tokens []u32, dmap 
 	}
 	tpl_agree := leading_match_len(tp.draft, mtp_cand)
 	sam_agree := if used_replay { leading_match_len(replay_draft, mtp_cand) } else { 0 }
-	streak_ok := te.streak >= 1 && (mtp_cand.len == 0 || tpl_agree >= 1 || tp.matched_periods >= 3)
+	streak_ok := te.streak >= 1 && (mtp_cand.len == 0
+		|| (!used_replay && tpl_agree >= 1)
+		|| (used_replay && (tpl_agree > sam_agree || tpl_agree == mtp_cand.len)))
 	ok := if !used_replay {
 		streak_ok
 			|| (mtp_cand.len >= 1 && tpl_agree >= 1
@@ -268,12 +270,17 @@ pub fn (mut te TemplateExtrapolator) observe(proposed int, accepted int, max_tok
 	}
 	te.total_proposed += u64(proposed)
 	te.total_accepted += u64(accepted)
-	if accepted >= 4 && accepted * 5 >= proposed * 3 {
+	if (accepted >= 4 && accepted * 5 >= proposed * 3) || accepted >= 127 {
 		te.streak++
 		te.cap = fast_template_ramp_width(te.cap, max_tokens)
 	} else if accepted < 63 && (accepted < 4 || accepted * 5 < proposed * 2) {
-		te.streak = 0
-		te.cap = 63
+		if te.streak >= 2 && accepted >= 32 {
+			te.streak = 1
+			te.cap = if max_tokens < 255 { max_tokens } else { 255 }
+		} else {
+			te.streak = 0
+			te.cap = 63
+		}
 	}
 }
 
@@ -720,6 +727,9 @@ fn evaluate_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMap, eff_c
 			if covered > best_all_ok_covered {
 				best_all_ok = prop
 				best_all_ok_covered = covered
+			}
+			if period == 1 && prop.matched_periods >= 8 {
+				break
 			}
 		} else if best_partial.draft.len == 0 {
 			best_partial = prop
