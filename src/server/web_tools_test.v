@@ -1,0 +1,362 @@
+module server
+
+import json2
+import net
+import os
+import strings
+import time
+
+fn start_mock_http_server(handler fn (string) string) !(u16, thread) {
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	addr := listener.addr()!
+	port := addr.port()!
+	t := spawn fn (mut l net.TcpListener, h fn (string) string) {
+		for {
+			mut conn := l.accept() or { break }
+			mut buf := []u8{len: 8192}
+			n := conn.read(mut buf) or { 0 }
+			req := if n > 0 { buf[..n].bytestr() } else { '' }
+			resp := h(req)
+			conn.write_string(resp) or {}
+			conn.close() or {}
+		}
+	}(mut listener, handler)
+	return port, t
+}
+
+fn parse_req_path(req string) string {
+	lines := req.split('\r\n')
+	if lines.len == 0 {
+		return '/'
+	}
+	parts := lines[0].split(' ')
+	if parts.len >= 2 {
+		return parts[1]
+	}
+	return '/'
+}
+
+fn test_execute_web_search_invalid_queries() {
+	mut cache := WebSearchCache{}
+	cfg := WebToolsConfig{
+		searxng_url: 'http://127.0.0.1:1'
+	}
+	for payload in ['{}', '{"query": ""}', '{"query": "   "}', '{"queries": [null, "  "]}',
+		'not-json'] {
+		out := execute_web_search(payload, cfg, mut cache)
+		obj := json2.decode[json2.Any](out) or { panic(err) }.as_map()
+		assert obj['success'] or { json2.Any(true) }.bool() == false
+		assert obj['error_code'] or { json2.Any('') }.str() == 'invalid_request'
+	}
+}
+
+fn test_execute_web_search_multi_query_dedup_partial_fail_and_cache() {
+	port, _ := start_mock_http_server(fn (req string) string {
+		path := parse_req_path(req)
+		if path.contains('q=boom') {
+			return 'HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail'
+		}
+		if path.contains('q=alpha') {
+			long_snip := strings.repeat(`a`, 600)
+			body := '{"results":[{"title":"A1","url":"https://a.example/1","content":"${long_snip}"},{"title":"Dup","url":"https://dup.example/","content":"from alpha"},{"title":"NoUrl","url":"","content":"drop me"}]}'
+			return 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+		}
+		body := '{"results":[{"title":"Dup2","url":"https://dup.example/","content":"from beta"},{"title":"B1","url":"https://b.example/1","content":"beta snippet"}]}'
+		return 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+	}) or { panic(err) }
+
+	cfg := WebToolsConfig{
+		searxng_url: 'http://127.0.0.1:${port}'
+	}
+	mut cache := WebSearchCache{}
+
+	// Multi-query with partial failure + dedup + snippet cap + empty URL drop
+	out := execute_web_search('{"queries": [null, "  ", "boom", "alpha", "beta", "gamma", "delta"]}',
+		cfg, mut cache)
+	obj := json2.decode[json2.Any](out) or { panic(err) }.as_map()
+	assert obj['success'] or { json2.Any(false) }.bool() == true
+	assert obj['query'] or { json2.Any('') }.str() == 'boom'
+	results := obj['results'] or { json2.Any([]json2.Any{}) }.as_array()
+	assert results.len == 3
+	first := results[0].as_map()
+	assert first['url'] or { json2.Any('') }.str() == 'https://a.example/1'
+	assert first['snippet'] or { json2.Any('') }.str().len == 500
+
+	// Cache hit returns identical payload even if we point to dead port? Key includes searxng_url,
+	// so same cfg hits cache directly.
+	out2 := execute_web_search('{"queries": ["boom", "alpha", "beta", "gamma"]}', cfg, mut
+		cache)
+	assert out2 == out
+
+	// All-queries failure returns search_failed
+	fail_out := execute_web_search('{"queries": ["boom", "boom"]}', cfg, mut cache)
+	fail_obj := json2.decode[json2.Any](fail_out) or { panic(err) }.as_map()
+	assert fail_obj['success'] or { json2.Any(true) }.bool() == false
+	assert fail_obj['error_code'] or { json2.Any('') }.str() == 'search_failed'
+}
+
+fn test_validate_fetch_url_ssrf_guard() {
+	// Invalid schemes
+	if _ := validate_fetch_url('file:///etc/passwd', '') {
+		assert false, 'file scheme must be rejected'
+	}
+	if _ := validate_fetch_url('ftp://example.com/', '') {
+		assert false, 'ftp scheme must be rejected'
+	}
+	if _ := validate_fetch_url('http:///nohost', '') {
+		assert false, 'empty host must be rejected'
+	}
+
+	// Unconditional denies (even when present in allowed_nets)
+	meta_ip := ['100', '100', '100', '200'].join('.')
+	cgnat_ip := ['100', '64', '0', '1'].join('.')
+	rfc1918_a := ['10', '0', '0', '5'].join('.')
+	rfc1918_b := ['172', '18', '0', '2'].join('.')
+	unconditional := [
+		'http://169.254.169.254/latest/meta-data/',
+		'http://${meta_ip}/latest/meta-data/',
+		'http://[::ffff:${meta_ip}]/latest/meta-data/',
+		'http://[fd00:ec2::254]/latest/meta-data/',
+		'http://0.0.0.0/',
+		'http://[::]/',
+		'http://[fe80::1]/',
+		'http://224.0.0.1/',
+	]
+	for u in unconditional {
+		if _ := validate_fetch_url(u, '169.254.0.0/16,${meta_ip}/32,fd00:ec2::254/128') {
+			assert false, 'must unconditionally refuse ${u}'
+		} else {
+			assert err.msg().starts_with('ssrf_refused:')
+		}
+	}
+
+	// Non-global private/CGNAT/ULA refused by default
+	for u in ['http://${rfc1918_a}/', 'http://${rfc1918_b}:8080/', 'http://${cgnat_ip}/',
+		'http://[fc00::1]/'] {
+		if _ := validate_fetch_url(u, '') {
+			assert false, 'must refuse non-global ${u}'
+		} else {
+			assert err.msg().starts_with('ssrf_refused:')
+		}
+	}
+
+	// Explicit allowlist permits matching RFC1918 CIDR
+	host := validate_fetch_url('http://10.99.0.42:8080/health', '10.99.0.0/24') or {
+		assert false, 'allowed_nets should permit 10.99.0.42: ${err}'
+		''
+	}
+	assert host == '10.99.0.42'
+
+	// Loopback allowed for literal localhost names
+	for u in ['http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://[::1]:8080/'] {
+		_ := validate_fetch_url(u, '') or {
+			assert false, 'localhost ${u} should be allowed: ${err}'
+			''
+		}
+	}
+
+	// Unresolvable host -> ssrf_refused
+	if _ := validate_fetch_url('http://nonexistent.invalid.test.local/', '') {
+		assert false, 'unresolvable host must fail'
+	} else {
+		assert err.msg().starts_with('ssrf_refused:')
+	}
+}
+
+fn test_detect_fetch_block_priority_and_false_positives() {
+	// 1. cf-mitigated header wins
+	b1, r1, _ := detect_fetch_block(200, {
+		'CF-Mitigated': 'challenge'
+	}, '<html><body>' + strings.repeat(`x`, 2000) + '</body></html>', strings.repeat(`x`, 2000))
+	assert b1 && r1 == 'cloudflare_challenge'
+
+	// 2. Decisive <title>
+	b2, r2, _ := detect_fetch_block(200, map[string]string{}, '<html><head><title>Just a moment...</title></head><body>ok</body></html>',
+		'ok')
+	assert b2 && r2 == 'challenge_page'
+
+	// 3. HTTP 401/403/429
+	b401, r401, _ := detect_fetch_block(401, map[string]string{}, '', '')
+	assert b401 && r401 == 'http_401_auth_required'
+	b403, r403, _ := detect_fetch_block(403, map[string]string{}, '', '')
+	assert b403 && r403 == 'http_403_forbidden'
+	b429, r429, _ := detect_fetch_block(429, map[string]string{}, '', '')
+	assert b429 && r429 == 'http_429_rate_limited'
+
+	// 4. Structural marker + thin visible text -> blocked
+	b4, r4, _ := detect_fetch_block(200, map[string]string{}, '<script src="/cdn-cgi/challenge-platform/h/b"></script>',
+		'Checking your browser')
+	assert b4 && r4 == 'challenge_shell'
+
+	// 5. Structural marker + real article (>= 600 chars) + HTTP 200 -> NOT blocked
+	long_article := strings.repeat(`a`, 700)
+	b5, _, _ := detect_fetch_block(200, map[string]string{}, '<script src="https://challenges.cloudflare.com/turnstile"></script><p>${long_article}</p>',
+		long_article)
+	assert !b5
+
+	// 6. Structural marker + >= 600 chars + HTTP 503 -> blocked
+	b6, r6, _ := detect_fetch_block(503, map[string]string{}, '<div class="cf-turnstile"></div>',
+		long_article)
+	assert b6 && r6 == 'challenge_shell'
+}
+
+fn test_execute_web_fetch_html_redirect_block_truncation_and_obscura() {
+	port, _ := start_mock_http_server(fn (req string) string {
+		path := parse_req_path(req)
+		if path == '/bounce-ssrf' {
+			return 'HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+		}
+		if path == '/blocked' {
+			body := '<html><head><title>Just a moment...</title></head><body>Wait</body></html>'
+			return 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+		}
+		if path == '/spa' {
+			body := '<html><body><div id="root"></div><script>window.boot();</script></body></html>'
+			return 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+		}
+		if path == '/long' {
+			body := strings.repeat(`Z`, 9000)
+			return 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+		}
+		filler := strings.repeat(`x`, 220)
+		body := '<html><head><style>body{color:red}</style></head><body><script>evil()</script><noscript>nojs</noscript><svg><path/></svg><h1>Hello &amp; &#39;World&#x21;</h1><p>Clean   text ${filler}</p></body></html>'
+		return 'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+	}) or { panic(err) }
+
+	cfg := WebToolsConfig{}
+
+	// Empty URL
+	empty_out := execute_web_fetch('{}', cfg)
+	assert json2.decode[json2.Any](empty_out) or { panic(err) }.as_map()['error_code'] or { json2.Any('') }.str() == 'invalid_request'
+
+	// Direct SSRF
+	ssrf_out := execute_web_fetch('{"url":"http://169.254.169.254/latest/meta-data/"}', cfg)
+	assert json2.decode[json2.Any](ssrf_out) or { panic(err) }.as_map()['error_code'] or { json2.Any('') }.str() == 'ssrf_refused'
+
+	// 302 redirect to metadata -> ssrf_refused
+	redir_out := execute_web_fetch('{"url":"http://127.0.0.1:${port}/bounce-ssrf"}', cfg)
+	assert json2.decode[json2.Any](redir_out) or { panic(err) }.as_map()['error_code'] or { json2.Any('') }.str() == 'ssrf_refused'
+
+	// Clean HTML stripping
+	ok_out := execute_web_fetch('{"url":"http://127.0.0.1:${port}/ok"}', cfg)
+	ok_obj := json2.decode[json2.Any](ok_out) or { panic(err) }.as_map()
+	assert ok_obj['success'] or { json2.Any(false) }.bool() == true
+	content := ok_obj['content'] or { json2.Any('') }.str()
+	assert content.starts_with("Hello & 'World! Clean text ")
+	assert !content.contains('evil()')
+	assert !content.contains('nojs')
+	assert !content.contains('color:red')
+
+	// Blocked page
+	blk_out := execute_web_fetch('{"url":"http://127.0.0.1:${port}/blocked"}', cfg)
+	blk_obj := json2.decode[json2.Any](blk_out) or { panic(err) }.as_map()
+	assert blk_obj['error_code'] or { json2.Any('') }.str() == 'blocked'
+	assert blk_obj['block_reason'] or { json2.Any('') }.str() == 'challenge_page'
+
+	// Truncation at 8000 chars
+	long_out := execute_web_fetch('{"url":"http://127.0.0.1:${port}/long"}', cfg)
+	long_content := json2.decode[json2.Any](long_out) or { panic(err) }.as_map()['content'] or {
+		json2.Any('')
+	}.str()
+	assert long_content.ends_with('\n\n[content truncated]')
+	assert long_content.len == 8000 + '\n\n[content truncated]'.len
+
+	// SPA without obscura -> empty_response
+	spa_no_bin := execute_web_fetch('{"url":"http://127.0.0.1:${port}/spa"}', WebToolsConfig{
+		obscura_bin: '/nonexistent/obscura'
+	})
+	assert json2.decode[json2.Any](spa_no_bin) or { panic(err) }.as_map()['error_code'] or { json2.Any('') }.str() == 'empty_response'
+
+	// SPA with fake obscura script -> sandboxed env verified + rendered markdown returned
+	tmp_script := os.join_path(os.temp_dir(), 'fake-obscura-${os.getpid()}-${time.now().unix_nano()}.sh')
+	os.write_file(tmp_script, '#!/bin/sh\nif [ -n "\$TEST_SECRET_LEAK" ]; then exit 99; fi\nif [ "\$HOME" = "/tmp" ]; then exit 98; fi\nprintf "rendered-markdown-content-%0230d\n" 0\n') or {
+		panic(err)
+	}
+	os.chmod(tmp_script, 0o755) or { panic(err) }
+	defer {
+		os.rm(tmp_script) or {}
+	}
+	os.setenv('TEST_SECRET_LEAK', 'do-not-leak', true)
+	defer {
+		os.unsetenv('TEST_SECRET_LEAK')
+	}
+	spa_ok := execute_web_fetch('{"url":"http://127.0.0.1:${port}/spa"}', WebToolsConfig{
+		obscura_bin: tmp_script
+	})
+	spa_obj := json2.decode[json2.Any](spa_ok) or { panic(err) }.as_map()
+	assert spa_obj['success'] or { json2.Any(false) }.bool() == true
+	assert spa_obj['content'] or { json2.Any('') }.str().contains('rendered-markdown-content')
+}
+
+fn test_execute_get_current_datetime() {
+	out := execute_get_current_datetime()
+	obj := json2.decode[json2.Any](out) or { panic(err) }.as_map()
+	assert obj['success'] or { json2.Any(false) }.bool() == true
+	assert obj['utc'] or { json2.Any('') }.str().ends_with('+00:00')
+	assert obj['local'] or { json2.Any('') }.str().len >= 19
+	assert obj['timezone'] or { json2.Any('') }.str().len > 0
+	assert obj['day_of_week'] or { json2.Any('') }.str() in ['Monday', 'Tuesday', 'Wednesday',
+		'Thursday', 'Friday', 'Saturday', 'Sunday']
+	assert obj['unix_timestamp'] or { json2.Any(0) }.i64() > 1_700_000_000
+}
+
+fn test_inject_web_and_datetime_tools_all_wire_shapes() {
+	// 1. Chat shape: strips dead native types, injects all 3
+	mut chat_tools := [
+		json2.decode[json2.Any]('{"type":"web_search_preview"}') or { panic(err) },
+		json2.decode[json2.Any]('{"type":"web_search_2025_08_26"}') or { panic(err) },
+		json2.decode[json2.Any]('{"type":"url_context"}') or { panic(err) },
+		json2.decode[json2.Any]('{"type":"function","function":{"name":"litellm_web_search"}}') or {
+			panic(err)
+		},
+		json2.decode[json2.Any]('{"type":"function","function":{"name":"search_notes"}}') or {
+			panic(err)
+		},
+	]
+	inject_web_and_datetime_tools(mut chat_tools, 'chat')
+	assert chat_tools.len == 4
+	mut names := []string{}
+	for t in chat_tools {
+		m := t.as_map()
+		assert m['type'] or { json2.Any('') }.str() == 'function'
+		fn_m := m['function'] or { json2.Any(map[string]json2.Any{}) }.as_map()
+		names << fn_m['name'] or { json2.Any('') }.str()
+	}
+	assert 'search_notes' in names
+	assert 'web_search' in names
+	assert 'web_fetch' in names
+	assert 'get_current_datetime' in names
+
+	// 2. Responses shape (flat)
+	mut resp_tools := []json2.Any{}
+	inject_web_and_datetime_tools(mut resp_tools, 'responses')
+	assert resp_tools.len == 3
+	for t in resp_tools {
+		m := t.as_map()
+		assert m['type'] or { json2.Any('') }.str() == 'function'
+		assert 'name' in m && 'parameters' in m && 'function' !in m
+	}
+
+	// 3. Anthropic shape (input_schema) + skip already-present functional equivalents
+	mut anth_tools := [
+		json2.decode[json2.Any]('{"name":"tavily_search","input_schema":{"type":"object"}}') or {
+			panic(err)
+		},
+		json2.decode[json2.Any]('{"name":"fetch_url","input_schema":{"type":"object"}}') or {
+			panic(err)
+		},
+		json2.decode[json2.Any]('{"name":"current_time","input_schema":{"type":"object"}}') or {
+			panic(err)
+		},
+	]
+	inject_web_and_datetime_tools(mut anth_tools, 'anthropic')
+	assert anth_tools.len == 3
+
+	mut anth_empty := []json2.Any{}
+	inject_web_and_datetime_tools(mut anth_empty, 'anthropic')
+	assert anth_empty.len == 3
+	for t in anth_empty {
+		m := t.as_map()
+		assert 'name' in m && 'input_schema' in m && 'type' !in m
+	}
+}

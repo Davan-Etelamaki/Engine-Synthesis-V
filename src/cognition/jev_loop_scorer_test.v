@@ -294,3 +294,36 @@ fn test_holtzman_degradation_axes_and_fullwidth_folding() {
 	assert depths.len >= 1
 	assert leans.model.len > 0
 }
+
+
+fn test_loop_breaker_session_scoping_and_live_tail_reset() {
+	mut tbl := new_loop_breaker_table()
+	stuck := [
+		LoopTurnMsg{ role: 'user', content: 'run' },
+		LoopTurnMsg{ role: 'assistant', tool_calls: [LoopToolCall{ name: 'bash', arguments: '{"cmd":"ls"}' }] },
+		LoopTurnMsg{ role: 'tool', content: 'error: permission denied' },
+		LoopTurnMsg{ role: 'assistant', tool_calls: [LoopToolCall{ name: 'bash', arguments: '{"cmd":"ls"}' }] },
+		LoopTurnMsg{ role: 'tool', content: 'error: permission denied' },
+		LoopTurnMsg{ role: 'assistant', tool_calls: [LoopToolCall{ name: 'bash', arguments: '{"cmd":"ls"}' }] },
+		LoopTurnMsg{ role: 'tool', content: 'error: permission denied' },
+	]
+	// Session A and Session B must not collide on identical dom_sig.
+	d_a1 := tbl.check_with_session('sessA', stuck)
+	assert d_a1.nudge_count == 1
+	d_b1 := tbl.check_with_session('sessB', stuck)
+	assert d_b1.nudge_count == 1
+
+	// Advance session A to nudge_count == 2, then trigger live_tail_mismatch to reset it.
+	d_a2 := tbl.check_with_session('sessA', stuck)
+	assert d_a2.nudge_count == 2
+
+	mut recovered := stuck.clone()
+	recovered << LoopTurnMsg{ role: 'assistant', tool_calls: [LoopToolCall{ name: 'read_file', arguments: '{"path":"a.txt"}' }] }
+	d_mismatch := tbl.check_with_session('sessA', recovered)
+	assert d_mismatch.action == 'pass'
+	assert d_mismatch.reason == 'live_tail_mismatch'
+
+	// Next stuck turn in session A starts fresh at nudge_count == 1 (not 3).
+	d_a_after := tbl.check_with_session('sessA', stuck)
+	assert d_a_after.nudge_count == 1
+}

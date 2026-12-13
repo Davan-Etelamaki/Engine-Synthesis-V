@@ -1149,3 +1149,40 @@ pub fn qwen2_position_embedding_grid_2d(grid_t int, grid_h int, grid_w int, head
 	return out
 }
 
+// ---- Image Aspect-Ratio & Header Guard ----
+
+pub enum ImageGuardMode {
+	upscale
+	replace
+	reject
+}
+
+pub fn parse_image_guard_mode(s string) ImageGuardMode {
+	match s.trim_space().to_lower() {
+		'replace' { return .replace }
+		'reject' { return .reject }
+		else { return .upscale }
+	}
+}
+
+pub fn guard_image_or_note(bytes []u8, mode ImageGuardMode) (bool, string) {
+	info := sniff_image_dimensions(bytes) or {
+		if mode == .replace {
+			return false, '[Image omitted: invalid or unsupported image header]'
+		}
+		return false, 'error: invalid or unsupported image header'
+	}
+	max_dim := if info.width >= info.height { info.width } else { info.height }
+	min_dim := if info.width <= info.height { info.width } else { info.height }
+	if min_dim <= 0 || f64(max_dim) / f64(min_dim) > 200.0 {
+		if mode == .replace {
+			return false, '[Image omitted: extreme aspect ratio ${info.width}x${info.height} exceeds 200:1]'
+		}
+		if mode == .reject {
+			return false, 'error: extreme aspect ratio ${info.width}x${info.height} exceeds 200:1'
+		}
+		return true, ''
+	}
+	return true, ''
+}
+

@@ -2440,3 +2440,34 @@ fn test_qwen2_smart_resize_aspect_preserving_tiny_upscale_and_error_propagation(
 	}
 	assert pp_err
 }
+
+
+fn test_image_guard_mode_and_guard_image_or_note() {
+	assert parse_image_guard_mode('upscale') == .upscale
+	assert parse_image_guard_mode('REPLACE') == .replace
+	assert parse_image_guard_mode(' reject ') == .reject
+	assert parse_image_guard_mode('unknown') == .upscale
+
+	// Minimal valid PNG header: 100x100 (aspect ratio 1:1).
+	mut ok_png := [u8(0x89), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, `I`, `H`, `D`, `R`,
+		0, 0, 0, 100, 0, 0, 0, 100]
+	ok1, msg1 := guard_image_or_note(ok_png, .reject)
+	assert ok1 && msg1 == ''
+
+	// Extreme aspect ratio PNG header: 500x2 (250:1 > 200:1).
+	mut wide_png := [u8(0x89), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, `I`, `H`, `D`, `R`,
+		0, 0, 0x01, 0xF4, 0, 0, 0, 2]
+	ok_up, msg_up := guard_image_or_note(wide_png, .upscale)
+	assert ok_up && msg_up == ''
+	ok_rep, msg_rep := guard_image_or_note(wide_png, .replace)
+	assert !ok_rep && msg_rep.starts_with('[Image omitted:')
+	ok_rej, msg_rej := guard_image_or_note(wide_png, .reject)
+	assert !ok_rej && msg_rej.starts_with('error:')
+
+	// Invalid header bytes.
+	bad := [u8(1), 2, 3, 4]
+	ok_b_rep, msg_b_rep := guard_image_or_note(bad, .replace)
+	assert !ok_b_rep && msg_b_rep.starts_with('[Image omitted:')
+	ok_b_rej, msg_b_rej := guard_image_or_note(bad, .reject)
+	assert !ok_b_rej && msg_b_rej.starts_with('error:')
+}

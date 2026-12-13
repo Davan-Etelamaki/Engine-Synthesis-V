@@ -810,7 +810,7 @@ pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer
 	}
 	payload := strip_markdown_code_fence(raw_content[open_idx + 11..])
 	brace_idx := payload.index('{') or { return none, -1 }
-	json_slice := payload[brace_idx..].trim_space()
+	json_slice := repair_relaxed_json(payload[brace_idx..].trim_space())
 	if !is_json_structurally_balanced(json_slice) {
 		return none, -1
 	}
@@ -865,8 +865,9 @@ pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer
 			}
 		}
 		string {
-			if is_json_structurally_balanced(args_any) {
-				if sub := json2.decode[json2.Any](strip_trailing_json_commas(args_any)) {
+			norm_args := repair_relaxed_json(args_any)
+			if is_json_structurally_balanced(norm_args) {
+				if sub := json2.decode[json2.Any](strip_trailing_json_commas(norm_args)) {
 					if sub is map[string]json2.Any {
 						for k, v in sub as map[string]json2.Any {
 							args[k] = match v {
@@ -895,4 +896,168 @@ pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer
 		name: rep.name
 		args: rep.args
 	}, open_idx
+}
+
+fn is_ident_key_char(b u8) bool {
+	return (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`)
+		|| b == `_` || b == `-`
+}
+
+// Repairs balanced single-quoted strings and unquoted object keys in JSON-like payloads
+// (e.g. `{'a': 1}` or `{a: 'b'}` -> `{"a": 1}` / `{"a": "b"}`).
+pub fn repair_relaxed_json(raw string) string {
+	s := raw.trim_space()
+	if s.len < 2 {
+		return s
+	}
+	mut sb := strings.new_builder(s.len + 16)
+	mut i := 0
+	mut in_dq := false
+	mut escaped := false
+	mut expect_key := false
+	for i < s.len {
+		ch := s[i]
+		if in_dq {
+			sb.write_u8(ch)
+			if escaped {
+				escaped = false
+			} else if ch == `\\` {
+				escaped = true
+			} else if ch == `"` {
+				in_dq = false
+			}
+			i++
+			continue
+		}
+		if ch == `"` {
+			in_dq = true
+			expect_key = false
+			sb.write_u8(ch)
+			i++
+			continue
+		}
+		if ch == `'` {
+			expect_key = false
+			sb.write_u8(`"`)
+			i++
+			mut sq_esc := false
+			for i < s.len {
+				c := s[i]
+				if sq_esc {
+					if c == `'` {
+						sb.write_u8(`'`)
+					} else {
+						sb.write_u8(`\\`)
+						sb.write_u8(c)
+					}
+					sq_esc = false
+					i++
+					continue
+				}
+				if c == `\\` {
+					sq_esc = true
+					i++
+					continue
+				}
+				if c == `'` {
+					sb.write_u8(`"`)
+					i++
+					break
+				}
+				if c == `"` {
+					sb.write_string('\\"')
+				} else {
+					sb.write_u8(c)
+				}
+				i++
+			}
+			continue
+		}
+		if expect_key && is_ident_key_char(ch) {
+			mut j := i
+			for j < s.len && is_ident_key_char(s[j]) {
+				j++
+			}
+			mut k := j
+			for k < s.len && (s[k] == ` ` || s[k] == `\t` || s[k] == `\n` || s[k] == `\r`) {
+				k++
+			}
+			if k < s.len && s[k] == `:` {
+				sb.write_u8(`"`)
+				sb.write_string(s[i..j])
+				sb.write_u8(`"`)
+				expect_key = false
+				i = j
+				continue
+			}
+		}
+		if ch == `{` || ch == `,` {
+			expect_key = true
+		} else if ch != ` ` && ch != `\t` && ch != `\n` && ch != `\r` {
+			expect_key = false
+		}
+		sb.write_u8(ch)
+		i++
+	}
+	return sb.str()
+}
+
+// Detects unbalanced `()` / `[]` / quotes in shell/regex tool arguments and auto-closes
+// them when `repeated == true`.
+pub fn heal_shell_regex_imbalance(arg_key string, val string, repeated bool) (string, bool) {
+	key := arg_key.trim_space().to_lower()
+	if key !in ['command', 'cmd', 'pattern', 'regex', 'script'] {
+		return val, false
+	}
+	mut in_sq := false
+	mut in_dq := false
+	mut escaped := false
+	mut stack := []u8{}
+	for b in val.bytes() {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if b == `\\` && !in_sq {
+			escaped = true
+			continue
+		}
+		if b == `'` && !in_dq {
+			in_sq = !in_sq
+			continue
+		}
+		if b == `"` && !in_sq {
+			in_dq = !in_dq
+			continue
+		}
+		if !in_sq && !in_dq {
+			if b == `(` {
+				stack << `)`
+			} else if b == `[` {
+				stack << `]`
+			} else if b == `)` || b == `]` {
+				if stack.len > 0 && stack[stack.len - 1] == b {
+					_ = stack.pop()
+				}
+			}
+		}
+	}
+	if !in_sq && !in_dq && stack.len == 0 {
+		return val, false
+	}
+	if !repeated {
+		return val, false
+	}
+	mut sb := strings.new_builder(val.len + stack.len + 2)
+	sb.write_string(val)
+	if in_sq {
+		sb.write_u8(`'`)
+	}
+	if in_dq {
+		sb.write_u8(`"`)
+	}
+	for stack.len > 0 {
+		sb.write_u8(stack.pop())
+	}
+	return sb.str(), true
 }

@@ -1601,3 +1601,56 @@ fn test_w5_02_chosen_token_nll_in_cand_guard_and_auto_answer_max() {
 	assert !verify_rejected_optimizations_off(f32(0.2), '')
 	assert !verify_rejected_optimizations_off(f32(-1.0), '0.85')
 }
+
+
+fn test_quorum_consensus_litellm_guard_gaps() {
+	// 1. truncation_artifact exemption: trailing-only U+FFFD with finish_reason == 'length'.
+	assert is_truncation_artifact_only('hello world\xef\xbf\xbd', 'length')
+	assert !is_truncation_artifact_only('hello world\xef\xbf\xbd', 'stop')
+	assert !is_truncation_artifact_only('he\xef\xbf\xbdllo\xef\xbf\xbd', 'length')
+
+	res_len := audit_before_submit_with_reason('hello world\xef\xbf\xbd', [], true, 'length')
+	assert res_len.passed
+	res_stop := audit_before_submit_with_reason('hello world\xef\xbf\xbd', [], true, 'stop')
+	assert !res_stop.passed
+	assert 'utf8_replacement_char' in res_stop.failures
+
+	// 2. Fenced code blocks mask scaffold canary markers; outside fences [Agent Loop Hardstop] is caught.
+	mut ic_fence := new_stream_integrity_checker()
+	assert ic_fence.feed('Here is an example:\n```\n[Agent Loop Hardstop]\n[Thinking budget]\n```\nDone.').len == 0
+	mut ic_leak := new_stream_integrity_checker()
+	leaks := ic_leak.feed_with_reason('Oops [Agent Loop Hardstop] leaked\xef\xbf\xbd', 'length')
+	assert 'esv_scaffold_marker:[Agent Loop Hardstop]' in leaks
+	assert 'utf8_replacement_char' !in leaks
+
+	// 3. SessionGrowthTracker: 512-session LRU, 2-turn warmup median, 8000-token gate, 3.0x over 4 turns.
+	mut tracker := new_session_growth_tracker()
+	assert !tracker.record_turn('sess-a', 2000)
+	assert !tracker.record_turn('sess-a', 4000) // warmup median = 3000
+	assert !tracker.record_turn('sess-a', 9500) // only turn 3 (< 4)
+	assert tracker.record_turn('sess-a', 9500) // turn 4, >= 8000, >= 3.0 * 3000 = 9000
+	// Below 8000 gate does not fire even if >3x.
+	assert !tracker.record_turn('sess-b', 1000)
+	assert !tracker.record_turn('sess-b', 1000)
+	assert !tracker.record_turn('sess-b', 5000)
+	assert !tracker.record_turn('sess-b', 5000)
+	// LRU cap at 512 sessions.
+	for i := 0; i < 520; i++ {
+		_ = tracker.record_turn('lru-${i}', 1000)
+	}
+	assert tracker.sessions.len <= 512
+
+	// 4. GuardReceipt JSONL formatting.
+	line := format_guard_receipt_jsonl(GuardReceipt{
+		ts_ms:      1700000000000
+		guard:      'session_growth'
+		action:     'warn'
+		session_id: 'sess-a'
+		reason:     'spiral_suspect'
+		detail:     'tokens=9500 "quoted"'
+	})
+	assert line.starts_with('{"ts_ms":1700000000000,')
+	assert line.contains('"guard":"session_growth"')
+	assert line.contains('"detail":"tokens=9500 \\"quoted\\""')
+	assert line.ends_with('}')
+}

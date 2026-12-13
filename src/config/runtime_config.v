@@ -145,6 +145,13 @@ pub mut:
 	ui_locale                        string = 'en'
 	lifeline_ppid                    int
 	ledger_path                      string
+	server_tools_enabled             bool   = true
+	searxng_url                      string = 'http://127.0.0.1:8080'
+	web_fetch_allowed_nets           string
+	obscura_bin                      string
+	memory_data_dir                  string
+	guard_score_mode                 string = 'receipt'
+	image_guard_mode                 string = 'replace'
 }
 
 @[heap]
@@ -315,6 +322,13 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'ui_locale' { jstr(c.ui_locale) }
 		'lifeline_ppid' { '${c.lifeline_ppid}' }
 		'ledger_path' { jstr(c.ledger_path) }
+		'server_tools_enabled' { '${c.server_tools_enabled}' }
+		'searxng_url' { jstr(c.searxng_url) }
+		'web_fetch_allowed_nets' { jstr(c.web_fetch_allowed_nets) }
+		'obscura_bin' { jstr(c.obscura_bin) }
+		'memory_data_dir' { jstr(c.memory_data_dir) }
+		'guard_score_mode' { jstr(c.guard_score_mode) }
+		'image_guard_mode' { jstr(c.image_guard_mode) }
 		else { 'null' }
 	}
 }
@@ -507,6 +521,12 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	}
 	if cfg.prefix_wait_ms < 0 || cfg.prefix_wait_ms > 5000 {
 		return error('prefix_wait_ms must be in 0..5000, got ${cfg.prefix_wait_ms}')
+	}
+	if cfg.guard_score_mode !in ['off', 'receipt', 'enforce'] {
+		return error('guard_score_mode must be off, receipt, or enforce, got ${cfg.guard_score_mode}')
+	}
+	if cfg.image_guard_mode !in ['upscale', 'replace', 'reject'] {
+		return error('image_guard_mode must be upscale, replace, or reject, got ${cfg.image_guard_mode}')
 	}
 }
 
@@ -1087,6 +1107,37 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'cjk_head_block' {
 			cfg.cjk_head_block = parse_bool(val, key)!
+		}
+		'server_tools_enabled' {
+			cfg.server_tools_enabled = parse_bool(val, key)!
+		}
+		'searxng_url' {
+			cfg.searxng_url = val.trim_space()
+		}
+		'web_fetch_allowed_nets' {
+			cfg.web_fetch_allowed_nets = val.trim_space()
+		}
+		'obscura_bin' {
+			cfg.obscura_bin = val.trim_space()
+		}
+		'memory_data_dir' {
+			cfg.memory_data_dir = val.trim_space()
+		}
+		'guard_score_mode' {
+			v := val.trim_space().to_lower()
+			if v !in ['off', 'receipt', 'enforce'] {
+				return error(tag_violation('guard_score_mode must be off, receipt, or enforce: ${val}',
+					'guard_score_mode', 'enum_values', '{"enum_values":["off","receipt","enforce"]}'))
+			}
+			cfg.guard_score_mode = v
+		}
+		'image_guard_mode' {
+			v := val.trim_space().to_lower()
+			if v !in ['upscale', 'replace', 'reject'] {
+				return error(tag_violation('image_guard_mode must be upscale, replace, or reject: ${val}',
+					'image_guard_mode', 'enum_values', '{"enum_values":["upscale","replace","reject"]}'))
+			}
+			cfg.image_guard_mode = v
 		}
 		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'total_kv_tokens', 'contexts', 'page_size',
 		'ple_hot_rows', 'gs_mmap_path', 'disk_tier_path', 'weight_keeper_sock', 'gdn_state_f16',

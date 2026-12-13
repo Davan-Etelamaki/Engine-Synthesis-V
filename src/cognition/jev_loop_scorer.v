@@ -799,6 +799,11 @@ fn (mut t LoopBreakerTable) prune_locked(now i64) {
 // Multi-turn request-entry tool-call loop circuit breaker.
 // Coordinator wiring entry point for openai_completions.v / anthropic_messages.v / openai_responses.v.
 pub fn (mut t LoopBreakerTable) evaluate_request(msgs []LoopTurnMsg) LoopBreakerDecision {
+	return t.check_with_session('', msgs)
+}
+
+// Session-scoped variant of evaluate_request to prevent cross-session key collisions.
+pub fn (mut t LoopBreakerTable) check_with_session(session_hash string, msgs []LoopTurnMsg) LoopBreakerDecision {
 	// Collect up to loop_lookback_window most recent signatured assistant turns (newest first).
 	mut sigs_newest := []string{cap: loop_lookback_window}
 	for i := msgs.len - 1; i >= 0 && sigs_newest.len < loop_lookback_window; i-- {
@@ -833,8 +838,15 @@ pub fn (mut t LoopBreakerTable) evaluate_request(msgs []LoopTurnMsg) LoopBreaker
 			reason: 'below_repeat_threshold'
 		}
 	}
+	entry_key := if session_hash.len > 0 { '${session_hash}:${dom_sig}' } else { dom_sig }
 	// Live-tail gate: the latest signatured assistant turn must be the dominant signature.
 	if sigs_newest[0] != dom_sig {
+		t.mu.@lock()
+		if mut existing := t.entries[entry_key] {
+			existing.nudge_count = 0
+			t.entries[entry_key] = existing
+		}
+		t.mu.unlock()
 		return LoopBreakerDecision{
 			action: 'pass'
 			sig:    dom_sig
@@ -858,10 +870,10 @@ pub fn (mut t LoopBreakerTable) evaluate_request(msgs []LoopTurnMsg) LoopBreaker
 	defer {
 		t.mu.unlock()
 	}
-	if dom_sig !in t.entries {
+	if entry_key !in t.entries {
 		t.prune_locked(now)
 	}
-	mut entry := t.entries[dom_sig] or {
+	mut entry := t.entries[entry_key] or {
 		LoopBreakerEntry{
 			nudge_count: 0
 			last_seen:   now
@@ -877,7 +889,7 @@ pub fn (mut t LoopBreakerTable) evaluate_request(msgs []LoopTurnMsg) LoopBreaker
 	if cur_nudges >= t.hardstop_at && jev.verdict != 'defer' {
 		// Reset counter on hard-stop so a subsequent fresh turn does not stay wedged.
 		entry.nudge_count = 0
-		t.entries[dom_sig] = entry
+		t.entries[entry_key] = entry
 		return LoopBreakerDecision{
 			action:      'hardstop'
 			sig:         dom_sig
@@ -887,7 +899,7 @@ pub fn (mut t LoopBreakerTable) evaluate_request(msgs []LoopTurnMsg) LoopBreaker
 			jev_score:   jev.score
 		}
 	}
-	t.entries[dom_sig] = entry
+	t.entries[entry_key] = entry
 	reason := if jev.verdict == 'defer' { 'jev_defer_nudge' } else { 'nudge_escalate' }
 	return LoopBreakerDecision{
 		action:      'defer'

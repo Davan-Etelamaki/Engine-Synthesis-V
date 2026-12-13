@@ -222,3 +222,33 @@ fn test_stream_parser_pre_entered_think_streaming_and_redundant_open_strip() {
 	assert r3 == 'brief'
 	assert c3 == 'ok'
 }
+
+
+fn test_call_repair_relaxed_json_and_shell_regex_heal() {
+	// 1. Single-quote and unquoted-key JSON repair.
+	assert repair_relaxed_json("{'a': 1, b: 'two'}") == '{"a": 1, "b": "two"}'
+	assert repair_relaxed_json('{"already": "valid"}') == '{"already": "valid"}'
+
+	raw := "<tool_call>{'name': 'bash', arguments: {cmd: 'echo hi'}}"
+	tc_opt, off := recover_truncated_tool_call(raw, [], [])
+	assert off == 0
+	tc := tc_opt or { panic('expected recovered tool call') }
+	assert tc.name == 'bash'
+	assert tc.args['cmd'] == 'echo hi'
+
+	// 2. Shell/regex imbalance healing.
+	// Balanced input -> unchanged, false.
+	v0, h0 := heal_shell_regex_imbalance('command', 'grep -E "(foo|bar)" file', true)
+	assert !h0 && v0 == 'grep -E "(foo|bar)" file'
+	// Non-shell/regex key -> unchanged, false.
+	v1, h1 := heal_shell_regex_imbalance('path', 'foo(bar', true)
+	assert !h1 && v1 == 'foo(bar'
+	// Unbalanced with repeated == false -> detected but not auto-closed.
+	v2, h2 := heal_shell_regex_imbalance('regex', '(foo[a-z', false)
+	assert !h2 && v2 == '(foo[a-z'
+	// Unbalanced with repeated == true -> auto-closed in LIFO order.
+	v3, h3 := heal_shell_regex_imbalance('regex', '(foo[a-z', true)
+	assert h3 && v3 == '(foo[a-z])'
+	v4, h4 := heal_shell_regex_imbalance('cmd', 'echo "hello', true)
+	assert h4 && v4 == 'echo "hello"'
+}

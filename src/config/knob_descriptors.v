@@ -339,6 +339,33 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	}
 	d['lifeline_ppid'] = desc_hard_i('pid', 0, 4194304)
 	d['ledger_path'] = desc_hard_str('')
+	d['server_tools_enabled'] = desc_bool()
+	d['searxng_url'] = KnobDescriptor{
+		typ: 'string'
+		hot: true
+	}
+	d['web_fetch_allowed_nets'] = KnobDescriptor{
+		typ: 'string'
+		hot: true
+	}
+	d['obscura_bin'] = KnobDescriptor{
+		typ: 'string'
+		hot: true
+	}
+	d['memory_data_dir'] = KnobDescriptor{
+		typ: 'string'
+		hot: true
+	}
+	d['guard_score_mode'] = KnobDescriptor{
+		typ:         'enum'
+		hot:         true
+		enum_values: ['off', 'receipt', 'enforce']
+	}
+	d['image_guard_mode'] = KnobDescriptor{
+		typ:         'enum'
+		hot:         true
+		enum_values: ['upscale', 'replace', 'reject']
+	}
 	return d
 }
 

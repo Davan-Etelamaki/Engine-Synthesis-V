@@ -515,7 +515,8 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 	raw_req_map := decode_json_object(req.data) or {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', 'Invalid JSON body')
 	}
-	req_map := unpack_extra_body(raw_req_map)
+	mut req_map := unpack_extra_body(raw_req_map)
+	h.prepare_server_tools_and_guards(mut req_map, 'anthropic', '/v1/messages')
 
 	if !has_non_empty_anthropic_messages(req_map) {
 		return anthropic_err_resp(.bad_request, 'invalid_request_error', 'messages must be a non-empty array')
@@ -624,7 +625,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 			on_progress:            fwd_extras.on_progress
 		}
 	}
-	deltas, prompt_toks, comp_toks, _acc_pred, _rej_pred, finish_reason, esv_step, _, matched_stop, cached_prefix := h.run_scheduled_request_with_cache(prompt,
+	deltas, mut prompt_toks, mut comp_toks, _acc_pred, _rej_pred, finish_reason, esv_step, _, matched_stop, cached_prefix := h.run_scheduled_request_with_cache(prompt,
 		params, loop_dec, false, tools_json, response_format_json, fwd_extras)
 	if finish_reason == 'overloaded' {
 		return anthropic_err_resp(.service_unavailable, 'overloaded_error', 'Scheduler queue/batch capacity exceeded')
@@ -770,6 +771,7 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		&& stop_reason != 'tool_use' {
 		stop_reason = 'tool_use'
 	}
+	anth_text, anth_reason, stop_reason, prompt_toks, comp_toks = h.maybe_run_anthropic_server_tools(msgs, tools, enable_think, params, loop_dec, tools_json, response_format_json, fwd_extras, msg_id, anth_text, anth_reason, mut anth_parsed_tcs, stop_reason, prompt_toks, comp_toks)
 	if anth_reason.len > 0 {
 		sig := anthropic_thinking_signature(msg_id, anth_reason)
 		content_blocks << '{"type":"thinking","thinking":${jstr(anth_reason)},"signature":${jstr(sig)}}'
@@ -818,7 +820,8 @@ fn (mut h Handler) stream_anthropic_messages(req http.Request, mut conn net.TcpC
 }
 
 fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, mut conn net.TcpConn) {
-	req_map := unpack_extra_body(raw_map)
+	mut req_map := unpack_extra_body(raw_map)
+	h.prepare_server_tools_and_guards(mut req_map, 'anthropic', '/v1/messages')
 	cfg := h.cfg_store.snapshot()
 
 	if !has_non_empty_anthropic_messages(req_map) {

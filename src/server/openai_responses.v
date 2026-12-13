@@ -582,6 +582,7 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 		eprintln('[responses] ignoring unknown field(s): ${unk.join(",")}')
 	}
 	m = unpack_extra_body(m)
+	h.prepare_server_tools_and_guards(mut m, 'responses', '/v1/responses')
 	m.delete('max_tokens')
 	m.delete('max_completion_tokens')
 	m.delete('messages')
@@ -1397,7 +1398,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		return with_budget_headers(with_step_header(text_resp(.ok, 'text/event-stream', emit.text_sb.str()), esv_step), budget)
 	}
 
-	deltas, prompt_toks, comp_toks, _acc_pred, _rej_pred, finish_reason, esv_step, _, _, cached_prefix := h.run_scheduled_request_with_cache(prep.prompt,
+	deltas, mut prompt_toks, mut comp_toks, _acc_pred, _rej_pred, mut finish_reason, esv_step, _, _, cached_prefix := h.run_scheduled_request_with_cache(prep.prompt,
 		prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json, prep.fwd_extras)
 	if finish_reason == 'overloaded' {
 		eprintln('[engine-synthesis] /v1/responses overloaded stream=false resp_id=${resp_id} model=${prep.model_name} prompt_toks=${prompt_toks} comp_toks=${comp_toks}')
@@ -1437,6 +1438,7 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 	if resp_wd_tcs.len > 0 {
 		parsed_tcs << resp_wd_tcs
 	}
+	text, reasoning_txt, finish_reason, prompt_toks, comp_toks = h.maybe_run_responses_server_tools(prep, resp_id, text, reasoning_txt, mut parsed_tcs, finish_reason, prompt_toks, comp_toks)
 	mut tcalls := []tokenizer.ChatToolCall{}
 	mut fc_items := []string{}
 	for tc in parsed_tcs {

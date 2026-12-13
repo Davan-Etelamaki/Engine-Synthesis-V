@@ -62,9 +62,10 @@ fn (mut h Handler) handle_anthropic_count_tokens(req http.Request) http.Response
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/messages/count_tokens', 'method_not_allowed')
 	}
-	req_map := decode_json_object(req.data) or {
+	mut req_map := decode_json_object(req.data) or {
 		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 	}
+	h.prepare_server_tools_and_guards(mut req_map, 'anthropic', '')
 
 	msgs, media, _ := parse_anthropic_messages_full(req_map)
 	if msgs.len == 0 {

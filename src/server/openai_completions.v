@@ -326,7 +326,8 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	raw_req_map := decode_json_object(req.data) or {
 		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 	}
-	req_map := unpack_extra_body(raw_req_map)
+	mut req_map := unpack_extra_body(raw_req_map)
+	h.prepare_server_tools_and_guards(mut req_map, 'chat', '/v1/chat/completions')
 
 	stream := if sv := req_map['stream'] { !(sv is json2.Null) && sv.bool() } else { false }
 	mut enable_think, enable_think_explicit, preserve_think := resolve_thinking_template_flags(req_map,
@@ -458,7 +459,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, req_loops, req_cd)
 
-	deltas, prompt_toks, comp_toks, acc_pred, rej_pred, raw_finish_reason, esv_step, lps, _, cached_prefix := h.run_scheduled_request_with_cache(prompt,
+	deltas, mut prompt_toks, mut comp_toks, acc_pred, rej_pred, raw_finish_reason, esv_step, lps, _, cached_prefix := h.run_scheduled_request_with_cache(prompt,
 		params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras)
 	mut finish_reason := raw_finish_reason
 	if finish_reason == 'overloaded' {
@@ -583,6 +584,7 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	if tc_json_list.len > 0 && finish_reason != 'tool_calls' {
 		finish_reason = 'tool_calls'
 	}
+	content_str, reason_str, finish_reason, prompt_toks, comp_toks = h.maybe_run_chat_server_tools(msgs, tools, enable_think, preserve_think, custom_tpl, params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras, req_id, content_str, reason_str, mut parsed_tcs, mut tc_json_list, finish_reason, prompt_toks, comp_toks)
 	// D3-16: Opt-in Quorum-2 semantic consensus (via `quorum_consensus: true` or `-consensus` model alias).
 	req_model_alias := if mv := req_map['model'] { if mv is json2.Null { '' } else { mv.str() } } else { '' }
 	want_quorum := (if qv := req_map['quorum_consensus'] { !(qv is json2.Null) && qv.bool() } else { false })
@@ -819,7 +821,8 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 	raw_req_map := decode_json_object(req.data) or {
 		return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 	}
-	req_map := unpack_extra_body(raw_req_map)
+	mut req_map := unpack_extra_body(raw_req_map)
+	h.prepare_server_tools_and_guards(mut req_map, 'chat', '/v1/chat/completions')
 
 	prompts := parse_completions_prompts(req_map) or {
 		return err_resp(.bad_request, err.msg(), 'invalid_prompt')
@@ -1003,7 +1006,8 @@ fn (mut h Handler) stream_chat_completions(req http.Request, mut conn net.TcpCon
 }
 
 fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut conn net.TcpConn) {
-	req_map := unpack_extra_body(raw_map)
+	mut req_map := unpack_extra_body(raw_map)
+	h.prepare_server_tools_and_guards(mut req_map, 'chat', '/v1/chat/completions')
 	cfg := h.cfg_store.snapshot()
 
 	mut enable_think, enable_think_explicit, preserve_think := resolve_thinking_template_flags(req_map,

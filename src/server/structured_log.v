@@ -406,3 +406,32 @@ fn build_loop_hardstop_anthropic_resp(req_id string, model_name string, dec cogn
 	resp.header.add_custom('X-ESV-Loop-Sig', dec.sig) or {}
 	return resp
 }
+
+// Appends a bounded single-line JSONL stream-failure record to `path` (no-op if `path == ''`).
+pub fn log_stream_failure(path string, kind string, model string, elapsed_s f64, chunk_count int, last_event_type string, last_chunk_preview string) {
+	p := path.trim_space()
+	if p.len == 0 {
+		return
+	}
+	ts_ms := time.now().unix_milli()
+	el := if math.is_nan(elapsed_s) || math.is_inf(elapsed_s, 0) { 0.0 } else { elapsed_s }
+	preview := if last_chunk_preview.len > 256 {
+		last_chunk_preview[..256]
+	} else {
+		last_chunk_preview
+	}
+	line := '{"ts_ms":${ts_ms},"event":"stream_failure","kind":${jstr(kind)},"model":${jstr(model)},"elapsed_s":${el:.3f},"chunk_count":${chunk_count},"last_event_type":${jstr(last_event_type)},"last_chunk_preview":${jstr(preview)}}'
+	mut f := os.open_append(p) or { return }
+	f.writeln(line) or {}
+	f.close()
+}
+
+// Formats a single-line JSONL tool-execution record.
+pub fn log_tool_execution(req_id string, conv_id string, tool_name string, ok bool, elapsed_ms i64) string {
+	ts_ms := time.now().unix_milli()
+	line := '{"ts_ms":${ts_ms},"event":"tool_execution","request_id":${jstr(req_id)},"conv_id":${jstr(conv_id)},"tool_name":${jstr(tool_name)},"ok":${ok},"elapsed_ms":${elapsed_ms}}'
+	if os.getenv('ESV_STRUCTURED_LOG') == '1' {
+		eprintln(line)
+	}
+	return line
+}

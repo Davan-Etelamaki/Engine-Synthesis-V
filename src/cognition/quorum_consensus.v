@@ -280,6 +280,18 @@ pub:
 }
 
 pub fn audit_before_submit(response_text string, tools []ParsedToolCall, require_non_empty bool) PreSubmitAuditResult {
+	return audit_before_submit_with_reason(response_text, tools, require_non_empty, '')
+}
+
+pub fn is_truncation_artifact_only(text string, finish_reason string) bool {
+	if finish_reason != 'length' || !text.ends_with('\xef\xbf\xbd') {
+		return false
+	}
+	trimmed := text.trim_right('\xef\xbf\xbd')
+	return !trimmed.contains('\xef\xbf\xbd')
+}
+
+pub fn audit_before_submit_with_reason(response_text string, tools []ParsedToolCall, require_non_empty bool, finish_reason string) PreSubmitAuditResult {
 	mut fails := []string{}
 	tr := response_text.trim_space()
 	if require_non_empty && tr.len == 0 && tools.len == 0 {
@@ -318,7 +330,7 @@ pub fn audit_before_submit(response_text string, tools []ParsedToolCall, require
 		}
 	}
 	mut ic := new_stream_integrity_checker()
-	for f in ic.feed(response_text) {
+	for f in ic.feed_with_reason(response_text, finish_reason) {
 		fails << f
 	}
 	deg := score_degradation_axes(response_text)
@@ -339,12 +351,14 @@ pub struct StreamIntegrityChecker {
 mut:
 	tail     string
 	reported map[string]bool
+	in_fence bool
 }
 
 pub fn new_stream_integrity_checker() StreamIntegrityChecker {
 	return StreamIntegrityChecker{
 		tail:     ''
 		reported: map[string]bool{}
+		in_fence: false
 	}
 }
 
@@ -356,9 +370,37 @@ fn is_disallowed_c0(b u8) bool {
 	return b != 0x09 && b != 0x0A && b != 0x0C && b != 0x0D && b != 0x1B
 }
 
+fn mask_fenced_code_blocks(s string, start_in_fence bool) (string, bool) {
+	if !start_in_fence && !s.contains('```') {
+		return s, false
+	}
+	mut buf := s.bytes()
+	mut in_fence := start_in_fence
+	mut i := 0
+	for i < buf.len {
+		if i + 2 < buf.len && buf[i] == `\`` && buf[i + 1] == `\`` && buf[i + 2] == `\`` {
+			buf[i] = ` `
+			buf[i + 1] = ` `
+			buf[i + 2] = ` `
+			in_fence = !in_fence
+			i += 3
+			continue
+		}
+		if in_fence && buf[i] != `\n` {
+			buf[i] = ` `
+		}
+		i++
+	}
+	return buf.bytestr(), in_fence
+}
+
 // Feeds a streaming chunk and returns any newly detected integrity violations
 // across the chunk and the 64-byte cross-chunk tail window.
 pub fn (mut c StreamIntegrityChecker) feed(chunk string) []string {
+	return c.feed_with_reason(chunk, '')
+}
+
+pub fn (mut c StreamIntegrityChecker) feed_with_reason(chunk string, finish_reason string) []string {
 	if chunk.len == 0 {
 		return []string{}
 	}
@@ -374,16 +416,21 @@ pub fn (mut c StreamIntegrityChecker) feed(chunk string) []string {
 		}
 	}
 	combined := c.tail + chunk
-	// 2. Mid-stream UTF-8 replacement character U+FFFD (EF BF BD).
+	// 2. Mid-stream UTF-8 replacement character U+FFFD (EF BF BD), with trailing-only
+	// truncation_artifact exemption when finish_reason == 'length'.
 	if 'utf8_replacement_char' !in c.reported && combined.contains('\xef\xbf\xbd') {
-		c.reported['utf8_replacement_char'] = true
-		found << 'utf8_replacement_char'
+		if !is_truncation_artifact_only(combined, finish_reason) {
+			c.reported['utf8_replacement_char'] = true
+			found << 'utf8_replacement_char'
+		}
 	}
-	// 3. Leaked ESV internal scaffold markers.
-	scaffold_markers := ['[Thinking budget', '[collapsed ', 'Loop abort:']
+	// 3. Leaked ESV internal scaffold markers (ignoring fenced markdown code blocks).
+	masked_combined, next_in_fence := mask_fenced_code_blocks(combined, c.in_fence)
+	c.in_fence = next_in_fence
+	scaffold_markers := ['[Thinking budget', '[collapsed ', 'Loop abort:', '[Agent Loop Hardstop]']
 	for m in scaffold_markers {
 		key := 'esv_scaffold_marker:${m}'
-		if key !in c.reported && combined.contains(m) {
+		if key !in c.reported && masked_combined.contains(m) {
 			c.reported[key] = true
 			found << key
 		}
@@ -610,4 +657,117 @@ fn verify_python_sandbox_policy(code string) PythonSandboxVerdict {
 		max_timeout_ms:  5000
 		max_mem_mb:      256
 	}
+}
+
+// ---- Session Prompt-Growth Spiral Tracker (512-session LRU) ----
+
+struct SessionGrowthEntry {
+mut:
+	turn_count     int
+	warmup_t1      int
+	baseline       f64
+	last_access    u64
+	spiral_suspect bool
+}
+
+pub struct SessionGrowthTracker {
+pub mut:
+	max_sessions int = 512
+	budget_gate  int = 8000
+	growth_ratio f64 = 3.0
+	min_turns    int = 4
+mut:
+	seq      u64
+	sessions map[string]SessionGrowthEntry
+}
+
+pub fn new_session_growth_tracker() &SessionGrowthTracker {
+	return &SessionGrowthTracker{
+		max_sessions: 512
+		budget_gate:  8000
+		growth_ratio: 3.0
+		min_turns:    4
+		sessions:     map[string]SessionGrowthEntry{}
+	}
+}
+
+pub fn (mut t SessionGrowthTracker) record_turn(session_id string, prompt_tokens int) bool {
+	if session_id.len == 0 || prompt_tokens < 0 {
+		return false
+	}
+	t.seq++
+	if session_id !in t.sessions && t.sessions.len >= t.max_sessions {
+		mut oldest_k := ''
+		mut oldest_seq := u64(0)
+		mut first := true
+		for k, e in t.sessions {
+			if first || e.last_access < oldest_seq {
+				oldest_k = k
+				oldest_seq = e.last_access
+				first = false
+			}
+		}
+		if oldest_k.len > 0 {
+			t.sessions.delete(oldest_k)
+		}
+	}
+	mut entry := t.sessions[session_id] or { SessionGrowthEntry{} }
+	entry.turn_count++
+	entry.last_access = t.seq
+	if entry.turn_count == 1 {
+		entry.warmup_t1 = prompt_tokens
+		entry.baseline = f64(prompt_tokens)
+	} else if entry.turn_count == 2 {
+		entry.baseline = f64(entry.warmup_t1 + prompt_tokens) / 2.0
+	}
+	suspect := entry.turn_count >= t.min_turns && prompt_tokens >= t.budget_gate
+		&& entry.baseline > 0.0 && f64(prompt_tokens) >= entry.baseline * t.growth_ratio
+	entry.spiral_suspect = suspect
+	t.sessions[session_id] = entry
+	return suspect
+}
+
+// ---- Structured Guard Receipt JSONL Formatter ----
+
+pub struct GuardReceipt {
+pub:
+	ts_ms      i64
+	guard      string
+	action     string
+	session_id string
+	reason     string
+	detail     string
+}
+
+fn guard_json_quote(s string) string {
+	mut sb := strings.new_builder(s.len + 2)
+	sb.write_u8(`"`)
+	for b in s.bytes() {
+		match b {
+			`"` { sb.write_string('\\"') }
+			`\\` { sb.write_string('\\\\') }
+			`\n` { sb.write_string('\\n') }
+			`\r` { sb.write_string('\\r') }
+			`\t` { sb.write_string('\\t') }
+			else {
+				if b < 0x20 {
+					sb.write_string('\\u00${b:02x}')
+				} else {
+					sb.write_u8(b)
+				}
+			}
+		}
+	}
+	sb.write_u8(`"`)
+	return sb.str()
+}
+
+pub fn format_guard_receipt_jsonl(r GuardReceipt) string {
+	mut sb := strings.new_builder(160)
+	sb.write_string('{"ts_ms":${r.ts_ms},"guard":${guard_json_quote(r.guard)},"action":${guard_json_quote(r.action)},"session_id":${guard_json_quote(r.session_id)},"reason":${guard_json_quote(r.reason)}')
+	if r.detail.len > 0 {
+		sb.write_string(',"detail":${guard_json_quote(r.detail)}')
+	}
+	sb.write_u8(`}`)
+	return sb.str()
 }

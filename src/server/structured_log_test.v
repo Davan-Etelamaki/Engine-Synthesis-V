@@ -5,6 +5,8 @@ import config
 import json2
 import kv
 import net.http
+import os
+import time
 
 fn sl_new_handler() (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{
@@ -162,4 +164,43 @@ fn test_systemone_jev_schema_ergonomics_and_diagnostics() {
 	assert diag_str.contains('"argmax_is_label":true')
 	tagged := apply_request_id_header(http.Response{ status_code: 200, body: '{}' }, 'req-direct-1')
 	assert (tagged.header.get_custom('X-Request-Id') or { '' }) == 'req-direct-1'
+}
+
+
+fn test_stream_failure_and_tool_execution_logging_and_strict_params() {
+	// 1. log_stream_failure: empty path is a safe no-op; valid path appends bounded JSONL.
+	log_stream_failure('', 'timeout', 'qwen', 1.25, 10, 'delta', 'hello')
+	tmp_path := '/tmp/esv_test_stream_failure_${time.now().unix_milli()}.jsonl'
+	defer {
+		os.rm(tmp_path) or {}
+	}
+	long_preview := 'x'.repeat(400)
+	log_stream_failure(tmp_path, 'disconnect', 'qwen3', 2.5, 42, 'content_block_delta', long_preview)
+	content := os.read_file(tmp_path) or { panic('expected log file') }
+	assert content.contains('"event":"stream_failure"')
+	assert content.contains('"kind":"disconnect"')
+	assert content.contains('"chunk_count":42')
+	assert content.len < 450
+
+	// 2. log_tool_execution returns formatted JSONL line.
+	tline := log_tool_execution('req-1', 'conv-9', 'bash', true, 123)
+	assert tline.contains('"event":"tool_execution"')
+	assert tline.contains('"request_id":"req-1"')
+	assert tline.contains('"conv_id":"conv-9"')
+	assert tline.contains('"tool_name":"bash"')
+	assert tline.contains('"ok":true')
+	assert tline.contains('"elapsed_ms":123')
+
+	// 3. Strict int parsing for min_tokens / n / best_of and typical_p coercion.
+	mut req_map := map[string]json2.Any{}
+	req_map['min_tokens'] = json2.Any(16)
+	req_map['n'] = json2.Any(2)
+	req_map['best_of'] = json2.Any(3)
+	req_map['typical_p'] = json2.Any(0.75)
+	extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
+	assert extras.min_tokens == 16
+	assert extras.n_branches == 2
+	assert extras.best_of == 3
+	sp := parse_sampler_params(req_map)
+	assert sp.top_p > 0.74 && sp.top_p < 0.76
 }

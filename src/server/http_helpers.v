@@ -1293,6 +1293,7 @@ fn parse_sampler_params(req_map map[string]json2.Any) cognition.SamplerParams {
 	mut p := cognition.SamplerParams{}
 	if v := req_map['temperature'] { if f := parse_finite_f32_any(v) { p.temperature = f } }
 	if v := req_map['top_p'] { if f := parse_finite_f32_any(v) { p.top_p = f } }
+	if 'top_p' !in req_map { if v := req_map['typical_p'] { if f := parse_finite_f32_any(v) { p.top_p = f } } }
 	if v := req_map['top_k'] { if n := parse_strict_int_any(v) { p.top_k = n } }
 	if v := req_map['min_p'] { if f := parse_finite_f32_any(v) { p.min_p = f } }
 	if v := req_map['repetition_penalty'] { if f := parse_finite_f32_any(v) { p.repetition_penalty = f } }
@@ -1636,15 +1637,15 @@ fn (mut h Handler) advance_template_fast_forward(mut tpl_ctrl cognition.DynamicT
 }
 
 fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]f32, want_logprobs bool, top_logprobs int) RequestForwardExtras {
-	mut min_toks := (req_map['min_tokens'] or { json2.Any(0) }).int()
+	mut min_toks := if mv := req_map['min_tokens'] { parse_strict_int_any(mv) or { 0 } } else { 0 }
 	if min_toks < 0 {
 		min_toks = 0
 	}
-	mut n_branches := if nv := req_map['n'] { nv.int() } else { 1 }
+	mut n_branches := if nv := req_map['n'] { parse_strict_int_any(nv) or { 1 } } else { 1 }
 	if n_branches < 1 {
 		n_branches = 1
 	}
-	mut best_of := if bv := req_map['best_of'] { bv.int() } else { 1 }
+	mut best_of := if bv := req_map['best_of'] { parse_strict_int_any(bv) or { 1 } } else { 1 }
 	if best_of < 1 {
 		best_of = 1
 	}

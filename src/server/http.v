@@ -735,6 +735,7 @@ pub mut:
 	fwd_state         &LiveForwardState = &LiveForwardState{}
 	s1_idem           &SystemOneIdemStore = new_system_one_idem_store()
 	resp_store        &ResponseStateStore = new_response_state_store()
+	tool_ctx          &ServerToolContext  = unsafe { nil }
 	next_job          int = 1
 	req_seq           i64 = 1
 	mu                sync.Mutex
