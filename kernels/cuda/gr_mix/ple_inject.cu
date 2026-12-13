@@ -194,15 +194,12 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                             s4[d4] = reg_q[i];
                         }
                     }
-                } else if (conv_k == 4 && conv_state && win > 0 &&
+                } else if (conv_k == 4 && conv_state && win == 3 && dilation == 1 &&
                            ((((uintptr_t)conv_state) & 15) == 0) &&
-                           ((((uintptr_t)conv1d_w) & 7) == 0)) {
+                           ((((uintptr_t)conv1d_w) & 15) == 0)) {
                     float4* st4 = reinterpret_cast<float4*>(conv_state + (int64_t)slot * win * hc_hidden + base);
                     const int64_t hc_vec = (int64_t)(hc_hidden >> 2);
-                    const int hist_t0 = win - 3 * dilation;
-                    const int hist_t1 = win - 2 * dilation;
-                    const int hist_t2 = win - 1 * dilation;
-                    const bool w16_ok = ((((uintptr_t)conv1d_w) & 15) == 0);
+                    const half* cw_base = conv1d_w + (int64_t)base * 4;
                     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     #pragma unroll
                     for (int i = 0; i < 3; ++i) {
@@ -215,35 +212,21 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
                                 vv.y * scale * (1.0f + ncw.y),
                                 vv.z * scale * (1.0f + ncw.z),
                                 vv.w * scale * (1.0f + ncw.w));
-                            float4 h0 = (hist_t0 >= 0 && hist_t0 < win) ? st4[(int64_t)hist_t0 * hc_vec + d4] : zero4;
-                            float4 h1 = (hist_t1 >= 0 && hist_t1 < win) ? st4[(int64_t)hist_t1 * hc_vec + d4] : zero4;
-                            float4 h2 = (hist_t2 >= 0 && hist_t2 < win) ? st4[(int64_t)hist_t2 * hc_vec + d4] : zero4;
-                            int c0_idx = base + (d4 << 2);
-                            const half* wp = conv1d_w + (int64_t)c0_idx * 4;
-                            float4 w0, w1, w2, w3;
-                            if (w16_ok) {
-                                load_half8_as_float4x2(wp, w0, w1);
-                                load_half8_as_float4x2(wp + 8, w2, w3);
-                            } else {
-                                w0 = load_half4_as_float4(wp);
-                                w1 = load_half4_as_float4(wp + 4);
-                                w2 = load_half4_as_float4(wp + 8);
-                                w3 = load_half4_as_float4(wp + 12);
-                            }
+                            float4 h0 = st4[d4];
+                            float4 h1 = st4[hc_vec + d4];
+                            float4 h2 = st4[(hc_vec << 1) + d4];
+                            st4[d4] = h1;
+                            st4[hc_vec + d4] = h2;
+                            st4[(hc_vec << 1) + d4] = gn4;
+                            const half* wp = cw_base + (int64_t)d4 * 16;
+                            float4 w0, w1;
+                            load_half8_as_float4x2(wp, w0, w1);
                             float cs0 = fmaf(h0.x, w0.x, fmaf(h1.x, w0.y, fmaf(h2.x, w0.z, gn4.x * w0.w)));
                             float cs1 = fmaf(h0.y, w1.x, fmaf(h1.y, w1.y, fmaf(h2.y, w1.z, gn4.y * w1.w)));
+                            float4 w2, w3;
+                            load_half8_as_float4x2(wp + 8, w2, w3);
                             float cs2 = fmaf(h0.z, w2.x, fmaf(h1.z, w2.y, fmaf(h2.z, w2.z, gn4.z * w2.w)));
                             float cs3 = fmaf(h0.w, w3.x, fmaf(h1.w, w3.y, fmaf(h2.w, w3.z, gn4.w * w3.w)));
-                            if (win == 3 && dilation == 1) {
-                                st4[d4] = h1;
-                                st4[hc_vec + d4] = h2;
-                                st4[(hc_vec << 1) + d4] = gn4;
-                            } else {
-                                for (int t = 0; t < win - 1; ++t) {
-                                    st4[(int64_t)t * hc_vec + d4] = st4[(int64_t)(t + 1) * hc_vec + d4];
-                                }
-                                st4[(int64_t)(win - 1) * hc_vec + d4] = gn4;
-                            }
                             reg_q[i].x += ple_silu_f(cs0);
                             reg_q[i].y += ple_silu_f(cs1);
                             reg_q[i].z += ple_silu_f(cs2);

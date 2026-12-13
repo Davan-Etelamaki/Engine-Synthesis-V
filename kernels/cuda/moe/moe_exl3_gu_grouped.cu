@@ -62,25 +62,23 @@ void moe_group_fused_1cta_kernel(
     int32_t tile_tm)
 {
     constexpr int EPT = MOE_MAX_EXPERTS / 256;
-    __shared__ int32_t sh_counts[MOE_MAX_EXPERTS];
-    __shared__ int32_t sh_write_pos[MOE_MAX_EXPERTS];
+    alignas(16) __shared__ int32_t sh_counts[MOE_MAX_EXPERTS];
+    alignas(16) __shared__ int32_t sh_write_pos[MOE_MAX_EXPERTS];
     __shared__ int32_t sh_pair_sum[8];
     __shared__ int32_t sh_tile_sum[8];
     __shared__ int32_t sh_eid[256];
 
     const int tid = (int)threadIdx.x;
     const int base = tid * EPT;
-    #pragma unroll
-    for (int i = 0; i < EPT; ++i) {
-        sh_counts[base + i] = 0;
-    }
+    reinterpret_cast<int4*>(&sh_counts[base])[0] = make_int4(0, 0, 0, 0);
+    reinterpret_cast<int4*>(&sh_counts[base])[1] = make_int4(0, 0, 0, 0);
     __syncthreads();
     es_internal::es_pdl_wait();
 
     int32_t cached_eid = -1;
     for (int32_t p = tid; p < total_pairs; p += 256) {
-        const int32_t eid = d_expert_ids[p];
-        const float rw = d_weights[p];
+        const int32_t eid = __ldg(d_expert_ids + p);
+        const float rw = __ldg(d_weights + p);
         if (eid >= 0 && eid < MOE_MAX_EXPERTS && rw != 0.0f) {
             atomicAdd(&sh_counts[eid], 1);
             if (p == tid) cached_eid = eid;
@@ -88,14 +86,19 @@ void moe_group_fused_1cta_kernel(
     }
     __syncthreads();
 
+    const bool tm_pow2 = (tile_tm & (tile_tm - 1)) == 0;
+    const int tm_shift = __ffs(tile_tm) - 1;
     int32_t c_loc[EPT];
+    const int4 cv0 = reinterpret_cast<const int4*>(&sh_counts[base])[0];
+    const int4 cv1 = reinterpret_cast<const int4*>(&sh_counts[base])[1];
+    c_loc[0] = cv0.x; c_loc[1] = cv0.y; c_loc[2] = cv0.z; c_loc[3] = cv0.w;
+    c_loc[4] = cv1.x; c_loc[5] = cv1.y; c_loc[6] = cv1.z; c_loc[7] = cv1.w;
     int32_t p_sum = 0, t_sum = 0;
     #pragma unroll
     for (int i = 0; i < EPT; ++i) {
-        int32_t c = sh_counts[base + i];
-        c_loc[i] = c;
+        int32_t c = c_loc[i];
         p_sum += c;
-        t_sum += (c + tile_tm - 1) / tile_tm;
+        t_sum += tm_pow2 ? ((c + tile_tm - 1) >> tm_shift) : ((c + tile_tm - 1) / tile_tm);
     }
 
     const int warp = tid >> 5;
@@ -135,13 +138,12 @@ void moe_group_fused_1cta_kernel(
 
     int32_t p_cur = (warp > 0 ? sh_pair_sum[warp - 1] : 0) + (wp - p_sum);
     int32_t t_cur = (warp > 0 ? sh_tile_sum[warp - 1] : 0) + (wt - t_sum);
+    int32_t off_loc[EPT];
     #pragma unroll
     for (int i = 0; i < EPT; ++i) {
         int32_t e = base + i;
         int32_t c = c_loc[i];
-        counts[e] = c;
-        offsets[e] = p_cur;
-        sh_write_pos[e] = p_cur;
+        off_loc[i] = p_cur;
         int32_t rem = c, s = p_cur;
         while (rem > 0) {
             int32_t len = rem > tile_tm ? tile_tm : rem;
@@ -154,6 +156,14 @@ void moe_group_fused_1cta_kernel(
         }
         p_cur += c;
     }
+    reinterpret_cast<int4*>(&counts[base])[0] = cv0;
+    reinterpret_cast<int4*>(&counts[base])[1] = cv1;
+    const int4 ov0 = make_int4(off_loc[0], off_loc[1], off_loc[2], off_loc[3]);
+    const int4 ov1 = make_int4(off_loc[4], off_loc[5], off_loc[6], off_loc[7]);
+    reinterpret_cast<int4*>(&offsets[base])[0] = ov0;
+    reinterpret_cast<int4*>(&offsets[base])[1] = ov1;
+    reinterpret_cast<int4*>(&sh_write_pos[base])[0] = ov0;
+    reinterpret_cast<int4*>(&sh_write_pos[base])[1] = ov1;
     __syncthreads();
 
     for (int32_t pbase = 0; pbase < total_pairs; pbase += 256) {
@@ -621,13 +631,14 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                         if constexpr (bits == 3 && (TM == 8 || TM == 16)) {
                             if (__builtin_expect(chunk_kt == 8, 1)) {
                                 if constexpr (SWAP_AB) {
+                                    const int swap_base_swz = (lane >> 3) ^ rs_swap_swz;
                                     if (lane_in) {
                                         g_pf0 = __ldg(g_ptr);
                                         u_pf0 = __ldg(u_ptr);
                                         g_pf1 = __ldg(g_ptr + slice_stride);
                                         u_pf1 = __ldg(u_ptr + slice_stride);
                                     }
-                                    #pragma unroll 1
+                                    #pragma unroll 2
                                     for (int tk = 0; tk < 8; tk += 2) {
                                         uint32_t cur_g0 = g_pf0, cur_g1 = g_pf1, cur_u0 = u_pf0, cur_u1 = u_pf1;
                                         if (tk < 6) {
@@ -641,8 +652,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                             }
                                         }
                                         half2 f0_0[2], f1_0[2];
-                                        int col16 = tk * 2 + (lane >> 3);
-                                        int x_idx = rs_swap_row + (col16 ^ rs_swap_swz);
+                                        const int x_idx = rs_swap_row + ((tk * 2) ^ swap_base_swz);
                                         uint32_t x0_0, x1_0, x0_1, x1_1;
                                         es_ldmatrix_x4(x0_0, x1_0, x0_1, x1_1, &cur_xg[x_idx]);
                                         es_dq_shfl<3, cb>(cur_g0, lane, f0_0, f1_0);
@@ -680,21 +690,20 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                                 } else {
                                     const int rs_m16 = ((lane & 15) < len) ? (lane & 15) : 0;
                                     const int rs_m16_row = rs_m16 * 16;
-                                    const int rs_m16_swz = rs_m16 & 7;
-                                    const int col_hi = lane >> 4;
+                                    const int m16_base_swz = (lane >> 4) ^ (rs_m16 & 7);
                                     if (lane_in) {
                                         g_pf0 = __ldg(g_ptr);
                                         g_pf1 = __ldg(g_ptr + slice_stride);
                                     }
-                                    #pragma unroll 1
+                                    #pragma unroll
                                     for (int tk = 0; tk < 8; tk += 2) {
                                         if (lane_in) {
                                             u_pf0 = __ldg(u_ptr);
                                             u_pf1 = __ldg(u_ptr + slice_stride);
                                         }
                                         half2 f0_0[2], f1_0[2];
-                                        const int x_idx0 = rs_m16_row + ((tk * 2 + col_hi) ^ rs_m16_swz);
-                                        const int x_idx1 = rs_m16_row + (((tk + 1) * 2 + col_hi) ^ rs_m16_swz);
+                                        const int x_idx0 = rs_m16_row + ((tk * 2) ^ m16_base_swz);
+                                        const int x_idx1 = rs_m16_row + (((tk + 1) * 2) ^ m16_base_swz);
                                         uint32_t a0, a1, a2, a3, d0, d1, d2, d3;
                                         es_ldmatrix_x4(a0, a1, a2, a3, &cur_xg[x_idx0]);
                                         es_dq_shfl<3, cb>(g_pf0, lane, f0_0, f1_0);
@@ -976,15 +985,15 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                 const int mt = blk >> 1;
                 const int hi = (blk & 1) << 1;
 
-                sh_out_g[lr0][c0]     = nt_valid ? cg0[mt][hi]     : 0.0f;
-                sh_out_g[lr0][c0 + 1] = nt_valid ? cg0[mt][hi + 1] : 0.0f;
-                sh_out_g[lr0][c0 + 8] = nt_valid ? cg1[mt][hi]     : 0.0f;
-                sh_out_g[lr0][c0 + 9] = nt_valid ? cg1[mt][hi + 1] : 0.0f;
+                *reinterpret_cast<float2*>(&sh_out_g[lr0][c0]) =
+                    nt_valid ? make_float2(cg0[mt][hi], cg0[mt][hi + 1]) : make_float2(0.0f, 0.0f);
+                *reinterpret_cast<float2*>(&sh_out_g[lr0][c0 + 8]) =
+                    nt_valid ? make_float2(cg1[mt][hi], cg1[mt][hi + 1]) : make_float2(0.0f, 0.0f);
 
-                sh_out_u[lr0][c0]     = nt_valid ? cu0[mt][hi]     : 0.0f;
-                sh_out_u[lr0][c0 + 1] = nt_valid ? cu0[mt][hi + 1] : 0.0f;
-                sh_out_u[lr0][c0 + 8] = nt_valid ? cu1[mt][hi]     : 0.0f;
-                sh_out_u[lr0][c0 + 9] = nt_valid ? cu1[mt][hi + 1] : 0.0f;
+                *reinterpret_cast<float2*>(&sh_out_u[lr0][c0]) =
+                    nt_valid ? make_float2(cu0[mt][hi], cu0[mt][hi + 1]) : make_float2(0.0f, 0.0f);
+                *reinterpret_cast<float2*>(&sh_out_u[lr0][c0 + 8]) =
+                    nt_valid ? make_float2(cu1[mt][hi], cu1[mt][hi + 1]) : make_float2(0.0f, 0.0f);
             }
             __syncthreads();
 
@@ -996,10 +1005,8 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     float* dst_u = dst_g + inter_dim;
                     const int col = lane * 4;
                     if (n0 + col + 4 <= inter_dim) {
-                        *reinterpret_cast<float4*>(dst_g + col) = make_float4(
-                            sh_out_g[warp][col], sh_out_g[warp][col + 1], sh_out_g[warp][col + 2], sh_out_g[warp][col + 3]);
-                        *reinterpret_cast<float4*>(dst_u + col) = make_float4(
-                            sh_out_u[warp][col], sh_out_u[warp][col + 1], sh_out_u[warp][col + 2], sh_out_u[warp][col + 3]);
+                        *reinterpret_cast<float4*>(dst_g + col) = *reinterpret_cast<const float4*>(&sh_out_g[warp][col]);
+                        *reinterpret_cast<float4*>(dst_u + col) = *reinterpret_cast<const float4*>(&sh_out_u[warp][col]);
                     } else {
                         for (int i = 0; i < 4; ++i) {
                             if (n0 + col + i < inter_dim) {

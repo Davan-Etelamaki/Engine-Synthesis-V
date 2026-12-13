@@ -486,15 +486,6 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
 
     const int nt_base = blk * 8;
     const int n0 = nt_base * 16;
-    const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
-    const size_t col_base = (size_t)bx * 128;
-    const int32_t half_qn = q_n >> 1;
-    const bool hd_aligned128 = ((head_dim & 127) == 0);
-    const int lane_q = threadIdx.x & 31;
-    const int q_col = hd_aligned128 ? n0 : (n0 + lane_q * 4);
-    const int q_chunk_a = qkv_div_head_dim(q_col, head_dim);
-    const bool q_is_gate = (q_chunk_a & 1) != 0;
-    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -520,18 +511,33 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     cudaGridDependencySynchronize();
 #endif
 
+    half* out_base;
+    int32_t out_stride;
+    bool use_safe_store = false;
+    if (mode == 0) {
+        const bool hd_aligned128 = ((head_dim & 127) == 0);
+        const int q_col = hd_aligned128 ? n0 : (n0 + (int)(threadIdx.x & 31) * 4);
+        const int q_chunk_a = qkv_div_head_dim(q_col, head_dim);
+        const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
+        out_base = ((q_chunk_a & 1) ? gate_out : q_out) + q_dst_off;
+        out_stride = q_n >> 1;
+        use_safe_store = !hd_aligned128;
+    } else if (mode == 1) {
+        out_base = k_out + n0;
+        out_stride = k_n;
+    } else {
+        out_base = v_out + n0;
+        out_stride = v_n;
+    }
+    const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
+    const size_t col_base = (size_t)bx * 128;
+
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
-        if (mode == 0) {
-            half* dst = (q_is_gate ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
-            if (hd_aligned128) {
-                es_store_128_half_warp(dst, outv, lane);
-            } else {
-                store_half4_safe(dst, outv);
-            }
-        } else if (mode == 1) {
-            es_store_128_half_warp(k_out + (size_t)row * k_n + n0, outv, lane);
+        half* dst = out_base + (size_t)row * out_stride;
+        if (use_safe_store) {
+            store_half4_safe(dst, outv);
         } else {
-            es_store_128_half_warp(v_out + (size_t)row * v_n + n0, outv, lane);
+            es_store_128_half_warp(dst, outv, lane);
         }
     };
 
@@ -604,15 +610,6 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
 
     const int nt_base = blk * 8;
     const int n0 = nt_base * 16;
-    const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
-    const size_t col_base = (size_t)bx * 128;
-    const int32_t half_qn = q_n >> 1;
-    const bool hd_aligned128 = ((head_dim & 127) == 0);
-    const int lane_q = threadIdx.x & 31;
-    const int q_col = hd_aligned128 ? n0 : (n0 + lane_q * 4);
-    const int q_chunk_a = qkv_div_head_dim(q_col, head_dim);
-    const bool q_is_gate = (q_chunk_a & 1) != 0;
-    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t pf_tag = 0u;
@@ -637,18 +634,33 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     cudaGridDependencySynchronize();
 #endif
 
+    half* out_base;
+    int32_t out_stride;
+    bool use_safe_store = false;
+    if (mode == 0) {
+        const bool hd_aligned128 = ((head_dim & 127) == 0);
+        const int q_col = hd_aligned128 ? n0 : (n0 + (int)(threadIdx.x & 31) * 4);
+        const int q_chunk_a = qkv_div_head_dim(q_col, head_dim);
+        const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim + (q_col - q_chunk_a * head_dim);
+        out_base = ((q_chunk_a & 1) ? gate_out : q_out) + q_dst_off;
+        out_stride = q_n >> 1;
+        use_safe_store = !hd_aligned128;
+    } else if (mode == 1) {
+        out_base = k_out + n0;
+        out_stride = k_n;
+    } else {
+        out_base = v_out + n0;
+        out_stride = v_n;
+    }
+    const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
+    const size_t col_base = (size_t)bx * 128;
+
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
-        if (mode == 0) {
-            half* dst = (q_is_gate ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
-            if (hd_aligned128) {
-                es_store_128_half_warp(dst, outv, lane);
-            } else {
-                store_half4_safe(dst, outv);
-            }
-        } else if (mode == 1) {
-            es_store_128_half_warp(k_out + (size_t)row * k_n + n0, outv, lane);
+        half* dst = out_base + (size_t)row * out_stride;
+        if (use_safe_store) {
+            store_half4_safe(dst, outv);
         } else {
-            es_store_128_half_warp(v_out + (size_t)row * v_n + n0, outv, lane);
+            es_store_128_half_warp(dst, outv, lane);
         }
     };
 

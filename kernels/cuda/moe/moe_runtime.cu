@@ -922,10 +922,12 @@ void moe_det_reduce_f16_to_f16_vec8_kernel(
     es_internal::es_pdl_wait();
     if (r < rows && col8 < h8) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-        for (int k = 0; k < top_k; ++k) {
+        const uint4* p = base8;
+        #pragma unroll 4
+        for (int k = 0; k < top_k; ++k, p += h8) {
             if (d_expert_ids && (uint32_t)__ldg(d_expert_ids + row_e_base + k) >= (uint32_t)MOE_MAX_EXPERTS) continue;
             if (d_weights && __ldg(d_weights + row_e_base + k) == 0.0f) continue;
-            const uint4 q = base8[(int64_t)k * h8];
+            const uint4 q = __ldg(p);
             const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
             const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
             const float2 f45 = __half22float2(*reinterpret_cast<const half2*>(&q.z));

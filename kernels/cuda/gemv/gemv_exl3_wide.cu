@@ -556,65 +556,56 @@ void exl3_gemv_fast_wide_mr_kernel(
     }
 #endif
 
-    if (splitk_partials != nullptr) {
-        const int sk = (int)blockIdx.y;
-        const int num_sk = (int)gridDim.y;
-        #pragma unroll
-        for (int r = 0; r < MAX_ROWS; ++r) {
-            if (r >= rows) break;
-            exl3_wide_nt8_reduce_row(acc0[r], acc1[r], sh_red, sh_out);
-            if ((threadIdx.x >> 5) == 0) {
-                const int lane = threadIdx.x & 31;
+    const bool use_splitk = (splitk_partials != nullptr);
+    const int sk = use_splitk ? (int)blockIdx.y : 0;
+    const int num_sk = use_splitk ? (int)gridDim.y : 1;
+    #pragma unroll
+    for (int r = 0; r < MAX_ROWS; ++r) {
+        if (r >= rows) break;
+        exl3_wide_nt8_reduce_row(acc0[r], acc1[r], sh_red, sh_out);
+        if ((threadIdx.x >> 5) == 0) {
+            const int lane = threadIdx.x & 31;
+            if (use_splitk) {
                 const int c = lane * 4;
                 reinterpret_cast<float4*>(
                     splitk_partials + ((size_t)sk * (size_t)rows + (size_t)r) * (size_t)n_dim + n0)[lane] =
                     make_float4(sh_out[c + 0], sh_out[c + 1], sh_out[c + 2], sh_out[c + 3]);
-            }
-            if (r + 1 < rows) __syncthreads();
-        }
-        if ((threadIdx.x >> 5) == 0 && splitk_done != nullptr) {
-            const int lane = threadIdx.x & 31;
-            __threadfence_block();
-            __syncwarp();
-            int arrived = 0;
-            if (lane == 0) {
-                arrived = wide_atom_add_acq_rel_gpu(&splitk_done[blockIdx.x], 1);
-            }
-            const bool is_last = (__shfl_sync(0xffffffffu, arrived, 0) == num_sk - 1);
-            if (is_last) {
-                #pragma unroll
-                for (int r = 0; r < MAX_ROWS; ++r) {
-                    if (r >= rows) break;
-                    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-                    for (int s = 0; s < num_sk; ++s) {
-                        float4 part = __ldcg(
-                            reinterpret_cast<const float4*>(
-                                splitk_partials + ((size_t)s * (size_t)rows + (size_t)r) * (size_t)n_dim + n0) + lane);
-                        v0 += part.x;
-                        v1 += part.y;
-                        v2 += part.z;
-                        v3 += part.w;
-                    }
-                    es_half4 outv = exl3_wide_svh_f4_warp0(v0, v1, v2, v3, svh, n0, lane);
-                    es_store_128_half_warp(Y + (size_t)r * n_dim + n0, outv, lane);
-                }
-                __syncwarp();
-                if (lane == 0) {
-                    wide_st_release_gpu(&splitk_done[blockIdx.x], 0);
-                }
-            }
-        }
-    } else {
-        #pragma unroll
-        for (int r = 0; r < MAX_ROWS; ++r) {
-            if (r >= rows) break;
-            exl3_wide_nt8_reduce_row(acc0[r], acc1[r], sh_red, sh_out);
-            if ((threadIdx.x >> 5) == 0) {
-                const int lane = threadIdx.x & 31;
+            } else {
                 es_half4 outv = exl3_wide_nt8_svh_warp0(sh_out, svh, n0, lane);
                 es_store_128_half_warp(Y + (size_t)r * n_dim + n0, outv, lane);
             }
-            if (r + 1 < rows) __syncthreads();
+        }
+        if (r + 1 < rows) __syncthreads();
+    }
+    if (use_splitk && (threadIdx.x >> 5) == 0 && splitk_done != nullptr) {
+        const int lane = threadIdx.x & 31;
+        __threadfence_block();
+        __syncwarp();
+        int arrived = 0;
+        if (lane == 0) {
+            arrived = wide_atom_add_acq_rel_gpu(&splitk_done[blockIdx.x], 1);
+        }
+        const bool is_last = (__shfl_sync(0xffffffffu, arrived, 0) == num_sk - 1);
+        if (is_last) {
+            #pragma unroll 1
+            for (int r = 0; r < rows; ++r) {
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                for (int s = 0; s < num_sk; ++s) {
+                    float4 part = __ldcg(
+                        reinterpret_cast<const float4*>(
+                            splitk_partials + ((size_t)s * (size_t)rows + (size_t)r) * (size_t)n_dim + n0) + lane);
+                    v0 += part.x;
+                    v1 += part.y;
+                    v2 += part.z;
+                    v3 += part.w;
+                }
+                es_half4 outv = exl3_wide_svh_f4_warp0(v0, v1, v2, v3, svh, n0, lane);
+                es_store_128_half_warp(Y + (size_t)r * n_dim + n0, outv, lane);
+            }
+            __syncwarp();
+            if (lane == 0) {
+                wide_st_release_gpu(&splitk_done[blockIdx.x], 0);
+            }
         }
     }
 }
@@ -714,11 +705,11 @@ void exl3_gemv_mma_nt8_kernel(
     if (splitk_partials != nullptr) {
         const int sk = (int)blockIdx.y;
         const int num_sk = (int)gridDim.y;
-        const int k_unit = (suh != nullptr) ? 128 : 64;
-        const int num_units = k_dim / k_unit;
+        const int k_shift = (suh != nullptr) ? 7 : 6;
+        const int num_units = k_dim >> k_shift;
         const int u_per_sk = (num_units + num_sk - 1) / num_sk;
-        k_start = sk * u_per_sk * k_unit;
-        k_end = (sk + 1) * u_per_sk * k_unit;
+        k_start = (sk * u_per_sk) << k_shift;
+        k_end = ((sk + 1) * u_per_sk) << k_shift;
         if (k_end > k_dim) k_end = k_dim;
     }
 
