@@ -62,6 +62,166 @@ __device__ __forceinline__ void load_half8_as_float4x2(const half* p, float4& a,
     b = make_float4(f45.x, f45.y, f67.x, f67.y);
 }
 
+__global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
+    float* __restrict__ streams_f32,
+    const half* __restrict__ key_f16,
+    const half* __restrict__ val_f16,
+    const half* __restrict__ norm_key_w,
+    const half* __restrict__ norm_query_w,
+    const half* __restrict__ norm_conv_w,
+    const half* __restrict__ conv1d_w,
+    float* __restrict__ conv_state,
+    const int32_t* __restrict__ d_slots,
+    int32_t fixed_slot,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    int32_t max_slots,
+    float eps)
+{
+    __shared__ float sh_warps[64];
+    int h = (int)blockIdx.x;
+    if (h >= hc_mult) return;
+
+    int tid = (int)threadIdx.x;
+    int num_warps = (blockDim.x + 31) >> 5;
+    int hc_hidden = hc_mult * hidden_dim;
+    int base = h * hidden_dim;
+    int vec_dim = hidden_dim >> 2;
+    int64_t hc_vec = (int64_t)(hc_hidden >> 2);
+    float inv_hidden = 1.0f / (float)hidden_dim;
+    float gate_scale = rsqrtf((float)hidden_dim);
+    const half* nkp = norm_key_w ? (norm_key_w + base) : nullptr;
+    const half* nqp = norm_query_w ? (norm_query_w + base) : nullptr;
+    const half* ncp = norm_conv_w ? (norm_conv_w + base) : nullptr;
+    const half* cw_base = conv1d_w + (int64_t)base * 4;
+    const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const bool active = (tid < vec_dim);
+
+    gr_pdl_wait();
+
+    int s0 = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[0] : 0);
+    if (s0 < 0 || s0 >= max_slots) s0 = 0;
+    bool all_same = true;
+    if (fixed_slot < 0 && d_slots != nullptr && rows > 1) {
+        for (int i = 1; i < rows; ++i) {
+            int si = d_slots[i];
+            if (si < 0 || si >= max_slots) si = 0;
+            if (si != s0) {
+                all_same = false;
+                break;
+            }
+        }
+    }
+
+    float4* st4_s0 = reinterpret_cast<float4*>(conv_state + (int64_t)s0 * 3 * hc_hidden + base);
+    float4 h0 = zero4, h1 = zero4, h2 = zero4;
+    if (all_same && active) {
+        h0 = st4_s0[tid];
+        h1 = st4_s0[hc_vec + tid];
+        h2 = st4_s0[(hc_vec << 1) + tid];
+    }
+
+    for (int r = 0; r < rows; ++r) {
+        int64_t s_base = (int64_t)r * hc_hidden + base;
+        int64_t v_base = (int64_t)r * hidden_dim;
+        float4* s4 = reinterpret_cast<float4*>(streams_f32 + s_base);
+        const half* kp = key_f16 + s_base;
+        const half* vp = val_f16 + v_base;
+
+        float4 kv = zero4, qv = zero4;
+        float lsq_k = 0.0f, lsq_q = 0.0f;
+        if (active) {
+            kv = load_half4_as_float4(kp + (tid << 2));
+            qv = s4[tid];
+            lsq_k = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
+            lsq_q = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
+        }
+        float2 sq_kq = ple_block_sum2(lsq_k, lsq_q, sh_warps, num_warps);
+        float inv_k = rsqrtf(sq_kq.x * inv_hidden + eps);
+        float inv_q = rsqrtf(sq_kq.y * inv_hidden + eps);
+
+        float ldot = 0.0f;
+        if (active) {
+            float4 nkw = nkp ? load_half4_as_float4(nkp + (tid << 2)) : zero4;
+            float4 nqw = nqp ? load_half4_as_float4(nqp + (tid << 2)) : zero4;
+            ldot = fmaf(qv.x * (1.0f + nqw.x), kv.x * (1.0f + nkw.x), ldot);
+            ldot = fmaf(qv.y * (1.0f + nqw.y), kv.y * (1.0f + nkw.y), ldot);
+            ldot = fmaf(qv.z * (1.0f + nqw.z), kv.z * (1.0f + nkw.z), ldot);
+            ldot = fmaf(qv.w * (1.0f + nqw.w), kv.w * (1.0f + nkw.w), ldot);
+        }
+        float dot = gr_block_sum(ldot, sh_warps, num_warps);
+        float g = dot * (inv_q * inv_k * gate_scale);
+        float ag = fmaxf(fabsf(g), 1e-6f);
+        float ss = (g > 0.0f) ? sqrtf(ag) : ((g < 0.0f) ? -sqrtf(ag) : 0.0f);
+        float sig = ple_sigmoid_f(ss);
+
+        float4 vv = zero4;
+        float lsq_v = 0.0f;
+        if (active) {
+            vv = load_half4_as_float4(vp + (tid << 2));
+            qv.x = fmaf(sig, vv.x, qv.x);
+            qv.y = fmaf(sig, vv.y, qv.y);
+            qv.z = fmaf(sig, vv.z, qv.z);
+            qv.w = fmaf(sig, vv.w, qv.w);
+            lsq_v = fmaf(vv.x, vv.x, fmaf(vv.y, vv.y, fmaf(vv.z, vv.z, vv.w * vv.w)));
+        }
+        float inv_c = rsqrtf((sig * sig) * gr_block_sum(lsq_v, sh_warps, num_warps) * inv_hidden + eps);
+
+        if (active) {
+            float scale = sig * inv_c;
+            float4 ncw = ncp ? load_half4_as_float4(ncp + (tid << 2)) : zero4;
+            float4 gn4 = make_float4(
+                vv.x * scale * (1.0f + ncw.x),
+                vv.y * scale * (1.0f + ncw.y),
+                vv.z * scale * (1.0f + ncw.z),
+                vv.w * scale * (1.0f + ncw.w));
+            float4 c0, c1, c2;
+            if (all_same) {
+                c0 = h0;
+                c1 = h1;
+                c2 = h2;
+                h0 = h1;
+                h1 = h2;
+                h2 = gn4;
+            } else {
+                int slot = d_slots ? d_slots[r] : 0;
+                if (slot < 0 || slot >= max_slots) slot = 0;
+                float4* st4 = reinterpret_cast<float4*>(conv_state + (int64_t)slot * 3 * hc_hidden + base);
+                c0 = st4[tid];
+                c1 = st4[hc_vec + tid];
+                c2 = st4[(hc_vec << 1) + tid];
+                st4[tid] = c1;
+                st4[hc_vec + tid] = c2;
+                st4[(hc_vec << 1) + tid] = gn4;
+            }
+            const half* wp = cw_base + (int64_t)tid * 16;
+            float4 w0, w1, w2, w3;
+            load_half8_as_float4x2(wp, w0, w1);
+            float cs0 = fmaf(c0.x, w0.x, fmaf(c1.x, w0.y, fmaf(c2.x, w0.z, gn4.x * w0.w)));
+            float cs1 = fmaf(c0.y, w1.x, fmaf(c1.y, w1.y, fmaf(c2.y, w1.z, gn4.y * w1.w)));
+            load_half8_as_float4x2(wp + 8, w2, w3);
+            float cs2 = fmaf(c0.z, w2.x, fmaf(c1.z, w2.y, fmaf(c2.z, w2.z, gn4.z * w2.w)));
+            float cs3 = fmaf(c0.w, w3.x, fmaf(c1.w, w3.y, fmaf(c2.w, w3.z, gn4.w * w3.w)));
+            qv.x += ple_silu_f(cs0);
+            qv.y += ple_silu_f(cs1);
+            qv.z += ple_silu_f(cs2);
+            qv.w += ple_silu_f(cs3);
+            s4[tid] = qv;
+        }
+        if (r + 1 < rows) {
+            __syncthreads();
+        }
+    }
+
+    if (all_same && active) {
+        st4_s0[tid] = h0;
+        st4_s0[hc_vec + tid] = h1;
+        st4_s0[(hc_vec << 1) + tid] = h2;
+    }
+    gr_pdl_trigger();
+}
+
 __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
     float* __restrict__ streams_f32,
     const half* __restrict__ key_f16,
@@ -1007,7 +1167,7 @@ static es_status_t es_ple_inject_impl(
     bool has_conv_state_dep = (conv1d_w != nullptr && conv_k > 0 && conv_state != nullptr && win > 0);
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
-    if (has_conv_state_dep && rows >= 2) {
+    if (has_conv_state_dep && rows >= 16) {
         size_t gn_elems = (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim;
         size_t gn_bytes = gn_elems * sizeof(float);
         float* gn_buf = nullptr;
@@ -1043,6 +1203,28 @@ static es_status_t es_ple_inject_impl(
                        rows, hidden_dim, hc_mult, conv_k, dilation, max_slots) == cudaSuccess
                        ? ES_OK : ES_ERR_CUDA;
         }
+    }
+
+    if (has_conv_state_dep && rows < 16 && conv_k == 4 && dilation == 1 &&
+        ((hidden_dim & 3) == 0) && ((hidden_dim >> 2) <= 512) &&
+        ((((uintptr_t)streams_f32) & 15) == 0) &&
+        ((((uintptr_t)conv_state) & 15) == 0) &&
+        ((((uintptr_t)key_f16) & 7) == 0) &&
+        ((((uintptr_t)val_f16) & 7) == 0) &&
+        ((((uintptr_t)conv1d_w) & 15) == 0) &&
+        (!norm_key_w || (((uintptr_t)norm_key_w) & 7) == 0) &&
+        (!norm_query_w || (((uintptr_t)norm_query_w) & 7) == 0) &&
+        (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0)) {
+        int small_threads = ((hidden_dim >> 2) + 31) / 32 * 32;
+        if (small_threads < 32) small_threads = 32;
+        dim3 small_grid((unsigned)hc_mult, 1u, 1u);
+        return launch_kernel_pdl(
+                   ple_inject_small_conv4_f32_kernel, small_grid, dim3((unsigned)small_threads), 0, cu_stream,
+                   streams_f32, (const half*)key_f16, (const half*)val_f16,
+                   (const half*)norm_key_w, (const half*)norm_query_w, (const half*)norm_conv_w,
+                   (const half*)conv1d_w, conv_state, d_slots, fixed_slot,
+                   rows, hidden_dim, hc_mult, max_slots, eps) == cudaSuccess
+                   ? ES_OK : ES_ERR_CUDA;
     }
 
     dim3 grid((unsigned)hc_mult, has_conv_state_dep ? 1u : (unsigned)rows, 1u);

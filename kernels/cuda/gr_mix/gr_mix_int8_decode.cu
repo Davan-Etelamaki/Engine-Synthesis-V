@@ -886,6 +886,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                     }
                 }
             } else {
+                #pragma unroll 1
                 for (int rr = warp; rr < r_count; rr += 4) {
                     int r = r_base + rr;
                     int64_t row_part_off = (int64_t)r * SPLIT_K * total_m;
@@ -1035,24 +1036,21 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                 const uint32_t* tile_u32 = reinterpret_cast<const uint32_t*>(
                     u16_base + (((int64_t)h * hd16 + d_tile) * lr16) * 16);
                 int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                #pragma unroll 2
                 for (int kt = 0; kt < lr16; kt += 2) {
-                    uint32_t a0 = t_row0[(kt << 2) + tid4];
-                    uint32_t a1 = t_row8[(kt << 2) + tid4];
+                    uint32_t a0 = t_row0[(kt << 2) + tid4], a1 = t_row8[(kt << 2) + tid4];
                     uint32_t a2 = (kt + 1 < lr16) ? t_row0[((kt + 1) << 2) + tid4] : 0u;
                     uint32_t a3 = (kt + 1 < lr16) ? t_row8[((kt + 1) << 2) + tid4] : 0u;
                     uint32_t b0 = __ldcs(tile_u32 + ((kt * 16 + d_half + gid) << 2) + tid4);
-                    uint32_t b1 = (kt + 1 < lr16)
-                        ? __ldcs(tile_u32 + (((kt + 1) * 16 + d_half + gid) << 2) + tid4) : 0u;
+                    uint32_t b1 = (kt + 1 < lr16) ? __ldcs(tile_u32 + (((kt + 1) * 16 + d_half + gid) << 2) + tid4) : 0u;
                     gr_mma_m16n8k32_s8(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3);
                 }
-                auto store_rn = [&](int rr, int n, int idot_v) {
+                auto store_rn = [&](int rr, int n, int idot_v, float usc, float pw) {
                     int dd = d_base + n;
                     if (rr < r_count && dd < hidden_dim) {
                         int r = r_base + rr;
                         int64_t row_idx = (int64_t)h * hidden_dim + dd;
-                        float usc = __half2float(gr_ldg_half(up_sc + row_idx));
                         if constexpr (UPDATE_STREAMS) {
-                            float pw = __ldg(prev_post_upd + (int64_t)r * hc_mult + h);
                             float sub_v = __half2float(gr_ldg_half(sub_f16_upd + (int64_t)r * hidden_dim + dd));
                             int64_t s_idx = (int64_t)r * hc_mult * hidden_dim + row_idx;
                             streams_f32_upd[s_idx] = fmaf(pw, sub_v, streams_f32_upd[s_idx]);
@@ -1062,10 +1060,12 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                         sh_mix[warp][rr][n] = (h == warp) ? (gate * normed) : fmaf(gate, normed, sh_mix[warp][rr][n]);
                     }
                 };
-                store_rn(gid, n0, c0);
-                store_rn(gid, n0 + 1, c1);
-                store_rn(gid + 8, n0, c2);
-                store_rn(gid + 8, n0 + 1, c3);
+                float usc0 = (d_base + n0 < hidden_dim) ? __half2float(gr_ldg_half(up_sc + (int64_t)h * hidden_dim + d_base + n0)) : 0.0f;
+                float usc1 = (d_base + n0 + 1 < hidden_dim) ? __half2float(gr_ldg_half(up_sc + (int64_t)h * hidden_dim + d_base + n0 + 1)) : 0.0f;
+                float pw0 = (UPDATE_STREAMS && gid < r_count) ? __ldg(prev_post_upd + (int64_t)(r_base + gid) * hc_mult + h) : 0.0f;
+                float pw8 = (UPDATE_STREAMS && gid + 8 < r_count) ? __ldg(prev_post_upd + (int64_t)(r_base + gid + 8) * hc_mult + h) : 0.0f;
+                store_rn(gid, n0, c0, usc0, pw0); store_rn(gid, n0 + 1, c1, usc1, pw0);
+                store_rn(gid + 8, n0, c2, usc0, pw8); store_rn(gid + 8, n0 + 1, c3, usc1, pw8);
             }
         } else {
         for (int32_t h = warp; h < hc_mult; h += 4) {
@@ -1463,7 +1463,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_apply_norm_down_int8_pdl_
 // R_TILE rows, reduces warp dot products into rank 0's SMEM via DSMEM, and rank 0 writes the
 // single reduced FP32 partial per (r, j) for SPLIT_K=1 gr_mix_up_int8_decode_v2_kernel.
 template <int BLOCK_THREADS, int R_TILE, bool EXACT_INJECT_F16 = false>
-__global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS == 320 && R_TILE == 16 && EXACT_INJECT_F16) ? 1 : 2) void gr_norm_down_cluster_int8_kernel(
+__global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_kernel(
     const float* __restrict__ streams_f32, const half* __restrict__ sublayer_out_f16,
     const float* __restrict__ prev_post_f32, const half* __restrict__ next_hc_norm_w,
     const int8_t* __restrict__ down_i8, const half* __restrict__ down_sc,
@@ -1475,12 +1475,15 @@ __global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS == 320 && R_TILE == 1
     constexpr int NUM_WARPS = BLOCK_THREADS >> 5;
     constexpr int MAX_GROUPS_H = BLOCK_THREADS >> 4;
     constexpr int CTA_N = (R_TILE == 16) ? 8 : NUM_WARPS;
-    constexpr int F16_ROWS = (R_TILE == 16) ? 1 : R_TILE;
+    constexpr bool USE_SH_F16 = EXACT_INJECT_F16 && (R_TILE != 16);
+    constexpr bool USE_REG_INJ = EXACT_INJECT_F16 && (R_TILE == 16);
     __shared__ alignas(16) int8_t sh_s_i8[R_TILE][MAX_GROUPS_H * 128];
     __shared__ float sh_s_sc[R_TILE][MAX_GROUPS_H];
     __shared__ float sh_warps[2][NUM_WARPS];
     __shared__ float sh_cta[3][CTA_N][R_TILE];
-    __shared__ alignas(16) half sh_s_f16[EXACT_INJECT_F16 ? F16_ROWS : 1][EXACT_INJECT_F16 ? (MAX_GROUPS_H * 128) : 1];
+    __shared__ alignas(16) half sh_s_f16[USE_SH_F16 ? R_TILE : 1][USE_SH_F16 ? (MAX_GROUPS_H * 128) : 1];
+    __shared__ float sh_inj[USE_REG_INJ ? 8 : 1][USE_REG_INJ ? 16 : 1];
+    __shared__ float sh_inj_w[USE_REG_INJ ? NUM_WARPS : 1][USE_REG_INJ ? 8 : 1];
 
     namespace cg = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
@@ -1532,14 +1535,10 @@ __global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS == 320 && R_TILE == 1
 
     gr_pdl_wait();
 
-    float inj_acc[EXACT_INJECT_F16 && R_TILE == 16 ? 16 : 1];
-    if constexpr (EXACT_INJECT_F16 && R_TILE == 16) {
-        #pragma unroll
-        for (int rr = 0; rr < 16; ++rr) inj_acc[rr] = 0.0f;
-    }
     const bool cta_has_exact_inj = EXACT_INJECT_F16 && (inject_f16 != nullptr) &&
         ((R_TILE == 16 ? (group * 8 + 8) : (group * NUM_WARPS + NUM_WARPS)) > lowrank);
     const float inv_hidden = 1.0f / (float)hidden_dim;
+    #pragma unroll 1
     for (int rr = 0; rr < r_count; ++rr) {
         const int r = r_base + rr;
         const int64_t offset = (int64_t)r * k_dim + h_off;
@@ -1570,30 +1569,43 @@ __global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS == 320 && R_TILE == 1
                 gr_norm8_apply_weight(sv0, sv1, nw_ptr, d8_idx, false, true, rmr, v);
             }
             if (write_norm_f16) gr_store_f16_8(bufs.norm_s_f16 + offset, d8_idx, v);
-            if constexpr (EXACT_INJECT_F16) {
-                if (cta_has_exact_inj) gr_store_f16_8(sh_s_f16[(R_TILE == 16) ? 0 : rr], d8_idx, v);
+            if constexpr (USE_SH_F16) {
+                if (cta_has_exact_inj) gr_store_f16_8(sh_s_f16[rr], d8_idx, v);
             }
         }
         gr_quant128_halfwarp(v, valid_g, hlane, half_warp,
             reinterpret_cast<int4*>(sh_s_i8[rr]), nullptr, sh_s_sc[rr]);
-        if constexpr (EXACT_INJECT_F16 && R_TILE == 16) {
+        if constexpr (USE_REG_INJ) {
             if (cta_has_exact_inj) {
-                __syncthreads();
-                const int j_inj = group * 8 + warp;
-                if (warp < 8 && j_inj >= lowrank && j_inj < total_m) {
-                    const half* inj_row = inject_f16 + (int64_t)(j_inj - lowrank) * k_dim + h_off;
-                    float ia = 0.0f;
-                    if ((reinterpret_cast<uintptr_t>(inj_row) & 15) == 0) {
-                        const uint4* w8 = reinterpret_cast<const uint4*>(inj_row);
-                        for (int c = lane; c < (hidden_dim >> 3); c += 32)
-                            ia = gr_dot_f16x8(reinterpret_cast<const uint4*>(sh_s_f16[0])[c], __ldg(w8 + c), ia);
-                    } else {
-                        for (int d = lane; d < hidden_dim; d += 32)
-                            ia = fmaf(__half2float(sh_s_f16[0][d]), __half2float(__ldg(inj_row + d)), ia);
+                uint4 sv_f16 = make_uint4(0u, 0u, 0u, 0u);
+                if (valid_g) {
+                    half2 h0 = __floats2half2_rn(v[0], v[1]), h1 = __floats2half2_rn(v[2], v[3]), h2 = __floats2half2_rn(v[4], v[5]), h3 = __floats2half2_rn(v[6], v[7]);
+                    sv_f16 = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1), *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+                }
+                for (int k = 0; k < 8; ++k) {
+                    const int j_inj = group * 8 + k;
+                    if (j_inj >= lowrank && j_inj < total_m) {
+                        const half* inj_row = inject_f16 + (int64_t)(j_inj - lowrank) * k_dim + h_off;
+                        float ia = 0.0f;
+                        if (valid_g) {
+                            if ((reinterpret_cast<uintptr_t>(inj_row) & 15) == 0) ia = gr_dot_f16x8(sv_f16, __ldg(reinterpret_cast<const uint4*>(inj_row) + d8_idx), 0.0f);
+                            else {
+                                const half* sp = reinterpret_cast<const half*>(&sv_f16);
+                                #pragma unroll
+                                for (int e = 0; e < 8; ++e) ia = fmaf(__half2float(sp[e]), __half2float(__ldg(inj_row + (d8_idx << 3) + e)), ia);
+                            }
+                        }
+                        ia = gr_warp_sum(ia);
+                        if (lane == 0) sh_inj_w[warp][k] = ia;
                     }
-                    inj_acc[rr] = gr_warp_sum(ia);
                 }
                 __syncthreads();
+                if (tid < 8 && group * 8 + tid >= lowrank && group * 8 + tid < total_m) {
+                    float s_inj = 0.0f;
+                    #pragma unroll
+                    for (int w = 0; w < NUM_WARPS; ++w) s_inj += sh_inj_w[w][tid];
+                    sh_inj[tid][rr] = s_inj;
+                }
             }
         }
     }
@@ -1635,18 +1647,12 @@ __global__ __launch_bounds__(BLOCK_THREADS, (BLOCK_THREADS == 320 && R_TILE == 1
         sh_red[(warp * 16 + gid + 8) * 8 + n0] = f2;
         sh_red[(warp * 16 + gid + 8) * 8 + n0 + 1] = f3;
         __syncthreads();
-        if constexpr (EXACT_INJECT_F16) {
-            if (cta_has_exact_inj && warp < 8 && lane == 0 && j_base + warp >= lowrank && j_base + warp < total_m) {
-                for (int rr = 0; rr < r_count; ++rr) sh_red[rr * 8 + warp] = inj_acc[rr];
-            }
-            __syncthreads();
-        }
         float val = 0.0f;
         const int rr_o = tid >> 3, n_o = tid & 7, j_o = j_base + n_o;
         const bool valid_o = (tid < 128) && (rr_o < r_count) && (j_o < total_m);
         if (valid_o) {
-            if (EXACT_INJECT_F16 && j_o >= lowrank && inject_f16 != nullptr) {
-                val = sh_red[rr_o * 8 + n_o];
+            if (USE_REG_INJ && j_o >= lowrank && inject_f16 != nullptr) {
+                val = sh_inj[n_o][rr_o];
             } else {
                 #pragma unroll
                 for (int w = 0; w < NUM_WARPS; ++w) val += sh_red[(w * 16 + rr_o) * 8 + n_o];
