@@ -100,6 +100,46 @@ __device__ __forceinline__ void gdn_dec_shuffle_had_f4x32(
     }
 }
 
+__device__ __forceinline__ float gdn_dec_silu_f(float x) {
+    return __fdividef(x, 1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float gdn_dec_sigmoid_f(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ void gdn_dec_st_cs_f4(float* dst, float4 v) {
+    asm volatile(
+        "st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+        :: "l"(dst), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+        : "memory");
+}
+
+__device__ __forceinline__ void gdn_dec_st_cs_u2(void* dst, uint2 v) {
+    asm volatile(
+        "st.global.cs.v2.u32 [%0], {%1, %2};"
+        :: "l"(dst), "r"(v.x), "r"(v.y)
+        : "memory");
+}
+
+__device__ __forceinline__ void gdn_dec_store_out4(
+    half* dst, float o0, float o1, float o2, float o3, int j_base, int v_dim)
+{
+    if (j_base + 3 < v_dim && (((uintptr_t)dst & 7u) == 0u)) {
+        half2 h0 = __floats2half2_rn(o0, o1);
+        half2 h1 = __floats2half2_rn(o2, o3);
+        uint2 pkt;
+        pkt.x = *reinterpret_cast<const uint32_t*>(&h0);
+        pkt.y = *reinterpret_cast<const uint32_t*>(&h1);
+        *reinterpret_cast<uint2*>(dst) = pkt;
+    } else {
+        if (j_base + 0 < v_dim) dst[0] = __float2half(o0);
+        if (j_base + 1 < v_dim) dst[1] = __float2half(o1);
+        if (j_base + 2 < v_dim) dst[2] = __float2half(o2);
+        if (j_base + 3 < v_dim) dst[3] = __float2half(o3);
+    }
+}
+
 __device__ __forceinline__ void load_conv4_h2(const half* ptr, half2& h0, half2& h1) {
     if (((uintptr_t)ptr & 7u) == 0u) {
         uint2 raw = *reinterpret_cast<const uint2*>(ptr);
@@ -188,42 +228,30 @@ __global__ void gdn_v2_qk_conv_update_kernel(
 
         if (!did_ckpt) {
             half* wdst = dst_conv + ls * conv_per_ls;
-
-            half nq[GDN_K];
-            half nk[GDN_K];
+            half2 nq0, nq1, nk0, nk1;
             if (seqlen >= GDN_K) {
                 int t_base = seqlen - GDN_K;
-                #pragma unroll
-                for (int p = 0; p < GDN_K; ++p) {
-                    int64_t tok = (int64_t)b * seqlen + (t_base + p);
-                    const half* row = qkv + tok * width;
-                    nq[p] = row[qci];
-                    nk[p] = row[kci];
-                }
+                const half* r0 = qkv + ((int64_t)b * seqlen + (t_base + 0)) * width;
+                const half* r1 = qkv + ((int64_t)b * seqlen + (t_base + 1)) * width;
+                const half* r2 = qkv + ((int64_t)b * seqlen + (t_base + 2)) * width;
+                const half* r3 = qkv + ((int64_t)b * seqlen + (t_base + 3)) * width;
+                nq0 = __halves2half2(r0[qci], r1[qci]);
+                nq1 = __halves2half2(r2[qci], r3[qci]);
+                nk0 = __halves2half2(r0[kci], r1[kci]);
+                nk1 = __halves2half2(r2[kci], r3[kci]);
             } else {
-                half2 cq0, cq1, ck0, ck1;
-                load_conv4_h2(cs + (int64_t)qci * GDN_K, cq0, cq1);
-                load_conv4_h2(cs + (int64_t)kci * GDN_K, ck0, ck1);
-                half cq_arr[GDN_K] = { __low2half(cq0), __high2half(cq0), __low2half(cq1), __high2half(cq1) };
-                half ck_arr[GDN_K] = { __low2half(ck0), __high2half(ck0), __low2half(ck1), __high2half(ck1) };
-                #pragma unroll
-                for (int p = 0; p < GDN_K; ++p) {
-                    int src_p = p + seqlen;
-                    if (src_p < GDN_K) {
-                        nq[p] = cq_arr[src_p];
-                        nk[p] = ck_arr[src_p];
-                    } else {
-                        int t = src_p - GDN_K;
-                        int64_t tok = (int64_t)b * seqlen + t;
-                        const half* row = qkv + tok * width;
-                        nq[p] = row[qci];
-                        nk[p] = row[kci];
-                    }
+                load_conv4_h2(cs + (int64_t)qci * GDN_K, nq0, nq1);
+                load_conv4_h2(cs + (int64_t)kci * GDN_K, nk0, nk1);
+                for (int t = 0; t < seqlen; ++t) {
+                    const half* row = qkv + ((int64_t)b * seqlen + t) * width;
+                    nq0 = __halves2half2(__high2half(nq0), __low2half(nq1));
+                    nq1 = __halves2half2(__high2half(nq1), row[qci]);
+                    nk0 = __halves2half2(__high2half(nk0), __low2half(nk1));
+                    nk1 = __halves2half2(__high2half(nk1), row[kci]);
                 }
             }
-
-            store_conv4_h2(wdst + (int64_t)qci * GDN_K, __halves2half2(nq[0], nq[1]), __halves2half2(nq[2], nq[3]));
-            store_conv4_h2(wdst + (int64_t)kci * GDN_K, __halves2half2(nk[0], nk[1]), __halves2half2(nk[2], nk[3]));
+            store_conv4_h2(wdst + (int64_t)qci * GDN_K, nq0, nq1);
+            store_conv4_h2(wdst + (int64_t)kci * GDN_K, nk0, nk1);
         }
     }
     gdn_pdl_trigger();
@@ -356,7 +384,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                     int i = ty + m * GDN_DEC_K_THREADS;
                     if (i < k_dim) {
-                        float4 v = *reinterpret_cast<const float4*>(ss_head + (int64_t)i * v_dim + j_base);
+                        float4 v = __ldcs(reinterpret_cast<const float4*>(ss_head + (int64_t)i * v_dim + j_base));
                         s_reg[m][0] = v.x; s_reg[m][1] = v.y; s_reg[m][2] = v.z; s_reg[m][3] = v.w;
                     }
                 }
@@ -395,14 +423,14 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
 
         if (tid < V_TILE) {
             half xv = v_conv_live ? row[cvc] : __float2half(0.0f);
-            float vv = v_conv_live ? silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
+            float vv = v_conv_live ? gdn_dec_silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
             sh_vv_t[tid] = vv;
         }
 
         float qv = 0.0f, kv = 0.0f;
         if (qk_live) {
-            qv = silu_f(conv4_shift_dot_f32(cq0, cq1, wq0, wq1, row[qci], bq));
-            kv = silu_f(conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
+            qv = gdn_dec_silu_f(conv4_shift_dot_f32(cq0, cq1, wq0, wq1, row[qci], bq));
+            kv = gdn_dec_silu_f(conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
         }
 
         // Fused q/k L2 norm + q.k dot reduction + scalar prep in a single barrier.
@@ -428,8 +456,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 float a_in = __half2float(a_proj[tok * v_heads + h]);
                 float b_in = __half2float(b_proj[tok * v_heads + h]);
                 float g    = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
-                sh_scalar[0] = exp2f(g * 1.4426950408889634f);
-                sh_scalar[1] = sigmoid_f(b_in);
+                sh_scalar[0] = __expf(g);
+                sh_scalar[1] = gdn_dec_sigmoid_f(b_in);
             } else {
                 sh_scalar[0] = 0.0f;
                 sh_scalar[1] = 0.0f;
@@ -466,7 +494,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
 
         float decay  = sh_scalar[0];
         float beta   = sh_scalar[1];
-        float kq_dot = sh_scalar[2];
 
         // Single-barrier algebraic recurrence: q^T S_new = q^T(gamma*S) + (q^T k) * delta^T.
         float vp[4] = {0, 0, 0, 0};
@@ -500,6 +527,16 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             delta[c] = beta * (sh_vv_t[col_in_tile] - v_pred);
         }
 
+        if (ty == 0 && v_live) {
+            float kq_dot = sh_scalar[2];
+            int col0 = tx << 2;
+            float o0 = fmaf(delta[0], kq_dot, gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, col0 + 0));
+            float o1 = fmaf(delta[1], kq_dot, gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, col0 + 1));
+            float o2 = fmaf(delta[2], kq_dot, gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, col0 + 2));
+            float o3 = fmaf(delta[3], kq_dot, gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, col0 + 3));
+            gdn_dec_store_out4(out + tok * out_row_dim + (int64_t)h * v_dim + j_base, o0, o1, o2, o3, j_base, v_dim);
+        }
+
         if (v_live) {
             #pragma unroll
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
@@ -512,14 +549,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                     }
                 }
             }
-        }
-
-        if (v_conv_live) {
-            float v_pred_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, tid);
-            float o_base_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, tid);
-            float delta_t  = beta * (sh_vv_t[tid] - v_pred_t);
-            float o_val    = fmaf(delta_t, kq_dot, o_base_t);
-            out[tok * out_row_dim + (int64_t)h * v_dim + j_conv] = __float2half(o_val);
         }
 
         if constexpr (CHECKPOINT) {
@@ -543,8 +572,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                     for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                         int i = ty + m * GDN_DEC_K_THREADS;
                         if (i < k_dim) {
-                            *reinterpret_cast<float4*>(ds_head + (int64_t)i * v_dim + j_base) =
-                                make_float4(s_reg[m][0], s_reg[m][1], s_reg[m][2], s_reg[m][3]);
+                            gdn_dec_st_cs_f4(ds_head + (int64_t)i * v_dim + j_base,
+                                make_float4(s_reg[m][0], s_reg[m][1], s_reg[m][2], s_reg[m][3]));
                         }
                     }
                 } else {
@@ -589,8 +618,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                 int i = ty + m * GDN_DEC_K_THREADS;
                 if (i < k_dim) {
-                    *reinterpret_cast<float4*>(ds_head + (int64_t)i * v_dim + j_base) =
-                        make_float4(s_reg[m][0], s_reg[m][1], s_reg[m][2], s_reg[m][3]);
+                    gdn_dec_st_cs_f4(ds_head + (int64_t)i * v_dim + j_base,
+                        make_float4(s_reg[m][0], s_reg[m][1], s_reg[m][2], s_reg[m][3]));
                 }
             }
         } else {
@@ -739,7 +768,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 for (int m = 0; m < GDN_DEC_K_PER_THREAD; ++m) {
                     int i = ty + m * GDN_DEC_K_THREADS;
                     if (i < k_dim) {
-                        uint2 pkt = *reinterpret_cast<const uint2*>(ss_head + (i * v_dim + j_base));
+                        uint2 pkt = __ldcs(reinterpret_cast<const uint2*>(ss_head + (i * v_dim + j_base)));
                         float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&pkt.x));
                         float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&pkt.y));
                         s_reg[m][0] = f0.x; s_reg[m][1] = f0.y;
@@ -782,14 +811,14 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
 
         if (tid < V_TILE) {
             half xv = v_conv_live ? row[cvc] : __float2half(0.0f);
-            float vv = v_conv_live ? silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
+            float vv = v_conv_live ? gdn_dec_silu_f(conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv)) : 0.0f;
             sh_vv_t[tid] = vv;
         }
 
         float qv = 0.0f, kv = 0.0f;
         if (qk_live) {
-            qv = silu_f(conv4_shift_dot_f32(cq0, cq1, wq0, wq1, row[qci], bq));
-            kv = silu_f(conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
+            qv = gdn_dec_silu_f(conv4_shift_dot_f32(cq0, cq1, wq0, wq1, row[qci], bq));
+            kv = gdn_dec_silu_f(conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
         }
 
         if (warp_id < 4) {
@@ -813,8 +842,8 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                 float a_in = __half2float(a_proj[tok * v_heads + h]);
                 float b_in = __half2float(b_proj[tok * v_heads + h]);
                 float g    = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
-                sh_scalar[0] = exp2f(g * 1.4426950408889634f);
-                sh_scalar[1] = sigmoid_f(b_in);
+                sh_scalar[0] = __expf(g);
+                sh_scalar[1] = gdn_dec_sigmoid_f(b_in);
             } else {
                 sh_scalar[0] = 0.0f;
                 sh_scalar[1] = 0.0f;
@@ -851,7 +880,6 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
 
         float decay  = sh_scalar[0];
         float beta   = sh_scalar[1];
-        float kq_dot = sh_scalar[2];
 
         // Single-barrier algebraic recurrence: q^T S_new = q^T(gamma*S) + (q^T k) * delta^T.
         float vp[4] = {0, 0, 0, 0};
@@ -899,16 +927,17 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
             }
         }
 
-        if (v_conv_live) {
-            float v_pred_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_v, V_TILE, tid);
-            float o_base_t = gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, tid);
-            float delta_t  = beta * (sh_vv_t[tid] - v_pred_t);
-            float o_val    = fmaf(delta_t, kq_dot, o_base_t);
-            half o_h = __float2half(o_val);
+        if (ty == 0 && v_live) {
+            float kq_dot = sh_scalar[2];
+            int col0 = tx << 2;
+            float o0 = fmaf(delta[0], kq_dot, gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, col0 + 0));
+            float o1 = fmaf(delta[1], kq_dot, gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, col0 + 1));
+            float o2 = fmaf(delta[2], kq_dot, gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, col0 + 2));
+            float o3 = fmaf(delta[3], kq_dot, gdn_dec_sum_warps<NUM_WARPS>(sh_red_o, V_TILE, col0 + 3));
             if (out) {
-                out[tok * out_row_dim + (int64_t)h * v_dim + j_conv] = o_h;
+                gdn_dec_store_out4(out + tok * out_row_dim + (int64_t)h * v_dim + j_base, o0, o1, o2, o3, j_base, v_dim);
             } else if (out_had && seqlen == 1 && v_dim == 128) {
-                g_gdn_y_scratch[(int64_t)(b * v_heads + h) * 128 + j_conv] = o_h;
+                gdn_dec_store_out4(g_gdn_y_scratch + (int64_t)(b * v_heads + h) * 128 + j_base, o0, o1, o2, o3, j_base, 128);
             }
         }
 
@@ -938,7 +967,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                             uint2 pkt;
                             pkt.x = *reinterpret_cast<const uint32_t*>(&h0);
                             pkt.y = *reinterpret_cast<const uint32_t*>(&h1);
-                            *reinterpret_cast<uint2*>(ds_head + (int64_t)i * v_dim + j_base) = pkt;
+                            gdn_dec_st_cs_u2(ds_head + (int64_t)i * v_dim + j_base, pkt);
                         }
                     }
                 } else {
@@ -1034,10 +1063,10 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                     }
                     float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + norm_eps);
 
-                    float g0 = is_sigmoid ? sigmoid_f(z0) : silu_f(z0);
-                    float g1 = is_sigmoid ? sigmoid_f(z1) : silu_f(z1);
-                    float g2 = is_sigmoid ? sigmoid_f(z2) : silu_f(z2);
-                    float g3 = is_sigmoid ? sigmoid_f(z3) : silu_f(z3);
+                    float g0 = is_sigmoid ? gdn_dec_sigmoid_f(z0) : gdn_dec_silu_f(z0);
+                    float g1 = is_sigmoid ? gdn_dec_sigmoid_f(z1) : gdn_dec_silu_f(z1);
+                    float g2 = is_sigmoid ? gdn_dec_sigmoid_f(z2) : gdn_dec_silu_f(z2);
+                    float g3 = is_sigmoid ? gdn_dec_sigmoid_f(z3) : gdn_dec_silu_f(z3);
 
                     float v0 = y0 * inv_rms * w0 * g0 * s0;
                     float v1 = y1 * inv_rms * w1 * g1 * s1;
@@ -1107,7 +1136,7 @@ __global__ __launch_bounds__((V_TILE / 4) * GDN_DEC_K_THREADS, 2) void gdn_v2_st
                     uint2 pkt;
                     pkt.x = *reinterpret_cast<const uint32_t*>(&h0);
                     pkt.y = *reinterpret_cast<const uint32_t*>(&h1);
-                    *reinterpret_cast<uint2*>(ds_head + (i * v_dim + j_base)) = pkt;
+                    gdn_dec_st_cs_u2(ds_head + (i * v_dim + j_base), pkt);
                 }
             }
         } else {

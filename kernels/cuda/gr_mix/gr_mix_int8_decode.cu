@@ -50,38 +50,19 @@ __device__ __forceinline__ void gr_load_apply8(
     }
 }
 
-constexpr int GR_SIG_LUT_N = 256;
-constexpr float GR_SIG_LUT_MAX = 12.0f;
-constexpr float GR_SIG_LUT_SCALE = (float)GR_SIG_LUT_N / GR_SIG_LUT_MAX;
-
-__device__ __forceinline__ void gr_init_sigmoid_lut(float2* __restrict__ lut, int tid, int stride) {
-    constexpr float dx = GR_SIG_LUT_MAX / (float)GR_SIG_LUT_N;
-    for (int i = tid; i < GR_SIG_LUT_N; i += stride) {
-        float s0 = __fdividef(1.0f, 1.0f + __expf(-(float)i * dx));
-        float s1 = __fdividef(1.0f, 1.0f + __expf(-(float)(i + 1) * dx));
-        lut[i] = make_float2(s0, s1 - s0);
-    }
+__device__ __forceinline__ float gr_fast_sigmoid(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
 }
 
-__device__ __forceinline__ float gr_sigmoid_lut_lerp(float x, const float2* __restrict__ lut) {
-    float ax = fabsf(x);
-    float pos = fminf(ax * GR_SIG_LUT_SCALE, (float)GR_SIG_LUT_N);
-    int idx = __float2int_rd(pos);
-    float s;
-    if (idx >= GR_SIG_LUT_N) {
-        s = 1.0f;
-    } else {
-        float2 e = lut[idx];
-        s = fmaf(pos - (float)idx, e.y, e.x);
-    }
-    return (x >= 0.0f) ? s : (1.0f - s);
-}
-
-__device__ __forceinline__ void gr_st_global_cs_v4_u32(void* dst, uint4 v) {
-    asm volatile(
-        "st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};"
-        :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
-        : "memory");
+template <int NUM_WARPS>
+__device__ __forceinline__ float gr_block_sum_1sync(float val, float* sh_warps) {
+    val = gr_warp_sum(val);
+    if ((threadIdx.x & 31) == 0) sh_warps[threadIdx.x >> 5] = val;
+    __syncthreads();
+    float t = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < NUM_WARPS; ++w) t += sh_warps[w];
+    return t;
 }
 
 template <typename KernelFunc, typename... Args>
@@ -243,7 +224,7 @@ __global__ __launch_bounds__(BLOCK_THREADS) void gr_norm_quant_int8_decode_singl
              fmaf(sv1.x, sv1.x, fmaf(sv1.y, sv1.y, fmaf(sv1.z, sv1.z, sv1.w * sv1.w)))))));
     }
 
-    float total_sq = gr_block_sum(sq, sh_warps, NUM_WARPS);
+    float total_sq = gr_block_sum_1sync<NUM_WARPS>(sq, sh_warps);
     float rmr = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
 
     float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -314,7 +295,7 @@ __global__ __launch_bounds__(BLOCK_THREADS) void gr_apply_norm_quant_int8_decode
              fmaf(sv1.x, sv1.x, fmaf(sv1.y, sv1.y, fmaf(sv1.z, sv1.z, sv1.w * sv1.w)))))));
     }
 
-    float total_sq = gr_block_sum(sq, sh_warps, NUM_WARPS);
+    float total_sq = gr_block_sum_1sync<NUM_WARPS>(sq, sh_warps);
     float rmr = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
 
     float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -785,7 +766,6 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
     const float* __restrict__ prev_post_upd = nullptr)
 {
     __shared__ alignas(16) int8_t sh_t[R_TILE][SH_T_CAP];
-    __shared__ alignas(16) float2 sh_sig_lut[GR_SIG_LUT_N];
     __shared__ float sh_t_sc[R_TILE];
     __shared__ float sh_mix[4][R_TILE][8];
     __shared__ float sh_wmax[4];
@@ -794,7 +774,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
     int4 pre_u0 = make_int4(0, 0, 0, 0);
     int4 pre_u1 = make_int4(0, 0, 0, 0);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    // Issue first up_i8 tile loads before LUT init and gr_pdl_wait() to overlap with both.
+    // Issue first up_i8 tile loads before gr_pdl_wait() to overlap with prior kernel tail.
     if constexpr (R_TILE <= 8 && SH_T_CAP <= 512) {
         const int pw = tid >> 5, pl = tid & 31;
         if (((hidden_dim & 15) == 0) && ((lowrank & 15) == 0) &&
@@ -811,8 +791,6 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
     }
 #endif
 
-    gr_init_sigmoid_lut(sh_sig_lut, tid, 128);
-    __syncthreads();
     int warp = tid >> 5;
     int lane = tid & 31;
     int r_base = (int)blockIdx.y * R_TILE;
@@ -853,7 +831,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                             dot += __ldg(down_partials_in + row_part_off + (int64_t)s * total_m + i);
                         }
                         float scaled = dot * inv_hc;
-                        float t_val = scaled * gr_sigmoid_lut_lerp(scaled, sh_sig_lut);
+                        float t_val = scaled * gr_fast_sigmoid(scaled);
                         tv[it] = t_val;
                         local_max = fmaxf(local_max, fabsf(t_val));
                         if (blockIdx.x == 0 && t_out) {
@@ -892,7 +870,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                             dot += __ldg(down_partials_in + row_part_off + (int64_t)s * total_m + j);
                         }
                         float scaled = dot * inv_hc;
-                        float p_val = 2.0f * gr_sigmoid_lut_lerp(scaled, sh_sig_lut);
+                        float p_val = 2.0f * gr_fast_sigmoid(scaled);
                         if (inject_f32_out) {
                             inject_f32_out[(int64_t)r * GR_DECODE_MAX_HC + h_idx] = p_val;
                         }
@@ -906,42 +884,41 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                     int r = r_base + rr;
                     int64_t row_part_off = (int64_t)r * SPLIT_K * total_m;
                     if constexpr (SH_T_CAP <= 512) {
-                        float tv[16];
-                        float local_max = 0.0f;
-                        #pragma unroll
-                        for (int it = 0; it < 16; ++it) {
-                            int i = lane + (it << 5);
-                            if (i < lowrank) {
-                                float dot = 0.0f;
-                                #pragma unroll
-                                for (int s = 0; s < SPLIT_K; ++s) {
-                                    dot += __ldg(down_partials_in + row_part_off + (int64_t)s * total_m + i);
+                        auto prep_t = [&](auto it_tag) {
+                            constexpr int N_IT = decltype(it_tag)::value;
+                            float tv[N_IT];
+                            float local_max = 0.0f;
+                            #pragma unroll
+                            for (int it = 0; it < N_IT; ++it) {
+                                int i = lane + (it << 5);
+                                if (i < lowrank) {
+                                    float dot = 0.0f;
+                                    #pragma unroll
+                                    for (int s = 0; s < SPLIT_K; ++s) {
+                                        dot += __ldg(down_partials_in + row_part_off + (int64_t)s * total_m + i);
+                                    }
+                                    float scaled = dot * inv_hc;
+                                    float t_val = scaled * gr_fast_sigmoid(scaled);
+                                    tv[it] = t_val;
+                                    local_max = fmaxf(local_max, fabsf(t_val));
+                                    if (blockIdx.x == 0 && t_out) t_out[(int64_t)r * lowrank + i] = t_val;
+                                } else {
+                                    tv[it] = 0.0f;
                                 }
-                                float scaled = dot * inv_hc;
-                                float t_val = scaled * gr_sigmoid_lut_lerp(scaled, sh_sig_lut);
-                                tv[it] = t_val;
-                                local_max = fmaxf(local_max, fabsf(t_val));
-                                if (blockIdx.x == 0 && t_out) {
-                                    t_out[(int64_t)r * lowrank + i] = t_val;
-                                }
-                            } else {
-                                tv[it] = 0.0f;
                             }
-                        }
-                        local_max = gr_warp_max(local_max);
-                        half sc_h = __float2half_rn(local_max * (1.0f / 127.0f));
-                        float t_sc = __half2float(sc_h);
-                        float inv_t_sc = (t_sc > 0.0f) ? (1.0f / t_sc) : 0.0f;
-                        if (lane == 0) {
-                            sh_t_sc[rr] = t_sc;
-                        }
-                        #pragma unroll
-                        for (int it = 0; it < 16; ++it) {
-                            int i = lane + (it << 5);
-                            if (i < lowrank_pad) {
-                                sh_t[rr][i] = (i < lowrank) ? gr_quant1_i8(tv[it], inv_t_sc) : (int8_t)0;
+                            local_max = gr_warp_max(local_max);
+                            half sc_h = __float2half_rn(local_max * (1.0f / 127.0f));
+                            float t_sc = __half2float(sc_h);
+                            float inv_t_sc = (t_sc > 0.0f) ? (1.0f / t_sc) : 0.0f;
+                            if (lane == 0) sh_t_sc[rr] = t_sc;
+                            #pragma unroll
+                            for (int it = 0; it < N_IT; ++it) {
+                                int i = lane + (it << 5);
+                                if (i < lowrank_pad) sh_t[rr][i] = (i < lowrank) ? gr_quant1_i8(tv[it], inv_t_sc) : (int8_t)0;
                             }
-                        }
+                        };
+                        if (lowrank <= 256) prep_t(std::integral_constant<int, 8>{});
+                        else prep_t(std::integral_constant<int, 16>{});
                     } else {
                         float local_max = 0.0f;
                         for (int i = lane; i < lowrank; i += 32) {
@@ -951,7 +928,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                                 dot += __ldg(down_partials_in + row_part_off + (int64_t)s * total_m + i);
                             }
                             float scaled = dot * inv_hc;
-                            float t_val = scaled * gr_sigmoid_lut_lerp(scaled, sh_sig_lut);
+                            float t_val = scaled * gr_fast_sigmoid(scaled);
                             local_max = fmaxf(local_max, fabsf(t_val));
                             if (blockIdx.x == 0 && t_out) {
                                 t_out[(int64_t)r * lowrank + i] = t_val;
@@ -972,7 +949,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                                     dot += __ldg(down_partials_in + row_part_off + (int64_t)s * total_m + i);
                                 }
                                 float scaled = dot * inv_hc;
-                                float t_val = scaled * gr_sigmoid_lut_lerp(scaled, sh_sig_lut);
+                                float t_val = scaled * gr_fast_sigmoid(scaled);
                                 sh_t[rr][i] = gr_quant1_i8(t_val, inv_t_sc);
                             } else {
                                 sh_t[rr][i] = (int8_t)0;
@@ -989,7 +966,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                                 dot += __ldg(down_partials_in + row_part_off + (int64_t)s * total_m + j);
                             }
                             float scaled = dot * inv_hc;
-                            float p_val = 2.0f * gr_sigmoid_lut_lerp(scaled, sh_sig_lut);
+                            float p_val = 2.0f * gr_fast_sigmoid(scaled);
                             if (inject_f32_out) {
                                 inject_f32_out[(int64_t)r * GR_DECODE_MAX_HC + h_idx] = p_val;
                             }
@@ -1054,7 +1031,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
                         streams_f32_upd[s_idx] = fmaf(pw, sub_v, streams_f32_upd[s_idx]);
                     }
                     float g_acc = (float)idot[rr] * (usc * sh_t_sc[rr]);
-                    float gate = gr_sigmoid_lut_lerp(g_acc, sh_sig_lut);
+                    float gate = gr_fast_sigmoid(g_acc);
                     float normed = __half2float(gr_ldg_half(
                         norm_s_f16_in + (int64_t)r * hc_mult * hidden_dim + row_idx));
                     sh_mix[warp][rr][d_sub] = (h == warp) ? (gate * normed) : fmaf(gate, normed, sh_mix[warp][rr][d_sub]);
@@ -1192,7 +1169,7 @@ __global__ __launch_bounds__(128, (R_TILE <= 2) ? 8 : 4) void gr_mix_up_int8_dec
             uint4 out = make_uint4(
                 *reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1),
                 *reinterpret_cast<const uint32_t*>(&o2), *reinterpret_cast<const uint32_t*>(&o3));
-            gr_st_global_cs_v4_u32(mixed_f16 + (int64_t)(r_base + rr) * hidden_dim + d_base, out);
+            *reinterpret_cast<uint4*>(mixed_f16 + (int64_t)(r_base + rr) * hidden_dim + d_base) = out;
         }
     } else if (tid < r_count * 8) {
         int rr = tid >> 3;
@@ -1382,7 +1359,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_apply_norm_down_int8_pdl_
              fmaf(sv1.x, sv1.x, fmaf(sv1.y, sv1.y, fmaf(sv1.z, sv1.z, sv1.w * sv1.w)))))));
     }
 
-    const float total_sq = gr_block_sum(sq, sh_warps, NUM_WARPS);
+    const float total_sq = gr_block_sum_1sync<NUM_WARPS>(sq, sh_warps);
     const float rmr = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
 
     float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1392,7 +1369,9 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_apply_norm_down_int8_pdl_
             gr_store_f16_8(bufs.norm_s_f16 + offset, d8_idx, v);
         }
         if constexpr (EXACT_INJECT_F16) {
-            gr_store_f16_8(sh_s_f16, d8_idx, v);
+            if (bx * NUM_WARPS + NUM_WARPS > lowrank) {
+                gr_store_f16_8(sh_s_f16, d8_idx, v);
+            }
         }
     }
     gr_quant128_halfwarp(v, valid_g, hlane, half_warp, reinterpret_cast<int4*>(sh_s_i8), nullptr, sh_s_sc);
@@ -1492,7 +1471,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
     constexpr int MAX_GROUPS_H = BLOCK_THREADS >> 4;
     __shared__ alignas(16) int8_t sh_s_i8[R_TILE][MAX_GROUPS_H * 128];
     __shared__ float sh_s_sc[R_TILE][MAX_GROUPS_H];
-    __shared__ float sh_warps[NUM_WARPS];
+    __shared__ float sh_warps[2][NUM_WARPS];
     __shared__ float sh_cta[3][NUM_WARPS][R_TILE];
     __shared__ alignas(16) half sh_s_f16[EXACT_INJECT_F16 ? R_TILE : 1][EXACT_INJECT_F16 ? (MAX_GROUPS_H * 128) : 1];
 
@@ -1559,7 +1538,7 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
             sq = fmaf(sv0.x, sv0.x, fmaf(sv0.y, sv0.y, fmaf(sv0.z, sv0.z, fmaf(sv0.w, sv0.w,
                  fmaf(sv1.x, sv1.x, fmaf(sv1.y, sv1.y, fmaf(sv1.z, sv1.z, sv1.w * sv1.w)))))));
         }
-        const float total_sq = gr_block_sum(sq, sh_warps, NUM_WARPS);
+        const float total_sq = gr_block_sum_1sync<NUM_WARPS>(sq, sh_warps[rr & 1]);
         const float rmr = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
         float v[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         if (valid_g) {
@@ -1574,7 +1553,9 @@ __global__ __launch_bounds__(BLOCK_THREADS, 2) void gr_norm_down_cluster_int8_ke
                 gr_norm8_apply_weight(sv0, sv1, nw_ptr, d8_idx, false, true, rmr, v);
             }
             if (write_norm_f16) gr_store_f16_8(bufs.norm_s_f16 + offset, d8_idx, v);
-            if constexpr (EXACT_INJECT_F16) gr_store_f16_8(sh_s_f16[rr], d8_idx, v);
+            if constexpr (EXACT_INJECT_F16) {
+                if (group * NUM_WARPS + NUM_WARPS > lowrank) gr_store_f16_8(sh_s_f16[rr], d8_idx, v);
+            }
         }
         gr_quant128_halfwarp(v, valid_g, hlane, half_warp,
             reinterpret_cast<int4*>(sh_s_i8[rr]), nullptr, sh_s_sc[rr]);
@@ -1846,9 +1827,17 @@ static es_status_t gr_apply_down_up_fast_impl(
                 down_i8, (const half*)down_sc, inject_i8, (const half*)inject_sc, (const half*)inject_f16,
                 rms_eps, rows, hidden_dim, hc_mult, lowrank, total_m, bufs);
         };
-        cudaError_t l1_err = (rows == 1) ? launch_cluster(std::integral_constant<int, 1>{})
-                           : (rows == 2) ? launch_cluster(std::integral_constant<int, 2>{})
-                                         : launch_cluster(std::integral_constant<int, 4>{});
+        cudaError_t l1_err = cudaSuccess;
+        if (rows == 1) {
+            l1_err = launch_cluster(std::integral_constant<int, 1>{});
+        } else if (rows == 2) {
+            l1_err = launch_cluster(std::integral_constant<int, 2>{});
+        } else if constexpr (!EXACT_INJECT_F16) {
+            l1_err = (rows <= 4) ? launch_cluster(std::integral_constant<int, 4>{})
+                                 : launch_cluster(std::integral_constant<int, 8>{});
+        } else {
+            l1_err = launch_cluster(std::integral_constant<int, 4>{});
+        }
         if (l1_err != cudaSuccess) return ES_ERR_CUDA;
         auto launch_up1 = [&](auto rt_tag) -> cudaError_t {
             constexpr int RT = decltype(rt_tag)::value;

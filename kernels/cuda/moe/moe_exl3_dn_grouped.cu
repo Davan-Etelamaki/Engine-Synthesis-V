@@ -160,8 +160,13 @@ void moe_dn_grouped_splitk_finalize_kernel(
         float dv[4];
         moe_finalize_svh_128(sh_d[warp], d_svh, n0, lane, dv);
 
-        if (n0 + c < hidden_dim) {
-            if (det_partials != nullptr) {
+        if (det_partials != nullptr) {
+            if (n0 + 128 <= hidden_dim) {
+                es_half4 h;
+                h.x = __floats2half2_rn(rw * dv[0], rw * dv[1]);
+                h.y = __floats2half2_rn(rw * dv[2], rw * dv[3]);
+                es_store_128_half_warp(det_partials + (int64_t)pair * hidden_dim + n0, h, lane);
+            } else if (n0 + c < hidden_dim) {
                 half* dp = det_partials + (int64_t)pair * hidden_dim + n0 + c;
                 if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 7) == 0)) {
                     es_half4 h;
@@ -174,20 +179,20 @@ void moe_dn_grouped_splitk_finalize_kernel(
                         if (n0 + c + i < hidden_dim) dp[i] = __float2half_rn(rw * dv[i]);
                     }
                 }
+            }
+        } else if (n0 + c < hidden_dim) {
+            float* dp = det_f32 + (int64_t)pair * hidden_dim + n0 + c;
+            if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
+                *reinterpret_cast<float4*>(dp) = make_float4(rw * dv[0], rw * dv[1], rw * dv[2], rw * dv[3]);
             } else {
-                float* dp = det_f32 + (int64_t)pair * hidden_dim + n0 + c;
-                if (n0 + c + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
-                    *reinterpret_cast<float4*>(dp) = make_float4(rw * dv[0], rw * dv[1], rw * dv[2], rw * dv[3]);
-                } else {
-                    if (n0 + c + 0 < hidden_dim) dp[0] = rw * dv[0];
-                    if (n0 + c + 1 < hidden_dim) dp[1] = rw * dv[1];
-                    if (n0 + c + 2 < hidden_dim) dp[2] = rw * dv[2];
-                    if (n0 + c + 3 < hidden_dim) dp[3] = rw * dv[3];
-                }
-                if (nb == 0 && lane == 0) {
-                    pair_written[pair] = 1;
-                    atomicMax(d_max_row, (pair / top_k) + 1);
-                }
+                if (n0 + c + 0 < hidden_dim) dp[0] = rw * dv[0];
+                if (n0 + c + 1 < hidden_dim) dp[1] = rw * dv[1];
+                if (n0 + c + 2 < hidden_dim) dp[2] = rw * dv[2];
+                if (n0 + c + 3 < hidden_dim) dp[3] = rw * dv[3];
+            }
+            if (nb == 0 && lane == 0) {
+                pair_written[pair] = 1;
+                atomicMax(d_max_row, (pair / top_k) + 1);
             }
         }
     }
@@ -605,8 +610,13 @@ void moe_exl3_down_accum_grouped_kernel(
                     float rw = sh_rw[m];
                     float dv[4];
                     moe_finalize_svh_128(&sh_out[warp][0], d_svh, n0, lane, dv);
-                    if (n0 + lane * 4 < hidden_dim) {
-                        if (det_partials != nullptr) {
+                    if (det_partials != nullptr) {
+                        if (n0 + 128 <= hidden_dim) {
+                            es_half4 h;
+                            h.x = __floats2half2_rn(rw * dv[0], rw * dv[1]);
+                            h.y = __floats2half2_rn(rw * dv[2], rw * dv[3]);
+                            es_store_128_half_warp(det_partials + (int64_t)sh_pair[m] * hidden_dim + n0, h, lane);
+                        } else if (n0 + lane * 4 < hidden_dim) {
                             half* dp = det_partials + (int64_t)sh_pair[m] * hidden_dim + n0 + lane * 4;
                             if (n0 + lane * 4 + 4 <= hidden_dim && (((uintptr_t)dp & 7) == 0)) {
                                 es_half4 h;
@@ -619,27 +629,29 @@ void moe_exl3_down_accum_grouped_kernel(
                                     if (n0 + lane * 4 + c < hidden_dim) dp[c] = __float2half_rn(rw * dv[c]);
                                 }
                             }
+                        }
+                    } else if (n0 + lane * 4 < hidden_dim) {
+                        const int32_t p = sh_pair[m];
+                        float* dp = det_f32 + (int64_t)p * hidden_dim + n0 + lane * 4;
+                        if (n0 + lane * 4 + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
+                            *reinterpret_cast<float4*>(dp) = make_float4(
+                                rw * dv[0], rw * dv[1], rw * dv[2], rw * dv[3]);
                         } else {
-                            const int32_t p = sh_pair[m];
-                            float* dp = det_f32 + (int64_t)p * hidden_dim + n0 + lane * 4;
-                            if (n0 + lane * 4 + 4 <= hidden_dim && (((uintptr_t)dp & 15) == 0)) {
-                                *reinterpret_cast<float4*>(dp) = make_float4(
-                                    rw * dv[0], rw * dv[1], rw * dv[2], rw * dv[3]);
-                            } else {
-                                if (n0 + lane * 4 + 0 < hidden_dim) dp[0] = rw * dv[0];
-                                if (n0 + lane * 4 + 1 < hidden_dim) dp[1] = rw * dv[1];
-                                if (n0 + lane * 4 + 2 < hidden_dim) dp[2] = rw * dv[2];
-                                if (n0 + lane * 4 + 3 < hidden_dim) dp[3] = rw * dv[3];
-                            }
-                            if (nb == 0 && lane == 0) {
-                                pair_written[p] = 1;
-                                atomicMax(d_max_row, sh_row[m] + 1);
-                            }
+                            if (n0 + lane * 4 + 0 < hidden_dim) dp[0] = rw * dv[0];
+                            if (n0 + lane * 4 + 1 < hidden_dim) dp[1] = rw * dv[1];
+                            if (n0 + lane * 4 + 2 < hidden_dim) dp[2] = rw * dv[2];
+                            if (n0 + lane * 4 + 3 < hidden_dim) dp[3] = rw * dv[3];
+                        }
+                        if (nb == 0 && lane == 0) {
+                            pair_written[p] = 1;
+                            atomicMax(d_max_row, sh_row[m] + 1);
                         }
                     }
                 }
             }
-            __syncthreads();
+            if (blk + 1 < N_BLK || tile_idx + num_pid_m < num_tiles) {
+                __syncthreads();
+            }
         }
     }
     es_internal::es_pdl_trigger_block();

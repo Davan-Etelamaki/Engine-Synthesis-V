@@ -906,8 +906,8 @@ void moe_f32_to_f16_vec4_kernel(
     es_internal::es_pdl_trigger_block();
 }
 
-__global__ __launch_bounds__(256)
-void moe_det_reduce_f16_to_f16_vec4_kernel(
+__global__ __launch_bounds__(64)
+void moe_det_reduce_f16_to_f16_vec8_kernel(
     const half* __restrict__ det_partials,
     const int32_t* __restrict__ d_expert_ids,
     const float* __restrict__ d_weights,
@@ -916,32 +916,35 @@ void moe_det_reduce_f16_to_f16_vec4_kernel(
     int32_t top_k,
     int32_t hidden_dim)
 {
-    const int32_t col4 = (int32_t)(blockIdx.x * 256u + threadIdx.x);
+    const int32_t col8 = (int32_t)(blockIdx.x * 64u + threadIdx.x);
     const int32_t r = (int32_t)blockIdx.y;
-    const int32_t h4 = hidden_dim >> 2;
+    const int32_t h8 = hidden_dim >> 3;
     const int64_t row_e_base = (int64_t)r * top_k;
-    const es_half4* base4 = reinterpret_cast<const es_half4*>(det_partials) + row_e_base * h4 + col4;
+    const uint4* base8 = reinterpret_cast<const uint4*>(det_partials) + row_e_base * h8 + col8;
     es_internal::es_pdl_wait();
-    if (r < rows && col4 < h4) {
+    if (r < rows && col8 < h8) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
         for (int k = 0; k < top_k; ++k) {
             if (d_expert_ids) {
                 const int32_t eid = d_expert_ids[row_e_base + k];
                 if (eid < 0 || eid >= MOE_MAX_EXPERTS) continue;
             }
             if (d_weights && d_weights[row_e_base + k] == 0.0f) continue;
-            const es_half4 v = base4[(int64_t)k * h4];
-            const float2 f01 = __half22float2(v.x);
-            const float2 f23 = __half22float2(v.y);
-            a0 += f01.x;
-            a1 += f01.y;
-            a2 += f23.x;
-            a3 += f23.y;
+            const uint4 q = base8[(int64_t)k * h8];
+            const float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&q.x));
+            const float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&q.y));
+            const float2 f45 = __half22float2(*reinterpret_cast<const half2*>(&q.z));
+            const float2 f67 = __half22float2(*reinterpret_cast<const half2*>(&q.w));
+            a0 += f01.x; a1 += f01.y; a2 += f23.x; a3 += f23.y;
+            a4 += f45.x; a5 += f45.y; a6 += f67.x; a7 += f67.y;
         }
-        es_half4 outv;
-        outv.x = __floats2half2_rn(a0, a1);
-        outv.y = __floats2half2_rn(a2, a3);
-        reinterpret_cast<es_half4*>(out_f16)[(int64_t)r * h4 + col4] = outv;
+        half2 h01 = __floats2half2_rn(a0, a1), h23 = __floats2half2_rn(a2, a3);
+        half2 h45 = __floats2half2_rn(a4, a5), h67 = __floats2half2_rn(a6, a7);
+        uint4 outv = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23),
+            *reinterpret_cast<const uint32_t*>(&h45), *reinterpret_cast<const uint32_t*>(&h67));
+        reinterpret_cast<uint4*>(out_f16)[(int64_t)r * h8 + col8] = outv;
     }
     es_internal::es_pdl_trigger_block();
 }
@@ -2389,14 +2392,14 @@ cudaError_t launch_moe_det_reduce_f16_to_f16(
     cudaStream_t stream)
 {
     if (rows <= 0 || hidden_dim <= 0) return cudaSuccess;
-    if ((hidden_dim & 3) == 0 &&
-        ((((uintptr_t)det_partials) & 7) == 0) &&
-        ((((uintptr_t)out_f16) & 7) == 0)) {
-        const int32_t h4 = hidden_dim >> 2;
-        dim3 det_grid((unsigned)((h4 + 255) / 256), (unsigned)rows, 1);
+    if ((hidden_dim & 7) == 0 &&
+        ((((uintptr_t)det_partials) & 15) == 0) &&
+        ((((uintptr_t)out_f16) & 15) == 0)) {
+        const int32_t h8 = hidden_dim >> 3;
+        dim3 det_grid((unsigned)((h8 + 63) / 64), (unsigned)rows, 1);
         return es_internal::launch_kernel_pdl(
-            moe_det_reduce_f16_to_f16_vec4_kernel,
-            det_grid, dim3(256, 1, 1), 0, stream,
+            moe_det_reduce_f16_to_f16_vec8_kernel,
+            det_grid, dim3(64, 1, 1), 0, stream,
             det_partials, d_expert_ids, d_weights, out_f16, rows, top_k, hidden_dim);
     }
     dim3 det_grid((unsigned)((hidden_dim + 255) / 256), (unsigned)rows, 1);

@@ -467,18 +467,26 @@ __device__ __forceinline__ float pk_conv4_shift_dot_f32(
     return ((fc0.x * fw0.x + fc0.y * fw0.y) + (fc1.x * fw1.x + fc1.y * fw1.y)) + bias;
 }
 
+__device__ __forceinline__ float pk_silu_f(float x) {
+    return __fdividef(x, 1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float pk_sigmoid_f(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+}
+
 template <typename SsmT>
 __device__ __forceinline__ void pk_load_ssm4(const SsmT* ptr, float out[4]);
 
 template <>
 __device__ __forceinline__ void pk_load_ssm4<float>(const float* ptr, float out[4]) {
-    float4 v = *reinterpret_cast<const float4*>(ptr);
+    float4 v = __ldcs(reinterpret_cast<const float4*>(ptr));
     out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
 }
 
 template <>
 __device__ __forceinline__ void pk_load_ssm4<half>(const half* ptr, float out[4]) {
-    uint2 pkt = *reinterpret_cast<const uint2*>(ptr);
+    uint2 pkt = __ldcs(reinterpret_cast<const uint2*>(ptr));
     float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&pkt.x));
     float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&pkt.y));
     out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
@@ -498,17 +506,22 @@ __device__ __forceinline__ void pk_store_ssm4(SsmT* ptr, const float in[4]);
 
 template <>
 __device__ __forceinline__ void pk_store_ssm4<float>(float* ptr, const float in[4]) {
-    *reinterpret_cast<float4*>(ptr) = make_float4(in[0], in[1], in[2], in[3]);
+    asm volatile(
+        "st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+        :: "l"(ptr), "f"(in[0]), "f"(in[1]), "f"(in[2]), "f"(in[3])
+        : "memory");
 }
 
 template <>
 __device__ __forceinline__ void pk_store_ssm4<half>(half* ptr, const float in[4]) {
     half2 h0 = __floats2half2_rn(in[0], in[1]);
     half2 h1 = __floats2half2_rn(in[2], in[3]);
-    uint2 pkt;
-    pkt.x = *reinterpret_cast<const uint32_t*>(&h0);
-    pkt.y = *reinterpret_cast<const uint32_t*>(&h1);
-    *reinterpret_cast<uint2*>(ptr) = pkt;
+    uint32_t x = *reinterpret_cast<const uint32_t*>(&h0);
+    uint32_t y = *reinterpret_cast<const uint32_t*>(&h1);
+    asm volatile(
+        "st.global.cs.v2.u32 [%0], {%1, %2};"
+        :: "l"(ptr), "r"(x), "r"(y)
+        : "memory");
 }
 
 template <typename SsmT>
@@ -557,12 +570,23 @@ __global__ __launch_bounds__(256) void gdn_proj_keep_capture_kernel(
 
     int64_t ls = (int64_t)layer_idx * slots + slot;
     const half* src_c = base_conv_state + ls * ((int64_t)conv_dim * GDN_K);
-    for (int64_t c = tid; c < conv_dim; c += stride) {
-        const half* s = src_c + c * GDN_K;
-        half* dst = conv_hist_init + c * 3;
-        dst[0] = s[1];
-        dst[1] = s[2];
-        dst[2] = s[3];
+    if ((((uintptr_t)src_c) & 7u) == 0u) {
+        const uint2* src_u2 = reinterpret_cast<const uint2*>(src_c);
+        for (int64_t c = tid; c < conv_dim; c += stride) {
+            uint2 raw = src_u2[c];
+            half* dst = conv_hist_init + c * 3;
+            dst[0] = __ushort_as_half((uint16_t)(raw.x >> 16));
+            dst[1] = __ushort_as_half((uint16_t)(raw.y & 0xFFFFu));
+            dst[2] = __ushort_as_half((uint16_t)(raw.y >> 16));
+        }
+    } else {
+        for (int64_t c = tid; c < conv_dim; c += stride) {
+            const half* s = src_c + c * GDN_K;
+            half* dst = conv_hist_init + c * 3;
+            dst[0] = s[1];
+            dst[1] = s[2];
+            dst[2] = s[3];
+        }
     }
 
     gdn_pdl_trigger();
@@ -717,14 +741,14 @@ __global__ __launch_bounds__((V_TILE / 4) * PK_K_THREADS, 2) void gdn_proj_repla
         if (tid < V_TILE) {
             half xv = v_conv_active ? row[cvc] : __float2half(0.0f);
             float vv = v_conv_active
-                ? silu_f(pk_conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv))
+                ? pk_silu_f(pk_conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv))
                 : 0.0f;
             sh_vv_t[tid] = vv;
         }
 
         float kv = 0.0f;
         if (k_active) {
-            kv = silu_f(pk_conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
+            kv = pk_silu_f(pk_conv4_shift_dot_f32(ck0, ck1, wk0, wk1, row[kci], bk));
         }
 
         if (warp_id < 4) {
@@ -741,8 +765,8 @@ __global__ __launch_bounds__((V_TILE / 4) * PK_K_THREADS, 2) void gdn_proj_repla
             float a_in = __half2float(keep_a[(int64_t)t * vh + h]);
             float b_in = __half2float(keep_b[(int64_t)t * vh + h]);
             float g = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
-            sh_scalar[0] = exp2f(g * 1.4426950408889634f);
-            sh_scalar[1] = sigmoid_f(b_in);
+            sh_scalar[0] = __expf(g);
+            sh_scalar[1] = pk_sigmoid_f(b_in);
         }
         __syncthreads();
 

@@ -210,8 +210,9 @@ pub mut:
 	graph_tree_failed      bool
 	graph_tree_short_vocab int
 	confidence_thresh f32 = 0.05
-	total_drafts      u64
-	trimmed_tokens    u64
+	total_drafts        u64
+	total_block2_chains u64
+	trimmed_tokens      u64
 	ctx_kv_appends    u64
 	last_draft_us     f64
 	total_draft_us    f64
@@ -1254,6 +1255,7 @@ pub fn (mut d DFlashDrafter) forward_draft_block(root_tokens []i32, slot_ids []i
 				out_toks[0] << b2_toks[0]
 				out_probs[0] << b2_probs[0]
 				out_sq[0] << b2_sq[0]
+				d.total_block2_chains++
 			}
 		}
 	}

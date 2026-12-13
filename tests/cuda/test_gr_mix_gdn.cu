@@ -956,6 +956,115 @@ void run_gdn_v2_tests(const TestArgs& args, int& fails) {
     CUDA_CHECK(cudaFree(d_out));  CUDA_CHECK(cudaFree(d_slots));
 }
 
+void run_gdn_v2_ws_verify_case(int32_t seqlen, const TestArgs& args, int& fails) {
+    Xorshift32 rng(0x6D90u ^ (uint32_t)(seqlen * 37));
+    const int32_t bsz = 1;
+    const int32_t num_k_heads = 16, head_k_dim = 128;
+    const int32_t num_v_heads = 48, head_v_dim = 128;
+    const int32_t gf = num_v_heads / num_k_heads;
+    const int32_t num_layers = 1, slots = 1, layer_idx = 0;
+    const int32_t width = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
+    const int64_t conv_elems = (int64_t)width * 4;
+    const int64_t ssm_elems = (int64_t)num_v_heads * head_k_dim * head_v_dim;
+
+    std::vector<half> h_qkv((size_t)seqlen * width);
+    std::vector<half> h_conv_w((size_t)width * 4);
+    std::vector<half> h_conv_b((size_t)width);
+    std::vector<half> h_conv0((size_t)conv_elems);
+    std::vector<half> h_ssm0_h((size_t)ssm_elems);
+    std::vector<float> h_ssm0_f((size_t)ssm_elems);
+    std::vector<half> h_a((size_t)seqlen * num_v_heads);
+    std::vector<half> h_b((size_t)seqlen * num_v_heads);
+    std::vector<float> h_Alog((size_t)num_v_heads);
+    std::vector<float> h_dt((size_t)num_v_heads);
+    fill_rand_f16(h_qkv, rng, -0.4f, 0.4f);
+    fill_rand_f16(h_conv_w, rng, -0.25f, 0.25f);
+    fill_rand_f16(h_conv_b, rng, -0.05f, 0.05f);
+    fill_rand_f16(h_conv0, rng, -0.25f, 0.25f);
+    fill_rand_f16(h_ssm0_h, rng, -0.1f, 0.1f);
+    for (int64_t i = 0; i < ssm_elems; ++i) h_ssm0_f[(size_t)i] = f16_to_f32(h_ssm0_h[(size_t)i]);
+    fill_rand_f16(h_a, rng, -0.5f, 0.5f);
+    fill_rand_f16(h_b, rng, -0.5f, 0.5f);
+    fill_rand_f32(h_Alog, rng, -2.0f, -0.5f);
+    fill_rand_f32(h_dt, rng, -0.5f, 0.5f);
+
+    std::vector<half> ref_conv = h_conv0;
+    std::vector<float> ref_ssm = h_ssm0_f;
+    std::vector<float> ref_out;
+    ref_gdn_step_seq(h_qkv, h_conv_w, h_conv_b, ref_conv, ref_ssm,
+                     h_a, h_b, h_Alog, h_dt, seqlen,
+                     num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf, ref_out);
+
+    half *d_qkv = nullptr, *d_cw = nullptr, *d_cb = nullptr;
+    half *d_bconv = nullptr, *d_sconv = nullptr, *d_bssm = nullptr, *d_sssm = nullptr;
+    half *d_a = nullptr, *d_b = nullptr, *d_out = nullptr;
+    float *d_Alog = nullptr, *d_dt = nullptr;
+    int32_t* d_slots = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_qkv, h_qkv.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_cw, h_conv_w.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_cb, h_conv_b.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_bconv, (size_t)conv_elems * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_sconv, (size_t)conv_elems * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_bssm, (size_t)ssm_elems * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_sssm, (size_t)ssm_elems * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_a, h_a.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_b, h_b.size() * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_Alog, h_Alog.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_dt, h_dt.size() * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out, (size_t)seqlen * num_v_heads * head_v_dim * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_slots, sizeof(int32_t)));
+
+    int32_t h_slot0 = 0;
+    CUDA_CHECK(cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cw, h_conv_w.data(), h_conv_w.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cb, h_conv_b.data(), h_conv_b.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_bconv, h_conv0.data(), (size_t)conv_elems * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_bssm, h_ssm0_h.data(), (size_t)ssm_elems * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), h_b.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_Alog, h_Alog.data(), h_Alog.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dt, h_dt.data(), h_dt.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_slots, &h_slot0, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    ES_CHECK(es_gdn_step_v2_f16state(
+        d_qkv, d_cw, d_cb, d_bconv, d_bssm, d_sconv, d_sssm,
+        d_a, d_b, d_Alog, d_dt, d_slots, d_out,
+        bsz, seqlen, num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+        num_layers, slots, gf, layer_idx, 1, nullptr));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<half> got_out((size_t)seqlen * num_v_heads * head_v_dim);
+    std::vector<half> got_ssm((size_t)ssm_elems);
+    CUDA_CHECK(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_ssm.data(), d_sssm, got_ssm.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    ErrStats e_out = compute_err_f16(got_out.data(), ref_out.data(), got_out.size());
+    ErrStats e_ssm = compute_err_f16(got_ssm.data(), ref_ssm.data(), got_ssm.size());
+
+    CudaTimer timer;
+    float us = timer.measure_us([&]() {
+        ES_CHECK(es_gdn_step_v2_f16state(
+            d_qkv, d_cw, d_cb, d_bconv, d_bssm, d_sconv, d_sssm,
+            d_a, d_b, d_Alog, d_dt, d_slots, d_out,
+            bsz, seqlen, num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+            num_layers, slots, gf, layer_idx, 1, nullptr));
+    }, args.warmup, args.iters);
+
+    char label[64];
+    std::snprintf(label, sizeof(label), "gdn_v2_f16state_verify_r%d_vh48_d128", seqlen);
+    float mx = std::max(e_out.max_abs, e_ssm.max_abs);
+    bool pass = (e_out.rel_l2 < 1.5e-2f && e_ssm.rel_l2 < 1.5e-2f && mx < 5.0e-2f);
+    double bytes = (double)ssm_elems * 4.0 + (double)conv_elems * 4.0;
+    report_case(label, pass, mx, std::max(e_out.rel_l2, e_ssm.rel_l2), us, bytes, 0.0, fails);
+
+    CUDA_CHECK(cudaFree(d_qkv));  CUDA_CHECK(cudaFree(d_cw));    CUDA_CHECK(cudaFree(d_cb));
+    CUDA_CHECK(cudaFree(d_bconv)); CUDA_CHECK(cudaFree(d_sconv));
+    CUDA_CHECK(cudaFree(d_bssm)); CUDA_CHECK(cudaFree(d_sssm));
+    CUDA_CHECK(cudaFree(d_a));    CUDA_CHECK(cudaFree(d_b));
+    CUDA_CHECK(cudaFree(d_Alog)); CUDA_CHECK(cudaFree(d_dt));
+    CUDA_CHECK(cudaFree(d_out));  CUDA_CHECK(cudaFree(d_slots));
+}
+
 template <bool IS_F16>
 void run_deltalog_decode16_test(int32_t vh, int32_t kh, int32_t d, int32_t num_layers, int& fails) {
     Xorshift32 rng(0xD116u + (uint32_t)vh * 17u + (IS_F16 ? 1u : 0u));
@@ -3481,6 +3590,8 @@ int main(int argc, char** argv) {
     run_hc_collapse(1, args, fails);
     run_hc_collapse(2048, args, fails);
     run_gdn_v2_tests(args, fails);
+    run_gdn_v2_ws_verify_case(8, args, fails);
+    run_gdn_v2_ws_verify_case(15, args, fails);
     run_gdn_v2_decode_pdl_f16_i8_dequant(args, fails);
     run_gdn_staged_verify_commit(args, fails);
     run_gdn_int8_state_tests(args, fails);

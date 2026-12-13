@@ -931,3 +931,185 @@ fn test_template_extrap_fresh_10x8_grid_svg_qwen_bpe_and_typo_recovery() {
 	}
 	assert p42.draft == exp_post[..511]
 }
+
+fn test_template_extrap_fresh_10x8_grid_svg_fused_nl_replay_hits() {
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): ' '
+		u32(30): '<'
+		u32(31): 'svg'
+		u32(32): ' viewBox'
+		u32(33): '="'
+		u32(34): '">\n'
+		u32(35): 'rect'
+		u32(36): ' x'
+		u32(37): '"'
+		u32(38): ' y'
+		u32(39): ' width'
+		u32(40): ' height'
+		u32(41): ' fill'
+		u32(42): '="#'
+		u32(43): 'f'
+		u32(44): 'e'
+		u32(45): ' />\n'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready && dmap.ends_with_nl[s2id[' />\n']] && dmap.ends_with_nl[s2id['">\n']]
+
+	encode_rect := fn [s2id] (x int, y int) []u32 {
+		return encode_test_parts(['<', 'rect', ' x', '="', '${x}', '"', ' y', '="', '${y}', '"',
+			' width', '="', '90', '"', ' height', '="', '90', '"', ' fill', '="#', '4', 'f',
+			'4', '6', 'e', '5', '"', ' />\n'], s2id)
+	}
+	mut full := encode_test_parts(['<', 'svg', ' viewBox', '="', '0', ' ', '0', ' ', '1000', ' ',
+		'800', '">\n'], s2id)
+	for idx in 0 .. 59 {
+		full << encode_rect((idx % 10) * 100, (idx / 10) * 100)
+	}
+
+	mut te := TemplateExtrapolator{}
+	mut sam := new_replay_sam(8192)
+	mut pos := 12
+	sam.ingest(full[..pos])
+	for pos < full.len {
+		rem := full.len - pos
+		mtp_len := if rem < 15 { rem } else { 15 }
+		mtp_cand := full[pos..pos + mtp_len].clone()
+		sm := sam.match_suffix_sam(6, 127)
+		used_replay := sm.matched >= 6 && sm.draft.len > 0
+		tpl_draft := te.try_propose_over_replay(full[..pos], &dmap, mtp_cand, sm.draft,
+			used_replay, 0, 511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < full.len && tpl_draft[acc] == full[pos + acc] {
+				acc++
+			}
+			te.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= full.len { acc + 1 } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		} else {
+			step := if pos + mtp_len <= full.len { mtp_len } else { full.len - pos }
+			for k in 0 .. step {
+				sam.extend(full[pos + k])
+			}
+			pos += step
+		}
+	}
+	e_acc := f64(te.total_accepted) / f64(te.hits)
+	assert te.hits >= 4 && te.hits <= 10
+	assert e_acc > 150.0
+	assert te.total_accepted > u64(full.len * 7 / 10)
+}
+
+fn test_template_extrap_fresh_html_40_cards_whitespace_typo_tolerance() {
+	mut strs := []string{len: 256, init: ''}
+	mut s2id := map[string]u32{}
+	for d in 0 .. 10 {
+		ch := ('0'[0] + u8(d)).ascii_str()
+		id := u32(15 + d)
+		strs[id] = ch
+		s2id[ch] = id
+	}
+	fixed := {
+		u32(10): '\n'
+		u32(11): '-'
+		u32(12): '#'
+		u32(13): ' '
+		u32(30): '<'
+		u32(31): 'div'
+		u32(32): ' class'
+		u32(33): '="'
+		u32(34): 'card'
+		u32(35): '"'
+		u32(36): ' id'
+		u32(37): 'card-'
+		u32(38): '"><'
+		u32(39): 'h'
+		u32(40): '>'
+		u32(41): 'Metric'
+		u32(42): '</'
+		u32(43): 'p'
+		u32(44): 'val'
+		u32(45): 'span'
+		u32(46): 'delta'
+		u32(47): '+'
+		u32(48): '%</'
+		u32(49): '>\n'
+		u32(50): '">'
+	}
+	for id, s in fixed {
+		strs[id] = s
+		s2id[s] = id
+	}
+	dmap := build_digit_vocab_map_from_vocab_strs(strs)
+	assert dmap.ready && dmap.ends_with_nl[s2id['>\n']]
+
+	encode_card := fn [s2id] (idx int, dbl_space bool) []u32 {
+		mut parts := ['<', 'div', ' class', '="', 'card', '"']
+		if dbl_space {
+			parts << ' '
+		}
+		parts << [' id', '="', 'card-', '${idx}', '"><', 'h', '3', '>', 'Metric', ' ', '${idx}',
+			'</', 'h', '3', '>', '<', 'p', ' class', '="', 'val', '">', '${90 + idx * 10}', '</',
+			'p', '>', '<', 'span', ' class', '="', 'delta', '">', '+', '${idx}', '%</', 'span',
+			'>', '</', 'div', '>\n']
+		return encode_test_parts(parts, s2id)
+	}
+
+	// Direct check right after the double-space typo on card-11: must emit clean single-space card-12.
+	mut prefix11 := []u32{}
+	for idx in 1 .. 12 {
+		prefix11 << encode_card(idx, idx == 11)
+	}
+	te_chk := TemplateExtrapolator{}
+	p12 := te_chk.propose(prefix11, &dmap, 511)
+	assert p12.source == 'template' && p12.draft.len == 511
+	dec12 := decode_test_toks(p12.draft, strs)
+	assert dec12.starts_with('<div class="card" id="card-12"><h3>Metric 12</h3><p class="val">210</p><span class="delta">+12%</span></div>\n')
+	assert !dec12.contains('"card"  id=')
+
+	// Full 43-card replay with double-space typos on card-11 and card-18.
+	mut full := []u32{}
+	for idx in 1 .. 44 {
+		full << encode_card(idx, idx == 11 || idx == 18)
+	}
+	mut te := TemplateExtrapolator{}
+	mut pos := encode_card(1, false).len + encode_card(2, false).len
+	for pos < full.len {
+		rem := full.len - pos
+		mtp_len := if rem < 15 { rem } else { 15 }
+		mtp_cand := full[pos..pos + mtp_len].clone()
+		tpl_draft := te.try_propose_over_replay(full[..pos], &dmap, mtp_cand, []u32{}, false, 0,
+			511)
+		if tpl_draft.len > 0 {
+			mut acc := 0
+			for acc < tpl_draft.len && pos + acc < full.len && tpl_draft[acc] == full[pos + acc] {
+				acc++
+			}
+			te.observe(tpl_draft.len, acc, 511)
+			step := if pos + acc + 1 <= full.len { acc + 1 } else { full.len - pos }
+			pos += step
+		} else {
+			pos += if pos + mtp_len <= full.len { mtp_len } else { full.len - pos }
+		}
+	}
+	assert te.hits <= 10
+	assert te.total_accepted > u64(full.len * 8 / 10)
+}

@@ -238,10 +238,10 @@ void moe_gu_grouped_splitk_finalize_kernel(
         moe_finalize_svh_128(sh_u[warp], u_svh, n0, lane, uv);
 
         es_half4 outv;
-        float s0 = (gv[0] / (1.0f + expf(-gv[0]))) * uv[0];
-        float s1 = (gv[1] / (1.0f + expf(-gv[1]))) * uv[1];
-        float s2 = (gv[2] / (1.0f + expf(-gv[2]))) * uv[2];
-        float s3 = (gv[3] / (1.0f + expf(-gv[3]))) * uv[3];
+        float s0 = (gv[0] / (1.0f + __expf(-gv[0]))) * uv[0];
+        float s1 = (gv[1] / (1.0f + __expf(-gv[1]))) * uv[1];
+        float s2 = (gv[2] / (1.0f + __expf(-gv[2]))) * uv[2];
+        float s3 = (gv[3] / (1.0f + __expf(-gv[3]))) * uv[3];
         outv.x = __floats2half2_rn(s0, s1);
         outv.y = __floats2half2_rn(s2, s3);
 
@@ -310,12 +310,14 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
     int ntiles = inter_dim >> 4;
     bool nt_valid = (nt < ntiles);
 
-    // Dynamic smem: max(2 * TM * 16 * 16 B, 2 * 8 * 136 * 4 B).
-    // Stage 0/1 serve as 2-stage cp.async double buffer when g_suh == u_suh;
-    // when g_suh != u_suh, stage 1 aliases sh_xu_buf. Epilogue aliases sh_dyn.
+    // Dynamic smem: max((TM==8 ? 4 : 3) * TM * 16 * 16 B, 2 * 8 * 136 * 4 B).
+    // Stage 0/1 form an always-on 2-stage cp.async double buffer; sh_xu_buf
+    // sits at offset 2*TM*16; for TM==8, sh_xg_buf at 3*TM*16 enables parallel
+    // Gate/Up Hadamard (4*2KB = 8KB <= 8.5KB epilogue). Epilogue aliases sh_dyn.
     extern __shared__ uint4 sh_dyn[];
     uint4* sh_stage = sh_dyn;
-    uint4* sh_xu_buf = sh_dyn + TM * 16;
+    uint4* sh_xu_buf = sh_dyn + 2 * TM * 16;
+    [[maybe_unused]] uint4* sh_xg_buf = sh_dyn + 3 * TM * 16;
     float (*sh_out_g)[SH_OUT_STRIDE] = reinterpret_cast<float (*)[SH_OUT_STRIDE]>(sh_dyn);
     float (*sh_out_u)[SH_OUT_STRIDE] = reinterpret_cast<float (*)[SH_OUT_STRIDE]>(
         reinterpret_cast<float*>(sh_dyn) + 8 * SH_OUT_STRIDE);
@@ -444,7 +446,6 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             }
         };
 
-        const bool two_stage = (g_suh == u_suh);
         int stage = 0;
         if (ch_start < ch_end) {
             issue_load_chunk(0, ch_start * CHUNK_K);
@@ -455,7 +456,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             int chunk_len = hidden_dim - k0;
             if (chunk_len > CHUNK_K) chunk_len = CHUNK_K;
 
-            if (two_stage && ch + 1 < ch_end) {
+            if (ch + 1 < ch_end) {
                 issue_load_chunk(stage ^ 1, k0 + CHUNK_K);
                 es_cp_async_wait_group<1>();
             } else {
@@ -463,15 +464,16 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
             }
             __syncthreads();
 
-            uint4* cur_xg = sh_stage + stage * (TM * 16);
+            uint4* cur_in = sh_stage + stage * (TM * 16);
+            uint4* cur_xg = cur_in;
             uint4* cur_xu = sh_xu_buf;
 
             if (g_suh == nullptr && u_suh == nullptr) {
-                cur_xu = cur_xg;
+                cur_xu = cur_in;
             } else if (g_suh != nullptr && g_suh == u_suh) {
                 es_half4 sg = ((const es_half4*)(g_suh + k0))[lane];
                 for (int m = warp; m < len; m += 8) {
-                    es_half4* rp = reinterpret_cast<es_half4*>(&cur_xg[m * 16 + ((lane >> 1) ^ (m & 7))]);
+                    es_half4* rp = reinterpret_cast<es_half4*>(&cur_in[m * 16 + ((lane >> 1) ^ (m & 7))]);
                     es_half4 xv = rp[lane & 1];
                     xv.x = __hmul2(xv.x, sg.x);
                     xv.y = __hmul2(xv.y, sg.y);
@@ -484,43 +486,87 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     xv.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
                     rp[lane & 1] = xv;
                 }
-                cur_xu = cur_xg;
+                cur_xu = cur_in;
                 __syncthreads();
             } else {
-                es_half4 sg = g_suh ? ((const es_half4*)(g_suh + k0))[lane] : es_half4{};
-                es_half4 su = u_suh ? ((const es_half4*)(u_suh + k0))[lane] : es_half4{};
-                for (int m = warp; m < len; m += 8) {
-                    int idx16 = m * 16 + ((lane >> 1) ^ (m & 7));
-                    es_half4* rpg = reinterpret_cast<es_half4*>(&cur_xg[idx16]);
-                    es_half4* rpu = reinterpret_cast<es_half4*>(&sh_xu_buf[idx16]);
-                    es_half4 xv = rpg[lane & 1];
-                    if (g_suh) {
-                        es_half4 vg;
-                        vg.x = __hmul2(xv.x, sg.x);
-                        vg.y = __hmul2(xv.y, sg.y);
-                        float v0 = __half2float(__low2half(vg.x)), v1 = __half2float(__high2half(vg.x));
-                        float v2 = __half2float(__low2half(vg.y)), v3 = __half2float(__high2half(vg.y));
-                        float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
-                        float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
-                        es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                        vg.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
-                        vg.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
-                        rpg[lane & 1] = vg;
+                bool did_parallel = false;
+                if constexpr (SWAP_AB) {
+                    if (len <= 4) {
+                        if (warp < 4) {
+                            if (g_suh && warp < len) {
+                                es_half4 sg = ((const es_half4*)(g_suh + k0))[lane];
+                                int idx16 = warp * 16 + ((lane >> 1) ^ (warp & 7));
+                                es_half4 xv = reinterpret_cast<const es_half4*>(&cur_in[idx16])[lane & 1];
+                                xv.x = __hmul2(xv.x, sg.x);
+                                xv.y = __hmul2(xv.y, sg.y);
+                                float v0 = __half2float(__low2half(xv.x)), v1 = __half2float(__high2half(xv.x));
+                                float v2 = __half2float(__low2half(xv.y)), v3 = __half2float(__high2half(xv.y));
+                                float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
+                                float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
+                                es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
+                                xv.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
+                                xv.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
+                                reinterpret_cast<es_half4*>(&sh_xg_buf[idx16])[lane & 1] = xv;
+                            }
+                        } else {
+                            int m = warp - 4;
+                            if (u_suh && m < len) {
+                                es_half4 su = ((const es_half4*)(u_suh + k0))[lane];
+                                int idx16 = m * 16 + ((lane >> 1) ^ (m & 7));
+                                es_half4 xv = reinterpret_cast<const es_half4*>(&cur_in[idx16])[lane & 1];
+                                xv.x = __hmul2(xv.x, su.x);
+                                xv.y = __hmul2(xv.y, su.y);
+                                float v0 = __half2float(__low2half(xv.x)), v1 = __half2float(__high2half(xv.x));
+                                float v2 = __half2float(__low2half(xv.y)), v3 = __half2float(__high2half(xv.y));
+                                float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
+                                float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
+                                es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
+                                xv.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
+                                xv.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
+                                reinterpret_cast<es_half4*>(&sh_xu_buf[idx16])[lane & 1] = xv;
+                            }
+                        }
+                        cur_xg = g_suh ? sh_xg_buf : cur_in;
+                        cur_xu = u_suh ? sh_xu_buf : cur_in;
+                        did_parallel = true;
                     }
-                    if (u_suh) {
-                        es_half4 vu;
-                        vu.x = __hmul2(xv.x, su.x);
-                        vu.y = __hmul2(xv.y, su.y);
-                        float v0 = __half2float(__low2half(vu.x)), v1 = __half2float(__high2half(vu.x));
-                        float v2 = __half2float(__low2half(vu.y)), v3 = __half2float(__high2half(vu.y));
-                        float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
-                        float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
-                        es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
-                        vu.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
-                        vu.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
-                        rpu[lane & 1] = vu;
-                    } else {
-                        rpu[lane & 1] = xv;
+                }
+                if (!did_parallel) {
+                    es_half4 sg = g_suh ? ((const es_half4*)(g_suh + k0))[lane] : es_half4{};
+                    es_half4 su = u_suh ? ((const es_half4*)(u_suh + k0))[lane] : es_half4{};
+                    for (int m = warp; m < len; m += 8) {
+                        int idx16 = m * 16 + ((lane >> 1) ^ (m & 7));
+                        es_half4* rpg = reinterpret_cast<es_half4*>(&cur_in[idx16]);
+                        es_half4* rpu = reinterpret_cast<es_half4*>(&sh_xu_buf[idx16]);
+                        es_half4 xv = rpg[lane & 1];
+                        if (g_suh) {
+                            es_half4 vg;
+                            vg.x = __hmul2(xv.x, sg.x);
+                            vg.y = __hmul2(xv.y, sg.y);
+                            float v0 = __half2float(__low2half(vg.x)), v1 = __half2float(__high2half(vg.x));
+                            float v2 = __half2float(__low2half(vg.y)), v3 = __half2float(__high2half(vg.y));
+                            float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
+                            float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
+                            es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
+                            vg.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
+                            vg.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
+                            rpg[lane & 1] = vg;
+                        }
+                        if (u_suh) {
+                            es_half4 vu;
+                            vu.x = __hmul2(xv.x, su.x);
+                            vu.y = __hmul2(xv.y, su.y);
+                            float v0 = __half2float(__low2half(vu.x)), v1 = __half2float(__high2half(vu.x));
+                            float v2 = __half2float(__low2half(vu.y)), v3 = __half2float(__high2half(vu.y));
+                            float s0 = v0 + v1, d0 = v0 - v1, s1 = v2 + v3, d1 = v2 - v3;
+                            float h0 = s0 + s1, h1 = d0 + d1, h2 = s0 - s1, h3 = d0 - d1;
+                            es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
+                            vu.x = __floats2half2_rn(h0 * r_scale, h1 * r_scale);
+                            vu.y = __floats2half2_rn(h2 * r_scale, h3 * r_scale);
+                            rpu[lane & 1] = vu;
+                        } else {
+                            rpu[lane & 1] = xv;
+                        }
                     }
                 }
                 __syncthreads();
@@ -694,11 +740,7 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                 }
             }
             __syncthreads();
-            if (two_stage) {
-                stage ^= 1;
-            } else if (ch + 1 < ch_end) {
-                issue_load_chunk(0, (ch + 1) * CHUNK_K);
-            }
+            stage ^= 1;
         }
 
         // Epilogue: finalize 8 tokens in parallel across all 8 warps.
@@ -763,10 +805,10 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     moe_finalize_svh_128(&sh_out_g[warp][0], g_svh, n0, lane, gv);
                     moe_finalize_svh_128(&sh_out_u[warp][0], u_svh, n0, lane, uv);
                     es_half4 outv;
-                    float s0 = (gv[0] / (1.0f + expf(-gv[0]))) * uv[0];
-                    float s1 = (gv[1] / (1.0f + expf(-gv[1]))) * uv[1];
-                    float s2 = (gv[2] / (1.0f + expf(-gv[2]))) * uv[2];
-                    float s3 = (gv[3] / (1.0f + expf(-gv[3]))) * uv[3];
+                    float s0 = (gv[0] / (1.0f + __expf(-gv[0]))) * uv[0];
+                    float s1 = (gv[1] / (1.0f + __expf(-gv[1]))) * uv[1];
+                    float s2 = (gv[2] / (1.0f + __expf(-gv[2]))) * uv[2];
+                    float s3 = (gv[3] / (1.0f + __expf(-gv[3]))) * uv[3];
                     outv.x = __floats2half2_rn(s0, s1);
                     outv.y = __floats2half2_rn(s2, s3);
                     if (n0 + 128 <= inter_dim) {
@@ -776,7 +818,9 @@ void moe_exl3_gate_up_swiglu_grouped_kernel(
                     }
                 }
             }
-            __syncthreads();
+            if (blk + 1 < N_BLK || tile_idx + num_pid_m < num_tiles) {
+                __syncthreads();
+            }
         }
     }
     es_internal::es_pdl_trigger_block();
@@ -795,7 +839,8 @@ static cudaError_t launch_moe_gu_grouped_tm(
     const uint8_t* d_gate_bpw, const uint8_t* d_up_bpw,
     float* gu_sk_partials, int32_t split_k)
 {
-    constexpr size_t stage_bytes = (size_t)2 * TM * 16 * sizeof(uint4);
+    constexpr size_t num_bufs = (TM == 8) ? 4u : 3u;
+    constexpr size_t stage_bytes = num_bufs * (size_t)TM * 16 * sizeof(uint4);
     constexpr size_t epilog_bytes = (size_t)2 * 8 * 136 * sizeof(float);
     constexpr size_t gu_smem_bytes = stage_bytes > epilog_bytes ? stage_bytes : epilog_bytes;
     static int attr_mask = 0;

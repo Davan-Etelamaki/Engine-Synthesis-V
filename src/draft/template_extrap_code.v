@@ -7,6 +7,7 @@ const code_ml_max_lines = 16
 
 struct CodeVocabMap {
 	is_pure_ws      map[u32]bool
+	is_pure_nl      map[u32]bool
 	ws_width        map[u32]int
 	tok_lead_ws     map[u32]int
 	close_tok_kind  map[u32]u8
@@ -15,6 +16,7 @@ struct CodeVocabMap {
 	is_comma_or_tab map[u32]bool
 	flat_hdr_kind   map[u32]u8
 	ends_with_hash  map[u32]bool
+	creative        CreativeVocabMap
 	ready           bool
 }
 
@@ -35,6 +37,7 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 		return CodeVocabMap{}
 	}
 	mut is_pure_ws := map[u32]bool{}
+	mut is_pure_nl := map[u32]bool{}
 	mut ws_width := map[u32]int{}
 	mut tok_lead_ws := map[u32]int{}
 	mut close_tok_kind := map[u32]u8{}
@@ -49,7 +52,6 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 			continue
 		}
 		tid := u32(id_i)
-		mut has_nl := false
 		mut lead_ws := 0
 		mut lo := 0
 		for lo < s.len {
@@ -64,28 +66,38 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 				break
 			}
 		}
-		for ch in s.bytes() {
+		mut hi := s.len
+		mut has_trail_nl := false
+		for hi > lo && (s[hi - 1] == ` ` || s[hi - 1] == `\t` || s[hi - 1] == `\n` || s[hi - 1] == `\r`) {
+			if s[hi - 1] == `\n` || s[hi - 1] == `\r` {
+				has_trail_nl = true
+			}
+			hi--
+		}
+		mut has_mid_nl := false
+		for idx := lo; idx < hi; idx++ {
+			ch := s[idx]
 			if ch == `\n` || ch == `\r` {
-				has_nl = true
+				has_mid_nl = true
 			}
 			if ch == `,` || ch == `\t` {
 				is_comma_or_tab[tid] = true
 			}
 		}
-		if has_nl {
+		if has_mid_nl {
 			continue
 		}
-		if lo == s.len {
-			is_pure_ws[tid] = true
-			ws_width[tid] = lead_ws
+		if lo == hi {
+			if has_trail_nl {
+				is_pure_nl[tid] = true
+			} else {
+				is_pure_ws[tid] = true
+				ws_width[tid] = lead_ws
+			}
 			continue
 		}
 		if lead_ws > 0 {
 			tok_lead_ws[tid] = lead_ws
-		}
-		mut hi := s.len
-		for hi > lo && (s[hi - 1] == ` ` || s[hi - 1] == `\t`) {
-			hi--
 		}
 		t := s[lo..hi]
 		ck := classify_code_close_tok(t)
@@ -99,8 +111,8 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 		if is_code_strong_anchor_str(t) {
 			is_strong_anch[tid] = true
 		}
-		if s == '#' || s.ends_with('="#') || s.ends_with(' #') || s.ends_with(':#')
-			|| s.ends_with("'#") {
+		if !has_trail_nl && (s == '#' || s.ends_with('="#') || s.ends_with(' #')
+			|| s.ends_with(':#') || s.ends_with("'#")) {
 			ends_with_hash[tid] = true
 		}
 		hk := classify_code_flat_header_tok(t)
@@ -110,6 +122,7 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 	}
 	return CodeVocabMap{
 		is_pure_ws:      is_pure_ws
+		is_pure_nl:      is_pure_nl
 		ws_width:        ws_width
 		tok_lead_ws:     tok_lead_ws
 		close_tok_kind:  close_tok_kind
@@ -118,6 +131,7 @@ fn build_code_vocab_map(vocab_strs []string) CodeVocabMap {
 		is_comma_or_tab: is_comma_or_tab
 		flat_hdr_kind:   flat_hdr_kind
 		ends_with_hash:  ends_with_hash
+		creative:        build_creative_vocab_map(vocab_strs)
 		ready:           true
 	}
 }
@@ -227,7 +241,7 @@ fn classify_code_flat_header_tok(t string) u8 {
 
 fn code_line_indent(line []u32, dmap &DigitVocabMap) (int, bool) {
 	mut end := line.len
-	if end > 0 && line[end - 1] == dmap.newline_tok {
+	if end > 0 && (line[end - 1] == dmap.newline_tok || dmap.code_vocab.is_pure_nl[line[end - 1]]) {
 		end--
 	}
 	mut w := 0
@@ -245,7 +259,7 @@ fn code_line_indent(line []u32, dmap &DigitVocabMap) (int, bool) {
 
 fn code_line_first_nonws(line []u32, dmap &DigitVocabMap) (u32, bool) {
 	mut end := line.len
-	if end > 0 && line[end - 1] == dmap.newline_tok {
+	if end > 0 && (line[end - 1] == dmap.newline_tok || dmap.code_vocab.is_pure_nl[line[end - 1]]) {
 		end--
 	}
 	mut p := 0
@@ -264,7 +278,7 @@ fn code_line_close_kind(line []u32, dmap &DigitVocabMap) (u8, int) {
 		return u8(0), indent
 	}
 	mut end := line.len
-	if end > 0 && line[end - 1] == dmap.newline_tok {
+	if end > 0 && (line[end - 1] == dmap.newline_tok || dmap.code_vocab.is_pure_nl[line[end - 1]]) {
 		end--
 	}
 	mut nonws := []u32{cap: 4}
@@ -591,14 +605,16 @@ fn evaluate_code_det_short(blocks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 		return TemplateProposal{}
 	}
 	prev_blk := decompose_template_block(blocks[blocks.len - 2], dmap)
-	if prev_blk.skeleton != last_blk.skeleton || prev_blk.vals.len != last_blk.vals.len
+	if !skeletons_match_ws_tolerant(prev_blk.skeleton, last_blk.skeleton, dmap)
+		|| prev_blk.vals.len != last_blk.vals.len
 		|| prev_blk.float_vals.len != last_blk.float_vals.len
 		|| prev_blk.hex_runs.len != last_blk.hex_runs.len {
 		return TemplateProposal{}
 	}
 	if blocks.len >= 3 {
 		prev2_blk := decompose_template_block(blocks[blocks.len - 3], dmap)
-		if prev2_blk.skeleton == last_blk.skeleton && prev2_blk.vals.len == last_blk.vals.len
+		if skeletons_match_ws_tolerant(prev2_blk.skeleton, last_blk.skeleton, dmap)
+			&& prev2_blk.vals.len == last_blk.vals.len
 			&& prev2_blk.float_vals.len == last_blk.float_vals.len
 			&& prev2_blk.hex_runs.len == last_blk.hex_runs.len {
 			return TemplateProposal{}

@@ -61,8 +61,121 @@ __device__ __forceinline__ bool is_better_cand(float va, int32_t ia, float vb, i
     return (va > vb) || (va == vb && ia < ib);
 }
 
-constexpr float kDFlash2SiblingMinProb = 0.15f;
+// Merge two descending-sorted 32-element sequences into the exact descending Top-32.
+// Lane l holds A[l] in (v, idx) and B[31 - l] in (other_v, other_idx).
+__device__ __forceinline__ void warp_bitonic_merge_top32(
+    float& v, int32_t& idx, float other_v, int32_t other_idx)
+{
+    if (is_better_cand(other_v, other_idx, v, idx)) {
+        v = other_v;
+        idx = other_idx;
+    }
+    const int lane = (int)(threadIdx.x & 31);
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const float pv = __shfl_xor_sync(0xFFFFFFFFu, v, stride);
+        const int32_t pi = __shfl_xor_sync(0xFFFFFFFFu, idx, stride);
+        const bool is_lo = ((lane & stride) == 0);
+        const bool other_better = is_better_cand(pv, pi, v, idx);
+        if (is_lo ? other_better : (!other_better && (pv != v || pi != idx))) {
+            v = pv;
+            idx = pi;
+        }
+    }
+}
+
+constexpr int   kDFlash2MaxSharedRank   = 512;
+constexpr float kDFlash2SiblingMinProb  = 0.15f;
 constexpr int   kDFlash2SiblingMaxDepth = 4;
+
+__device__ __forceinline__ void load_hp_shared(
+    const __nv_bfloat16* __restrict__ h_row,
+    const __nv_bfloat16* __restrict__ pred_row,
+    int selector_rank,
+    float* s_hp)
+{
+    const int tid = (int)threadIdx.x;
+    const bool aligned8 =
+        ((reinterpret_cast<uintptr_t>(h_row) & 7u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(pred_row) & 7u) == 0u) &&
+        ((selector_rank & 3) == 0);
+    if (aligned8) {
+        const uint2* h4 = reinterpret_cast<const uint2*>(h_row);
+        const uint2* p4 = reinterpret_cast<const uint2*>(pred_row);
+        const int n4 = selector_rank >> 2;
+        for (int q = tid; q < n4; q += kDFlash2BlockThreads) {
+            const uint2 hr = h4[q];
+            const uint2 pr = p4[q];
+            const float2 hf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hr.x));
+            const float2 hf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&hr.y));
+            const float2 pf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pr.x));
+            const float2 pf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pr.y));
+            const int r = q << 2;
+            s_hp[r + 0] = hf0.x * pf0.x;
+            s_hp[r + 1] = hf0.y * pf0.y;
+            s_hp[r + 2] = hf1.x * pf1.x;
+            s_hp[r + 3] = hf1.y * pf1.y;
+        }
+    } else {
+        for (int r = tid; r < selector_rank; r += kDFlash2BlockThreads) {
+            s_hp[r] = bf16_to_f32(h_row[r]) * bf16_to_f32(pred_row[r]);
+        }
+    }
+}
+
+__device__ __forceinline__ void score_candidates_warp_parallel(
+    bool use_cb,
+    bool use_shp,
+    const __nv_bfloat16* __restrict__ h_row,
+    const __nv_bfloat16* __restrict__ pred_row,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    const float* s_hp,
+    const float* s_vals,
+    const int32_t* s_idxs,
+    int eff_k,
+    int full_vocab_size,
+    int selector_rank,
+    float* s_adj_logit)
+{
+    constexpr int kNumWarps = kDFlash2BlockThreads / 32;
+    const int lane = (int)(threadIdx.x & 31);
+    const int warp = (int)(threadIdx.x >> 5);
+    const bool rank_div4 = ((selector_rank & 3) == 0);
+
+    for (int i = warp; i < eff_k; i += kNumWarps) {
+        const int32_t cand = s_idxs[i];
+        float delta = 0.0f;
+        if (use_cb && cand >= 0 && cand < full_vocab_size) {
+            const __nv_bfloat16* succ_row = succ_cb + (int64_t)cand * (int64_t)selector_rank;
+            float part = 0.0f;
+            if (use_shp && rank_div4 && ((reinterpret_cast<uintptr_t>(succ_row) & 7u) == 0u)) {
+                const uint2* s4 = reinterpret_cast<const uint2*>(succ_row);
+                const int n4 = selector_rank >> 2;
+                for (int q = lane; q < n4; q += 32) {
+                    const uint2 sr = s4[q];
+                    const float2 sf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sr.x));
+                    const float2 sf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sr.y));
+                    const int r = q << 2;
+                    part = fmaf(s_hp[r + 0], sf0.x, part);
+                    part = fmaf(s_hp[r + 1], sf0.y, part);
+                    part = fmaf(s_hp[r + 2], sf1.x, part);
+                    part = fmaf(s_hp[r + 3], sf1.y, part);
+                }
+            } else {
+                for (int r = lane; r < selector_rank; r += 32) {
+                    const float hp = use_shp
+                        ? s_hp[r]
+                        : (bf16_to_f32(h_row[r]) * bf16_to_f32(pred_row[r]));
+                    part = fmaf(hp, bf16_to_f32(succ_row[r]), part);
+                }
+            }
+            delta = warp_reduce_sum(part);
+        }
+        if (lane == 0) {
+            s_adj_logit[i] = (cand >= 0 && cand < full_vocab_size) ? (s_vals[i] + delta) : -INFINITY;
+        }
+    }
+}
 
 // ============================================================================
 // 1. Two-stage GPU-wide parallel chain candidate selector (FP16 / FP32 logits)
@@ -78,6 +191,8 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
     int has_root_row)
 {
     constexpr int kNumWarps = kDFlash2BlockThreads / 32;
+    es_internal::es_pdl_wait();
+
     const int chunk = (int)blockIdx.x;
     const int p_idx = (int)blockIdx.y;
     const int b     = (int)blockIdx.z;
@@ -85,32 +200,6 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
     const int lane  = tid & 31;
     const int warp  = tid >> 5;
     const int n_draft = block_size - 1;
-    if (b >= bsz || p_idx >= n_draft || chunk >= kDFlash2SelectChunks) {
-        return;
-    }
-
-    const int eff_k = (top_k < vocab_size) ? top_k : vocab_size;
-    const int chunk_len = (vocab_size + kDFlash2SelectChunks - 1) / kDFlash2SelectChunks;
-    const int v_start = chunk * chunk_len;
-    const int v_end_raw = v_start + chunk_len;
-    const int v_end = (v_end_raw < vocab_size) ? v_end_raw : vocab_size;
-
-    DFlash2ChunkTopK* out_c = scratch +
-        (((int64_t)b * (int64_t)n_draft + (int64_t)p_idx) * (int64_t)kDFlash2SelectChunks + (int64_t)chunk);
-
-    if (v_start >= v_end) {
-        if (tid < eff_k) {
-            out_c->vals[tid] = -INFINITY;
-            out_c->idxs[tid] = INT32_MAX;
-        }
-        if (tid == 0) {
-            out_c->tail_m = -INFINITY;
-            out_c->tail_sum1 = 0.0f;
-            out_c->tail_sum2 = 0.0f;
-            out_c->count = 0;
-        }
-        return;
-    }
 
     __shared__ float   s_wval[kNumWarps][kDFlash2MaxTopK];
     __shared__ int32_t s_widx[kNumWarps][kDFlash2MaxTopK];
@@ -119,285 +208,272 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
     __shared__ float   s_reduce[kNumWarps];
     __shared__ int32_t s_valid_cnt;
 
-    const int64_t row_idx = has_root_row
-        ? ((int64_t)b * (int64_t)block_size + (int64_t)(p_idx + 1))
-        : ((int64_t)b * (int64_t)n_draft + (int64_t)p_idx);
-    const T* row_logits = logits + row_idx * (int64_t)vocab_size;
+    if (b < bsz && p_idx < n_draft && chunk < kDFlash2SelectChunks) {
+        const int eff_k = (top_k < vocab_size) ? top_k : vocab_size;
+        const int chunk_len = (vocab_size + kDFlash2SelectChunks - 1) / kDFlash2SelectChunks;
+        const int v_start = chunk * chunk_len;
+        const int v_end_raw = v_start + chunk_len;
+        const int v_end = (v_end_raw < vocab_size) ? v_end_raw : vocab_size;
 
-    if (lane < eff_k) {
-        s_wval[warp][lane] = -INFINITY;
-        s_widx[warp][lane] = INT32_MAX;
-    }
-    __syncwarp();
+        DFlash2ChunkTopK* out_c = scratch +
+            (((int64_t)b * (int64_t)n_draft + (int64_t)p_idx) * (int64_t)kDFlash2SelectChunks + (int64_t)chunk);
 
-    float warp_kth_val = -INFINITY;
-    int32_t warp_kth_idx = INT32_MAX;
+        if (v_start >= v_end) {
+            if (tid < eff_k) {
+                out_c->vals[tid] = -INFINITY;
+                out_c->idxs[tid] = INT32_MAX;
+            }
+            if (tid == 0) {
+                out_c->tail_m = -INFINITY;
+                out_c->tail_sum1 = 0.0f;
+                out_c->tail_sum2 = 0.0f;
+                out_c->count = 0;
+            }
+        } else {
+            const int64_t row_idx = has_root_row
+                ? ((int64_t)b * (int64_t)block_size + (int64_t)(p_idx + 1))
+                : ((int64_t)b * (int64_t)n_draft + (int64_t)p_idx);
+            const T* row_logits = logits + row_idx * (int64_t)vocab_size;
 
-    const int slice_len = v_end - v_start;
-    const int iter_end = ((slice_len + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
-    for (int off = tid; off < iter_end; off += kDFlash2BlockThreads) {
-        const int v = v_start + off;
-        const bool valid = (off < slice_len);
-        const float raw_val = valid ? load_logit_f32(row_logits, v) : -INFINITY;
-        const bool ok = valid && isfinite(raw_val);
-        const float val = ok ? raw_val : -INFINITY;
-        const bool beat = ok && is_better_cand(val, v, warp_kth_val, warp_kth_idx);
-        unsigned mask = __ballot_sync(0xFFFFFFFFu, beat);
-        while (mask != 0u) {
-            const int src_lane = __ffs((int)mask) - 1;
-            mask &= (mask - 1u);
-            const float cv = __shfl_sync(0xFFFFFFFFu, val, src_lane);
-            const int32_t ci = __shfl_sync(0xFFFFFFFFu, v, src_lane);
-            if (lane == 0 && is_better_cand(cv, ci, s_wval[warp][eff_k - 1], s_widx[warp][eff_k - 1])) {
-                int ins = eff_k - 1;
-                while (ins > 0 && is_better_cand(cv, ci, s_wval[warp][ins - 1], s_widx[warp][ins - 1])) {
-                    s_wval[warp][ins] = s_wval[warp][ins - 1];
-                    s_widx[warp][ins] = s_widx[warp][ins - 1];
-                    --ins;
-                }
-                s_wval[warp][ins] = cv;
-                s_widx[warp][ins] = ci;
+            if (lane < eff_k) {
+                s_wval[warp][lane] = -INFINITY;
+                s_widx[warp][lane] = INT32_MAX;
             }
             __syncwarp();
-            warp_kth_val = s_wval[warp][eff_k - 1];
-            warp_kth_idx = s_widx[warp][eff_k - 1];
-        }
-    }
-    __syncthreads();
 
-    if (tid == 0) {
-        for (int i = 0; i < eff_k; ++i) {
-            s_topk_val[i] = -INFINITY;
-            s_topk_idx[i] = INT32_MAX;
-        }
-        for (int w = 0; w < kNumWarps; ++w) {
-            for (int j = 0; j < eff_k; ++j) {
-                const float cv = s_wval[w][j];
-                const int32_t ci = s_widx[w][j];
-                if (ci == INT32_MAX) break;
-                if (is_better_cand(cv, ci, s_topk_val[eff_k - 1], s_topk_idx[eff_k - 1])) {
-                    int ins = eff_k - 1;
-                    while (ins > 0 && is_better_cand(cv, ci, s_topk_val[ins - 1], s_topk_idx[ins - 1])) {
-                        s_topk_val[ins] = s_topk_val[ins - 1];
-                        s_topk_idx[ins] = s_topk_idx[ins - 1];
-                        --ins;
+            float warp_kth_val = -INFINITY;
+            int32_t warp_kth_idx = INT32_MAX;
+
+            const int slice_len = v_end - v_start;
+            const int iter_end = ((slice_len + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
+            for (int off = tid; off < iter_end; off += kDFlash2BlockThreads) {
+                const int v = v_start + off;
+                const bool valid = (off < slice_len);
+                const float raw_val = valid ? load_logit_f32(row_logits, v) : -INFINITY;
+                const bool ok = valid && isfinite(raw_val);
+                const float val = ok ? raw_val : -INFINITY;
+                const bool beat = ok && is_better_cand(val, v, warp_kth_val, warp_kth_idx);
+                unsigned mask = __ballot_sync(0xFFFFFFFFu, beat);
+                while (mask != 0u) {
+                    const int src_lane = __ffs((int)mask) - 1;
+                    mask &= (mask - 1u);
+                    const float cv = __shfl_sync(0xFFFFFFFFu, val, src_lane);
+                    const int32_t ci = __shfl_sync(0xFFFFFFFFu, v, src_lane);
+                    if (lane == 0 && is_better_cand(cv, ci, s_wval[warp][eff_k - 1], s_widx[warp][eff_k - 1])) {
+                        int ins = eff_k - 1;
+                        while (ins > 0 && is_better_cand(cv, ci, s_wval[warp][ins - 1], s_widx[warp][ins - 1])) {
+                            s_wval[warp][ins] = s_wval[warp][ins - 1];
+                            s_widx[warp][ins] = s_widx[warp][ins - 1];
+                            --ins;
+                        }
+                        s_wval[warp][ins] = cv;
+                        s_widx[warp][ins] = ci;
                     }
-                    s_topk_val[ins] = cv;
-                    s_topk_idx[ins] = ci;
+                    __syncwarp();
+                    warp_kth_val = s_wval[warp][eff_k - 1];
+                    warp_kth_idx = s_widx[warp][eff_k - 1];
                 }
             }
-        }
-        int32_t cnt = 0;
-        for (int i = 0; i < eff_k; ++i) {
-            if (s_topk_idx[i] != INT32_MAX) {
-                ++cnt;
-            } else {
-                break;
-            }
-        }
-        s_valid_cnt = cnt;
-    }
-    __syncthreads();
+            __syncthreads();
 
-    const int local_cnt = (int)s_valid_cnt;
-    const float kth_val = (local_cnt == eff_k) ? s_topk_val[eff_k - 1] : -INFINITY;
-    float t_max = -INFINITY;
-    float t_sum1 = 0.0f;
-    float t_sum2 = 0.0f;
-
-    if (local_cnt == eff_k) {
-        for (int v = v_start + tid; v < v_end; v += kDFlash2BlockThreads) {
-            const float raw_val = load_logit_f32(row_logits, v);
-            if (!isfinite(raw_val)) continue;
-            const float val = raw_val;
-            bool in_topk = false;
-            if (val >= kth_val) {
-                for (int i = 0; i < local_cnt; ++i) {
-                    if (s_topk_idx[i] == v) {
-                        in_topk = true;
+            if (tid == 0) {
+                for (int i = 0; i < eff_k; ++i) {
+                    s_topk_val[i] = -INFINITY;
+                    s_topk_idx[i] = INT32_MAX;
+                }
+                for (int w = 0; w < kNumWarps; ++w) {
+                    for (int j = 0; j < eff_k; ++j) {
+                        const float cv = s_wval[w][j];
+                        const int32_t ci = s_widx[w][j];
+                        if (ci == INT32_MAX) break;
+                        if (is_better_cand(cv, ci, s_topk_val[eff_k - 1], s_topk_idx[eff_k - 1])) {
+                            int ins = eff_k - 1;
+                            while (ins > 0 && is_better_cand(cv, ci, s_topk_val[ins - 1], s_topk_idx[ins - 1])) {
+                                s_topk_val[ins] = s_topk_val[ins - 1];
+                                s_topk_idx[ins] = s_topk_idx[ins - 1];
+                                --ins;
+                            }
+                            s_topk_val[ins] = cv;
+                            s_topk_idx[ins] = ci;
+                        }
+                    }
+                }
+                int32_t cnt = 0;
+                for (int i = 0; i < eff_k; ++i) {
+                    if (s_topk_idx[i] != INT32_MAX) {
+                        ++cnt;
+                    } else {
                         break;
                     }
                 }
+                s_valid_cnt = cnt;
             }
-            if (!in_topk) {
-                if (val > t_max) {
-                    const float sc = (t_max == -INFINITY) ? 0.0f : expf(t_max - val);
-                    t_sum1 = t_sum1 * sc + 1.0f;
-                    t_sum2 = t_sum2 * (sc * sc) + 1.0f;
-                    t_max = val;
-                } else if (t_max != -INFINITY) {
-                    const float e = expf(val - t_max);
-                    t_sum1 += e;
-                    t_sum2 += e * e;
+            __syncthreads();
+
+            const int local_cnt = (int)s_valid_cnt;
+            const float kth_val = (local_cnt == eff_k) ? s_topk_val[eff_k - 1] : -INFINITY;
+            float t_max = -INFINITY;
+            float t_sum1 = 0.0f;
+            float t_sum2 = 0.0f;
+
+            if (local_cnt == eff_k) {
+                for (int v = v_start + tid; v < v_end; v += kDFlash2BlockThreads) {
+                    const float raw_val = load_logit_f32(row_logits, v);
+                    if (!isfinite(raw_val)) continue;
+                    const float val = raw_val;
+                    bool in_topk = false;
+                    if (val >= kth_val) {
+                        for (int i = 0; i < local_cnt; ++i) {
+                            if (s_topk_idx[i] == v) {
+                                in_topk = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!in_topk) {
+                        if (val > t_max) {
+                            const float sc = (t_max == -INFINITY) ? 0.0f : expf(t_max - val);
+                            t_sum1 = t_sum1 * sc + 1.0f;
+                            t_sum2 = t_sum2 * (sc * sc) + 1.0f;
+                            t_max = val;
+                        } else if (t_max != -INFINITY) {
+                            const float e = expf(val - t_max);
+                            t_sum1 += e;
+                            t_sum2 += e * e;
+                        }
+                    }
                 }
+            }
+
+            const float chunk_m_tail = block_reduce_max<kNumWarps>(t_max, s_reduce);
+            float scaled_sum1 = 0.0f;
+            float scaled_sum2 = 0.0f;
+            if (t_max != -INFINITY && chunk_m_tail != -INFINITY) {
+                const float sc = expf(t_max - chunk_m_tail);
+                scaled_sum1 = t_sum1 * sc;
+                scaled_sum2 = t_sum2 * (sc * sc);
+            }
+            const float chunk_sum1 = block_reduce_sum<kNumWarps>(scaled_sum1, s_reduce);
+            const float chunk_sum2 = block_reduce_sum<kNumWarps>(scaled_sum2, s_reduce);
+
+            if (tid < eff_k) {
+                out_c->vals[tid] = s_topk_val[tid];
+                out_c->idxs[tid] = s_topk_idx[tid];
+            }
+            if (tid == 0) {
+                out_c->tail_m = chunk_m_tail;
+                out_c->tail_sum1 = chunk_sum1;
+                out_c->tail_sum2 = chunk_sum2;
+                out_c->count = local_cnt;
             }
         }
     }
 
-    const float chunk_m_tail = block_reduce_max<kNumWarps>(t_max, s_reduce);
-    float scaled_sum1 = 0.0f;
-    float scaled_sum2 = 0.0f;
-    if (t_max != -INFINITY && chunk_m_tail != -INFINITY) {
-        const float sc = expf(t_max - chunk_m_tail);
-        scaled_sum1 = t_sum1 * sc;
-        scaled_sum2 = t_sum2 * (sc * sc);
-    }
-    const float chunk_sum1 = block_reduce_sum<kNumWarps>(scaled_sum1, s_reduce);
-    const float chunk_sum2 = block_reduce_sum<kNumWarps>(scaled_sum2, s_reduce);
-
-    if (tid < eff_k) {
-        out_c->vals[tid] = s_topk_val[tid];
-        out_c->idxs[tid] = s_topk_idx[tid];
-    }
-    if (tid == 0) {
-        out_c->tail_m = chunk_m_tail;
-        out_c->tail_sum1 = chunk_sum1;
-        out_c->tail_sum2 = chunk_sum2;
-        out_c->count = local_cnt;
-    }
+    es_internal::es_pdl_trigger();
 }
 
-__global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_stage2_kernel(
-    const DFlash2ChunkTopK* __restrict__ scratch,
-    const __nv_bfloat16* __restrict__ proj_hidden,
-    const __nv_bfloat16* __restrict__ pred_cb,
-    const __nv_bfloat16* __restrict__ succ_cb,
-    const int32_t* __restrict__ root_tokens,
+// Parallel Stage-2a: merges all 32 chunk Top-K lists and exact tail stats for every
+// (b, p_idx) position concurrently using warp-level bitonic Top-32 merge networks,
+// then writes the vocab-mapped merged Top-K + tail triple into chunks[0].
+__global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_merge_stage2a_kernel(
+    DFlash2ChunkTopK* __restrict__ scratch,
     const int32_t* __restrict__ vocab_map,
-    int32_t* __restrict__ out_tokens,
-    float* __restrict__ out_probs,
-    float* __restrict__ out_sum_sq,
     int bsz,
     int block_size,
     int short_vocab_size,
-    int full_vocab_size,
-    int selector_rank,
     int top_k)
 {
+    static_assert(kDFlash2SelectChunks == 32, "Stage-2a expects 32 chunks");
+    static_assert(kDFlash2BlockThreads == 256, "Stage-2a expects 256 threads (8 warps)");
     constexpr int kNumWarps = kDFlash2BlockThreads / 32;
-    const int b    = (int)blockIdx.x;
-    const int tid  = (int)threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    if (b >= bsz) {
-        return;
-    }
 
-    __shared__ float   s_wval[kNumWarps][kDFlash2MaxTopK];
-    __shared__ int32_t s_widx[kNumWarps][kDFlash2MaxTopK];
+    es_internal::es_pdl_wait();
+
+    const int p_idx   = (int)blockIdx.x;
+    const int b       = (int)blockIdx.y;
+    const int tid     = (int)threadIdx.x;
+    const int lane    = tid & 31;
+    const int warp    = tid >> 5;
+    const int n_draft = block_size - 1;
+
+    __shared__ float   s_wval[kNumWarps][32];
+    __shared__ int32_t s_widx[kNumWarps][32];
     __shared__ float   s_topk_val[kDFlash2MaxTopK];
     __shared__ int32_t s_topk_idx[kDFlash2MaxTopK];
-    __shared__ float   s_adj_logit[kDFlash2MaxTopK];
     __shared__ float   s_reduce[kNumWarps];
-    __shared__ float   s_tail_lse;
-    __shared__ float   s_tail_m;
-    __shared__ float   s_tail_sum2;
-    __shared__ int32_t s_prev_tok;
     __shared__ int32_t s_global_cnt;
 
-    const int eff_k = (top_k < short_vocab_size) ? top_k : short_vocab_size;
-    const int n_draft = block_size - 1;
-    const int total_cands = kDFlash2SelectChunks * eff_k;
-    const int iter_end = ((total_cands + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
+    if (b < bsz && p_idx < n_draft) {
+        const int eff_k = (top_k < short_vocab_size) ? top_k : short_vocab_size;
+        const int total_cands = kDFlash2SelectChunks * eff_k;
+        const int rev_lane = 31 - lane;
 
-    if (tid == 0) {
-        s_prev_tok = root_tokens[b];
-    }
-    __syncthreads();
-
-    for (int pos = 1; pos < block_size; ++pos) {
-        const int p_idx = pos - 1;
-        const DFlash2ChunkTopK* chunks = scratch +
+        DFlash2ChunkTopK* chunks = scratch +
             ((int64_t)b * (int64_t)n_draft + (int64_t)p_idx) * (int64_t)kDFlash2SelectChunks;
 
-        // 1. Merge kDFlash2SelectChunks * eff_k chunk candidates into exact global Top-K
-        if (lane < eff_k) {
-            s_wval[warp][lane] = -INFINITY;
-            s_widx[warp][lane] = INT32_MAX;
+        // 1. Each of the 8 warps merges 4 sorted chunks via 32-lane bitonic Top-32 merge
+        const int c0 = warp * 4;
+        float v = -INFINITY;
+        int32_t idx = INT32_MAX;
+        if (lane < chunks[c0].count) {
+            const float rv = chunks[c0].vals[lane];
+            const int32_t ri = chunks[c0].idxs[lane];
+            if (ri != INT32_MAX && isfinite(rv)) {
+                v = rv;
+                idx = ri;
+            }
         }
-        __syncwarp();
-
-        float warp_kth_val = -INFINITY;
-        int32_t warp_kth_idx = INT32_MAX;
-
-        for (int flat = tid; flat < iter_end; flat += kDFlash2BlockThreads) {
-            bool ok = false;
-            float val = -INFINITY;
-            int32_t tok = INT32_MAX;
-            if (flat < total_cands) {
-                const int c = flat / eff_k;
-                const int j = flat - c * eff_k;
-                if (j < chunks[c].count) {
-                    const float rv = chunks[c].vals[j];
-                    const int32_t ri = chunks[c].idxs[j];
-                    if (ri != INT32_MAX && isfinite(rv)) {
-                        ok = true;
-                        val = rv;
-                        tok = ri;
-                    }
+        #pragma unroll
+        for (int k = 1; k < 4; ++k) {
+            const int ck = c0 + k;
+            float ov = -INFINITY;
+            int32_t oi = INT32_MAX;
+            if (rev_lane < chunks[ck].count) {
+                const float rv = chunks[ck].vals[rev_lane];
+                const int32_t ri = chunks[ck].idxs[rev_lane];
+                if (ri != INT32_MAX && isfinite(rv)) {
+                    ov = rv;
+                    oi = ri;
                 }
             }
-            const bool beat = ok && is_better_cand(val, tok, warp_kth_val, warp_kth_idx);
-            unsigned mask = __ballot_sync(0xFFFFFFFFu, beat);
-            while (mask != 0u) {
-                const int src_lane = __ffs((int)mask) - 1;
-                mask &= (mask - 1u);
-                const float cv = __shfl_sync(0xFFFFFFFFu, val, src_lane);
-                const int32_t ci = __shfl_sync(0xFFFFFFFFu, tok, src_lane);
-                if (lane == 0 && is_better_cand(cv, ci, s_wval[warp][eff_k - 1], s_widx[warp][eff_k - 1])) {
-                    int ins = eff_k - 1;
-                    while (ins > 0 && is_better_cand(cv, ci, s_wval[warp][ins - 1], s_widx[warp][ins - 1])) {
-                        s_wval[warp][ins] = s_wval[warp][ins - 1];
-                        s_widx[warp][ins] = s_widx[warp][ins - 1];
-                        --ins;
-                    }
-                    s_wval[warp][ins] = cv;
-                    s_widx[warp][ins] = ci;
-                }
-                __syncwarp();
-                warp_kth_val = s_wval[warp][eff_k - 1];
-                warp_kth_idx = s_widx[warp][eff_k - 1];
+            warp_bitonic_merge_top32(v, idx, ov, oi);
+        }
+        s_wval[warp][lane] = v;
+        s_widx[warp][lane] = idx;
+        __syncthreads();
+
+        // 2. Tree-reduce 8 warp Top-32 lists -> exact global Top-K in 3 bitonic rounds
+        if (warp < 4) {
+            warp_bitonic_merge_top32(v, idx, s_wval[warp + 4][rev_lane], s_widx[warp + 4][rev_lane]);
+            s_wval[warp][lane] = v;
+            s_widx[warp][lane] = idx;
+        }
+        __syncthreads();
+
+        if (warp < 2) {
+            warp_bitonic_merge_top32(v, idx, s_wval[warp + 2][rev_lane], s_widx[warp + 2][rev_lane]);
+            s_wval[warp][lane] = v;
+            s_widx[warp][lane] = idx;
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            warp_bitonic_merge_top32(v, idx, s_wval[1][rev_lane], s_widx[1][rev_lane]);
+            if (lane < eff_k) {
+                s_topk_val[lane] = v;
+                s_topk_idx[lane] = idx;
+            }
+            const unsigned valid_mask = __ballot_sync(0xFFFFFFFFu, lane < eff_k && idx != INT32_MAX);
+            if (lane == 0) {
+                s_global_cnt = __popc(valid_mask);
             }
         }
         __syncthreads();
 
-        if (tid == 0) {
-            for (int i = 0; i < eff_k; ++i) {
-                s_topk_val[i] = -INFINITY;
-                s_topk_idx[i] = INT32_MAX;
-            }
-            for (int w = 0; w < kNumWarps; ++w) {
-                for (int j = 0; j < eff_k; ++j) {
-                    const float cv = s_wval[w][j];
-                    const int32_t ci = s_widx[w][j];
-                    if (ci == INT32_MAX) break;
-                    if (is_better_cand(cv, ci, s_topk_val[eff_k - 1], s_topk_idx[eff_k - 1])) {
-                        int ins = eff_k - 1;
-                        while (ins > 0 && is_better_cand(cv, ci, s_topk_val[ins - 1], s_topk_idx[ins - 1])) {
-                            s_topk_val[ins] = s_topk_val[ins - 1];
-                            s_topk_idx[ins] = s_topk_idx[ins - 1];
-                            --ins;
-                        }
-                        s_topk_val[ins] = cv;
-                        s_topk_idx[ins] = ci;
-                    }
-                }
-            }
-            int32_t gcnt = 0;
-            for (int i = 0; i < eff_k; ++i) {
-                if (s_topk_idx[i] != INT32_MAX) {
-                    ++gcnt;
-                } else {
-                    break;
-                }
-            }
-            s_global_cnt = gcnt;
-        }
-        __syncthreads();
-
-        // 2. Fold all non-selected chunk candidates + chunk tail triples into exact global tail
+        // 3. Fold all non-selected chunk candidates + chunk tail triples into exact global tail
         const int global_cnt = (int)s_global_cnt;
-        const float global_kth = (global_cnt == eff_k) ? s_topk_val[eff_k - 1] : -INFINITY;
+        const float global_kth_val = (global_cnt == eff_k) ? s_topk_val[eff_k - 1] : -INFINITY;
+        const int32_t global_kth_idx = (global_cnt == eff_k) ? s_topk_idx[eff_k - 1] : INT32_MAX;
         float t_max = -INFINITY;
         float t_sum1 = 0.0f;
         float t_sum2 = 0.0f;
@@ -410,16 +486,9 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
                 const float val = chunks[c].vals[j];
                 const int32_t tok = chunks[c].idxs[j];
                 if (tok == INT32_MAX || !isfinite(val)) continue;
-                bool in_global = false;
-                if (val >= global_kth) {
-                    for (int i = 0; i < global_cnt; ++i) {
-                        if (s_topk_idx[i] == tok) {
-                            in_global = true;
-                            break;
-                        }
-                    }
-                }
-                if (!in_global) {
+                // Chunks partition [0, vocab_size) disjointly, so a candidate is in the tail
+                // iff it is strictly worse than the eff_k-th global element under is_better_cand.
+                if (is_better_cand(global_kth_val, global_kth_idx, val, tok)) {
                     if (val > t_max) {
                         const float sc = (t_max == -INFINITY) ? 0.0f : expf(t_max - val);
                         t_sum1 = t_sum1 * sc + 1.0f;
@@ -467,25 +536,79 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
         const float total_tail_sum1 = block_reduce_sum<kNumWarps>(scaled_sum1, s_reduce);
         const float total_tail_sum2 = block_reduce_sum<kNumWarps>(scaled_sum2, s_reduce);
 
-        if (tid == 0) {
-            s_tail_m = global_m_tail;
-            s_tail_sum2 = total_tail_sum2;
-            s_tail_lse = (total_tail_sum1 > 0.0f && global_m_tail != -INFINITY)
-                             ? (global_m_tail + logf(total_tail_sum1))
-                             : -INFINITY;
-            if (vocab_map != nullptr) {
-                for (int i = 0; i < eff_k; ++i) {
-                    const int32_t c = s_topk_idx[i];
-                    s_topk_idx[i] = (c >= 0 && c < short_vocab_size) ? vocab_map[c] : INT32_MAX;
-                }
-            }
+        // All reads from chunks[0..31] completed before block_reduce_sum's trailing __syncthreads().
+        if (tid < eff_k) {
+            chunks[0].vals[tid] = s_topk_val[tid];
+            const int32_t c = s_topk_idx[tid];
+            chunks[0].idxs[tid] = (vocab_map != nullptr)
+                ? ((c >= 0 && c < short_vocab_size) ? vocab_map[c] : INT32_MAX)
+                : c;
         }
-        __syncthreads();
+        if (tid == 0) {
+            chunks[0].tail_m = global_m_tail;
+            chunks[0].tail_sum1 = total_tail_sum1;
+            chunks[0].tail_sum2 = total_tail_sum2;
+            chunks[0].count = global_cnt;
+        }
+    }
 
-        // 3. Apply rank-R codebook dot-product and exact softmax
+    es_internal::es_pdl_trigger();
+}
+
+__global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_chain_stage2_kernel(
+    const DFlash2ChunkTopK* __restrict__ scratch,
+    const __nv_bfloat16* __restrict__ proj_hidden,
+    const __nv_bfloat16* __restrict__ pred_cb,
+    const __nv_bfloat16* __restrict__ succ_cb,
+    const int32_t* __restrict__ root_tokens,
+    int32_t* __restrict__ out_tokens,
+    float* __restrict__ out_probs,
+    float* __restrict__ out_sum_sq,
+    int bsz,
+    int block_size,
+    int short_vocab_size,
+    int full_vocab_size,
+    int selector_rank,
+    int top_k)
+{
+    es_internal::es_pdl_wait();
+
+    const int b    = (int)blockIdx.x;
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (b >= bsz) {
+        return;
+    }
+
+    __shared__ float   s_hp[kDFlash2MaxSharedRank];
+    __shared__ float   s_topk_val[kDFlash2MaxTopK];
+    __shared__ int32_t s_topk_idx[kDFlash2MaxTopK];
+    __shared__ float   s_adj_logit[kDFlash2MaxTopK];
+    __shared__ int32_t s_prev_tok;
+
+    const int eff_k = (top_k < short_vocab_size) ? top_k : short_vocab_size;
+    const int n_draft = block_size - 1;
+
+    if (tid == 0) {
+        s_prev_tok = root_tokens[b];
+    }
+    __syncthreads();
+
+    for (int pos = 1; pos < block_size; ++pos) {
+        const int p_idx = pos - 1;
+        const DFlash2ChunkTopK* merged = scratch +
+            ((int64_t)b * (int64_t)n_draft + (int64_t)p_idx) * (int64_t)kDFlash2SelectChunks;
+
+        if (tid < eff_k) {
+            s_topk_val[tid] = merged->vals[tid];
+            s_topk_idx[tid] = merged->idxs[tid];
+        }
+
         const int32_t prev_tok = s_prev_tok;
         const bool use_cb = (proj_hidden != nullptr && pred_cb != nullptr && succ_cb != nullptr &&
                              selector_rank > 0 && prev_tok >= 0 && prev_tok < full_vocab_size);
+        const bool use_shp = use_cb && (selector_rank <= kDFlash2MaxSharedRank);
         const __nv_bfloat16* h_row = use_cb
             ? (proj_hidden + ((int64_t)b * (int64_t)block_size + (int64_t)pos) * (int64_t)selector_rank)
             : nullptr;
@@ -493,63 +616,69 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
             ? (pred_cb + (int64_t)prev_tok * (int64_t)selector_rank)
             : nullptr;
 
-        for (int i = 0; i < eff_k; ++i) {
-            float delta = 0.0f;
-            const int32_t cand = s_topk_idx[i];
-            if (use_cb && cand >= 0 && cand < full_vocab_size) {
-                const __nv_bfloat16* succ_row = succ_cb + (int64_t)cand * (int64_t)selector_rank;
-                float part = 0.0f;
-                for (int r = tid; r < selector_rank; r += kDFlash2BlockThreads) {
-                    part += bf16_to_f32(h_row[r]) * bf16_to_f32(pred_row[r]) * bf16_to_f32(succ_row[r]);
-                }
-                delta = block_reduce_sum<kNumWarps>(part, s_reduce);
-            }
-            if (tid == 0) {
-                s_adj_logit[i] = (cand >= 0 && cand < full_vocab_size) ? (s_topk_val[i] + delta) : -INFINITY;
-            }
+        if (use_shp) {
+            load_hp_shared(h_row, pred_row, selector_rank, s_hp);
         }
         __syncthreads();
 
-        if (tid == 0) {
-            const float tail_lse = s_tail_lse;
-            float m_adj = tail_lse;
-            int best_i = 0;
-            for (int i = 0; i < eff_k; ++i) {
-                if (s_adj_logit[i] > m_adj) {
-                    m_adj = s_adj_logit[i];
-                }
-                if (is_better_cand(s_adj_logit[i], s_topk_idx[i], s_adj_logit[best_i], s_topk_idx[best_i])) {
-                    best_i = i;
+        score_candidates_warp_parallel(
+            use_cb, use_shp, h_row, pred_row, succ_cb, s_hp,
+            s_topk_val, s_topk_idx, eff_k, full_vocab_size, selector_rank, s_adj_logit);
+        __syncthreads();
+
+        // Warp 0 computes exact softmax, argmax (tie-break by smaller token ID), and sum_sq
+        if (warp == 0) {
+            const float tail_m = merged->tail_m;
+            const float tail_s1 = merged->tail_sum1;
+            const float tail_s2 = merged->tail_sum2;
+            const float tail_lse = (tail_s1 > 0.0f && tail_m != -INFINITY)
+                                       ? (tail_m + logf(tail_s1))
+                                       : -INFINITY;
+
+            const float adj = (lane < eff_k) ? s_adj_logit[lane] : -INFINITY;
+            const int32_t tok = (lane < eff_k) ? s_topk_idx[lane] : INT32_MAX;
+
+            float bv = adj;
+            int32_t bt = tok;
+            int bi = (lane < eff_k) ? lane : eff_k;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                const int32_t ot = __shfl_xor_sync(0xFFFFFFFFu, bt, off);
+                const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                if (is_better_cand(ov, ot, bv, bt) || (ov == bv && ot == bt && oi < bi)) {
+                    bv = ov;
+                    bt = ot;
+                    bi = oi;
                 }
             }
+            const int best_i = (bi < eff_k) ? bi : 0;
 
-            float z = (tail_lse != -INFINITY) ? expf(tail_lse - m_adj) : 0.0f;
-            for (int i = 0; i < eff_k; ++i) {
-                z += expf(s_adj_logit[i] - m_adj);
+            const float m_adj = fmaxf(bv, tail_lse);
+            const bool m_fin = isfinite(m_adj);
+            const float e = (lane < eff_k && isfinite(adj) && m_fin) ? expf(adj - m_adj) : 0.0f;
+            float z = warp_reduce_sum(e);
+            if (tail_lse != -INFINITY && m_fin) {
+                z += expf(tail_lse - m_adj);
             }
             const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+            const float p = e * inv_z;
+            float sum_sq = warp_reduce_sum(p * p);
+            const float best_prob = __shfl_sync(0xFFFFFFFFu, p, best_i);
 
-            float sum_sq = 0.0f;
-            float best_prob = 0.0f;
-            for (int i = 0; i < eff_k; ++i) {
-                const float p = expf(s_adj_logit[i] - m_adj) * inv_z;
-                sum_sq += p * p;
-                if (i == best_i) {
-                    best_prob = p;
+            if (lane == 0) {
+                if (tail_m != -INFINITY && tail_s2 > 0.0f && m_fin) {
+                    const float sc = expf(tail_m - m_adj) * inv_z;
+                    sum_sq += tail_s2 * (sc * sc);
                 }
+                const int out_off = b * n_draft + p_idx;
+                const int32_t raw_tok = s_topk_idx[best_i];
+                const int32_t safe_tok = (raw_tok >= 0 && raw_tok < full_vocab_size) ? raw_tok : 0;
+                out_tokens[out_off] = safe_tok;
+                if (out_probs != nullptr)  out_probs[out_off]  = (raw_tok >= 0 && raw_tok < full_vocab_size) ? best_prob : 0.0f;
+                if (out_sum_sq != nullptr) out_sum_sq[out_off] = sum_sq;
+                s_prev_tok = safe_tok;
             }
-            if (s_tail_m != -INFINITY && s_tail_sum2 > 0.0f) {
-                const float sc = expf(s_tail_m - m_adj) * inv_z;
-                sum_sq += s_tail_sum2 * (sc * sc);
-            }
-
-            const int out_off = b * n_draft + p_idx;
-            const int32_t raw_tok = s_topk_idx[best_i];
-            const int32_t safe_tok = (raw_tok >= 0 && raw_tok < full_vocab_size) ? raw_tok : 0;
-            out_tokens[out_off] = safe_tok;
-            if (out_probs != nullptr)  out_probs[out_off]  = (raw_tok >= 0 && raw_tok < full_vocab_size) ? best_prob : 0.0f;
-            if (out_sum_sq != nullptr) out_sum_sq[out_off] = sum_sq;
-            s_prev_tok = safe_tok;
         }
         __syncthreads();
     }
@@ -570,14 +699,15 @@ __device__ __forceinline__ void eval_tree_node_cond_probs(
     const float* s_vals,
     const int32_t* s_idxs,
     float tail_lse,
-    float* s_reduce,
+    float* s_hp,
     float* s_adj_logit,
     float* s_cond_prob)
 {
-    constexpr int kNumWarps = kDFlash2BlockThreads / 32;
-    const int tid = (int)threadIdx.x;
+    const int lane = (int)(threadIdx.x & 31);
+    const int warp = (int)(threadIdx.x >> 5);
     const bool use_cb = (proj_hidden != nullptr && pred_cb != nullptr && succ_cb != nullptr &&
                          selector_rank > 0 && prev_tok >= 0 && prev_tok < full_vocab_size);
+    const bool use_shp = use_cb && (selector_rank <= kDFlash2MaxSharedRank);
     const __nv_bfloat16* h_row = use_cb
         ? (proj_hidden + (int64_t)next_pos * (int64_t)selector_rank)
         : nullptr;
@@ -585,37 +715,28 @@ __device__ __forceinline__ void eval_tree_node_cond_probs(
         ? (pred_cb + (int64_t)prev_tok * (int64_t)selector_rank)
         : nullptr;
 
-    for (int i = 0; i < eff_k; ++i) {
-        float delta = 0.0f;
-        const int32_t cand = s_idxs[i];
-        if (use_cb && cand >= 0 && cand < full_vocab_size) {
-            const __nv_bfloat16* succ_row = succ_cb + (int64_t)cand * (int64_t)selector_rank;
-            float part = 0.0f;
-            for (int r = tid; r < selector_rank; r += kDFlash2BlockThreads) {
-                part += bf16_to_f32(h_row[r]) * bf16_to_f32(pred_row[r]) * bf16_to_f32(succ_row[r]);
-            }
-            delta = block_reduce_sum<kNumWarps>(part, s_reduce);
-        }
-        if (tid == 0) {
-            s_adj_logit[i] = (cand >= 0 && cand < full_vocab_size) ? (s_vals[i] + delta) : -INFINITY;
-        }
+    if (use_shp) {
+        load_hp_shared(h_row, pred_row, selector_rank, s_hp);
     }
     __syncthreads();
 
-    if (tid == 0) {
-        float m_adj = tail_lse;
-        for (int i = 0; i < eff_k; ++i) {
-            if (s_adj_logit[i] > m_adj) {
-                m_adj = s_adj_logit[i];
-            }
-        }
-        float z = (tail_lse != -INFINITY) ? expf(tail_lse - m_adj) : 0.0f;
-        for (int i = 0; i < eff_k; ++i) {
-            z += expf(s_adj_logit[i] - m_adj);
+    score_candidates_warp_parallel(
+        use_cb, use_shp, h_row, pred_row, succ_cb, s_hp,
+        s_vals, s_idxs, eff_k, full_vocab_size, selector_rank, s_adj_logit);
+    __syncthreads();
+
+    if (warp == 0) {
+        const float adj = (lane < eff_k) ? s_adj_logit[lane] : -INFINITY;
+        const float m_adj = fmaxf(warp_reduce_max(adj), tail_lse);
+        const bool m_fin = isfinite(m_adj);
+        const float e = (lane < eff_k && isfinite(adj) && m_fin) ? expf(adj - m_adj) : 0.0f;
+        float z = warp_reduce_sum(e);
+        if (tail_lse != -INFINITY && m_fin) {
+            z += expf(tail_lse - m_adj);
         }
         const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
-        for (int i = 0; i < eff_k; ++i) {
-            s_cond_prob[i] = expf(s_adj_logit[i] - m_adj) * inv_z;
+        if (lane < eff_k) {
+            s_cond_prob[lane] = e * inv_z;
         }
     }
     __syncthreads();
@@ -660,7 +781,6 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
     const __nv_bfloat16* __restrict__ pred_cb,
     const __nv_bfloat16* __restrict__ succ_cb,
     int32_t root_token,
-    const int32_t* __restrict__ vocab_map,
     int32_t* __restrict__ out_tokens,
     int32_t* __restrict__ out_parents,
     float* __restrict__ out_scores,
@@ -673,18 +793,14 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
     int max_nodes,
     int branch_factor)
 {
-    constexpr int kNumWarps = kDFlash2BlockThreads / 32;
-    const int tid  = (int)threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
+    es_internal::es_pdl_wait();
 
-    __shared__ float   s_wval[kNumWarps][kDFlash2MaxTopK];
-    __shared__ int32_t s_widx[kNumWarps][kDFlash2MaxTopK];
+    const int tid  = (int)threadIdx.x;
+
+    __shared__ float   s_hp[kDFlash2MaxSharedRank];
     __shared__ float   s_pos_val[kDFlash2MaxTreeBlock][kDFlash2MaxTopK];
     __shared__ int32_t s_pos_idx[kDFlash2MaxTreeBlock][kDFlash2MaxTopK];
     __shared__ float   s_pos_tail_lse[kDFlash2MaxTreeBlock];
-    __shared__ float   s_reduce[kNumWarps];
-    __shared__ int32_t s_global_cnt;
 
     __shared__ float   s_adj_logit[kDFlash2MaxTopK];
     __shared__ float   s_cond_prob[kDFlash2MaxTopK];
@@ -709,167 +825,22 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
     const int eff_b = (branch_factor < eff_k) ? branch_factor : eff_k;
     const int target_nodes = (max_nodes < kDFlash2MaxTreeNodes) ? max_nodes : kDFlash2MaxTreeNodes;
     const int spine_nodes = (block_size < target_nodes) ? block_size : target_nodes;
-    const int total_cands = kDFlash2SelectChunks * eff_k;
-    const int iter_end = ((total_cands + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
+    const int n_draft = block_size - 1;
 
-    // Step 1: Merge Stage-1 chunk Top-K + exact tail_lse for every draft position 1..block_size-1
-    for (int pos = 1; pos < block_size; ++pos) {
-        const int p_idx = pos - 1;
-        const DFlash2ChunkTopK* chunks = scratch + (int64_t)p_idx * (int64_t)kDFlash2SelectChunks;
-
-        if (lane < eff_k) {
-            s_wval[warp][lane] = -INFINITY;
-            s_widx[warp][lane] = INT32_MAX;
-        }
-        __syncwarp();
-
-        float warp_kth_val = -INFINITY;
-        int32_t warp_kth_idx = INT32_MAX;
-
-        for (int flat = tid; flat < iter_end; flat += kDFlash2BlockThreads) {
-            bool ok = false;
-            float val = -INFINITY;
-            int32_t tok = INT32_MAX;
-            if (flat < total_cands) {
-                const int c = flat / eff_k;
-                const int j = flat - c * eff_k;
-                if (j < chunks[c].count) {
-                    const float rv = chunks[c].vals[j];
-                    const int32_t ri = chunks[c].idxs[j];
-                    if (ri != INT32_MAX && isfinite(rv)) {
-                        ok = true;
-                        val = rv;
-                        tok = ri;
-                    }
-                }
-            }
-            const bool beat = ok && is_better_cand(val, tok, warp_kth_val, warp_kth_idx);
-            unsigned mask = __ballot_sync(0xFFFFFFFFu, beat);
-            while (mask != 0u) {
-                const int src_lane = __ffs((int)mask) - 1;
-                mask &= (mask - 1u);
-                const float cv = __shfl_sync(0xFFFFFFFFu, val, src_lane);
-                const int32_t ci = __shfl_sync(0xFFFFFFFFu, tok, src_lane);
-                if (lane == 0 && is_better_cand(cv, ci, s_wval[warp][eff_k - 1], s_widx[warp][eff_k - 1])) {
-                    int ins = eff_k - 1;
-                    while (ins > 0 && is_better_cand(cv, ci, s_wval[warp][ins - 1], s_widx[warp][ins - 1])) {
-                        s_wval[warp][ins] = s_wval[warp][ins - 1];
-                        s_widx[warp][ins] = s_widx[warp][ins - 1];
-                        --ins;
-                    }
-                    s_wval[warp][ins] = cv;
-                    s_widx[warp][ins] = ci;
-                }
-                __syncwarp();
-                warp_kth_val = s_wval[warp][eff_k - 1];
-                warp_kth_idx = s_widx[warp][eff_k - 1];
-            }
-        }
-        __syncthreads();
-
-        if (tid == 0) {
-            for (int i = 0; i < eff_k; ++i) {
-                s_pos_val[pos][i] = -INFINITY;
-                s_pos_idx[pos][i] = INT32_MAX;
-            }
-            for (int w = 0; w < kNumWarps; ++w) {
-                for (int j = 0; j < eff_k; ++j) {
-                    const float cv = s_wval[w][j];
-                    const int32_t ci = s_widx[w][j];
-                    if (ci == INT32_MAX) break;
-                    if (is_better_cand(cv, ci, s_pos_val[pos][eff_k - 1], s_pos_idx[pos][eff_k - 1])) {
-                        int ins = eff_k - 1;
-                        while (ins > 0 && is_better_cand(cv, ci, s_pos_val[pos][ins - 1], s_pos_idx[pos][ins - 1])) {
-                            s_pos_val[pos][ins] = s_pos_val[pos][ins - 1];
-                            s_pos_idx[pos][ins] = s_pos_idx[pos][ins - 1];
-                            --ins;
-                        }
-                        s_pos_val[pos][ins] = cv;
-                        s_pos_idx[pos][ins] = ci;
-                    }
-                }
-            }
-            int32_t gcnt = 0;
-            for (int i = 0; i < eff_k; ++i) {
-                if (s_pos_idx[pos][i] != INT32_MAX) {
-                    ++gcnt;
-                } else {
-                    break;
-                }
-            }
-            s_global_cnt = gcnt;
-        }
-        __syncthreads();
-
-        const int global_cnt = (int)s_global_cnt;
-        const float global_kth = (global_cnt == eff_k) ? s_pos_val[pos][eff_k - 1] : -INFINITY;
-        float t_max = -INFINITY;
-        float t_sum1 = 0.0f;
-
-        if (global_cnt == eff_k) {
-            for (int flat = tid; flat < total_cands; flat += kDFlash2BlockThreads) {
-                const int c = flat / eff_k;
-                const int j = flat - c * eff_k;
-                if (j >= chunks[c].count) continue;
-                const float val = chunks[c].vals[j];
-                const int32_t tok = chunks[c].idxs[j];
-                if (tok == INT32_MAX || !isfinite(val)) continue;
-                bool in_global = false;
-                if (val >= global_kth) {
-                    for (int i = 0; i < global_cnt; ++i) {
-                        if (s_pos_idx[pos][i] == tok) {
-                            in_global = true;
-                            break;
-                        }
-                    }
-                }
-                if (!in_global) {
-                    if (val > t_max) {
-                        const float sc = (t_max == -INFINITY) ? 0.0f : expf(t_max - val);
-                        t_sum1 = t_sum1 * sc + 1.0f;
-                        t_max = val;
-                    } else if (t_max != -INFINITY) {
-                        t_sum1 += expf(val - t_max);
-                    }
-                }
-            }
-        }
-
-        if (tid < kDFlash2SelectChunks) {
-            const float cm = chunks[tid].tail_m;
-            const float cs1 = chunks[tid].tail_sum1;
-            if (cm != -INFINITY && cs1 > 0.0f) {
-                if (t_max == -INFINITY) {
-                    t_max = cm;
-                    t_sum1 = cs1;
-                } else if (cm > t_max) {
-                    t_sum1 = t_sum1 * expf(t_max - cm) + cs1;
-                    t_max = cm;
-                } else {
-                    t_sum1 += cs1 * expf(cm - t_max);
-                }
-            }
-        }
-
-        const float global_m_tail = block_reduce_max<kNumWarps>(t_max, s_reduce);
-        float scaled_sum1 = 0.0f;
-        if (t_max != -INFINITY && global_m_tail != -INFINITY) {
-            scaled_sum1 = t_sum1 * expf(t_max - global_m_tail);
-        }
-        const float total_tail_sum1 = block_reduce_sum<kNumWarps>(scaled_sum1, s_reduce);
-
-        if (tid == 0) {
-            s_pos_tail_lse[pos] = (total_tail_sum1 > 0.0f && global_m_tail != -INFINITY)
-                                      ? (global_m_tail + logf(total_tail_sum1))
-                                      : -INFINITY;
-            if (vocab_map != nullptr) {
-                for (int i = 0; i < eff_k; ++i) {
-                    const int32_t c = s_pos_idx[pos][i];
-                    s_pos_idx[pos][i] = (c >= 0 && c < short_vocab_size) ? vocab_map[c] : INT32_MAX;
-                }
-            }
-        }
-        __syncthreads();
+    // Step 1: Load Stage-2a merged Top-K + exact tail_lse for every draft position in parallel
+    const int total_pos_k = n_draft * eff_k;
+    for (int flat = tid; flat < total_pos_k; flat += kDFlash2BlockThreads) {
+        const int p_idx = flat / eff_k;
+        const int i = flat - p_idx * eff_k;
+        const DFlash2ChunkTopK* merged = scratch + (int64_t)p_idx * (int64_t)kDFlash2SelectChunks;
+        s_pos_val[p_idx + 1][i] = merged->vals[i];
+        s_pos_idx[p_idx + 1][i] = merged->idxs[i];
+    }
+    if (tid < n_draft) {
+        const DFlash2ChunkTopK* merged = scratch + (int64_t)tid * (int64_t)kDFlash2SelectChunks;
+        const float tm = merged->tail_m;
+        const float ts1 = merged->tail_sum1;
+        s_pos_tail_lse[tid + 1] = (ts1 > 0.0f && tm != -INFINITY) ? (tm + logf(ts1)) : -INFINITY;
     }
 
     // Step 2: Emit root (node 0) and guaranteed greedy depth-(block_size-1) linear spine
@@ -890,7 +861,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
             pos, s_tree_tok[u], full_vocab_size, selector_rank, eff_k,
             proj_hidden, pred_cb, succ_cb,
             s_pos_val[pos], s_pos_idx[pos], s_pos_tail_lse[pos],
-            s_reduce, s_adj_logit, s_cond_prob);
+            s_hp, s_adj_logit, s_cond_prob);
 
         if (tid == 0) {
             int best_i = 0;
@@ -987,7 +958,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
                 next_pos, s_tree_tok[u], full_vocab_size, selector_rank, eff_k,
                 proj_hidden, pred_cb, succ_cb,
                 s_pos_val[next_pos], s_pos_idx[next_pos], s_pos_tail_lse[next_pos],
-                s_reduce, s_adj_logit, s_cond_prob);
+                s_hp, s_adj_logit, s_cond_prob);
 
             if (tid == 0) {
                 uint32_t picked_mask = 0u;
@@ -1016,18 +987,16 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
     }
 
     // Step 4: Write tree outputs (preserves full spine + accepted siblings)
-    if (tid == 0) {
-        const int final_count = s_n_nodes;
-        for (int i = 0; i < final_count; ++i) {
-            out_tokens[i]  = s_tree_tok[i];
-            out_parents[i] = s_tree_par[i];
-            if (out_scores != nullptr) {
-                out_scores[i] = s_tree_scr[i];
-            }
+    const int final_count = s_n_nodes;
+    if (tid < final_count) {
+        out_tokens[tid]  = s_tree_tok[tid];
+        out_parents[tid] = s_tree_par[tid];
+        if (out_scores != nullptr) {
+            out_scores[tid] = s_tree_scr[tid];
         }
-        if (out_count != nullptr) {
-            *out_count = final_count;
-        }
+    }
+    if (tid == 0 && out_count != nullptr) {
+        *out_count = final_count;
     }
 }
 
@@ -1182,24 +1151,34 @@ extern "C" int es_dflash2_select_chain_bf16(
         return (int)cudaErrorMemoryAllocation;
     }
 
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const dim3 block(kDFlash2BlockThreads);
     const dim3 grid1(kDFlash2SelectChunks, n_draft, bsz);
-    dflash2_select_chain_stage1_kernel<float><<<grid1, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    cudaError_t err = es_internal::launch_kernel_pdl(
+        dflash2_select_chain_stage1_kernel<float>, grid1, block, 0, cu_stream,
         logits_f32, scratch, bsz, block_size, vocab_size, top_k, 1);
-    cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         return (int)err;
     }
 
-    const dim3 grid2(bsz);
-    dflash2_select_chain_stage2_kernel<<<grid2, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    const dim3 grid2a(n_draft, bsz);
+    err = es_internal::launch_kernel_pdl(
+        dflash2_select_merge_stage2a_kernel, grid2a, block, 0, cu_stream,
+        scratch, static_cast<const int32_t*>(nullptr), bsz, block_size, vocab_size, top_k);
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+
+    const dim3 grid2b(bsz);
+    err = es_internal::launch_kernel_pdl(
+        dflash2_select_chain_stage2_kernel, grid2b, block, 0, cu_stream,
         scratch,
         reinterpret_cast<const __nv_bfloat16*>(proj_hidden),
         reinterpret_cast<const __nv_bfloat16*>(pred_cb),
         reinterpret_cast<const __nv_bfloat16*>(succ_cb),
-        root_tokens, nullptr, out_tokens, out_probs, out_sum_sq,
+        root_tokens, out_tokens, out_probs, out_sum_sq,
         bsz, block_size, vocab_size, vocab_size, selector_rank, top_k);
-    return (int)cudaGetLastError();
+    return (int)err;
 }
 
 extern "C" int es_dflash2_select_chain_f16_mapped(
@@ -1240,25 +1219,35 @@ extern "C" int es_dflash2_select_chain_f16_mapped(
         }
     }
 
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const dim3 block(kDFlash2BlockThreads);
     const dim3 grid1(kDFlash2SelectChunks, n_draft, bsz);
-    dflash2_select_chain_stage1_kernel<half><<<grid1, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    cudaError_t err = es_internal::launch_kernel_pdl(
+        dflash2_select_chain_stage1_kernel<half>, grid1, block, 0, cu_stream,
         reinterpret_cast<const half*>(logits_f16), scratch,
         bsz, block_size, short_vocab_size, top_k, has_root_row ? 1 : 0);
-    cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         return (int)err;
     }
 
-    const dim3 grid2(bsz);
-    dflash2_select_chain_stage2_kernel<<<grid2, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    const dim3 grid2a(n_draft, bsz);
+    err = es_internal::launch_kernel_pdl(
+        dflash2_select_merge_stage2a_kernel, grid2a, block, 0, cu_stream,
+        scratch, vocab_map, bsz, block_size, short_vocab_size, top_k);
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+
+    const dim3 grid2b(bsz);
+    err = es_internal::launch_kernel_pdl(
+        dflash2_select_chain_stage2_kernel, grid2b, block, 0, cu_stream,
         scratch,
         reinterpret_cast<const __nv_bfloat16*>(proj_hidden),
         reinterpret_cast<const __nv_bfloat16*>(pred_cb),
         reinterpret_cast<const __nv_bfloat16*>(succ_cb),
-        root_tokens, vocab_map, out_tokens, out_probs, out_sum_sq,
+        root_tokens, out_tokens, out_probs, out_sum_sq,
         bsz, block_size, short_vocab_size, full_vocab_size, selector_rank, top_k);
-    return (int)cudaGetLastError();
+    return (int)err;
 }
 
 extern "C" int es_dflash2_select_chain_f16(
@@ -1370,24 +1359,34 @@ extern "C" int es_dflash2_select_tree_bf16(
         return (int)cudaErrorMemoryAllocation;
     }
 
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const dim3 block(kDFlash2BlockThreads);
     const dim3 grid1(kDFlash2SelectChunks, n_draft, 1);
-    dflash2_select_chain_stage1_kernel<float><<<grid1, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    cudaError_t err = es_internal::launch_kernel_pdl(
+        dflash2_select_chain_stage1_kernel<float>, grid1, block, 0, cu_stream,
         logits_f32, scratch, 1, block_size, vocab_size, top_k, 1);
-    cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         return (int)err;
     }
 
-    const dim3 grid2(1);
-    dflash2_select_tree_stage2_kernel<<<grid2, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    const dim3 grid2a(n_draft, 1);
+    err = es_internal::launch_kernel_pdl(
+        dflash2_select_merge_stage2a_kernel, grid2a, block, 0, cu_stream,
+        scratch, static_cast<const int32_t*>(nullptr), 1, block_size, vocab_size, top_k);
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+
+    const dim3 grid2b(1);
+    err = es_internal::launch_kernel_pdl(
+        dflash2_select_tree_stage2_kernel, grid2b, block, 0, cu_stream,
         scratch,
         reinterpret_cast<const __nv_bfloat16*>(proj_hidden),
         reinterpret_cast<const __nv_bfloat16*>(pred_cb),
         reinterpret_cast<const __nv_bfloat16*>(succ_cb),
-        root_token, nullptr, out_tokens, out_parents, out_scores, out_count,
+        root_token, out_tokens, out_parents, out_scores, out_count,
         block_size, vocab_size, vocab_size, selector_rank, top_k, max_nodes, branch_factor);
-    return (int)cudaGetLastError();
+    return (int)err;
 }
 
 extern "C" int es_dflash2_select_tree_f16_mapped(
@@ -1432,23 +1431,33 @@ extern "C" int es_dflash2_select_tree_f16_mapped(
         }
     }
 
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const dim3 block(kDFlash2BlockThreads);
     const dim3 grid1(kDFlash2SelectChunks, n_draft, 1);
-    dflash2_select_chain_stage1_kernel<half><<<grid1, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    cudaError_t err = es_internal::launch_kernel_pdl(
+        dflash2_select_chain_stage1_kernel<half>, grid1, block, 0, cu_stream,
         reinterpret_cast<const half*>(logits_f16), scratch,
         1, block_size, short_vocab_size, top_k, has_root_row ? 1 : 0);
-    cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         return (int)err;
     }
 
-    const dim3 grid2(1);
-    dflash2_select_tree_stage2_kernel<<<grid2, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    const dim3 grid2a(n_draft, 1);
+    err = es_internal::launch_kernel_pdl(
+        dflash2_select_merge_stage2a_kernel, grid2a, block, 0, cu_stream,
+        scratch, vocab_map, 1, block_size, short_vocab_size, top_k);
+    if (err != cudaSuccess) {
+        return (int)err;
+    }
+
+    const dim3 grid2b(1);
+    err = es_internal::launch_kernel_pdl(
+        dflash2_select_tree_stage2_kernel, grid2b, block, 0, cu_stream,
         scratch,
         reinterpret_cast<const __nv_bfloat16*>(proj_hidden),
         reinterpret_cast<const __nv_bfloat16*>(pred_cb),
         reinterpret_cast<const __nv_bfloat16*>(succ_cb),
-        root_token, vocab_map, out_tokens, out_parents, out_scores, out_count,
+        root_token, out_tokens, out_parents, out_scores, out_count,
         block_size, short_vocab_size, full_vocab_size, selector_rank, top_k, max_nodes, branch_factor);
-    return (int)cudaGetLastError();
+    return (int)err;
 }

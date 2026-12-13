@@ -838,6 +838,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	dflash_trimmed := h.metrics.dflash_trimmed_tokens_total
 	dflash_ctx_appends := h.metrics.dflash_ctx_kv_appends_total
 	dflash_avg_us := h.metrics.dflash_avg_draft_us
+	dflash_lm32k, dflash_b2 := h.metrics.dflash_lm32k_active, h.metrics.dflash_block2_chains_total
 	h.metrics.mu.unlock()
 
 	radix_hits := sched_m.radix_prefix_hits
@@ -944,7 +945,7 @@ fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) htt
 	sb.write_string('es_dflash_ctx_kv_appends_total ${dflash_ctx_appends}\n')
 	sb.write_string('# HELP es_dflash_avg_draft_us Mean DFlash2 draft latency in microseconds\n')
 	sb.write_string('# TYPE es_dflash_avg_draft_us gauge\n')
-	sb.write_string('es_dflash_avg_draft_us ${dflash_avg_us:.2f}\n')
+	sb.write_string('es_dflash_avg_draft_us ${dflash_avg_us:.2f}\nes_dflash_lm32k_active ${dflash_lm32k}\nes_dflash_block2_chains_total ${dflash_b2}\n')
 	sb.write_string('# HELP es_wiring_alarms_total Active runtime wiring/liveness alarms across all subsystems\n')
 	sb.write_string('# TYPE es_wiring_alarms_total gauge\n')
 	sb.write_string('es_wiring_alarms_total ${alarms.len}\n')

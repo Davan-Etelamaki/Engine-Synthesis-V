@@ -25,6 +25,7 @@ pub:
 	int_to_tok            map[i64]u32
 	is_hex_tok            map[u32]bool
 	newline_tok           u32
+	ends_with_nl          map[u32]bool
 	minus_tok             u32
 	hash_tok              u32
 	dot_tok               u32
@@ -63,43 +64,6 @@ pub mut:
 	total_accepted u64
 }
 
-fn is_pure_ascii_hex(s string) bool {
-	if s.len == 0 || s.len > 6 {
-		return false
-	}
-	for ch in s.bytes() {
-		is_d := ch >= `0` && ch <= `9`
-		is_lo := ch >= `a` && ch <= `f`
-		is_hi := ch >= `A` && ch <= `F`
-		if !is_d && !is_lo && !is_hi {
-			return false
-		}
-	}
-	return true
-}
-
-fn detect_svg_path_cmd(s string) u8 {
-	if s.len == 0 || s.len > 3 {
-		return 0
-	}
-	mut lo := 0
-	mut hi := s.len
-	if lo < hi && s[lo] == ` ` {
-		lo++
-	}
-	if hi > lo && s[hi - 1] == ` ` {
-		hi--
-	}
-	if hi - lo != 1 {
-		return 0
-	}
-	ch := s[lo]
-	return match ch {
-		`M`, `L`, `H`, `V`, `C`, `Q`, `T`, `S`, `m`, `l`, `h`, `v`, `c`, `q`, `t`, `s` { ch }
-		else { u8(0) }
-	}
-}
-
 pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap {
 	if vocab_strs.len == 0 {
 		return DigitVocabMap{}
@@ -112,6 +76,7 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 	mut hex_tok := map[u32]bool{}
 	mut svg_cmds := map[u32]u8{}
 	mut svg_openers := map[u32]bool{}
+	mut ends_nl := map[u32]bool{}
 	mut newline_tok := u32(0)
 	mut has_nl := false
 	mut minus_tok := u32(0)
@@ -133,6 +98,9 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 			continue
 		}
 		tid := u32(id_i)
+		if s.ends_with('\n') {
+			ends_nl[tid] = true
+		}
 		if is_pure_ascii_hex(s) {
 			hex_tok[tid] = true
 		}
@@ -215,6 +183,7 @@ pub fn build_digit_vocab_map_from_vocab_strs(vocab_strs []string) DigitVocabMap 
 		int_to_tok:            i2t
 		is_hex_tok:            hex_tok
 		newline_tok:           newline_tok
+		ends_with_nl:          ends_nl
 		minus_tok:             minus_tok
 		hash_tok:              hash_tok
 		dot_tok:               dot_tok
@@ -315,14 +284,6 @@ struct ParsedTemplateBlock {
 	hex_runs    [][]u32
 }
 
-fn pow10_i64(n int) i64 {
-	mut p := i64(1)
-	for _ in 0 .. n {
-		p *= 10
-	}
-	return p
-}
-
 fn decompose_template_block(block []u32, dmap &DigitVocabMap) ParsedTemplateBlock {
 	mut skel := []u32{cap: block.len}
 	mut vals := []i64{}
@@ -336,7 +297,7 @@ fn decompose_template_block(block []u32, dmap &DigitVocabMap) ParsedTemplateBloc
 		tid := block[i]
 		// Capture hex color payload following '#' as a wildcard slot so varying '#hex' colors
 		// still match the surrounding template skeleton cleanly.
-		if dmap.has_hash && tid == dmap.hash_tok {
+		if (dmap.has_hash && tid == dmap.hash_tok) || dmap.code_vocab.ends_with_hash[tid] {
 			skel << tid
 			i++
 			mut hrun := []u32{}
@@ -473,13 +434,13 @@ fn encode_int_to_digit_tokens(val i64, pad_width int, zero_pad bool, dmap &Digit
 	return true
 }
 
-fn split_trailing_lines(tokens []u32, newline_tok u32) ([][]u32, []u32) {
+fn split_trailing_lines(tokens []u32, dmap &DigitVocabMap) ([][]u32, []u32) {
 	win_start := if tokens.len > tpl_max_window { tokens.len - tpl_max_window } else { 0 }
 	win := tokens[win_start..]
 	mut lines := [][]u32{}
 	mut start := 0
 	for i, tid in win {
-		if tid == newline_tok {
+		if tid == dmap.newline_tok || dmap.ends_with_nl[tid] {
 			lines << win[start..i + 1]
 			start = i + 1
 		}
@@ -544,8 +505,8 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 	for b_i := 1; b_i < k_lim; b_i++ {
 		st_i := lines.len - (b_i + 1) * period
 		blk := decompose_template_block(concat_lines(lines, st_i, period), dmap)
-		if blk.skeleton == last_blk.skeleton && blk.vals.len == last_blk.vals.len
-			&& blk.float_vals.len == last_blk.float_vals.len
+		if skeletons_match_ws_tolerant(blk.skeleton, last_blk.skeleton, dmap)
+			&& blk.vals.len == last_blk.vals.len && blk.float_vals.len == last_blk.float_vals.len
 			&& blk.hex_runs.len == last_blk.hex_runs.len {
 			matched_blocks << blk
 		} else {
@@ -663,12 +624,13 @@ fn evaluate_period(lines [][]u32, cur_partial []u32, period int, dmap &DigitVoca
 	target_len := eff_cap + cur_partial.len
 	mut out := []u32{cap: target_len + 32}
 	n_emit := if all_ok { tpl_max_future_periods } else { 1 }
+	emit_skel := choose_majority_skeleton(matched_blocks)
 	for fi in 0 .. n_emit {
 		mut s_idx := 0
 		mut f_idx := 0
 		mut h_idx := 0
 		mut stopped := false
-		for tok in last_blk.skeleton {
+		for tok in emit_skel {
 			if tok == tpl_slot_sentinel {
 				if !slot_ok[s_idx] {
 					stopped = true
@@ -1447,7 +1409,7 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	if eff_cap < 4 {
 		return TemplateProposal{}
 	}
-	lines, cur_partial := split_trailing_lines(tokens, dmap.newline_tok)
+	lines, cur_partial := split_trailing_lines(tokens, dmap)
 	nl_prop := evaluate_chunks_with_grid(lines, cur_partial, dmap, eff_cap, false)
 	if nl_prop.draft.len >= 6 {
 		return nl_prop
@@ -1458,6 +1420,10 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	}
 	for dt in dmap.inline_after_delims {
 		chunks, partial := split_trailing_by_delim(tokens, dt, false)
+		if chunks.len >= 2 && chunks[chunks.len - 1].len > 0
+			&& (chunks[chunks.len - 1][0] == dmap.newline_tok || dmap.ends_with_nl[chunks[chunks.len - 1][0]]) {
+			continue
+		}
 		ip := evaluate_chunks_with_grid(chunks, partial, dmap, eff_cap, true)
 		if ip.draft.len >= 4 {
 			return ip
@@ -1465,7 +1431,7 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	}
 	for dt in dmap.inline_before_delims {
 		chunks, partial := split_trailing_by_delim(tokens, dt, true)
-		ip := evaluate_chunks(chunks, partial, dmap, eff_cap, true)
+		ip := evaluate_chunks_with_grid(chunks, partial, dmap, eff_cap, true)
 		if ip.draft.len >= 4 {
 			return ip
 		}
@@ -1477,6 +1443,10 @@ pub fn (te &TemplateExtrapolator) propose(tokens []u32, dmap &DigitVocabMap, max
 	code_prop := evaluate_code_blocks(tokens, lines, cur_partial, dmap, eff_cap)
 	if code_prop.draft.len >= 4 {
 		return code_prop
+	}
+	creative_prop := evaluate_creative_blocks(lines, cur_partial, dmap, eff_cap)
+	if creative_prop.draft.len >= 4 {
+		return creative_prop
 	}
 	wc_prop := evaluate_wildcard_chunks(lines, cur_partial, dmap, eff_cap, false)
 	if wc_prop.draft.len >= 4 {

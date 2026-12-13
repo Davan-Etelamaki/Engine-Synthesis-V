@@ -289,6 +289,7 @@ fn (mut m Qwen4ExpModel) ensure_mtp_dynamic_shortlist(hidden_dim int, vocab_size
 }
 
 const draft_lm32k_vocab = 32768
+const draft_lm32k_vram_floor_bytes = u64(512) * 1024 * 1024
 const draft_supp_cap = 256
 
 fn (mut m Qwen4ExpModel) ensure_slot_supp_arrays(slot int) {
@@ -372,56 +373,48 @@ fn (mut m Qwen4ExpModel) sync_slot_supp_blocks_dev(slot int) (&i32, &i32) {
 }
 
 fn (mut m Qwen4ExpModel) ensure_draft_lm32k(hidden_dim int, vocab_size int) bool {
-	if !m.cfg.draft_lm_32k_enabled {
-		return false
-	}
+	if !m.cfg.draft_lm_32k_enabled { return false }
 	if m.mtp_head.draft_lm32k_w_i8 != unsafe { nil } && m.mtp_head.draft_lm32k_sc_f16 != unsafe { nil }
 		&& m.mtp_head.draft_lm32k_ids != unsafe { nil } && m.mtp_head.draft_lm32k_lm_w == m.act.lm_head_w {
 		return true
 	}
-	if !m.act.lm_head_exl3 || m.act.lm_head_w == unsafe { nil }
-		|| m.mtp_head.draft_lm32k_tried || !cuda.is_cuda_enabled() || m.device_arena.dry_run
-		|| hidden_dim <= 0 || (hidden_dim & 127) != 0 || vocab_size < draft_lm32k_vocab {
+	if m.mtp_head.draft_lm32k_tried || !cuda.is_cuda_enabled() || m.device_arena.dry_run
+		|| m.act.lm_head_w == unsafe { nil } {
 		return false
 	}
 	m.mtp_head.draft_lm32k_tried = true
-	free_b, _ := cuda.mem_info_bytes() or { return false }
-	// Keep 32K INT8 draft vocab (65 MiB) so the entire draft head stays L2-resident
-	// inside Blackwell's 96 MiB L2 cache; out-of-32K blocks are covered by v2 supplement.
 	draft_n := draft_lm32k_vocab
-	w_bytes := u64(draft_n) * u64(hidden_dim)
-	sc_bytes := u64(draft_n) * u64(hidden_dim / 128) * 2
+	w_bytes := if hidden_dim > 0 { u64(draft_n) * u64(hidden_dim) } else { u64(0) }
+	sc_bytes := if hidden_dim > 0 { u64(draft_n) * u64(hidden_dim / 128) * 2 } else { u64(0) }
 	id_bytes := u64(draft_n) * 4
 	need := w_bytes + sc_bytes + id_bytes
-	if free_b <= need + m.optional_vram_floor_bytes() {
+	need_mb := need / (1024 * 1024)
+	exl3 := m.act.lm_head_exl3
+	free_b, _ := cuda.mem_info_bytes() or {
+		println('[draft_lm32k] active=false reason=mem_info_err free_mb=0 need_mb=${need_mb} lm_head_exl3=${exl3}')
 		return false
 	}
-	w_ptr := cuda.malloc_device(w_bytes) or { return false }
-	sc_ptr := cuda.malloc_device(sc_bytes) or {
-		cuda.free_device(w_ptr)
+	free_mb := free_b / (1024 * 1024)
+	if !exl3 || hidden_dim <= 0 || (hidden_dim & 127) != 0 || vocab_size < draft_lm32k_vocab
+		|| free_b <= need + draft_lm32k_vram_floor_bytes {
+		reason := if !exl3 { 'not_exl3' } else if free_b <= need + draft_lm32k_vram_floor_bytes { 'low_vram' } else { 'bad_dims' }
+		println('[draft_lm32k] active=false reason=${reason} free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
 		return false
 	}
-	id_ptr := cuda.malloc_device(id_bytes) or {
-		cuda.free_device(sc_ptr)
-		cuda.free_device(w_ptr)
-		return false
-	}
-	rc := cuda.build_draft_lm_head_32k_exl3(
-		m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh,
-		unsafe { &i8(w_ptr) }, sc_ptr, unsafe { &i32(id_ptr) },
-		i32(hidden_dim), i32(vocab_size), i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb),
-		i32(draft_n), m.streams.compute)
+	w_ptr := cuda.malloc_device(w_bytes) or { println('[draft_lm32k] active=false reason=malloc_w free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}'); return false }
+	sc_ptr := cuda.malloc_device(sc_bytes) or { cuda.free_device(w_ptr); println('[draft_lm32k] active=false reason=malloc_sc free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}'); return false }
+	id_ptr := cuda.malloc_device(id_bytes) or { cuda.free_device(sc_ptr); cuda.free_device(w_ptr); println('[draft_lm32k] active=false reason=malloc_id free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}'); return false }
+	rc := cuda.build_draft_lm_head_32k_exl3(m.act.lm_head_w, m.act.lm_head_suh, m.act.lm_head_svh,
+		unsafe { &i8(w_ptr) }, sc_ptr, unsafe { &i32(id_ptr) }, i32(hidden_dim), i32(vocab_size),
+		i32(m.act.lm_head_bpw), i32(m.act.lm_head_cb), i32(draft_n), m.streams.compute)
 	if rc != 0 {
-		cuda.free_device(id_ptr)
-		cuda.free_device(sc_ptr)
-		cuda.free_device(w_ptr)
+		cuda.free_device(id_ptr); cuda.free_device(sc_ptr); cuda.free_device(w_ptr)
+		println('[draft_lm32k] active=false reason=build_rc_${rc} free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
 		return false
 	}
-	m.mtp_head.draft_lm32k_w_i8 = unsafe { &i8(w_ptr) }
-	m.mtp_head.draft_lm32k_sc_f16 = sc_ptr
-	m.mtp_head.draft_lm32k_ids = unsafe { &i32(id_ptr) }
-	m.mtp_head.draft_lm32k_n = draft_n
-	m.mtp_head.draft_lm32k_lm_w = m.act.lm_head_w
+	m.mtp_head.draft_lm32k_w_i8, m.mtp_head.draft_lm32k_sc_f16, m.mtp_head.draft_lm32k_ids = unsafe { &i8(w_ptr) }, sc_ptr, unsafe { &i32(id_ptr) }
+	m.mtp_head.draft_lm32k_n, m.mtp_head.draft_lm32k_lm_w = draft_n, m.act.lm_head_w
+	println('[draft_lm32k] active=true reason=ok free_mb=${free_mb} need_mb=${need_mb} lm_head_exl3=${exl3}')
 	return true
 }
 

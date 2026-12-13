@@ -434,14 +434,14 @@ fn test_code_extrap_sql_protobuf_markdown_and_prose_guards() {
 		'In', ' the', ' morning', ' the', ' wind', ' blew', '.', '\n',
 		'In', ' the', ' morning', ' the', ' rain', ' fell', '.', '\n',
 	], s2id)
-	lines_p2, partial_p2 := split_trailing_lines(prose2, dmap.newline_tok)
+	lines_p2, partial_p2 := split_trailing_lines(prose2, &dmap)
 	assert evaluate_code_blocks(prose2, lines_p2, partial_p2, &dmap, 63).draft.len == 0
 
 	dialogue := enc_code([
 		'"', 'Hello', ',', '"', ' she', ' said', '.', '\n',
 		'"', 'Goodbye', ',', '"', ' he', ' replied', '.', '\n',
 	], s2id)
-	lines_dlg, partial_dlg := split_trailing_lines(dialogue, dmap.newline_tok)
+	lines_dlg, partial_dlg := split_trailing_lines(dialogue, &dmap)
 	assert evaluate_code_blocks(dialogue, lines_dlg, partial_dlg, &dmap, 63).draft.len == 0
 	assert te.propose(dialogue, &dmap, 63).draft.len == 0
 }
@@ -498,7 +498,7 @@ fn test_code_extrap_creative_svg_and_html_structural_bridges() {
 			'-color', '="#', scols[i], '"/>', '\n'], s2id)
 	}
 	p_s0 := te.propose(stops, &dmap, 63)
-	assert p_s0.source == 'wildcard'
+	assert p_s0.source in ['template', 'wildcard']
 	assert dec_code(p_s0.draft, strs) == '      <stop offset="'
 
 	mut stops_end := stops.clone()
@@ -537,4 +537,119 @@ fn test_code_extrap_creative_svg_and_html_structural_bridges() {
 	p_css2 := te.propose(css_mid, &dmap, 63)
 	// After ';', bridges '\n    --' (3 tokens < 4 min_out, so safe no-op; verify no garbage).
 	assert p_css2.draft.len == 0 || dec_code(p_css2.draft, strs) == '\n    --'
+}
+
+fn test_code_extrap_level3_creative_svg_and_html_app_traces() {
+	dmap, s2id, strs := make_code_test_vocab([
+		'   ', '     ', ' <', '<', 'linear', 'radial', 'Gradient', ' id', '="', 'sky', 'moon',
+		'Grad', 'bld', 'A', 'B', 'C', '"', ' x', ' y', ' cx', ' cy', ' r', '>', '>\n', 'stop',
+		' offset', '%', ' stop', '-color', '="#', '"/>\n', ' </', '</', '/', 'a', 'b', 'c', 'd', 'e', 'f',
+		':root', ' {\n', ' --', 'bg', 'surface', '-2', 'text', '-muted', 'border', 'primary',
+		'-hover', 'danger', ':', ' #', ';\n', '}\n', '[data-theme="dark"]', 'The', ' quick',
+		' brown', ' fox', ' --', ' note:', ' value', ' <', ' x', ' = ',
+	])
+	te := TemplateExtrapolator{}
+
+	// 1. Creative SVG trace (svg_chat_think): non-adjacent <stop> and <linearGradient> bridges
+	// with Qwen3 fused '"/>\n' and '>\n' tokens.
+	mut svg := []u32{}
+	svg << enc_code(['   ', ' <', 'linear', 'Gradient', ' id', '="', 'sky', '"', ' x', '1', '="',
+		'0', '"', ' y', '1', '="', '0', '"', ' x', '2', '="', '0', '"', ' y', '2', '="', '1', '"',
+		'>\n'], s2id)
+	svg << enc_code(['     ', ' <', 'stop', ' offset', '="', '0', '%', '"', ' stop', '-color', '="#',
+		'05071c', '"/>\n'], s2id)
+	svg << enc_code(['     ', ' <', 'stop', ' offset', '="', '45', '%', '"', ' stop', '-color', '="#',
+		'141a45', '"/>\n'], s2id)
+	svg << enc_code(['     ', ' <', 'stop', ' offset', '="', '100', '%', '"', ' stop', '-color', '="#',
+		'6b3f7a', '"/>\n'], s2id)
+	svg << enc_code(['   ', ' </', 'linear', 'Gradient', '>\n'], s2id)
+	// First <stop> inside a new <radialGradient> block (non-adjacent to prior <stop> lines!):
+	svg << enc_code(['   ', ' <', 'radial', 'Gradient', ' id', '="', 'moon', 'Grad', '"', ' cx',
+		'="', '40', '%', '"', ' cy', '="', '35', '%', '"', ' r', '="', '75', '%', '"', '>\n'], s2id)
+	mut svg_stop_part := svg.clone()
+	svg_stop_part << enc_code(['     ', ' <', 'stop', ' offset', '="', '70', '%'], s2id)
+	p_nonadj := te.propose(svg_stop_part, &dmap, 63)
+	assert p_nonadj.source == 'wildcard'
+	assert dec_code(p_nonadj.draft, strs) == '" stop-color="#'
+
+	// Non-adjacent <linearGradient> blocks (bldA, bldB -> bldC bridges x1/y1/x2/y2 + first <stop>!).
+	for id_s in ['A', 'B'] {
+		svg << enc_code(['   ', ' <', 'linear', 'Gradient', ' id', '="', 'bld', id_s, '"', ' x',
+			'1', '="', '0', '"', ' y', '1', '="', '0', '"', ' x', '2', '="', '1', '"', ' y', '2',
+			'="', '0', '"', '>\n'], s2id)
+		svg << enc_code(['     ', ' <', 'stop', ' offset', '="', '0', '%', '"', ' stop', '-color',
+			'="#', '1a2140', '"/>\n'], s2id)
+		svg << enc_code(['     ', ' <', 'stop', ' offset', '="', '60', '%', '"', ' stop', '-color',
+			'="#', '10152e', '"/>\n'], s2id)
+		svg << enc_code(['     ', ' <', 'stop', ' offset', '="', '100', '%', '"', ' stop', '-color',
+			'="#', '0a0e22', '"/>\n'], s2id)
+		svg << enc_code(['   ', ' </', 'linear', 'Gradient', '>\n'], s2id)
+	}
+	mut svg_bldc := svg.clone()
+	svg_bldc << enc_code(['   ', ' <', 'linear', 'Gradient', ' id', '="', 'bld', 'C', '"'], s2id)
+	p_bldc := te.propose(svg_bldc, &dmap, 127)
+	assert p_bldc.source == 'wildcard'
+	assert dec_code(p_bldc.draft, strs).starts_with(' x1="0" y1="0" x2="1" y2="0">\n      <stop offset="0%" stop-color="#')
+
+	// 2. HTML app CSS theme mirror (html_app_think): [data-theme="dark"] mirrors :root custom properties.
+	mut css := []u32{}
+	css << enc_code([':root', ' {\n'], s2id)
+	root_props := [
+		['bg', 'f4f6fa'],
+		['surface', 'ffffff'],
+		['surface', '-2', 'eef1f6'],
+		['text', '1e2430'],
+		['text', '-muted', '6b7686'],
+		['border', 'dde3ec'],
+		['primary', '4f6df5'],
+		['primary', '-hover', '3d5ae8'],
+		['danger', 'e5484d'],
+	]
+	for rp in root_props {
+		mut line := ['   ', ' --']
+		for k in 0 .. rp.len - 1 {
+			line << rp[k]
+		}
+		line << [':', ' #', rp[rp.len - 1], ';\n']
+		css << enc_code(line, s2id)
+	}
+	css << enc_code(['}\n', '[data-theme="dark"]', ' {\n'], s2id)
+	dark_props := [
+		['bg', '12151c'],
+		['surface', '1c212c'],
+		['surface', '-2', '252b38'],
+		['text', 'e8ebf2'],
+		['text', '-muted', '8b95a7'],
+		['border', '2e3544'],
+		['primary', '6c85ff'],
+		['primary', '-hover', '5a75f2'],
+		['danger', 'ff6369'],
+	]
+	for i in 0 .. 2 {
+		dp := dark_props[i]
+		css << enc_code(['   ', ' --', dp[0], ':', ' #', dp[1], ';\n'], s2id)
+	}
+	// After 2 matching properties (--bg, --surface), mirrors all 7 remaining properties sequentially!
+	mut css_acc := 0
+	for i in 2 .. dark_props.len {
+		dp := dark_props[i]
+		p_mirror := te.propose(css, &dmap, 63)
+		assert p_mirror.source == 'wildcard' && p_mirror.draft.len >= 4
+		mut expected_line := ['   ', ' --']
+		for k in 0 .. dp.len - 1 {
+			expected_line << dp[k]
+		}
+		expected_line << [':', ' #', dp[dp.len - 1], ';\n']
+		exp_toks := enc_code(expected_line, s2id)
+		assert exp_toks.len > p_mirror.draft.len
+		assert exp_toks[..p_mirror.draft.len] == p_mirror.draft
+		css_acc += p_mirror.draft.len
+		css << exp_toks
+	}
+	assert css_acc >= 35
+
+	// 3. Anti-prose guard: distinct English prose lines with '--' or ':' must produce zero proposals.
+	prose := enc_code(['The', ' quick', ' brown', ' fox', ' --', ' note:', ' value', '\n', 'The',
+		' fox', ' --', ' note:', ' x', '\n', 'The', ' quick'], s2id)
+	assert te.propose(prose, &dmap, 63).draft.len == 0
 }

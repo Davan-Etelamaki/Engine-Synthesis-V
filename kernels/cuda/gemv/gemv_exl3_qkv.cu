@@ -55,7 +55,7 @@ static int get_qkv_sm_count() {
 }
 
 template <int bits, int cb>
-__global__ __launch_bounds__(256, (bits <= 4 && !(bits == 3 && cb == 2)) ? 3 : 2)
+__global__ __launch_bounds__(256, (bits == 4) ? 3 : 2)
 void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
     const half* __restrict__ X,
     const uint32_t* __restrict__ q_trellis, const half* __restrict__ q_suh, const half* __restrict__ q_svh,
@@ -102,7 +102,13 @@ void exl3_gemv_fast_wide_qkv_deinterleave_same_kernel(
         const int pf_blk = (bx < blocks_q) ? bx : ((bx < blocks_q + blocks_k) ? (bx - blocks_q) : (bx - blocks_q - blocks_k));
         if (kt0 < (k_end >> 4) && (((uintptr_t)pf_B) & 15u) == 0u) {
             const uint32_t* bp0 = pf_B + ((size_t)kt0 * (pf_n >> 4) + pf_blk * 8) * TILE_U32;
-            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+            const uint64_t pol = es_evict_first_policy();
+            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, pol);
+            if constexpr (bits == 3) {
+                if (lane < 16) pf_tag ^= qkv_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
+            } else if constexpr (bits >= 4) {
+                pf_tag ^= qkv_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
+            }
         }
     }
     if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
@@ -321,7 +327,13 @@ void exl3_gemv_fast_wide_qkv_deinterleave_dyn_kernel(
         const int kt0 = (k_start >> 4) + warp;
         if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * (n_dim >> 4) + nt_base) * (size_t)(8 * bpw);
-            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+            const uint64_t pol = es_evict_first_policy();
+            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, pol);
+            if (bpw == 3) {
+                if (lane < 16) pf_tag ^= qkv_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
+            } else {
+                pf_tag ^= qkv_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
+            }
         }
     }
     if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
@@ -500,7 +512,13 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
         const int kt0 = (k_start >> 4) + warp;
         if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * (n_dim >> 4) + nt_base) * TILE_U32;
-            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+            const uint64_t pol = es_evict_first_policy();
+            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, pol);
+            if constexpr (bits == 3) {
+                if (lane < 16) pf_tag ^= qkv_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
+            } else if constexpr (bits >= 4) {
+                pf_tag ^= qkv_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
+            }
         }
     }
     if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
@@ -509,23 +527,20 @@ void exl3_gemv_mma_qkv_deinterleave_same_kernel(
     cudaGridDependencySynchronize();
 #endif
 
+    const int32_t half_qn = q_n >> 1;
+    const bool hd_aligned128 = ((head_dim & 127) == 0);
+    const int lane_q = threadIdx.x & 31;
+    const int q_chunk_a = hd_aligned128 ? (n0 / head_dim) : ((n0 + lane_q * 4) / head_dim);
+    const bool q_is_gate = (q_chunk_a & 1) != 0;
+    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim
+        + (hd_aligned128 ? (n0 - q_chunk_a * head_dim) : ((n0 + lane_q * 4) - q_chunk_a * head_dim));
+
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
-            const int32_t half_qn = q_n >> 1;
-            half* q_row = q_out + (size_t)row * half_qn;
-            half* g_row = gate_out + (size_t)row * half_qn;
-            if ((head_dim & 127) == 0) {
-                const int chunk_idx = n0 / head_dim;
-                const int h = chunk_idx >> 1;
-                const int in_off = n0 - chunk_idx * head_dim;
-                half* dst = ((chunk_idx & 1) ? g_row : q_row) + (size_t)h * head_dim + in_off;
+            half* dst = (q_is_gate ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
+            if (hd_aligned128) {
                 es_store_128_half_warp(dst, outv, lane);
             } else {
-                const int col = n0 + lane * 4;
-                const int chunk_idx = col / head_dim;
-                const int h = chunk_idx >> 1;
-                const int in_off = col - chunk_idx * head_dim;
-                half* dst = ((chunk_idx & 1) ? g_row : q_row) + (size_t)h * head_dim + in_off;
                 store_half4_safe(dst, outv);
             }
         } else if (mode == 1) {
@@ -615,7 +630,13 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
         const int kt0 = (k_start >> 4) + warp;
         if (kt0 < (k_end >> 4) && (((uintptr_t)B32) & 15u) == 0u) {
             const uint32_t* bp0 = B32 + ((size_t)kt0 * (n_dim >> 4) + nt_base) * (size_t)(8 * bpw);
-            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, es_evict_first_policy());
+            const uint64_t pol = es_evict_first_policy();
+            pf_tag = qkv_pdl_prefetch_u4(bp0 + lane * 4, pol);
+            if (bpw == 3) {
+                if (lane < 16) pf_tag ^= qkv_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
+            } else {
+                pf_tag ^= qkv_pdl_prefetch_u4(bp0 + 128 + lane * 4, pol);
+            }
         }
     }
     if (__builtin_expect(k_dim < 0 && pf_tag != 0u, 0)) {
@@ -624,23 +645,20 @@ void exl3_gemv_mma_qkv_deinterleave_dyn_kernel(
     cudaGridDependencySynchronize();
 #endif
 
+    const int32_t half_qn = q_n >> 1;
+    const bool hd_aligned128 = ((head_dim & 127) == 0);
+    const int lane_q = threadIdx.x & 31;
+    const int q_chunk_a = hd_aligned128 ? (n0 / head_dim) : ((n0 + lane_q * 4) / head_dim);
+    const bool q_is_gate = (q_chunk_a & 1) != 0;
+    const size_t q_dst_off = (size_t)(q_chunk_a >> 1) * head_dim
+        + (hd_aligned128 ? (n0 - q_chunk_a * head_dim) : ((n0 + lane_q * 4) - q_chunk_a * head_dim));
+
     auto store_qkv_row = [&](int row, es_half4 outv, int lane) {
         if (mode == 0) {
-            const int32_t half_qn = q_n >> 1;
-            half* q_row = q_out + (size_t)row * half_qn;
-            half* g_row = gate_out + (size_t)row * half_qn;
-            if ((head_dim & 127) == 0) {
-                const int chunk_idx = n0 / head_dim;
-                const int h = chunk_idx >> 1;
-                const int in_off = n0 - chunk_idx * head_dim;
-                half* dst = ((chunk_idx & 1) ? g_row : q_row) + (size_t)h * head_dim + in_off;
+            half* dst = (q_is_gate ? gate_out : q_out) + (size_t)row * half_qn + q_dst_off;
+            if (hd_aligned128) {
                 es_store_128_half_warp(dst, outv, lane);
             } else {
-                const int col = n0 + lane * 4;
-                const int chunk_idx = col / head_dim;
-                const int h = chunk_idx >> 1;
-                const int in_off = col - chunk_idx * head_dim;
-                half* dst = ((chunk_idx & 1) ? g_row : q_row) + (size_t)h * head_dim + in_off;
                 store_half4_safe(dst, outv);
             }
         } else if (mode == 1) {
@@ -709,7 +727,7 @@ static cudaError_t launch_exl3_wide_qkv_deinterleave_cb(
     if (rows == 1) {
         const size_t total_n = (size_t)q_n + (size_t)k_n + (size_t)v_n;
         const int sm = get_qkv_sm_count();
-        const int occ = (q_bpw == k_bpw && q_bpw == v_bpw && q_bpw <= 4 && !(q_bpw == 3 && cb == 2)) ? 3 : 2;
+        const int occ = (q_bpw == k_bpw && q_bpw == v_bpw && q_bpw == 4) ? 3 : 2;
         const int wave_ctas = sm * occ;
         const int total_h128 = k_dim >> 7;
         int qkv_split_k = 1;

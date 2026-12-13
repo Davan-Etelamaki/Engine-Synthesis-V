@@ -6,6 +6,107 @@ const tpl_grid_max_hex_cycle = 16
 const tpl_ml_min_lines = 2
 const tpl_ml_max_lines = 12
 
+fn is_pure_ascii_hex(s string) bool {
+	if s.len == 0 || s.len > 6 {
+		return false
+	}
+	for ch in s.bytes() {
+		if !((ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`) || (ch >= `A` && ch <= `F`)) {
+			return false
+		}
+	}
+	return true
+}
+
+fn detect_svg_path_cmd(s string) u8 {
+	if s.len == 0 || s.len > 3 {
+		return 0
+	}
+	mut lo := 0
+	mut hi := s.len
+	if lo < hi && s[lo] == ` ` {
+		lo++
+	}
+	if hi > lo && s[hi - 1] == ` ` {
+		hi--
+	}
+	if hi - lo != 1 {
+		return 0
+	}
+	ch := s[lo]
+	return match ch {
+		`M`, `L`, `H`, `V`, `C`, `Q`, `T`, `S`, `m`, `l`, `h`, `v`, `c`, `q`, `t`, `s` { ch }
+		else { u8(0) }
+	}
+}
+
+fn pow10_i64(n int) i64 {
+	mut p := i64(1)
+	for _ in 0 .. n {
+		p *= 10
+	}
+	return p
+}
+
+fn is_horiz_ws_tok(tok u32, dmap &DigitVocabMap) bool {
+	return (dmap.has_space && tok == dmap.space_tok) || dmap.code_vocab.is_pure_ws[tok]
+}
+
+// skeletons_match_ws_tolerant returns true when skeletons a and b are identical or differ
+// by at most 1 inserted, deleted, or substituted horizontal-whitespace token.
+fn skeletons_match_ws_tolerant(a []u32, b []u32, dmap &DigitVocabMap) bool {
+	if a == b {
+		return true
+	}
+	diff := a.len - b.len
+	if diff < -1 || diff > 1 {
+		return false
+	}
+	mut i := 0
+	mut j := 0
+	mut ws_edits := 0
+	for i < a.len && j < b.len {
+		if a[i] == b[j] {
+			i++
+			j++
+			continue
+		}
+		if ws_edits >= 1 {
+			return false
+		}
+		if diff == 1 && is_horiz_ws_tok(a[i], dmap) {
+			i++
+			ws_edits++
+		} else if diff == -1 && is_horiz_ws_tok(b[j], dmap) {
+			j++
+			ws_edits++
+		} else if diff == 0 && is_horiz_ws_tok(a[i], dmap) && is_horiz_ws_tok(b[j], dmap) {
+			i++
+			j++
+			ws_edits++
+		} else {
+			return false
+		}
+	}
+	if i < a.len {
+		return ws_edits == 0 && a.len - i == 1 && is_horiz_ws_tok(a[i], dmap)
+	}
+	if j < b.len {
+		return ws_edits == 0 && b.len - j == 1 && is_horiz_ws_tok(b[j], dmap)
+	}
+	return ws_edits <= 1
+}
+
+// choose_majority_skeleton prefers the clean prior skeleton when the newest block carries
+// an isolated 1-token whitespace typo so future proposals do not propagate the typo.
+fn choose_majority_skeleton(blocks []ParsedTemplateBlock) []u32 {
+	if blocks.len >= 3 && blocks[0].skeleton != blocks[1].skeleton
+		&& blocks[1].skeleton == blocks[2].skeleton {
+		return blocks[1].skeleton
+	}
+	return blocks[0].skeleton
+}
+
 // build_block_close_kinds classifies vocabulary tokens for structural multi-line block
 // closing tags (</g>, </div>, </tr>, </li>, </section>, </article>) across 1-, 2-, and
 // 3-token BPE splits:
@@ -50,14 +151,23 @@ fn classify_block_close_tok(s string) u8 {
 	for lo < hi && (s[lo] == ` ` || s[lo] == `\t`) {
 		lo++
 	}
-	for hi > lo && (s[hi - 1] == ` ` || s[hi - 1] == `\t`) {
+	mut has_nl := false
+	for hi > lo && (s[hi - 1] == ` ` || s[hi - 1] == `\t` || s[hi - 1] == `\n` || s[hi - 1] == `\r`) {
+		if s[hi - 1] == `\n` || s[hi - 1] == `\r` {
+			has_nl = true
+		}
 		hi--
 	}
 	if lo == hi {
-		return u8(28)
+		return if has_nl { u8(0) } else { u8(28) }
+	}
+	for idx := lo; idx < hi; idx++ {
+		if s[idx] == `\n` || s[idx] == `\r` {
+			return u8(0)
+		}
 	}
 	t := s[lo..hi]
-	if lo == 0 && hi == s.len {
+	if lo == 0 && hi == s.len && !has_nl {
 		match t {
 			'g' { return u8(21) }
 			'div' { return u8(22) }
@@ -65,6 +175,11 @@ fn classify_block_close_tok(s string) u8 {
 			'li' { return u8(24) }
 			'section' { return u8(25) }
 			'article' { return u8(26) }
+			else {}
+		}
+	}
+	if lo == 0 {
+		match t {
 			'g>' { return u8(31) }
 			'div>' { return u8(32) }
 			'tr>' { return u8(33) }
@@ -97,14 +212,14 @@ fn classify_block_close_tok(s string) u8 {
 	if t.len >= 4 && t.starts_with('</') && t.ends_with('>') && is_xml_tag_ident(t[2..t.len - 1]) {
 		return u8(7)
 	}
-	if t.len >= 3 && t.starts_with('</') && is_xml_tag_ident(t[2..]) {
+	if !has_nl && t.len >= 3 && t.starts_with('</') && is_xml_tag_ident(t[2..]) {
 		return u8(17)
 	}
-	if lo == 0 && hi == s.len {
+	if lo == 0 {
 		if t.len >= 2 && t.ends_with('>') && is_xml_tag_ident(t[..t.len - 1]) {
 			return u8(37)
 		}
-		if is_xml_tag_ident(t) {
+		if hi == s.len && !has_nl && is_xml_tag_ident(t) {
 			return u8(27)
 		}
 	}
@@ -113,7 +228,7 @@ fn classify_block_close_tok(s string) u8 {
 
 fn line_closing_tag_kind(line []u32, dmap &DigitVocabMap) u8 {
 	mut end := line.len
-	if end > 0 && line[end - 1] == dmap.newline_tok {
+	if end > 0 && (line[end - 1] == dmap.newline_tok || dmap.code_vocab.is_pure_nl[line[end - 1]]) {
 		end--
 	}
 	mut p := 0
@@ -344,8 +459,8 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 	mut rev_blocks := [last_blk]
 	for idx := chunks.len - 2; idx >= 0; idx-- {
 		blk := decompose_template_block(chunks[idx], dmap)
-		if blk.skeleton == last_blk.skeleton && blk.vals.len == last_blk.vals.len
-			&& blk.float_vals.len == last_blk.float_vals.len
+		if skeletons_match_ws_tolerant(blk.skeleton, last_blk.skeleton, dmap)
+			&& blk.vals.len == last_blk.vals.len && blk.float_vals.len == last_blk.float_vals.len
 			&& blk.hex_runs.len == last_blk.hex_runs.len {
 			rev_blocks << blk
 		} else {
@@ -477,13 +592,14 @@ fn evaluate_2d_grid_chunks(chunks [][]u32, cur_partial []u32, dmap &DigitVocabMa
 	}
 	target_len := eff_cap + cur_partial.len
 	mut out := []u32{cap: target_len + 32}
+	emit_skel := choose_majority_skeleton(rev_blocks)
 	n_emit := if all_ok { tpl_max_future_periods } else { 1 }
 	for fi in 0 .. n_emit {
 		mut s_idx := 0
 		mut f_idx := 0
 		mut h_idx := 0
 		mut stopped := false
-		for tok in last_blk.skeleton {
+		for tok in emit_skel {
 			if tok == tpl_slot_sentinel {
 				if !slot_ok[s_idx] || !encode_int_to_digit_tokens(slot_preds[s_idx][fi],
 					last_blk.widths[s_idx], last_blk.zpad[s_idx], dmap, mut out) {
@@ -631,8 +747,8 @@ fn has_pending_2d_grid_wrap(chunks [][]u32, dmap &DigitVocabMap) bool {
 	mut rev_blocks := [last_blk]
 	for idx := chunks.len - 2; idx >= 0; idx-- {
 		blk := decompose_template_block(chunks[idx], dmap)
-		if blk.skeleton == last_blk.skeleton && blk.vals.len == last_blk.vals.len
-			&& blk.float_vals.len == last_blk.float_vals.len
+		if skeletons_match_ws_tolerant(blk.skeleton, last_blk.skeleton, dmap)
+			&& blk.vals.len == last_blk.vals.len && blk.float_vals.len == last_blk.float_vals.len
 			&& blk.hex_runs.len == last_blk.hex_runs.len {
 			rev_blocks << blk
 		} else {

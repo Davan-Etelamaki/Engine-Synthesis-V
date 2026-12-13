@@ -303,6 +303,8 @@ fn (mut m ServerMetrics) sync_dflash_metrics(d &model.DFlashDrafter) {
 	m.dflash_drafts_total = d.total_drafts
 	m.dflash_trimmed_tokens_total = d.trimmed_tokens
 	m.dflash_ctx_kv_appends_total = d.ctx_kv_appends
+	m.dflash_lm32k_active = if d.draft_short_vocab > 0 { 1 } else { 0 }
+	m.dflash_block2_chains_total = d.total_block2_chains
 	if d.total_drafts > 0 {
 		m.dflash_avg_draft_us = d.total_draft_us / f64(d.total_drafts)
 	}

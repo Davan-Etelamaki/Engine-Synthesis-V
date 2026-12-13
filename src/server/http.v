@@ -81,6 +81,8 @@ pub mut:
 	dflash_trimmed_tokens_total u64
 	dflash_ctx_kv_appends_total u64
 	dflash_avg_draft_us         f64
+	dflash_lm32k_active         int
+	dflash_block2_chains_total  u64
 	step_fwd_us                 f64
 	step_commit_us              f64
 	step_aux_us                 f64
