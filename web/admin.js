@@ -9834,14 +9834,14 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                             out.appliedOps.push('style.set(local)');
                         }
                     }
-                    else if (nm === 'sel.cutout' && base) {
+                    else if (nm === 'sel.subject' && base) {
                         const bctx = base.getContext('2d');
                         if (bctx && imgStudioAutoCutoutBgCanvas(bctx, base.width, base.height, bOp.tolerance)) {
                             fallbackMutated = true;
-                            out.appliedOps.push('sel.cutout(local)');
+                            out.appliedOps.push('sel.subject(local)');
                         }
                         else {
-                            out.skippedOps.push('sel.cutout: /v1/image/ops unavailable');
+                            out.skippedOps.push('sel.subject: /v1/image/ops unavailable');
                         }
                     }
                     else if (nm === 'tone.exposure' || nm === 'tone.gamma') {

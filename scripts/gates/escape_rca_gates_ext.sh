@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N):
+# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S):
 #   L. stride64_upsample_align: SD1.5/SDXL stride_px=64 + edit snap + maybe_crop_upsample_*
 #   M. ui_hydration_clear_mask_and_svg_sanitizer: refresh hydration, Clear AI Edits, mask_b64, SVG XSS/SSRF/XXE sanitizer
 #   N. sd15_clip_skip_openpose_seg_and_ref_helpers: SD1.5 clip_skip FLN, OpenPose/SegFormer, multi-ref helpers
@@ -7,6 +7,7 @@
 #   P. full_coverage_and_cross_surface_wire_gate: all 9 AI-Edit/layer/preproc/UNet/wire tests wired in fast_verify.sh + Rule 41
 #   Q. no_cpu_neural_preproc_lockfree_catalog_and_interrupt_wiring: GPU preproc CUDA dispatch, lock-free catalog, cancel/interrupt wiring
 #   R. vlm_editor_ops_schema_and_admin_nocache: Required minimal schema editor_ops/skip_diffusion, LIVE LAYER STACK rules + example, /admin no-cache
+#   S. l0_ref_flatten_svg_and_sel_ops: L0/layer_base ref aliases, case-insensitive layer lookup, op.target/points normalization, SVG op allowlist+sanitize, has_sel_editor_ops guards
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -493,6 +494,75 @@ check_vlm_editor_ops_schema_and_admin_nocache() {
     echo "PASS [vlm_editor_ops_schema_and_admin_nocache]"
 }
 
+# Gate S: l0_ref_flatten_svg_and_sel_ops
+check_l0_ref_flatten_svg_and_sel_ops() {
+    local failed=0 c="" fn="" alias_line="" allow_list="" tok="" f=""
+    local js="$1/web/admin.js"
+    local ops="$1/src/server/image_prompt_assist_ops.v"
+    local plan="$1/src/server/image_prompt_assist_plan.v"
+    for f in "${js}" "${ops}" "${plan}"; do
+        [[ -f "${f}" ]] || { echo "FAIL [l0_ref_flatten_svg_and_sel_ops] missing ${f}" >&2; return 1; }
+    done
+    c="$(strip_c_comments "${js}")"
+    # S1: imgStudioComposeReferenceCanvas includes l0/layer_base in isBaseAlias and /^l\d+$/ lookup
+    fn="$(extract_fn_body "imgStudioComposeReferenceCanvas" <<< "${c}" || true)"
+    alias_line="$(grep 'const[[:space:]]*isBaseAlias[[:space:]]*=' <<< "${fn}" | head -n 1 || true)"
+    if [[ -z "${alias_line}" ]] || ! grep -qF "refLow === 'l0'" <<< "${alias_line}" || ! grep -qF "refLow === 'layer_base'" <<< "${alias_line}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S1: imgStudioComposeReferenceCanvas isBaseAlias missing refLow === 'l0' or refLow === 'layer_base'" >&2
+        failed=1
+    fi
+    if ! grep -qF '/^l\d+$/' <<< "${fn}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S1: imgStudioComposeReferenceCanvas missing /^l\\d+\$/ layer lookup" >&2
+        failed=1
+    fi
+    # S2: imgStudioFindLayerById resolves l0/base/original/layer_base case-insensitively
+    fn="$(extract_fn_body "imgStudioFindLayerById" <<< "${c}" || true)"
+    if [[ -z "${fn}" ]] || ! grep -qF '.toLowerCase()' <<< "${fn}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S2: imgStudioFindLayerById missing toLowerCase()" >&2
+        failed=1
+    fi
+    for tok in "'l0'" "'base'" "'original'" "'layer_base'"; do
+        if ! grep -qF "${tok}" <<< "${fn}"; then
+            echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S2: imgStudioFindLayerById missing alias ${tok}" >&2
+            failed=1
+        fi
+    done
+    # S3: imgStudioExecuteEditorOps normalizes op.target -> op.layer and flattens op.points
+    fn="$(extract_fn_body "imgStudioExecuteEditorOps" <<< "${c}" || true)"
+    if [[ -z "${fn}" ]] || ! grep -qE 'if[[:space:]]*\([[:space:]]*!op\.layer[[:space:]]*&&[[:space:]]*op\.target[[:space:]]*\)' <<< "${fn}" || ! grep -qE 'op\.layer[[:space:]]*=[[:space:]]*op\.target' <<< "${fn}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S3: imgStudioExecuteEditorOps missing op.target -> op.layer normalization" >&2
+        failed=1
+    fi
+    if [[ -z "${fn}" ]] || ! grep -qE 'op\.points[[:space:]]*=[[:space:]]*imgStudioFlattenPoints\(' <<< "${fn}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S3: imgStudioExecuteEditorOps missing imgStudioFlattenPoints normalization" >&2
+        failed=1
+    fi
+    # S4: image_prompt_assist_ops.v allowlists 'svg' and calls sanitize_prompt_assist_svg
+    c="$(strip_c_comments "${ops}")"
+    allow_list="$(awk '/const[ \t]+prompt_assist_editor_op_allowlist[ \t]*=/{f=1} f{print; if(/\]/) exit 0}' <<< "${c}")"
+    if [[ -z "${allow_list}" ]] || ! grep -qF "'svg'" <<< "${allow_list}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S4: prompt_assist_editor_op_allowlist missing 'svg'" >&2
+        failed=1
+    fi
+    if ! grep -qE 'sanitize_prompt_assist_svg[[:space:]]*\(' <<< "${c}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S4: image_prompt_assist_ops.v missing sanitize_prompt_assist_svg() call" >&2
+        failed=1
+    fi
+    # S5: image_prompt_assist_plan.v guards regions stripping and invert_mask reset with && !input.has_sel_editor_ops
+    c="$(strip_c_comments "${plan}")"
+    fn="$(extract_fn_body "normalize_plan_edit" <<< "${c}" || true)"
+    if [[ -z "${fn}" ]] || ! grep -qE 'regions[[:space:]]*:=[[:space:]]*if[[:space:]]+ctx\.has_mask[[:space:]]*&&[[:space:]]*!input\.has_sel_editor_ops' <<< "${fn}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S5: normalize_plan_edit regions stripping missing && !input.has_sel_editor_ops" >&2
+        failed=1
+    fi
+    if [[ -z "${fn}" ]] || ! grep -qE 'raw_invert[[:space:]]*:=[[:space:]]*.*ctx\.has_mask[[:space:]]*&&[[:space:]]*!input\.has_sel_editor_ops' <<< "${fn}"; then
+        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S5: normalize_plan_edit invert_mask reset missing && !input.has_sel_editor_ops" >&2
+        failed=1
+    fi
+    [[ "${failed}" -eq 0 ]] || return 1
+    echo "PASS [l0_ref_flatten_svg_and_sel_ops]"
+}
+
 run_all() {
     local repo="$1" rc=0
     [[ -d "${repo}" ]] || { echo "FATAL: repo not found: ${repo}" >&2; return 2; }
@@ -503,6 +573,7 @@ run_all() {
     check_full_coverage_and_cross_surface_wire_gate "${repo}" || rc=1
     check_no_cpu_neural_preproc_lockfree_catalog_and_interrupt_wiring "${repo}" || rc=1
     check_vlm_editor_ops_schema_and_admin_nocache "${repo}" || rc=1
+    check_l0_ref_flatten_svg_and_sel_ops "${repo}" || rc=1
     return "${rc}"
 }
 
@@ -602,6 +673,24 @@ const adj = op.adjust;
 const opts = { invert: false };
 const tx = sh.x1;
 p.mask_b64 = '';
+function imgStudioFindLayerById(idOrShort) {
+	const resLow = String(idOrShort || '').toLowerCase();
+	if (resLow === 'l0' || resLow === 'base' || resLow === 'original' || resLow === 'layer_base') return null;
+	return null;
+}
+async function imgStudioExecuteEditorOps(ops) {
+	const op = ops[0];
+	if (!op.layer && op.target)
+		op.layer = op.target;
+	if (Array.isArray(op.points))
+		op.points = imgStudioFlattenPoints(op.points);
+}
+async function imgStudioComposeReferenceCanvas(rawRef) {
+	const refLow = String(rawRef || '').toLowerCase();
+	const isBaseAlias = refLow === 'original' || refLow === 'base' || refLow === 'l0' || refLow === 'layer_base';
+	if (isBaseAlias) return;
+	if (/^l\d+$/.test(refLow)) return;
+}
 EOF
     cat > "${d}/src/server/image_prompt_assist_layers.v" <<'EOF'
 fn svg_has_external_url(s string) bool { return s.contains('url(') }
@@ -622,9 +711,22 @@ fn handle() {
 EOF
     cat > "${d}/src/server/image_prompt_assist_plan.v" <<'EOF'
 fn prompt_assist_edit_rules() string { return 'Respond with minified single-line JSON. Required minimal schema: {"editor_ops":[],"skip_diffusion":false}.' }
-fn normalize_plan_edit(r PromptAssistRegion) bool { return r.x1 <= 0.01 && r.y1 <= 0.01 && r.x2 >= 0.99 && r.y2 >= 0.99 }
+fn normalize_plan_edit(r PromptAssistRegion) bool {
+	mut regions := if ctx.has_mask && !input.has_sel_editor_ops { [] } else { input.regions }
+	raw_invert := if edit_mode != 'inpaint' || (ctx.has_mask && !input.has_sel_editor_ops) { false } else { true }
+	_ = regions
+	_ = raw_invert
+	return r.x1 <= 0.01 && r.y1 <= 0.01 && r.x2 >= 0.99 && r.y2 >= 0.99
+}
 EOF
     cat > "${d}/src/server/image_prompt_assist_ops.v" <<'EOF'
+const prompt_assist_editor_op_allowlist = [
+	'stack.create',
+	'svg',
+]
+fn sanitize_op_arg(val string) !string {
+	return sanitize_prompt_assist_svg(val)!
+}
 fn prompt_assist_editor_ops_rules() string {
 	return 'Inspect LIVE LAYER STACK: and target L0 directly. EXAMPLES: {"editor_ops":[{"op":"fx.vignette","target":"L0","amount":0.35}],"skip_diffusion":true}.'
 }
@@ -708,7 +810,7 @@ run_self_test() {
     EXT_TMP_DIRS+=("${bt}")
     write_clean_ext_fixture "${bt}/pos"
     out="$(bash "${sb}" --repo "${bt}/pos" 2>&1)" || { echo "SELF-TEST FAIL: pos failed: ${out}" >&2; return 1; }
-    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R GREEN"
+    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S GREEN"
 
     write_clean_ext_fixture "${bt}/sab_l"
     sed -i 's/stride_px: 64/stride_px: 8/' "${bt}/sab_l/src/server/image_api_ext.v"
@@ -782,7 +884,27 @@ run_self_test() {
     sed -i "/\/admin\/app\.js/{n;s/no-cache/public, max-age=3600/;}" "${bt}/sab_r4/src/server/router_dispatch.v"
     assert_ext_sabotage_fails "sabotage-R4-missing-admin-nocache" "${bt}/sab_r4" "FAIL [vlm_editor_ops_schema_and_admin_nocache]"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 18 sabotage RED proofs passed)"
+    write_clean_ext_fixture "${bt}/sab_s1"
+    sed -i "s/ || refLow === 'l0' || refLow === 'layer_base'//" "${bt}/sab_s1/web/admin.js"
+    assert_ext_sabotage_fails "sabotage-S1-missing-l0-base-alias" "${bt}/sab_s1" "FAIL [l0_ref_flatten_svg_and_sel_ops]"
+
+    write_clean_ext_fixture "${bt}/sab_s2"
+    sed -i "s/String(idOrShort || '').toLowerCase()/String(idOrShort || '')/" "${bt}/sab_s2/web/admin.js"
+    assert_ext_sabotage_fails "sabotage-S2-case-sensitive-find-layer" "${bt}/sab_s2" "FAIL [l0_ref_flatten_svg_and_sel_ops]"
+
+    write_clean_ext_fixture "${bt}/sab_s3"
+    sed -i "s/imgStudioFlattenPoints(op.points)/op.points/" "${bt}/sab_s3/web/admin.js"
+    assert_ext_sabotage_fails "sabotage-S3-missing-flatten-points" "${bt}/sab_s3" "FAIL [l0_ref_flatten_svg_and_sel_ops]"
+
+    write_clean_ext_fixture "${bt}/sab_s4"
+    sed -i "/'svg',/d" "${bt}/sab_s4/src/server/image_prompt_assist_ops.v"
+    assert_ext_sabotage_fails "sabotage-S4-missing-svg-allowlist" "${bt}/sab_s4" "FAIL [l0_ref_flatten_svg_and_sel_ops]"
+
+    write_clean_ext_fixture "${bt}/sab_s5"
+    sed -i "s/ && !input.has_sel_editor_ops//" "${bt}/sab_s5/src/server/image_prompt_assist_plan.v"
+    assert_ext_sabotage_fails "sabotage-S5-missing-has-sel-editor-ops-guard" "${bt}/sab_s5" "FAIL [l0_ref_flatten_svg_and_sel_ops]"
+
+    echo "SELF-TEST VERDICT: GREEN (1 positive + 23 sabotage RED proofs passed)"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then

@@ -421,3 +421,38 @@ fn test_wire_contract_editor_ops_svg_sanitization_and_length() {
 	got1 := (args1['svg_markup'] or { panic('missing svg_markup field') }).str()
 	assert got1 == long_svg, 'expected svg_markup preserved intact without 256-byte truncation (got len=${got1.len}, want ${long_svg.len})'
 }
+
+fn test_wire_contract_admin_js_l0_flatten_and_quick_ops() {
+	admin_js := wc_read_web_file('admin.js')
+
+	// 1. L0 / layer_base alias resolution, point flattening, and target fallback.
+	required_snippets := [
+		"refLow === 'l0'",
+		"refLow === 'layer_base'",
+		'imgStudioFlattenPoints',
+		'if (!op.layer && op.target)',
+	]
+	for s in required_snippets {
+		assert admin_js.contains(s), 'web/admin.js missing required contract snippet: ${s}'
+	}
+
+	// 2. Reject stale/nonexistent quick-op names.
+	stale_quick_ops := [
+		"'tone.shadows_highlights'",
+		"'fx.unsharp_mask'",
+		"'sel.cutout'",
+	]
+	for tok in stale_quick_ops {
+		assert !admin_js.contains(tok), 'web/admin.js contains stale/rejected quick-op name: ${tok}'
+	}
+
+	// 3. Require real quick-op names.
+	real_quick_ops := [
+		"'tone.shadow_highlight'",
+		"'fx.sharpen'",
+		"'sel.subject'",
+	]
+	for tok in real_quick_ops {
+		assert admin_js.contains(tok), 'web/admin.js missing real quick-op name: ${tok}'
+	}
+}
