@@ -243,22 +243,32 @@ pub:
 }
 
 fn strip_think_for_consensus(content string) string {
-	open_tag := '<think>'
-	close_tag := '</think>'
 	mut sb := strings.new_builder(content.len)
 	mut pos := 0
 	for pos < content.len {
-		open_idx := content.index_after(open_tag, pos) or { -1 }
+		open_xml := content.index_after('<think>', pos) or { -1 }
+		open_br := content.index_after('[THINK]', pos) or { -1 }
+		open_idx := if open_xml >= 0 && (open_br < 0 || open_xml < open_br) {
+			open_xml
+		} else {
+			open_br
+		}
 		if open_idx < 0 {
 			sb.write_string(content[pos..])
 			break
 		}
 		sb.write_string(content[pos..open_idx])
-		close_idx := content.index_after(close_tag, open_idx + open_tag.len) or { -1 }
+		close_xml := content.index_after('</think>', open_idx + 7) or { -1 }
+		close_br := content.index_after('[/THINK]', open_idx + 7) or { -1 }
+		close_idx := if close_xml >= 0 && (close_br < 0 || close_xml < close_br) {
+			close_xml
+		} else {
+			close_br
+		}
 		if close_idx < 0 {
 			break
 		}
-		pos = close_idx + close_tag.len
+		pos = close_idx + 8
 	}
 	return sb.str()
 }

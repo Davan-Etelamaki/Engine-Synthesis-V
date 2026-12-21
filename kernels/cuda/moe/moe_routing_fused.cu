@@ -1,5 +1,6 @@
 #include "es_kernels/moe.h"
 #include "common/es_pdl.cuh"
+#include <atomic>
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -7,6 +8,13 @@
 #include <stdint.h>
 
 namespace {
+
+constexpr float MOE_LOG2E = 1.4426950408889634f;
+__device__ __forceinline__ float moe_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 // ============================================================================
 // Batch Singleton-Expert Sharing
@@ -86,7 +94,7 @@ __global__ void moe_singleton_share_f32_kernel(
             if (best_alt >= 0) {
                 r_ids[k] = best_alt;
                 // Update weight proportionally by exp(best_l - orig_l)
-                r_wts[k] = r_wts[k] * expf(best_l - orig_l);
+                r_wts[k] = r_wts[k] * moe_ex2_approx((best_l - orig_l) * MOE_LOG2E);
                 row_changed = true;
                 ++local_swaps;
             }
@@ -124,11 +132,12 @@ __device__ __forceinline__ void es_warp_topk_softmax_from_smem(
 {
     const int k_lim = top_k < 32 ? top_k : 32;
     for (int k = 0; k < k_lim; ++k) {
-        float best_v = -1e30f;
+        float best_v = -INFINITY;
         int32_t best_e = -1;
         for (int e = lane; e < num_experts; e += 32) {
             float v = sh_logits[e];
-            if (v > best_v || (v == best_v && (best_e < 0 || e < best_e))) {
+            if (isnan(v)) v = -INFINITY;
+            if (best_e < 0 || v > best_v || (v == best_v && e < best_e)) {
                 best_v = v;
                 best_e = e;
             }
@@ -155,14 +164,14 @@ __device__ __forceinline__ void es_warp_topk_softmax_from_smem(
     const float mx = sh_top_vals[0];
     float p = 0.0f;
     if (lane < k_lim && sh_top_ids[lane] >= 0) {
-        p = expf(sh_top_vals[lane] - mx);
+        p = moe_ex2_approx((sh_top_vals[lane] - mx) * MOE_LOG2E);
     }
     float sum = p;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
     }
-    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    const float inv = (sum > 0.0f) ? __fdividef(1.0f, sum) : 0.0f;
     if (lane < k_lim) {
         dst_ids[lane] = sh_top_ids[lane];
         dst_wts[lane] = p * inv;
@@ -204,7 +213,7 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
 
     // 1. Warp-cooperative top-K over cache-conditioned logits
     for (int k = 0; k < k_lim; ++k) {
-        float best_v = -1e30f;
+        float best_v = -INFINITY;
         int32_t best_e = -1;
         for (int e = lane; e < num_experts; e += 32) {
             bool used = false;
@@ -218,7 +227,8 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
             float v = logits[e];
             if (resident_mask && resident_mask[e]) v += resident_bonus;
             if (prior_bias) v += prior_bias[e];
-            if (v > best_v || (v == best_v && (best_e < 0 || e < best_e))) {
+            if (isnan(v)) v = -INFINITY;
+            if (best_e < 0 || v > best_v || (v == best_v && e < best_e)) {
                 best_v = v;
                 best_e = e;
             }
@@ -242,13 +252,13 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
     // 2. Warp-cooperative softmax over selected top-k
     {
         const float max_v = sh_vals[warp][0];
-        float p = (lane < k_lim && sh_ids[warp][lane] >= 0) ? expf(sh_vals[warp][lane] - max_v) : 0.0f;
+        float p = (lane < k_lim && sh_ids[warp][lane] >= 0) ? moe_ex2_approx((sh_vals[warp][lane] - max_v) * MOE_LOG2E) : 0.0f;
         float sum_exp = p;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             sum_exp += __shfl_xor_sync(0xFFFFFFFFu, sum_exp, off);
         }
-        const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+        const float inv_sum = (sum_exp > 0.0f) ? __fdividef(1.0f, sum_exp) : 0.0f;
         if (lane < k_lim) {
             sh_probs[warp][lane] = p * inv_sum;
         }
@@ -267,7 +277,7 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
             if (eid < 0 || resident_mask[eid]) continue;
             if (sh_probs[warp][k] >= soft_route_thresh) continue;
 
-            float best_rv = -1e30f;
+            float best_rv = -INFINITY;
             int32_t best_re = -1;
             for (int e = lane; e < num_experts; e += 32) {
                 if (!resident_mask[e]) continue;
@@ -280,7 +290,8 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
                 }
                 if (used) continue;
                 float v = logits[e] + resident_bonus + (prior_bias ? prior_bias[e] : 0.0f);
-                if (v > best_rv || (v == best_rv && (best_re < 0 || e < best_re))) {
+                if (isnan(v)) v = -INFINITY;
+                if (best_re < 0 || v > best_rv || (v == best_rv && e < best_re)) {
                     best_rv = v;
                     best_re = e;
                 }
@@ -309,13 +320,13 @@ __global__ void moe_route_prior_soft_keep_f32_kernel(
             for (int off = 16; off > 0; off >>= 1) {
                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
             }
-            float p = (lane < k_lim && sh_ids[warp][lane] >= 0) ? expf(sh_vals[warp][lane] - mx) : 0.0f;
+            float p = (lane < k_lim && sh_ids[warp][lane] >= 0) ? moe_ex2_approx((sh_vals[warp][lane] - mx) * MOE_LOG2E) : 0.0f;
             float se = p;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 se += __shfl_xor_sync(0xFFFFFFFFu, se, off);
             }
-            const float is = (se > 0.0f) ? (1.0f / se) : 0.0f;
+            const float is = (se > 0.0f) ? __fdividef(1.0f, se) : 0.0f;
             if (lane < k_lim) {
                 sh_probs[warp][lane] = p * is;
             }
@@ -365,19 +376,27 @@ __global__ void moe_more_lookahead_stage1_kernel(
     }
 }
 
-__global__ void moe_more_lookahead_topk_kernel(
+__global__ __launch_bounds__(128)
+void moe_more_lookahead_topk_kernel(
     const float* __restrict__ expert_scores,
     int32_t* __restrict__ out_prefetch_ids,
     float* __restrict__ out_prefetch_scores,
     int32_t num_experts,
     int32_t prefetch_k)
 {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    // Deterministic selection of top prefetch_k experts
+    if (blockIdx.x != 0) return;
+    constexpr int kWarps = 4;
+    __shared__ float sh_wval[kWarps];
+    __shared__ int32_t sh_wid[kWarps];
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
     for (int k = 0; k < prefetch_k; ++k) {
         float best_v = -1e30f;
         int32_t best_e = -1;
-        for (int e = 0; e < num_experts; ++e) {
+        for (int e = tid; e < num_experts; e += 128) {
             bool used = false;
             for (int j = 0; j < k; ++j) {
                 if (out_prefetch_ids[j] == e) { used = true; break; }
@@ -389,8 +408,38 @@ __global__ void moe_more_lookahead_topk_kernel(
                 best_e = e;
             }
         }
-        out_prefetch_ids[k] = best_e;
-        if (out_prefetch_scores) out_prefetch_scores[k] = best_v;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+            if (ov > best_v || (ov == best_v && oe >= 0 && (best_e < 0 || oe < best_e))) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            sh_wval[warp] = best_v;
+            sh_wid[warp] = best_e;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < kWarps) ? sh_wval[lane] : -1e30f;
+            int32_t e = (lane < kWarps) ? sh_wid[lane] : -1;
+            #pragma unroll
+            for (int off = kWarps / 2; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+                int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, e, off);
+                if (ov > v || (ov == v && oe >= 0 && (e < 0 || oe < e))) {
+                    v = ov;
+                    e = oe;
+                }
+            }
+            if (lane == 0) {
+                out_prefetch_ids[k] = e;
+                if (out_prefetch_scores) out_prefetch_scores[k] = v;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -466,7 +515,7 @@ __global__ void moe_fused_router_shared_gu_kernel(
         acc_u += __shfl_xor_sync(0xFFFFFFFFu, acc_u, m);
     }
     if (lane == 0) {
-        float silu = acc_g / (1.0f + expf(-acc_g));
+        float silu = __fdividef(acc_g, 1.0f + moe_ex2_approx((-acc_g) * MOE_LOG2E));
         out_shared_swiglu_f16[(int64_t)row * shared_inter_dim + col] = __float2half_rn(silu * acc_u);
     }
 }
@@ -761,7 +810,7 @@ es_status_t es_moe_more_lookahead_f16(
         scratch_scores_f32, rows, hidden_dim, num_experts);
     if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
 
-    moe_more_lookahead_topk_kernel<<<1, 1, 0, (cudaStream_t)stream>>>(
+    moe_more_lookahead_topk_kernel<<<1, 128, 0, (cudaStream_t)stream>>>(
         scratch_scores_f32, out_prefetch_ids, out_prefetch_scores, num_experts, prefetch_k);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
@@ -858,10 +907,17 @@ es_status_t es_moe_cluster_router_dsmem_f16(
     const size_t smem_bytes = (size_t)num_experts * sizeof(float);
     if (smem_bytes > 48000u) return ES_ERR_UNSUPPORTED;
 
+    static std::atomic<int> s_cc_major[16] = {};
     int dev = 0;
     int major = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) {
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+        int cached_maj = s_cc_major[dev].load(std::memory_order_relaxed);
+        if (cached_maj == 0) {
+            int m = 0;
+            cached_maj = (cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && m > 0) ? m : 8;
+            s_cc_major[dev].store(cached_maj, std::memory_order_relaxed);
+        }
+        major = cached_maj;
     }
     const unsigned int cluster_x = (major >= 9) ? 4u : 1u;
 

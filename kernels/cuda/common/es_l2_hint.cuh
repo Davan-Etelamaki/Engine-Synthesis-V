@@ -39,6 +39,19 @@ __device__ __forceinline__ uint32_t es_ld_evict_first_u32(const uint32_t* ptr, u
 #endif
 }
 
+__device__ __forceinline__ uint32_t es_ld_l1_evict_first_u32(const uint32_t* ptr, uint64_t policy) {
+#if ES_USE_L2_CACHE_HINT
+    uint32_t val;
+    asm("ld.global.nc.L1::evict_first.L2::cache_hint.L2::256B.u32 %0, [%1], %2;"
+        : "=r"(val)
+        : "l"(ptr), "l"(static_cast<unsigned long long>(policy)));
+    return val;
+#else
+    (void)policy;
+    return __ldg(ptr);
+#endif
+}
+
 __device__ __forceinline__ uint4 es_ld_evict_first_u32x4(const void* ptr, uint64_t policy) {
 #if ES_USE_L2_CACHE_HINT
     uint4 val;

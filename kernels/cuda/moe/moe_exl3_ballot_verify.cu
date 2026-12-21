@@ -867,12 +867,21 @@ void moe_exl3_ballot_dn_kernel(
 
     auto signal_done_row = [&](int32_t r) {
         if (fused_out_f16 != nullptr && done_counters != nullptr && warp == 0) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 700
             __threadfence();
+#endif
             __syncwarp();
             const int dslot = r * MOE_DECODE_DONE_CHUNKS + nb;
             int arrived = 0;
             if (lane == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], %2;\n"
+                             : "=r"(arrived)
+                             : "l"(&done_counters[dslot]), "r"(1)
+                             : "memory");
+#else
                 arrived = atomicAdd(&done_counters[dslot], 1);
+#endif
             }
             if (__shfl_sync(0xffffffffu, arrived, 0) == total_contributors - 1) {
                 const int64_t chunk_base = ((int64_t)r * dn_nchunks + nb) * total_contributors * 128 + lane * 4;
@@ -907,11 +916,19 @@ void moe_exl3_ballot_dn_kernel(
                     if (c0 + 3 < hidden_dim) dst[3] = __float2half_rn(a3);
                 }
                 __syncwarp();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                if (lane == 0) {
+                    asm volatile("st.global.release.gpu.s32 [%0], %1;\n"
+                                 :: "l"(&done_counters[dslot]), "r"(0)
+                                 : "memory");
+                }
+#else
                 __threadfence();
                 if (lane == 0) {
                     atomicExch(&done_counters[dslot], 0);
                 }
                 __threadfence();
+#endif
             }
         }
     };

@@ -1,292 +1,17 @@
-#include "es_kernels/ops.h"
-#include "common/es_pdl.cuh"
-#include <cooperative_groups.h>
-#include "gemv/gemv_common.cuh"
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
-#include <math.h>
-#include <stdint.h>
+#include "norm_rope_helpers.cuh"
 
 namespace {
 
-constexpr float ES_PI = 3.14159265358979323846f;
-constexpr float ES_HAD128_SCALE = 0.08838834764831845f;  // 1 / sqrt(128)
-
-__device__ __forceinline__ uint4 pack_f8_to_u4(
-    float f0, float f1, float f2, float f3,
-    float f4, float f5, float f6, float f7)
-{
-    half2 h0 = __floats2half2_rn(f0, f1);
-    half2 h1 = __floats2half2_rn(f2, f3);
-    half2 h2 = __floats2half2_rn(f4, f5);
-    half2 h3 = __floats2half2_rn(f6, f7);
-    uint4 out;
-    out.x = *reinterpret_cast<const uint32_t*>(&h0);
-    out.y = *reinterpret_cast<const uint32_t*>(&h1);
-    out.z = *reinterpret_cast<const uint32_t*>(&h2);
-    out.w = *reinterpret_cast<const uint32_t*>(&h3);
-    return out;
-}
-
-__device__ __forceinline__ void unpack_u4_to_f8(
-    uint4 v,
-    float& f0, float& f1, float& f2, float& f3,
-    float& f4, float& f5, float& f6, float& f7)
-{
-    float2 p0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
-    float2 p1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
-    float2 p2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
-    float2 p3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
-    f0 = p0.x; f1 = p0.y;
-    f2 = p1.x; f3 = p1.y;
-    f4 = p2.x; f5 = p2.y;
-    f6 = p3.x; f7 = p3.y;
-}
-
-__device__ __forceinline__ float norm_block_sum(float val, float* sh_warps, int num_warps) {
-    int lane = threadIdx.x & 31;
-    int warp_id = threadIdx.x >> 5;
-    for (int m = 16; m > 0; m >>= 1) {
-        val += __shfl_xor_sync(0xFFFFFFFFu, val, m);
-    }
-    if (lane == 0) sh_warps[warp_id] = val;
-    __syncthreads();
-    if (warp_id == 0) {
-        float t = (lane < num_warps) ? sh_warps[lane] : 0.0f;
-        for (int m = 16; m > 0; m >>= 1) {
-            t += __shfl_xor_sync(0xFFFFFFFFu, t, m);
-        }
-        if (lane == 0) sh_warps[0] = t;
-    }
-    __syncthreads();
-    return sh_warps[0];
-}
-
-__global__ void rmsnorm_f16_kernel(
-    const half* __restrict__ x,
-    const half* __restrict__ weight,
-    half* __restrict__ residual,
-    half* __restrict__ out,
-    int32_t hidden_dim,
-    float eps,
-    int32_t add_residual,
-    int32_t unit_offset)
-{
-    __shared__ float sh_warps[32];
-    int row = blockIdx.x;
-    int tid = threadIdx.x;
-    int num_warps = (blockDim.x + 31) >> 5;
-    int64_t row_off = (int64_t)row * hidden_dim;
-    const half* x_row = x + row_off;
-    half* res_row = residual ? (residual + row_off) : nullptr;
-    half* out_row = out + row_off;
-
-    es_internal::es_pdl_wait();
-
-    bool vec8_ok = ((hidden_dim & 7) == 0) &&
-                   ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u) &&
-                   ((reinterpret_cast<uintptr_t>(out_row) & 15u) == 0u) &&
-                   (!weight || ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u)) &&
-                   (!add_residual || !res_row || ((reinterpret_cast<uintptr_t>(res_row) & 15u) == 0u));
-
-    float sq_sum = 0.0f;
-    if (vec8_ok) {
-        constexpr int MAX_REG_VECS = 4;
-        int vecs = hidden_dim >> 3;
-        const uint4* x4 = reinterpret_cast<const uint4*>(x_row);
-        uint4* r4 = reinterpret_cast<uint4*>(res_row);
-        const uint4* w4 = reinterpret_cast<const uint4*>(weight);
-        uint4* o4 = reinterpret_cast<uint4*>(out_row);
-
-        if (vecs <= MAX_REG_VECS * (int)blockDim.x) {
-            uint4 reg_v[MAX_REG_VECS];
-            int count = 0;
-            for (int v = tid; v < vecs; v += blockDim.x) {
-                float x0, x1, x2, x3, x4v, x5, x6, x7;
-                uint4 xv = x4[v];
-                unpack_u4_to_f8(xv, x0, x1, x2, x3, x4v, x5, x6, x7);
-                if (add_residual && r4) {
-                    float r0, r1, r2, r3, r4v, r5, r6, r7;
-                    unpack_u4_to_f8(r4[v], r0, r1, r2, r3, r4v, r5, r6, r7);
-                    x0 += r0; x1 += r1; x2 += r2; x3 += r3;
-                    x4v += r4v; x5 += r5; x6 += r6; x7 += r7;
-                    xv = pack_f8_to_u4(x0, x1, x2, x3, x4v, x5, x6, x7);
-                    r4[v] = xv;
-                }
-                reg_v[count++] = xv;
-                sq_sum += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
-                          x4v * x4v + x5 * x5 + x6 * x6 + x7 * x7;
-            }
-            float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
-            float inv_rms = rsqrtf(total_sq / (float)hidden_dim + eps);
-            float bias = unit_offset ? 1.0f : 0.0f;
-
-            int idx = 0;
-            for (int v = tid; v < vecs; v += blockDim.x) {
-                float s0, s1, s2, s3, s4, s5, s6, s7;
-                unpack_u4_to_f8(reg_v[idx++], s0, s1, s2, s3, s4, s5, s6, s7);
-                if (w4) {
-                    float w0, w1, w2, w3, w4v, w5, w6, w7;
-                    unpack_u4_to_f8(w4[v], w0, w1, w2, w3, w4v, w5, w6, w7);
-                    o4[v] = pack_f8_to_u4(
-                        s0 * inv_rms * (w0 + bias), s1 * inv_rms * (w1 + bias),
-                        s2 * inv_rms * (w2 + bias), s3 * inv_rms * (w3 + bias),
-                        s4 * inv_rms * (w4v + bias), s5 * inv_rms * (w5 + bias),
-                        s6 * inv_rms * (w6 + bias), s7 * inv_rms * (w7 + bias));
-                } else {
-                    o4[v] = pack_f8_to_u4(
-                        s0 * inv_rms, s1 * inv_rms, s2 * inv_rms, s3 * inv_rms,
-                        s4 * inv_rms, s5 * inv_rms, s6 * inv_rms, s7 * inv_rms);
-                }
-            }
-        } else {
-            if (add_residual && r4) {
-                for (int v = tid; v < vecs; v += blockDim.x) {
-                    float x0, x1, x2, x3, x4v, x5, x6, x7;
-                    float r0, r1, r2, r3, r4v, r5, r6, r7;
-                    unpack_u4_to_f8(x4[v], x0, x1, x2, x3, x4v, x5, x6, x7);
-                    unpack_u4_to_f8(r4[v], r0, r1, r2, r3, r4v, r5, r6, r7);
-                    x0 += r0; x1 += r1; x2 += r2; x3 += r3;
-                    x4v += r4v; x5 += r5; x6 += r6; x7 += r7;
-                    r4[v] = pack_f8_to_u4(x0, x1, x2, x3, x4v, x5, x6, x7);
-                    sq_sum += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
-                              x4v * x4v + x5 * x5 + x6 * x6 + x7 * x7;
-                }
-            } else {
-                for (int v = tid; v < vecs; v += blockDim.x) {
-                    float x0, x1, x2, x3, x4v, x5, x6, x7;
-                    unpack_u4_to_f8(x4[v], x0, x1, x2, x3, x4v, x5, x6, x7);
-                    sq_sum += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
-                              x4v * x4v + x5 * x5 + x6 * x6 + x7 * x7;
-                }
-            }
-
-            float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
-            float inv_rms = rsqrtf(total_sq / (float)hidden_dim + eps);
-            float bias = unit_offset ? 1.0f : 0.0f;
-
-            const uint4* src4 = (add_residual && r4) ? reinterpret_cast<const uint4*>(r4) : x4;
-            for (int v = tid; v < vecs; v += blockDim.x) {
-                float s0, s1, s2, s3, s4, s5, s6, s7;
-                unpack_u4_to_f8(src4[v], s0, s1, s2, s3, s4, s5, s6, s7);
-                if (w4) {
-                    float w0, w1, w2, w3, w4v, w5, w6, w7;
-                    unpack_u4_to_f8(w4[v], w0, w1, w2, w3, w4v, w5, w6, w7);
-                    o4[v] = pack_f8_to_u4(
-                        s0 * inv_rms * (w0 + bias), s1 * inv_rms * (w1 + bias),
-                        s2 * inv_rms * (w2 + bias), s3 * inv_rms * (w3 + bias),
-                        s4 * inv_rms * (w4v + bias), s5 * inv_rms * (w5 + bias),
-                        s6 * inv_rms * (w6 + bias), s7 * inv_rms * (w7 + bias));
-                } else {
-                    o4[v] = pack_f8_to_u4(
-                        s0 * inv_rms, s1 * inv_rms, s2 * inv_rms, s3 * inv_rms,
-                        s4 * inv_rms, s5 * inv_rms, s6 * inv_rms, s7 * inv_rms);
-                }
-            }
-        }
-        es_internal::es_pdl_trigger_block();
-        return;
-    }
-
-    if (add_residual && res_row) {
-        for (int d = tid; d < hidden_dim; d += blockDim.x) {
-            float v = __half2float(x_row[d]) + __half2float(res_row[d]);
-            res_row[d] = __float2half(v);
-            sq_sum += v * v;
-        }
-    } else {
-        for (int d = tid; d < hidden_dim; d += blockDim.x) {
-            float v = __half2float(x_row[d]);
-            sq_sum += v * v;
-        }
-    }
-
-    float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
-    float inv_rms = rsqrtf(total_sq / (float)hidden_dim + eps);
-    float bias = unit_offset ? 1.0f : 0.0f;
-
-    const half* src = (add_residual && res_row) ? res_row : x_row;
-    for (int d = tid; d < hidden_dim; d += blockDim.x) {
-        float v = __half2float(src[d]);
-        float w = weight ? (__half2float(weight[d]) + bias) : 1.0f;
-        out_row[d] = __float2half(v * inv_rms * w);
-    }
-    es_internal::es_pdl_trigger_block();
-}
-
-__device__ __forceinline__ void rope_cs_pair(
-    int pair, int32_t pos, float neg_log2_base_over_half_rot,
-    float yarn_scale, float yarn_attn_factor,
-    float low_freq_dim, float high_freq_dim,
-    float& c, float& s)
-{
-    float freq = exp2f(neg_log2_base_over_half_rot * (float)pair);
-    float inv_freq = freq;
-    if (yarn_scale > 1.0f) {
-        float denom = fmaxf(high_freq_dim - low_freq_dim, 1e-5f);
-        float gamma = fminf(fmaxf(((float)pair - low_freq_dim) / denom, 0.0f), 1.0f);
-        inv_freq = gamma * (freq / yarn_scale) + (1.0f - gamma) * freq;
-    }
-    float angle = (float)pos * inv_freq;
-    float sv, cv;
-    __sincosf(angle, &sv, &cv);
-    c = cv * yarn_attn_factor;
-    s = sv * yarn_attn_factor;
-}
-
-__global__ void rope_yarn_f16_vec8_kernel(
-    half* __restrict__ q,
-    half* __restrict__ k,
-    const int32_t* __restrict__ d_positions,
-    int32_t num_q_heads,
-    int32_t num_kv_heads,
-    int32_t head_dim,
-    int32_t rotary_dim,
-    float neg_log2_base_over_half_rot,
-    float yarn_scale,
-    float yarn_attn_factor,
-    float low_freq_dim,
-    float high_freq_dim,
-    int32_t heads_per_cta)
-{
-    es_internal::es_pdl_wait();
-
-    const int row = (int)blockIdx.x;
-    const int h_start = (int)blockIdx.y * heads_per_cta;
-    const int max_heads = (num_q_heads > num_kv_heads) ? num_q_heads : num_kv_heads;
-    const int h_end = (h_start + heads_per_cta < max_heads) ? (h_start + heads_per_cta) : max_heads;
-    const int pair = (int)threadIdx.x;
-    const int half_rot = rotary_dim >> 1;
-
-    if (pair < half_rot) {
-        const int32_t pos = d_positions ? d_positions[row] : row;
-        float c, s;
-        rope_cs_pair(pair, pos, neg_log2_base_over_half_rot,
-                     yarn_scale, yarn_attn_factor, low_freq_dim, high_freq_dim, c, s);
-
-        const int q_end = (h_end < num_q_heads) ? h_end : num_q_heads;
-        for (int h = h_start; h < q_end; ++h) {
-            half* qh = q + ((int64_t)row * num_q_heads + h) * head_dim;
-            float q0 = __half2float(qh[pair]);
-            float q1 = __half2float(qh[pair + half_rot]);
-            qh[pair] = __float2half_rn(q0 * c - q1 * s);
-            qh[pair + half_rot] = __float2half_rn(q1 * c + q0 * s);
-        }
-
-        if (k) {
-            const int k_end = (h_end < num_kv_heads) ? h_end : num_kv_heads;
-            for (int h = h_start; h < k_end; ++h) {
-                half* kh = k + ((int64_t)row * num_kv_heads + h) * head_dim;
-                float k0 = __half2float(kh[pair]);
-                float k1 = __half2float(kh[pair + half_rot]);
-                kh[pair] = __float2half_rn(k0 * c - k1 * s);
-                kh[pair + half_rot] = __float2half_rn(k1 * c + k0 * s);
-            }
-        }
-    }
-    es_internal::es_pdl_trigger_block();
-}
+using es_internal_norm_rope::ES_HAD128_SCALE;
+using es_internal_norm_rope::ES_PI;
+using es_internal_norm_rope::cluster_rmsnorm_mix_f16_kernel;
+using es_internal_norm_rope::pack_f8_to_u4;
+using es_internal_norm_rope::rmsnorm_f16_kernel;
+using es_internal_norm_rope::rmsnorm_grouped_f32_f16_kernel;
+using es_internal_norm_rope::rmsnorm_per_head_f16_kernel;
+using es_internal_norm_rope::rope_mrope_3d_f16_kernel;
+using es_internal_norm_rope::rope_yarn_f16_vec8_kernel;
+using es_internal_norm_rope::unpack_u4_to_f8;
 
 __global__ void swiglu_f16_kernel(
     const half* __restrict__ gate,
@@ -396,185 +121,6 @@ __global__ void residual_add_f16_kernel(
     es_internal::es_pdl_trigger_block();
 }
 
-__global__ void rmsnorm_per_head_f16_kernel(
-    half* __restrict__ x,
-    const half* __restrict__ weight,
-    int32_t head_dim,
-    float eps,
-    int32_t unit_offset)
-{
-    __shared__ float sh_warps[32];
-    int64_t slice_idx = (int64_t)blockIdx.x;
-    int tid = threadIdx.x;
-    int num_warps = (blockDim.x + 31) >> 5;
-    half* row_ptr = x + slice_idx * head_dim;
-
-    es_internal::es_pdl_wait();
-
-    bool vec8_ok = ((head_dim & 7) == 0) &&
-                   ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) &&
-                   (!weight || ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u));
-
-    float sq_sum = 0.0f;
-    if (vec8_ok) {
-        int vecs = head_dim >> 3;
-        uint4* r4 = reinterpret_cast<uint4*>(row_ptr);
-        const uint4* w4 = reinterpret_cast<const uint4*>(weight);
-        if (vecs <= (int)blockDim.x) {
-            float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
-            float x4v = 0.0f, x5 = 0.0f, x6 = 0.0f, x7 = 0.0f;
-            if (tid < vecs) {
-                unpack_u4_to_f8(r4[tid], x0, x1, x2, x3, x4v, x5, x6, x7);
-                sq_sum = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
-                         x4v * x4v + x5 * x5 + x6 * x6 + x7 * x7;
-            }
-            float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
-            float inv_rms = rsqrtf(total_sq / (float)head_dim + eps);
-            float bias = unit_offset ? 1.0f : 0.0f;
-            if (tid < vecs) {
-                if (w4) {
-                    float w0, w1, w2, w3, w4v, w5, w6, w7;
-                    unpack_u4_to_f8(w4[tid], w0, w1, w2, w3, w4v, w5, w6, w7);
-                    r4[tid] = pack_f8_to_u4(
-                        x0 * inv_rms * (w0 + bias), x1 * inv_rms * (w1 + bias),
-                        x2 * inv_rms * (w2 + bias), x3 * inv_rms * (w3 + bias),
-                        x4v * inv_rms * (w4v + bias), x5 * inv_rms * (w5 + bias),
-                        x6 * inv_rms * (w6 + bias), x7 * inv_rms * (w7 + bias));
-                } else {
-                    r4[tid] = pack_f8_to_u4(
-                        x0 * inv_rms, x1 * inv_rms, x2 * inv_rms, x3 * inv_rms,
-                        x4v * inv_rms, x5 * inv_rms, x6 * inv_rms, x7 * inv_rms);
-                }
-            }
-        } else {
-            for (int v = tid; v < vecs; v += blockDim.x) {
-                float x0, x1, x2, x3, x4v, x5, x6, x7;
-                unpack_u4_to_f8(r4[v], x0, x1, x2, x3, x4v, x5, x6, x7);
-                sq_sum += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
-                          x4v * x4v + x5 * x5 + x6 * x6 + x7 * x7;
-            }
-            float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
-            float inv_rms = rsqrtf(total_sq / (float)head_dim + eps);
-            float bias = unit_offset ? 1.0f : 0.0f;
-            for (int v = tid; v < vecs; v += blockDim.x) {
-                float x0, x1, x2, x3, x4v, x5, x6, x7;
-                unpack_u4_to_f8(r4[v], x0, x1, x2, x3, x4v, x5, x6, x7);
-                if (w4) {
-                    float w0, w1, w2, w3, w4v, w5, w6, w7;
-                    unpack_u4_to_f8(w4[v], w0, w1, w2, w3, w4v, w5, w6, w7);
-                    r4[v] = pack_f8_to_u4(
-                        x0 * inv_rms * (w0 + bias), x1 * inv_rms * (w1 + bias),
-                        x2 * inv_rms * (w2 + bias), x3 * inv_rms * (w3 + bias),
-                        x4v * inv_rms * (w4v + bias), x5 * inv_rms * (w5 + bias),
-                        x6 * inv_rms * (w6 + bias), x7 * inv_rms * (w7 + bias));
-                } else {
-                    r4[v] = pack_f8_to_u4(
-                        x0 * inv_rms, x1 * inv_rms, x2 * inv_rms, x3 * inv_rms,
-                        x4v * inv_rms, x5 * inv_rms, x6 * inv_rms, x7 * inv_rms);
-                }
-            }
-        }
-        es_internal::es_pdl_trigger_block();
-        return;
-    }
-
-    for (int d = tid; d < head_dim; d += blockDim.x) {
-        float v = __half2float(row_ptr[d]);
-        sq_sum += v * v;
-    }
-
-    float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
-    float inv_rms = rsqrtf(total_sq / (float)head_dim + eps);
-    float bias = unit_offset ? 1.0f : 0.0f;
-
-    for (int d = tid; d < head_dim; d += blockDim.x) {
-        float v = __half2float(row_ptr[d]);
-        float w = weight ? (__half2float(weight[d]) + bias) : 1.0f;
-        row_ptr[d] = __float2half_rn(v * inv_rms * w);
-    }
-    es_internal::es_pdl_trigger_block();
-}
-
-// Grouped RMSNorm reading FP32 streams [rows_total, group_dim] laid out as
-// [row][group] and writing FP16. Slice s belongs to group s % num_groups,
-// selecting weight[g * group_dim + d].
-__global__ void rmsnorm_grouped_f32_f16_kernel(
-    const float* __restrict__ x,
-    const half* __restrict__ weight,
-    half* __restrict__ out,
-    int32_t group_dim,
-    int32_t num_groups,
-    float eps,
-    int32_t unit_offset)
-{
-    __shared__ float sh_warps[32];
-    int64_t slice_idx = (int64_t)blockIdx.x;
-    int tid = threadIdx.x;
-    int num_warps = (blockDim.x + 31) >> 5;
-    const float* row_ptr = x + slice_idx * (int64_t)group_dim;
-    half* out_ptr = out + slice_idx * (int64_t)group_dim;
-    const half* w_ptr = weight ? (weight + (slice_idx % num_groups) * (int64_t)group_dim) : nullptr;
-
-    es_internal::es_pdl_wait();
-
-    bool vec8_ok = ((group_dim & 7) == 0) &&
-                   ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) &&
-                   ((reinterpret_cast<uintptr_t>(out_ptr) & 15u) == 0u) &&
-                   (!w_ptr || ((reinterpret_cast<uintptr_t>(w_ptr) & 15u) == 0u));
-
-    float sq_sum = 0.0f;
-    if (vec8_ok) {
-        int vecs = group_dim >> 3;
-        const float4* x4 = reinterpret_cast<const float4*>(row_ptr);
-        for (int v = tid; v < vecs; v += blockDim.x) {
-            float4 a = x4[2 * v];
-            float4 b = x4[2 * v + 1];
-            sq_sum += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w +
-                      b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
-        }
-        float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
-        float inv_rms = rsqrtf(total_sq / (float)group_dim + eps);
-        float bias = unit_offset ? 1.0f : 0.0f;
-        const uint4* w4 = reinterpret_cast<const uint4*>(w_ptr);
-        uint4* o4 = reinterpret_cast<uint4*>(out_ptr);
-        for (int v = tid; v < vecs; v += blockDim.x) {
-            float4 a = x4[2 * v];
-            float4 b = x4[2 * v + 1];
-            if (w4) {
-                float w0, w1, w2, w3, w4v, w5, w6, w7;
-                unpack_u4_to_f8(w4[v], w0, w1, w2, w3, w4v, w5, w6, w7);
-                o4[v] = pack_f8_to_u4(
-                    a.x * inv_rms * (w0 + bias), a.y * inv_rms * (w1 + bias),
-                    a.z * inv_rms * (w2 + bias), a.w * inv_rms * (w3 + bias),
-                    b.x * inv_rms * (w4v + bias), b.y * inv_rms * (w5 + bias),
-                    b.z * inv_rms * (w6 + bias), b.w * inv_rms * (w7 + bias));
-            } else {
-                o4[v] = pack_f8_to_u4(
-                    a.x * inv_rms, a.y * inv_rms, a.z * inv_rms, a.w * inv_rms,
-                    b.x * inv_rms, b.y * inv_rms, b.z * inv_rms, b.w * inv_rms);
-            }
-        }
-        es_internal::es_pdl_trigger_block();
-        return;
-    }
-
-    for (int d = tid; d < group_dim; d += blockDim.x) {
-        float v = row_ptr[d];
-        sq_sum += v * v;
-    }
-
-    float total_sq = norm_block_sum(sq_sum, sh_warps, num_warps);
-    float inv_rms = rsqrtf(total_sq / (float)group_dim + eps);
-    float bias = unit_offset ? 1.0f : 0.0f;
-
-    for (int d = tid; d < group_dim; d += blockDim.x) {
-        float v = row_ptr[d];
-        float w = w_ptr ? (__half2float(w_ptr[d]) + bias) : 1.0f;
-        out_ptr[d] = __float2half_rn(v * inv_rms * w);
-    }
-    es_internal::es_pdl_trigger_block();
-}
-
 __global__ void cast_f16_to_f32_kernel(
     const half* __restrict__ src,
     float* __restrict__ dst,
@@ -629,7 +175,7 @@ __global__ void attn_sigmoid_gate_f16_kernel(
             unpack_u4_to_f8(in4[idx], v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                o[i] = v[i] / (1.0f + expf(-g[i]));
+                o[i] = (g[i] <= -88.0f) ? 0.0f : ((g[i] >= 88.0f) ? v[i] : (v[i] / (1.0f + expf(-g[i]))));
             }
             out4[idx] = pack_f8_to_u4(o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]);
         }
@@ -638,7 +184,8 @@ __global__ void attn_sigmoid_gate_f16_kernel(
         int32_t d = (int32_t)(idx - head_idx * head_dim);
         float g = __half2float(q_interleaved[(head_idx * 2 + 1) * head_dim + d]);
         float v = __half2float(attn_in[idx]);
-        attn_out[idx] = __float2half_rn(v / (1.0f + expf(-g)));
+        float out_v = (g <= -88.0f) ? 0.0f : ((g >= 88.0f) ? v : (v / (1.0f + expf(-g))));
+        attn_out[idx] = __float2half_rn(out_v);
     }
     es_internal::es_pdl_trigger_block();
 }
@@ -673,10 +220,15 @@ __global__ __launch_bounds__(128) void attn_sigmoid_gate_suh_had_f16_kernel(
                 uint2 sv = *reinterpret_cast<const uint2*>(suh_f16 + col_base);
                 float2 sp0 = __half22float2(*reinterpret_cast<const half2*>(&sv.x));
                 float2 sp1 = __half22float2(*reinterpret_cast<const half2*>(&sv.y));
-                s0 = sp0.x; s1 = sp0.y; s2 = sp1.x; s3 = sp1.y;
+                s0 = sp0.x;
+                s1 = sp0.y;
+                s2 = sp1.x;
+                s3 = sp1.y;
             } else {
-                s0 = __half2float(suh_f16[col_base + 0]); s1 = __half2float(suh_f16[col_base + 1]);
-                s2 = __half2float(suh_f16[col_base + 2]); s3 = __half2float(suh_f16[col_base + 3]);
+                s0 = __half2float(suh_f16[col_base + 0]);
+                s1 = __half2float(suh_f16[col_base + 1]);
+                s2 = __half2float(suh_f16[col_base + 2]);
+                s3 = __half2float(suh_f16[col_base + 3]);
             }
         }
     }
@@ -696,13 +248,23 @@ __global__ __launch_bounds__(128) void attn_sigmoid_gate_suh_had_f16_kernel(
             float2 ap1 = __half22float2(*reinterpret_cast<const half2*>(&av.y));
             float2 gp0 = __half22float2(*reinterpret_cast<const half2*>(&gv.x));
             float2 gp1 = __half22float2(*reinterpret_cast<const half2*>(&gv.y));
-            a0 = ap0.x; a1 = ap0.y; a2 = ap1.x; a3 = ap1.y;
-            g0 = gp0.x; g1 = gp0.y; g2 = gp1.x; g3 = gp1.y;
+            a0 = ap0.x;
+            a1 = ap0.y;
+            a2 = ap1.x;
+            a3 = ap1.y;
+            g0 = gp0.x;
+            g1 = gp0.y;
+            g2 = gp1.x;
+            g3 = gp1.y;
         } else {
-            a0 = __half2float(attn_f16[off + 0]); a1 = __half2float(attn_f16[off + 1]);
-            a2 = __half2float(attn_f16[off + 2]); a3 = __half2float(attn_f16[off + 3]);
-            g0 = __half2float(gate_f16[off + 0]); g1 = __half2float(gate_f16[off + 1]);
-            g2 = __half2float(gate_f16[off + 2]); g3 = __half2float(gate_f16[off + 3]);
+            a0 = __half2float(attn_f16[off + 0]);
+            a1 = __half2float(attn_f16[off + 1]);
+            a2 = __half2float(attn_f16[off + 2]);
+            a3 = __half2float(attn_f16[off + 3]);
+            g0 = __half2float(gate_f16[off + 0]);
+            g1 = __half2float(gate_f16[off + 1]);
+            g2 = __half2float(gate_f16[off + 2]);
+            g3 = __half2float(gate_f16[off + 3]);
         }
 
         float v0 = (a0 / (1.0f + expf(-g0))) * s0;
@@ -710,9 +272,14 @@ __global__ __launch_bounds__(128) void attn_sigmoid_gate_suh_had_f16_kernel(
         float v2 = (a2 / (1.0f + expf(-g2))) * s2;
         float v3 = (a3 / (1.0f + expf(-g3))) * s3;
 
-        float t0 = v0 + v1, d0 = v0 - v1;
-        float t1 = v2 + v3, d1 = v2 - v3;
-        float h0 = t0 + t1, h1 = d0 + d1, h2 = t0 - t1, h3 = d0 - d1;
+        float t0 = v0 + v1;
+        float d0 = v0 - v1;
+        float t1 = v2 + v3;
+        float d1 = v2 - v3;
+        float h0 = t0 + t1;
+        float h1 = d0 + d1;
+        float h2 = t0 - t1;
+        float h3 = d0 - d1;
         es_shuffle_had_f4x32(h0, h1, h2, h3, lane);
 
         half2 o0 = __floats2half2_rn(h0 * ES_HAD128_SCALE, h1 * ES_HAD128_SCALE);
@@ -754,7 +321,7 @@ __global__ void gate_scaled_residual_add_f16_kernel(
     if (idx < work) {
         if (use_vec8) {
             int32_t hd8 = hidden_dim >> 3;
-            float g = __ldg(gate_row + idx / hd8);
+            float g = gate_row[idx / hd8];
             uint4* d4 = reinterpret_cast<uint4*>(dst);
             const uint4* a4 = reinterpret_cast<const uint4*>(addend);
             float d0, d1, d2, d3, d4v, d5, d6, d7;
@@ -765,7 +332,7 @@ __global__ void gate_scaled_residual_add_f16_kernel(
                 d0 + g * a0, d1 + g * a1, d2 + g * a2, d3 + g * a3,
                 d4v + g * a4v, d5 + g * a5, d6 + g * a6, d7 + g * a7);
         } else {
-            float g = __ldg(gate_row + idx / hidden_dim);
+            float g = gate_row[idx / hidden_dim];
             dst[idx] = __float2half_rn(__half2float(dst[idx]) + g * __half2float(addend[idx]));
         }
     }
@@ -812,152 +379,6 @@ __global__ void deinterleave_q_gate_f16_scalar_kernel(
         }
     }
     es_internal::es_pdl_trigger_block();
-}
-
-__global__ void rope_mrope_3d_f16_kernel(
-    half* __restrict__ q,
-    half* __restrict__ k,
-    const int32_t* __restrict__ pos_t,
-    const int32_t* __restrict__ pos_h,
-    const int32_t* __restrict__ pos_w,
-    int32_t n_q_heads,
-    int32_t n_kv_heads,
-    int32_t head_dim,
-    int32_t rot_dim,
-    int32_t sec_h,
-    int32_t sec_w,
-    float neg_log2_base_over_half_rot,
-    float yarn_scale,
-    float yarn_attn_factor,
-    float low_freq_dim,
-    float high_freq_dim,
-    int32_t heads_per_cta)
-{
-    es_internal::es_pdl_wait();
-
-    const int tok = (int)blockIdx.x;
-    const int h_start = (int)blockIdx.y * heads_per_cta;
-    const int max_heads = (n_q_heads > n_kv_heads) ? n_q_heads : n_kv_heads;
-    const int h_end = (h_start + heads_per_cta < max_heads) ? (h_start + heads_per_cta) : max_heads;
-    const int d = (int)threadIdx.x;
-    const int half_rot = rot_dim >> 1;
-
-    if (d < half_rot) {
-        int32_t p;
-        if ((d % 3) == 1 && d < 3 * sec_h) {
-            p = pos_h[tok];
-        } else if ((d % 3) == 2 && d < 3 * sec_w) {
-            p = pos_w[tok];
-        } else {
-            p = pos_t[tok];
-        }
-        float c, s;
-        rope_cs_pair(d, p, neg_log2_base_over_half_rot,
-                     yarn_scale, yarn_attn_factor, low_freq_dim, high_freq_dim, c, s);
-
-        const int q_end = (h_end < n_q_heads) ? h_end : n_q_heads;
-        for (int h = h_start; h < q_end; ++h) {
-            half* qh = q + ((int64_t)tok * n_q_heads + h) * head_dim;
-            float q0 = __half2float(qh[d]);
-            float q1 = __half2float(qh[d + half_rot]);
-            qh[d] = __float2half_rn(q0 * c - q1 * s);
-            qh[d + half_rot] = __float2half_rn(q1 * c + q0 * s);
-        }
-
-        if (k) {
-            const int k_end = (h_end < n_kv_heads) ? h_end : n_kv_heads;
-            for (int h = h_start; h < k_end; ++h) {
-                half* kh = k + ((int64_t)tok * n_kv_heads + h) * head_dim;
-                float k0 = __half2float(kh[d]);
-                float k1 = __half2float(kh[d + half_rot]);
-                kh[d] = __float2half_rn(k0 * c - k1 * s);
-                kh[d + half_rot] = __float2half_rn(k1 * c + k0 * s);
-            }
-        }
-    }
-    es_internal::es_pdl_trigger_block();
-}
-
-// 4-CTA Thread-Block Cluster DSMEM RMSNorm + Residual Mix
-// Splits hidden_dim across 4 CTAs in a cluster, exchanges local sum-of-squares
-// via mapa.shared::cluster (cluster.map_shared_rank), and writes normalized mix.
-__global__ void cluster_rmsnorm_mix_f16_kernel(
-    const half* __restrict__ x_f16,
-    const half* __restrict__ residual_f16,
-    const half* __restrict__ weight_f16,
-    half* __restrict__ out_f16,
-    int32_t hidden_dim,
-    float eps)
-{
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    namespace cg = cooperative_groups;
-    cg::cluster_group cluster = cg::this_cluster();
-    const unsigned int rank = cluster.block_rank();
-    const unsigned int cluster_sz = cluster.num_blocks();
-#else
-    const unsigned int rank = 0u;
-    const unsigned int cluster_sz = 1u;
-#endif
-
-    __shared__ float sh_warp_ss[8];
-    __shared__ float sh_cta_ss;
-
-    const int row = (int)blockIdx.y;
-    const int tid = (int)threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int nwarps = (int)blockDim.x >> 5;
-
-    const int chunk = (hidden_dim + (int)cluster_sz - 1) / (int)cluster_sz;
-    const int c_begin = (int)rank * chunk;
-    const int c_end = (c_begin + chunk < hidden_dim) ? (c_begin + chunk) : hidden_dim;
-
-    const half* x = x_f16 + (int64_t)row * hidden_dim;
-    const half* res = residual_f16 ? (residual_f16 + (int64_t)row * hidden_dim) : nullptr;
-    half* out = out_f16 + (int64_t)row * hidden_dim;
-
-    float ss = 0.0f;
-    for (int i = c_begin + tid; i < c_end; i += (int)blockDim.x) {
-        float v = __half2float(x[i]) + (res ? __half2float(res[i]) : 0.0f);
-        ss += v * v;
-    }
-
-    #pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, m);
-    }
-    if (lane == 0) sh_warp_ss[warp] = ss;
-    __syncthreads();
-
-    if (tid == 0) {
-        float total = 0.0f;
-        for (int w = 0; w < nwarps; ++w) total += sh_warp_ss[w];
-        sh_cta_ss = total;
-    }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cluster.sync();
-    float global_ss = 0.0f;
-    for (unsigned int peer = 0; peer < cluster_sz; ++peer) {
-        const float* peer_ss = cluster.map_shared_rank(&sh_cta_ss, peer);
-        global_ss += *peer_ss;
-    }
-#else
-    __syncthreads();
-    float global_ss = sh_cta_ss;
-#endif
-
-    const float inv_rms = rsqrtf(global_ss / (float)hidden_dim + eps);
-
-    for (int i = c_begin + tid; i < c_end; i += (int)blockDim.x) {
-        float v = __half2float(x[i]) + (res ? __half2float(res[i]) : 0.0f);
-        float w = weight_f16 ? __half2float(weight_f16[i]) : 1.0f;
-        out[i] = __float2half_rn(v * inv_rms * w);
-    }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cluster.sync();
-#endif
 }
 
 }  // namespace
@@ -1035,17 +456,25 @@ __global__ void rmsnorm_bf16_kernel(
         }
         sum_sq += v * v;
     }
-    for (int off = 16; off > 0; off >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+    }
     __shared__ float warp_sums[8];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    if (lane == 0) warp_sums[warp] = sum_sq;
+    if (lane == 0) {
+        warp_sums[warp] = sum_sq;
+    }
     __syncthreads();
     if (warp == 0) {
         int nw = (blockDim.x + 31) >> 5;
         float s = (lane < nw) ? warp_sums[lane] : 0.0f;
-        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
-        if (lane == 0) warp_sums[0] = rsqrtf(s / (float)hidden_dim + eps);
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        }
+        if (lane == 0) {
+            warp_sums[0] = rsqrtf(s / (float)hidden_dim + eps);
+        }
     }
     __syncthreads();
     const float inv_rms = warp_sums[0];
@@ -1142,6 +571,53 @@ es_status_t es_swiglu_f16(
                (const half*)gate, (const half*)up, (half*)out, total, use_vec8) == cudaSuccess
                ? ES_OK
                : ES_ERR_CUDA;
+}
+
+__global__ void swiglu_ephemeral_patch_f16_kernel(
+    const half* __restrict__ gate,
+    const half* __restrict__ up,
+    half* __restrict__ out,
+    const int32_t* __restrict__ unit_indices,
+    const float* __restrict__ scale_gate,
+    const float* __restrict__ mix_up_to_gate,
+    const float* __restrict__ scale_down,
+    int32_t rows,
+    int32_t inter_dim,
+    int32_t num_edits)
+{
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)rows * (int64_t)num_edits;
+    if (tid >= total) return;
+    int32_t row = (int32_t)(tid / num_edits);
+    int32_t ei = (int32_t)(tid - (int64_t)row * num_edits);
+    int32_t j = unit_indices[ei];
+    if (j < 0 || j >= inter_dim) return;
+    int64_t off = (int64_t)row * inter_dim + j;
+    float g = __half2float(gate[off]);
+    float u = __half2float(up[off]);
+    float g_eff = scale_gate[ei] * g + mix_up_to_gate[ei] * u;
+    float act = scale_down[ei] * (g_eff / (1.0f + expf(-g_eff))) * u;
+    out[off] = __float2half_rn(act);
+}
+
+es_status_t es_swiglu_ephemeral_patch_f16(
+    const void* gate, const void* up, void* out,
+    const int32_t* unit_indices, const float* scale_gate,
+    const float* mix_up_to_gate, const float* scale_down,
+    int32_t rows, int32_t inter_dim, int32_t num_edits, es_stream_t stream)
+{
+    if (num_edits <= 0 || rows <= 0) return ES_OK;
+    if (!gate || !up || !out || !unit_indices || !scale_gate || !mix_up_to_gate || !scale_down || inter_dim <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    int64_t total = (int64_t)rows * (int64_t)num_edits;
+    int threads = 128;
+    int64_t blocks = (total + threads - 1) / threads;
+    swiglu_ephemeral_patch_f16_kernel<<<dim3((unsigned)blocks, 1, 1), dim3((unsigned)threads, 1, 1), 0, (cudaStream_t)stream>>>(
+        (const half*)gate, (const half*)up, (half*)out,
+        unit_indices, scale_gate, mix_up_to_gate, scale_down,
+        rows, inter_dim, num_edits);
+    return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
 es_status_t es_embed_lookup_f16(

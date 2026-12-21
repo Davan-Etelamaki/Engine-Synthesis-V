@@ -77,26 +77,12 @@ struct EsExpOffsetPlan {
                   "Exponent bias partition must sum to total offset");
 };
 
-// Compile-time bit-exact power-of-two scale constructors (no float literals).
+// Compile-time bit-exact power-of-two scale constructor (no float literals).
 template <int kExpOffset>
 __device__ __forceinline__ float es_pow2_f32() {
     static_assert(kExpOffset >= -126 && kExpOffset <= 127, "FP32 exponent offset out of range");
     const uint32_t bits = static_cast<uint32_t>(kExpOffset + 0x007F) << 23;
     return __uint_as_float(bits);
-}
-
-template <int kExpOffset>
-__device__ __forceinline__ half2 es_pow2_h2() {
-    static_assert(kExpOffset >= -14 && kExpOffset <= 15, "FP16 exponent offset out of range");
-    const uint32_t bits = (static_cast<uint32_t>(kExpOffset) * 0x00010001u + 0x000F000Fu) << 10;
-    return *reinterpret_cast<const half2*>(&bits);
-}
-
-template <int kExpOffset>
-__device__ __forceinline__ __nv_bfloat162 es_pow2_bf162() {
-    static_assert(kExpOffset >= -126 && kExpOffset <= 127, "BF16 exponent offset out of range");
-    const uint32_t bits = (static_cast<uint32_t>(kExpOffset) * 0x00010001u + 0x007F007Fu) << 7;
-    return *reinterpret_cast<const __nv_bfloat162*>(&bits);
 }
 
 // Verify compile-time folding invariants for E2M1->FP16 (FP16 scale) and E4M3->BF16 (BF16 scale).
@@ -361,6 +347,95 @@ __device__ __forceinline__ int es_find_expert(const int* m_offsets, int num_expe
     return lo;
 }
 
+// Zero only Stream-K tail tiles' partial_accum & tile_counters (skips full [M, N] memset).
+__global__ void streamk_zero_sk_partials_kernel(
+    const int32_t* __restrict__ expert_offsets,
+    float* __restrict__ partial_accum,
+    int32_t* __restrict__ tile_counters,
+    int num_experts, int N, int main_num_ctas)
+{
+    __shared__ int sh_exp_tok_off[kSkMaxExperts + 1];
+    __shared__ int sh_exp_mblk_off[kSkMaxExperts + 1];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+
+    for (int i = tid; i <= num_experts; i += blockDim.x) {
+        sh_exp_tok_off[i] = expert_offsets[i];
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        int running = 0;
+        if (lane == 0) sh_exp_mblk_off[0] = 0;
+        for (int base = 0; base < num_experts; base += 32) {
+            const int e = base + lane;
+            int cnt = 0;
+            if (e < num_experts) {
+                int toks = sh_exp_tok_off[e + 1] - sh_exp_tok_off[e];
+                cnt = (toks > 0) ? ((toks + kSkBlockM - 1) / kSkBlockM) : 0;
+            }
+            int scan = cnt;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int up = __shfl_up_sync(0xFFFFFFFFu, scan, off);
+                if (lane >= off) scan += up;
+            }
+            if (e < num_experts) {
+                sh_exp_mblk_off[e + 1] = running + scan;
+            }
+            running += __shfl_sync(0xFFFFFFFFu, scan, 31);
+        }
+    }
+    __syncthreads();
+
+    const int total_m_blocks = sh_exp_mblk_off[num_experts];
+    const int n_blocks = (N + kSkBlockN - 1) / kSkBlockN;
+    const int total_mn_blocks = total_m_blocks * n_blocks;
+    if (total_mn_blocks <= 0) return;
+
+    int dp_mn_blocks = (total_mn_blocks / main_num_ctas) * main_num_ctas;
+    int sk_mn_blocks = total_mn_blocks - dp_mn_blocks;
+    if (sk_mn_blocks > 0 && dp_mn_blocks >= main_num_ctas) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+        const bool merge_wave = true;
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+        const bool merge_wave = (sk_mn_blocks * 2 <= main_num_ctas);
+#else
+        const bool merge_wave = (sk_mn_blocks * 10 <= main_num_ctas);
+#endif
+        if (merge_wave) {
+            dp_mn_blocks -= main_num_ctas;
+            sk_mn_blocks += main_num_ctas;
+        }
+    }
+    if (sk_mn_blocks <= 0) return;
+
+    const int r_loc = tid >> 4;
+    const int c_loc = tid & 15;
+    const int group_size = kSkRasterGroupM * n_blocks;
+    for (int s = blockIdx.x; s < sk_mn_blocks; s += gridDim.x) {
+        if (tid == 0) {
+            tile_counters[s] = 0;
+        }
+        const int mn_idx = dp_mn_blocks + s;
+        const int group_id = mn_idx / group_size;
+        const int first_m = group_id * kSkRasterGroupM;
+        const int rem_m = total_m_blocks - first_m;
+        const int group_m = (rem_m < kSkRasterGroupM) ? rem_m : kSkRasterGroupM;
+        const int in_group = mn_idx - group_id * group_size;
+        const int m_blk_global = first_m + (in_group % group_m);
+        const int n_blk = in_group / group_m;
+        const int e = es_find_expert(sh_exp_mblk_off, num_experts, m_blk_global);
+        const int local_m_blk = m_blk_global - sh_exp_mblk_off[e];
+        const int row = sh_exp_tok_off[e] + local_m_blk * kSkBlockM + r_loc;
+        const int row_end = sh_exp_tok_off[e + 1];
+        const int col = n_blk * kSkBlockN + c_loc;
+        if (row < row_end && col < N) {
+            partial_accum[static_cast<size_t>(row) * N + col] = 0.0f;
+        }
+    }
+}
+
 __global__ void streamk_grouped_moe_expbias_kernel(
     const half* __restrict__ x,
     const uint8_t* __restrict__ w_e2m1,
@@ -438,7 +513,7 @@ __global__ void streamk_grouped_moe_expbias_kernel(
         // Clamp active Stream-K CTAs if grid is huge relative to tail tiles.
     }
 
-    const half2 scale_bias_h2 = es_pow2_h2<PlanE2M1ToF16::scale_off>();
+    const float scale_bias_f32 = es_pow2_f32<PlanE2M1ToF16::scale_off>();
     const float epilogue_bias_f32 = es_pow2_f32<PlanE2M1ToF16::epilogue_off>();
 
     // Helper lambda to decode 2D M-group rasterized mn_index -> (expert, tok_base, tok_end, n_base)
@@ -478,8 +553,7 @@ __global__ void streamk_grouped_moe_expbias_kernel(
             for (int g = 0; g < 2; ++g) {
                 const int kg = k_base + g * 16;
                 const half sc_raw = s_row[kg >> 4];
-                const half2 sc_folded_h2 = __hmul2(__half2half2(sc_raw), scale_bias_h2);
-                const float sc_folded = __half2float(__low2half(sc_folded_h2));
+                const float sc_folded = __half2float(sc_raw) * scale_bias_f32;
                 float sub_acc = 0.0f;
                 #pragma unroll
                 for (int pair = 0; pair < 8; ++pair) {
@@ -555,7 +629,9 @@ __global__ void streamk_grouped_moe_expbias_kernel(
                             atomicAdd(&partial_accum[static_cast<size_t>(row) * N + col], val);
                         }
                         __syncthreads();
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700)
                         __threadfence();
+#endif
 
                         __shared__ int sh_is_last;
                         if (tid == 0) {
@@ -563,13 +639,21 @@ __global__ void streamk_grouped_moe_expbias_kernel(
                             if (d_tile_k_audit != nullptr) {
                                 atomicAdd(&d_tile_k_audit[mn_idx], done_k);
                             }
-                            const int prev = atomicAdd(&tile_counters[sk_local_tile], done_k);
+                            int prev = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                            asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], %2;\n"
+                                         : "=r"(prev)
+                                         : "l"(&tile_counters[sk_local_tile]), "r"(done_k)
+                                         : "memory");
+#else
+                            prev = atomicAdd(&tile_counters[sk_local_tile], done_k);
+#endif
                             sh_is_last = (prev + done_k == k_blocks) ? 1 : 0;
                         }
                         __syncthreads();
 
                         if (sh_is_last && row < row_end && col < N) {
-                            const float total_v = partial_accum[static_cast<size_t>(row) * N + col];
+                            const float total_v = __ldcg(&partial_accum[static_cast<size_t>(row) * N + col]);
                             y[static_cast<size_t>(row) * N + col] = __float2half_rn(total_v);
                         }
                     }
@@ -607,8 +691,11 @@ __device__ __forceinline__ void es_mma_m16n8k32_e4m3(
 }
 #endif
 
-// 1 warp per 16x8 output tile; 2-stage RingPipeline SMEM for 128-K blocks.
-__global__ void fp8_w8a8_twolevel_fp32_promo_kernel(
+// 4 warps/CTA (128 threads) sharing one 16x32 A tile across 4 horizontal 16x8 B tiles (16x32 output);
+// 2-stage RingPipeline SMEM for 128-K blocks.
+constexpr int kFp8PromoWarpsPerCta = 4;
+__global__ __launch_bounds__(kFp8PromoWarpsPerCta * 32)
+void fp8_w8a8_twolevel_fp32_promo_kernel(
     const uint8_t* __restrict__ a_fp8,
     const uint8_t* __restrict__ b_fp8,
     const float* __restrict__ scale_a,
@@ -618,14 +705,16 @@ __global__ void fp8_w8a8_twolevel_fp32_promo_kernel(
     int M, int N, int K,
     int disable_twolevel_promo)
 {
-    // Double-buffered SMEM: stage 0 and 1, each holding 16x32 A and 8x32 B (768 B/stage).
+    // Double-buffered SMEM: shared A [2][16][32] (1 KB) + per-warp B [4][2][8][32] (2 KB).
     __shared__ uint8_t sh_a[2][16][32];
-    __shared__ uint8_t sh_b[2][8][32];
+    __shared__ uint8_t sh_b[kFp8PromoWarpsPerCta][2][8][32];
 
+    const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int m0 = blockIdx.y * 16;
-    const int n0 = blockIdx.x * 8;
-    if (m0 >= M || n0 >= N) return;
+    if (m0 >= M) return;
+    const int n0 = (blockIdx.x * kFp8PromoWarpsPerCta + warp_id) * 8;
+    const bool n_active = (n0 < N);
 
     const int group_id = lane >> 2; // 0..7
     const int tid_g = lane & 3;     // 0..3
@@ -638,24 +727,26 @@ __global__ void fp8_w8a8_twolevel_fp32_promo_kernel(
     EsRingPipeline<2> pipe;
 
     auto load_k32 = [&](int stage, int k_off) {
-        // 32 lanes load 16*32 = 512 bytes of A (16 bytes/lane) and 8*32 = 256 bytes of B (8 bytes/lane).
-        const int a_row = lane >> 1;
-        const int a_col = (lane & 1) << 4;
-        uint4 a_val = make_uint4(0u, 0u, 0u, 0u);
-        if (m0 + a_row < M && k_off + a_col + 15 < K) {
-            a_val = *reinterpret_cast<const uint4*>(
-                a_fp8 + static_cast<size_t>(m0 + a_row) * K + k_off + a_col);
+        // Warp 0 loads the shared 16x32 A tile once for all 4 warps (16 B/lane).
+        if (warp_id == 0) {
+            const int a_row = lane >> 1;
+            const int a_col = (lane & 1) << 4;
+            uint4 a_val = make_uint4(0u, 0u, 0u, 0u);
+            if (m0 + a_row < M && k_off + a_col + 15 < K) {
+                a_val = *reinterpret_cast<const uint4*>(
+                    a_fp8 + static_cast<size_t>(m0 + a_row) * K + k_off + a_col);
+            }
+            *reinterpret_cast<uint4*>(&sh_a[stage][a_row][a_col]) = a_val;
         }
-        *reinterpret_cast<uint4*>(&sh_a[stage][a_row][a_col]) = a_val;
-
+        // Every warp loads its own 8x32 B tile (8 B/lane).
         const int b_row = lane >> 2;
         const int b_col = (lane & 3) << 3;
         uint2 b_val = make_uint2(0u, 0u);
-        if (n0 + b_row < N && k_off + b_col + 7 < K) {
+        if (n_active && n0 + b_row < N && k_off + b_col + 7 < K) {
             b_val = *reinterpret_cast<const uint2*>(
                 b_fp8 + static_cast<size_t>(n0 + b_row) * K + k_off + b_col);
         }
-        *reinterpret_cast<uint2*>(&sh_b[stage][b_row][b_col]) = b_val;
+        *reinterpret_cast<uint2*>(&sh_b[warp_id][stage][b_row][b_col]) = b_val;
     };
 
     if (disable_twolevel_promo == 0) {
@@ -665,7 +756,7 @@ __global__ void fp8_w8a8_twolevel_fp32_promo_kernel(
             const int k128_base = kb << 7;
 
             load_k32(pipe.stage_idx, k128_base);
-            __syncwarp();
+            __syncthreads();
 
             #pragma unroll
             for (int ks = 0; ks < 4; ++ks) {
@@ -675,49 +766,53 @@ __global__ void fp8_w8a8_twolevel_fp32_promo_kernel(
                     load_k32(pipe.stage_idx, k128_base + ((ks + 1) << 5));
                 }
 
+                if (n_active) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sh_a[cur_stage][group_id][tid_g * 4]);
-                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sh_a[cur_stage][group_id + 8][tid_g * 4]);
-                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sh_a[cur_stage][group_id][tid_g * 4 + 16]);
-                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sh_a[cur_stage][group_id + 8][tid_g * 4 + 16]);
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sh_b[cur_stage][group_id][tid_g * 4]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sh_b[cur_stage][group_id][tid_g * 4 + 16]);
-                es_mma_m16n8k32_e4m3(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sh_a[cur_stage][group_id][tid_g * 4]);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sh_a[cur_stage][group_id + 8][tid_g * 4]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sh_a[cur_stage][group_id][tid_g * 4 + 16]);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sh_a[cur_stage][group_id + 8][tid_g * 4 + 16]);
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sh_b[warp_id][cur_stage][group_id][tid_g * 4]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sh_b[warp_id][cur_stage][group_id][tid_g * 4 + 16]);
+                    es_mma_m16n8k32_e4m3(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
 #else
-                const int r0 = group_id;
-                const int r1 = group_id + 8;
-                const int col0 = tid_g * 2;
-                const int col1 = col0 + 1;
-                for (int kk = 0; kk < 32; ++kk) {
-                    __nv_fp8_e4m3 fa0, fa1, fb0, fb1;
-                    fa0.__x = sh_a[cur_stage][r0][kk];
-                    fa1.__x = sh_a[cur_stage][r1][kk];
-                    fb0.__x = sh_b[cur_stage][col0][kk];
-                    fb1.__x = sh_b[cur_stage][col1][kk];
-                    float va0 = static_cast<float>(fa0);
-                    float va1 = static_cast<float>(fa1);
-                    float vb0 = static_cast<float>(fb0);
-                    float vb1 = static_cast<float>(fb1);
-                    c0 = __fmaf_rn(va0, vb0, c0);
-                    c1 = __fmaf_rn(va0, vb1, c1);
-                    c2 = __fmaf_rn(va1, vb0, c2);
-                    c3 = __fmaf_rn(va1, vb1, c3);
-                }
+                    const int r0 = group_id;
+                    const int r1 = group_id + 8;
+                    const int col0 = tid_g * 2;
+                    const int col1 = col0 + 1;
+                    for (int kk = 0; kk < 32; ++kk) {
+                        __nv_fp8_e4m3 fa0, fa1, fb0, fb1;
+                        fa0.__x = sh_a[cur_stage][r0][kk];
+                        fa1.__x = sh_a[cur_stage][r1][kk];
+                        fb0.__x = sh_b[warp_id][cur_stage][col0][kk];
+                        fb1.__x = sh_b[warp_id][cur_stage][col1][kk];
+                        float va0 = static_cast<float>(fa0);
+                        float va1 = static_cast<float>(fa1);
+                        float vb0 = static_cast<float>(fb0);
+                        float vb1 = static_cast<float>(fb1);
+                        c0 = __fmaf_rn(va0, vb0, c0);
+                        c1 = __fmaf_rn(va0, vb1, c1);
+                        c2 = __fmaf_rn(va1, vb0, c2);
+                        c3 = __fmaf_rn(va1, vb1, c3);
+                    }
 #endif
-                __syncwarp();
+                }
+                __syncthreads();
             }
 
-            const float sb = scale_b[static_cast<size_t>(n_block_128) * k_blocks_128 + kb];
-            const float sa0 = (m0 + group_id < M)
-                                  ? scale_a[static_cast<size_t>(m0 + group_id) * k_blocks_128 + kb]
-                                  : 0.0f;
-            const float sa1 = (m0 + group_id + 8 < M)
-                                  ? scale_a[static_cast<size_t>(m0 + group_id + 8) * k_blocks_128 + kb]
-                                  : 0.0f;
-            const float sc0 = sa0 * sb;
-            const float sc1 = sa1 * sb;
-            fin01 = es_ffma2_rn(make_float2(c0, c1), make_float2(sc0, sc0), fin01);
-            fin23 = es_ffma2_rn(make_float2(c2, c3), make_float2(sc1, sc1), fin23);
+            if (n_active) {
+                const float sb = scale_b[static_cast<size_t>(n_block_128) * k_blocks_128 + kb];
+                const float sa0 = (m0 + group_id < M)
+                                      ? scale_a[static_cast<size_t>(m0 + group_id) * k_blocks_128 + kb]
+                                      : 0.0f;
+                const float sa1 = (m0 + group_id + 8 < M)
+                                      ? scale_a[static_cast<size_t>(m0 + group_id + 8) * k_blocks_128 + kb]
+                                      : 0.0f;
+                const float sc0 = sa0 * sb;
+                const float sc1 = sa1 * sb;
+                fin01 = es_ffma2_rn(make_float2(c0, c1), make_float2(sc0, sc0), fin01);
+                fin23 = es_ffma2_rn(make_float2(c2, c3), make_float2(sc1, sc1), fin23);
+            }
         }
     } else {
         // Negative-control ablation: single-level reduced-precision (14-bit mantissa)
@@ -728,7 +823,7 @@ __global__ void fp8_w8a8_twolevel_fp32_promo_kernel(
         const int col0 = tid_g * 2;
         const int col1 = col0 + 1;
         for (int kb = 0; kb < k_blocks_128; ++kb) {
-            const float sb = scale_b[static_cast<size_t>(n_block_128) * k_blocks_128 + kb];
+            const float sb = n_active ? scale_b[static_cast<size_t>(n_block_128) * k_blocks_128 + kb] : 0.0f;
             const float sa0 = (m0 + r0 < M)
                                   ? scale_a[static_cast<size_t>(m0 + r0) * k_blocks_128 + kb]
                                   : 0.0f;
@@ -740,24 +835,28 @@ __global__ void fp8_w8a8_twolevel_fp32_promo_kernel(
             const int k128_base = kb << 7;
             for (int ks = 0; ks < 4; ++ks) {
                 load_k32(0, k128_base + (ks << 5));
-                __syncwarp();
-                for (int kk = 0; kk < 32; ++kk) {
-                    __nv_fp8_e4m3 fa0, fa1, fb0, fb1;
-                    fa0.__x = sh_a[0][r0][kk];
-                    fa1.__x = sh_a[0][r1][kk];
-                    fb0.__x = sh_b[0][col0][kk];
-                    fb1.__x = sh_b[0][col1][kk];
-                    c0 = es_trunc_fp22(c0 + static_cast<float>(fa0) * static_cast<float>(fb0) * sc0);
-                    c1 = es_trunc_fp22(c1 + static_cast<float>(fa0) * static_cast<float>(fb1) * sc0);
-                    c2 = es_trunc_fp22(c2 + static_cast<float>(fa1) * static_cast<float>(fb0) * sc1);
-                    c3 = es_trunc_fp22(c3 + static_cast<float>(fa1) * static_cast<float>(fb1) * sc1);
+                __syncthreads();
+                if (n_active) {
+                    for (int kk = 0; kk < 32; ++kk) {
+                        __nv_fp8_e4m3 fa0, fa1, fb0, fb1;
+                        fa0.__x = sh_a[0][r0][kk];
+                        fa1.__x = sh_a[0][r1][kk];
+                        fb0.__x = sh_b[warp_id][0][col0][kk];
+                        fb1.__x = sh_b[warp_id][0][col1][kk];
+                        c0 = es_trunc_fp22(c0 + static_cast<float>(fa0) * static_cast<float>(fb0) * sc0);
+                        c1 = es_trunc_fp22(c1 + static_cast<float>(fa0) * static_cast<float>(fb1) * sc0);
+                        c2 = es_trunc_fp22(c2 + static_cast<float>(fa1) * static_cast<float>(fb0) * sc1);
+                        c3 = es_trunc_fp22(c3 + static_cast<float>(fa1) * static_cast<float>(fb1) * sc1);
+                    }
                 }
-                __syncwarp();
+                __syncthreads();
             }
         }
         fin01 = make_float2(c0, c1);
         fin23 = make_float2(c2, c3);
     }
+
+    if (!n_active) return;
 
     const int r0 = m0 + group_id;
     const int r1 = m0 + group_id + 8;
@@ -1154,6 +1253,7 @@ es_status_t es_fused_smooth_nvfp4_lora_down_f16(
 
     if (R <= 32) {
         const int blocks_k = (K + kSmoothBK - 1) / kSmoothBK;
+        if (blocks_k > 65535) return ES_ERR_INVALID_ARG;
         dim3 grid(blocks_m, blocks_k);
         fused_smooth_nvfp4_lora_down_smallr_kernel<<<grid, threads, 0, cu_stream>>>(
             reinterpret_cast<const half*>(x),
@@ -1169,6 +1269,7 @@ es_status_t es_fused_smooth_nvfp4_lora_down_f16(
         int splits = (k_splits > 0) ? k_splits : ((total_ktiles < 4) ? total_ktiles : 4);
         if (splits > total_ktiles) splits = total_ktiles;
         if (splits < 1) splits = 1;
+        if (splits > 65535) return ES_ERR_INVALID_ARG;
         dim3 grid(blocks_m, splits);
         fused_smooth_nvfp4_lora_down_larger_kernel<<<grid, threads, 0, cu_stream>>>(
             reinterpret_cast<const half*>(x),
@@ -1209,17 +1310,13 @@ es_status_t es_streamk_grouped_moe_expbias_f16(
     }
 
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    if (cudaMemsetAsync(partial_accum, 0,
-                        static_cast<size_t>(total_tokens) * static_cast<size_t>(N) * sizeof(float),
-                        cu_stream) != cudaSuccess) {
-        return ES_ERR_CUDA;
-    }
     const int max_m_blocks = (total_tokens + num_experts * kSkBlockM) / kSkBlockM + 1;
     const int n_blocks = (N + kSkBlockN - 1) / kSkBlockN;
     const size_t max_tiles = static_cast<size_t>(max_m_blocks) * static_cast<size_t>(n_blocks);
-    if (cudaMemsetAsync(tile_counters, 0, max_tiles * sizeof(int32_t), cu_stream) != cudaSuccess) {
-        return ES_ERR_CUDA;
-    }
+    // Only zero tile_counters/partial_accum for the Stream-K tail tiles (sk_mn_blocks < 2 * num_ctas).
+    const size_t max_sk_tiles = (max_tiles < static_cast<size_t>(num_ctas) * 2u)
+        ? max_tiles
+        : (static_cast<size_t>(num_ctas) * 2u);
     if (d_tile_k_audit != nullptr) {
         if (cudaMemsetAsync(d_tile_k_audit, 0, max_tiles * sizeof(int32_t), cu_stream) != cudaSuccess) {
             return ES_ERR_CUDA;
@@ -1229,6 +1326,14 @@ es_status_t es_streamk_grouped_moe_expbias_f16(
         if (cudaMemsetAsync(d_align_err_flag, 0, sizeof(int32_t), cu_stream) != cudaSuccess) {
             return ES_ERR_CUDA;
         }
+    }
+    if (max_sk_tiles > 0) {
+        const int zero_ctas = (max_sk_tiles < static_cast<size_t>(num_ctas))
+            ? static_cast<int>(max_sk_tiles)
+            : num_ctas;
+        streamk_zero_sk_partials_kernel<<<zero_ctas, 256, 0, cu_stream>>>(
+            expert_offsets, partial_accum, tile_counters, num_experts, N, num_ctas);
+        if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
     }
 
     streamk_grouped_moe_expbias_kernel<<<num_ctas, 256, 0, cu_stream>>>(
@@ -1269,8 +1374,11 @@ es_status_t es_fp8_w8a8_twolevel_fp32_promo_f16(
         }
     }
 
-    dim3 grid((N + 7) / 8, (M + 15) / 16);
-    fp8_w8a8_twolevel_fp32_promo_kernel<<<grid, 32, 0, cu_stream>>>(
+    const int64_t grid_x = ((int64_t)N + (kFp8PromoWarpsPerCta * 8 - 1)) / (kFp8PromoWarpsPerCta * 8);
+    const int64_t grid_y = ((int64_t)M + 15) / 16;
+    if (grid_y > 65535) return ES_ERR_INVALID_ARG;
+    dim3 grid((unsigned)grid_x, (unsigned)grid_y);
+    fp8_w8a8_twolevel_fp32_promo_kernel<<<grid, kFp8PromoWarpsPerCta * 32, 0, cu_stream>>>(
         reinterpret_cast<const uint8_t*>(a_fp8),
         reinterpret_cast<const uint8_t*>(b_fp8),
         scale_a,

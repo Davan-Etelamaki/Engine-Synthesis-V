@@ -1,4 +1,5 @@
 #include "gdn_common.cuh"
+#include "../common/es_pdl.cuh"
 
 namespace {
 
@@ -66,7 +67,7 @@ __global__ void gdn_v2_commit_step_all_kernel(
     int64_t conv_elems_per_slot, int64_t ssm_elems_per_slot,
     int32_t num_layers)
 {
-    gdn_pdl_wait();
+    es_internal::es_pdl_wait();
     int64_t tid_global = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t stride = (int64_t)gridDim.x * blockDim.x;
     int64_t conv_bytes = conv_elems_per_slot * (int64_t)sizeof(half);

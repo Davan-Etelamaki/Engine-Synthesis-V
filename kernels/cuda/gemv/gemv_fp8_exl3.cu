@@ -255,32 +255,69 @@ struct Fp8LtCacheEntry {
 };
 
 constexpr int FP8_LT_CACHE_CAP = 64;
-static std::mutex g_fp8_lt_mu;
-static cublasLtHandle_t g_fp8_lt_handle = nullptr;
-static Fp8LtCacheEntry g_fp8_lt_cache[FP8_LT_CACHE_CAP];
-static int g_fp8_lt_next = 0;
-static void* g_fp8_lt_ws = nullptr;
+constexpr int FP8_LT_MAX_DEVS = 16;
+constexpr int FP8_LT_MAX_STREAMS = 32;
 static constexpr size_t FP8_LT_WS_BYTES = 4ULL * 1024ULL * 1024ULL;
 
-static bool ensure_fp8_lt_handle_locked(Fp8CublasLtApi& api) {
-    if (!api.loaded) return false;
-    if (!g_fp8_lt_handle) {
-        if (api.create(&g_fp8_lt_handle) != CUBLAS_STATUS_SUCCESS) {
-            g_fp8_lt_handle = nullptr;
+struct Fp8LtStreamSlot {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
+    cublasLtHandle_t handle = nullptr;
+    void* ws = nullptr;
+};
+
+static std::mutex g_fp8_lt_mu;
+static Fp8LtStreamSlot g_fp8_lt_slots[FP8_LT_MAX_DEVS][FP8_LT_MAX_STREAMS];
+static Fp8LtCacheEntry g_fp8_lt_cache[FP8_LT_MAX_DEVS][FP8_LT_CACHE_CAP];
+static int g_fp8_lt_next[FP8_LT_MAX_DEVS] = {};
+
+static bool ensure_fp8_lt_slot_locked(
+    Fp8CublasLtApi& api,
+    int dev,
+    cudaStream_t stream,
+    cublasLtHandle_t* out_handle,
+    void** out_ws)
+{
+    if (!api.loaded || dev < 0 || dev >= FP8_LT_MAX_DEVS) return false;
+    int match = -1;
+    int free_idx = -1;
+    for (int i = 0; i < FP8_LT_MAX_STREAMS; ++i) {
+        if (g_fp8_lt_slots[dev][i].valid) {
+            if (g_fp8_lt_slots[dev][i].stream == stream) {
+                match = i;
+                break;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    int idx = (match >= 0) ? match : free_idx;
+    if (idx < 0) return false;
+    Fp8LtStreamSlot& sl = g_fp8_lt_slots[dev][idx];
+    if (!sl.handle) {
+        if (api.create(&sl.handle) != CUBLAS_STATUS_SUCCESS) {
+            sl.handle = nullptr;
             return false;
         }
     }
-    if (!g_fp8_lt_ws) {
-        if (cudaMalloc(&g_fp8_lt_ws, FP8_LT_WS_BYTES) != cudaSuccess) {
-            g_fp8_lt_ws = nullptr;
+    if (!sl.ws) {
+        if (cudaMalloc(&sl.ws, FP8_LT_WS_BYTES) != cudaSuccess) {
+            sl.ws = nullptr;
+            (void)cudaGetLastError();
             return false;
         }
     }
+    sl.valid = true;
+    sl.stream = stream;
+    *out_handle = sl.handle;
+    *out_ws = sl.ws;
     return true;
 }
 
 static bool lookup_or_query_fp8_lt_algo_locked(
     Fp8CublasLtApi& api,
+    int dev,
+    cublasLtHandle_t lt_handle,
     int32_t M, int32_t N, int32_t K,
     cublasLtMatmulDesc_t op_desc,
     cublasLtMatrixLayout_t a_desc,
@@ -289,9 +326,9 @@ static bool lookup_or_query_fp8_lt_algo_locked(
     cublasLtMatmulAlgo_t& out_algo)
 {
     for (int i = 0; i < FP8_LT_CACHE_CAP; ++i) {
-        if (g_fp8_lt_cache[i].valid &&
-            g_fp8_lt_cache[i].M == M && g_fp8_lt_cache[i].N == N && g_fp8_lt_cache[i].K == K) {
-            out_algo = g_fp8_lt_cache[i].algo;
+        if (g_fp8_lt_cache[dev][i].valid &&
+            g_fp8_lt_cache[dev][i].M == M && g_fp8_lt_cache[dev][i].N == N && g_fp8_lt_cache[dev][i].K == K) {
+            out_algo = g_fp8_lt_cache[dev][i].algo;
             return true;
         }
     }
@@ -302,18 +339,18 @@ static bool lookup_or_query_fp8_lt_algo_locked(
     cublasLtMatmulHeuristicResult_t res{};
     int returned = 0;
     cublasStatus_t st = api.get_heuristic(
-        g_fp8_lt_handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned);
+        lt_handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &res, &returned);
     api.pref_destroy(pref);
     if (st != CUBLAS_STATUS_SUCCESS || returned <= 0) return false;
 
     out_algo = res.algo;
-    int slot = g_fp8_lt_next % FP8_LT_CACHE_CAP;
-    g_fp8_lt_next = (g_fp8_lt_next + 1) % FP8_LT_CACHE_CAP;
-    g_fp8_lt_cache[slot].M = M;
-    g_fp8_lt_cache[slot].N = N;
-    g_fp8_lt_cache[slot].K = K;
-    g_fp8_lt_cache[slot].algo = res.algo;
-    g_fp8_lt_cache[slot].valid = true;
+    int slot = g_fp8_lt_next[dev] % FP8_LT_CACHE_CAP;
+    g_fp8_lt_next[dev] = (g_fp8_lt_next[dev] + 1) % FP8_LT_CACHE_CAP;
+    g_fp8_lt_cache[dev][slot].M = M;
+    g_fp8_lt_cache[dev][slot].N = N;
+    g_fp8_lt_cache[dev][slot].K = K;
+    g_fp8_lt_cache[dev][slot].algo = res.algo;
+    g_fp8_lt_cache[dev][slot].valid = true;
     return true;
 }
 
@@ -327,9 +364,13 @@ static bool run_fp8_cublaslt_gemm(
     int32_t K,
     cudaStream_t stream)
 {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= FP8_LT_MAX_DEVS) return false;
     Fp8CublasLtApi& api = get_fp8_lt_api();
     std::lock_guard<std::mutex> lk(g_fp8_lt_mu);
-    if (!ensure_fp8_lt_handle_locked(api)) return false;
+    cublasLtHandle_t lt_handle = nullptr;
+    void* lt_ws = nullptr;
+    if (!ensure_fp8_lt_slot_locked(api, dev, stream, &lt_handle, &lt_ws)) return false;
 
     // Row-major C[M,N] = A[M,K] * B[N,K]^T  <=>  Col-major C^T[N,M] = B_col[K,N]^T * A_col[K,M]
     cublasLtMatmulDesc_t op_desc = nullptr;
@@ -346,19 +387,19 @@ static bool run_fp8_cublaslt_gemm(
 
     if (ok) {
         cublasLtMatmulAlgo_t algo{};
-        ok = lookup_or_query_fp8_lt_algo_locked(api, M, N, K, op_desc, b_desc, a_desc, c_desc, algo);
+        ok = lookup_or_query_fp8_lt_algo_locked(api, dev, lt_handle, M, N, K, op_desc, b_desc, a_desc, c_desc, algo);
         if (ok) {
             float alpha = combined_scale;
             float beta = 0.0f;
             cublasStatus_t st = api.matmul(
-                g_fp8_lt_handle, op_desc,
+                lt_handle, op_desc,
                 &alpha,
                 b_e4m3, b_desc,
                 a_e4m3, a_desc,
                 &beta,
                 out_f16, c_desc,
                 out_f16, c_desc,
-                &algo, g_fp8_lt_ws, FP8_LT_WS_BYTES, stream);
+                &algo, lt_ws, FP8_LT_WS_BYTES, stream);
             ok = (st == CUBLAS_STATUS_SUCCESS);
         }
     }
@@ -667,10 +708,14 @@ static cudaError_t launch_exl3_tall_cb(
 extern "C" {
 
 es_status_t es_fp8_w8a8_warmup_cache(es_stream_t stream) {
-    (void)stream;
+    cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= FP8_LT_MAX_DEVS) return ES_OK;
     Fp8CublasLtApi& api = get_fp8_lt_api();
     std::lock_guard<std::mutex> lk(g_fp8_lt_mu);
-    if (!ensure_fp8_lt_handle_locked(api)) return ES_OK;
+    cublasLtHandle_t lt_handle = nullptr;
+    void* lt_ws = nullptr;
+    if (!ensure_fp8_lt_slot_locked(api, dev, cu_stream, &lt_handle, &lt_ws)) return ES_OK;
 
     static constexpr int32_t kWarmShapes[][3] = {
         {32, 64, 64}, {64, 128, 128}, {64, 256, 256},
@@ -687,7 +732,7 @@ es_status_t es_fp8_w8a8_warmup_cache(es_stream_t stream) {
             api.layout_create(&a_desc, CUDA_R_8F_E4M3, (uint64_t)s[2], (uint64_t)s[0], (int64_t)s[2]) == CUBLAS_STATUS_SUCCESS &&
             api.layout_create(&c_desc, CUDA_R_16F,     (uint64_t)s[1], (uint64_t)s[0], (int64_t)s[1]) == CUBLAS_STATUS_SUCCESS) {
             cublasLtMatmulAlgo_t algo{};
-            (void)lookup_or_query_fp8_lt_algo_locked(api, s[0], s[1], s[2], op_desc, b_desc, a_desc, c_desc, algo);
+            (void)lookup_or_query_fp8_lt_algo_locked(api, dev, lt_handle, s[0], s[1], s[2], op_desc, b_desc, a_desc, c_desc, algo);
         }
         if (c_desc) api.layout_destroy(c_desc);
         if (a_desc) api.layout_destroy(a_desc);

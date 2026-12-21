@@ -53,6 +53,20 @@ es_status_t es_swiglu_f16(
     int32_t inter_dim,
     es_stream_t stream);
 
+/* Per-call ephemeral MLP weight adaptation on edited SwiGLU units (FP16). */
+es_status_t es_swiglu_ephemeral_patch_f16(
+    const void* gate,
+    const void* up,
+    void* out,
+    const int32_t* unit_indices,
+    const float* scale_gate,
+    const float* mix_up_to_gate,
+    const float* scale_down,
+    int32_t rows,
+    int32_t inter_dim,
+    int32_t num_edits,
+    es_stream_t stream);
+
 /* QSA stage raw_k into NVFP4 + pooled FP8 E4M3 block keys covering (seqlen + cr - 2) / cr + 1 blocks. */
 /* Device-side repetition + presence + frequency penalties, top-k/top-p sampling, and logprobs. */
 es_status_t es_sample_top_k_p(
@@ -320,6 +334,10 @@ int es_vision_rope_2d_f16(
     void* q_f16, void* k_f16, const void* inv_freq_f32,
     int seq_len, int num_heads, int head_dim, void* stream);
 
+int es_vision_transpose_merge_f16(
+    const void* src_f16, void* dst_f16,
+    int32_t num_tokens, int32_t merge_sq, int32_t h_dim, es_stream_t stream);
+
 int es_vision_sdpa_f16(
     void* out_f16, const void* q_f16, const void* k_f16, const void* v_f16,
     int seq_len, int num_heads, int head_dim, void* stream);
@@ -340,6 +358,23 @@ int es_vision_resize_norm_patchify_f16(
     float mean0, float mean1, float mean2,
     float inv_std0, float inv_std1, float inv_std2,
     void* stream);
+
+int es_vision_f16_to_bf16(
+    void* dst_bf16, const void* src_f16, int n, es_stream_t stream);
+
+int es_vision_add_bias_bf16(
+    void* dst_bf16, const void* bias_bf16, int rows, int dim, es_stream_t stream);
+
+int es_vision_gelu_tanh_bf16(
+    void* dst_bf16, const void* src_bf16, int n, es_stream_t stream);
+
+int es_vision_rope_2d_interleaved_bf16(
+    void* q_bf16, void* k_bf16, const float* inv_freq_f32,
+    int seq_len, int num_heads, int head_dim, es_stream_t stream);
+
+int es_vision_sdpa_bf16(
+    void* out_bf16, const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    int seq_len, int num_heads, int head_dim, es_stream_t stream);
 
 /* Norm/RoPE Cluster Mix */
 es_status_t es_cluster_rmsnorm_mix_f16(
@@ -383,6 +418,34 @@ int es_loopcd_extrapolate_guarded_f16(
     float outlier_rms_mult,
     int preserve_rms,
     void* stream);
+
+es_status_t es_loopcd_extrapolate_guarded_f32(
+    float* dst,
+    const float* h_cur,
+    const float* h_ref,
+    uint8_t* out_clamped,
+    int32_t n_rows,
+    int32_t dim,
+    float omega,
+    float outlier_rms_mult,
+    int32_t preserve_rms,
+    es_stream_t stream);
+
+es_status_t es_loopcd_delta_norm_f16(
+    const void* h_cur_f16,
+    const void* h_ref_f16,
+    int32_t n_rows,
+    int32_t dim,
+    float* out_delta_f32,
+    es_stream_t stream);
+
+es_status_t es_loopcd_delta_norm_f32(
+    const float* h_cur_f32,
+    const float* h_ref_f32,
+    int32_t n_rows,
+    int32_t dim,
+    float* out_delta_f32,
+    es_stream_t stream);
 
 es_status_t es_folded_rmsnorm_splitk_add_f16(
     const void* x,
@@ -707,6 +770,37 @@ es_status_t es_gpu_algo_r_reservoir_sketch_f16(
     int64_t m_seen_before,
     uint64_t rng_seed,
     int32_t store_abs,
+    es_stream_t stream);
+
+es_status_t es_apply_penalties_f32(
+    float* logits,
+    const int32_t* history,
+    const int32_t* hist_lens,
+    int32_t rows,
+    int32_t vocab_size,
+    int32_t hist_stride,
+    float rep_penalty,
+    float freq_penalty,
+    float pres_penalty,
+    es_stream_t stream);
+
+es_status_t es_ple_ngram_gather_f16(
+    const int32_t* d_token_ids,
+    const int32_t* d_slots,
+    int32_t* d_slot_tok_hist,
+    const void* table_bf16_dev,
+    const int64_t* d_head_offsets,
+    const int64_t* d_head_vocab_sizes,
+    const int64_t* d_layer_multipliers,
+    void* out_f16,
+    int32_t rows,
+    int32_t ngram_size,
+    int32_t heads_per_ngram,
+    int32_t num_heads,
+    int32_t head_dim,
+    int64_t total_rows,
+    int64_t eos_token_id,
+    int32_t update_hist,
     es_stream_t stream);
 
 #ifdef __cplusplus

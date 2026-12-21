@@ -15,6 +15,7 @@ __device__ __forceinline__ void mtp_block_max_idx(
 {
     int lane = threadIdx.x & 31;
     int warp_id = threadIdx.x >> 5;
+    #pragma unroll
     for (int m = 16; m > 0; m >>= 1) {
         float ov = __shfl_xor_sync(0xFFFFFFFFu, val, m);
         int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, m);
@@ -31,6 +32,7 @@ __device__ __forceinline__ void mtp_block_max_idx(
     if (warp_id == 0) {
         float wv = (lane < num_warps) ? sh_val[lane] : -INFINITY;
         int32_t wi = (lane < num_warps) ? sh_idx[lane] : -1;
+        #pragma unroll
         for (int m = 16; m > 0; m >>= 1) {
             float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, m);
             int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, m);
@@ -64,7 +66,7 @@ __global__ __launch_bounds__(256) void mtp_fusion_proj_kernel(
     float rms_eps)
 {
     constexpr int MAX_SH_HALF = 4096;
-    __shared__ float sh_warps[8];
+    __shared__ float smem[2][8];
     alignas(16) __shared__ half sh_h[MAX_SH_HALF];
     alignas(16) __shared__ half sh_e[MAX_SH_HALF];
 
@@ -113,27 +115,28 @@ __global__ __launch_bounds__(256) void mtp_fusion_proj_kernel(
         }
     }
 
-    auto block_sum_256 = [&](float v) -> float {
-        #pragma unroll
-        for (int m = 16; m > 0; m >>= 1) {
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, m);
-        }
-        if (lane == 0) sh_warps[warp] = v;
-        __syncthreads();
-        if (warp == 0) {
-            float t = (lane < 8) ? sh_warps[lane] : 0.0f;
-            #pragma unroll
-            for (int m = 4; m > 0; m >>= 1) {
-                t += __shfl_xor_sync(0xFFFFFFFFu, t, m);
-            }
-            if (lane == 0) sh_warps[0] = t;
-        }
-        __syncthreads();
-        return sh_warps[0];
-    };
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        h_sq += __shfl_xor_sync(0xFFFFFFFFu, h_sq, m);
+        e_sq += __shfl_xor_sync(0xFFFFFFFFu, e_sq, m);
+    }
+    if (lane == 0) {
+        smem[0][warp] = h_sq;
+        smem[1][warp] = e_sq;
+    }
+    __syncthreads();
+    float h_tot = (lane < 8) ? smem[0][lane] : 0.0f;
+    float e_tot = (lane < 8) ? smem[1][lane] : 0.0f;
+    #pragma unroll
+    for (int m = 4; m > 0; m >>= 1) {
+        h_tot += __shfl_xor_sync(0xFFFFFFFFu, h_tot, m);
+        e_tot += __shfl_xor_sync(0xFFFFFFFFu, e_tot, m);
+    }
+    h_tot = __shfl_sync(0xFFFFFFFFu, h_tot, 0);
+    e_tot = __shfl_sync(0xFFFFFFFFu, e_tot, 0);
 
-    const float inv_h = rsqrtf(block_sum_256(h_sq) / (float)hidden_dim + rms_eps);
-    const float inv_e = e_row ? rsqrtf(block_sum_256(e_sq) / (float)hidden_dim + rms_eps) : 0.0f;
+    const float inv_h = rsqrtf(h_tot / (float)hidden_dim + rms_eps);
+    const float inv_e = e_row ? rsqrtf(e_tot / (float)hidden_dim + rms_eps) : 0.0f;
 
     const bool use_sh = (hidden_dim <= MAX_SH_HALF);
     if (use_sh) {
@@ -279,7 +282,7 @@ __global__ __launch_bounds__(256) void mtp_fusion_proj_kernel(
     }
 }
 
-__global__ void mtp_lm_head_kernel(
+__global__ __launch_bounds__(256) void mtp_lm_head_kernel(
     const half* __restrict__ next_hidden,
     const half* __restrict__ lm_head_w,
     float* __restrict__ logits_out,
@@ -301,7 +304,7 @@ __global__ void mtp_lm_head_kernel(
         const uint4* h4 = reinterpret_cast<const uint4*>(h_row);
         const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
         for (int i = lane; i < vec_n; i += 32) {
-            const uint4 hv = h4[i];
+            const uint4 hv = __ldg(h4 + i);
             const uint4 wv = __ldcs(w4 + i);
             const half2* hp = reinterpret_cast<const half2*>(&hv);
             const half2* wp = reinterpret_cast<const half2*>(&wv);
@@ -338,11 +341,29 @@ __global__ void mtp_argmax_kernel(
     const float* row = logits + (int64_t)b * vocab_size;
     float best_v = -INFINITY;
     int32_t best_i = -1;
-    for (int v = tid; v < vocab_size; v += blockDim.x) {
-        float lv = row[v];
-        if (!isnan(lv) && (lv > best_v || (lv == best_v && (best_i < 0 || v < best_i)))) {
+    auto update_best = [&](float lv, int32_t idx) {
+        if (!isnan(lv) && (lv > best_v || (lv == best_v && (best_i < 0 || idx < best_i)))) {
             best_v = lv;
-            best_i = v;
+            best_i = idx;
+        }
+    };
+    if ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u) {
+        const int vec_n = vocab_size >> 2;
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i = tid; i < vec_n; i += blockDim.x) {
+            const float4 v4 = row4[i];
+            const int32_t base = i << 2;
+            update_best(v4.x, base + 0);
+            update_best(v4.y, base + 1);
+            update_best(v4.z, base + 2);
+            update_best(v4.w, base + 3);
+        }
+        for (int v = (vec_n << 2) + tid; v < vocab_size; v += blockDim.x) {
+            update_best(row[v], v);
+        }
+    } else {
+        for (int v = tid; v < vocab_size; v += blockDim.x) {
+            update_best(row[v], v);
         }
     }
     float gmax = -INFINITY;

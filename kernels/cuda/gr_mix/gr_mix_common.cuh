@@ -90,15 +90,12 @@ __device__ __forceinline__ float gr_block_sum(float val, float* sh_warps, int nu
     }
     if (lane == 0) sh_warps[warp_id] = val;
     __syncthreads();
-    if (warp_id == 0) {
-        float t = (lane < num_warps) ? sh_warps[lane] : 0.0f;
-        for (int m = 16; m > 0; m >>= 1) {
-            t += __shfl_xor_sync(0xFFFFFFFFu, t, m);
-        }
-        if (lane == 0) sh_warps[0] = t;
+    float t = (lane < num_warps) ? sh_warps[lane] : 0.0f;
+    for (int m = 16; m > 0; m >>= 1) {
+        t += __shfl_xor_sync(0xFFFFFFFFu, t, m);
     }
     __syncthreads();
-    return sh_warps[0];
+    return t;
 }
 
 __device__ __forceinline__ float gr_warp_sum(float v) {

@@ -1,7 +1,7 @@
 module cuda
 
 #flag -I @VMODROOT/kernels/include
-#include "es_kernels.h"
+#include <es_kernels.h>
 
 // Epilogue-fused next-layer NVFP4 quantization, Givens-rotation lop3 INT4
 // dequantization, hardware swizzle-atom NHD layout routing, 2D raised-cosine

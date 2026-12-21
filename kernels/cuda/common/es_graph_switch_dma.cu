@@ -1,6 +1,7 @@
 #include "es_kernels/common.h"
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -64,9 +65,13 @@ __global__ void es_stream_combine3_kernel(
 }
 
 struct EsGraphSwitchVerifyHandle {
+    std::mutex mu;
     cudaGraph_t root_graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     cudaGraphConditionalHandle cond_handle = 0;
+    cudaEvent_t done_event = nullptr;
+    cudaStream_t last_stream = nullptr;
+    bool event_recorded = false;
     int32_t* d_width = nullptr;
     int32_t* d_packet = nullptr;
     float* d_out_scores = nullptr;
@@ -179,6 +184,13 @@ es_status_t es_graph_switch_verify_create(
         delete h;
         return ES_ERR_CUDA;
     }
+    err = cudaEventCreateWithFlags(&h->done_event, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+        cudaGraphExecDestroy(h->exec);
+        cudaGraphDestroy(h->root_graph);
+        delete h;
+        return ES_ERR_CUDA;
+    }
     *out_handle = h;
     return ES_OK;
 }
@@ -191,6 +203,13 @@ es_status_t es_graph_switch_verify_launch(
     if (!handle || !host_pinned_packet) return ES_ERR_INVALID_ARG;
     EsGraphSwitchVerifyHandle* h = reinterpret_cast<EsGraphSwitchVerifyHandle*>(handle);
     cudaStream_t cu_stream = (cudaStream_t)stream;
+    std::lock_guard<std::mutex> lock(h->mu);
+    // Serialize cross-stream reuse of the shared staging pointers on the GPU (zero CPU stall).
+    if (h->event_recorded && h->last_stream != cu_stream) {
+        if (cudaStreamWaitEvent(cu_stream, h->done_event, 0) != cudaSuccess) {
+            return ES_ERR_CUDA;
+        }
+    }
     // Single-packet HtoD DMA for width + draft tokens.
     cudaError_t err = cudaMemcpyAsync(h->d_width, &host_pinned_packet->width, sizeof(int32_t),
                                       cudaMemcpyHostToDevice, cu_stream);
@@ -199,12 +218,24 @@ es_status_t es_graph_switch_verify_launch(
                           cudaMemcpyHostToDevice, cu_stream);
     if (err != cudaSuccess) return ES_ERR_CUDA;
     err = cudaGraphLaunch(h->exec, cu_stream);
-    return (err == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
+    if (err != cudaSuccess) return ES_ERR_CUDA;
+    if (cudaEventRecord(h->done_event, cu_stream) != cudaSuccess) {
+        return ES_ERR_CUDA;
+    }
+    h->last_stream = cu_stream;
+    h->event_recorded = true;
+    return ES_OK;
 }
 
 es_status_t es_graph_switch_verify_destroy(void* handle) {
     if (!handle) return ES_OK;
     EsGraphSwitchVerifyHandle* h = reinterpret_cast<EsGraphSwitchVerifyHandle*>(handle);
+    if (h->done_event) {
+        if (h->event_recorded) {
+            (void)cudaEventSynchronize(h->done_event);
+        }
+        (void)cudaEventDestroy(h->done_event);
+    }
     if (h->exec) cudaGraphExecDestroy(h->exec);
     if (h->root_graph) cudaGraphDestroy(h->root_graph);
     delete h;
@@ -359,8 +390,8 @@ es_status_t es_graph_registry_select_profile(
     out_profile->verify_buckets[2] = 8;
 
     if (sm_major >= 12) {
-        // Blackwell workstation / consumer SKU cliff-aware profile:
-        // RTX PRO 6000 (188 SMs, 96 GiB) vs RTX 5090 (170 SMs, 32 GiB).
+        // sm_120 high-SM vs standard-SM tier cliff-aware profile:
+        // 188 SMs / 96 GiB vs 170 SMs / 32 GiB.
         if (sm_count >= 180) {
             out_profile->max_graph_batch = 64;
             out_profile->l2_persist_mib = 32;

@@ -1,4 +1,5 @@
 #include "gr_mix_common.cuh"
+#include "../common/es_pdl.cuh"
 
 namespace {
 
@@ -36,20 +37,14 @@ __device__ __forceinline__ float2 ple_block_sum2(float v0, float v1, float* sh_w
         sh_warps[32 + warp_id] = v1;
     }
     __syncthreads();
-    if (warp_id == 0) {
-        float t0 = (lane < num_warps) ? sh_warps[lane] : 0.0f;
-        float t1 = (lane < num_warps) ? sh_warps[32 + lane] : 0.0f;
-        for (int m = 16; m > 0; m >>= 1) {
-            t0 += __shfl_xor_sync(0xFFFFFFFFu, t0, m);
-            t1 += __shfl_xor_sync(0xFFFFFFFFu, t1, m);
-        }
-        if (lane == 0) {
-            sh_warps[0] = t0;
-            sh_warps[32] = t1;
-        }
+    float t0 = (lane < num_warps) ? sh_warps[lane] : 0.0f;
+    float t1 = (lane < num_warps) ? sh_warps[32 + lane] : 0.0f;
+    for (int m = 16; m > 0; m >>= 1) {
+        t0 += __shfl_xor_sync(0xFFFFFFFFu, t0, m);
+        t1 += __shfl_xor_sync(0xFFFFFFFFu, t1, m);
     }
     __syncthreads();
-    return make_float2(sh_warps[0], sh_warps[32]);
+    return make_float2(t0, t1);
 }
 
 __device__ __forceinline__ void load_half8_as_float4x2(const half* p, float4& a, float4& b) {
@@ -62,6 +57,7 @@ __device__ __forceinline__ void load_half8_as_float4x2(const half* p, float4& a,
     b = make_float4(f45.x, f45.y, f67.x, f67.y);
 }
 
+template <int DILATION>
 __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
     float* __restrict__ streams_f32,
     const half* __restrict__ key_f16,
@@ -79,6 +75,7 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
     int32_t max_slots,
     float eps)
 {
+    es_internal::es_pdl_wait();
     __shared__ float sh_warps[64];
     int h = (int)blockIdx.x;
     if (h >= hc_mult) return;
@@ -97,9 +94,11 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
     const half* cw_base = conv1d_w + (int64_t)base * 4;
     const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    gr_pdl_wait();
+    int r_start = (gridDim.y > 1) ? (int)blockIdx.y : 0;
+    int r_end = (gridDim.y > 1) ? (r_start + 1) : rows;
+    if (r_start >= rows) return;
 
-    for (int r = 0; r < rows; ++r) {
+    for (int r = r_start; r < r_end; ++r) {
         int64_t s_base = (int64_t)r * hc_hidden + base;
         int64_t v_base = (int64_t)r * hidden_dim;
         float4* s4 = reinterpret_cast<float4*>(streams_f32 + s_base);
@@ -161,7 +160,8 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
         float scale = sig * inv_c;
         int slot = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[r] : 0);
         if (slot < 0 || slot >= max_slots) slot = 0;
-        float4* st4_r = reinterpret_cast<float4*>(conv_state + (int64_t)slot * 3 * hc_hidden + base);
+        constexpr int WIN = 3 * DILATION;
+        float4* st4_r = reinterpret_cast<float4*>(conv_state + (int64_t)slot * WIN * hc_hidden + base);
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             int d4 = tid + i * (int)blockDim.x;
@@ -173,11 +173,23 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
                     vv[i].z * scale * (1.0f + ncw.z),
                     vv[i].w * scale * (1.0f + ncw.w));
                 float4 c0 = st4_r[d4];
-                float4 c1 = st4_r[hc_vec + d4];
-                float4 c2 = st4_r[(hc_vec << 1) + d4];
-                st4_r[d4] = c1;
-                st4_r[hc_vec + d4] = c2;
-                st4_r[(hc_vec << 1) + d4] = gn4;
+                float4 c1 = st4_r[(int64_t)DILATION * hc_vec + d4];
+                float4 c2 = st4_r[(int64_t)(2 * DILATION) * hc_vec + d4];
+                if constexpr (DILATION == 1) {
+                    st4_r[d4] = c1;
+                    st4_r[hc_vec + d4] = c2;
+                    st4_r[(hc_vec << 1) + d4] = gn4;
+                } else {
+                    st4_r[d4] = st4_r[hc_vec + d4];
+                    st4_r[hc_vec + d4] = st4_r[2 * hc_vec + d4];
+                    st4_r[2 * hc_vec + d4] = c1;
+                    st4_r[3 * hc_vec + d4] = st4_r[4 * hc_vec + d4];
+                    st4_r[4 * hc_vec + d4] = st4_r[5 * hc_vec + d4];
+                    st4_r[5 * hc_vec + d4] = c2;
+                    st4_r[6 * hc_vec + d4] = st4_r[7 * hc_vec + d4];
+                    st4_r[7 * hc_vec + d4] = st4_r[8 * hc_vec + d4];
+                    st4_r[8 * hc_vec + d4] = gn4;
+                }
                 const half* wp = cw_base + (int64_t)d4 * 16;
                 float4 w0, w1;
                 load_half8_as_float4x2(wp, w0, w1);
@@ -193,7 +205,7 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
                 s4[d4] = qv[i];
             }
         }
-        if (r + 1 < rows) {
+        if (r + 1 < r_end) {
             __syncthreads();
         }
     }
@@ -221,6 +233,7 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
     int32_t max_slots,
     float eps)
 {
+    es_internal::es_pdl_wait();
     __shared__ float sh_warps[64];
     int h = (int)blockIdx.x;
     if (h >= hc_mult) return;
@@ -574,6 +587,7 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
     int32_t max_slots,
     float eps)
 {
+    es_internal::es_pdl_wait();
     __shared__ float sh_warps[64];
     int h = (int)blockIdx.x;
     int r = (int)blockIdx.y;
@@ -842,6 +856,7 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
     int32_t dilation,
     int32_t max_slots)
 {
+    es_internal::es_pdl_wait();
     int h = (int)blockIdx.x;
     int r = (int)blockIdx.y;
     if (h >= hc_mult || r >= rows) return;
@@ -1042,6 +1057,7 @@ __global__ __launch_bounds__(256, 3) void ple_update_conv_state_kernel(
     int32_t dilation,
     int32_t max_slots)
 {
+    es_internal::es_pdl_wait();
     int h = (int)blockIdx.x;
     if (h >= hc_mult) return;
 
@@ -1111,6 +1127,41 @@ static es_status_t es_ple_inject_impl(
     bool has_conv_state_dep = (conv1d_w != nullptr && conv_k > 0 && conv_state != nullptr && win > 0);
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
+    if (has_conv_state_dep && rows < 8 &&
+        conv_k == 4 && (dilation == 1 || dilation == 3) &&
+        ((hidden_dim & 3) == 0) && ((hidden_dim >> 2) <= 1024) &&
+        ((((uintptr_t)streams_f32) & 15) == 0) &&
+        ((((uintptr_t)conv_state) & 15) == 0) &&
+        ((((uintptr_t)key_f16) & 7) == 0) &&
+        ((((uintptr_t)val_f16) & 7) == 0) &&
+        ((((uintptr_t)conv1d_w) & 15) == 0) &&
+        (!norm_key_w || (((uintptr_t)norm_key_w) & 7) == 0) &&
+        (!norm_query_w || (((uintptr_t)norm_query_w) & 7) == 0) &&
+        (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0)) {
+        int vec_dim = hidden_dim >> 2;
+        int small_threads = (vec_dim > 512)
+            ? (((vec_dim + 1) / 2 + 31) / 32 * 32)
+            : ((vec_dim + 31) / 32 * 32);
+        if (small_threads > 512) small_threads = 512;
+        if (small_threads < 32) small_threads = 32;
+        unsigned grid_y = (d_slots != nullptr && fixed_slot < 0 && rows > 1) ? (unsigned)rows : 1u;
+        dim3 small_grid((unsigned)hc_mult, grid_y, 1u);
+        cudaError_t err = (dilation == 1)
+            ? launch_kernel_pdl(
+                  ple_inject_small_conv4_f32_kernel<1>, small_grid, dim3((unsigned)small_threads), 0, cu_stream,
+                  streams_f32, (const half*)key_f16, (const half*)val_f16,
+                  (const half*)norm_key_w, (const half*)norm_query_w, (const half*)norm_conv_w,
+                  (const half*)conv1d_w, conv_state, d_slots, fixed_slot,
+                  rows, hidden_dim, hc_mult, max_slots, eps)
+            : launch_kernel_pdl(
+                  ple_inject_small_conv4_f32_kernel<3>, small_grid, dim3((unsigned)small_threads), 0, cu_stream,
+                  streams_f32, (const half*)key_f16, (const half*)val_f16,
+                  (const half*)norm_key_w, (const half*)norm_query_w, (const half*)norm_conv_w,
+                  (const half*)conv1d_w, conv_state, d_slots, fixed_slot,
+                  rows, hidden_dim, hc_mult, max_slots, eps);
+        return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    }
+
     if (has_conv_state_dep && rows >= 8) {
         size_t gn_elems = (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim;
         size_t gn_bytes = gn_elems * sizeof(float);
@@ -1151,29 +1202,6 @@ static es_status_t es_ple_inject_impl(
                        rows, hidden_dim, hc_mult, conv_k, dilation, max_slots) == cudaSuccess
                        ? ES_OK : ES_ERR_CUDA;
         }
-    }
-
-    if (has_conv_state_dep && rows < 8 && conv_k == 4 && dilation == 1 &&
-        ((hidden_dim & 3) == 0) && ((hidden_dim >> 2) <= 1024) &&
-        ((((uintptr_t)streams_f32) & 15) == 0) &&
-        ((((uintptr_t)conv_state) & 15) == 0) &&
-        ((((uintptr_t)key_f16) & 7) == 0) &&
-        ((((uintptr_t)val_f16) & 7) == 0) &&
-        ((((uintptr_t)conv1d_w) & 15) == 0) &&
-        (!norm_key_w || (((uintptr_t)norm_key_w) & 7) == 0) &&
-        (!norm_query_w || (((uintptr_t)norm_query_w) & 7) == 0) &&
-        (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0)) {
-        int small_threads = ((hidden_dim >> 2) + 31) / 32 * 32;
-        if (small_threads > 512) small_threads = 512;
-        if (small_threads < 32) small_threads = 32;
-        dim3 small_grid((unsigned)hc_mult, 1u, 1u);
-        return launch_kernel_pdl(
-                   ple_inject_small_conv4_f32_kernel, small_grid, dim3((unsigned)small_threads), 0, cu_stream,
-                   streams_f32, (const half*)key_f16, (const half*)val_f16,
-                   (const half*)norm_key_w, (const half*)norm_query_w, (const half*)norm_conv_w,
-                   (const half*)conv1d_w, conv_state, d_slots, fixed_slot,
-                   rows, hidden_dim, hc_mult, max_slots, eps) == cudaSuccess
-                   ? ES_OK : ES_ERR_CUDA;
     }
 
     dim3 grid((unsigned)hc_mult, has_conv_state_dep ? 1u : (unsigned)rows, 1u);

@@ -47,9 +47,31 @@ fn (r &GdnReplayRing) slot_index(seq_pos int) int {
 }
 
 // push_spec_step records a speculative GDN step and shifts the 4-tap conv window.
+// Guards against arbitrary seq_pos jumps so stale r.conv_state is never carried across discontinuities.
 pub fn (mut r GdnReplayRing) push_spec_step(seq_pos int, token_id u32, conv_sample f32) bool {
 	if seq_pos < 0 {
 		return false
+	}
+	if r.head_pos >= 0 && seq_pos != r.head_pos + 1 {
+		// Non-contiguous jump: try restoring exact predecessor conv_state from ring,
+		// otherwise reject stale history by clearing the ring and resetting conv_state.
+		mut restored := false
+		if seq_pos > 0 {
+			prev_pos := seq_pos - 1
+			pidx := r.slot_index(prev_pos)
+			prev := r.slots[pidx]
+			if prev.valid && prev.seq_pos == prev_pos && prev.state_epoch == r.epoch {
+				r.conv_state = prev.conv_window
+				restored = true
+			}
+		}
+		if !restored {
+			for i := 0; i < r.slots.len; i++ {
+				r.slots[i].valid = false
+			}
+			r.conv_state = [4]f32{}
+			r.committed_pos = -1
+		}
 	}
 	// Shift 4-tap conv window left and insert new sample at tail.
 	mut next_win := [4]f32{}
@@ -107,11 +129,21 @@ pub fn (mut r GdnReplayRing) rollback_to(accepted_pos int) bool {
 	if !target.valid || target.seq_pos != accepted_pos || target.state_epoch != r.epoch {
 		return false
 	}
-	// Invalidate speculative tail slots (accepted_pos + 1 .. head_pos).
-	for p := accepted_pos + 1; p <= r.head_pos; p++ {
-		pidx := r.slot_index(p)
-		if r.slots[pidx].seq_pos == p && r.slots[pidx].state_epoch == r.epoch {
-			r.slots[pidx].valid = false
+	// Invalidate speculative tail slots (accepted_pos + 1 .. head_pos),
+	// capped at a full ring scan to prevent unbounded loops after large seq_pos jumps.
+	span := r.head_pos - accepted_pos
+	if span >= r.capacity {
+		for i := 0; i < r.slots.len; i++ {
+			if r.slots[i].state_epoch == r.epoch && r.slots[i].seq_pos > accepted_pos {
+				r.slots[i].valid = false
+			}
+		}
+	} else {
+		for p := accepted_pos + 1; p <= r.head_pos; p++ {
+			pidx := r.slot_index(p)
+			if r.slots[pidx].seq_pos == p && r.slots[pidx].state_epoch == r.epoch {
+				r.slots[pidx].valid = false
+			}
 		}
 	}
 	r.conv_state = target.conv_window
@@ -154,6 +186,7 @@ pub fn (mut r GdnReplayRing) migrate_prefix_cache(old_prefix_len int, new_prefix
 	}
 	mut migrated_cnt := 0
 	mut max_pos := -1
+	r.conv_state = [4]f32{}
 	for s in snapshot {
 		idx := r.slot_index(s.seq_pos)
 		r.slots[idx] = s

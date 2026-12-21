@@ -1,0 +1,1005 @@
+module diffusion
+
+import cuda
+import math
+
+// all_preprocessors returns metadata for every supported conditioning preprocessor.
+pub fn all_preprocessors() []PreprocessorInfo {
+	return [
+		preprocess_info(.none),
+		preprocess_info(.canny),
+		preprocess_info(.scribble),
+		preprocess_info(.sketch),
+		preprocess_info(.softedge),
+		preprocess_info(.lineart),
+		preprocess_info(.tile),
+		preprocess_info(.invert),
+		preprocess_info(.threshold),
+		preprocess_info(.mlsd),
+		preprocess_info(.normal),
+		preprocess_info(.depth),
+		preprocess_info(.openpose),
+		preprocess_info(.seg),
+	]
+}
+
+// preprocess_info returns static metadata for a single PreprocessorKind.
+pub fn preprocess_info(kind PreprocessorKind) PreprocessorInfo {
+	return match kind {
+		.none {
+			PreprocessorInfo{
+				kind:        .none
+				name:        'none'
+				description: 'Identity passthrough'
+			}
+		}
+		.canny {
+			PreprocessorInfo{
+				kind:        .canny
+				name:        'canny'
+				description: 'Gaussian blur, Sobel gradient, NMS, and hysteresis edge map'
+				uses_gpu:    true
+			}
+		}
+		.scribble {
+			PreprocessorInfo{
+				kind:        .scribble
+				name:        'scribble'
+				description: 'Sobel edge thresholded and dilated binary stroke map'
+				uses_gpu:    true
+			}
+		}
+		.sketch {
+			PreprocessorInfo{
+				kind:        .sketch
+				name:        'sketch'
+				description: 'Inverted Sobel thresholded and dilated sketch map'
+				uses_gpu:    true
+			}
+		}
+		.softedge {
+			PreprocessorInfo{
+				kind:        .softedge
+				name:        'softedge'
+				description: 'Scharr gradient magnitude soft edge map'
+				uses_gpu:    true
+			}
+		}
+		.lineart {
+			PreprocessorInfo{
+				kind:        .lineart
+				name:        'lineart'
+				description: 'Difference-of-Gaussians line art map'
+				uses_gpu:    true
+			}
+		}
+		.tile {
+			PreprocessorInfo{
+				kind:        .tile
+				name:        'tile'
+				description: 'Box-blurred RGB conditioning map'
+				uses_gpu:    true
+			}
+		}
+		.invert {
+			PreprocessorInfo{
+				kind:        .invert
+				name:        'invert'
+				description: 'Per-channel color inversion (CPU)'
+			}
+		}
+		.threshold {
+			PreprocessorInfo{
+				kind:        .threshold
+				name:        'threshold'
+				description: 'Luminance binary thresholding (CPU)'
+			}
+		}
+		.mlsd {
+			PreprocessorInfo{
+				kind:        .mlsd
+				name:        'mlsd'
+				description: 'Deterministic gradient-orientation line segment detector (CPU)'
+			}
+		}
+		.normal {
+			PreprocessorInfo{
+				kind:                 .normal
+				name:                 'normal'
+				description:          'Tangent-space normal map (depth_to_normal_rgb when depth supplied, else requires normal head safetensors)'
+				needs_neural_weights: true
+			}
+		}
+		.depth {
+			PreprocessorInfo{
+				kind:                 .depth
+				name:                 'depth'
+				description:          'Monocular depth map (requires depth ViT safetensors weights)'
+				needs_neural_weights: true
+			}
+		}
+		.openpose {
+			PreprocessorInfo{
+				kind:                 .openpose
+				name:                 'openpose'
+				description:          'Multi-person skeleton pose map (requires pose net safetensors weights)'
+				needs_neural_weights: true
+			}
+		}
+		.seg {
+			PreprocessorInfo{
+				kind:                 .seg
+				name:                 'seg'
+				description:          '150-class semantic segmentation map (requires seg head safetensors weights)'
+				needs_neural_weights: true
+			}
+		}
+	}
+}
+
+// preproc_canny_scratch_len returns the FP32 scratch buffer element count for GPU Canny.
+pub fn preproc_canny_scratch_len(h int, w int) !i64 {
+	if h <= 0 || w <= 0 {
+		return error('preproc_canny_scratch_len: invalid image dims ${w}x${h}')
+	}
+	return i64(h) * i64(w) * 3
+}
+
+// preprocess_rgb_gpu dispatches an RGB8 HxWx3 conditioning preprocessor on the GPU.
+pub fn preprocess_rgb_gpu(kind PreprocessorKind, rgb_in &u8, rgb_out &u8, scratch_f32 &f32, h int, w int, params PreprocParams, stream cuda.Stream) ! {
+	if rgb_in == unsafe { nil } || rgb_out == unsafe { nil } {
+		return error('preprocess_rgb_gpu: rgb_in and rgb_out must be non-nil')
+	}
+	if h <= 0 || w <= 0 {
+		return error('preprocess_rgb_gpu: invalid image dims ${w}x${h}')
+	}
+	if params.dilate_radius < 0 || params.dilate_radius > 16 || params.blur_radius < 0
+		|| params.blur_radius > 16 {
+		return error('preprocess_rgb_gpu: radii must be in [0, 16]')
+	}
+	match kind {
+		.none {
+			bytes := u64(h) * u64(w) * 3
+			rc := cuda.memcpy_async(voidptr(rgb_out), voidptr(rgb_in), bytes,
+				cuda.cuda_memcpy_device_to_device, stream)
+			if rc != 0 {
+				return error('preprocess_rgb_gpu(none): D2D copy failed rc=${rc}')
+			}
+		}
+		.canny {
+			if scratch_f32 == unsafe { nil } {
+				return error('preprocess_rgb_gpu(canny): scratch_f32 must be non-nil')
+			}
+			if !is_finite_f32(params.low_thresh) || !is_finite_f32(params.high_thresh)
+				|| params.low_thresh < 0.0 || params.high_thresh < params.low_thresh {
+				return error('preprocess_rgb_gpu(canny): invalid thresholds low=${params.low_thresh} high=${params.high_thresh}')
+			}
+			rc := cuda.diff_preproc_canny_u8(rgb_in, rgb_out, scratch_f32, h, w,
+				params.low_thresh, params.high_thresh, stream)
+			if rc != 0 {
+				return error('preprocess_rgb_gpu(canny): es_diff_preproc_canny_u8 failed rc=${rc}')
+			}
+		}
+		.scribble {
+			inv_flag := if params.invert { 1 } else { 0 }
+			rc := cuda.diff_preproc_scribble_u8(rgb_in, rgb_out, h, w, inv_flag,
+				params.dilate_radius, params.threshold, stream)
+			if rc != 0 {
+				return error('preprocess_rgb_gpu(scribble): es_diff_preproc_scribble_u8 failed rc=${rc}')
+			}
+		}
+		.sketch {
+			rc := cuda.diff_preproc_scribble_u8(rgb_in, rgb_out, h, w, 1, params.dilate_radius,
+				params.threshold, stream)
+			if rc != 0 {
+				return error('preprocess_rgb_gpu(sketch): es_diff_preproc_scribble_u8 failed rc=${rc}')
+			}
+		}
+		.softedge {
+			if !is_finite_f32(params.gain) || params.gain < 0.0 {
+				return error('preprocess_rgb_gpu(softedge): invalid gain=${params.gain}')
+			}
+			rc := cuda.diff_preproc_softedge_u8(rgb_in, rgb_out, h, w, params.gain, 0, stream)
+			if rc != 0 {
+				return error('preprocess_rgb_gpu(softedge): es_diff_preproc_softedge_u8 failed rc=${rc}')
+			}
+		}
+		.lineart {
+			if !is_finite_f32(params.gain) || params.gain < 0.0 {
+				return error('preprocess_rgb_gpu(lineart): invalid gain=${params.gain}')
+			}
+			rc := cuda.diff_preproc_softedge_u8(rgb_in, rgb_out, h, w, params.gain, 1, stream)
+			if rc != 0 {
+				return error('preprocess_rgb_gpu(lineart): es_diff_preproc_softedge_u8 failed rc=${rc}')
+			}
+		}
+		.tile {
+			rc := cuda.diff_preproc_tile_u8(rgb_in, rgb_out, h, w, params.blur_radius, stream)
+			if rc != 0 {
+				return error('preprocess_rgb_gpu(tile): es_diff_preproc_tile_u8 failed rc=${rc}')
+			}
+		}
+		.invert, .threshold, .mlsd {
+			return error('preprocess_rgb_gpu: kind ${kind} has no GPU kernel; use preprocess_rgb_cpu')
+		}
+		.depth {
+			return error('preprocess_rgb_gpu(depth): neural depth safetensors weights required (use load_depth_weights + depth_preprocess_rgb)')
+		}
+		.openpose {
+			return error('preprocess_rgb_gpu(openpose): neural pose safetensors weights required (use load_pose_net_weights + pose_net_forward)')
+		}
+		.normal {
+			return error('preprocess_rgb_gpu(normal): neural normal head safetensors weights required (use load_normal_head_weights) or supply depth map via preprocess_rgb_cpu with normal_from_depth=true')
+		}
+		.seg {
+			return error('preprocess_rgb_gpu(seg): neural segmentation head safetensors weights required (use load_seg_head_weights + seg_head_forward)')
+		}
+	}
+}
+
+fn clamp_i(v int, lo int, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+fn clamp_u8_f32(v f32) u8 {
+	if v <= 0.0 {
+		return 0
+	}
+	if v >= 255.0 {
+		return 255
+	}
+	return u8(math.round(f64(v)))
+}
+
+fn rgb_luma_f32(rgb []u8, idx int) f32 {
+	r := f32(rgb[idx])
+	g := f32(rgb[idx + 1])
+	b := f32(rgb[idx + 2])
+	return 0.299 * r + 0.587 * g + 0.114 * b
+}
+
+fn build_gray_plane(rgb []u8, h int, w int) []f32 {
+	mut gray := []f32{len: h * w}
+	for y in 0 .. h {
+		for x in 0 .. w {
+			gray[y * w + x] = rgb_luma_f32(rgb, (y * w + x) * 3)
+		}
+	}
+	return gray
+}
+
+fn sobel_at(gray []f32, h int, w int, y int, x int) (f32, f32) {
+	ym := clamp_i(y - 1, 0, h - 1)
+	yp := clamp_i(y + 1, 0, h - 1)
+	xm := clamp_i(x - 1, 0, w - 1)
+	xp := clamp_i(x + 1, 0, w - 1)
+	tl := gray[ym * w + xm]
+	tc := gray[ym * w + x]
+	tr := gray[ym * w + xp]
+	ml := gray[y * w + xm]
+	mr := gray[y * w + xp]
+	bl := gray[yp * w + xm]
+	bc := gray[yp * w + x]
+	br := gray[yp * w + xp]
+	gx := -tl + tr - 2.0 * ml + 2.0 * mr - bl + br
+	gy := -tl - 2.0 * tc - tr + bl + 2.0 * bc + br
+	return gx, gy
+}
+
+fn scharr_at(gray []f32, h int, w int, y int, x int) (f32, f32) {
+	ym := clamp_i(y - 1, 0, h - 1)
+	yp := clamp_i(y + 1, 0, h - 1)
+	xm := clamp_i(x - 1, 0, w - 1)
+	xp := clamp_i(x + 1, 0, w - 1)
+	tl := gray[ym * w + xm]
+	tc := gray[ym * w + x]
+	tr := gray[ym * w + xp]
+	ml := gray[y * w + xm]
+	mr := gray[y * w + xp]
+	bl := gray[yp * w + xm]
+	bc := gray[yp * w + x]
+	br := gray[yp * w + xp]
+	gx := -3.0 * tl + 3.0 * tr - 10.0 * ml + 10.0 * mr - 3.0 * bl + 3.0 * br
+	gy := -3.0 * tl - 10.0 * tc - 3.0 * tr + 3.0 * bl + 10.0 * bc + 3.0 * br
+	return gx, gy
+}
+
+fn gauss3x3_at(gray []f32, h int, w int, y int, x int) f32 {
+	ym := clamp_i(y - 1, 0, h - 1)
+	yp := clamp_i(y + 1, 0, h - 1)
+	xm := clamp_i(x - 1, 0, w - 1)
+	xp := clamp_i(x + 1, 0, w - 1)
+	sum := gray[ym * w + xm] + 2.0 * gray[ym * w + x] + gray[ym * w + xp] +
+		2.0 * gray[y * w + xm] + 4.0 * gray[y * w + x] + 2.0 * gray[y * w + xp] +
+		gray[yp * w + xm] + 2.0 * gray[yp * w + x] + gray[yp * w + xp]
+	return sum / 16.0
+}
+
+const gauss5_weights = [f32(1.0), 4.0, 6.0, 4.0, 1.0]!
+
+fn gauss5x5_at(gray []f32, h int, w int, y int, x int) f32 {
+	mut sum := f32(0.0)
+	for dy in -2 .. 3 {
+		yy := clamp_i(y + dy, 0, h - 1)
+		wy := gauss5_weights[dy + 2]
+		row := yy * w
+		for dx in -2 .. 3 {
+			xx := clamp_i(x + dx, 0, w - 1)
+			sum += wy * gauss5_weights[dx + 2] * gray[row + xx]
+		}
+	}
+	return sum / 256.0
+}
+
+fn gray_to_rgb(gray []u8) []u8 {
+	mut out := []u8{len: gray.len * 3}
+	for i, v in gray {
+		base := i * 3
+		out[base] = v
+		out[base + 1] = v
+		out[base + 2] = v
+	}
+	return out
+}
+
+fn preproc_scribble_cpu(rgb []u8, h int, w int, invert bool, dilate_radius int, threshold u8) []u8 {
+	gray := build_gray_plane(rgb, h, w)
+	mut bin := []u8{len: h * w}
+	thr_f := f32(threshold)
+	for y in 0 .. h {
+		for x in 0 .. w {
+			gx, gy := sobel_at(gray, h, w, y, x)
+			mag := f32(math.sqrt(f64(gx * gx + gy * gy)))
+			bin[y * w + x] = if mag >= thr_f { u8(255) } else { u8(0) }
+		}
+	}
+	mut out_g := []u8{len: h * w}
+	if dilate_radius <= 0 {
+		for i in 0 .. h * w {
+			out_g[i] = if invert { u8(255 - bin[i]) } else { bin[i] }
+		}
+		return gray_to_rgb(out_g)
+	}
+	// Reuse O(W*H) separable monotonic-deque dilation from image_mask.v.
+	dilated := mask_morph_separable(bin, w, h, dilate_radius, true)
+	for i in 0 .. h * w {
+		out_g[i] = if invert { u8(255 - dilated[i]) } else { dilated[i] }
+	}
+	return gray_to_rgb(out_g)
+}
+
+fn preproc_softedge_cpu(rgb []u8, h int, w int, gain f32, lineart bool) []u8 {
+	gray := build_gray_plane(rgb, h, w)
+	mut out_g := []u8{len: h * w}
+	for y in 0 .. h {
+		for x in 0 .. w {
+			val := if lineart {
+				g3 := gauss3x3_at(gray, h, w, y, x)
+				g5 := gauss5x5_at(gray, h, w, y, x)
+				f32(math.abs(f64(g3 - g5))) * gain
+			} else {
+				gx, gy := scharr_at(gray, h, w, y, x)
+				f32(math.sqrt(f64(gx * gx + gy * gy))) / 16.0 * gain
+			}
+			out_g[y * w + x] = clamp_u8_f32(val)
+		}
+	}
+	return gray_to_rgb(out_g)
+}
+
+fn preproc_tile_cpu(rgb []u8, h int, w int, blur_radius int) []u8 {
+	if blur_radius <= 0 {
+		return rgb.clone()
+	}
+	win := 2 * blur_radius + 1
+	inv_win := f32(1.0) / f32(win)
+	mut horiz := []f32{len: h * w * 3}
+	for y in 0 .. h {
+		row := y * w
+		for c in 0 .. 3 {
+			mut sum := 0
+			for k in -blur_radius .. blur_radius + 1 {
+				xx := clamp_i(k, 0, w - 1)
+				sum += int(rgb[(row + xx) * 3 + c])
+			}
+			for x in 0 .. w {
+				horiz[(row + x) * 3 + c] = f32(sum) * inv_win
+				sub_x := clamp_i(x - blur_radius, 0, w - 1)
+				add_x := clamp_i(x + blur_radius + 1, 0, w - 1)
+				sum += int(rgb[(row + add_x) * 3 + c]) - int(rgb[(row + sub_x) * 3 + c])
+			}
+		}
+	}
+	mut out := []u8{len: h * w * 3}
+	tile_x := 32
+	for xb := 0; xb < w; xb += tile_x {
+		x_end := if xb + tile_x < w { xb + tile_x } else { w }
+		for x in xb .. x_end {
+			for c in 0 .. 3 {
+				mut sum := f32(0.0)
+				for k in -blur_radius .. blur_radius + 1 {
+					yy := clamp_i(k, 0, h - 1)
+					sum += horiz[(yy * w + x) * 3 + c]
+				}
+				for y in 0 .. h {
+					out[(y * w + x) * 3 + c] = clamp_u8_f32(sum * inv_win)
+					sub_y := clamp_i(y - blur_radius, 0, h - 1)
+					add_y := clamp_i(y + blur_radius + 1, 0, h - 1)
+					sum += horiz[(add_y * w + x) * 3 + c] - horiz[(sub_y * w + x) * 3 + c]
+				}
+			}
+		}
+	}
+	return out
+}
+
+fn preproc_canny_cpu(rgb []u8, h int, w int, low_thresh f32, high_thresh f32) []u8 {
+	raw := build_gray_plane(rgb, h, w)
+	mut blur := []f32{len: h * w}
+	for y in 0 .. h {
+		for x in 0 .. w {
+			blur[y * w + x] = gauss5x5_at(raw, h, w, y, x) / 255.0
+		}
+	}
+	mut mag := []f32{len: h * w}
+	mut dir := []u8{len: h * w}
+	for y in 0 .. h {
+		for x in 0 .. w {
+			gx, gy := sobel_at(blur, h, w, y, x)
+			mag[y * w + x] = f32(math.sqrt(f64(gx * gx + gy * gy)))
+			// Exact 4-bin quantization without atan2: tan(22.5°) = sqrt(2)-1, tan(67.5°) = sqrt(2)+1.
+			ax := f32(math.abs(f64(gx)))
+			ay := f32(math.abs(f64(gy)))
+			tan22 := f32(0.41421356)
+			tan67 := f32(2.41421356)
+			if ay <= tan22 * ax {
+				dir[y * w + x] = 0
+			} else if ay >= tan67 * ax {
+				dir[y * w + x] = 2
+			} else if (gx >= 0.0 && gy >= 0.0) || (gx < 0.0 && gy < 0.0) {
+				dir[y * w + x] = 1
+			} else {
+				dir[y * w + x] = 3
+			}
+		}
+	}
+	mut nms := []f32{len: h * w}
+	for y in 1 .. h - 1 {
+		for x in 1 .. w - 1 {
+			m := mag[y * w + x]
+			mut m1 := f32(0.0)
+			mut m2 := f32(0.0)
+			match dir[y * w + x] {
+				0 {
+					m1 = mag[y * w + (x - 1)]
+					m2 = mag[y * w + (x + 1)]
+				}
+				1 {
+					m1 = mag[(y - 1) * w + (x + 1)]
+					m2 = mag[(y + 1) * w + (x - 1)]
+				}
+				2 {
+					m1 = mag[(y - 1) * w + x]
+					m2 = mag[(y + 1) * w + x]
+				}
+				else {
+					m1 = mag[(y - 1) * w + (x - 1)]
+					m2 = mag[(y + 1) * w + (x + 1)]
+				}
+			}
+			if m >= m1 && m >= m2 {
+				nms[y * w + x] = m
+			}
+		}
+	}
+	mut edges := []u8{len: h * w}
+	mut queue := []int{}
+	for i in 0 .. h * w {
+		if nms[i] >= high_thresh {
+			edges[i] = 255
+			queue << i
+		} else if nms[i] >= low_thresh {
+			edges[i] = 128
+		}
+	}
+	mut head := 0
+	for head < queue.len {
+		idx := queue[head]
+		head++
+		cy := idx / w
+		cx := idx % w
+		for dy in -1 .. 2 {
+			yy := cy + dy
+			if yy < 0 || yy >= h {
+				continue
+			}
+			for dx in -1 .. 2 {
+				xx := cx + dx
+				if xx < 0 || xx >= w {
+					continue
+				}
+				ni := yy * w + xx
+				if edges[ni] == 128 {
+					edges[ni] = 255
+					queue << ni
+				}
+			}
+		}
+	}
+	for i in 0 .. h * w {
+		if edges[i] != 255 {
+			edges[i] = 0
+		}
+	}
+	return gray_to_rgb(edges)
+}
+
+// NeuralPreprocPaths supplies optional safetensors checkpoint paths, configs, and
+// external backbone features/masks for neural ControlNet preprocessors.
+pub struct NeuralPreprocPaths {
+pub:
+	depth_path            string
+	depth_cfg             &DepthVitConfig = unsafe { nil }
+	normal_path           string
+	normal_cfg            NormalHeadConfig
+	normal_features       []f32
+	pose_path             string
+	pose_cfg              PoseNetConfig
+	pose_peak_thresh      f32 = 0.1
+	pose_paf_thresh       f32 = 0.05
+	pose_min_valid        int = 3
+	pose_min_score        f32 = 0.4
+	pose_stick_radius     int = 4
+	pose_joint_radius     int = 4
+	line_seg_path         string
+	line_seg_cfg          LineSegConfig
+	line_seg_score_thresh f32 = 0.2
+	seg_path              string
+	seg_cfg               SegHeadConfig
+	seg_features          [][]f32
+	seg_heights           []int
+	seg_widths            []int
+	seg_mask              []int
+}
+
+fn rgb_u8_to_nchw_f32(rgb []u8, h int, w int, offset f32, scale f32) []f32 {
+	hw := h * w
+	mut nchw := []f32{len: 3 * hw}
+	for i in 0 .. hw {
+		base := i * 3
+		nchw[i] = f32(rgb[base]) * scale + offset
+		nchw[hw + i] = f32(rgb[base + 1]) * scale + offset
+		nchw[2 * hw + i] = f32(rgb[base + 2]) * scale + offset
+	}
+	return nchw
+}
+
+// preprocess_rgb_cpu runs the pure-V CPU reference implementation for any PreprocessorKind.
+pub fn preprocess_rgb_cpu(kind PreprocessorKind, rgb []u8, h int, w int, params PreprocParams) ![]u8 {
+	return preprocess_rgb_cpu_with_neural(kind, rgb, h, w, params, NeuralPreprocPaths{})
+}
+
+// preprocess_rgb_cpu_with_neural dispatches CPU conditioning preprocessors, loading real
+// neural weights when checkpoint paths are supplied in neural and falling back/erroring
+// per the existing contract when absent.
+pub fn preprocess_rgb_cpu_with_neural(kind PreprocessorKind, rgb []u8, h int, w int, params PreprocParams, neural NeuralPreprocPaths) ![]u8 {
+	if h <= 0 || w <= 0 {
+		return error('preprocess_rgb_cpu: invalid image dims ${w}x${h}')
+	}
+	expected := h * w * 3
+	if rgb.len != expected {
+		return error('preprocess_rgb_cpu: expected ${expected} RGB bytes, got ${rgb.len}')
+	}
+	if params.dilate_radius < 0 || params.dilate_radius > 16 || params.blur_radius < 0
+		|| params.blur_radius > 16 {
+		return error('preprocess_rgb_cpu: radii must be in [0, 16]')
+	}
+	return match kind {
+		.none {
+			rgb.clone()
+		}
+		.invert {
+			mut out := []u8{len: expected}
+			for i, v in rgb {
+				out[i] = u8(255 - v)
+			}
+			out
+		}
+		.threshold {
+			mut gray := []u8{len: h * w}
+			for i in 0 .. h * w {
+				gray[i] = if clamp_u8_f32(rgb_luma_f32(rgb, i * 3)) >= params.threshold {
+					u8(255)
+				} else {
+					u8(0)
+				}
+			}
+			gray_to_rgb(gray)
+		}
+		.scribble {
+			preproc_scribble_cpu(rgb, h, w, params.invert, params.dilate_radius, params.threshold)
+		}
+		.sketch {
+			preproc_scribble_cpu(rgb, h, w, true, params.dilate_radius, params.threshold)
+		}
+		.softedge {
+			if !is_finite_f32(params.gain) || params.gain < 0.0 {
+				return error('preprocess_rgb_cpu(softedge): invalid gain=${params.gain}')
+			}
+			preproc_softedge_cpu(rgb, h, w, params.gain, false)
+		}
+		.lineart {
+			if !is_finite_f32(params.gain) || params.gain < 0.0 {
+				return error('preprocess_rgb_cpu(lineart): invalid gain=${params.gain}')
+			}
+			preproc_softedge_cpu(rgb, h, w, params.gain, true)
+		}
+		.tile {
+			preproc_tile_cpu(rgb, h, w, params.blur_radius)
+		}
+		.canny {
+			if !is_finite_f32(params.low_thresh) || !is_finite_f32(params.high_thresh)
+				|| params.low_thresh < 0.0 || params.high_thresh < params.low_thresh {
+				return error('preprocess_rgb_cpu(canny): invalid thresholds low=${params.low_thresh} high=${params.high_thresh}')
+			}
+			preproc_canny_cpu(rgb, h, w, params.low_thresh, params.high_thresh)
+		}
+		.mlsd {
+			segs := if neural.line_seg_path.len > 0 {
+				model := load_line_seg_weights(neural.line_seg_path, neural.line_seg_cfg)!
+				nchw := rgb_u8_to_nchw_f32(rgb, h, w, 0.0, f32(1.0 / 255.0))
+				score, disp, fh, fw := line_seg_head_forward(&model, nchw, h, w)!
+				line_seg_decode_heatmap(score, disp, fh, fw, neural.line_seg_score_thresh,
+					params.mlsd_min_len, f32(h) / f32(fh), f32(w) / f32(fw))!
+			} else {
+				detect_line_segments_grad(rgb, h, w, params.mlsd_grad_thresh,
+					params.mlsd_min_len, params.mlsd_angle_tol)!
+			}
+			rasterize_line_segments(segs, h, w, [u8(255), u8(255), u8(255)]!)!
+		}
+		.normal {
+			if neural.normal_path.len > 0 {
+				model := load_normal_head_weights(neural.normal_path, neural.normal_cfg)!
+				feat := if neural.normal_features.len > 0 {
+					neural.normal_features
+				} else if neural.normal_cfg.in_channels == 3 {
+					rgb_u8_to_nchw_f32(rgb, h, w, 0.0, f32(1.0 / 255.0))
+				} else if neural.normal_cfg.in_channels == 4 {
+					hw := h * w
+					mut f4 := []f32{len: 4 * hw}
+					for i in 0 .. hw {
+						base := i * 3
+						f4[i] = f32(rgb[base]) / 255.0
+						f4[hw + i] = f32(rgb[base + 1]) / 255.0
+						f4[2 * hw + i] = f32(rgb[base + 2]) / 255.0
+						f4[3 * hw + i] = rgb_luma_f32(rgb, base) / 255.0
+					}
+					f4
+				} else {
+					return error('preprocess_rgb_cpu(normal): normal_features required for in_channels=${neural.normal_cfg.in_channels}')
+				}
+				return normal_head_forward_rgb_with_convention(&model, feat, h, w,
+					neural.normal_cfg.convention)!
+			}
+			if !params.normal_from_depth {
+				return error('preprocess_rgb_cpu(normal): neural normal head safetensors weights not configured (normal.conv1/conv2/conv3 via load_normal_head_weights); set normal_from_depth=true when supplying a depth map')
+			}
+			mut depth := []f32{len: h * w}
+			for i in 0 .. h * w {
+				depth[i] = rgb_luma_f32(rgb, i * 3) / 255.0
+			}
+			op := if params.normal_sobel { NormalOperator.sobel } else { NormalOperator.scharr }
+			depth_to_normal_rgb(depth, h, w, params.normal_strength, op)!
+		}
+		.depth {
+			if neural.depth_path.len > 0 {
+				if neural.depth_cfg == unsafe { nil } {
+					return error('preprocess_rgb_cpu(depth): depth_cfg required when depth_path is set')
+				}
+				model := load_depth_weights(neural.depth_path, *neural.depth_cfg)!
+				return depth_preprocess_rgb(&model, rgb, h, w, params.invert)!
+			}
+			return error('preprocess_rgb_cpu(depth): neural depth ViT safetensors weights not configured (required by load_depth_weights)')
+		}
+		.openpose {
+			if neural.pose_path.len > 0 {
+				model := load_pose_net_weights(neural.pose_path, neural.pose_cfg)!
+				nchw := rgb_u8_to_nchw_f32(rgb, h, w, -0.5, f32(1.0 / 255.0))
+				hm, paf, fh, fw := pose_net_forward(&model, nchw, h, w)!
+				peaks := pose_extract_peaks(hm, fh, fw, neural.pose_peak_thresh)!
+				flat, persons := pose_associate_skeletons(peaks, paf, fh, fw,
+					neural.pose_paf_thresh, neural.pose_min_valid, neural.pose_min_score)!
+				return pose_rasterize_skeletons(flat, persons, h, w, f32(h) / f32(fh),
+					f32(w) / f32(fw), neural.pose_stick_radius, neural.pose_joint_radius)!
+			}
+			return error('preprocess_rgb_cpu(openpose): neural pose net safetensors weights not configured (required by load_pose_net_weights)')
+		}
+		.seg {
+			if neural.seg_mask.len > 0 {
+				return seg_mask_to_rgb(neural.seg_mask, h, w)!
+			}
+			if neural.seg_path.len > 0 {
+				model := load_seg_head_weights(neural.seg_path, neural.seg_cfg)!
+				if neural.seg_features.len == 0 {
+					return error('preprocess_rgb_cpu(seg): pyramid backbone features required for seg_head_forward')
+				}
+				logits, oh, ow := seg_head_forward(&model, neural.seg_features, neural.seg_heights,
+					neural.seg_widths)!
+				return seg_argmax_to_rgb(logits, model.cfg.num_classes, oh, ow)!
+			}
+			return error('preprocess_rgb_cpu(seg): neural segmentation head safetensors weights not configured (required by load_seg_head_weights)')
+		}
+	}
+}
+
+struct PaletteBucket {
+mut:
+	pixels [][3]u8
+	min_r  u8
+	max_r  u8
+	min_g  u8
+	max_g  u8
+	min_b  u8
+	max_b  u8
+	axis   int
+	span   int
+}
+
+fn build_palette_bucket(pixels [][3]u8) PaletteBucket {
+	mut min_r := u8(255)
+	mut max_r := u8(0)
+	mut min_g := u8(255)
+	mut max_g := u8(0)
+	mut min_b := u8(255)
+	mut max_b := u8(0)
+	for p in pixels {
+		if p[0] < min_r {
+			min_r = p[0]
+		}
+		if p[0] > max_r {
+			max_r = p[0]
+		}
+		if p[1] < min_g {
+			min_g = p[1]
+		}
+		if p[1] > max_g {
+			max_g = p[1]
+		}
+		if p[2] < min_b {
+			min_b = p[2]
+		}
+		if p[2] > max_b {
+			max_b = p[2]
+		}
+	}
+	rr := int(max_r) - int(min_r)
+	rg := int(max_g) - int(min_g)
+	rb := int(max_b) - int(min_b)
+	mut axis := 0
+	mut span := rr
+	if rg > span {
+		axis = 1
+		span = rg
+	}
+	if rb > span {
+		axis = 2
+		span = rb
+	}
+	return PaletteBucket{
+		pixels: pixels
+		min_r:  min_r
+		max_r:  max_r
+		min_g:  min_g
+		max_g:  max_g
+		min_b:  min_b
+		max_b:  max_b
+		axis:   axis
+		span:   span
+	}
+}
+
+fn bucket_mean_rgb(b &PaletteBucket) [3]u8 {
+	if b.pixels.len == 0 {
+		return [u8(0), 0, 0]!
+	}
+	mut sr := i64(0)
+	mut sg := i64(0)
+	mut sb := i64(0)
+	for p in b.pixels {
+		sr += i64(p[0])
+		sg += i64(p[1])
+		sb += i64(p[2])
+	}
+	n := f64(b.pixels.len)
+	return [
+		clamp_u8_f32(f32(f64(sr) / n)),
+		clamp_u8_f32(f32(f64(sg) / n)),
+		clamp_u8_f32(f32(f64(sb) / n)),
+	]!
+}
+
+// preprocess_palette_grid runs deterministic pure-V median-cut RGB quantization
+// yielding at most k_colors unique RGB colors (alpha preserved if RGBA).
+pub fn preprocess_palette_grid(px &DecodedPixels, k_colors int) !DecodedPixels {
+	validate_postproc_img(px, 'preprocess_palette_grid')!
+	if k_colors < 1 || k_colors > 256 {
+		return error('preprocess_palette_grid: k_colors=${k_colors} out of bounds [1, 256]')
+	}
+	n_px := px.width * px.height
+	ch := px.channels
+	// Deterministic uniform stride keeps palette construction fast on large frames.
+	max_samples := 65536
+	stride := if n_px > max_samples { (n_px + max_samples - 1) / max_samples } else { 1 }
+	mut samples := [][3]u8{cap: (n_px + stride - 1) / stride}
+	for i := 0; i < n_px; i += stride {
+		base := i * ch
+		samples << [px.pixels[base], px.pixels[base + 1], px.pixels[base + 2]]!
+	}
+
+	mut buckets := []PaletteBucket{cap: k_colors}
+	buckets << build_palette_bucket(samples)
+	for buckets.len < k_colors {
+		mut best_idx := -1
+		mut best_score := i64(0)
+		for idx, b in buckets {
+			if b.pixels.len < 2 || b.span <= 0 {
+				continue
+			}
+			score := i64(b.span) * i64(b.pixels.len)
+			if score > best_score {
+				best_score = score
+				best_idx = idx
+			}
+		}
+		if best_idx < 0 {
+			break
+		}
+		target := buckets[best_idx]
+		axis := target.axis
+		mut hist := [256]int{}
+		for p in target.pixels {
+			hist[p[axis]]++
+		}
+		half := target.pixels.len / 2
+		mut acc := 0
+		mut split_val := 0
+		for v := 0; v < 256; v++ {
+			acc += hist[v]
+			if acc >= half {
+				split_val = v
+				break
+			}
+		}
+		mut left := [][3]u8{cap: target.pixels.len / 2 + 1}
+		mut right := [][3]u8{cap: target.pixels.len / 2 + 1}
+		for p in target.pixels {
+			if int(p[axis]) <= split_val {
+				left << p
+			} else {
+				right << p
+			}
+		}
+		if left.len == 0 || right.len == 0 {
+			left.clear()
+			right.clear()
+			mid := target.pixels.len / 2
+			for i, p in target.pixels {
+				if i < mid {
+					left << p
+				} else {
+					right << p
+				}
+			}
+		}
+		buckets[best_idx] = build_palette_bucket(left)
+		buckets << build_palette_bucket(right)
+	}
+
+	mut palette := [][3]u8{cap: buckets.len}
+	for b in buckets {
+		palette << bucket_mean_rgb(&b)
+	}
+	mut out := px.pixels.clone()
+	for i := 0; i < n_px; i++ {
+		base := i * ch
+		r := int(px.pixels[base])
+		g := int(px.pixels[base + 1])
+		b := int(px.pixels[base + 2])
+		mut best_p := 0
+		mut best_d := 2_000_000_000
+		for pi, c in palette {
+			dr := r - int(c[0])
+			dg := g - int(c[1])
+			db := b - int(c[2])
+			d := dr * dr + dg * dg + db * db
+			if d < best_d {
+				best_d = d
+				best_p = pi
+			}
+		}
+		chosen := palette[best_p]
+		out[base] = chosen[0]
+		out[base + 1] = chosen[1]
+		out[base + 2] = chosen[2]
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    px.width
+		height:   px.height
+		channels: ch
+		mime:     px.mime
+	}
+}
+
+fn patch_shuffle_rng_next(state u64) (u64, u64) {
+	next_state := state + u64(0x9e3779b97f4a7c15)
+	mut z := next_state
+	z = (z ^ (z >> 30)) * u64(0xbf58476d1ce4e5b9)
+	z = (z ^ (z >> 27)) * u64(0x94d049bb133111eb)
+	return next_state, z ^ (z >> 31)
+}
+
+// preprocess_patch_shuffle deterministically permutes non-overlapping patch_px x patch_px
+// tiles using seed, preserving exact pixel histogram and total signal energy.
+pub fn preprocess_patch_shuffle(px &DecodedPixels, patch_px int, seed u64) !DecodedPixels {
+	validate_postproc_img(px, 'preprocess_patch_shuffle')!
+	if patch_px < 1 || patch_px > 512 {
+		return error('preprocess_patch_shuffle: patch_px=${patch_px} out of bounds [1, 512]')
+	}
+	cols := px.width / patch_px
+	rows := px.height / patch_px
+	n_patches := cols * rows
+	if n_patches <= 1 {
+		return DecodedPixels{
+			pixels:   px.pixels.clone()
+			width:    px.width
+			height:   px.height
+			channels: px.channels
+			mime:     px.mime
+		}
+	}
+	mut perm := []int{len: n_patches}
+	for i := 0; i < n_patches; i++ {
+		perm[i] = i
+	}
+	mut rng := seed
+	for i := n_patches - 1; i > 0; i-- {
+		next_rng, rval := patch_shuffle_rng_next(rng)
+		rng = next_rng
+		j := int(rval % u64(i + 1))
+		tmp := perm[i]
+		perm[i] = perm[j]
+		perm[j] = tmp
+	}
+	w := px.width
+	ch := px.channels
+	mut out := px.pixels.clone()
+	row_patch_bytes := patch_px * ch
+	for dst_idx := 0; dst_idx < n_patches; dst_idx++ {
+		src_idx := perm[dst_idx]
+		dr := dst_idx / cols
+		dc := dst_idx % cols
+		sr := src_idx / cols
+		sc := src_idx % cols
+		for py := 0; py < patch_px; py++ {
+			dst_off := ((dr * patch_px + py) * w + dc * patch_px) * ch
+			src_off := ((sr * patch_px + py) * w + sc * patch_px) * ch
+			for k := 0; k < row_patch_bytes; k++ {
+				out[dst_off + k] = px.pixels[src_off + k]
+			}
+		}
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    px.width
+		height:   px.height
+		channels: ch
+		mime:     px.mime
+	}
+}

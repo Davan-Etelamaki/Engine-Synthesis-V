@@ -2,12 +2,10 @@ module server
 
 import cognition
 import config
-import crypto.sha256
 import json2
 import math
 import net.http
 import strings
-import sync
 import time
 import tokenizer
 
@@ -25,534 +23,10 @@ const s1_idem_max_entries = 16384
 const s1_idem_max_bytes = 64 * 1024 * 1024
 const s1_expose_headers = 'X-Request-Id, X-Upstream-Request-Id, X-TypeSafe-Request-Id, X-System-One-Credits, X-Idempotency-Replayed, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After, X-System-One-Error-Code, X-System-One-Error-Source, X-ESV-Max-Context-Tokens, X-ESV-Reserved-Pages'
 
-// ===== Strict JSON Pre-Validator (RFC 8259 + no duplicate keys, max depth 32, finite numbers) =====
-
-struct S1JsonScanner {
-	src string
-mut:
-	pos   int
-	depth int
-}
-
-fn (mut s S1JsonScanner) skip_ws() {
-	for s.pos < s.src.len {
-		c := s.src[s.pos]
-		if c == ` ` || c == `\t` || c == `\r` || c == `\n` {
-			s.pos++
-		} else {
-			break
-		}
-	}
-}
-
-fn parse_hex4(src string, pos int) !u32 {
-	if pos + 4 > src.len {
-		return error('truncated \\uXXXX escape in JSON string')
-	}
-	mut val := u32(0)
-	for i := 0; i < 4; i++ {
-		c := src[pos + i]
-		val <<= 4
-		if c >= `0` && c <= `9` {
-			val |= u32(c - `0`)
-		} else if c >= `a` && c <= `f` {
-			val |= u32(c - `a` + 10)
-		} else if c >= `A` && c <= `F` {
-			val |= u32(c - `A` + 10)
-		} else {
-			return error('invalid hex digit in \\uXXXX escape')
-		}
-	}
-	return val
-}
-
-fn (mut s S1JsonScanner) parse_string() !string {
-	if s.pos >= s.src.len || s.src[s.pos] != `"` {
-		return error('expected string at offset ${s.pos}')
-	}
-	s.pos++
-	mut sb := strings.new_builder(32)
-	for s.pos < s.src.len {
-		c := s.src[s.pos]
-		if c == `"` {
-			s.pos++
-			return sb.str()
-		}
-		if c < 0x20 {
-			return error('unescaped control character in JSON string at offset ${s.pos}')
-		}
-		if c == `\\` {
-			s.pos++
-			if s.pos >= s.src.len {
-				return error('unterminated escape sequence in JSON string')
-			}
-			esc := s.src[s.pos]
-			match esc {
-				`"` {
-					sb.write_u8(`"`)
-					s.pos++
-				}
-				`\\` {
-					sb.write_u8(`\\`)
-					s.pos++
-				}
-				`/` {
-					sb.write_u8(`/`)
-					s.pos++
-				}
-				`b` {
-					sb.write_u8(0x08)
-					s.pos++
-				}
-				`f` {
-					sb.write_u8(0x0c)
-					s.pos++
-				}
-				`n` {
-					sb.write_u8(`\n`)
-					s.pos++
-				}
-				`r` {
-					sb.write_u8(`\r`)
-					s.pos++
-				}
-				`t` {
-					sb.write_u8(`\t`)
-					s.pos++
-				}
-				`u` {
-					s.pos++
-					cu := parse_hex4(s.src, s.pos)!
-					s.pos += 4
-					if cu >= 0xD800 && cu <= 0xDBFF {
-						if s.pos + 6 <= s.src.len && s.src[s.pos] == `\\` && s.src[s.pos + 1] == `u` {
-							lo := parse_hex4(s.src, s.pos + 2)!
-							if lo >= 0xDC00 && lo <= 0xDFFF {
-								s.pos += 6
-								cp := u32(0x10000) + ((cu - 0xD800) << 10) + (lo - 0xDC00)
-								sb.write_string(rune(cp).str())
-								continue
-							}
-						}
-						return error('unpaired high surrogate in JSON string')
-					} else if cu >= 0xDC00 && cu <= 0xDFFF {
-						return error('unpaired low surrogate in JSON string')
-					}
-					sb.write_string(rune(cu).str())
-				}
-				else {
-					return error('invalid escape sequence in JSON string')
-				}
-			}
-		} else {
-			sb.write_u8(c)
-			s.pos++
-		}
-	}
-	return error('unterminated JSON string')
-}
-
-fn (mut s S1JsonScanner) parse_number() ! {
-	start := s.pos
-	if s.pos < s.src.len && s.src[s.pos] == `-` {
-		s.pos++
-		if s.pos < s.src.len && s.src[s.pos..].starts_with('Infinity') {
-			return error('non-finite number (-Infinity) not allowed in JSON')
-		}
-	}
-	if s.pos >= s.src.len {
-		return error('unexpected end of number in JSON')
-	}
-	if s.src[s.pos] == `0` {
-		s.pos++
-		if s.pos < s.src.len && s.src[s.pos] >= `0` && s.src[s.pos] <= `9` {
-			return error('leading zero in JSON number at offset ${start}')
-		}
-	} else if s.src[s.pos] >= `1` && s.src[s.pos] <= `9` {
-		s.pos++
-		for s.pos < s.src.len && s.src[s.pos] >= `0` && s.src[s.pos] <= `9` {
-			s.pos++
-		}
-	} else {
-		return error('invalid JSON number at offset ${start}')
-	}
-	if s.pos < s.src.len && s.src[s.pos] == `.` {
-		s.pos++
-		if s.pos >= s.src.len || s.src[s.pos] < `0` || s.src[s.pos] > `9` {
-			return error('invalid fractional part in JSON number at offset ${start}')
-		}
-		for s.pos < s.src.len && s.src[s.pos] >= `0` && s.src[s.pos] <= `9` {
-			s.pos++
-		}
-	}
-	if s.pos < s.src.len && (s.src[s.pos] == `e` || s.src[s.pos] == `E`) {
-		s.pos++
-		if s.pos < s.src.len && (s.src[s.pos] == `+` || s.src[s.pos] == `-`) {
-			s.pos++
-		}
-		if s.pos >= s.src.len || s.src[s.pos] < `0` || s.src[s.pos] > `9` {
-			return error('invalid exponent in JSON number at offset ${start}')
-		}
-		for s.pos < s.src.len && s.src[s.pos] >= `0` && s.src[s.pos] <= `9` {
-			s.pos++
-		}
-	}
-	num_str := s.src[start..s.pos]
-	val := num_str.f64()
-	if math.is_nan(val) || math.is_inf(val, 0) {
-		return error('non-finite number in JSON at offset ${start}')
-	}
-}
-
-fn (mut s S1JsonScanner) parse_object() ! {
-	s.depth++
-	if s.depth > s1_max_json_depth {
-		return error('JSON nesting depth exceeds maximum of ${s1_max_json_depth}')
-	}
-	s.pos++ // '{'
-	s.skip_ws()
-	if s.pos < s.src.len && s.src[s.pos] == `}` {
-		s.pos++
-		s.depth--
-		return
-	}
-	mut seen := map[string]bool{}
-	for {
-		s.skip_ws()
-		if s.pos >= s.src.len || s.src[s.pos] != `"` {
-			return error('expected string key in JSON object at offset ${s.pos}')
-		}
-		key := s.parse_string()!
-		if key in seen {
-			return error('duplicate object key: ${key}')
-		}
-		seen[key] = true
-		s.skip_ws()
-		if s.pos >= s.src.len || s.src[s.pos] != `:` {
-			return error('expected colon after object key at offset ${s.pos}')
-		}
-		s.pos++
-		s.parse_value()!
-		s.skip_ws()
-		if s.pos >= s.src.len {
-			return error('unterminated JSON object')
-		}
-		if s.src[s.pos] == `,` {
-			s.pos++
-			continue
-		}
-		if s.src[s.pos] == `}` {
-			s.pos++
-			s.depth--
-			return
-		}
-		return error('expected comma or closing brace in JSON object at offset ${s.pos}')
-	}
-}
-
-fn (mut s S1JsonScanner) parse_array() ! {
-	s.depth++
-	if s.depth > s1_max_json_depth {
-		return error('JSON nesting depth exceeds maximum of ${s1_max_json_depth}')
-	}
-	s.pos++ // '['
-	s.skip_ws()
-	if s.pos < s.src.len && s.src[s.pos] == `]` {
-		s.pos++
-		s.depth--
-		return
-	}
-	for {
-		s.parse_value()!
-		s.skip_ws()
-		if s.pos >= s.src.len {
-			return error('unterminated JSON array')
-		}
-		if s.src[s.pos] == `,` {
-			s.pos++
-			continue
-		}
-		if s.src[s.pos] == `]` {
-			s.pos++
-			s.depth--
-			return
-		}
-		return error('expected comma or closing bracket in JSON array at offset ${s.pos}')
-	}
-}
-
-fn (mut s S1JsonScanner) parse_value() ! {
-	s.skip_ws()
-	if s.pos >= s.src.len {
-		return error('unexpected end of JSON input')
-	}
-	c := s.src[s.pos]
-	match c {
-		`{` {
-			s.parse_object()!
-		}
-		`[` {
-			s.parse_array()!
-		}
-		`"` {
-			_ = s.parse_string()!
-		}
-		`t` {
-			if s.pos + 4 <= s.src.len && s.src[s.pos..s.pos + 4] == 'true' {
-				s.pos += 4
-			} else {
-				return error('invalid literal at offset ${s.pos}')
-			}
-		}
-		`f` {
-			if s.pos + 5 <= s.src.len && s.src[s.pos..s.pos + 5] == 'false' {
-				s.pos += 5
-			} else {
-				return error('invalid literal at offset ${s.pos}')
-			}
-		}
-		`n` {
-			if s.pos + 4 <= s.src.len && s.src[s.pos..s.pos + 4] == 'null' {
-				s.pos += 4
-			} else {
-				return error('invalid literal at offset ${s.pos}')
-			}
-		}
-		`-`, `0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9` {
-			s.parse_number()!
-		}
-		else {
-			rem := s.src[s.pos..]
-			if rem.starts_with('NaN') || rem.starts_with('Infinity') {
-				return error('non-finite number not allowed in JSON at offset ${s.pos}')
-			}
-			return error('unexpected character in JSON at offset ${s.pos}')
-		}
-	}
-}
-
-pub fn validate_system_one_json(raw string) ! {
-	if raw.trim_space().len == 0 {
-		return error('empty JSON body')
-	}
-	mut sc := S1JsonScanner{
-		src: raw
-	}
-	sc.parse_value()!
-	sc.skip_ws()
-	if sc.pos != sc.src.len {
-		return error('trailing characters after JSON value at offset ${sc.pos}')
-	}
-}
-
-// ===== Thread-Safe 24h Idempotency Store =====
-
-pub enum SystemOneIdemState {
-	in_progress
-	completed
-	failed
-}
-
-pub struct SystemOneIdemEntry {
-pub mut:
-	state          SystemOneIdemState
-	body_hash      string
-	request_id     string
-	status_code    int
-	response_body  string
-	created_at_sec i64
-	byte_size      int
-}
-
-@[heap]
-pub struct SystemOneIdemStore {
-pub mut:
-	mu          sync.Mutex
-	entries     map[string]SystemOneIdemEntry
-	order       []string
-	total_bytes int
-}
-
-pub fn new_system_one_idem_store() &SystemOneIdemStore {
-	return &SystemOneIdemStore{
-		entries: map[string]SystemOneIdemEntry{}
-		order:   []string{}
-	}
-}
-
-enum S1IdemAction {
-	proceed
-	replay
-	in_progress
-	conflict
-	failed
-}
-
-struct S1IdemBeginOutcome {
-	action      S1IdemAction
-	status_code int
-	body        string
-	request_id  string
-}
-
-fn s1_canonical_body_hash(canonical_body string) string {
-	return sha256.hexhash(canonical_body)
-}
-
-fn s1_idem_entry_bytes(key string, e SystemOneIdemEntry) int {
-	return key.len + e.body_hash.len + e.response_body.len + e.request_id.len + 128
-}
-
-fn (mut st SystemOneIdemStore) evict_unlocked(now_sec i64) {
-	for st.order.len > 0 {
-		oldest := st.order[0]
-		if entry := st.entries[oldest] {
-			if now_sec - entry.created_at_sec >= s1_idem_ttl_sec {
-				st.order = st.order[1..]
-				st.total_bytes -= entry.byte_size
-				if st.total_bytes < 0 {
-					st.total_bytes = 0
-				}
-				st.entries.delete(oldest)
-				continue
-			}
-		} else {
-			st.order = st.order[1..]
-			continue
-		}
-		break
-	}
-	for st.entries.len > s1_idem_max_entries
-		|| (st.total_bytes > s1_idem_max_bytes && st.order.len > 1) {
-		if st.order.len == 0 {
-			break
-		}
-		oldest := st.order[0]
-		st.order = st.order[1..]
-		if entry := st.entries[oldest] {
-			st.total_bytes -= entry.byte_size
-			if st.total_bytes < 0 {
-				st.total_bytes = 0
-			}
-			st.entries.delete(oldest)
-		}
-	}
-}
-
-fn (mut st SystemOneIdemStore) begin(key string, canonical_body string, req_id string) S1IdemBeginOutcome {
-	now_sec := time.now().unix()
-	body_hash := s1_canonical_body_hash(canonical_body)
-	st.mu.@lock()
-	defer {
-		st.mu.unlock()
-	}
-	st.evict_unlocked(now_sec)
-	if existing := st.entries[key] {
-		if now_sec - existing.created_at_sec < s1_idem_ttl_sec {
-			if existing.body_hash != body_hash {
-				return S1IdemBeginOutcome{
-					action: .conflict
-				}
-			}
-			match existing.state {
-				.in_progress {
-					return S1IdemBeginOutcome{
-						action: .in_progress
-					}
-				}
-				.failed {
-					return S1IdemBeginOutcome{
-						action: .failed
-					}
-				}
-				.completed {
-					st.order = st.order.filter(it != key)
-					st.order << key
-					return S1IdemBeginOutcome{
-						action:      .replay
-						status_code: existing.status_code
-						body:        existing.response_body
-						request_id:  existing.request_id
-					}
-				}
-			}
-		}
-		st.total_bytes -= existing.byte_size
-		if st.total_bytes < 0 {
-			st.total_bytes = 0
-		}
-		st.entries.delete(key)
-		st.order = st.order.filter(it != key)
-	}
-	mut entry := SystemOneIdemEntry{
-		state:          .in_progress
-		body_hash:      body_hash
-		request_id:     req_id
-		created_at_sec: now_sec
-	}
-	entry.byte_size = s1_idem_entry_bytes(key, entry)
-	st.entries[key] = entry
-	st.order << key
-	st.total_bytes += entry.byte_size
-	st.evict_unlocked(now_sec)
-	return S1IdemBeginOutcome{
-		action: .proceed
-	}
-}
-
-fn (mut st SystemOneIdemStore) complete(key string, status_code int, body string, req_id string) {
-	now_sec := time.now().unix()
-	st.mu.@lock()
-	defer {
-		st.mu.unlock()
-	}
-	if mut entry := st.entries[key] {
-		st.total_bytes -= entry.byte_size
-		entry.state = .completed
-		entry.status_code = status_code
-		entry.response_body = body
-		entry.request_id = req_id
-		entry.byte_size = s1_idem_entry_bytes(key, entry)
-		st.entries[key] = entry
-		st.total_bytes += entry.byte_size
-		if st.total_bytes < 0 {
-			st.total_bytes = 0
-		}
-		st.evict_unlocked(now_sec)
-	}
-}
-
-fn (mut st SystemOneIdemStore) fail(key string) {
-	st.mu.@lock()
-	defer {
-		st.mu.unlock()
-	}
-	if mut entry := st.entries[key] {
-		entry.state = .failed
-		st.entries[key] = entry
-	}
-}
-
-fn (mut st SystemOneIdemStore) release(key string) {
-	st.mu.@lock()
-	defer {
-		st.mu.unlock()
-	}
-	if entry := st.entries[key] {
-		st.total_bytes -= entry.byte_size
-		if st.total_bytes < 0 {
-			st.total_bytes = 0
-		}
-		st.entries.delete(key)
-		st.order = st.order.filter(it != key)
-	}
-}
-
 // ===== System One Headers & Error Builders =====
 
 fn s1_apply_common_headers(mut hdr http.Header, req_id string, replayed bool) {
 	reset_ts := time.now().unix() + 60
-	hdr.set(.access_control_allow_origin, '*')
 	hdr.set(.cache_control, 'no-store')
 	hdr.set_custom('Access-Control-Expose-Headers', s1_expose_headers) or {}
 	hdr.set_custom('X-Request-Id', req_id) or {}
@@ -758,7 +232,9 @@ fn parse_s1_questions(q_any json2.Any) ![]S1ParsedQuestion {
 							ov := opts_any[ok] or { json2.Any('') }
 							desc := match ov {
 								string { ov }
-								else { return error('choice question `${qid}` option `${ok}` description must be a string') }
+								else {
+									return error('choice question `${qid}` option `${ok}` description must be a string')
+								}
 							}
 							opt_names << ok
 							opt_descs << desc
@@ -769,7 +245,9 @@ fn parse_s1_questions(q_any json2.Any) ![]S1ParsedQuestion {
 						for item in opts_any {
 							oname := match item {
 								string { item }
-								else { return error('choice question `${qid}` option must be a string') }
+								else {
+									return error('choice question `${qid}` option must be a string')
+								}
 							}
 							if oname.trim_space().len == 0 {
 								return error('choice question `${qid}` contains empty option name')
@@ -1118,7 +596,11 @@ fn (mut h Handler) eval_s1_question(state string, q S1ParsedQuestion) S1Question
 				probs_sb.write_string('${jstr(name)}:${p:.6f}')
 			}
 			probs_sb.write_string('}')
-			chosen := if best_idx < q.opt_names.len { q.opt_names[best_idx] } else { q.opt_names[0] }
+			chosen := if best_idx < q.opt_names.len {
+				q.opt_names[best_idx]
+			} else {
+				q.opt_names[0]
+			}
 			diag := s1_diagnostics_json(probs, logits)
 			return S1QuestionEvalResult{
 				id:           q.id
@@ -1180,13 +662,13 @@ fn (mut h Handler) eval_s1_question(state string, q S1ParsedQuestion) S1Question
 // ===== Extraction Mode (Clairic `fields`) =====
 
 struct S1ParsedField {
-	name         string
-	ftype        string
-	description  string
-	decimals     int = -1
-	nullable     bool
-	enum_vals    []string
-	schema_json  string
+	name        string
+	ftype       string
+	description string
+	decimals    int = -1
+	nullable    bool
+	enum_vals   []string
+	schema_json string
 }
 
 fn build_s1_field_schema(fname string, fm map[string]json2.Any) !S1ParsedField {
@@ -1501,7 +983,8 @@ fn coerce_s1_extracted_fields(raw_text string, fields []S1ParsedField) string {
 // ===== Main System One Endpoint: POST /v1/systemone and POST /evaluate =====
 
 fn (mut h Handler) handle_system_one(req http.Request) http.Response {
-	req_id := h.next_hex_id('s1')
+	incoming_req_id := (req.header.get_custom('X-Request-Id') or { '' }).trim_space()
+	req_id := if incoming_req_id.len > 0 { incoming_req_id } else { h.next_hex_id('s1') }
 	if req.method != .post {
 		return s1_err_resp(.method_not_allowed, 'method_not_allowed', 'POST required on System One endpoint',
 			req_id)
@@ -1689,17 +1172,30 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		mut results := []S1QuestionEvalResult{len: questions.len}
 		// Evaluate question 0 first so RadixTree caches the shared `state` prefix.
 		results[0] = h.eval_s1_question(state, questions[0])
+		// Bounded parallel fan-out matching openai_decisions.v: cap at min(max_batch_size, 32).
 		if questions.len > 1 {
-			mut threads := []thread S1QuestionEvalResult{cap: questions.len - 1}
-			for i := 1; i < questions.len; i++ {
-				q_item := questions[i]
-				mut h_ptr := &h
-				threads << spawn fn [mut h_ptr, state, q_item] () S1QuestionEvalResult {
-					return h_ptr.eval_s1_question(state, q_item)
-				}()
+			mut batch_cap := cfg.max_batch_size
+			if batch_cap <= 0 || batch_cap > oai_dec_max_parallel {
+				batch_cap = oai_dec_max_parallel
 			}
-			for i, th in threads {
-				results[i + 1] = th.wait()
+			mut start_idx := 1
+			for start_idx < questions.len {
+				mut end_idx := start_idx + batch_cap
+				if end_idx > questions.len {
+					end_idx = questions.len
+				}
+				mut threads := []thread S1QuestionEvalResult{cap: end_idx - start_idx}
+				for i := start_idx; i < end_idx; i++ {
+					q_item := questions[i]
+					mut h_ptr := &h
+					threads << spawn fn [mut h_ptr, state, q_item] () S1QuestionEvalResult {
+						return h_ptr.eval_s1_question(state, q_item)
+					}()
+				}
+				for offset, th in threads {
+					results[start_idx + offset] = th.wait()
+				}
+				start_idx = end_idx
 			}
 		}
 		mut total_in := 0
@@ -1732,8 +1228,8 @@ fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 		}
 		budget := h.compute_budget_for_request(total_in, cognition.SamplerParams{ max_tokens: 1 },
 			false, RequestForwardExtras{
-			is_decision_only: true
-		})
+				is_decision_only: true
+			})
 		return with_budget_headers(s1_json_resp(.ok, body, req_id, false), budget)
 	}
 

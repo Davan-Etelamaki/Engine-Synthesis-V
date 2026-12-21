@@ -1,3 +1,6 @@
+// Scope: Extended GPU model loader, DFlash weights, Qwen4 arenas, MTP state, and dispatch entrypoints.
+// Targets: CUDA transfers, EG2/DFlash loading, spec cache arenas, slot state, and all 10 extended dispatch calls.
+// Invariants: clean allocation, weight trimming accuracy, and error-free GPU dispatch execution.
 module model
 
 import config
@@ -647,12 +650,12 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	m.ple_state.slot_id_hist[0] = [i64(11), 22]
 	mut h_ple_orig := []f32{len: int(ple_bytes / 4), init: f32(3.75)}
 	assert cuda.memcpy_sync(d_ple_conv, h_ple_orig.data, ple_bytes, cuda.cuda_memcpy_host_to_device) == 0
-	m.snapshot_ple_slot0()
-	// Overwrite GPU conv_state_dev and host hist, then restore_ple_slot0
+	m.snapshot_ple_slot(0)
+	// Overwrite GPU conv_state_dev and host hist, then restore_ple_slot(0)
 	mut h_ple_dirty := []f32{len: int(ple_bytes / 4), init: f32(-9.0)}
 	assert cuda.memcpy_sync(d_ple_conv, h_ple_dirty.data, ple_bytes, cuda.cuda_memcpy_host_to_device) == 0
 	m.ple_state.slot_id_hist[0] = [i64(99)]
-	m.restore_ple_slot0()
+	m.restore_ple_slot(0)
 	cuda.stream_synchronize(m.streams.compute)
 	mut h_ple_after := []f32{len: int(ple_bytes / 4)}
 	assert cuda.memcpy_sync(h_ple_after.data, d_ple_conv, ple_bytes, cuda.cuda_memcpy_device_to_host) == 0
@@ -708,7 +711,7 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	assert math.abs(f64(h_base_after[0]) - 1.25) < 1e-5
 
 	// 11. commit_verify_state
-	m.commit_verify_state(1, 0, [u32(42)]) or {
+	m.commit_verify_state_slot(0, 1, 0, [u32(42)]) or {
 		assert false, 'commit_verify_state failed: ${err}'
 	}
 

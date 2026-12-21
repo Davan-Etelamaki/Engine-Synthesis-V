@@ -1,0 +1,388 @@
+// Unit tests for diffusion sigma schedules, CPU FP64 reference sampler steps,
+// CFG combination with variance rescale, and Philox4x32-10 Gaussian noise RNG.
+// Verifies monotonicity/endpoints, Turbo 8-step values, Heun vs Euler ODE order,
+// DPM++ 2M exactness on constant velocity, and Philox determinism + N(0,1) stats.
+module diffusion
+
+import math
+
+fn assert_strictly_descending(sigmas []f64, expected_len int, label string) {
+	assert sigmas.len == expected_len, '${label}: len=${sigmas.len} expected=${expected_len}'
+	for i := 0; i + 1 < sigmas.len; i++ {
+		assert sigmas[i] > sigmas[i + 1], '${label}: not strictly descending at ${i}: ${sigmas[i]} vs ${sigmas[i + 1]}'
+	}
+	assert sigmas[sigmas.len - 1] == 0.0, '${label}: terminal sigma must be 0.0'
+}
+
+fn test_all_four_schedules_monotonic_and_endpoints() {
+	fm := build_flow_match_sigmas(12, 1.0, 0.8) or { panic(err) }
+	assert_strictly_descending(fm, 13, 'flow_match')
+	assert math.abs(fm[0] - 1.0) < 1e-12
+
+	turbo8 := build_flow_match_turbo_sigmas(8) or { panic(err) }
+	assert_strictly_descending(turbo8, 9, 'flow_match_turbo_8')
+	expected_turbo := [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568,
+		0.0]
+	for i, exp in expected_turbo {
+		assert math.abs(turbo8[i] - exp) < 1e-12, 'turbo8[${i}]=${turbo8[i]} expected=${exp}'
+	}
+
+	turbo_custom := build_flow_match_turbo_sigmas(4) or { panic(err) }
+	assert_strictly_descending(turbo_custom, 5, 'flow_match_turbo_4')
+
+	karras := build_karras_sigmas(10, 0.0292, 14.6146, 7.0) or { panic(err) }
+	assert_strictly_descending(karras, 11, 'karras')
+	assert math.abs(karras[0] - 14.6146) < 1e-9
+
+	ddim := build_ddim_sigmas(15, 0.00085, 0.012, 1000) or { panic(err) }
+	assert_strictly_descending(ddim, 16, 'ddim')
+	assert ddim[0] > 1.0
+
+	// Dispatch with dynamic resolution shift.
+	s_low := build_sigmas(.flow_match, 10, 256) or { panic(err) }
+	s_high := build_sigmas(.flow_match, 10, 4096) or { panic(err) }
+	assert_strictly_descending(s_low, 11, 'dispatch_low')
+	assert_strictly_descending(s_high, 11, 'dispatch_high')
+	// Higher resolution shifts intermediate sigmas upward.
+	assert s_high[5] > s_low[5]
+}
+
+fn test_philox_determinism_and_gaussian_stats() {
+	a := philox_randn_f32(123456789, 20000)
+	b := philox_randn_f32(123456789, 20000)
+	c := philox_randn_f32(987654321, 20000)
+	assert a == b
+	assert a != c
+
+	mut sum := 0.0
+	for v in a {
+		assert !math.is_nan(f64(v)) && !math.is_inf(f64(v), 0)
+		sum += f64(v)
+	}
+	mean := sum / f64(a.len)
+	mut var := 0.0
+	for v in a {
+		d := f64(v) - mean
+		var += d * d
+	}
+	std := math.sqrt(var / f64(a.len))
+	assert math.abs(mean) < 0.03, 'Philox mean out of range: ${mean}'
+	assert math.abs(std - 1.0) < 0.03, 'Philox std out of range: ${std}'
+}
+
+fn test_heun_beats_euler_on_linear_ode() {
+	// dx/ds = x starting from x(1.0) = 1.0 down to s = 0.0; exact solution x(s) = exp(s - 1).
+	exact := math.exp(-1.0)
+	steps := 8
+	sigmas := build_flow_match_sigmas(steps, 1.0, 0.0) or { panic(err) }
+
+	mut x_euler := [1.0]
+	mut x_heun := [1.0]
+	for i := 0; i < steps; i++ {
+		s := sigmas[i]
+		sn := sigmas[i + 1]
+		x_euler = flow_euler_step_f64(x_euler, x_euler, s, sn) or { panic(err) }
+		v1 := x_heun.clone()
+		x_pred := flow_euler_step_f64(x_heun, v1, s, sn) or { panic(err) }
+		x_heun = heun_step_f64(x_heun, v1, x_pred, s, sn) or { panic(err) }
+	}
+	err_euler := math.abs(x_euler[0] - exact)
+	err_heun := math.abs(x_heun[0] - exact)
+	assert err_heun < err_euler * 0.1, 'expected Heun (${err_heun}) to beat Euler (${err_euler})'
+}
+
+fn test_dpmpp_2m_exact_on_constant_velocity() {
+	// Constant velocity v = eps - x0 => denoised d == x0 for every step.
+	x0 := [2.5, -1.25, 0.75, 4.0]
+	eps := [-1.0, 3.0, -2.0, 0.5]
+	sigmas := build_flow_match_turbo_sigmas(8) or { panic(err) }
+
+	mut x := eps.clone()
+	mut prev_d := []f64{}
+	mut prev_sigma := 0.0
+	for i := 0; i + 1 < sigmas.len; i++ {
+		s := sigmas[i]
+		sn := sigmas[i + 1]
+		x = dpmpp_2m_step_f64(x, x0, prev_d, s, sn, prev_sigma) or { panic(err) }
+		prev_d = x0.clone()
+		prev_sigma = s
+	}
+	for j := 0; j < x0.len; j++ {
+		assert math.abs(x[j] - x0[j]) < 1e-12, 'DPM++ 2M drifted at ${j}: ${x[j]} vs ${x0[j]}'
+	}
+
+	// Verify UniPC matches exact x0 on constant velocity as well.
+	mut xu := eps.clone()
+	prev_d = []f64{}
+	prev_sigma = 0.0
+	for i := 0; i + 1 < sigmas.len; i++ {
+		s := sigmas[i]
+		sn := sigmas[i + 1]
+		xu = unipc_step_f64(xu, x0, prev_d, s, sn, prev_sigma) or { panic(err) }
+		prev_d = x0.clone()
+		prev_sigma = s
+	}
+	for j := 0; j < x0.len; j++ {
+		assert math.abs(xu[j] - x0[j]) < 1e-12, 'UniPC drifted at ${j}: ${xu[j]} vs ${x0[j]}'
+	}
+}
+
+fn test_cfg_combine_and_rescale() {
+	uncond := [0.0, 0.0, 0.0, 0.0]
+	cond := [1.0, -1.0, 2.0, -2.0]
+	pure_cfg := cfg_combine_f64(uncond, cond, 3.0, 0.0) or { panic(err) }
+	for i := 0; i < cond.len; i++ {
+		assert math.abs(pure_cfg[i] - 3.0 * cond[i]) < 1e-12
+	}
+	// With rescale_phi = 1.0, std matches cond's std exactly.
+	rescaled := cfg_combine_f64(uncond, cond, 3.0, 1.0) or { panic(err) }
+	std_cond := slice_std_f64(cond)
+	std_rescaled := slice_std_f64(rescaled)
+	assert math.abs(std_rescaled - std_cond) < 1e-12
+}
+
+fn test_euler_a_heun_pc_unipc_bh2_and_dpmpp_2m_sde() {
+	// 1. Heun predictor-corrector reduces to Euler at terminal sigma_next=0.0.
+	x_h := [1.5, -0.5]
+	v1 := [2.0, -4.0]
+	v2_ignored := [999.0, -999.0]
+	ht := heun_predictor_corrector_step_f64(x_h, v1, v2_ignored, 0.5, 0.0) or { panic(err) }
+	eu := flow_euler_step_f64(x_h, v1, 0.5, 0.0) or { panic(err) }
+	assert ht == eu
+
+	// 2. Euler-A reduces to Euler when eta=0, adds exact sigma_up * noise when eta>0.
+	noise := [1.0, -2.0]
+	ea0 := euler_a_step_f64(x_h, v1, 1.0, 0.5, noise, 0.0) or { panic(err) }
+	eu0 := flow_euler_step_f64(x_h, v1, 1.0, 0.5) or { panic(err) }
+	assert ea0 == eu0
+
+	ea1 := euler_a_step_f64(x_h, v1, 1.0, 0.5, noise, 1.0) or { panic(err) }
+	expected_up := math.sqrt(0.25 * (1.0 - 0.25) / 1.0)
+	expected_down := math.sqrt(0.25 - expected_up * expected_up)
+	for i := 0; i < 2; i++ {
+		want := x_h[i] + (expected_down - 1.0) * v1[i] + expected_up * noise[i]
+		assert math.abs(ea1[i] - want) < 1e-12, 'euler_a mismatch at ${i}: ${ea1[i]} vs ${want}'
+	}
+
+	// Reject negative eta or noise length mismatch.
+	mut ea_bad := false
+	euler_a_step_f64(x_h, v1, 1.0, 0.5, noise, -0.5) or { ea_bad = true }
+	assert ea_bad
+	ea_bad = false
+	euler_a_step_f64(x_h, v1, 1.0, 0.5, [1.0], 1.0) or { ea_bad = true }
+	assert ea_bad
+
+	// 3. UniC-2 (BH2) corrector is exact on quadratic trajectory d(s) = a + b*s + c*s^2
+	//    under the exact rectified-flow 1/s^2 ODE d/ds(x/s) = -d(s)/s^2.
+	s_prev := 0.9
+	s_cur := 0.7
+	s_next := 0.4
+	d_fn := fn (s f64) f64 {
+		return 1.2 - 2.5 * s + 3.0 * s * s
+	}
+	// Exact integral of (a + b*s + c*s^2)/s^2 over [s_next, s_cur]:
+	//   a*(1/s_next - 1/s_cur) + b*ln(s_cur/s_next) + c*(s_cur - s_next)
+	rf_int := 1.2 * (1.0 / s_next - 1.0 / s_cur) + (-2.5) * math.log(s_cur / s_next) +
+		3.0 * (s_cur - s_next)
+	alpha_r := s_next / s_cur
+	want_u := alpha_r * 2.0 + s_next * rf_int
+	got_u := unipc_corrector_step_f64([2.0], [d_fn(s_cur)], [d_fn(s_prev)], [d_fn(s_next)],
+		s_cur, s_next, s_prev) or { panic(err) }
+	assert math.abs(got_u[0] - want_u) < 1e-12, 'UniC-2 BH2 RF quadratic drift: ${got_u[0]} vs ${want_u}'
+
+	// 3b. DPM++ 2M and first-step UniC are exact on linear d(s) = a + b*s under 1/s^2 RF ODE
+	//     and cross-check the Taylor branch (|eps| < 0.25) vs closed-form branch.
+	d_lin := fn (s f64) f64 {
+		return 1.5 - 2.2 * s
+	}
+	for pair in [[0.8, 0.75, 0.9], [0.8, 0.35, 0.95]] {
+		sc, sn, sp := pair[0], pair[1], pair[2]
+		rf_lin := 1.5 * (1.0 / sn - 1.0 / sc) + (-2.2) * math.log(sc / sn)
+		want_lin := (sn / sc) * 1.7 + sn * rf_lin
+		got_dpm := dpmpp_2m_step_f64([1.7], [d_lin(sc)], [d_lin(sp)], sc, sn, sp) or { panic(err) }
+		assert math.abs(got_dpm[0] - want_lin) < 1e-12, 'DPM++ 2M RF linear drift (${sc}->${sn}): ${got_dpm[0]} vs ${want_lin}'
+		got_uc1 := unipc_corrector_step_f64([1.7], [d_lin(sc)], []f64{}, [d_lin(sn)], sc, sn, 0.0) or {
+			panic(err)
+		}
+		assert math.abs(got_uc1[0] - want_lin) < 1e-12, 'UniC-1 RF linear drift (${sc}->${sn}): ${got_uc1[0]} vs ${want_lin}'
+	}
+
+	// 3c. Verify exact RF 1/s^2 quadrature error drops sharply vs high-step RF reference
+	//     on non-polynomial d(s) = cos(2*s) + 0.5*exp(-s) from s=1.0 to s=0.1,
+	//     and confirm 2nd-order convergence rate as step count doubles.
+	d_np := fn (s f64) f64 {
+		return math.cos(2.0 * s) + 0.5 * math.exp(-s)
+	}
+	// Reference: 20000-step midpoint quadrature of d(s)/s^2 over [0.1, 1.0].
+	n_ref := 20000
+	mut ref_int := 0.0
+	ds_ref := (1.0 - 0.1) / f64(n_ref)
+	for i := 0; i < n_ref; i++ {
+		sm := 0.1 + (f64(i) + 0.5) * ds_ref
+		ref_int += (d_np(sm) / (sm * sm)) * ds_ref
+	}
+	x_exact_end := 0.1 * 1.0 + 0.1 * ref_int
+	n_steps := 16
+	mut grid := []f64{len: n_steps + 1}
+	for i := 0; i <= n_steps; i++ {
+		grid[i] = 1.0 - f64(i) * (0.9 / f64(n_steps))
+	}
+	mut x_eu := [1.0]
+	mut x_d2 := [1.0]
+	mut x_uc := [1.0]
+	mut prev_d_rf := []f64{}
+	mut prev_s_rf := 0.0
+	for i := 0; i < n_steps; i++ {
+		sc, sn := grid[i], grid[i + 1]
+		dc, dn := [d_np(sc)], [d_np(sn)]
+		x_eu = [(sn / sc) * x_eu[0] + (1.0 - sn / sc) * dc[0]]
+		x_d2 = dpmpp_2m_step_f64(x_d2, dc, prev_d_rf, sc, sn, prev_s_rf) or { panic(err) }
+		x_uc = unipc_corrector_step_f64(x_uc, dc, prev_d_rf, dn, sc, sn, prev_s_rf) or { panic(err) }
+		prev_d_rf = dc.clone()
+		prev_s_rf = sc
+	}
+	err_eu := math.abs(x_eu[0] - x_exact_end)
+	err_d2 := math.abs(x_d2[0] - x_exact_end)
+	err_uc := math.abs(x_uc[0] - x_exact_end)
+	assert err_d2 < err_eu * 0.1, 'expected RF DPM++ 2M (${err_d2}) to beat Euler (${err_eu})'
+	assert err_uc < err_d2 * 0.25, 'expected RF UniC-2 BH2 (${err_uc}) to beat DPM++ 2M (${err_d2})'
+
+	// 4. DPM++ 2M SDE: exact constant-velocity convergence (eta=0) for both midpoint and heun,
+	//    exact stochastic amplitude (eta=1), and terminal sigma_next=0 return.
+	x0 := [2.5, -1.25]
+	eps := [-1.0, 3.0]
+	sigmas := build_flow_match_turbo_sigmas(8) or { panic(err) }
+	for solver in ['midpoint', 'heun'] {
+		mut xs := eps.clone()
+		mut prev_d := []f64{}
+		mut prev_s := 0.0
+		for i := 0; i + 1 < sigmas.len; i++ {
+			xs = dpmpp_2m_sde_step_f64(xs, x0, prev_d, sigmas[i], sigmas[i + 1], prev_s,
+				[]f64{}, 0.0, solver) or { panic(err) }
+			prev_d = x0.clone()
+			prev_s = sigmas[i]
+		}
+		for j := 0; j < 2; j++ {
+			assert math.abs(xs[j] - x0[j]) < 1e-12, 'dpmpp_2m_sde(${solver}) drifted: ${xs[j]} vs ${x0[j]}'
+		}
+	}
+	ns := sde_noise_scale_f64(0.8, 0.4, 1.0)
+	assert ns > 0.0
+	sde_no_noise := dpmpp_2m_sde_step_f64(x_h, x0, x0, 0.8, 0.4, 0.95, [0.0, 0.0], 1.0,
+		'midpoint') or { panic(err) }
+	sde_with_noise := dpmpp_2m_sde_step_f64(x_h, x0, x0, 0.8, 0.4, 0.95, [1.0, -1.0], 1.0,
+		'midpoint') or { panic(err) }
+	assert math.abs((sde_with_noise[0] - sde_no_noise[0]) - ns) < 1e-12
+	assert math.abs((sde_with_noise[1] - sde_no_noise[1]) + ns) < 1e-12
+
+	// Reject unknown solver_type.
+	mut sde_bad := false
+	dpmpp_2m_sde_step_f64(x_h, x0, []f64{}, 0.8, 0.4, 0.0, []f64{}, 0.0, 'bogus') or {
+		sde_bad = true
+	}
+	assert sde_bad
+
+	// Reject NaN/Inf in DDIM beta bounds and mismatched prev_denoised in DPM++ 2M / SDE.
+	if _ := build_ddim_sigmas(10, math.nan(), 0.012, 1000) {
+		assert false, 'expected NaN beta_start rejection'
+	}
+	if _ := build_ddim_sigmas(10, 0.00085, math.inf(1), 1000) {
+		assert false, 'expected Inf beta_end rejection'
+	}
+	if _ := dpmpp_2m_step_f64(x_h, x0, [1.0], 0.8, 0.4, 0.95) {
+		assert false, 'expected prev_denoised length mismatch rejection'
+	}
+	if _ := dpmpp_2m_sde_step_f64(x_h, x0, [1.0], 0.8, 0.4, 0.95, []f64{}, 0.0, 'midpoint') {
+		assert false, 'expected SDE prev_denoised length mismatch rejection'
+	}
+	// Terminal sigma_next=0 returns exact denoised in dpmpp_2m_step_f64.
+	term := dpmpp_2m_step_f64(x_h, x0, []f64{}, 0.5, 0.0, 0.0) or { panic(err) }
+	assert term == x0
+
+	// Negative dynamic_mu actually shifts flow-match schedule instead of falling back to shift.
+	fm_neg := build_flow_match_sigmas(8, 1.0, -0.8) or { panic(err) }
+	fm_zero := build_flow_match_sigmas(8, 1.0, 0.0) or { panic(err) }
+	assert fm_neg[4] < fm_zero[4]
+
+	// convert_pred_to_x0_f64 exact algebraic oracles for eps, flow, and v_prediction.
+	s_val := 1.5
+	x0_true := [2.0, -1.0]
+	eps_true := [-0.5, 3.0]
+	sample_s := [x0_true[0] + s_val * eps_true[0], x0_true[1] + s_val * eps_true[1]]
+	got_eps := convert_pred_to_x0_f64(sample_s, eps_true, s_val, .eps) or { panic(err) }
+	assert math.abs(got_eps[0] - x0_true[0]) < 1e-12 && math.abs(got_eps[1] - x0_true[1]) < 1e-12
+	got_flow := convert_pred_to_x0_f64([0.4 * x0_true[0] + 0.6 * eps_true[0],
+		0.4 * x0_true[1] + 0.6 * eps_true[1]],
+		[eps_true[0] - x0_true[0], eps_true[1] - x0_true[1]], 0.6, .flow) or { panic(err) }
+	assert math.abs(got_flow[0] - x0_true[0]) < 1e-12 && math.abs(got_flow[1] - x0_true[1]) < 1e-12
+	inv_sd := 1.0 / math.sqrt(1.0 + s_val * s_val)
+	v_true := [(eps_true[0] - s_val * x0_true[0]) * inv_sd,
+		(eps_true[1] - s_val * x0_true[1]) * inv_sd]
+	got_v := convert_pred_to_x0_f64(sample_s, v_true, s_val, .v_prediction) or { panic(err) }
+	assert math.abs(got_v[0] - x0_true[0]) < 1e-12 && math.abs(got_v[1] - x0_true[1]) < 1e-12
+
+	// Trailing schedule builder (Lightning/Hyper-SD spacing).
+	base_s := build_flow_match_sigmas(100, 1.0, 0.0) or { panic(err) }
+	tr4 := build_trailing_sigmas(4, base_s) or { panic(err) }
+	assert_strictly_descending(tr4, 5, 'trailing_4')
+	assert math.abs(tr4[0] - base_s[0]) < 1e-12
+	assert math.abs(tr4[1] - base_s[25]) < 1e-12
+	assert math.abs(tr4[2] - base_s[50]) < 1e-12
+	assert math.abs(tr4[3] - base_s[75]) < 1e-12
+}
+
+fn test_slerp_noise_f32_exact_endpoints_norm_and_guards() {
+	main_n := philox_randn_f32(u64(42), 1024)
+	var_n := philox_randn_f32(u64(999), 1024)
+
+	// Endpoints are bit-exact identical.
+	z0 := slerp_noise_f32(main_n, var_n, f32(0.0))!
+	assert z0 == main_n
+	z1 := slerp_noise_f32(main_n, var_n, f32(1.0))!
+	assert z1 == var_n
+
+	// Intermediate strengths preserve main L2 norm within 1e-5 and rotate monotonically.
+	mut main_norm_sq := 0.0
+	for v in main_n {
+		main_norm_sq += f64(v) * f64(v)
+	}
+	main_norm := math.sqrt(main_norm_sq)
+	for frac in [f32(0.25), f32(0.5), f32(0.75)] {
+		mixed := slerp_noise_f32(main_n, var_n, frac)!
+		mut norm_sq := 0.0
+		for v in mixed {
+			norm_sq += f64(v) * f64(v)
+		}
+		rel := math.abs(math.sqrt(norm_sq) - main_norm) / main_norm
+		assert rel < 1e-5, 'slerp norm drift=${rel} at strength=${frac}'
+	}
+
+	// Orthogonal unit vectors oracle at t=0.5 -> [sqrt(0.5), sqrt(0.5)].
+	ortho := slerp_noise_f32([f32(1.0), 0.0], [f32(0.0), 1.0], f32(0.5))!
+	s2 := math.sqrt(0.5)
+	assert math.abs(f64(ortho[0]) - s2) < 1e-6 && math.abs(f64(ortho[1]) - s2) < 1e-6
+
+	// Collinear and antipodal vectors remain finite and norm-preserving.
+	same := slerp_noise_f32([f32(3.0), 4.0], [f32(6.0), 8.0], f32(0.5))!
+	assert math.abs(math.sqrt(f64(same[0]) * f64(same[0]) + f64(same[1]) * f64(same[1])) - 5.0) < 1e-5
+	anti := slerp_noise_f32([f32(3.0), 0.0], [f32(-3.0), 0.0], f32(0.5))!
+	assert math.abs(math.sqrt(f64(anti[0]) * f64(anti[0]) + f64(anti[1]) * f64(anti[1])) - 3.0) < 1e-5
+
+	// mix_initial_noise_f32 matches philox when disabled.
+	assert mix_initial_noise_f32(u64(42), -1, 0, f32(0.5), 64)! == philox_randn_f32(u64(42), 64)
+	assert mix_initial_noise_f32(u64(42), 999, 0, f32(0.0), 64)! == philox_randn_f32(u64(42), 64)
+
+	// Default-DENY invalid inputs.
+	if _ := slerp_noise_f32(main_n, var_n, f32(-0.1)) {
+		assert false, 'expected negative strength rejection'
+	}
+	if _ := slerp_noise_f32(main_n, var_n, f32(1.1)) {
+		assert false, 'expected >1 strength rejection'
+	}
+	if _ := slerp_noise_f32(main_n, [f32(1.0)], f32(0.5)) {
+		assert false, 'expected length mismatch rejection'
+	}
+	if _ := slerp_noise_f32([f32(math.nan()), 0.0], [f32(0.0), 1.0], f32(0.5)) {
+		assert false, 'expected NaN input rejection'
+	}
+}

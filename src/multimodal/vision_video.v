@@ -293,7 +293,11 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 				n := C.read(err_rd, &tmp[0], u64(tmp.len))
 				if n > 0 {
 					if err_buf.len < 16384 {
-						take := if err_buf.len + int(n) <= 16384 { int(n) } else { 16384 - err_buf.len }
+						take := if err_buf.len + int(n) <= 16384 {
+							int(n)
+						} else {
+							16384 - err_buf.len
+						}
 						for i := 0; i < take; i++ {
 							err_buf << tmp[i]
 						}
@@ -330,14 +334,22 @@ pub fn run_process_posix_spawn_stdout(bin string, args []string, timeout_ms i64,
 						break
 					}
 					if err_buf.len < 16384 {
-						take := if err_buf.len + int(n) <= 16384 { int(n) } else { 16384 - err_buf.len }
+						take := if err_buf.len + int(n) <= 16384 {
+							int(n)
+						} else {
+							16384 - err_buf.len
+						}
 						for i := 0; i < take; i++ {
 							err_buf << tmp[i]
 						}
 					}
 				}
 			}
-			rc := if (status & 0x7F) == 0 { int((status >> 8) & 0xFF) } else { int(128 + (status & 0x7F)) }
+			rc := if (status & 0x7F) == 0 {
+				int((status >> 8) & 0xFF)
+			} else {
+				int(128 + (status & 0x7F))
+			}
 			return rc, out_buf, err_buf.bytestr().trim_space()
 		}
 		if w < 0 {
@@ -392,135 +404,6 @@ pub fn probe_video_container(in_path string, demuxer string, fmt_whitelist strin
 	return parse_ffprobe_output(out_bytes.bytestr())
 }
 
-// Launch a child process via posix_spawnp (zero fork() ENOMEM risk under large CUDA arenas),
-// drain stderr non-blockingly via poll(), enforce a wall-clock deadline, and SIGKILL on timeout.
-fn run_process_posix_spawn(bin string, args []string, timeout_ms i64) !(int, string) {
-	mut pipe_fds := [2]i32{}
-	if C.pipe(&pipe_fds[0]) != 0 {
-		return error('posix_spawnp pipe() failed')
-	}
-	rd_fd := pipe_fds[0]
-	wr_fd := pipe_fds[1]
-	defer {
-		C.close(rd_fd)
-	}
-	// Set read end non-blocking so parent drains stderr without blocking.
-	flags := C.fcntl(rd_fd, C.F_GETFL, 0)
-	if flags >= 0 {
-		C.fcntl(rd_fd, C.F_SETFL, flags | C.O_NONBLOCK)
-	}
-
-	mut actions := C.posix_spawn_file_actions_t{}
-	if C.posix_spawn_file_actions_init(&actions) != 0 {
-		C.close(wr_fd)
-		return error('posix_spawn_file_actions_init failed')
-	}
-	defer {
-		C.posix_spawn_file_actions_destroy(&actions)
-	}
-	dev_null := '/dev/null'
-	_ = C.posix_spawn_file_actions_addopen(&actions, 0, dev_null.str, C.O_RDONLY, u32(0))
-	_ = C.posix_spawn_file_actions_addopen(&actions, 1, dev_null.str, C.O_WRONLY, u32(0))
-	_ = C.posix_spawn_file_actions_adddup2(&actions, wr_fd, 2)
-	_ = C.posix_spawn_file_actions_addclose(&actions, rd_fd)
-	_ = C.posix_spawn_file_actions_addclose(&actions, wr_fd)
-
-	mut argv_strs := []string{cap: args.len + 1}
-	argv_strs << bin
-	for a in args {
-		argv_strs << a
-	}
-	mut c_argv := []&char{len: argv_strs.len + 1, init: unsafe { nil }}
-	for i, s in argv_strs {
-		c_argv[i] = &char(s.str)
-	}
-
-	env_map := os.environ()
-	mut env_strs := []string{cap: env_map.len}
-	for k, v in env_map {
-		env_strs << '${k}=${v}'
-	}
-	mut c_envp := []&char{len: env_strs.len + 1, init: unsafe { nil }}
-	for i, s in env_strs {
-		c_envp[i] = &char(s.str)
-	}
-
-	mut pid := i32(0)
-	spawn_rc := C.posix_spawnp(&pid, &char(bin.str), &actions, unsafe { nil }, c_argv.data, c_envp.data)
-	C.close(wr_fd)
-	if spawn_rc != 0 || pid <= 0 {
-		return error('posix_spawnp(${bin}) failed (rc=${spawn_rc})')
-	}
-
-	eff_timeout_ms := if timeout_ms > 0 { timeout_ms } else { ffmpeg_default_timeout_ms }
-	start_ms := time.now().unix_milli()
-	mut err_buf := []u8{}
-	mut tmp := [1024]u8{}
-	mut status := i32(0)
-	mut rd_eof := false
-
-	for {
-		// Drain any available stderr bytes (bounded to 16 KiB).
-		if !rd_eof {
-			for {
-				n := C.read(rd_fd, &tmp[0], u64(tmp.len))
-				if n > 0 {
-					if err_buf.len < 16384 {
-						take := if err_buf.len + int(n) <= 16384 { int(n) } else { 16384 - err_buf.len }
-						for i := 0; i < take; i++ {
-							err_buf << tmp[i]
-						}
-					}
-					continue
-				}
-				if n == 0 {
-					rd_eof = true
-				}
-				break
-			}
-		}
-
-		w := C.waitpid(pid, &status, C.WNOHANG)
-		if w == pid {
-			// Final non-blocking stderr drain after child exit.
-			if !rd_eof {
-				for {
-					n := C.read(rd_fd, &tmp[0], u64(tmp.len))
-					if n <= 0 {
-						break
-					}
-					if err_buf.len < 16384 {
-						take := if err_buf.len + int(n) <= 16384 { int(n) } else { 16384 - err_buf.len }
-						for i := 0; i < take; i++ {
-							err_buf << tmp[i]
-						}
-					}
-				}
-			}
-			rc := if (status & 0x7F) == 0 { int((status >> 8) & 0xFF) } else { int(128 + (status & 0x7F)) }
-			return rc, err_buf.bytestr().trim_space()
-		}
-		if w < 0 {
-			return error('waitpid(${pid}) failed')
-		}
-
-		elapsed_ms := time.now().unix_milli() - start_ms
-		if elapsed_ms >= eff_timeout_ms {
-			_ = C.kill(pid, C.SIGKILL)
-			_ = C.waitpid(pid, &status, 0)
-			return error('process ${bin} timed out after ${eff_timeout_ms}ms (killed with SIGKILL)')
-		}
-		rem_ms := eff_timeout_ms - elapsed_ms
-		wait_slice := if rem_ms < 25 { i32(rem_ms) } else { i32(25) }
-		mut pfd := C.pollfd{
-			fd:     if rd_eof { i32(-1) } else { rd_fd }
-			events: i16(C.POLLIN)
-		}
-		_ = C.poll(&pfd, u64(1), wait_slice)
-	}
-	return error('unreachable')
-}
-
 // Extract up to `max_frames` raw RGB24 frames directly over ffmpeg stdout pipe (zero temp PNG files)
 // using hardened posix_spawnp + ffprobe adaptive FPS capping. Returns (frames, effective_fps).
 pub fn extract_video_container_frames_with_fps(mime string, raw []u8, fps f32, max_frames int) !([]DecodedImage, f32) {
@@ -539,7 +422,9 @@ pub fn extract_video_container_frames_with_fps(mime string, raw []u8, fps f32, m
 	}
 
 	ext := match demuxer {
-		'matroska' { if mime.contains('webm') { '.webm' } else { '.mkv' } }
+		'matroska' {
+			if mime.contains('webm') { '.webm' } else { '.mkv' }
+		}
 		'gif' { '.gif' }
 		'avi' { '.avi' }
 		'mpegts' { '.ts' }
@@ -604,12 +489,6 @@ pub fn extract_video_container_frames_with_fps(mime string, raw []u8, fps f32, m
 	return frames, eff_fps
 }
 
-// Extract up to `max_frames` RGB frames from a video container using hardened posix_spawnp RGB24 pipe.
-fn extract_video_container_frames(mime string, raw []u8, fps f32, max_frames int) ![]DecodedImage {
-	frames, _ := extract_video_container_frames_with_fps(mime, raw, fps, max_frames)!
-	return frames
-}
-
 // Native video frame-pair encoder (temporal_patch_size = 2) with <t s> timestamps,
 // 3D temporal-patch LRU cache, and video_token_id = 248057.
 pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f32) !EncodedVideoTokens {
@@ -622,6 +501,9 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 
 	// Single URL pointing to a video container (MP4/WebM/MKV/AVI/GIF) -> check 3D video LRU cache,
 	// else extract raw RGB24 frames via hardened ffprobe + ffmpeg stdout pipe.
+	mut pre_mime0 := ''
+	mut pre_raw0 := []u8{}
+	mut have_pre0 := false
 	if frame_urls.len == 1 {
 		mime0, raw0 := fetch_image_bytes(frame_urls[0])!
 		if is_video_container(mime0, raw0) {
@@ -637,12 +519,15 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 			mut total_tokens := 0
 			for p := 0; p < num_pairs; p++ {
 				idx_a := p * tp
-				idx_b := if idx_a + 1 < decoded_frames.len { idx_a + 1 } else { idx_a }
+				idx_b := if tp > 1 && idx_a + 1 < decoded_frames.len { idx_a + 1 } else { idx_a }
 				img_a := decoded_frames[idx_a]
 				img_b := decoded_frames[idx_b]
 				hash_a := fnv1a_hash_bytes(img_a.rgb)
-				hash_b := fnv1a_hash_bytes(img_b.rgb)
-				pair_hash := video_pair_hash(hash_a, hash_b)
+				pair_hash := if tp == 1 {
+					hash_a
+				} else {
+					video_pair_hash(hash_a, fnv1a_hash_bytes(img_b.rgb))
+				}
 				ts := f32(idx_a) / actual_fps
 				timestamps << ts
 				ts_tags << format_video_timestamp_tag(ts)
@@ -657,24 +542,35 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 				if !ve.vidx.has_vision() {
 					return error('model has no vision tower tensors')
 				}
+				// CPU patch preprocessing runs outside ve.gpu_mu to avoid serializing host work across callers.
+				patches_f16, grid_t, grid_h, grid_w := if tp == 1 {
+					preprocess_qwen3_vl_image(img_a, ve.vcfg)!
+				} else {
+					preprocess_qwen3_vl_frame_pair_strict(img_a, img_b, ve.vcfg)!
+				}
 				ve.gpu_mu.lock()
 				stream := ve.gpu_stream
-				patches_f16, grid_t, grid_h, grid_w := preprocess_qwen3_vl_frame_pair(img_a, img_b, ve.vcfg)
-				d_patches := cuda.malloc_device(u64(patches_f16.len) * 2) or {
+				patch_bytes := u64(patches_f16.len) * 2
+				d_patches := ve.gpu_arena.ensure_patches(patch_bytes, stream) or {
 					ve.gpu_mu.unlock()
 					return err
 				}
-				if cuda.memcpy_async(d_patches, patches_f16.data, u64(patches_f16.len) * 2, cuda.cuda_memcpy_host_to_device, stream) != 0 {
-					cuda.free_device(d_patches)
+				if cuda.memcpy_async(d_patches, patches_f16.data, patch_bytes, cuda.cuda_memcpy_host_to_device, stream) != 0 {
+					rc_sync := cuda.stream_synchronize(stream)
 					ve.gpu_mu.unlock()
+					if rc_sync != 0 {
+						return error('H2D copy failed for video container frame-pair patches (stream_synchronize failed: rc=${rc_sync})')
+					}
 					return error('H2D copy failed for video container frame-pair patches')
 				}
 				enc := ve.encode_device_patches_gpu(d_patches, grid_t, grid_h, grid_w, pair_hash, stream) or {
-					cuda.free_device(d_patches)
+					rc_sync := cuda.stream_synchronize(stream)
 					ve.gpu_mu.unlock()
+					if rc_sync != 0 {
+						return error('${err.msg()} (stream_synchronize failed: rc=${rc_sync})')
+					}
 					return err
 				}
-				cuda.free_device(d_patches)
 				ve.gpu_mu.unlock()
 				ve.cache.insert_embeds(pair_hash, enc)
 				frames << enc
@@ -690,28 +586,56 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 			ve.cache.insert_video_embeds(vid_hash, res)
 			return res
 		}
+		pre_mime0 = mime0
+		pre_raw0 = raw0.clone()
+		have_pre0 = true
 	}
 
 	num_pairs := (frame_urls.len + tp - 1) / tp
+	mut fetched_mimes := []string{len: frame_urls.len}
+	mut fetched_raws := [][]u8{len: frame_urls.len}
+	mut raw_hashes := []u64{len: frame_urls.len}
+	for i, u in frame_urls {
+		if i == 0 && have_pre0 {
+			fetched_mimes[0] = pre_mime0
+			fetched_raws[0] = pre_raw0
+			raw_hashes[0] = fnv1a_hash_bytes(pre_raw0)
+			continue
+		}
+		m, r := fetch_image_bytes(u)!
+		fetched_mimes[i] = m
+		fetched_raws[i] = r
+		raw_hashes[i] = fnv1a_hash_bytes(r)
+	}
+	mut seq_hashes := []u64{cap: num_pairs}
+	for p := 0; p < num_pairs; p++ {
+		idx_a := p * tp
+		idx_b := if tp > 1 && idx_a + 1 < frame_urls.len { idx_a + 1 } else { idx_a }
+		pair_hash := if tp == 1 {
+			raw_hashes[idx_a]
+		} else {
+			video_pair_hash(raw_hashes[idx_a], raw_hashes[idx_b])
+		}
+		seq_hashes << pair_hash
+	}
+	seq_hash := video_sequence_hash(seq_hashes, eff_fps)
+	if cached_vid := ve.cache.get_video_embeds(seq_hash) {
+		return cached_vid
+	}
+
 	mut frames := []EncodedImageTokens{cap: num_pairs}
 	mut timestamps := []f32{cap: num_pairs}
 	mut ts_tags := []string{cap: num_pairs}
 	mut total_tokens := 0
-	mut seq_hashes := []u64{cap: num_pairs}
 
 	for p := 0; p < num_pairs; p++ {
 		idx_a := p * tp
-		idx_b := if idx_a + 1 < frame_urls.len { idx_a + 1 } else { idx_a }
-		mime_a, raw_a := fetch_image_bytes(frame_urls[idx_a])!
-		mime_b, raw_b := if idx_b == idx_a {
-			mime_a, raw_a
-		} else {
-			fetch_image_bytes(frame_urls[idx_b])!
-		}
-		hash_a := fnv1a_hash_bytes(raw_a)
-		hash_b := fnv1a_hash_bytes(raw_b)
-		pair_hash := video_pair_hash(hash_a, hash_b)
-		seq_hashes << pair_hash
+		idx_b := if tp > 1 && idx_a + 1 < frame_urls.len { idx_a + 1 } else { idx_a }
+		mime_a := fetched_mimes[idx_a]
+		raw_a := fetched_raws[idx_a]
+		mime_b := fetched_mimes[idx_b]
+		raw_b := fetched_raws[idx_b]
+		pair_hash := seq_hashes[p]
 
 		ts := f32(idx_a) / eff_fps
 		timestamps << ts
@@ -730,37 +654,41 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 			return error('model has no vision tower tensors')
 		}
 
+		// CPU frame decoding & patch preprocessing run outside ve.gpu_mu.
+		img_a := decode_image_bytes_with_stream(mime_a, raw_a, 0, 0, unsafe { nil })!
+		patches_f16, grid_t, grid_h, grid_w := if tp == 1 {
+			preprocess_qwen3_vl_image(img_a, ve.vcfg)!
+		} else {
+			img_b := if idx_b == idx_a {
+				img_a
+			} else {
+				decode_image_bytes_with_stream(mime_b, raw_b, 0, 0, unsafe { nil })!
+			}
+			preprocess_qwen3_vl_frame_pair_strict(img_a, img_b, ve.vcfg)!
+		}
 		ve.gpu_mu.lock()
 		stream := ve.gpu_stream
-		img_a := decode_image_bytes_with_stream(mime_a, raw_a, 0, 0, stream) or {
+		patch_bytes := u64(patches_f16.len) * 2
+		d_patches := ve.gpu_arena.ensure_patches(patch_bytes, stream) or {
 			ve.gpu_mu.unlock()
 			return err
 		}
-		img_b := if idx_b == idx_a {
-			img_a
-		} else {
-			decode_image_bytes_with_stream(mime_b, raw_b, 0, 0, stream) or {
-				ve.gpu_mu.unlock()
-				return err
+		if cuda.memcpy_async(d_patches, patches_f16.data, patch_bytes, cuda.cuda_memcpy_host_to_device, stream) != 0 {
+			rc_sync := cuda.stream_synchronize(stream)
+			ve.gpu_mu.unlock()
+			if rc_sync != 0 {
+				return error('H2D copy failed for video frame-pair patches (stream_synchronize failed: rc=${rc_sync})')
 			}
-		}
-		patches_f16, grid_t, grid_h, grid_w := preprocess_qwen3_vl_frame_pair(img_a, img_b, ve.vcfg)
-
-		d_patches := cuda.malloc_device(u64(patches_f16.len) * 2) or {
-			ve.gpu_mu.unlock()
-			return err
-		}
-		if cuda.memcpy_async(d_patches, patches_f16.data, u64(patches_f16.len) * 2, cuda.cuda_memcpy_host_to_device, stream) != 0 {
-			cuda.free_device(d_patches)
-			ve.gpu_mu.unlock()
 			return error('H2D copy failed for video frame-pair patches')
 		}
 		enc := ve.encode_device_patches_gpu(d_patches, grid_t, grid_h, grid_w, pair_hash, stream) or {
-			cuda.free_device(d_patches)
+			rc_sync := cuda.stream_synchronize(stream)
 			ve.gpu_mu.unlock()
+			if rc_sync != 0 {
+				return error('${err.msg()} (stream_synchronize failed: rc=${rc_sync})')
+			}
 			return err
 		}
-		cuda.free_device(d_patches)
 		ve.gpu_mu.unlock()
 		ve.cache.insert_embeds(pair_hash, enc)
 		frames << enc
@@ -774,7 +702,6 @@ pub fn (mut ve VisionEncoder) encode_video_frames_gpu(frame_urls []string, fps f
 		video_token_id: video_tok_id
 		timestamp_tags: ts_tags
 	}
-	ve.cache.insert_video_embeds(video_sequence_hash(seq_hashes, eff_fps), res)
+	ve.cache.insert_video_embeds(seq_hash, res)
 	return res
 }
-

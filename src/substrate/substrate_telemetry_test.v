@@ -1,3 +1,6 @@
+// Scope: Substrate telemetry, memory-map conservation, and API monitor redaction checks.
+// Targets: compute_memory_map_layout, ApiMonitorRing, signing/auth helpers, and sabotage guards.
+// Invariants: normalized layout widths sum to 1.0 and sensitive payloads are redacted from ring records.
 module substrate
 
 import crypto.hmac
@@ -23,7 +26,9 @@ fn test_substrate_d10_03_to_d12_07_smoke_and_sabotage() {
 		method:     'POST'
 		path:       '/v1/chat/completions'
 		status:     200
-		headers:    { 'Authorization': 'Bearer secret-xyz' }
+		headers:    {
+			'Authorization': 'Bearer secret-xyz'
+		}
 	})
 	assert ring.records[0].headers['Authorization'] == '[REDACTED]'
 	assert i18n_lookup('fr', 'ui.send') == 'Envoyer'
@@ -88,7 +93,7 @@ fn test_substrate_d10_03_to_d12_07_smoke_and_sabotage() {
 	pl := 'bin'.bytes()
 	dg := sha256.sum(pl).hex()
 	sg := hmac.new(sec.bytes(), '1.1.0|${dg}'.bytes(), sha256.sum, sha256.block_size).hex()
-	assert (verify_signed_update(UpdateManifest{ version: '1.1.0', current_version: '1.0.0', sha256_hex: dg, signature_hex: sg }, pl, sec) or { panic(err) })
+	assert verify_signed_update(UpdateManifest{ version: '1.1.0', current_version: '1.0.0', sha256_hex: dg, signature_hex: sg }, pl, sec) or { panic(err) }
 	assert evaluate_build_gates(0, 0, 34, 8192).passed && !evaluate_build_gates(1, 0, 34, 8192).passed
 
 	// D12-06: mrig ABBA + interference + ledger + refusal
@@ -114,4 +119,30 @@ fn test_substrate_d10_03_to_d12_07_smoke_and_sabotage() {
 	assert check_quant_ablation_budget(6.0, 6.05, 2.0) && check_lora_forgetting(80.0, 79.5, 1.0)
 	assert evaluate_regrade_suite('bfcl', [TaskRegradeItem{ task_id: '1', baseline_ok: true, candidate_ok: true }], 0).gate_passed
 	assert validate_ui_test_manifest([PlaywrightScenario{ name: 's', route: '/admin', selectors: ['#a'] }]).valid
+}
+
+fn test_parse_ipv6_bytes_valid_and_invalid() {
+	loopback := parse_ipv6_bytes('::1') or { panic(err) }
+	assert loopback[15] == 1
+	for i := 0; i < 15; i++ {
+		assert loopback[i] == 0
+	}
+
+	bracketed := parse_ipv6_bytes('[2001:db8::1%eth0]') or { panic(err) }
+	assert bracketed[0] == 0x20 && bracketed[1] == 0x01
+	assert bracketed[2] == 0x0d && bracketed[3] == 0xb8
+	assert bracketed[15] == 1
+
+	full := parse_ipv6_bytes('2001:0db8:0000:0000:0000:0000:0000:0002') or { panic(err) }
+	assert full[0] == 0x20 && full[1] == 0x01 && full[15] == 2
+
+	mapped := parse_ipv6_bytes('::ffff:192.0.2.1') or { panic(err) }
+	assert mapped[10] == 0xff && mapped[11] == 0xff
+	assert mapped[12] == 192 && mapped[13] == 0 && mapped[14] == 2 && mapped[15] == 1
+
+	for bad in ['', '192.0.2.1', '2001::db8::1', '1:2:3:4:5:6:7', '1:2:3:4:5:6:7:8::', '2001:zzzz::1'] {
+		if _ := parse_ipv6_bytes(bad) {
+			assert false, 'expected parse_ipv6_bytes error for ${bad}'
+		}
+	}
 }

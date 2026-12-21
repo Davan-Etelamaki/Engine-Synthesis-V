@@ -10,11 +10,19 @@ namespace {
 
 static constexpr int kMaxVerifyLen = 64;
 static constexpr int kMaxHeadDim = 256;
+static constexpr int kMaxPrefixSplits = 170;
 static constexpr int kBkTile = 16;
 static constexpr int kStage1Warps = 4;
 static constexpr int kStage1Threads = kStage1Warps * 32;  // 128
 static constexpr float kLog2E = 1.4426950408889634f;
 static constexpr float kLn2 = 0.6931471805599453f;
+static constexpr float SPLITKV_LOG2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float splitkv_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t smem_u32addr(const void* ptr) {
@@ -80,6 +88,8 @@ __global__ void kv_gqa_splitkv_verify_stage1_mma_kernel(
     constexpr int kStrideV8 = kStride >> 3;
     constexpr int kDV8 = kD >> 3;
     constexpr int kNTilesO = kD >> 3;
+    constexpr float kPScale = 32768.0f;
+    constexpr float kPInvScale = 1.0f / 32768.0f;
 
     extern __shared__ half smem_buf[];
     half* s_k = smem_buf;                                   // [16, kStride]
@@ -256,8 +266,8 @@ __global__ void kv_gqa_splitkv_verify_stage1_mma_kernel(
                         int k_tok = tok_start + t0 + k_loc;
                         size_t kv_off = static_cast<size_t>(k_tok) * kv_seq_stride +
                                         static_cast<size_t>(kv_h) * kD + (d8 << 3);
-                        sk4[k_loc * kStrideV8 + d8] = *reinterpret_cast<const uint4*>(k_src + kv_off);
-                        sv4[k_loc * kStrideV8 + d8] = *reinterpret_cast<const uint4*>(v_src + kv_off);
+                        sk4[k_loc * kStrideV8 + d8] = __ldcs(reinterpret_cast<const uint4*>(k_src + kv_off));
+                        sv4[k_loc * kStrideV8 + d8] = __ldcs(reinterpret_cast<const uint4*>(v_src + kv_off));
                     } else {
                         sk4[k_loc * kStrideV8 + d8] = zero4;
                         sv4[k_loc * kStrideV8 + d8] = zero4;
@@ -272,8 +282,8 @@ __global__ void kv_gqa_splitkv_verify_stage1_mma_kernel(
                         int k_tok = tok_start + t0 + k_loc;
                         size_t kv_off = static_cast<size_t>(k_tok) * kv_seq_stride +
                                         static_cast<size_t>(kv_h) * kD + d;
-                        s_k[k_loc * kStride + d] = k_src[kv_off];
-                        s_v[k_loc * kStride + d] = v_src[kv_off];
+                        s_k[k_loc * kStride + d] = __ldcs(k_src + kv_off);
+                        s_v[k_loc * kStride + d] = __ldcs(v_src + kv_off);
                     } else {
                         s_k[k_loc * kStride + d] = __float2half_rn(0.0f);
                         s_v[k_loc * kStride + d] = __float2half_rn(0.0f);
@@ -363,10 +373,10 @@ __global__ void kv_gqa_splitkv_verify_stage1_mma_kernel(
                 m_i1 = m_new1;
             }
 
-            const uint32_t pa0 = pack_half2_u32(p00, p01);
-            const uint32_t pa1 = pack_half2_u32(p10, p11);
-            const uint32_t pa2 = pack_half2_u32(p02, p03);
-            const uint32_t pa3 = pack_half2_u32(p12, p13);
+            const uint32_t pa0 = pack_half2_u32(p00 * kPScale, p01 * kPScale);
+            const uint32_t pa1 = pack_half2_u32(p10 * kPScale, p11 * kPScale);
+            const uint32_t pa2 = pack_half2_u32(p02 * kPScale, p03 * kPScale);
+            const uint32_t pa3 = pack_half2_u32(p12 * kPScale, p13 * kPScale);
 
             #pragma unroll
             for (int j = 0; j < kNTilesO; ++j) {
@@ -391,7 +401,7 @@ __global__ void kv_gqa_splitkv_verify_stage1_mma_kernel(
             const int l0 = row0 - g0 * verify_len;
             const int qh0 = kv_h * G + g0;
             float* o_ptr0 = out_base + (static_cast<size_t>(l0) * num_q_heads + qh0) * kD;
-            const float inv_l0 = (l_i0 > 0.0f) ? (1.0f / l_i0) : 0.0f;
+            const float inv_l0 = (l_i0 > 0.0f) ? (__fdividef(1.0f, l_i0) * kPInvScale) : 0.0f;
             #pragma unroll
             for (int j = 0; j < kNTilesO; ++j) {
                 int d0 = (j << 3) + 2 * tid_in_group;
@@ -408,7 +418,7 @@ __global__ void kv_gqa_splitkv_verify_stage1_mma_kernel(
             const int l1 = row1 - g1 * verify_len;
             const int qh1 = kv_h * G + g1;
             float* o_ptr1 = out_base + (static_cast<size_t>(l1) * num_q_heads + qh1) * kD;
-            const float inv_l1 = (l_i1 > 0.0f) ? (1.0f / l_i1) : 0.0f;
+            const float inv_l1 = (l_i1 > 0.0f) ? (__fdividef(1.0f, l_i1) * kPInvScale) : 0.0f;
             #pragma unroll
             for (int j = 0; j < kNTilesO; ++j) {
                 int d0 = (j << 3) + 2 * tid_in_group;
@@ -618,8 +628,8 @@ __global__ void kv_gqa_splitkv_verify_stage1_kernel(
 
                     float score = dot * sm_scale;
                     float m_new = fmaxf(m_i, score);
-                    float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-                    float p = expf(score - m_new);
+                    float alpha = (m_i == -INFINITY) ? 0.0f : splitkv_ex2_approx((m_i - m_new) * SPLITKV_LOG2E);
+                    float p = splitkv_ex2_approx((score - m_new) * SPLITKV_LOG2E);
                     l_i = l_i * alpha + p;
                     #pragma unroll
                     for (int di = 0; di < 8; ++di) {
@@ -637,7 +647,7 @@ __global__ void kv_gqa_splitkv_verify_stage1_kernel(
         if (row_valid) {
             float* o_ptr = out_base + (static_cast<size_t>(l) * num_q_heads + qh) * head_dim;
             if (l_i > 0.0f) {
-                float inv_l = 1.0f / l_i;
+                float inv_l = __fdividef(1.0f, l_i);
                 #pragma unroll
                 for (int di = 0; di < 8; ++di) {
                     int d = lane + di * 32;
@@ -691,13 +701,20 @@ __global__ void kv_gqa_splitkv_verify_merge_kernel(
     const float* batch_out = d_split_out + static_cast<size_t>(b) * total_splits * split_out_stride;
     half* final_out = out + static_cast<size_t>(b) * split_out_stride + out_elem_off;
 
+    __shared__ float s_w[kMaxPrefixSplits + 1];
+
     es_internal::es_pdl_wait();
 
-    // 1. Find global max LSE across all splits.
-    float m_max = -INFINITY;
-    for (int s = 0; s < total_splits; ++s) {
+    // 1. Single-warp parallel max LSE across all splits.
+    float m_local = -INFINITY;
+    for (int s = lane; s < total_splits; s += 32) {
         float lse_s = batch_lse[static_cast<size_t>(s) * split_lse_stride + lse_elem_off];
-        if (lse_s > m_max) m_max = lse_s;
+        m_local = fmaxf(m_local, lse_s);
+    }
+    float m_max = m_local;
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        m_max = fmaxf(m_max, __shfl_xor_sync(0xFFFFFFFFu, m_max, mask));
     }
 
     if (m_max == -INFINITY) {
@@ -711,25 +728,30 @@ __global__ void kv_gqa_splitkv_verify_merge_kernel(
         return;
     }
 
-    // 2. Compute exact denominator sum_s exp(lse_s - m_max).
-    float denom = 0.0f;
-    for (int s = 0; s < total_splits; ++s) {
+    // 2. Single-warp parallel denominator and shared-memory weight cache.
+    float denom_local = 0.0f;
+    for (int s = lane; s < total_splits; s += 32) {
         float lse_s = batch_lse[static_cast<size_t>(s) * split_lse_stride + lse_elem_off];
-        if (lse_s > -INFINITY) {
-            denom += expf(lse_s - m_max);
-        }
+        float w = (lse_s > -INFINITY) ? splitkv_ex2_approx((lse_s - m_max) * SPLITKV_LOG2E) : 0.0f;
+        s_w[s] = w;
+        denom_local += w;
     }
-    const float inv_denom = 1.0f / denom;
+    float denom = denom_local;
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        denom += __shfl_xor_sync(0xFFFFFFFFu, denom, mask);
+    }
+    const float inv_denom = __fdividef(1.0f, denom);
+    __syncwarp();
 
-    // 3. Weighted merge of split outputs.
+    // 3. Weighted merge of split outputs using cached softmax weights.
     for (int d = lane; d < head_dim; d += 32) {
         float acc = 0.0f;
         for (int s = 0; s < total_splits; ++s) {
-            float lse_s = batch_lse[static_cast<size_t>(s) * split_lse_stride + lse_elem_off];
-            if (lse_s > -INFINITY) {
-                float w = expf(lse_s - m_max) * inv_denom;
+            float w = s_w[s];
+            if (w > 0.0f) {
                 float v = batch_out[static_cast<size_t>(s) * split_out_stride + out_elem_off + d];
-                acc = fmaf(w, v, acc);
+                acc = fmaf(w * inv_denom, v, acc);
             }
         }
         final_out[d] = __float2half_rn(acc);
@@ -785,8 +807,12 @@ es_status_t es_kv_gqa_splitkv_verify_f16(
         return ES_ERR_INVALID_ARG;
     }
 
+    if (num_prefix_splits > kMaxPrefixSplits) {
+        return ES_ERR_INVALID_ARG;
+    }
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    const int32_t total_splits = num_prefix_splits + 1;
+    const int32_t eff_prefix_splits = num_prefix_splits;
+    const int32_t total_splits = eff_prefix_splits + 1;
     const int32_t G = num_q_heads / num_kv_heads;
 
     dim3 grid1(static_cast<unsigned int>(num_kv_heads),
@@ -815,7 +841,7 @@ es_status_t es_kv_gqa_splitkv_verify_f16(
             prefix_len,
             num_q_heads,
             num_kv_heads,
-            num_prefix_splits,
+            eff_prefix_splits,
             sm_scale);
     } else if (verify_len >= 2 && G >= 4 && head_dim == 256) {
         constexpr int kMmaWarps256 = 2;
@@ -838,7 +864,7 @@ es_status_t es_kv_gqa_splitkv_verify_f16(
             prefix_len,
             num_q_heads,
             num_kv_heads,
-            num_prefix_splits,
+            eff_prefix_splits,
             sm_scale);
     } else {
         const size_t smem_bytes = static_cast<size_t>(2 * kBkTile * head_dim) * sizeof(half);
@@ -859,7 +885,7 @@ es_status_t es_kv_gqa_splitkv_verify_f16(
             num_q_heads,
             num_kv_heads,
             head_dim,
-            num_prefix_splits,
+            eff_prefix_splits,
             sm_scale);
     }
     if (stage1_err != cudaSuccess) {

@@ -1,3 +1,6 @@
+// Scope: GPU FFI verification for fused quant/EXL3, MoE LRU/GDN, norm/LoRA/Gumbel, hull/SSMax/trie, and BF16 QKV/SwiGLU.
+// Targets: fused_quant/exl3, moe_lru/gdn, norm/lora/gumbel, cumulant/ssmax/trie, bf16 qkv and gate-up SwiGLU wrappers.
+// Invariants: FFI launch success and numerical parity vs reference outputs.
 module cuda
 
 import math

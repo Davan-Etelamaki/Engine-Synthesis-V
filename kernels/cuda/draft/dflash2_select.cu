@@ -5,6 +5,7 @@
 #include "common/es_pdl.cuh"
 #include <limits.h>
 #include <mutex>
+#include <vector>
 
 namespace {
 
@@ -31,42 +32,58 @@ __device__ __forceinline__ float load_logit_f32<half>(const half* ptr, int idx) 
     return __half2float(ptr[idx]);
 }
 
-static DFlash2ChunkTopK* get_dflash2_select_scratch(size_t need_bytes) {
+static DFlash2ChunkTopK* get_dflash2_select_scratch(size_t need_bytes, cudaStream_t stream) {
     constexpr int kMaxDevs = 16;
     static std::mutex s_mu;
     static void* s_ptrs[kMaxDevs] = {};
     static size_t s_caps[kMaxDevs] = {};
+    static std::vector<void*> s_retired[kMaxDevs];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
         dev = 0;
     }
     std::lock_guard<std::mutex> lk(s_mu);
-    if (s_caps[dev] < need_bytes) {
-        if (s_ptrs[dev] != nullptr) {
-            cudaFree(s_ptrs[dev]);
-            s_ptrs[dev] = nullptr;
-            s_caps[dev] = 0;
-        }
-        void* p = nullptr;
-        if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
-            return nullptr;
-        }
-        s_ptrs[dev] = p;
-        s_caps[dev] = need_bytes;
+    if (s_ptrs[dev] != nullptr && s_caps[dev] >= need_bytes) {
+        return reinterpret_cast<DFlash2ChunkTopK*>(s_ptrs[dev]);
     }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    const size_t min_bytes = 8u * 7u * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK);
+    const size_t alloc_bytes = need_bytes < min_bytes ? min_bytes : need_bytes;
+    void* p = nullptr;
+    if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    if (s_ptrs[dev] != nullptr) {
+        s_retired[dev].push_back(s_ptrs[dev]);
+    }
+    s_ptrs[dev] = p;
+    s_caps[dev] = alloc_bytes;
     return reinterpret_cast<DFlash2ChunkTopK*>(s_ptrs[dev]);
+}
+
+constexpr float DF2_LOG2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float df2_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
 }
 
 __device__ __forceinline__ void update_tail_stats(
     float val, float& t_max, float& t_sum1, float& t_sum2)
 {
     if (val > t_max) {
-        const float sc = (t_max == -INFINITY) ? 0.0f : expf(t_max - val);
+        const float sc = (t_max == -INFINITY) ? 0.0f : df2_ex2_approx((t_max - val) * DF2_LOG2E);
         t_sum1 = t_sum1 * sc + 1.0f;
         t_sum2 = t_sum2 * (sc * sc) + 1.0f;
         t_max = val;
     } else if (t_max != -INFINITY) {
-        const float e = expf(val - t_max);
+        const float e = df2_ex2_approx((val - t_max) * DF2_LOG2E);
         t_sum1 += e;
         t_sum2 += e * e;
     }
@@ -355,15 +372,19 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
             if (cache_regs) {
                 const T* slice_ptr = row_logits + v_start;
                 if constexpr (sizeof(T) == 2) {
-                    if (slice_len == 4 * kDFlash2BlockThreads && ((reinterpret_cast<uintptr_t>(slice_ptr) & 7u) == 0u)) {
-                        const uint2 raw = reinterpret_cast<const uint2*>(slice_ptr)[tid];
-                        const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
-                        const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                    if ((slice_len & 3) == 0 && ((reinterpret_cast<uintptr_t>(slice_ptr) & 7u) == 0u)) {
+                        const bool valid_vec = ((tid << 2) < slice_len);
+                        float fv[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+                        if (valid_vec) {
+                            const uint2 raw = reinterpret_cast<const uint2*>(slice_ptr)[tid];
+                            const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                            const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                            fv[0] = f0.x; fv[1] = f0.y; fv[2] = f1.x; fv[3] = f1.y;
+                        }
                         const int v0 = v_start + (tid << 2);
-                        const float fv[4] = {f0.x, f0.y, f1.x, f1.y};
                         #pragma unroll
                         for (int q = 0; q < 4; ++q) {
-                            const bool ok = isfinite(fv[q]);
+                            const bool ok = valid_vec && isfinite(fv[q]);
                             const float val = ok ? fv[q] : -INFINITY;
                             const int32_t v = v0 + q;
                             reg_val[q] = val; reg_idx[q] = ok ? v : INT32_MAX;
@@ -396,13 +417,62 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
                     }
                 }
             } else {
-                const int iter_end = ((slice_len + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
-                for (int off = tid; off < iter_end; off += kDFlash2BlockThreads) {
-                    const int v = v_start + off;
-                    const bool valid = (off < slice_len);
-                    const float raw_val = valid ? load_logit_f32(row_logits, v) : -INFINITY;
-                    const bool ok = valid && isfinite(raw_val);
-                    push_warp_cand(ok ? raw_val : -INFINITY, v, ok);
+                const T* slice_ptr = row_logits + v_start;
+                if constexpr (sizeof(T) == 2) {
+                    if ((reinterpret_cast<uintptr_t>(slice_ptr) & 15u) == 0u) {
+                        const int vec_elems = slice_len & ~7;
+                        const int vec_count = vec_elems >> 3;
+                        const int vec_iter_end = ((vec_count + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
+                        const uint4* vec_ptr = reinterpret_cast<const uint4*>(slice_ptr);
+                        for (int vi = tid; vi < vec_iter_end; vi += kDFlash2BlockThreads) {
+                            const bool valid_vec = (vi < vec_count);
+                            float fv[8] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+                            if (valid_vec) {
+                                const uint4 raw = vec_ptr[vi];
+                                const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                                const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                                const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&raw.z));
+                                const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&raw.w));
+                                fv[0] = f0.x; fv[1] = f0.y; fv[2] = f1.x; fv[3] = f1.y;
+                                fv[4] = f2.x; fv[5] = f2.y; fv[6] = f3.x; fv[7] = f3.y;
+                            }
+                            const int v0 = v_start + (vi << 3);
+                            #pragma unroll
+                            for (int q = 0; q < 8; ++q) {
+                                const bool ok = valid_vec && isfinite(fv[q]);
+                                push_warp_cand(ok ? fv[q] : -INFINITY, v0 + q, ok);
+                            }
+                        }
+                        if (vec_elems < slice_len) {
+                            const int tail_len = slice_len - vec_elems;
+                            const int tail_iter_end = ((tail_len + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
+                            for (int t = tid; t < tail_iter_end; t += kDFlash2BlockThreads) {
+                                const int v = v_start + vec_elems + t;
+                                const bool valid = (t < tail_len);
+                                const float raw_val = valid ? load_logit_f32(row_logits, v) : -INFINITY;
+                                const bool ok = valid && isfinite(raw_val);
+                                push_warp_cand(ok ? raw_val : -INFINITY, v, ok);
+                            }
+                        }
+                    } else {
+                        const int iter_end = ((slice_len + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
+                        for (int off = tid; off < iter_end; off += kDFlash2BlockThreads) {
+                            const int v = v_start + off;
+                            const bool valid = (off < slice_len);
+                            const float raw_val = valid ? load_logit_f32(row_logits, v) : -INFINITY;
+                            const bool ok = valid && isfinite(raw_val);
+                            push_warp_cand(ok ? raw_val : -INFINITY, v, ok);
+                        }
+                    }
+                } else {
+                    const int iter_end = ((slice_len + kDFlash2BlockThreads - 1) / kDFlash2BlockThreads) * kDFlash2BlockThreads;
+                    for (int off = tid; off < iter_end; off += kDFlash2BlockThreads) {
+                        const int v = v_start + off;
+                        const bool valid = (off < slice_len);
+                        const float raw_val = valid ? load_logit_f32(row_logits, v) : -INFINITY;
+                        const bool ok = valid && isfinite(raw_val);
+                        push_warp_cand(ok ? raw_val : -INFINITY, v, ok);
+                    }
                 }
             }
             __syncthreads();
@@ -444,10 +514,47 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
                         }
                     }
                 } else {
-                    for (int v = v_start + tid; v < v_end; v += kDFlash2BlockThreads) {
-                        const float raw_val = load_logit_f32(row_logits, v);
-                        if (isfinite(raw_val) && is_better_cand(kth_val, kth_idx, raw_val, v)) {
-                            update_tail_stats(raw_val, t_max, t_sum1, t_sum2);
+                    const T* slice_ptr = row_logits + v_start;
+                    if constexpr (sizeof(T) == 2) {
+                        if ((reinterpret_cast<uintptr_t>(slice_ptr) & 15u) == 0u) {
+                            const int vec_elems = slice_len & ~7;
+                            const int vec_count = vec_elems >> 3;
+                            const uint4* vec_ptr = reinterpret_cast<const uint4*>(slice_ptr);
+                            for (int vi = tid; vi < vec_count; vi += kDFlash2BlockThreads) {
+                                const uint4 raw = vec_ptr[vi];
+                                const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                                const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                                const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&raw.z));
+                                const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&raw.w));
+                                const float fv[8] = {f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y};
+                                const int v0 = v_start + (vi << 3);
+                                #pragma unroll
+                                for (int q = 0; q < 8; ++q) {
+                                    if (isfinite(fv[q]) && is_better_cand(kth_val, kth_idx, fv[q], v0 + q)) {
+                                        update_tail_stats(fv[q], t_max, t_sum1, t_sum2);
+                                    }
+                                }
+                            }
+                            for (int v = v_start + vec_elems + tid; v < v_end; v += kDFlash2BlockThreads) {
+                                const float raw_val = load_logit_f32(row_logits, v);
+                                if (isfinite(raw_val) && is_better_cand(kth_val, kth_idx, raw_val, v)) {
+                                    update_tail_stats(raw_val, t_max, t_sum1, t_sum2);
+                                }
+                            }
+                        } else {
+                            for (int v = v_start + tid; v < v_end; v += kDFlash2BlockThreads) {
+                                const float raw_val = load_logit_f32(row_logits, v);
+                                if (isfinite(raw_val) && is_better_cand(kth_val, kth_idx, raw_val, v)) {
+                                    update_tail_stats(raw_val, t_max, t_sum1, t_sum2);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int v = v_start + tid; v < v_end; v += kDFlash2BlockThreads) {
+                            const float raw_val = load_logit_f32(row_logits, v);
+                            if (isfinite(raw_val) && is_better_cand(kth_val, kth_idx, raw_val, v)) {
+                                update_tail_stats(raw_val, t_max, t_sum1, t_sum2);
+                            }
                         }
                     }
                 }
@@ -457,7 +564,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_chain_sta
             float scaled_sum1 = 0.0f;
             float scaled_sum2 = 0.0f;
             if (t_max != -INFINITY && chunk_m_tail != -INFINITY) {
-                const float sc = expf(t_max - chunk_m_tail);
+                const float sc = df2_ex2_approx((t_max - chunk_m_tail) * DF2_LOG2E);
                 scaled_sum1 = t_sum1 * sc;
                 scaled_sum2 = t_sum2 * (sc * sc);
             }
@@ -613,12 +720,12 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_merge_sta
                     t_sum1 = cs1;
                     t_sum2 = cs2;
                 } else if (cm > t_max) {
-                    const float sc = expf(t_max - cm);
+                    const float sc = df2_ex2_approx((t_max - cm) * DF2_LOG2E);
                     t_sum1 = t_sum1 * sc + cs1;
                     t_sum2 = t_sum2 * (sc * sc) + cs2;
                     t_max = cm;
                 } else {
-                    const float sc = expf(cm - t_max);
+                    const float sc = df2_ex2_approx((cm - t_max) * DF2_LOG2E);
                     t_sum1 += cs1 * sc;
                     t_sum2 += cs2 * (sc * sc);
                 }
@@ -629,7 +736,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_merge_sta
         float scaled_sum1 = 0.0f;
         float scaled_sum2 = 0.0f;
         if (t_max != -INFINITY && global_m_tail != -INFINITY) {
-            const float sc = expf(t_max - global_m_tail);
+            const float sc = df2_ex2_approx((t_max - global_m_tail) * DF2_LOG2E);
             scaled_sum1 = t_sum1 * sc;
             scaled_sum2 = t_sum2 * (sc * sc);
         }
@@ -643,7 +750,7 @@ __global__ __launch_bounds__(kDFlash2BlockThreads) void dflash2_select_merge_sta
             const int32_t c = s_topk_idx[tid];
             chunks[0].idxs[tid] = (vocab_map != nullptr)
                 ? ((c >= 0 && c < short_vocab_size) ? vocab_map[c] : INT32_MAX)
-                : c;
+                : ((short_vocab_size == 98688 && c >= 98304 && c != INT32_MAX) ? (c + 149632) : c);
         }
         if (tid == 0) {
             chunks[0].tail_m = global_m_tail;
@@ -757,19 +864,19 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_chain_
 
             const float m_adj = fmaxf(bv, tail_lse);
             const bool m_fin = isfinite(m_adj);
-            const float e = (lane < eff_k && isfinite(adj) && m_fin) ? expf(adj - m_adj) : 0.0f;
+            const float e = (lane < eff_k && isfinite(adj) && m_fin) ? df2_ex2_approx((adj - m_adj) * DF2_LOG2E) : 0.0f;
             float z = warp_reduce_sum(e);
             if (tail_lse != -INFINITY && m_fin) {
-                z += expf(tail_lse - m_adj);
+                z += df2_ex2_approx((tail_lse - m_adj) * DF2_LOG2E);
             }
-            const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+            const float inv_z = (z > 0.0f) ? __fdividef(1.0f, z) : 0.0f;
             const float p = e * inv_z;
             float sum_sq = warp_reduce_sum(p * p);
             const float best_prob = __shfl_sync(0xFFFFFFFFu, p, best_i);
 
             if (lane == 0) {
                 if (tail_m != -INFINITY && tail_s2 > 0.0f && m_fin) {
-                    const float sc = expf(tail_m - m_adj) * inv_z;
+                    const float sc = df2_ex2_approx((tail_m - m_adj) * DF2_LOG2E) * inv_z;
                     sum_sq += tail_s2 * (sc * sc);
                 }
                 const int out_off = b * n_draft + p_idx;
@@ -831,12 +938,12 @@ __device__ __forceinline__ void eval_tree_node_cond_probs(
         const float adj = (lane < eff_k) ? s_adj_logit[lane] : -INFINITY;
         const float m_adj = fmaxf(warp_reduce_max(adj), tail_lse);
         const bool m_fin = isfinite(m_adj);
-        const float e = (lane < eff_k && isfinite(adj) && m_fin) ? expf(adj - m_adj) : 0.0f;
+        const float e = (lane < eff_k && isfinite(adj) && m_fin) ? df2_ex2_approx((adj - m_adj) * DF2_LOG2E) : 0.0f;
         float z = warp_reduce_sum(e);
         if (tail_lse != -INFINITY && m_fin) {
-            z += expf(tail_lse - m_adj);
+            z += df2_ex2_approx((tail_lse - m_adj) * DF2_LOG2E);
         }
-        const float inv_z = (z > 0.0f) ? (1.0f / z) : 0.0f;
+        const float inv_z = (z > 0.0f) ? __fdividef(1.0f, z) : 0.0f;
         if (lane < eff_k) {
             s_cond_prob[lane] = e * inv_z;
         }
@@ -1103,158 +1210,6 @@ __global__ __launch_bounds__(kDFlash2BlockThreads, 1) void dflash2_select_tree_s
     es_internal::es_pdl_trigger();
 }
 
-// ============================================================================
-// 3. Multi-row 32K INT8 Draft LM Head GEMV/GEMM (DP4A, 4/8-row weight reuse)
-// ============================================================================
-constexpr int kDraft32kMaxK = 8192;
-constexpr int kDraft32kRowTile4 = 4;
-constexpr int kDraft32kRowTile8 = 8;
-constexpr int kDraft32kMaxK8 = 4096;
-
-static int dflash2_device_sm_count() {
-    static std::atomic<int> cached[16];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 128;
-    int v = cached[dev].load(std::memory_order_relaxed);
-    if (v > 0) return v;
-    int sms = 0;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) {
-        sms = 128;
-    }
-    cached[dev].store(sms, std::memory_order_relaxed);
-    return sms;
-}
-
-template <int ROW_TILE>
-__global__ __launch_bounds__(256, 4) void dflash2_draft_lm_head_32k_f16_kernel(
-    const half* __restrict__ x_f16,
-    const int8_t* __restrict__ draft_w_i8,
-    const half* __restrict__ draft_scales_f16,
-    half* __restrict__ out_logits_f16,
-    int32_t rows,
-    int32_t k_dim,
-    int32_t draft_vocab_n)
-{
-    extern __shared__ char smem_raw[];
-    const int k_words = k_dim >> 2;
-    const int num_groups = k_dim >> 7;
-    int32_t* sh_xq = reinterpret_cast<int32_t*>(smem_raw);
-    float* sh_xs = reinterpret_cast<float*>(sh_xq + ROW_TILE * k_words);
-
-    const int warp = (int)(threadIdx.x >> 5);
-    const int lane = (int)(threadIdx.x & 31);
-    const int sub = lane >> 3;
-    const int pos = lane & 7;
-    const int r_base = (int)blockIdx.y * ROW_TILE;
-    const int r_cnt = ((rows - r_base) < ROW_TILE) ? (rows - r_base) : ROW_TILE;
-
-    // Warm L2 with the first weight row before PDL wait while producer finishes x_f16.
-    const int32_t d0 = (int32_t)blockIdx.x * 8 + warp;
-    if (r_cnt > 0 && d0 < draft_vocab_n && sub < num_groups) {
-        const int8_t* p0 = draft_w_i8 + (size_t)d0 * (size_t)k_dim + (size_t)sub * 128 + (size_t)pos * 16;
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(p0));
-    }
-
-    es_internal::es_pdl_wait();
-
-    if (r_cnt > 0) {
-        const int total_rg = r_cnt * num_groups;
-        for (int idx = warp; idx < total_rg; idx += 8) {
-            const int r = idx / num_groups;
-            const int g = idx - r * num_groups;
-            const half* x_row = x_f16 + (size_t)(r_base + r) * (size_t)k_dim;
-            const uint2 raw = reinterpret_cast<const uint2*>(x_row + g * 128)[lane];
-            const half2 h0 = *reinterpret_cast<const half2*>(&raw.x);
-            const half2 h1 = *reinterpret_cast<const half2*>(&raw.y);
-            const float2 lo = __half22float2(h0);
-            const float2 hi = __half22float2(h1);
-            float mx = fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(hi.x), fabsf(hi.y)));
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
-            }
-            const float xs = mx * (1.0f / 127.0f);
-            const float inv_xs = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
-            auto q8 = [&](float v) -> uint32_t {
-                int q = __float2int_rn(v * inv_xs);
-                if (q > 127) q = 127;
-                if (q < -127) q = -127;
-                return (uint32_t)(q & 0xFF);
-            };
-            sh_xq[r * k_words + g * 32 + lane] =
-                (int32_t)(q8(lo.x) | (q8(lo.y) << 8) | (q8(hi.x) << 16) | (q8(hi.y) << 24));
-            if (lane == 0) {
-                sh_xs[r * num_groups + g] = xs;
-            }
-        }
-        __syncthreads();
-
-        const int32_t total_warps = (int32_t)gridDim.x * 8;
-        for (int32_t d = d0; d < draft_vocab_n; d += total_warps) {
-            const int8_t* w_row = draft_w_i8 + (size_t)d * (size_t)k_dim;
-            const half* s_row = draft_scales_f16 + (size_t)d * (size_t)num_groups;
-            float acc[ROW_TILE];
-            #pragma unroll
-            for (int r = 0; r < ROW_TILE; ++r) {
-                acc[r] = 0.0f;
-            }
-
-            // 2-stage register software pipeline over K-groups (4 groups = 512 elements per step)
-            int g_cur = sub;
-            int4 wv_cur = {0, 0, 0, 0};
-            float ws_cur = 0.0f;
-            if (g_cur < num_groups) {
-                wv_cur = reinterpret_cast<const int4*>(w_row + (size_t)g_cur * 128)[pos];
-                if (pos == 0) ws_cur = __half2float(s_row[g_cur]);
-            }
-
-            for (int g_base = 0; g_base < num_groups; g_base += 4) {
-                const int g_nxt = g_base + 4 + sub;
-                int4 wv_nxt = {0, 0, 0, 0};
-                float ws_nxt = 0.0f;
-                if (g_nxt < num_groups) {
-                    wv_nxt = reinterpret_cast<const int4*>(w_row + (size_t)g_nxt * 128)[pos];
-                    if (pos == 0) ws_nxt = __half2float(s_row[g_nxt]);
-                }
-
-                if (g_cur < num_groups) {
-                    #pragma unroll
-                    for (int r = 0; r < ROW_TILE; ++r) {
-                        const int re = (r < r_cnt) ? r : (r_cnt - 1);
-                        const int4 xv = reinterpret_cast<const int4*>(&sh_xq[re * k_words + g_cur * 32])[pos];
-                        int32_t dp = __dp4a(wv_cur.x, xv.x, 0);
-                        dp = __dp4a(wv_cur.y, xv.y, dp);
-                        dp = __dp4a(wv_cur.z, xv.z, dp);
-                        dp = __dp4a(wv_cur.w, xv.w, dp);
-                        dp += __shfl_xor_sync(0xffffffffu, dp, 1);
-                        dp += __shfl_xor_sync(0xffffffffu, dp, 2);
-                        dp += __shfl_xor_sync(0xffffffffu, dp, 4);
-                        if (pos == 0) {
-                            acc[r] = fmaf((float)dp, ws_cur * sh_xs[re * num_groups + g_cur], acc[r]);
-                        }
-                    }
-                }
-
-                g_cur = g_nxt;
-                wv_cur = wv_nxt;
-                ws_cur = ws_nxt;
-            }
-
-            #pragma unroll
-            for (int r = 0; r < ROW_TILE; ++r) {
-                if (r >= r_cnt) break;
-                acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], 8);
-                acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], 16);
-                if (lane == 0) {
-                    out_logits_f16[(size_t)(r_base + r) * (size_t)draft_vocab_n + (size_t)d] =
-                        __float2half_rn(acc[r]);
-                }
-            }
-        }
-    }
-
-    es_internal::es_pdl_trigger();
-}
 
 }  // namespace
 
@@ -1272,11 +1227,11 @@ extern "C" int es_dflash2_select_chain_bf16(
         return (int)cudaErrorInvalidValue;
     }
     const int n_draft = block_size - 1;
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     DFlash2ChunkTopK* scratch = get_dflash2_select_scratch(
-        (size_t)bsz * (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK));
+        (size_t)bsz * (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK), cu_stream);
     if (scratch == nullptr) return (int)cudaErrorMemoryAllocation;
 
-    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const dim3 block(kDFlash2BlockThreads);
     cudaError_t err = es_internal::launch_kernel_pdl(
         dflash2_select_chain_stage1_kernel<float>, dim3(kDFlash2SelectChunks, n_draft, bsz), block, 0, cu_stream,
@@ -1304,13 +1259,13 @@ extern "C" int es_dflash2_select_chain_f16_mapped(
         bsz <= 0 || block_size < 2 || short_vocab_size <= 0 || full_vocab_size < short_vocab_size ||
         top_k <= 0 || top_k > kDFlash2MaxTopK) return (int)cudaErrorInvalidValue;
     const int n_draft = block_size - 1;
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     DFlash2ChunkTopK* scratch = reinterpret_cast<DFlash2ChunkTopK*>(scratch_buf);
     if (scratch == nullptr) {
         scratch = get_dflash2_select_scratch(
-            (size_t)bsz * (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK));
+            (size_t)bsz * (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK), cu_stream);
         if (scratch == nullptr) return (int)cudaErrorMemoryAllocation;
     }
-    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const dim3 block(kDFlash2BlockThreads);
     cudaError_t err = es_internal::launch_kernel_pdl(
         dflash2_select_chain_stage1_kernel<half>, dim3(kDFlash2SelectChunks, n_draft, bsz), block, 0, cu_stream,
@@ -1341,45 +1296,6 @@ extern "C" int es_dflash2_select_chain_f16(
         selector_rank, top_k, has_root_row, scratch_buf, stream);
 }
 
-extern "C" es_status_t es_dflash2_draft_lm_head_32k_f16(
-    const void* x_f16, const int8_t* draft_w_i8, const void* draft_scales_f16, void* out_logits_f16,
-    int32_t rows, int32_t k_dim, int32_t draft_vocab_n, es_stream_t stream)
-{
-    if (!x_f16 || !draft_w_i8 || !draft_scales_f16 || !out_logits_f16 ||
-        rows <= 0 || k_dim <= 0 || (k_dim & 127) != 0 || k_dim > kDraft32kMaxK || draft_vocab_n <= 0) {
-        return ES_ERR_INVALID_ARG;
-    }
-    int32_t grid_x = (draft_vocab_n + 7) >> 3;
-    const int32_t max_persistent = dflash2_device_sm_count() * 4;
-    if (grid_x > max_persistent) grid_x = max_persistent;
-    if (grid_x < 1) grid_x = 1;
-    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
-    cudaError_t err;
-    if (rows >= 5 && k_dim <= kDraft32kMaxK8) {
-        const int32_t grid_y = (rows + kDraft32kRowTile8 - 1) / kDraft32kRowTile8;
-        const size_t smem_bytes =
-            (size_t)kDraft32kRowTile8 * (size_t)(k_dim >> 2) * sizeof(int32_t) +
-            (size_t)kDraft32kRowTile8 * (size_t)(k_dim >> 7) * sizeof(float);
-        err = es_internal::launch_kernel_pdl(
-            dflash2_draft_lm_head_32k_f16_kernel<kDraft32kRowTile8>,
-            dim3((unsigned)grid_x, (unsigned)grid_y, 1), dim3(256, 1, 1), smem_bytes, cu_stream,
-            reinterpret_cast<const half*>(x_f16), draft_w_i8,
-            reinterpret_cast<const half*>(draft_scales_f16), reinterpret_cast<half*>(out_logits_f16),
-            rows, k_dim, draft_vocab_n);
-    } else {
-        const int32_t grid_y = (rows + kDraft32kRowTile4 - 1) / kDraft32kRowTile4;
-        const size_t smem_bytes =
-            (size_t)kDraft32kRowTile4 * (size_t)(k_dim >> 2) * sizeof(int32_t) +
-            (size_t)kDraft32kRowTile4 * (size_t)(k_dim >> 7) * sizeof(float);
-        err = es_internal::launch_kernel_pdl(
-            dflash2_draft_lm_head_32k_f16_kernel<kDraft32kRowTile4>,
-            dim3((unsigned)grid_x, (unsigned)grid_y, 1), dim3(256, 1, 1), smem_bytes, cu_stream,
-            reinterpret_cast<const half*>(x_f16), draft_w_i8,
-            reinterpret_cast<const half*>(draft_scales_f16), reinterpret_cast<half*>(out_logits_f16),
-            rows, k_dim, draft_vocab_n);
-    }
-    return (err == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
-}
 
 extern "C" int es_dflash2_select_tree_bf16(
     const float* logits_f32, const void* proj_hidden, const void* pred_cb, const void* succ_cb,
@@ -1392,11 +1308,11 @@ extern "C" int es_dflash2_select_tree_bf16(
         top_k <= 0 || top_k > kDFlash2MaxTopK || max_nodes <= 0 || max_nodes > kDFlash2MaxTreeNodes ||
         branch_factor <= 0) return (int)cudaErrorInvalidValue;
     const int n_draft = block_size - 1;
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     DFlash2ChunkTopK* scratch = get_dflash2_select_scratch(
-        (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK));
+        (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK), cu_stream);
     if (scratch == nullptr) return (int)cudaErrorMemoryAllocation;
 
-    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const dim3 block(kDFlash2BlockThreads);
     cudaError_t err = es_internal::launch_kernel_pdl(
         dflash2_select_chain_stage1_kernel<float>, dim3(kDFlash2SelectChunks, n_draft, 1), block, 0, cu_stream,
@@ -1428,13 +1344,13 @@ extern "C" int es_dflash2_select_tree_f16_mapped(
         return (int)cudaErrorInvalidValue;
     }
     const int n_draft = block_size - 1;
+    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     DFlash2ChunkTopK* scratch = reinterpret_cast<DFlash2ChunkTopK*>(scratch_buf);
     if (scratch == nullptr) {
         scratch = get_dflash2_select_scratch(
-            (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK));
+            (size_t)n_draft * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK), cu_stream);
         if (scratch == nullptr) return (int)cudaErrorMemoryAllocation;
     }
-    const cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);
     const dim3 block(kDFlash2BlockThreads);
     cudaError_t err = es_internal::launch_kernel_pdl(
         dflash2_select_chain_stage1_kernel<half>, dim3(kDFlash2SelectChunks, n_draft, 1), block, 0, cu_stream,

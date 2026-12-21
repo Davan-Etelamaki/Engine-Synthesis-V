@@ -1,3 +1,6 @@
+// Scope: GDSF offload ordering, compaction, fence retirement, Lloyd-Max, and KVLinC quantization.
+// Targets: monotonic GDSF clock, interior checkpointing, K4V4 FWHT, prefetch hysteresis, and sabotage checks.
+// Invariants: inflight pages never recycle before fence retire and branchless Lloyd-Max matches brute force.
 module main
 
 import kv

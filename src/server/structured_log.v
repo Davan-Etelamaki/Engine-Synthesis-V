@@ -17,22 +17,34 @@ import tokenizer
 
 pub struct StructuredLogEvent {
 pub:
-	level      string = 'info'
-	event      string
-	request_id string
-	method     string
-	path       string
-	status     int
-	latency_ms f64
-	stream     bool
-	detail     string
+	level             string = 'info'
+	event             string
+	request_id        string
+	method            string
+	path              string
+	status            int
+	latency_ms        f64
+	stream            bool
+	detail            string
+	prompt_tokens     int
+	completion_tokens int
+	ttft_ms           f64
+	itl_ms            f64
+	prefill_tps       f64
+	decode_tps        f64
+	spec_accept_ratio f64
+	prefix_hit_tokens int
+	finish_reason     string
 }
 
 struct RequestIdState {
 mut:
-	mu       sync.Mutex
-	seq      u64
-	conn_ids map[int]string
+	mu             sync.Mutex
+	seq            u64
+	conn_ids       map[int]string
+	log_format     string = 'json'
+	log_level      int    = 1
+	log_configured bool
 }
 
 @[heap]
@@ -141,23 +153,145 @@ pub fn sse_headers_string_with_req_id(req_id string) string {
 	return base
 }
 
-// Formats a compact single-line JSONL event using jstr().
+fn parse_log_level(raw string) int {
+	return match raw.trim_space().to_lower() {
+		'debug' { 0 }
+		'info', '' { 1 }
+		'warn', 'warning' { 2 }
+		'error' { 3 }
+		else { 1 }
+	}
+}
+
+fn sanitize_log_f64(v f64) f64 {
+	if math.is_nan(v) || math.is_inf(v, 0) {
+		return 0.0
+	}
+	return v
+}
+
+// Configures dual-mode structured logger format ('auto'|'text'|'json') and minimum level ('error'|'warn'|'info'|'debug').
+pub fn configure_structured_log(format string, level string) {
+	f := format.trim_space().to_lower()
+	env_mode := os.getenv('ESV_STRUCTURED_LOG').trim_space().to_lower()
+	resolved_fmt := if f == 'text' {
+		'text'
+	} else if f == 'json' {
+		'json'
+	} else if env_mode == '1' || env_mode == 'json' {
+		'json'
+	} else if env_mode == 'text' {
+		'text'
+	} else if os.is_atty(2) != 0 {
+		'text'
+	} else {
+		'json'
+	}
+	lvl := parse_log_level(level)
+	mut box := unsafe { req_id_state_box }
+	box.st.mu.@lock()
+	box.st.log_format = resolved_fmt
+	box.st.log_level = lvl
+	box.st.log_configured = true
+	box.st.mu.unlock()
+}
+
+fn format_structured_log_text(ev StructuredLogEvent, lvl string, lat f64) string {
+	ttft := sanitize_log_f64(ev.ttft_ms)
+	itl := sanitize_log_f64(ev.itl_ms)
+	pf_tps := sanitize_log_f64(ev.prefill_tps)
+	dec_tps := sanitize_log_f64(ev.decode_tps)
+	spec := sanitize_log_f64(ev.spec_accept_ratio)
+	is_gen := ev.event == 'gen' || ev.prompt_tokens > 0 || ev.completion_tokens > 0 || ttft > 0.0
+		|| dec_tps > 0.0
+	mut sb := strings.new_builder(192)
+	if is_gen {
+		sb.write_string('[gen] ${ev.request_id} ${ev.method} ${ev.path} status=${ev.status} in=${ev.prompt_tokens} out=${ev.completion_tokens} ttft=${ttft:.1f}ms itl=${itl:.1f}ms prefill=${pf_tps:.1f}t/s decode=${dec_tps:.1f}t/s lat=${lat:.1f}ms')
+		if spec > 0.0 {
+			sb.write_string(' spec=${spec:.2f}')
+		}
+		if ev.prefix_hit_tokens > 0 {
+			sb.write_string(' prefix_hit=${ev.prefix_hit_tokens}')
+		}
+		if ev.finish_reason.len > 0 {
+			sb.write_string(' finish=${ev.finish_reason}')
+		}
+	} else {
+		sb.write_string('[${lvl}] ${ev.event} ${ev.request_id} ${ev.method} ${ev.path} status=${ev.status} lat=${lat:.1f}ms stream=${ev.stream}')
+		if ev.detail.len > 0 {
+			clean_detail := ev.detail.replace('\r', ' ').replace('\n', ' ')
+			sb.write_string(' detail=${clean_detail}')
+		}
+	}
+	return sb.str()
+}
+
+// Formats a compact single-line structured event (JSONL or human-readable text).
 pub fn log_structured_event(ev StructuredLogEvent) string {
 	lvl := if ev.level.len > 0 { ev.level } else { 'info' }
-	ts_ms := time.now().unix_milli()
-	lat := if math.is_nan(ev.latency_ms) || math.is_inf(ev.latency_ms, 0) {
-		0.0
+	lat := sanitize_log_f64(ev.latency_ms)
+	mut box := unsafe { req_id_state_box }
+	box.st.mu.@lock()
+	cfg_fmt := box.st.log_format
+	cfg_lvl := box.st.log_level
+	cfg_set := box.st.log_configured
+	box.st.mu.unlock()
+
+	env_mode := os.getenv('ESV_STRUCTURED_LOG').trim_space().to_lower()
+	eff_fmt := if cfg_set {
+		cfg_fmt
+	} else if env_mode == 'text' {
+		'text'
 	} else {
-		ev.latency_ms
+		'json'
 	}
-	mut sb := strings.new_builder(192)
-	sb.write_string('{"ts_ms":${ts_ms},"level":${jstr(lvl)},"event":${jstr(ev.event)},"request_id":${jstr(ev.request_id)},"method":${jstr(ev.method)},"path":${jstr(ev.path)},"status":${ev.status},"latency_ms":${lat:.3f},"stream":${ev.stream}')
-	if ev.detail.len > 0 {
-		sb.write_string(',"detail":${jstr(ev.detail)}')
+
+	line := if eff_fmt == 'text' {
+		format_structured_log_text(ev, lvl, lat)
+	} else {
+		ts_ms := time.now().unix_milli()
+		ttft := sanitize_log_f64(ev.ttft_ms)
+		itl := sanitize_log_f64(ev.itl_ms)
+		pf_tps := sanitize_log_f64(ev.prefill_tps)
+		dec_tps := sanitize_log_f64(ev.decode_tps)
+		spec := sanitize_log_f64(ev.spec_accept_ratio)
+		mut sb := strings.new_builder(256)
+		sb.write_string('{"ts_ms":${ts_ms},"level":${jstr(lvl)},"event":${jstr(ev.event)},"request_id":${jstr(ev.request_id)},"method":${jstr(ev.method)},"path":${jstr(ev.path)},"status":${ev.status},"latency_ms":${lat:.3f},"stream":${ev.stream}')
+		if ev.prompt_tokens > 0 {
+			sb.write_string(',"prompt_tokens":${ev.prompt_tokens}')
+		}
+		if ev.completion_tokens > 0 {
+			sb.write_string(',"completion_tokens":${ev.completion_tokens}')
+		}
+		if ttft > 0.0 {
+			sb.write_string(',"ttft_ms":${ttft:.3f}')
+		}
+		if itl > 0.0 {
+			sb.write_string(',"itl_ms":${itl:.3f}')
+		}
+		if pf_tps > 0.0 {
+			sb.write_string(',"prefill_tps":${pf_tps:.2f}')
+		}
+		if dec_tps > 0.0 {
+			sb.write_string(',"decode_tps":${dec_tps:.2f}')
+		}
+		if spec > 0.0 {
+			sb.write_string(',"spec_accept_ratio":${spec:.4f}')
+		}
+		if ev.prefix_hit_tokens > 0 {
+			sb.write_string(',"prefix_hit_tokens":${ev.prefix_hit_tokens}')
+		}
+		if ev.finish_reason.len > 0 {
+			sb.write_string(',"finish_reason":${jstr(ev.finish_reason)}')
+		}
+		if ev.detail.len > 0 {
+			sb.write_string(',"detail":${jstr(ev.detail)}')
+		}
+		sb.write_u8(`}`)
+		sb.str()
 	}
-	sb.write_u8(`}`)
-	line := sb.str()
-	if os.getenv('ESV_STRUCTURED_LOG') == '1' {
+	should_emit := (env_mode in ['1', 'json', 'text'] || cfg_set) && parse_log_level(lvl) >= cfg_lvl
+	if should_emit {
 		eprintln(line)
 	}
 	return line
@@ -185,6 +319,7 @@ fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_m
 		clear_conn_request_id(conn.handle)
 	}
 	t0 := time.sys_mono_now()
+	mut sse_status := 200
 	match path {
 		'/v1/chat/completions' {
 			h.stream_chat_completions_map(sse_map, mut conn)
@@ -198,16 +333,18 @@ fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_m
 		'/v1/messages', '/v1/v1/messages' {
 			h.stream_anthropic_messages_map(sse_map, mut conn)
 		}
-		else {}
+		else {
+			sse_status = 404
+		}
 	}
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	log_structured_event(StructuredLogEvent{
-		level:      'info'
+		level:      if sse_status >= 400 { 'warn' } else { 'info' }
 		event:      'sse_stream'
 		request_id: req_id
 		method:     req.method.str()
 		path:       path
-		status:     200
+		status:     sse_status
 		latency_ms: elapsed_ms
 		stream:     true
 	})
@@ -241,9 +378,13 @@ fn parse_s1_noul_criteria(qid string, crit_any json2.Any) !(string, string) {
 				cv := crit_any[ck] or { json2.Any('') }
 				cv_str := match cv {
 					string { cv }
-					bool { if cv { 'true' } else { 'false' } }
+					bool {
+						if cv { 'true' } else { 'false' }
+					}
 					int, i64, u64, f64, f32 { cv.str() }
-					else { return error('question `${qid}` criteria value for `${ck}` must be a string') }
+					else {
+						return error('question `${qid}` criteria value for `${ck}` must be a string')
+					}
 				}
 				lck := ck.trim_space().to_lower()
 				if lck == 'true' || lck == 'yes' || lck == 'positive' {
@@ -416,13 +557,18 @@ pub fn log_stream_failure(path string, kind string, model string, elapsed_s f64,
 	ts_ms := time.now().unix_milli()
 	el := if math.is_nan(elapsed_s) || math.is_inf(elapsed_s, 0) { 0.0 } else { elapsed_s }
 	preview := if last_chunk_preview.len > 256 {
-		last_chunk_preview[..256]
+		last_chunk_preview[..utf8_floor_boundary(last_chunk_preview, 256)]
 	} else {
 		last_chunk_preview
 	}
 	line := '{"ts_ms":${ts_ms},"event":"stream_failure","kind":${jstr(kind)},"model":${jstr(model)},"elapsed_s":${el:.3f},"chunk_count":${chunk_count},"last_event_type":${jstr(last_event_type)},"last_chunk_preview":${jstr(preview)}}'
-	mut f := os.open_append(p) or { return }
-	f.writeln(line) or {}
+	mut f := os.open_append(p) or {
+		eprintln('[structured_log] warning: failed to open stream failure log ${p}: ${err}')
+		return
+	}
+	f.writeln(line) or {
+		eprintln('[structured_log] warning: failed to append stream failure log ${p}: ${err}')
+	}
 	f.close()
 }
 

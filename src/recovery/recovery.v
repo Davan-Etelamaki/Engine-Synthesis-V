@@ -92,15 +92,28 @@ pub fn (mut r RecoveryManager) contain_job_fault(job_id int, stage string, messa
 	defer {
 		r.mu.unlock()
 	}
+	action := decide_recovery(stage)
 	rec := FaultRecord{
 		job_id: job_id
 		stage: stage
 		message: message
-		action: decide_recovery(stage)
+		action: action
 	}
 	r.append_fault_locked(rec)
-	if job_id >= 0 {
-		r.quarantined_jobs[job_id] = rec
+	match action {
+		.reset_cuda_graph {
+			r.eager_fallback = true
+			r.graph_resets++
+		}
+		.quarantine_store {
+			r.mmap_quarantines++
+		}
+		.graceful_drain {}
+		.reap_job {
+			if job_id >= 0 {
+				r.quarantined_jobs[job_id] = rec
+			}
+		}
 	}
 	r.job_faults++
 	return rec
@@ -123,14 +136,13 @@ pub fn (mut r RecoveryManager) clear_job_fault(job_id int) {
 }
 
 pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int) !(string, draft.MmapStore) {
-	r.mu.@lock()
-	defer {
-		r.mu.unlock()
-	}
+	backup_dir := r.backup_dir
 	mut quarantined := ''
 	if os.exists(path) {
-		quarantined = quarantine_corrupt_file(path, r.backup_dir)!
+		quarantined = quarantine_corrupt_file(path, backup_dir)!
 	}
+	store := draft.open_mmap_file(path, cap)!
+	r.mu.@lock()
 	r.mmap_quarantines++
 	r.append_fault_locked(FaultRecord{
 		job_id: -1
@@ -138,7 +150,7 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 		message: 'quarantined ${path} -> ${quarantined}'
 		action: .quarantine_store
 	})
-	store := draft.open_mmap_file(path, cap)!
+	r.mu.unlock()
 	return quarantined, store
 }
 

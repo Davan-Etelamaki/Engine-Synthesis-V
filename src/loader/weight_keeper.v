@@ -2,14 +2,18 @@ module loader
 
 import crypto.sha256
 import cuda
+import encoding.binary
 import os
 import time
 
-#include "@VMODROOT/src/loader/scm_rights_helper.h"
+#flag -I @VMODROOT/src/loader
+#include <scm_rights_helper.h>
 
 fn C.es_unix_listen(path &char) int
 fn C.es_unix_connect(path &char) int
 fn C.es_unix_accept(listen_fd int) int
+fn C.es_set_recv_timeout_ms(fd int, timeout_ms int) int
+fn C.es_check_peer_uid(fd int) int
 fn C.es_scm_send_fd(sock_fd int, payload &u8, payload_len int, pass_fd int) int
 fn C.es_scm_recv_fd(sock_fd int, out_payload &u8, max_payload int, out_fd &i32) int
 fn C.read(fd int, buf voidptr, count u64) i64
@@ -43,7 +47,7 @@ pub fn compute_model_weight_fingerprint(manifest ModelManifest, skip_embed_token
 		return 0
 	})
 	mut h := sha256.new()
-	h.write('esv-wk-v1|skip_embed=${skip_embed_tokens}|'.bytes()) or {}
+	h.write('esv-wk-v2|layout_ver=2|skip_embed=${skip_embed_tokens}|'.bytes()) or {}
 	for si in shard_idxs {
 		s := manifest.shards[si]
 		fsize := os.file_size(s.path)
@@ -56,11 +60,60 @@ pub fn compute_model_weight_fingerprint(manifest ModelManifest, skip_embed_token
 			if skip_embed_tokens && is_embed_tokens_tensor(name) {
 				continue
 			}
+			if manifest.tensor_index.len > 0 {
+				if loc := manifest.tensor_index[name] {
+					if loc.shard_idx != si {
+						continue
+					}
+				}
+			}
 			aligned_sum += align_up(tm.length, 256)
 			tcount++
 		}
 		line := '${os.file_name(s.path)}:${fsize}:${s.data_offset}:${tcount}:${aligned_sum}\n'
 		h.write(line.bytes()) or {}
+	}
+	plan := plan_parallel_shard_preload(manifest, unsafe { nil }, 0, skip_embed_tokens, preload_chunk_bytes) or {
+		h.write('plan_err:${err.msg()}\n'.bytes()) or {}
+		return h.sum([]).hex()
+	}
+	mut u64_buf := []u8{len: 8}
+	binary.little_endian_put_u64(mut u64_buf, plan.total_bytes)
+	h.write(u64_buf) or {}
+	binary.little_endian_put_u64(mut u64_buf, plan.total_aligned)
+	h.write(u64_buf) or {}
+	binary.little_endian_put_u64(mut u64_buf, u64(plan.tensor_count))
+	h.write(u64_buf) or {}
+	binary.little_endian_put_u64(mut u64_buf, u64(plan.chunks.len))
+	h.write(u64_buf) or {}
+	for ch in plan.chunks {
+		fname := os.file_name(ch.shard_path).bytes()
+		binary.little_endian_put_u64(mut u64_buf, u64(fname.len))
+		h.write(u64_buf) or {}
+		h.write(fname) or {}
+		binary.little_endian_put_u64(mut u64_buf, ch.file_start)
+		h.write(u64_buf) or {}
+		binary.little_endian_put_u64(mut u64_buf, ch.file_len)
+		h.write(u64_buf) or {}
+		binary.little_endian_put_u64(mut u64_buf, u64(ch.gpu_dst))
+		h.write(u64_buf) or {}
+		binary.little_endian_put_u64(mut u64_buf, ch.gpu_len)
+		h.write(u64_buf) or {}
+		binary.little_endian_put_u64(mut u64_buf, u64(ch.slices.len))
+		h.write(u64_buf) or {}
+		for sl in ch.slices {
+			sname := sl.name.bytes()
+			binary.little_endian_put_u64(mut u64_buf, u64(sname.len))
+			h.write(u64_buf) or {}
+			h.write(sname) or {}
+			binary.little_endian_put_u64(mut u64_buf, sl.file_off)
+			h.write(u64_buf) or {}
+			binary.little_endian_put_u64(mut u64_buf, sl.length)
+			h.write(u64_buf) or {}
+			binary.little_endian_put_u64(mut u64_buf, sl.rel_dst_off)
+			h.write(u64_buf) or {}
+			h.write([if sl.is_bf16 { u8(1) } else { u8(0) }]) or {}
+		}
 	}
 	return h.sum([]).hex()
 }
@@ -120,7 +173,12 @@ pub fn try_attach_weight_keeper(sock_path string, manifest ModelManifest, skip_e
 		return error('CUDA VMM unavailable for weight-keeper attach')
 	}
 	// Ensure CUDA runtime primary context is initialized before Driver VMM calls.
-	_, _ = cuda.mem_info_bytes() or { u64(0), u64(0) }
+	free_b, total_b := cuda.mem_info_bytes() or {
+		return error('weight_keeper: mem_info_bytes failed: ${err}')
+	}
+	if total_b == 0 || free_b > total_b {
+		return error('weight_keeper: mem_info_bytes returned invalid memory range (free=${free_b} total=${total_b})')
+	}
 	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
 	cfd := C.es_unix_connect(sock_path.str)
 	if cfd < 0 {
@@ -145,13 +203,26 @@ pub fn try_attach_weight_keeper(sock_path string, manifest ModelManifest, skip_e
 	map_sz := align_up(wk.total_bytes, gran)
 	handle := cuda.vmm_import_posix_fd(passed_fd)!
 	va := cuda.vmm_reserve_va(map_sz, gran) or {
-		_ = cuda.vmm_release_physical(handle)
+		rc_rel := cuda.vmm_release_physical(handle)
+		if rc_rel != 0 {
+			eprintln('[weight-keeper] vmm_release_physical failed during attach rollback: rc=${rc_rel}')
+			return error('weight_keeper: vmm_release_physical failed: rc=${rc_rel} (after vmm_reserve_va: ${err})')
+		}
 		return err
 	}
 	rc_map := cuda.vmm_map_chunk(va, map_sz, handle, 0)
 	if rc_map != 0 {
-		_ = cuda.vmm_free_va(va, map_sz)
-		_ = cuda.vmm_release_physical(handle)
+		rc_free := cuda.vmm_free_va(va, map_sz)
+		if rc_free != 0 {
+			eprintln('[weight-keeper] vmm_free_va failed during attach rollback: rc=${rc_free}')
+		}
+		rc_rel := cuda.vmm_release_physical(handle)
+		if rc_rel != 0 {
+			eprintln('[weight-keeper] vmm_release_physical failed during attach rollback: rc=${rc_rel}')
+		}
+		if rc_free != 0 || rc_rel != 0 {
+			return error('weight_keeper: vmm_map_chunk failed: rc=${rc_map} (rollback errors: vmm_free_va rc=${rc_free}, vmm_release_physical rc=${rc_rel})')
+		}
 		return error('vmm_map_chunk(weight-keeper) failed: rc=${rc_map}')
 	}
 	return AttachedWeightArena{
@@ -174,7 +245,12 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 		return error('weight-keeper requires CUDA VMM support')
 	}
 	// Ensure CUDA runtime primary context is initialized before Driver VMM calls.
-	_, _ = cuda.mem_info_bytes() or { u64(0), u64(0) }
+	free_b, total_b := cuda.mem_info_bytes() or {
+		return error('weight_keeper: mem_info_bytes failed: ${err}')
+	}
+	if total_b == 0 || free_b > total_b {
+		return error('weight_keeper: mem_info_bytes returned invalid memory range (free=${free_b} total=${total_b})')
+	}
 	t0 := time.sys_mono_now()
 	manifest := load_model_manifest(model_dir)!
 	fp := compute_model_weight_fingerprint(manifest, skip_embed_tokens)
@@ -189,19 +265,41 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 
 	phys_handle := cuda.vmm_create_physical_shareable(alloc_sz, 0)!
 	va := cuda.vmm_reserve_va(alloc_sz, gran) or {
-		_ = cuda.vmm_release_physical(phys_handle)
+		rc_rel := cuda.vmm_release_physical(phys_handle)
+		if rc_rel != 0 {
+			eprintln('[weight-keeper] vmm_release_physical failed during rollback: rc=${rc_rel}')
+			return error('weight_keeper: vmm_release_physical failed: rc=${rc_rel} (after vmm_reserve_va: ${err})')
+		}
 		return err
 	}
 	rc_map := cuda.vmm_map_chunk(va, alloc_sz, phys_handle, 0)
 	if rc_map != 0 {
-		_ = cuda.vmm_free_va(va, alloc_sz)
-		_ = cuda.vmm_release_physical(phys_handle)
+		rc_free := cuda.vmm_free_va(va, alloc_sz)
+		if rc_free != 0 {
+			eprintln('[weight-keeper] vmm_free_va failed during rollback: rc=${rc_free}')
+		}
+		rc_rel := cuda.vmm_release_physical(phys_handle)
+		if rc_rel != 0 {
+			eprintln('[weight-keeper] vmm_release_physical failed during rollback: rc=${rc_rel}')
+		}
+		if rc_free != 0 || rc_rel != 0 {
+			return error('weight_keeper: vmm_map_chunk failed: rc=${rc_map} (rollback errors: vmm_free_va rc=${rc_free}, vmm_release_physical rc=${rc_rel})')
+		}
 		return error('weight-keeper vmm_map_chunk failed: rc=${rc_map}')
 	}
 	defer {
-		_ = cuda.vmm_unmap_chunk(va, alloc_sz)
-		_ = cuda.vmm_release_physical(phys_handle)
-		_ = cuda.vmm_free_va(va, alloc_sz)
+		rc_unmap := cuda.vmm_unmap_chunk(va, alloc_sz)
+		if rc_unmap != 0 {
+			eprintln('[weight-keeper] vmm_unmap_chunk failed during cleanup: rc=${rc_unmap}')
+		}
+		rc_rel := cuda.vmm_release_physical(phys_handle)
+		if rc_rel != 0 {
+			eprintln('[weight-keeper] vmm_release_physical failed during cleanup: rc=${rc_rel}')
+		}
+		rc_free := cuda.vmm_free_va(va, alloc_sz)
+		if rc_free != 0 {
+			eprintln('[weight-keeper] vmm_free_va failed during cleanup: rc=${rc_free}')
+		}
 	}
 
 	// Build a minimal DeviceArena wrapping the shareable VMM weights region and preload in parallel.
@@ -259,6 +357,12 @@ pub fn run_weight_keeper_daemon(sock_path string, model_dir string, skip_embed_t
 		if cfd < 0 {
 			continue
 		}
+		if C.es_check_peer_uid(cfd) != 0 {
+			eprintln('[weight-keeper] rejected peer with mismatched UID')
+			C.close(cfd)
+			continue
+		}
+		_ = C.es_set_recv_timeout_ms(cfd, 5000)
 		req_fp_bytes := read_exact_fd(cfd, 64) or {
 			C.close(cfd)
 			continue

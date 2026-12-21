@@ -1,0 +1,488 @@
+// Unit tests for Classic ControlNet safetensors resolution and loading:
+// Diffusers-to-gpu_unet_sd key normalization (dense and EXL3 suffixes),
+// canonical 8-conv hint strides, strict controlnet_dir path confinement,
+// SD1.5/SDXL architecture compatibility fail-closed checks, and cleanup via
+// free_live_unet_controlnets (empty and non-empty slices).
+module diffusion
+
+import math
+import os
+
+struct CnlTensorSpec {
+	name  string
+	dtype string
+	shape []i64
+	bytes int
+}
+
+fn cnl_write_safetensors(path string, tensors []CnlTensorSpec, meta map[string]string) {
+	mut parts := []string{}
+	if meta.len > 0 {
+		mut m_parts := []string{}
+		mut m_keys := meta.keys()
+		m_keys.sort()
+		for k in m_keys {
+			m_parts << '"${k}":"${meta[k]}"'
+		}
+		parts << '"__metadata__":{${m_parts.join(',')}}'
+	}
+	mut offset := u64(0)
+	for t in tensors {
+		mut s_parts := []string{}
+		for d in t.shape {
+			s_parts << '${d}'
+		}
+		end := offset + u64(t.bytes)
+		parts << '"${t.name}":{"dtype":"${t.dtype}","shape":[${s_parts.join(',')}],"data_offsets":[${offset},${end}]}'
+		offset = end
+	}
+	hdr := '{${parts.join(',')}}'
+	hdr_bytes := hdr.bytes()
+	hdr_len := u64(hdr_bytes.len)
+	mut out := []u8{len: 8 + hdr_bytes.len + int(offset)}
+	for i in 0 .. 8 {
+		out[i] = u8((hdr_len >> (i * 8)) & u64(0xff))
+	}
+	for i, b in hdr_bytes {
+		out[8 + i] = b
+	}
+	os.write_file_array(path, out) or { panic(err) }
+}
+
+// Scope: Diffusers Classic ControlNet key normalization and hint stride contract.
+// Targets: normalize_classic_controlnet_key and classic_controlnet_hint_strides.
+// Invariants: Exact gpu_controlnet_sd_forward names, EXL3/dense suffix preservation, idempotence.
+fn test_controlnet_key_normalization_and_hint_strides() {
+	assert classic_controlnet_hint_strides() == [1, 1, 2, 1, 2, 1, 2, 1]
+
+	// Cond embedding stem 0..7.
+	assert normalize_classic_controlnet_key('controlnet_cond_embedding.conv_in.weight') == 'cond_embed_convs.0.weight'
+	assert normalize_classic_controlnet_key('controlnet_cond_embedding.conv_in.bias') == 'cond_embed_convs.0.bias'
+	for i in 0 .. 6 {
+		src := 'controlnet_cond_embedding.blocks.${i}.weight'
+		exp := 'cond_embed_convs.${i + 1}.weight'
+		assert normalize_classic_controlnet_key(src) == exp
+		assert normalize_classic_controlnet_key(exp) == exp
+	}
+	assert normalize_classic_controlnet_key('controlnet_cond_embedding.conv_out.weight') == 'cond_embed_convs.7.weight'
+
+	// Zero convs and down/mid block mappings expected by gpu_controlnet_sd_forward.
+	assert normalize_classic_controlnet_key('controlnet_down_blocks.0.weight') == 'down_zero_convs.0.weight'
+	assert normalize_classic_controlnet_key('controlnet_down_blocks.11.bias') == 'down_zero_convs.11.bias'
+	assert normalize_classic_controlnet_key('controlnet_mid_block.weight') == 'mid_zero_conv.weight'
+	assert normalize_classic_controlnet_key('controlnet_mid_block.bias') == 'mid_zero_conv.bias'
+	assert normalize_classic_controlnet_key('down_blocks.0.downsamplers.0.conv.weight') == 'down_blocks.0.downsample.weight'
+	assert normalize_classic_controlnet_key('down_blocks.1.resnets.0.time_emb_proj.weight') == 'down_blocks.1.resnets.0.time_proj.weight'
+	assert normalize_classic_controlnet_key('mid_block.resnets.0.time_emb_proj.bias') == 'mid_block.resnet1.time_proj.bias'
+	assert normalize_classic_controlnet_key('mid_block.resnets.1.conv2.weight') == 'mid_block.resnet2.conv2.weight'
+	assert normalize_classic_controlnet_key('mid_block.attentions.0.transformer_blocks.0.attn1.to_out.0.weight') == 'mid_block.attentions.0.transformer_blocks.0.attn1.to_out.weight'
+	assert normalize_classic_controlnet_key('down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_out.0.bias') == 'down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_out.bias'
+	assert normalize_classic_controlnet_key('down_blocks.1.attentions.0.transformer_blocks.0.ff.net.0.proj.weight') == 'down_blocks.1.attentions.0.transformer_blocks.0.ff.net.0.weight'
+
+	// Preserved top-level namespaces.
+	assert normalize_classic_controlnet_key('conv_in.weight') == 'conv_in.weight'
+	assert normalize_classic_controlnet_key('time_embedding.linear_1.weight') == 'time_embedding.linear_1.weight'
+	assert normalize_classic_controlnet_key('add_embedding.linear_1.weight') == 'add_embedding.linear_1.weight'
+	assert normalize_classic_controlnet_key('controlnet.conv_in.weight') == 'conv_in.weight'
+
+	// EXL3 5-bit suffixes preserved verbatim (both q_weight/su/sv and trellis/suh/svh/mcg/mul1).
+	for sfx in ['.q_weight', '.su', '.sv', '.trellis', '.suh', '.svh', '.mcg', '.mul1', '.bias'] {
+		src := 'down_blocks.2.attentions.0.transformer_blocks.0.attn2.to_out.0${sfx}'
+		exp := 'down_blocks.2.attentions.0.transformer_blocks.0.attn2.to_out${sfx}'
+		assert normalize_classic_controlnet_key(src) == exp
+		assert normalize_classic_controlnet_key(exp) == exp
+		z_src := 'controlnet_down_blocks.3${sfx}'
+		z_exp := 'down_zero_convs.3${sfx}'
+		assert normalize_classic_controlnet_key(z_src) == z_exp
+		m_src := 'controlnet_mid_block${sfx}'
+		m_exp := 'mid_zero_conv${sfx}'
+		assert normalize_classic_controlnet_key(m_src) == m_exp
+	}
+}
+
+// Scope: Safe ControlNet path confinement and naming resolution rules.
+// Targets: resolve_controlnet_safetensors_path.
+// Invariants: Reject traversal, absolute, NUL, symlink escapes, and sibling-prefix escapes; resolve valid variants.
+fn test_controlnet_path_resolution_and_confinement() {
+	tmp_root := os.join_path(os.temp_dir(), 'es_cn_loader_test_${os.getpid()}')
+	evil_dir := '${tmp_root}_evil'
+	cn_dir := os.join_path(tmp_root, 'controlnets')
+	os.rmdir_all(tmp_root) or {}
+	os.rmdir_all(evil_dir) or {}
+	os.mkdir_all(cn_dir) or { panic(err) }
+	os.mkdir_all(evil_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_root) or {}
+		os.rmdir_all(evil_dir) or {}
+	}
+
+	exact_f := os.join_path(cn_dir, 'canny.safetensors')
+	exl3_f := os.join_path(cn_dir, 'depth-EXL3-5bit.safetensors')
+	sub_model_dir := os.join_path(cn_dir, 'pose')
+	sub_alt_dir := os.join_path(cn_dir, 'lineart')
+	os.mkdir_all(sub_model_dir) or { panic(err) }
+	os.mkdir_all(sub_alt_dir) or { panic(err) }
+	sub_model_f := os.join_path(sub_model_dir, 'model.safetensors')
+	sub_alt_f := os.join_path(sub_alt_dir, 'alpha.safetensors')
+	evil_f := os.join_path(evil_dir, 'escape.safetensors')
+	for p in [exact_f, exl3_f, sub_model_f, sub_alt_f, evil_f] {
+		os.write_file(p, 'x') or { panic(err) }
+	}
+	link_escape := os.join_path(cn_dir, 'evil_link.safetensors')
+	os.symlink(evil_f, link_escape) or { panic(err) }
+
+	// Valid resolutions.
+	assert resolve_controlnet_safetensors_path(cn_dir, 'canny.safetensors')! == os.real_path(exact_f)
+	assert resolve_controlnet_safetensors_path(cn_dir, 'canny')! == os.real_path(exact_f)
+	assert resolve_controlnet_safetensors_path(cn_dir, 'depth')! == os.real_path(exl3_f)
+	assert resolve_controlnet_safetensors_path(cn_dir, 'pose')! == os.real_path(sub_model_f)
+	assert resolve_controlnet_safetensors_path(cn_dir, 'lineart')! == os.real_path(sub_alt_f)
+
+	// Fail-closed security & missing-file cases.
+	for bad in [
+		'',
+		'../secret.safetensors',
+		'pose/../../escape.safetensors',
+		evil_f,
+		'/etc/passwd',
+		'bad\x00name',
+		'evil_link.safetensors',
+		'evil_link',
+		'does-not-exist',
+	] {
+		resolve_controlnet_safetensors_path(cn_dir, bad) or { continue }
+		assert false, 'expected error for bad ControlNet name: ${bad}'
+	}
+	resolve_controlnet_safetensors_path('', 'canny') or {
+		assert err.msg().contains('not configured')
+	}
+	resolve_controlnet_safetensors_path(os.join_path(tmp_root, 'missing_dir'), 'canny') or {
+		assert err.msg().contains('does not exist')
+	}
+}
+
+// Scope: Empty plan, zero-weight skipping, and invalid weight fail-closed behavior.
+// Targets: resolve_live_unet_controlnets.
+// Invariants: Zero I/O and empty slice when no active unit exists; invalid weights fail closed.
+fn test_controlnet_empty_and_zero_weight_plans() {
+	empty_plan := WorkflowPlan{
+		stages: [WorkflowStage{
+			width:  512
+			height: 512
+			steps:  4
+		}]
+	}
+	res_empty := resolve_live_unet_controlnets('', &empty_plan, .sdxl, unsafe { nil })!
+	assert res_empty.len == 0
+
+	zero_plan := WorkflowPlan{
+		stages: [
+			WorkflowStage{
+				width:       512
+				height:      512
+				steps:       4
+				controlnets: [
+					ControlNetUnit{
+						model:  'nonexistent-cn'
+						weight: 0.0
+					},
+				]
+			},
+		]
+	}
+	res_zero := resolve_live_unet_controlnets('', &zero_plan, .sd15, unsafe { nil })!
+	assert res_zero.len == 0
+
+	nan_plan := WorkflowPlan{
+		stages: [
+			WorkflowStage{
+				width:       512
+				height:      512
+				steps:       4
+				controlnets: [
+					ControlNetUnit{
+						model:  'canny'
+						weight: f32(math.nan())
+					},
+				]
+			},
+		]
+	}
+	if _ := resolve_live_unet_controlnets('', &nan_plan, .sdxl, unsafe { nil }) {
+		assert false, 'expected NaN weight to fail closed'
+	}
+}
+
+// Scope: Safe idempotent cleanup of Classic ControlNet slices.
+// Targets: free_live_unet_controlnets.
+// Invariants: Empty and nil-weight entries clear cleanly without crashing and remain idempotent.
+fn test_free_live_unet_controlnets_clears_slice() {
+	mut empty_cns := []GpuClassicControlNet{}
+	free_live_unet_controlnets(mut empty_cns, unsafe { nil })
+	assert empty_cns.len == 0
+
+	mut nil_weight_cns := [
+		GpuClassicControlNet{
+			name:         'canny'
+			hint_strides: classic_controlnet_hint_strides()
+			weights:      unsafe { nil }
+		},
+	]
+	assert nil_weight_cns.len == 1
+	free_live_unet_controlnets(mut nil_weight_cns, unsafe { nil })
+	assert nil_weight_cns.len == 0
+
+	// Idempotent repeat call.
+	free_live_unet_controlnets(mut nil_weight_cns, unsafe { nil })
+	assert nil_weight_cns.len == 0
+}
+
+// Scope: SD1.5 vs SDXL ControlNet architecture compatibility validation.
+// Targets: validate_classic_controlnet_arch and resolve_live_unet_controlnets.
+// Invariants: Reject mismatched metadata, add_embedding, attn2.to_k dim, and contradictory headers.
+fn test_controlnet_arch_compatibility_fail_closed() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_cn_arch_test_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+
+	sd15_p := os.join_path(tmp_dir, 'sd15_cn.safetensors')
+	sdxl_p := os.join_path(tmp_dir, 'sdxl_cn.safetensors')
+	sdxl_meta_p := os.join_path(tmp_dir, 'sdxl_meta_cn.safetensors')
+	conflict_p := os.join_path(tmp_dir, 'conflict_cn.safetensors')
+	bare_p := os.join_path(tmp_dir, 'bare_cn.safetensors')
+	flux_meta_p := os.join_path(tmp_dir, 'flux_cn.safetensors')
+
+	cnl_write_safetensors(sd15_p, [
+		CnlTensorSpec{'down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight', 'F16', [
+			i64(4),
+			i64(768),
+		], 4 * 768 * 2},
+	], map[string]string{})
+	cnl_write_safetensors(sdxl_p, [
+		CnlTensorSpec{'add_embedding.linear_1.weight', 'F16', [i64(4), i64(2816)], 4 * 2816 * 2},
+		CnlTensorSpec{'down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight', 'F16', [
+			i64(4),
+			i64(2048),
+		], 4 * 2048 * 2},
+	], map[string]string{})
+	cnl_write_safetensors(sdxl_meta_p, [
+		CnlTensorSpec{'down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.suh', 'F16', [
+			i64(2048),
+		], 2048 * 2},
+	], {
+		'exl3_arch': 'sdxl'
+	})
+	cnl_write_safetensors(conflict_p, [
+		CnlTensorSpec{'down_blocks.1.attentions.0.transformer_blocks.0.attn2.to_k.weight', 'F16', [
+			i64(4),
+			i64(768),
+		], 4 * 768 * 2},
+	], {
+		'exl3_arch': 'sdxl'
+	})
+	cnl_write_safetensors(bare_p, [
+		CnlTensorSpec{'conv_in.weight', 'F16', [i64(4), i64(4), i64(3), i64(3)], 4 * 4 * 9 * 2},
+	], map[string]string{})
+	cnl_write_safetensors(flux_meta_p, [
+		CnlTensorSpec{'conv_in.weight', 'F16', [i64(4), i64(4), i64(3), i64(3)], 4 * 4 * 9 * 2},
+	], {
+		'exl3_arch': 'flux1'
+	})
+
+	sd15_hdr := read_safetensors_header(sd15_p)!
+	sdxl_hdr := read_safetensors_header(sdxl_p)!
+	sdxl_meta_hdr := read_safetensors_header(sdxl_meta_p)!
+	conflict_hdr := read_safetensors_header(conflict_p)!
+	bare_hdr := read_safetensors_header(bare_p)!
+	flux_hdr := read_safetensors_header(flux_meta_p)!
+
+	validate_classic_controlnet_arch(&sd15_hdr, .sd15)!
+	validate_classic_controlnet_arch(&sdxl_hdr, .sdxl)!
+	validate_classic_controlnet_arch(&sdxl_meta_hdr, .sdxl)!
+
+	// Mismatches fail closed.
+	if _ := validate_classic_controlnet_arch(&sd15_hdr, .sdxl) {
+		assert false, 'SD1.5 CN must be rejected for SDXL'
+	}
+	if _ := validate_classic_controlnet_arch(&sdxl_hdr, .sd15) {
+		assert false, 'SDXL CN must be rejected for SD1.5'
+	}
+	if _ := validate_classic_controlnet_arch(&sdxl_meta_hdr, .sd15) {
+		assert false, 'SDXL metadata CN must be rejected for SD1.5'
+	}
+	if _ := validate_classic_controlnet_arch(&conflict_hdr, .sdxl) {
+		assert false, 'contradictory header must be rejected'
+	}
+	if _ := validate_classic_controlnet_arch(&bare_hdr, .sdxl) {
+		assert false, 'unverifiable CN header must be rejected'
+	}
+	if _ := validate_classic_controlnet_arch(&flux_hdr, .sdxl) {
+		assert false, 'flux1 CN must be rejected for SDXL'
+	}
+
+	// Active plan with mismatched CN fails closed inside resolve_live_unet_controlnets.
+	bad_plan := WorkflowPlan{
+		stages: [
+			WorkflowStage{
+				width:       1024
+				height:      1024
+				steps:       4
+				controlnets: [
+					ControlNetUnit{
+						model:  'sd15_cn'
+						weight: 1.0
+					},
+				]
+			},
+		]
+	}
+	if _ := resolve_live_unet_controlnets(tmp_dir, &bad_plan, .sdxl, unsafe { nil }) {
+		assert false, 'expected arch mismatch to fail closed'
+	}
+
+	// Active plan with missing file fails closed.
+	missing_plan := WorkflowPlan{
+		stages: [
+			WorkflowStage{
+				width:       1024
+				height:      1024
+				steps:       4
+				controlnets: [
+					ControlNetUnit{
+						model:  'absent_cn'
+						weight: 0.8
+					},
+				]
+			},
+		]
+	}
+	if _ := resolve_live_unet_controlnets(tmp_dir, &missing_plan, .sdxl, unsafe { nil }) {
+		assert false, 'expected missing CN file to fail closed'
+	}
+
+	// Non-CUDA build fails closed loudly when attempting to load a valid CN.
+	$if !cuda ? {
+		ok_plan := WorkflowPlan{
+			stages: [
+				WorkflowStage{
+					width:       1024
+					height:      1024
+					steps:       4
+					controlnets: [
+						ControlNetUnit{
+							model:  'sdxl_cn'
+							weight: 0.9
+						},
+					]
+				},
+			]
+		}
+		if _ := resolve_live_unet_controlnets(tmp_dir, &ok_plan, .sdxl, unsafe { nil }) {
+			assert false, 'expected non-CUDA GPU CN load to fail closed'
+		}
+	}
+}
+
+// Scope: Header-only ControlNet arch classification, resize modes, enabled=false skip, and Canny threshold resolution.
+// Targets: classify_controlnet_arch_from_path, resize_pixels_with_mode, effective_canny_thresholds, workflow disabled skip.
+// Invariants: metadata precedence, exact crop/fill/just_resize output geometry, disabled units never fail or load weights.
+fn test_controlnet_arch_classifier_resize_modes_and_disabled_skip() {
+	tmp := os.join_path(os.temp_dir(), 'es_cn_cls_test_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+
+	qwen_p := os.join_path(tmp, 'qwen_fun.safetensors')
+	sdxl_p := os.join_path(tmp, 'sdxl_cn.safetensors')
+	sd15_p := os.join_path(tmp, 'sd15_cn.safetensors')
+	flux_p := os.join_path(tmp, 'flux_cn.safetensors')
+	sd35_p := os.join_path(tmp, 'sd35_cn.safetensors')
+	unk_p := os.join_path(tmp, 'unk_cn.safetensors')
+
+	cnl_write_safetensors(qwen_p, [
+		CnlTensorSpec{'control_img_in.weight', 'BF16', [i64(4), i64(129)], 4 * 129 * 2},
+		CnlTensorSpec{'control_blocks.0.after_proj.weight', 'BF16', [i64(4), i64(4)], 32},
+	], map[string]string{})
+	cnl_write_safetensors(sdxl_p, [
+		CnlTensorSpec{'label_emb.0.0.weight', 'F16', [i64(4), i64(4)], 32},
+	], map[string]string{})
+	cnl_write_safetensors(sd15_p, [
+		CnlTensorSpec{'down_blocks.0.resnets.0.conv1.weight', 'F16', [i64(4), i64(4)], 32},
+		CnlTensorSpec{'controlnet_cond_embedding.conv_in.weight', 'F16', [i64(4), i64(4)], 32},
+	], map[string]string{})
+	cnl_write_safetensors(flux_p, [
+		CnlTensorSpec{'double_blocks.0.img_attn.qkv.weight', 'BF16', [i64(4), i64(4)], 32},
+	], map[string]string{})
+	cnl_write_safetensors(sd35_p, [
+		CnlTensorSpec{'joint_blocks.0.x_block.attn.qkv.weight', 'BF16', [i64(4), i64(4)], 32},
+	], map[string]string{})
+	cnl_write_safetensors(unk_p, [
+		CnlTensorSpec{'mystery.weight', 'F16', [i64(4), i64(4)], 32},
+	], map[string]string{})
+
+	assert classify_controlnet_arch_from_path(qwen_p) == 'qwen_image_21'
+	assert classify_controlnet_arch_from_path(sdxl_p) == 'sdxl'
+	assert classify_controlnet_arch_from_path(sd15_p) == 'sd15'
+	assert classify_controlnet_arch_from_path(flux_p) == 'flux1'
+	assert classify_controlnet_arch_from_path(sd35_p) == 'sd35'
+	assert classify_controlnet_arch_from_path(unk_p) == 'unknown'
+	assert classify_controlnet_arch_from_path(os.join_path(tmp, 'missing.safetensors')) == 'unknown'
+
+	// Resize modes on a 4x2 landscape RGB source into a 4x4 square target.
+	mut src_px := []u8{len: 4 * 2 * 3}
+	for i := 0; i < 4 * 2; i++ {
+		src_px[i * 3] = 200
+		src_px[i * 3 + 1] = 100
+		src_px[i * 3 + 2] = 50
+	}
+	src := DecodedPixels{
+		pixels:   src_px
+		width:    4
+		height:   2
+		channels: 3
+		mime:     'image/png'
+	}
+	cropped := resize_pixels_with_mode(&src, 4, 4, .crop)
+	assert cropped.width == 4 && cropped.height == 4 && cropped.pixels[0] == 200
+	filled := resize_pixels_with_mode(&src, 4, 4, .fill)
+	assert filled.width == 4 && filled.height == 4
+	// Top row is letterbox pad (0,0,0); center row has source color (200,100,50).
+	assert filled.pixels[0] == 0 && filled.pixels[1] == 0 && filled.pixels[2] == 0
+	assert filled.pixels[(2 * 4 + 2) * 3] == 200
+	stretched := resize_pixels_with_mode(&src, 4, 4, .just_resize)
+	assert stretched.width == 4 && stretched.height == 4 && stretched.pixels[0] == 200
+
+	// Disabled unit skips validation, produces zero effective weight, and is dropped by workflow planner.
+	disabled := ControlNetUnit{
+		model:   ''
+		enabled: false
+		weight:  1.0
+	}
+	validate_controlnet_unit(disabled, .qwen_image_21)!
+	assert controlnet_effective_weight(disabled, 0.5, 0, 8) == 0.0
+	assert parse_control_mode('controlnet')! == .control_priority
+	assert parse_control_resize_mode('fill')! == .fill
+	assert parse_control_resize_mode('just_resize')! == .just_resize
+	plan := build_workflow_plan(ImageGenRequest{
+		prompt:      'test'
+		width:       512
+		height:      512
+		steps:       4
+		controlnets: [disabled]
+	}, .qwen_image_21)!
+	assert plan.stages[0].controlnets.len == 0
+	assert (resolve_live_unet_controlnets('', &plan, .sdxl, unsafe { nil })!).len == 0
+
+	// Canny threshold precedence + [0,255] normalization.
+	u_norm := ControlNetUnit{
+		preprocessor_low:  51.0
+		preprocessor_high: 153.0
+	}
+	lo, hi := effective_canny_thresholds(u_norm)
+	assert math.abs(f64(lo) - 0.2) < 1e-3 && math.abs(f64(hi) - 0.6) < 1e-3
+}

@@ -1,0 +1,424 @@
+// Scope: Model loader path validation, FP8 scale detection, config partitioning, and safetensors I/O.
+// Targets: validate_shard_basename, PLE resident limits, KV/GDN layer partition, state strides, and manifests.
+// Invariants: traversal rejection, exact stride consistency, and lossless CPU header/manifest round-trip.
+module loader
+
+import crypto.sha256
+import encoding.binary
+import math
+import os
+
+fn write_minimal_safetensors(path string, name string, vals []f32) ! {
+	byte_len := u64(vals.len * 4)
+	hdr := '{"__metadata__":{"format":"pt"},"${name}":{"dtype":"F32","shape":[${vals.len}],"data_offsets":[0,${byte_len}]}}'
+	hdr_bytes := hdr.bytes()
+	mut f := os.create(path)!
+	defer {
+		f.close()
+	}
+	mut len_buf := []u8{len: 8}
+	binary.little_endian_put_u64(mut len_buf, u64(hdr_bytes.len))
+	f.write(len_buf)!
+	f.write(hdr_bytes)!
+	mut fbuf := []u8{len: 4}
+	for v in vals {
+		binary.little_endian_put_u32(mut fbuf, math.f32_bits(v))
+		f.write(fbuf)!
+	}
+}
+
+fn test_validate_shard_basename_invariants() {
+	validate_shard_basename('model-00001-of-00002.safetensors') or {
+		assert false, 'valid shard rejected: ${err}'
+	}
+	bad_names := ['', '../evil.safetensors', 'sub/model.safetensors', 'sub\\model.safetensors',
+		'a..b.safetensors']
+	for bad in bad_names {
+		mut rejected := false
+		validate_shard_basename(bad) or { rejected = true }
+		assert rejected, 'expected rejection for "${bad}"'
+	}
+}
+
+fn test_has_fp8_block_scale_128() {
+	q_ok := QuantTensorDesc{
+		fmt: .fp8_e4m3
+		block_scale_rows: 128
+		block_scale_cols: 128
+	}
+	assert has_fp8_block_scale_128(q_ok)
+
+	q_wrong_fmt := QuantTensorDesc{
+		fmt: .bf16
+		block_scale_rows: 128
+		block_scale_cols: 128
+	}
+	assert !has_fp8_block_scale_128(q_wrong_fmt)
+
+	q_wrong_blk := QuantTensorDesc{
+		fmt: .fp8_e4m3
+		block_scale_rows: 64
+		block_scale_cols: 128
+	}
+	assert !has_fp8_block_scale_128(q_wrong_blk)
+}
+
+fn test_ple_resident_admit_boundaries() {
+	gib := u64(1) << 30
+	assert !ple_resident_admit(0, 64 * gib, gib)
+	assert !ple_resident_admit(2 * gib, gib, gib)
+	assert ple_resident_admit(10 * gib, 11 * gib, gib)
+	assert !ple_resident_admit(10 * gib + 1, 11 * gib, gib)
+}
+
+fn test_model_config_kv_and_gdn_layer_partition_invariants() {
+	// Hybrid model: 48 layers, full_attention_interval=4 -> 12 KV + 36 GDN = 48
+	hybrid := ModelConfig{
+		model_type: 'qwen3_next'
+		num_hidden_layers: 48
+		full_attention_interval: 4
+		linear_num_value_heads: 48
+	}
+	assert hybrid.kv_layer_count() == 12
+	assert hybrid.gdn_layer_count() == 36
+	assert hybrid.kv_layer_count() + hybrid.gdn_layer_count() == 48
+
+	// With MTP: adds 1 KV layer, GDN unchanged
+	hybrid_mtp := ModelConfig{
+		model_type: 'qwen3_next'
+		num_hidden_layers: 48
+		full_attention_interval: 4
+		linear_num_value_heads: 48
+		has_mtp: true
+		mtp_num_hidden_layers: 2
+	}
+	assert hybrid_mtp.kv_layer_count() == 14
+	assert hybrid_mtp.gdn_layer_count() == 36
+
+	// Dense model: all layers are KV, 0 GDN
+	dense := ModelConfig{
+		model_type: 'qwen3'
+		num_hidden_layers: 28
+		linear_num_value_heads: 0
+	}
+	assert dense.kv_layer_count() == 28
+	assert dense.gdn_layer_count() == 0
+
+	// Explicit layer_types override
+	explicit := ModelConfig{
+		model_type: 'hybrid'
+		num_hidden_layers: 4
+		linear_num_value_heads: 16
+		layer_types: ['linear_attention', 'full_attention', 'linear_attention', 'full_attention']
+	}
+	assert explicit.kv_layer_count() == 2
+	assert explicit.gdn_layer_count() == 2
+}
+
+fn test_model_config_gdn_state_strides() {
+	cfg := ModelConfig{
+		linear_num_key_heads: 8
+		linear_num_value_heads: 16
+		linear_key_head_dim: 64
+		linear_value_head_dim: 64
+		linear_conv_kernel_dim: 4
+	}
+	conv_s, ssm_s := cfg.gdn_state_strides()
+	// ch = 2*8*64 + 16*64 = 1024 + 1024 = 2048; conv = 2048 * 4 * 2 = 16384
+	assert conv_s == 16384
+	// ssm = 16 * 64 * 64 * 4 = 262144
+	assert ssm_s == 262144
+}
+
+fn test_safetensors_header_and_manifest_cpu_roundtrip() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_loader_proof_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+
+	cfg_json := '{"model_type":"qwen3","num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"hidden_size":256,"vocab_size":1024}'
+	os.write_file(os.join_path(tmp_dir, 'config.json'), cfg_json) or { panic(err) }
+
+	st_path := os.join_path(tmp_dir, 'model.safetensors')
+	vals := [f32(1.5), -2.25, 3.75, 0.0]
+	write_minimal_safetensors(st_path, 'model.norm.weight', vals) or { panic(err) }
+
+	sf := open_safetensors_header(st_path) or {
+		assert false, 'open_safetensors_header failed: ${err}'
+		return
+	}
+	assert sf.metadata['format'] == 'pt'
+	assert 'model.norm.weight' in sf.tensors
+	meta := sf.tensors['model.norm.weight']
+	assert meta.dtype == 'F32'
+	assert meta.shape == [i64(4)]
+	assert meta.length == 16
+	assert sf.data_offset == 8 + sf.header_size
+
+	manifest := load_model_manifest(tmp_dir) or {
+		assert false, 'load_model_manifest failed: ${err}'
+		return
+	}
+	assert manifest.cfg.num_hidden_layers == 2
+	assert manifest.cfg.num_key_value_heads == 2
+	assert manifest.shards.len == 1
+	assert manifest.total_bytes == u64(os.file_size(st_path))
+	assert manifest.total_bytes == sf.data_offset + 16
+
+	idx := manifest.build_tensor_index()
+	assert 'model.norm.weight' in idx
+	loc := manifest.find_tensor('model.norm.weight') or {
+		assert false, 'find_tensor missed tensor'
+		return
+	}
+	assert loc.meta.length == 16
+
+	prefixed := manifest.find_tensors_prefix('model.norm')
+	assert prefixed.len == 1
+
+	raw := manifest.read_tensor_bytes('model.norm.weight') or {
+		assert false, 'read_tensor_bytes failed: ${err}'
+		return
+	}
+	assert raw.len == 16
+	for i, v in vals {
+		got := math.f32_from_bits(binary.little_endian_u32(raw[i * 4..i * 4 + 4]))
+		assert got == v
+	}
+}
+
+fn write_multi_tensor_safetensors(path string, names []string, sizes_f32 []int) ! {
+	mut parts := []string{cap: names.len + 1}
+	parts << '"__metadata__":{"format":"pt"}'
+	mut off := u64(0)
+	mut total_f32 := 0
+	for i, name in names {
+		blen := u64(sizes_f32[i] * 4)
+		parts << '"${name}":{"dtype":"F32","shape":[${sizes_f32[i]}],"data_offsets":[${off},${off + blen}]}'
+		off += blen
+		total_f32 += sizes_f32[i]
+	}
+	hdr := '{' + parts.join(',') + '}'
+	hdr_bytes := hdr.bytes()
+	mut f := os.create(path)!
+	defer {
+		f.close()
+	}
+	mut len_buf := []u8{len: 8}
+	binary.little_endian_put_u64(mut len_buf, u64(hdr_bytes.len))
+	f.write(len_buf)!
+	f.write(hdr_bytes)!
+	zeros := []u8{len: total_f32 * 4}
+	f.write(zeros)!
+}
+
+fn test_plan_parallel_shard_preload_alphabetical_order_with_overlay_precedence() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_loader_preload_order_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	cfg_json := '{"model_type":"qwen3","num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"hidden_size":256,"vocab_size":1024}'
+	os.write_file(os.join_path(tmp_dir, 'config.json'), cfg_json) or { panic(err) }
+
+	// a_base sorts before exl3_overlay, which sorts before z_base alphabetically.
+	// shared.weight appears in both a_base (256B) and exl3_overlay (512B);
+	// manifest.tensor_index must make exl3_overlay win without reordering shards.
+	write_multi_tensor_safetensors(os.join_path(tmp_dir, 'a_base.safetensors'), [
+		'a_only.weight',
+		'shared.weight',
+	], [64, 64]) or { panic(err) }
+	write_multi_tensor_safetensors(os.join_path(tmp_dir, 'exl3_overlay.safetensors'), [
+		'shared.weight',
+		'o_only.weight',
+	], [128, 64]) or { panic(err) }
+	write_multi_tensor_safetensors(os.join_path(tmp_dir, 'z_base.safetensors'), [
+		'z_only.weight',
+	], [64]) or { panic(err) }
+
+	manifest := load_model_manifest(tmp_dir) or { panic(err) }
+	base := unsafe { voidptr(u64(0x1000000)) }
+	plan := plan_parallel_shard_preload(manifest, base, u64(64 * 1024), false, preload_chunk_bytes) or {
+		panic(err)
+	}
+
+	assert plan.tensor_count == 4
+	assert plan.total_bytes == u64(1280)
+	assert plan.total_aligned == u64(1280)
+	// Exact alphabetical offsets: a_only (0), shared from overlay (256, 512B), o_only (768), z_only (1024).
+	assert u64(plan.tensor_ptrs['a_only.weight'] or { unsafe { nil } }) == u64(base) + 0
+	assert u64(plan.tensor_ptrs['shared.weight'] or { unsafe { nil } }) == u64(base) + 256
+	assert u64(plan.tensor_ptrs['o_only.weight'] or { unsafe { nil } }) == u64(base) + 768
+	assert u64(plan.tensor_ptrs['z_only.weight'] or { unsafe { nil } }) == u64(base) + 1024
+
+	assert plan.chunks.len == 3
+	assert os.file_name(plan.chunks[0].shard_path) == 'a_base.safetensors'
+	assert os.file_name(plan.chunks[1].shard_path) == 'exl3_overlay.safetensors'
+	assert os.file_name(plan.chunks[2].shard_path) == 'z_base.safetensors'
+	assert plan.chunks[0].slices.len == 1
+	assert plan.chunks[0].slices[0].name == 'a_only.weight'
+	assert plan.chunks[1].slices.len == 2
+	assert plan.chunks[1].slices[0].name == 'shared.weight'
+	assert plan.chunks[1].slices[0].length == u64(512)
+	assert plan.chunks[1].slices[1].name == 'o_only.weight'
+	assert plan.chunks[2].slices.len == 1
+	assert plan.chunks[2].slices[0].name == 'z_only.weight'
+
+	// Arena planner must agree byte-for-byte with preloader (plus its 4 MiB pad).
+	arena := plan_model_arenas_with_opts(manifest, 1, 128, u64(1024), 16.0, i64(128), 1.5, true, false) or {
+		panic(err)
+	}
+	mut weights_sz := u64(0)
+	for reg in arena.regions {
+		if reg.name == 'weights' {
+			weights_sz = reg.size
+			break
+		}
+	}
+	assert weights_sz == plan.total_aligned + 4 * 1024 * 1024
+}
+
+fn legacy_wk_v1_fingerprint(manifest ModelManifest, skip_embed_tokens bool) string {
+	mut shard_idxs := []int{cap: manifest.shards.len}
+	for si, s in manifest.shards {
+		if s.path != manifest.ple_path {
+			shard_idxs << si
+		}
+	}
+	shard_idxs.sort_with_compare(fn [manifest] (a &int, b &int) int {
+		pa := os.file_name(manifest.shards[*a].path)
+		pb := os.file_name(manifest.shards[*b].path)
+		if pa < pb {
+			return -1
+		}
+		if pa > pb {
+			return 1
+		}
+		return 0
+	})
+	mut h := sha256.new()
+	legacy_ver := 'v1'
+	h.write('esv-wk-${legacy_ver}|skip_embed=${skip_embed_tokens}|'.bytes()) or {}
+	for si in shard_idxs {
+		s := manifest.shards[si]
+		fsize := os.file_size(s.path)
+		mut aligned_sum := u64(0)
+		mut tcount := 0
+		for name, tm in s.tensors {
+			if tm.length == 0 {
+				continue
+			}
+			if skip_embed_tokens && is_embed_tokens_tensor(name) {
+				continue
+			}
+			aligned_sum += align_up(tm.length, 256)
+			tcount++
+		}
+		line := '${os.file_name(s.path)}:${fsize}:${s.data_offset}:${tcount}:${aligned_sum}\n'
+		h.write(line.bytes()) or {}
+	}
+	return h.sum([]).hex()
+}
+
+fn test_weight_keeper_fingerprint_v2_and_layout_sensitivity() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_loader_wk_fp_v2_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	cfg_json := '{"model_type":"qwen3","num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"hidden_size":256,"vocab_size":1024}'
+	os.write_file(os.join_path(tmp_dir, 'config.json'), cfg_json) or { panic(err) }
+
+	write_multi_tensor_safetensors(os.join_path(tmp_dir, 'a_base.safetensors'), [
+		't0.weight',
+		't1.weight',
+		'shared.weight',
+	], [64, 64, 64]) or { panic(err) }
+	write_multi_tensor_safetensors(os.join_path(tmp_dir, 'exl3_overlay.safetensors'), [
+		'shared.weight',
+	], [128]) or { panic(err) }
+
+	manifest := load_model_manifest(tmp_dir) or { panic(err) }
+	fp_base := compute_model_weight_fingerprint(manifest, false)
+	assert fp_base.len == 64
+	assert fp_base == compute_model_weight_fingerprint(manifest, false)
+	// Must differ from legacy v1 fingerprint prefix/format.
+	assert fp_base != legacy_wk_v1_fingerprint(manifest, false)
+	// Must differ when skip_embed_tokens flips.
+	assert fp_base != compute_model_weight_fingerprint(manifest, true)
+
+	// Sabotage 1: swap offsets of two equal-sized tensors in the same shard.
+	// Legacy v1 fingerprint stays IDENTICAL; v2 MUST change!
+	mut shards_swapped := manifest.shards.clone()
+	mut t_map := shards_swapped[0].tensors.clone()
+	t0 := t_map['t0.weight']
+	t1 := t_map['t1.weight']
+	t_map['t0.weight'] = TensorMeta{
+		dtype:  t0.dtype
+		shape:  t0.shape
+		offset: t1.offset
+		length: t0.length
+	}
+	t_map['t1.weight'] = TensorMeta{
+		dtype:  t1.dtype
+		shape:  t1.shape
+		offset: t0.offset
+		length: t1.length
+	}
+	shards_swapped[0] = SafetensorsFile{
+		...shards_swapped[0]
+		tensors: t_map
+	}
+	manifest_swapped := ModelManifest{
+		...manifest
+		shards: shards_swapped
+	}
+	assert legacy_wk_v1_fingerprint(manifest, false) == legacy_wk_v1_fingerprint(manifest_swapped, false)
+	assert fp_base != compute_model_weight_fingerprint(manifest_swapped, false)
+
+	// Sabotage 2: change shard filename so alphabetical shard order flips.
+	mut shards_renamed := manifest.shards.clone()
+	shards_renamed[0] = SafetensorsFile{
+		...shards_renamed[0]
+		path: os.join_path(tmp_dir, 'z_base.safetensors')
+	}
+	manifest_renamed := ModelManifest{
+		...manifest
+		shards: shards_renamed
+	}
+	assert fp_base != compute_model_weight_fingerprint(manifest_renamed, false)
+
+	// Sabotage 3: change tensor length.
+	mut shards_len := manifest.shards.clone()
+	mut t_map_len := shards_len[0].tensors.clone()
+	t_map_len['t0.weight'] = TensorMeta{
+		dtype:  t0.dtype
+		shape:  t0.shape
+		offset: t0.offset
+		length: t0.length + 256
+	}
+	shards_len[0] = SafetensorsFile{
+		...shards_len[0]
+		tensors: t_map_len
+	}
+	manifest_len := ModelManifest{
+		...manifest
+		shards: shards_len
+	}
+	assert fp_base != compute_model_weight_fingerprint(manifest_len, false)
+
+	// Sabotage 4: flip tensor_index winner for shared.weight back to a_base.
+	mut idx_alt := manifest.tensor_index.clone()
+	idx_alt['shared.weight'] = TensorLoc{
+		shard_idx:   0
+		shard_path:  manifest.shards[0].path
+		data_offset: manifest.shards[0].data_offset
+		meta:        manifest.shards[0].tensors['shared.weight']
+	}
+	manifest_alt_winner := ModelManifest{
+		...manifest
+		tensor_index: idx_alt
+	}
+	assert fp_base != compute_model_weight_fingerprint(manifest_alt_winner, false)
+}

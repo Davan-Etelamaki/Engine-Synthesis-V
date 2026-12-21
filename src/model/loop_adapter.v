@@ -236,8 +236,11 @@ pub fn new_loop_adapter_runtime(max_slots int, num_passes int, hidden_dim int, o
 		hidden_dim:      u32(if hidden_dim > 0 { hidden_dim } else { 2048 })
 		checksum_sha256: 'default'
 	}
-	mixer := new_identity_cross_pass_mixer()
+	mut mixer := new_identity_cross_pass_mixer()
+	mixer.sinkhorn_normalize(4) or {}
 	mixer.validate_stability(f32(1e-3)) or {}
+	hdr := encode_loop_adapter_sidecar_header(sc)
+	_ = parse_loop_adapter_sidecar_header(hdr) or { sc }
 	return LoopAdapterRuntime{
 		enabled:    np > 1
 		num_passes: np

@@ -1,3 +1,6 @@
+// Scope: Structured response template latching, bitmask compilation, and XML/JSON fast-forward.
+// Targets: TagDispatcher, multi-word u32 masks, FactorSpec drafting, and optional/partial XML fields.
+// Invariants: exact mask word layouts, think-block suppression, and zero duplicate parameter tags.
 module cognition
 
 import json2
@@ -84,7 +87,7 @@ fn test_midstream_json_tool_latching_and_fast_forward() {
 	mut latched := ''
 	for tok in pre_tokens {
 		out += tok
-		assert fsm.feed_bytes(tok.bytes())
+		assert fsm.feed_str(tok)
 		l := ctrl.on_text_emitted(tok)
 		if l.len > 0 {
 			latched = l
@@ -102,13 +105,13 @@ fn test_midstream_json_tool_latching_and_fast_forward() {
 	// Model generates city value across two tokens.
 	tok_a := 'San '
 	out += tok_a
-	assert fsm.feed_bytes(tok_a.bytes())
+	assert fsm.feed_str(tok_a)
 	ctrl.advance_after_model_token(tok_a)
 	assert ctrl.next_fast_forward_chunk() == ''
 
 	tok_b := 'Francisco"'
 	out += tok_b
-	assert fsm.feed_bytes(tok_b.bytes())
+	assert fsm.feed_str(tok_b)
 	ctrl.advance_after_model_token(tok_b)
 
 	// Fast-forward static const field `units`, then pause at optional boundary so `optional_note` stays accessible.
@@ -121,7 +124,7 @@ fn test_midstream_json_tool_latching_and_fast_forward() {
 	// Model chooses to emit the optional property `optional_note` and then closes `}}`.
 	opt_tok := ',"optional_note":"bring umbrella"}}'
 	out += opt_tok
-	assert fsm.feed_bytes(opt_tok.bytes())
+	assert fsm.feed_str(opt_tok)
 	ctrl.advance_after_model_token(opt_tok)
 	assert ctrl.complete
 	assert !ctrl.active
@@ -258,21 +261,21 @@ fn test_all_json_field_types_and_mask_compilation() {
 	assert ctrl.activate('typed_record')
 
 	vocab := [
-		'42',      // 0: integer
-		'3.14',    // 1: float
-		'true',    // 2: boolean
-		'false',   // 3: boolean
+		'42', // 0: integer
+		'3.14', // 1: float
+		'true', // 2: boolean
+		'false', // 3: boolean
 		'"hello"', // 4: quoted string
-		'hello',   // 5: bare word (valid inside string)
-		'"',       // 6: closing quote
-		'",',      // 7: quote + comma
-		'"}',      // 8: quote + close brace
-		',',       // 9: comma
-		'}',       // 10: close brace
+		'hello', // 5: bare word (valid inside string)
+		'"', // 6: closing quote
+		'",', // 7: quote + comma
+		'"}', // 8: quote + close brace
+		',', // 9: comma
+		'}', // 10: close brace
 		'["a","b"]', // 11: array
 		'{"k":1}', // 12: object
-		'-7',      // 13: negative int
-		'abc',     // 14: invalid scalar
+		'-7', // 13: negative int
+		'abc', // 14: invalid scalar
 	]
 	mut out := ''
 
@@ -294,7 +297,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	assert ((int_words[0] >> u32(1)) & u32(1)) == u32(0)
 
 	out += '42,'
-	assert fsm.feed_bytes('42,'.bytes())
+	assert fsm.feed_str('42,')
 	ctrl.advance_after_model_token('42,')
 
 	// 2. number field: `ratio` (comma already emitted by model)
@@ -307,7 +310,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	assert !num_mask.is_allowed(14) // 'abc' rejected
 
 	out += '3.14 '
-	assert fsm.feed_bytes('3.14 '.bytes())
+	assert fsm.feed_str('3.14 ')
 	ctrl.advance_after_model_token('3.14 ')
 
 	// 3. boolean field: `enabled`
@@ -321,7 +324,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	assert !bool_mask.is_allowed(5) // 'hello' rejected
 
 	out += 'true'
-	assert fsm.feed_bytes('true'.bytes())
+	assert fsm.feed_str('true')
 	ctrl.advance_after_model_token('true')
 
 	// 4. array field: `tags`
@@ -333,7 +336,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	assert !arr_mask.is_allowed(12) // '{"k":1}' rejected for array
 
 	out += '["a","b"]'
-	assert fsm.feed_bytes('["a","b"]'.bytes())
+	assert fsm.feed_str('["a","b"]')
 	ctrl.advance_after_model_token('["a","b"]')
 
 	// 5. object field: `meta`
@@ -345,7 +348,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	assert !obj_mask.is_allowed(11) // '["a","b"]' rejected for object
 
 	out += '{"k":1}'
-	assert fsm.feed_bytes('{"k":1}'.bytes())
+	assert fsm.feed_str('{"k":1}')
 	ctrl.advance_after_model_token('{"k":1}')
 
 	// 6. final string field: `label` — comma must be rejected after closing quote, `}` allowed!
@@ -359,7 +362,7 @@ fn test_all_json_field_types_and_mask_compilation() {
 	assert str_mask.is_allowed(8) // '"}' allowed on final field
 
 	out += 'hello"'
-	assert fsm.feed_bytes('hello"'.bytes())
+	assert fsm.feed_str('hello"')
 	ctrl.advance_after_model_token('hello"')
 
 	ff_end := try_fast_forward_template(mut ctrl, mut fsm)
@@ -454,12 +457,11 @@ fn test_qwen4_native_xml_tool_call_fast_forward() {
 
 fn test_json_mask_words_and_legacy_fast_forward() {
 	mut fsm := new_json_grammar_fsm()
-	assert try_fast_forward_json(fsm, 'city') == '{"city":'
-	assert fsm.feed_bytes('{"city":"'.bytes())
+	assert fsm.feed_str('{"city":"')
 	vocab := ['Tokyo', '"', '\n', '}', 'Paris']
-	words := compile_json_mask_words(fsm, vocab)
-	assert words.len == 1
 	mask := compile_json_mask(fsm, vocab)
+	words := mask.as_u32_words()
+	assert words.len == 1
 	assert mask.words == words
 	assert mask.is_allowed(0) // 'Tokyo'
 	assert mask.is_allowed(1) // '"'
@@ -573,7 +575,7 @@ fn test_bpe_close_brace_and_multiword_bitmask_and_sequential_tools() {
 	}
 	big_vocab << '123' // id 32 -> word[1] bit 0
 	big_vocab << 'xyz' // id 33 -> word[1] bit 1
-	big_vocab << '-9'  // id 34 -> word[1] bit 2
+	big_vocab << '-9' // id 34 -> word[1] bit 2
 
 	mut int_ctrl := new_dynamic_template_controller({
 		'num': ResponseTemplate{
@@ -852,21 +854,22 @@ fn test_xgrammar_cross_grammar_mask_cache() {
 	assert inv_ctrl.activate('invoice')
 
 	// Schema 1 (`invoice`): string -> number -> boolean (populates cache on misses).
+	vsig := compute_vocab_signature(vocab)
 	assert inv_ctrl.next_fast_forward_chunk() == '{"invoice_id":"'
 	inv_str_direct := compile_active_mask_words(&inv_ctrl, vocab)
-	inv_str_cached := compile_active_mask_words_cached(&inv_ctrl, vocab)
+	inv_str_cached := compile_active_mask_words_cached_sig(&inv_ctrl, vocab, vsig)
 	assert inv_str_cached == inv_str_direct
 
 	inv_ctrl.advance_after_model_token('INV-100"')
 	assert inv_ctrl.next_fast_forward_chunk() == ',"amount":'
 	inv_num_direct := compile_active_mask_words(&inv_ctrl, vocab)
-	inv_num_cached := compile_active_mask_words_cached(&inv_ctrl, vocab)
+	inv_num_cached := compile_active_mask_words_cached_sig(&inv_ctrl, vocab, vsig)
 	assert inv_num_cached == inv_num_direct
 
 	inv_ctrl.advance_after_model_token('19.95,')
 	assert inv_ctrl.next_fast_forward_chunk() == '"paid":'
 	inv_bool_direct := compile_active_mask_words(&inv_ctrl, vocab)
-	inv_bool_cached := compile_active_mask_words_cached(&inv_ctrl, vocab)
+	inv_bool_cached := compile_active_mask_words_cached_sig(&inv_ctrl, vocab, vsig)
 	assert inv_bool_cached == inv_bool_direct
 
 	hits_after_inv, misses_after_inv := cache.stats()
@@ -880,19 +883,19 @@ fn test_xgrammar_cross_grammar_mask_cache() {
 
 	assert tkt_ctrl.next_fast_forward_chunk() == '{"subject":"'
 	tkt_str_direct := compile_active_mask_words(&tkt_ctrl, vocab)
-	tkt_str_cached := compile_active_mask_words_cached(&tkt_ctrl, vocab)
+	tkt_str_cached := compile_active_mask_words_cached_sig(&tkt_ctrl, vocab, vsig)
 	assert tkt_str_cached == tkt_str_direct
 
 	tkt_ctrl.advance_after_model_token('login issue"')
 	assert tkt_ctrl.next_fast_forward_chunk() == ',"priority_score":'
 	tkt_num_direct := compile_active_mask_words(&tkt_ctrl, vocab)
-	tkt_num_cached := compile_active_mask_words_cached(&tkt_ctrl, vocab)
+	tkt_num_cached := compile_active_mask_words_cached_sig(&tkt_ctrl, vocab, vsig)
 	assert tkt_num_cached == tkt_num_direct
 
 	tkt_ctrl.advance_after_model_token('42,')
 	assert tkt_ctrl.next_fast_forward_chunk() == '"resolved":'
 	tkt_bool_direct := compile_active_mask_words(&tkt_ctrl, vocab)
-	tkt_bool_cached := compile_active_mask_words_cached(&tkt_ctrl, vocab)
+	tkt_bool_cached := compile_active_mask_words_cached_sig(&tkt_ctrl, vocab, vsig)
 	assert tkt_bool_cached == tkt_bool_direct
 
 	hits_after_tkt, misses_after_tkt := cache.stats()

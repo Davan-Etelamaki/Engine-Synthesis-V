@@ -9,7 +9,11 @@ export ESV_ROOT
 source "${SCRIPT_DIR}/common.sh"
 trap 'echo "[s1-val:ERR] ${BASH_SOURCE[0]}:${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
-MODEL_DIR="${ESV_MODEL_DIR:-${MODEL_DIR:-${HOME}/models/exl3/3.05bpw_uncensored_ng3}}"
+MODEL_DIR="${ESV_MODEL_DIR:-${MODEL_DIR:-}}"
+if [[ -z "${MODEL_DIR}" ]]; then
+  echo "ERROR: ESV_MODEL_DIR (or MODEL_DIR) must be set to a local model directory." >&2
+  exit 2
+fi
 PORT="${S1_PORT:-8895}"
 SERVED_NAME="${S1_SERVED_NAME:-engine-synthesis}"
 BATCH="${S1_BATCH:-6}"
@@ -454,10 +458,8 @@ jq -n \
   }' > "$OUT_JSON"
 echo "[s1-val] Report written: ${OUT_JSON}"
 
-if [[ "${ESV_SKIP_PERF_FLOOR:-0}" != "1" ]]; then
-  SUITE_KEY="s1_sm89-host_sm89"
-  if [[ "$GPU_ARCH" == "sm_120" ]]; then
-    SUITE_KEY="s1_ws_sm120"
-  fi
-  "${SCRIPT_DIR}/check_perf_regression.sh" "$SUITE_KEY" "$OUT_JSON"
+SUITE_KEY="s1_sm89-host_sm89"
+if [[ "$GPU_ARCH" == "sm_120" ]]; then
+  SUITE_KEY="s1_ws_sm120"
 fi
+"${SCRIPT_DIR}/check_perf_regression.sh" "$SUITE_KEY" "$OUT_JSON"

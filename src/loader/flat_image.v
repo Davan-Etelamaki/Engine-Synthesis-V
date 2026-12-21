@@ -15,6 +15,8 @@ import os
 fn C.open(pathname &char, flags int, mode u32) int
 fn C.close(fd int) int
 fn C.pread(fd int, buf voidptr, count u64, offset i64) i64
+fn C.pwrite(fd int, buf voidptr, count u64, offset i64) i64
+fn C.fsync(fd int) int
 fn C.posix_memalign(memptr &voidptr, alignment u64, size u64) int
 fn C.free(ptr voidptr)
 fn C.memcpy(dst voidptr, src voidptr, n u64) voidptr
@@ -107,6 +109,12 @@ pub fn write_q4bin_image(path string, inputs []Q4BinTensorInput) !Q4BinManifest 
 		if inp.name.len == 0 {
 			return error('tensor name cannot be empty')
 		}
+		if inp.name.len > 65535 {
+			return error('tensor name length exceeds u16 max (65535): ${inp.name.len}')
+		}
+		if inp.dtype.len > 65535 {
+			return error('tensor dtype length exceeds u16 max (65535): ${inp.dtype.len}')
+		}
 		if inp.name in seen {
 			return error('duplicate tensor name in .q4bin image: ${inp.name}')
 		}
@@ -142,9 +150,8 @@ pub fn write_q4bin_image(path string, inputs []Q4BinTensorInput) !Q4BinManifest 
 		entries[inp.name] = entry
 		order << inp.name
 
-		q4bin_put_u32(mut dir_bytes, u32(inp.name.len))
-		// Actually store u16 lengths for compact directory
-		dir_bytes.trim(dir_bytes.len - 2)
+		dir_bytes << u8(inp.name.len & 0xff)
+		dir_bytes << u8((inp.name.len >> 8) & 0xff)
 		dir_bytes << inp.name.bytes()
 		dir_bytes << u8(inp.dtype.len & 0xff)
 		dir_bytes << u8((inp.dtype.len >> 8) & 0xff)
@@ -158,12 +165,22 @@ pub fn write_q4bin_image(path string, inputs []Q4BinTensorInput) !Q4BinManifest 
 		q4bin_put_u32(mut dir_bytes, crc)
 
 		fp_buf << inp.name.bytes()
+		q4bin_put_u32(mut fp_buf, u32(inp.dtype.len))
+		fp_buf << inp.dtype.bytes()
+		q4bin_put_u32(mut fp_buf, u32(inp.shape.len))
+		for d in inp.shape {
+			q4bin_put_u64(mut fp_buf, u64(d))
+		}
+		q4bin_put_u64(mut fp_buf, off)
 		q4bin_put_u64(mut fp_buf, u64(inp.data.len))
 		q4bin_put_u32(mut fp_buf, crc)
 
 		cur_off = align_up(off + u64(inp.data.len), q4bin_align)
 	}
 	total_bytes := cur_off
+	if total_bytes > u64(0x7fffffff) {
+		return error('q4bin image exceeds 2 GiB - 1 limit: ${total_bytes}')
+	}
 	fp_digest := sha256.sum(fp_buf)
 	fp_hex := fp_digest.hex()
 
@@ -191,7 +208,39 @@ pub fn write_q4bin_image(path string, inputs []Q4BinTensorInput) !Q4BinManifest 
 			file_buf[off + i] = inp.data[i]
 		}
 	}
-	os.write_file_array(path, file_buf)!
+	tmp_path := '${path}.tmp'
+	mut fd := C.open(&char(tmp_path.str), C.O_WRONLY | C.O_CREAT | C.O_TRUNC, u32(0o644))
+	if fd < 0 {
+		return error('failed to open q4bin tmp file for write: ${tmp_path}')
+	}
+	mut written := 0
+	for written < file_buf.len {
+		nw := C.pwrite(fd, unsafe { voidptr(u64(file_buf.data) + u64(written)) }, u64(file_buf.len - written), i64(written))
+		if nw <= 0 {
+			_ = C.close(fd)
+			os.rm(tmp_path) or {}
+			return error('short write on q4bin tmp file ${tmp_path}: ${written}/${file_buf.len}')
+		}
+		written += int(nw)
+	}
+	fs_rc := C.fsync(fd)
+	cl_rc := C.close(fd)
+	if fs_rc != 0 {
+		os.rm(tmp_path) or {}
+		return error('fsync failed on q4bin tmp file ${tmp_path}')
+	}
+	if cl_rc != 0 {
+		os.rm(tmp_path) or {}
+		return error('close failed on q4bin tmp file ${tmp_path}')
+	}
+	os.mv(tmp_path, path)!
+	dir := os.dir(path)
+	target_dir := if dir.len > 0 { dir } else { '.' }
+	dfd := C.open(&char(target_dir.str), C.O_RDONLY | C.O_DIRECTORY, u32(0))
+	if dfd >= 0 {
+		_ = C.fsync(dfd)
+		_ = C.close(dfd)
+	}
 
 	return Q4BinManifest{
 		path:            path
@@ -264,8 +313,12 @@ pub fn open_q4bin_image(path string) !Q4BinManifest {
 		pos += 8
 		crc := binary.little_endian_u32(raw[pos..pos + 4])
 		pos += 4
-		if off % q4bin_align != 0 || off + length > total_bytes {
+		if off % q4bin_align != 0 || off < data_start || off > total_bytes
+			|| length > total_bytes - off {
 			return error('q4bin tensor ${name} misaligned or out-of-bounds (off=${off}, len=${length})')
+		}
+		if name in entries {
+			return error('duplicate tensor name in .q4bin image: ${name}')
 		}
 		entries[name] = Q4BinTensorEntry{
 			name:        name
@@ -277,6 +330,13 @@ pub fn open_q4bin_image(path string) !Q4BinManifest {
 		}
 		order << name
 		fp_buf << name.bytes()
+		q4bin_put_u32(mut fp_buf, u32(dtype.len))
+		fp_buf << dtype.bytes()
+		q4bin_put_u32(mut fp_buf, u32(shape.len))
+		for d in shape {
+			q4bin_put_u64(mut fp_buf, u64(d))
+		}
+		q4bin_put_u64(mut fp_buf, off)
 		q4bin_put_u64(mut fp_buf, length)
 		q4bin_put_u32(mut fp_buf, crc)
 	}

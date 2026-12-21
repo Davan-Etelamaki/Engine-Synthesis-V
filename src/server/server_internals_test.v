@@ -1,3 +1,6 @@
+// Scope: Server numeric primitives, response storage, embeddings parity, batch-spec lanes, and SSE coalescing.
+// Targets: softmax/LSE edge cases, f32/f64 sanitization, ResponseStore chains, bsz2/bsz4 verify, and Pixtral spans.
+// Invariants: finite outputs under extreme logits, exact cosine/L2 bounds, and clean EOF closure.
 module server
 
 import config
@@ -5,6 +8,7 @@ import json2
 import kv
 import math
 import model
+import multimodal
 import net.http
 import time
 import tokenizer
@@ -536,18 +540,22 @@ fn test_batch_spec_draft_width_sizing_and_trimming() {
 	assert compute_batch_spec_draft_width([7, 0], 64) == 0
 	assert compute_batch_spec_draft_width([5, 6, 0, 4], 64) == 0
 
-	// bsz=2: min trimming and 7-token cap
-	assert compute_batch_spec_draft_width([7, 5], 64) == 5
-	assert compute_batch_spec_draft_width([12, 9], 64) == 7
+	// bsz=2: min trimming and moe_cap=3
+	assert compute_batch_spec_draft_width([7, 2], 64) == 2
+	assert compute_batch_spec_draft_width([7, 5], 64) == 3
+	assert compute_batch_spec_draft_width([12, 9], 64) == 3
 
-	// bsz=4: min across lanes + logit-row cap trimming
-	assert compute_batch_spec_draft_width([7, 6, 7, 4], 64) == 4
-	assert compute_batch_spec_draft_width([7, 7, 7, 7], 64) == 7
-	assert compute_batch_spec_draft_width([7, 7, 7, 7], 20) == 4
+	// bsz=4: min across lanes + moe_cap=3 + logit-row cap trimming
+	assert compute_batch_spec_draft_width([7, 6, 7, 1], 64) == 1
+	assert compute_batch_spec_draft_width([7, 6, 7, 4], 64) == 3
+	assert compute_batch_spec_draft_width([7, 7, 7, 7], 64) == 3
+	assert compute_batch_spec_draft_width([7, 7, 7, 7], 20) == 3
+	assert compute_batch_spec_draft_width([7, 7, 7, 7], 8) == 1
 
-	// bsz=8: 64-row cap and 55-row vocab cap (8*6=48 <= 55)
-	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 64) == 7
-	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 55) == 5
+	// bsz=8: moe_cap=3, logit-row cap trimming (16/8-1=1), and below-minimum cap (12/8=1 -> 0)
+	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 64) == 3
+	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 55) == 3
+	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 16) == 1
 	assert compute_batch_spec_draft_width([7, 7, 7, 7, 7, 7, 7, 7], 12) == 0
 }
 
@@ -703,14 +711,14 @@ fn test_r8_w1_input_utf8_leave_out_images_and_truncation_auto() {
 	assert msgs[0].content.starts_with('ok')
 	assert !msgs[0].content.bytes().contains(u8(0xFF))
 
-	// apply_leave_out_image_eviction drops oldest image span and shifts surviving start_pos.
+	// apply_leave_out_image_eviction_with_start drops oldest image span and shifts surviving start_pos.
 	// Layout: [1, 2, v_start(100), img0(101,102,103), v_end(104), 3, v_start(100), img1(201,202,203), v_end(104), 4]
 	toks := [u32(1), 2, 100, 101, 102, 103, 104, 3, 100, 201, 202, 203, 104, 4]
 	spans := [
 		model.ImageEmbedSpan{ start_pos: 3, num_tokens: 3, img_hash: 11 },
 		model.ImageEmbedSpan{ start_pos: 9, num_tokens: 3, img_hash: 22 },
 	]
-	new_toks, new_spans := apply_leave_out_image_eviction(toks, spans, 0, 10)
+	new_toks, new_spans := apply_leave_out_image_eviction_with_start(toks, spans, 0, 10, true)
 	assert new_spans.len == 1
 	assert new_spans[0].img_hash == 22
 	assert new_spans[0].start_pos == 4 // shifted down by 5 tokens of evicted span 0
@@ -749,9 +757,8 @@ fn test_r19_w1_responses_sse_delta_coalescing() {
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, 'think1')
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, 'think2')
 	mut evs := drain()
-	assert evs.len == 6
+	assert evs.len == 3
 	assert evs[0].starts_with('response.reasoning_summary_text.delta|')
-	assert evs[1].starts_with('response.reasoning_text.delta|')
 	assert evs[0].contains('"delta":"think0"')
 
 	// 2. Rapid subsequent reasoning deltas coalesce (<33ms, <256B).
@@ -764,19 +771,19 @@ fn test_r19_w1_responses_sse_delta_coalescing() {
 	st.coal_last_ns -= 35_000_000
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' d')
 	evs = drain()
-	assert evs.len == 2
+	assert evs.len == 1
+	assert evs[0].starts_with('response.reasoning_summary_text.delta|')
 	assert evs[0].contains('"delta":" a b c d"')
-	assert evs[1].contains('"delta":" a b c d"')
 
 	// 4. Phase transition (reasoning -> content) flushes buffered reasoning before emitting first content token immediately.
 	assert st.emit_delta(send_ev, 'reasoning', 'rs_1', 0, ' tail')
 	assert drain().len == 0 // buffered
 	assert st.emit_delta(send_ev, 'content', 'msg_1', 1, 'Hi')
 	evs = drain()
-	assert evs.len == 3 // +2 reasoning flush, +1 immediate content first token
+	assert evs.len == 2 // +1 reasoning flush, +1 immediate content first token
 	assert evs[0].contains('"delta":" tail"')
-	assert evs[2].starts_with('response.output_text.delta|')
-	assert evs[2].contains('"delta":"Hi"')
+	assert evs[1].starts_with('response.output_text.delta|')
+	assert evs[1].contains('"delta":"Hi"')
 
 	// Finish 3-delta content warmup, then verify 256-byte threshold flushes rapid content deltas.
 	assert st.emit_delta(send_ev, 'content', 'msg_1', 1, '!')
@@ -805,4 +812,71 @@ fn test_r19_w1_responses_sse_delta_coalescing() {
 	assert evs[0].starts_with('response.function_call_arguments.delta|')
 	assert evs[0].contains('v1')
 	assert evs[1].starts_with('response.function_call_arguments.done|')
+}
+
+fn test_build_image_tokens_and_spans_pixtral_breaks() {
+	// 3x4 merged image grid (raw 6x8, merge=2, num_tokens=12, hidden=2).
+	mut embeds := []u16{len: 12 * 2}
+	for i := 0; i < embeds.len; i++ {
+		embeds[i] = u16(100 + i)
+	}
+	enc := multimodal.EncodedImageTokens{
+		embeds_f16:  embeds
+		num_tokens:  12
+		hidden_size: 2
+		grid_t:      1
+		grid_h:      6
+		grid_w:      8
+		img_hash:    u64(0x123456789ABCDEF0)
+	}
+	all_syn := multimodal.image_synthetic_token_ids(enc.img_hash, enc.num_tokens)
+
+	// 1. Pixtral multi-row: no v_start (0), 3 row spans separated by 2x IMG_BREAK(12), ending with IMG_END(13).
+	base_pos := 7
+	ids, spans := build_image_tokens_and_spans(enc, 0, 13, 2, true, 12, base_pos)
+	assert ids.len == 15 // 12 image tokens + 2 row breaks + 1 image end
+	assert ids[0] == all_syn[0]
+	assert ids[4] == 12
+	assert ids[9] == 12
+	assert ids[14] == 13
+	assert spans.len == 3
+	for r := 0; r < 3; r++ {
+		assert spans[r].start_pos == base_pos + r * 5
+		assert spans[r].num_tokens == 4
+		assert spans[r].grid_t == 1
+		assert spans[r].grid_h == 1
+		assert spans[r].grid_w == 4
+		assert spans[r].embeds_f16 == embeds[r * 8..(r + 1) * 8]
+		assert ids[r * 5..r * 5 + 4] == all_syn[r * 4..(r + 1) * 4]
+	}
+
+	// 2. Pixtral single-row (raw 2x8, merge=2 -> 1x4): 0 row breaks, 1 span, ending with IMG_END(13).
+	enc_1r := multimodal.EncodedImageTokens{
+		embeds_f16:  embeds[..8].clone()
+		num_tokens:  4
+		hidden_size: 2
+		grid_t:      1
+		grid_h:      2
+		grid_w:      8
+		img_hash:    u64(0xCAFEBABE)
+	}
+	ids1, spans1 := build_image_tokens_and_spans(enc_1r, 0, 13, 2, true, 12, 3)
+	assert ids1.len == 5 // 4 image tokens + 1 image end
+	assert ids1[4] == 13
+	assert !ids1.contains(u32(12))
+	assert spans1.len == 1
+	assert spans1[0].start_pos == 3
+	assert spans1[0].grid_h == 1
+	assert spans1[0].grid_w == 4
+
+	// 3. Qwen3-VL (is_pixtral=false): leading v_start, single full-grid span, 0 breaks, trailing v_end.
+	qids, qspans := build_image_tokens_and_spans(enc, 248053, 248054, 2, false, 0, 5)
+	assert qids.len == 14 // v_start + 12 + v_end
+	assert qids[0] == 248053
+	assert qids[13] == 248054
+	assert qspans.len == 1
+	assert qspans[0].start_pos == 6
+	assert qspans[0].num_tokens == 12
+	assert qspans[0].grid_h == 3
+	assert qspans[0].grid_w == 4
 }

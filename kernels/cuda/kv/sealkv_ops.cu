@@ -1,4 +1,7 @@
 #include "sealkv_common.cuh"
+#include "common/es_nvfp4_4over6.cuh"
+
+extern "C" int es_get_nvfp4_4over6_enabled(void);
 
 namespace {
 
@@ -15,7 +18,8 @@ __global__ __launch_bounds__(128) void sealkv_seal_kernel(
     int32_t page_size,
     int32_t num_kv_heads,
     int32_t head_dim,
-    half* __restrict__ k_std = nullptr)
+    half* __restrict__ k_std = nullptr,
+    int use_4over6 = 1)
 {
     int blocks_per_head = head_dim >> 4;
     int pairs_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
@@ -87,10 +91,10 @@ __global__ __launch_bounds__(128) void sealkv_seal_kernel(
                 kamax = fmaxf(kamax, fabsf(kv[e]));
                 vamax = fmaxf(vamax, fabsf(vv[e]));
             }
-            __nv_fp8_e4m3 ks = __nv_fp8_e4m3(fminf(kamax / 6.0f, 448.0f));
-            __nv_fp8_e4m3 vs = __nv_fp8_e4m3(fminf(vamax / 6.0f, 448.0f));
-            float kden = (float)ks == 0.0f ? 1.0f : (float)ks;
-            float vden = (float)vs == 0.0f ? 1.0f : (float)vs;
+            __nv_fp8_e4m3 ks, vs;
+            uint8_t kpk[8], vpk[8];
+            es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
+            es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
             int64_t sc_off = ((int64_t)pid * page_size + t) * (num_kv_heads * blocks_per_head) + h * blocks_per_head + d_blk;
             k_scales[sc_off] = ks;
@@ -99,8 +103,8 @@ __global__ __launch_bounds__(128) void sealkv_seal_kernel(
             int64_t pk_off = ((int64_t)pid * page_size + t) * (num_kv_heads * (head_dim / 2)) + h * (head_dim / 2) + d_blk * 8;
             #pragma unroll
             for (int b = 0; b < 8; ++b) {
-                k_nvfp4[pk_off + b] = quant_e2m1x2(kv[2 * b] / kden, kv[2 * b + 1] / kden);
-                v_nvfp4[pk_off + b] = quant_e2m1x2(vv[2 * b] / vden, vv[2 * b + 1] / vden);
+                k_nvfp4[pk_off + b] = kpk[b];
+                v_nvfp4[pk_off + b] = vpk[b];
             }
         }
     }
@@ -366,7 +370,8 @@ es_status_t es_sealkv_seal_page_kvarn(
         (const half*)sealkv_fp16, page_fp16_slot,
         (uint8_t*)k_nvfp4, (__nv_fp8_e4m3*)k_scales_e4m3, (half*)k_mean_fp16,
         (uint8_t*)v_nvfp4, (__nv_fp8_e4m3*)v_scales_e4m3,
-        d_page_ids, num_pages, page_size, num_kv_heads, head_dim, (half*)k_std_fp16);
+        d_page_ids, num_pages, page_size, num_kv_heads, head_dim, (half*)k_std_fp16,
+        es_get_nvfp4_4over6_enabled());
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
@@ -493,5 +498,126 @@ es_status_t es_nvfp4_dequant_kv_layer_f16_kvarn(
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
+}  // extern "C"
+
+namespace {
+
+__global__ void qsa_repool_nvfp4_f16_kernel(
+    const uint8_t* __restrict__ k_nvfp4,
+    const __nv_fp8_e4m3* __restrict__ k_scales,
+    const half* __restrict__ k_mean,
+    const half* __restrict__ sealkv_fp16,
+    const int32_t* __restrict__ page_fp16_slot,
+    const int32_t* __restrict__ d_block_table,
+    half* __restrict__ k_pooled_minmax,
+    int32_t slot,
+    int32_t seq_len,
+    int32_t max_blocks,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t page_size)
+{
+    sealkv_pdl_wait();
+    constexpr int QSA_POOL_DIM = 64;
+    const int blk = (int)blockIdx.x;
+    const int c = (int)threadIdx.x;
+    if (c < QSA_POOL_DIM && slot >= 0 && blk < max_blocks) {
+        const int64_t page_base = ((int64_t)slot * max_blocks + blk) * (2 * QSA_POOL_DIM);
+        const int phys = d_block_table[blk];
+        int tok_end = seq_len - blk * page_size;
+        if (tok_end > page_size) tok_end = page_size;
+        int per_h = QSA_POOL_DIM / num_kv_heads;
+        if (per_h < 1) per_h = 1;
+        int d_step = head_dim / per_h;
+        if (d_step < 1) d_step = 1;
+        const int h = c / per_h;
+        const int j = c - h * per_h;
+        const int dim_idx = j * d_step;
+        const bool valid = (phys >= 0 && tok_end > 0 && h < num_kv_heads && dim_idx < head_dim);
+        if (!valid) {
+            const half z = __ushort_as_half(0);
+            k_pooled_minmax[page_base + c] = z;
+            k_pooled_minmax[page_base + QSA_POOL_DIM + c] = z;
+        } else {
+            const int fp16_slot = (sealkv_fp16 != nullptr && page_fp16_slot != nullptr)
+                ? page_fp16_slot[phys] : -1;
+            const int pairs_per_head = head_dim / 2;
+            const int blocks_per_head = head_dim / 16;
+            const int pr = dim_idx >> 1;
+            const int is_hi = dim_idx & 1;
+            const float km = (k_mean != nullptr)
+                ? __half2float(k_mean[((int64_t)phys * num_kv_heads + h) * head_dim + dim_idx])
+                : 0.0f;
+            const int64_t fp16_stride = (int64_t)page_size * num_kv_heads * head_dim;
+            float cur_min = 0.0f;
+            float cur_max = 0.0f;
+            for (int t = 0; t < tok_end; ++t) {
+                float kv;
+                if (fp16_slot >= 0) {
+                    const int64_t tok_off = ((int64_t)t * num_kv_heads + h) * head_dim + dim_idx;
+                    kv = __half2float(sealkv_fp16[((int64_t)fp16_slot * 2) * fp16_stride + tok_off]);
+                } else {
+                    const int64_t pk_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * pairs_per_head)
+                                         + (int64_t)h * pairs_per_head + pr;
+                    const int64_t sc_off = ((int64_t)phys * page_size + t) * ((int64_t)num_kv_heads * blocks_per_head)
+                                         + (int64_t)h * blocks_per_head + (pr >> 3);
+                    const half2 kd = decode_e2m1x2(k_nvfp4[pk_off]);
+                    const float s_k = (float)k_scales[sc_off];
+                    kv = __half2float(is_hi ? kd.y : kd.x) * s_k + km;
+                }
+                if (t == 0) {
+                    cur_min = kv;
+                    cur_max = kv;
+                } else {
+                    cur_min = fminf(cur_min, kv);
+                    cur_max = fmaxf(cur_max, kv);
+                }
+            }
+            k_pooled_minmax[page_base + c] = __float2half_rn(cur_min);
+            k_pooled_minmax[page_base + QSA_POOL_DIM + c] = __float2half_rn(cur_max);
+        }
+    }
+    sealkv_pdl_trigger();
+}
+
+}  // namespace
+
+extern "C" {
+
+es_status_t es_qsa_repool_nvfp4_f16(
+    const void* k_nvfp4,
+    const void* k_scales_e4m3,
+    const void* k_mean_fp16,
+    const void* sealkv_fp16,
+    const int32_t* page_fp16_slot,
+    const int32_t* d_block_table,
+    void* k_pooled_minmax,
+    int32_t slot,
+    int32_t seq_len,
+    int32_t max_blocks,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t page_size,
+    es_stream_t stream)
+{
+    if (!k_nvfp4 || !k_scales_e4m3 || !d_block_table || !k_pooled_minmax ||
+        slot < 0 || max_blocks <= 0 || num_kv_heads <= 0 || head_dim <= 0 ||
+        (head_dim % 16) != 0 || page_size <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (seq_len <= 0) return ES_OK;
+    int n_pages = (seq_len + page_size - 1) / page_size;
+    if (n_pages > max_blocks) n_pages = max_blocks;
+    if (n_pages <= 0) return ES_OK;
+    dim3 grid((unsigned)n_pages, 1u, 1u);
+    dim3 block(64u, 1u, 1u);
+    cudaError_t err = sealkv_launch_pdl(
+        qsa_repool_nvfp4_f16_kernel, grid, block, 0, (cudaStream_t)stream,
+        (const uint8_t*)k_nvfp4, (const __nv_fp8_e4m3*)k_scales_e4m3,
+        (const half*)k_mean_fp16, (const half*)sealkv_fp16,
+        page_fp16_slot, d_block_table, (half*)k_pooled_minmax,
+        slot, seq_len, max_blocks, num_kv_heads, head_dim, page_size);
+    return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+}
 
 }  // extern "C"

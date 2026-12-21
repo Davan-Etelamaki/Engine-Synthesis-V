@@ -23,8 +23,6 @@ module scheduler
 // String indexing convention in this V build: `s[i]` and `a..b` ranges are
 // BYTES; `s[i..j]` is runes. All slicing below is byte-ranged.
 
-import json2
-
 // StopClipper holds per-job text state for stop-string matching across
 // step-boundary frames. feed() returns the text safe to emit now; held
 // tail is re-prepended on the next feed (it may complete a stop string).
@@ -277,21 +275,4 @@ pub fn (mut d StreamDecoder) on_step(o StepOutput, detok fn (toks []u32) string)
 		raw_new_tokens: o.new_tokens
 		error_msg:      o.error_msg
 	}
-}
-
-// sse_frame renders one FrameOut as an OpenAI chat.completion.chunk SSE
-// frame body (delta.content only; role frame and usage frame stay in the
-// handler, which owns request metadata). x-esv-step-index is the HTTP
-// header the handler sets from step_index — SSE itself carries the number
-// in the frame comment line for client-side ordering checks.
-fn (f &FrameOut) sse_frame(req_id string, model string, created i64) string {
-	mut fr := ': esv-step ${f.step_index}\n'
-	fr += 'data: {"id":${jstr_escape(req_id)},"object":"chat.completion.chunk","created":${created},"model":${jstr_escape(model)},"choices":[{"index":0,"delta":{"content":${jstr_escape(f.content)}},"finish_reason":${if f.finished { jstr_escape(f.finish_reason) } else { 'null' }}}]}\n\n'
-	return fr
-}
-
-fn jstr_escape(s string) string {
-	// Same semantics as http.v jstr (json2.encode) — kept local so the
-	// scheduler module does not depend on the server package.
-	return json2.encode(s)
 }

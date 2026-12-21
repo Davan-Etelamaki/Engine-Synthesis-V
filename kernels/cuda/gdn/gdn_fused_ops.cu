@@ -1,4 +1,5 @@
 #include "gdn_common.cuh"
+#include "../common/es_pdl.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -324,7 +325,7 @@ __global__ void gdn_per_key_channel_decay_pdl_f32_kernel(
     int Dk,
     int Dv)
 {
-    gdn_pdl_wait();
+    es_internal::es_pdl_wait();
     const int h = (int)blockIdx.x;
     const int dv = (int)blockIdx.y;
     const int dk = (int)threadIdx.x;

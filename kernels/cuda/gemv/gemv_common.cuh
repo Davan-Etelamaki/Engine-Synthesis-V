@@ -25,7 +25,7 @@ size_t get_recon_f16_max_bytes();
 half* get_recon_f16_scratch(size_t need_bytes, cudaStream_t s);
 half* get_aux_f16_scratch(int slot, size_t need_bytes, cudaStream_t s);
 void* get_fp8_x_scratch(size_t need_bytes, cudaStream_t s);
-uint32_t* get_fp8_scale_buf();
+uint32_t* get_fp8_scale_buf(cudaStream_t s);
 bool device_supports_fp8_prefill();
 bool run_cublaslt_fp8_matmul(
     const void* w_fp8_nk,
@@ -37,10 +37,11 @@ bool run_cublaslt_fp8_matmul(
     int32_t k_dim,
     int32_t n_dim,
     cudaStream_t stream);
-half* get_had_x_scratch();
-float* get_exl3_splitk_buf();
-int32_t* get_exl3_splitk_done();
+half* get_had_x_scratch(cudaStream_t s);
+float* get_exl3_splitk_buf(cudaStream_t s);
+int32_t* get_exl3_splitk_done(cudaStream_t s);
 float* get_dense_splitk_f32();
+bool get_lm_argmax_bufs_stream(cudaStream_t s, float** out_vals, int32_t** out_idxs);
 bool get_lm_argmax_bufs(float** out_vals, int32_t** out_idxs);
 
 cudaError_t es_exl3_launch_had128(
@@ -589,6 +590,69 @@ __device__ __forceinline__ void es_unpack4_3bpw(
     uint32_t t2b = __shfl_sync(0xffffffffu, r2, s2);
     w2 = (lane < 16) ? t2a : t2b;
     w3 = __shfl_sync(0xffffffffu, r2, (lane + 8) & 31);
+}
+
+// Zero-shuffle per-lane EXL3 tile decode helpers (bits in {3, 4, 5, 6}):
+// Each lane loads only the 2 or 3 u32 words spanning its 8 values (0 __shfl_sync, 0 SMEM).
+template <int bits>
+__host__ __device__ constexpr int es_lw() {
+    return (bits <= 4) ? 2 : 3;
+}
+
+template <int bits>
+__device__ __forceinline__ void es_lane_start(int lane, int& word, int& offset) {
+    constexpr int TW = 8 * bits;
+    const int first = 8 * lane * bits + bits - 16 + 256 * bits;
+    const int w = first >> 5;
+    word = (w >= TW) ? (w - TW) : w;
+    offset = first & 31;
+}
+
+template <int bits, int cb>
+__device__ __forceinline__ void es_decode_lane_z(
+    const uint32_t (&w)[es_lw<bits>()], int lane, half2 f0[2], half2 f1[2])
+{
+    if constexpr (bits == 3) {
+        const uint32_t a = w[0];
+        const uint32_t b = w[1];
+        const int s2 = ((lane + 1) & 3) << 3;
+        const uint32_t lo = __funnelshift_r(b, a, s2);
+        const uint32_t hi = a >> s2;
+        uint32_t mid;
+        ES_FSHF_IMM(mid, lo, hi, 12);
+        const uint32_t w7 = lo & 0xffffu;
+        uint32_t w6, w5, w4, w2, w1, w0;
+        ES_BFE16_IMM(w6, lo, 3);
+        f1[1] = es_decode_3inst_2<cb>(w6, w7);
+        ES_BFE16_IMM(w5, lo, 6);
+        ES_BFE16_IMM(w4, lo, 9);
+        f1[0] = es_decode_3inst_2<cb>(w4, w5);
+        const uint32_t w3 = mid & 0xffffu;
+        ES_BFE16_IMM(w2, mid, 3);
+        f0[1] = es_decode_3inst_2<cb>(w2, w3);
+        ES_BFE16_IMM(w1, mid, 6);
+        ES_BFE16_IMM(w0, mid, 9);
+        f0[0] = es_decode_3inst_2<cb>(w0, w1);
+    } else if constexpr (bits == 4) {
+        const uint32_t a = w[0];
+        const uint32_t b = w[1];
+        uint32_t s, w0, w1, w2, w3, w4, w5, w6, w7;
+        ES_FSHF_IMM(s, b, a, 20);
+        w7 = b & 0xffffu;
+        ES_BFE16_IMM(w6, b, 4); ES_BFE16_IMM(w5, b, 8); ES_BFE16_IMM(w4, b, 12); ES_BFE16_IMM(w3, b, 16);
+        w2 = s & 0xffffu;
+        ES_BFE16_IMM(w1, s, 4); ES_BFE16_IMM(w0, s, 8);
+        f0[0] = es_decode_3inst_2<cb>(w0, w1);
+        f0[1] = es_decode_3inst_2<cb>(w2, w3);
+        f1[0] = es_decode_3inst_2<cb>(w4, w5);
+        f1[1] = es_decode_3inst_2<cb>(w6, w7);
+    } else if constexpr (bits == 5) {
+        const int r = (8 * lane + 21) & 31;
+        es_dq5_from_words<cb>(w[0], w[1], w[2], r, f0, f1);
+    } else if constexpr (bits == 6) {
+        const int r = (lane & 1) ? 6 : 22;
+        es_dq6_from_words<cb>(w[0], w[1], w[2], r, f0, f1);
+    }
 }
 
 // Fast warp-cooperative decode kernel for rows <= 4:

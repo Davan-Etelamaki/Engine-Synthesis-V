@@ -1,3 +1,6 @@
+// Scope: Hierarchical KV retrieval profiling, clustering, pooling, and fused readout parity.
+// Targets: FPS k-means, control-plane pinning, TSP GDN guard, HS cache restore, RecGen ring, and fused GEMV.
+// Invariants: exact needle-cluster isolation and parity against unfused step-by-step reference math.
 module main
 
 import draft

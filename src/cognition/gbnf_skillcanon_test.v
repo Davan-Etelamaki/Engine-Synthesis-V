@@ -1,3 +1,6 @@
+// Scope: GBNF grammar compilation, tool canonicalization, and host memory planning integration.
+// Targets: JSON key-value bitmasks, arithmetic/quantifier grammar rules, SkillCanon, and planner sizing.
+// Invariants: exact character-class masks, error rejection on malformed syntax, and canonical tool schemas.
 module cognition
 
 import planner

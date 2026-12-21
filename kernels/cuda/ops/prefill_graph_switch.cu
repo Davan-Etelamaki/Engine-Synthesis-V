@@ -9,30 +9,36 @@ namespace {
 
 std::atomic<int> g_deterministic_mode{0};
 
-__global__ void spec_select_bucket_dev_kernel(
+__global__ __launch_bounds__(32) void spec_select_bucket_dev_kernel(
     int* __restrict__ out_bucket,
     const float* __restrict__ draft_conf,
     int max_draft,
     float thresh)
 {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (blockIdx.x != 0) return;
+    const int lane = (int)threadIdx.x;
 
     int k_conf = 0;
-    for (int i = 0; i < max_draft; ++i) {
-        if (draft_conf[i] >= thresh) {
-            ++k_conf;
-        } else {
+    for (int base = 0; base < max_draft; base += 32) {
+        const int i = base + lane;
+        const bool ok = (i < max_draft) && (draft_conf[i] >= thresh);
+        const unsigned int fail_mask = __ballot_sync(0xFFFFFFFFu, !ok);
+        if (fail_mask != 0u) {
+            k_conf = base + (__ffs(static_cast<int>(fail_mask)) - 1);
             break;
         }
+        k_conf = base + 32;
     }
 
-    int bucket = 2;
-    if (k_conf >= 8 && max_draft >= 8) {
-        bucket = 8;
-    } else if (k_conf >= 4 && max_draft >= 4) {
-        bucket = 4;
+    if (lane == 0) {
+        int bucket = 2;
+        if (k_conf >= 8 && max_draft >= 8) {
+            bucket = 8;
+        } else if (k_conf >= 4 && max_draft >= 4) {
+            bucket = 4;
+        }
+        *out_bucket = bucket;
     }
-    *out_bucket = bucket;
 }
 
 __global__ void gdn_fold_bg_copy_kernel(
@@ -81,7 +87,7 @@ int es_spec_select_bucket_dev(
         return ES_ERR_INVALID_ARG;
     }
 
-    spec_select_bucket_dev_kernel<<<1u, 1u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+    spec_select_bucket_dev_kernel<<<1u, 32u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         out_bucket,
         draft_conf,
         max_draft,

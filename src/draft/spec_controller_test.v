@@ -1,3 +1,6 @@
+// Scope: Speculative controller hysteresis, sticky replay follow, and staircut tree merging.
+// Targets: SpecController Schmitt trigger, probe budget, sticky follow bursts up to 1023, and template reset.
+// Invariants: high acceptance stays armed, low acceptance probes boundedly, and relock survives appends.
 module draft
 
 fn test_spec_controller_high_accept_stays_armed() {
@@ -75,8 +78,13 @@ fn test_spec_controller_lookup_burst_and_plain_only() {
 	assert !sc.spec_armed
 	dec_l := sc.recommend(1, true, 24)
 	assert dec_l.policy == .lookup
-	assert dec_l.draft_width == 24
+	assert dec_l.draft_width == 8
 	assert dec_l.expected_tok_per_ms > (1.0 / sc.base_decode_ms)
+
+	mut sc_wide := new_spec_controller(128, false, true)
+	dec_w := sc_wide.recommend(1, true, 100)
+	assert dec_w.policy == .lookup
+	assert dec_w.draft_width == 63
 
 	// No drafters and no lookup match -> .plain.
 	mut sc_none := new_spec_controller(8, false, false)

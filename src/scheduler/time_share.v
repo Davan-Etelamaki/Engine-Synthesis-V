@@ -51,8 +51,9 @@ pub fn (mut p TimeSharePolicy) record_step(prefill_ns i64, decode_ns i64) {
 	if p.decode_debt_ns > cap {
 		p.decode_debt_ns = cap
 	}
-	if p.decode_debt_ns < -cap {
-		p.decode_debt_ns = -cap
+	neg_floor := if cap < i64(20_000_000) { -cap } else { i64(-20_000_000) }
+	if p.decode_debt_ns < neg_floor {
+		p.decode_debt_ns = neg_floor
 	}
 	if pf > 0 && dc == 0 && p.holds_chain {
 		p.preemption_debt += pf

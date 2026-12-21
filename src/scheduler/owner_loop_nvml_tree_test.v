@@ -1,3 +1,6 @@
+// Scope: Scheduler owner-loop NVML sampling, tree-draft routing, command expiry, and idempotent lifecycle.
+// Targets: cached non-blocking NVML read, winning branch emission, expired command rejection, and cancel/retire.
+// Invariants: no blocking GPU poll on owner loop and repeated cancel/preempt/retire calls remain safe.
 module scheduler
 
 import config
@@ -115,4 +118,111 @@ fn test_scheduler_forwards_tree_draft_parents_and_emits_winning_branch() {
 	assert probe.seen_parents[0].len == 0
 	assert probe.seen_parents[1] == [i32(0), 0, 1, 2]
 	assert out1[0].new_tokens == [u32(201), 301, 400]
+}
+
+fn test_owner_loop_message_expiration_rejects_expired_cmds() {
+	mut pt := kv.new_page_table(16, 16, false, false)
+	mut st := draft.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{ max_batch_size: 4 })
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	mut ol := new_owner_loop(&sched, .serial)
+
+	now_ms := time.now().unix_milli()
+	assert !is_cmd_expired(&OwnerCmd{ kind: .submit, deadline_ms: 0 })
+	assert !is_cmd_expired(&OwnerCmd{ kind: .submit, deadline_ms: now_ms + 60_000 })
+	assert is_cmd_expired(&OwnerCmd{ kind: .submit, deadline_ms: now_ms - 1 })
+
+	// Expired .submit must reject before KV reservation or admission
+	ack := chan int{cap: 1}
+	slot := chan chan StepOutput{cap: 1}
+	ol.handle_cmd(OwnerCmd{
+		kind:        .submit
+		req:         SubmitReq{ prompt_tokens: [u32(1), 2], max_new_tokens: 4 }
+		ack:         ack
+		out_slot:    slot
+		deadline_ms: now_ms - 10
+	})
+	mut got_slot := true
+	_ = <-slot or { got_slot = false }
+	assert !got_slot
+	ack_val := <-ack
+	assert ack_val == -1
+	assert ol.pending.len == 0
+	assert ol.waiting.len == 0
+	assert ol.outs.len == 0
+	assert sched.jobs.len == 0
+
+	// Expired .barrier must not run work and must signal done=false
+	mut ran := false
+	done := chan bool{cap: 1}
+	ol.handle_cmd(OwnerCmd{
+		kind:        .barrier
+		work:        fn [mut ran] () {
+			ran = true
+		}
+		done:        done
+		deadline_ms: now_ms - 10
+	})
+	assert !ran
+	done_val := <-done
+	assert !done_val
+
+	// Expired .control_job must return ok=false without executing
+	res_ch := chan ControlJobResult{cap: 1}
+	ol.handle_cmd(OwnerCmd{
+		kind:        .control_job
+		ctrl_job:    ControlJob{ kind: .hibernate }
+		ctrl_result: res_ch
+		deadline_ms: now_ms - 10
+	})
+	res := <-res_ch
+	assert !res.ok
+	assert res.detail == 'expired'
+	assert ol.control_jobs_executed() == 0
+}
+
+struct RetireProbe {
+mut:
+	calls int
+}
+
+fn test_owner_loop_idempotent_cancel_preempt_retire() {
+	mut pt := kv.new_page_table(16, 16, false, false)
+	mut st := draft.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{ max_batch_size: 4 })
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	mut ol := new_owner_loop(&sched, .serial)
+
+	mut probe := &RetireProbe{}
+	ol.set_on_retire(fn [mut probe] (jid int) {
+		_ = jid
+		probe.calls++
+	})
+
+	ack := chan int{cap: 1}
+	slot := chan chan StepOutput{cap: 1}
+	ol.handle_cmd(OwnerCmd{
+		kind:     .submit
+		req:      SubmitReq{ prompt_tokens: [u32(1), 2, 3], max_new_tokens: 4 }
+		ack:      ack
+		out_slot: slot
+	})
+	_ = <-slot
+	jid := <-ack
+	assert jid >= 0
+	assert jid in ol.pending
+	assert jid in ol.outs
+
+	// Duplicate cancel + duplicate retire + preempt after cancel must be strictly idempotent
+	ol.handle_cmd(OwnerCmd{ kind: .cancel, job_id: jid })
+	ol.handle_cmd(OwnerCmd{ kind: .cancel, job_id: jid })
+	ol.retire_job_channel(jid)
+	ol.handle_cmd(OwnerCmd{ kind: .preempt, job_id: jid })
+
+	assert probe.calls == 1
+	assert jid !in ol.pending
+	assert jid !in ol.outs
+	assert jid !in ol.waiting
+	assert ol.retired_jobs[jid]
+	assert sched.jobs.len == 0
 }

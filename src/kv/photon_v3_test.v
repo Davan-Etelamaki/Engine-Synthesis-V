@@ -1,3 +1,6 @@
+// Scope: PHOTON v3 prefill compression planning and guest-mode spill capacity enforcement.
+// Targets: plan_photon_v3_prefill across pinned/middle/tail regions and guest-mode 90 MiB spill store.
+// Invariants: exact prefix/tail preservation, 8x middle alignment, duplicate rejection, and byte-exact restore.
 module kv
 
 fn test_plan_photon_v3_prefill_disabled_and_short() {

@@ -81,24 +81,6 @@ int es_moe_expdec_smem_f16(
     return ES_ERR_UNSUPPORTED;
 }
 
-int es_moe_reduce_gated_shared_f16(
-    void* out_f16,
-    const void* routed_f16,
-    const float* weights_f32,
-    const void* shared_f16,
-    const void* shared_gate_f16,
-    int rows,
-    int top_k,
-    int dim,
-    int deterministic,
-    void* stream)
-{
-    (void)out_f16; (void)routed_f16; (void)weights_f32;
-    (void)shared_f16; (void)shared_gate_f16;
-    (void)rows; (void)top_k; (void)dim; (void)deterministic; (void)stream;
-    return ES_ERR_UNSUPPORTED;
-}
-
 int es_moe_share_redirect_ids(
     int* expert_ids,
     float* expert_weights,

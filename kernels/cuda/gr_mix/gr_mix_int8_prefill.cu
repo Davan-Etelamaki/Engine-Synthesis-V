@@ -1,6 +1,14 @@
 #include "gr_mix_common.cuh"
+#include "../common/es_pdl.cuh"
 
 namespace {
+
+constexpr float GRMIX_PRE_LOG2E = 1.4426950408889634f;
+__device__ __forceinline__ float grmix_pre_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 __global__ __launch_bounds__(128) void gr_norm_quant_int8_kernel(
     const float* __restrict__ streams_f32,
@@ -14,6 +22,7 @@ __global__ __launch_bounds__(128) void gr_norm_quant_int8_kernel(
     int32_t k_pad,
     int32_t num_groups)
 {
+    es_internal::es_pdl_wait();
     extern __shared__ float smem[];
     float* sh_rmr = smem;
     float* sh_warps = smem + hc_mult;
@@ -84,7 +93,7 @@ __global__ __launch_bounds__(128) void gr_norm_quant_int8_kernel(
         amax = gr_warp_max(amax);
         half sc_h = __float2half_rn(amax * (1.0f / 127.0f));
         float sc_f = __half2float(sc_h);
-        float inv_sc = (sc_f > 0.0f) ? (1.0f / sc_f) : 0.0f;
+        float inv_sc = (sc_f > 0.0f) ? __fdividef(1.0f, sc_f) : 0.0f;
         if (lane == 0) {
             dst_sc[g] = sc_h;
         }
@@ -163,11 +172,11 @@ __global__ __launch_bounds__(128) void gr_mix_down_int8_general_kernel(
     if (lane == 0) {
         float scaled = f_acc * inv_hc;
         if (j < lowrank) {
-            float t_val = scaled / (1.0f + expf(-scaled));
+            float t_val = __fdividef(scaled, 1.0f + grmix_pre_ex2_approx(-scaled * GRMIX_PRE_LOG2E));
             t_f16[(int64_t)r * lowrank + j] = __float2half_rn(t_val);
             if (dots_f32) dots_f32[(int64_t)r * lowrank + j] = t_val;
         } else if (post_out) {
-            post_out[(int64_t)r * hc_mult + (j - lowrank)] = 2.0f / (1.0f + expf(-scaled));
+            post_out[(int64_t)r * hc_mult + (j - lowrank)] = __fdividef(2.0f, 1.0f + grmix_pre_ex2_approx(-scaled * GRMIX_PRE_LOG2E));
         }
     }
 }
@@ -200,6 +209,7 @@ __global__ void gr_mix_int8_fallback_kernel(
     int num_warps = (int)(blockDim.x >> 5);
     int k_dim = hc_mult * hidden_dim;
     int num_groups = (k_dim + 127) >> 7;
+    const float inv_hc = __fdividef(1.0f, (float)hc_mult);
 
     const float* s_row = streams_f32 + (int64_t)r * k_dim;
     gr_compute_rmr(s_row, sh_rmr, sh_warps, hidden_dim, hc_mult, rms_eps);
@@ -231,13 +241,13 @@ __global__ void gr_mix_int8_fallback_kernel(
         }
         dot = gr_warp_sum(dot);
         if (lane == 0) {
-            float scaled = dot / (float)hc_mult;
+            float scaled = dot * inv_hc;
             if (j < lowrank) {
-                float t_val = scaled / (1.0f + expf(-scaled));
+                float t_val = __fdividef(scaled, 1.0f + grmix_pre_ex2_approx(-scaled * GRMIX_PRE_LOG2E));
                 sh_t[j] = t_val;
                 if (dots_f32) dots_f32[(int64_t)r * lowrank + j] = t_val;
             } else if (post_out) {
-                post_out[(int64_t)r * hc_mult + (j - lowrank)] = 2.0f / (1.0f + expf(-scaled));
+                post_out[(int64_t)r * hc_mult + (j - lowrank)] = __fdividef(2.0f, 1.0f + grmix_pre_ex2_approx(-scaled * GRMIX_PRE_LOG2E));
             }
         }
     }
@@ -267,14 +277,14 @@ __global__ void gr_mix_int8_fallback_kernel(
             g_acc = gr_warp_sum(g_acc);
             if (lane == 0) {
                 float g_val = g_acc * __half2float(up_sc[row_idx]);
-                float gate = 1.0f / (1.0f + expf(-g_val));
+                float gate = __fdividef(1.0f, 1.0f + grmix_pre_ex2_approx(-g_val * GRMIX_PRE_LOG2E));
                 float nw = hc_norm_w ? (1.0f + __half2float(hc_norm_w[row_idx])) : 1.0f;
                 float normed = s_row[row_idx] * sh_rmr[h] * nw;
                 mixed_sum = fmaf(gate, normed, mixed_sum);
             }
         }
         if (lane == 0) {
-            mixed_f16[(int64_t)r * hidden_dim + d] = __float2half_rn(mixed_sum / (float)hc_mult);
+            mixed_f16[(int64_t)r * hidden_dim + d] = __float2half_rn(mixed_sum * inv_hc);
         }
     }
 }

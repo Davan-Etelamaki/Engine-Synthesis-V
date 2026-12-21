@@ -14,7 +14,7 @@ pub mut:
 	presence_penalty   f32
 	frequency_penalty  f32
 	seed               i64 = -1
-	max_tokens         int = 4096
+	max_tokens         int = 32768
 	stop               []string
 }
 
@@ -63,7 +63,7 @@ pub:
 	weights    [3]f32 = [f32(0.2), 0.3, 0.5]!
 }
 
-fn new_eagle3_feature_mix(low_layer int, mid_layer int, high_layer int) Eagle3FeatureMix {
+pub fn new_eagle3_feature_mix(low_layer int, mid_layer int, high_layer int) Eagle3FeatureMix {
 	return Eagle3FeatureMix{
 		low_layer:  low_layer
 		mid_layer:  mid_layer
@@ -72,7 +72,7 @@ fn new_eagle3_feature_mix(low_layer int, mid_layer int, high_layer int) Eagle3Fe
 	}
 }
 
-fn (m &Eagle3FeatureMix) fuse_hidden_f32(low []f32, mid []f32, high []f32) []f32 {
+pub fn (m &Eagle3FeatureMix) fuse_hidden_f32(low []f32, mid []f32, high []f32) []f32 {
 	mut n := low.len
 	if mid.len < n {
 		n = mid.len

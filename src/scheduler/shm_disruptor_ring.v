@@ -228,15 +228,25 @@ pub fn decode_and_validate_shm_header(raw []u8, expected_kind u16, expected_elem
 	}
 }
 
-// ShmRingSlot stores a single sequenced message in a Disruptor ring buffer.
+// PaddedSeq isolates a single 64-bit sequence cursor onto its own 64-byte
+// cache line to eliminate false sharing between producer and consumer cores.
+pub struct PaddedSeq {
+pub mut:
+	seq i64
+	pad [56]u8
+}
+
+// ShmRingSlot stores a single sequenced message descriptor in a Disruptor ring buffer.
+// Payload bytes live in the ring's pre-allocated contiguous slab.
 pub struct ShmRingSlot {
 pub:
 	seq     u64
+	len     u32
 	payload []u8
 }
 
 // ShmDisruptorRing implements a single-producer, N-consumer broadcast ring
-// buffer with cached consumer clearance to avoid barrier scans on the hot path.
+// buffer with cache-line-isolated cursors and a flat zero-alloc payload slab.
 pub struct ShmDisruptorRing {
 pub:
 	header   ShmLayoutHeaderV1
@@ -244,9 +254,12 @@ pub:
 	mask     u64
 pub mut:
 	slots                       []ShmRingSlot
+	slab                        []u8
 	producer_seq                i64
-	consumer_seqs               []i64
+	producer_pad                [56]u8
 	sequence_clear_of_consumers i64
+	clear_pad                   [56]u8
+	consumer_seqs               []PaddedSeq
 	barrier_scans               u64
 }
 
@@ -260,15 +273,19 @@ pub fn new_shm_disruptor_ring(capacity u64, element_size u64, num_consumers int)
 	_ = decode_and_validate_shm_header(hdr.encode_bytes(), shm_layout_kind_ring, element_size,
 		capacity)!
 	mut slots := []ShmRingSlot{len: int(capacity)}
-	mut cseqs := []i64{len: num_consumers, init: -1}
+	mut slab := []u8{len: int(capacity * element_size)}
+	mut cseqs := []PaddedSeq{len: num_consumers, init: PaddedSeq{
+		seq: -1
+	}}
 	return ShmDisruptorRing{
 		header:                      hdr
 		capacity:                    capacity
 		mask:                        capacity - 1
 		slots:                       slots
+		slab:                        slab
 		producer_seq:                -1
-		consumer_seqs:               cseqs
 		sequence_clear_of_consumers: -1
+		consumer_seqs:               cseqs
 		barrier_scans:               0
 	}
 }
@@ -279,17 +296,18 @@ pub fn (r &ShmDisruptorRing) min_consumer_sequence() i64 {
 	if r.consumer_seqs.len == 0 {
 		return r.producer_seq
 	}
-	mut min_seq := r.consumer_seqs[0]
+	mut min_seq := r.consumer_seqs[0].seq
 	for i in 1 .. r.consumer_seqs.len {
-		if r.consumer_seqs[i] < min_seq {
-			min_seq = r.consumer_seqs[i]
+		if r.consumer_seqs[i].seq < min_seq {
+			min_seq = r.consumer_seqs[i].seq
 		}
 	}
 	return min_seq
 }
 
-// try_publish writes payload to the next sequence slot, scanning consumer
-// cursors only when the wrap point exceeds the cached sequence_clear_of_consumers.
+// try_publish writes payload directly into the pre-allocated slab for the next
+// sequence slot, scanning consumer cursors only when the wrap point exceeds
+// the cached sequence_clear_of_consumers.
 pub fn (mut r ShmDisruptorRing) try_publish(payload []u8) !u64 {
 	if u64(payload.len) > r.header.element_size {
 		return error('payload exceeds element_size')
@@ -305,9 +323,14 @@ pub fn (mut r ShmDisruptorRing) try_publish(payload []u8) !u64 {
 		}
 	}
 	idx := int(u64(next_seq) & r.mask)
+	elem_sz := int(r.header.element_size)
+	base := idx * elem_sz
+	for i in 0 .. payload.len {
+		r.slab[base + i] = payload[i]
+	}
 	r.slots[idx] = ShmRingSlot{
-		seq:     u64(next_seq)
-		payload: payload.clone()
+		seq: u64(next_seq)
+		len: u32(payload.len)
 	}
 	r.producer_seq = next_seq
 	return u64(next_seq)
@@ -318,13 +341,20 @@ pub fn (mut r ShmDisruptorRing) try_consume(consumer_id int) ?ShmRingSlot {
 	if consumer_id < 0 || consumer_id >= r.consumer_seqs.len {
 		return none
 	}
-	next_seq := r.consumer_seqs[consumer_id] + 1
+	next_seq := r.consumer_seqs[consumer_id].seq + 1
 	if next_seq > r.producer_seq {
 		return none
 	}
 	idx := int(u64(next_seq) & r.mask)
-	slot := r.slots[idx]
-	r.consumer_seqs[consumer_id] = next_seq
+	raw_slot := r.slots[idx]
+	elem_sz := int(r.header.element_size)
+	base := idx * elem_sz
+	slot := ShmRingSlot{
+		seq:     raw_slot.seq
+		len:     raw_slot.len
+		payload: unsafe { r.slab[base..base + int(raw_slot.len)] }
+	}
+	r.consumer_seqs[consumer_id].seq = next_seq
 	return slot
 }
 

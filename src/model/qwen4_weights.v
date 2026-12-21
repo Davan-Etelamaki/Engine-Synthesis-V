@@ -257,6 +257,10 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 	mut exp_dn_bpw := 4
 	mut routed_gu_bpw := 4
 	mut routed_dn_bpw := 4
+	mut all_gu_234 := false
+	mut all_dn_234 := false
+	mut routed_gu_234 := false
+	mut routed_dn_234 := false
 	mut exp_cb := 2
 	mut shared_folded := false
 	if num_experts > 0 && bases.len > 0 {
@@ -329,6 +333,21 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 			}
 			routed_gu_bpw = if gu_uniform { exp_gu_bpw } else { 0 }
 			routed_dn_bpw = if dn_uniform { exp_dn_bpw } else { 0 }
+			mut r_gu_234 := true
+			mut r_dn_234 := true
+			for e in 0 .. num_experts {
+				if ((gate_bpw[e] < 2 || gate_bpw[e] > 4) && gate_bpw[e] != 6)
+					|| ((up_bpw[e] < 2 || up_bpw[e] > 4) && up_bpw[e] != 6) {
+					r_gu_234 = false
+				}
+				if (down_bpw[e] < 2 || down_bpw[e] > 4) && down_bpw[e] != 6 {
+					r_dn_234 = false
+				}
+			}
+			routed_gu_234 = r_gu_234
+			routed_dn_234 = r_dn_234
+			all_gu_234 = r_gu_234
+			all_dn_234 = r_dn_234
 			if can_fold_shared && sg_lin.cb == exp_cb && su_lin.cb == exp_cb && sd_lin.cb == exp_cb {
 				gate_t[num_experts] = sg_lin.w
 				gate_su[num_experts] = sg_lin.suh
@@ -342,6 +361,13 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 				gate_bpw[num_experts] = u8(sg_lin.bpw)
 				up_bpw[num_experts] = u8(su_lin.bpw)
 				down_bpw[num_experts] = u8(sd_lin.bpw)
+				if ((sg_lin.bpw < 2 || sg_lin.bpw > 4) && sg_lin.bpw != 6)
+					|| ((su_lin.bpw < 2 || su_lin.bpw > 4) && su_lin.bpw != 6) {
+					all_gu_234 = false
+				}
+				if (sd_lin.bpw < 2 || sd_lin.bpw > 4) && sd_lin.bpw != 6 {
+					all_dn_234 = false
+				}
 				if sg_lin.bpw != exp_gu_bpw || su_lin.bpw != exp_gu_bpw {
 					gu_uniform = false
 				}
@@ -499,6 +525,10 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 		expert_down_bpw:      exp_dn_bpw
 		routed_gate_up_bpw:   routed_gu_bpw
 		routed_down_bpw:      routed_dn_bpw
+		gu_bpw_234:           all_gu_234
+		dn_bpw_234:           all_dn_234
+		routed_gu_bpw_234:    routed_gu_234
+		routed_dn_bpw_234:    routed_dn_234
 		expert_cb:            exp_cb
 		shared_expert_folded: shared_folded
 		use_exl3:             pri.is_exl3
@@ -509,6 +539,9 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 }
 
 pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
+	if m.active_arch.family == .nemochonk {
+		return m.load_nemochonk_weights(dry_run)
+	}
 	if m.device_arena.region_ptrs.len == 0 {
 		m.init_device_arenas(dry_run)!
 	}
@@ -534,12 +567,28 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	} else if !dry_run && cuda.is_cuda_enabled() {
 		_ = sl.preload_shards_parallel(&m.streams, skip_embed_preload)!
 	}
+	mut emb_sc := voidptr(unsafe { nil })
+	mut emb_suh := voidptr(unsafe { nil })
+	mut emb_svh := voidptr(unsafe { nil })
+	mut emb_exl3 := false
+	mut emb_bpw := 0
+	mut emb_cb := 0
+	mut emb_gsc := f32(0.0)
 	if skip_embed_preload {
 		m.act.embed_w = m.host_embed.dev_ptr
 	} else {
-		emb_w, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['model.embed_tokens',
-			'model.language_model.embed_tokens'])
+		emb_w, e_sc, e_suh, e_svh, e_exl3, e_bpw, e_cb, e_gsc, _ := m.try_load_first(mut sl, [
+			'model.embed_tokens',
+			'model.language_model.embed_tokens',
+		])
 		m.act.embed_w = emb_w
+		emb_sc = e_sc
+		emb_suh = e_suh
+		emb_svh = e_svh
+		emb_exl3 = e_exl3
+		emb_bpw = e_bpw
+		emb_cb = e_cb
+		emb_gsc = e_gsc
 	}
 	n_exp := m.manifest.cfg.num_experts
 	for i := 0; i < m.layers.len; i++ {
@@ -560,14 +609,28 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	m.act.final_hc_up_w = fhc_u
 
 	lm_w, lm_sc, lm_suh, lm_svh, lm_exl3, lm_bpw, lm_cb, lm_gsc, _ := m.try_load_ptr(mut sl, 'lm_head')
-	m.act.lm_head_w = lm_w
-	m.act.lm_head_sc = lm_sc
-	m.act.lm_head_suh = lm_suh
-	m.act.lm_head_svh = lm_svh
-	m.act.lm_head_exl3 = lm_exl3
-	m.act.lm_head_bpw = lm_bpw
-	m.act.lm_head_cb = lm_cb
-	m.act.lm_head_gsc = lm_gsc
+	if lm_w == unsafe { nil } && m.manifest.cfg.tied_embeddings && m.act.embed_w != unsafe { nil } {
+		m.act.lm_head_w = m.act.embed_w
+		m.act.lm_head_sc = emb_sc
+		m.act.lm_head_suh = emb_suh
+		m.act.lm_head_svh = emb_svh
+		m.act.lm_head_exl3 = emb_exl3
+		m.act.lm_head_bpw = emb_bpw
+		m.act.lm_head_cb = emb_cb
+		m.act.lm_head_gsc = emb_gsc
+	} else {
+		m.act.lm_head_w = lm_w
+		m.act.lm_head_sc = lm_sc
+		m.act.lm_head_suh = lm_suh
+		m.act.lm_head_svh = lm_svh
+		m.act.lm_head_exl3 = lm_exl3
+		m.act.lm_head_bpw = lm_bpw
+		m.act.lm_head_cb = lm_cb
+		m.act.lm_head_gsc = lm_gsc
+	}
+	if !dry_run && m.act.lm_head_w == unsafe { nil } {
+		return error('load_weights: missing lm_head weight (tied_embeddings=${m.manifest.cfg.tied_embeddings}, embed_w_present=${m.act.embed_w != unsafe { nil }})')
+	}
 	if m.mtp_head.active {
 		pfh, _, _, _, _, _, _, _, pfh_len := m.try_load_first(mut sl, ['mtp.pre_fc_norm_hidden'])
 		pfe, _, _, _, _, _, _, _, _ := m.try_load_first(mut sl, ['mtp.pre_fc_norm_embedding'])
@@ -590,23 +653,30 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		m.mtp_head.mixer_hc_up_w = mu_w
 		m.mtp_head.proj_w = fch.w
 		m.mtp_head.norm_w = mn_w
-		m.mtp_head.lm_head_w = lm_w
+		m.mtp_head.lm_head_w = m.act.lm_head_w
 		m.mtp_head.layer0 = m.load_block_weights(mut sl, 0, .qsa_full_attention, ['mtp.layers.0'], n_exp)!
 		// Fix-PR discriminator (spec item 4): mtp.fc_hidden/fc_embedding MUST
 		// arrive quantized-exl3 (deterministic name-winners, qwen4_exp assembly
 		// above) so the new dense leg in run_linear captures ZERO MTP GEMVs —
 		// the MTP decouple depends on this staying false.
-		if !fch.is_exl3 || !fce.is_exl3 {
+		if fch.w == unsafe { nil } && fce.w == unsafe { nil } && m.cfg.draft_mode == 'off' {
+			// Checkpoint stripped MTP weights and draft_mode=off: skip MTP head cleanly.
+		} else if !fch.is_exl3 || !fce.is_exl3 {
 			return error('boot discriminator: mtp fc_hidden/fc_embed not exl3 (hidden_exl3=${fch.is_exl3} embed_exl3=${fce.is_exl3}) — dense leg would hijack the MTP projection')
+		} else {
+			println('DISCRIMINATOR_MTP fc_hidden_lin<-mtp.fc_hidden is_exl3=true bpw=${fch.bpw} fc_embed_lin<-mtp.fc_embedding is_exl3=true bpw=${fce.bpw}')
 		}
-		println('DISCRIMINATOR_MTP fc_hidden_lin<-mtp.fc_hidden is_exl3=true bpw=${fch.bpw} fc_embed_lin<-mtp.fc_embedding is_exl3=true bpw=${fce.bpw}')
 	}
 	if !dry_run && cuda.is_cuda_enabled() {
 		sl.flush_staging(&m.streams)!
 		m.streams.record_dma_wait_compute()
 		cuda.stream_synchronize(m.streams.dma)
 		if m.mtp_head.active {
-			mtp_vocab := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
+			mtp_vocab := if m.manifest.cfg.vocab_size > 0 {
+				m.manifest.cfg.vocab_size
+			} else {
+				248320
+			}
 			_, _ = m.ensure_mtp_hot_blocks(mtp_vocab)
 		}
 	}
@@ -619,13 +689,33 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 		// during boot so Request #1 does not stall on lazy cublasCreate() or algo selection.
 		rcap := m.streams_row_capacity()
 		warm_m := if rcap > 0 && rcap < 4096 { rcap } else { 4096 }
-		warm_hidden := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2560 }
+		warm_hidden := if m.manifest.cfg.hidden_size > 0 {
+			m.manifest.cfg.hidden_size
+		} else {
+			2560
+		}
 		warm_hc := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
 		warm_lr := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
-		gdn_kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-		gdn_kd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-		gdn_vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-		gdn_vd := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+		gdn_kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+			m.manifest.cfg.linear_num_key_heads
+		} else {
+			16
+		}
+		gdn_kd := if m.manifest.cfg.linear_key_head_dim > 0 {
+			m.manifest.cfg.linear_key_head_dim
+		} else {
+			128
+		}
+		gdn_vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+			m.manifest.cfg.linear_num_value_heads
+		} else {
+			48
+		}
+		gdn_vd := if m.manifest.cfg.linear_value_head_dim > 0 {
+			m.manifest.cfg.linear_value_head_dim
+		} else {
+			128
+		}
 		mut warm_qkv := 2 * gdn_kh * gdn_kd + gdn_vh * gdn_vd
 		if warm_qkv <= 0 {
 			warm_qkv = warm_hidden * 2
@@ -639,18 +729,33 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 			warm_qkv = max_w_n
 		}
 		if m.act.normed != unsafe { nil } && m.act.k_buf != unsafe { nil } && m.act.q_buf != unsafe { nil } {
-			_ = cuda.gemv_dense(m.act.normed, m.act.k_buf, m.act.q_buf, i32(16), i32(64), i32(64), 0, m.streams.compute)
+			rc_gd1 := cuda.gemv_dense(m.act.normed, m.act.k_buf, m.act.q_buf, i32(16), i32(64), i32(64), 0, m.streams.compute)
+			if rc_gd1 != 0 {
+				return error('qwen4_weights.v: gemv_dense(warmup 16x64x64) failed: rc=${rc_gd1}')
+			}
 		}
 		if m.act.normed != unsafe { nil } && m.act.gate_buf != unsafe { nil } && m.act.q_buf != unsafe { nil } && warm_m > 0 && warm_hidden > 0 && warm_qkv > 0 {
-			_ = cuda.gemv_dense(m.act.normed, m.act.gate_buf, m.act.q_buf, i32(warm_m), i32(warm_hidden), i32(warm_qkv), 0, m.streams.compute)
+			rc_gd2 := cuda.gemv_dense(m.act.normed, m.act.gate_buf, m.act.q_buf, i32(warm_m), i32(warm_hidden), i32(warm_qkv), 0, m.streams.compute)
+			if rc_gd2 != 0 {
+				return error('qwen4_weights.v: gemv_dense(warmup prefill) failed: rc=${rc_gd2}')
+			}
 		}
 		if m.hc_slots.streams_f32 != unsafe { nil } && m.hc_slots.dots_f32 != unsafe { nil }
 			&& m.act.k_buf != unsafe { nil } && m.act.v_buf != unsafe { nil } && m.act.normed != unsafe { nil } {
-			_ = cuda.gr_mix_f32(m.hc_slots.streams_f32, unsafe { nil }, m.act.k_buf, m.act.v_buf, unsafe { nil }, f32(1e-6), unsafe { nil }, m.act.normed, m.hc_slots.dots_f32, i32(16), i32(64), i32(4), i32(32), m.streams.compute)
+			rc_gr1 := cuda.gr_mix_f32(m.hc_slots.streams_f32, unsafe { nil }, m.act.k_buf, m.act.v_buf, unsafe { nil }, f32(1e-6), unsafe { nil }, m.act.normed, m.hc_slots.dots_f32, i32(16), i32(64), i32(4), i32(32), m.streams.compute)
+			if rc_gr1 != 0 {
+				return error('qwen4_weights.v: gr_mix_f32(warmup 16x64) failed: rc=${rc_gr1}')
+			}
 			if m.act.moe_out != unsafe { nil } && m.hc_slots.post_a_f32 != unsafe { nil } && warm_m > 0 {
 				// Exercises both OP_T/OP_N (down/inject) and OP_N/OP_N (up) cuBLAS GEMMs at prefill M.
-				_ = cuda.gr_mix_f32(m.hc_slots.streams_f32, unsafe { nil }, m.act.k_buf, m.act.v_buf, m.act.moe_out, f32(1e-6), m.hc_slots.post_a_f32, m.act.normed, m.hc_slots.dots_f32, i32(warm_m), i32(warm_hidden), i32(warm_hc), i32(warm_lr), m.streams.compute)
-				_ = cuda.hc_collapse_f16(m.hc_slots.streams_f32, unsafe { nil }, m.act.k_buf, m.act.v_buf, f32(1e-6), m.act.normed, i32(warm_m), i32(warm_hidden), i32(warm_hc), i32(warm_lr), m.streams.compute)
+				rc_gr2 := cuda.gr_mix_f32(m.hc_slots.streams_f32, unsafe { nil }, m.act.k_buf, m.act.v_buf, m.act.moe_out, f32(1e-6), m.hc_slots.post_a_f32, m.act.normed, m.hc_slots.dots_f32, i32(warm_m), i32(warm_hidden), i32(warm_hc), i32(warm_lr), m.streams.compute)
+				if rc_gr2 != 0 {
+					return error('qwen4_weights.v: gr_mix_f32(warmup prefill) failed: rc=${rc_gr2}')
+				}
+				rc_hc := cuda.hc_collapse_f16(m.hc_slots.streams_f32, unsafe { nil }, m.act.k_buf, m.act.v_buf, f32(1e-6), m.act.normed, i32(warm_m), i32(warm_hidden), i32(warm_hc), i32(warm_lr), m.streams.compute)
+				if rc_hc != 0 {
+					return error('qwen4_weights.v: hc_collapse_f16(warmup prefill) failed: rc=${rc_hc}')
+				}
 			}
 		}
 		cuda.stream_synchronize(m.streams.compute)
@@ -674,16 +779,23 @@ fn (mut m Qwen4ExpModel) quantize_hc_int8_weights() ! {
 	up_sc_sz := align_up_256(k_hc * 2)
 	inj_i8_sz := align_up_256(u64(hc_mult) * k_hc)
 	inj_sc_sz := align_up_256(u64(hc_mult) * num_groups * 2)
+	want_i4 := hidden_dim == 2560 && hc_mult == 4 && hc_lowrank == 320
+	down_i4_sz := if want_i4 { align_up_256(u64(hc_lowrank) * (k_hc / 2)) } else { u64(0) }
+	down_i4_sc_sz := if want_i4 { align_up_256(u64(hc_lowrank) * 8 * 2) } else { u64(0) }
+	up_i4_sz := if want_i4 { align_up_256(k_hc * u64(hc_lowrank) / 2) } else { u64(0) }
+	up_i4_sc_sz := if want_i4 { align_up_256(k_hc * 2) } else { u64(0) }
+	i4_blk_sz := down_i4_sz + down_i4_sc_sz + up_i4_sz + up_i4_sc_sz
 	full_blk_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz + inj_i8_sz + inj_sc_sz
+	layer_blk_sz := full_blk_sz + i4_blk_sz
 	collapse_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz
 
 	mut total_bytes := u64(0)
 	for lw in m.layer_weights {
 		if lw.attn_hc_down_w != unsafe { nil } && lw.attn_hc_up_w != unsafe { nil } && lw.attn_hc_inject_w != unsafe { nil } {
-			total_bytes += full_blk_sz
+			total_bytes += layer_blk_sz
 		}
 		if lw.mlp_hc_down_w != unsafe { nil } && lw.mlp_hc_up_w != unsafe { nil } && lw.mlp_hc_inject_w != unsafe { nil } {
-			total_bytes += full_blk_sz
+			total_bytes += layer_blk_sz
 		}
 	}
 	if m.mtp_head.active {
@@ -744,6 +856,28 @@ fn (mut m Qwen4ExpModel) quantize_hc_int8_weights() ! {
 			m.layer_weights[i].attn_hc_up_sc = u_sc
 			m.layer_weights[i].attn_hc_inject_i8 = in_i8
 			m.layer_weights[i].attn_hc_inject_sc = in_sc
+			if want_i4 {
+				d_i4 := unsafe { &u8(cur) }
+				cur += down_i4_sz
+				d_i4_sc := unsafe { voidptr(cur) }
+				cur += down_i4_sc_sz
+				u_i4 := unsafe { &u8(cur) }
+				cur += up_i4_sz
+				u_i4_sc := unsafe { voidptr(cur) }
+				cur += up_i4_sc_sz
+				rc = cuda.quant_hc_int4_fwht128_down(m.layer_weights[i].attn_hc_down_w, d_i4, d_i4_sc, i32(hc_lowrank), i32(k_hc), m.streams.compute)
+				if rc != 0 {
+					return error('layer ${i} attn_hc down quant_hc_int4_fwht128_down failed: rc=${rc}')
+				}
+				rc = cuda.quantize_gr_up_fwht64_repack_i4(m.layer_weights[i].attn_hc_up_w, voidptr(u_i4), u_i4_sc, i32(hc_mult), i32(hidden_dim), i32(hc_lowrank), m.streams.compute)
+				if rc != 0 {
+					return error('layer ${i} attn_hc up quantize_gr_up_fwht64_repack_i4 failed: rc=${rc}')
+				}
+				m.layer_weights[i].attn_hc_down_i4 = d_i4
+				m.layer_weights[i].attn_hc_down_i4_sc = d_i4_sc
+				m.layer_weights[i].attn_hc_up_i4 = u_i4
+				m.layer_weights[i].attn_hc_up_i4_sc = u_i4_sc
+			}
 		}
 		if m.layer_weights[i].mlp_hc_down_w != unsafe { nil } && m.layer_weights[i].mlp_hc_up_w != unsafe { nil } && m.layer_weights[i].mlp_hc_inject_w != unsafe { nil } {
 			d_i8 := unsafe { &i8(cur) }
@@ -776,6 +910,28 @@ fn (mut m Qwen4ExpModel) quantize_hc_int8_weights() ! {
 			m.layer_weights[i].mlp_hc_up_sc = u_sc
 			m.layer_weights[i].mlp_hc_inject_i8 = in_i8
 			m.layer_weights[i].mlp_hc_inject_sc = in_sc
+			if want_i4 {
+				d_i4 := unsafe { &u8(cur) }
+				cur += down_i4_sz
+				d_i4_sc := unsafe { voidptr(cur) }
+				cur += down_i4_sc_sz
+				u_i4 := unsafe { &u8(cur) }
+				cur += up_i4_sz
+				u_i4_sc := unsafe { voidptr(cur) }
+				cur += up_i4_sc_sz
+				rc = cuda.quant_hc_int4_fwht128_down(m.layer_weights[i].mlp_hc_down_w, d_i4, d_i4_sc, i32(hc_lowrank), i32(k_hc), m.streams.compute)
+				if rc != 0 {
+					return error('layer ${i} mlp_hc down quant_hc_int4_fwht128_down failed: rc=${rc}')
+				}
+				rc = cuda.quantize_gr_up_fwht64_repack_i4(m.layer_weights[i].mlp_hc_up_w, voidptr(u_i4), u_i4_sc, i32(hc_mult), i32(hidden_dim), i32(hc_lowrank), m.streams.compute)
+				if rc != 0 {
+					return error('layer ${i} mlp_hc up quantize_gr_up_fwht64_repack_i4 failed: rc=${rc}')
+				}
+				m.layer_weights[i].mlp_hc_down_i4 = d_i4
+				m.layer_weights[i].mlp_hc_down_i4_sc = d_i4_sc
+				m.layer_weights[i].mlp_hc_up_i4 = u_i4
+				m.layer_weights[i].mlp_hc_up_i4_sc = u_i4_sc
+			}
 		}
 	}
 	if m.mtp_head.active {

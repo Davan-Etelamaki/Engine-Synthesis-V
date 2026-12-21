@@ -1,7 +1,7 @@
 module cuda
 
 #flag -I @VMODROOT/kernels/include
-#include "es_kernels.h"
+#include <es_kernels.h>
 
 // MXFP4/NVFP4 quantization, LoRA-interleaved MMA, EXL3 dual-dp4a GEMV & coop MoE,
 // Log2 conditional-rescale & Split-D M4N2 attention, Cauchy-Schwarz cert top-k,

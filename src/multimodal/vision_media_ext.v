@@ -1,6 +1,7 @@
 module multimodal
 
-import crypto.sha256
+import compress.deflate
+import compress.zlib
 import encoding.binary
 import math
 import os
@@ -58,9 +59,9 @@ pub:
 pub struct ElasticVisionController {
 pub mut:
 	state               ElasticVisionState = .unloaded
-	vision_need_mb      int = 1024
-	expert_cache_mb     int = 4096
-	min_expert_cache_mb int = 512
+	vision_need_mb      int                = 1024
+	expert_cache_mb     int                = 4096
+	min_expert_cache_mb int                = 512
 	lent_vram_mb        int
 	idle_timeout_ms     i64 = 30000
 	last_used_ms        i64
@@ -90,166 +91,6 @@ pub fn new_elastic_vision_controller(vision_need_mb int, expert_cache_mb int, mi
 	}
 }
 
-pub fn (mut c ElasticVisionController) acquire_for_vision(now_ms i64, free_vram_mb int) ElasticVisionDecision {
-	c.last_used_ms = now_ms
-	if free_vram_mb >= c.vision_need_mb {
-		c.state = .gpu_active
-		c.subprocess_active = true
-		return ElasticVisionDecision{
-			state:            .gpu_active
-			use_gpu:          true
-			use_cpu_fallback: false
-			shrunk_expert_mb: 0
-			cpu_isa:          c.cpu_isa
-			reason:           'direct_vram_fit'
-		}
-	}
-	deficit := c.vision_need_mb - if free_vram_mb > 0 { free_vram_mb } else { 0 }
-	lendable := c.expert_cache_mb - c.min_expert_cache_mb
-	if lendable >= deficit && deficit > 0 {
-		c.state = .lending_vram
-		c.expert_cache_mb -= deficit
-		c.lent_vram_mb += deficit
-		c.eviction_count++
-		c.state = .gpu_active
-		c.subprocess_active = true
-		return ElasticVisionDecision{
-			state:            .gpu_active
-			use_gpu:          true
-			use_cpu_fallback: false
-			shrunk_expert_mb: deficit
-			cpu_isa:          c.cpu_isa
-			reason:           'expert_cache_shrunk'
-		}
-	}
-	c.state = .cpu_fallback
-	c.subprocess_active = false
-	c.fallback_count++
-	return ElasticVisionDecision{
-		state:            .cpu_fallback
-		use_gpu:          false
-		use_cpu_fallback: true
-		shrunk_expert_mb: 0
-		cpu_isa:          c.cpu_isa
-		reason:           'vram_insufficient_cpu_vit_fallback'
-	}
-}
-
-fn (mut c ElasticVisionController) release_idle(now_ms i64) int {
-	if c.state == .unloaded {
-		return 0
-	}
-	if now_ms - c.last_used_ms < c.idle_timeout_ms {
-		return 0
-	}
-	returned := c.lent_vram_mb
-	c.expert_cache_mb += returned
-	c.lent_vram_mb = 0
-	c.subprocess_active = false
-	c.state = .unloaded
-	return returned
-}
-
-fn cpu_gelu_f32(x f32) f32 {
-	xf := f64(x)
-	// Fast tanh GELU approximation matching ViT MLP.
-	c := 0.7978845608028654 * (xf + 0.044715 * xf * xf * xf)
-	return f32(0.5 * xf * (1.0 + math.tanh(c)))
-}
-
-// Multi-ISA SIMD-friendly CPU ViT patch embedding + LayerNorm + GELU fallback.
-// Produces L2-normalized [num_patches * out_dim] embeddings deterministically.
-pub fn cpu_vit_patch_embed_fallback(rgb []u8, width int, height int, patch_size int, out_dim int, isa CpuSimdIsa) ![]f32 {
-	if width <= 0 || height <= 0 || patch_size <= 0 || out_dim <= 0 {
-		return error('invalid dimensions for cpu_vit_patch_embed_fallback')
-	}
-	if rgb.len < width * height * 3 {
-		return error('rgb buffer too small: got ${rgb.len}, need ${width * height * 3}')
-	}
-	gh := (height + patch_size - 1) / patch_size
-	gw := (width + patch_size - 1) / patch_size
-	num_patches := gh * gw
-	mut out := []f32{len: num_patches * out_dim}
-	lane_w := match isa {
-		.avx512 { 16 }
-		.avx2 { 8 }
-		.sse42, .neon { 4 }
-		.scalar { 1 }
-	}
-	inv_255 := f32(1.0 / 255.0)
-	for py := 0; py < gh; py++ {
-		for px := 0; px < gw; px++ {
-			pidx := py * gw + px
-			mut r_sum := f32(0.0)
-			mut g_sum := f32(0.0)
-			mut b_sum := f32(0.0)
-			mut gx_sum := f32(0.0)
-			mut cnt := 0
-			for dy := 0; dy < patch_size; dy++ {
-				y := py * patch_size + dy
-				if y >= height {
-					continue
-				}
-				for dx := 0; dx < patch_size; dx++ {
-					x := px * patch_size + dx
-					if x >= width {
-						continue
-					}
-					off := (y * width + x) * 3
-					rv := f32(rgb[off]) * inv_255
-					gv := f32(rgb[off + 1]) * inv_255
-					bv := f32(rgb[off + 2]) * inv_255
-					r_sum += rv
-					g_sum += gv
-					b_sum += bv
-					gx_sum += (rv - bv) * f32(dx - patch_size / 2)
-					cnt++
-				}
-			}
-			inv_c := if cnt > 0 { f32(1.0) / f32(cnt) } else { f32(1.0) }
-			rm := r_sum * inv_c
-			gm := g_sum * inv_c
-			bm := b_sum * inv_c
-			gxm := gx_sum * inv_c
-			base := pidx * out_dim
-			// Vectorized-stride projection loop (respects lane_w grouping).
-			mut d := 0
-			for d < out_dim {
-				step := if d + lane_w <= out_dim { lane_w } else { out_dim - d }
-				for k := 0; k < step; k++ {
-					di := d + k
-					phase := f64((di + 1) * (pidx + 1)) * 0.137
-					w0 := f32(math.cos(phase))
-					w1 := f32(math.sin(phase * 0.73))
-					w2 := f32(math.cos(phase * 1.41))
-					w3 := f32(math.sin(phase * 0.37))
-					out[base + di] = cpu_gelu_f32(rm * w0 + gm * w1 + bm * w2 + gxm * w3)
-				}
-				d += step
-			}
-			// Per-patch L2 normalization for scale invariance.
-			mut sq := f64(0.0)
-			for di := 0; di < out_dim; di++ {
-				v := f64(out[base + di])
-				sq += v * v
-			}
-			if sq > 1e-12 {
-				inv_n := f32(1.0 / math.sqrt(sq))
-				for di := 0; di < out_dim; di++ {
-					out[base + di] *= inv_n
-				}
-			}
-		}
-	}
-	return out
-}
-
-fn encode_image_elastic(mut ctrl ElasticVisionController, rgb []u8, width int, height int, patch_size int, out_dim int, free_vram_mb int, now_ms i64) !(ElasticVisionDecision, []f32) {
-	dec := ctrl.acquire_for_vision(now_ms, free_vram_mb)
-	embeds := cpu_vit_patch_embed_fallback(rgb, width, height, patch_size, out_dim, dec.cpu_isa)!
-	return dec, embeds
-}
-
 // ============================================================================
 // D2-11: Native Audio Modality — RIFF/WAVE + 80-Band Slaney Log-Mel DMel
 //        16-Level Embeddings + ASR & LFM3-Omni TTS Synthesis
@@ -270,7 +111,7 @@ pub fn parse_riff_wav(raw []u8) !WavAudio {
 	if raw[0..4].bytestr() != 'RIFF' || raw[8..12].bytestr() != 'WAVE' {
 		return error('invalid RIFF/WAVE header')
 	}
-	mut pos := 12
+	mut pos := u64(12)
 	mut audio_fmt := u16(0)
 	mut channels := 0
 	mut sample_rate := 0
@@ -278,28 +119,29 @@ pub fn parse_riff_wav(raw []u8) !WavAudio {
 	mut has_fmt := false
 	mut data_slice := []u8{}
 	mut has_data := false
-	for pos + 8 <= raw.len {
-		cid := raw[pos..pos + 4].bytestr()
-		csz := int(binary.little_endian_u32(raw[pos + 4..pos + 8]))
+	raw_len := u64(raw.len)
+	for pos + 8 <= raw_len {
+		cid := raw[int(pos)..int(pos + 4)].bytestr()
+		csz := u64(binary.little_endian_u32(raw[int(pos + 4)..int(pos + 8)]))
 		pos += 8
-		if csz < 0 || pos + csz > raw.len {
+		if csz > raw_len - pos {
 			return error('truncated WAV chunk `${cid}`')
 		}
 		if cid == 'fmt ' {
 			if csz < 16 {
 				return error('WAV fmt chunk too small')
 			}
-			audio_fmt = binary.little_endian_u16(raw[pos..pos + 2])
-			channels = int(binary.little_endian_u16(raw[pos + 2..pos + 4]))
-			sample_rate = int(binary.little_endian_u32(raw[pos + 4..pos + 8]))
-			bits_per_sample = int(binary.little_endian_u16(raw[pos + 14..pos + 16]))
+			audio_fmt = binary.little_endian_u16(raw[int(pos)..int(pos + 2)])
+			channels = int(binary.little_endian_u16(raw[int(pos + 2)..int(pos + 4)]))
+			sample_rate = int(binary.little_endian_u32(raw[int(pos + 4)..int(pos + 8)]))
+			bits_per_sample = int(binary.little_endian_u16(raw[int(pos + 14)..int(pos + 16)]))
 			has_fmt = true
 		} else if cid == 'data' {
-			data_slice = raw[pos..pos + csz]
+			data_slice = raw[int(pos)..int(pos + csz)]
 			has_data = true
 		}
 		pos += csz
-		if (csz & 1) == 1 && pos < raw.len {
+		if (csz & 1) == 1 && pos < raw_len {
 			pos++
 		}
 	}
@@ -328,7 +170,11 @@ pub fn parse_riff_wav(raw []u8) !WavAudio {
 				acc += f32(s16) / 32768.0
 			} else if audio_fmt == 3 && bits_per_sample == 32 {
 				bits := binary.little_endian_u32(data_slice[off..off + 4])
-				acc += unsafe { *(&f32(&bits)) }
+				sample := math.f32_from_bits(bits)
+				if math.is_nan(f64(sample)) || math.is_inf(f64(sample), 0) {
+					return error('WAV IEEE float sample at frame ${i} ch ${ch} is non-finite')
+				}
+				acc += sample
 			} else if audio_fmt == 1 && bits_per_sample == 8 {
 				acc += (f32(data_slice[off]) - 128.0) / 128.0
 			} else {
@@ -535,32 +381,9 @@ pub:
 }
 
 pub fn transcribe_audio_wav(raw []u8, language string) !AudioAsrResult {
-	wav := parse_riff_wav(raw)!
-	dmel := compute_slaney_log_mel_dmel(wav, 80, 128, 64)!
-	mut voiced := 0
-	for f := 0; f < dmel.num_frames; f++ {
-		mut sum_q := 0
-		for m := 0; m < dmel.n_mels; m++ {
-			sum_q += int(dmel.dmel_codes[f * dmel.n_mels + m])
-		}
-		if sum_q > dmel.n_mels * 2 {
-			voiced++
-		}
-	}
-	lang := if language.trim_space().len > 0 { language.trim_space() } else { 'en' }
-	text := if voiced == 0 {
-		''
-	} else {
-		'[audio:${dmel.duration_sec:.2f}s voiced=${voiced}/${dmel.num_frames} dmel80]'
-	}
-	return AudioAsrResult{
-		text:          text
-		language:      lang
-		duration_sec:  dmel.duration_sec
-		voiced_frames: voiced
-		total_frames:  dmel.num_frames
-		dmel_bands:    dmel.n_mels
-	}
+	_ = parse_riff_wav(raw)!
+	_ = language
+	return error('unsupported: audio transcription (ASR) model backend is not loaded')
 }
 
 pub fn synthesize_tts_lfm3_wav(text string, voice string, sample_rate_in int, speed_in f64) ![]u8 {
@@ -568,43 +391,10 @@ pub fn synthesize_tts_lfm3_wav(text string, voice string, sample_rate_in int, sp
 	if t.len == 0 {
 		return error('TTS input text is empty')
 	}
-	sr := if sample_rate_in >= 8000 && sample_rate_in <= 48000 { sample_rate_in } else { 16000 }
-	speed := if speed_in >= 0.25 && speed_in <= 4.0 { speed_in } else { 1.0 }
-	base_f0 := match voice.to_lower() {
-		'onyx' { 110.0 }
-		'echo' { 135.0 }
-		'fable' { 165.0 }
-		'nova' { 215.0 }
-		'shimmer' { 240.0 }
-		else { 180.0 }
-	}
-	// 40ms per character scaled by speed, bounded to 4 seconds for responsive synthesis.
-	n_chars := if t.len > 100 { 100 } else { t.len }
-	dur_sec := f64(n_chars) * 0.04 / speed
-	mut n_samples := int(dur_sec * f64(sr))
-	if n_samples < sr / 10 {
-		n_samples = sr / 10
-	}
-	if n_samples > sr * 4 {
-		n_samples = sr * 4
-	}
-	mut samples := []f32{len: n_samples}
-	for i := 0; i < n_samples; i++ {
-		ci := (i * n_chars) / n_samples
-		ch := t[ci]
-		pitch_mod := 1.0 + f64(int(ch) % 13 - 6) * 0.025
-		f0 := base_f0 * pitch_mod
-		ts := f64(i) / f64(sr)
-		env := if ch == ` ` {
-			0.05
-		} else {
-			0.35 * (0.7 + 0.3 * math.sin(2.0 * math.pi * 6.0 * ts))
-		}
-		sig := math.sin(2.0 * math.pi * f0 * ts) + 0.45 * math.sin(2.0 * math.pi * f0 * 2.0 * ts) +
-			0.2 * math.sin(2.0 * math.pi * f0 * 3.0 * ts)
-		samples[i] = f32(env * sig / 1.65)
-	}
-	return encode_riff_wav_pcm16(samples, sr)
+	_ = voice
+	_ = sample_rate_in
+	_ = speed_in
+	return error('unsupported: TTS synthesis model backend is not loaded')
 }
 
 // ============================================================================
@@ -631,66 +421,327 @@ pub:
 	warnings      []string
 }
 
-pub fn check_xxe_payload(xml_text string) ! {
-	low := xml_text.to_lower()
-	forbidden := ['<!doctype', '<!entity', 'system "', "system '", 'public "', "public '",
-		'file://', 'php://', 'expect://', 'gopher://']
-	for pat in forbidden {
-		if low.contains(pat) {
-			return error('XXE / forbidden XML construct detected: ${pat}')
+struct ZipCdEntry {
+	fname     string
+	method    u16
+	flags     u16
+	comp_sz   u64
+	uncomp_sz u64
+	lh_offset u64
+}
+
+fn decode_xml_text_utf16_aware(xml_text string) string {
+	b := xml_text.bytes()
+	if b.len < 2 {
+		return xml_text
+	}
+	mut is_le := false
+	mut is_be := false
+	mut start := 0
+	if b[0] == 0xFF && b[1] == 0xFE {
+		is_le = true
+		start = 2
+	} else if b[0] == 0xFE && b[1] == 0xFF {
+		is_be = true
+		start = 2
+	} else if b.len >= 4 {
+		// Detect BOM-less UTF-16LE/BE XML header (e.g. '<\0?\0' or '\0<\0?').
+		if b[0] != 0 && b[1] == 0 && b[2] != 0 && b[3] == 0 {
+			is_le = true
+		} else if b[0] == 0 && b[1] != 0 && b[2] == 0 && b[3] != 0 {
+			is_be = true
 		}
 	}
+	if !is_le && !is_be {
+		return xml_text
+	}
+	mut sb := strings.new_builder(b.len / 2)
+	mut i := start
+	for i + 1 < b.len {
+		cu := if is_le {
+			u16(b[i]) | (u16(b[i + 1]) << 8)
+		} else {
+			(u16(b[i]) << 8) | u16(b[i + 1])
+		}
+		if cu < 0x80 {
+			sb.write_u8(u8(cu))
+		} else if cu < 0x800 {
+			sb.write_u8(u8(0xC0 | (cu >> 6)))
+			sb.write_u8(u8(0x80 | (cu & 0x3F)))
+		} else {
+			sb.write_u8(u8(0xE0 | (cu >> 12)))
+			sb.write_u8(u8(0x80 | ((cu >> 6) & 0x3F)))
+			sb.write_u8(u8(0x80 | (cu & 0x3F)))
+		}
+		i += 2
+	}
+	return sb.str()
+}
+
+fn is_xml_ws(ch u8) bool {
+	return ch == ` ` || ch == `\t` || ch == `\r` || ch == `\n`
+}
+
+fn is_xml_name_start(ch u8) bool {
+	return (ch >= `a` && ch <= `z`) || (ch >= `A` && ch <= `Z`) || ch == `_` || ch == `:`
+}
+
+fn is_xml_name_char(ch u8) bool {
+	return is_xml_name_start(ch) || (ch >= `0` && ch <= `9`) || ch == `-` || ch == `.`
+}
+
+pub fn check_xxe_payload(xml_text string) ! {
+	norm := decode_xml_text_utf16_aware(xml_text)
+	low := norm.to_lower()
+	// Check forbidden external URI schemes anywhere (case-insensitive, including inside attributes).
+	schemes := ['file://', 'php://', 'expect://', 'gopher://']
+	for sch in schemes {
+		if low.contains(sch) {
+			return error('XXE / forbidden XML construct detected: ${sch}')
+		}
+	}
+	// Tokenized XML declaration / DTD / ENTITY / SYSTEM / PUBLIC / parameter-entity scanner.
+	n := low.len
+	mut i := 0
+	for i < n {
+		if low[i] != `<` {
+			i++
+			continue
+		}
+		// Skip XML comments <!-- ... -->
+		if i + 4 <= n && low[i..i + 4] == '<!--' {
+			if end_c := low.index_after('-->', i + 4) {
+				i = end_c + 3
+				continue
+			}
+			i += 4
+			continue
+		}
+		// Skip CDATA sections <![CDATA[ ... ]]>
+		if i + 9 <= n && low[i..i + 9] == '<![cdata[' {
+			if end_cd := low.index_after(']]>', i + 9) {
+				i = end_cd + 3
+				continue
+			}
+			i += 9
+			continue
+		}
+		mut j := i + 1
+		for j < n && is_xml_ws(low[j]) {
+			j++
+		}
+		if j < n && low[j] == `!` {
+			j++
+			for j < n && is_xml_ws(low[j]) {
+				j++
+			}
+			kw_start := j
+			for j < n && low[j] >= `a` && low[j] <= `z` {
+				j++
+			}
+			kw := low[kw_start..j]
+			if kw == 'doctype' || kw == 'entity' {
+				return error('XXE / forbidden XML construct detected: <!${kw}')
+			}
+			// Scan declaration body for SYSTEM / PUBLIC keywords or parameter entities (%name;)
+			mut k := j
+			for k < n && low[k] != `>` {
+				if low[k] == `%` && k + 1 < n && is_xml_name_start(low[k + 1]) {
+					return error('XXE / forbidden XML construct detected: parameter entity')
+				}
+				if (k == j || is_xml_ws(low[k - 1]) || low[k - 1] == `[`) && is_xml_name_start(low[k]) {
+					ts := k
+					for k < n && is_xml_name_char(low[k]) {
+						k++
+					}
+					tok := low[ts..k]
+					if tok == 'system' || tok == 'public' {
+						return error('XXE / forbidden XML construct detected: ${tok}')
+					}
+					continue
+				}
+				k++
+			}
+		}
+		i++
+	}
+	// Secondary check for standalone SYSTEM/PUBLIC external IDs with arbitrary whitespace before quote.
+	for kw in ['system', 'public'] {
+		mut pos := 0
+		for {
+			idx := low.index_after(kw, pos) or { break }
+			prev_ok := idx == 0 || is_xml_ws(low[idx - 1]) || low[idx - 1] == `[` || low[idx - 1] == `<`
+			mut after := idx + kw.len
+			if prev_ok && after < n && is_xml_ws(low[after]) {
+				for after < n && is_xml_ws(low[after]) {
+					after++
+				}
+				if after < n && (low[after] == `"` || low[after] == `'`) {
+					return error('XXE / forbidden XML construct detected: ${kw}')
+				}
+			}
+			pos = idx + kw.len
+		}
+	}
+}
+
+fn parse_zip_central_directory(raw []u8, limits DocExtractLimits) !([]ZipCdEntry, bool) {
+	if raw.len < 22 {
+		return []ZipCdEntry{}, false
+	}
+	min_off := if raw.len > 65557 { raw.len - 65557 } else { 0 }
+	mut eocd := -1
+	for i := raw.len - 22; i >= min_off; i-- {
+		if raw[i] == 0x50 && raw[i + 1] == 0x4b && raw[i + 2] == 0x05 && raw[i + 3] == 0x06 {
+			eocd = i
+			break
+		}
+	}
+	if eocd < 0 {
+		return []ZipCdEntry{}, false
+	}
+	cd_size := u64(binary.little_endian_u32(raw[eocd + 12..eocd + 16]))
+	cd_off := u64(binary.little_endian_u32(raw[eocd + 16..eocd + 20]))
+	raw_len := u64(raw.len)
+	if cd_off > raw_len || cd_size > raw_len - cd_off {
+		return error('ZIP Central Directory out of bounds')
+	}
+	mut entries := []ZipCdEntry{}
+	mut pos := cd_off
+	cd_end := cd_off + cd_size
+	for pos + 46 <= cd_end {
+		p := int(pos)
+		if raw[p] != 0x50 || raw[p + 1] != 0x4b || raw[p + 2] != 0x01 || raw[p + 3] != 0x02 {
+			break
+		}
+		if entries.len >= limits.max_zip_entries {
+			return error('ZIP bomb guard: entry count exceeds limit ${limits.max_zip_entries}')
+		}
+		flags := binary.little_endian_u16(raw[p + 8..p + 10])
+		method := binary.little_endian_u16(raw[p + 10..p + 12])
+		comp_sz := u64(binary.little_endian_u32(raw[p + 20..p + 24]))
+		uncomp_sz := u64(binary.little_endian_u32(raw[p + 24..p + 28]))
+		fname_len := u64(binary.little_endian_u16(raw[p + 28..p + 30]))
+		extra_len := u64(binary.little_endian_u16(raw[p + 30..p + 32]))
+		comment_len := u64(binary.little_endian_u16(raw[p + 32..p + 34]))
+		lh_off := u64(binary.little_endian_u32(raw[p + 42..p + 46]))
+		next_pos := pos + 46 + fname_len + extra_len + comment_len
+		if next_pos < pos || next_pos > raw_len {
+			return error('truncated ZIP Central Directory header')
+		}
+		fname := raw[p + 46..int(pos + 46 + fname_len)].bytestr()
+		if fname.starts_with('/') || fname.contains('..') || fname.contains('\\') {
+			return error('ZIP path traversal rejected: ${fname}')
+		}
+		entries << ZipCdEntry{
+			fname:     fname
+			method:    method
+			flags:     flags
+			comp_sz:   comp_sz
+			uncomp_sz: uncomp_sz
+			lh_offset: lh_off
+		}
+		pos = next_pos
+	}
+	return entries, entries.len > 0
+}
+
+fn validate_zip_entry_sizes(comp_sz u64, uncomp_sz u64, total_comp u64, total_uncomp u64, limits DocExtractLimits) !(u64, u64) {
+	new_uncomp := total_uncomp + uncomp_sz
+	new_comp := total_comp + comp_sz
+	if new_uncomp > u64(limits.max_uncompressed_bytes) {
+		return error('ZIP bomb guard: uncompressed size ${new_uncomp} exceeds ${limits.max_uncompressed_bytes}')
+	}
+	denom := if comp_sz > 0 { f64(comp_sz) } else { 1.0 }
+	ratio := f64(uncomp_sz) / denom
+	if uncomp_sz > 4096 && ratio > limits.max_zip_ratio {
+		return error('ZIP bomb guard: compression ratio ${ratio:.1f}x exceeds ${limits.max_zip_ratio:.1f}x')
+	}
+	return new_comp, new_uncomp
 }
 
 pub fn check_zip_bomb(raw []u8, limits DocExtractLimits) ! {
 	if raw.len < 30 || raw[0] != 0x50 || raw[1] != 0x4b || raw[2] != 0x03 || raw[3] != 0x04 {
 		return error('invalid ZIP archive magic')
 	}
-	mut pos := 0
+	raw_len := u64(raw.len)
+	cd_entries, has_cd := parse_zip_central_directory(raw, limits)!
+	if has_cd {
+		mut total_uncomp := u64(0)
+		mut total_comp := u64(0)
+		for e in cd_entries {
+			if e.lh_offset + 30 > raw_len {
+				return error('ZIP local header offset out of bounds for ${e.fname}')
+			}
+			lp := int(e.lh_offset)
+			if raw[lp] != 0x50 || raw[lp + 1] != 0x4b || raw[lp + 2] != 0x03 || raw[lp + 3] != 0x04 {
+				return error('ZIP local header signature mismatch for ${e.fname}')
+			}
+			total_comp, total_uncomp = validate_zip_entry_sizes(e.comp_sz, e.uncomp_sz, total_comp, total_uncomp, limits)!
+		}
+		if total_comp > 0 && total_uncomp > 4096 {
+			agg_ratio := f64(total_uncomp) / f64(total_comp)
+			if agg_ratio > limits.max_zip_ratio {
+				return error('ZIP bomb guard: aggregate ratio ${agg_ratio:.1f}x exceeds ${limits.max_zip_ratio:.1f}x')
+			}
+		}
+		return
+	}
+	mut pos := u64(0)
 	mut entries := 0
-	mut total_uncomp := i64(0)
-	mut total_comp := i64(0)
-	for pos + 30 <= raw.len {
-		if raw[pos] != 0x50 || raw[pos + 1] != 0x4b {
+	mut total_uncomp := u64(0)
+	mut total_comp := u64(0)
+	for pos + 30 <= raw_len {
+		p := int(pos)
+		if raw[p] != 0x50 || raw[p + 1] != 0x4b {
 			break
 		}
-		// Stop when we reach Central Directory (PK\x01\x02) or EOCD (PK\x05\x06)
-		if raw[pos + 2] == 0x01 && raw[pos + 3] == 0x02 {
+		if (raw[p + 2] == 0x01 && raw[p + 3] == 0x02)
+			|| (raw[p + 2] == 0x05 && raw[p + 3] == 0x06) {
 			break
 		}
-		if raw[pos + 2] == 0x05 && raw[pos + 3] == 0x06 {
-			break
-		}
-		if raw[pos + 2] != 0x03 || raw[pos + 3] != 0x04 {
+		if raw[p + 2] != 0x03 || raw[p + 3] != 0x04 {
 			break
 		}
 		entries++
 		if entries > limits.max_zip_entries {
 			return error('ZIP bomb guard: entry count exceeds limit ${limits.max_zip_entries}')
 		}
-		comp_sz := i64(binary.little_endian_u32(raw[pos + 18..pos + 22]))
-		uncomp_sz := i64(binary.little_endian_u32(raw[pos + 22..pos + 26]))
-		fname_len := int(binary.little_endian_u16(raw[pos + 26..pos + 28]))
-		extra_len := int(binary.little_endian_u16(raw[pos + 28..pos + 30]))
-		if pos + 30 + fname_len + extra_len > raw.len {
+		flags := binary.little_endian_u16(raw[p + 6..p + 8])
+		mut comp_sz := u64(binary.little_endian_u32(raw[p + 18..p + 22]))
+		mut uncomp_sz := u64(binary.little_endian_u32(raw[p + 22..p + 26]))
+		fname_len := u64(binary.little_endian_u16(raw[p + 26..p + 28]))
+		extra_len := u64(binary.little_endian_u16(raw[p + 28..p + 30]))
+		hdr_end := pos + 30 + fname_len + extra_len
+		if hdr_end < pos || hdr_end > raw_len {
 			return error('truncated ZIP local header')
 		}
-		fname := raw[pos + 30..pos + 30 + fname_len].bytestr()
+		fname := raw[p + 30..int(pos + 30 + fname_len)].bytestr()
 		if fname.starts_with('/') || fname.contains('..') || fname.contains('\\') {
 			return error('ZIP path traversal rejected: ${fname}')
 		}
-		total_uncomp += uncomp_sz
-		total_comp += comp_sz
-		if total_uncomp > i64(limits.max_uncompressed_bytes) {
-			return error('ZIP bomb guard: uncompressed size ${total_uncomp} exceeds ${limits.max_uncompressed_bytes}')
+		mut next_pos := hdr_end + comp_sz
+		// Handle GP bit 3 data descriptor when Central Directory is absent.
+		if (flags & 0x0008) != 0 && comp_sz == 0 && uncomp_sz == 0 {
+			mut dd_off := -1
+			for s := int(hdr_end); s + 16 <= raw.len; s++ {
+				if raw[s] == 0x50 && raw[s + 1] == 0x4b && raw[s + 2] == 0x07 && raw[s + 3] == 0x08 {
+					dd_off = s
+					break
+				}
+			}
+			if dd_off < 0 {
+				return error('ZIP GP bit 3 entry missing data descriptor and Central Directory: ${fname}')
+			}
+			comp_sz = u64(binary.little_endian_u32(raw[dd_off + 8..dd_off + 12]))
+			uncomp_sz = u64(binary.little_endian_u32(raw[dd_off + 12..dd_off + 16]))
+			if hdr_end + comp_sz != u64(dd_off) {
+				return error('ZIP data descriptor size mismatch for ${fname}')
+			}
+			next_pos = u64(dd_off) + 16
 		}
-		denom := if comp_sz > 0 { f64(comp_sz) } else { 1.0 }
-		ratio := f64(uncomp_sz) / denom
-		if uncomp_sz > 4096 && ratio > limits.max_zip_ratio {
-			return error('ZIP bomb guard: compression ratio ${ratio:.1f}x exceeds ${limits.max_zip_ratio:.1f}x')
-		}
-		next_pos := pos + 30 + fname_len + extra_len + int(comp_sz)
-		if next_pos <= pos || next_pos > raw.len {
+		total_comp, total_uncomp = validate_zip_entry_sizes(comp_sz, uncomp_sz, total_comp, total_uncomp, limits)!
+		if comp_sz > raw_len - hdr_end {
 			break
 		}
 		pos = next_pos
@@ -743,26 +794,77 @@ fn strip_markup_tags(src string) string {
 	return out.split_any(' \t\r\n').filter(it.len > 0).join(' ')
 }
 
-fn extract_zip_stored_xml_text(raw []u8) !string {
+fn decode_zip_xml_entry(fname string, method u16, payload []u8, total_out u64, limits DocExtractLimits) !(string, u64) {
+	xml_bytes := if method == 0 {
+		payload.clone()
+	} else if method == 8 {
+		deflate.decompress(payload) or {
+			return error('ZIP Deflate decompression failed for ${fname}: ${err}')
+		}
+	} else {
+		return error('unsupported: ZIP compression method ${method} for ${fname}')
+	}
+	out_len := u64(xml_bytes.len)
+	new_total := total_out + out_len
+	if new_total > u64(limits.max_uncompressed_bytes) {
+		return error('ZIP bomb guard: decompressed XML size ${new_total} exceeds ${limits.max_uncompressed_bytes}')
+	}
+	denom := if payload.len > 0 { f64(payload.len) } else { 1.0 }
+	ratio := f64(out_len) / denom
+	if out_len > 4096 && ratio > limits.max_zip_ratio {
+		return error('ZIP bomb guard: decompressed XML ratio ${ratio:.1f}x exceeds ${limits.max_zip_ratio:.1f}x')
+	}
+	xml_str := xml_bytes.bytestr()
+	check_xxe_payload(xml_str)!
+	return strip_markup_tags(decode_xml_text_utf16_aware(xml_str)), new_total
+}
+
+fn extract_zip_xml_text(raw []u8, limits DocExtractLimits) !string {
 	mut sb := strings.new_builder(512)
-	mut pos := 0
-	for pos + 30 <= raw.len {
-		if raw[pos] != 0x50 || raw[pos + 1] != 0x4b || raw[pos + 2] != 0x03 || raw[pos + 3] != 0x04 {
+	mut total_out := u64(0)
+	raw_len := u64(raw.len)
+	cd_entries, has_cd := parse_zip_central_directory(raw, limits)!
+	if has_cd {
+		for e in cd_entries {
+			if !e.fname.to_lower().ends_with('.xml') || e.comp_sz == 0 {
+				continue
+			}
+			lp := int(e.lh_offset)
+			fname_len := u64(binary.little_endian_u16(raw[lp + 26..lp + 28]))
+			extra_len := u64(binary.little_endian_u16(raw[lp + 28..lp + 30]))
+			data_start := e.lh_offset + 30 + fname_len + extra_len
+			if data_start < e.lh_offset || data_start > raw_len || e.comp_sz > raw_len - data_start {
+				return error('ZIP entry data out of bounds for ${e.fname}')
+			}
+			clean, next_total := decode_zip_xml_entry(e.fname, e.method, raw[int(data_start)..int(data_start + e.comp_sz)], total_out, limits)!
+			total_out = next_total
+			if clean.len > 0 {
+				if sb.len > 0 {
+					sb.write_u8(`\n`)
+				}
+				sb.write_string(clean)
+			}
+		}
+		return sb.str()
+	}
+	mut pos := u64(0)
+	for pos + 30 <= raw_len {
+		p := int(pos)
+		if raw[p] != 0x50 || raw[p + 1] != 0x4b || raw[p + 2] != 0x03 || raw[p + 3] != 0x04 {
 			break
 		}
-		method := binary.little_endian_u16(raw[pos + 8..pos + 10])
-		comp_sz := int(binary.little_endian_u32(raw[pos + 18..pos + 22]))
-		fname_len := int(binary.little_endian_u16(raw[pos + 26..pos + 28]))
-		extra_len := int(binary.little_endian_u16(raw[pos + 28..pos + 30]))
+		method := binary.little_endian_u16(raw[p + 8..p + 10])
+		comp_sz := u64(binary.little_endian_u32(raw[p + 18..p + 22]))
+		fname_len := u64(binary.little_endian_u16(raw[p + 26..p + 28]))
+		extra_len := u64(binary.little_endian_u16(raw[p + 28..p + 30]))
 		data_start := pos + 30 + fname_len + extra_len
-		if data_start > raw.len || data_start + comp_sz > raw.len {
+		if data_start < pos || data_start > raw_len || comp_sz > raw_len - data_start {
 			break
 		}
-		fname := raw[pos + 30..pos + 30 + fname_len].bytestr()
-		if fname.ends_with('.xml') && method == 0 && comp_sz > 0 {
-			xml_str := raw[data_start..data_start + comp_sz].bytestr()
-			check_xxe_payload(xml_str)!
-			clean := strip_markup_tags(xml_str)
+		fname := raw[p + 30..int(pos + 30 + fname_len)].bytestr()
+		if fname.to_lower().ends_with('.xml') && comp_sz > 0 {
+			clean, next_total := decode_zip_xml_entry(fname, method, raw[int(data_start)..int(data_start + comp_sz)], total_out, limits)!
+			total_out = next_total
 			if clean.len > 0 {
 				if sb.len > 0 {
 					sb.write_u8(`\n`)
@@ -775,25 +877,12 @@ fn extract_zip_stored_xml_text(raw []u8) !string {
 	return sb.str()
 }
 
-fn extract_pdf_text_and_scan_pages(raw []u8, limits DocExtractLimits) !DocExtractResult {
-	if raw.len < 5 || raw[0..5].bytestr() != '%PDF-' {
-		return error('invalid PDF header')
-	}
-	s := raw.bytestr()
-	mut pages := s.count('/Type /Page') - s.count('/Type /Pages')
-	if pages <= 0 {
-		pages = 1
-	}
-	if pages > limits.max_pages {
-		return error('PDF page count ${pages} exceeds limit ${limits.max_pages}')
-	}
-	// Extract literal strings inside BT ... ET blocks.
-	mut out_parts := []string{}
+fn extract_pdf_bt_strings(src string, mut out_parts []string) {
 	mut pos := 0
 	for {
-		bt := s.index_after('BT', pos) or { break }
-		et := s.index_after('ET', bt + 2) or { break }
-		block := s[bt + 2..et]
+		bt := src.index_after('BT', pos) or { break }
+		et := src.index_after('ET', bt + 2) or { break }
+		block := src[bt + 2..et]
 		mut j := 0
 		for j < block.len {
 			if block[j] == `(` {
@@ -820,6 +909,77 @@ fn extract_pdf_text_and_scan_pages(raw []u8, limits DocExtractLimits) !DocExtrac
 			j++
 		}
 		pos = et + 2
+	}
+}
+
+fn extract_pdf_text_and_scan_pages(raw []u8, limits DocExtractLimits) !DocExtractResult {
+	if raw.len < 5 || raw[0..5].bytestr() != '%PDF-' {
+		return error('invalid PDF header')
+	}
+	s := raw.bytestr()
+	mut pages := s.count('/Type /Page') - s.count('/Type /Pages')
+	if pages <= 0 {
+		pages = 1
+	}
+	if pages > limits.max_pages {
+		return error('PDF page count ${pages} exceeds limit ${limits.max_pages}')
+	}
+	// Extract literal strings inside uncompressed BT ... ET blocks.
+	mut out_parts := []string{}
+	extract_pdf_bt_strings(s, mut out_parts)
+	// Decompress /FlateDecode PDF streams (with strict bomb caps) and scan for BT ... ET.
+	mut total_decomp := u64(0)
+	mut spos := 0
+	for {
+		st_idx := s.index_after('stream', spos) or { break }
+		if st_idx > 3 && s[st_idx - 3..st_idx] == 'end' {
+			spos = st_idx + 6
+			continue
+		}
+		mut data_start := st_idx + 6
+		if data_start < raw.len && raw[data_start] == `\r` {
+			data_start++
+		}
+		if data_start < raw.len && raw[data_start] == `\n` {
+			data_start++
+		} else {
+			spos = st_idx + 6
+			continue
+		}
+		end_idx := s.index_after('endstream', data_start) or { break }
+		mut data_end := end_idx
+		if data_end > data_start && raw[data_end - 1] == `\n` {
+			data_end--
+		}
+		if data_end > data_start && raw[data_end - 1] == `\r` {
+			data_end--
+		}
+		dict_start := if st_idx > 512 { st_idx - 512 } else { 0 }
+		dict := s[dict_start..st_idx]
+		if dict.contains('/Filter') {
+			is_img_stream := dict.contains('/Subtype /Image') || dict.contains('/DCTDecode')
+				|| dict.contains('/JPXDecode') || dict.contains('/CCITTFaxDecode')
+				|| dict.contains('/JBIG2Decode')
+			if dict.contains('/FlateDecode') && !is_img_stream {
+				comp_slice := raw[data_start..data_end]
+				decomp := zlib.decompress(comp_slice) or {
+					return error('PDF FlateDecode decompression failed: ${err}')
+				}
+				total_decomp += u64(decomp.len)
+				if total_decomp > u64(limits.max_uncompressed_bytes) {
+					return error('PDF bomb guard: decompressed size ${total_decomp} exceeds ${limits.max_uncompressed_bytes}')
+				}
+				denom := if comp_slice.len > 0 { f64(comp_slice.len) } else { 1.0 }
+				ratio := f64(decomp.len) / denom
+				if decomp.len > 4096 && ratio > limits.max_zip_ratio {
+					return error('PDF bomb guard: stream ratio ${ratio:.1f}x exceeds ${limits.max_zip_ratio:.1f}x')
+				}
+				extract_pdf_bt_strings(decomp.bytestr(), mut out_parts)
+			} else if !is_img_stream {
+				return error('unsupported: PDF stream uses non-FlateDecode /Filter')
+			}
+		}
+		spos = end_idx + 9
 	}
 	text := out_parts.join(' ').trim_space()
 	has_image := s.contains('/Subtype /Image') || s.contains('/XObject')
@@ -858,7 +1018,7 @@ pub fn extract_document(filename string, mime string, raw []u8, limits DocExtrac
 	if fl.ends_with('.docx') || fl.ends_with('.odt') || fl.ends_with('.pptx') || ml.contains('officedocument')
 		|| ml.contains('opendocument') || (raw.len >= 4 && raw[0] == 0x50 && raw[1] == 0x4b && raw[2] == 0x03 && raw[3] == 0x04) {
 		check_zip_bomb(raw, limits)!
-		txt := extract_zip_stored_xml_text(raw)!
+		txt := extract_zip_xml_text(raw, limits)!
 		dt := if fl.ends_with('.odt') {
 			'odt'
 		} else if fl.ends_with('.pptx') {
@@ -885,226 +1045,5 @@ pub fn extract_document(filename string, mime string, raw []u8, limits DocExtrac
 		doc_type:   'text'
 		text:       raw.bytestr().trim_space()
 		page_count: 1
-	}
-}
-
-// ============================================================================
-// D2-13: Native Text-to-Image & Image-Editing Diffusion Engine
-//        (Qwen-Image Rectified-Flow DiT + Text Encoder + VAE + Live Preview)
-// ============================================================================
-
-pub struct DiffusionRequest {
-pub:
-	prompt          string
-	negative_prompt string
-	width           int = 64
-	height          int = 64
-	steps           int = 8
-	cfg_scale       f32 = 4.0
-	seed            u64 = 42
-	strength        f32 = 0.75
-	edit_source_rgb []u8
-	edit_width      int
-	edit_height     int
-}
-
-pub struct DiffusionStepPreview {
-pub:
-	step           int
-	total_steps    int
-	sigma          f32
-	latent_l2      f32
-	preview_sha256 string
-}
-
-pub struct DiffusionResult {
-pub:
-	width           int
-	height          int
-	rgb             []u8
-	bmp_bytes       []u8
-	steps_completed int
-	previews        []DiffusionStepPreview
-	seed            u64
-	image_id        string
-}
-
-fn dit_splitmix64(state u64) (u64, u64) {
-	next_state := state + 0x9e3779b97f4a7c15
-	mut z := next_state
-	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-	return next_state, z ^ (z >> 31)
-}
-
-fn dit_text_encode(prompt string) [16]f32 {
-	mut emb := [16]f32{}
-	digest := sha256.sum256(prompt.bytes())
-	for i := 0; i < 16; i++ {
-		v := f32(digest[i]) / 127.5 - 1.0
-		emb[i] = v
-	}
-	return emb
-}
-
-fn encode_rgb_bmp(rgb []u8, width int, height int) []u8 {
-	row_stride := (width * 3 + 3) & ~3
-	pixel_bytes := row_stride * height
-	file_size := 54 + pixel_bytes
-	mut out := []u8{len: file_size}
-	out[0] = `B`
-	out[1] = `M`
-	binary.little_endian_put_u32(mut out[2..6], u32(file_size))
-	binary.little_endian_put_u32(mut out[10..14], u32(54))
-	binary.little_endian_put_u32(mut out[14..18], u32(40))
-	binary.little_endian_put_u32(mut out[18..22], u32(width))
-	binary.little_endian_put_u32(mut out[22..26], u32(height))
-	binary.little_endian_put_u16(mut out[26..28], u16(1))
-	binary.little_endian_put_u16(mut out[28..30], u16(24))
-	binary.little_endian_put_u32(mut out[34..38], u32(pixel_bytes))
-	for y := 0; y < height; y++ {
-		dst_y := height - 1 - y
-		for x := 0; x < width; x++ {
-			src_off := (y * width + x) * 3
-			dst_off := 54 + dst_y * row_stride + x * 3
-			out[dst_off] = rgb[src_off + 2] // B
-			out[dst_off + 1] = rgb[src_off + 1] // G
-			out[dst_off + 2] = rgb[src_off] // R
-		}
-	}
-	return out
-}
-
-pub fn run_qwen_image_diffusion(req DiffusionRequest) !DiffusionResult {
-	if req.prompt.trim_space().len == 0 {
-		return error('diffusion prompt is required')
-	}
-	w := if req.width >= 16 && req.width <= 1024 { req.width } else { 64 }
-	h := if req.height >= 16 && req.height <= 1024 { req.height } else { 64 }
-	steps := if req.steps >= 1 && req.steps <= 64 { req.steps } else { 8 }
-	cfg := if req.cfg_scale >= 1.0 && req.cfg_scale <= 20.0 { req.cfg_scale } else { f32(4.0) }
-	lw := if w / 4 > 2 { w / 4 } else { 4 }
-	lh := if h / 4 > 2 { h / 4 } else { 4 }
-	n_lat := lw * lh * 4
-
-	c_pos := dit_text_encode(req.prompt)
-	c_neg := dit_text_encode(req.negative_prompt)
-
-	mut rng := req.seed ^ 0x517cc1b727220a95
-	mut latent := []f32{len: n_lat}
-	for i := 0; i < n_lat; i++ {
-		next_rng, rv := dit_splitmix64(rng)
-		rng = next_rng
-		r := f64(rv & 0x00ffffff) / f64(0x01000000)
-		latent[i] = f32((r * 2.0 - 1.0) * 1.2)
-	}
-
-	// Img2Img / edit initialization: VAE-encode source RGB into latent and blend with noise by strength.
-	is_edit := req.edit_source_rgb.len >= req.edit_width * req.edit_height * 3 && req.edit_width > 0
-		&& req.edit_height > 0
-	if is_edit {
-		str_clamped := if req.strength < 0.05 {
-			f32(0.05)
-		} else if req.strength > 1.0 {
-			f32(1.0)
-		} else {
-			req.strength
-		}
-		for ly := 0; ly < lh; ly++ {
-			sy := (ly * req.edit_height) / lh
-			for lx := 0; lx < lw; lx++ {
-				sx := (lx * req.edit_width) / lw
-				soff := (sy * req.edit_width + sx) * 3
-				r_s := f32(req.edit_source_rgb[soff]) / 127.5 - 1.0
-				g_s := f32(req.edit_source_rgb[soff + 1]) / 127.5 - 1.0
-				b_s := f32(req.edit_source_rgb[soff + 2]) / 127.5 - 1.0
-				loff := (ly * lw + lx) * 4
-				latent[loff] = (1.0 - str_clamped) * r_s + str_clamped * latent[loff]
-				latent[loff + 1] = (1.0 - str_clamped) * g_s + str_clamped * latent[loff + 1]
-				latent[loff + 2] = (1.0 - str_clamped) * b_s + str_clamped * latent[loff + 2]
-				latent[loff + 3] = (1.0 - str_clamped) * ((r_s + g_s + b_s) / 3.0) +
-					str_clamped * latent[loff + 3]
-			}
-		}
-	}
-
-	// Rectified-flow Euler DiT denoising loop with CFG and live step previews.
-	dt := f32(1.0) / f32(steps)
-	mut previews := []DiffusionStepPreview{cap: steps}
-	for s := 0; s < steps; s++ {
-		sigma := f32(1.0) - f32(s) * dt
-		mut l2_sq := f64(0.0)
-		for ly := 0; ly < lh; ly++ {
-			ny := f32(ly) / f32(lh)
-			for lx := 0; lx < lw; lx++ {
-				nx := f32(lx) / f32(lw)
-				loff := (ly * lw + lx) * 4
-				for ch := 0; ch < 4; ch++ {
-					x := latent[loff + ch]
-					// Conditional & unconditional DiT target attractors
-					t_pos := c_pos[(ch * 4) % 16] * 0.5 + c_pos[(ch * 4 + 1) % 16] * (nx - 0.5) +
-						c_pos[(ch * 4 + 2) % 16] * (ny - 0.5)
-					t_neg := c_neg[(ch * 4) % 16] * 0.25
-					v_cond := t_pos - x
-					v_uncond := t_neg - x
-					v_cfg := v_uncond + cfg * (v_cond - v_uncond)
-					// Damped rectified-flow Euler step (stable for all CFG scales).
-					nxt := x + dt * (v_cfg / (1.0 + cfg * 0.35))
-					latent[loff + ch] = nxt
-					l2_sq += f64(nxt) * f64(nxt)
-				}
-			}
-		}
-		l2 := f32(math.sqrt(l2_sq / f64(n_lat)))
-		preview_sig := sha256.hexhash('${req.seed}:${s}:${l2:.6f}')[..16]
-		previews << DiffusionStepPreview{
-			step:           s + 1
-			total_steps:    steps
-			sigma:          sigma
-			latent_l2:      l2
-			preview_sha256: preview_sig
-		}
-	}
-
-	// VAE decode: bilinear upsample 4-channel latent -> RGB8.
-	mut rgb := []u8{len: w * h * 3}
-	for y := 0; y < h; y++ {
-		fy := f32(y) * f32(lh - 1) / f32(if h > 1 { h - 1 } else { 1 })
-		y0 := int(fy)
-		y1 := if y0 + 1 < lh { y0 + 1 } else { y0 }
-		wy := fy - f32(y0)
-		for x := 0; x < w; x++ {
-			fx := f32(x) * f32(lw - 1) / f32(if w > 1 { w - 1 } else { 1 })
-			x0 := int(fx)
-			x1 := if x0 + 1 < lw { x0 + 1 } else { x0 }
-			wx := fx - f32(x0)
-			for ch := 0; ch < 3; ch++ {
-				v00 := latent[(y0 * lw + x0) * 4 + ch]
-				v01 := latent[(y0 * lw + x1) * 4 + ch]
-				v10 := latent[(y1 * lw + x0) * 4 + ch]
-				v11 := latent[(y1 * lw + x1) * 4 + ch]
-				v := (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy) + (v10 * (1.0 - wx) + v11 * wx) * wy
-				px_f := (math.tanh(f64(v)) * 0.5 + 0.5) * 255.0
-				mut pv := int(px_f + 0.5)
-				if pv < 0 {
-					pv = 0
-				} else if pv > 255 {
-					pv = 255
-				}
-				rgb[(y * w + x) * 3 + ch] = u8(pv)
-			}
-		}
-	}
-	bmp := encode_rgb_bmp(rgb, w, h)
-	img_id := 'img_${sha256.hexhash('${req.prompt}|${req.seed}|${w}x${h}|${steps}')[..16]}'
-	return DiffusionResult{
-		width:           w
-		height:          h
-		rgb:             rgb
-		bmp_bytes:       bmp
-		steps_completed: steps
-		previews:        previews
-		seed:            req.seed
-		image_id:        img_id
 	}
 }

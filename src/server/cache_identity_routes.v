@@ -2,7 +2,6 @@ module server
 
 import cognition
 import crypto.sha256
-import crypto.subtle
 import json2
 import kv
 import net.http
@@ -13,10 +12,35 @@ import time
 
 // ---- Module-level state for P1 Cache, Compaction & Multi-Key Tenant Quotas ----
 
+fn read_csprng_master_key() [32]u8 {
+	mut f := os.open('/dev/urandom') or {
+		panic('fatal: cannot open /dev/urandom for ephemeral cache master key: ${err}')
+	}
+	defer {
+		f.close()
+	}
+	mut buf := []u8{len: 32}
+	mut off := 0
+	for off < 32 {
+		n := f.read(mut buf[off..]) or {
+			panic('fatal: /dev/urandom read failed for ephemeral cache master key: ${err}')
+		}
+		if n <= 0 {
+			panic('fatal: short EOF reading /dev/urandom for ephemeral cache master key')
+		}
+		off += n
+	}
+	mut out := [32]u8{}
+	for i := 0; i < 32; i++ {
+		out[i] = buf[i]
+	}
+	return out
+}
+
 const global_ephemeral_cache = &kv.EphemeralRunCache{
 	max_bytes:      u64(64) * 1024 * 1024
 	default_ttl_ns: i64(300) * 1_000_000_000
-	server_master:  sha256.sum256('esv-default-ephemeral-master-v1'.bytes())
+	server_master:  read_csprng_master_key()
 	entries:        map[string]kv.EphemeralEntry{}
 	fence:          kv.RunDeletionFence{
 		fenced_runs: map[string]i64{}
@@ -37,6 +61,20 @@ const global_token_calibrator = &kv.BoundedTokenCalibrationTracker{
 const global_watermark_tracker = &kv.BoundedWatermarkTracker{
 	capacity:   256
 	watermarks: map[string]int{}
+}
+
+struct EphemeralRunOwnerRegistry {
+mut:
+	mu     sync.Mutex
+	owners map[string]string
+}
+
+const global_ephemeral_run_owners = &EphemeralRunOwnerRegistry{
+	owners: map[string]string{}
+}
+
+fn ephemeral_run_owner_registry() &EphemeralRunOwnerRegistry {
+	return unsafe { global_ephemeral_run_owners }
 }
 
 pub fn ephemeral_run_cache() &kv.EphemeralRunCache {
@@ -60,7 +98,7 @@ pub fn watermark_tracker() &kv.BoundedWatermarkTracker {
 pub struct TenantRequestPolicy {
 pub:
 	cache_salt   string
-	priority     string = 'normal' // 'interactive', 'normal', 'background'
+	priority     string = 'normal'   // 'interactive', 'normal', 'background'
 	privacy_mode string = 'standard' // 'standard', 'ephemeral', 'zdr'
 	zdr_no_store bool
 	run_id       string
@@ -172,10 +210,18 @@ pub fn (mut r MultiKeyQuotaRegistry) register_key(q TenantKeyQuota) {
 	if q.api_key.len == 0 {
 		return
 	}
+	key_hash := sha256.sum256(q.api_key.bytes()).hex()
+	sanitized := TenantKeyQuota{
+		api_key:         key_hash
+		tenant_id:       q.tenant_id
+		rps_limit:       q.rps_limit
+		max_concurrency: q.max_concurrency
+		cache_salt:      q.cache_salt
+	}
 	burst := if q.rps_limit > 1.0 { q.rps_limit } else { 1.0 }
 	r.mu.@lock()
-	r.tenants[q.api_key] = TenantQuotaState{
-		quota:       q
+	r.tenants[key_hash] = TenantQuotaState{
+		quota:       sanitized
 		in_flight:   0
 		tokens:      burst
 		last_refill: i64(time.sys_mono_now())
@@ -188,10 +234,10 @@ pub fn (mut r MultiKeyQuotaRegistry) authenticate_and_acquire_at(presented_key s
 	defer {
 		r.mu.unlock()
 	}
+	presented_hash := sha256.sum256(presented_key.bytes()).hex()
 	mut matched_key := ''
 	for k, _ in r.tenants {
-		if k.len == presented_key.len
-			&& subtle.constant_time_compare(k.bytes(), presented_key.bytes()) == 1 {
+		if constant_time_eq(k, presented_hash) {
 			matched_key = k
 			break
 		}
@@ -264,15 +310,16 @@ pub fn (mut r MultiKeyQuotaRegistry) authenticate_and_acquire_at(presented_key s
 }
 
 pub fn (mut r MultiKeyQuotaRegistry) release_slot(presented_key string) {
+	key_hash := sha256.sum256(presented_key.bytes()).hex()
 	r.mu.@lock()
 	defer {
 		r.mu.unlock()
 	}
-	if mut st := r.tenants[presented_key] {
+	if mut st := r.tenants[key_hash] {
 		if st.in_flight > 0 {
 			st.in_flight--
 		}
-		r.tenants[presented_key] = st
+		r.tenants[key_hash] = st
 	}
 }
 
@@ -325,11 +372,20 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 		live_cpt = cal.observe(session_id, cal_prompt_chars, cal_prompt_tokens)
 	}
 
-	raw_msgs := (m['messages'] or { json2.Any([]json2.Any{}) }).as_array()
+	mut raw_msgs := []json2.Any{}
+	if msgs_any := m['messages'] {
+		if msgs_any !is []json2.Any {
+			return err_resp(.bad_request, 'messages must be an array', 'invalid_messages')
+		}
+		raw_msgs = msgs_any.as_array()
+	}
 	if strategy == '210k' || strategy == '210k_stale_reasoning' || preserve_first_user {
 		mut msgs210k := []kv.CompactionMessage210k{cap: raw_msgs.len}
 		mut unclosed_tc := 0
 		for item in raw_msgs {
+			if item !is map[string]json2.Any {
+				return err_resp(.bad_request, 'each message must be an object', 'invalid_messages')
+			}
 			mm := item.as_map()
 			role := (mm['role'] or { json2.Any('user') }).str()
 			content := (mm['content'] or { json2.Any('') }).str()
@@ -385,6 +441,9 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 	}
 	mut turns := []kv.CompactionTurn{cap: raw_msgs.len}
 	for item in raw_msgs {
+		if item !is map[string]json2.Any {
+			return err_resp(.bad_request, 'each message must be an object', 'invalid_messages')
+		}
 		mm := item.as_map()
 		role := (mm['role'] or { json2.Any('user') }).str()
 		content := (mm['content'] or { json2.Any('') }).str()
@@ -445,14 +504,28 @@ pub fn (mut h Handler) handle_compact_continuation(req http.Request) http.Respon
 		summary_toks = (summary.len + 3) / 4
 	}
 	compacted := kv.apply_watermark_compaction(turns, plan, summary, summary_toks)
+	if plan.should_compact && plan.drop_start_idx >= 0 && plan.drop_end_idx <= turns.len
+		&& plan.drop_start_idx < plan.drop_end_idx && h.tool_ctx != unsafe { nil } {
+		dropped := turns[plan.drop_start_idx..plan.drop_end_idx].clone()
+		conv_id := if session_id.len > 0 { session_id } else { 'compact_default' }
+		h.mu.@lock()
+		if h.tool_ctx.sgf_ctrl != unsafe { nil } {
+			mut sgf_c := h.tool_ctx.sgf_ctrl
+			_ = kv.offload_compacted_turns_to_sgf(mut sgf_c, conv_id, dropped, plan.drop_start_idx)
+		}
+		h.mu.unlock()
+	}
 	mut out_msgs := []string{cap: compacted.len}
 	for t in compacted {
 		out_msgs << '{"role":${jstr(t.role)},"content":${jstr(t.content)},"tokens":${t.tokens}}'
 	}
 	eff_ctx_len := if max_ctx > 0 { max_ctx } else { cfg.max_seq_len }
 	req_reply_toks := (m['max_tokens'] or { json2.Any(256) }).int()
-	eff_reply_toks, _ := clamp_or_reject_context_overflow(plan.compacted_tokens, req_reply_toks,
+	eff_reply_toks, overflow_resp := clamp_or_reject_context_overflow(plan.compacted_tokens, req_reply_toks,
 		eff_ctx_len, 1, mode == 'auto')
+	if err_r := overflow_resp {
+		return err_r
+	}
 	body := '{"ok":true,"compacted":${plan.should_compact},"used_idle_summary":${used_idle},"watermark_tokens":${plan.watermark_tokens},"compacted_tokens":${plan.compacted_tokens},"effective_max_tokens":${eff_reply_toks},"kept_prefix_tokens":${plan.kept_prefix_tokens},"kept_tail_tokens":${plan.kept_tail_tokens},"kv_preserved_prefix_pages":${plan.kv_preserved_prefix_pages},"reason":${jstr(plan.reason)},"messages":[${out_msgs.join(',')}]}'
 	return json_resp(.ok, body)
 }
@@ -491,6 +564,9 @@ pub fn (mut h Handler) handle_cache_peek(req http.Request) http.Response {
 
 	mut toks := []u32{}
 	if raw_toks := m['tokens'] {
+		if raw_toks !is []json2.Any {
+			return err_resp(.bad_request, 'tokens must be an array', 'invalid_tokens')
+		}
 		for t in raw_toks.as_array() {
 			toks << u32(t.int())
 		}
@@ -517,8 +593,18 @@ pub fn (mut h Handler) handle_cache_peek(req http.Request) http.Response {
 	mut dp_ptr := &disk_pages
 	mut ht_ptr := &hit_tier
 
-	h.run_serialized(fn [mut sched_ref, mut pt_ref, toks, ps, mut mt_ptr, mut vp_ptr, mut rp_ptr, mut dp_ptr, mut ht_ptr] () {
-		res := sched_ref.radix_tree.match_prefix_full(toks, ps)
+	has_salt := policy.cache_salt.len > 0 && eff_ns != h.namespace_hash
+	h.run_serialized(fn [mut sched_ref, mut pt_ref, toks, ps, eff_ns, has_salt, mut mt_ptr, mut vp_ptr, mut rp_ptr, mut dp_ptr, mut ht_ptr] () {
+		res := if has_salt {
+			// Domain-separated salted keys isolate tenant prefix lookups from unsalted global entries.
+			mut salted_keys := []u64{cap: toks.len}
+			for t in toks {
+				salted_keys << (eff_ns ^ (u64(t) * 0x9e3779b97f4a7c15) ^ 0x8000000000000000)
+			}
+			sched_ref.radix_tree.match_prefix_with_keys_u64(salted_keys, ps)
+		} else {
+			sched_ref.radix_tree.match_prefix_full(toks, ps)
+		}
 		mut vp := 0
 		mut rp := 0
 		mut dp := 0
@@ -638,7 +724,11 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 	h.run_serialized(fn [mut sched_ref, mut pt_ref, include_pinned, mut cr_ptr, mut cx_ptr, mut ps_ptr] () {
 		ram_cnt := pt_ref.ram_pages.len
 		pt_ref.ram_pages.clear()
-		pt_ref.ram_lru.clear()
+		pt_ref.ram_lru_prev.clear()
+		pt_ref.ram_lru_next.clear()
+		pt_ref.ram_lru_head = 0
+		pt_ref.ram_lru_tail = 0
+		pt_ref.ram_lru_len = 0
 		pt_ref.ram_bytes_used = 0
 		if include_pinned {
 			keys := pt_ref.sys_stash.keys()
@@ -660,6 +750,14 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 	})
 	mut eph := ephemeral_run_cache()
 	cleared_ephemeral := eph.clear_all()
+	mut owner_reg := ephemeral_run_owner_registry()
+	owner_reg.mu.@lock()
+	for k in owner_reg.owners.keys() {
+		if !eph.is_run_fenced(k) {
+			owner_reg.owners.delete(k)
+		}
+	}
+	owner_reg.mu.unlock()
 	return json_resp(.ok, '{"ok":true,"cleared_ram_pages":${cleared_ram},"cleared_radix_pages":${cleared_radix},"cleared_ephemeral_runs":${cleared_ephemeral},"preserved_pinned_sys":${preserved_sys}}')
 }
 
@@ -669,18 +767,80 @@ pub fn (mut h Handler) handle_cache_run(req http.Request, run_id string) http.Re
 		return err_resp(.bad_request, 'run_id path parameter is required', 'missing_run_id')
 	}
 	mut eph := ephemeral_run_cache()
+	mut owner_reg := ephemeral_run_owner_registry()
+	owner_reg.mu.@lock()
+	existing_owner := owner_reg.owners[rid] or { '' }
+	owner_reg.mu.unlock()
 	match req.method {
 		.delete {
+			if existing_owner.len > 0 && !h.caller_can_access_response(req, existing_owner) {
+				return err_resp(.not_found, 'Run `${rid}` not found', 'run_not_found')
+			}
 			erased := eph.fence_delete_run(rid)
 			return json_resp(.ok, '{"ok":true,"run_id":${jstr(rid)},"fenced":true,"erased":${erased}}')
 		}
 		.get {
+			if existing_owner.len > 0 && !h.caller_can_access_response(req, existing_owner) {
+				return err_resp(.not_found, 'Run `${rid}` not found', 'run_not_found')
+			}
 			fenced := eph.is_run_fenced(rid)
 			st := eph.stats()
 			return json_resp(.ok, '{"run_id":${jstr(rid)},"fenced":${fenced},"active_entries":${st.entries},"used_bytes":${st.used_bytes}}')
 		}
+		.put {
+			if existing_owner.len > 0 && !h.caller_can_access_response(req, existing_owner) {
+				return err_resp(.forbidden, 'Forbidden: run_id belongs to another tenant', 'forbidden')
+			}
+			m := decode_json_object(req.data) or {
+				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+			}
+			payload_str := (m['payload'] or { json2.Any('') }).str()
+			if payload_str.len == 0 {
+				return err_resp(.bad_request, 'payload is required', 'missing_payload')
+			}
+			if payload_str.len > 4 * 1024 * 1024 {
+				return err_resp(.request_entity_too_large, 'ephemeral cache payload exceeds 4 MiB cap', 'payload_too_large')
+			}
+			secret_str := (m['client_secret'] or { json2.Any('') }).str()
+			tenant_salt := (m['tenant_salt'] or { json2.Any('') }).str()
+			ttl_sec := (m['ttl_sec'] or { json2.Any(300) }).int()
+			zdr_no_store := (m['zdr_no_store'] or { json2.Any(false) }).bool()
+			caller_owner := request_owner_key_hash(req)
+			mut claimed_owner := false
+			owner_reg.mu.@lock()
+			cur_owner := owner_reg.owners[rid] or { '' }
+			if cur_owner.len > 0 && !h.caller_can_access_response(req, cur_owner) {
+				owner_reg.mu.unlock()
+				return err_resp(.forbidden, 'Forbidden: run_id belongs to another tenant', 'forbidden')
+			}
+			if cur_owner.len == 0 && caller_owner.len > 0 {
+				owner_reg.owners[rid] = caller_owner
+				claimed_owner = true
+			}
+			owner_reg.mu.unlock()
+			stored := eph.put_at(rid, secret_str.bytes(), tenant_salt, payload_str.bytes(),
+				ttl_sec, zdr_no_store, time.now().unix_nano()) or {
+				if claimed_owner {
+					owner_reg.mu.@lock()
+					if (owner_reg.owners[rid] or { '' }) == caller_owner {
+						owner_reg.owners.delete(rid)
+					}
+					owner_reg.mu.unlock()
+				}
+				return err_resp(.conflict, err.msg(), 'ephemeral_put_rejected')
+			}
+			if !stored && claimed_owner {
+				owner_reg.mu.@lock()
+				if (owner_reg.owners[rid] or { '' }) == caller_owner {
+					owner_reg.owners.delete(rid)
+				}
+				owner_reg.mu.unlock()
+			}
+			st := eph.stats()
+			return json_resp(.ok, '{"ok":true,"run_id":${jstr(rid)},"stored":${stored},"active_entries":${st.entries},"used_bytes":${st.used_bytes}}')
+		}
 		else {
-			return err_resp(.method_not_allowed, 'DELETE or GET required on /v1/cache/run/{run_id}', 'method_not_allowed')
+			return err_resp(.method_not_allowed, 'GET, PUT, or DELETE required on /v1/cache/run/{run_id}', 'method_not_allowed')
 		}
 	}
 }
@@ -749,8 +909,29 @@ pub:
 	probe_token_count      int
 }
 
+struct ReplicaIdentityCache {
+mut:
+	mu      sync.Mutex
+	valid   bool
+	epoch   u64
+	ns_hash u64
+	proof   ReplicaIdentityProof
+}
+
+const global_replica_identity_cache = &ReplicaIdentityCache{}
+
 pub fn compute_replica_identity_proof(h &Handler) ReplicaIdentityProof {
 	cfg := h.cfg_store.snapshot()
+	mut cache := unsafe { global_replica_identity_cache }
+	cache.mu.@lock()
+	if cache.valid && cache.epoch == cfg.epoch && cache.ns_hash == h.namespace_hash
+		&& cache.proof.served_name == cfg.served_name && cache.proof.kv_codec == cfg.kv_codec
+		&& cache.proof.cache_mode == h.opts.cache_mode {
+		cached := cache.proof
+		cache.mu.unlock()
+		return cached
+	}
+	cache.mu.unlock()
 	arch := if h.opts.model != unsafe { nil } && h.opts.model.manifest.cfg.arch.len > 0 {
 		h.opts.model.manifest.cfg.arch
 	} else {
@@ -804,7 +985,7 @@ pub fn compute_replica_identity_proof(h &Handler) ReplicaIdentityProof {
 	ns_hex := '${h.namespace_hash:016x}'
 	eq_sha := sha256.hexhash('${code_sha}|${weights_sha}|${tok_sha}|${ns_hex}')
 
-	return ReplicaIdentityProof{
+	proof := ReplicaIdentityProof{
 		served_name:            cfg.served_name
 		arch:                   arch
 		kv_codec:               cfg.kv_codec
@@ -816,6 +997,13 @@ pub fn compute_replica_identity_proof(h &Handler) ReplicaIdentityProof {
 		equivalence_sha256:     eq_sha
 		probe_token_count:      probe_toks
 	}
+	cache.mu.@lock()
+	cache.valid = true
+	cache.epoch = cfg.epoch
+	cache.ns_hash = h.namespace_hash
+	cache.proof = proof
+	cache.mu.unlock()
+	return proof
 }
 
 pub fn (mut h Handler) handle_replica_identity_v2(req http.Request) http.Response {
@@ -877,7 +1065,13 @@ pub fn (mut h Handler) handle_consensus_select(req http.Request) http.Response {
 	}
 	disable_stuck := (m['disable_stuck_quorum'] or { json2.Any(false) }).bool()
 	reject_hollow := (m['reject_hollow'] or { json2.Any(true) }).bool()
-	raw_cands := (m['candidates'] or { json2.Any([]json2.Any{}) }).as_array()
+	raw_cands_any := m['candidates'] or {
+		return err_resp(.bad_request, 'candidates array is required', 'missing_candidates')
+	}
+	if raw_cands_any !is []json2.Any {
+		return err_resp(.bad_request, 'candidates must be an array', 'invalid_candidates')
+	}
+	raw_cands := raw_cands_any.as_array()
 	if raw_cands.len == 0 {
 		return err_resp(.bad_request, 'candidates array is required', 'missing_candidates')
 	}
@@ -886,6 +1080,9 @@ pub fn (mut h Handler) handle_consensus_select(req http.Request) http.Response {
 	mut total_unclosed_tc := 0
 	mut hollow_flags := []bool{cap: raw_cands.len}
 	for i, item in raw_cands {
+		if item !is map[string]json2.Any {
+			return err_resp(.bad_request, 'each candidate must be an object', 'invalid_candidates')
+		}
 		cm := item.as_map()
 		idx := (cm['index'] or { json2.Any(i) }).int()
 		text := (cm['text'] or { json2.Any('') }).str()
@@ -895,6 +1092,9 @@ pub fn (mut h Handler) handle_consensus_select(req http.Request) http.Response {
 		mut dc_score := (cm['deepconf_score'] or { json2.Any(0.0) }).f64()
 		if dc_score == 0.0 {
 			if raw_lps := cm['token_logprobs'] {
+				if raw_lps !is []json2.Any {
+					return err_resp(.bad_request, 'token_logprobs must be an array', 'invalid_candidates')
+				}
 				arr := raw_lps.as_array()
 				if arr.len > 0 {
 					mut lps := []f32{cap: arr.len}
@@ -910,11 +1110,20 @@ pub fn (mut h Handler) handle_consensus_select(req http.Request) http.Response {
 		}
 		mut tools := []cognition.ParsedToolCall{}
 		if raw_tcs := cm['tool_calls'] {
+			if raw_tcs !is []json2.Any {
+				return err_resp(.bad_request, 'tool_calls must be an array', 'invalid_candidates')
+			}
 			for tc_any in raw_tcs.as_array() {
+				if tc_any !is map[string]json2.Any {
+					return err_resp(.bad_request, 'each tool_call must be an object', 'invalid_candidates')
+				}
 				tcm := tc_any.as_map()
 				tname := (tcm['name'] or { json2.Any('') }).str()
 				mut targs := map[string]string{}
 				if args_any := tcm['args'] {
+					if args_any !is map[string]json2.Any {
+						return err_resp(.bad_request, 'tool_call args must be an object', 'invalid_candidates')
+					}
 					for ak, av in args_any.as_map() {
 						targs[ak] = av.str()
 					}

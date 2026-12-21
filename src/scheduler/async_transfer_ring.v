@@ -68,6 +68,78 @@ pub fn completion_cookie_seq(cookie u64) u64 {
 	return cookie & (~transfer_completion_fault_bit)
 }
 
+fn next_pow2_int(n int) int {
+	mut p := 1
+	for p < n {
+		p <<= 1
+	}
+	return p
+}
+
+struct TransferTierRing {
+mut:
+	buf  []TransferCommand
+	mask u64
+	head u64
+	tail u64
+	cap  int
+}
+
+fn new_transfer_tier_ring(cap int) TransferTierRing {
+	ring_cap := next_pow2_int(if cap > 0 { cap } else { 1 })
+	return TransferTierRing{
+		buf:  []TransferCommand{len: ring_cap}
+		mask: u64(ring_cap - 1)
+		head: 0
+		tail: 0
+		cap:  cap
+	}
+}
+
+@[inline]
+fn (q &TransferTierRing) len() int {
+	return int(q.tail - q.head)
+}
+
+@[inline]
+fn (mut q TransferTierRing) push(cmd TransferCommand) {
+	q.buf[int(q.tail & q.mask)] = cmd
+	q.tail++
+}
+
+fn pop_eligible_from_tier(mut q TransferTierRing, filter_epoch bool, allow_d2d bool, cancel_epoch u64) (?TransferCommand, u64, bool) {
+	mut dropped := u64(0)
+	for q.head < q.tail {
+		front := q.buf[int(q.head & q.mask)]
+		if filter_epoch && front.epoch < cancel_epoch {
+			q.head++
+			dropped++
+			continue
+		}
+		if allow_d2d || front.direction != .disk_to_dev {
+			q.head++
+			return front, dropped, false
+		}
+		// Head is a disk_to_dev command and bounce_slots_free == 0:
+		// scan ahead for the first non-disk_to_dev command to avoid head-of-line blocking.
+		for pos := q.head + 1; pos < q.tail; pos++ {
+			cand := q.buf[int(pos & q.mask)]
+			if filter_epoch && cand.epoch < cancel_epoch {
+				continue
+			}
+			if cand.direction != .disk_to_dev {
+				for p := pos; p > q.head; p-- {
+					q.buf[int(p & q.mask)] = q.buf[int((p - 1) & q.mask)]
+				}
+				q.head++
+				return cand, dropped, true
+			}
+		}
+		return none, dropped, true
+	}
+	return none, dropped, false
+}
+
 pub struct AsyncTransferRing {
 pub:
 	per_tier_cap       int
@@ -76,9 +148,9 @@ pub mut:
 	bounce_slots_free   int
 	cancel_epoch        u64
 	next_cmd_id         u64
-	urgent_queue        []TransferCommand
-	normal_queue        []TransferCommand
-	background_queue    []TransferCommand
+	urgent_ring         TransferTierRing
+	normal_ring         TransferTierRing
+	background_ring     TransferTierRing
 	in_flight_h2d       []TransferCommand
 	in_flight_d2h       []TransferCommand
 	completions         map[u64]u64
@@ -100,6 +172,9 @@ pub fn new_async_transfer_ring(per_tier_cap int, bounce_slots int) !AsyncTransfe
 		bounce_slots_free:  bounce_slots
 		cancel_epoch:       1
 		next_cmd_id:        1
+		urgent_ring:        new_transfer_tier_ring(per_tier_cap)
+		normal_ring:        new_transfer_tier_ring(per_tier_cap)
+		background_ring:    new_transfer_tier_ring(per_tier_cap)
 		completions:        map[u64]u64{}
 	}
 }
@@ -110,17 +185,17 @@ pub fn (mut r AsyncTransferRing) enqueue(priority TransferPriority, direction Tr
 	}
 	match priority {
 		.urgent {
-			if r.urgent_queue.len >= r.per_tier_cap {
+			if r.urgent_ring.len() >= r.per_tier_cap {
 				return error('urgent transfer ring full (cap=${r.per_tier_cap})')
 			}
 		}
 		.normal {
-			if r.normal_queue.len >= r.per_tier_cap {
+			if r.normal_ring.len() >= r.per_tier_cap {
 				return error('normal transfer ring full (cap=${r.per_tier_cap})')
 			}
 		}
 		.background {
-			if r.background_queue.len >= r.per_tier_cap {
+			if r.background_ring.len() >= r.per_tier_cap {
 				return error('background transfer ring full (cap=${r.per_tier_cap})')
 			}
 		}
@@ -140,97 +215,82 @@ pub fn (mut r AsyncTransferRing) enqueue(priority TransferPriority, direction Tr
 		status:       .queued
 	}
 	match priority {
-		.urgent { r.urgent_queue << cmd }
-		.normal { r.normal_queue << cmd }
-		.background { r.background_queue << cmd }
+		.urgent { r.urgent_ring.push(cmd) }
+		.normal { r.normal_ring.push(cmd) }
+		.background { r.background_ring.push(cmd) }
 	}
 	return id
 }
 
-// advance_cancel_epoch increments the generation counter and drops all stale
-// queued normal/background commands while strictly preserving urgent commands.
+// advance_cancel_epoch increments the generation counter in O(1) zero-alloc
+// and invalidates all stale queued normal/background commands while strictly
+// preserving urgent commands.
 pub fn (mut r AsyncTransferRing) advance_cancel_epoch() u64 {
 	r.cancel_epoch++
-	mut kept_normal := []TransferCommand{}
-	for cmd in r.normal_queue {
-		if cmd.epoch >= r.cancel_epoch {
-			kept_normal << cmd
-		} else {
-			r.dropped_stale_count++
-		}
+	n_stale := r.normal_ring.len()
+	if n_stale > 0 {
+		r.dropped_stale_count += u64(n_stale)
+		r.normal_ring.head = r.normal_ring.tail
 	}
-	r.normal_queue = kept_normal.clone()
-	mut kept_bg := []TransferCommand{}
-	for cmd in r.background_queue {
-		if cmd.epoch >= r.cancel_epoch {
-			kept_bg << cmd
-		} else {
-			r.dropped_stale_count++
-		}
+	b_stale := r.background_ring.len()
+	if b_stale > 0 {
+		r.dropped_stale_count += u64(b_stale)
+		r.background_ring.head = r.background_ring.tail
 	}
-	r.background_queue = kept_bg.clone()
 	return r.cancel_epoch
 }
 
-fn (mut r AsyncTransferRing) pop_eligible_from_urgent() ?TransferCommand {
-	if r.urgent_queue.len == 0 {
-		return none
-	}
-	cmd := r.urgent_queue[0]
-	r.urgent_queue.delete(0)
-	return cmd
-}
-
-fn (mut r AsyncTransferRing) pop_eligible_from_normal() ?TransferCommand {
-	for r.normal_queue.len > 0 {
-		cmd := r.normal_queue[0]
-		r.normal_queue.delete(0)
-		if cmd.epoch < r.cancel_epoch {
-			r.dropped_stale_count++
-			continue
-		}
-		return cmd
-	}
-	return none
-}
-
-fn (mut r AsyncTransferRing) pop_eligible_from_background() ?TransferCommand {
-	for r.background_queue.len > 0 {
-		cmd := r.background_queue[0]
-		r.background_queue.delete(0)
-		if cmd.epoch < r.cancel_epoch {
-			r.dropped_stale_count++
-			continue
-		}
-		return cmd
-	}
-	return none
-}
-
 // dispatch_next dequeues in strict priority order (urgent > normal > background),
-// reserves a bounce slot for fused disk_to_dev transfers, and routes dev_to_host
-// onto the dedicated full-duplex D2H lane.
+// reserves a bounce slot for fused disk_to_dev transfers without head-of-line
+// blocking non-disk_to_dev transfers when bounce_slots_free == 0, and routes
+// dev_to_host onto the dedicated full-duplex D2H lane.
 pub fn (mut r AsyncTransferRing) dispatch_next() !TransferCommand {
+	allow_d2d := r.bounce_slots_free > 0
+	mut saw_blocked_d2d := false
 	mut cmd := TransferCommand{}
-	if c := r.pop_eligible_from_urgent() {
+	mut found := false
+
+	u_cmd, u_drop, u_blk := pop_eligible_from_tier(mut r.urgent_ring, false, allow_d2d,
+		r.cancel_epoch)
+	r.dropped_stale_count += u_drop
+	if u_blk {
+		saw_blocked_d2d = true
+	}
+	if c := u_cmd {
 		cmd = c
-	} else if c := r.pop_eligible_from_normal() {
-		cmd = c
-	} else if c := r.pop_eligible_from_background() {
-		cmd = c
-	} else {
+		found = true
+	}
+	if !found {
+		n_cmd, n_drop, n_blk := pop_eligible_from_tier(mut r.normal_ring, true, allow_d2d,
+			r.cancel_epoch)
+		r.dropped_stale_count += n_drop
+		if n_blk {
+			saw_blocked_d2d = true
+		}
+		if c := n_cmd {
+			cmd = c
+			found = true
+		}
+	}
+	if !found {
+		b_cmd, b_drop, b_blk := pop_eligible_from_tier(mut r.background_ring, true, allow_d2d,
+			r.cancel_epoch)
+		r.dropped_stale_count += b_drop
+		if b_blk {
+			saw_blocked_d2d = true
+		}
+		if c := b_cmd {
+			cmd = c
+			found = true
+		}
+	}
+	if !found {
+		if saw_blocked_d2d {
+			return error('no free pinned bounce slots for disk_to_dev transfer')
+		}
 		return error('no eligible transfer commands queued')
 	}
 	if cmd.direction == .disk_to_dev {
-		if r.bounce_slots_free <= 0 {
-			// Re-queue at head of its priority tier so no work is lost.
-			match cmd.priority {
-				.urgent { r.urgent_queue.insert(0, cmd) }
-				.normal { r.normal_queue.insert(0, cmd) }
-				.background { r.background_queue.insert(0, cmd) }
-			}
-			return error('no free pinned bounce slots for disk_to_dev transfer')
-		}
 		r.bounce_slots_free--
 		cmd.bounce_slot = r.bounce_slots_total - r.bounce_slots_free - 1
 	}
@@ -300,7 +360,7 @@ pub fn (r &AsyncTransferRing) read_completion_payload_safe(cmd_id u64) !u64 {
 }
 
 pub fn (r &AsyncTransferRing) pending_counts() (int, int, int) {
-	return r.urgent_queue.len, r.normal_queue.len, r.background_queue.len
+	return r.urgent_ring.len(), r.normal_ring.len(), r.background_ring.len()
 }
 
 // ============================================================================

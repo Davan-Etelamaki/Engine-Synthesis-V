@@ -444,6 +444,21 @@ pub fn (ls &LoraStack) apply_module(module_key string, y_f16 voidptr, x_f16 void
 
 pub fn (mut ls LoraStack) close() {
 	if cuda.is_cuda_enabled() {
+		mut has_dev := ls.abl_proj.vec_dev != unsafe { nil }
+		if !has_dev {
+			for ad in ls.adapters {
+				if ad.a_dev != unsafe { nil } || ad.b_dev != unsafe { nil } {
+					has_dev = true
+					break
+				}
+			}
+		}
+		if has_dev {
+			rc_sync := cuda.device_synchronize()
+			if rc_sync != 0 {
+				eprintln('[lora] WARN: device_synchronize before free failed: rc=${rc_sync}')
+			}
+		}
 		for ad in ls.adapters {
 			if ad.a_dev != unsafe { nil } {
 				cuda.free_device(ad.a_dev)

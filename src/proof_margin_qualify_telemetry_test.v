@@ -1,3 +1,6 @@
+// Scope: Margin qualification, typed local PPR, GDN decay, MoE prefetch, and Cauchy-Schwarz certificates.
+// Targets: qualification gate, PPR edge conservation, decay half-life, fragility tripwire, and top-k bounds.
+// Invariants: canonical edge weight ordering, sound top-k certificates, and active sabotage detection.
 module main
 
 import cognition

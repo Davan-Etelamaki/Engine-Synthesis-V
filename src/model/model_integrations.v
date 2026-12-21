@@ -23,6 +23,8 @@ fn (m &Qwen4ExpModel) wire_tokenizer_loader_integrations(diag_q4bin_path string)
 
 	// MoE prefetch queue
 	mut mq := loader.new_moe_prefetch_queue(4)
+	mq.enqueue(0, 0, 0, 0)
+	_, _ = mq.stats()
 	_ = mq.drain_ready()
 
 	// Quant descriptor & PLE table helpers
@@ -96,7 +98,10 @@ fn (m &Qwen4ExpModel) wire_tokenizer_loader_integrations(diag_q4bin_path string)
 // wire_cognition_integrations exercises loop Riccati/gear/gauge equilibration
 // and head-packed loop decode planning.
 fn (m &Qwen4ExpModel) wire_cognition_integrations() {
-	comp := cognition.new_skip_gated_compensator(2, 1, 1.0, [f64(0.5), 0.5], [f64(0.5), 0.5]) or {
+	comp := cognition.new_skip_gated_compensator(2, 1, 1.0, [f64(0.5), 0.5], [
+		f64(0.5),
+		0.5,
+	]) or {
 		cognition.SkipGatedCompensator{}
 	}
 	_ = comp.apply([f64(1.0), 0.5], 0.5) or { []f64{} }
@@ -115,8 +120,8 @@ fn (m &Qwen4ExpModel) wire_cognition_integrations() {
 		cognition.EchoLockStepResult{}
 	}
 	_ = cognition.is_gauge_group_allowed_for_gated_attn(.g1_rmsnorm_linear)
-	_, _ = cognition.equilibrate_g1_rmsnorm_linear([f64(1.0), 1.0], [[f64(1.0), 0.0],
-		[f64(0.0), 1.0]], [f64(1.0), 1.0]) or { []f64{}, [][]f64{} }
+	_, _ = cognition.equilibrate_g1_rmsnorm_linear([f64(1.0), 1.0], [[f64(1.0), 0.0], [f64(0.0),
+		1.0]], [f64(1.0), 1.0]) or { []f64{}, [][]f64{} }
 	_, _ = cognition.equilibrate_g2_rope_qk_pair([f64(1.0), 0.0], [f64(1.0), 0.0], [f64(1.0)]) or {
 		[]f64{}, []f64{}
 	}
@@ -162,6 +167,44 @@ fn (m &Qwen4ExpModel) wire_model_local_integrations() {
 	_ = mb.ha_wait(seq, 4) or { 0 }
 
 	_ = optimize_contended_moe_miss(ContendedLinkParams{}, [0, 1], [4, 1])
+
+	// Abliteration / Fisher-LDA & weight-bake orthogonalization
+	lda_dir := compute_fisher_lda_direction([[f32(1.0), 0.0]], [[f32(0.0), 1.0]], f32(1e-4)) or {
+		[f32(1.0), 0.0]
+	}
+	_ = plan_weight_bake_orthogonalize([[f32(1.0), 0.0]], lda_dir, f32(1.0)) or { [][]f32{} }
+
+	// Architecture mHC Sinkhorn projection & Block AttnRes depth weights
+	_ = mhc_sinkhorn_project([[f32(1.0), 0.5], [f32(0.5), 1.0]], 4) or { [][]f32{} }
+	_ = block_attnres_weights([f32(1.0), 0.5], f32(1.0)) or { []f32{} }
+
+	// Backend dispatch, RDNA UMA guard, Vulkan/Seismic preflight, NVRTC, CPU SIMD, dual-GPU peer
+	rt_cap := select_runtime_backend(120)
+	best_cap := select_best_backend([rt_cap], false, u32(0)) or { rt_cap }
+	uma_guard := RdnaUmaGuard{
+		total_uma_bytes:  u64(16) * 1024 * 1024 * 1024
+		os_reserve_bytes: u64(4) * 1024 * 1024 * 1024
+	}
+	_ = uma_guard.check_allocation(1024, 0) or { false }
+	_ = vulkan_smem_preflight(u32(16384), u32(49152), u32(256)) or { false }
+	validate_seismic_plan(SeismicKernelPlan{
+		tile_m: 64
+		tile_n: 64
+		tile_k: 32
+	}, best_cap) or {}
+	_ = build_nvrtc_flags(120, true, true)
+	_ = cpu_simd_dot_f32([f32(1.0), 2.0], [f32(3.0), 4.0]) or { f32(0.0) }
+	_ = cpu_simd_rmsnorm_f32([f32(1.0), 2.0], [f32(1.0), 1.0], f32(1e-5)) or { []f32{} }
+	_ = plan_dual_gpu_peer_graph(0, 1, true, 64.0, u64(4096)) or { DualGpuPeerGraphPlan{} }
+
+	// CPU registry, ephemeral patch summary, CPU logit sampler, vision grid & mmproj discovery
+	cpu_reg := CpuModelRegistry{}
+	_ = cpu_reg.list_names()
+	_ = m.ephemeral_patch.total_edits()
+	_, _ = ext_cpu_sample_logits([f32(0.1), 0.9], f32(0.0), 1, f32(1.0), f32(0.0), 0.5)
+	v_spec := detect_vision_tower_family('qwen2_vl', []string{})
+	_, _, _, _ = compute_vision_grid_tokens(v_spec, 224, 224, 1) or { 0, 0, 0, 0 }
+	_ = discover_sibling_mmproj('/tmp', 'model', v_spec.family) or { MmprojCandidate{} }
 }
 
 // wire_model_subsystem_integrations is invoked from model startup warmup when stage
@@ -177,4 +220,6 @@ fn (m &Qwen4ExpModel) wire_model_subsystem_integrations() {
 // wire_model_mutable_integrations exercises mutable Qwen4ExpModel replay helpers.
 fn (mut m Qwen4ExpModel) wire_model_mutable_integrations() {
 	m.replay_proj_keep_many_slots([]i32{}, []i32{}, 0) or {}
+	_ = m.init_green_context_pair(0, 0)
+	_ = m.score_next_token_logits([]u32{}, []u32{}, 0, []i32{}, 0, true) or { []f32{} }
 }

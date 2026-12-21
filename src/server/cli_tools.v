@@ -123,7 +123,23 @@ fn run_cli_oracle_check() {
 	direct := substrate.simulate_direct_sample(probs, 42, 1000)
 	levi := substrate.simulate_leviathan_sample(probs, probs, 42, 1000, false)
 	spec_verdict := substrate.evaluate_spec_dist_gate(direct, levi, 0.05, 3.0)
-	println('{"logit_ok":${logit_rep.passed},"tmpl_ok":${tmpl_rep.exact_match},"contract_ok":${contract.passed},"quant_ok":${quant_ok},"lora_ok":${lora_ok},"spec_dist_ok":${spec_verdict.passed}}')
+	regrade_rep := substrate.evaluate_regrade_suite('cli_smoke', [
+		substrate.TaskRegradeItem{
+			task_id:      'smoke_1'
+			suite:        'cli_smoke'
+			baseline_ok:  true
+			candidate_ok: true
+		},
+	], 0)
+	ui_verdict := substrate.validate_ui_test_manifest([
+		substrate.PlaywrightScenario{
+			name:               'admin_smoke'
+			route:              '/admin'
+			selectors:          ['#root']
+			allow_external_net: false
+		},
+	])
+	println('{"logit_ok":${logit_rep.passed},"tmpl_ok":${tmpl_rep.exact_match},"contract_ok":${contract.passed},"quant_ok":${quant_ok},"lora_ok":${lora_ok},"spec_dist_ok":${spec_verdict.passed},"regrade_ok":${regrade_rep.gate_passed},"ui_manifest_ok":${ui_verdict.valid}}')
 }
 
 fn run_cli_calibrate_offline() {

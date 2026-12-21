@@ -8,10 +8,13 @@ import time
 
 #flag linux -ldl
 #include <dlfcn.h>
+#include <sys/stat.h>
 
 fn C.dlopen(filename &char, flags int) voidptr
 fn C.dlsym(handle voidptr, symbol &char) voidptr
 fn C.dlclose(handle voidptr) int
+fn C.chmod(path &char, mode u32) int
+fn C.geteuid() u32
 
 const rtld_lazy = 0x00001
 const rtld_local = 0x00000
@@ -59,20 +62,20 @@ pub:
 
 pub struct NvmlProbe {
 mut:
-	mu                sync.Mutex
-	initialized       bool
-	available         bool
-	gated_reason      string
-	lib_handle        voidptr
-	dev_handle        voidptr
-	fn_shutdown       voidptr
-	fn_util           voidptr
-	fn_temp           voidptr
-	fn_power          voidptr
-	fn_power_limit    voidptr
-	fn_clock          voidptr
-	fn_mem            voidptr
-	fn_throttle       voidptr
+	mu             sync.Mutex
+	initialized    bool
+	available      bool
+	gated_reason   string
+	lib_handle     voidptr
+	dev_handle     voidptr
+	fn_shutdown    voidptr
+	fn_util        voidptr
+	fn_temp        voidptr
+	fn_power       voidptr
+	fn_power_limit voidptr
+	fn_clock       voidptr
+	fn_mem         voidptr
+	fn_throttle    voidptr
 }
 
 // desktop_compositor_present detects an active desktop session (X11 or Wayland)
@@ -120,6 +123,10 @@ pub fn (mut p NvmlProbe) init(device_index u32) bool {
 	defer {
 		p.mu.unlock()
 	}
+	return p.init_locked(device_index)
+}
+
+fn (mut p NvmlProbe) init_locked(device_index u32) bool {
 	if p.initialized {
 		return p.available
 	}
@@ -190,12 +197,12 @@ pub fn (mut p NvmlProbe) init(device_index u32) bool {
 }
 
 pub fn (mut p NvmlProbe) sample() NvmlSample {
-	if !p.initialized {
-		p.init(0)
-	}
 	p.mu.@lock()
 	defer {
 		p.mu.unlock()
+	}
+	if !p.initialized {
+		p.init_locked(0)
 	}
 	if !p.available || p.dev_handle == unsafe { nil } {
 		return NvmlSample{
@@ -301,17 +308,31 @@ pub fn (s &NvmlSample) to_json() string {
 
 // ---------- Zero-VRAM /dev/shm 4 KiB Lock-Free Telemetry Snapshot ----------
 
+pub fn shm_telemetry_dir() string {
+	xdg := os.getenv('XDG_RUNTIME_DIR').trim_space()
+	if xdg.len > 0 && os.is_abs_path(xdg) && os.is_dir(xdg) {
+		return os.join_path(xdg, 'engine-synthesis-shm')
+	}
+	return '/dev/shm/esv-${C.geteuid()}'
+}
+
 pub fn shm_telemetry_path(port int) string {
-	return '/dev/shm/esv_telemetry_${port}.shm'
+	return os.join_path(shm_telemetry_dir(), 'esv_telemetry_${port}.shm')
 }
 
 // write_shm_telemetry writes a fixed 4096-byte snapshot (16-byte header + JSON payload)
-// into /dev/shm/esv_telemetry_<port>.shm via atomic rename for lock-free readers.
+// into a private 0700 directory via atomic rename for lock-free readers.
 pub fn write_shm_telemetry(port int, payload_json string) !string {
-	path := shm_telemetry_path(port)
-	if !os.is_dir('/dev/shm') {
+	dir := shm_telemetry_dir()
+	if !os.is_dir('/dev/shm') && os.getenv('XDG_RUNTIME_DIR').trim_space().len == 0 {
 		return error('/dev/shm unavailable')
 	}
+	os.mkdir_all(dir)!
+	if os.is_link(dir) {
+		return error('refusing symlink shm telemetry dir: ${dir}')
+	}
+	C.chmod(dir.str, 0o700)
+	path := shm_telemetry_path(port)
 	tmp_path := '${path}.tmp.${os.getpid()}'
 	mut buf := []u8{len: shm_telemetry_size}
 	// Header: 4B magic "ESV1", 4B payload_len (LE), 8B unix_ms (LE)
@@ -333,6 +354,7 @@ pub fn write_shm_telemetry(port int, payload_json string) !string {
 		buf[16 + i] = payload_json[i]
 	}
 	os.write_file_array(tmp_path, buf)!
+	C.chmod(tmp_path.str, 0o600)
 	os.mv(tmp_path, path) or {
 		os.rm(tmp_path) or {}
 		return err
@@ -340,7 +362,7 @@ pub fn write_shm_telemetry(port int, payload_json string) !string {
 	return path
 }
 
-fn read_shm_telemetry(port int) !string {
+pub fn read_shm_telemetry(port int) !string {
 	path := shm_telemetry_path(port)
 	raw := os.read_bytes(path)!
 	if raw.len < 16 || raw[0] != `E` || raw[1] != `S` || raw[2] != `V` || raw[3] != `1` {
@@ -379,6 +401,8 @@ pub:
 }
 
 pub struct AdaptiveEcu {
+mut:
+	mu sync.Mutex
 pub mut:
 	mode            PowerMode = .auto_mode
 	last_temp_c     int
@@ -388,6 +412,10 @@ pub mut:
 }
 
 pub fn (mut ecu AdaptiveEcu) evaluate(temp_c int, active_batch int, is_prefill bool) EcuAction {
+	ecu.mu.@lock()
+	defer {
+		ecu.mu.unlock()
+	}
 	ecu.last_temp_c = temp_c
 	if !ecu.has_sample {
 		ecu.smoothed_temp_c = f32(temp_c)
@@ -479,6 +507,8 @@ pub:
 }
 
 pub struct ExpertHeatTracker {
+mut:
+	mu sync.Mutex
 pub mut:
 	num_layers   int
 	num_experts  int
@@ -503,6 +533,10 @@ pub fn new_expert_heat_tracker(num_layers int, num_experts int) ExpertHeatTracke
 }
 
 pub fn (mut t ExpertHeatTracker) record_route(layer_idx int, expert_ids []int) {
+	t.mu.@lock()
+	defer {
+		t.mu.unlock()
+	}
 	if layer_idx < 0 || layer_idx >= t.num_layers {
 		return
 	}
@@ -515,7 +549,7 @@ pub fn (mut t ExpertHeatTracker) record_route(layer_idx int, expert_ids []int) {
 	}
 }
 
-pub fn (t &ExpertHeatTracker) top_experts(k int) []ExpertHeatEntry {
+fn (t &ExpertHeatTracker) top_experts_locked(k int) []ExpertHeatEntry {
 	if t.num_experts <= 0 || t.total_routes == 0 {
 		return []ExpertHeatEntry{}
 	}
@@ -538,9 +572,16 @@ pub fn (t &ExpertHeatTracker) top_experts(k int) []ExpertHeatEntry {
 	return entries
 }
 
-// layer_entropy returns the normalized Shannon entropy [0.0, 1.0] of expert
-// selections in layer_idx (1.0 = perfectly uniform across all experts).
-pub fn (t &ExpertHeatTracker) layer_entropy(layer_idx int) f64 {
+pub fn (t &ExpertHeatTracker) top_experts(k int) []ExpertHeatEntry {
+	mut m := unsafe { t }
+	m.mu.@lock()
+	defer {
+		m.mu.unlock()
+	}
+	return t.top_experts_locked(k)
+}
+
+fn (t &ExpertHeatTracker) layer_entropy_locked(layer_idx int) f64 {
 	if layer_idx < 0 || layer_idx >= t.num_layers || t.num_experts <= 1 {
 		return 0.0
 	}
@@ -566,8 +607,24 @@ pub fn (t &ExpertHeatTracker) layer_entropy(layer_idx int) f64 {
 	return ent / max_ent
 }
 
+// layer_entropy returns the normalized Shannon entropy [0.0, 1.0] of expert
+// selections in layer_idx (1.0 = perfectly uniform across all experts).
+pub fn (t &ExpertHeatTracker) layer_entropy(layer_idx int) f64 {
+	mut m := unsafe { t }
+	m.mu.@lock()
+	defer {
+		m.mu.unlock()
+	}
+	return t.layer_entropy_locked(layer_idx)
+}
+
 pub fn (t &ExpertHeatTracker) to_json(top_k int) string {
-	top := t.top_experts(top_k)
+	mut m := unsafe { t }
+	m.mu.@lock()
+	defer {
+		m.mu.unlock()
+	}
+	top := t.top_experts_locked(top_k)
 	mut sb := strings.new_builder(512)
 	sb.write_string('{"num_layers":${t.num_layers},"num_experts":${t.num_experts},"total_routes":${t.total_routes},"top_experts":[')
 	for i, e in top {
@@ -581,7 +638,7 @@ pub fn (t &ExpertHeatTracker) to_json(top_k int) string {
 		if l > 0 {
 			sb.write_u8(`,`)
 		}
-		ent := t.layer_entropy(l)
+		ent := t.layer_entropy_locked(l)
 		sb.write_string('${ent:.4f}')
 	}
 	sb.write_string(']}')
@@ -600,6 +657,8 @@ pub mut:
 }
 
 pub struct KernelCoverageWatchdog {
+mut:
+	mu sync.Mutex
 pub mut:
 	graph_hits       u64
 	graph_misses     u64
@@ -613,27 +672,39 @@ pub mut:
 }
 
 pub fn (mut w KernelCoverageWatchdog) record_graph_hit() {
+	w.mu.@lock()
 	w.graph_hits++
+	w.mu.unlock()
 }
 
 pub fn (mut w KernelCoverageWatchdog) record_graph_miss() {
+	w.mu.@lock()
 	w.graph_misses++
+	w.mu.unlock()
 }
 
 pub fn (mut w KernelCoverageWatchdog) record_eager_fallback() {
+	w.mu.@lock()
 	w.eager_fallbacks++
+	w.mu.unlock()
 }
 
 pub fn (mut w KernelCoverageWatchdog) record_vision_call() {
+	w.mu.@lock()
 	w.vision_calls++
+	w.mu.unlock()
 }
 
 pub fn (mut w KernelCoverageWatchdog) record_disk_restore() {
+	w.mu.@lock()
 	w.disk_restores++
+	w.mu.unlock()
 }
 
 pub fn (mut w KernelCoverageWatchdog) record_faulted_job() {
+	w.mu.@lock()
 	w.faulted_jobs++
+	w.mu.unlock()
 }
 
 // record_kernel_launch tracks per-kernel launch counts, latency, and SM-starvation
@@ -641,6 +712,10 @@ pub fn (mut w KernelCoverageWatchdog) record_faulted_job() {
 pub fn (mut w KernelCoverageWatchdog) record_kernel_launch(name string, grid_blocks int, duration_us f64) {
 	if name.len == 0 {
 		return
+	}
+	w.mu.@lock()
+	defer {
+		w.mu.unlock()
 	}
 	dur := if duration_us > 0.0 { duration_us } else { 0.0 }
 	gb := if grid_blocks > 0 { grid_blocks } else { 0 }
@@ -662,6 +737,10 @@ pub fn (mut w KernelCoverageWatchdog) record_kernel_launch(name string, grid_blo
 
 // reset clears all coarse and per-kernel coverage counters (/debug/kernel-coverage/reset).
 pub fn (mut w KernelCoverageWatchdog) reset() {
+	w.mu.@lock()
+	defer {
+		w.mu.unlock()
+	}
 	w.graph_hits = 0
 	w.graph_misses = 0
 	w.eager_fallbacks = 0
@@ -672,7 +751,7 @@ pub fn (mut w KernelCoverageWatchdog) reset() {
 	w.per_kernel.clear()
 }
 
-pub fn (w &KernelCoverageWatchdog) status() string {
+fn (w &KernelCoverageWatchdog) status_locked() string {
 	if w.faulted_jobs > 0 {
 		return 'warn'
 	}
@@ -692,19 +771,38 @@ pub fn (w &KernelCoverageWatchdog) status() string {
 	return 'ok'
 }
 
+pub fn (w &KernelCoverageWatchdog) status() string {
+	mut m := unsafe { w }
+	m.mu.@lock()
+	defer {
+		m.mu.unlock()
+	}
+	return w.status_locked()
+}
+
 pub fn (w &KernelCoverageWatchdog) to_json() string {
+	mut m := unsafe { w }
+	m.mu.@lock()
+	defer {
+		m.mu.unlock()
+	}
 	tot_g := w.graph_hits + w.graph_misses
 	hit_rate := if tot_g > 0 { f64(w.graph_hits) / f64(tot_g) } else { 0.0 }
-	return '{"status":"${w.status()}","graph_hits":${w.graph_hits},"graph_misses":${w.graph_misses},"graph_hit_rate":${hit_rate:.4f},"eager_fallbacks":${w.eager_fallbacks},"vision_calls":${w.vision_calls},"disk_restores":${w.disk_restores},"faulted_jobs":${w.faulted_jobs}}'
+	return '{"status":"${w.status_locked()}","graph_hits":${w.graph_hits},"graph_misses":${w.graph_misses},"graph_hit_rate":${hit_rate:.4f},"eager_fallbacks":${w.eager_fallbacks},"vision_calls":${w.vision_calls},"disk_restores":${w.disk_restores},"faulted_jobs":${w.faulted_jobs}}'
 }
 
 pub fn (w &KernelCoverageWatchdog) to_detailed_json() string {
+	mut m := unsafe { w }
+	m.mu.@lock()
+	defer {
+		m.mu.unlock()
+	}
 	tot_g := w.graph_hits + w.graph_misses
 	hit_rate := if tot_g > 0 { f64(w.graph_hits) / f64(tot_g) } else { 0.0 }
 	mut keys := w.per_kernel.keys()
 	keys.sort()
 	mut sb := strings.new_builder(512)
-	sb.write_string('{"status":"${w.status()}","graph_hits":${w.graph_hits},"graph_misses":${w.graph_misses},"graph_hit_rate":${hit_rate:.4f},"eager_fallbacks":${w.eager_fallbacks},"vision_calls":${w.vision_calls},"disk_restores":${w.disk_restores},"faulted_jobs":${w.faulted_jobs},"sm_count":${w.sm_count},"sm_starved_total":${w.sm_starved_total},"per_kernel":{')
+	sb.write_string('{"status":"${w.status_locked()}","graph_hits":${w.graph_hits},"graph_misses":${w.graph_misses},"graph_hit_rate":${hit_rate:.4f},"eager_fallbacks":${w.eager_fallbacks},"vision_calls":${w.vision_calls},"disk_restores":${w.disk_restores},"faulted_jobs":${w.faulted_jobs},"sm_count":${w.sm_count},"sm_starved_total":${w.sm_starved_total},"per_kernel":{')
 	for i, k in keys {
 		if i > 0 {
 			sb.write_u8(`,`)

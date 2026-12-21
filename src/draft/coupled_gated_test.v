@@ -1,3 +1,6 @@
+// Scope: Coupled gated speculative tree verification under greedy and stochastic sampling.
+// Targets: supports_coupled_tree_verify and verify_tree_coupled_non_greedy.
+// Invariants: exact greedy fallback behavior and lossless empirical marginal TVD against target distribution.
 module draft
 
 import math

@@ -1,3 +1,6 @@
+// Scope: Graph partitioning, value-block indexing, trellis manifests, and PLE bounce planning.
+// Targets: pruned CSR serialization, LDG relayout, on-demand beam search, hugepage planner, and radix milestones.
+// Invariants: stripped self-loops/duplicates, >90% dense savings, and zero cross-block edges on identity order.
 module main
 
 import kv

@@ -25,7 +25,6 @@ pub:
 	sysmem_kv_gib        f64
 	disk_tier_gib        f64
 	sealkv_enabled       bool
-	nvfp4_online         bool
 	gdn_staged           bool
 	kv_codec             string
 	recommended_buckets  []int
@@ -33,27 +32,111 @@ pub:
 	from_manifest        bool
 }
 
+fn safetensors_dtype_bytes(dtype string) u64 {
+	return match dtype.trim_space().to_upper() {
+		'F64', 'I64', 'U64' { u64(8) }
+		'F32', 'I32', 'U32' { u64(4) }
+		'F16', 'BF16', 'I16', 'U16' { u64(2) }
+		'F8_E4M3', 'F8_E5M2', 'I8', 'U8', 'BOOL' { u64(1) }
+		else { u64(2) }
+	}
+}
+
+fn manifest_embed_bytes(m &loader.ModelManifest) u64 {
+	names := ['model.embed_tokens.weight', 'embed_tokens.weight', 'transformer.wte.weight',
+		'tok_embeddings.weight', 'language_model.model.embed_tokens.weight']
+	for nm in names {
+		if loc := m.tensor_index[nm] {
+			if loc.meta.length > 0 {
+				return loc.meta.length
+			}
+			if m.cfg.vocab_size > 0 && m.cfg.hidden_size > 0 {
+				return u64(m.cfg.vocab_size) * u64(m.cfg.hidden_size) * safetensors_dtype_bytes(loc.meta.dtype)
+			}
+		}
+	}
+	if m.cfg.vocab_size > 0 && m.cfg.hidden_size > 0 {
+		return u64(m.cfg.vocab_size) * u64(m.cfg.hidden_size) * u64(2)
+	}
+	return 0
+}
+
+fn compute_recurrent_bytes_per_ctx(m_cfg &loader.ModelConfig, has_manifest bool, gdn_staged bool) u64 {
+	if has_manifest {
+		if m_cfg.gdp_n_v_heads > 0 || m_cfg.model_type.to_lower().contains('nemochonk') {
+			n_gdp := u64(if m_cfg.num_hidden_layers > 0 { m_cfg.num_hidden_layers / 2 } else { 0 })
+			hv := u64(if m_cfg.gdp_n_v_heads > 0 { m_cfg.gdp_n_v_heads } else { 32 })
+			dk := u64(if m_cfg.gdp_qk_head_dim > 0 { m_cfg.gdp_qk_head_dim } else { 128 })
+			dv := u64(if m_cfg.gdp_v_head_dim > 0 { m_cfg.gdp_v_head_dim } else { 64 })
+			nhh := u64(if m_cfg.gdp_num_householder > 0 { m_cfg.gdp_num_householder } else { 3 })
+			k := u64(if m_cfg.gdp_conv_kernel_size > 0 { m_cfg.gdp_conv_kernel_size } else { 4 })
+			conv_b := (hv * dk * k + hv * nhh * dk * k + hv * nhh * dv * k) * 2
+			ssm_b := hv * dk * dv * 4
+			return n_gdp * (conv_b + ssm_b)
+		}
+		n_gdn := u64(m_cfg.gdn_layer_count())
+		if n_gdn == 0 {
+			return 0
+		}
+		conv_b, ssm_b := m_cfg.gdn_state_strides()
+		copies := u64(if gdn_staged { 2 } else { 1 })
+		return n_gdn * (conv_b + ssm_b) * copies
+	}
+	default_cfg := loader.ModelConfig{}
+	conv_b, ssm_b := default_cfg.gdn_state_strides()
+	copies := u64(if gdn_staged { 2 } else { 1 })
+	return u64(36) * (conv_b + ssm_b) * copies
+}
+
+fn compute_staging_bytes(cfg &config.RuntimeConfig, hidden_size int, vocab_size int, rec_per_ctx u64, ctx_count int) u64 {
+	eff_h := u64(if hidden_size > 0 { hidden_size } else { 3584 })
+	eff_v := u64(if vocab_size > 0 { vocab_size } else { 151936 })
+	eff_b := u64(if cfg.max_batch_size > 0 { cfg.max_batch_size } else { 1 })
+	eff_d := u64(if cfg.mtp_draft_tokens > 0 { cfg.mtp_draft_tokens + 1 } else { 1 })
+	// Activation scratch + logits projection buffer (FP32 logits).
+	rows := eff_b * eff_d
+	act_bytes := rows * eff_h * u64(2) * u64(4)
+	logits_bytes := eff_b * eff_v * u64(4)
+	head_alias_bytes := if cfg.prefill_head_alias {
+		u64(0)
+	} else {
+		eff_h * eff_v * u64(2)
+	}
+	// When staged, reserve one recurrent staging slab per active context (bounded by ctx_count).
+	gdn_stage_bytes := if cfg.gdn_staged {
+		rec_per_ctx / u64(2)
+	} else {
+		u64(0)
+	}
+	_ = ctx_count
+	return act_bytes + logits_bytes + head_alias_bytes + gdn_stage_bytes
+}
+
+fn checked_u64_to_int(v u64) int {
+	return if v > u64(max_int) { max_int } else { int(v) }
+}
+
 pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) PlanReport {
 	// Inspect actual --model-dir safetensors manifest when present; fall back to
-	// Qwen4Exp 3.05bpw defaults only when no model directory is provided.
+	// generic architecture defaults only when no model directory is provided.
 	mut weights_gib := 48.78
 	mut num_kv_layers := 12
 	mut num_kv_heads := 4
 	mut head_dim := 256
+	mut hidden_size := 3584
+	mut vocab_size := 151936
 	mut ple_file_bytes := u64(0)
 	mut from_manifest := false
+	mut loaded_cfg := loader.ModelConfig{}
 	if cfg.model_dir.len > 0 {
 		if m := loader.load_model_manifest(cfg.model_dir) {
+			loaded_cfg = m.cfg
 			if m.total_bytes > 0 {
 				weights_gib = f64(m.total_bytes) / f64(u64(1) << 30)
 				from_manifest = true
 			}
 			if m.cfg.num_hidden_layers > 0 {
-				num_kv_layers = if m.cfg.full_attention_interval > 0 {
-					m.cfg.num_hidden_layers / m.cfg.full_attention_interval
-				} else {
-					m.cfg.num_hidden_layers
-				}
+				num_kv_layers = m.cfg.kv_layer_count()
 				if num_kv_layers < 1 {
 					num_kv_layers = 1
 				}
@@ -64,13 +147,24 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 			if m.cfg.head_dim > 0 {
 				head_dim = m.cfg.head_dim
 			}
+			if m.cfg.hidden_size > 0 {
+				hidden_size = m.cfg.hidden_size
+			}
+			if m.cfg.vocab_size > 0 {
+				vocab_size = m.cfg.vocab_size
+			}
 			if m.ple_path.len > 0 && os.is_file(m.ple_path) {
 				ple_file_bytes = u64(os.file_size(m.ple_path))
 			}
-			if cfg.embed_host && m.cfg.vocab_size > 0 && m.cfg.hidden_size > 0 {
-				embed_gib := f64(u64(m.cfg.vocab_size) * u64(m.cfg.hidden_size) * 2) / f64(u64(1) << 30)
-				if weights_gib > embed_gib {
-					weights_gib -= embed_gib
+			if cfg.embed_host {
+				embed_b := manifest_embed_bytes(&m)
+				if embed_b > 0 {
+					embed_gib := f64(embed_b) / f64(u64(1) << 30)
+					if weights_gib > embed_gib {
+						weights_gib -= embed_gib
+					} else {
+						weights_gib = 0.0
+					}
 				}
 			}
 		}
@@ -78,26 +172,26 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 	if cfg.kva_split_layer >= 0 && cfg.kva_split_layer < num_kv_layers {
 		num_kv_layers = if cfg.kva_split_layer > 0 { cfg.kva_split_layer } else { 1 }
 	}
-	codec := kv.parse_kv_codec(cfg.kv_codec)
+	codec := kv.parse_kv_codec_strict(cfg.kv_codec) or {
+		if cfg.kv_codec.trim_space().len == 0 {
+			kv.KvCodec.nvfp4
+		} else {
+			panic(err.msg())
+		}
+	}
 	ctx_count := if cfg.contexts > 0 { cfg.contexts } else { cfg.max_batch_size }
 	pool_tokens_i64 := config.total_context_tokens(cfg)
 	pool_tokens := f64(pool_tokens_i64)
-	mut bytes_per_tok := if from_manifest || cfg.kv_codec != 'nvfp4' {
-		kv.kv_codec_bytes_per_token(codec, num_kv_layers, num_kv_heads, head_dim)
-	} else if cfg.sealkv_enabled {
-		12480.0
-	} else {
-		49152.0
-	}
+	mut bytes_per_tok := kv.kv_codec_bytes_per_token(codec, num_kv_layers, num_kv_heads, head_dim)
 	if cfg.kv_resident_tokens > 0 && f64(cfg.kv_resident_tokens) < pool_tokens {
 		bytes_per_tok *= f64(cfg.kv_resident_tokens) / pool_tokens
 	}
-	kv_pool_gib := (pool_tokens * bytes_per_tok) / f64(u64(1) << 30)
-	recurrent_gib := f64(ctx_count) * 0.53
-	mut staging_gib := if cfg.gdn_staged { 0.31 } else { 0.12 }
-	if cfg.prefill_head_alias && staging_gib > 0.08 {
-		staging_gib -= 0.06
-	}
+	gib := f64(u64(1) << 30)
+	kv_pool_gib := (pool_tokens * bytes_per_tok) / gib
+	rec_per_ctx := compute_recurrent_bytes_per_ctx(&loaded_cfg, from_manifest, cfg.gdn_staged)
+	recurrent_gib := (f64(ctx_count) * f64(rec_per_ctx)) / gib
+	staging_bytes := compute_staging_bytes(&cfg, hidden_size, vocab_size, rec_per_ctx, ctx_count)
+	staging_gib := f64(staging_bytes) / gib
 	reserve_gib := if cfg.vram_reserve_gib > 0.0 { cfg.vram_reserve_gib } else { 6.00 }
 	total := weights_gib + kv_pool_gib + recurrent_gib + staging_gib + reserve_gib
 	spare := card_gib - total
@@ -107,7 +201,8 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 	kv_64k_gb := (65536.0 * bytes_per_tok) / 1e9
 	kv_max_gb := (f64(cfg.max_seq_len) * bytes_per_tok) / 1e9
 	page_sz := if cfg.page_size > 0 { cfg.page_size } else { 256 }
-	total_pages := int(pool_tokens_i64 / i64(page_sz))
+	total_pages_u64 := if pool_tokens_i64 > 0 { u64(pool_tokens_i64) / u64(page_sz) } else { u64(0) }
+	total_pages := checked_u64_to_int(total_pages_u64)
 	disk_gb := if cfg.disk_tier_limit_gb > 0 {
 		f64(cfg.disk_tier_limit_gb) * 1000.0 / 1024.0
 	} else {
@@ -135,7 +230,6 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 		sysmem_kv_gib: f64(cfg.sysmem_kv_mb) / 1024.0
 		disk_tier_gib: disk_gb
 		sealkv_enabled: cfg.sealkv_enabled
-		nvfp4_online: cfg.nvfp4_online
 		gdn_staged: cfg.gdn_staged
 		kv_codec: kv.kv_codec_name(codec)
 		recommended_buckets: rec_buckets
@@ -146,6 +240,11 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 
 pub fn validate_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) !PlanReport {
 	config.validate_config(cfg)!
+	page_sz := if cfg.page_size > 0 { cfg.page_size } else { 256 }
+	pool_tokens_i64 := config.total_context_tokens(cfg)
+	if pool_tokens_i64 > 0 && (u64(pool_tokens_i64) / u64(page_sz)) > u64(max_int) {
+		return error('total KV pages overflows int range')
+	}
 	rep := compute_plan(cfg, card_gib, hbm_bw_gbs)
 	if !rep.fits {
 		return error('plan exceeds card VRAM: need ${rep.total_needed_gib:.2f} GiB > ${rep.card_gib:.2f} GiB')

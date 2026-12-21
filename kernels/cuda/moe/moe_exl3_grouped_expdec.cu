@@ -73,74 +73,17 @@ __global__ void moe_expdec_smem_f16_kernel(
     }
 
     if (out_col < out_dim) {
-        for (int r = 0; r < tile_rows; ++r) {
-            out_f16[(size_t)(row_base + r) * (size_t)out_dim + (size_t)out_col] = __float2half_rn(acc[r]);
+        #pragma unroll
+        for (int r = 0; r < kExpdecMaxRows; ++r) {
+            if (r < tile_rows) {
+                out_f16[(size_t)(row_base + r) * (size_t)out_dim + (size_t)out_col] = __float2half_rn(acc[r]);
+            }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. Fused Routed-MoE-Reduce + Gated-Shared-Expert Kernel
-//    routed_f16:      [rows, top_k, dim]
-//    weights_f32:     [rows, top_k]
-//    shared_f16:      [rows, dim] or nullptr
-//    shared_gate_f16: [rows, dim] or nullptr
-//    out_f16:         [rows, dim]
-// ---------------------------------------------------------------------------
-
-__global__ void moe_reduce_gated_shared_f16_kernel(
-    half* __restrict__ out_f16,
-    const half* __restrict__ routed_f16,
-    const float* __restrict__ weights_f32,
-    const half* __restrict__ shared_f16,
-    const half* __restrict__ shared_gate_f16,
-    int rows,
-    int top_k,
-    int dim,
-    int deterministic)
-{
-    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
-    const size_t total = (size_t)rows * (size_t)dim;
-    if (idx >= total) return;
-
-    const int r = (int)(idx / (size_t)dim);
-    const int d = (int)(idx % (size_t)dim);
-    const float* w_row = weights_f32 + (size_t)r * (size_t)top_k;
-    const size_t base_r = (size_t)r * (size_t)top_k * (size_t)dim;
-
-    float acc = 0.0f;
-    if (deterministic) {
-        for (int k = 0; k < top_k; ++k) {
-            float v = __half2float(routed_f16[base_r + (size_t)k * (size_t)dim + (size_t)d]);
-            float prod = __fmul_rn(w_row[k], v);
-            acc = __fadd_rn(acc, prod);
-        }
-    } else {
-        for (int k = 0; k < top_k; ++k) {
-            float v = __half2float(routed_f16[base_r + (size_t)k * (size_t)dim + (size_t)d]);
-            acc = fmaf(w_row[k], v, acc);
-        }
-    }
-
-    if (shared_f16 != nullptr) {
-        float sv = __half2float(shared_f16[idx]);
-        float g = 1.0f;
-        if (shared_gate_f16 != nullptr) {
-            float gv = __half2float(shared_gate_f16[idx]);
-            g = 1.0f / (1.0f + expf(-gv));
-        }
-        if (deterministic) {
-            acc = __fadd_rn(acc, __fmul_rn(g, sv));
-        } else {
-            acc = fmaf(g, sv, acc);
-        }
-    }
-
-    out_f16[idx] = __float2half_rn(acc);
-}
-
-// ---------------------------------------------------------------------------
-// 3. moe-share Cross-Request Singleton Expert Redirect
+// 2. moe-share Cross-Request Singleton Expert Redirect
 //    When batch_size >= 17, redirects singleton experts (count == 1) to a
 //    co-active shared expert (count >= 2) of the same token if that shared
 //    expert's router weight >= min_ratio * orig_weight.
@@ -311,38 +254,6 @@ int es_moe_expdec_smem_f16(
         rows,
         in_dim,
         out_dim);
-    return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
-}
-
-int es_moe_reduce_gated_shared_f16(
-    void* out_f16,
-    const void* routed_f16,
-    const float* weights_f32,
-    const void* shared_f16,
-    const void* shared_gate_f16,
-    int rows,
-    int top_k,
-    int dim,
-    int deterministic,
-    void* stream)
-{
-    if (!out_f16 || !routed_f16 || !weights_f32 || rows <= 0 || top_k <= 0 || dim <= 0) {
-        return ES_ERR_INVALID_ARG;
-    }
-
-    const size_t total = (size_t)rows * (size_t)dim;
-    const unsigned int threads = 256u;
-    const unsigned int blocks = (unsigned int)((total + threads - 1u) / threads);
-    moe_reduce_gated_shared_f16_kernel<<<blocks, threads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<half*>(out_f16),
-        reinterpret_cast<const half*>(routed_f16),
-        weights_f32,
-        reinterpret_cast<const half*>(shared_f16),
-        reinterpret_cast<const half*>(shared_gate_f16),
-        rows,
-        top_k,
-        dim,
-        deterministic ? 1 : 0);
     return (cudaGetLastError() == cudaSuccess) ? ES_OK : ES_ERR_CUDA;
 }
 

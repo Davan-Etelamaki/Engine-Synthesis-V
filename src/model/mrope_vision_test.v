@@ -1,3 +1,6 @@
+// Scope: Multimodal M-RoPE 3D positioning, vision towers, arch registry, and quantized packer utilities.
+// Targets: image/video deltas, milestone clamps, leave-out eviction, GGUF quants, abliteration, and vendor guards.
+// Invariants: exact cumulative RoPE deltas, cache bypass on non-causal spans, and delta preservation on eviction.
 module model
 
 import cuda

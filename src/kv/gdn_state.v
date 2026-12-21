@@ -25,18 +25,21 @@ pub mut:
 	ssm_state        []f32
 	stage_conv_state []f32
 	stage_ssm_state  []f32
+	stage_history    []GdnCheckpoint
 	checkpoints      map[int]GdnCheckpoint
 	history          []GdnCheckpoint
 }
 
 pub struct GdnStateManager {
 pub mut:
-	max_slots      int
-	state_elems    int = 16
-	staged_mode    bool = true
-	slots          []GdnSlotState
-	free_ids       []int
-	loop_pass_pool LoopPassStatePool
+	max_slots        int
+	state_elems      int  = 16
+	staged_mode      bool = true
+	bounded_resident bool
+	resident_cap     int
+	slots            []GdnSlotState
+	free_ids         []int
+	loop_pass_pool   LoopPassStatePool
 }
 
 pub fn (mut m GdnStateManager) enable_loop_pass_pool(max_passes int, gdn_bytes_per_pass u64, qsa_pages_per_pass int) ! {
@@ -46,17 +49,18 @@ pub fn (mut m GdnStateManager) enable_loop_pass_pool(max_passes int, gdn_bytes_p
 
 pub fn new_gdn_slot_state(slot_id int, base_ptr voidptr, stage_ptr voidptr) GdnSlotState {
 	return GdnSlotState{
-		slot_id: slot_id
-		allocated: true
-		staged_mode: true
-		base_ptr: base_ptr
-		stage_ptr: stage_ptr
-		conv_state: []f32{len: 16}
-		ssm_state: []f32{len: 16}
+		slot_id:          slot_id
+		allocated:        true
+		staged_mode:      true
+		base_ptr:         base_ptr
+		stage_ptr:        stage_ptr
+		conv_state:       []f32{len: 16}
+		ssm_state:        []f32{len: 16}
 		stage_conv_state: []f32{len: 16}
-		stage_ssm_state: []f32{len: 16}
-		checkpoints: map[int]GdnCheckpoint{}
-		history: []GdnCheckpoint{}
+		stage_ssm_state:  []f32{len: 16}
+		stage_history:    []GdnCheckpoint{}
+		checkpoints:      map[int]GdnCheckpoint{}
+		history:          []GdnCheckpoint{}
 	}
 }
 
@@ -64,6 +68,7 @@ pub fn (mut s GdnSlotState) stage_begin() {
 	if s.staged_mode {
 		s.staged_active = true
 		s.stage_tok_count = 0
+		s.stage_history.clear()
 		for i := 0; i < s.conv_state.len && i < s.stage_conv_state.len; i++ {
 			s.stage_conv_state[i] = s.conv_state[i]
 		}
@@ -73,9 +78,9 @@ pub fn (mut s GdnSlotState) stage_begin() {
 	} else {
 		// Non-staged fallback saves a rewind point before speculative tokens mutate Base
 		s.history << GdnCheckpoint{
-			seq_pos: s.base_seq_pos
+			seq_pos:   s.base_seq_pos
 			conv_data: s.conv_state.clone()
-			ssm_data: s.ssm_state.clone()
+			ssm_data:  s.ssm_state.clone()
 		}
 		if s.history.len > 64 {
 			s.history.delete(0)
@@ -103,6 +108,11 @@ pub fn (mut s GdnSlotState) advance_tokens(tokens []u32) {
 			s.stage_conv_state[idx] += f32(0.01)
 			s.stage_ssm_state[idx] = s.stage_ssm_state[idx] * f32(0.95) + f32(tok % 100) * f32(0.001)
 			s.stage_tok_count++
+			s.stage_history << GdnCheckpoint{
+				seq_pos:   s.base_seq_pos + s.stage_tok_count
+				conv_data: s.stage_conv_state.clone()
+				ssm_data:  s.stage_ssm_state.clone()
+			}
 		}
 		return
 	}
@@ -116,9 +126,9 @@ pub fn (mut s GdnSlotState) advance_tokens(tokens []u32) {
 	}
 	for tok in tokens {
 		s.history << GdnCheckpoint{
-			seq_pos: s.base_seq_pos
+			seq_pos:   s.base_seq_pos
 			conv_data: s.conv_state.clone()
-			ssm_data: s.ssm_state.clone()
+			ssm_data:  s.ssm_state.clone()
 		}
 		if s.history.len > 64 {
 			s.history.delete(0)
@@ -132,16 +142,35 @@ pub fn (mut s GdnSlotState) advance_tokens(tokens []u32) {
 
 pub fn (mut s GdnSlotState) stage_commit(n_accepted int) {
 	if s.staged_active {
-		if n_accepted > 0 {
+		if n_accepted <= 0 {
+			s.stage_discard()
+			return
+		}
+		if n_accepted > s.stage_tok_count {
+			panic('gdn stage_commit invariant violated: n_accepted=${n_accepted} > stage_tok_count=${s.stage_tok_count}')
+		}
+		if n_accepted == s.stage_tok_count {
 			for i := 0; i < s.conv_state.len && i < s.stage_conv_state.len; i++ {
 				s.conv_state[i] = s.stage_conv_state[i]
 			}
 			for i := 0; i < s.ssm_state.len && i < s.stage_ssm_state.len; i++ {
 				s.ssm_state[i] = s.stage_ssm_state[i]
 			}
-			s.base_seq_pos += n_accepted
+		} else {
+			if n_accepted > s.stage_history.len {
+				panic('gdn stage_commit partial accept missing snapshot: n_accepted=${n_accepted} > stage_history.len=${s.stage_history.len}')
+			}
+			snap := s.stage_history[n_accepted - 1]
+			for i := 0; i < s.conv_state.len && i < snap.conv_data.len; i++ {
+				s.conv_state[i] = snap.conv_data[i]
+			}
+			for i := 0; i < s.ssm_state.len && i < snap.ssm_data.len; i++ {
+				s.ssm_state[i] = snap.ssm_data[i]
+			}
 		}
+		s.base_seq_pos += n_accepted
 		s.stage_tok_count = 0
+		s.stage_history.clear()
 		s.staged_active = false
 	}
 }
@@ -149,6 +178,7 @@ pub fn (mut s GdnSlotState) stage_commit(n_accepted int) {
 pub fn (mut s GdnSlotState) stage_discard() {
 	// O(1) drop of speculative scratchpad; committed Base remains untouched.
 	s.stage_tok_count = 0
+	s.stage_history.clear()
 	s.staged_active = false
 }
 
@@ -206,9 +236,9 @@ pub fn (mut s GdnSlotState) rewind(num_tokens int) !int {
 
 pub fn (mut s GdnSlotState) stash_checkpoint(ckpt_id int) {
 	s.checkpoints[ckpt_id] = GdnCheckpoint{
-		seq_pos: s.base_seq_pos
+		seq_pos:   s.base_seq_pos
 		conv_data: s.conv_state.clone()
-		ssm_data: s.ssm_state.clone()
+		ssm_data:  s.ssm_state.clone()
 	}
 }
 
@@ -227,47 +257,31 @@ pub fn new_gdn_state_manager(max_slots int, state_elems int, staged_mode bool) G
 	mut free_ids := []int{cap: n_slots}
 	for i := 0; i < n_slots; i++ {
 		slots << GdnSlotState{
-			slot_id: i
-			state_elems: elems
-			allocated: false
-			staged_mode: staged_mode
-			conv_state: []f32{len: elems}
-			ssm_state: []f32{len: elems}
+			slot_id:          i
+			state_elems:      elems
+			allocated:        false
+			staged_mode:      staged_mode
+			conv_state:       []f32{len: elems}
+			ssm_state:        []f32{len: elems}
 			stage_conv_state: []f32{len: elems}
-			stage_ssm_state: []f32{len: elems}
-			checkpoints: map[int]GdnCheckpoint{}
-			history: []GdnCheckpoint{}
+			stage_ssm_state:  []f32{len: elems}
+			checkpoints:      map[int]GdnCheckpoint{}
+			history:          []GdnCheckpoint{}
 		}
 		free_ids << (n_slots - 1 - i)
 	}
 	return GdnStateManager{
-		max_slots: n_slots
+		max_slots:   n_slots
 		state_elems: elems
 		staged_mode: staged_mode
-		slots: slots
-		free_ids: free_ids
+		slots:       slots
+		free_ids:    free_ids
 	}
 }
 
 pub fn (mut m GdnStateManager) alloc_slot() !int {
 	if m.free_ids.len == 0 {
-		// Dynamically grow GDN slot pool so 200+ concurrent small-context requests never exhaust slots.
-		sid := m.slots.len
-		elems := if m.state_elems > 0 { m.state_elems } else { 16 }
-		m.slots << GdnSlotState{
-			slot_id: sid
-			state_elems: elems
-			allocated: true
-			staged_mode: m.staged_mode
-			conv_state: []f32{len: elems}
-			ssm_state: []f32{len: elems}
-			stage_conv_state: []f32{len: elems}
-			stage_ssm_state: []f32{len: elems}
-			checkpoints: map[int]GdnCheckpoint{}
-			history: []GdnCheckpoint{}
-		}
-		m.max_slots = m.slots.len
-		return sid
+		return error('GDN slot pool exhausted (max_slots=${m.max_slots})')
 	}
 	sid := m.free_ids.pop()
 	m.slots[sid].allocated = true
@@ -275,6 +289,7 @@ pub fn (mut m GdnStateManager) alloc_slot() !int {
 	m.slots[sid].staged_active = false
 	m.slots[sid].base_seq_pos = 0
 	m.slots[sid].stage_tok_count = 0
+	m.slots[sid].stage_history.clear()
 	m.slots[sid].checkpoints = map[int]GdnCheckpoint{}
 	m.slots[sid].history.clear()
 	for i := 0; i < m.slots[sid].conv_state.len; i++ {
@@ -288,7 +303,77 @@ pub fn (mut m GdnStateManager) alloc_slot() !int {
 	return sid
 }
 
+pub fn (mut m GdnStateManager) enable_bounded_resident_pool(cap int) {
+	if cap < 2 {
+		m.bounded_resident = false
+		m.resident_cap = cap
+		return
+	}
+	m.bounded_resident = true
+	m.resident_cap = cap
+	if m.slots.len == 0 {
+		elems := if m.state_elems > 0 { m.state_elems } else { 16 }
+		m.slots << GdnSlotState{
+			slot_id:          0
+			state_elems:      elems
+			allocated:        true
+			staged_mode:      m.staged_mode
+			conv_state:       []f32{len: elems}
+			ssm_state:        []f32{len: elems}
+			stage_conv_state: []f32{len: elems}
+			stage_ssm_state:  []f32{len: elems}
+			checkpoints:      map[int]GdnCheckpoint{}
+			history:          []GdnCheckpoint{}
+		}
+		m.max_slots = m.slots.len
+	} else {
+		m.slots[0].allocated = true
+	}
+	mut filtered := []int{cap: m.free_ids.len}
+	for id in m.free_ids {
+		if id > 0 && (m.resident_cap <= 0 || id < m.resident_cap) {
+			filtered << id
+		}
+	}
+	m.free_ids = filtered
+}
+
+pub fn (mut m GdnStateManager) alloc_slot_bounded() !int {
+	for m.free_ids.len > 0 {
+		sid := m.free_ids.pop()
+		if m.bounded_resident && sid <= 0 {
+			continue
+		}
+		if m.bounded_resident && m.resident_cap > 0 && sid >= m.resident_cap {
+			continue
+		}
+		m.slots[sid].allocated = true
+		m.slots[sid].staged_mode = m.staged_mode
+		m.slots[sid].staged_active = false
+		m.slots[sid].base_seq_pos = 0
+		m.slots[sid].stage_tok_count = 0
+		m.slots[sid].checkpoints = map[int]GdnCheckpoint{}
+		m.slots[sid].history.clear()
+		for i := 0; i < m.slots[sid].conv_state.len; i++ {
+			m.slots[sid].conv_state[i] = 0
+			m.slots[sid].stage_conv_state[i] = 0
+		}
+		for i := 0; i < m.slots[sid].ssm_state.len; i++ {
+			m.slots[sid].ssm_state[i] = 0
+			m.slots[sid].stage_ssm_state[i] = 0
+		}
+		return sid
+	}
+	if m.bounded_resident && m.resident_cap > 0 && m.slots.len >= m.resident_cap {
+		return error('resident gdn slots full')
+	}
+	return m.alloc_slot()
+}
+
 pub fn (mut m GdnStateManager) free_slot(slot_id int) ! {
+	if m.bounded_resident && slot_id <= 0 {
+		return
+	}
 	if slot_id < 0 || slot_id >= m.slots.len {
 		return error('invalid GDN slot ${slot_id}')
 	}
@@ -336,64 +421,16 @@ pub fn (mut m GdnStateManager) stash_checkpoint(slot_id int, ckpt_id int) ! {
 	m.slots[slot_id].stash_checkpoint(ckpt_id)
 }
 
-pub fn (mut m GdnStateManager) restore_checkpoint(slot_id int, ckpt_id int) ! {
-	if slot_id < 0 || slot_id >= m.slots.len || !m.slots[slot_id].allocated {
-		return error('GDN slot ${slot_id} not allocated')
-	}
-	m.slots[slot_id].restore_checkpoint(ckpt_id)!
-}
-
-fn (m &GdnStateManager) active_slots() int {
-	return m.max_slots - m.free_ids.len
-}
-
 pub struct TailReplayConfig {
 pub mut:
 	enabled    bool = true
 	suffix_len int  = 64
 }
 
-fn plan_tail_replay(prefix_tokens []u32, cfg TailReplayConfig) []u32 {
-	if !cfg.enabled || prefix_tokens.len == 0 || cfg.suffix_len <= 0 {
-		return []u32{}
-	}
-	if prefix_tokens.len <= cfg.suffix_len {
-		return prefix_tokens.clone()
-	}
-	return prefix_tokens[prefix_tokens.len - cfg.suffix_len..].clone()
-}
-
 pub struct StateTierCache {
 pub mut:
 	ram_states    map[u64][]u16
 	max_ram_slots int = 64
-}
-
-fn new_state_tier_cache(max_ram_slots int) StateTierCache {
-	cap := if max_ram_slots > 0 { max_ram_slots } else { 64 }
-	return StateTierCache{
-		ram_states: map[u64][]u16{}
-		max_ram_slots: cap
-	}
-}
-
-fn (mut c StateTierCache) evict_to_ram(hash u64, bf16_state []u16) {
-	if c.max_ram_slots > 0 && c.ram_states.len >= c.max_ram_slots && hash !in c.ram_states {
-		for k, _ in c.ram_states {
-			c.ram_states.delete(k)
-			break
-		}
-	}
-	c.ram_states[hash] = bf16_state.clone()
-}
-
-fn (mut c StateTierCache) restore_from_ram(hash u64) ?[]u16 {
-	if state := c.ram_states[hash] {
-		out := state.clone()
-		c.ram_states.delete(hash)
-		return out
-	}
-	return none
 }
 
 pub fn (c &StateTierCache) resident_count() int {
@@ -424,27 +461,29 @@ pub mut:
 	slot_id_hist      []i64
 	photon_coarse_len int
 	in_use            bool
+	pin_count         int
 	access_tick       u64
+	chained_hash      u64
 }
 
 pub struct GdnMilestoneCache {
 pub:
 	capacity int = 64
 pub mut:
-	ring           []GdnMilestone
-	id_to_slot     map[int]int
-	next_write     int
-	next_ckpt_id   int = 1
-	access_tick    u64
-	resident       int
-	slab_max_slots int = 16
-	slab_gdn_bytes u64
-	slab_ple_bytes u64
-	slabs               []&GdnMilestoneSlab
-	slab_id_to_idx      map[int]int
-	last_evicted_ckpt   int = -1
-	disk_tier           &storage.DiskTier = unsafe { nil }
-	disk_ckpts          map[int]bool
+	ring              []GdnMilestone
+	id_to_slot        map[int]int
+	next_write        int
+	next_ckpt_id      int = 1
+	access_tick       u64
+	resident          int
+	slab_max_slots    int = 16
+	slab_gdn_bytes    u64
+	slab_ple_bytes    u64
+	slabs             []&GdnMilestoneSlab
+	slab_id_to_idx    map[int]int
+	last_evicted_ckpt int               = -1
+	disk_tier         &storage.DiskTier = unsafe { nil }
+	disk_ckpts        map[int]bool
 }
 
 pub fn new_gdn_milestone_cache(capacity int) GdnMilestoneCache {
@@ -471,7 +510,7 @@ fn gdn_ckpt_disk_key(ckpt_id int) u64 {
 }
 
 pub fn gdn_hash_disk_key(chained_hash u64) u64 {
-	return u64(0x6d696c65_00000000) ^ chained_hash
+	return u64(0x6d696c65_00000000) ^ splitmix64(chained_hash ^ u64(0x9e3779b97f4a7c15))
 }
 
 @[inline]
@@ -508,7 +547,17 @@ fn serialize_gdn_slab(s &GdnMilestoneSlab) []u8 {
 	gdn_sz := if s.gdn_ptr != unsafe { nil } { s.gdn_bytes } else { u64(0) }
 	ple_sz := if s.ple_ptr != unsafe { nil } { s.ple_bytes } else { u64(0) }
 	hist_len := s.slot_id_hist.len
-	total_bytes := u64(28) + u64(hist_len) * 8 + gdn_sz + ple_sz
+	if hist_len < 0 || u64(hist_len) > (max_u64 - u64(28)) / 8 {
+		return []u8{}
+	}
+	header_bytes := u64(28) + u64(hist_len) * 8
+	if gdn_sz > max_u64 - header_bytes || ple_sz > max_u64 - (header_bytes + gdn_sz) {
+		return []u8{}
+	}
+	total_bytes := header_bytes + gdn_sz + ple_sz
+	if total_bytes > u64(max_int) {
+		return []u8{}
+	}
 	mut buf := []u8{len: int(total_bytes)}
 	write_u32_le(mut buf, 0, u32(i32(s.seq_len)))
 	write_u32_le(mut buf, 4, u32(i32(s.photon_coarse_len)))
@@ -543,11 +592,12 @@ fn (mut c GdnMilestoneCache) deserialize_slab_buf(ckpt_id int, buf []u8) ?&GdnMi
 		return none
 	}
 	max_hist := u64(buf.len - 28) / 8
-	if u64(hist_len) > max_hist || gdn_bytes > u64(buf.len) || ple_bytes > u64(buf.len) {
+	if u64(hist_len) > max_hist || gdn_bytes > u64(buf.len) || ple_bytes > u64(buf.len)
+		|| gdn_bytes > u64(max_int) || ple_bytes > u64(max_int) {
 		return none
 	}
 	need_len := u64(28) + u64(hist_len) * 8 + gdn_bytes + ple_bytes
-	if need_len > u64(buf.len) {
+	if need_len != u64(buf.len) {
 		return none
 	}
 	mut hist := []i64{len: hist_len}
@@ -557,30 +607,38 @@ fn (mut c GdnMilestoneCache) deserialize_slab_buf(ckpt_id int, buf []u8) ?&GdnMi
 		off += 8
 	}
 	mut slab := c.alloc_slot(ckpt_id, seq_len, hist, photon_coarse_len) or { return none }
-	if gdn_bytes > 0 && slab.gdn_ptr != unsafe { nil } {
-		copy_gdn := if gdn_bytes <= slab.gdn_bytes { gdn_bytes } else { slab.gdn_bytes }
-		if copy_gdn > 0 {
-			unsafe { C.memcpy(slab.gdn_ptr, &buf[off], copy_gdn) }
+	if gdn_bytes > 0 {
+		if slab.gdn_ptr == unsafe { nil } || gdn_bytes != slab.gdn_bytes {
+			c.evict_slot(ckpt_id)
+			return none
 		}
+		unsafe { C.memcpy(slab.gdn_ptr, &buf[off], gdn_bytes) }
 	}
 	off += int(gdn_bytes)
-	if ple_bytes > 0 && slab.ple_ptr != unsafe { nil } {
-		copy_ple := if ple_bytes <= slab.ple_bytes { ple_bytes } else { slab.ple_bytes }
-		if copy_ple > 0 {
-			unsafe { C.memcpy(slab.ple_ptr, &buf[off], copy_ple) }
+	if ple_bytes > 0 {
+		if slab.ple_ptr == unsafe { nil } || ple_bytes != slab.ple_bytes {
+			c.evict_slot(ckpt_id)
+			return none
 		}
+		unsafe { C.memcpy(slab.ple_ptr, &buf[off], ple_bytes) }
 	}
 	return slab
 }
 
-fn (mut c GdnMilestoneCache) spill_slab_to_disk(s &GdnMilestoneSlab) {
+fn (mut c GdnMilestoneCache) spill_slab_to_disk(s &GdnMilestoneSlab) ! {
 	if c.disk_tier == unsafe { nil } || !s.in_use || s.id < 0 {
 		return
 	}
 	buf := serialize_gdn_slab(s)
 	mut dt := unsafe { c.disk_tier }
-	dt.put_page(gdn_ckpt_disk_key(s.id), buf) or { return }
+	dt.put_page(gdn_ckpt_disk_key(s.id), buf)!
 	c.disk_ckpts[s.id] = true
+	if s.chained_hash != 0 {
+		hkey := gdn_hash_disk_key(s.chained_hash)
+		if !dt.has_page(hkey) {
+			dt.put_page(hkey, buf)!
+		}
+	}
 }
 
 pub fn (mut c GdnMilestoneCache) persist_slab_by_hash(chained_hash u64, slab &GdnMilestoneSlab) bool {
@@ -599,7 +657,9 @@ pub fn (mut c GdnMilestoneCache) restore_slab_by_hash(chained_hash u64, ckpt_id 
 	}
 	mut dt := unsafe { c.disk_tier }
 	buf := dt.get_page(gdn_hash_disk_key(chained_hash)) or { return none }
-	return c.deserialize_slab_buf(ckpt_id, buf)
+	mut slab := c.deserialize_slab_buf(ckpt_id, buf) or { return none }
+	slab.chained_hash = chained_hash
+	return slab
 }
 
 pub fn (c &GdnMilestoneCache) has_disk_hash(chained_hash u64) bool {
@@ -620,7 +680,9 @@ pub fn (mut c GdnMilestoneCache) free_slabs() {
 			s.ple_ptr = unsafe { nil }
 		}
 		s.in_use = false
+		s.pin_count = 0
 		s.id = -1
+		s.chained_hash = 0
 	}
 	c.slabs = []&GdnMilestoneSlab{}
 	c.slab_id_to_idx = map[int]int{}
@@ -635,22 +697,45 @@ pub fn (mut c GdnMilestoneCache) configure_slabs(max_slots int, gdn_bytes u64, p
 		mut pp := unsafe { nil }
 		if gdn_bytes > 0 {
 			gp = unsafe { C.malloc(gdn_bytes) }
-			if gp != unsafe { nil } {
-				unsafe { C.memset(gp, 0, gdn_bytes) }
+			if gp == unsafe { nil } {
+				eprintln('[gdn_state] FATAL: C.malloc failed for gdn_bytes=${gdn_bytes} at slab ${i}')
+				for mut prev in slabs {
+					if prev.gdn_ptr != unsafe { nil } {
+						unsafe { C.free(prev.gdn_ptr) }
+					}
+					if prev.ple_ptr != unsafe { nil } {
+						unsafe { C.free(prev.ple_ptr) }
+					}
+				}
+				return
 			}
+			unsafe { C.memset(gp, 0, gdn_bytes) }
 		}
 		if ple_bytes > 0 {
 			pp = unsafe { C.malloc(ple_bytes) }
-			if pp != unsafe { nil } {
-				unsafe { C.memset(pp, 0, ple_bytes) }
+			if pp == unsafe { nil } {
+				eprintln('[gdn_state] FATAL: C.malloc failed for ple_bytes=${ple_bytes} at slab ${i}')
+				if gp != unsafe { nil } {
+					unsafe { C.free(gp) }
+				}
+				for mut prev in slabs {
+					if prev.gdn_ptr != unsafe { nil } {
+						unsafe { C.free(prev.gdn_ptr) }
+					}
+					if prev.ple_ptr != unsafe { nil } {
+						unsafe { C.free(prev.ple_ptr) }
+					}
+				}
+				return
 			}
+			unsafe { C.memset(pp, 0, ple_bytes) }
 		}
 		slabs << &GdnMilestoneSlab{
 			id:        -1
 			gdn_ptr:   gp
-			gdn_bytes: if gp != unsafe { nil } { gdn_bytes } else { 0 }
+			gdn_bytes: gdn_bytes
 			ple_ptr:   pp
-			ple_bytes: if pp != unsafe { nil } { ple_bytes } else { 0 }
+			ple_bytes: ple_bytes
 			in_use:    false
 		}
 	}
@@ -689,18 +774,27 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 	}
 	c.last_evicted_ckpt = -1
 	if target_idx < 0 {
-		// Evict least-recently-used slab
-		mut lru_idx := 0
-		mut min_tick := c.slabs[0].access_tick
-		for i := 1; i < c.slabs.len; i++ {
-			if c.slabs[i].access_tick < min_tick {
+		// Evict least-recently-used unpinned slab so live pointers are never clobbered.
+		mut lru_idx := -1
+		mut min_tick := u64(0)
+		for i := 0; i < c.slabs.len; i++ {
+			if c.slabs[i].pin_count > 0 {
+				continue
+			}
+			if lru_idx < 0 || c.slabs[i].access_tick < min_tick {
 				min_tick = c.slabs[i].access_tick
 				lru_idx = i
 			}
 		}
+		if lru_idx < 0 {
+			eprintln('[gdn_state] WARN: all ${c.slabs.len} milestone slabs are pinned; refusing eviction for ckpt_id=${ckpt_id}')
+			return none
+		}
 		if c.slabs[lru_idx].id >= 0 {
-			c.spill_slab_to_disk(c.slabs[lru_idx])
 			evicted_id := c.slabs[lru_idx].id
+			c.spill_slab_to_disk(c.slabs[lru_idx]) or {
+				eprintln('[gdn_state] WARN: spill_slab_to_disk failed for ckpt_id=${evicted_id}: ${err.msg()}')
+			}
 			c.last_evicted_ckpt = evicted_id
 			c.slab_id_to_idx.delete(evicted_id)
 		}
@@ -712,7 +806,9 @@ pub fn (mut c GdnMilestoneCache) alloc_slot(ckpt_id int, seq_len int, hist []i64
 	slab.slot_id_hist = hist.clone()
 	slab.photon_coarse_len = photon_len
 	slab.in_use = true
+	slab.pin_count = 0
 	slab.access_tick = c.access_tick
+	slab.chained_hash = 0
 	c.slab_id_to_idx[ckpt_id] = target_idx
 	if ckpt_id >= c.next_ckpt_id {
 		c.next_ckpt_id = ckpt_id + 1
@@ -739,17 +835,42 @@ pub fn (mut c GdnMilestoneCache) get_slot(ckpt_id int) ?&GdnMilestoneSlab {
 	return none
 }
 
+pub fn (mut c GdnMilestoneCache) pin_slot(ckpt_id int) {
+	if idx := c.slab_id_to_idx[ckpt_id] {
+		if idx >= 0 && idx < c.slabs.len && c.slabs[idx].in_use && c.slabs[idx].id == ckpt_id {
+			c.slabs[idx].pin_count++
+		}
+	}
+}
+
+pub fn (mut c GdnMilestoneCache) unpin_slot(ckpt_id int) {
+	if idx := c.slab_id_to_idx[ckpt_id] {
+		if idx >= 0 && idx < c.slabs.len && c.slabs[idx].id == ckpt_id && c.slabs[idx].pin_count > 0 {
+			c.slabs[idx].pin_count--
+		}
+	}
+}
+
+pub fn (mut c GdnMilestoneCache) get_slot_pinned(ckpt_id int) ?&GdnMilestoneSlab {
+	mut slab := c.get_slot(ckpt_id) or { return none }
+	slab.pin_count++
+	return slab
+}
+
 pub fn (mut c GdnMilestoneCache) evict_slot(ckpt_id int) {
 	c.disk_ckpts.delete(ckpt_id)
+	_ = c.evict(ckpt_id)
 	idx := c.slab_id_to_idx[ckpt_id] or { return }
 	c.slab_id_to_idx.delete(ckpt_id)
 	if idx >= 0 && idx < c.slabs.len && c.slabs[idx].id == ckpt_id {
 		mut slab := c.slabs[idx]
 		slab.in_use = false
+		slab.pin_count = 0
 		slab.id = -1
 		slab.seq_len = 0
 		slab.slot_id_hist = []i64{}
 		slab.photon_coarse_len = 0
+		slab.chained_hash = 0
 	}
 }
 
@@ -774,13 +895,13 @@ pub fn (mut c GdnMilestoneCache) save_with_id(ckpt_id int, conv_state []f32, ssm
 	}
 	c.ring[slot] = GdnMilestone{
 		checkpoint_id: ckpt_id
-		seq_pos: seq_pos
-		conv_state: conv_state.clone()
-		ssm_state: ssm_state.clone()
-		device_ptr: device_ptr
-		host_pinned: host_pinned
-		access_tick: c.access_tick
-		valid: true
+		seq_pos:       seq_pos
+		conv_state:    conv_state.clone()
+		ssm_state:     ssm_state.clone()
+		device_ptr:    device_ptr
+		host_pinned:   host_pinned
+		access_tick:   c.access_tick
+		valid:         true
 	}
 	c.id_to_slot[ckpt_id] = slot
 	c.resident = c.id_to_slot.len
@@ -813,13 +934,13 @@ pub fn (mut c GdnMilestoneCache) restore(ckpt_id int) ?GdnMilestone {
 	ms := c.ring[slot]
 	return GdnMilestone{
 		checkpoint_id: ms.checkpoint_id
-		seq_pos: ms.seq_pos
-		conv_state: ms.conv_state.clone()
-		ssm_state: ms.ssm_state.clone()
-		device_ptr: ms.device_ptr
-		host_pinned: ms.host_pinned
-		access_tick: ms.access_tick
-		valid: true
+		seq_pos:       ms.seq_pos
+		conv_state:    ms.conv_state.clone()
+		ssm_state:     ms.ssm_state.clone()
+		device_ptr:    ms.device_ptr
+		host_pinned:   ms.host_pinned
+		access_tick:   ms.access_tick
+		valid:         true
 	}
 }
 
@@ -862,61 +983,22 @@ pub fn (c &GdnMilestoneCache) contains(ckpt_id int) bool {
 }
 
 pub fn (c &GdnMilestoneCache) count() int {
-	return c.slab_id_to_idx.len
+	mut total := c.slab_id_to_idx.len
+	for ckpt_id, _ in c.id_to_slot {
+		if ckpt_id !in c.slab_id_to_idx {
+			total++
+		}
+	}
+	return total
 }
 
 // ---- D7-12: Multi-Checkpoint GDN Prefill, SWA Replay Boundaries, Typed KV Domains & Unified Recurrent Tape ----
-
-// Periodic multi-checkpoint GDN prefill export: advances the slot through `tokens` and
-// exports a GdnCheckpoint every `checkpoint_interval` tokens (plus the final position).
-fn (mut s GdnSlotState) export_prefill_checkpoints(tokens []u32, checkpoint_interval int) []GdnCheckpoint {
-	if tokens.len == 0 {
-		return []GdnCheckpoint{}
-	}
-	interval := if checkpoint_interval > 0 { checkpoint_interval } else { 256 }
-	mut exported := []GdnCheckpoint{}
-	mut pos := 0
-	for pos < tokens.len {
-		step := if pos + interval <= tokens.len { interval } else { tokens.len - pos }
-		s.advance_tokens(tokens[pos..pos + step])
-		pos += step
-		ckpt := GdnCheckpoint{
-			seq_pos:   s.base_seq_pos
-			conv_data: s.conv_state.clone()
-			ssm_data:  s.ssm_state.clone()
-		}
-		s.checkpoints[s.base_seq_pos] = ckpt
-		exported << ckpt
-	}
-	return exported
-}
 
 pub struct SwaReplayBoundary {
 pub:
 	anchor_pos   int
 	window_start int
 	window_end   int
-}
-
-// Compute exact SWA (Sliding-Window Attention) replay-boundary retention anchors so a restored
-// recurrent checkpoint always has the last `window_size` tokens of KV available without re-prefill.
-fn compute_swa_replay_boundaries(checkpoint_positions []int, window_size int) []SwaReplayBoundary {
-	if checkpoint_positions.len == 0 || window_size <= 0 {
-		return []SwaReplayBoundary{}
-	}
-	mut out := []SwaReplayBoundary{cap: checkpoint_positions.len}
-	for pos in checkpoint_positions {
-		if pos <= 0 {
-			continue
-		}
-		w_start := if pos > window_size { pos - window_size } else { 0 }
-		out << SwaReplayBoundary{
-			anchor_pos:   pos
-			window_start: w_start
-			window_end:   pos
-		}
-	}
-	return out
 }
 
 pub enum KvDomainKind {
@@ -928,12 +1010,12 @@ pub enum KvDomainKind {
 
 pub struct KvDomainEntry {
 pub:
-	domain     KvDomainKind
-	key        u64
-	start_pos  int
-	end_pos    int
-	page_ids   []int
-	pinned     bool
+	domain    KvDomainKind
+	key       u64
+	start_pos int
+	end_pos   int
+	page_ids  []int
+	pinned    bool
 }
 
 // Typed multi-domain KV history separating Token, Window (SWA), Block (paged), and Shared (system) domains.
@@ -960,32 +1042,6 @@ pub fn (mut h TypedKvHistory) put(entry KvDomainEntry) {
 	h.entries[entry.key] = entry
 	k := int(entry.domain)
 	h.counts[k] = (h.counts[k] or { 0 }) + 1
-}
-
-fn (h &TypedKvHistory) get_by_domain(domain KvDomainKind) []KvDomainEntry {
-	mut out := []KvDomainEntry{}
-	for _, e in h.entries {
-		if e.domain == domain {
-			out << e
-		}
-	}
-	return out
-}
-
-fn (mut h TypedKvHistory) evict_domain_unpinned(domain KvDomainKind) int {
-	mut to_del := []u64{}
-	for k, e in h.entries {
-		if e.domain == domain && !e.pinned {
-			to_del << k
-		}
-	}
-	for k in to_del {
-		h.entries.delete(k)
-	}
-	dk := int(domain)
-	cur := h.counts[dk] or { 0 }
-	h.counts[dk] = if cur > to_del.len { cur - to_del.len } else { 0 }
-	return to_del.len
 }
 
 pub enum RecurrentTapeKind {
@@ -1039,13 +1095,4 @@ pub fn (mut t UnifiedRecurrentTape) rewind_to(target_pos int) int {
 	}
 	t.frames = kept
 	return dropped
-}
-
-fn (t &UnifiedRecurrentTape) latest_for(kind RecurrentTapeKind) ?RecurrentTapeFrame {
-	for i := t.frames.len - 1; i >= 0; i-- {
-		if t.frames[i].kind == kind {
-			return t.frames[i]
-		}
-	}
-	return none
 }

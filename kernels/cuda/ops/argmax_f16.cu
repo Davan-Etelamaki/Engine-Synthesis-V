@@ -118,6 +118,8 @@ void argmax_f16_rows_stage1_kernel(
     __shared__ float sh_val[8];
     __shared__ int32_t sh_idx[8];
 
+    es_internal::es_pdl_wait();
+
     const int r = (int)blockIdx.y;
     const int cta = (int)blockIdx.x;
     const int tid = (int)threadIdx.x;

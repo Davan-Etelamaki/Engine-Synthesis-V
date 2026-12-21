@@ -6,7 +6,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
-MODEL_DIR="${ESV_MODEL_DIR:-${HOME}/models/exl3/3.05bpw_uncensored_ng3}"
+MODEL_DIR="${ESV_MODEL_DIR:-${MODEL_DIR:-}}"
+if [[ -z "${MODEL_DIR}" ]]; then
+  echo "ERROR: ESV_MODEL_DIR (or MODEL_DIR) must be set to a local model directory." >&2
+  exit 2
+fi
 SERVED_NAME="${ESV_SERVED_NAME:-workstation}"
 ESV_PORT="${ESV_PORT:-8891}"
 ESV_BASE_URL="http://${ESV_HOST}:${ESV_PORT}"
@@ -361,6 +365,4 @@ Report: \`${OUT_JSON}\`
 EOF
 
 [[ "$(jq -r '.gates.all_passed' "$OUT_JSON")" == "true" ]]
-if [[ "${ESV_SKIP_PERF_FLOOR:-0}" != "1" ]]; then
-  "${SCRIPT_DIR}/check_perf_regression.sh" ws_sm120 "$OUT_JSON"
-fi
+"${SCRIPT_DIR}/check_perf_regression.sh" ws_sm120 "$OUT_JSON"

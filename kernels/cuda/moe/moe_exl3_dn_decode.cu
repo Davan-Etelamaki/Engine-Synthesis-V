@@ -77,10 +77,21 @@ void moe_dn_det_reduce_to_f32_kernel(
     out_f32[(int64_t)r * hidden_dim + col] = sum;
 }
 
-template <int cb, bool HALF_H2 = false, bool EVICT_FIRST = false>
+template <bool EVICT_FIRST>
+__device__ __forceinline__ uint4 moe_ld_w4(const uint32_t* ptr, uint64_t l2_pol) {
+    if constexpr (EVICT_FIRST) {
+        return es_ld_evict_first_u32x4(ptr, l2_pol);
+    } else {
+        (void)l2_pol;
+        return __ldcs(reinterpret_cast<const uint4*>(ptr));
+    }
+}
+
+template <int cb, bool EVICT_FIRST = false>
 __device__ __forceinline__ void moe_dn_b3_wnt8_pipelined(
     const uint32_t* __restrict__ d_trellis,
     const half2* __restrict__ sh_x,
+    uint32_t* __restrict__ sh_b3_warp,
     int kt_base,
     int chunk_kt,
     int nt_base,
@@ -92,93 +103,86 @@ __device__ __forceinline__ void moe_dn_b3_wnt8_pipelined(
     float acc1[8])
 {
     constexpr int WK = 8;
-    constexpr int WNT = 8;
     constexpr int B_TILE_U32 = 24;
-    const int my_kt = (chunk_kt - warp + WK - 1) / WK;
+    const int my_kt = (chunk_kt - warp + WK - 1) >> 3;
     if (my_kt <= 0) return;
 
-    if (nt_base + WNT > ntiles) {
-        moe_down_shfl_step<3, cb, WNT, WK, false, EVICT_FIRST>(
-            d_trellis, sh_x, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
-        return;
-    }
-
     const uint32_t step_u32 = (uint32_t)(WK * ntiles * B_TILE_U32);
-    const uint32_t* tp = d_trellis + ((size_t)(kt_base + warp) * ntiles + nt_base) * B_TILE_U32;
-
-    const half2 z2 = __float2half2_rn(0.0f);
-    constexpr int H_N = HALF_H2 ? 4 : 8;
-    half2 h0[H_N], h1[H_N];
-    #pragma unroll
-    for (int t = 0; t < H_N; ++t) {
-        h0[t] = z2;
-        h1[t] = z2;
-    }
+    const uint32_t* tp_lane = d_trellis + ((size_t)(kt_base + warp) * ntiles + nt_base) * B_TILE_U32 + lane * 4;
+    const half2* sh_x_ptr = sh_x + warp * 8 + kl;
 
     const uint64_t l2_pol = EVICT_FIRST ? es_evict_first_policy() : 0ULL;
-    uint32_t b0_0 = moe_ld_w<EVICT_FIRST>(tp + 0 * 32 + lane, l2_pol);
-    uint32_t b0_1 = moe_ld_w<EVICT_FIRST>(tp + 1 * 32 + lane, l2_pol);
-    uint32_t b0_2 = moe_ld_w<EVICT_FIRST>(tp + 2 * 32 + lane, l2_pol);
+
+    int w0 = 0, off0 = 0;
+    es_lane_start<3>(lane, w0, off0);
+    (void)off0;
+    const int w1 = (w0 + 1 >= 24) ? 0 : (w0 + 1);
+
+    uint32_t* sh_s0 = sh_b3_warp;
+    uint32_t* sh_s1 = sh_b3_warp + 96;
+
+    if (lane < 24) {
+        reinterpret_cast<uint4*>(sh_s0)[lane] = moe_ld_w4<EVICT_FIRST>(tp_lane, l2_pol);
+    }
+    __syncwarp();
 
     for (int i = 0; i < my_kt; ++i) {
-        uint32_t b1_0 = moe_ld_w<EVICT_FIRST>(tp + 3 * 32 + lane, l2_pol);
-        uint32_t b1_1 = moe_ld_w<EVICT_FIRST>(tp + 4 * 32 + lane, l2_pol);
-        uint32_t b1_2 = moe_ld_w<EVICT_FIRST>(tp + 5 * 32 + lane, l2_pol);
+        uint4 q1 = (lane < 24) ? moe_ld_w4<EVICT_FIRST>(tp_lane + 96, l2_pol) : make_uint4(0u, 0u, 0u, 0u);
 
-        const int tk = warp + i * WK;
-        const half2 a0 = sh_x[tk * 8 + kl];
-        const half2 a1 = sh_x[tk * 8 + kl + 4];
+        const float2 a0f = __half22float2(sh_x_ptr[0]);
+        const float2 a1f = __half22float2(sh_x_ptr[4]);
+        sh_x_ptr += WK * 8;
 
-        {
-            uint32_t wt[4];
-            es_unpack4_3bpw(b0_0, b0_1, b0_2, lane, wt[0], wt[1], wt[2], wt[3]);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                half2 f0[2], f1[2];
-                es_dq_shfl<3, cb>(wt[j], lane, f0, f1);
-                h0[j] = __hfma2(a0, f0[0], __hfma2(a1, f0[1], h0[j]));
-                h1[j] = __hfma2(a0, f1[0], __hfma2(a1, f1[1], h1[j]));
-            }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t* tile_s = sh_s0 + j * 24;
+            uint32_t w[2] = {tile_s[w0], tile_s[w1]};
+            half2 f0[2], f1[2];
+            es_decode_lane_z<3, cb>(w, lane, f0, f1);
+            const float2 w00 = __half22float2(f0[0]), w01 = __half22float2(f0[1]);
+            const float2 w10 = __half22float2(f1[0]), w11 = __half22float2(f1[1]);
+            acc0[j] = fmaf(a0f.x, w00.x, fmaf(a0f.y, w00.y, fmaf(a1f.x, w01.x, fmaf(a1f.y, w01.y, acc0[j]))));
+            acc1[j] = fmaf(a0f.x, w10.x, fmaf(a0f.y, w10.y, fmaf(a1f.x, w11.x, fmaf(a1f.y, w11.y, acc1[j]))));
         }
 
-        tp += step_u32;
+        if (lane < 24) {
+            reinterpret_cast<uint4*>(sh_s1)[lane] = q1;
+        }
+        __syncwarp();
+
+        tp_lane += step_u32;
+        uint4 q0 = make_uint4(0u, 0u, 0u, 0u);
+        if (i + 1 < my_kt && lane < 24) {
+            q0 = moe_ld_w4<EVICT_FIRST>(tp_lane, l2_pol);
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t* tile_s = sh_s1 + j * 24;
+            uint32_t w[2] = {tile_s[w0], tile_s[w1]};
+            half2 f0[2], f1[2];
+            es_decode_lane_z<3, cb>(w, lane, f0, f1);
+            const float2 w00 = __half22float2(f0[0]), w01 = __half22float2(f0[1]);
+            const float2 w10 = __half22float2(f1[0]), w11 = __half22float2(f1[1]);
+            acc0[4 + j] = fmaf(a0f.x, w00.x, fmaf(a0f.y, w00.y, fmaf(a1f.x, w01.x, fmaf(a1f.y, w01.y, acc0[4 + j]))));
+            acc1[4 + j] = fmaf(a0f.x, w10.x, fmaf(a0f.y, w10.y, fmaf(a1f.x, w11.x, fmaf(a1f.y, w11.y, acc1[4 + j]))));
+        }
+
         if (i + 1 < my_kt) {
-            b0_0 = moe_ld_w<EVICT_FIRST>(tp + 0 * 32 + lane, l2_pol);
-            b0_1 = moe_ld_w<EVICT_FIRST>(tp + 1 * 32 + lane, l2_pol);
-            b0_2 = moe_ld_w<EVICT_FIRST>(tp + 2 * 32 + lane, l2_pol);
-        }
-
-        {
-            uint32_t wt[4];
-            es_unpack4_3bpw(b1_0, b1_1, b1_2, lane, wt[0], wt[1], wt[2], wt[3]);
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                half2 f0[2], f1[2];
-                es_dq_shfl<3, cb>(wt[j], lane, f0, f1);
-                if constexpr (HALF_H2) {
-                    const float2 fp0 = __half22float2(__hfma2(a0, f0[0], __hmul2(a1, f0[1])));
-                    const float2 fp1 = __half22float2(__hfma2(a0, f1[0], __hmul2(a1, f1[1])));
-                    acc0[4 + j] += fp0.x + fp0.y;
-                    acc1[4 + j] += fp1.x + fp1.y;
-                } else {
-                    h0[4 + j] = __hfma2(a0, f0[0], __hfma2(a1, f0[1], h0[4 + j]));
-                    h1[4 + j] = __hfma2(a0, f1[0], __hfma2(a1, f1[1], h1[4 + j]));
-                }
+            if (lane < 24) {
+                reinterpret_cast<uint4*>(sh_s0)[lane] = q0;
             }
+            __syncwarp();
         }
-    }
-
-    #pragma unroll
-    for (int t = 0; t < H_N; ++t) {
-        const float2 fp0 = __half22float2(h0[t]);
-        const float2 fp1 = __half22float2(h1[t]);
-        acc0[t] += fp0.x + fp0.y;
-        acc1[t] += fp1.x + fp1.y;
     }
 }
 
 template <int bits, int cb, int SPLIT_K = 1, bool EVICT_FIRST = false>
-__global__ __launch_bounds__(256, (bits == 0 || bits == 3) ? 1 : ((bits == 5 || bits == 2) ? 2 : 3))
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__global__ __launch_bounds__(256, (bits == 0 || (bits == 5 && cb == 2)) ? 1 : ((bits == 5 || bits == -1) ? 2 : 3))
+#else
+__global__ __launch_bounds__(256, (bits == 0) ? 1 : ((bits == 5) ? 2 : 3))
+#endif
 void moe_exl3_down_accum_kernel(
     const half* __restrict__ act_buf,
     const int32_t* __restrict__ d_expert_ids,
@@ -203,60 +207,70 @@ void moe_exl3_down_accum_kernel(
 
     const int nb = (int)blockIdx.x;
     const int k = (int)blockIdx.y;
-    const int sk = (SPLIT_K > 1) ? ((int)blockIdx.z % SPLIT_K) : 0;
-    const int r = (SPLIT_K > 1) ? ((int)blockIdx.z / SPLIT_K) : (int)blockIdx.z;
+    const int sk = (SPLIT_K > 1) ? (int)(blockIdx.z % (unsigned)SPLIT_K) : 0;
+    const int r = (SPLIT_K > 1) ? (int)(blockIdx.z / (unsigned)SPLIT_K) : (int)blockIdx.z;
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
     const int kl = lane & 3;
     const int nt_base = nb * WNT;
     const int ntiles = hidden_dim >> 4;
-    const int64_t rk_idx = (int64_t)r * top_k + k;
+    const int64_t rk_idx_in = (int64_t)r * top_k + k;
 
     int k_start = 0;
     int k_end = inter_dim;
     if constexpr (SPLIT_K > 1) {
-        int total_h128 = inter_dim >> 7;
-        int h128_per_sk = (total_h128 + SPLIT_K - 1) / SPLIT_K;
-        k_start = (sk * h128_per_sk) << 7;
-        k_end = ((sk + 1) * h128_per_sk) << 7;
-        if (k_end > inter_dim) k_end = inter_dim;
+        if (d_down_suh == nullptr) {
+            int total_kt = inter_dim >> 4;
+            int kt_per_sk = (int)(((unsigned)(total_kt + SPLIT_K - 1)) / (unsigned)SPLIT_K);
+            k_start = (sk * kt_per_sk) << 4;
+            k_end = ((sk + 1) * kt_per_sk) << 4;
+            if (k_end > inter_dim) k_end = inter_dim;
+        } else {
+            int total_h128 = inter_dim >> 7;
+            int h128_per_sk = (int)(((unsigned)(total_h128 + SPLIT_K - 1)) / (unsigned)SPLIT_K);
+            k_start = (sk * h128_per_sk) << 7;
+            k_end = ((sk + 1) * h128_per_sk) << 7;
+            if (k_end > inter_dim) k_end = inter_dim;
+        }
     }
 
-    const int total_contributors = top_k * SPLIT_K;
-    const int contrib_idx = k * SPLIT_K + sk;
-    const int dn_nchunks = (hidden_dim + 127) >> 7;
-
     __shared__ half2 sh_x[CHUNK_K / 2];
-    __shared__ float sh_red[WK][128];
+    union __align__(16) DnSplitkSmem {
+        float red[WK][128];
+        uint32_t b3[(bits == 3 || bits <= 0) ? WK : 1][(bits == 3 || bits <= 0) ? 192 : 1];
+    };
+    __shared__ DnSplitkSmem sh_u;
+    auto& sh_red = sh_u.red;
+    __shared__ int sh_is_last;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    [[maybe_unused]] uint32_t pf_tag = 0u;
+    uint32_t pf_tag = 0u;
     {
         const uint32_t* pf_ptr = (const uint32_t*)d_down_trellis[0];
-        if (pf_ptr != nullptr && (((uintptr_t)pf_ptr) & 15u) == 0u &&
-            (bits > 0 || d_down_bpw != nullptr)) {
-            const int pf_bpw = (bits > 0) ? bits : (int)d_down_bpw[0];
-            const size_t tile_u32 = (size_t)(8 * pf_bpw);
-            const size_t total_u4 = ((size_t)(inter_dim >> 4) * (size_t)ntiles * tile_u32) >> 2;
-            const size_t base_u4 = (((size_t)((k_start >> 4) + warp) * (size_t)ntiles + (size_t)nt_base) * tile_u32) >> 2;
-            const size_t idx_u4 = base_u4 + (size_t)lane;
-            if (idx_u4 < total_u4) {
-                pf_tag = moe_dn_pdl_prefetch_u4(pf_ptr + (idx_u4 << 2), es_evict_first_policy());
+        const int pf_bpw = (bits > 0) ? bits : ((d_down_bpw != nullptr) ? (int)d_down_bpw[0] : 0);
+        const int kt0 = (k_start >> 4) + warp;
+        if (pf_ptr != nullptr && pf_bpw > 0 && kt0 < (k_end >> 4) && nt_base < ntiles &&
+            (((uintptr_t)pf_ptr) & 15u) == 0u) {
+            const uint32_t tile_u32 = (uint32_t)(8 * pf_bpw);
+            if (lane < (tile_u32 >> 2)) {
+                pf_tag = moe_dn_pdl_prefetch_u4(
+                    pf_ptr + ((size_t)kt0 * ntiles + nt_base) * tile_u32 + lane * 4,
+                    es_evict_first_policy());
             }
         }
     }
-#endif
-
-    es_internal::es_pdl_wait();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if (__builtin_expect(hidden_dim < 0, 0)) {
+    if (__builtin_expect(hidden_dim < 0 && pf_tag != 0u, 0)) {
         det_partials[threadIdx.x] = __uint_as_float(pf_tag);
     }
 #endif
 
-    int32_t eid = d_expert_ids[rk_idx];
-    float rw = d_weights[rk_idx];
+    es_internal::es_pdl_wait();
+
+    int32_t eid = d_expert_ids[rk_idx_in];
+    float rw = d_weights[rk_idx_in];
     const bool active = (eid >= 0 && rw != 0.0f);
+    const uint32_t* d_trellis = (active && k_start < k_end) ? (const uint32_t*)d_down_trellis[eid] : nullptr;
+
     if (!active && !fused_out_f16 && det_partials == nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
@@ -265,106 +279,253 @@ void moe_exl3_down_accum_kernel(
     }
 
     if (active && k_start < k_end) {
-        const uint32_t* d_trellis_hoist = (bits > 0) ? (const uint32_t*)d_down_trellis[eid] : nullptr;
+        const half* d_suh = d_down_suh ? (const half*)d_down_suh[eid] : nullptr;
+        const half* a_row = act_buf + rk_idx_in * inter_dim;
+        [[maybe_unused]] const int d_bpw = (bits > 0) ? bits : (int)__ldg(&d_down_bpw[eid]);
         float acc0[WNT] = {}, acc1[WNT] = {};
 
-        for (int k0 = k_start; k0 < k_end; k0 += CHUNK_K) {
-            int chunk_len = k_end - k0;
-            if (chunk_len > CHUNK_K) chunk_len = CHUNK_K;
-
-            {
-                const half* d_suh = d_down_suh ? (const half*)d_down_suh[eid] : nullptr;
-                const half* a_row = act_buf + ((int64_t)r * top_k + k) * inter_dim;
-                moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
-            }
-            __syncthreads();
-
-            const uint32_t* d_trellis = (bits > 0) ? d_trellis_hoist : (const uint32_t*)d_down_trellis[eid];
-            [[maybe_unused]] const int d_bpw = (bits > 0) ? bits : (int)d_down_bpw[eid];
-            int kt_base = k0 >> 4;
-            int chunk_kt = chunk_len >> 4;
-
-            if constexpr (bits == 3) {
-                moe_dn_b3_wnt8_pipelined<cb, false, EVICT_FIRST>(
-                    d_trellis, sh_x, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
-            } else if constexpr (bits >= 1 && bits <= 5) {
-                constexpr bool H2_DN = (bits != 5);
-                moe_down_shfl_step<bits, cb, WNT, WK, H2_DN, EVICT_FIRST>(
-                    d_trellis, sh_x, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
-            } else if constexpr (bits > 5) {
-                for (int tk = warp; tk < chunk_kt; tk += WK) {
-                    float2 a0f = __half22float2(sh_x[tk * 8 + kl]);
-                    float2 a1f = __half22float2(sh_x[tk * 8 + kl + 4]);
-                    int kt = kt_base + tk;
-                    #pragma unroll
-                    for (int t = 0; t < WNT; ++t) {
-                        int nt = nt_base + t;
-                        if (nt >= ntiles) break;
-                        size_t tile_off = ((size_t)kt * ntiles + nt) * TILE_U32;
-                        half2 f0[2], f1[2];
-                        moe_decode_tile<bits, cb>(d_trellis + tile_off, reinterpret_cast<uint32_t*>(sh_red[warp]), lane, f0, f1);
-                        float2 w00 = __half22float2(f0[0]), w01 = __half22float2(f0[1]);
-                        float2 w10 = __half22float2(f1[0]), w11 = __half22float2(f1[1]);
-                        acc0[t] = fmaf(a0f.x, w00.x, fmaf(a0f.y, w00.y, fmaf(a1f.x, w01.x, fmaf(a1f.y, w01.y, acc0[t]))));
-                        acc1[t] = fmaf(a0f.x, w10.x, fmaf(a0f.y, w10.y, fmaf(a1f.x, w11.x, fmaf(a1f.y, w11.y, acc1[t]))));
+        if constexpr (bits == 3) {
+            const int step_k = (d_suh == nullptr) ? (k_end - k_start) : CHUNK_K;
+            if (nt_base + WNT <= ntiles && ((((uintptr_t)d_trellis) & 15u) == 0u)) {
+                for (int k0 = k_start; k0 < k_end; k0 += step_k) {
+                    int chunk_len = k_end - k0;
+                    if (chunk_len > step_k) chunk_len = step_k;
+                    const half2* x_src;
+                    if (d_suh != nullptr) {
+                        moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                        __syncthreads();
+                        x_src = sh_x;
+                    } else {
+                        x_src = reinterpret_cast<const half2*>(a_row + k0);
                     }
+                    moe_dn_b3_wnt8_pipelined<cb, EVICT_FIRST>(
+                        d_trellis, x_src, sh_u.b3[warp], k0 >> 4, chunk_len >> 4, nt_base, ntiles, warp, lane, kl, acc0, acc1);
+                    if (d_suh != nullptr && k0 + step_k < k_end) __syncthreads();
                 }
             } else {
-                if (d_bpw == 3) {
-                    moe_dn_b3_wnt8_pipelined<cb, true, EVICT_FIRST>(
-                        d_trellis, sh_x, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
-                } else if (d_bpw == 4) {
-                    moe_down_shfl_step<4, cb, WNT, WK, true, EVICT_FIRST>(
-                        d_trellis, sh_x, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
-                } else if (d_bpw == 2) {
-                    moe_down_shfl_step<2, cb, WNT, WK, false, EVICT_FIRST>(
-                        d_trellis, sh_x, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
-                } else if (d_bpw == 5) {
-                    const uint64_t l2_pol = EVICT_FIRST ? es_evict_first_policy() : 0ULL;
-                    for (int tk = warp; tk < chunk_kt; tk += WK) {
-                        const half2 a0 = sh_x[tk * 8 + kl];
-                        const half2 a1 = sh_x[tk * 8 + kl + 4];
-                        const int kt = kt_base + tk;
-                        #pragma unroll
-                        for (int t = 0; t < WNT; ++t) {
-                            const int nt = nt_base + t;
-                            if (nt >= ntiles) break;
-                            const uint32_t* tp = d_trellis + ((size_t)kt * ntiles + nt) * 40;
-                            const uint32_t wl = moe_ld_w<EVICT_FIRST>(tp + lane, l2_pol);
-                            const uint32_t wh = (lane < 8) ? moe_ld_w<EVICT_FIRST>(tp + 32 + lane, l2_pol) : 0u;
-                            half2 f0[2], f1[2];
-                            es_dq5_shfl<cb>(wl, wh, lane, f0, f1);
-                            const float2 fp0 = __half22float2(__hfma2(a0, f0[0], __hmul2(a1, f0[1])));
-                            const float2 fp1 = __half22float2(__hfma2(a0, f1[0], __hmul2(a1, f1[1])));
-                            acc0[t] += fp0.x + fp0.y;
-                            acc1[t] += fp1.x + fp1.y;
-                        }
+                for (int k0 = k_start; k0 < k_end; k0 += step_k) {
+                    int chunk_len = k_end - k0;
+                    if (chunk_len > step_k) chunk_len = step_k;
+                    const half2* x_src;
+                    if (d_suh != nullptr) {
+                        moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                        __syncthreads();
+                        x_src = sh_x;
+                    } else {
+                        x_src = reinterpret_cast<const half2*>(a_row + k0);
                     }
+                    moe_down_shfl_step<3, cb, WNT, WK, false, EVICT_FIRST>(
+                        d_trellis, x_src, k0 >> 4, chunk_len >> 4, nt_base, ntiles, warp, lane, kl, acc0, acc1);
+                    if (d_suh != nullptr && k0 + step_k < k_end) __syncthreads();
+                }
+            }
+        } else if constexpr (bits > 0) {
+            const int step_k = (d_suh == nullptr) ? (k_end - k_start) : CHUNK_K;
+            for (int k0 = k_start; k0 < k_end; k0 += step_k) {
+                int chunk_len = k_end - k0;
+                if (chunk_len > step_k) chunk_len = step_k;
+
+                const half2* x_src;
+                if (d_suh != nullptr) {
+                    moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                    __syncthreads();
+                    x_src = sh_x;
                 } else {
-                    const size_t d_tile_u32 = (size_t)(8 * d_bpw);
-                    uint32_t* sh_tw = reinterpret_cast<uint32_t*>(sh_red[warp]);
+                    x_src = reinterpret_cast<const half2*>(a_row + k0);
+                }
+
+                int kt_base = k0 >> 4;
+                int chunk_kt = chunk_len >> 4;
+
+                if constexpr (bits >= 1 && bits <= 5) {
+                    constexpr bool H2_DN = (bits != 2 && bits != 4 && bits != 5);
+                    moe_down_shfl_step<bits, cb, WNT, WK, H2_DN, EVICT_FIRST>(
+                        d_trellis, x_src, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
+                } else {
+                    const size_t k_stride_u32 = (size_t)ntiles * TILE_U32;
+                    const uint32_t* tp_row = d_trellis + ((size_t)(kt_base + warp) * ntiles + nt_base) * TILE_U32;
+                    const half2* sh_x_ptr = x_src + warp * 8 + kl;
+                    const int valid_wnt = (nt_base + WNT <= ntiles) ? WNT : (ntiles - nt_base);
                     for (int tk = warp; tk < chunk_kt; tk += WK) {
-                        float2 a0f = __half22float2(sh_x[tk * 8 + kl]);
-                        float2 a1f = __half22float2(sh_x[tk * 8 + kl + 4]);
-                        int kt = kt_base + tk;
+                        float2 a0f = __half22float2(sh_x_ptr[0]);
+                        float2 a1f = __half22float2(sh_x_ptr[4]);
+                        sh_x_ptr += WK * 8;
                         #pragma unroll
                         for (int t = 0; t < WNT; ++t) {
-                            int nt = nt_base + t;
-                            if (nt >= ntiles) break;
-                            size_t tile_off = ((size_t)kt * ntiles + nt) * d_tile_u32;
+                            if (t >= valid_wnt) break;
                             half2 f0[2], f1[2];
-                            moe_decode_tile_slow<cb>(d_bpw, d_trellis + tile_off, sh_tw, lane, f0, f1);
+                            moe_decode_tile<bits, cb>(tp_row + (size_t)t * TILE_U32, reinterpret_cast<uint32_t*>(sh_red[warp]), lane, f0, f1);
                             float2 w00 = __half22float2(f0[0]), w01 = __half22float2(f0[1]);
                             float2 w10 = __half22float2(f1[0]), w11 = __half22float2(f1[1]);
                             acc0[t] = fmaf(a0f.x, w00.x, fmaf(a0f.y, w00.y, fmaf(a1f.x, w01.x, fmaf(a1f.y, w01.y, acc0[t]))));
                             acc1[t] = fmaf(a0f.x, w10.x, fmaf(a0f.y, w10.y, fmaf(a1f.x, w11.x, fmaf(a1f.y, w11.y, acc1[t]))));
                         }
+                        tp_row += (size_t)WK * k_stride_u32;
                     }
                 }
+                if (d_suh != nullptr && k0 + step_k < k_end) __syncthreads();
             }
-            if (k0 + CHUNK_K < k_end) __syncthreads();
+        } else {
+            if (d_bpw == 3) {
+                const int step_k = (d_suh == nullptr) ? (k_end - k_start) : CHUNK_K;
+                if (nt_base + WNT <= ntiles && ((((uintptr_t)d_trellis) & 15u) == 0u)) {
+                    for (int k0 = k_start; k0 < k_end; k0 += step_k) {
+                        int chunk_len = k_end - k0;
+                        if (chunk_len > step_k) chunk_len = step_k;
+                        const half2* x_src;
+                        if (d_suh != nullptr) {
+                            moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                            __syncthreads();
+                            x_src = sh_x;
+                        } else {
+                            x_src = reinterpret_cast<const half2*>(a_row + k0);
+                        }
+                        moe_dn_b3_wnt8_pipelined<cb, EVICT_FIRST>(
+                            d_trellis, x_src, sh_u.b3[warp], k0 >> 4, chunk_len >> 4, nt_base, ntiles, warp, lane, kl, acc0, acc1);
+                        if (d_suh != nullptr && k0 + step_k < k_end) __syncthreads();
+                    }
+                } else {
+                    for (int k0 = k_start; k0 < k_end; k0 += step_k) {
+                        int chunk_len = k_end - k0;
+                        if (chunk_len > step_k) chunk_len = step_k;
+                        const half2* x_src;
+                        if (d_suh != nullptr) {
+                            moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                            __syncthreads();
+                            x_src = sh_x;
+                        } else {
+                            x_src = reinterpret_cast<const half2*>(a_row + k0);
+                        }
+                        moe_down_shfl_step<3, cb, WNT, WK, false, EVICT_FIRST>(
+                            d_trellis, x_src, k0 >> 4, chunk_len >> 4, nt_base, ntiles, warp, lane, kl, acc0, acc1);
+                        if (d_suh != nullptr && k0 + step_k < k_end) __syncthreads();
+                    }
+                }
+            } else if (d_bpw == 4) {
+                const int step_k = (d_suh == nullptr) ? (k_end - k_start) : CHUNK_K;
+                for (int k0 = k_start; k0 < k_end; k0 += step_k) {
+                    int chunk_len = k_end - k0;
+                    if (chunk_len > step_k) chunk_len = step_k;
+                    const half2* x_src;
+                    if (d_suh != nullptr) {
+                        moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                        __syncthreads();
+                        x_src = sh_x;
+                    } else {
+                        x_src = reinterpret_cast<const half2*>(a_row + k0);
+                    }
+                    int kt_base = k0 >> 4;
+                    int chunk_kt = chunk_len >> 4;
+                    moe_down_shfl_step<4, cb, WNT, WK, false, EVICT_FIRST>(
+                        d_trellis, x_src, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
+                    if (d_suh != nullptr && k0 + step_k < k_end) __syncthreads();
+                }
+            } else if (d_bpw == 2) {
+                for (int k0 = k_start; k0 < k_end; k0 += CHUNK_K) {
+                    int chunk_len = k_end - k0;
+                    if (chunk_len > CHUNK_K) chunk_len = CHUNK_K;
+                    moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                    __syncthreads();
+                    int kt_base = k0 >> 4;
+                    int chunk_kt = chunk_len >> 4;
+                    moe_down_shfl_step<2, cb, WNT, WK, false, EVICT_FIRST>(
+                        d_trellis, sh_x, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
+                    if (k0 + CHUNK_K < k_end) __syncthreads();
+                }
+            } else if (d_bpw == 6) {
+                for (int k0 = k_start; k0 < k_end; k0 += CHUNK_K) {
+                    int chunk_len = k_end - k0;
+                    if (chunk_len > CHUNK_K) chunk_len = CHUNK_K;
+                    moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                    __syncthreads();
+                    int kt_base = k0 >> 4;
+                    int chunk_kt = chunk_len >> 4;
+                    moe_down_shfl_step<6, cb, WNT, WK, false, EVICT_FIRST>(
+                        d_trellis, sh_x, kt_base, chunk_kt, nt_base, ntiles, warp, lane, kl, acc0, acc1);
+                    if (k0 + CHUNK_K < k_end) __syncthreads();
+                }
+            } else if constexpr (bits == 0) {
+                if (d_bpw == 5) {
+            const uint64_t l2_pol = EVICT_FIRST ? es_evict_first_policy() : 0ULL;
+            const size_t k_stride_u32 = (size_t)ntiles * 40u;
+            const int valid_wnt = (nt_base + WNT <= ntiles) ? WNT : (ntiles - nt_base);
+            for (int k0 = k_start; k0 < k_end; k0 += CHUNK_K) {
+                int chunk_len = k_end - k0;
+                if (chunk_len > CHUNK_K) chunk_len = CHUNK_K;
+                moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                __syncthreads();
+                int kt_base = k0 >> 4;
+                int chunk_kt = chunk_len >> 4;
+                const uint32_t* tp_row = d_trellis + ((size_t)(kt_base + warp) * ntiles + nt_base) * 40u;
+                const half2* sh_x_ptr = sh_x + warp * 8 + kl;
+                for (int tk = warp; tk < chunk_kt; tk += WK) {
+                    const half2 a0 = sh_x_ptr[0];
+                    const half2 a1 = sh_x_ptr[4];
+                    sh_x_ptr += WK * 8;
+                    #pragma unroll 1
+                    for (int t = 0; t < WNT; ++t) {
+                        if (t >= valid_wnt) break;
+                        const uint32_t* tp = tp_row + (size_t)t * 40u;
+                        const uint32_t wl = moe_ld_w<EVICT_FIRST>(tp + lane, l2_pol);
+                        const uint32_t wh = (lane < 8) ? moe_ld_w<EVICT_FIRST>(tp + 32 + lane, l2_pol) : 0u;
+                        half2 f0[2], f1[2];
+                        es_dq5_shfl<cb>(wl, wh, lane, f0, f1);
+                        const float2 fp0 = __half22float2(__hfma2(a0, f0[0], __hmul2(a1, f0[1])));
+                        const float2 fp1 = __half22float2(__hfma2(a0, f1[0], __hmul2(a1, f1[1])));
+                        const float d0 = fp0.x + fp0.y;
+                        const float d1 = fp1.x + fp1.y;
+                        #pragma unroll
+                        for (int u = 0; u < WNT; ++u) {
+                            if (u == t) { acc0[u] += d0; acc1[u] += d1; }
+                        }
+                    }
+                    tp_row += (size_t)WK * k_stride_u32;
+                }
+                if (k0 + CHUNK_K < k_end) __syncthreads();
+            }
+        } else {
+            const size_t d_tile_u32 = (size_t)(8 * d_bpw);
+            const size_t k_stride_u32 = (size_t)ntiles * d_tile_u32;
+            const int valid_wnt = (nt_base + WNT <= ntiles) ? WNT : (ntiles - nt_base);
+            uint32_t* sh_tw = reinterpret_cast<uint32_t*>(sh_red[warp]);
+            for (int k0 = k_start; k0 < k_end; k0 += CHUNK_K) {
+                int chunk_len = k_end - k0;
+                if (chunk_len > CHUNK_K) chunk_len = CHUNK_K;
+                moe_load_had_chunk(a_row, d_suh, sh_x, k0, chunk_len, warp, WK, lane);
+                __syncthreads();
+                int kt_base = k0 >> 4;
+                int chunk_kt = chunk_len >> 4;
+                const uint32_t* tp_row = d_trellis + ((size_t)(kt_base + warp) * ntiles + nt_base) * d_tile_u32;
+                const half2* sh_x_ptr = sh_x + warp * 8 + kl;
+                for (int tk = warp; tk < chunk_kt; tk += WK) {
+                    float2 a0f = __half22float2(sh_x_ptr[0]);
+                    float2 a1f = __half22float2(sh_x_ptr[4]);
+                    sh_x_ptr += WK * 8;
+                    #pragma unroll 1
+                    for (int t = 0; t < WNT; ++t) {
+                        if (t >= valid_wnt) break;
+                        half2 f0[2], f1[2];
+                        moe_decode_tile_slow<cb>(d_bpw, tp_row + (size_t)t * d_tile_u32, sh_tw, lane, f0, f1);
+                        float2 w00 = __half22float2(f0[0]), w01 = __half22float2(f0[1]);
+                        float2 w10 = __half22float2(f1[0]), w11 = __half22float2(f1[1]);
+                        const float d0 = fmaf(a0f.x, w00.x, fmaf(a0f.y, w00.y, fmaf(a1f.x, w01.x, a1f.y * w01.y)));
+                        const float d1 = fmaf(a0f.x, w10.x, fmaf(a0f.y, w10.y, fmaf(a1f.x, w11.x, a1f.y * w11.y)));
+                        #pragma unroll
+                        for (int u = 0; u < WNT; ++u) {
+                            if (u == t) { acc0[u] += d0; acc1[u] += d1; }
+                        }
+                    }
+                    tp_row += (size_t)WK * k_stride_u32;
+                }
+                if (k0 + CHUNK_K < k_end) __syncthreads();
+            }
+                }
+            }
         }
 
+        if constexpr (bits == 3 || bits <= 0) {
+            __syncthreads();
+        }
         int col_in_tile = lane >> 2;
         #pragma unroll
         for (int t = 0; t < WNT; ++t) {
@@ -379,9 +540,13 @@ void moe_exl3_down_accum_kernel(
         __syncthreads();
 
         if (warp == 0) {
-            const int32_t eid_out = d_expert_ids[(int64_t)r * top_k + k];
+            const int64_t rk_idx = (int64_t)r * top_k + k;
+            const int total_contributors = top_k * SPLIT_K;
+            const int contrib_idx = k * SPLIT_K + sk;
+            const int dn_nchunks = (hidden_dim + 127) >> 7;
+            const int32_t eid_out = d_expert_ids[rk_idx];
             const half* d_svh = d_down_svh ? (const half*)d_down_svh[eid_out] : nullptr;
-            const float rw_out = d_weights[(int64_t)r * top_k + k];
+            const float rw_out = d_weights[rk_idx];
             const int n0 = nb * 128;
             float dv[4];
             moe_finalize_svh_warp(sh_red, d_svh, n0, lane, dv);
@@ -399,6 +564,9 @@ void moe_exl3_down_accum_kernel(
             }
         }
     } else if (warp == 0) {
+        const int total_contributors = top_k * SPLIT_K;
+        const int contrib_idx = k * SPLIT_K + sk;
+        const int dn_nchunks = (hidden_dim + 127) >> 7;
         const int n0 = nb * 128;
         const int64_t slot_off = (((int64_t)r * dn_nchunks + nb) * total_contributors + contrib_idx) * 128;
         if (n0 + 128 <= hidden_dim) {
@@ -413,71 +581,46 @@ void moe_exl3_down_accum_kernel(
         }
     }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    if (threadIdx.x == 0) {
-        cudaTriggerProgrammaticLaunchCompletion();
-    }
-#endif
-
     if (fused_out_f16 != nullptr && done_counters != nullptr) {
-        if (warp == 0) {
-            const int n0 = nb * 128;
+        const int total_contributors = top_k * SPLIT_K;
+        const int dn_nchunks = (hidden_dim + 127) >> 7;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const int counter_idx = r * dn_nchunks + nb;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            int prev;
+            asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], %2;\n"
+                         : "=r"(prev)
+                         : "l"(&done_counters[counter_idx]), "r"(1)
+                         : "memory");
+            const int done = prev + 1;
+#else
             __threadfence();
-            __syncwarp();
-            const int slot = r * MOE_DECODE_DONE_CHUNKS + nb;
-            int arrived = 0;
-            if (lane == 0) {
-                arrived = atomicAdd(&done_counters[slot], 1);
+            const int done = atomicAdd(&done_counters[counter_idx], 1) + 1;
+#endif
+            if (done == total_contributors) {
+                done_counters[counter_idx] = 0;
+                sh_is_last = 1;
+            } else {
+                sh_is_last = 0;
             }
-            const bool is_last = (__shfl_sync(0xFFFFFFFFu, arrived, 0) == total_contributors - 1);
-            if (is_last) {
-                const int64_t chunk_base = ((int64_t)r * dn_nchunks + nb) * total_contributors * 128 + lane * 4;
-                if (n0 + 128 <= hidden_dim) {
-                    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    for (int c = 0; c < total_contributors; ++c) {
-                        const float4 v = __ldcg(reinterpret_cast<const float4*>(
-                            det_partials + chunk_base + (int64_t)c * 128));
-                        acc.x += v.x;
-                        acc.y += v.y;
-                        acc.z += v.z;
-                        acc.w += v.w;
-                    }
-                    es_half4 h;
-                    h.x = __floats2half2_rn(acc.x, acc.y);
-                    h.y = __floats2half2_rn(acc.z, acc.w);
-                    es_store_128_half_warp(&fused_out_f16[(int64_t)r * hidden_dim + n0], h, lane);
-                } else if (n0 + lane * 4 < hidden_dim) {
-                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    const int c0 = n0 + lane * 4;
-                    for (int c = 0; c < total_contributors; ++c) {
-                        const float* src = det_partials + chunk_base + (int64_t)c * 128;
-                        if (c0 + 0 < hidden_dim) a0 += __ldcg(src + 0);
-                        if (c0 + 1 < hidden_dim) a1 += __ldcg(src + 1);
-                        if (c0 + 2 < hidden_dim) a2 += __ldcg(src + 2);
-                        if (c0 + 3 < hidden_dim) a3 += __ldcg(src + 3);
-                    }
-                    half* dst = &fused_out_f16[(int64_t)r * hidden_dim + c0];
-                    if (c0 + 4 <= hidden_dim && ((((uintptr_t)dst) & 7) == 0)) {
-                        es_half4 h;
-                        h.x = __floats2half2_rn(a0, a1);
-                        h.y = __floats2half2_rn(a2, a3);
-                        *reinterpret_cast<es_half4*>(dst) = h;
-                    } else {
-                        if (c0 + 0 < hidden_dim) dst[0] = __float2half_rn(a0);
-                        if (c0 + 1 < hidden_dim) dst[1] = __float2half_rn(a1);
-                        if (c0 + 2 < hidden_dim) dst[2] = __float2half_rn(a2);
-                        if (c0 + 3 < hidden_dim) dst[3] = __float2half_rn(a3);
-                    }
+        }
+        __syncthreads();
+        if (sh_is_last) {
+            const int col = nb * 128 + (int)threadIdx.x;
+            if (threadIdx.x < 128 && col < hidden_dim) {
+                const int64_t chunk_base =
+                    ((int64_t)r * dn_nchunks + nb) * total_contributors * 128 + (int)threadIdx.x;
+                float sum = 0.0f;
+                for (int c = 0; c < total_contributors; ++c) {
+                    sum += __ldcg(det_partials + chunk_base + (int64_t)c * 128);
                 }
-                __syncwarp();
-                __threadfence();
-                if (lane == 0) {
-                    atomicExch(&done_counters[slot], 0);
-                }
-                __threadfence();
+                fused_out_f16[(int64_t)r * hidden_dim + col] = __float2half_rn(sum);
             }
         }
     }
+    __syncthreads();
+    es_internal::es_pdl_trigger_block();
 }
 
 template <int bits, int cb, int SPLIT_K, bool EVICT_FIRST>
@@ -538,6 +681,7 @@ static cudaError_t launch_moe_dn_decode_cb(
     const uint8_t* d_down_bpw, half* fused_out_f16, int* done_counters, float* det_partials)
 {
     switch (bits) {
+        case -1: return launch_moe_dn_decode_bits<-1, cb, SPLIT_K>(stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials);
         case 0: return launch_moe_dn_decode_bits<0, cb, SPLIT_K>(stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials);
         case 1: return launch_moe_dn_decode_bits<1, cb, SPLIT_K>(stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, nullptr, fused_out_f16, done_counters, det_partials);
         case 2: return launch_moe_dn_decode_bits<2, cb, SPLIT_K>(stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, nullptr, fused_out_f16, done_counters, det_partials);
@@ -563,11 +707,6 @@ cudaError_t launch_moe_dn_decode(
     float* d_out_f32, int32_t hidden_dim, int32_t inter_dim, int32_t top_k,
     const uint8_t* d_down_bpw, half* fused_out_f16, int* done_counters, float* det_partials)
 {
-    const bool low_occ = (bits == 5 || bits == 3 || (cb == 0 && (bits == 0 || bits == 2)));
-    if (low_occ && split_k == 2 && dn_grid.z == 2 && inter_dim <= 640 && ((inter_dim >> 7) & 1) != 0) {
-        split_k = 1;
-        dn_grid.z = 1;
-    }
     const int32_t dn_nchunks = (hidden_dim + 127) >> 7;
     const int32_t rows = (split_k > 1) ? (int32_t)(dn_grid.z / (unsigned)split_k) : (int32_t)dn_grid.z;
     const int32_t total_contributors = top_k * split_k;
@@ -578,32 +717,42 @@ cudaError_t launch_moe_dn_decode(
             return cudaErrorMemoryAllocation;
         }
     }
+    if (fused_out_f16 != nullptr && done_counters == nullptr) {
+        es_internal::MoeStaticBufs sbufs{};
+        if (!es_internal::get_moe_static_bufs_stream(&sbufs, stream)) {
+            return cudaErrorInvalidSymbol;
+        }
+        done_counters = sbufs.down_done;
+    }
 
     cudaError_t err = cudaErrorInvalidValue;
-    if (split_k == 2) {
-        switch (cb) {
-            case 0: err = launch_moe_dn_decode_cb<0, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
-            case 1: err = launch_moe_dn_decode_cb<1, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
-            case 2: err = launch_moe_dn_decode_cb<2, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
-            default: return cudaErrorInvalidValue;
-        }
-    } else if (split_k == 1) {
+    if (split_k == 1) {
         switch (cb) {
             case 0: err = launch_moe_dn_decode_cb<0, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
             case 1: err = launch_moe_dn_decode_cb<1, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
             case 2: err = launch_moe_dn_decode_cb<2, 1>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
             default: return cudaErrorInvalidValue;
         }
+    } else if (split_k == 2) {
+        switch (cb) {
+            case 0: err = launch_moe_dn_decode_cb<0, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
+            case 1: err = launch_moe_dn_decode_cb<1, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
+            case 2: err = launch_moe_dn_decode_cb<2, 2>(bits, stream, dn_grid, act_buf, d_expert_ids, d_weights, d_down_trellis, d_down_suh, d_down_svh, d_out_f32, hidden_dim, inter_dim, top_k, d_down_bpw, fused_out_f16, done_counters, det_partials); break;
+            default: return cudaErrorInvalidValue;
+        }
     }
     if (err != cudaSuccess) return err;
 
-    if (fused_out_f16 == nullptr || done_counters == nullptr) {
-        dim3 red_grid((unsigned)dn_nchunks, (unsigned)rows, 1u);
-        moe_dn_det_reduce_to_f32_kernel<<<red_grid, 128, 0, stream>>>(
-            det_partials, d_out_f32, hidden_dim, dn_nchunks, total_contributors);
-        return cudaGetLastError();
+    if (fused_out_f16 != nullptr) {
+        return cudaSuccess;
     }
-    return cudaSuccess;
+    if (rows <= 0 || rows > 65535) {
+        return cudaErrorInvalidValue;
+    }
+    dim3 red_grid((unsigned)dn_nchunks, (unsigned)rows, 1u);
+    moe_dn_det_reduce_to_f32_kernel<<<red_grid, 128, 0, stream>>>(
+        det_partials, d_out_f32, hidden_dim, dn_nchunks, total_contributors);
+    return cudaGetLastError();
 }
 
 }  // namespace es_internal

@@ -85,6 +85,20 @@ __device__ __forceinline__ void moe_decode_tile(
         uint32_t wl = __ldcs(tp + lane);
         uint32_t wh = (lane < 8) ? __ldcs(tp + 32 + lane) : 0u;
         es_dq5_shfl<cb>(wl, wh, lane, f0, f1);
+    } else if constexpr (bits == 6) {
+        (void)sh_tile_warp;
+        constexpr int LW = es_lw<6>();
+        int word0 = 0, offset0 = 0;
+        es_lane_start<6>(lane, word0, offset0);
+        (void)offset0;
+        uint32_t w[LW];
+        #pragma unroll
+        for (int q = 0; q < LW; ++q) {
+            int wi = word0 + q;
+            if (wi >= TILE_U32) wi -= TILE_U32;
+            w[q] = __ldcs(tp + wi);
+        }
+        es_decode_lane_z<6, cb>(w, lane, f0, f1);
     } else {
         sh_tile_warp[lane] = __ldcs(tp + lane);
         if (lane + 32 < TILE_U32) {
@@ -532,7 +546,39 @@ __device__ __forceinline__ void moe_chunk_shfl_loop(
                 if ((i & 3) == 3 || i + 1 == my_kt) flush_h2();
             }
         }
+    } else if constexpr (B == 6) {
+        constexpr int LW = es_lw<6>();
+        int word0 = 0, offset0 = 0;
+        es_lane_start<6>(lane, word0, offset0);
+        (void)offset0;
+        int widx[LW];
+        #pragma unroll
+        for (int q = 0; q < LW; ++q) {
+            int wi = word0 + q;
+            widx[q] = (wi >= 48) ? (wi - 48) : wi;
+        }
+        for (int i = 0; i < my_kt; ++i) {
+            const uint32_t* tp = bp + (size_t)i * WK * slice_stride;
+            const int tk = warp + i * WK;
+            const half2 a0 = sh_x[tk * 8 + kl];
+            const half2 a1 = sh_x[tk * 8 + kl + 4];
+            #pragma unroll
+            for (int t = 0; t < WNT; ++t) {
+                if (nt_base + t >= ntiles) break;
+                const uint32_t* tp_t = tp + (size_t)t * 48u;
+                uint32_t w[LW];
+                #pragma unroll
+                for (int q = 0; q < LW; ++q) {
+                    w[q] = moe_ld_w<EVICT_FIRST>(tp_t + widx[q], l2_pol);
+                }
+                half2 f0[2], f1[2];
+                es_decode_lane_z<6, cb>(w, lane, f0, f1);
+                accum_h2(t, a0, a1, f0, f1);
+            }
+            if ((i & 3) == 3 || i + 1 == my_kt) flush_h2();
+        }
     } else {
+        static_assert(B <= 4, "moe_chunk_shfl_loop fallback requires B <= 4");
         for (int i = 0; i < my_kt; ++i) {
             const uint32_t* tp = bp + (size_t)i * WK * slice_stride;
             const int tk = warp + i * WK;
@@ -712,12 +758,30 @@ struct MoeRuntimeWorkspace {
     int32_t* tile_start = nullptr;
     int32_t* tile_len = nullptr;
     int32_t cap_pairs = 0;
+    int32_t* dec_sorted_pairs = nullptr;
+    int32_t* dec_tile_eid = nullptr;
+    int32_t* dec_tile_start = nullptr;
+    int32_t* dec_tile_len = nullptr;
+    int32_t dec_cap_pairs = 0;
+    int32_t* prefill_sorted_pairs = nullptr;
+    int32_t* prefill_tile_eid = nullptr;
+    int32_t* prefill_tile_start = nullptr;
+    int32_t* prefill_tile_len = nullptr;
+    int32_t prefill_cap_pairs = 0;
     float* out_f32 = nullptr;
     size_t cap_out_f32 = 0;
+    float* dec_out_f32 = nullptr;
+    size_t dec_cap_out_f32 = 0;
+    float* prefill_out_f32 = nullptr;
+    size_t prefill_cap_out_f32 = 0;
     float* decode_det_partials = nullptr;
     size_t cap_decode_det_partials = 0;
     half* prefill_det_partials = nullptr;
     size_t cap_prefill_det_partials = 0;
+    half* dec_prefill_det_partials = nullptr;
+    size_t dec_cap_prefill_det_partials = 0;
+    half* prefill_grow_det_partials = nullptr;
+    size_t prefill_cap_grow_det_partials = 0;
 
     // Grouped-cuBLAS MoE prefill workspace (rows >= 512, uniform & mixed bpw).
     half* cublas_x_buf = nullptr;
@@ -827,24 +891,40 @@ struct MoeRuntimeWorkspace {
     }
 
     cudaError_t ensure_out_f32(size_t need_floats, cudaStream_t s) {
-        if (need_floats <= cap_out_f32 && out_f32) {
+        if (!dec_out_f32) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+                return cudaErrorStreamCaptureUnsupported;
+            }
+            size_t init_cap = need_floats < 65536 ? 65536 : need_floats;
+            cudaError_t err = cudaMalloc(&dec_out_f32, init_cap * sizeof(float));
+            if (err != cudaSuccess) return err;
+            dec_cap_out_f32 = init_cap;
+        }
+        if (need_floats <= dec_cap_out_f32) {
+            out_f32 = dec_out_f32;
+            cap_out_f32 = dec_cap_out_f32;
             return cudaSuccess;
         }
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return cudaErrorStreamCaptureUnsupported;
+        if (need_floats > prefill_cap_out_f32 || !prefill_out_f32) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+                return cudaErrorStreamCaptureUnsupported;
+            }
+            if (prefill_out_f32) {
+                cudaStreamSynchronize(s);
+                cudaFree(prefill_out_f32);
+                prefill_out_f32 = nullptr;
+                prefill_cap_out_f32 = 0;
+            }
+            cudaError_t err = cudaMalloc(&prefill_out_f32, need_floats * sizeof(float));
+            if (err != cudaSuccess) return err;
+            prefill_cap_out_f32 = need_floats;
         }
-        size_t new_cap = need_floats < 65536 ? 65536 : need_floats;
-        if (out_f32) {
-            cudaStreamSynchronize(s);
-            cudaFree(out_f32);
-            out_f32 = nullptr;
-            cap_out_f32 = 0;
-        }
-        cudaError_t err = cudaMalloc(&out_f32, new_cap * sizeof(float));
-        if (err != cudaSuccess) return err;
-        cap_out_f32 = new_cap;
+        out_f32 = prefill_out_f32;
+        cap_out_f32 = prefill_cap_out_f32;
         return cudaSuccess;
     }
 
@@ -865,29 +945,45 @@ struct MoeRuntimeWorkspace {
     }
 
     cudaError_t ensure_prefill_det_partials(size_t need_halfs, cudaStream_t s) {
-        if (need_halfs <= cap_prefill_det_partials && prefill_det_partials) {
+        if (!dec_prefill_det_partials) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+                return cudaErrorStreamCaptureUnsupported;
+            }
+            size_t init_cap = need_halfs < 524288 ? 524288 : need_halfs;
+            cudaError_t err = cudaMalloc(&dec_prefill_det_partials, init_cap * sizeof(half));
+            if (err != cudaSuccess) return err;
+            dec_cap_prefill_det_partials = init_cap;
+        }
+        if (need_halfs <= dec_cap_prefill_det_partials) {
+            prefill_det_partials = dec_prefill_det_partials;
+            cap_prefill_det_partials = dec_cap_prefill_det_partials;
             return cudaSuccess;
         }
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return cudaErrorStreamCaptureUnsupported;
+        if (need_halfs > prefill_cap_grow_det_partials || !prefill_grow_det_partials) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+                return cudaErrorStreamCaptureUnsupported;
+            }
+            if (prefill_grow_det_partials) {
+                cudaStreamSynchronize(s);
+                cudaFree(prefill_grow_det_partials);
+                prefill_grow_det_partials = nullptr;
+                prefill_cap_grow_det_partials = 0;
+            }
+            cudaError_t err = cudaMalloc(&prefill_grow_det_partials, need_halfs * sizeof(half));
+            if (err != cudaSuccess) return err;
+            prefill_cap_grow_det_partials = need_halfs;
         }
-        size_t new_cap = need_halfs < 524288 ? 524288 : need_halfs;
-        if (prefill_det_partials) {
-            cudaStreamSynchronize(s);
-            cudaFree(prefill_det_partials);
-            prefill_det_partials = nullptr;
-            cap_prefill_det_partials = 0;
-        }
-        cudaError_t err = cudaMalloc(&prefill_det_partials, new_cap * sizeof(half));
-        if (err != cudaSuccess) return err;
-        cap_prefill_det_partials = new_cap;
+        prefill_det_partials = prefill_grow_det_partials;
+        cap_prefill_det_partials = prefill_cap_grow_det_partials;
         return cudaSuccess;
     }
 
     cudaError_t ensure_group(int32_t total_pairs, cudaStream_t s = nullptr) {
-        if (!counts || total_pairs > cap_pairs) {
+        if (!counts || !dec_sorted_pairs) {
             cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
                 cap_status != cudaStreamCaptureStatusNone) {
@@ -905,28 +1001,58 @@ struct MoeRuntimeWorkspace {
             err = cudaMalloc(&d_num_tiles, sizeof(int32_t));
             if (err != cudaSuccess) return err;
         }
-        if (total_pairs > cap_pairs) {
-            int32_t new_cap = total_pairs < 4096 ? 4096 : total_pairs;
-            if (sorted_pairs || tile_eid || tile_start || tile_len) {
+        if (!dec_sorted_pairs) {
+            int32_t init_cap = total_pairs < 4096 ? 4096 : total_pairs;
+            cudaError_t err;
+            err = cudaMalloc(&dec_sorted_pairs, (size_t)init_cap * sizeof(int32_t));
+            if (err != cudaSuccess) return err;
+            err = cudaMalloc(&dec_tile_eid, (size_t)init_cap * sizeof(int32_t));
+            if (err != cudaSuccess) return err;
+            err = cudaMalloc(&dec_tile_start, (size_t)init_cap * sizeof(int32_t));
+            if (err != cudaSuccess) return err;
+            err = cudaMalloc(&dec_tile_len, (size_t)init_cap * sizeof(int32_t));
+            if (err != cudaSuccess) return err;
+            dec_cap_pairs = init_cap;
+        }
+        if (total_pairs <= dec_cap_pairs) {
+            sorted_pairs = dec_sorted_pairs;
+            tile_eid = dec_tile_eid;
+            tile_start = dec_tile_start;
+            tile_len = dec_tile_len;
+            cap_pairs = dec_cap_pairs;
+            return cudaSuccess;
+        }
+        if (total_pairs > prefill_cap_pairs || !prefill_sorted_pairs) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                cap_status != cudaStreamCaptureStatusNone) {
+                return cudaErrorStreamCaptureUnsupported;
+            }
+            if (prefill_sorted_pairs || prefill_tile_eid || prefill_tile_start || prefill_tile_len) {
                 cudaStreamSynchronize(s);
             }
-            if (sorted_pairs) cudaFree(sorted_pairs);
-            if (tile_eid) cudaFree(tile_eid);
-            if (tile_start) cudaFree(tile_start);
-            if (tile_len) cudaFree(tile_len);
-            sorted_pairs = tile_eid = tile_start = tile_len = nullptr;
-            cap_pairs = 0;
+            if (prefill_sorted_pairs) cudaFree(prefill_sorted_pairs);
+            if (prefill_tile_eid) cudaFree(prefill_tile_eid);
+            if (prefill_tile_start) cudaFree(prefill_tile_start);
+            if (prefill_tile_len) cudaFree(prefill_tile_len);
+            prefill_sorted_pairs = prefill_tile_eid = prefill_tile_start = prefill_tile_len = nullptr;
+            prefill_cap_pairs = 0;
             cudaError_t err;
-            err = cudaMalloc(&sorted_pairs, (size_t)new_cap * sizeof(int32_t));
+            err = cudaMalloc(&prefill_sorted_pairs, (size_t)total_pairs * sizeof(int32_t));
             if (err != cudaSuccess) return err;
-            err = cudaMalloc(&tile_eid, (size_t)new_cap * sizeof(int32_t));
+            err = cudaMalloc(&prefill_tile_eid, (size_t)total_pairs * sizeof(int32_t));
             if (err != cudaSuccess) return err;
-            err = cudaMalloc(&tile_start, (size_t)new_cap * sizeof(int32_t));
+            err = cudaMalloc(&prefill_tile_start, (size_t)total_pairs * sizeof(int32_t));
             if (err != cudaSuccess) return err;
-            err = cudaMalloc(&tile_len, (size_t)new_cap * sizeof(int32_t));
+            err = cudaMalloc(&prefill_tile_len, (size_t)total_pairs * sizeof(int32_t));
             if (err != cudaSuccess) return err;
-            cap_pairs = new_cap;
+            prefill_cap_pairs = total_pairs;
         }
+        sorted_pairs = prefill_sorted_pairs;
+        tile_eid = prefill_tile_eid;
+        tile_start = prefill_tile_start;
+        tile_len = prefill_tile_len;
+        cap_pairs = prefill_cap_pairs;
         return cudaSuccess;
     }
 };
@@ -940,6 +1066,7 @@ struct MoeStaticBufs {
     int* down_done;
 };
 
+bool get_moe_static_bufs_stream(MoeStaticBufs* out, cudaStream_t stream);
 bool get_moe_static_bufs(MoeStaticBufs* out);
 
 cudaError_t launch_exl3_reconstruct_fp8_batch_bits(

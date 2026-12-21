@@ -6,8 +6,11 @@ build/
 __pycache__/
 
 .deja/
+.reviews/
 
 .scratch/
+.scratch_ba/
 bench_results/
+scripts/bench/baselines/*.json
 
 vendor/

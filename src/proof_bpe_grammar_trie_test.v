@@ -1,3 +1,6 @@
+// Scope: Unicode normalization, tiered BPE merging, and prefix-trie grammar masking equivalence.
+// Targets: NFC/combining marks, added tokens, 3-tier BPE merge tables, JSON/GBNF trie masks, and DoS caps.
+// Invariants: bit-for-bit parity vs reference BPE across 600 sequences and exact O(V) grammar mask match.
 module main
 
 import cognition
@@ -143,35 +146,25 @@ fn test_proof_nfc_fast_path_and_normalization() {
 }
 
 fn test_proof_added_token_lstrip_rstrip_and_ignore_merges() {
-	added := [
-		tokenizer.AddedTokenSpec{
-			content: '<|sep|>'
-			id:      900
-			lstrip:  true
-			rstrip:  true
-			special: true
-		},
-		tokenizer.AddedTokenSpec{
-			content: '<|sep|>long'
-			id:      901
-			lstrip:  false
-			rstrip:  false
-			special: true
-		},
-	]
-	// lstrip trims trailing spaces/newlines before <|sep|>; rstrip trims leading spaces/tabs after <|sep|>.
-	segs := tokenizer.split_with_added_tokens('hello  \n<|sep|>\t  world', added)
-	assert segs.len == 3
-	assert !segs[0].is_added && segs[0].text == 'hello'
-	assert segs[1].is_added && segs[1].token_id == 900 && segs[1].text == '<|sep|>'
-	assert !segs[2].is_added && segs[2].text == 'world'
+	ac := tokenizer.new_added_token_automaton({
+		'<|sep|>':     u32(900)
+		'<|sep|>long': u32(901)
+	})
+	assert ac.has_entries
+
+	// Exact match for `<|sep|>` in text.
+	text_sep := 'hello <|sep|> world'
+	s1, e1, id1 := ac.find_next_leftmost_longest(text_sep, 0)
+	assert s1 == 6 && e1 == 13 && id1 == 900 && text_sep[s1..e1] == '<|sep|>'
 
 	// Leftmost-longest match prefers `<|sep|>long` over `<|sep|>`.
-	segs_long := tokenizer.split_with_added_tokens('a <|sep|>long b', added)
-	assert segs_long.len == 3
-	assert segs_long[0].text == 'a '
-	assert segs_long[1].is_added && segs_long[1].token_id == 901
-	assert segs_long[2].text == ' b'
+	text_long := 'a <|sep|>long b'
+	s2, e2, id2 := ac.find_next_leftmost_longest(text_long, 0)
+	assert s2 == 2 && e2 == 13 && id2 == 901 && text_long[s2..e2] == '<|sep|>long'
+
+	// No match returns (-1, -1, 0).
+	s3, e3, id3 := ac.find_next_leftmost_longest('plain text', 0)
+	assert s3 == -1 && e3 == -1 && id3 == 0
 
 	// ignore_merges whole-word lookup bypasses BPE merges when enabled.
 	mut vocab := map[string]u32{}
@@ -223,8 +216,8 @@ fn test_proof_pair_rank_table_dense_and_long_tail() {
 	assert tbl.lookup_rank(2097150, 2097151) == 4 && tbl.lookup_merged(4) == 2097151
 	assert tbl.lookup_rank(10, 21) == tokenizer.pair_rank_none
 	assert tbl.lookup_rank(2048, 6) == tokenizer.pair_rank_none
-	assert tbl.prefetch_rank(10, 20) == 0
-	assert tbl.prefetch_rank(150000, 151935) == 3
+	assert tbl.lookup_rank(10, 20) == 0
+	assert tbl.lookup_rank(150000, 151935) == 3
 
 	// Sabotage arm: ID exceeding 21-bit bound must fail closed.
 	mut bad := false

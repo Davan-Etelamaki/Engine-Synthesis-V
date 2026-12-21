@@ -1,0 +1,988 @@
+module server
+
+import cognition
+import crypto.hmac
+import crypto.rand
+import crypto.sha256
+import encoding.base64
+import json2
+import multimodal
+import os
+import strings
+import sync
+import time
+import tokenizer
+
+@[heap]
+struct PersistentCompactionKey {
+mut:
+	mu     sync.Mutex
+	loaded bool
+	key    []u8
+}
+
+const g_persistent_compaction_key = &PersistentCompactionKey{}
+
+fn effective_compaction_secret(ephemeral []u8) []u8 {
+	if os.getenv('ESV_EPHEMERAL_COMPACTION_SECRET') == '1' {
+		return ephemeral
+	}
+	mut st := unsafe { g_persistent_compaction_key }
+	st.mu.@lock()
+	defer {
+		st.mu.unlock()
+	}
+	if st.loaded && st.key.len == 32 {
+		return st.key.clone()
+	}
+	home := os.home_dir()
+	if home.len > 0 {
+		dir := os.join_path(home, '.cache', 'engine-synthesis')
+		key_path := os.join_path(dir, 'compaction_secret.key')
+		if existing := os.read_bytes(key_path) {
+			if existing.len == 32 {
+				st.key = existing.clone()
+				st.loaded = true
+				return st.key.clone()
+			}
+		}
+		if ephemeral.len == 32 {
+			os.mkdir_all(dir) or {
+				eprintln('[engine-synthesis] warning: failed to create secret dir ${dir}: ${err}')
+				st.key = ephemeral.clone()
+				st.loaded = true
+				return st.key.clone()
+			}
+			tmp_path := '${key_path}.tmp.${os.getpid()}.${time.now().unix_nano()}'
+			mut f := os.open_file(tmp_path, 'wb', 0o600) or {
+				eprintln('[engine-synthesis] warning: failed to create temp secret file: ${err}')
+				st.key = ephemeral.clone()
+				st.loaded = true
+				return st.key.clone()
+			}
+			os.chmod(tmp_path, 0o600) or {
+				f.close()
+				os.rm(tmp_path) or {}
+				eprintln('[engine-synthesis] warning: failed to chmod temp secret file 0600: ${err}')
+				st.key = ephemeral.clone()
+				st.loaded = true
+				return st.key.clone()
+			}
+			written := unsafe { f.write_ptr(ephemeral.data, ephemeral.len) }
+			f.close()
+			if written != ephemeral.len {
+				os.rm(tmp_path) or {}
+				eprintln('[engine-synthesis] warning: short write persisting compaction secret')
+				st.key = ephemeral.clone()
+				st.loaded = true
+				return st.key.clone()
+			}
+			os.mv(tmp_path, key_path) or {
+				os.rm(tmp_path) or {}
+				eprintln('[engine-synthesis] warning: failed to atomically install compaction secret: ${err}')
+				st.key = ephemeral.clone()
+				st.loaded = true
+				return st.key.clone()
+			}
+			st.key = ephemeral.clone()
+			st.loaded = true
+			return st.key.clone()
+		}
+	}
+	return ephemeral
+}
+
+fn sign_compaction_summary(secret []u8, summary string) string {
+	b64 := base64.encode_str(summary)
+	if secret.len == 0 {
+		return b64
+	}
+	mac := hmac.new(secret, summary.bytes(), sha256.sum, sha256.block_size)
+	return 'v1.${mac.hex()}.${b64}'
+}
+
+fn verify_compaction_summary(secret []u8, encrypted_content string) (string, bool) {
+	enc := encrypted_content.trim_space()
+	if enc.len == 0 || secret.len == 0 {
+		return '', false
+	}
+	if enc.starts_with('v1.') {
+		rest := enc[3..]
+		dot_idx := rest.index('.') or { return '', false }
+		if dot_idx == 64 && dot_idx + 1 < rest.len {
+			sig_hex := rest[..64]
+			b64 := rest[65..]
+			decoded := base64.decode_str(b64)
+			expected := hmac.new(secret, decoded.bytes(), sha256.sum, sha256.block_size).hex()
+			if constant_time_eq(sig_hex, expected) {
+				return decoded, true
+			}
+			// Fail closed: never return unauthenticated payload bytes on HMAC mismatch.
+			return '', false
+		}
+	}
+	return '', false
+}
+
+fn (mut h Handler) next_hex_id(prefix string) string {
+	raw := rand.bytes(12) or {
+		panic('[engine-synthesis] fatal: CSPRNG failure generating ID for ${prefix}: ${err}')
+	}
+	return '${prefix}_${raw.hex()}'
+}
+
+fn parse_responses_tools(m map[string]json2.Any) !([]tokenizer.ChatTool, string, map[string]bool) {
+	mut custom_names := map[string]bool{}
+	ta := m['tools'] or { return []tokenizer.ChatTool{}, '', custom_names }
+	arr := match ta {
+		[]json2.Any { ta }
+		json2.Null { return []tokenizer.ChatTool{}, '', custom_names }
+		else { return error('tools|invalid_input|`tools` must be an array.') }
+	}
+	if arr.len == 0 {
+		return []tokenizer.ChatTool{}, '', custom_names
+	}
+	hosted_types := ['web_search', 'web_search_preview', 'web_search_preview_2025_03_11', 'file_search',
+		'code_interpreter', 'computer_use_preview', 'image_generation', 'mcp']
+	mut out := []tokenizer.ChatTool{cap: arr.len}
+	mut norm_json := []string{cap: arr.len}
+	for item in arr {
+		tm := match item {
+			map[string]json2.Any { item }
+			else { return error('tools|invalid_input|Every item in `tools` must be an object.') }
+		}
+		ttype := (tm['type'] or { json2.Any('function') }).str().trim_space().to_lower()
+		if hosted_types.contains(ttype) {
+			continue
+		}
+		if ttype == 'namespace' {
+			ns_name := (tm['name'] or { json2.Any('') }).str().trim_space()
+			ns_desc := (tm['description'] or { json2.Any('') }).str()
+			if sub_any := tm['tools'] {
+				if sub_any !is []json2.Any {
+					return error('tools|invalid_input|`tools` inside a `namespace` tool must be an array.')
+				}
+				for sub in sub_any.as_array() {
+					sm := match sub {
+						map[string]json2.Any { sub }
+						else { continue }
+					}
+					sub_type := (sm['type'] or { json2.Any('function') }).str().trim_space().to_lower()
+					if hosted_types.contains(sub_type) {
+						continue
+					}
+					mut cname := ''
+					mut cdesc := ''
+					mut cparams := '{}'
+					if fn_any := sm['function'] {
+						if fn_any !is map[string]json2.Any {
+							return error('tools|invalid_input|`function` inside a tool must be an object.')
+						}
+						fn_map := fn_any.as_map()
+						cname = (fn_map['name'] or { json2.Any('') }).str().trim_space()
+						cdesc = (fn_map['description'] or { json2.Any('') }).str()
+						if p := fn_map['parameters'] {
+							cparams = p.json_str()
+						}
+					} else {
+						cname = (sm['name'] or { json2.Any('') }).str().trim_space()
+						cdesc = (sm['description'] or { json2.Any('') }).str()
+						if p := sm['parameters'] {
+							cparams = p.json_str()
+						}
+					}
+					if cname.len == 0 {
+						continue
+					}
+					flat_name := if ns_name.len > 0 { '${ns_name}__${cname}' } else { cname }
+					full_desc := if ns_desc.len > 0 && cdesc.len > 0 {
+						'[${ns_name}] ${cdesc}'
+					} else if cdesc.len > 0 {
+						cdesc
+					} else {
+						ns_desc
+					}
+					if sub_type == 'custom' {
+						custom_names[flat_name] = true
+						cparams = '{"type":"object","properties":{"input":{"type":"string","description":"Freeform tool input"}},"required":["input"]}'
+					}
+					out << tokenizer.ChatTool{
+						tool_type: 'function'
+						function:  tokenizer.ChatToolFunction{
+							name:        flat_name
+							description: full_desc
+							parameters:  cparams
+						}
+					}
+					norm_json << '{"type":"function","function":{"name":${jstr(flat_name)},"description":${jstr(full_desc)},"parameters":${cparams}}}'
+				}
+			}
+			continue
+		}
+		if ttype == 'custom' {
+			cname := (tm['name'] or { json2.Any('') }).str().trim_space()
+			if cname.len == 0 {
+				return error('tools|invalid_input|`custom` tool requires a non-empty `name`.')
+			}
+			mut cdesc := (tm['description'] or { json2.Any('') }).str()
+			if fmt_any := tm['format'] {
+				if fmt_any is map[string]json2.Any {
+					ftype := (fmt_any['type'] or { json2.Any('text') }).str()
+					syntax := (fmt_any['syntax'] or { json2.Any('') }).str()
+					if ftype == 'grammar' && syntax.len > 0 {
+						cdesc = if cdesc.len > 0 {
+							'${cdesc} (format: ${syntax})'
+						} else {
+							'Freeform custom tool (format: ${syntax})'
+						}
+					}
+				}
+			}
+			custom_names[cname] = true
+			cparams := '{"type":"object","properties":{"input":{"type":"string","description":"Freeform tool input"}},"required":["input"]}'
+			out << tokenizer.ChatTool{
+				tool_type: 'function'
+				function:  tokenizer.ChatToolFunction{
+					name:        cname
+					description: cdesc
+					parameters:  cparams
+				}
+			}
+			norm_json << '{"type":"function","function":{"name":${jstr(cname)},"description":${jstr(cdesc)},"parameters":${cparams}}}'
+			continue
+		}
+		if ttype != 'function' {
+			continue
+		}
+		mut name := ''
+		mut desc := ''
+		mut params_str := '{}'
+		if fn_any := tm['function'] {
+			if fn_any !is map[string]json2.Any {
+				return error('tools|invalid_input|`function` inside a tool must be an object.')
+			}
+			fn_map := fn_any.as_map()
+			name = (fn_map['name'] or { json2.Any('') }).str()
+			desc = (fn_map['description'] or { json2.Any('') }).str()
+			if p := fn_map['parameters'] {
+				params_str = p.json_str()
+			}
+		} else {
+			name = (tm['name'] or { json2.Any('') }).str()
+			desc = (tm['description'] or { json2.Any('') }).str()
+			if p := tm['parameters'] {
+				params_str = p.json_str()
+			}
+		}
+		if name.len == 0 {
+			continue
+		}
+		out << tokenizer.ChatTool{
+			tool_type: 'function'
+			function:  tokenizer.ChatToolFunction{
+				name:        name
+				description: desc
+				parameters:  params_str
+			}
+		}
+		norm_json << '{"type":"function","function":{"name":${jstr(name)},"description":${jstr(desc)},"parameters":${params_str}}}'
+	}
+	tools_json := if norm_json.len > 0 { '[${norm_json.join(',')}]' } else { '' }
+	return out, tools_json, custom_names
+}
+
+fn parse_responses_text_format(m map[string]json2.Any) !(string, string, string) {
+	tx := m['text'] or { return '', '', '' }
+	tm := match tx {
+		map[string]json2.Any { tx }
+		json2.Null { return '', '', '' }
+		else { return error('text|invalid_input|`text` must be an object.') }
+	}
+	fv := tm['format'] or { return '', '', '' }
+	fm := match fv {
+		map[string]json2.Any { fv }
+		json2.Null { return '', '', '' }
+		else { return error('text.format|invalid_input|`text.format` must be an object.') }
+	}
+	ftype_any := fm['type'] or { json2.Any('auto') }
+	ftype := match ftype_any {
+		string { ftype_any }
+		else { 'auto' }
+	}
+	match ftype {
+		'auto', 'text' { return '', '', '' }
+		'json_object' {
+			gsrc, _ := validate_and_compile_response_format_grammar('json_object', fm)
+			return 'Respond with a valid JSON object only.', fv.json_str(), gsrc
+		}
+		'json_schema' {
+			gsrc, verr_opt := validate_and_compile_response_format_grammar('json_schema', fm)
+			if verr := verr_opt { return error('text.format.schema|invalid_input|${verr.body}') }
+			schema_str := if s := fm['schema'] {
+				s.json_str()
+			} else if js := fm['json_schema'] {
+				js.json_str()
+			} else {
+				'{}'
+			}
+			return 'Respond with valid JSON conforming to this schema: ${schema_str}', fv.json_str(), gsrc
+		}
+		else {
+			return error('text.format.type|unsupported_feature|`text.format.type` `${ftype}` is not supported.')
+		}
+	}
+}
+
+fn append_or_merge_chat_message(mut msgs []tokenizer.ChatMessage, msg tokenizer.ChatMessage) {
+	if msg.role == 'assistant' && msgs.len > 0 && msgs[msgs.len - 1].role == 'assistant' {
+		prev := msgs[msgs.len - 1]
+		new_rc := if msg.reasoning_content.len > 0 {
+			if prev.reasoning_content.len > 0 {
+				prev.reasoning_content + '\n' + msg.reasoning_content
+			} else {
+				msg.reasoning_content
+			}
+		} else {
+			prev.reasoning_content
+		}
+		mut new_tcs := prev.tool_calls.clone()
+		if msg.tool_calls.len > 0 {
+			new_tcs << msg.tool_calls
+		}
+		new_content := if msg.content.len > 0 {
+			if prev.content.len > 0 {
+				prev.content + '\n' + msg.content
+			} else {
+				msg.content
+			}
+		} else {
+			prev.content
+		}
+		msgs[msgs.len - 1] = tokenizer.ChatMessage{
+			...prev
+			content:           new_content
+			reasoning_content: new_rc
+			tool_calls:        new_tcs
+		}
+		return
+	}
+	msgs << msg
+}
+
+fn parse_responses_input_items_with_media(m map[string]json2.Any, allow_empty bool, compaction_secret []u8, media_offset int) !([]tokenizer.ChatMessage, []MediaAttachment) {
+	mut msgs := []tokenizer.ChatMessage{}
+	mut media := []MediaAttachment{}
+	roles_ok := ['system', 'developer', 'user', 'assistant']
+	inp := m['input'] or {
+		if allow_empty {
+			return msgs, media
+		}
+		return error('input|missing_required_parameter|Missing required parameter: `input`.')
+	}
+	match inp {
+		string {
+			if inp.len == 0 {
+				if allow_empty {
+					return msgs, media
+				}
+				return error('input|invalid_input|`input` must be a non-empty string or a non-empty array of message items.')
+			}
+			msgs << tokenizer.ChatMessage{
+				role:    'user'
+				content: inp
+			}
+		}
+		[]json2.Any {
+			if inp.len == 0 {
+				if allow_empty {
+					return msgs, media
+				}
+				return error('input|invalid_input|`input` must be a non-empty string or a non-empty array of message items.')
+			}
+			for item in inp {
+				im := match item {
+					map[string]json2.Any { item }
+					else {
+						return error('input|invalid_input|Every `input` item must be an object.')
+					}
+				}
+				itype := (im['type'] or { json2.Any('') }).str()
+				if itype == 'function_call' {
+					call_id := (im['call_id'] or { im['id'] or { json2.Any('') } }).str()
+					fn_name := (im['name'] or { json2.Any('') }).str()
+					args_val := im['arguments'] or { json2.Any('{}') }
+					args_str := match args_val {
+						string { args_val }
+						else { args_val.json_str() }
+					}
+					append_or_merge_chat_message(mut msgs, tokenizer.ChatMessage{
+						role:       'assistant'
+						content:    ''
+						tool_calls: [
+							tokenizer.ChatToolCall{
+								id:        call_id
+								call_type: 'function'
+								name:      fn_name
+								arguments: args_str
+							},
+						]
+					})
+					continue
+				}
+				if itype == 'function_call_output' {
+					call_id := (im['call_id'] or { json2.Any('') }).str()
+					out_val := im['output'] or { json2.Any('') }
+					out_str := match out_val {
+						string {
+							out_val
+						}
+						[]json2.Any {
+							mut osb := strings.new_builder(128)
+							for op in out_val {
+								match op {
+									string {
+										osb.write_string(op)
+									}
+									map[string]json2.Any {
+										ot := (op['type'] or { json2.Any('') }).str()
+										if ot in ['input_text', 'output_text', 'text'] {
+											osb.write_string((op['text'] or { json2.Any('') }).str())
+										} else if att := extract_media_attachment(op) {
+											midx := media_offset + media.len
+											media << att
+											osb.write_string('<|esv_media_${midx}|>')
+										} else {
+											osb.write_string(op.json_str())
+										}
+									}
+									else {
+										osb.write_string(op.str())
+									}
+								}
+							}
+							osb.str()
+						}
+						else {
+							out_val.json_str()
+						}
+					}
+					msgs << tokenizer.ChatMessage{
+						role:         'tool'
+						content:      out_str
+						tool_call_id: call_id
+					}
+					continue
+				}
+				if itype == 'compaction' {
+					mut decoded := ''
+					mut verified := false
+					if enc_any := im['encrypted_content'] {
+						enc_s := enc_any.str().trim_space()
+						if enc_s.len > 0 {
+							decoded, verified = verify_compaction_summary(compaction_secret, enc_s)
+						}
+					}
+					if decoded.len == 0 {
+						if sum_any := im['summary'] {
+							decoded = sum_any.str()
+							verified = false
+						}
+					}
+					// Only server-signed compaction summaries may enter role: 'system';
+					// unverified/client-supplied compaction text is downgraded to 'assistant'.
+					append_or_merge_chat_message(mut msgs, tokenizer.ChatMessage{
+						role:    if verified { 'system' } else { 'assistant' }
+						content: 'Compacted conversation summary:\n${decoded}'
+					})
+					continue
+				}
+				if itype == 'custom_tool_call' {
+					call_id := (im['call_id'] or { im['id'] or { json2.Any('') } }).str()
+					cname := (im['name'] or { json2.Any('') }).str()
+					raw_inp := (im['input'] or { json2.Any('') }).str()
+					args_json := '{"input":${jstr(raw_inp)}}'
+					append_or_merge_chat_message(mut msgs, tokenizer.ChatMessage{
+						role:       'assistant'
+						content:    ''
+						tool_calls: [
+							tokenizer.ChatToolCall{
+								id:        call_id
+								call_type: 'function'
+								name:      cname
+								arguments: args_json
+							},
+						]
+					})
+					continue
+				}
+				if itype == 'custom_tool_call_output' {
+					call_id := (im['call_id'] or { json2.Any('') }).str()
+					out_val := im['output'] or { json2.Any('') }
+					out_str := match out_val {
+						string { out_val }
+						else { out_val.json_str() }
+					}
+					msgs << tokenizer.ChatMessage{
+						role:         'tool'
+						content:      out_str
+						tool_call_id: call_id
+					}
+					continue
+				}
+				if itype == 'reasoning' {
+					mut r_txt := ''
+					if enc_any := im['encrypted_content'] {
+						enc_s := enc_any.str().trim_space()
+						if enc_s.len > 0 {
+							decoded, verified := verify_compaction_summary(compaction_secret, enc_s)
+							if verified && decoded.len > 0 {
+								r_txt = decoded
+							}
+						}
+					}
+					if r_txt.len == 0 {
+						if c_any := im['content'] {
+							if c_any is []json2.Any {
+								mut rsb := strings.new_builder(64)
+								for part in c_any {
+									if part is map[string]json2.Any {
+										rsb.write_string((part['text'] or { json2.Any('') }).str())
+									}
+								}
+								r_txt = rsb.str()
+							}
+						}
+					}
+					if r_txt.len == 0 {
+						if s_any := im['summary'] {
+							match s_any {
+								string {
+									r_txt = s_any
+								}
+								[]json2.Any {
+									mut ssb := strings.new_builder(64)
+									for part in s_any {
+										match part {
+											string {
+												ssb.write_string(part)
+											}
+											map[string]json2.Any {
+												pt := (part['type'] or { json2.Any('') }).str()
+												if pt == 'summary_text' || pt.len == 0 || 'text' in part {
+													ssb.write_string((part['text'] or { json2.Any('') }).str())
+												}
+											}
+											else {}
+										}
+									}
+									r_txt = ssb.str()
+								}
+								else {}
+							}
+						}
+					}
+					if r_txt.len > 0 {
+						append_or_merge_chat_message(mut msgs, tokenizer.ChatMessage{
+							role:              'assistant'
+							content:           ''
+							reasoning_content: r_txt
+						})
+					}
+					continue
+				}
+				if itype in ['item_reference', 'web_search_call', 'file_search_call', 'mcp_list_tools',
+					'mcp_call'] {
+					continue
+				}
+				role_any := im['role'] or {
+					return error('input|invalid_input|Every `input` item must carry a string `role`.')
+				}
+				role := match role_any {
+					string { role_any }
+					else { return error('input|invalid_input|`role` must be a string.') }
+				}
+				if !roles_ok.contains(role) {
+					return error('input|invalid_input|Unsupported role `${role}` in `input` item (allowed: system|developer|user|assistant).')
+				}
+				cont_any := im['content'] or {
+					return error('input|invalid_input|Every `input` item must carry `content`.')
+				}
+				mut text := ''
+				match cont_any {
+					string {
+						text = cont_any
+					}
+					[]json2.Any {
+						mut text_sb := strings.new_builder(128)
+						for part in cont_any {
+							pm := match part {
+								map[string]json2.Any { part }
+								else {
+									return error('input|invalid_input|`content` parts must be objects of shape {type:"input_text",text}.')
+								}
+							}
+							ptype_any := pm['type'] or { json2.Any('') }
+							ptype := match ptype_any {
+								string { ptype_any }
+								else { '' }
+							}
+							if ptype == 'input_text' || ptype == 'output_text' || ptype == 'text' {
+								ptext_any := pm['text'] or { json2.Any('') }
+								ptext := match ptext_any {
+									string { ptext_any }
+									else {
+										return error('input|invalid_input|`text` inside a content part must be a string.')
+									}
+								}
+								text_sb.write_string(ptext)
+							} else if ptype == 'refusal' {
+								text_sb.write_string((pm['refusal'] or { pm['text'] or { json2.Any('') } }).str())
+							} else {
+								if att := extract_media_attachment(pm) {
+									multimodal.validate_media_role(role) or {
+										return error('input|invalid_input|${err.msg()}')
+									}
+									midx := media_offset + media.len
+									media << att
+									text_sb.write_string('<|esv_media_${midx}|>')
+								} else if is_media_content_part_type(ptype) {
+									multimodal.validate_media_role(role) or {
+										return error('input|invalid_input|${err.msg()}')
+									}
+									return error('input|unsupported_feature|Unsupported content part type `${ptype}`.')
+								} else {
+									return error('input|unsupported_feature|Unsupported content part type `${ptype}`.')
+								}
+							}
+						}
+						text = text_sb.str()
+					}
+					else {
+						return error('input|invalid_input|`content` must be a string or an array of text parts.')
+					}
+				}
+				append_or_merge_chat_message(mut msgs, tokenizer.ChatMessage{
+					role:    role
+					content: text
+				})
+			}
+		}
+		else {
+			return error('input|invalid_input|`input` must be a string or an array of message items.')
+		}
+	}
+	if msgs.len == 0 && !allow_empty {
+		return error('input|invalid_input|`input` produced no messages.')
+	}
+	return msgs, media
+}
+
+fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_store ?map[string]StoredResponse, allow_empty_input bool) !PreparedResponsesRequest {
+	cfg := h.cfg_store.snapshot()
+	mut m := m_in.clone()
+
+	known_fields := ['model', 'input', 'instructions', 'stream', 'stream_options', 'temperature',
+		'top_p', 'max_output_tokens', 'min_tokens', 'n', 'best_of', 'reasoning_effort', 'reasoning',
+		'thinking', 'stop', 'store', 'previous_response_id', 'tools', 'background', 'text',
+		'enable_thinking', 'preserve_thinking', 'chat_template', 'chat_template_kwargs', 'seed',
+		'top_k', 'min_p', 'repetition_penalty', 'presence_penalty', 'frequency_penalty',
+		'response_format', 'response_templates', 'generate', 'stream_id', 'type', 'tool_choice',
+		'metadata', 'truncation', 'parallel_tool_calls', 'include', 'user', 'prompt_cache_key',
+		'service_tier', 'max_tool_calls', 'safety_identifier', 'top_logprobs', 'logit_bias',
+		'context_management', 'loopcd_omega', 'loopcd_ref', 'return_progress', 'timings_per_token']
+	mut unk := []string{}
+	for k, _ in m {
+		if !known_fields.contains(k) {
+			unk << k
+		}
+	}
+	if unk.len > 0 {
+		eprintln('[responses] ignoring unknown field(s): ${unk.join(',')}')
+	}
+	m = unpack_extra_body(m)
+	h.prepare_server_tools_and_guards(mut m, 'responses', '/v1/responses')
+	m.delete('max_tokens')
+	m.delete('max_completion_tokens')
+	m.delete('messages')
+
+	mut model_name := cfg.served_name
+	if mo := m['model'] {
+		match mo {
+			string {
+				if mo.len > 0 && mo != cfg.served_name {
+					return error('model|model_not_found|Model `${mo}` not found')
+				}
+				if mo.len > 0 {
+					model_name = mo
+				}
+			}
+			else {
+				return error('model|invalid_input|`model` must be a string.')
+			}
+		}
+	}
+
+	mut sys_instructions := ''
+	if ins := m['instructions'] {
+		match ins {
+			string { sys_instructions = ins }
+			json2.Null {}
+			else { return error('instructions|invalid_input|`instructions` must be a string.') }
+		}
+	}
+
+	mut stream := false
+	if st := m['stream'] {
+		match st {
+			bool { stream = st }
+			json2.Null {}
+			else { return error('stream|invalid_input|`stream` must be a boolean.') }
+		}
+	}
+
+	if bg := m['background'] {
+		match bg {
+			bool {
+				if bg {
+					return error('background|unsupported_feature|`background` mode is not supported yet.')
+				}
+			}
+			json2.Null {}
+			else {
+				return error('background|invalid_input|`background` must be a boolean.')
+			}
+		}
+	}
+
+	mut store_flag := true
+	if sto := m['store'] {
+		match sto {
+			bool { store_flag = sto }
+			json2.Null {}
+			else { return error('store|invalid_input|`store` must be a boolean.') }
+		}
+	}
+
+	mut prev_id := ''
+	mut parent_rec := ?StoredResponse(none)
+	if pid_any := m['previous_response_id'] {
+		match pid_any {
+			string {
+				prev_id = pid_any.trim_space()
+			}
+			json2.Null {}
+			else {
+				return error('previous_response_id|invalid_input|`previous_response_id` must be a string.')
+			}
+		}
+		if prev_id.len > 0 {
+			if ls := local_store {
+				if found := ls[prev_id] {
+					parent_rec = found
+				}
+			}
+			if parent_rec == none {
+				if found := h.resp_store.get(prev_id) {
+					parent_rec = found
+				}
+			}
+			if parent_rec == none {
+				return error('previous_response_id|previous_response_not_found|Previous response `${prev_id}` not found.')
+			}
+		}
+	}
+
+	mut tools, parsed_tools_json, custom_tool_names := parse_responses_tools(m)!
+	tool_choice_none := is_openai_tool_choice_none(m)
+	parallel_tool_calls := parse_parallel_tool_calls(m)
+	fmt_sys_inst, fmt_rf_json, fmt_gbnf_src := parse_responses_text_format(m)!
+	_, _, _, _ := parse_loopcd_overrides(m) or {
+		return error('loopcd_omega|invalid_input|${err.msg()}')
+	}
+	mut include_encrypted_reasoning := false
+	if inc_any := m['include'] {
+		if inc_any is []json2.Any {
+			for it in inc_any {
+				if it.str().trim_space() == 'reasoning.encrypted_content' {
+					include_encrypted_reasoning = true
+					break
+				}
+			}
+		}
+	}
+	return_progress := parse_return_progress_opt(m, '')
+
+	if tp := m['temperature'] {
+		if !(tp is json2.Null) {
+			tv_f32 := parse_finite_f32_any(tp) or {
+				return error('temperature|invalid_input|`temperature` must be a number.')
+			}
+			tv := f64(tv_f32)
+			if tv < 0 || tv > 2 {
+				return error('temperature|out_of_range|`temperature` must be between 0 and 2.')
+			}
+		} else {
+			m.delete('temperature')
+		}
+	}
+	if pp := m['top_p'] {
+		if !(pp is json2.Null) {
+			pv_f32 := parse_finite_f32_any(pp) or {
+				return error('top_p|invalid_input|`top_p` must be a number.')
+			}
+			pv := f64(pv_f32)
+			if pv <= 0 || pv > 1 {
+				return error('top_p|out_of_range|`top_p` must be between 0 (exclusive) and 1.')
+			}
+		} else {
+			m.delete('top_p')
+		}
+	}
+	if sp := m['stop'] {
+		match sp {
+			string {}
+			json2.Null { m.delete('stop') }
+			[]json2.Any {
+				for it in sp {
+					match it {
+						string {}
+						else {
+							return error('stop|invalid_input|`stop` must be a string or an array of strings.')
+						}
+					}
+				}
+			}
+			else {
+				return error('stop|invalid_input|`stop` must be a string or an array of strings.')
+			}
+		}
+	}
+
+	can_omit_input := allow_empty_input && (prev_id.len > 0 || sys_instructions.len > 0)
+	mut all_media := []MediaAttachment{}
+	mut msgs := []tokenizer.ChatMessage{}
+	if parent := parent_rec {
+		msgs << parent.messages
+		all_media << parent.media
+	}
+	input_msgs, input_media := parse_responses_input_items_with_media(m, can_omit_input, effective_compaction_secret(h.compaction_secret), all_media.len)!
+	all_media << input_media
+	if sys_instructions.len > 0 {
+		if msgs.len > 0 && msgs[0].role == 'system' {
+			// Replace previous turn's system instructions instead of accumulating duplicates.
+			msgs[0] = tokenizer.ChatMessage{
+				role:    'system'
+				content: sys_instructions
+			}
+		} else {
+			msgs.insert(0, tokenizer.ChatMessage{
+				role:    'system'
+				content: sys_instructions
+			})
+		}
+	}
+	msgs << input_msgs
+	apply_openai_tool_choice(m, mut tools, mut msgs) or {
+		return error('tool_choice|invalid_input|${err.msg()}')
+	}
+	if fmt_sys_inst.len > 0 {
+		mut has_fmt := false
+		for em in msgs {
+			if em.role == 'system' && em.content == fmt_sys_inst {
+				has_fmt = true
+				break
+			}
+		}
+		if !has_fmt {
+			msgs << tokenizer.ChatMessage{
+				role:    'system'
+				content: fmt_sys_inst
+			}
+		}
+	}
+
+	mut params := parse_sampler_params(m)
+	if mt_opt := m['max_output_tokens'] {
+		if !(mt_opt is json2.Null) {
+			n := parse_strict_int_any(mt_opt) or {
+				return error('max_output_tokens|invalid_input|`max_output_tokens` must be an integer.')
+			}
+			if n < 1 {
+				return error('max_output_tokens|out_of_range|`max_output_tokens` must be a positive 32-bit integer.')
+			}
+			params.max_tokens = n
+			params = cognition.normalize_sampler_params(params)
+		}
+	}
+
+	mut fwd_extras := parse_request_budget_extras(m, map[int]f32{}, false, 0)
+	if fwd_extras.grammar_src.len == 0 && fmt_gbnf_src.len > 0 {
+		fwd_extras = with_grammar_src(fwd_extras, fmt_gbnf_src)
+	}
+	enable_think, preserve_think := resolve_endpoint_thinking_flags(m,
+		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
+	custom_tpl := h.default_chat_template(if cv := m['chat_template'] {
+		if cv is json2.Null { '' } else { cv.str() }
+	} else {
+		''
+	})
+	ext_tools_json, ext_rf_json := extract_template_json(m)
+	tools_json := if tool_choice_none {
+		''
+	} else if parsed_tools_json.len > 0 {
+		parsed_tools_json
+	} else {
+		ext_tools_json
+	}
+	response_format_json := if fmt_rf_json.len > 0 { fmt_rf_json } else { ext_rf_json }
+	canon_tools := cognition.canonicalize_tools(tools)
+	tpl_effort := map_template_reasoning_effort(fwd_extras.reasoning_effort)
+	prompt := h.apply_auto_truncation_if_needed(m, cfg.max_seq_len, mut msgs, canon_tools,
+		enable_think, preserve_think, custom_tpl, tokenizer.render_chat_prompt_with_effort(msgs,
+			canon_tools, enable_think, preserve_think, custom_tpl, tpl_effort))
+	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
+	loop_dec := router.resolve(enable_think, 0, ?bool(none))
+	if fwd_extras.grammar_src.len > 0 {
+		_ = cognition.parse_gbnf(fwd_extras.grammar_src) or {
+			return error('grammar|invalid_input|Invalid GBNF grammar: ${err}')
+		}
+	}
+	if !allow_empty_input && all_media.len > 0 {
+		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, all_media) or {
+			return error('input|invalid_input|Multimodal input error: ${err}')
+		}
+		fwd_extras = with_capture_and_media(fwd_extras, unsafe { nil }, mm_spans, mm_ids)
+	} else {
+		seg_ids := h.encode_chat_prompt_ids(msgs, canon_tools, enable_think, preserve_think,
+			custom_tpl, tpl_effort)
+		if seg_ids.len > 0 {
+			fwd_extras = with_capture_and_media(fwd_extras, unsafe { nil },
+				[]model.ImageEmbedSpan{}, seg_ids)
+		}
+	}
+
+	return PreparedResponsesRequest{
+		model_name:                  model_name
+		sys_instructions:            sys_instructions
+		previous_response_id:        prev_id
+		store_flag:                  store_flag
+		stream:                      stream
+		msgs:                        msgs
+		media:                       all_media
+		tools:                       canon_tools
+		custom_tool_names:           custom_tool_names
+		tool_choice_none:            tool_choice_none
+		parallel_tool_calls:         parallel_tool_calls
+		include_encrypted_reasoning: include_encrypted_reasoning
+		return_progress:             return_progress
+		params:                      params
+		enable_think:                enable_think
+		preserve_think:              preserve_think
+		custom_tpl:                  custom_tpl
+		tools_json:                  tools_json
+		response_format_json:        response_format_json
+		prompt:                      prompt
+		loop_dec:                    loop_dec
+		fwd_extras:                  fwd_extras
+	}
+}

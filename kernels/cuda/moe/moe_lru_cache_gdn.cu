@@ -23,7 +23,10 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 // __match_any_sync, updates slot_stamp, writes out_slots, sets miss_count = 0.
 // Miss path: pins all hitting experts in the batch with `now`, cooperatively
 // selects minimum-timestamp victims (preferring empty slots, never evicting
-// slots stamped `now`), updates tables, and emits (miss_expert, miss_slot) pairs.
+// slots stamped `now` or permanently pinned with `~0ULL`), updates tables,
+// and emits (miss_expert, miss_slot) pairs.
+
+constexpr uint64_t kPinnedSlotStamp = ~0ULL;
 
 __global__ void moe_gpu_lru_cache_update_kernel(
     int32_t* __restrict__ expert_slot,
@@ -66,7 +69,7 @@ __global__ void moe_gpu_lru_cache_update_kernel(
             if (valid) {
                 const uint32_t same = __match_any_sync(valid_mask, e);
                 const int leader = __ffs(static_cast<int>(same)) - 1;
-                if (lane == leader) {
+                if (lane == leader && slot_stamp[s] != kPinnedSlotStamp) {
                     slot_stamp[s] = now;
                 }
                 out_slots[lane] = s;
@@ -84,7 +87,7 @@ __global__ void moe_gpu_lru_cache_update_kernel(
         if (valid && (s >= 0)) {
             const uint32_t same = __match_any_sync(hit_mask, e);
             const int leader = __ffs(static_cast<int>(same)) - 1;
-            if (lane == leader) {
+            if (lane == leader && slot_stamp[s] != kPinnedSlotStamp) {
                 slot_stamp[s] = now;
             }
         }
@@ -107,13 +110,13 @@ __global__ void moe_gpu_lru_cache_update_kernel(
             const int32_t e_miss = __shfl_sync(0xffffffffu, e, src_lane);
 
             // Cooperative warp scan over all slots to find LRU victim (or empty slot).
-            // Never evict a slot already stamped with `now` (pinned by current request).
+            // Never evict a slot stamped with `now` (current request) or `~0ULL` (pinned).
             uint64_t best_stamp = ~0ULL;
             int32_t best_slot = -1;
             for (int32_t idx = lane; idx < num_slots; idx += 32) {
                 const uint64_t st = slot_stamp[idx];
                 const int32_t resident = slot_expert[idx];
-                if (st == now) continue;
+                if (st == now || st == kPinnedSlotStamp) continue;
                 const uint64_t key = (resident < 0) ? 0ULL : st;
                 if (best_slot < 0 || key < best_stamp || (key == best_stamp && idx < best_slot)) {
                     best_stamp = key;
@@ -167,7 +170,7 @@ __global__ void moe_gpu_lru_cache_update_kernel(
         const int32_t e = req_experts[i];
         if (e >= 0 && e < num_experts) {
             const int32_t s = expert_slot[e];
-            if (s >= 0) {
+            if (s >= 0 && slot_stamp[s] != kPinnedSlotStamp) {
                 slot_stamp[s] = now;
             }
         }
@@ -192,7 +195,7 @@ __global__ void moe_gpu_lru_cache_update_kernel(
         for (int32_t idx = lane; idx < num_slots; idx += 32) {
             const uint64_t st = slot_stamp[idx];
             const int32_t resident = slot_expert[idx];
-            if (st == now) continue;
+            if (st == now || st == kPinnedSlotStamp) continue;
             const uint64_t key = (resident < 0) ? 0ULL : st;
             if (best_slot < 0 || key < best_stamp || (key == best_stamp && idx < best_slot)) {
                 best_stamp = key;

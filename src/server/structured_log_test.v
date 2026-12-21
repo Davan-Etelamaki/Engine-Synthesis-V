@@ -1,3 +1,6 @@
+// Scope: Structured JSONL logging, request-ID sanitization, and stream/tool error diagnostics.
+// Targets: JSONL escaping, X-Request-Id echo rules, JEV schema ergonomics, and strict parameter errors.
+// Invariants: valid escaped JSONL records and unsafe control characters stripped from echoed request IDs.
 module server
 
 import cognition

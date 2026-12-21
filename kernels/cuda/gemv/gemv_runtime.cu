@@ -1,4 +1,6 @@
 #include "gemv/gemv_common.cuh"
+#include "gemv/gemv_wide_common.cuh"
+#include <atomic>
 #include <cublasLt.h>
 #include <dlfcn.h>
 #include <mutex>
@@ -10,6 +12,8 @@ __device__ float g_lm_argmax_val[es_internal::LM_ARGMAX_MAX_BLOCKS];
 __device__ int32_t g_lm_argmax_idx[es_internal::LM_ARGMAX_MAX_BLOCKS];
 __device__ float g_exl3_splitk_buf[es_internal::EXL3_SPLITK_BUF_CAP];
 __device__ int32_t g_exl3_splitk_done[es_internal::EXL3_SPLITK_DONE_CAP];
+__device__ float g_wide_splitk_buf[es_internal::WIDE_SPLITK_BUF_CAP];
+__device__ int32_t g_wide_splitk_done[es_internal::WIDE_SPLITK_DONE_CAP];
 __device__ float g_mma_splitk_buf[2097152];
 __device__ int32_t g_mma_splitk_done[1024];
 __device__ float g_dense_splitk_f32[es_internal::DENSE_SPLITK_K * es_internal::DENSE_SPLITK_MAX_N];
@@ -65,7 +69,8 @@ void exl3_had_128_kernel(
 
     es_store_128_half_warp(out_p, v, t);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
+    __syncthreads();
+    if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 
@@ -125,7 +130,8 @@ void exl3_had_128_w4_kernel(
         es_store_128_half_warp(out_p, v, t);
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
+    __syncthreads();
+    if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 
@@ -143,6 +149,7 @@ void exl3_had_128_w4_absmax_kernel(
     const int row = (int)blockIdx.x * 4 + warp;
 
     float local_max = 0.0f;
+    bool has_nan = false;
     if (row < rows) {
         const size_t block_off = (size_t)row * (size_t)gridDim.y * 128 + (size_t)blockIdx.y * 128;
         const half* in_p = input_ptr + block_off;
@@ -175,21 +182,33 @@ void exl3_had_128_w4_absmax_kernel(
         v.y = __floats2half2_rn(o2, o3);
         es_store_128_half_warp(out_p, v, t);
 
-        local_max = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
+        float a0 = fabsf(o0), a1 = fabsf(o1), a2 = fabsf(o2), a3 = fabsf(o3);
+        has_nan = isnan(a0) || isnan(a1) || isnan(a2) || isnan(a3);
+        local_max = fmaxf(fmaxf(a0, a1), fmaxf(a2, a3));
     }
 
+    const int warp_nan = __any_sync(0xffffffffu, has_nan) ? 1 : 0;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
     }
     __shared__ float sh_max[4];
-    if (t == 0) sh_max[warp] = local_max;
+    __shared__ int sh_nan[4];
+    if (t == 0) {
+        sh_max[warp] = local_max;
+        sh_nan[warp] = warp_nan;
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
-        float m = fmaxf(fmaxf(sh_max[0], sh_max[1]), fmaxf(sh_max[2], sh_max[3]));
-        if (!(m <= 65504.0f)) m = 65504.0f;
-        if (m > 0.0f) {
-            atomicMax(d_absmax_u32, __float_as_uint(m));
+        const int any_nan = sh_nan[0] | sh_nan[1] | sh_nan[2] | sh_nan[3];
+        if (any_nan) {
+            // Propagate canonical qNaN instead of masking NaN as 65504.0f.
+            atomicMax(d_absmax_u32, 0x7FC00000u);
+        } else {
+            float m = fmaxf(fmaxf(sh_max[0], sh_max[1]), fmaxf(sh_max[2], sh_max[3]));
+            if (m > 0.0f) {
+                atomicMax(d_absmax_u32, __float_as_uint(m));
+            }
         }
     }
 }
@@ -267,55 +286,45 @@ static const CublasLtApi& get_cublaslt_api() {
 
 namespace es_internal {
 
-cublasHandle_t get_es_cublas_handle(cudaStream_t s) {
-    struct StreamHandleEntry {
-        int dev = -1;
-        cudaStream_t stream = nullptr;
-        cublasHandle_t handle = nullptr;
-    };
-    constexpr int MAX_STREAM_HANDLES = 64;
-    static std::mutex mu;
-    static StreamHandleEntry entries[MAX_STREAM_HANDLES];
-    static int count = 0;
-    static cublasHandle_t fallback_handles[16] = {};
+struct CublasStreamHandleEntry {
+    int dev = -1;
+    cudaStream_t stream = nullptr;
+    cublasHandle_t handle = nullptr;
+};
 
+constexpr int ES_MAX_CUBLAS_STREAM_HANDLES = 64;
+
+struct CublasStreamHandleTable {
+    std::mutex mu;
+    CublasStreamHandleEntry entries[ES_MAX_CUBLAS_STREAM_HANDLES];
+    int count = 0;
+};
+
+static CublasStreamHandleTable& cublas_handle_table() {
+    static CublasStreamHandleTable tbl;
+    return tbl;
+}
+
+cublasHandle_t get_es_cublas_handle(cudaStream_t s) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
         return nullptr;
     }
-    std::lock_guard<std::mutex> lock(mu);
-    for (int i = 0; i < count; ++i) {
-        if (entries[i].dev == dev && entries[i].stream == s) {
-            return entries[i].handle;
+    auto& tbl = cublas_handle_table();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+    for (int i = 0; i < tbl.count; ++i) {
+        if (tbl.entries[i].dev == dev && tbl.entries[i].stream == s) {
+            return tbl.entries[i].handle;
         }
     }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     const bool capturing = (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
                             cap_status != cudaStreamCaptureStatusNone);
     if (capturing) {
-        cublasHandle_t h = fallback_handles[dev];
-        if (!h) {
-            for (int i = 0; i < count; ++i) {
-                if (entries[i].dev == dev && entries[i].handle) {
-                    h = entries[i].handle;
-                    break;
-                }
-            }
-        }
-        if (!h) return nullptr;
-        if (cublasSetStream(h, s) != CUBLAS_STATUS_SUCCESS) {
-            return nullptr;
-        }
-        return h;
+        // Never hijack another stream's handle or call cublasSetStream on a shared handle during capture.
+        return nullptr;
     }
-    if (!fallback_handles[dev]) {
-        cublasHandle_t fb = nullptr;
-        if (cublasCreate(&fb) == CUBLAS_STATUS_SUCCESS) {
-            cublasSetMathMode(fb, CUBLAS_DEFAULT_MATH);
-            fallback_handles[dev] = fb;
-        }
-    }
-    if (count < MAX_STREAM_HANDLES) {
+    if (tbl.count < ES_MAX_CUBLAS_STREAM_HANDLES) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             return nullptr;
@@ -325,17 +334,11 @@ cublasHandle_t get_es_cublas_handle(cudaStream_t s) {
             cublasDestroy(h);
             return nullptr;
         }
-        entries[count++] = {dev, s, h};
+        tbl.entries[tbl.count++] = {dev, s, h};
         return h;
     }
-    cublasHandle_t h = fallback_handles[dev];
-    if (!h) {
-        return nullptr;
-    }
-    if (cublasSetStream(h, s) != CUBLAS_STATUS_SUCCESS) {
-        return nullptr;
-    }
-    return h;
+    // Table full: return nullptr instead of racing a shared handle across streams.
+    return nullptr;
 }
 
 size_t get_recon_f16_max_bytes() {
@@ -343,16 +346,253 @@ size_t get_recon_f16_max_bytes() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
         return 64ULL * 1024ULL * 1024ULL;
     }
-    static size_t max_bytes[16] = {};
-    size_t cached = max_bytes[dev];
+    static std::atomic<size_t> max_bytes[16] = {};
+    size_t cached = max_bytes[dev].load(std::memory_order_acquire);
     if (cached != 0) return cached;
     size_t free_b = 0, total_b = 0;
     size_t cap = 64ULL * 1024ULL * 1024ULL;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b >= (48ULL << 30)) {
         cap = ES_RECON_F16_MAX_BYTES;
     }
-    max_bytes[dev] = cap;
+    max_bytes[dev].store(cap, std::memory_order_release);
     return cap;
+}
+
+constexpr int kGemvMaxStreams = 16;
+
+struct GemvStreamSlot {
+    cudaStream_t stream = nullptr;
+    void* ptr = nullptr;
+    bool valid = false;
+    bool owned = false;  // true only for cudaMalloc'd buffers (never static __device__ symbols)
+};
+
+struct GemvStreamSlotTable {
+    std::mutex mu;
+    GemvStreamSlot slots[16][kGemvMaxStreams];
+};
+
+static void gemv_free_on_dev(int dev, void* ptr) {
+    if (!ptr) return;
+    int orig_dev = -1;
+    bool switched = false;
+    if (cudaGetDevice(&orig_dev) == cudaSuccess && orig_dev != dev) {
+        if (cudaSetDevice(dev) == cudaSuccess) switched = true;
+    }
+    if (cudaFree(ptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (switched) {
+        (void)cudaSetDevice(orig_dev);
+    }
+}
+
+static void gemv_release_slot_table(GemvStreamSlotTable& tbl, cudaStream_t s) {
+    int free_devs[16 * kGemvMaxStreams];
+    void* free_ptrs[16 * kGemvMaxStreams];
+    int n_free = 0;
+    {
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int dev = 0; dev < 16; ++dev) {
+            for (int i = 0; i < kGemvMaxStreams; ++i) {
+                GemvStreamSlot& slot = tbl.slots[dev][i];
+                if (slot.valid && slot.stream == s) {
+                    void* p = slot.ptr;
+                    const bool owned = slot.owned;
+                    slot = {};
+                    if (owned && p) {
+                        free_devs[n_free] = dev;
+                        free_ptrs[n_free] = p;
+                        ++n_free;
+                    }
+                }
+            }
+        }
+    }
+    if (n_free > 0) {
+        (void)cudaStreamSynchronize(s);
+        for (int k = 0; k < n_free; ++k) gemv_free_on_dev(free_devs[k], free_ptrs[k]);
+    }
+}
+
+template <typename T>
+static T* gemv_get_symbol_or_alloc_stream(
+    GemvStreamSlotTable& tbl,
+    void* sym_addr,
+    size_t count,
+    bool zero_init,
+    cudaStream_t s)
+{
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    std::lock_guard<std::mutex> lock(tbl.mu);
+
+    bool sym_in_use = false;
+    int free_idx = -1;
+    for (int i = 0; i < kGemvMaxStreams; ++i) {
+        GemvStreamSlot& slot = tbl.slots[dev][i];
+        if (slot.valid) {
+            if (slot.stream == s) {
+                return reinterpret_cast<T*>(slot.ptr);
+            }
+            if (!slot.owned) sym_in_use = true;
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < 0) return nullptr;
+
+    void* p = nullptr;
+    bool owned = false;
+    if (!sym_in_use) {
+        p = sym_addr;
+        if (!p) return nullptr;
+    } else {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        const size_t bytes = count * sizeof(T);
+        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        if (zero_init && cudaMemsetAsync(p, 0, bytes, s) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(p);
+            return nullptr;
+        }
+        owned = true;
+    }
+
+    tbl.slots[dev][free_idx].stream = s;
+    tbl.slots[dev][free_idx].ptr = p;
+    tbl.slots[dev][free_idx].valid = true;
+    tbl.slots[dev][free_idx].owned = owned;
+    return reinterpret_cast<T*>(p);
+}
+
+static GemvStreamSlotTable& g_fp8_scale_tbl() { static GemvStreamSlotTable t; return t; }
+static GemvStreamSlotTable& g_had_x_tbl() { static GemvStreamSlotTable t; return t; }
+static GemvStreamSlotTable& g_exl3_splitk_buf_tbl() { static GemvStreamSlotTable t; return t; }
+static GemvStreamSlotTable& g_exl3_splitk_done_tbl() { static GemvStreamSlotTable t; return t; }
+static GemvStreamSlotTable& g_mma_splitk_buf_tbl() { static GemvStreamSlotTable t; return t; }
+static GemvStreamSlotTable& g_mma_splitk_done_tbl() { static GemvStreamSlotTable t; return t; }
+static GemvStreamSlotTable& g_dense_splitk_tbl() { static GemvStreamSlotTable t; return t; }
+static GemvStreamSlotTable& g_lm_argmax_val_tbl() { static GemvStreamSlotTable t; return t; }
+static GemvStreamSlotTable& g_lm_argmax_idx_tbl() { static GemvStreamSlotTable t; return t; }
+
+static int gemv_lookup_or_assign_stream_slot(
+    cudaStream_t (&streams)[16][kGemvMaxStreams],
+    bool (&valid)[16][kGemvMaxStreams],
+    int dev,
+    cudaStream_t s)
+{
+    for (int i = 0; i < kGemvMaxStreams; ++i) {
+        if (valid[dev][i] && streams[dev][i] == s) return i;
+    }
+    for (int i = 0; i < kGemvMaxStreams; ++i) {
+        if (!valid[dev][i]) {
+            valid[dev][i] = true;
+            streams[dev][i] = s;
+            return i;
+        }
+    }
+    return -1;
+}
+
+struct GemvRetiredPtr {
+    void* ptr;
+    GemvRetiredPtr* next;
+};
+
+static bool gemv_stream_is_capturing(cudaStream_t s) {
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    return (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone);
+}
+
+static bool gemv_retire_or_free(void* old_ptr, void* new_ptr, bool& pinned, GemvRetiredPtr*& retired) {
+    if (!old_ptr) return true;
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (new_ptr) (void)cudaFree(new_ptr);
+        return false;
+    }
+    if (pinned) {
+        retired = new GemvRetiredPtr{old_ptr, retired};
+    } else if (cudaFree(old_ptr) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    pinned = false;
+    return true;
+}
+
+struct ReconF16ScratchTable {
+    std::mutex mu;
+    cudaStream_t streams[16][kGemvMaxStreams] = {};
+    bool valid[16][kGemvMaxStreams] = {};
+    half* ptrs[16][kGemvMaxStreams] = {};
+    size_t caps[16][kGemvMaxStreams] = {};
+    bool pinned[16][kGemvMaxStreams] = {};
+    GemvRetiredPtr* retired[16][kGemvMaxStreams] = {};
+};
+static ReconF16ScratchTable& g_recon_f16_tbl() { static ReconF16ScratchTable t; return t; }
+
+struct AuxF16ScratchTable {
+    std::mutex mu;
+    cudaStream_t streams[2][16][kGemvMaxStreams] = {};
+    bool valid[2][16][kGemvMaxStreams] = {};
+    half* decode_ptrs[2][16][kGemvMaxStreams] = {};
+    half* prefill_ptrs[2][16][kGemvMaxStreams] = {};
+    size_t prefill_caps[2][16][kGemvMaxStreams] = {};
+    bool prefill_pinned[2][16][kGemvMaxStreams] = {};
+    GemvRetiredPtr* prefill_retired[2][16][kGemvMaxStreams] = {};
+};
+static AuxF16ScratchTable& g_aux_f16_tbl() { static AuxF16ScratchTable t; return t; }
+
+struct Fp8XScratchTable {
+    std::mutex mu;
+    cudaStream_t streams[16][kGemvMaxStreams] = {};
+    bool valid[16][kGemvMaxStreams] = {};
+    void* ptrs[16][kGemvMaxStreams] = {};
+    size_t caps[16][kGemvMaxStreams] = {};
+    bool pinned[16][kGemvMaxStreams] = {};
+    GemvRetiredPtr* retired[16][kGemvMaxStreams] = {};
+};
+static Fp8XScratchTable& g_fp8_x_tbl() { static Fp8XScratchTable t; return t; }
+
+struct WideSplitKSlot {
+    cudaStream_t stream = nullptr;
+    float* partials = nullptr;
+    int32_t* done = nullptr;
+    bool valid = false;
+    bool owned = false;
+};
+struct WideSplitKTable {
+    std::mutex mu;
+    WideSplitKSlot slots[16][kGemvMaxStreams];
+};
+static WideSplitKTable& g_wide_splitk_tbl() { static WideSplitKTable t; return t; }
+
+struct CublasLtWsTable {
+    std::mutex mu;
+    cublasLtHandle_t handles[16] = {};
+    cudaStream_t ws_streams[16][kGemvMaxStreams] = {};
+    bool ws_valid[16][kGemvMaxStreams] = {};
+    void* ws_ptrs[16][kGemvMaxStreams] = {};
+    size_t ws_caps[16][kGemvMaxStreams] = {};
+};
+static CublasLtWsTable& g_cublaslt_tbl() { static CublasLtWsTable t; return t; }
+
+static void gemv_free_retired_list(int dev, GemvRetiredPtr*& head) {
+    while (head) {
+        GemvRetiredPtr* cur = head;
+        head = cur->next;
+        gemv_free_on_dev(dev, cur->ptr);
+        delete cur;
+    }
 }
 
 half* get_recon_f16_scratch(size_t need_bytes, cudaStream_t s) {
@@ -363,37 +603,34 @@ half* get_recon_f16_scratch(size_t need_bytes, cudaStream_t s) {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
         return nullptr;
     }
-    static std::mutex mu;
-    static half* ptrs[16] = {};
-    static size_t caps[16] = {};
-    std::lock_guard<std::mutex> lock(mu);
-    if (caps[dev] >= need_bytes) {
-        return ptrs[dev];
+    const bool capturing = gemv_stream_is_capturing(s);
+    auto& tbl = g_recon_f16_tbl();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+    const int slot = gemv_lookup_or_assign_stream_slot(tbl.streams, tbl.valid, dev, s);
+    if (slot < 0) return nullptr;
+    if (tbl.ptrs[dev][slot] && tbl.caps[dev][slot] >= need_bytes) {
+        if (capturing) tbl.pinned[dev][slot] = true;
+        return tbl.ptrs[dev][slot];
     }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
-    }
-    if (ptrs[dev]) {
-        cudaStreamSynchronize(s);
-        cudaFree(ptrs[dev]);
-        ptrs[dev] = nullptr;
-        caps[dev] = 0;
-    }
+    if (capturing) return nullptr;
     const size_t max_b = get_recon_f16_max_bytes();
     const size_t floor_b = (max_b >= (256ULL << 20)) ? (128ULL << 20) : (64ULL << 20);
     size_t alloc_bytes = (need_bytes < floor_b) ? floor_b : need_bytes;
     if (alloc_bytes > max_b) alloc_bytes = max_b;
     half* p = nullptr;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
         if (alloc_bytes == need_bytes || cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
             return nullptr;
         }
         alloc_bytes = need_bytes;
     }
-    ptrs[dev] = p;
-    caps[dev] = alloc_bytes;
+    if (!gemv_retire_or_free(tbl.ptrs[dev][slot], p, tbl.pinned[dev][slot], tbl.retired[dev][slot])) {
+        return nullptr;
+    }
+    tbl.ptrs[dev][slot] = p;
+    tbl.caps[dev][slot] = alloc_bytes;
     return p;
 }
 
@@ -403,50 +640,44 @@ half* get_aux_f16_scratch(int slot, size_t need_bytes, cudaStream_t s) {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
     constexpr size_t kAuxDecodeCapBytes = 4ULL * 1024ULL * 1024ULL;
     constexpr size_t kAuxPrefillFloorBytes = 16ULL * 1024ULL * 1024ULL;
-    static std::mutex mu;
-    static half* decode_ptrs[2][16] = {};
-    static half* prefill_ptrs[2][16] = {};
-    static size_t prefill_caps[2][16] = {};
-    std::lock_guard<std::mutex> lock(mu);
+    const bool capturing = gemv_stream_is_capturing(s);
+    auto& tbl = g_aux_f16_tbl();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+    const int st_idx = gemv_lookup_or_assign_stream_slot(tbl.streams[slot], tbl.valid[slot], dev, s);
+    if (st_idx < 0) return nullptr;
     if (need_bytes <= kAuxDecodeCapBytes) {
-        if (decode_ptrs[slot][dev]) return decode_ptrs[slot][dev];
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
+        if (tbl.decode_ptrs[slot][dev][st_idx]) return tbl.decode_ptrs[slot][dev][st_idx];
+        if (capturing) return nullptr;
+        half* p = nullptr;
+        if (cudaMalloc(&p, kAuxDecodeCapBytes) != cudaSuccess) {
+            (void)cudaGetLastError();
             return nullptr;
         }
-        for (int sl = 0; sl < 2; ++sl) {
-            if (!decode_ptrs[sl][dev]) {
-                half* p = nullptr;
-                if (cudaMalloc(&p, kAuxDecodeCapBytes) == cudaSuccess) {
-                    decode_ptrs[sl][dev] = p;
-                }
-            }
-        }
-        return decode_ptrs[slot][dev];
+        tbl.decode_ptrs[slot][dev][st_idx] = p;
+        return p;
     }
-    if (prefill_caps[slot][dev] >= need_bytes) return prefill_ptrs[slot][dev];
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
+    if (tbl.prefill_ptrs[slot][dev][st_idx] && tbl.prefill_caps[slot][dev][st_idx] >= need_bytes) {
+        if (capturing) tbl.prefill_pinned[slot][dev][st_idx] = true;
+        return tbl.prefill_ptrs[slot][dev][st_idx];
     }
-    if (prefill_ptrs[slot][dev]) {
-        cudaStreamSynchronize(s);
-        cudaFree(prefill_ptrs[slot][dev]);
-        prefill_ptrs[slot][dev] = nullptr;
-        prefill_caps[slot][dev] = 0;
-    }
+    if (capturing) return nullptr;
     size_t alloc_bytes = (need_bytes < kAuxPrefillFloorBytes) ? kAuxPrefillFloorBytes : need_bytes;
     half* p = nullptr;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
         if (alloc_bytes == need_bytes || cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
             return nullptr;
         }
         alloc_bytes = need_bytes;
     }
-    prefill_ptrs[slot][dev] = p;
-    prefill_caps[slot][dev] = alloc_bytes;
+    if (!gemv_retire_or_free(tbl.prefill_ptrs[slot][dev][st_idx], p,
+                             tbl.prefill_pinned[slot][dev][st_idx],
+                             tbl.prefill_retired[slot][dev][st_idx])) {
+        return nullptr;
+    }
+    tbl.prefill_ptrs[slot][dev][st_idx] = p;
+    tbl.prefill_caps[slot][dev][st_idx] = alloc_bytes;
     return p;
 }
 
@@ -455,51 +686,51 @@ void* get_fp8_x_scratch(size_t need_bytes, cudaStream_t s) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
     constexpr size_t kFp8XFloorBytes = 8ULL * 1024ULL * 1024ULL;
-    static std::mutex mu;
-    static void* ptrs[16] = {};
-    static size_t caps[16] = {};
-    std::lock_guard<std::mutex> lock(mu);
-    if (caps[dev] >= need_bytes) return ptrs[dev];
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
+    const bool capturing = gemv_stream_is_capturing(s);
+    auto& tbl = g_fp8_x_tbl();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+    const int slot = gemv_lookup_or_assign_stream_slot(tbl.streams, tbl.valid, dev, s);
+    if (slot < 0) return nullptr;
+    if (tbl.ptrs[dev][slot] && tbl.caps[dev][slot] >= need_bytes) {
+        if (capturing) tbl.pinned[dev][slot] = true;
+        return tbl.ptrs[dev][slot];
     }
-    if (ptrs[dev]) {
-        cudaStreamSynchronize(s);
-        cudaFree(ptrs[dev]);
-        ptrs[dev] = nullptr;
-        caps[dev] = 0;
-    }
+    if (capturing) return nullptr;
     size_t alloc_bytes = (need_bytes < kFp8XFloorBytes) ? kFp8XFloorBytes : need_bytes;
     void* p = nullptr;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
         if (alloc_bytes == need_bytes || cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
             return nullptr;
         }
         alloc_bytes = need_bytes;
     }
-    ptrs[dev] = p;
-    caps[dev] = alloc_bytes;
+    if (!gemv_retire_or_free(tbl.ptrs[dev][slot], p, tbl.pinned[dev][slot], tbl.retired[dev][slot])) {
+        return nullptr;
+    }
+    tbl.ptrs[dev][slot] = p;
+    tbl.caps[dev][slot] = alloc_bytes;
     return p;
 }
 
-uint32_t* get_fp8_scale_buf() {
-    uint32_t* p = nullptr;
-    if (cudaGetSymbolAddress((void**)&p, g_fp8_scale_buf) != cudaSuccess) return nullptr;
-    return p;
+uint32_t* get_fp8_scale_buf(cudaStream_t s) {
+    void* sym = nullptr;
+    if (cudaGetSymbolAddress(&sym, g_fp8_scale_buf) != cudaSuccess) return nullptr;
+    return gemv_get_symbol_or_alloc_stream<uint32_t>(g_fp8_scale_tbl(), sym, 4, false, s);
 }
 
 bool device_supports_fp8_prefill() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    static int8_t cached[16] = {};
-    if (cached[dev] != 0) return cached[dev] == 2;
+    static std::atomic<int8_t> cached[16] = {};
+    int8_t c = cached[dev].load(std::memory_order_relaxed);
+    if (c != 0) return c == 2;
     int major = 0, minor = 0;
     bool ok = (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                (major > 8 || (major == 8 && minor >= 9)));
-    cached[dev] = ok ? 2 : 1;
+    cached[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
     return ok;
 }
 
@@ -560,10 +791,13 @@ bool run_cublaslt_fp8_matmul(
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatmulAlgo_t cached_algo = {};
 
-    static std::mutex mu;
-    static cublasLtHandle_t handles[16] = {};
-    static void* ws_ptrs[16] = {};
-    static size_t ws_caps[16] = {};
+    auto& lt_tbl = g_cublaslt_tbl();
+    auto& mu = lt_tbl.mu;
+    auto& handles = lt_tbl.handles;
+    auto& ws_streams = lt_tbl.ws_streams;
+    auto& ws_valid = lt_tbl.ws_valid;
+    auto& ws_ptrs = lt_tbl.ws_ptrs;
+    auto& ws_caps = lt_tbl.ws_caps;
     static PlanCacheEntry plan_cache[CACHE_SZ];
 
     uint64_t pa = reinterpret_cast<uintptr_t>(d_scale_w);
@@ -585,23 +819,26 @@ bool run_cublaslt_fp8_matmul(
         if (api.create(&lt_h) != CUBLAS_STATUS_SUCCESS) return false;
         handles[dev] = lt_h;
     }
-    if (!ws_ptrs[dev]) {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-                          cap_status != cudaStreamCaptureStatusNone);
-        if (!capturing) {
-            size_t want = (get_recon_f16_max_bytes() >= (256ULL << 20))
-                ? (32ULL * 1024ULL * 1024ULL)
-                : (16ULL * 1024ULL * 1024ULL);
-            void* p = nullptr;
-            if (cudaMalloc(&p, want) == cudaSuccess) {
-                ws_ptrs[dev] = p;
-                ws_caps[dev] = want;
+    const int ws_slot = gemv_lookup_or_assign_stream_slot(ws_streams, ws_valid, dev, stream);
+    if (ws_slot >= 0) {
+        if (!ws_ptrs[dev][ws_slot]) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                              cap_status != cudaStreamCaptureStatusNone);
+            if (!capturing) {
+                size_t want = (get_recon_f16_max_bytes() >= (256ULL << 20))
+                    ? (32ULL * 1024ULL * 1024ULL)
+                    : (16ULL * 1024ULL * 1024ULL);
+                void* p = nullptr;
+                if (cudaMalloc(&p, want) == cudaSuccess) {
+                    ws_ptrs[dev][ws_slot] = p;
+                    ws_caps[dev][ws_slot] = want;
+                }
             }
         }
+        ws_ptr = ws_ptrs[dev][ws_slot];
+        ws_bytes = ws_caps[dev][ws_slot];
     }
-    ws_ptr = ws_ptrs[dev];
-    ws_bytes = ws_caps[dev];
     for (int p = 0; p < PROBE_MAX; ++p) {
         const PlanCacheEntry& e = plan_cache[(base_slot + p) & (CACHE_SZ - 1)];
         if (!e.valid) break;
@@ -729,53 +966,237 @@ bool run_cublaslt_fp8_matmul(
     return st == CUBLAS_STATUS_SUCCESS;
 }
 
-half* get_had_x_scratch() {
-    half* p = nullptr;
-    if (cudaGetSymbolAddress((void**)&p, g_had_x_scratch) != cudaSuccess) return nullptr;
-    return p;
+half* get_had_x_scratch(cudaStream_t s) {
+    void* sym = nullptr;
+    if (cudaGetSymbolAddress(&sym, g_had_x_scratch) != cudaSuccess) return nullptr;
+    return gemv_get_symbol_or_alloc_stream<half>(g_had_x_tbl(), sym, HAD_X_SCRATCH_CAP, false, s);
 }
 
-float* get_exl3_splitk_buf() {
+float* get_exl3_splitk_buf(cudaStream_t s) {
+    void* sym = nullptr;
+    if (cudaGetSymbolAddress(&sym, g_exl3_splitk_buf) != cudaSuccess) return nullptr;
+    return gemv_get_symbol_or_alloc_stream<float>(g_exl3_splitk_buf_tbl(), sym, EXL3_SPLITK_BUF_CAP, false, s);
+}
+
+int32_t* get_exl3_splitk_done(cudaStream_t s) {
+    void* sym = nullptr;
+    if (cudaGetSymbolAddress(&sym, g_exl3_splitk_done) != cudaSuccess) return nullptr;
+    return gemv_get_symbol_or_alloc_stream<int32_t>(g_exl3_splitk_done_tbl(), sym, EXL3_SPLITK_DONE_CAP, true, s);
+}
+
+float* get_mma_splitk_buf(cudaStream_t s) {
+    void* sym = nullptr;
+    if (cudaGetSymbolAddress(&sym, g_mma_splitk_buf) != cudaSuccess) return nullptr;
+    return gemv_get_symbol_or_alloc_stream<float>(g_mma_splitk_buf_tbl(), sym, 2097152ULL, false, s);
+}
+
+int32_t* get_mma_splitk_done(cudaStream_t s) {
+    void* sym = nullptr;
+    if (cudaGetSymbolAddress(&sym, g_mma_splitk_done) != cudaSuccess) return nullptr;
+    return gemv_get_symbol_or_alloc_stream<int32_t>(g_mma_splitk_done_tbl(), sym, 1024ULL, true, s);
+}
+
+bool get_wide_splitk_ptrs(cudaStream_t stream, float** partials_out, int32_t** done_out) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    auto& tbl = g_wide_splitk_tbl();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+
+    bool sym_in_use = false;
+    int free_idx = -1;
+    for (int i = 0; i < kGemvMaxStreams; ++i) {
+        WideSplitKSlot& slot = tbl.slots[dev][i];
+        if (slot.valid) {
+            if (slot.stream == stream) {
+                *partials_out = slot.partials;
+                *done_out = slot.done;
+                return true;
+            }
+            if (!slot.owned) sym_in_use = true;
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < 0) return false;
+
     float* p = nullptr;
-    if (cudaGetSymbolAddress((void**)&p, g_exl3_splitk_buf) != cudaSuccess) return nullptr;
-    return p;
+    int32_t* d = nullptr;
+    bool owned = false;
+    if (!sym_in_use) {
+        if (cudaGetSymbolAddress((void**)&p, g_wide_splitk_buf) != cudaSuccess ||
+            cudaGetSymbolAddress((void**)&d, g_wide_splitk_done) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+    } else {
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+        if (cudaMalloc(&p, WIDE_SPLITK_BUF_CAP * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (cudaMalloc(&d, (size_t)WIDE_SPLITK_DONE_CAP * sizeof(int32_t)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(p);
+            return false;
+        }
+        if (cudaMemsetAsync(d, 0, (size_t)WIDE_SPLITK_DONE_CAP * sizeof(int32_t), stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(d);
+            cudaFree(p);
+            return false;
+        }
+        owned = true;
+    }
+
+    tbl.slots[dev][free_idx].stream = stream;
+    tbl.slots[dev][free_idx].partials = p;
+    tbl.slots[dev][free_idx].done = d;
+    tbl.slots[dev][free_idx].valid = true;
+    tbl.slots[dev][free_idx].owned = owned;
+    *partials_out = p;
+    *done_out = d;
+    return true;
 }
 
-int32_t* get_exl3_splitk_done() {
-    int32_t* p = nullptr;
-    if (cudaGetSymbolAddress((void**)&p, g_exl3_splitk_done) != cudaSuccess) return nullptr;
-    return p;
-}
-
-float* get_mma_splitk_buf() {
-    float* p = nullptr;
-    if (cudaGetSymbolAddress((void**)&p, g_mma_splitk_buf) != cudaSuccess) return nullptr;
-    return p;
-}
-
-int32_t* get_mma_splitk_done() {
-    int32_t* p = nullptr;
-    if (cudaGetSymbolAddress((void**)&p, g_mma_splitk_done) != cudaSuccess) return nullptr;
-    return p;
+float* get_dense_splitk_f32_stream(cudaStream_t s) {
+    void* sym = nullptr;
+    if (cudaGetSymbolAddress(&sym, g_dense_splitk_f32) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return gemv_get_symbol_or_alloc_stream<float>(
+        g_dense_splitk_tbl(), sym, (size_t)DENSE_SPLITK_K * (size_t)DENSE_SPLITK_MAX_N, false, s);
 }
 
 float* get_dense_splitk_f32() {
-    float* p = nullptr;
-    if (cudaGetSymbolAddress((void**)&p, g_dense_splitk_f32) != cudaSuccess) return nullptr;
-    return p;
+    return get_dense_splitk_f32_stream(nullptr);
 }
 
-bool get_lm_argmax_bufs(float** out_vals, int32_t** out_idxs) {
-    float* v = nullptr;
-    int32_t* idx = nullptr;
-    if (cudaGetSymbolAddress((void**)&v, g_lm_argmax_val) != cudaSuccess ||
-        cudaGetSymbolAddress((void**)&idx, g_lm_argmax_idx) != cudaSuccess ||
-        !v || !idx) {
+bool get_lm_argmax_bufs_stream(cudaStream_t s, float** out_vals, int32_t** out_idxs) {
+    void* sym_v = nullptr;
+    void* sym_i = nullptr;
+    if (cudaGetSymbolAddress(&sym_v, g_lm_argmax_val) != cudaSuccess ||
+        cudaGetSymbolAddress(&sym_i, g_lm_argmax_idx) != cudaSuccess) {
+        (void)cudaGetLastError();
         return false;
     }
+    float* v = gemv_get_symbol_or_alloc_stream<float>(
+        g_lm_argmax_val_tbl(), sym_v, (size_t)LM_ARGMAX_MAX_BLOCKS, false, s);
+    int32_t* idx = gemv_get_symbol_or_alloc_stream<int32_t>(
+        g_lm_argmax_idx_tbl(), sym_i, (size_t)LM_ARGMAX_MAX_BLOCKS, false, s);
+    if (!v || !idx) return false;
     *out_vals = v;
     *out_idxs = idx;
     return true;
+}
+
+static void release_gemv_stream_slots(cudaStream_t s) {
+    {
+        auto& tbl = g_recon_f16_tbl();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int dev = 0; dev < 16; ++dev) {
+            for (int i = 0; i < kGemvMaxStreams; ++i) {
+                if (tbl.valid[dev][i] && tbl.streams[dev][i] == s) {
+                    gemv_free_on_dev(dev, tbl.ptrs[dev][i]);
+                    gemv_free_retired_list(dev, tbl.retired[dev][i]);
+                    tbl.ptrs[dev][i] = nullptr;
+                    tbl.caps[dev][i] = 0;
+                    tbl.pinned[dev][i] = false;
+                    tbl.streams[dev][i] = nullptr;
+                    tbl.valid[dev][i] = false;
+                }
+            }
+        }
+    }
+    {
+        auto& tbl = g_aux_f16_tbl();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int slot = 0; slot < 2; ++slot) {
+            for (int dev = 0; dev < 16; ++dev) {
+                for (int i = 0; i < kGemvMaxStreams; ++i) {
+                    if (tbl.valid[slot][dev][i] && tbl.streams[slot][dev][i] == s) {
+                        gemv_free_on_dev(dev, tbl.decode_ptrs[slot][dev][i]);
+                        gemv_free_on_dev(dev, tbl.prefill_ptrs[slot][dev][i]);
+                        gemv_free_retired_list(dev, tbl.prefill_retired[slot][dev][i]);
+                        tbl.decode_ptrs[slot][dev][i] = nullptr;
+                        tbl.prefill_ptrs[slot][dev][i] = nullptr;
+                        tbl.prefill_caps[slot][dev][i] = 0;
+                        tbl.prefill_pinned[slot][dev][i] = false;
+                        tbl.streams[slot][dev][i] = nullptr;
+                        tbl.valid[slot][dev][i] = false;
+                    }
+                }
+            }
+        }
+    }
+    {
+        auto& tbl = g_fp8_x_tbl();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int dev = 0; dev < 16; ++dev) {
+            for (int i = 0; i < kGemvMaxStreams; ++i) {
+                if (tbl.valid[dev][i] && tbl.streams[dev][i] == s) {
+                    gemv_free_on_dev(dev, tbl.ptrs[dev][i]);
+                    gemv_free_retired_list(dev, tbl.retired[dev][i]);
+                    tbl.ptrs[dev][i] = nullptr;
+                    tbl.caps[dev][i] = 0;
+                    tbl.pinned[dev][i] = false;
+                    tbl.streams[dev][i] = nullptr;
+                    tbl.valid[dev][i] = false;
+                }
+            }
+        }
+    }
+    {
+        auto& tbl = g_cublaslt_tbl();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int dev = 0; dev < 16; ++dev) {
+            for (int i = 0; i < kGemvMaxStreams; ++i) {
+                if (tbl.ws_valid[dev][i] && tbl.ws_streams[dev][i] == s) {
+                    gemv_free_on_dev(dev, tbl.ws_ptrs[dev][i]);
+                    tbl.ws_ptrs[dev][i] = nullptr;
+                    tbl.ws_caps[dev][i] = 0;
+                    tbl.ws_streams[dev][i] = nullptr;
+                    tbl.ws_valid[dev][i] = false;
+                }
+            }
+        }
+    }
+    {
+        auto& tbl = g_wide_splitk_tbl();
+        std::lock_guard<std::mutex> lock(tbl.mu);
+        for (int dev = 0; dev < 16; ++dev) {
+            for (int i = 0; i < kGemvMaxStreams; ++i) {
+                WideSplitKSlot& slot = tbl.slots[dev][i];
+                if (slot.valid && slot.stream == s) {
+                    float* p = slot.partials;
+                    int32_t* d = slot.done;
+                    const bool owned = slot.owned;
+                    slot = {};
+                    if (owned) {
+                        gemv_free_on_dev(dev, d);
+                        gemv_free_on_dev(dev, p);
+                    }
+                }
+            }
+        }
+    }
+    gemv_release_slot_table(g_fp8_scale_tbl(), s);
+    gemv_release_slot_table(g_had_x_tbl(), s);
+    gemv_release_slot_table(g_exl3_splitk_buf_tbl(), s);
+    gemv_release_slot_table(g_exl3_splitk_done_tbl(), s);
+    gemv_release_slot_table(g_mma_splitk_buf_tbl(), s);
+    gemv_release_slot_table(g_mma_splitk_done_tbl(), s);
+    gemv_release_slot_table(g_dense_splitk_tbl(), s);
+    gemv_release_slot_table(g_lm_argmax_val_tbl(), s);
+    gemv_release_slot_table(g_lm_argmax_idx_tbl(), s);
+}
+
+bool get_lm_argmax_bufs(float** out_vals, int32_t** out_idxs) {
+    return get_lm_argmax_bufs_stream(nullptr, out_vals, out_idxs);
 }
 
 cudaError_t es_exl3_launch_had128(
@@ -835,4 +1256,31 @@ cudaError_t es_exl3_launch_had128_absmax(
     return cudaGetLastError();
 }
 
+void release_diff_graph_ops_stream(cudaStream_t s);
+void release_diff_conv_vae_stream(cudaStream_t s);
+
 }  // namespace es_internal
+
+extern "C" void es_cublas_release_stream(es_stream_t stream) {
+    if (!stream) return;
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    // Synchronize the stream once before tearing down stream-owned buffers and handles.
+    (void)cudaStreamSynchronize(s);
+    es_internal::release_diff_graph_ops_stream(s);
+    es_internal::release_diff_conv_vae_stream(s);
+    es_internal::release_gemv_stream_slots(s);
+    auto& tbl = es_internal::cublas_handle_table();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+    for (int i = 0; i < tbl.count; ) {
+        if (tbl.entries[i].stream == s) {
+            cublasHandle_t h = tbl.entries[i].handle;
+            tbl.entries[i] = tbl.entries[--tbl.count];
+            tbl.entries[tbl.count] = {};
+            if (h) {
+                cublasDestroy(h);
+            }
+        } else {
+            ++i;
+        }
+    }
+}

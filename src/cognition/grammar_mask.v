@@ -102,13 +102,6 @@ pub fn compile_json_mask(fsm JsonGrammarFsm, vocab []string) VocabBitmask {
 	return mask
 }
 
-// compile_json_mask_words compiles a JSON grammar mask directly to packed []u32 words
-// for cuda.apply_token_bitmask_f32.
-fn compile_json_mask_words(fsm JsonGrammarFsm, vocab []string) []u32 {
-	mask := compile_json_mask(fsm, vocab)
-	return mask.as_u32_words()
-}
-
 @[inline]
 fn allows_post_value_tail_fast(more_req bool, has_opt bool, active_suffix string, suffix_consumed int, tok string, start_idx int) bool {
 	mut seen_comma := false
@@ -546,22 +539,6 @@ fn escape_json_key(k string) string {
 	return out.bytestr()
 }
 
-// try_fast_forward_json (llguidance style) emits the deterministic JSON syntax prefix
-// (`{"key":` or `,"key":`) when the next schema key is uniquely determined by FSM state.
-fn try_fast_forward_json(fsm JsonGrammarFsm, next_key string) string {
-	if next_key.len == 0 || fsm.in_string || fsm.escaped || fsm.complete() {
-		return ''
-	}
-	key := escape_json_key(next_key)
-	if !fsm.started && fsm.depth == 0 {
-		return '{"${key}":'
-	}
-	if fsm.started && fsm.depth > 0 {
-		return ',"${key}":'
-	}
-	return ''
-}
-
 fn strip_tool_call_wrappers_for_fsm(chunk string) string {
 	mut s := chunk
 	if idx := s.index('<tool_call>') {
@@ -575,9 +552,13 @@ fn strip_tool_call_wrappers_for_fsm(chunk string) string {
 
 // try_fast_forward_template pulls the next deterministic fast-forward chunk from
 // DynamicTemplateController and keeps JsonGrammarFsm synchronized with emitted JSON bytes.
-fn try_fast_forward_template(mut ctrl DynamicTemplateController, mut fsm JsonGrammarFsm) string {
+pub fn try_fast_forward_template(mut ctrl DynamicTemplateController, mut fsm JsonGrammarFsm) string {
 	syntax := ctrl.active_syntax
-	chunk := ctrl.next_fast_forward_chunk()
+	chunk := if ctrl.factorspec.constraints.len > 0 {
+		ctrl.next_speculative_draft()
+	} else {
+		ctrl.next_fast_forward_chunk()
+	}
 	if chunk.len > 0 && syntax == .json {
 		json_part := strip_tool_call_wrappers_for_fsm(chunk)
 		if json_part.len > 0 {

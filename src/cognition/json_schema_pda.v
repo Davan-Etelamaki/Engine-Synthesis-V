@@ -632,26 +632,33 @@ pub fn (mut p JsonSchemaPda) feed_text(chunk string) bool {
 		p.starvation_guard.observe_step(true)
 		return true
 	}
-	// Waiting for </think> or direct JSON start.
+	// Waiting for </think> or [/THINK] or direct JSON start.
 	p.think_buf += chunk
 	if !p.in_think {
 		trimmed := p.think_buf.trim_left(' \t\r\n')
 		if trimmed.len == 0 {
 			return true
 		}
-		if trimmed.starts_with('<think>') {
+		if trimmed.starts_with('<think>') || trimmed.starts_with('[THINK]') {
 			p.in_think = true
-		} else if '<think>'.starts_with(trimmed) {
+		} else if '<think>'.starts_with(trimmed) || '[THINK]'.starts_with(trimmed) {
 			return true
 		} else {
-			// Model skipped <think> and started emitting answer directly -> activate immediately.
+			// Model skipped <think>/[THINK] and started emitting answer directly -> activate immediately.
 			p.grammar_active = true
 			rem := p.think_buf
 			p.think_buf = ''
 			return p.feed_text(rem)
 		}
 	}
-	if end_idx := p.think_buf.index('</think>') {
+	end_xml := p.think_buf.index('</think>') or { -1 }
+	end_br := p.think_buf.index('[/THINK]') or { -1 }
+	end_idx := if end_xml >= 0 && (end_br < 0 || end_xml < end_br) {
+		end_xml
+	} else {
+		end_br
+	}
+	if end_idx >= 0 {
 		p.in_think = false
 		p.grammar_active = true
 		tail := p.think_buf[end_idx + 8..]
@@ -751,7 +758,7 @@ pub fn (l &JsonSchemaLookahead) next_forced_tokens(vocab_strs []string, max_toke
 	return l.pda.forced_tokens(vocab_strs, max_tokens)
 }
 
-fn (l &JsonSchemaLookahead) preview_draft(draft_ids []int, vocab_strs []string) int {
+pub fn (l &JsonSchemaLookahead) preview_draft(draft_ids []int, vocab_strs []string) int {
 	if !l.pda.grammar_active {
 		return draft_ids.len
 	}
@@ -804,7 +811,7 @@ fn looks_like_latex_cmd(s string, slash_idx int) bool {
 
 // Repair unescaped LaTeX backslashes inside JSON string literals so structured math
 // responses (e.g. `{"expr": "\frac{1}{2} + \alpha"}`) parse cleanly as valid RFC 8259 JSON.
-fn repair_latex_json_escapes(raw string) string {
+pub fn repair_latex_json_escapes(raw string) string {
 	mut sb := strings.new_builder(raw.len + 16)
 	mut in_str := false
 	mut i := 0
@@ -862,7 +869,7 @@ pub:
 
 // Extract byte-aligned value spans for every top-level field of a JSON object
 // so server logprobs can be attributed to structured schema fields.
-fn extract_structured_logprob_spans(json_str string) []LogprobSpan {
+pub fn extract_structured_logprob_spans(json_str string) []LogprobSpan {
 	mut spans := []LogprobSpan{}
 	mut i := skip_ws_idx(json_str, 0)
 	if i >= json_str.len || json_str[i] != `{` {

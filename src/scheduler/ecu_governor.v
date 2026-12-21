@@ -237,6 +237,18 @@ fn parse_cgroup_mem_value(raw string) u64 {
 	return strconv.parse_uint(s, 10, 64) or { u64(0) }
 }
 
+fn read_cgroup_mem_stats() CgroupMemStats {
+	cur_raw := os.read_file('/sys/fs/cgroup/memory.current') or { return CgroupMemStats{} }
+	high_raw := os.read_file('/sys/fs/cgroup/memory.high') or { '' }
+	max_raw := os.read_file('/sys/fs/cgroup/memory.max') or { '' }
+	return CgroupMemStats{
+		current_bytes: parse_cgroup_mem_value(cur_raw)
+		high_bytes:    parse_cgroup_mem_value(high_raw)
+		max_bytes:     parse_cgroup_mem_value(max_raw)
+		valid:         true
+	}
+}
+
 pub fn (c CgroupMemStats) utilization_ratio() f32 {
 	if !c.valid {
 		return 0.0

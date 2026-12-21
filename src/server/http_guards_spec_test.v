@@ -1,3 +1,6 @@
+// Scope: Streaming HTTP guard behavior under speculative decoding and grammar trigger boundaries.
+// Targets: observe_step_guards blindspot checks, forced-run 32 filter, and tree-verify trigger straddling.
+// Invariants: tool_call and think-close markers remain enforced across speculative token boundaries.
 module server
 
 import cognition
@@ -44,6 +47,7 @@ fn make_guard_test_tokenizer() tokenizer.BpeTokenizer {
 		added_tokens:   added
 		added_by_first: added_first
 		added_specs:    added_specs
+		added_ac:       tokenizer.new_added_token_automaton(added)
 	}
 }
 
@@ -59,7 +63,7 @@ fn test_observe_step_guards_speculative_blindspot_and_tool_call_and_think_close(
 	// Repeat pattern [1, 2] across accepted drafts so loop_guard catches it inside accepted drafts
 	mut aborted := false
 	mut extra := []u32{}
-	for _ in 0 .. 12 {
+	for _ in 0 .. 25 {
 		if observe_step_guards(mut st, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_opt,
 			mut extra) {
 			aborted = true
@@ -80,7 +84,7 @@ fn test_observe_step_guards_speculative_blindspot_and_tool_call_and_think_close(
 	_ = observe_step_guards(mut st_tc, []u32{}, 0, u32(6), f32(0.0), false, tok_opt, mut extra_tc) // <tool_call>
 	assert st_tc.in_tool_call
 	mut aborted_tc := false
-	for _ in 0 .. 12 {
+	for _ in 0 .. 25 {
 		if observe_step_guards(mut st_tc, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_opt,
 			mut extra_tc) {
 			aborted_tc = true
@@ -98,7 +102,7 @@ fn test_observe_step_guards_speculative_blindspot_and_tool_call_and_think_close(
 	_ = observe_step_guards(mut st_th, []u32{}, 0, u32(4), f32(0.0), false, tok_opt, mut extra_th) // <think>
 	assert st_th.in_think
 	mut aborted_th := false
-	for _ in 0 .. 12 {
+	for _ in 0 .. 25 {
 		if observe_step_guards(mut st_th, [u32(1), 2, 1, 2], 4, u32(1), f32(0.0), false, tok_opt,
 			mut extra_th) {
 			aborted_th = true

@@ -421,11 +421,13 @@ function flashButtonLabel(btn: HTMLButtonElement, tempLabel: string, origLabel: 
 // ---------- module state ----------
 
 let loadedVals: Record<string, KnobVal> = {};
+let bootDefaultVals: Record<string, KnobVal> = {};
 let loadedDescs: Record<string, KnobDescriptor> = {};
 let servedModelName = 'engine-synthesis';
 let surfaceDown = false;
 let activeKnobCat = 'All';
 let currentProfileStages = false;
+let activeDebugEndpoint = '/debug/traces/recent';
 
 let lastTs = 0;
 let lastMetrics: MetricMap | null = null;
@@ -443,6 +445,7 @@ const sparkDecode: number[] = [];
 const sparkSlots: number[] = [];
 const sparkKvPct: number[] = [];
 const sparkPfxHits: number[] = [];
+const sparkItl: number[] = [];
 
 function pushSpark(arr: number[], val: number): void {
 	arr.push(Number.isFinite(val) ? val : 0);
@@ -633,11 +636,26 @@ function updateOverview(): void {
 	el<HTMLSpanElement>('kpi_dec_last').textContent = decLast.toFixed(1);
 	el<HTMLSpanElement>('kpi_dec_avg').textContent = decAvg.toFixed(1);
 
-	// 2. Prefill throughput
+	// 2. Prefill throughput & Queue Drain ETA
 	const preLast = b.last_prefill_tps ?? 0;
 	el<HTMLSpanElement>('kpi_pre_last').textContent = preLast.toFixed(1);
 	el<HTMLSpanElement>('kpi_pre_detail').textContent =
 		String(b.last_prefill_tokens ?? 0) + ' tok / ' + (b.last_prefill_ms ?? 0).toFixed(1) + ' ms';
+	const preJobsNow = st.prefill_jobs ?? m['es_prefill_jobs'] ?? 0;
+	const etaBadge = document.getElementById('kpi_pre_eta');
+	if (etaBadge !== null) {
+		if (preJobsNow > 0) {
+			const estMs = (b.last_prefill_ms ?? 0) > 0
+				? preJobsNow * (b.last_prefill_ms ?? 0)
+				: (preJobsNow * (b.last_prefill_tokens ?? 1024) / Math.max(preLast, 250)) * 1000;
+			const etaSec = estMs / 1000;
+			etaBadge.textContent = 'ETA ' + etaSec.toFixed(1) + 's (' + String(preJobsNow) + 'q)';
+			etaBadge.className = etaSec > 5 ? 'fault-badge fault-bad' : 'fault-badge fault-ok';
+		} else {
+			etaBadge.textContent = 'queue idle';
+			etaBadge.className = 'fault-badge fault-ok';
+		}
+	}
 
 	// 3. Latency / TTFT
 	const ttftLast = b.last_ttft_ms ?? m['es_ttft_ms'] ?? 0;
@@ -664,10 +682,16 @@ function updateOverview(): void {
 	el<HTMLSpanElement>('kpi_pfx_detail').textContent =
 		fmtCompact(pfxToks) + ' toks · RAM ' + fmtCompact(ramHits) + ' · NVMe ' + fmtCompact(diskHits);
 
-	// 6. Speculative Accept Rate & Faulted Jobs
+	// 6. Speculative Accept Rate, K/α breakdown & Faulted Jobs
 	const accRateRaw = m['es_draft_accept_rate'] ?? m['es_draft_acc_rate'] ?? 0;
 	const accPct = accRateRaw <= 1.0 ? accRateRaw * 100.0 : accRateRaw;
+	const specAlpha = accRateRaw <= 1.0 ? accRateRaw : accRateRaw / 100.0;
+	const specK = b.draft_tokens ?? Number(loadedVals['draft_tokens'] ?? 0);
 	el<HTMLSpanElement>('kpi_draft_acc').textContent = accPct.toFixed(1);
+	const specKaEl = document.getElementById('kpi_spec_ka');
+	if (specKaEl !== null) {
+		specKaEl.textContent = 'K=' + String(specK) + ' · α=' + specAlpha.toFixed(2);
+	}
 	const faults = m['es_faulted_jobs_total'] ?? 0;
 	const faultBadge = el<HTMLSpanElement>('kpi_faults');
 	faultBadge.textContent = String(faults);
@@ -716,6 +740,7 @@ function updateOverview(): void {
 	renderSparkline('sp_slot_svg', 'sp_slot_val', 'sp_slot_min', 'sp_slot_max', sparkSlots, '#10b981', '', 0);
 	renderSparkline('sp_kv_svg', 'sp_kv_val', 'sp_kv_min', 'sp_kv_max', sparkKvPct, '#a78bfa', '%', 1);
 	renderSparkline('sp_pfx_svg', 'sp_pfx_val', 'sp_pfx_min', 'sp_pfx_max', sparkPfxHits, '#f59e0b', '', 0);
+	renderSparkline('sp_itl_svg', 'sp_itl_val', 'sp_itl_min', 'sp_itl_max', sparkItl, '#f43f5e', ' ms', 1);
 	renderSmPhaseGrid(preJobs, decJobs, lastNvml?.gpu_util_pct);
 }
 
@@ -750,7 +775,9 @@ function applyKnobFilters(): void {
 		const isHard = row.dataset['hard'] === '1';
 		const hay = row.dataset['search'] || '';
 		let catOk = true;
-		if (activeKnobCat === 'Boot-Hard') {
+		if (activeKnobCat === 'Modified Only') {
+			catOk = row.classList.contains('dirty');
+		} else if (activeKnobCat === 'Boot-Hard') {
 			catOk = isHard;
 		} else if (activeKnobCat !== 'All') {
 			catOk = cat === activeKnobCat;
@@ -828,6 +855,7 @@ function inputDirty(ctl: ControlEl): boolean {
 
 function refreshDirtyState(): void {
 	let changed = 0;
+	const diffs: string[] = [];
 	document.querySelectorAll<ControlEl>('#knobs [data-knob]').forEach((ctl) => {
 		const row = ctl.closest('.krow') as HTMLElement | null;
 		const dirty = inputDirty(ctl);
@@ -836,11 +864,71 @@ function refreshDirtyState(): void {
 		}
 		if (dirty) {
 			changed++;
+			const knob = ctl.dataset['knob'] as string;
+			const desc = loadedDescs[knob];
+			const oldS = desc !== undefined && desc.write_only ? '(hidden)' : normLoaded(loadedVals[knob]);
+			const newVal = currentVal(ctl);
+			const newS = desc !== undefined && desc.write_only
+				? '(updated)'
+				: (typeof newVal === 'boolean' ? (newVal ? 'true' : 'false') : String(newVal));
+			diffs.push(knob + ': ' + oldS + ' → ' + newS);
 		}
 	});
 	const btn = el<HTMLButtonElement>('apply');
 	btn.disabled = surfaceDown || changed === 0;
 	btn.textContent = changed > 0 ? 'Apply (' + changed + ') pending' : 'Apply changes';
+	const modPill = document.getElementById('cat_pill_modified');
+	if (modPill !== null) {
+		modPill.textContent = 'Modified Only (' + String(changed) + ')';
+	}
+	const diffBox = document.getElementById('knob_diff_preview');
+	if (diffBox !== null) {
+		if (diffs.length > 0) {
+			diffBox.style.display = 'block';
+			diffBox.textContent = 'Pending Diff Preview (' + String(diffs.length) + '):\n' + diffs.join('\n');
+		} else {
+			diffBox.style.display = 'none';
+			diffBox.textContent = '';
+		}
+	}
+	if (activeKnobCat === 'Modified Only') {
+		applyKnobFilters();
+	}
+}
+
+function resetToBootDefaults(): void {
+	if (surfaceDown) {
+		return;
+	}
+	let touched = 0;
+	document.querySelectorAll<ControlEl>('#knobs [data-knob]').forEach((ctl) => {
+		if (ctl.disabled) {
+			return;
+		}
+		const knob = ctl.dataset['knob'] as string;
+		const desc = loadedDescs[knob];
+		if (desc !== undefined && desc.write_only) {
+			if (ctl.value.length > 0) {
+				ctl.value = '';
+				touched++;
+			}
+			return;
+		}
+		const target = bootDefaultVals[knob] !== undefined ? bootDefaultVals[knob] : loadedVals[knob];
+		if (target === undefined) {
+			return;
+		}
+		if (ctl instanceof HTMLInputElement && ctl.type === 'checkbox') {
+			ctl.checked = Boolean(target);
+		} else {
+			ctl.value = normLoaded(target);
+		}
+		touched++;
+	});
+	clearKnobErrors();
+	refreshDirtyState();
+	applyKnobFilters();
+	logLine('reset ' + String(touched) + ' controls to boot defaults (click Apply to commit changes)');
 }
 
 function controlFor(knob: string, val: KnobVal | undefined, desc: KnobDescriptor | undefined): ControlEl {
@@ -991,6 +1079,9 @@ async function loadKnobs(): Promise<void> {
 			const val = snap[key] as KnobVal | undefined;
 			if (val !== undefined) {
 				loadedVals[key] = val;
+				if (bootDefaultVals[key] === undefined) {
+					bootDefaultVals[key] = val;
+				}
 			}
 			const isHard = desc !== undefined && !desc.hot;
 			const cat = categorizeKnob(key, desc);
@@ -1241,20 +1332,45 @@ function parseMetrics(text: string): MetricMap {
 
 function showPollStatus(): void {
 	const span = el<HTMLSpanElement>('last_poll');
+	const staleBanner = document.getElementById('stale_alarm_banner');
+	if (document.hidden) {
+		span.textContent = 'paused (hidden)';
+		span.className = 'meta mono';
+		if (staleBanner !== null) {
+			staleBanner.style.display = 'none';
+		}
+		return;
+	}
 	if (paused) {
 		span.textContent = 'paused';
 		span.className = 'meta mono';
+		if (staleBanner !== null) {
+			staleBanner.style.display = 'none';
+		}
 		return;
 	}
 	if (lastOkAt === 0) {
 		span.textContent = downSince > 0 ? 'down (' + String(downNote) + ')' : 'awaiting poll…';
 		span.className = 'meta mono stale_bad';
+		if (staleBanner !== null && downSince > 0 && (Date.now() - downSince) > 5000) {
+			staleBanner.style.display = 'block';
+			staleBanner.textContent = 'STALE SERVER ALARM: engine unreachable for >5s (' + String(downNote) + ')';
+		}
 		return;
 	}
-	const ago = Math.round((Date.now() - lastOkAt) / 1000);
-	const stale = ago > 3 * (POLL_MS / 1000);
+	const ageMs = Date.now() - lastOkAt;
+	const ago = Math.round(ageMs / 1000);
+	const stale = ageMs > 5000 || ago > 3 * (POLL_MS / 1000);
 	span.textContent = ago + 's ago' + (stale ? ' — STALE' : '');
 	span.className = stale ? 'meta mono stale_amber' : 'meta mono';
+	if (staleBanner !== null) {
+		if (ageMs > 5000) {
+			staleBanner.style.display = 'block';
+			staleBanner.textContent = 'STALE SERVER ALARM: last successful telemetry poll was ' + String(ago) + 's ago (>5s). Server may be stalled or overloaded.';
+		} else {
+			staleBanner.style.display = 'none';
+		}
+	}
 }
 
 function renderMetricsTable(cur: MetricMap, prevMap: MetricMap | null, dt: number): void {
@@ -1365,6 +1481,50 @@ async function loadModels(): Promise<void> {
 		el<HTMLPreElement>('models_json').textContent = JSON.stringify(data, null, 2);
 	} catch (e) {
 		el<HTMLPreElement>('models_json').textContent = 'unavailable (' + String(e) + ')';
+	}
+}
+
+async function loadDebugInspector(): Promise<void> {
+	const out = document.getElementById('debug_inspector_out');
+	if (out === null) {
+		return;
+	}
+	out.textContent = 'fetching ' + activeDebugEndpoint + '…';
+	try {
+		const r = await reqRaw(activeDebugEndpoint, 'GET');
+		const txt = await r.text();
+		if (!r.ok) {
+			out.textContent = activeDebugEndpoint + ' -> HTTP ' + String(r.status) + '\n' + txt.slice(0, 600);
+			return;
+		}
+		try {
+			out.textContent = JSON.stringify(JSON.parse(txt), null, 2);
+		} catch (_e) {
+			out.textContent = txt;
+		}
+	} catch (e) {
+		out.textContent = activeDebugEndpoint + ' unavailable (' + String(e) + ')';
+	}
+}
+
+async function resetKernelCoverage(): Promise<void> {
+	const btn = document.getElementById('debug_reset_cov') as HTMLButtonElement | null;
+	if (btn !== null) {
+		btn.disabled = true;
+	}
+	try {
+		const r = await reqRaw('/debug/kernel-coverage/reset', 'POST');
+		const txt = await r.text();
+		logLine('kernel-coverage reset -> HTTP ' + String(r.status) + ' ' + txt.slice(0, 120));
+		if (activeDebugEndpoint === '/debug/kernel-coverage') {
+			await loadDebugInspector();
+		}
+	} catch (e) {
+		logLine('kernel-coverage reset failed: ' + String(e));
+	} finally {
+		if (btn !== null) {
+			btn.disabled = false;
+		}
 	}
 }
 
@@ -1946,6 +2106,9 @@ function renderConnectPanel(): void {
 }
 
 async function pollAll(): Promise<void> {
+	if (document.hidden) {
+		return;
+	}
 	await Promise.all([pollMetrics(), loadStatus(), loadBenchmark(), loadTelemetry(), loadExpertHeat()]);
 	const m = lastMetrics ?? {};
 	const st = lastStatus ?? {};
@@ -1956,11 +2119,13 @@ async function pollAll(): Promise<void> {
 	const kvTotal = st.kv_pages_total ?? 0;
 	const kvPct = kvTotal > 0 ? clampPct((kvUsed / kvTotal) * 100) : 0;
 	const pfxHits = b.radix_prefix_hits ?? m['es_radix_prefix_hits'] ?? 0;
+	const itlMs = decTps > 0.01 ? (1000.0 / decTps) : (m['es_itl_ms'] ?? 0);
 
 	pushSpark(sparkDecode, decTps);
 	pushSpark(sparkSlots, activeJobs);
 	pushSpark(sparkKvPct, kvPct);
 	pushSpark(sparkPfxHits, pfxHits);
+	pushSpark(sparkItl, itlMs);
 	updateOverview();
 }
 
@@ -3062,8 +3227,13 @@ async function runAssistantStream(): Promise<void> {
 	const temp = Number(el<HTMLInputElement>('chat_temp').value);
 	const topP = Number(el<HTMLInputElement>('chat_top_p').value);
 	const maxTok = Number(el<HTMLInputElement>('chat_max_tokens').value);
+	const decodeModeEl = document.getElementById('chat_decode_mode') as HTMLSelectElement | null;
+	const reasoningEffortEl = document.getElementById('chat_reasoning_effort') as HTMLSelectElement | null;
+	const decodeMode = decodeModeEl !== null ? decodeModeEl.value : 'default';
+	const reasoningEffort = reasoningEffortEl !== null ? reasoningEffortEl.value : 'low';
+	const effectiveThinking = enableThinking && reasoningEffort !== 'off';
 
-	const payload = {
+	const payload: Record<string, unknown> = {
 		model: servedModelName,
 		messages: buildApiMessages().slice(0, -1),
 		stream: true,
@@ -3071,15 +3241,20 @@ async function runAssistantStream(): Promise<void> {
 		temperature: Number.isFinite(temp) ? temp : 0.6,
 		top_p: Number.isFinite(topP) ? topP : 0.95,
 		max_tokens: Number.isFinite(maxTok) && maxTok > 0 ? maxTok : 1024,
-		enable_thinking: enableThinking,
-		chat_template_kwargs: { enable_thinking: enableThinking },
+		enable_thinking: effectiveThinking,
+		reasoning_effort: reasoningEffort,
+		chat_template_kwargs: { enable_thinking: effectiveThinking },
 	};
+	if (decodeMode !== 'default') {
+		payload['decode_mode'] = decodeMode;
+	}
 
 	const tStart = performance.now();
 	let tFirstToken = 0;
 	let chunkCount = 0;
 	let promptTokens = 0;
 	let completionTokens = 0;
+	let streamSpecAlpha = -1;
 	let rawContent = '';
 	let explicitReasoning = '';
 	const toolMap: Record<number, ToolCallAccum> = {};
@@ -3160,6 +3335,11 @@ async function runAssistantStream(): Promise<void> {
 				if (usage !== undefined && usage !== null) {
 					if (typeof usage['prompt_tokens'] === 'number') promptTokens = usage['prompt_tokens'];
 					if (typeof usage['completion_tokens'] === 'number') completionTokens = usage['completion_tokens'];
+					if (typeof usage['spec_accept_rate'] === 'number') {
+						streamSpecAlpha = usage['spec_accept_rate'];
+					} else if (typeof usage['draft_accept_rate'] === 'number') {
+						streamSpecAlpha = usage['draft_accept_rate'];
+					}
 				}
 
 				const choices = parsed['choices'] as Array<Record<string, unknown>> | undefined;
@@ -3222,11 +3402,17 @@ async function runAssistantStream(): Promise<void> {
 		const genSec = tFirstToken > 0 ? Math.max((tEnd - tFirstToken) / 1000, 0.001) : Math.max((tEnd - tStart) / 1000, 0.001);
 		const outToks = completionTokens > 0 ? completionTokens : chunkCount;
 		const tps = outToks / genSec;
+		const rawAlpha = streamSpecAlpha >= 0
+			? streamSpecAlpha
+			: (lastMetrics !== null ? (lastMetrics['es_draft_accept_rate'] ?? lastMetrics['es_draft_acc_rate'] ?? -1) : -1);
+		const alphaNorm = rawAlpha >= 0 ? (rawAlpha <= 1.0 ? rawAlpha : rawAlpha / 100.0) : -1;
+		const alphaStr = alphaNorm >= 0 ? 'spec α ' + alphaNorm.toFixed(2) : 'spec α N/A';
 		asstTurn.promptTokens = promptTokens;
 		asstTurn.completionTokens = outToks;
 		asstTurn.statsText =
 			'TTFT ' + ttftMs.toFixed(0) + ' ms · '
 			+ tps.toFixed(1) + ' tok/s · '
+			+ alphaStr + ' · '
 			+ (promptTokens > 0 ? 'prompt ' + promptTokens + ' · ' : '')
 			+ 'completion ' + outToks + ' tok';
 		dom.statsBar.textContent = asstTurn.statsText;
@@ -3497,6 +3683,10 @@ function wire(): void {
 	// Overview & Settings controls
 	el<HTMLButtonElement>('reload_knobs').addEventListener('click', loadKnobs);
 	el<HTMLButtonElement>('apply').addEventListener('click', applyKnobs);
+	const resetBootBtn = document.getElementById('reset_boot_defaults');
+	if (resetBootBtn !== null) {
+		resetBootBtn.addEventListener('click', resetToBootDefaults);
+	}
 	el<HTMLButtonElement>('loop_set').addEventListener('click', setLoop);
 	el<HTMLButtonElement>('realloc_btn').addEventListener('click', reallocateCapacity);
 	el<HTMLButtonElement>('refresh_bench').addEventListener('click', loadBenchmark);
@@ -3552,6 +3742,27 @@ function wire(): void {
 	el<HTMLButtonElement>('clear_ring').addEventListener('click', () => {
 		el<HTMLDivElement>('ring').textContent = '';
 	});
+	document.querySelectorAll<HTMLButtonElement>('#debug_tabs .connect-tab').forEach((btn) => {
+		btn.addEventListener('click', () => {
+			activeDebugEndpoint = btn.dataset['debug'] || '/debug/traces/recent';
+			document.querySelectorAll<HTMLButtonElement>('#debug_tabs .connect-tab').forEach((b) => {
+				b.classList.toggle('active', b === btn);
+			});
+			void loadDebugInspector();
+		});
+	});
+	const dbgRef = document.getElementById('debug_refresh');
+	if (dbgRef !== null) {
+		dbgRef.addEventListener('click', () => {
+			void loadDebugInspector();
+		});
+	}
+	const dbgReset = document.getElementById('debug_reset_cov');
+	if (dbgReset !== null) {
+		dbgReset.addEventListener('click', () => {
+			void resetKernelCoverage();
+		});
+	}
 
 	// Chat & Vision Playground controls
 	el<HTMLButtonElement>('chat_new').addEventListener('click', createNewChat);
@@ -3661,6 +3872,17 @@ function wire(): void {
 
 	loadChatSessions();
 	wireClusterControlPlane();
+
+	document.addEventListener('visibilitychange', () => {
+		if (document.hidden) {
+			showPollStatus();
+		} else {
+			if (!paused) {
+				void pollAll();
+			}
+			showPollStatus();
+		}
+	});
 
 	setInterval(showPollStatus, 1000);
 	reschedule();

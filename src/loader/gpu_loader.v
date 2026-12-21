@@ -4,12 +4,13 @@ import cuda
 import encoding.binary
 import math
 import os
-import time
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include "@VMODROOT/src/loader/scm_rights_helper.h"
+#flag -I @VMODROOT/src/loader
+#include <scm_rights_helper.h>
 
 fn C.es_is_fuse_fs(path &char) int
 
@@ -50,7 +51,25 @@ pub mut:
 }
 
 pub fn align_up(v u64, align u64) u64 {
-	return (v + align - 1) & ~(align - 1)
+	if align == 0 {
+		return v
+	}
+	if (align & (align - 1)) == 0 {
+		mask := align - 1
+		if v > (~u64(0)) - mask {
+			return ~u64(0)
+		}
+		return (v + mask) & ~mask
+	}
+	rem := v % align
+	if rem == 0 {
+		return v
+	}
+	add := align - rem
+	if v > (~u64(0)) - add {
+		return ~u64(0)
+	}
+	return v + add
 }
 
 pub fn new_arena_allocator(budget_bytes u64) ArenaAllocator {
@@ -92,25 +111,59 @@ pub fn plan_model_arenas(manifest ModelManifest, max_batch int, max_seq int, kv_
 }
 
 pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_seq int, kv_bytes_per_tok u64, card_gib f64, total_kv_tokens i64, vram_reserve_gib f64, gdn_state_f16 bool, hc_int8 bool) !ArenaAllocator {
-	// Exclude streamed NVMe PLE table from GPU weight arena and detect HC weights
+	// Exclude streamed NVMe PLE table from GPU weight arena, sort non-PLE shards
+	// strictly alphabetically to match plan_parallel_shard_preload, deduplicate
+	// tensors via manifest.tensor_index (so exl3_* overlays override base
+	// regardless of shard order), and detect HC weights.
 	mut gpu_weights := u64(0)
 	mut has_hc_weights := false
 	mut gguf_or_espack_shards := 0
-	for s in manifest.shards {
+	mut tensor_sizes := map[string]u64{}
+	mut shard_order := []int{cap: manifest.shards.len}
+	for si, s in manifest.shards {
 		cfmt := detect_container_format(s.path)
 		if cfmt == .gguf || cfmt == .espack {
 			gguf_or_espack_shards++
 		}
 		if s.path != manifest.ple_path {
-			mut shard_sum := u64(0)
-			for name, tm in s.tensors {
-				shard_sum += align_up(tm.length, 256)
-				if !has_hc_weights && name.contains('hyper_connection.input_mix_weight_down') {
-					has_hc_weights = true
+			shard_order << si
+		}
+	}
+	shard_order.sort_with_compare(fn [manifest] (a &int, b &int) int {
+		pa := manifest.shards[*a].path
+		pb := manifest.shards[*b].path
+		if pa < pb {
+			return -1
+		}
+		if pa > pb {
+			return 1
+		}
+		return 0
+	})
+	for si in shard_order {
+		s := manifest.shards[si]
+		for name, tm in s.tensors {
+			if tm.length == 0 {
+				continue
+			}
+			if manifest.tensor_index.len > 0 {
+				if loc := manifest.tensor_index[name] {
+					if loc.shard_idx != si {
+						continue
+					}
 				}
 			}
-			gpu_weights += shard_sum
+			if name in tensor_sizes {
+				continue
+			}
+			tensor_sizes[name] = align_up(tm.length, 256)
+			if !has_hc_weights && name.contains('hyper_connection.input_mix_weight_down') {
+				has_hc_weights = true
+			}
 		}
+	}
+	for _, sz in tensor_sizes {
+		gpu_weights += sz
 	}
 	if gguf_or_espack_shards > 0 {
 		gpu_weights += u64(gguf_or_espack_shards) * 4096
@@ -133,7 +186,13 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 		up_sc_sz := align_up(k_hc * 2, 256)
 		inj_i8_sz := align_up(u64(hc_mult) * k_hc, 256)
 		inj_sc_sz := align_up(u64(hc_mult) * num_groups * 2, 256)
-		full_blk_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz + inj_i8_sz + inj_sc_sz
+		i4_extra_sz := if hidden_dim == 2560 && hc_mult == 4 && hc_lowrank == 320 {
+			align_up(u64(hc_lowrank) * (k_hc / 2), 256) + align_up(u64(hc_lowrank) * 8 * 2, 256) +
+				align_up(k_hc * u64(hc_lowrank) / 2, 256) + align_up(k_hc * 2, 256)
+		} else {
+			u64(0)
+		}
+		full_blk_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz + inj_i8_sz + inj_sc_sz + i4_extra_sz
 		collapse_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz
 		n_hc_layers := u64(if manifest.cfg.num_hidden_layers > 0 { manifest.cfg.num_hidden_layers } else { 0 })
 		n_mtp := u64(if manifest.cfg.mtp_num_hidden_layers > 0 { manifest.cfg.mtp_num_hidden_layers } else { 0 })
@@ -149,32 +208,85 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 	}
 	budget := u64(card_gib * f64(u64(1) << 30))
 	reserved_headroom := hc_int8_headroom + kernel_workspace_headroom
-	effective_budget := if budget > reserved_headroom { budget - reserved_headroom } else { budget }
+	if budget <= reserved_headroom {
+		return error('VRAM budget (${budget} B) does not exceed required reserved headroom (${reserved_headroom} B)')
+	}
+	effective_budget := budget - reserved_headroom
 	kv_h := if manifest.cfg.num_key_value_heads > 0 { manifest.cfg.num_key_value_heads } else { 1 }
 	hd := if manifest.cfg.head_dim > 0 { manifest.cfg.head_dim } else { 128 }
 	// Per-layer FP16 open tails: each paged-KV layer needs its own slot planes.
 	kv_layers := manifest.cfg.kv_layer_count()
-	sealkv_per_slot := u64(2) * 256 * u64(kv_h) * u64(hd) * 4 * u64(kv_layers)
-	has_gdn := manifest.cfg.linear_num_value_heads > 0 || manifest.cfg.model_type !in ['qwen3', 'qwen2', 'llama']
-	mut gdn_per_slot := u64(0)
-	mut late_per_slot := u64(0)
+	is_nemochonk := manifest.cfg.is_nemochonk()
+	sealkv_per_slot := if is_nemochonk {
+		u64(0)
+	} else {
+		u64(3) * 256 * u64(kv_h) * u64(hd) * 4 * u64(kv_layers)
+	}
+	has_gdn := !is_nemochonk && (manifest.cfg.linear_num_value_heads > 0 || manifest.cfg.model_type !in ['qwen3', 'qwen2', 'llama'])
+	mut gdn_base_per_slot := u64(0)
+	mut gdn_stage_per_slot := u64(0)
+	mut gdn_i8_base_per_slot := u64(0)
+	mut gdn_i8_stage_per_slot := u64(0)
+	mut deltalog_per_slot := u64(0)
+	mut nc_gdp_per_slot := u64(0)
+	mut nc_dsa_cap := u64(0)
+	mut nc_dsa_init_per_slot := u64(0)
+	mut eff_kv_bpt := kv_bytes_per_tok
+	if is_nemochonk {
+		mut n_gdp := 0
+		mut n_dsa := 0
+		for sp in manifest.cfg.layer_specs {
+			if sp.has_gdp {
+				n_gdp++
+			}
+			if sp.has_dsa {
+				n_dsa++
+			}
+		}
+		gdp_hv := u64(if manifest.cfg.gdp_n_v_heads > 0 { manifest.cfg.gdp_n_v_heads } else { 32 })
+		gdp_dk := u64(if manifest.cfg.gdp_qk_head_dim > 0 { manifest.cfg.gdp_qk_head_dim } else { 128 })
+		gdp_dv := u64(if manifest.cfg.gdp_v_head_dim > 0 { manifest.cfg.gdp_v_head_dim } else { 64 })
+		n_hh := u64(if manifest.cfg.gdp_num_householder > 0 { manifest.cfg.gdp_num_householder } else { 3 })
+		gdp_k := u64(if manifest.cfg.gdp_conv_kernel_size > 0 { manifest.cfg.gdp_conv_kernel_size } else { 4 })
+		dsa_hd := u64(if manifest.cfg.dsa_head_dim > 0 { manifest.cfg.dsa_head_dim } else { 128 })
+		conv_q_bytes := gdp_hv * gdp_dk * gdp_k * 2
+		conv_k_bytes := gdp_hv * n_hh * gdp_dk * gdp_k * 2
+		conv_v_bytes := gdp_hv * n_hh * gdp_dv * gdp_k * 2
+		ssm_bytes := gdp_hv * gdp_dk * gdp_dv * 4
+		nc_gdp_per_slot = u64(n_gdp) * (conv_q_bytes + conv_k_bytes + conv_v_bytes + ssm_bytes)
+		eff_kv_bpt = u64(n_dsa) * (u64(kv_h) * u64(hd) * 2 + dsa_hd) * 2
+		nc_dsa_cap = if max_seq > 0 && max_seq < 16384 { u64(max_seq) } else { u64(16384) }
+		nc_dsa_init_per_slot = nc_dsa_cap * eff_kv_bpt
+	}
 	if has_gdn {
 		n_gdn := u64(manifest.cfg.gdn_layer_count())
 		cs, ss_f32 := manifest.cfg.gdn_state_strides()
 		ss := if gdn_state_f16 { ss_f32 / 2 } else { ss_f32 }
-		gdn_per_slot = n_gdn * (cs + ss) * 2
-		// Account for late per-slot allocations outside the main arena
-		// (ensure_gdn_i8_buffers: base+stage i8 + err_i4 + scales; ensure_deltalog_buffers: window=16).
+		gdn_base_per_slot = n_gdn * (cs + ss)
+		gdn_stage_per_slot = n_gdn * (cs + ss)
+		// Account for late per-slot allocations outside the main arena only when
+		// enabled; speculative stage + deltalog planes are capped to speculative
+		// slots (min(slots, 8)) rather than every swarm slot.
+		env_i8 := os.getenv('EXL3_GDN_STATE_INT8').to_lower()
+		gdn_state_int8 := env_i8 == '1' || env_i8 == 'true'
+		env_dl := os.getenv('EXL3_GDN_DELTALOG_WINDOW')
+		deltalog_win := if env_dl.len > 0 { env_dl.int() } else { 16 }
 		vh := u64(if manifest.cfg.linear_num_value_heads > 0 { manifest.cfg.linear_num_value_heads } else { 48 })
 		kh := u64(if manifest.cfg.linear_num_key_heads > 0 { manifest.cfg.linear_num_key_heads } else { 16 })
 		dk := u64(if manifest.cfg.linear_key_head_dim > 0 { manifest.cfg.linear_key_head_dim } else { 128 })
 		dv := u64(if manifest.cfg.linear_value_head_dim > 0 { manifest.cfg.linear_value_head_dim } else { 128 })
-		gdn_i8_ef_per_slot := n_gdn * (vh * dk * dv * 3)
-		deltalog_per_slot := n_gdn * 16 * (cs + kh * dk * 2 + vh * dv * 2 + vh * 4)
-		late_per_slot = gdn_i8_ef_per_slot + deltalog_per_slot
+		if gdn_state_int8 {
+			gdn_i8_base_per_slot = n_gdn * (vh * dk * dv * 2)
+			gdn_i8_stage_per_slot = n_gdn * (vh * dk * dv)
+		}
+		if deltalog_win > 0 {
+			deltalog_per_slot = n_gdn * u64(deltalog_win) * (cs + kh * dk * 2 + vh * dv * 2 + vh * 4)
+		}
 	}
-	bytes_per_slot := sealkv_per_slot + gdn_per_slot
-	auto_slot_bytes := bytes_per_slot + late_per_slot
+	spec_slot_cap := u64(8)
+	spec_extra_per_slot := gdn_i8_stage_per_slot + deltalog_per_slot
+	swarm_slot_bytes := sealkv_per_slot + gdn_base_per_slot + gdn_stage_per_slot + gdn_i8_base_per_slot + nc_gdp_per_slot + nc_dsa_init_per_slot
+	bytes_per_slot := sealkv_per_slot + gdn_base_per_slot + gdn_stage_per_slot + nc_gdp_per_slot + nc_dsa_init_per_slot
 	mut moe_ptr_bytes := u64(0)
 	if manifest.cfg.num_experts > 0 {
 		n_moe_layers := manifest.cfg.num_hidden_layers + manifest.cfg.mtp_num_hidden_layers + 1
@@ -190,52 +302,102 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 	mut eff_max_batch := if max_batch > 0 { max_batch } else { 1 }
 	mut kv_toks := if total_kv_tokens > 0 { u64(total_kv_tokens) } else { u64(eff_max_batch) * u64(max_seq) }
 	mut sealkv_bytes := u64(eff_max_batch) * sealkv_per_slot
-	mut gdn_bytes := u64(eff_max_batch) * gdn_per_slot
+	mut gdn_stage_slots := if u64(eff_max_batch) < spec_slot_cap { u64(eff_max_batch) } else { spec_slot_cap }
+	mut gdn_bytes := u64(eff_max_batch) * (gdn_base_per_slot + gdn_stage_per_slot)
 
 	// Dynamic slot auto-expansion: decouple concurrent slots from the default
-	// KV pool budget so spare VRAM above vram_reserve_gib expands GDN/SealKV
-	// slots completely dynamically with no hardcoded cap, keeping kv_toks intact.
+	// KV pool budget so spare VRAM above vram_reserve_gib expands per-slot state
+	// dynamically for all models with no hardcoded cap, keeping kv_toks intact.
 	if bytes_per_slot > 0 && ((eff_max_batch <= 6 && card_gib >= 48.0)
 		|| (eff_max_batch <= 8 && card_gib >= 20.0 && card_gib < 48.0 && total_kv_tokens > 0)) {
-		base_fixed := align_up(gpu_weights, arena_align) + align_up(kv_toks * kv_bytes_per_tok, arena_align)
+		// NemoChonk owns its DSA KV pool per slot (nc_dsa_init_per_slot inside swarm_slot_bytes),
+		// so do NOT double-count kv_toks * eff_kv_bpt in base_fixed.
+		kv_pool_fixed := if is_nemochonk {
+			u64(0)
+		} else {
+			align_up(kv_toks * eff_kv_bpt, arena_align)
+		}
+		base_fixed := align_up(gpu_weights, arena_align) + kv_pool_fixed
 			+ align_up(moe_ptr_bytes, arena_align) + align_up(act_bytes, arena_align) + 2 * arena_align
-		safety_reserve := u64(512) * 1024 * 1024
+		safety_reserve := u64(1024) * 1024 * 1024
 		if effective_budget > base_fixed + safety_reserve {
 			avail_for_slots := effective_budget - base_fixed - safety_reserve
-			auto_slots := int(avail_for_slots / auto_slot_bytes)
+			max_spec_bytes := spec_slot_cap * spec_extra_per_slot
+			mut auto_slots := 0
+			if avail_for_slots > max_spec_bytes && swarm_slot_bytes > 0 {
+				auto_slots = int((avail_for_slots - max_spec_bytes) / swarm_slot_bytes)
+			} else if swarm_slot_bytes + spec_extra_per_slot > 0 {
+				auto_slots = int(avail_for_slots / (swarm_slot_bytes + spec_extra_per_slot))
+			}
 			if auto_slots > eff_max_batch {
 				orig_batch := eff_max_batch
 				eff_max_batch = auto_slots
 				sealkv_bytes = u64(eff_max_batch) * sealkv_per_slot
-				gdn_bytes = u64(eff_max_batch) * gdn_per_slot
-				println('[loader] dynamic auto-slots: expanded max_batch ${orig_batch} -> ${eff_max_batch} (${(u64(eff_max_batch) * auto_slot_bytes) / (1024 * 1024)} MiB incl. late state, reserve=${reserve_gib:.1f} GiB, keeping full kv_pool=${kv_toks} tok)')
+				gdn_stage_slots = if u64(eff_max_batch) < spec_slot_cap { u64(eff_max_batch) } else { spec_slot_cap }
+				gdn_bytes = u64(eff_max_batch) * (gdn_base_per_slot + gdn_stage_per_slot)
+				total_slot_bytes := u64(eff_max_batch) * swarm_slot_bytes + gdn_stage_slots * spec_extra_per_slot
+				if is_nemochonk {
+					println('[loader] dynamic auto-slots (nemochonk): expanded max_batch ${orig_batch} -> ${eff_max_batch} (${total_slot_bytes / (1024 * 1024)} MiB incl. GDP+DSA state, reserve=${reserve_gib:.1f} GiB, dsa_init_cap=${nc_dsa_cap} tok/slot)')
+				} else {
+					println('[loader] dynamic auto-slots: expanded max_batch ${orig_batch} -> ${eff_max_batch} (${total_slot_bytes / (1024 * 1024)} MiB incl. late state, reserve=${reserve_gib:.1f} GiB, keeping full kv_pool=${kv_toks} tok)')
+				}
 			}
 		}
 	}
 
+	nc_slot_bytes := if is_nemochonk {
+		u64(eff_max_batch) * (nc_gdp_per_slot + nc_dsa_init_per_slot)
+	} else {
+		u64(0)
+	}
 	fixed_need := align_up(gpu_weights, arena_align) + align_up(sealkv_bytes, arena_align)
-		+ align_up(gdn_bytes, arena_align) + align_up(moe_ptr_bytes, arena_align)
-		+ align_up(act_bytes, arena_align) + arena_align
+		+ align_up(gdn_bytes, arena_align) + align_up(nc_slot_bytes, arena_align)
+		+ align_up(moe_ptr_bytes, arena_align) + align_up(act_bytes, arena_align) + arena_align
 
-	if effective_budget > fixed_need && kv_bytes_per_tok > 0 {
+	if is_nemochonk {
+		nc_total_kv := u64(eff_max_batch) * nc_dsa_cap
+		if fixed_need > effective_budget {
+			nc_base_fixed := fixed_need - align_up(nc_slot_bytes, arena_align)
+			avail_nc := if effective_budget > nc_base_fixed { effective_budget - nc_base_fixed } else { u64(0) }
+			per_slot_nc := nc_gdp_per_slot + nc_dsa_init_per_slot
+			fit_slots := if per_slot_nc > 0 { int(avail_nc / per_slot_nc) } else { eff_max_batch }
+			eprintln('[loader] WARNING: nemochonk budget exceeded: fixed_need=${fixed_need / (1024 * 1024)} MiB > effective_budget=${effective_budget / (1024 * 1024)} MiB (slots=${eff_max_batch}, gdp+dsa=${nc_slot_bytes / (1024 * 1024)} MiB, fit_slots=${fit_slots})')
+			if fit_slots < 1 {
+				return error('nemochonk VRAM budget exhausted: need ${fixed_need / (1024 * 1024)} MiB (weights+act+1 slot GDP+DSA) > effective_budget ${effective_budget / (1024 * 1024)} MiB')
+			}
+			eff_max_batch = fit_slots
+			nc_clamped_kv := u64(eff_max_batch) * nc_dsa_cap
+			if total_kv_tokens > 0 && nc_clamped_kv < u64(total_kv_tokens) {
+				eprintln('[loader] WARNING: nemochonk KV capacity clamped below requested total_kv_tokens=${total_kv_tokens}: allocated ${nc_clamped_kv} tok (${eff_max_batch} slots x ${nc_dsa_cap} dsa_init_cap)')
+			}
+		} else if total_kv_tokens > 0 && nc_total_kv < u64(total_kv_tokens) {
+			eprintln('[loader] WARNING: nemochonk initial DSA KV capacity (${nc_total_kv} tok = ${eff_max_batch} slots x ${nc_dsa_cap} tok/slot) is below requested total_kv_tokens=${total_kv_tokens}')
+		}
+	} else if effective_budget > fixed_need && kv_bytes_per_tok > 0 {
 		avail_kv_bytes := effective_budget - fixed_need
 		if kv_toks * kv_bytes_per_tok > avail_kv_bytes {
 			mut clamped := (avail_kv_bytes / kv_bytes_per_tok) & ~u64(255)
 			if clamped < 256 {
 				clamped = 256
 			}
+			if total_kv_tokens > 0 && clamped < u64(total_kv_tokens) {
+				eprintln('[loader] WARNING: kv_pool_nvfp4 clamped below requested total_kv_tokens=${total_kv_tokens} -> ${clamped} tokens (${(clamped * kv_bytes_per_tok) / (1024 * 1024)} MiB) for ${card_gib:.1f} GiB VRAM')
+			} else {
+				println('[loader] auto-clamped kv_pool_nvfp4 to ${clamped} tokens (${(clamped * kv_bytes_per_tok) / (1024 * 1024)} MiB) for ${card_gib:.1f} GiB VRAM')
+			}
 			kv_toks = clamped
-			println('[loader] auto-clamped kv_pool_nvfp4 to ${kv_toks} tokens (${(kv_toks * kv_bytes_per_tok) / (1024 * 1024)} MiB) for ${card_gib:.1f} GiB VRAM')
 		}
 	}
 
 	mut a := new_arena_allocator(effective_budget)
 	a.resolved_max_batch = eff_max_batch
 	a.reserve('weights', gpu_weights)!
-	a.reserve('kv_pool_nvfp4', kv_toks * kv_bytes_per_tok)!
-	a.reserve('sealkv_fp16_sink_tail', sealkv_bytes)!
-	if has_gdn {
-		a.reserve('gdn_base_and_stage', gdn_bytes)!
+	if !is_nemochonk {
+		a.reserve('kv_pool_nvfp4', kv_toks * kv_bytes_per_tok)!
+		a.reserve('sealkv_fp16_sink_tail', sealkv_bytes)!
+		if has_gdn {
+			a.reserve('gdn_base_and_stage', gdn_bytes)!
+		}
 	}
 	if manifest.cfg.num_experts > 0 {
 		a.reserve('moe_ptr_tables', moe_ptr_bytes)!
@@ -264,6 +426,11 @@ pub mut:
 	region_ptrs        map[string]voidptr
 	allocated          bool
 	dynamic_allocated  bool
+	dynamic_size       u64
+	dynamic_kv_off     u64
+	dynamic_sk_off     u64
+	dynamic_gdn_off    u64
+	dynamic_has_gdn    bool
 	ext_weights_va     u64
 	ext_weights_size   u64
 	ext_weights_handle u64
@@ -343,6 +510,11 @@ pub fn allocate_device_arena(plan ArenaAllocator, dry_run bool) !DeviceArena {
 		region_ptrs: reg_ptrs
 		allocated: base != unsafe { nil }
 		dynamic_allocated: dyn_base != unsafe { nil }
+		dynamic_size: dyn_cur
+		dynamic_kv_off: dyn_offs['kv_pool_nvfp4'] or { u64(0) }
+		dynamic_sk_off: dyn_offs['sealkv_fp16_sink_tail'] or { u64(0) }
+		dynamic_gdn_off: dyn_offs['gdn_base_and_stage'] or { u64(0) }
+		dynamic_has_gdn: 'gdn_base_and_stage' in dyn_offs
 	}
 }
 
@@ -417,6 +589,11 @@ pub fn allocate_device_arena_with_external_weights(plan ArenaAllocator, ext_va u
 		region_ptrs:        reg_ptrs
 		allocated:          base != unsafe { nil }
 		dynamic_allocated:  dyn_base != unsafe { nil }
+		dynamic_size:       dyn_cur
+		dynamic_kv_off:     dyn_offs['kv_pool_nvfp4'] or { u64(0) }
+		dynamic_sk_off:     dyn_offs['sealkv_fp16_sink_tail'] or { u64(0) }
+		dynamic_gdn_off:    dyn_offs['gdn_base_and_stage'] or { u64(0) }
+		dynamic_has_gdn:    'gdn_base_and_stage' in dyn_offs
 		ext_weights_va:     ext_va
 		ext_weights_size:   ext_size
 		ext_weights_handle: ext_handle
@@ -438,9 +615,14 @@ pub fn (mut a DeviceArena) reallocate_dynamic(kv_bytes u64, sealkv_bytes u64, gd
 			cuda.free_device(a.dynamic_base_ptr)
 			a.dynamic_base_ptr = unsafe { nil }
 			a.dynamic_allocated = false
+			a.dynamic_size = 0
 		}
 		a.region_ptrs['kv_pool_nvfp4'] = unsafe { voidptr(kv_off) }
 		a.region_ptrs['sealkv_fp16_sink_tail'] = unsafe { voidptr(sk_off) }
+		a.dynamic_kv_off = kv_off
+		a.dynamic_sk_off = sk_off
+		a.dynamic_gdn_off = gdn_off
+		a.dynamic_has_gdn = gdn_bytes > 0
 		if gdn_bytes > 0 {
 			a.region_ptrs['gdn_base_and_stage'] = unsafe { voidptr(gdn_off) }
 		} else {
@@ -448,27 +630,20 @@ pub fn (mut a DeviceArena) reallocate_dynamic(kv_bytes u64, sealkv_bytes u64, gd
 		}
 		return
 	}
-	mut new_base := unsafe { nil }
-	if a.can_grow_dynamic_arena(cur) {
-		new_base = cuda.malloc_device(cur) or { unsafe { nil } }
+	prev_size := a.dynamic_size
+	mut new_base := cuda.malloc_device(cur) or {
+		return error('reallocate_dynamic(${cur} B) failed (${err}) — preserving live ${prev_size} B dynamic arena')
 	}
-	if new_base != unsafe { nil } {
-		if a.dynamic_allocated && a.dynamic_base_ptr != unsafe { nil } {
-			cuda.free_device(a.dynamic_base_ptr)
-		}
-	} else {
-		if a.dynamic_allocated && a.dynamic_base_ptr != unsafe { nil } {
-			cuda.free_device(a.dynamic_base_ptr)
-			a.dynamic_base_ptr = unsafe { nil }
-			a.dynamic_allocated = false
-		}
-		a.region_ptrs['kv_pool_nvfp4'] = unsafe { nil }
-		a.region_ptrs['sealkv_fp16_sink_tail'] = unsafe { nil }
-		a.region_ptrs['gdn_base_and_stage'] = unsafe { nil }
-		new_base = cuda.malloc_device(cur)!
+	if a.dynamic_allocated && a.dynamic_base_ptr != unsafe { nil } {
+		cuda.free_device(a.dynamic_base_ptr)
 	}
 	a.dynamic_base_ptr = new_base
 	a.dynamic_allocated = true
+	a.dynamic_size = cur
+	a.dynamic_kv_off = kv_off
+	a.dynamic_sk_off = sk_off
+	a.dynamic_gdn_off = gdn_off
+	a.dynamic_has_gdn = gdn_bytes > 0
 	a.region_ptrs['kv_pool_nvfp4'] = unsafe { voidptr(u64(new_base) + kv_off) }
 	a.region_ptrs['sealkv_fp16_sink_tail'] = unsafe { voidptr(u64(new_base) + sk_off) }
 	if gdn_bytes > 0 {
@@ -509,10 +684,20 @@ pub fn (mut a DeviceArena) free() {
 		a.allocated = false
 	}
 	if a.ext_weights_va != 0 && !a.dry_run && cuda.is_cuda_enabled() {
-		_ = cuda.vmm_unmap_chunk(a.ext_weights_va, a.ext_weights_size)
-		_ = cuda.vmm_release_physical(a.ext_weights_handle)
-		_ = cuda.vmm_free_va(a.ext_weights_va, a.ext_weights_size)
+		rc_unmap := cuda.vmm_unmap_chunk(a.ext_weights_va, a.ext_weights_size)
+		if rc_unmap != 0 {
+			eprintln('[loader] DeviceArena.free: vmm_unmap_chunk rc=${rc_unmap}')
+		}
+		rc_rel := cuda.vmm_release_physical(a.ext_weights_handle)
+		if rc_rel != 0 {
+			eprintln('[loader] DeviceArena.free: vmm_release_physical rc=${rc_rel}')
+		}
+		rc_va := cuda.vmm_free_va(a.ext_weights_va, a.ext_weights_size)
+		if rc_va != 0 {
+			eprintln('[loader] DeviceArena.free: vmm_free_va rc=${rc_va}')
+		}
 	}
+	a.dynamic_size = 0
 	a.ext_weights_va = 0
 	a.ext_weights_size = 0
 	a.ext_weights_handle = 0
@@ -626,7 +811,11 @@ pub fn new_shard_loader(manifest ModelManifest, arena &DeviceArena, dry_run bool
 	if manifest.dir.len > 0 {
 		q4_path := os.join_path(manifest.dir, 'model.q4bin')
 		if os.exists(q4_path) {
-			if m := open_q4bin_image(q4_path) {
+			m := open_q4bin_image(q4_path) or {
+				eprintln('[loader] ERROR: corrupt or unreadable q4bin image ${q4_path}: ${err}')
+				Q4BinManifest{}
+			}
+			if m.path.len > 0 {
 				q4_opt = m
 			}
 		}
@@ -740,11 +929,12 @@ fn (mut l ShardLoader) ensure_shard_mapped(path string) ?voidptr {
 		}
 	}
 	f := l.open_files[path]
-	fsize := os.file_size(path)
-	if fsize == 0 {
+	mut st := C.stat{}
+	if C.fstat(f.fd, &st) != 0 || st.st_size <= 0 {
 		l.mmap_ptrs[path] = unsafe { nil }
 		return none
 	}
+	fsize := u64(st.st_size)
 	ptr := C.mmap(unsafe { nil }, fsize, C.PROT_READ, C.MAP_PRIVATE, f.fd, 0)
 	if ptr == unsafe { nil } || ptr == unsafe { voidptr(~u64(0)) } {
 		l.mmap_ptrs[path] = unsafe { nil }
@@ -761,17 +951,23 @@ fn (mut l ShardLoader) read_loc_bytes_cached(loc TensorLoc) ![]u8 {
 	}
 	if q4m := l.q4bin_manifest {
 		if loc.meta.name in q4m.entries {
-			if q4_raw := read_q4bin_tensor_o_direct(q4m, loc.meta.name) {
-				if u64(q4_raw.len) == loc.meta.length {
-					return q4_raw
-				}
+			q4_raw := read_q4bin_tensor_o_direct(q4m, loc.meta.name)!
+			if u64(q4_raw.len) != loc.meta.length {
+				return error('q4bin length mismatch for ${loc.meta.name}: got ${q4_raw.len}, expected ${loc.meta.length}')
 			}
+			return q4_raw
 		}
 	}
 	if loc.shard_path !in l.open_files {
 		l.open_files[loc.shard_path] = os.open(loc.shard_path)!
 	}
 	mut f := l.open_files[loc.shard_path]
+	if loc.meta.length > u64(0x7fffffff) {
+		return error('tensor ${loc.meta.name} exceeds max supported read size: ${loc.meta.length}')
+	}
+	if loc.data_offset > (~u64(0)) - loc.meta.offset {
+		return error('tensor ${loc.meta.name} offset overflow: ${loc.data_offset} + ${loc.meta.offset}')
+	}
 	chunk_max := u64(256) * 1024 * 1024
 	if loc.meta.length <= chunk_max {
 		buf := f.read_bytes_at(int(loc.meta.length), loc.data_offset + loc.meta.offset)
@@ -798,6 +994,13 @@ fn (mut l ShardLoader) read_loc_bytes_cached(loc TensorLoc) ![]u8 {
 
 fn (mut l ShardLoader) alloc_staging_slice(bytes u64, sp &cuda.StreamPair) !voidptr {
 	need := align_up(bytes, 256)
+	if l.staging_off > 0 && l.last_dma_stream != sp.dma && !l.dry_run && cuda.is_cuda_enabled() {
+		rc := cuda.stream_synchronize(l.last_dma_stream)
+		if rc != 0 {
+			return error('cuda stream_synchronize(last_dma_stream) failed: rc=${rc}')
+		}
+		l.staging_off = 0
+	}
 	if l.staging_ptr == unsafe { nil } {
 		alloc_sz := if need > staging_ring_bytes { align_up(need, 4096) } else { staging_ring_bytes }
 		l.staging_ptr = cuda.malloc_host_pinned(alloc_sz)!
@@ -833,10 +1036,13 @@ pub fn (mut l ShardLoader) stage_loc_to_device(loc TensorLoc, sp &cuda.StreamPai
 	if !l.dry_run && cuda.is_cuda_enabled() && loc.meta.length > 0 {
 		host_pinned := l.alloc_staging_slice(loc.meta.length, sp)!
 		if base_ptr := l.ensure_shard_mapped(loc.shard_path) {
-			file_off := loc.data_offset + loc.meta.offset
 			mapped_sz := l.mmap_sizes[loc.shard_path] or { u64(0) }
-			if file_off + loc.meta.length > mapped_sz {
-				return error('mmap bounds exceeded on ${loc.shard_path} for ${loc.meta.name}: ${file_off + loc.meta.length} > ${mapped_sz}')
+			if loc.data_offset > mapped_sz || loc.meta.offset > mapped_sz - loc.data_offset {
+				return error('mmap offset overflow/bounds exceeded on ${loc.shard_path} for ${loc.meta.name}: off=${loc.data_offset}+${loc.meta.offset} > ${mapped_sz}')
+			}
+			file_off := loc.data_offset + loc.meta.offset
+			if loc.meta.length > mapped_sz - file_off {
+				return error('mmap bounds exceeded on ${loc.shard_path} for ${loc.meta.name}: off=${file_off} len=${loc.meta.length} > ${mapped_sz}')
 			}
 			src_ptr := unsafe { voidptr(u64(base_ptr) + file_off) }
 			if loc.meta.dtype == 'BF16' {
@@ -920,7 +1126,13 @@ pub fn (mut l ShardLoader) load_host_f16_tensor(base_name string) ![]u16 {
 	qdesc := l.manifest.resolve_quant_tensor(base_name) or {
 		return error('host f16 tensor not found: ${base_name}')
 	}
+	if qdesc.weight.meta.dtype != 'F16' && qdesc.weight.meta.dtype != 'BF16' {
+		return error('load_host_f16_tensor: unsupported dtype ${qdesc.weight.meta.dtype} for ${base_name} (expected F16/BF16)')
+	}
 	raw := l.read_loc_bytes_cached(qdesc.weight)!
+	if raw.len % 2 != 0 {
+		return error('load_host_f16_tensor: odd byte count (${raw.len}) for ${base_name}')
+	}
 	n_elem := raw.len / 2
 	mut out := []u16{len: n_elem}
 	is_bf16 := qdesc.weight.meta.dtype == 'BF16'
@@ -968,8 +1180,20 @@ pub fn (mut l ShardLoader) load_widened_f32(base_name string) ![]f32 {
 	qdesc := l.manifest.resolve_quant_tensor(base_name) or {
 		return error('widened f32 tensor not found: ${base_name}')
 	}
+	if qdesc.weight.meta.dtype == 'F32' {
+		raw := l.read_loc_bytes_cached(qdesc.weight)!
+		if raw.len % 4 != 0 {
+			return error('load_widened_f32: misaligned F32 byte count (${raw.len}) for ${base_name}')
+		}
+		n_elem := raw.len / 4
+		mut out := []f32{len: n_elem}
+		for i := 0; i < n_elem; i++ {
+			out[i] = math.f32_from_bits(binary.little_endian_u32(raw[i * 4..i * 4 + 4]))
+		}
+		return out
+	}
 	if qdesc.weight.meta.dtype != 'BF16' && qdesc.weight.meta.dtype != 'F16' {
-		return error('load_widened_f32: unsupported dtype ${qdesc.weight.meta.dtype} for ${base_name} (expected BF16/F16)')
+		return error('load_widened_f32: unsupported dtype ${qdesc.weight.meta.dtype} for ${base_name} (expected F32/BF16/F16)')
 	}
 	raw := l.read_loc_bytes_cached(qdesc.weight)!
 	if raw.len % 2 != 0 {
@@ -991,13 +1215,17 @@ pub fn (mut l ShardLoader) load_quant_tensor(base_name string, sp &cuda.StreamPa
 	}
 	mut g_scale := qdesc.global_scale
 	if qdesc.fmt == .nvfp4 {
-		if gs_loc := qdesc.global_scale_loc {
-			if raw := l.read_loc_bytes_cached(gs_loc) {
-				if raw.len >= 4 {
-					bits := binary.little_endian_u32(raw[..4])
-					g_scale = *unsafe { &f32(&bits) }
-				}
-			}
+		gs_loc := qdesc.global_scale_loc or {
+			return error('NVFP4 tensor ${base_name} missing required weight_global_scale')
+		}
+		raw := l.read_loc_bytes_cached(gs_loc)!
+		if raw.len < 4 {
+			return error('NVFP4 tensor ${base_name} weight_global_scale truncated: ${raw.len}/4 bytes')
+		}
+		bits := binary.little_endian_u32(raw[..4])
+		g_scale = *unsafe { &f32(&bits) }
+		if math.is_nan(f64(g_scale)) || math.is_inf(f64(g_scale), 0) || g_scale <= f32(0.0) {
+			return error('NVFP4 tensor ${base_name} has invalid weight_global_scale: ${g_scale}')
 		}
 	}
 	w_ptr := l.stage_loc_to_device(qdesc.weight, sp)!
@@ -1028,543 +1256,3 @@ pub fn (mut l ShardLoader) load_quant_tensor(base_name string, sp &cuda.StreamPa
 	}
 }
 
-fn (m &ModelManifest) resolve_first_quant(bases []string) ?QuantTensorDesc {
-	for b in bases {
-		if q := m.resolve_quant_tensor(b) {
-			return q
-		}
-	}
-	return none
-}
-
-pub struct MoePrefetchEntry {
-pub:
-	layer_idx   int
-	expert_id   int
-	byte_offset u64
-	size        u64
-pub mut:
-	ready bool
-}
-
-pub struct MoePrefetchQueue {
-pub mut:
-	entries        []MoePrefetchEntry
-	enqueued_count u64
-	drained_count  u64
-	bytes_staged   u64
-}
-
-pub fn new_moe_prefetch_queue(cap int) MoePrefetchQueue {
-	c := if cap > 0 { cap } else { 64 }
-	return MoePrefetchQueue{
-		entries: []MoePrefetchEntry{cap: c}
-	}
-}
-
-pub fn (mut q MoePrefetchQueue) enqueue(layer_idx int, expert_id int, byte_offset u64, size u64) {
-	q.entries << MoePrefetchEntry{
-		layer_idx:   layer_idx
-		expert_id:   expert_id
-		byte_offset: byte_offset
-		size:        size
-		ready:       true
-	}
-	q.enqueued_count++
-	q.bytes_staged += size
-}
-
-pub fn (mut q MoePrefetchQueue) drain_ready() int {
-	mut drained := 0
-	mut remaining := []MoePrefetchEntry{}
-	for e in q.entries {
-		if e.ready {
-			drained++
-		} else {
-			remaining << e
-		}
-	}
-	q.entries = remaining
-	q.drained_count += u64(drained)
-	return drained
-}
-
-pub fn (q &MoePrefetchQueue) stats() (u64, u64) {
-	return q.enqueued_count, q.bytes_staged
-}
-
-// ---- Parallel Cold-Boot Shard Preloader & Deterministic Warm Layout ----
-
-pub struct PreloadTensorSlice {
-pub:
-	name        string
-	file_off    u64
-	length      u64
-	rel_dst_off u64
-	is_bf16     bool
-}
-
-pub struct PreloadChunk {
-pub:
-	shard_path string
-	file_start u64
-	file_len   u64
-	gpu_dst    voidptr
-	gpu_len    u64
-	slices     []PreloadTensorSlice
-}
-
-pub struct PreloadPlan {
-pub:
-	chunks        []PreloadChunk
-	tensor_ptrs   map[string]voidptr
-	total_bytes   u64
-	total_aligned u64
-	tensor_count  int
-}
-
-struct PreloadSortItem {
-	name     string
-	file_off u64
-	length   u64
-	is_bf16  bool
-}
-
-struct PreloadDoneMsg {
-	slab_idx  int
-	chunk_idx int
-	err_msg   string
-}
-
-fn is_embed_tokens_tensor(name string) bool {
-	return name.starts_with('model.embed_tokens.')
-		|| name.starts_with('model.language_model.embed_tokens.')
-		|| name == 'model.embed_tokens'
-		|| name == 'model.language_model.embed_tokens'
-}
-
-pub fn plan_parallel_shard_preload(manifest ModelManifest, weight_base voidptr, weight_limit u64, skip_embed_tokens bool, max_chunk_bytes u64) !PreloadPlan {
-	eff_chunk_cap := if max_chunk_bytes >= 4096 {
-		max_chunk_bytes & ~u64(1)
-	} else {
-		preload_chunk_bytes
-	}
-	mut chunks := []PreloadChunk{}
-	mut tensor_ptrs := map[string]voidptr{}
-	mut cursor := u64(0)
-	mut total_bytes := u64(0)
-	mut tensor_count := 0
-
-	// Sort non-PLE shards deterministically by path so daemon & client compute identical layouts.
-	mut shard_idxs := []int{cap: manifest.shards.len}
-	for si, s in manifest.shards {
-		if s.path != manifest.ple_path {
-			shard_idxs << si
-		}
-	}
-	shard_idxs.sort_with_compare(fn [manifest] (a &int, b &int) int {
-		pa := manifest.shards[*a].path
-		pb := manifest.shards[*b].path
-		if pa < pb {
-			return -1
-		}
-		if pa > pb {
-			return 1
-		}
-		return 0
-	})
-
-	for si in shard_idxs {
-		s := manifest.shards[si]
-		mut items := []PreloadSortItem{cap: s.tensors.len}
-		for name, tm in s.tensors {
-			if tm.length == 0 {
-				continue
-			}
-			if skip_embed_tokens && is_embed_tokens_tensor(name) {
-				continue
-			}
-			if name in tensor_ptrs {
-				continue
-			}
-			items << PreloadSortItem{
-				name:     name
-				file_off: s.data_offset + tm.offset
-				length:   tm.length
-				is_bf16:  tm.dtype == 'BF16'
-			}
-		}
-		if items.len == 0 {
-			continue
-		}
-		items.sort_with_compare(fn (a &PreloadSortItem, b &PreloadSortItem) int {
-			if a.file_off < b.file_off {
-				return -1
-			}
-			if a.file_off > b.file_off {
-				return 1
-			}
-			if a.name < b.name {
-				return -1
-			}
-			if a.name > b.name {
-				return 1
-			}
-			return 0
-		})
-
-		mut cur_slices := []PreloadTensorSlice{}
-		mut cur_file_start := u64(0)
-		mut cur_file_end := u64(0)
-		mut cur_gpu_start := u64(0)
-		mut cur_gpu_len := u64(0)
-
-		for it in items {
-			aligned := align_up(it.length, 256)
-			if weight_limit > 0 && cursor + aligned > weight_limit {
-				return error('weights arena exhausted planning ${it.name}: ${cursor + aligned} > ${weight_limit}')
-			}
-			dst_off := cursor
-			tensor_ptrs[it.name] = unsafe { voidptr(u64(weight_base) + dst_off) }
-			cursor += aligned
-			total_bytes += it.length
-			tensor_count++
-
-			if it.length > eff_chunk_cap {
-				if cur_slices.len > 0 {
-					chunks << PreloadChunk{
-						shard_path: s.path
-						file_start: cur_file_start
-						file_len:   cur_file_end - cur_file_start
-						gpu_dst:    unsafe { voidptr(u64(weight_base) + cur_gpu_start) }
-						gpu_len:    cur_gpu_len
-						slices:     cur_slices.clone()
-					}
-					cur_slices.clear()
-					cur_file_start = 0
-					cur_file_end = 0
-					cur_gpu_start = 0
-					cur_gpu_len = 0
-				}
-				mut sub_off := u64(0)
-				for sub_off < it.length {
-					rem := it.length - sub_off
-					take := if rem > eff_chunk_cap { eff_chunk_cap } else { rem }
-					chunks << PreloadChunk{
-						shard_path: s.path
-						file_start: it.file_off + sub_off
-						file_len:   take
-						gpu_dst:    unsafe { voidptr(u64(weight_base) + dst_off + sub_off) }
-						gpu_len:    take
-						slices:     [
-							PreloadTensorSlice{
-								name:        it.name
-								file_off:    it.file_off + sub_off
-								length:      take
-								rel_dst_off: 0
-								is_bf16:     it.is_bf16
-							},
-						]
-					}
-					sub_off += take
-				}
-				continue
-			}
-
-			if cur_slices.len > 0 {
-				new_file_end := if it.file_off + it.length > cur_file_end {
-					it.file_off + it.length
-				} else {
-					cur_file_end
-				}
-				new_file_span := new_file_end - cur_file_start
-				new_gpu_span := (dst_off + it.length) - cur_gpu_start
-				file_gap := if it.file_off > cur_file_end {
-					it.file_off - cur_file_end
-				} else {
-					u64(0)
-				}
-				if new_file_span > eff_chunk_cap || new_gpu_span > eff_chunk_cap
-					|| file_gap > preload_max_hole_bytes {
-					chunks << PreloadChunk{
-						shard_path: s.path
-						file_start: cur_file_start
-						file_len:   cur_file_end - cur_file_start
-						gpu_dst:    unsafe { voidptr(u64(weight_base) + cur_gpu_start) }
-						gpu_len:    cur_gpu_len
-						slices:     cur_slices.clone()
-					}
-					cur_slices.clear()
-					cur_file_start = 0
-					cur_file_end = 0
-					cur_gpu_start = 0
-					cur_gpu_len = 0
-				}
-			}
-			if cur_slices.len == 0 {
-				cur_file_start = it.file_off
-				cur_file_end = it.file_off + it.length
-				cur_gpu_start = dst_off
-				cur_gpu_len = it.length
-			} else {
-				if it.file_off + it.length > cur_file_end {
-					cur_file_end = it.file_off + it.length
-				}
-				cur_gpu_len = (dst_off + it.length) - cur_gpu_start
-			}
-			cur_slices << PreloadTensorSlice{
-				name:        it.name
-				file_off:    it.file_off
-				length:      it.length
-				rel_dst_off: dst_off - cur_gpu_start
-				is_bf16:     it.is_bf16
-			}
-		}
-		if cur_slices.len > 0 {
-			chunks << PreloadChunk{
-				shard_path: s.path
-				file_start: cur_file_start
-				file_len:   cur_file_end - cur_file_start
-				gpu_dst:    unsafe { voidptr(u64(weight_base) + cur_gpu_start) }
-				gpu_len:    cur_gpu_len
-				slices:     cur_slices.clone()
-			}
-		}
-	}
-
-	return PreloadPlan{
-		chunks:        chunks
-		tensor_ptrs:   tensor_ptrs
-		total_bytes:   total_bytes
-		total_aligned: cursor
-		tensor_count:  tensor_count
-	}
-}
-
-pub fn pack_preload_chunk(raw_buf &u8, chunk PreloadChunk, dst_buf &u8) {
-	for sl in chunk.slices {
-		if sl.length == 0 {
-			continue
-		}
-		src_off := sl.file_off - chunk.file_start
-		src_ptr := unsafe { voidptr(u64(raw_buf) + src_off) }
-		dst_ptr := unsafe { voidptr(u64(dst_buf) + sl.rel_dst_off) }
-		if sl.is_bf16 {
-			n_elem := sl.length / 2
-			src_u16 := unsafe { &u16(src_ptr) }
-			mut dst_u16 := unsafe { &u16(dst_ptr) }
-			for i := u64(0); i < n_elem; i++ {
-				unsafe {
-					dst_u16[i] = bf16_bits_to_f16_bits(src_u16[i])
-				}
-			}
-		} else {
-			unsafe { C.memcpy(dst_ptr, src_ptr, sl.length) }
-		}
-	}
-}
-
-fn pread_exact(fd int, buf voidptr, count u64, offset u64) ! {
-	mut got := u64(0)
-	for got < count {
-		n := C.pread(fd, unsafe { voidptr(u64(buf) + got) }, count - got, i64(offset + got))
-		if n <= 0 {
-			return error('short pread at off=${offset + got}: got=${got}/${count} rc=${n}')
-		}
-		got += u64(n)
-	}
-}
-
-pub fn (mut l ShardLoader) populate_warm_device_ptrs(skip_embed_tokens bool) !int {
-	rem_limit := if l.weight_limit > l.weight_cursor {
-		l.weight_limit - l.weight_cursor
-	} else {
-		u64(0)
-	}
-	base := unsafe { voidptr(u64(l.weight_base) + l.weight_cursor) }
-	plan := plan_parallel_shard_preload(l.manifest, base, rem_limit, skip_embed_tokens, preload_chunk_bytes)!
-	for name, ptr in plan.tensor_ptrs {
-		l.device_ptrs[name] = ptr
-	}
-	l.weight_cursor += plan.total_aligned
-	l.loaded_bytes += plan.total_bytes
-	l.loaded_count += plan.tensor_count
-	return plan.tensor_count
-}
-
-pub fn (mut l ShardLoader) preload_shards_parallel(sp &cuda.StreamPair, skip_embed_tokens bool) !int {
-	if l.dry_run || !cuda.is_cuda_enabled() || l.weight_base == unsafe { nil } {
-		return 0
-	}
-	t0 := time.sys_mono_now()
-	rem_limit := if l.weight_limit > l.weight_cursor {
-		l.weight_limit - l.weight_cursor
-	} else {
-		u64(0)
-	}
-	base := unsafe { voidptr(u64(l.weight_base) + l.weight_cursor) }
-	plan := plan_parallel_shard_preload(l.manifest, base, rem_limit, skip_embed_tokens, preload_chunk_bytes)!
-	if plan.chunks.len == 0 {
-		return 0
-	}
-
-	is_fuse := is_fuse_filesystem(plan.chunks[0].shard_path)
-	max_w := if is_fuse { 1 } else { preload_max_workers }
-	num_workers := if plan.chunks.len < max_w {
-		plan.chunks.len
-	} else {
-		max_w
-	}
-	num_slabs := num_workers * 2
-	slab_bytes := preload_chunk_bytes + preload_slab_pad
-
-	mut slabs := []voidptr{len: num_slabs, init: unsafe { nil }}
-	mut evs := []cuda.Event{len: num_slabs, init: cuda.Event(unsafe { nil })}
-	defer {
-		for ev in evs {
-			if ev != unsafe { nil } {
-				cuda.event_destroy(ev)
-			}
-		}
-		for sptr in slabs {
-			if sptr != unsafe { nil } {
-				cuda.free_host_pinned(sptr)
-			}
-		}
-	}
-	for i := 0; i < num_slabs; i++ {
-		slabs[i] = cuda.malloc_host_pinned(slab_bytes)!
-		evs[i] = cuda.event_create()
-	}
-
-	free_ch := chan int{cap: num_slabs}
-	work_ch := chan int{cap: plan.chunks.len}
-	done_ch := chan PreloadDoneMsg{cap: num_slabs}
-	for i := 0; i < num_slabs; i++ {
-		free_ch <- i
-	}
-	for ci := 0; ci < plan.chunks.len; ci++ {
-		work_ch <- ci
-	}
-	work_ch.close()
-
-	chunks_ref := plan.chunks
-	slabs_ref := slabs
-	mut threads := []thread{cap: num_workers}
-	for _ in 0 .. num_workers {
-		threads << spawn fn [chunks_ref, slabs_ref, free_ch, work_ch, done_ch] () {
-			mut fds := map[string]int{}
-			mut raw_buf := []u8{}
-			defer {
-				for _, fd in fds {
-					if fd >= 0 {
-						C.close(fd)
-					}
-				}
-			}
-			for {
-				cidx := <-work_ch or { break }
-				slab_idx := <-free_ch or { break }
-				ch := chunks_ref[cidx]
-				mut err_msg := ''
-				mut fd := fds[ch.shard_path] or { -1 }
-				if fd < 0 {
-					fd = C.open(ch.shard_path.str, C.O_RDONLY, 0)
-					if fd < 0 {
-						err_msg = 'open failed for ${ch.shard_path}'
-					} else {
-						C.posix_fadvise(fd, 0, 0, preload_fadv_sequential)
-						fds[ch.shard_path] = fd
-					}
-				}
-				if err_msg.len == 0 && ch.file_len > 0 {
-					direct_ok := ch.slices.len == 1 && !ch.slices[0].is_bf16
-						&& ch.slices[0].rel_dst_off == 0 && ch.slices[0].file_off == ch.file_start
-						&& ch.slices[0].length == ch.file_len && ch.file_len == ch.gpu_len
-					if direct_ok {
-						pread_exact(fd, slabs_ref[slab_idx], ch.file_len, ch.file_start) or {
-							err_msg = err.msg()
-						}
-					} else {
-						if u64(raw_buf.len) < ch.file_len {
-							raw_buf = []u8{len: int(ch.file_len)}
-						}
-						pread_exact(fd, raw_buf.data, ch.file_len, ch.file_start) or {
-							err_msg = err.msg()
-						}
-						if err_msg.len == 0 {
-							pack_preload_chunk(raw_buf.data, ch, unsafe { &u8(slabs_ref[slab_idx]) })
-						}
-					}
-					C.posix_fadvise(fd, i64(ch.file_start), i64(ch.file_len), preload_fadv_dontneed)
-				}
-				done_ch <- PreloadDoneMsg{
-					slab_idx:  slab_idx
-					chunk_idx: cidx
-					err_msg:   err_msg
-				}
-			}
-		}()
-	}
-
-	mut in_flight := []int{cap: num_slabs}
-	mut first_err := ''
-	for _ in 0 .. plan.chunks.len {
-		msg := <-done_ch
-		if msg.err_msg.len > 0 {
-			if first_err.len == 0 {
-				first_err = msg.err_msg
-			}
-			free_ch <- msg.slab_idx
-			continue
-		}
-		if first_err.len > 0 {
-			free_ch <- msg.slab_idx
-			continue
-		}
-		ch := plan.chunks[msg.chunk_idx]
-		if ch.gpu_len > 0 {
-			rc := cuda.memcpy_async(ch.gpu_dst, slabs[msg.slab_idx], ch.gpu_len, cuda.cuda_memcpy_host_to_device, sp.dma)
-			if rc != 0 {
-				first_err = 'cuda.memcpy_async(preload) failed: rc=${rc}'
-				free_ch <- msg.slab_idx
-				continue
-			}
-			_ = cuda.event_record(evs[msg.slab_idx], sp.dma)
-			in_flight << msg.slab_idx
-			if in_flight.len >= num_workers {
-				old := in_flight[0]
-				in_flight.delete(0)
-				_ = cuda.event_synchronize(evs[old])
-				free_ch <- old
-			}
-		} else {
-			free_ch <- msg.slab_idx
-		}
-	}
-	for old in in_flight {
-		_ = cuda.event_synchronize(evs[old])
-		free_ch <- old
-	}
-	free_ch.close()
-	for t in threads {
-		t.wait()
-	}
-	_ = cuda.stream_synchronize(sp.dma)
-	if first_err.len > 0 {
-		return error('preload_shards_parallel failed: ${first_err}')
-	}
-
-	for name, ptr in plan.tensor_ptrs {
-		l.device_ptrs[name] = ptr
-	}
-	l.weight_cursor += plan.total_aligned
-	l.loaded_bytes += plan.total_bytes
-	l.loaded_count += plan.tensor_count
-
-	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
-	gib := f64(plan.total_bytes) / (1024.0 * 1024.0 * 1024.0)
-	gb_s := if elapsed_ms > 0.0 { f64(plan.total_bytes) / (elapsed_ms * 1e6) } else { 0.0 }
-	println('[loader] parallel preload: ${plan.tensor_count} tensors (${gib:.2f} GiB) in ${elapsed_ms:.0f} ms (${gb_s:.2f} GB/s, workers=${num_workers}, chunks=${plan.chunks.len})')
-	return plan.tensor_count
-}

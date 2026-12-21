@@ -75,51 +75,47 @@ __device__ __forceinline__ uint32_t crc32_update_byte(uint32_t crc, uint8_t b) {
     return crc;
 }
 
-__device__ __forceinline__ uint32_t gf2_matrix_times(const uint32_t* mat, uint32_t vec) {
-    uint32_t sum = 0u;
-    int idx = 0;
-    while (vec != 0u) {
-        if (vec & 1u) {
-            sum ^= mat[idx];
+// Warp-cooperative GF(2) matrix ops: lane n holds row n of the 32x32 matrix (zero local stack).
+__device__ __forceinline__ uint32_t gf2_matrix_times_warp(uint32_t mat_row, uint32_t vec, int lane) {
+    uint32_t v = ((vec >> lane) & 1u) ? mat_row : 0u;
+    #pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        v ^= __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t gf2_matrix_square_warp(uint32_t mat_row, int lane) {
+    uint32_t res = 0u;
+    #pragma unroll 4
+    for (int j = 0; j < 32; ++j) {
+        uint32_t col = __shfl_sync(0xFFFFFFFFu, mat_row, j);
+        if ((mat_row >> j) & 1u) {
+            res ^= col;
         }
-        vec >>= 1;
-        ++idx;
     }
-    return sum;
+    return res;
 }
 
-__device__ __forceinline__ void gf2_matrix_square(uint32_t* square, const uint32_t* mat) {
-    for (int n = 0; n < 32; ++n) {
-        square[n] = gf2_matrix_times(mat, mat[n]);
-    }
-}
-
-// Combine CRC32(A) and CRC32(B) where len_b is byte length of B, using GF(2) exponentiation.
-__device__ uint32_t crc32_combine_gf2(uint32_t crc1, uint32_t crc2, uint32_t len2) {
+// Combine CRC32(A) and CRC32(B) where len2 is byte length of B, cooperatively across warp 0.
+__device__ uint32_t crc32_combine_gf2_warp(uint32_t crc1, uint32_t crc2, uint32_t len2, int lane) {
+    len2 = __shfl_sync(0xFFFFFFFFu, len2, 0);
     if (len2 == 0u) return crc1;
-    uint32_t odd[32];
-    uint32_t even[32];
-    odd[0] = 0xEDB88320u;
-    uint32_t row = 1u;
-    for (int n = 1; n < 32; ++n) {
-        odd[n] = row;
-        row <<= 1;
-    }
-    gf2_matrix_square(even, odd);
-    gf2_matrix_square(odd, even);
-    // odd now represents shifting by 4 bits; square once more for 8 bits (1 byte).
-    // Standard zlib crc32_combine loops over bytes directly from 8-bit operator.
+    uint32_t odd_row = (lane == 0) ? 0xEDB88320u : (1u << ((lane - 1) & 31));
+    uint32_t even_row = gf2_matrix_square_warp(odd_row, lane);
+    odd_row = gf2_matrix_square_warp(even_row, lane);
+    // odd_row now represents shifting by 4 bits; square once more for 8 bits (1 byte).
     uint32_t len = len2;
     do {
-        gf2_matrix_square(even, odd);
+        even_row = gf2_matrix_square_warp(odd_row, lane);
         if (len & 1u) {
-            crc1 = gf2_matrix_times(even, crc1);
+            crc1 = gf2_matrix_times_warp(even_row, crc1, lane);
         }
         len >>= 1;
         if (len == 0u) break;
-        gf2_matrix_square(odd, even);
+        odd_row = gf2_matrix_square_warp(even_row, lane);
         if (len & 1u) {
-            crc1 = gf2_matrix_times(odd, crc1);
+            crc1 = gf2_matrix_times_warp(odd_row, crc1, lane);
         }
         len >>= 1;
     } while (len != 0u);
@@ -142,16 +138,13 @@ __device__ uint32_t warp_parallel_crc32(const uint8_t* data, uint32_t len, int l
     }
     crc ^= 0xFFFFFFFFu;
 
-    // 5-step parallel GF(2) tree reduction across 32 lanes.
-    for (int stride = 1; stride < 32; stride <<= 1) {
-        uint32_t other_crc = __shfl_down_sync(0xFFFFFFFFu, crc, stride);
-        uint32_t other_len = __shfl_down_sync(0xFFFFFFFFu, my_len, stride);
-        if ((lane & ((stride << 1) - 1)) == 0 && (lane + stride) < 32) {
-            crc = crc32_combine_gf2(crc, other_crc, other_len);
-            my_len += other_len;
-        }
+    uint32_t acc = crc;
+    for (int src = 1; src < 32; ++src) {
+        uint32_t other_crc = __shfl_sync(0xFFFFFFFFu, crc, src);
+        uint32_t other_len = __shfl_sync(0xFFFFFFFFu, my_len, src);
+        acc = crc32_combine_gf2_warp(acc, other_crc, other_len, lane);
     }
-    return crc;
+    return acc;
 }
 
 // Compute header CRC32 (with header_crc32 field treated as 0) using warp 0.
@@ -174,15 +167,13 @@ __device__ uint32_t warp_header_crc32(const GdnLosslessHeader* hdr, int lane) {
     }
     crc ^= 0xFFFFFFFFu;
 
-    for (int stride = 1; stride < 32; stride <<= 1) {
-        uint32_t other_crc = __shfl_down_sync(0xFFFFFFFFu, crc, stride);
-        uint32_t other_len = __shfl_down_sync(0xFFFFFFFFu, my_len, stride);
-        if ((lane & ((stride << 1) - 1)) == 0 && (lane + stride) < 32) {
-            crc = crc32_combine_gf2(crc, other_crc, other_len);
-            my_len += other_len;
-        }
+    uint32_t acc = crc;
+    for (int src = 1; src < 32; ++src) {
+        uint32_t other_crc = __shfl_sync(0xFFFFFFFFu, crc, src);
+        uint32_t other_len = __shfl_sync(0xFFFFFFFFu, my_len, src);
+        acc = crc32_combine_gf2_warp(acc, other_crc, other_len, lane);
     }
-    return crc;
+    return acc;
 }
 
 // Deterministic in-place P-pivot Modified Gram-Schmidt on rows 0..P-1 of XOR-swizzled SMEM.

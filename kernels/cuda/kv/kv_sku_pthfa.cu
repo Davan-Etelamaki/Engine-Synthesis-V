@@ -7,6 +7,14 @@
 
 namespace {
 
+constexpr float SKU_LOG2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float sku_ex2_approx(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
 constexpr int SWA_4WARP_THREADS = 128; // 4 warps
 constexpr int SWA_4WARP_TILE_K = 64;   // 64 KV tokens per tile
 constexpr int SWA_4WARP_MAX_D = 128;
@@ -101,8 +109,8 @@ __global__ __launch_bounds__(SWA_4WARP_THREADS) void kv_swa_4warp_decode_f16_ker
             for (int lt = 0; lt < t_cnt; ++lt) {
                 const float sc = sm.sh_sc[lt];
                 const float m_new = fmaxf(m_i, sc);
-                const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
-                const float p = expf(sc - m_new);
+                const float alpha = (m_i == -FLT_MAX) ? 0.0f : sku_ex2_approx((m_i - m_new) * SKU_LOG2E);
+                const float p = sku_ex2_approx((sc - m_new) * SKU_LOG2E);
                 l_i = l_i * alpha + p;
                 o_reg = o_reg * alpha + p * __half2float(sm.sh_v[lt][tid]);
                 m_i = m_new;
@@ -169,8 +177,8 @@ __global__ void kv_pthfa_int8_attn_f16_kernel(
         }
         const float score = (sh_dot[0] * ks) * sm_scale;
         const float m_new = fmaxf(m_i, score);
-        const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
-        const float p = expf(score - m_new);
+        const float alpha = (m_i == -FLT_MAX) ? 0.0f : sku_ex2_approx((m_i - m_new) * SKU_LOG2E);
+        const float p = sku_ex2_approx((score - m_new) * SKU_LOG2E);
         l_i = l_i * alpha + p;
         o_i = o_i * alpha + p * ((float)v_i8[kv_off] * vs);
         m_i = m_new;
@@ -266,8 +274,8 @@ __global__ __launch_bounds__(SWA_4WARP_THREADS) void kv_swa_4warp_splitkv_mode1_
             for (int lt = 0; lt < t_cnt; ++lt) {
                 const float sc = sm.sh_sc[lt];
                 const float m_new = fmaxf(m_i, sc);
-                const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
-                const float p = expf(sc - m_new);
+                const float alpha = (m_i == -FLT_MAX) ? 0.0f : sku_ex2_approx((m_i - m_new) * SKU_LOG2E);
+                const float p = sku_ex2_approx((sc - m_new) * SKU_LOG2E);
                 l_i = l_i * alpha + p;
                 o_reg = o_reg * alpha + p * __half2float(sm.sh_v[lt][tid]);
                 m_i = m_new;
@@ -314,7 +322,7 @@ __global__ __launch_bounds__(SWA_4WARP_THREADS) void kv_swa_4warp_splitkv_mode1_
         for (int s = 0; s < num_splits; ++s) {
             const float lse = partial_lse[bh_base + s];
             if (lse <= -FLT_MAX * 0.5f) continue;
-            const float w = expf(lse - max_lse);
+            const float w = sku_ex2_approx((lse - max_lse) * SKU_LOG2E);
             denom += w;
             acc = fmaf(w, partial_o[(bh_base + s) * head_dim + tid], acc);
         }
@@ -398,8 +406,8 @@ __global__ __launch_bounds__(SWA_4WARP_THREADS) void kv_swa_4warp_splitkv_mode2_
                 for (int lt = 0; lt < t_cnt; ++lt) {
                     const float sc = sm.sh_sc[lt];
                     const float m_new = fmaxf(m_i, sc);
-                    const float alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - m_new);
-                    const float p = expf(sc - m_new);
+                    const float alpha = (m_i == -FLT_MAX) ? 0.0f : sku_ex2_approx((m_i - m_new) * SKU_LOG2E);
+                    const float p = sku_ex2_approx((sc - m_new) * SKU_LOG2E);
                     l_i = l_i * alpha + p;
                     o_reg = o_reg * alpha + p * __half2float(sm.sh_v[lt][tid]);
                     m_i = m_new;
@@ -456,13 +464,13 @@ es_status_t es_kv_sku_tuning_plan(
     }
 
     if (sm_major >= 12 && sm_count >= 180) {
-        // RTX PRO 6000 Blackwell (188 SMs, 96 GiB)
+        // sm_120 high-SM tier (188 SMs, 96 GiB)
         out_plan->l2_arena_mib = 32;
         const int32_t b[10] = { 1, 2, 4, 8, 12, 16, 24, 32, 48, 64 };
         out_plan->num_graph_buckets = 10;
         for (int i = 0; i < 10; ++i) out_plan->graph_buckets[i] = b[i];
     } else if (sm_major >= 12) {
-        // RTX 5090 Blackwell (170 SMs, 32 GiB)
+        // sm_120 standard-SM tier (170 SMs, 32 GiB)
         out_plan->l2_arena_mib = 24;
         const int32_t b[8] = { 1, 2, 4, 8, 12, 16, 24, 32 };
         out_plan->num_graph_buckets = 8;

@@ -1,5 +1,6 @@
 #include "es_kernels/moe.h"
 #include "common/es_pdl.cuh"
+#include <atomic>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -14,7 +15,7 @@ namespace {
 // Prefill + L2 Atomic Reduction
 // ============================================================================
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
 __device__ __forceinline__ float decode_e2m1_nibble(uint8_t nib) {
     static constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     float v = kLut[nib & 7u];
@@ -102,6 +103,7 @@ void moe_sm120_nvfp4_grouped_mma_kernel(
     if (n_base >= N) return;
 
     const int eid = expert_ids[active_idx];
+    if (eid < 0) return;
     const int lane = (int)threadIdx.x & 31;
     const int g = lane >> 2;   // 0..7
     const int t = lane & 3;    // 0..3
@@ -219,7 +221,7 @@ void moe_sm120_nvfp4_grouped_mma_kernel(
         __syncwarp();
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
         // Native Blackwell sm_120a block-scaled W4A4 NVFP4 MMA m16n8k64
         const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sh_a[g][t * 4]);
         const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sh_a[g + 8][t * 4]);
@@ -324,6 +326,7 @@ void moe_sm120_mxfp8_grouped_mma_kernel(
     if (n_base >= N) return;
 
     const int eid = expert_ids[active_idx];
+    if (eid < 0) return;
     const int lane = (int)threadIdx.x & 31;
     const int g = lane >> 2;
     const int t = lane & 3;
@@ -365,7 +368,7 @@ void moe_sm120_mxfp8_grouped_mma_kernel(
         }
         __syncwarp();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
         const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sh_a[g][t * 4]);
         const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sh_a[g + 8][t * 4]);
         const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sh_a[g][16 + t * 4]);
@@ -427,17 +430,8 @@ void moe_sm120_mxfp8_grouped_mma_kernel(
 
 // ============================================================================
 // 2-Sublayer Static PDL Megakernel with Zero-Memset
-// Self-Rearming Sentinels + Fenced PDL (pdl_wait_fenced, ld_dep_f16)
+// Self-Rearming Sentinels + Fenced PDL (es_pdl_wait + fence, ld_dep_f16)
 // ============================================================================
-
-__device__ __forceinline__ void pdl_wait_fenced() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaGridDependencySynchronize();
-    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
-#else
-    __threadfence();
-#endif
-}
 
 __device__ __forceinline__ half ld_dep_f16(const half* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -469,7 +463,7 @@ __device__ __forceinline__ void self_rearming_grid_barrier(
 #else
             seen = *((volatile uint32_t*)sentinel_buf);
 #endif
-        } while (seen < expected_total);
+        } while ((int32_t)(seen - expected_total) < 0);
     }
     __syncthreads();
 }
@@ -510,7 +504,12 @@ void moe_sublayer_pdl_megakernel_f16_kernel(
         asm volatile("prefetch.global.L2 [%0];\n" :: "l"(norm_w_f16));
 #endif
     }
-    pdl_wait_fenced();
+    es_internal::es_pdl_wait();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+#else
+    __threadfence();
+#endif
 
     // Sublayer 1: persistent strided loop over (row, inter_col)
     // Each CTA computes RMSNorm factor for the current row and its assigned inter_dim columns.
@@ -613,8 +612,12 @@ es_status_t es_moe_sm120_nvfp4_grouped_mma_f16(
         N <= 0 || K <= 0 || (K & 63) != 0) {
         return ES_ERR_INVALID_ARG;
     }
+    const int64_t grid_y = ((int64_t)max_rows_per_expert + 15) / 16;
+    if (grid_y > 65535 || num_active_experts > 65535) {
+        return ES_ERR_INVALID_ARG;
+    }
     dim3 grid((unsigned)((N + 7) / 8),
-              (unsigned)((max_rows_per_expert + 15) / 16),
+              (unsigned)grid_y,
               (unsigned)num_active_experts);
     dim3 block(32u, 1u, 1u);
     moe_sm120_nvfp4_grouped_mma_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
@@ -644,8 +647,12 @@ es_status_t es_moe_sm120_mxfp8_grouped_mma_f16(
         N <= 0 || K <= 0 || (K & 31) != 0) {
         return ES_ERR_INVALID_ARG;
     }
+    const int64_t grid_y = ((int64_t)max_rows_per_expert + 15) / 16;
+    if (grid_y > 65535 || num_active_experts > 65535) {
+        return ES_ERR_INVALID_ARG;
+    }
     dim3 grid((unsigned)((N + 7) / 8),
-              (unsigned)((max_rows_per_expert + 15) / 16),
+              (unsigned)grid_y,
               (unsigned)num_active_experts);
     dim3 block(32u, 1u, 1u);
     moe_sm120_mxfp8_grouped_mma_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
@@ -673,20 +680,70 @@ es_status_t es_moe_sublayer_pdl_megakernel_f16(
 {
     if (!x_f16 || !norm_w_f16 || !gate_w_f16 || !up_w_f16 || !down_w_f16 ||
         !out_f16 || !scratch_inter_f32 || !sentinel_epoch_buf ||
-        rows <= 0 || hidden_dim <= 0 || inter_dim <= 0 || eps < 0.0f || step_epoch == 0u) {
+        rows <= 0 || hidden_dim <= 0 || inter_dim <= 0 || !isfinite(eps) || eps <= 0.0f || step_epoch == 0u) {
         return ES_ERR_INVALID_ARG;
     }
     int dev = 0;
     int sm_count = 16;
-    if (cudaGetDevice(&dev) == cudaSuccess) {
-        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
+    static std::atomic<int> s_sm_count[16] = {};
+    static std::atomic<int> s_coop_supported[16] = {};  // 0=unknown, 1=no, 2=yes
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16) {
+        int cached_sm = s_sm_count[dev].load(std::memory_order_relaxed);
+        if (cached_sm == 0) {
+            int sm = 0;
+            cached_sm = (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sm > 0) ? sm : 16;
+            s_sm_count[dev].store(cached_sm, std::memory_order_relaxed);
+        }
+        sm_count = cached_sm;
     }
     int max_dim = (inter_dim > hidden_dim) ? inter_dim : hidden_dim;
     int needed_ctas = (max_dim + 3) / 4;
     int cap_ctas = sm_count < 32 ? sm_count : 32;
     if (cap_ctas < 1) cap_ctas = 1;
+    int bpsm = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &bpsm, moe_sublayer_pdl_megakernel_f16_kernel, 128, 0) != cudaSuccess || bpsm <= 0) {
+        (void)cudaGetLastError();
+        return ES_ERR_UNSUPPORTED;
+    }
+    int max_resident = bpsm * sm_count;
+    if (max_resident < 1) return ES_ERR_UNSUPPORTED;
+    if (cap_ctas > max_resident) cap_ctas = max_resident;
     int num_ctas = (needed_ctas < cap_ctas) ? needed_ctas : cap_ctas;
     if (num_ctas < 1) num_ctas = 1;
+
+    int coop_supported = 0;
+    if (dev >= 0 && dev < 16) {
+        int cached_coop = s_coop_supported[dev].load(std::memory_order_relaxed);
+        if (cached_coop == 0) {
+            int cs = 0;
+            bool ok = (cudaDeviceGetAttribute(&cs, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess && cs != 0);
+            cached_coop = ok ? 2 : 1;
+            s_coop_supported[dev].store(cached_coop, std::memory_order_relaxed);
+        }
+        coop_supported = (cached_coop == 2) ? 1 : 0;
+    }
+    if (coop_supported && !es_internal::device_supports_pdl()) {
+        const half* x_h = (const half*)x_f16;
+        const half* nw_h = (const half*)norm_w_f16;
+        const half* gw_h = (const half*)gate_w_f16;
+        const half* uw_h = (const half*)up_w_f16;
+        const half* dw_h = (const half*)down_w_f16;
+        half* out_h = (half*)out_f16;
+        void* args[] = {
+            (void*)&x_h, (void*)&nw_h, (void*)&gw_h, (void*)&uw_h, (void*)&dw_h,
+            (void*)&out_h, (void*)&scratch_inter_f32, (void*)&sentinel_epoch_buf,
+            (void*)&rows, (void*)&hidden_dim, (void*)&inter_dim, (void*)&eps, (void*)&step_epoch
+        };
+        cudaError_t cerr = cudaLaunchCooperativeKernel(
+            (void*)moe_sublayer_pdl_megakernel_f16_kernel,
+            dim3((unsigned)num_ctas, 1u, 1u),
+            dim3(128u, 1u, 1u),
+            args,
+            0,
+            (cudaStream_t)stream);
+        return cerr == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+    }
 
     cudaError_t err = es_internal::launch_kernel_pdl(
         moe_sublayer_pdl_megakernel_f16_kernel,

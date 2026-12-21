@@ -175,11 +175,6 @@ fn (mut c EphemeralRunCache) erase_entry_locked(run_id string) bool {
 	return true
 }
 
-pub fn (mut c EphemeralRunCache) put(run_id string, client_secret []u8, tenant_salt string, plaintext []u8, ttl_sec int, zdr_no_store bool) !bool {
-	return c.put_at(run_id, client_secret, tenant_salt, plaintext, ttl_sec, zdr_no_store,
-		i64(time.sys_mono_now()))
-}
-
 pub fn (mut c EphemeralRunCache) put_at(run_id string, client_secret []u8, tenant_salt string, plaintext []u8, ttl_sec int, zdr_no_store bool, now_ns i64) !bool {
 	if run_id.len == 0 {
 		return error('run_id cannot be empty')

@@ -21,7 +21,7 @@ pub:
 	effective_kv_tokens int
 }
 
-fn (c PhotonV3Config) is_exact_layer(layer_idx int) bool {
+pub fn (c PhotonV3Config) is_exact_layer(layer_idx int) bool {
 	if !c.enabled {
 		return true
 	}

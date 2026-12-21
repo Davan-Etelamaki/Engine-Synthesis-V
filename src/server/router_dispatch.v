@@ -1,0 +1,945 @@
+module server
+
+import config
+import cuda
+import json2
+import net.http
+import os
+import substrate
+import sync
+import time
+
+struct ClientTokenBucket {
+mut:
+	tokens      f64
+	last_refill u64
+}
+
+const rate_limit_max_buckets = 4096
+
+@[heap]
+struct RateLimiter {
+mut:
+	mu        sync.Mutex
+	buckets   map[string]ClientTokenBucket
+	ring      []string
+	ring_head int
+}
+
+const global_rate_limiter = &RateLimiter{}
+
+fn rate_limit_rps_from_env() f64 {
+	raw := os.getenv('ESV_RATE_LIMIT_RPS').trim_space()
+	if raw.len == 0 {
+		return 0.0
+	}
+	v := raw.f64()
+	return if v > 0.0 { v } else { 0.0 }
+}
+
+fn rate_limit_allow_client(client_key string) bool {
+	rps := rate_limit_rps_from_env()
+	if rps <= 0.0 {
+		return true
+	}
+	key := if client_key.len > 0 { client_key } else { 'local' }
+	burst := if rps < 1.0 { 1.0 } else { rps }
+	now_ns := time.sys_mono_now()
+	mut rl := unsafe { global_rate_limiter }
+	rl.mu.@lock()
+	defer {
+		rl.mu.unlock()
+	}
+	if key !in rl.buckets {
+		if rl.buckets.len >= rate_limit_max_buckets && rl.ring.len > 0 {
+			// O(1) FIFO ring eviction under lock (avoids O(N) scan DoS).
+			old_key := rl.ring[rl.ring_head]
+			rl.buckets.delete(old_key)
+			rl.ring[rl.ring_head] = key
+			rl.ring_head = (rl.ring_head + 1) % rl.ring.len
+		} else {
+			rl.ring << key
+		}
+	}
+	mut b := rl.buckets[key] or {
+		ClientTokenBucket{
+			tokens:      burst
+			last_refill: now_ns
+		}
+	}
+	if now_ns > b.last_refill {
+		elapsed_s := f64(now_ns - b.last_refill) / 1e9
+		b.tokens += elapsed_s * rps
+		if b.tokens > burst {
+			b.tokens = burst
+		}
+		b.last_refill = now_ns
+	}
+	if b.tokens < 1.0 {
+		rl.buckets[key] = b
+		return false
+	}
+	b.tokens -= 1.0
+	rl.buckets[key] = b
+	return true
+}
+
+pub fn rate_limit_reset() {
+	mut rl := unsafe { global_rate_limiter }
+	rl.mu.@lock()
+	rl.buckets.clear()
+	rl.mu.unlock()
+}
+
+fn request_client_key_trusted(req http.Request, peer_ip string, trusted_proxies []substrate.CidrRule) string {
+	if trusted_proxies.len > 0 && peer_ip.len > 0 && substrate.cidr_allows_ip(trusted_proxies, peer_ip) {
+		if xff := req.header.get_custom('X-Forwarded-For') {
+			first := xff.all_before(',').trim_space()
+			if first.len > 0 {
+				return first
+			}
+		}
+		if xri := req.header.get_custom('X-Real-IP') {
+			t := xri.trim_space()
+			if t.len > 0 {
+				return t
+			}
+		}
+	}
+	return if peer_ip.len > 0 { peer_ip } else { 'local' }
+}
+
+fn validate_request_path(raw_path string) ! {
+	if raw_path.len == 0 {
+		return error('empty request path')
+	}
+	if raw_path == '*' {
+		return
+	}
+	if raw_path[0] != `/` {
+		return error('request path must start with /')
+	}
+	mut decoded := []u8{cap: raw_path.len}
+	mut i := 0
+	for i < raw_path.len {
+		ch := raw_path[i]
+		if ch == 0 || ch == `\\` {
+			return error('invalid character in request path')
+		}
+		if ch == `%` {
+			if i + 2 >= raw_path.len {
+				return error('malformed percent-encoding in request path')
+			}
+			hi := hex_digit_val(raw_path[i + 1])
+			lo := hex_digit_val(raw_path[i + 2])
+			if hi < 0 || lo < 0 {
+				return error('malformed percent-encoding in request path')
+			}
+			b := u8((hi << 4) | lo)
+			if b == 0 {
+				return error('null byte in request path')
+			}
+			if b == `/` || b == `\\` {
+				return error('encoded path separator in request path')
+			}
+			decoded << b
+			i += 3
+			continue
+		}
+		decoded << ch
+		i++
+	}
+	dec_str := decoded.bytestr()
+	for seg in dec_str.split('/') {
+		if seg == '.' || seg == '..' {
+			return error('path traversal segment not allowed in request path')
+		}
+	}
+}
+
+fn extract_presented_api_key(req http.Request) string {
+	if xkey := req.header.get_custom('X-API-Key') {
+		t := xkey.trim_space()
+		if t.len > 0 {
+			return t
+		}
+	}
+	if xkey_lo := req.header.get_custom('x-api-key') {
+		t := xkey_lo.trim_space()
+		if t.len > 0 {
+			return t
+		}
+	}
+	if auth := req.header.get(.authorization) {
+		if auth.len > 7 && auth[..7].to_lower() == 'bearer ' {
+			return auth[7..].trim_space()
+		}
+	}
+	return ''
+}
+
+fn (mut h Handler) has_valid_scoped_or_master_key(req http.Request, path string) bool {
+	presented := extract_presented_api_key(req)
+	if presented.len == 0 {
+		return false
+	}
+	master_key := h.active_api_key()
+	if master_key.len > 0 && constant_time_eq(presented, master_key) {
+		return true
+	}
+	req_scope := substrate.required_scope_for_route(req.method.str(), path)
+	return h.scoped_auth.authorize(presented, req_scope)
+}
+
+// check_scoped_auth enforces opt-in scoped API keys (read / inference / admin) when
+// Handler.scoped_auth is configured. Has zero impact when scoped_auth is empty.
+fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.Status, string) {
+	norm_path := if path.len > 1 { path.trim_right('/') } else { path }
+	if req.method != .options && norm_path == '/metrics' && h.token_store.metrics_token_hash.len > 0 {
+		presented := extract_presented_api_key(req)
+		if !h.token_store.verify_metrics_token(presented) {
+			return false, .unauthorized, 'unauthorized'
+		}
+		return true, .ok, ''
+	}
+	if req.method == .options || norm_path == '/health' || norm_path == '/ping'
+		|| norm_path == '/ready' || norm_path == '/health/ready' {
+		return true, .ok, ''
+	}
+	if !h.scoped_auth.is_configured() {
+		if h.check_auth(req, path) {
+			return true, .ok, ''
+		}
+		return false, .unauthorized, 'unauthorized'
+	}
+	if req.method == .get && (norm_path == '/admin' || norm_path == '/admin/app.js') {
+		return true, .ok, ''
+	}
+	if (req.method == .get || req.method == .head) && norm_path == '/favicon.ico' {
+		return true, .ok, ''
+	}
+	presented := extract_presented_api_key(req)
+	if presented.len == 0 {
+		return false, .unauthorized, 'unauthorized'
+	}
+	master_key := h.active_api_key()
+	if master_key.len > 0 && constant_time_eq(presented, master_key) {
+		return true, .ok, ''
+	}
+	req_scope := substrate.required_scope_for_route(req.method.str(), norm_path)
+	recognized, allowed := h.scoped_auth.authorize_status(presented, req_scope)
+	if !recognized {
+		return false, .unauthorized, 'unauthorized'
+	}
+	if !allowed {
+		return false, .forbidden, 'insufficient_scope'
+	}
+	return true, .ok, ''
+}
+
+pub fn (mut h Handler) handle(req http.Request) http.Response {
+	return h.handle_with_peer_admitted(req, '127.0.0.1', false)
+}
+
+fn (mut h Handler) handle_with_peer_admitted(req http.Request, peer_ip string, already_admitted bool) http.Response {
+	raw_path := req.url.all_before('?')
+	validate_request_path(raw_path) or {
+		return err_resp(.bad_request, err.msg(), 'invalid_request_path')
+	}
+	path := if raw_path.len > 1 { raw_path.trim_right('/') } else { raw_path }
+	if req.method == .options {
+		return cors_preflight_resp_for_req(req, path)
+	}
+	query := parse_query_params(req.url)
+	if !already_admitted {
+		if !h.check_loopback_dns_rebinding(req, path) {
+			return apply_cors_for_req(err_resp(.forbidden, 'Forbidden: non-loopback Host/Origin on loopback-bound endpoint', 'dns_rebinding_blocked'), req, path)
+		}
+		auth_ok, auth_status, auth_code := h.check_scoped_auth(req, path)
+		if !auth_ok {
+			auth_msg := if auth_status == .forbidden {
+				'Forbidden: insufficient API key scope'
+			} else {
+				'Unauthorized'
+			}
+			return apply_cors_for_req(err_resp(auth_status, auth_msg, auth_code), req, path)
+		}
+		if path != '/health' && !rate_limit_allow_client(request_client_key_trusted(req, peer_ip, h.trusted_proxies)) {
+			return apply_cors_for_req(err_resp(.too_many_requests, 'Rate limit exceeded', 'rate_limit_exceeded'), req, path)
+		}
+	}
+	mut acquired_tenant_key := ''
+	if h.tenant_quotas.tenants.len > 0 && path != '/health' && path != '/ping'
+		&& path != '/ready' && path != '/health/ready' && path != '/favicon.ico' {
+		presented := extract_presented_api_key(req)
+		if presented.len == 0 {
+			return apply_cors_for_req(err_resp(.unauthorized, 'Tenant API key required', 'missing_api_key'), req, path)
+		}
+		dec := h.tenant_quotas.authenticate_and_acquire_at(presented, '', i64(time.sys_mono_now()))
+		if !dec.allowed {
+			return apply_cors_for_req(err_resp(dec.status, 'Tenant quota or authentication rejected', dec.error_code), req, path)
+		}
+		acquired_tenant_key = presented
+	}
+	defer {
+		if acquired_tenant_key.len > 0 {
+			h.tenant_quotas.release_slot(acquired_tenant_key)
+		}
+	}
+	mut lane_res := LaneAdmissionReservation{
+		released: true
+	}
+	if h.lane_admission != unsafe { nil }
+		&& path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
+			'/v1/decisions'] {
+		if res := h.lane_admission.admit('inference', 1) {
+			lane_res = res
+			if lane_res.outcome == .shed_enforced {
+				return apply_cors_for_req(err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), req, path)
+			}
+		}
+	}
+	defer {
+		if h.lane_admission != unsafe { nil } && !lane_res.released {
+			h.lane_admission.release(mut lane_res)
+		}
+	}
+	mut p3_st := p3_compat_state()
+	if sup_resp := p3_st.check_supervisor_inference_gate(path) {
+		p3_st.record_live_request(req.method.str(), path, sup_resp.status_code, 0.0)
+		return apply_cors_for_req(sup_resp, req, path)
+	}
+	t0 := time.sys_mono_now()
+	req_id := resolve_request_id(req)
+	resp := apply_request_id_header(apply_cors_for_req(h.handle_route(req, path, query), req, path), req_id)
+	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
+	p3_st.record_live_request(req.method.str(), path, resp.status_code, elapsed_ms)
+	h.api_monitor_mu.@lock()
+	h.api_monitor.record(substrate.ApiMonitorRecord{
+		request_id: req_id
+		method:     req.method.str()
+		path:       path
+		status:     resp.status_code
+		latency_ms: elapsed_ms
+		ts_unix:    time.now().unix()
+	})
+	h.api_monitor_mu.unlock()
+	return log_http_completion(req, path, req_id, resp, t0)
+}
+
+fn is_loopback_host(host_raw string) bool {
+	mut h := host_raw.trim_space().to_lower()
+	if h.len == 0 {
+		return false
+	}
+	if h.starts_with('http://') {
+		h = h[7..]
+	} else if h.starts_with('https://') {
+		h = h[8..]
+	}
+	if slash := h.index('/') {
+		h = h[..slash]
+	}
+	if h.starts_with('[') {
+		if rb := h.index(']') {
+			h = h[1..rb]
+		}
+	} else if colon := h.index(':') {
+		h = h[..colon]
+	}
+	if h == '::ffff:127.0.0.1' {
+		h = '127.0.0.1'
+	}
+	return h == 'localhost' || h == '127.0.0.1' || h == '::1' || h.ends_with('.localhost')
+}
+
+fn (h &Handler) check_loopback_dns_rebinding(req http.Request, _path string) bool {
+	mut bind_host := h.opts.host.trim_space().to_lower()
+	if bind_host == '::ffff:127.0.0.1' {
+		bind_host = '127.0.0.1'
+	}
+	is_loopback_bind := bind_host == '127.0.0.1' || bind_host == 'localhost' || bind_host == '::1'
+	if !is_loopback_bind {
+		return true
+	}
+	if host_hdr := req.header.get(.host) {
+		if !is_loopback_host(host_hdr) {
+			return false
+		}
+	} else if req.version == .v1_1 {
+		return false
+	}
+	if orig_hdr := req.header.get(.origin) {
+		if !is_loopback_host(orig_hdr) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (mut h Handler) handle_route(req http.Request, path string, query map[string]string) http.Response {
+	match path {
+		'/ping' {
+			return h.handle_ping(req)
+		}
+		'/ready', '/health/ready' {
+			return h.handle_health_readiness(req)
+		}
+		'/v1/consensus/select' {
+			return h.handle_consensus_select(req)
+		}
+		'/health' {
+			if (h.active_api_key().len > 0 && !h.has_valid_api_key(req))
+				|| (h.scoped_auth.is_configured() && !h.has_valid_scoped_or_master_key(req, '/health')) {
+				return json_resp(.ok, '{"status":"ok"}')
+			}
+			cfg := h.cfg_store.snapshot()
+			h.metrics.mu.@lock()
+			active := h.metrics.active_jobs
+			h_req_tot := h.metrics.requests_total
+			h_hook_acc := h.metrics.hook_accepted_draft
+			h_hook_prop := h.metrics.hook_proposed_draft
+			h_df_drafts := h.metrics.dflash_drafts_total
+			h_df_ctx := h.metrics.dflash_ctx_kv_appends_total
+			h.metrics.mu.unlock()
+			h_tel := h.get_telemetry_snapshot()
+			h_sched_m := h_tel.sched_m
+			h_alarms := h.collect_wiring_alarms(cfg, h_sched_m, h_req_tot,
+				h_hook_acc + h_sched_m.acc_a, h_hook_prop + h_sched_m.acc_w, h_df_drafts,
+				h_df_ctx, h_tel.eager_fallback)
+			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
+			mut caps := ['"chat_completions"', '"completions"', '"responses"', '"anthropic_messages"',
+				'"streaming_sse"', '"prompt_progress"', '"prompt_logprobs"', '"timings"',
+				'"tool_calling"', '"structured_outputs"', '"ollama_discovery"', '"loopcd_override"']
+			if has_vision {
+				caps << '"vision"'
+			}
+			if image_engine_is_active() {
+				caps << '"image_gen"'
+			}
+			return json_resp(.ok, '{"status":"ok","served_name":${jstr(cfg.served_name)},"epoch":${cfg.epoch},"active_jobs":${active},"sched_owner":"${h.owner_mode.mode_str()}","wiring_alarms_total":${h_alarms.len},"wiring_alarms":${wiring_alarms_json(h_alarms)},"image_engine":${image_engine_health_json()},"capabilities":[${caps.join(',')}]}')
+		}
+		'/' {
+			return h.handle_ollama_root(req)
+		}
+		'/api/version' {
+			return h.handle_ollama_version(req)
+		}
+		'/api/status' {
+			return h.handle_ollama_status(req)
+		}
+		'/api/tags' {
+			return h.handle_ollama_tags(req)
+		}
+		'/api/ps' {
+			return h.handle_ollama_ps(req)
+		}
+		'/api/show' {
+			return h.handle_ollama_show(req)
+		}
+		'/v1/model' {
+			cfg := h.cfg_store.snapshot()
+			return json_resp(.ok, '{"id":${jstr(cfg.served_name)},"object":"model","owned_by":"engine-synthesis","parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"vram_reserve_gib":${cfg.vram_reserve_gib:.2f},"cache_mode":${jstr(h.opts.cache_mode)},"page_size":${cfg.page_size},"chunk_size":${cfg.chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}}')
+		}
+		'/v1/models' {
+			cfg := h.cfg_store.snapshot()
+			created := time.now().unix()
+			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
+			s1_models := system_one_models_catalog_json_with_vision(cfg, has_vision)
+			return json_resp(.ok, '{"object":"list","data":[{"id":${jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len},"parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"cache_mode":${jstr(h.opts.cache_mode)},"loop_passes":${cfg.loop_passes},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens}}}],"models":${s1_models}}')
+		}
+		'/v1/chat/completions' {
+			return h.handle_chat_completions(req)
+		}
+		'/v1/completions' {
+			return h.handle_completions(req)
+		}
+		'/v1/responses' {
+			return h.handle_responses(req)
+		}
+		'/v1/responses/input_tokens' {
+			return h.handle_responses_input_tokens(req)
+		}
+		'/v1/responses/compact' {
+			return h.handle_responses_compact(req)
+		}
+		'/v1/messages', '/v1/v1/messages' {
+			return h.handle_anthropic_messages(req)
+		}
+		'/v1/messages/count_tokens', '/v1/v1/messages/count_tokens' {
+			return h.handle_anthropic_count_tokens(req)
+		}
+		'/v1/embeddings' {
+			return h.handle_embeddings(req)
+		}
+		'/v1/rerank' {
+			return h.handle_rerank(req)
+		}
+		'/v1/systemone', '/evaluate' {
+			return h.handle_system_one(req)
+		}
+		'/api/system-one/config' {
+			return h.handle_system_one_config(req)
+		}
+		'/v1/decisions' {
+			return h.handle_openai_decisions(req)
+		}
+		'/tokenize', '/v1/tokenize' {
+			return h.handle_tokenize(req)
+		}
+		'/detokenize', '/v1/detokenize' {
+			return h.handle_detokenize(req)
+		}
+		'/apply-template', '/v1/apply-template' {
+			return h.handle_apply_template(req)
+		}
+		'/props', '/v1/status' {
+			return h.handle_props_status(req)
+		}
+		'/v1/snapshots' {
+			return h.handle_snapshots(req, query)
+		}
+		'/v1/kv/export' {
+			return h.handle_kv_export(req)
+		}
+		'/v1/kv/import' {
+			return h.handle_kv_import(req)
+		}
+		'/v1/kv/pivot' {
+			return h.handle_kv_pivot(req)
+		}
+		'/v1/telemetry' {
+			return h.handle_telemetry(req)
+		}
+		'/v1/prewarm' {
+			return h.handle_prewarm(req)
+		}
+		'/api/expert-heat' {
+			if req.method != .get {
+				return err_resp(.method_not_allowed, 'GET required on /api/expert-heat', 'method_not_allowed')
+			}
+			body := if h.expert_heat != unsafe { nil } {
+				h.expert_heat.to_json(16)
+			} else {
+				'{"num_layers":0,"num_experts":0,"total_routes":0,"top_experts":[],"layer_entropy":[]}'
+			}
+			return json_resp(.ok, body)
+		}
+		'/debug/kernel-coverage' {
+			if req.method != .get {
+				return err_resp(.method_not_allowed, 'GET required on /debug/kernel-coverage', 'method_not_allowed')
+			}
+			base_body := if h.kernel_watchdog != unsafe { nil } {
+				h.kernel_watchdog.to_json()
+			} else {
+				'{"status":"ok","graph_hits":0,"graph_misses":0,"graph_hit_rate":0.0000,"eager_fallbacks":0,"vision_calls":0,"disk_restores":0,"faulted_jobs":0}'
+			}
+			h.metrics.mu.@lock()
+			sf := h.metrics.step_fwd_us
+			sc := h.metrics.step_commit_us
+			sa := h.metrics.step_aux_us
+			sd := h.metrics.step_draft_us
+			h.metrics.mu.unlock()
+			flags_json := '"kernel_flags":{"deterministic":${cuda.get_deterministic_mode()},"moe_ballot_verify":${cuda.get_moe_ballot_verify_enabled() != 0},"moe_lda":${cuda.get_moe_lda_enabled() != 0},"nvfp4_4over6":${cuda.get_nvfp4_4over6_enabled() != 0},"prefill_nvfp4":${cuda.get_prefill_nvfp4_enabled() != 0}},"step_us":{"fwd":${sf:.1f},"commit":${sc:.1f},"aux":${sa:.1f},"draft":${sd:.1f}}'
+			body := if base_body.ends_with('}') {
+				'${base_body[..base_body.len - 1]},${flags_json}}'
+			} else {
+				base_body
+			}
+			return json_resp(.ok, body)
+		}
+		'/mcp' {
+			return h.handle_mcp(req)
+		}
+		'/v1/ws/prefill' {
+			ws_out := handle_ws_prefill_message(mut h, req.data)
+			if ws_out.contains('"error"') {
+				return json_resp(.bad_request, ws_out)
+			}
+			return json_resp(.ok, ws_out)
+		}
+		'/slots' {
+			return h.handle_slots_list(req)
+		}
+		'/sleep' {
+			return h.handle_sleep(req)
+		}
+		'/wake' {
+			return h.handle_wake(req)
+		}
+		'/compact', '/v1/compact' {
+			return h.handle_compact_continuation(req)
+		}
+		'/v1/cache/peek' {
+			return h.handle_cache_peek(req)
+		}
+		'/v1/cache/release' {
+			return h.handle_cache_release(req)
+		}
+		'/v1/cache/clear' {
+			return h.handle_cache_clear(req)
+		}
+		'/v1/admin/hibernate' {
+			return h.handle_admin_hibernate(req)
+		}
+		'/v1/cache/memory' {
+			return h.handle_cache_memory(req)
+		}
+		'/v1/replica/identity' {
+			return h.handle_replica_identity_v2(req)
+		}
+		'/admin/knobs', '/knobs', '/v1/knobs' {
+			if req.method == .post {
+				m := decode_json_object(req.data) or {
+					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+				}
+				mut updates := map[string]string{}
+				for k, v in m {
+					updates[k] = v.str()
+				}
+				ep := h.apply_knobs_and_sync(updates) or {
+					return knob_err_resp('${err}')
+				}
+				return json_resp(.ok, '{"ok":true,"epoch":${ep}}')
+			}
+			cfg := h.cfg_store.snapshot()
+			return json_resp(.ok, cfg.knobs_json(true))
+		}
+		'/admin/reallocate' {
+			if req.method != .post {
+				return err_resp(.method_not_allowed, 'POST required on /admin/reallocate', 'method_not_allowed')
+			}
+			m := decode_json_object(req.data) or {
+				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+			}
+			mut req_batch := if v := m['max_batch_size'] { v.int() } else { 0 }
+			req_seq := if v := m['max_seq_len'] { v.int() } else { 0 }
+			req_total_kv := if v := m['total_kv_tokens'] { v.i64() } else { i64(-1) }
+			has_reserve := 'vram_reserve_gib' in m
+			req_reserve := if v := m['vram_reserve_gib'] { v.f64() } else { -1.0 }
+			// Drain active requests (up to 5s) via drain_ch notification (no sleep poll).
+			deadline := time.sys_mono_now() + 5_000_000_000
+			for {
+				h.metrics.mu.@lock()
+				active := h.metrics.active_jobs
+				h.metrics.mu.unlock()
+				if active == 0 {
+					break
+				}
+				rem_ns := deadline - time.sys_mono_now()
+				if rem_ns <= 0 {
+					return err_resp(.conflict, 'Active requests did not drain within 5s (${active} active)', 'busy')
+				}
+				select {
+					_ := <-h.drain_ch {
+					}
+					time.Duration(rem_ns) {
+						h.metrics.mu.@lock()
+						still_active := h.metrics.active_jobs
+						h.metrics.mu.unlock()
+						if still_active > 0 {
+							return err_resp(.conflict, 'Active requests did not drain within 5s (${still_active} active)', 'busy')
+						}
+						break
+					}
+				}
+			}
+			mut resp := http.Response{}
+			mut resp_ptr := &resp
+			mut cs_ref := h.cfg_store
+			mut mdl_ref := h.opts.model
+			mut pt_ref := h.pt
+			mut sched_ref := h.sched
+			mut metrics_ref := h.metrics
+			h.run_serialized(fn [mut cs_ref, mut mdl_ref, mut pt_ref, mut sched_ref, mut metrics_ref, has_reserve, req_reserve, req_batch, req_seq, req_total_kv, mut resp_ptr] () {
+				metrics_ref.mu.@lock()
+				recheck := metrics_ref.active_jobs
+				metrics_ref.mu.unlock()
+				if recheck != 0 {
+					unsafe {
+						*resp_ptr = err_resp(.conflict, 'Active requests did not drain (${recheck} active)', 'busy')
+					}
+					return
+				}
+				prev_cfg := cs_ref.snapshot()
+				mut eff_batch := req_batch
+				if has_reserve {
+					_ = cs_ref.set_vram_reserve_gib(req_reserve) or {
+						unsafe {
+							*resp_ptr = knob_err_resp('${err}')
+						}
+						return
+					}
+					if eff_batch <= 0 && mdl_ref != unsafe { nil } {
+						cur_snap := cs_ref.snapshot()
+						kv_for_calc := if req_total_kv > 0 {
+							req_total_kv
+						} else {
+							config.total_context_tokens(cur_snap)
+						}
+						eff_batch = mdl_ref.dynamic_slots_for_reserve(req_reserve, kv_for_calc)
+					}
+				}
+				next_cfg := cs_ref.reallocate_capacity(eff_batch, req_seq, req_total_kv) or {
+					cs_ref.restore_snapshot(prev_cfg)
+					unsafe {
+						*resp_ptr = knob_err_resp('${err}')
+					}
+					return
+				}
+				mut reallocated_gpu := false
+				if mdl_ref != unsafe { nil } {
+					cuda.stream_synchronize(mdl_ref.streams.compute)
+					mdl_ref.reallocate_kv_gdn_arenas(next_cfg.max_batch_size, next_cfg.max_seq_len,
+						next_cfg.total_kv_tokens) or {
+						cs_ref.restore_snapshot(prev_cfg)
+						unsafe {
+							*resp_ptr = err_resp(.internal_server_error, 'GPU arena reallocation failed: ${err}', 'reallocate_failed')
+						}
+						return
+					}
+					mdl_ref.cfg = next_cfg
+					reallocated_gpu = true
+				}
+				eff_kv := config.total_context_tokens(next_cfg)
+				if pt_ref != unsafe { nil } {
+					ps := if pt_ref.page_size > 0 { pt_ref.page_size } else { 256 }
+					new_pages := int((eff_kv + i64(ps) - 1) / i64(ps))
+					pt_ref.reset(new_pages)
+				}
+				sched_ref.reset_radix_cache()
+				unsafe {
+					*resp_ptr = json_resp(.ok, '{"ok":true,"reallocated_gpu":${reallocated_gpu},"epoch":${next_cfg.epoch},"max_batch_size":${next_cfg.max_batch_size},"max_seq_len":${next_cfg.max_seq_len},"total_kv_tokens":${next_cfg.total_kv_tokens},"vram_reserve_gib":${next_cfg.vram_reserve_gib:.2f},"effective_kv_tokens":${eff_kv}}')
+				}
+			})
+			return resp
+		}
+		'/admin/loop_count', '/loop_count' {
+			if req.method == .post {
+				m := decode_json_object(req.data) or {
+					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+				}
+				n := (m['loop_count'] or { m['loop_passes'] or { json2.Any(1) } }).str()
+				ep := h.cfg_store.set_knob('loop_passes', n) or {
+					return knob_err_resp('${err}')
+				}
+				next_cfg := h.cfg_store.snapshot()
+				mut mdl_ref := h.opts.model
+				h.run_serialized(fn [next_cfg, mut mdl_ref] () {
+					if mdl_ref != unsafe { nil } {
+						mdl_ref.cfg = next_cfg
+					}
+				})
+				return json_resp(.ok, '{"ok":true,"loop_passes":${next_cfg.loop_passes},"epoch":${ep}}')
+			}
+			return json_resp(.ok, '{"loop_passes":${h.cfg_store.snapshot().loop_passes}}')
+		}
+		'/admin/benchmark' {
+			if req.method != .get {
+				return err_resp(.method_not_allowed, 'GET required on /admin/benchmark', 'method_not_allowed')
+			}
+			cfg := h.cfg_store.snapshot()
+			h.metrics.mu.@lock()
+			req_tot := h.metrics.requests_total
+			prompt_tot := h.metrics.prompt_tokens_total
+			comp_tot := h.metrics.completion_tokens_total
+			ttft_sum := h.metrics.ttft_ms_sum
+			ttft_n := h.metrics.ttft_samples
+			dec_sum := h.metrics.decode_ms_sum
+			lp_tok := h.metrics.last_prefill_tokens
+			lp_ms := h.metrics.last_prefill_ms
+			lp_tps := h.metrics.last_prefill_tps
+			ld_tok := h.metrics.last_decode_tokens
+			ld_ms := h.metrics.last_decode_ms
+			ld_tps := h.metrics.last_decode_tps
+			l_ttft := h.metrics.last_ttft_ms
+			tpl_ff_chunks := h.metrics.tpl_ff_chunks
+			tpl_ff_toks := h.metrics.tpl_ff_tokens
+			b_hook_acc := h.metrics.hook_accepted_draft
+			b_hook_prop := h.metrics.hook_proposed_draft
+			b_df_drafts := h.metrics.dflash_drafts_total
+			b_df_ctx := h.metrics.dflash_ctx_kv_appends_total
+			h.metrics.mu.unlock()
+			b_tel := h.get_telemetry_snapshot()
+			sched_m := b_tel.sched_m
+			sb := b_tel.stage_breakdown
+			stage_profiling_enabled := if h.opts.model != unsafe { nil } {
+				sb.enabled
+			} else {
+				cfg.profile_stages
+			}
+			disk_bytes := b_tel.disk_bytes
+			radix_hits := sched_m.radix_prefix_hits
+			radix_toks := sched_m.radix_prefix_tokens
+			radix_pages := sched_m.radix_cached_pages
+			avg_ttft := if ttft_n > 0 {
+				ttft_sum / f64(ttft_n)
+			} else if l_ttft > 0.0 {
+				l_ttft
+			} else {
+				0.0
+			}
+			avg_dec_tps := if dec_sum > 0.0 {
+				f64(comp_tot) / (dec_sum / 1000.0)
+			} else if ld_tps > 0.0 {
+				ld_tps
+			} else {
+				0.0
+			}
+			eff_kv := config.total_context_tokens(cfg)
+			b_alarms := h.collect_wiring_alarms(cfg, sched_m, req_tot,
+				b_hook_acc + sched_m.acc_a, b_hook_prop + sched_m.acc_w, b_df_drafts, b_df_ctx,
+				b_tel.eager_fallback)
+			return json_resp(.ok, '{"epoch":${cfg.epoch},"requests_total":${req_tot},"prompt_tokens_total":${prompt_tot},"completion_tokens_total":${comp_tot},"avg_ttft_ms":${avg_ttft:.3f},"avg_decode_tps":${avg_dec_tps:.3f},"last_prefill_tokens":${lp_tok},"last_prefill_ms":${lp_ms:.3f},"last_prefill_tps":${lp_tps:.3f},"last_decode_tokens":${ld_tok},"last_decode_ms":${ld_ms:.3f},"last_decode_tps":${ld_tps:.3f},"last_ttft_ms":${l_ttft:.3f},"radix_prefix_hits":${radix_hits},"radix_prefix_tokens":${radix_toks},"radix_cached_pages":${radix_pages},"prefix_ram_pages":${sched_m.prefix_ram_pages},"prefix_disk_pages":${sched_m.prefix_disk_pages},"prefix_ram_hits":${sched_m.prefix_ram_hits},"prefix_disk_hits":${sched_m.prefix_disk_hits},"disk_tier_bytes":${disk_bytes},"sysmem_kv_mb":${cfg.sysmem_kv_mb},"sysmem_recurrent_mb":${cfg.sysmem_recurrent_mb},"disk_cache_mb":${cfg.disk_cache_mb},"tpl_ff_chunks":${tpl_ff_chunks},"tpl_ff_tokens":${tpl_ff_toks},"photon_enabled":${cfg.photon_enabled},"draft_tokens":${cfg.draft_tokens},"ev_draft_enabled":${cfg.ev_draft_enabled},"total_kv_tokens":${eff_kv},"dflash_drafts_total":${b_df_drafts},"dflash_ctx_kv_appends_total":${b_df_ctx},"wiring_alarms_total":${b_alarms.len},"wiring_alarms":${wiring_alarms_json(b_alarms)},"profile_stages":${cfg.profile_stages},"stage_profiling_enabled":${stage_profiling_enabled},"stages":{"ple_ms":${sb.ple_ms:.3f},"gr_mix_ms":${sb.gr_mix_ms:.3f},"gdn_proj_ms":${sb.gdn_proj_ms:.3f},"gdn_recur_ms":${sb.gdn_recur_ms:.3f},"qsa_proj_ms":${sb.qsa_proj_ms:.3f},"qsa_attn_ms":${sb.qsa_attn_ms:.3f},"moe_route_ms":${sb.moe_route_ms:.3f},"moe_experts_ms":${sb.moe_experts_ms:.3f},"shared_expert_ms":${sb.shared_expert_ms:.3f},"lm_head_sample_ms":${sb.lm_head_sample_ms:.3f}}}')
+		}
+		'/metrics' {
+			return h.handle_metrics_with_image(req, query)
+		}
+		'/favicon.ico' {
+			if req.method == .get || req.method == .head {
+				mut hdr := http.new_header()
+				hdr.set(.cache_control, 'public, max-age=86400')
+				return http.new_response(
+					status: .no_content
+					header: hdr
+					body:   ''
+				)
+			}
+			return err_resp(.method_not_allowed, 'method not allowed on /favicon.ico', 'method_not_allowed')
+		}
+		'/admin' {
+			if req.method == .get {
+				mut r := text_resp(.ok, 'text/html; charset=utf-8', admin_html())
+				r.header.set(.cache_control, 'no-cache, no-store, must-revalidate')
+				return r
+			}
+			return err_resp(.method_not_allowed, 'method not allowed on /admin', 'method_not_allowed')
+		}
+		'/admin/app.js' {
+			if req.method == .get {
+				mut r := text_resp(.ok, 'application/javascript; charset=utf-8', admin_js())
+				r.header.set(.cache_control, 'no-cache, no-store, must-revalidate')
+				return r
+			}
+			return err_resp(.method_not_allowed, 'method not allowed on /admin/app.js', 'method_not_allowed')
+		}
+		'/admin/hosts' {
+			if req.method != .get {
+				return err_resp(.method_not_allowed, 'GET required on /admin/hosts', 'method_not_allowed')
+			}
+			cfg := h.cfg_store.snapshot()
+			return json_resp(.ok, parse_cluster_hosts_json(cfg.cluster_hosts))
+		}
+		else {
+			if path.starts_with('/v1/models/') {
+				want_id := path['/v1/models/'.len..].trim_space()
+				if req.method != .get {
+					return err_resp(.method_not_allowed, 'GET required on /v1/models/{id}', 'method_not_allowed')
+				}
+				cfg := h.cfg_store.snapshot()
+				if want_id.len > 0 && want_id == cfg.served_name {
+					created := time.now().unix()
+					return json_resp(.ok, '{"id":${jstr(cfg.served_name)},"object":"model","created":${created},"owned_by":"engine-synthesis","max_model_len":${cfg.max_seq_len}}')
+				}
+				return err_resp(.not_found, 'Model `${want_id}` not found', 'model_not_found')
+			}
+			if path.starts_with('/v1/cache/run/') {
+				return h.handle_cache_run(req, path.all_after('/v1/cache/run/'))
+			}
+			if path.starts_with('/slots/') {
+				slot_id_str := path.all_after('/slots/')
+				if slot_id_str.len > 0 && !slot_id_str.contains('/') {
+					return h.handle_slots_action(req, slot_id_str, query)
+				}
+			}
+			if path.all_after('/v1/responses/') != path && path.starts_with('/v1/responses/') {
+				id := path.all_after('/v1/responses/')
+				if req.method == .get {
+					return h.handle_get_response(req, id)
+				}
+				if req.method == .delete {
+					return h.handle_delete_response(req, id)
+				}
+				return responses_err(.method_not_allowed, 'Only GET and DELETE are defined for /v1/responses/{{id}}.', 'invalid_request_error', '', 'method_not_allowed')
+			}
+			if img_resp := h.try_handle_image_route(req, path, query) {
+				return img_resp
+			}
+			if p3_resp := h.try_handle_p3_route(req, path, query) {
+				return p3_resp
+			}
+			return err_resp(.not_found, 'Unknown endpoint ${path}', 'not_found')
+		}
+	}
+}
+
+fn (mut h Handler) apply_knobs_and_sync(updates map[string]string) !u64 {
+	ep := h.cfg_store.update_knobs(updates)!
+	next_cfg := h.cfg_store.snapshot()
+	mut mdl_ref := h.opts.model
+	h.run_serialized(fn [next_cfg, mut mdl_ref] () {
+		cuda.set_moe_ballot_verify_enabled(if next_cfg.moe_ballot_verify_enabled {
+			1
+		} else {
+			0
+		})
+		cuda.set_nvfp4_4over6_enabled(if next_cfg.nvfp4_4over6_enabled {
+			1
+		} else {
+			0
+		})
+		cuda.set_moe_lda_enabled(if next_cfg.moe_lda_enabled { 1 } else { 0 })
+		cuda.set_pdl_enabled(if next_cfg.pdl_enabled { 1 } else { 0 })
+		if mdl_ref != unsafe { nil } {
+			// Always synchronize compute stream BEFORE destroying ANY CUDA graph,
+			// and invalidate both graph_runner and mtp_head.step_graph on knob change.
+			cuda.stream_synchronize(mdl_ref.streams.compute)
+			mdl_ref.cfg = next_cfg
+			mdl_ref.graph_runner.invalidate_captured()
+			if mdl_ref.mtp_head.step_graph != unsafe { nil }
+				|| mdl_ref.mtp_head.step_exec != unsafe { nil } {
+				cuda.graph_destroy_pair(mdl_ref.mtp_head.step_graph, mdl_ref.mtp_head.step_exec)
+				mdl_ref.mtp_head.step_graph = unsafe { nil }
+				mdl_ref.mtp_head.step_exec = unsafe { nil }
+				mdl_ref.mtp_head.step_graph_captured = false
+			}
+		}
+	})
+	h.refresh_telemetry_snapshot()
+	return ep
+}
+
+fn parse_cluster_hosts_json(raw string) string {
+	trimmed := raw.trim_space()
+	if trimmed.len == 0 {
+		return '{"hosts":[]}'
+	}
+	mut items := []string{}
+	for part in trimmed.split(',') {
+		p := part.trim_space()
+		if p.len == 0 || p.contains('\r') || p.contains('\n') {
+			continue
+		}
+		mut label := ''
+		mut url := ''
+		if p.contains('=') {
+			label = p.all_before('=').trim_space()
+			url = p.all_after('=').trim_space()
+		} else {
+			url = p
+			label = p.all_after('://').all_before('/')
+		}
+		low := url.to_lower()
+		if !(low.starts_with('http://') || low.starts_with('https://')) {
+			continue
+		}
+		if url.contains('\r') || url.contains('\n') || url.contains(' ') || label.contains('\r') || label.contains('\n') {
+			continue
+		}
+		if label.len == 0 {
+			label = url
+		}
+		items << '{"label":${jstr(label)},"url":${jstr(url)}}'
+	}
+	return '{"hosts":[${items.join(',')}]}'
+}

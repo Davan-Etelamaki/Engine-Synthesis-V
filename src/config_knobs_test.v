@@ -1,3 +1,6 @@
+// Scope: Server-level config validation, admin knob hot-apply, and snapshot propagation.
+// Targets: ConfigStore, validate_config, launcher parity defaults, and GET/POST /admin/knobs contracts.
+// Invariants: invalid page sizes rejected, write-only fields redacted, and hot changes propagate atomically.
 module main
 
 import cognition
@@ -161,7 +164,7 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	assert ra_snap.prefill_nvfp4_enabled == true
 	assert ra_snap.moe_spec_budget == 0
 	assert ra_snap.spec_tree_enabled == false
-	assert ra_snap.triangle_mix_start_qsa == 6
+	assert ra_snap.triangle_mix_start_qsa == 0
 	assert ra_snap.uniprefill_keep_ratio == f32(1.0)
 
 	r_rb := h.handle(http.Request{
@@ -216,9 +219,9 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	// Wave R-C knobs: defaults, hot-apply, snapshot propagation, and GET reflection.
 	assert rb_snap.lm_head_screen_enabled == true
 	assert rb_snap.draft_lm_32k_enabled == true
-	assert rb_snap.gdn_state_int8 == true
+	assert rb_snap.gdn_state_int8 == false
 	assert rb_snap.moe_ballot_verify_enabled == false
-	assert rb_snap.photon_enabled == true
+	assert rb_snap.photon_enabled == false
 	assert rb_snap.spec_adapt_k == true
 	assert rb_snap.aux_stream_overlap == true
 
@@ -226,13 +229,13 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 		method: .post
 		url:    '/admin/knobs'
 		header: auth
-		data:   '{"lm_head_screen_enabled":false,"draft_lm_32k_enabled":false,"gdn_state_int8":false,"moe_ballot_verify_enabled":true,"spec_adapt_k":false,"aux_stream_overlap":false}'
+		data:   '{"lm_head_screen_enabled":false,"draft_lm_32k_enabled":false,"gdn_state_int8":true,"moe_ballot_verify_enabled":true,"spec_adapt_k":false,"aux_stream_overlap":false}'
 	})
 	assert r_rc.status_code == 200
 	rc_snap := cs.snapshot()
 	assert rc_snap.lm_head_screen_enabled == false
 	assert rc_snap.draft_lm_32k_enabled == false
-	assert rc_snap.gdn_state_int8 == false
+	assert rc_snap.gdn_state_int8 == true
 	assert rc_snap.moe_ballot_verify_enabled == true
 	assert rc_snap.spec_adapt_k == false
 	assert rc_snap.aux_stream_overlap == false
@@ -245,10 +248,79 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	assert r_rc_get.status_code == 200
 	assert r_rc_get.body.contains('"lm_head_screen_enabled":false')
 	assert r_rc_get.body.contains('"draft_lm_32k_enabled":false')
-	assert r_rc_get.body.contains('"gdn_state_int8":false')
+	assert r_rc_get.body.contains('"gdn_state_int8":true')
 	assert r_rc_get.body.contains('"moe_ballot_verify_enabled":true')
 	assert r_rc_get.body.contains('"spec_adapt_k":false')
 	assert r_rc_get.body.contains('"aux_stream_overlap":false')
+
+	// Pass 42 live-configurable toggles (zero hardcoded switches): defaults, hot-apply, and GET reflection.
+	assert rc_snap.batch_spec_enabled == false
+	assert rc_snap.spec_leviathan_enabled == true
+	assert rc_snap.batch_mr_splitkv_enabled == true
+	assert rc_snap.batch_homogeneous_sampler_enabled == true
+	assert rc_snap.dflash_block2_enabled == false
+	assert rc_snap.dflash_block2_thresh > f32(0.74) && rc_snap.dflash_block2_thresh < f32(0.76)
+	assert rc_snap.dflash_confidence_thresh > f32(0.04) && rc_snap.dflash_confidence_thresh < f32(0.06)
+	assert rc_snap.dflash_tree_row_cost > f32(0.02) && rc_snap.dflash_tree_row_cost < f32(0.03)
+	assert rc_snap.dflash_target_layer_offset == 0
+	assert rc_snap.time_share_short_prompt_threshold == 256
+
+	r_p42 := h.handle(http.Request{
+		method: .post
+		url:    '/admin/knobs'
+		header: auth
+		data:   '{"batch_spec_enabled":true,"spec_leviathan_enabled":false,"batch_mr_splitkv_enabled":false,"batch_homogeneous_sampler_enabled":false,"dflash_block2_enabled":true,"dflash_block2_thresh":0.60,"dflash_confidence_thresh":0.10,"dflash_tree_row_cost":0.05,"dflash_target_layer_offset":-1,"time_share_short_prompt_threshold":512}'
+	})
+	assert r_p42.status_code == 200
+	p42_snap := cs.snapshot()
+	assert p42_snap.batch_spec_enabled == true
+	assert p42_snap.spec_leviathan_enabled == false
+	assert p42_snap.batch_mr_splitkv_enabled == false
+	assert p42_snap.batch_homogeneous_sampler_enabled == false
+	assert p42_snap.dflash_block2_enabled == true
+	assert p42_snap.dflash_block2_thresh > f32(0.59) && p42_snap.dflash_block2_thresh < f32(0.61)
+	assert p42_snap.dflash_confidence_thresh > f32(0.09) && p42_snap.dflash_confidence_thresh < f32(0.11)
+	assert p42_snap.dflash_tree_row_cost > f32(0.04) && p42_snap.dflash_tree_row_cost < f32(0.06)
+	assert p42_snap.dflash_target_layer_offset == -1
+	assert p42_snap.time_share_short_prompt_threshold == 512
+
+	r_p42_get := h.handle(http.Request{
+		method: .get
+		url:    '/admin/knobs'
+		header: auth
+	})
+	assert r_p42_get.status_code == 200
+	assert r_p42_get.body.contains('"batch_spec_enabled":true')
+	assert r_p42_get.body.contains('"spec_leviathan_enabled":false')
+	assert r_p42_get.body.contains('"batch_mr_splitkv_enabled":false')
+	assert r_p42_get.body.contains('"batch_homogeneous_sampler_enabled":false')
+	assert r_p42_get.body.contains('"dflash_block2_enabled":true')
+	assert r_p42_get.body.contains('"dflash_target_layer_offset":-1')
+	assert r_p42_get.body.contains('"time_share_short_prompt_threshold":512')
+
+	// Pass 43 live knobs: dflash_pres_penalty_enabled, time_share_window_cap, time_share_decode_share.
+	assert p42_snap.dflash_pres_penalty_enabled == true
+	assert p42_snap.time_share_window_cap == 1024
+	assert p42_snap.time_share_decode_share > f32(0.69) && p42_snap.time_share_decode_share < f32(0.71)
+	r_p43 := h.handle(http.Request{
+		method: .post
+		url:    '/admin/knobs'
+		header: auth
+		data:   '{"dflash_pres_penalty_enabled":false,"time_share_window_cap":512,"time_share_decode_share":0.85}'
+	})
+	assert r_p43.status_code == 200
+	p43_snap := cs.snapshot()
+	assert p43_snap.dflash_pres_penalty_enabled == false
+	assert p43_snap.time_share_window_cap == 512
+	assert p43_snap.time_share_decode_share > f32(0.84) && p43_snap.time_share_decode_share < f32(0.86)
+	r_p43_get := h.handle(http.Request{
+		method: .get
+		url:    '/admin/knobs'
+		header: auth
+	})
+	assert r_p43_get.status_code == 200
+	assert r_p43_get.body.contains('"dflash_pres_penalty_enabled":false')
+	assert r_p43_get.body.contains('"time_share_window_cap":512')
 
 	// Wave R-D knobs: defaults (all true), hot-apply, snapshot propagation, and GET reflection.
 	assert rc_snap.nvfp4_4over6_enabled == true
@@ -257,7 +329,7 @@ fn test_admin_knobs_hot_apply_and_snapshot_propagation() {
 	assert rc_snap.hydragen_prefix_enabled == true
 	assert rc_snap.suffix_replay_enabled == true
 	assert rc_snap.xgrammar_cache_enabled == true
-	assert rc_snap.sparse_spec_enabled == true
+	assert rc_snap.sparse_spec_enabled == false
 
 	r_rd := h.handle(http.Request{
 		method: .post
@@ -327,7 +399,7 @@ fn test_prod_launcher_parity_knobs() {
 	assert cfg.log_prompt == false
 	assert cfg.log_chat_requests == false
 	assert cfg.loop_overlay_path == ''
-	assert cfg.draft_mode == 'mtp'
+	assert cfg.draft_mode == 'hybrid'
 	config.validate_config(cfg) or { assert false, 'default RuntimeConfig invalid: ${err}' }
 
 	descs := config.knob_descriptors()

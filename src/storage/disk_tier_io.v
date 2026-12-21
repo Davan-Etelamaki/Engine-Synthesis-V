@@ -1,0 +1,814 @@
+module storage
+
+import os
+
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+
+pub fn (mut dt DiskTier) put_page(phash u64, data []u8) ! {
+	dt.put_page_impl(phash, data, []u32{})!
+}
+
+pub fn (mut dt DiskTier) put_page_with_tokens(phash u64, data []u8, token_ids []u32) ! {
+	dt.put_page_impl(phash, data, token_ids)!
+}
+
+pub fn (mut dt DiskTier) write_page(phash u64, data []u8) ! {
+	dt.put_page_impl(phash, data, []u32{})!
+}
+
+fn (mut dt DiskTier) put_page_impl(phash u64, data []u8, token_ids []u32) ! {
+	dt.mu.@lock()
+	dt.access_tick++
+	if loc := dt.page_index[phash] {
+		toks := if token_ids.len > 0 { token_ids.clone() } else { loc.token_ids }
+		dt.page_index[phash] = PageLoc{
+			seg_id:      loc.seg_id
+			offset:      loc.offset
+			length:      loc.length
+			last_access: dt.access_tick
+			crc32:       loc.crc32
+			has_crc:     loc.has_crc
+			sha256_sum:  loc.sha256_sum
+			token_ids:   toks
+		}
+		dt.lru_touch_locked(phash)
+		dt.mu.unlock()
+		return
+	}
+	limit := dt.max_bytes_limit()
+	need := u64(data.len)
+	if limit > 0 {
+		if need > limit {
+			dt.mu.unlock()
+			return error('page size ${need} bytes exceeds DiskTier limit ${limit} bytes')
+		}
+		if dt.used_bytes + need > limit {
+			deficit := (dt.used_bytes + need) - limit
+			dt.evict_lru_locked(deficit)
+		}
+		// Cap physical segment disk usage by reclaiming oldest segments if fragmentation exceeds limit
+		for dt.segments.len > 0 {
+			cur_pad := align4k(dt.cur_seg_off) - dt.cur_seg_off
+			if dt.physical_bytes_locked() + cur_pad + need <= limit {
+				break
+			}
+			if !dt.evict_oldest_segment_locked() {
+				break
+			}
+		}
+		if dt.used_bytes + need > limit {
+			dt.mu.unlock()
+			return error('insufficient DiskTier space after LRU eviction')
+		}
+	}
+	mut aligned_off := align4k(dt.cur_seg_off)
+	if dt.segments.len > 0 && aligned_off + need > default_segment_max_bytes && dt.cur_seg_off > 0 {
+		dt.cur_seg_id++
+		dt.cur_seg_off = 0
+		aligned_off = 0
+	}
+	seg_id := dt.cur_seg_id
+	seg_path := dt.segment_path(seg_id)
+	fd := dt.get_or_open_fd_locked(seg_id) or {
+		dt.mu.unlock()
+		return err
+	}
+	off := aligned_off
+	use_direct := dt.use_o_direct
+	verify_sha := dt.verify_sha256
+	dt.cur_seg_off = aligned_off + need
+	dt.used_bytes += need
+	new_seg_size := dt.cur_seg_off
+	dt.upsert_segment_locked(seg_id, seg_path, new_seg_size, true)
+	dt.acquire_seg_ref_locked(seg_id)
+	dt.mu.unlock()
+
+	page_crc := if data.len > 0 { crc32c(data) } else { u32(0) }
+	page_sha := if verify_sha { sha256_bytes32(data) } else { [32]u8{} }
+	mut written := 0
+	mut fell_back_direct := false
+	if data.len > 0 {
+		if use_direct {
+			aligned_len := int(align4k(u64(data.len)))
+			abuf, acap := dt.acquire_aligned_buf(aligned_len)
+			if abuf != unsafe { nil } {
+				unsafe {
+					C.memcpy(abuf, data.data, u64(data.len))
+					if aligned_len > data.len {
+						C.memset(voidptr(u64(abuf) + u64(data.len)), 0, u64(aligned_len - data.len))
+					}
+				}
+				aw := pwrite_all(fd, abuf, aligned_len, off)
+				dt.release_aligned_buf(abuf, acap)
+				if aw == aligned_len {
+					written = data.len
+				} else {
+					fell_back_direct = true
+				}
+			} else {
+				fell_back_direct = true
+			}
+			if fell_back_direct {
+				bfd := C.open(&char(seg_path.str), C.O_RDWR | C.O_CREAT, u32(0o644))
+				if bfd >= 0 {
+					written = pwrite_all(bfd, data.data, data.len, off)
+					if written == data.len {
+						C.posix_fadvise(bfd, i64(off), i64(data.len), disk_fadv_dontneed)
+					}
+					C.close(bfd)
+				}
+			}
+		} else {
+			written = pwrite_all(fd, data.data, data.len, off)
+			if written == data.len {
+				C.posix_fadvise(fd, i64(off), i64(data.len), disk_fadv_dontneed)
+			}
+		}
+	}
+
+	dt.mu.@lock()
+	if fell_back_direct {
+		dt.use_o_direct = false
+		dt.o_direct_fallback = true
+	}
+	dt.release_seg_ref_locked(seg_id)
+	if written < data.len {
+		if dt.used_bytes >= need {
+			dt.used_bytes -= need
+		} else {
+			dt.used_bytes = 0
+		}
+		// Roll back or advance past the failed partial write region so no future write aliases it.
+		if dt.cur_seg_id == seg_id {
+			if dt.cur_seg_off == off + need {
+				dt.cur_seg_off = off
+			} else {
+				dt.cur_seg_id++
+				dt.cur_seg_off = 0
+			}
+		}
+		// Quarantine failed segment if no committed pages reference it.
+		if (dt.live_page_count[seg_id] or { 0 }) == 0 {
+			dt.cleanup_dead_segments_locked()
+		} else if dt.cur_seg_id == seg_id {
+			dt.cur_seg_id++
+			dt.cur_seg_off = 0
+		}
+		dt.mu.unlock()
+		return error('short disk page write for ${phash}: ${written}/${data.len}')
+	}
+	dt.access_tick++
+	if prev := dt.page_index[phash] {
+		dt.dec_live_page_locked(prev.seg_id)
+	}
+	dt.page_index[phash] = PageLoc{
+		seg_id:      seg_id
+		offset:      off
+		length:      data.len
+		last_access: dt.access_tick
+		crc32:       page_crc
+		has_crc:     data.len > 0
+		sha256_sum:  page_sha
+		token_ids:   token_ids.clone()
+	}
+	dt.inc_live_page_locked(seg_id)
+	dt.lru_touch_locked(phash)
+	dt.flushed_pages++
+	dt.writes++
+	mut index_snapshot := []u8{}
+	mut index_dir := ''
+	if dt.writes % disk_tier_persist_interval == 0 && dt.dir.len > 0 {
+		index_snapshot = dt.snapshot_index_bytes_locked()
+		index_dir = dt.dir
+	}
+	dt.mu.unlock()
+	if index_snapshot.len > 0 {
+		write_index_bytes_unlocked(index_dir, index_snapshot)!
+	}
+}
+
+fn (mut dt DiskTier) inc_live_page_locked(seg_id int) {
+	dt.live_page_count[seg_id] = (dt.live_page_count[seg_id] or { 0 }) + 1
+}
+
+fn (mut dt DiskTier) dec_live_page_locked(seg_id int) {
+	cur := dt.live_page_count[seg_id] or { 0 }
+	if cur > 1 {
+		dt.live_page_count[seg_id] = cur - 1
+	} else {
+		dt.live_page_count.delete(seg_id)
+	}
+}
+
+fn (mut dt DiskTier) upsert_segment_locked(seg_id int, seg_path string, size_bytes u64, dirty bool) {
+	if idx := dt.seg_idx[seg_id] {
+		if idx >= 0 && idx < dt.segments.len && dt.segments[idx].seg_id == seg_id {
+			dt.segments[idx] = DiskSegment{
+				seg_id:     seg_id
+				path:       seg_path
+				size_bytes: size_bytes
+				dirty:      dirty
+			}
+			return
+		}
+	}
+	dt.seg_idx[seg_id] = dt.segments.len
+	dt.segments << DiskSegment{
+		seg_id:     seg_id
+		path:       seg_path
+		size_bytes: size_bytes
+		dirty:      dirty
+	}
+}
+
+fn (mut dt DiskTier) purge_corrupt_segment_locked(bad_seg_id int) {
+	mut drop_hashes := []u64{}
+	for h, loc in dt.page_index {
+		if loc.seg_id == bad_seg_id {
+			drop_hashes << h
+		}
+	}
+	for h in drop_hashes {
+		if loc := dt.page_index[h] {
+			dt.page_index.delete(h)
+			dt.dec_live_page_locked(loc.seg_id)
+			dt.lru_remove_locked(h)
+			if dt.used_bytes >= u64(loc.length) {
+				dt.used_bytes -= u64(loc.length)
+			} else {
+				dt.used_bytes = 0
+			}
+		}
+	}
+	dt.corrupt_purges++
+	dt.cleanup_dead_segments_locked()
+	dt.persist_index_locked() or {
+		eprintln('[disk_tier] purge_corrupt_segment persist_index failed: ${err}')
+	}
+}
+
+pub fn (mut dt DiskTier) get_page(phash u64) ![]u8 {
+	return dt.get_page_verified(phash, []u32{})
+}
+
+pub fn (mut dt DiskTier) get_page_verified(phash u64, expected_tokens []u32) ![]u8 {
+	dt.begin_demand_read()
+	defer {
+		dt.end_demand_read()
+	}
+	dt.mu.@lock()
+	loc := dt.page_index[phash] or {
+		dt.misses++
+		dt.mu.unlock()
+		return error('page hash ${phash} not on disk tier')
+	}
+	if expected_tokens.len > 0 && loc.token_ids.len > 0
+		&& !tokens_equal_exact(loc.token_ids, expected_tokens) {
+		dt.purge_corrupt_segment_locked(loc.seg_id)
+		dt.misses++
+		dt.mu.unlock()
+		return error('DiskTier token ID mismatch for page ${phash}: segment ${loc.seg_id} purged')
+	}
+	fd := dt.seg_fds[loc.seg_id] or { -1 }
+	seg_path := dt.segment_path(loc.seg_id)
+	use_direct := dt.use_o_direct
+	verify_sha := dt.verify_sha256
+	dt.acquire_seg_ref_locked(loc.seg_id)
+	dt.mu.unlock()
+
+	buf := dt.read_fd_or_path(phash, fd, seg_path, loc, use_direct, verify_sha) or {
+		dt.mu.@lock()
+		dt.release_seg_ref_locked(loc.seg_id)
+		if err.msg().contains('mismatch') {
+			dt.purge_corrupt_segment_locked(loc.seg_id)
+		}
+		dt.misses++
+		dt.mu.unlock()
+		return err
+	}
+
+	dt.mu.@lock()
+	dt.release_seg_ref_locked(loc.seg_id)
+	if cur := dt.page_index[phash] {
+		dt.access_tick++
+		dt.page_index[phash] = PageLoc{
+			seg_id:      cur.seg_id
+			offset:      cur.offset
+			length:      cur.length
+			last_access: dt.access_tick
+			crc32:       cur.crc32
+			has_crc:     cur.has_crc
+			sha256_sum:  cur.sha256_sum
+			token_ids:   cur.token_ids
+		}
+		dt.lru_touch_locked(phash)
+	}
+	dt.hits++
+	dt.mu.unlock()
+	return buf
+}
+
+pub fn (dt &DiskTier) read_page(phash u64) ![]u8 {
+	mut mdt := unsafe { &DiskTier(dt) }
+	mdt.mu.@lock()
+	loc := mdt.page_index[phash] or {
+		mdt.mu.unlock()
+		return error('page hash ${phash} not on disk tier')
+	}
+	fd := mdt.seg_fds[loc.seg_id] or { -1 }
+	seg_path := mdt.segment_path(loc.seg_id)
+	use_direct := mdt.use_o_direct
+	verify_sha := mdt.verify_sha256
+	mdt.acquire_seg_ref_locked(loc.seg_id)
+	mdt.mu.unlock()
+
+	buf := mdt.read_fd_or_path(phash, fd, seg_path, loc, use_direct, verify_sha) or {
+		mdt.mu.@lock()
+		mdt.release_seg_ref_locked(loc.seg_id)
+		mdt.mu.unlock()
+		return err
+	}
+
+	mdt.mu.@lock()
+	mdt.release_seg_ref_locked(loc.seg_id)
+	mdt.mu.unlock()
+	return buf
+}
+
+fn (mut dt DiskTier) read_fd_or_path(phash u64, existing_fd int, seg_path string, loc PageLoc, use_o_direct bool, verify_sha256 bool) ![]u8 {
+	if loc.length <= 0 {
+		return []u8{}
+	}
+	mut fd := existing_fd
+	mut opened_tmp := false
+	if fd < 0 {
+		flags := if use_o_direct { C.O_RDONLY | disk_o_direct } else { C.O_RDONLY }
+		fd = C.open(&char(seg_path.str), flags, u32(0))
+		if fd < 0 && use_o_direct {
+			fd = C.open(&char(seg_path.str), C.O_RDONLY, u32(0))
+		}
+		if fd < 0 {
+			return error('failed to open segment ${seg_path} for page ${phash}')
+		}
+		opened_tmp = true
+	}
+	defer {
+		if opened_tmp {
+			C.close(fd)
+		}
+	}
+	mut buf := []u8{len: loc.length}
+	mut total := 0
+	if use_o_direct {
+		aligned_len := int(align4k(u64(loc.length)))
+		abuf, acap := dt.acquire_aligned_buf(aligned_len)
+		if abuf != unsafe { nil } {
+			total = pread_all(fd, abuf, aligned_len, loc.offset)
+			if total >= loc.length {
+				unsafe { C.memcpy(buf.data, abuf, u64(loc.length)) }
+			}
+			dt.release_aligned_buf(abuf, acap)
+		}
+		if total < loc.length {
+			// Fallback to buffered read if O_DIRECT read failed on alignment/FS.
+			bfd := C.open(&char(seg_path.str), C.O_RDONLY, u32(0))
+			if bfd >= 0 {
+				total = pread_all(bfd, buf.data, loc.length, loc.offset)
+				C.close(bfd)
+			}
+		}
+	} else {
+		total = pread_all(fd, buf.data, loc.length, loc.offset)
+	}
+	if total < loc.length {
+		return error('short disk page read for ${phash}: ${total}/${loc.length}')
+	}
+	if loc.has_crc || loc.crc32 != 0 {
+		got_crc := crc32c(buf)
+		if got_crc != loc.crc32 {
+			return error('CRC32C mismatch for page ${phash}: expected ${loc.crc32:08x}, got ${got_crc:08x}')
+		}
+	}
+	if verify_sha256 && loc.length > 0 {
+		if !sha256_is_nonzero(loc.sha256_sum) {
+			return error('missing SHA-256 digest for page ${phash} while verify_sha256 is enabled')
+		}
+		got_sha := sha256_bytes32(buf)
+		if !sha256_equal(got_sha, loc.sha256_sum) {
+			return error('SHA-256 mismatch for page ${phash}: segment ${loc.seg_id} corrupted')
+		}
+	}
+	return buf
+}
+
+pub fn (dt &DiskTier) has_page(phash u64) bool {
+	dt.mu.rlock()
+	defer {
+		dt.mu.runlock()
+	}
+	return phash in dt.page_index
+}
+
+pub fn (mut dt DiskTier) delete_page(phash u64) bool {
+	dt.mu.@lock()
+	defer {
+		dt.mu.unlock()
+	}
+	loc := dt.page_index[phash] or { return false }
+	dt.page_index.delete(phash)
+	dt.dec_live_page_locked(loc.seg_id)
+	dt.lru_remove_locked(phash)
+	if dt.used_bytes >= u64(loc.length) {
+		dt.used_bytes -= u64(loc.length)
+	} else {
+		dt.used_bytes = 0
+	}
+	dt.cleanup_dead_segments_locked()
+	return true
+}
+
+pub fn (mut dt DiskTier) evict_lru(target_bytes u64) int {
+	dt.mu.@lock()
+	defer {
+		dt.mu.unlock()
+	}
+	return dt.evict_lru_locked(target_bytes)
+}
+
+fn (mut dt DiskTier) evict_lru_locked(target_bytes u64) int {
+	if target_bytes == 0 || dt.page_index.len == 0 {
+		return 0
+	}
+	mut freed := u64(0)
+	mut evicted := 0
+	for freed < target_bytes && dt.lru_len > 0 {
+		oldest_hash := dt.lru_pop_head_locked()
+		if loc := dt.page_index[oldest_hash] {
+			dt.page_index.delete(oldest_hash)
+			dt.dec_live_page_locked(loc.seg_id)
+			if dt.used_bytes >= u64(loc.length) {
+				dt.used_bytes -= u64(loc.length)
+			} else {
+				dt.used_bytes = 0
+			}
+			freed += u64(loc.length)
+			evicted++
+			dt.evictions++
+		}
+	}
+	if evicted > 0 {
+		dt.cleanup_dead_segments_locked()
+	}
+	return evicted
+}
+
+fn (mut dt DiskTier) cleanup_dead_segments_locked() {
+	mut kept := []DiskSegment{cap: dt.segments.len}
+	mut new_seg_idx := map[int]int{}
+	for s in dt.segments {
+		if (dt.live_page_count[s.seg_id] or { 0 }) > 0 {
+			new_seg_idx[s.seg_id] = kept.len
+			kept << s
+		} else {
+			in_flight := dt.in_flight_reads[s.seg_id] or { 0 }
+			if fd := dt.seg_fds[s.seg_id] {
+				if fd >= 0 {
+					if in_flight > 0 {
+						dt.deferred_close_fds[s.seg_id] = fd
+					} else {
+						C.close(fd)
+					}
+				}
+				dt.seg_fds.delete(s.seg_id)
+			}
+			if in_flight > 0 {
+				dt.deferred_unlink_paths[s.seg_id] = s.path
+			} else if os.is_file(s.path) {
+				os.rm(s.path) or {}
+			}
+			if s.seg_id == dt.cur_seg_id {
+				dt.cur_seg_id++
+				dt.cur_seg_off = 0
+			}
+		}
+	}
+	dt.segments = kept
+	dt.seg_idx = new_seg_idx
+}
+
+struct DirtySegSnapshot {
+	seg_id int
+	path   string
+	fd     int
+}
+
+pub fn (mut dt DiskTier) flush_all() !int {
+	dt.mu.@lock()
+	mut dirty_segs := []DirtySegSnapshot{}
+	for s in dt.segments {
+		if s.dirty {
+			fd := dt.seg_fds[s.seg_id] or { -1 }
+			dirty_segs << DirtySegSnapshot{
+				seg_id: s.seg_id
+				path:   s.path
+				fd:     fd
+			}
+			dt.acquire_seg_ref_locked(s.seg_id)
+		}
+	}
+	index_dir := dt.dir
+	index_snapshot := if index_dir.len > 0 { dt.snapshot_index_bytes_locked() } else { []u8{} }
+	dt.mu.unlock()
+
+	// Run fsync and index write unlocked so concurrent readers/writers are not blocked.
+	mut fsync_err := ''
+	for ds in dirty_segs {
+		if ds.fd >= 0 {
+			if C.fsync(ds.fd) != 0 {
+				fsync_err = 'fsync failed on DiskTier segment ${ds.path} (errno=${C.errno})'
+				break
+			}
+		} else if os.is_file(ds.path) {
+			fd := C.open(&char(ds.path.str), C.O_RDWR, u32(0))
+			if fd < 0 {
+				fsync_err = 'failed to open DiskTier segment for fsync ${ds.path} (errno=${C.errno})'
+				break
+			}
+			fs_rc := C.fsync(fd)
+			cl_rc := C.close(fd)
+			if fs_rc != 0 {
+				fsync_err = 'fsync failed on DiskTier segment ${ds.path} (errno=${C.errno})'
+				break
+			}
+			if cl_rc != 0 {
+				fsync_err = 'close failed on DiskTier segment ${ds.path} (errno=${C.errno})'
+				break
+			}
+		}
+	}
+	if fsync_err.len == 0 && index_snapshot.len > 0 {
+		write_index_bytes_unlocked(index_dir, index_snapshot) or { fsync_err = err.msg() }
+	}
+	dt.mu.@lock()
+	for ds in dirty_segs {
+		if fsync_err.len == 0 {
+			if idx := dt.seg_idx[ds.seg_id] {
+				if idx >= 0 && idx < dt.segments.len && dt.segments[idx].seg_id == ds.seg_id {
+					s := dt.segments[idx]
+					dt.segments[idx] = DiskSegment{
+						seg_id:     s.seg_id
+						path:       s.path
+						size_bytes: s.size_bytes
+						dirty:      false
+					}
+				}
+			}
+		}
+		dt.release_seg_ref_locked(ds.seg_id)
+	}
+	if fsync_err.len == 0 {
+		dt.flushes++
+	}
+	seg_count := dt.segments.len
+	dt.mu.unlock()
+	if fsync_err.len > 0 {
+		return error(fsync_err)
+	}
+	return seg_count
+}
+
+pub fn (mut dt DiskTier) flush_on_unload() int {
+	return dt.flush_all() or {
+		eprintln('[disk_tier] flush_on_unload failed: ${err}')
+		return 0
+	}
+}
+
+pub fn (dt &DiskTier) stats() DiskTierStats {
+	dt.mu.rlock()
+	defer {
+		dt.mu.runlock()
+	}
+	return DiskTierStats{
+		total_pages:          dt.page_index.len
+		used_bytes:           dt.used_bytes
+		max_bytes:            dt.max_bytes_limit()
+		segment_count:        dt.segments.len
+		hits:                 dt.hits
+		misses:               dt.misses
+		writes:               dt.writes
+		evictions:            dt.evictions
+		flushes:              dt.flushes
+		admit_after:          dt.admit_after
+		admission_admitted:   dt.admission_admitted
+		admission_rejected:   dt.admission_rejected
+		branch_anchor_admits: dt.branch_anchor_admits
+		io_uring_reads:       dt.io_uring_reads
+		io_uring_fallbacks:   dt.io_uring_fallbacks
+	}
+}
+
+pub fn (mut dt DiskTier) issue_prefetch(hashes []u64) &DiskPrefetchTicket {
+	dt.begin_demand_read()
+	mut jobs := []DiskPrefetchJob{cap: hashes.len}
+	mut pinned_segs := []int{cap: hashes.len}
+	dt.mu.@lock()
+	for i, h in hashes {
+		if loc := dt.page_index[h] {
+			fd := dt.seg_fds[loc.seg_id] or { -1 }
+			dt.acquire_seg_ref_locked(loc.seg_id)
+			pinned_segs << loc.seg_id
+			jobs << DiskPrefetchJob{
+				idx:             i
+				phash:           h
+				fd:              fd
+				path:            dt.segment_path(loc.seg_id)
+				offset:          loc.offset
+				length:          loc.length
+				crc32:           loc.crc32
+				expected_crc32c: loc.crc32
+				has_crc:         loc.has_crc
+				sha256_sum:      loc.sha256_sum
+				use_o_direct:    dt.use_o_direct
+				verify_sha256:   dt.verify_sha256
+			}
+		}
+	}
+	dt.mu.unlock()
+	mut ticket := dt.prefetch_ring.issue_prefetch(jobs, hashes)
+	ticket.seg_ids = pinned_segs
+	return ticket
+}
+
+pub fn (mut dt DiskTier) finish_prefetch(t &DiskPrefetchTicket) [][]u8 {
+	out := dt.prefetch_ring.finish_prefetch(t)
+	dt.end_demand_read()
+	if t.seg_ids.len > 0 {
+		dt.mu.@lock()
+		for seg_id in t.seg_ids {
+			dt.release_seg_ref_locked(seg_id)
+		}
+		dt.mu.unlock()
+	}
+	return out
+}
+
+pub fn (mut dt DiskTier) prefetch_sparse_pages(hashes []u64) int {
+	if hashes.len == 0 {
+		return 0
+	}
+	pages, _ := dt.read_pages_batch_uring(hashes)
+	dt.mu.@lock()
+	defer {
+		dt.mu.unlock()
+	}
+	mut warmed := 0
+	for i, h in hashes {
+		dt.echo_stats.requested++
+		if loc := dt.page_index[h] {
+			dt.access_tick++
+			dt.page_index[h] = PageLoc{
+				seg_id:      loc.seg_id
+				offset:      loc.offset
+				length:      loc.length
+				last_access: dt.access_tick
+				crc32:       loc.crc32
+				has_crc:     loc.has_crc
+				sha256_sum:  loc.sha256_sum
+				token_ids:   loc.token_ids
+			}
+			dt.lru_touch_locked(h)
+			if i < pages.len && pages[i].len == loc.length {
+				dt.echo_stats.resident++
+				warmed++
+			} else {
+				dt.echo_stats.misses++
+			}
+		} else {
+			dt.echo_stats.misses++
+		}
+	}
+	return warmed
+}
+
+// ---- Admission Policy (admit_after + Branch-Point Anchors) ----
+
+pub fn (mut dt DiskTier) set_admit_after(threshold int) {
+	dt.mu.@lock()
+	dt.admit_after = if threshold > 0 { threshold } else { 1 }
+	dt.mu.unlock()
+}
+
+const max_admission_map_entries = 65536
+
+pub fn (mut dt DiskTier) record_prefix_access(phash u64) u32 {
+	if phash == 0 {
+		return 0
+	}
+	dt.mu.@lock()
+	if phash !in dt.admission_hits && dt.admission_hits.len >= max_admission_map_entries {
+		for k, _ in dt.admission_hits {
+			dt.admission_hits.delete(k)
+			if dt.admission_hits.len < max_admission_map_entries {
+				break
+			}
+		}
+	}
+	hits := (dt.admission_hits[phash] or { u32(0) }) + 1
+	dt.admission_hits[phash] = hits
+	dt.mu.unlock()
+	return hits
+}
+
+// should_admit_page gates NVMe writes using admit_after (default 2) so 1-shot
+// prompts never thrash disk, while branch-point anchors admit immediately.
+pub fn (mut dt DiskTier) should_admit_page(phash u64, is_branch_anchor bool) bool {
+	if phash == 0 {
+		return false
+	}
+	dt.mu.@lock()
+	defer {
+		dt.mu.unlock()
+	}
+	if phash in dt.page_index {
+		return true
+	}
+	if phash !in dt.admission_hits && dt.admission_hits.len >= max_admission_map_entries {
+		for k, _ in dt.admission_hits {
+			dt.admission_hits.delete(k)
+			if dt.admission_hits.len < max_admission_map_entries {
+				break
+			}
+		}
+	}
+	hits := (dt.admission_hits[phash] or { u32(0) }) + 1
+	dt.admission_hits[phash] = hits
+	if is_branch_anchor {
+		if phash !in dt.branch_anchors && dt.branch_anchors.len >= max_admission_map_entries {
+			for k, _ in dt.branch_anchors {
+				dt.branch_anchors.delete(k)
+				if dt.branch_anchors.len < max_admission_map_entries {
+					break
+				}
+			}
+		}
+		dt.branch_anchors[phash] = true
+		dt.branch_anchor_admits++
+		dt.admission_admitted++
+		return true
+	}
+	thresh := if dt.admit_after > 0 { u32(dt.admit_after) } else { u32(1) }
+	if hits >= thresh {
+		dt.admission_admitted++
+		return true
+	}
+	dt.admission_rejected++
+	return false
+}
+
+pub fn (dt &DiskTier) is_branch_anchor(phash u64) bool {
+	dt.mu.rlock()
+	defer {
+		dt.mu.runlock()
+	}
+	return dt.branch_anchors[phash] or { false }
+}
+
+// detect_branch_point_anchors returns block indices along a prefix chain where
+// hit count drops sharply (traffic branches off after block i).
+pub fn detect_branch_point_anchors(prefix_hit_counts []u32, min_drop_ratio f64) []int {
+	if prefix_hit_counts.len < 2 {
+		return []int{}
+	}
+	mut anchors := []int{}
+	for i := 0; i + 1 < prefix_hit_counts.len; i++ {
+		cur := prefix_hit_counts[i]
+		nxt := prefix_hit_counts[i + 1]
+		if cur > nxt && cur > 0 {
+			drop_ratio := f64(cur - nxt) / f64(cur)
+			if min_drop_ratio <= 0.0 || drop_ratio >= min_drop_ratio {
+				anchors << i
+			}
+		}
+	}
+	return anchors
+}
+
+pub fn (mut dt DiskTier) put_page_admitted(phash u64, data []u8, is_branch_anchor bool) !bool {
+	if !dt.should_admit_page(phash, is_branch_anchor) {
+		return false
+	}
+	dt.put_page(phash, data)!
+	return true
+}
+
+pub fn (mut dt DiskTier) put_page_admitted_with_tokens(phash u64, data []u8, token_ids []u32, is_branch_anchor bool) !bool {
+	if !dt.should_admit_page(phash, is_branch_anchor) {
+		return false
+	}
+	dt.put_page_with_tokens(phash, data, token_ids)!
+	return true
+}
+

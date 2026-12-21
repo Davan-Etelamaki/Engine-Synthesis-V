@@ -9,11 +9,11 @@ import os
 // and reduce LM-head screening rows.
 pub struct CjkHeadBlockConfig {
 pub:
-	enabled                bool = true
-	block_cjk              bool = true
-	block_kana             bool = true
-	block_hangul           bool = true
-	block_fullwidth        bool
+	enabled                 bool = true
+	block_cjk               bool = true
+	block_kana              bool = true
+	block_hangul            bool = true
+	block_fullwidth         bool
 	allow_if_prompt_has_cjk bool = true
 }
 
@@ -96,14 +96,35 @@ pub fn is_cjk_token(tok string, cfg CjkHeadBlockConfig) bool {
 		mut cp := u32(0)
 		mut step := 1
 		if (b0 & 0xE0) == 0xC0 && i + 1 < tok.len {
-			cp = (u32(b0 & 0x1F) << 6) | u32(tok[i + 1] & 0x3F)
-			step = 2
+			b1 := tok[i + 1]
+			if (b1 & 0xC0) == 0x80 {
+				cand := (u32(b0 & 0x1F) << 6) | u32(b1 & 0x3F)
+				if cand >= 0x80 {
+					cp = cand
+					step = 2
+				}
+			}
 		} else if (b0 & 0xF0) == 0xE0 && i + 2 < tok.len {
-			cp = (u32(b0 & 0x0F) << 12) | (u32(tok[i + 1] & 0x3F) << 6) | u32(tok[i + 2] & 0x3F)
-			step = 3
+			b1 := tok[i + 1]
+			b2 := tok[i + 2]
+			if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+				cand := (u32(b0 & 0x0F) << 12) | (u32(b1 & 0x3F) << 6) | u32(b2 & 0x3F)
+				if cand >= 0x800 && !(cand >= 0xD800 && cand <= 0xDFFF) {
+					cp = cand
+					step = 3
+				}
+			}
 		} else if (b0 & 0xF8) == 0xF0 && i + 3 < tok.len {
-			cp = (u32(b0 & 0x07) << 18) | (u32(tok[i + 1] & 0x3F) << 12) | (u32(tok[i + 2] & 0x3F) << 6) | u32(tok[i + 3] & 0x3F)
-			step = 4
+			b1 := tok[i + 1]
+			b2 := tok[i + 2]
+			b3 := tok[i + 3]
+			if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+				cand := (u32(b0 & 0x07) << 18) | (u32(b1 & 0x3F) << 12) | (u32(b2 & 0x3F) << 6) | u32(b3 & 0x3F)
+				if cand >= 0x10000 && cand <= 0x10FFFF {
+					cp = cand
+					step = 4
+				}
+			}
 		}
 		if cp > 0 && is_cjk_codepoint(cp, cfg) {
 			return true
@@ -150,44 +171,6 @@ pub fn (b &CjkHeadBlock) should_apply(prompt_text string) bool {
 	return true
 }
 
-// Intersect an existing VocabBitmask in-place with the CJK head-block mask (O(V/32)).
-fn (b &CjkHeadBlock) apply_to_bitmask(mut mask VocabBitmask) {
-	if !b.cfg.enabled {
-		return
-	}
-	n := if mask.words.len < b.allowed_mask.words.len {
-		mask.words.len
-	} else {
-		b.allowed_mask.words.len
-	}
-	for i := 0; i < n; i++ {
-		mask.words[i] &= b.allowed_mask.words[i]
-	}
-}
-
-// Mask blocked CJK token logits in-place to `-1e30` before sampling.
-pub fn (b &CjkHeadBlock) apply_to_logits(mut logits []f32) {
-	if !b.cfg.enabled {
-		return
-	}
-	for id in b.blocked_ids {
-		if id >= 0 && id < logits.len {
-			logits[id] = f32(-1e30)
-		}
-	}
-}
-
-// apply_cjk_mask is a zero-allocation live entry point that enforces the CJK
-// head-block on `logits` in-place when `prompt_text` does not request CJK.
-// Returns true if the mask was applied, false if bypassed or disabled.
-pub fn (b &CjkHeadBlock) apply_cjk_mask(mut logits []f32, prompt_text string) bool {
-	if !b.should_apply(prompt_text) {
-		return false
-	}
-	b.apply_to_logits(mut logits)
-	return true
-}
-
 // apply_cjk_mask_raw applies the CJK head-block directly to a raw f32 logits
 // buffer without heap allocations. Returns true if applied.
 pub fn (b &CjkHeadBlock) apply_cjk_mask_raw(logits &f32, vocab_len int, prompt_text string) bool {
@@ -202,15 +185,4 @@ pub fn (b &CjkHeadBlock) apply_cjk_mask_raw(logits &f32, vocab_len int, prompt_t
 		}
 	}
 	return true
-}
-
-// Return the compacted list of active (non-blocked) vocabulary row indices for LM-head screening.
-fn (b &CjkHeadBlock) active_row_indices() []int {
-	mut rows := []int{cap: b.vocab_size - b.blocked_count}
-	for id := 0; id < b.vocab_size; id++ {
-		if b.allowed_mask.is_allowed(id) {
-			rows << id
-		}
-	}
-	return rows
 }

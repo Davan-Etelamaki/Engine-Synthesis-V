@@ -53,8 +53,8 @@ pub:
 pub struct GpuHealthProbe {
 mut:
 	mu                  sync.Mutex
-	interval_s          int = 5
-	stall_timeout_s     int = 120
+	interval_s          int  = 5
+	stall_timeout_s     int  = 120
 	exit_on_dead        bool = true
 	fault_log_path      string
 	last_probe_ns       i64
@@ -72,8 +72,8 @@ mut:
 
 pub fn is_sticky_cuda_error(rc int) bool {
 	return rc in [
-		30,  // cudaErrorNoDevice / unavailable
-		46,  // cudaErrorDevicesUnavailable
+		30, // cudaErrorNoDevice / unavailable
+		46, // cudaErrorDevicesUnavailable
 		100, // cudaErrorNoDevice
 		101, // cudaErrorInvalidDevice
 		400, // cudaErrorInvalidResourceHandle
@@ -228,7 +228,9 @@ fn (mut p GpuHealthProbe) log_fault_locked(kind string, rc int, detail string, a
 		detail:     detail
 		action:     action
 	}
-	append_fault_log(p.fault_log_path, entry) or {}
+	append_fault_log(p.fault_log_path, entry) or {
+		eprintln('[gpu-health] failed to append fault log ${p.fault_log_path}: ${err}')
+	}
 }
 
 pub fn (mut p GpuHealthProbe) observe_cuda_rc(rc int, context string) GpuHealthStatus {
@@ -259,7 +261,11 @@ pub fn (mut p GpuHealthProbe) observe_cuda_rc(rc int, context string) GpuHealthS
 		.sticky_fault {
 			p.status = .sticky_fault
 			p.sticky_fault_rc = rc
-			p.sticky_fault_reason = if context.len > 0 { context } else { 'sticky CUDA fault rc=${rc}' }
+			p.sticky_fault_reason = if context.len > 0 {
+				context
+			} else {
+				'sticky CUDA fault rc=${rc}'
+			}
 			action := if p.exit_on_dead { 'exit_if_gpu_dead' } else { 'mark_unhealthy' }
 			p.log_fault_locked('cuda_sticky_fault', rc, p.sticky_fault_reason, action)
 		}

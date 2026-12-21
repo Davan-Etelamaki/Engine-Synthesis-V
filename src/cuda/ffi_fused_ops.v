@@ -1,7 +1,7 @@
 module cuda
 
 #flag -I @VMODROOT/kernels/include
-#include "es_kernels.h"
+#include <es_kernels.h>
 
 // EXL3 bias-trick GEMV, PLE row trellis lookup, fused RMSNorm+Had128+NVFP4,
 // branchless UE8M0x2 FP8 quant, micro-scale dequant
@@ -36,7 +36,11 @@ fn C.es_cumulant_hull_attn_f16(q voidptr, k_raw voidptr, v_raw voidptr, k_bg_mea
 
 // Fused BF16 QKV and gate+up+SwiGLU GEMM
 fn C.es_gemv_dense_bf16_qkv(x voidptr, wq voidptr, wk voidptr, wv voidptr, out_q voidptr, out_k voidptr, out_v voidptr, rows i32, k_dim i32, q_dim i32, kv_dim i32, stream voidptr) int
+fn C.es_gemv_dense_bf16_batched_kv_proj(x voidptr, k_ws &voidptr, v_ws &voidptr, k_outs &voidptr, v_outs &voidptr, n_layers i32, rows i32, k_dim i32, kv_dim i32, stream voidptr) int
 fn C.es_gemv_dense_bf16_gate_up_swiglu(x voidptr, wg voidptr, wu voidptr, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream voidptr) int
+fn C.es_quant_bf16_to_fp8_e4m3_rowwise(w_bf16 voidptr, w_fp8 &u8, scales_f32 &f32, rows_n i32, cols_k i32, stream voidptr) int
+fn C.es_gemv_dense_bf16_fp8_gate_up_swiglu(x_bf16 voidptr, wg_fp8 &u8, sg_f32 &f32, wu_fp8 &u8, su_f32 &f32, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream voidptr) int
+fn C.es_gemv_dense_bf16_fp8(x_bf16 voidptr, w_fp8 &u8, s_f32 &f32, y_bf16 voidptr, rows i32, k_dim i32, n_dim i32, stream voidptr) int
 
 // ============================================================================
 // Public V Wrappers (20 fused quantization, MoE/GDN, split-K/LoRA, KV ops)
@@ -126,6 +130,23 @@ pub fn gemv_dense_bf16_qkv(x voidptr, wq voidptr, wk voidptr, wv voidptr, out_q 
 	return C.es_gemv_dense_bf16_qkv(x, wq, wk, wv, out_q, out_k, out_v, rows, k_dim, q_dim, kv_dim, stream)
 }
 
+pub fn gemv_dense_bf16_batched_kv_proj(x voidptr, k_ws &voidptr, v_ws &voidptr, k_outs &voidptr, v_outs &voidptr, n_layers i32, rows i32, k_dim i32, kv_dim i32, stream Stream) int {
+	return C.es_gemv_dense_bf16_batched_kv_proj(x, k_ws, v_ws, k_outs, v_outs, n_layers, rows,
+		k_dim, kv_dim, stream)
+}
+
 pub fn gemv_dense_bf16_gate_up_swiglu(x voidptr, wg voidptr, wu voidptr, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream Stream) int {
 	return C.es_gemv_dense_bf16_gate_up_swiglu(x, wg, wu, out_bf16, rows, k_dim, inter_dim, stream)
+}
+
+pub fn quant_bf16_to_fp8_e4m3_rowwise(w_bf16 voidptr, w_fp8 &u8, scales_f32 &f32, rows_n i32, cols_k i32, stream Stream) int {
+	return C.es_quant_bf16_to_fp8_e4m3_rowwise(w_bf16, w_fp8, scales_f32, rows_n, cols_k, stream)
+}
+
+pub fn gemv_dense_bf16_fp8_gate_up_swiglu(x_bf16 voidptr, wg_fp8 &u8, sg_f32 &f32, wu_fp8 &u8, su_f32 &f32, out_bf16 voidptr, rows i32, k_dim i32, inter_dim i32, stream Stream) int {
+	return C.es_gemv_dense_bf16_fp8_gate_up_swiglu(x_bf16, wg_fp8, sg_f32, wu_fp8, su_f32, out_bf16, rows, k_dim, inter_dim, stream)
+}
+
+pub fn gemv_dense_bf16_fp8(x_bf16 voidptr, w_fp8 &u8, s_f32 &f32, y_bf16 voidptr, rows i32, k_dim i32, n_dim i32, stream Stream) int {
+	return C.es_gemv_dense_bf16_fp8(x_bf16, w_fp8, s_f32, y_bf16, rows, k_dim, n_dim, stream)
 }

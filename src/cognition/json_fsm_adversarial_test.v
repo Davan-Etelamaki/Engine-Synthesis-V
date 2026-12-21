@@ -1,3 +1,6 @@
+// Scope: Adversarial edge cases for the streaming JSON finite-state machine and schema PDA.
+// Targets: nested depth-16 containers, escapes, scientific numbers, truncated EOF, and post-think latching.
+// Invariants: strict rejection of mismatched brackets, trailing commas, and unquoted keys without panics.
 module cognition
 
 import json2

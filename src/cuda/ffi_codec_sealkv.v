@@ -1,7 +1,7 @@
 module cuda
 
 #flag -I @VMODROOT/kernels/include
-#include "es_kernels.h"
+#include <es_kernels.h>
 
 // Hadamard TC MMA, EXL3 pair codebook, bitplane LM-head, SealKV CPTC10
 fn C.es_had128_tc_mma_f16(x voidptr, y voidptr, pre_scale voidptr, post_scale voidptr, rows i32, cols i32, scale f32, stream voidptr) int
@@ -25,6 +25,9 @@ fn C.es_photon_inclusion_exclusion_sub_f16(q voidptr, o_total_io voidptr, lse_to
 fn C.es_qsa_subblock8_pool_f16(k_in_f16 voidptr, k_rope_out_f16 voidptr, k_sub_f16_out voidptr, k_sub_fp8_out voidptr, pos_dev &i32, pos_is_per_token i32, num_tokens i32, num_kv_heads i32, head_dim i32, rotary_dim i32, rope_base_theta f32, stream voidptr) int
 fn C.es_qsa_subblock8_max_score_topk_f16(q_f16 voidptr, k_sub_in voidptr, d_num_pages &i32, page_scores_out &f32, topk_pages_out &i32, selected_k_out &i32, bsz i32, max_pages i32, num_q_heads i32, num_kv_heads i32, head_dim i32, k_is_fp8 i32, sm_scale f32, mass_thresh f32, min_k i32, max_k i32, sink_pages i32, recent_pages i32, stream voidptr) int
 fn C.es_loopcd_extrapolate_guarded_f16(dst_f16 voidptr, h_cur_f16 voidptr, h_ref_f16 voidptr, think_mask_dev &u8, n_rows int, dim int, alpha f32, outlier_rms_mult f32, preserve_rms int, stream voidptr) int
+fn C.es_loopcd_extrapolate_guarded_f32(dst &f32, h_cur &f32, h_ref &f32, out_clamped &u8, n_rows i32, dim i32, omega f32, outlier_rms_mult f32, preserve_rms i32, stream voidptr) int
+fn C.es_loopcd_delta_norm_f16(h_cur_f16 voidptr, h_ref_f16 voidptr, n_rows i32, dim i32, out_delta_f32 &f32, stream voidptr) int
+fn C.es_loopcd_delta_norm_f32(h_cur_f32 &f32, h_ref_f32 &f32, n_rows i32, dim i32, out_delta_f32 &f32, stream voidptr) int
 
 // ============================================================================
 // Public V Wrappers (17 codec, SealKV, and hierarchical attention entry points)
@@ -97,4 +100,17 @@ pub fn qsa_subblock8_max_score_topk_f16(q_f16 voidptr, k_sub_in voidptr, d_num_p
 pub fn loopcd_extrapolate_guarded_f16(dst_f16 voidptr, h_cur_f16 voidptr, h_ref_f16 voidptr, think_mask_dev &u8, n_rows int, dim int, alpha f32, outlier_rms_mult f32, preserve_rms bool, stream Stream) int {
 	flag := if preserve_rms { 1 } else { 0 }
 	return C.es_loopcd_extrapolate_guarded_f16(dst_f16, h_cur_f16, h_ref_f16, think_mask_dev, n_rows, dim, alpha, outlier_rms_mult, flag, stream)
+}
+
+pub fn loopcd_extrapolate_guarded_f32(dst &f32, h_cur &f32, h_ref &f32, out_clamped &u8, n_rows i32, dim i32, omega f32, outlier_rms_mult f32, preserve_rms bool, stream Stream) int {
+	flag := if preserve_rms { i32(1) } else { i32(0) }
+	return C.es_loopcd_extrapolate_guarded_f32(dst, h_cur, h_ref, out_clamped, n_rows, dim, omega, outlier_rms_mult, flag, stream)
+}
+
+pub fn loopcd_delta_norm_f16(h_cur_f16 voidptr, h_ref_f16 voidptr, n_rows i32, dim i32, out_delta_f32 &f32, stream Stream) int {
+	return C.es_loopcd_delta_norm_f16(h_cur_f16, h_ref_f16, n_rows, dim, out_delta_f32, stream)
+}
+
+pub fn loopcd_delta_norm_f32(h_cur_f32 &f32, h_ref_f32 &f32, n_rows i32, dim i32, out_delta_f32 &f32, stream Stream) int {
+	return C.es_loopcd_delta_norm_f32(h_cur_f32, h_ref_f32, n_rows, dim, out_delta_f32, stream)
 }

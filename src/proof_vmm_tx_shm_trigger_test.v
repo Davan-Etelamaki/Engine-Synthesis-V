@@ -1,3 +1,6 @@
+// Scope: Two-phase VMM transactions, SHM disruptor layout, liveness supervision, and grammar FSM rollback.
+// Targets: atomic commit/quarantine, block alignment, dead-copy aliasing, FNV-1a checksums, and trigger FSM.
+// Invariants: exact known FNV-1a vector match, zero partial commit leaks, and lossless FSM rollback.
 module main
 
 import cognition

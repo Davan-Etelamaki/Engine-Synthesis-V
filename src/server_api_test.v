@@ -1,3 +1,6 @@
+// Scope: Top-level HTTP API parsing, SSE formatting, System One modes, Decisions, Responses, and WebSocket.
+// Targets: OpenAI chat/completions/decisions/responses, XML template integration, idempotency, and compaction.
+// Invariants: accurate SSE framing, idempotent error handling, and valid CORS/public config payloads.
 module main
 
 import cognition
@@ -8,6 +11,7 @@ import kv
 import math
 import net
 import net.http
+import os
 import server
 import strings
 import time
@@ -446,15 +450,47 @@ fn test_system_one_cors_models_and_public_config() {
 	_, mut h := new_test_server_handler()
 	auth := http.new_header(key: .authorization, value: 'Bearer api-secret')
 
-	// OPTIONS /v1/systemone -> 204 unauthenticated with System One CORS headers
+	// OPTIONS /v1/systemone -> 204 unauthenticated with fail-closed default-deny CORS (no wildcard '*')
+	os.unsetenv('ESV_CORS_ORIGIN')
+	defer {
+		os.unsetenv('ESV_CORS_ORIGIN')
+	}
 	r_opt := h.handle(http.Request{
 		method: .options
 		url:    '/v1/systemone'
 	})
 	assert r_opt.status_code == 204
-	assert (r_opt.header.get(.access_control_allow_origin) or { '' }) == '*'
+	assert !r_opt.header.contains(.access_control_allow_origin)
 	assert (r_opt.header.get(.access_control_allow_headers) or { '' }).contains('Idempotency-Key')
 	assert (r_opt.header.get_custom('Access-Control-Expose-Headers') or { '' }).contains('X-System-One-Credits')
+
+	// Wildcard ESV_CORS_ORIGIN='*' is rejected; explicit configured origin is reflected.
+	os.setenv('ESV_CORS_ORIGIN', '*', true)
+	r_opt_wc := h.handle(http.Request{
+		method: .options
+		url:    '/v1/systemone'
+		header: http.new_header(key: .origin, value: 'https://app.example.com')
+	})
+	assert r_opt_wc.status_code == 204
+	assert !r_opt_wc.header.contains(.access_control_allow_origin)
+
+	os.setenv('ESV_CORS_ORIGIN', 'https://app.example.com', true)
+	r_opt_allow := h.handle(http.Request{
+		method: .options
+		url:    '/v1/systemone'
+		header: http.new_header(key: .origin, value: 'https://app.example.com')
+	})
+	assert r_opt_allow.status_code == 204
+	assert (r_opt_allow.header.get(.access_control_allow_origin) or { '' }) == 'https://app.example.com'
+	assert (r_opt_allow.header.get(.vary) or { '' }) == 'Origin'
+	r_opt_deny := h.handle(http.Request{
+		method: .options
+		url:    '/v1/systemone'
+		header: http.new_header(key: .origin, value: 'https://evil.example.com')
+	})
+	assert r_opt_deny.status_code == 204
+	assert !r_opt_deny.header.contains(.access_control_allow_origin)
+	os.unsetenv('ESV_CORS_ORIGIN')
 
 	// GET /v1/models -> includes both OpenAI `data` and System One `models`
 	r_models := h.handle(http.Request{
@@ -672,8 +708,8 @@ fn test_responses_streaming_and_state() {
 	}
 	assert ev_names[0] == 'response.created'
 	assert ev_names[1] == 'response.in_progress'
-	assert 'response.reasoning_text.delta' in ev_names
-	assert 'response.reasoning_text.done' in ev_names
+	assert 'response.reasoning_summary_text.delta' in ev_names
+	assert 'response.reasoning_summary_text.done' in ev_names
 	assert 'response.output_text.delta' in ev_names
 	assert 'response.output_text.done' in ev_names
 	assert 'response.function_call_arguments.delta' in ev_names

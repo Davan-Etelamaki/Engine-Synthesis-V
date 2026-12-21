@@ -1,3 +1,6 @@
+// Scope: Shared numerical and capacity boundary contracts across engine packages.
+// Targets: replay ladder, DFlash2 ctx, KV pages, LM-head chunks, templates, Braid, SGF, Aqua, and NemoChonk bounds.
+// Invariants: monotonic snapping, tier conservation, acyclic chains, non-negative offsets, and strict min/max bounds.
 module contracts
 
 fn test_next_replay_ladder_width_full_range() {
@@ -64,20 +67,6 @@ fn test_snap_replay_width_to_bucket() {
 	assert snap_replay_width_to_bucket(1, 1) == 1
 }
 
-fn test_dflash2_ring_slot_index() {
-	// Standard offset: pos0=5040, eff_ctx=40, ring_cap=2048 -> start=5000, 5000 % 2048 = 904.
-	assert dflash2_ring_slot_index(5040, 40, 0, 2048) == 904
-	assert dflash2_ring_slot_index(5040, 40, 39, 2048) == 943
-	// Wraparound across ring boundary: pos0=2060, eff_ctx=32, ring_cap=2048 -> start=2028.
-	assert dflash2_ring_slot_index(2060, 32, 0, 2048) == 2028
-	assert dflash2_ring_slot_index(2060, 32, 19, 2048) == 2047
-	assert dflash2_ring_slot_index(2060, 32, 20, 2048) == 0
-	assert dflash2_ring_slot_index(2060, 32, 31, 2048) == 11
-	// Minimal ring capacity and zero start.
-	assert dflash2_ring_slot_index(1, 1, 0, 1) == 0
-	assert dflash2_ring_slot_index(16, 16, 5, 2048) == 5
-}
-
 fn test_clamp_dflash2_eff_ctx() {
 	assert clamp_dflash2_eff_ctx(100, 200, 2048) == 100
 	assert clamp_dflash2_eff_ctx(300, 200, 2048) == 200
@@ -132,4 +121,57 @@ fn test_template_extrap_contracts() {
 	assert template_digit_buf_bound(2, 4) == 4
 	assert template_digit_buf_bound(10, 2) == 10
 	assert template_digit_buf_bound(20, 24) == 24
+}
+
+fn test_aqua_braid_sgf_contracts() {
+	assert aqua_2bit_packed_bytes(0) == 0
+	assert aqua_2bit_packed_bytes(1) == 1
+	assert aqua_2bit_packed_bytes(4) == 1
+	assert aqua_2bit_packed_bytes(5) == 2
+	assert aqua_2bit_packed_bytes(128) == 32
+	assert aqua_2bit_packed_bytes(65536) == 16384
+
+	assert aqua_hybrid_chain_acyclic(0, 0, 1) == 0
+	assert aqua_hybrid_chain_acyclic(7, 3, 64) == 4
+	assert aqua_hybrid_chain_acyclic(1023, 0, 1024) == 1023
+
+	assert braid_tier_split_conservation(0, 0, 0) == 0
+	assert braid_tier_split_conservation(100, 30, 25) == 45
+	assert braid_tier_split_conservation(65536, 32768, 32768) == 0
+
+	assert braid_closed_form_split_valid(0, 0, 0) == 0
+	assert braid_closed_form_split_valid(128, 64, 32) == 32
+	assert braid_closed_form_split_valid(65536, 10000, 20000) == 35536
+
+	assert sgf_frame_slot_bound(10, 50, 0) == 10
+	assert sgf_frame_slot_bound(10, 50, 10) == 10
+	assert sgf_frame_slot_bound(10, 50, 32) == 32
+	assert sgf_frame_slot_bound(10, 50, 50) == 50
+	assert sgf_frame_slot_bound(10, 50, 999) == 50
+
+	assert sgf_layer_budget_bounds(0, 32, 1024) == 512
+	assert sgf_layer_budget_bounds(7, 32, 1024) == 512
+	assert sgf_layer_budget_bounds(8, 32, 1024) == 1024
+	assert sgf_layer_budget_bounds(0, 32, 4) == 4
+	assert sgf_layer_budget_bounds(0, 32, 6) == 4
+	assert sgf_layer_budget_bounds(31, 32, 4096) == 4096
+}
+
+fn test_nemochonk_contracts() {
+	assert nc_meta_cap_bound(1, 64) == 64
+	assert nc_meta_cap_bound(6, 64) == 64
+	assert nc_meta_cap_bound(64, 64) == 64
+	assert nc_meta_cap_bound(128, 64) == 128
+	assert nc_meta_cap_bound(65536, 1024) == 65536
+
+	assert nc_verify_slot_offset_bound(0, 0, 1) == 0
+	assert nc_verify_slot_offset_bound(0, 7, 1) == 7
+	assert nc_verify_slot_offset_bound(3, 5, 6) == 29
+	assert nc_verify_slot_offset_bound(4095, 7, 4096) == 32767
+
+	assert nc_gdp_conv_s_bound(0) == 3
+	assert nc_gdp_conv_s_bound(1) == 3
+	assert nc_gdp_conv_s_bound(2) == 1
+	assert nc_gdp_conv_s_bound(4) == 3
+	assert nc_gdp_conv_s_bound(64) == 63
 }

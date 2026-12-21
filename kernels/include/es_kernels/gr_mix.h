@@ -18,6 +18,17 @@ es_status_t es_hc_expand_f32(
     int32_t hc_mult,
     es_stream_t stream);
 
+/* Qwen4Exp: fused FP16 embedding lookup + broadcast into FP32 residual streams [rows, hc_mult, hidden_dim]. */
+es_status_t es_embed_hc_expand_f32(
+    const int32_t* d_token_ids,
+    const void* embed_w,
+    float* streams_f32,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t vocab_size,
+    int32_t hc_mult,
+    es_stream_t stream);
+
 /* Qwen4Exp GatedResidual mix: per-stream RMSNorm (1 + hc_norm_w), low-rank down/SiLU/up gate,
  * optional block_inject post gate, and mean-reduced mixed FP16 output. */
 es_status_t es_gr_mix_f32(
@@ -135,6 +146,18 @@ es_status_t es_ple_prealloc_verify(
     es_stream_t stream);
 
 /* PLE GPU injection with per-step conv-state verification recording. */
+es_status_t es_ple_inject_verify_batch_f32(
+    float* streams_f32, const void* key_f16, const void* val_f16,
+    const void* norm_key_w, const void* norm_query_w, const void* norm_conv_w,
+    const void* conv1d_w, float* conv_state, const int32_t* d_slots,
+    int32_t bsz, int32_t rows_per_seq, int32_t hidden_dim, int32_t hc_mult,
+    int32_t conv_k, int32_t dilation, int32_t max_slots, float eps,
+    es_stream_t stream);
+
+es_status_t es_ple_commit_verify_offset_f32(
+    void* conv_state_dev, const void* stage_conv_state_dev,
+    int32_t keep_n, int32_t conv_win, int32_t hc_hidden, int32_t row_offset, es_stream_t stream);
+
 es_status_t es_ple_inject_verify_f32(
     float* streams_f32,
     const void* key_f16,
@@ -321,6 +344,73 @@ es_status_t es_gr_apply_down_up_int8_f16inj_f32(
     int32_t hidden_dim,
     int32_t hc_mult,
     int32_t lowrank,
+    es_stream_t stream);
+
+es_status_t es_gr_apply_down_up_int8_f16inj_batch_fast_f32(
+    float* streams_f32,
+    const void* sublayer_out_f16,
+    const float* prev_post_f32,
+    const void* next_hc_norm_w,
+    const int8_t* down_i8,
+    const void* down_sc,
+    const int8_t* up_i8,
+    const void* up_sc,
+    const void* inject_f16,
+    float rms_eps,
+    float* post_out,
+    void* mixed_f16,
+    void* dots_f32,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    int32_t lowrank,
+    es_stream_t stream);
+
+es_status_t es_quant_hc_int4_fwht128_down(
+    const void* w_f16,
+    uint8_t* w_i4,
+    void* scales_f16,
+    int32_t rows,
+    int32_t cols,
+    es_stream_t stream);
+
+es_status_t es_quantize_gr_up_fwht64_repack_i4(
+    const void* src_f16,
+    void* dst_i4,
+    void* dst_scales_f16,
+    int32_t hc_mult,
+    int32_t hidden_dim,
+    int32_t lowrank,
+    es_stream_t stream);
+
+es_status_t es_gr_apply_down_up_int4_fwht_f16inj_batch_fast_f32(
+    float* streams_f32,
+    const void* sublayer_out_f16,
+    const float* prev_post_f32,
+    const void* next_hc_norm_w,
+    const uint8_t* down_i4,
+    const void* down_sc,
+    const uint8_t* up_i4,
+    const void* up_sc,
+    const void* inject_f16,
+    float rms_eps,
+    float* post_out,
+    void* mixed_f16,
+    void* dots_f32,
+    int32_t rows,
+    int32_t hidden_dim,
+    int32_t hc_mult,
+    int32_t lowrank,
+    es_stream_t stream);
+
+es_status_t es_gr_apply_down_up_int4_fwht_f16inj_decode_f32(
+    float* streams_f32, const void* sublayer_out_f16, const float* prev_post_f32,
+    const void* next_hc_norm_w,
+    const uint8_t* down_i4, const void* down_sc,
+    const uint8_t* up_i4, const void* up_sc,
+    const void* inject_f16,
+    float rms_eps, float* post_out, void* mixed_f16, void* dots_f32,
+    int32_t rows, int32_t hidden_dim, int32_t hc_mult, int32_t lowrank,
     es_stream_t stream);
 
 #ifdef __cplusplus

@@ -117,10 +117,20 @@ pub fn sparse_rejection_accept_step(p_d f64, q_d f64, u f64) bool {
 	if math.is_nan(p_d) || math.is_nan(q_d) || math.is_nan(u) {
 		return false
 	}
-	if p_d <= 0.0 {
+	if math.is_inf(p_d, 0) || math.is_inf(q_d, 0) || math.is_inf(u, 0) {
 		return false
 	}
-	return u * q_d < p_d
+	if p_d <= 0.0 || q_d < 0.0 {
+		return false
+	}
+	u_clamped := if u < 0.0 {
+		0.0
+	} else if u > 1.0 {
+		1.0
+	} else {
+		u
+	}
+	return u_clamped * q_d < p_d
 }
 
 // sparse_rejection_residual_dist constructs the normalized residual recovery
@@ -155,9 +165,8 @@ pub fn sparse_rejection_residual_dist(target_p []f64, support_ids []int, support
 			z += resid[i]
 		}
 	}
-	if z > 0.0 {
-		denom := if z > sparse_rejection_min_mass { z } else { sparse_rejection_min_mass }
-		inv_z := 1.0 / denom
+	if z > sparse_rejection_min_mass {
+		inv_z := 1.0 / z
 		for i in 0 .. v {
 			resid[i] *= inv_z
 		}
@@ -241,14 +250,26 @@ pub fn sparse_rejection_verify_batch(inp SparseRejectionBatchInput) ![]SparseRej
 	if b_sz == 0 {
 		return []SparseRejectionRowResult{}
 	}
-	if inp.target_probs.len < b_sz * (k + 1) * v {
-		return error('target_probs length ${inp.target_probs.len} < required ${b_sz * (k + 1) * v}')
+	bk_i64 := i64(b_sz) * i64(k)
+	if bk_i64 > i64(max_int) {
+		return error('SparseRejectionBatchInput b*k overflows int')
 	}
-	if inp.draft_tokens.len < b_sz * k {
-		return error('draft_tokens length ${inp.draft_tokens.len} < required ${b_sz * k}')
+	if i64(b_sz) * i64(k + 1) > i64(max_int) / i64(v) {
+		return error('SparseRejectionBatchInput b*(k+1)*v overflows int')
 	}
-	if inp.u_accept.len < b_sz * k {
-		return error('u_accept length ${inp.u_accept.len} < required ${b_sz * k}')
+	if sup_k > 0 && bk_i64 > i64(max_int) / i64(sup_k) {
+		return error('SparseRejectionBatchInput b*k*sup_k overflows int')
+	}
+	req_target := int(i64(b_sz) * i64(k + 1) * i64(v))
+	req_bk := int(bk_i64)
+	if inp.target_probs.len < req_target {
+		return error('target_probs length ${inp.target_probs.len} < required ${req_target}')
+	}
+	if inp.draft_tokens.len < req_bk {
+		return error('draft_tokens length ${inp.draft_tokens.len} < required ${req_bk}')
+	}
+	if inp.u_accept.len < req_bk {
+		return error('u_accept length ${inp.u_accept.len} < required ${req_bk}')
 	}
 	if inp.u_recover.len < b_sz {
 		return error('u_recover length ${inp.u_recover.len} < required ${b_sz}')

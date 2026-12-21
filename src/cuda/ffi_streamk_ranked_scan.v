@@ -1,7 +1,7 @@
 module cuda
 
 #flag -I @VMODROOT/kernels/include
-#include "es_kernels.h"
+#include <es_kernels.h>
 
 // Stream-K MoE, FP8 two-level promotion, Schur-replay NVFP4, register-shuffle WHT,
 // hybrid sink attention, cell-parallel ranked GDN scan, MoE REAP audit, QDQ fragility,

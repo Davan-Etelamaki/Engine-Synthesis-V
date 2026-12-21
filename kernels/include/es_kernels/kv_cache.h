@@ -486,6 +486,104 @@ es_status_t es_kv_affine8_lut32_score_f32(
     int32_t dim,
     es_stream_t stream);
 
+/* AQUA-KV (arXiv:2501.19392v4): cross-layer linear predictor + 2-bit residual codec */
+es_status_t es_aqua_kv_predict_f16(
+    const void* x_a_f16,
+    const void* x_b_f16,
+    const void* weight_f16,
+    const void* bias_f16,
+    void* out_f16,
+    int32_t num_tokens,
+    int32_t d_in_a,
+    int32_t d_in_b,
+    int32_t d_out,
+    es_stream_t stream);
+
+es_status_t es_aqua_kv_quant_residual_2bit(
+    const void* y_f16,
+    const void* y_pred_f16,
+    uint8_t* out_codes,
+    float* out_scales,
+    void* out_rec_f16,
+    int32_t num_tokens,
+    int32_t dim,
+    int32_t group_size,
+    int32_t use_lloyd_max,
+    es_stream_t stream);
+
+es_status_t es_aqua_kv_dequant_reconstruct_f16(
+    const uint8_t* codes,
+    const float* scales,
+    const void* y_pred_f16,
+    void* out_rec_f16,
+    int32_t num_tokens,
+    int32_t dim,
+    int32_t group_size,
+    int32_t use_lloyd_max,
+    es_stream_t stream);
+
+es_status_t es_aqua_kv_anchor_4bit_quant_f16(
+    const void* y_f16,
+    uint8_t* out_codes,
+    float* out_scales,
+    float* out_mins,
+    int32_t num_tokens,
+    int32_t dim,
+    int32_t group_size,
+    es_stream_t stream);
+
+es_status_t es_aqua_kv_anchor_4bit_dequant_f16(
+    const uint8_t* codes,
+    const float* scales,
+    const float* mins,
+    void* out_y_f16,
+    int32_t num_tokens,
+    int32_t dim,
+    int32_t group_size,
+    es_stream_t stream);
+
+es_status_t es_aqua_kv_fused_predict_dequant_f16(
+    const void* x_prev_f16,
+    const void* weight_f16,
+    const void* bias_f16,
+    const uint8_t* codes,
+    const float* scales,
+    const float* mins,
+    void* out_rec_f16,
+    int32_t num_tokens,
+    int32_t d_in,
+    int32_t d_out,
+    int32_t group_size,
+    int32_t mode,
+    es_stream_t stream);
+
+es_status_t es_sgf_rerope_slots_f16(
+    void* k_f16,
+    const float* d_delta_pos,
+    int32_t n_slots,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rot_dim,
+    float rope_theta,
+    float yarn_factor,
+    es_stream_t stream);
+
+es_status_t es_qsa_repool_nvfp4_f16(
+    const void* k_nvfp4,
+    const void* k_scales_e4m3,
+    const void* k_mean_fp16,
+    const void* sealkv_fp16,
+    const int32_t* page_fp16_slot,
+    const int32_t* d_block_table,
+    void* k_pooled_minmax,
+    int32_t slot,
+    int32_t seq_len,
+    int32_t max_blocks,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t page_size,
+    es_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

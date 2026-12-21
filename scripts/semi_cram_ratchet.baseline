@@ -1,0 +1,4 @@
+# Shrink-only legacy baseline for multi-statement semicolon cramming (>=3 statements/line).
+# Format: key=value (may only decrease, never increase).
+max_files=146
+max_lines=1230

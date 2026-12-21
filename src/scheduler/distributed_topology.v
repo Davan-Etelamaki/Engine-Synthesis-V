@@ -738,15 +738,63 @@ pub mut:
 	replicas   ReplicaEngine
 	auth       ClusterControlAuth
 	residency  ResidencyController
+	stage_link TcpStageLink
+	nvme_p2p   NvmeP2pDmaConfig
+	last_fit   ModelFitAssessment
+	last_disagg DisaggBreakEven
+	last_p2p   P2pDmaVerdict
 }
 
 pub fn new_distributed_cluster_controller() DistributedClusterController {
+	mut residency := new_residency_controller(32768, 1024)
+	fit := assess_model_fit(16384, 4096, 1024, 32768, 1024, 65536)
+	residency.register_model(ResidentModelSlot{
+		model_id: 'primary'
+		vram_mb:  16384
+		role:     .laya
+		loaded:   true
+	})
 	return DistributedClusterController{
-		tp_plan:   plan_tp_topology([0], []LinkProbe{}, 248320, 16384, true)
-		pp_plan:   plan_pp_shards([0], [1.0], 64)
-		ep_plan:   plan_uniep_q8_dispatch(1, 64, []int{}, 4096)
-		replicas:  new_replica_engine([0], 4)
-		auth:      ClusterControlAuth{ secret: 'esv-local-cluster-hmac' }
-		residency: new_residency_controller(32768, 1024)
+		tp_plan:    plan_tp_topology([0], []LinkProbe{}, 248320, 16384, true)
+		pp_plan:    plan_pp_shards([0], [1.0], 64)
+		ep_plan:    plan_uniep_q8_dispatch(1, 64, []int{}, 4096)
+		replicas:   new_replica_engine([0], 4)
+		auth:       ClusterControlAuth{ secret: 'esv-local-cluster-hmac' }
+		residency:  residency
+		stage_link: TcpStageLink{ hmac_secret: 'esv-local-stage-hmac' }
+		nvme_p2p:   NvmeP2pDmaConfig{}
+		last_fit:   fit
 	}
+}
+
+fn (mut c DistributedClusterController) on_request_admit(prefix_hash u64, prompt_tokens int, kv_bytes_per_token u64, now_sec i64) ReplicaRouteDecision {
+	route := c.replicas.route_request(prefix_hash)
+	if prompt_tokens >= 2048 {
+		c.last_disagg = evaluate_1p1d_break_even(prompt_tokens, kv_bytes_per_token, .rdma_rocev2_qwen4,
+			1.5)
+	}
+	_ = c.residency.evict_idle_models(now_sec)
+	_ = c.residency.shadow_targets()
+	return route
+}
+
+fn (mut c DistributedClusterController) on_replica_fault(replica_id int) bool {
+	return c.replicas.mark_fault_and_auto_heal(replica_id)
+}
+
+fn (mut c DistributedClusterController) on_vram_pressure(new_reserve_mb u64, target_model string, now_sec i64) bool {
+	resized := c.residency.resize_vram_reserve_live(new_reserve_mb)
+	if target_model.len > 0 {
+		return c.residency.hot_swap(target_model, now_sec)
+	}
+	return resized
+}
+
+fn (mut c DistributedClusterController) check_kv_p2p_offload(vram_offset u64, size_bytes u64) P2pDmaVerdict {
+	c.last_p2p = evaluate_nvme_p2pdma(c.nvme_p2p, vram_offset, size_bytes)
+	return c.last_p2p
+}
+
+fn (mut c DistributedClusterController) sync_stage_peer(seq_ver u64, payload_hash string, mac_hex string) bool {
+	return c.stage_link.verify_and_sync_peer(seq_ver, payload_hash, mac_hex)
 }

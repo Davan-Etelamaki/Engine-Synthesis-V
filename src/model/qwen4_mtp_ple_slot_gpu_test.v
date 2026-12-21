@@ -1,3 +1,6 @@
+// Scope: GPU verification of speculative tree siblings, MTP/PLE caches, GDN INT8+EF poison, and QSA resets.
+// Targets: sibling isolation, f16 edge cases, chunked async attention, QSA pooled invalidation, and wide verify.
+// Invariants: poison clears to zero on slot reset with zero cross-slot leakage across GPU buffers.
 module model
 
 import config

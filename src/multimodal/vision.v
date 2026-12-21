@@ -81,7 +81,10 @@ pub fn build_vision_tensor_index(manifest loader.ModelManifest) VisionTensorInde
 	for si, s in manifest.shards {
 		for name, meta in s.tensors {
 			if name.starts_with('visual.') || name.starts_with('vision_tower.')
-				|| name.starts_with('model.visual.') || name.starts_with('mm_projector.') {
+				|| name.starts_with('model.visual.') || name.starts_with('mm_projector.')
+				|| name.starts_with('vision_encoder.') || name.starts_with('patch_merger.')
+				|| name.starts_with('vision_language_adapter.')
+				|| name.starts_with('pre_mm_projector_norm.') {
 				loc := loader.TensorLoc{
 					shard_idx:   si
 					shard_path:  s.path
@@ -90,10 +93,12 @@ pub fn build_vision_tensor_index(manifest loader.ModelManifest) VisionTensorInde
 				}
 				idx[name] = loc
 				total_bytes += meta.length
-				if name.contains('patch_embed') && name.ends_with('.weight') {
+				if (name.contains('patch_embed') || name.contains('patch_conv'))
+					&& name.ends_with('.weight') {
 					patch_proj = loc
 				}
-				if name.contains('merger') && name.ends_with('.weight') {
+				if (name.contains('merger') || name.contains('merging_layer'))
+					&& name.ends_with('.weight') {
 					merger = loc
 				}
 				if b_pos := name.index('blocks.') {
@@ -102,6 +107,16 @@ pub fn build_vision_tensor_index(manifest loader.ModelManifest) VisionTensorInde
 					bid := rest[..dot].int()
 					if bid > max_block {
 						max_block = bid
+					}
+				} else if l_pos := name.index('layers.') {
+					rest := name[l_pos + 7..]
+					dot := rest.index('.') or { rest.len }
+					id_str := rest[..dot]
+					if id_str.len > 0 && id_str[0] >= `0` && id_str[0] <= `9` {
+						bid := id_str.int()
+						if bid > max_block {
+							max_block = bid
+						}
 					}
 				}
 			}
@@ -185,9 +200,13 @@ pub mut:
 	layernorm_eps           f32                 = 1e-6
 	vision_start_token_id   int                 = 248053
 	vision_end_token_id     int                 = 248054
-	image_token_id          int                 = 248056
-	video_token_id          int                 = 248057
-	min_pixels              int                 = 65536
+	image_token_id                  int                 = 248056
+	image_break_token_id            int
+	video_token_id                  int                 = 248057
+	is_pixtral                      bool
+	add_pre_mm_projector_layer_norm bool
+	projector_gelu_tanh             bool
+	min_pixels                      int                 = 65536
 	max_pixels              int                 = max_vision_pixels_cap
 	max_tokens              int                 // 0 = derive from max_pixels; >0 caps merged visual tokens per image
 	attention_mode          VisionAttentionMode = .bidirectional
@@ -225,11 +244,6 @@ pub fn effective_min_max_pixels(vcfg VisionModelConfig) (int, int) {
 	return min_p, max_p
 }
 
-fn effective_max_pixels(vcfg VisionModelConfig) int {
-	_, max_p := effective_min_max_pixels(vcfg)
-	return max_p
-}
-
 // Non-causal image span-split metadata and explicit prefix-cache bypass descriptor.
 pub struct ImageSpanMeta {
 pub:
@@ -242,20 +256,6 @@ pub:
 	attn_mode       VisionAttentionMode = .bidirectional
 	allow_split     bool
 	bypass_kv_cache bool
-}
-
-pub fn new_image_span_meta(start_pos int, tok EncodedImageTokens, mode VisionAttentionMode, bypass_kv_cache bool) ImageSpanMeta {
-	return ImageSpanMeta{
-		start_pos:       start_pos
-		num_tokens:      tok.num_tokens
-		grid_t:          tok.grid_t
-		grid_h:          tok.grid_h
-		grid_w:          tok.grid_w
-		img_hash:        tok.img_hash
-		attn_mode:       mode
-		allow_split:     mode == .causal
-		bypass_kv_cache: bypass_kv_cache
-	}
 }
 
 // Adjust a chunked-prefill chunk boundary [chunk_start, proposed_end) so that non-causal
@@ -339,6 +339,60 @@ fn json_f32_arr3(m map[string]json2.Any, key string, fallback [3]f32) [3]f32 {
 	return [f32(arr[0].f64()), f32(arr[1].f64()), f32(arr[2].f64())]!
 }
 
+fn json_bool(m map[string]json2.Any, key string, fallback bool) bool {
+	v := m[key] or { return fallback }
+	match v {
+		bool {
+			return v
+		}
+		string {
+			s := v.trim_space().to_lower()
+			if s == 'true' || s == '1' {
+				return true
+			}
+			if s == 'false' || s == '0' {
+				return false
+			}
+			return fallback
+		}
+		else {
+			return v.bool()
+		}
+	}
+}
+
+// Apply Pixtral defaults for fields that were not overridden by config.json / preprocessor_config.json.
+fn apply_pixtral_defaults(mut cfg VisionModelConfig) {
+	def := VisionModelConfig{}
+	if cfg.vision_start_token_id == def.vision_start_token_id {
+		cfg.vision_start_token_id = 0
+	}
+	if cfg.image_token_id == def.image_token_id {
+		cfg.image_token_id = 10
+	}
+	if cfg.image_break_token_id == def.image_break_token_id {
+		cfg.image_break_token_id = 12
+	}
+	if cfg.vision_end_token_id == def.vision_end_token_id {
+		cfg.vision_end_token_id = 13
+	}
+	if cfg.patch_size == def.patch_size {
+		cfg.patch_size = 14
+	}
+	if cfg.temporal_patch_size == def.temporal_patch_size {
+		cfg.temporal_patch_size = 1
+	}
+	if cfg.layernorm_eps == def.layernorm_eps {
+		cfg.layernorm_eps = f32(1e-5)
+	}
+	if cfg.image_mean == def.image_mean {
+		cfg.image_mean = [f32(0.48145466), f32(0.4578275), f32(0.40821073)]!
+	}
+	if cfg.image_std == def.image_std {
+		cfg.image_std = [f32(0.26862954), f32(0.26130258), f32(0.27577711)]!
+	}
+}
+
 pub fn load_vision_model_config(model_dir string, fallback_out_hidden int) VisionModelConfig {
 	mut cfg := VisionModelConfig{}
 	if fallback_out_hidden > 0 {
@@ -349,22 +403,39 @@ pub fn load_vision_model_config(model_dir string, fallback_out_hidden int) Visio
 		if parsed := json2.decode[json2.Any](raw_cfg) {
 			root := parsed.as_map()
 			cfg.vision_start_token_id = json_int(root, 'vision_start_token_id', cfg.vision_start_token_id)
-			cfg.vision_end_token_id = json_int(root, 'vision_end_token_id', cfg.vision_end_token_id)
 			cfg.image_token_id = json_int(root, 'image_token_id', cfg.image_token_id)
+			cfg.image_break_token_id = json_int(root, 'image_break_token_id', cfg.image_break_token_id)
+			img_end_root := json_int(root, 'image_end_token_id', cfg.vision_end_token_id)
+			cfg.vision_end_token_id = json_int(root, 'vision_end_token_id', img_end_root)
 			cfg.video_token_id = json_int(root, 'video_token_id', cfg.video_token_id)
 			if vc_any := root['vision_config'] {
 				vc := vc_any.as_map()
 				cfg.depth = json_int(vc, 'depth', cfg.depth)
 				cfg.hidden_size = json_int(vc, 'hidden_size', cfg.hidden_size)
-				cfg.num_heads = json_int(vc, 'num_heads', cfg.num_heads)
+				nh_vc := json_int(vc, 'num_heads', cfg.num_heads)
+				if nh_vc > 0 {
+					cfg.num_heads = nh_vc
+				}
 				cfg.intermediate_size = json_int(vc, 'intermediate_size', cfg.intermediate_size)
-				cfg.patch_size = json_int(vc, 'patch_size', cfg.patch_size)
-				cfg.temporal_patch_size = json_int(vc, 'temporal_patch_size', cfg.temporal_patch_size)
-				cfg.spatial_merge_size = json_int(vc, 'spatial_merge_size', cfg.spatial_merge_size)
+				ps_vc := json_int(vc, 'patch_size', cfg.patch_size)
+				if ps_vc > 0 {
+					cfg.patch_size = ps_vc
+				}
+				tp_vc := json_int(vc, 'temporal_patch_size', cfg.temporal_patch_size)
+				if tp_vc > 0 {
+					cfg.temporal_patch_size = tp_vc
+				}
+				sm_vc := json_int(vc, 'spatial_merge_size', cfg.spatial_merge_size)
+				if sm_vc > 0 {
+					cfg.spatial_merge_size = sm_vc
+				}
 				cfg.num_position_embeddings = json_int(vc, 'num_position_embeddings', cfg.num_position_embeddings)
 				cfg.out_hidden_size = json_int(vc, 'out_hidden_size', cfg.out_hidden_size)
 				cfg.rope_theta = json_f32(vc, 'rope_theta', cfg.rope_theta)
 				cfg.layernorm_eps = json_f32(vc, 'layernorm_eps', cfg.layernorm_eps)
+				cfg.image_break_token_id = json_int(vc, 'image_break_token_id', cfg.image_break_token_id)
+				img_end_vc := json_int(vc, 'image_end_token_id', cfg.vision_end_token_id)
+				cfg.vision_end_token_id = json_int(vc, 'vision_end_token_id', img_end_vc)
 				mt := json_int(vc, 'max_tokens', json_int(vc, 'vision_max_tokens', cfg.max_tokens))
 				if mt > 0 {
 					cfg.max_tokens = mt
@@ -388,19 +459,76 @@ pub fn load_vision_model_config(model_dir string, fallback_out_hidden int) Visio
 		cfg.head_dim = cfg.hidden_size / cfg.num_heads
 	}
 
+	params_path := os.join_path(model_dir, 'params.json')
+	if raw_params := os.read_file(params_path) {
+		if parsed := json2.decode[json2.Any](raw_params) {
+			root := parsed.as_map()
+			if ve_any := root['vision_encoder'] {
+				ve := ve_any.as_map()
+				cfg.is_pixtral = true
+				cfg.key_prefix = 'vision_encoder'
+				cfg.hidden_size = json_int(ve, 'hidden_size', 2048)
+				cfg.intermediate_size = json_int(ve, 'intermediate_size', 6144)
+				cfg.depth = json_int(ve, 'num_hidden_layers', json_int(ve, 'depth', 30))
+				nh_ve := json_int(ve, 'num_attention_heads', json_int(ve, 'num_heads', 16))
+				cfg.num_heads = if nh_ve > 0 { nh_ve } else { 16 }
+				ps_ve := json_int(ve, 'patch_size', 14)
+				cfg.patch_size = if ps_ve > 0 { ps_ve } else { 14 }
+				tp_ve := json_int(ve, 'temporal_patch_size', 1)
+				cfg.temporal_patch_size = if tp_ve > 0 { tp_ve } else { 1 }
+				sm_ve := json_int(ve, 'spatial_merge_size', 2)
+				cfg.spatial_merge_size = if sm_ve > 0 { sm_ve } else { 2 }
+				img_sz := json_int(ve, 'image_size', 1540)
+				if img_sz > 0 {
+					cfg.max_pixels = img_sz * img_sz
+				}
+				cfg.rope_theta = json_f32(ve, 'rope_theta', 10000.0)
+				cfg.layernorm_eps = json_f32(ve, 'layernorm_eps', json_f32(ve, 'norm_eps', f32(1e-5)))
+				cfg.out_hidden_size = json_int(ve, 'out_hidden_size', cfg.out_hidden_size)
+				cfg.vision_start_token_id = json_int(ve, 'vision_start_token_id', json_int(root, 'vision_start_token_id', 0))
+				cfg.image_token_id = json_int(ve, 'image_token_id', json_int(root, 'image_token_id', 10))
+				cfg.image_break_token_id = json_int(ve, 'image_break_token_id', json_int(root, 'image_break_token_id', 12))
+				img_end := json_int(ve, 'image_end_token_id', json_int(root, 'image_end_token_id', 13))
+				cfg.vision_end_token_id = json_int(ve, 'vision_end_token_id', json_int(root, 'vision_end_token_id', img_end))
+				cfg.add_pre_mm_projector_layer_norm = json_bool(ve, 'add_pre_mm_projector_layer_norm', json_bool(root, 'add_pre_mm_projector_layer_norm', true))
+				cfg.projector_gelu_tanh = json_bool(ve, 'projector_gelu_tanh', json_bool(ve, 'projector_gelu_tanh_approximate', json_bool(root, 'projector_gelu_tanh', json_bool(root, 'projector_gelu_tanh_approximate', true))))
+				clip_mean := [f32(0.48145466), f32(0.4578275), f32(0.40821073)]!
+				clip_std := [f32(0.26862954), f32(0.26130258), f32(0.27577711)]!
+				cfg.image_mean = json_f32_arr3(ve, 'image_mean', clip_mean)
+				cfg.image_std = json_f32_arr3(ve, 'image_std', clip_std)
+				mt := json_int(ve, 'max_tokens', json_int(ve, 'vision_max_tokens', cfg.max_tokens))
+				if mt > 0 {
+					cfg.max_tokens = mt
+				}
+				if cfg.num_heads > 0 {
+					cfg.head_dim = cfg.hidden_size / cfg.num_heads
+				}
+			}
+		}
+	}
+
 	pp_path := os.join_path(model_dir, 'preprocessor_config.json')
 	if raw_pp := os.read_file(pp_path) {
 		if parsed := json2.decode[json2.Any](raw_pp) {
 			pp := parsed.as_map()
-			cfg.patch_size = json_int(pp, 'patch_size', cfg.patch_size)
-			cfg.temporal_patch_size = json_int(pp, 'temporal_patch_size', cfg.temporal_patch_size)
-			cfg.spatial_merge_size = json_int(pp, 'merge_size', cfg.spatial_merge_size)
+			ps_pp := json_int(pp, 'patch_size', cfg.patch_size)
+			if ps_pp > 0 {
+				cfg.patch_size = ps_pp
+			}
+			tp_pp := json_int(pp, 'temporal_patch_size', cfg.temporal_patch_size)
+			if tp_pp > 0 {
+				cfg.temporal_patch_size = tp_pp
+			}
+			sm_pp := json_int(pp, 'merge_size', cfg.spatial_merge_size)
+			if sm_pp > 0 {
+				cfg.spatial_merge_size = sm_pp
+			}
 			cfg.image_mean = json_f32_arr3(pp, 'image_mean', cfg.image_mean)
 			cfg.image_std = json_f32_arr3(pp, 'image_std', cfg.image_std)
 			if sz_any := pp['size'] {
 				sz := sz_any.as_map()
 				se := json_int(sz, 'shortest_edge', cfg.min_pixels)
-				le := json_int(sz, 'longest_edge', max_vision_pixels_cap)
+				le := json_int(sz, 'longest_edge', cfg.max_pixels)
 				if se > 0 {
 					cfg.min_pixels = se
 				}

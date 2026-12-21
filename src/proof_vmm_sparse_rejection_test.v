@@ -1,3 +1,6 @@
+// Scope: Elastic VMM sparse mapping, integrated-GPU MemAvailable accounting, and sparse rejection sampling.
+// Targets: shared zero-page backing, memory accounting boundaries, and sparse rejection marginal checks.
+// Invariants: lossless target marginal distribution under sparse rejection sampling contracts.
 module main
 
 import draft

@@ -129,6 +129,29 @@ es_status_t es_gdn_gated_rmsnorm_f16(
     int32_t is_sigmoid,
     es_stream_t stream);
 
+/* GDN ABI v2 projection-keep capture for wide speculative verification (batched). */
+int es_gdn_proj_keep_capture_batch_v2(
+    const void* qkv,
+    const void* a_proj,
+    const void* b_proj,
+    const void* base_conv_state,
+    void* keep_qkv,
+    void* keep_a,
+    void* keep_b,
+    void* conv_hist_init,
+    const int32_t* d_slots,
+    int32_t slot,
+    int32_t bsz,
+    int32_t seqlen,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t layer_idx,
+    es_stream_t stream);
+
 /* GDN ABI v2 projection-keep capture for wide speculative verification. */
 int es_gdn_proj_keep_capture_v2(
     const void* qkv,
@@ -149,6 +172,38 @@ int es_gdn_proj_keep_capture_v2(
     int32_t num_gdn_layers,
     int32_t slots,
     int32_t layer_idx,
+    es_stream_t stream);
+
+/* GDN ABI v2 staged step with projection capture into scratch buffers (batched). */
+int es_gdn_step_proj_keep_batch_v2(
+    const void* qkv,
+    const void* conv_w,
+    const void* conv_b,
+    const void* base_conv_state,
+    const void* base_ssm_state,
+    void* spare_conv_state,
+    void* spare_ssm_state,
+    void* keep_qkv,
+    void* keep_a,
+    void* keep_b,
+    void* conv_hist_init,
+    const void* a_proj,
+    const void* b_proj,
+    const void* A_log,
+    const void* dt_bias,
+    const int32_t* d_slots,
+    void* out,
+    int32_t bsz,
+    int32_t seqlen,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t group_factor,
+    int32_t layer_idx,
+    int32_t state_is_f16,
     es_stream_t stream);
 
 /* GDN ABI v2 staged step with projection capture into scratch buffers. */
@@ -329,6 +384,35 @@ es_status_t es_gdn_step_v2_f16state_fused_norm_had(
     int32_t slots, int32_t group_factor, int32_t layer_idx,
     int32_t staged_mode, es_stream_t stream);
 
+/* Fused GDN v2 f16-state checkpointed verify + gated RMSNorm + suh + FWHT-128 (seqlen <= 8). */
+es_status_t es_gdn_step_v2_f16state_ckpt_fused_norm_had(
+    const void* qkv, const void* conv_w, const void* conv_b,
+    void* base_conv_state, void* base_ssm_state,
+    void* stage_conv_state, void* stage_ssm_state,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out_y_scratch,
+    const void* z_f16, const void* norm_w_f16, const void* suh_f16, void* out_had,
+    float norm_eps, int32_t is_sigmoid,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t num_gdn_layers,
+    int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t staged_mode, int64_t step_conv_stride_elems, int64_t step_ssm_stride_elems,
+    es_stream_t stream);
+
+/* Wave 34B: Fused GDN v2 int8-state (optional EF4) decode + gated RMSNorm + suh + FWHT-128. */
+es_status_t es_gdn_step_v2_int8state_fused_norm_had(
+    const void* qkv, const void* conv_w, const void* conv_b,
+    void* base_conv_state, int8_t* base_ssm_i8, float* base_ssm_scales, uint8_t* base_ssm_err_i4,
+    void* stage_conv_state, int8_t* stage_ssm_i8, float* stage_ssm_scales, uint8_t* stage_ssm_err_i4,
+    const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
+    const int32_t* d_slots, void* out_y_scratch,
+    const void* z_f16, const void* norm_w_f16, const void* suh_f16, void* out_had,
+    float norm_eps, int32_t is_sigmoid,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t num_v_heads, int32_t head_v_dim, int32_t num_gdn_layers,
+    int32_t slots, int32_t group_factor, int32_t layer_idx,
+    int32_t staged_mode, es_stream_t stream);
+
 /* Wave R-A: DeltaLog deferred GDN recurrent state materialization (arXiv:2608.15533). */
 es_status_t es_gdn_deltalog_step_f16state(
     const void* qkv, const void* a_proj, const void* b_proj,
@@ -337,6 +421,18 @@ es_status_t es_gdn_deltalog_step_f16state(
     void* deltalog_k, void* deltalog_delta, void* deltalog_g,
     const int32_t* d_log_len, const int32_t* d_slots, const int32_t* d_parent_idx,
     void* out, int32_t bsz, int32_t seqlen, int32_t kh, int32_t vh,
+    int32_t dk, int32_t dv, int32_t max_slots, int32_t window_w, int32_t layer_idx,
+    es_stream_t stream);
+
+es_status_t es_gdn_deltalog_step_f16state_fused_norm_had(
+    const void* qkv, const void* a_proj, const void* b_proj,
+    const void* conv_w, const void* conv_b, const void* a_log, const void* dt_bias,
+    void* base_conv_state, const void* base_ssm_state, void* conv_ring,
+    void* deltalog_k, void* deltalog_delta, void* deltalog_g,
+    const int32_t* d_log_len, const int32_t* d_slots, const int32_t* d_parent_idx,
+    void* out_y_scratch, const void* z_f16, const void* norm_w_f16, const void* suh_f16,
+    void* out_had, float norm_eps, int32_t is_sigmoid,
+    int32_t bsz, int32_t seqlen, int32_t kh, int32_t vh,
     int32_t dk, int32_t dv, int32_t max_slots, int32_t window_w, int32_t layer_idx,
     es_stream_t stream);
 
@@ -760,6 +856,43 @@ es_status_t es_gdn_step_v2_fp8s_state(
     const void* dt_bias,
     const int32_t* d_slots,
     void* out,
+    int32_t bsz,
+    int32_t seqlen,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t group_factor,
+    int32_t layer_idx,
+    int32_t staged_mode,
+    int32_t mode,
+    uint64_t fp32_mask,
+    es_stream_t stream);
+
+es_status_t es_gdn_step_v2_fp8s_state_fused_norm_had(
+    const void* qkv,
+    const void* conv_w,
+    const void* conv_b,
+    void* base_conv_state,
+    void* base_ssm_state,
+    void* base_ssm_scales,
+    void* stage_conv_state,
+    void* stage_ssm_state,
+    void* stage_ssm_scales,
+    const void* a_proj,
+    const void* b_proj,
+    const void* A_log,
+    const void* dt_bias,
+    const int32_t* d_slots,
+    void* out_y_scratch,
+    const void* z_f16,
+    const void* norm_w_f16,
+    const void* suh_f16,
+    void* out_had,
+    float norm_eps,
+    int32_t is_sigmoid,
     int32_t bsz,
     int32_t seqlen,
     int32_t num_k_heads,

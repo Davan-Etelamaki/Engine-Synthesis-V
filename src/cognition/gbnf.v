@@ -92,6 +92,7 @@ struct GbnfParser {
 	src string
 mut:
 	pos       int
+	depth     int
 	rules     []GbnfRule
 	name_map  map[string]int
 	defined   map[int]bool
@@ -315,8 +316,13 @@ fn (mut p GbnfParser) parse_atom() ![]GbnfElem {
 	} else if ch == `[` {
 		elems = [p.parse_char_class()!]
 	} else if ch == `(` {
+		if p.depth >= gbnf_max_depth {
+			return error('gbnf: parenthesized group nesting exceeds max depth ${gbnf_max_depth} at byte ${p.pos}')
+		}
+		p.depth++
 		p.pos++
 		alts := p.parse_alternation(true)!
+		p.depth--
 		p.skip_ws_and_comments(true)
 		if p.pos >= p.src.len || p.src[p.pos] != `)` {
 			return error('gbnf: expected closing ) at byte ${p.pos}')
@@ -504,22 +510,45 @@ fn hash_gbnf_stack(stack []GbnfPos) u64 {
 	return h
 }
 
+fn gbnf_stacks_equal(a []GbnfPos, b []GbnfPos) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i := 0; i < a.len; i++ {
+		if a[i].rule_id != b[i].rule_id || a[i].alt_idx != b[i].alt_idx
+			|| a[i].elem_idx != b[i].elem_idx {
+			return false
+		}
+	}
+	return true
+}
+
 fn (g &GbnfGrammar) expand_stacks(initial [][]GbnfPos) [][]GbnfPos {
 	mut queue := initial.clone()
-	mut visited := map[u64]bool{}
+	mut visited := map[u64][][]GbnfPos{}
 	mut out := [][]GbnfPos{}
 	mut head := 0
 	mut work := 0
+	mut truncated := false
 
 	for head < queue.len && out.len < gbnf_max_stacks && work < gr_max_work {
 		work++
 		st := queue[head]
 		head++
 		h := hash_gbnf_stack(st)
-		if visited[h] {
+		mut seen_exact := false
+		if bucket := visited[h] {
+			for prev in bucket {
+				if gbnf_stacks_equal(prev, st) {
+					seen_exact = true
+					break
+				}
+			}
+		}
+		if seen_exact {
 			continue
 		}
-		visited[h] = true
+		visited[h] << st
 
 		if st.len == 0 {
 			out << st
@@ -532,6 +561,8 @@ fn (g &GbnfGrammar) expand_stacks(initial [][]GbnfPos) [][]GbnfPos {
 			if queue.len < gr_max_work {
 				popped := st[..st.len - 1].clone()
 				queue << popped
+			} else {
+				truncated = true
 			}
 			continue
 		}
@@ -542,12 +573,14 @@ fn (g &GbnfGrammar) expand_stacks(initial [][]GbnfPos) [][]GbnfPos {
 		}
 		// Rule reference expansion with tail-call optimization.
 		if st.len >= gbnf_max_depth {
+			truncated = true
 			continue
 		}
 		target_rule := g.rules[elem.rule_id]
 		is_tail := top.elem_idx + 1 >= alt.len
 		for a_idx := 0; a_idx < target_rule.alts.len; a_idx++ {
 			if queue.len >= gr_max_work {
+				truncated = true
 				break
 			}
 			mut next_st := []GbnfPos{cap: st.len + 1}
@@ -568,6 +601,9 @@ fn (g &GbnfGrammar) expand_stacks(initial [][]GbnfPos) [][]GbnfPos {
 			}
 			queue << next_st
 		}
+	}
+	if truncated || (head < queue.len && (out.len >= gbnf_max_stacks || work >= gr_max_work)) {
+		eprintln('[gbnf] WARNING: expand_stacks hit safety cap (out=${out.len}/${gbnf_max_stacks}, work=${work}/${gr_max_work}, depth_cap=${gbnf_max_depth})')
 	}
 	return out
 }
@@ -813,7 +849,7 @@ pub fn (g &GbnfGrammar) preview_draft_tokens(st GbnfState, draft_ids []int, voca
 // Multi-row forked speculative grammar preview: evaluates multiple candidate draft
 // branches from the same grammar state `st` and returns the accepted prefix length
 // for each branch.
-fn (g &GbnfGrammar) preview_draft_branches(st GbnfState, branches [][]int, vocab_strs []string) []int {
+pub fn (g &GbnfGrammar) preview_draft_branches(st GbnfState, branches [][]int, vocab_strs []string) []int {
 	mut out := []int{cap: branches.len}
 	for br in branches {
 		acc, _ := g.preview_draft_tokens(st, br, vocab_strs)
@@ -888,7 +924,7 @@ pub:
 // Extract sorted allowed token IDs from a packed 32-bit bitmask.
 // Early-exits into full-vocab bitmask mode as soon as more than
 // `narrow_grammar_max_allowed` (4096) tokens are admissible.
-fn extract_narrow_allowed_ids(mask_words []u32, vocab_size int) NarrowGrammarState {
+pub fn extract_narrow_allowed_ids(mask_words []u32, vocab_size int) NarrowGrammarState {
 	if vocab_size <= 0 || mask_words.len == 0 {
 		return NarrowGrammarState{
 			use_narrow:  false
@@ -944,7 +980,7 @@ fn extract_narrow_allowed_ids(mask_words []u32, vocab_size int) NarrowGrammarSta
 
 // Compute narrow allowed token IDs directly from a GBNF grammar state using
 // first-byte prefiltering and early-exit above `narrow_grammar_max_allowed`.
-fn (g &GbnfGrammar) narrow_allowed_ids(st GbnfState, vocab_strs []string, eos_id int) NarrowGrammarState {
+pub fn (g &GbnfGrammar) narrow_allowed_ids(st GbnfState, vocab_strs []string, eos_id int) NarrowGrammarState {
 	vocab_size := vocab_strs.len
 	if vocab_size <= 0 {
 		return NarrowGrammarState{
@@ -1001,7 +1037,7 @@ fn (g &GbnfGrammar) narrow_allowed_ids(st GbnfState, vocab_strs []string, eos_id
 
 // Gather only the admissible logits (`<= 4096`) instead of scanning/masking
 // the full vocabulary.
-fn narrow_gather_logits(full_logits []f32, allowed_ids []int) []f32 {
+pub fn narrow_gather_logits(full_logits []f32, allowed_ids []int) []f32 {
 	mut out := []f32{len: allowed_ids.len}
 	for i, tid in allowed_ids {
 		if tid >= 0 && tid < full_logits.len {
@@ -1045,7 +1081,7 @@ struct NarrowCand {
 // Narrow-state exact FP64 softmax + top_k / min_p / top_p nucleus sampler over
 // `<= 4096` gathered logits. Matches full-vocab `-inf` bitmask sampling to FP64
 // machine precision while touching only `ns.allowed_ids.len` elements.
-fn narrow_sample_softmax(full_logits []f32, ns NarrowGrammarState, temperature f32, top_p f32, top_k int, min_p f32, u01 f64) (int, f64) {
+pub fn narrow_sample_softmax(full_logits []f32, ns NarrowGrammarState, temperature f32, top_p f32, top_k int, min_p f32, u01 f64) (int, f64) {
 	if !ns.use_narrow || ns.allowed_ids.len == 0 {
 		return -1, 0.0
 	}
@@ -1053,14 +1089,15 @@ fn narrow_sample_softmax(full_logits []f32, ns NarrowGrammarState, temperature f
 		id, _ := narrow_sample_argmax(full_logits, ns)
 		return id, if id >= 0 { 1.0 } else { 0.0 }
 	}
+	gathered := narrow_gather_logits(full_logits, ns.allowed_ids)
 	inv_temp := 1.0 / f64(temperature)
 	mut cands := []NarrowCand{cap: ns.allowed_ids.len}
 	mut max_l := -math.max_f64
-	for tid in ns.allowed_ids {
+	for i, tid in ns.allowed_ids {
 		if tid < 0 || tid >= full_logits.len {
 			continue
 		}
-		raw := f64(full_logits[tid])
+		raw := f64(gathered[i])
 		if math.is_nan(raw) || math.is_inf(raw, -1) {
 			continue
 		}

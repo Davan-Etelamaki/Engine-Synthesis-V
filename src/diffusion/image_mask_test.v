@@ -1,0 +1,297 @@
+// Unit tests for stateless inpaint mask processing, fill modes, and full-res crop/paste.
+// Verifies exact morphological dilation/erosion radii, 3-pass separable feather smoothness
+// and monotonicity, mask inversion, original/fill_blur/latent_noise fill modes, and
+// compute_inpaint_crop_box + crop_pixels + paste_feathered_crop round-trip fidelity.
+module diffusion
+
+import math
+
+fn make_solid_rgb(w int, h int, r u8, g u8, b u8) DecodedPixels {
+	mut px := []u8{len: w * h * 3}
+	for i := 0; i < w * h; i++ {
+		px[i * 3] = r
+		px[i * 3 + 1] = g
+		px[i * 3 + 2] = b
+	}
+	return DecodedPixels{
+		pixels:   px
+		width:    w
+		height:   h
+		channels: 3
+		mime:     'image/png'
+	}
+}
+
+fn make_rect_mask(w int, h int, x1 int, y1 int, x2 int, y2 int) DecodedPixels {
+	mut px := []u8{len: w * h * 3}
+	for y := y1; y <= y2; y++ {
+		for x := x1; x <= x2; x++ {
+			off := (y * w + x) * 3
+			px[off] = 255
+			px[off + 1] = 255
+			px[off + 2] = 255
+		}
+	}
+	return DecodedPixels{
+		pixels:   px
+		width:    w
+		height:   h
+		channels: 3
+		mime:     'image/png'
+	}
+}
+
+fn test_inpaint_fill_mode_parse_and_str() {
+	assert parse_inpaint_fill_mode('') == .original
+	assert parse_inpaint_fill_mode('original') == .original
+	assert parse_inpaint_fill_mode('fill_blur') == .fill_blur
+	assert parse_inpaint_fill_mode('blur') == .fill_blur
+	assert parse_inpaint_fill_mode('latent_noise') == .latent_noise
+	assert parse_inpaint_fill_mode('noise') == .latent_noise
+	assert InpaintFillMode.original.str() == 'original'
+	assert InpaintFillMode.fill_blur.str() == 'fill_blur'
+	assert InpaintFillMode.latent_noise.str() == 'latent_noise'
+}
+
+fn test_mask_dilation_erosion_exact_radius() {
+	w := 21
+	h := 21
+	mask := make_rect_mask(w, h, 8, 8, 12, 12)
+	dil := process_inpaint_mask(&mask, 2, 0, false) or { panic(err) }
+	// Expanded from [8..12] by radius 2 -> [6..14]
+	assert dil.pixels[(6 * w + 6) * 3] == 255
+	assert dil.pixels[(14 * w + 14) * 3] == 255
+	assert dil.pixels[(5 * w + 10) * 3] == 0
+	assert dil.pixels[(15 * w + 10) * 3] == 0
+	assert dil.pixels[(10 * w + 5) * 3] == 0
+	assert dil.pixels[(10 * w + 15) * 3] == 0
+
+	ero := process_inpaint_mask(&mask, -1, 0, false) or { panic(err) }
+	// Eroded from [8..12] by radius 1 -> [9..11]
+	assert ero.pixels[(9 * w + 9) * 3] == 255
+	assert ero.pixels[(11 * w + 11) * 3] == 255
+	assert ero.pixels[(8 * w + 10) * 3] == 0
+	assert ero.pixels[(12 * w + 10) * 3] == 0
+	assert ero.pixels[(10 * w + 8) * 3] == 0
+	assert ero.pixels[(10 * w + 12) * 3] == 0
+}
+
+fn test_mask_feather_monotonic_and_invert() {
+	w := 32
+	h := 16
+	mut mask := make_rect_mask(w, h, 16, 0, 31, 15)
+	fea := process_inpaint_mask(&mask, 0, 6, false) or { panic(err) }
+	row := 8 * w
+	// Smooth ramp across the vertical step edge at x=16.
+	mut mid_seen := false
+	for x := 0; x < w - 1; x++ {
+		v0 := fea.pixels[(row + x) * 3]
+		v1 := fea.pixels[(row + x + 1) * 3]
+		assert v1 >= v0, 'feather not monotonic at x=${x}: ${v0} -> ${v1}'
+		if v1 > 0 && v1 < 255 {
+			mid_seen = true
+		}
+	}
+	assert mid_seen, 'expected smooth intermediate feather values strictly in (0, 255)'
+	assert fea.pixels[(row + 0) * 3] == 0
+	assert fea.pixels[(row + 31) * 3] == 255
+
+	inv := process_inpaint_mask(&mask, 0, 6, true) or { panic(err) }
+	for i := 0; i < w * h; i++ {
+		assert int(fea.pixels[i * 3]) + int(inv.pixels[i * 3]) == 255
+	}
+}
+
+fn test_apply_inpaint_fill_modes() {
+	w := 32
+	h := 32
+	mut px := []u8{len: w * h * 3}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 3
+			v := if x >= 12 && x <= 19 && y >= 12 && y <= 19 { u8(240) } else { u8(20) }
+			px[off] = v
+			px[off + 1] = v
+			px[off + 2] = v
+		}
+	}
+	init_img := DecodedPixels{
+		pixels:   px
+		width:    w
+		height:   h
+		channels: 3
+		mime:     'image/png'
+	}
+	mask := make_rect_mask(w, h, 12, 12, 19, 19)
+
+	orig := apply_inpaint_fill(&init_img, &mask, .original, 7) or { panic(err) }
+	assert orig.pixels == init_img.pixels
+
+	blurred := apply_inpaint_fill(&init_img, &mask, .fill_blur, 7) or { panic(err) }
+	// Unmasked corner stays bit-exact; masked center softens significantly from 240.
+	assert blurred.pixels[0] == 20
+	assert blurred.pixels[(16 * w + 16) * 3] < 220
+
+	noisy1 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 42) or { panic(err) }
+	noisy2 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 42) or { panic(err) }
+	noisy3 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 99) or { panic(err) }
+	assert noisy1.pixels == noisy2.pixels
+	assert noisy1.pixels != noisy3.pixels
+	assert noisy1.pixels[0] == 20
+	assert noisy1.pixels[(16 * w + 16) * 3] != 240
+	// Dim mismatch rejected cleanly by apply_inpaint_fill.
+	small_mask := make_rect_mask(16, 16, 4, 4, 8, 8)
+	if _ := apply_inpaint_fill(&init_img, &small_mask, .fill_blur, 7) {
+		assert false, 'mismatched mask dims must fail closed'
+	}
+}
+
+fn test_inpaint_full_res_crop_and_paste_roundtrip() {
+	w := 64
+	h := 64
+	base := make_solid_rgb(w, h, 10, 50, 90)
+	mask := make_rect_mask(w, h, 20, 24, 35, 39)
+	box := compute_inpaint_crop_box_aligned(&mask, 8, w, h, 8) or { panic(err) }
+	// F1C Phase 3 Bug #9b: compute_inpaint_crop_box_aligned aligns to VAE stride 8.
+	assert box.x == 8 && box.y == 16 && box.w == 40 && box.h == 32
+	assert box.x % 8 == 0 && box.y % 8 == 0 && box.w % 8 == 0 && box.h % 8 == 0
+	box16 := compute_inpaint_crop_box_aligned(&mask, 8, w, h, 16) or { panic(err) }
+	assert box16.x % 16 == 0 && box16.y % 16 == 0 && box16.w % 16 == 0 && box16.h % 16 == 0
+	// Border-touching mask clamps cleanly inside image bounds.
+	edge_mask := make_rect_mask(w, h, 0, 0, 5, 5)
+	edge_box := compute_inpaint_crop_box_aligned(&edge_mask, 12, w, h, 8) or { panic(err) }
+	assert edge_box.x >= 0 && edge_box.y >= 0 && edge_box.x + edge_box.w <= w && edge_box.y + edge_box.h <= h
+	// Invalid stride rejected.
+	if _ := compute_inpaint_crop_box_aligned(&mask, 8, w, h, 0) {
+		assert false, 'stride=0 must fail closed'
+	}
+
+	empty_mask := make_solid_rgb(w, h, 0, 0, 0)
+	full_box := compute_inpaint_crop_box_aligned(&empty_mask, 16, w, h, 8) or { panic(err) }
+	assert full_box.x == 0 && full_box.y == 0 && full_box.w == w && full_box.h == h
+
+	cropped := crop_pixels(&base, box) or { panic(err) }
+	assert cropped.width == 40 && cropped.height == 32
+	assert cropped.pixels[0] == 10 && cropped.pixels[1] == 50 && cropped.pixels[2] == 90
+
+	patch := make_solid_rgb(40, 32, 200, 120, 40)
+	comp := paste_feathered_crop(&base, &patch, &mask, box) or { panic(err) }
+	// Inside mask -> patch color; outside mask -> bit-exact base color.
+	in_off := (30 * w + 28) * 3
+	assert comp.pixels[in_off] == 200 && comp.pixels[in_off + 1] == 120 && comp.pixels[in_off + 2] == 40
+	out_off := (10 * w + 10) * 3
+	assert comp.pixels[out_off] == 10 && comp.pixels[out_off + 1] == 50 && comp.pixels[out_off + 2] == 90
+
+	// Reject out-of-bounds crop box cleanly.
+	if _ := crop_pixels(&base, InpaintCropBox{ x: 50, y: 50, w: 32, h: 32 }) {
+		assert false, 'expected bounds error on OOB crop box'
+	}
+	eff_plan, eff_mask := prepare_wired_edit_args(WorkflowPlan{
+		stages: [WorkflowStage{ width: 64, height: 64, steps: 4, denoise: 1.0 }]
+	}, base, mask, f32(0.55), 4) or { panic(err) }
+	assert eff_plan.stages[0].denoise > 0.54 && eff_plan.stages[0].denoise < 0.56
+	if em := eff_mask {
+		assert em.pixels[(20 * w + 19) * 3] > 0 && em.pixels[(20 * w + 19) * 3] < 255
+	} else {
+		assert false, 'expected feathered mask output'
+	}
+}
+
+fn test_compute_soft_blend_mask_oracle_and_guards() {
+	base := [f32(0.0), 0.1, 0.25, 0.5, 0.75, 0.9, 1.0]
+
+	// Disabled returns base_mask bit-exact.
+	off := compute_soft_blend_mask(base, f32(0.5), SoftBlendConfig{
+		enabled: false
+	})!
+	assert off == base
+
+	// Enabled preserves exact exterior 0.0 and interior 1.0 and is strictly monotone.
+	cfg := SoftBlendConfig{
+		enabled:               true
+		schedule_bias:         1.5
+		preservation_strength: 0.6
+		transition_contrast:   4.0
+	}
+	early := compute_soft_blend_mask(base, f32(0.1), cfg)!
+	late := compute_soft_blend_mask(base, f32(0.9), cfg)!
+	assert early[0] == 0.0 && early[early.len - 1] == 1.0
+	assert late[0] == 0.0 && late[late.len - 1] == 1.0
+	for i := 1; i < early.len; i++ {
+		assert early[i] > early[i - 1], 'early soft mask must be strictly monotone'
+		assert late[i] > late[i - 1], 'late soft mask must be strictly monotone'
+	}
+	// Temporal preservation reduces transition-band mask value at later steps.
+	assert late[3] < early[3], 'expected late[3]=${late[3]} < early[3]=${early[3]}'
+
+	// transition_contrast == 0 reduces to pure power curve pow(m, schedule_bias).
+	pow_only := compute_soft_blend_mask(base, f32(0.5), SoftBlendConfig{
+		enabled:               true
+		schedule_bias:         2.0
+		preservation_strength: 0.5
+		transition_contrast:   0.0
+	})!
+	assert math.abs(f64(pow_only[3]) - 0.25) < 1e-6
+
+	// Default-DENY invalid inputs.
+	if _ := compute_soft_blend_mask([]f32{}, f32(0.5), cfg) {
+		assert false, 'expected empty mask rejection'
+	}
+	if _ := compute_soft_blend_mask(base, f32(1.5), cfg) {
+		assert false, 'expected step_frac > 1 rejection'
+	}
+	if _ := compute_soft_blend_mask(base, f32(0.5), SoftBlendConfig{
+		enabled:       true
+		schedule_bias: 0.0
+	}) {
+		assert false, 'expected zero schedule_bias rejection'
+	}
+	if _ := compute_soft_blend_mask([f32(math.nan()), 0.5], f32(0.5), cfg) {
+		assert false, 'expected NaN base_mask rejection'
+	}
+	if _ := compute_soft_blend_mask(base, f32(math.nan()), cfg) {
+		assert false, 'expected NaN step_frac rejection'
+	}
+	if _ := compute_soft_blend_mask([f32(-0.1), 0.5], f32(0.5), cfg) {
+		assert false, 'expected negative base_mask rejection'
+	}
+	if _ := compute_soft_blend_mask([f32(1.1), 0.5], f32(0.5), cfg) {
+		assert false, 'expected >1.0 base_mask rejection'
+	}
+}
+
+fn test_inpaint_crop_align_and_291_mask_regression() {
+	assert DiffusionArch.sd15.inpaint_crop_align() == 64
+	assert DiffusionArch.sdxl.inpaint_crop_align() == 64
+	assert DiffusionArch.qwen_image_21.inpaint_crop_align() == 16
+	assert DiffusionArch.qwen_image_v1.inpaint_crop_align() == 16
+	assert DiffusionArch.flux1.inpaint_crop_align() == 16
+	assert DiffusionArch.flux2.inpaint_crop_align() == 16
+	assert DiffusionArch.flux3_klein.inpaint_crop_align() == 16
+	assert DiffusionArch.sd35.inpaint_crop_align() == 16
+
+	// Regression for DOT26 BUG #3: 291x291 mask inside 512x512 with 32px padding.
+	// With stride=8, 291 + 64 = 355 -> 360px -> latent 45x45 (UNet skip mismatch 23 vs 24).
+	// With inpaint_crop_align()=64, crop dims are multiples of 64 -> latent dims multiples of 8.
+	align := DiffusionArch.sd15.inpaint_crop_align()
+	w := 512
+	h := 512
+	placements := [
+		[110, 110], // centered: [110..400] = 291px
+		[0, 0], // top-left corner: [0..290] = 291px
+		[221, 221], // bottom-right corner: [221..511] = 291px
+	]
+	for pos in placements {
+		x1 := pos[0]
+		y1 := pos[1]
+		mask := make_rect_mask(w, h, x1, y1, x1 + 290, y1 + 290)
+		box := compute_inpaint_crop_box_aligned(&mask, 32, w, h, align) or { panic(err) }
+		assert box.x >= 0 && box.y >= 0 && box.x + box.w <= w && box.y + box.h <= h
+		assert box.x <= x1 && box.x + box.w > x1 + 290
+		assert box.y <= y1 && box.y + box.h > y1 + 290
+		assert box.w % 64 == 0 && box.h % 64 == 0, 'expected 64-aligned crop, got ${box.w}x${box.h}'
+		lat_w := box.w / DiffusionArch.sd15.spatial_stride()
+		lat_h := box.h / DiffusionArch.sd15.spatial_stride()
+		assert lat_w % 8 == 0 && lat_h % 8 == 0, 'expected latent dims divisible by 8, got ${lat_w}x${lat_h}'
+	}
+}

@@ -1,7 +1,6 @@
 module server
 
 import cognition
-import json2
 import multimodal
 import net.http
 import strings
@@ -67,23 +66,23 @@ fn (mut h Handler) handle_anthropic_count_tokens(req http.Request) http.Response
 	}
 	h.prepare_server_tools_and_guards(mut req_map, 'anthropic', '')
 
-	msgs, media, _ := parse_anthropic_messages_full(req_map)
+	cfg := h.cfg_store.snapshot()
+	msgs, media, _ := parse_anthropic_messages_full_validated(req_map) or {
+		return err_resp(.bad_request, err.msg(), 'invalid_multimodal_role')
+	}
 	if msgs.len == 0 {
 		return err_resp(.bad_request, 'messages must be a non-empty array', 'invalid_request_error')
 	}
 	tools := cognition.canonicalize_tools(parse_anthropic_tools(req_map))
-	mut enable_think := (req_map['enable_thinking'] or { json2.Any(false) }).bool()
-	if th := req_map['thinking'] {
-		thm := th.as_map()
-		if (thm['type'] or { json2.Any('') }).str() == 'enabled' {
-			enable_think = true
-		}
-	}
-	prompt := tokenizer.render_chat_prompt(msgs, tools, enable_think, false, '')
+	fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
+	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
+		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
+	tpl_effort := map_template_reasoning_effort(fwd_extras.reasoning_effort)
+	prompt := tokenizer.render_chat_prompt_with_effort(msgs, tools, enable_think, preserve_think,
+		h.default_chat_template(''), tpl_effort)
 	toks := h.encode_prompt_tokens(prompt)
 	total_toks := toks.len + h.estimate_media_tokens(media)
 	params := parse_sampler_params(req_map)
-	fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
 	budget := h.compute_budget_for_request(total_toks, params, enable_think, fwd_extras)
 	return with_budget_headers(json_resp(.ok, '{"input_tokens":${total_toks}}'), budget)
 }
@@ -130,7 +129,7 @@ fn (mut h Handler) handle_responses_compact(req http.Request) http.Response {
 			content: transcript
 		},
 	]
-	compact_prompt := tokenizer.render_chat_prompt(compact_msgs, []tokenizer.ChatTool{}, false, false, '')
+	compact_prompt := tokenizer.render_chat_prompt(compact_msgs, []tokenizer.ChatTool{}, false, false, h.default_chat_template(''))
 	params := cognition.normalize_sampler_params(cognition.SamplerParams{
 		temperature: 0.0
 		top_p:       1.0
@@ -171,7 +170,7 @@ fn (mut h Handler) handle_responses_compact(req http.Request) http.Response {
 		}
 	}
 
-	encrypted := sign_compaction_summary(h.compaction_secret, summary)
+	encrypted := sign_compaction_summary(effective_compaction_secret(h.compaction_secret), summary)
 	resp_id := h.next_hex_id('resp')
 	cmp_id := h.next_hex_id('cmp')
 	created := time.now().unix()

@@ -1,3 +1,6 @@
+// Scope: Substrate NVML desktop gate, SHM telemetry, adaptive ECU thresholds, and parallel BPE parity.
+// Targets: thermal thresholds, expert heat/entropy, coverage watchdog, draft prefix, and generation config.
+// Invariants: bit-for-bit parity between parallel and serial BPE and safe NVML desktop gating.
 module substrate
 
 import config
@@ -277,4 +280,28 @@ fn test_load_generation_config() {
 	cfg2 := tokenizer.load_generation_config(tmp_dir)
 	assert cfg2.temperature == 0.0
 	assert cfg2.eos_token_ids == [u32(151645)]
+}
+
+fn test_shm_telemetry_dir_env_and_fallback() {
+	orig := os.getenv('XDG_RUNTIME_DIR')
+	defer {
+		if orig.len > 0 {
+			os.setenv('XDG_RUNTIME_DIR', orig, true)
+		} else {
+			os.unsetenv('XDG_RUNTIME_DIR')
+		}
+	}
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_shm_dir_test_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	os.setenv('XDG_RUNTIME_DIR', tmp_dir, true)
+	assert shm_telemetry_dir() == os.join_path(tmp_dir, 'engine-synthesis-shm')
+
+	os.setenv('XDG_RUNTIME_DIR', 'relative/path', true)
+	assert shm_telemetry_dir().starts_with('/dev/shm/esv-')
+
+	os.unsetenv('XDG_RUNTIME_DIR')
+	assert shm_telemetry_dir().starts_with('/dev/shm/esv-')
 }

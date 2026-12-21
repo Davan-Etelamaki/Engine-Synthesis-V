@@ -1,6 +1,7 @@
 module model
 
 import cuda
+import math
 
 pub struct GivensReservoirArgs {
 pub mut:
@@ -73,9 +74,89 @@ pub mut:
 	rng_seed            u64
 	global_scale        f32
 	bridge_gate_logit   f32
+	reservoir_state     []f32
+	reservoir_weights   []f32
+	reservoir_dim       int
+	max_state_norm      f32
+}
+
+// spectral_radius_scale estimates the dominant eigenvalue magnitude |lambda_max| of an n x n
+// row-major recurrent weight matrix W via power iteration and rescales W <- W / max(1, |lambda_max|)
+// so its spectral radius is bounded <= 1.0 (Aggarwal, Neural Networks and Deep Learning, 2018, Ch. 7.3-7.4).
+pub fn spectral_radius_scale(mut w []f32, n int, max_iters int) f32 {
+	if n <= 0 || w.len < n * n {
+		return f32(1.0)
+	}
+	iters := if max_iters > 0 { max_iters } else { 64 }
+	mut v := []f64{len: n}
+	inv_sqrt_n := 1.0 / math.sqrt(f64(n))
+	for i in 0 .. n {
+		v[i] = inv_sqrt_n
+	}
+	mut next_v := []f64{len: n}
+	mut lambda_est := f64(0.0)
+	for _ in 0 .. iters {
+		mut norm_sq := f64(0.0)
+		for r in 0 .. n {
+			mut acc := f64(0.0)
+			row_off := r * n
+			for c in 0 .. n {
+				acc += f64(w[row_off + c]) * v[c]
+			}
+			next_v[r] = acc
+			norm_sq += acc * acc
+		}
+		norm := math.sqrt(norm_sq)
+		if norm <= 1e-12 {
+			return f32(1.0)
+		}
+		lambda_est = norm
+		inv_norm := 1.0 / norm
+		for i in 0 .. n {
+			v[i] = next_v[i] * inv_norm
+		}
+	}
+	if lambda_est <= 1.0 {
+		return f32(1.0)
+	}
+	scale := f32(1.0 / lambda_est)
+	for i in 0 .. n * n {
+		w[i] *= scale
+	}
+	return scale
+}
+
+// bound_reservoir_state_norm clips a recurrent state vector in-place so ||s_t||_2 <= max_norm,
+// preserving direction when clipping triggers and leaving s_t unchanged when already within bound.
+pub fn bound_reservoir_state_norm(mut state []f32, max_norm f32) f32 {
+	if state.len == 0 || max_norm <= f32(0.0) {
+		return f32(0.0)
+	}
+	mut ss := f64(0.0)
+	for v in state {
+		ss += f64(v) * f64(v)
+	}
+	norm := math.sqrt(ss)
+	if norm <= f64(max_norm) {
+		return f32(norm)
+	}
+	scale := f32(f64(max_norm) / norm)
+	for i in 0 .. state.len {
+		state[i] *= scale
+	}
+	return max_norm
 }
 
 pub fn dispatch_givens_reservoir(args GivensReservoirArgs, stream cuda.Stream) int {
+	mut eff_global_scale := args.global_scale
+	if args.reservoir_weights.len > 0 && args.reservoir_dim > 0 {
+		mut w_buf := unsafe { args.reservoir_weights }
+		eff_global_scale *= spectral_radius_scale(mut w_buf, args.reservoir_dim, 64)
+	}
+	if args.reservoir_state.len > 0 && args.max_state_norm > f32(0.0) {
+		mut s_buf := unsafe { args.reservoir_state }
+		_ = bound_reservoir_state_norm(mut s_buf, args.max_state_norm)
+	}
 	if args.mode <= 0 {
 		return 0
 	}
@@ -83,7 +164,7 @@ pub fn dispatch_givens_reservoir(args GivensReservoirArgs, stream cuda.Stream) i
 		1 {
 			if args.acc_f32 != unsafe { nil } && args.out_q_e2m1 != unsafe { nil }
 				&& args.out_scales_e4m3 != unsafe { nil } && args.rows > 0 && args.cols > 0 {
-				return cuda.epilogue_nextlayer_nvfp4_quant_f16(args.acc_f32, args.wcscales, args.bias, args.smooth_next, args.out_f16, args.out_q_e2m1, args.out_scales_e4m3, args.tile_counters, args.rows, args.cols, args.had_block_size, args.global_scale, stream)
+				return cuda.epilogue_nextlayer_nvfp4_quant_f16(args.acc_f32, args.wcscales, args.bias, args.smooth_next, args.out_f16, args.out_q_e2m1, args.out_scales_e4m3, args.tile_counters, args.rows, args.cols, args.had_block_size, eff_global_scale, stream)
 			}
 		}
 		2 {

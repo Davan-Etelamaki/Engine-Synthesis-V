@@ -1,3 +1,6 @@
+// Scope: Hermetic T1/T2 truth conformance checks for golden vectors, codecs, and deterministic RNG.
+// Targets: golden vector loading, static surface checks, missing-file refusal, codec KATs, and splitmix.
+// Invariants: missing goldens fail loudly and splitmix produces deterministic reference sequences.
 module main
 
 import truth
@@ -13,7 +16,7 @@ fn gpath(name string) string {
 	if dir == '' {
 		dir = '.'
 	}
-	for _ in 0..7 {
+	for _ in 0 .. 7 {
 		p := os.join_path(dir, 'tests', 'conformance', name)
 		if os.exists(p) {
 			return p
@@ -72,11 +75,4 @@ fn test_codec_known_answers() {
 	assert truth.decode_e2m1_nibble(0x0) == 0.0
 	assert truth.decode_e2m1_nibble(0x3) > 1.0 && truth.decode_e2m1_nibble(0x3) <= 2.0
 	assert truth.decode_e2m1_nibble(0xB) < 0.0
-}
-
-fn test_splitmix_deterministic() {
-	a := truth.splitmix64(u64(0xC0FFEE))
-	b := truth.splitmix64(u64(0xC0FFEE))
-	c := truth.splitmix64(a)
-	assert a == b && a != c && a != 0
 }

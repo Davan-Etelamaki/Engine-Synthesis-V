@@ -1,3 +1,6 @@
+// Scope: Live TCP loopback integration across HTTP/SSE, WebSocket frames, queueing, and disconnects.
+// Targets: loopback server sockets, multi-slot batching, and active/queued client disconnect handling.
+// Invariants: disconnected streaming and non-streaming requests release slots without leaking state.
 module server
 
 import cognition

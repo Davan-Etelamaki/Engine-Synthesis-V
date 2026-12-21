@@ -25,19 +25,25 @@ __device__ __forceinline__ void cody_waite_sincos_rope(
     float& out_sin,
     float& out_cos)
 {
-    constexpr double INV_TWO_PI = 0.15915494309189533576888376337251;
-    constexpr double TWO_PI_HI  = 6.28318530717958623199592693708837;
-    constexpr double TWO_PI_LO  = 2.4492935982947064135790057515950e-16;
+    constexpr double INV_HALF_PI = 0.63661977236758134308;
+    constexpr double HALF_PI_HI  = 1.57079632673412561417;
+    constexpr double HALF_PI_MID = 6.07710050630396597660e-11;
+    constexpr double HALF_PI_LO  = 2.02226624879595063155e-21;
 
     double exponent = -2.0 * (double)pair_idx / (double)rotary_dim;
     double inv_freq = exp(exponent * log((double)base_theta));
     double angle = (double)pos * inv_freq;
-    double k = rint(angle * INV_TWO_PI);
-    double r = fma(-k, TWO_PI_HI, angle);
-    r = fma(-k, TWO_PI_LO, r);
-    double ds = 0.0;
-    double dc = 1.0;
-    sincos(r, &ds, &dc);
+    double qd = rint(angle * INV_HALF_PI);
+    double r = fma(-qd, HALF_PI_HI, angle);
+    r = fma(-qd, HALF_PI_MID, r);
+    r = fma(-qd, HALF_PI_LO, r);
+    double r2 = r * r;
+    double sr = r * (1.0 + r2 * (-1.0/6.0 + r2 * (1.0/120.0 + r2 * (-1.0/5040.0 + r2 * (1.0/362880.0 + r2 * (-1.0/39916800.0 + r2 * (1.0/6227020800.0)))))));
+    double cr = 1.0 + r2 * (-0.5 + r2 * (1.0/24.0 + r2 * (-1.0/720.0 + r2 * (1.0/40320.0 + r2 * (-1.0/3628800.0 + r2 * (1.0/479001600.0 + r2 * (-1.0/87178291200.0)))))));
+    int quad = static_cast<int>(static_cast<int64_t>(qd)) & 3;
+    double ds = (quad & 1) ? cr : sr;
+    double dc = (quad & 1) ? -sr : cr;
+    if (quad & 2) { ds = -ds; dc = -dc; }
     out_sin = (float)ds;
     out_cos = (float)dc;
 }

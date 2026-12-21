@@ -50,6 +50,11 @@ fn glyph_5x7(ch u8) [7]u8 {
 		`:` { return [u8(0x00), 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00]! }
 		`-` { return [u8(0x00), 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00]! }
 		`_` { return [u8(0x00), 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F]! }
+		`=` { return [u8(0x00), 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00]! }
+		`(` { return [u8(0x02), 0x04, 0x08, 0x08, 0x08, 0x04, 0x02]! }
+		`)` { return [u8(0x08), 0x04, 0x02, 0x02, 0x02, 0x04, 0x08]! }
+		`*` { return [u8(0x00), 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00]! }
+		`#` { return [u8(0x0A), 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A]! }
 		`%` { return [u8(0x19), 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13]! }
 		else { return [u8(0x00), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]! }
 	}
@@ -225,6 +230,92 @@ fn main() {
 			eprintln('write vid_f${i}.png failed: ${err}')
 			exit(1)
 		}
+	}
+
+	// 4. Check A: 512x256 RGBA transparent PNG with dark bold text ALPHA-PNG-42
+	mut alpha_buf := []u8{len: 512 * 256 * 4, init: u8(0)}
+	alpha_text := 'ALPHA-PNG-42'
+	alpha_scale := 5
+	ax0 := (512 - alpha_text.len * 6 * alpha_scale) / 2
+	ay0 := (256 - 7 * alpha_scale) / 2
+	for idx, ch in alpha_text {
+		rows := glyph_5x7(ch)
+		for ry := 0; ry < 7; ry++ {
+			bits := rows[ry]
+			for rx := 0; rx < 5; rx++ {
+				if ((bits >> (4 - rx)) & 1) != 0 {
+					for dy := 0; dy < alpha_scale; dy++ {
+						y := ay0 + ry * alpha_scale + dy
+						if y < 0 || y >= 256 {
+							continue
+						}
+						for dx := 0; dx < alpha_scale; dx++ {
+							x := ax0 + idx * 6 * alpha_scale + rx * alpha_scale + dx
+							if x < 0 || x >= 512 {
+								continue
+							}
+							off := (y * 512 + x) * 4
+							alpha_buf[off] = 10
+							alpha_buf[off + 1] = 10
+							alpha_buf[off + 2] = 10
+							alpha_buf[off + 3] = 255
+						}
+					}
+				}
+			}
+		}
+	}
+	stbi.stbi_write_png(os.join_path(out_dir, 'alpha_dark.png'), 512, 256, 4, alpha_buf.data, 512 * 4) or {
+		eprintln('write alpha_dark.png failed: ${err}')
+		exit(1)
+	}
+
+	// 5. Checks B & D: Banner PNGs (ZEBRA-111 red, TIGER-222 green, WHALE-333 blue)
+	banners := [
+		['banner_zebra.png', 'ZEBRA-111', '185', '25', '25'],
+		['banner_tiger.png', 'TIGER-222', '25', '145', '45'],
+		['banner_whale.png', 'WHALE-333', '25', '65', '185'],
+	]
+	for bn in banners {
+		mut bc := new_canvas(640, 240, u8(bn[2].int()), u8(bn[3].int()), u8(bn[4].int()))
+		b_scale := 9
+		bx0 := (640 - bn[1].len * 6 * b_scale) / 2
+		by0 := (240 - 7 * b_scale) / 2
+		bc.draw_text(bx0, by0, bn[1], b_scale, 255, 255, 255)
+		stbi.stbi_write_png(os.join_path(out_dir, bn[0]), bc.w, bc.h, 3, bc.rgb.data, bc.w * 3) or {
+			eprintln('write ${bn[0]} failed: ${err}')
+			exit(1)
+		}
+	}
+
+	// 6. Check C: 2560x1440 dark-theme code screenshot with 40 lines of readable bitmap monospace text
+	mut code_img := new_canvas(2560, 1440, 22, 24, 30)
+	for i := 1; i <= 40; i++ {
+		nnn := 100 + 7 * i
+		idx2 := '${i:02d}'
+		line := 'line_${idx2}: def compute_metric_${idx2}(x): return x * ${nnn}  # token=K${idx2}X9'
+		code_img.draw_text(60, 48 + (i - 1) * 33, line, 2, 225, 230, 240)
+	}
+	stbi.stbi_write_png(os.join_path(out_dir, 'code_2560x1440.png'), code_img.w, code_img.h, 3, code_img.rgb.data, code_img.w * 3) or {
+		eprintln('write code_2560x1440.png failed: ${err}')
+		exit(1)
+	}
+
+	// 7. Check D: Distinct ~4500-5000 token prefixes P and Q
+	mut pp := []string{cap: 195}
+	mut pq := []string{cap: 195}
+	for i := 1; i <= 195; i++ {
+		id4 := '${i:04d}'
+		pp << 'Sector alpha-${id4}: hydraulic pressure 14.29 bar, turbine rpm 3102, bearing temp 41.8 C, valve state open, audit ref P-${id4}.'
+		pq << 'Ledger omega-${id4}: freight manifest container 88412, customs tariff 7.45 pct, harbor berth 19, seal intact, audit ref Q-${id4}.'
+	}
+	os.write_file(os.join_path(out_dir, 'prefix_p.txt'), pp.join('\n') + '\n') or {
+		eprintln('write prefix_p.txt failed: ${err}')
+		exit(1)
+	}
+	os.write_file(os.join_path(out_dir, 'prefix_q.txt'), pq.join('\n') + '\n') or {
+		eprintln('write prefix_q.txt failed: ${err}')
+		exit(1)
 	}
 
 	println('Generated vision & video fixtures in ${out_dir}')

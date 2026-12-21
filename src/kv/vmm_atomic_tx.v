@@ -51,6 +51,7 @@ pub mut:
 	next_phys_handle     u64
 	free_page_ids        []int
 	reserved_page_ids    []int
+	reserved_set         map[int]bool
 	live_page_handles    map[int][]u64
 	quarantined_page_ids map[int]bool
 	failed_map_cleanup   []u64
@@ -104,6 +105,7 @@ pub fn new_vmm_atomic_tx_pool(num_layers int, max_pages int, page_bytes u64, bud
 		next_phys_handle:     2
 		free_page_ids:        free_ids
 		reserved_page_ids:    []int{cap: max_reserved}
+		reserved_set:         map[int]bool{}
 		live_page_handles:    map[int][]u64{}
 		quarantined_page_ids: map[int]bool{}
 		failed_map_cleanup:   []u64{}
@@ -245,7 +247,9 @@ pub fn (mut p VmmAtomicTxPool) allocate_page_atomic(page_id int) VmmTxResult {
 			if rollback_failed {
 				p.quarantined_page_ids[page_id] = true
 				_ = remove_int_value(mut p.free_page_ids, page_id)
-				_ = remove_int_value(mut p.reserved_page_ids, page_id)
+				if remove_int_value(mut p.reserved_page_ids, page_id) {
+					p.reserved_set.delete(page_id)
+				}
 				p.transaction_failed = true
 				// Refund only cleanly released layers; damaged handles remain charged until close().
 				clean_layers := p.num_layers - retained_layers
@@ -319,6 +323,7 @@ pub fn (mut p VmmAtomicTxPool) prealloc_background_step() int {
 			break
 		}
 		p.reserved_page_ids << pid
+		p.reserved_set[pid] = true
 		added++
 	}
 	return added
@@ -333,6 +338,7 @@ pub fn (mut p VmmAtomicTxPool) fast_alloc_page() !int {
 	}
 	if p.reserved_page_ids.len > 0 {
 		pid := p.reserved_page_ids.pop()
+		p.reserved_set.delete(pid)
 		if p.reserved_page_ids.len < p.min_reserved {
 			p.prealloc_signals++
 		}
@@ -365,8 +371,12 @@ pub fn (mut p VmmAtomicTxPool) fast_free_page(page_id int) !bool {
 	if page_id !in p.live_page_handles {
 		return error('page_id is not live')
 	}
+	if p.reserved_set[page_id] {
+		return error('page_id ${page_id} is already reserved')
+	}
 	if p.reserved_page_ids.len < p.max_reserved {
 		p.reserved_page_ids << page_id
+		p.reserved_set[page_id] = true
 		return false
 	}
 	// Reserved pool at upper hysteresis watermark: unmap and release handles.
@@ -395,6 +405,7 @@ pub fn (mut p VmmAtomicTxPool) close() int {
 	}
 	p.live_page_handles.clear()
 	p.reserved_page_ids.clear()
+	p.reserved_set.clear()
 
 	if p.retained_cleanup_count() > 0 {
 		p.total_releases += u64(p.failed_map_cleanup.len)
@@ -556,5 +567,102 @@ pub fn plan_speculative_kv_accept(accepted_indices []int, ctx_len int, suffix_ba
 		dead_copies_eliminated: dead_eliminated
 		self_copies_eliminated: self_eliminated
 		next_ctx_len:           ctx_len + count
+	}
+}
+
+pub struct VmmMultiPoolAllocEntry {
+pub:
+	pool_idx     int
+	page_id      int
+	from_reserve bool
+}
+
+pub struct VmmMultiPoolTxResult {
+pub:
+	committed               bool
+	failed_pool_idx         int = -1
+	allocated_pages         []VmmMultiPoolAllocEntry
+	rolled_back_pages       int
+	recovered_reserve_pages int
+	leaked_pages            int
+	err_msg                 string
+}
+
+// vmm_multipool_allocate_atomic coordinates an all-or-nothing page allocation
+// across multiple VMM pools. If any pool fails partway through, all previously
+// allocated pages across every pool are rolled back in reverse order, reserve
+// capacity is recovered, and exact leak accounting is reported.
+pub fn vmm_multipool_allocate_atomic(mut pools []VmmAtomicTxPool, pages_per_pool []int) VmmMultiPoolTxResult {
+	if pools.len == 0 || pools.len != pages_per_pool.len {
+		return VmmMultiPoolTxResult{
+			committed: false
+			err_msg:   'pools and pages_per_pool must be non-empty and equal length'
+		}
+	}
+	mut initial_in_use := []int{len: pools.len}
+	mut initial_reserved := []int{len: pools.len}
+	for i in 0 .. pools.len {
+		if pages_per_pool[i] < 0 {
+			return VmmMultiPoolTxResult{
+				committed:       false
+				failed_pool_idx: i
+				err_msg:         'pages_per_pool must be non-negative'
+			}
+		}
+		initial_reserved[i] = pools[i].reserved_page_ids.len
+		initial_in_use[i] = pools[i].live_page_handles.len - pools[i].reserved_page_ids.len
+	}
+
+	mut allocated := []VmmMultiPoolAllocEntry{}
+	for pool_idx in 0 .. pools.len {
+		need := pages_per_pool[pool_idx]
+		for _ in 0 .. need {
+			from_reserve := pools[pool_idx].reserved_page_ids.len > 0
+			pid := pools[pool_idx].fast_alloc_page() or {
+				mut rolled_back := 0
+				mut recovered_reserve := 0
+				for k := allocated.len - 1; k >= 0; k-- {
+					entry := allocated[k]
+					unmapped := pools[entry.pool_idx].fast_free_page(entry.page_id) or { continue }
+					rolled_back++
+					if !unmapped {
+						recovered_reserve++
+					}
+				}
+				// Recover reserve capacity on any pool that dipped below its pre-tx reserve depth.
+				for i in 0 .. pools.len {
+					if pools[i].reserved_page_ids.len < initial_reserved[i] {
+						recovered_reserve += pools[i].prealloc_background_step()
+					}
+				}
+				mut leaked := 0
+				for i in 0 .. pools.len {
+					final_in_use := pools[i].live_page_handles.len - pools[i].reserved_page_ids.len
+					if final_in_use > initial_in_use[i] {
+						leaked += final_in_use - initial_in_use[i]
+					}
+				}
+				return VmmMultiPoolTxResult{
+					committed:               false
+					failed_pool_idx:         pool_idx
+					allocated_pages:         []VmmMultiPoolAllocEntry{}
+					rolled_back_pages:       rolled_back
+					recovered_reserve_pages: recovered_reserve
+					leaked_pages:            leaked
+					err_msg:                 'pool ${pool_idx} allocation failed: ${err.msg()}'
+				}
+			}
+			allocated << VmmMultiPoolAllocEntry{
+				pool_idx:     pool_idx
+				page_id:      pid
+				from_reserve: from_reserve
+			}
+		}
+	}
+
+	return VmmMultiPoolTxResult{
+		committed:       true
+		failed_pool_idx: -1
+		allocated_pages: allocated
 	}
 }

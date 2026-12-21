@@ -1,3 +1,6 @@
+// Scope: End-to-end 3-tier KV offload composition across VRAM, RAM, and NVMe DiskTier.
+// Targets: full spill/promote round-trip and single-byte disk corruption sabotage test.
+// Invariants: bit-exact payload restoration on clean reads and loud rejection of any corrupted disk page.
 module main
 
 import config

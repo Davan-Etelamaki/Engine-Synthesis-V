@@ -1,3 +1,6 @@
+// Scope: DFlash tree-verify dispatch gating, CUDA graph bucket eligibility, and pruning.
+// Targets: wide FA2 routing, row-count graph keys, EV bucket selection, 16-node trees, and stop truncation.
+// Invariants: safe disabled fallback, deep-spine floor enforcement, and accurate tree acceptance truncation.
 module model
 
 import config
@@ -28,9 +31,11 @@ fn test_can_use_cuda_graph_for_rows_unlocks_32_to_256_and_slot_key() {
 	assert !can_use_cuda_graph_for_rows(16, 1, 16, false, false, false, true, false, true, false, false, false, false)
 	assert !can_use_cuda_graph_for_rows(32, 1, 32, true, false, false, false, false, true, false, false, false, false)
 	assert can_use_cuda_graph_for_rows(16, 1, 16, true, false, false, false, false, true, false, false, false, false)
-	// Multi-lane decode still allowed up to rows == bsz <= 8
+	// Multi-lane decode allowed up to rows == bsz <= 256 within bucket
 	assert can_use_cuda_graph_for_rows(8, 8, 8, false, false, false, false, false, true, false, false, false, false)
-	assert !can_use_cuda_graph_for_rows(9, 9, 16, false, false, false, false, false, true, false, false, false, false)
+	assert can_use_cuda_graph_for_rows(9, 9, 16, false, false, false, false, false, true, false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(17, 17, 16, false, false, false, false, false, true, false, false, false, false)
+	assert !can_use_cuda_graph_for_rows(257, 257, 256, false, false, false, false, false, true, false, false, false, false)
 	// Slot key avoids fragmentation when ple_state.loaded is false
 	assert graph_bucket_slot_key(1, 16, false, 3) == 0
 	assert graph_bucket_slot_key(1, 1, true, 3) == 0
@@ -151,13 +156,13 @@ fn test_should_dispatch_dflash_tree_verify_guards() {
 	// Wide linear drafts (empty draft_parents) and >15 draft tokens stay on linear verify.
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 0, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 16, 16, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 17)
-	// Grammar and penalties stay on linear verify; temp > 0 is unlocked via coupled non-greedy tree verify.
+	// Grammar, penalties, and non-greedy (temp > 0 or eff_temp > 0) stay on linear verify.
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, true, 0.0, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.1, 0.0, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.2, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.2, false, false, 0, 0, 9)
-	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.6, 0.6, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
-	assert should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.3, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.6, 0.6, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
+	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.3, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, -0.1, 0.0, 1.0, 0.0, 0.0, false, false, 0, 0, 9)
 	// Finite thinking budget within 16 tokens skips tree verify; >16 remaining and unlimited allow it.
 	assert !should_dispatch_dflash_tree_verify(true, 'tree_verify', false, false, 8, 8, 1, false, 0, false, 0.0, 0.0, 1.0, 0.0, 0.0, true, true, 100, 84, 9)

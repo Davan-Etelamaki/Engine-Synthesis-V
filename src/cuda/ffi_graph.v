@@ -1,0 +1,856 @@
+module cuda
+
+import sync
+import time
+
+#flag -I @VMODROOT/kernels/include
+#include <es_kernels.h>
+
+$if cuda ? {
+	#include <es_cudart_compat.h>
+
+	fn C.cudaDeviceSynchronize() int
+}
+
+pub fn device_synchronize() int {
+	$if cuda ? {
+		return C.cudaDeviceSynchronize()
+	}
+	return 0
+}
+
+pub fn stream_begin_capture(stream Stream) int {
+	$if cuda ? {
+		return C.cudaStreamBeginCapture(stream, cuda_stream_capture_mode_relaxed)
+	}
+	_ = stream
+	return 0
+}
+
+pub fn stream_end_capture_and_instantiate(stream Stream, out_graph &Graph, out_exec &GraphExec) int {
+	$if cuda ? {
+		mut gr := voidptr(unsafe { nil })
+		rc_end := C.cudaStreamEndCapture(stream, &gr)
+		if rc_end != 0 {
+			return rc_end
+		}
+		mut ex := voidptr(unsafe { nil })
+		rc_inst := C.cudaGraphInstantiate(&ex, gr, 0)
+		if rc_inst != 0 {
+			C.cudaGraphDestroy(gr)
+			return rc_inst
+		}
+		_ = graph_upload(ex, stream)
+		unsafe {
+			*out_graph = gr
+			*out_exec = ex
+		}
+		return 0
+	}
+	_ = stream
+	_ = out_graph
+	_ = out_exec
+	return 0
+}
+
+pub fn graph_upload(exec GraphExec, stream Stream) int {
+	$if cuda ? {
+		if exec != unsafe { nil } {
+			return C.cudaGraphUpload(exec, stream)
+		}
+	}
+	_ = exec
+	_ = stream
+	return 0
+}
+
+pub fn graph_launch(exec GraphExec, stream Stream) int {
+	$if cuda ? {
+		if exec != unsafe { nil } {
+			return C.cudaGraphLaunch(exec, stream)
+		}
+	}
+	_ = exec
+	_ = stream
+	return 0
+}
+
+pub fn graph_destroy_pair(graph Graph, exec GraphExec) {
+	$if cuda ? {
+		if exec != unsafe { nil } {
+			C.cudaGraphExecDestroy(exec)
+		}
+		if graph != unsafe { nil } {
+			C.cudaGraphDestroy(graph)
+		}
+	}
+	_ = graph
+	_ = exec
+}
+
+// CUDA Graph bucket capture & replay runner keyed by (bucket_rows, max_seq_pages)
+// plus exact token width (':w<rows>') only when I-1 multi-row extents are armed
+// (EXL3_DEV_EXTENTS); with the gate OFF keys and graphs are identical to before.
+pub struct GraphBucketKey {
+pub:
+	bucket_rows            int
+	max_seq_pages          int
+	rows                   int    // 0 = legacy single-width key; >0 = exact capture width
+	bsz                    int    // 0/1 = single-sequence; >1 = multi-lane batched decode
+	full_greedy            bool   // true = graph captures layers + final collapse/norm + lm_head + cast + greedy argmax
+	staged_gdn             bool   // true = GDN staged_mode=1 (writes stage_*), false = base_*
+	use_qsa_topk           bool   // true = QSA top-K paged attention path active
+	gdn_state_ef_enabled   bool   // true = GDN INT8 error-feedback decode path active
+	long_kv                bool   // true = KV length >= 2048 (HBM-bound long context)
+	photon_active          bool   // true = PHOTON coarse-to-fine page selection active
+	slot_id                int    // >0 when verify_ckpt or multi-row PLE bakes slot0 into graph
+	rope_pos_active        bool   // true = separate M-RoPE d_rope_positions active (non-fused KV append)
+	dflash_active          bool   // true = DFlash2 target-layer tap active inside graph
+	tree_verify            bool   // true = tree-verify QSA mask, GDN Strahler, PLE tree conv
+	gdn_state_int8         bool   // true = GDN INT8 state path active
+	gdn_state_f16          bool   // true = GDN FP16 state path active
+	gdn_fp8s               bool   // true = GDN FP8s state path active
+	hc_int8                bool   // true = HC INT8 mixer path active
+	hc_int4                bool   // true = HC INT4 mixer path active
+	sealkv_enabled         bool   // true = SealKV open-tail FP16 ring active
+	lora_active            bool   // true = LoRA adapter stack active
+	verify_ckpt_active     bool   // true = GDN verify checkpoint ring active
+	proj_keep_active       bool   // true = GDN proj_keep arena active
+	deltalog_verify_active bool   // true = GDN deltalog verify path active
+	loop_passes            int    // >1 when looped transformer passes != 1
+	kv_codec               string // non-empty when non-default KV codec selected
+	gr_coop_enabled        bool   // true = cooperative GR mix path active
+	power_mode             string // non-empty when non-default power mode selected
+	dsa_use_fp8            bool   // true = NemoChonk DSA FP8 KV cache active
+	mtp_subvocab           bool   // true = NemoChonk MTP dynamic subvocab active
+	shortlist              bool   // true = NemoChonk MTP shortlist active
+	fp8_active             bool   // true = NemoChonk MTP FP8 linear active
+}
+
+pub fn (k GraphBucketKey) str_key() string {
+	mut base := if k.rows > 0 {
+		'${k.bucket_rows}:${k.max_seq_pages}:w${k.rows}'
+	} else {
+		'${k.bucket_rows}:${k.max_seq_pages}'
+	}
+	if k.bsz > 1 {
+		base += ':b${k.bsz}'
+	}
+	if k.full_greedy {
+		base += ':fg'
+	}
+	if k.staged_gdn {
+		base += ':sg'
+	}
+	if k.use_qsa_topk {
+		base += ':qsa'
+	}
+	if k.gdn_state_ef_enabled {
+		base += ':ef'
+	}
+	if k.long_kv {
+		base += ':lkv'
+	}
+	if k.photon_active {
+		base += ':ph'
+	}
+	if k.slot_id > 0 { base += ':sl${k.slot_id}' }
+	if k.rope_pos_active { base += ':rp' }
+	if k.dflash_active { base += ':df' }
+	if k.tree_verify { base += ':tv' }
+	if k.gdn_state_int8 { base += ':gi8' }
+	if k.gdn_state_f16 { base += ':gf16' }
+	if k.gdn_fp8s { base += ':gfp8' }
+	if k.hc_int8 { base += ':hci8' }
+	if k.hc_int4 { base += ':hci4' }
+	if k.sealkv_enabled { base += ':skv' }
+	if k.lora_active { base += ':lora' }
+	if k.verify_ckpt_active { base += ':vck' }
+	if k.proj_keep_active { base += ':pk' }
+	if k.deltalog_verify_active { base += ':dlv' }
+	if k.loop_passes > 1 { base += ':lp${k.loop_passes}' }
+	if k.kv_codec.len > 0 { base += ':kvc_${k.kv_codec}' }
+	if k.gr_coop_enabled { base += ':grc' }
+	if k.power_mode.len > 0 { base += ':pm_${k.power_mode}' }
+	if k.dsa_use_fp8 { base += ':dfp8' }
+	if k.mtp_subvocab { base += ':msv' }
+	if k.shortlist { base += ':msl' }
+	if k.fp8_active { base += ':fp8' }
+	return base
+}
+
+pub fn (k GraphBucketKey) shape_key() string {
+	mut base := if k.rows > 0 {
+		'${k.bucket_rows}:${k.max_seq_pages}:w${k.rows}'
+	} else {
+		'${k.bucket_rows}:${k.max_seq_pages}'
+	}
+	if k.bsz > 1 {
+		base += ':b${k.bsz}'
+	}
+	if k.full_greedy {
+		base += ':fg'
+	}
+	if k.staged_gdn {
+		base += ':sg'
+	}
+	if k.use_qsa_topk {
+		base += ':qsa'
+	}
+	if k.gdn_state_ef_enabled {
+		base += ':ef'
+	}
+	if k.long_kv {
+		base += ':lkv'
+	}
+	if k.photon_active { base += ':ph' }
+	if k.rope_pos_active { base += ':rp' }
+	if k.dflash_active { base += ':df' }
+	if k.tree_verify { base += ':tv' }
+	if k.gdn_state_int8 { base += ':gi8' }
+	if k.gdn_state_f16 { base += ':gf16' }
+	if k.gdn_fp8s { base += ':gfp8' }
+	if k.hc_int8 { base += ':hci8' }
+	if k.hc_int4 { base += ':hci4' }
+	if k.sealkv_enabled { base += ':skv' }
+	if k.lora_active { base += ':lora' }
+	if k.verify_ckpt_active { base += ':vck' }
+	if k.proj_keep_active { base += ':pk' }
+	if k.deltalog_verify_active { base += ':dlv' }
+	if k.loop_passes > 1 { base += ':lp${k.loop_passes}' }
+	if k.kv_codec.len > 0 { base += ':kvc_${k.kv_codec}' }
+	if k.gr_coop_enabled { base += ':grc' }
+	if k.power_mode.len > 0 { base += ':pm_${k.power_mode}' }
+	if k.dsa_use_fp8 { base += ':dfp8' }
+	if k.mtp_subvocab { base += ':msv' }
+	if k.shortlist { base += ':msl' }
+	if k.fp8_active { base += ':fp8' }
+	return base
+}
+
+pub fn (k GraphBucketKey) moving_key() string {
+	return 'sl${k.slot_id}'
+}
+
+pub struct GraphBucketEntry {
+pub:
+	key GraphBucketKey
+pub mut:
+	graph           Graph
+	exec            GraphExec
+	desc            C.EsGraphDesc
+	captured        bool
+	replay_count    u64
+	last_used       u64
+	host_seqlens    []i32
+	host_table      []i32
+	host_row_ids    []i32
+	last_bt_hash    u64
+	last_slot_hash  u64
+	last_md_bsz     int
+	last_bt_dst_ptr u64
+}
+
+pub struct GraphBucketRunner {
+pub:
+	buckets       []int
+	max_seq_pages int
+pub mut:
+	max_cached_graphs     int = 48
+	tier_ways             int = 4
+	sighting_need         int = 2
+	use_clock             u64
+	entries               map[string]GraphBucketEntry
+	sightings             map[string]int
+	capture_mu            &sync.Mutex = sync.new_mutex()
+	capture_locked        bool
+	cooldown_until_ms     i64
+	capture_fail_count    int
+	cooldown_ms           i64 = 250
+	aux_stream            Stream
+	dma_stream            Stream
+	exec_update_hits      u64
+	exec_update_fallbacks u64
+	tier_evictions        u64
+	d_lane_slots          &i32 = unsafe { nil }
+	lane_table_cap        int
+	host_lane_slots       []i32
+	last_key_valid        bool
+	last_key              GraphBucketKey
+	last_entry            &GraphBucketEntry = unsafe { nil }
+	// Fixed flat lookup table for batch/bucket sizes [1..8] bypassing map hashing on decode.
+	fast_bsz_valid [9]bool
+	fast_bsz_key   [9]GraphBucketKey
+	fast_bsz_entry [9]&GraphBucketEntry
+}
+
+pub fn new_graph_bucket_runner(buckets []int, max_seq_pages int) GraphBucketRunner {
+	mut sorted := buckets.clone()
+	sorted.sort()
+	return GraphBucketRunner{
+		buckets:       sorted
+		max_seq_pages: max_seq_pages
+		entries:       map[string]GraphBucketEntry{}
+		sightings:     map[string]int{}
+		capture_mu:    sync.new_mutex()
+	}
+}
+
+// should_capture gates graph capture behind a sighting threshold (default 2) so
+// one-shot transient shapes do not pollute the graph cache.
+pub fn (mut r GraphBucketRunner) should_capture(key GraphBucketKey) bool {
+	sk := key.str_key()
+	if e := r.entries[sk] {
+		if e.captured {
+			return false
+		}
+	}
+	need := if (key.rows <= 16 && key.bsz <= 8) || (key.rows >= 16 && key.rows == key.bucket_rows) {
+		1
+	} else if r.sighting_need > 0 {
+		r.sighting_need
+	} else {
+		1
+	}
+	cnt := (r.sightings[sk] or { 0 }) + 1
+	r.sightings[sk] = cnt
+	return cnt >= need
+}
+
+fn (mut r GraphBucketRunner) free_evicted_entry(mut ev GraphBucketEntry) {
+	$if cuda ? {
+		if r.aux_stream != unsafe { nil } {
+			_ = C.cudaStreamSynchronize(r.aux_stream)
+		}
+		if r.dma_stream != unsafe { nil } {
+			_ = C.cudaStreamSynchronize(r.dma_stream)
+		}
+		if ev.exec != unsafe { nil } || ev.graph != unsafe { nil }
+			|| ev.desc.d_cache_seqlens != unsafe { nil }
+			|| ev.desc.d_block_table != unsafe { nil }
+			|| ev.desc.d_row_ids != unsafe { nil } {
+			_ = C.cudaDeviceSynchronize()
+		}
+		if ev.exec != unsafe { nil } {
+			C.cudaGraphExecDestroy(ev.exec)
+			ev.exec = unsafe { nil }
+		}
+		if ev.graph != unsafe { nil } {
+			C.cudaGraphDestroy(ev.graph)
+			ev.graph = unsafe { nil }
+		}
+	}
+	if ev.desc.d_cache_seqlens != unsafe { nil } {
+		free_device(ev.desc.d_cache_seqlens)
+		ev.desc.d_cache_seqlens = unsafe { nil }
+	}
+	if ev.desc.d_block_table != unsafe { nil } {
+		free_device(ev.desc.d_block_table)
+		ev.desc.d_block_table = unsafe { nil }
+	}
+	if ev.desc.d_row_ids != unsafe { nil } {
+		free_device(ev.desc.d_row_ids)
+		ev.desc.d_row_ids = unsafe { nil }
+	}
+	ev.captured = false
+	r.clear_fast_cache()
+}
+
+// evict_shape_tier_if_full enforces a 2-tier (shape, moving) N-way LRU (default 4 ways
+// per shape_key) so moving variants cannot crowd out other shapes.
+fn (mut r GraphBucketRunner) evict_shape_tier_if_full(key GraphBucketKey) {
+	ways := if r.tier_ways > 0 { r.tier_ways } else { 4 }
+	target_shape := key.shape_key()
+	exclude_key := key.str_key()
+	for {
+		mut shape_n := 0
+		mut oldest_k := ''
+		mut oldest_ts := u64(0xFFFFFFFFFFFFFFFF)
+		for k, e in r.entries {
+			if k == exclude_key || !e.captured {
+				continue
+			}
+			if e.key.shape_key() != target_shape {
+				continue
+			}
+			shape_n++
+			if e.last_used < oldest_ts {
+				oldest_ts = e.last_used
+				oldest_k = k
+			}
+		}
+		if shape_n < ways || oldest_k.len == 0 {
+			break
+		}
+		mut ev := r.entries[oldest_k] or { break }
+		r.free_evicted_entry(mut ev)
+		r.entries[oldest_k] = ev
+		r.tier_evictions++
+	}
+}
+
+pub fn (mut r GraphBucketRunner) attach_streams(sp StreamPair) {
+	r.aux_stream = sp.aux
+	r.dma_stream = sp.dma
+}
+
+pub fn (r &GraphBucketRunner) select_bucket(active_rows int) int {
+	if active_rows <= 0 {
+		return 0
+	}
+	for b in r.buckets {
+		if b >= active_rows {
+			return b
+		}
+	}
+	return 0
+}
+
+@[inline]
+fn fast_bsz_slot(key GraphBucketKey) int {
+	if key.bsz >= 1 && key.bsz <= 8 {
+		return key.bsz
+	}
+	if key.bsz == 0 && key.bucket_rows >= 1 && key.bucket_rows <= 8 {
+		return key.bucket_rows
+	}
+	return -1
+}
+
+fn (mut r GraphBucketRunner) clear_fast_cache() {
+	r.last_key_valid = false
+	r.last_entry = unsafe { nil }
+	for i := 0; i < 9; i++ {
+		r.fast_bsz_valid[i] = false
+		r.fast_bsz_entry[i] = unsafe { nil }
+	}
+}
+
+pub fn (mut r GraphBucketRunner) get_or_alloc(key GraphBucketKey) !&GraphBucketEntry {
+	slot := fast_bsz_slot(key)
+	if slot >= 1 && r.fast_bsz_valid[slot] && r.fast_bsz_key[slot] == key
+		&& r.fast_bsz_entry[slot] != unsafe { nil } {
+		return r.fast_bsz_entry[slot]
+	}
+	if r.last_key_valid && r.last_key == key && r.last_entry != unsafe { nil } {
+		if slot >= 1 {
+			r.fast_bsz_valid[slot] = true
+			r.fast_bsz_key[slot] = key
+			r.fast_bsz_entry[slot] = r.last_entry
+		}
+		return r.last_entry
+	}
+	sk := key.str_key()
+	if sk !in r.entries {
+		mut d_seqlens := &i32(unsafe { nil })
+		mut d_table := &i32(unsafe { nil })
+		mut d_rows := &i32(unsafe { nil })
+		if is_cuda_enabled() && key.bucket_rows > 0 && key.max_seq_pages > 0 {
+			new_seqlens := malloc_device(u64(key.bucket_rows) * 4)!
+			new_table := malloc_device(u64(key.bucket_rows) * u64(key.max_seq_pages) * 4) or {
+				free_device(new_seqlens)
+				return err
+			}
+			new_rows := malloc_device(u64(key.bucket_rows) * 4) or {
+				free_device(new_table)
+				free_device(new_seqlens)
+				return err
+			}
+			d_seqlens = unsafe { &i32(new_seqlens) }
+			d_table = unsafe { &i32(new_table) }
+			d_rows = unsafe { &i32(new_rows) }
+		}
+		// Inserting into r.entries may rehash existing value buckets; invalidate cached pointers.
+		r.clear_fast_cache()
+		r.entries[sk] = GraphBucketEntry{
+			key:          key
+			desc:         C.EsGraphDesc{
+				active_rows:     0
+				bucket_rows:     i32(key.bucket_rows)
+				max_seq_pages:   i32(key.max_seq_pages)
+				extra_tokens:    1
+				d_cache_seqlens: d_seqlens
+				d_block_table:   d_table
+				d_row_ids:       d_rows
+			}
+			host_seqlens: []i32{len: key.bucket_rows}
+			host_table:   []i32{len: key.bucket_rows * key.max_seq_pages}
+			host_row_ids: []i32{len: key.bucket_rows}
+		}
+	}
+	entry := unsafe { &r.entries[sk] }
+	r.last_key_valid = true
+	r.last_key = key
+	r.last_entry = entry
+	if slot >= 1 {
+		r.fast_bsz_valid[slot] = true
+		r.fast_bsz_key[slot] = key
+		r.fast_bsz_entry[slot] = entry
+	}
+	return entry
+}
+
+fn (mut r GraphBucketRunner) evict_lru_if_full(exclude_key string) {
+	if r.max_cached_graphs <= 0 {
+		return
+	}
+	for {
+		mut captured_n := 0
+		mut oldest_k := ''
+		mut oldest_ts := u64(0xFFFFFFFFFFFFFFFF)
+		for k, e in r.entries {
+			if k == exclude_key || !e.captured {
+				continue
+			}
+			captured_n++
+			if e.last_used < oldest_ts {
+				oldest_ts = e.last_used
+				oldest_k = k
+			}
+		}
+		if captured_n < r.max_cached_graphs || oldest_k.len == 0 {
+			break
+		}
+		mut ev := r.entries[oldest_k] or { break }
+		r.free_evicted_entry(mut ev)
+		r.entries[oldest_k] = ev
+	}
+}
+
+fn (mut r GraphBucketRunner) evict_lru_half(keep_key GraphBucketKey) int {
+	keep := keep_key.str_key()
+	mut keys := []string{}
+	mut times := []u64{}
+	for k, e in r.entries {
+		if k == keep || !e.captured {
+			continue
+		}
+		keys << k
+		times << e.last_used
+	}
+	if keys.len == 0 {
+		return 0
+	}
+	// Sort ascending by last_used so oldest graphs are evicted first.
+	for i := 0; i < keys.len; i++ {
+		mut min_idx := i
+		for j := i + 1; j < keys.len; j++ {
+			if times[j] < times[min_idx] {
+				min_idx = j
+			}
+		}
+		if min_idx != i {
+			tk := keys[i]
+			keys[i] = keys[min_idx]
+			keys[min_idx] = tk
+			tt := times[i]
+			times[i] = times[min_idx]
+			times[min_idx] = tt
+		}
+	}
+	mut to_evict := keys.len / 2
+	if to_evict < 1 {
+		to_evict = 1
+	}
+	mut evicted := 0
+	for i := 0; i < to_evict; i++ {
+		k := keys[i]
+		mut ev := r.entries[k] or { continue }
+		r.free_evicted_entry(mut ev)
+		r.entries[k] = ev
+		evicted++
+	}
+	return evicted
+}
+
+fn (mut r GraphBucketRunner) tighten_cap_and_cooldown() {
+	if r.max_cached_graphs > 4 {
+		next_cap := r.max_cached_graphs * 3 / 4
+		r.max_cached_graphs = if next_cap >= 4 { next_cap } else { 4 }
+	}
+	r.capture_fail_count++
+	cd := if r.cooldown_ms > 0 { r.cooldown_ms } else { i64(250) }
+	r.cooldown_until_ms = time.now().unix_milli() + cd
+}
+
+fn (mut r GraphBucketRunner) sync_aux_and_dma_streams() {
+	$if cuda ? {
+		if r.aux_stream != unsafe { nil } {
+			_ = C.cudaStreamSynchronize(r.aux_stream)
+		}
+		if r.dma_stream != unsafe { nil } {
+			_ = C.cudaStreamSynchronize(r.dma_stream)
+		}
+	}
+}
+
+pub fn (mut r GraphBucketRunner) begin_capture(key GraphBucketKey, stream Stream) ! {
+	if r.capture_mu == unsafe { nil } {
+		r.capture_mu = sync.new_mutex()
+	}
+	r.capture_mu.lock()
+	if r.cooldown_until_ms > 0 && time.now().unix_milli() < r.cooldown_until_ms {
+		r.capture_mu.unlock()
+		return error('cudaStreamBeginCapture(${key.str_key()}) deferred during self-heal cooldown')
+	}
+	r.evict_shape_tier_if_full(key)
+	r.evict_lru_if_full(key.str_key())
+	mut entry := r.get_or_alloc(key) or {
+		r.capture_mu.unlock()
+		return err
+	}
+	r.sync_aux_and_dma_streams()
+	$if cuda ? {
+		// Preserve entry.exec across recapture so end_capture_and_instantiate can
+		// attempt an in-place cudaGraphExecUpdate before falling back to destroy+instantiate.
+		if entry.graph != unsafe { nil } {
+			C.cudaGraphDestroy(entry.graph)
+			entry.graph = unsafe { nil }
+		}
+		rc := C.cudaStreamBeginCapture(stream, cuda_stream_capture_mode_relaxed)
+		if rc != 0 {
+			_ = C.cudaGetLastError()
+			if rc == cuda_err_memory_allocation || rc == cuda_err_not_permitted {
+				_ = r.evict_lru_half(key)
+				r.tighten_cap_and_cooldown()
+			}
+			r.capture_mu.unlock()
+			return error('cudaStreamBeginCapture(${key.str_key()}) failed: rc=${rc}')
+		}
+	}
+	_ = stream
+	entry.captured = false
+	r.capture_locked = true
+}
+
+pub fn (mut r GraphBucketRunner) evict_other_graphs(keep_key GraphBucketKey) int {
+	keep := keep_key.str_key()
+	mut evicted := 0
+	for k, _ in r.entries {
+		if k == keep {
+			continue
+		}
+		mut e := r.entries[k] or { continue }
+		if !e.captured && e.exec == unsafe { nil } && e.graph == unsafe { nil } {
+			continue
+		}
+		r.free_evicted_entry(mut e)
+		r.entries[k] = e
+		evicted++
+	}
+	return evicted
+}
+
+pub fn (mut r GraphBucketRunner) end_capture_and_instantiate(key GraphBucketKey, stream Stream) ! {
+	defer {
+		if r.capture_locked && r.capture_mu != unsafe { nil } {
+			r.capture_locked = false
+			r.capture_mu.unlock()
+		}
+	}
+	mut entry := r.get_or_alloc(key)!
+	$if cuda ? {
+		mut gr := voidptr(unsafe { nil })
+		rc_end := C.cudaStreamEndCapture(stream, &gr)
+		if rc_end != 0 {
+			if gr != unsafe { nil } {
+				C.cudaGraphDestroy(gr)
+			}
+			_ = C.cudaGetLastError()
+			if rc_end == cuda_err_memory_allocation || rc_end == cuda_err_not_permitted {
+				_ = r.evict_lru_half(key)
+				r.tighten_cap_and_cooldown()
+			}
+			return error('cudaStreamEndCapture(${key.str_key()}) failed: rc=${rc_end}')
+		}
+		mut updated_in_place := false
+		if entry.exec != unsafe { nil } {
+			mut upd_info := [8]u64{}
+			rc_upd := C.cudaGraphExecUpdate(entry.exec, gr, voidptr(&upd_info[0]))
+			if rc_upd == 0 {
+				updated_in_place = true
+				r.exec_update_hits++
+				entry.graph = gr
+				_ = graph_upload(entry.exec, stream)
+			} else {
+				_ = C.cudaGetLastError()
+				r.exec_update_fallbacks++
+				C.cudaGraphExecDestroy(entry.exec)
+				entry.exec = unsafe { nil }
+			}
+		}
+		if !updated_in_place {
+			mut ex := voidptr(unsafe { nil })
+			mut rc_inst := C.cudaGraphInstantiate(&ex, gr, 0)
+			if rc_inst == cuda_err_memory_allocation || rc_inst == cuda_err_not_permitted {
+				// Self-heal on OOM/not-permitted: evict half LRU, tighten cap, retry once.
+				_ = C.cudaGetLastError()
+				evicted := r.evict_lru_half(key)
+				if r.max_cached_graphs > 4 {
+					next_cap := r.max_cached_graphs * 3 / 4
+					r.max_cached_graphs = if next_cap >= 4 { next_cap } else { 4 }
+				}
+				if evicted > 0 {
+					ex = unsafe { nil }
+					rc_inst = C.cudaGraphInstantiate(&ex, gr, 0)
+				}
+				if rc_inst != 0 { r.tighten_cap_and_cooldown() }
+			}
+			if rc_inst != 0 {
+				_ = C.cudaGetLastError()
+				C.cudaGraphDestroy(gr)
+				entry.captured = false
+				return error('cudaGraphInstantiate(${key.str_key()}) failed: rc=${rc_inst}')
+			}
+			entry.graph = gr
+			entry.exec = ex
+			_ = graph_upload(ex, stream)
+		}
+	}
+	_ = stream
+	r.capture_fail_count = 0
+	r.cooldown_until_ms = 0
+	r.use_clock++
+	entry.last_used = r.use_clock
+	entry.captured = true
+}
+
+// update_or_instantiate_cpu exercises the in-place exec update vs fallback
+// state machine on CPU builds for deterministic verification.
+pub fn (mut r GraphBucketRunner) update_or_instantiate_cpu(key GraphBucketKey, update_succeeds bool) !bool {
+	r.evict_shape_tier_if_full(key)
+	r.evict_lru_if_full(key.str_key())
+	mut entry := r.get_or_alloc(key)!
+	mut updated := false
+	if entry.captured {
+		if update_succeeds {
+			r.exec_update_hits++
+			updated = true
+		} else {
+			r.exec_update_fallbacks++
+			updated = false
+		}
+	}
+	r.use_clock++
+	entry.last_used = r.use_clock
+	entry.captured = true
+	return updated
+}
+
+pub fn (mut r GraphBucketRunner) abort_capture(stream Stream) {
+	defer {
+		if r.capture_locked && r.capture_mu != unsafe { nil } {
+			r.capture_locked = false
+			r.capture_mu.unlock()
+		}
+	}
+	$if cuda ? {
+		mut gr := voidptr(unsafe { nil })
+		_ = C.cudaStreamEndCapture(stream, &gr)
+		_ = C.cudaGetLastError()
+		if gr != unsafe { nil } {
+			C.cudaGraphDestroy(gr)
+		}
+	}
+	_ = stream
+}
+
+pub fn (mut r GraphBucketRunner) launch_entry(mut entry GraphBucketEntry, key GraphBucketKey, active_rows int, extra_tokens int, sp &StreamPair) !bool {
+	if r.aux_stream == unsafe { nil } && sp.aux != unsafe { nil } {
+		r.aux_stream = sp.aux
+	}
+	if r.dma_stream == unsafe { nil } && sp.dma != unsafe { nil } {
+		r.dma_stream = sp.dma
+	}
+	if active_rows > key.bucket_rows {
+		return error('active_rows ${active_rows} exceeds bucket ${key.bucket_rows}')
+	}
+	entry.desc.active_rows = i32(active_rows)
+	entry.desc.extra_tokens = i32(extra_tokens)
+	if !entry.captured {
+		return false
+	}
+	$if cuda ? {
+		if entry.exec != unsafe { nil } {
+			rc := C.cudaGraphLaunch(entry.exec, sp.compute)
+			if rc != 0 {
+				return error('cudaGraphLaunch(${key.str_key()}) failed: rc=${rc}')
+			}
+		}
+	}
+	r.use_clock++
+	entry.last_used = r.use_clock
+	entry.replay_count++
+	return true
+}
+
+pub fn (mut r GraphBucketRunner) invalidate_captured() {
+	$if cuda ? {
+		if r.aux_stream != unsafe { nil } {
+			_ = C.cudaStreamSynchronize(r.aux_stream)
+		}
+		if r.dma_stream != unsafe { nil } {
+			_ = C.cudaStreamSynchronize(r.dma_stream)
+		}
+	}
+	for _, mut entry in r.entries {
+		$if cuda ? {
+			if entry.exec != unsafe { nil } {
+				C.cudaGraphExecDestroy(entry.exec)
+				entry.exec = unsafe { nil }
+			}
+			if entry.graph != unsafe { nil } {
+				C.cudaGraphDestroy(entry.graph)
+				entry.graph = unsafe { nil }
+			}
+		}
+		entry.captured = false
+	}
+	r.sightings.clear()
+	r.clear_fast_cache()
+}
+
+pub fn (mut r GraphBucketRunner) destroy() {
+	$if cuda ? {
+		if r.aux_stream != unsafe { nil } {
+			_ = C.cudaStreamSynchronize(r.aux_stream)
+		}
+		if r.dma_stream != unsafe { nil } {
+			_ = C.cudaStreamSynchronize(r.dma_stream)
+		}
+	}
+	for _, mut entry in r.entries {
+		$if cuda ? {
+			if entry.exec != unsafe { nil } {
+				C.cudaGraphExecDestroy(entry.exec)
+				entry.exec = unsafe { nil }
+			}
+			if entry.graph != unsafe { nil } {
+				C.cudaGraphDestroy(entry.graph)
+				entry.graph = unsafe { nil }
+			}
+		}
+		if entry.desc.d_cache_seqlens != unsafe { nil } {
+			free_device(entry.desc.d_cache_seqlens)
+			entry.desc.d_cache_seqlens = unsafe { nil }
+		}
+		if entry.desc.d_block_table != unsafe { nil } {
+			free_device(entry.desc.d_block_table)
+			entry.desc.d_block_table = unsafe { nil }
+		}
+		if entry.desc.d_row_ids != unsafe { nil } {
+			free_device(entry.desc.d_row_ids)
+			entry.desc.d_row_ids = unsafe { nil }
+		}
+		entry.captured = false
+	}
+	r.entries.clear()
+	r.sightings.clear()
+	r.clear_fast_cache()
+	if r.d_lane_slots != unsafe { nil } {
+		free_device(r.d_lane_slots)
+		r.d_lane_slots = unsafe { nil }
+		r.lane_table_cap = 0
+	}
+	r.host_lane_slots.clear()
+}

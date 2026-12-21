@@ -152,25 +152,20 @@ __global__ void attn_cluster_decode_f16_kernel(
     cluster.sync();
 
     if (cluster_rank == 0) {
-        float m_all[kClusterSize];
-        float l_all[kClusterSize];
         float m_global = -FLT_MAX;
         for (int r = 0; r < cluster_size; ++r) {
             const AttnClusterSmem* peer = cluster.map_shared_rank(&smem, r);
-            m_all[r] = peer->m;
-            l_all[r] = peer->l;
-            if (l_all[r] > 0.0f) {
-                m_global = fmaxf(m_global, m_all[r]);
+            const float lr = peer->l;
+            if (lr > 0.0f) {
+                m_global = fmaxf(m_global, peer->m);
             }
         }
-        float w_all[kClusterSize];
         float l_global = 0.0f;
         for (int r = 0; r < cluster_size; ++r) {
-            if (l_all[r] > 0.0f) {
-                w_all[r] = expf(m_all[r] - m_global);
-                l_global += l_all[r] * w_all[r];
-            } else {
-                w_all[r] = 0.0f;
+            const AttnClusterSmem* peer = cluster.map_shared_rank(&smem, r);
+            const float lr = peer->l;
+            if (lr > 0.0f) {
+                l_global += lr * expf(peer->m - m_global);
             }
         }
         float inv_l = (l_global > 0.0f) ? (1.0f / l_global) : 0.0f;
@@ -178,9 +173,9 @@ __global__ void attn_cluster_decode_f16_kernel(
         for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
             float sum = 0.0f;
             for (int r = 0; r < cluster_size; ++r) {
-                if (w_all[r] > 0.0f) {
-                    const AttnClusterSmem* peer = cluster.map_shared_rank(&smem, r);
-                    sum += peer->acc[d] * w_all[r];
+                const AttnClusterSmem* peer = cluster.map_shared_rank(&smem, r);
+                if (peer->l > 0.0f) {
+                    sum += peer->acc[d] * expf(peer->m - m_global);
                 }
             }
             float val = sum * inv_l;

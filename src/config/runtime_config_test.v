@@ -1,4 +1,9 @@
+// Scope: Runtime configuration defaults, knob descriptors, and hot-apply validation.
+// Targets: draft mode, server tools, guard enums, braid/orbital KV, GDN toggles, and banded LM-head flags.
+// Invariants: invalid enum rejection and boot-only knobs refused during live hot-apply.
 module config
+
+import os
 
 fn test_draft_mode_knob_descriptor_includes_dflash() {
 	descs := knob_descriptors()
@@ -7,7 +12,7 @@ fn test_draft_mode_knob_descriptor_includes_dflash() {
 	assert dm.typ == 'enum'
 	assert dm.hot
 	assert 'dflash' in dm.enum_values
-	assert dm.enum_values == ['mtp', 'dflash', 'ngram', 'off']
+	assert dm.enum_values == ['mtp', 'hybrid', 'dflash', 'ngram', 'off']
 }
 
 fn test_server_tools_and_guard_defaults() {
@@ -81,4 +86,150 @@ fn test_guard_enum_rejection() {
 	snap := store.snapshot()
 	assert snap.guard_score_mode == 'receipt'
 	assert snap.image_guard_mode == 'replace'
+}
+
+fn test_braid_kv_and_sgf_orbital_knobs() {
+	cfg := RuntimeConfig{}
+	assert cfg.braid_kv_enabled == true
+	assert cfg.sgf_orbital_enabled == true
+	validate_config(cfg) or { panic('default config should be valid: ${err}') }
+
+	descs := knob_descriptors()
+	for name in ['braid_kv_enabled', 'sgf_orbital_enabled'] {
+		assert name in descs
+		assert descs[name].hot
+		assert descs[name].typ == 'bool'
+	}
+	assert 'aqua_kv' in descs['kv_codec'].enum_values
+
+	mut aqua_cfg := RuntimeConfig{
+		kv_codec: 'aqua_kv'
+	}
+	validate_config(aqua_cfg) or { panic('aqua_kv kv_codec should be valid: ${err}') }
+
+	mut store := new_config_store(RuntimeConfig{})
+	store.set_knob('braid_kv_enabled', 'false') or { panic('apply failed: ${err}') }
+	store.set_knob('sgf_orbital_enabled', 'false') or { panic('apply failed: ${err}') }
+	snap := store.snapshot()
+	assert snap.braid_kv_enabled == false
+	assert snap.sgf_orbital_enabled == false
+	assert snap.knob_json_value('braid_kv_enabled') == 'false'
+	assert snap.knob_json_value('sgf_orbital_enabled') == 'false'
+}
+
+fn test_gdn_and_safe_runtime_knobs_live_toggle_and_boot_hard_reject() {
+	descs := knob_descriptors()
+	// Safe runtime GDN/compute knobs are hot: true and live-toggleable.
+	for name in ['gdn_state_int8', 'gdn_state_ef_enabled', 'gdn_staged', 'hc_int8', 'hc_int4',
+		'gr_coop_enabled', 'gdn_state_fp8s_mode', 'gdn_state_fp32_mask'] {
+		assert name in descs
+		assert descs[name].hot
+	}
+	mut store := new_config_store(RuntimeConfig{})
+	ep := store.update_knobs({
+		'gdn_state_int8':       'true'
+		'gdn_state_ef_enabled': 'false'
+		'gdn_staged':           'false'
+		'gdn_state_fp8s_mode':  '1'
+		'gdn_state_fp32_mask':  '0x3'
+	}) or { panic('safe runtime GDN knobs should live-toggle: ${err}') }
+	assert ep == 1
+	snap := store.snapshot()
+	assert snap.gdn_state_int8 == true
+	assert snap.gdn_state_ef_enabled == false
+	assert snap.gdn_staged == false
+	assert snap.gdn_state_fp8s_mode == 1
+	assert snap.gdn_state_fp32_mask == 3
+
+	// Boot-only allocation knobs (including gdn_state_f16, which sizes the GPU SSM arena 2x)
+	// must be hot: false and rejected with boot_hard.
+	for hard in ['model_dir', 'max_seq_len', 'disk_tier_path', 'gdn_state_f16', 'kv_codec',
+		'max_batch_size'] {
+		assert hard in descs
+		assert !descs[hard].hot
+		mut rejected := false
+		if _ := store.set_knob(hard, 'false') {
+			rejected = false
+		} else {
+			_, has_v, v := split_violation('${err}')
+			assert has_v
+			assert v.code == 'boot_hard'
+			rejected = true
+		}
+		assert rejected, 'expected boot-hard knob ${hard} to be rejected'
+	}
+	assert !descs['vram_reserve_gib'].hot
+}
+
+fn test_dflash_banded_lm_enabled_knob() {
+	cfg := RuntimeConfig{}
+	assert cfg.dflash_banded_lm_enabled == true
+	validate_config(cfg) or { panic('default config should be valid: ${err}') }
+
+	descs := knob_descriptors()
+	assert 'dflash_banded_lm_enabled' in descs
+	assert descs['dflash_banded_lm_enabled'].hot
+	assert descs['dflash_banded_lm_enabled'].typ == 'bool'
+
+	mut store := new_config_store(RuntimeConfig{})
+	store.set_knob('dflash_banded_lm_enabled', 'false') or { panic('apply failed: ${err}') }
+	snap := store.snapshot()
+	assert snap.dflash_banded_lm_enabled == false
+	assert snap.knob_json_value('dflash_banded_lm_enabled') == 'false'
+}
+
+fn test_private_runtime_dirs_and_restore_snapshot() {
+	orig_xdg := os.getenv('XDG_RUNTIME_DIR')
+	defer {
+		if orig_xdg.len > 0 {
+			os.setenv('XDG_RUNTIME_DIR', orig_xdg, true)
+		} else {
+			os.unsetenv('XDG_RUNTIME_DIR')
+		}
+	}
+
+	// create_private_temp_dir sanitizes traversal chars and creates an isolated 0700 directory.
+	tmp_base := create_private_temp_dir('esv/test..cfg') or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_base) or {}
+	}
+	assert os.is_dir(tmp_base)
+	assert !os.file_name(tmp_base).contains('..')
+
+	// private_runtime_base_dir prefers valid absolute XDG_RUNTIME_DIR and falls back otherwise.
+	os.setenv('XDG_RUNTIME_DIR', tmp_base, true)
+	assert private_runtime_base_dir() == os.join_path(tmp_base, 'engine-synthesis')
+	os.setenv('XDG_RUNTIME_DIR', 'relative/xdg', true)
+	assert private_runtime_base_dir().starts_with(os.join_path(os.temp_dir(), 'engine-synthesis-'))
+	os.unsetenv('XDG_RUNTIME_DIR')
+	assert private_runtime_base_dir().starts_with(os.join_path(os.temp_dir(), 'engine-synthesis-'))
+
+	// ensure_private_dir rejects empty path, creates nested dirs, and refuses symlinks.
+	if _ := ensure_private_dir('') {
+		assert false, 'expected error for empty private dir path'
+	}
+	nested := os.join_path(tmp_base, 'a', 'b')
+	assert ensure_private_dir(nested) or { panic(err) } == nested
+	assert os.is_dir(nested)
+	link_path := os.join_path(tmp_base, 'sym_dir')
+	os.symlink(nested, link_path) or { panic(err) }
+	if _ := ensure_private_dir(link_path) {
+		assert false, 'expected symlink refusal in ensure_private_dir'
+	}
+
+	// restore_snapshot restores exact prior config, epoch, and isolates graph_buckets slice.
+	mut initial_buckets := [1, 2, 4]
+	mut store := new_config_store(RuntimeConfig{
+		served_name:   'orig-model'
+		graph_buckets: initial_buckets
+	})
+	prev := store.snapshot()
+	store.set_knob('served_name', 'changed-model') or { panic(err) }
+	assert store.snapshot().served_name == 'changed-model'
+	assert store.snapshot().epoch == prev.epoch + 1
+	store.restore_snapshot(prev)
+	restored := store.snapshot()
+	assert restored.served_name == 'orig-model'
+	assert restored.epoch == prev.epoch
+	assert restored.graph_buckets == [1, 2, 4]
 }

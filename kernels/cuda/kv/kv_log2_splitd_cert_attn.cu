@@ -68,6 +68,7 @@ __global__ void attn_log2_cond_rescale_f16_kernel(
     int32_t q_offset)
 {
     extern __shared__ half smem_kv[];
+    __shared__ float sh_scores[kCondWarps][kCondBc];
     half* s_k = smem_kv;                           // [kCondBc, head_dim]
     half* s_v = smem_kv + kCondBc * head_dim;      // [kCondBc, head_dim]
 
@@ -98,10 +99,11 @@ __global__ void attn_log2_cond_rescale_f16_kernel(
         const size_t q_off =
             ((static_cast<size_t>(b) * q_len + q_row) * num_q_heads + qh) * head_dim;
         const half* q_ptr = q + q_off;
-        for (int di = 0; di < d_iters; ++di) {
-            const int d = di * 32 + lane;
-            if (d < head_dim) {
-                q_fused[di] = __half2float(q_ptr[d]) * s2;
+        #pragma unroll
+        for (int di = 0; di < 8; ++di) {
+            if (di < d_iters) {
+                const int d = di * 32 + lane;
+                if (d < head_dim) q_fused[di] = __half2float(q_ptr[d]) * s2;
             }
         }
     }
@@ -138,26 +140,27 @@ __global__ void attn_log2_cond_rescale_f16_kernel(
 
         if (row_valid && t0 < row_causal_limit) {
             const int valid_tile_len = min(tile_len, row_causal_limit - t0);
-            float tile_scores[kCondBc];
             float tile_max = -INFINITY;
 
             // Compute S_fused = (s2 * Q) * K^T for this tile.
             for (int lt = 0; lt < valid_tile_len; ++lt) {
                 const half* k_row = s_k + lt * head_dim;
                 float dot = 0.0f;
-                for (int di = 0; di < d_iters; ++di) {
-                    const int d = di * 32 + lane;
-                    if (d < head_dim) {
-                        dot = fmaf(q_fused[di], __half2float(k_row[d]), dot);
+                #pragma unroll
+                for (int di = 0; di < 8; ++di) {
+                    if (di < d_iters) {
+                        const int d = di * 32 + lane;
+                        if (d < head_dim) dot = fmaf(q_fused[di], __half2float(k_row[d]), dot);
                     }
                 }
                 #pragma unroll
                 for (int mask = 16; mask > 0; mask >>= 1) {
                     dot += __shfl_xor_sync(0xFFFFFFFFu, dot, mask);
                 }
-                tile_scores[lt] = dot;
+                if (lane == 0) sh_scores[warp_id][lt] = dot;
                 tile_max = fmaxf(tile_max, dot);
             }
+            __syncwarp();
 
             // Conditional softmax rescaling in log2 domain (tau = 8.0 = log2(256) for FP32 P;
             // tau = 0.0 in FP8 fixed-P-scale mode so P_fp8 <= v_s * 448 never saturates E4M3).
@@ -178,8 +181,9 @@ __global__ void attn_log2_cond_rescale_f16_kernel(
             if (need_rescale) {
                 if (!is_first_tile) {
                     const float alpha = ptx_ex2_approx_ftz(delta2);
-                    for (int di = 0; di < d_iters; ++di) {
-                        o_acc[di] *= alpha;
+                    #pragma unroll
+                    for (int di = 0; di < 8; ++di) {
+                        if (di < d_iters) o_acc[di] *= alpha;
                     }
                     l_i *= alpha;
                 }
@@ -191,17 +195,18 @@ __global__ void attn_log2_cond_rescale_f16_kernel(
             const float shift = m_eff - exp_offset;
             float tile_sum = 0.0f;
             for (int lt = 0; lt < valid_tile_len; ++lt) {
-                float p_val = ptx_ex2_approx_ftz(tile_scores[lt] - shift);
+                float p_val = ptx_ex2_approx_ftz(sh_scores[warp_id][lt] - shift);
                 if (use_fp8_p) {
                     p_val = quant_dequant_fp8_e4m3_nonneg(p_val);
                 }
                 tile_sum += p_val;
                 const float pv_weight = use_fp8_p ? (p_val * inv_p_scale) : p_val;
                 const half* v_row = s_v + lt * head_dim;
-                for (int di = 0; di < d_iters; ++di) {
-                    const int d = di * 32 + lane;
-                    if (d < head_dim) {
-                        o_acc[di] = fmaf(pv_weight, __half2float(v_row[d]), o_acc[di]);
+                #pragma unroll
+                for (int di = 0; di < 8; ++di) {
+                    if (di < d_iters) {
+                        const int d = di * 32 + lane;
+                        if (d < head_dim) o_acc[di] = fmaf(pv_weight, __half2float(v_row[d]), o_acc[di]);
                     }
                 }
             }
@@ -216,10 +221,11 @@ __global__ void attn_log2_cond_rescale_f16_kernel(
         const size_t o_off =
             ((static_cast<size_t>(b) * q_len + q_row) * num_q_heads + qh) * head_dim;
         half* o_ptr = out + o_off;
-        for (int di = 0; di < d_iters; ++di) {
-            const int d = di * 32 + lane;
-            if (d < head_dim) {
-                o_ptr[d] = __float2half_rn(o_acc[di] * inv_l);
+        #pragma unroll
+        for (int di = 0; di < 8; ++di) {
+            if (di < d_iters) {
+                const int d = di * 32 + lane;
+                if (d < head_dim) o_ptr[d] = __float2half_rn(o_acc[di] * inv_l);
             }
         }
         if (lane == 0) {
@@ -471,6 +477,7 @@ __global__ void attn_splitd_m4n2_f16_kernel(
         }
 
         // Split-D PV GEMM: each n_warp accumulates 32 columns of each 64-col DChunk.
+        #pragma unroll
         for (int dc = 0; dc < kDChunks; ++dc) {
             const int d0 = dc * kM4N2DChunk;
             for (int idx = tid; idx < kM4N2Bc * kM4N2DChunk; idx += kM4N2Threads) {
@@ -870,8 +877,23 @@ __global__ void longrope_freq_switch_guard_f16_kernel(
         const double inv_freq =
             pow(static_cast<double>(base_theta), exponent) / static_cast<double>(factors[i]);
         const double angle = static_cast<double>(pos) * inv_freq;
-        const float c = static_cast<float>(cos(angle));
-        const float s = static_cast<float>(sin(angle));
+        constexpr double INV_HALF_PI = 0.63661977236758134308;
+        constexpr double HALF_PI_HI  = 1.57079632673412561417;
+        constexpr double HALF_PI_MID = 6.07710050630396597660e-11;
+        constexpr double HALF_PI_LO  = 2.02226624879595063155e-21;
+        const double qd = rint(angle * INV_HALF_PI);
+        double r = fma(-qd, HALF_PI_HI, angle);
+        r = fma(-qd, HALF_PI_MID, r);
+        r = fma(-qd, HALF_PI_LO, r);
+        const double r2 = r * r;
+        const double sr = r * (1.0 + r2 * (-1.0/6.0 + r2 * (1.0/120.0 + r2 * (-1.0/5040.0 + r2 * (1.0/362880.0 + r2 * (-1.0/39916800.0 + r2 * (1.0/6227020800.0)))))));
+        const double cr = 1.0 + r2 * (-0.5 + r2 * (1.0/24.0 + r2 * (-1.0/720.0 + r2 * (1.0/40320.0 + r2 * (-1.0/3628800.0 + r2 * (1.0/479001600.0 + r2 * (-1.0/87178291200.0)))))));
+        const int quad = static_cast<int>(static_cast<int64_t>(qd)) & 3;
+        double ds = (quad & 1) ? cr : sr;
+        double dc = (quad & 1) ? -sr : cr;
+        if (quad & 2) { ds = -ds; dc = -dc; }
+        const float c = static_cast<float>(dc);
+        const float s = static_cast<float>(ds);
 
         const float x0 = __half2float(x_ptr[i]);
         const float x1 = __half2float(x_ptr[i + half_rot]);

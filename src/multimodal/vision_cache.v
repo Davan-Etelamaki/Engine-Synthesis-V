@@ -37,15 +37,21 @@ pub fn new_multimodal_cache(cfg ImagePatchConfig) MultimodalCache {
 	}
 }
 
-fn (c &MultimodalCache) has_image(img_hash u64) bool {
-	return img_hash in c.cached_hashes
-}
-
 pub fn (c &MultimodalCache) get_image_tokens(img_hash u64) ?int {
+	mut mu := c.mu
+	mu.lock()
+	defer {
+		mu.unlock()
+	}
 	return c.cached_hashes[img_hash] or { return none }
 }
 
 pub fn (c &MultimodalCache) get_image_ptr(img_hash u64) ?voidptr {
+	mut mu := c.mu
+	mu.lock()
+	defer {
+		mu.unlock()
+	}
 	return c.cached_ptrs[img_hash] or { return none }
 }
 
@@ -206,7 +212,10 @@ pub fn (mut c MultimodalCache) insert_embeds(img_hash u64, tok EncodedImageToken
 	if !c.cfg.enabled {
 		return
 	}
-	bytes := u64(tok.embeds_f16.len) * 2
+	mut bytes := u64(tok.embeds_f16.len) * 2
+	for ds in tok.deepstack_features {
+		bytes += u64(ds.len) * 2
+	}
 	c.mu.lock()
 	defer {
 		c.mu.unlock()
@@ -215,7 +224,11 @@ pub fn (mut c MultimodalCache) insert_embeds(img_hash u64, tok EncodedImageToken
 		return
 	}
 	c.cached_hashes[img_hash] = tok.num_tokens
-	c.cached_ptrs[img_hash] = if tok.embeds_f16.len > 0 { voidptr(tok.embeds_f16.data) } else { unsafe { nil } }
+	c.cached_ptrs[img_hash] = if tok.embeds_f16.len > 0 {
+		voidptr(tok.embeds_f16.data)
+	} else {
+		unsafe { nil }
+	}
 	c.cached_bytes[img_hash] = bytes
 	c.cached_embeds[img_hash] = tok
 	c.lru_order << img_hash
@@ -248,13 +261,6 @@ pub fn (mut c MultimodalCache) insert_embeds_with_sha256(img_hash u64, sha256_he
 	c.register_sha256(sha256_hex, img_hash)
 }
 
-fn (c &MultimodalCache) has_sha256(sha256_hex string) bool {
-	if sha256_hex.len != 64 {
-		return false
-	}
-	return sha256_hex.to_lower() in c.sha256_to_hash
-}
-
 pub fn (mut c MultimodalCache) get_embeds_by_sha256(sha256_hex string) ?EncodedImageTokens {
 	if sha256_hex.len != 64 {
 		return none
@@ -274,10 +280,6 @@ pub fn (mut c MultimodalCache) get_embeds_by_sha256(sha256_hex string) ?EncodedI
 		}
 	}
 	return tok
-}
-
-fn (c &MultimodalCache) has_video(video_hash u64) bool {
-	return video_hash in c.cached_videos
 }
 
 pub fn (mut c MultimodalCache) get_video_embeds(video_hash u64) ?EncodedVideoTokens {
@@ -336,6 +338,30 @@ fn fnv1a_mix_u32_le(h u64, v u32) u64 {
 	return acc
 }
 
+@[inline]
+fn fnv1a_mix_f32_le(h u64, v f32) u64 {
+	norm := if v == 0.0 { f32(0.0) } else { v }
+	bits := unsafe { *(&u32(&norm)) }
+	return fnv1a_mix_u32_le(h, bits)
+}
+
+// vision_cache_config_hash hashes preprocessing and architecture parameters that affect
+// vision patchification and tower outputs so config changes never reuse stale cached entries.
+pub fn vision_cache_config_hash(vcfg VisionModelConfig) u64 {
+	mut h := fnv1a_offset_64
+	h = fnv1a_mix_u32_le(h, u32(vcfg.patch_size))
+	h = fnv1a_mix_u32_le(h, u32(vcfg.temporal_patch_size))
+	h = fnv1a_mix_u32_le(h, u32(vcfg.spatial_merge_size))
+	h = fnv1a_mix_u32_le(h, if vcfg.is_pixtral { u32(1) } else { u32(0) })
+	for i := 0; i < 3; i++ {
+		h = fnv1a_mix_f32_le(h, vcfg.image_mean[i])
+	}
+	for i := 0; i < 3; i++ {
+		h = fnv1a_mix_f32_le(h, vcfg.image_std[i])
+	}
+	return h
+}
+
 // vision_patch_content_hash computes a 64-bit FNV-1a content hash of (grid_h, grid_w, patch_bytes).
 pub fn vision_patch_content_hash(grid_h int, grid_w int, patch_bytes []u8) u64 {
 	mut h := fnv1a_offset_64
@@ -359,6 +385,24 @@ pub fn vision_patch_f16_content_hash(grid_h int, grid_w int, patches_f16 []u16) 
 		h ^= u64((w >> 8) & 0xFF)
 		h *= fnv1a_prime_64
 	}
+	return h
+}
+
+// vision_patch_content_hash_with_config combines the byte content hash with vision config parameters.
+pub fn vision_patch_content_hash_with_config(grid_h int, grid_w int, patch_bytes []u8, vcfg VisionModelConfig) u64 {
+	mut h := vision_patch_content_hash(grid_h, grid_w, patch_bytes)
+	cfg_h := vision_cache_config_hash(vcfg)
+	h = fnv1a_mix_u32_le(h, u32(cfg_h & 0xFFFFFFFF))
+	h = fnv1a_mix_u32_le(h, u32((cfg_h >> 32) & 0xFFFFFFFF))
+	return h
+}
+
+// vision_patch_f16_content_hash_with_config combines the FP16 patch content hash with vision config parameters.
+pub fn vision_patch_f16_content_hash_with_config(grid_h int, grid_w int, patches_f16 []u16, vcfg VisionModelConfig) u64 {
+	mut h := vision_patch_f16_content_hash(grid_h, grid_w, patches_f16)
+	cfg_h := vision_cache_config_hash(vcfg)
+	h = fnv1a_mix_u32_le(h, u32(cfg_h & 0xFFFFFFFF))
+	h = fnv1a_mix_u32_le(h, u32((cfg_h >> 32) & 0xFFFFFFFF))
 	return h
 }
 
@@ -589,4 +633,3 @@ pub fn (mut c VisionEncoderCache) len() int {
 	}
 	return c.entries.len
 }
-

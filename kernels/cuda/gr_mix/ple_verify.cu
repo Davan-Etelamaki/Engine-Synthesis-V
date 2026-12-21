@@ -1,8 +1,9 @@
 #include "gr_mix_common.cuh"
+#include "../common/es_pdl.cuh"
 
 namespace {
 
-constexpr int PLE_VERIFY_STATIC_MAX_ELEMS = 16 * 16384;
+constexpr int PLE_VERIFY_STATIC_MAX_ELEMS = 64 * 16384;
 __device__ alignas(16) float g_ple_verify_gn[PLE_VERIFY_STATIC_MAX_ELEMS];
 
 struct PleVerifyBuf {
@@ -43,6 +44,7 @@ __global__ void ple_inject_verify_f32_kernel(
     float eps,
     const int32_t* __restrict__ d_parent_idx = nullptr)
 {
+    es_internal::es_pdl_wait();
     __shared__ float sh_warps[32];
     __shared__ int32_t sh_tap_node[16];
     __shared__ int32_t sh_tap_hist[16];
@@ -71,12 +73,15 @@ __global__ void ple_inject_verify_f32_kernel(
                          (!norm_conv_w || (((uintptr_t)norm_conv_w) & 7) == 0);
     const int vec_dim = hidden_dim >> 2;
 
+    const int seq_idx = (int)blockIdx.z;
+    const int row_base = seq_idx * rows;
     for (int r = r_start; r < r_end; ++r) {
-        int slot = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[0] : 0);
+        int slot = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[seq_idx] : 0);
         if (slot < 0 || slot >= max_slots) slot = 0;
-        int64_t s_base = (int64_t)r * hc_hidden + base;
-        int64_t k_base = (int64_t)r * hc_hidden + base;
-        int64_t v_base = (int64_t)r * hidden_dim;
+        const int global_r = row_base + r;
+        int64_t s_base = (int64_t)global_r * hc_hidden + base;
+        int64_t k_base = (int64_t)global_r * hc_hidden + base;
+        int64_t v_base = (int64_t)global_r * hidden_dim;
 
         float lsq_k = 0.0f, lsq_q = 0.0f;
         if (vec4_ok) {
@@ -272,8 +277,10 @@ __global__ __launch_bounds__(256) void ple_commit_verify_f32_kernel(
     int32_t keep_n,
     int32_t conv_win,
     int32_t hc_hidden,
+    int32_t row_offset,
     const int32_t* __restrict__ d_accept_path = nullptr)
 {
+    es_internal::es_pdl_wait();
     int tid = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
     int stride = (int)gridDim.x * (int)blockDim.x;
     const float* verify_gn = verify_gn_ext ? verify_gn_ext : g_ple_verify_gn;
@@ -294,7 +301,7 @@ __global__ __launch_bounds__(256) void ple_commit_verify_f32_kernel(
                 } else {
                     int idx = src - conv_win;
                     int node = PATH_MODE ? d_accept_path[idx] : idx;
-                    v = reinterpret_cast<const float4*>(verify_gn + (int64_t)node * hc_hidden)[c4];
+                    v = reinterpret_cast<const float4*>(verify_gn + (int64_t)(row_offset + node) * hc_hidden)[c4];
                 }
                 reinterpret_cast<float4*>(conv_state + (int64_t)t * hc_hidden)[c4] = v;
             }
@@ -309,7 +316,7 @@ __global__ __launch_bounds__(256) void ple_commit_verify_f32_kernel(
                 } else {
                     int idx = src - conv_win;
                     int node = PATH_MODE ? d_accept_path[idx] : idx;
-                    v = verify_gn[(int64_t)node * hc_hidden + c];
+                    v = verify_gn[(int64_t)(row_offset + node) * hc_hidden + c];
                 }
                 conv_state[(int64_t)t * hc_hidden + c] = v;
             }
@@ -361,18 +368,18 @@ static es_status_t es_ple_inject_verify_impl(
     float* streams_f32, const void* key_f16, const void* val_f16,
     const void* norm_key_w, const void* norm_query_w, const void* norm_conv_w,
     const void* conv1d_w, float* conv_state, const int32_t* d_slots, int32_t fixed_slot,
-    int32_t rows, int32_t hidden_dim, int32_t hc_mult,
+    int32_t bsz, int32_t rows, int32_t hidden_dim, int32_t hc_mult,
     int32_t conv_k, int32_t dilation, int32_t max_slots, float eps,
     const int32_t* d_parent_idx,
     es_stream_t stream)
 {
-    if (!streams_f32 || !key_f16 || !val_f16 || hidden_dim <= 0 || hc_mult <= 0 || max_slots <= 0) {
+    if (!streams_f32 || !key_f16 || !val_f16 || hidden_dim <= 0 || hc_mult <= 0 || max_slots <= 0 || bsz <= 0) {
         return ES_ERR_INVALID_ARG;
     }
     if (rows <= 0) return ES_OK;
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
-    size_t need_elems = (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim;
+    size_t need_elems = (size_t)bsz * (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim;
     float* verify_gn_ext = nullptr;
     {
         PleVerifyBuf& vb = ple_verify_buf();
@@ -410,7 +417,7 @@ static es_status_t es_ple_inject_verify_impl(
     }
     int win = (conv_k > 1 && dilation > 0) ? (conv_k - 1) * dilation : 0;
     bool has_conv_state_dep = (conv1d_w != nullptr && conv_k > 0 && conv_state != nullptr && win > 0);
-    dim3 grid((unsigned)hc_mult, has_conv_state_dep ? 1u : (unsigned)rows, 1u);
+    dim3 grid((unsigned)hc_mult, has_conv_state_dep ? 1u : (unsigned)rows, (unsigned)bsz);
     cudaError_t err = cudaSuccess;
     if (d_parent_idx != nullptr) {
         err = launch_kernel_pdl(
@@ -441,7 +448,21 @@ es_status_t es_ple_inject_verify_f32(
     return es_ple_inject_verify_impl(
         streams_f32, key_f16, val_f16, norm_key_w, norm_query_w, norm_conv_w,
         conv1d_w, conv_state, d_slots, -1,
-        rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, nullptr, stream);
+        1, rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, nullptr, stream);
+}
+
+es_status_t es_ple_inject_verify_batch_f32(
+    float* streams_f32, const void* key_f16, const void* val_f16,
+    const void* norm_key_w, const void* norm_query_w, const void* norm_conv_w,
+    const void* conv1d_w, float* conv_state, const int32_t* d_slots,
+    int32_t bsz, int32_t rows_per_seq, int32_t hidden_dim, int32_t hc_mult,
+    int32_t conv_k, int32_t dilation, int32_t max_slots, float eps,
+    es_stream_t stream)
+{
+    return es_ple_inject_verify_impl(
+        streams_f32, key_f16, val_f16, norm_key_w, norm_query_w, norm_conv_w,
+        conv1d_w, conv_state, d_slots, -1,
+        bsz, rows_per_seq, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, nullptr, stream);
 }
 
 es_status_t es_ple_inject_verify_tree_f32(
@@ -456,7 +477,7 @@ es_status_t es_ple_inject_verify_tree_f32(
     return es_ple_inject_verify_impl(
         streams_f32, key_f16, val_f16, norm_key_w, norm_query_w, norm_conv_w,
         conv1d_w, conv_state, d_slots, -1,
-        rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, d_parent_idx, stream);
+        1, rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, d_parent_idx, stream);
 }
 
 es_status_t es_ple_inject_verify_slot_f32(
@@ -471,14 +492,14 @@ es_status_t es_ple_inject_verify_slot_f32(
     return es_ple_inject_verify_impl(
         streams_f32, key_f16, val_f16, norm_key_w, norm_query_w, norm_conv_w,
         conv1d_w, conv_state, nullptr, safe_slot,
-        rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, nullptr, stream);
+        1, rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, nullptr, stream);
 }
 
-es_status_t es_ple_commit_verify_f32(
+es_status_t es_ple_commit_verify_offset_f32(
     void* conv_state_dev, const void* stage_conv_state_dev,
-    int32_t keep_n, int32_t conv_win, int32_t hc_hidden, es_stream_t stream)
+    int32_t keep_n, int32_t conv_win, int32_t hc_hidden, int32_t row_offset, es_stream_t stream)
 {
-    if (!conv_state_dev || !stage_conv_state_dev || keep_n < 0 || conv_win < 0 || hc_hidden <= 0) {
+    if (!conv_state_dev || !stage_conv_state_dev || keep_n < 0 || conv_win < 0 || hc_hidden <= 0 || row_offset < 0) {
         return ES_ERR_INVALID_ARG;
     }
     if (conv_win == 0) return ES_OK;
@@ -487,7 +508,10 @@ es_status_t es_ple_commit_verify_f32(
     {
         PleVerifyBuf& vb = ple_verify_buf();
         std::lock_guard<std::mutex> lock(vb.mu);
-        if (vb.active_dynamic) {
+        const bool use_static =
+            !vb.active_dynamic &&
+            ((size_t)(row_offset + keep_n) * (size_t)hc_hidden <= (size_t)PLE_VERIFY_STATIC_MAX_ELEMS);
+        if (!use_static && vb.dev_ptr != nullptr) {
             verify_gn_ext = vb.dev_ptr;
         }
     }
@@ -495,8 +519,16 @@ es_status_t es_ple_commit_verify_f32(
     return launch_kernel_pdl(
                ple_commit_verify_f32_kernel<false>, dim3(4u), dim3(256u), 0, (cudaStream_t)stream,
                (float*)conv_state_dev, (const float*)stage_conv_state_dev, verify_gn_ext,
-               keep_n, conv_win, hc_hidden, (const int32_t*)nullptr) == cudaSuccess
+               keep_n, conv_win, hc_hidden, row_offset, (const int32_t*)nullptr) == cudaSuccess
                ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_ple_commit_verify_f32(
+    void* conv_state_dev, const void* stage_conv_state_dev,
+    int32_t keep_n, int32_t conv_win, int32_t hc_hidden, es_stream_t stream)
+{
+    return es_ple_commit_verify_offset_f32(
+        conv_state_dev, stage_conv_state_dev, keep_n, conv_win, hc_hidden, 0, stream);
 }
 
 es_status_t es_ple_commit_verify_path_f32(
@@ -525,7 +557,7 @@ es_status_t es_ple_commit_verify_path_f32(
     return launch_kernel_pdl(
                ple_commit_verify_f32_kernel<true>, dim3(4u), dim3(256u), 0, (cudaStream_t)stream,
                (float*)conv_state_dev, (const float*)stage_conv_state_dev, verify_gn_ext,
-               keep_n, conv_win, hc_hidden, d_accept_path) == cudaSuccess
+               keep_n, conv_win, hc_hidden, 0, d_accept_path) == cudaSuccess
                ? ES_OK : ES_ERR_CUDA;
 }
 

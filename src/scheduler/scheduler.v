@@ -2,7 +2,6 @@ module scheduler
 
 import cognition
 import config
-import contracts
 import draft
 import kv
 import recovery
@@ -14,14 +13,20 @@ import time
 pub struct SubmitReq {
 pub:
 	prompt_tokens        []u32
+	radix_tokens         []u32
 	max_new_tokens       int = 128
 	temperature          f32
 	top_p                f32 = 1.0
+	top_k                int
+	min_p                f32
 	rep_penalty          f32 = 1.0
+	freq_penalty         f32
+	pres_penalty         f32
+	seed                 u64
 	stop_tokens          []u32
-	snapshot_id          int = -1
+	snapshot_id          int  = -1
 	enable_thinking      bool = true
-	loop_passes          int = 1
+	loop_passes          int  = 1
 	reserved_pages       int
 	max_context_tokens   int
 	disable_prefix_cache bool
@@ -65,6 +70,7 @@ pub:
 	use_partial_kv     bool
 	partial_kv_ratio   f32
 	skip_mtp           bool
+	sample_params      SampleParams
 }
 
 pub struct SpecPvPolicy {
@@ -146,18 +152,21 @@ pub type ForwardBatchFn = fn (inputs []ForwardVerifyInput) ![]ForwardVerifyOutpu
 
 struct DecodePrep {
 mut:
-	idx           int
-	draft_tokens  []u32
-	used_replay   bool
-	used_template bool
-	draft_source  draft.DraftSource
-	proposed     int
-	matched      int
-	use_partial  bool
-	input        ForwardVerifyInput
-	eligible     bool
-	has_vout     bool
-	vout         ForwardVerifyOutput
+	idx             int
+	jid             int
+	draft_tokens    []u32
+	used_replay     bool
+	used_template   bool
+	draft_source    draft.DraftSource
+	proposed        int
+	matched         int
+	use_partial     bool
+	input           ForwardVerifyInput
+	eligible        bool
+	has_vout        bool
+	batch_faulted   bool
+	batch_fault_msg string
+	vout            ForwardVerifyOutput
 }
 
 pub type MilestoneSnapshotFn = fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int)
@@ -172,63 +181,72 @@ pub struct Job {
 pub:
 	id int
 pub mut:
-	prompt_left       int
-	is_generating     bool
-	seq_len           int
-	tokens            []u32
-	bandit            draft.ReplayBandit
-	suffix_idx        draft.SuffixIndex
-	sam               draft.ReplaySAM
-	tpl_extrap        draft.TemplateExtrapolator
-	gdn_state         kv.GdnSlotState
-	gdn_slot          int = -1
-	page_ids          []int
-	max_new_tokens    int = 128
-	generated_tokens  int
-	temperature       f32
-	top_p             f32 = 1.0
-	rep_penalty       f32 = 1.0
-	stop_tokens       []u32
-	snapshot_id       int = -1
-	enable_thinking    bool = true
-	loop_passes        int  = 1
+	prompt_left          int
+	is_generating        bool
+	seq_len              int
+	tokens               []u32
+	radix_tokens         []u32
+	bandit               draft.ReplayBandit
+	suffix_idx           draft.SuffixIndex
+	sam                  draft.ReplaySAM
+	tpl_extrap           draft.TemplateExtrapolator
+	gdn_state            kv.GdnSlotState
+	gdn_slot             int = -1
+	swap_ckpt_id         int = -1
+	last_active_step     u64
+	page_ids             []int
+	kv_noop_limit        int
+	max_new_tokens       int = 128
+	generated_tokens     int
+	temperature          f32
+	top_p                f32 = 1.0
+	top_k                int
+	min_p                f32
+	rep_penalty          f32 = 1.0
+	freq_penalty         f32
+	pres_penalty         f32
+	seed                 u64
+	stop_tokens          []u32
+	snapshot_id          int  = -1
+	enable_thinking      bool = true
+	loop_passes          int  = 1
 	reserved_pages       int
 	max_context_tokens   int
 	disable_prefix_cache bool
 	checkpoint_positions []int
 	prefill_ingested     int
-	sam_ingested      int
-	prefix_synced_len int
-	cancelled         bool
-	faulted           bool
-	finished          bool
-	finish_reason     string
-	last_draft_source draft.DraftSource = .none
-	last_mtp_tokens   []u32
-	last_mtp_parents  []i32
-	forced_draft_tokens []u32
-	accept_hist_mask    u16
-	accept_hist_count   int
-	adapt_bypass_steps  int
-	adapt_q           [8]f32 = [f32(0.75), 0.65, 0.55, 0.45, 0.35, 0.25, 0.15, 0.10]!
-	adapt_full_streak int
-	adapt_probe_steps int
-	adapt_k_target    int
-	priority          PriorityLane = .normal
-	prefix_hash       u64
+	sam_ingested         int
+	prefix_synced_len    int
+	cancelled            bool
+	faulted              bool
+	finished             bool
+	finish_reason        string
+	last_draft_source    draft.DraftSource = .none
+	last_mtp_tokens      []u32
+	last_mtp_parents     []i32
+	forced_draft_tokens  []u32
+	accept_hist_mask     u16
+	accept_hist_count    int
+	adapt_bypass_steps   int
+	adapt_q              [8]f32 = [f32(0.75), 0.65, 0.55, 0.45, 0.35, 0.25, 0.15, 0.10]!
+	adapt_full_streak    int
+	adapt_probe_steps    int
+	adapt_k_target       int
+	priority             PriorityLane = .normal
+	prefix_hash          u64
 	parked_leader_job_id int = -1
 	parked_until_ms      i64
 }
 
+// Branchless SWAR parallel bit-counting (Graphics Gems II, Paeth & Schilling, bit32.c).
 @[inline]
 fn popcount_u16(x u16) int {
 	mut v := x
-	mut c := 0
-	for v != 0 {
-		v &= v - 1
-		c++
-	}
-	return c
+	v = (v & u16(0x5555)) + ((v >> 1) & u16(0x5555))
+	v = (v & u16(0x3333)) + ((v >> 2) & u16(0x3333))
+	v = (v & u16(0x0f0f)) + ((v >> 4) & u16(0x0f0f))
+	v = (v & u16(0x00ff)) + ((v >> 8) & u16(0x00ff))
+	return int(v)
 }
 
 pub fn (mut j Job) recommend_adapt_k(max_k int) int {
@@ -312,6 +330,7 @@ pub:
 	cancelled_jobs       u64
 	faulted_jobs         u64
 	preemptions          u64
+	preempted_jobs       []Job
 	total_prefill_tokens u64
 	total_decode_tokens  u64
 	acc_a                u64
@@ -358,15 +377,29 @@ pub mut:
 	started_ms  i64
 }
 
+pub struct KvOutOfPagesError {
+	Error
+pub:
+	message string
+}
+
+pub fn (e KvOutOfPagesError) msg() string {
+	return e.message
+}
+
 pub struct Scheduler {
 pub mut:
 	cfg_store             &config.ConfigStore
 	jobs                  []Job
 	store                 &draft.MmapStore
 	pt                    &kv.PageTable
+	braid_mgr             &kv.BraidKvManager = unsafe { nil }
+	braid_evictions       u64
+	failed_pairs          draft.FailedPairRing = draft.new_failed_pair_ring()
 	radix_tree            kv.RadixTree
 	gdn_mgr               kv.GdnStateManager
 	gdn_milestones        kv.GdnMilestoneCache
+	step_counter          u64
 	next_ckpt_id          int = 1
 	radix_prefix_hits     u64
 	radix_prefix_tokens   i64 // atomic counter for lock-free reads
@@ -375,65 +408,77 @@ pub mut:
 	on_export_kv_page     ?KvPageExportFn
 	on_import_kv_page     ?KvPageImportFn
 	recovery              recovery.RecoveryManager
-	ev_draft             draft.EvDraftController
-	smart_tree           draft.SmartTreeController
-	spec_ctrl            draft.SpeculationController
-	spec_pv              SpecPvPolicy
-	slo_weave            SloWeaveController
-	suffix_drafter       draft.SuffixTreeDrafter
-	prefill_rot          int
-	prefill_chunk_streak int
-	ecu_chunk_scale      f32 = 1.0
-	ecu_max_batch        int
-	admission_hint       int
-	streams_row_cap      int
-	next_job_id          int = 1
-	forward_fn           ?ForwardFn
-	forward_batch_fn     ?ForwardBatchFn
-	dry_run_accept_cap   int = -1
-	completed_jobs       u64
-	cancelled_jobs       u64
-	faulted_jobs         u64
-	preemptions          u64
-	total_prefill_tokens u64
-	total_decode_tokens  u64
-	acc_a                u64
-	acc_w                u64
+	ev_draft              draft.EvDraftController
+	smart_tree            draft.SmartTreeController
+	spec_ctrl             draft.SpeculationController
+	spec_pv               SpecPvPolicy
+	slo_weave             SloWeaveController
+	suffix_drafter        draft.SuffixTreeDrafter
+	prefill_rot           int
+	prefill_chunk_streak  int
+	ecu_chunk_scale       f32 = 1.0
+	ecu_max_batch         int
+	admission_hint        int
+	streams_row_cap       int
+	next_job_id           int = 1
+	forward_fn            ?ForwardFn
+	forward_batch_fn      ?ForwardBatchFn
+	dry_run_accept_cap    int = -1
+	completed_jobs        u64
+	cancelled_jobs        u64
+	faulted_jobs          u64
+	preemptions           u64
+	preempted_jobs        []Job
+	total_prefill_tokens  u64
+	total_decode_tokens   u64
+	acc_a                 u64
+	acc_w                 u64
 	// I-5 rider tap registers, indexed by int(draft.DraftSource): none,replay,gs_mtp_ride,mtp,ngram
-	acc_src_a            [5]u64
-	acc_src_w            [5]u64
-	replay_hits          u64
-	rewinds              u64
-	rep_penalty_hits     u64
-	stop_hits            u64
-	last_graph_bucket    int
-	mtp_skipped_steps    u64
-	last_step_ms          f32
-	adapt_k_enabled       bool
-	pending_disk_persists []PendingDiskPersist
-	overlap               OverlapScheduler
-	time_share            TimeSharePolicy
-	side_lane             SideLanePreemptor
-	dispatch_guard        DispatchGuard
-	pf_auto_enabled       bool
-	stage_prof            substrate.StageProfiler
-	kernel_cov            substrate.KernelCoverageWatchdog
-	ecu_sup               EcuSupervisor
-	placement_solver      PlacementSolver
-	cluster_ctrl          DistributedClusterController
-	in_flight_prefixes    []InFlightPrefixFill
-	prefix_wait_ms        i64 = 250
-	prefix_coalesce_min_gap int = 256
-	prefix_coalesce_parks u64
-	service_price         cognition.ServicePrice
-	cohort_bandit         cognition.LinUcbBandit
-	accept_drift          cognition.AdwinDriftDetector
-	cohort_fair_enabled   bool
-	decode_age_steps      int
-	cohort_prefill_yields u64
-	counterfactual_evals  u64
-	digit_vocab_map       draft.DigitVocabMap
-	template_hits         u64
+	acc_src_a                   [5]u64
+	acc_src_w                   [5]u64
+	replay_hits                 u64
+	rewinds                     u64
+	rep_penalty_hits            u64
+	stop_hits                   u64
+	last_graph_bucket           int
+	mtp_skipped_steps           u64
+	bounded_slot_exhausted      u64
+	batch_spec_suppressed_steps u64
+	last_spec_suppress_reason   string
+	last_step_ms                f32
+	adapt_k_enabled             bool
+	pending_disk_persists       []PendingDiskPersist
+	overlap                     OverlapScheduler
+	time_share                  TimeSharePolicy
+	side_lane                   SideLanePreemptor
+	dispatch_guard              DispatchGuard
+	seat_budget                 SeatBudgetEstimate
+	affinity_plan               AffinityPlan
+	owner_cpu_list              string
+	pf_auto_enabled             bool
+	stage_prof                  substrate.StageProfiler
+	kernel_cov                  substrate.KernelCoverageWatchdog
+	ecu_sup                     EcuSupervisor
+	placement_solver            PlacementSolver
+	cluster_ctrl                DistributedClusterController
+	in_flight_prefixes          []InFlightPrefixFill
+	prefix_registry_cap         int = 64
+	prefix_wait_ms              i64 = 250
+	prefix_coalesce_min_gap     int = 256
+	prefix_coalesce_parks       u64
+	prefix_coalesce_hits        u64
+	prefix_coalesce_fallbacks   u64
+	last_batch_sample_params    []SampleParams
+	last_batch_hetero           bool
+	service_price               cognition.ServicePrice
+	cohort_bandit               cognition.LinUcbBandit
+	accept_drift                cognition.AdwinDriftDetector
+	cohort_fair_enabled         bool
+	decode_age_steps            int
+	cohort_prefill_yields       u64
+	counterfactual_evals        u64
+	digit_vocab_map             draft.DigitVocabMap
+	template_hits               u64
 }
 
 pub fn (mut s Scheduler) set_digit_vocab_map(m draft.DigitVocabMap) {
@@ -481,8 +526,9 @@ pub fn (mut s Scheduler) flush_pending_disk_persistence(max_items int) int {
 		item := s.pending_disk_persists[0]
 		s.pending_disk_persists.delete(0)
 		if !s.gdn_milestones.has_disk_hash(item.nch) {
-			if slab := s.gdn_milestones.get_slot(item.ckpt_id) {
+			if slab := s.gdn_milestones.get_slot_pinned(item.ckpt_id) {
 				_ = s.gdn_milestones.persist_slab_by_hash(item.nch, slab)
+				s.gdn_milestones.unpin_slot(item.ckpt_id)
 			}
 		}
 		if exp_fn := s.on_export_kv_page {
@@ -566,7 +612,7 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 		|| int(draft.DraftSource.ngram) != 4 {
 		panic('rider: DraftSource enum order drifted from metric src_labels (expected none,replay,gs_mtp_ride,mtp,ngram at 0..4)')
 	}
-	slot_cap := if cfg.max_batch_size > 0 { cfg.max_batch_size * 2 } else { 16 }
+	slot_cap := if cfg.max_batch_size > 0 { cfg.max_batch_size } else { 16 }
 	has_dflash_cfg := cfg.draft_mode == 'dflash' || cfg.draft_model_dir.len > 0
 		|| cfg.dflash_model_dir.len > 0
 	mut spec_max_w := if cfg.mtp_draft_tokens > 0 { cfg.mtp_draft_tokens } else { 8 }
@@ -578,34 +624,55 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 	}
 	mut ts := new_time_share_policy()
 	ts.window_cap = 0
-	return Scheduler{
-		cfg_store: cfg_store
-		jobs: []Job{}
-		store: store
-		pt: pt
-		radix_tree: kv.new_radix_tree()
-		gdn_mgr: kv.new_gdn_state_manager(slot_cap, 16, cfg.gdn_staged)
-		gdn_milestones: kv.new_gdn_milestone_cache(16)
-		recovery: recovery.new_recovery_manager('/tmp/es_quarantine')
-		ev_draft: draft.new_ev_draft_controller(cfg.replay_max_tokens, cfg.ev_draft_enabled)
-		smart_tree: draft.new_smart_tree_controller(cfg.spec_tree_enabled)
-		spec_ctrl: draft.new_spec_controller(spec_max_w, has_dflash_cfg, cfg.draft_mode != 'off')
-		spec_pv: new_spec_pv_policy(cfg.sparse_spec_enabled)
-		suffix_drafter: draft.new_suffix_tree_drafter(draft.suffix_tree_max_depth, draft.suffix_tree_max_nodes)
-		adapt_k_enabled: cfg.spec_adapt_k
-		overlap: new_overlap_scheduler()
-		time_share: ts
-		side_lane: new_side_lane_preemptor()
-		dispatch_guard: new_dispatch_guard(.blackwell_sm120)
-		stage_prof: substrate.new_stage_profiler(false)
-		kernel_cov: substrate.KernelCoverageWatchdog{
+	mut rt := kv.new_radix_tree()
+	rt.tier_pt = pt
+	gpu_class := classify_gpu_class('12.0', 32.0, false)
+	seat_est := estimate_hybrid_seat_budget(SeatBudgetInput{
+		free_vram_bytes:           u64(32) * 1024 * 1024 * 1024
+		kv_bytes_per_token:        4096
+		gdn_state_bytes_per_seat:  16 * 1024 * 1024
+		activation_overhead_bytes: 1024 * 1024 * 1024
+		hard_max_seats:            slot_cap
+	})
+	aff_plan := plan_cpu_affinity([]CpuCoreInfo{}, 0, 1, 2, 1)
+	owner_cpus := format_cpu_list(aff_plan.owner_cpus)
+	mut sched := Scheduler{
+		cfg_store:           cfg_store
+		jobs:                []Job{}
+		store:               store
+		pt:                  pt
+		braid_mgr:           if cfg.braid_kv_enabled {
+			kv.new_braid_kv_manager(kv.default_braid_compute_model('blackwell_sm120'),
+				kv.braid_bw_from_probe_for_gpu('blackwell_sm120', 3500.0, 80.0, 131072.0))
+		} else {
+			unsafe { nil }
+		}
+		radix_tree:          rt
+		gdn_mgr:             kv.new_gdn_state_manager(slot_cap, 16, cfg.gdn_staged)
+		gdn_milestones:      kv.new_gdn_milestone_cache(16)
+		recovery:            recovery.new_recovery_manager('/tmp/es_quarantine')
+		ev_draft:            draft.new_ev_draft_controller(cfg.replay_max_tokens, cfg.ev_draft_enabled)
+		smart_tree:          draft.new_smart_tree_controller(cfg.spec_tree_enabled)
+		spec_ctrl:           draft.new_spec_controller(spec_max_w, has_dflash_cfg, cfg.draft_mode != 'off')
+		spec_pv:             new_spec_pv_policy(cfg.sparse_spec_enabled)
+		suffix_drafter:      draft.new_suffix_tree_drafter(draft.suffix_tree_max_depth, draft.suffix_tree_max_nodes)
+		adapt_k_enabled:     cfg.spec_adapt_k
+		overlap:             new_overlap_scheduler()
+		time_share:          ts
+		side_lane:           new_side_lane_preemptor()
+		dispatch_guard:      new_dispatch_guard(gpu_class)
+		seat_budget:         seat_est
+		affinity_plan:       aff_plan
+		owner_cpu_list:      owner_cpus
+		stage_prof:          substrate.new_stage_profiler(false)
+		kernel_cov:          substrate.KernelCoverageWatchdog{
 			sm_count:   128
 			per_kernel: map[string]substrate.KernelLaunchStat{}
 		}
-		ecu_sup:          new_ecu_supervisor(false)
-		placement_solver: new_placement_solver(true, HardwarePhysics{}, ModelPhysics{})
-		cluster_ctrl:     new_distributed_cluster_controller()
-		service_price:    cognition.new_service_price(1.0, 1.0, 10.0, 0.05, 50.0) or {
+		ecu_sup:             new_ecu_supervisor(false)
+		placement_solver:    new_placement_solver(true, HardwarePhysics{}, ModelPhysics{})
+		cluster_ctrl:        new_distributed_cluster_controller()
+		service_price:       cognition.new_service_price(1.0, 1.0, 10.0, 0.05, 50.0) or {
 			cognition.ServicePrice{
 				log_price: 0.0
 				mass:      1.0
@@ -614,14 +681,16 @@ pub fn new_scheduler(cfg_store &config.ConfigStore, store &draft.MmapStore, pt &
 				max_price: 50.0
 			}
 		}
-		cohort_bandit:    cognition.new_linucb_bandit(4, 0.25, 1.0, 64) or {
+		cohort_bandit:       cognition.new_linucb_bandit(4, 0.25, 1.0, 64) or {
 			cognition.LinUcbBandit{}
 		}
-		accept_drift:     cognition.new_adwin_detector(64, 8, cognition.adwin_default_delta) or {
+		accept_drift:        cognition.new_adwin_detector(64, 8, cognition.adwin_default_delta) or {
 			cognition.AdwinDriftDetector{}
 		}
 		cohort_fair_enabled: true
 	}
+	sched.set_smart_tree_enabled(cfg.spec_tree_enabled)
+	return sched
 }
 
 fn (mut s Scheduler) apply_ecu_supervision(inp EcuInputSnapshot) EcuSupervisionVerdict {
@@ -663,6 +732,33 @@ pub fn (mut s Scheduler) set_milestone_hooks(snap MilestoneSnapshotFn, rest Mile
 	s.gdn_milestones.configure_slabs(max_slots, gdn_bytes, ple_bytes)
 	s.on_snapshot_milestone = snap
 	s.on_restore_milestone = rest
+	if max_slots > 1 {
+		vram_slots := if s.cfg_store != unsafe { nil } {
+			unsafe { s.cfg_store.snapshot().max_batch_size }
+		} else {
+			s.gdn_mgr.max_slots / 2
+		}
+		mut res_cap := if vram_slots > 1 { vram_slots } else { 1 }
+		if res_cap > s.gdn_mgr.max_slots {
+			res_cap = s.gdn_mgr.max_slots
+		}
+		s.gdn_mgr.enable_bounded_resident_pool(res_cap)
+	}
+	if s.pt != unsafe { nil } {
+		mut pt := unsafe { s.pt }
+		pt.on_demote_ram_to_disk = fn [mut s] (phash u64) {
+			if phash == 0 || s.gdn_milestones.disk_tier == unsafe { nil }
+				|| s.gdn_milestones.has_disk_hash(phash) {
+				return
+			}
+			for slab in s.gdn_milestones.slabs {
+				if slab.in_use && slab.chained_hash == phash {
+					_ = s.gdn_milestones.persist_slab_by_hash(phash, slab)
+					break
+				}
+			}
+		}
+	}
 }
 
 pub fn (mut s Scheduler) set_kv_page_io_hooks(exp KvPageExportFn, imp KvPageImportFn) {
@@ -678,7 +774,14 @@ pub fn (mut s Scheduler) reset_radix_cache() {
 	for cid in ckpts {
 		s.gdn_milestones.evict_slot(cid)
 	}
+	old_fp := s.radix_tree.model_fp
+	old_lora := s.radix_tree.lora_id
+	old_codec := s.radix_tree.kv_codec
 	s.radix_tree = kv.new_radix_tree()
+	s.radix_tree.tier_pt = s.pt
+	if old_fp != 0 || old_lora.len > 0 || old_codec.len > 0 {
+		s.radix_tree.set_cache_salt(old_fp, old_lora, old_codec)
+	}
 }
 
 pub fn (mut s Scheduler) set_dry_run_accept_cap(cap int) {
@@ -699,15 +802,6 @@ pub fn (mut s Scheduler) set_spec_pv_enabled(enabled bool) {
 
 pub fn (mut s Scheduler) set_adapt_k_enabled(enabled bool) {
 	s.adapt_k_enabled = enabled
-}
-
-fn (mut s Scheduler) set_job_forced_draft(job_id int, toks []u32) {
-	for i := 0; i < s.jobs.len; i++ {
-		if s.jobs[i].id == job_id {
-			s.jobs[i].forced_draft_tokens = toks.clone()
-			return
-		}
-	}
 }
 
 // set_streams_row_cap wires the named streams band's row capacity
@@ -733,10 +827,55 @@ pub fn select_graph_bucket(rows int, buckets []int) int {
 	return 0
 }
 
+fn parse_braid_job_id(req_id string) ?int {
+	if !req_id.starts_with('job_') {
+		return none
+	}
+	id_str := req_id[4..]
+	if id_str.len == 0 {
+		return none
+	}
+	return id_str.int()
+}
+
+fn (mut s Scheduler) active_braid_mgr() &kv.BraidKvManager {
+	cfg := s.cfg_store.snapshot()
+	if !cfg.braid_kv_enabled {
+		return unsafe { nil }
+	}
+	if s.braid_mgr == unsafe { nil } {
+		s.braid_mgr = kv.new_braid_kv_manager(kv.default_braid_compute_model('blackwell_sm120'),
+			kv.braid_bw_from_probe_for_gpu('blackwell_sm120', 3500.0, 80.0, 131072.0))
+	}
+	return s.braid_mgr
+}
+
+fn (s &Scheduler) find_job_idx(jid int) int {
+	for i, j in s.jobs {
+		if j.id == jid {
+			return i
+		}
+	}
+	return -1
+}
+
 fn (mut s Scheduler) ensure_free_pages(need int) bool {
+	return s.ensure_free_pages_for(need, 0)
+}
+
+fn (mut s Scheduler) ensure_free_pages_for(need int, protect_jid int) bool {
+	if protect_jid != 0 {
+		return s.ensure_free_pages_protecting(need, [protect_jid])
+	}
+	return s.ensure_free_pages_protecting(need, []int{})
+}
+
+fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) bool {
 	if s.pt.free_list.len >= need {
 		return true
 	}
+	_ = s.cluster_ctrl.on_vram_pressure(s.cluster_ctrl.residency.vram_reserve_mb, '',
+		time.now().unix())
 	for s.pt.free_list.len < need && s.radix_tree.cached_pages() > 0 {
 		deficit := need - s.pt.free_list.len
 		if exp_fn := s.on_export_kv_page {
@@ -753,6 +892,7 @@ fn (mut s Scheduler) ensure_free_pages(need int) bool {
 					phash := s.radix_tree.nodes[v.node_idx].offloaded_phash
 					mut offloaded_ok := false
 					if data := exp_fn(v.page_id) {
+						_ = s.cluster_ctrl.check_kv_p2p_offload(u64(v.page_id) * 4096, u64(data.len))
 						s.pt.store_offloaded_prefix_page(phash, data) or {
 							offloaded_ok = false
 						}
@@ -783,6 +923,39 @@ fn (mut s Scheduler) ensure_free_pages(need int) bool {
 	if s.pt.free_list.len >= need {
 		return true
 	}
+	mut bmgr := s.active_braid_mgr()
+	if bmgr != unsafe { nil } && s.jobs.len > 1 {
+		used_blocks := s.pt.pages.len - s.pt.free_list.len
+		valve_rids := bmgr.check_lru_safety_valve(used_blocks, s.pt.pages.len)
+		for rid in valve_rids {
+			if s.pt.free_list.len >= need || s.jobs.len <= 1 {
+				break
+			}
+			if jid := parse_braid_job_id(rid) {
+				if jid in protect_jids {
+					continue
+				}
+				if _ := s.preempt_job(jid) {
+					s.braid_evictions++
+				}
+			}
+		}
+		for s.pt.free_list.len < need && s.jobs.len > 1 {
+			cand := bmgr.select_eviction(.vram) or { break }
+			jid := parse_braid_job_id(cand.req_id) or { break }
+			if jid in protect_jids {
+				break
+			}
+			t0 := time.now().unix_micro()
+			s.preempt_job(jid) or { break }
+			elapsed_us := f64(time.now().unix_micro() - t0)
+			bmgr.ml.update_observed(cand.to_tier, 1, elapsed_us)
+			s.braid_evictions++
+		}
+	}
+	if s.pt.free_list.len >= need {
+		return true
+	}
 	for s.pt.free_list.len < need {
 		if _ := s.pt.reclaim_disk_synced() {
 			continue
@@ -794,7 +967,7 @@ fn (mut s Scheduler) ensure_free_pages(need int) bool {
 
 fn (mut s Scheduler) fault_job(idx int, stage string, err_msg string, bucket int) StepOutput {
 	jid := s.jobs[idx].id
-	if err_msg.to_lower().contains('graph') || stage == 'cuda_graph_capture' {
+	if err_msg.to_lower().contains('graph') && stage != 'cuda_graph_capture' {
 		_ = s.recovery.handle_graph_capture_failure(err_msg)
 	}
 	rec := s.recovery.contain_job_fault(jid, stage, err_msg)
@@ -804,11 +977,11 @@ fn (mut s Scheduler) fault_job(idx int, stage string, err_msg string, bucket int
 	s.jobs[idx].finish_reason = 'fault'
 	s.release_job_resources(s.jobs[idx])
 	return StepOutput{
-		job_id: jid
-		finished: true
+		job_id:        jid
+		finished:      true
 		finish_reason: 'fault'
-		error_msg: rec.message
-		graph_bucket: bucket
+		error_msg:     rec.message
+		graph_bucket:  bucket
 	}
 }
 
@@ -826,1807 +999,6 @@ pub fn (mut s Scheduler) recover_mmap_store(path string, cap int) !string {
 
 pub fn (mut s Scheduler) recovery_stats() recovery.RecoveryStats {
 	return s.recovery.stats()
-}
-
-pub fn (mut s Scheduler) submit_request(req SubmitReq) !int {
-	// Legacy handler-driven entry (toggle-off path): auto id + soft batch cap.
-	return s.submit_request_at(req, -1, true)
-}
-
-// reserve_job_id — monotone id allocation for the owner loop's queueing path
-// (contract §2 deferred-admit). Bumps next_job_id so no later auto submit
-// collides with the reserved id. Owner-thread use only (I1).
-pub fn (mut s Scheduler) reserve_job_id() int {
-	id := s.next_job_id
-	s.next_job_id++
-	return id
-}
-
-// submit_request_at — admission-boundary execution. `wanted_id` < 0 keeps
-// auto numbering; >= 0 pins the id reserved upfront. `enforce_cap` gates the
-// soft max_batch_size refusal: batch sizing is owned by step-boundary
-// admission (contract §2), so the owner loop's deferred submits must not be
-// secondarily refused by the transport layer — capacity fights are settled
-// by admission (with §2 forced-admit preemption), never by silent drops.
-pub fn (mut s Scheduler) submit_request_at(req SubmitReq, wanted_id int, enforce_cap bool) !int {
-	cfg := s.cfg_store.snapshot()
-	return s.submit_request_at_with_cfg(req, wanted_id, enforce_cap, cfg)
-}
-
-pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int, enforce_cap bool, cfg config.RuntimeConfig) !int {
-	if req.prompt_tokens.len == 0 {
-		return error('prompt_tokens must not be empty')
-	}
-	if req.prompt_tokens.len > cfg.max_seq_len {
-		return error('prompt length ${req.prompt_tokens.len} exceeds max_seq_len ${cfg.max_seq_len}')
-	}
-	ps_check := if cfg.page_size > 0 { cfg.page_size } else { 256 }
-	prompt_pages_check := (req.prompt_tokens.len + ps_check - 1) / ps_check
-	if s.pt.pages.len > 0 && prompt_pages_check > s.pt.pages.len {
-		return error('prompt pages ${prompt_pages_check} exceeds total KV pool ${s.pt.pages.len}')
-	}
-	if enforce_cap && s.jobs.len >= cfg.max_batch_size {
-		return error('scheduler batch full (${s.jobs.len}/${cfg.max_batch_size})')
-	}
-
-	// Run prefix cache match BEFORE ensure_free_pages so cached prefix pages are not evicted.
-	ps := if cfg.page_size > 0 { cfg.page_size } else { 256 }
-	mut matched_prefix := kv.RadixPrefixMatch{}
-	mut has_prefix_match := false
-	if !req.disable_prefix_cache && req.snapshot_id < 0 && s.on_restore_milestone != none
-		&& req.prompt_tokens.len > ps {
-		max_prefix_toks := ((req.prompt_tokens.len - 1) / ps) * ps
-		if max_prefix_toks >= ps {
-			matched_prefix = s.radix_tree.match_prefix_full(req.prompt_tokens[..max_prefix_toks], ps)
-			has_prefix_match = matched_prefix.gdn_checkpoint_id >= 0
-				&& matched_prefix.gdn_matched_tokens > 0
-				&& s.gdn_milestones.contains(matched_prefix.gdn_checkpoint_id)
-		}
-	}
-
-	if has_prefix_match {
-		for nidx in matched_prefix.node_indices {
-			if nidx > 0 && nidx < s.radix_tree.nodes.len {
-				s.radix_tree.nodes[nidx].ref_count++
-			}
-		}
-	}
-	has_free := s.ensure_free_pages(1)
-	if has_prefix_match {
-		for nidx in matched_prefix.node_indices {
-			if nidx > 0 && nidx < s.radix_tree.nodes.len && s.radix_tree.nodes[nidx].ref_count > 0 {
-				s.radix_tree.nodes[nidx].ref_count--
-			}
-		}
-	}
-	if !has_free {
-		return error('no KV pages available for new request')
-	}
-	mut job_id := wanted_id
-	if job_id < 0 {
-		job_id = s.next_job_id
-	}
-	if job_id >= s.next_job_id {
-		s.next_job_id = job_id + 1
-	}
-	if s.recovery.is_job_quarantined(job_id) {
-		s.recovery.clear_job_fault(job_id)
-	}
-	if cfg.log_prompt || cfg.log_chat_requests {
-		eprintln('[scheduler] submit job=${job_id} prompt_toks=${req.prompt_tokens.len} max_new=${req.max_new_tokens} temp=${req.temperature:.2f} thinking=${cfg.default_enable_thinking}')
-	}
-	gdn_slot := s.gdn_mgr.alloc_slot()!
-	mut gdn_state := kv.new_gdn_slot_state(gdn_slot, unsafe { nil }, unsafe { nil })
-	gdn_state.staged_mode = cfg.gdn_staged
-
-	mut page_ids := []int{}
-	mut initial_seq := 0
-	if req.snapshot_id >= 0 {
-		page_ids = s.pt.fork_sequence(req.snapshot_id, job_id) or {
-			s.gdn_mgr.free_slot(gdn_slot) or {}
-			return err
-		}
-		initial_seq = s.pt.seq_lens[job_id] or { 0 }
-		mut restored_ms := true
-		s.gdn_milestones.restore_into_slot(req.snapshot_id, mut gdn_state) or {
-			restored_ms = false
-			0
-		}
-		if !restored_ms {
-			gdn_state.restore_checkpoint(req.snapshot_id) or {}
-		}
-	} else {
-		mut vram_usable_toks := 0
-		if has_prefix_match {
-			mut vt := if matched_prefix.matched_tokens < matched_prefix.gdn_matched_tokens {
-				matched_prefix.matched_tokens
-			} else {
-				matched_prefix.gdn_matched_tokens
-			}
-			vt = (vt / ps) * ps
-			max_skip := ((req.prompt_tokens.len - 1) / ps) * ps
-			if vt > max_skip {
-				vt = max_skip
-			}
-			vram_usable_toks = vt
-		}
-		if !req.disable_prefix_cache && s.pt.disk_tier != unsafe { nil }
-			&& s.on_import_kv_page != none && s.on_restore_milestone != none
-			&& req.prompt_tokens.len > ps {
-			max_prefix_toks := ((req.prompt_tokens.len - 1) / ps) * ps
-			if max_prefix_toks >= ps && max_prefix_toks > vram_usable_toks {
-				chashes := kv.compute_block_chained_hashes(req.prompt_tokens[..max_prefix_toks], ps)
-				mut best_k := 0
-				for k := 0; k < chashes.len; k++ {
-					if !s.pt.disk_tier.has_page(chashes[k]) {
-						break
-					}
-					if s.gdn_milestones.has_disk_hash(chashes[k]) {
-						best_k = k + 1
-					}
-				}
-				if best_k * ps > vram_usable_toks {
-					want_hashes := chashes[..best_k]
-					payloads, _, _ := s.pt.load_offloaded_prefix_pages_batch(want_hashes)
-					mut all_present := payloads.len == best_k
-					if all_present {
-						for p in payloads {
-							if p.len == 0 {
-								all_present = false
-								break
-							}
-						}
-					}
-					if all_present {
-						if imp_fn := s.on_import_kv_page {
-							if rest_fn := s.on_restore_milestone {
-								ckpt_id := s.next_ckpt_id
-								s.next_ckpt_id++
-								if slab := s.gdn_milestones.restore_slab_by_hash(chashes[best_k - 1],
-									ckpt_id) {
-									skip_toks := best_k * ps
-									if slab.seq_len == skip_toks && s.ensure_free_pages(best_k) {
-										mut new_pids := []int{cap: best_k}
-										mut import_ok := true
-										for i := 0; i < best_k; i++ {
-											pid := s.pt.alloc_page(i == 0) or {
-												import_ok = false
-												break
-											}
-											imp_fn(pid, payloads[i]) or {
-												s.pt.free_page(pid)
-												import_ok = false
-												break
-											}
-											s.pt.pages[pid].phash = want_hashes[i]
-											s.pt.pages[pid].tok_count = ps
-											new_pids << pid
-										}
-										if import_ok {
-											_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(
-												req.prompt_tokens[..skip_toks], new_pids, ps, ckpt_id,
-												slab.photon_coarse_len)
-											if newly_inserted.len > 0 {
-												s.pt.pin_pages(newly_inserted)
-											}
-											for pid in new_pids {
-												s.pt.free_page(pid)
-											}
-											canonical := s.radix_tree.match_prefix_full(
-												req.prompt_tokens[..skip_toks], ps)
-											attach_pids := if canonical.page_ids.len == best_k {
-												canonical.page_ids
-											} else {
-												new_pids
-											}
-											mut attached := true
-											s.pt.attach_prefix_pages(job_id, attach_pids, skip_toks) or {
-												attached = false
-											}
-											if attached {
-												mut restored := true
-												rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr,
-													slab.slot_id_hist, slab.photon_coarse_len) or {
-													restored = false
-												}
-												if restored {
-													page_ids = attach_pids.clone()
-													initial_seq = skip_toks
-													s.radix_prefix_hits++
-													stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
-												} else {
-													s.pt.free_sequence(job_id)
-												}
-											}
-										} else {
-											for pid in new_pids {
-												s.pt.free_page(pid)
-											}
-											s.gdn_milestones.evict_slot(ckpt_id)
-										}
-									} else {
-										s.gdn_milestones.evict_slot(ckpt_id)
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		if initial_seq == 0 && has_prefix_match {
-			if rest_fn := s.on_restore_milestone {
-				m := matched_prefix
-				mut skip_toks := if m.matched_tokens < m.gdn_matched_tokens {
-					m.matched_tokens
-				} else {
-					m.gdn_matched_tokens
-				}
-				skip_toks = (skip_toks / ps) * ps
-				max_skip := ((req.prompt_tokens.len - 1) / ps) * ps
-				if skip_toks > max_skip {
-					skip_toks = max_skip
-				}
-				if skip_toks > 0 && m.gdn_checkpoint_id >= 0 {
-					num_pages := contracts.kv_page_index_bound(skip_toks, ps)
-					if num_pages > 0 && num_pages <= m.page_ids.len && num_pages <= m.node_indices.len
-						&& num_pages <= m.offloaded_hashes.len {
-						if slab := s.gdn_milestones.get_slot(m.gdn_checkpoint_id) {
-							if slab.seq_len == skip_toks {
-								mut off_pos := []int{}
-								mut need_hashes := []u64{}
-								for i := 0; i < num_pages; i++ {
-									if m.page_ids[i] < 0 && m.offloaded_hashes[i] != 0 {
-										off_pos << i
-										need_hashes << m.offloaded_hashes[i]
-									}
-								}
-								mut prefix_pids := m.page_ids[..num_pages].clone()
-								mut all_vram_ok := true
-								if need_hashes.len > 0 {
-									all_vram_ok = false
-									if imp_fn := s.on_import_kv_page {
-										payloads, _, _ := s.pt.load_offloaded_prefix_pages_batch(need_hashes)
-										mut all_present := payloads.len == need_hashes.len
-										if all_present {
-											for p in payloads {
-												if p.len == 0 {
-													all_present = false
-													break
-												}
-											}
-										}
-										if !all_present {
-											for k := off_pos.len - 1; k >= 0; k-- {
-												if k >= payloads.len || payloads[k].len == 0 {
-													s.radix_tree.drop_offloaded_node(m.node_indices[off_pos[k]])
-												}
-											}
-										} else {
-											for i := 0; i < num_pages; i++ {
-												nidx := m.node_indices[i]
-												if nidx > 0 && nidx < s.radix_tree.nodes.len {
-													s.radix_tree.nodes[nidx].ref_count++
-												}
-											}
-											have_pages := s.ensure_free_pages(need_hashes.len)
-											mut promoted_pids := []int{cap: need_hashes.len}
-											mut promoted_nidxs := []int{cap: need_hashes.len}
-											mut promoted_ok := have_pages
-											if promoted_ok {
-												for k, pos in off_pos {
-													new_pid := s.pt.alloc_page(pos == 0) or {
-														promoted_ok = false
-														break
-													}
-													imp_fn(new_pid, payloads[k]) or {
-														s.pt.free_page(new_pid)
-														promoted_ok = false
-														break
-													}
-													s.pt.pages[new_pid].phash = need_hashes[k]
-													s.pt.pages[new_pid].tok_count = ps
-													promoted_pids << new_pid
-													promoted_nidxs << m.node_indices[pos]
-													prefix_pids[pos] = new_pid
-												}
-											}
-											for i := 0; i < num_pages; i++ {
-												nidx := m.node_indices[i]
-												if nidx > 0 && nidx < s.radix_tree.nodes.len
-													&& s.radix_tree.nodes[nidx].ref_count > 0 {
-													s.radix_tree.nodes[nidx].ref_count--
-												}
-											}
-											if promoted_ok {
-												for k := 0; k < promoted_pids.len; k++ {
-													s.radix_tree.promote_node_to_vram(promoted_nidxs[k],
-														promoted_pids[k])
-												}
-												all_vram_ok = true
-											} else {
-												for pid in promoted_pids {
-													s.pt.free_page(pid)
-												}
-											}
-										}
-									}
-								}
-								if all_vram_ok {
-									mut attached := true
-									s.pt.attach_prefix_pages(job_id, prefix_pids, skip_toks) or {
-										attached = false
-									}
-									if attached {
-										mut restored := true
-										rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
-											slab.photon_coarse_len) or {
-											restored = false
-										}
-										if restored {
-											page_ids = prefix_pids.clone()
-											initial_seq = skip_toks
-											s.radix_prefix_hits++
-											stdatomic.add_i64(&s.radix_prefix_tokens, skip_toks)
-											ckpt_nidx := m.node_indices[num_pages - 1]
-											if ckpt_nidx > 0 && ckpt_nidx < s.radix_tree.nodes.len
-												&& s.radix_tree.nodes[ckpt_nidx].alive {
-												s.radix_tree.nodes[ckpt_nidx].reuse_hits++
-											}
-										} else {
-											s.pt.free_sequence(job_id)
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	mut sam := draft.new_replay_sam(draft.default_sam_window)
-	mut sidx := draft.new_suffix_index(cfg.hybrid_tokens)
-	mut tokens := req.prompt_tokens.clone()
-	mut prompt_left := tokens.len
-	mut sam_ingested := 0
-	if initial_seq > 0 && initial_seq < tokens.len {
-		// Prefix covered by CoW snapshot; only remaining tail needs prefill
-		sam_start := if sam.max_window > 0 && initial_seq > sam.max_window {
-			initial_seq - sam.max_window
-		} else {
-			0
-		}
-		for i := sam_start; i < initial_seq; i++ {
-			sam.extend(tokens[i])
-		}
-		sam_ingested = initial_seq
-		sidx.update(tokens[..initial_seq])
-		prompt_left = tokens.len - initial_seq
-	}
-
-	passes := if req.loop_passes in [1, 2] { req.loop_passes } else { cfg.loop_passes }
-	eff_thinking := match cfg.default_enable_thinking {
-		'true' { true }
-		'false' { false }
-		else { req.enable_thinking }
-	}
-	mut parked_leader := -1
-	mut parked_until := i64(0)
-	if !req.disable_prefix_cache && req.snapshot_id < 0 && prompt_left > 0 {
-		pf_hash, pf_target := compute_prefix_fill_key(tokens, ps, req.prefix_hash)
-		min_gap := if s.prefix_coalesce_min_gap > 0 { s.prefix_coalesce_min_gap } else { ps }
-		if pf_target >= ps && pf_target - initial_seq >= min_gap {
-			now_ms := time.now().unix_milli()
-			if leader_id := s.find_in_flight_leader(req.prefix_hash, pf_hash, initial_seq, now_ms) {
-				parked_leader = leader_id
-				wait_ms := if s.prefix_wait_ms > 0 { s.prefix_wait_ms } else { i64(250) }
-				parked_until = now_ms + wait_ms
-				s.prefix_coalesce_parks++
-			} else {
-				s.register_in_flight_prefix(job_id, req.prefix_hash, pf_hash, pf_target, now_ms)
-			}
-		}
-	}
-
-	s.jobs << Job{
-		id: job_id
-		prompt_left: prompt_left
-		is_generating: prompt_left == 0
-		seq_len: initial_seq
-		tokens: tokens
-		bandit: draft.new_replay_bandit(cfg.hybrid_tokens)
-		suffix_idx: sidx
-		sam: sam
-		gdn_state: gdn_state
-		gdn_slot: gdn_slot
-		page_ids: page_ids
-		max_new_tokens: if req.max_new_tokens > 0 { req.max_new_tokens } else { 128 }
-		temperature: req.temperature
-		top_p: req.top_p
-		rep_penalty: if req.rep_penalty > 0.0 { req.rep_penalty } else { 1.0 }
-		stop_tokens: req.stop_tokens.clone()
-		snapshot_id: req.snapshot_id
-		enable_thinking: eff_thinking
-		loop_passes: passes
-		reserved_pages: req.reserved_pages
-		max_context_tokens: req.max_context_tokens
-		disable_prefix_cache: req.disable_prefix_cache
-		checkpoint_positions: req.checkpoint_positions.clone()
-		prefill_ingested: initial_seq
-		sam_ingested: sam_ingested
-		prefix_synced_len: initial_seq
-		priority: req.priority
-		prefix_hash: req.prefix_hash
-		parked_leader_job_id: parked_leader
-		parked_until_ms: parked_until
-	}
-	return job_id
-}
-
-fn compute_prefix_fill_key(tokens []u32, ps int, salt_hash u64) (u64, int) {
-	if ps <= 0 || tokens.len <= ps {
-		return 0, 0
-	}
-	target_len := ((tokens.len - 1) / ps) * ps
-	if target_len < ps {
-		return 0, 0
-	}
-	mut h := u64(14695981039346656037) ^ salt_hash
-	for i := 0; i < target_len; i++ {
-		h ^= u64(tokens[i])
-		h *= u64(1099511628211)
-	}
-	if h == 0 {
-		h = 1
-	}
-	return h, target_len
-}
-
-fn (s &Scheduler) is_leader_prefilling(job_id int) bool {
-	for j in s.jobs {
-		if j.id == job_id {
-			return !j.cancelled && !j.faulted && !j.finished && j.prompt_left > 0
-		}
-	}
-	return false
-}
-
-fn (s &Scheduler) find_in_flight_leader(salt_hash u64, prefix_hash u64, have_len int, now_ms i64) ?int {
-	min_gap := if s.prefix_coalesce_min_gap > 0 { s.prefix_coalesce_min_gap } else { 256 }
-	max_age := if s.prefix_wait_ms > 0 { s.prefix_wait_ms * 4 } else { i64(1000) }
-	for f in s.in_flight_prefixes {
-		if f.salt_hash == salt_hash && f.prefix_hash == prefix_hash
-			&& f.target_len - have_len >= min_gap && now_ms - f.started_ms <= max_age
-			&& s.is_leader_prefilling(f.job_id) {
-			return f.job_id
-		}
-	}
-	return none
-}
-
-fn (mut s Scheduler) register_in_flight_prefix(job_id int, salt_hash u64, prefix_hash u64, target_len int, now_ms i64) {
-	for i := 0; i < s.in_flight_prefixes.len; i++ {
-		if s.in_flight_prefixes[i].job_id == job_id {
-			s.in_flight_prefixes[i].salt_hash = salt_hash
-			s.in_flight_prefixes[i].prefix_hash = prefix_hash
-			s.in_flight_prefixes[i].target_len = target_len
-			s.in_flight_prefixes[i].started_ms = now_ms
-			return
-		}
-	}
-	s.in_flight_prefixes << InFlightPrefixFill{
-		job_id:      job_id
-		salt_hash:   salt_hash
-		prefix_hash: prefix_hash
-		target_len:  target_len
-		started_ms:  now_ms
-	}
-}
-
-fn (mut s Scheduler) complete_in_flight_prefix(leader_job_id int) {
-	mut kept := []InFlightPrefixFill{cap: s.in_flight_prefixes.len}
-	for f in s.in_flight_prefixes {
-		if f.job_id != leader_job_id {
-			kept << f
-		}
-	}
-	s.in_flight_prefixes = kept
-	for i := 0; i < s.jobs.len; i++ {
-		if s.jobs[i].parked_leader_job_id == leader_job_id {
-			s.jobs[i].parked_leader_job_id = -1
-			s.jobs[i].parked_until_ms = 0
-		}
-	}
-}
-
-pub fn (s &Scheduler) is_job_parked_on_prefix(job_id int) bool {
-	for j in s.jobs {
-		if j.id == job_id {
-			return j.parked_leader_job_id >= 0
-		}
-	}
-	return false
-}
-
-pub fn (s &Scheduler) active_in_flight_prefixes() int {
-	return s.in_flight_prefixes.len
-}
-
-pub fn (mut s Scheduler) cancel_request(id int) bool {
-	for i := 0; i < s.jobs.len; i++ {
-		if s.jobs[i].id == id {
-			s.release_job_resources(s.jobs[i])
-			s.jobs[i].cancelled = true
-			s.jobs[i].finished = true
-			s.jobs[i].finish_reason = 'cancelled'
-			s.jobs.delete(i)
-			s.cancelled_jobs++
-			return true
-		}
-	}
-	return false
-}
-
-pub fn (mut s Scheduler) preempt_job(id int) ! {
-	for i := 0; i < s.jobs.len; i++ {
-		if s.jobs[i].id == id {
-			mut victim := s.jobs[i]
-			victim.gdn_state.stash_checkpoint(id)
-			victim.gdn_state.stage_discard()
-			s.gdn_milestones.save_with_id(id, victim.gdn_state.conv_state,
-				victim.gdn_state.ssm_state, victim.seq_len, unsafe { nil }, false)
-			for pid in victim.page_ids {
-				if pid >= 0 && pid < s.pt.pages.len && s.pt.pages[pid].ref_count == 1
-					&& s.pt.pages[pid].state != .fp16_sink {
-					if s.pt.disk_tier != unsafe { nil } {
-						s.pt.demote_to_disk(pid) or {}
-					} else {
-						s.pt.demote_to_ram(pid) or {}
-					}
-				}
-			}
-			// Real preemption: remove victim from s.jobs and release its VRAM pages + GDN slot.
-			s.jobs.delete(i)
-			s.release_job_resources(victim)
-			s.preemptions++
-			s.admission_hint = 2
-			return
-		}
-	}
-	return error('unknown job ${id}')
-}
-
-fn (mut s Scheduler) release_job_resources(j Job) {
-	s.complete_in_flight_prefix(j.id)
-	s.pt.free_sequence(j.id)
-	if j.gdn_slot >= 0 {
-		s.gdn_mgr.free_slot(j.gdn_slot) or {}
-	}
-}
-
-fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prompt int, utility_max_new int) !BorrowedSlotLease {
-	for i := 0; i < s.jobs.len; i++ {
-		if !s.jobs[i].finished && !s.jobs[i].cancelled && !s.jobs[i].faulted
-			&& s.jobs[i].gdn_slot >= 0 {
-			return s.side_lane.borrow_slot(mut s.jobs[i], borrower_job_id, utility_prompt,
-				utility_max_new)
-		}
-	}
-	s.side_lane.rejects_total++
-	return error('no active job available for side-lane slot borrow')
-}
-
-fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
-	if !s.side_lane.active_lease.active {
-		return error('no active side-lane borrow lease')
-	}
-	owner_id := s.side_lane.active_lease.owner_job_id
-	for i := 0; i < s.jobs.len; i++ {
-		if s.jobs[i].id == owner_id {
-			return s.side_lane.restore_slot(mut s.jobs[i])
-		}
-	}
-	return error('borrowed owner job ${owner_id} no longer present')
-}
-
-pub fn (mut s Scheduler) next_prefill_batch() ([]int, int) {
-	cfg := s.cfg_store.snapshot()
-	return s.next_prefill_batch_with_cfg(cfg)
-}
-
-pub fn (mut s Scheduler) next_prefill_batch_with_cfg(cfg config.RuntimeConfig) ([]int, int) {
-	mut chunk := cfg.chunk_size
-	if s.admission_hint > 0 {
-		s.admission_hint--
-		chunk = if cfg.page_size < chunk { cfg.page_size } else { chunk }
-	}
-	now_ms := time.now().unix_milli()
-	mut prefilling := []int{}
-	mut active_decodes := 0
-	mut max_pre_prompt := 0
-	for i := 0; i < s.jobs.len; i++ {
-		mut j := &s.jobs[i]
-		if j.cancelled || j.faulted || j.finished || s.side_lane.is_owner_borrowed(j.id) {
-			continue
-		}
-		if j.prompt_left > 0 {
-			if j.parked_leader_job_id >= 0 {
-				if now_ms >= j.parked_until_ms || !s.is_leader_prefilling(j.parked_leader_job_id) {
-					j.parked_leader_job_id = -1
-					j.parked_until_ms = 0
-				} else {
-					continue
-				}
-			}
-			prefilling << j.id
-			if j.prompt_left > max_pre_prompt {
-				max_pre_prompt = j.prompt_left
-			}
-		} else if j.is_generating {
-			active_decodes++
-		}
-	}
-	has_gen := active_decodes > 0
-	if prefilling.len == 0 {
-		s.prefill_chunk_streak = 0
-		s.decode_age_steps = 0
-		return []int{}, chunk
-	}
-	if s.cohort_fair_enabled && has_gen {
-		decode_dur_ms := if s.last_step_ms > 1.0 { f64(s.last_step_ms) } else { 10.0 }
-		prefill_dur_ms := decode_dur_ms + f64(chunk) * 0.01
-		cur_price := s.service_price.price()
-		eff_age := if s.decode_age_steps > 0 {
-			f64(s.decode_age_steps)
-		} else if cur_price > 2.0 {
-			1.0
-		} else {
-			0.0
-		}
-		decode_cand := cognition.CohortCandidate{
-			cohort_id:        0
-			expected_value:   f64(active_decodes)
-			duration_ms:      decode_dur_ms
-			decode_age_price: 0.0
-		}
-		prefill_cand := cognition.CohortCandidate{
-			cohort_id:        1
-			expected_value:   f64(active_decodes) + f64(chunk) / 64.0
-			duration_ms:      prefill_dur_ms
-			decode_age_price: cur_price * 0.005 * eff_age
-		}
-		best_cohort := cognition.select_best_cohort([decode_cand, prefill_cand]) or { 1 }
-		if best_cohort == 0 {
-			s.decode_age_steps = 0
-			s.cohort_prefill_yields++
-			return []int{}, chunk
-		}
-		s.decode_age_steps++
-	} else {
-		s.decode_age_steps = 0
-	}
-	// D8-02: Time-share decode-debt yielding and short-prompt interval coalescing.
-	if s.time_share.should_yield_prefill(active_decodes) {
-		return []int{}, chunk
-	}
-	if s.time_share.should_coalesce_short_prefill(prefilling.len, max_pre_prompt, active_decodes) {
-		return []int{}, chunk
-	}
-	if has_gen && cfg.prefill_yield_chunks > 0 {
-		if s.prefill_chunk_streak >= cfg.prefill_yield_chunks {
-			s.prefill_chunk_streak = 0
-			return []int{}, chunk
-		}
-		s.prefill_chunk_streak++
-	} else {
-		s.prefill_chunk_streak = 0
-	}
-	if s.ecu_chunk_scale > 0.0 && s.ecu_chunk_scale < 1.0 {
-		scaled := int(f32(chunk) * s.ecu_chunk_scale)
-		chunk = if scaled >= 64 { scaled } else { 64 }
-	}
-	if s.pf_auto_enabled && s.pt != unsafe { nil } {
-		auto_c := pf_auto(max_pre_prompt, active_decodes, s.pt.free_list.len, cfg.page_size,
-			64, chunk)
-		if auto_c > 0 && auto_c < chunk {
-			chunk = auto_c
-		}
-	}
-	chunk = s.time_share.apply_window_cap(chunk, active_decodes)
-	dg_verdict := s.dispatch_guard.check_dispatch(active_decodes + prefilling.len, 0, chunk)
-	if dg_verdict.allowed && dg_verdict.clamped_prefill > 0 && dg_verdict.clamped_prefill < chunk {
-		chunk = dg_verdict.clamped_prefill
-	}
-	if cfg.sloweave_target_itl_ms > 0 {
-		s.slo_weave.target_itl_ms = f32(cfg.sloweave_target_itl_ms)
-		s.slo_weave.max_chunk = if has_gen && cfg.shared_chunk_size > 0 && cfg.shared_chunk_size < cfg.chunk_size {
-			cfg.shared_chunk_size
-		} else {
-			cfg.chunk_size
-		}
-		s.slo_weave.min_chunk = if cfg.shared_chunk_size >= 1024 {
-			1024
-		} else if cfg.shared_chunk_size >= 64 {
-			cfg.shared_chunk_size
-		} else {
-			64
-		}
-		mut sw_chunk := s.slo_weave.adaptive_chunk_size(active_decodes, s.last_step_ms, s.streams_row_cap)
-		if cfg.page_size > 0 && sw_chunk >= cfg.page_size {
-			sw_chunk = (sw_chunk / cfg.page_size) * cfg.page_size
-		}
-		if sw_chunk > 0 && sw_chunk < chunk {
-			chunk = sw_chunk
-		}
-	}
-	// Pick batch BEFORE dividing streams_row_cap so shared-chunk single-job
-	// dispatch does not get divided by the total number of waiting prefill jobs.
-	mut batch := prefilling
-	if has_gen && cfg.shared_chunk_size < cfg.chunk_size {
-		if cfg.shared_chunk_size < chunk {
-			chunk = cfg.shared_chunk_size
-		}
-		idx := s.prefill_rot % prefilling.len
-		s.prefill_rot++
-		batch = [prefilling[idx]]
-	}
-	if s.streams_row_cap > 0 && batch.len > 0 {
-		mut per_job := s.streams_row_cap / batch.len
-		if per_job < 1 {
-			per_job = 1
-		}
-		if per_job < chunk {
-			chunk = per_job
-		}
-	}
-	return batch, chunk
-}
-
-// Preserved signature used by truth conformance.
-pub fn (mut s Scheduler) step(mtp_short []u32, simulated_accept int) StepSummary {
-	cfg := s.cfg_store.snapshot()
-	pre_ids, chunk := s.next_prefill_batch()
-	for mut j in s.jobs {
-		if j.id in pre_ids && j.prompt_left > 0 {
-			take := if j.prompt_left < chunk { j.prompt_left } else { chunk }
-			j.prompt_left -= take
-			j.seq_len += take
-			if j.prompt_left == 0 {
-				j.is_generating = true
-				if !j.disable_prefix_cache {
-					_, inserted := s.radix_tree.insert_prefix_with_state_tracked(j.tokens[..j.prefill_ingested],
-						j.page_ids, cfg.page_size, -1, 0)
-					if inserted.len > 0 {
-						s.pt.pin_pages(inserted)
-					}
-				}
-			}
-		}
-	}
-	eff_replay_max := if cfg.replay_max_tokens > 1023 {
-		1023
-	} else {
-		cfg.replay_max_tokens
-	}
-	rcfg := draft.ReplayConfig{
-		hybrid_tokens: cfg.hybrid_tokens
-		max_tokens: eff_replay_max
-		gate_rounds: cfg.replay_gate_rounds
-		relax_veto: cfg.replay_relax_veto
-		skip_mtp: cfg.replay_skip_mtp
-		batch_cap: cfg.replay_batch_cap
-		ramp_cap: cfg.replay_ramp_cap
-		hyst: cfg.replay_hyst
-		anchor_chunk: cfg.replay_anchor_chunk
-	}
-	mut dec_n := 0
-	mut replay_n := 0
-	for j in s.jobs {
-		if j.is_generating {
-			dec_n++
-			if j.bandit.streak >= rcfg.gate_rounds {
-				replay_n++
-			}
-		}
-	}
-	skip_mtp := rcfg.skip_mtp && dec_n > 0 && replay_n == dec_n
-	mut max_w := cfg.draft_tokens
-	if skip_mtp {
-		max_w = cfg.hybrid_tokens
-	}
-	for mut j in s.jobs {
-		if !j.is_generating {
-			continue
-		}
-		j.gdn_state.stage_begin()
-		sm := j.suffix_idx.match_fast(j.tokens, rcfg.max_tokens)
-		w := if sm.matched >= cfg.hybrid_tokens {
-			j.bandit.target_width(rcfg, sm.matched, replay_n, dec_n)
-		} else {
-			cfg.draft_tokens
-		}
-		if w > max_w {
-			max_w = w
-		}
-		acc := if simulated_accept < w { simulated_accept } else { w }
-		if sm.matched >= cfg.hybrid_tokens && j.bandit.mtp_agrees(rcfg, mtp_short, sm.draft, sm.matched) {
-			j.bandit.observe(rcfg, w, acc)
-		}
-		if acc > 0 {
-			j.gdn_state.stage_commit(acc)
-		} else {
-			j.gdn_state.stage_discard()
-		}
-		if j.tokens.len >= 2 {
-			s.store.insert(u64(j.tokens[j.tokens.len - 2]), j.tokens[j.tokens.len - 1])
-		}
-	}
-	total_rows := dec_n * (max_w + 1)
-	bucket := if s.recovery.is_eager_fallback() {
-		0
-	} else {
-		select_graph_bucket(total_rows, cfg.graph_buckets)
-	}
-	s.last_graph_bucket = bucket
-	return StepSummary{
-		prefill_jobs: pre_ids
-		prefill_toks: if pre_ids.len > 0 { chunk } else { 0 }
-		decode_jobs: dec_n
-		graph_bucket: bucket
-		draft_width: max_w
-		skipped_mtp: skip_mtp
-	}
-}
-
-fn (s &Scheduler) dry_run_mtp_predict(tokens []u32, count int) []u32 {
-	if count <= 0 || tokens.len == 0 {
-		return []u32{}
-	}
-	mut out := []u32{cap: count}
-	mut prev := tokens[tokens.len - 1]
-	for _ in 0 .. count {
-		next_t := u32((u64(prev) + 1) % 50000)
-		out << next_t
-		prev = next_t
-	}
-	return out
-}
-
-fn (mut s Scheduler) dry_run_verify(j &Job, draft_tokens []u32) ForwardVerifyOutput {
-	mut acc := 0
-	max_acc := if s.dry_run_accept_cap >= 0 && s.dry_run_accept_cap < draft_tokens.len {
-		s.dry_run_accept_cap
-	} else {
-		draft_tokens.len
-	}
-	// Verify against deterministic sequence or stop-token boundary
-	for i := 0; i < max_acc; i++ {
-		tok := draft_tokens[i]
-		acc++
-		if tok in j.stop_tokens {
-			return ForwardVerifyOutput{
-				accepted_count: acc
-				next_token: tok
-				finished: true
-			}
-		}
-	}
-	last := if acc > 0 {
-		draft_tokens[acc - 1]
-	} else if j.tokens.len > 0 {
-		j.tokens[j.tokens.len - 1]
-	} else {
-		u32(1)
-	}
-	mut next_tok := u32((u64(last) + 1) % 50000)
-	if j.rep_penalty > 1.0 && j.tokens.len > 0 && next_tok == j.tokens[j.tokens.len - 1] {
-		s.rep_penalty_hits++
-		next_tok = u32((u64(next_tok) + 1) % 50000)
-	}
-	mtp := s.dry_run_mtp_predict([next_tok], 4)
-	return ForwardVerifyOutput{
-		accepted_count: acc
-		next_token: next_tok
-		mtp_tokens: mtp
-		finished: next_tok in j.stop_tokens
-	}
-}
-
-fn (mut j Job) ingest_sam_delta(target_len int) {
-	n := if target_len < j.tokens.len { target_len } else { j.tokens.len }
-	if n < j.sam_ingested {
-		j.sam.reset()
-		j.sam_ingested = 0
-	}
-	if n <= j.sam_ingested {
-		return
-	}
-	mut start := j.sam_ingested
-	if j.sam.max_window > 0 && n - start > j.sam.max_window {
-		j.sam.reset()
-		start = n - j.sam.max_window
-	}
-	for i := start; i < n; i++ {
-		j.sam.extend(j.tokens[i])
-	}
-	j.sam_ingested = n
-}
-
-pub fn (mut s Scheduler) step_batch() ![]StepOutput {
-	cfg := s.cfg_store.snapshot()
-	return s.step_batch_with_cfg(cfg)
-}
-
-pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOutput {
-	step_t0 := time.sys_mono_now()
-	s.ev_draft.enabled = cfg.ev_draft_enabled
-	s.set_adapt_k_enabled(cfg.spec_adapt_k)
-	s.set_spec_pv_enabled(cfg.sparse_spec_enabled)
-	if s.ecu_sup.enabled && s.ecu_sup.evaluations > 0 {
-		s.ecu_chunk_scale = s.ecu_sup.last_verdict.chunk_scale
-		s.ecu_max_batch = s.ecu_sup.last_verdict.max_batch_cap
-	}
-	pre_ids, mut chunk := s.next_prefill_batch_with_cfg(cfg)
-	if s.placement_solver.enabled && s.placement_solver.last_solution.feasible
-		&& s.placement_solver.last_solution.optimal_chunk > 0
-		&& chunk > s.placement_solver.last_solution.optimal_chunk {
-		chunk = s.placement_solver.last_solution.optimal_chunk
-	}
-	ps := if cfg.page_size > 0 { cfg.page_size } else { 256 }
-
-	eff_replay_max := if cfg.replay_max_tokens > 1023 {
-		1023
-	} else {
-		cfg.replay_max_tokens
-	}
-	rcfg := draft.ReplayConfig{
-		hybrid_tokens: cfg.hybrid_tokens
-		max_tokens: eff_replay_max
-		gate_rounds: cfg.replay_gate_rounds
-		relax_veto: cfg.replay_relax_veto
-		skip_mtp: cfg.replay_skip_mtp
-		batch_cap: cfg.replay_batch_cap
-		ramp_cap: cfg.replay_ramp_cap
-		hyst: cfg.replay_hyst
-		anchor_chunk: cfg.replay_anchor_chunk
-	}
-
-	mut dec_n := 0
-	mut replay_n := 0
-	mut batchable_dec_n := 0
-	for j in s.jobs {
-		if !j.cancelled && !j.faulted && !j.finished && j.is_generating {
-			dec_n++
-			if j.bandit.streak >= rcfg.gate_rounds {
-				replay_n++
-			}
-			if !s.side_lane.is_owner_borrowed(j.id) && j.loop_passes == 1
-				&& j.forced_draft_tokens.len == 0 {
-				batchable_dec_n++
-			}
-		}
-	}
-	draft_enabled := cfg.draft_mode != 'off'
-		&& (cfg.draft_mode == 'ngram' || cfg.draft_mode == 'dflash' || cfg.draft_tokens > 0 || cfg.mtp_draft_tokens > 0)
-	batch_suppress_spec := s.forward_batch_fn != none
-		&& (cfg.max_batch_size <= 0 || cfg.max_batch_size >= 2) && batchable_dec_n >= 2
-	skip_mtp := (draft_enabled && cfg.draft_mode == 'ngram') || batch_suppress_spec
-	if skip_mtp {
-		s.mtp_skipped_steps++
-	}
-
-	// Estimate graph bucket for this batch step
-	dflash_active := cfg.draft_mode == 'dflash' || cfg.dflash_model_dir.len > 0
-		|| cfg.draft_model_dir.len > 0
-	mut max_w := if !draft_enabled || batch_suppress_spec {
-		0
-	} else if skip_mtp {
-		cfg.hybrid_tokens
-	} else if dflash_active && cfg.draft_tokens > cfg.mtp_draft_tokens {
-		cfg.draft_tokens
-	} else {
-		cfg.mtp_draft_tokens
-	}
-	if draft_enabled && !batch_suppress_spec {
-		for j in s.jobs {
-			if j.is_generating && j.bandit.cap > max_w {
-				max_w = j.bandit.cap
-			}
-		}
-	}
-	total_rows := (dec_n + pre_ids.len) * (max_w + 1)
-	bucket := if s.recovery.is_eager_fallback() {
-		0
-	} else {
-		select_graph_bucket(total_rows, cfg.graph_buckets)
-	}
-	s.last_graph_bucket = bucket
-
-	mut outputs := []StepOutput{cap: s.jobs.len}
-	mut did_prefill := []bool{len: s.jobs.len}
-
-	// Pass 1: Prefill jobs
-	prefill_t0 := time.sys_mono_now()
-	mut prefill_toks_step := 0
-	for idx := 0; idx < s.jobs.len; idx++ {
-		mut j := &s.jobs[idx]
-		if j.cancelled || j.faulted || j.finished || s.side_lane.is_owner_borrowed(j.id) {
-			continue
-		}
-		if j.id in pre_ids && j.prompt_left > 0 {
-			did_prefill[idx] = true
-			aligned_toks := if j.tokens.len > ps { ((j.tokens.len - 1) / ps) * ps } else { 0 }
-			mut take := if j.prompt_left < chunk { j.prompt_left } else { chunk }
-			start_pos := j.prefill_ingested
-			if cfg.uniprefill_keep_ratio >= f32(0.999) && s.on_snapshot_milestone != none && aligned_toks >= ps {
-				if start_pos < aligned_toks && start_pos + take > aligned_toks {
-					take = aligned_toks - start_pos
-				}
-				for cp in j.checkpoint_positions {
-					if cp > start_pos {
-						cp_aligned := ((cp + ps - 1) / ps) * ps
-						if cp_aligned >= ps && cp_aligned <= aligned_toks
-							&& start_pos < cp_aligned && start_pos + take > cp_aligned {
-							take = cp_aligned - start_pos
-						}
-					}
-				}
-			}
-			end_pos := start_pos + take
-			chunk_toks := unsafe { j.tokens[start_pos..end_pos] }
-			need_pages := (take + ps - 1) / ps + 1
-			s.ensure_free_pages(need_pages)
-			j.page_ids = s.pt.append_tokens_kv(j.id, chunk_toks) or {
-				outputs << s.fault_job(idx, 'prefill_kv', err.msg(), bucket)
-				continue
-			}
-			j.gdn_state.advance_tokens(chunk_toks)
-			if fwd := s.forward_fn {
-				_ = fwd(ForwardVerifyInput{
-					job_id: j.id
-					gdn_slot: j.gdn_slot
-					prefix: unsafe { j.tokens[..end_pos] }
-					draft_tokens: []u32{}
-					is_prefill: true
-					prefill_len: take
-					prefill_synced_len: j.prefix_synced_len
-					prefill_has_more: end_pos < j.tokens.len
-					loop_passes: j.loop_passes
-				}) or {
-					outputs << s.fault_job(idx, 'prefill_forward', err.msg(), bucket)
-					continue
-				}
-			}
-			// Greedy freeze: temperature==0 requests must not mutate the shared
-			// n-gram store, so greedy text stays independent of store history.
-			if cfg.gs_mmap_enabled && j.temperature != 0 {
-				s.store.ingest_sequence(chunk_toks)
-			}
-			if j.temperature != 0 {
-				if s.suffix_drafter.nodes.len >= draft.suffix_tree_max_nodes {
-					s.suffix_drafter.reset()
-				}
-				s.suffix_drafter.ingest(chunk_toks)
-			}
-			prev_ingested := start_pos
-			j.prefill_ingested = end_pos
-			j.prompt_left -= take
-			j.seq_len += take
-			s.total_prefill_tokens += u64(take)
-			prefill_toks_step += take
-			if !j.disable_prefix_cache && cfg.uniprefill_keep_ratio >= f32(0.999) {
-				if snap_fn := s.on_snapshot_milestone {
-					snap_toks := j.prefill_ingested
-					if snap_toks >= ps && snap_toks <= aligned_toks && (snap_toks % ps) == 0 {
-						mut hit_cp := false
-						for cp in j.checkpoint_positions {
-							if cp <= snap_toks && cp > prev_ingested {
-								hit_cp = true
-								break
-							}
-						}
-						should_snap_interval := hit_cp
-							|| cfg.recurrent_checkpoint_interval_pp <= 0
-							|| j.prompt_left <= cfg.chunk_size
-							|| (snap_toks == aligned_toks && j.prompt_left <= 2 * cfg.chunk_size)
-							|| (snap_toks % cfg.recurrent_checkpoint_interval_pp) == 0
-							|| j.prompt_left == 0
-						if should_snap_interval {
-							aligned_pages := contracts.kv_page_index_bound(snap_toks, ps)
-							if aligned_pages > 0 && aligned_pages <= j.page_ids.len {
-								existing := s.radix_tree.match_prefix_full(j.tokens[..snap_toks], ps)
-								already_cached := existing.page_ids.len == aligned_pages
-									&& existing.gdn_checkpoint_id >= 0
-									&& s.gdn_milestones.contains(existing.gdn_checkpoint_id)
-								if !already_cached {
-									ckpt_id := s.next_ckpt_id
-									s.next_ckpt_id++
-									if mut slab := s.gdn_milestones.alloc_slot(ckpt_id, snap_toks,
-										[]i64{}, 0) {
-										if s.gdn_milestones.last_evicted_ckpt >= 0
-											&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
-											s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
-										}
-										if hist, plen := snap_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr) {
-											slab.slot_id_hist = hist
-											slab.photon_coarse_len = plen
-											prefix_pages := unsafe { j.page_ids[..aligned_pages] }
-											_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(
-												j.tokens[..snap_toks], prefix_pages, ps, ckpt_id, plen)
-											if newly_inserted.len > 0 {
-												s.pt.pin_pages(newly_inserted)
-											}
-										} else {
-											s.gdn_milestones.evict_slot(ckpt_id)
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-			if j.prompt_left == 0 {
-				j.ingest_sam_delta(j.prefill_ingested)
-				j.suffix_idx.update(j.tokens[..j.prefill_ingested])
-				j.is_generating = true
-				s.complete_in_flight_prefix(j.id)
-				if !j.disable_prefix_cache && cfg.uniprefill_keep_ratio >= f32(0.999)
-					&& s.on_snapshot_milestone == none {
-					_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(
-						j.tokens[..j.prefill_ingested], j.page_ids, ps, -1, 0)
-					if newly_inserted.len > 0 {
-						s.pt.pin_pages(newly_inserted)
-					}
-				}
-			}
-			outputs << StepOutput{
-				job_id: j.id
-				prefill_toks: take
-				graph_bucket: bucket
-			}
-		}
-	}
-
-	prefill_ns := if prefill_toks_step > 0 { time.sys_mono_now() - prefill_t0 } else { i64(0) }
-	if prefill_toks_step > 0 {
-		pf_us := f64(prefill_ns) / 1000.0
-		s.stage_prof.record_stage('prefill_step', pf_us, prefill_toks_step)
-		s.kernel_cov.record_kernel_launch('prefill_batch', prefill_toks_step, pf_us)
-	}
-
-	// Pass 2a: Prepare decode jobs (propose -> merge -> speculative KV/GDN advance)
-	decode_t0 := time.sys_mono_now()
-	mut decode_toks_step := 0
-	mut preps := []DecodePrep{cap: dec_n}
-	for idx := 0; idx < s.jobs.len; idx++ {
-		if did_prefill[idx] {
-			continue
-		}
-		mut j := &s.jobs[idx]
-		if j.cancelled || j.faulted || j.finished || !j.is_generating
-			|| s.side_lane.is_owner_borrowed(j.id) {
-			continue
-		}
-
-		// Enforce per-request context limit before proposing/decoding.
-		ctx_limit := if j.max_context_tokens > 0 && j.max_context_tokens < cfg.max_seq_len { j.max_context_tokens } else { cfg.max_seq_len }
-		if j.seq_len >= ctx_limit {
-			j.finished = true
-			j.finish_reason = 'length'
-			s.completed_jobs++
-			s.release_job_resources(*j)
-			outputs << StepOutput{
-				job_id: j.id
-				finished: true
-				finish_reason: 'length'
-				graph_bucket: bucket
-			}
-			continue
-		}
-
-		// Decode phase: propose -> merge -> speculative KV/GDN advance -> verify -> accept/rewind
-		mut draft_tokens := []u32{}
-		mut used_replay := false
-		mut used_template := false
-		mut draft_source := draft.DraftSource.none
-		mut job_bypass_mtp := false
-		mut replay_matched := 0
-		if j.forced_draft_tokens.len > 0 {
-			draft_tokens = j.forced_draft_tokens.clone()
-			j.forced_draft_tokens = []u32{}
-			draft_source = .replay
-		} else if draft_enabled && batch_suppress_spec && j.loop_passes == 1 {
-			// Multi-lane decode: batch normal lanes into one forward_batch_fn call
-			// instead of serializing per-lane speculation. Only peel off a lane for
-			// proven high-confidence long literal context replay (>= 16 matched tokens),
-			// routed through target_width / effective_replay_cap / merge_drafts.
-			j.ingest_sam_delta(j.tokens.len)
-			if cfg.suffix_replay_enabled {
-				min_match := if j.bandit.streak >= rcfg.gate_rounds {
-					cfg.hybrid_tokens
-				} else {
-					12
-				}
-				mut sm := draft.SuffixMatch{}
-				if j.sam.follow_pos >= 0 && j.tokens.len >= 4 {
-					recent_start := if j.tokens.len > 128 { j.tokens.len - 128 } else { 0 }
-					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
-				}
-				if sm.matched < min_match {
-					sm = j.sam.match_suffix_sam_tiled_seeded(min_match, rcfg.max_tokens)
-				}
-				if sm.matched < min_match {
-					sm = j.suffix_idx.match_fast(j.tokens, rcfg.max_tokens)
-					if sm.matched >= min_match && sm.match_pos >= 0 {
-						j.sam.seed_follow(sm.match_pos)
-					}
-				}
-				if sm.matched >= min_match && sm.draft.len > 0 {
-					peel_w := j.bandit.target_width(rcfg, sm.matched, replay_n, dec_n)
-					policy_ok := s.spec_ctrl.should_select_suffix(sm.matched, peel_w, dec_n)
-					peel_state := draft.RowDraftState{
-						row_id: idx
-						bandit: j.bandit
-						cfg: rcfg
-						gs_mtp_ride: false
-						gs_union: false
-						matched: sm.matched
-						n_replay_rows: replay_n
-						total_rows: dec_n
-						replay_cap: j.bandit.cap
-						replay_streak: j.bandit.streak
-						replay_ramp_cap: cfg.replay_ramp_cap
-						replay_relax_veto: cfg.replay_relax_veto
-						replay_batch_cap: cfg.replay_batch_cap
-						replay_skip_mtp: cfg.replay_skip_mtp
-						suffix_policy_active: policy_ok
-					}
-					peel_mtp := if s.forward_fn != none { j.last_mtp_tokens } else { []u32{} }
-					merged_peel := draft.merge_drafts(peel_mtp, []u32{}, sm.draft, peel_state)
-					if merged_peel.used_replay && merged_peel.tokens.len > 0 {
-						draft_tokens = merged_peel.tokens
-						used_replay = true
-						draft_source = merged_peel.source
-						replay_matched = sm.matched
-					}
-				}
-			}
-		} else if draft_enabled {
-			if j.adapt_bypass_steps > 0 {
-				j.adapt_bypass_steps--
-				job_bypass_mtp = true
-			}
-			j.ingest_sam_delta(j.tokens.len)
-			mut sm := draft.SuffixMatch{}
-			mut sticky_relock := false
-			if cfg.suffix_replay_enabled {
-				if j.sam.follow_pos >= 0 && j.tokens.len >= 4 {
-					recent_start := if j.tokens.len > 128 { j.tokens.len - 128 } else { 0 }
-					sm = j.sam.match_sticky_follow(j.tokens[recent_start..], rcfg.max_tokens)
-					if sm.matched >= 4 && sm.draft.len > 0 && j.sam.follow_streak >= 1 {
-						sticky_relock = true
-					}
-				}
-				if !sticky_relock && sm.matched < cfg.hybrid_tokens {
-					sm = j.sam.match_suffix_sam_tiled_seeded(cfg.hybrid_tokens, rcfg.max_tokens)
-				}
-				if !sticky_relock && sm.matched < cfg.hybrid_tokens {
-					sm = j.suffix_idx.match_fast(j.tokens, rcfg.max_tokens)
-					if sm.matched >= cfg.hybrid_tokens && sm.match_pos >= 0 {
-						j.sam.seed_follow(sm.match_pos)
-					}
-				}
-			}
-			replay_matched = sm.matched
-			mtp_cand := if skip_mtp || job_bypass_mtp {
-				[]u32{}
-			} else if s.forward_fn != none {
-				j.last_mtp_tokens
-			} else {
-				s.dry_run_mtp_predict(j.tokens, cfg.mtp_draft_tokens)
-			}
-			min_gs := if cfg.min_gs_draft_len > 0 { cfg.min_gs_draft_len } else { 3 }
-			mut has_gs_multitok_match := false
-			if cfg.gs_mmap_enabled && j.tokens.len >= min_gs {
-				for k in draft.gs_ladder {
-					if k >= min_gs && j.tokens.len >= k {
-						if _ := s.store.lookup(draft.ngram_key(j.tokens, k)) {
-							has_gs_multitok_match = true
-							break
-						}
-					}
-				}
-			}
-			mut gs_cand := []u32{}
-			if cfg.gs_mmap_enabled && (has_gs_multitok_match || (cfg.gs_union && mtp_cand.len > 0)) {
-				raw_gs := s.store.predict_chain(j.tokens, cfg.hybrid_tokens)
-				if raw_gs.len >= min_gs
-					&& (has_gs_multitok_match || (mtp_cand.len > 0 && raw_gs[0] == mtp_cand[0])) {
-					gs_cand = raw_gs.clone()
-				}
-			}
-			suffix_w := if sm.matched >= cfg.hybrid_tokens {
-				j.bandit.target_width(rcfg, sm.matched, replay_n, dec_n)
-			} else {
-				0
-			}
-			policy_ok := suffix_w > 0 && s.spec_ctrl.should_select_suffix(sm.matched, suffix_w, dec_n)
-			row_state := draft.RowDraftState{
-				row_id: idx
-				bandit: j.bandit
-				cfg: rcfg
-				gs_mtp_ride: cfg.gs_mtp_ride
-				gs_union: cfg.gs_union
-				matched: sm.matched
-				n_replay_rows: replay_n
-				total_rows: dec_n
-				replay_cap: j.bandit.cap
-				replay_streak: j.bandit.streak
-				replay_ramp_cap: cfg.replay_ramp_cap
-				replay_relax_veto: cfg.replay_relax_veto
-				replay_batch_cap: cfg.replay_batch_cap
-				replay_skip_mtp: cfg.replay_skip_mtp
-				suffix_policy_active: policy_ok
-				sticky_relock_active: sticky_relock
-			}
-			merged := draft.merge_drafts(mtp_cand, gs_cand, sm.draft, row_state)
-			draft_tokens = merged.tokens
-			used_replay = merged.used_replay
-			draft_source = merged.source
-			if s.digit_vocab_map.ready && cfg.suffix_replay_enabled {
-				tpl_draft := j.tpl_extrap.try_propose_over_replay(j.tokens, &s.digit_vocab_map, mtp_cand, draft_tokens, used_replay, j.bandit.full_copy_streak, eff_replay_max)
-				if tpl_draft.len > 0 {
-					draft_tokens, used_replay, used_template, draft_source = tpl_draft.clone(), true, true, .replay
-					s.template_hits++
-				}
-			}
-			if !used_replay && !used_template && draft_tokens.len > 0 && cfg.suffix_replay_enabled {
-				vtail_cap := if eff_replay_max >= 31 { 31 } else { 15 }
-				draft_tokens = draft.splice_virtual_tail_suffix(j.tokens, draft_tokens, &j.sam, vtail_cap)
-			}
-			if sm.draft.len == 0 && gs_cand.len == 0 && draft_tokens.len == 0 {
-				st_cand := s.suffix_drafter.draft(j.tokens, cfg.hybrid_tokens, 0.5)
-				if st_cand.len > 0 {
-					draft_tokens = st_cand.clone()
-				}
-			}
-			is_dflash := cfg.draft_mode == 'dflash'
-			if draft_tokens.len > 0 && !used_replay {
-				if !is_dflash || (s.spec_ctrl.observations >= 16 && s.spec_ctrl.q.len > 0 && s.spec_ctrl.q[0] < 0.15) {
-					has_lkp := sm.draft.len > 0 || gs_cand.len > 0
-					lkp_len := if sm.draft.len > gs_cand.len { sm.draft.len } else { gs_cand.len }
-					spec_dec := if j.temperature == 0 {
-						s.spec_ctrl.recommend_deterministic(dec_n, has_lkp, lkp_len)
-					} else {
-						s.spec_ctrl.recommend(dec_n, has_lkp, lkp_len)
-					}
-					if spec_dec.policy == .plain && draft_tokens.len > 1 {
-						draft_tokens = draft_tokens[..1]
-					} else if spec_dec.draft_width > 0 && spec_dec.draft_width < draft_tokens.len {
-						draft_tokens = draft_tokens[..spec_dec.draft_width]
-					}
-				}
-				if !is_dflash {
-					if s.ev_draft.enabled {
-						opt_w := s.ev_draft.optimal_width(draft_tokens.len)
-						if opt_w < draft_tokens.len {
-							draft_tokens = draft_tokens[..opt_w]
-						}
-					}
-					if s.adapt_k_enabled && draft_tokens.len > 0 {
-						max_k := if draft_tokens.len > 8 { 8 } else { draft_tokens.len }
-						target_k := j.recommend_adapt_k(max_k)
-						if target_k > 0 && target_k < draft_tokens.len {
-							draft_tokens = draft_tokens[..target_k]
-						}
-					}
-					if s.ev_draft.enabled && s.smart_tree.enabled && draft_tokens.len > 0 {
-						mut keep := 1
-						mut p_acc := f32(1.0)
-						for d := 0; d < draft_tokens.len; d++ {
-							p_acc *= f32(s.ev_draft.cond_accept_prob(d))
-							if !s.smart_tree.should_expand(d, dec_n, p_acc) {
-								break
-							}
-							if d + 1 > keep {
-								keep = d + 1
-							}
-						}
-						if keep < draft_tokens.len {
-							draft_tokens = draft_tokens[..keep]
-						}
-					}
-				}
-			}
-		}
-		// Cap speculative draft_tokens.len to remaining_budget, ctx_limit, and reserved_pages.
-		if draft_tokens.len > 0 {
-			mut cap_d := j.max_new_tokens - j.generated_tokens
-			rem_ctx := ctx_limit - j.seq_len
-			if rem_ctx < cap_d {
-				cap_d = rem_ctx
-			}
-			if j.reserved_pages > 0 {
-				rem_res := j.prefix_synced_len + j.reserved_pages * ps - j.seq_len
-				if rem_res < cap_d {
-					cap_d = rem_res
-				}
-			}
-			if cap_d < 0 {
-				cap_d = 0
-			}
-			if draft_tokens.len > cap_d {
-				draft_tokens = draft_tokens[..cap_d]
-			}
-		}
-		proposed := draft_tokens.len
-		if used_replay {
-			s.replay_hits++
-		}
-		j.last_draft_source = draft_source
-
-		j.gdn_state.stage_begin()
-		if proposed > 0 {
-			need_pages := (proposed + ps - 1) / ps + 1
-			s.ensure_free_pages(need_pages)
-			j.page_ids = s.pt.append_tokens_kv(j.id, draft_tokens) or {
-				outputs << s.fault_job(idx, 'decode_kv_speculate', err.msg(), bucket)
-				continue
-			}
-			j.gdn_state.advance_tokens(draft_tokens)
-		}
-
-		use_partial := proposed > 0 && s.spec_pv.should_use_partial_verify(j.generated_tokens, j.seq_len)
-		inp := ForwardVerifyInput{
-			job_id: j.id
-			gdn_slot: j.gdn_slot
-			prefix: j.tokens
-			draft_tokens: draft_tokens
-			draft_parents: if draft_source == .mtp && j.last_mtp_parents.len == draft_tokens.len { j.last_mtp_parents } else { []i32{} }
-			is_prefill: false
-			prefill_synced_len: j.prefix_synced_len
-			loop_passes: j.loop_passes
-			use_partial_kv: use_partial
-			partial_kv_ratio: if use_partial { s.spec_pv.partial_kv_ratio } else { f32(1.0) }
-			skip_mtp: skip_mtp || job_bypass_mtp
-				|| (used_template && j.tpl_extrap.streak >= 1)
-				|| (used_replay && cfg.replay_skip_mtp
-					&& (j.bandit.full_copy_streak >= 1 || replay_matched >= 16))
-		}
-		eligible := s.forward_batch_fn != none && proposed == 0 && j.loop_passes == 1
-			&& !use_partial
-		preps << DecodePrep{
-			idx:           idx
-			draft_tokens:  draft_tokens
-			used_replay:   used_replay
-			used_template: used_template
-			draft_source:  draft_source
-			proposed: proposed
-			matched: replay_matched
-			use_partial: use_partial
-			input: inp
-			eligible: eligible
-		}
-	}
-
-	// Pass 2b: Multi-lane batched decode for >= 2 eligible non-speculative jobs
-	if batch_fn := s.forward_batch_fn {
-		mut elig_indices := []int{cap: preps.len}
-		for pi, p in preps {
-			if p.eligible {
-				elig_indices << pi
-			}
-		}
-		if elig_indices.len >= 2 {
-			mut batch_inps := []ForwardVerifyInput{cap: elig_indices.len}
-			for pi in elig_indices {
-				batch_inps << preps[pi].input
-			}
-			if batch_outs := batch_fn(batch_inps) {
-				if batch_outs.len == elig_indices.len {
-					for bi, pi in elig_indices {
-						preps[pi].vout = batch_outs[bi]
-						preps[pi].has_vout = true
-					}
-				}
-			}
-		}
-	}
-
-	// Pass 2c: Per-job verify fallback (if not batched) + commit/rewind/emit
-	mut total_proposed_step := 0
-	for p in preps {
-		idx := p.idx
-		mut j := &s.jobs[idx]
-		draft_tokens := p.draft_tokens
-		used_replay := p.used_replay
-		draft_source := p.draft_source
-		proposed := p.proposed
-		total_proposed_step += proposed
-
-		vout := if p.has_vout {
-			p.vout
-		} else if fwd := s.forward_fn {
-			fwd(p.input) or {
-				outputs << s.fault_job(idx, 'forward_verify', err.msg(), bucket)
-				continue
-			}
-		} else {
-			s.dry_run_verify(j, draft_tokens)
-		}
-
-		accepted := if vout.accepted_count < 0 { 0 } else if vout.accepted_count > proposed { proposed } else { vout.accepted_count }
-
-		// Collect emitted tokens (accepted drafts + bonus next_token unless stopped earlier),
-		// then cap at max_new_tokens & ctx_limit BEFORE committing/rewinding KV and GDN.
-		mut emitted := []u32{cap: accepted + 1 + vout.extra_emitted_tokens.len}
-		mut hit_stop := vout.finished
-		mut accepted_kept := 0
-		for i := 0; i < accepted; i++ {
-			t := if i < vout.accepted_tokens.len { vout.accepted_tokens[i] } else { draft_tokens[i] }
-			if t in j.stop_tokens {
-				hit_stop = true
-				break
-			}
-			emitted << t
-			accepted_kept++
-		}
-		mut has_bonus := false
-		if !hit_stop {
-			if vout.next_token in j.stop_tokens {
-				hit_stop = true
-			} else {
-				emitted << vout.next_token
-				has_bonus = true
-			}
-		}
-		extra_start := emitted.len
-		if !hit_stop && vout.extra_emitted_tokens.len > 0 {
-			for et in vout.extra_emitted_tokens {
-				if et in j.stop_tokens {
-					hit_stop = true
-					break
-				}
-				emitted << et
-			}
-		}
-		if hit_stop {
-			s.stop_hits++
-		}
-
-		// Cap emitted tokens at max_new_tokens and per-request context limit
-		ctx_limit := if j.max_context_tokens > 0 && j.max_context_tokens < cfg.max_seq_len { j.max_context_tokens } else { cfg.max_seq_len }
-		mut remaining_budget := j.max_new_tokens - j.generated_tokens
-		rem_ctx := ctx_limit - j.seq_len
-		if rem_ctx < remaining_budget {
-			remaining_budget = rem_ctx
-		}
-		if remaining_budget < 0 {
-			remaining_budget = 0
-		}
-		if emitted.len > remaining_budget {
-			emitted = emitted[..remaining_budget].clone()
-		}
-		kept_drafts := if emitted.len < accepted_kept { emitted.len } else { accepted_kept }
-		kept_bonus := has_bonus && emitted.len > kept_drafts
-		kept_extra := if emitted.len > extra_start { emitted[extra_start..].clone() } else { []u32{} }
-		rewound := proposed - kept_drafts
-
-		if rewound > 0 {
-			s.pt.rewind(j.id, rewound) or {
-				outputs << s.fault_job(idx, 'kv_rewind', err.msg(), bucket)
-				continue
-			}
-			j.page_ids = (s.pt.seq_pages[j.id] or { []int{} }).clone()
-			if j.gdn_state.staged_active {
-				if kept_drafts > 0 {
-					j.gdn_state.stage_commit(kept_drafts)
-				} else {
-					j.gdn_state.stage_discard()
-				}
-			} else {
-				j.gdn_state.rewind(rewound) or {
-					j.gdn_state.stage_discard()
-					0
-				}
-			}
-			s.rewinds += u64(rewound)
-		} else {
-			j.gdn_state.stage_commit(kept_drafts)
-		}
-
-		if kept_bonus {
-			// Append bonus token into KV and GDN; fault cleanly on OOM instead of swallowing.
-			s.ensure_free_pages(1)
-			j.page_ids = s.pt.append_tokens_kv(j.id, [vout.next_token]) or {
-				outputs << s.fault_job(idx, 'decode_kv_bonus', err.msg(), bucket)
-				continue
-			}
-			j.gdn_state.advance_tokens([vout.next_token])
-		}
-		if kept_extra.len > 0 {
-			need_ex := (kept_extra.len + ps - 1) / ps + 1
-			s.ensure_free_pages(need_ex)
-			j.page_ids = s.pt.append_tokens_kv(j.id, kept_extra) or {
-				outputs << s.fault_job(idx, 'decode_kv_extra', err.msg(), bucket)
-				continue
-			}
-			j.gdn_state.advance_tokens(kept_extra)
-		}
-
-		for t in emitted {
-			j.tokens << t
-			j.seq_len++
-			j.generated_tokens++
-		}
-		j.last_mtp_tokens = vout.mtp_tokens.clone()
-		j.last_mtp_parents = vout.mtp_parents.clone()
-		j.ingest_sam_delta(j.tokens.len)
-		j.suffix_idx.update(j.tokens)
-		// Greedy freeze (decode side): same rule as the prefill site — a
-		// temperature==0 request must not mutate the shared n-gram store.
-		if cfg.gs_mmap_enabled && j.temperature != 0 {
-			s.store.ingest_ladder(j.tokens)
-		}
-		if j.temperature != 0 && emitted.len > 0 {
-			if s.suffix_drafter.nodes.len >= draft.suffix_tree_max_nodes {
-				s.suffix_drafter.reset()
-			}
-			win_len := emitted.len + draft.suffix_tree_max_depth
-			win_start := if j.tokens.len > win_len { j.tokens.len - win_len } else { 0 }
-			s.suffix_drafter.ingest(j.tokens[win_start..])
-		}
-		if proposed > 0 {
-			j.accept_hist_mask = ((j.accept_hist_mask << 1) & u16(0x0fff)) | u16(if accepted > 0 { 1 } else { 0 })
-			if j.accept_hist_count < 12 {
-				j.accept_hist_count++
-			}
-			if j.accept_hist_count >= 12 && popcount_u16(j.accept_hist_mask) <= 1 {
-				j.adapt_bypass_steps = 8
-			}
-			if used_replay {
-				if p.used_template {
-					j.tpl_extrap.observe(proposed, accepted, eff_replay_max)
-				} else {
-					j.bandit.observe(rcfg, proposed, accepted)
-					follow_adv := kept_drafts + if kept_bonus { 1 } else { 0 }
-					j.sam.commit_follow(follow_adv)
-					if j.temperature != 0 {
-						s.spec_ctrl.observe_suffix(p.matched, proposed, accepted)
-					}
-				}
-			} else {
-				j.bandit.reset_non_replay(cfg.hybrid_tokens)
-				j.sam.commit_follow(0)
-				if s.adapt_k_enabled {
-					max_k := if cfg.mtp_draft_tokens > 0 {
-						if cfg.mtp_draft_tokens > 8 { 8 } else { cfg.mtp_draft_tokens }
-					} else {
-						8
-					}
-					j.observe_adapt_k(proposed, accepted, max_k)
-				}
-			}
-			if !used_replay {
-				s.ev_draft.observe_accept(proposed, accepted)
-			}
-			if j.temperature != 0 {
-				obs_policy := if used_replay {
-					draft.SpecPolicy.lookup
-				} else if cfg.draft_mode == 'dflash' || s.spec_ctrl.has_dflash {
-					draft.SpecPolicy.dflash
-				} else {
-					draft.SpecPolicy.mtp
-				}
-				obs_ms := if s.last_step_ms > 0.0 { f64(s.last_step_ms) } else { 10.0 }
-				s.spec_ctrl.observe(obs_policy, proposed, accepted, obs_ms)
-				if s.cohort_bandit.arms.len > 0 {
-					ctx_x := [
-						1.0,
-						f64(dec_n) / 8.0,
-						f64(j.seq_len) / 4096.0,
-						f64(accepted) / f64(proposed),
-					]!
-					cf_n := s.cohort_bandit.observe_counterfactual_narrow_blocks(ctx_x, proposed,
-						accepted, obs_ms)
-					s.counterfactual_evals += u64(cf_n)
-					if s.accept_drift.max_window >= 4 {
-						drifted := s.accept_drift.observe(f64(accepted) / f64(proposed)) or { false }
-						if drifted {
-							s.cohort_bandit.reset_all()
-						}
-					}
-				}
-			}
-		} else {
-			j.bandit.reset_non_replay(cfg.hybrid_tokens)
-			j.sam.commit_follow(0)
-			if j.temperature != 0 && s.last_step_ms > 0.0 {
-				s.spec_ctrl.observe(.plain, 0, 0, f64(s.last_step_ms))
-			}
-		}
-
-		s.acc_a += u64(accepted)
-		s.acc_w += u64(proposed)
-		// I-5 rider tap (both registers, §4bis rule 2). Label = this round's merged
-		// draft source (j.last_draft_source = merged.source, written once/round) —
-		// winner label; losing sources' candidates price under it (gauge-text caveat).
-		src_i := int(j.last_draft_source)
-		if src_i >= 0 && src_i < 5 {
-			s.acc_src_a[src_i] += u64(accepted)
-			s.acc_src_w[src_i] += u64(proposed)
-		}
-		s.total_decode_tokens += u64(emitted.len)
-		decode_toks_step += emitted.len
-
-		mut finished := false
-		mut reason := ''
-		if hit_stop {
-			finished = true
-			reason = 'stop'
-		} else if j.generated_tokens >= j.max_new_tokens || j.seq_len >= ctx_limit {
-			finished = true
-			reason = 'length'
-		}
-		if finished {
-			j.finished = true
-			j.finish_reason = reason
-			s.completed_jobs++
-			s.release_job_resources(*j)
-		}
-		outputs << StepOutput{
-			job_id: j.id
-			new_tokens: emitted
-			finished: finished
-			finish_reason: reason
-			accepted_drafts: accepted
-			proposed_drafts: proposed
-			rewound_toks: rewound
-			draft_source: draft_source
-			graph_bucket: bucket
-		}
-	}
-
-	// Reap finished/faulted/cancelled jobs
-	mut active := []Job{cap: s.jobs.len}
-	for j in s.jobs {
-		if !j.finished && !j.cancelled && !j.faulted {
-			active << j
-		}
-	}
-	s.jobs = active
-	step_now := time.sys_mono_now()
-	decode_ns := if decode_toks_step > 0 { step_now - decode_t0 } else { i64(0) }
-	if decode_toks_step > 0 {
-		dec_us := f64(decode_ns) / 1000.0
-		s.stage_prof.record_stage('decode_step', dec_us, decode_toks_step)
-		s.kernel_cov.record_kernel_launch('decode_verify', decode_toks_step * 16, dec_us)
-	}
-	if bucket > 0 {
-		s.kernel_cov.record_graph_hit()
-	} else if s.recovery.is_eager_fallback() {
-		s.kernel_cov.record_eager_fallback()
-	} else if prefill_toks_step > 0 || decode_toks_step > 0 {
-		s.kernel_cov.record_graph_miss()
-	}
-	s.time_share.record_step(prefill_ns, decode_ns)
-	step_ms := f32(step_now - step_t0) / f32(1e6)
-	s.last_step_ms = step_ms
-	if s.cohort_fair_enabled && (prefill_toks_step > 0 || decode_toks_step > 0) {
-		demand_rate := f64(pre_ids.len + dec_n)
-		cap_rate := f64(if decode_toks_step + prefill_toks_step / 64 > 0 {
-			decode_toks_step + prefill_toks_step / 64
-		} else {
-			1
-		})
-		dt := if step_ms > 0.001 { f64(step_ms) * 0.001 } else { 0.01 }
-		_ = s.service_price.observe(demand_rate, cap_rate, dt) or { s.service_price.price() }
-	}
-	_ = total_proposed_step
-	return outputs
 }
 
 pub fn (s &Scheduler) radix_prefix_tokens_atomic() u64 {
@@ -2650,40 +1022,40 @@ pub fn (s &Scheduler) metrics() SchedulerMetrics {
 	gs_h, gs_m, gs_tok := s.store.gs_stats()
 	rate := if s.acc_w > 0 { f64(s.acc_a) / f64(s.acc_w) } else { 0.0 }
 	return SchedulerMetrics{
-		active_jobs: s.jobs.len
-		prefill_jobs: pre_n
-		decode_jobs: dec_n
-		completed_jobs: s.completed_jobs
-		cancelled_jobs: s.cancelled_jobs
-		faulted_jobs: s.faulted_jobs
-		preemptions: s.preemptions
+		active_jobs:          s.jobs.len
+		prefill_jobs:         pre_n
+		decode_jobs:          dec_n
+		completed_jobs:       s.completed_jobs
+		cancelled_jobs:       s.cancelled_jobs
+		faulted_jobs:         s.faulted_jobs
+		preemptions:          s.preemptions
 		total_prefill_tokens: s.total_prefill_tokens
-		total_decode_tokens: s.total_decode_tokens
-		acc_a: s.acc_a
-		acc_w: s.acc_w
-		acc_src_a: s.acc_src_a
-		acc_src_w: s.acc_src_w
-		draft_accept_rate: rate
-		gs_hits: gs_h
-		gs_misses: gs_m
-		gs_chain_tokens: gs_tok
-		replay_hits: s.replay_hits
-		rewinds: s.rewinds
-		rep_penalty_hits: s.rep_penalty_hits
-		stop_hits: s.stop_hits
-		xpool_evictions: s.pt.evictions_to_ram + s.pt.demotions_to_disk
-		xpool_restores: s.pt.restores
-		last_graph_bucket: s.last_graph_bucket
-		mtp_skipped_steps: s.mtp_skipped_steps
-		radix_prefix_hits: s.radix_prefix_hits
-		radix_prefix_tokens: u64(stdatomic.load_i64(&s.radix_prefix_tokens))
-		radix_cached_pages: s.radix_tree.cached_pages()
-		prefix_ram_pages: s.pt.ram_prefix_pages_count()
-		prefix_disk_pages: s.pt.disk_prefix_pages_count()
-		prefix_ram_hits: s.pt.prefix_ram_hits
-		prefix_disk_hits: s.pt.prefix_disk_hits
-		eager_fallback: s.recovery.eager_fallback
-		config_epoch: cfg.epoch
+		total_decode_tokens:  s.total_decode_tokens
+		acc_a:                s.acc_a
+		acc_w:                s.acc_w
+		acc_src_a:            s.acc_src_a
+		acc_src_w:            s.acc_src_w
+		draft_accept_rate:    rate
+		gs_hits:              gs_h
+		gs_misses:            gs_m
+		gs_chain_tokens:      gs_tok
+		replay_hits:          s.replay_hits
+		rewinds:              s.rewinds
+		rep_penalty_hits:     s.rep_penalty_hits
+		stop_hits:            s.stop_hits
+		xpool_evictions:      s.pt.evictions_to_ram + s.pt.demotions_to_disk
+		xpool_restores:       s.pt.restores
+		last_graph_bucket:    s.last_graph_bucket
+		mtp_skipped_steps:    s.mtp_skipped_steps
+		radix_prefix_hits:    s.radix_prefix_hits
+		radix_prefix_tokens:  u64(stdatomic.load_i64(&s.radix_prefix_tokens))
+		radix_cached_pages:   s.radix_tree.cached_pages()
+		prefix_ram_pages:     s.pt.ram_prefix_pages_count()
+		prefix_disk_pages:    s.pt.disk_prefix_pages_count()
+		prefix_ram_hits:      s.pt.prefix_ram_hits
+		prefix_disk_hits:     s.pt.prefix_disk_hits
+		eager_fallback:       s.recovery.eager_fallback
+		config_epoch:         cfg.epoch
 	}
 }
 
@@ -2711,7 +1083,7 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_draft_accept_rate ${m.draft_accept_rate:.4f}\n')
 	sb.write_string('# NOTE *_by_source labels carry the per-round MERGED draft source (merge_drafts\n')
 	sb.write_string('# winner, scheduler j.last_draft_source), not the per-candidate origin: losing\n')
-	sb.write_string('# sources\' candidates price under the winning label. Sufficient for >=2-source\n')
+	sb.write_string("# sources' candidates price under the winning label. Sufficient for >=2-source\n")
 	sb.write_string('# share gating; not for loser-skip pricing.\n')
 	for i, nm in src_names {
 		sb.write_string('es_draft_accepted_by_source_total{source="${nm}"} ${m.acc_src_a[i]}\n')
@@ -2733,6 +1105,8 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_xpool_restores_total ${m.xpool_restores}\n')
 	sb.write_string('es_last_graph_bucket ${m.last_graph_bucket}\n')
 	sb.write_string('es_mtp_skipped_steps_total ${m.mtp_skipped_steps}\n')
+	sb.write_string('es_bounded_slot_exhausted_total ${s.bounded_slot_exhausted}\n')
+	sb.write_string('es_batch_spec_suppressed_steps_total ${s.batch_spec_suppressed_steps}\n')
 	sb.write_string('es_prefix_ram_pages ${m.prefix_ram_pages}\n')
 	sb.write_string('es_prefix_disk_pages ${m.prefix_disk_pages}\n')
 	sb.write_string('es_prefix_ram_hits_total ${m.prefix_ram_hits}\n')
@@ -2745,5 +1119,8 @@ pub fn (s &Scheduler) export_prometheus() string {
 	sb.write_string('es_side_lane_restores_total ${s.side_lane.restores_total}\n')
 	sb.write_string('es_dispatch_guard_blocks_total ${s.dispatch_guard.blocks_total}\n')
 	sb.write_string('es_in_flight_prefixes ${s.active_in_flight_prefixes()}\n')
+	sb.write_string('es_prefix_coalesce_parks_total ${s.prefix_coalesce_parks}\n')
+	sb.write_string('es_prefix_coalesce_hits_total ${s.prefix_coalesce_hits}\n')
+	sb.write_string('es_prefix_coalesce_fallbacks_total ${s.prefix_coalesce_fallbacks}\n')
 	return sb.str()
 }

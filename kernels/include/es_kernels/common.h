@@ -9,6 +9,9 @@ extern "C" {
 
 /* Common Host Memory, Cast, DMA, L2 Persist, Green Context, and Shared Helper Kernels */
 
+/* Live toggle for Programmatic Dependent Launch (PDL) on sm_90+ / sm_120a. */
+void es_set_pdl_enabled(int en);
+
 /* L2 cache persistence window (cudaAccessPolicyWindow) for hot weight/state residency. */
 es_status_t es_set_l2_persist_window(
     void* base_ptr,
@@ -207,6 +210,9 @@ es_status_t es_graph_add_deps_flushed(
     const int32_t* edge_types,
     int32_t num_deps,
     int32_t* out_flush_count);
+
+/* Destroy any cached cuBLAS handle bound to stream before cudaStreamDestroy(stream). */
+void es_cublas_release_stream(es_stream_t stream);
 
 #ifdef __cplusplus
 }

@@ -1,3 +1,6 @@
+// Scope: Bidirectional slot-0 drafting, factored Markov heads, QSA cross-pass mixing, and loop SWA rings.
+// Targets: zero-KV prefix mask, top-256 Markov softcap, delayed-HC GDN guard, logaddexp merge, and head packing.
+// Invariants: zero physical KV duplication and exact logaddexp ring merging across loop passes.
 module main
 
 import cognition

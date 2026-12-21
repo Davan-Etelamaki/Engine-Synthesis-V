@@ -29,11 +29,11 @@ constexpr int GDN_K_PER_THREAD_F16 = GDN_MAX_D / GDN_K_THREADS_F16; // 2 rows x 
 constexpr int GDN_MAX_V_HEADS = 64;
 
 __device__ __forceinline__ float silu_f(float x) {
-    return x / (1.0f + __expf(-x));
+    return __fdividef(x, 1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float sigmoid_f(float x) {
-    return 1.0f / (1.0f + __expf(-x));
+    return __fdividef(1.0f, 1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float softplus_f(float x) {

@@ -55,6 +55,7 @@ pub mut:
 	shadow_jump_bank      cognition.JumpNoiseBank
 	transfer_ring         AsyncTransferRing
 	graph_guard           SharedGraphPoolGuard
+	scratch_pool          PowerOfTwoScratchPool
 }
 
 fn new_spec_kv_wiring_state() &SpecKvWiringState {
@@ -116,6 +117,7 @@ fn new_spec_kv_wiring_state() &SpecKvWiringState {
 	if guard := new_shared_graph_pool_guard(0, 1, 1, 4096, [0, 4, 8]) {
 		st.graph_guard = guard
 	}
+	st.scratch_pool = new_power_of_two_scratch_pool()
 	st.initialized = true
 	return st
 }
@@ -259,6 +261,9 @@ fn (mut w SpecKvWiringState) step_kv_tier_and_vmm(step_no i64, page_size int) {
 	_ = w.shadow_pt.is_user_branch_page(0)
 	policy := kv.PrefixEvictPolicy{}
 	_ = w.shadow_pt.check_break_even_prefix(128, 262144, policy)
+	if w.shadow_pt.photon_hier.cfg.should_compress_at_layer(0, page_size) {
+		_ = w.shadow_pt.photon_hier.cfg.compressed_row_count(page_size)
+	}
 	gdsf_cfg := kv.GdsfEvictConfig{}
 	_ = w.shadow_pt.evict_lru_to_ram() or { -1 }
 	_ = w.shadow_pt.evict_vram_gdsf_to_ram(gdsf_cfg) or { -1 }
@@ -267,6 +272,21 @@ fn (mut w SpecKvWiringState) step_kv_tier_and_vmm(step_no i64, page_size int) {
 		cuda.Stream(unsafe { nil })) or { -1 }
 	_ = w.shadow_pt.restore_prefix_from_host(u64(step_no + 1), false) or { -1 }
 	_ = w.shadow_pt.restore_page(u64(step_no + 1), false) or { -1 }
+	if w.shadow_pt.pinned_sys_count() == 0 {
+		if sys_pid := w.shadow_pt.alloc_page(true) {
+			_ = w.shadow_pt.stash_pinned_sys('sys', [sys_pid], [u32(1)], 0) or {
+				kv.PinnedSysEntry{}
+			}
+		}
+	}
+	mut scratch := w.scratch_pool.acquire(16)
+	if scratch.data.len >= 8 {
+		if zv := new_zero_copy_slice_view(scratch.data, 0, 8, 1) {
+			_ = zv.read_u32_le(0) or { u32(0) }
+			_ = zv.read_u64_le(0) or { u64(0) }
+		}
+	}
+	w.scratch_pool.release(mut scratch)
 
 	if slot_id, hi, lo := w.prefix_ring.pack_all_layers([u32(1), 2, 3], u64(step_no + 1),
 		[[u8(1), 2]], [[u8(3), 4]])
@@ -282,7 +302,14 @@ fn (mut w SpecKvWiringState) step_kv_tier_and_vmm(step_no i64, page_size int) {
 
 	// 4. VMM atomic transaction pool + speculative KV accept plan.
 	_ = w.shadow_vmm_tx.prealloc_background_step()
-	if pid := w.shadow_vmm_tx.fast_alloc_page() {
+	mut mp_pools := [w.shadow_vmm_tx]
+	mp_res := kv.vmm_multipool_allocate_atomic(mut mp_pools, [1])
+	w.shadow_vmm_tx = mp_pools[0]
+	if mp_res.committed {
+		for e in mp_res.allocated_pages {
+			_ = w.shadow_vmm_tx.fast_free_page(e.page_id) or { false }
+		}
+	} else if pid := w.shadow_vmm_tx.fast_alloc_page() {
 		_ = w.shadow_vmm_tx.fast_free_page(pid) or { false }
 	}
 	if rng := kv.vmm_page_block_range(0, 4096, 4096) {
@@ -494,7 +521,10 @@ fn (mut w SpecKvWiringState) step_cognition_control(step_no i64, active_jobs int
 	_ = cognition.eval_quant_fragility_tripwire(0, tkl, sqnr, sqnr, zfrac, qcfg)
 
 	padded := cognition.pad_residual_l2_error(0.01, 4, 1e-7) or { 0.01 }
-	if cert := cognition.build_cauchy_schwarz_cert_report([0.9, 0.4], [0.9, 0.4], [padded, padded],
+	if cert := cognition.build_cauchy_schwarz_cert_report([0.9, 0.4], [0.9, 0.4], [
+		padded,
+		padded,
+	],
 		1.0, 4, 1, 1e-7)
 	{
 		_ = cognition.verify_retrieval_cert_against_exact(cert, [0.9, 0.4]) or {

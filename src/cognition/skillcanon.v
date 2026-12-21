@@ -242,43 +242,6 @@ fn write_ordered_json_value(s string, start int, mut sb strings.Builder) (int, b
 	return i, true
 }
 
-// Extract top-level JSON object keys in their exact insertion order.
-fn extract_json_keys_in_order(raw string) []string {
-	mut keys := []string{}
-	mut i := skip_ws_idx(raw, 0)
-	if i >= raw.len || raw[i] != `{` {
-		return keys
-	}
-	i = skip_ws_idx(raw, i + 1)
-	if i < raw.len && raw[i] == `}` {
-		return keys
-	}
-	mut scratch := strings.new_builder(64)
-	for i < raw.len {
-		key_end := scan_json_string_end(raw, i)
-		if key_end < 0 {
-			break
-		}
-		if decoded_k := json2.decode[string](raw[i..key_end]) {
-			keys << decoded_k
-		}
-		i = skip_ws_idx(raw, key_end)
-		if i >= raw.len || raw[i] != `:` {
-			break
-		}
-		next_i, ok := write_ordered_json_value(raw, i + 1, mut scratch)
-		if !ok {
-			break
-		}
-		i = skip_ws_idx(raw, next_i)
-		if i >= raw.len || raw[i] != `,` {
-			break
-		}
-		i = skip_ws_idx(raw, i + 1)
-	}
-	return keys
-}
-
 // Compact-canonicalize a JSON document while preserving exact object key order.
 // Also unwraps double-encoded JSON strings (e.g. `"{\"b\":1,\"a\":2}"` -> `{"b":1,"a":2}`).
 pub fn canonicalize_json_preserve_order(raw string) string {
@@ -433,8 +396,9 @@ pub fn pin_billing_stamps(msgs []tokenizer.ChatMessage, pinned_stamp string) ([]
 
 // Full D3-06 prefix-stability pipeline: pin billing stamps, canonicalize historical
 // tool_calls preserving key order, and reorder parallel tool results by tool_call_id.
-fn canonicalize_chat_history(msgs []tokenizer.ChatMessage, pinned_billing_stamp string) ([]tokenizer.ChatMessage, string) {
-	pinned_msgs, stamp := pin_billing_stamps(msgs, pinned_billing_stamp)
+pub fn canonicalize_chat_history(msgs []tokenizer.ChatMessage, pinned_billing_stamp string) ([]tokenizer.ChatMessage, string) {
+	collapsed := collapse_history_loops(msgs)
+	pinned_msgs, stamp := pin_billing_stamps(collapsed, pinned_billing_stamp)
 	canon_msgs := canonicalize_history_tool_calls(pinned_msgs)
 	reordered := reorder_tool_results(canon_msgs)
 	return reordered, stamp

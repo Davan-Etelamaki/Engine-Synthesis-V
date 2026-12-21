@@ -1,4 +1,6 @@
 #include "sealkv_common.cuh"
+#include "common/es_stream_scratch.cuh"
+#include <mutex>
 
 namespace {
 
@@ -9,8 +11,18 @@ constexpr int HYDRAGEN_MAX_HD = 256;
 constexpr int HYDRAGEN_MAX_SPLITS = 32;
 constexpr int HYDRAGEN_MAX_SLOTS = 8192;               // B * num_q_heads * num_splits <= 8192
 
-__device__ float g_hydragen_lse[HYDRAGEN_MAX_SLOTS];
-alignas(16) __device__ float g_hydragen_o[HYDRAGEN_MAX_SLOTS * HYDRAGEN_MAX_HD];
+struct HydragenScratch {
+    float lse[HYDRAGEN_MAX_SLOTS];
+    alignas(16) float o[HYDRAGEN_MAX_SLOTS * HYDRAGEN_MAX_HD];
+};
+
+static HydragenScratch* get_hydragen_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<HydragenScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, false, stream);
+}
 
 __device__ __forceinline__ float hydragen_warp_sum(float v) {
     #pragma unroll
@@ -27,7 +39,7 @@ __device__ __forceinline__ float hydragen_warp_sum(float v) {
 // shared memory, then scores all Q_TILE = HYDRAGEN_WARPS * Q_PER_WARP queries against it
 // simultaneously (online softmax per (b, qh)), eliminating B-1 redundant DRAM reads of the prefix.
 template <int MAX_HD, int Q_PER_WARP>
-__global__ __launch_bounds__(HYDRAGEN_THREADS) void hydragen_shared_prefix_nvfp4_kernel(
+__global__ __launch_bounds__(HYDRAGEN_THREADS, (MAX_HD == 128) ? 3 : 2) void hydragen_shared_prefix_nvfp4_kernel(
     const half* __restrict__ q_f16,
     const uint8_t* __restrict__ k_nvfp4,
     const __nv_fp8_e4m3* __restrict__ k_scales,
@@ -47,7 +59,8 @@ __global__ __launch_bounds__(HYDRAGEN_THREADS) void hydragen_shared_prefix_nvfp4
     half* __restrict__ o_out_f16,
     float* __restrict__ lse_out_f32,
     const half* __restrict__ sealkv_fp16 = nullptr,
-    const int32_t* __restrict__ page_fp16_slot = nullptr)
+    const int32_t* __restrict__ page_fp16_slot = nullptr,
+    HydragenScratch* __restrict__ ws = nullptr)
 {
     sealkv_pdl_wait();
 
@@ -199,31 +212,34 @@ __global__ __launch_bounds__(HYDRAGEN_THREADS) void hydragen_shared_prefix_nvfp4
                         int64_t tok_global = (int64_t)phys * page_size + (t0 + lt);
                         int64_t pk_off = tok_global * tok_pk_stride + kvh_pk_off + (c4 << 2);
                         int64_t sc_off = tok_global * tok_sc_stride + kvh_sc_off + (d0 >> 4);
-
-                        uint32_t k_pk4 = *reinterpret_cast<const uint32_t*>(k_nvfp4 + pk_off);
-                        uint32_t v_pk4 = *reinterpret_cast<const uint32_t*>(v_nvfp4 + pk_off);
                         float ks = (float)k_scales[sc_off];
-                        float vs = (float)v_scales[sc_off];
-
-                        float4 k_lo, k_hi, v_lo, v_hi;
+                        uint32_t k_pk4 = *reinterpret_cast<const uint32_t*>(k_nvfp4 + pk_off);
                         float2 kf0 = __half22float2(decode_e2m1x2((uint8_t)(k_pk4 & 0xFFu)));
                         float2 kf1 = __half22float2(decode_e2m1x2((uint8_t)((k_pk4 >> 8) & 0xFFu)));
+                        *reinterpret_cast<float4*>(&sh_k[lt][d0 + 0]) =
+                            make_float4(kf0.x * ks, kf0.y * ks, kf1.x * ks, kf1.y * ks);
                         float2 kf2 = __half22float2(decode_e2m1x2((uint8_t)((k_pk4 >> 16) & 0xFFu)));
                         float2 kf3 = __half22float2(decode_e2m1x2((uint8_t)((k_pk4 >> 24) & 0xFFu)));
-                        k_lo = make_float4(kf0.x * ks, kf0.y * ks, kf1.x * ks, kf1.y * ks);
-                        k_hi = make_float4(kf2.x * ks, kf2.y * ks, kf3.x * ks, kf3.y * ks);
-
+                        *reinterpret_cast<float4*>(&sh_k[lt][d0 + 4]) =
+                            make_float4(kf2.x * ks, kf2.y * ks, kf3.x * ks, kf3.y * ks);
+                    }
+                    for (int idx = tid; idx < total_u32; idx += HYDRAGEN_THREADS) {
+                        int lt = idx / u32_per_tok;
+                        int c4 = idx - lt * u32_per_tok;
+                        int d0 = c4 << 3;
+                        int64_t tok_global = (int64_t)phys * page_size + (t0 + lt);
+                        int64_t pk_off = tok_global * tok_pk_stride + kvh_pk_off + (c4 << 2);
+                        int64_t sc_off = tok_global * tok_sc_stride + kvh_sc_off + (d0 >> 4);
+                        float vs = (float)v_scales[sc_off];
+                        uint32_t v_pk4 = *reinterpret_cast<const uint32_t*>(v_nvfp4 + pk_off);
                         float2 vf0 = __half22float2(decode_e2m1x2((uint8_t)(v_pk4 & 0xFFu)));
                         float2 vf1 = __half22float2(decode_e2m1x2((uint8_t)((v_pk4 >> 8) & 0xFFu)));
+                        *reinterpret_cast<float4*>(&sh_v[lt][d0 + 0]) =
+                            make_float4(vf0.x * vs, vf0.y * vs, vf1.x * vs, vf1.y * vs);
                         float2 vf2 = __half22float2(decode_e2m1x2((uint8_t)((v_pk4 >> 16) & 0xFFu)));
                         float2 vf3 = __half22float2(decode_e2m1x2((uint8_t)((v_pk4 >> 24) & 0xFFu)));
-                        v_lo = make_float4(vf0.x * vs, vf0.y * vs, vf1.x * vs, vf1.y * vs);
-                        v_hi = make_float4(vf2.x * vs, vf2.y * vs, vf3.x * vs, vf3.y * vs);
-
-                        *reinterpret_cast<float4*>(&sh_k[lt][d0 + 0]) = k_lo;
-                        *reinterpret_cast<float4*>(&sh_k[lt][d0 + 4]) = k_hi;
-                        *reinterpret_cast<float4*>(&sh_v[lt][d0 + 0]) = v_lo;
-                        *reinterpret_cast<float4*>(&sh_v[lt][d0 + 4]) = v_hi;
+                        *reinterpret_cast<float4*>(&sh_v[lt][d0 + 4]) =
+                            make_float4(vf2.x * vs, vf2.y * vs, vf3.x * vs, vf3.y * vs);
                     }
                 } else {
                     const int total_bytes = tile_toks * pairs_per_tok;
@@ -314,7 +330,7 @@ __global__ __launch_bounds__(HYDRAGEN_THREADS) void hydragen_shared_prefix_nvfp4
             }
         } else {
             int64_t slot = bq * num_splits + split_id;
-            float* o_dst = g_hydragen_o + slot * HYDRAGEN_MAX_HD;
+            float* o_dst = ws->o + slot * HYDRAGEN_MAX_HD;
             #pragma unroll
             for (int e = 0; e < ELEMS; ++e) {
                 int d = d_base + e;
@@ -323,7 +339,7 @@ __global__ __launch_bounds__(HYDRAGEN_THREADS) void hydragen_shared_prefix_nvfp4
                 }
             }
             if (lane == 0) {
-                g_hydragen_lse[slot] = lse;
+                ws->lse[slot] = lse;
             }
         }
     }
@@ -337,7 +353,8 @@ __global__ void hydragen_splitkv_reduce_kernel(
     float* __restrict__ lse_out_f32,
     int total_bq,
     int num_splits,
-    int head_dim)
+    int head_dim,
+    const HydragenScratch* __restrict__ ws)
 {
     sealkv_pdl_wait();
     int bq = (int)blockIdx.x;
@@ -349,13 +366,13 @@ __global__ void hydragen_splitkv_reduce_kernel(
 
     float m_global = -1e30f;
     for (int s = 0; s < num_splits; ++s) {
-        float lse_s = g_hydragen_lse[(int64_t)bq * num_splits + s];
+        float lse_s = ws->lse[(int64_t)bq * num_splits + s];
         if (lse_s > m_global) m_global = lse_s;
     }
 
     float denom = 0.0f;
     for (int s = 0; s < num_splits; ++s) {
-        float lse_s = g_hydragen_lse[(int64_t)bq * num_splits + s];
+        float lse_s = ws->lse[(int64_t)bq * num_splits + s];
         if (lse_s > -1e29f) {
             denom += __expf(lse_s - m_global);
         }
@@ -372,10 +389,10 @@ __global__ void hydragen_splitkv_reduce_kernel(
     for (int d = tid; d < head_dim; d += (int)blockDim.x) {
         float acc = 0.0f;
         for (int s = 0; s < num_splits; ++s) {
-            float lse_s = g_hydragen_lse[(int64_t)bq * num_splits + s];
+            float lse_s = ws->lse[(int64_t)bq * num_splits + s];
             if (lse_s > -1e29f) {
                 float w = __expf(lse_s - m_global);
-                acc = fmaf(w, g_hydragen_o[((int64_t)bq * num_splits + s) * HYDRAGEN_MAX_HD + d], acc);
+                acc = fmaf(w, ws->o[((int64_t)bq * num_splits + s) * HYDRAGEN_MAX_HD + d], acc);
             }
         }
         o_dst[d] = __float2half_rn(acc * inv_denom);
@@ -494,6 +511,11 @@ int es_hydragen_shared_prefix_qsa_f16(
     }
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
+    HydragenScratch* ws = nullptr;
+    if (num_splits > 1) {
+        ws = get_hydragen_scratch(cu_stream);
+        if (!ws) num_splits = 1;
+    }
     cudaError_t err = cudaSuccess;
 
     if (head_dim <= 128) {
@@ -511,7 +533,7 @@ int es_hydragen_shared_prefix_qsa_f16(
             shared_page_ids, n_shared_pages, shared_len,
             B, num_q_heads, num_kv_heads, head_dim, page_size, scale,
             num_splits, (half*)o_prefix_f16, lse_prefix_f32,
-            (const half*)sealkv_fp16, page_fp16_slot);
+            (const half*)sealkv_fp16, page_fp16_slot, ws);
     } else {
         constexpr int Q_PER_WARP = 1;
         constexpr int Q_TILE = HYDRAGEN_WARPS * Q_PER_WARP;  // 8 queries per CTA
@@ -527,7 +549,7 @@ int es_hydragen_shared_prefix_qsa_f16(
             shared_page_ids, n_shared_pages, shared_len,
             B, num_q_heads, num_kv_heads, head_dim, page_size, scale,
             num_splits, (half*)o_prefix_f16, lse_prefix_f32,
-            (const half*)sealkv_fp16, page_fp16_slot);
+            (const half*)sealkv_fp16, page_fp16_slot, ws);
     }
     if (err != cudaSuccess) return ES_ERR_CUDA;
 
@@ -537,7 +559,7 @@ int es_hydragen_shared_prefix_qsa_f16(
             hydragen_splitkv_reduce_kernel,
             dim3((unsigned)total_bq, 1, 1), dim3((unsigned)red_threads, 1, 1),
             0, cu_stream,
-            (half*)o_prefix_f16, lse_prefix_f32, total_bq, num_splits, head_dim);
+            (half*)o_prefix_f16, lse_prefix_f32, total_bq, num_splits, head_dim, ws);
         if (err != cudaSuccess) return ES_ERR_CUDA;
     }
 

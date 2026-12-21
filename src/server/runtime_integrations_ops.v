@@ -1,5 +1,7 @@
 module server
 
+import config
+import crypto.rand
 import draft
 import model
 import net.http
@@ -15,8 +17,12 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 	}
 	now_s := time.now().unix()
 	now_ms := time.now().unix_milli()
-	tmp_root := os.join_path(os.temp_dir(), 'esv_runtime_obs_${os.getpid()}')
-	os.mkdir_all(tmp_root) or {}
+	tmp_root := config.create_private_temp_dir('esv_runtime_obs') or {
+		return err_resp(.internal_server_error, 'failed to create private temp dir: ${err}', 'runtime_dir_error')
+	}
+	defer {
+		os.rmdir_all(tmp_root) or {}
+	}
 
 	// Recovery manager recent faults
 	mut rec_mgr := recovery.new_recovery_manager(tmp_root)
@@ -37,29 +43,36 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 	sp.record_longctx_sample(4096, 1200.0, 18.5)
 	sp.record_tokenize_sample(512, 128, 42.0)
 	prof_json := sp.summary_json()
+	sp.reset()
+	h.mu.@lock()
 	wd_json := if h.kernel_watchdog != unsafe { nil } {
 		h.kernel_watchdog.to_detailed_json()
 	} else {
 		wd := substrate.KernelCoverageWatchdog{}
 		wd.to_detailed_json()
 	}
+	h.mu.unlock()
 
 	// Enterprise auth: HotTokenStore, CIDR, HMAC session, login rate limiter, SPAKE2, SSH args, ScopedApiKeyStore
+	ephem_http := (rand.bytes(16) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
+	ephem_metrics := (rand.bytes(16) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
+	ephem_hmac := (rand.bytes(16) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
+	ephem_pin := (rand.bytes(4) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
 	token_file := os.join_path(tmp_root, 'http.token')
-	os.write_file(token_file, 'runtime-http-token') or {}
-	mut token_store := substrate.new_hot_token_store('runtime-http-token', 'runtime-metrics-token')
+	os.write_file(token_file, ephem_http) or {}
+	mut token_store := substrate.new_hot_token_store(ephem_http, ephem_metrics)
 	token_store.reload_http_token_from_file(token_file) or {}
-	metrics_tok_ok := token_store.verify_metrics_token('runtime-metrics-token')
+	metrics_tok_ok := token_store.verify_metrics_token(ephem_metrics)
 	cidr_ok := substrate.cidr_allows_ip([]substrate.CidrRule{}, '127.0.0.1')
 	signer := substrate.HmacCookieSigner{
-		secret: '0123456789abcdef0123456789abcdef'
+		secret: ephem_hmac
 	}
 	cookie := signer.sign_session('admin', now_s + 300) or { '' }
 	cookie_ok := signer.verify_session(cookie, now_s)
 	mut login_lim := substrate.new_login_rate_limiter(10, 60)
 	login_ok := login_lim.allow_attempt('127.0.0.1', now_s)
 	pairing := substrate.Spake2PairingSession{
-		pin_code:     '123456'
+		pin_code:     ephem_pin
 		client_nonce: 'c-nonce'
 		server_nonce: 's-nonce'
 		service_name: 'esv-node'
@@ -75,7 +88,19 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 	scoped_ok := scoped_store.authorize(query['api_key'] or { '' }, .read)
 
 	// Telemetry hub, OTLP, power efficiency, expert heatmap, folded stacks, usage JSON, Grafana dashboard
-	thub := substrate.new_telemetry_hub(64, []substrate.AlertRule{})
+	mut thub := substrate.new_telemetry_hub(64, []substrate.AlertRule{})
+	tel_snap := h.get_telemetry_snapshot()
+	kv_util_pct := if tel_snap.total_pages > 0 {
+		f64(tel_snap.used_pages) * 100.0 / f64(tel_snap.total_pages)
+	} else {
+		0.0
+	}
+	hub_alerts := thub.ingest(substrate.NodeTelemetrySample{
+		node_id:     'local'
+		ts_unix:     now_s
+		kv_util_pct: kv_util_pct
+		active_reqs: tel_snap.sched_m.active_jobs
+	})
 	replayed_nodes := thub.replay_node('local', 0)
 	otlp_json := substrate.format_otlp_json_batch([]substrate.OtlpSpan{}, 'engine-synthesis') or {
 		'{}'
@@ -104,7 +129,7 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 
 	os.rmdir_all(tmp_root) or {}
 
-	return json_resp(.ok, '{"faults":${faults.len},"fault_lines":${fault_lines.len},"stalled":${stalled},"prof_len":${prof_json.len},"wd_len":${wd_json.len},"metrics_tok_ok":${metrics_tok_ok},"cidr_ok":${cidr_ok},"cookie_ok":${cookie_ok},"login_ok":${login_ok},"peer_ok":${peer_ok},"mdns_len":${mdns_rec.len},"ssh_args":${ssh_args.len},"scoped_ok":${scoped_ok},"replayed_nodes":${replayed_nodes.len},"otlp_len":${otlp_json.len},"tok_per_watt":${pwr.tok_per_watt:.4f},"eh_imb":${eh_imb:.4f},"eh_ent":${eh_ent:.4f},"folded":${folded.len},"grafana_len":${grafana.len},"sps_draft":${sps_draft.len},"gs_hit_rate":${gs_hit:.4f},"epoch":${epoch}}')
+	return json_resp(.ok, '{"faults":${faults.len},"fault_lines":${fault_lines.len},"stalled":${stalled},"prof_len":${prof_json.len},"wd_len":${wd_json.len},"metrics_tok_ok":${metrics_tok_ok},"cidr_ok":${cidr_ok},"cookie_ok":${cookie_ok},"login_ok":${login_ok},"peer_ok":${peer_ok},"mdns_len":${mdns_rec.len},"ssh_args":${ssh_args.len},"scoped_ok":${scoped_ok},"hub_alerts":${hub_alerts.len},"replayed_nodes":${replayed_nodes.len},"otlp_len":${otlp_json.len},"tok_per_watt":${pwr.tok_per_watt:.4f},"eh_imb":${eh_imb:.4f},"eh_ent":${eh_ent:.4f},"folded":${folded.len},"grafana_len":${grafana.len},"sps_draft":${sps_draft.len},"gs_hit_rate":${gs_hit:.4f},"epoch":${epoch}}')
 }
 
 fn (mut h Handler) handle_runtime_stream_draft(req http.Request) http.Response {
@@ -126,20 +151,26 @@ fn (mut h Handler) handle_runtime_stream_draft(req http.Request) http.Response {
 	rkeys := build_request_radix_keys_u64([u32(10), u32(11)], []model.ImageEmbedSpan{})
 
 	if do_reset {
-		mut st := p3_compat_state()
-		st.reset_for_test()
-		rate_limit_reset()
+		return err_resp(.forbidden, 'reset_compat is disabled on live HTTP endpoints', 'forbidden')
 	}
 
 	// GDN draft window pool + co-located KV layout + fixed window context
 	mut win_len := 0
 	mut snap_count := i64(0)
+	mut snap_restored := false
 	if mut pool := new_gdn_draft_window_pool(2, 8, 4, 4, 4) {
 		pool.write_tap(0, 0, [f32(1.0), 2.0, 3.0, 4.0]) or {}
 		w := pool.read_window(0, 0, 1) or { []f32{} }
 		win_len = w.len
 		snap := pool.snapshot_slot(0) or { DraftWindowRingSlot{} }
 		snap_count = i64(snap.written_pos.len)
+		if snap.ring_rows > 0 {
+			snap_restored = true
+			pool.restore_slot(1, snap) or {
+				eprintln('[engine-synthesis] runtime draft pool restore_slot failed: ${err}')
+				snap_restored = false
+			}
+		}
 	}
 	coloc := attach_draft_kv_layers(TargetKvGroupSpec{
 		full_layers:  4
@@ -165,7 +196,7 @@ fn (mut h Handler) handle_runtime_stream_draft(req http.Request) http.Response {
 	discarded := sdm.discard('rt-stream-1')
 	active_after := sdm.active_count()
 
-	return json_resp(.ok, '{"prompt_logprobs":${lps.len},"radix_keys":${rkeys.len},"win_len":${win_len},"snap_count":${snap_count},"coloc_total_layers":${coloc.total_swa_layers},"fwc_len":${fwc.positions.len},"delta":${jstr(delta)},"active_before":${active_before},"discarded":${discarded},"active_after":${active_after}}')
+	return json_resp(.ok, '{"prompt_logprobs":${lps.len},"radix_keys":${rkeys.len},"win_len":${win_len},"snap_count":${snap_count},"snap_restored":${snap_restored},"coloc_total_layers":${coloc.total_swa_layers},"fwc_len":${fwc.positions.len},"delta":${jstr(delta)},"active_before":${active_before},"discarded":${discarded},"active_after":${active_after}}')
 }
 
 fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
@@ -173,12 +204,17 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
 	now_s := time.now().unix()
-	tmp_root := os.join_path(os.temp_dir(), 'esv_runtime_sched_${os.getpid()}')
-	os.mkdir_all(tmp_root) or {}
+	tmp_root := config.create_private_temp_dir('esv_runtime_sched') or {
+		return err_resp(.internal_server_error, 'failed to create private temp dir: ${err}', 'runtime_dir_error')
+	}
+	defer {
+		os.rmdir_all(tmp_root) or {}
+	}
 
 	// ClusterControlAuth + host PSI memory
+	ephem_cluster := (rand.bytes(16) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
 	mut auth := scheduler.ClusterControlAuth{
-		secret: 'runtime-cluster-secret'
+		secret: ephem_cluster
 	}
 	mac := auth.sign_command('status', 'n-1', now_s)
 	cmd_ok := auth.verify_command('status', 'n-1', now_s, now_s, mac)
@@ -207,6 +243,7 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 	})
 	debt := ol.preemption_debt()
 	ctrl_exec := ol.control_jobs_executed()
+	ov_stats := ol.overlap_stats()
 	_ = ol.submit_control_job(scheduler.ControlJob{
 		kind:          .prefill_prefix
 		prefix_tokens: [u32(1), u32(2)]
@@ -248,8 +285,11 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 				dev: 1
 				ino: 101
 			}
-			ledger.begin_pending_grant(0, gk1, u64(4096)) or {}
-			ledger.commit_pending_grant(0, gk1) or {}
+			if _ := ledger.begin_pending_grant(0, gk1, u64(4096)) {
+				ledger.commit_pending_grant(0, gk1) or {
+					eprintln('[engine-synthesis] runtime ledger commit_pending_grant failed: ${err}')
+				}
+			}
 			ledger.begin_pending_grant(0, gk2, u64(4096)) or {}
 			ledger.abort_pending_grant(0, gk2) or {}
 			ledger.release_charged(0, u64(4096)) or {}
@@ -286,15 +326,23 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 
 	os.rmdir_all(tmp_root) or {}
 
-	return json_resp(.ok, '{"cmd_ok":${cmd_ok},"psi_some_avg10":${psi.some_avg10:.2f},"throttle":${throttle},"parked":${parked},"faults_contained":${rstats.total_faults},"free_boundary":${free_boundary},"preemption_debt":${debt},"ctrl_exec":${ctrl_exec},"pub_seq":${pub_seq},"got_slot":${got_slot},"topo_ok":${topo_ok},"sup_shut":${sup_shut},"reclaimed_orphans":${reclaimed_orphans},"sparse_enable":${sbg.requires_block_ranking},"free_b0":${free_b0},"view_b0":${view_b0},"ctr_val":${ctr_val},"ctr_lbl":${jstr(ctr_lbl)},"oracle_violations":${oracle_violations}}')
+	return json_resp(.ok, '{"cmd_ok":${cmd_ok},"psi_some_avg10":${psi.some_avg10:.2f},"throttle":${throttle},"parked":${parked},"faults_contained":${rstats.total_faults},"free_boundary":${free_boundary},"preemption_debt":${debt},"ctrl_exec":${ctrl_exec},"overlap_rounds":${ov_stats.total_rounds},"pub_seq":${pub_seq},"got_slot":${got_slot},"topo_ok":${topo_ok},"sup_shut":${sup_shut},"reclaimed_orphans":${reclaimed_orphans},"sparse_enable":${sbg.requires_block_ranking},"free_b0":${free_b0},"view_b0":${view_b0},"ctr_val":${ctr_val},"ctr_lbl":${jstr(ctr_lbl)},"oracle_violations":${oracle_violations}}')
 }
 
 fn (mut m ServerMetrics) record_step_us_ema(fwd_us f64, commit_us f64, aux_us f64, draft_us f64) {
 	m.mu.@lock()
 	m.step_fwd_us = if m.step_fwd_us <= 0 { fwd_us } else { m.step_fwd_us * 0.8 + fwd_us * 0.2 }
-	m.step_commit_us = if m.step_commit_us <= 0 { commit_us } else { m.step_commit_us * 0.8 + commit_us * 0.2 }
+	m.step_commit_us = if m.step_commit_us <= 0 {
+		commit_us
+	} else {
+		m.step_commit_us * 0.8 + commit_us * 0.2
+	}
 	m.step_aux_us = if m.step_aux_us <= 0 { aux_us } else { m.step_aux_us * 0.8 + aux_us * 0.2 }
-	m.step_draft_us = if m.step_draft_us <= 0 { draft_us } else { m.step_draft_us * 0.8 + draft_us * 0.2 }
+	m.step_draft_us = if m.step_draft_us <= 0 {
+		draft_us
+	} else {
+		m.step_draft_us * 0.8 + draft_us * 0.2
+	}
 	m.mu.unlock()
 }
 

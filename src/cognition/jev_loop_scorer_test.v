@@ -1,3 +1,6 @@
+// Scope: Repetition/degeneration scoring, leaked-tag matching, and stream integrity checks.
+// Targets: JEV six-filter cascade, loop breaker lifecycle, Holtzman axis folding, and session scoping.
+// Invariants: score parity with calibrated model math and full state reset across session boundaries.
 module cognition
 
 import math

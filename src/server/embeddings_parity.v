@@ -319,7 +319,7 @@ fn (mut h Handler) handle_apply_template(req http.Request) http.Response {
 			enable_think = et.bool()
 		}
 	}
-	preserve_think := (req_map['preserve_thinking'] or { json2.Any(false) }).bool()
+	preserve_think := (req_map['preserve_thinking'] or { json2.Any(true) }).bool()
 	custom_tpl := (req_map['chat_template'] or { json2.Any('') }).str()
 	rendered := tokenizer.render_chat_prompt(msgs, tools, enable_think, preserve_think, custom_tpl)
 	return json_resp(.ok, '{"prompt":${jstr(rendered)}}')

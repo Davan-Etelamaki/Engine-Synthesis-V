@@ -527,9 +527,15 @@ pub fn ext_dispatch_graph_dma(args ExtGraphDmaArgs, main_stream cuda.Stream, aux
 				rc_launch := cuda.graph_switch_verify_launch(handle, &pkt, main_stream)
 				if args.probe_iters > 0 && args.out_eager_us != unsafe { nil }
 					&& args.out_graph_us != unsafe { nil } {
-					_ = cuda.graph_cost_probe_us(handle, &pkt, args.probe_iters, args.out_eager_us, args.out_graph_us, args.out_recommend_graph, main_stream)
+					rc_probe := cuda.graph_cost_probe_us(handle, &pkt, args.probe_iters, args.out_eager_us, args.out_graph_us, args.out_recommend_graph, main_stream)
+					if rc_probe != 0 {
+						eprintln('qwen4_ext_dispatch.v: graph_cost_probe_us failed: rc=${rc_probe}')
+					}
 				}
-				_ = cuda.graph_switch_verify_destroy(handle)
+				rc_destroy := cuda.graph_switch_verify_destroy(handle)
+				if rc_destroy != 0 {
+					eprintln('qwen4_ext_dispatch.v: graph_switch_verify_destroy failed: rc=${rc_destroy}')
+				}
 				return rc_launch
 			}
 		}
@@ -699,7 +705,10 @@ pub fn (m &Qwen4ExpModel) ext_init_warmup() ExtRuntimePlan {
 	head_dim := if dims.head_dim > 0 { i32(dims.head_dim) } else { i32(128) }
 	plan := ext_select_runtime_plan(12, 0, 170, 4096, head_dim)
 	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
-		_ = cuda.fp8_w8a8_warmup_cache(m.streams.compute)
+		rc_warm := cuda.fp8_w8a8_warmup_cache(m.streams.compute)
+		if rc_warm != 0 {
+			eprintln('qwen4_ext_dispatch.v: fp8_w8a8_warmup_cache failed: rc=${rc_warm}')
+		}
 	}
 	if m.cfg.profile_stages {
 		m.wire_model_subsystem_integrations()

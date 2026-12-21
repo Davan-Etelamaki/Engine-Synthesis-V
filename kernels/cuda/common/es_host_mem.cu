@@ -1,4 +1,5 @@
 #include "es_kernels/common.h"
+#include "es_pdl.cuh"
 #include <cuda_runtime.h>
 #include <stddef.h>
 #include <mutex>
@@ -24,7 +25,15 @@ static std::unordered_map<void*, size_t>& thp_alloc_map() {
 
 }  // namespace
 
+namespace es_internal {
+std::atomic<int> g_es_pdl_enabled{1};
+}
+
 extern "C" {
+
+void es_set_pdl_enabled(int en) {
+    es_internal::g_es_pdl_enabled.store(en != 0 ? 1 : 0, std::memory_order_relaxed);
+}
 
 es_status_t es_host_alloc_mapped(
     void** host_ptr, void** dev_ptr, uint64_t bytes)

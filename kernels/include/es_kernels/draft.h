@@ -52,6 +52,24 @@ int es_dflash2_kv_ring_append_bf16(
     float rms_eps,
     es_stream_t stream);
 
+int es_dflash2_kv_ring_append_multi_bf16(
+    const void* const* k_news,
+    const void* const* v_news,
+    void* const* k_rings,
+    void* const* v_rings,
+    const void* const* k_norm_ws,
+    int n_layers,
+    const int32_t* slot_ids,
+    const int32_t* ring_pos,
+    int bsz,
+    int n_new,
+    int num_kv_heads,
+    int head_dim,
+    int ring_cap,
+    float rope_theta,
+    float rms_eps,
+    es_stream_t stream);
+
 int es_dflash2_bidir_sliding_attn_bf16(
     const void* q_in,
     const void* k_block,
@@ -72,6 +90,15 @@ int es_dflash2_bidir_sliding_attn_bf16(
     int ring_cap,
     float rope_theta,
     float rms_eps,
+    es_stream_t stream);
+
+/* Preallocate split-K scratch for DFlash2 sliding attention before any CUDA graph capture. */
+int es_dflash2_prealloc_splitk_scratch(
+    int max_bsz,
+    int block_size,
+    int num_q_heads,
+    int head_dim,
+    int ring_cap,
     es_stream_t stream);
 
 int es_dflash2_select_chain_bf16(
@@ -141,6 +168,17 @@ es_status_t es_dflash2_cast_bf16_to_f16(
     const void* src_bf16,
     void* dst_f16,
     int32_t elems,
+    es_stream_t stream);
+
+/* CUDA-graph-safe FP16 presence penalty over unique history token IDs prior to DFlash2 selection. */
+int es_dflash2_apply_presence_penalty_f16(
+    void* logits_f16,
+    const int32_t* d_unique_ids,
+    const int32_t* d_count,
+    const float* d_penalty,
+    int32_t rows,
+    int32_t eff_vocab,
+    int32_t short_vocab,
     es_stream_t stream);
 
 /* 2-stage GPU-wide parallel Top-K + exact tail-LSE chain selector directly on FP16 logits. */
@@ -216,6 +254,12 @@ es_status_t es_dflash2_draft_lm_head_32k_f16(
     int32_t k_dim,
     int32_t draft_vocab_n,
     es_stream_t stream);
+
+int es_dflash2_dynamic_conv_res_rmsnorm_bf16(
+    const void* x_in, const void* base_kernel, const void* dyn_proj_out,
+    void* residual_io, const void* norm_w, void* norm_out,
+    int bsz, int block_size, int hidden_dim, int group_size, int kernel_size, int side,
+    float rms_eps, es_stream_t stream);
 
 #ifdef __cplusplus
 }

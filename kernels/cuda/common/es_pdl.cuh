@@ -4,6 +4,8 @@
 
 namespace es_internal {
 
+extern std::atomic<int> g_es_pdl_enabled;
+
 inline bool device_supports_pdl() {
     static std::atomic<int> cached[16];
     int dev = 0;
@@ -26,7 +28,7 @@ inline cudaError_t launch_kernel_pdl(
     cudaStream_t stream,
     Args... args)
 {
-    if (!device_supports_pdl()) {
+    if (!device_supports_pdl() || g_es_pdl_enabled.load(std::memory_order_relaxed) == 0) {
         kernel<<<grid, block, smem_bytes, stream>>>(args...);
         return cudaGetLastError();
     }

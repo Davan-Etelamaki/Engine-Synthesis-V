@@ -195,6 +195,25 @@ pub fn apply_watermark_compaction(turns []CompactionTurn, plan CompactionPlan, s
 	return out
 }
 
+pub fn offload_compacted_turns_to_sgf(mut ctrl SgfOrbitalController, conv_id string, dropped_turns []CompactionTurn, base_pos int) int {
+	if dropped_turns.len == 0 {
+		return 0
+	}
+	cid := if conv_id.len > 0 { conv_id } else { 'default' }
+	mut written := 0
+	for i, t in dropped_turns {
+		txt := t.content.trim_space()
+		if txt.len == 0 {
+			continue
+		}
+		preceding := if i > 0 { dropped_turns[i - 1].content } else { '' }
+		keys := ctrl.write_turn(cid, base_pos + i, txt, preceding, i64(base_pos + i), []f64{},
+			'')
+		written += keys.len
+	}
+	return written
+}
+
 pub fn summarize_turns_fallback(turns []CompactionTurn, start_idx int, end_idx int, max_chars int) string {
 	cap_chars := if max_chars > 64 { max_chars } else { 512 }
 	mut sb := strings.new_builder(cap_chars)

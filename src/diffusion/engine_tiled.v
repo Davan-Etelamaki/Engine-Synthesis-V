@@ -1,0 +1,683 @@
+module diffusion
+
+import cuda
+import math
+import media
+
+fn crop_tile_decoded(src &DecodedPixels, tile TileSpec) DecodedPixels {
+	mut out := []u8{len: tile.w * tile.h * src.channels}
+	row_bytes := tile.w * src.channels
+	for ly := 0; ly < tile.h; ly++ {
+		src_off := ((tile.y + ly) * src.width + tile.x) * src.channels
+		dst_off := ly * row_bytes
+		copy(mut out[dst_off..dst_off + row_bytes], src.pixels[src_off..src_off + row_bytes])
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    tile.w
+		height:   tile.h
+		channels: src.channels
+	}
+}
+
+const max_tiled_upscale_pixels = i64(8192) * 8192
+
+const max_tiled_upscale_tiles = 256
+
+fn stream_accumulate_tile(mut acc []f32, mut wsum []f32, canvas_w int, tile TileSpec, tile_px &DecodedPixels, ov_x int, ov_y int, seam_mask []f32, ch int) ! {
+	weights := raised_cosine_tile_weight(tile.w, tile.h, ov_x, ov_y)
+	inv255 := f32(1.0 / 255.0)
+	for ly := 0; ly < tile.h; ly++ {
+		gy := tile.y + ly
+		g_row := gy * canvas_w
+		l_row := ly * tile.w
+		for lx := 0; lx < tile.w; lx++ {
+			gp := g_row + tile.x + lx
+			mut w := weights[l_row + lx]
+			if seam_mask.len > 0 {
+				w *= seam_mask[gp]
+				if w <= 0.0 {
+					continue
+				}
+			}
+			if math.is_nan(f64(w)) || math.is_inf(f64(w), 0) || w <= 0.0 {
+				return error('run_tiled_upscale_pixels: non-positive tile weight at (${lx},${ly})')
+			}
+			wsum[gp] += w
+			lp := (l_row + lx) * ch
+			dst := gp * ch
+			for c := 0; c < ch; c++ {
+				acc[dst + c] += w * (f32(tile_px.pixels[lp + c]) * inv255)
+			}
+		}
+	}
+}
+
+fn finalize_tile_canvas(acc []f32, wsum []f32, base &DecodedPixels, w int, h int, ch int, use_seam bool) !DecodedPixels {
+	n_px := w * h
+	mut out := []u8{len: n_px * ch}
+	for p := 0; p < n_px; p++ {
+		ws := wsum[p]
+		base_off := p * ch
+		if ws <= 0.0 {
+			if use_seam {
+				for c := 0; c < ch; c++ {
+					out[base_off + c] = base.pixels[base_off + c]
+				}
+				continue
+			}
+			return error('run_tiled_upscale_pixels: uncovered pixel at index ${p}')
+		}
+		inv := 1.0 / f64(ws)
+		for c := 0; c < ch; c++ {
+			mut v := f64(acc[base_off + c]) * inv
+			if use_seam {
+				s := if ws < 1.0 { ws } else { 1.0 }
+				orig := f64(base.pixels[base_off + c]) / 255.0
+				v = orig * (1.0 - s) + v * s
+			}
+			scaled := v * 255.0
+			out[base_off + c] = if scaled <= 0.0 {
+				u8(0)
+			} else if scaled >= 255.0 {
+				u8(255)
+			} else {
+				u8(math.round(scaled))
+			}
+		}
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    w
+		height:   h
+		channels: ch
+	}
+}
+
+fn build_pass1_seam_mask(plan &TilePlan) []f32 {
+	n_px := plan.width * plan.height
+	mut seam := []f32{len: n_px}
+	half_ov := if plan.overlap > 0 { plan.overlap / 2 } else { 4 }
+	band := if half_ov < 2 { 2 } else { half_ov }
+	for tile in plan.tiles {
+		for ly := 0; ly < tile.h; ly++ {
+			gy := tile.y + ly
+			dy_edge := if tile.y > 0 && ly < band {
+				1.0 - f32(ly) / f32(band)
+			} else if tile.y + tile.h < plan.height && tile.h - 1 - ly < band {
+				1.0 - f32(tile.h - 1 - ly) / f32(band)
+			} else {
+				f32(0.0)
+			}
+			row := gy * plan.width
+			for lx := 0; lx < tile.w; lx++ {
+				dx_edge := if tile.x > 0 && lx < band {
+					1.0 - f32(lx) / f32(band)
+				} else if tile.x + tile.w < plan.width && tile.w - 1 - lx < band {
+					1.0 - f32(tile.w - 1 - lx) / f32(band)
+				} else {
+					f32(0.0)
+				}
+				w := if dx_edge > dy_edge { dx_edge } else { dy_edge }
+				if w > seam[row + tile.x + lx] {
+					seam[row + tile.x + lx] = w
+				}
+			}
+		}
+	}
+	return seam
+}
+
+fn mask_pixel_luma_f32(pixels []u8, off int, ch int) f32 {
+	r := f32(pixels[off])
+	g := f32(pixels[off + 1])
+	b := f32(pixels[off + 2])
+	luma := (f32(0.299) * r + f32(0.587) * g + f32(0.114) * b) / f32(255.0)
+	if ch >= 4 {
+		a := f32(pixels[off + 3]) / f32(255.0)
+		if r == 0.0 && g == 0.0 && b == 0.0 && a > 0.0 {
+			return a
+		}
+		return luma * a
+	}
+	return luma
+}
+
+// run_tiled_upscale_pixels_with_spec resamples init_px by cfg.scale using Lanczos-3,
+// invokes process_tile with each tile's pixel crop and TileSpec window, stream-blends
+// tiles with raised-cosine windows, and optionally blends a half-shifted seam pass.
+pub fn run_tiled_upscale_pixels_with_spec(init_px &DecodedPixels, cfg TiledUpscaleConfig, process_tile fn (DecodedPixels, TileSpec) !DecodedPixels) !DecodedPixels {
+	if !is_finite_f32(cfg.scale) || cfg.scale < 1.0 || cfg.scale > 4.0 {
+		return error('run_tiled_upscale_pixels: scale=${cfg.scale} must be finite in [1.0, 4.0]')
+	}
+	target_w := int(math.round(f64(init_px.width) * f64(cfg.scale)))
+	target_h := int(math.round(f64(init_px.height) * f64(cfg.scale)))
+	if target_w <= 0 || target_h <= 0 || i64(target_w) * i64(target_h) > max_tiled_upscale_pixels {
+		return error('run_tiled_upscale_pixels: output ${target_w}x${target_h} exceeds pixel limit ${max_tiled_upscale_pixels}')
+	}
+	mut canvas := if target_w != init_px.width || target_h != init_px.height {
+		resize_lanczos3(init_px, target_w, target_h)!
+	} else {
+		DecodedPixels{
+			pixels:   init_px.pixels.clone()
+			width:    init_px.width
+			height:   init_px.height
+			channels: init_px.channels
+		}
+	}
+	plan := build_tile_plan(canvas.width, canvas.height, cfg.tile_size, cfg.overlap)!
+	if plan.tiles.len > max_tiled_upscale_tiles {
+		return error('run_tiled_upscale_pixels: tile count ${plan.tiles.len} exceeds cap ${max_tiled_upscale_tiles}')
+	}
+	ov_x := if plan.width > plan.tile_size { plan.overlap } else { 0 }
+	ov_y := if plan.height > plan.tile_size { plan.overlap } else { 0 }
+	acc_len := checked_mul_u64(u64(canvas.width * canvas.height), u64(canvas.channels))!
+	mut acc := []f32{len: int(acc_len)}
+	mut wsum := []f32{len: canvas.width * canvas.height}
+	empty_seam := []f32{}
+	for tile in plan.tiles {
+		crop := crop_tile_decoded(&canvas, tile)
+		done := process_tile(crop, tile)!
+		tile_px := if done.width != tile.w || done.height != tile.h {
+			resize_lanczos3(&done, tile.w, tile.h)!
+		} else {
+			done
+		}
+		if tile_px.channels != canvas.channels {
+			return error('run_tiled_upscale_pixels: tile channel mismatch (${tile_px.channels} vs ${canvas.channels})')
+		}
+		tx := if tile.pad_x > 0 { tile.pad_x } else { ov_x }
+		ty := if tile.pad_y > 0 { tile.pad_y } else { ov_y }
+		stream_accumulate_tile(mut acc, mut wsum, canvas.width, tile, &tile_px, tx, ty,
+			empty_seam, canvas.channels)!
+	}
+	canvas = finalize_tile_canvas(acc, wsum, &canvas, canvas.width, canvas.height, canvas.channels,
+		false)!
+	if cfg.seam_pass && plan.tiles.len > 1 {
+		seam_plan := build_seam_tile_plan(canvas.width, canvas.height, cfg.tile_size, cfg.overlap)!
+		if seam_plan.tiles.len > max_tiled_upscale_tiles {
+			return error('run_tiled_upscale_pixels: seam tile count ${seam_plan.tiles.len} exceeds cap ${max_tiled_upscale_tiles}')
+		}
+		seam_mask := build_pass1_seam_mask(&plan)
+		for i := 0; i < acc.len; i++ {
+			acc[i] = 0.0
+		}
+		for i := 0; i < wsum.len; i++ {
+			wsum[i] = 0.0
+		}
+		s_ov_x := if seam_plan.width > seam_plan.tile_size { seam_plan.overlap } else { 0 }
+		s_ov_y := if seam_plan.height > seam_plan.tile_size { seam_plan.overlap } else { 0 }
+		for tile in seam_plan.tiles {
+			crop := crop_tile_decoded(&canvas, tile)
+			done := process_tile(crop, tile)!
+			tile_px := if done.width != tile.w || done.height != tile.h {
+				resize_lanczos3(&done, tile.w, tile.h)!
+			} else {
+				done
+			}
+			if tile_px.channels != canvas.channels {
+				return error('run_tiled_upscale_pixels: seam tile channel mismatch (${tile_px.channels} vs ${canvas.channels})')
+			}
+			tx := if tile.pad_x > 0 { tile.pad_x } else { s_ov_x }
+			ty := if tile.pad_y > 0 { tile.pad_y } else { s_ov_y }
+			stream_accumulate_tile(mut acc, mut wsum, canvas.width, tile, &tile_px, tx,
+				ty, seam_mask, canvas.channels)!
+		}
+		canvas = finalize_tile_canvas(acc, wsum, &canvas, canvas.width, canvas.height,
+			canvas.channels, true)!
+	}
+	return canvas
+}
+
+// run_tiled_upscale_pixels resamples init_px by cfg.scale using Lanczos-3, runs
+// process_tile over every overlapping window from build_tile_plan, stream-blends
+// tiles with raised-cosine windows, and optionally blends a half-shifted seam pass.
+pub fn run_tiled_upscale_pixels(init_px &DecodedPixels, cfg TiledUpscaleConfig, process_tile fn (DecodedPixels) !DecodedPixels) !DecodedPixels {
+	wrap := fn [process_tile] (tile_px DecodedPixels, spec TileSpec) !DecodedPixels {
+		_ = spec
+		return process_tile(tile_px)
+	}
+	return run_tiled_upscale_pixels_with_spec(init_px, cfg, wrap)
+}
+
+fn apply_cond_cutoff_and_tome(prompt string, cond []f32, cond_len int, cutoff &AttributeCutoff, tome_ratio f32) !([]f32, int) {
+	if cond_len <= 0 || cond.len == 0 || cond.len % cond_len != 0 {
+		return cond, cond_len
+	}
+	dim := cond.len / cond_len
+	mut out := cond.clone()
+	if cutoff != unsafe { nil } && cutoff.targets.len > 0 && cutoff.weight > 0.0 {
+		out, _ = qp_apply_attribute_cutoff_host_f32(prompt, out, cond_len, dim, cutoff)!
+	}
+	mp, merged := qp_apply_tome_to_tokens_f32(out, cond_len, dim, tome_ratio)!
+	return merged, mp.merged_len
+}
+
+struct StagePromptCondCache {
+	schedule []StepPromptEntry
+	fallback string
+mut:
+	cond_cache map[string]([]f32)
+	len_cache  map[string]int
+}
+
+fn prepare_stage_prompt_cond(plan &WorkflowPlan, stage_steps int, te DiffusionTextEncoder) !(StagePromptCondCache, []f32, int) {
+	raw_cond, uncond, raw_cond_len := te.encode_prompt(plan.prompt, plan.negative_prompt,
+		plan.embeddings)!
+	base_cond, base_cond_len := apply_cond_cutoff_and_tome(plan.prompt, raw_cond, raw_cond_len,
+		&plan.attribute_cutoff, plan.token_merge_ratio)!
+	raw_uncond_len := if raw_cond_len > 0 && raw_cond.len > 0 && raw_cond.len % raw_cond_len == 0 {
+		uncond.len / (raw_cond.len / raw_cond_len)
+	} else {
+		raw_cond_len
+	}
+	eff_uncond, uncond_len := apply_cond_cutoff_and_tome('', uncond, raw_uncond_len,
+		unsafe { nil }, plan.token_merge_ratio)!
+	sched := qp_compile_stage_prompt_schedule(plan, stage_steps)!
+	mut cc := map[string]([]f32){}
+	mut lc := map[string]int{}
+	cc[plan.prompt] = base_cond
+	lc[plan.prompt] = base_cond_len
+	return StagePromptCondCache{
+		schedule:   sched
+		fallback:   plan.prompt
+		cond_cache: cc
+		len_cache:  lc
+	}, eff_uncond, uncond_len
+}
+
+fn (mut c StagePromptCondCache) cond_for_step(step int, plan &WorkflowPlan, te DiffusionTextEncoder) !([]f32, int) {
+	p := qp_resolve_scheduled_prompt(c.schedule, c.fallback, step)
+	if cached := c.cond_cache[p] {
+		return cached, c.len_cache[p] or { 0 }
+	}
+	raw, _, raw_len := te.encode_prompt(p, plan.negative_prompt, plan.embeddings)!
+	adj, adj_len := apply_cond_cutoff_and_tome(p, raw, raw_len, &plan.attribute_cutoff,
+		plan.token_merge_ratio)!
+	c.cond_cache[p] = adj
+	c.len_cache[p] = adj_len
+	return adj, adj_len
+}
+
+// bind_qwen_control_lora resolves, loads, and binds a single Control-LoRA adapter
+// (and optional VAE-encoded latent control hint) onto active_rt for one request.
+// Returns allocated temporary rank buffers that the caller must release via
+// free_live_gpu_lora_temps after calling active_rt.clear_control_lora().
+fn bind_qwen_control_lora(mut eng DiffusionEngine, mut active_rt GpuQwenImageRuntime, plan &WorkflowPlan, arch DiffusionArch) ![]GpuLoraAdapter {
+	if plan.control_lora.len == 0 {
+		return []GpuLoraAdapter{}
+	}
+	if plan.control_lora.len > 1 {
+		return error('multiple simultaneous Control-LoRA adapters are not supported (${plan.control_lora.len})')
+	}
+	spec := plan.control_lora[0]
+	if !is_finite_f32(spec.scale) || spec.scale < f32(-4.0) || spec.scale > f32(4.0) {
+		return error('Control-LoRA ${spec.name}: scale must be finite in [-4.0, 4.0], got ${spec.scale}')
+	}
+	path := media.resolve_confined_safetensors_path(eng.cfg.lora_dir, spec.path)!
+	parsed := parse_lora_safetensors(path, spec.name)!
+	mut max_rows := u64(4096)
+	stride := arch.spatial_stride()
+	for st in plan.stages {
+		if st.width > 0 && st.height > 0 && stride > 0 {
+			tok := u64((st.width / stride) * (st.height / stride)) + u64(512)
+			if tok * u64(2) > max_rows {
+				max_rows = tok * u64(2)
+			}
+		}
+	}
+	if max_rows > u64(65536) {
+		max_rows = u64(65536)
+	}
+	mut max_tmp_bytes := u64(0)
+	mut has_standard := false
+	for pair in parsed.pairs {
+		if pair.format in [.lycoris_locon, .lycoris_loha, .lycoris_lokr, .lycoris_dora] {
+			return error('Control-LoRA ${spec.name} uses ${pair.format.str()} format; only standard low-rank LoRA pairs are supported on Qwen GPU runtime')
+		}
+		if pair.format in [.kohya, .diffusers_peft] {
+			has_standard = true
+			need := checked_mul_u64(checked_mul_u64(max_rows, u64(pair.rank))!, u64(sizeof(f32)))!
+			if need > max_tmp_bytes {
+				max_tmp_bytes = need
+			}
+		}
+	}
+	if !has_standard {
+		return error('Control-LoRA ${spec.name} contains zero loadable LoRA weight pairs')
+	}
+	cache_key := 'ctrl_lora:${path}'
+	mut pinned := map[string]bool{}
+	pinned[cache_key] = true
+	for lu in plan.loras {
+		if lu.weight != 0.0 {
+			pinned[lu.name.trim_space()] = true
+		}
+	}
+	$if cuda ? {
+		eng.load_gpu_lora_cached_pinned(cache_key, path, pinned, active_rt.stream)!
+		gw := eng.gpu_lora_cache[cache_key] or {
+			return error('Control-LoRA ${spec.name} missing from GPU cache after load')
+		}
+		mut shared_tmp := voidptr(unsafe { nil })
+		mut shared_tmp_transferred := false
+		defer {
+			if !shared_tmp_transferred && shared_tmp != unsafe { nil } {
+				sync_stream_log(active_rt.stream, 'bind_qwen_control_lora.drop_tmp')
+				cuda.free_device(shared_tmp)
+			}
+		}
+		if max_tmp_bytes > 0 {
+			shared_tmp = cuda.malloc_device(max_tmp_bytes)!
+		}
+		mut acc := LiveLoraAccum{}
+		if parsed.pairs.len > 0 {
+			acc.by_key.reserve(u32(parsed.pairs.len))
+		}
+		acc.flat = []GpuLoraAdapter{cap: parsed.pairs.len}
+		for pair in parsed.pairs {
+			if pair.format !in [.kohya, .diffusers_peft] {
+				continue
+			}
+			a_buf := gw.dense_tensors[pair.down_key] or { continue }
+			b_buf := gw.dense_tensors[pair.up_key] or { continue }
+			mapped_key := remap_lora_key(pair.target_key, arch)
+			ad := GpuLoraAdapter{
+				a_mat:          a_buf.dev_ptr
+				b_mat:          b_buf.dev_ptr
+				in_dim:         pair.in_dim
+				out_dim:        pair.out_dim
+				rank:           pair.rank
+				scale:          pair.alpha / f32(pair.rank) * spec.scale
+				tmp_rank:       unsafe { &f32(shared_tmp) }
+				tmp_rank_bytes: max_tmp_bytes
+			}
+			mut bucket := acc.by_key[mapped_key] or { []GpuLoraAdapter{cap: 1} }
+			bucket << ad
+			acc.by_key[mapped_key] = bucket
+			acc.flat << ad
+		}
+		if acc.by_key.len == 0 || acc.flat.len == 0 {
+			return error('Control-LoRA ${spec.name} contains zero loadable LoRA weights')
+		}
+		mut ctrl_hint := []f32{}
+		if spec.image_b64.trim_space().len > 0 {
+			if plan.stages.len == 0 {
+				return error('Control-LoRA ${spec.name}: workflow plan has zero stages')
+			}
+			mut target_w := 0
+			mut target_h := 0
+			for i, st in plan.stages {
+				if i == 0 {
+					target_w = st.width
+					target_h = st.height
+				} else if st.width != target_w || st.height != target_h {
+					return error('Control-LoRA ${spec.name}: image_b64 hint requires uniform stage dimensions (${target_w}x${target_h} vs ${st.width}x${st.height})')
+				}
+			}
+			_, raw_img := decode_base64_image(spec.image_b64)!
+			px := decode_image(raw_img)!
+			sized := if px.width != target_w || px.height != target_h {
+				resize_pixels_with_mode(&px, target_w, target_h, .crop)
+			} else {
+				px
+			}
+			lat, _, _ := gpu_qwen_vae_encode(mut active_rt.vae_weights, &active_rt.vae_cfg,
+				&sized, unsafe { &int(active_rt.d_nonfinite) }, active_rt.stream)!
+			ctrl_hint = lat.clone()
+		}
+		active_rt.set_control_lora(acc.by_key, ctrl_hint, spec.scale)!
+		shared_tmp_transferred = true
+		return acc.flat
+	} $else {
+		return error('Control-LoRA ${spec.name} requires CUDA build')
+	}
+}
+
+fn decode_control_maps_nchw(control_maps []EncodedImage, target_w int, target_h int) ![][]f32 {
+	if control_maps.len == 0 {
+		return [][]f32{}
+	}
+	mut out := [][]f32{cap: control_maps.len}
+	for i, cm in control_maps {
+		px := decode_image(cm.data) or {
+			return error('decode_control_maps_nchw: control_maps[${i}] decode failed: ${err}')
+		}
+		sized := if target_w > 0 && target_h > 0 && (px.width != target_w || px.height != target_h) {
+			resize_pixels_with_mode(&px, target_w, target_h, .crop)
+		} else {
+			px
+		}
+		ch := if sized.channels >= 3 { 3 } else { 1 }
+		hw := sized.width * sized.height
+		mut nchw := []f32{len: ch * hw}
+		for y := 0; y < sized.height; y++ {
+			for x := 0; x < sized.width; x++ {
+				src_i := (y * sized.width + x) * sized.channels
+				dst_i := y * sized.width + x
+				for c := 0; c < ch; c++ {
+					nchw[c * hw + dst_i] = f32(sized.pixels[src_i + c]) / f32(255.0)
+				}
+			}
+		}
+		out << nchw
+	}
+	return out
+}
+
+fn apply_regional_and_ref_cond(base_cond_pred []f32, uncond_pred []f32, latent []f32, sigma f32, lat_ch int, lat_h int, lat_w int, stage WorkflowStage, plan WorkflowPlan, te DiffusionTextEncoder, backbone DiffusionBackbone, ref_lat []f32, pred_type PredictionType, zone_cond_cache map[string]([]f32), zone_len_cache map[string]int, ctrl_nchw [][]f32) !([]f32, []f32) {
+	mut eff_cond := base_cond_pred.clone()
+	mut eff_uncond := uncond_pred.clone()
+	if plan.regional_zones.len > 0 && lat_ch * lat_h * lat_w == base_cond_pred.len {
+		zone_masks := build_zone_spatial_masks(plan.regional_zones, lat_w, lat_h)!
+		mut zone_preds := [][]f32{cap: plan.regional_zones.len}
+		for z in plan.regional_zones {
+			mut zc := zone_cond_cache[z.prompt] or { []f32{} }
+			mut zc_len := zone_len_cache[z.prompt] or { 0 }
+			if zc.len == 0 || zc_len == 0 {
+				enc_zc, _, enc_len := te.encode_prompt(z.prompt, plan.negative_prompt,
+					plan.embeddings)!
+				zc = enc_zc.clone()
+				zc_len = enc_len
+			}
+			zp := backbone.predict(latent, sigma, zc, zc_len, stage.width, stage.height,
+				ctrl_nchw)!
+			zone_preds << zp
+		}
+		eff_cond = blend_regional_latents_f32(eff_cond, zone_preds, zone_masks, lat_ch, lat_h,
+			lat_w)!
+	}
+	// Apply reference AdaIN in x0-compatible latent coordinates using convert_pred_to_x0_f64
+	// (handling .eps, .flow, and .v_prediction) and invert exactly back to prediction space.
+	if plan.reference_guide.weight > 0.0 && ref_lat.len == eff_cond.len
+		&& lat_ch * lat_h * lat_w == eff_cond.len && sigma > 1e-6 && latent.len == eff_cond.len {
+		s64 := f64(sigma)
+		denom := 1.0 + s64 * s64
+		sqrt_denom := math.sqrt(denom)
+		mut lat64 := []f64{len: eff_cond.len}
+		mut c64 := []f64{len: eff_cond.len}
+		for i := 0; i < eff_cond.len; i++ {
+			lat64[i] = f64(latent[i])
+			c64[i] = f64(eff_cond[i])
+		}
+		cond_x0_64 := convert_pred_to_x0_f64(lat64, c64, s64, pred_type)!
+		mut cond_x0 := []f32{len: eff_cond.len}
+		for i := 0; i < eff_cond.len; i++ {
+			cond_x0[i] = f32(cond_x0_64[i])
+		}
+		inv_s := 1.0 / s64
+		if eff_uncond.len == eff_cond.len {
+			mut u64_arr := []f64{len: eff_uncond.len}
+			for i := 0; i < eff_uncond.len; i++ {
+				u64_arr[i] = f64(eff_uncond[i])
+			}
+			uncond_x0_64 := convert_pred_to_x0_f64(lat64, u64_arr, s64, pred_type)!
+			mut uncond_x0 := []f32{len: eff_uncond.len}
+			for i := 0; i < eff_uncond.len; i++ {
+				uncond_x0[i] = f32(uncond_x0_64[i])
+			}
+			adj_c, adj_u := apply_reference_adain_cfg_f32(cond_x0, uncond_x0, ref_lat, lat_ch,
+				lat_h * lat_w, plan.reference_guide)!
+			if pred_type == .v_prediction {
+				inv_vs := 1.0 / (s64 * sqrt_denom)
+				for i := 0; i < eff_cond.len; i++ {
+					eff_cond[i] = f32((lat64[i] - denom * f64(adj_c[i])) * inv_vs)
+					eff_uncond[i] = f32((lat64[i] - denom * f64(adj_u[i])) * inv_vs)
+				}
+			} else {
+				for i := 0; i < eff_cond.len; i++ {
+					eff_cond[i] = f32((lat64[i] - f64(adj_c[i])) * inv_s)
+					eff_uncond[i] = f32((lat64[i] - f64(adj_u[i])) * inv_s)
+				}
+			}
+		} else {
+			adj_c := apply_reference_adain_f32(cond_x0, ref_lat, lat_ch, lat_h * lat_w,
+				plan.reference_guide)!
+			if pred_type == .v_prediction {
+				inv_vs := 1.0 / (s64 * sqrt_denom)
+				for i := 0; i < eff_cond.len; i++ {
+					eff_cond[i] = f32((lat64[i] - denom * f64(adj_c[i])) * inv_vs)
+				}
+			} else {
+				for i := 0; i < eff_cond.len; i++ {
+					eff_cond[i] = f32((lat64[i] - f64(adj_c[i])) * inv_s)
+				}
+			}
+		}
+	}
+	return eff_cond, eff_uncond
+}
+
+// ResolvedLiveAdapters holds loaded optional T2I/IP/Control-LoRA adapters resolved
+// through confined safetensors paths for one generation request.
+struct ResolvedLiveAdapters {
+	has_t2i      bool
+	t2i_adapter  SpatialHintAdapter
+	t2i_scale    f32 = 1.0
+	t2i_hint     []f32
+	t2i_hint_h   int
+	t2i_hint_w   int
+	has_ip       bool
+	ip_adapter   VisualConditionAdapter
+	ip_scale     f32 = 1.0
+	ip_image     []f32
+	has_cr       bool
+	control_rank ControlRankAdapter
+	cr_scale     f32 = 1.0
+}
+
+fn decode_adapter_hint_nchw(image_b64 string, label string) !([]f32, int, int) {
+	if image_b64.trim_space().len == 0 {
+		return []f32{}, 0, 0
+	}
+	_, raw := decode_base64_image(image_b64)!
+	px := decode_image(raw)!
+	if px.width <= 0 || px.height <= 0 || px.channels < 3 {
+		return error('${label}: invalid decoded image dimensions ${px.width}x${px.height}x${px.channels}')
+	}
+	hw := px.width * px.height
+	mut out := []f32{len: 3 * hw}
+	inv := f32(1.0 / 255.0)
+	for y := 0; y < px.height; y++ {
+		for x := 0; x < px.width; x++ {
+			off := (y * px.width + x) * px.channels
+			idx := y * px.width + x
+			out[idx] = f32(px.pixels[off]) * inv
+			out[hw + idx] = f32(px.pixels[off + 1]) * inv
+			out[2 * hw + idx] = f32(px.pixels[off + 2]) * inv
+		}
+	}
+	return out, px.height, px.width
+}
+
+fn resolve_live_optional_adapters(eng &DiffusionEngine, plan &WorkflowPlan, arch DiffusionArch) !ResolvedLiveAdapters {
+	mut out := ResolvedLiveAdapters{}
+	if plan.t2i_adapters.len > 0 {
+		if plan.t2i_adapters.len > 1 {
+			return error('multiple simultaneous T2I adapters are not supported (${plan.t2i_adapters.len})')
+		}
+		spec := plan.t2i_adapters[0]
+		path := media.resolve_confined_safetensors_path(eng.cfg.controlnet_dir, spec.path)!
+		if arch != .sd15 && arch != .sdxl {
+			return error('T2I adapter requires SD1.5 or SDXL UNet architecture, got ${arch.str()}')
+		}
+		hint_cfg := default_spatial_hint_config()
+		adapter := load_spatial_hint_adapter_safetensors(path, hint_cfg)!
+		hint_nchw, hint_h, hint_w := decode_adapter_hint_nchw(spec.image_b64, 't2i_adapter')!
+		out = ResolvedLiveAdapters{
+			...out
+			has_t2i:     true
+			t2i_adapter: adapter
+			t2i_scale:   spec.scale
+			t2i_hint:    hint_nchw
+			t2i_hint_h:  hint_h
+			t2i_hint_w:  hint_w
+		}
+	}
+	if plan.ip_adapters.len > 0 {
+		if plan.ip_adapters.len > 1 {
+			return error('multiple simultaneous IP-Adapters are not supported (${plan.ip_adapters.len})')
+		}
+		spec := plan.ip_adapters[0]
+		path := media.resolve_confined_safetensors_path(eng.cfg.controlnet_dir, spec.path)!
+		if arch != .sd15 && arch != .sdxl {
+			return error('IP-Adapter requires SD1.5 or SDXL UNet architecture, got ${arch.str()}')
+		}
+		cross_dim := if arch == .sdxl { 2048 } else { 768 }
+		kv_layers := if arch == .sdxl { 70 } else { 16 }
+		adapter := load_visual_condition_adapter_safetensors(path, VisualProjConfig{
+			cross_attn_dim: cross_dim
+		}, kv_layers)!
+		ip_img, _, _ := decode_adapter_hint_nchw(spec.image_b64, 'ip_adapter')!
+		out = ResolvedLiveAdapters{
+			...out
+			has_ip:     true
+			ip_adapter: adapter
+			ip_scale:   spec.scale
+			ip_image:   ip_img
+		}
+	}
+	if plan.control_lora.len > 0 {
+		if plan.control_lora.len > 1 {
+			return error('multiple simultaneous Control-LoRA adapters are not supported (${plan.control_lora.len})')
+		}
+		spec := plan.control_lora[0]
+		path := media.resolve_confined_safetensors_path(eng.cfg.lora_dir, spec.path)!
+		hdr := read_safetensors_header(path)!
+		mut hint_keys := []string{}
+		for k, _ in hdr.tensors {
+			if (k.starts_with('input_hint_block.') || k.starts_with('controlnet_cond_embedding.'))
+				&& k.ends_with('.weight') {
+				hint_keys << k[..k.len - '.weight'.len]
+			}
+		}
+		hint_keys.sort()
+		if hint_keys.len == 0 {
+			return error('Control-LoRA checkpoint ${spec.name} contains no input_hint_block or controlnet_cond_embedding weight keys')
+		}
+		cr := load_control_rank_adapter_safetensors(path, hint_keys, []string{})!
+		out = ResolvedLiveAdapters{
+			...out
+			has_cr:       true
+			control_rank: cr
+			cr_scale:     spec.scale
+		}
+	}
+	return out
+}
+
+fn (a &ResolvedLiveAdapters) apply_to_multi_cfg(base GpuMultiArchGenerateConfig) GpuMultiArchGenerateConfig {
+	return GpuMultiArchGenerateConfig{
+		...base
+		t2i_adapter:        if a.has_t2i { &a.t2i_adapter } else { base.t2i_adapter }
+		t2i_hint:           if a.has_t2i { a.t2i_hint } else { base.t2i_hint }
+		t2i_hint_h:         if a.has_t2i { a.t2i_hint_h } else { base.t2i_hint_h }
+		t2i_hint_w:         if a.has_t2i { a.t2i_hint_w } else { base.t2i_hint_w }
+		t2i_scale:          if a.has_t2i { a.t2i_scale } else { base.t2i_scale }
+		ip_adapter:         if a.has_ip { &a.ip_adapter } else { base.ip_adapter }
+		ip_image:           if a.has_ip { a.ip_image } else { base.ip_image }
+		ip_scale:           if a.has_ip { a.ip_scale } else { base.ip_scale }
+		control_rank:       if a.has_cr { &a.control_rank } else { base.control_rank }
+		control_rank_scale: if a.has_cr { a.cr_scale } else { base.control_rank_scale }
+	}
+}

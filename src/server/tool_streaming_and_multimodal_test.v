@@ -1,0 +1,349 @@
+// Multimodal image eviction, M-RoPE architecture gating, GBNF tag dispatch,
+// Anthropic media-order/role validation, endpoint thinking flags, and streamed
+// or non-streaming tool-call argument serialization tests.
+//
+// Invariants covered:
+//   - Pixtral single-row and multi-row eviction preserves preceding text tokens
+//     and shifts surviving image span positions accurately.
+//   - M-RoPE position deltas stay zero for non-Qwen4 architectures and include
+//     explicit EOS/fallback stop IDs.
+//   - GBNF stays disengaged while suppressed or before tag engagement.
+//   - Anthropic user turns renumber media markers in emitted message order and
+//     reject images on assistant turns.
+//   - Streamed tool-call JSON escapes trailing backslashes without doubling and
+//     preserves raw JSON primitives/arrays/null and empty strings.
+module server
+
+import cognition
+import json2
+import model
+import tokenizer
+
+fn test_leave_out_image_eviction_pixtral_and_multirow() {
+	// Pixtral layout (v_start == 0 omitted):
+	// [10, 20, img0(101,102,103), v_end(13), 30, img1(201,202,203), v_end(13), 40]
+	toks := [u32(10), 20, 101, 102, 103, 13, 30, 201, 202, 203, 13, 40]
+	spans := [
+		model.ImageEmbedSpan{ start_pos: 2, num_tokens: 3, img_hash: 111 },
+		model.ImageEmbedSpan{ start_pos: 7, num_tokens: 3, img_hash: 222 },
+	]
+	new_toks, new_spans := apply_leave_out_image_eviction_with_start(toks, spans, 0, 8, false)
+	assert new_spans.len == 1
+	assert new_spans[0].img_hash == 222
+	assert new_spans[0].start_pos == 3
+	// Preceding text tokens [10, 20] must survive intact.
+	assert new_toks == [u32(10), 20, 30, 201, 202, 203, 13, 40]
+
+	// Multi-row Pixtral layout with [IMG_BREAK](12) between row 0 and row 1 of img0:
+	// [5, img0_r0(101,102), break(12), img0_r1(103,104), v_end(13), 6, img1(201,202), v_end(13), 7]
+	mr_toks := [u32(5), 101, 102, 12, 103, 104, 13, 6, 201, 202, 13, 7]
+	mr_spans := [
+		model.ImageEmbedSpan{ start_pos: 1, num_tokens: 2, img_hash: 999 },
+		model.ImageEmbedSpan{ start_pos: 4, num_tokens: 2, img_hash: 999 },
+		model.ImageEmbedSpan{ start_pos: 8, num_tokens: 2, img_hash: 888 },
+	]
+	mr_new_toks, mr_new_spans := apply_leave_out_image_eviction_with_start(mr_toks, mr_spans, 1, 0, false)
+	assert mr_new_spans.len == 1
+	assert mr_new_spans[0].img_hash == 888
+	assert mr_new_spans[0].start_pos == 2
+	assert mr_new_toks == [u32(5), 6, 201, 202, 13, 7]
+}
+
+fn test_mrope_arch_gate_and_stop_tokens() {
+	span := [
+		model.ImageEmbedSpan{ start_pos: 3, num_tokens: 12, grid_t: 1, grid_h: 3, grid_w: 4, img_hash: 1 },
+	]
+	assert compute_mrope_pos_delta_for_arch(span, .nemochonk) == 0
+	assert compute_mrope_pos_delta_for_arch(span, .mistral_large4) == 0
+	assert compute_mrope_pos_delta_for_arch(span, .deepseek_v41) == 0
+	assert compute_mrope_pos_delta_for_arch(span, .gemma4) == 0
+	assert compute_mrope_pos_delta_for_arch(span, .qwen4_exp) == -8
+
+	// Fallback stop tokens are [151643, 151645]; explicit model eos_token_id (e.g. Tekken </s> = 2) overrides fallback.
+	fb_stops := resolve_stop_tokens_from_tok_and_eos(none, -1)
+	assert fb_stops == [u32(151643), u32(151645)]
+	tekken_stops := resolve_stop_tokens_from_tok_and_eos(none, 2)
+	assert tekken_stops == [u32(2)]
+	custom_stops := resolve_stop_tokens_from_tok_and_eos(none, 42)
+	assert u32(42) in custom_stops
+}
+
+fn test_gbnf_tag_dispatcher_and_effort_mapping() {
+	mut st := JobForwardState{
+		has_gbnf:           true
+		has_tag_dispatcher: true
+		tag_close_tag:      '</tool_call>'
+		tag_gbnf_engaged:   false
+	}
+	st.tag_dispatcher.in_suppressed = true
+	assert !is_gbnf_engaged(&st, true)
+	st.tag_dispatcher.in_suppressed = false
+	assert !is_gbnf_engaged(&st, true)
+	st.tag_gbnf_engaged = true
+	assert is_gbnf_engaged(&st, true)
+
+	assert map_template_reasoning_effort('low') == 'low'
+	assert map_template_reasoning_effort('minimal') == 'low'
+	assert map_template_reasoning_effort('medium') == 'medium'
+	assert map_template_reasoning_effort('high') == 'high'
+	assert map_template_reasoning_effort('max') == 'max'
+	assert map_template_reasoning_effort('xhigh') == 'xhigh'
+}
+
+fn test_anthropic_media_order_role_validation() {
+	// Parent text+image appears alongside tool_result+image in the same user turn.
+	// tool_results are emitted before parent text_sb, so markers must be renumbered strictly 0 -> 1.
+	raw_json := '{"messages":[{"role":"user","content":[{"type":"text","text":"before "},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"PARENT_IMG"}},{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"res "},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"TOOL_IMG"}}]}]}]}'
+	req_map := decode_json_object(raw_json) or { panic(err) }
+	msgs, media, _ := parse_anthropic_messages_full_validated(req_map) or { panic(err) }
+	assert msgs.len == 2
+	assert media.len == 2
+	assert msgs[0].role == 'tool'
+	assert msgs[0].content.contains('<|esv_media_0|>')
+	assert media[0].url.contains('TOOL_IMG')
+	assert msgs[1].role == 'user'
+	assert msgs[1].content.contains('<|esv_media_1|>')
+	assert media[1].url.contains('PARENT_IMG')
+
+	// Assistant role with image must be rejected.
+	bad_json := '{"messages":[{"role":"assistant","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"BAD"}}]}]}'
+	bad_map := decode_json_object(bad_json) or { panic(err) }
+	mut rejected := false
+	_ = parse_anthropic_messages_full_validated(bad_map) or {
+		rejected = true
+		return
+	}
+	assert rejected
+}
+
+fn test_anthropic_stop_reason_and_expanded_counts() {
+	assert finalize_anthropic_stop_reason('tool_use', 0) == 'end_turn'
+	assert finalize_anthropic_stop_reason('end_turn', 1) == 'tool_use'
+	assert finalize_anthropic_stop_reason('max_tokens', 1) == 'max_tokens'
+	assert finalize_anthropic_stop_reason('stop_sequence', 1) == 'stop_sequence'
+	assert finalize_anthropic_stop_reason('end_turn', 0) == 'end_turn'
+
+	// Expanded media token counts: Qwen single span (has_start=true -> num_tokens + 2)
+	q_spans := [
+		model.ImageEmbedSpan{ start_pos: 1, num_tokens: 4, img_hash: 10 },
+	]
+	assert compute_media_expanded_token_counts(q_spans, 1, true) == [6]
+	// Multi-row Pixtral (has_start=false -> r0(2) + break(1) + r1(2) + v_end(1) = 6)
+	p_spans := [
+		model.ImageEmbedSpan{ start_pos: 0, num_tokens: 2, img_hash: 20 },
+		model.ImageEmbedSpan{ start_pos: 3, num_tokens: 2, img_hash: 20 },
+	]
+	assert compute_media_expanded_token_counts(p_spans, 1, false) == [6]
+}
+
+fn test_shared_thinking_flags() {
+	empty := map[string]json2.Any{}
+	en_off, _ := resolve_endpoint_thinking_flags(empty, 'false', '')
+	assert !en_off
+	en_on, _ := resolve_endpoint_thinking_flags(empty, 'true', '')
+	assert en_on
+	en_auto, _ := resolve_endpoint_thinking_flags(empty, 'auto', '')
+	assert en_auto
+	en_none, _ := resolve_endpoint_thinking_flags(empty, 'true', 'none')
+	assert !en_none
+	en_adapt_eff, _ := resolve_endpoint_thinking_flags(empty, 'false', 'adaptive')
+	assert en_adapt_eff
+
+	th_adapt := decode_json_object('{"thinking":{"type":"adaptive"}}') or { panic(err) }
+	en_th_a, _ := resolve_endpoint_thinking_flags(th_adapt, 'false', 'none')
+	assert en_th_a
+	th_dis := decode_json_object('{"thinking":{"type":"disabled"}}') or { panic(err) }
+	en_th_d, _ := resolve_endpoint_thinking_flags(th_dis, 'true', 'high')
+	assert !en_th_d
+}
+
+fn test_streamed_tool_args_raw_json_empty_and_backslash() {
+	assert count_trailing_backslashes('abc') == 0
+	assert count_trailing_backslashes('abc\\') == 1
+	assert count_trailing_backslashes('abc\\\\') == 2
+	assert count_trailing_backslashes('abc\\\\\\') == 3
+
+	// Odd trailing backslash appends one backslash; even does not double into \\".
+	odd_st := StreamedToolArgState{ cur_key: 'p', cur_val: '\x00STREAM', cur_args: 'C:\\' }
+	assert closing_tool_args_fragment(odd_st, '') == '\\"}'
+	even_st := StreamedToolArgState{ cur_key: 'p', cur_val: '\x00STREAM', cur_args: 'C:\\\\' }
+	assert closing_tool_args_fragment(even_st, '') == '"}'
+
+	// Full streaming sequence: raw int, raw bool, raw array, raw null, empty string "".
+	mut st := StreamedToolArgState{}
+	mut out := '{'
+	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+		arg_key: 'count', arg_delta: '42', is_raw_json: true
+	}, '')
+	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+		arg_key: 'ok', arg_delta: 'true', is_raw_json: true
+	}, '')
+	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+		arg_key: 'tags', arg_delta: '["a","b"]', is_raw_json: true
+	}, '')
+	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+		arg_key: 'empty_val', arg_delta: 'null', is_raw_json: true
+	}, '')
+	out += advance_streamed_tool_arg(mut st, cognition.ToolCallDelta{
+		arg_key: 'note', arg_delta: '', is_raw_json: false
+	}, '')
+	out += closing_tool_args_fragment(st, '')
+	assert out == '{"count":42,"ok":true,"tags":["a","b"],"empty_val":null,"note":""}'
+	_ := json2.decode[json2.Any](out) or { panic('invalid streamed json: ${out} (${err})') }
+}
+
+fn test_nonstream_choice_post_processing() {
+	tools := [
+		tokenizer.ChatTool{
+			tool_type: 'function'
+			function:  tokenizer.ChatToolFunction{
+				name:       'get_temp'
+				parameters: '{"type":"object","properties":{"days":{"type":"integer"}}}'
+			}
+		},
+	]
+	deltas := [
+		cognition.StreamDelta{
+			tool_call: cognition.ParsedToolCall{
+				name: 'get_temp'
+				args: { 'days': '7' }
+			}
+		},
+	]
+	res := process_nonstream_chat_choice(map[string]json2.Any{}, []tokenizer.ChatMessage{},
+		tools, deltas, 'stop', 'req1', 1, false, true)
+	assert res.finish_reason == 'tool_calls'
+	assert res.tc_json_list.len == 1
+	assert res.tc_json_list[0].contains('call_req1_1_0')
+	assert res.tc_json_list[0].contains('\\"days\\":7')
+}
+
+fn test_chat_stream_tool_call_delta_dedup_and_parallel() {
+	tools := [
+		tokenizer.ChatTool{
+			tool_type: 'function'
+			function:  tokenizer.ChatToolFunction{
+				name:       'plan_trip'
+				parameters: '{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"},"ok":{"type":"boolean"},"tags":{"type":"array"}}}'
+			}
+		},
+		tokenizer.ChatTool{
+			tool_type: 'function'
+			function:  tokenizer.ChatToolFunction{
+				name:       'get_weather'
+				parameters: '{"type":"object","properties":{"city":{"type":"string"}}}'
+			}
+		},
+	]
+	choice_pfx := 'data: {"id":"req1","object":"chat.completion.chunk","choices":[{"index":0,"delta":'
+
+	// Single tool call: is_start -> arg deltas -> is_end -> duplicate d.tool_call
+	mut st := ChatStreamToolState{}
+	mut tool_idx := 0
+	mut evts := []string{}
+	d_list, next0 := process_chat_stream_tool_call_delta(mut st, tool_idx, cognition.ToolCallDelta{
+		index: 0, name: 'plan_trip', is_start: true
+	}, tools, 'req1', 0, choice_pfx, true, false)
+	evts << d_list
+	tool_idx = next0
+	for td in [
+		cognition.ToolCallDelta{ index: 0, name: 'plan_trip', arg_key: 'city', arg_delta: 'Paris' },
+		cognition.ToolCallDelta{ index: 0, name: 'plan_trip', arg_key: 'days', arg_delta: '5', is_raw_json: true },
+		cognition.ToolCallDelta{ index: 0, name: 'plan_trip', arg_key: 'ok', arg_delta: 'true', is_raw_json: true },
+		cognition.ToolCallDelta{ index: 0, name: 'plan_trip', arg_key: 'tags', arg_delta: '["art","food"]', is_raw_json: true },
+		cognition.ToolCallDelta{ index: 0, name: 'plan_trip', is_end: true },
+	] {
+		more, ni := process_chat_stream_tool_call_delta(mut st, tool_idx, td, tools, 'req1', 0, choice_pfx, true, false)
+		evts << more
+		tool_idx = ni
+	}
+	dup_evts, next1 := process_chat_stream_tool_call(mut st, tool_idx, cognition.ParsedToolCall{
+		name: 'plan_trip'
+		args: { 'city': 'Paris', 'days': '5', 'ok': 'true', 'tags': '["art","food"]' }
+	}, tools, 'req1', 0, choice_pfx, true, false)
+	evts << dup_evts
+	tool_idx = next1
+
+	assert tool_idx == 1
+	assert dup_evts.len == 0
+	mut names := map[int]string{}
+	mut args_buf := map[int]string{}
+	for evt in evts {
+		payload := evt.trim_string_left('data: ').trim_space()
+		obj := decode_json_object(payload) or { panic('invalid sse json: ${payload} (${err})') }
+		choices := obj['choices'] or { panic('missing choices') }
+		c0 := choices.as_array()[0].as_map()
+		delta := c0['delta'] or { panic('missing delta') }
+		tcs := (delta.as_map()['tool_calls'] or { continue }).as_array()
+		for tc_any in tcs {
+			tm := tc_any.as_map()
+			idx := (tm['index'] or { json2.Any(0) }).int()
+			fm := (tm['function'] or { panic('missing function') }).as_map()
+			if nm := fm['name'] {
+				names[idx] = (names[idx] or { '' }) + nm.str()
+			}
+			if ag := fm['arguments'] {
+				args_buf[idx] = (args_buf[idx] or { '' }) + ag.str()
+			}
+		}
+	}
+	assert names.len == 1
+	assert names[0] == 'plan_trip'
+	parsed_args := decode_json_object(args_buf[0]) or { panic('invalid args json: ${args_buf[0]} (${err})') }
+	assert (parsed_args['city'] or { json2.Any('') }).str() == 'Paris'
+	assert (parsed_args['days'] or { json2.Any(0) }).int() == 5
+	assert (parsed_args['ok'] or { json2.Any(false) }).bool() == true
+
+	// Parallel distinct tool calls: both must emit exactly once (indices 0 and 1).
+	mut pst := ChatStreamToolState{}
+	mut pidx := 0
+	mut pevts := []string{}
+	for seq in [
+		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 0, name: 'plan_trip', is_start: true } },
+		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 0, name: 'plan_trip', arg_key: 'city', arg_delta: 'Rome' } },
+		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 0, name: 'plan_trip', is_end: true } },
+		cognition.StreamDelta{ tool_call: cognition.ParsedToolCall{ name: 'plan_trip', args: { 'city': 'Rome' } } },
+		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 1, name: 'get_weather', is_start: true } },
+		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 1, name: 'get_weather', arg_key: 'city', arg_delta: 'Rome' } },
+		cognition.StreamDelta{ tool_call_delta: cognition.ToolCallDelta{ index: 1, name: 'get_weather', is_end: true } },
+		cognition.StreamDelta{ tool_call: cognition.ParsedToolCall{ name: 'get_weather', args: { 'city': 'Rome' } } },
+	] {
+		if td := seq.tool_call_delta {
+			more, ni := process_chat_stream_tool_call_delta(mut pst, pidx, td, tools, 'req2', 0, choice_pfx, true, false)
+			pevts << more
+			pidx = ni
+		}
+		if tc := seq.tool_call {
+			more, ni := process_chat_stream_tool_call(mut pst, pidx, tc, tools, 'req2', 0, choice_pfx, true, false)
+			pevts << more
+			pidx = ni
+		}
+	}
+	assert pidx == 2
+	mut pnames := map[int]string{}
+	mut pargs := map[int]string{}
+	for evt in pevts {
+		payload := evt.trim_string_left('data: ').trim_space()
+		obj := decode_json_object(payload) or { panic('invalid parallel sse json: ${payload} (${err})') }
+		c0 := (obj['choices'] or { panic('missing choices') }).as_array()[0].as_map()
+		delta := (c0['delta'] or { panic('missing delta') }).as_map()
+		for tc_any in (delta['tool_calls'] or { continue }).as_array() {
+			tm := tc_any.as_map()
+			idx := (tm['index'] or { json2.Any(0) }).int()
+			fm := (tm['function'] or { panic('missing function') }).as_map()
+			if nm := fm['name'] {
+				pnames[idx] = (pnames[idx] or { '' }) + nm.str()
+			}
+			if ag := fm['arguments'] {
+				pargs[idx] = (pargs[idx] or { '' }) + ag.str()
+			}
+		}
+	}
+	assert pnames.len == 2
+	assert pnames[0] == 'plan_trip'
+	assert pnames[1] == 'get_weather'
+	p0 := decode_json_object(pargs[0]) or { panic('invalid parallel args[0]: ${pargs[0]} (${err})') }
+	p1 := decode_json_object(pargs[1]) or { panic('invalid parallel args[1]: ${pargs[1]} (${err})') }
+	assert (p0['city'] or { json2.Any('') }).str() == 'Rome'
+	assert (p1['city'] or { json2.Any('') }).str() == 'Rome'
+}

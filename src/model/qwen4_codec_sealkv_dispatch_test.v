@@ -1,3 +1,6 @@
+// Scope: Unarmed and null-pointer safety guards for Qwen4 codec, SealKV, and PHOTON/QSA dispatchers.
+// Targets: dispatch_quant_sealkv, dispatch_runtime_codec, and dispatch_photon_qsa_loop.
+// Invariants: mode 0 and armed modes 1..6 with null pointers return 0 without launching kernels.
 module model
 
 import cuda

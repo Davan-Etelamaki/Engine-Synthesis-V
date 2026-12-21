@@ -134,11 +134,3 @@ pub fn (h PhotonHierarchy) bandwidth_savings_ratio() f32 {
 pub fn (h PhotonHierarchy) should_compress_prefill(seq_len int) bool {
 	return h.cfg.should_compress_prefill(seq_len)
 }
-
-pub fn (h PhotonHierarchy) should_compress_at_layer(layer_idx int, seq_len int) bool {
-	return h.cfg.should_compress_at_layer(layer_idx, seq_len)
-}
-
-pub fn (h PhotonHierarchy) compressed_row_count(rows int) int {
-	return h.cfg.compressed_row_count(rows)
-}

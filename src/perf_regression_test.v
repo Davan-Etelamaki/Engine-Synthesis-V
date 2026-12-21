@@ -1,3 +1,6 @@
+// Scope: Regression guards for drafting coordination, KV prefix consistency, telemetry, and statistical gates.
+// Targets: EV/adapt-K, replay bandit ramp, 393k-vs-10k context sizing, SealKV skip, NVTX profiler, and oracles.
+// Invariants: non-collapsing draft width, atomic radix eviction, and non-blocking owner-loop cancellation.
 module main
 
 import config

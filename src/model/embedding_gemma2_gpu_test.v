@@ -1,3 +1,6 @@
+// Scope: GPU integration suite for EmbeddingGemma2 sliding/full attention, pooling, and Matryoshka output.
+// Targets: tiny 2-layer GPU model, masked mean/last pooling, L2 norm, padded batches, BF16/EXL3 codebook checks.
+// Invariants: strict pad isolation, batch-vs-single parity, and 5-run bit-exact repeatability.
 module model
 
 import cuda

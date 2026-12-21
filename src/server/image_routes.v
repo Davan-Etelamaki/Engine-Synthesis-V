@@ -1,0 +1,1419 @@
+module server
+
+import diffusion
+import encoding.base64
+import json2
+import math
+import media
+import net.http
+import os
+import strings
+import sync
+import time
+
+@[heap]
+struct ImageServerState {
+mut:
+	mu               sync.Mutex
+	upload_mu        sync.Mutex
+	health_mu        sync.Mutex
+	health_snap      ImageHealthSnapshot
+	catalog_mu       sync.Mutex
+	catalog_snap     ImageCatalogSnapshot
+	upload_tmp_by_id map[string]string
+	upload_ts_by_id  map[string]i64
+	engine           &diffusion.DiffusionEngine  = unsafe { nil }
+	pipelines        media.MediaPipelineRegistry = media.new_pipeline_registry()
+	enabled          bool
+	models_dir       string
+	lora_dir         string
+	embeddings_dir   string
+	controlnet_dir   string
+}
+
+const global_image_state = &ImageServerState{}
+
+fn sync_image_pipeline_registry_locked(mut st ImageServerState) {
+	st.pipelines = media.new_pipeline_registry()
+	if st.engine == unsafe { nil } {
+		return
+	}
+	for m in st.engine.list_models() {
+		st.pipelines.register(media.MediaPipelineInfo{
+			id:                  m.name
+			kind:                .image
+			arch:                m.arch
+			supports_rgba:       m.supports_rgba
+			supports_edit:       m.supports_edit
+			supports_controlnet: m.supports_controlnet
+		}) or {
+			eprintln('[engine-synthesis] pipeline registry skip ${m.name}: ${err}')
+		}
+	}
+}
+
+pub fn configure_image_engine(mut eng diffusion.DiffusionEngine) {
+	if raw_to := os.getenv_opt('ESV_IMAGE_GEN_TIMEOUT_MS') {
+		if raw_to.trim_space().len > 0 {
+			set_image_gen_timeout_ms(raw_to.trim_space().i64()) or {
+				eprintln('[engine-synthesis] invalid ESV_IMAGE_GEN_TIMEOUT_MS=${raw_to}: ${err}')
+			}
+		}
+	}
+	eng.set_callbacks(is_image_gen_interrupted, set_image_gen_progress)
+	eng.set_preview_callback(set_image_preview_b64)
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	st.engine = eng
+	st.enabled = true
+	sync_image_pipeline_registry_locked(mut st)
+	update_image_health_snapshot_locked(st)
+	update_image_catalog_snapshot_locked(st)
+	st.mu.unlock()
+	_ = reap_stale_upload_tmps()
+}
+
+pub fn clear_image_engine() {
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	st.engine = unsafe { nil }
+	st.pipelines = media.new_pipeline_registry()
+	st.enabled = false
+	st.models_dir = ''
+	st.lora_dir = ''
+	st.embeddings_dir = ''
+	st.controlnet_dir = ''
+	update_image_health_snapshot_locked(st)
+	update_image_catalog_snapshot_locked(st)
+	st.mu.unlock()
+	reset_image_runtime_options()
+}
+
+pub fn image_engine_is_active() bool {
+	return read_image_health_snapshot().enabled
+}
+
+pub fn image_engine_health_json() string {
+	s := read_image_health_snapshot()
+	if !s.enabled {
+		return '{"enabled":false}'
+	}
+	return '{"enabled":true,"ready":${s.ready},"audio_ready":${s.audio_ready},"active_model":${jstr(s.active_model)},"active_arch":${jstr(s.active_arch)},"models_count":${s.models_count},"loras_count":${s.loras_count},"embeddings_count":${s.embeddings_count},"controlnets_count":${s.controlnets_count},"resident_bytes":${s.resident_bytes},"budget_bytes":${s.budget_bytes},"generations_total":${s.generations_total},"edits_total":${s.edits_total},"preprocesses_total":${s.preprocesses_total},"errors_total":${s.errors_total},"stateless":true}'
+}
+
+fn image_metrics_prometheus_block() string {
+	s := read_image_health_snapshot()
+	if !s.enabled {
+		return ''
+	}
+	mut sb := strings.new_builder(512)
+	sb.write_string('# HELP es_image_models_total Discovered diffusion models\n')
+	sb.write_string('# TYPE es_image_models_total gauge\n')
+	sb.write_string('es_image_models_total ${s.models_count}\n')
+	sb.write_string('# HELP es_image_loras_total Discovered LoRA adapters\n')
+	sb.write_string('# TYPE es_image_loras_total gauge\n')
+	sb.write_string('es_image_loras_total ${s.loras_count}\n')
+	sb.write_string('# HELP es_image_embeddings_total Discovered textual inversion embeddings\n')
+	sb.write_string('# TYPE es_image_embeddings_total gauge\n')
+	sb.write_string('es_image_embeddings_total ${s.embeddings_count}\n')
+	sb.write_string('# HELP es_image_controlnets_total Discovered ControlNet adapters\n')
+	sb.write_string('# TYPE es_image_controlnets_total gauge\n')
+	sb.write_string('es_image_controlnets_total ${s.controlnets_count}\n')
+	sb.write_string('# HELP es_image_resident_bytes Resident media VRAM bytes\n')
+	sb.write_string('# TYPE es_image_resident_bytes gauge\n')
+	sb.write_string('es_image_resident_bytes ${s.resident_bytes}\n')
+	sb.write_string('# HELP es_image_lora_resident_bytes Resident LoRA cache bytes\n')
+	sb.write_string('# TYPE es_image_lora_resident_bytes gauge\n')
+	sb.write_string('es_image_lora_resident_bytes ${s.lora_resident_bytes}\n')
+	sb.write_string('# HELP es_image_controlnet_resident_bytes Resident ControlNet cache bytes\n')
+	sb.write_string('# TYPE es_image_controlnet_resident_bytes gauge\n')
+	sb.write_string('es_image_controlnet_resident_bytes ${s.controlnet_resident_bytes}\n')
+	sb.write_string('# HELP es_image_component_reuses_total Shared TE/VAE component reuses during hot-swap\n')
+	sb.write_string('# TYPE es_image_component_reuses_total counter\n')
+	sb.write_string('es_image_component_reuses_total ${s.reuse_count}\n')
+	sb.write_string('# HELP es_image_generations_total Completed stateless image generations\n')
+	sb.write_string('# TYPE es_image_generations_total counter\n')
+	sb.write_string('es_image_generations_total ${s.generations_total}\n')
+	sb.write_string('# HELP es_image_edits_total Completed stateless image edits\n')
+	sb.write_string('# TYPE es_image_edits_total counter\n')
+	sb.write_string('es_image_edits_total ${s.edits_total}\n')
+	sb.write_string('# HELP es_image_preprocesses_total Completed stateless control-map preprocess calls\n')
+	sb.write_string('# TYPE es_image_preprocesses_total counter\n')
+	sb.write_string('es_image_preprocesses_total ${s.preprocesses_total}\n')
+	sb.write_string('# HELP es_image_errors_total Image engine request errors\n')
+	sb.write_string('# TYPE es_image_errors_total counter\n')
+	sb.write_string('es_image_errors_total ${s.errors_total}\n')
+	return sb.str()
+}
+
+pub fn (mut h Handler) handle_metrics_with_image(req http.Request, query map[string]string) http.Response {
+	resp := h.handle_metrics(req, query)
+	if !image_engine_is_active() || resp.status_code != 200 {
+		return resp
+	}
+	ct := resp.header.get(.content_type) or { '' }
+	if ct.contains('application/json') && resp.body.ends_with('}') {
+		ij := image_engine_health_json()
+		return json_resp(.ok, '${resp.body[..resp.body.len - 1]},"image_engine":${ij}}')
+	}
+	block := image_metrics_prometheus_block()
+	if block.len == 0 {
+		return resp
+	}
+	mut hdr := resp.header
+	hdr.set(.content_type, ct)
+	return http.Response{
+		status_code: resp.status_code
+		header:      hdr
+		body:        '${resp.body}${block}'
+	}
+}
+
+fn parse_json_stages(any json2.Any, default_w int, default_h int, default_steps int, default_cfg f32) ![]diffusion.WorkflowStage {
+	if any !is []json2.Any {
+		return error('stages must be a JSON array')
+	}
+	mut out := []diffusion.WorkflowStage{}
+	for item in any.as_array() {
+		if item !is map[string]json2.Any {
+			return error('each stage entry must be an object')
+		}
+		m := item.as_map()
+		kind := parse_stage_kind(if v := m['kind'] { v.str() } else { 'txt2img' })!
+		sampler := if v := m['sampler'] {
+			diffusion.parse_sampler_kind(v.str())!
+		} else {
+			diffusion.SamplerKind.euler
+		}
+		sched := if v := m['scheduler'] {
+			diffusion.parse_scheduler_kind(v.str())!
+		} else {
+			diffusion.SchedulerKind.flow_match_turbo
+		}
+		loras := if v := m['loras'] { parse_json_lora_units(v)! } else { []diffusion.LoraUnit{} }
+		cns := if v := m['controlnets'] {
+			parse_json_controlnet_units(v)!
+		} else {
+			[]diffusion.ControlNetUnit{}
+		}
+		out << diffusion.WorkflowStage{
+			kind:           kind
+			width:          if v := m['width'] { v.int() } else { default_w }
+			height:         if v := m['height'] { v.int() } else { default_h }
+			steps:          if v := m['steps'] { v.int() } else { default_steps }
+			cfg_scale:      if v := m['cfg_scale'] { f32(v.f64()) } else { default_cfg }
+			denoise:        if v := m['denoise'] { f32(v.f64()) } else { f32(1.0) }
+			sampler:        sampler
+			scheduler:      sched
+			upscale_factor: if v := m['upscale_factor'] { f32(v.f64()) } else { f32(1.0) }
+			loras:          loras
+			controlnets:    cns
+		}
+	}
+	return out
+}
+
+fn parse_openai_image_gen_request(m map[string]json2.Any, accept_hdr string) !diffusion.ImageGenRequest {
+	model_name := if v := m['model'] { v.str() } else { '' }
+	defs := resolve_request_image_defaults(model_name)
+	mut w := if v := m['width'] {
+		if v is json2.Null { defs.width } else { v.int() }
+	} else {
+		defs.width
+	}
+	mut h := if v := m['height'] {
+		if v is json2.Null { defs.height } else { v.int() }
+	} else {
+		defs.height
+	}
+	if sv := m['size'] {
+		w, h = parse_size_pair(sv.str(), w, h)!
+	}
+	if w < 16 || w > 8192 || h < 16 || h > 8192 {
+		return error('width/height must be in [16, 8192], got ${w}x${h}')
+	}
+	if i64(w) * i64(h) > i64(4096 * 4096) {
+		return error('image dimensions ${w}x${h} exceed max pixel budget')
+	}
+	steps := if v := m['steps'] {
+		if v is json2.Null { defs.steps } else { v.int() }
+	} else {
+		defs.steps
+	}
+	if steps < 1 || steps > 200 {
+		return error('steps must be in [1, 200], got ${steps}')
+	}
+	cfg_sc := if v := m['cfg_scale'] {
+		if v is json2.Null { defs.cfg_scale } else { f32(v.f64()) }
+	} else {
+		defs.cfg_scale
+	}
+	if math.is_nan(f64(cfg_sc)) || math.is_inf(f64(cfg_sc), 0) || cfg_sc < 0.0 || cfg_sc > 50.0 {
+		return error('cfg_scale must be finite in [0.0, 50.0], got ${cfg_sc}')
+	}
+	n_imgs := if v := m['n'] {
+		if v is json2.Null { 1 } else { v.int() }
+	} else {
+		1
+	}
+	if n_imgs < 1 || n_imgs > 16 {
+		return error('n must be in [1, 16], got ${n_imgs}')
+	}
+	sampler := if v := m['sampler'] {
+		if v is json2.Null {
+			defs.sampler
+		} else {
+			diffusion.parse_sampler_kind(v.str())!
+		}
+	} else {
+		defs.sampler
+	}
+	mut sched_omitted := true
+	sched_raw := if v := m['scheduler'] {
+		if v is json2.Null {
+			defs.scheduler
+		} else {
+			sched_omitted = false
+			diffusion.parse_scheduler_kind(v.str())!
+		}
+	} else {
+		defs.scheduler
+	}
+	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, defs)
+	mut fmt := diffusion.OutputFormat.png
+	if v := m['output_format'] {
+		fmt = diffusion.parse_output_format(v.str())!
+	} else if v := m['format'] {
+		fmt = diffusion.parse_output_format(v.str())!
+	} else if accept_hdr.contains('image/jpeg') {
+		fmt = .jpeg
+	} else if accept_hdr.contains('image/webp') {
+		fmt = .webp
+	}
+	comp := if v := m['output_compression'] {
+		v.int()
+	} else if v := m['quality'] {
+		qstr := v.str()
+		if qstr == 'high' {
+			95
+		} else if qstr == 'low' {
+			75
+		} else if qstr == 'medium' || qstr == 'auto' {
+			90
+		} else {
+			v.int()
+		}
+	} else {
+		90
+	}
+	bg := if v := m['background'] {
+		parse_background_mode(v.str())!
+	} else {
+		diffusion.BackgroundMode.opaque
+	}
+	loras := if v := m['loras'] { parse_json_lora_units(v)! } else { []diffusion.LoraUnit{} }
+	embs := if v := m['embeddings'] {
+		parse_json_embedding_units(v)!
+	} else {
+		[]diffusion.EmbeddingUnit{}
+	}
+	cns := if v := m['controlnets'] {
+		parse_json_controlnet_units_with_top_level(v, m)!
+	} else {
+		[]diffusion.ControlNetUnit{}
+	}
+	stages := if v := m['stages'] {
+		parse_json_stages(v, w, h, steps, cfg_sc)!
+	} else {
+		[]diffusion.WorkflowStage{}
+	}
+	adv := parse_image_advanced_params(m)!
+	return apply_wave_params_to_gen_req(diffusion.ImageGenRequest{
+		model:                  if v := m['model'] { v.str() } else { '' }
+		prompt:                 if v := m['prompt'] { v.str() } else { '' }
+		negative_prompt:        if v := m['negative_prompt'] { v.str() } else { '' }
+		n:                      n_imgs
+		width:                  w
+		height:                 h
+		steps:                  steps
+		cfg_scale:              cfg_sc
+		sampler:                sampler
+		scheduler:              sched
+		seed:                   if v := m['seed'] {
+			if v is json2.Null { i64(-1) } else { v.i64() }
+		} else {
+			i64(-1)
+		}
+		output_format:          fmt
+		output_compression:     if comp > 0 { comp } else { 90 }
+		background:             bg
+		response_format:        if v := m['response_format'] { v.str() } else { 'b64_json' }
+		loras:                  loras
+		embeddings:             embs
+		controlnets:            cns
+		t2i_adapters:           adv.t2i_adapters
+		ip_adapters:            adv.ip_adapters
+		control_lora:           adv.control_lora
+		stages:                 stages
+		preset:                 if v := m['preset'] { v.str() } else { '' }
+		return_control_preview: if v := m['return_control_preview'] { v.bool() } else { false }
+		guidance_mode:          adv.guidance_mode
+		rescale_phi:            adv.rescale_phi
+		zero_init_steps:        adv.zero_init_steps
+		apg_momentum:           adv.apg_momentum
+		apg_norm_threshold:     adv.apg_norm_threshold
+		apg_parallel_weight:    adv.apg_parallel_weight
+		pag_scale:              adv.pag_scale
+		nag_scale:              adv.nag_scale
+		nag_tau:                adv.nag_tau
+		nag_alpha:              adv.nag_alpha
+		clip_skip:              adv.clip_skip
+		enforce_zero_snr:       adv.enforce_zero_snr
+		edm_precond:            adv.edm_precond
+		cache_mode:             adv.cache_mode
+		cache_thresh:           adv.cache_thresh
+		cache_order:            adv.cache_order
+		cache_interval:         adv.cache_interval
+		attn_backend:           adv.attn_backend
+		use_hadamard:           adv.use_hadamard
+		quant_mode:             adv.quant_mode
+	}, m)
+}
+
+fn parse_json_reference_images_b64(m map[string]json2.Any) ![]string {
+	raw := m['reference_images_b64'] or { return []string{} }
+	if raw is json2.Null {
+		return []string{}
+	}
+	if raw !is []json2.Any {
+		return error('reference_images_b64 must be an array')
+	}
+	arr := raw.as_array()
+	if arr.len > diffusion.max_reference_images {
+		return error('reference_images_b64 exceeds maximum of ${diffusion.max_reference_images} images')
+	}
+	mut out := []string{cap: arr.len}
+	for i, item in arr {
+		if item !is string {
+			return error('reference_images_b64[${i}] must be a string')
+		}
+		s := item.str().trim_space()
+		_, _ := diffusion.decode_base64_image(s) or {
+			return error('reference_images_b64[${i}] invalid base64 image: ${err.msg()}')
+		}
+		out << s
+	}
+	return out
+}
+
+fn attach_edit_reference_images(base diffusion.ImageGenRequest, ref_imgs []string) (diffusion.ImageGenRequest, []string) {
+	if ref_imgs.len == 0 {
+		return base, []string{}
+	}
+	ref_guide := if base.reference_guide.weight > 0.0 {
+		base.reference_guide
+	} else {
+		diffusion.ReferenceGuideConfig{
+			weight:         0.35
+			style_fidelity: 0.50
+		}
+	}
+	return diffusion.ImageGenRequest{
+		...base
+		reference_guide:      ref_guide
+		reference_images_b64: ref_imgs.clone()
+	}, ref_imgs.clone()
+}
+
+fn parse_json_edit_resize_mode(m map[string]json2.Any) !diffusion.EditResizeMode {
+	if v := m['resize_mode'] {
+		if v is string {
+			return diffusion.parse_edit_resize_mode(v)
+		} else if v !is json2.Null {
+			return error('resize_mode must be a string')
+		}
+	}
+	return .pad
+}
+
+fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) !diffusion.ImageEditRequest {
+	parts := parse_multipart_form(req.data, ct)!
+	mut fields := map[string]string{}
+	mut image_b64 := ''
+	mut mask_b64 := ''
+	for p in parts {
+		if p.name == 'image' || p.name == 'image[]' {
+			if p.filename.len > 0 {
+				image_b64 = base64.encode(p.body)
+			} else if p.body.len > 0 {
+				image_b64 = p.body.bytestr()
+			}
+		} else if p.name == 'mask' {
+			if p.filename.len > 0 {
+				mask_b64 = base64.encode(p.body)
+			} else {
+				mask_b64 = p.body.bytestr()
+			}
+		} else {
+			fields[p.name] = p.body.bytestr().trim_space()
+		}
+	}
+	if image_b64.len == 0 {
+		return error('multipart edit request missing image field')
+	}
+	defs := resolve_request_image_defaults(fields['model'] or { '' })
+	mut w := if s := fields['width'] {
+		if s.len > 0 { s.int() } else { defs.width }
+	} else {
+		defs.width
+	}
+	mut h := if s := fields['height'] {
+		if s.len > 0 { s.int() } else { defs.height }
+	} else {
+		defs.height
+	}
+	if s := fields['size'] {
+		w, h = parse_size_pair(s, w, h)!
+	}
+	steps := if s := fields['steps'] { s.int() } else { defs.steps }
+	cfg_sc := if s := fields['cfg_scale'] { f32(s.f64()) } else { defs.cfg_scale }
+	sampler := if s := fields['sampler'] {
+		diffusion.parse_sampler_kind(s)!
+	} else {
+		defs.sampler
+	}
+	mut sched_omitted := true
+	sched_raw := if s := fields['scheduler'] {
+		if s.len > 0 {
+			sched_omitted = false
+			diffusion.parse_scheduler_kind(s)!
+		} else {
+			defs.scheduler
+		}
+	} else {
+		defs.scheduler
+	}
+	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, defs)
+	mut fmt := diffusion.OutputFormat.png
+	if s := fields['output_format'] {
+		fmt = diffusion.parse_output_format(s)!
+	} else if accept_hdr.contains('image/jpeg') {
+		fmt = .jpeg
+	} else if accept_hdr.contains('image/webp') {
+		fmt = .webp
+	}
+	bg := if s := fields['background'] {
+		parse_background_mode(s)!
+	} else {
+		diffusion.BackgroundMode.opaque
+	}
+	mut loras := []diffusion.LoraUnit{}
+	if s := fields['loras'] {
+		if s.len > 0 {
+			loras = parse_json_lora_units(json2.decode[json2.Any](s)!)!
+		}
+	}
+	mut embs := []diffusion.EmbeddingUnit{}
+	if s := fields['embeddings'] {
+		if s.len > 0 {
+			embs = parse_json_embedding_units(json2.decode[json2.Any](s)!)!
+		}
+	}
+	mut cns := []diffusion.ControlNetUnit{}
+	if s := fields['controlnets'] {
+		if s.len > 0 {
+			mut root_map := map[string]json2.Any{}
+			if cb := fields['control_image_b64'] {
+				root_map['control_image_b64'] = json2.Any(cb)
+			}
+			cns = parse_json_controlnet_units_with_top_level(json2.decode[json2.Any](s)!, root_map)!
+		}
+	}
+	eopts := parse_multipart_edit_options(fields, mask_b64.trim_space().len > 0)!
+	resize_mode := if s := fields['resize_mode'] {
+		diffusion.parse_edit_resize_mode(s)!
+	} else {
+		diffusion.EditResizeMode.pad
+	}
+	mut stages := []diffusion.WorkflowStage{}
+	if s := fields['stages'] {
+		if s.len > 0 {
+			stages = parse_json_stages(json2.decode[json2.Any](s)!, w, h, steps, cfg_sc)!
+		}
+	}
+	defaults := get_image_runtime_options()
+	return diffusion.ImageEditRequest{
+		base:                     diffusion.ImageGenRequest{
+			model:                  fields['model'] or { '' }
+			prompt:                 fields['prompt'] or { '' }
+			negative_prompt:        fields['negative_prompt'] or { '' }
+			n:                      if s := fields['n'] { s.int() } else { 1 }
+			width:                  w
+			height:                 h
+			steps:                  steps
+			cfg_scale:              cfg_sc
+			sampler:                sampler
+			scheduler:              sched
+			seed:                   if s := fields['seed'] { s.i64() } else { i64(-1) }
+			output_format:          fmt
+			output_compression:     90
+			background:             bg
+			response_format:        fields['response_format'] or { 'b64_json' }
+			loras:                  loras
+			embeddings:             embs
+			controlnets:            cns
+			stages:                 stages
+			preset:                 fields['preset'] or { '' }
+			return_control_preview: (fields['return_control_preview'] or { '' }) == 'true'
+			guidance_mode:          if s := fields['guidance_mode'] {
+				diffusion.parse_guidance_mode(s)!
+			} else {
+				defaults.guidance_mode
+			}
+			rescale_phi:            if s := fields['rescale_phi'] {
+				f32(s.f64())
+			} else {
+				defaults.rescale_phi
+			}
+			clip_skip:              if s := fields['clip_skip'] {
+				s.int()
+			} else {
+				defaults.clip_skip
+			}
+			enforce_zero_snr:       if s := fields['enforce_zero_snr'] {
+				s == 'true'
+			} else {
+				defaults.enforce_zero_snr
+			}
+			edm_precond:            if s := fields['edm_precond'] {
+				s == 'true'
+			} else {
+				defaults.edm_precond
+			}
+			cache_mode:             if s := fields['cache_mode'] {
+				diffusion.parse_step_cache_mode(s)!
+			} else {
+				defaults.cache_mode
+			}
+			attn_backend:           if s := fields['attn_backend'] {
+				diffusion.parse_attention_backend(s)!
+			} else {
+				defaults.attn_backend
+			}
+			use_hadamard:           if s := fields['use_hadamard'] {
+				s == 'true'
+			} else {
+				defaults.use_hadamard
+			}
+			quant_mode:             fields['quant_mode'] or { defaults.quant_mode }
+		}
+		image_b64:                image_b64
+		mask_b64:                 mask_b64
+		strength:                 eopts.strength
+		mask_feather:             eopts.mask_feather
+		mask_expand:              eopts.mask_expand
+		invert_mask:              eopts.invert_mask
+		inpaint_fill:             eopts.inpaint_fill
+		inpaint_full_res:         eopts.inpaint_full_res
+		inpaint_full_res_padding: eopts.inpaint_full_res_padding
+		resize_mode:              resize_mode
+	}
+}
+
+fn format_image_gen_result_json(res diffusion.ImageGenResult) string {
+	mut data_items := []string{cap: res.images.len}
+	for img in res.images {
+		if res.plan.response_format == 'url' {
+			data_uri := diffusion.encode_data_uri(img.data, img.mime_type)
+			data_items << '{"url":${jstr(data_uri)},"mime_type":${jstr(img.mime_type)},"width":${img.width},"height":${img.height},"channels":${img.channels},"seed":${img.seed}}'
+		} else if res.plan.response_format == 'data_uri' {
+			b64 := base64.encode(img.data)
+			data_uri := 'data:${img.mime_type};base64,${b64}'
+			data_items << '{"b64_json":${jstr(b64)},"mime_type":${jstr(img.mime_type)},"width":${img.width},"height":${img.height},"channels":${img.channels},"seed":${img.seed},"url":${jstr(data_uri)}}'
+		} else {
+			b64 := base64.encode(img.data)
+			data_items << '{"b64_json":${jstr(b64)},"mime_type":${jstr(img.mime_type)},"width":${img.width},"height":${img.height},"channels":${img.channels},"seed":${img.seed}}'
+		}
+	}
+	mut prev_items := []string{cap: res.control_previews.len}
+	for pv in res.control_previews {
+		prev_items << '{"b64_json":${jstr(base64.encode(pv.data))},"mime_type":${jstr(pv.mime_type)},"width":${pv.width},"height":${pv.height}}'
+	}
+	return '{"created":${time.now().unix()},"model":${jstr(res.model)},"arch":${jstr(res.arch.str())},"seed":${res.seed},"steps_completed":${res.steps_completed},"duration_ms":${res.duration_ms:.2f},"stateless":true,"data":[${data_items.join(',')}],"control_previews":[${prev_items.join(',')}]}'
+}
+
+fn parse_a1111_controlnets(m map[string]json2.Any) ![]diffusion.ControlNetUnit {
+	mut out := []diffusion.ControlNetUnit{}
+	aos := m['alwayson_scripts'] or { return out }
+	if aos !is map[string]json2.Any {
+		return out
+	}
+	cn_obj := aos.as_map()['controlnet'] or { return out }
+	if cn_obj !is map[string]json2.Any {
+		return out
+	}
+	args_any := cn_obj.as_map()['args'] or { return out }
+	if args_any !is []json2.Any {
+		return out
+	}
+	for item in args_any.as_array() {
+		if item !is map[string]json2.Any {
+			continue
+		}
+		am := item.as_map()
+		if en := am['enabled'] {
+			if !en.bool() {
+				continue
+			}
+		}
+		img_b64 := if v := am['input_image'] {
+			v.str()
+		} else if v := am['image'] {
+			v.str()
+		} else {
+			''
+		}
+		if img_b64.len == 0 {
+			continue
+		}
+		pre_str := if v := am['module'] { v.str() } else { 'none' }
+		pre := diffusion.parse_preprocessor_kind(pre_str)!
+		model_name := if v := am['model'] { v.str() } else { 'default' }
+		mode_str := if v := am['control_mode'] { v.str() } else { 'balanced' }
+		cmode := diffusion.parse_control_mode(mode_str) or { diffusion.ControlMode.balanced }
+		out << diffusion.ControlNetUnit{
+			model:          model_name
+			image_b64:      img_b64
+			preprocessor:   pre
+			weight:         if v := am['weight'] { f32(v.f64()) } else { f32(1.0) }
+			guidance_start: if v := am['guidance_start'] { f32(v.f64()) } else { f32(0.0) }
+			guidance_end:   if v := am['guidance_end'] { f32(v.f64()) } else { f32(1.0) }
+			control_mode:   cmode
+			low_thresh:     if v := am['threshold_a'] {
+				t := f32(v.f64())
+				if t > 1.0 { t / 255.0 } else { t }
+			} else {
+				f32(0.1)
+			}
+			high_thresh:    if v := am['threshold_b'] {
+				t := f32(v.f64())
+				if t > 1.0 { t / 255.0 } else { t }
+			} else {
+				f32(0.25)
+			}
+		}
+	}
+	return out
+}
+
+fn parse_a1111_base_request(m map[string]json2.Any) !diffusion.ImageGenRequest {
+	mut model_name := ''
+	if ov := m['override_settings'] {
+		if ov is map[string]json2.Any {
+			if ckpt := ov.as_map()['sd_model_checkpoint'] {
+				model_name = ckpt.str()
+			}
+		}
+	}
+	if model_name.len == 0 {
+		if mv := m['model'] {
+			model_name = mv.str()
+		}
+	}
+	defs := resolve_request_image_defaults(model_name)
+	w := if v := m['width'] {
+		if v is json2.Null { defs.width } else { v.int() }
+	} else {
+		defs.width
+	}
+	h := if v := m['height'] {
+		if v is json2.Null { defs.height } else { v.int() }
+	} else {
+		defs.height
+	}
+	if w < 16 || w > 8192 || h < 16 || h > 8192 {
+		return error('width/height must be in [16, 8192], got ${w}x${h}')
+	}
+	if i64(w) * i64(h) > i64(4096 * 4096) {
+		return error('image dimensions ${w}x${h} exceed max pixel budget')
+	}
+	steps := if v := m['steps'] {
+		if v is json2.Null { defs.steps } else { v.int() }
+	} else {
+		defs.steps
+	}
+	if steps < 1 || steps > 200 {
+		return error('steps must be in [1, 200], got ${steps}')
+	}
+	cfg_sc := if v := m['cfg_scale'] {
+		if v is json2.Null { defs.cfg_scale } else { f32(v.f64()) }
+	} else {
+		defs.cfg_scale
+	}
+	if math.is_nan(f64(cfg_sc)) || math.is_inf(f64(cfg_sc), 0) || cfg_sc < 0.0 || cfg_sc > 50.0 {
+		return error('cfg_scale must be finite in [0.0, 50.0], got ${cfg_sc}')
+	}
+	sampler := if v := m['sampler_name'] {
+		parse_a1111_sampler_name(v.str())
+	} else if v := m['sampler_index'] {
+		parse_a1111_sampler_name(v.str())
+	} else {
+		defs.sampler
+	}
+	mut sched_omitted := true
+	sched_raw := if v := m['scheduler'] {
+		if v is json2.Null {
+			defs.scheduler
+		} else {
+			sched_omitted = false
+			diffusion.parse_scheduler_kind(v.str()) or { defs.scheduler }
+		}
+	} else {
+		defs.scheduler
+	}
+	sched := couple_sampler_scheduler(sampler, sched_omitted, sched_raw, defs)
+	batch_size := if v := m['batch_size'] { v.int() } else { 1 }
+	if batch_size < 1 || batch_size > 16 {
+		return error('batch_size must be in [1, 16], got ${batch_size}')
+	}
+	cns := parse_a1111_controlnets(m)!
+	adv := parse_image_advanced_params(m)!
+	mut stages := []diffusion.WorkflowStage{}
+	enable_hr := if v := m['enable_hr'] { v.bool() } else { false }
+	if enable_hr {
+		hr_scale := if v := m['hr_scale'] { f32(v.f64()) } else { f32(1.5) }
+		if math.is_nan(f64(hr_scale)) || math.is_inf(f64(hr_scale), 0) || hr_scale <= 0.0
+			|| hr_scale > 8.0
+		{
+			return error('hr_scale must be finite in (0.0, 8.0], got ${hr_scale}')
+		}
+		hr_w := i64(f64(w) * f64(hr_scale))
+		hr_h := i64(f64(h) * f64(hr_scale))
+		if hr_w < 16 || hr_h < 16 || hr_w > 8192 || hr_h > 8192 || hr_w * hr_h > i64(4096 * 4096) {
+			return error('hires target dimensions ${hr_w}x${hr_h} out of bounds')
+		}
+		hr_steps := if v := m['hr_second_pass_steps'] { v.int() } else { 6 }
+		if hr_steps < 0 || hr_steps > 200 {
+			return error('hr_second_pass_steps must be in [0, 200], got ${hr_steps}')
+		}
+		hr_denoise := if v := m['denoising_strength'] { f32(v.f64()) } else { f32(0.45) }
+		if math.is_nan(f64(hr_denoise)) || math.is_inf(f64(hr_denoise), 0) || hr_denoise <= 0.0
+			|| hr_denoise > 1.0
+		{
+			return error('denoising_strength must be finite in (0.0, 1.0], got ${hr_denoise}')
+		}
+		stages << diffusion.WorkflowStage{
+			kind:           .txt2img
+			width:          w
+			height:         h
+			steps:          steps
+			cfg_scale:      cfg_sc
+			denoise:        1.0
+			sampler:        sampler
+			scheduler:      sched
+			upscale_factor: 1.0
+			controlnets:    cns
+		}
+		stages << diffusion.WorkflowStage{
+			kind:           .hires_refine
+			width:          int(hr_w)
+			height:         int(hr_h)
+			steps:          if hr_steps > 0 { hr_steps } else { 6 }
+			cfg_scale:      cfg_sc
+			denoise:        hr_denoise
+			sampler:        sampler
+			scheduler:      sched
+			upscale_factor: hr_scale
+		}
+	}
+	return apply_wave_params_to_gen_req(diffusion.ImageGenRequest{
+		model:               model_name
+		prompt:              if v := m['prompt'] { v.str() } else { '' }
+		negative_prompt:     if v := m['negative_prompt'] { v.str() } else { '' }
+		n:                   if batch_size > 0 { batch_size } else { 1 }
+		width:               w
+		height:              h
+		steps:               steps
+		cfg_scale:           cfg_sc
+		sampler:             sampler
+		scheduler:           sched
+		seed:                if v := m['seed'] { v.i64() } else { i64(-1) }
+		output_format:       .png
+		controlnets:         cns
+		t2i_adapters:        adv.t2i_adapters
+		ip_adapters:         adv.ip_adapters
+		control_lora:        adv.control_lora
+		stages:              stages
+		guidance_mode:       adv.guidance_mode
+		rescale_phi:         adv.rescale_phi
+		zero_init_steps:     adv.zero_init_steps
+		apg_momentum:        adv.apg_momentum
+		apg_norm_threshold:  adv.apg_norm_threshold
+		apg_parallel_weight: adv.apg_parallel_weight
+		pag_scale:           adv.pag_scale
+		nag_scale:           adv.nag_scale
+		nag_tau:             adv.nag_tau
+		nag_alpha:           adv.nag_alpha
+		clip_skip:           adv.clip_skip
+		enforce_zero_snr:    adv.enforce_zero_snr
+		edm_precond:         adv.edm_precond
+		cache_mode:          adv.cache_mode
+		cache_thresh:        adv.cache_thresh
+		cache_order:         adv.cache_order
+		cache_interval:      adv.cache_interval
+		attn_backend:        adv.attn_backend
+		use_hadamard:        adv.use_hadamard
+		quant_mode:          adv.quant_mode
+	}, m)
+}
+
+fn (mut h Handler) handle_image_gen_v1(req http.Request) http.Response {
+	if req.method != .post {
+		return image_err_resp(.method_not_allowed, 'POST required on /v1/images/generations', 'method_not_allowed')
+	}
+	m := decode_json_object(req.data) or {
+		return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+	}
+	accept_hdr := (req.header.get(.accept) or { '' }).to_lower()
+	gen_req := parse_openai_image_gen_request(m, accept_hdr) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_image_request')
+	}
+	if gen_req.rescale_phi != 0.0 {
+		plan := diffusion.build_workflow_plan(gen_req, .qwen_image_21) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_image_request')
+		}
+		_ = plan.with_rescale_phi(gen_req.rescale_phi) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_rescale_phi')
+		}
+	}
+	entry_epoch := get_image_interrupt_epoch()
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	if get_image_interrupt_epoch() != entry_epoch {
+		st.mu.unlock()
+		return image_err_resp(.conflict, 'image generation cancelled', 'image_generation_cancelled')
+	}
+	if !st.enabled || st.engine == unsafe { nil } {
+		st.mu.unlock()
+		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+	}
+	timeout_ms := get_image_gen_timeout_ms()
+	begin_image_gen_watchdog(timeout_ms)
+	res := st.engine.generate(gen_req) or {
+		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
+		update_image_health_snapshot_locked(st)
+		st.mu.unlock()
+		if timed_out {
+			return image_err_resp(.request_timeout, 'Image generation exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+		}
+		if cancelled {
+			return image_err_resp(.conflict, err.msg(), 'image_generation_cancelled')
+		}
+		return image_err_resp(.bad_request, err.msg(), 'image_generation_failed')
+	}
+	timed_out, _ := end_image_gen_watchdog(false, '')
+	update_image_health_snapshot_locked(st)
+	st.mu.unlock()
+	if timed_out {
+		return image_err_resp(.request_timeout, 'Image generation exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+	}
+	if req_accepts_image(req) && res.images.len > 0 {
+		return image_binary_resp(res.images[0])
+	}
+	return image_json_resp(.ok, format_image_gen_result_json(res))
+}
+
+fn (mut h Handler) handle_image_edit_v1(req http.Request) http.Response {
+	if req.method != .post {
+		return image_err_resp(.method_not_allowed, 'POST required on /v1/images/edits', 'method_not_allowed')
+	}
+	ct := (req.header.get(.content_type) or { '' }).trim_space()
+	accept_hdr := (req.header.get(.accept) or { '' }).to_lower()
+	edit_req := if ct.to_lower().contains('multipart/form-data') {
+		parse_multipart_edit_request(req, ct, accept_hdr) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_multipart_request')
+		}
+	} else {
+		m := decode_json_object(req.data) or {
+			return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
+		base := parse_openai_image_gen_request(m, accept_hdr) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_image_request')
+		}
+		img_b64 := if v := m['image_b64'] {
+			v.str()
+		} else if v := m['image'] {
+			v.str()
+		} else {
+			''
+		}
+		mask_b64 := if v := m['mask_b64'] {
+			v.str()
+		} else if v := m['mask'] {
+			v.str()
+		} else {
+			''
+		}
+		eopts := parse_json_edit_options(m, mask_b64.trim_space().len > 0, false) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
+		}
+		resize_mode := parse_json_edit_resize_mode(m) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
+		}
+		ref_imgs := parse_json_reference_images_b64(m) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
+		}
+		eff_base, eff_refs := attach_edit_reference_images(base, ref_imgs)
+		apply_wave_opts_to_edit_req(diffusion.ImageEditRequest{
+			base:                     eff_base
+			image_b64:                img_b64
+			mask_b64:                 mask_b64
+			strength:                 eopts.strength
+			mask_feather:             eopts.mask_feather
+			mask_expand:              eopts.mask_expand
+			invert_mask:              eopts.invert_mask
+			inpaint_fill:             eopts.inpaint_fill
+			inpaint_full_res:         eopts.inpaint_full_res
+			inpaint_full_res_padding: eopts.inpaint_full_res_padding
+			resize_mode:              resize_mode
+			reference_images_b64:     eff_refs
+		}, m) or {
+			return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
+		}
+	}
+	entry_epoch := get_image_interrupt_epoch()
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	if get_image_interrupt_epoch() != entry_epoch {
+		st.mu.unlock()
+		return image_err_resp(.conflict, 'image generation cancelled', 'image_generation_cancelled')
+	}
+	if !st.enabled || st.engine == unsafe { nil } {
+		st.mu.unlock()
+		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+	}
+	timeout_ms := get_image_gen_timeout_ms()
+	begin_image_gen_watchdog(timeout_ms)
+	res := st.engine.edit(edit_req) or {
+		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
+		update_image_health_snapshot_locked(st)
+		st.mu.unlock()
+		if timed_out {
+			return image_err_resp(.request_timeout, 'Image edit exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+		}
+		if cancelled {
+			return image_err_resp(.conflict, err.msg(), 'image_generation_cancelled')
+		}
+		return image_err_resp(.bad_request, err.msg(), 'image_edit_failed')
+	}
+	timed_out, _ := end_image_gen_watchdog(false, '')
+	update_image_health_snapshot_locked(st)
+	st.mu.unlock()
+	if timed_out {
+		return image_err_resp(.request_timeout, 'Image edit exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+	}
+	if req_accepts_image(req) && res.images.len > 0 {
+		return image_binary_resp(res.images[0])
+	}
+	return image_json_resp(.ok, format_image_gen_result_json(res))
+}
+
+fn (mut h Handler) handle_sdapi_txt2img(req http.Request) http.Response {
+	if req.method != .post {
+		return image_err_resp(.method_not_allowed, 'POST required on /sdapi/v1/txt2img', 'method_not_allowed')
+	}
+	m := decode_json_object(req.data) or {
+		return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+	}
+	gen_req := parse_a1111_base_request(m) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_sdapi_request')
+	}
+	entry_epoch := get_image_interrupt_epoch()
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	if get_image_interrupt_epoch() != entry_epoch {
+		st.mu.unlock()
+		return image_err_resp(.conflict, 'image generation cancelled', 'image_generation_cancelled')
+	}
+	if !st.enabled || st.engine == unsafe { nil } {
+		st.mu.unlock()
+		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+	}
+	timeout_ms := get_image_gen_timeout_ms()
+	begin_image_gen_watchdog(timeout_ms)
+	res := st.engine.generate(gen_req) or {
+		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
+		update_image_health_snapshot_locked(st)
+		st.mu.unlock()
+		if timed_out {
+			return image_err_resp(.request_timeout, 'Image generation exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+		}
+		if cancelled {
+			return image_err_resp(.conflict, err.msg(), 'image_generation_cancelled')
+		}
+		return image_err_resp(.bad_request, err.msg(), 'sdapi_txt2img_failed')
+	}
+	timed_out, _ := end_image_gen_watchdog(false, '')
+	update_image_health_snapshot_locked(st)
+	st.mu.unlock()
+	if timed_out {
+		return image_err_resp(.request_timeout, 'Image generation exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+	}
+	mut imgs := []string{cap: res.images.len}
+	for im in res.images {
+		imgs << jstr(base64.encode(im.data))
+	}
+	params := format_sdapi_sanitized_params_json(gen_req, false, 1.0, false)
+	info := '{"model":${jstr(res.model)},"arch":${jstr(res.arch.str())},"seed":${res.seed},"steps":${res.steps_completed},"stateless":true}'
+	return image_json_resp(.ok, '{"images":[${imgs.join(',')}],"parameters":${params},"info":${jstr(info)}}')
+}
+
+fn (mut h Handler) handle_sdapi_img2img(req http.Request) http.Response {
+	if req.method != .post {
+		return image_err_resp(.method_not_allowed, 'POST required on /sdapi/v1/img2img', 'method_not_allowed')
+	}
+	m := decode_json_object(req.data) or {
+		return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+	}
+	base := parse_a1111_base_request(m) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_sdapi_request')
+	}
+	mut init_b64 := ''
+	if imgs_any := m['init_images'] {
+		if imgs_any is []json2.Any {
+			arr := imgs_any.as_array()
+			if arr.len > 0 {
+				init_b64 = arr[0].str()
+			}
+		}
+	}
+	if init_b64.len == 0 {
+		return image_err_resp(.bad_request, 'init_images requires at least one image', 'invalid_sdapi_request')
+	}
+	mask_b64 := if v := m['mask'] { v.str() } else { '' }
+	eopts := parse_json_edit_options(m, mask_b64.trim_space().len > 0, true) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
+	}
+	resize_mode := parse_json_edit_resize_mode(m) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
+	}
+	ref_imgs := parse_json_reference_images_b64(m) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
+	}
+	eff_base, eff_refs := attach_edit_reference_images(base, ref_imgs)
+	edit_req := apply_wave_opts_to_edit_req(diffusion.ImageEditRequest{
+		base:                     eff_base
+		image_b64:                init_b64
+		mask_b64:                 mask_b64
+		strength:                 eopts.strength
+		mask_feather:             eopts.mask_feather
+		mask_expand:              eopts.mask_expand
+		invert_mask:              eopts.invert_mask
+		inpaint_fill:             eopts.inpaint_fill
+		inpaint_full_res:         eopts.inpaint_full_res
+		inpaint_full_res_padding: eopts.inpaint_full_res_padding
+		resize_mode:              resize_mode
+		reference_images_b64:     eff_refs
+	}, m) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_edit_options')
+	}
+	entry_epoch := get_image_interrupt_epoch()
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	if get_image_interrupt_epoch() != entry_epoch {
+		st.mu.unlock()
+		return image_err_resp(.conflict, 'image generation cancelled', 'image_generation_cancelled')
+	}
+	if !st.enabled || st.engine == unsafe { nil } {
+		st.mu.unlock()
+		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+	}
+	timeout_ms := get_image_gen_timeout_ms()
+	begin_image_gen_watchdog(timeout_ms)
+	res := st.engine.edit(edit_req) or {
+		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
+		update_image_health_snapshot_locked(st)
+		st.mu.unlock()
+		if timed_out {
+			return image_err_resp(.request_timeout, 'Image edit exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+		}
+		if cancelled {
+			return image_err_resp(.conflict, err.msg(), 'image_generation_cancelled')
+		}
+		return image_err_resp(.bad_request, err.msg(), 'sdapi_img2img_failed')
+	}
+	timed_out, _ := end_image_gen_watchdog(false, '')
+	update_image_health_snapshot_locked(st)
+	st.mu.unlock()
+	if timed_out {
+		return image_err_resp(.request_timeout, 'Image edit exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+	}
+	mut imgs := []string{cap: res.images.len}
+	for im in res.images {
+		imgs << jstr(base64.encode(im.data))
+	}
+	params := format_sdapi_sanitized_params_json(base, true, edit_req.strength, edit_req.mask_b64.len > 0)
+	info := '{"model":${jstr(res.model)},"arch":${jstr(res.arch.str())},"seed":${res.seed},"steps":${res.steps_completed},"stateless":true}'
+	return image_json_resp(.ok, '{"images":[${imgs.join(',')}],"parameters":${params},"info":${jstr(info)}}')
+}
+
+fn (mut h Handler) handle_image_catalog(req http.Request, path string) http.Response {
+	if req.method != .get {
+		return image_err_resp(.method_not_allowed, 'GET required on ${path}', 'method_not_allowed')
+	}
+	snap := read_image_catalog_snapshot()
+	if !snap.enabled {
+		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+	}
+	return match path {
+		'/v1/image/models' { image_json_resp(.ok, snap.models_json) }
+		'/v1/image/loras' { image_json_resp(.ok, snap.loras_json) }
+		'/v1/image/embeddings' { image_json_resp(.ok, snap.embeddings_json) }
+		'/v1/image/controlnets' { image_json_resp(.ok, snap.controlnets_json) }
+		'/v1/image/preprocessors' { image_json_resp(.ok, snap.preprocessors_json) }
+		'/v1/image/samplers' { image_json_resp(.ok, snap.samplers_json) }
+		'/v1/image/presets' { image_json_resp(.ok, snap.presets_json) }
+		else { image_err_resp(.not_found, 'Unknown image catalog endpoint ${path}', 'not_found') }
+	}
+}
+
+fn (mut h Handler) handle_image_preprocess(req http.Request) http.Response {
+	if req.method != .post {
+		return image_err_resp(.method_not_allowed, 'POST required on /v1/image/preprocess', 'method_not_allowed')
+	}
+	m := decode_json_object(req.data) or {
+		return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+	}
+	img_b64 := if v := m['image_b64'] {
+		v.str()
+	} else if v := m['image'] {
+		v.str()
+	} else {
+		''
+	}
+	pre_str := if v := m['preprocessor'] {
+		v.str()
+	} else if v := m['kind'] {
+		v.str()
+	} else {
+		'none'
+	}
+	pre_lower := pre_str.trim_space().to_lower()
+	if pre_lower == 'palette' || pre_lower == 'patch_shuffle' {
+		return h.handle_image_preprocess_extra(pre_lower, img_b64, m)
+	}
+	kind := diffusion.parse_preprocessor_kind(pre_str) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_preprocessor')
+	}
+	low_thresh, high_thresh := parse_preprocess_thresholds(m) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_thresholds')
+	}
+	thr_u8 := parse_preprocess_threshold_u8(m) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_threshold')
+	}
+	dilate_radius := parse_opt_int(m, 'dilate_radius', 1) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_preproc_param')
+	}
+	blur_radius := parse_opt_int(m, 'blur_radius', 2) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_preproc_param')
+	}
+	gain := parse_opt_f32(m, 'gain', f32(1.0)) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_preproc_param')
+	}
+	normal_strength := parse_opt_f32(m, 'normal_strength', f32(1.0)) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_preproc_param')
+	}
+	mlsd_grad_thresh := parse_opt_f32(m, 'mlsd_grad_thresh', f32(0.08)) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_preproc_param')
+	}
+	mlsd_min_len := parse_opt_f32(m, 'mlsd_min_len', f32(10.0)) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_preproc_param')
+	}
+	mlsd_angle_tol := parse_opt_f32(m, 'mlsd_angle_tol', f32(22.5)) or {
+		return image_err_resp(.bad_request, err.msg(), 'invalid_preproc_param')
+	}
+	if dilate_radius < 0 || dilate_radius > 32 || blur_radius < 0 || blur_radius > 64 {
+		return image_err_resp(.bad_request, 'dilate_radius must be in [0, 32] and blur_radius in [0, 64]', 'invalid_preproc_param')
+	}
+	if gain <= 0.0 || gain > 16.0 || normal_strength <= 0.0 || normal_strength > 16.0 {
+		return image_err_resp(.bad_request, 'gain and normal_strength must be finite in (0.0, 16.0]', 'invalid_preproc_param')
+	}
+	if mlsd_grad_thresh <= 0.0 || mlsd_grad_thresh > 1.0 || mlsd_min_len < 1.0
+		|| mlsd_min_len > 4096.0 || mlsd_angle_tol <= 0.0 || mlsd_angle_tol > 90.0
+	{
+		return image_err_resp(.bad_request, 'mlsd parameters out of valid finite range', 'invalid_preproc_param')
+	}
+	params := diffusion.PreprocParams{
+		invert:            if v := m['invert'] { v.bool() } else { false }
+		dilate_radius:     dilate_radius
+		threshold:         thr_u8
+		low_thresh:        low_thresh
+		high_thresh:       high_thresh
+		gain:              gain
+		blur_radius:       blur_radius
+		normal_from_depth: if v := m['normal_from_depth'] { v.bool() } else { false }
+		normal_strength:   normal_strength
+		normal_sobel:      if v := m['normal_sobel'] { v.bool() } else { false }
+		mlsd_grad_thresh:  mlsd_grad_thresh
+		mlsd_min_len:      mlsd_min_len
+		mlsd_angle_tol:    mlsd_angle_tol
+	}
+	entry_epoch := get_image_interrupt_epoch()
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	if get_image_interrupt_epoch() != entry_epoch {
+		st.mu.unlock()
+		return image_err_resp(.conflict, 'image generation cancelled', 'image_generation_cancelled')
+	}
+	if !st.enabled || st.engine == unsafe { nil } {
+		st.mu.unlock()
+		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+	}
+	enc := st.engine.preprocess_image(img_b64, kind, params) or {
+		update_image_health_snapshot_locked(st)
+		st.mu.unlock()
+		return image_err_resp(.bad_request, err.msg(), 'preprocess_failed')
+	}
+	update_image_health_snapshot_locked(st)
+	st.mu.unlock()
+	return image_json_resp(.ok, '{"image_b64":${jstr(base64.encode(enc.data))},"mime_type":${jstr(enc.mime_type)},"width":${enc.width},"height":${enc.height},"stateless":true}')
+}
+
+fn (mut h Handler) handle_image_control(req http.Request, path string) http.Response {
+	if req.method != .post {
+		return image_err_resp(.method_not_allowed, 'POST required on ${path}', 'method_not_allowed')
+	}
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	defer {
+		st.mu.unlock()
+	}
+	if !st.enabled || st.engine == unsafe { nil } {
+		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+	}
+	match path {
+		'/v1/image/models/load' {
+			m := decode_json_object(req.data) or {
+				return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+			}
+			model_name := (m['model'] or { return image_err_resp(.bad_request, 'Missing model field', 'missing_model') }).str()
+			ms := st.engine.load_model(model_name) or {
+				update_image_health_snapshot_locked(st)
+				update_image_catalog_snapshot_locked(st)
+				return image_err_resp(.bad_request, err.msg(), 'model_load_failed')
+			}
+			update_image_health_snapshot_locked(st)
+			update_image_catalog_snapshot_locked(st)
+			return image_json_resp(.ok, '{"name":${jstr(ms.name)},"active_model":${jstr(ms.name)},"arch":${jstr(ms.arch)},"loaded":${ms.loaded},"residency_mode":${jstr(ms.residency_mode)},"reused_components":${ms.reused_components},"loaded_components":${ms.loaded_components},"evicted_components":${ms.evicted_components},"resident_bytes":${ms.resident_bytes},"epoch":${ms.epoch}}')
+		}
+		'/v1/image/models/unload' {
+			mut model_name := ''
+			if req.data.trim_space().len > 0 {
+				m := decode_json_object(req.data) or {
+					return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+				}
+				model_name = if v := m['model'] { v.str() } else { '' }
+			}
+			st.engine.unload_model(model_name) or {
+				update_image_health_snapshot_locked(st)
+				update_image_catalog_snapshot_locked(st)
+				return image_err_resp(.bad_request, err.msg(), 'model_unload_failed')
+			}
+			update_image_health_snapshot_locked(st)
+			update_image_catalog_snapshot_locked(st)
+			return image_json_resp(.ok, '{"ok":true,"unloaded":${jstr(model_name)}}')
+		}
+		'/v1/image/refresh' {
+			st.engine.evict_idle_gpu_adapters()
+			rep := st.engine.refresh_assets() or {
+				update_image_health_snapshot_locked(st)
+				update_image_catalog_snapshot_locked(st)
+				return image_err_resp(.internal_server_error, err.msg(), 'refresh_failed')
+			}
+			sync_image_pipeline_registry_locked(mut st)
+			update_image_health_snapshot_locked(st)
+			update_image_catalog_snapshot_locked(st)
+			mut err_json := []string{cap: rep.errors.len}
+			for e in rep.errors {
+				err_json << jstr(e)
+			}
+			return image_json_resp(.ok, '{"models_count":${rep.models_count},"loras_count":${rep.loras_count},"embeddings_count":${rep.embeddings_count},"controlnets_count":${rep.controlnets_count},"residency_changed":${rep.residency_changed},"embeddings_updated":${rep.embeddings_updated},"errors":[${err_json.join(',')}]}')
+		}
+		else {
+			return image_err_resp(.not_found, 'Unknown image control endpoint ${path}', 'not_found')
+		}
+	}
+}
+
+pub fn (mut h Handler) try_handle_image_route(req http.Request, path string, query map[string]string) ?http.Response {
+	match path {
+		'/v1/images/generations' {
+			if image_engine_is_active() {
+				return h.handle_image_gen_v1(req)
+			}
+			return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+		}
+		'/v1/images/edits' {
+			ct := (req.header.get(.content_type) or { '' }).to_lower()
+			if image_engine_is_active() || ct.contains('multipart/form-data') {
+				return h.handle_image_edit_v1(req)
+			}
+			return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+		}
+		'/sdapi/v1/txt2img' {
+			return h.handle_sdapi_txt2img(req)
+		}
+		'/sdapi/v1/img2img' {
+			return h.handle_sdapi_img2img(req)
+		}
+		'/sdapi/v1/options' {
+			return h.handle_sdapi_options(req)
+		}
+		'/sdapi/v1/progress' {
+			return h.handle_sdapi_progress(req)
+		}
+		'/sdapi/v1/interrupt' {
+			return h.handle_sdapi_interrupt(req)
+		}
+		'/sdapi/v1/extra-networks' {
+			return h.handle_sdapi_extra_networks(req)
+		}
+		'/v1/image/assets' {
+			return h.handle_image_assets(req, query)
+		}
+		'/v1/image/assets/upload' {
+			return h.handle_image_asset_upload(req, query)
+		}
+		'/v1/image/models', '/v1/image/loras', '/v1/image/embeddings', '/v1/image/controlnets',
+		'/v1/image/preprocessors', '/v1/image/samplers', '/v1/image/presets' {
+			return h.handle_image_catalog(req, path)
+		}
+		'/v1/image/preprocess' {
+			return h.handle_image_preprocess(req)
+		}
+		'/v1/image/postprocess' {
+			return h.handle_image_postprocess(req)
+		}
+		'/v1/image/ops' {
+			return h.handle_image_ops_route(req)
+		}
+		'/v1/image/loopback' {
+			return h.handle_image_loopback(req)
+		}
+		'/v1/image/tokenize' {
+			return h.handle_image_tokenize(req)
+		}
+		'/v1/image/prompt-assist/status' {
+			return h.handle_image_prompt_assist_status(req)
+		}
+		'/v1/image/prompt-assist' {
+			return h.handle_image_prompt_assist(req)
+		}
+		'/v1/image/models/load', '/v1/image/models/unload', '/v1/image/refresh' {
+			return h.handle_image_control(req, path)
+		}
+		else {
+			return none
+		}
+	}
+}

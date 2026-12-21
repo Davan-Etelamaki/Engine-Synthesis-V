@@ -1,3 +1,6 @@
+// Scope: GPU budget ledger leases, scratch pools, zero-copy views, DST oracle, and SPLADE pooling.
+// Targets: OFD orphan reclaim, 32-bucket scratch, JSON degeneration caps, prefix arena rollback, and Aho-Corasick.
+// Invariants: clean detection of all six broadcast violations and leftmost-longest generational cache safety.
 module main
 
 import cognition

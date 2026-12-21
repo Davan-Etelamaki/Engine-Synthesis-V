@@ -205,9 +205,12 @@ pub fn pretokenize_unicode_marks(text string) []string {
 // is_ascii_only returns true iff every byte in s is < 0x80 (zero allocations).
 @[inline]
 pub fn is_ascii_only(s string) bool {
-	for i := 0; i < s.len; i++ {
-		if s[i] >= 0x80 {
-			return false
+	unsafe {
+		ptr := s.str
+		for i := 0; i < s.len; i++ {
+			if ptr[i] >= 0x80 {
+				return false
+			}
 		}
 	}
 	return true
@@ -493,71 +496,6 @@ fn trim_leading_unicode_ws_byte_offset(s string, start int) int {
 	return start + trimmed_prefix.len
 }
 
-// split_with_added_tokens splits `text` around `added` using leftmost-longest matching
-// and applies `lstrip` (trim trailing Unicode ws before match) and `rstrip` (trim leading Unicode ws after match).
-pub fn split_with_added_tokens(text string, added []AddedTokenSpec) []SplitAddedSegment {
-	if text.len == 0 {
-		return []SplitAddedSegment{}
-	}
-	if added.len == 0 {
-		return [SplitAddedSegment{
-			text:     text
-			is_added: false
-		}]
-	}
-	mut sorted := added.clone()
-	sorted.sort(a.content.len > b.content.len)
-
-	mut out := []SplitAddedSegment{}
-	mut seg_start := 0
-	mut pos := 0
-	for pos < text.len {
-		mut matched_idx := -1
-		for idx, tok in sorted {
-			if tok.content.len == 0 || pos + tok.content.len > text.len {
-				continue
-			}
-			if text[pos..pos + tok.content.len] == tok.content {
-				matched_idx = idx
-				break
-			}
-		}
-		if matched_idx < 0 {
-			pos++
-			continue
-		}
-		tok := sorted[matched_idx]
-		mut prefix := text[seg_start..pos]
-		if tok.lstrip {
-			prefix = trim_trailing_unicode_ws(prefix)
-		}
-		if prefix.len > 0 {
-			out << SplitAddedSegment{
-				text:     prefix
-				is_added: false
-			}
-		}
-		out << SplitAddedSegment{
-			text:     tok.content
-			is_added: true
-			token_id: tok.id
-		}
-		mut next_pos := pos + tok.content.len
-		if tok.rstrip {
-			next_pos = trim_leading_unicode_ws_byte_offset(text, next_pos)
-		}
-		pos = next_pos
-		seg_start = next_pos
-	}
-	if seg_start < text.len {
-		out << SplitAddedSegment{
-			text:     text[seg_start..]
-			is_added: false
-		}
-	}
-	return out
-}
-
 // ============================================================================
 // Two-Level PairRankTable (Dense Prefix Grid + 63-Bit Flat Open-Addressed Table)
 // ============================================================================
@@ -583,10 +521,12 @@ pub mut:
 	rank_to_merged []u32
 }
 
+@[inline]
 fn is_power_of_two_int(n int) bool {
 	return n > 0 && (n & (n - 1)) == 0
 }
 
+@[inline]
 fn log2_pow2_u32(n int) u32 {
 	mut s := u32(0)
 	mut v := n
@@ -597,6 +537,7 @@ fn log2_pow2_u32(n int) u32 {
 	return s
 }
 
+@[inline]
 fn next_pow2_at_least(n int) int {
 	mut cap := 16
 	for cap < n {
@@ -617,21 +558,22 @@ pub fn new_pair_rank_table_with_dense(entries []PairMergeEntry, dense_prefix int
 	if !is_power_of_two_int(dense_prefix) || dense_prefix > 4096 {
 		return error('dense_prefix must be a power of two in [1, 4096]')
 	}
+	dense_shift := log2_pow2_u32(dense_prefix)
 	max_valid_id := u32((u64(1) << pair_id_bits) - 1)
 	mut max_rank := u32(0)
 	mut tail_count := 0
 	for e in entries {
-		if e.left > max_valid_id || e.right > max_valid_id || e.rank > max_valid_id {
+		if e.left > max_valid_id || e.right > max_valid_id || e.rank > max_valid_id
+			|| e.merged_id > max_valid_id {
 			return error('pair token IDs and ranks must fit in 21 bits (< 2,097,152)')
 		}
 		if e.rank > max_rank {
 			max_rank = e.rank
 		}
-		if int(e.left) >= dense_prefix || int(e.right) >= dense_prefix {
+		if ((e.left | e.right) >> dense_shift) != 0 {
 			tail_count++
 		}
 	}
-	dense_shift := log2_pow2_u32(dense_prefix)
 	dense_len := dense_prefix * dense_prefix
 	mut dense := []u32{len: dense_len, init: pair_rank_none}
 
@@ -645,37 +587,50 @@ pub fn new_pair_rank_table_with_dense(entries []PairMergeEntry, dense_prefix int
 	mut rank_to_merged := []u32{len: r2m_len, init: pair_rank_none}
 
 	mut inserted := 0
-	for e in entries {
-		if rank_to_merged[e.rank] == pair_rank_none {
-			rank_to_merged[e.rank] = e.merged_id
-		}
-		if int(e.left) < dense_prefix && int(e.right) < dense_prefix {
-			d_idx := (int(e.left) << dense_shift) | int(e.right)
-			if dense[d_idx] == pair_rank_none || e.rank < dense[d_idx] {
-				if dense[d_idx] == pair_rank_none {
+	unsafe {
+		mut dense_ptr := &u32(dense.data)
+		mut slots_ptr := &u64(slots.data)
+		mut r2m_ptr := &u32(rank_to_merged.data)
+		for e in entries {
+			if r2m_ptr[e.rank] == pair_rank_none {
+				r2m_ptr[e.rank] = e.merged_id
+			}
+			if ((e.left | e.right) >> dense_shift) == 0 {
+				d_idx := (int(e.left) << dense_shift) | int(e.right)
+				cur_rank := dense_ptr[d_idx]
+				if cur_rank == pair_rank_none {
+					dense_ptr[d_idx] = e.rank
 					inserted++
+				} else if e.rank < cur_rank {
+					dense_ptr[d_idx] = e.rank
 				}
-				dense[d_idx] = e.rank
+				continue
 			}
-			continue
-		}
-		key := (u64(e.left) << pair_id_bits) | u64(e.right)
-		packed := (key << pair_id_bits) | u64(e.rank)
-		mut idx := int((key * pair_fib_mult) >> slot_shift)
-		for {
-			cur := slots[idx]
-			if cur == pair_slot_empty {
-				slots[idx] = packed
-				inserted++
-				break
-			}
-			if (cur >> pair_id_bits) == key {
-				if e.rank < u32(cur & pair_id_mask) {
-					slots[idx] = packed
+			// Ordered Hashing: keep probe chains sorted by key (Essential Algorithms, Rod Stephens, Ch. 8 p. 180).
+			mut cur_key := (u64(e.left) << pair_id_bits) | u64(e.right)
+			mut cur_packed := (cur_key << pair_id_bits) | u64(e.rank)
+			mut idx := (cur_key * pair_fib_mult) >> slot_shift
+			for {
+				cur := slots_ptr[idx]
+				if cur == pair_slot_empty {
+					slots_ptr[idx] = cur_packed
+					inserted++
+					break
 				}
-				break
+				existing_key := cur >> pair_id_bits
+				if existing_key == cur_key {
+					if u32(cur_packed & pair_id_mask) < u32(cur & pair_id_mask) {
+						slots_ptr[idx] = cur_packed
+					}
+					break
+				}
+				if existing_key > cur_key {
+					slots_ptr[idx] = cur_packed
+					cur_packed = cur
+					cur_key = existing_key
+				}
+				idx = (idx + 1) & slot_mask
 			}
-			idx = int(u64(idx + 1) & slot_mask)
 		}
 	}
 	return PairRankTable{
@@ -710,20 +665,27 @@ pub fn pair_rank_table_from_map(pair_merges map[u64]u64, dense_prefix int) !Pair
 // lookup_rank returns the merge rank for pair (a, b), or pair_rank_none if unmergeable.
 @[inline]
 pub fn (t &PairRankTable) lookup_rank(a u32, b u32) u32 {
-	if ((a | b) >> t.dense_shift) == 0 {
-		return t.dense[(int(a) << t.dense_shift) | int(b)]
+	dshift := t.dense_shift
+	if ((a | b) >> dshift) == 0 {
+		return unsafe { (&u32(t.dense.data))[(int(a) << dshift) | int(b)] }
 	}
 	key := (u64(a) << pair_id_bits) | u64(b)
-	mut idx := int((key * pair_fib_mult) >> t.slot_shift)
-	for {
-		slot := t.slots[idx]
-		if (slot >> pair_id_bits) == key {
-			return u32(slot & pair_id_mask)
+	mask := t.slot_mask
+	mut idx := (key * pair_fib_mult) >> t.slot_shift
+	unsafe {
+		slots_ptr := &u64(t.slots.data)
+		for {
+			slot := slots_ptr[idx]
+			slot_key := slot >> pair_id_bits
+			if slot_key == key {
+				return u32(slot & pair_id_mask)
+			}
+			// Ordered Hashing early-exit: probe chain is sorted ascending by key.
+			if slot == pair_slot_empty || slot_key > key {
+				return pair_rank_none
+			}
+			idx = (idx + 1) & mask
 		}
-		if slot == pair_slot_empty {
-			return pair_rank_none
-		}
-		idx = int(u64(idx + 1) & t.slot_mask)
 	}
 	return pair_rank_none
 }
@@ -731,37 +693,95 @@ pub fn (t &PairRankTable) lookup_rank(a u32, b u32) u32 {
 // lookup_merged maps a merge rank back to its merged token ID.
 @[inline]
 pub fn (t &PairRankTable) lookup_merged(rank u32) u32 {
-	if int(rank) < t.rank_to_merged.len {
-		return t.rank_to_merged[rank]
+	if rank < u32(t.rank_to_merged.len) {
+		return unsafe { (&u32(t.rank_to_merged.data))[rank] }
 	}
 	return rank
-}
-
-// prefetch_rank computes the target lookup slot for (a, b) prior to linked-list pointer surgery
-// so memory-level parallelism overlaps both neighbor lookups.
-@[inline]
-pub fn (t &PairRankTable) prefetch_rank(a u32, b u32) u32 {
-	if ((a | b) >> t.dense_shift) == 0 {
-		return t.dense[(int(a) << t.dense_shift) | int(b)]
-	}
-	key := (u64(a) << pair_id_bits) | u64(b)
-	idx := int((key * pair_fib_mult) >> t.slot_shift)
-	slot := t.slots[idx]
-	if (slot >> pair_id_bits) == key {
-		return u32(slot & pair_id_mask)
-	}
-	return pair_rank_none
 }
 
 // ============================================================================
 // Three-Tier BPE Merge Core
 // ============================================================================
 
+// bpe_merge_short_fixed executes a zero-heap-allocation stack-resident BPE merge for n <= 15
+// from a fixed-size [16]u32 input buffer, writing merged token IDs into `out` and returning the count.
+pub fn bpe_merge_short_fixed(t &PairRankTable, init_ids [16]u32, n int, mut out [16]u32) int {
+	if n <= 0 {
+		return 0
+	}
+	if n == 1 {
+		out[0] = init_ids[0]
+		return 1
+	}
+	limit := if n <= 16 { n } else { 16 }
+	mut symbols := [16]u32{}
+	mut ranks := [16]u32{}
+	mut next_idx := [16]u8{}
+	mut prev_idx := [16]u8{}
+	sentinel := u8(0xff)
+
+	for i := 0; i < limit; i++ {
+		symbols[i] = init_ids[i]
+		prev_idx[i] = if i > 0 { u8(i - 1) } else { sentinel }
+		next_idx[i] = if i + 1 < limit { u8(i + 1) } else { sentinel }
+	}
+	for i := 0; i < limit - 1; i++ {
+		ranks[i] = t.lookup_rank(symbols[i], symbols[i + 1])
+	}
+	ranks[limit - 1] = pair_rank_none
+
+	for {
+		mut best_rank := pair_rank_none
+		mut best_pos := sentinel
+		mut p := u8(0)
+		for p != sentinel {
+			r := ranks[p]
+			if r < best_rank {
+				best_rank = r
+				best_pos = p
+			}
+			p = next_idx[p]
+		}
+		if best_rank == pair_rank_none || best_pos == sentinel {
+			break
+		}
+		right := next_idx[best_pos]
+		if right == sentinel {
+			break
+		}
+		merged := t.lookup_merged(best_rank)
+		left := prev_idx[best_pos]
+		new_right := next_idx[right]
+
+		symbols[best_pos] = merged
+		next_idx[best_pos] = new_right
+		if new_right != sentinel {
+			prev_idx[new_right] = best_pos
+			ranks[best_pos] = t.lookup_rank(merged, symbols[new_right])
+		} else {
+			ranks[best_pos] = pair_rank_none
+		}
+		ranks[right] = pair_rank_none
+		if left != sentinel {
+			ranks[left] = t.lookup_rank(symbols[left], merged)
+		}
+	}
+
+	mut count := 0
+	mut cur := u8(0)
+	for cur != sentinel {
+		out[count] = symbols[cur]
+		count++
+		cur = next_idx[cur]
+	}
+	return count
+}
+
 // bpe_merge_short_into executes a zero-heap-allocation stack-resident BPE merge for n <= 15,
 // writing the merged token IDs into `out` and returning the final count.
 pub fn bpe_merge_short_into(t &PairRankTable, init_ids []u32, mut out [16]u32) int {
 	n := init_ids.len
-	if n == 0 {
+	if n == 0 || n > 16 {
 		return 0
 	}
 	if n == 1 {
@@ -807,14 +827,6 @@ pub fn bpe_merge_short_into(t &PairRankTable, init_ids []u32, mut out [16]u32) i
 		left := prev_idx[best_pos]
 		new_right := next_idx[right]
 
-		// Pre-surgery neighbor prefetch before linked-list pointer mutation.
-		if new_right != sentinel {
-			_ = t.prefetch_rank(merged, symbols[new_right])
-		}
-		if left != sentinel {
-			_ = t.prefetch_rank(symbols[left], merged)
-		}
-
 		symbols[best_pos] = merged
 		next_idx[best_pos] = new_right
 		if new_right != sentinel {
@@ -839,8 +851,11 @@ pub fn bpe_merge_short_into(t &PairRankTable, init_ids []u32, mut out [16]u32) i
 	return count
 }
 
-// bpe_merge_short_stack runs the stack-resident n <= 15 BPE merge and returns the resulting slice.
+// bpe_merge_short_stack runs the stack-resident n <= 16 BPE merge and returns the resulting slice.
 pub fn bpe_merge_short_stack(t &PairRankTable, init_ids []u32) []u32 {
+	if init_ids.len > 16 {
+		return bpe_merge_tiered(t, init_ids)
+	}
 	mut buf := [16]u32{}
 	cnt := bpe_merge_short_into(t, init_ids, mut buf)
 	mut res := []u32{len: cnt}
@@ -855,6 +870,10 @@ pub fn bpe_merge_small_stack(t &PairRankTable, init_ids []u32) []u32 {
 	n := init_ids.len
 	if n <= 1 {
 		return init_ids.clone()
+	}
+	if n > 32 {
+		mut scratch := BpeMergeScratch{}
+		return scratch.merge(t, init_ids)
 	}
 	mut symbols := [32]u32{}
 	mut ranks := [32]u32{}
@@ -895,13 +914,6 @@ pub fn bpe_merge_small_stack(t &PairRankTable, init_ids []u32) []u32 {
 		left := prev_idx[best_pos]
 		new_right := next_idx[right]
 
-		if new_right != sentinel {
-			_ = t.prefetch_rank(merged, symbols[new_right])
-		}
-		if left != sentinel {
-			_ = t.prefetch_rank(symbols[left], merged)
-		}
-
 		symbols[best_pos] = merged
 		next_idx[best_pos] = new_right
 		if new_right != sentinel {
@@ -940,24 +952,29 @@ pub mut:
 fn packed_heap_sift_down(mut h []u64, start int) {
 	mut i := start
 	n := h.len
-	for {
-		l := i * 2 + 1
-		if l >= n {
-			break
+	unsafe {
+		mut ptr := &u64(h.data)
+		val := ptr[i]
+		for {
+			l := i * 2 + 1
+			if l >= n {
+				break
+			}
+			r := l + 1
+			mut smallest := l
+			mut smallest_val := ptr[l]
+			if r < n && ptr[r] < smallest_val {
+				smallest = r
+				smallest_val = ptr[r]
+			}
+			if smallest_val < val {
+				ptr[i] = smallest_val
+				i = smallest
+			} else {
+				break
+			}
 		}
-		r := l + 1
-		mut smallest := l
-		if r < n && h[r] < h[l] {
-			smallest = r
-		}
-		if h[smallest] < h[i] {
-			tmp := h[i]
-			h[i] = h[smallest]
-			h[smallest] = tmp
-			i = smallest
-		} else {
-			break
-		}
+		ptr[i] = val
 	}
 }
 
@@ -965,25 +982,30 @@ fn packed_heap_sift_down(mut h []u64, start int) {
 fn packed_heap_push(mut h []u64, item u64) {
 	h << item
 	mut i := h.len - 1
-	for i > 0 {
-		parent := (i - 1) >> 1
-		if h[i] < h[parent] {
-			tmp := h[i]
-			h[i] = h[parent]
-			h[parent] = tmp
-			i = parent
-		} else {
-			break
+	unsafe {
+		mut ptr := &u64(h.data)
+		for i > 0 {
+			parent := (i - 1) >> 1
+			pval := ptr[parent]
+			if item < pval {
+				ptr[i] = pval
+				i = parent
+			} else {
+				break
+			}
 		}
+		ptr[i] = item
 	}
 }
 
 @[inline]
 fn packed_heap_pop(mut h []u64) u64 {
-	top := h[0]
+	top := unsafe { (&u64(h.data))[0] }
 	last := h.pop()
 	if h.len > 0 {
-		h[0] = last
+		unsafe {
+			(&u64(h.data))[0] = last
+		}
 		packed_heap_sift_down(mut h, 0)
 	}
 	return top
@@ -1009,72 +1031,73 @@ pub fn (mut s BpeMergeScratch) merge(t &PairRankTable, init_ids []u32) []u32 {
 		s.next_idx << if i + 1 < n { i + 1 } else { -1 }
 		s.alive << true
 	}
-	for i := 0; i < n - 1; i++ {
-		rk := t.lookup_rank(s.symbols[i], s.symbols[i + 1])
-		s.ranks[i] = rk
-		if rk != pair_rank_none {
-			s.heap << ((u64(rk) << 32) | u64(u32(i)))
-		}
-	}
-	// O(n) bottom-up Floyd heapify
-	if s.heap.len > 1 {
-		for idx := (s.heap.len >> 1) - 1; idx >= 0; idx-- {
-			packed_heap_sift_down(mut s.heap, idx)
-		}
-	}
+	unsafe {
+		mut symbols_ptr := &u32(s.symbols.data)
+		mut ranks_ptr := &u32(s.ranks.data)
+		mut next_ptr := &int(s.next_idx.data)
+		mut prev_ptr := &int(s.prev_idx.data)
+		mut alive_ptr := &bool(s.alive.data)
 
-	for s.heap.len > 0 {
-		top := packed_heap_pop(mut s.heap)
-		rk := u32(top >> 32)
-		pos := int(top & 0xffffffff)
-		if !s.alive[pos] || s.ranks[pos] != rk {
-			continue
-		}
-		right := s.next_idx[pos]
-		if right < 0 || !s.alive[right] {
-			continue
-		}
-		merged := t.lookup_merged(rk)
-		left := s.prev_idx[pos]
-		new_right := s.next_idx[right]
-
-		if new_right >= 0 {
-			_ = t.prefetch_rank(merged, s.symbols[new_right])
-		}
-		if left >= 0 {
-			_ = t.prefetch_rank(s.symbols[left], merged)
-		}
-
-		s.symbols[pos] = merged
-		s.alive[right] = false
-		s.ranks[right] = pair_rank_none
-		s.next_idx[pos] = new_right
-		if new_right >= 0 {
-			s.prev_idx[new_right] = pos
-			nrk := t.lookup_rank(merged, s.symbols[new_right])
-			s.ranks[pos] = nrk
-			if nrk != pair_rank_none {
-				packed_heap_push(mut s.heap, (u64(nrk) << 32) | u64(u32(pos)))
-			}
-		} else {
-			s.ranks[pos] = pair_rank_none
-		}
-		if left >= 0 {
-			lrk := t.lookup_rank(s.symbols[left], merged)
-			s.ranks[left] = lrk
-			if lrk != pair_rank_none {
-				packed_heap_push(mut s.heap, (u64(lrk) << 32) | u64(u32(left)))
+		for i := 0; i < n - 1; i++ {
+			rk := t.lookup_rank(symbols_ptr[i], symbols_ptr[i + 1])
+			ranks_ptr[i] = rk
+			if rk != pair_rank_none {
+				s.heap << ((u64(rk) << 32) | u64(u32(i)))
 			}
 		}
-	}
+		// O(n) bottom-up Floyd heapify
+		if s.heap.len > 1 {
+			for idx := (s.heap.len >> 1) - 1; idx >= 0; idx-- {
+				packed_heap_sift_down(mut s.heap, idx)
+			}
+		}
 
-	mut out := []u32{cap: n}
-	mut cur := 0
-	for cur >= 0 {
-		out << s.symbols[cur]
-		cur = s.next_idx[cur]
+		for s.heap.len > 0 {
+			top := packed_heap_pop(mut s.heap)
+			rk := u32(top >> 32)
+			pos := int(top & 0xffffffff)
+			if !alive_ptr[pos] || ranks_ptr[pos] != rk {
+				continue
+			}
+			right := next_ptr[pos]
+			if right < 0 || !alive_ptr[right] {
+				continue
+			}
+			merged := t.lookup_merged(rk)
+			left := prev_ptr[pos]
+			new_right := next_ptr[right]
+
+			symbols_ptr[pos] = merged
+			alive_ptr[right] = false
+			ranks_ptr[right] = pair_rank_none
+			next_ptr[pos] = new_right
+			if new_right >= 0 {
+				prev_ptr[new_right] = pos
+				nrk := t.lookup_rank(merged, symbols_ptr[new_right])
+				ranks_ptr[pos] = nrk
+				if nrk != pair_rank_none {
+					packed_heap_push(mut s.heap, (u64(nrk) << 32) | u64(u32(pos)))
+				}
+			} else {
+				ranks_ptr[pos] = pair_rank_none
+			}
+			if left >= 0 {
+				lrk := t.lookup_rank(symbols_ptr[left], merged)
+				ranks_ptr[left] = lrk
+				if lrk != pair_rank_none {
+					packed_heap_push(mut s.heap, (u64(lrk) << 32) | u64(u32(left)))
+				}
+			}
+		}
+
+		mut out := []u32{cap: n}
+		mut cur := 0
+		for cur >= 0 {
+			out << symbols_ptr[cur]
+			cur = next_ptr[cur]
+		}
+		return out
 	}
-	return out
 }
 
 // bpe_merge_tiered dispatches across the three tiers:
@@ -1233,34 +1256,41 @@ pub fn (ac &AddedTokenAutomaton) find_next_leftmost_longest(text string, start i
 	mut best_end := -1
 	mut best_id := u32(0)
 	mut i := start
-	for i < text.len {
-		if state == 0 && best_start < 0 {
-			for i < text.len && ac.nodes[0].next[text[i]] == 0 {
-				i++
+	unsafe {
+		nodes_ptr := &AddedTokenAcNode(ac.nodes.data)
+		text_ptr := text.str
+		tlen := text.len
+		for i < tlen {
+			if state == 0 && best_start < 0 {
+				for i < tlen && nodes_ptr[0].next[text_ptr[i]] == 0 {
+					i++
+				}
+				if i >= tlen {
+					break
+				}
 			}
-			if i >= text.len {
-				break
+			state = nodes_ptr[state].next[text_ptr[i]]
+			st_node := &nodes_ptr[state]
+			out_node := if st_node.is_match { state } else { st_node.dict_link }
+			if out_node >= 0 {
+				on := &nodes_ptr[out_node]
+				m_start := (i + 1) - on.depth
+				m_end := i + 1
+				if best_start < 0 || m_start < best_start
+					|| (m_start == best_start && m_end > best_end) {
+					best_start = m_start
+					best_end = m_end
+					best_id = on.match_id
+				}
 			}
+			if best_start >= 0 {
+				cur_start := (i + 1) - st_node.depth
+				if cur_start > best_start {
+					return best_start, best_end, best_id
+				}
+			}
+			i++
 		}
-		state = ac.nodes[state].next[text[i]]
-		out_node := if ac.nodes[state].is_match { state } else { ac.nodes[state].dict_link }
-		if out_node >= 0 {
-			m_start := (i + 1) - ac.nodes[out_node].depth
-			m_end := i + 1
-			if best_start < 0 || m_start < best_start
-				|| (m_start == best_start && m_end > best_end) {
-				best_start = m_start
-				best_end = m_end
-				best_id = ac.nodes[out_node].match_id
-			}
-		}
-		if best_start >= 0 {
-			cur_start := (i + 1) - ac.nodes[state].depth
-			if cur_start > best_start {
-				return best_start, best_end, best_id
-			}
-		}
-		i++
 	}
 	if best_start >= 0 {
 		return best_start, best_end, best_id

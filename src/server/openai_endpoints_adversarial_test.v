@@ -1,3 +1,6 @@
+// Scope: Adversarial OpenAI completions, responses, request runner, and HTTP chunked transport tests.
+// Targets: array prompts, stop trimming, error propagation, malformed chunked/percent encoding, and SSE think.
+// Invariants: clean rejection of malformed framing and path traversal, and complete SSE lifecycle closure.
 module server
 
 import cognition
@@ -543,7 +546,7 @@ fn test_request_runner_split_stop_sequence_trimming() {
 	})
 	mut s_out := strings.new_builder(64)
 	mut s_out_ptr := &s_out
-	_, _, _, _, fin2, _, matched2 := h2.stream_scheduled_request_with_stop('hi', params, loop_dec,
+	_, _, _, _, fin2, _, matched2, _ := h2.stream_scheduled_request_with_cache('hi', params, loop_dec,
 		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn [mut s_out_ptr] (d cognition.StreamDelta) bool {
@@ -567,7 +570,7 @@ fn test_request_runner_split_stop_sequence_trimming() {
 	})
 	mut f_out := strings.new_builder(64)
 	mut f_out_ptr := &f_out
-	_, _, _, _, _, _, matched3 := h3.stream_scheduled_request_with_stop('hi', params, loop_dec,
+	_, _, _, _, _, _, matched3, _ := h3.stream_scheduled_request_with_cache('hi', params, loop_dec,
 		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn [mut f_out_ptr] (d cognition.StreamDelta) bool {
@@ -651,7 +654,7 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 		false, '', '', RequestForwardExtras{})
 	assert fin_err1 == 'error', 'non-stream error finish_reason was masked as: ${fin_err1}'
 
-	_, _, _, _, fin_err2, _, _ := h_err.stream_scheduled_request_with_stop('hi', p1, loop_dec,
+	_, _, _, _, fin_err2, _, _, _ := h_err.stream_scheduled_request_with_cache('hi', p1, loop_dec,
 		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn (_ cognition.StreamDelta) bool {
@@ -681,7 +684,7 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 		loop_dec, false, '', '', RequestForwardExtras{})
 	assert fin_fe1 == 'fault' || fin_fe1 == 'error', 'forward_fn error must propagate as fault/error (non-stream), got: ${fin_fe1}'
 
-	_, _, _, _, fin_fe2, _, _ := h_fwd_err.stream_scheduled_request_with_stop('hi', p5, loop_dec,
+	_, _, _, _, fin_fe2, _, _, _ := h_fwd_err.stream_scheduled_request_with_cache('hi', p5, loop_dec,
 		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn (_ cognition.StreamDelta) bool {
@@ -702,7 +705,7 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 	})
 	mut got_chunks := []string{}
 	mut got_ptr := &got_chunks
-	_, _, _, _, fin_can, _, _ := h_can.stream_scheduled_request_with_stop('hi', p5, loop_dec,
+	_, _, _, _, fin_can, _, _, _ := h_can.stream_scheduled_request_with_cache('hi', p5, loop_dec,
 		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn [mut got_ptr] (d cognition.StreamDelta) bool {
@@ -736,7 +739,7 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 	})
 	mut delta_ran := false
 	mut delta_ran_ptr := &delta_ran
-	_, _, _, _, fin_sc, _, _ := h_start_can.stream_scheduled_request_with_stop('hi', p5, loop_dec,
+	_, _, _, _, fin_sc, _, _, _ := h_start_can.stream_scheduled_request_with_cache('hi', p5, loop_dec,
 		false, '', '', RequestForwardExtras{}, fn (_ int) bool {
 		return false
 	}, fn [mut delta_ran_ptr] (_ cognition.StreamDelta) bool {
@@ -780,7 +783,7 @@ fn test_request_runner_error_propagation_and_midstream_cancellation() {
 	})
 	mut recv_n := 0
 	mut recv_n_ptr := &recv_n
-	_, _, _, _, fin_sched_can, _, _ := h_sched_can.stream_scheduled_request_with_stop('x', p20,
+	_, _, _, _, fin_sched_can, _, _, _ := h_sched_can.stream_scheduled_request_with_cache('x', p20,
 		loop_dec, false, '', '', RequestForwardExtras{}, fn (_ int) bool {
 		return true
 	}, fn [mut recv_n_ptr] (d cognition.StreamDelta) bool {
@@ -932,7 +935,7 @@ fn test_loopback_sse_streaming_thinking_all_three_endpoints() {
 	resp_raw := 'POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${resp_body.len}\r\nConnection: close\r\n\r\n${resp_body}'
 	resp_out := adv_send_raw_http1(mut h, resp_raw, false)
 	assert resp_out.starts_with('HTTP/1.1 200 OK'), 'responses SSE failed:\n${resp_out}'
-	assert resp_out.contains('event: response.reasoning_text.delta')
+	assert resp_out.contains('event: response.reasoning_summary_text.delta')
 	assert resp_out.contains('"delta":"step one, "')
 	assert resp_out.contains('event: response.output_text.delta')
 	assert resp_out.contains('"delta":"Final "')

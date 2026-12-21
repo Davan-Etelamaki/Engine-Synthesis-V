@@ -1,0 +1,1380 @@
+// NemoChonk scratch arena allocation, slot resizing, stage commit, and resource cleanup.
+module model
+
+import cuda
+import math
+
+fn (mut m Qwen4ExpModel) ensure_nc_scratch(rows int) ! {
+	cfg := m.manifest.cfg
+	h := if cfg.hidden_size > 0 { cfg.hidden_size } else { 4096 }
+	num_res := if cfg.wide_residual_num_residuals > 0 { cfg.wide_residual_num_residuals } else { 3 }
+	q_heads := if cfg.num_attention_heads > 0 { cfg.num_attention_heads } else { 32 }
+	kv_heads := if cfg.num_key_value_heads > 0 { cfg.num_key_value_heads } else { 1 }
+	hd := if cfg.head_dim > 0 { cfg.head_dim } else { 256 }
+	gdp_hv := if cfg.gdp_n_v_heads > 0 { cfg.gdp_n_v_heads } else { 32 }
+	gdp_dk := if cfg.gdp_qk_head_dim > 0 { cfg.gdp_qk_head_dim } else { 128 }
+	gdp_dv := if cfg.gdp_v_head_dim > 0 { cfg.gdp_v_head_dim } else { 64 }
+	n_hh := if cfg.gdp_num_householder > 0 { cfg.gdp_num_householder } else { 3 }
+	gdp_k := if cfg.gdp_conv_kernel_size > 0 { cfg.gdp_conv_kernel_size } else { 4 }
+	dsa_nh := if cfg.dsa_n_heads > 0 { cfg.dsa_n_heads } else { 16 }
+	dsa_hd := if cfg.dsa_head_dim > 0 { cfg.dsa_head_dim } else { 128 }
+	dsa_topk := if cfg.dsa_topk > 0 { cfg.dsa_topk } else { 2048 }
+	inter := if cfg.intermediate_size > 0 { cfg.intermediate_size } else { 12288 }
+	moe_inter := if cfg.moe_intermediate_size > 0 { cfg.moe_intermediate_size } else { 2048 }
+	shared_inter := if cfg.shared_expert_intermediate_size > 0 {
+		cfg.shared_expert_intermediate_size
+	} else {
+		moe_inter
+	}
+	latent_dim := if cfg.moe_expert_latent_dim > 0 { cfg.moe_expert_latent_dim } else { h }
+	top_k := if cfg.num_experts_per_tok > 0 { cfg.num_experts_per_tok } else { 8 }
+	vocab := if cfg.vocab_size > 0 { cfg.vocab_size } else { 131072 }
+	max_inter := math.max(inter, math.max(moe_inter, shared_inter))
+	max_q_dim := math.max(q_heads * hd, gdp_hv * gdp_dk)
+	max_v_dim := math.max(q_heads * hd, gdp_hv * n_hh * gdp_dv)
+	max_k_dim := math.max(kv_heads * hd, gdp_hv * n_hh * gdp_dk)
+
+	// Allocate persistent GDP & DSA caches once.
+	mut n_gdp := 0
+	mut n_dsa := 0
+	for sp in cfg.layer_specs {
+		if sp.has_gdp {
+			n_gdp++
+		}
+		if sp.has_dsa {
+			n_dsa++
+		}
+	}
+	max_slots := if m.nc.max_slots > 0 { m.nc.max_slots } else { 16 }
+	m.nc.max_slots = max_slots
+	if m.nc.dsa_kv_lens.len < max_slots {
+		m.nc.dsa_kv_lens = []int{len: max_slots, init: 0}
+	}
+	if m.nc.mtp_dsa_kv_lens.len < max_slots {
+		m.nc.mtp_dsa_kv_lens = []int{len: max_slots, init: 0}
+	}
+	if m.nc.gdp_ssm_state.len < max_slots {
+		conv_q_bytes := u64(gdp_hv) * u64(gdp_dk) * u64(gdp_k) * 2
+		conv_k_bytes := u64(gdp_hv) * u64(n_hh) * u64(gdp_dk) * u64(gdp_k) * 2
+		conv_v_bytes := u64(gdp_hv) * u64(n_hh) * u64(gdp_dv) * u64(gdp_k) * 2
+		ssm_bytes := u64(gdp_hv) * u64(gdp_dk) * u64(gdp_dv) * 4
+		for _ in m.nc.gdp_ssm_state.len .. max_slots {
+			mut slot_cq := []voidptr{cap: n_gdp}
+			mut slot_ck := []voidptr{cap: n_gdp}
+			mut slot_cv := []voidptr{cap: n_gdp}
+			mut slot_ss := []&f32{cap: n_gdp}
+			mut ssm_slab := unsafe { nil }
+			if n_gdp > 0 {
+				ssm_slab = cuda.malloc_device(u64(n_gdp) * ssm_bytes)!
+				nc_check(cuda.memset_async(ssm_slab, 0, u64(n_gdp) * ssm_bytes, m.streams.compute),
+					'memset_async(gdp_ssm_slab)')!
+				m.nc.owned_dev_ptrs << ssm_slab
+			}
+			for gidx := 0; gidx < n_gdp; gidx++ {
+				cq := cuda.malloc_device(conv_q_bytes)!
+				ck := cuda.malloc_device(conv_k_bytes)!
+				cv := cuda.malloc_device(conv_v_bytes)!
+				nc_check(cuda.memset_async(cq, 0, conv_q_bytes, m.streams.compute), 'memset_async(gdp_conv_q)')!
+				nc_check(cuda.memset_async(ck, 0, conv_k_bytes, m.streams.compute), 'memset_async(gdp_conv_k)')!
+				nc_check(cuda.memset_async(cv, 0, conv_v_bytes, m.streams.compute), 'memset_async(gdp_conv_v)')!
+				slot_cq << cq
+				slot_ck << ck
+				slot_cv << cv
+				slot_ss << unsafe { &f32(voidptr(u64(ssm_slab) + u64(gidx) * ssm_bytes)) }
+			}
+			m.nc.gdp_conv_q << slot_cq
+			m.nc.gdp_conv_k << slot_ck
+			m.nc.gdp_conv_v << slot_cv
+			m.nc.gdp_ssm_state << slot_ss
+		}
+		if n_gdp > 0 && !m.device_arena.dry_run && cuda.is_cuda_enabled()
+			&& m.nc.gdp_ssm_state.len > 0 && m.nc.gdp_ssm_state[0].len > 0 {
+			// Pin slot-0 GDP SSM slab via device-probed L2 persist budget (<= 3/8 live L2).
+			rc_l2 := cuda.set_l2_persist_window(voidptr(m.nc.gdp_ssm_state[0][0]),
+				u64(n_gdp) * ssm_bytes, f32(1.0), m.streams.compute)
+			if rc_l2 != 0 {
+				eprintln('[nemochonk] WARN: set_l2_persist_window rc=${rc_l2}')
+			}
+		}
+	}
+	if m.nc.d_gdp_ssm_ptrs.len < n_gdp && m.nc.gdp_ssm_state.len >= max_slots {
+		m.nc.d_gdp_conv_q_ptrs = []&voidptr{cap: n_gdp}
+		m.nc.d_gdp_conv_k_ptrs = []&voidptr{cap: n_gdp}
+		m.nc.d_gdp_conv_v_ptrs = []&voidptr{cap: n_gdp}
+		m.nc.d_gdp_ssm_ptrs = []&voidptr{cap: n_gdp}
+		for gidx := 0; gidx < n_gdp; gidx++ {
+			mut cq_tbl := []voidptr{cap: max_slots}
+			mut ck_tbl := []voidptr{cap: max_slots}
+			mut cv_tbl := []voidptr{cap: max_slots}
+			mut ss_tbl := []voidptr{cap: max_slots}
+			for sid := 0; sid < max_slots; sid++ {
+				cq_tbl << m.nc.gdp_conv_q[sid][gidx]
+				ck_tbl << m.nc.gdp_conv_k[sid][gidx]
+				cv_tbl << m.nc.gdp_conv_v[sid][gidx]
+				ss_tbl << voidptr(m.nc.gdp_ssm_state[sid][gidx])
+			}
+			m.nc.d_gdp_conv_q_ptrs << nc_alloc_ptr_table(cq_tbl)!
+			m.nc.d_gdp_conv_k_ptrs << nc_alloc_ptr_table(ck_tbl)!
+			m.nc.d_gdp_conv_v_ptrs << nc_alloc_ptr_table(cv_tbl)!
+			m.nc.d_gdp_ssm_ptrs << nc_alloc_ptr_table(ss_tbl)!
+		}
+		m.rebuild_nc_gdp_layer_ptrs()!
+	} else if n_gdp > 0 && m.nc.d_gdp_ssm_ptrs.len >= n_gdp
+		&& m.nc.d_gdp_ssm_layer_ptrs == unsafe { nil } {
+		m.rebuild_nc_gdp_layer_ptrs()!
+	}
+	raw_kv_cap := if m.cfg.max_seq_len > 0 {
+		m.cfg.max_seq_len
+	} else {
+		393216
+	}
+	max_pos_emb := if cfg.max_position_embeddings > 0 {
+		cfg.max_position_embeddings
+	} else {
+		1048576
+	}
+	kv_cap := if raw_kv_cap > max_pos_emb { max_pos_emb } else { raw_kv_cap }
+	if m.nc.dsa_kv_cap <= 0 {
+		m.nc.dsa_kv_cap = kv_cap
+	}
+	if m.nc.dsa_k_cache.len < max_slots {
+		for _ in m.nc.dsa_k_cache.len .. max_slots {
+			m.nc.dsa_k_cache << []voidptr{}
+			m.nc.dsa_v_cache << []voidptr{}
+			m.nc.dsa_idx_k_cache << []voidptr{}
+			m.nc.dsa_k_scale << []voidptr{}
+			m.nc.dsa_v_scale << []voidptr{}
+			m.nc.dsa_idx_k_scale << []voidptr{}
+			m.nc.dsa_slot_caps << 0
+		}
+	}
+	if n_dsa > 0 && m.nc.d_dsa_k_ptrs.len < n_dsa {
+		m.nc.d_dsa_k_ptrs = []&voidptr{cap: n_dsa}
+		m.nc.d_dsa_v_ptrs = []&voidptr{cap: n_dsa}
+		m.nc.d_dsa_idx_k_ptrs = []&voidptr{cap: n_dsa}
+		m.nc.d_dsa_k_scale_ptrs = []&voidptr{cap: n_dsa}
+		m.nc.d_dsa_v_scale_ptrs = []&voidptr{cap: n_dsa}
+		m.nc.d_dsa_idx_k_scale_ptrs = []&voidptr{cap: n_dsa}
+		zeros := []voidptr{len: max_slots, init: unsafe { nil }}
+		for _ in 0 .. n_dsa {
+			m.nc.d_dsa_k_ptrs << nc_alloc_ptr_table(zeros)!
+			m.nc.d_dsa_v_ptrs << nc_alloc_ptr_table(zeros)!
+			m.nc.d_dsa_idx_k_ptrs << nc_alloc_ptr_table(zeros)!
+			m.nc.d_dsa_k_scale_ptrs << nc_alloc_ptr_table(zeros)!
+			m.nc.d_dsa_v_scale_ptrs << nc_alloc_ptr_table(zeros)!
+			m.nc.d_dsa_idx_k_scale_ptrs << nc_alloc_ptr_table(zeros)!
+		}
+	}
+	// Eagerly allocate slot 0 at initial cap (<=16384 tok); slots 1..max_slots-1
+	// allocate lazily and grow 2x per slot up to dsa_kv_cap in ensure_nemochonk_dsa_slot_cap.
+	// MTP DSA cache is skipped unless draft_mode is 'mtp' or 'hybrid'.
+	m.ensure_nemochonk_dsa_slot(0)!
+
+	// Allocate rows-independent persistent buffers once so resizing rows scratch
+	// never clobbers live state such as last_hidden_f16 or verify_hidden_staging_f16.
+	meta_cap := nc_meta_cap(max_slots)
+	if m.nc.moe_scalar_w_buf == unsafe { nil } {
+		m.nc.moe_scalar_w_buf = unsafe { &f32(cuda.malloc_device(4)!) }
+	}
+	if m.nc.logits_f16_buf == unsafe { nil } {
+		m.nc.logits_f16_buf = cuda.malloc_device(u64(meta_cap) * u64(vocab) * 2)!
+	}
+	if m.nc.logits_f32_buf == unsafe { nil } {
+		m.nc.logits_f32_buf = unsafe { &f32(cuda.malloc_device(u64(vocab) * 4)!) }
+	}
+	if m.nc.d_pos == unsafe { nil } {
+		m.nc.d_pos = unsafe { &i32(cuda.malloc_device(4)!) }
+	}
+	if m.nc.d_slot_ids == unsafe { nil } {
+		m.nc.d_slot_ids = unsafe { &i32(cuda.malloc_device(u64(meta_cap) * 4)!) }
+	}
+	if m.nc.d_positions == unsafe { nil } {
+		m.nc.d_positions = unsafe { &i32(cuda.malloc_device(u64(meta_cap) * 4)!) }
+	}
+	if m.nc.h_pinned_meta == unsafe { nil } {
+		m.nc.h_pinned_meta = unsafe { &i32(cuda.malloc_host_pinned(u64(3 * meta_cap) * 4)!) }
+	}
+	if m.nc.h_pinned_out == unsafe { nil } {
+		m.nc.h_pinned_out = unsafe { &i32(cuda.malloc_host_pinned(u64(meta_cap) * 4)!) }
+	}
+	if m.nc.h_pinned_mtp_toks == unsafe { nil } {
+		m.nc.h_pinned_mtp_toks = unsafe { &i32(cuda.malloc_host_pinned(u64(meta_cap) * 4)!) }
+	}
+	m.ensure_nc_mtp_graph_buffers()!
+	if m.nc.mtp_e_buf == unsafe { nil } {
+		m.nc.mtp_e_buf = cuda.malloc_device(u64(h) * 2)!
+	}
+	if m.nc.mtp_h_buf == unsafe { nil } {
+		m.nc.mtp_h_buf = cuda.malloc_device(u64(h) * 2)!
+	}
+	if m.nc.mtp_cat_buf == unsafe { nil } {
+		m.nc.mtp_cat_buf = cuda.malloc_device(u64(h * 2) * 2)!
+	}
+	if m.nc.mtp_proj_buf == unsafe { nil } {
+		m.nc.mtp_proj_buf = cuda.malloc_device(u64(h) * 2)!
+	}
+	if m.nc.last_hidden_f16 == unsafe { nil } {
+		m.nc.last_hidden_f16 = cuda.malloc_device(u64(meta_cap) * u64(h) * 2)!
+	}
+	if m.nc.verify_hidden_staging_f16 == unsafe { nil } {
+		m.nc.verify_hidden_staging_f16 = cuda.malloc_device(u64(nc_proj_keep_max_stride) * u64(h) * 2)!
+	}
+
+	if m.nc.scratch_rows_cap >= rows && m.nc.wide_res_state != unsafe { nil } {
+		return
+	}
+	if m.nc.scratch_rows_cap > 0 || m.nc.wide_res_state != unsafe { nil }
+		|| m.nc.decode_graph_captured.len > 0 || m.nc.verify_graph_captured.len > 0
+		|| m.nc.mtp_graph_captured.len > 0 {
+		nc_check(cuda.stream_synchronize(m.streams.compute), 'stream_synchronize(ensure_nc_scratch)')!
+	}
+	if m.nc.decode_graph_captured.len > 0 {
+		m.nc.decode_graph.invalidate_captured()
+		m.nc.decode_graph_captured.clear()
+	}
+	if m.nc.verify_graph_captured.len > 0 {
+		m.nc.verify_graph.invalidate_captured()
+		m.nc.verify_graph_captured.clear()
+	}
+	m.invalidate_nc_mtp_graph()
+	nc_free_dev(&m.nc.wide_res_state)
+	nc_free_dev(&m.nc.norm_buf)
+	nc_free_dev(&m.nc.shortcut_norm_buf)
+	nc_free_dev(&m.nc.sub_out_buf)
+	nc_free_dev(&m.nc.q_buf)
+	nc_free_dev(&m.nc.k_buf)
+	nc_free_dev(&m.nc.v_buf)
+	nc_free_dev(&m.nc.attn_out_buf)
+	nc_free_dev(&m.nc.gdp_gate_buf)
+	nc_free_dev(&m.nc.gdp_decay_buf)
+	nc_free_dev(&m.nc.gdp_beta_buf)
+	nc_free_dev(&m.nc.idx_q_buf)
+	nc_free_dev(&m.nc.idx_k_buf)
+	nc_free_dev(&m.nc.idx_w_buf)
+	if m.nc.idx_topk_buf != unsafe { nil } {
+		cuda.free_device(voidptr(m.nc.idx_topk_buf))
+		m.nc.idx_topk_buf = unsafe { nil }
+	}
+	nc_free_dev(&m.nc.ffn_h_buf)
+	nc_free_dev(&m.nc.ffn_act_buf)
+	if m.nc.moe_ids_pinned != unsafe { nil } {
+		cuda.free_host_pinned(m.nc.moe_ids_pinned)
+		m.nc.moe_ids_pinned = unsafe { nil }
+		m.nc.moe_ids_pinned_cap = 0
+	}
+	if m.nc.moe_ids_buf != unsafe { nil } {
+		cuda.free_device(voidptr(m.nc.moe_ids_buf))
+		m.nc.moe_ids_buf = unsafe { nil }
+	}
+	if m.nc.moe_weights_buf != unsafe { nil } {
+		cuda.free_device(voidptr(m.nc.moe_weights_buf))
+		m.nc.moe_weights_buf = unsafe { nil }
+	}
+	nc_free_dev(&m.nc.moe_latent_buf)
+	nc_free_dev(&m.nc.moe_sum_buf)
+	nc_free_dev(&m.nc.moe_norm_buf)
+	nc_free_dev(&m.nc.moe_exp_h_buf)
+	nc_free_dev(&m.nc.moe_exp_act_buf)
+	nc_free_dev(&m.nc.moe_exp_out_buf)
+	nc_free_dev(&m.nc.moe_batched_h_buf)
+	nc_free_dev(&m.nc.exl3_work_x)
+	nc_free_dev(&m.nc.exl3_work_x_aux)
+	if m.nc.d_token_ids != unsafe { nil } {
+		cuda.free_device(voidptr(m.nc.d_token_ids))
+		m.nc.d_token_ids = unsafe { nil }
+	}
+	if m.nc.d_logprobs != unsafe { nil } {
+		cuda.free_device(voidptr(m.nc.d_logprobs))
+		m.nc.d_logprobs = unsafe { nil }
+	}
+	m.nc.scratch_rows_cap = 0
+
+	cap_r := if rows > 16 { rows } else { 16 }
+	m.nc.wide_res_state = cuda.malloc_device(u64(cap_r) * u64(num_res) * u64(h) * 2)!
+	m.nc.norm_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
+	m.nc.shortcut_norm_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
+	m.nc.sub_out_buf = cuda.malloc_device(u64(cap_r) * u64(h) * 2)!
+	m.nc.q_buf = cuda.malloc_device(u64(cap_r) * u64(max_q_dim) * 2)!
+	m.nc.k_buf = cuda.malloc_device(u64(cap_r) * u64(max_k_dim) * 2)!
+	m.nc.v_buf = cuda.malloc_device(u64(cap_r) * u64(max_v_dim) * 2)!
+	m.nc.attn_out_buf = cuda.malloc_device(u64(cap_r) * u64(max_v_dim) * 2)!
+	nc_check(cuda.memset_async(m.nc.attn_out_buf, 0, u64(cap_r) * u64(max_v_dim) * 2, m.streams.compute),
+		'memset_async(attn_out_buf)')!
+	m.nc.gdp_gate_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv * gdp_dv) * 2)!
+	m.nc.gdp_decay_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv) * 2)!
+	m.nc.gdp_beta_buf = cuda.malloc_device(u64(cap_r) * u64(gdp_hv * n_hh) * 2)!
+	m.nc.idx_q_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_nh * dsa_hd) * 2)!
+	m.nc.idx_k_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_hd) * 2)!
+	m.nc.idx_w_buf = cuda.malloc_device(u64(cap_r) * u64(dsa_nh) * 2)!
+	m.nc.idx_topk_buf = unsafe { &i32(cuda.malloc_device(u64(cap_r) * u64(dsa_topk) * 4)!) }
+	m.nc.ffn_h_buf = cuda.malloc_device(u64(cap_r) * u64(max_inter) * 2)!
+	m.nc.ffn_act_buf = cuda.malloc_device(u64(cap_r) * u64(max_inter) * 2)!
+	m.nc.moe_ids_buf = unsafe { &i32(cuda.malloc_device(u64(cap_r) * u64(top_k) * 4)!) }
+	m.nc.moe_weights_buf = unsafe { &f32(cuda.malloc_device(u64(cap_r) * u64(top_k) * 4)!) }
+	m.nc.moe_latent_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
+	m.nc.moe_sum_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
+	m.nc.moe_norm_buf = cuda.malloc_device(u64(cap_r) * u64(latent_dim) * 2)!
+	m.nc.moe_exp_h_buf = cuda.malloc_device(u64(cap_r) * u64(moe_inter) * 2)!
+	m.nc.moe_exp_act_buf = cuda.malloc_device(u64(cap_r) * u64(moe_inter) * 2)!
+	m.nc.moe_exp_out_buf = cuda.malloc_device(u64(cap_r) * u64(math.max(latent_dim, h)) * 2)!
+	m.nc.moe_batched_h_buf = cuda.malloc_device(u64(cap_r) * u64(top_k) * u64(moe_inter) * 2)!
+	m.nc.exl3_work_x = cuda.malloc_device(u64(cap_r) * u64(math.max(h * 2, max_inter)) * 2)!
+	m.nc.exl3_work_x_aux = cuda.malloc_device(u64(cap_r) * u64(math.max(h * 2, max_inter)) * 2)!
+	m.nc.d_token_ids = unsafe { &i32(cuda.malloc_device(u64(cap_r) * 4)!) }
+	m.nc.d_logprobs = unsafe { &f32(cuda.malloc_device(u64(cap_r) * 4)!) }
+	m.nc.scratch_rows_cap = cap_r
+}
+
+fn nc_free_dev(p &voidptr) {
+	unsafe {
+		if *p != nil {
+			cuda.free_device(*p)
+			*p = nil
+		}
+	}
+}
+
+fn nc_ptr_in_list(p voidptr, list []voidptr) bool {
+	if p == unsafe { nil } {
+		return false
+	}
+	for item in list {
+		if item == p {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn (mut m Qwen4ExpModel) free_nemochonk_resources() {
+	if cuda.is_cuda_enabled() && m.streams.compute != unsafe { nil } {
+		rc := cuda.stream_synchronize(m.streams.compute)
+		if rc != 0 {
+			eprintln('[nemochonk] free_nemochonk_resources: stream_synchronize rc=${rc}')
+		}
+	}
+	m.nc.decode_graph.destroy()
+	m.nc.decode_graph_captured.clear()
+	m.nc.verify_graph.destroy()
+	m.nc.verify_graph_captured.clear()
+	m.free_nc_mtp_graph_buffers()
+	if cuda.is_cuda_enabled() {
+		if m.nc.mtp_subvocab.h_stage_w != unsafe { nil } {
+			cuda.free_host_pinned(m.nc.mtp_subvocab.h_stage_w)
+			m.nc.mtp_subvocab.h_stage_w = unsafe { nil }
+		}
+		if m.nc.mtp_subvocab.h_stage_sc != unsafe { nil } {
+			cuda.free_host_pinned(voidptr(m.nc.mtp_subvocab.h_stage_sc))
+			m.nc.mtp_subvocab.h_stage_sc = unsafe { nil }
+		}
+		if m.nc.mtp_subvocab.h_stage_ids != unsafe { nil } {
+			cuda.free_host_pinned(voidptr(m.nc.mtp_subvocab.h_stage_ids))
+			m.nc.mtp_subvocab.h_stage_ids = unsafe { nil }
+		}
+		if m.nc.mtp_subvocab.stage_done_ev != unsafe { nil } {
+			cuda.event_destroy(m.nc.mtp_subvocab.stage_done_ev)
+			m.nc.mtp_subvocab.stage_done_ev = unsafe { nil }
+		}
+		m.nc.mtp_subvocab.stage_cap = 0
+		m.nc.mtp_subvocab.stage_done_armed = false
+	}
+	m.free_nc_stage_and_outer_ptrs()
+	m.free_nemochonk_proj_keep_buffers()
+
+	if cuda.is_cuda_enabled() {
+		if m.streams.compute != unsafe { nil } && m.nc.gdp_ssm_state.len > 0
+			&& m.nc.gdp_ssm_state[0].len > 0
+			&& nc_ptr_in_list(voidptr(m.nc.gdp_ssm_state[0][0]), m.nc.owned_dev_ptrs) {
+			rc_l2 := cuda.reset_l2_persist_window(m.streams.compute)
+			if rc_l2 != 0 {
+				eprintln('[nemochonk] WARN: reset_l2_persist_window rc=${rc_l2}')
+			}
+		}
+		for p in m.nc.owned_dev_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for slot_arr in m.nc.gdp_conv_q {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.gdp_conv_k {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.gdp_conv_v {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.gdp_ssm_state {
+			if slot_arr.len > 0 && nc_ptr_in_list(voidptr(slot_arr[0]), m.nc.owned_dev_ptrs) {
+				continue
+			}
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(voidptr(p))
+				}
+			}
+		}
+		for p in m.nc.d_gdp_conv_q_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_gdp_conv_k_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_gdp_conv_v_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_gdp_ssm_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for slot_arr in m.nc.dsa_k_cache {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.dsa_v_cache {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.dsa_idx_k_cache {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.dsa_k_scale {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.dsa_v_scale {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.dsa_idx_k_scale {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for p in m.nc.d_dsa_k_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_v_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_idx_k_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_k_scale_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_v_scale_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_idx_k_scale_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.mtp_dsa_k_cache {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for p in m.nc.mtp_dsa_v_cache {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for p in m.nc.mtp_dsa_idx_k_cache {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for p in m.nc.mtp_dsa_k_scale {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for p in m.nc.mtp_dsa_v_scale {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for p in m.nc.mtp_dsa_idx_k_scale {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for slot_arr in m.nc.stage_gdp_conv_q {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.stage_gdp_conv_k {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.stage_gdp_conv_v {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(p)
+				}
+			}
+		}
+		for slot_arr in m.nc.stage_gdp_ssm_state {
+			for p in slot_arr {
+				if p != unsafe { nil } {
+					cuda.free_device(voidptr(p))
+				}
+			}
+		}
+		for slot_steps in m.nc.verify_gdp_conv_q {
+			for step_arr in slot_steps {
+				for p in step_arr {
+					if p != unsafe { nil } {
+						cuda.free_device(p)
+					}
+				}
+			}
+		}
+		for slot_steps in m.nc.verify_gdp_conv_k {
+			for step_arr in slot_steps {
+				for p in step_arr {
+					if p != unsafe { nil } {
+						cuda.free_device(p)
+					}
+				}
+			}
+		}
+		for slot_steps in m.nc.verify_gdp_conv_v {
+			for step_arr in slot_steps {
+				for p in step_arr {
+					if p != unsafe { nil } {
+						cuda.free_device(p)
+					}
+				}
+			}
+		}
+		for slot_steps in m.nc.verify_gdp_ssm_state {
+			for step_arr in slot_steps {
+				for p in step_arr {
+					if p != unsafe { nil } {
+						cuda.free_device(voidptr(p))
+					}
+				}
+			}
+		}
+		for p in m.nc.d_verify_gdp_conv_q_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_verify_gdp_conv_k_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_verify_gdp_conv_v_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_verify_gdp_ssm_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.verify_hidden_f16 {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for p in m.nc.verify_hidden_large_f16 {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		for p in m.nc.pending_mtp_h {
+			if p != unsafe { nil } {
+				cuda.free_device(p)
+			}
+		}
+		nc_free_dev(&m.nc.verify_hidden_staging_f16)
+		nc_free_dev(&m.nc.wide_res_state)
+		nc_free_dev(&m.nc.norm_buf)
+		nc_free_dev(&m.nc.shortcut_norm_buf)
+		nc_free_dev(&m.nc.sub_out_buf)
+		nc_free_dev(&m.nc.q_buf)
+		nc_free_dev(&m.nc.k_buf)
+		nc_free_dev(&m.nc.v_buf)
+		nc_free_dev(&m.nc.attn_out_buf)
+		nc_free_dev(&m.nc.gdp_gate_buf)
+		nc_free_dev(&m.nc.gdp_decay_buf)
+		nc_free_dev(&m.nc.gdp_beta_buf)
+		nc_free_dev(&m.nc.idx_q_buf)
+		nc_free_dev(&m.nc.idx_k_buf)
+		nc_free_dev(&m.nc.idx_w_buf)
+		if m.nc.idx_topk_buf != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.idx_topk_buf))
+			m.nc.idx_topk_buf = unsafe { nil }
+		}
+		nc_free_dev(&m.nc.ffn_h_buf)
+		nc_free_dev(&m.nc.ffn_act_buf)
+		if m.nc.moe_ids_buf != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.moe_ids_buf))
+			m.nc.moe_ids_buf = unsafe { nil }
+		}
+		if m.nc.moe_weights_buf != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.moe_weights_buf))
+			m.nc.moe_weights_buf = unsafe { nil }
+		}
+		nc_free_dev(&m.nc.moe_latent_buf)
+		nc_free_dev(&m.nc.moe_sum_buf)
+		nc_free_dev(&m.nc.moe_norm_buf)
+		nc_free_dev(&m.nc.moe_exp_h_buf)
+		nc_free_dev(&m.nc.moe_exp_act_buf)
+		nc_free_dev(&m.nc.moe_exp_out_buf)
+		nc_free_dev(&m.nc.moe_batched_h_buf)
+		if m.nc.moe_scalar_w_buf != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.moe_scalar_w_buf))
+			m.nc.moe_scalar_w_buf = unsafe { nil }
+		}
+		nc_free_dev(&m.nc.exl3_work_x)
+		nc_free_dev(&m.nc.exl3_work_x_aux)
+		nc_free_dev(&m.nc.logits_f16_buf)
+		if m.nc.logits_f32_buf != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.logits_f32_buf))
+			m.nc.logits_f32_buf = unsafe { nil }
+		}
+		if m.nc.d_token_ids != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.d_token_ids))
+			m.nc.d_token_ids = unsafe { nil }
+		}
+		if m.nc.d_logprobs != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.d_logprobs))
+			m.nc.d_logprobs = unsafe { nil }
+		}
+		if m.nc.d_pos != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.d_pos))
+			m.nc.d_pos = unsafe { nil }
+		}
+		if m.nc.d_slot_ids != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.d_slot_ids))
+			m.nc.d_slot_ids = unsafe { nil }
+		}
+		if m.nc.d_positions != unsafe { nil } {
+			cuda.free_device(voidptr(m.nc.d_positions))
+			m.nc.d_positions = unsafe { nil }
+		}
+		if m.nc.h_pinned_meta != unsafe { nil } {
+			cuda.free_host_pinned(voidptr(m.nc.h_pinned_meta))
+			m.nc.h_pinned_meta = unsafe { nil }
+		}
+		if m.nc.h_pinned_out != unsafe { nil } {
+			cuda.free_host_pinned(voidptr(m.nc.h_pinned_out))
+			m.nc.h_pinned_out = unsafe { nil }
+		}
+		if m.nc.h_pinned_mtp_toks != unsafe { nil } {
+			cuda.free_host_pinned(voidptr(m.nc.h_pinned_mtp_toks))
+			m.nc.h_pinned_mtp_toks = unsafe { nil }
+		}
+		nc_free_dev(&m.nc.mtp_e_buf)
+		nc_free_dev(&m.nc.mtp_h_buf)
+		nc_free_dev(&m.nc.mtp_cat_buf)
+		nc_free_dev(&m.nc.mtp_proj_buf)
+		nc_free_dev(&m.nc.last_hidden_f16)
+	}
+
+	m.nc.owned_dev_ptrs.clear()
+	m.nc.gdp_conv_q.clear()
+	m.nc.gdp_conv_k.clear()
+	m.nc.gdp_conv_v.clear()
+	m.nc.gdp_ssm_state.clear()
+	m.nc.d_gdp_conv_q_ptrs.clear()
+	m.nc.d_gdp_conv_k_ptrs.clear()
+	m.nc.d_gdp_conv_v_ptrs.clear()
+	m.nc.d_gdp_ssm_ptrs.clear()
+	m.nc.dsa_use_fp8 = false
+	m.nc.dsa_k_cache.clear()
+	m.nc.dsa_v_cache.clear()
+	m.nc.dsa_idx_k_cache.clear()
+	m.nc.dsa_k_scale.clear()
+	m.nc.dsa_v_scale.clear()
+	m.nc.dsa_idx_k_scale.clear()
+	m.nc.d_dsa_k_ptrs.clear()
+	m.nc.d_dsa_v_ptrs.clear()
+	m.nc.d_dsa_idx_k_ptrs.clear()
+	m.nc.d_dsa_k_scale_ptrs.clear()
+	m.nc.d_dsa_v_scale_ptrs.clear()
+	m.nc.d_dsa_idx_k_scale_ptrs.clear()
+	m.nc.dsa_slot_caps.clear()
+	m.nc.dsa_kv_lens.clear()
+	m.nc.mtp_dsa_k_cache.clear()
+	m.nc.mtp_dsa_v_cache.clear()
+	m.nc.mtp_dsa_idx_k_cache.clear()
+	m.nc.mtp_dsa_k_scale.clear()
+	m.nc.mtp_dsa_v_scale.clear()
+	m.nc.mtp_dsa_idx_k_scale.clear()
+	m.nc.mtp_dsa_slot_caps.clear()
+	m.nc.mtp_dsa_kv_lens.clear()
+	m.nc.saved_mtp_dsa_kv_lens.clear()
+	m.nc.stage_gdp_conv_q.clear()
+	m.nc.stage_gdp_conv_k.clear()
+	m.nc.stage_gdp_conv_v.clear()
+	m.nc.stage_gdp_ssm_state.clear()
+	m.nc.saved_dsa_kv_lens.clear()
+	m.nc.stage_slot_allocated.clear()
+	m.nc.stage_slot_valid.clear()
+	m.nc.verify_gdp_conv_q.clear()
+	m.nc.verify_gdp_conv_k.clear()
+	m.nc.verify_gdp_conv_v.clear()
+	m.nc.verify_gdp_ssm_state.clear()
+	m.nc.d_verify_gdp_conv_q_ptrs.clear()
+	m.nc.d_verify_gdp_conv_k_ptrs.clear()
+	m.nc.d_verify_gdp_conv_v_ptrs.clear()
+	m.nc.d_verify_gdp_ssm_ptrs.clear()
+	m.nc.verify_hidden_f16.clear()
+	m.nc.verify_hidden_caps.clear()
+	m.nc.verify_hidden_large_f16.clear()
+	m.nc.verify_slot_allocated.clear()
+	m.nc.verify_slot_stride.clear()
+	m.nc.verify_slot_toks.clear()
+	m.nc.pending_mtp_h.clear()
+	m.nc.pending_mtp_valid.clear()
+	m.nc.pending_mtp_pos.clear()
+	m.nc.wide_res_readout_logit = unsafe { nil }
+	for mut lw in m.nc.layers {
+		lw.attn_conn = NemoChonkConnectionWeights{}
+		lw.ffn_conn = NemoChonkConnectionWeights{}
+		lw.gdp_a_log = unsafe { nil }
+		lw.gdp_dt_bias = unsafe { nil }
+		lw.shortcut_moe_reader_logit = unsafe { nil }
+		lw.moe_router_biases = unsafe { nil }
+	}
+	m.nc.mtp.layer.attn_conn = NemoChonkConnectionWeights{}
+	m.nc.mtp.layer.ffn_conn = NemoChonkConnectionWeights{}
+	m.nc.mtp.layer.gdp_a_log = unsafe { nil }
+	m.nc.mtp.layer.gdp_dt_bias = unsafe { nil }
+	m.nc.mtp.layer.shortcut_moe_reader_logit = unsafe { nil }
+	m.nc.mtp.layer.moe_router_biases = unsafe { nil }
+	m.nc.scratch_rows_cap = 0
+	m.nc.max_slots = 0
+	m.nc.dsa_kv_cap = 0
+	m.nc.loaded = false
+}
+
+pub fn (mut m Qwen4ExpModel) resize_nemochonk_slots(new_max_batch int) ! {
+	if new_max_batch <= 0 {
+		return error('resize_nemochonk_slots: invalid new_max_batch=${new_max_batch}')
+	}
+	if new_max_batch <= m.nc.max_slots {
+		return
+	}
+	if cuda.is_cuda_enabled() && m.streams.compute != unsafe { nil } {
+		nc_check(cuda.stream_synchronize(m.streams.compute), 'stream_synchronize(resize_nemochonk_slots)')!
+	}
+	if m.nc.decode_graph_captured.len > 0 {
+		m.nc.decode_graph.invalidate_captured()
+		m.nc.decode_graph_captured.clear()
+	}
+	if m.nc.verify_graph_captured.len > 0 {
+		m.nc.verify_graph.invalidate_captured()
+		m.nc.verify_graph_captured.clear()
+	}
+	m.invalidate_nc_mtp_graph()
+
+	for m.nc.dsa_kv_lens.len < new_max_batch {
+		m.nc.dsa_kv_lens << 0
+	}
+	for m.nc.dsa_slot_caps.len < new_max_batch {
+		m.nc.dsa_slot_caps << 0
+	}
+	for m.nc.dsa_k_cache.len < new_max_batch {
+		m.nc.dsa_k_cache << []voidptr{}
+		m.nc.dsa_v_cache << []voidptr{}
+		m.nc.dsa_idx_k_cache << []voidptr{}
+	}
+	for m.nc.dsa_k_scale.len < new_max_batch {
+		m.nc.dsa_k_scale << []voidptr{}
+		m.nc.dsa_v_scale << []voidptr{}
+		m.nc.dsa_idx_k_scale << []voidptr{}
+	}
+	for m.nc.mtp_dsa_kv_lens.len < new_max_batch {
+		m.nc.mtp_dsa_kv_lens << 0
+	}
+	for m.nc.saved_mtp_dsa_kv_lens.len < new_max_batch {
+		m.nc.saved_mtp_dsa_kv_lens << 0
+	}
+	for m.nc.mtp_dsa_slot_caps.len < new_max_batch {
+		m.nc.mtp_dsa_slot_caps << 0
+	}
+	for m.nc.mtp_dsa_k_cache.len < new_max_batch {
+		m.nc.mtp_dsa_k_cache << voidptr(0)
+		m.nc.mtp_dsa_v_cache << voidptr(0)
+		m.nc.mtp_dsa_idx_k_cache << voidptr(0)
+	}
+	for m.nc.mtp_dsa_k_scale.len < new_max_batch {
+		m.nc.mtp_dsa_k_scale << voidptr(0)
+		m.nc.mtp_dsa_v_scale << voidptr(0)
+		m.nc.mtp_dsa_idx_k_scale << voidptr(0)
+	}
+	for m.nc.stage_gdp_conv_q.len < new_max_batch {
+		m.nc.stage_gdp_conv_q << []voidptr{}
+		m.nc.stage_gdp_conv_k << []voidptr{}
+		m.nc.stage_gdp_conv_v << []voidptr{}
+		m.nc.stage_gdp_ssm_state << []&f32{}
+	}
+	for m.nc.saved_dsa_kv_lens.len < new_max_batch {
+		m.nc.saved_dsa_kv_lens << 0
+	}
+	for m.nc.stage_slot_allocated.len < new_max_batch {
+		m.nc.stage_slot_allocated << false
+	}
+	for m.nc.stage_slot_valid.len < new_max_batch {
+		m.nc.stage_slot_valid << false
+	}
+	for m.nc.verify_gdp_conv_q.len < new_max_batch {
+		m.nc.verify_gdp_conv_q << [][]voidptr{}
+		m.nc.verify_gdp_conv_k << [][]voidptr{}
+		m.nc.verify_gdp_conv_v << [][]voidptr{}
+		m.nc.verify_gdp_ssm_state << [][]&f32{}
+	}
+	for m.nc.verify_hidden_f16.len < new_max_batch {
+		m.nc.verify_hidden_f16 << voidptr(0)
+	}
+	for m.nc.verify_hidden_caps.len < new_max_batch {
+		m.nc.verify_hidden_caps << 0
+	}
+	for m.nc.verify_hidden_large_f16.len < new_max_batch {
+		m.nc.verify_hidden_large_f16 << voidptr(0)
+	}
+	for m.nc.verify_slot_allocated.len < new_max_batch {
+		m.nc.verify_slot_allocated << false
+	}
+	for m.nc.verify_slot_stride.len < new_max_batch {
+		m.nc.verify_slot_stride << 0
+	}
+	for m.nc.verify_slot_toks.len < new_max_batch {
+		m.nc.verify_slot_toks << []u32{}
+	}
+	for m.nc.pending_mtp_h.len < new_max_batch {
+		m.nc.pending_mtp_h << voidptr(0)
+		m.nc.pending_mtp_valid << false
+		m.nc.pending_mtp_pos << 0
+	}
+	m.resize_nemochonk_proj_keep_slots(new_max_batch)
+
+	if !cuda.is_cuda_enabled() || m.device_arena.dry_run {
+		m.nc.max_slots = new_max_batch
+		return
+	}
+
+	cfg := m.manifest.cfg
+	gdp_hv := if cfg.gdp_n_v_heads > 0 { cfg.gdp_n_v_heads } else { 32 }
+	gdp_dk := if cfg.gdp_qk_head_dim > 0 { cfg.gdp_qk_head_dim } else { 128 }
+	gdp_dv := if cfg.gdp_v_head_dim > 0 { cfg.gdp_v_head_dim } else { 64 }
+	n_hh := if cfg.gdp_num_householder > 0 { cfg.gdp_num_householder } else { 3 }
+	gdp_k := if cfg.gdp_conv_kernel_size > 0 { cfg.gdp_conv_kernel_size } else { 4 }
+	vocab := if cfg.vocab_size > 0 { cfg.vocab_size } else { 131072 }
+	mut n_gdp := 0
+	mut n_dsa := 0
+	for sp in cfg.layer_specs {
+		if sp.has_gdp {
+			n_gdp++
+		}
+		if sp.has_dsa {
+			n_dsa++
+		}
+	}
+
+	// Grow GDP per-slot states and rebuild GDP pointer tables when already initialized.
+	if n_gdp > 0 && m.nc.gdp_ssm_state.len > 0 && m.nc.gdp_ssm_state.len < new_max_batch {
+		conv_q_bytes := u64(gdp_hv) * u64(gdp_dk) * u64(gdp_k) * 2
+		conv_k_bytes := u64(gdp_hv) * u64(n_hh) * u64(gdp_dk) * u64(gdp_k) * 2
+		conv_v_bytes := u64(gdp_hv) * u64(n_hh) * u64(gdp_dv) * u64(gdp_k) * 2
+		ssm_bytes := u64(gdp_hv) * u64(gdp_dk) * u64(gdp_dv) * 4
+		for _ in m.nc.gdp_ssm_state.len .. new_max_batch {
+			mut slot_cq := []voidptr{cap: n_gdp}
+			mut slot_ck := []voidptr{cap: n_gdp}
+			mut slot_cv := []voidptr{cap: n_gdp}
+			mut slot_ss := []&f32{cap: n_gdp}
+			ssm_slab := cuda.malloc_device(u64(n_gdp) * ssm_bytes)!
+			nc_check(cuda.memset_async(ssm_slab, 0, u64(n_gdp) * ssm_bytes, m.streams.compute),
+				'memset_async(resize_gdp_ssm_slab)')!
+			m.nc.owned_dev_ptrs << ssm_slab
+			for gidx := 0; gidx < n_gdp; gidx++ {
+				cq := cuda.malloc_device(conv_q_bytes) or {
+					for p in slot_cq { cuda.free_device(p) }
+					for p in slot_ck { cuda.free_device(p) }
+					for p in slot_cv { cuda.free_device(p) }
+					return err
+				}
+				ck := cuda.malloc_device(conv_k_bytes) or {
+					cuda.free_device(cq)
+					for p in slot_cq { cuda.free_device(p) }
+					for p in slot_ck { cuda.free_device(p) }
+					for p in slot_cv { cuda.free_device(p) }
+					return err
+				}
+				cv := cuda.malloc_device(conv_v_bytes) or {
+					cuda.free_device(ck)
+					cuda.free_device(cq)
+					for p in slot_cq { cuda.free_device(p) }
+					for p in slot_ck { cuda.free_device(p) }
+					for p in slot_cv { cuda.free_device(p) }
+					return err
+				}
+				nc_check(cuda.memset_async(cq, 0, conv_q_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_q)')!
+				nc_check(cuda.memset_async(ck, 0, conv_k_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_k)')!
+				nc_check(cuda.memset_async(cv, 0, conv_v_bytes, m.streams.compute), 'memset_async(resize_gdp_conv_v)')!
+				slot_cq << cq
+				slot_ck << ck
+				slot_cv << cv
+				slot_ss << unsafe { &f32(voidptr(u64(ssm_slab) + u64(gidx) * ssm_bytes)) }
+			}
+			m.nc.gdp_conv_q << slot_cq
+			m.nc.gdp_conv_k << slot_ck
+			m.nc.gdp_conv_v << slot_cv
+			m.nc.gdp_ssm_state << slot_ss
+		}
+		mut new_cq_ptrs := []&voidptr{cap: n_gdp}
+		mut new_ck_ptrs := []&voidptr{cap: n_gdp}
+		mut new_cv_ptrs := []&voidptr{cap: n_gdp}
+		mut new_ss_ptrs := []&voidptr{cap: n_gdp}
+		for gidx := 0; gidx < n_gdp; gidx++ {
+			mut cq_tbl := []voidptr{cap: new_max_batch}
+			mut ck_tbl := []voidptr{cap: new_max_batch}
+			mut cv_tbl := []voidptr{cap: new_max_batch}
+			mut ss_tbl := []voidptr{cap: new_max_batch}
+			for sid := 0; sid < new_max_batch; sid++ {
+				cq_tbl << m.nc.gdp_conv_q[sid][gidx]
+				ck_tbl << m.nc.gdp_conv_k[sid][gidx]
+				cv_tbl << m.nc.gdp_conv_v[sid][gidx]
+				ss_tbl << voidptr(m.nc.gdp_ssm_state[sid][gidx])
+			}
+			tcq := nc_alloc_ptr_table(cq_tbl) or {
+				for p in new_cq_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_ck_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_cv_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_ss_ptrs { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tck := nc_alloc_ptr_table(ck_tbl) or {
+				cuda.free_device(voidptr(tcq))
+				for p in new_cq_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_ck_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_cv_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_ss_ptrs { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tcv := nc_alloc_ptr_table(cv_tbl) or {
+				cuda.free_device(voidptr(tck))
+				cuda.free_device(voidptr(tcq))
+				for p in new_cq_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_ck_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_cv_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_ss_ptrs { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tss := nc_alloc_ptr_table(ss_tbl) or {
+				cuda.free_device(voidptr(tcv))
+				cuda.free_device(voidptr(tck))
+				cuda.free_device(voidptr(tcq))
+				for p in new_cq_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_ck_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_cv_ptrs { cuda.free_device(voidptr(p)) }
+				for p in new_ss_ptrs { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			new_cq_ptrs << tcq
+			new_ck_ptrs << tck
+			new_cv_ptrs << tcv
+			new_ss_ptrs << tss
+		}
+		for p in m.nc.d_gdp_conv_q_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_gdp_conv_k_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_gdp_conv_v_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_gdp_ssm_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		m.nc.d_gdp_conv_q_ptrs = new_cq_ptrs
+		m.nc.d_gdp_conv_k_ptrs = new_ck_ptrs
+		m.nc.d_gdp_conv_v_ptrs = new_cv_ptrs
+		m.nc.d_gdp_ssm_ptrs = new_ss_ptrs
+		m.rebuild_nc_gdp_layer_ptrs()!
+	}
+
+	// Rebuild DSA pointer tables when already allocated.
+	if n_dsa > 0 && m.nc.d_dsa_k_ptrs.len > 0 {
+		mut new_dk := []&voidptr{cap: n_dsa}
+		mut new_dv := []&voidptr{cap: n_dsa}
+		mut new_dik := []&voidptr{cap: n_dsa}
+		mut new_dks := []&voidptr{cap: n_dsa}
+		mut new_dvs := []&voidptr{cap: n_dsa}
+		mut new_diks := []&voidptr{cap: n_dsa}
+		for kv_idx := 0; kv_idx < n_dsa; kv_idx++ {
+			mut k_tbl := []voidptr{cap: new_max_batch}
+			mut v_tbl := []voidptr{cap: new_max_batch}
+			mut ik_tbl := []voidptr{cap: new_max_batch}
+			mut ks_tbl := []voidptr{cap: new_max_batch}
+			mut vs_tbl := []voidptr{cap: new_max_batch}
+			mut iks_tbl := []voidptr{cap: new_max_batch}
+			for sid := 0; sid < new_max_batch; sid++ {
+				if kv_idx < m.nc.dsa_k_cache[sid].len {
+					k_tbl << m.nc.dsa_k_cache[sid][kv_idx]
+					v_tbl << m.nc.dsa_v_cache[sid][kv_idx]
+					ik_tbl << m.nc.dsa_idx_k_cache[sid][kv_idx]
+				} else {
+					k_tbl << voidptr(unsafe { nil })
+					v_tbl << voidptr(unsafe { nil })
+					ik_tbl << voidptr(unsafe { nil })
+				}
+				if sid < m.nc.dsa_k_scale.len && kv_idx < m.nc.dsa_k_scale[sid].len {
+					ks_tbl << m.nc.dsa_k_scale[sid][kv_idx]
+					vs_tbl << m.nc.dsa_v_scale[sid][kv_idx]
+					iks_tbl << m.nc.dsa_idx_k_scale[sid][kv_idx]
+				} else {
+					ks_tbl << voidptr(unsafe { nil })
+					vs_tbl << voidptr(unsafe { nil })
+					iks_tbl << voidptr(unsafe { nil })
+				}
+			}
+			tdk := nc_alloc_ptr_table(k_tbl) or {
+				for p in new_dk { cuda.free_device(voidptr(p)) }
+				for p in new_dv { cuda.free_device(voidptr(p)) }
+				for p in new_dik { cuda.free_device(voidptr(p)) }
+				for p in new_dks { cuda.free_device(voidptr(p)) }
+				for p in new_dvs { cuda.free_device(voidptr(p)) }
+				for p in new_diks { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tdv := nc_alloc_ptr_table(v_tbl) or {
+				cuda.free_device(voidptr(tdk))
+				for p in new_dk { cuda.free_device(voidptr(p)) }
+				for p in new_dv { cuda.free_device(voidptr(p)) }
+				for p in new_dik { cuda.free_device(voidptr(p)) }
+				for p in new_dks { cuda.free_device(voidptr(p)) }
+				for p in new_dvs { cuda.free_device(voidptr(p)) }
+				for p in new_diks { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tdik := nc_alloc_ptr_table(ik_tbl) or {
+				cuda.free_device(voidptr(tdv))
+				cuda.free_device(voidptr(tdk))
+				for p in new_dk { cuda.free_device(voidptr(p)) }
+				for p in new_dv { cuda.free_device(voidptr(p)) }
+				for p in new_dik { cuda.free_device(voidptr(p)) }
+				for p in new_dks { cuda.free_device(voidptr(p)) }
+				for p in new_dvs { cuda.free_device(voidptr(p)) }
+				for p in new_diks { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tdks := nc_alloc_ptr_table(ks_tbl) or {
+				cuda.free_device(voidptr(tdik))
+				cuda.free_device(voidptr(tdv))
+				cuda.free_device(voidptr(tdk))
+				for p in new_dk { cuda.free_device(voidptr(p)) }
+				for p in new_dv { cuda.free_device(voidptr(p)) }
+				for p in new_dik { cuda.free_device(voidptr(p)) }
+				for p in new_dks { cuda.free_device(voidptr(p)) }
+				for p in new_dvs { cuda.free_device(voidptr(p)) }
+				for p in new_diks { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tdvs := nc_alloc_ptr_table(vs_tbl) or {
+				cuda.free_device(voidptr(tdks))
+				cuda.free_device(voidptr(tdik))
+				cuda.free_device(voidptr(tdv))
+				cuda.free_device(voidptr(tdk))
+				for p in new_dk { cuda.free_device(voidptr(p)) }
+				for p in new_dv { cuda.free_device(voidptr(p)) }
+				for p in new_dik { cuda.free_device(voidptr(p)) }
+				for p in new_dks { cuda.free_device(voidptr(p)) }
+				for p in new_dvs { cuda.free_device(voidptr(p)) }
+				for p in new_diks { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tdiks := nc_alloc_ptr_table(iks_tbl) or {
+				cuda.free_device(voidptr(tdvs))
+				cuda.free_device(voidptr(tdks))
+				cuda.free_device(voidptr(tdik))
+				cuda.free_device(voidptr(tdv))
+				cuda.free_device(voidptr(tdk))
+				for p in new_dk { cuda.free_device(voidptr(p)) }
+				for p in new_dv { cuda.free_device(voidptr(p)) }
+				for p in new_dik { cuda.free_device(voidptr(p)) }
+				for p in new_dks { cuda.free_device(voidptr(p)) }
+				for p in new_dvs { cuda.free_device(voidptr(p)) }
+				for p in new_diks { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			new_dk << tdk
+			new_dv << tdv
+			new_dik << tdik
+			new_dks << tdks
+			new_dvs << tdvs
+			new_diks << tdiks
+		}
+		for p in m.nc.d_dsa_k_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_v_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_idx_k_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_k_scale_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_v_scale_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_dsa_idx_k_scale_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		m.nc.d_dsa_k_ptrs = new_dk
+		m.nc.d_dsa_v_ptrs = new_dv
+		m.nc.d_dsa_idx_k_ptrs = new_dik
+		m.nc.d_dsa_k_scale_ptrs = new_dks
+		m.nc.d_dsa_v_scale_ptrs = new_dvs
+		m.nc.d_dsa_idx_k_scale_ptrs = new_diks
+	}
+
+	// Rebuild verify GDP pointer tables when already allocated.
+	if n_gdp > 0 && m.nc.d_verify_gdp_conv_q_ptrs.len > 0 {
+		total_ptrs := new_max_batch * 8
+		mut new_vq := []&voidptr{cap: n_gdp}
+		mut new_vk := []&voidptr{cap: n_gdp}
+		mut new_vv := []&voidptr{cap: n_gdp}
+		mut new_vs := []&voidptr{cap: n_gdp}
+		for gidx := 0; gidx < n_gdp; gidx++ {
+			mut vq_tbl := []voidptr{cap: total_ptrs}
+			mut vk_tbl := []voidptr{cap: total_ptrs}
+			mut vv_tbl := []voidptr{cap: total_ptrs}
+			mut vs_tbl := []voidptr{cap: total_ptrs}
+			for sid := 0; sid < new_max_batch; sid++ {
+				if m.nc.verify_slot_allocated[sid] && m.nc.verify_gdp_conv_q[sid].len >= 8 {
+					for t := 0; t < 8; t++ {
+						vq_tbl << m.nc.verify_gdp_conv_q[sid][t][gidx]
+						vk_tbl << m.nc.verify_gdp_conv_k[sid][t][gidx]
+						vv_tbl << m.nc.verify_gdp_conv_v[sid][t][gidx]
+						vs_tbl << voidptr(m.nc.verify_gdp_ssm_state[sid][t][gidx])
+					}
+				} else {
+					for _ in 0 .. 8 {
+						vq_tbl << voidptr(unsafe { nil })
+						vk_tbl << voidptr(unsafe { nil })
+						vv_tbl << voidptr(unsafe { nil })
+						vs_tbl << voidptr(unsafe { nil })
+					}
+				}
+			}
+			tvq := nc_alloc_ptr_table(vq_tbl) or {
+				for p in new_vq { cuda.free_device(voidptr(p)) }
+				for p in new_vk { cuda.free_device(voidptr(p)) }
+				for p in new_vv { cuda.free_device(voidptr(p)) }
+				for p in new_vs { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tvk := nc_alloc_ptr_table(vk_tbl) or {
+				cuda.free_device(voidptr(tvq))
+				for p in new_vq { cuda.free_device(voidptr(p)) }
+				for p in new_vk { cuda.free_device(voidptr(p)) }
+				for p in new_vv { cuda.free_device(voidptr(p)) }
+				for p in new_vs { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tvv := nc_alloc_ptr_table(vv_tbl) or {
+				cuda.free_device(voidptr(tvk))
+				cuda.free_device(voidptr(tvq))
+				for p in new_vq { cuda.free_device(voidptr(p)) }
+				for p in new_vk { cuda.free_device(voidptr(p)) }
+				for p in new_vv { cuda.free_device(voidptr(p)) }
+				for p in new_vs { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			tvs := nc_alloc_ptr_table(vs_tbl) or {
+				cuda.free_device(voidptr(tvv))
+				cuda.free_device(voidptr(tvk))
+				cuda.free_device(voidptr(tvq))
+				for p in new_vq { cuda.free_device(voidptr(p)) }
+				for p in new_vk { cuda.free_device(voidptr(p)) }
+				for p in new_vv { cuda.free_device(voidptr(p)) }
+				for p in new_vs { cuda.free_device(voidptr(p)) }
+				return err
+			}
+			new_vq << tvq
+			new_vk << tvk
+			new_vv << tvv
+			new_vs << tvs
+		}
+		for p in m.nc.d_verify_gdp_conv_q_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_verify_gdp_conv_k_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_verify_gdp_conv_v_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		for p in m.nc.d_verify_gdp_ssm_ptrs {
+			if p != unsafe { nil } {
+				cuda.free_device(voidptr(p))
+			}
+		}
+		m.nc.d_verify_gdp_conv_q_ptrs = new_vq
+		m.nc.d_verify_gdp_conv_k_ptrs = new_vk
+		m.nc.d_verify_gdp_conv_v_ptrs = new_vv
+		m.nc.d_verify_gdp_ssm_ptrs = new_vs
+		m.rebuild_nc_verify_gdp_layer_ptrs()!
+	}
+	if n_gdp > 0 && m.nc.d_stage_gdp_conv_q_ptrs.len > 0 {
+		m.rebuild_nc_stage_gdp_ptrs(n_gdp)!
+	}
+
+	// Grow slot-sized metadata and logits buffers when already allocated.
+	new_meta_cap := nc_meta_cap(new_max_batch)
+	if m.nc.d_slot_ids != unsafe { nil } {
+		new_sids := cuda.malloc_device(u64(new_meta_cap) * 4)!
+		cuda.free_device(voidptr(m.nc.d_slot_ids))
+		m.nc.d_slot_ids = unsafe { &i32(new_sids) }
+	}
+	if m.nc.d_positions != unsafe { nil } {
+		new_pos := cuda.malloc_device(u64(new_meta_cap) * 4)!
+		cuda.free_device(voidptr(m.nc.d_positions))
+		m.nc.d_positions = unsafe { &i32(new_pos) }
+	}
+	if m.nc.h_pinned_meta != unsafe { nil } {
+		new_meta := cuda.malloc_host_pinned(u64(3 * new_meta_cap) * 4)!
+		cuda.free_host_pinned(voidptr(m.nc.h_pinned_meta))
+		m.nc.h_pinned_meta = unsafe { &i32(new_meta) }
+	}
+	if m.nc.h_pinned_out != unsafe { nil } {
+		new_out := cuda.malloc_host_pinned(u64(new_meta_cap) * 4)!
+		cuda.free_host_pinned(voidptr(m.nc.h_pinned_out))
+		m.nc.h_pinned_out = unsafe { &i32(new_out) }
+	}
+	if m.nc.h_pinned_mtp_toks != unsafe { nil } {
+		new_mt := cuda.malloc_host_pinned(u64(new_meta_cap) * 4)!
+		cuda.free_host_pinned(voidptr(m.nc.h_pinned_mtp_toks))
+		m.nc.h_pinned_mtp_toks = unsafe { &i32(new_mt) }
+	}
+	if m.nc.logits_f16_buf != unsafe { nil } {
+		new_logits := cuda.malloc_device(u64(new_meta_cap) * u64(vocab) * 2)!
+		cuda.free_device(m.nc.logits_f16_buf)
+		m.nc.logits_f16_buf = new_logits
+	}
+	if m.nc.last_hidden_f16 != unsafe { nil } {
+		nc_h := if cfg.hidden_size > 0 { cfg.hidden_size } else { 4096 }
+		new_lh := cuda.malloc_device(u64(new_meta_cap) * u64(nc_h) * 2)!
+		cuda.free_device(m.nc.last_hidden_f16)
+		m.nc.last_hidden_f16 = new_lh
+	}
+
+	m.nc.max_slots = new_max_batch
+	if m.nc.d_mtp_dsa_k_ptrs != unsafe { nil } {
+		m.rebuild_nc_mtp_dsa_ptrs()!
+	}
+}
+
+pub fn (mut m Qwen4ExpModel) commit_nemochonk_stage_slots(slot_ids []int) {
+	if !m.nc.loaded {
+		return
+	}
+	for sid in slot_ids {
+		if sid < 0 || sid >= m.nc.max_slots {
+			continue
+		}
+		if sid < m.nc.stage_slot_valid.len {
+			m.nc.stage_slot_valid[sid] = false
+		}
+		if sid < m.nc.verify_slot_stride.len {
+			m.nc.verify_slot_stride[sid] = 0
+		}
+		m.clear_nemochonk_proj_keep_slot(sid)
+		if sid < m.nc.verify_slot_toks.len {
+			m.nc.verify_slot_toks[sid].clear()
+		}
+	}
+}

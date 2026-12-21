@@ -15,6 +15,8 @@ constexpr int LMH_THREADS = 256;
 constexpr int LMH_WARPS = LMH_THREADS / 32;
 
 __device__ __forceinline__ bool lmh_better(float va, int32_t ia, float vb, int32_t ib) {
+    if (!isfinite(va)) return false;
+    if (!isfinite(vb)) return true;
     if (va != vb) return va > vb;
     return ia < ib;
 }
@@ -53,20 +55,48 @@ __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
 
     const uint8_t* xq_row = x_q + (int64_t)b * k_bytes;
     const uint8_t* xsf_row = x_sf + (int64_t)b * k_groups;
+
+    es_internal::es_pdl_wait();
+
     const float row_gs = (x_gs ? x_gs[b] : 1.0f) * w_gs;
     const uint32_t* mask_row = grammar_mask ? (grammar_mask + (int64_t)b * mask_words) : nullptr;
 
-    // Cache dequantized activation vector in shared memory when K <= 8192 (32 KiB).
-    extern __shared__ float sh_mem[];
-    float* sh_x = sh_mem; // [K]
-    for (int g = warp; g < k_groups; g += LMH_WARPS) {
-        const float xs = es_internal::es_nvfp4_ue4m3_to_f32(xsf_row[g]);
-        const int byte_base = g * 8;
-        if (lane < 8) {
-            const float2 pair = es_internal::es_nvfp4_dequant_e2m1x2(xq_row[byte_base + lane]);
-            const int elem = g * 16 + lane * 2;
-            sh_x[elem] = pair.x * xs;
-            sh_x[elem + 1] = pair.y * xs;
+    // Cache dequantized activation vector as FP16 in shared memory (halves SMEM vs FP32:
+    // K <= 8192 fits in 16 KiB) with all 32 lanes active per warp.
+    extern __shared__ half sh_mem_h[];
+    half* sh_x = sh_mem_h; // [K]
+    const bool x_u2_ok = ((reinterpret_cast<uintptr_t>(xq_row) & 7u) == 0u);
+    if (x_u2_ok) {
+        const uint2* xq_u2 = reinterpret_cast<const uint2*>(xq_row);
+        uint4* sh_x_u4 = reinterpret_cast<uint4*>(sh_x);
+        for (int g = tid; g < k_groups; g += LMH_THREADS) {
+            const float xs = es_internal::es_nvfp4_ue4m3_to_f32(xsf_row[g]);
+            const uint2 xp = xq_u2[g];
+            uint4 out0, out1;
+            half2* h0 = reinterpret_cast<half2*>(&out0);
+            half2* h1 = reinterpret_cast<half2*>(&out1);
+            #pragma unroll
+            for (int bi = 0; bi < 4; ++bi) {
+                const uint8_t b0 = static_cast<uint8_t>((xp.x >> (bi * 8)) & 0xFFu);
+                const uint8_t b1 = static_cast<uint8_t>((xp.y >> (bi * 8)) & 0xFFu);
+                const float2 p0 = es_internal::es_nvfp4_dequant_e2m1x2(b0);
+                const float2 p1 = es_internal::es_nvfp4_dequant_e2m1x2(b1);
+                h0[bi] = __floats2half2_rn(p0.x * xs, p0.y * xs);
+                h1[bi] = __floats2half2_rn(p1.x * xs, p1.y * xs);
+            }
+            sh_x_u4[g * 2 + 0] = out0;
+            sh_x_u4[g * 2 + 1] = out1;
+        }
+    } else {
+        const int total_bytes = k_groups * 8;
+        for (int idx = tid; idx < total_bytes; idx += LMH_THREADS) {
+            const int g = idx >> 3;
+            const int bi = idx & 7;
+            const float xs = es_internal::es_nvfp4_ue4m3_to_f32(xsf_row[g]);
+            const float2 pair = es_internal::es_nvfp4_dequant_e2m1x2(xq_row[idx]);
+            const int elem = g * 16 + bi * 2;
+            sh_x[elem] = __float2half_rn(pair.x * xs);
+            sh_x[elem + 1] = __float2half_rn(pair.y * xs);
         }
     }
     __syncthreads();
@@ -86,6 +116,9 @@ __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
     const int v_start = chunk * rows_per_chunk;
     const int v_end = (v_start + rows_per_chunk < V) ? (v_start + rows_per_chunk) : V;
 
+    const bool w_u2_ok = ((reinterpret_cast<uintptr_t>(w_q) & 7u) == 0u) && ((k_bytes & 7) == 0);
+    const uint4* sh_x_u4 = reinterpret_cast<const uint4*>(sh_x);
+
     // Each warp evaluates rows cooperatively (1 warp per vocab row -> coalesced reads).
     for (int v = v_start + warp; v < v_end; v += LMH_WARPS) {
         if (!lmh_mask_allowed(mask_row, v)) {
@@ -95,18 +128,46 @@ __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
         const uint8_t* wsf_row = w_sf + (int64_t)v * k_groups;
 
         float acc = 0.0f;
-        for (int g = lane; g < k_groups; g += 32) {
-            const float ws = es_internal::es_nvfp4_ue4m3_to_f32(wsf_row[g]);
-            const int byte_base = g * 8;
-            const int elem_base = g * 16;
-            float gsum = 0.0f;
-            #pragma unroll
-            for (int bi = 0; bi < 8; ++bi) {
-                const float2 wp = es_internal::es_nvfp4_dequant_e2m1x2(wq_row[byte_base + bi]);
-                gsum = fmaf(sh_x[elem_base + bi * 2], wp.x, gsum);
-                gsum = fmaf(sh_x[elem_base + bi * 2 + 1], wp.y, gsum);
+        if (w_u2_ok) {
+            const uint2* wq_u2 = reinterpret_cast<const uint2*>(wq_row);
+            for (int g = lane; g < k_groups; g += 32) {
+                const float ws = es_internal::es_nvfp4_ue4m3_to_f32(wsf_row[g]);
+                const uint2 wp8 = wq_u2[g];
+                const uint4 xh0 = sh_x_u4[g * 2 + 0];
+                const uint4 xh1 = sh_x_u4[g * 2 + 1];
+                const half2* xv0 = reinterpret_cast<const half2*>(&xh0);
+                const half2* xv1 = reinterpret_cast<const half2*>(&xh1);
+                float gsum = 0.0f;
+                #pragma unroll
+                for (int bi = 0; bi < 4; ++bi) {
+                    const uint8_t b0 = static_cast<uint8_t>((wp8.x >> (bi * 8)) & 0xFFu);
+                    const uint8_t b1 = static_cast<uint8_t>((wp8.y >> (bi * 8)) & 0xFFu);
+                    const float2 wf0 = es_internal::es_nvfp4_dequant_e2m1x2(b0);
+                    const float2 wf1 = es_internal::es_nvfp4_dequant_e2m1x2(b1);
+                    const float2 xf0 = __half22float2(xv0[bi]);
+                    const float2 xf1 = __half22float2(xv1[bi]);
+                    gsum = fmaf(xf0.x, wf0.x, gsum);
+                    gsum = fmaf(xf0.y, wf0.y, gsum);
+                    gsum = fmaf(xf1.x, wf1.x, gsum);
+                    gsum = fmaf(xf1.y, wf1.y, gsum);
+                }
+                acc = fmaf(gsum, ws, acc);
             }
-            acc = fmaf(gsum, ws, acc);
+        } else {
+            for (int g = lane; g < k_groups; g += 32) {
+                const float ws = es_internal::es_nvfp4_ue4m3_to_f32(wsf_row[g]);
+                const int byte_base = g * 8;
+                const int elem_base = g * 16;
+                float gsum = 0.0f;
+                #pragma unroll
+                for (int bi = 0; bi < 8; ++bi) {
+                    const float2 wp = es_internal::es_nvfp4_dequant_e2m1x2(wq_row[byte_base + bi]);
+                    const float2 xp = __half22float2(*reinterpret_cast<const half2*>(&sh_x[elem_base + bi * 2]));
+                    gsum = fmaf(xp.x, wp.x, gsum);
+                    gsum = fmaf(xp.y, wp.y, gsum);
+                }
+                acc = fmaf(gsum, ws, acc);
+            }
         }
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -114,8 +175,8 @@ __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
         }
         if (lane == 0) {
             const float logit = acc * row_gs;
-            // Insert into lane-0's local sorted top-LOCAL_K.
-            if (lmh_better(logit, v, loc_v[LOCAL_K - 1], loc_id[LOCAL_K - 1])) {
+            // Insert into lane-0's local sorted top-LOCAL_K (skip non-finite logits).
+            if (isfinite(logit) && lmh_better(logit, v, loc_v[LOCAL_K - 1], loc_id[LOCAL_K - 1])) {
                 loc_v[LOCAL_K - 1] = logit;
                 loc_id[LOCAL_K - 1] = v;
                 #pragma unroll
@@ -150,10 +211,19 @@ __global__ __launch_bounds__(LMH_THREADS) void lmhead_nvfp4_fused_pass1_kernel(
     if (tid < LMH_TOP_K) {
         float my_v = sh_cand_v[tid];
         int32_t my_id = sh_cand_id[tid];
+        const bool my_ok = isfinite(my_v) && my_id != INT_MAX;
+        if (!my_ok) {
+            my_v = -FLT_MAX;
+            my_id = INT_MAX;
+        }
         int rank = 0;
         for (int j = 0; j < LMH_TOP_K; ++j) {
             float ov = sh_cand_v[j];
             int32_t oid = sh_cand_id[j];
+            if (!isfinite(ov) || oid == INT_MAX) {
+                ov = -FLT_MAX;
+                oid = INT_MAX;
+            }
             if (lmh_better(ov, oid, my_v, my_id) ||
                 (ov == my_v && oid == my_id && j < tid)) {
                 rank++;
@@ -431,7 +501,21 @@ es_status_t es_lmhead_nvfp4_fused_mask_top32(
         return ES_ERR_INVALID_ARG;
     }
     cudaStream_t cu_stream = (cudaStream_t)stream;
-    const size_t smem_bytes = (size_t)K * sizeof(float);
+    const size_t smem_bytes = (size_t)K * sizeof(half);
+    if (smem_bytes + 320u > 49152u) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return ES_ERR_CUDA;
+        static size_t s_pass1_smem_cap[16] = {};
+        if (dev < 0 || dev >= 16) return ES_ERR_CUDA;
+        if (smem_bytes > s_pass1_smem_cap[dev]) {
+            cudaError_t aerr = cudaFuncSetAttribute(
+                lmhead_nvfp4_fused_pass1_kernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                (int)smem_bytes);
+            if (aerr != cudaSuccess) return ES_ERR_CUDA;
+            s_pass1_smem_cap[dev] = smem_bytes;
+        }
+    }
     dim3 grid1((unsigned int)num_chunks, (unsigned int)B, 1u);
     dim3 block(LMH_THREADS, 1u, 1u);
     cudaError_t err = es_internal::launch_kernel_pdl(
@@ -475,6 +559,20 @@ es_status_t es_lmhead_cluster_major_readout_f16(
     const size_t smem_bytes = (size_t)K * sizeof(float) +
                               (size_t)num_clusters * sizeof(float) +
                               (size_t)top_clusters * sizeof(int32_t);
+    if (smem_bytes + 320u > 49152u) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return ES_ERR_CUDA;
+        static size_t s_cm_smem_cap[16] = {};
+        if (dev < 0 || dev >= 16) return ES_ERR_CUDA;
+        if (smem_bytes > s_cm_smem_cap[dev]) {
+            cudaError_t aerr = cudaFuncSetAttribute(
+                lmhead_cluster_major_readout_f16_kernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                (int)smem_bytes);
+            if (aerr != cudaSuccess) return ES_ERR_CUDA;
+            s_cm_smem_cap[dev] = smem_bytes;
+        }
+    }
     lmhead_cluster_major_readout_f16_kernel<<<(unsigned int)B, LMH_THREADS, smem_bytes, (cudaStream_t)stream>>>(
         reinterpret_cast<const half*>(x_f16),
         reinterpret_cast<const half*>(centroids_f16),

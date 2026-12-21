@@ -1,3 +1,6 @@
+// Scope: GPU FFI verification for binary XOR4 factored GEMV, Kronecker MoE/LSTM, QR Lloyd-Max, and dual attn.
+// Targets: binary_xor4, moe_swiglu_kronecker, gdn_qr_lloydmax, kronecker_lstm, thin_m_apage_dual_attn.
+// Invariants: FFI marshaling correctness and numerical parity vs host reference.
 module cuda
 
 import math

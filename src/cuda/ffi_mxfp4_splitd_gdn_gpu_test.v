@@ -1,3 +1,6 @@
+// Scope: GPU FFI verification for MXFP4/EXL3 GEMM, split-D attention/cert/LongRoPE, Euler-tree GDN, and Philox sampler.
+// Targets: mxfp4_exl3_gemm, splitd_attn_cert/longrope, euler_tree_gdn, and philox_sample FFI wrappers.
+// Invariants: FFI return status and numerical parity vs reference implementations.
 module cuda
 
 fn msg_alloc_zero(bytes u64) voidptr {

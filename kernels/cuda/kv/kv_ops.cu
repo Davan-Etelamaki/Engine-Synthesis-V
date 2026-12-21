@@ -1,68 +1,20 @@
 #include "es_kernels/kv_cache.h"
 #include "common/es_pdl.cuh"
+#include "common/es_nvfp4_4over6.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
 
+extern "C" int es_get_nvfp4_4over6_enabled(void);
+
 namespace {
 
 constexpr float ES_KV_PI = 3.14159265358979323846f;
 
-__device__ __forceinline__ void kv_pdl_wait() {
-    es_internal::es_pdl_wait();
-}
-
 __device__ __forceinline__ void kv_pdl_trigger() {
     es_internal::es_pdl_trigger_block();
-}
-
-__device__ __forceinline__ void store_packed8_u8(uint8_t* dst, uint64_t val64) {
-    uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
-    if ((addr & 7u) == 0u) {
-        *reinterpret_cast<uint64_t*>(dst) = val64;
-    } else if ((addr & 3u) == 0u) {
-        uint32_t* d32 = reinterpret_cast<uint32_t*>(dst);
-        d32[0] = (uint32_t)(val64 & 0xFFFFFFFFull);
-        d32[1] = (uint32_t)(val64 >> 32);
-    } else {
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            dst[b] = (uint8_t)((val64 >> (8 * b)) & 0xFFull);
-        }
-    }
-}
-
-__device__ __forceinline__ uint8_t kv_quant_e2m1x2(float x0, float x1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__)
-    uint16_t out_b = 0;
-    asm("{ .reg .b8 __$t1; \n"
-        "  cvt.rn.satfinite.e2m1x2.f32 __$t1, %2, %1; \n"
-        "  mov.b16 %0, {__$t1, 0}; }\n"
-        : "=h"(out_b) : "f"(x0), "f"(x1));
-    return (uint8_t)(out_b & 0xFFu);
-#else
-    auto q1 = [](float v) -> uint8_t {
-        float av = fabsf(v);
-        uint8_t idx = (av > 0.25f) + (av > 0.75f) + (av > 1.25f) + (av > 1.75f) +
-                      (av > 2.50f) + (av > 3.50f) + (av > 5.00f);
-        return idx | (v < 0.0f ? 8u : 0u);
-    };
-    return q1(x0) | (uint8_t)(q1(x1) << 4);
-#endif
-}
-
-__device__ __forceinline__ uint64_t pack_nvfp4_16(const float v[16], float den) {
-    uint32_t lo = (uint32_t)kv_quant_e2m1x2(v[0] / den, v[1] / den)
-                | ((uint32_t)kv_quant_e2m1x2(v[2] / den, v[3] / den) << 8)
-                | ((uint32_t)kv_quant_e2m1x2(v[4] / den, v[5] / den) << 16)
-                | ((uint32_t)kv_quant_e2m1x2(v[6] / den, v[7] / den) << 24);
-    uint32_t hi = (uint32_t)kv_quant_e2m1x2(v[8] / den, v[9] / den)
-                | ((uint32_t)kv_quant_e2m1x2(v[10] / den, v[11] / den) << 8)
-                | ((uint32_t)kv_quant_e2m1x2(v[12] / den, v[13] / den) << 16)
-                | ((uint32_t)kv_quant_e2m1x2(v[14] / den, v[15] / den) << 24);
-    return (uint64_t)lo | ((uint64_t)hi << 32);
 }
 
 __global__ void kv_append_fp16_kernel(
@@ -75,7 +27,7 @@ __global__ void kv_append_fp16_kernel(
     int32_t head_dim,
     int32_t page_size)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     int row = blockIdx.x;
     int kvh = blockIdx.y;
     int d = threadIdx.x;
@@ -113,7 +65,7 @@ __global__ void kv_append_fp16_prefill_kernel(
     int32_t head_dim,
     int32_t page_size)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     int t_off = blockIdx.x;
     int kvh = blockIdx.y;
     int row = blockIdx.z;
@@ -152,9 +104,10 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_kernel(
     EsGraphDesc desc,
     int32_t num_kv_heads,
     int32_t head_dim,
-    int32_t page_size)
+    int32_t page_size,
+    int use_4over6 = 1)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     int blocks_per_head = head_dim >> 4;
     int pairs_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
     int local_pair = (blocks_per_head <= 128) ? ((int)threadIdx.x / blocks_per_head) : 0;
@@ -191,18 +144,21 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_kernel(
                     kamax = fmaxf(kamax, fabsf(kv[e]));
                     vamax = fmaxf(vamax, fabsf(vv[e]));
                 }
-                __nv_fp8_e4m3 ks = __nv_fp8_e4m3(fminf(kamax / 6.0f, 448.0f));
-                __nv_fp8_e4m3 vs = __nv_fp8_e4m3(fminf(vamax / 6.0f, 448.0f));
-                float kden = (float)ks == 0.0f ? 1.0f : (float)ks;
-                float vden = (float)vs == 0.0f ? 1.0f : (float)vs;
+                __nv_fp8_e4m3 ks, vs;
+                uint8_t kpk[8], vpk[8];
+                es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
+                es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
                 int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + d_blk;
                 k_scales[sc_off] = ks;
                 v_scales[sc_off] = vs;
 
                 int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + d_blk * 8;
-                store_packed8_u8(k_nvfp4 + pk_off, pack_nvfp4_16(kv, kden));
-                store_packed8_u8(v_nvfp4 + pk_off, pack_nvfp4_16(vv, vden));
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    k_nvfp4[pk_off + b] = kpk[b];
+                    v_nvfp4[pk_off + b] = vpk[b];
+                }
             }
         }
     }
@@ -220,9 +176,10 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_prefill_kernel(
     EsGraphDesc desc,
     int32_t num_kv_heads,
     int32_t head_dim,
-    int32_t page_size)
+    int32_t page_size,
+    int use_4over6 = 1)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     int blocks_per_head = head_dim >> 4;
     int toks_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
     int local_tok = (blocks_per_head <= 128) ? ((int)threadIdx.x / blocks_per_head) : 0;
@@ -257,18 +214,21 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_prefill_kernel(
                         kamax = fmaxf(kamax, fabsf(kv[e]));
                         vamax = fmaxf(vamax, fabsf(vv[e]));
                     }
-                    __nv_fp8_e4m3 ks = __nv_fp8_e4m3(fminf(kamax / 6.0f, 448.0f));
-                    __nv_fp8_e4m3 vs = __nv_fp8_e4m3(fminf(vamax / 6.0f, 448.0f));
-                    float kden = (float)ks == 0.0f ? 1.0f : (float)ks;
-                    float vden = (float)vs == 0.0f ? 1.0f : (float)vs;
+                    __nv_fp8_e4m3 ks, vs;
+                    uint8_t kpk[8], vpk[8];
+                    es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
+                    es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
                     int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + d_blk;
                     k_scales[sc_off] = ks;
                     v_scales[sc_off] = vs;
 
                     int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + d_blk * 8;
-                    store_packed8_u8(k_nvfp4 + pk_off, pack_nvfp4_16(kv, kden));
-                    store_packed8_u8(v_nvfp4 + pk_off, pack_nvfp4_16(vv, vden));
+                    #pragma unroll
+                    for (int b = 0; b < 8; ++b) {
+                        k_nvfp4[pk_off + b] = kpk[b];
+                        v_nvfp4[pk_off + b] = vpk[b];
+                    }
                 }
             }
         }
@@ -288,9 +248,10 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_indexed_kernel(
     const int32_t* __restrict__ d_positions,
     int32_t num_kv_heads,
     int32_t head_dim,
-    int32_t page_size)
+    int32_t page_size,
+    int use_4over6 = 1)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     int blocks_per_head = head_dim >> 4;
     int toks_per_cta = (blocks_per_head <= 128) ? (128 / blocks_per_head) : 1;
     int local_tok = (blocks_per_head <= 128) ? ((int)threadIdx.x / blocks_per_head) : 0;
@@ -326,18 +287,21 @@ __global__ __launch_bounds__(128) void kv_append_nvfp4_indexed_kernel(
                             kamax = fmaxf(kamax, fabsf(kv[e]));
                             vamax = fmaxf(vamax, fabsf(vv[e]));
                         }
-                        __nv_fp8_e4m3 ks = __nv_fp8_e4m3(fminf(kamax / 6.0f, 448.0f));
-                        __nv_fp8_e4m3 vs = __nv_fp8_e4m3(fminf(vamax / 6.0f, 448.0f));
-                        float kden = (float)ks == 0.0f ? 1.0f : (float)ks;
-                        float vden = (float)vs == 0.0f ? 1.0f : (float)vs;
+                        __nv_fp8_e4m3 ks, vs;
+                        uint8_t kpk[8], vpk[8];
+                        es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
+                        es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
                         int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + kvh * blocks_per_head + d_blk;
                         k_scales[sc_off] = ks;
                         v_scales[sc_off] = vs;
 
                         int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + kvh * (head_dim / 2) + d_blk * 8;
-                        store_packed8_u8(k_nvfp4 + pk_off, pack_nvfp4_16(kv, kden));
-                        store_packed8_u8(v_nvfp4 + pk_off, pack_nvfp4_16(vv, vden));
+                        #pragma unroll
+                        for (int b = 0; b < 8; ++b) {
+                            k_nvfp4[pk_off + b] = kpk[b];
+                            v_nvfp4[pk_off + b] = vpk[b];
+                        }
                     }
                 }
             }
@@ -434,9 +398,10 @@ __global__ __launch_bounds__(128) void qk_norm_rope_kv_append_kernel(
     half* __restrict__ k_pooled_minmax,
     const int32_t* __restrict__ d_slots,
     int32_t qsa_max_blocks,
-    int32_t rows)
+    int32_t rows,
+    int use_4over6 = 1)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     __shared__ float sh_buf[512];
     __shared__ float sh_warps[4];
 
@@ -487,6 +452,24 @@ __global__ __launch_bounds__(128) void qk_norm_rope_kv_append_kernel(
     int half_rot = rotary_dim >> 1;
     int32_t pos = d_positions ? d_positions[row] : row;
     float mscale = (yarn_mscale > 0.0f) ? yarn_mscale : 1.0f;
+    // Cody-Waite double-precision range reduction + pure-ALU FP64 Taylor sincos (STACK:0).
+    auto cw_sincos_f32 = [](double angle, float& out_s, float& out_c) {
+        constexpr double INV_HALF_PI = 0.63661977236758134308;
+        constexpr double HALF_PI_HI  = 1.57079632673412561417;
+        constexpr double HALF_PI_MID = 6.07710050630396597660e-11;
+        constexpr double HALF_PI_LO  = 2.02226624879595063155e-21;
+        double qd = rint(angle * INV_HALF_PI);
+        double r = ((angle - qd * HALF_PI_HI) - qd * HALF_PI_MID) - qd * HALF_PI_LO;
+        double r2 = r * r;
+        double sr = r * (1.0 + r2 * (-1.0/6.0 + r2 * (1.0/120.0 + r2 * (-1.0/5040.0 + r2 * (1.0/362880.0 + r2 * (-1.0/39916800.0 + r2 * (1.0/6227020800.0)))))));
+        double cr = 1.0 + r2 * (-0.5 + r2 * (1.0/24.0 + r2 * (-1.0/720.0 + r2 * (1.0/40320.0 + r2 * (-1.0/3628800.0 + r2 * (1.0/479001600.0 + r2 * (-1.0/87178291200.0)))))));
+        int quad = static_cast<int>(static_cast<int64_t>(qd)) & 3;
+        double ds = (quad & 1) ? cr : sr;
+        double dc = (quad & 1) ? -sr : cr;
+        if (quad & 2) { ds = -ds; dc = -dc; }
+        out_s = static_cast<float>(ds);
+        out_c = static_cast<float>(dc);
+    };
     for (int pair = tid; pair < half_rot; pair += 128) {
         float freq = 1.0f / powf(theta, (2.0f * (float)pair) / (float)rotary_dim);
         float inv_freq = freq;
@@ -495,9 +478,10 @@ __global__ __launch_bounds__(128) void qk_norm_rope_kv_append_kernel(
             float gamma = fminf(fmaxf(((float)pair - low_freq_dim) / denom, 0.0f), 1.0f);
             inv_freq = gamma * (freq / yarn_factor) + (1.0f - gamma) * freq;
         }
-        float angle = (float)pos * inv_freq;
-        float c = cosf(angle) * mscale;
-        float s = sinf(angle) * mscale;
+        float c, s;
+        cw_sincos_f32((double)pos * (double)inv_freq, s, c);
+        c *= mscale;
+        s *= mscale;
         float x0 = sh_buf[pair];
         float x1 = sh_buf[pair + half_rot];
         sh_buf[pair] = x0 * c - x1 * s;
@@ -569,18 +553,21 @@ __global__ __launch_bounds__(128) void qk_norm_rope_kv_append_kernel(
                     kamax = fmaxf(kamax, fabsf(kv[e]));
                     vamax = fmaxf(vamax, fabsf(vv[e]));
                 }
-                __nv_fp8_e4m3 ks = __nv_fp8_e4m3(fminf(kamax / 6.0f, 448.0f));
-                __nv_fp8_e4m3 vs = __nv_fp8_e4m3(fminf(vamax / 6.0f, 448.0f));
-                float kden = (float)ks == 0.0f ? 1.0f : (float)ks;
-                float vden = (float)vs == 0.0f ? 1.0f : (float)vs;
+                __nv_fp8_e4m3 ks, vs;
+                uint8_t kpk[8], vpk[8];
+                es_internal::es_nvfp4_quant16_4over6(kv, kamax, use_4over6, ks, kpk);
+                es_internal::es_nvfp4_quant16_4over6(vv, vamax, use_4over6, vs, vpk);
 
                 int64_t sc_off = ((int64_t)phys * page_size + t) * (num_kv_heads * blocks_per_head) + h * blocks_per_head + d_blk;
                 k_scales[sc_off] = ks;
                 v_scales[sc_off] = vs;
 
                 int64_t pk_off = ((int64_t)phys * page_size + t) * (num_kv_heads * (head_dim / 2)) + h * (head_dim / 2) + d_blk * 8;
-                store_packed8_u8(k_nvfp4 + pk_off, pack_nvfp4_16(kv, kden));
-                store_packed8_u8(v_nvfp4 + pk_off, pack_nvfp4_16(vv, vden));
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    k_nvfp4[pk_off + b] = kpk[b];
+                    v_nvfp4[pk_off + b] = vpk[b];
+                }
             }
         }
         // Guard fused k_pooled_minmax update to rows == 1 or multi-slot (!single_seq_bt)
@@ -631,109 +618,7 @@ __global__ __launch_bounds__(128) void qk_norm_rope_kv_append_kernel(
 // Quest per-page min/max key envelopes in [bsz, max_blocks, 2, 64] FP16:
 // first 64 halves = elementwise min across page tokens for dims 0..63,
 // next 64 halves = elementwise max across page tokens for dims 0..63.
-__global__ void qsa_stage_and_pool_kernel(
-    const half* __restrict__ k_new,
-    half* __restrict__ k_pooled_minmax,
-    const int32_t* __restrict__ d_seqlens,
-    int32_t new_tokens,
-    int32_t max_blocks,
-    int32_t num_kv_heads,
-    int32_t head_dim,
-    int32_t page_size)
-{
-    kv_pdl_wait();
-    int b = blockIdx.x;
-    int d = threadIdx.x;
-    if (d < QSA_POOL_DIM) {
-        int prev_seqlen = d_seqlens ? d_seqlens[b] : 0;
-        if (prev_seqlen < 0) prev_seqlen = 0;
 
-        int64_t tok_stride = (int64_t)num_kv_heads * head_dim;
-        for (int t_off = 0; t_off < new_tokens; ++t_off) {
-            int pos = prev_seqlen + t_off;
-            int blk = pos / page_size;
-            if (blk >= max_blocks) break;
-
-            int slot = pos - blk * page_size;
-            int64_t page_base = ((int64_t)b * max_blocks + blk) * (2 * QSA_POOL_DIM);
-            if (d < head_dim) {
-                int64_t src_idx = ((int64_t)b * new_tokens + t_off) * tok_stride + d;
-                float kv = __half2float(k_new[src_idx]);
-                if (slot == 0) {
-                    half hv = __float2half_rn(kv);
-                    k_pooled_minmax[page_base + d] = hv;
-                    k_pooled_minmax[page_base + QSA_POOL_DIM + d] = hv;
-                } else {
-                    float cur_min = __half2float(k_pooled_minmax[page_base + d]);
-                    float cur_max = __half2float(k_pooled_minmax[page_base + QSA_POOL_DIM + d]);
-                    k_pooled_minmax[page_base + d] = __float2half_rn(fminf(cur_min, kv));
-                    k_pooled_minmax[page_base + QSA_POOL_DIM + d] = __float2half_rn(fmaxf(cur_max, kv));
-                }
-            } else {
-                half z = __ushort_as_half(0);
-                k_pooled_minmax[page_base + d] = z;
-                k_pooled_minmax[page_base + QSA_POOL_DIM + d] = z;
-            }
-        }
-    }
-    kv_pdl_trigger();
-}
-
-__global__ void qsa_stage_and_pool_prefill_kernel(
-    const half* __restrict__ k_new,
-    half* __restrict__ k_pooled_minmax,
-    const int32_t* __restrict__ d_seqlens,
-    int32_t new_tokens,
-    int32_t max_blocks,
-    int32_t num_kv_heads,
-    int32_t head_dim,
-    int32_t page_size)
-{
-    kv_pdl_wait();
-    int b = blockIdx.y;
-    int d = threadIdx.x;
-    if (d < QSA_POOL_DIM) {
-        int prev_seqlen = d_seqlens ? d_seqlens[b] : 0;
-        if (prev_seqlen < 0) prev_seqlen = 0;
-        int seq_end = prev_seqlen + new_tokens;
-        int total_blocks = (seq_end <= 0) ? 0 : ((seq_end + page_size - 1) / page_size);
-        if (total_blocks > max_blocks) total_blocks = max_blocks;
-
-        int first_blk = prev_seqlen / page_size;
-        int blk = first_blk + (int)blockIdx.x;
-        if (blk >= 0 && blk < total_blocks) {
-            int blk_start = blk * page_size;
-            int blk_end = blk_start + page_size;
-
-            int tok_start = blk_start > prev_seqlen ? blk_start : prev_seqlen;
-            int tok_end = blk_end < seq_end ? blk_end : seq_end;
-            if (tok_start < tok_end) {
-                int prev_count = tok_start - blk_start;
-                int64_t page_base = ((int64_t)b * max_blocks + blk) * (2 * QSA_POOL_DIM);
-
-                if (d < head_dim) {
-                    float mn = (prev_count <= 0) ? 3.402823466e+38f : __half2float(k_pooled_minmax[page_base + d]);
-                    float mx = (prev_count <= 0) ? -3.402823466e+38f : __half2float(k_pooled_minmax[page_base + QSA_POOL_DIM + d]);
-                    int64_t tok_stride = (int64_t)num_kv_heads * head_dim;
-                    int64_t base_src = ((int64_t)b * new_tokens) * tok_stride + d;
-                    for (int pos = tok_start; pos < tok_end; ++pos) {
-                        int t_off = pos - prev_seqlen;
-                        float kv = __half2float(k_new[base_src + (int64_t)t_off * tok_stride]);
-                        mn = fminf(mn, kv);
-                        mx = fmaxf(mx, kv);
-                    }
-                    k_pooled_minmax[page_base + d] = __float2half_rn(mn);
-                    k_pooled_minmax[page_base + QSA_POOL_DIM + d] = __float2half_rn(mx);
-                } else {
-                    half z = __ushort_as_half(0);
-                    k_pooled_minmax[page_base + d] = z;
-                    k_pooled_minmax[page_base + QSA_POOL_DIM + d] = z;
-                }
-            }
-        }
-    }
-    kv_pdl_trigger();
-}
 
 // Slot-indexed multi-head QSA per-page min/max key envelopes in [slots, max_blocks, 2, 64] FP16.
 // Distributes the 64 pooled channels evenly across all num_kv_heads with strided head_dim sampling.
@@ -748,7 +633,7 @@ __global__ void qsa_stage_and_pool_v2_kernel(
     int32_t head_dim,
     int32_t page_size)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     int b = (int)blockIdx.x;
     int c = (int)threadIdx.x;
     int slot = d_slots ? d_slots[b] : b;
@@ -809,7 +694,7 @@ __global__ void qsa_stage_and_pool_prefill_v2_kernel(
     int32_t head_dim,
     int32_t page_size)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     int b = (int)blockIdx.y;
     int c = (int)threadIdx.x;
     int slot = d_slots ? d_slots[b] : b;
@@ -865,6 +750,25 @@ __global__ void qsa_stage_and_pool_prefill_v2_kernel(
     kv_pdl_trigger();
 }
 
+__device__ __forceinline__ void es_cody_waite_sincos(double pos, double inv_freq, float* out_s, float* out_c) {
+    constexpr double INV_HALF_PI = 0.63661977236758134308;
+    constexpr double HALF_PI_HI  = 1.57079632673412561417;
+    constexpr double HALF_PI_MID = 6.07710050630396597660e-11;
+    constexpr double HALF_PI_LO  = 2.02226624879595063155e-21;
+    double angle = pos * inv_freq;
+    double qd = rint(angle * INV_HALF_PI);
+    double r = ((angle - qd * HALF_PI_HI) - qd * HALF_PI_MID) - qd * HALF_PI_LO;
+    double r2 = r * r;
+    double sr = r * (1.0 + r2 * (-1.0/6.0 + r2 * (1.0/120.0 + r2 * (-1.0/5040.0 + r2 * (1.0/362880.0 + r2 * (-1.0/39916800.0 + r2 * (1.0/6227020800.0)))))));
+    double cr = 1.0 + r2 * (-0.5 + r2 * (1.0/24.0 + r2 * (-1.0/720.0 + r2 * (1.0/40320.0 + r2 * (-1.0/3628800.0 + r2 * (1.0/479001600.0 + r2 * (-1.0/87178291200.0)))))));
+    int quad = static_cast<int>(static_cast<int64_t>(qd)) & 3;
+    double ds = (quad & 1) ? cr : sr;
+    double dc = (quad & 1) ? -sr : cr;
+    if (quad & 2) { ds = -ds; dc = -dc; }
+    *out_s = static_cast<float>(ds);
+    *out_c = static_cast<float>(dc);
+}
+
 // RelaxKV (arXiv:2609.33503) delta-RoPE rotation for position-independent chunk reuse.
 // Applies exact NEOX YaRN RoPE rotation by delta_pos = new_pos - old_pos to cached FP16 K vectors
 // without re-applying mscale (already baked into cached K). Supports in-place (k_out == k_in).
@@ -881,7 +785,7 @@ __global__ void relaxkv_rerope_k_f16_kernel(
     float low_freq_dim,
     float high_freq_dim)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     int tok = (int)blockIdx.x;
     int kvh = (int)blockIdx.y;
     if (tok < num_tokens && kvh < num_kv_heads) {
@@ -899,9 +803,8 @@ __global__ void relaxkv_rerope_k_f16_kernel(
                 float gamma = fminf(fmaxf(((float)pair - low_freq_dim) / denom, 0.0f), 1.0f);
                 inv_freq = gamma * (freq / yarn_factor) + (1.0f - gamma) * freq;
             }
-            float angle = (float)delta_pos * inv_freq;
             float s, c;
-            sincosf(angle, &s, &c);
+            es_cody_waite_sincos((double)delta_pos, (double)inv_freq, &s, &c);
             float x0 = __half2float(src[pair]);
             float x1 = __half2float(src[pair + half_rot]);
             dst[pair] = __float2half_rn(x0 * c - x1 * s);
@@ -917,6 +820,52 @@ __global__ void relaxkv_rerope_k_f16_kernel(
     kv_pdl_trigger();
 }
 
+// SGF Orbital Memory per-slot in-place delta-RoPE rotation.
+// Applies per-slot d_delta_pos[slot] with NeoX rotate-half, YaRN ramping, and
+// partial-rotary tail preservation (d >= rot_dim left untouched in-place).
+__global__ void sgf_rerope_slots_f16_kernel(
+    half* K_f16,
+    const float* __restrict__ d_delta_pos,
+    int n_slots,
+    int n_kv_heads,
+    int head_dim,
+    int rot_dim,
+    float rope_theta,
+    float yarn_factor,
+    float low_freq_dim,
+    float high_freq_dim)
+{
+    es_internal::es_pdl_wait();
+    int slot = (int)blockIdx.x;
+    int kvh = (int)blockIdx.y;
+    if (slot < n_slots && kvh < n_kv_heads) {
+        float delta_pos = d_delta_pos[slot];
+        if (fabsf(delta_pos) >= 1e-7f) {
+            int tid = (int)threadIdx.x;
+            int half_rot = rot_dim >> 1;
+            int64_t base = ((int64_t)slot * n_kv_heads + kvh) * head_dim;
+            half* vec = K_f16 + base;
+
+            for (int pair = tid; pair < half_rot; pair += (int)blockDim.x) {
+                float freq = 1.0f / powf(rope_theta, (2.0f * (float)pair) / (float)rot_dim);
+                float inv_freq = freq;
+                if (yarn_factor > 1.0f) {
+                    float denom = fmaxf(high_freq_dim - low_freq_dim, 1e-5f);
+                    float gamma = fminf(fmaxf(((float)pair - low_freq_dim) / denom, 0.0f), 1.0f);
+                    inv_freq = gamma * (freq / yarn_factor) + (1.0f - gamma) * freq;
+                }
+                float s, c;
+                es_cody_waite_sincos((double)delta_pos, (double)inv_freq, &s, &c);
+                float x0 = __half2float(vec[pair]);
+                float x1 = __half2float(vec[pair + half_rot]);
+                vec[pair] = __float2half_rn(x0 * c - x1 * s);
+                vec[pair + half_rot] = __float2half_rn(x1 * c + x0 * s);
+            }
+        }
+    }
+    kv_pdl_trigger();
+}
+
 __global__ void async_attn_shift_prefill_f16_vec2_kernel(
     const half2* __restrict__ in_h2,
     half2* __restrict__ out_h2,
@@ -924,7 +873,7 @@ __global__ void async_attn_shift_prefill_f16_vec2_kernel(
     int32_t h2_dim,
     int32_t shift_n)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     const int r = (int)blockIdx.x;
     if (r < rows) {
         const int64_t dst_base = (int64_t)r * h2_dim;
@@ -950,7 +899,7 @@ __global__ void async_attn_shift_prefill_f16_scalar_kernel(
     int32_t hidden_dim,
     int32_t shift_n)
 {
-    kv_pdl_wait();
+    es_internal::es_pdl_wait();
     const int r = (int)blockIdx.x;
     if (r < rows) {
         const int64_t dst_base = (int64_t)r * hidden_dim;
@@ -1030,7 +979,7 @@ es_status_t es_kv_append_nvfp4(
                    (const half*)k_new, (const half*)v_new,
                    (uint8_t*)k_nvfp4, (__nv_fp8_e4m3*)k_scales_e4m3, (const half*)k_mean_fp16,
                    (uint8_t*)v_nvfp4, (__nv_fp8_e4m3*)v_scales_e4m3,
-                   *desc, num_kv_heads, head_dim, page_size) == cudaSuccess
+                   *desc, num_kv_heads, head_dim, page_size, es_get_nvfp4_4over6_enabled()) == cudaSuccess
                    ? ES_OK
                    : ES_ERR_CUDA;
     } else {
@@ -1044,7 +993,7 @@ es_status_t es_kv_append_nvfp4(
                    (const half*)k_new, (const half*)v_new,
                    (uint8_t*)k_nvfp4, (__nv_fp8_e4m3*)k_scales_e4m3, (const half*)k_mean_fp16,
                    (uint8_t*)v_nvfp4, (__nv_fp8_e4m3*)v_scales_e4m3,
-                   *desc, num_kv_heads, head_dim, page_size) == cudaSuccess
+                   *desc, num_kv_heads, head_dim, page_size, es_get_nvfp4_4over6_enabled()) == cudaSuccess
                    ? ES_OK
                    : ES_ERR_CUDA;
     }
@@ -1076,7 +1025,7 @@ es_status_t es_kv_append_nvfp4_indexed(
                (const half*)k_new, (const half*)v_new,
                (uint8_t*)k_nvfp4, (__nv_fp8_e4m3*)k_scales_e4m3, (const half*)k_mean_fp16,
                (uint8_t*)v_nvfp4, (__nv_fp8_e4m3*)v_scales_e4m3,
-               *desc, d_positions, num_kv_heads, head_dim, page_size) == cudaSuccess
+               *desc, d_positions, num_kv_heads, head_dim, page_size, es_get_nvfp4_4over6_enabled()) == cudaSuccess
                ? ES_OK
                : ES_ERR_CUDA;
 }
@@ -1145,7 +1094,8 @@ es_status_t es_qk_norm_rope_kv_append_v3(
                (half*)k_fp16_ring, (half*)v_fp16_ring, (const half*)k_mean_fp16,
                num_q_heads, num_kv_heads, head_dim, page_size, tail_pages,
                rotary_dim, theta, yarn_factor, yarn_mscale, low_dim, high_dim,
-               eps, unit_offset, (half*)k_pooled_minmax, d_slots, qsa_max_blocks, rows) == cudaSuccess
+               eps, unit_offset, (half*)k_pooled_minmax, d_slots, qsa_max_blocks, rows,
+               es_get_nvfp4_4over6_enabled()) == cudaSuccess
                ? ES_OK
                : ES_ERR_CUDA;
 }
@@ -1226,6 +1176,47 @@ int es_relaxkv_rerope_k_f16(
                (const half*)k_in_f16, (half*)k_out_f16,
                num_tokens, num_kv_heads, head_dim, rot_dim,
                delta_pos, rope_theta, yarn_factor, low_dim, high_dim) == cudaSuccess
+               ? ES_OK
+               : ES_ERR_CUDA;
+}
+
+es_status_t es_sgf_rerope_slots_f16(
+    void* k_f16,
+    const float* d_delta_pos,
+    int32_t n_slots,
+    int32_t n_kv_heads,
+    int32_t head_dim,
+    int32_t rot_dim,
+    float rope_theta,
+    float yarn_factor,
+    es_stream_t stream)
+{
+    if (!k_f16 || !d_delta_pos || n_slots < 0 || n_kv_heads <= 0 ||
+        head_dim <= 0 || rot_dim <= 0 || rot_dim > head_dim ||
+        (rot_dim & 1) != 0 || rope_theta <= 1.0f || yarn_factor <= 0.0f) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (n_slots == 0) {
+        return ES_OK;
+    }
+    float log_base = logf(rope_theta);
+    float orig_f = 32768.0f;
+    float low_dim = floorf(((float)rot_dim * logf(orig_f / (32.0f * 2.0f * ES_KV_PI))) / (2.0f * log_base));
+    float high_dim = ceilf(((float)rot_dim * logf(orig_f / (1.0f * 2.0f * ES_KV_PI))) / (2.0f * log_base));
+
+    int half_rot = rot_dim >> 1;
+    int threads = 128;
+    if (half_rot <= 32) threads = 32;
+    else if (half_rot <= 64) threads = 64;
+    else if (half_rot > 128) threads = 256;
+
+    dim3 grid((unsigned)n_slots, (unsigned)n_kv_heads, 1);
+    dim3 block((unsigned)threads, 1, 1);
+    return es_internal::launch_kernel_pdl(
+               sgf_rerope_slots_f16_kernel, grid, block, 0, (cudaStream_t)stream,
+               (half*)k_f16, d_delta_pos,
+               n_slots, n_kv_heads, head_dim, rot_dim,
+               rope_theta, yarn_factor, low_dim, high_dim) == cudaSuccess
                ? ES_OK
                : ES_ERR_CUDA;
 }

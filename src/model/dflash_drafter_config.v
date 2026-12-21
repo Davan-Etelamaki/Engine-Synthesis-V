@@ -1,0 +1,208 @@
+module model
+
+import json2
+import loader
+import os
+
+fn json_int_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def int) int {
+	if key in sub {
+		v := (sub[key] or { json2.Any(def) }).int()
+		return if v > 0 { v } else { def }
+	}
+	if key in root {
+		v := (root[key] or { json2.Any(def) }).int()
+		return if v > 0 { v } else { def }
+	}
+	return def
+}
+
+fn json_f32_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def f32) f32 {
+	if key in sub {
+		v := (sub[key] or { json2.Any(def) }).f32()
+		return if v > 0.0 { v } else { def }
+	}
+	if key in root {
+		v := (root[key] or { json2.Any(def) }).f32()
+		return if v > 0.0 { v } else { def }
+	}
+	return def
+}
+
+fn json_nested_f32(m map[string]json2.Any, parent_key string, child_key string) f32 {
+	if parent_key in m {
+		nested := (m[parent_key] or { return f32(0.0) }).as_map()
+		if child_key in nested {
+			v := (nested[child_key] or { json2.Any(f32(0.0)) }).f32()
+			if v > 0.0 {
+				return v
+			}
+		}
+	}
+	return f32(0.0)
+}
+
+fn json_rope_theta_fallback(sub map[string]json2.Any, root map[string]json2.Any, def f32) f32 {
+	if 'rope_theta' in sub {
+		v := (sub['rope_theta'] or { json2.Any(def) }).f32()
+		if v > 0.0 {
+			return v
+		}
+	}
+	if 'rope_theta' in root {
+		v := (root['rope_theta'] or { json2.Any(def) }).f32()
+		if v > 0.0 {
+			return v
+		}
+	}
+	for pk in ['rope_parameters', 'rope_scaling'] {
+		v_sub := json_nested_f32(sub, pk, 'rope_theta')
+		if v_sub > 0.0 {
+			return v_sub
+		}
+		v_root := json_nested_f32(root, pk, 'rope_theta')
+		if v_root > 0.0 {
+			return v_root
+		}
+	}
+	return def
+}
+
+pub fn dflash_conv_dyn_dim(hidden_size int, conv_group_size int, conv_kernel_size int) int {
+	if hidden_size <= 0 || conv_kernel_size <= 0 {
+		return 0
+	}
+	g_sz := if conv_group_size > 0 { conv_group_size } else { 16 }
+	groups := hidden_size / g_sz
+	return 2 * groups * conv_kernel_size
+}
+
+pub fn dflash_prefill_ring_window(start_pos int, rows int, cap int) (int, int, int) {
+	if rows <= 0 {
+		return 0, 0, start_pos
+	}
+	if cap > 0 && rows > cap {
+		skip := rows - cap
+		return cap, skip, start_pos + skip
+	}
+	return rows, 0, start_pos
+}
+
+pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashConfig {
+	root := json2.decode[json2.Any](txt)!.as_map()
+	sub := if 'dflash_config' in root {
+		root['dflash_config'] or { json2.Any(root) }.as_map()
+	} else {
+		root
+	}
+	model_type := (root['model_type'] or { json2.Any('') }).str().to_lower()
+	drafter_type := (sub['drafter_type'] or { json2.Any('') }).str().to_lower()
+	archs := (root['architectures'] or { json2.Any([]json2.Any{}) }).as_array()
+	mut arch_lower := ''
+	if archs.len > 0 {
+		arch_lower = archs[0].str().to_lower()
+	}
+	has_hfd := 'hfd' in root || 'hfd_metadata' in root || 'hfd' in sub
+	kind := if has_hfd || model_type.contains('dfly') || drafter_type.contains('dfly')
+		|| arch_lower.contains('dfly') {
+		'dfly2'
+	} else {
+		'dflash2'
+	}
+	hidden_size := json_int_fallback(sub, root, 'hidden_size', 2048)
+	num_heads := json_int_fallback(sub, root, 'num_attention_heads', 16)
+	num_kv_heads := json_int_fallback(sub, root, 'num_key_value_heads', 4)
+	default_hd := if num_heads > 0 && hidden_size >= num_heads { hidden_size / num_heads } else { 128 }
+	head_dim := json_int_fallback(sub, root, 'head_dim', default_hd)
+	inter_default := hidden_size * 3
+	inter_size := json_int_fallback(sub, root, 'intermediate_size', inter_default)
+	mut target_ids := []int{}
+	raw_ids := if 'target_layer_ids' in sub {
+		(sub['target_layer_ids'] or { json2.Any([]json2.Any{}) }).as_array()
+	} else {
+		(root['target_layer_ids'] or { json2.Any([]json2.Any{}) }).as_array()
+	}
+	for id_any in raw_ids {
+		target_ids << id_any.int()
+	}
+	return DFlashConfig{
+		active:                true
+		kind:                  kind
+		num_hidden_layers:     json_int_fallback(sub, root, 'num_hidden_layers', 5)
+		hidden_size:           hidden_size
+		intermediate_size:     inter_size
+		num_attention_heads:   num_heads
+		num_key_value_heads:   num_kv_heads
+		head_dim:              head_dim
+		sliding_window:        json_int_fallback(sub, root, 'sliding_window', 2048)
+		rope_theta:            json_rope_theta_fallback(sub, root, f32(10000.0))
+		rms_norm_eps:          json_f32_fallback(sub, root, 'rms_norm_eps', f32(1e-6))
+		block_size:            json_int_fallback(sub, root, 'block_size', 8)
+		conv_group_size:       json_int_fallback(sub, root, 'conv_group_size', 16)
+		conv_kernel_size:      json_int_fallback(sub, root, 'conv_kernel_size', 2)
+		mask_token_id:         json_int_fallback(sub, root, 'mask_token_id', 248077)
+		selector_rank:         json_int_fallback(sub, root, 'selector_rank', 256)
+		selector_top_k:        json_int_fallback(sub, root, 'selector_top_k', 16)
+		vocab_size:            json_int_fallback(sub, root, 'vocab_size', 248320)
+		target_layer_ids:      target_ids
+		host_pinned_codebooks: host_pinned_codebooks
+	}
+}
+
+pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafter {
+	trimmed := dir.trim_space()
+	if trimmed.len == 0 {
+		return DFlashDrafter{}
+	}
+	cfg_path := os.join_path(trimmed, 'config.json')
+	txt := os.read_file(cfg_path) or {
+		return error('load_dflash_drafter: failed to read ${cfg_path}: ${err}')
+	}
+	mut cfg := parse_dflash_config_json(txt, host_pinned_codebooks)!
+	if cfg.kind != 'dfly2' {
+		entries := os.ls(trimmed) or { []string{} }
+		for entry in entries {
+			if entry.to_lower().ends_with('.hfd') {
+				cfg = DFlashConfig{
+					...cfg
+					kind: 'dfly2'
+				}
+				break
+			}
+		}
+	}
+	manifest := loader.load_model_manifest(trimmed)!
+	mut tap_map := map[int]int{}
+	for idx, lid in cfg.target_layer_ids {
+		tap_map[lid] = idx
+	}
+	return DFlashDrafter{
+		cfg:               cfg
+		manifest:          manifest
+		active:            true
+		loaded:            true
+		weight_ptrs:       map[string]voidptr{}
+		pinned_ptrs:       map[string]voidptr{}
+		target_layer_slot: tap_map
+		confidence_thresh: 0.05
+	}
+}
+
+fn (d &DFlashDrafter) lookup_weight(names []string) voidptr {
+	for n in names {
+		if p := d.weight_ptrs[n] {
+			if p != unsafe { nil } {
+				return p
+			}
+		}
+		if p := d.pinned_ptrs[n] {
+			if p != unsafe { nil } {
+				return p
+			}
+		}
+	}
+	return unsafe { nil }
+}
+
+fn is_selector_codebook_tensor(name string) bool {
+	return name.starts_with('candidate_selector.') && (name.contains('pred') || name.contains('succ') || name.contains('codebook'))
+}

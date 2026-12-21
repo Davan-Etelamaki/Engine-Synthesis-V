@@ -1,3 +1,6 @@
+// Scope: GPU FFI verification for Stream-K/Schur/WHT/hybrid attn and ranked-scan/REAP/KD-tree/LUT32 kernels.
+// Targets: streamk_schur_wht_hybrid and ranked_scan_reap_kdtree_lut CUDA FFI wrappers.
+// Invariants: FFI return status and numerical parity vs host reference.
 module cuda
 
 fn srs_alloc_zero(bytes u64) voidptr {

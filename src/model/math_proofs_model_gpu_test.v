@@ -1,3 +1,6 @@
+// Scope: GPU mathematical properties of Qwen4 and EmbeddingGemma2 forward passes.
+// Targets: strict causality, chunked prefill associativity, milestone rollback, and Matryoshka unit-norm nesting.
+// Invariants: zero-bit causality leakage and bit-exact rollback idempotence on GPU buffers.
 module model
 
 import config

@@ -7,6 +7,13 @@
 
 namespace {
 
+constexpr float MOE_LOG2E = 1.4426950408889634f;
+__device__ __forceinline__ float moe_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 __device__ __forceinline__ void moe_fused_conf_prune(
     int32_t* s_ids, float* s_wts, int k_lim, float conf_prune_thresh, int32_t lda_enabled)
 {
@@ -64,21 +71,24 @@ __global__ void moe_fused_route_gemv_kernel(
     int k_lim = top_k < 32 ? top_k : 32;
     const float* logits = router_logits + (int64_t)row * num_experts;
 
+    es_internal::es_pdl_wait();
+
     if (num_experts <= 1024) {
         int stride_e = (num_experts <= 512) ? 64 : 128;
         int n_it = (num_experts <= 512) ? 2 : 4;
         int e_base = warp_id * stride_e;
         float rv[4];
-        float w_max = -1e30f;
+        float w_max = -INFINITY;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             int e = e_base + (j << 5) + lane;
             if (j < n_it && e < num_experts) {
                 float v = logits[e];
+                if (isnan(v)) v = -INFINITY;
                 rv[j] = v;
-                w_max = fmaxf(w_max, v);
+                if (v > w_max) w_max = v;
             } else {
-                rv[j] = -1e30f;
+                rv[j] = -INFINITY;
             }
         }
         #pragma unroll
@@ -88,7 +98,7 @@ __global__ void moe_fused_route_gemv_kernel(
         if (lane == 0) sh_wmax[warp_id] = w_max;
         __syncthreads();
 
-        float max_l = -1e30f;
+        float max_l = -INFINITY;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
             max_l = fmaxf(max_l, sh_wmax[w]);
@@ -97,8 +107,9 @@ __global__ void moe_fused_route_gemv_kernel(
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             int e = e_base + (j << 5) + lane;
-            if (j < n_it && e < num_experts) {
-                lsum += expf(rv[j] - max_l);
+            if (j < n_it && e < num_experts && !isnan(rv[j])) {
+                lsum += (isinf(max_l) && max_l > 0.0f) ? (rv[j] == max_l ? 1.0f : 0.0f)
+                                                       : moe_ex2_approx((rv[j] - max_l) * MOE_LOG2E);
             }
         }
         #pragma unroll
@@ -108,13 +119,13 @@ __global__ void moe_fused_route_gemv_kernel(
         if (lane == 0) sh_wsum[warp_id] = lsum;
 
         for (int k = 0; k < k_lim; ++k) {
-            float best_val = -1e30f;
+            float best_val = -INFINITY;
             int best_idx = -1;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 int e = e_base + (j << 5) + lane;
                 float v = rv[j];
-                if (j < n_it && e < num_experts && (v > best_val || (v == best_val && (best_idx < 0 || e < best_idx)))) {
+                if (j < n_it && e < num_experts && (best_idx < 0 || v > best_val || (v == best_val && e < best_idx))) {
                     best_val = v;
                     best_idx = e;
                 }
@@ -123,7 +134,7 @@ __global__ void moe_fused_route_gemv_kernel(
             for (int m = 16; m > 0; m >>= 1) {
                 float ov = __shfl_xor_sync(0xFFFFFFFFu, best_val, m);
                 int oi = __shfl_xor_sync(0xFFFFFFFFu, best_idx, m);
-                if (ov > best_val || (ov == best_val && oi >= 0 && (best_idx < 0 || oi < best_idx))) {
+                if (oi >= 0 && (best_idx < 0 || ov > best_val || (ov == best_val && oi < best_idx))) {
                     best_val = ov;
                     best_idx = oi;
                 }
@@ -135,7 +146,7 @@ __global__ void moe_fused_route_gemv_kernel(
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 if (e_base + (j << 5) + lane == best_idx) {
-                    rv[j] = -1e30f;
+                    rv[j] = -INFINITY;
                 }
             }
         }
@@ -145,17 +156,17 @@ __global__ void moe_fused_route_gemv_kernel(
             float sum_all = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) sum_all += sh_wsum[w];
-            float inv_sum = sum_all > 0.0f ? (1.0f / sum_all) : 1.0f;
+            float inv_sum = sum_all > 0.0f ? __fdividef(1.0f, sum_all) : 1.0f;
 
             int n_cand = 8 * k_lim;
             for (int k = 0; k < k_lim; ++k) {
-                float best_val = -1e30f;
+                float best_val = -INFINITY;
                 int best_idx = -1;
                 int best_pos = -1;
                 for (int p = lane; p < n_cand; p += 32) {
                     float v = sh_cand_val[p];
                     int idx = sh_cand_idx[p];
-                    if (idx >= 0 && (v > best_val || (v == best_val && (best_idx < 0 || idx < best_idx)))) {
+                    if (idx >= 0 && (best_idx < 0 || v > best_val || (v == best_val && idx < best_idx))) {
                         best_val = v;
                         best_idx = idx;
                         best_pos = p;
@@ -166,7 +177,7 @@ __global__ void moe_fused_route_gemv_kernel(
                     float ov = __shfl_xor_sync(0xFFFFFFFFu, best_val, m);
                     int oi = __shfl_xor_sync(0xFFFFFFFFu, best_idx, m);
                     int op = __shfl_xor_sync(0xFFFFFFFFu, best_pos, m);
-                    if (oi >= 0 && (ov > best_val || (ov == best_val && (best_idx < 0 || oi < best_idx)))) {
+                    if (oi >= 0 && (best_idx < 0 || ov > best_val || (ov == best_val && oi < best_idx))) {
                         best_val = ov;
                         best_idx = oi;
                         best_pos = op;
@@ -174,10 +185,12 @@ __global__ void moe_fused_route_gemv_kernel(
                 }
                 if (lane == 0) {
                     s_ids[k] = best_idx;
-                    float prob = (best_idx >= 0) ? (expf(best_val - max_l) * inv_sum) : 0.0f;
+                    float ev = (isinf(max_l) && max_l > 0.0f) ? (best_val == max_l ? 1.0f : 0.0f)
+                                                              : moe_ex2_approx((best_val - max_l) * MOE_LOG2E);
+                    float prob = (best_idx >= 0) ? (ev * inv_sum) : 0.0f;
                     s_wts[k] = prob > 0.0f ? prob : 0.0f;
                     if (best_pos >= 0) {
-                        sh_cand_val[best_pos] = -1e30f;
+                        sh_cand_val[best_pos] = -INFINITY;
                         sh_cand_idx[best_pos] = -1;
                     }
                 }
@@ -189,9 +202,11 @@ __global__ void moe_fused_route_gemv_kernel(
             }
         }
     } else if (warp_id == 0) {
-        float local_max = -1e30f;
+        float local_max = -INFINITY;
         for (int e = lane; e < num_experts; e += 32) {
-            local_max = fmaxf(local_max, logits[e]);
+            float v = logits[e];
+            if (isnan(v)) v = -INFINITY;
+            if (v > local_max) local_max = v;
         }
         for (int m = 16; m > 0; m >>= 1) {
             local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFu, local_max, m));
@@ -200,12 +215,15 @@ __global__ void moe_fused_route_gemv_kernel(
 
         float local_sum = 0.0f;
         for (int e = lane; e < num_experts; e += 32) {
-            local_sum += expf(logits[e] - max_l);
+            float v = logits[e];
+            if (isnan(v)) v = -INFINITY;
+            local_sum += (isinf(max_l) && max_l > 0.0f) ? (v == max_l ? 1.0f : 0.0f)
+                                                        : moe_ex2_approx((v - max_l) * MOE_LOG2E);
         }
         for (int m = 16; m > 0; m >>= 1) {
             local_sum += __shfl_xor_sync(0xFFFFFFFFu, local_sum, m);
         }
-        float inv_sum = local_sum > 0.0f ? (1.0f / local_sum) : 1.0f;
+        float inv_sum = local_sum > 0.0f ? __fdividef(1.0f, local_sum) : 1.0f;
 
         for (int k = 0; k < k_lim; ++k) {
             float best_val = -1.0f;
@@ -219,7 +237,11 @@ __global__ void moe_fused_route_gemv_kernel(
                     }
                 }
                 if (!used) {
-                    float prob = expf(logits[e] - max_l) * inv_sum;
+                    float v = logits[e];
+                    if (isnan(v)) v = -INFINITY;
+                    float ev = (isinf(max_l) && max_l > 0.0f) ? (v == max_l ? 1.0f : 0.0f)
+                                                              : moe_ex2_approx((v - max_l) * MOE_LOG2E);
+                    float prob = ev * inv_sum;
                     if (prob > best_val) {
                         best_val = prob;
                         best_idx = e;
@@ -313,6 +335,7 @@ es_status_t es_moe_route_and_gemv(
         return ES_ERR_INVALID_ARG;
     }
     if (rows <= 0) return ES_OK;
+    if (rows > 65535) return ES_ERR_INVALID_ARG;
     const int32_t lda_enabled = es_get_moe_lda_enabled();
     dim3 block(32, 8, 1);
     dim3 grid((unsigned)((hidden_dim + 7) / 8), (unsigned)rows, 1);

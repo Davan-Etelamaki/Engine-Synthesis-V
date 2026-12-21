@@ -1,3 +1,6 @@
+// Scope: Incremental detokenization, parallel pretokenization, stream holdback, and lane admission.
+// Targets: JSON freetext cache, SentencePiece UTF-8 splits, short pretoken cache, GDN window, and HRW routing.
+// Invariants: exact parity vs serial pretokenizer, bounded UTF-8 holdback, and strict decision validation.
 module main
 
 import math
@@ -62,21 +65,21 @@ fn (mut p TestPrng) next() u64 {
 
 fn test_proof_json_freetext_token_cache_exact_parity() {
 	vocab := [
-		'',          // 0: empty (disallowed)
-		'a',         // 1: regular len 1
-		'bc',        // 2: regular len 2
-		'def',       // 3: regular len 3
-		'ghij',      // 4: regular len 4
-		'klmno',     // 5: regular len 5
-		'"',         // 6: quote_closing len 1 (0 content chars)
-		'x"',        // 7: quote_closing len 2 (1 content char)
-		'yz"',       // 8: quote_closing len 3 (2 content chars)
-		'123"',      // 9: quote_closing len 4 (3 content chars)
-		'ab"cd',     // 10: interior quote (disallowed)
-		'\\n',       // 11: backslash escape (disallowed, residual)
-		'hi\\"',     // 12: backslash + quote (disallowed, residual)
-		'\x01abc',   // 13: control byte < 0x20 (disallowed)
-		'\n',        // 14: newline control byte (disallowed)
+		'', // 0: empty (disallowed)
+		'a', // 1: regular len 1
+		'bc', // 2: regular len 2
+		'def', // 3: regular len 3
+		'ghij', // 4: regular len 4
+		'klmno', // 5: regular len 5
+		'"', // 6: quote_closing len 1 (0 content chars)
+		'x"', // 7: quote_closing len 2 (1 content char)
+		'yz"', // 8: quote_closing len 3 (2 content chars)
+		'123"', // 9: quote_closing len 4 (3 content chars)
+		'ab"cd', // 10: interior quote (disallowed)
+		'\\n', // 11: backslash escape (disallowed, residual)
+		'hi\\"', // 12: backslash + quote (disallowed, residual)
+		'\x01abc', // 13: control byte < 0x20 (disallowed)
+		'\n', // 14: newline control byte (disallowed)
 		'hello_world', // 15: regular len 11
 	]
 
@@ -133,15 +136,15 @@ fn test_proof_incremental_word_detokenizer_spiece_and_split_utf8() {
 	// SentencePiece vocab with U+2581 word boundaries and split multi-byte UTF-8 tokens.
 	// Emoji 😀 = F0 9F 98 80; CJK 中 = E4 B8 AD.
 	vocab := [
-		'\u2581foo',               // 0: new word (BOS strips leading space)
-		'bar',                     // 1: continuation subword
-		'\u2581baz',               // 2: new word mid-sequence (keeps leading space)
+		'\u2581foo', // 0: new word (BOS strips leading space)
+		'bar', // 1: continuation subword
+		'\u2581baz', // 2: new word mid-sequence (keeps leading space)
 		[u8(0xF0), 0x9F].bytestr(), // 3: first 2 bytes of 😀
 		[u8(0x98), 0x80].bytestr(), // 4: last 2 bytes of 😀 (continuation lead)
-		[u8(0xE4)].bytestr(),      // 5: byte 0 of 中
-		[u8(0xB8)].bytestr(),      // 6: byte 1 of 中 (continuation lead)
-		[u8(0xAD)].bytestr(),      // 7: byte 2 of 中 (continuation lead)
-		'\u2581end',               // 8: new word after UTF-8
+		[u8(0xE4)].bytestr(), // 5: byte 0 of 中
+		[u8(0xB8)].bytestr(), // 6: byte 1 of 中 (continuation lead)
+		[u8(0xAD)].bytestr(), // 7: byte 2 of 中 (continuation lead)
+		'\u2581end', // 8: new word after UTF-8
 	]
 
 	assert tokenizer.is_new_word_token(vocab[0])
@@ -192,12 +195,11 @@ fn test_proof_incremental_word_detokenizer_spiece_and_split_utf8() {
 // ============================================================================
 
 fn test_proof_word_parallel_pretokenizer_parity() {
-	// Direct unit check on classify_ascii_block64 + compute_carries_before + boundary_algebra_block64.
+	// Direct unit check on classify_ascii_block64_str + compute_carries_before_str + boundary_algebra_block64.
 	sample := 'hello world 123!foo !!bar!'
-	sample_bytes := sample.bytes()
-	masks := tokenizer.classify_ascii_block64(sample_bytes, 0)
-	carries0 := tokenizer.compute_carries_before(sample_bytes, 0)
-	alg := tokenizer.boundary_algebra_block64(masks, carries0, sample_bytes.len)
+	masks := tokenizer.classify_ascii_block64_str(sample, 0)
+	carries0 := tokenizer.compute_carries_before_str(sample, 0)
+	alg := tokenizer.boundary_algebra_block64(masks, carries0, sample.len)
 	assert masks.l != 0 && masks.d != 0 && masks.s != 0
 	assert alg.b_letters != 0 && alg.b_digits != 0 && alg.b_punct != 0
 	assert alg.usable != 0
@@ -224,7 +226,7 @@ fn test_proof_word_parallel_pretokenizer_parity() {
 	}
 
 	// Deterministic random ASCII + punctuation + digit + whitespace fuzz (200 strings up to 160B).
-	alphabet := 'abcXYZ0129   \t\n!@#?.,\'()'
+	alphabet := "abcXYZ0129   \t\n!@#?.,'()"
 	mut rng := TestPrng{
 		state: u64(0xCAFEBABE12345678)
 	}
@@ -246,9 +248,9 @@ fn test_proof_word_parallel_pretokenizer_parity() {
 
 	// Negative-control sabotage arm: zeroing carries across a block split after '!' breaks
 	// letter absorption ('!hello' split at offset 1 must NOT start a new letter token at 'h').
-	split_bytes := '!hello'.bytes()
-	m_after := tokenizer.classify_ascii_block64(split_bytes, 1)
-	true_carries := tokenizer.compute_carries_before(split_bytes, 1)
+	split_str := '!hello'
+	m_after := tokenizer.classify_ascii_block64_str(split_str, 1)
+	true_carries := tokenizer.compute_carries_before_str(split_str, 1)
 	zero_carries := tokenizer.PretokenCarries{}
 	res_true := tokenizer.boundary_algebra_block64(m_after, true_carries, 5)
 	res_sabotaged := tokenizer.boundary_algebra_block64(m_after, zero_carries, 5)
@@ -310,7 +312,7 @@ fn test_proof_short_pretoken_cache_layout_and_roundtrip() {
 		for t := 0; t < tok_n; t++ {
 			ids << u32(50 + i * 17 + t)
 		}
-		assert cache.put(ks.bytes(), ids)
+		assert cache.put_str(ks, ids)
 		assert cache.load_factor() <= 0.75
 		expected[ks] = ids
 	}

@@ -1,7 +1,7 @@
 module cuda
 
 #flag -I @VMODROOT/kernels/include
-#include "es_kernels.h"
+#include <es_kernels.h>
 
 $if !cuda ? {
 	#flag @VMODROOT/kernels/cuda/es_frontier_stub.c
@@ -12,7 +12,6 @@ fn C.es_green_ctx_destroy_pair(decode_stream voidptr, prefill_stream voidptr) in
 fn C.es_attn_cluster_decode_f16(out_f16 voidptr, q_f16 voidptr, k_f16 voidptr, v_f16 voidptr, gate_f16 voidptr, seq_len int, num_q_heads int, num_kv_heads int, head_dim int, scale f32, stream voidptr) int
 fn C.es_gr_cluster_norm_down_f16(out_f16 voidptr, streams_f16 voidptr, norm_w_f16 voidptr, down_w_f16 voidptr, rows int, n_streams int, dim int, eps f32, stream voidptr) int
 fn C.es_moe_expdec_smem_f16(out_f16 voidptr, x_f16 voidptr, w_f16 voidptr, rows int, in_dim int, out_dim int, stream voidptr) int
-fn C.es_moe_reduce_gated_shared_f16(out_f16 voidptr, routed_f16 voidptr, weights_f32 &f32, shared_f16 voidptr, shared_gate_f16 voidptr, rows int, top_k int, dim int, deterministic int, stream voidptr) int
 fn C.es_moe_share_redirect_ids(expert_ids &i32, expert_weights &f32, batch_size int, top_k int, num_experts int, min_ratio f32, stream voidptr) int
 fn C.es_gemm_fp8_rowscaled_f16(out_f16 voidptr, x_f16 voidptr, w_fp8_e4m3 voidptr, row_scales &f32, rows int, in_dim int, out_dim int, stream voidptr) int
 fn C.es_spec_select_bucket_dev(out_bucket &i32, draft_conf &f32, max_draft int, thresh f32, stream voidptr) int
@@ -38,11 +37,6 @@ pub fn gr_cluster_norm_down_f16(out_f16 voidptr, streams_f16 voidptr, norm_w_f16
 
 pub fn moe_expdec_smem_f16(out_f16 voidptr, x_f16 voidptr, w_f16 voidptr, rows int, in_dim int, out_dim int, stream voidptr) int {
 	return C.es_moe_expdec_smem_f16(out_f16, x_f16, w_f16, rows, in_dim, out_dim, stream)
-}
-
-pub fn moe_reduce_gated_shared_f16(out_f16 voidptr, routed_f16 voidptr, weights_f32 &f32, shared_f16 voidptr, shared_gate_f16 voidptr, rows int, top_k int, dim int, deterministic bool, stream voidptr) int {
-	det_flag := if deterministic { 1 } else { 0 }
-	return C.es_moe_reduce_gated_shared_f16(out_f16, routed_f16, weights_f32, shared_f16, shared_gate_f16, rows, top_k, dim, det_flag, stream)
 }
 
 pub fn moe_share_redirect_ids(expert_ids &i32, expert_weights &f32, batch_size int, top_k int, num_experts int, min_ratio f32, stream voidptr) int {

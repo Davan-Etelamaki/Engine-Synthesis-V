@@ -1,3 +1,6 @@
+// Scope: Unarmed and null-pointer safety guards for Qwen4 block-factor GPU dispatchers.
+// Targets: dispatch_block_factor_gemv_moe, dispatch_block_factor_state_qr, and dispatch_block_factor_dual_attn.
+// Invariants: mode 0 and armed modes 1..4 with null pointers return 0 without launching kernels.
 module model
 
 import cuda

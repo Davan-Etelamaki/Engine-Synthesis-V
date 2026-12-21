@@ -280,4 +280,60 @@ __device__ __forceinline__ void es_nvfp4_quant16_thread(
     for (int i = 0; i < 8; ++i) out_q[i] = pick4 ? q4[i] : q6[i];
 }
 
+// Single-thread register-only 16-element NVFP4 quantizer with adaptive 4/6 scale
+// selection for KV cache pages (100% wire-compatible with FP8 E4M3 scales + E2M1 nibbles).
+__device__ __forceinline__ void es_nvfp4_quant16_4over6(
+    const float x[16],
+    float amax,
+    int use_4over6,
+    __nv_fp8_e4m3& out_scale,
+    uint8_t out_packed[8])
+{
+    const __nv_fp8_e4m3 sf6 = __nv_fp8_e4m3(fminf(amax * (1.0f / 6.0f), 448.0f));
+    const float s6 = (float)sf6;
+    const float inv6 = (s6 > 0.0f) ? (1.0f / s6) : 0.0f;
+
+    if (!use_4over6) {
+        out_scale = sf6;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            out_packed[b] = es_nvfp4_quant_e2m1x2(x[2 * b] * inv6, x[2 * b + 1] * inv6);
+        }
+        return;
+    }
+
+    const __nv_fp8_e4m3 sf4 = __nv_fp8_e4m3(fminf(amax * (1.0f / 4.0f), 448.0f));
+    const float s4 = (float)sf4;
+    const float inv4 = (s4 > 0.0f) ? (1.0f / s4) : 0.0f;
+
+    uint8_t q6[8];
+    uint8_t q4[8];
+    float mse6 = 0.0f;
+    float mse4 = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const float u6a = x[2 * b] * inv6;
+        const float u6b = x[2 * b + 1] * inv6;
+        const float u4a = x[2 * b] * inv4;
+        const float u4b = x[2 * b + 1] * inv4;
+        q6[b] = es_nvfp4_quant_e2m1x2(u6a, u6b);
+        q4[b] = es_nvfp4_quant_e2m1x2(u4a, u4b);
+        const float2 d6 = es_nvfp4_dequant_e2m1x2(q6[b]);
+        const float2 d4 = es_nvfp4_dequant_e2m1x2(q4[b]);
+        const float r6a = u6a - d6.x;
+        const float r6b = u6b - d6.y;
+        const float r4a = u4a - d4.x;
+        const float r4b = u4b - d4.y;
+        mse6 = fmaf(r6a, r6a, fmaf(r6b, r6b, mse6));
+        mse4 = fmaf(r4a, r4a, fmaf(r4b, r4b, mse4));
+    }
+
+    const bool pick4 = (s6 == 0.0f && s4 > 0.0f) || ((s4 * s4 * mse4) < (s6 * s6 * mse6));
+    out_scale = pick4 ? sf4 : sf6;
+    #pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        out_packed[b] = pick4 ? q4[b] : q6[b];
+    }
+}
+
 }  // namespace es_internal

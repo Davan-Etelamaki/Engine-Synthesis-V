@@ -359,32 +359,6 @@ pub fn new_jacobi_probe(alpha f64) JacobiProbe {
 	}
 }
 
-// observe_iteration compares `curr_draft` against the previous Jacobi iteration's draft
-// to measure the exact fixed-point prefix length (free-prediction convergence).
-pub fn (mut jp JacobiProbe) observe_iteration(curr_draft []u32) JacobiProbeObservation {
-	w := curr_draft.len
-	if w == 0 {
-		jp.prev_draft = []u32{}
-		return JacobiProbeObservation{}
-	}
-	mut fixed := 0
-	lim := if jp.prev_draft.len < w { jp.prev_draft.len } else { w }
-	for fixed < lim && jp.prev_draft[fixed] == curr_draft[fixed] {
-		fixed++
-	}
-	ratio := f64(fixed) / f64(w)
-	jp.conv_ema = (1.0 - jp.alpha) * jp.conv_ema + jp.alpha * ratio
-	jp.probes++
-	jp.total_fixed_tok += u64(fixed)
-	jp.prev_draft = curr_draft.clone()
-	return JacobiProbeObservation{
-		fixed_prefix_len:  fixed
-		width:             w
-		convergence_ratio: ratio
-		free_gain_tokens:  if fixed > 1 { fixed - 1 } else { 0 }
-	}
-}
-
 pub struct DraftWidthController {
 pub:
 	min_width  int = 2
@@ -408,35 +382,4 @@ pub fn new_draft_width_controller(min_width int, max_width int, init_width int) 
 		current_width: iw
 		probe:         new_jacobi_probe(0.25)
 	}
-}
-
-// step_jacobi feeds a Jacobi draft iteration and adjusts `current_width` within
-// [min_width, max_width] with 2-step hysteresis.
-pub fn (mut dw DraftWidthController) step_jacobi(curr_draft []u32) (int, JacobiProbeObservation) {
-	obs := dw.probe.observe_iteration(curr_draft)
-	if dw.probe.conv_ema >= dw.grow_thr {
-		dw.grow_streak++
-		dw.shrink_streak = 0
-		if dw.grow_streak >= 2 && dw.current_width < dw.max_width {
-			dw.current_width += 2
-			if dw.current_width > dw.max_width {
-				dw.current_width = dw.max_width
-			}
-			dw.grow_streak = 0
-		}
-	} else if dw.probe.conv_ema <= dw.shrink_thr {
-		dw.shrink_streak++
-		dw.grow_streak = 0
-		if dw.shrink_streak >= 2 && dw.current_width > dw.min_width {
-			dw.current_width -= 2
-			if dw.current_width < dw.min_width {
-				dw.current_width = dw.min_width
-			}
-			dw.shrink_streak = 0
-		}
-	} else {
-		dw.grow_streak = 0
-		dw.shrink_streak = 0
-	}
-	return dw.current_width, obs
 }

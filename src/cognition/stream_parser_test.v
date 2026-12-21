@@ -1,3 +1,6 @@
+// Scope: Incremental StreamParser handling of think blocks, XML/JSON tool calls, and malformed markup.
+// Targets: literal prose passthrough, runaway flush, code-fence masking, call repair, and Mistral streaming.
+// Invariants: monotonic close-scan offsets, finite sampler sanitization, and balanced JSON repair safety.
 module cognition
 
 import math
@@ -833,12 +836,638 @@ fn test_stream_parser_json_tool_call_mixed_non_string_and_multi_call() {
 		assert final_calls[0].args['notes'] == 'ready\ngo'
 		assert arg_keys_seen['0:env'] == 'prod'
 		assert arg_keys_seen['0:notes'] == 'ready\ngo'
-		assert '0:replicas' !in arg_keys_seen
-		assert '0:dry_run' !in arg_keys_seen
-		assert '0:meta' !in arg_keys_seen
-		assert '0:extra' !in arg_keys_seen
+		assert arg_keys_seen['0:replicas'] == '3'
+		assert arg_keys_seen['0:dry_run'] == 'false'
+		assert arg_keys_seen['0:meta'] == '{"tag":"v1\\"}\\"","ports":[80,443]}'
+		assert arg_keys_seen['0:extra'] == 'null'
 		assert final_calls[1].name == 'notify'
 		assert final_calls[1].args['msg'] == 'done'
 		assert arg_keys_seen['1:msg'] == 'done'
 	}
+}
+
+fn test_stream_parser_mistral_v15_single_and_parallel_streaming() {
+	// 1. Single Tekken v15 tool call with [THINK]...[/THINK] (exact live diagnostic pattern).
+	single := '[THINK]I should check Tokyo weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{"location": "Tokyo"}'
+	for chunk_sz in [1, 3, 7, single.len] {
+		mut p := new_streaming_tool_parser()
+		mut reasoning := ''
+		mut content := ''
+		mut starts := []string{}
+		mut ends := []int{}
+		mut streamed := map[string]string{}
+		mut calls := []ParsedToolCall{}
+		mut arg_deltas := 0
+		for off := 0; off < single.len; off += chunk_sz {
+			end := if off + chunk_sz < single.len { off + chunk_sz } else { single.len }
+			for d in p.feed(single[off..end]) {
+				reasoning += d.reasoning
+				content += d.content
+				if td := d.tool_call_delta {
+					if td.is_start {
+						starts << '${td.index}:${td.name}'
+					}
+					if td.arg_key.len > 0 && td.arg_delta.len > 0 {
+						k := '${td.index}:${td.arg_key}'
+						streamed[k] = streamed[k] + td.arg_delta
+						arg_deltas++
+					}
+					if td.is_end {
+						assert !td.is_start
+						ends << td.index
+					}
+				}
+				if tc := d.tool_call {
+					calls << tc
+				}
+			}
+		}
+		assert reasoning == 'I should check Tokyo weather.', 'chunk_sz=${chunk_sz} r=${reasoning}'
+		assert content == '', 'chunk_sz=${chunk_sz} leaked content=${content}'
+		assert starts == ['0:get_weather'], 'chunk_sz=${chunk_sz} starts=${starts}'
+		assert ends == [0], 'chunk_sz=${chunk_sz} ends=${ends}'
+		assert arg_deltas >= 1, 'chunk_sz=${chunk_sz} expected live arg_delta'
+		assert streamed['0:location'] == 'Tokyo', 'chunk_sz=${chunk_sz} streamed=${streamed}'
+		assert calls.len == 1, 'chunk_sz=${chunk_sz} expected emit before flush()'
+		assert calls[0].name == 'get_weather'
+		assert calls[0].args['location'] == 'Tokyo'
+		assert p.flush().len == 0, 'chunk_sz=${chunk_sz} flush must be empty after balanced close'
+	}
+
+	// 2. Non-streaming (stream_tool_deltas = false) emits ParsedToolCall cleanly without delta events.
+	mut p_nodelta := StreamParser{
+		has_tools:          true
+		stream_tool_deltas: false
+	}
+	mut nd_r := ''
+	mut nd_c := ''
+	mut nd_calls := []ParsedToolCall{}
+	for d in p_nodelta.feed(single) {
+		nd_r += d.reasoning
+		nd_c += d.content
+		assert d.tool_call_delta == none
+		if tc := d.tool_call {
+			nd_calls << tc
+		}
+	}
+	assert p_nodelta.flush().len == 0
+	assert nd_r == 'I should check Tokyo weather.'
+	assert nd_c == ''
+	assert nd_calls.len == 1
+	assert nd_calls[0].name == 'get_weather'
+	assert nd_calls[0].args['location'] == 'Tokyo'
+
+	// 3. Parallel [TOOL_CALLS] with [CALL_ID], escaped braces/tags in strings, non-string args, and trailing prose.
+	parallel := '[THINK]Call both.[/THINK][TOOL_CALLS]get_weather[CALL_ID]call_1[ARGS]{"location":"Tokyo","unit":"celsius","note":"a } b [TOOL_CALLS] c","days":3,"live":true}[TOOL_CALLS]get_time[CALL_ID]call_2[ARGS]{"tz":"Asia/Tokyo","meta":{"fmt":"24h"}}Done.'
+	for chunk_sz in [1, 5, 13, parallel.len] {
+		mut p := new_streaming_tool_parser()
+		mut reasoning := ''
+		mut content := ''
+		mut starts := []string{}
+		mut ends := []int{}
+		mut streamed := map[string]string{}
+		mut calls := []ParsedToolCall{}
+		for off := 0; off < parallel.len; off += chunk_sz {
+			end := if off + chunk_sz < parallel.len { off + chunk_sz } else { parallel.len }
+			for d in p.feed(parallel[off..end]) {
+				reasoning += d.reasoning
+				content += d.content
+				if td := d.tool_call_delta {
+					if td.is_start {
+						starts << '${td.index}:${td.name}'
+					}
+					if td.arg_key.len > 0 && td.arg_delta.len > 0 {
+						k := '${td.index}:${td.arg_key}'
+						streamed[k] = streamed[k] + td.arg_delta
+					}
+					if td.is_end {
+						assert !td.is_start
+						ends << td.index
+					}
+				}
+				if tc := d.tool_call {
+					calls << tc
+				}
+			}
+		}
+		for d in p.flush() {
+			content += d.content
+			if tc := d.tool_call {
+				calls << tc
+			}
+		}
+		assert reasoning == 'Call both.'
+		assert content == 'Done.', 'chunk_sz=${chunk_sz} content=${content}'
+		assert starts == ['0:get_weather', '1:get_time'], 'chunk_sz=${chunk_sz} starts=${starts}'
+		assert ends == [0, 1], 'chunk_sz=${chunk_sz} ends=${ends}'
+		assert calls.len == 2
+		assert calls[0].name == 'get_weather'
+		assert calls[0].args['location'] == 'Tokyo'
+		assert calls[0].args['unit'] == 'celsius'
+		assert calls[0].args['note'] == 'a } b [TOOL_CALLS] c'
+		assert calls[0].args['days'] == '3'
+		assert calls[0].args['live'] == 'true'
+		assert streamed['0:location'] == 'Tokyo'
+		assert streamed['0:note'] == 'a } b [TOOL_CALLS] c'
+		assert streamed['0:days'] == '3'
+		assert streamed['0:live'] == 'true'
+		assert calls[1].name == 'get_time'
+		assert calls[1].args['tz'] == 'Asia/Tokyo'
+		assert calls[1].args['meta'].contains('24h')
+		assert streamed['1:tz'] == 'Asia/Tokyo'
+	}
+
+	// 4. Legacy [TOOL_CALLS][{...}] array with trailing prose.
+	legacy := '[THINK]leg[/THINK][TOOL_CALLS][{"name":"weather","arguments":{"city":"Oslo"}},{"name":"clock","arguments":"{\\"tz\\":\\"UTC\\"}"}] ok'
+	for chunk_sz in [1, 4, legacy.len] {
+		mut p := new_streaming_tool_parser()
+		mut reasoning := ''
+		mut content := ''
+		mut calls := []ParsedToolCall{}
+		mut starts := []string{}
+		mut ends := []int{}
+		for off := 0; off < legacy.len; off += chunk_sz {
+			end := if off + chunk_sz < legacy.len { off + chunk_sz } else { legacy.len }
+			for d in p.feed(legacy[off..end]) {
+				reasoning += d.reasoning
+				content += d.content
+				if td := d.tool_call_delta {
+					if td.is_start {
+						starts << '${td.index}:${td.name}'
+					}
+					if td.is_end {
+						ends << td.index
+					}
+				}
+				if tc := d.tool_call {
+					calls << tc
+				}
+			}
+		}
+		for d in p.flush() {
+			content += d.content
+		}
+		assert reasoning == 'leg'
+		assert content == ' ok', 'chunk_sz=${chunk_sz} content=${content}'
+		assert starts == ['0:weather', '1:clock']
+		assert ends == [0, 1]
+		assert calls.len == 2
+		assert calls[0].name == 'weather' && calls[0].args['city'] == 'Oslo'
+		assert calls[1].name == 'clock' && calls[1].args['tz'] == 'UTC'
+	}
+
+	// 5. has_tools == false keeps [TOOL_CALLS] verbatim in content.
+	mut p_notools := StreamParser{
+		has_tools: false
+	}
+	mut nt_c := ''
+	for d in p_notools.feed(single) {
+		assert d.tool_call == none
+		nt_c += d.content
+	}
+	for d in p_notools.flush() {
+		assert d.tool_call == none
+		nt_c += d.content
+	}
+	assert nt_c == '[TOOL_CALLS]get_weather[ARGS]{"location": "Tokyo"}'
+
+	// 6. EOF flush recovers missing closing brace on Tekken v15 tool call.
+	mut p_eof := new_streaming_tool_parser()
+	mut eof_calls := []ParsedToolCall{}
+	mut eof_ends := []int{}
+	for d in p_eof.feed('[TOOL_CALLS]get_weather[ARGS]{"location": "Osaka"') {
+		if td := d.tool_call_delta {
+			if td.is_end {
+				eof_ends << td.index
+			}
+		}
+		if tc := d.tool_call {
+			eof_calls << tc
+		}
+	}
+	assert eof_calls.len == 0
+	for d in p_eof.flush() {
+		if td := d.tool_call_delta {
+			if td.is_end {
+				eof_ends << td.index
+			}
+		}
+		if tc := d.tool_call {
+			eof_calls << tc
+		}
+	}
+	assert eof_calls.len == 1
+	assert eof_calls[0].name == 'get_weather'
+	assert eof_calls[0].args['location'] == 'Osaka'
+	assert eof_ends == [0]
+
+	// 7. Malformed [TOOL_CALLS] without [ARGS] or non-JSON args preserves prose without fabricating calls.
+	mut p_bad := new_streaming_tool_parser()
+	mut bad_c := ''
+	for d in p_bad.feed('[TOOL_CALLS]just prose without args') {
+		assert d.tool_call == none
+		bad_c += d.content
+	}
+	for d in p_bad.flush() {
+		assert d.tool_call == none
+		bad_c += d.content
+	}
+	assert bad_c == '[TOOL_CALLS]just prose without args'
+	mut p_bad_args := new_streaming_tool_parser()
+	mut bad_args_c := ''
+	for d in p_bad_args.feed('[TOOL_CALLS]fn[ARGS]not-json') {
+		assert d.tool_call == none
+		assert d.tool_call_delta == none
+		bad_args_c += d.content
+	}
+	for d in p_bad_args.flush() {
+		assert d.tool_call == none
+		bad_args_c += d.content
+	}
+	assert bad_args_c == '[TOOL_CALLS]fn[ARGS]not-json'
+}
+
+fn test_fix_wave_d_non_string_json_deltas_and_legacy_mistral_deltas() {
+	// #21: Non-string JSON arguments emit ToolCallDelta with is_raw_json == true; string args keep is_raw_json == false.
+	payload := '<tool_call>{"name":"cfg","arguments":{"s":"ok","n":42,"f":3.5,"b":true,"nil":null,"arr":[1,"two"],"obj":{"k":"v"}}}</tool_call>'
+	for chunk_sz in [1, 3, 7, payload.len] {
+		mut p := new_streaming_tool_parser()
+		mut vals := map[string]string{}
+		mut raw_flags := map[string]bool{}
+		mut starts := 0
+		mut ends := 0
+		for off := 0; off < payload.len; off += chunk_sz {
+			end := if off + chunk_sz < payload.len { off + chunk_sz } else { payload.len }
+			for d in p.feed(payload[off..end]) {
+				if td := d.tool_call_delta {
+					if td.is_start {
+						starts++
+					}
+					if td.is_end {
+						ends++
+					}
+					if td.arg_key.len > 0 && td.arg_delta.len > 0 {
+						vals[td.arg_key] = vals[td.arg_key] + td.arg_delta
+						raw_flags[td.arg_key] = td.is_raw_json
+					}
+				}
+			}
+		}
+		assert p.flush().len == 0
+		assert starts == 1 && ends == 1
+		assert vals['s'] == 'ok' && !raw_flags['s']
+		assert vals['n'] == '42' && raw_flags['n']
+		assert vals['f'] == '3.5' && raw_flags['f']
+		assert vals['b'] == 'true' && raw_flags['b']
+		assert vals['nil'] == 'null' && raw_flags['nil']
+		assert vals['arr'] == '[1,"two"]' && raw_flags['arr']
+		assert vals['obj'] == '{"k":"v"}' && raw_flags['obj']
+	}
+
+	// #22: Legacy [TOOL_CALLS][{...}] emits arg deltas between is_start and is_end.
+	legacy := '[TOOL_CALLS][{"name":"w","arguments":{"city":"Oslo","days":5}},{"name":"c","arguments":"{\\"tz\\":\\"UTC\\",\\"dst\\":false}"}]'
+	mut p_leg := new_streaming_tool_parser()
+	mut leg_events := []string{}
+	mut leg_raw := map[string]bool{}
+	mut leg_vals := map[string]string{}
+	for d in p_leg.feed(legacy) {
+		if td := d.tool_call_delta {
+			if td.is_start {
+				leg_events << 'start:${td.index}:${td.name}'
+			}
+			if td.arg_key.len > 0 {
+				leg_events << 'arg:${td.index}:${td.arg_key}'
+				leg_vals['${td.index}:${td.arg_key}'] = td.arg_delta
+				leg_raw['${td.index}:${td.arg_key}'] = td.is_raw_json
+			}
+			if td.is_end {
+				leg_events << 'end:${td.index}:${td.name}'
+			}
+		}
+	}
+	assert p_leg.flush().len == 0
+	assert leg_events == ['start:0:w', 'arg:0:city', 'arg:0:days', 'end:0:w', 'start:1:c',
+		'arg:1:tz', 'arg:1:dst', 'end:1:c']
+	assert leg_vals['0:city'] == 'Oslo' && !leg_raw['0:city']
+	assert leg_vals['0:days'] == '5' && leg_raw['0:days']
+	assert leg_vals['1:tz'] == 'UTC' && !leg_raw['1:tz']
+	assert leg_vals['1:dst'] == 'false' && leg_raw['1:dst']
+}
+
+fn test_fix_wave_d_eof_balanced_end_parameters_fallback_and_surrogates() {
+	// #23a: Truncated <tool_call> JSON after is_start must emit balanced is_end: true on flush().
+	mut p_trunc := new_streaming_tool_parser()
+	mut starts_t := 0
+	mut ends_t := 0
+	for d in p_trunc.feed('<tool_call>{"name":"foo","arguments":{"a":"b"') {
+		if td := d.tool_call_delta {
+			if td.is_start { starts_t++ }
+			if td.is_end { ends_t++ }
+		}
+	}
+	assert starts_t == 1 && ends_t == 0
+	for d in p_trunc.flush() {
+		if td := d.tool_call_delta {
+			if td.is_start { starts_t++ }
+			if td.is_end { ends_t++ }
+		}
+	}
+	assert starts_t == 1 && ends_t == 1
+
+	// #23b: Closed <tool_call> with invalid JSON after is_start emits balanced is_end: true.
+	mut p_bad_close := new_streaming_tool_parser()
+	mut s_bc := 0
+	mut e_bc := 0
+	for d in p_bad_close.feed('<tool_call>{"name":"foo", bad}</tool_call>') {
+		if td := d.tool_call_delta {
+			if td.is_start { s_bc++ }
+			if td.is_end { e_bc++ }
+		}
+	}
+	assert s_bc == 1 && e_bc == 1
+
+	// #23c: Truncated Mistral v15 [ARGS] JSON after is_start emits balanced is_end: true on flush().
+	mut p_mtrunc := new_streaming_tool_parser()
+	mut s_mt := 0
+	mut e_mt := 0
+	for d in p_mtrunc.feed('[TOOL_CALLS]foo[ARGS]{"a":') {
+		if td := d.tool_call_delta {
+			if td.is_start { s_mt++ }
+			if td.is_end { e_mt++ }
+		}
+	}
+	for d in p_mtrunc.flush() {
+		if td := d.tool_call_delta {
+			if td.is_start { s_mt++ }
+			if td.is_end { e_mt++ }
+		}
+	}
+	assert s_mt == 1 && e_mt == 1
+
+	// #24: parse_json_tool_call falls back to `parameters` when `arguments` is absent.
+	tc_params := parse_json_tool_call('{"name":"lookup","parameters":{"id":7,"ok":true}}') or {
+		assert false, 'expected parameters fallback'
+		return
+	}
+	assert tc_params.name == 'lookup'
+	assert tc_params.args['id'] == '7'
+	assert tc_params.args['ok'] == 'true'
+
+	tc_params_str := parse_json_tool_call('{"name":"lookup2","parameters":"{\\"q\\":\\"hi\\"}"}') or {
+		assert false, 'expected string parameters fallback'
+		return
+	}
+	assert tc_params_str.args['q'] == 'hi'
+
+	tc_both := parse_json_tool_call('{"name":"prefer","arguments":{"src":"arg"},"parameters":{"src":"param"}}') or {
+		assert false, 'expected arguments precedence'
+		return
+	}
+	assert tc_both.args['src'] == 'arg'
+
+	// #29: Unpaired UTF-16 surrogates decode to U+FFFD; valid surrogate pair still decodes cleanly.
+	mut p_sur := new_streaming_tool_parser()
+	mut sur_calls := []ParsedToolCall{}
+	mut sur_delta := ''
+	sur_raw := '<tool_call>{"name":"echo","arguments":{"t":"\\uD800-\\uDBFF\\u0041-\\uDC00-\\uDFFF-\\uD83D\\uDE00"}}</tool_call>'
+	for d in p_sur.feed(sur_raw) {
+		if td := d.tool_call_delta {
+			if td.arg_key == 't' {
+				sur_delta += td.arg_delta
+			}
+		}
+		if tc := d.tool_call {
+			sur_calls << tc
+		}
+	}
+	assert p_sur.flush().len == 0
+	assert sur_calls.len == 1
+	assert sur_delta == '\ufffd-\ufffdA-\ufffd-\ufffd-\U0001f600'
+}
+
+fn test_fix_wave_d_stray_backtick_watermark_and_mistral_header_cap() {
+	// #25: Single stray backtick resets in_inline_code on `\n` so tags on the next line parse.
+	stray := 'Here is a `stray quote\n<tool_call>{"name":"run","arguments":{"ok":"1"}}</tool_call>\n`another\n<think>real thought</think>done'
+	for chunk_sz in [1, 4, stray.len] {
+		mut p := new_streaming_tool_parser()
+		mut content := ''
+		mut reasoning := ''
+		mut calls := []ParsedToolCall{}
+		for off := 0; off < stray.len; off += chunk_sz {
+			end := if off + chunk_sz < stray.len { off + chunk_sz } else { stray.len }
+			for d in p.feed(stray[off..end]) {
+				content += d.content
+				reasoning += d.reasoning
+				if tc := d.tool_call {
+					calls << tc
+				}
+			}
+		}
+		for d in p.flush() {
+			content += d.content
+			reasoning += d.reasoning
+			if tc := d.tool_call {
+				calls << tc
+			}
+		}
+		assert calls.len == 1 && calls[0].name == 'run' && calls[0].args['ok'] == '1', 'chunk_sz=${chunk_sz}'
+		assert reasoning == 'real thought', 'chunk_sz=${chunk_sz} r=${reasoning}'
+		assert content.contains('done'), 'chunk_sz=${chunk_sz} c=${content}'
+	}
+
+	// #30: Watermark check stops at all 4 XML param opener forms (`<parameter=`, `<param=`, `<parameter `, `<param `).
+	for opener in ['<param=inner>', '<parameter name="inner">', '<param name="inner">'] {
+		nested := '<tool_call><function=write><parameter=body>head ${opener}x</parameter> tail padding 12345678901234567890</parameter></function></tool_call>'
+		mut p := StreamParser{
+			has_tools: true
+		}
+		mut calls := []ParsedToolCall{}
+		for off := 0; off < nested.len; off += 5 {
+			end := if off + 5 < nested.len { off + 5 } else { nested.len }
+			for d in p.feed(nested[off..end]) {
+				if tc := d.tool_call {
+					calls << tc
+				}
+			}
+		}
+		for d in p.flush() {
+			if tc := d.tool_call {
+				calls << tc
+			}
+		}
+		assert calls.len == 1, 'opener=${opener}'
+		assert calls[0].name == 'write', 'opener=${opener}'
+		assert calls[0].args['body'] == 'head ${opener}x</parameter> tail padding 12345678901234567890', 'opener=${opener} got=${calls[0].args["body"]}'
+	}
+
+	// #31: [TOOL_CALLS] header cap raised from 256 -> 2048 bytes.
+	long_id := 'id_' + 'x'.repeat(400)
+	long_hdr := '[TOOL_CALLS]get_item[CALL_ID]${long_id}[ARGS]{"k":"v"}'
+	mut p_ok := new_streaming_tool_parser()
+	mut ok_calls := []ParsedToolCall{}
+	for d in p_ok.feed(long_hdr) {
+		if tc := d.tool_call {
+			ok_calls << tc
+		}
+	}
+	assert p_ok.flush().len == 0
+	assert ok_calls.len == 1 && ok_calls[0].name == 'get_item' && ok_calls[0].args['k'] == 'v'
+
+	// Positive control: header exceeding 2048 bytes without [ARGS] still releases cleanly as content.
+	too_long := '[TOOL_CALLS]' + 'z'.repeat(2100)
+	mut p_over := new_streaming_tool_parser()
+	mut over_content := ''
+	for d in p_over.feed(too_long) {
+		assert d.tool_call == none
+		over_content += d.content
+	}
+	for d in p_over.flush() {
+		assert d.tool_call == none
+		over_content += d.content
+	}
+	assert over_content == too_long
+}
+
+fn test_stream_parser_json_tool_call_empty_string_arg() {
+	// Single-chunk empty string value emits `""` with is_raw_json=true instead of being dropped.
+	single := '<tool_call>{"name":"plan_trip","arguments":{"note":"","city":"Paris"}}</tool_call>'
+	mut p1 := new_streaming_tool_parser()
+	mut raw_seen1 := map[string]string{}
+	mut raw_flags1 := map[string]bool{}
+	mut calls1 := []ParsedToolCall{}
+	for d in p1.feed(single) {
+		if td := d.tool_call_delta {
+			if td.arg_key.len > 0 {
+				raw_seen1[td.arg_key] = raw_seen1[td.arg_key] + td.arg_delta
+				raw_flags1[td.arg_key] = td.is_raw_json
+			}
+		}
+		if tc := d.tool_call {
+			calls1 << tc
+		}
+	}
+	assert p1.flush().len == 0
+	assert calls1.len == 1 && calls1[0].name == 'plan_trip'
+	assert calls1[0].args['note'] == '' && calls1[0].args['city'] == 'Paris'
+	assert raw_seen1['note'] == '""' && raw_flags1['note']
+	assert raw_seen1['city'] == 'Paris' && !raw_flags1['city']
+
+	// Split across chunk boundary right inside the empty string value (`"note":"` + `","city":"Paris"}}`).
+	mut p2 := new_streaming_tool_parser()
+	mut raw_seen2 := map[string]string{}
+	mut raw_flags2 := map[string]bool{}
+	mut calls2 := []ParsedToolCall{}
+	for chunk in ['<tool_call>{"name":"plan_trip","arguments":{"note":"', '","city":"Paris"}}</tool_call>'] {
+		for d in p2.feed(chunk) {
+			if td := d.tool_call_delta {
+				if td.arg_key.len > 0 {
+					raw_seen2[td.arg_key] = raw_seen2[td.arg_key] + td.arg_delta
+					raw_flags2[td.arg_key] = td.is_raw_json
+				}
+			}
+			if tc := d.tool_call {
+				calls2 << tc
+			}
+		}
+	}
+	assert p2.flush().len == 0
+	assert calls2.len == 1 && calls2[0].name == 'plan_trip'
+	assert calls2[0].args['note'] == '' && calls2[0].args['city'] == 'Paris'
+	assert raw_seen2['note'] == '""' && raw_flags2['note']
+	assert raw_seen2['city'] == 'Paris' && !raw_flags2['city']
+
+	// Negative control: non-empty string split across chunks must NOT emit a spurious `""`.
+	mut p3 := new_streaming_tool_parser()
+	mut note_deltas := []string{}
+	mut calls3 := []ParsedToolCall{}
+	for chunk in ['<tool_call>{"name":"plan_trip","arguments":{"note":"hi', '"}}</tool_call>'] {
+		for d in p3.feed(chunk) {
+			if td := d.tool_call_delta {
+				if td.arg_key == 'note' {
+					note_deltas << td.arg_delta
+				}
+			}
+			if tc := d.tool_call {
+				calls3 << tc
+			}
+		}
+	}
+	assert p3.flush().len == 0
+	assert calls3.len == 1 && calls3[0].args['note'] == 'hi'
+	assert note_deltas == ['hi']
+}
+
+fn test_stream_parser_suppresses_duplicate_think_open_tags() {
+	// Single-chunk and split-chunk duplicate [THINK] / <think> suppression inside open think block.
+	payload := '[THINK]start [THINK]mid <think>end[/THINK]\nanswer'
+	for chunk_sz in [payload.len, 1, 3, 5] {
+		mut p := StreamParser{}
+		mut reasoning := ''
+		mut content := ''
+		for off := 0; off < payload.len; off += chunk_sz {
+			end := if off + chunk_sz < payload.len { off + chunk_sz } else { payload.len }
+			for d in p.feed(payload[off..end]) {
+				reasoning += d.reasoning
+				content += d.content
+			}
+		}
+		for d in p.flush() {
+			reasoning += d.reasoning
+			content += d.content
+		}
+		assert reasoning == 'start mid end', 'chunk_sz=${chunk_sz} r=${reasoning}'
+		assert content == 'answer', 'chunk_sz=${chunk_sz} c=${content}'
+		assert !p.in_think
+	}
+
+	// Explicit split right across both duplicate openers and trailing EOF partial control.
+	mut ps := StreamParser{
+		in_think:      true
+		think_started: true
+	}
+	mut sr := ''
+	mut sc := ''
+	for ch in ['alpha [TH', 'INK]beta <th', 'ink>gamma[/TH', 'INK]final'] {
+		for d in ps.feed(ch) {
+			sr += d.reasoning
+			sc += d.content
+		}
+	}
+	for d in ps.flush() {
+		sr += d.reasoning
+		sc += d.content
+	}
+	assert sr == 'alpha beta gamma', 'sr=${sr}'
+	assert sc == 'final', 'sc=${sc}'
+
+	// EOF trailing duplicate [THINK] is suppressed; normal bracket text is preserved.
+	mut pe := StreamParser{
+		in_think:      true
+		think_started: true
+	}
+	mut er := ''
+	for d in pe.feed('ok [note] [THINK]') {
+		er += d.reasoning
+	}
+	for d in pe.flush() {
+		er += d.reasoning
+	}
+	assert er == 'ok [note] ', 'er=${er}'
+
+	// ThinkingBudgetController recognizes [THINK]/[/THINK] in both observe methods.
+	mut c1 := new_thinking_budget_controller(10, 'medium', -1.0, false)
+	assert c1.observe_token('[THINK]', true) == .continue_gen
+	assert c1.in_thinking && c1.think_tokens == 0
+	assert c1.observe_token('step', true) == .continue_gen
+	assert c1.think_tokens == 1
+	assert c1.observe_token('[/THINK]', true) == .continue_gen
+	assert !c1.in_thinking && c1.closed
+
+	mut c2 := new_thinking_budget_controller(10, 'medium', -1.0, false)
+	assert c2.observe_token_with_signals('[THINK]', true, 0.9, true, 0.1, true) == .continue_gen
+	assert c2.in_thinking && c2.think_tokens == 0
+	assert c2.observe_token_with_signals('step', true, 0.9, true, 0.1, true) == .continue_gen
+	assert c2.think_tokens == 1
+	assert c2.observe_token_with_signals('[/THINK]', true, 0.9, true, 0.1, true) == .continue_gen
+	assert !c2.in_thinking && c2.closed
 }

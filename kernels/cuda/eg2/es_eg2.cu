@@ -14,28 +14,49 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <math.h>
 #include <stdint.h>
 #include <mutex>
 
 namespace {
 
+static constexpr int kEg2MaxStreams = 32;
+struct Eg2CublasSlot {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
+    cublasHandle_t handle = nullptr;
+};
 static std::mutex g_eg2_cublas_mu;
-static cublasHandle_t g_eg2_cublas_handles[16] = {};
+static Eg2CublasSlot g_eg2_cublas_slots[16][kEg2MaxStreams] = {};
 
 static cublasHandle_t eg2_get_cublas_locked(int dev, cudaStream_t stream) {
     if (dev < 0 || dev >= 16) return nullptr;
-    cublasHandle_t h = g_eg2_cublas_handles[dev];
-    if (!h) {
-        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
-            return nullptr;
+    int free_idx = -1;
+    for (int i = 0; i < kEg2MaxStreams; ++i) {
+        if (g_eg2_cublas_slots[dev][i].valid && g_eg2_cublas_slots[dev][i].stream == stream) {
+            return g_eg2_cublas_slots[dev][i].handle;
         }
-        cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
-        g_eg2_cublas_handles[dev] = h;
+        if (!g_eg2_cublas_slots[dev][i].valid && free_idx < 0) {
+            free_idx = i;
+        }
     }
-    if (cublasSetStream(h, stream) != CUBLAS_STATUS_SUCCESS) {
+    if (free_idx < 0) {
+        // Table full: fail-safe to nullptr so caller runs the stream-isolated GEMV fallback.
         return nullptr;
     }
+    cublasHandle_t h = nullptr;
+    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+        return nullptr;
+    }
+    cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    if (cublasSetStream(h, stream) != CUBLAS_STATUS_SUCCESS) {
+        cublasDestroy(h);
+        return nullptr;
+    }
+    g_eg2_cublas_slots[dev][free_idx].valid = true;
+    g_eg2_cublas_slots[dev][free_idx].stream = stream;
+    g_eg2_cublas_slots[dev][free_idx].handle = h;
     return h;
 }
 
@@ -450,6 +471,9 @@ int es_eg2_attn_bidir_f32(
         (n_heads % n_kv_heads) != 0 || head_dim > 1024) {
         return (int)cudaErrorInvalidValue;
     }
+    if (n_heads > 65535) {
+        return (int)cudaErrorInvalidValue;
+    }
     const int threads = 128;
     dim3 grid((unsigned int)seq_len, (unsigned int)n_heads, 1);
     size_t smem_bytes = (size_t)threads * sizeof(float);
@@ -473,11 +497,19 @@ int es_eg2_mean_pool_l2_f32(
     const int threads = 256;
     size_t smem_bytes = (size_t)(hidden_dim + threads) * sizeof(float);
     if (smem_bytes > 48ULL * 1024ULL) {
+        static std::atomic<int> s_max_optin[16] = {};
         int dev = 0;
-        int max_optin = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-            smem_bytes > (size_t)max_optin) {
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+            return (int)cudaErrorInvalidValue;
+        }
+        int max_optin = s_max_optin[dev].load(std::memory_order_relaxed);
+        if (max_optin == 0) {
+            if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || max_optin <= 0) {
+                return (int)cudaErrorInvalidValue;
+            }
+            s_max_optin[dev].store(max_optin, std::memory_order_relaxed);
+        }
+        if (smem_bytes > (size_t)max_optin) {
             return (int)cudaErrorInvalidValue;
         }
         cudaError_t attr_err = cudaFuncSetAttribute(
@@ -494,10 +526,15 @@ int es_eg2_mean_pool_l2_f32(
 }
 
 int es_eg2_is_unified_memory(void) {
+    static std::atomic<int> s_integrated[16] = {};  // 0=unknown, 1=no, 2=yes
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
+    int v = s_integrated[dev].load(std::memory_order_relaxed);
+    if (v != 0) return (v == 2) ? 1 : 0;
     int integrated = 0;
     if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) return 0;
+    v = integrated ? 2 : 1;
+    s_integrated[dev].store(v, std::memory_order_relaxed);
     return integrated ? 1 : 0;
 }
 
@@ -539,6 +576,7 @@ int es_eg2_gemm_f32(
         }
     }
 
+    if (rows > 65535) return (int)cudaErrorInvalidValue;
     dim3 block(32, 8, 1);
     dim3 grid((unsigned int)((out_dim + 7) / 8), (unsigned int)rows, 1);
     eg2_gemv_f32_kernel<<<grid, block, 0, stream>>>(x, w, y, rows, in_dim, out_dim);
@@ -587,6 +625,7 @@ int es_eg2_rope_f32(
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
     if (seq_len <= 0 || n_heads <= 0 || head_dim <= 1) return 0;
     if (!vec) return (int)cudaErrorInvalidValue;
+    if (n_heads > 65535) return (int)cudaErrorInvalidValue;
     const int half = head_dim >> 1;
     const int threads = (half <= 256) ? half : 256;
     dim3 grid((unsigned int)seq_len, (unsigned int)n_heads, 1);
@@ -702,14 +741,16 @@ static int launch_eg2_dequant_exl3_had_f32(
     cudaStream_t stream)
 {
     constexpr size_t smem_bytes = 128u * 129u * sizeof(float);  // 66,048 B
-    static bool attr_set = false;
-    if (!attr_set) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return (int)cudaErrorInvalidDevice;
+    static bool attr_set[16] = {};
+    if (!attr_set[dev]) {
         cudaError_t aerr = cudaFuncSetAttribute(
             eg2_dequant_exl3_had_128x128_kernel<bits, cb>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             (int)smem_bytes);
         if (aerr != cudaSuccess) return (int)aerr;
-        attr_set = true;
+        attr_set[dev] = true;
     }
     dim3 grid((unsigned int)(n_dim >> 7), (unsigned int)(k_dim >> 7), 1);
     eg2_dequant_exl3_had_128x128_kernel<bits, cb><<<grid, 128, smem_bytes, stream>>>(

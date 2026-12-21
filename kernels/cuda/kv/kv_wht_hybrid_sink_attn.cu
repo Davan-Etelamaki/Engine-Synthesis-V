@@ -9,6 +9,14 @@
 
 namespace {
 
+constexpr float WHT_LOG2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float wht_ex2_approx(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
 // ============================================================================
 // Kernel 5: Zero-SMEM Register-Only Warp-Shuffle Walsh-Hadamard Transform
 //           for Arbitrary Power-of-2 D <= 512 + Linear Mean-Vector Pre-Rotation
@@ -234,7 +242,10 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
     #pragma unroll
     for (int j = 0; j < kVec; ++j) o1[j] = 0.0f;
 
-    if (early_end > 0 && k_early != nullptr && v_early != nullptr) {
+    if (early_end > 0) {
+        if (k_early == nullptr || v_early == nullptr) {
+            __trap();
+        }
         const size_t b_early_base = static_cast<size_t>(b) * n_early * num_kv_heads * kHeadDim;
         for (int t = 0; t < early_end; ++t) {
             const size_t kv_off = b_early_base +
@@ -247,8 +258,8 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
             }
             const float score = es_warp_sum_f32(dot);
             const float m_new = fmaxf(m1, score);
-            const float alpha = (l1 > 0.0f) ? expf(m1 - m_new) : 0.0f;
-            const float p = expf(score - m_new);
+            const float alpha = (l1 > 0.0f) ? wht_ex2_approx((m1 - m_new) * WHT_LOG2E) : 0.0f;
+            const float p = wht_ex2_approx((score - m_new) * WHT_LOG2E);
             l1 = l1 * alpha + p;
             #pragma unroll
             for (int j = 0; j < kVec; ++j) {
@@ -290,8 +301,8 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
                 }
                 const float score = es_warp_sum_f32(dot);
                 const float m_new = fmaxf(m2, score);
-                const float alpha = (l2 > 0.0f) ? expf(m2 - m_new) : 0.0f;
-                const float p = expf(score - m_new);
+                const float alpha = (l2 > 0.0f) ? wht_ex2_approx((m2 - m_new) * WHT_LOG2E) : 0.0f;
+                const float p = wht_ex2_approx((score - m_new) * WHT_LOG2E);
                 l2 = l2 * alpha + p;
                 #pragma unroll
                 for (int j = 0; j < kVec; ++j) {
@@ -319,8 +330,8 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
                 }
                 const float score = es_warp_sum_f32(dot);
                 const float m_new = fmaxf(m2, score);
-                const float alpha = (l2 > 0.0f) ? expf(m2 - m_new) : 0.0f;
-                const float p = expf(score - m_new);
+                const float alpha = (l2 > 0.0f) ? wht_ex2_approx((m2 - m_new) * WHT_LOG2E) : 0.0f;
+                const float p = wht_ex2_approx((score - m_new) * WHT_LOG2E);
                 l2 = l2 * alpha + p;
                 #pragma unroll
                 for (int j = 0; j < kVec; ++j) {
@@ -336,8 +347,8 @@ __global__ void attn_hybrid_sink_fp16_tail_q_kernel(
     // Exact Online-Softmax LSE Merge of Stage 1 and Stage 2
     // ------------------------------------------------------------------------
     const float m_merged = fmaxf(m1, m2);
-    const float w1 = (l1 > 0.0f) ? expf(m1 - m_merged) : 0.0f;
-    const float w2 = (l2 > 0.0f) ? expf(m2 - m_merged) : 0.0f;
+    const float w1 = (l1 > 0.0f) ? wht_ex2_approx((m1 - m_merged) * WHT_LOG2E) : 0.0f;
+    const float w2 = (l2 > 0.0f) ? wht_ex2_approx((m2 - m_merged) * WHT_LOG2E) : 0.0f;
     const float l_total = w1 * l1 + w2 * l2;
     const float inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
 

@@ -23,6 +23,7 @@ pub:
 	output_tokens        int
 	instructions         string
 	previous_response_id string
+	owner_key_hash       string
 	stored               bool
 }
 
@@ -36,25 +37,64 @@ pub mut:
 	max_bytes   int = resp_store_default_max_bytes
 	ttl_sec     i64 = resp_store_default_ttl_sec
 	total_bytes int
+mut:
+	order_head int
+	order_pos  map[string]int
 }
 
 pub fn new_response_state_store() &ResponseStateStore {
 	return &ResponseStateStore{
 		entries:     map[string]StoredResponse{}
 		order:       []string{}
+		order_pos:   map[string]int{}
 		max_entries: 2048
 		max_bytes:   resp_store_default_max_bytes
 		ttl_sec:     resp_store_default_ttl_sec
 	}
 }
 
+fn (mut s ResponseStateStore) compact_order_unlocked() {
+	if s.order_head == 0 {
+		return
+	}
+	if s.order_head < 64 && s.order_head * 2 < s.order.len {
+		return
+	}
+	mut compacted := []string{cap: s.order.len - s.order_head}
+	mut new_pos := map[string]int{}
+	for i := s.order_head; i < s.order.len; i++ {
+		k := s.order[i]
+		if k.len > 0 && k in s.entries {
+			new_pos[k] = compacted.len
+			compacted << k
+		}
+	}
+	s.order = compacted
+	s.order_pos = new_pos
+	s.order_head = 0
+}
+
+fn (mut s ResponseStateStore) remove_order_unlocked(id string) {
+	if idx := s.order_pos[id] {
+		if idx >= s.order_head && idx < s.order.len {
+			s.order[idx] = ''
+		}
+		s.order_pos.delete(id)
+	}
+}
+
 fn (mut s ResponseStateStore) evict_unlocked(now_sec i64) {
 	ttl := if s.ttl_sec > 0 { s.ttl_sec } else { resp_store_default_ttl_sec }
-	for s.order.len > 0 {
-		oldest := s.order[0]
+	for s.order_head < s.order.len {
+		oldest := s.order[s.order_head]
+		if oldest.len == 0 {
+			s.order_head++
+			continue
+		}
 		if rec := s.entries[oldest] {
 			if rec.created_at > 0 && now_sec - rec.created_at >= ttl {
-				s.order.delete(0)
+				s.order_head++
+				s.order_pos.delete(oldest)
 				s.total_bytes -= estimate_stored_response_bytes(rec)
 				if s.total_bytes < 0 {
 					s.total_bytes = 0
@@ -63,16 +103,24 @@ fn (mut s ResponseStateStore) evict_unlocked(now_sec i64) {
 				continue
 			}
 		} else {
-			s.order.delete(0)
+			s.order_head++
+			s.order_pos.delete(oldest)
 			continue
 		}
 		break
 	}
 	limit := if s.max_entries > 0 { s.max_entries } else { 2048 }
 	max_b := if s.max_bytes > 0 { s.max_bytes } else { resp_store_default_max_bytes }
-	for s.order.len > limit || (s.total_bytes > max_b && s.order.len > 1) {
-		oldest := s.order[0]
-		s.order.delete(0)
+	for s.entries.len > limit || (s.total_bytes > max_b && s.entries.len > 1) {
+		if s.order_head >= s.order.len {
+			break
+		}
+		oldest := s.order[s.order_head]
+		s.order_head++
+		if oldest.len == 0 {
+			continue
+		}
+		s.order_pos.delete(oldest)
 		if old := s.entries[oldest] {
 			s.total_bytes -= estimate_stored_response_bytes(old)
 			if s.total_bytes < 0 {
@@ -81,6 +129,7 @@ fn (mut s ResponseStateStore) evict_unlocked(now_sec i64) {
 			s.entries.delete(oldest)
 		}
 	}
+	s.compact_order_unlocked()
 }
 
 pub fn (mut s ResponseStateStore) put(rec StoredResponse) {
@@ -97,14 +146,10 @@ pub fn (mut s ResponseStateStore) put(rec StoredResponse) {
 		if s.total_bytes < 0 {
 			s.total_bytes = 0
 		}
-		for i, k in s.order {
-			if k == rec.id {
-				s.order.delete(i)
-				break
-			}
-		}
+		s.remove_order_unlocked(rec.id)
 	}
 	s.entries[rec.id] = rec
+	s.order_pos[rec.id] = s.order.len
 	s.order << rec.id
 	s.total_bytes += estimate_stored_response_bytes(rec)
 	s.evict_unlocked(now_sec)
@@ -128,12 +173,7 @@ pub fn (mut s ResponseStateStore) get(id string) ?StoredResponse {
 			s.total_bytes = 0
 		}
 		s.entries.delete(id)
-		for i, k in s.order {
-			if k == id {
-				s.order.delete(i)
-				break
-			}
-		}
+		s.remove_order_unlocked(id)
 		return none
 	}
 	return rec
@@ -153,11 +193,6 @@ pub fn (mut s ResponseStateStore) delete(id string) bool {
 		s.total_bytes = 0
 	}
 	s.entries.delete(id)
-	for i, k in s.order {
-		if k == id {
-			s.order.delete(i)
-			break
-		}
-	}
+	s.remove_order_unlocked(id)
 	return true
 }

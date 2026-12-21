@@ -1,4 +1,5 @@
 #include "gdn_common.cuh"
+#include "../common/es_pdl.cuh"
 #include <atomic>
 
 extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
@@ -30,7 +31,7 @@ es_status_t gdn_launch_step_proj_keep(
     half* keep_qkv, half* keep_a, half* keep_b, half* conv_hist_init,
     const void* a_proj, const void* b_proj, const void* A_log, const void* dt_bias,
     const int32_t* d_slots, void* out,
-    int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
+    int32_t bsz, int32_t seqlen, int32_t num_k_heads, int32_t head_k_dim,
     int32_t num_v_heads, int32_t head_v_dim, int32_t gf,
     int64_t conv_per_ls, int64_t ssm_per_ls, int32_t slots, int32_t layer_idx,
     int32_t state_is_f16, cudaStream_t cu_stream);
@@ -42,46 +43,108 @@ GdnWyScratch& gdn_wy_scratch() {
 
 namespace {
 
-static std::atomic<size_t> g_wy_fast_cap{0};
-static std::atomic<void*>  g_wy_fast_ptr{nullptr};
+constexpr int kWyMaxDevices = 16;
+constexpr int kWyMaxStreams = 32;
+
+struct WyRetiredNode {
+    void* ptr = nullptr;
+    WyRetiredNode* next = nullptr;
+};
+
+struct WyStreamSlot {
+    bool valid = false;
+    bool pinned_by_graph = false;
+    cudaStream_t stream = nullptr;
+    void* ptr = nullptr;
+    size_t cap_bytes = 0;
+};
+
+struct WyScratchTable {
+    std::mutex mu;
+    WyStreamSlot slots[kWyMaxDevices][kWyMaxStreams];
+    WyRetiredNode* retired[kWyMaxDevices] = {};
+};
+
+static WyScratchTable& gdn_wy_table() {
+    static WyScratchTable tbl;
+    return tbl;
+}
 
 static void* gdn_ensure_wy_scratch(size_t need_bytes, cudaStream_t cu_stream, const char* tag) {
-    // Lock-free hot path: avoid mutex and CUDA API overhead once capacity is sufficient.
-    if (g_wy_fast_cap.load(std::memory_order_acquire) >= need_bytes) {
-        void* p = g_wy_fast_ptr.load(std::memory_order_relaxed);
-        if (p) return p;
+    if (need_bytes == 0) return nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kWyMaxDevices) {
+        (void)cudaGetLastError();
+        return nullptr;
     }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    bool is_capturing = (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-                         cap_status != cudaStreamCaptureStatusNone);
-    GdnWyScratch& sc = gdn_wy_scratch();
-    std::lock_guard<std::mutex> lock(sc.mu);
-    if (sc.cap_bytes < need_bytes) {
-        if (!is_capturing) {
-            if (sc.ptr) {
-                g_wy_fast_cap.store(0, std::memory_order_release);
-                g_wy_fast_ptr.store(nullptr, std::memory_order_relaxed);
-                cudaStreamSynchronize(cu_stream);
-                cudaFree(sc.ptr);
-                sc.ptr = nullptr;
-                sc.cap_bytes = 0;
+    const bool is_capturing = (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
+                               cap_status != cudaStreamCaptureStatusNone);
+    WyScratchTable& tbl = gdn_wy_table();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+
+    int match = -1;
+    int free_idx = -1;
+    for (int i = 0; i < kWyMaxStreams; ++i) {
+        if (tbl.slots[dev][i].valid) {
+            if (tbl.slots[dev][i].stream == cu_stream) {
+                match = i;
+                break;
             }
-            void* new_ptr = nullptr;
-            cudaError_t err_m = cudaMalloc(&new_ptr, need_bytes);
-            if (err_m == cudaSuccess) {
-                sc.ptr = new_ptr;
-                sc.cap_bytes = need_bytes;
-            } else {
-                fprintf(stderr, "[%s:wy_scratch] cudaMalloc(%zu) failed: %s\n",
-                        tag, need_bytes, cudaGetErrorString(err_m));
-            }
+        } else if (free_idx < 0) {
+            free_idx = i;
         }
     }
-    if (sc.ptr && sc.cap_bytes > 0) {
-        g_wy_fast_ptr.store(sc.ptr, std::memory_order_relaxed);
-        g_wy_fast_cap.store(sc.cap_bytes, std::memory_order_release);
+
+    if (match >= 0) {
+        WyStreamSlot& sl = tbl.slots[dev][match];
+        if (sl.cap_bytes >= need_bytes && sl.ptr != nullptr) {
+            if (is_capturing) sl.pinned_by_graph = true;
+            return sl.ptr;
+        }
+        if (is_capturing) return nullptr;
+        void* new_ptr = nullptr;
+        cudaError_t err_m = cudaMalloc(&new_ptr, need_bytes);
+        if (err_m != cudaSuccess) {
+            fprintf(stderr, "[%s:wy_scratch] cudaMalloc(%zu) failed: %s\n",
+                    tag, need_bytes, cudaGetErrorString(err_m));
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        if (sl.ptr != nullptr) {
+            if (cudaStreamSynchronize(cu_stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaFree(new_ptr);
+                return nullptr;
+            }
+            if (sl.pinned_by_graph) {
+                tbl.retired[dev] = new WyRetiredNode{sl.ptr, tbl.retired[dev]};
+            } else {
+                (void)cudaFree(sl.ptr);
+            }
+        }
+        sl.ptr = new_ptr;
+        sl.cap_bytes = need_bytes;
+        sl.pinned_by_graph = false;
+        return sl.ptr;
     }
-    return (sc.cap_bytes >= need_bytes) ? sc.ptr : nullptr;
+
+    if (free_idx < 0 || is_capturing) return nullptr;
+    void* new_ptr = nullptr;
+    cudaError_t err_m = cudaMalloc(&new_ptr, need_bytes);
+    if (err_m != cudaSuccess) {
+        fprintf(stderr, "[%s:wy_scratch] cudaMalloc(%zu) failed: %s\n",
+                tag, need_bytes, cudaGetErrorString(err_m));
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    WyStreamSlot& sl = tbl.slots[dev][free_idx];
+    sl.valid = true;
+    sl.pinned_by_graph = false;
+    sl.stream = cu_stream;
+    sl.ptr = new_ptr;
+    sl.cap_bytes = need_bytes;
+    return sl.ptr;
 }
 
 static es_status_t es_gdn_step_v2_impl(
@@ -572,48 +635,49 @@ __global__ __launch_bounds__(256) void gdn_proj_keep_capture_kernel(
     half* __restrict__ conv_hist_init,
     const int32_t* __restrict__ d_slots,
     int32_t slot_arg,
-    int32_t rows,
+    int32_t bsz,
+    int32_t seqlen,
     int32_t conv_dim,
     int32_t num_v_heads,
     int32_t slots,
     int32_t layer_idx)
 {
-    gdn_pdl_wait();
-
-    int slot = d_slots ? d_slots[0] : slot_arg;
-    if (slot < 0 || slot >= slots) {
-        gdn_pdl_trigger();
-        return;
-    }
+    es_internal::es_pdl_wait();
 
     int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int64_t stride = (int64_t)gridDim.x * blockDim.x;
 
-    int64_t qkv_bytes = (int64_t)rows * conv_dim * (int64_t)sizeof(half);
-    int64_t ab_bytes  = (int64_t)rows * num_v_heads * (int64_t)sizeof(half);
+    int64_t total_rows = (int64_t)bsz * seqlen;
+    int64_t qkv_bytes = total_rows * conv_dim * (int64_t)sizeof(half);
+    int64_t ab_bytes  = total_rows * num_v_heads * (int64_t)sizeof(half);
 
     copy_bytes_grid_strided(keep_qkv, qkv, qkv_bytes, tid, stride);
     copy_bytes_grid_strided(keep_a, a_proj, ab_bytes, tid, stride);
     copy_bytes_grid_strided(keep_b, b_proj, ab_bytes, tid, stride);
 
-    int64_t ls = (int64_t)layer_idx * slots + slot;
-    const half* src_c = base_conv_state + ls * ((int64_t)conv_dim * GDN_K);
-    if ((((uintptr_t)src_c) & 7u) == 0u) {
-        const uint2* src_u2 = reinterpret_cast<const uint2*>(src_c);
-        for (int64_t c = tid; c < conv_dim; c += stride) {
-            uint2 raw = src_u2[c];
-            half* dst = conv_hist_init + c * 3;
-            dst[0] = __ushort_as_half((uint16_t)(raw.x >> 16));
-            dst[1] = __ushort_as_half((uint16_t)(raw.y & 0xFFFFu));
-            dst[2] = __ushort_as_half((uint16_t)(raw.y >> 16));
-        }
-    } else {
-        for (int64_t c = tid; c < conv_dim; c += stride) {
-            const half* s = src_c + c * GDN_K;
-            half* dst = conv_hist_init + c * 3;
-            dst[0] = s[1];
-            dst[1] = s[2];
-            dst[2] = s[3];
+    for (int b = 0; b < bsz; ++b) {
+        int slot_b = d_slots ? d_slots[b] : (slot_arg + b);
+        if (slot_b < 0 || slot_b >= slots) continue;
+        int64_t ls = (int64_t)layer_idx * slots + slot_b;
+        const half* src_c = base_conv_state + ls * ((int64_t)conv_dim * GDN_K);
+        half* lane_hist = conv_hist_init + (int64_t)b * conv_dim * 3;
+        if ((((uintptr_t)src_c) & 7u) == 0u) {
+            const uint2* src_u2 = reinterpret_cast<const uint2*>(src_c);
+            for (int64_t c = tid; c < conv_dim; c += stride) {
+                uint2 raw = src_u2[c];
+                half* dst = lane_hist + c * 3;
+                dst[0] = __ushort_as_half((uint16_t)(raw.x >> 16));
+                dst[1] = __ushort_as_half((uint16_t)(raw.y & 0xFFFFu));
+                dst[2] = __ushort_as_half((uint16_t)(raw.y >> 16));
+            }
+        } else {
+            for (int64_t c = tid; c < conv_dim; c += stride) {
+                const half* s = src_c + c * GDN_K;
+                half* dst = lane_hist + c * 3;
+                dst[0] = s[1];
+                dst[1] = s[2];
+                dst[2] = s[3];
+            }
         }
     }
 
@@ -647,6 +711,7 @@ __global__ __launch_bounds__((V_TILE / 4) * PK_K_THREADS, 2) void gdn_proj_repla
     int32_t slots,
     int32_t layer_idx)
 {
+    es_internal::es_pdl_wait();
     static_assert(V_TILE == 16 || V_TILE == 32, "V_TILE must be 16 or 32");
     constexpr int V_VEC4    = V_TILE / 4;
     constexpr int NUM_WARPS = (V_VEC4 * PK_K_THREADS) / 32;
@@ -767,7 +832,7 @@ __global__ __launch_bounds__((V_TILE / 4) * PK_K_THREADS, 2) void gdn_proj_repla
         float* sh_vv_t = sh_vv + (t & 1) * V_TILE;
 
         if (tid < V_TILE) {
-            half xv = v_conv_active ? __ldg(row + cvc) : __float2half(0.0f);
+            half xv = v_conv_active ? __ldcg(row + cvc) : __float2half(0.0f);
             float vv = v_conv_active
                 ? pk_silu_f(pk_conv4_shift_dot_f32(cv0, cv1, wv0, wv1, xv, bv))
                 : 0.0f;
@@ -776,7 +841,7 @@ __global__ __launch_bounds__((V_TILE / 4) * PK_K_THREADS, 2) void gdn_proj_repla
 
         float kv = 0.0f;
         if (k_active) {
-            kv = pk_silu_f(pk_conv4_shift_dot_f32(ck0, ck1, wk0, wk1, __ldg(row + kci), bk));
+            kv = pk_silu_f(pk_conv4_shift_dot_f32(ck0, ck1, wk0, wk1, __ldcg(row + kci), bk));
         }
 
         if (warp_id < 4) {
@@ -790,8 +855,8 @@ __global__ __launch_bounds__((V_TILE / 4) * PK_K_THREADS, 2) void gdn_proj_repla
             }
         }
         if (tid == 0) {
-            float a_in = __half2float(__ldg(keep_a + (int64_t)t * vh + h));
-            float b_in = __half2float(__ldg(keep_b + (int64_t)t * vh + h));
+            float a_in = __half2float(__ldcg(keep_a + (int64_t)t * vh + h));
+            float b_in = __half2float(__ldcg(keep_b + (int64_t)t * vh + h));
             float g = neg_exp_a_log * softplus_f(a_in + dt_bias_h);
             sh_scalar[0] = __expf(g);
             sh_scalar[1] = pk_sigmoid_f(b_in);
@@ -1008,7 +1073,7 @@ es_status_t es_gdn_step_v2_f16state_ckpt(
         staged_mode, step_conv_stride_elems, step_ssm_stride_elems, stream);
 }
 
-int es_gdn_proj_keep_capture_v2(
+int es_gdn_proj_keep_capture_batch_v2(
     const void* qkv,
     const void* a_proj,
     const void* b_proj,
@@ -1019,7 +1084,8 @@ int es_gdn_proj_keep_capture_v2(
     void* conv_hist_init,
     const int32_t* d_slots,
     int32_t slot,
-    int32_t rows,
+    int32_t bsz,
+    int32_t seqlen,
     int32_t num_k_heads,
     int32_t head_k_dim,
     int32_t num_v_heads,
@@ -1029,22 +1095,23 @@ int es_gdn_proj_keep_capture_v2(
     int32_t layer_idx,
     es_stream_t stream)
 {
-    if (rows < 0 || num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads > GDN_MAX_V_HEADS ||
+    if (bsz <= 0 || seqlen < 0 || num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads > GDN_MAX_V_HEADS ||
         head_k_dim <= 0 || head_k_dim > GDN_MAX_D ||
         head_v_dim <= 0 || head_v_dim > GDN_MAX_D ||
         num_gdn_layers <= 0 || slots <= 0 ||
         layer_idx < 0 || layer_idx >= num_gdn_layers ||
-        (!d_slots && (slot < 0 || slot >= slots))) {
+        (!d_slots && (slot < 0 || slot + bsz > slots))) {
         return (int)ES_ERR_INVALID_ARG;
     }
-    if (rows == 0) return (int)ES_OK;
+    if (seqlen == 0) return (int)ES_OK;
     if (!qkv || !a_proj || !b_proj || !base_conv_state ||
         !keep_qkv || !keep_a || !keep_b || !conv_hist_init) {
         return (int)ES_ERR_INVALID_ARG;
     }
 
     const int32_t conv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
-    const int64_t qkv_vec = ((int64_t)rows * conv_dim * (int64_t)sizeof(half) + 15) >> 4;
+    const int64_t total_rows = (int64_t)bsz * seqlen;
+    const int64_t qkv_vec = (total_rows * conv_dim * (int64_t)sizeof(half) + 15) >> 4;
     const int64_t work = qkv_vec > conv_dim ? qkv_vec : conv_dim;
     int blocks = (int)((work + 255) / 256);
     if (blocks < 1) blocks = 1;
@@ -1066,16 +1133,147 @@ int es_gdn_proj_keep_capture_v2(
         (half*)conv_hist_init,
         d_slots,
         slot,
-        rows,
+        bsz,
+        seqlen,
         conv_dim,
         num_v_heads,
         slots,
         layer_idx);
     if (err != cudaSuccess) {
-        fprintf(stderr, "[es_gdn_proj_keep_capture_v2] launch failed: %s\n", cudaGetErrorString(err));
+        fprintf(stderr, "[es_gdn_proj_keep_capture_batch_v2] launch failed: %s\n", cudaGetErrorString(err));
         return (int)ES_ERR_CUDA;
     }
     return (int)ES_OK;
+}
+
+int es_gdn_proj_keep_capture_v2(
+    const void* qkv,
+    const void* a_proj,
+    const void* b_proj,
+    const void* base_conv_state,
+    void* keep_qkv,
+    void* keep_a,
+    void* keep_b,
+    void* conv_hist_init,
+    const int32_t* d_slots,
+    int32_t slot,
+    int32_t rows,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t layer_idx,
+    es_stream_t stream)
+{
+    return es_gdn_proj_keep_capture_batch_v2(
+        qkv, a_proj, b_proj, base_conv_state,
+        keep_qkv, keep_a, keep_b, conv_hist_init,
+        d_slots, slot, 1, rows,
+        num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+        num_gdn_layers, slots, layer_idx, stream);
+}
+
+int es_gdn_step_proj_keep_batch_v2(
+    const void* qkv,
+    const void* conv_w,
+    const void* conv_b,
+    const void* base_conv_state,
+    const void* base_ssm_state,
+    void* spare_conv_state,
+    void* spare_ssm_state,
+    void* keep_qkv,
+    void* keep_a,
+    void* keep_b,
+    void* conv_hist_init,
+    const void* a_proj,
+    const void* b_proj,
+    const void* A_log,
+    const void* dt_bias,
+    const int32_t* d_slots,
+    void* out,
+    int32_t bsz,
+    int32_t seqlen,
+    int32_t num_k_heads,
+    int32_t head_k_dim,
+    int32_t num_v_heads,
+    int32_t head_v_dim,
+    int32_t num_gdn_layers,
+    int32_t slots,
+    int32_t group_factor,
+    int32_t layer_idx,
+    int32_t state_is_f16,
+    es_stream_t stream)
+{
+    if (bsz <= 0 || seqlen < 0 || !spare_conv_state || !spare_ssm_state) {
+        return (int)ES_ERR_INVALID_ARG;
+    }
+    if (seqlen == 0) return (int)ES_OK;
+
+    // Single-launch fused capture + staged step for verify windows (seqlen < 16).
+    if (seqlen < 16 && base_conv_state != spare_conv_state) {
+        if (!qkv || !conv_w || !base_conv_state || !base_ssm_state ||
+            !keep_qkv || !keep_a || !keep_b || !conv_hist_init ||
+            !a_proj || !b_proj || !A_log || !dt_bias || !out ||
+            num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads > GDN_MAX_V_HEADS ||
+            head_k_dim <= 0 || head_k_dim > GDN_MAX_D ||
+            head_v_dim <= 0 || head_v_dim > GDN_MAX_D ||
+            head_k_dim != head_v_dim ||
+            num_gdn_layers <= 0 || slots <= 0 ||
+            layer_idx < 0 || layer_idx >= num_gdn_layers ||
+            (group_factor <= 0 && group_factor != -1) ||
+            (group_factor > 0 && num_k_heads * group_factor != num_v_heads) ||
+            (group_factor == -1 && (num_v_heads % num_k_heads) != 0)) {
+            return (int)ES_ERR_INVALID_ARG;
+        }
+        const int32_t gf = (group_factor > 0) ? group_factor : (num_v_heads / num_k_heads);
+        const int width = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
+        const int64_t conv_per_ls = (int64_t)width * GDN_K;
+        const int64_t ssm_per_ls = (int64_t)num_v_heads * head_k_dim * head_v_dim;
+        return (int)gdn_launch_step_proj_keep(
+            qkv, conv_w, conv_b,
+            (const half*)base_conv_state, base_ssm_state,
+            (half*)spare_conv_state, spare_ssm_state,
+            (half*)keep_qkv, (half*)keep_a, (half*)keep_b, (half*)conv_hist_init,
+            a_proj, b_proj, A_log, dt_bias,
+            d_slots, out, bsz, seqlen,
+            num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
+            conv_per_ls, ssm_per_ls, slots, layer_idx, state_is_f16, (cudaStream_t)stream);
+    }
+
+    int cap_st = es_gdn_proj_keep_capture_batch_v2(
+        qkv, a_proj, b_proj, base_conv_state,
+        keep_qkv, keep_a, keep_b, conv_hist_init,
+        d_slots, 0, bsz, seqlen,
+        num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+        num_gdn_layers, slots, layer_idx, stream);
+    if (cap_st != (int)ES_OK) return cap_st;
+
+    // staged_mode = 1 reads base_{conv,ssm}_state read-only and writes end-of-window
+    // state into spare_{conv,ssm}_state, leaving base untouched for O(1) swap or replay.
+    es_status_t st = state_is_f16
+        ? es_gdn_step_v2_f16state_impl(
+              qkv, conv_w, conv_b,
+              const_cast<void*>(base_conv_state), const_cast<void*>(base_ssm_state),
+              spare_conv_state, spare_ssm_state,
+              a_proj, b_proj, A_log, dt_bias,
+              d_slots, out,
+              bsz, seqlen, num_k_heads, head_k_dim,
+              num_v_heads, head_v_dim, num_gdn_layers,
+              slots, group_factor, layer_idx,
+              1, 0, 0, stream)
+        : es_gdn_step_v2_impl(
+              qkv, conv_w, conv_b,
+              const_cast<void*>(base_conv_state), const_cast<void*>(base_ssm_state),
+              spare_conv_state, spare_ssm_state,
+              a_proj, b_proj, A_log, dt_bias,
+              d_slots, out,
+              bsz, seqlen, num_k_heads, head_k_dim,
+              num_v_heads, head_v_dim, num_gdn_layers,
+              slots, group_factor, layer_idx,
+              1, 0, 0, stream);
+    return (int)st;
 }
 
 int es_gdn_step_proj_keep_v2(
@@ -1108,74 +1306,13 @@ int es_gdn_step_proj_keep_v2(
     int32_t state_is_f16,
     es_stream_t stream)
 {
-    if (rows < 0 || !spare_conv_state || !spare_ssm_state) {
-        return (int)ES_ERR_INVALID_ARG;
-    }
-    if (rows == 0) return (int)ES_OK;
-
-    // Single-launch fused capture + staged step for verify windows (rows < 16).
-    if (rows < 16 && base_conv_state != spare_conv_state) {
-        if (!qkv || !conv_w || !base_conv_state || !base_ssm_state ||
-            !keep_qkv || !keep_a || !keep_b || !conv_hist_init ||
-            !a_proj || !b_proj || !A_log || !dt_bias || !out ||
-            num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads > GDN_MAX_V_HEADS ||
-            head_k_dim <= 0 || head_k_dim > GDN_MAX_D ||
-            head_v_dim <= 0 || head_v_dim > GDN_MAX_D ||
-            head_k_dim != head_v_dim ||
-            num_gdn_layers <= 0 || slots <= 0 ||
-            layer_idx < 0 || layer_idx >= num_gdn_layers ||
-            (group_factor <= 0 && group_factor != -1) ||
-            (group_factor > 0 && num_k_heads * group_factor != num_v_heads) ||
-            (group_factor == -1 && (num_v_heads % num_k_heads) != 0)) {
-            return (int)ES_ERR_INVALID_ARG;
-        }
-        const int32_t gf = (group_factor > 0) ? group_factor : (num_v_heads / num_k_heads);
-        const int width = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
-        const int64_t conv_per_ls = (int64_t)width * GDN_K;
-        const int64_t ssm_per_ls = (int64_t)num_v_heads * head_k_dim * head_v_dim;
-        return (int)gdn_launch_step_proj_keep(
-            qkv, conv_w, conv_b,
-            (const half*)base_conv_state, base_ssm_state,
-            (half*)spare_conv_state, spare_ssm_state,
-            (half*)keep_qkv, (half*)keep_a, (half*)keep_b, (half*)conv_hist_init,
-            a_proj, b_proj, A_log, dt_bias,
-            d_slots, out, rows,
-            num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
-            conv_per_ls, ssm_per_ls, slots, layer_idx, state_is_f16, (cudaStream_t)stream);
-    }
-
-    int cap_st = es_gdn_proj_keep_capture_v2(
-        qkv, a_proj, b_proj, base_conv_state,
+    return es_gdn_step_proj_keep_batch_v2(
+        qkv, conv_w, conv_b, base_conv_state, base_ssm_state,
+        spare_conv_state, spare_ssm_state,
         keep_qkv, keep_a, keep_b, conv_hist_init,
-        d_slots, 0, rows,
-        num_k_heads, head_k_dim, num_v_heads, head_v_dim,
-        num_gdn_layers, slots, layer_idx, stream);
-    if (cap_st != (int)ES_OK) return cap_st;
-
-    // staged_mode = 1 reads base_{conv,ssm}_state read-only and writes end-of-window
-    // state into spare_{conv,ssm}_state, leaving base untouched for O(1) swap or replay.
-    es_status_t st = state_is_f16
-        ? es_gdn_step_v2_f16state_impl(
-              qkv, conv_w, conv_b,
-              const_cast<void*>(base_conv_state), const_cast<void*>(base_ssm_state),
-              spare_conv_state, spare_ssm_state,
-              a_proj, b_proj, A_log, dt_bias,
-              d_slots, out,
-              1, rows, num_k_heads, head_k_dim,
-              num_v_heads, head_v_dim, num_gdn_layers,
-              slots, group_factor, layer_idx,
-              1, 0, 0, stream)
-        : es_gdn_step_v2_impl(
-              qkv, conv_w, conv_b,
-              const_cast<void*>(base_conv_state), const_cast<void*>(base_ssm_state),
-              spare_conv_state, spare_ssm_state,
-              a_proj, b_proj, A_log, dt_bias,
-              d_slots, out,
-              1, rows, num_k_heads, head_k_dim,
-              num_v_heads, head_v_dim, num_gdn_layers,
-              slots, group_factor, layer_idx,
-              1, 0, 0, stream);
-    return (int)st;
+        a_proj, b_proj, A_log, dt_bias, d_slots, out,
+        1, rows, num_k_heads, head_k_dim, num_v_heads, head_v_dim,
+        num_gdn_layers, slots, group_factor, layer_idx, state_is_f16, stream);
 }
 
 int es_gdn_proj_replay_v2(

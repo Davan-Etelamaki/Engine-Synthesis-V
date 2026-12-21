@@ -307,6 +307,11 @@ pub fn execute_ple_gather_cpu(shard []u8, token_ids []u32, row_bytes u32, plan &
 		return error('gather plan covers ${expected_start} tokens, expected ${token_ids.len}')
 	}
 
+	rb_u64 := u64(row_bytes)
+	if u64(token_ids.len) > u64(0x7fffffff) / rb_u64 {
+		return error('gather output size overflow: tokens=${token_ids.len} row_bytes=${row_bytes}')
+	}
+	shard_len_u64 := u64(shard.len)
 	mut out := []u8{len: token_ids.len * rb}
 	if plan.mode == .direct_bounce_4k {
 		align := int(plan.alignment_bytes)
@@ -318,10 +323,15 @@ pub fn execute_ple_gather_cpu(shard []u8, token_ids []u32, row_bytes u32, plan &
 		mut bounce := []u8{len: bounce_len}
 		for r in plan.ranges {
 			for idx := r.start_idx; idx < r.end_idx; idx++ {
-				src_off := int(token_ids[idx]) * rb
-				if src_off < 0 || src_off + rb > shard.len {
+				tok_u64 := u64(token_ids[idx])
+				if tok_u64 > shard_len_u64 / rb_u64 {
+					return error('token_id ${token_ids[idx]} row offset overflow for shard len ${shard.len}')
+				}
+				src_off_u64 := tok_u64 * rb_u64
+				if src_off_u64 > shard_len_u64 || rb_u64 > shard_len_u64 - src_off_u64 {
 					return error('token_id ${token_ids[idx]} row out of shard bounds')
 				}
+				src_off := int(src_off_u64)
 				aligned_off := (src_off / align) * align
 				in_block_off := src_off - aligned_off
 				mut read_end := aligned_off + bounce_len
@@ -341,10 +351,15 @@ pub fn execute_ple_gather_cpu(shard []u8, token_ids []u32, row_bytes u32, plan &
 	} else {
 		for r in plan.ranges {
 			for idx := r.start_idx; idx < r.end_idx; idx++ {
-				src_off := int(token_ids[idx]) * rb
-				if src_off < 0 || src_off + rb > shard.len {
+				tok_u64 := u64(token_ids[idx])
+				if tok_u64 > shard_len_u64 / rb_u64 {
+					return error('token_id ${token_ids[idx]} row offset overflow for shard len ${shard.len}')
+				}
+				src_off_u64 := tok_u64 * rb_u64
+				if src_off_u64 > shard_len_u64 || rb_u64 > shard_len_u64 - src_off_u64 {
 					return error('token_id ${token_ids[idx]} row out of shard bounds')
 				}
+				src_off := int(src_off_u64)
 				dst_off := idx * rb
 				for k := 0; k < rb; k++ {
 					out[dst_off + k] = shard[src_off + k]

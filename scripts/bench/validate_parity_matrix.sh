@@ -6,7 +6,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
-MODEL_DIR="${ESV_MODEL_DIR:-${MODEL_DIR:-${HOME}/models/exl3/3.05bpw_uncensored_ng3}}"
+MODEL_DIR="${ESV_MODEL_DIR:-${MODEL_DIR:-}}"
+if [[ -z "${MODEL_DIR}" ]]; then
+  echo "ERROR: ESV_MODEL_DIR (or MODEL_DIR) must be set to a local model directory." >&2
+  exit 2
+fi
 SERVED_NAME="${ESV_SERVED_NAME:-parity}"
 ESV_PORT="${PARITY_PORT:-8896}"
 ESV_BASE_URL="http://${ESV_HOST}:${ESV_PORT}"

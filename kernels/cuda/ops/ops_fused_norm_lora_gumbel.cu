@@ -419,7 +419,7 @@ __global__ void shared_gumbel_couple_sample_kernel(
 
     const float* row = logits + static_cast<size_t>(b) * vocab_size;
     const uint64_t counter = base_counter + static_cast<uint64_t>(b);
-    const bool greedy = (temperature <= 0.0f);
+    const bool greedy = !isfinite(temperature) || (temperature <= 0.0f);
     const double inv_temp = greedy ? 1.0 : (1.0 / static_cast<double>(temperature));
 
     double best_val = -1.0e300;
@@ -661,10 +661,17 @@ __global__ void fwht128_nosmem_swizzle_f16_kernel(
 // Fused GDN compact decode prep (q/k/v split + L2 norm + gate prep, PDL).
 // ============================================================================
 
+__device__ __forceinline__ float fast_expf_gdn(float x) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    float out;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(x * LOG2E));
+    return out;
+}
+
 __device__ __forceinline__ float stable_softplus_f32(float x) {
     if (x > 20.0f) return x;
-    if (x < -20.0f) return expf(x);
-    return log1pf(expf(x));
+    if (x < -20.0f) return fast_expf_gdn(x);
+    return log1pf(fast_expf_gdn(x));
 }
 
 __global__ void gdn_compact_decode_prep_f16_kernel(
@@ -730,11 +737,11 @@ __global__ void gdn_compact_decode_prep_f16_kernel(
     if (lane == 0) {
         const float a_val = __half2float(a_raw[head_flat]) + dt_bias[h];
         const float sp = stable_softplus_f32(a_val);
-        const float decay = expf(-expf(a_log[h]) * sp);
+        const float decay = fast_expf_gdn(-fast_expf_gdn(a_log[h]) * sp);
         g_out[head_flat] = decay;
 
         const float b_val = __half2float(b_raw[head_flat]);
-        beta_out[head_flat] = 1.0f / (1.0f + expf(-b_val));
+        beta_out[head_flat] = __fdividef(1.0f, 1.0f + fast_expf_gdn(-b_val));
     }
 
     es_internal::es_pdl_trigger_warp();
@@ -1016,7 +1023,7 @@ es_status_t es_shared_gumbel_couple_sample_f32(
     uint64_t base_counter,
     es_stream_t stream)
 {
-    if (!logits || !d_out_tokens || batch_size <= 0 || vocab_size <= 0) {
+    if (!logits || !d_out_tokens || batch_size <= 0 || vocab_size <= 0 || !isfinite(temperature)) {
         return ES_ERR_INVALID_ARG;
     }
     cudaStream_t cu_stream = reinterpret_cast<cudaStream_t>(stream);

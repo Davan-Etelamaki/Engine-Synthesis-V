@@ -1,7 +1,7 @@
 module cuda
 
 #flag -I @VMODROOT/kernels/include
-#include "es_kernels.h"
+#include <es_kernels.h>
 
 // Binary-factored XOR4 GEMV, MoE SwiGLU Kronecker-Hadamard NVFP4,
 // GDN single-pass KQ step, Householder QR + Beta Lloyd-Max,

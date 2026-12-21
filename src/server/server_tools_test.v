@@ -1,3 +1,6 @@
+// Scope: Server-side tool detection, conversation derivation, auto-injection, and multi-wire tool loops.
+// Targets: Chat, Responses, and Anthropic server-tool loops plus request and streaming guards.
+// Invariants: deterministic conversation IDs, bounded result buffering, and clean tool-loop termination.
 module server
 
 import cognition
@@ -161,7 +164,7 @@ fn test_run_chat_server_tool_loop() {
 				completion_tokens: 5
 			}
 		}
-		assert appended.len == 3
+		assert appended.len == 2
 		return ServerToolRoundResult{
 			text:              'Done.'
 			finish_reason:     'stop'

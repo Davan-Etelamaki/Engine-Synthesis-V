@@ -1,3 +1,6 @@
+// Scope: GPU FFI verification for codec quantization, SealKV, runtime codec verify, and PHOTON/QSA/Loop-CD.
+// Targets: codec quant + SealKV wrappers, runtime codec verify, photon_qsa_loop GPU entrypoints.
+// Invariants: FFI return codes and numerical parity vs host reference.
 module cuda
 
 import math

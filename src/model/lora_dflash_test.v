@@ -1,3 +1,6 @@
+// Scope: LoRA spec parsing, causal confidence trimming, KLD accumulation, and DFlash tap bounds.
+// Targets: parse_lora_specs, causal trim logic, KLD identical/shifted scores, and block-2 chaining.
+// Invariants: zero divergence on identical distributions and valid tap/cap clamping across cache states.
 module model
 
 import math
@@ -145,7 +148,8 @@ fn test_dflash_tap_cap_floor_and_block2_chaining_and_cjk_cache() {
 	// Item 6: cached CjkHeadBlock built from real vocab masks CJK tokens and leaves ASCII intact
 	set_cjk_head_block_vocab(['hello', 'world', '你好', '世界', '123'])
 	mut logits := [f32(1.0), 2.0, 3.0, 4.0, 5.0]
-	masked := apply_cached_cjk_head_block(mut logits)
+	cand_ids := [u32(0), 1, 2, 3, 4]
+	masked := apply_cached_cjk_head_block_candidates(mut logits, cand_ids)
 	assert masked
 	assert logits[0] == f32(1.0) && logits[1] == f32(2.0) && logits[4] == f32(5.0)
 	assert logits[2] < f32(-1e20) && logits[3] < f32(-1e20)

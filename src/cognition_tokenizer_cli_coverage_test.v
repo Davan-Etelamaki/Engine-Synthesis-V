@@ -1,3 +1,6 @@
+// Scope: End-to-end integration of cognition, BPE/Unigram tokenizers, CLI helpers, and context budgets.
+// Targets: Viterbi segmentation, UTF-8 byte fallback, 1-byte chunked parsing, schema templates, and env flags.
+// Invariants: valid UTF-8 round-trips, partial tag rollback, and consistent slot budgeting across context sizes.
 module main
 
 import cognition
@@ -91,8 +94,8 @@ fn test_unigram_viterbi_optimal_segmentation_and_eg2_helpers() {
 
 	// add_dummy_pfx = false disables leading SPIECE_UNDERLINE normalization.
 	tok.add_dummy_pfx = false
-	assert tok.normalize_spiece('') == ''
-	assert tok.normalize_spiece('ab cd') == 'ab${u}cd'
+	assert tok.normalize_spiece_seg('', tok.add_dummy_pfx) == ''
+	assert tok.normalize_spiece_seg('ab cd', tok.add_dummy_pfx) == 'ab${u}cd'
 	ids_no_pfx := tok.encode('abcd')
 	assert ids_no_pfx == [u32(8), u32(6)]
 	assert tok.decode(ids_no_pfx) == 'abcd'
@@ -157,9 +160,18 @@ fn test_unigram_load_json_added_tokens_and_error_handling() {
 
 	u := tokenizer.spiece_underline
 	good_json := '{"added_tokens":[{"id":6,"content":"<tool_call>"},{"id":7,"content":"<tool>"}],"model":{"type":"Unigram","unk_id":3,"vocab":[["<pad>",0.0],["</s>",0.0],["<s>",0.0],["<unk>",0.0],["${u}hi",-1.0],["${u}",-2.0],["<tool_call>",0.0],["<tool>",0.0],["!",-1.5]]}}'
-	os.write_file(good_path, good_json) or { assert false, 'write failed: ${err}'; return }
-	os.write_file(bad_root_path, '[1, 2, 3]') or { assert false; return }
-	os.write_file(no_vocab_path, '{"model":{"type":"Unigram"}}') or { assert false; return }
+	os.write_file(good_path, good_json) or {
+		assert false, 'write failed: ${err}'
+		return
+	}
+	os.write_file(bad_root_path, '[1, 2, 3]') or {
+		assert false
+		return
+	}
+	os.write_file(no_vocab_path, '{"model":{"type":"Unigram"}}') or {
+		assert false
+		return
+	}
 
 	tok := tokenizer.load_unigram_tokenizer(good_path) or {
 		assert false, 'load_unigram_tokenizer failed: ${err}'
@@ -274,9 +286,18 @@ fn test_bpe_load_json_pretokenize_and_malformed_files() {
 
 	// Test both string merges ("a b") and 2-element array merges (["ab", "c"]), plus \u escapes.
 	good_json := '{"added_tokens":[{"id":10,"content":"<|im_end|>"}],"model":{"type":"BPE","vocab":{"a":0,"b":1,"c":2,"ab":3,"abc":4,"\\u0120":5,"\\uD83D\\uDE00":6},"merges":["a b",["ab","c"]]}}'
-	os.write_file(good_path, good_json) or { assert false; return }
-	os.write_file(trunc_path, '{"model":{"vocab":{"a":0') or { assert false; return }
-	os.write_file(bad_hex_path, '{"model":{"vocab":{"\\uZZZZ":0}}}') or { assert false; return }
+	os.write_file(good_path, good_json) or {
+		assert false
+		return
+	}
+	os.write_file(trunc_path, '{"model":{"vocab":{"a":0') or {
+		assert false
+		return
+	}
+	os.write_file(bad_hex_path, '{"model":{"vocab":{"\\uZZZZ":0}}}') or {
+		assert false
+		return
+	}
 
 	mut tok := tokenizer.load_bpe_tokenizer(good_path) or {
 		assert false, 'load_bpe_tokenizer failed: ${err}'
@@ -655,22 +676,31 @@ fn test_response_template_static_injection_nested_objects_arrays_enums_and_xml()
 // ============================================================================
 
 fn test_main_cli_helpers_and_env_overrides() {
-	// parse_env_bool
+	// parse_env_bool & parse_env_bool_checked
 	for tr in ['1', 'true', 'TRUE', ' yes ', 'On'] {
 		assert parse_env_bool(tr)
+		assert parse_env_bool_checked(tr) or { panic('expected true for ${tr}: ${err}') }
 	}
-	for fl in ['0', 'false', 'no', 'off', '', 'maybe'] {
+	for fl in ['0', 'false', 'no', 'off'] {
 		assert !parse_env_bool(fl)
+		v := parse_env_bool_checked(fl) or { panic('expected false for ${fl}: ${err}') }
+		assert !v
+	}
+	for bad in ['', 'maybe'] {
+		mut rejected := false
+		_ = parse_env_bool_checked(bad) or {
+			rejected = true
+			false
+		}
+		assert rejected, 'expected parse_env_bool_checked to reject ${bad}'
 	}
 
 	// sync_cache_mode
 	mut cfg_cm := config.RuntimeConfig{}
 	mut opts_cm := server.ServerOptions{}
 	sync_cache_mode(mut cfg_cm, mut opts_cm, 'FP16')
-	assert !cfg_cm.nvfp4_online
 	assert opts_cm.cache_mode == 'FP16'
 	sync_cache_mode(mut cfg_cm, mut opts_cm, 'nvfp4')
-	assert cfg_cm.nvfp4_online
 	assert opts_cm.cache_mode == 'nvfp4'
 
 	// infer_gpu_bw_gbs across named GPUs and compute_cap fallbacks
@@ -702,10 +732,22 @@ fn test_main_cli_helpers_and_env_overrides() {
 
 	// apply_env_overrides: verify EXL3_* aliases override legacy names; restore env afterward.
 	env_keys := [
-		'EXL3_MODEL_PATH', 'MODEL_PATH', 'EXL3_PORT', 'PORT', 'EXL3_HOST', 'HOST',
-		'EXL3_MAX_BATCH_SIZE', 'MAX_BATCH_SIZE', 'EXL3_MAX_SEQ', 'MAX_SEQ_LEN',
-		'EXL3_TOTAL_KV_TOKENS', 'ESV_VRAM_RESERVE_GIB', 'EXL3_GRAPH_BUCKETS',
-		'EXL3_LOOPED_QWEN', 'EXL3_LOOPED_QWEN_PASSES', 'DRY_RUN',
+		'EXL3_MODEL_PATH',
+		'MODEL_PATH',
+		'EXL3_PORT',
+		'PORT',
+		'EXL3_HOST',
+		'HOST',
+		'EXL3_MAX_BATCH_SIZE',
+		'MAX_BATCH_SIZE',
+		'EXL3_MAX_SEQ',
+		'MAX_SEQ_LEN',
+		'EXL3_TOTAL_KV_TOKENS',
+		'ESV_VRAM_RESERVE_GIB',
+		'EXL3_GRAPH_BUCKETS',
+		'EXL3_LOOPED_QWEN',
+		'EXL3_LOOPED_QWEN_PASSES',
+		'DRY_RUN',
 	]
 	mut saved := map[string]?string{}
 	for k in env_keys {

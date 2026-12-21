@@ -6,16 +6,31 @@
 namespace {
 
 struct L2PersistCaps {
+    int l2_size = 0;
     int max_persist = 0;
     int max_window = 0;
     bool queried = false;
+    bool warned_unsupported = false;
 };
 
 static std::mutex g_l2_persist_mu;
 static L2PersistCaps g_l2_persist_cache[16];
 static size_t g_l2_persist_hwm[16] = {};
 
-static L2PersistCaps get_l2_persist_caps(int* out_dev = nullptr)
+static size_t compute_persist_budget(const L2PersistCaps& caps)
+{
+    if (caps.max_persist <= 0) return 0;
+    size_t budget = (size_t)caps.max_persist;
+    if (caps.l2_size > 0) {
+        // Reserve at most 3/8 of live L2 capacity for persisting windows so
+        // streaming weights and gathers retain >= 62.5% of L2 across arches.
+        const size_t l2_frac = ((size_t)caps.l2_size * 3u) / 8u;
+        if (l2_frac < budget) budget = l2_frac;
+    }
+    return budget;
+}
+
+static L2PersistCaps get_l2_persist_caps(int* out_dev = nullptr, bool* out_warn_unsupported = nullptr)
 {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
@@ -26,25 +41,33 @@ static L2PersistCaps get_l2_persist_caps(int* out_dev = nullptr)
     std::lock_guard<std::mutex> lock(g_l2_persist_mu);
     L2PersistCaps& c = g_l2_persist_cache[dev];
     if (!c.queried) {
-        int mp = 0, mw = 0;
+        int l2 = 0, mp = 0, mw = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) l2 = 0;
         if (cudaDeviceGetAttribute(&mp, cudaDevAttrMaxPersistingL2CacheSize, dev) != cudaSuccess) mp = 0;
         if (cudaDeviceGetAttribute(&mw, cudaDevAttrMaxAccessPolicyWindowSize, dev) != cudaSuccess) mw = 0;
+        c.l2_size = l2;
         c.max_persist = mp;
         c.max_window = mw;
         c.queried = true;
     }
+    if (out_warn_unsupported) {
+        *out_warn_unsupported = false;
+        if ((c.max_persist <= 0 || c.max_window <= 0) && !c.warned_unsupported) {
+            c.warned_unsupported = true;
+            *out_warn_unsupported = true;
+        }
+    }
     return c;
 }
 
-static bool ensure_l2_persist_limit(int dev, size_t target_bytes, int max_persist)
+static bool ensure_l2_persist_limit(int dev, size_t target_bytes, const L2PersistCaps& caps)
 {
-    if (dev < 0 || dev >= 16 || max_persist <= 0) return false;
-    constexpr size_t ES_MAX_PERSIST_CARVEOUT = 8ull * 1024ull * 1024ull;
-    if (target_bytes > ES_MAX_PERSIST_CARVEOUT) {
-        target_bytes = ES_MAX_PERSIST_CARVEOUT;
-    }
-    if (target_bytes > (size_t)max_persist) {
-        target_bytes = (size_t)max_persist;
+    const size_t max_budget = compute_persist_budget(caps);
+    if (dev < 0 || dev >= 16 || max_budget == 0) return false;
+    if (target_bytes > max_budget) {
+        fprintf(stderr, "[es_set_l2_persist_window] WARN: clamping persist limit %zu -> %zu bytes (l2_size=%d, max_persist=%d)\n",
+                target_bytes, max_budget, caps.l2_size, caps.max_persist);
+        target_bytes = max_budget;
     }
     std::lock_guard<std::mutex> lock(g_l2_persist_mu);
     if (target_bytes <= g_l2_persist_hwm[dev]) {
@@ -71,20 +94,26 @@ es_status_t es_set_l2_persist_window(
         return ES_ERR_INVALID_ARG;
     }
     int dev = -1;
-    const L2PersistCaps caps = get_l2_persist_caps(&dev);
+    bool warn_unsupported = false;
+    const L2PersistCaps caps = get_l2_persist_caps(&dev, &warn_unsupported);
     if (dev < 0 || caps.max_persist <= 0 || caps.max_window <= 0) {
+        if (warn_unsupported) {
+            fprintf(stderr, "[es_set_l2_persist_window] WARN: persisting L2 unsupported on device %d (max_persist=%d, max_window=%d)\n",
+                    dev, caps.max_persist, caps.max_window);
+        }
         return ES_OK;
     }
-    constexpr size_t ES_MAX_PERSIST_CARVEOUT = 8ull * 1024ull * 1024ull;
-    const size_t max_allowed = ((size_t)caps.max_persist < ES_MAX_PERSIST_CARVEOUT)
-        ? (size_t)caps.max_persist : ES_MAX_PERSIST_CARVEOUT;
-    // Skip persisting L2 carveout when the buffer exceeds the budget: a buffer
-    // larger than the carveout thrashes 100% while shrinking general L2 capacity.
-    if (num_bytes > (uint64_t)max_allowed || num_bytes > (uint64_t)caps.max_window) {
+    const size_t max_allowed = compute_persist_budget(caps);
+    // Skip persisting L2 carveout when the buffer exceeds the device-probed budget:
+    // a buffer larger than the carveout thrashes while shrinking general L2 capacity.
+    // Emit a warning instead of skipping silently; return ES_OK for caller contract compatibility.
+    if (max_allowed == 0 || num_bytes > (uint64_t)max_allowed || num_bytes > (uint64_t)caps.max_window) {
+        fprintf(stderr, "[es_set_l2_persist_window] WARN: skipping persisting L2 window (requested=%llu bytes exceeds usable limit=%zu bytes, l2_size=%d, max_persist=%d, max_window=%d)\n",
+                (unsigned long long)num_bytes, max_allowed, caps.l2_size, caps.max_persist, caps.max_window);
         return ES_OK;
     }
     const size_t target_persist = (size_t)num_bytes;
-    if (!ensure_l2_persist_limit(dev, target_persist, caps.max_persist)) {
+    if (!ensure_l2_persist_limit(dev, target_persist, caps)) {
         return ES_ERR_CUDA;
     }
     cudaStreamAttrValue attr = {};

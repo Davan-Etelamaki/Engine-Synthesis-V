@@ -1,4 +1,5 @@
 #include "gdn_common.cuh"
+#include "../common/es_pdl.cuh"
 
 namespace {
 
@@ -38,6 +39,7 @@ __global__ __launch_bounds__(256, 2) void gdn_suffix_replay_f16_kernel(
     int32_t dk,
     int32_t dv)
 {
+    es_internal::es_pdl_wait();
     __shared__ float sh_k[SR_T_CHUNK][GDN_MAX_D];
     __shared__ float sh_v[SR_T_CHUNK][SR_V_TILE];
     __shared__ float sh_alpha[SR_T_CHUNK];

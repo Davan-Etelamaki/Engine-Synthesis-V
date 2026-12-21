@@ -61,20 +61,6 @@ pub fn snap_replay_width_to_bucket(w int, max_tokens int) int
 	return 7
 }
 
-pub fn dflash2_ring_slot_index(pos0 int, eff_ctx int, idx int, ring_cap int) int
-	requires ring_cap >= 1, ring_cap <= 1048576, eff_ctx >= 0, eff_ctx <= ring_cap, pos0 >= eff_ctx, pos0 <= 100000000, idx >= 0, idx < eff_ctx
-	ensures result >= 0, result < ring_cap
-{
-	start := pos0 - eff_ctx
-	linear := u32(start + idx)
-	cap := u32(ring_cap)
-	rem := linear % cap
-	if rem >= cap {
-		return 0
-	}
-	return int(rem)
-}
-
 pub fn clamp_dflash2_eff_ctx(ctx_len int, valid_len int, ring_cap int) int
 	requires ctx_len >= 0, valid_len >= 0, ring_cap >= 1, ring_cap <= 1048576
 	ensures result >= 0, result <= ctx_len, result <= valid_len, result <= ring_cap
@@ -128,4 +114,77 @@ pub fn template_digit_buf_bound(n_digits int, pad_width int) int
 {
 	w := if pad_width > n_digits { pad_width } else { n_digits }
 	return if w > 24 { 24 } else { w }
+}
+
+pub fn braid_tier_split_conservation(total_blocks int, hbm_blocks int, ssd_blocks int) int
+	requires total_blocks >= 0, total_blocks <= 65536, hbm_blocks >= 0, hbm_blocks <= 65536, ssd_blocks >= 0, ssd_blocks <= 65536, hbm_blocks + ssd_blocks <= total_blocks
+	ensures result >= 0, hbm_blocks + result + ssd_blocks == total_blocks
+{
+	return total_blocks - hbm_blocks - ssd_blocks
+}
+
+pub fn sgf_frame_slot_bound(g_far int, g_near int, raw_pos int) int
+	requires g_far >= 0, g_near >= g_far, g_near <= 1048576, raw_pos >= 0, raw_pos <= 1048576
+	ensures result >= g_far, result <= g_near
+{
+	if raw_pos < g_far {
+		return g_far
+	}
+	if raw_pos > g_near {
+		return g_near
+	}
+	return raw_pos
+}
+
+pub fn aqua_2bit_packed_bytes(kv_dim int) int
+	requires kv_dim >= 0, kv_dim <= 65536
+	ensures result >= 0, result * 4 >= kv_dim
+{
+	return (kv_dim + 3) / 4
+}
+
+pub fn braid_closed_form_split_valid(total_blocks int, ram_blocks int, ssd_blocks int) int
+	requires total_blocks >= 0, total_blocks <= 65536, ram_blocks >= 0, ram_blocks <= total_blocks, ssd_blocks >= 0, ssd_blocks <= total_blocks - ram_blocks
+	ensures result >= 0, result <= total_blocks, result + ram_blocks + ssd_blocks == total_blocks
+{
+	return total_blocks - ram_blocks - ssd_blocks
+}
+
+pub fn sgf_layer_budget_bounds(layer_idx int, num_layers int, base_cap int) int
+	requires layer_idx >= 0, num_layers >= 1, num_layers <= 1024, layer_idx < num_layers, base_cap >= 4, base_cap <= 4096
+	ensures result >= 4, result <= base_cap
+{
+	half := base_cap / 2
+	if layer_idx < num_layers / 4 {
+		return if half > 4 { half } else { 4 }
+	}
+	return base_cap
+}
+
+pub fn aqua_hybrid_chain_acyclic(layer_idx int, anchor_idx int, num_layers int) int
+	requires num_layers >= 1, num_layers <= 1024, anchor_idx >= 0, anchor_idx < num_layers, layer_idx >= anchor_idx, layer_idx < num_layers
+	ensures result >= 0, result < num_layers, result <= layer_idx
+{
+	return layer_idx - anchor_idx
+}
+
+pub fn nc_meta_cap_bound(max_slots int, max_stride int) int
+	requires max_slots >= 1, max_slots <= 65536, max_stride >= 1, max_stride <= 1024
+	ensures result >= max_slots, result >= max_stride, result <= 65536
+{
+	return if max_slots >= max_stride { max_slots } else { max_stride }
+}
+
+pub fn nc_verify_slot_offset_bound(sid int, t_idx int, max_slots int) int
+	requires max_slots >= 1, max_slots <= 4096, sid >= 0, sid < max_slots, t_idx >= 0, t_idx < 8
+	ensures result >= 0, result < max_slots * 8, result == sid * 8 + t_idx
+{
+	return sid * 8 + t_idx
+}
+
+pub fn nc_gdp_conv_s_bound(gdp_k int) int
+	requires gdp_k >= 0, gdp_k <= 64
+	ensures result >= 1, result <= 63
+{
+	return if gdp_k > 1 { gdp_k - 1 } else { 3 }
 }

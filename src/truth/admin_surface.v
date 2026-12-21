@@ -21,6 +21,11 @@ pub fn verify_admin_surface_conformance() ConformanceResult {
 		cache_mode: 'NVFP4'
 		infer_fn:   mock_infer_fn
 	})
+	defer {
+		if h.owner != unsafe { nil } {
+			h.owner.stop()
+		}
+	}
 	auth_hdr := http.new_header(key: .authorization, value: 'Bearer secret-k')
 
 	// Page + bundle open; non-GET on the static routes rejected with 405.
@@ -63,6 +68,11 @@ pub fn verify_admin_surface_conformance() ConformanceResult {
 		cache_mode: 'NVFP4'
 		infer_fn:   mock_infer_fn
 	})
+	defer {
+		if h2.owner != unsafe { nil } {
+			h2.owner.stop()
+		}
+	}
 	r_bad_int := h2.handle(http.Request{
 		method: .post
 		url:    '/admin/knobs'

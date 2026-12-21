@@ -11,6 +11,7 @@ import time
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <signal.h>
 
 struct C.addrinfo {
 	ai_flags     int
@@ -52,6 +53,7 @@ struct C.in6_addr {
 fn C.getaddrinfo(node &char, service &char, hints &C.addrinfo, res &&C.addrinfo) int
 fn C.freeaddrinfo(res &C.addrinfo)
 fn C.inet_pton(af int, src &char, dst voidptr) int
+fn C.kill(pid int, sig int) int
 
 const web_search_cache_ttl_sec = i64(60)
 const web_search_cache_max_entries = 256
@@ -84,6 +86,20 @@ mut:
 	order   []string
 }
 
+fn (mut c WebSearchCache) prune_expired_unlocked(now i64) {
+	mut kept := []string{cap: c.order.len}
+	for k in c.order {
+		if entry := c.entries[k] {
+			if now - entry.stored_at < web_search_cache_ttl_sec {
+				kept << k
+				continue
+			}
+			c.entries.delete(k)
+		}
+	}
+	c.order = kept
+}
+
 fn (mut c WebSearchCache) get(key string) ?string {
 	c.mu.@lock()
 	defer {
@@ -93,6 +109,7 @@ fn (mut c WebSearchCache) get(key string) ?string {
 	now := time.now().unix()
 	if now - entry.stored_at >= web_search_cache_ttl_sec {
 		c.entries.delete(key)
+		c.order = c.order.filter(it != key)
 		return none
 	}
 	return entry.result
@@ -105,7 +122,8 @@ fn (mut c WebSearchCache) set(key string, val string) {
 	}
 	now := time.now().unix()
 	if key !in c.entries {
-		if c.entries.len >= web_search_cache_max_entries && c.order.len > 0 {
+		c.prune_expired_unlocked(now)
+		for c.entries.len >= web_search_cache_max_entries && c.order.len > 0 {
 			evict := c.order[0]
 			c.order = c.order[1..].clone()
 			c.entries.delete(evict)
@@ -124,6 +142,9 @@ fn (mut c WebSearchCache) set(key string, val string) {
 
 fn normalize_search_queries(args_json string) []string {
 	raw_any := json2.decode[json2.Any](args_json) or { return []string{} }
+	if raw_any !is map[string]json2.Any {
+		return []string{}
+	}
 	obj := raw_any.as_map()
 	mut use_queries := false
 	mut raw_val := json2.Any(json2.null)
@@ -208,29 +229,23 @@ struct SearchResultItem {
 	snippet string
 }
 
-fn query_searxng(searxng_url string, query string) ![]SearchResultItem {
+fn query_searxng(searxng_url string, allowed_nets string, query string) ![]SearchResultItem {
 	base := searxng_url.trim_space().trim_right('/')
 	if base.len == 0 {
 		return error('searxng_url is not configured')
 	}
 	req_url := '${base}/search?q=${url_encode_query_component(query)}&format=json'
-	mut header := http.new_header()
-	header.set(.user_agent, web_search_ua)
-	resp := http.fetch(http.FetchConfig{
-		url:           req_url
-		method:        .get
-		header:        header
-		read_timeout:  10 * time.second
-		write_timeout: 10 * time.second
-	}) or { return error('HTTP request failed: ${err}') }
+	fetched := fetch_url_pinned_ex(req_url, allowed_nets, web_search_ua, web_search_max_bytes) or {
+		return error('HTTP request failed: ${err}')
+	}
+	resp := fetched.resp
 	if resp.status_code >= 400 {
 		return error('HTTP Error ${resp.status_code}')
 	}
-	raw_body := if resp.body.len > web_search_max_bytes {
-		resp.body[..web_search_max_bytes]
-	} else {
-		resp.body
+	if fetched.truncated {
+		return error('SearXNG response exceeded ${web_search_max_bytes} byte cap')
 	}
+	raw_body := resp.body
 	parsed := json2.decode[json2.Any](raw_body) or {
 		return error('SearXNG returned invalid JSON: ${err}')
 	}
@@ -292,7 +307,14 @@ pub fn execute_web_search(args_json string, cfg WebToolsConfig, mut cache WebSea
 	if queries.len == 0 {
 		return encode_json_error('invalid_request', 'query is required', map[string]json2.Any{})
 	}
-	cache_key := '${cfg.searxng_url}\x00' + queries.join('\x00')
+	// Length-prefixed JSON encoding eliminates \x00 cache-key collisions.
+	mut key_parts := []string{cap: queries.len + 2}
+	key_parts << cfg.searxng_url
+	key_parts << cfg.allowed_nets
+	for q in queries {
+		key_parts << q
+	}
+	cache_key := json2.encode(key_parts)
 	if cached := cache.get(cache_key) {
 		return cached
 	}
@@ -301,7 +323,7 @@ pub fn execute_web_search(args_json string, cfg WebToolsConfig, mut cache WebSea
 	mut seen := map[string]bool{}
 	mut results := []json2.Any{}
 	for q in queries {
-		items := query_searxng(cfg.searxng_url, q) or {
+		items := query_searxng(cfg.searxng_url, cfg.allowed_nets, q) or {
 			errors << err.msg()
 			continue
 		}
@@ -562,14 +584,15 @@ fn is_ip_global(ip IpAddr) bool {
 	if (ip.v6[0] & 0xfe) == 0xfc {
 		return false
 	}
+	// IPv6 6to4 (2002::/16) and Teredo (2001:0000::/32) transition ranges can embed non-global IPv4
+	if ip.v6[0] == 0x20 && ip.v6[1] == 0x02 {
+		return false
+	}
+	if ip.v6[0] == 0x20 && ip.v6[1] == 0x01 && ip.v6[2] == 0x00 && ip.v6[3] == 0x00 {
+		return false
+	}
 	// Only global unicast 2000::/3 is globally routable
 	return (ip.v6[0] & 0xe0) == 0x20
-}
-
-fn is_localhost_name(hostname string) bool {
-	h := hostname.to_lower()
-	return h in ['localhost', 'localhost.localdomain', 'localhost4', 'localhost6', 'ip6-localhost',
-		'ip6-loopback', '127.0.0.1', '::1']
 }
 
 fn parse_allowed_nets(allowed_nets string) []IpNet {
@@ -586,7 +609,7 @@ fn parse_allowed_nets(allowed_nets string) []IpNet {
 	return nets
 }
 
-fn validate_resolved_ip(ip IpAddr, hostname string, allowed []IpNet) ! {
+fn validate_resolved_ip(ip IpAddr, _hostname string, allowed []IpNet) ! {
 	if is_ip_unconditionally_denied(ip) {
 		return error('ssrf_refused: refusing to fetch internal/private address (${ip.raw})')
 	}
@@ -594,9 +617,6 @@ fn validate_resolved_ip(ip IpAddr, hostname string, allowed []IpNet) ! {
 		if ip_in_net(ip, net) {
 			return
 		}
-	}
-	if is_ip_loopback(ip) && is_localhost_name(hostname) {
-		return
 	}
 	if !is_ip_global(ip) {
 		return error('ssrf_refused: refusing to fetch non-global address (${ip.raw})')
@@ -947,7 +967,8 @@ pub fn detect_fetch_block(status int, headers map[string]string, raw_html string
 
 fn resolve_redirect_url(base_url string, location string) string {
 	loc := location.trim_space()
-	if loc.starts_with('http://') || loc.starts_with('https://') {
+	loc_lower := loc.to_lower()
+	if loc_lower.starts_with('http://') || loc_lower.starts_with('https://') {
 		return loc
 	}
 	scheme_end := base_url.index('://') or { return loc }
@@ -994,18 +1015,42 @@ fn resolve_obscura_bin(cfg WebToolsConfig) string {
 	return ''
 }
 
+struct ObscuraRenderResult {
+	code   int
+	stdout string
+}
+
+const obscura_max_timeout_s = 30
+
+fn wait_obscura_proc(mut p os.Process, ch chan ObscuraRenderResult) {
+	stdout := p.stdout_slurp()
+	p.wait()
+	code := p.code
+	p.close()
+	ch <- ObscuraRenderResult{
+		code:   code
+		stdout: stdout
+	}
+}
+
 fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
+	// Fail closed for unpinned JS rendering when allowed_nets is empty so a headless
+	// renderer cannot issue unvalidated internal/loopback subresource fetches.
+	if cfg.allowed_nets.trim_space().len == 0 {
+		return none
+	}
 	binp := resolve_obscura_bin(cfg)
 	if binp.len == 0 {
 		return none
 	}
 	tmp_home := os.join_path(os.temp_dir(), 'obscura-${os.getpid()}-${time.now().unix_nano()}')
 	os.mkdir_all(tmp_home) or { return none }
+	os.chmod(tmp_home, 0o700) or {}
 	defer {
 		os.rmdir_all(tmp_home) or {}
 	}
 	mut p := os.new_process(binp)
-	p.set_args(['fetch', url, '--dump', 'markdown', '--timeout', '45'])
+	p.set_args(['fetch', url, '--dump', 'markdown', '--timeout', '${obscura_max_timeout_s}'])
 	p.set_environment({
 		'PATH':   '/usr/local/bin:/usr/bin:/bin'
 		'LANG':   'C.UTF-8'
@@ -1013,13 +1058,31 @@ fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
 		'HOME':   tmp_home
 	})
 	p.set_redirect_stdio()
+	p.use_pgroup = true
 	p.run()
-	stdout := p.stdout_slurp()
-	p.wait()
-	code := p.code
-	p.close()
-	if code == 0 {
-		trimmed := stdout.trim_space()
+	pid := p.pid
+	ch := chan ObscuraRenderResult{cap: 1}
+	spawn wait_obscura_proc(mut p, ch)
+	mut res := ObscuraRenderResult{
+		code: -1
+	}
+	mut finished := false
+	select {
+		r := <-ch {
+			res = r
+			finished = true
+		}
+		obscura_max_timeout_s * time.second {
+			if pid > 0 {
+				if C.kill(-pid, 9) != 0 {
+					C.kill(pid, 9)
+				}
+			}
+			finished = false
+		}
+	}
+	if finished && res.code == 0 {
+		trimmed := res.stdout.trim_space()
 		if trimmed.len > 0 {
 			return trimmed
 		}
@@ -1029,6 +1092,9 @@ fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
 
 pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 	raw_any := json2.decode[json2.Any](args_json) or {
+		return encode_json_error('invalid_request', 'url is required', map[string]json2.Any{})
+	}
+	if raw_any !is map[string]json2.Any {
 		return encode_json_error('invalid_request', 'url is required', map[string]json2.Any{})
 	}
 	obj := raw_any.as_map()
@@ -1043,9 +1109,10 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 
 	mut cur_url := url
 	mut resp := http.Response{}
+	mut fetch_truncated := false
 	mut got_final := false
 	for _ in 0 .. web_fetch_max_redirects + 1 {
-		validate_fetch_url(cur_url, cfg.allowed_nets) or {
+		fetched := fetch_url_pinned_ex(cur_url, cfg.allowed_nets, web_fetch_ua, web_fetch_max_bytes) or {
 			msg := err.msg()
 			if msg.starts_with('ssrf_refused:') {
 				return encode_json_error('ssrf_refused', 'fetch refused: ${msg}', {
@@ -1056,27 +1123,21 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 				'url': json2.Any(url)
 			})
 		}
-		mut hdr := http.new_header()
-		hdr.set(.user_agent, web_fetch_ua)
-		resp = http.fetch(http.FetchConfig{
-			url:            cur_url
-			method:         .get
-			header:         hdr
-			allow_redirect: false
-			read_timeout:   10 * time.second
-			write_timeout:  10 * time.second
-		}) or {
-			return encode_json_error('fetch_failed', 'fetch failed: ${err}', {
-				'url': json2.Any(url)
-			})
-		}
+		resp = fetched.resp
+		fetch_truncated = fetched.truncated
 		if resp.status_code in [301, 302, 303, 307, 308] {
 			loc := resp.header.get(.location) or { '' }
 			if loc.trim_space().len == 0 {
 				got_final = true
 				break
 			}
-			cur_url = resolve_redirect_url(cur_url, loc)
+			next_url := resolve_redirect_url(cur_url, loc)
+			if cur_url.to_lower().starts_with('https://') && next_url.to_lower().starts_with('http://') {
+				return encode_json_error('ssrf_refused', 'fetch refused: HTTPS to HTTP redirect downgrade blocked', {
+					'url': json2.Any(url)
+				})
+			}
+			cur_url = next_url
 			continue
 		}
 		got_final = true
@@ -1095,8 +1156,8 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 		}
 	}
 	ct := resp.header.get(.content_type) or { '' }
-	truncated_bytes := resp.body.len > web_fetch_max_bytes
-	raw := if truncated_bytes { resp.body[..web_fetch_max_bytes] } else { resp.body }
+	truncated_bytes := fetch_truncated || resp.body.len > web_fetch_max_bytes
+	raw := if resp.body.len > web_fetch_max_bytes { resp.body[..web_fetch_max_bytes] } else { resp.body }
 	is_html := ct.to_lower().contains('html')
 	mut text := if is_html { strip_html(raw) } else { raw.trim_space() }
 
@@ -1105,16 +1166,16 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 	if is_blocked {
 		return encode_json_error('blocked', 'origin returned an anti-bot interstitial instead of the page (${block_detail}) — the content was NOT retrieved, do not summarize it',
 			{
-			'block_reason': json2.Any(block_reason)
-			'http_status':  json2.Any(resp.status_code)
-			'url':          json2.Any(url)
-		})
+				'block_reason': json2.Any(block_reason)
+				'http_status':  json2.Any(resp.status_code)
+				'url':          json2.Any(url)
+			})
 	}
 	if resp.status_code >= 400 {
 		return encode_json_error('fetch_failed', 'fetch failed: HTTP Error ${resp.status_code}',
 			{
-			'url': json2.Any(url)
-		})
+				'url': json2.Any(url)
+			})
 	}
 
 	has_script := raw.to_lower().contains('<script')
@@ -1132,8 +1193,8 @@ pub fn execute_web_fetch(args_json string, cfg WebToolsConfig) string {
 		suffix := if rendered { ' after rendering' } else { ' (renderer unavailable or failed)' }
 		return encode_json_error('empty_response', 'no readable content: HTML response yielded ${text.len} readable chars${suffix} — nothing to read, the content was NOT retrieved',
 			{
-			'url': json2.Any(url)
-		})
+				'url': json2.Any(url)
+			})
 	}
 
 	truncated_chars := text.len > web_fetch_max_chars

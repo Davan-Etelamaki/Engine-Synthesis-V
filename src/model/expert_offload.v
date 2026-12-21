@@ -294,7 +294,10 @@ pub fn (mut t HostEmbedTable) gather_rows(token_ids []int) ![]u8 {
 pub fn (mut t HostEmbedTable) free() {
 	if t.data != unsafe { nil } {
 		if t.uva_mapped {
-			_ = cuda.host_free_mapped(t.data)
+			rc_fm := cuda.host_free_mapped(t.data)
+			if rc_fm != 0 {
+				eprintln('expert_offload.v: host_free_mapped failed: rc=${rc_fm}')
+			}
 		} else {
 			C.free(t.data)
 		}

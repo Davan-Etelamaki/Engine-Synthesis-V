@@ -1,3 +1,6 @@
+// Scope: Integrated scheduler admission, cluster control, ECU supervisor, and multi-endpoint HTTP serving.
+// Targets: boundary pages, side-lane preemptor, OpenAI/Anthropic routes, HMAC auth, UTF-8 safety, and loopback.
+// Invariants: tampered MAC rejection, multi-lane spec suppression, and clean single-lane resumption.
 module main
 
 import cognition
@@ -5,6 +8,7 @@ import config
 import draft
 import json2
 import kv
+import multimodal
 import net
 import net.http
 import os
@@ -410,16 +414,24 @@ fn test_scheduler_forward_hooks_submit_preempt_and_recovery() {
 	assert outs1[0].prefill_toks == 4
 	sched.clear_forward_fn()
 
+	// Disable wall-clock time-share debt yielding so prefill-to-decode handoff
+	// is deterministic under parallel test load.
+	sched.time_share.enabled = false
+	sched.time_share.decode_debt_ns = 0
+	mut pre_cfg := cfg
+	pre_cfg.sloweave_target_itl_ms = 0
+
 	// set_forward_batch_fn + step_batch_with_cfg + clear_forward_batch_fn
 	// Multi-lane batched decode fires when >= 2 non-speculative jobs are decoding.
 	got_id_b := sched.submit_request_at_with_cfg(scheduler.SubmitReq{
 		prompt_tokens:  [u32(11), 21, 31, 41]
 		max_new_tokens: 16
-	}, -1, true, cfg) or { panic('submit_request_at_with_cfg b failed: ${err}') }
+	}, -1, true, pre_cfg) or { panic('submit_request_at_with_cfg b failed: ${err}') }
 	// Step until both jobs have completed prefill and are in decode phase
-	for _ in 0 .. 4 {
-		_ = sched.step_batch_with_cfg(cfg) or { panic('prefill b failed: ${err}') }
-		mut all_gen := true
+	mut all_gen := false
+	for _ in 0 .. 8 {
+		_ = sched.step_batch_with_cfg(pre_cfg) or { panic('prefill b failed: ${err}') }
+		all_gen = true
 		for j in sched.jobs {
 			if j.prompt_left > 0 {
 				all_gen = false
@@ -429,6 +441,7 @@ fn test_scheduler_forward_hooks_submit_preempt_and_recovery() {
 			break
 		}
 	}
+	assert all_gen, 'both jobs must finish prefill before batched decode step'
 
 	mut batch_hits := 0
 	batch_ptr := &batch_hits
@@ -627,7 +640,7 @@ fn test_openai_responses_nonstream_stream_continuation_and_unicode() {
 	assert r2.status_code == 200
 	assert r2.body.contains('event: response.created\n')
 	assert r2.body.contains('event: response.in_progress\n')
-	assert r2.body.contains('event: response.reasoning_text.delta\n')
+	assert r2.body.contains('event: response.reasoning_summary_text.delta\n')
 	assert r2.body.contains('event: response.output_text.delta\n')
 	assert r2.body.contains('event: response.completed\n')
 	assert r2.body.contains('"previous_response_id":"${resp_id}"')
@@ -763,11 +776,43 @@ fn test_server_cache_identity_trackers_and_readiness_phases() {
 // 10. src/server/compat_routes.v
 // =============================================================================
 
+fn cov3_reset_p3_compat_state(mut s server.P3CompatState) {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
+	s.residency = .loaded
+	s.ckpt_id = ''
+	s.ckpt_saved_vram_mb = 0
+	s.vram_total_mb = 0
+	s.vram_used_mb = 0
+	s.elastic_vision_ctrl = multimodal.new_elastic_vision_controller(1024, 4096, 512, 30000)
+	s.instances = map[string]server.ModelInstanceEntry{}
+	s.downloads = map[string]server.HfDownloadJob{}
+	s.image_files = map[string][]u8{}
+	s.mcp_servers = map[string]server.McpUpstreamServer{}
+	s.tool_media = map[string][]u8{}
+	s.extensions = map[string]server.EngineExtensionEntry{}
+	s.learned_400_map = map[string][]string{}
+	s.request_seq = 0
+	s.request_history = []server.LiveRequestRecord{}
+	s.settings = map[string]string{}
+	s.ttft_hist_buckets = [8]u64{}
+	s.ttft_hist_sum = 0.0
+	s.ttft_hist_count = 0
+	s.tpot_hist_buckets = [8]u64{}
+	s.tpot_hist_sum = 0.0
+	s.tpot_hist_count = 0
+	s.control_modes = server.ControlPlaneModeState{}
+	s.kernel_cov_resets = 0
+	s.supervisor = server.EngineSupervisorState{}
+}
+
 fn test_server_p3_compat_routes_and_helpers() {
 	mut st := server.p3_compat_state()
-	st.reset_for_test()
+	cov3_reset_p3_compat_state(mut st)
 	defer {
-		st.reset_for_test()
+		cov3_reset_p3_compat_state(mut st)
 	}
 
 	// observe_vllm_latency + render_vllm_prometheus_histograms
@@ -819,7 +864,12 @@ fn test_server_p3_compat_routes_and_helpers() {
 	r_vram := h.try_handle_p3_route(cov3_get('/v1/vram'), '/v1/vram', map[string]string{}) or {
 		panic('expected /v1/vram route')
 	}
-	assert r_vram.status_code == 200
+	assert r_vram.status_code == 200 || r_vram.status_code == 503
+	if r_vram.status_code == 503 {
+		assert r_vram.body.contains('vram_unavailable')
+	} else {
+		assert r_vram.body.contains('"vram_measured":true')
+	}
 	r_sup := h.try_handle_p3_route(cov3_get('/v1/supervisor/status'), '/v1/supervisor/status', map[string]string{}) or {
 		panic('expected /v1/supervisor/status route')
 	}

@@ -128,6 +128,14 @@ fn (mut q DFlashPrimeQueue) evict_one_lowest() bool {
 	if q.entries.len == 0 {
 		return false
 	}
+	// First reclaim completed/invalidated entries so they never lock out park_prefill.
+	for i, e in q.entries {
+		if e.status == .primed || e.status == .invalidated || e.status == .idle {
+			q.remove_at(i)
+			q.evictions++
+			return true
+		}
+	}
 	mut victim := -1
 	for i, e in q.entries {
 		if e.status != .parked {

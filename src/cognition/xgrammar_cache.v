@@ -11,10 +11,12 @@ pub struct CrossGrammarMaskCache {
 pub mut:
 	mu             sync.Mutex
 	entries        map[string][]u32
+	entry_sources  map[string]string
 	order          []string
 	max_entries    int = 512
 	hits           u64
 	misses         u64
+	collisions     u64
 	last_vocab_ptr u64
 	last_vocab_len int
 	last_vocab_f0  string
@@ -25,9 +27,10 @@ pub mut:
 pub fn new_cross_grammar_mask_cache(max_entries int) &CrossGrammarMaskCache {
 	cap := if max_entries > 0 { max_entries } else { 512 }
 	return &CrossGrammarMaskCache{
-		entries:     map[string][]u32{}
-		order:       []string{cap: cap}
-		max_entries: cap
+		entries:       map[string][]u32{}
+		entry_sources: map[string]string{}
+		order:         []string{cap: cap}
+		max_entries:   cap
 	}
 }
 
@@ -51,9 +54,11 @@ pub fn (mut c CrossGrammarMaskCache) clear() {
 		c.mu.unlock()
 	}
 	c.entries.clear()
+	c.entry_sources.clear()
 	c.order.clear()
 	c.hits = 0
 	c.misses = 0
+	c.collisions = 0
 	c.last_vocab_ptr = 0
 	c.last_vocab_len = 0
 	c.last_vocab_f0 = ''
@@ -61,14 +66,21 @@ pub fn (mut c CrossGrammarMaskCache) clear() {
 	c.last_vocab_sig = 0
 }
 
-pub fn (mut c CrossGrammarMaskCache) get(key string) ?[]u32 {
+pub fn (mut c CrossGrammarMaskCache) get_verified(key string, source_eq string) ?[]u32 {
 	c.mu.@lock()
 	defer {
 		c.mu.unlock()
 	}
 	if words := c.entries[key] {
+		if source_eq.len > 0 {
+			stored := c.entry_sources[key] or { '' }
+			if stored != source_eq {
+				c.collisions++
+				c.misses++
+				return none
+			}
+		}
 		c.hits++
-		// Move key to MRU position in LRU order.
 		for i, k in c.order {
 			if k == key {
 				c.order.delete(i)
@@ -76,13 +88,13 @@ pub fn (mut c CrossGrammarMaskCache) get(key string) ?[]u32 {
 			}
 		}
 		c.order << key
-		return words
+		return words.clone()
 	}
 	c.misses++
 	return none
 }
 
-pub fn (mut c CrossGrammarMaskCache) put(key string, words []u32) {
+pub fn (mut c CrossGrammarMaskCache) put_verified(key string, source_eq string, words []u32) {
 	if key.len == 0 {
 		return
 	}
@@ -98,14 +110,26 @@ pub fn (mut c CrossGrammarMaskCache) put(key string, words []u32) {
 			}
 		}
 	}
-	c.entries[key] = words
+	c.entries[key] = words.clone()
+	if source_eq.len > 0 {
+		c.entry_sources[key] = source_eq
+	}
 	c.order << key
 	limit := if c.max_entries > 0 { c.max_entries } else { 512 }
 	for c.order.len > limit {
 		evict := c.order[0]
 		c.order.delete(0)
 		c.entries.delete(evict)
+		c.entry_sources.delete(evict)
 	}
+}
+
+pub fn (mut c CrossGrammarMaskCache) get(key string) ?[]u32 {
+	return c.get_verified(key, '')
+}
+
+pub fn (mut c CrossGrammarMaskCache) put(key string, words []u32) {
+	c.put_verified(key, '', words)
 }
 
 // compute_vocab_signature computes a deterministic 64-bit FNV-1a signature over the
@@ -126,36 +150,6 @@ pub fn compute_vocab_signature(vocab_strs []string) u64 {
 		h *= prime
 	}
 	return h
-}
-
-// Backward-compatible alias for compute_vocab_signature.
-fn vocab_signature(vocab_strs []string) u64 {
-	return compute_vocab_signature(vocab_strs)
-}
-
-fn (mut c CrossGrammarMaskCache) resolve_vocab_sig(vocab_strs []string) u64 {
-	ptr := u64(vocab_strs.data)
-	n := vocab_strs.len
-	f0 := if n > 0 { vocab_strs[0] } else { '' }
-	fl := if n > 0 { vocab_strs[n - 1] } else { '' }
-	c.mu.@lock()
-	if c.last_vocab_ptr == ptr && c.last_vocab_len == n && c.last_vocab_f0 == f0
-		&& c.last_vocab_fl == fl && c.last_vocab_sig != 0 {
-		sig := c.last_vocab_sig
-		c.mu.unlock()
-		return sig
-	}
-	c.mu.unlock()
-
-	sig := compute_vocab_signature(vocab_strs)
-	c.mu.@lock()
-	c.last_vocab_ptr = ptr
-	c.last_vocab_len = n
-	c.last_vocab_f0 = f0
-	c.last_vocab_fl = fl
-	c.last_vocab_sig = sig
-	c.mu.unlock()
-	return sig
 }
 
 fn number_substate_tag(buf string, allow_float bool) string {
@@ -227,7 +221,12 @@ pub fn canonical_mask_cache_key(ctrl &DynamicTemplateController, vocab_sig u64) 
 			}
 		}
 	}
-	return 'json:${f.field_type}:n${null_tag}:s${in_str}:e${esc}:st${started}:d${ctrl.value_depth}:m${more_tag}:o${opt_tag}:sfx=${rem_sfx}:sub=${sub}:v=${vocab_sig}'
+	constraints := if f.min_length > 0 || f.max_length >= 0 || f.pattern.len > 0 {
+		':ml${f.min_length}:xl${f.max_length}:p${hash_enum_values([f.pattern])}'
+	} else {
+		''
+	}
+	return 'json:${f.field_type}:n${null_tag}:s${in_str}:e${esc}:st${started}:d${ctrl.value_depth}:m${more_tag}:o${opt_tag}:sfx=${rem_sfx}:sub=${sub}${constraints}:v=${vocab_sig}'
 }
 
 // compile_active_mask_words_cached_sig computes or fetches the cached active grammar
@@ -254,24 +253,6 @@ pub fn (mut c CrossGrammarMaskCache) compile_active_mask_words_cached_sig(ctrl &
 	words := compile_active_mask_words(ctrl, vocab_strs)
 	c.put(key, words)
 	return words
-}
-
-// compile_active_mask_words_cached caches `vocab_sig` by `(vocab_strs.data, vocab_strs.len)`
-// so legacy callers also avoid rehashing 248k vocab strings on every decode step.
-pub fn compile_active_mask_words_cached(ctrl &DynamicTemplateController, vocab_strs []string) []u32 {
-	if !ctrl.active || ctrl.complete || ctrl.active_syntax == .qwen_xml {
-		return []u32{}
-	}
-	mut cache := unsafe { global_mask_cache() }
-	return cache.compile_active_mask_words_cached(ctrl, vocab_strs)
-}
-
-pub fn (mut c CrossGrammarMaskCache) compile_active_mask_words_cached(ctrl &DynamicTemplateController, vocab_strs []string) []u32 {
-	if !ctrl.active || ctrl.complete || ctrl.active_syntax == .qwen_xml {
-		return []u32{}
-	}
-	sig := c.resolve_vocab_sig(vocab_strs)
-	return c.compile_active_mask_words_cached_sig(ctrl, vocab_strs, sig)
 }
 
 // gbnf_grammar_signature computes a deterministic 64-bit FNV-1a fingerprint over
@@ -342,6 +323,24 @@ pub fn single_token_bitmask_words(vocab_size int, token_id int) []u32 {
 
 // compile_gbnf_mask_words_cached computes or retrieves the vocabulary bitmask for
 // `(g, st)` using forced-token fast path, CrossGrammarMaskCache, and TokenizerPrefixTree DFS.
+fn gbnf_state_exact_key(st GbnfState) string {
+	mut sb := []u8{cap: st.stacks.len * 16 + 8}
+	for stack in st.stacks {
+		sb << u8(stack.len & 0xff)
+		sb << u8((stack.len >> 8) & 0xff)
+		for frame in stack {
+			sb << u8(frame.rule_id & 0xff)
+			sb << u8((frame.rule_id >> 8) & 0xff)
+			sb << u8(frame.alt_idx & 0xff)
+			sb << u8((frame.alt_idx >> 8) & 0xff)
+			sb << u8(frame.elem_idx & 0xff)
+			sb << u8((frame.elem_idx >> 8) & 0xff)
+		}
+		sb << u8(0xff)
+	}
+	return sb.hex()
+}
+
 pub fn compile_gbnf_mask_words_cached(g &GbnfGrammar, st GbnfState, trie &TokenizerPrefixTree, vocab_strs []string, grammar_sig u64, vocab_sig u64) []u32 {
 	if st.stacks.len == 0 || vocab_strs.len == 0 {
 		return []u32{}
@@ -354,8 +353,9 @@ pub fn compile_gbnf_mask_words_cached(g &GbnfGrammar, st GbnfState, trie &Tokeni
 	}
 	gsig := if grammar_sig != 0 { grammar_sig } else { gbnf_grammar_signature(g) }
 	key := gbnf_state_cache_key(st, gsig, vocab_sig)
+	exact_src := '${g.root_id}:${g.rules.len}:${gbnf_state_exact_key(st)}:${vocab_strs.len}'
 	mut cache := unsafe { global_mask_cache() }
-	if cached := cache.get(key) {
+	if cached := cache.get_verified(key, exact_src) {
 		return cached
 	}
 	words := if trie != unsafe { nil } && trie.nodes.len > 0 {
@@ -364,7 +364,7 @@ pub fn compile_gbnf_mask_words_cached(g &GbnfGrammar, st GbnfState, trie &Tokeni
 	} else {
 		g.build_allowed_bitmask(st, vocab_strs)
 	}
-	cache.put(key, words)
+	cache.put_verified(key, exact_src, words)
 	return words
 }
 
@@ -375,6 +375,7 @@ pub enum TagDispatchAction {
 	activate_xml_tool
 	activate_template
 	activate_json_tool
+	activate_gbnf
 }
 
 // TagDispatchRule defines a reusable XGrammar-2 tag-triggered grammar switch.
@@ -415,6 +416,11 @@ pub fn new_default_tag_dispatcher() TagDispatcher {
 			TagDispatchRule{
 				open_tag:  '<think>'
 				close_tag: '</think>'
+				action:    .suppress_until_close
+			},
+			TagDispatchRule{
+				open_tag:  '[THINK]'
+				close_tag: '[/THINK]'
 				action:    .suppress_until_close
 			},
 			TagDispatchRule{
@@ -481,7 +487,11 @@ pub fn (mut d TagDispatcher) feed(delta string, templates map[string]ResponseTem
 	// 1. Handle suppression regions (e.g. <think>...</think>) across chunk boundaries.
 	for {
 		if d.in_suppressed {
-			close_tag := if d.suppress_close_tag.len > 0 { d.suppress_close_tag } else { '</think>' }
+			close_tag := if d.suppress_close_tag.len > 0 {
+				d.suppress_close_tag
+			} else {
+				'</think>'
+			}
 			if close_idx := d.watch_buf.index(close_tag) {
 				d.in_suppressed = false
 				d.suppress_closed = true
@@ -495,25 +505,50 @@ pub fn (mut d TagDispatcher) feed(delta string, templates map[string]ResponseTem
 			}
 			return TagDispatchEvent{}
 		}
-		mut entered_suppress := false
+		mut best_open := -1
+		mut best_rule := TagDispatchRule{}
 		for rule in d.rules {
 			if rule.action != .suppress_until_close || rule.open_tag.len == 0 {
 				continue
 			}
 			if open_idx := d.watch_buf.index(rule.open_tag) {
+				if best_open < 0 || open_idx < best_open {
+					best_open = open_idx
+					best_rule = rule
+				}
+			}
+		}
+		if best_open >= 0 {
+			mut earlier_dispatch := false
+			if tc_idx := d.watch_buf.index('<tool_call>') {
+				if tc_idx < best_open {
+					earlier_dispatch = true
+				}
+			}
+			if !earlier_dispatch {
+				for drule in d.rules {
+					if drule.action == .suppress_until_close || drule.action == .none
+						|| drule.open_tag.len == 0 {
+						continue
+					}
+					if d_idx := d.watch_buf.index(drule.open_tag) {
+						if d_idx < best_open {
+							earlier_dispatch = true
+							break
+						}
+					}
+				}
+			}
+			if !earlier_dispatch {
 				d.in_suppressed = true
-				d.suppress_close_tag = if rule.close_tag.len > 0 {
-					rule.close_tag
+				d.suppress_close_tag = if best_rule.close_tag.len > 0 {
+					best_rule.close_tag
 				} else {
 					'</think>'
 				}
-				d.watch_buf = d.watch_buf[open_idx + rule.open_tag.len..]
-				entered_suppress = true
-				break
+				d.watch_buf = d.watch_buf[best_open + best_rule.open_tag.len..]
+				continue
 			}
-		}
-		if entered_suppress {
-			continue
 		}
 		break
 	}
@@ -569,6 +604,32 @@ pub fn (mut d TagDispatcher) feed(delta string, templates map[string]ResponseTem
 								target_name:  json_name
 								tail:         tail
 								in_tool_call: has_tc
+								matched:      true
+							}
+						}
+					}
+				}
+				.activate_gbnf {
+					if rule.open_tag == '<tool_call>' && d.in_tool_call {
+						tail := scan_buf
+						d.watch_buf = ''
+						return TagDispatchEvent{
+							action:       .activate_gbnf
+							target_name:  rule.close_tag
+							tail:         tail
+							in_tool_call: true
+							matched:      true
+						}
+					} else if rule.open_tag.len > 0 {
+						open_idx := scan_buf.index(rule.open_tag) or { -1 }
+						if open_idx >= 0 {
+							tail := scan_buf[open_idx + rule.open_tag.len..]
+							d.watch_buf = ''
+							return TagDispatchEvent{
+								action:       .activate_gbnf
+								target_name:  rule.close_tag
+								tail:         tail
+								in_tool_call: d.in_tool_call
 								matched:      true
 							}
 						}

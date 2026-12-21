@@ -1,0 +1,1120 @@
+// Device-resident Qwen-Image denoising stage runner:
+//   - GpuStageLatent keeps latents strictly on device across stages -> VAE decode
+//   - GpuBufScope manages all per-stage device buffers (zero leak, zero churn)
+//   - GPU kernels for EDM preconditioning, DDIM x0->eps, inpaint blending, and
+//     device-resident cache buffers (TeaCache/FBCache/TaylorSeer/DeepCache)
+//   - Batched CFG wired into Heun step 2; CUDA Graph replay enabled for any patch_size >= 1
+//   - Deferred end-of-stage non-finite check (single flush per stage)
+module diffusion
+
+import cuda
+import math
+
+// GpuStageLatent represents a device-resident FP32 latent [1, z_dim, h, w].
+// Ownership of ptr transfers cleanly between stages and into VAE decode.
+struct GpuStageLatent {
+mut:
+	ptr   voidptr
+	elems int
+	h     int
+	w     int
+}
+
+fn qp_h2d_f32(ptr voidptr, host []f32, stream cuda.Stream, label string) ! {
+	bytes := checked_mul_u64(u64(host.len), u64(sizeof(f32)))!
+	if cuda.memcpy_async(ptr, unsafe { voidptr(host.data) }, bytes,
+		cuda.cuda_memcpy_host_to_device, stream) != 0 {
+		sync_stream_log(stream, 'qp_h2d_f32.err_cleanup')
+		return error('${label}: H2D copy failed')
+	}
+	if cuda.stream_synchronize(stream) != 0 {
+		return error('${label}: stream sync after H2D failed')
+	}
+}
+
+fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage WorkflowStage, stage_idx int, stage_seed i64, stage_w int, stage_h int, lat_w int, lat_h int, cond_buf GpuTensorBuf, cond_hash u64, uncond_buf GpuTensorBuf, uncond_hash u64, use_cfg bool, prev_lat GpuStageLatent, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras map[string][]GpuLoraAdapter, lora_epoch u64, emb_patch &PromptEmbeddingPatch, use_prefix_kv bool) !GpuStageLatent {
+	ps := rt.dit_cfg.patch_size
+	z_dim := rt.vae_cfg.z_dim
+	ph := lat_h / ps
+	pw := lat_w / ps
+	tok_len := ph * pw
+	lat_elems := z_dim * lat_h * lat_w
+	lat_bytes := checked_mul_u64(u64(lat_elems), u64(sizeof(f32)))!
+	n64 := i64(lat_elems)
+	d_nf := unsafe { &int(rt.d_nonfinite) }
+	cond_len := int(cond_buf.shape[0])
+	uncond_len := if use_cfg { int(uncond_buf.shape[0]) } else { 0 }
+
+	steps := if stage.steps > 0 { stage.steps } else { 8 }
+	mut sigmas := if stage.scheduler == .flow_match_turbo {
+		build_flow_match_turbo_sigmas(steps)!
+	} else {
+		build_sigmas(stage.scheduler, steps, tok_len)!
+	}
+	if plan.enforce_zero_snr {
+		sigmas = qp_apply_zero_snr_sigmas(sigmas)!
+	}
+	has_prev := prev_lat.ptr != unsafe { nil } && prev_lat.elems > 0 && prev_lat.w > 0
+		&& prev_lat.h > 0
+	has_source := has_prev || init_image != none
+	mut start_idx := 0
+	mut single_step_denoise_scale := f32(1.0)
+	if has_source && stage.denoise < 1.0 {
+		if steps > 1 {
+			run_steps := int(math.max(1.0, math.round(f64(steps) * f64(stage.denoise))))
+			start_idx = steps - run_steps
+		} else {
+			single_step_denoise_scale = stage.denoise
+		}
+	}
+
+	// Build reusable per-stage device arena.
+	mut step_scope := GpuBufScope{}
+	defer {
+		sync_stream_log(rt.stream, 'run_qwen_stage_gpu.defer')
+		step_scope.free_all()
+	}
+	mut cur_lat := step_scope.alloc(lat_bytes)!
+	mut nxt_lat := step_scope.alloc(lat_bytes)!
+	d_cond_vel := step_scope.alloc(lat_bytes)!
+	d_uncond_vel := step_scope.alloc(lat_bytes)!
+	d_cfg := step_scope.alloc(lat_bytes)!
+	mut cur_x0 := step_scope.alloc(lat_bytes)!
+	mut prev_d := step_scope.alloc(lat_bytes)!
+	mut d_aux := step_scope.alloc(lat_bytes)!
+	use_pag := plan.guidance_mode == .pag && plan.pag_scale != 0.0
+	d_pert_vel := if use_pag { step_scope.alloc(lat_bytes)! } else { voidptr(unsafe { nil }) }
+	d_cache_buf := if plan.cache_mode != .none {
+		step_scope.alloc(lat_bytes)!
+	} else {
+		voidptr(unsafe { nil })
+	}
+	use_rel_l1_cache := plan.cache_mode == .teacache || plan.cache_mode == .fbcache
+	d_cache_prev_x := if use_rel_l1_cache {
+		step_scope.alloc(lat_bytes)!
+	} else {
+		voidptr(unsafe { nil })
+	}
+	d_cache_rel_l1 := if use_rel_l1_cache {
+		step_scope.alloc(u64(sizeof(f32)))!
+	} else {
+		voidptr(unsafe { nil })
+	}
+	d_cache_pair := if use_rel_l1_cache {
+		step_scope.alloc(u64(2) * u64(sizeof(f64)))!
+	} else {
+		voidptr(unsafe { nil })
+	}
+	d_guidance_pair := if plan.guidance_mode == .cfg_zero_star && lat_elems > 65536 {
+		unsafe { &f64(step_scope.alloc(u64(2) * u64(sizeof(f64)))!) }
+	} else {
+		unsafe { &f64(nil) }
+	}
+
+	// Build initial FP32 latent on device (prefer device-resident prev_lat when same shape).
+	eps_init := mix_initial_noise_f32(u64(stage_seed), plan.variation_seed, stage_idx,
+		plan.variation_strength, lat_elems)!
+	mut d_z_init := voidptr(unsafe { nil })
+	mut d_eps_init := voidptr(unsafe { nil })
+	mut d_lat_mask := voidptr(unsafe { nil })
+	mut d_known := voidptr(unsafe { nil })
+	mut have_z_init := false
+	use_fun_ctrl := control_maps.len > 0 && rt.has_controlnet
+		&& is_qwen21_fun_controlnet_weights(&rt.controlnet_weights)
+	mut host_init_lat := []f32{}
+	mut host_raw_mask := []f32{}
+	use_ref_req := plan.reference_guide.weight > f32(0.0)
+
+	if has_prev && stage.denoise < 1.0 {
+		s0 := f32(sigmas[start_idx]) * single_step_denoise_scale
+		one_minus := f32(1.0) - s0
+		if prev_lat.h == lat_h && prev_lat.w == lat_w && prev_lat.elems == lat_elems {
+			d_z_init = step_scope.alloc(lat_bytes)!
+			d_eps_init = step_scope.alloc(lat_bytes)!
+			qwen_dit_checked_ok(cuda.memcpy_async(d_z_init, prev_lat.ptr, lat_bytes,
+				cuda.cuda_memcpy_device_to_device, rt.stream), 'stage.prev_lat_d2d')!
+			qp_h2d_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
+			qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_z_init) },
+				unsafe { &f32(d_eps_init) }, unsafe { &f32(cur_lat) }, n64, one_minus, s0,
+				rt.stream), 'stage.init_blend_d2d')!
+			have_z_init = true
+		} else {
+			// Device-resident NCHW bilinear resize (zero PCIe bounce between stages).
+			d_z_init = step_scope.alloc(lat_bytes)!
+			d_eps_init = step_scope.alloc(lat_bytes)!
+			qwen_dit_checked_ok(cuda.diff_resize_nchw_bilinear_f32(unsafe { &f32(prev_lat.ptr) },
+				unsafe { &f32(d_z_init) }, i32(z_dim), i32(prev_lat.h), i32(prev_lat.w),
+				i32(lat_h), i32(lat_w), rt.stream), 'stage.prev_lat_resize_gpu')!
+			qp_h2d_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
+			qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_z_init) },
+				unsafe { &f32(d_eps_init) }, unsafe { &f32(cur_lat) }, n64, one_minus, s0,
+				rt.stream), 'stage.init_blend_resized')!
+			have_z_init = true
+		}
+	} else {
+		if stage_idx == 0 {
+			if init_img := init_image {
+				if stage.denoise < 1.0 || mask != none {
+					resized := normalize_init_image_rgb(&init_img, stage_w, stage_h)!
+					init_lat, enc_h, enc_w := gpu_qwen_vae_encode(mut rt.vae_weights, &rt.vae_cfg,
+						&resized, d_nf, rt.stream)!
+					if enc_w != lat_w || enc_h != lat_h || init_lat.len != lat_elems {
+						return error('generate_gpu: VAE encode latent shape mismatch (${enc_w}x${enc_h}, len=${init_lat.len})')
+					}
+					d_z_init = step_scope.alloc(lat_bytes)!
+					d_eps_init = step_scope.alloc(lat_bytes)!
+					qp_h2d_f32(d_z_init, init_lat, rt.stream, 'stage.z_init_vae')!
+					qp_h2d_f32(d_eps_init, eps_init, rt.stream, 'stage.eps_init')!
+					if use_fun_ctrl || use_ref_req {
+						host_init_lat = init_lat.clone()
+					}
+					have_z_init = true
+					if stage.denoise < 1.0 {
+						s0 := f32(sigmas[start_idx]) * single_step_denoise_scale
+						one_minus := f32(1.0) - s0
+						qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_z_init) },
+							unsafe { &f32(d_eps_init) }, unsafe { &f32(cur_lat) }, n64, one_minus,
+							s0, rt.stream), 'stage.init_blend_vae')!
+					} else {
+						qwen_dit_checked_ok(cuda.memcpy_async(cur_lat, d_eps_init, lat_bytes,
+							cuda.cuda_memcpy_device_to_device, rt.stream), 'stage.init_noise_copy')!
+					}
+				}
+			}
+		}
+		if !have_z_init {
+			qp_h2d_f32(cur_lat, eps_init, rt.stream, 'generate_gpu.init_lat')!
+		}
+	}
+
+	// Upload compact 1-channel [lat_h, lat_w] latent inpaint mask once per stage (zero 64x broadcast).
+	mut use_inpaint_blend := false
+	if m := mask {
+		if have_z_init {
+			raw_mask := qp_downsample_mask_to_latent(&m, lat_h, lat_w)
+			if use_fun_ctrl {
+				host_raw_mask = raw_mask.clone()
+			}
+			mask_bytes := checked_mul_u64(u64(lat_h * lat_w), u64(sizeof(f32)))!
+			d_lat_mask = step_scope.alloc(mask_bytes)!
+			d_known = step_scope.alloc(lat_bytes)!
+			qp_h2d_f32(d_lat_mask, raw_mask, rt.stream, 'stage.inpaint_mask_1ch')!
+			use_inpaint_blend = true
+			// Blend known latent before step 0 when stage.denoise == 1.0 so unmasked regions start consistent.
+			if stage.denoise >= 1.0 {
+				s0 := f32(sigmas[start_idx])
+				qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_z_init) },
+					unsafe { &f32(d_eps_init) }, unsafe { &f32(d_known) }, n64, f32(1.0) - s0, s0,
+					rt.stream), 'inpaint.init_known')!
+				qwen_dit_checked_ok(cuda.diff_inpaint_blend_spatial_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(d_known) }, unsafe { &f32(d_lat_mask) }, unsafe { &f32(d_aux) },
+					i32(z_dim), i32(lat_h * lat_w), 0, f32(0.0), f32(0.0), f32(0.0), f32(1.0),
+					rt.stream), 'inpaint.init_blend')!
+				cur_lat, d_aux = d_aux, cur_lat
+			}
+		}
+	}
+
+	mut d_fun_ctrl_129 := voidptr(unsafe { nil })
+	mut ctrl_residuals := []voidptr{}
+	mut has_ctrl := false
+	mut use_fun_multi := false
+	mut fun_multi_maps := []DecodedPixels{}
+	mut fun_multi_units := []ControlNetUnit{}
+	mut fun_multi_has_window := false
+	mut last_fun_sig := ''
+	if use_fun_ctrl {
+		mut enabled_units := []ControlNetUnit{}
+		for u in stage.controlnets {
+			if u.enabled {
+				enabled_units << u
+			}
+		}
+		if enabled_units.len == 0 {
+			return error('generate_gpu: control_maps requested without enabled stage.controlnets unit')
+		}
+		if control_maps.len == 1 {
+			raw_ctrl_img := decode_image(control_maps[0].data) or {
+				return error('generate_gpu: failed to decode control_maps[0]: ${err}')
+			}
+			ctrl_img := qp_normalize_control_map_rgb(&raw_ctrl_img, stage_w, stage_h,
+				enabled_units[0].resize_mode)!
+			d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, enabled_units[0],
+				&ctrl_img, stage_w, stage_h, lat_h, lat_w, host_raw_mask, host_init_lat,
+				mut step_scope)!
+		} else {
+			if enabled_units.len != control_maps.len {
+				return error('generate_gpu: multi-unit Fun-ControlNet count mismatch maps=${control_maps.len} enabled_units=${enabled_units.len}')
+			}
+			mut decoded_maps := []DecodedPixels{cap: control_maps.len}
+			for idx, cm in control_maps {
+				raw_img := decode_image(cm.data) or {
+					return error('generate_gpu: failed to decode control_maps[${idx}]: ${err}')
+				}
+				img := qp_normalize_control_map_rgb(&raw_img, stage_w, stage_h,
+					enabled_units[idx].resize_mode)!
+				decoded_maps << img
+			}
+			mut has_diff_win := false
+			g0 := enabled_units[0].guidance_start
+			g1 := enabled_units[0].guidance_end
+			for u in enabled_units {
+				if u.guidance_start != g0 || u.guidance_end != g1 {
+					has_diff_win = true
+					break
+				}
+			}
+			fun_multi_maps = decoded_maps.clone()
+			fun_multi_units = enabled_units.clone()
+			fun_multi_has_window = has_diff_win
+			if !has_diff_win {
+				blended_ctrl := blend_multi_control_maps_f32(decoded_maps, enabled_units, stage_w,
+					stage_h, f32(0.5))!
+				fusion_unit := ControlNetUnit{
+					model:       enabled_units[0].model
+					enabled:     true
+					weight:      1.0
+					resize_mode: .just_resize
+				}
+				d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, fusion_unit,
+					&blended_ctrl, stage_w, stage_h, lat_h, lat_w, host_raw_mask, host_init_lat,
+					mut step_scope)!
+			}
+			use_fun_multi = true
+		}
+		has_ctrl = true
+	} else {
+		ctrl_residuals, has_ctrl = qp_prepare_controlnet_residuals(mut rt, stage, control_maps, ph,
+			pw, mut step_scope)!
+	}
+
+	if cuda.memset_async(prev_d, 0, lat_bytes, rt.stream) != 0 {
+		return error('generate_gpu: d_prev memset failed')
+	}
+	reset_nonfinite_count(d_nf, rt.stream)!
+
+	mut kv_cond := GpuQwenPrefixKvCache{
+		attn_backend: plan.attn_backend
+		use_hadamard: plan.use_hadamard
+	}
+	defer { kv_cond.free() }
+	mut kv_uncond := GpuQwenPrefixKvCache{
+		attn_backend: plan.attn_backend
+		use_hadamard: plan.use_hadamard
+	}
+	defer { kv_uncond.free() }
+	mut step_graph := GpuQwenStepGraph{}
+	defer { step_graph.free() }
+
+	mut apg_state := ProjectedGuidanceState{}
+	total_steps := sigmas.len - 1 - start_idx
+	eff_loras := if rt.has_control_lora && rt.control_loras.len > 0 {
+		qp_merge_lora_maps(loras, rt.control_loras)
+	} else {
+		loras
+	}
+	eff_lora_epoch := qp_effective_lora_epoch(lora_epoch, rt.control_loras, rt.has_control_lora)
+	use_ctrl_hint := rt.has_control_lora && rt.control_hint.len > 0
+	mut d_ctrl_hint := voidptr(unsafe { nil })
+	mut d_ctrl_in := voidptr(unsafe { nil })
+	if use_ctrl_hint {
+		if rt.control_hint.len != lat_elems {
+			return error('generate_gpu: Control-LoRA control_hint len ${rt.control_hint.len} != latent elems ${lat_elems}')
+		}
+		if !is_finite_f32(rt.control_lora_scale) || rt.control_lora_scale < f32(-4.0)
+			|| rt.control_lora_scale > f32(4.0) {
+			return error('generate_gpu: Control-LoRA scale out of bounds: ${rt.control_lora_scale}')
+		}
+		d_ctrl_hint = step_scope.alloc(lat_bytes)!
+		d_ctrl_in = step_scope.alloc(lat_bytes)!
+		qp_h2d_f32(d_ctrl_hint, rt.control_hint, rt.stream, 'control_lora.hint_h2d')!
+	}
+
+	// Per-stage prompt embedding cache for prompt_schedule and regional_zones (zero leaks).
+	mut prompt_cache := QwenPromptEmbCache{}
+	defer {
+		prompt_cache.free_all(rt.stream)
+	}
+	prompt_cache.seed_borrowed_keyed(plan.prompt, emb_patch, &plan.attribute_cutoff,
+		plan.token_merge_ratio, cond_buf, cond_hash, cond_len)
+	stage_prompt_sched := qp_compile_stage_prompt_schedule(&plan, total_steps)!
+	has_prompt_switch := stage_prompt_sched.len > 1
+		|| (stage_prompt_sched.len == 1 && stage_prompt_sched[0].prompt != plan.prompt)
+
+	// Prepare regional prompt masks and warm per-zone conditioning caches + KV caches.
+	use_regional := plan.regional_zones.len > 0
+	mut zone_masks := [][]f32{}
+	mut zone_entries := []QwenPromptEmbCacheEntry{}
+	mut zone_kvs := []GpuQwenPrefixKvCache{}
+	mut d_zone_vel := voidptr(unsafe { nil })
+	defer {
+		for mut zkv in zone_kvs {
+			zkv.free()
+		}
+	}
+	if use_regional {
+		zone_masks = build_zone_spatial_masks(plan.regional_zones, lat_w, lat_h)!
+		d_zone_vel = step_scope.alloc(lat_bytes)!
+		for z in plan.regional_zones {
+			ze := prompt_cache.get_or_encode(mut rt, z.prompt, emb_patch, &plan.attribute_cutoff,
+				plan.token_merge_ratio)!
+			zone_entries << ze
+			zone_kvs << GpuQwenPrefixKvCache{
+				attn_backend: plan.attn_backend
+				use_hadamard: plan.use_hadamard
+			}
+		}
+	}
+
+	// Prepare reference latent for AdaIN style guidance (reuses stage-0 VAE encode when present).
+	mut host_ref_lat := host_init_lat.clone()
+	if use_ref_req && host_ref_lat.len == 0 {
+		if init_img := init_image {
+			resized_ref := normalize_init_image_rgb(&init_img, stage_w, stage_h)!
+			enc_ref, eh_ref, ew_ref := gpu_qwen_vae_encode(mut rt.vae_weights, &rt.vae_cfg,
+				&resized_ref, d_nf, rt.stream)!
+			if ew_ref != lat_w || eh_ref != lat_h || enc_ref.len != lat_elems {
+				return error('generate_gpu: reference_guide VAE encode shape mismatch (${ew_ref}x${eh_ref}, len=${enc_ref.len})')
+			}
+			host_ref_lat = enc_ref.clone()
+		}
+	}
+	if use_ref_req && plan.reference_images_b64.len > 0 {
+		mut extra_lats := [][]f32{cap: plan.reference_images_b64.len}
+		for rb in plan.reference_images_b64 {
+			ref_rgb := decode_resize_ref_rgb(rb, stage_w, stage_h)!
+			enc_r, eh_r, ew_r := gpu_qwen_vae_encode(mut rt.vae_weights, &rt.vae_cfg, &ref_rgb,
+				d_nf, rt.stream)!
+			if ew_r != lat_w || eh_r != lat_h || enc_r.len != lat_elems {
+				return error('generate_gpu: reference_images_b64 VAE encode shape mismatch (${ew_r}x${eh_r}, len=${enc_r.len})')
+			}
+			extra_lats << enc_r.clone()
+		}
+		host_ref_lat = blend_reference_latents_f32(host_ref_lat, extra_lats)!
+	}
+	use_ref_adain := use_ref_req && host_ref_lat.len == lat_elems
+	cache_thresh := if plan.cache_thresh > 0.0 { f64(plan.cache_thresh) } else { 0.15 }
+	cache_interval := if plan.cache_interval > 0 { plan.cache_interval } else { 2 }
+	cache_order := if plan.cache_order >= 1 && plan.cache_order <= 4 { plan.cache_order } else { 2 }
+	tea_cfg := ResidualCacheConfig{
+		rel_l1_thresh: cache_thresh
+		poly_coeffs:   [1.0, 0.0]
+		total_steps:   if total_steps > 0 { total_steps } else { 1 }
+	}
+	fb_cfg := FirstBlockCacheConfig{
+		rel_l1_thresh: cache_thresh
+		total_steps:   if total_steps > 0 { total_steps } else { 1 }
+	}
+	mut tea_state := ResidualCacheState{}
+	mut fb_state := FirstBlockCacheState{}
+	mut d_taylor_ring := voidptr(unsafe { nil })
+	mut taylor_valid_ord := -1
+	mut taylor_last_kf := -1
+	mut taylor_last_gap := 0
+	if plan.cache_mode == .taylorseer {
+		validate_feature_forecast_cfg(FeatureForecastConfig{
+			order:       cache_order
+			feature_dim: lat_elems
+		})!
+		ring_bytes := checked_mul_u64(u64(cache_order + 1), lat_bytes)!
+		d_taylor_ring = step_scope.alloc(ring_bytes)!
+		qwen_dit_checked_ok(cuda.memset_async(d_taylor_ring, 0, ring_bytes, rt.stream),
+			'taylor.zero')!
+	}
+	deep_cfg := SkipBranchCacheConfig{
+		total_steps:  if total_steps > 0 { total_steps } else { 1 }
+		num_branches: 1
+		branch_depth: 0
+		interval:     cache_interval
+	}
+	mut deep_cache := if plan.cache_mode == .deepcache {
+		new_skip_branch_cache_state(deep_cfg)!
+	} else {
+		SkipBranchCacheState{}
+	}
+
+	can_batch_cfg := use_cfg && cond_len == uncond_len
+	graph_bsz := if can_batch_cfg { 2 } else { 1 }
+	// Arbitrary patch_size >= 1 is now graph-capturable via diff_patchify_bf16 / diff_unpatchify_bf16.
+	use_graph_replay := use_prefix_kv && (!use_cfg || can_batch_cfg) && !has_ctrl
+		&& total_steps > 1 && stage.sampler != .heun && plan.cache_mode == .none
+		&& !plan.edm_precond && plan.guidance_mode != .pag && !has_prompt_switch
+		&& !use_regional && !use_ref_adain && !use_ctrl_hint
+	mut h_prev := f64(0.0)
+	mut have_prev_d := false
+
+	for si := start_idx; si < sigmas.len - 1; si++ {
+		if rt.cancel_check != unsafe { nil } && rt.cancel_check() {
+			return error('generate_gpu: cancelled by caller')
+		}
+		step_idx := si - start_idx
+		step_prompt := qp_resolve_scheduled_prompt(stage_prompt_sched, plan.prompt, step_idx)
+		step_cond := prompt_cache.get_or_encode(mut rt, step_prompt, emb_patch,
+			&plan.attribute_cutoff, plan.token_merge_ratio)!
+		step_cond_buf := step_cond.buf
+		step_cond_hash := step_cond.hash
+		step_cond_len := step_cond.length
+		can_batch_cfg_step := use_cfg && step_cond_len == uncond_len
+		sigma := sigmas[si]
+		sigma_next := sigmas[si + 1]
+		dt := f32(sigma_next - sigma)
+		sigma_prev := if si > start_idx { sigmas[si - 1] } else { 0.0 }
+		step_frac := if total_steps > 1 {
+			f32(step_idx) / f32(total_steps - 1)
+		} else {
+			f32(0.0)
+		}
+		if use_fun_multi && fun_multi_has_window {
+			mut sig := ''
+			for u in fun_multi_units {
+				sig += if step_frac >= u.guidance_start && step_frac <= u.guidance_end {
+					'1'
+				} else {
+					'0'
+				}
+			}
+			if sig != last_fun_sig || d_fun_ctrl_129 == unsafe { nil } {
+				blended_step := blend_multi_control_maps_f32(fun_multi_maps, fun_multi_units,
+					stage_w, stage_h, step_frac)!
+				fusion_u := ControlNetUnit{
+					model:       fun_multi_units[0].model
+					enabled:     true
+					weight:      1.0
+					resize_mode: .just_resize
+				}
+				d_fun_ctrl_129 = qwen21_fun_prepare_control_129_device(mut rt, fusion_u,
+					&blended_step, stage_w, stage_h, lat_h, lat_w, host_raw_mask, host_init_lat,
+					mut step_scope)!
+				last_fun_sig = sig
+			}
+		}
+		ctrl_input := if has_ctrl && use_fun_ctrl {
+			bw := if use_fun_multi {
+				qp_fun_control_weights_for_step(stage, rt.dit_cfg.num_layers, step_frac)!
+			} else {
+				qp_control_weights_for_step(stage, rt.dit_cfg.num_layers, step_frac)!
+			}
+			GpuQwenDitControlInput{
+				block_weights:    bw
+				fun_ctrl_weights: &rt.controlnet_weights
+				fun_control_129:  d_fun_ctrl_129
+			}
+		} else if has_ctrl {
+			GpuQwenDitControlInput{
+				block_residuals: ctrl_residuals
+				block_weights:   qp_control_weights_for_step(stage, rt.dit_cfg.num_layers,
+					step_frac)!
+			}
+		} else {
+			GpuQwenDitControlInput{}
+		}
+
+		// Optional Control-LoRA latent hint residual + EDM preconditioning on DiT input.
+		mut d_model_in := cur_lat
+		if use_ctrl_hint {
+			qp_apply_control_hint_device(cur_lat, d_ctrl_hint, d_ctrl_in, lat_elems,
+				rt.control_lora_scale, rt.stream)!
+			d_model_in = d_ctrl_in
+		}
+		mut edm_skip := f32(0.0)
+		mut edm_out := f32(1.0)
+		if plan.edm_precond && sigma > 0.0 {
+			pc := compute_precond_coeffs(math.max(sigma, 1e-6), 0.5)!
+			edm_skip = f32(pc.c_skip)
+			edm_out = f32(pc.c_out)
+			qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_model_in) },
+				unsafe { &f32(d_model_in) }, unsafe { &f32(d_aux) }, n64, f32(pc.c_in), f32(0.0),
+				rt.stream), 'edm.in')!
+			d_model_in = d_aux
+		}
+
+		// Optional step cache decision (device-resident residual/feature buffers).
+		mut reused_cache := false
+		if plan.cache_mode != .none {
+			match plan.cache_mode {
+				.teacache {
+					mut rel_l1 := 0.0
+					if !tea_state.needs_force_recompute(step_idx, tea_cfg) {
+						qwen_dit_checked_ok(cuda.diff_rel_l1_delta_f32(unsafe { &f32(cur_lat) },
+							unsafe { &f32(d_cache_prev_x) }, n64, tea_cfg.norm_eps,
+							unsafe { &f32(d_cache_rel_l1) }, unsafe { &f64(d_cache_pair) },
+							rt.stream), 'teacache.rel_l1')!
+						rel_host := qp_d2h_f32(d_cache_rel_l1, 1, rt.stream, 'teacache.rel_l1_h')!
+						rel_l1 = f64(rel_host[0])
+						if !is_finite_f64(rel_l1) {
+							return error('teacache: non-finite relative L1 delta from GPU')
+						}
+					}
+					should_calc := tea_state.step_rel_l1(step_idx, rel_l1, false, tea_cfg)!
+					qwen_dit_checked_ok(cuda.memcpy_async(d_cache_prev_x, cur_lat, lat_bytes,
+						cuda.cuda_memcpy_device_to_device, rt.stream), 'teacache.save_x')!
+					tea_state.has_prev = true
+					if !should_calc {
+						qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(cur_lat) },
+							unsafe { &f32(d_cache_buf) }, unsafe { &f32(d_cfg) }, n64, f32(1.0),
+							f32(1.0), rt.stream), 'teacache.hit')!
+						reused_cache = true
+					}
+				}
+				.fbcache {
+					mut rel_l1 := 0.0
+					if !fb_state.needs_force_recompute(step_idx, fb_cfg) {
+						qwen_dit_checked_ok(cuda.diff_rel_l1_delta_f32(unsafe { &f32(cur_lat) },
+							unsafe { &f32(d_cache_prev_x) }, n64, fb_cfg.norm_eps,
+							unsafe { &f32(d_cache_rel_l1) }, unsafe { &f64(d_cache_pair) },
+							rt.stream), 'fbcache.rel_l1')!
+						rel_host := qp_d2h_f32(d_cache_rel_l1, 1, rt.stream, 'fbcache.rel_l1_h')!
+						rel_l1 = f64(rel_host[0])
+						if !is_finite_f64(rel_l1) {
+							return error('fbcache: non-finite relative L1 delta from GPU')
+						}
+					}
+					dec := fb_state.step_rel_l1(step_idx, rel_l1, false, fb_cfg)!
+					if !dec.reuse {
+						qwen_dit_checked_ok(cuda.memcpy_async(d_cache_prev_x, cur_lat, lat_bytes,
+							cuda.cuda_memcpy_device_to_device, rt.stream), 'fbcache.save_x')!
+					} else {
+						qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(cur_lat) },
+							unsafe { &f32(d_cache_buf) }, unsafe { &f32(d_cfg) }, n64, f32(1.0),
+							f32(1.0), rt.stream), 'fbcache.hit')!
+						reused_cache = true
+					}
+				}
+				.taylorseer {
+					is_kf := step_idx == 0 || step_idx == total_steps - 1
+						|| (step_idx % cache_interval == 0)
+					if !is_kf && taylor_valid_ord >= 0 && d_taylor_ring != unsafe { nil } {
+						delta := step_idx - taylor_last_kf
+						if delta < 0 {
+							return error('taylorseer: negative forecast delta ${delta}')
+						}
+						qwen_dit_checked_ok(cuda.diff_taylorseer_forecast_f32(unsafe { &f32(d_taylor_ring) },
+							unsafe { &f32(d_cfg) }, i32(taylor_valid_ord), i32(delta), n64,
+							rt.stream), 'taylor.forecast')!
+						reused_cache = true
+					}
+				}
+				.deepcache {
+					dec := deep_cache.begin_step(step_idx, deep_cfg)!
+					if !dec.recompute {
+						qwen_dit_checked_ok(cuda.memcpy_async(d_cfg, d_cache_buf, lat_bytes,
+							cuda.cuda_memcpy_device_to_device, rt.stream), 'deepcache.hit')!
+						reused_cache = true
+					}
+				}
+				.none {}
+			}
+		}
+
+		if !reused_cache {
+			if use_graph_replay && si > start_idx {
+				mut unc_kv_ptr := if graph_bsz == 2 {
+					&kv_uncond
+				} else {
+					unsafe { &GpuQwenPrefixKvCache(nil) }
+				}
+				unc_vel_ptr := if graph_bsz == 2 { d_uncond_vel } else { unsafe { nil } }
+				gpu_qwen_dit_graph_step(mut step_graph, mut rt.dit_weights, &rt.dit_cfg,
+					d_model_in, lat_h, lat_w, f32(sigma), step_cond_len, mut kv_cond,
+					mut unc_kv_ptr, graph_bsz, eff_loras, eff_lora_epoch, &ctrl_input, d_cond_vel,
+					unc_vel_ptr, d_nf, rt.stream)!
+			} else if can_batch_cfg_step {
+				qwen_dit_forward_cfg_batched_with_hash(mut rt.dit_weights, &rt.dit_cfg,
+					d_model_in, lat_h, lat_w, f32(sigma), step_cond_buf.dev_ptr, step_cond_len,
+					step_cond_hash, uncond_buf.dev_ptr, uncond_hash, mut kv_cond, mut kv_uncond,
+					use_prefix_kv, true, eff_loras, eff_lora_epoch, &ctrl_input, d_cond_vel,
+					d_uncond_vel, d_nf, rt.stream)!
+			} else {
+				qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_model_in, lat_h,
+					lat_w, f32(sigma), step_cond_buf.dev_ptr, step_cond_len, step_cond_hash,
+					mut kv_cond, use_prefix_kv, true, eff_loras, eff_lora_epoch, &ctrl_input,
+					d_cond_vel, d_nf, rt.stream)!
+				if use_cfg {
+					qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_model_in,
+						lat_h, lat_w, f32(sigma), uncond_buf.dev_ptr, uncond_len, uncond_hash,
+						mut kv_uncond, use_prefix_kv, true, eff_loras, eff_lora_epoch,
+						&ctrl_input, d_uncond_vel, d_nf, rt.stream)!
+				}
+			}
+			if use_pag {
+				kv_cond.pag_perturb_blk = rt.dit_cfg.num_layers / 2
+				qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_model_in, lat_h,
+					lat_w, f32(sigma), step_cond_buf.dev_ptr, step_cond_len, step_cond_hash,
+					mut kv_cond, use_prefix_kv, true, eff_loras, eff_lora_epoch, &ctrl_input,
+					d_pert_vel, d_nf, rt.stream)!
+				kv_cond.pag_perturb_blk = -1
+			}
+			if use_regional {
+				base_cond_h := qp_d2h_f32(d_cond_vel, lat_elems, rt.stream, 'regional.base_cond')!
+				mut zone_preds := [][]f32{cap: zone_entries.len}
+				for zi, ze in zone_entries {
+					qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_model_in,
+						lat_h, lat_w, f32(sigma), ze.buf.dev_ptr, ze.length, ze.hash,
+						mut zone_kvs[zi], use_prefix_kv, true, eff_loras, eff_lora_epoch,
+						&ctrl_input, d_zone_vel, d_nf, rt.stream)!
+					zone_preds << qp_d2h_f32(d_zone_vel, lat_elems, rt.stream, 'regional.zone_${zi}')!
+				}
+				blended_cond := blend_regional_latents_f32(base_cond_h, zone_preds, zone_masks,
+					z_dim, lat_h, lat_w)!
+				qp_h2d_f32(d_cond_vel, blended_cond, rt.stream, 'regional.blended_cond')!
+			}
+			if use_ref_adain && sigma > 1e-6 {
+				lat_h_ref := qp_d2h_f32(cur_lat, lat_elems, rt.stream, 'ref_adain.lat')!
+				c_h_ref := qp_d2h_f32(d_cond_vel, lat_elems, rt.stream, 'ref_adain.cond')!
+				u_h_ref := if use_cfg {
+					qp_d2h_f32(d_uncond_vel, lat_elems, rt.stream, 'ref_adain.uncond')!
+				} else {
+					[]f32{}
+				}
+				adj_c, adj_u := qp_apply_reference_adain_flow_f32(c_h_ref, u_h_ref, lat_h_ref,
+					host_ref_lat, z_dim, lat_h * lat_w, f32(sigma), use_cfg, plan.reference_guide)!
+				qp_h2d_f32(d_cond_vel, adj_c, rt.stream, 'ref_adain.cond_out')!
+				if use_cfg {
+					qp_h2d_f32(d_uncond_vel, adj_u, rt.stream, 'ref_adain.uncond_out')!
+				}
+			}
+			eff_guidance := if use_cfg { stage.cfg_scale } else { f32(1.0) }
+			qp_apply_guidance_gpu(plan, d_cond_vel, d_uncond_vel, d_pert_vel, d_cfg, lat_elems,
+				z_dim, lat_h * lat_w, lat_h, lat_w, eff_guidance, use_cfg, step_idx, mut apg_state,
+				d_guidance_pair, rt.stream)!
+			if plan.edm_precond && sigma > 0.0 {
+				qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(d_cfg) }, unsafe { &f32(d_aux) }, n64, edm_skip, edm_out,
+					rt.stream), 'edm.out')!
+				qwen_dit_checked_ok(cuda.memcpy_async(d_cfg, d_aux, lat_bytes,
+					cuda.cuda_memcpy_device_to_device, rt.stream), 'edm.out_copy')!
+			}
+			if plan.cache_mode != .none {
+				match plan.cache_mode {
+					.teacache {
+						qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_cfg) },
+							unsafe { &f32(cur_lat) }, unsafe { &f32(d_cache_buf) }, n64, f32(1.0),
+							f32(-1.0), rt.stream), 'teacache.store_gpu')!
+						tea_state.mark_residual_stored()!
+					}
+					.fbcache {
+						qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_cfg) },
+							unsafe { &f32(cur_lat) }, unsafe { &f32(d_cache_buf) }, n64, f32(1.0),
+							f32(-1.0), rt.stream), 'fbcache.store_gpu')!
+						fb_state.mark_tail_committed()!
+					}
+					.taylorseer {
+						rec_order, gap, next_last_gap := taylorseer_next_record_params(taylor_valid_ord,
+							taylor_last_kf, taylor_last_gap, cache_order, step_idx)!
+						qwen_dit_checked_ok(cuda.diff_taylorseer_record_f32(unsafe { &f32(d_cfg) },
+							unsafe { &f32(d_taylor_ring) }, i32(rec_order), i32(gap), n64,
+							rt.stream), 'taylor.record')!
+						if taylor_last_gap > 0 && gap != taylor_last_gap && cache_order >= 2 {
+							off_bytes := checked_mul_u64(u64(2), lat_bytes)!
+							hi_bytes := checked_mul_u64(u64(cache_order - 1), lat_bytes)!
+							qwen_dit_checked_ok(cuda.memset_async(gpu_ptr_add(d_taylor_ring,
+								off_bytes), 0, hi_bytes, rt.stream), 'taylor.reset_hi')!
+						}
+						taylor_valid_ord = rec_order
+						taylor_last_kf = step_idx
+						taylor_last_gap = next_last_gap
+					}
+					.deepcache {
+						qwen_dit_checked_ok(cuda.memcpy_async(d_cache_buf, d_cfg, lat_bytes,
+							cuda.cuda_memcpy_device_to_device, rt.stream), 'deepcache.store_gpu')!
+						deep_cache.store_features(step_idx, 0, [0.0])!
+					}
+					.none {}
+				}
+			}
+		}
+
+		// Dispatch all 7 GPU samplers cleanly; convert v -> x0 for data-prediction multistep solvers.
+		match stage.sampler {
+			.euler {
+				flow_euler_step_f32(unsafe { &f32(cur_lat) }, unsafe { &f32(d_cfg) },
+					unsafe { &f32(nxt_lat) }, n64, dt, rt.stream)!
+			}
+			.euler_a {
+				// Rectified-flow ancestral transition preserving (1-sn)*x0 + sd*eps + su*z marginals.
+				sf := sigma
+				st := sigma_next
+				mut su := 0.0
+				mut sd := st
+				if st > 0.0 && sf > 0.0 {
+					sf2 := sf * sf
+					st2 := st * st
+					raw_up := math.sqrt(math.max(st2 * (sf2 - st2) / sf2, 0.0))
+					su = if raw_up < st { raw_up } else { st }
+					sd = math.sqrt(math.max(st2 - su * su, 0.0))
+				}
+				qwen_dit_checked_ok(cuda.diff_velocity_to_x0_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(d_cfg) }, unsafe { &f32(cur_x0) }, n64, f32(sf),
+					rt.stream), 'euler_a.velocity_to_x0')!
+				qwen_dit_checked_ok(cuda.diff_euler_a_step_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(d_cfg) }, unsafe { &f32(d_aux) }, n64, f32(sf),
+					f32(st), f32(1.0), u64(stage_seed), u32(step_idx), rt.stream),
+					'sampler.euler_a')!
+				qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_aux) },
+					unsafe { &f32(cur_x0) }, unsafe { &f32(nxt_lat) }, n64, f32(1.0),
+					f32(sd - st), rt.stream), 'euler_a.flow_corr')!
+			}
+			.heun {
+				flow_euler_step_f32(unsafe { &f32(cur_lat) }, unsafe { &f32(d_cfg) },
+					unsafe { &f32(d_aux) }, n64, dt, rt.stream)!
+				if sigma_next > 0.0 {
+					mut d_heun_in := d_aux
+					if use_ctrl_hint {
+						qp_apply_control_hint_device(d_aux, d_ctrl_hint, d_ctrl_in, lat_elems,
+							rt.control_lora_scale, rt.stream)!
+						d_heun_in = d_ctrl_in
+					}
+					mut edm2_skip := f32(0.0)
+					mut edm2_out := f32(1.0)
+					if plan.edm_precond {
+						pc2 := compute_precond_coeffs(math.max(sigma_next, 1e-6), 0.5)!
+						edm2_skip = f32(pc2.c_skip)
+						edm2_out = f32(pc2.c_out)
+						qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_heun_in) },
+							unsafe { &f32(d_heun_in) }, unsafe { &f32(cur_x0) }, n64,
+							f32(pc2.c_in), f32(0.0), rt.stream), 'heun.edm_in')!
+						d_heun_in = cur_x0
+					}
+					if can_batch_cfg_step {
+						qwen_dit_forward_cfg_batched_with_hash(mut rt.dit_weights, &rt.dit_cfg,
+							d_heun_in, lat_h, lat_w, f32(sigma_next), step_cond_buf.dev_ptr,
+							step_cond_len, step_cond_hash, uncond_buf.dev_ptr, uncond_hash,
+							mut kv_cond, mut kv_uncond, use_prefix_kv, true, eff_loras,
+							eff_lora_epoch, &ctrl_input, d_cond_vel, d_uncond_vel, d_nf,
+							rt.stream)!
+					} else {
+						qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_heun_in,
+							lat_h, lat_w, f32(sigma_next), step_cond_buf.dev_ptr, step_cond_len,
+							step_cond_hash, mut kv_cond, use_prefix_kv, true, eff_loras,
+							eff_lora_epoch, &ctrl_input, d_cond_vel, d_nf, rt.stream)!
+						if use_cfg {
+							qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_heun_in,
+								lat_h, lat_w, f32(sigma_next), uncond_buf.dev_ptr, uncond_len,
+								uncond_hash, mut kv_uncond, use_prefix_kv, true, eff_loras,
+								eff_lora_epoch, &ctrl_input, d_uncond_vel, d_nf, rt.stream)!
+						}
+					}
+					if use_pag {
+						kv_cond.pag_perturb_blk = rt.dit_cfg.num_layers / 2
+						qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_heun_in,
+							lat_h, lat_w, f32(sigma_next), step_cond_buf.dev_ptr, step_cond_len,
+							step_cond_hash, mut kv_cond, use_prefix_kv, true, eff_loras,
+							eff_lora_epoch, &ctrl_input, d_pert_vel, d_nf, rt.stream)!
+						kv_cond.pag_perturb_blk = -1
+					}
+					if use_regional {
+						base_c2 := qp_d2h_f32(d_cond_vel, lat_elems, rt.stream, 'regional.h2_base')!
+						mut zp2 := [][]f32{cap: zone_entries.len}
+						for zi, ze in zone_entries {
+							qwen_dit_forward_with_hash(mut rt.dit_weights, &rt.dit_cfg, d_heun_in,
+								lat_h, lat_w, f32(sigma_next), ze.buf.dev_ptr, ze.length, ze.hash,
+								mut zone_kvs[zi], use_prefix_kv, true, eff_loras, eff_lora_epoch,
+								&ctrl_input, d_zone_vel, d_nf, rt.stream)!
+							zp2 << qp_d2h_f32(d_zone_vel, lat_elems, rt.stream,
+								'regional.h2_zone_${zi}')!
+						}
+						bc2 := blend_regional_latents_f32(base_c2, zp2, zone_masks, z_dim, lat_h,
+							lat_w)!
+						qp_h2d_f32(d_cond_vel, bc2, rt.stream, 'regional.h2_out')!
+					}
+					if use_ref_adain && sigma_next > 1e-6 {
+						lat_h2 := qp_d2h_f32(d_aux, lat_elems, rt.stream, 'ref_adain.h2_lat')!
+						c_h2 := qp_d2h_f32(d_cond_vel, lat_elems, rt.stream, 'ref_adain.h2_cond')!
+						u_h2 := if use_cfg {
+							qp_d2h_f32(d_uncond_vel, lat_elems, rt.stream, 'ref_adain.h2_uncond')!
+						} else {
+							[]f32{}
+						}
+						ac2, au2 := qp_apply_reference_adain_flow_f32(c_h2, u_h2, lat_h2,
+							host_ref_lat, z_dim, lat_h * lat_w, f32(sigma_next), use_cfg,
+							plan.reference_guide)!
+						qp_h2d_f32(d_cond_vel, ac2, rt.stream, 'ref_adain.h2_cond_out')!
+						if use_cfg {
+							qp_h2d_f32(d_uncond_vel, au2, rt.stream, 'ref_adain.h2_uncond_out')!
+						}
+					}
+					eff_g := if use_cfg { stage.cfg_scale } else { f32(1.0) }
+					// Snapshot APG momentum so the corrector evaluation does not double-mutate state.
+					mut apg_snap := apg_state
+					qp_apply_guidance_gpu(plan, d_cond_vel, d_uncond_vel, d_pert_vel, cur_x0,
+						lat_elems, z_dim, lat_h * lat_w, lat_h, lat_w, eff_g, use_cfg, step_idx,
+						mut apg_snap, d_guidance_pair, rt.stream)!
+					if plan.edm_precond {
+						qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_aux) },
+							unsafe { &f32(cur_x0) }, unsafe { &f32(d_cond_vel) }, n64, edm2_skip,
+							edm2_out, rt.stream), 'heun.edm_out')!
+						qwen_dit_checked_ok(cuda.diff_heun_step_f32(unsafe { &f32(cur_lat) },
+							unsafe { &f32(d_cfg) }, unsafe { &f32(d_cond_vel) },
+							unsafe { &f32(nxt_lat) }, n64, dt, rt.stream), 'sampler.heun')!
+					} else {
+						qwen_dit_checked_ok(cuda.diff_heun_step_f32(unsafe { &f32(cur_lat) },
+							unsafe { &f32(d_cfg) }, unsafe { &f32(cur_x0) },
+							unsafe { &f32(nxt_lat) }, n64, dt, rt.stream), 'sampler.heun')!
+					}
+				} else {
+					qwen_dit_checked_ok(cuda.memcpy_async(nxt_lat, d_aux, lat_bytes,
+						cuda.cuda_memcpy_device_to_device, rt.stream), 'sampler.heun_last')!
+				}
+			}
+			.dpmpp_2m {
+				qwen_dit_checked_ok(cuda.diff_velocity_to_x0_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(d_cfg) }, unsafe { &f32(cur_x0) }, n64, f32(sigma),
+					rt.stream), 'dpmpp_2m.velocity_to_x0')!
+				alpha_r, b1, b2 := dpmpp_2m_coeffs(sigma, sigma_next, sigma_prev)
+				one_minus := 1.0 - alpha_r
+				dpmpp_2m_step_f32(unsafe { &f32(cur_lat) }, unsafe { &f32(cur_x0) },
+					unsafe { &f32(prev_d) }, unsafe { &f32(nxt_lat) }, n64, f32(alpha_r),
+					f32(one_minus * b1), f32(one_minus * b2), rt.stream)!
+				prev_d, cur_x0 = cur_x0, prev_d
+				have_prev_d = true
+			}
+			.dpmpp_2m_sde {
+				qwen_dit_checked_ok(cuda.diff_velocity_to_x0_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(d_cfg) }, unsafe { &f32(cur_x0) }, n64, f32(sigma),
+					rt.stream), 'dpmpp_2m_sde.velocity_to_x0')!
+				prev_ptr := if have_prev_d && h_prev != 0.0 {
+					unsafe { &f32(prev_d) }
+				} else {
+					unsafe { &f32(nil) }
+				}
+				qwen_dit_checked_ok(cuda.diff_dpmpp_2m_sde_step_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(cur_x0) }, prev_ptr, unsafe { &f32(d_aux) }, n64,
+					f32(sigma), f32(sigma_next), f32(h_prev), f32(1.0), u64(stage_seed),
+					u32(step_idx), rt.stream), 'sampler.dpmpp_2m_sde')!
+				// Adjust x0 coeff from VE (1 - sc^2/sp) to Flow Matching (1 - sc) with exact variance.
+				if sigma_next > 0.0 && sigma > 0.0 {
+					delta_x0 := f32(sigma_next * (sigma_next / sigma - 1.0))
+					qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_aux) },
+						unsafe { &f32(cur_x0) }, unsafe { &f32(nxt_lat) }, n64, f32(1.0),
+						delta_x0, rt.stream), 'dpmpp_2m_sde.flow_corr')!
+					h_prev = -math.log(sigma_next / sigma)
+				} else {
+					qwen_dit_checked_ok(cuda.memcpy_async(nxt_lat, d_aux, lat_bytes,
+						cuda.cuda_memcpy_device_to_device, rt.stream), 'dpmpp_2m_sde.last')!
+				}
+				prev_d, cur_x0 = cur_x0, prev_d
+				have_prev_d = true
+			}
+			.unipc {
+				qwen_dit_checked_ok(cuda.diff_velocity_to_x0_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(d_cfg) }, unsafe { &f32(cur_x0) }, n64, f32(sigma),
+					rt.stream), 'unipc.velocity_to_x0')!
+				if sigma_next > 0.0 && sigma > 0.0 && sigma < 1.0 && sigma_next < 1.0 {
+					ap := 1.0 - sigma
+					ac := 1.0 - sigma_next
+					h_cur := math.log(ac / sigma_next) - math.log(ap / sigma)
+					use_prev := have_prev_d && h_prev != 0.0 && ((h_prev > 0.0) == (h_cur > 0.0))
+					prev_ptr := if use_prev {
+						unsafe { &f32(prev_d) }
+					} else {
+						unsafe { &f32(nil) }
+					}
+					qwen_dit_checked_ok(cuda.diff_unipc_bh2_step_f32(unsafe { &f32(cur_lat) },
+						unsafe { &f32(cur_x0) }, prev_ptr, unsafe { &f32(nxt_lat) }, n64,
+						f32(ap), f32(sigma), f32(ac), f32(sigma_next), f32(h_prev), 0,
+						rt.stream), 'sampler.unipc')!
+					h_prev = h_cur
+				} else {
+					flow_euler_step_f32(unsafe { &f32(cur_lat) }, unsafe { &f32(d_cfg) },
+						unsafe { &f32(nxt_lat) }, n64, dt, rt.stream)!
+				}
+				prev_d, cur_x0 = cur_x0, prev_d
+				have_prev_d = true
+			}
+			.ddim {
+				// Exact deterministic Flow ODE step: x_next = (1 - sn) * x0 + sn * eps.
+				qwen_dit_checked_ok(cuda.diff_velocity_to_x0_f32(unsafe { &f32(cur_lat) },
+					unsafe { &f32(d_cfg) }, unsafe { &f32(cur_x0) }, n64, f32(sigma),
+					rt.stream), 'ddim.velocity_to_x0')!
+				if sigma <= 1e-6 || sigma_next <= 0.0 {
+					flow_euler_step_f32(unsafe { &f32(cur_lat) }, unsafe { &f32(d_cfg) },
+						unsafe { &f32(nxt_lat) }, n64, dt, rt.stream)!
+				} else if sigma >= 1.0 - 1e-6 {
+					// At sigma == 1.0, x_t == eps directly; avoid division blowup.
+					qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(cur_x0) },
+						unsafe { &f32(cur_lat) }, unsafe { &f32(nxt_lat) }, n64,
+						f32(1.0 - sigma_next), f32(sigma_next), rt.stream), 'ddim.flow_s1')!
+				} else {
+					qwen_dit_checked_ok(cuda.diff_ddim_x0_to_eps_f32(unsafe { &f32(cur_lat) },
+						unsafe { &f32(cur_x0) }, unsafe { &f32(d_aux) }, n64,
+						f32(1.0 - sigma), f32(sigma), rt.stream), 'ddim.flow_x0_to_eps')!
+					qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(cur_x0) },
+						unsafe { &f32(d_aux) }, unsafe { &f32(nxt_lat) }, n64,
+						f32(1.0 - sigma_next), f32(sigma_next), rt.stream), 'ddim.flow_step')!
+				}
+			}
+		}
+
+		// Device-resident 1-channel spatial inpaint + soft-blend kernel (zero CPU recompute / H2D sync).
+		if use_inpaint_blend {
+			sn := f32(sigma_next)
+			one_m := f32(1.0) - sn
+			qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_z_init) },
+				unsafe { &f32(d_eps_init) }, unsafe { &f32(d_known) }, n64, one_m, sn,
+				rt.stream), 'inpaint.known')!
+			soft_en := if plan.soft_blend.enabled { i32(1) } else { i32(0) }
+			qwen_dit_checked_ok(cuda.diff_inpaint_blend_spatial_f32(unsafe { &f32(nxt_lat) },
+				unsafe { &f32(d_known) }, unsafe { &f32(d_lat_mask) }, unsafe { &f32(d_aux) },
+				i32(z_dim), i32(lat_h * lat_w), soft_en, step_frac,
+				plan.soft_blend.schedule_bias, plan.soft_blend.transition_contrast,
+				plan.soft_blend.preservation_strength, rt.stream), 'inpaint.blend_spatial')!
+			nxt_lat, d_aux = d_aux, nxt_lat
+		}
+
+		cur_lat, nxt_lat = nxt_lat, cur_lat
+		if rt.preview_cb != unsafe { nil }
+			&& qp_should_emit_preview(step_idx, total_steps, rt.preview_interval) {
+			prev_host := qp_d2h_f32(cur_lat, lat_elems, rt.stream, 'preview.latent')!
+			_ = qp_emit_latent_preview(prev_host, z_dim, lat_h, lat_w, step_idx, total_steps,
+				rt.preview_interval, rt.preview_cb) or {
+				eprintln('WARN: qwen latent preview failed at step ${step_idx + 1}/${total_steps}: ${err}')
+				false
+			}
+		}
+		if rt.progress_cb != unsafe { nil } {
+			rt.progress_cb(step_idx + 1, total_steps)
+		}
+	}
+
+	// Single end-of-stage non-finite flush covering all eager and graph-replayed steps.
+	flush_nonfinite_count(d_nf, 'generate_gpu.stage_${stage_idx}', rt.stream)!
+
+	// Keep final latent device-resident for next stage or direct VAE decode.
+	d_out := cuda.malloc_device(lat_bytes)!
+	qwen_dit_checked_ok(cuda.memcpy_async(d_out, cur_lat, lat_bytes,
+		cuda.cuda_memcpy_device_to_device, rt.stream), 'stage.out_lat_d2d') or {
+		sync_stream_log(rt.stream, 'run_qwen_stage_gpu.out_lat_err_cleanup')
+		cuda.free_device(d_out)
+		return err
+	}
+	return GpuStageLatent{
+		ptr:   d_out
+		elems: lat_elems
+		h:     lat_h
+		w:     lat_w
+	}
+}
+
+// qp_normalize_control_map_rgb converts a decoded control map (c=1..4) to
+// validated 3-channel RGB at exact (stage_w, stage_h), respecting resize_mode.
+fn qp_normalize_control_map_rgb(img &DecodedPixels, stage_w int, stage_h int, resize_mode ControlResizeMode) !DecodedPixels {
+	if img == unsafe { nil } {
+		return error('generate_gpu: control map image must be non-nil')
+	}
+	if stage_w <= 0 || stage_h <= 0 {
+		return error('generate_gpu: invalid control map target dims ${stage_w}x${stage_h}')
+	}
+	if resize_mode == .just_resize {
+		return normalize_init_image_rgb(img, stage_w, stage_h)
+	}
+	rgb := normalize_init_image_rgb(img, img.width, img.height)!
+	return resize_pixels_with_mode(&rgb, stage_w, stage_h, resize_mode)
+}
+
+// blend_multi_control_maps_f32 fuses multiple enabled ControlNet unit maps into
+// a single normalized weighted RGB map for Qwen Fun-ControlNet conditioning.
+// Validates matching lengths, positive dimensions, and finite non-negative weights.
+fn blend_multi_control_maps_f32(imgs []DecodedPixels, units []ControlNetUnit, target_w int, target_h int, step_frac f32) !DecodedPixels {
+	if imgs.len == 0 || units.len == 0 {
+		return error('blend_multi_control_maps_f32: imgs and units must be non-empty')
+	}
+	if imgs.len != units.len {
+		return error('blend_multi_control_maps_f32: imgs (${imgs.len}) != units (${units.len})')
+	}
+	if target_w <= 0 || target_h <= 0 {
+		return error('blend_multi_control_maps_f32: invalid target dims ${target_w}x${target_h}')
+	}
+	if !is_finite_f32(step_frac) || step_frac < 0.0 || step_frac > 1.0 {
+		return error('blend_multi_control_maps_f32: invalid step_frac ${step_frac}')
+	}
+	mut weights := []f64{len: units.len}
+	mut sum_w := 0.0
+	for i, u in units {
+		if !is_finite_f32(u.weight) || u.weight < 0.0 || u.weight > 4.0 {
+			return error('blend_multi_control_maps_f32: unit[${i}] invalid weight ${u.weight}')
+		}
+		if !u.enabled || u.weight == 0.0 || step_frac < u.guidance_start
+			|| step_frac > u.guidance_end {
+			weights[i] = 0.0
+			continue
+		}
+		eff := f64(controlnet_effective_weight(u, step_frac, 0, 1))
+		if !is_finite_f64(eff) || eff < 0.0 {
+			return error('blend_multi_control_maps_f32: unit[${i}] invalid effective weight ${eff}')
+		}
+		weights[i] = eff
+		sum_w += eff
+	}
+	out_elems := target_w * target_h * 3
+	if sum_w == 0.0 {
+		return DecodedPixels{
+			pixels:   []u8{len: out_elems}
+			width:    target_w
+			height:   target_h
+			channels: 3
+			mime:     'image/png'
+		}
+	}
+	mut accum := []f64{len: out_elems}
+	for i, img in imgs {
+		nw := weights[i] / sum_w
+		if nw == 0.0 {
+			continue
+		}
+		resized := qp_normalize_control_map_rgb(&img, target_w, target_h, units[i].resize_mode)!
+		ch := resized.channels
+		if ch != 3 || resized.pixels.len != target_w * target_h * ch {
+			return error('blend_multi_control_maps_f32: invalid decoded map[${i}] channels=${ch}')
+		}
+		hw := target_w * target_h
+		for p := 0; p < hw; p++ {
+			src_off := p * ch
+			dst_off := p * 3
+			accum[dst_off] += nw * f64(resized.pixels[src_off])
+			accum[dst_off + 1] += nw * f64(resized.pixels[src_off + 1])
+			accum[dst_off + 2] += nw * f64(resized.pixels[src_off + 2])
+		}
+	}
+	mut out := []u8{len: out_elems}
+	for i, v in accum {
+		rounded := int(math.round(v))
+		out[i] = if rounded < 0 {
+			u8(0)
+		} else if rounded > 255 {
+			u8(255)
+		} else {
+			u8(rounded)
+		}
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    target_w
+		height:   target_h
+		channels: 3
+		mime:     'image/png'
+	}
+}
+
+fn qp_fun_control_weights_for_step(stage WorkflowStage, num_layers int, step_frac f32) ![]f32 {
+	mut enabled := []ControlNetUnit{}
+	for u in stage.controlnets {
+		if u.enabled {
+			enabled << u
+		}
+	}
+	if enabled.len == 0 {
+		return error('qp_fun_control_weights_for_step: missing enabled stage.controlnets unit')
+	}
+	mut weights := []f32{len: num_layers}
+	for l := 0; l < num_layers; l++ {
+		mut sum := 0.0
+		for u in enabled {
+			sum += f64(controlnet_effective_weight(u, step_frac, l, num_layers))
+		}
+		if sum > 4.0 {
+			sum = 4.0
+		}
+		weights[l] = f32(sum)
+	}
+	return weights
+}

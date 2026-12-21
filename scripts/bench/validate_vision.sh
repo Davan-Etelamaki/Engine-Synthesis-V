@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end live Vision (PNG/JPEG/WebP + multi-image + multi-frame video + MP4)
 # and /v1/responses validation suite for Engine-Synthesis V.
-# Bash + curl + jq + bin/gen-vision-fixtures + inline python3/PIL fixtures (ZERO .py files, ZERO sleep).
+# Bash + curl + jq + bin/gen-vision-fixtures (ZERO .py files, ZERO inline python, ZERO sleep).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -394,84 +394,18 @@ else
 	fail "Multi-turn image follow-up HTTP ${cmti}: $(head -c 200 "${TMP_DIR}/res_mt_img.json")"
 fi
 
-# ---------- 12-15. Extended Vision & Isolation Checks (inline python3/PIL fixtures) ----------
-HAS_PIL=0
-if command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" >/dev/null 2>&1; then
-	HAS_PIL=1
+# ---------- 12-15. Extended Vision & Isolation Checks (compiled V fixtures, zero inline python) ----------
+if [[ ! -x "$FIX_BIN" || "${REPO_ROOT}/tools/gen_vision_fixtures.v" -nt "$FIX_BIN" ]]; then
+	v -prod -o "${FIX_BIN}.tmp" "${REPO_ROOT}/tools/gen_vision_fixtures.v" && mv -f "${FIX_BIN}.tmp" "$FIX_BIN"
 fi
-
-if (( HAS_PIL == 1 )); then
-	python3 - "${TMP_DIR}" <<'PY'
-import os, sys
-from PIL import Image, ImageDraw, ImageFont
-
-out_dir = sys.argv[1]
-
-def load_font(paths, size):
-    for p in paths:
-        if os.path.exists(p):
-            try:
-                return ImageFont.truetype(p, size)
-            except Exception:
-                pass
-    try:
-        return ImageFont.load_default(size=size)
-    except TypeError:
-        return ImageFont.load_default()
-
-bold_paths = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-]
-mono_paths = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
-]
-
-# Check A: 512x256 RGBA transparent PNG with dark bold text ALPHA-PNG-42
-img_a = Image.new("RGBA", (512, 256), (0, 0, 0, 0))
-draw_a = ImageDraw.Draw(img_a)
-font_a = load_font(bold_paths, 52)
-text_a = "ALPHA-PNG-42"
-bb = draw_a.textbbox((0, 0), text_a, font=font_a)
-tw, th = bb[2] - bb[0], bb[3] - bb[1]
-draw_a.text(((512 - tw) // 2 - bb[0], (256 - th) // 2 - bb[1]), text_a, fill=(10, 10, 10, 255), font=font_a)
-img_a.save(os.path.join(out_dir, "alpha_dark.png"), format="PNG")
-
-# Checks B & D: Banner PNGs (ZEBRA-111 red, TIGER-222 green, WHALE-333 blue)
-font_b = load_font(bold_paths, 72)
-for fname, label, bg in [
-    ("banner_zebra.png", "ZEBRA-111", (185, 25, 25)),
-    ("banner_tiger.png", "TIGER-222", (25, 145, 45)),
-    ("banner_whale.png", "WHALE-333", (25, 65, 185)),
-]:
-    img = Image.new("RGB", (640, 240), bg)
-    draw = ImageDraw.Draw(img)
-    b = draw.textbbox((0, 0), label, font=font_b)
-    w, h = b[2] - b[0], b[3] - b[1]
-    draw.text(((640 - w) // 2 - b[0], (240 - h) // 2 - b[1]), label, fill=(255, 255, 255), font=font_b)
-    img.save(os.path.join(out_dir, fname), format="PNG")
-
-# Check C: 2560x1440 dark-theme code screenshot with 40 lines of 14px DejaVuSansMono
-img_c = Image.new("RGB", (2560, 1440), (22, 24, 30))
-draw_c = ImageDraw.Draw(img_c)
-font_c = load_font(mono_paths, 14)
-for i in range(1, 41):
-    nnn = 100 + 7 * i
-    line = f"line_{i:02d}: def compute_metric_{i:02d}(x): return x * {nnn}  # token=K{i:02d}X9"
-    draw_c.text((60, 48 + (i - 1) * 33), line, fill=(225, 230, 240), font=font_c)
-img_c.save(os.path.join(out_dir, "code_2560x1440.png"), format="PNG")
-
-# Check D: Distinct ~4500-5000 token prefixes P and Q
-with open(os.path.join(out_dir, "prefix_p.txt"), "w") as f:
-    for i in range(1, 196):
-        f.write(f"Sector alpha-{i:04d}: hydraulic pressure 14.29 bar, turbine rpm 3102, bearing temp 41.8 C, valve state open, audit ref P-{i:04d}.\n")
-with open(os.path.join(out_dir, "prefix_q.txt"), "w") as f:
-    for i in range(1, 196):
-        f.write(f"Ledger omega-{i:04d}: freight manifest container 88412, customs tariff 7.45 pct, harbor berth 19, seal intact, audit ref Q-{i:04d}.\n")
-PY
+"$FIX_BIN" "${TMP_DIR}" >/dev/null
+for req_fix in alpha_dark.png banner_zebra.png banner_tiger.png banner_whale.png code_2560x1440.png prefix_p.txt prefix_q.txt; do
+	if [[ ! -s "${TMP_DIR}/${req_fix}" ]]; then
+		fail "Extended vision fixture missing: ${TMP_DIR}/${req_fix}"
+		exit 1
+	fi
+done
+if true; then
 
 	# ---------- 12 (Check A). Transparent RGBA PNG dark-text OCR ----------
 	make_single_image_chat_req "image/png" "${TMP_DIR}/alpha_dark.png" \
@@ -570,10 +504,7 @@ PY
 		fail "Long-prefix cross-image isolation HTTP codes: req1=${ciso1} req2=${ciso2} req3=${ciso3}"
 	fi
 else
-	skip "Transparent RGBA PNG dark-text OCR (python3 with PIL/Pillow not found)"
-	skip "/v1/responses previous_response_id 2-image zero-bleed (python3 with PIL/Pillow not found)"
-	skip "High-res 2560x1440 14px monospace OCR (python3 with PIL/Pillow not found)"
-	skip "Long-prefix Radix + PHOTON/QSA cross-image isolation (python3 with PIL/Pillow not found)"
+	fail "Extended vision fixtures unavailable (no silent skip permitted)"
 fi
 
 # ---------- 16 (Check E). NVMe anti-thrash telemetry check (zero disk writes on 1-shot + 3x prefix reuse) ----------
@@ -724,29 +655,32 @@ check_stream_cadence() {
 		curl -sS -N --max-time "$CURL_TIMEOUT" -D "$hdr_file" \
 			-H 'Content-Type: application/json' "${AUTH_ARGS[@]}" \
 			-X POST --data-binary "@${body_file}" "${BASE_URL}${path}" || true
-	) | python3 -u -c '
-import sys, time
-t0 = time.monotonic()
-events = 0
-first_ts = None
-last_ts = None
-for line in sys.stdin.buffer:
-    if line.startswith(b"data:"):
-        payload = line[5:].strip()
-        if payload and payload != b"[DONE]":
-            now = time.monotonic() - t0
-            if first_ts is None:
-                first_ts = now
-            last_ts = now
-            events += 1
-total_ts = time.monotonic() - t0
-if first_ts is None:
-    first_ts = total_ts
-if last_ts is None:
-    last_ts = first_ts
-spread = last_ts - first_ts
-print(f"{events} {first_ts:.4f} {last_ts:.4f} {total_ts:.4f} {spread:.4f}")
-' > "$stats_file"
+	) | {
+		local t0="${EPOCHREALTIME}"
+		local events=0 first_ts="" last_ts="" now payload line
+		while IFS= read -r line; do
+			line="${line%$'\r'}"
+			if [[ "$line" == data:* ]]; then
+				payload="${line#data:}"
+				payload="${payload#"${payload%%[![:space:]]*}"}"
+				if [[ -n "$payload" && "$payload" != "[DONE]" ]]; then
+					now="${EPOCHREALTIME}"
+					if [[ -z "$first_ts" ]]; then
+						first_ts="$now"
+					fi
+					last_ts="$now"
+					events=$((events + 1))
+				fi
+			fi
+		done
+		local total_end="${EPOCHREALTIME}"
+		awk -v t0="$t0" -v ev="$events" -v f="${first_ts:-$total_end}" -v l="${last_ts:-${first_ts:-$total_end}}" -v e="$total_end" '
+			BEGIN {
+				ft = f - t0; lt = l - t0; tt = e - t0; sp = lt - ft
+				printf "%d %.4f %.4f %.4f %.4f\n", ev, ft, lt, tt, sp
+			}
+		'
+	} > "$stats_file"
 
 	local http_code has_chunked has_nobuf ev_cnt first_ts last_ts total_ts spread cadence_ok
 	http_code="$(awk 'toupper($1) ~ /^HTTP\// { code=$2 } END { print (code ? code : "000") }' "$hdr_file" 2>/dev/null || echo 000)"

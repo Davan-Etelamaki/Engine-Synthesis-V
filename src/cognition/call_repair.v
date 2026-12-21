@@ -543,15 +543,6 @@ pub fn infer_tool_name_from_history(args map[string]string, offered_tools []toke
 	if best_score > 0 {
 		return best_name
 	}
-	// If no arg keys matched, fall back to the most recent offered tool in history.
-	for hi := recent_history.len - 1; hi >= 0; hi-- {
-		cand := recent_history[hi]
-		for t in offered_tools {
-			if t.function.name == cand {
-				return cand
-			}
-		}
-	}
 	return ''
 }
 
@@ -796,31 +787,56 @@ pub fn is_json_structurally_balanced(raw string) bool {
 	return saw_container && !in_str && !escaped && stack.len == 0
 }
 
-// recover_truncated_tool_call extracts and repairs an unclosed `<tool_call>` JSON block
-// only when the JSON payload is structurally balanced (R3d safety policy: never silently
-// close and execute unbalanced truncated tool calls). Returns the repaired ParsedToolCall
-// and the byte offset of the `<tool_call>` tag so callers can strip the raw fragment.
-pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer.ChatTool, recent_history []string) (?ParsedToolCall, int) {
-	masked := mask_markdown_code_spans(raw_content)
-	open_idx := masked.last_index('<tool_call>') or { return none, -1 }
-	if close_idx := masked.index_after('</tool_call>', open_idx + 11) {
-		if close_idx > open_idx {
-			return none, -1
-		}
+fn recover_xml_function_call(payload string, offered_tools []tokenizer.ChatTool, recent_history []string) ?ParsedToolCall {
+	fn_start := payload.index('<function=') or { return none }
+	fn_end := payload.index_after('>', fn_start + 10) or { return none }
+	name := payload[fn_start + 10..fn_end].trim_space().trim('"\'')
+	if name.len == 0 {
+		return none
 	}
-	payload := strip_markdown_code_fence(raw_content[open_idx + 11..])
-	brace_idx := payload.index('{') or { return none, -1 }
+	mut body := payload[fn_end + 1..]
+	if fn_close := body.index('</function>') {
+		body = body[..fn_close]
+	}
+	mut args := map[string]string{}
+	mut pos := 0
+	for pos < body.len {
+		p_start := body.index_after('<parameter=', pos) or { break }
+		p_name_end := body.index_after('>', p_start + 11) or { break }
+		p_key := body[p_start + 11..p_name_end].trim_space().trim('"\'')
+		p_close := body.index_after('</parameter>', p_name_end + 1) or { break }
+		if p_key.len > 0 {
+			args[p_key] = body[p_name_end + 1..p_close].trim_space()
+		}
+		pos = p_close + 12
+	}
+	raw_tc := ParsedToolCall{
+		name: name
+		args: args
+	}
+	rep := repair_tool_call(raw_tc, offered_tools, recent_history)
+	if rep.name.len == 0 {
+		return none
+	}
+	return ParsedToolCall{
+		name: rep.name
+		args: rep.args
+	}
+}
+
+fn recover_json_tool_call(payload string, offered_tools []tokenizer.ChatTool, recent_history []string) ?ParsedToolCall {
+	brace_idx := payload.index('{') or { return none }
 	json_slice := repair_relaxed_json(payload[brace_idx..].trim_space())
 	if !is_json_structurally_balanced(json_slice) {
-		return none, -1
+		return none
 	}
 	repaired_json := strip_trailing_json_commas(json_slice)
 	if repaired_json.len == 0 {
-		return none, -1
+		return none
 	}
-	decoded := json2.decode[json2.Any](repaired_json) or { return none, -1 }
+	decoded := json2.decode[json2.Any](repaired_json) or { return none }
 	if decoded !is map[string]json2.Any {
-		return none, -1
+		return none
 	}
 	obj := decoded as map[string]json2.Any
 	mut name := ''
@@ -882,7 +898,7 @@ pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer
 		else {}
 	}
 	if name.len == 0 && args.len == 0 {
-		return none, -1
+		return none
 	}
 	raw_tc := ParsedToolCall{
 		name: name
@@ -890,12 +906,34 @@ pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer
 	}
 	rep := repair_tool_call(raw_tc, offered_tools, recent_history)
 	if rep.name.len == 0 {
-		return none, -1
+		return none
 	}
 	return ParsedToolCall{
 		name: rep.name
 		args: rep.args
-	}, open_idx
+	}
+}
+
+// recover_truncated_tool_call extracts and repairs an unclosed `<tool_call>` JSON or
+// XML `<function=...>` block. JSON payloads are accepted only when structurally balanced.
+// Returns the repaired ParsedToolCall and the byte offset of the `<tool_call>` tag so
+// callers can strip the raw fragment.
+pub fn recover_truncated_tool_call(raw_content string, offered_tools []tokenizer.ChatTool, recent_history []string) (?ParsedToolCall, int) {
+	masked := mask_markdown_code_spans(raw_content)
+	open_idx := masked.last_index('<tool_call>') or { return none, -1 }
+	if close_idx := masked.index_after('</tool_call>', open_idx + 11) {
+		if close_idx > open_idx {
+			return none, -1
+		}
+	}
+	payload := strip_markdown_code_fence(raw_content[open_idx + 11..])
+	if tc := recover_json_tool_call(payload, offered_tools, recent_history) {
+		return tc, open_idx
+	}
+	if tc := recover_xml_function_call(payload, offered_tools, recent_history) {
+		return tc, open_idx
+	}
+	return none, -1
 }
 
 fn is_ident_key_char(b u8) bool {
@@ -918,13 +956,33 @@ pub fn repair_relaxed_json(raw string) string {
 	for i < s.len {
 		ch := s[i]
 		if in_dq {
-			sb.write_u8(ch)
 			if escaped {
+				sb.write_u8(ch)
 				escaped = false
 			} else if ch == `\\` {
+				sb.write_u8(ch)
 				escaped = true
 			} else if ch == `"` {
-				in_dq = false
+				mut peek := i + 1
+				for peek < s.len && (s[peek] == ` ` || s[peek] == `\t` || s[peek] == `\n`
+					|| s[peek] == `\r`) {
+					peek++
+				}
+				if peek < s.len && s[peek] != `,` && s[peek] != `}` && s[peek] != `]`
+					&& s[peek] != `:` {
+					sb.write_string('\\"')
+				} else {
+					sb.write_u8(ch)
+					in_dq = false
+				}
+			} else if ch == `\n` {
+				sb.write_string('\\n')
+			} else if ch == `\r` {
+				sb.write_string('\\r')
+			} else if ch == `\t` {
+				sb.write_string('\\t')
+			} else {
+				sb.write_u8(ch)
 			}
 			i++
 			continue

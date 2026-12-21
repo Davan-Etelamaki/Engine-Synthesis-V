@@ -1,3 +1,6 @@
+// Scope: Adaptive scheduling bandits, drift detectors, shadow replay, and MoE/n-gram controllers.
+// Targets: LinUCB Sherman-Morrison, ADWIN, cohort pricing, coupon collector cap, modular n-gram, and LSTM arch.
+// Invariants: A * A_inv == I_4 after updates/rebuilds, 16 MiB table sizing, and sabotage sensitivity.
 module main
 
 import cognition

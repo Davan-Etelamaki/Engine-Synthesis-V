@@ -359,20 +359,21 @@ pub fn new_replay_sam(max_window int) ReplaySAM {
 		max_window: win
 		states: states
 		last: 0
-		tokens: []u32{}
+		tokens: []u32{cap: 1024}
 	}
 }
 
 pub fn (mut sam ReplaySAM) reset() {
-	sam.states = [SamState{
+	sam.states.clear()
+	sam.states << SamState{
 		len: 0
 		link: -1
 		last_pos: -1
 		prev_pos: -1
 		next: map[u32]int{}
-	}]
+	}
 	sam.last = 0
-	sam.tokens = []u32{}
+	sam.tokens.clear()
 	sam.ingested = 0
 	sam.follow_pos = -1
 	sam.follow_base_pos = -1
@@ -415,7 +416,12 @@ fn (mut sam ReplaySAM) extend_raw(tok u32) {
 	}
 
 	mut p := sam.last
-	for p != -1 && !(tok in sam.states[p].next) {
+	mut q := -1
+	for p != -1 {
+		if nxt := sam.states[p].next[tok] {
+			q = nxt
+			break
+		}
 		sam.states[p].next[tok] = cur
 		p = sam.states[p].link
 	}
@@ -423,7 +429,6 @@ fn (mut sam ReplaySAM) extend_raw(tok u32) {
 	if p == -1 {
 		sam.states[cur].link = 0
 	} else {
-		q := sam.states[p].next[tok] or { 0 }
 		if sam.states[p].len + 1 == sam.states[q].len {
 			sam.link_with_pos(cur, q, pos)
 		} else {
@@ -463,7 +468,7 @@ pub fn (mut sam ReplaySAM) rewind_to(tokens []u32) {
 	}
 }
 
-fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_periodic bool) (SuffixMatch, int) {
+pub fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_periodic bool) (SuffixMatch, int) {
 	n := sam.tokens.len
 	if n < min_match + 1 || want <= 0 || sam.last <= 0 {
 		return SuffixMatch{}, -1
@@ -506,16 +511,6 @@ fn (sam &ReplaySAM) match_suffix_sam_with_pos(min_match int, want int, tile_peri
 		s = sam.states[s].link
 	}
 	return SuffixMatch{}, -1
-}
-
-pub fn (sam &ReplaySAM) match_suffix_sam(min_match int, want int) SuffixMatch {
-	sm, _ := sam.match_suffix_sam_with_pos(min_match, want, false)
-	return sm
-}
-
-pub fn (sam &ReplaySAM) match_suffix_sam_tiled(min_match int, want int) SuffixMatch {
-	sm, _ := sam.match_suffix_sam_with_pos(min_match, want, true)
-	return sm
 }
 
 // Seeds follow_pos / follow_base_pos from a suffix hit position.
@@ -971,21 +966,19 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 			}
 			w := row_state.bandit.target_width(cfg, eff_matched, row_state.n_replay_rows, row_state.total_rows)
 			lim := if w < sam_tokens.len { w } else { sam_tokens.len }
-			mut out := sam_tokens[..lim].clone()
-			if row_state.gs_union && gs_tokens.len > out.len && out.len < w {
+			if row_state.gs_union && gs_tokens.len > lim && lim < w {
 				// Extend tail only if gs_tokens matches the overlap prefix
 				mut prefix_ok := true
-				for i := 0; i < out.len; i++ {
-					if gs_tokens[i] != out[i] {
+				for i := 0; i < lim; i++ {
+					if gs_tokens[i] != sam_tokens[i] {
 						prefix_ok = false
 						break
 					}
 				}
 				if prefix_ok {
 					ext := if w < gs_tokens.len { w } else { gs_tokens.len }
-					out = gs_tokens[..ext].clone()
 					return MergedDraft{
-						tokens: out
+						tokens: gs_tokens[..ext].clone()
 						source: .replay
 						used_replay: true
 						used_ngram: true
@@ -995,7 +988,7 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 				}
 			}
 			return MergedDraft{
-				tokens: out
+				tokens: sam_tokens[..lim].clone()
 				source: .replay
 				used_replay: true
 				target_width: w
@@ -1007,20 +1000,19 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 	// 2. GS-MTP-ride: GS n-gram chain agrees with MTP head or extends MTP tail
 	if row_state.gs_mtp_ride && gs_tokens.len > 0 && mtp_tokens.len > 0 {
 		if gs_tokens[0] == mtp_tokens[0] {
-			mut out := mtp_tokens.clone()
-			if gs_tokens.len > out.len {
+			mut use_gs := false
+			if gs_tokens.len > mtp_tokens.len {
 				// Verify prefix agreement up to mtp_tokens.len before riding GS further
 				mut agrees_all := true
-				for i := 0; i < mtp_tokens.len; i++ {
+				for i := 1; i < mtp_tokens.len; i++ {
 					if gs_tokens[i] != mtp_tokens[i] {
 						agrees_all = false
 						break
 					}
 				}
-				if agrees_all {
-					out = gs_tokens.clone()
-				}
+				use_gs = agrees_all
 			}
+			out := if use_gs { gs_tokens.clone() } else { mtp_tokens.clone() }
 			return MergedDraft{
 				tokens: out
 				source: .gs_mtp_ride
@@ -1035,21 +1027,38 @@ pub fn merge_drafts(mtp_tokens []u32, gs_tokens []u32, sam_tokens []u32, row_sta
 
 	// 3. MTP standalone (or unioned with GS continuation if gs_union)
 	if mtp_tokens.len > 0 {
-		if row_state.gs_union && gs_tokens.len > 0 {
-			mut out := mtp_tokens.clone()
-			for tok in gs_tokens {
-				if out.len >= cfg.hybrid_tokens {
+		if row_state.gs_union && gs_tokens.len > mtp_tokens.len {
+			mut prefix_match := true
+			for i in 0 .. mtp_tokens.len {
+				if gs_tokens[i] != mtp_tokens[i] {
+					prefix_match = false
 					break
 				}
-				out << tok
 			}
-			return MergedDraft{
-				tokens: out
-				source: .mtp
-				used_mtp: true
-				used_ngram: true
-				target_width: out.len
-				mtp_agreed: true
+			if prefix_match {
+				want_len := if gs_tokens.len < cfg.hybrid_tokens {
+					gs_tokens.len
+				} else if mtp_tokens.len > cfg.hybrid_tokens {
+					mtp_tokens.len
+				} else {
+					cfg.hybrid_tokens
+				}
+				mut out := []u32{cap: want_len}
+				out << mtp_tokens
+				for tok in gs_tokens[mtp_tokens.len..] {
+					if out.len >= cfg.hybrid_tokens {
+						break
+					}
+					out << tok
+				}
+				return MergedDraft{
+					tokens: out
+					source: .mtp
+					used_mtp: true
+					used_ngram: true
+					target_width: out.len
+					mtp_agreed: true
+				}
 			}
 		}
 		return MergedDraft{
@@ -1164,9 +1173,13 @@ pub fn (c &EvDraftController) optimal_width(max_w int) int {
 		max_w
 	}
 	mut best_k := 1
-	mut best_score := c.expected_accepted(1) / c.step_cost(1)
+	mut ev := c.expected_accepted(1)
+	mut prod := ev - 1.0
+	mut best_score := ev / c.step_cost(1)
 	for k := 2; k <= lim; k++ {
-		score := c.expected_accepted(k) / c.step_cost(k)
+		prod *= c.cond_accept_prob(k - 1)
+		ev += prod
+		score := ev / c.step_cost(k)
 		if score > best_score {
 			best_score = score
 			best_k = k

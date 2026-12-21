@@ -1,3 +1,6 @@
+// Scope: Live end-to-end wiring checks across tokenizer, vision, KV tiers, HTTP handlers, and model loader.
+// Targets: BPE cache, multimodal radix isolation, disk-tier scheduler, grammar repair, auth/MCP, and FFI hooks.
+// Invariants: every inspected runtime entrypoint is reachable and executes cleanly without inert paths.
 module main
 
 import cognition
@@ -56,12 +59,12 @@ fn test_live_wiring_tokenizer_bpe_cache_and_added_automaton() {
 fn test_live_wiring_vision_cache_and_multimodal_radix_isolation() {
 	mut vcache := multimodal.new_vision_encoder_cache(8, 1024 * 1024)
 	img_tok := multimodal.EncodedImageTokens{
-		grid_t:     1
-		grid_h:     2
-		grid_w:     2
+		grid_t:      1
+		grid_h:      2
+		grid_w:      2
 		num_tokens:  4
 		hidden_size: 4
-		embeds_f16: [u16(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+		embeds_f16:  [u16(1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
 	}
 	assert vcache.put(u64(0x1111), img_tok)
 	assert vcache.pin_rows(u64(0x1111), u64(101), 4)
@@ -184,7 +187,7 @@ fn test_live_wiring_pagetable_host_kv_disk_tier_and_scheduler() {
 	])
 	assert ur.bytes_read.len == 1 && ur.bytes_read[0] == payload.len && dst == payload
 
-	// Scheduler + offer_reply_prefix_to_radix + ServicePrice + LinUcbBandit + SuffixPolicy + ReplaySAM
+	// Scheduler + offer_reply_prefix_to_radix_multimodal + ServicePrice + LinUcbBandit + SuffixPolicy + ReplaySAM
 	mut cs := config.new_config_store(config.RuntimeConfig{
 		page_size: 16
 	})
@@ -194,7 +197,7 @@ fn test_live_wiring_pagetable_host_kv_disk_tier_and_scheduler() {
 	_ = pt.append_tokens_kv(1, full_toks) or { panic(err) }
 	pids := pt.seq_pages[1] or { []int{} }
 	_ = sched.radix_tree.insert_prefix_with_state(full_toks, pids[..2], 16, 7, 0)
-	offered := server.offer_reply_prefix_to_radix(mut sched, mut pt, 1, full_toks, 0, 16)
+	offered := server.offer_reply_prefix_to_radix_multimodal(mut sched, mut pt, 1, full_toks, []model.ImageEmbedSpan{}, 0, 16)
 	assert offered == 2
 	assert sched.radix_tree.match_prefix_full(full_toks, 16).gdn_checkpoint_id == 7
 
@@ -325,13 +328,10 @@ fn test_live_wiring_handler_grammar_repair_auth_and_mcp() {
 // 5. Model + Loader + GraphBucketRunner + LoopAdapter + CjkHeadBlock + CUDA FFI Stubs
 // =========================================================================
 fn test_live_wiring_model_loader_graph_loop_cjk_and_ffi_coverage() {
-	// CjkHeadBlock.apply_cjk_mask + apply_cjk_mask_raw
+	// CjkHeadBlock.apply_cjk_mask_raw (canonical zero-alloc mask)
 	cjk := cognition.build_cjk_head_block(['hello', 'world', '\u4e2d\u6587'], cognition.CjkHeadBlockConfig{
 		enabled: true
 	})
-	mut logits := [f32(1.0), 2.0, 3.0]
-	assert cjk.apply_cjk_mask(mut logits, 'Write in English please')
-	assert logits[2] <= f32(-1e29)
 	mut raw_logits := [f32(1.0), 2.0, 3.0]
 	assert cjk.apply_cjk_mask_raw(raw_logits.data, raw_logits.len, 'English only')
 	assert raw_logits[2] <= f32(-1e29)

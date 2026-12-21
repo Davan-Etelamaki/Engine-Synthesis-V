@@ -238,13 +238,11 @@ check_endpoints
 check_greedy_repro
 check_niah
 check_tool_calls
-if [[ "${SKIP_VISION:-0}" != "1" ]]; then
-	SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-	if "${SCRIPT_DIR}/validate_vision.sh" "$BASE_URL" "$MODEL_NAME"; then
-		pass "vision + video + /v1/responses live suite"
-	else
-		fail "vision + video + /v1/responses live suite"
-	fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if "${SCRIPT_DIR}/validate_vision.sh" "$BASE_URL" "$MODEL_NAME"; then
+	pass "vision + video + /v1/responses live suite"
+else
+	fail "vision + video + /v1/responses live suite"
 fi
 printf '=== Summary: PASS=%d WARN=%d FAIL=%d ===\n' "$PASS_CNT" "$WARN_CNT" "$FAIL_CNT"
 if (( FAIL_CNT > 0 )); then

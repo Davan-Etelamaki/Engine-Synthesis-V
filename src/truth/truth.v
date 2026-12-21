@@ -41,7 +41,7 @@ pub fn decode_e4m3fn(b u8) f32 {
 		return sign * (f32(mant) / 8.0) * f32(math.pow(2.0, -6))
 	}
 	if exp == 15 && mant == 7 {
-		return f32(0.0)
+		return f32(math.nan())
 	}
 	return sign * (f32(1.0) + f32(mant) / 8.0) * f32(math.pow(2.0, exp - 7))
 }
@@ -52,32 +52,29 @@ pub fn decode_e2m1_nibble(n u8) f32 {
 	return if (n & 8) != 0 { -mag } else { mag }
 }
 
-pub fn splitmix64(x u64) u64 {
-	mut z := x ^ 0x9e3779b97f4a7c15
-	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-	return z ^ (z >> 31)
-}
-
 pub fn verify_nvfp4_vector(path string) !ConformanceResult {
 	data := os.read_bytes(path)!
 	if data.len < 12 || data[0..8].bytestr() != 'ESVECNP4' {
 		return error('bad nvfp4 vector header: ${path}')
 	}
-	count := int(binary.little_endian_u32(data[8..12]))
-	packed_off := 12
-	scales_off := packed_off + count / 2
-	exp_off := scales_off + count / 16
-	if data.len < exp_off + count * 4 {
+	count_u32 := binary.little_endian_u32(data[8..12])
+	if count_u32 == 0 || count_u32 % 16 != 0 || u64(count_u32) > u64(0x7fffffff) {
+		return error('invalid nvfp4 vector count ${count_u32}: ${path}')
+	}
+	count := int(count_u32)
+	packed_off := u64(12)
+	scales_off := packed_off + u64(count) / 2
+	exp_off := scales_off + u64(count) / 16
+	if u64(data.len) < exp_off + u64(count) * 4 {
 		return error('truncated nvfp4 vector: ${path}')
 	}
 	mut max_err := f64(0.0)
 	for i := 0; i < count; i++ {
-		byte_val := data[packed_off + i / 2]
+		byte_val := data[int(packed_off) + i / 2]
 		nibble := if (i % 2) == 0 { byte_val & 0x0f } else { (byte_val >> 4) & 0x0f }
-		sc := decode_e4m3fn(data[scales_off + i / 16])
+		sc := decode_e4m3fn(data[int(scales_off) + i / 16])
 		got := decode_e2m1_nibble(nibble) * sc
-		bits := binary.little_endian_u32(data[exp_off + i * 4..exp_off + i * 4 + 4])
+		bits := binary.little_endian_u32(data[int(exp_off) + i * 4..int(exp_off) + i * 4 + 4])
 		want := math.f32_from_bits(bits)
 		err := math.abs(f64(got) - f64(want))
 		if err > max_err {
@@ -97,13 +94,24 @@ pub fn verify_page_hash_vector(path string) !ConformanceResult {
 	if data.len < 12 || data[0..8].bytestr() != 'ESVECPH1' {
 		return error('bad page_hash vector header: ${path}')
 	}
-	num_cases := int(binary.little_endian_u32(data[8..12]))
+	num_cases_u32 := binary.little_endian_u32(data[8..12])
+	if u64(num_cases_u32) > u64(0x7fffffff) {
+		return error('invalid page_hash case count ${num_cases_u32}: ${path}')
+	}
+	num_cases := int(num_cases_u32)
 	mut off := 12
 	for c := 0; c < num_cases; c++ {
+		if u64(data.len - off) < 12 {
+			return error('truncated page_hash case ${c} header: ${path}')
+		}
 		prev_h := binary.little_endian_u64(data[off..off + 8])
 		off += 8
-		ntoks := int(binary.little_endian_u32(data[off..off + 4]))
+		ntoks_u32 := binary.little_endian_u32(data[off..off + 4])
 		off += 4
+		if u64(ntoks_u32) > (u64(data.len - off) / 4) || u64(data.len - off) - u64(ntoks_u32) * 4 < 8 {
+			return error('truncated page_hash case ${c} tokens: ${path}')
+		}
+		ntoks := int(ntoks_u32)
 		mut toks := []u32{cap: ntoks}
 		for _ in 0 .. ntoks {
 			toks << binary.little_endian_u32(data[off..off + 4])
@@ -140,8 +148,13 @@ pub fn verify_store_mmap_vector(path string) !ConformanceResult {
 	if data.len < 16 || data[0..8].bytestr() != 'ESVECGS1' {
 		return error('bad store_mmap vector header: ${path}')
 	}
-	cap := int(binary.little_endian_u32(data[8..12]))
-	npairs := int(binary.little_endian_u32(data[12..16]))
+	cap_u32 := binary.little_endian_u32(data[8..12])
+	npairs_u32 := binary.little_endian_u32(data[12..16])
+	if u64(cap_u32) > u64(0x7fffffff) || u64(npairs_u32) > u64(data.len - 16) / 12 {
+		return error('truncated or invalid store_mmap vector header: ${path}')
+	}
+	cap := int(cap_u32)
+	npairs := int(npairs_u32)
 	mut store := draft.new_mmap_store('', cap)
 	mut expected := map[u64]u32{}
 	mut off := 16
@@ -436,6 +449,7 @@ pub fn verify_replay_and_kv_conformance() !ConformanceResult {
 	// GDN staged begin/commit/discard
 	mut gdn := kv.new_gdn_slot_state(0, unsafe { nil }, unsafe { nil })
 	gdn.stage_begin()
+	gdn.advance_tokens([u32(1), 2, 3, 4])
 	gdn.stage_commit(4)
 	gdn.stage_begin()
 	gdn.stage_discard()
@@ -563,6 +577,11 @@ pub fn verify_http_server_conformance() ConformanceResult {
 		cache_mode: 'NVFP4'
 		infer_fn:   mock_infer_fn
 	})
+	defer {
+		if h.owner != unsafe { nil } {
+			h.owner.stop()
+		}
+	}
 	auth_hdr := http.new_header(key: .authorization, value: 'Bearer secret-k')
 
 	// 1. Health open + auth enforcement on /v1/models
@@ -631,6 +650,11 @@ pub fn verify_http_server_conformance() ConformanceResult {
 		api_key:    'secret-k'
 		cache_mode: 'NVFP4'
 	})
+	defer {
+		if h_sched.owner != unsafe { nil } {
+			h_sched.owner.stop()
+		}
+	}
 	r_sched_chat := h_sched.handle(http.Request{
 		method: .post
 		url:    '/v1/chat/completions'
@@ -686,25 +710,57 @@ pub fn verify_http_server_conformance() ConformanceResult {
 	mut fail_tag := ''
 	if !(r_health.status_code == 200) { fail_tag += 'health ' }
 	if !(r_unauth.status_code == 401) { fail_tag += 'unauth ' }
-	if !(r_models.status_code == 200 && r_models.body.contains('"engine-synthesis"')) { fail_tag += 'models ' }
-	if !(r_model.status_code == 200 && r_model.body.contains('"cache_mode":"NVFP4"')) { fail_tag += 'model ' }
+	if !(r_models.status_code == 200 && r_models.body.contains('"engine-synthesis"')) {
+		fail_tag += 'models '
+	}
+	if !(r_model.status_code == 200 && r_model.body.contains('"cache_mode":"NVFP4"')) {
+		fail_tag += 'model '
+	}
 	if !(r_knobs.status_code == 200 && r_knobs.body.contains('"epoch":1')) { fail_tag += 'knobs ' }
-	if !(r_lc.body.contains('"loop_passes":2') && r_lc_post.body.contains('"epoch":2')) { fail_tag += 'lc ' }
-	if !(r_snap_post.status_code == 200 && r_snap_get.body.contains('"active_snapshots":1')) { fail_tag += 'snap_get ' }
-	if !(r_snap_del.status_code == 200 && r_snap_del.body.contains('"active_snapshots":0')) { fail_tag += 'snap_del ' }
-	if !(r_sse.status_code == 200 && r_sse.body.contains('"reasoning_content":"ponder"') && r_sse.body.contains('"tool_calls"') && r_sse.body.contains('Helsinki') && r_sse.body.contains('data: [DONE]')) { fail_tag += 'sse ' }
-	if !(r_chat.status_code == 200 && r_chat.body.contains('"finish_reason":"tool_calls"') && r_chat.body.contains('"accepted_prediction_tokens":6')) { fail_tag += 'chat ' }
-	if !(r_cmpl.status_code == 200 && r_cmpl.body.contains('"object":"text_completion"')) { fail_tag += 'cmpl ' }
-	if !(r_met_prom.status_code == 200 && r_met_prom.body.contains('es_config_epoch 2')) { fail_tag += 'met_prom ' }
-	if !(r_met_json.status_code == 200 && r_met_json.body.contains('"draft_acc_rate":0.7500')) { fail_tag += 'met_json ' }
-	if !(r_sched_chat.status_code == 200 && r_sched_chat.body.contains('"prompt_tokens":')) { fail_tag += 'sched_chat ' }
-	if !(r_resp.status_code == 200 && r_resp.body.contains('"object":"response"')) { fail_tag += 'resp ' }
-	if !(r_resp_toks.status_code == 200 && r_resp_toks.body.contains('"object":"response.input_tokens"')) { fail_tag += 'resp_toks ' }
+	if !(r_lc.body.contains('"loop_passes":2') && r_lc_post.body.contains('"epoch":2')) {
+		fail_tag += 'lc '
+	}
+	if !(r_snap_post.status_code == 200 && r_snap_get.body.contains('"active_snapshots":1')) {
+		fail_tag += 'snap_get '
+	}
+	if !(r_snap_del.status_code == 200 && r_snap_del.body.contains('"active_snapshots":0')) {
+		fail_tag += 'snap_del '
+	}
+	if !(r_sse.status_code == 200 && r_sse.body.contains('"reasoning_content":"ponder"') && r_sse.body.contains('"tool_calls"') && r_sse.body.contains('Helsinki') && r_sse.body.contains('data: [DONE]')) {
+		fail_tag += 'sse '
+	}
+	if !(r_chat.status_code == 200 && r_chat.body.contains('"finish_reason":"tool_calls"') && r_chat.body.contains('"accepted_prediction_tokens":6')) {
+		fail_tag += 'chat '
+	}
+	if !(r_cmpl.status_code == 200 && r_cmpl.body.contains('"object":"text_completion"')) {
+		fail_tag += 'cmpl '
+	}
+	if !(r_met_prom.status_code == 200 && r_met_prom.body.contains('es_config_epoch 2')) {
+		fail_tag += 'met_prom '
+	}
+	if !(r_met_json.status_code == 200 && r_met_json.body.contains('"draft_acc_rate":0.7500')) {
+		fail_tag += 'met_json '
+	}
+	if !(r_sched_chat.status_code == 200 && r_sched_chat.body.contains('"prompt_tokens":')) {
+		fail_tag += 'sched_chat '
+	}
+	if !(r_resp.status_code == 200 && r_resp.body.contains('"object":"response"')) {
+		fail_tag += 'resp '
+	}
+	if !(r_resp_toks.status_code == 200 && r_resp_toks.body.contains('"object":"response.input_tokens"')) {
+		fail_tag += 'resp_toks '
+	}
 	if !(r_msg.status_code == 200 && r_msg.body.contains('"type":"message"')) { fail_tag += 'msg ' }
 	if !(r_s1.status_code == 200 && r_s1.body.contains('"answers":')) { fail_tag += 's1 ' }
-	if !(r_dec.status_code == 200 && r_dec.body.contains('"object":"decision"')) { fail_tag += 'dec ' }
-	if !(r_realloc.status_code == 200 && r_realloc.body.contains('"ok":true')) { fail_tag += 'realloc ' }
-	if !(r_bench.status_code == 200 && r_bench.body.contains('"radix_prefix_hits":')) { fail_tag += 'bench ' }
+	if !(r_dec.status_code == 200 && r_dec.body.contains('"object":"decision"')) {
+		fail_tag += 'dec '
+	}
+	if !(r_realloc.status_code == 200 && r_realloc.body.contains('"ok":true')) {
+		fail_tag += 'realloc '
+	}
+	if !(r_bench.status_code == 200 && r_bench.body.contains('"radix_prefix_hits":')) {
+		fail_tag += 'bench '
+	}
 	ok := fail_tag.len == 0
 
 	return ConformanceResult{
@@ -765,6 +821,11 @@ pub fn verify_qwen4_model_scheduler_bridge() !ConformanceResult {
 		dry_run: true
 		model:   &qm
 	})
+	defer {
+		if h.owner != unsafe { nil } {
+			h.owner.stop()
+		}
+	}
 	r := h.handle(http.Request{
 		method: .post
 		url:    '/v1/chat/completions'
@@ -781,13 +842,20 @@ pub fn verify_qwen4_model_scheduler_bridge() !ConformanceResult {
 	}
 }
 
+pub fn is_valid_model_dir(dir string) bool {
+	if dir.len == 0 || !os.is_dir(dir) {
+		return false
+	}
+	return os.is_file(os.join_path(dir, 'config.json'))
+		|| os.is_file(os.join_path(dir, 'params.json'))
+}
+
 pub fn verify_qwen4exp_config_and_routing() !ConformanceResult {
 	// Optional local model dir override; absent/empty → synthetic fixture below.
 	real_dir := os.getenv('ES_QWEN4EXP_MODEL_DIR')
-	real_cfg := os.join_path(real_dir, 'config.json')
 	mut use_fixture := false
 	mut target_dir := real_dir
-	if real_dir.len == 0 || !os.is_file(real_cfg) {
+	if !is_valid_model_dir(real_dir) {
 		use_fixture = true
 		target_dir = os.join_path(os.temp_dir(), 'es_qwen4exp_cfg_conf_${os.getpid()}')
 		os.mkdir_all(target_dir)!
@@ -800,7 +868,12 @@ pub fn verify_qwen4exp_config_and_routing() !ConformanceResult {
 		}
 	}
 
-	cfg_txt := os.read_file(os.join_path(target_dir, 'config.json'))!
+	cfg_file := if os.is_file(os.join_path(target_dir, 'config.json')) {
+		os.join_path(target_dir, 'config.json')
+	} else {
+		os.join_path(target_dir, 'params.json')
+	}
+	cfg_txt := os.read_file(cfg_file)!
 	root := json2.decode[json2.Any](cfg_txt)!.as_map()
 	tc := if 'text_config' in root {
 		root['text_config'] or { json2.Any(root) }.as_map()
@@ -1115,26 +1188,26 @@ pub:
 
 pub struct KldDetailedAccumulator {
 pub mut:
-	base        KldAccumulator
-	ref_nll_sum f64
-	ref_tokens  int
-	kld_samples []f64
+	base         KldAccumulator
+	ref_nll_sum  f64
+	ref_nll_comp f64
+	ref_tokens   int
+	kld_samples  []f64
 }
 
 pub fn (mut acc KldDetailedAccumulator) observe_logits_f32(logits []f32, target_token u32, ref_logprobs []f64) {
 	if logits.len == 0 {
 		return
 	}
-	prev_sum := acc.base.sum_kld_fwd
 	prev_kld_n := acc.base.kld_tokens
 	acc.base.observe_logits_f32(logits, target_token, ref_logprobs)
 	if acc.base.kld_tokens > prev_kld_n {
-		sample := acc.base.sum_kld_fwd - prev_sum
-		acc.kld_samples << sample
+		// Record direct per-token KL sample (avoids sum subtraction cancellation).
+		acc.kld_samples << acc.base.last_kld_fwd
 	}
 	tid := int(target_token)
 	if ref_logprobs.len == logits.len && tid >= 0 && tid < ref_logprobs.len {
-		acc.ref_nll_sum += -ref_logprobs[tid]
+		acc.ref_nll_sum, acc.ref_nll_comp = neumaier_add(acc.ref_nll_sum, acc.ref_nll_comp, -ref_logprobs[tid])
 		acc.ref_tokens++
 	}
 }
@@ -1158,7 +1231,7 @@ pub fn (acc &KldDetailedAccumulator) finalize() KldDetailedReport {
 		kmax = sorted[n - 1]
 	}
 	ref_ppl := if acc.ref_tokens > 0 {
-		math.exp(acc.ref_nll_sum / f64(acc.ref_tokens))
+		math.exp((acc.ref_nll_sum + acc.ref_nll_comp) / f64(acc.ref_tokens))
 	} else {
 		0.0
 	}
@@ -1210,19 +1283,25 @@ pub fn read_kld_ref_bin(path string) !([]u32, int, [][]f64) {
 	if data.len < 20 || data[0..8].bytestr() != kld_ref_magic {
 		return error('invalid KLD reference file header: ${path}')
 	}
-	n_ids := int(binary.little_endian_u32(data[8..12]))
-	vocab_size := int(binary.little_endian_u32(data[12..16]))
-	n_rows := int(binary.little_endian_u32(data[16..20]))
+	n_ids_u32 := binary.little_endian_u32(data[8..12])
+	vocab_u32 := binary.little_endian_u32(data[12..16])
+	n_rows_u32 := binary.little_endian_u32(data[16..20])
 	mut pos := 20
-	if n_ids < 0 || vocab_size <= 0 || n_rows < 0 || pos + n_ids * 4 > data.len {
-		return error('truncated KLD reference header: ${path}')
+	if vocab_u32 == 0 || u64(n_ids_u32) > u64(0x7fffffff) || u64(vocab_u32) > u64(0x7fffffff)
+		|| u64(n_rows_u32) > u64(0x7fffffff)
+		|| u64(n_ids_u32) > u64(data.len - pos) / 4 {
+		return error('truncated or invalid KLD reference header: ${path}')
 	}
+	n_ids := int(n_ids_u32)
+	vocab_size := int(vocab_u32)
+	n_rows := int(n_rows_u32)
 	mut eval_ids := []u32{cap: n_ids}
 	for _ in 0 .. n_ids {
 		eval_ids << binary.little_endian_u32(data[pos..pos + 4])
 		pos += 4
 	}
-	if u64(n_rows) * u64(vocab_size) * 4 > u64(data.len - pos) {
+	rem_floats := u64(data.len - pos) / 4
+	if u64(n_rows) > rem_floats / u64(vocab_size) {
 		return error('truncated KLD reference rows: ${path}')
 	}
 	mut rows := [][]f64{cap: n_rows}

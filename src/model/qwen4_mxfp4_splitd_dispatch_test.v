@@ -1,3 +1,6 @@
+// Scope: Unarmed and null-pointer safety guards for Qwen4 MXFP4, split-D, and Euler-tree dispatchers.
+// Targets: dispatch_mxfp4_exl3_gemm, dispatch_splitd_attn_cert, and dispatch_euler_tree_gdn_sample.
+// Invariants: mode 0 and armed modes 1..9 with null pointers return 0 without launching kernels.
 module model
 
 import cuda

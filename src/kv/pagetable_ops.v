@@ -1,0 +1,636 @@
+module kv
+
+// reset re-initializes the page table in-place to num_pages free pages,
+// clearing active sequence/snapshot mappings while preserving config and
+// tier attachments. Callers must hold the server lock with 0 active jobs.
+pub fn (mut pt PageTable) reset(num_pages int) {
+	n := if num_pages > 0 { num_pages } else { 1 }
+	mut pages := []PageMeta{len: n}
+	mut free_list := []int{cap: n}
+	for i := 0; i < n; i++ {
+		pages[i] = PageMeta{
+			page_id: i
+		}
+		free_list << (n - 1 - i)
+	}
+	pt.pages = pages
+	pt.free_list = free_list
+	pt.snapshots = map[int]Snapshot{}
+	pt.next_snap_id = 1
+	pt.seq_pages = map[int][]int{}
+	pt.seq_lens = map[int]int{}
+	pt.seq_hashes = map[int]u64{}
+	pt.page_bounds = map[int]QuestPageBounds{}
+	pt.photon_hier.reset()
+	pt.disk_synced_queue.clear()
+	pt.disk_synced_head = 0
+	pt.host_kv_owners = map[u64]HostKvOwnerLoc{}
+	pt.pending_ram_demotions.clear()
+	pt.vmm_pool.close()
+	eff_ps := if pt.page_size > 0 { pt.page_size } else { 256 }
+	vmm_bytes := compute_vmm_pool_bytes(pt.kv_codec, n, eff_ps, pt.vmm_num_kv_layers,
+		pt.vmm_num_kv_heads, pt.vmm_head_dim)
+	pt.vmm_pool = new_elastic_vmm_pool(vmm_bytes)
+}
+
+pub fn (mut pt PageTable) set_sealkv_tail_pages(n int) {
+	if n >= 1 {
+		pt.sealkv_tail_pages = n
+	}
+}
+
+pub fn (mut pt PageTable) set_cow_snapshots(enabled bool) {
+	pt.cow_snapshots = enabled
+}
+
+@[inline]
+fn splitmix64(x u64) u64 {
+	mut z := x ^ 0x9e3779b97f4a7c15
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+@[inline]
+fn chain_token_hash(prev_h u64, tok u32) u64 {
+	return splitmix64(prev_h ^ (u64(tok) + 0x517cc1b727220a95))
+}
+
+pub fn (mut pt PageTable) alloc_page(is_sink bool) !int {
+	if pt.vram_free_count() == 0 {
+		return error('no free KV pages')
+	}
+	pid := pt.free_list.pop()
+	_ = pt.provenance.issue_stamp(pid)
+	pt.access_tick++
+	pt.pages[pid].ref_count = 1
+	pt.pages[pid].tier = .vram
+	pt.pages[pid].disk_synced = false
+	pt.pages[pid].offloaded_to_ram = false
+	pt.pages[pid].phash = 0
+	pt.pages[pid].seq_id = -1
+	pt.pages[pid].tok_count = 0
+	pt.pages[pid].last_access = pt.access_tick
+	pt.pages[pid].access_count = 0
+	pt.pages[pid].fence_epoch = 0
+	pt.pages[pid].gdsf_base_l = pt.gdsf_clock
+	pt.pages[pid].data = []u8{}
+	pt.pages[pid].state = if pt.sealkv_enabled && is_sink {
+		.fp16_sink
+	} else if pt.sealkv_enabled {
+		.fp16_tail
+	} else {
+		.nvfp4_sealed
+	}
+	if pt.vmm_pool.max_slabs > 0 {
+		used_pages := pt.vram_used_count()
+		want_slabs := (used_pages + 63) / 64
+		if want_slabs > pt.vmm_pool.active_slabs {
+			_ = pt.vmm_pool.reserve_slabs(want_slabs - pt.vmm_pool.active_slabs) or { pt.vmm_pool.active_slabs }
+		}
+	}
+	return pid
+}
+
+pub fn (mut pt PageTable) pin_pages(pids []int) {
+	for pid in pids {
+		if pid >= 0 && pid < pt.pages.len && pt.pages[pid].state != .free_page {
+			pt.pages[pid].ref_count++
+		}
+	}
+}
+
+fn (pt &PageTable) is_page_owned_by_active_seq(pid int) bool {
+	if pid < 0 || pid >= pt.pages.len {
+		return false
+	}
+	return pt.pages[pid].owner_count > 0
+}
+
+pub fn (mut pt PageTable) unpin_pages(pids []int) {
+	for pid in pids {
+		if pid < 0 || pid >= pt.pages.len {
+			continue
+		}
+		if pt.pages[pid].ref_count > 0 {
+			pt.pages[pid].ref_count--
+		}
+		if pt.pages[pid].ref_count == 0 && pt.pages[pid].state != .free_page
+			&& !pt.is_page_owned_by_active_seq(pid) {
+			pt.reset_page_to_free(pid)
+		}
+	}
+}
+
+pub fn (mut pt PageTable) attach_prefix_pages(seq_id int, pids []int, seq_len int) ! {
+	if seq_len < 0 {
+		return error('attach_prefix_pages seq_len must be >= 0, got ${seq_len}')
+	}
+	for pid in pids {
+		if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+			return error('cannot attach invalid or free prefix page ${pid}')
+		}
+	}
+	if old_pids := pt.seq_pages[seq_id] {
+		for pi, opid in old_pids {
+			if opid >= 0 && opid < pt.pages.len && pt.pages[opid].owner_count > 0 {
+				pt.pages[opid].owner_count--
+			}
+			pt.host_kv_owners.delete(host_kv_page_key(u64(seq_id), pi))
+		}
+	}
+	for pi, pid in pids {
+		pt.pages[pid].ref_count++
+		pt.pages[pid].owner_count++
+		pt.host_kv_owners[host_kv_page_key(u64(seq_id), pi)] = HostKvOwnerLoc{
+			seq_id:   seq_id
+			page_idx: pi
+			pid:      pid
+		}
+	}
+	pt.seq_pages[seq_id] = pids.clone()
+	pt.seq_lens[seq_id] = seq_len
+	pt.seq_hashes[seq_id] = if pids.len > 0 { pt.pages[pids[pids.len - 1]].phash } else { u64(0) }
+	pt.typed_history.put(KvDomainEntry{
+		domain:    .block
+		key:       u64(seq_id)
+		start_pos: 0
+		end_pos:   seq_len
+		page_ids:  pids.clone()
+		pinned:    true
+	})
+}
+
+pub fn (mut pt PageTable) free_page(pid int) {
+	if pid < 0 || pid >= pt.pages.len {
+		return
+	}
+	if pt.pages[pid].ref_count > 0 {
+		pt.pages[pid].ref_count--
+	}
+	if pt.pages[pid].ref_count == 0 && pt.pages[pid].state != .free_page {
+		pt.reset_page_to_free(pid)
+	}
+}
+
+fn (mut pt PageTable) reset_page_to_free(pid int) {
+	if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+		return
+	}
+	pt.pages[pid].state = .free_page
+	pt.pages[pid].tier = .vram
+	pt.pages[pid].ref_count = 0
+	pt.pages[pid].owner_count = 0
+	pt.pages[pid].phash = 0
+	pt.pages[pid].disk_synced = false
+	pt.pages[pid].offloaded_to_ram = false
+	pt.pages[pid].fp16_slot = -1
+	pt.pages[pid].seq_id = -1
+	pt.pages[pid].tok_count = 0
+	pt.pages[pid].access_count = 0
+	pt.pages[pid].fence_epoch = 0
+	pt.pages[pid].gdsf_base_l = 0.0
+	pt.pages[pid].data = []u8{}
+	pt.page_bounds.delete(pid)
+	pt.provenance.invalidate_page(pid)
+	pt.free_list << pid
+	if pt.vmm_pool.active_slabs > 0 {
+		used_pages := pt.vram_used_count()
+		want_slabs := (used_pages + 63) / 64
+		if pt.vmm_pool.active_slabs > want_slabs {
+			_ = pt.vmm_pool.release_slabs(pt.vmm_pool.active_slabs - want_slabs)
+			_ = pt.vmm_pool.reclaim_to_budget(want_slabs + 2)
+		}
+	}
+}
+
+pub fn (mut pt PageTable) seal_page(pid int) bool {
+	if pid < 0 || pid >= pt.pages.len {
+		return false
+	}
+	if !pt.sealkv_enabled {
+		return false
+	}
+	if pt.pages[pid].state == .fp16_tail {
+		pt.pages[pid].state = .nvfp4_sealed
+		return true
+	}
+	return false
+}
+
+pub fn (mut pt PageTable) unseal_page(pid int) bool {
+	if pid < 0 || pid >= pt.pages.len {
+		return false
+	}
+	if pt.pages[pid].state == .nvfp4_sealed {
+		pt.pages[pid].state = .fp16_tail
+		return true
+	}
+	return false
+}
+
+pub fn (mut pt PageTable) create_snapshot(page_ids []int, num_toks int, gdn_slot int) int {
+	mut valid_pids := []int{cap: page_ids.len}
+	mut snap_h := u64(0)
+	for pid in page_ids {
+		if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+			continue
+		}
+		pt.pages[pid].ref_count++
+		snap_h = pt.pages[pid].phash
+		valid_pids << pid
+	}
+	id := pt.next_snap_id
+	pt.next_snap_id++
+	pt.snapshots[id] = Snapshot{
+		id:       id
+		page_ids: valid_pids
+		num_toks: num_toks
+		gdn_slot: gdn_slot
+		phash:    snap_h
+	}
+	pt.recurrent_tape.record(.ssm_tape, num_toks, []f32{})
+	return id
+}
+
+pub fn (mut pt PageTable) attach_snapshot(snap_id int) ![]int {
+	snap := pt.snapshots[snap_id] or { return error('unknown snapshot ${snap_id}') }
+	// Transactional pre-validation: verify every snapshot page is allocated before bumping ref_counts.
+	for pid in snap.page_ids {
+		if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+			return error('snapshot ${snap_id} references invalid or free page ${pid}')
+		}
+	}
+	for pid in snap.page_ids {
+		pt.pages[pid].ref_count++
+	}
+	return snap.page_ids.clone()
+}
+
+pub fn (mut pt PageTable) fork_sequence(snap_id int, new_seq_id int) ![]int {
+	snap := pt.snapshots[snap_id] or { return error('unknown snapshot ${snap_id}') }
+	// Transactional pre-validation: verify all referenced pages before mutating any state.
+	for pid in snap.page_ids {
+		if pid < 0 || pid >= pt.pages.len || pt.pages[pid].state == .free_page {
+			return error('snapshot ${snap_id} references invalid or free page ${pid}')
+		}
+	}
+	if !pt.cow_snapshots && pt.free_list.len < snap.page_ids.len {
+		return error('no free KV pages for non-CoW fork of snapshot ${snap_id} (need ${snap.page_ids.len}, have ${pt.free_list.len})')
+	}
+	mut out := []int{cap: snap.page_ids.len}
+	if pt.cow_snapshots {
+		for pid in snap.page_ids {
+			pt.pages[pid].ref_count++
+			out << pid
+		}
+	} else {
+		for i, src_pid in snap.page_ids {
+			new_pid := pt.alloc_page(i == 0) or {
+				for allocated in out {
+					pt.free_page(allocated)
+				}
+				return err
+			}
+			pt.pages[new_pid].state = pt.pages[src_pid].state
+			pt.pages[new_pid].phash = pt.pages[src_pid].phash
+			pt.pages[new_pid].tok_count = pt.pages[src_pid].tok_count
+			pt.pages[new_pid].data = pt.pages[src_pid].data.clone()
+			pt.pages[new_pid].seq_id = new_seq_id
+			out << new_pid
+		}
+	}
+	if old_pids := pt.seq_pages[new_seq_id] {
+		for pi, opid in old_pids {
+			if opid >= 0 && opid < pt.pages.len && pt.pages[opid].owner_count > 0 {
+				pt.pages[opid].owner_count--
+			}
+			pt.host_kv_owners.delete(host_kv_page_key(u64(new_seq_id), pi))
+		}
+	}
+	for pi, pid in out {
+		pt.pages[pid].owner_count++
+		pt.host_kv_owners[host_kv_page_key(u64(new_seq_id), pi)] = HostKvOwnerLoc{
+			seq_id:   new_seq_id
+			page_idx: pi
+			pid:      pid
+		}
+	}
+	pt.seq_pages[new_seq_id] = out.clone()
+	pt.seq_lens[new_seq_id] = snap.num_toks
+	pt.seq_hashes[new_seq_id] = snap.phash
+	return out
+}
+
+pub fn (mut pt PageTable) mark_disk_synced(pid int) {
+	if pid >= 0 && pid < pt.pages.len {
+		if !pt.pages[pid].disk_synced {
+			pt.disk_synced_queue << pid
+		}
+		pt.pages[pid].disk_synced = true
+	}
+}
+
+pub fn (mut pt PageTable) reclaim_disk_synced() ?int {
+	if !pt.xpool_reclaim {
+		return none
+	}
+	for pt.disk_synced_head < pt.disk_synced_queue.len {
+		pid := pt.disk_synced_queue[pt.disk_synced_head]
+		pt.disk_synced_head++
+		if pid < 0 || pid >= pt.pages.len {
+			continue
+		}
+		if pt.pages[pid].disk_synced && pt.pages[pid].ref_count == 0
+			&& pt.pages[pid].state != .free_page {
+			pt.reset_page_to_free(pid)
+			if pt.disk_synced_head >= pt.disk_synced_queue.len {
+				pt.disk_synced_queue.clear()
+				pt.disk_synced_head = 0
+			} else if pt.disk_synced_head > 1024 && pt.disk_synced_head * 2 >= pt.disk_synced_queue.len {
+				pt.disk_synced_queue = pt.disk_synced_queue[pt.disk_synced_head..].clone()
+				pt.disk_synced_head = 0
+			}
+			return pid
+		}
+	}
+	pt.disk_synced_queue.clear()
+	pt.disk_synced_head = 0
+	return none
+}
+
+pub fn (mut pt PageTable) extend_cow_tail(seq_pages []int, is_sink bool) ![]int {
+	mut out := seq_pages.clone()
+	if out.len > 0 {
+		last := out[out.len - 1]
+		if pt.pages[last].ref_count > 1 && pt.pages[last].tok_count < pt.page_size {
+			// Copy-on-write split for shared partial tail page
+			new_pid := pt.alloc_page(is_sink)!
+			pt.pages[last].ref_count--
+			pt.pages[new_pid].phash = pt.pages[last].phash
+			pt.pages[new_pid].tok_count = pt.pages[last].tok_count
+			pt.pages[new_pid].data = pt.pages[last].data.clone()
+			out[out.len - 1] = new_pid
+			return out
+		}
+	}
+	out << pt.alloc_page(is_sink)!
+	return out
+}
+
+pub fn (mut pt PageTable) release_snapshot(snap_id int) {
+	snap := pt.snapshots[snap_id] or { return }
+	for pid in snap.page_ids {
+		if pid >= 0 && pid < pt.pages.len && pt.pages[pid].ref_count > 0 {
+			pt.pages[pid].ref_count--
+			if pt.pages[pid].ref_count == 0 {
+				pt.reset_page_to_free(pid)
+			}
+		}
+	}
+	pt.snapshots.delete(snap_id)
+}
+
+pub fn (mut pt PageTable) free_sequence(seq_id int) {
+	pids := pt.seq_pages[seq_id] or { return }
+	for pi, pid in pids {
+		if pid >= 0 && pid < pt.pages.len && pt.pages[pid].owner_count > 0 {
+			pt.pages[pid].owner_count--
+		}
+		pt.host_kv_owners.delete(host_kv_page_key(u64(seq_id), pi))
+		pt.free_page(pid)
+	}
+	pt.seq_pages.delete(seq_id)
+	pt.seq_lens.delete(seq_id)
+	pt.seq_hashes.delete(seq_id)
+}
+
+pub fn (mut pt PageTable) append_tokens_kv(seq_id int, tokens []u32) ![]int {
+	if pt.page_size <= 0 {
+		return error('invalid page_size ${pt.page_size}')
+	}
+	if tokens.len == 0 {
+		return pt.seq_pages[seq_id] or { []int{} }
+	}
+	orig_pids := (pt.seq_pages[seq_id] or { []int{} }).clone()
+	mut pids := orig_pids.clone()
+	mut seq_len := pt.seq_lens[seq_id] or { 0 }
+	mut h := pt.seq_hashes[seq_id] or { u64(0) }
+
+	// Transactional pre-check: compute exact page allocations required before mutating state.
+	mut cur_tail_free := 0
+	mut need_cow := 0
+	if pids.len > 0 {
+		last := pids[pids.len - 1]
+		rem := pt.page_size - pt.pages[last].tok_count
+		if rem > 0 {
+			cur_tail_free = rem
+			if pt.pages[last].ref_count > 1 {
+				need_cow = 1
+			}
+		}
+	}
+	extra_toks := if tokens.len > cur_tail_free { tokens.len - cur_tail_free } else { 0 }
+	new_pages := if extra_toks > 0 { (extra_toks + pt.page_size - 1) / pt.page_size } else { 0 }
+	total_allocs := need_cow + new_pages
+	if total_allocs > pt.free_list.len {
+		return error('no free KV pages (need ${total_allocs}, have ${pt.free_list.len})')
+	}
+
+	for tok in tokens {
+		h = chain_token_hash(h, tok)
+		need_new_page := pids.len == 0 || pt.pages[pids[pids.len - 1]].tok_count >= pt.page_size
+		if need_new_page {
+			is_sink := pids.len == 0
+			pids = pt.extend_cow_tail(pids, is_sink)!
+			tail_pid := pids[pids.len - 1]
+			pt.pages[tail_pid].seq_id = seq_id
+		} else {
+			last := pids[pids.len - 1]
+			if pt.pages[last].ref_count > 1 {
+				// CoW split before mutating shared tail page
+				new_pid := pt.alloc_page(pids.len == 1)!
+				pt.pages[last].ref_count--
+				pt.pages[new_pid].phash = pt.pages[last].phash
+				pt.pages[new_pid].tok_count = pt.pages[last].tok_count
+				pt.pages[new_pid].data = pt.pages[last].data.clone()
+				pt.pages[new_pid].seq_id = seq_id
+				pids[pids.len - 1] = new_pid
+			}
+		}
+		tail_pid := pids[pids.len - 1]
+		pt.access_tick++
+		pt.pages[tail_pid].tok_count++
+		pt.pages[tail_pid].phash = h
+		pt.pages[tail_pid].last_access = pt.access_tick
+		// Record deterministic 4-byte token footprint in CPU payload for XPool/DiskTier roundtrips
+		pt.pages[tail_pid].data << u8(tok & 0xff)
+		pt.pages[tail_pid].data << u8((tok >> 8) & 0xff)
+		pt.pages[tail_pid].data << u8((tok >> 16) & 0xff)
+		pt.pages[tail_pid].data << u8((tok >> 24) & 0xff)
+		seq_len++
+	}
+	pt.apply_sealkv_window(pids)
+	for pi, opid in orig_pids {
+		if pi >= pids.len || pids[pi] != opid {
+			if opid >= 0 && opid < pt.pages.len && pt.pages[opid].owner_count > 0 {
+				pt.pages[opid].owner_count--
+			}
+		}
+	}
+	for pi, pid in pids {
+		if pi >= orig_pids.len || orig_pids[pi] != pid {
+			pt.pages[pid].owner_count++
+		}
+		pt.host_kv_owners[host_kv_page_key(u64(seq_id), pi)] = HostKvOwnerLoc{
+			seq_id:   seq_id
+			page_idx: pi
+			pid:      pid
+		}
+	}
+	pt.seq_pages[seq_id] = pids.clone()
+	pt.seq_lens[seq_id] = seq_len
+	pt.seq_hashes[seq_id] = h
+	pt.photon_hier.advance(tokens.len)
+	if pt.host_kv_pool.resident_budget_pages > 0 {
+		for pi, pid in pids {
+			_, evicted := pt.host_kv_pool.touch_hot_slot(u64(seq_id), pi)
+			if ev_key := evicted {
+				mut offloaded := false
+				if loc := pt.host_kv_owners[ev_key] {
+					if loc.pid >= 0 && loc.pid < pt.pages.len && pt.pages[loc.pid].data.len > 0 {
+						if _ := pt.host_kv_pool.put_page(u64(loc.seq_id), loc.page_idx,
+							pt.pages[loc.pid].data)
+						{
+							pt.pages[loc.pid].offloaded_to_ram = true
+						}
+						offloaded = true
+					}
+				}
+				if !offloaded && pid >= 0 && pid < pt.pages.len && pt.pages[pid].data.len > 0 {
+					pt.host_kv_pool.put_page(u64(seq_id), pi, pt.pages[pid].data) or {}
+				}
+			}
+		}
+	}
+	return pids
+}
+
+fn (mut pt PageTable) apply_sealkv_window(pids []int) {
+	if !pt.sealkv_enabled || pids.len == 0 {
+		return
+	}
+	tail_start := if pids.len > pt.sealkv_tail_pages { pids.len - pt.sealkv_tail_pages } else { 0 }
+	for i, pid in pids {
+		if pid < 0 || pid >= pt.pages.len {
+			continue
+		}
+		if i == 0 {
+			pt.pages[pid].state = .fp16_sink
+		} else if i >= tail_start {
+			pt.unseal_page(pid)
+		} else if pt.pages[pid].tok_count >= pt.page_size {
+			pt.seal_page(pid)
+		}
+	}
+}
+
+pub fn (mut pt PageTable) rewind(seq_id int, num_tokens int) !int {
+	if pt.page_size <= 0 {
+		return error('invalid page_size ${pt.page_size}')
+	}
+	if num_tokens < 0 {
+		return error('rewind num_tokens must be >= 0, got ${num_tokens}')
+	}
+	cur_len := pt.seq_lens[seq_id] or { return error('unknown sequence ${seq_id}') }
+	if num_tokens > cur_len {
+		return error('cannot rewind ${num_tokens} tokens from seq_len ${cur_len}')
+	}
+	if num_tokens == 0 {
+		return cur_len
+	}
+	mut pids := (pt.seq_pages[seq_id] or { []int{} }).clone()
+	new_len := cur_len - num_tokens
+	new_num_pages := if new_len == 0 { 0 } else { (new_len + pt.page_size - 1) / pt.page_size }
+
+	// Transactional CoW: allocate replacement tail page BEFORE freeing trailing pages.
+	mut cow_new_pid := -1
+	mut cow_tail_idx := -1
+	if new_num_pages > 0 {
+		tail_idx := new_num_pages - 1
+		tail_pid := pids[tail_idx]
+		if pt.pages[tail_pid].ref_count > 1 {
+			cow_new_pid = pt.alloc_page(tail_idx == 0)!
+			cow_tail_idx = tail_idx
+		}
+	}
+
+	for pids.len > new_num_pages {
+		drop_pi := pids.len - 1
+		drop_pid := pids.pop()
+		if drop_pid >= 0 && drop_pid < pt.pages.len && pt.pages[drop_pid].owner_count > 0 {
+			pt.pages[drop_pid].owner_count--
+		}
+		pt.host_kv_owners.delete(host_kv_page_key(u64(seq_id), drop_pi))
+		pt.free_page(drop_pid)
+	}
+	if new_num_pages > 0 {
+		tail_idx := new_num_pages - 1
+		mut tail_pid := pids[tail_idx]
+		rem := new_len % pt.page_size
+		tail_toks := if rem == 0 { pt.page_size } else { rem }
+		if cow_new_pid >= 0 && cow_tail_idx == tail_idx {
+			if pt.pages[tail_pid].owner_count > 0 {
+				pt.pages[tail_pid].owner_count--
+			}
+			pt.pages[tail_pid].ref_count--
+			pt.pages[cow_new_pid].owner_count++
+			need_bytes := tail_toks * 4
+			src_data := pt.pages[tail_pid].data
+			pt.pages[cow_new_pid].data = if src_data.len >= need_bytes {
+				src_data[..need_bytes].clone()
+			} else {
+				src_data.clone()
+			}
+			pt.pages[cow_new_pid].seq_id = seq_id
+			pt.pages[cow_new_pid].phash = pt.pages[tail_pid].phash
+			pids[tail_idx] = cow_new_pid
+			pt.host_kv_owners[host_kv_page_key(u64(seq_id), tail_idx)] = HostKvOwnerLoc{
+				seq_id:   seq_id
+				page_idx: tail_idx
+				pid:      cow_new_pid
+			}
+			tail_pid = cow_new_pid
+		} else {
+			need_bytes := tail_toks * 4
+			if pt.pages[tail_pid].data.len > need_bytes {
+				pt.pages[tail_pid].data = pt.pages[tail_pid].data[..need_bytes].clone()
+			}
+		}
+		pt.pages[tail_pid].tok_count = tail_toks
+		if tail_idx > 0 {
+			pt.unseal_page(tail_pid)
+		}
+		mut base_h := if tail_idx > 0 { pt.pages[pids[tail_idx - 1]].phash } else { u64(0) }
+		tail_data := pt.pages[tail_pid].data
+		n_hash := if tail_toks < tail_data.len / 4 { tail_toks } else { tail_data.len / 4 }
+		for ti := 0; ti < n_hash; ti++ {
+			off := ti * 4
+			tok := u32(tail_data[off]) | (u32(tail_data[off + 1]) << 8) | (u32(tail_data[off + 2]) << 16) | (u32(tail_data[off + 3]) << 24)
+			base_h = chain_token_hash(base_h, tok)
+		}
+		pt.pages[tail_pid].phash = base_h
+		pt.seq_hashes[seq_id] = base_h
+	} else {
+		pt.seq_hashes[seq_id] = 0
+	}
+	pt.apply_sealkv_window(pids)
+	pt.seq_pages[seq_id] = pids
+	pt.seq_lens[seq_id] = new_len
+	if seq_id >= 0 {
+		pt.branch_wb.cancel_fence(u64(seq_id))
+	}
+	pt.photon_hier.rewind(num_tokens)
+	_ = pt.recurrent_tape.rewind_to(new_len)
+	return new_len
+}

@@ -1,6 +1,15 @@
 #include "gr_mix_common.cuh"
+#include "../common/es_pdl.cuh"
 
 namespace {
+
+constexpr float GR_LOG2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float gr_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 __global__ void gr_norm_streams_to_f16_kernel(
     const float* __restrict__ streams_f32,
@@ -8,8 +17,10 @@ __global__ void gr_norm_streams_to_f16_kernel(
     half* __restrict__ norm_s_f16,
     int32_t hidden_dim,
     int32_t hc_mult,
+    float inv_hidden,
     float rms_eps)
 {
+    es_internal::es_pdl_wait();
     __shared__ float sh_warps[32];
     int h = (int)blockIdx.x;
     int r = (int)blockIdx.y;
@@ -24,7 +35,6 @@ __global__ void gr_norm_streams_to_f16_kernel(
     half* dst_ptr = dst_base + offset;
 
     bool vec4_s = ((hidden_dim & 3) == 0) && ((reinterpret_cast<uintptr_t>(s_ptr) & 15) == 0);
-    gr_pdl_wait();
     float sq = 0.0f;
     if (vec4_s) {
         const float4* s4 = reinterpret_cast<const float4*>(s_ptr);
@@ -40,7 +50,7 @@ __global__ void gr_norm_streams_to_f16_kernel(
         }
     }
     float total_sq = gr_block_sum(sq, sh_warps, num_warps);
-    float rmr = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
+    float rmr = rsqrtf(fmaf(total_sq, inv_hidden, rms_eps));
 
     bool vec8_ok = ((hidden_dim & 7) == 0) &&
                    ((reinterpret_cast<uintptr_t>(s_ptr) & 15) == 0) &&
@@ -100,13 +110,13 @@ __global__ __launch_bounds__(128) void gr_mix_down_splitk_f16_kernel(
     float inv_hc,
     GrStaticBufs bufs)
 {
+    es_internal::es_pdl_wait();
     int warp = (int)(threadIdx.x >> 5);
     int lane = (int)(threadIdx.x & 31);
     int num_warps = (int)(blockDim.x >> 5);
     int j = (int)blockIdx.x * num_warps + warp;
     int sk = (int)blockIdx.y;
     int r = (int)blockIdx.z;
-    gr_pdl_wait();
     if (j < total_m) {
         const half* s_row = bufs.norm_s_f16 + (int64_t)r * k_dim;
         const half* w_row = (j < lowrank)
@@ -176,12 +186,23 @@ __global__ __launch_bounds__(128) void gr_mix_down_splitk_f16_kernel(
         if (lane == 0) {
             int64_t row_part_off = (int64_t)r * GR_DECODE_SPLIT_K * total_m;
             bufs.down_partials[row_part_off + (int64_t)sk * total_m + j] = f_acc;
-            __threadfence();
             int done_idx = r * total_m + j;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            int old_done;
+            asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], %2;\n"
+                         : "=r"(old_done)
+                         : "l"(&bufs.splitk_done[done_idx]), "r"(1)
+                         : "memory");
+            int done = old_done + 1;
+#else
+            __threadfence();
             int done = atomicAdd(&bufs.splitk_done[done_idx], 1) + 1;
+#endif
             if (done == GR_DECODE_SPLIT_K) {
                 atomicExch(&bufs.splitk_done[done_idx], 0);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 700
                 __threadfence();
+#endif
                 float dot = 0.0f;
                 #pragma unroll
                 for (int s = 0; s < GR_DECODE_SPLIT_K; ++s) {
@@ -189,11 +210,11 @@ __global__ __launch_bounds__(128) void gr_mix_down_splitk_f16_kernel(
                 }
                 float scaled = dot * inv_hc;
                 if (j < lowrank) {
-                    float t_val = scaled / (1.0f + expf(-scaled));
+                    float t_val = __fdividef(scaled, 1.0f + gr_ex2_approx(-scaled * GR_LOG2E));
                     bufs.t_f16[(int64_t)r * lowrank + j] = __float2half_rn(t_val);
                     if (t_out) t_out[(int64_t)r * lowrank + j] = t_val;
                 } else if (post_out) {
-                    post_out[(int64_t)r * hc_mult + (j - lowrank)] = 2.0f / (1.0f + expf(-scaled));
+                    post_out[(int64_t)r * hc_mult + (j - lowrank)] = __fdividef(2.0f, 1.0f + gr_ex2_approx(-scaled * GR_LOG2E));
                 }
             }
         }
@@ -207,15 +228,15 @@ __global__ __launch_bounds__(64) void gr_mix_up_decode_f16_kernel(
     int32_t hidden_dim,
     int32_t hc_mult,
     int32_t lowrank,
+    float inv_hc,
     GrStaticBufs bufs)
 {
+    es_internal::es_pdl_wait();
     __shared__ alignas(16) half sh_t[GR_DECODE_MAX_M];
-    __shared__ alignas(16) half sh_out[8];
 
     int tid = (int)threadIdx.x;
     int r = (int)blockIdx.y;
     const half* t_src = bufs.t_f16 + (int64_t)r * lowrank;
-    gr_pdl_wait();
 
     if (((lowrank & 7) == 0) && ((reinterpret_cast<uintptr_t>(t_src) & 15) == 0)) {
         int lr8 = lowrank >> 3;
@@ -327,25 +348,37 @@ __global__ __launch_bounds__(64) void gr_mix_up_decode_f16_kernel(
         }
         g_acc = gr_subwarp8_sum(g_acc);
         if (valid_d && slane == 0) {
-            float gate = 1.0f / (1.0f + expf(-g_acc));
+            float gate = __fdividef(1.0f, 1.0f + gr_ex2_approx(-g_acc * GR_LOG2E));
             float normed = __half2float(norm_s_row[(int64_t)h * hidden_dim + d]);
             mixed_sum = fmaf(gate, normed, mixed_sum);
         }
     }
 
+    // 1-sync epilogue: pack 4 sub-warp outputs per warp via warp shuffle (no sh_out, no 2nd __syncthreads).
+    uint16_t out_bits = 0;
     if (valid_d && slane == 0) {
-        sh_out[subwarp] = __float2half_rn(mixed_sum / (float)hc_mult);
+        half h_val = __float2half_rn(mixed_sum * inv_hc);
+        out_bits = *reinterpret_cast<const uint16_t*>(&h_val);
     }
-    __syncthreads();
+    uint32_t v0 = __shfl_sync(0xFFFFFFFFu, (uint32_t)out_bits, 0);
+    uint32_t v1 = __shfl_sync(0xFFFFFFFFu, (uint32_t)out_bits, 8);
+    uint32_t v2 = __shfl_sync(0xFFFFFFFFu, (uint32_t)out_bits, 16);
+    uint32_t v3 = __shfl_sync(0xFFFFFFFFu, (uint32_t)out_bits, 24);
 
-    int d_base = (int)blockIdx.x * 8;
-    half* dst_ptr = mixed_f16 + (int64_t)r * hidden_dim + d_base;
-    if (d_base + 8 <= hidden_dim && ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0)) {
-        if (tid == 0) {
-            *reinterpret_cast<uint4*>(dst_ptr) = *reinterpret_cast<const uint4*>(sh_out);
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int d_warp = (int)blockIdx.x * 8 + warp * 4;
+    half* dst_warp = mixed_f16 + (int64_t)r * hidden_dim + d_warp;
+    if (d_warp + 4 <= hidden_dim && ((reinterpret_cast<uintptr_t>(dst_warp) & 7) == 0)) {
+        if (lane == 0) {
+            uint2 packed;
+            packed.x = v0 | (v1 << 16);
+            packed.y = v2 | (v3 << 16);
+            *reinterpret_cast<uint2*>(dst_warp) = packed;
         }
-    } else if (tid < 8 && d_base + tid < hidden_dim) {
-        dst_ptr[tid] = sh_out[tid];
+    } else if (valid_d && slane == 0) {
+        half h_val = *reinterpret_cast<const half*>(&out_bits);
+        mixed_f16[(int64_t)r * hidden_dim + d] = h_val;
     }
     gr_pdl_trigger();
 }
@@ -359,7 +392,8 @@ es_status_t gr_launch_norm_streams_to_f16(
 {
     dim3 norm_grid((unsigned)hc_mult, (unsigned)rows, 1);
     gr_norm_streams_to_f16_kernel<<<norm_grid, 256, 0, stream>>>(
-        streams_f32, (const half*)hc_norm_w, norm_s_f16, hidden_dim, hc_mult, rms_eps);
+        streams_f32, (const half*)hc_norm_w, norm_s_f16, hidden_dim, hc_mult,
+        1.0f / (float)hidden_dim, rms_eps);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
@@ -371,13 +405,15 @@ es_status_t gr_launch_decode_fast_path(
 {
     int32_t total_m = lowrank + (inject_w && post_out ? hc_mult : 0);
     int32_t k_hc = hc_mult * hidden_dim;
+    float inv_hidden = 1.0f / (float)hidden_dim;
+    float inv_hc = 1.0f / (float)hc_mult;
     GrStaticBufs bufs = get_gr_static_bufs();
 
     // Step A: Normalize streams into static norm_s_f16 arena.
     dim3 norm_grid((unsigned)hc_mult, (unsigned)rows, 1);
     if (launch_kernel_pdl(
             gr_norm_streams_to_f16_kernel, norm_grid, dim3(256), 0, cu_stream,
-            streams_f32, (const half*)hc_norm_w, bufs.norm_s_f16, hidden_dim, hc_mult, rms_eps) != cudaSuccess) {
+            streams_f32, (const half*)hc_norm_w, bufs.norm_s_f16, hidden_dim, hc_mult, inv_hidden, rms_eps) != cudaSuccess) {
         return ES_ERR_CUDA;
     }
 
@@ -386,7 +422,7 @@ es_status_t gr_launch_decode_fast_path(
     if (launch_kernel_pdl(
             gr_mix_down_splitk_f16_kernel, splitk_grid, dim3(128), 0, cu_stream,
             (const half*)down_w, (const half*)inject_w, post_out, t_out,
-            k_hc, hc_mult, lowrank, total_m, 1.0f / (float)hc_mult, bufs) != cudaSuccess) {
+            k_hc, hc_mult, lowrank, total_m, inv_hc, bufs) != cudaSuccess) {
         return ES_ERR_CUDA;
     }
 
@@ -394,6 +430,6 @@ es_status_t gr_launch_decode_fast_path(
     dim3 up_grid((unsigned)((hidden_dim + 7) / 8), (unsigned)rows, 1);
     return launch_kernel_pdl(
                gr_mix_up_decode_f16_kernel, up_grid, dim3(64), 0, cu_stream,
-               (const half*)up_w, (half*)mixed_f16, hidden_dim, hc_mult, lowrank, bufs) == cudaSuccess
+               (const half*)up_w, (half*)mixed_f16, hidden_dim, hc_mult, lowrank, inv_hc, bufs) == cudaSuccess
                ? ES_OK : ES_ERR_CUDA;
 }

@@ -224,31 +224,85 @@ fn translate_dsml(raw string) (string, int) {
 	return out, calls
 }
 
+fn replace_mistral_think_tags(s string) string {
+	return s.replace('[THINK]', '<think>').replace('[/THINK]', '</think>')
+}
+
 fn translate_mistral(raw string) (string, int) {
-	mut out := raw.replace('[THINK]', '<think>').replace('[/THINK]', '</think>')
+	if !raw.contains('[TOOL_CALLS]') {
+		return replace_mistral_think_tags(raw), 0
+	}
+	mut sb := strings.new_builder(raw.len + 64)
 	mut calls := 0
-	if idx := out.index('[TOOL_CALLS]') {
-		prefix := out[..idx]
-		rest := out[idx + '[TOOL_CALLS]'.len..].trim_space()
-		mut sb := strings.new_builder(out.len + 64)
-		sb.write_string(prefix)
-		if decoded := json2.decode[json2.Any](rest) {
-			if decoded is []json2.Any {
-				for item in decoded {
-					m := item.as_map()
-					name := (m['name'] or { json2.Any('') }).str()
-					args_any := m['arguments'] or { json2.Any(map[string]json2.Any{}) }
-					args_str := if args_any is string { args_any } else { args_any.str() }
-					if name.len > 0 {
-						sb.write_string(wire_build_tool_call_tag(name, args_str))
-						calls++
+	mut pos := 0
+	for pos < raw.len {
+		idx := raw.index_after('[TOOL_CALLS]', pos) or {
+			sb.write_string(replace_mistral_think_tags(raw[pos..]))
+			break
+		}
+		sb.write_string(replace_mistral_think_tags(raw[pos..idx]))
+		after_tag := idx + '[TOOL_CALLS]'.len
+		mut ws_end := after_tag
+		for ws_end < raw.len && raw[ws_end] in [` `, `\t`, `\r`, `\n`] {
+			ws_end++
+		}
+		if ws_end < raw.len && raw[ws_end] == `[` {
+			arr_end, ok := skip_json_value_end(raw, ws_end, raw.len)
+			if ok {
+				if decoded := json2.decode[json2.Any](raw[ws_end..arr_end]) {
+					if decoded is []json2.Any {
+						for item in decoded {
+							m := item.as_map()
+							name := (m['name'] or { json2.Any('') }).str()
+							args_any := m['arguments'] or { json2.Any(map[string]json2.Any{}) }
+							args_str := if args_any is string { args_any } else { args_any.json_str() }
+							if name.len > 0 {
+								sb.write_string(wire_build_tool_call_tag(name, args_str))
+								calls++
+							}
+						}
+						pos = arr_end
+						continue
 					}
 				}
-				return sb.str(), calls
+				sb.write_string(raw[idx..arr_end])
+				pos = arr_end
+				continue
 			}
+			sb.write_string(raw[idx..])
+			break
 		}
+		args_idx := raw.index_after('[ARGS]', ws_end) or {
+			sb.write_string(raw[idx..after_tag])
+			pos = after_tag
+			continue
+		}
+		next_tc := raw.index_after('[TOOL_CALLS]', ws_end) or { -1 }
+		if next_tc >= 0 && next_tc < args_idx {
+			sb.write_string(raw[idx..after_tag])
+			pos = after_tag
+			continue
+		}
+		name := extract_mistral_v15_name(raw[ws_end..args_idx])
+		mut json_start := args_idx + '[ARGS]'.len
+		for json_start < raw.len && raw[json_start] in [` `, `\t`, `\r`, `\n`] {
+			json_start++
+		}
+		if name.len > 0 && json_start < raw.len && raw[json_start] == `{` {
+			json_end, ok := skip_json_value_end(raw, json_start, raw.len)
+			if ok {
+				sb.write_string(wire_build_tool_call_tag(name, raw[json_start..json_end]))
+				calls++
+				pos = json_end
+				continue
+			}
+			sb.write_string(raw[idx..])
+			break
+		}
+		sb.write_string(raw[idx..after_tag])
+		pos = after_tag
 	}
-	return out, calls
+	return sb.str(), calls
 }
 
 fn has_gemma_call_opener(raw string) bool {

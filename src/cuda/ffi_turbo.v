@@ -1,7 +1,7 @@
 module cuda
 
 #flag -I @VMODROOT/kernels/include
-#include "es_kernels.h"
+#include <es_kernels.h>
 
 $if !cuda ? {
 	#flag @VMODROOT/kernels/cuda/es_turbo_stub.c

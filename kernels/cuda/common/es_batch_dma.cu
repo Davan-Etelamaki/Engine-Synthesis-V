@@ -81,10 +81,12 @@ extern "C" int es_memcpy_batch_async(
 
             void** batch_dsts = dsts;
             const void** batch_srcs = srcs;
-            const size_t* batch_sizes = reinterpret_cast<const size_t*>(sizes);
+            constexpr int kStackBatchCap = 64;
+            size_t stack_sizes[kStackBatchCap];
             std::vector<void*> filt_dsts;
             std::vector<const void*> filt_srcs;
             std::vector<size_t> filt_sizes;
+            const size_t* batch_sizes = nullptr;
             if (needs_filter) {
                 filt_dsts.reserve((size_t)valid_count);
                 filt_srcs.reserve((size_t)valid_count);
@@ -93,10 +95,21 @@ extern "C" int es_memcpy_batch_async(
                     if (sizes[i] == 0ULL || dsts[i] == nullptr || srcs[i] == nullptr) continue;
                     filt_dsts.push_back(dsts[i]);
                     filt_srcs.push_back(srcs[i]);
-                    filt_sizes.push_back((size_t)sizes[i]);
+                    filt_sizes.push_back(static_cast<size_t>(sizes[i]));
                 }
                 batch_dsts = filt_dsts.data();
                 batch_srcs = filt_srcs.data();
+                batch_sizes = filt_sizes.data();
+            } else if (count <= kStackBatchCap) {
+                for (int i = 0; i < count; ++i) {
+                    stack_sizes[i] = static_cast<size_t>(sizes[i]);
+                }
+                batch_sizes = stack_sizes;
+            } else {
+                filt_sizes.reserve((size_t)count);
+                for (int i = 0; i < count; ++i) {
+                    filt_sizes.push_back(static_cast<size_t>(sizes[i]));
+                }
                 batch_sizes = filt_sizes.data();
             }
 

@@ -49,6 +49,41 @@ void exl3_gemv_fast_kernel(
     float acc0[ROWS] = {};
     float acc1[ROWS] = {};
 
+    // Prefetch first 2 K-tiles of static read-only weights before PDL wait so
+    // initial DRAM latency overlaps with the upstream kernel's epilogue (0 data
+    // hazard: weights are immutable; activations X are only read after PDL wait).
+    const size_t slice_stride = (size_t)ntiles * TILE_U32;
+    const int first_chunk_len = (k_end - k_start > CHUNK_K) ? CHUNK_K : (k_end - k_start);
+    const int first_my_kt = ((first_chunk_len >> 4) - warp + WK - 1) / WK;
+    const bool has_first_tile = (k_start < k_end) && (first_my_kt > 0);
+    const uint32_t* first_bp = B32 + ((size_t)((k_start >> 4) + warp) * ntiles + nt) * TILE_U32 + lane;
+    uint32_t pre_w0 = 0u;
+    [[maybe_unused]] uint32_t pre_w0_d1 = 0u;
+    [[maybe_unused]] uint32_t pre_w1 = 0u;
+    if (has_first_tile) {
+        if constexpr (bits <= 4) {
+            if constexpr (TILE_U32 < 32) {
+                pre_w0 = (lane < TILE_U32) ? __ldcs(first_bp) : 0u;
+                if (first_my_kt > 1) {
+                    pre_w0_d1 = (lane < TILE_U32) ? __ldcs(first_bp + (size_t)WK * slice_stride) : 0u;
+                }
+            } else {
+                pre_w0 = __ldcs(first_bp);
+                if (first_my_kt > 1) {
+                    pre_w0_d1 = __ldcs(first_bp + (size_t)WK * slice_stride);
+                }
+            }
+        } else if constexpr (bits == 5) {
+            const uint32_t* tp0 = first_bp - lane;
+            pre_w0 = __ldcs(tp0 + lane);
+            pre_w1 = (lane < 8) ? __ldcs(tp0 + 32 + lane) : 0u;
+        } else {
+            const uint32_t* tp0 = first_bp - lane;
+            pre_w0 = __ldcs(tp0 + lane);
+            pre_w1 = (lane + 32 < TILE_U32) ? __ldcs(tp0 + lane + 32) : 0u;
+        }
+    }
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     cudaGridDependencySynchronize();
 #endif
@@ -91,7 +126,6 @@ void exl3_gemv_fast_kernel(
         const int kt_base = k0 >> 4;
         const int chunk_kt = chunk_len >> 4;
         const int my_kt = (chunk_kt - warp + WK - 1) / WK;
-        const size_t slice_stride = (size_t)ntiles * TILE_U32;
         const uint32_t* bp = B32 + ((size_t)(kt_base + warp) * ntiles + nt) * TILE_U32 + lane;
 
         if constexpr (bits <= 4) {
@@ -105,7 +139,13 @@ void exl3_gemv_fast_kernel(
             uint32_t pf[PF];
             #pragma unroll
             for (int d = 0; d < PF; ++d) {
-                if (d < my_kt) pf[d] = ld_b(d);
+                if (d == 0 && k0 == k_start && my_kt > 0) {
+                    pf[0] = pre_w0;
+                } else if (d == 1 && k0 == k_start && my_kt > 1) {
+                    pf[1] = pre_w0_d1;
+                } else if (d < my_kt) {
+                    pf[d] = ld_b(d);
+                }
             }
             const half2 hzero = __half2half2(__ushort_as_half(0));
             [[maybe_unused]] half2 hacc0[ROWS], hacc1[ROWS];
@@ -159,37 +199,40 @@ void exl3_gemv_fast_kernel(
                 }
             }
         } else if constexpr (bits == 5) {
-            constexpr int PF5 = 2;
-            auto ld_b5 = [&](int step, uint32_t& lo, uint32_t& hi) {
-                const uint32_t* tp = bp + (size_t)step * WK * slice_stride - lane;
-                lo = __ldcs(tp + lane);
-                hi = (lane < 8) ? __ldcs(tp + 32 + lane) : 0u;
-            };
-            uint32_t pf_lo[PF5], pf_hi[PF5];
-            #pragma unroll
-            for (int d = 0; d < PF5; ++d) {
-                if (d < my_kt) ld_b5(d, pf_lo[d], pf_hi[d]);
-            }
-            const half2 hzero = __half2half2(__ushort_as_half(0));
-            [[maybe_unused]] half2 hacc0[ROWS], hacc1[ROWS];
-            if constexpr (!FP32ACC) {
-                #pragma unroll
-                for (int r = 0; r < ROWS; ++r) {
-                    hacc0[r] = hzero;
-                    hacc1[r] = hzero;
+            if (my_kt > 0) {
+                uint32_t cur_lo, cur_hi;
+                if (k0 == k_start) {
+                    cur_lo = pre_w0;
+                    cur_hi = pre_w1;
+                } else {
+                    const uint32_t* tp0 = bp - lane;
+                    cur_lo = __ldcs(tp0 + lane);
+                    cur_hi = (lane < 8) ? __ldcs(tp0 + 32 + lane) : 0u;
                 }
-            }
-            for (int ib = 0; ib < my_kt; ib += PF5) {
-                #pragma unroll
-                for (int d = 0; d < PF5; ++d) {
-                    int i = ib + d;
-                    if (i >= my_kt) break;
-                    uint32_t wl = pf_lo[d];
-                    uint32_t wh = pf_hi[d];
-                    if (i + PF5 < my_kt) ld_b5(i + PF5, pf_lo[d], pf_hi[d]);
-                    int tk = warp + i * WK;
+                const half2 hzero = __half2half2(__ushort_as_half(0));
+                [[maybe_unused]] half2 hacc0[ROWS], hacc1[ROWS];
+                if constexpr (!FP32ACC) {
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        hacc0[r] = hzero;
+                        hacc1[r] = hzero;
+                    }
+                }
+                #pragma unroll 1
+                for (int i = 0; i < my_kt; ++i) {
+                    uint32_t nxt_lo = 0u, nxt_hi = 0u;
+                    if (i + 1 < my_kt) {
+                        const uint32_t* tpn = bp + (size_t)(i + 1) * WK * slice_stride - lane;
+                        nxt_lo = __ldcs(tpn + lane);
+                        if (lane < 8) {
+                            nxt_hi = __ldcs(tpn + 32 + lane);
+                        }
+                    }
                     half2 f0[2], f1[2];
-                    es_dq5_shfl<cb>(wl, wh, lane, f0, f1);
+                    es_dq5_shfl<cb>(cur_lo, cur_hi, lane, f0, f1);
+                    cur_lo = nxt_lo;
+                    cur_hi = nxt_hi;
+                    int tk = warp + i * WK;
                     #pragma unroll
                     for (int r = 0; r < ROWS; ++r) {
                         if (ROWS == 1 || r < rows) {
@@ -207,26 +250,34 @@ void exl3_gemv_fast_kernel(
                             }
                         }
                     }
-                }
-                if constexpr (!FP32ACC) {
-                    #pragma unroll
-                    for (int r = 0; r < ROWS; ++r) {
-                        if (ROWS == 1 || r < rows) {
-                            float2 fz0 = __half22float2(hacc0[r]);
-                            float2 fz1 = __half22float2(hacc1[r]);
-                            acc0[r] += fz0.x + fz0.y;
-                            acc1[r] += fz1.x + fz1.y;
-                            hacc0[r] = hzero;
-                            hacc1[r] = hzero;
+                    if constexpr (!FP32ACC) {
+                        if (((i + 1) & (PF - 1)) == 0 || i + 1 == my_kt) {
+                            #pragma unroll
+                            for (int r = 0; r < ROWS; ++r) {
+                                if (ROWS == 1 || r < rows) {
+                                    float2 fz0 = __half22float2(hacc0[r]);
+                                    float2 fz1 = __half22float2(hacc1[r]);
+                                    acc0[r] += fz0.x + fz0.y;
+                                    acc1[r] += fz1.x + fz1.y;
+                                    hacc0[r] = hzero;
+                                    hacc1[r] = hzero;
+                                }
+                            }
                         }
                     }
                 }
             }
         } else {
             if (my_kt > 0) {
-                const uint32_t* tp0 = bp - lane;
-                uint32_t cur_lo = __ldcs(tp0 + lane);
-                uint32_t cur_hi = (lane + 32 < TILE_U32) ? __ldcs(tp0 + lane + 32) : 0u;
+                uint32_t cur_lo, cur_hi;
+                if (k0 == k_start) {
+                    cur_lo = pre_w0;
+                    cur_hi = pre_w1;
+                } else {
+                    const uint32_t* tp0 = bp - lane;
+                    cur_lo = __ldcs(tp0 + lane);
+                    cur_hi = (lane + 32 < TILE_U32) ? __ldcs(tp0 + lane + 32) : 0u;
+                }
                 const half2 hzero = __half2half2(__ushort_as_half(0));
                 [[maybe_unused]] half2 hacc0[ROWS], hacc1[ROWS];
                 if constexpr (!FP32ACC) {
@@ -236,6 +287,7 @@ void exl3_gemv_fast_kernel(
                         hacc1[r] = hzero;
                     }
                 }
+                #pragma unroll 1
                 for (int i = 0; i < my_kt; ++i) {
                     uint32_t nxt_lo = 0u, nxt_hi = 0u;
                     if (i + 1 < my_kt) {
@@ -327,7 +379,8 @@ void exl3_gemv_fast_kernel(
         }
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    cudaTriggerProgrammaticLaunchCompletion();
+    __syncthreads();
+    if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 

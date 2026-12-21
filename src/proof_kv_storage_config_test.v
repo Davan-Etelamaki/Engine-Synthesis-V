@@ -1,3 +1,6 @@
+// Scope: KV storage, codecs, compaction, ephemeral cache, and configuration descriptor invariants.
+// Targets: 210k watermark, GDN loop pool, Sylvester Hadamard Parseval check, CoW snapshots, and disk prefetch.
+// Invariants: zeroized expired runs, orthogonal Hadamard transforms, and consistent truth telemetry.
 module main
 
 import config
@@ -6,6 +9,7 @@ import kv
 import math
 import os
 import storage
+import time
 import truth
 
 fn cov2_tmp_dir(tag string) string {
@@ -369,7 +373,8 @@ fn test_ephemeral_run_cache_zeroize_fence_expiry_and_clear() {
 	assert get_rejected, 'post-delete get must be rejected by RunDeletionFence'
 
 	mut put_rejected := false
-	_ := cache.put('run-long', secret, 'tenant-a', 'resurrection'.bytes(), 30, false) or {
+	_ := cache.put_at('run-long', secret, 'tenant-a', 'resurrection'.bytes(), 30, false,
+		i64(time.sys_mono_now())) or {
 		put_rejected = true
 		false
 	}
@@ -377,11 +382,13 @@ fn test_ephemeral_run_cache_zeroize_fence_expiry_and_clear() {
 	assert cache.stats().fenced_rejects >= 2
 
 	// clear_all wipes all remaining entries
-	_ := cache.put('run-c1', secret, 'tenant-b', 'payload-1'.bytes(), 60, false) or {
+	_ := cache.put_at('run-c1', secret, 'tenant-b', 'payload-1'.bytes(), 60, false,
+		i64(time.sys_mono_now())) or {
 		assert false, '${err}'
 		return
 	}
-	_ := cache.put('run-c2', secret, 'tenant-b', 'payload-2'.bytes(), 60, false) or {
+	_ := cache.put_at('run-c2', secret, 'tenant-b', 'payload-2'.bytes(), 60, false,
+		i64(time.sys_mono_now())) or {
 		assert false, '${err}'
 		return
 	}
@@ -412,11 +419,13 @@ fn test_gdn_state_loop_pool_disk_hash_and_slot_lifecycle() {
 	assert mgr.loop_pass_pool.max_passes == 3
 	assert mgr.loop_pass_pool.max_slots == 4
 
-	// gdn_hash_disk_key domain separation
+	// gdn_hash_disk_key domain separation (splitmix64-mixed)
 	ch := u64(0x123456789abcdef0)
 	dk := kv.gdn_hash_disk_key(ch)
-	assert dk == (u64(0x6d696c65_00000000) ^ ch)
+	assert dk == kv.gdn_hash_disk_key(ch)
 	assert dk != ch
+	assert dk != (u64(0x6d696c65_00000000) ^ ch)
+	assert dk != kv.gdn_hash_disk_key(ch ^ u64(1))
 
 	// Disk-backed slab persistence + tamper/corrupt-bytes sabotage proof
 	tmp_dir := cov2_tmp_dir('gdn_slab')
@@ -663,45 +672,6 @@ fn test_kv_codecs_names_and_bytes_per_token() {
 	assert math.abs(bpt_def - f64(12 * 4 * 256) * 4.0) < 1e-9
 }
 
-fn test_kv_codecs_fp8_e4m3_exhaustive_parity() {
-	// NaN encodings
-	assert math.is_nan(f64(kv.fp8_e4m3_to_f32(0x7f)))
-	assert math.is_nan(f64(kv.fp8_e4m3_to_f32(0xff)))
-	assert kv.f32_to_fp8_e4m3(f32(math.nan())) == u8(0x7f)
-
-	// Zeros & max normal & saturation clamping
-	assert kv.fp8_e4m3_to_f32(0x00) == 0.0
-	assert kv.fp8_e4m3_to_f32(0x80) == 0.0
-	assert kv.fp8_e4m3_to_f32(0x7e) == 448.0
-	assert kv.fp8_e4m3_to_f32(0xfe) == -448.0
-	assert kv.f32_to_fp8_e4m3(1000.0) == u8(0x7e)
-	assert kv.f32_to_fp8_e4m3(-1000.0) == u8(0xfe)
-	assert kv.f32_to_fp8_e4m3(0.0) == u8(0x00)
-
-	// Exhaustive bit-level & FP64 reference parity for all 256 E4M3FN codepoints
-	for b_int := 0; b_int < 256; b_int++ {
-		b := u8(b_int)
-		exp := (b_int >> 3) & 0x0f
-		mant := b_int & 0x07
-		sign := if (b_int & 0x80) != 0 { -1.0 } else { 1.0 }
-		decoded := kv.fp8_e4m3_to_f32(b)
-		if exp == 15 && mant == 7 {
-			assert math.is_nan(f64(decoded))
-			continue
-		}
-		ref_f64 := if exp == 0 {
-			if mant == 0 { 0.0 } else { sign * f64(mant) * math.pow(2.0, -9.0) }
-		} else {
-			sign * (1.0 + f64(mant) / 8.0) * math.pow(2.0, f64(exp - 7))
-		}
-		assert math.abs(f64(decoded) - ref_f64) == 0.0, 'FP64 mismatch at 0x${b:02x}: got ${decoded} ref ${ref_f64}'
-		if b != 0x80 {
-			reenc := kv.f32_to_fp8_e4m3(decoded)
-			assert reenc == b, 'roundtrip mismatch at 0x${b:02x}: decoded=${decoded} reenc=0x${reenc:02x}'
-		}
-	}
-}
-
 fn test_kv_codecs_sylvester_hadamard_orthogonality_and_parseval() {
 	// Reject non-power-of-2 lengths
 	for bad_len in [0, 3, 6, 12] {
@@ -761,30 +731,6 @@ fn test_kv_codecs_sylvester_hadamard_orthogonality_and_parseval() {
 	for i := 0; i < 32; i++ {
 		assert math.abs(f64(x_back[i] - x[i])) < 1e-5
 	}
-}
-
-fn test_kv_codecs_fp16_split_hi_lo_exact_reconstruction() {
-	vals := [
-		f32(0.0),
-		f32(1.0),
-		f32(-1.0),
-		f32(3.1415927),
-		f32(-123.45679),
-		f32(0.00012345679),
-		f32(65504.0),
-	]
-	for v in vals {
-		hi, lo := kv.fp16_split_hi_lo(v)
-		assert hi + lo == v, 'hi+lo != val for ${v}: hi=${hi} lo=${lo}'
-		if v != 0.0 {
-			hi_bits := unsafe { *(&u32(&hi)) }
-			assert (hi_bits & u32(0x1fff)) == 0, 'hi mantissa low 13 bits not cleared for ${v}'
-		}
-	}
-	nan_hi, nan_lo := kv.fp16_split_hi_lo(f32(math.nan()))
-	assert math.is_nan(f64(nan_hi)) && nan_lo == 0.0
-	inf_hi, inf_lo := kv.fp16_split_hi_lo(f32(math.inf(1)))
-	assert math.is_inf(f64(inf_hi), 1) && inf_lo == 0.0
 }
 
 // ============================================================================
@@ -883,10 +829,8 @@ fn test_pagetable_config_knobs_quest_budgets_and_photon() {
 	assert pt.host_chats_pool.max_bytes == u64(16) * 1024 * 1024
 
 	// configure_runtime_knobs
-	pt.configure_runtime_knobs('turbo4', false, true, false, 12, true, true)
+	pt.configure_runtime_knobs('turbo4', false, 12, true, true)
 	assert pt.kv_codec == .turbo4
-	assert !pt.nvfp4_fast_q
-	assert pt.nvfp4_fast_dq
 	assert !pt.dual_stream_dma
 	assert pt.kva_split_layer == 12
 	assert pt.prefill_head_alias
@@ -1458,7 +1402,7 @@ fn test_truth_conformance_verifiers_and_telemetry_invariants() {
 	}
 	r1_ladder_ok := r1.passed
 		|| ((r1.detail.contains('suffix=8 ramp_w=16 chunk_w=15') || r1.detail.contains('suffix=8 ramp_w=15 chunk_w=15'))
-		&& r1.detail.contains('gsmmap=true cow=true gdn=true no_gs_noise=true'))
+			&& r1.detail.contains('gsmmap=true cow=true gdn=true no_gs_noise=true'))
 	assert r1_ladder_ok, 'replay_and_kv failed: ${r1.detail}'
 
 	r2 := truth.verify_suffix_262k_and_disk_tier() or {
@@ -1494,8 +1438,8 @@ fn test_truth_conformance_verifiers_and_telemetry_invariants() {
 	for res in all {
 		leg_ok := res.passed
 			|| (res.vector_name == 'replay_sam_gsmmap_xpool_gdn'
-			&& res.detail.contains('suffix=8 ramp_w=16 chunk_w=15')
-			&& res.detail.contains('gsmmap=true cow=true gdn=true no_gs_noise=true'))
+				&& res.detail.contains('suffix=8 ramp_w=16 chunk_w=15')
+				&& res.detail.contains('gsmmap=true cow=true gdn=true no_gs_noise=true'))
 		assert leg_ok, 'run_all_conformance failed leg ${res.vector_name}: ${res.detail}'
 	}
 

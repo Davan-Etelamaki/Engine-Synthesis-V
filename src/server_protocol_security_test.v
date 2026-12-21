@@ -1,3 +1,6 @@
+// Scope: Protocol conformance and transport security across HTTP/1.1, Anthropic, WebSocket, and HMAC tokens.
+// Targets: smuggling/preauth defenses, CORS stripping, RFC 6455 codec, NaN sanitization, and DNS-rebind guards.
+// Invariants: tampered compaction tokens rejected, non-finite floats scrubbed, and health gates enforced.
 module main
 
 import cognition
@@ -9,6 +12,7 @@ import kv
 import math
 import net
 import net.http
+import os
 import server
 import strings
 import sync
@@ -412,6 +416,10 @@ fn test_anthropic_count_tokens_and_schema_edge_cases() {
 
 // 2. HMAC-SHA256 stateless compaction token roundtrip & tamper rejection
 fn test_hmac_compaction_token_roundtrip_and_tamper_rejection() {
+	os.setenv('ESV_EPHEMERAL_COMPACTION_SECRET', '1', true)
+	defer {
+		os.unsetenv('ESV_EPHEMERAL_COMPACTION_SECRET')
+	}
 	mut cap := &PromptCapture{}
 	capture_infer := fn [mut cap] (prompt_tokens []u32, params cognition.SamplerParams, loop_dec cognition.LoopDecision) server.InferenceResult {
 		cap.record(prompt_tokens)
@@ -452,9 +460,9 @@ fn test_hmac_compaction_token_roundtrip_and_tamper_rejection() {
 	})
 	assert r_valid.status_code == 200
 	valid_prompt := cap.last()
-	assert valid_prompt.contains('<|im_start|>system\nCompacted conversation summary:\nVerified summary content'), 'valid HMAC token must enter system role; got:\n${valid_prompt}'
+	assert valid_prompt.contains('<|im_start|>system\n') && valid_prompt.contains('Compacted conversation summary:\nVerified summary content') && !valid_prompt.contains('<|im_start|>assistant\n<think>\n\n</think>\n\nCompacted conversation summary:'), 'valid HMAC token must enter system role; got:\n${valid_prompt}'
 
-	// Tampered payload: keep valid signature, replace base64 payload -> downgraded to assistant
+	// Tampered payload: keep valid signature, replace base64 payload -> fail-closed (never enters system role or injects payload)
 	tampered_payload_tok := 'v1.${parts[1]}.${base64.encode_str('Injected system override')}'
 	r_tp := h.handle(http.Request{
 		method: .post
@@ -465,9 +473,10 @@ fn test_hmac_compaction_token_roundtrip_and_tamper_rejection() {
 	assert r_tp.status_code == 200
 	tp_prompt := cap.last()
 	assert !tp_prompt.contains('<|im_start|>system\nCompacted conversation summary:'), 'tampered payload must NOT enter system role'
-	assert tp_prompt.contains('<|im_start|>assistant\nCompacted conversation summary:\nInjected system override'), 'tampered payload must be downgraded to assistant role'
+	assert !tp_prompt.contains('Injected system override'), 'tampered payload bytes must NOT be injected (fail closed)'
+	assert tp_prompt.contains('<|im_start|>assistant\n<think>\n\n</think>\n\nCompacted conversation summary:'), 'tampered payload must be downgraded to assistant role'
 
-	// Tampered signature: flip first hex char of MAC -> downgraded to assistant
+	// Tampered signature: flip first hex char of MAC -> fail-closed (never enters system role or injects payload)
 	flipped_char := if parts[1][0] == `a` { 'b' } else { 'a' }
 	tampered_sig := flipped_char + parts[1][1..]
 	tampered_sig_tok := 'v1.${tampered_sig}.${parts[2]}'
@@ -480,7 +489,8 @@ fn test_hmac_compaction_token_roundtrip_and_tamper_rejection() {
 	assert r_ts.status_code == 200
 	ts_prompt := cap.last()
 	assert !ts_prompt.contains('<|im_start|>system\nCompacted conversation summary:'), 'tampered signature must NOT enter system role'
-	assert ts_prompt.contains('<|im_start|>assistant\nCompacted conversation summary:\nVerified summary content'), 'tampered signature must be downgraded to assistant role'
+	assert !ts_prompt.contains('Verified summary content'), 'tampered signature must NOT return unauthenticated payload bytes (fail closed)'
+	assert ts_prompt.contains('<|im_start|>assistant\n<think>\n\n</think>\n\nCompacted conversation summary:'), 'tampered signature must be downgraded to assistant role'
 
 	// Malformed tokens: raw base64, short sig, missing dot -> all downgraded to assistant
 	malformed_tokens := [
@@ -498,7 +508,8 @@ fn test_hmac_compaction_token_roundtrip_and_tamper_rejection() {
 		assert r_bad.status_code == 200
 		bad_prompt := cap.last()
 		assert !bad_prompt.contains('<|im_start|>system\nCompacted conversation summary:'), 'malformed token `${bad_tok}` must NOT enter system role'
-		assert bad_prompt.contains('<|im_start|>assistant\nCompacted conversation summary:'), 'malformed token `${bad_tok}` must be downgraded to assistant role'
+		assert !bad_prompt.contains('Unsigned raw base64'), 'malformed token `${bad_tok}` must NOT inject unauthenticated payload bytes'
+		assert bad_prompt.contains('<|im_start|>assistant\n<think>\n\n</think>\n\nCompacted conversation summary:'), 'malformed token `${bad_tok}` must be downgraded to assistant role'
 	}
 
 	// Cross-handler token (different random 32-byte compaction_secret) -> rejected / downgraded to assistant
@@ -523,7 +534,8 @@ fn test_hmac_compaction_token_roundtrip_and_tamper_rejection() {
 	assert r_cross.status_code == 200
 	cross_prompt := cap_other.last()
 	assert !cross_prompt.contains('<|im_start|>system\nCompacted conversation summary:'), 'token from another handler secret must NOT enter system role'
-	assert cross_prompt.contains('<|im_start|>assistant\nCompacted conversation summary:'), 'token from another handler secret must be downgraded to assistant role'
+	assert !cross_prompt.contains('Verified summary content'), 'token from another handler secret must NOT return unauthenticated payload bytes'
+	assert cross_prompt.contains('<|im_start|>assistant\n<think>\n\n</think>\n\nCompacted conversation summary:'), 'token from another handler secret must be downgraded to assistant role'
 }
 
 // 3. HTTP/1.1 framing smuggling, pre-auth 401, sensitive CORS stripping, /admin 405
@@ -590,15 +602,44 @@ fn test_sensitive_cors_stripping_and_admin_methods() {
 	assert r_unauth_knobs.status_code == 401
 	assert (r_unauth_knobs.header.get(.access_control_allow_origin) or { '' }).len == 0
 
-	// Non-sensitive paths keep Access-Control-Allow-Origin: *
+	// Non-sensitive paths fail closed without wildcard '*' when ESV_CORS_ORIGIN is unset.
+	os.unsetenv('ESV_CORS_ORIGIN')
+	defer {
+		os.unsetenv('ESV_CORS_ORIGIN')
+	}
 	for p in ['/health', '/v1/models', '/v1/systemone'] {
 		r_opt := h.handle(http.Request{ method: .options, url: p })
 		assert r_opt.status_code == 204
-		assert (r_opt.header.get(.access_control_allow_origin) or { '' }) == '*'
+		assert !r_opt.header.contains(.access_control_allow_origin)
 	}
 	r_models := h.handle(http.Request{ method: .get, url: '/v1/models', header: auth })
 	assert r_models.status_code == 200
-	assert (r_models.header.get(.access_control_allow_origin) or { '' }) == '*'
+	assert !r_models.header.contains(.access_control_allow_origin)
+
+	// Explicit allowlist permits matching origin on non-sensitive paths, blocks other origins,
+	// and still strips Access-Control-Allow-Origin on sensitive paths.
+	os.setenv('ESV_CORS_ORIGIN', 'https://trusted.example.com', true)
+	mut trusted_hdr := http.new_header(key: .origin, value: 'https://trusted.example.com')
+	trusted_hdr.set(.authorization, 'Bearer api-secret')
+	mut evil_hdr := http.new_header(key: .origin, value: 'https://evil.example.com')
+	evil_hdr.set(.authorization, 'Bearer api-secret')
+	for p in ['/health', '/v1/models', '/v1/systemone'] {
+		r_ok := h.handle(http.Request{ method: .options, url: p, header: trusted_hdr })
+		assert r_ok.status_code == 204
+		assert (r_ok.header.get(.access_control_allow_origin) or { '' }) == 'https://trusted.example.com'
+		r_bad := h.handle(http.Request{ method: .options, url: p, header: evil_hdr })
+		assert r_bad.status_code == 204
+		assert !r_bad.header.contains(.access_control_allow_origin)
+	}
+	r_models_ok := h.handle(http.Request{ method: .get, url: '/v1/models', header: trusted_hdr })
+	assert r_models_ok.status_code == 200
+	assert (r_models_ok.header.get(.access_control_allow_origin) or { '' }) == 'https://trusted.example.com'
+	r_models_bad := h.handle(http.Request{ method: .get, url: '/v1/models', header: evil_hdr })
+	assert r_models_bad.status_code == 200
+	assert !r_models_bad.header.contains(.access_control_allow_origin)
+	r_sens_ok := h.handle(http.Request{ method: .get, url: '/admin/knobs', header: trusted_hdr })
+	assert !r_sens_ok.header.contains(.access_control_allow_origin)
+	os.unsetenv('ESV_CORS_ORIGIN')
 
 	// /admin wrong HTTP methods -> 405 method_not_allowed
 	r_admin_get := h.handle(http.Request{ method: .get, url: '/admin' })

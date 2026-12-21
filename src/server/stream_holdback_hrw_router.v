@@ -2,6 +2,7 @@ module server
 
 import json2
 import math
+import strings
 import sync
 
 // ============================================================================
@@ -280,6 +281,40 @@ pub mut:
 	stop_buf     string
 	stopped      bool
 	matched_stop string
+mut:
+	parse_sb      strings.Builder = strings.new_builder(128)
+	hold_sb       strings.Builder = strings.new_builder(128)
+	stop_sb       strings.Builder = strings.new_builder(128)
+	stop_scan_off int
+}
+
+fn (mut p BoundedStreamHoldbackParser) sync_parse_buf_from_sb() {
+	p.parse_buf = p.parse_sb.after(0)
+}
+
+fn (mut p BoundedStreamHoldbackParser) set_parse_buf(val string) {
+	p.parse_sb = strings.new_builder(if val.len > 64 { val.len } else { 64 })
+	if val.len > 0 {
+		p.parse_sb.write_string(val)
+	}
+	p.parse_buf = val
+}
+
+fn (mut p BoundedStreamHoldbackParser) set_hold_buf(val string) {
+	p.hold_sb = strings.new_builder(if val.len > 64 { val.len } else { 64 })
+	if val.len > 0 {
+		p.hold_sb.write_string(val)
+	}
+	p.hold_buf = val
+}
+
+fn (mut p BoundedStreamHoldbackParser) set_stop_buf(val string) {
+	p.stop_sb = strings.new_builder(if val.len > 64 { val.len } else { 64 })
+	if val.len > 0 {
+		p.stop_sb.write_string(val)
+	}
+	p.stop_buf = val
+	p.stop_scan_off = 0
 }
 
 // new_bounded_stream_holdback_parser creates a streaming reasoning/tool/stop holdback state machine.
@@ -318,44 +353,83 @@ pub fn compute_trailing_prefix_holdback(s string, markers []string) int {
 	return best
 }
 
+fn find_earliest_marker(s string, markers []string) (int, int) {
+	mut best_idx := -1
+	mut best_len := 0
+	for m in markers {
+		if m.len == 0 {
+			continue
+		}
+		if idx := s.index(m) {
+			if best_idx < 0 || idx < best_idx {
+				best_idx = idx
+				best_len = m.len
+			}
+		}
+	}
+	return best_idx, best_len
+}
+
+fn (p &BoundedStreamHoldbackParser) think_start_markers() []string {
+	mut out := []string{cap: 2}
+	if p.cfg.think_start.len > 0 {
+		out << p.cfg.think_start
+		if p.cfg.think_start != '[THINK]' {
+			out << '[THINK]'
+		}
+	}
+	return out
+}
+
+fn (p &BoundedStreamHoldbackParser) think_end_markers() []string {
+	mut out := []string{cap: 2}
+	if p.cfg.think_end.len > 0 {
+		out << p.cfg.think_end
+		if p.cfg.think_end != '[/THINK]' {
+			out << '[/THINK]'
+		}
+	}
+	return out
+}
+
 fn (mut p BoundedStreamHoldbackParser) consume_ready(ready string) (string, string) {
 	if ready.len == 0 {
 		return '', ''
 	}
-	p.parse_buf += ready
-	mut out_reason := ''
-	mut out_content := ''
+	p.parse_sb.write_string(ready)
+	p.sync_parse_buf_from_sb()
+	mut reason_sb := strings.new_builder(ready.len)
+	mut content_sb := strings.new_builder(ready.len)
+	think_starts := p.think_start_markers()
+	think_ends := p.think_end_markers()
 
 	for p.parse_buf.len > 0 {
 		if !p.in_reasoning {
-			if p.cfg.think_start.len > 0 {
-				if idx := p.parse_buf.index(p.cfg.think_start) {
+			if think_starts.len > 0 {
+				idx, mlen := find_earliest_marker(p.parse_buf, think_starts)
+				if idx >= 0 {
 					if idx > 0 {
-						out_content += p.parse_buf[..idx]
+						content_sb.write_string(p.parse_buf[..idx])
 					}
 					p.in_reasoning = true
-					p.parse_buf = p.parse_buf[idx + p.cfg.think_start.len..]
+					p.set_parse_buf(p.parse_buf[idx + mlen..])
 					continue
 				}
-				hold := compute_trailing_prefix_holdback(p.parse_buf, [p.cfg.think_start])
+				hold := compute_trailing_prefix_holdback(p.parse_buf, think_starts)
 				emit_len := p.parse_buf.len - hold
 				if emit_len > 0 {
-					out_content += p.parse_buf[..emit_len]
+					content_sb.write_string(p.parse_buf[..emit_len])
 				}
-				p.parse_buf = p.parse_buf[emit_len..]
+				p.set_parse_buf(p.parse_buf[emit_len..])
 				break
 			}
-			out_content += p.parse_buf
-			p.parse_buf = ''
+			content_sb.write_string(p.parse_buf)
+			p.set_parse_buf('')
 			break
 		}
 
 		if !p.holding_tool {
-			te_idx := if p.cfg.think_end.len > 0 {
-				p.parse_buf.index(p.cfg.think_end) or { -1 }
-			} else {
-				-1
-			}
+			te_idx, te_len := find_earliest_marker(p.parse_buf, think_ends)
 			ts_idx := if p.cfg.tool_start.len > 0 {
 				p.parse_buf.index(p.cfg.tool_start) or { -1 }
 			} else {
@@ -364,25 +438,25 @@ fn (mut p BoundedStreamHoldbackParser) consume_ready(ready string) (string, stri
 
 			if te_idx >= 0 && (ts_idx < 0 || te_idx <= ts_idx) {
 				if te_idx > 0 {
-					out_reason += p.parse_buf[..te_idx]
+					reason_sb.write_string(p.parse_buf[..te_idx])
 				}
 				p.in_reasoning = false
-				p.parse_buf = p.parse_buf[te_idx + p.cfg.think_end.len..]
+				p.set_parse_buf(p.parse_buf[te_idx + te_len..])
 				continue
 			}
 			if ts_idx >= 0 {
 				if ts_idx > 0 {
-					out_reason += p.parse_buf[..ts_idx]
+					reason_sb.write_string(p.parse_buf[..ts_idx])
 				}
 				p.holding_tool = true
-				p.hold_buf = ''
-				p.parse_buf = p.parse_buf[ts_idx..]
+				p.set_hold_buf('')
+				p.set_parse_buf(p.parse_buf[ts_idx..])
 				continue
 			}
 
-			mut markers := []string{cap: 2}
-			if p.cfg.think_end.len > 0 {
-				markers << p.cfg.think_end
+			mut markers := []string{cap: 3}
+			for m in think_ends {
+				markers << m
 			}
 			if p.cfg.tool_start.len > 0 {
 				markers << p.cfg.tool_start
@@ -390,37 +464,37 @@ fn (mut p BoundedStreamHoldbackParser) consume_ready(ready string) (string, stri
 			hold := compute_trailing_prefix_holdback(p.parse_buf, markers)
 			emit_len := p.parse_buf.len - hold
 			if emit_len > 0 {
-				out_reason += p.parse_buf[..emit_len]
+				reason_sb.write_string(p.parse_buf[..emit_len])
 			}
-			p.parse_buf = p.parse_buf[emit_len..]
+			p.set_parse_buf(p.parse_buf[emit_len..])
 			break
 		}
 
 		// in_reasoning && holding_tool:
-		// Reclaim as reasoning if </think> arrives before hold_buf exceeds tool_hold_max;
+		// Reclaim as reasoning if </think> or [/THINK] arrives before hold_buf exceeds tool_hold_max;
 		// once hold_buf.len > tool_hold_max, commit to live content streaming.
-		p.hold_buf += p.parse_buf
-		p.parse_buf = ''
+		p.hold_sb.write_string(p.parse_buf)
+		p.hold_buf = p.hold_sb.after(0)
+		p.set_parse_buf('')
 
-		if p.cfg.think_end.len > 0 {
-			if te_idx := p.hold_buf.index(p.cfg.think_end) {
-				if te_idx <= p.cfg.tool_hold_max {
-					if te_idx > 0 {
-						out_reason += p.hold_buf[..te_idx]
-					}
-					rem := p.hold_buf[te_idx + p.cfg.think_end.len..]
-					p.holding_tool = false
-					p.in_reasoning = false
-					p.hold_buf = ''
-					p.parse_buf = rem
-					continue
+		if think_ends.len > 0 {
+			te_idx, te_len := find_earliest_marker(p.hold_buf, think_ends)
+			if te_idx >= 0 && te_idx <= p.cfg.tool_hold_max {
+				if te_idx > 0 {
+					reason_sb.write_string(p.hold_buf[..te_idx])
 				}
+				rem := p.hold_buf[te_idx + te_len..]
+				p.holding_tool = false
+				p.in_reasoning = false
+				p.set_hold_buf('')
+				p.set_parse_buf(rem)
+				continue
 			}
 		}
 
 		if p.hold_buf.len > p.cfg.tool_hold_max {
-			out_content += p.hold_buf
-			p.hold_buf = ''
+			content_sb.write_string(p.hold_buf)
+			p.set_hold_buf('')
 			p.holding_tool = false
 			p.in_reasoning = false
 			break
@@ -428,7 +502,7 @@ fn (mut p BoundedStreamHoldbackParser) consume_ready(ready string) (string, stri
 		break
 	}
 
-	return out_reason, out_content
+	return reason_sb.str(), content_sb.str()
 }
 
 fn (mut p BoundedStreamHoldbackParser) drain_parse_state() (string, string) {
@@ -437,11 +511,11 @@ fn (mut p BoundedStreamHoldbackParser) drain_parse_state() (string, string) {
 	if p.holding_tool {
 		if p.hold_buf.len > 0 {
 			out_content += p.hold_buf
-			p.hold_buf = ''
+			p.set_hold_buf('')
 		}
 		if p.parse_buf.len > 0 {
 			out_content += p.parse_buf
-			p.parse_buf = ''
+			p.set_parse_buf('')
 		}
 		p.holding_tool = false
 		p.in_reasoning = false
@@ -451,7 +525,7 @@ fn (mut p BoundedStreamHoldbackParser) drain_parse_state() (string, string) {
 		} else {
 			out_content += p.parse_buf
 		}
-		p.parse_buf = ''
+		p.set_parse_buf('')
 	}
 	return out_reason, out_content
 }
@@ -474,14 +548,26 @@ pub fn (mut p BoundedStreamHoldbackParser) feed(chunk string) StreamHoldbackDelt
 		}
 	}
 
-	p.stop_buf += chunk
+	p.stop_sb.write_string(chunk)
+	p.stop_buf = p.stop_sb.after(0)
+	mut max_stop_len := 0
+	for s in p.cfg.stop_strs {
+		if s.len > max_stop_len {
+			max_stop_len = s.len
+		}
+	}
+	scan_from := if p.stop_scan_off > max_stop_len - 1 {
+		p.stop_scan_off - (max_stop_len - 1)
+	} else {
+		0
+	}
 	mut earliest := -1
 	mut best_stop := ''
 	for s in p.cfg.stop_strs {
 		if s.len == 0 {
 			continue
 		}
-		if idx := p.stop_buf.index(s) {
+		if idx := p.stop_buf.index_after(s, scan_from) {
 			if earliest < 0 || idx < earliest {
 				earliest = idx
 				best_stop = s
@@ -491,7 +577,7 @@ pub fn (mut p BoundedStreamHoldbackParser) feed(chunk string) StreamHoldbackDelt
 
 	if earliest >= 0 {
 		prefix := p.stop_buf[..earliest]
-		p.stop_buf = ''
+		p.set_stop_buf('')
 		p.stopped = true
 		p.matched_stop = best_stop
 		r1, c1 := p.consume_ready(prefix)
@@ -507,7 +593,7 @@ pub fn (mut p BoundedStreamHoldbackParser) feed(chunk string) StreamHoldbackDelt
 	hold := compute_trailing_prefix_holdback(p.stop_buf, p.cfg.stop_strs)
 	emit_len := p.stop_buf.len - hold
 	ready := if emit_len > 0 { p.stop_buf[..emit_len] } else { '' }
-	p.stop_buf = p.stop_buf[emit_len..]
+	p.set_stop_buf(p.stop_buf[emit_len..])
 	r, c := p.consume_ready(ready)
 	return StreamHoldbackDelta{
 		reasoning: r
@@ -528,7 +614,7 @@ pub fn (mut p BoundedStreamHoldbackParser) flush() StreamHoldbackDelta {
 	mut c1 := ''
 	if p.stop_buf.len > 0 {
 		rem := p.stop_buf
-		p.stop_buf = ''
+		p.set_stop_buf('')
 		r1, c1 = p.consume_ready(rem)
 	}
 	r2, c2 := p.drain_parse_state()
@@ -546,6 +632,8 @@ pub mut:
 	token_ids   []u32
 	surr_offset int
 	read_offset int
+mut:
+	pending_bytes []u8 = []u8{cap: 64}
 }
 
 pub struct StreamDetokenizeManager {
@@ -596,56 +684,45 @@ fn raw_utf8_complete_len(data []u8) int {
 	return n
 }
 
-fn concat_vocab_bytes(vocab []string, ids []u32, start int, end int) []u8 {
-	mut raw := []u8{}
-	for i := start; i < end; i++ {
-		idx := int(ids[i])
-		if idx >= 0 && idx < vocab.len {
-			s := vocab[idx]
-			for j := 0; j < s.len; j++ {
-				raw << s[j]
-			}
-		}
-	}
-	return raw
-}
-
-// feed_token appends token_id for uid and emits only complete valid UTF-8 deltas,
-// holding back partial multi-byte sequences so U+FFFD replacement chars are never emitted.
+// feed_token appends token_id for uid and emits only complete valid UTF-8 deltas in O(1)
+// amortized time, holding back <=3 trailing partial multi-byte bytes so U+FFFD is never emitted.
 pub fn (mut m StreamDetokenizeManager) feed_token(uid string, token_id u32, vocab []string) string {
 	if uid !in m.slots {
 		m.slots[uid] = StreamDetokenizeSlot{
-			uid:         uid
-			token_ids:   []u32{}
-			surr_offset: 0
-			read_offset: 0
+			uid:           uid
+			pending_bytes: []u8{cap: 64}
 		}
 	}
 	mut slot := m.slots[uid]
-	slot.token_ids << token_id
-
-	prev_raw := concat_vocab_bytes(vocab, slot.token_ids, slot.surr_offset, slot.read_offset)
-	full_raw := concat_vocab_bytes(vocab, slot.token_ids, slot.surr_offset, slot.token_ids.len)
-
-	// Hold back if the trailing bytes form an incomplete multi-byte UTF-8 codepoint
-	// (which would otherwise render as U+FFFD / 0xEF 0xBF 0xBD).
-	complete_len := raw_utf8_complete_len(full_raw)
-	if complete_len < full_raw.len {
+	idx := int(token_id)
+	if idx >= 0 && idx < vocab.len {
+		s := vocab[idx]
+		for j := 0; j < s.len; j++ {
+			slot.pending_bytes << s[j]
+		}
+	}
+	complete_len := raw_utf8_complete_len(slot.pending_bytes)
+	if complete_len <= 0 {
 		m.slots[uid] = slot
 		return ''
 	}
-	if full_raw.len <= prev_raw.len {
+	// Hold back literal U+FFFD replacement bytes at the tail of the emit candidate.
+	if complete_len >= 3 && slot.pending_bytes[complete_len - 3] == 0xEF
+		&& slot.pending_bytes[complete_len - 2] == 0xBF
+		&& slot.pending_bytes[complete_len - 1] == 0xBD {
 		m.slots[uid] = slot
 		return ''
 	}
-	delta := full_raw[prev_raw.len..].bytestr()
-	// Also guard against literal U+FFFD replacement bytes at the tail of delta.
-	if delta.ends_with('\uFFFD') {
-		m.slots[uid] = slot
-		return ''
+	delta := slot.pending_bytes[..complete_len].bytestr()
+	tail_len := slot.pending_bytes.len - complete_len
+	for k := 0; k < tail_len; k++ {
+		slot.pending_bytes[k] = slot.pending_bytes[complete_len + k]
 	}
+	unsafe {
+		slot.pending_bytes.len = tail_len
+	}
+	slot.read_offset++
 	slot.surr_offset = slot.read_offset
-	slot.read_offset = slot.token_ids.len
 	m.slots[uid] = slot
 	return delta
 }
@@ -1058,7 +1135,9 @@ fn validate_message_obj(msg map[string]json2.Any, path string) ?DecisionsValidat
 				p_path := '${path}.content[${p_idx}]'
 				pm := match p_any {
 					map[string]json2.Any { p_any }
-					else { return dec_val_err('invalid_type', p_path, 'content part must be an object') }
+					else {
+						return dec_val_err('invalid_type', p_path, 'content part must be an object')
+					}
 				}
 				for pk, _ in pm {
 					if !is_allowed_part_key(pk) {
@@ -1070,7 +1149,9 @@ fn validate_message_obj(msg map[string]json2.Any, path string) ?DecisionsValidat
 				}
 				ptype := match pt_any {
 					string { pt_any }
-					else { return dec_val_err('invalid_type', '${p_path}.type', 'content part `type` must be a string') }
+					else {
+						return dec_val_err('invalid_type', '${p_path}.type', 'content part `type` must be a string')
+					}
 				}
 				if role == 'assistant' {
 					if ptype == 'output_text' {
@@ -1079,7 +1160,9 @@ fn validate_message_obj(msg map[string]json2.Any, path string) ?DecisionsValidat
 						}
 						txt := match txt_any {
 							string { txt_any }
-							else { return dec_val_err('invalid_type', '${p_path}.text', '`text` must be a string') }
+							else {
+								return dec_val_err('invalid_type', '${p_path}.text', '`text` must be a string')
+							}
 						}
 						if txt.len > decisions_max_field_chars {
 							return dec_val_err('invalid_value', '${p_path}.text', 'field exceeds ${decisions_max_field_chars} chars')
@@ -1090,7 +1173,9 @@ fn validate_message_obj(msg map[string]json2.Any, path string) ?DecisionsValidat
 						}
 						ref_s := match ref_any {
 							string { ref_any }
-							else { return dec_val_err('invalid_type', '${p_path}.refusal', '`refusal` must be a string') }
+							else {
+								return dec_val_err('invalid_type', '${p_path}.refusal', '`refusal` must be a string')
+							}
 						}
 						if ref_s.len > decisions_max_field_chars {
 							return dec_val_err('invalid_value', '${p_path}.refusal', 'field exceeds ${decisions_max_field_chars} chars')
@@ -1107,7 +1192,9 @@ fn validate_message_obj(msg map[string]json2.Any, path string) ?DecisionsValidat
 					}
 					txt := match txt_any {
 						string { txt_any }
-						else { return dec_val_err('invalid_type', '${p_path}.text', '`text` must be a string') }
+						else {
+							return dec_val_err('invalid_type', '${p_path}.text', '`text` must be a string')
+						}
 					}
 					if txt.len > decisions_max_field_chars {
 						return dec_val_err('invalid_value', '${p_path}.text', 'field exceeds ${decisions_max_field_chars} chars')
@@ -1131,7 +1218,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 	}
 	root := match decoded {
 		map[string]json2.Any { decoded }
-		else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', '', 'request body must be a JSON object') }
+		else {
+			return DecisionsValidationSummary{}, dec_val_err('invalid_type', '', 'request body must be a JSON object')
+		}
 	}
 
 	// 1. Top-level unknown-field rejection.
@@ -1165,7 +1254,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 	}
 	inputs_arr := match inputs_any {
 		[]json2.Any { inputs_any }
-		else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', 'inputs', '`inputs` must be an array') }
+		else {
+			return DecisionsValidationSummary{}, dec_val_err('invalid_type', 'inputs', '`inputs` must be an array')
+		}
 	}
 	if inputs_arr.len == 0 {
 		return DecisionsValidationSummary{}, dec_val_err('invalid_value', 'inputs', '`inputs` must be non-empty')
@@ -1194,7 +1285,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 					m_path := '${inp_path}[${j}]'
 					mm := match m_any {
 						map[string]json2.Any { m_any }
-						else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', m_path, 'message must be an object') }
+						else {
+							return DecisionsValidationSummary{}, dec_val_err('invalid_type', m_path, 'message must be an object')
+						}
 					}
 					if verr := validate_message_obj(mm, m_path) {
 						return DecisionsValidationSummary{}, verr
@@ -1214,7 +1307,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 				}
 				msgs_arr := match msgs_any {
 					[]json2.Any { msgs_any }
-					else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', '${inp_path}.messages', '`messages` must be an array') }
+					else {
+						return DecisionsValidationSummary{}, dec_val_err('invalid_type', '${inp_path}.messages', '`messages` must be an array')
+					}
 				}
 				total_msgs += msgs_arr.len
 				if total_msgs > decisions_max_messages {
@@ -1225,7 +1320,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 					m_path := '${inp_path}.messages[${j}]'
 					mm := match m_any {
 						map[string]json2.Any { m_any }
-						else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', m_path, 'message must be an object') }
+						else {
+							return DecisionsValidationSummary{}, dec_val_err('invalid_type', m_path, 'message must be an object')
+						}
 					}
 					if verr := validate_message_obj(mm, m_path) {
 						return DecisionsValidationSummary{}, verr
@@ -1246,7 +1343,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 	}
 	q_arr := match q_any {
 		[]json2.Any { q_any }
-		else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', 'questions', '`questions` must be an array') }
+		else {
+			return DecisionsValidationSummary{}, dec_val_err('invalid_type', 'questions', '`questions` must be an array')
+		}
 	}
 	if q_arr.len == 0 {
 		return DecisionsValidationSummary{}, dec_val_err('invalid_value', 'questions', '`questions` must be non-empty')
@@ -1265,7 +1364,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 		q_path := 'questions[${qi}]'
 		qm := match q_item {
 			map[string]json2.Any { q_item }
-			else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', q_path, 'question must be an object') }
+			else {
+				return DecisionsValidationSummary{}, dec_val_err('invalid_type', q_path, 'question must be an object')
+			}
 		}
 		for qk, _ in qm {
 			if !is_allowed_question_key(qk) {
@@ -1279,7 +1380,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 		}
 		qname := match name_any {
 			string { name_any }
-			else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', '${q_path}.name', '`name` must be a string') }
+			else {
+				return DecisionsValidationSummary{}, dec_val_err('invalid_type', '${q_path}.name', '`name` must be a string')
+			}
 		}
 		if qname.len == 0 || qname.len > decisions_max_field_chars {
 			return DecisionsValidationSummary{}, dec_val_err('invalid_value', '${q_path}.name',
@@ -1290,7 +1393,9 @@ pub fn validate_decisions_payload_strict(raw_json string) (DecisionsValidationSu
 		if choices_any := qm['choices'] {
 			ch_arr := match choices_any {
 				[]json2.Any { choices_any }
-				else { return DecisionsValidationSummary{}, dec_val_err('invalid_type', '${q_path}.choices', '`choices` must be an array') }
+				else {
+					return DecisionsValidationSummary{}, dec_val_err('invalid_type', '${q_path}.choices', '`choices` must be an array')
+				}
 			}
 			if ch_arr.len < 2 || ch_arr.len > decisions_max_choices {
 				return DecisionsValidationSummary{}, dec_val_err('invalid_value', '${q_path}.choices',

@@ -1,3 +1,6 @@
+// Scope: Scheduler async rings, CUDA graph pool guards, hybrid drafter plans, Riccati damping, and cohorts.
+// Targets: bit-63 fault sentinel, 10240-token pool cap, rank-32 compensator, echolock, and prefix coalescing.
+// Invariants: deeper disk prefix outranks shallow VRAM match and cohort pricing prevents decode starvation.
 module main
 
 import cognition
@@ -234,8 +237,8 @@ fn test_proof_adaptive_mtp_and_stochastic_suffix_graft() {
 		assert false, 'compute_top8_peak_prob failed: ${err}'
 		return
 	}
-	expected_denom := 1.0 + math.exp(-3.0) + math.exp(-4.0) + math.exp(-5.0) + math.exp(-6.0)
-		+ math.exp(-7.0) + math.exp(-8.0) + math.exp(-9.0)
+	expected_denom := 1.0 + math.exp(-3.0) + math.exp(-4.0) + math.exp(-5.0) + math.exp(-6.0) +
+		math.exp(-7.0) + math.exp(-8.0) + math.exp(-9.0)
 	expected_peak := 1.0 / expected_denom
 	assert math.abs(peak_sharp - expected_peak) < 1e-12
 	assert peak_sharp > draft.mtp_default_tau
@@ -713,9 +716,9 @@ fn test_proof_single_flight_prefix_coalescing_parks_follower() {
 
 fn test_proof_service_price_cohort_prevents_decode_starvation() {
 	mut cs := config.new_config_store(config.RuntimeConfig{
-		page_size:           16
-		chunk_size:          512
-		shared_chunk_size:   512
+		page_size:            16
+		chunk_size:           512
+		shared_chunk_size:    512
 		prefill_yield_chunks: 0
 	})
 	mut ms := draft.new_mmap_store('', 64)
@@ -810,9 +813,9 @@ fn test_proof_loop_pass_pool_slot_isolation_and_live_prep() {
 	// CjkHeadBlock live zero-alloc mask applies on Latin prompts and bypasses on CJK prompts.
 	blk := cognition.build_cjk_head_block(['hello', '世界', 'world'], cognition.CjkHeadBlockConfig{})
 	mut l_latin := [f32(1.0), 5.0, 2.0]
-	assert blk.apply_cjk_mask(mut l_latin, 'hello world') == true
+	assert blk.apply_cjk_mask_raw(l_latin.data, l_latin.len, 'hello world') == true
 	assert l_latin[1] < f32(-1e20)
 	mut l_cjk := [f32(1.0), 5.0, 2.0]
-	assert blk.apply_cjk_mask(mut l_cjk, '你好世界') == false
+	assert blk.apply_cjk_mask_raw(l_cjk.data, l_cjk.len, '你好世界') == false
 	assert l_cjk[1] == f32(5.0)
 }

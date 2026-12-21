@@ -115,7 +115,6 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['replay_relax_veto'] = desc_bool()
 	d['replay_skip_mtp'] = desc_bool()
 	d['replay_batch_cap'] = desc_bool()
-	d['dev_extents'] = desc_bool()
 	d['replay_ramp_cap'] = desc_bool()
 	d['replay_hyst'] = desc_bool()
 	d['replay_anchor_chunk'] = desc_bool()
@@ -134,7 +133,9 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 		enum_values: ['0', '8', '16']
 	}
 	d['hc_int8'] = desc_bool()
+	d['hc_int4'] = desc_bool()
 	d['gr_coop_enabled'] = desc_bool()
+	d['pdl_enabled'] = desc_bool()
 	d['mtp_shortlist_blocks'] = desc_int_unit('mtp_shortlist_blocks', 0, 1940, 'blocks', true)
 	d['prefill_nvfp4_enabled'] = desc_bool()
 	d['moe_spec_budget'] = desc_int_unit('moe_spec_budget', 0, 512, 'experts', true)
@@ -144,6 +145,21 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['qsa_sparse_enabled'] = desc_bool()
 	d['lm_head_screen_enabled'] = desc_bool()
 	d['draft_lm_32k_enabled'] = desc_bool()
+	d['batch_spec_enabled'] = desc_bool()
+	d['spec_leviathan_enabled'] = desc_bool()
+	d['batch_mr_splitkv_enabled'] = desc_bool()
+	d['batch_homogeneous_sampler_enabled'] = desc_bool()
+	d['dflash_block2_enabled'] = desc_bool()
+	d['dflash_block2_thresh'] = KnobDescriptor{ typ: 'float', unit: 'probability', min_v: 0.0, max_v: 1.0, step: 0.01, hot: true }
+	d['dflash_confidence_thresh'] = KnobDescriptor{ typ: 'float', unit: 'probability', min_v: 0.0, max_v: 1.0, step: 0.01, hot: true }
+	d['dflash_tree_row_cost'] = KnobDescriptor{ typ: 'float', unit: 'cost', min_v: 0.0, max_v: 1.0, step: 0.005, hot: true }
+	d['dflash_target_layer_offset'] = desc_int(-1, 1, true)
+	d['time_share_short_prompt_threshold'] = desc_int_unit('time_share_short_prompt_threshold', 0, 16384, 'tokens', true)
+	d['time_share_window_cap'] = desc_int_unit('time_share_window_cap', 64, 8192, 'tokens', true)
+	d['time_share_decode_share'] = KnobDescriptor{ typ: 'float', unit: 'ratio', min_v: 0.10, max_v: 0.95, step: 0.05, hot: true }
+	d['dflash_pres_penalty_enabled'] = desc_bool()
+	d['dflash_mlp_fp8'] = desc_bool()
+	d['dflash_banded_lm_enabled'] = desc_bool()
 	d['gdn_state_int8'] = desc_bool()
 	d['moe_ballot_verify_enabled'] = desc_bool()
 	d['spec_adapt_k'] = desc_bool()
@@ -159,11 +175,9 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['sparse_spec_enabled'] = desc_bool()
 	d['dual_stream_dma'] = desc_bool()
 	d['ple_markov_pref'] = desc_bool()
+	d['ple_gpu_resident'] = desc_bool()
 	d['moe_conf_topk'] = desc_bool()
 	d['moe_conf_thresh'] = KnobDescriptor{ typ: 'float', unit: 'probability', min_v: 0.0, max_v: 1.0, step: 0.01, hot: true }
-	d['nvfp4_online'] = desc_bool()
-	d['nvfp4_fast_q'] = desc_bool()
-	d['nvfp4_fast_dq'] = desc_bool()
 	d['loop_passes'] = desc_int_unit('loop_passes', 1, 4, 'passes', true)
 	d['graph_buckets'] = KnobDescriptor{
 		typ:        'list_int'
@@ -188,10 +202,14 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['draft_mode'] = KnobDescriptor{
 		typ:         'enum'
 		hot:         true
-		enum_values: ['mtp', 'dflash', 'ngram', 'off']
+		enum_values: ['mtp', 'hybrid', 'dflash', 'ngram', 'off']
 	}
 	d['loopcd_omega'] = KnobDescriptor{ typ: 'float', unit: '', min_v: 0.0, max_v: 2.0, step: 0.05, hot: true }
 	d['loopcd_ref'] = desc_int(0, 4, true)
+	d['loop_cd_enabled'] = desc_bool()
+	d['loop_cd_delta_thresh'] = KnobDescriptor{ typ: 'float', unit: '', min_v: 0.0, max_v: 1.0, step: 0.01, hot: true }
+	d['loop_cd_conf_thresh'] = KnobDescriptor{ typ: 'float', unit: '', min_v: 0.0, max_v: 1.0, step: 0.01, hot: true }
+	d['loop_recur_gate'] = KnobDescriptor{ typ: 'float', unit: '', min_v: 0.0, max_v: 1.0, step: 0.05, hot: true }
 	d['answer_temp'] = KnobDescriptor{ typ: 'float', unit: '', min_v: -1.0, max_v: 2.0, step: 0.05, hot: true }
 	d['power_mode'] = KnobDescriptor{
 		typ:         'enum'
@@ -212,10 +230,10 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	// -- boot-hard knobs (hot: false; POST answers restart-required 400) --
 	d['port'] = desc_hard_i('', 1, 65535)
 	d['model_dir'] = desc_hard_str('')
-	d['max_batch_size'] = desc_hard_i('rows', 1, 256)
+	d['max_batch_size'] = desc_hard_i('rows', 1, 4096)
 	d['max_seq_len'] = desc_hard_i('tokens', 64, 393216)
 	d['total_kv_tokens'] = desc_hard_i('tokens', 0, 100663296)
-	d['contexts'] = desc_hard_i('lanes', 1, 256)
+	d['contexts'] = desc_hard_i('lanes', 1, 4096)
 	d['page_size'] = desc_hard_i('tokens', 1, 4096)
 	d['ple_hot_rows'] = desc_hard_i('rows', 0, 1048576)
 	d['sysmem_kv_mb'] = desc_int_unit('sysmem_kv_mb', 0, 2097152, 'MiB', false)
@@ -285,7 +303,7 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 	d['kv_codec'] = KnobDescriptor{
 		typ:         'enum'
 		hot:         false
-		enum_values: ['nvfp4', 'fp8', 'fp8_e4m3', 'q8', 'k8v8', 'k8v4', 'k4v4', 'turbo4', 'fp16', 'tq3', 'tq4']
+		enum_values: ['nvfp4', 'fp8', 'fp8_e4m3', 'q8', 'k8v8', 'k8v4', 'k4v4', 'turbo4', 'fp16', 'tq3', 'tq4', 'aqua_kv']
 	}
 	d['fault_log_path'] = desc_hard_str('')
 	d['request_log_path'] = desc_hard_str('')
@@ -366,6 +384,12 @@ pub fn knob_descriptors() map[string]KnobDescriptor {
 		hot:         true
 		enum_values: ['upscale', 'replace', 'reject']
 	}
+	d['braid_kv_enabled'] = desc_bool()
+	d['sgf_orbital_enabled'] = desc_bool()
+	d['relaxkv_rerope'] = desc_bool()
+	d['factorspec_fast_forward'] = desc_bool()
+	d['selective_prefill_qkv_fp16'] = desc_bool()
+	d['swarm_dynamic_batch_enabled'] = desc_bool()
 	return d
 }
 

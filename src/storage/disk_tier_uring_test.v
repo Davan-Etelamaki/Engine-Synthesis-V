@@ -1,3 +1,6 @@
+// Scope: Persistent io_uring ring reuse, batched page reads, and clean teardown in DiskTier.
+// Targets: DiskTier put_page and read_pages_batch_uring across repeated batches.
+// Invariants: byte-exact 4 KiB page payloads restored while reusing the persistent ring until close.
 module storage
 
 import os

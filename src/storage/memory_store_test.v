@@ -1,3 +1,6 @@
+// Scope: Persistent memory store sanitization, WAL durability, expiry cleanup, and hybrid search.
+// Targets: store/retrieve, eviction/compact, TTL cleanup, list/search, and execute_memory_tool parity.
+// Invariants: WAL state survives replay and expired entries are removed without affecting live records.
 module storage
 
 import os

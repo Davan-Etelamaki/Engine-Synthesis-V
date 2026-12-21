@@ -26,6 +26,13 @@ es_status_t es_gemv_exl3_had(
     int32_t codebook_id,
     es_stream_t stream);
 
+es_status_t es_gemv_exl3_had_banded(
+    const void* x, const void* trellis, const void* suh, const void* svh,
+    void* work_x, void* y,
+    int32_t rows, int32_t k_dim, int32_t full_n_dim,
+    int32_t band0_end, int32_t band1_start, int32_t band1_end,
+    int32_t bits_per_weight, int32_t codebook_id, int32_t x_is_bf16, es_stream_t stream);
+
 /* Thread-safe private-scratch FP16 EXL3 matmul (no shared global scratch, no NVFP4 re-quant). */
 es_status_t es_gemv_exl3_had_f16_scratch(
     const void* x,
@@ -89,6 +96,32 @@ es_status_t es_gemv_exl3_had_dual(
     int32_t cb,
     es_stream_t stream);
 
+/* Fused dual EXL3 Hadamard + dual dense FP16 GEMV (GDN qkv + z + a + b). */
+es_status_t es_gemv_exl3_had_dual_ab(
+    const void* x_f16,
+    const void* trellis_a,
+    const void* suh_a,
+    const void* svh_a,
+    void* y_a_f16,
+    int32_t n_a,
+    int32_t bpw_a,
+    const void* trellis_b,
+    const void* suh_b,
+    const void* svh_b,
+    void* y_b_f16,
+    int32_t n_b,
+    int32_t bpw_b,
+    const void* w_da_f16,
+    void* y_da_f16,
+    int32_t n_da,
+    const void* w_db_f16,
+    void* y_db_f16,
+    int32_t n_db,
+    int32_t rows,
+    int32_t k,
+    int32_t cb,
+    es_stream_t stream);
+
 /* Fused dual dense FP16 GEMV (e.g. GDN in_proj_a + in_proj_b). */
 es_status_t es_gemv_dense_dual(
     const void* x_f16,
@@ -117,6 +150,19 @@ es_status_t es_gemv_dense_bf16_qkv(
     int32_t kv_dim,
     es_stream_t stream);
 
+/* Fused multi-layer BF16 K+V projection GEMM (n_layers <= 8) in one launch. */
+es_status_t es_gemv_dense_bf16_batched_kv_proj(
+    const void* x,
+    const void* const* k_ws,
+    const void* const* v_ws,
+    void* const* k_outs,
+    void* const* v_outs,
+    int32_t n_layers,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t kv_dim,
+    es_stream_t stream);
+
 /* Fused BF16 gate_proj + up_proj + silu(gate)*up GEMM in one launch. */
 es_status_t es_gemv_dense_bf16_gate_up_swiglu(
     const void* x,
@@ -126,6 +172,39 @@ es_status_t es_gemv_dense_bf16_gate_up_swiglu(
     int32_t rows,
     int32_t k_dim,
     int32_t inter_dim,
+    es_stream_t stream);
+
+/* Row-wise BF16 -> FP8 E4M3 quantization for dense MLP weights. */
+es_status_t es_quant_bf16_to_fp8_e4m3_rowwise(
+    const void* w_bf16,
+    uint8_t* w_fp8,
+    float* scales_f32,
+    int32_t rows_n,
+    int32_t cols_k,
+    es_stream_t stream);
+
+/* Fused W8A16 (FP8 E4M3 weights, BF16 activations) gate+up+SwiGLU GEMV. */
+es_status_t es_gemv_dense_bf16_fp8_gate_up_swiglu(
+    const void* x_bf16,
+    const uint8_t* wg_fp8,
+    const float* sg_f32,
+    const uint8_t* wu_fp8,
+    const float* su_f32,
+    void* out_bf16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t inter_dim,
+    es_stream_t stream);
+
+/* W8A16 (FP8 E4M3 weights, BF16 activations) dense GEMV. */
+es_status_t es_gemv_dense_bf16_fp8(
+    const void* x_bf16,
+    const uint8_t* w_fp8,
+    const float* s_f32,
+    void* y_bf16,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim,
     es_stream_t stream);
 
 /* Fused Q+Gate/K/V EXL3 Hadamard GEMV with on-the-fly Q/Gate de-interleave. */

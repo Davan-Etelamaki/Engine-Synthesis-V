@@ -76,10 +76,6 @@ pub fn parse_content_sha256_ref(url string) ?string {
 	return hex.to_lower()
 }
 
-fn is_content_sha256_ref(url string) bool {
-	return parse_content_sha256_ref(url) != none
-}
-
 // Prefix-cache-stable oldest-image eviction (`leave_out`) descriptor and plan.
 pub struct ImageEvictionEntry {
 pub:
@@ -257,10 +253,6 @@ fn probe_nvjpeg_startup() NvjpegHandle {
 	}
 }
 
-fn nvjpeg_available() bool {
-	return g_nvjpeg.available
-}
-
 struct WebpHandle {
 	available      bool
 	lib            voidptr
@@ -302,10 +294,6 @@ fn probe_webp_startup() WebpHandle {
 	return WebpHandle{
 		available: false
 	}
-}
-
-fn webp_available() bool {
-	return g_webp.available
 }
 
 fn is_webp_magic(raw []u8) bool {

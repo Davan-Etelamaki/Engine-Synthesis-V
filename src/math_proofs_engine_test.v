@@ -1,3 +1,6 @@
+// Scope: Engine-wide conservation laws and optimality invariants across KV, drafting, grammar, and tokenization.
+// Targets: PageTable/Radix conservation, slot inequalities, rejection sampling, ReplaySAM, JSON FSM, and Viterbi.
+// Invariants: cached page count matches alive non-root nodes and randomized boundary checks hold exactly.
 module main
 
 import cognition
@@ -821,7 +824,7 @@ fn test_math_suffix_tree_and_replay_sam_optimality() {
 		// --- Part A: ReplaySAM exact longest-suffix optimality ---
 		mut sam := draft.new_replay_sam(4096)
 		sam.ingest(seq)
-		sam_res := sam.match_suffix_sam(min_match, want)
+		sam_res, _ := sam.match_suffix_sam_with_pos(min_match, want, false)
 		oracle_len := oracle_longest_suffix_len(seq, min_match)
 		assert sam_res.matched == oracle_len, 'trial ${trial}: ReplaySAM matched=${sam_res.matched} != oracle=${oracle_len} (seq len=${seq.len})'
 		if oracle_len > 0 {
@@ -929,8 +932,26 @@ fn test_math_json_fsm_soundness_and_completeness() {
 	}
 	// Add multi-byte structural and adversarial tokens
 	extra_toks := [
-		'{"', '":', '",', '"}', ']}', 'true', 'false', 'null', '01', '-0.5', '1e+2',
-		'\\n', '\\u0041', '\\uZZZZ', '\\x', '  ', '\r\n', 'hello', 'a"b', '1, 2]',
+		'{"',
+		'":',
+		'",',
+		'"}',
+		']}',
+		'true',
+		'false',
+		'null',
+		'01',
+		'-0.5',
+		'1e+2',
+		'\\n',
+		'\\u0041',
+		'\\uZZZZ',
+		'\\x',
+		'  ',
+		'\r\n',
+		'hello',
+		'a"b',
+		'1, 2]',
 	]
 	for t in extra_toks {
 		vocab << t
@@ -1097,9 +1118,9 @@ fn test_math_tokenizer_invertibility_and_viterbi_optimality() {
 		'hello the world in testing!',
 		"It's a test: don't, we're, they've, I'm, she'll, he'd.",
 		'{"key": [1, 2, 3], "ok": true}\n\t\r\n',
-		'Café naïve résumé — über',          // 2-byte UTF-8
-		'你好世界！日本語テスト 한국어',          // 3-byte UTF-8
-		'🚀🔥🎉👨‍👩‍👧👍🏽',                       // 4-byte UTF-8 emojis & ZWJ
+		'Café naïve résumé — über', // 2-byte UTF-8
+		'你好世界！日本語テスト 한국어', // 3-byte UTF-8
+		'🚀🔥🎉👨‍👩‍👧👍🏽', // 4-byte UTF-8 emojis & ZWJ
 		'Mix: ASCII + é + 中 + 🚀 + \n\n  end',
 		'<|im_start|>user\nhello 🚀<|im_end|>',
 	]
@@ -1175,7 +1196,7 @@ fn test_math_tokenizer_invertibility_and_viterbi_optimality() {
 	]
 	mut saw_greedy_suboptimal := false
 	for idx, s in viterbi_cases {
-		norm := utok.normalize_spiece(s)
+		norm := utok.normalize_spiece_seg(s, utok.add_dummy_pfx)
 		// Build UTF-8 codepoint boundaries
 		mut bounds := []int{}
 		mut pos := 0

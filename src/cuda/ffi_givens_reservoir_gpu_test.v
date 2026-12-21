@@ -1,3 +1,6 @@
+// Scope: GPU FFI verification for Givens LOP3 INT4 dequant, lattice/swizzle, bump bridge, and reservoir sketch.
+// Targets: givens_lattice_reservoir CUDA FFI wrappers.
+// Invariants: FFI launch success and numerical parity vs host reference.
 module cuda
 
 fn gr_alloc_zero(bytes u64) voidptr {

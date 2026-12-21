@@ -32,24 +32,6 @@ __device__ __forceinline__ half2 decode_e2m1x2_gemv(uint8_t byte_val) {
 #endif
 }
 
-__device__ __forceinline__ float decode_exl3_state(uint16_t state, int32_t cb) {
-    uint32_t s = (uint32_t)state;
-    if (cb == 1) {  // MCG 0xCBAC1FEDu
-        uint32_t p = (s * 0xCBAC1FEDu) & 0xFFFFFFFFu;
-        int32_t q = (int32_t)(p >> 16) - 32768;
-        return (float)q * (1.24371088f / 32768.0f);
-    } else if (cb == 2) {  // MUL1 0x83DCD12Du
-        uint32_t p = (s * 0x83DCD12Du) & 0xFFFFFFFFu;
-        int32_t q = (int32_t)(p >> 16) - 32768;
-        return (float)q * (1.24371088f / 32768.0f);
-    } else {  // 3INST default
-        uint32_t x = s ^ (s >> 5);
-        x = (x * 0x9E37u) & 0xFFFFu;
-        int32_t q = (int32_t)x - 32768;
-        return (float)q * (1.24371088f / 32768.0f);
-    }
-}
-
 __global__ void gemv_nvfp4_kernel(
     const half* __restrict__ x,
     const uint8_t* __restrict__ w_packed,
@@ -78,7 +60,7 @@ __global__ void gemv_nvfp4_kernel(
         for (int blk = lane; blk < num_blocks16; blk += 32) {
             __nv_fp8_e4m3 sf = s_col[blk];
             sf.__x &= 0x7Fu;
-            float sc = (float)sf;
+            float sc = (sf.__x == 0x7Fu) ? 0.0f : (float)sf;
             uint32_t p0 = w_u32[blk * 2 + 0];
             uint32_t p1 = w_u32[blk * 2 + 1];
             float blk_sum = 0.0f;
@@ -101,7 +83,7 @@ __global__ void gemv_nvfp4_kernel(
             half2 wd = decode_e2m1x2_gemv(w_col[k2]);
             __nv_fp8_e4m3 sf = s_col[k2 / 8];
             sf.__x &= 0x7Fu;
-            float sc = (float)sf;
+            float sc = (sf.__x == 0x7Fu) ? 0.0f : (float)sf;
             int k0 = k2 * 2;
             float x0 = __half2float(x_row[k0]);
             float x1 = (k0 + 1 < k_dim) ? __half2float(x_row[k0 + 1]) : 0.0f;
@@ -116,73 +98,6 @@ __global__ void gemv_nvfp4_kernel(
     }
 }
 
-__global__ void gemv_exl3_kernel(
-    const half* __restrict__ x,
-    const uint32_t* __restrict__ w_packed,
-    const half* __restrict__ scales,
-    half* __restrict__ y,
-    int32_t k_dim,
-    int32_t n_dim,
-    int32_t bits_per_weight,
-    int32_t codebook_id)
-{
-    int row = blockIdx.y;
-    int col = blockIdx.x * blockDim.y + threadIdx.y;
-    if (col >= n_dim) return;
-
-    int lane = threadIdx.x;
-    const half* x_row = x + (int64_t)row * k_dim;
-    int32_t words_per_col = (int32_t)(((int64_t)k_dim * bits_per_weight + 31) / 32);
-    const uint32_t* w_col = w_packed + (int64_t)col * words_per_col;
-    uint32_t mask = (bits_per_weight == 16) ? 0xFFFFu : ((1u << bits_per_weight) - 1u);
-    int32_t sc_k = (k_dim + 127) / 128;
-
-    float acc = 0.0f;
-    if ((k_dim & 15) == 0 && bits_per_weight < 16) {
-        int num_blks = k_dim / 16;
-        for (int blk = lane; blk < num_blks; blk += 32) {
-            int k_base = blk * 16;
-            float sc = scales ? __half2float(scales[(int64_t)col * sc_k + (k_base / 128)]) : 1.0f;
-            uint32_t state = 0;
-            float blk_sum = 0.0f;
-            #pragma unroll
-            for (int t = 0; t < 16; ++t) {
-                int k = k_base + t;
-                int64_t bit_off = (int64_t)k * bits_per_weight;
-                int w_idx = (int)(bit_off >> 5);
-                int bit_sh = (int)(bit_off & 31);
-                uint32_t raw = w_col[w_idx] >> bit_sh;
-                if (bit_sh + bits_per_weight > 32 && w_idx + 1 < words_per_col) {
-                    raw |= w_col[w_idx + 1] << (32 - bit_sh);
-                }
-                state = ((state << bits_per_weight) | (raw & mask)) & 0xFFFFu;
-                float w = decode_exl3_state((uint16_t)state, codebook_id);
-                blk_sum += __half2float(x_row[k]) * w;
-            }
-            acc += blk_sum * sc;
-        }
-    } else {
-        for (int k = lane; k < k_dim; k += 32) {
-            int64_t bit_off = (int64_t)k * bits_per_weight;
-            int w_idx = (int)(bit_off >> 5);
-            int bit_sh = (int)(bit_off & 31);
-            uint32_t raw = w_col[w_idx] >> bit_sh;
-            if (bit_sh + bits_per_weight > 32 && w_idx + 1 < words_per_col) {
-                raw |= w_col[w_idx + 1] << (32 - bit_sh);
-            }
-            uint16_t state = (uint16_t)(raw & mask);
-            float w = decode_exl3_state(state, codebook_id);
-            float sc = scales ? __half2float(scales[(int64_t)col * sc_k + (k / 128)]) : 1.0f;
-            acc += __half2float(x_row[k]) * w * sc;
-        }
-    }
-    for (int m = 16; m > 0; m >>= 1) {
-        acc += __shfl_xor_sync(0xFFFFFFFFu, acc, m);
-    }
-    if (lane == 0) {
-        y[(int64_t)row * n_dim + col] = __float2half(acc);
-    }
-}
 
 }  // namespace
 
@@ -197,6 +112,7 @@ es_status_t es_gemv_nvfp4(
         return ES_ERR_INVALID_ARG;
     }
     if (rows <= 0) return ES_OK;
+    if (rows > 65535) return ES_ERR_INVALID_ARG;
     dim3 block(32, 8, 1);
     dim3 grid((unsigned)((n_dim + 7) / 8), (unsigned)rows, 1);
     gemv_nvfp4_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(

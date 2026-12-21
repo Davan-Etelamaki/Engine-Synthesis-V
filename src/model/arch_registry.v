@@ -26,6 +26,7 @@ pub enum ArchFamily {
 	mimo_vl
 	embedding_gemma2
 	kronecker_lstm
+	nemochonk
 	custom_plugin
 }
 
@@ -48,6 +49,12 @@ pub:
 	has_kronecker_recurrence bool
 	has_vector_decay         bool
 	is_encoder_only          bool
+	has_gdp                  bool
+	has_wide_residual        bool
+	has_shortcut_moe         bool
+	has_squared_relu         bool
+	has_nope                 bool
+	has_dsa_indexer          bool
 }
 
 pub struct ArchFamilyDescriptor {
@@ -312,6 +319,23 @@ pub fn new_default_arch_registry() ArchRegistry {
 				has_kronecker_recurrence: true
 				has_vector_decay:         true
 				has_swa:                  true
+			}
+		},
+		ArchFamilyDescriptor{
+			family:             .nemochonk
+			id:                 'nemochonk'
+			hf_architectures:   ['Mistral5ForConditionalGeneration', 'Mistral5ForCausalLM', 'NemoChonkForCausalLM', 'NemoChonkForConditionalGeneration', 'mistral5']
+			gguf_arch:          'mistral5'
+			default_rope_theta: 1000000.0
+			caps:               ArchCapabilities{
+				has_dsa:           true
+				has_dsa_indexer:   true
+				has_moe:           true
+				has_gdp:           true
+				has_wide_residual: true
+				has_shortcut_moe:  true
+				has_squared_relu:  true
+				has_nope:          true
 			}
 		},
 	]

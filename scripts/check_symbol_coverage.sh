@@ -8,7 +8,7 @@
 #
 # Check 2 (CUDA Kernel Test Depth):
 #   Scans every exported `es_*` function in --header and verifies it is actually invoked
-#   (`es_foo(`) in non-comment code inside --cuda-tests-dir/test_*.cu, and that the test
+#   (`es_foo(`) in non-comment code inside --cuda-tests-dir/**/test_*.cu, and that the test
 #   file contains real assertion/check logic.
 #
 # Check 3 (--self-test):
@@ -369,7 +369,7 @@ if [[ "${V_MISSING_COUNT}" -gt 0 ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Check 2: CUDA Kernel Test Depth (es_* in es_kernels.h vs tests/cuda/test_*.cu)
+# Check 2: CUDA Kernel Test Depth (es_* in es_kernels.h vs tests/cuda/**/test_*.cu)
 # ---------------------------------------------------------------------------
 CUDA_EXPORTS="${WORK_TMP}/cuda_exports.txt"
 CUDA_TEST_FILES="${WORK_TMP}/cuda_test_files.txt"
@@ -430,7 +430,7 @@ if [[ "${CUDA_EXPORT_TOTAL}" -eq 0 ]]; then
     exit 2
 fi
 
-find "${CUDA_TESTS_DIR}" -maxdepth 1 -type f -name 'test_*.cu' | sort > "${CUDA_TEST_FILES}"
+find "${CUDA_TESTS_DIR}" -type f -name 'test_*.cu' | sort > "${CUDA_TEST_FILES}"
 : > "${CUDA_COVERED_SYMS}"
 : > "${CUDA_NO_ASSERT_FILES}"
 

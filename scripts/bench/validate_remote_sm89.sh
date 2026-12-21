@@ -238,6 +238,4 @@ Report: \`${OUT_JSON}\`
 EOF
 
 [[ "$(jq -r '.gates.all_passed' "$OUT_JSON")" == "true" ]]
-if [[ "${ESV_SKIP_PERF_FLOOR:-0}" != "1" ]]; then
-  "${SCRIPT_DIR}/check_perf_regression.sh" sm89-host_sm89 "$OUT_JSON"
-fi
+"${SCRIPT_DIR}/check_perf_regression.sh" sm89-host_sm89 "$OUT_JSON"

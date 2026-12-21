@@ -439,19 +439,6 @@ pub fn (mut f JsonGrammarFsm) feed_str(s string) bool {
 	return true
 }
 
-fn (mut f JsonGrammarFsm) feed_bytes(b []u8) bool {
-	mut probe := *f
-	for ch in b {
-		if !probe.feed_byte(ch) {
-			return false
-		}
-	}
-	unsafe {
-		*f = probe
-	}
-	return true
-}
-
 pub fn (f &JsonGrammarFsm) allows_token_str(tok string) bool {
 	mut probe := *f
 	for i := 0; i < tok.len; i++ {

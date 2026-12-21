@@ -42,69 +42,6 @@ pub fn trim_at_eos(tokens []u32, eos_tokens []u32, avoid_leading_eos bool) []u32
 	return tokens.clone()
 }
 
-// draft_by_mode dispatches across all 6 n-gram retrieval modes with EOS-boundary avoidance.
-fn (mut sam ReplaySAM) draft_by_mode(mode NgramMode, recent []u32, max_len int, eos_tokens []u32, st &SuffixTreeDrafter, mut si SuffixIndex) SuffixMatch {
-	if max_len <= 0 {
-		return SuffixMatch{}
-	}
-	mut raw := SuffixMatch{}
-	match mode {
-		.exact_longest {
-			raw = sam.match_suffix_sam(4, max_len)
-		}
-		.suffix_tree {
-			if st != unsafe { nil } {
-				d := st.draft(recent, max_len, 0.5)
-				raw = SuffixMatch{
-					matched: if d.len > 0 { 4 } else { 0 }
-					draft:   d
-				}
-			}
-		}
-		.rolling_hash {
-			if recent.len > 0 {
-				raw = si.match_fast(recent, max_len)
-			}
-		}
-		.sticky_follow {
-			raw = sam.match_sticky_follow(recent, max_len)
-		}
-		.periodic_tile {
-			raw = sam.match_suffix_sam_tiled(4, max_len)
-		}
-		.hybrid_cascade {
-			// Cascade: sticky_follow -> exact_longest -> periodic_tile -> suffix_tree -> rolling_hash
-			raw = sam.match_sticky_follow(recent, max_len)
-			if raw.draft.len == 0 {
-				raw = sam.match_suffix_sam(4, max_len)
-			}
-			if raw.draft.len == 0 {
-				raw = sam.match_suffix_sam_tiled(4, max_len)
-			}
-			if raw.draft.len == 0 && st != unsafe { nil } {
-				d := st.draft(recent, max_len, 0.5)
-				if d.len > 0 {
-					raw = SuffixMatch{
-						matched: 4
-						draft:   d
-					}
-				}
-			}
-			if raw.draft.len == 0 && recent.len > 0 {
-				raw = si.match_fast(recent, max_len)
-			}
-		}
-	}
-	trimmed := trim_at_eos(raw.draft, eos_tokens, true)
-	if trimmed.len == 0 {
-		return SuffixMatch{}
-	}
-	return SuffixMatch{
-		matched: raw.matched
-		draft:   trimmed
-	}
-}
-
 pub struct SpecLookupSplice {
 pub:
 	tokens             []u32
@@ -222,9 +159,14 @@ pub fn graft_pld_leaves(context []u32, neural_spine []u32, mut sam ReplaySAM, co
 			grafted:         false
 		}
 	}
-	// Search most recent matching position in sam.tokens for `query` tail.
+	// Search most recent matching position in sam.tokens for `query` tail (bounded window).
 	mut hit_pos := -1
-	for cand := sam.tokens.len - 1; cand >= anchor; cand-- {
+	scan_floor := if sam.tokens.len > 4096 && sam.tokens.len - 4096 > anchor {
+		sam.tokens.len - 4096
+	} else {
+		anchor
+	}
+	for cand := sam.tokens.len - 1; cand >= scan_floor; cand-- {
 		if matches_recent_tail(sam.tokens, query, cand, anchor) {
 			hit_pos = cand
 			break
@@ -461,4 +403,54 @@ pub fn splice_virtual_tail_suffix(context []u32, neural_draft []u32, sam &Replay
 	out << neural_draft
 	out << ext
 	return out
+}
+
+pub const failed_pair_ring_cap = 64
+
+// 64-entry per-request negative ring suppressing recently rejected (anchor_tok, first_cont_tok)
+// suffix transitions so they are not repeatedly re-proposed in the same request.
+pub struct FailedPairRing {
+pub mut:
+	anchors [64]u32
+	conts   [64]u32
+	valid   [64]bool
+	head    int
+	count   int
+}
+
+pub fn new_failed_pair_ring() FailedPairRing {
+	return FailedPairRing{}
+}
+
+pub fn (mut r FailedPairRing) record_failed_pair(anchor_tok u32, first_cont_tok u32) {
+	if r.is_failed_pair(anchor_tok, first_cont_tok) {
+		return
+	}
+	idx := r.head & (failed_pair_ring_cap - 1)
+	r.anchors[idx] = anchor_tok
+	r.conts[idx] = first_cont_tok
+	r.valid[idx] = true
+	r.head = (idx + 1) & (failed_pair_ring_cap - 1)
+	if r.count < failed_pair_ring_cap {
+		r.count++
+	}
+}
+
+pub fn (r &FailedPairRing) is_failed_pair(anchor_tok u32, first_cont_tok u32) bool {
+	for i in 0 .. failed_pair_ring_cap {
+		if r.valid[i] && r.anchors[i] == anchor_tok && r.conts[i] == first_cont_tok {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn (mut r FailedPairRing) clear() {
+	for i in 0 .. failed_pair_ring_cap {
+		r.anchors[i] = 0
+		r.conts[i] = 0
+		r.valid[i] = false
+	}
+	r.head = 0
+	r.count = 0
 }

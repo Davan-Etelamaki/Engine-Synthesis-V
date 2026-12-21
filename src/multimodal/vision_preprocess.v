@@ -48,10 +48,19 @@ fn sniff_png_dimensions(raw []u8) !ImageHeaderInfo {
 
 fn is_jpeg_sof_marker(m u8) bool {
 	return m in [
-		u8(0xC0), 0xC1, 0xC2, 0xC3,
-		0xC5, 0xC6, 0xC7,
-		0xC9, 0xCA, 0xCB,
-		0xCD, 0xCE, 0xCF,
+		u8(0xC0),
+		0xC1,
+		0xC2,
+		0xC3,
+		0xC5,
+		0xC6,
+		0xC7,
+		0xC9,
+		0xCA,
+		0xCB,
+		0xCD,
+		0xCE,
+		0xCF,
 	]
 }
 
@@ -293,24 +302,25 @@ pub fn check_png_zlib_bomb(raw []u8) ! {
 		|| raw[4] != 0x0D || raw[5] != 0x0A || raw[6] != 0x1A || raw[7] != 0x0A {
 		return
 	}
-	mut pos := 8
+	mut pos := u64(8)
 	mut have_ihdr := false
 	mut expected := u64(0)
 	mut idat := []u8{}
-	max_raw_idat := 64 * 1024 * 1024
-	for pos + 12 <= raw.len {
-		clen := int(binary.big_endian_u32(raw[pos..pos + 4]))
-		if clen < 0 || pos + 12 + clen > raw.len {
+	max_raw_idat := u64(64 * 1024 * 1024)
+	raw_len := u64(raw.len)
+	for pos + 12 <= raw_len {
+		clen := u64(binary.big_endian_u32(raw[int(pos)..int(pos + 4)]))
+		if clen > raw_len - pos - 12 {
 			break
 		}
-		ctype := raw[pos + 4..pos + 8].bytestr()
+		ctype := raw[int(pos + 4)..int(pos + 8)].bytestr()
 		dstart := pos + 8
 		dend := dstart + clen
 		if ctype == 'IHDR' && clen >= 13 {
-			w := binary.big_endian_u32(raw[dstart..dstart + 4])
-			h := binary.big_endian_u32(raw[dstart + 4..dstart + 8])
-			bit_depth := raw[dstart + 8]
-			color_type := raw[dstart + 9]
+			w := binary.big_endian_u32(raw[int(dstart)..int(dstart + 4)])
+			h := binary.big_endian_u32(raw[int(dstart + 4)..int(dstart + 8)])
+			bit_depth := raw[int(dstart + 8)]
+			color_type := raw[int(dstart + 9)]
 			channels := match color_type {
 				0, 3 { u64(1) }
 				2 { u64(3) }
@@ -323,10 +333,10 @@ pub fn check_png_zlib_bomb(raw []u8) ! {
 			expected = row_bytes * u64(h)
 			have_ihdr = true
 		} else if ctype == 'IDAT' {
-			if idat.len + clen > max_raw_idat {
+			if u64(idat.len) + clen > max_raw_idat {
 				return error('PNG IDAT stream exceeds 64 MiB raw size limit')
 			}
-			idat << raw[dstart..dend]
+			idat << raw[int(dstart)..int(dend)]
 		} else if ctype == 'IEND' {
 			break
 		}
@@ -357,10 +367,6 @@ pub fn check_png_zlib_bomb(raw []u8) ! {
 }
 
 // Decode JPEG, PNG, WebP, BMP, GIF, TGA, PSD, PNM via libwebp / optional nvJPEG / stbi, with EXIF auto-rotation and raw RGB fallback.
-fn decode_image_bytes(mime string, raw []u8, fallback_w int, fallback_h int) !DecodedImage {
-	return decode_image_bytes_with_stream(mime, raw, fallback_w, fallback_h, cuda.Stream(unsafe { nil }))
-}
-
 fn decode_image_bytes_with_stream(mime string, raw []u8, fallback_w int, fallback_h int, stream cuda.Stream) !DecodedImage {
 	if raw.len == 0 {
 		return error('empty image buffer')
@@ -414,7 +420,8 @@ fn decode_image_bytes_with_stream(mime string, raw []u8, fallback_w int, fallbac
 			rgb:      rgb
 		}
 		return apply_exif_orientation(decoded, orient)
-	} else if has_encoded_image_magic(raw) || mime in ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/bmp', 'image/webp'] {
+	} else if has_encoded_image_magic(raw) || mime in ['image/png', 'image/jpeg', 'image/jpg',
+		'image/gif', 'image/bmp', 'image/webp'] {
 		return error('failed to decode ${mime} image via stbi (${raw.len} bytes)')
 	}
 
@@ -437,9 +444,11 @@ fn decode_image_bytes_with_stream(mime string, raw []u8, fallback_w int, fallbac
 		return error('raw RGB dimensions exceed safe bounds: ${w}x${h}')
 	}
 	need := w * h * 3
+	if raw.len < need {
+		return error('truncated raw RGB buffer: got ${raw.len} bytes, need ${need} for ${w}x${h}')
+	}
 	mut rgb := []u8{len: need}
-	copy_len := if raw.len < need { raw.len } else { need }
-	for i := 0; i < copy_len; i++ {
+	for i := 0; i < need; i++ {
 		rgb[i] = raw[i]
 	}
 	return DecodedImage{
@@ -793,9 +802,18 @@ pub fn build_vit_packed_layout(imgs []DecodedImage, vcfg VisionModelConfig, prec
 	if imgs.len == 0 {
 		return error('build_vit_packed_layout requires at least one image')
 	}
-	ps := if vcfg.patch_size > 0 { vcfg.patch_size } else { 16 }
+	if vcfg.patch_size <= 0 {
+		return error('invalid vision patch_size: ${vcfg.patch_size}')
+	}
+	if vcfg.spatial_merge_size <= 0 {
+		return error('invalid vision spatial_merge_size: ${vcfg.spatial_merge_size}')
+	}
+	if vcfg.num_heads <= 0 {
+		return error('invalid vision num_heads: ${vcfg.num_heads}')
+	}
+	ps := vcfg.patch_size
 	tp := if vcfg.temporal_patch_size > 0 { vcfg.temporal_patch_size } else { 2 }
-	merge := if vcfg.spatial_merge_size > 0 { vcfg.spatial_merge_size } else { 2 }
+	merge := vcfg.spatial_merge_size
 	merge_sq := merge * merge
 	patch_dim := 3 * tp * ps * ps
 
@@ -814,6 +832,12 @@ pub fn build_vit_packed_layout(imgs []DecodedImage, vcfg VisionModelConfig, prec
 		}
 		flat, gt, gh, gw := preprocess_qwen3_vl_image(img, vcfg)!
 		seq_len := gt * gh * gw
+		if seq_len <= 0 || seq_len % merge_sq != 0 {
+			return error('invalid packed vision seq_len=${seq_len} for spatial_merge_size=${merge}')
+		}
+		if gh <= 0 || gw <= 0 || gh % merge != 0 || gw % merge != 0 {
+			return error('invalid packed vision grid ${gh}x${gw} for spatial_merge_size=${merge}')
+		}
 		merged_len := seq_len / merge_sq
 		inv_freq := qwen2_position_embedding_grid_2d(gt, gh, gw, vcfg.head_dim, merge, vcfg.rope_theta)
 		ih := fnv1a_hash_bytes(img.rgb)
@@ -886,31 +910,19 @@ pub fn should_tap_deepstack_layer(vcfg VisionModelConfig, block_idx int) int {
 	return -1
 }
 
-// Element-wise DeepStack visual feature injection into LLM hidden states at [img_start_pos, img_start_pos + num_img_tokens).
-fn inject_deepstack_into_llm_hidden(mut llm_hidden []f32, img_start_pos int, num_img_tokens int, hidden_size int, tap_f16 []u16) ! {
-	if img_start_pos < 0 || num_img_tokens <= 0 || hidden_size <= 0 {
-		return error('invalid DeepStack injection bounds: start=${img_start_pos} toks=${num_img_tokens} h=${hidden_size}')
-	}
-	need := num_img_tokens * hidden_size
-	if tap_f16.len < need {
-		return error('DeepStack tap buffer too small: got ${tap_f16.len}, need ${need}')
-	}
-	base := img_start_pos * hidden_size
-	if base + need > llm_hidden.len {
-		return error('DeepStack injection out of LLM hidden bounds: end=${base + need}, len=${llm_hidden.len}')
-	}
-	for i := 0; i < need; i++ {
-		llm_hidden[base + i] += f16_bits_to_f32(tap_f16[i])
-	}
-}
-
 // Exact Qwen3-VL patch extraction in spatial-merge order:
 // (t, gh/merge, gw/merge, merge, merge, c, temporal_patch_size, ps, ps)
 // Returns (flatten_patches_f16, grid_t, grid_h, grid_w).
 pub fn preprocess_qwen3_vl_image(img DecodedImage, vcfg VisionModelConfig) !([]u16, int, int, int) {
-	ps := if vcfg.patch_size > 0 { vcfg.patch_size } else { 16 }
+	if vcfg.patch_size <= 0 {
+		return error('invalid vision patch_size: ${vcfg.patch_size}')
+	}
+	if vcfg.spatial_merge_size <= 0 {
+		return error('invalid vision spatial_merge_size: ${vcfg.spatial_merge_size}')
+	}
+	ps := vcfg.patch_size
 	tp := if vcfg.temporal_patch_size > 0 { vcfg.temporal_patch_size } else { 2 }
-	merge := if vcfg.spatial_merge_size > 0 { vcfg.spatial_merge_size } else { 2 }
+	merge := vcfg.spatial_merge_size
 	factor := ps * merge
 
 	eff_min, eff_max := effective_min_max_pixels(vcfg)
@@ -925,12 +937,11 @@ pub fn preprocess_qwen3_vl_image(img DecodedImage, vcfg VisionModelConfig) !([]u
 	mut flat := []u16{len: num_patches * patch_dim}
 
 	inv255 := f32(1.0 / 255.0)
-	inv_std := [
-		if vcfg.image_std[0] != 0.0 { f32(1.0) / vcfg.image_std[0] } else { f32(2.0) },
-		if vcfg.image_std[1] != 0.0 { f32(1.0) / vcfg.image_std[1] } else { f32(2.0) },
-		if vcfg.image_std[2] != 0.0 { f32(1.0) / vcfg.image_std[2] } else { f32(2.0) },
-	]!
+	inv_std := validate_vision_inv_std(vcfg.image_std)!
 
+	if grid_h <= 0 || grid_w <= 0 || grid_h % merge != 0 || grid_w % merge != 0 {
+		return error('invalid vision grid ${grid_h}x${grid_w} for spatial_merge_size=${merge}')
+	}
 	gh_m := grid_h / merge
 	gw_m := grid_w / merge
 	mut row_idx := 0
@@ -968,64 +979,73 @@ pub fn preprocess_qwen3_vl_image(img DecodedImage, vcfg VisionModelConfig) !([]u
 	return flat, grid_t, grid_h, grid_w
 }
 
-// Temporal frame-pair patch extraction for native video input (temporal_patch_size = 2):
-// slot 0 carries frame_a, slot 1 carries frame_b in spatial-merge order.
-pub fn preprocess_qwen3_vl_frame_pair(img_a DecodedImage, img_b DecodedImage, vcfg VisionModelConfig) ([]u16, int, int, int) {
-	ps := if vcfg.patch_size > 0 { vcfg.patch_size } else { 16 }
+// Strict temporal frame-pair patch extraction with fail-fast validation.
+pub fn preprocess_qwen3_vl_frame_pair_strict(img_a DecodedImage, img_b DecodedImage, vcfg VisionModelConfig) !([]u16, int, int, int) {
+	if vcfg.patch_size <= 0 {
+		return error('invalid vision patch_size: ${vcfg.patch_size}')
+	}
+	if vcfg.spatial_merge_size <= 0 {
+		return error('invalid vision spatial_merge_size: ${vcfg.spatial_merge_size}')
+	}
+	ps := vcfg.patch_size
 	tp := if vcfg.temporal_patch_size > 0 { vcfg.temporal_patch_size } else { 2 }
-	merge := if vcfg.spatial_merge_size > 0 { vcfg.spatial_merge_size } else { 2 }
+	merge := vcfg.spatial_merge_size
 	factor := ps * merge
 
 	eff_min, eff_max := effective_min_max_pixels(vcfg)
-	new_h, new_w := qwen2_smart_resize(img_a.height, img_a.width, factor, eff_min, eff_max) or {
-		factor, factor
-	}
+	new_h, new_w := qwen2_smart_resize(img_a.height, img_a.width, factor, eff_min, eff_max)!
 	res_a := resize_rgb_smart(img_a, new_h, new_w)
 	res_b := resize_rgb_smart(img_b, new_h, new_w)
 
-	grid_t := 1
+	same_frame := img_a.width == img_b.width && img_a.height == img_b.height && img_a.rgb == img_b.rgb
+	grid_t := if tp == 1 && !same_frame { 2 } else { 1 }
 	grid_h := new_h / ps
 	grid_w := new_w / ps
+	if grid_h <= 0 || grid_w <= 0 || grid_h % merge != 0 || grid_w % merge != 0 {
+		return error('invalid vision frame-pair grid ${grid_h}x${grid_w} for spatial_merge_size=${merge}')
+	}
 	num_patches := grid_t * grid_h * grid_w
 	patch_dim := 3 * tp * ps * ps
 	mut flat := []u16{len: num_patches * patch_dim}
 
 	inv255 := f32(1.0 / 255.0)
-	inv_std := [
-		if vcfg.image_std[0] != 0.0 { f32(1.0) / vcfg.image_std[0] } else { f32(2.0) },
-		if vcfg.image_std[1] != 0.0 { f32(1.0) / vcfg.image_std[1] } else { f32(2.0) },
-		if vcfg.image_std[2] != 0.0 { f32(1.0) / vcfg.image_std[2] } else { f32(2.0) },
-	]!
+	inv_std := validate_vision_inv_std(vcfg.image_std)!
 
 	gh_m := grid_h / merge
 	gw_m := grid_w / merge
 	mut row_idx := 0
-	for bh := 0; bh < gh_m; bh++ {
-		for bw := 0; bw < gw_m; bw++ {
-			for mh := 0; mh < merge; mh++ {
-				for mw := 0; mw < merge; mw++ {
-					py_base := (bh * merge + mh) * ps
-					px_base := (bw * merge + mw) * ps
-					mut col := row_idx * patch_dim
-					for c := 0; c < 3; c++ {
-						mean_c := vcfg.image_mean[c]
-						istd_c := inv_std[c]
-						for t_slot := 0; t_slot < tp; t_slot++ {
-							src_rgb := if t_slot == 0 { res_a.rgb } else { res_b.rgb }
-							for py := 0; py < ps; py++ {
-								iy := py_base + py
-								row_rgb := iy * new_w
-								for px := 0; px < ps; px++ {
-									ix := px_base + px
-									pix := f32(src_rgb[(row_rgb + ix) * 3 + c]) * inv255
-									norm_v := (pix - mean_c) * istd_c
-									flat[col] = f32_to_f16_bits(norm_v)
-									col++
+	for t_idx := 0; t_idx < grid_t; t_idx++ {
+		for bh := 0; bh < gh_m; bh++ {
+			for bw := 0; bw < gw_m; bw++ {
+				for mh := 0; mh < merge; mh++ {
+					for mw := 0; mw < merge; mw++ {
+						py_base := (bh * merge + mh) * ps
+						px_base := (bw * merge + mw) * ps
+						mut col := row_idx * patch_dim
+						for c := 0; c < 3; c++ {
+							mean_c := vcfg.image_mean[c]
+							istd_c := inv_std[c]
+							for t_slot := 0; t_slot < tp; t_slot++ {
+								src_rgb := if tp == 1 {
+									if t_idx == 0 { res_a.rgb } else { res_b.rgb }
+								} else {
+									if t_slot == 0 { res_a.rgb } else { res_b.rgb }
+								}
+								for py := 0; py < ps; py++ {
+									iy := py_base + py
+									row_rgb := iy * new_w
+									for px := 0; px < ps; px++ {
+										ix := px_base + px
+										pix := f32(src_rgb[(row_rgb + ix) * 3 + c]) * inv255
+										norm_v := (pix - mean_c) * istd_c
+										flat[col] = f32_to_f16_bits(norm_v)
+										col++
+									}
 								}
 							}
 						}
+						row_idx++
 					}
-					row_idx++
 				}
 			}
 		}
@@ -1038,7 +1058,9 @@ pub fn fast_pos_embed_interpolate(pos_embed_f32 []f32, num_pos_emb int, hidden_s
 	side := int(math.round(math.sqrt(f64(num_pos_emb))))
 	seq_len := grid_t * grid_h * grid_w
 	mut out := []u16{len: seq_len * hidden_size}
-	if side <= 0 || hidden_size <= 0 || seq_len <= 0 || pos_embed_f32.len < num_pos_emb * hidden_size {
+	if side <= 0 || hidden_size <= 0 || seq_len <= 0 || merge_size <= 0 || grid_h <= 0 || grid_w <= 0
+		|| grid_h % merge_size != 0 || grid_w % merge_size != 0
+		|| pos_embed_f32.len < num_pos_emb * hidden_size {
 		return out
 	}
 
@@ -1116,7 +1138,8 @@ pub fn qwen2_position_embedding_grid_2d(grid_t int, grid_h int, grid_w int, head
 	half_dim := dim / 2
 	seq_len := grid_t * grid_h * grid_w
 	mut out := []f32{len: seq_len * dim}
-	if seq_len <= 0 || dim <= 0 || half_dim <= 0 {
+	if seq_len <= 0 || dim <= 0 || half_dim <= 0 || merge_size <= 0 || grid_h <= 0 || grid_w <= 0
+		|| grid_h % merge_size != 0 || grid_w % merge_size != 0 {
 		return out
 	}
 
@@ -1139,6 +1162,52 @@ pub fn qwen2_position_embedding_grid_2d(grid_t int, grid_h int, grid_w int, head
 						for k := 0; k < half_dim; k++ {
 							out[base + k] = f32(y * inv_freq[k])
 							out[base + half_dim + k] = f32(x * inv_freq[k])
+						}
+						row++
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Pixtral 2D RoPE angle table matching mistral-inference/vLLM precompute_freqs_cis_2d:
+// base freqs = 1 / theta^(2*m / head_dim) for m in [0, head_dim/2),
+// freqs_h uses even indices freqs[::2] (4*k / head_dim),
+// freqs_w uses odd indices freqs[1::2] ((4*k+2) / head_dim),
+// concatenated [freqs_h, freqs_w] per spatial-merge-ordered token for interleaved (2j, 2j+1) rotation.
+pub fn pixtral_position_embedding_grid_2d(grid_t int, grid_h int, grid_w int, head_dim int, merge_size int, theta f32) []f32 {
+	half_d := head_dim / 2
+	quarter_d := half_d / 2
+	seq_len := grid_t * grid_h * grid_w
+	mut out := []f32{len: seq_len * half_d}
+	if seq_len <= 0 || half_d <= 0 || quarter_d <= 0 || merge_size <= 0
+		|| grid_h <= 0 || grid_w <= 0 || grid_h % merge_size != 0 || grid_w % merge_size != 0 {
+		return out
+	}
+
+	mut inv_freq_h := []f64{len: quarter_d}
+	mut inv_freq_w := []f64{len: quarter_d}
+	for k := 0; k < quarter_d; k++ {
+		inv_freq_h[k] = 1.0 / math.pow(f64(theta), f64(4 * k) / f64(head_dim))
+		inv_freq_w[k] = 1.0 / math.pow(f64(theta), f64(4 * k + 2) / f64(head_dim))
+	}
+
+	gh_m := grid_h / merge_size
+	gw_m := grid_w / merge_size
+	mut row := 0
+	for _ in 0 .. grid_t {
+		for bh := 0; bh < gh_m; bh++ {
+			for bw := 0; bw < gw_m; bw++ {
+				for mh := 0; mh < merge_size; mh++ {
+					for mw := 0; mw < merge_size; mw++ {
+						y := f64(bh * merge_size + mh)
+						x := f64(bw * merge_size + mw)
+						base := row * half_d
+						for k := 0; k < quarter_d; k++ {
+							out[base + k] = f32(y * inv_freq_h[k])
+							out[base + quarter_d + k] = f32(x * inv_freq_w[k])
 						}
 						row++
 					}
@@ -1185,4 +1254,3 @@ pub fn guard_image_or_note(bytes []u8, mode ImageGuardMode) (bool, string) {
 	}
 	return true, ''
 }
-

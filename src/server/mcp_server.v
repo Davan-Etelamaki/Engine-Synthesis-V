@@ -4,6 +4,8 @@ import cognition
 import json2
 import net.http
 import storage
+import strings
+import substrate
 
 fn mcp_id_json(m map[string]json2.Any) string {
 	if v := m['id'] {
@@ -36,6 +38,43 @@ fn mcp_tools_list_json() string {
 		']}'
 }
 
+fn mcp_required_scope_for_tool(tool_name string) substrate.ApiKeyScope {
+	return match tool_name {
+		'esv_knobs_set', 'esv_benchmark' { .admin }
+		'esv_prewarm' { .inference }
+		else { .read }
+	}
+}
+
+fn (mut h Handler) authorize_mcp_scope(req http.Request, required substrate.ApiKeyScope) (bool, string) {
+	master_key := h.active_api_key()
+	if !h.scoped_auth.is_configured() {
+		if master_key.len == 0 {
+			return true, ''
+		}
+		presented := extract_presented_api_key(req)
+		if presented.len == 0 || !constant_time_eq(presented, master_key) {
+			return false, 'Unauthorized'
+		}
+		return true, ''
+	}
+	presented := extract_presented_api_key(req)
+	if presented.len == 0 {
+		return false, 'Unauthorized'
+	}
+	if master_key.len > 0 && constant_time_eq(presented, master_key) {
+		return true, ''
+	}
+	recognized, allowed := h.scoped_auth.authorize_status(presented, required)
+	if !recognized {
+		return false, 'Unauthorized'
+	}
+	if !allowed {
+		return false, 'Forbidden: insufficient API key scope'
+	}
+	return true, ''
+}
+
 // handle_mcp implements the built-in MCP JSON-RPC 2.0 management server on POST /mcp.
 pub fn (mut h Handler) handle_mcp(req http.Request) http.Response {
 	if req.method != .post {
@@ -66,7 +105,7 @@ pub fn (mut h Handler) handle_mcp(req http.Request) http.Response {
 			params := params_any.as_map()
 			tool_name := if v := params['name'] { v.str() } else { '' }
 			args := if v := params['arguments'] { v.as_map() } else { map[string]json2.Any{} }
-			return h.dispatch_mcp_tool(id_json, tool_name, args)
+			return h.dispatch_mcp_tool(req, id_json, tool_name, args)
 		}
 		else {
 			return mcp_err_resp(id_json, -32601, 'Method not found: ${method}')
@@ -74,7 +113,12 @@ pub fn (mut h Handler) handle_mcp(req http.Request) http.Response {
 	}
 }
 
-fn (mut h Handler) dispatch_mcp_tool(id_json string, tool_name string, args map[string]json2.Any) http.Response {
+fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name string, args map[string]json2.Any) http.Response {
+	req_scope := mcp_required_scope_for_tool(tool_name)
+	auth_ok, auth_msg := h.authorize_mcp_scope(req, req_scope)
+	if !auth_ok {
+		return mcp_err_resp(id_json, -32001, auth_msg)
+	}
 	match tool_name {
 		'esv_status' {
 			resp := h.handle_props_status(http.Request{
@@ -111,7 +155,7 @@ fn (mut h Handler) dispatch_mcp_tool(id_json string, tool_name string, args map[
 			if updates.len == 0 {
 				return mcp_tool_result(id_json, '{"ok":false,"error":"no knobs provided"}', true)
 			}
-			ep := h.cfg_store.update_knobs(updates) or {
+			ep := h.apply_knobs_and_sync(updates) or {
 				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
 			}
 			return mcp_tool_result(id_json, '{"ok":true,"epoch":${ep},"updated":${updates.len}}',
@@ -221,15 +265,16 @@ fn (mut h Handler) dispatch_mcp_tool(id_json string, tool_name string, args map[
 			}, embed_fn) or {
 				return mcp_tool_result(id_json, '{"ok":false,"error":${jstr(err.msg())}}', true)
 			}
-			mut hits_json := '['
+			mut hits_sb := strings.new_builder(hits.len * 48 + 2)
+			hits_sb.write_u8(`[`)
 			for hi, hit in hits {
 				if hi > 0 {
-					hits_json += ','
+					hits_sb.write_u8(`,`)
 				}
-				hits_json += '{"passage_id":${hit.passage_id},"distance":${hit.distance:.6f}}'
+				hits_sb.write_string('{"passage_id":${hit.passage_id},"distance":${hit.distance:.6f}}')
 			}
-			hits_json += ']'
-			body := '{"ok":true,"hits":${hits_json},"recomputed_nodes":${stats.recomputed_nodes},"recomputed_batches":${stats.recomputed_batches}}'
+			hits_sb.write_u8(`]`)
+			body := '{"ok":true,"hits":${hits_sb.str()},"recomputed_nodes":${stats.recomputed_nodes},"recomputed_batches":${stats.recomputed_batches}}'
 			return mcp_tool_result(id_json, body, false)
 		}
 		else {

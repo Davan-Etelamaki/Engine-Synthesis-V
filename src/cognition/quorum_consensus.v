@@ -232,7 +232,7 @@ pub:
 	nudge_prompt string
 }
 
-fn check_stuck_escape(mut st StuckEscapeState, action_sig string) StuckEscapeVerdict {
+pub fn check_stuck_escape(mut st StuckEscapeState, action_sig string) StuckEscapeVerdict {
 	sig := action_sig.trim_space()
 	if sig.len == 0 {
 		return StuckEscapeVerdict{
@@ -297,7 +297,7 @@ pub fn audit_before_submit_with_reason(response_text string, tools []ParsedToolC
 	if require_non_empty && tr.len == 0 && tools.len == 0 {
 		fails << 'hollow_completion'
 	}
-	if response_text.count('<think>') > response_text.count('</think>') {
+	if (response_text.count('<think>') + response_text.count('[THINK]')) > (response_text.count('</think>') + response_text.count('[/THINK]')) {
 		fails << 'unclosed_think_tag'
 	}
 	if response_text.count('<tool_call>') > response_text.count('</tool_call>') {
@@ -586,7 +586,7 @@ pub:
 	max_mem_mb      int = 256
 }
 
-fn verify_python_sandbox_policy(code string) PythonSandboxVerdict {
+pub fn verify_python_sandbox_policy(code string) PythonSandboxVerdict {
 	mut reasons := []string{}
 	if code.trim_space().len == 0 {
 		reasons << 'empty_code'

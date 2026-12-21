@@ -1,3 +1,6 @@
+// Scope: Qwen4 GPU forward parity across prefill, decode, CUDA graphs, SealKV, Hydragen, and milestones.
+// Targets: chunked vs single prefill, graph vs eager, MR4 shared KV, async attention, and page export/import.
+// Invariants: bit-exact repeatability, rollback integrity, and graph eviction preserving the active target.
 module model
 
 import config
@@ -577,9 +580,9 @@ fn test_gpu_sealkv_sealing_stale_page_and_decision_skip() {
 			panic(err)
 		}
 	}
-	// Verify interior page 0 was sealed (no longer in slot 0's 2-slot FP16 ring)
-	assert m_seal.kv_bufs.fp16_ring[0] == 2
-	assert m_seal.kv_bufs.fp16_ring[1] == 1
+	// Verify interior page 0 was sealed (no longer in slot 0's 3-slot FP16 ring: [0]=sink, [1..2]=tail)
+	assert m_seal.kv_bufs.fp16_ring[1] == 2
+	assert m_seal.kv_bufs.fp16_ring[2] == 1
 
 	logits_seal := read_last_row_logits(m_seal, 0)
 	logits_ref := read_last_row_logits(m_ref, 0)
@@ -1016,7 +1019,7 @@ fn test_gpu_bit_exact_repeatability() {
 // 11. Autoregressive 16-token greedy parity: d=0 (rows=1) vs d=3 (rows=4 full-accept + mid-draft reject rollback)
 fn test_gpu_autoregressive_d0_vs_d3_token_parity() {
 	assert cuda.is_cuda_enabled()
-	prompt := make_seq_tokens(8, 11)
+	prompt := make_seq_tokens(8, 12)
 	bt := [i32(0), i32(1)]
 
 	// Path A (d=0): 16 single-token autoregressive decode steps
@@ -1025,10 +1028,6 @@ fn test_gpu_autoregressive_d0_vs_d3_token_parity() {
 		gdn_staged:          true
 		gdn_deltalog_window: 0
 	}) or { panic(err) }
-	defer {
-		m_d0.close()
-		free_gpu_allocs(allocs_d0)
-	}
 	_ = m_d0.forward_step(greedy_batch(prompt, make_positions(0, 8), [i32(0)], bt, [i32(0)], 8, true, false)) or {
 		panic(err)
 	}
@@ -1045,6 +1044,8 @@ fn test_gpu_autoregressive_d0_vs_d3_token_parity() {
 		tokens_d0 << next_tok
 		cur_d0 = next_tok
 	}
+	m_d0.close()
+	free_gpu_allocs(allocs_d0)
 
 	// Path B (d=3): multi-row verify (rows=4) with both full-accept and mid-draft reject at pos 2
 	mut m_d3, allocs_d3 := build_tiny_gpu_hybrid_model(config.RuntimeConfig{

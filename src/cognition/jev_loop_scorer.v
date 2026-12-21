@@ -139,11 +139,9 @@ mut:
 	max_entries  int = loop_breaker_max_entries
 	ttl_secs     i64 = loop_breaker_ttl_secs
 	hardstop_at  int = loop_breaker_hardstop_nudges
-	now_fn       fn () i64 = default_unix_now
-}
-
-fn default_unix_now() i64 {
-	return time.now().unix()
+	now_fn       fn () i64 = fn () i64 {
+		return time.now().unix()
+	}
 }
 
 pub fn new_loop_breaker_table() LoopBreakerTable {
@@ -152,7 +150,9 @@ pub fn new_loop_breaker_table() LoopBreakerTable {
 		max_entries: loop_breaker_max_entries
 		ttl_secs:    loop_breaker_ttl_secs
 		hardstop_at: loop_breaker_hardstop_nudges
-		now_fn:      default_unix_now
+		now_fn:      fn () i64 {
+			return time.now().unix()
+		}
 	}
 }
 

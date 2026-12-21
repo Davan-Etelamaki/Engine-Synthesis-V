@@ -122,6 +122,32 @@ es_status_t es_nvfp4_paged_attn_decode_mr_ex(
     int32_t prefer_shared_kv,
     es_stream_t stream);
 
+/* Multi-row causal Split-KV GQA decode attention with fused sigmoid gate + o_proj suh Hadamard epilogue.
+ * prefer_shared_kv: 1 = force shared-KV kernel (rows 2..4), 0 = force rows-grid kernel, <0 = auto (est_kv_toks >= 2048). */
+es_status_t es_nvfp4_paged_attn_decode_mr_gated(
+    const void* q,
+    const void* k_nvfp4,
+    const void* k_scales_e4m3,
+    const void* k_mean_fp16,
+    const void* v_nvfp4,
+    const void* v_scales_e4m3,
+    const void* sealkv_fp16,
+    const int32_t* page_fp16_slot,
+    const EsGraphDesc* desc,
+    const void* gate_buf,
+    const void* o_suh,
+    void* out_had,
+    int32_t num_q_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t page_size,
+    float sm_scale,
+    const int32_t* d_topk_indices,
+    int32_t top_k,
+    int32_t rows,
+    int32_t prefer_shared_kv,
+    es_stream_t stream);
+
 /* Multi-row causal Split-KV GQA decode attention over NVFP4 + SealKV FP16 cache. */
 es_status_t es_nvfp4_paged_attn_decode_mr(
     const void* q,

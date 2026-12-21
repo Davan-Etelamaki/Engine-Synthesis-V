@@ -1,3 +1,6 @@
+// Scope: DFlash2 config geometries, CUDA graph 2-tier LRU runner, VRAM reserve, and manifest validation.
+// Targets: path traversal guards, codec startup validation, RoPE helpers, draft vocab map, and width floors.
+// Invariants: manifest checks fail closed on mismatch and Replay/EV caps never truncate DFlash2 width.
 module main
 
 import config
@@ -105,11 +108,20 @@ fn test_graph_bucket_runner_2tier_lru_sighting_and_exec_update() {
 	assert r.tier_ways == 4
 	assert r.sighting_need == 2
 
-	// 1. Sighting gate: requires sighting_need=2 sightings before capturing.
-	k0 := cuda.GraphBucketKey{
+	// 1. Sighting gate: small decode/verify shapes (rows <= 16 && bsz <= 8) fast-path at 1 sighting,
+	// while non-bucket-aligned larger shapes require sighting_need=2 sightings before capturing.
+	k_small := cuda.GraphBucketKey{
 		bucket_rows:   4
 		max_seq_pages: 64
 		rows:          4
+		slot_id:       0
+	}
+	assert r.should_capture(k_small) == true
+
+	k0 := cuda.GraphBucketKey{
+		bucket_rows:   32
+		max_seq_pages: 64
+		rows:          20
 		slot_id:       0
 	}
 	assert r.should_capture(k0) == false
@@ -176,13 +188,6 @@ fn test_graph_bucket_runner_2tier_lru_sighting_and_exec_update() {
 	assert fb == false
 	assert r.exec_update_hits == 1
 	assert r.exec_update_fallbacks == 1
-
-	// 5. Device-staged lane table mirrors host lane slots cleanly on CPU.
-	_ = r.stage_lane_table([i32(0), 2, 5], unsafe { nil }) or {
-		assert false, 'stage_lane_table failed: ${err}'
-		return
-	}
-	assert r.host_lane_slots == [i32(0), 2, 5]
 	r.destroy()
 }
 
@@ -558,19 +563,35 @@ fn test_dflash2_draft_vocab_map_state_and_fallback() {
 	assert d.draft_short_vocab == 32768
 	assert d.draft_vocab_map == unsafe { &i32(dummy_map.data) }
 
-	// Changing short_vocab invalidates cached bsz=1 graph state so it re-captures cleanly.
-	d.graph_bsz1_ready = true
-	d.graph_bsz1_warmed = true
-	d.graph_bsz1_short_vocab = 32768
+	// Changing short_vocab invalidates cached chain & tree graph state so they re-capture cleanly.
+	for bi in 0 .. 2 {
+		d.graph_chain_ready[0][bi] = true
+		d.graph_chain_warmed[0][bi] = true
+		d.graph_chain_short_vocab[0][bi] = 32768
+		d.graph_tree_ready[bi] = true
+		d.graph_tree_warmed[bi] = true
+		d.graph_tree_short_vocab[bi] = 32768
+	}
 	d.set_draft_vocab_map(0, unsafe { nil })
 	assert d.draft_short_vocab == 0
 	assert d.draft_vocab_map == unsafe { nil }
-	assert !d.graph_bsz1_ready
-	assert !d.graph_bsz1_warmed
+	for bi in 0 .. 2 {
+		assert !d.graph_chain_ready[0][bi]
+		assert !d.graph_chain_warmed[0][bi]
+		assert !d.graph_tree_ready[bi]
+		assert !d.graph_tree_warmed[bi]
+	}
 
 	// Keeping the same short_vocab preserves graph readiness.
-	d.graph_bsz1_ready = true
-	d.graph_bsz1_short_vocab = 0
+	for bi in 0 .. 2 {
+		d.graph_chain_ready[0][bi] = true
+		d.graph_chain_short_vocab[0][bi] = 0
+		d.graph_tree_ready[bi] = true
+		d.graph_tree_short_vocab[bi] = 0
+	}
 	d.set_draft_vocab_map(0, unsafe { nil })
-	assert d.graph_bsz1_ready
+	for bi in 0 .. 2 {
+		assert d.graph_chain_ready[0][bi]
+		assert d.graph_tree_ready[bi]
+	}
 }

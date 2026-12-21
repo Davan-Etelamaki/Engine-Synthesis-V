@@ -281,6 +281,33 @@ button.sm {
 	white-space: pre-wrap;
 }
 
+.stale_alarm_banner {
+	display: none;
+	margin: 12px 18px 0;
+	padding: 10px 14px;
+	border: 1px solid rgba(245, 158, 11, 0.65);
+	border-radius: var(--radius-sm);
+	background: var(--warn-soft);
+	color: #fcd34d;
+	font-family: var(--font-mono);
+	font-size: 12px;
+	font-weight: 700;
+}
+
+.diff-preview {
+	margin: 0 0 10px;
+	padding: 9px 12px;
+	border: 1px solid rgba(245, 158, 11, 0.4);
+	border-radius: var(--radius-sm);
+	background: rgba(245, 158, 11, 0.08);
+	color: #fde68a;
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+	white-space: pre-wrap;
+	max-height: 140px;
+	overflow-y: auto;
+}
+
 .workspace {
 	padding: 16px 18px 28px;
 	max-width: 1680px;
@@ -413,7 +440,7 @@ button.sm {
 
 .spark-grid {
 	display: grid;
-	grid-template-columns: repeat(4, minmax(0, 1fr));
+	grid-template-columns: repeat(5, minmax(0, 1fr));
 	gap: 12px;
 	margin-bottom: 14px;
 }
@@ -1879,6 +1906,2298 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	body:not(.layout-standard) .cluster-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 	body:not(.layout-standard) .cluster-grid .json-box { max-height: 170px; }
 }
+
+/* ---------- Tab 6: Stateless Image Studio ---------- */
+.img-studio-topbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px 12px;
+	margin-bottom: 8px;
+	padding: 8px 12px;
+	border-color: var(--border);
+}
+
+.img-studio-top-left,
+.img-studio-top-right {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 8px;
+	min-width: 0;
+}
+
+.img-studio-title-wrap {
+	display: flex;
+	align-items: baseline;
+	gap: 7px;
+	margin-right: 4px;
+}
+
+.img-studio-model-sel {
+	min-width: 190px;
+	max-width: 300px;
+}
+
+.img-studio-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 8px;
+	border-radius: 999px;
+	border: 1px solid rgba(51, 67, 97, 0.55);
+	background: rgba(24, 32, 48, 0.72);
+	color: var(--muted);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	white-space: nowrap;
+}
+
+.img-studio-arch {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 10px;
+	font-weight: 700;
+	letter-spacing: 0.03em;
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+	color: var(--dim);
+	white-space: nowrap;
+}
+
+.img-studio-arch.arch-sd15 { background: rgba(56, 189, 248, 0.12); border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc; }
+.img-studio-arch.arch-sdxl { background: var(--violet-soft); border-color: rgba(167, 139, 250, 0.4); color: #c4b5fd; }
+.img-studio-arch.arch-qwen_image_21,
+.img-studio-arch.arch-qwen_image_v1 { background: rgba(20, 184, 166, 0.14); border-color: rgba(20, 184, 166, 0.4); color: #5eead4; }
+.img-studio-arch.arch-flux1,
+.img-studio-arch.arch-flux3_klein { background: var(--warn-soft); border-color: rgba(245, 158, 11, 0.4); color: #fcd34d; }
+.img-studio-arch.arch-sd35 { background: var(--ok-soft); border-color: rgba(16, 185, 129, 0.38); color: #6ee7b7; }
+.img-studio-arch.arch-unknown { background: var(--surface-2); border-color: var(--border); color: var(--muted); }
+
+.img-studio-badge-loaded { background: var(--ok-soft); border-color: rgba(16, 185, 129, 0.4); color: #34d399; }
+.img-studio-badge-loading { background: var(--acc-soft); border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; }
+.img-studio-badge-unloaded { background: var(--surface-2); border-color: var(--border); color: var(--muted); }
+.img-studio-badge-error { background: var(--bad-soft); border-color: rgba(244, 63, 94, 0.42); color: #fb7185; }
+
+.img-studio-preset-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 8px;
+	border-radius: 999px;
+	border: 1px solid rgba(56, 189, 248, 0.2);
+	background: rgba(56, 189, 248, 0.08);
+	color: var(--dim);
+	font-size: 10.5px;
+	font-family: var(--font-mono);
+	white-space: nowrap;
+}
+
+#img_load_btn,
+#img_ai_edit_run_btn,
+#img_gen_btn {
+	background: linear-gradient(135deg, #0284c7, #0ea5e9);
+	border-color: rgba(125, 211, 252, 0.55);
+	color: #f8fafc;
+	font-weight: 600;
+	box-shadow: 0 2px 10px rgba(14, 165, 233, 0.24);
+}
+#img_load_btn:hover:not(:disabled),
+#img_ai_edit_run_btn:hover:not(:disabled),
+#img_gen_btn:hover:not(:disabled) {
+	background: linear-gradient(135deg, #0369a1, #38bdf8);
+	border-color: #bae6fd;
+	color: #ffffff;
+}
+
+.img-studio-grid {
+	display: grid;
+	grid-template-columns: minmax(320px, 370px) minmax(0, 1.04fr) minmax(0, 1fr);
+	gap: 14px;
+	align-items: start;
+	min-width: 0;
+}
+
+#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
+	grid-template-columns: minmax(330px, 380px) minmax(0, 1fr);
+	gap: 16px;
+}
+
+#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-col-canvas {
+	display: none;
+}
+
+#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-out-frame {
+	min-height: 460px;
+}
+
+#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-out-frame img {
+	max-height: 68vh;
+}
+
+#tab-image.img-wf-img2img .img-studio-col-canvas > .panel,
+#tab-image.img-wf-inpaint .img-studio-col-canvas > .panel,
+#tab-image.img-wf-img2img .img-studio-col-output,
+#tab-image.img-wf-inpaint .img-studio-col-output {
+	padding: 14px;
+}
+
+#tab-image.img-wf-img2img .img-studio-out-frame,
+#tab-image.img-wf-inpaint .img-studio-out-frame {
+	min-height: 360px;
+}
+
+.img-studio-col-controls {
+	padding: 12px 12px 0 12px;
+}
+
+@media (min-width: 960px) {
+	.img-studio-col-controls {
+		position: sticky;
+		top: 10px;
+		max-height: calc(100vh - 110px);
+		overflow-y: auto;
+		scrollbar-width: thin;
+		scrollbar-color: var(--border-bright) transparent;
+	}
+}
+
+@media (max-width: 1359px) {
+	.img-studio-grid {
+		grid-template-columns: minmax(310px, 360px) minmax(0, 1fr);
+	}
+	#tab-image.img-wf-img2img .img-studio-col-output,
+	#tab-image.img-wf-inpaint .img-studio-col-output,
+	#tab-image.img-wf-txt2img.img-txt2img-canvas-open .img-studio-col-output {
+		grid-column: 1 / -1;
+	}
+}
+
+@media (max-width: 959px) {
+	.img-studio-grid,
+	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.img-studio-col-output { grid-column: auto !important; }
+	.img-studio-col-controls { max-height: none; overflow-y: visible; }
+}
+
+.img-studio-col {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	min-width: 0;
+}
+
+.img-studio-stack {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	min-width: 0;
+}
+
+.img-studio-drawers-group {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	padding-top: 2px;
+}
+
+.img-studio-size-quality {
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+	padding: 8px 9px;
+	border: 1px solid rgba(35, 47, 68, 0.9);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 14, 20, 0.42);
+}
+
+.img-studio-neg-field.img-neg-dim textarea {
+	opacity: 0.56;
+	background: rgba(11, 14, 20, 0.5);
+}
+
+.img-studio-neg-field.img-neg-dim:focus-within textarea {
+	opacity: 1;
+	background: var(--bg-elev);
+}
+
+.img-studio-field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 11.5px;
+	color: var(--dim);
+}
+
+.img-studio-field-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+}
+
+.img-studio-textarea {
+	width: 100%;
+	resize: vertical;
+	background: var(--bg-elev);
+	color: var(--fg);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	padding: 8px 10px;
+	font: 12.5px/1.45 var(--font-sans);
+	transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.img-studio-textarea:focus {
+	outline: none;
+	border-color: var(--acc);
+	box-shadow: 0 0 0 2px var(--acc-soft);
+}
+
+.img-studio-kbd {
+	font-family: var(--font-mono);
+	font-size: 10px;
+	padding: 1px 5px;
+	border-radius: 4px;
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+	color: var(--muted);
+}
+
+.img-studio-pill-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+	align-items: center;
+}
+
+.img-studio-mini-pill {
+	padding: 3px 9px;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+	color: var(--dim);
+	font-size: 11px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.img-studio-mini-pill:hover {
+	color: var(--fg);
+	border-color: var(--border-bright);
+	background: var(--surface-hover);
+}
+
+.img-studio-mini-pill.active {
+	background: var(--acc-soft);
+	border-color: rgba(56, 189, 248, 0.45);
+	color: #7dd3fc;
+}
+
+.img-studio-dims-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 5px 6px;
+	justify-content: space-between;
+}
+
+.img-studio-dims-inputs {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+}
+
+.img-studio-dims-row input[type="number"] {
+	width: 66px;
+	padding: 3px 5px;
+	text-align: right;
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+}
+
+.img-studio-slider-row {
+	display: grid;
+	grid-template-columns: 56px 1fr 64px;
+	gap: 8px;
+	align-items: center;
+	font-size: 11.5px;
+	color: var(--dim);
+}
+
+.img-studio-slider-row input[type="range"] {
+	width: 100%;
+	accent-color: var(--acc);
+	cursor: pointer;
+}
+
+.img-studio-slider-row input[type="number"] {
+	width: 64px;
+	text-align: right;
+	font-family: var(--font-mono);
+	padding: 3px 6px;
+}
+
+.img-studio-seed-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.img-studio-seed-row input[type="number"] {
+	flex: 1;
+	min-width: 100px;
+	font-family: var(--font-mono);
+}
+
+.img-studio-row-2 {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 8px;
+}
+
+.img-studio-row-3 {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 8px;
+}
+
+@media (max-width: 520px) {
+	.img-studio-row-2, .img-studio-row-3 { grid-template-columns: 1fr; }
+}
+
+.img-studio-rgba-toggle {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 6px 9px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+	font-size: 11.5px;
+}
+
+.img-studio-rgba-toggle label {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	cursor: pointer;
+	color: var(--fg);
+}
+
+.img-studio-rgba-toggle.disabled label {
+	color: var(--muted);
+	cursor: not-allowed;
+}
+
+.img-studio-drawer {
+	border: 1px solid rgba(35, 47, 68, 0.85);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 14, 20, 0.32);
+	overflow: hidden;
+	transition: border-color 0.14s ease;
+}
+
+.img-studio-drawer:hover,
+.img-studio-drawer[open] {
+	border-color: var(--border-bright);
+}
+
+.img-studio-drawer > summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	padding: 6px 9px;
+	cursor: pointer;
+	user-select: none;
+	font-size: 11.5px;
+	font-weight: 600;
+	color: var(--dim);
+	list-style: none;
+	background: rgba(24, 32, 48, 0.58);
+}
+
+.img-studio-drawer[open] > summary,
+.img-studio-drawer > summary:hover {
+	color: var(--fg);
+	background: var(--surface-2);
+}
+
+.img-studio-drawer > summary::-webkit-details-marker { display: none; }
+
+.img-studio-drawer > summary::before {
+	content: "▸";
+	display: inline-block;
+	color: var(--muted);
+	font-size: 10px;
+	transition: transform 0.15s ease;
+	margin-right: 4px;
+}
+
+.img-studio-drawer[open] > summary::before { transform: rotate(90deg); }
+.img-studio-drawer[open] > summary { border-bottom: 1px solid var(--border); }
+
+.img-studio-drawer-title {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	margin-right: auto;
+	white-space: nowrap;
+}
+
+.img-studio-drawer-body {
+	padding: 9px;
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+	background: rgba(11, 14, 20, 0.25);
+}
+
+.img-studio-count-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 18px;
+	height: 18px;
+	padding: 0 6px;
+	border-radius: 999px;
+	background: rgba(19, 25, 38, 0.9);
+	border: 1px solid rgba(51, 67, 97, 0.65);
+	font-family: var(--font-mono);
+	font-size: 10px;
+	color: var(--muted);
+	white-space: nowrap;
+	max-width: 200px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.img-studio-count-badge.active {
+	background: var(--acc-soft);
+	border-color: rgba(56, 189, 248, 0.45);
+	color: #7dd3fc;
+}
+
+.img-studio-lora-row {
+	display: grid;
+	grid-template-columns: auto 1fr auto;
+	gap: 6px;
+	align-items: center;
+	padding: 6px 8px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+}
+
+.img-studio-lora-controls {
+	grid-column: 1 / -1;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 10px;
+	font-size: 11px;
+	color: var(--dim);
+}
+
+.img-studio-lora-controls input[type="range"] {
+	flex: 1;
+	min-width: 90px;
+	accent-color: var(--acc);
+}
+
+.img-studio-actions {
+	position: sticky;
+	bottom: 0;
+	z-index: 5;
+	margin: 4px -12px 0 -12px;
+	padding: 10px 12px 12px 12px;
+	border-top: 1px solid var(--border-bright);
+	background: linear-gradient(180deg, rgba(19, 25, 38, 0.94) 0%, var(--surface) 28%);
+	backdrop-filter: blur(8px);
+	box-shadow: 0 -10px 24px rgba(5, 8, 14, 0.42);
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+}
+
+#tab-image.img-wf-txt2img .img-studio-strength-row {
+	opacity: 0.6;
+}
+#tab-image.img-wf-txt2img .img-studio-strength-row:focus-within,
+#tab-image.img-wf-txt2img .img-studio-strength-row:hover {
+	opacity: 1;
+}
+.img-studio-resize-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	font-size: 11px;
+	color: var(--fg-muted);
+}
+.img-studio-resize-row select {
+	flex: 1;
+	min-width: 0;
+	font-size: 11px;
+	padding: 3px 6px;
+}
+#tab-image.img-wf-txt2img .img-studio-resize-row {
+	opacity: 0.6;
+}
+#tab-image.img-wf-txt2img .img-studio-resize-row:focus-within,
+#tab-image.img-wf-txt2img .img-studio-resize-row:hover {
+	opacity: 1;
+}
+
+.img-studio-actions-btns {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	align-items: center;
+}
+
+.img-studio-btn-gen {
+	flex: 1.5;
+	min-width: 120px;
+	font-weight: 700;
+	padding: 9px 14px;
+	font-size: 13px;
+}
+
+.img-studio-progress-meta {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	font-family: var(--font-mono);
+	font-size: 11px;
+	color: var(--dim);
+}
+
+.img-studio-progress-track {
+	position: relative;
+	width: 100%;
+	height: 7px;
+	background: var(--bg);
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	overflow: hidden;
+}
+
+.img-studio-progress-fill {
+	height: 100%;
+	width: 0%;
+	background: linear-gradient(90deg, var(--acc-strong), var(--acc));
+	transition: width 0.2s ease;
+}
+
+.img-studio-progress-track.indeterminate .img-studio-progress-fill {
+	width: 35%;
+	animation: img-studio-indet 1.2s ease-in-out infinite;
+}
+
+@keyframes img-studio-indet {
+	0% { transform: translateX(-100%); }
+	100% { transform: translateX(300%); }
+}
+
+/* Interactive Canvas & Mask Studio */
+.img-studio-mode-seg {
+	display: inline-flex;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	overflow: hidden;
+	background: var(--bg-elev);
+}
+
+.img-studio-mode-seg button {
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	color: var(--dim);
+	padding: 4px 10px;
+	font-size: 11.5px;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.img-studio-mode-seg button.active {
+	background: var(--acc-soft);
+	color: #7dd3fc;
+}
+
+.img-studio-mode-seg button.active-mask {
+	background: var(--bad-soft);
+	color: #fda4af;
+}
+
+.img-studio-canvas-toolbar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+}
+
+.img-studio-canvas-stage {
+	position: relative;
+	width: 100%;
+	height: auto;
+	max-width: 440px;
+	aspect-ratio: 1 / 1;
+	margin: 0 auto;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	overflow: hidden;
+	background-color: #ffffff;
+	background-image:
+		linear-gradient(45deg, #e5e7eb 25%, transparent 25%),
+		linear-gradient(-45deg, #e5e7eb 25%, transparent 25%),
+		linear-gradient(45deg, transparent 75%, #e5e7eb 75%),
+		linear-gradient(-45deg, transparent 75%, #e5e7eb 75%);
+	background-size: 16px 16px;
+	background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+	transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.img-studio-canvas-stage.drag-over {
+	border-color: var(--acc);
+	box-shadow: 0 0 0 3px var(--acc-soft);
+}
+
+.img-studio-canvas-stage canvas {
+	display: block;
+	width: 100%;
+	height: 100%;
+	cursor: crosshair;
+	touch-action: none;
+}
+
+.img-studio-mask-overlay {
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+}
+
+.img-studio-file-btn {
+	position: relative;
+	overflow: hidden;
+	display: inline-flex;
+	align-items: center;
+}
+
+.img-studio-file-btn input[type="file"] {
+	position: absolute;
+	inset: 0;
+	opacity: 0;
+	cursor: pointer;
+}
+
+.img-studio-canvas-hint {
+	text-align: center;
+	font-size: 11px;
+	color: var(--muted);
+}
+
+/* ControlNet Multi-Unit Studio */
+.img-studio-cn-list {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+}
+
+.img-studio-cn-empty {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 8px;
+	padding: 18px 12px;
+	border: 1px dashed var(--border-bright);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+	text-align: center;
+	color: var(--dim);
+	font-size: 12px;
+}
+
+.img-studio-cn-card {
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+	padding: 9px 10px;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	transition: border-color 0.15s, opacity 0.15s;
+}
+
+.img-studio-cn-card.disabled {
+	opacity: 0.62;
+}
+
+.img-studio-cn-card.drag-over {
+	border-color: var(--acc);
+	box-shadow: 0 0 0 2px var(--acc-soft);
+}
+
+.img-studio-cn-card.incompatible {
+	border-color: rgba(245, 158, 11, 0.55);
+}
+
+.img-studio-cn-head {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.img-studio-cn-unit-num {
+	font-family: var(--font-mono);
+	font-size: 11px;
+	font-weight: 700;
+	color: var(--fg);
+	margin-right: auto;
+}
+
+.img-studio-cn-warn {
+	padding: 5px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid rgba(245, 158, 11, 0.5);
+	background: var(--warn-soft);
+	color: #fcd34d;
+	font-size: 11px;
+	line-height: 1.35;
+}
+
+.img-studio-cn-union-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 6px;
+	border-radius: 999px;
+	border: 1px solid rgba(56, 189, 248, 0.45);
+	background: rgba(14, 116, 144, 0.25);
+	color: #bae6fd;
+	font-size: 10px;
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.img-studio-cn-union-hint {
+	padding: 4px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid rgba(56, 189, 248, 0.3);
+	background: rgba(14, 116, 144, 0.14);
+	color: #bae6fd;
+	font-size: 11px;
+	line-height: 1.35;
+}
+
+.img-studio-cn-src-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.img-studio-cn-thumb {
+	width: 52px;
+	height: 52px;
+	border-radius: 5px;
+	border: 1px solid var(--border);
+	background: var(--bg);
+	object-fit: cover;
+	flex-shrink: 0;
+}
+
+.img-studio-cn-thumb-empty {
+	width: 52px;
+	height: 52px;
+	border-radius: 5px;
+	border: 1px dashed var(--border-bright);
+	background: var(--bg);
+	display: grid;
+	place-items: center;
+	font-size: 10px;
+	color: var(--muted);
+	flex-shrink: 0;
+}
+
+.img-studio-cn-compare {
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 6px;
+	padding-top: 4px;
+}
+
+.img-studio-cn-compare figure {
+	margin: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+}
+
+.img-studio-cn-compare figcaption {
+	font-size: 10px;
+	font-family: var(--font-mono);
+	color: var(--muted);
+	text-align: center;
+}
+
+.img-studio-cn-compare img {
+	width: 100%;
+	max-height: 150px;
+	object-fit: contain;
+	background: var(--bg);
+	border: 1px solid var(--border);
+	border-radius: 4px;
+}
+
+.img-studio-cn-sliders {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.img-studio-cn-slider-line {
+	display: grid;
+	grid-template-columns: 52px 1fr 42px;
+	gap: 6px;
+	align-items: center;
+	font-size: 11px;
+	color: var(--dim);
+}
+
+.img-studio-cn-slider-line input[type="range"] {
+	width: 100%;
+	accent-color: var(--acc);
+}
+
+.img-studio-cn-slider-line span {
+	font-family: var(--font-mono);
+	font-size: 11px;
+	text-align: right;
+	color: var(--fg);
+}
+
+/* Output Viewer & Stateless Gallery */
+.img-studio-out-frame {
+	position: relative;
+	min-height: 290px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 10px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg);
+	overflow: hidden;
+}
+
+.img-studio-out-frame img {
+	display: none;
+	width: auto;
+	height: auto;
+	max-width: 100%;
+	max-height: 520px;
+	object-fit: contain;
+	border-radius: 5px;
+	cursor: zoom-in;
+}
+
+.img-studio-out-loading {
+	position: absolute;
+	inset: 0;
+	display: none;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 10px;
+	background: linear-gradient(110deg, rgba(11, 14, 20, 0.86) 25%, rgba(24, 32, 48, 0.92) 50%, rgba(11, 14, 20, 0.86) 75%);
+	background-size: 200% 100%;
+	animation: img-studio-shimmer 1.6s linear infinite;
+	color: var(--fg);
+	font-size: 12px;
+	font-family: var(--font-mono);
+	z-index: 4;
+}
+
+.img-studio-out-loading.active { display: flex; }
+
+@keyframes img-studio-shimmer {
+	0% { background-position: 200% 0; }
+	100% { background-position: -200% 0; }
+}
+
+.img-studio-spinner {
+	width: 26px;
+	height: 26px;
+	border: 2.5px solid var(--border-bright);
+	border-top-color: var(--acc);
+	border-radius: 50%;
+	animation: img-studio-spin 0.8s linear infinite;
+}
+
+@keyframes img-studio-spin {
+	to { transform: rotate(360deg); }
+}
+
+.img-studio-error-banner {
+	display: none;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 8px 10px;
+	border: 1px solid rgba(244, 63, 94, 0.45);
+	border-radius: var(--radius-sm);
+	background: var(--bad-soft);
+	color: #fecdd3;
+	font-size: 12px;
+	line-height: 1.4;
+}
+
+.img-studio-error-banner.visible { display: flex; }
+
+.img-studio-error-code {
+	display: inline-block;
+	margin-right: 6px;
+	padding: 1px 6px;
+	border-radius: 4px;
+	background: rgba(244, 63, 94, 0.25);
+	color: #fda4af;
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+	font-weight: 700;
+}
+
+.img-studio-gallery {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+	gap: 6px;
+}
+
+.img-studio-gallery-item {
+	position: relative;
+	padding: 0;
+	border: 1px solid var(--border);
+	border-radius: 5px;
+	overflow: hidden;
+	background: var(--bg);
+	aspect-ratio: 1 / 1;
+	cursor: pointer;
+	transition: border-color 0.15s, transform 0.12s;
+}
+
+.img-studio-gallery-item:hover {
+	border-color: var(--acc);
+	transform: translateY(-1px);
+}
+
+.img-studio-gallery-item.active {
+	border-color: var(--acc);
+	box-shadow: 0 0 0 2px var(--acc-soft);
+}
+
+.img-studio-gallery-item img {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	display: block;
+}
+
+/* Lightbox Modal */
+.img-studio-lightbox {
+	position: fixed;
+	inset: 0;
+	z-index: 120;
+	display: none;
+	align-items: center;
+	justify-content: center;
+	flex-direction: column;
+	gap: 10px;
+	padding: 24px;
+	background: rgba(5, 7, 11, 0.9);
+	backdrop-filter: blur(6px);
+}
+
+.img-studio-lightbox.open { display: flex; }
+
+.img-studio-lightbox img {
+	max-width: 92vw;
+	max-height: 82vh;
+	border-radius: 6px;
+	border: 1px solid var(--border-bright);
+	box-shadow: 0 18px 60px rgba(0, 0, 0, 0.65);
+}
+
+.img-studio-lightbox-bar {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	color: var(--dim);
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+}
+
+/* Asset Manager */
+.img-studio-asset-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 10px;
+	border-bottom: 1px solid var(--border);
+	padding-bottom: 8px;
+}
+
+.img-studio-upload-zone {
+	border: 1px dashed var(--border-bright);
+	border-radius: var(--radius-sm);
+	padding: 10px 12px;
+	margin-bottom: 10px;
+	background: var(--surface-2);
+	transition: border-color 0.15s, background 0.15s;
+}
+
+.img-studio-upload-zone.drag-over {
+	border-color: var(--acc);
+	background: var(--acc-soft);
+}
+
+/* Workflow Sub-Tabs */
+.img-studio-wf-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+	margin-top: 6px;
+	margin-bottom: 10px;
+	padding: 5px 8px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+}
+.img-studio-wf-tab {
+	padding: 4px 11px;
+	border: 1px solid transparent;
+	border-radius: var(--radius-sm);
+	background: transparent;
+	color: var(--dim);
+	font-size: 11.5px;
+	font-weight: 600;
+	cursor: pointer;
+	transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+.img-studio-wf-tab:hover {
+	color: var(--fg);
+	background: var(--surface-2);
+}
+.img-studio-wf-tab.active {
+	color: #7dd3fc;
+	background: var(--acc-soft);
+	border-color: rgba(56, 189, 248, 0.45);
+}
+
+.img-studio-canvas-toggle-wrap {
+	margin-left: auto;
+	display: inline-flex;
+	align-items: center;
+}
+
+/* Workflow Visibility */
+#tab-image.img-wf-grid .img-studio-grid,
+#tab-image.img-wf-grid #img_panel_assets,
+#tab-image.img-wf-grid #img_panel_batch,
+#tab-image.img-wf-grid #img_panel_pnginfo { display: none; }
+#tab-image.img-wf-pnginfo .img-studio-grid,
+#tab-image.img-wf-pnginfo #img_panel_assets,
+#tab-image.img-wf-pnginfo #img_panel_batch,
+#tab-image.img-wf-pnginfo #img_panel_grid { display: none; }
+#tab-image.img-wf-batch .img-studio-grid,
+#tab-image.img-wf-batch #img_panel_assets,
+#tab-image.img-wf-batch #img_panel_pnginfo,
+#tab-image.img-wf-batch #img_panel_grid { display: none; }
+#tab-image.img-wf-assets .img-studio-grid,
+#tab-image.img-wf-assets #img_panel_grid,
+#tab-image.img-wf-assets #img_panel_batch,
+#tab-image.img-wf-assets #img_panel_pnginfo { display: none; }
+#tab-image.img-wf-txt2img #img_panel_grid,
+#tab-image.img-wf-txt2img #img_panel_pnginfo,
+#tab-image.img-wf-txt2img #img_panel_batch,
+#tab-image.img-wf-txt2img #img_panel_assets,
+#tab-image.img-wf-img2img #img_panel_grid,
+#tab-image.img-wf-img2img #img_panel_pnginfo,
+#tab-image.img-wf-img2img #img_panel_batch,
+#tab-image.img-wf-img2img #img_panel_assets,
+#tab-image.img-wf-inpaint #img_panel_grid,
+#tab-image.img-wf-inpaint #img_panel_pnginfo,
+#tab-image.img-wf-inpaint #img_panel_batch,
+#tab-image.img-wf-inpaint #img_panel_assets { display: none; }
+#tab-image.img-wf-txt2img #img_canvas_panel.img-canvas-collapsed .img-canvas-collapsible { display: none; }
+#tab-image.img-wf-txt2img #img_canvas_toggle_btn { display: inline-flex; }
+#img_canvas_toggle_btn { display: none; }
+
+/* 1-Click AI Edit Bar, Prompt Assist, Style Chips, Status Pills */
+.img-studio-ai-edit-bar {
+	display: flex;
+	flex-direction: column;
+	gap: 7px;
+	padding: 9px 10px;
+	border: 1px solid rgba(56, 189, 248, 0.45);
+	border-radius: var(--radius-sm);
+	background: linear-gradient(135deg, rgba(14, 116, 144, 0.14), rgba(15, 23, 42, 0.55));
+	box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.14) inset;
+}
+#tab-image.img-wf-txt2img #img_ai_edit_status:empty {
+	display: none;
+}
+.img-studio-ai-edit-textarea {
+	width: 100%;
+	min-height: 112px;
+	resize: vertical;
+	line-height: 1.45;
+	box-sizing: border-box;
+	font-size: 12.5px;
+	padding: 8px 10px;
+}
+.img-studio-ai-chat-log {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	max-height: 220px;
+	overflow-y: auto;
+	padding: 6px;
+	border: 1px solid rgba(35, 47, 68, 0.85);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 14, 20, 0.55);
+}
+.img-studio-ai-chat-log:empty {
+	display: none;
+}
+.img-studio-ai-chat-msg {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	padding: 6px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid rgba(51, 65, 85, 0.65);
+}
+.img-studio-ai-chat-msg.user {
+	background: rgba(14, 116, 144, 0.18);
+	border-color: rgba(56, 189, 248, 0.35);
+	align-self: flex-end;
+	max-width: 92%;
+}
+.img-studio-ai-chat-msg.assistant {
+	background: rgba(15, 23, 42, 0.78);
+	border-color: rgba(71, 85, 105, 0.55);
+	align-self: flex-start;
+	max-width: 96%;
+}
+.img-studio-ai-chat-head {
+	display: flex;
+	justify-content: space-between;
+	gap: 10px;
+	font-size: 10px;
+	font-weight: 600;
+	color: var(--dim);
+}
+.img-studio-ai-chat-body {
+	white-space: pre-wrap;
+	word-break: break-word;
+	font-size: 11.5px;
+	line-height: 1.4;
+}
+.img-studio-ai-refine-lbl {
+	font-size: 11.5px;
+	color: var(--dim);
+	gap: 5px;
+	cursor: pointer;
+}
+.img-studio-ai-edit-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+.img-studio-ai-refs-bar {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	padding: 5px 6px;
+	border: 1px solid rgba(35, 47, 68, 0.78);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 14, 20, 0.42);
+}
+.img-studio-ai-refs-list {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	align-items: center;
+}
+.img-studio-ai-refs-list:empty {
+	display: none;
+}
+.img-studio-ai-ref-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 5px 2px 2px;
+	border: 1px solid rgba(71, 85, 105, 0.65);
+	border-radius: var(--radius-sm);
+	background: rgba(15, 23, 42, 0.85);
+	font-size: 10.5px;
+	color: var(--fg);
+	cursor: default;
+	max-width: 150px;
+}
+.img-studio-ai-ref-chip.orig {
+	border-color: rgba(56, 189, 248, 0.45);
+}
+.img-studio-ai-ref-chip.iter {
+	cursor: pointer;
+	border-color: rgba(148, 163, 184, 0.5);
+}
+.img-studio-ai-ref-chip.iter.active {
+	border-color: rgba(56, 189, 248, 0.85);
+	background: rgba(14, 116, 144, 0.25);
+}
+.img-studio-ai-ref-chip:hover {
+	border-color: rgba(56, 189, 248, 0.7);
+}
+.img-studio-ai-ref-thumb {
+	width: 24px;
+	height: 24px;
+	object-fit: cover;
+	border-radius: 3px;
+	flex: 0 0 auto;
+	background: #0b0e14;
+}
+.img-studio-ai-ref-lbl {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.img-studio-ai-ref-chip.saved {
+	border-color: rgba(167, 139, 250, 0.55);
+	background: rgba(46, 16, 101, 0.25);
+	cursor: pointer;
+}
+.img-studio-ai-ref-chip.saved:hover {
+	border-color: rgba(196, 181, 253, 0.85);
+}
+.img-studio-ai-ref-chip.composed {
+	border-color: rgba(45, 212, 191, 0.65);
+	background: rgba(17, 94, 89, 0.28);
+	cursor: pointer;
+}
+.img-studio-ai-ref-chip.composed:hover {
+	border-color: rgba(94, 234, 212, 0.95);
+}
+.img-studio-ai-ref-chip.masked {
+	border-color: rgba(244, 63, 94, 0.55);
+}
+.img-studio-ai-ref-thumb-wrap {
+	position: relative;
+	display: inline-flex;
+	flex-shrink: 0;
+	width: 24px;
+	height: 24px;
+	border-radius: 3px;
+	overflow: hidden;
+}
+.img-studio-ai-ref-thumb-wrap .img-studio-ai-ref-thumb {
+	width: 24px;
+	height: 24px;
+}
+.img-studio-ai-ref-mask-ov {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+}
+.img-studio-layer-tags {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+.img-studio-layer-tag {
+	font-size: 9.5px;
+	padding: 1px 5px;
+	border-radius: 3px;
+	border: 1px solid var(--border);
+	background: rgba(56, 189, 248, 0.1);
+	color: #bae6fd;
+	font-family: var(--font-mono);
+}
+.img-studio-layer-tag.ai {
+	border-color: rgba(167, 139, 250, 0.45);
+	background: rgba(139, 92, 246, 0.18);
+	color: #ddd6fe;
+}
+.img-studio-layer-id {
+	font-family: var(--font-mono);
+	font-size: 9.5px;
+	padding: 1px 4px;
+	border-radius: 3px;
+	background: rgba(148, 163, 184, 0.14);
+	color: var(--fg-muted);
+	border: 1px solid var(--border);
+}
+.img-studio-layer-clip {
+	font-size: 10px;
+	padding: 1px 5px;
+	border-radius: 3px;
+	border: 1px solid var(--border);
+	background: transparent;
+	color: var(--fg-muted);
+	cursor: pointer;
+}
+.img-studio-layer-clip.active {
+	border-color: rgba(56, 189, 248, 0.65);
+	background: rgba(14, 116, 144, 0.25);
+	color: #bae6fd;
+}
+.img-studio-style-chip {
+	font-size: 9px;
+	padding: 1px 4px;
+	border-radius: 999px;
+	border: 1px solid rgba(251, 191, 36, 0.45);
+	background: rgba(245, 158, 11, 0.14);
+	color: #fde68a;
+	font-family: var(--font-mono);
+}
+.img-studio-ops-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 6px;
+}
+.img-studio-ops-card {
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+	padding: 6px 8px;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	font-size: 11px;
+}
+.img-studio-ops-card strong {
+	font-size: 10.5px;
+	color: var(--fg);
+	letter-spacing: 0.01em;
+}
+.img-studio-ops-card label {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	color: var(--fg-muted);
+	font-size: 10.5px;
+}
+.img-studio-ops-card input[type="number"],
+.img-studio-ops-card select {
+	width: 68px;
+	font-size: 10.5px;
+	padding: 1px 4px;
+}
+.img-studio-tool-dock {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 8px;
+	padding: 6px 8px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+	align-items: center;
+}
+.img-studio-tool-grp {
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 3px;
+	padding-right: 6px;
+	border-right: 1px solid var(--border);
+}
+.img-studio-tool-grp:last-child {
+	border-right: none;
+	padding-right: 0;
+}
+.img-studio-tool-grp-lbl {
+	font-size: 9px;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--dim);
+	margin-right: 2px;
+	user-select: none;
+}
+.img-studio-dock-btn {
+	font-size: 10.5px;
+	padding: 3px 6px;
+	border-radius: 4px;
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+	color: var(--fg);
+	cursor: pointer;
+	line-height: 1.2;
+	white-space: nowrap;
+}
+.img-studio-dock-btn:hover {
+	border-color: var(--border-bright);
+	background: rgba(56, 189, 248, 0.1);
+}
+.img-studio-dock-btn.active {
+	border-color: var(--acc);
+	background: rgba(56, 189, 248, 0.22);
+	color: #e0f2fe;
+	box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.28);
+}
+.img-studio-tool-opts-bar {
+	display: none;
+	flex-wrap: wrap;
+	gap: 6px 10px;
+	align-items: center;
+	padding: 5px 8px;
+	border: 1px solid rgba(56, 189, 248, 0.28);
+	border-radius: var(--radius-sm);
+	background: rgba(14, 116, 144, 0.1);
+	font-size: 11px;
+}
+.img-studio-tool-opts-bar.visible {
+	display: flex;
+}
+.img-studio-pc-opt-grp {
+	display: none;
+	flex-wrap: wrap;
+	gap: 6px 8px;
+	align-items: center;
+}
+.img-studio-pc-opt-grp.active {
+	display: inline-flex;
+}
+.img-studio-pc-opt-grp label {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	font-size: 10.5px;
+	color: var(--fg-muted);
+}
+.img-studio-pc-opt-grp input[type="number"] {
+	width: 52px;
+	font-size: 10.5px;
+	padding: 1px 4px;
+}
+.img-studio-pc-opt-grp input[type="text"] {
+	width: 120px;
+	font-size: 10.5px;
+	padding: 2px 5px;
+}
+.img-studio-pc-opt-grp select {
+	font-size: 10.5px;
+	padding: 1px 4px;
+}
+.img-studio-layer-editor {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 4px 8px;
+	padding-top: 5px;
+	border-top: 1px solid var(--border);
+	font-size: 10.5px;
+}
+.img-studio-layer-editor label {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 4px;
+	color: var(--fg-muted);
+}
+.img-studio-layer-editor input[type="number"] {
+	width: 58px;
+	font-size: 10.5px;
+	padding: 1px 4px;
+}
+.img-studio-modal-backdrop {
+	position: fixed;
+	inset: 0;
+	z-index: 1200;
+	display: none;
+	align-items: center;
+	justify-content: center;
+	background: rgba(6, 10, 18, 0.72);
+	padding: 16px;
+}
+.img-studio-modal-backdrop.open {
+	display: flex;
+}
+.img-studio-modal {
+	width: min(560px, 95vw);
+	max-height: 90vh;
+	overflow-y: auto;
+	background: var(--bg-elev);
+	border: 1px solid var(--border-bright);
+	border-radius: var(--radius);
+	padding: 14px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+}
+.img-studio-ref-preview-stage {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	max-width: 100%;
+	max-height: 62vh;
+	margin: 0 auto;
+	overflow: hidden;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: #0b0e14;
+}
+.img-studio-ref-preview-stage img {
+	display: block;
+	max-width: 100%;
+	max-height: 60vh;
+	object-fit: contain;
+}
+.img-studio-ref-preview-stage canvas {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+}
+.img-studio-ai-ref-badge {
+	font-size: 9px;
+	padding: 0 3px;
+	border-radius: 3px;
+	background: rgba(167, 139, 250, 0.25);
+	color: #ddd6fe;
+}
+.img-studio-ai-ref-save {
+	border: 1px solid rgba(56, 189, 248, 0.35);
+	background: rgba(14, 116, 144, 0.25);
+	color: #bae6fd;
+	border-radius: 3px;
+	cursor: pointer;
+	font-size: 9.5px;
+	line-height: 1.2;
+	padding: 1px 4px;
+}
+.img-studio-ai-ref-save:hover {
+	background: rgba(14, 116, 144, 0.48);
+}
+.img-studio-ai-ref-rm {
+	border: none;
+	background: transparent;
+	color: var(--dim);
+	cursor: pointer;
+	font-size: 12px;
+	line-height: 1;
+	padding: 0 2px;
+}
+.img-studio-ai-ref-rm:hover {
+	color: #fca5a5;
+}
+.img-studio-ai-workflow-plan {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 6px 7px;
+	border: 1px solid rgba(56, 189, 248, 0.28);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 14, 20, 0.58);
+}
+.img-studio-ai-workflow-plan:empty {
+	display: none;
+}
+.img-studio-wf-plan-head {
+	font-size: 10px;
+	font-weight: 700;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: #7dd3fc;
+}
+.img-studio-wf-step {
+	display: flex;
+	align-items: flex-start;
+	gap: 6px;
+	padding: 4px 6px;
+	border-radius: 4px;
+	border: 1px solid rgba(51, 65, 85, 0.55);
+	background: rgba(15, 23, 42, 0.65);
+	font-size: 11px;
+}
+.img-studio-wf-step.active {
+	border-color: rgba(56, 189, 248, 0.75);
+	background: rgba(14, 116, 144, 0.24);
+}
+.img-studio-wf-step.done {
+	border-color: rgba(52, 211, 153, 0.45);
+	opacity: 0.85;
+}
+.img-studio-wf-step.skipped {
+	opacity: 0.55;
+}
+.img-studio-wf-step.failed {
+	border-color: rgba(248, 113, 113, 0.65);
+	background: rgba(127, 29, 29, 0.28);
+}
+.img-studio-wf-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	margin-top: 4px;
+	flex: 0 0 auto;
+	background: #64748b;
+}
+.img-studio-wf-step.active .img-studio-wf-dot { background: #38bdf8; }
+.img-studio-wf-step.done .img-studio-wf-dot { background: #34d399; }
+.img-studio-wf-step.skipped .img-studio-wf-dot { background: #94a3b8; }
+.img-studio-wf-step.failed .img-studio-wf-dot { background: #f87171; }
+.img-studio-wf-step-body {
+	display: flex;
+	flex-direction: column;
+	gap: 1px;
+	min-width: 0;
+	flex: 1;
+}
+.img-studio-wf-step-title {
+	font-weight: 600;
+	color: var(--fg);
+	line-height: 1.3;
+}
+.img-studio-wf-step-goal {
+	font-size: 10.5px;
+	color: var(--dim);
+	line-height: 1.3;
+	word-break: break-word;
+}
+.img-studio-wf-step-tags {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 3px;
+	margin-top: 2px;
+}
+.img-studio-wf-tag {
+	font-size: 9px;
+	padding: 0 4px;
+	border-radius: 3px;
+	background: rgba(51, 65, 85, 0.7);
+	color: #cbd5e1;
+}
+.img-studio-assist-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+	padding: 4px 6px;
+	border: 1px solid rgba(35, 47, 68, 0.85);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 14, 20, 0.36);
+}
+.img-studio-assist-bar .sm {
+	padding: 2px 7px;
+	font-size: 11px;
+}
+.img-studio-assist-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 6px;
+	border-radius: 999px;
+	font-size: 10px;
+	font-family: var(--font-mono);
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+	color: var(--muted);
+}
+.img-studio-canvas-foot {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+}
+.img-studio-canvas-primary-bar {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+	padding: 5px 6px;
+	border: 1px solid rgba(35, 47, 68, 0.85);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 14, 20, 0.36);
+}
+.img-studio-canvas-primary-bar .sm {
+	padding: 3px 7px;
+	font-size: 11px;
+}
+.img-studio-out-frame.drag-over {
+	border-color: var(--acc);
+	box-shadow: 0 0 0 3px var(--acc-soft);
+}
+.img-studio-assist-chip.online {
+	border-color: rgba(20, 184, 166, 0.45);
+	background: rgba(20, 184, 166, 0.14);
+	color: #5eead4;
+}
+.img-studio-inactive-pill {
+	display: none;
+	padding: 1px 6px;
+	border-radius: 999px;
+	font-size: 10px;
+	font-family: var(--font-mono);
+	border: 1px solid rgba(245, 158, 11, 0.35);
+	background: var(--warn-soft);
+	color: #fcd34d;
+}
+.img-studio-inactive-pill.visible { display: inline-block; }
+.img-studio-warn-tip {
+	display: none;
+	padding: 5px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid rgba(245, 158, 11, 0.45);
+	background: var(--warn-soft);
+	color: #fcd34d;
+	font-size: 11px;
+	line-height: 1.35;
+}
+.img-studio-warn-tip.visible { display: block; }
+.img-studio-plan-card {
+	display: none;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px 10px;
+	border: 1px solid rgba(56, 189, 248, 0.4);
+	border-radius: var(--radius-sm);
+	background: var(--acc-soft);
+	font-size: 11.5px;
+}
+.img-studio-plan-card.visible { display: flex; }
+.img-studio-var-chip {
+	text-align: left;
+	padding: 4px 8px;
+	border: 1px solid var(--border-bright);
+	border-radius: var(--radius-sm);
+	background: var(--surface-2);
+	color: var(--fg);
+	font-size: 11px;
+	cursor: pointer;
+	line-height: 1.3;
+}
+.img-studio-var-chip:hover {
+	border-color: var(--acc);
+	background: var(--acc-soft);
+}
+.img-studio-dims-meta {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 6px;
+	font-family: var(--font-mono);
+	font-size: 11px;
+	color: var(--dim);
+}
+
+/* Canvas Viewport, Zoom, Tools & Compare Slider */
+.img-studio-canvas-viewport {
+	width: 100%;
+	max-height: 520px;
+	overflow: auto;
+	display: flex;
+	align-items: flex-start;
+	justify-content: center;
+	padding: 4px;
+	border-radius: var(--radius-sm);
+	background: var(--bg);
+}
+.img-studio-canvas-stage.zoom-50 { max-width: none; }
+.img-studio-canvas-stage.zoom-100 { max-width: none; }
+.img-studio-tool-btn.active {
+	background: var(--acc-soft);
+	border-color: rgba(56, 189, 248, 0.55);
+	color: #7dd3fc;
+}
+.img-studio-mask-controls {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+}
+.img-studio-compare-wrap {
+	position: relative;
+	display: none;
+	max-width: 100%;
+	max-height: 520px;
+	overflow: hidden;
+	border-radius: 5px;
+	user-select: none;
+	touch-action: none;
+	--split: 50%;
+}
+.img-studio-compare-wrap.active { display: inline-block; }
+.img-studio-compare-wrap img {
+	display: block !important;
+	width: auto;
+	height: auto;
+	max-width: 100%;
+	max-height: 520px;
+	object-fit: contain;
+	cursor: default !important;
+	pointer-events: none;
+}
+.img-studio-compare-before {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	object-fit: contain;
+	clip-path: inset(0 calc(100% - var(--split)) 0 0);
+}
+.img-studio-compare-handle {
+	position: absolute;
+	top: 0;
+	bottom: 0;
+	left: var(--split);
+	width: 3px;
+	margin-left: -1.5px;
+	background: var(--acc);
+	box-shadow: 0 0 8px rgba(0, 0, 0, 0.8);
+	cursor: ew-resize;
+	z-index: 3;
+}
+.img-studio-compare-handle::after {
+	content: '\2194';
+	position: absolute;
+	top: 50%;
+	left: 50%;
+	transform: translate(-50%, -50%);
+	width: 24px;
+	height: 24px;
+	border-radius: 50%;
+	background: var(--acc);
+	color: #0b1220;
+	font-weight: 700;
+	font-size: 12px;
+	display: grid;
+	place-items: center;
+}
+.img-studio-compare-tag {
+	position: absolute;
+	top: 8px;
+	padding: 2px 7px;
+	border-radius: 999px;
+	background: rgba(11, 14, 20, 0.78);
+	color: var(--fg);
+	font-family: var(--font-mono);
+	font-size: 10px;
+	z-index: 2;
+	pointer-events: none;
+}
+.img-studio-compare-tag.left { left: 8px; }
+.img-studio-compare-tag.right { right: 8px; }
+
+/* Parameter Grid & PNG Info */
+.img-studio-grid-table {
+	border-collapse: collapse;
+	width: 100%;
+}
+.img-studio-grid-table th,
+.img-studio-grid-table td {
+	border: 1px solid var(--border);
+	padding: 6px;
+	vertical-align: top;
+	text-align: center;
+}
+.img-studio-grid-table th {
+	background: var(--surface-2);
+	font-family: var(--font-mono);
+	font-size: 11px;
+	color: var(--dim);
+}
+.img-studio-grid-cell {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 4px;
+	cursor: pointer;
+	padding: 4px;
+	border-radius: var(--radius-sm);
+	border: 1px solid transparent;
+	background: transparent;
+	width: 100%;
+	color: var(--fg);
+}
+.img-studio-grid-cell:hover {
+	border-color: var(--acc);
+	background: var(--acc-soft);
+}
+.img-studio-grid-cell.selected {
+	border-color: var(--acc);
+	box-shadow: 0 0 0 1px var(--acc);
+}
+.img-studio-grid-cell img {
+	max-width: 168px;
+	max-height: 168px;
+	border-radius: 4px;
+	display: block;
+}
+.img-studio-png-drop {
+	border: 2px dashed var(--border-bright);
+	border-radius: var(--radius-sm);
+	padding: 20px 14px;
+	text-align: center;
+	background: var(--bg-elev);
+	transition: border-color 0.15s, background 0.15s;
+}
+.img-studio-png-drop.drag-over {
+	border-color: var(--acc);
+	background: var(--acc-soft);
+}
+.img-studio-kv-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 2px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+	font-size: 11px;
+	font-family: var(--font-mono);
+	color: var(--fg);
+}
+.img-studio-kv-pill b {
+	color: #7dd3fc;
+	font-weight: 600;
+}
+.img-studio-cn-quick {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+/* Wave C Pro Studio Controls */
+.img-studio-canvas-viewport {
+	position: relative;
+	overflow: hidden;
+	min-height: 220px;
+}
+.img-studio-canvas-viewport.pan-ready { cursor: grab; }
+.img-studio-canvas-viewport.panning { cursor: grabbing; }
+#img_canvas_stage {
+	transform-origin: center center;
+	transition: none;
+	will-change: transform;
+}
+#img_canvas_minimap {
+	position: absolute;
+	right: 8px;
+	bottom: 8px;
+	width: 112px;
+	height: 84px;
+	border: 1px solid var(--border-bright);
+	border-radius: 4px;
+	background: rgba(11, 14, 20, 0.85);
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+	cursor: crosshair;
+	z-index: 6;
+	display: none;
+}
+#img_canvas_minimap.visible { display: block; }
+#img_layers_preview,
+#img_zones_overlay {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	pointer-events: none;
+}
+#img_layers_preview { z-index: 1; }
+#img_shape_overlay { z-index: 2; }
+#img_mask_canvas { z-index: 3; }
+#img_zones_overlay { z-index: 4; }
+.img-studio-layer-row,
+.img-studio-zone-row {
+	display: grid;
+	gap: 6px;
+	padding: 6px 8px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+	font-size: 11.5px;
+}
+.img-studio-layer-row.active,
+.img-studio-zone-row.active {
+	border-color: var(--acc);
+	background: rgba(56, 189, 248, 0.08);
+}
+.img-studio-layer-top {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+.img-studio-layer-name {
+	font-weight: 600;
+	color: var(--fg);
+	cursor: pointer;
+	flex: 1;
+	min-width: 72px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.img-studio-layer-type {
+	font-family: var(--font-mono);
+	font-size: 10px;
+	padding: 1px 5px;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+	color: var(--dim);
+}
+.img-studio-zone-swatch {
+	width: 12px;
+	height: 12px;
+	border-radius: 3px;
+	border: 1px solid rgba(255, 255, 255, 0.4);
+	flex-shrink: 0;
+}
+.img-studio-token-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+	font-size: 11px;
+}
+.img-studio-token-badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	padding: 1px 7px;
+	border-radius: 999px;
+	border: 1px solid var(--border);
+	background: var(--surface-2);
+	color: var(--dim);
+	font-family: var(--font-mono);
+	font-size: 10.5px;
+}
+.img-studio-token-badge.warn {
+	border-color: rgba(245, 158, 11, 0.5);
+	color: #fcd34d;
+	background: var(--warn-soft);
+}
+.img-studio-wildcard-pill {
+	display: none;
+	padding: 2px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid rgba(167, 139, 250, 0.4);
+	background: var(--violet-soft);
+	color: #ddd6fe;
+	font-size: 11px;
+	line-height: 1.35;
+	word-break: break-word;
+}
+.img-studio-wildcard-pill.visible { display: block; }
+.img-studio-ac-wrap { position: relative; }
+.img-studio-ac-popup {
+	position: fixed;
+	z-index: 950;
+	min-width: 240px;
+	max-width: 380px;
+	max-height: 220px;
+	overflow-y: auto;
+	background: var(--surface);
+	border: 1px solid var(--border-bright);
+	border-radius: var(--radius-sm);
+	box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+	display: none;
+	padding: 3px;
+}
+.img-studio-ac-popup.visible { display: block; }
+.img-studio-ac-item {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	width: 100%;
+	text-align: left;
+	padding: 5px 8px;
+	border: 0;
+	border-radius: 3px;
+	background: transparent;
+	color: var(--fg);
+	font-size: 11.5px;
+	cursor: pointer;
+}
+.img-studio-ac-item:hover,
+.img-studio-ac-item.active {
+	background: var(--acc-soft);
+	color: #7dd3fc;
+}
+.img-studio-ac-cat {
+	font-family: var(--font-mono);
+	font-size: 10px;
+	color: var(--muted);
+}
+.img-studio-live-preview {
+	display: none;
+	max-width: 100%;
+	max-height: 100%;
+	object-fit: contain;
+	border-radius: 4px;
+}
+.img-studio-live-preview.active { display: block; }
+.img-studio-out-loading.has-preview {
+	top: 8px;
+	left: 8px;
+	right: auto;
+	bottom: auto;
+	padding: 4px 10px;
+	border-radius: 999px;
+	border: 1px solid var(--border-bright);
+	background: rgba(11, 14, 20, 0.84);
+	flex-direction: row;
+	gap: 6px;
+}
+.img-studio-gallery-item { position: relative; }
+.img-studio-gallery-star {
+	position: absolute;
+	top: 2px;
+	right: 2px;
+	font-size: 11px;
+	line-height: 1;
+	padding: 1px 3px;
+	border-radius: 3px;
+	background: rgba(11, 14, 20, 0.78);
+	color: #fbbf24;
+	pointer-events: none;
+}
+.img-studio-modal {
+	position: fixed;
+	inset: 0;
+	z-index: 980;
+	display: none;
+	align-items: center;
+	justify-content: center;
+	padding: 20px;
+	background: rgba(5, 8, 14, 0.82);
+}
+.img-studio-modal.visible { display: flex; }
+.img-studio-modal-card {
+	width: min(920px, 96vw);
+	max-height: 92vh;
+	overflow: auto;
+	background: var(--surface);
+	border: 1px solid var(--border-bright);
+	border-radius: var(--radius-sm);
+	padding: 14px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+}
+.img-studio-modal-card.compact { width: min(640px, 96vw); }
+.img-studio-pose-canvas {
+	display: block;
+	margin: 0 auto;
+	max-width: 100%;
+	max-height: 60vh;
+	background: #000000;
+	border: 1px solid var(--border-bright);
+	border-radius: var(--radius-sm);
+	cursor: crosshair;
+	touch-action: none;
+}
+.img-studio-ab-grid {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 10px;
+}
+@media (max-width: 760px) {
+	.img-studio-ab-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.img-studio-ab-pane {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 8px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--bg-elev);
+}
+.img-studio-ab-pane img {
+	width: 100%;
+	max-height: 52vh;
+	object-fit: contain;
+	background: #05080d;
+	border-radius: 4px;
+}
+.img-studio-kbd-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 12px;
+}
+.img-studio-kbd-table td,
+.img-studio-kbd-table th {
+	border-bottom: 1px solid var(--border);
+	padding: 6px 8px;
+	text-align: left;
+}
+.img-studio-row-4 {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 6px;
+}
+.img-studio-subhead {
+	font-size: 11px;
+	font-weight: 600;
+	color: #7dd3fc;
+	margin-top: 4px;
+	border-top: 1px solid var(--border);
+	padding-top: 6px;
+}
+.img-studio-z-title {
+	margin: 10px 0 4px 0;
+	padding: 4px 8px;
+	border-left: 3px solid var(--acc);
+	background: var(--surface-2);
+	font-family: var(--font-mono);
+	font-size: 11.5px;
+	color: var(--fg);
+}
+.img-studio-drop-compact {
+	border: 2px dashed var(--border-bright);
+	border-radius: var(--radius-sm);
+	padding: 14px;
+	text-align: center;
+	background: var(--bg-elev);
+}
+.img-studio-drop-compact.drag-over {
+	border-color: var(--acc);
+	background: var(--acc-soft);
+}
+.img-studio-row-2-tight {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 6px;
+}
+.img-studio-chip-btn {
+	cursor: pointer;
+}
 </style>
 </head>
 <body>
@@ -1901,6 +4220,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	<nav class="nav-tabs" role="tablist" aria-label="Console sections">
 		<button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
 		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="chat">Chat &amp; Vision</button>
+		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="image">Image Studio</button>
 		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="settings">Settings</button>
 		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="metrics">Metrics &amp; Logs</button>
 		<button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="cluster">Cluster &amp; Multi-GPU</button>
@@ -1917,6 +4237,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 </header>
 
 <div class="fail_banner" id="stat_fail">metrics unreachable — engine down, restarting, or API key missing (see log)</div>
+<div class="stale_alarm_banner" id="stale_alarm_banner" role="alert"></div>
 <div class="wiring_alarm_banner" id="wiring_alarm_banner" role="alert"></div>
 
 <main class="workspace">
@@ -1932,7 +4253,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<div class="kpi-card" style="--kpi-accent:#818cf8">
 				<div class="kpi-label">Prefill Throughput</div>
 				<div class="kpi-val"><span id="kpi_pre_last">0.0</span><span class="kpi-unit">tok/s</span></div>
-				<div class="kpi-sub"><span id="kpi_pre_detail">0 tok / 0.0 ms</span></div>
+				<div class="kpi-sub"><span id="kpi_pre_detail">0 tok / 0.0 ms</span><span id="kpi_pre_eta" class="fault-badge fault-ok">queue idle</span></div>
 			</div>
 			<div class="kpi-card" style="--kpi-accent:#f59e0b">
 				<div class="kpi-label">Latency / TTFT</div>
@@ -1952,7 +4273,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<div class="kpi-card" style="--kpi-accent:#14b8a6">
 				<div class="kpi-label">Spec Accept &amp; Faults</div>
 				<div class="kpi-val"><span id="kpi_draft_acc">0.0</span><span class="kpi-unit">%</span></div>
-				<div class="kpi-sub">faulted: <span id="kpi_faults" class="fault-badge fault-ok">0</span></div>
+				<div class="kpi-sub"><span id="kpi_spec_ka">K=0 · α=0.00</span> · faulted: <span id="kpi_faults" class="fault-badge fault-ok">0</span></div>
 			</div>
 		</div>
 
@@ -1988,6 +4309,11 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						<div class="spark-head"><span class="spark-title">Prefix Hits</span><span class="spark-cur" id="sp_pfx_val">0</span></div>
 						<svg class="spark-svg" id="sp_pfx_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
 						<div class="spark-foot"><span id="sp_pfx_min">min 0</span><span id="sp_pfx_max">max 0</span></div>
+					</div>
+					<div class="spark-card">
+						<div class="spark-head"><span class="spark-title">ITL (ms)</span><span class="spark-cur" id="sp_itl_val">0.0 ms</span></div>
+						<svg class="spark-svg" id="sp_itl_svg" viewBox="0 0 240 54" preserveAspectRatio="none"></svg>
+						<div class="spark-foot"><span id="sp_itl_min">min 0 ms</span><span id="sp_itl_max">max 0 ms</span></div>
 					</div>
 				</div>
 
@@ -2195,6 +4521,26 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<span>Max Tokens</span>
 								<input id="chat_max_tokens" type="number" min="1" max="65536" step="64" value="1024">
 							</label>
+
+							<div class="field-row-2">
+								<label class="field-col">
+									<span>Decode Mode</span>
+									<select id="chat_decode_mode">
+										<option value="default" selected>default</option>
+										<option value="spec">spec</option>
+										<option value="nospec">nospec</option>
+									</select>
+								</label>
+								<label class="field-col">
+									<span>Reasoning Effort</span>
+									<select id="chat_reasoning_effort">
+										<option value="off">off</option>
+										<option value="low" selected>low</option>
+										<option value="high">high</option>
+										<option value="xhigh">xhigh</option>
+									</select>
+								</label>
+							</div>
 						</div>
 					</details>
 
@@ -2267,12 +4613,14 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				<input id="knob_search" type="search" placeholder="Filter knobs by name or unit…" style="min-width:240px; flex:1;">
 				<button id="reload_knobs" type="button">Reload</button>
 				<button id="apply" type="button" class="primary" disabled>Apply changes</button>
+				<button id="reset_boot_defaults" type="button" class="danger sm" title="Revert controls to initial boot defaults">Reset to Boot Defaults</button>
 				<label class="ctrl-group">loop_passes <input id="loop_n" type="number" min="1" max="4" style="width:64px"></label>
 				<button id="loop_set" type="button">Set loop</button>
 			</div>
 
 			<div id="knob_cats" class="cat-pills" role="group" aria-label="Knob categories">
 				<button type="button" class="cat-pill active" data-cat="All">All</button>
+				<button type="button" class="cat-pill" data-cat="Modified Only" id="cat_pill_modified">Modified Only (0)</button>
 				<button type="button" class="cat-pill" data-cat="Speculative &amp; Draft">Speculative &amp; Draft</button>
 				<button type="button" class="cat-pill" data-cat="KV &amp; Prefix Cache">KV &amp; Prefix Cache</button>
 				<button type="button" class="cat-pill" data-cat="Attention &amp; GDN">Attention &amp; GDN</button>
@@ -2281,6 +4629,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 				<button type="button" class="cat-pill" data-cat="Boot-Hard">Boot-Hard</button>
 			</div>
 
+			<div id="knob_diff_preview" class="diff-preview" style="display:none;"></div>
 			<div id="knob_err"></div>
 			<div id="knobs" class="knobs-grid"><span class="meta">awaiting /admin/knobs…</span></div>
 		</div>
@@ -2330,6 +4679,23 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						<button id="refresh_models" type="button" class="sm">Refresh</button>
 					</div>
 					<pre id="models_json" class="json-box">awaiting /v1/models…</pre>
+				</div>
+
+				<div class="panel">
+					<div class="panel-head">
+						<h2 class="panel-title">Trace &amp; Debug Inspector</h2>
+						<div class="action-row">
+							<button id="debug_refresh" type="button" class="sm primary">Refresh</button>
+							<button id="debug_reset_cov" type="button" class="sm danger" title="POST /debug/kernel-coverage/reset">Reset Coverage</button>
+						</div>
+					</div>
+					<div id="debug_tabs" class="connect-tabs" role="tablist" aria-label="Debug endpoints">
+						<button type="button" class="connect-tab active" data-debug="/debug/traces/recent">Traces</button>
+						<button type="button" class="connect-tab" data-debug="/debug/kernel-coverage">Kernel Coverage</button>
+						<button type="button" class="connect-tab" data-debug="/debug/ecu">ECU</button>
+						<button type="button" class="connect-tab" data-debug="/debug/profile?counters=1">Profile Counters</button>
+					</div>
+					<pre id="debug_inspector_out" class="json-box">Select a debug endpoint or click Refresh…</pre>
 				</div>
 
 				<div class="panel">
@@ -2455,6 +4821,1432 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					<button id="d9_res_vram_btn" type="button" class="sm">Live /v1/vram Resize</button>
 				</div>
 				<pre id="d9_res_out" class="json-box">Process-isolated residency, ModelAssessor pre-load fit, non-draining /v1/vram &amp; Conductor.</pre>
+			</div>
+		</div>
+	</section>
+
+	<!-- ==================== TAB 6: IMAGE STUDIO (STATELESS) ==================== -->
+	<section id="tab-image" class="tab-panel img-wf-txt2img" aria-label="Stateless Image Studio">
+		<!-- Top Studio Bar -->
+		<div class="panel img-studio-topbar">
+			<div class="img-studio-top-left">
+				<div class="img-studio-title-wrap">
+					<h2 class="panel-title">Image Studio</h2>
+					<span class="meta">stateless &middot; in-browser only</span>
+				</div>
+				<label class="ctrl-group">Model
+					<select id="img_model" class="img-studio-model-sel"><option value="">(no models)</option></select>
+				</label>
+				<span id="img_arch_badge" class="img-studio-arch arch-unknown">Unknown</span>
+				<span id="img_residency_badge" class="pill img-studio-badge-unloaded">Unloaded</span>
+				<button id="img_load_btn" type="button" class="sm primary">Load</button>
+				<button id="img_unload_btn" type="button" class="sm">Unload</button>
+				<button id="img_refresh_btn" type="button" class="sm">Refresh</button>
+			</div>
+			<div class="img-studio-top-right">
+				<span id="img_preset_pill" class="img-studio-preset-pill" title="Recommended defaults for the active model architecture">Preset: &mdash;</span>
+				<button id="img_reset_defaults_btn" type="button" class="sm" title="Reset resolution, steps, CFG, sampler, and scheduler to model defaults">Reset Defaults</button>
+				<span id="img_top_vram" class="img-studio-chip">VRAM: &mdash;</span>
+				<span id="img_top_disk" class="img-studio-chip">Disk: &mdash;</span>
+				<button id="img_shortcuts_btn" type="button" class="sm" title="Keyboard shortcuts (?)">?</button>
+			</div>
+		</div>
+
+		<!-- Dedicated Workflow Sub-Tabs -->
+		<nav class="img-studio-wf-tabs" role="tablist" aria-label="Image Studio workflows">
+			<button type="button" class="img-studio-wf-tab active" role="tab" aria-selected="true" data-img-workflow="txt2img">Text to Image</button>
+			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="img2img">Image to Image</button>
+			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="inpaint">Inpaint / Outpaint</button>
+			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="grid">Parameter Grid</button>
+			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="batch">Batch Queue</button>
+			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="pnginfo">PNG Info</button>
+			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="assets">Asset Manager</button>
+			<span class="img-studio-canvas-toggle-wrap">
+				<button id="img_canvas_toggle_btn" type="button" class="sm" title="Show or hide the interactive Canvas &amp; ControlNet column">Show Canvas</button>
+			</span>
+		</nav>
+
+		<!-- Main Studio Grid (2-col in txt2img, 3-col in img2img/inpaint or when canvas open) -->
+		<div class="img-studio-grid">
+			<!-- Left Column: Essentials + Progressive-Disclosure Drawers + Sticky Actions -->
+			<div class="panel img-studio-col img-studio-col-controls">
+				<div class="panel-head">
+					<h3 class="panel-title">Prompt &amp; Parameters</h3>
+					<span id="img_status_txt" class="meta mono">ready</span>
+				</div>
+				<div class="img-studio-stack">
+					<!-- Conversational AI Edit Bar -->
+					<div id="img_ai_edit_bar" class="img-studio-ai-edit-bar" role="region" aria-label="AI Edit">
+						<div class="img-studio-field-head" style="gap:6px; flex-wrap:wrap;">
+							<div class="action-row" style="gap:6px; align-items:center;">
+								<label for="img_ai_edit_input" style="color:#7dd3fc; font-weight:600;">AI Edit</label>
+								<span id="img_ai_edit_round_badge" class="img-studio-token-badge" style="display:none;"></span>
+							</div>
+							<div class="action-row" style="gap:6px; align-items:center; flex-wrap:wrap;">
+								<span id="img_ai_edit_status" class="meta mono" aria-live="polite"></span>
+								<button id="img_ai_edit_restore_orig_btn" type="button" class="sm" style="display:none;" title="Restore the original source image and clear AI mask/layers">Restore Original</button>
+								<button id="img_ai_edit_clear_btn" type="button" class="sm" title="Cancel active AI Edit, remove AI layers/masks/auto-plans, and restore original">Clear AI Edits</button>
+								<button id="img_ai_edit_chat_reset_btn" type="button" class="sm" style="display:none;" title="Clear AI Edit conversation and start a new chat">New Chat</button>
+							</div>
+						</div>
+						<div id="img_ai_edit_refs_bar" class="img-studio-ai-refs-bar" role="region" aria-label="Reference Images">
+							<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap; width:100%;">
+								<button id="img_ai_edit_add_ref_btn" type="button" class="sm" title="Attach up to 4 extra reference images (PNG, JPEG, WebP)">+ Add Reference</button>
+								<input id="img_ai_edit_ref_file" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
+								<span id="img_ai_edit_refs_hint" class="meta" style="font-size:10.5px;"></span>
+							</div>
+							<div id="img_ai_edit_refs_list" class="img-studio-ai-refs-list"></div>
+						</div>
+						<div id="img_ai_edit_workflow_plan" class="img-studio-ai-workflow-plan" role="region" aria-label="AI Edit Workflow Plan"></div>
+						<div id="img_ai_edit_chat_log" class="img-studio-ai-chat-log" role="log" aria-live="polite" aria-label="AI Edit conversation"></div>
+						<textarea id="img_ai_edit_input" class="img-studio-textarea img-studio-ai-edit-textarea" rows="5" placeholder="Describe the edit (e.g., 'sunset sky, red jacket') — or enter follow-up corrections after a run (Ctrl+Enter to submit)"></textarea>
+						<div class="img-studio-ai-edit-row">
+							<label class="ctrl-group img-studio-ai-refine-lbl" title="Checked: refine the latest output image; Unchecked: retry from the original source image">
+								<input id="img_ai_edit_refine_prev" type="checkbox" checked> Refine previous output
+							</label>
+							<div class="action-row" style="gap:6px; align-items:center; margin-left:auto;">
+								<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Max recursive AI Edit passes (1-50)">Passes
+									<input id="img_ai_edit_passes" type="number" min="1" max="50" step="1" value="8" title="Max recursive AI Edit passes (1-50)" aria-label="Max recursive AI Edit passes" style="width:58px;">
+								</label>
+								<button id="img_ai_edit_plan_only_btn" type="button" class="sm" title="Plan the multi-step AI Edit workflow in advance without running generation yet">Plan Workflow</button>
+								<button id="img_ai_edit_run_btn" type="button" class="sm primary">AI Edit</button>
+							</div>
+						</div>
+					</div>
+
+					<div class="img-studio-field img-studio-ac-wrap">
+						<div class="img-studio-field-head">
+							<label for="img_prompt">Prompt</label>
+							<div class="action-row" style="gap:5px; align-items:center;">
+								<span id="img_token_badge" class="img-studio-token-badge" title="Prompt token count / chunk size">0 / 75 (chunk 1)</span>
+								<span class="img-studio-kbd" title="Ctrl+Enter run, Ctrl+Up/Down weight, <lora: autocomplete">Ctrl+Enter</span>
+							</div>
+						</div>
+						<textarea id="img_prompt" class="img-studio-textarea" rows="4" placeholder="Describe the image to generate or edit..."></textarea>
+						<div id="img_wildcard_preview" class="img-studio-wildcard-pill" aria-live="polite"></div>
+						<!-- Compact Primary AI Prompt Assist Bar -->
+						<div class="img-studio-assist-bar">
+							<span id="img_assist_status_chip" class="img-studio-assist-chip" title="Prompt assist status">Assistant: checking&hellip;</span>
+							<button id="img_assist_enhance_btn" type="button" class="sm" title="Enhance prompt with LLM">Enhance</button>
+							<button id="img_assist_neg_btn" type="button" class="sm" title="Generate negative prompt">Negatives</button>
+							<button id="img_assist_desc_canvas_btn" type="button" class="sm" title="Describe canvas image using vision">Describe Canvas</button>
+							<button id="img_assist_undo_btn" type="button" class="sm" style="display:none;" title="Revert last prompt assist change">Revert</button>
+						</div>
+					</div>
+
+					<div id="img_assist_variations" class="img-studio-stack" style="display:none; gap:4px;"></div>
+					<div id="img_assist_plan_card" class="img-studio-plan-card" role="region" aria-label="Edit plan suggestion">
+						<div class="img-studio-field-head">
+							<strong style="color:#7dd3fc;">Suggested Edit Plan</strong>
+							<div class="action-row" style="gap:4px;">
+								<button id="img_assist_apply_plan_btn" type="button" class="sm primary">Apply Plan</button>
+								<button id="img_assist_dismiss_plan_btn" type="button" class="sm">&times;</button>
+							</div>
+						</div>
+						<div id="img_assist_plan_body" class="meta" style="color:var(--fg); white-space:pre-wrap; line-height:1.4;"></div>
+					</div>
+
+					<div class="img-studio-field img-studio-neg-field">
+						<div class="img-studio-field-head">
+							<label for="img_neg_prompt">Negative Prompt</label>
+							<span id="img_neg_inactive_pill" class="img-studio-inactive-pill">Inactive at CFG &le; 1.0</span>
+						</div>
+						<textarea id="img_neg_prompt" class="img-studio-textarea" rows="2" placeholder="Elements to exclude..."></textarea>
+					</div>
+
+					<!-- Compact Size & Quality Card -->
+					<div class="img-studio-size-quality">
+						<div class="img-studio-field-head">
+							<span class="meta" style="font-weight:600; color:var(--dim);">Size &amp; Quality</span>
+							<span id="img_ar_base_label" class="meta mono" style="font-size:10.5px;">1024px base</span>
+						</div>
+						<div id="img_ar_pills" class="img-studio-pill-row">
+							<button type="button" class="img-studio-mini-pill active" data-ar="1:1">1:1</button>
+							<button type="button" class="img-studio-mini-pill" data-ar="4:3">4:3</button>
+							<button type="button" class="img-studio-mini-pill" data-ar="3:4">3:4</button>
+							<button type="button" class="img-studio-mini-pill" data-ar="16:9">16:9</button>
+							<button type="button" class="img-studio-mini-pill" data-ar="9:16">9:16</button>
+							<button id="img_match_canvas_btn" type="button" class="img-studio-mini-pill" title="Snap dimensions to canvas aspect ratio at active model native size">Match Canvas</button>
+						</div>
+						<div class="img-studio-dims-row">
+							<div class="img-studio-dims-inputs">
+								<label class="ctrl-group" style="gap:4px;">W <input id="img_width" type="number" min="64" max="4096" step="16" value="1024"></label>
+								<button id="img_swap_dims_btn" type="button" class="sm" style="padding:3px 6px;" title="Swap width and height">&#8644;</button>
+								<label class="ctrl-group" style="gap:4px;">H <input id="img_height" type="number" min="64" max="4096" step="16" value="1024"></label>
+							</div>
+							<span id="img_dims_info_chip" class="img-studio-chip">1024&times;1024 &middot; 1:1 &middot; 1.05 MP</span>
+						</div>
+						<div id="img_quality_profiles" class="img-studio-pill-row" aria-label="Quality profile">
+							<button type="button" class="img-studio-mini-pill" data-quality-profile="draft">Fast Draft</button>
+							<button type="button" class="img-studio-mini-pill active" data-quality-profile="balanced">Balanced</button>
+							<button type="button" class="img-studio-mini-pill" data-quality-profile="high">High Quality</button>
+							<button type="button" class="img-studio-mini-pill" data-quality-profile="ultra_tiled">Ultra Tiled 2&times;</button>
+						</div>
+						<div id="img_highres_tip" class="img-studio-warn-tip"></div>
+					</div>
+
+					<!-- Progressive-Disclosure Drawers -->
+					<div class="img-studio-drawers-group">
+						<!-- Collapsible: Prompt Tools & Styles -->
+						<details id="img_drawer_prompt_tools" class="img-studio-drawer">
+							<summary>
+								<span class="img-studio-drawer-title">Prompt Tools &amp; Styles</span>
+								<span class="img-studio-count-badge">6 styles</span>
+							</summary>
+							<div class="img-studio-drawer-body">
+								<div class="img-studio-field">
+									<span class="meta">Style Presets</span>
+									<div id="img_style_chips" class="img-studio-pill-row" aria-label="Style presets">
+										<button type="button" class="img-studio-mini-pill" data-style-chip="photorealistic studio lighting, sharp focus, 85mm lens">Photorealistic Studio</button>
+										<button type="button" class="img-studio-mini-pill" data-style-chip="35mm film grain, analog color grading, natural light">Film Grain 35mm</button>
+										<button type="button" class="img-studio-mini-pill" data-style-chip="cinematic lighting, dramatic shadows, volumetric glow">Cinematic Lighting</button>
+										<button type="button" class="img-studio-mini-pill" data-style-chip="architectural photography, clean lines, balanced perspective">Architectural</button>
+										<button type="button" class="img-studio-mini-pill" data-style-chip="intricate fine detail, crisp textures, high clarity">Fine Detail</button>
+										<button type="button" class="img-studio-mini-pill" data-style-chip="concept art, painterly brushwork, rich atmosphere">Concept Art</button>
+									</div>
+								</div>
+								<div class="img-studio-field">
+									<span class="meta">More AI Assist</span>
+									<div class="action-row" style="gap:5px; flex-wrap:wrap;">
+										<button id="img_assist_vars_btn" type="button" class="sm" title="Generate 3 prompt variations">3 Variations</button>
+										<button id="img_assist_desc_out_btn" type="button" class="sm" title="Describe output image using vision">Describe Output</button>
+										<button id="img_assist_plan_btn" type="button" class="sm" title="Plan an edit with recommended settings">Plan Edit</button>
+									</div>
+								</div>
+								<div class="img-studio-field">
+									<div class="img-studio-field-head">
+										<span>Embeddings</span>
+										<div class="action-row" style="gap:4px;">
+											<select id="img_emb_select" style="min-width:120px; max-width:180px;"><option value="">(select embedding)</option></select>
+											<button id="img_emb_insert_btn" type="button" class="sm">Insert</button>
+										</div>
+									</div>
+									<div id="img_emb_pills" class="img-studio-pill-row"></div>
+								</div>
+							</div>
+						</details>
+
+						<!-- Collapsible: Generation Settings -->
+						<details id="img_drawer_gen_settings" class="img-studio-drawer">
+							<summary>
+								<span class="img-studio-drawer-title">Generation Settings</span>
+								<span id="img_gen_settings_summary" class="img-studio-count-badge">8 steps &middot; CFG 1.0 &middot; Euler</span>
+							</summary>
+							<div class="img-studio-drawer-body">
+								<div class="img-studio-stack" style="gap:6px;">
+									<div class="img-studio-slider-row">
+										<label for="img_steps">Steps</label>
+										<input id="img_steps_range" type="range" min="1" max="60" step="1" value="8">
+										<input id="img_steps" type="number" min="1" max="200" step="1" value="8">
+									</div>
+									<div class="img-studio-slider-row">
+										<label for="img_cfg">CFG</label>
+										<input id="img_cfg_range" type="range" min="0" max="20" step="0.5" value="1.0">
+										<input id="img_cfg" type="number" min="0" max="30" step="0.5" value="1.0">
+									</div>
+								</div>
+
+								<div class="img-studio-row-2">
+									<div class="img-studio-field">
+										<label for="img_seed">Seed</label>
+										<div class="img-studio-seed-row">
+											<input id="img_seed" type="number" value="-1">
+											<button id="img_seed_random_btn" type="button" class="sm" title="Set seed to -1 (random)">&#127922;</button>
+											<button id="img_seed_last_btn" type="button" class="sm" title="Copy seed from the last generated image" disabled>&#9851;</button>
+										</div>
+									</div>
+									<label class="img-studio-field">Batch Count (1&ndash;8)
+										<input id="img_batch_count" type="number" min="1" max="8" step="1" value="1">
+									</label>
+								</div>
+
+								<div class="img-studio-row-3">
+									<label class="img-studio-field">Sampler
+										<select id="img_sampler">
+											<option value="euler">Euler</option>
+											<option value="euler_a">Euler A</option>
+											<option value="heun">Heun</option>
+											<option value="dpmpp_2m">DPM++ 2M</option>
+											<option value="dpmpp_2m_sde">DPM++ 2M SDE</option>
+											<option value="unipc">UniPC</option>
+											<option value="ddim">DDIM</option>
+										</select>
+									</label>
+									<label class="img-studio-field">Scheduler
+										<select id="img_scheduler">
+											<option value="flow_match_turbo">Flow Match Turbo</option>
+											<option value="flow_match">Flow Match</option>
+											<option value="flow_map_klein">Flow Map Klein</option>
+											<option value="karras">Karras</option>
+											<option value="ddim">DDIM</option>
+										</select>
+									</label>
+									<label class="img-studio-field">Format
+										<select id="img_format">
+											<option value="png">PNG</option>
+											<option value="jpeg">JPEG</option>
+											<option value="webp">WebP</option>
+										</select>
+									</label>
+								</div>
+
+								<div id="img_rgba_wrap" class="img-studio-rgba-toggle">
+									<label><input id="img_transparent" type="checkbox"> Transparent RGBA</label>
+									<span id="img_rgba_note" class="meta">PNG/WebP alpha</span>
+								</div>
+							</div>
+						</details>
+
+					<!-- Collapsible: LoRA Stack -->
+					<details id="img_drawer_lora" class="img-studio-drawer">
+						<summary>
+							<span class="img-studio-drawer-title">LoRA Stack</span>
+							<span id="img_lora_count" class="img-studio-count-badge">0</span>
+						</summary>
+						<div class="img-studio-drawer-body">
+							<div class="img-studio-field-head">
+								<span class="meta">Stack weight adapters (-1.0 to 2.0)</span>
+								<button id="img_lora_add_btn" type="button" class="sm">+ Add LoRA</button>
+							</div>
+							<div id="img_lora_rows" class="img-studio-stack" style="gap:6px;"></div>
+						</div>
+					</details>
+
+					<!-- Collapsible: Hires Refine / Secondary Stage -->
+					<details id="img_drawer_stage" class="img-studio-drawer">
+						<summary>
+							<span class="img-studio-drawer-title">Hires Refine / Secondary Stage</span>
+							<span id="img_stage_badge" class="img-studio-count-badge">off</span>
+						</summary>
+						<div class="img-studio-drawer-body">
+							<div class="img-studio-field-head">
+								<label class="ctrl-group"><input id="img_stage_enable" type="checkbox"> Enable Secondary Stage</label>
+								<span id="img_stage_target_res" class="meta mono">1024&times;1024 &rarr; 1536&times;1536</span>
+							</div>
+							<div class="img-studio-row-3">
+								<label class="img-studio-field">Kind
+									<select id="img_stage_kind">
+										<option value="hires_refine">Hires Refine</option>
+										<option value="inpaint">Inpaint</option>
+									</select>
+								</label>
+								<label class="img-studio-field">Scale
+									<input id="img_stage_scale" type="number" min="1" max="4" step="0.25" value="1.5">
+								</label>
+								<label class="img-studio-field">Steps
+									<input id="img_stage_steps" type="number" min="1" max="150" value="6">
+								</label>
+							</div>
+							<div class="img-studio-slider-row">
+								<label for="img_stage_denoise">Denoise</label>
+								<input id="img_stage_denoise_range" type="range" min="0.05" max="1" step="0.05" value="0.45">
+								<input id="img_stage_denoise" type="number" min="0.05" max="1" step="0.05" value="0.45">
+							</div>
+						</div>
+					</details>
+
+					<!-- Collapsible: Advanced Engine Controls -->
+					<details id="img_drawer_adv" class="img-studio-drawer">
+						<summary>
+							<span class="img-studio-drawer-title">Advanced Engine Controls</span>
+						</summary>
+						<div class="img-studio-drawer-body">
+							<div class="img-studio-row-2">
+								<label id="img_clip_skip_wrap" class="img-studio-field">Clip Skip
+									<input id="img_clip_skip" type="number" min="0" max="12" value="0">
+								</label>
+								<label class="img-studio-field">Rescale &phi;
+									<input id="img_rescale_phi" type="number" min="0" max="1" step="0.05" value="0">
+								</label>
+							</div>
+							<div class="img-studio-row-3">
+								<label class="img-studio-field">
+									<span style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">Guidance Mode <span id="img_guidance_inactive_pill" class="img-studio-inactive-pill">CFG &le; 1</span></span>
+									<select id="img_guidance_mode">
+										<option value="cfg">CFG</option>
+										<option value="cfg_zero_star">CFG-Zero*</option>
+										<option value="apg">APG</option>
+										<option value="pag">PAG</option>
+										<option value="nag">NAG</option>
+									</select>
+								</label>
+								<label class="img-studio-field">Cache Mode
+									<select id="img_cache_mode">
+										<option value="none">None</option>
+										<option value="teacache">TeaCache</option>
+										<option value="fbcache">FBCache</option>
+										<option value="taylorseer">TaylorSeer</option>
+										<option value="deepcache">DeepCache</option>
+									</select>
+								</label>
+								<label class="img-studio-field">Attention
+									<select id="img_attn_backend">
+										<option value="fa2">FA2</option>
+										<option value="fa3_bf16">FA3 BF16</option>
+										<option value="fa3_fp8">FA3 FP8</option>
+										<option value="sage2">Sage2</option>
+									</select>
+								</label>
+							</div>
+							<div class="img-studio-row-2">
+								<label class="img-studio-field">T2I Adapter
+									<input id="img_t2i_adapter" type="text" placeholder="adapter name/path">
+								</label>
+								<label class="img-studio-field">T2I Scale
+									<input id="img_t2i_scale" type="number" min="0" max="4" step="0.1" value="1.0">
+								</label>
+							</div>
+							<div class="img-studio-row-2">
+								<label class="img-studio-field">IP Adapter
+									<input id="img_ip_adapter" type="text" placeholder="adapter name/path">
+								</label>
+								<label class="img-studio-field">IP Scale
+									<input id="img_ip_scale" type="number" min="0" max="4" step="0.1" value="1.0">
+								</label>
+							</div>
+							<div class="img-studio-row-2">
+								<label class="img-studio-field">Control-LoRA
+									<input id="img_control_lora" type="text" placeholder="name/path">
+								</label>
+								<label class="img-studio-field">C-LoRA Scale
+									<input id="img_clora_scale" type="number" min="0" max="4" step="0.1" value="1.0">
+								</label>
+							</div>
+							<div class="img-studio-subhead">Variation &amp; Guidance Clamp</div>
+							<div class="img-studio-row-2">
+								<label class="img-studio-field">Variation Seed
+									<input id="img_var_seed" type="number" value="-1">
+								</label>
+								<label class="img-studio-field">Variation Strength
+									<input id="img_var_strength" type="number" min="0" max="1" step="0.05" value="0">
+								</label>
+							</div>
+							<div class="img-studio-row-2">
+								<label class="img-studio-field">Mimic Scale
+									<input id="img_mimic_scale" type="number" min="0" max="30" step="0.5" value="0" title="0 disables guidance clamp">
+								</label>
+								<label class="img-studio-field">Clamp Percentile
+									<input id="img_clamp_percentile" type="number" min="0.5" max="1" step="0.01" value="0.99">
+								</label>
+							</div>
+							<div class="img-studio-subhead">Spectral Balance</div>
+							<label class="ctrl-group"><input id="img_spec_enable" type="checkbox"> Enable Spectral Balance</label>
+							<div class="img-studio-row-4">
+								<label class="img-studio-field">b1 <input id="img_spec_b1" type="number" min="0.5" max="2.5" step="0.05" value="1.2"></label>
+								<label class="img-studio-field">b2 <input id="img_spec_b2" type="number" min="0.5" max="2.5" step="0.05" value="1.4"></label>
+								<label class="img-studio-field">s1 <input id="img_spec_s1" type="number" min="0" max="2.0" step="0.05" value="0.9"></label>
+								<label class="img-studio-field">s2 <input id="img_spec_s2" type="number" min="0" max="2.0" step="0.05" value="0.2"></label>
+							</div>
+							<div class="img-studio-subhead">Transition, Contrast, Tokens &amp; Color</div>
+							<div class="img-studio-row-3">
+								<label class="img-studio-field">Blur Contrast
+									<input id="img_blur_contrast_scale" type="number" min="0" max="2" step="0.05" value="0">
+								</label>
+								<label class="img-studio-field">Token Merge Ratio
+									<input id="img_token_merge_ratio" type="number" min="0" max="0.75" step="0.05" value="0">
+								</label>
+								<label class="img-studio-field">Color Match
+									<select id="img_color_match">
+										<option value="none">None</option>
+										<option value="histogram">Histogram</option>
+										<option value="stats">Stats</option>
+									</select>
+								</label>
+							</div>
+							<label class="ctrl-group"><input id="img_soft_blend" type="checkbox"> Soft Transition (Strength-Weighted Mask Blend) <span id="img_soft_blend_note" class="meta"></span></label>
+						</div>
+					</details>
+
+					<!-- Collapsible: Tiled Upscale -->
+					<details id="img_drawer_tiled" class="img-studio-drawer">
+						<summary>
+							<span class="img-studio-drawer-title">Tiled Upscale</span>
+							<span id="img_tiled_badge" class="img-studio-count-badge">off</span>
+						</summary>
+						<div class="img-studio-drawer-body">
+							<label class="ctrl-group"><input id="img_tiled_enable" type="checkbox"> Enable Tiled Upscale <span id="img_tiled_note" class="meta"></span></label>
+							<div class="img-studio-row-4">
+								<label class="img-studio-field">Scale <input id="img_tiled_scale" type="number" min="1.25" max="4" step="0.25" value="2.0"></label>
+								<label class="img-studio-field">Tile (px) <input id="img_tiled_tile_size" type="number" min="256" max="2048" step="64" value="768"></label>
+								<label class="img-studio-field">Overlap <input id="img_tiled_overlap" type="number" min="16" max="256" step="16" value="96"></label>
+								<label class="img-studio-field">Denoise <input id="img_tiled_denoise" type="number" min="0.05" max="1" step="0.05" value="0.35"></label>
+							</div>
+						</div>
+					</details>
+
+					<!-- Collapsible: Saved Recipes (in-memory session JSON only, zero images) -->
+					<details id="img_drawer_recipes" class="img-studio-drawer">
+						<summary>
+							<span class="img-studio-drawer-title">Saved Recipes</span>
+							<span id="img_recipes_count" class="img-studio-count-badge">0</span>
+						</summary>
+						<div class="img-studio-drawer-body">
+							<div class="action-row" style="gap:6px; flex-wrap:wrap;">
+								<input id="img_recipe_name" type="text" placeholder="Recipe name..." style="flex:1; min-width:120px;">
+								<button id="img_recipe_save_btn" type="button" class="sm primary">Save</button>
+							</div>
+							<label class="ctrl-group"><input id="img_recipe_bind_arch" type="checkbox"> Bind recipe to current arch</label>
+							<div class="action-row" style="gap:6px; flex-wrap:wrap;">
+								<select id="img_recipe_select" style="flex:1; min-width:130px;"><option value="">(no recipes)</option></select>
+								<button id="img_recipe_apply_btn" type="button" class="sm">Apply</button>
+								<button id="img_recipe_rename_btn" type="button" class="sm">Rename</button>
+								<button id="img_recipe_delete_btn" type="button" class="sm">Delete</button>
+							</div>
+							<div class="action-row" style="gap:6px; flex-wrap:wrap;">
+								<button id="img_recipe_export_btn" type="button" class="sm">Export JSON</button>
+								<label class="sm img-studio-file-btn" style="cursor:pointer; display:inline-flex; align-items:center; padding:4px 9px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); font-size:11.5px; color:var(--fg);">
+									Import JSON
+									<input id="img_recipe_import_file" type="file" accept=".json,application/json">
+								</label>
+								<span class="meta">Parameters JSON only &middot; never images</span>
+							</div>
+						</div>
+					</details>
+
+					</div><!-- /.img-studio-drawers-group -->
+
+					<!-- Sticky Action Bar & Step Progress -->
+					<div class="img-studio-actions">
+						<div class="img-studio-slider-row img-studio-strength-row">
+							<label for="img_edit_strength">Strength</label>
+							<input id="img_strength_range" type="range" min="0.05" max="1" step="0.05" value="0.75">
+							<input id="img_edit_strength" type="number" min="0.05" max="1" step="0.05" value="0.75">
+						</div>
+						<div class="img-studio-resize-row">
+							<label for="img_edit_resize_mode">Scaling</label>
+							<select id="img_edit_resize_mode" title="How img2img/inpaint fits the source image to target W×H">
+								<option value="pad" selected>Contain &amp; Pad (Transparent)</option>
+								<option value="crop">Crop &amp; Fill (No Stretch)</option>
+								<option value="stretch">Stretch to Fit</option>
+							</select>
+						</div>
+						<div class="img-studio-actions-btns">
+							<button id="img_gen_btn" type="button" class="primary img-studio-btn-gen">Generate</button>
+							<button id="img_edit_btn" type="button" class="sm">Edit / Inpaint</button>
+							<button id="img_interrupt_btn" type="button" class="sm">Interrupt</button>
+						</div>
+						<div>
+							<div class="img-studio-progress-meta">
+								<span id="img_progress_txt">idle</span>
+								<span>
+									<span id="img_progress_pct">0%</span>
+									&middot;
+									<span id="img_progress_elapsed">0.0s</span>
+								</span>
+							</div>
+							<div id="img_progress_track" class="img-studio-progress-track" style="margin-top:4px;">
+								<div id="img_progress_bar" class="img-studio-progress-fill"></div>
+							</div>
+						</div>
+					</div>
+				</div>
+			</div>
+
+			<!-- Middle Column: Interactive Canvas & Multi-Unit ControlNet Studio -->
+			<div class="img-studio-col img-studio-col-canvas">
+				<div id="img_canvas_panel" class="panel img-studio-stack img-canvas-collapsed">
+					<div class="panel-head" style="flex-wrap:wrap; gap:6px;">
+						<div style="display:flex; align-items:center; gap:8px;">
+							<h3 class="panel-title">Canvas &amp; Inpaint Mask</h3>
+							<span id="img_canvas_dims_chip" class="meta mono">512&times;512</span>
+						</div>
+						<div class="img-studio-mode-seg img-canvas-collapsible" role="tablist" aria-label="Canvas mode">
+							<button id="img_mode_sketch" type="button" class="active">Sketch / Image</button>
+							<button id="img_mode_mask" type="button">Inpaint Mask</button>
+						</div>
+					</div>
+					<div class="img-canvas-collapsible img-studio-stack">
+						<!-- Single Sleek Primary Canvas Bar -->
+						<div class="img-studio-canvas-primary-bar">
+							<label class="sm img-studio-file-btn" style="cursor:pointer; display:inline-flex; align-items:center; padding:3px 8px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); font-size:11px; color:var(--fg);">
+								Upload
+								<input id="img_file_upload" type="file" accept="image/*">
+							</label>
+							<button id="img_canvas_paste_btn" type="button" class="sm" title="Paste image from clipboard (Ctrl+V)">Paste</button>
+							<button id="img_canvas_undo" type="button" class="sm" disabled>Undo</button>
+							<button id="img_canvas_redo" type="button" class="sm" disabled>Redo</button>
+							<button id="img_canvas_clear" type="button" class="sm">Clear</button>
+							<button id="img_canvas_use_out_btn" type="button" class="sm">Use Output</button>
+							<span style="flex:1;"></span>
+							<button id="img_tool_draw" type="button" class="sm img-studio-tool-btn active" data-canvas-tool="draw">Brush</button>
+							<span id="img_active_tool_chip" class="img-studio-chip mono" title="Active canvas tool">Brush</span>
+						</div>
+
+						<!-- Collapsible: Drawing & Transform Tools -->
+						<details id="img_drawer_canvas_tools" class="img-studio-drawer">
+							<summary>
+								<span class="img-studio-drawer-title">Drawing &amp; Transform Tools</span>
+								<span id="img_canvas_tools_badge" class="img-studio-count-badge">Brush</span>
+							</summary>
+							<div class="img-studio-drawer-body">
+								<div class="img-studio-canvas-toolbar">
+									<button id="img_tool_line" type="button" class="sm img-studio-tool-btn" data-canvas-tool="line">Line</button>
+									<button id="img_tool_rect" type="button" class="sm img-studio-tool-btn" data-canvas-tool="rect">Rect</button>
+									<button id="img_tool_ellipse" type="button" class="sm img-studio-tool-btn" data-canvas-tool="ellipse">Ellipse</button>
+									<button id="img_tool_fill" type="button" class="sm img-studio-tool-btn" data-canvas-tool="fill">Bucket</button>
+									<button id="img_tool_lasso" type="button" class="sm img-studio-tool-btn" data-canvas-tool="lasso" title="Polygon Lasso (L)">Lasso</button>
+									<button id="img_tool_wand" type="button" class="sm img-studio-tool-btn" data-canvas-tool="wand" title="Color-Wand Mask Tool">Wand</button>
+									<button id="img_tool_eyedropper" type="button" class="sm img-studio-tool-btn" data-canvas-tool="eyedropper">Eyedropper</button>
+									<button id="img_tool_erase" type="button" class="sm img-studio-tool-btn" data-canvas-tool="erase">Eraser</button>
+								</div>
+								<div class="img-studio-canvas-toolbar">
+									<label class="ctrl-group">Size
+										<input id="img_brush_size" type="range" min="1" max="96" value="8" style="width:68px; accent-color:var(--acc);">
+										<span id="img_brush_val" class="mono meta" style="min-width:28px;">8px</span>
+									</label>
+									<label class="ctrl-group">Opacity
+										<input id="img_brush_opacity" type="range" min="10" max="100" value="100" style="width:58px; accent-color:var(--acc);">
+										<span id="img_brush_opacity_val" class="mono meta" style="min-width:30px;">100%</span>
+									</label>
+									<label class="ctrl-group">Hard
+										<input id="img_brush_hardness" type="range" min="0" max="100" value="100" style="width:58px; accent-color:var(--acc);">
+										<span id="img_brush_hardness_val" class="mono meta" style="min-width:30px;">100%</span>
+									</label>
+									<label class="ctrl-group" title="Flood / Color-Wand tolerance (0-128)">Tol
+										<input id="img_wand_tolerance" type="range" min="0" max="128" value="28" style="width:54px; accent-color:var(--acc);">
+										<span id="img_wand_tolerance_val" class="mono meta" style="min-width:24px;">28</span>
+									</label>
+									<label id="img_brush_color_wrap" class="ctrl-group" title="Brush color (Sketch mode)">
+										<input id="img_brush_color" type="color" value="#111111" style="width:26px; height:22px; padding:0; border:1px solid var(--border); background:none; border-radius:4px; cursor:pointer;">
+									</label>
+								</div>
+								<div class="img-studio-canvas-toolbar">
+									<button id="img_tf_rot_ccw" type="button" class="sm" title="Rotate 90 degrees counter-clockwise">Rotate 90&deg; CCW</button>
+									<button id="img_tf_rot_cw" type="button" class="sm" title="Rotate 90 degrees clockwise">Rotate 90&deg; CW</button>
+									<button id="img_tf_flip_h" type="button" class="sm">Flip H</button>
+									<button id="img_tf_flip_v" type="button" class="sm">Flip V</button>
+									<button id="img_tf_crop_target" type="button" class="sm" title="Center-crop canvas to target W:H aspect ratio">Crop to Target W&times;H</button>
+									<button id="img_tf_pad_target" type="button" class="sm" title="Uniformly scale and center canvas inside target W×H with transparent padding">Pad to Target W&times;H</button>
+								</div>
+							</div>
+						</details>
+
+						<!-- Photocraft Interactive Canvas Tool Dock & Contextual Options -->
+						<div id="img_tool_dock" class="img-studio-tool-dock" role="toolbar" aria-label="Canvas Editing Tools">
+							<div class="img-studio-tool-grp" aria-label="Mask tools">
+								<span class="img-studio-tool-grp-lbl">Mask</span>
+								<button id="img_dock_mask" type="button" class="img-studio-dock-btn active" data-pc-tool="mask" title="Existing Inpaint Mask brush/eraser">Inpaint Mask</button>
+							</div>
+							<div class="img-studio-tool-grp" aria-label="Selection tools">
+								<span class="img-studio-tool-grp-lbl">Select</span>
+								<button id="img_dock_sel_rect" type="button" class="img-studio-dock-btn" data-pc-tool="sel_rect" title="Rectangle selection (GPU sel.shape rect)">Rect</button>
+								<button id="img_dock_sel_ellipse" type="button" class="img-studio-dock-btn" data-pc-tool="sel_ellipse" title="Ellipse selection (GPU sel.shape ellipse)">Ellipse</button>
+								<button id="img_dock_sel_lasso" type="button" class="img-studio-dock-btn" data-pc-tool="sel_lasso" title="Polygon lasso selection (click vertices, double-click or click start to close)">Lasso</button>
+								<button id="img_dock_sel_wand" type="button" class="img-studio-dock-btn" data-pc-tool="sel_wand" title="Magic Wand color selection (GPU sel.wand)">Wand</button>
+								<button id="img_dock_sel_color" type="button" class="img-studio-dock-btn" data-pc-tool="sel_color" title="Color Range selection (click pixel, GPU sel.color_range)">Color</button>
+								<button id="img_dock_sel_subject" type="button" class="img-studio-dock-btn" data-pc-tool="sel_subject" title="1-click GPU Subject Selection (sel.subject)">Subject</button>
+							</div>
+							<div class="img-studio-tool-grp" aria-label="Paint and Retouch tools">
+								<span class="img-studio-tool-grp-lbl">Paint</span>
+								<button id="img_dock_brush" type="button" class="img-studio-dock-btn" data-pc-tool="pc_brush" title="Paint Brush (GPU draw.stroke brush)">Brush</button>
+								<button id="img_dock_eraser" type="button" class="img-studio-dock-btn" data-pc-tool="pc_eraser" title="Eraser Brush (GPU draw.stroke eraser)">Eraser</button>
+								<button id="img_dock_clone" type="button" class="img-studio-dock-btn" data-pc-tool="pc_clone" title="Clone Stamp (Alt+Click sets source, GPU draw.clone)">Clone</button>
+								<button id="img_dock_heal" type="button" class="img-studio-dock-btn" data-pc-tool="pc_heal" title="Healing Brush (Alt+Click sets source, GPU draw.heal)">Heal</button>
+								<button id="img_dock_dodge_burn" type="button" class="img-studio-dock-btn" data-pc-tool="pc_dodge_burn" title="Dodge / Burn brush (GPU draw.dodge_burn)">Dodge/Burn</button>
+								<button id="img_dock_fill" type="button" class="img-studio-dock-btn" data-pc-tool="pc_fill" title="Bucket Fill (GPU draw.fill flood)">Fill</button>
+								<button id="img_dock_gradient" type="button" class="img-studio-dock-btn" data-pc-tool="pc_gradient" title="Gradient drag start to end (GPU draw.gradient)">Gradient</button>
+								<button id="img_dock_text" type="button" class="img-studio-dock-btn" data-pc-tool="pc_text" title="Click canvas to place text (draw.text)">Text</button>
+							</div>
+							<div class="img-studio-tool-grp" aria-label="Transform and Warp tools">
+								<span class="img-studio-tool-grp-lbl">Xform</span>
+								<button id="img_dock_crop" type="button" class="img-studio-dock-btn" data-pc-tool="pc_crop" title="Interactive Crop drag box (xform.crop)">Crop</button>
+								<button id="img_dock_transform" type="button" class="img-studio-dock-btn" data-pc-tool="pc_transform" title="Flip, Rotate, Scale &amp; Skew (xform.basic)">Transform</button>
+								<button id="img_dock_perspective" type="button" class="img-studio-dock-btn" data-pc-tool="pc_perspective" title="4-corner Perspective Warp (GPU xform.perspective)">Perspective</button>
+								<button id="img_dock_liquify" type="button" class="img-studio-dock-btn" data-pc-tool="pc_liquify" title="Liquify Push/Bloat/Pinch/Swirl strokes (GPU xform.liquify)">Liquify</button>
+							</div>
+						</div>
+						<div id="img_tool_opts_bar" class="img-studio-tool-opts-bar" role="region" aria-label="Active Tool Options">
+							<div class="img-studio-pc-opt-grp" data-pc-opts="select">
+								<label>Tol <input id="img_pc_sel_tol" type="number" min="0" max="128" step="1" value="24"></label>
+								<label><input id="img_pc_sel_contig" type="checkbox" checked> Contiguous</label>
+								<button id="img_pc_sel_inv_btn" type="button" class="sm">Invert</button>
+								<button id="img_pc_sel_grow_btn" type="button" class="sm">Grow</button>
+								<button id="img_pc_sel_shrink_btn" type="button" class="sm">Shrink</button>
+								<button id="img_pc_sel_feather_btn" type="button" class="sm">Feather</button>
+								<button id="img_pc_sel_clear_btn" type="button" class="sm">Clear</button>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="paint">
+								<label>Size <input id="img_pc_brush_size" type="number" min="1" max="128" step="1" value="18"></label>
+								<label>Hard <input id="img_pc_brush_hard" type="number" min="0" max="100" step="5" value="80"></label>
+								<label>Opacity <input id="img_pc_brush_opac" type="number" min="0.05" max="1" step="0.05" value="1"></label>
+								<label id="img_pc_color_wrap">Color <input id="img_pc_color" type="color" value="#38bdf8" style="width:26px;height:20px;padding:0;border:1px solid var(--border);background:none;"></label>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="clone">
+								<span id="img_pc_clone_src_lbl" class="meta mono">Alt+Click to set source</span>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="dodge_burn">
+								<label>Mode <select id="img_pc_db_mode"><option value="dodge">Dodge</option><option value="burn">Burn</option></select></label>
+								<label>Range <select id="img_pc_db_range"><option value="shadows">Shadows</option><option value="midtones" selected>Midtones</option><option value="highlights">Highlights</option></select></label>
+								<label>Exp <input id="img_pc_db_exp" type="number" min="0.05" max="1" step="0.05" value="0.35"></label>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="gradient">
+								<label>Color 2 <input id="img_pc_color2" type="color" value="#0f172a" style="width:26px;height:20px;padding:0;border:1px solid var(--border);background:none;"></label>
+								<label>Type <select id="img_pc_grad_mode"><option value="linear">Linear</option><option value="radial">Radial</option><option value="conic">Conic</option></select></label>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="text">
+								<label>Text <input id="img_pc_text_val" type="text" placeholder="Click canvas to place" value="Title"></label>
+								<label>Size <input id="img_pc_text_size" type="number" min="8" max="256" step="2" value="36"></label>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="crop">
+								<span id="img_pc_crop_info" class="meta mono">Drag on canvas to select crop box</span>
+								<button id="img_pc_crop_apply_btn" type="button" class="sm primary">Apply Crop</button>
+								<button id="img_pc_crop_cancel_btn" type="button" class="sm">Cancel</button>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="transform">
+								<button id="img_pc_tf_fliph" type="button" class="sm">Flip H</button>
+								<button id="img_pc_tf_flipv" type="button" class="sm">Flip V</button>
+								<button id="img_pc_tf_rot_l" type="button" class="sm">Rot -90&deg;</button>
+								<button id="img_pc_tf_rot_r" type="button" class="sm">Rot +90&deg;</button>
+								<label>Angle <input id="img_pc_tf_angle" type="number" min="-180" max="180" step="1" value="0"></label>
+								<label>Scale <input id="img_pc_tf_scale" type="number" min="0.1" max="4" step="0.05" value="1"></label>
+								<label>SkewX <input id="img_pc_tf_skewx" type="number" min="-60" max="60" step="1" value="0"></label>
+								<label>SkewY <input id="img_pc_tf_skewy" type="number" min="-60" max="60" step="1" value="0"></label>
+								<button id="img_pc_tf_apply" type="button" class="sm primary">Apply</button>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="perspective">
+								<label>TL <input id="img_pc_persp_tlx" type="number" min="0" max="1" step="0.02" value="0">,<input id="img_pc_persp_tly" type="number" min="0" max="1" step="0.02" value="0"></label>
+								<label>TR <input id="img_pc_persp_trx" type="number" min="0" max="1" step="0.02" value="1">,<input id="img_pc_persp_try" type="number" min="0" max="1" step="0.02" value="0"></label>
+								<label>BR <input id="img_pc_persp_brx" type="number" min="0" max="1" step="0.02" value="1">,<input id="img_pc_persp_bry" type="number" min="0" max="1" step="0.02" value="1"></label>
+								<label>BL <input id="img_pc_persp_blx" type="number" min="0" max="1" step="0.02" value="0">,<input id="img_pc_persp_bly" type="number" min="0" max="1" step="0.02" value="1"></label>
+								<button id="img_pc_persp_reset" type="button" class="sm">Reset</button>
+								<button id="img_pc_persp_apply" type="button" class="sm primary">Apply</button>
+							</div>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="liquify">
+								<label>Mode <select id="img_pc_liq_mode"><option value="push">Push</option><option value="bloat">Bloat</option><option value="pinch">Pinch</option><option value="swirl">Swirl</option></select></label>
+								<label>Radius <input id="img_pc_liq_radius" type="number" min="0.03" max="0.6" step="0.02" value="0.18"></label>
+								<label>Strength <input id="img_pc_liq_strength" type="number" min="0.05" max="1" step="0.05" value="0.6"></label>
+							</div>
+						</div>
+
+						<!-- Canvas Stage -->
+						<div id="img_canvas_viewport" class="img-studio-canvas-viewport">
+							<div id="img_canvas_stage" class="img-studio-canvas-stage">
+								<canvas id="img_canvas" width="512" height="512"></canvas>
+								<canvas id="img_layers_preview" width="512" height="512"></canvas>
+								<canvas id="img_shape_overlay" class="img-studio-mask-overlay" width="512" height="512"></canvas>
+								<canvas id="img_mask_canvas" class="img-studio-mask-overlay" width="512" height="512"></canvas>
+								<canvas id="img_zones_overlay" width="512" height="512"></canvas>
+							</div>
+							<canvas id="img_canvas_minimap" width="112" height="84" title="Click to recenter zoomed view"></canvas>
+						</div>
+						<div class="img-studio-canvas-foot">
+							<div class="img-studio-canvas-hint">Wheel zoom &middot; <span class="img-studio-kbd">Space+drag</span> pan &middot; <span class="img-studio-kbd">0</span> reset &middot; <span class="img-studio-kbd">Ctrl+V</span> paste</div>
+							<div class="action-row" style="gap:5px; align-items:center;">
+								<div class="img-studio-mode-seg" aria-label="Canvas zoom">
+									<button type="button" class="active" data-canvas-zoom="fit">Fit</button>
+									<button type="button" data-canvas-zoom="50">50%</button>
+									<button type="button" data-canvas-zoom="100">100%</button>
+								</div>
+								<span id="img_view_zoom_badge" class="img-studio-chip mono" title="Cursor wheel zoom (25%-800%), press 0 to reset">100%</span>
+							</div>
+						</div>
+
+						<!-- Multi-Layer Composition Stack -->
+						<details id="img_drawer_layers" class="img-studio-drawer" open>
+							<summary>
+								<span class="img-studio-drawer-title">Layers</span>
+								<span id="img_layers_count" class="img-studio-count-badge">2</span>
+							</summary>
+							<div class="img-studio-drawer-body">
+								<div class="action-row" style="gap:5px; flex-wrap:wrap; margin-bottom:4px;">
+									<button id="img_undo_btn" type="button" class="sm" disabled title="Undo layer/op step (Ctrl+Z)">Undo</button>
+									<button id="img_redo_btn" type="button" class="sm" disabled title="Redo layer/op step (Ctrl+Shift+Z)">Redo</button>
+									<button id="img_layer_flatten_btn" type="button" class="sm" title="Flatten all visible layers onto the base canvas">Flatten</button>
+									<button id="img_layer_clear_ai_btn" type="button" class="sm" title="Remove all AI-generated composition layers">Clear AI</button>
+								</div>
+								<div class="action-row" style="gap:5px; flex-wrap:wrap;">
+									<button id="img_layer_add_raster_btn" type="button" class="sm">+ Raster</button>
+									<button id="img_layer_add_mask_btn" type="button" class="sm">+ Mask</button>
+									<button id="img_layer_add_control_btn" type="button" class="sm">+ Control</button>
+									<button id="img_layer_add_vector_btn" type="button" class="sm">+ Vector</button>
+									<button id="img_layer_add_svg_btn" type="button" class="sm">+ SVG</button>
+									<button id="img_layer_add_adjust_btn" type="button" class="sm">+ Adjust</button>
+								</div>
+								<div id="img_layers_list" class="img-studio-stack" style="gap:5px;"></div>
+							</div>
+						</details>
+
+						<!-- Quick Grade & Filters (Unified Op-Bus) -->
+						<details id="img_ops_panel" class="img-studio-drawer" open>
+							<summary>
+								<span class="img-studio-drawer-title">Quick Grade &amp; Filters</span>
+								<span class="img-studio-count-badge">Ops</span>
+							</summary>
+							<div class="img-studio-drawer-body">
+								<div class="img-studio-ops-grid">
+									<div class="img-studio-ops-card">
+										<strong>White Balance</strong>
+										<label>Temp <input id="img_op_wb_temp" type="number" min="-1" max="1" step="0.05" value="0"></label>
+										<label>Tint <input id="img_op_wb_tint" type="number" min="-1" max="1" step="0.05" value="0"></label>
+										<label>Vibrance <input id="img_op_wb_vibrance" type="number" min="-1" max="1" step="0.05" value="0"></label>
+										<button id="img_op_wb_apply" type="button" class="sm">Apply WB</button>
+									</div>
+									<div class="img-studio-ops-card">
+										<strong>Levels</strong>
+										<label>Black <input id="img_op_lvl_black" type="number" min="0" max="0.95" step="0.02" value="0"></label>
+										<label>Gamma <input id="img_op_lvl_gamma" type="number" min="0.2" max="3" step="0.05" value="1"></label>
+										<label>White <input id="img_op_lvl_white" type="number" min="0.05" max="1" step="0.02" value="1"></label>
+										<button id="img_op_lvl_apply" type="button" class="sm">Apply Levels</button>
+									</div>
+									<div class="img-studio-ops-card">
+										<strong>Shadows / Highlights</strong>
+										<label>Shadows <input id="img_op_sh_shadows" type="number" min="-1" max="1" step="0.05" value="0"></label>
+										<label>Highlights <input id="img_op_sh_highlights" type="number" min="-1" max="1" step="0.05" value="0"></label>
+										<button id="img_op_sh_apply" type="button" class="sm">Apply S/H</button>
+									</div>
+									<div class="img-studio-ops-card">
+										<strong>Unsharp Mask</strong>
+										<label>Amount <input id="img_op_usm_amount" type="number" min="0" max="3" step="0.1" value="0.6"></label>
+										<label>Radius <input id="img_op_usm_radius" type="number" min="0.5" max="8" step="0.5" value="1.5"></label>
+										<button id="img_op_usm_apply" type="button" class="sm">Sharpen</button>
+									</div>
+									<div class="img-studio-ops-card">
+										<strong>Blur</strong>
+										<label>Type <select id="img_op_blur_kind"><option value="gaussian">Gaussian</option><option value="motion">Motion</option><option value="surface">Surface</option></select></label>
+										<label>Radius <input id="img_op_blur_radius" type="number" min="1" max="32" step="1" value="4"></label>
+										<button id="img_op_blur_apply" type="button" class="sm">Apply Blur</button>
+									</div>
+									<div class="img-studio-ops-card">
+										<strong>Vignette</strong>
+										<label>Amount <input id="img_op_vig_amount" type="number" min="0" max="1" step="0.05" value="0.35"></label>
+										<button id="img_op_vig_apply" type="button" class="sm">Apply Vignette</button>
+									</div>
+									<div class="img-studio-ops-card">
+										<strong>Drop Shadow</strong>
+										<label>Blur <input id="img_op_ds_blur" type="number" min="0" max="40" step="1" value="12"></label>
+										<label>Offset <input id="img_op_ds_offset" type="number" min="-40" max="40" step="1" value="8"></label>
+										<button id="img_op_ds_apply" type="button" class="sm">Apply Shadow</button>
+									</div>
+									<div class="img-studio-ops-card">
+										<strong>Selection</strong>
+										<span class="meta" style="font-size:10px;">Isolate subject to alpha transparency.</span>
+										<button id="img_op_cutout_apply" type="button" class="sm primary">Subject Cutout</button>
+									</div>
+								</div>
+							</div>
+						</details>
+
+						<!-- Regional Spatial Zones Painter -->
+						<details id="img_drawer_zones" class="img-studio-drawer">
+							<summary>
+								<span class="img-studio-drawer-title">Regional Zones</span>
+								<span id="img_zones_count" class="img-studio-count-badge">0</span>
+							</summary>
+							<div class="img-studio-drawer-body">
+								<div class="action-row" style="gap:6px; flex-wrap:wrap; align-items:center;">
+									<label class="ctrl-group"><input id="img_zones_draw_toggle" type="checkbox"> Draw Zone on Canvas</label>
+									<button id="img_zone_add_btn" type="button" class="sm">+ Add Zone</button>
+									<button id="img_zone_clear_btn" type="button" class="sm">Clear</button>
+								</div>
+								<div id="img_zones_list" class="img-studio-stack" style="gap:6px;"></div>
+							</div>
+						</details>
+
+						<!-- Outpaint / Expand Canvas -->
+						<details id="img_drawer_outpaint" class="img-studio-drawer">
+							<summary>
+								<span class="img-studio-drawer-title">Outpaint / Expand Canvas</span>
+							</summary>
+							<div class="img-studio-drawer-body">
+								<div class="img-studio-row-2">
+									<label class="img-studio-field">Top (px) <input id="img_outpaint_top" type="number" min="0" max="512" step="16" value="64"></label>
+									<label class="img-studio-field">Bottom (px) <input id="img_outpaint_bottom" type="number" min="0" max="512" step="16" value="64"></label>
+								</div>
+								<div class="img-studio-row-2">
+									<label class="img-studio-field">Left (px) <input id="img_outpaint_left" type="number" min="0" max="512" step="16" value="64"></label>
+									<label class="img-studio-field">Right (px) <input id="img_outpaint_right" type="number" min="0" max="512" step="16" value="64"></label>
+								</div>
+								<div class="action-row" style="justify-content:space-between; align-items:center;">
+									<span class="meta">Edge-mirror fill + auto-masks border</span>
+									<button id="img_outpaint_apply_btn" type="button" class="sm primary">Apply Outpaint</button>
+								</div>
+							</div>
+						</details>
+
+						<!-- Color & Tone Adjustments -->
+						<details id="img_drawer_tone" class="img-studio-drawer">
+							<summary>
+								<span class="img-studio-drawer-title">Color &amp; Tone Adjustments</span>
+							</summary>
+							<div class="img-studio-drawer-body">
+								<div class="img-studio-cn-slider-line"><span>Bright</span><input id="img_tone_brightness" type="range" min="0" max="200" value="100"><span id="img_tone_brightness_val">100%</span></div>
+								<div class="img-studio-cn-slider-line"><span>Contrast</span><input id="img_tone_contrast" type="range" min="0" max="200" value="100"><span id="img_tone_contrast_val">100%</span></div>
+								<div class="img-studio-cn-slider-line"><span>Saturate</span><input id="img_tone_saturation" type="range" min="0" max="200" value="100"><span id="img_tone_saturation_val">100%</span></div>
+								<div class="img-studio-cn-slider-line"><span>Hue</span><input id="img_tone_hue" type="range" min="-180" max="180" value="0"><span id="img_tone_hue_val">0&deg;</span></div>
+								<div class="img-studio-cn-slider-line"><span>Blur</span><input id="img_tone_blur" type="range" min="0" max="12" step="0.5" value="0"><span id="img_tone_blur_val">0px</span></div>
+								<div class="img-studio-cn-slider-line"><span>Sharpen</span><input id="img_tone_sharpen" type="range" min="0" max="100" value="0"><span id="img_tone_sharpen_val">0%</span></div>
+								<div class="action-row" style="flex-wrap:wrap; gap:10px; align-items:center;">
+									<label class="ctrl-group"><input id="img_tone_invert" type="checkbox"> Invert</label>
+									<label class="ctrl-group"><input id="img_tone_grayscale" type="checkbox"> Grayscale</label>
+									<span style="flex:1;"></span>
+									<button id="img_tone_reset_btn" type="button" class="sm">Reset</button>
+									<button id="img_tone_apply_btn" type="button" class="sm primary">Apply</button>
+								</div>
+							</div>
+						</details>
+
+						<!-- Full Mask / Inpaint Controls -->
+						<div class="img-studio-mask-controls">
+							<div class="img-studio-field-head">
+								<span style="font-size:11.5px; font-weight:600; color:var(--fg);">Mask &amp; Inpaint Controls</span>
+								<span id="img_mask_state_badge" class="img-studio-count-badge">empty</span>
+							</div>
+							<div class="img-studio-canvas-toolbar">
+								<button id="img_mask_paint_btn" type="button" class="sm">Paint Mask</button>
+								<button id="img_mask_erase_btn" type="button" class="sm">Erase Mask</button>
+								<button id="img_mask_invert_btn" type="button" class="sm">Invert Mask</button>
+								<button id="img_mask_grow_btn" type="button" class="sm">Grow (+8px)</button>
+								<button id="img_mask_shrink_btn" type="button" class="sm">Shrink (-8px)</button>
+								<button id="img_mask_fill_btn" type="button" class="sm">Fill All</button>
+								<button id="img_mask_clear_btn" type="button" class="sm">Clear Mask</button>
+								<button id="img_mask_alpha_btn" type="button" class="sm" title="Auto-mask transparent pixels from the last loaded image">Auto-Mask Alpha</button>
+							</div>
+							<div class="img-studio-cn-slider-line"><span>Feather</span><input id="img_mask_feather" type="range" min="0" max="32" value="0"><span id="img_mask_feather_val">0px</span></div>
+							<div class="img-studio-cn-slider-line"><span>Expand</span><input id="img_mask_expand" type="range" min="-32" max="32" value="0"><span id="img_mask_expand_val">0px</span></div>
+							<div class="img-studio-cn-slider-line"><span>Overlay</span><input id="img_mask_opacity" type="range" min="20" max="90" value="55"><span id="img_mask_opacity_val">55%</span></div>
+							<div class="img-studio-row-3">
+								<label class="img-studio-field">Inpaint Area
+									<select id="img_inpaint_full_res">
+										<option value="0">Whole Picture</option>
+										<option value="1">Masked Region (Full-Res)</option>
+									</select>
+								</label>
+								<label class="img-studio-field">Padding (px)
+									<input id="img_inpaint_padding" type="number" min="0" max="256" step="8" value="32">
+								</label>
+								<label class="img-studio-field">Masked Fill
+									<select id="img_inpaint_fill">
+										<option value="original">Original</option>
+										<option value="fill_blur">Fill Blur</option>
+										<option value="latent_noise">Latent Noise</option>
+									</select>
+								</label>
+							</div>
+							<label class="ctrl-group"><input id="img_mask_invert_server" type="checkbox"> Invert on Server</label>
+						</div>
+
+						<!-- Quick Canvas Control Map Preview -->
+						<div style="border-top:1px solid var(--border); padding-top:8px;">
+							<div class="action-row" style="flex-wrap:wrap; gap:6px; align-items:center;">
+								<label class="ctrl-group">Preprocessor
+									<select id="img_preproc">
+										<option value="none">none</option>
+										<option value="canny">canny</option>
+										<option value="scribble">scribble</option>
+										<option value="sketch">sketch</option>
+										<option value="softedge">softedge</option>
+										<option value="lineart">lineart</option>
+										<option value="tile">tile</option>
+										<option value="invert">invert</option>
+										<option value="threshold">threshold</option>
+										<option value="mlsd">mlsd</option>
+										<option value="normal">normal</option>
+										<option value="depth">depth</option>
+										<option value="openpose">openpose</option>
+										<option value="seg">seg</option>
+										<option value="palette">palette</option>
+										<option value="patch_shuffle">patch_shuffle</option>
+									</select>
+								</label>
+								<button id="img_preproc_btn" type="button" class="sm">Preview Map</button>
+							</div>
+							<div id="img_preproc_canny_row" class="img-studio-stack" style="display:none; gap:4px; margin-top:6px;">
+								<div class="img-studio-cn-slider-line">
+									<span>Low</span>
+									<input id="img_preproc_low" type="range" min="0" max="255" value="100">
+									<span id="img_preproc_low_val">100</span>
+								</div>
+								<div class="img-studio-cn-slider-line">
+									<span>High</span>
+									<input id="img_preproc_high" type="range" min="0" max="255" value="200">
+									<span id="img_preproc_high_val">200</span>
+								</div>
+							</div>
+							<div id="img_preproc_thresh_row" class="img-studio-stack" style="display:none; gap:4px; margin-top:6px;">
+								<div class="img-studio-cn-slider-line">
+									<span>Thresh</span>
+									<input id="img_preproc_thresh" type="range" min="0" max="255" value="128">
+									<span id="img_preproc_thresh_val">128</span>
+								</div>
+							</div>
+							<img id="img_control_preview" alt="Control map preview" style="display:none; max-width:100%; max-height:170px; margin-top:8px; border:1px solid var(--border); border-radius:var(--radius-sm);">
+						</div>
+					</div>
+				</div>
+
+				<!-- Multi-Unit ControlNet Stack -->
+				<div class="panel img-studio-stack">
+					<div class="panel-head" style="flex-wrap:wrap; gap:6px;">
+						<div style="display:flex; align-items:center; gap:8px;">
+							<h3 class="panel-title">ControlNet Stack</h3>
+							<span id="img_cn_count" class="img-studio-count-badge">0</span>
+						</div>
+						<div class="action-row" style="gap:6px; flex-wrap:wrap;">
+							<button id="img_pose_editor_btn" type="button" class="sm" title="Interactive 18-keypoint skeleton pose editor">Pose Editor</button>
+							<button id="img_cn_automatch_btn" type="button" class="sm" style="display:none;">Auto-Match ControlNets</button>
+							<button id="img_cn_add_btn" type="button" class="sm primary">+ Add Unit</button>
+						</div>
+					</div>
+					<div id="img_cn_quick_chips" class="img-studio-cn-quick" aria-label="Quick add ControlNet">
+						<button type="button" class="img-studio-mini-pill" data-cn-quick="canny">+ Canny</button>
+						<button type="button" class="img-studio-mini-pill" data-cn-quick="depth">+ Depth</button>
+						<button type="button" class="img-studio-mini-pill" data-cn-quick="openpose">+ Pose</button>
+						<button type="button" class="img-studio-mini-pill" data-cn-quick="lineart">+ Lineart</button>
+						<button type="button" class="img-studio-mini-pill" data-cn-quick="scribble">+ Scribble</button>
+						<button type="button" class="img-studio-mini-pill" data-cn-quick="softedge">+ SoftEdge</button>
+						<button type="button" class="img-studio-mini-pill" data-cn-quick="mlsd">+ MLSD</button>
+						<button type="button" class="img-studio-mini-pill" data-cn-quick="inpaint">+ Inpaint</button>
+					</div>
+					<div id="img_cn_empty" class="img-studio-cn-empty">
+						<div>No ControlNet units configured. Use a quick chip above or add a unit to guide composition.</div>
+						<button id="img_cn_empty_add_btn" type="button" class="sm primary">+ Add ControlNet Unit</button>
+					</div>
+					<div id="img_cn_rows" class="img-studio-cn-list"></div>
+				</div>
+			</div>
+
+			<!-- Right Column: Output Viewer & Stateless Session Gallery -->
+			<div class="panel img-studio-col img-studio-col-output">
+				<div class="panel-head" style="flex-wrap:wrap; gap:6px;">
+					<h3 class="panel-title">Output</h3>
+					<div class="action-row" style="gap:6px; align-items:center;">
+						<select id="img_compare_mode" style="font-size:11px; padding:2px 6px;">
+							<option value="off">Compare: Off</option>
+							<option value="canvas">Before: Canvas</option>
+							<option value="control">Before: Control Map</option>
+						</select>
+						<span id="img_out_dims_meta" class="meta mono">&mdash;</span>
+					</div>
+				</div>
+
+				<div id="img_error_banner" class="img-studio-error-banner" role="alert">
+					<div>
+						<span id="img_error_code" class="img-studio-error-code" style="display:none;"></span>
+						<span id="img_error_msg"></span>
+					</div>
+					<button id="img_error_dismiss_btn" type="button" class="sm" aria-label="Dismiss error">&times;</button>
+				</div>
+
+				<div id="img_out_frame" class="img-studio-out-frame">
+					<img id="img_live_preview" class="img-studio-live-preview" alt="Live generation preview">
+					<div id="img_out_loading" class="img-studio-out-loading">
+						<div class="img-studio-spinner"></div>
+						<span id="img_out_loading_txt">Generating image...</span>
+					</div>
+					<img id="img_output" alt="Generated image output" title="Click to zoom">
+					<div id="img_compare_wrap" class="img-studio-compare-wrap" aria-label="Before and after comparison">
+						<img id="img_compare_after" alt="After generated output">
+						<img id="img_compare_before" class="img-studio-compare-before" alt="Before source image">
+						<div id="img_compare_handle" class="img-studio-compare-handle" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" aria-label="Split comparison position"></div>
+						<span id="img_compare_tag_before" class="img-studio-compare-tag left">Before</span>
+						<span class="img-studio-compare-tag right">After</span>
+					</div>
+					<span id="img_output_empty" class="meta" style="text-align:center; max-width:280px;">Generated images render directly in-browser from base64 (never saved to server disk).</span>
+				</div>
+
+				<div class="action-row" style="flex-wrap:wrap; gap:6px;">
+					<a id="img_download_link" class="sm" style="display:none; text-decoration:none; padding:4px 9px; border:1px solid rgba(56,189,248,0.45); border-radius:var(--radius-sm); background:var(--acc-soft); color:#7dd3fc; font-size:11.5px; font-weight:600;" download="generated.png">Download</a>
+					<button id="img_out_upscale_btn" type="button" class="sm primary" disabled title="2x upscale via edit pass (denoise 0.35, 10 steps)">Upscale 2&times;</button>
+					<button id="img_out_refine_btn" type="button" class="sm" disabled title="Detect subject/face regions with vision assistant and run feathered full-res refine">Detail Refine</button>
+					<button id="img_out_send_canvas_btn" type="button" class="sm" disabled>Send to Canvas</button>
+					<button id="img_out_use_cn_btn" type="button" class="sm" disabled>Use as ControlNet</button>
+					<button id="img_out_copy_seed_btn" type="button" class="sm" disabled>Copy Seed</button>
+					<button id="img_out_copy_params_btn" type="button" class="sm" disabled>Copy Params JSON</button>
+				</div>
+
+				<details id="img_drawer_postproc" class="img-studio-drawer">
+					<summary>
+						<span class="img-studio-drawer-title">Post-Process / Extras</span>
+					</summary>
+					<div class="img-studio-drawer-body">
+						<div class="img-studio-row-3">
+							<label class="img-studio-field">Resampler
+								<select id="img_pp_resampler">
+									<option value="lanczos3">Lanczos3</option>
+									<option value="bicubic">Bicubic</option>
+									<option value="bilinear">Bilinear</option>
+								</select>
+							</label>
+							<label class="img-studio-field">Scale <input id="img_pp_scale" type="number" min="1" max="4" step="0.5" value="1"></label>
+							<label class="img-studio-field">Gamma <input id="img_pp_gamma" type="number" min="0.2" max="3" step="0.05" value="1.0"></label>
+						</div>
+						<div class="img-studio-row-2">
+							<label class="img-studio-field">Sharpen <input id="img_pp_sharpen" type="number" min="0" max="2" step="0.1" value="0"></label>
+							<div style="display:flex; flex-direction:column; gap:4px; justify-content:center;">
+								<label class="ctrl-group"><input id="img_pp_auto_levels" type="checkbox"> Auto-Levels</label>
+								<label class="ctrl-group"><input id="img_pp_cutout" type="checkbox"> Foreground Cutout</label>
+							</div>
+						</div>
+						<div class="action-row" style="justify-content:flex-end;">
+							<button id="img_pp_run_btn" type="button" class="sm primary" disabled>Run Post-Process</button>
+						</div>
+					</div>
+				</details>
+
+				<details id="img_drawer_loopback" class="img-studio-drawer">
+					<summary>
+						<span class="img-studio-drawer-title">Loopback Pass</span>
+					</summary>
+					<div class="img-studio-drawer-body">
+						<div class="img-studio-row-4">
+							<label class="img-studio-field">Iters <input id="img_lb_iters" type="number" min="1" max="16" value="4"></label>
+							<label class="img-studio-field">Decay <input id="img_lb_decay" type="number" min="0.5" max="1" step="0.05" value="0.95"></label>
+							<label class="img-studio-field">Zoom <input id="img_lb_zoom" type="number" min="0.9" max="1.25" step="0.01" value="1.0"></label>
+							<label class="img-studio-field">Rotate&deg; <input id="img_lb_rotate" type="number" min="-15" max="15" step="1" value="0"></label>
+						</div>
+						<div class="action-row" style="justify-content:space-between; align-items:center;">
+							<label class="ctrl-group"><input id="img_lb_color_lock" type="checkbox" checked> Color Lock</label>
+							<button id="img_lb_run_btn" type="button" class="sm primary">Run Loopback</button>
+						</div>
+					</div>
+				</details>
+
+				<details class="img-studio-drawer">
+					<summary>
+						<span class="img-studio-drawer-title">Generation Metadata</span>
+					</summary>
+					<div class="img-studio-drawer-body">
+						<pre id="img_meta_out" class="json-box" style="margin:0; white-space:pre-wrap; word-break:break-word;">No generation yet.</pre>
+					</div>
+				</details>
+
+				<div style="border-top:1px solid var(--border); padding-top:8px;">
+					<div class="img-studio-field-head" style="margin-bottom:6px; flex-wrap:wrap; gap:4px;">
+						<div style="display:flex; align-items:center; gap:6px;">
+							<span class="sub-heading" style="margin:0;">Session Gallery</span>
+							<span id="img_gallery_count" class="img-studio-count-badge">0 / 24</span>
+						</div>
+						<div class="action-row" style="gap:4px; flex-wrap:wrap;">
+							<button id="img_gallery_fav_btn" type="button" class="sm" title="Toggle favorite on selected output" disabled>&#9734;</button>
+							<button id="img_gallery_ab_btn" type="button" class="sm" title="Side-by-side A/B compare" disabled>A/B</button>
+							<button id="img_gallery_zip_btn" type="button" class="sm" title="Export gallery as uncompressed ZIP" disabled>ZIP</button>
+							<button id="img_gallery_clear_btn" type="button" class="sm" disabled>Clear</button>
+						</div>
+					</div>
+					<div class="action-row" style="gap:4px; margin-bottom:6px; flex-wrap:wrap;">
+						<input id="img_gallery_search" type="search" placeholder="Search prompt, model, seed, tag..." style="flex:1; min-width:120px; font-size:11.5px; padding:3px 6px;">
+						<label class="ctrl-group" style="font-size:11px;"><input id="img_gallery_fav_filter" type="checkbox"> &#9733; Only</label>
+					</div>
+					<div class="action-row" style="gap:4px; margin-bottom:6px; flex-wrap:wrap; align-items:center;">
+						<input id="img_gallery_tags_input" type="text" placeholder="Selected image tags (comma-separated)..." style="flex:1; min-width:120px; font-size:11px; padding:3px 6px;" disabled>
+						<label class="ctrl-group" style="font-size:10.5px;" title="Session-only in-memory gallery pin; OFF by default; zero disk persistence"><input id="img_gallery_persist_chk" type="checkbox"> Pin in session memory</label>
+						<button id="img_gallery_clear_db_btn" type="button" class="sm" style="display:none;">Clear Pinned</button>
+					</div>
+					<div id="img_gallery_strip" class="img-studio-gallery">
+						<span class="meta" style="grid-column:1 / -1;">Stateless RAM-only history &mdash; clears on page reload.</span>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		<!-- Parameter Grid Sub-Tab -->
+		<div id="img_panel_grid" class="panel img-studio-stack" style="margin-top:4px;">
+			<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+				<h3 class="panel-title">Parameter Grid (X / Y / Z Matrix)</h3>
+				<span id="img_grid_status" class="meta mono">idle</span>
+			</div>
+			<div class="img-studio-row-3">
+				<label class="img-studio-field">X Axis
+					<select id="img_grid_x_axis">
+						<option value="steps">steps</option>
+						<option value="cfg_scale">cfg_scale</option>
+						<option value="sampler">sampler</option>
+						<option value="scheduler">scheduler</option>
+						<option value="seed">seed</option>
+						<option value="strength">strength</option>
+						<option value="controlnet_weight">controlnet_weight</option>
+						<option value="prompt_diff">prompt_diff</option>
+					</select>
+				</label>
+				<label class="img-studio-field">X Values (comma-separated)
+					<input id="img_grid_x_vals" type="text" placeholder="e.g. 4, 8, 16">
+				</label>
+				<label class="img-studio-field">Mode
+					<select id="img_grid_mode">
+						<option value="txt2img">Text to Image</option>
+						<option value="img2img">Image to Image (Canvas)</option>
+					</select>
+				</label>
+			</div>
+			<div class="img-studio-row-3">
+				<label class="img-studio-field">Y Axis (optional)
+					<select id="img_grid_y_axis">
+						<option value="none">(none)</option>
+						<option value="steps">steps</option>
+						<option value="cfg_scale">cfg_scale</option>
+						<option value="sampler">sampler</option>
+						<option value="scheduler">scheduler</option>
+						<option value="seed">seed</option>
+						<option value="strength">strength</option>
+						<option value="controlnet_weight">controlnet_weight</option>
+						<option value="prompt_diff">prompt_diff</option>
+					</select>
+				</label>
+				<label class="img-studio-field">Y Values (comma-separated)
+					<input id="img_grid_y_vals" type="text" placeholder="e.g. 1.0, 4.0, 7.0">
+				</label>
+				<label class="img-studio-field">Z Axis (optional)
+					<select id="img_grid_z_axis">
+						<option value="none">(none)</option>
+						<option value="steps">steps</option>
+						<option value="cfg_scale">cfg_scale</option>
+						<option value="sampler">sampler</option>
+						<option value="scheduler">scheduler</option>
+						<option value="seed">seed</option>
+						<option value="strength">strength</option>
+						<option value="controlnet_weight">controlnet_weight</option>
+						<option value="prompt_diff">prompt_diff</option>
+					</select>
+				</label>
+			</div>
+			<div class="img-studio-row-2">
+				<label class="img-studio-field">Z Values (comma-separated)
+					<input id="img_grid_z_vals" type="text" placeholder="e.g. cinematic, moody, studio">
+				</label>
+				<div class="action-row" style="align-items:flex-end; gap:6px; flex-wrap:wrap;">
+					<button id="img_grid_run_btn" type="button" class="sm primary">Run Grid</button>
+					<button id="img_grid_cancel_btn" type="button" class="sm" disabled>Cancel</button>
+					<button id="img_grid_adopt_btn" type="button" class="sm" disabled>Adopt Selected</button>
+					<button id="img_grid_contact_sheet_btn" type="button" class="sm" disabled>Download Contact Sheet</button>
+				</div>
+			</div>
+			<div class="table-scroll">
+				<div id="img_grid_output" class="meta">Configure X (and optional Y/Z) values above, then click Run Grid. Click any result cell to inspect or adopt its settings.</div>
+			</div>
+		</div>
+
+		<!-- Batch Multi-File Edit Queue Sub-Tab -->
+		<div id="img_panel_batch" class="panel img-studio-stack" style="margin-top:4px;">
+			<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+				<h3 class="panel-title">Batch Multi-File Edit Queue</h3>
+				<span id="img_batch_status" class="meta mono">idle</span>
+			</div>
+			<div id="img_batch_drop" class="img-studio-drop-compact">
+				<div style="margin-bottom:8px;">Drop multiple images here to run sequential edits or post-processing in-browser.</div>
+				<div class="action-row" style="justify-content:center; flex-wrap:wrap; gap:8px; align-items:center;">
+					<label class="ctrl-group">Operation
+						<select id="img_batch_mode">
+							<option value="edit">Edit (/v1/images/edits)</option>
+							<option value="postprocess">Post-Process (/v1/image/postprocess)</option>
+						</select>
+					</label>
+					<label class="sm img-studio-file-btn" style="cursor:pointer; display:inline-flex; align-items:center; padding:5px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); font-size:12px; color:var(--fg);">
+						Choose Files
+						<input id="img_batch_files" type="file" accept="image/*" multiple>
+					</label>
+					<button id="img_batch_start_btn" type="button" class="sm primary" disabled>Start Queue</button>
+					<button id="img_batch_cancel_btn" type="button" class="sm" disabled>Cancel</button>
+					<button id="img_batch_zip_btn" type="button" class="sm" disabled>Download ZIP</button>
+					<button id="img_batch_clear_btn" type="button" class="sm" disabled>Clear</button>
+				</div>
+			</div>
+			<div class="img-studio-progress-track">
+				<div id="img_batch_progress_bar" class="img-studio-progress-fill"></div>
+			</div>
+			<div class="table-scroll">
+				<table>
+					<thead><tr><th>#</th><th>File</th><th>Status</th><th>Detail</th></tr></thead>
+					<tbody id="img_batch_tbody"><tr><td colspan="4" class="meta">No files queued.</td></tr></tbody>
+				</table>
+			</div>
+		</div>
+
+		<!-- PNG Info Sub-Tab -->
+		<div id="img_panel_pnginfo" class="panel img-studio-stack" style="margin-top:4px;">
+			<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+				<h3 class="panel-title">PNG Info Reader <span class="meta">(pure in-browser tEXt parser)</span></h3>
+				<div class="action-row" style="gap:6px;">
+					<button id="img_png_inspect_out_btn" type="button" class="sm">Inspect Current Output</button>
+					<button id="img_png_send_txt2img_btn" type="button" class="sm primary" disabled>Send to Text to Image</button>
+					<button id="img_png_send_img2img_btn" type="button" class="sm" disabled>Send to Image to Image</button>
+					<button id="img_png_send_inpaint_btn" type="button" class="sm" disabled>Send to Inpaint</button>
+				</div>
+			</div>
+			<div id="img_png_drop" class="img-studio-png-drop">
+				<div style="margin-bottom:8px;">Drop a generated PNG here to inspect embedded <code>parameters</code> metadata.</div>
+				<label class="sm img-studio-file-btn" style="cursor:pointer; display:inline-flex; align-items:center; padding:5px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-2); font-size:12px; color:var(--fg);">
+					Choose PNG File
+					<input id="img_png_file" type="file" accept="image/png,.png">
+				</label>
+			</div>
+			<div id="img_png_preview_wrap" class="img-studio-row-2" style="display:none; align-items:flex-start;">
+				<div style="text-align:center;">
+					<img id="img_png_preview_img" alt="Inspected PNG" style="max-width:100%; max-height:360px; border:1px solid var(--border); border-radius:var(--radius-sm);">
+				</div>
+				<div class="img-studio-stack">
+					<div id="img_png_kv_pills" class="img-studio-pill-row"></div>
+					<pre id="img_png_raw_text" class="json-box" style="margin:0; white-space:pre-wrap; word-break:break-word; max-height:300px; overflow:auto;"></pre>
+				</div>
+			</div>
+		</div>
+
+		<!-- Full-width Asset Manager (Models, LoRAs, Embeddings, ControlNets) -->
+		<div id="img_panel_assets" class="panel" style="margin-top:4px;">
+			<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+				<h3 class="panel-title">Asset Manager <span class="meta">(stateless streaming upload &amp; inventory)</span></h3>
+				<div class="action-row" style="flex-wrap:wrap; gap:8px; align-items:center;">
+					<span id="img_mgmt_vram" class="img-studio-chip">VRAM: &mdash;</span>
+					<span id="img_mgmt_disk" class="img-studio-chip">Free disk: &mdash;</span>
+					<button id="img_mgmt_refresh_btn" type="button" class="sm">Refresh All</button>
+				</div>
+			</div>
+			<div class="img-studio-asset-tabs">
+				<button type="button" class="sm primary" data-asset-tab="model">Models (<span id="img_cnt_model">0</span>)</button>
+				<button type="button" class="sm" data-asset-tab="lora">LoRAs (<span id="img_cnt_lora">0</span>)</button>
+				<button type="button" class="sm" data-asset-tab="embedding">Embeddings (<span id="img_cnt_embedding">0</span>)</button>
+				<button type="button" class="sm" data-asset-tab="controlnet">ControlNets (<span id="img_cnt_controlnet">0</span>)</button>
+			</div>
+			<div id="img_upload_zone" class="img-studio-upload-zone">
+				<div class="action-row" style="flex-wrap:wrap; gap:8px; align-items:center;">
+					<label class="ctrl-group">Type
+						<select id="img_upload_kind">
+							<option value="model">Model</option>
+							<option value="lora">LoRA</option>
+							<option value="embedding">Embedding</option>
+							<option value="controlnet">ControlNet</option>
+						</select>
+					</label>
+					<input id="img_upload_file" type="file" accept=".safetensors,.pt,.bin,.json" style="font-size:12px;">
+					<button id="img_upload_start_btn" type="button" class="sm primary">Upload</button>
+					<button id="img_upload_cancel_btn" type="button" class="sm" style="display:none;">Cancel</button>
+					<span class="meta">Drop .safetensors, .pt, .bin, or .json here (4 MiB chunked stream)</span>
+				</div>
+				<div id="img_upload_progress_wrap" style="display:none; margin-top:8px;">
+					<div class="img-studio-progress-track">
+						<div id="img_upload_progress_bar" class="img-studio-progress-fill"></div>
+					</div>
+					<div id="img_upload_progress_txt" class="meta mono" style="margin-top:4px;">0%</div>
+				</div>
+			</div>
+			<div id="img_mgmt_error" style="display:none; margin-bottom:10px; padding:8px 10px; border:1px solid var(--bad); background:var(--bad-soft); color:#fb7185; border-radius:var(--radius-sm); font-family:var(--font-mono); font-size:12px; white-space:pre-wrap; word-break:break-word;"></div>
+			<div id="img_mgmt_status" class="meta mono" style="display:none; margin-bottom:8px;"></div>
+			<div class="table-scroll">
+				<table>
+					<thead id="img_mgmt_thead"></thead>
+					<tbody id="img_mgmt_tbody"></tbody>
+				</table>
+			</div>
+		</div>
+
+		<!-- Output Lightbox Modal -->
+		<div id="img_lightbox" class="img-studio-lightbox" role="dialog" aria-modal="true" aria-label="Zoomed image preview">
+			<img id="img_lightbox_img" alt="Zoomed generated image">
+			<div class="img-studio-lightbox-bar">
+				<span id="img_lightbox_meta"></span>
+				<button id="img_lightbox_close" type="button" class="sm">Close (Esc)</button>
+			</div>
+		</div>
+
+		<!-- Interactive 18-Keypoint Skeleton Pose Editor Modal -->
+		<div id="img_pose_modal" class="img-studio-modal" role="dialog" aria-modal="true" aria-label="Skeleton Pose Editor">
+			<div class="img-studio-modal-card">
+				<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+					<h3 class="panel-title">Skeleton Pose Editor (18-Keypoint, Zero Weights)</h3>
+					<div class="action-row" style="gap:6px; flex-wrap:wrap;">
+						<select id="img_pose_person_sel" style="min-width:110px;"></select>
+						<button id="img_pose_add_btn" type="button" class="sm">+ Person</button>
+						<button id="img_pose_del_btn" type="button" class="sm">Remove</button>
+						<button id="img_pose_mirror_btn" type="button" class="sm">Mirror H</button>
+						<button id="img_pose_reset_btn" type="button" class="sm">Reset T-Pose</button>
+						<button id="img_pose_close_btn" type="button" class="sm">&times;</button>
+					</div>
+				</div>
+				<canvas id="img_pose_canvas" class="img-studio-pose-canvas" width="512" height="512"></canvas>
+				<div class="action-row" style="justify-content:space-between; flex-wrap:wrap; gap:8px; align-items:center;">
+					<span id="img_pose_hint" class="meta">Drag any keypoint to adjust posture. Exports crisp RGB pose map on black background.</span>
+					<div class="action-row" style="gap:6px;">
+						<button id="img_pose_dl_btn" type="button" class="sm">Download PNG</button>
+						<button id="img_pose_apply_btn" type="button" class="sm primary">Apply to ControlNet</button>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		<!-- Side-by-Side A/B Compare Modal -->
+		<div id="img_ab_modal" class="img-studio-modal" role="dialog" aria-modal="true" aria-label="A/B Image Compare">
+			<div class="img-studio-modal-card">
+				<div class="panel-head" style="flex-wrap:wrap; gap:8px;">
+					<h3 class="panel-title">A / B Side-by-Side Compare</h3>
+					<button id="img_ab_close_btn" type="button" class="sm">Close (Esc)</button>
+				</div>
+				<div class="img-studio-ab-grid">
+					<div class="img-studio-ab-pane">
+						<label class="ctrl-group">Image A <select id="img_ab_sel_a" style="flex:1;"></select></label>
+						<img id="img_ab_img_a" alt="Comparison image A">
+						<pre id="img_ab_meta_a" class="json-box" style="margin:0; font-size:10.5px; max-height:110px; overflow:auto;"></pre>
+					</div>
+					<div class="img-studio-ab-pane">
+						<label class="ctrl-group">Image B <select id="img_ab_sel_b" style="flex:1;"></select></label>
+						<img id="img_ab_img_b" alt="Comparison image B">
+						<pre id="img_ab_meta_b" class="json-box" style="margin:0; font-size:10.5px; max-height:110px; overflow:auto;"></pre>
+					</div>
+				</div>
+			</div>
+		</div>
+
+		<!-- Keyboard Shortcuts Cheat-Sheet Modal -->
+		<div id="img_shortcuts_modal" class="img-studio-modal" role="dialog" aria-modal="true" aria-label="Keyboard Shortcuts">
+			<div class="img-studio-modal-card compact">
+				<div class="panel-head">
+					<h3 class="panel-title">Image Studio Keyboard Shortcuts</h3>
+					<button id="img_shortcuts_close_btn" type="button" class="sm">Close (Esc)</button>
+				</div>
+				<table class="img-studio-kbd-table">
+					<thead><tr><th>Key</th><th>Action</th></tr></thead>
+					<tbody>
+						<tr><td><span class="img-studio-kbd">B</span></td><td>Brush tool</td></tr>
+						<tr><td><span class="img-studio-kbd">E</span></td><td>Eraser tool</td></tr>
+						<tr><td><span class="img-studio-kbd">I</span></td><td>Eyedropper tool</td></tr>
+						<tr><td><span class="img-studio-kbd">L</span></td><td>Polygon lasso tool (Enter/dblclick closes)</td></tr>
+						<tr><td><span class="img-studio-kbd">[</span> / <span class="img-studio-kbd">]</span></td><td>Decrease / increase brush size</td></tr>
+						<tr><td><span class="img-studio-kbd">Ctrl+Z</span> / <span class="img-studio-kbd">Ctrl+Shift+Z</span></td><td>Undo / redo canvas</td></tr>
+						<tr><td><span class="img-studio-kbd">C</span></td><td>Toggle before/after compare</td></tr>
+						<tr><td><span class="img-studio-kbd">Space + Drag</span></td><td>Pan zoomed canvas (or middle-click drag)</td></tr>
+						<tr><td><span class="img-studio-kbd">0</span></td><td>Reset canvas zoom and pan</td></tr>
+						<tr><td><span class="img-studio-kbd">Ctrl+Enter</span></td><td>Run active workflow (inside prompt box)</td></tr>
+						<tr><td><span class="img-studio-kbd">Ctrl+&uarr;/&darr;</span></td><td>Adjust prompt token weight</td></tr>
+						<tr><td><span class="img-studio-kbd">?</span></td><td>Toggle this shortcut guide</td></tr>
+						<tr><td><span class="img-studio-kbd">Esc</span></td><td>Close modal or cancel active lasso</td></tr>
+					</tbody>
+				</table>
+			</div>
+		</div>
+
+		<!-- Inline Prompt Autocomplete Popup -->
+		<div id="img_ac_popup" class="img-studio-ac-popup" role="listbox" aria-label="Prompt autocomplete"></div>
+
+		<!-- Vector / SVG Layer Creator Modal -->
+		<div id="img_layer_modal" class="img-studio-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="img_layer_modal_title">
+			<div class="img-studio-modal">
+				<div class="img-studio-field-head">
+					<strong id="img_layer_modal_title">Add Layer</strong>
+					<button id="img_layer_modal_close_btn" type="button" class="sm" aria-label="Close modal">&times;</button>
+				</div>
+				<label class="img-studio-field">Layer Name
+					<input id="img_layer_modal_name" type="text" placeholder="Vector / SVG Layer">
+				</label>
+				<div id="img_layer_modal_hint" class="meta" style="font-size:11px;"></div>
+				<textarea id="img_layer_modal_input" class="img-studio-textarea" rows="8" style="font-family:var(--font-mono); font-size:11.5px;"></textarea>
+				<div id="img_layer_modal_err" class="img-studio-cn-warn" style="display:none;" role="alert"></div>
+				<div class="action-row" style="justify-content:flex-end; gap:6px;">
+					<button id="img_layer_modal_cancel_btn" type="button" class="sm">Cancel</button>
+					<button id="img_layer_modal_submit_btn" type="button" class="sm primary">Add Layer</button>
+				</div>
+			</div>
+		</div>
+
+		<!-- Reference Cutout / Mask Expanded Preview Modal -->
+		<div id="img_ref_preview_modal" class="img-studio-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="img_ref_preview_title">
+			<div class="img-studio-modal">
+				<div class="img-studio-field-head">
+					<strong id="img_ref_preview_title">Reference Preview</strong>
+					<button id="img_ref_preview_close_btn" type="button" class="sm" aria-label="Close preview">&times;</button>
+				</div>
+				<div id="img_ref_preview_meta" class="meta" style="font-size:11px;"></div>
+				<div class="img-studio-ref-preview-stage">
+					<img id="img_ref_preview_img" alt="Reference preview">
+					<canvas id="img_ref_preview_mask_canvas"></canvas>
+				</div>
 			</div>
 		</div>
 	</section>

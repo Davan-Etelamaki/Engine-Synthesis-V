@@ -15,6 +15,7 @@ const ws_max_frame_bytes = 16 * 1024 * 1024
 const ws_max_distinct_streams = 32
 const ws_max_active_streams = 16
 const ws_max_conn_duration = 60 * time.minute
+const ws_idle_read_timeout = 120 * time.second
 const ws_write_timeout = 15 * time.second
 const ws_local_store_max_entries = 256
 const ws_local_store_max_bytes = 16 * 1024 * 1024
@@ -89,7 +90,11 @@ fn ws_inject_stream_id(payload string, stream_id string) string {
 	if stream_id.len == 0 || payload.len == 0 || payload[0] != `{` {
 		return payload
 	}
-	return '{"stream_id":${jstr(stream_id)},${payload[1..]}'
+	rest := payload[1..].trim_left(' \t\r\n')
+	if rest.len == 0 || rest[0] == `}` {
+		return '{"stream_id":${jstr(stream_id)}}'
+	}
+	return '{"stream_id":${jstr(stream_id)},${rest}'
 }
 
 fn ws_read_exact(mut reader io.BufferedReader, n int) ![]u8 {
@@ -141,9 +146,9 @@ fn ws_read_frame(mut reader io.BufferedReader) !WsFrame {
 		if (ext[0] & 0x80) != 0 {
 			return error('protocol_error: invalid 64-bit payload length')
 		}
-		payload_len = (u64(ext[0]) << 56) | (u64(ext[1]) << 48) | (u64(ext[2]) << 40)
-			| (u64(ext[3]) << 32) | (u64(ext[4]) << 24) | (u64(ext[5]) << 16)
-			| (u64(ext[6]) << 8) | u64(ext[7])
+		payload_len = (u64(ext[0]) << 56) | (u64(ext[1]) << 48) | (u64(ext[2]) << 40) |
+			(u64(ext[3]) << 32) | (u64(ext[4]) << 24) | (u64(ext[5]) << 16) |
+			(u64(ext[6]) << 8) | u64(ext[7])
 	}
 	if payload_len > u64(ws_max_frame_bytes) {
 		return error('websocket frame exceeds 16 MiB limit')
@@ -215,8 +220,8 @@ fn (mut sess WsResponsesSession) send_error(mut conn net.TcpConn, status int, co
 }
 
 fn estimate_stored_response_bytes(rec StoredResponse) int {
-	mut sz := rec.id.len + rec.model.len + rec.output_json.len + rec.output_text.len
-		+ rec.usage_json.len + rec.instructions.len + rec.previous_response_id.len + 256
+	mut sz := rec.id.len + rec.model.len + rec.output_json.len + rec.output_text.len +
+		rec.usage_json.len + rec.instructions.len + rec.previous_response_id.len + 256
 	for m in rec.messages {
 		sz += m.role.len + m.content.len + m.reasoning_content.len + m.tool_call_id.len + m.name.len + 64
 		for tc in m.tool_calls {
@@ -455,7 +460,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 	handshake := 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n'
 	conn.write_string(handshake) or { return }
 	conn.set_write_timeout(ws_write_timeout)
-	conn.set_read_timeout(ws_max_conn_duration)
+	conn.set_read_timeout(ws_idle_read_timeout)
 
 	mut sess := &WsResponsesSession{
 		local_store:   map[string]StoredResponse{}
@@ -477,6 +482,7 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 	mut frag_buf := []u8{}
 	mut in_frag := false
 
+	ws_sem := chan bool{cap: ws_max_active_streams}
 	for {
 		elapsed := time.since(sess.started_at)
 		if elapsed >= ws_max_conn_duration {
@@ -484,7 +490,8 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 			_ = sess.write_close(mut conn, 1000)
 			break
 		}
-		conn.set_read_timeout(ws_max_conn_duration - elapsed)
+		rem := ws_max_conn_duration - elapsed
+		conn.set_read_timeout(if rem < ws_idle_read_timeout { rem } else { ws_idle_read_timeout })
 		frame := ws_read_frame(mut reader) or {
 			if err.msg().starts_with('protocol_error:') {
 				_ = sess.write_close(mut conn, 1002)
@@ -604,9 +611,32 @@ fn (mut h Handler) serve_responses_websocket(req http.Request, mut reader io.Buf
 			continue
 		}
 
+		mut sem_acquired := false
+		select {
+			ws_sem <- true {
+				sem_acquired = true
+			}
+			else {
+				sem_acquired = false
+			}
+		}
+		if !sem_acquired {
+			sess.state_mu.@lock()
+			if sess.active_streams > 0 {
+				sess.active_streams--
+			}
+			sess.state_mu.unlock()
+			_ = sess.send_error(mut conn, 429, 'websocket_stream_limit_reached', 'Maximum of ${ws_max_active_streams} concurrent active streams reached.', stream_id)
+			continue
+		}
 		sess.wg.add(1)
 		mut h_ptr := &h
 		mut conn_ptr := &conn
-		spawn h_ptr.ws_handle_response_create(mut sess, mut conn_ptr, req_map, stream_id)
+		spawn fn [mut h_ptr, mut sess, mut conn_ptr, req_map, stream_id, ws_sem] () {
+			defer {
+				_ = <-ws_sem
+			}
+			h_ptr.ws_handle_response_create(mut sess, mut conn_ptr, req_map, stream_id)
+		}()
 	}
 }

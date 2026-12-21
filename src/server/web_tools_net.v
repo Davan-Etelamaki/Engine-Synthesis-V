@@ -1,0 +1,300 @@
+module server
+
+import io
+import net
+import net.http
+import net.ssl
+import strings
+import time
+
+struct PinnedUrlTarget {
+	scheme      string
+	host        string
+	port        int
+	host_header string
+	request_uri string
+	pinned_ip   string
+	is_v6       bool
+}
+
+struct PinnedFetchResult {
+	resp      http.Response
+	truncated bool
+}
+
+fn parse_strict_port(p_str string) !int {
+	if p_str.len == 0 || p_str.len > 5 {
+		return error('invalid port in URL')
+	}
+	mut p := 0
+	for ch in p_str.bytes() {
+		if ch < `0` || ch > `9` {
+			return error('invalid port in URL')
+		}
+		p = p * 10 + int(ch - `0`)
+	}
+	if p <= 0 || p > 65535 {
+		return error('invalid port in URL')
+	}
+	return p
+}
+
+fn has_unsafe_header_or_uri_bytes(s string) bool {
+	for b in s.bytes() {
+		if b <= 0x20 || b >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+fn is_obfuscated_ip_literal(host string) bool {
+	mut h := host.trim_space().to_lower()
+	if h.ends_with('.') && h.len > 1 {
+		h = h[..h.len - 1]
+	}
+	if h.len == 0 || h.contains(':') {
+		return false
+	}
+	parts := h.split('.')
+	if parts.len == 1 {
+		// Pure decimal integer IP (e.g. 2852039166) or hex integer IP (e.g. 0xa9fea9fe)
+		if h.starts_with('0x') {
+			mut all_hex := h.len > 2
+			for ch in h[2..].bytes() {
+				if !((ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)) {
+					all_hex = false
+					break
+				}
+			}
+			return all_hex
+		}
+		mut all_digits := true
+		for ch in h.bytes() {
+			if ch < `0` || ch > `9` {
+				all_digits = false
+				break
+			}
+		}
+		return all_digits
+	}
+	// Dotted shorthand (e.g. 127.1, 169.254.43518) or octal/hex octets (e.g. 0177.0.0.1, 0x7f.0.0.1)
+	mut all_numeric_parts := true
+	mut has_hex_or_octal := false
+	for part in parts {
+		if part.len == 0 {
+			return false
+		}
+		if part.starts_with('0x') && part.len > 2 {
+			mut ok_hex := true
+			for ch in part[2..].bytes() {
+				if !((ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)) {
+					ok_hex = false
+					break
+				}
+			}
+			if ok_hex {
+				has_hex_or_octal = true
+				continue
+			}
+			all_numeric_parts = false
+			break
+		}
+		mut ok_dec := true
+		for ch in part.bytes() {
+			if ch < `0` || ch > `9` {
+				ok_dec = false
+				break
+			}
+		}
+		if !ok_dec {
+			all_numeric_parts = false
+			break
+		}
+		if part.len > 1 && part[0] == `0` {
+			has_hex_or_octal = true
+		}
+	}
+	if all_numeric_parts && (parts.len != 4 || has_hex_or_octal) {
+		return true
+	}
+	return false
+}
+
+fn parse_pinned_url_target(raw_url string, allowed_nets string) !PinnedUrlTarget {
+	u := raw_url.trim_space()
+	scheme_end := u.index('://') or {
+		return error('unsupported URL scheme (only http/https allowed)')
+	}
+	scheme := u[..scheme_end].to_lower()
+	if scheme != 'http' && scheme != 'https' {
+		return error('unsupported URL scheme: ${scheme} (only http/https allowed)')
+	}
+	rest := u[scheme_end + 3..]
+	mut auth_end := rest.len
+	for i, ch in rest.bytes() {
+		if ch == `/` || ch == `?` || ch == `#` {
+			auth_end = i
+			break
+		}
+	}
+	mut authority := rest[..auth_end]
+	if at_idx := authority.last_index('@') {
+		authority = authority[at_idx + 1..]
+	}
+	if authority.len == 0 {
+		return error('URL has no host')
+	}
+	default_port := if scheme == 'https' { 443 } else { 80 }
+	mut host := ''
+	mut port := default_port
+	if authority.starts_with('[') {
+		close_idx := authority.index(']') or { return error('invalid IPv6 host in URL') }
+		host = authority[1..close_idx].trim_space()
+		after := authority[close_idx + 1..]
+		if after.len > 0 {
+			if !after.starts_with(':') {
+				return error('invalid authority suffix in URL')
+			}
+			port = parse_strict_port(after[1..])!
+		}
+	} else if colon_idx := authority.last_index(':') {
+		host = authority[..colon_idx].trim_space()
+		p_str := authority[colon_idx + 1..]
+		port = parse_strict_port(p_str)!
+	} else {
+		host = authority.trim_space()
+	}
+	if host.len == 0 {
+		return error('URL has no host')
+	}
+	if is_obfuscated_ip_literal(host) {
+		return error('ssrf_refused: obfuscated numeric IP literal rejected (${host})')
+	}
+	if has_unsafe_header_or_uri_bytes(host) {
+		return error('invalid control/whitespace/non-ASCII character in URL host')
+	}
+	// Resolve once and validate ALL resolved addresses before pinning the first IP.
+	ips := resolve_host_ips(host)!
+	allowed := parse_allowed_nets(allowed_nets)
+	mut pinned_ip := ''
+	mut pinned_v6 := false
+	for ip_str in ips {
+		ip := parse_ip_addr(ip_str) or {
+			return error('ssrf_refused: invalid resolved address (${ip_str})')
+		}
+		validate_resolved_ip(ip, host, allowed)!
+		if pinned_ip.len == 0 {
+			pinned_ip = ip_str
+			pinned_v6 = ip.is_v6
+		}
+	}
+	if pinned_ip.len == 0 {
+		return error('ssrf_refused: no validated addresses resolved for ${host}')
+	}
+	mut uri := if auth_end < rest.len { rest[auth_end..] } else { '/' }
+	if hash_idx := uri.index('#') {
+		uri = uri[..hash_idx]
+	}
+	if uri.len == 0 {
+		uri = '/'
+	} else if uri.starts_with('?') {
+		uri = '/' + uri
+	}
+	if has_unsafe_header_or_uri_bytes(uri) {
+		return error('invalid control/whitespace/non-ASCII character in URL request URI')
+	}
+	is_host_v6 := host.contains(':')
+	host_base := if is_host_v6 { '[${host}]' } else { host }
+	host_header := if port == default_port { host_base } else { '${host_base}:${port}' }
+	return PinnedUrlTarget{
+		scheme:      scheme
+		host:        host
+		port:        port
+		host_header: host_header
+		request_uri: uri
+		pinned_ip:   pinned_ip
+		is_v6:       pinned_v6
+	}
+}
+
+fn read_all_capped_ex(mut r io.Reader, max_bytes int, deadline_ns i64) !([]u8, bool) {
+	mut out := []u8{cap: 4096}
+	mut buf := [8192]u8{}
+	mut truncated := false
+	for {
+		if time.sys_mono_now() >= deadline_ns {
+			return error('response read deadline exceeded')
+		}
+		rem := max_bytes - out.len
+		want := if rem <= 0 { 1 } else if rem < buf.len { rem } else { buf.len }
+		n := r.read(mut buf[..want]) or {
+			if err is io.Eof {
+				break
+			}
+			emsg := err.msg().to_lower()
+			if emsg.contains('eof') || emsg.contains('closed') {
+				break
+			}
+			return err
+		}
+		if n <= 0 {
+			break
+		}
+		if rem <= 0 {
+			truncated = true
+			break
+		}
+		out << buf[..n]
+	}
+	return out, truncated
+}
+
+// fetch_url_pinned validates DNS once and connects directly to the pinned IP literal,
+// eliminating DNS-rebinding TOCTOU while preserving Host header and TLS SNI/cert verification.
+fn fetch_url_pinned_ex(raw_url string, allowed_nets string, user_agent string, max_bytes int) !PinnedFetchResult {
+	target := parse_pinned_url_target(raw_url, allowed_nets)!
+	dial_addr := if target.is_v6 {
+		'[${target.pinned_ip}]:${target.port}'
+	} else {
+		'${target.pinned_ip}:${target.port}'
+	}
+	timeout := 10 * time.second
+	deadline_ns := time.sys_mono_now() + i64(timeout)
+	mut conn := net.dial_tcp(dial_addr)!
+	defer {
+		conn.close() or {}
+	}
+	conn.set_read_timeout(timeout)
+	conn.set_write_timeout(timeout)
+	mut req_sb := strings.new_builder(256)
+	req_sb.write_string('GET ${target.request_uri} HTTP/1.1\r\n')
+	req_sb.write_string('Host: ${target.host_header}\r\n')
+	req_sb.write_string('User-Agent: ${user_agent}\r\n')
+	req_sb.write_string('Accept-Encoding: identity\r\n')
+	req_sb.write_string('Connection: close\r\n\r\n')
+	req_bytes := req_sb.str().bytes()
+	max_raw := max_bytes + 65536
+	mut raw_bytes := []u8{}
+	mut raw_truncated := false
+	if target.scheme == 'https' {
+		mut ssl_conn := ssl.new_ssl_conn(validate: true)!
+		defer {
+			ssl_conn.shutdown() or {}
+		}
+		ssl_conn.connect(mut conn, target.host)!
+		ssl_conn.write(req_bytes)!
+		raw_bytes, raw_truncated = read_all_capped_ex(mut ssl_conn, max_raw, deadline_ns)!
+	} else {
+		conn.write(req_bytes)!
+		raw_bytes, raw_truncated = read_all_capped_ex(mut conn, max_raw, deadline_ns)!
+	}
+	if raw_bytes.len == 0 {
+		return error('empty response from origin')
+	}
+	resp := http.parse_response(raw_bytes.bytestr())!
+	return PinnedFetchResult{
+		resp:      resp
+		truncated: raw_truncated || resp.body.len > max_bytes
+	}
+}

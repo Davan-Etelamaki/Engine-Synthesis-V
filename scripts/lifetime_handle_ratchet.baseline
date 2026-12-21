@@ -1,0 +1,12 @@
+# Shrink-only legacy debt for by-value GPU handle struct fields (Rule 22/26).
+# Entries may only be removed as owning structs migrate to &Gpu... pointer backing.
+src/diffusion/engine.v:gpu_lora_cache
+src/diffusion/engine.v:gpu_controlnet_cache
+src/diffusion/gpu_pipeline_multi.v:backbone_weights
+src/diffusion/gpu_pipeline_multi.v:te_weights
+src/diffusion/gpu_pipeline_multi.v:te2_weights
+src/diffusion/gpu_pipeline_multi.v:vae_weights
+src/diffusion/gpu_pipeline_qwen.v:te_weights
+src/diffusion/gpu_pipeline_qwen.v:dit_weights
+src/diffusion/gpu_pipeline_qwen.v:vae_weights
+src/diffusion/gpu_pipeline_qwen.v:controlnet_weights

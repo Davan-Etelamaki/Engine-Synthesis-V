@@ -56,15 +56,6 @@ pub fn (mut reg DrafterRegistry) register(p DrafterProfile) {
 	reg.profiles << p
 }
 
-fn (reg &DrafterRegistry) find(kind DrafterKind) ?DrafterProfile {
-	for p in reg.profiles {
-		if p.kind == kind {
-			return p
-		}
-	}
-	return none
-}
-
 // select_best picks the enabled drafter maximizing expected tokens per ms: (1 + accept_ema * max_width) / (base_decode_ms + cost_ms).
 pub fn (reg &DrafterRegistry) select_best(base_decode_ms f64, require_tree bool) ?DrafterProfile {
 	d := if base_decode_ms > 1e-4 { base_decode_ms } else { 10.0 }
@@ -121,8 +112,23 @@ pub fn dfly2_plan_step(cfg Dfly2CrossQsaConfig, requested_width int, batch_size 
 			break
 		}
 	}
-	// Deterministic static graph key combining bucket, batch_size, and tap count.
-	key := (u64(bucket) << 32) | (u64(batch_size) << 16) | u64(cfg.tap_layers.len)
+	// Deterministic 64-bit mixed static graph key combining bucket, batch_size, and exact tap layers.
+	mut key := u64(0xcbf29ce484222325)
+	prime := u64(0x100000001b3)
+	key = (key ^ u64(bucket)) * prime
+	key = (key ^ u64(batch_size)) * prime
+	key = (key ^ u64(cfg.tap_layers.len)) * prime
+	for tl in cfg.tap_layers {
+		key = (key ^ u64(tl)) * prime
+	}
+	key ^= key >> 30
+	key *= u64(0xbf58476d1ce4e5b9)
+	key ^= key >> 27
+	key *= u64(0x94d049bb133111eb)
+	key ^= key >> 31
+	if key == 0 {
+		key = 1
+	}
 	return Dfly2GraphPlan{
 		bucket_width: bucket
 		kv_bytes:     0
@@ -317,7 +323,7 @@ pub fn verify_draft_tree(tree BestFirstTree, target_next_at_node []u32) TreeVeri
 	mut acc_toks := []u32{cap: tree.max_depth}
 	mut acc_nodes := []int{cap: tree.max_depth + 1}
 	acc_nodes << 0
-	for cur < target_next_at_node.len {
+	for cur >= 0 && cur < target_next_at_node.len {
 		want := target_next_at_node[cur]
 		mut next_node := -1
 		for n in tree.nodes {
@@ -338,11 +344,10 @@ pub fn verify_draft_tree(tree BestFirstTree, target_next_at_node []u32) TreeVeri
 		acc_nodes << next_node
 		cur = next_node
 	}
-	bonus := if cur < target_next_at_node.len { target_next_at_node[cur] } else { u32(0) }
 	return TreeVerifyResult{
 		accepted_tokens: acc_toks
 		accepted_nodes:  acc_nodes
-		bonus_token:     bonus
+		bonus_token:     u32(0)
 		accepted_len:    acc_toks.len
 	}
 }
@@ -409,7 +414,11 @@ pub fn new_eagle3_d2t_mapper(target_vocab_size int, d2t_offsets []int) Eagle3D2t
 	for d_id, off in d2t_offsets {
 		t_id := d_id + off
 		if t_id >= 0 && t_id < target_vocab_size {
-			inv[u32(t_id)] = d_id
+			key := u32(t_id)
+			// Preserve first draft_id deterministically rather than silently overwriting collisions.
+			if key !in inv {
+				inv[key] = d_id
+			}
 		}
 	}
 	return Eagle3D2tMapper{

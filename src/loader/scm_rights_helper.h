@@ -6,9 +6,31 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+
+static inline int es_set_recv_timeout_ms(int fd, int timeout_ms) {
+    if (fd < 0 || timeout_ms <= 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
+static inline int es_check_peer_uid(int fd) {
+#ifdef __linux__
+    if (fd < 0) return -1;
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return -1;
+    return (cred.uid == geteuid()) ? 0 : -EACCES;
+#else
+    (void)fd;
+    return 0;
+#endif
+}
 
 static inline int es_is_fuse_fs(const char* path) {
     if (!path || !path[0]) return 0;
@@ -30,11 +52,18 @@ static inline int es_unix_listen(const char* path) {
     }
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
     unlink(path);
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+    mode_t old_umask = umask(0077);
+    int bind_rc = bind(fd, (struct sockaddr*)&addr, sizeof(addr));
+    umask(old_umask);
+    if (bind_rc != 0) {
         close(fd);
         return -3;
     }
-    chmod(path, 0600);
+    if (chmod(path, 0600) != 0) {
+        close(fd);
+        unlink(path);
+        return -5;
+    }
     if (listen(fd, 16) != 0) {
         close(fd);
         unlink(path);
@@ -124,19 +153,42 @@ static inline int es_scm_recv_fd(int sock_fd, uint8_t* out_payload, int max_payl
     msg.msg_controllen = sizeof(u.buf);
 
     ssize_t n;
+    int recv_flags = 0;
+#ifdef MSG_CMSG_CLOEXEC
+    recv_flags |= MSG_CMSG_CLOEXEC;
+#endif
     do {
-        n = recvmsg(sock_fd, &msg, 0);
+        n = recvmsg(sock_fd, &msg, recv_flags);
     } while (n < 0 && errno == EINTR);
     if (n <= 0) return -(errno ? errno : 2);
 
+    int first_fd = -1;
     for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            int fd = -1;
-            memcpy(&fd, CMSG_DATA(cmsg), sizeof(int));
-            *out_fd = fd;
-            break;
+            if (cmsg->cmsg_len < CMSG_LEN(sizeof(int))) {
+                continue;
+            }
+            size_t data_bytes = (size_t)cmsg->cmsg_len - (size_t)CMSG_LEN(0);
+            size_t nfds = data_bytes / sizeof(int);
+            const unsigned char* data = CMSG_DATA(cmsg);
+            for (size_t i = 0; i < nfds; i++) {
+                int fd = -1;
+                memcpy(&fd, data + i * sizeof(int), sizeof(int));
+                if (fd < 0) continue;
+                if (first_fd < 0 && !(msg.msg_flags & MSG_CTRUNC)) {
+                    first_fd = fd;
+                } else {
+                    close(fd);
+                }
+            }
         }
     }
+    if (msg.msg_flags & MSG_CTRUNC) {
+        if (first_fd >= 0) close(first_fd);
+        *out_fd = -1;
+        return -EMSGSIZE;
+    }
+    *out_fd = first_fd;
     return (int)n;
 }
 

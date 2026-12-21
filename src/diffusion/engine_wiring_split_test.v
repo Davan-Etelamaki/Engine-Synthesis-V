@@ -1,0 +1,276 @@
+// Scope: CPU-safe unit tests for single-file GPU weight splitting, flag propagation,
+//        and CLIP-L key prefix resolution after splitting.
+// Targets: classify_loaded_single_file_key, split_single_file_gpu_weights,
+//          resolve_clip_l_prefix, has_clip_l_prefix.
+// Invariants: Canonicalized TE/VAE keys partition cleanly with runtime flags preserved;
+//             src is detached; clip_l prefix resolves post-split for dense and EXL3 TE.
+module diffusion
+
+import cuda
+
+fn make_split_test_buf(name string, bytes u64) GpuTensorBuf {
+	return GpuTensorBuf{
+		name:  name
+		bytes: bytes
+		dtype: 'BF16'
+		shape: [i64(bytes / 2)]
+	}
+}
+
+fn make_split_test_exl3(name string, bytes u64) GpuExl3Layer {
+	return GpuExl3Layer{
+		name:         name
+		in_features:  16
+		out_features: 16
+		bits:         4
+		total_bytes:  bytes
+	}
+}
+
+fn test_classify_loaded_single_file_key_raw_and_canonical() {
+	assert classify_loaded_single_file_key('cond_stage_model.transformer.weight') == .text_encoder
+	assert classify_loaded_single_file_key('conditioner.embedders.0.transformer.weight') == .text_encoder
+	assert classify_loaded_single_file_key('conditioner.embedders.1.model.ln_final.weight') == .text_encoder
+	assert classify_loaded_single_file_key('text_encoder.text_model.final_layer_norm.weight') == .text_encoder
+	assert classify_loaded_single_file_key('text_encoder_2.text_projection.weight') == .text_encoder
+	assert classify_loaded_single_file_key('clip_l.text_model.embeddings.token_embedding.weight') == .text_encoder
+	assert classify_loaded_single_file_key('clip_g.text_model.encoder.layers.0.mlp.fc1.weight') == .text_encoder
+	assert classify_loaded_single_file_key('t5.encoder.block.0.layer.0.SelfAttention.q.weight') == .text_encoder
+
+	assert classify_loaded_single_file_key('first_stage_model.decoder.conv_in.weight') == .vae
+	assert classify_loaded_single_file_key('vae.decoder.conv_in.weight') == .vae
+	assert classify_loaded_single_file_key('decoder.up_blocks.0.resnets.0.conv1.weight') == .vae
+	assert classify_loaded_single_file_key('encoder.down_blocks.0.resnets.0.conv1.weight') == .vae
+	assert classify_loaded_single_file_key('quant_conv.weight') == .vae
+	assert classify_loaded_single_file_key('post_quant_conv.weight') == .vae
+
+	assert classify_loaded_single_file_key('down_blocks.0.resnets.0.conv1.weight') == .backbone
+	assert classify_loaded_single_file_key('mid_block.resnet1.conv1.weight') == .backbone
+	assert classify_loaded_single_file_key('up_blocks.0.resnets.0.conv1.weight') == .backbone
+	assert classify_loaded_single_file_key('conv_in.weight') == .backbone
+	assert classify_loaded_single_file_key('time_mlp1.weight') == .backbone
+	assert classify_loaded_single_file_key('model.diffusion_model.input_blocks.0.0.weight') == .backbone
+}
+
+fn test_split_single_file_gpu_weights_canonicalized_ldm_bundle() {
+	bb_dense_keys := [
+		'down_blocks.0.resnets.0.conv1.weight',
+		'mid_block.resnet1.conv1.weight',
+		'up_blocks.0.resnets.0.conv1.weight',
+		'conv_in.weight',
+		'time_mlp1.weight',
+	]
+	te_dense_keys := [
+		'clip_l.text_model.embeddings.token_embedding.weight',
+		'clip_l.text_model.encoder.layers.0.layer_norm1.weight',
+		'clip_g.text_model.embeddings.token_embedding.weight',
+		'clip_g.text_projection.weight',
+		't5.encoder.final_layer_norm.weight',
+	]
+	vae_dense_keys := [
+		'decoder.conv_in.weight',
+		'decoder.up_blocks.0.resnets.0.conv1.weight',
+		'encoder.conv_in.weight',
+		'encoder.down_blocks.0.resnets.0.conv1.weight',
+		'quant_conv.weight',
+		'post_quant_conv.weight',
+	]
+	bb_exl3_key := 'down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q'
+	te_exl3_key := 'clip_l.text_model.encoder.layers.0.self_attn.q_proj'
+	vae_exl3_key := 'decoder.mid_block.attentions.0.to_q'
+
+	mut src := GpuModelWeights{
+		arch:             .sdxl
+		exl3_layers:      map[string]GpuExl3Layer{}
+		dense_tensors:    map[string]GpuTensorBuf{}
+		workspace_bytes:  u64(4096)
+		total_vram_bytes: u64(4096)
+	}
+	for k in bb_dense_keys {
+		src.dense_tensors[k] = make_split_test_buf(k, u64(128))
+		src.total_vram_bytes += u64(128)
+	}
+	for k in te_dense_keys {
+		src.dense_tensors[k] = make_split_test_buf(k, u64(256))
+		src.total_vram_bytes += u64(256)
+	}
+	for k in vae_dense_keys {
+		src.dense_tensors[k] = make_split_test_buf(k, u64(512))
+		src.total_vram_bytes += u64(512)
+	}
+	src.exl3_layers[bb_exl3_key] = make_split_test_exl3(bb_exl3_key, u64(1024))
+	src.exl3_layers[te_exl3_key] = make_split_test_exl3(te_exl3_key, u64(2048))
+	src.exl3_layers[vae_exl3_key] = make_split_test_exl3(vae_exl3_key, u64(3072))
+	src.total_vram_bytes += u64(1024 + 2048 + 3072)
+
+	mut bb, mut te, mut vae := split_single_file_gpu_weights(mut src)
+
+	assert bb.arch == .sdxl
+	assert te.arch == .sdxl
+	assert vae.arch == .sdxl
+
+	assert bb.dense_tensors.len == bb_dense_keys.len
+	assert te.dense_tensors.len == te_dense_keys.len
+	assert vae.dense_tensors.len == vae_dense_keys.len
+	assert bb.exl3_layers.len == 1
+	assert te.exl3_layers.len == 1
+	assert vae.exl3_layers.len == 1
+
+	for k in bb_dense_keys {
+		assert k in bb.dense_tensors
+		assert k !in te.dense_tensors
+		assert k !in vae.dense_tensors
+	}
+	for k in te_dense_keys {
+		assert k in te.dense_tensors
+		assert k !in bb.dense_tensors
+		assert k !in vae.dense_tensors
+	}
+	for k in vae_dense_keys {
+		assert k in vae.dense_tensors
+		assert k !in bb.dense_tensors
+		assert k !in te.dense_tensors
+	}
+	assert bb_exl3_key in bb.exl3_layers
+	assert te_exl3_key in te.exl3_layers
+	assert vae_exl3_key in vae.exl3_layers
+
+	assert bb.workspace_bytes == u64(4096)
+	assert te.workspace_bytes == u64(0)
+	assert vae.workspace_bytes == u64(0)
+	assert te.workspace_ptr == unsafe { nil }
+	assert vae.workspace_ptr == unsafe { nil }
+	assert bb.total_vram_bytes == u64(4096 + 5 * 128 + 1024)
+	assert te.total_vram_bytes == u64(5 * 256 + 2048)
+	assert vae.total_vram_bytes == u64(6 * 512 + 3072)
+
+	// src must be completely detached so free_gpu_weights cannot double-free.
+	assert src.dense_tensors.len == 0
+	assert src.exl3_layers.len == 0
+	assert src.workspace_ptr == unsafe { nil }
+	assert src.workspace_bytes == u64(0)
+	assert src.total_vram_bytes == u64(0)
+
+	free_gpu_weights(mut src)
+	free_gpu_weights(mut bb)
+	free_gpu_weights(mut te)
+	free_gpu_weights(mut vae)
+}
+
+fn test_split_single_file_gpu_weights_propagates_runtime_flags() {
+	fake_stream := cuda.Stream(unsafe { voidptr(u64(0x1234)) })
+	mut src := GpuModelWeights{
+		arch:                .sd15
+		exl3_layers:         map[string]GpuExl3Layer{}
+		dense_tensors:       map[string]GpuTensorBuf{}
+		fp8_stream:          fake_stream
+		allow_unscaled_fp8:  true
+		use_native_fp8_gemm: true
+		svdquant_group_size: 64
+	}
+	src.dense_tensors['conv_in.weight'] = make_split_test_buf('conv_in.weight', u64(64))
+	src.dense_tensors['clip_l.text_model.embeddings.token_embedding.weight'] = make_split_test_buf('clip_l.text_model.embeddings.token_embedding.weight',
+		u64(64))
+	src.dense_tensors['decoder.conv_in.weight'] = make_split_test_buf('decoder.conv_in.weight',
+		u64(64))
+
+	bb, te, vae := split_single_file_gpu_weights(mut src)
+	for part in [bb, te, vae] {
+		assert part.fp8_stream == fake_stream
+		assert part.allow_unscaled_fp8 == true
+		assert part.use_native_fp8_gemm == true
+		assert part.svdquant_group_size == 64
+	}
+
+	// Negative control: default false/zero flags stay false/zero.
+	mut src_def := GpuModelWeights{
+		arch:          .sdxl
+		exl3_layers:   map[string]GpuExl3Layer{}
+		dense_tensors: map[string]GpuTensorBuf{}
+	}
+	bb_d, te_d, vae_d := split_single_file_gpu_weights(mut src_def)
+	for part in [bb_d, te_d, vae_d] {
+		assert part.fp8_stream == unsafe { nil }
+		assert part.allow_unscaled_fp8 == false
+		assert part.use_native_fp8_gemm == false
+		assert part.svdquant_group_size == 0
+	}
+}
+
+fn test_resolve_clip_l_prefix_all_cases() {
+	empty_te := GpuModelWeights{
+		arch:          .sd15
+		exl3_layers:   map[string]GpuExl3Layer{}
+		dense_tensors: map[string]GpuTensorBuf{}
+	}
+
+	// Explicit caller override wins over both use_bundled_te and te_weights contents.
+	assert resolve_clip_l_prefix('custom_clip', &empty_te, false) == 'custom_clip'
+	assert resolve_clip_l_prefix('custom_clip', &empty_te, true) == 'custom_clip'
+
+	// Bundled TE in backbone_weights resolves to 'clip_l'.
+	assert resolve_clip_l_prefix('', &empty_te, true) == 'clip_l'
+
+	// Split single-file: dense token_embedding moved into te_weights.
+	mut te_dense_tok := GpuModelWeights{
+		arch:          .sdxl
+		exl3_layers:   map[string]GpuExl3Layer{}
+		dense_tensors: map[string]GpuTensorBuf{}
+	}
+	te_dense_tok.dense_tensors['clip_l.text_model.embeddings.token_embedding.weight'] = make_split_test_buf('clip_l.text_model.embeddings.token_embedding.weight',
+		u64(64))
+	assert resolve_clip_l_prefix('', &te_dense_tok, false) == 'clip_l'
+
+	// Split single-file: non-embedding clip_l.* dense key in te_weights.
+	mut te_dense_other := GpuModelWeights{
+		arch:          .sd15
+		exl3_layers:   map[string]GpuExl3Layer{}
+		dense_tensors: map[string]GpuTensorBuf{}
+	}
+	te_dense_other.dense_tensors['clip_l.text_model.final_layer_norm.weight'] = make_split_test_buf('clip_l.text_model.final_layer_norm.weight',
+		u64(64))
+	assert resolve_clip_l_prefix('', &te_dense_other, false) == 'clip_l'
+
+	// Split single-file: clip_l.* key present only in exl3_layers.
+	mut te_exl3 := GpuModelWeights{
+		arch:          .sd15
+		exl3_layers:   map[string]GpuExl3Layer{}
+		dense_tensors: map[string]GpuTensorBuf{}
+	}
+	te_exl3.exl3_layers['clip_l.text_model.encoder.layers.0.self_attn.q_proj'] = make_split_test_exl3('clip_l.text_model.encoder.layers.0.self_attn.q_proj',
+		u64(64))
+	assert resolve_clip_l_prefix('', &te_exl3, false) == 'clip_l'
+
+	// Standalone unprefixed CLIP directory resolves to ''.
+	mut te_standalone := GpuModelWeights{
+		arch:          .sd15
+		exl3_layers:   map[string]GpuExl3Layer{}
+		dense_tensors: map[string]GpuTensorBuf{}
+	}
+	te_standalone.dense_tensors['text_model.embeddings.token_embedding.weight'] = make_split_test_buf('text_model.embeddings.token_embedding.weight',
+		u64(64))
+	assert resolve_clip_l_prefix('', &te_standalone, false) == ''
+
+	// Empty / nil te_weights without bundling resolves to ''.
+	assert resolve_clip_l_prefix('', &empty_te, false) == ''
+	assert resolve_clip_l_prefix('', unsafe { nil }, false) == ''
+
+	// Post-split integration: single-file SD1.5 bundle split yields use_bundled_te=false
+	// while still resolving clip_l_pfx='clip_l'.
+	mut src := GpuModelWeights{
+		arch:          .sd15
+		exl3_layers:   map[string]GpuExl3Layer{}
+		dense_tensors: map[string]GpuTensorBuf{}
+	}
+	src.dense_tensors['conv_in.weight'] = make_split_test_buf('conv_in.weight', u64(64))
+	src.dense_tensors['clip_l.text_model.embeddings.token_embedding.weight'] = make_split_test_buf('clip_l.text_model.embeddings.token_embedding.weight',
+		u64(64))
+	src.dense_tensors['decoder.conv_in.weight'] = make_split_test_buf('decoder.conv_in.weight',
+		u64(64))
+	bb, te, _ := split_single_file_gpu_weights(mut src)
+	has_bundled_te := 'clip_l.text_model.embeddings.token_embedding.weight' in bb.dense_tensors
+	use_bundled_te := !multi_has_weights(&te) && has_bundled_te
+	assert !has_bundled_te
+	assert !use_bundled_te
+	assert resolve_clip_l_prefix('', &te, use_bundled_te) == 'clip_l'
+}

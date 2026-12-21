@@ -1,4 +1,5 @@
 #include "gdn_common.cuh"
+#include "../common/es_pdl.cuh"
 
 namespace {
 
@@ -20,6 +21,7 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
     int32_t dk,
     int32_t rank)
 {
+    es_internal::es_pdl_wait();
     __shared__ float sh_warp[UNW_TRACK_WARPS][4];
 
     const int h = blockIdx.x;
@@ -28,8 +30,6 @@ __global__ void gdn_unwrite_track_delta_f16_kernel(
     const int lane = i & 31;
     const int warp_id = i >> 5;
     const bool active = (i < dk);
-
-    gdn_pdl_wait();
 
     const float ki = active ? __half2float(k_f16[(int64_t)kg * dk + i]) : 0.0f;
     float* u_head = u_buf_f32 + (int64_t)h * dk * rank;
@@ -95,14 +95,13 @@ __global__ void gdn_unwrite_apply_f16_kernel(
     int32_t dv,
     int32_t rank)
 {
+    es_internal::es_pdl_wait();
     __shared__ float sh_u[UNW_APPLY_K_TILE][UNW_APPLY_R_TILE];
 
     const int h = blockIdx.x;
     const int i_base = blockIdx.y * UNW_APPLY_K_TILE;
     const int j = threadIdx.x;
     const bool j_active = (j < dv);
-
-    gdn_pdl_wait();
 
     const float* u_head = u_buf_f32 + (int64_t)h * dk * rank;
     const float* v_head = v_buf_f32 + (int64_t)h * dv * rank;

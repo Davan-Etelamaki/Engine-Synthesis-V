@@ -40,6 +40,21 @@ pub fn (p &SideLanePreemptor) is_owner_borrowed(owner_job_id int) bool {
 	return p.active_lease.active && p.active_lease.owner_job_id == owner_job_id
 }
 
+pub fn (p &SideLanePreemptor) is_slot_borrowed(slot_id int) bool {
+	return slot_id >= 0 && p.active_lease.active && p.active_lease.borrowed_slot == slot_id
+}
+
+// release_owner_exit clears an active borrow lease when the owner job exits
+// (cancel/preempt/fault/finish) so the side-lane lease never wedges permanently.
+pub fn (mut p SideLanePreemptor) release_owner_exit(owner_job_id int) ?BorrowedSlotLease {
+	if !p.active_lease.active || p.active_lease.owner_job_id != owner_job_id {
+		return none
+	}
+	released := p.active_lease
+	p.active_lease = BorrowedSlotLease{}
+	return released
+}
+
 pub fn (mut p SideLanePreemptor) borrow_slot(mut owner_job Job, borrower_job_id int, utility_prompt int, utility_max_new int) !BorrowedSlotLease {
 	if p.active_lease.active {
 		p.rejects_total++
@@ -90,4 +105,115 @@ pub fn (mut p SideLanePreemptor) restore_slot(mut owner_job Job) !BorrowedSlotLe
 	p.active_lease = BorrowedSlotLease{}
 	p.restores_total++
 	return restored
+}
+
+pub fn (mut s Scheduler) ensure_resident_gdn_slot(job_idx int, protected_ids []int) !int {
+	if job_idx < 0 || job_idx >= s.jobs.len {
+		return error('invalid job index ${job_idx}')
+	}
+	if s.jobs[job_idx].gdn_slot >= 0
+		&& (!s.gdn_mgr.bounded_resident
+		|| (s.jobs[job_idx].gdn_slot > 0
+		&& (s.gdn_mgr.resident_cap <= 0 || s.jobs[job_idx].gdn_slot < s.gdn_mgr.resident_cap))) {
+		s.jobs[job_idx].last_active_step = s.step_counter
+		return s.jobs[job_idx].gdn_slot
+	}
+	sid := s.gdn_mgr.alloc_slot_bounded() or {
+		mut victim_idx := -1
+		mut oldest_step := u64(0)
+		for i := 0; i < s.jobs.len; i++ {
+			if i == job_idx {
+				continue
+			}
+			v := s.jobs[i]
+			if v.finished || v.cancelled || v.faulted {
+				continue
+			}
+			if v.gdn_slot < 0 || (s.gdn_mgr.bounded_resident && v.gdn_slot == 0) {
+				continue
+			}
+			if v.id in protected_ids || s.side_lane.is_owner_borrowed(v.id) {
+				continue
+			}
+			if victim_idx < 0 || v.last_active_step < oldest_step {
+				victim_idx = i
+				oldest_step = v.last_active_step
+			}
+		}
+		if victim_idx < 0 {
+			return error('no swappable resident gdn slot available')
+		}
+		if snap_fn := s.on_snapshot_milestone {
+			ckpt_id := s.next_ckpt_id
+			s.next_ckpt_id++
+			mut slab := s.gdn_milestones.alloc_slot(ckpt_id, s.jobs[victim_idx].seq_len, []i64{}, 0) or {
+				return err
+			}
+			hist, plen := snap_fn(s.jobs[victim_idx].gdn_slot, slab.gdn_ptr, slab.ple_ptr) or {
+				s.gdn_milestones.evict_slot(ckpt_id)
+				return err
+			}
+			slab.slot_id_hist = hist
+			slab.photon_coarse_len = plen
+			if s.jobs[victim_idx].swap_ckpt_id >= 0 {
+				s.gdn_milestones.evict_slot(s.jobs[victim_idx].swap_ckpt_id)
+			}
+			s.jobs[victim_idx].swap_ckpt_id = ckpt_id
+		} else if s.jobs[victim_idx].seq_len > 0 {
+			return error('cannot evict resident gdn_slot=${s.jobs[victim_idx].gdn_slot} of active job=${s.jobs[victim_idx].id} (seq_len=${s.jobs[victim_idx].seq_len}) without on_snapshot_milestone')
+		}
+		s.gdn_mgr.free_slot(s.jobs[victim_idx].gdn_slot) or {}
+		s.jobs[victim_idx].gdn_slot = -1
+		s.gdn_mgr.alloc_slot_bounded()!
+	}
+	if s.jobs[job_idx].swap_ckpt_id >= 0 {
+		ckpt_id := s.jobs[job_idx].swap_ckpt_id
+		if rest_fn := s.on_restore_milestone {
+			if slab := s.gdn_milestones.get_slot_pinned(ckpt_id) {
+				defer {
+					s.gdn_milestones.unpin_slot(ckpt_id)
+				}
+				rest_fn(sid, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist, slab.photon_coarse_len) or {
+					s.gdn_mgr.free_slot(sid) or {}
+					return err
+				}
+			} else {
+				s.gdn_mgr.free_slot(sid) or {}
+				return error('ensure_resident_gdn_slot: missing milestone ckpt_id=${ckpt_id} for job=${s.jobs[job_idx].id}')
+			}
+		} else {
+			s.gdn_mgr.free_slot(sid) or {}
+			return error('ensure_resident_gdn_slot: cannot restore swap_ckpt_id=${ckpt_id} for job=${s.jobs[job_idx].id} without on_restore_milestone')
+		}
+		s.gdn_milestones.evict_slot(ckpt_id)
+		s.jobs[job_idx].swap_ckpt_id = -1
+	}
+	s.jobs[job_idx].gdn_slot = sid
+	s.jobs[job_idx].last_active_step = s.step_counter
+	return sid
+}
+
+fn (mut s Scheduler) borrow_side_lane_slot(borrower_job_id int, utility_prompt int, utility_max_new int) !BorrowedSlotLease {
+	for i := 0; i < s.jobs.len; i++ {
+		if !s.jobs[i].finished && !s.jobs[i].cancelled && !s.jobs[i].faulted
+			&& s.jobs[i].gdn_slot >= 0 {
+			return s.side_lane.borrow_slot(mut s.jobs[i], borrower_job_id, utility_prompt,
+				utility_max_new)
+		}
+	}
+	s.side_lane.rejects_total++
+	return error('no active job available for side-lane slot borrow')
+}
+
+fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
+	if !s.side_lane.active_lease.active {
+		return error('no active side-lane borrow lease')
+	}
+	owner_id := s.side_lane.active_lease.owner_job_id
+	for i := 0; i < s.jobs.len; i++ {
+		if s.jobs[i].id == owner_id {
+			return s.side_lane.restore_slot(mut s.jobs[i])
+		}
+	}
+	return error('borrowed owner job ${owner_id} no longer present')
 }

@@ -1,6 +1,7 @@
 module multimodal
 
 import cuda
+import diffusion
 import encoding.binary
 import loader
 import sync
@@ -9,12 +10,13 @@ import sync
 
 pub struct VisionEncoder {
 pub:
-	model_dir  string
-	manifest   loader.ModelManifest
-	vidx       VisionTensorIndex
-	vcfg       VisionModelConfig
+	model_dir string
+	manifest  loader.ModelManifest
+	vidx      VisionTensorIndex
+	vcfg      VisionModelConfig
 pub mut:
 	gpu_stream    cuda.Stream
+	gpu_arena     VisionGpuArena
 	cache         MultimodalCache
 	encoder_cache VisionEncoderCache = new_vision_encoder_cache(64, 512 * 1024 * 1024)
 	gpu_mu        &sync.Mutex        = sync.new_mutex()
@@ -22,14 +24,26 @@ pub mut:
 
 pub fn new_vision_encoder(model_dir string, manifest loader.ModelManifest, vidx VisionTensorIndex, fallback_out_hidden int, cache_mb int) VisionEncoder {
 	mut vcfg := load_vision_model_config(model_dir, fallback_out_hidden)
-	if vidx.find_tensor('model.visual.patch_embed.proj.weight') != none
+	if vidx.find_tensor('vision_encoder.patch_conv.weight') != none {
+		if !vcfg.is_pixtral {
+			apply_pixtral_defaults(mut vcfg)
+			vcfg.add_pre_mm_projector_layer_norm = vidx.find_tensor('pre_mm_projector_norm.weight') != none
+			vcfg.projector_gelu_tanh = true
+		}
+		vcfg.is_pixtral = true
+		vcfg.key_prefix = 'vision_encoder'
+	} else if vidx.find_tensor('model.visual.patch_embed.proj.weight') != none
 		|| vidx.find_tensor('model.visual.pos_embed.weight') != none {
 		vcfg.key_prefix = 'model.visual'
 	} else if vidx.find_tensor('visual.patch_embed.proj.weight') != none
 		|| vidx.find_tensor('visual.pos_embed.weight') != none {
 		vcfg.key_prefix = 'visual'
 	}
-	enc_cache_bytes := if cache_mb > 0 { u64(cache_mb) * 1024 * 1024 } else { u64(512) * 1024 * 1024 }
+	enc_cache_bytes := if cache_mb > 0 {
+		u64(cache_mb) * 1024 * 1024
+	} else {
+		u64(512) * 1024 * 1024
+	}
 	return VisionEncoder{
 		model_dir:     model_dir
 		manifest:      manifest
@@ -47,6 +61,7 @@ pub fn new_vision_encoder(model_dir string, manifest loader.ModelManifest, vidx 
 }
 
 pub fn (mut ve VisionEncoder) close() {
+	ve.gpu_arena.free_all(ve.gpu_stream)
 	if ve.gpu_stream != unsafe { nil } {
 		cuda.stream_destroy(ve.gpu_stream)
 		ve.gpu_stream = unsafe { nil }
@@ -180,6 +195,93 @@ fn (ve &VisionEncoder) load_dense_f16_into(name string, dst voidptr, cap u64, st
 	}
 }
 
+fn f32_to_bf16_bits_rn(v f32) u16 {
+	bits := unsafe { *(&u32(&v)) }
+	if (bits & 0x7F800000) == 0x7F800000 && (bits & 0x007FFFFF) != 0 {
+		return u16((bits >> 16) | 0x0040)
+	}
+	rounding_bias := u32(0x00007FFF) + ((bits >> 16) & u32(1))
+	return u16((bits + rounding_bias) >> 16)
+}
+
+fn (ve &VisionEncoder) load_dense_bf16_into(name string, dst voidptr, cap u64, stream cuda.Stream) ! {
+	loc := ve.find_loc(name) or { return error('vision tensor not found: ${name}') }
+	raw := loader.read_tensor_loc_bytes(loc)!
+	match loc.meta.dtype {
+		'BF16' {
+			if u64(raw.len) > cap {
+				return error('vision weight scratch overflow for ${name}: need ${raw.len}, cap ${cap}')
+			}
+			rc := cuda.memcpy_async(dst, raw.data, u64(raw.len), cuda.cuda_memcpy_host_to_device, stream)
+			if rc != 0 {
+				return error('H2D BF16 copy failed for ${name}: rc=${rc}')
+			}
+		}
+		'F16' {
+			if u64(raw.len) > cap {
+				return error('vision weight scratch overflow for ${name}: need ${raw.len}, cap ${cap}')
+			}
+			n := raw.len / 2
+			rc_c := cuda.memcpy_async(dst, raw.data, u64(raw.len), cuda.cuda_memcpy_host_to_device, stream)
+			if rc_c != 0 {
+				return error('H2D F16 copy failed for ${name}: rc=${rc_c}')
+			}
+			rc_k := cuda.vision_f16_to_bf16(dst, dst, n, stream)
+			if rc_k != 0 {
+				return error('vision_f16_to_bf16 failed for ${name}: rc=${rc_k}')
+			}
+		}
+		'F32' {
+			n := raw.len / 4
+			bytes := u64(n) * 2
+			if bytes > cap {
+				return error('vision weight scratch overflow for ${name}: need ${bytes}, cap ${cap}')
+			}
+			mut h_bf16 := []u16{len: n}
+			for i := 0; i < n; i++ {
+				bits := binary.little_endian_u32(raw[i * 4..i * 4 + 4])
+				v := unsafe { *(&f32(&bits)) }
+				h_bf16[i] = f32_to_bf16_bits_rn(v)
+			}
+			rc := cuda.memcpy_async(dst, h_bf16.data, bytes, cuda.cuda_memcpy_host_to_device, stream)
+			if rc != 0 {
+				return error('H2D F32->BF16 copy failed for ${name}: rc=${rc}')
+			}
+		}
+		else {
+			return error('unsupported vision weight dtype ${loc.meta.dtype} for ${name}')
+		}
+	}
+}
+
+fn (ve &VisionEncoder) load_optional_bf16_into(name string, dst voidptr, cap u64, stream cuda.Stream) !bool {
+	if _ := ve.find_loc(name) {
+		ve.load_dense_bf16_into(name, dst, cap, stream)!
+		return true
+	}
+	return false
+}
+
+fn (ve &VisionEncoder) run_vision_linear_bf16_gpu(base_name string, x_dev voidptr, y_dev voidptr, rows int, k_dim int, n_dim int, mut ws VisionWeightScratch, stream cuda.Stream) ! {
+	q := ve.manifest.resolve_quant_tensor(base_name) or {
+		return error('vision linear weight not found: ${base_name}')
+	}
+	if q.fmt == .exl3 {
+		return error('EXL3 quantized linear unsupported in native BF16 vision path for ${base_name}')
+	}
+	ve.load_dense_bf16_into('${base_name}.weight', ws.w_buf, ws.w_cap, stream)!
+	rc := cuda.gemv_dense(x_dev, ws.w_buf, y_dev, i32(rows), i32(k_dim), i32(n_dim), 1, stream)
+	if rc != 0 {
+		return error('gemv_dense(bf16) failed for ${base_name} (${rows}x${k_dim}->${n_dim}): rc=${rc}')
+	}
+	if ve.load_optional_bf16_into('${base_name}.bias', ws.aux1, ws.aux1_cap, stream)! {
+		rc_b := cuda.vision_add_bias_bf16(y_dev, ws.aux1, rows, n_dim, stream)
+		if rc_b != 0 {
+			return error('vision_add_bias_bf16 failed for ${base_name}: rc=${rc_b}')
+		}
+	}
+}
+
 fn (ve &VisionEncoder) load_optional_f16_into(name string, dst voidptr, cap u64, stream cuda.Stream) !bool {
 	if _ := ve.find_loc(name) {
 		ve.load_dense_f16_into(name, dst, cap, stream)!
@@ -223,13 +325,19 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 			x_pad_bytes := u64(rows) * u64(k_pad) * 2
 			if ws.pad_x == unsafe { nil } || ws.pad_x_cap < x_pad_bytes {
 				if ws.pad_x != unsafe { nil } {
-					_ = cuda.stream_synchronize(stream)
+					rc_sx := cuda.stream_synchronize(stream)
+					if rc_sx != 0 {
+						return error('stream_synchronize before free(pad_x) failed for ${base_name}: rc=${rc_sx}')
+					}
 					cuda.free_device(ws.pad_x)
 				}
 				ws.pad_x = cuda.malloc_device(x_pad_bytes)!
 				ws.pad_x_cap = x_pad_bytes
 			}
-			_ = cuda.memset_async(ws.pad_x, 0, x_pad_bytes, stream)
+			rc_ms := cuda.memset_async(ws.pad_x, 0, x_pad_bytes, stream)
+			if rc_ms != 0 {
+				return error('memset_async(pad_x) failed for ${base_name}: rc=${rc_ms}')
+			}
 			rc_px := cuda.memcpy_2d_async(ws.pad_x, u64(k_pad) * 2, x_dev, u64(k_dim) * 2, u64(k_dim) * 2, u64(rows), cuda.cuda_memcpy_device_to_device, stream)
 			if rc_px != 0 {
 				return error('memcpy_2d_async(pad_x) failed for ${base_name}: rc=${rc_px}')
@@ -243,7 +351,10 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 			y_pad_bytes := u64(rows) * u64(n_pad) * 2
 			if ws.pad_y == unsafe { nil } || ws.pad_y_cap < y_pad_bytes {
 				if ws.pad_y != unsafe { nil } {
-					_ = cuda.stream_synchronize(stream)
+					rc_sy := cuda.stream_synchronize(stream)
+					if rc_sy != 0 {
+						return error('stream_synchronize before free(pad_y) failed for ${base_name}: rc=${rc_sy}')
+					}
 					cuda.free_device(ws.pad_y)
 				}
 				ws.pad_y = cuda.malloc_device(y_pad_bytes)!
@@ -256,14 +367,26 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 		recon_bytes := u64(k_pad) * u64(n_pad) * 2
 		if ws.w_recon == unsafe { nil } || ws.w_recon_cap < recon_bytes {
 			if ws.w_recon != unsafe { nil } {
-				_ = cuda.stream_synchronize(stream)
+				rc_sr := cuda.stream_synchronize(stream)
+				if rc_sr != 0 {
+					return error('stream_synchronize before free(w_recon) failed for ${base_name}: rc=${rc_sr}')
+				}
 				cuda.free_device(ws.w_recon)
 			}
 			ws.w_recon = cuda.malloc_device(recon_bytes)!
 			ws.w_recon_cap = recon_bytes
 		}
 
-		rc := cuda.gemv_exl3_had_f16_scratch(x_in, ws.w_buf, d_suh, d_svh, work_x_dev, ws.w_recon, y_out, i32(rows), i32(k_pad), i32(n_pad), i32(q.bits_per_weight), i32(q.codebook_id), stream)
+		desc := diffusion.Exl3LinearDesc{
+			name:            base_name
+			bits_per_weight: q.bits_per_weight
+			codebook_id:     q.codebook_id
+			in_features:     k_pad
+			out_features:    n_pad
+			has_suh:         d_suh != unsafe { nil }
+			has_svh:         d_svh != unsafe { nil }
+		}
+		rc := diffusion.exl3_linear_forward_f16_gpu(&desc, x_in, ws.w_buf, d_suh, d_svh, work_x_dev, ws.w_recon, y_out, rows, stream)
 		if rc != 0 {
 			return error('gemv_exl3_had_f16_scratch failed for ${base_name} (${rows}x${k_pad}->${n_pad}): rc=${rc}')
 		}
@@ -287,33 +410,6 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 			return error('vision_add_bias_f16 failed for ${base_name}: rc=${rc_b}')
 		}
 	}
-}
-
-fn (ve &VisionEncoder) build_image_span_meta(start_pos int, tok EncodedImageTokens) ImageSpanMeta {
-	return new_image_span_meta(start_pos, tok, ve.vcfg.attention_mode, ve.vcfg.bypass_prefix_cache)
-}
-
-pub fn (mut ve VisionEncoder) estimate_image_tokens(url string) !int {
-	if sha_hex := parse_content_sha256_ref(url) {
-		if cached := ve.cache.get_embeds_by_sha256(sha_hex) {
-			return cached.num_tokens + 2
-		}
-		return error('es-sha256:${sha_hex} not found in multimodal cache')
-	}
-	return estimate_image_tokens_from_url(url, ve.vcfg)
-}
-
-fn (mut ve VisionEncoder) plan_image_budget_leave_out(urls []string, max_images int, max_total_tokens int) !LeaveOutPlan {
-	mut entries := []ImageEvictionEntry{cap: urls.len}
-	for i, u in urls {
-		toks := ve.estimate_image_tokens(u)!
-		entries << ImageEvictionEntry{
-			index:      i
-			img_hash:   fnv1a_hash_bytes(u.bytes())
-			num_tokens: toks
-		}
-	}
-	return plan_leave_out_oldest_images(entries, max_images, max_total_tokens)
 }
 
 pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
@@ -343,35 +439,52 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 		return error('model has no vision tower tensors')
 	}
 
-	ve.gpu_mu.lock()
-	defer {
-		ve.gpu_mu.unlock()
-	}
-	stream := ve.gpu_stream
-	img := decode_image_bytes_with_stream(mime, raw, 0, 0, stream)!
+	// Decode and validate geometry outside ve.gpu_mu to avoid serializing CPU image work.
+	img := decode_image_bytes_with_stream(mime, raw, 0, 0, unsafe { nil })!
 	vcfg := ve.vcfg
-	ps := if vcfg.patch_size > 0 { vcfg.patch_size } else { 16 }
+	ps := vcfg.patch_size
 	tp := if vcfg.temporal_patch_size > 0 { vcfg.temporal_patch_size } else { 2 }
-	merge := if vcfg.spatial_merge_size > 0 { vcfg.spatial_merge_size } else { 2 }
+	merge := vcfg.spatial_merge_size
+	if ps <= 0 {
+		return error('invalid vision patch_size: ${ps}')
+	}
+	if merge <= 0 {
+		return error('invalid vision spatial_merge_size: ${merge}')
+	}
 	factor := ps * merge
 	eff_min, eff_max := effective_min_max_pixels(vcfg)
 	new_h, new_w := qwen2_smart_resize(img.height, img.width, factor, eff_min, eff_max)!
 	grid_t := 1
 	grid_h := new_h / ps
 	grid_w := new_w / ps
+	validate_vision_geometry(vcfg, grid_t, grid_h, grid_w)!
+	inv_std := validate_vision_inv_std(vcfg.image_std)!
 	patch_dim := 3 * tp * ps * ps
 	seq_len := grid_t * grid_h * grid_w
 
-	// Check content-hash VisionEncoderCache before launching the GPU vision tower.
-	content_key := vision_patch_content_hash(grid_h, grid_w, img.rgb)
+	// Check content-hash VisionEncoderCache before locking GPU or launching vision tower.
+	content_key := vision_patch_content_hash_with_config(grid_h, grid_w, img.rgb, vcfg)
 	if cached_enc := ve.encoder_cache.get(content_key) {
 		ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, cached_enc)
 		return cached_enc
 	}
 
-	d_patches := cuda.malloc_device(u64(seq_len) * u64(patch_dim) * 2)!
+	ve.gpu_mu.lock()
 	defer {
-		cuda.free_device(d_patches)
+		ve.gpu_mu.unlock()
+	}
+	stream := ve.gpu_stream
+	mut stream_synced := false
+	d_patches := ve.gpu_arena.ensure_patches(u64(seq_len) * u64(patch_dim) * 2, stream)!
+	defer {
+		if !stream_synced {
+			rc_sync_dp := cuda.stream_synchronize(stream)
+			if rc_sync_dp != 0 {
+				eprintln('[vision] WARN: stream_synchronize after vision error failed: rc=${rc_sync_dp}')
+			} else {
+				stream_synced = true
+			}
+		}
 	}
 
 	// Prefer fused GPU bicubic resize + normalize + spatial-merge patchify kernel.
@@ -381,17 +494,21 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 		d_rgb := cuda.malloc_device(u64(img.rgb.len)) or { unsafe { nil } }
 		if d_rgb != unsafe { nil } {
 			defer {
+				if !stream_synced {
+					rc_sync_rgb := cuda.stream_synchronize(stream)
+					if rc_sync_rgb != 0 {
+						eprintln('[vision] WARN: stream_synchronize before free(d_rgb) failed: rc=${rc_sync_rgb}')
+					} else {
+						stream_synced = true
+					}
+				}
 				cuda.free_device(d_rgb)
 			}
 			if cuda.memcpy_async(d_rgb, img.rgb.data, u64(img.rgb.len), cuda.cuda_memcpy_host_to_device, stream) == 0 {
-				inv_std0 := if vcfg.image_std[0] != 0.0 { f32(1.0) / vcfg.image_std[0] } else { f32(2.0) }
-				inv_std1 := if vcfg.image_std[1] != 0.0 { f32(1.0) / vcfg.image_std[1] } else { f32(2.0) }
-				inv_std2 := if vcfg.image_std[2] != 0.0 { f32(1.0) / vcfg.image_std[2] } else { f32(2.0) }
-				rc_rp := cuda.vision_resize_norm_patchify_f16(
-					d_patches, unsafe { &u8(d_rgb) }, img.height, img.width, new_h, new_w,
+				rc_rp := cuda.vision_resize_norm_patchify_f16(d_patches, unsafe { &u8(d_rgb) }, img.height, img.width, new_h, new_w,
 					ps, merge, tp,
 					vcfg.image_mean[0], vcfg.image_mean[1], vcfg.image_mean[2],
-					inv_std0, inv_std1, inv_std2, stream)
+					inv_std[0], inv_std[1], inv_std[2], stream)
 				if rc_rp == 0 {
 					gpu_patchified = true
 				}
@@ -400,7 +517,7 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	}
 	if !gpu_patchified {
 		patches_f16, _, _, _ := preprocess_qwen3_vl_image(img, vcfg)!
-		patch_content_key = vision_patch_f16_content_hash(grid_h, grid_w, patches_f16)
+		patch_content_key = vision_patch_f16_content_hash_with_config(grid_h, grid_w, patches_f16, vcfg)
 		if cached_enc := ve.encoder_cache.get(patch_content_key) {
 			ve.cache.insert_embeds_with_sha256(img_hash, sha_hex, cached_enc)
 			return cached_enc
@@ -411,6 +528,7 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	}
 
 	result := ve.encode_device_patches_gpu(d_patches, grid_t, grid_h, grid_w, img_hash, stream)!
+	stream_synced = true
 	ve.encoder_cache.put(content_key, result)
 	if patch_content_key != content_key {
 		ve.encoder_cache.put(patch_content_key, result)
@@ -419,45 +537,7 @@ pub fn (mut ve VisionEncoder) encode_image_gpu(url string) !EncodedImageTokens {
 	return result
 }
 
-// encode_patches_cached resolves preprocessed FP16 patches through VisionEncoderCache
-// keyed by (grid_h, grid_w, patch_bytes). When req_id != 0, pins num_tokens rows for
-// chunked-prefill reuse until consumed or released.
-fn (mut ve VisionEncoder) encode_patches_cached(grid_h int, grid_w int, patches_f16 []u16, req_id u64) !EncodedImageTokens {
-	key := vision_patch_f16_content_hash(grid_h, grid_w, patches_f16)
-	if cached := ve.encoder_cache.get(key) {
-		if req_id != 0 {
-			ve.encoder_cache.pin_rows(key, req_id, cached.num_tokens)
-		}
-		return cached
-	}
-	if !cuda.is_cuda_enabled() {
-		return error('VisionEncoder.encode_patches_cached requires CUDA build on cache miss')
-	}
-	if !ve.vidx.has_vision() {
-		return error('model has no vision tower tensors')
-	}
-	ve.gpu_mu.lock()
-	defer {
-		ve.gpu_mu.unlock()
-	}
-	stream := ve.gpu_stream
-	d_patches := cuda.malloc_device(u64(patches_f16.len) * 2)!
-	defer {
-		cuda.free_device(d_patches)
-	}
-	if cuda.memcpy_async(d_patches, patches_f16.data, u64(patches_f16.len) * 2,
-		cuda.cuda_memcpy_host_to_device, stream) != 0 {
-		return error('H2D copy failed for cached vision patches')
-	}
-	result := ve.encode_device_patches_gpu(d_patches, 1, grid_h, grid_w, key, stream)!
-	ve.encoder_cache.put(key, result)
-	if req_id != 0 {
-		ve.encoder_cache.pin_rows(key, req_id, result.num_tokens)
-	}
-	return result
-}
-
-fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t int, grid_h int, grid_w int, img_hash u64, stream cuda.Stream) !EncodedImageTokens {
+fn (mut ve VisionEncoder) encode_pixtral_patches_gpu(d_patches voidptr, grid_t int, grid_h int, grid_w int, img_hash u64, stream cuda.Stream) !EncodedImageTokens {
 	vcfg := ve.vcfg
 	pfx := vcfg.key_prefix
 	seq_len := grid_t * grid_h * grid_w
@@ -466,6 +546,258 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 	num_heads := vcfg.num_heads
 	head_dim := vcfg.head_dim
 	merge := vcfg.spatial_merge_size
+	validate_vision_geometry(vcfg, grid_t, grid_h, grid_w)!
+	merge_sq := merge * merge
+	num_tokens := seq_len / merge_sq
+	merge_hidden := h_dim * merge_sq
+	mut out_h := vcfg.out_hidden_size
+	mut adapter_dim := out_h
+	if q := ve.manifest.resolve_quant_tensor('vision_language_adapter.w_in') {
+		if q.weight.meta.shape.len >= 2 {
+			out_dim := if q.fmt == .exl3 {
+				int(q.weight.meta.shape[1]) * 16
+			} else {
+				int(q.weight.meta.shape[0])
+			}
+			if out_dim > 0 {
+				adapter_dim = out_dim
+			}
+		}
+	}
+	if q := ve.manifest.resolve_quant_tensor('vision_language_adapter.w_out') {
+		if q.weight.meta.shape.len >= 2 {
+			out_dim := if q.fmt == .exl3 {
+				int(q.weight.meta.shape[1]) * 16
+			} else {
+				int(q.weight.meta.shape[0])
+			}
+			if out_dim > 0 {
+				out_h = out_dim
+			}
+		}
+	}
+	patch_dim := 3 * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size
+	inv_freq_f32 := pixtral_position_embedding_grid_2d(grid_t, grid_h, grid_w, head_dim, merge, vcfg.rope_theta)
+
+	mut max_work_dim := h_dim
+	if inter_dim > max_work_dim {
+		max_work_dim = inter_dim
+	}
+	if merge_hidden > max_work_dim {
+		max_work_dim = merge_hidden
+	}
+	if patch_dim > max_work_dim {
+		max_work_dim = patch_dim
+	}
+	if adapter_dim > max_work_dim {
+		max_work_dim = adapter_dim
+	}
+	max_work_dim = ((max_work_dim + 127) / 128) * 128
+
+	d_hidden := ve.gpu_arena.d_hidden.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'pix.d_hidden')!
+	d_norm := ve.gpu_arena.d_norm.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'pix.d_norm')!
+	d_q := ve.gpu_arena.d_q.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'pix.d_q')!
+	d_k := ve.gpu_arena.d_k.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'pix.d_k')!
+	d_v := ve.gpu_arena.d_v.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'pix.d_v')!
+	d_attn_out := ve.gpu_arena.d_attn_out.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'pix.d_attn_out')!
+	d_proj_out := ve.gpu_arena.d_proj_out.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'pix.d_proj_out')!
+	mlp_elems := if u64(seq_len) * u64(inter_dim) > u64(num_tokens) * u64(adapter_dim) {
+		u64(seq_len) * u64(inter_dim)
+	} else {
+		u64(num_tokens) * u64(adapter_dim)
+	}
+	d_mlp_gate := ve.gpu_arena.d_mlp_gate.ensure(mlp_elems * 2, stream, 'pix.d_mlp_gate')!
+	d_mlp_up := ve.gpu_arena.d_mlp_up.ensure(u64(seq_len) * u64(inter_dim) * 2, stream, 'pix.d_mlp_up')!
+	d_mlp_act := ve.gpu_arena.d_mlp_act.ensure(mlp_elems * 2, stream, 'pix.d_mlp_act')!
+	_ = ve.gpu_arena.d_work_x.ensure(u64(seq_len) * u64(max_work_dim) * 2, stream, 'pix.d_work_x')!
+	d_inv_freq := ve.gpu_arena.d_inv_freq.ensure(u64(inv_freq_f32.len) * 4, stream, 'pix.d_inv_freq')!
+	d_merger_out := ve.gpu_arena.d_merger_out.ensure(u64(num_tokens) * u64(out_h) * 2, stream, 'pix.d_merger_out')!
+	d_merger_f16 := ve.gpu_arena.d_merger_f16.ensure(u64(num_tokens) * u64(out_h) * 2, stream, 'pix.d_merger_f16')!
+	d_patches_bf16 := ve.gpu_arena.d_patches_bf16.ensure(u64(seq_len) * u64(patch_dim) * 2, stream, 'pix.d_patches_bf16')!
+
+	mut max_w_bytes := u64(merge_hidden) * u64(h_dim) * 2
+	cand_w := [
+		u64(inter_dim) * u64(h_dim) * 2,
+		u64(patch_dim) * u64(h_dim) * 2,
+		u64(adapter_dim) * u64(h_dim) * 2,
+		u64(adapter_dim) * u64(out_h) * 2,
+	]
+	for cw in cand_w {
+		if cw > max_w_bytes {
+			max_w_bytes = cw
+		}
+	}
+	for _, loc in ve.vidx.tensors {
+		if loc.meta.length > max_w_bytes {
+			max_w_bytes = loc.meta.length
+		}
+	}
+	mut max_vec_dim := max_work_dim
+	if out_h > max_vec_dim {
+		max_vec_dim = out_h
+	}
+	max_vec_bytes := u64(((max_vec_dim + 127) / 128) * 128) * 2
+
+	ve.gpu_arena.ensure_ws(max_w_bytes, max_vec_bytes, stream)!
+	mut ws := &ve.gpu_arena.ws
+	mut pix_synced := false
+	defer {
+		if !pix_synced {
+			rc_sd := cuda.stream_synchronize(stream)
+			if rc_sd != 0 {
+				eprintln('[vision] WARN: stream_synchronize before pixtral exit failed: rc=${rc_sd}')
+			}
+		}
+	}
+
+	if cuda.memcpy_async(d_inv_freq, inv_freq_f32.data, u64(inv_freq_f32.len) * 4, cuda.cuda_memcpy_host_to_device, stream) != 0 {
+		return error('H2D copy failed for pixtral inv_freq')
+	}
+
+	// 0. Upcast normalized FP16 input patches to native BF16 out-of-place.
+	rc_p2bf := cuda.vision_f16_to_bf16(d_patches_bf16, d_patches, seq_len * patch_dim, stream)
+	if rc_p2bf != 0 {
+		return error('vision_f16_to_bf16 failed for pixtral patches: rc=${rc_p2bf}')
+	}
+
+	// 1. patch_conv: [seq_len, 588] -> [seq_len, 2048] (native BF16, no pos_embed)
+	ve.run_vision_linear_bf16_gpu('${pfx}.patch_conv', d_patches_bf16, d_hidden, seq_len, patch_dim, h_dim, mut ws, stream)!
+
+	// 2. ln_pre (BF16 RMSNorm, unit_offset=2 uses raw BF16 weight without +1 shift)
+	ve.load_dense_bf16_into('${pfx}.ln_pre.weight', ws.aux1, ws.aux1_cap, stream)!
+	rc_lnp := cuda.rmsnorm_f16(d_hidden, ws.aux1, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
+	if rc_lnp != 0 {
+		return error('${pfx}.ln_pre(bf16) failed: rc=${rc_lnp}')
+	}
+	rc_cp_pre := cuda.memcpy_async(d_hidden, d_norm, u64(seq_len) * u64(h_dim) * 2, cuda.cuda_memcpy_device_to_device, stream)
+	if rc_cp_pre != 0 {
+		return error('D2D copy after ${pfx}.ln_pre failed: rc=${rc_cp_pre}')
+	}
+
+	// 3. Transformer layers in native BF16 (RMSNorm + wq/wk/wv + 2D RoPE + bidirectional SDPA + wo + SwiGLU FFN)
+	for layer := 0; layer < vcfg.depth; layer++ {
+		blk := '${pfx}.transformer.layers.${layer}'
+
+		ve.load_dense_bf16_into('${blk}.attention_norm.weight', ws.aux1, ws.aux1_cap, stream)!
+		rc_an := cuda.rmsnorm_f16(d_hidden, ws.aux1, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
+		if rc_an != 0 {
+			return error('${blk}.attention_norm(bf16) failed: rc=${rc_an}')
+		}
+
+		ve.run_vision_linear_bf16_gpu('${blk}.attention.wq', d_norm, d_q, seq_len, h_dim, h_dim, mut ws, stream)!
+		ve.run_vision_linear_bf16_gpu('${blk}.attention.wk', d_norm, d_k, seq_len, h_dim, h_dim, mut ws, stream)!
+		ve.run_vision_linear_bf16_gpu('${blk}.attention.wv', d_norm, d_v, seq_len, h_dim, h_dim, mut ws, stream)!
+
+		rc_rp := cuda.vision_rope_2d_interleaved_bf16(d_q, d_k, d_inv_freq, seq_len, num_heads, head_dim, stream)
+		if rc_rp != 0 {
+			return error('${blk}.attention.rope_2d_interleaved_bf16 failed: rc=${rc_rp}')
+		}
+		rc_sd := cuda.vision_sdpa_bf16(d_attn_out, d_q, d_k, d_v, seq_len, num_heads, head_dim, stream)
+		if rc_sd != 0 {
+			return error('${blk}.attention.sdpa_bf16 failed: rc=${rc_sd}')
+		}
+
+		ve.run_vision_linear_bf16_gpu('${blk}.attention.wo', d_attn_out, d_proj_out, seq_len, h_dim, h_dim, mut ws, stream)!
+		rc_r1 := cuda.dflash2_residual_add_bf16(d_hidden, d_proj_out, i32(seq_len * h_dim), stream)
+		if rc_r1 != 0 {
+			return error('${blk}.attention.residual(bf16) failed: rc=${rc_r1}')
+		}
+
+		ve.load_dense_bf16_into('${blk}.ffn_norm.weight', ws.aux1, ws.aux1_cap, stream)!
+		rc_fn := cuda.rmsnorm_f16(d_hidden, ws.aux1, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
+		if rc_fn != 0 {
+			return error('${blk}.ffn_norm(bf16) failed: rc=${rc_fn}')
+		}
+
+		ve.run_vision_linear_bf16_gpu('${blk}.feed_forward.w1', d_norm, d_mlp_gate, seq_len, h_dim, inter_dim, mut ws, stream)!
+		ve.run_vision_linear_bf16_gpu('${blk}.feed_forward.w3', d_norm, d_mlp_up, seq_len, h_dim, inter_dim, mut ws, stream)!
+		rc_sw := cuda.dflash2_swiglu_bf16(d_mlp_gate, d_mlp_up, d_mlp_act, i32(seq_len), i32(inter_dim), stream)
+		if rc_sw != 0 {
+			return error('${blk}.feed_forward.swiglu(bf16) failed: rc=${rc_sw}')
+		}
+		ve.run_vision_linear_bf16_gpu('${blk}.feed_forward.w2', d_mlp_act, d_proj_out, seq_len, inter_dim, h_dim, mut ws, stream)!
+		rc_r2 := cuda.dflash2_residual_add_bf16(d_hidden, d_proj_out, i32(seq_len * h_dim), stream)
+		if rc_r2 != 0 {
+			return error('${blk}.feed_forward.residual(bf16) failed: rc=${rc_r2}')
+		}
+	}
+
+	// 4. Optional pre_mm_projector_norm -> patch_merger.merging_layer -> vision_language_adapter (w_in -> gelu_tanh -> w_out)
+	if vcfg.add_pre_mm_projector_layer_norm {
+		ve.load_dense_bf16_into('pre_mm_projector_norm.weight', ws.aux1, ws.aux1_cap, stream)!
+		rc_pmn := cuda.rmsnorm_f16(d_hidden, ws.aux1, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
+		if rc_pmn != 0 {
+			return error('pre_mm_projector_norm(bf16) failed: rc=${rc_pmn}')
+		}
+	} else {
+		rc_cp := cuda.memcpy_async(d_norm, d_hidden, u64(seq_len) * u64(h_dim) * 2, cuda.cuda_memcpy_device_to_device, stream)
+		if rc_cp != 0 {
+			return error('D2D copy before patch_merger failed: rc=${rc_cp}')
+		}
+	}
+
+	// d_norm is in [num_tokens, merge_sq, h_dim]; transpose each slice to [h_dim, merge_sq]
+	// (16-bit bitwise copy, BF16-safe). Reuse d_hidden (dead after pre_mm_projector_norm).
+	d_merged_t := d_hidden
+	rc_tm := cuda.vision_transpose_merge_f16(d_norm, d_merged_t, i32(num_tokens), i32(merge_sq), i32(h_dim), stream)
+	if rc_tm != 0 {
+		return error('patch_merger.transpose_merge failed: rc=${rc_tm}')
+	}
+	ve.run_vision_linear_bf16_gpu('patch_merger.merging_layer', d_merged_t, d_proj_out, num_tokens, merge_hidden, h_dim, mut ws, stream)!
+	ve.run_vision_linear_bf16_gpu('vision_language_adapter.w_in', d_proj_out, d_mlp_gate, num_tokens, h_dim, adapter_dim, mut ws, stream)!
+	rc_ga := cuda.vision_gelu_tanh_bf16(d_mlp_act, d_mlp_gate, num_tokens * adapter_dim, stream)
+	if rc_ga != 0 {
+		return error('vision_language_adapter.gelu_tanh_bf16 failed: rc=${rc_ga}')
+	}
+	ve.run_vision_linear_bf16_gpu('vision_language_adapter.w_out', d_mlp_act, d_merger_out, num_tokens, adapter_dim, out_h, mut ws, stream)!
+
+	// Cast only the final projected embeddings BF16 -> FP16 out-of-place before D2H copy.
+	rc_bf2f := cuda.vision_bf16_to_f16(d_merger_f16, d_merger_out, num_tokens * out_h, stream)
+	if rc_bf2f != 0 {
+		return error('vision_bf16_to_f16 failed for pixtral vision adapter output: rc=${rc_bf2f}')
+	}
+
+	mut embeds_f16 := []u16{len: num_tokens * out_h}
+	if cuda.memcpy_async(embeds_f16.data, d_merger_f16, u64(embeds_f16.len) * 2, cuda.cuda_memcpy_device_to_host, stream) != 0 {
+		return error('D2H copy failed for pixtral vision adapter output')
+	}
+	rc_sync := cuda.stream_synchronize(stream)
+	if rc_sync != 0 {
+		return error('stream_synchronize failed after pixtral vision tower: rc=${rc_sync}')
+	}
+	pix_synced = true
+
+	// Fail-fast finiteness guard before returning embeddings across the multimodal handoff.
+	for i, v in embeds_f16 {
+		if (v & 0x7C00) == 0x7C00 {
+			return error('pixtral vision encoder produced non-finite FP16 embedding at index ${i} (bits=0x${v.hex()})')
+		}
+	}
+
+	return EncodedImageTokens{
+		embeds_f16:  embeds_f16
+		num_tokens:  num_tokens
+		hidden_size: out_h
+		grid_t:      grid_t
+		grid_h:      grid_h
+		grid_w:      grid_w
+		img_hash:    img_hash
+	}
+}
+
+fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t int, grid_h int, grid_w int, img_hash u64, stream cuda.Stream) !EncodedImageTokens {
+	if ve.vcfg.is_pixtral {
+		return ve.encode_pixtral_patches_gpu(d_patches, grid_t, grid_h, grid_w, img_hash, stream)
+	}
+	vcfg := ve.vcfg
+	pfx := vcfg.key_prefix
+	seq_len := grid_t * grid_h * grid_w
+	h_dim := vcfg.hidden_size
+	inter_dim := vcfg.intermediate_size
+	num_heads := vcfg.num_heads
+	head_dim := vcfg.head_dim
+	merge := vcfg.spatial_merge_size
+	validate_vision_geometry(vcfg, grid_t, grid_h, grid_w)!
 	merge_sq := merge * merge
 	num_tokens := seq_len / merge_sq
 	merge_hidden := h_dim * merge_sq
@@ -490,61 +822,25 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 	// Round up to multiple of 128 for EXL3 FWHT-128 work_x
 	max_work_dim = ((max_work_dim + 127) / 128) * 128
 
-	d_hidden := cuda.malloc_device(u64(seq_len) * u64(h_dim) * 2)!
-	defer {
-		cuda.free_device(d_hidden)
-	}
-	d_norm := cuda.malloc_device(u64(seq_len) * u64(h_dim) * 2)!
-	defer {
-		cuda.free_device(d_norm)
-	}
-	d_qkv := cuda.malloc_device(u64(seq_len) * u64(3 * h_dim) * 2)!
-	defer {
-		cuda.free_device(d_qkv)
-	}
-	d_q := cuda.malloc_device(u64(seq_len) * u64(h_dim) * 2)!
-	defer {
-		cuda.free_device(d_q)
-	}
-	d_k := cuda.malloc_device(u64(seq_len) * u64(h_dim) * 2)!
-	defer {
-		cuda.free_device(d_k)
-	}
-	d_v := cuda.malloc_device(u64(seq_len) * u64(h_dim) * 2)!
-	defer {
-		cuda.free_device(d_v)
-	}
-	d_attn_out := cuda.malloc_device(u64(seq_len) * u64(h_dim) * 2)!
-	defer {
-		cuda.free_device(d_attn_out)
-	}
-	d_proj_out := cuda.malloc_device(u64(seq_len) * u64(h_dim) * 2)!
-	defer {
-		cuda.free_device(d_proj_out)
-	}
+	d_hidden := ve.gpu_arena.d_hidden.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'vit.d_hidden')!
+	d_norm := ve.gpu_arena.d_norm.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'vit.d_norm')!
+	d_qkv := ve.gpu_arena.d_qkv.ensure(u64(seq_len) * u64(3 * h_dim) * 2, stream, 'vit.d_qkv')!
+	d_q := ve.gpu_arena.d_q.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'vit.d_q')!
+	d_k := ve.gpu_arena.d_k.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'vit.d_k')!
+	d_v := ve.gpu_arena.d_v.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'vit.d_v')!
+	d_attn_out := ve.gpu_arena.d_attn_out.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'vit.d_attn_out')!
+	d_proj_out := ve.gpu_arena.d_proj_out.ensure(u64(seq_len) * u64(h_dim) * 2, stream, 'vit.d_proj_out')!
 	mlp_mid_elems := if u64(seq_len) * u64(inter_dim) > u64(num_tokens) * u64(merge_hidden) {
 		u64(seq_len) * u64(inter_dim)
 	} else {
 		u64(num_tokens) * u64(merge_hidden)
 	}
-	d_mlp_mid := cuda.malloc_device(mlp_mid_elems * 2)!
-	defer {
-		cuda.free_device(d_mlp_mid)
-	}
-	d_work_x := cuda.malloc_device(u64(seq_len) * u64(max_work_dim) * 2)!
-	defer {
-		cuda.free_device(d_work_x)
-	}
-	d_inv_freq := cuda.malloc_device(u64(inv_freq_f32.len) * 4)!
-	defer {
-		cuda.free_device(d_inv_freq)
-	}
-	d_merger_out := cuda.malloc_device(u64(num_tokens) * u64(out_h) * 2)!
-	defer {
-		cuda.free_device(d_merger_out)
-	}
+	d_mlp_mid := ve.gpu_arena.d_mlp_mid.ensure(mlp_mid_elems * 2, stream, 'vit.d_mlp_mid')!
+	d_work_x := ve.gpu_arena.d_work_x.ensure(u64(seq_len) * u64(max_work_dim) * 2, stream, 'vit.d_work_x')!
+	d_inv_freq := ve.gpu_arena.d_inv_freq.ensure(u64(inv_freq_f32.len) * 4, stream, 'vit.d_inv_freq')!
+	d_merger_out := ve.gpu_arena.d_merger_out.ensure(u64(num_tokens) * u64(out_h) * 2, stream, 'vit.d_merger_out')!
 
-	// Pre-allocate ONE reusable weight scratch buffer + aux norm/bias/scale buffers ONCE per encode call.
+	// Reuse persistent grow-only weight scratch buffer + aux norm/bias/scale buffers on VisionEncoder.
 	mut max_w_bytes := u64(merge_hidden) * u64(merge_hidden) * 2
 	cand_w := [
 		u64(inter_dim) * u64(h_dim) * 2,
@@ -571,16 +867,13 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 	}
 	max_vec_bytes := u64(((max_vec_dim + 127) / 128) * 128) * 2
 
-	mut ws := VisionWeightScratch{
-		w_buf:    cuda.malloc_device(max_w_bytes)!
-		w_cap:    max_w_bytes
-		aux1:     cuda.malloc_device(max_vec_bytes)!
-		aux1_cap: max_vec_bytes
-		aux2:     cuda.malloc_device(max_vec_bytes)!
-		aux2_cap: max_vec_bytes
-	}
+	ve.gpu_arena.ensure_ws(max_w_bytes, max_vec_bytes, stream)!
+	mut ws := &ve.gpu_arena.ws
 	defer {
-		ws.free_all()
+		rc_sync := cuda.stream_synchronize(stream)
+		if rc_sync != 0 {
+			eprintln('vision_encoder: stream_synchronize failed in encode_device_patches_gpu defer: rc=${rc_sync}')
+		}
 	}
 
 	// Upload 2D RoPE angles
@@ -669,10 +962,9 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 		// DeepStack intermediate visual feature tap (D2-09).
 		tap_idx := should_tap_deepstack_layer(vcfg, layer)
 		if tap_idx >= 0 {
-			ds_pfx := if ve.find_loc('${pfx}.deepstack_merger_list.${tap_idx}.norm.weight') != none {
-				'${pfx}.deepstack_merger_list.${tap_idx}'
-			} else {
-				'${pfx}.merger'
+			ds_pfx := '${pfx}.deepstack_merger_list.${tap_idx}'
+			if ve.find_loc('${ds_pfx}.norm.weight') == none {
+				return error('missing configured DeepStack tap weight: ${ds_pfx}.norm.weight (layer=${layer}, tap_idx=${tap_idx})')
 			}
 			ve.load_dense_f16_into('${ds_pfx}.norm.weight', ws.aux1, ws.aux1_cap, stream)!
 			has_ds_b := ve.load_optional_f16_into('${ds_pfx}.norm.bias', ws.aux2, ws.aux2_cap, stream)!
@@ -722,6 +1014,18 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 	if rc_sync != 0 {
 		return error('stream_synchronize failed after vision tower: rc=${rc_sync}')
 	}
+	for ei, bits in embeds_f16 {
+		if (bits & 0x7C00) == 0x7C00 {
+			return error('vision merger embeds_f16 contains non-finite FP16 value at index ${ei} (bits=0x${bits.hex()})')
+		}
+	}
+	for di, ds_buf in deepstack_features {
+		for ei, bits in ds_buf {
+			if (bits & 0x7C00) == 0x7C00 {
+				return error('vision deepstack_features[${di}] contains non-finite FP16 value at index ${ei} (bits=0x${bits.hex()})')
+			}
+		}
+	}
 
 	return EncodedImageTokens{
 		embeds_f16:         embeds_f16
@@ -738,6 +1042,22 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 
 // Packed multi-image ViT batching entry point using VitPackedInputLayout and VisionEncoderCache.
 pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, precision VitComputePrecision) ![]EncodedImageTokens {
+	// Honor VitComputePrecision explicitly instead of ignoring it.
+	match precision {
+		.fp8_e4m3 {
+			return error('unsupported: VisionEncoder precision fp8_e4m3 has no GPU ViT backend')
+		}
+		.bf16 {
+			if !ve.vcfg.is_pixtral {
+				return error('unsupported: VisionEncoder precision bf16 requires BF16 Pixtral vision tower')
+			}
+		}
+		.fp16 {
+			if ve.vcfg.is_pixtral {
+				return error('unsupported: VisionEncoder Pixtral vision tower runs native bf16, not fp16')
+			}
+		}
+	}
 	layout := build_vit_packed_layout(imgs, ve.vcfg, precision)!
 	out_h := ve.vcfg.out_hidden_size
 	mut slice_keys := []u64{len: layout.slices.len}
@@ -746,7 +1066,7 @@ pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, prec
 	for i, sl in layout.slices {
 		p_start := sl.patch_offset * layout.patch_dim
 		p_end := (sl.patch_offset + sl.patch_len) * layout.patch_dim
-		key := vision_patch_f16_content_hash(sl.grid_h, sl.grid_w, layout.packed_patches_f16[p_start..p_end])
+		key := vision_patch_f16_content_hash_with_config(sl.grid_h, sl.grid_w, layout.packed_patches_f16[p_start..p_end], ve.vcfg)
 		slice_keys[i] = key
 		if hit := ve.encoder_cache.get(key) {
 			cached_results[i] = hit
@@ -756,12 +1076,28 @@ pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, prec
 	}
 	if all_hits {
 		mut packed_embeds := []u16{cap: layout.total_merged_tokens * out_h}
+		mut resolved := []EncodedImageTokens{cap: layout.slices.len}
 		for item in cached_results {
 			if tok := item {
 				packed_embeds << tok.embeds_f16
+				resolved << tok
 			}
 		}
-		return slice_packed_output(layout, packed_embeds, out_h)
+		mut out := slice_packed_output(layout, packed_embeds, out_h)!
+		for i := 0; i < out.len && i < resolved.len; i++ {
+			out[i] = EncodedImageTokens{
+				embeds_f16:         out[i].embeds_f16
+				num_tokens:         out[i].num_tokens
+				hidden_size:        out[i].hidden_size
+				grid_t:             out[i].grid_t
+				grid_h:             out[i].grid_h
+				grid_w:             out[i].grid_w
+				img_hash:           out[i].img_hash
+				deepstack_layers:   resolved[i].deepstack_layers.clone()
+				deepstack_features: resolved[i].deepstack_features.clone()
+			}
+		}
+		return out
 	}
 	if !cuda.is_cuda_enabled() {
 		return error('VisionEncoder.encode_images_packed_gpu requires CUDA build')
@@ -774,18 +1110,24 @@ pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, prec
 		ve.gpu_mu.unlock()
 	}
 	stream := ve.gpu_stream
-	d_patches := cuda.malloc_device(u64(layout.packed_patches_f16.len) * 2)!
+	patch_bytes := u64(layout.packed_patches_f16.len) * 2
+	d_patches := ve.gpu_arena.ensure_patches(patch_bytes, stream)!
 	defer {
-		cuda.free_device(d_patches)
+		rc_sync := cuda.stream_synchronize(stream)
+		if rc_sync != 0 {
+			eprintln('vision_encoder: stream_synchronize failed in encode_images_packed_gpu defer: rc=${rc_sync}')
+		}
 	}
-	if cuda.memcpy_async(d_patches, layout.packed_patches_f16.data, u64(layout.packed_patches_f16.len) * 2,
+	if cuda.memcpy_async(d_patches, layout.packed_patches_f16.data, patch_bytes,
 		cuda.cuda_memcpy_host_to_device, stream) != 0 {
 		return error('H2D copy failed for packed vision patches')
 	}
 	mut packed_embeds := []u16{cap: layout.total_merged_tokens * out_h}
+	mut resolved := []EncodedImageTokens{cap: layout.slices.len}
 	for i, sl in layout.slices {
 		if hit := cached_results[i] {
 			packed_embeds << hit.embeds_f16
+			resolved << hit
 			continue
 		}
 		patch_byte_off := u64(sl.patch_offset) * u64(layout.patch_dim) * 2
@@ -793,7 +1135,21 @@ pub fn (mut ve VisionEncoder) encode_images_packed_gpu(imgs []DecodedImage, prec
 		tok := ve.encode_device_patches_gpu(d_slice, sl.grid_t, sl.grid_h, sl.grid_w, sl.img_hash, stream)!
 		ve.encoder_cache.put(slice_keys[i], tok)
 		packed_embeds << tok.embeds_f16
+		resolved << tok
 	}
-	return slice_packed_output(layout, packed_embeds, out_h)
+	mut out := slice_packed_output(layout, packed_embeds, out_h)!
+	for i := 0; i < out.len && i < resolved.len; i++ {
+		out[i] = EncodedImageTokens{
+			embeds_f16:         out[i].embeds_f16
+			num_tokens:         out[i].num_tokens
+			hidden_size:        out[i].hidden_size
+			grid_t:             out[i].grid_t
+			grid_h:             out[i].grid_h
+			grid_w:             out[i].grid_w
+			img_hash:           out[i].img_hash
+			deepstack_layers:   resolved[i].deepstack_layers.clone()
+			deepstack_features: resolved[i].deepstack_features.clone()
+		}
+	}
+	return out
 }
-

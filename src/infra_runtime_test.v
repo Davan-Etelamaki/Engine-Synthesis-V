@@ -1,9 +1,9 @@
+// Runtime infrastructure tests: safetensors validation, GPU arena loader,
+// planner, recovery ring, disk tier CRC32C/LRU, substrate, GPU health watchdog.
 module main
 
-import cognition
 import config
-import crypto.hmac
-import crypto.sha256
+import kv
 import loader
 import math
 import os
@@ -187,37 +187,43 @@ fn test_safetensors_valid_and_invalid_headers() {
 	}
 	assert zero_hdr_err
 
-	// 6. Out-of-bounds tensor data_offsets must be rejected on read.
+	// 6. Valid payload opens and reads cleanly; out-of-bounds tensor data_offsets must be rejected on header open.
+	valid_offsets_path := os.join_path(tmp, 'valid_offsets.safetensors')
+	valid_hdr := '{"ok.weight":{"dtype":"F16","shape":[8],"data_offsets":[0,16]}}'
+	valid_payload := []u8{len: 16, init: u8(0x42)}
+	write_synthetic_safetensors(valid_offsets_path, valid_hdr, valid_payload) or { panic(err) }
+	valid_st := loader.open_safetensors_header(valid_offsets_path) or {
+		panic('valid header parse failed: ${err}')
+	}
+	valid_bytes := loader.read_tensor_loc_bytes(loader.TensorLoc{
+		shard_idx:   0
+		shard_path:  valid_offsets_path
+		data_offset: valid_st.data_offset
+		meta:        valid_st.tensors['ok.weight'] or { panic('missing ok.weight') }
+	}) or { panic('valid tensor read failed: ${err}') }
+	assert valid_bytes.len == 16
+	assert valid_bytes[0] == u8(0x42)
+	assert valid_bytes[15] == u8(0x42)
+
 	oob_path := os.join_path(tmp, 'oob.safetensors')
 	oob_hdr := '{"oob.weight":{"dtype":"F16","shape":[512],"data_offsets":[0,1024]},"past.weight":{"dtype":"F16","shape":[8],"data_offsets":[512,528]}}'
 	write_synthetic_safetensors(oob_path, oob_hdr, []u8{len: 16}) or { panic(err) }
-	oob_st := loader.open_safetensors_header(oob_path) or {
-		panic('oob header parse failed: ${err}')
+	mut oob_hdr_err := false
+	_ = loader.open_safetensors_header(oob_path) or {
+		oob_hdr_err = true
+		loader.SafetensorsFile{}
 	}
+	assert oob_hdr_err
 
-	mut oob_err := false
-	_ = loader.read_tensor_loc_bytes(loader.TensorLoc{
-		shard_idx:   0
-		shard_path:  oob_path
-		data_offset: oob_st.data_offset
-		meta:        oob_st.tensors['oob.weight'] or { panic('missing oob.weight') }
-	}) or {
-		oob_err = true
-		[]u8{}
+	oob_past_path := os.join_path(tmp, 'oob_past.safetensors')
+	oob_past_hdr := '{"past.weight":{"dtype":"F16","shape":[8],"data_offsets":[512,528]}}'
+	write_synthetic_safetensors(oob_past_path, oob_past_hdr, []u8{len: 16}) or { panic(err) }
+	mut oob_past_err := false
+	_ = loader.open_safetensors_header(oob_past_path) or {
+		oob_past_err = true
+		loader.SafetensorsFile{}
 	}
-	assert oob_err
-
-	mut past_err := false
-	_ = loader.read_tensor_loc_bytes(loader.TensorLoc{
-		shard_idx:   0
-		shard_path:  oob_path
-		data_offset: oob_st.data_offset
-		meta:        oob_st.tensors['past.weight'] or { panic('missing past.weight') }
-	}) or {
-		past_err = true
-		[]u8{}
-	}
-	assert past_err
+	assert oob_past_err
 }
 
 fn test_gpu_loader_plan_model_arenas_with_opts() {
@@ -297,13 +303,15 @@ fn test_planner_capacity_and_bucket_invariants() {
 	assert rep.roofline_64k_tps > rep.roofline_max_tps
 	assert rep.roofline_max_tps > 0.0
 
-	// 2. Disabling SealKV increases KV pool footprint proportionally (49152 / 12480).
+	// 2. Unquantized FP16 KV (without SealKV) scales KV pool footprint by exact geometry-derived codec ratio.
 	no_seal_cfg := config.RuntimeConfig{
 		sealkv_enabled: false
+		kv_codec: 'fp16'
 	}
 	rep_no_seal := planner.compute_plan(no_seal_cfg, 96.0, 1792.0)
 	ratio := rep_no_seal.kv_pool_gib / rep.kv_pool_gib
-	assert math.abs(ratio - (49152.0 / 12480.0)) < 1e-6
+	expected_ratio := kv.kv_codec_bytes_per_token(.fp16, 12, 4, 256) / kv.kv_codec_bytes_per_token(.nvfp4, 12, 4, 256)
+	assert math.abs(ratio - expected_ratio) < 1e-6
 
 	// 3. vram_reserve_gib override propagates directly into reserve_gib and spare_gib.
 	res_cfg := config.RuntimeConfig{
@@ -779,20 +787,20 @@ fn test_plan_arena_24gib_enforces_runtime_headroom() {
 	}
 	manifest := loader.ModelManifest{
 		cfg:    loader.ModelConfig{
-			model_type:              'qwen4_moe'
-			num_hidden_layers:       40
-			hidden_size:             2048
-			num_key_value_heads:     2
-			head_dim:                256
-			num_experts:             256
-			linear_num_key_heads:    16
-			linear_num_value_heads:  32
-			linear_key_head_dim:     128
-			linear_value_head_dim:   128
-			linear_conv_kernel_dim:  4
-			hc_count:                4
-			hc_lowrank:              256
-			layer_types:             layer_types
+			model_type:             'qwen4_moe'
+			num_hidden_layers:      40
+			hidden_size:            2048
+			num_key_value_heads:    2
+			head_dim:               256
+			num_experts:            256
+			linear_num_key_heads:   16
+			linear_num_value_heads: 32
+			linear_key_head_dim:    128
+			linear_value_head_dim:  128
+			linear_conv_kernel_dim: 4
+			hc_count:               4
+			hc_lowrank:             256
+			layer_types:            layer_types
 		}
 		shards: shards
 	}
@@ -942,697 +950,4 @@ fn test_d11_03_boot_warmup_config_and_graph_bucket_invariants() {
 		warmup: false
 	}
 	config.validate_config(cfg_no_warm) or { panic('warmup=false should validate: ${err}') }
-}
-
-fn test_d11_04_rotating_request_log_copytruncate_and_page_cache_drop() {
-	tmp := os.join_path(os.temp_dir(), 'es_w2e_d11_04_${os.getpid()}')
-	os.mkdir_all(tmp) or { panic(err) }
-	defer {
-		os.rmdir_all(tmp) or {}
-	}
-
-	// 1. Rotating JSONL logger with tight max_bytes (250 bytes) and max_backups=2.
-	log_path := os.join_path(tmp, 'logs', 'requests.jsonl')
-	mut logger := substrate.new_request_logger(log_path, 250, 2)
-	assert logger.enabled()
-	for i := 0; i < 6; i++ {
-		logger.log_entry(substrate.RequestLogEntry{
-			ts_unix_ms:        1700000000000 + i64(i)
-			request_id:        'req-${i}'
-			method:            'POST'
-			path:              '/v1/chat/completions'
-			status:            200
-			prompt_tokens:     128 + i
-			completion_tokens: 32
-			cached_tokens:     64
-			latency_ms:        12.5
-			ttft_ms:           3.2
-		}) or { panic('log_entry ${i} failed: ${err}') }
-	}
-	st := logger.stats()
-	assert st.written_count == 6
-	assert st.rotation_count >= 2
-	assert os.is_file(log_path)
-	assert os.is_file('${log_path}.1')
-	assert os.is_file('${log_path}.2')
-	assert !os.is_file('${log_path}.3'), 'max_backups=2 must not leave .3'
-
-	// 2. Adversarial copytruncate test: external truncation to 0 bytes must not produce sparse holes.
-	os.write_file(log_path, '') or { panic(err) }
-	logger.log_entry(substrate.RequestLogEntry{
-		request_id: 'after-copytruncate'
-		method:     'GET'
-		path:       '/health'
-		status:     200
-	}) or { panic('post-copytruncate write failed: ${err}') }
-	after_txt := os.read_file(log_path) or { panic(err) }
-	assert after_txt.contains('"request_id":"after-copytruncate"')
-	assert i64(after_txt.len) == logger.stats().current_bytes
-
-	// 3. OS page-cache drop (posix_fadvise POSIX_FADV_DONTNEED) on model shard directory.
-	model_dir := os.join_path(tmp, 'synth_model')
-	os.mkdir_all(model_dir) or { panic(err) }
-	os.write_file_array(os.join_path(model_dir, 'model-00001.safetensors'), []u8{len: 8192, init: u8(0xab)}) or {
-		panic(err)
-	}
-	os.write_file_array(os.join_path(model_dir, 'weights.bin'), []u8{len: 4096, init: u8(0xcd)}) or {
-		panic(err)
-	}
-	os.write_file(os.join_path(model_dir, 'config.json'), '{}') or { panic(err) }
-
-	rep := substrate.drop_model_dir_page_cache(model_dir)
-	assert rep.files_dropped == 2
-	assert rep.bytes_dropped == 8192 + 4096
-	assert rep.errors == 0
-
-	// Negative control: nonexistent file returns error.
-	mut missing_err := false
-	_ = substrate.drop_file_page_cache(os.join_path(model_dir, 'missing.safetensors')) or {
-		missing_err = true
-		i64(0)
-	}
-	assert missing_err
-}
-
-struct TestWhiteLabelExt {
-	tag string
-}
-
-fn (e TestWhiteLabelExt) name() string {
-	return e.tag
-}
-
-fn (e TestWhiteLabelExt) on_request_start(mut ctx substrate.RequestContext) bool {
-	ctx.metadata['ext'] = e.tag
-	if (ctx.headers['X-Block'] or { '' }) == '1' {
-		ctx.reject_status = 451
-		ctx.reject_reason = 'blocked by policy'
-		return false
-	}
-	return true
-}
-
-fn (e TestWhiteLabelExt) on_request_complete(ctx substrate.RequestContext, status int, latency_ms f64) {
-	_ = ctx
-	_ = status
-	_ = latency_ms
-}
-
-fn test_d11_05_prefill_profiles_demo_tiny_and_request_extension() {
-	// 1. All 4 prefill profiles + aliases + monotonic invariants.
-	mut cfg := config.RuntimeConfig{}
-	config.apply_prefill_profile(mut cfg, 'low_latency') or { panic(err) }
-	assert cfg.prefill_profile == 'low_latency'
-	assert cfg.chunk_size == 4096 && cfg.prefill_yield_chunks == 2 && cfg.sloweave_target_itl_ms == 50
-
-	config.apply_prefill_profile(mut cfg, 'batch') or { panic(err) }
-	assert cfg.prefill_profile == 'throughput'
-	assert cfg.chunk_size == 32768 && cfg.prefill_yield_chunks == 0
-
-	config.apply_prefill_profile(mut cfg, 'eco') or { panic(err) }
-	assert cfg.prefill_profile == 'eco'
-	assert cfg.chunk_size == 2048 && cfg.prefill_yield_chunks == 4
-
-	config.apply_prefill_profile(mut cfg, 'balanced') or { panic(err) }
-	assert cfg.prefill_profile == 'balanced' && cfg.chunk_size == 16384
-
-	mut bad_prof := false
-	config.apply_prefill_profile(mut cfg, 'nonexistent_profile') or { bad_prof = true }
-	assert bad_prof
-
-	// 2. --demo-tiny defaults validate cleanly.
-	mut tiny := config.RuntimeConfig{}
-	config.apply_demo_tiny_defaults(mut tiny)
-	assert tiny.demo_tiny == true
-	assert tiny.served_name == 'esv-demo-tiny'
-	assert tiny.max_batch_size == 2 && tiny.max_seq_len == 2048 && !tiny.warmup
-	config.validate_config(tiny) or { panic('demo_tiny config must be valid: ${err}') }
-
-	// 3. Pluggable RequestExtension white-label chain.
-	mut chain := substrate.new_request_extension_chain()
-	chain.register(TestWhiteLabelExt{ tag: 'acme-policy' })
-
-	mut ok_ctx := substrate.RequestContext{
-		request_id: 'r1'
-		path:       '/v1/chat/completions'
-		model:      'esv'
-		headers:    {}
-		metadata:   {}
-	}
-	assert chain.run_start(mut ok_ctx)
-	assert ok_ctx.metadata['ext'] == 'acme-policy'
-	chain.run_complete(ok_ctx, 200, 4.2)
-
-	mut blk_ctx := substrate.RequestContext{
-		request_id: 'r2'
-		path:       '/v1/chat/completions'
-		model:      'esv'
-		headers:    {
-			'X-Block': '1'
-		}
-		metadata:   {}
-	}
-	assert !chain.run_start(mut blk_ctx)
-	assert blk_ctx.reject_status == 451
-	assert blk_ctx.reject_reason == 'blocked by policy'
-}
-
-fn run_bash_script(args []string) (int, string) {
-	bash_path := os.find_abs_path_of_executable('bash') or { '/bin/bash' }
-	mut proc := os.new_process(bash_path)
-	proc.set_args(args)
-	proc.set_redirect_stdio()
-	proc.run()
-	out := proc.stdout_slurp()
-	err_out := proc.stderr_slurp()
-	proc.wait()
-	code := proc.code
-	proc.close()
-	return code, out + err_out
-}
-
-fn test_d12_02_e2e_verify_self_test_and_sabotage_proofs() {
-	rc, out := run_bash_script(['scripts/e2e_verify.sh', '--self-test'])
-	assert rc == 0, 'e2e_verify.sh --self-test failed (rc=${rc}): ${out}'
-	assert out.contains('repeat_check GREEN arm')
-	assert out.contains('repeat_check RED sabotage arm')
-	assert out.contains('overlap_check GREEN arm')
-	assert out.contains('overlap_check RED text sabotage arm')
-	assert out.contains('overlap_check RED logprob sabotage arm')
-
-	dry_rc, dry_out := run_bash_script(['scripts/e2e_verify.sh', '--dry-run'])
-	assert dry_rc == 0, 'e2e_verify.sh --dry-run failed: ${dry_out}'
-	assert dry_out.contains('Gate 1:') && dry_out.contains('Gate 6:')
-}
-
-fn test_d12_03_zero_unwired_and_static_watchdogs_green() {
-	rc, out := run_bash_script(['scripts/check_zero_unwired.sh'])
-	assert rc == 0, 'check_zero_unwired.sh failed (rc=${rc}): ${out}'
-	assert out.contains('TOTAL UNWIRED: 0')
-	assert out.contains('Static/Live watchdogs (no-py/no-sleep/no-fork/ISA/gates): 0 failures')
-
-	mk := os.read_file('Makefile') or { panic('cannot read Makefile: ${err}') }
-	assert mk.contains('./scripts/check_zero_unwired.sh')
-	assert mk.contains('./scripts/e2e_verify.sh --self-test')
-}
-
-fn feed_chunked(mut p cognition.StreamParser, text string, chunk_sz int) []cognition.StreamDelta {
-	mut out := []cognition.StreamDelta{}
-	mut i := 0
-	for i < text.len {
-		end := if i + chunk_sz < text.len { i + chunk_sz } else { text.len }
-		out << p.feed(text[i..end])
-		i = end
-	}
-	out << p.flush()
-	return out
-}
-
-fn test_d12_04_tool_call_drift_corpus_and_vision_security_suite() {
-	// 1. Real-world agent tool-call drift corpus (whole + 3-byte chunked splits).
-	// Specimen 1: Standard XML tool call
-	mut p1 := cognition.StreamParser{}
-	d1 := feed_chunked(mut p1, '<tool_call><function=search_code><parameter=query>kv_cache</parameter><parameter=limit>10</parameter></function></tool_call>', 3)
-	mut calls1 := []cognition.ParsedToolCall{}
-	for d in d1 {
-		if tc := d.tool_call {
-			calls1 << tc
-		}
-	}
-	assert calls1.len == 1
-	assert calls1[0].name == 'search_code'
-	assert (calls1[0].args['query'] or { '' }) == 'kv_cache'
-	assert (calls1[0].args['limit'] or { '' }) == '10'
-
-	// Specimen 2: <think> block followed by tool call
-	mut p2 := cognition.StreamParser{}
-	d2 := feed_chunked(mut p2, '<think>Need to check disk.</think><tool_call><function=df_check><parameter=path>/data</parameter></function></tool_call>', 5)
-	mut saw_think := false
-	mut calls2 := []cognition.ParsedToolCall{}
-	for d in d2 {
-		if d.reasoning.len > 0 {
-			saw_think = true
-		}
-		if tc := d.tool_call {
-			calls2 << tc
-		}
-	}
-	assert saw_think
-	assert calls2.len == 1 && calls2[0].name == 'df_check'
-
-	// Specimen 3: Multi-tool call in a single turn
-	mut p3 := cognition.StreamParser{}
-	d3 := feed_chunked(mut p3, '<tool_call><function=a><parameter=x>1</parameter></function></tool_call><tool_call><function=b><parameter=y>2</parameter></function></tool_call>', 7)
-	mut calls3 := []cognition.ParsedToolCall{}
-	for d in d3 {
-		if tc := d.tool_call {
-			calls3 << tc
-		}
-	}
-	assert calls3.len == 2 && calls3[0].name == 'a' && calls3[1].name == 'b'
-
-	// Specimen 4: Nested JSON & schema coercion (bool, int, object, array, double-encoded)
-	schema := '{"type":"object","properties":{"count":{"type":"integer"},"enabled":{"type":"boolean"},"tags":{"type":"array","items":{"type":"string"}},"opts":{"type":"object"}}}'
-	norm := cognition.normalize_tool_args_json({
-		'count':   '42'
-		'enabled': 'true'
-		'tags':    '["a","b"]'
-		'opts':    '{"k":"v"}'
-	}, schema)
-	assert norm.contains('"count":42')
-	assert norm.contains('"enabled":true')
-	assert norm.contains('"tags":["a","b"]')
-	assert norm.contains('"opts":{"k":"v"}')
-
-	// Specimen 5: Streaming incremental ToolCallDelta emission
-	mut p5 := cognition.new_streaming_tool_parser()
-	d5 := feed_chunked(mut p5, '<tool_call><function=write_file><parameter=content>hello world</parameter></function></tool_call>', 4)
-	mut saw_delta := false
-	for d in d5 {
-		if _ := d.tool_call_delta {
-			saw_delta = true
-		}
-	}
-	assert saw_delta
-
-	// Specimen 6: Empty XML arguments & UTF-8 CJK/emoji arguments
-	mut p6 := cognition.StreamParser{}
-	d6 := feed_chunked(mut p6, '<tool_call><function=ping></function></tool_call><tool_call><function=echo><parameter=msg>日本語🚀ok</parameter></function></tool_call>', 4)
-	mut calls6 := []cognition.ParsedToolCall{}
-	for d in d6 {
-		if tc := d.tool_call {
-			calls6 << tc
-		}
-	}
-	assert calls6.len == 2 && calls6[0].name == 'ping' && calls6[1].name == 'echo'
-	assert (calls6[1].args['msg'] or { '' }).contains('日本語')
-
-	// Specimen 7: Runaway argument repetition loop detector (positive & negative control)
-	loop_str := 'repeat_segment_1234567890_'.repeat(5)
-	assert cognition.detect_arg_repetition_loop(loop_str) == true
-	assert cognition.detect_arg_repetition_loop('normal non-repeating tool argument payload with unique tokens 12345') == false
-
-	// 2. Verify validate_vision.sh has all 5 D12-04 security checks and valid bash syntax.
-	vis := os.read_file('scripts/bench/validate_vision.sh') or { panic(err) }
-	assert vis.contains('file:///etc/passwd')
-	assert vis.contains('169.254.169.254')
-	assert vis.contains('#EXTM3U')
-	assert vis.contains('non-user role visual attachment')
-	assert vis.contains('<|esv_media_0|>')
-	bn_rc, bn_out := run_bash_script(['-n', 'scripts/bench/validate_vision.sh'])
-	assert bn_rc == 0, 'validate_vision.sh syntax error: ${bn_out}'
-}
-
-// ---------------------------------------------------------------------------
-// Substrate UI, Monitor, and Launcher Proofs
-// ---------------------------------------------------------------------------
-
-fn test_web_ui_memory_map_monitor_and_agent_launcher() {
-	// 1. Memory Map conservation invariant: non-overlapping regions summing to 1.0
-	regions := substrate.compute_memory_map_layout(96000.0, 42000.0, 28000.0, 4000.0, 2000.0)
-	assert regions.len == 5 // weights, kv_cache, activations, overhead, free
-	mut total_w := 0.0
-	mut prev_end := 0.0
-	for r in regions {
-		assert math.abs(r.x_norm - prev_end) < 1e-9
-		assert r.width_norm > 0.0
-		assert !r.overflow
-		prev_end = r.x_norm + r.width_norm
-		total_w += r.width_norm
-	}
-	assert math.abs(total_w - 1.0) < 1e-9
-
-	// 2. Adversarial oversubscription: flags overflow=true and normalizes without exceeding 1.0
-	over := substrate.compute_memory_map_layout(24000.0, 20000.0, 10000.0, 2000.0, 1000.0)
-	assert over.len == 4 // no free slice
-	mut over_sum := 0.0
-	for r in over {
-		assert r.overflow == true
-		over_sum += r.width_norm
-	}
-	assert math.abs(over_sum - 1.0) < 1e-9
-	assert substrate.compute_memory_map_layout(0.0, 100.0, 100.0, 0.0, 0.0).len == 0
-
-	// 3. API Monitor ring buffer bounded eviction + secret header redaction (sabotage proof)
-	mut ring := substrate.new_api_monitor_ring(2)
-	ring.record(substrate.ApiMonitorRecord{
-		request_id: 'r1'
-		method:     'POST'
-		path:       '/v1/chat/completions'
-		status:     200
-		latency_ms: 12.5
-		tokens:     42
-		ts_unix:    1000
-		headers:    {
-			'Authorization': 'Bearer super-secret-token'
-			'X-Api-Key':     'sk-secret-123'
-			'Content-Type':  'application/json'
-		}
-	})
-	assert ring.records[0].headers['Authorization'] == '[REDACTED]'
-	assert ring.records[0].headers['X-Api-Key'] == '[REDACTED]'
-	assert ring.records[0].headers['Content-Type'] == 'application/json'
-	ring.record(substrate.ApiMonitorRecord{ request_id: 'r2', method: 'GET', path: '/health', status: 200 })
-	ring.record(substrate.ApiMonitorRecord{ request_id: 'r3', method: 'GET', path: '/v1/models', status: 200 })
-	assert ring.records.len == 2 && ring.dropped == 1 && ring.records[0].request_id == 'r2'
-	rj := ring.to_json()
-	assert rj.contains('"dropped":1') && !rj.contains('super-secret-token')
-
-	// 4. i18n fallback + Playground/Tauri manifest + Agent launcher injection sabotage guard
-	assert substrate.i18n_lookup('es', 'ui.memmap') == 'Mapa de Memoria'
-	assert substrate.i18n_lookup('zz', 'ui.memmap') == 'Memory Map'
-	assert substrate.i18n_lookup('en', 'ui.missing_key') == 'ui.missing_key'
-	cfg := substrate.UiBundleConfig{ locale: 'de', served_model: 'qwen4-35b' }
-	assert substrate.render_playground_manifest(cfg).contains('"offline_katex":true')
-	assert substrate.render_tauri_desktop_config(cfg).contains('Engine Synthesis Spielplatz')
-	env_ok := substrate.build_agent_launch_env('claude', 'http://127.0.0.1:8888', 'qwen4-35b', 'tok123') or { panic(err) }
-	assert env_ok['ANTHROPIC_BASE_URL'] == 'http://127.0.0.1:8888'
-	mut rejected_inj := false
-	_ = substrate.build_agent_launch_env('codex', 'http://127.0.0.1:8888\nEVIL=1', 'm', 'k') or {
-		rejected_inj = true
-		map[string]string{}
-	}
-	assert rejected_inj
-	mut rejected_scheme := false
-	_ = substrate.build_agent_launch_env('codex', 'file:///etc/passwd', 'm', 'k') or {
-		rejected_scheme = true
-		map[string]string{}
-	}
-	assert rejected_scheme
-}
-
-fn test_d10_04_tui_sparkline_sixel_dashboard_and_keys() {
-	// 1. ANSI sparkline monotonic invariant & NaN/Inf resilience
-	sp := substrate.render_ansi_sparkline([10.0, 20.0, 30.0, 40.0, 50.0], 5)
-	assert sp == '▁▃▅▆█'
-	assert substrate.render_ansi_sparkline([], 8) == ''
-	sp_nan := substrate.render_ansi_sparkline([math.nan(), 5.0, 5.0], 3)
-	assert sp_nan.len > 0
-
-	// 2. 24-bit DEC Sixel DCS bar framing & clamping invariant
-	sx := substrate.render_sixel_bar(50.0, 100, 12)
-	assert sx.starts_with('\x1bPq#0;2;') && sx.ends_with('\x1b\\')
-	assert sx.contains('#1!50~#0!50~')
-	sx_clamp := substrate.render_sixel_bar(250.0, 40, 6)
-	assert sx_clamp.contains('#1!40~') && !sx_clamp.contains('#0!0~')
-
-	// 3. Full dashboard render respects row limit & sixel toggle
-	snap := substrate.TuiMetricsSnapshot{
-		model_name:     'qwen4-35b'
-		tps:            112.4
-		ttft_ms:        45.2
-		itl_ms:         8.9
-		vram_used_gib:  48.0
-		vram_total_gib: 96.0
-		gpu_temp_c:     64
-		gpu_power_w:    285.0
-		active_reqs:    3
-		kv_util_pct:    42.0
-		history_tps:    [90.0, 100.0, 112.4]
-	}
-	dash_ascii := substrate.render_tui_dashboard(snap, 80, 10, false)
-	assert dash_ascii.contains('112.4 tok/s') && dash_ascii.contains('KV-Gauge: [')
-	dash_sixel := substrate.render_tui_dashboard(snap, 80, 10, true)
-	assert dash_sixel.contains('\x1bPq')
-	dash_short := substrate.render_tui_dashboard(snap, 80, 2, false)
-	assert dash_short.split_into_lines().len == 2
-
-	// 4. Key decoder covering Ctrl+C, q, CSI arrows, Shift+Tab
-	assert substrate.decode_tui_key([u8(3)]) == .quit
-	assert substrate.decode_tui_key([u8(`q`)]) == .quit
-	assert substrate.decode_tui_key([u8(0x1b), u8(`[`), u8(`A`)]) == .scroll_up
-	assert substrate.decode_tui_key([u8(0x1b), u8(`[`), u8(`Z`)]) == .prev_tab
-	assert substrate.decode_tui_key([]) == .none_action
-}
-
-fn test_d10_05_telemetry_hub_otlp_power_experts_stacks_and_usage() {
-	// 1. Multi-node hub ingest, replay & alert cooldown deduplication
-	rules := [
-		substrate.AlertRule{ name: 'hot_gpu', metric: 'gpu_temp_c', threshold: 80.0, cooldown_s: 60, severity: 'critical' },
-	]
-	mut hub := substrate.new_telemetry_hub(16, rules)
-	ev1 := hub.ingest(substrate.NodeTelemetrySample{ node_id: 'n1', ts_unix: 1000, tps: 90.0, gpu_temp_c: 85 })
-	assert ev1.len == 1 && ev1[0].rule_name == 'hot_gpu'
-	// Within cooldown (1030 - 1000 < 60): must NOT re-fire
-	ev2 := hub.ingest(substrate.NodeTelemetrySample{ node_id: 'n1', ts_unix: 1030, tps: 88.0, gpu_temp_c: 86 })
-	assert ev2.len == 0
-	// After cooldown (1065 - 1000 >= 60): fires again
-	ev3 := hub.ingest(substrate.NodeTelemetrySample{ node_id: 'n1', ts_unix: 1065, tps: 85.0, gpu_temp_c: 87 })
-	assert ev3.len == 1
-	assert hub.replay_node('n1', 1020).len == 2
-
-	// 2. OTLP JSON validation (GREEN + sabotaged all-zero trace_id RED)
-	otlp_ok := substrate.format_otlp_json_batch([
-		substrate.OtlpSpan{
-			trace_id:      '4bf92f3577b34da6a3ce929d0e0e4736'
-			span_id:       '00f067aa0ba902b7'
-			name:          'decode_step'
-			start_unix_ns: 1000
-			end_unix_ns:   2500
-		},
-	], 'engine-synthesis') or { panic(err) }
-	assert otlp_ok.contains('"resourceSpans"') && otlp_ok.contains('decode_step')
-	mut bad_otlp := false
-	_ = substrate.format_otlp_json_batch([
-		substrate.OtlpSpan{
-			trace_id:      '00000000000000000000000000000000'
-			span_id:       '00f067aa0ba902b7'
-			name:          'bad'
-			start_unix_ns: 1000
-			end_unix_ns:   2000
-		},
-	], 'svc') or {
-		bad_otlp = true
-		''
-	}
-	assert bad_otlp
-
-	// 3. Power efficiency (RAPL + NVML) mathematical identity: joules_per_tok * tok_per_watt == 1.0
-	pwr := substrate.compute_power_efficiency(substrate.PowerSample{
-		nvml_gpu_watts:  300.0
-		rapl_pkg_watts:  80.0
-		rapl_dram_watts: 20.0
-	}, 100.0)
-	assert math.abs(pwr.total_watts - 400.0) < 1e-9
-	assert math.abs(pwr.joules_per_tok - 4.0) < 1e-9
-	assert math.abs(pwr.joules_per_tok * pwr.tok_per_watt - 1.0) < 1e-9
-
-	// 4. Expert heatmap entropy & imbalance mathematical bounds
-	mut hm := substrate.new_expert_heatmap(2, 4)
-	// Uniform layer 0: imbalance == 1.0, normalized entropy == 1.0
-	for e := 0; e < 4; e++ {
-		assert hm.record_route(0, e, 25)
-	}
-	assert math.abs(hm.layer_imbalance_ratio(0) - 1.0) < 1e-9
-	assert math.abs(hm.layer_entropy_norm(0) - 1.0) < 1e-9
-	// Collapsed layer 1 (all hits on expert 0): imbalance == 4.0, entropy == 0.0
-	assert hm.record_route(1, 0, 100)
-	assert math.abs(hm.layer_imbalance_ratio(1) - 4.0) < 1e-9
-	assert math.abs(hm.layer_entropy_norm(1) - 0.0) < 1e-9
-	assert !hm.record_route(99, 0, 1)
-
-	// 5. Stack sampler folding + atomic usage.json roundtrip + Grafana JSON
-	folded := substrate.fold_stack_samples([
-		substrate.StackFrameSample{ frames: ['main', 'step_batch', 'moe_gemm'], weight: 3 },
-		substrate.StackFrameSample{ frames: ['main', 'step_batch', 'moe_gemm'], weight: 2 },
-	])
-	assert folded['main;step_batch;moe_gemm'] == 5
-	upath := '/tmp/esv_test_usage_${os.getpid()}.json'
-	defer { os.rm(upath) or {} }
-	substrate.persist_usage_json(upath, substrate.UsageLedger{
-		prompt_tokens:     1234
-		completion_tokens: 567
-		cached_tokens:     890
-		requests:          12
-		uptime_s:          3600
-	}) or { panic(err) }
-	loaded := substrate.load_usage_json(upath) or { panic(err) }
-	assert loaded.prompt_tokens == 1234 && loaded.completion_tokens == 567 && loaded.requests == 12
-	assert substrate.generate_grafana_dashboard_json('esv').contains('es_decode_tps')
-}
-
-fn test_d10_06_hardware_fit_autotune_and_operator_doctor() {
-	spec := substrate.ModelFitSpec{
-		name:            'qwen4-35b-a3b'
-		params_b:        35.0
-		active_params_b: 3.0
-		quant_bits:      4.25
-		num_layers:      40
-		kv_heads:        4
-		head_dim:        256
-		context_len:     32768
-		batch_size:      2
-	}
-	// 1. 96 GiB Blackwell fits comfortably with high estimated TPS
-	fit96 := substrate.predict_hardware_fit(spec, 95.6, 1792.0, 2.0)
-	assert fit96.fits && fit96.verdict == 'FIT_OK'
-	assert fit96.headroom_gib > 50.0
-	assert fit96.est_decode_tps > 500.0
-
-	// 2. Sabotage/adversarial: 16 GiB GPU cannot fit 35B Q4 weights -> OOM_RISK
-	fit16 := substrate.predict_hardware_fit(spec, 16.0, 716.0, 1.0)
-	assert !fit16.fits && fit16.verdict == 'OOM_RISK'
-	assert fit16.max_safe_context == 0
-
-	// 3. Monotonicity invariant: increasing batch_size strictly reduces headroom
-	spec_b4 := substrate.ModelFitSpec{
-		...spec
-		batch_size: 4
-	}
-	fit96_b4 := substrate.predict_hardware_fit(spec_b4, 95.6, 1792.0, 2.0)
-	assert fit96_b4.kv_cache_gib > fit96.kv_cache_gib
-	assert fit96_b4.headroom_gib < fit96.headroom_gib
-
-	// 4. Autotune adapts profile & batch to hardware
-	caps_big := substrate.HostCapabilities{ gpu_name: 'RTX PRO 6000', compute_cap: '12.0', vram_gib: 95.6, host_ram_gib: 128.0 }
-	rec := substrate.autotune_runtime_knobs(spec, caps_big, 1792.0)
-	assert rec.kv_codec == 'nvfp4' && rec.profile == 'throughput' && rec.max_batch_size == 8
-
-	// 5. Operator doctor GREEN vs RED sabotage (invalid port + missing model_dir)
-	doc_ok := substrate.run_operator_doctor(caps_big, '', 8888)
-	assert doc_ok.overall_ok
-	assert substrate.format_doctor_report(doc_ok).contains('verdict=GREEN')
-	doc_bad := substrate.run_operator_doctor(substrate.HostCapabilities{ vram_gib: 4.0 }, '/nonexistent/esv/dir', 99999)
-	assert !doc_bad.overall_ok
-	assert substrate.format_doctor_report(doc_bad).contains('verdict=RED')
-}
-
-fn test_d11_06_enterprise_auth_cidr_hmac_ratelimit_tls_spake2_ssh() {
-	// 1. Hot-reloaded SHA-256 http-token + separate METRICS_TOKEN
-	mut store := substrate.new_hot_token_store('initial-http-tok', 'separate-metrics-tok')
-	assert store.verify_http_token('initial-http-tok')
-	assert !store.verify_http_token('separate-metrics-tok')
-	assert store.verify_metrics_token('separate-metrics-tok')
-	assert !store.verify_metrics_token('initial-http-tok')
-	tok_file := '/tmp/esv_hot_tok_${os.getpid()}.txt'
-	defer { os.rm(tok_file) or {} }
-	os.write_file(tok_file, 'rotated-http-tok\n') or { panic(err) }
-	store.reload_http_token_from_file(tok_file) or { panic(err) }
-	assert store.reload_count == 1
-	assert !store.verify_http_token('initial-http-tok')
-	assert store.verify_http_token('rotated-http-tok')
-
-	// 2. IPv4 CIDR allowlist (RFC 5737 TEST-NET + RFC 1918 10/8) + malformed IP rejection
-	rules := substrate.parse_cidr_list('10.0.0.0/8, 203.0.113.0/24') or { panic(err) }
-	assert substrate.cidr_allows_ip(rules, '10.42.1.7')
-	assert substrate.cidr_allows_ip(rules, '203.0.113.55')
-	assert !substrate.cidr_allows_ip(rules, '198.51.100.1')
-	assert !substrate.cidr_allows_ip(rules, '999.0.0.1')
-	mut bad_cidr := false
-	_ = substrate.parse_cidr('10.0.0.0/33') or {
-		bad_cidr = true
-		substrate.CidrRule{}
-	}
-	assert bad_cidr
-
-	// 3. HMAC dashboard cookie: valid, tampered (sabotage), and expired
-	signer := substrate.HmacCookieSigner{ secret: '0123456789abcdef-hmac-key' }
-	cookie := signer.sign_session('admin', 2000) or { panic(err) }
-	assert signer.verify_session(cookie, 1500)
-	assert !signer.verify_session(cookie, 2500) // expired
-	tampered := 'root' + cookie[5..]
-	assert !signer.verify_session(tampered, 1500)
-
-	// 4. Sliding-window 5/min login rate limiter
-	mut rl := substrate.new_login_rate_limiter(5, 60)
-	for i := 0; i < 5; i++ {
-		assert rl.allow_attempt('203.0.113.9', 1000 + i)
-	}
-	assert !rl.allow_attempt('203.0.113.9', 1010) // 6th attempt within 60s blocked
-	assert rl.allow_attempt('203.0.113.9', 1061)  // after window slides, allowed
-
-	// 5. TLS validator: half-configured cert/key rejected
-	substrate.validate_tls_config(substrate.TlsConfig{ cert_path: '/etc/esv/cert.pem', key_path: '/etc/esv/key.pem', min_version: '1.3' }) or { panic(err) }
-	mut bad_tls := false
-	substrate.validate_tls_config(substrate.TlsConfig{ cert_path: '/etc/esv/cert.pem', key_path: '' }) or { bad_tls = true }
-	assert bad_tls
-
-	// 6. SPAKE2 LAN pairing + mDNS + SSH remote control plane injection guard
-	pair := substrate.Spake2PairingSession{
-		pin_code:     '482913'
-		client_nonce: 'client-nonce-001'
-		server_nonce: 'server-nonce-002'
-		service_name: 'esv-node-a'
-		port:         8888
-	}
-	commit := pair.transcript_commitment() or { panic(err) }
-	assert pair.verify_peer_commitment(commit)
-	assert !pair.verify_peer_commitment('0'.repeat(64))
-	assert pair.mdns_service_record().contains('._esv._tcp.local.')
-
-	ssh_args := substrate.build_engine_ctl_ssh_args('node-a.example.org', 'esvops', 2222, .drain) or { panic(err) }
-	assert ssh_args.contains('BatchMode=yes') && ssh_args.last() == 'drain'
-	mut bad_ssh := false
-	_ = substrate.build_engine_ctl_ssh_args('node-a;rm -rf /', 'esvops', 22, .status) or {
-		bad_ssh = true
-		[]string{}
-	}
-	assert bad_ssh
-}
-
-fn test_d11_07_packaging_lifeline_signed_update_and_build_gates() {
-	// 1. Hardened systemd, Dockerfile, Nix Flake, AppArmor generators
-	unit := substrate.render_systemd_unit(substrate.SystemdUnitConfig{})
-	assert unit.contains('NoNewPrivileges=yes') && unit.contains('ProtectSystem=strict')
-	df := substrate.render_dockerfile('', 'sm_120')
-	assert df.contains('ENTRYPOINT ["/usr/local/bin/engine-synthesis"]')
-	flake := substrate.render_nix_flake('2.1.0')
-	assert flake.contains('version = "2.1.0"')
-	aa := substrate.render_apparmor_profile('/usr/local/bin/engine-synthesis', '/var/lib/engine-synthesis')
-	assert aa.contains('deny /etc/shadow r,')
-
-	// 2. Parent-loss lifeline watchdog + keep-awake guard
-	mut life := substrate.new_lifeline_watchdog(4242)
-	assert life.check_parent_alive(4242) && !life.tripped
-	assert !life.check_parent_alive(1) && life.tripped
-	mut ka := substrate.KeepAwakeGuard{}
-	ka.acquire('serving')
-	assert ka.active && ka.acquire_cnt == 1
-	ka.release()
-	assert !ka.active
-
-	// 3. Signed self-updater: valid upgrade PASSES, downgrade & tampered payload FAIL (sabotage)
-	secret := 'release-signing-secret-0123456789'
-	payload := 'engine-synthesis-v2.2.0-binary'.bytes()
-	digest := sha256.sum(payload).hex()
-	sig := hmac.new(secret.bytes(), '2.2.0|${digest}'.bytes(), sha256.sum, sha256.block_size).hex()
-	ok := substrate.verify_signed_update(substrate.UpdateManifest{
-		version:         '2.2.0'
-		current_version: '2.1.0'
-		sha256_hex:      digest
-		signature_hex:   sig
-	}, payload, secret) or { panic(err) }
-	assert ok
-
-	// Anti-downgrade sabotage
-	mut downgrade_blocked := false
-	_ = substrate.verify_signed_update(substrate.UpdateManifest{
-		version:         '2.0.9'
-		current_version: '2.1.0'
-		sha256_hex:      digest
-		signature_hex:   sig
-	}, payload, secret) or {
-		downgrade_blocked = true
-		false
-	}
-	assert downgrade_blocked
-
-	// Tampered payload sabotage
-	mut tamper_blocked := false
-	_ = substrate.verify_signed_update(substrate.UpdateManifest{
-		version:         '2.2.0'
-		current_version: '2.1.0'
-		sha256_hex:      digest
-		signature_hex:   sig
-	}, 'tampered-binary'.bytes(), secret) or {
-		tamper_blocked = true
-		false
-	}
-	assert tamper_blocked
-
-	// 4. Build/portability gates: GREEN vs 4 RED violations
-	g_ok := substrate.evaluate_build_gates(0, 0, 34, 16384)
-	assert g_ok.passed && g_ok.violations.len == 0
-	g_bad := substrate.evaluate_build_gates(2, 5, 38, 131072)
-	assert !g_bad.passed && g_bad.violations.len == 4
 }

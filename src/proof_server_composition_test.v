@@ -1,3 +1,6 @@
+// Scope: End-to-end server composition of security guards, grammar rollback, call repair, and logprobs.
+// Targets: non-user image rejection, UTF-8 JSON safety, trie DoS limits, spec-safe grammar, and strict auth.
+// Invariants: HTTP 400 on forbidden visual roles, valid draft prefix preservation, and exact next-token logprobs.
 module main
 
 import cognition

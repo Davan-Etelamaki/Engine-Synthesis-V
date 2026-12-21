@@ -1,4 +1,5 @@
 #include "gr_mix_common.cuh"
+#include "../common/es_pdl.cuh"
 
 namespace {
 
@@ -10,80 +11,6 @@ __device__ int g_gr_splitk_done[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_M];
 __device__ alignas(16) int8_t g_gr_norm_s_i8[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_K];
 __device__ alignas(16) half g_gr_norm_s_sc[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_GROUPS];
 
-__global__ void gr_mix_kernel(
-    const half* __restrict__ x,
-    const float* __restrict__ proj_h,
-    const float* __restrict__ upx_h,
-    const float* __restrict__ w_h,
-    float rms_eps,
-    float* __restrict__ dots,
-    float* __restrict__ post_out,
-    half* __restrict__ mixed_out,
-    const half* __restrict__ y_prev,
-    const float* __restrict__ post_prev,
-    int32_t hidden_dim,
-    int32_t proj_m)
-{
-    __shared__ float sh_warps[32];
-    __shared__ float sh_gates[64];
-
-    int row = blockIdx.x;
-    int tid = threadIdx.x;
-    int num_warps = (blockDim.x + 31) >> 5;
-    int64_t row_off = (int64_t)row * hidden_dim;
-
-    // 1. Block-wide RMSNorm energy over full hidden_dim
-    float local_sq = 0.0f;
-    for (int d = tid; d < hidden_dim; d += blockDim.x) {
-        float xv = __half2float(x[row_off + d]);
-        float yp = y_prev ? __half2float(y_prev[row_off + d]) : 0.0f;
-        float v = xv + yp;
-        local_sq += v * v;
-    }
-    float total_sq = gr_block_sum(local_sq, sh_warps, num_warps);
-    float inv_rms = rsqrtf(total_sq / (float)hidden_dim + rms_eps);
-
-    // 2. Dynamic hyperconnection gate projection (dots[row, m]) when proj_h & proj_m > 0
-    int m_lim = (proj_h && proj_m > 0) ? (proj_m < 64 ? proj_m : 64) : 0;
-    for (int m = 0; m < m_lim; ++m) {
-        float local_dot = 0.0f;
-        const float* p_row = proj_h + (int64_t)m * hidden_dim;
-        for (int d = tid; d < hidden_dim; d += blockDim.x) {
-            float xv = __half2float(x[row_off + d]);
-            float yp = y_prev ? __half2float(y_prev[row_off + d]) : 0.0f;
-            float norm = (xv + yp) * inv_rms * (w_h ? w_h[d] : 1.0f);
-            local_dot += norm * p_row[d];
-        }
-        float dsum = gr_block_sum(local_dot, sh_warps, num_warps);
-        float gate = tanhf(dsum / (float)hidden_dim);
-        if (tid == 0) {
-            sh_gates[m] = gate;
-            if (dots) {
-                dots[(int64_t)row * proj_m + m] = gate;
-            }
-        }
-        __syncthreads();
-    }
-
-    // 3. Mix normalized residual with hyperconnection up-projection + ping-pong post slot
-    for (int d = tid; d < hidden_dim; d += blockDim.x) {
-        float xv = __half2float(x[row_off + d]);
-        float yp = y_prev ? __half2float(y_prev[row_off + d]) : 0.0f;
-        float pp = post_prev ? post_prev[row_off + d] : 0.0f;
-        float w = w_h ? w_h[d] : 1.0f;
-        float norm = (xv + yp) * inv_rms * w;
-
-        float hc_mix = 0.0f;
-        if (upx_h && m_lim > 0) {
-            for (int m = 0; m < m_lim; ++m) {
-                hc_mix += sh_gates[m] * upx_h[(int64_t)m * hidden_dim + d];
-            }
-        }
-        float out_val = norm + pp * w + hc_mix;
-        if (post_out) post_out[row_off + d] = out_val;
-        if (mixed_out) mixed_out[row_off + d] = __float2half(out_val);
-    }
-}
 
 __global__ void hc_expand_f32_kernel(
     const half* __restrict__ x_f16,
@@ -93,6 +20,7 @@ __global__ void hc_expand_f32_kernel(
     int32_t hc_mult,
     int32_t vec_mode)
 {
+    es_internal::es_pdl_wait();
     int64_t r = (int64_t)blockIdx.y;
     gr_pdl_wait();
     if (vec_mode == 4) {
@@ -100,7 +28,7 @@ __global__ void hc_expand_f32_kernel(
         int32_t d4_lim = hidden_dim >> 2;
         if (d4 < d4_lim) {
             const uint2* x4 = reinterpret_cast<const uint2*>(x_f16 + r * hidden_dim);
-            uint2 raw = __ldg(x4 + d4);
+            uint2 raw = __ldcg(x4 + d4);
             float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
             float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
             float4 xf = make_float4(f01.x, f01.y, f23.x, f23.y);
@@ -132,6 +60,62 @@ __global__ void hc_expand_f32_kernel(
     gr_pdl_trigger();
 }
 
+__global__ void embed_hc_expand_f32_kernel(
+    const int32_t* __restrict__ d_token_ids,
+    const half* __restrict__ embed_w,
+    float* __restrict__ streams_f32,
+    int32_t hidden_dim,
+    int32_t vocab_size,
+    int32_t hc_mult,
+    int32_t vec_mode)
+{
+    es_internal::es_pdl_wait();
+    int64_t r = (int64_t)blockIdx.y;
+    gr_pdl_wait();
+    int32_t tok = d_token_ids[r];
+    bool valid = (tok >= 0 && tok < vocab_size);
+    const half* src_row = valid ? (embed_w + (int64_t)tok * hidden_dim) : nullptr;
+    if (vec_mode == 4) {
+        int32_t d4 = (int32_t)blockIdx.x * blockDim.x + threadIdx.x;
+        int32_t d4_lim = hidden_dim >> 2;
+        if (d4 < d4_lim) {
+            float4 xf;
+            if (valid) {
+                const uint2* x4 = reinterpret_cast<const uint2*>(src_row);
+                uint2 raw = __ldcg(x4 + d4);
+                float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+                float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+                xf = make_float4(f01.x, f01.y, f23.x, f23.y);
+            } else {
+                xf = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            for (int32_t h = 0; h < hc_mult; ++h) {
+                float4* dst4 = reinterpret_cast<float4*>(streams_f32 + (r * hc_mult + h) * hidden_dim);
+                dst4[d4] = xf;
+            }
+        }
+    } else if (vec_mode == 2) {
+        int32_t d2 = (int32_t)blockIdx.x * blockDim.x + threadIdx.x;
+        int32_t half_d = hidden_dim >> 1;
+        if (d2 < half_d) {
+            float2 xf = valid ? __half22float2(reinterpret_cast<const half2*>(src_row)[d2]) : make_float2(0.0f, 0.0f);
+            for (int32_t h = 0; h < hc_mult; ++h) {
+                float2* dst2 = reinterpret_cast<float2*>(streams_f32 + (r * hc_mult + h) * hidden_dim);
+                dst2[d2] = xf;
+            }
+        }
+    } else {
+        int32_t d = (int32_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (d < hidden_dim) {
+            float xv = valid ? __half2float(src_row[d]) : 0.0f;
+            for (int32_t h = 0; h < hc_mult; ++h) {
+                streams_f32[(r * hc_mult + h) * hidden_dim + d] = xv;
+            }
+        }
+    }
+    gr_pdl_trigger();
+}
+
 __global__ void gr_apply_f32_kernel(
     float* __restrict__ streams_f32,
     const half* __restrict__ sub_f16,
@@ -140,6 +124,7 @@ __global__ void gr_apply_f32_kernel(
     int32_t hc_mult,
     int32_t vec_mode)
 {
+    es_internal::es_pdl_wait();
     int64_t r = (int64_t)blockIdx.y;
     gr_pdl_wait();
     if (vec_mode == 4) {
@@ -147,11 +132,11 @@ __global__ void gr_apply_f32_kernel(
         int32_t d4_lim = hidden_dim >> 2;
         if (d4 < d4_lim) {
             const uint2* s4 = reinterpret_cast<const uint2*>(sub_f16 + r * hidden_dim);
-            uint2 raw = __ldg(s4 + d4);
+            uint2 raw = __ldcg(s4 + d4);
             float2 f01 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
             float2 f23 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
             for (int32_t h = 0; h < hc_mult; ++h) {
-                float pw = __ldg(post_w + r * hc_mult + h);
+                float pw = __ldcg(post_w + r * hc_mult + h);
                 float4* dst4 = reinterpret_cast<float4*>(streams_f32 + (r * hc_mult + h) * hidden_dim);
                 float4 cur = dst4[d4];
                 cur.x = fmaf(pw, f01.x, cur.x);
@@ -444,6 +429,34 @@ es_status_t es_hc_expand_f32(
     return launch_kernel_pdl(
                hc_expand_f32_kernel, grid, dim3((unsigned)threads), 0, (cudaStream_t)stream,
                (const half*)x_f16, streams_f32, rows, hidden_dim, hc_mult, vec_mode) == cudaSuccess
+               ? ES_OK : ES_ERR_CUDA;
+}
+
+es_status_t es_embed_hc_expand_f32(
+    const int32_t* d_token_ids, const void* embed_w, float* streams_f32,
+    int32_t rows, int32_t hidden_dim, int32_t vocab_size,
+    int32_t hc_mult, es_stream_t stream)
+{
+    if (!d_token_ids || !embed_w || !streams_f32 || hidden_dim <= 0 || vocab_size <= 0 || hc_mult <= 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (rows <= 0) return ES_OK;
+    int32_t vec_mode = 1;
+    if ((hidden_dim & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(embed_w) & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(streams_f32) & 15) == 0) {
+        vec_mode = 4;
+    } else if ((hidden_dim & 1) == 0 &&
+               (reinterpret_cast<uintptr_t>(embed_w) & 3) == 0 &&
+               (reinterpret_cast<uintptr_t>(streams_f32) & 7) == 0) {
+        vec_mode = 2;
+    }
+    int32_t work = (vec_mode == 4) ? (hidden_dim >> 2) : (vec_mode == 2 ? (hidden_dim >> 1) : hidden_dim);
+    int threads = 256;
+    dim3 grid((unsigned)((work + threads - 1) / threads), (unsigned)rows, 1);
+    return launch_kernel_pdl(
+               embed_hc_expand_f32_kernel, grid, dim3((unsigned)threads), 0, (cudaStream_t)stream,
+               d_token_ids, (const half*)embed_w, streams_f32, hidden_dim, vocab_size, hc_mult, vec_mode) == cudaSuccess
                ? ES_OK : ES_ERR_CUDA;
 }
 

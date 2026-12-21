@@ -1,5 +1,7 @@
 module draft
 
+import math
+
 pub enum SpecPolicy {
 	plain
 	mtp
@@ -21,13 +23,13 @@ pub:
 	has_mtp        bool
 	probe_interval int = 250 // <= 0.4% probe budget (1 / 250 = 0.004)
 pub mut:
-	base_decode_ms         f64 = 10.0 // D: plain single-token decode latency (ms)
-	gamma                  f64 = 0.06 // NLMS per-draft-token verify latency slope
-	mtp_draft_cost_ms      f64 = 0.35 // c * kappa for MTP
-	dflash_draft_cost_ms   f64 = 0.20 // c * kappa for DFlash
-	lookup_draft_cost_ms   f64 = 0.02 // c * kappa for lookup copy-row
-	q                      []f64      // per-position marginal acceptance EMA
-	lookup_accept_ema      f64 = 0.85
+	base_decode_ms          f64 = 10.0 // D: plain single-token decode latency (ms)
+	gamma                   f64 = 0.06 // NLMS per-draft-token verify latency slope
+	mtp_draft_cost_ms       f64 = 0.35 // c * kappa for MTP
+	dflash_draft_cost_ms    f64 = 0.20 // c * kappa for DFlash
+	lookup_draft_cost_ms    f64 = 0.02 // c * kappa for lookup copy-row
+	q                       []f64 // per-position marginal acceptance EMA
+	lookup_accept_ema       f64  = 0.85
 	spec_armed              bool = true
 	plain_steps_since_probe int
 	steps_below_max_width   int
@@ -42,6 +44,119 @@ pub mut:
 	mtp_vocab_map           MtpVocabPruneMap
 	suffix_policy           SuffixPolicy
 	prob_deciles            ProbDeciles
+	obs_acc_ema             f64 = 0.5
+	obs_pred_ema            f64 = 0.5
+	cal_alpha               f64 = 1.0
+	row_cost_learner        RowCostLearner
+}
+
+// TensorFold online weighted-OLS row_cost slope learner with >3.5x graph-capture
+// spike rejection, 2*sigma noise gate, exponential decay, and plain_acc_min EMA fallback.
+pub struct RowCostLearner {
+pub mut:
+	decay            f64 = 0.96
+	w_sum            f64
+	wx_sum           f64
+	wy_sum           f64
+	wxx_sum          f64
+	wxy_sum          f64
+	wyy_sum          f64
+	plain_ema_ms     f64 = 10.0
+	plain_obs        int
+	plain_acc_min    int = 4
+	slope_ms         f64 = 0.6
+	intercept_ms     f64 = 10.0
+	ols_valid        bool
+	rejected_spikes  u64
+	accepted_samples u64
+}
+
+pub fn (mut r RowCostLearner) observe(extra_rows int, step_ms f64) bool {
+	if step_ms <= 0.0 {
+		return false
+	}
+	x := if extra_rows > 0 { f64(extra_rows) } else { 0.0 }
+	y := step_ms
+
+	// >3.5x CUDA-graph-capture spike rejection against current reference latency.
+	if r.accepted_samples > 0 || r.plain_obs > 0 {
+		ref_ms := if r.ols_valid {
+			r.intercept_ms + r.slope_ms * x
+		} else if r.plain_obs > 0 {
+			r.plain_ema_ms * (1.0 + 0.06 * x)
+		} else if r.w_sum > 0.0 {
+			r.wy_sum / r.w_sum
+		} else {
+			r.plain_ema_ms
+		}
+		if ref_ms > 0.0 && y > 3.5 * ref_ms {
+			r.rejected_spikes++
+			return false
+		}
+	}
+
+	if x <= 0.0 {
+		if r.plain_obs == 0 {
+			r.plain_ema_ms = y
+		} else {
+			r.plain_ema_ms = 0.85 * r.plain_ema_ms + 0.15 * y
+		}
+		r.plain_obs++
+	}
+
+	d := if r.decay > 0.5 && r.decay < 1.0 { r.decay } else { 0.96 }
+	r.w_sum = r.w_sum * d + 1.0
+	r.wx_sum = r.wx_sum * d + x
+	r.wy_sum = r.wy_sum * d + y
+	r.wxx_sum = r.wxx_sum * d + x * x
+	r.wxy_sum = r.wxy_sum * d + x * y
+	r.wyy_sum = r.wyy_sum * d + y * y
+	r.accepted_samples++
+
+	if r.plain_obs < r.plain_acc_min || r.w_sum <= 3.0 {
+		r.ols_valid = false
+		return true
+	}
+
+	mean_x := r.wx_sum / r.w_sum
+	mean_y := r.wy_sum / r.w_sum
+	s_xx := r.wxx_sum - r.w_sum * mean_x * mean_x
+	if s_xx <= 1e-6 {
+		r.ols_valid = false
+		return true
+	}
+	s_xy := r.wxy_sum - r.w_sum * mean_x * mean_y
+	s_yy := r.wyy_sum - r.w_sum * mean_y * mean_y
+	beta := s_xy / s_xx
+	alpha := mean_y - beta * mean_x
+	raw_rss := s_yy - beta * s_xy
+	rss := if raw_rss > 0.0 { raw_rss } else { 0.0 }
+	dof := r.w_sum - 2.0
+	se_beta := if dof > 0.0 { math.sqrt((rss / dof) / s_xx) } else { 1e9 }
+
+	// 2*sigma noise gate: accept OLS slope only when statistically above noise.
+	if beta > 0.0 && beta >= 2.0 * se_beta {
+		r.slope_ms = beta
+		r.intercept_ms = if alpha > 0.05 { alpha } else { r.plain_ema_ms }
+		r.ols_valid = true
+	} else {
+		r.ols_valid = false
+	}
+	return true
+}
+
+pub fn (r &RowCostLearner) row_cost_ratio(fallback_gamma f64) f64 {
+	if r.ols_valid && r.intercept_ms > 1e-4 {
+		ratio := r.slope_ms / r.intercept_ms
+		return if ratio < 0.005 {
+			0.005
+		} else if ratio > 0.50 {
+			0.50
+		} else {
+			ratio
+		}
+	}
+	return fallback_gamma
 }
 
 pub fn new_spec_controller(max_width int, has_dflash bool, has_mtp bool) SpeculationController {
@@ -116,8 +231,9 @@ fn (sc &SpeculationController) predict_step_ms(policy SpecPolicy, width int, bat
 	b_scale := if batch_size > 1 { 1.0 + 0.05 * f64(batch_size - 1) } else { 1.0 }
 	t := f64(width)
 	c_kappa := sc.draft_cost_for(policy)
+	eff_gamma := sc.row_cost_learner.row_cost_ratio(sc.gamma)
 	// L(T) = D * (1 + gamma * T) + c * kappa * T
-	return d * (1.0 + sc.gamma * b_scale * t) + c_kappa * t
+	return d * (1.0 + eff_gamma * b_scale * t) + c_kappa * t
 }
 
 fn (sc &SpeculationController) expected_extra_tokens(width int) f64 {
@@ -160,10 +276,10 @@ pub fn (mut sc SpeculationController) recommend(batch_size int, has_lookup_match
 
 	// 1. Lookup burst takes priority whenever a match beats plain decode.
 	if has_lookup_match && lookup_len > 0 {
-		max_lookup := if sc.max_width > 63 { sc.max_width } else { 63 }
+		max_lookup := if sc.max_width > 0 && sc.max_width < 63 { sc.max_width } else { 63 }
 		w := if lookup_len < max_lookup { lookup_len } else { max_lookup }
 		l_ms := sc.predict_step_ms(.lookup, w, bs)
-		e_tokens := 1.0 + f64(w) * sc.lookup_accept_ema
+		e_tokens := 1.0 + f64(w) * sc.calibrate_prob(sc.lookup_accept_ema)
 		lookup_tps := e_tokens / l_ms
 		if lookup_tps > plain_tps {
 			return SpecDecision{
@@ -236,7 +352,7 @@ pub fn (sc &SpeculationController) recommend_deterministic(batch_size int, has_l
 	plain_tps := 1.0 / d
 	bs := if batch_size > 0 { batch_size } else { 1 }
 	if has_lookup_match && lookup_len > 0 {
-		max_lookup := if sc.max_width > 63 { sc.max_width } else { 63 }
+		max_lookup := if sc.max_width > 0 && sc.max_width < 63 { sc.max_width } else { 63 }
 		w := if lookup_len < max_lookup { lookup_len } else { max_lookup }
 		l_ms := sc.predict_step_ms(.lookup, w, bs)
 		lookup_tps := (1.0 + f64(w) * sc.lookup_accept_ema) / l_ms
@@ -273,13 +389,27 @@ pub fn (sc &SpeculationController) recommend_deterministic(batch_size int, has_l
 
 pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, accepted int, step_ms f64) {
 	sc.observations++
-	acc := if accepted < 0 { 0 } else if accepted > proposed { proposed } else { accepted }
+	acc := if accepted < 0 {
+		0
+	} else if accepted > proposed {
+		proposed
+	} else {
+		accepted
+	}
 
-	// 1. Update NLMS latency model with outlier clamping so OS/GC spikes cannot destabilize gamma.
+	// 1. Update online weighted-OLS row_cost learner and NLMS latency model.
 	if step_ms > 0.0 {
+		extra_rows := if policy == .plain || proposed <= 0 { 0 } else { proposed }
+		sc.row_cost_learner.observe(extra_rows, step_ms)
 		expected_ms := sc.predict_step_ms(policy, proposed, 1)
 		max_clamp := if expected_ms > 0.1 { 5.0 * expected_ms } else { 500.0 }
-		eff_step_ms := if step_ms > max_clamp { max_clamp } else if step_ms < 0.05 { 0.05 } else { step_ms }
+		eff_step_ms := if step_ms > max_clamp {
+			max_clamp
+		} else if step_ms < 0.05 {
+			0.05
+		} else {
+			step_ms
+		}
 		if policy == .plain || proposed <= 0 {
 			alpha_d := 0.15
 			sc.base_decode_ms = (1.0 - alpha_d) * sc.base_decode_ms + alpha_d * eff_step_ms
@@ -321,13 +451,8 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 					sc.q[i] = 1.0
 				}
 			}
-			// If a rejection occurred before `proposed`, positions beyond `proposed` also could not be accepted.
-			if acc < proposed {
-				for j := lim; j < sc.q.len; j++ {
-					sc.q[j] = (1.0 - ema_alpha) * sc.q[j]
-				}
-			}
 			// Enforce monotone non-increasing marginal acceptance probability across draft positions.
+			// Untested tail positions (q[lim..]) are bounded above by q[lim-1] without false decay.
 			for i := 1; i < sc.q.len; i++ {
 				if sc.q[i] > sc.q[i - 1] {
 					sc.q[i] = sc.q[i - 1]
@@ -349,11 +474,6 @@ pub fn (mut sc SpeculationController) observe(policy SpecPolicy, proposed int, a
 }
 
 // --- Wired P2 APIs (D6-03 .. D6-08) ---
-
-// plan_mtp_verify_split computes the KV-only prefill + single-row bridge finish split plan.
-pub fn (sc &SpeculationController) plan_mtp_verify_split(base_pos int, draft_len int, accepted_len int) MtpVerifySplitPlan {
-	return plan_mtp_verify_split(base_pos, draft_len, accepted_len, sc.mtp_draft_cost_ms)
-}
 
 // park_dflash_prefill defers DFlash priming onto the host-parked queue.
 pub fn (mut sc SpeculationController) park_dflash_prefill(slot_id int, prompt_len int, tap_layers int, host_bytes u64, context_hash u64, now_ms i64, priority int) bool {
@@ -389,45 +509,6 @@ pub fn (sc &SpeculationController) recommend_from_registry(require_tree bool) ?D
 	return sc.drafter_registry.select_best(sc.base_decode_ms, require_tree)
 }
 
-// register_ncm_concept_drafter registers the NCM coarse-to-fine parallel drafter in the registry.
-fn (mut sc SpeculationController) register_ncm_concept_drafter(max_width int, cost_ms f64, accept_ema f64) {
-	w := if max_width > 0 { max_width } else { sc.max_width }
-	c := if cost_ms > 0.0 { cost_ms } else { 0.18 }
-	a := if accept_ema < 0.0 { 0.0 } else if accept_ema > 1.0 { 1.0 } else { accept_ema }
-	sc.drafter_registry.register(DrafterProfile{
-		kind:          .ncm_concept
-		name:          'ncm_concept'
-		kv_bytes:      0
-		static_graph:  true
-		supports_tree: false
-		max_width:     w
-		cost_ms:       c
-		enabled:       true
-		accept_ema:    a
-	})
-}
-
-// effective_verify_rows computes the adaptive verify row budget:
-//   min(16, max(8, suffix_max_draft + 1)) when suffix speculation is enabled, else 8.
-fn effective_verify_rows(suffix_spec_on bool, suffix_max_draft int) int {
-	if !suffix_spec_on {
-		return 8
-	}
-	mut rows := suffix_max_draft + 1
-	if rows < 8 {
-		rows = 8
-	}
-	if rows > 16 {
-		rows = 16
-	}
-	return rows
-}
-
-// observe_jacobi_probe updates the controller's Jacobi free-prediction width controller.
-fn (mut sc SpeculationController) observe_jacobi_probe(curr_draft []u32) (int, JacobiProbeObservation) {
-	return sc.jacobi_width.step_jacobi(curr_draft)
-}
-
 // verify_gated_step verifies a single gated speculative proposal using the exact lossless target measure.
 pub fn (sc &SpeculationController) verify_gated_step(p []f64, q []f64, draft_tok int, min_spec_prob f64, u_accept f64, u_fallback f64) GatedVerifyResult {
 	gate_open := if draft_tok >= 0 && draft_tok < p.len && draft_tok < q.len {
@@ -446,7 +527,7 @@ pub fn (sc &SpeculationController) should_select_suffix(match_len int, suffix_wi
 	d := if sc.base_decode_ms > 1e-4 { sc.base_decode_ms } else { 10.0 }
 	bs := if batch_size > 0 { batch_size } else { 1 }
 	b_scale := if bs > 1 { 1.0 + 0.05 * f64(bs - 1) } else { 1.0 }
-	rc := sc.gamma * b_scale + sc.lookup_draft_cost_ms / d
+	rc := sc.row_cost_learner.row_cost_ratio(sc.gamma) * b_scale + sc.lookup_draft_cost_ms / d
 	mut neural_norm_tps := 1.0
 	if sc.spec_armed && (sc.has_dflash || sc.has_mtp) {
 		neural_policy := if sc.has_dflash { SpecPolicy.dflash } else { SpecPolicy.mtp }
@@ -461,6 +542,82 @@ pub fn (sc &SpeculationController) should_select_suffix(match_len int, suffix_wi
 // Updates the empirical 5-bucket Beta-geometric survival model from a verified suffix step.
 pub fn (mut sc SpeculationController) observe_suffix(match_len int, proposed int, accepted int) {
 	sc.suffix_policy.observe(match_len, proposed, accepted)
+}
+
+// Updates survival-censored log-space power calibration from observed prefix positions only
+// (positions > accepted are right-censored). Clamps cal_alpha strictly to [0.98, 1.45].
+pub fn (mut sc SpeculationController) update_calibration(pred_probs []f64, accepted int) {
+	if pred_probs.len == 0 {
+		return
+	}
+	acc := if accepted < 0 {
+		0
+	} else if accepted > pred_probs.len {
+		pred_probs.len
+	} else {
+		accepted
+	}
+	// Right-censor at first rejection: observe positions 0..min(acc+1, len)-1.
+	n_obs := if acc < pred_probs.len { acc + 1 } else { pred_probs.len }
+	ema_beta := 0.08
+	for i := 0; i < n_obs; i++ {
+		hit := if i < acc { 1.0 } else { 0.0 }
+		mut p := pred_probs[i]
+		if p < 1e-4 {
+			p = 1e-4
+		} else if p > 1.0 - 1e-4 {
+			p = 1.0 - 1e-4
+		}
+		sc.obs_acc_ema = (1.0 - ema_beta) * sc.obs_acc_ema + ema_beta * hit
+		sc.obs_pred_ema = (1.0 - ema_beta) * sc.obs_pred_ema + ema_beta * p
+	}
+	acc_c := if sc.obs_acc_ema < 1e-4 {
+		1e-4
+	} else if sc.obs_acc_ema > 1.0 - 1e-4 {
+		1.0 - 1e-4
+	} else {
+		sc.obs_acc_ema
+	}
+	pred_c := if sc.obs_pred_ema < 1e-4 {
+		1e-4
+	} else if sc.obs_pred_ema > 1.0 - 1e-4 {
+		1.0 - 1e-4
+	} else {
+		sc.obs_pred_ema
+	}
+	raw_alpha := math.log(acc_c) / math.log(pred_c)
+	sc.cal_alpha = if raw_alpha < 0.98 {
+		0.98
+	} else if raw_alpha > 1.45 {
+		1.45
+	} else {
+		raw_alpha
+	}
+}
+
+// Applies the survival-censored log-space power calibration: p_cal = p_raw ^ cal_alpha.
+pub fn (sc &SpeculationController) calibrate_prob(p_raw f64) f64 {
+	if p_raw <= 0.0 {
+		return 0.0
+	}
+	if p_raw >= 1.0 {
+		return 1.0
+	}
+	alpha := if sc.cal_alpha < 0.98 {
+		0.98
+	} else if sc.cal_alpha > 1.45 {
+		1.45
+	} else {
+		sc.cal_alpha
+	}
+	cal := math.pow(p_raw, alpha)
+	return if cal < 0.0 {
+		0.0
+	} else if cal > 1.0 {
+		1.0
+	} else {
+		cal
+	}
 }
 
 // Online 10-bin probability decile hit-rate calibrator (TandemEngine StairCut / ProbDeciles).
@@ -488,7 +645,13 @@ fn prob_decile_bin(p f32) int {
 		return 9
 	}
 	b := int(p * f32(10.0))
-	return if b < 0 { 0 } else if b > 9 { 9 } else { b }
+	return if b < 0 {
+		0
+	} else if b > 9 {
+		9
+	} else {
+		b
+	}
 }
 
 pub fn (mut pd ProbDeciles) observe(raw_p f32, accepted bool) {
@@ -500,10 +663,22 @@ pub fn (mut pd ProbDeciles) observe(raw_p f32, accepted bool) {
 pub fn (pd &ProbDeciles) calibrate(raw_p f32) f32 {
 	b := prob_decile_bin(raw_p)
 	if pd.total[b] <= f32(1e-6) {
-		return if raw_p < 0.0 { f32(0.0) } else if raw_p > 1.0 { f32(1.0) } else { raw_p }
+		return if raw_p < 0.0 {
+			f32(0.0)
+		} else if raw_p > 1.0 {
+			f32(1.0)
+		} else {
+			raw_p
+		}
 	}
 	cal := pd.hits[b] / pd.total[b]
-	return if cal < 0.0 { f32(0.0) } else if cal > 1.0 { f32(1.0) } else { cal }
+	return if cal < 0.0 {
+		f32(0.0)
+	} else if cal > 1.0 {
+		f32(1.0)
+	} else {
+		cal
+	}
 }
 
 pub struct MergedTreePlan {
@@ -583,7 +758,11 @@ pub fn staircut_admit_merged_tree(spine_toks []u32, spine_probs []f32, sib_toks 
 			q_chain *= f32(0.95)
 		}
 	}
-	final_ev := if toks.len > 0 { (f32(1.0) + cum_q) / (f32(1.0) + cost * f32(toks.len - 1)) } else { f32(0.0) }
+	final_ev := if toks.len > 0 {
+		(f32(1.0) + cum_q) / (f32(1.0) + cost * f32(toks.len - 1))
+	} else {
+		f32(0.0)
+	}
 	return MergedTreePlan{
 		tokens:  toks
 		parents: parents

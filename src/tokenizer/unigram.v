@@ -108,6 +108,7 @@ fn hex_nibble(c u8) ?u8 {
 
 // Load a HuggingFace `tokenizer.json` with a SentencePiece Unigram `"model": { "vocab": [[piece, score], ...] }`.
 pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
+	check_tokenizer_file_size(path)!
 	raw := os.read_file(path)!
 	mut j := TokJsonScanner{
 		s: raw
@@ -365,6 +366,9 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 		return error('unigram tokenizer.json missing or empty "vocab"')
 	}
 	if is_bpe {
+		if bpe_max_id > u32(1_048_576) {
+			return error('unigram tokenizer.json BPE max id ${bpe_max_id} exceeds limit 1048576')
+		}
 		pieces = []UnigramPiece{len: int(bpe_max_id) + 1}
 		for vk, vid in bpe_vocab {
 			pieces[int(vid)] = UnigramPiece{
@@ -395,10 +399,11 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 		tok.pair_merges = pm
 	}
 	if has_unk_id {
-		tok.unk_id = parsed_unk_id
-		if int(parsed_unk_id) < pieces.len {
-			tok.vocab.delete(pieces[parsed_unk_id].token)
+		if u64(parsed_unk_id) >= u64(pieces.len) {
+			return error('unigram tokenizer.json unk_id ${parsed_unk_id} out of bounds [0, ${pieces.len})')
 		}
+		tok.unk_id = parsed_unk_id
+		tok.vocab.delete(pieces[int(parsed_unk_id)].token)
 	}
 	if added.len > 0 {
 		tok.added_tokens = added
@@ -422,12 +427,12 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 
 // Normalize input text for SentencePiece: prepend SPIECE_UNDERLINE (when enabled)
 // and replace ASCII spaces with SPIECE_UNDERLINE.
-pub fn (t &UnigramTokenizer) normalize_spiece(text string) string {
+pub fn (t &UnigramTokenizer) normalize_spiece_seg(text string, prepend_dummy bool) string {
 	if text.len == 0 {
 		return ''
 	}
 	mut sb := strings.new_builder(text.len + 16)
-	if t.add_dummy_pfx {
+	if prepend_dummy {
 		sb.write_string(spiece_underline)
 	}
 	for i := 0; i < text.len; i++ {
@@ -481,11 +486,11 @@ fn (t &UnigramTokenizer) next_added_at(text string, start int) int {
 	return text.len
 }
 
-fn (t &UnigramTokenizer) encode_segment(text string) []u32 {
+fn (t &UnigramTokenizer) encode_segment(text string, is_first_segment bool) []u32 {
 	if text.len == 0 {
 		return []u32{}
 	}
-	norm := t.normalize_spiece(text)
+	norm := t.normalize_spiece_seg(text, t.add_dummy_pfx && is_first_segment)
 	n := norm.len
 	if n == 0 {
 		return []u32{}
@@ -624,7 +629,7 @@ pub fn (t &UnigramTokenizer) encode(text string) []u32 {
 		return []u32{}
 	}
 	if t.added_tokens.len == 0 {
-		return t.encode_segment(text)
+		return t.encode_segment(text, true)
 	}
 	mut out := []u32{}
 	mut pos := 0
@@ -636,7 +641,7 @@ pub fn (t &UnigramTokenizer) encode(text string) []u32 {
 			continue
 		}
 		next_pos := t.next_added_at(text, pos + 1)
-		out << t.encode_segment(text[pos..next_pos])
+		out << t.encode_segment(text[pos..next_pos], pos == 0)
 		pos = next_pos
 	}
 	return out

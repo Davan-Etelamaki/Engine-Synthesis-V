@@ -13,6 +13,50 @@ constexpr int32_t QSA_STAGE2_MAX_CAND = 4096;
 constexpr int32_t QSA_STAGE1_MAX_B = 8;
 constexpr float QSA_SCORE_BOUND = 1e30f;
 constexpr float QSA_USED_SENTINEL = -3.402823466e+38f;
+constexpr int32_t QSA_MANDATORY_SINK_PAGES = 4;
+constexpr int32_t QSA_MANDATORY_RECENT_PAGES = 8;
+
+__device__ __forceinline__ void qsa_mandatory_bounds(
+    int32_t n_pages, int32_t k_cap, int32_t& sink_n, int32_t& recent_start)
+{
+    const bool full_budget = (k_cap >= QSA_MANDATORY_SINK_PAGES + QSA_MANDATORY_RECENT_PAGES);
+    const int32_t max_sink = full_budget ? QSA_MANDATORY_SINK_PAGES : 1;
+    const int32_t max_recent = full_budget ? QSA_MANDATORY_RECENT_PAGES : 2;
+    sink_n = (n_pages < max_sink) ? n_pages : max_sink;
+    if (sink_n > k_cap) sink_n = k_cap;
+    recent_start = n_pages - max_recent;
+    if (recent_start < sink_n) recent_start = sink_n;
+    const int32_t rem = k_cap - sink_n;
+    if (n_pages - recent_start > rem) {
+        recent_start = n_pages - rem;
+    }
+}
+
+__device__ __forceinline__ int32_t qsa_pin_mandatory_pages(
+    int32_t n_pages, int32_t k_cap, int32_t* sh_chosen, bool write_chosen)
+{
+    int32_t sink_n = 0, recent_start = n_pages;
+    qsa_mandatory_bounds(n_pages, k_cap, sink_n, recent_start);
+    const int32_t recent_n = n_pages - recent_start;
+    if (write_chosen) {
+        int32_t slot = 0;
+        for (int32_t p = 0; p < sink_n; ++p) {
+            sh_chosen[slot++] = p;
+        }
+        for (int32_t p = recent_start; p < n_pages; ++p) {
+            sh_chosen[slot++] = p;
+        }
+    }
+    return sink_n + recent_n;
+}
+
+__device__ __forceinline__ bool qsa_is_mandatory_page(
+    int32_t p, int32_t n_pages, int32_t k_cap)
+{
+    int32_t sink_n = 0, recent_start = n_pages;
+    qsa_mandatory_bounds(n_pages, k_cap, sink_n, recent_start);
+    return (p < sink_n) || (p >= recent_start && p < n_pages);
+}
 
 __device__ float g_qsa_cand_scores[QSA_STAGE1_MAX_B * QSA_STAGE2_MAX_CAND];
 __device__ int32_t g_qsa_cand_pages[QSA_STAGE1_MAX_B * QSA_STAGE2_MAX_CAND];
@@ -41,34 +85,6 @@ __device__ __forceinline__ uint32_t qsa_float_to_desc_key(float x) {
 }
 
 // Vectorized 128-bit (uint4 = 16B) page scoring helpers for 128B coalescing.
-__device__ __forceinline__ float qsa_score_v1_page(
-    const __nv_fp8_e4m3* __restrict__ kp,
-    const float* __restrict__ sh_q)
-{
-    const uint4* kp4 = reinterpret_cast<const uint4*>(kp);
-    float dot = 0.0f;
-    #pragma unroll 1
-    for (int g = 0; g < QSA_IDX_DIM / 16; ++g) {
-        const uint4 v = __ldg(kp4 + g);
-        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
-        const int base = g * 16;
-        #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-            const uint32_t u = words[w];
-            __nv_fp8_e4m3 f0, f1, f2, f3;
-            f0.__x = static_cast<uint8_t>(u);
-            f1.__x = static_cast<uint8_t>(u >> 8);
-            f2.__x = static_cast<uint8_t>(u >> 16);
-            f3.__x = static_cast<uint8_t>(u >> 24);
-            dot = fmaf(sh_q[base + w * 4 + 0], (float)f0, dot);
-            dot = fmaf(sh_q[base + w * 4 + 1], (float)f1, dot);
-            dot = fmaf(sh_q[base + w * 4 + 2], (float)f2, dot);
-            dot = fmaf(sh_q[base + w * 4 + 3], (float)f3, dot);
-        }
-    }
-    return qsa_sanitize_score(dot);
-}
-
 __device__ __forceinline__ float qsa_score_v2_page(
     const half* __restrict__ k_min,
     const float* __restrict__ sh_q)
@@ -302,228 +318,7 @@ __device__ void qsa_radix_select_topk(
     __syncthreads();
 }
 
-__global__ __launch_bounds__(256) void qsa_topk_kernel(
-    const half* __restrict__ q_idx,
-    const __nv_fp8_e4m3* __restrict__ k_idx,
-    const int32_t* __restrict__ d_seqlens,
-    int32_t* __restrict__ d_topk_indices,
-    int32_t bsz,
-    int32_t top_k,
-    int32_t page_size)
-{
-    es_internal::es_pdl_wait();
-    __shared__ float sh_q[QSA_IDX_DIM];
-    __shared__ int32_t sh_chosen[1024];
-    __shared__ float sh_scores[QSA_SH_MAX_PAGES];
 
-    int b = blockIdx.x;
-    if (b >= bsz) {
-        es_internal::es_pdl_trigger_block();
-        return;
-    }
-    int tid = threadIdx.x;
-    int seqlen = d_seqlens ? d_seqlens[b] : -1;
-    // Include the active frontier page (seqlen / page_size) so tokens appended
-    // at page boundaries (seqlen % page_size == 0) are always covered.
-    int n_pages = (d_seqlens && seqlen >= 0) ? (seqlen / page_size + 1) : 0;
-    int k_cap = top_k < 1024 ? top_k : 1024;
-
-    if (!q_idx || !k_idx || n_pages <= k_cap) {
-        int eff_k = n_pages < top_k ? n_pages : top_k;
-        for (int k = tid; k < top_k; k += blockDim.x) {
-            int p = -1;
-            if (k < eff_k) {
-                p = (n_pages <= top_k) ? k : ((k == 0) ? 0 : (n_pages - eff_k + k));
-            }
-            d_topk_indices[(int64_t)b * top_k + k] = p;
-        }
-        es_internal::es_pdl_trigger_block();
-        return;
-    }
-
-    // Compute contiguous page base offset for batch item b
-    int64_t base_page = 0;
-    for (int j = 0; j < b; ++j) {
-        int sj = d_seqlens[j];
-        if (sj >= 0) base_page += (sj / page_size + 1);
-    }
-
-    // Cache q_idx[b, 0..63] in shared memory
-    if (tid < QSA_IDX_DIM) {
-        sh_q[tid] = __half2float(q_idx[(int64_t)b * QSA_IDX_DIM + tid]);
-    }
-    if (tid == 0) {
-        // Always pin sink page 0 and active frontier page n_pages - 1
-        sh_chosen[0] = 0;
-        if (k_cap > 1) sh_chosen[1] = n_pages - 1;
-    }
-    __syncthreads();
-
-    int start_slot = (k_cap > 1) ? 2 : 1;
-    __shared__ uint32_t sh_hist[2048];
-
-    bool use_cached_scores = (n_pages <= QSA_SH_MAX_PAGES);
-    if (use_cached_scores) {
-        // Compute dot-product scores once per page into shared memory
-        for (int p = tid; p < n_pages; p += blockDim.x) {
-            if (p == 0 || p == n_pages - 1) {
-                sh_scores[p] = QSA_USED_SENTINEL;
-            } else {
-                sh_scores[p] = qsa_score_v1_page(k_idx + (base_page + p) * QSA_IDX_DIM, sh_q);
-            }
-        }
-        __syncthreads();
-        qsa_radix_select_topk(
-            n_pages, k_cap - start_slot, sh_chosen + start_slot, sh_hist,
-            [&](int p) -> float { return sh_scores[p]; });
-    } else {
-        qsa_radix_select_topk(
-            n_pages, k_cap - start_slot, sh_chosen + start_slot, sh_hist,
-            [&](int p) -> float {
-                if (p == 0 || p == n_pages - 1) return QSA_USED_SENTINEL;
-                return qsa_score_v1_page(k_idx + (base_page + p) * QSA_IDX_DIM, sh_q);
-            });
-    }
-
-    // Sort chosen page indices ascending via parallel bitonic sort
-    int sort_n = 1;
-    while (sort_n < k_cap) sort_n <<= 1;
-    for (int i = k_cap + tid; i < sort_n; i += blockDim.x) {
-        sh_chosen[i] = 0x7FFFFFFF;
-    }
-    __syncthreads();
-
-    for (int size = 2; size <= sort_n; size <<= 1) {
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            int mask = stride - 1;
-            for (int idx = tid; idx < (sort_n >> 1); idx += blockDim.x) {
-                int i = ((idx & ~mask) << 1) | (idx & mask);
-                int j = i | stride;
-                bool ascending = ((i & size) == 0);
-                int32_t vi = sh_chosen[i];
-                int32_t vj = sh_chosen[j];
-                if (ascending ? (vi > vj) : (vi < vj)) {
-                    sh_chosen[i] = vj;
-                    sh_chosen[j] = vi;
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    for (int k = tid; k < top_k; k += blockDim.x) {
-        d_topk_indices[(int64_t)b * top_k + k] = (k < k_cap) ? sh_chosen[k] : -1;
-    }
-    es_internal::es_pdl_trigger_block();
-}
-
-__global__ __launch_bounds__(256) void qsa_topk_v2_kernel(
-    const half* __restrict__ q_f16,
-    const half* __restrict__ k_minmax_f16,
-    const int32_t* __restrict__ d_seqlens,
-    int32_t* __restrict__ d_topk_indices,
-    int32_t bsz,
-    int32_t max_blocks,
-    int32_t q_row_stride,
-    int32_t page_size,
-    int32_t topk_n)
-{
-    es_internal::es_pdl_wait();
-    __shared__ float sh_q[QSA_IDX_DIM];
-    __shared__ int32_t sh_chosen[1024];
-    __shared__ float sh_scores[QSA_SH_MAX_PAGES];
-    __shared__ uint32_t sh_hist[2048];
-
-    int b = blockIdx.x;
-    if (b >= bsz) {
-        es_internal::es_pdl_trigger_block();
-        return;
-    }
-    int tid = threadIdx.x;
-    int seqlen = d_seqlens ? d_seqlens[b] : -1;
-    int n_pages = (d_seqlens && seqlen >= 0) ? (seqlen / page_size + 1) : 0;
-    if (n_pages > max_blocks) n_pages = max_blocks;
-    int k_cap = topk_n < 1024 ? topk_n : 1024;
-
-    if (!q_f16 || !k_minmax_f16 || n_pages <= k_cap) {
-        int eff_k = n_pages < topk_n ? n_pages : topk_n;
-        for (int k = tid; k < topk_n; k += blockDim.x) {
-            int p = -1;
-            if (k < eff_k) {
-                p = (n_pages <= topk_n) ? k : ((k == 0) ? 0 : (n_pages - eff_k + k));
-            }
-            d_topk_indices[(int64_t)b * topk_n + k] = p;
-        }
-        es_internal::es_pdl_trigger_block();
-        return;
-    }
-
-    int64_t base_page = (int64_t)b * max_blocks;
-    const half* q_ptr = q_f16 + (int64_t)b * q_row_stride;
-
-    if (tid < QSA_IDX_DIM) {
-        sh_q[tid] = (tid < q_row_stride) ? __half2float(q_ptr[tid]) : 0.0f;
-    }
-    if (tid == 0) {
-        sh_chosen[0] = 0;
-        if (k_cap > 1) sh_chosen[1] = n_pages - 1;
-    }
-    __syncthreads();
-
-    int start_slot = (k_cap > 1) ? 2 : 1;
-
-    bool use_cached_scores = (n_pages <= QSA_SH_MAX_PAGES);
-    if (use_cached_scores) {
-        for (int p = tid; p < n_pages; p += blockDim.x) {
-            if (p == 0 || p == n_pages - 1) {
-                sh_scores[p] = QSA_USED_SENTINEL;
-            } else {
-                sh_scores[p] = qsa_score_v2_page(k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM), sh_q);
-            }
-        }
-        __syncthreads();
-        qsa_radix_select_topk(
-            n_pages, k_cap - start_slot, sh_chosen + start_slot, sh_hist,
-            [&](int p) -> float { return sh_scores[p]; });
-    } else {
-        qsa_radix_select_topk(
-            n_pages, k_cap - start_slot, sh_chosen + start_slot, sh_hist,
-            [&](int p) -> float {
-                if (p == 0 || p == n_pages - 1) return QSA_USED_SENTINEL;
-                return qsa_score_v2_page(k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM), sh_q);
-            });
-    }
-
-    int sort_n = 1;
-    while (sort_n < k_cap) sort_n <<= 1;
-    for (int i = k_cap + tid; i < sort_n; i += blockDim.x) {
-        sh_chosen[i] = 0x7FFFFFFF;
-    }
-    __syncthreads();
-
-    for (int size = 2; size <= sort_n; size <<= 1) {
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            int mask = stride - 1;
-            for (int idx = tid; idx < (sort_n >> 1); idx += blockDim.x) {
-                int i = ((idx & ~mask) << 1) | (idx & mask);
-                int j = i | stride;
-                bool ascending = ((i & size) == 0);
-                int32_t vi = sh_chosen[i];
-                int32_t vj = sh_chosen[j];
-                if (ascending ? (vi > vj) : (vi < vj)) {
-                    sh_chosen[i] = vj;
-                    sh_chosen[j] = vi;
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    for (int k = tid; k < topk_n; k += blockDim.x) {
-        d_topk_indices[(int64_t)b * topk_n + k] = (k < k_cap) ? sh_chosen[k] : -1;
-    }
-    es_internal::es_pdl_trigger_block();
-}
 
 __global__ __launch_bounds__(256) void qsa_topk_v3_kernel(
     const half* __restrict__ q_f16,
@@ -609,22 +404,14 @@ __global__ __launch_bounds__(256) void qsa_topk_v3_kernel(
         }
     }
 
-    // Always pin sink page 0 and the last 2 active frontier pages.
-    int start_slot = (k_cap >= 3) ? 3 : ((k_cap >= 2) ? 2 : 1);
-    if (tid == 0) {
-        sh_chosen[0] = 0;
-        if (k_cap >= 2) sh_chosen[1] = n_pages - 1;
-        if (k_cap >= 3) sh_chosen[2] = n_pages - 2;
-    }
+    // Always pin mandatory sink pages (0..3) and recent pages (n_pages-8..n_pages-1).
+    int start_slot = qsa_pin_mandatory_pages(n_pages, k_cap, sh_chosen, tid == 0);
     __syncthreads();
 
     bool use_cached_scores = (n_pages <= QSA_SH_MAX_PAGES);
     if (use_cached_scores) {
         for (int p = tid; p < n_pages; p += blockDim.x) {
-            bool pinned = (p == 0) ||
-                          (k_cap >= 2 && p == n_pages - 1) ||
-                          (k_cap >= 3 && p == n_pages - 2);
-            if (pinned) {
+            if (qsa_is_mandatory_page(p, n_pages, k_cap)) {
                 sh_scores[p] = QSA_USED_SENTINEL;
             } else {
                 sh_scores[p] = qsa_score_v3_page(
@@ -639,10 +426,7 @@ __global__ __launch_bounds__(256) void qsa_topk_v3_kernel(
         qsa_radix_select_topk(
             n_pages, k_cap - start_slot, sh_chosen + start_slot, sh_hist,
             [&](int p) -> float {
-                bool pinned = (p == 0) ||
-                              (k_cap >= 2 && p == n_pages - 1) ||
-                              (k_cap >= 3 && p == n_pages - 2);
-                if (pinned) return QSA_USED_SENTINEL;
+                if (qsa_is_mandatory_page(p, n_pages, k_cap)) return QSA_USED_SENTINEL;
                 return qsa_score_v3_page(
                     k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM), sh_q_min, sh_q_max);
             });
@@ -774,10 +558,7 @@ __global__ __launch_bounds__(256) void qsa_topk_stage1_chunk_kernel(
     const int64_t base_page = (int64_t)slot * max_blocks;
     for (int lp = tid; lp < local_n; lp += blockDim.x) {
         int p = p_start + lp;
-        bool pinned = IS_V3
-            ? ((p == 0) || (k_cap >= 2 && p == n_pages - 1) || (k_cap >= 3 && p == n_pages - 2))
-            : ((p == 0) || (k_cap >= 2 && p == n_pages - 1));
-        if (pinned) {
+        if (qsa_is_mandatory_page(p, n_pages, k_cap)) {
             sh_scores[lp] = QSA_USED_SENTINEL;
         } else {
             const half* k_min = k_minmax_f16 + (base_page + p) * (2 * QSA_IDX_DIM);
@@ -873,14 +654,7 @@ __global__ __launch_bounds__(256) void qsa_topk_stage2_merge_kernel(
         sh_pages[i] = g_qsa_cand_pages[cand_base + i];
     }
 
-    int start_slot = IS_V3
-        ? ((k_cap >= 3) ? 3 : ((k_cap >= 2) ? 2 : 1))
-        : ((k_cap >= 2) ? 2 : 1);
-    if (tid == 0) {
-        sh_chosen[0] = 0;
-        if (k_cap >= 2) sh_chosen[1] = n_pages - 1;
-        if (IS_V3 && k_cap >= 3) sh_chosen[2] = n_pages - 2;
-    }
+    int start_slot = qsa_pin_mandatory_pages(n_pages, k_cap, sh_chosen, tid == 0);
     __syncthreads();
 
     const int num_warps = blockDim.x >> 5;

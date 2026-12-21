@@ -1,3 +1,6 @@
+// Scope: Built-in web search, URL fetch SSRF protection, block detection, datetime, and tool injection.
+// Targets: query deduplication, SSRF guards, redirect/truncation caps, and wire-shape schema injection.
+// Invariants: invalid queries and private/blocked targets fail closed without false-positive bypasses.
 module server
 
 import json2
@@ -41,8 +44,7 @@ fn test_execute_web_search_invalid_queries() {
 	cfg := WebToolsConfig{
 		searxng_url: 'http://127.0.0.1:1'
 	}
-	for payload in ['{}', '{"query": ""}', '{"query": "   "}', '{"queries": [null, "  "]}',
-		'not-json'] {
+	for payload in ['{}', '{"query": ""}', '{"query": "   "}', '{"queries": [null, "  "]}', 'not-json'] {
 		out := execute_web_search(payload, cfg, mut cache)
 		obj := json2.decode[json2.Any](out) or { panic(err) }.as_map()
 		assert obj['success'] or { json2.Any(true) }.bool() == false
@@ -66,7 +68,8 @@ fn test_execute_web_search_multi_query_dedup_partial_fail_and_cache() {
 	}) or { panic(err) }
 
 	cfg := WebToolsConfig{
-		searxng_url: 'http://127.0.0.1:${port}'
+		searxng_url:  'http://127.0.0.1:${port}'
+		allowed_nets: '127.0.0.0/8'
 	}
 	mut cache := WebSearchCache{}
 
@@ -147,12 +150,21 @@ fn test_validate_fetch_url_ssrf_guard() {
 	}
 	assert host == '10.99.0.42'
 
-	// Loopback allowed for literal localhost names
+	// Loopback denied by default unless explicitly opted in via allowed_nets
 	for u in ['http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://[::1]:8080/'] {
-		_ := validate_fetch_url(u, '') or {
-			assert false, 'localhost ${u} should be allowed: ${err}'
-			''
+		if _ := validate_fetch_url(u, '') {
+			assert false, 'loopback ${u} must be denied by default'
+		} else {
+			assert err.msg().starts_with('ssrf_refused:')
 		}
+	}
+	_ := validate_fetch_url('http://127.0.0.1:8080/', '127.0.0.0/8') or {
+		assert false, 'loopback should be allowed when opted in via allowed_nets: ${err}'
+		''
+	}
+	_ := validate_fetch_url('http://[::1]:8080/', '::1/128') or {
+		assert false, 'IPv6 loopback should be allowed when opted in via allowed_nets: ${err}'
+		''
 	}
 
 	// Unresolvable host -> ssrf_refused
@@ -223,11 +235,18 @@ fn test_execute_web_fetch_html_redirect_block_truncation_and_obscura() {
 		return 'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
 	}) or { panic(err) }
 
-	cfg := WebToolsConfig{}
+	default_cfg := WebToolsConfig{}
+	cfg := WebToolsConfig{
+		allowed_nets: '127.0.0.0/8'
+	}
 
 	// Empty URL
 	empty_out := execute_web_fetch('{}', cfg)
 	assert json2.decode[json2.Any](empty_out) or { panic(err) }.as_map()['error_code'] or { json2.Any('') }.str() == 'invalid_request'
+
+	// Default-DENY loopback SSRF when allowed_nets is empty
+	loop_deny := execute_web_fetch('{"url":"http://127.0.0.1:${port}/ok"}', default_cfg)
+	assert json2.decode[json2.Any](loop_deny) or { panic(err) }.as_map()['error_code'] or { json2.Any('') }.str() == 'ssrf_refused'
 
 	// Direct SSRF
 	ssrf_out := execute_web_fetch('{"url":"http://169.254.169.254/latest/meta-data/"}', cfg)
@@ -263,7 +282,8 @@ fn test_execute_web_fetch_html_redirect_block_truncation_and_obscura() {
 
 	// SPA without obscura -> empty_response
 	spa_no_bin := execute_web_fetch('{"url":"http://127.0.0.1:${port}/spa"}', WebToolsConfig{
-		obscura_bin: '/nonexistent/obscura'
+		allowed_nets: '127.0.0.0/8'
+		obscura_bin:  '/nonexistent/obscura'
 	})
 	assert json2.decode[json2.Any](spa_no_bin) or { panic(err) }.as_map()['error_code'] or { json2.Any('') }.str() == 'empty_response'
 
@@ -281,7 +301,8 @@ fn test_execute_web_fetch_html_redirect_block_truncation_and_obscura() {
 		os.unsetenv('TEST_SECRET_LEAK')
 	}
 	spa_ok := execute_web_fetch('{"url":"http://127.0.0.1:${port}/spa"}', WebToolsConfig{
-		obscura_bin: tmp_script
+		allowed_nets: '127.0.0.0/8'
+		obscura_bin:  tmp_script
 	})
 	spa_obj := json2.decode[json2.Any](spa_ok) or { panic(err) }.as_map()
 	assert spa_obj['success'] or { json2.Any(false) }.bool() == true

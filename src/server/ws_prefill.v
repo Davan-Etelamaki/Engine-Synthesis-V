@@ -100,7 +100,7 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 	handshake := 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n'
 	conn.write_string(handshake) or { return }
 	conn.set_write_timeout(ws_write_timeout)
-	conn.set_read_timeout(ws_max_conn_duration)
+	conn.set_read_timeout(ws_idle_read_timeout)
 
 	mut sess := &WsResponsesSession{
 		started_at: time.now()
@@ -124,7 +124,8 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 			_ = sess.write_close(mut conn, 1000)
 			break
 		}
-		conn.set_read_timeout(ws_max_conn_duration - elapsed)
+		rem := ws_max_conn_duration - elapsed
+		conn.set_read_timeout(if rem < ws_idle_read_timeout { rem } else { ws_idle_read_timeout })
 		frame := ws_read_frame(mut reader) or {
 			if err.msg().starts_with('protocol_error:') {
 				_ = sess.write_close(mut conn, 1002)

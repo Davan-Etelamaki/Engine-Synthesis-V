@@ -247,47 +247,54 @@ pub fn parse_gguf_buffer(data []u8) !GgufManifest {
 	if version != 2 && version != 3 {
 		return error('unsupported GGUF version: ${version}')
 	}
+	const_max_count := u64(1_048_576)
 	tensor_count := rd_u64_le(data, 8)
 	kv_count := rd_u64_le(data, 16)
-	mut off := 24
+	if tensor_count > const_max_count || kv_count > const_max_count {
+		return error('GGUF count exceeds limit: tensor_count=${tensor_count} kv_count=${kv_count}')
+	}
+	data_len := u64(data.len)
+	mut off := u64(24)
 	mut arch := ''
 	mut split_idx := u16(0)
 	mut split_count := u16(1)
 
 	for _ in 0 .. int(kv_count) {
-		if off + 8 > data.len {
+		if off > data_len || data_len - off < 8 {
 			return error('truncated GGUF kv key len')
 		}
-		klen := int(rd_u64_le(data, off))
+		klen_u64 := rd_u64_le(data, int(off))
 		off += 8
-		if klen < 0 || off + klen + 4 > data.len {
+		if klen_u64 > data_len - off || data_len - off - klen_u64 < 4 {
 			return error('truncated GGUF kv key')
 		}
-		key := data[off..off + klen].bytestr()
-		off += klen
-		vtype := rd_u32_le(data, off)
+		klen := int(klen_u64)
+		key := data[int(off)..int(off) + klen].bytestr()
+		off += klen_u64
+		vtype := rd_u32_le(data, int(off))
 		off += 4
 		match vtype {
 			8 { // string
-				if off + 8 > data.len {
+				if data_len - off < 8 {
 					return error('truncated GGUF string len')
 				}
-				vlen := int(rd_u64_le(data, off))
+				vlen_u64 := rd_u64_le(data, int(off))
 				off += 8
-				if vlen < 0 || off + vlen > data.len {
+				if vlen_u64 > data_len - off {
 					return error('truncated GGUF string val')
 				}
-				val := data[off..off + vlen].bytestr()
-				off += vlen
+				vlen := int(vlen_u64)
+				val := data[int(off)..int(off) + vlen].bytestr()
+				off += vlen_u64
 				if key == 'general.architecture' {
 					arch = val
 				}
 			}
 			2 { // uint16
-				if off + 2 > data.len {
+				if data_len - off < 2 {
 					return error('truncated GGUF u16 val')
 				}
-				val := rd_u16_le(data, off)
+				val := rd_u16_le(data, int(off))
 				off += 2
 				if key == 'split.no' {
 					split_idx = val
@@ -296,13 +303,13 @@ pub fn parse_gguf_buffer(data []u8) !GgufManifest {
 				}
 			}
 			4 { // uint32
-				if off + 4 > data.len {
+				if data_len - off < 4 {
 					return error('truncated GGUF u32 val')
 				}
 				off += 4
 			}
 			10 { // uint64
-				if off + 8 > data.len {
+				if data_len - off < 8 {
 					return error('truncated GGUF u64 val')
 				}
 				off += 8
@@ -315,29 +322,30 @@ pub fn parse_gguf_buffer(data []u8) !GgufManifest {
 
 	mut tensors := []GgufTensorInfo{cap: int(tensor_count)}
 	for _ in 0 .. int(tensor_count) {
-		if off + 8 > data.len {
+		if data_len - off < 8 {
 			return error('truncated GGUF tensor name len')
 		}
-		nlen := int(rd_u64_le(data, off))
+		nlen_u64 := rd_u64_le(data, int(off))
 		off += 8
-		if nlen < 0 || off + nlen + 4 > data.len {
+		if nlen_u64 > data_len - off || data_len - off - nlen_u64 < 4 {
 			return error('truncated GGUF tensor name')
 		}
-		tname := data[off..off + nlen].bytestr()
-		off += nlen
-		ndims := int(rd_u32_le(data, off))
+		nlen := int(nlen_u64)
+		tname := data[int(off)..int(off) + nlen].bytestr()
+		off += nlen_u64
+		ndims := int(rd_u32_le(data, int(off)))
 		off += 4
-		if ndims < 0 || ndims > 8 || off + ndims * 8 + 12 > data.len {
+		if ndims < 0 || ndims > 8 || u64(ndims) * 8 + 12 > data_len - off {
 			return error('invalid or truncated GGUF tensor dims for ${tname}')
 		}
 		mut dims := []u64{cap: ndims}
 		for _ in 0 .. ndims {
-			dims << rd_u64_le(data, off)
+			dims << rd_u64_le(data, int(off))
 			off += 8
 		}
-		tid := rd_u32_le(data, off)
+		tid := rd_u32_le(data, int(off))
 		off += 4
-		toff := rd_u64_le(data, off)
+		toff := rd_u64_le(data, int(off))
 		off += 8
 		qfmt := quant_format_from_ggml_id(tid)!
 		tensors << GgufTensorInfo{
@@ -438,10 +446,11 @@ pub fn parse_espack_header(data []u8) !EspackHeader {
 	qfmt := quant_format_from_ggml_id(qid)!
 	tcount := rd_u32_le(data, 16)
 	pbytes := rd_u64_le(data, 20)
-	alen := int(rd_u32_le(data, 28))
-	if alen < 0 || 32 + alen + 4 > data.len {
+	alen_u64 := u64(rd_u32_le(data, 28))
+	if alen_u64 > u64(data.len) - 36 {
 		return error('truncated .espack arch field')
 	}
+	alen := int(alen_u64)
 	arch := data[32..32 + alen].bytestr()
 	stored_crc := rd_u32_le(data, 32 + alen)
 	calc_crc := q4bin_crc32c(data[0..32 + alen])
@@ -623,7 +632,19 @@ pub fn bf16_to_f32(bits u16) f32 {
 
 pub fn f32_to_bf16(v f32) u16 {
 	u := math.f32_bits(v)
-	return u16(u >> 16)
+	exp := (u >> 23) & u32(0xff)
+	mant := u & u32(0x7fffff)
+	if exp == u32(0xff) {
+		if mant != 0 {
+			// Preserve NaN as quiet BF16 NaN (avoid turning NaN into Inf via rounding overflow).
+			return u16((u >> 16) | u32(0x0040))
+		}
+		return u16(u >> 16)
+	}
+	// IEEE round-to-nearest-even from FP32 to BF16.
+	lsb := (u >> 16) & u32(1)
+	rounded := u + u32(0x7fff) + lsb
+	return u16(rounded >> 16)
 }
 
 fn quantize_nvfp4_nibble(v f32) u8 {
@@ -706,6 +727,10 @@ pub fn pack_mxfp8_ue8m0_to_fp8_e4m3(mxfp8_vals []u8, ue8m0_exps []u8, block_size
 	}
 	mut scales := []f32{len: num_blocks}
 	for b := 0; b < num_blocks; b++ {
+		if ue8m0_exps[b] == 0xff {
+			scales[b] = f32(math.nan())
+			continue
+		}
 		exp_unbiased := int(ue8m0_exps[b]) - 127
 		scales[b] = f32(math.pow(2.0, f64(exp_unbiased)))
 	}

@@ -151,6 +151,76 @@
         "floor": 8.0,
         "max_rel_drop_pct": 8.0
       }
+    ],
+    "nemochonk_ws_sm120": [
+      {
+        "name": "c1_code_tps",
+        "jq_path": ".c1_code.predicted_per_second",
+        "op": ">=",
+        "floor": 140.0,
+        "max_rel_drop_pct": 10.0
+      },
+      {
+        "name": "c1_prose_tps",
+        "jq_path": ".c1_prose.predicted_per_second",
+        "op": ">=",
+        "floor": 135.0,
+        "max_rel_drop_pct": 10.0
+      },
+      {
+        "name": "replay_c1_tps",
+        "jq_path": ".replay_c1.predicted_per_second",
+        "op": ">=",
+        "floor": 1450.0,
+        "max_rel_drop_pct": 10.0
+      },
+      {
+        "name": "replay_c2_agg_tps",
+        "jq_path": ".replay_c2.agg_pred_tps",
+        "op": ">=",
+        "floor": 1550.0,
+        "max_rel_drop_pct": 10.0
+      },
+      {
+        "name": "c4_decode_agg_tps",
+        "jq_path": ".c4_decode.agg_pred_tps",
+        "op": ">=",
+        "floor": 375.0,
+        "max_rel_drop_pct": 10.0
+      },
+      {
+        "name": "c6_decode_agg_tps",
+        "jq_path": ".c6_decode.agg_pred_tps",
+        "op": ">=",
+        "floor": 460.0,
+        "max_rel_drop_pct": 10.0
+      },
+      {
+        "name": "pf_8k_tps",
+        "jq_path": ".pf_8k.prompt_per_second",
+        "op": ">=",
+        "floor": 9800.0,
+        "max_rel_drop_pct": 10.0
+      },
+      {
+        "name": "long_24k_pf_tps",
+        "jq_path": ".long_24k.prompt_per_second",
+        "op": ">=",
+        "floor": 11000.0,
+        "max_rel_drop_pct": 10.0
+      },
+      {
+        "name": "mtp_desync_skips_total_after",
+        "jq_path": ".mtp_desync_skips_total_after",
+        "op": "==",
+        "floor": 0
+      },
+      {
+        "name": "wiring_alarms_total",
+        "jq_path": ".health_after.wiring_alarms_total",
+        "op": "==",
+        "floor": 0
+      }
     ]
   }
 }

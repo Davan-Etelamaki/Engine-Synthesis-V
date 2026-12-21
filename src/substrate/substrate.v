@@ -17,7 +17,7 @@ fn C.statvfs(path &char, buf &C.statvfs) int
 
 pub struct HostCapabilities {
 pub:
-	gpu_name         string = 'RTX PRO 6000 Blackwell'
+	gpu_name         string
 	compute_cap      string = '12.0'
 	vram_gib         f64    = 95.6
 	host_ram_gib     f64    = 124.0

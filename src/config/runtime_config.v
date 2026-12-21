@@ -1,8 +1,51 @@
 module config
 
 import cuda
+import math
+import os
 import strconv
 import sync
+
+#include <stdlib.h>
+#include <sys/stat.h>
+
+fn C.mkdtemp(template &char) &char
+fn C.chmod(path &char, mode u32) int
+fn C.geteuid() u32
+
+pub fn private_runtime_base_dir() string {
+	xdg := os.getenv('XDG_RUNTIME_DIR').trim_space()
+	if xdg.len > 0 && os.is_abs_path(xdg) && os.is_dir(xdg) {
+		return os.join_path(xdg, 'engine-synthesis')
+	}
+	return os.join_path(os.temp_dir(), 'engine-synthesis-${C.geteuid()}')
+}
+
+pub fn ensure_private_dir(path string) !string {
+	if path.len == 0 {
+		return error('empty private dir path')
+	}
+	os.mkdir_all(path)!
+	if os.is_link(path) {
+		return error('refusing symlink runtime directory: ${path}')
+	}
+	C.chmod(path.str, 0o700)
+	return path
+}
+
+pub fn create_private_temp_dir(prefix string) !string {
+	safe_pfx := prefix.replace('/', '_').replace('..', '_')
+	tmpl := os.join_path(os.temp_dir(), '${safe_pfx}-XXXXXX').bytes()
+	mut buf := tmpl.clone()
+	buf << 0
+	res := C.mkdtemp(&char(buf.data))
+	if res == unsafe { nil } {
+		return error('mkdtemp failed for prefix ${safe_pfx}')
+	}
+	dir := unsafe { cstring_to_vstring(res) }
+	C.chmod(dir.str, 0o700)
+	return dir
+}
 
 pub const default_contexts = 6
 pub const default_max_seq_len = 393216
@@ -10,106 +53,127 @@ pub const default_page_size = 256
 
 pub struct RuntimeConfig {
 pub mut:
-	epoch              u64
-	port               int    = 8888
-	model_dir          string
-	served_name        string = 'engine-synthesis'
-	pooling_mode       string = 'mean'
-	api_key            string
-	max_batch_size     int    = 6
-	max_seq_len        int    = default_max_seq_len
-	total_kv_tokens    i64
-	vram_reserve_gib   f64
-	contexts           int    = default_contexts
-	page_size          int    = default_page_size
-	chunk_size         int    = 16384
-	shared_chunk_size  int    = 4096
-	draft_tokens       int    = 3
-	mtp_draft_tokens   int    = 3
-	hybrid_tokens      int    = 7
-	gs_mmap_enabled    bool   = true
-	gs_mtp_ride        bool   = true
-	gs_union           bool   = true
-	min_gs_draft_len   int    = 3
-	replay_max_tokens  int    = 1023
-	replay_gate_rounds int    = 1
-	replay_relax_veto  bool   = true
-	replay_skip_mtp    bool   = true
-	replay_batch_cap   bool   = true
-	replay_ramp_cap     bool   = true
-	replay_hyst         bool   = true
-	replay_anchor_chunk bool   = true
-	sealkv_enabled     bool   = true
-	sealkv_tail_pages  int    = 1
-	xpool_reclaim      bool   = true
-	cow_snapshots      bool   = true
-	gdn_staged           bool   = true
-	gdn_deltalog_window  int    = 16
-	hc_int8              bool   = true
-	gr_coop_enabled        bool   = true
-	gdn_state_f16          bool   = true
-	mtp_shortlist_blocks   int
-	prefill_nvfp4_enabled  bool   = true
-	moe_spec_budget        int
-	spec_tree_enabled      bool
-	triangle_mix_start_qsa int    = 6
-	uniprefill_keep_ratio     f32  = 1.0
-	qsa_sparse_enabled        bool = true
-	lm_head_screen_enabled    bool = true
-	draft_lm_32k_enabled      bool = true
-	gdn_state_int8            bool = true
+	epoch               u64
+	port                int = 8888
+	model_dir           string
+	served_name         string = 'engine-synthesis'
+	pooling_mode        string = 'mean'
+	api_key             string
+	max_batch_size      int = 6
+	max_seq_len         int = default_max_seq_len
+	total_kv_tokens     i64
+	vram_reserve_gib    f64
+	contexts            int  = default_contexts
+	page_size           int  = default_page_size
+	chunk_size          int  = 16384
+	shared_chunk_size   int  = 4096
+	draft_tokens        int  = 3
+	mtp_draft_tokens    int  = 3
+	hybrid_tokens       int  = 7
+	gs_mmap_enabled     bool = true
+	gs_mtp_ride         bool = true
+	gs_union            bool = true
+	min_gs_draft_len    int  = 3
+	replay_max_tokens   int  = 1023
+	replay_gate_rounds  int  = 1
+	replay_relax_veto   bool = true
+	replay_skip_mtp     bool = true
+	replay_batch_cap    bool = true
+	replay_ramp_cap     bool = true
+	replay_hyst         bool = true
+	replay_anchor_chunk bool = true
+	sealkv_enabled      bool = true
+	sealkv_tail_pages   int  = 1
+	xpool_reclaim       bool = true
+	cow_snapshots       bool = true
+	gdn_staged          bool = true
+	gdn_deltalog_window int  = 16
+	hc_int8             bool = true
+	hc_int4             bool = true
+	gr_coop_enabled     bool = true
+	pdl_enabled         bool = true
+	// Base GDN SSM recurrent state storage precision (FP16 when true, FP32 when false).
+	// Compatible with gdn_state_int8, which layers runtime INT8 decode compression over it.
+	gdn_state_f16         bool = true
+	mtp_shortlist_blocks  int
+	prefill_nvfp4_enabled bool = true
+	moe_spec_budget       int
+	spec_tree_enabled     bool
+	// Disabled by default: triangle-mix sparse prefill masks middle tokens on 8K needle recall.
+	triangle_mix_start_qsa int
+	uniprefill_keep_ratio  f32 = 1.0
+	// Disabled by default: lossy top-64-page sparse attention drops >94% of context at 250K+ tokens.
+	qsa_sparse_enabled                bool
+	lm_head_screen_enabled            bool = true
+	draft_lm_32k_enabled              bool = true
+	batch_spec_enabled                bool
+	spec_leviathan_enabled            bool = true
+	batch_mr_splitkv_enabled          bool = true
+	batch_homogeneous_sampler_enabled bool = true
+	dflash_block2_enabled             bool
+	dflash_block2_thresh              f32 = 0.75
+	dflash_confidence_thresh          f32 = 0.05
+	dflash_tree_row_cost              f32 = 0.025
+	dflash_target_layer_offset        int
+	time_share_short_prompt_threshold int  = 256
+	time_share_window_cap             int  = 1024
+	time_share_decode_share           f32  = 0.70
+	dflash_pres_penalty_enabled       bool = true
+	dflash_mlp_fp8                    bool
+	dflash_banded_lm_enabled          bool = true
+	// Enables runtime INT8 decode compression over the base GDN SSM state storage (gdn_state_f16);
+	// not mutually exclusive with gdn_state_f16.
+	gdn_state_int8 bool
 	// Disabled by default: ballot verify measured 0.70-0.74x slower than standard MoE decode at rows=2..8.
-	moe_ballot_verify_enabled bool
-	spec_adapt_k              bool = true
-	aux_stream_overlap        bool = true
-	async_attn_enabled        bool
-	async_attn_max_splits     int
-	nvfp4_4over6_enabled      bool = true
-	moe_lda_enabled           bool = true
-	gdn_state_ef_enabled      bool = true
-	hydragen_prefix_enabled   bool = true
-	suffix_replay_enabled     bool = true
-	xgrammar_cache_enabled    bool = true
-	sparse_spec_enabled       bool = true
-	// Multi-row CUDA-graph capture gate. When true, decode forwards with
-	// bsz==1 and rows>1 (draft-verify batches) capture into CUDA graphs
-	// keyed by exact width (see cuda.GraphBucketKey.rows).
-	dev_extents        bool   = true
-	dual_stream_dma    bool   = true
-	ple_hot_rows       int    = 16384
-	ple_markov_pref    bool   = true
-	moe_conf_topk      bool
-	moe_conf_thresh    f32    = 0.92
-	nvfp4_online       bool   = true
-	nvfp4_fast_q       bool   = true
-	nvfp4_fast_dq      bool   = true
-	loop_passes        int    = 1
-	graph_buckets      []int  = [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
-	sysmem_kv_mb       int    = 32768
-	ev_draft_enabled       bool   = true
-	photon_enabled         bool   = true
-	profile_stages         bool
-	sloweave_target_itl_ms int    = 150
-	disk_cache_mb          int    = 51200
-	disk_tier_path     string = '/tmp/es_disk_tier'
-	weight_keeper_sock string
-	disk_tier_limit_gb int    = 50
-	gs_mmap_path       string
-	sysmem_recurrent_mb              int    = 4096
-	recurrent_checkpoint_interval_pp int    = 32768
-	sysmem_multimodal_mb             int    = 2048
-	vision_enabled                   bool   = true
+	moe_ballot_verify_enabled        bool
+	spec_adapt_k                     bool = true
+	aux_stream_overlap               bool = true
+	async_attn_enabled               bool
+	async_attn_max_splits            int
+	nvfp4_4over6_enabled             bool = true
+	moe_lda_enabled                  bool = true
+	gdn_state_ef_enabled             bool = true
+	hydragen_prefix_enabled          bool = true
+	suffix_replay_enabled            bool = true
+	xgrammar_cache_enabled           bool = true
+	sparse_spec_enabled              bool
+	dual_stream_dma                  bool = true
+	ple_hot_rows                     int  = 16384
+	ple_markov_pref                  bool = true
+	ple_gpu_resident                 bool = true
+	moe_conf_topk                    bool
+	moe_conf_thresh                  f32   = 0.92
+	loop_passes                      int   = 1
+	graph_buckets                    []int = [1, 2, 4, 6, 8, 16, 32, 48, 64, 128, 256]
+	sysmem_kv_mb                     int   = 32768
+	ev_draft_enabled                 bool  = true
+	photon_enabled                   bool
+	profile_stages                   bool
+	sloweave_target_itl_ms           int    = 150
+	disk_cache_mb                    int    = 51200
+	disk_tier_path                   string = os.join_path(private_runtime_base_dir(), 'es_disk_tier')
+	weight_keeper_sock               string
+	disk_tier_limit_gb               int = 50
+	gs_mmap_path                     string
+	sysmem_recurrent_mb              int  = 4096
+	recurrent_checkpoint_interval_pp int  = 32768
+	sysmem_multimodal_mb             int  = 2048
+	vision_enabled                   bool = true
 	ngram_ram                        bool
 	warmup                           bool   = true
 	default_enable_thinking          string = 'auto'
 	log_prompt                       bool
 	log_chat_requests                bool
 	loop_overlay_path                string
-	draft_mode                       string = 'mtp'
+	draft_mode                       string = 'hybrid'
 	loopcd_omega                     f32
 	loopcd_ref                       int
-	answer_temp                      f32    = -1.0
-	kva_split_layer                  int    = -1
+	loop_cd_enabled                  bool
+	loop_cd_delta_thresh             f32 = 0.02
+	loop_cd_conf_thresh              f32 = 0.92
+	loop_recur_gate                  f32
+	answer_temp                      f32 = -1.0
+	kva_split_layer                  int = -1
 	lora_spec                        string
 	abl_proj_path                    string
 	draft_model_dir                  string
@@ -125,12 +189,12 @@ pub mut:
 	power_mode                       string = 'auto'
 	deterministic                    bool
 	prefill_yield_chunks             int
-	gpu_health_interval_s            int    = 5
-	stall_sentinel_s                 int    = 120
-	exit_if_gpu_dead                 bool   = true
+	gpu_health_interval_s            int  = 5
+	stall_sentinel_s                 int  = 120
+	exit_if_gpu_dead                 bool = true
 	fault_log_path                   string
 	request_log_path                 string
-	request_log_max_mb               int    = 64
+	request_log_max_mb               int = 64
 	drop_cache_on_exit               bool
 	prefill_profile                  string = 'balanced'
 	demo_tiny                        bool
@@ -152,6 +216,12 @@ pub mut:
 	memory_data_dir                  string
 	guard_score_mode                 string = 'receipt'
 	image_guard_mode                 string = 'replace'
+	braid_kv_enabled                 bool   = true
+	sgf_orbital_enabled              bool   = true
+	relaxkv_rerope                   bool
+	factorspec_fast_forward          bool
+	selective_prefill_qkv_fp16       bool = true
+	swarm_dynamic_batch_enabled      bool = true
 }
 
 @[heap]
@@ -161,8 +231,17 @@ mut:
 	cfg RuntimeConfig
 }
 
+fn env_prefill_fp4_disabled() bool {
+	v := os.getenv_opt('EXL3_PREFILL_FP4') or { return false }
+	s := v.trim_space().to_lower()
+	return s in ['0', 'false', 'no', 'off']
+}
+
 pub fn new_config_store(initial RuntimeConfig) &ConfigStore {
 	mut cfg := initial
+	if env_prefill_fp4_disabled() {
+		cfg.prefill_nvfp4_enabled = false
+	}
 	if cfg.contexts <= 0 {
 		cfg.contexts = default_contexts
 	}
@@ -206,7 +285,6 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'replay_relax_veto' { '${c.replay_relax_veto}' }
 		'replay_skip_mtp' { '${c.replay_skip_mtp}' }
 		'replay_batch_cap' { '${c.replay_batch_cap}' }
-		'dev_extents' { '${c.dev_extents}' }
 		'replay_ramp_cap' { '${c.replay_ramp_cap}' }
 		'replay_hyst' { '${c.replay_hyst}' }
 		'replay_anchor_chunk' { '${c.replay_anchor_chunk}' }
@@ -217,7 +295,9 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'gdn_staged' { '${c.gdn_staged}' }
 		'gdn_deltalog_window' { '${c.gdn_deltalog_window}' }
 		'hc_int8' { '${c.hc_int8}' }
+		'hc_int4' { '${c.hc_int4}' }
 		'gr_coop_enabled' { '${c.gr_coop_enabled}' }
+		'pdl_enabled' { '${c.pdl_enabled}' }
 		'mtp_shortlist_blocks' { '${c.mtp_shortlist_blocks}' }
 		'prefill_nvfp4_enabled' { '${c.prefill_nvfp4_enabled}' }
 		'moe_spec_budget' { '${c.moe_spec_budget}' }
@@ -227,6 +307,21 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'qsa_sparse_enabled' { '${c.qsa_sparse_enabled}' }
 		'lm_head_screen_enabled' { '${c.lm_head_screen_enabled}' }
 		'draft_lm_32k_enabled' { '${c.draft_lm_32k_enabled}' }
+		'batch_spec_enabled' { '${c.batch_spec_enabled}' }
+		'spec_leviathan_enabled' { '${c.spec_leviathan_enabled}' }
+		'batch_mr_splitkv_enabled' { '${c.batch_mr_splitkv_enabled}' }
+		'batch_homogeneous_sampler_enabled' { '${c.batch_homogeneous_sampler_enabled}' }
+		'dflash_block2_enabled' { '${c.dflash_block2_enabled}' }
+		'dflash_block2_thresh' { '${c.dflash_block2_thresh:.3f}' }
+		'dflash_confidence_thresh' { '${c.dflash_confidence_thresh:.3f}' }
+		'dflash_tree_row_cost' { '${c.dflash_tree_row_cost:.3f}' }
+		'dflash_target_layer_offset' { '${c.dflash_target_layer_offset}' }
+		'time_share_short_prompt_threshold' { '${c.time_share_short_prompt_threshold}' }
+		'time_share_window_cap' { '${c.time_share_window_cap}' }
+		'time_share_decode_share' { '${c.time_share_decode_share:.3f}' }
+		'dflash_pres_penalty_enabled' { '${c.dflash_pres_penalty_enabled}' }
+		'dflash_mlp_fp8' { '${c.dflash_mlp_fp8}' }
+		'dflash_banded_lm_enabled' { '${c.dflash_banded_lm_enabled}' }
 		'gdn_state_int8' { '${c.gdn_state_int8}' }
 		'moe_ballot_verify_enabled' { '${c.moe_ballot_verify_enabled}' }
 		'spec_adapt_k' { '${c.spec_adapt_k}' }
@@ -242,11 +337,9 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'sparse_spec_enabled' { '${c.sparse_spec_enabled}' }
 		'dual_stream_dma' { '${c.dual_stream_dma}' }
 		'ple_markov_pref' { '${c.ple_markov_pref}' }
+		'ple_gpu_resident' { '${c.ple_gpu_resident}' }
 		'moe_conf_topk' { '${c.moe_conf_topk}' }
 		'moe_conf_thresh' { '${c.moe_conf_thresh:.3f}' }
-		'nvfp4_online' { '${c.nvfp4_online}' }
-		'nvfp4_fast_q' { '${c.nvfp4_fast_q}' }
-		'nvfp4_fast_dq' { '${c.nvfp4_fast_dq}' }
 		'loop_passes' { '${c.loop_passes}' }
 		'graph_buckets' {
 			mut parts := []string{cap: c.graph_buckets.len}
@@ -284,6 +377,10 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'draft_mode' { jstr(c.draft_mode) }
 		'loopcd_omega' { '${c.loopcd_omega:.3f}' }
 		'loopcd_ref' { '${c.loopcd_ref}' }
+		'loop_cd_enabled' { '${c.loop_cd_enabled}' }
+		'loop_cd_delta_thresh' { '${c.loop_cd_delta_thresh:.3f}' }
+		'loop_cd_conf_thresh' { '${c.loop_cd_conf_thresh:.3f}' }
+		'loop_recur_gate' { '${c.loop_recur_gate:.3f}' }
 		'answer_temp' { '${c.answer_temp:.3f}' }
 		'kva_split_layer' { '${c.kva_split_layer}' }
 		'lora_spec' { jstr(c.lora_spec) }
@@ -329,6 +426,12 @@ pub fn (c &RuntimeConfig) knob_json_value(key string) string {
 		'memory_data_dir' { jstr(c.memory_data_dir) }
 		'guard_score_mode' { jstr(c.guard_score_mode) }
 		'image_guard_mode' { jstr(c.image_guard_mode) }
+		'braid_kv_enabled' { '${c.braid_kv_enabled}' }
+		'sgf_orbital_enabled' { '${c.sgf_orbital_enabled}' }
+		'relaxkv_rerope' { '${c.relaxkv_rerope}' }
+		'factorspec_fast_forward' { '${c.factorspec_fast_forward}' }
+		'selective_prefill_qkv_fp16' { '${c.selective_prefill_qkv_fp16}' }
+		'swarm_dynamic_batch_enabled' { '${c.swarm_dynamic_batch_enabled}' }
 		else { 'null' }
 	}
 }
@@ -366,8 +469,8 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.served_name.trim_space().len == 0 {
 		return error('served_name must not be empty')
 	}
-	if cfg.max_batch_size < 1 || cfg.max_batch_size > 256 || cfg.contexts < 1 || cfg.contexts > 256 {
-		return error('max_batch_size and contexts must be in 1..256, got batch=${cfg.max_batch_size} contexts=${cfg.contexts}')
+	if cfg.max_batch_size < 1 || cfg.max_batch_size > 4096 || cfg.contexts < 1 || cfg.contexts > 4096 {
+		return error('max_batch_size and contexts must be in 1..4096, got batch=${cfg.max_batch_size} contexts=${cfg.contexts}')
 	}
 	if cfg.max_seq_len < 64 || cfg.max_seq_len > 393216 {
 		return error('max_seq_len must be in 64..393216, got ${cfg.max_seq_len}')
@@ -413,11 +516,13 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.replay_gate_rounds < 0 || cfg.replay_gate_rounds > 16 {
 		return error('replay_gate_rounds must be in 0..16, got ${cfg.replay_gate_rounds}')
 	}
-	if cfg.moe_conf_thresh < 0.0 || cfg.moe_conf_thresh > 1.0 {
-		return error('moe_conf_thresh must be in 0.0..1.0, got ${cfg.moe_conf_thresh}')
+	if math.is_nan(f64(cfg.moe_conf_thresh)) || math.is_inf(f64(cfg.moe_conf_thresh), 0)
+		|| cfg.moe_conf_thresh < 0.0 || cfg.moe_conf_thresh > 1.0 {
+		return error('moe_conf_thresh must be a finite value in 0.0..1.0, got ${cfg.moe_conf_thresh}')
 	}
-	if cfg.vram_reserve_gib < 0.0 || cfg.vram_reserve_gib > 64.0 {
-		return error('vram_reserve_gib must be in 0.0..64.0, got ${cfg.vram_reserve_gib}')
+	if math.is_nan(cfg.vram_reserve_gib) || math.is_inf(cfg.vram_reserve_gib, 0)
+		|| cfg.vram_reserve_gib < 0.0 || cfg.vram_reserve_gib > 64.0 {
+		return error('vram_reserve_gib must be a finite value in 0.0..64.0, got ${cfg.vram_reserve_gib}')
 	}
 	if cfg.chunk_size < 64 || cfg.chunk_size > cfg.max_seq_len || cfg.shared_chunk_size < 64 || cfg.shared_chunk_size > cfg.chunk_size {
 		return error('invalid chunk sizes: chunk=${cfg.chunk_size} shared=${cfg.shared_chunk_size}')
@@ -456,8 +561,19 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.triangle_mix_start_qsa < 0 || cfg.triangle_mix_start_qsa > 64 {
 		return error('triangle_mix_start_qsa must be in 0..64, got ${cfg.triangle_mix_start_qsa}')
 	}
-	if cfg.uniprefill_keep_ratio < 0.25 || cfg.uniprefill_keep_ratio > 1.0 {
-		return error('uniprefill_keep_ratio must be in 0.25..1.0, got ${cfg.uniprefill_keep_ratio}')
+	if math.is_nan(f64(cfg.uniprefill_keep_ratio)) || math.is_inf(f64(cfg.uniprefill_keep_ratio), 0)
+		|| cfg.uniprefill_keep_ratio < 0.25 || cfg.uniprefill_keep_ratio > 1.0 {
+		return error('uniprefill_keep_ratio must be a finite value in 0.25..1.0, got ${cfg.uniprefill_keep_ratio}')
+	}
+	for name, fv in {
+		'dflash_block2_thresh':     f64(cfg.dflash_block2_thresh)
+		'dflash_confidence_thresh': f64(cfg.dflash_confidence_thresh)
+		'dflash_tree_row_cost':     f64(cfg.dflash_tree_row_cost)
+		'time_share_decode_share':  f64(cfg.time_share_decode_share)
+	} {
+		if math.is_nan(fv) || math.is_inf(fv, 0) {
+			return error('${name} must be finite, got ${fv}')
+		}
 	}
 	if cfg.async_attn_max_splits < 0 || cfg.async_attn_max_splits > 128 {
 		return error('async_attn_max_splits must be in 0..128, got ${cfg.async_attn_max_splits}')
@@ -474,17 +590,31 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.default_enable_thinking !in ['auto', 'true', 'false'] {
 		return error('default_enable_thinking must be auto, true, or false, got ${cfg.default_enable_thinking}')
 	}
-	if cfg.draft_mode !in ['mtp', 'dflash', 'ngram', 'off'] {
-		return error('draft_mode must be mtp, dflash, ngram, or off, got ${cfg.draft_mode}')
+	if cfg.draft_mode !in ['mtp', 'hybrid', 'dflash', 'ngram', 'off'] {
+		return error('draft_mode must be mtp, hybrid, dflash, ngram, or off, got ${cfg.draft_mode}')
 	}
-	if cfg.loopcd_omega < 0.0 || cfg.loopcd_omega > 2.0 {
-		return error('loopcd_omega must be in 0.0..2.0, got ${cfg.loopcd_omega}')
+	if math.is_nan(f64(cfg.loopcd_omega)) || math.is_inf(f64(cfg.loopcd_omega), 0)
+		|| cfg.loopcd_omega < 0.0 || cfg.loopcd_omega > 2.0 {
+		return error('loopcd_omega must be a finite value in 0.0..2.0, got ${cfg.loopcd_omega}')
 	}
 	if cfg.loopcd_ref < 0 || cfg.loopcd_ref > 4 {
 		return error('loopcd_ref must be in 0..4, got ${cfg.loopcd_ref}')
 	}
-	if cfg.answer_temp < -1.0 || cfg.answer_temp > 2.0 {
-		return error('answer_temp must be in -1.0..2.0, got ${cfg.answer_temp}')
+	if math.is_nan(f64(cfg.loop_cd_delta_thresh)) || math.is_inf(f64(cfg.loop_cd_delta_thresh), 0)
+		|| cfg.loop_cd_delta_thresh < 0.0 || cfg.loop_cd_delta_thresh > 1.0 {
+		return error('loop_cd_delta_thresh must be a finite value in 0.0..1.0, got ${cfg.loop_cd_delta_thresh}')
+	}
+	if math.is_nan(f64(cfg.loop_cd_conf_thresh)) || math.is_inf(f64(cfg.loop_cd_conf_thresh), 0)
+		|| cfg.loop_cd_conf_thresh < 0.0 || cfg.loop_cd_conf_thresh > 1.0 {
+		return error('loop_cd_conf_thresh must be a finite value in 0.0..1.0, got ${cfg.loop_cd_conf_thresh}')
+	}
+	if math.is_nan(f64(cfg.loop_recur_gate)) || math.is_inf(f64(cfg.loop_recur_gate), 0)
+		|| cfg.loop_recur_gate < 0.0 || cfg.loop_recur_gate > 1.0 {
+		return error('loop_recur_gate must be a finite value in 0.0..1.0, got ${cfg.loop_recur_gate}')
+	}
+	if math.is_nan(f64(cfg.answer_temp)) || math.is_inf(f64(cfg.answer_temp), 0)
+		|| cfg.answer_temp < -1.0 || cfg.answer_temp > 2.0 {
+		return error('answer_temp must be a finite value in -1.0..2.0, got ${cfg.answer_temp}')
 	}
 	if cfg.kva_split_layer < -1 || cfg.kva_split_layer > 128 {
 		return error('kva_split_layer must be in -1..128, got ${cfg.kva_split_layer}')
@@ -492,8 +622,9 @@ pub fn validate_config(cfg RuntimeConfig) ! {
 	if cfg.kv_resident_tokens < 0 || cfg.kv_resident_tokens > 393216 {
 		return error('kv_resident_tokens must be in 0..393216, got ${cfg.kv_resident_tokens}')
 	}
-	if cfg.kv_codec !in ['nvfp4', 'fp8', 'fp8_e4m3', 'q8', 'k8v8', 'k8v4', 'k4v4', 'turbo4', 'fp16', 'tq3', 'tq4'] {
-		return error('kv_codec must be nvfp4, fp8, fp8_e4m3, q8, k8v8, k8v4, k4v4, turbo4, fp16, tq3, or tq4, got ${cfg.kv_codec}')
+	if cfg.kv_codec !in ['nvfp4', 'fp8', 'fp8_e4m3', 'q8', 'k8v8', 'k8v4', 'k4v4', 'turbo4', 'fp16',
+		'tq3', 'tq4', 'aqua_kv'] {
+		return error('kv_codec must be nvfp4, fp8, fp8_e4m3, q8, k8v8, k8v4, k4v4, turbo4, fp16, tq3, tq4, or aqua_kv, got ${cfg.kv_codec}')
 	}
 	if cfg.pooling_mode !in ['mean', 'last'] {
 		return error('pooling_mode must be mean or last, got ${cfg.pooling_mode}')
@@ -553,13 +684,14 @@ pub fn validate_startup_kv_codec(raw string) ! {
 
 pub fn apply_prefill_profile(mut cfg RuntimeConfig, raw_profile string) ! {
 	p := raw_profile.trim_space().to_lower()
+	prefill_nvfp4 := !env_prefill_fp4_disabled()
 	match p {
 		'balanced', 'default' {
 			cfg.prefill_profile = 'balanced'
 			cfg.chunk_size = 16384
 			cfg.shared_chunk_size = 4096
 			cfg.prefill_yield_chunks = 0
-			cfg.prefill_nvfp4_enabled = true
+			cfg.prefill_nvfp4_enabled = prefill_nvfp4
 			cfg.sloweave_target_itl_ms = 150
 		}
 		'low_latency', 'interactive', 'latency' {
@@ -567,7 +699,7 @@ pub fn apply_prefill_profile(mut cfg RuntimeConfig, raw_profile string) ! {
 			cfg.chunk_size = 4096
 			cfg.shared_chunk_size = 2048
 			cfg.prefill_yield_chunks = 2
-			cfg.prefill_nvfp4_enabled = true
+			cfg.prefill_nvfp4_enabled = prefill_nvfp4
 			cfg.sloweave_target_itl_ms = 50
 		}
 		'throughput', 'batch', 'max_throughput' {
@@ -575,7 +707,7 @@ pub fn apply_prefill_profile(mut cfg RuntimeConfig, raw_profile string) ! {
 			cfg.chunk_size = 32768
 			cfg.shared_chunk_size = 8192
 			cfg.prefill_yield_chunks = 0
-			cfg.prefill_nvfp4_enabled = true
+			cfg.prefill_nvfp4_enabled = prefill_nvfp4
 			cfg.sloweave_target_itl_ms = 250
 		}
 		'eco', 'memory', 'low_mem' {
@@ -583,7 +715,7 @@ pub fn apply_prefill_profile(mut cfg RuntimeConfig, raw_profile string) ! {
 			cfg.chunk_size = 2048
 			cfg.shared_chunk_size = 1024
 			cfg.prefill_yield_chunks = 4
-			cfg.prefill_nvfp4_enabled = true
+			cfg.prefill_nvfp4_enabled = prefill_nvfp4
 			cfg.sloweave_target_itl_ms = 200
 		}
 		else {
@@ -633,7 +765,9 @@ fn parse_bool(val string, key string) !bool {
 	return match v {
 		'1', 'true', 'yes', 'on' { true }
 		'0', 'false', 'no', 'off' { false }
-		else { error(tag_violation('invalid boolean value: ${val}', key, 'parse', '{"enum_values":["true","false"]}')) }
+		else {
+			error(tag_violation('invalid boolean value: ${val}', key, 'parse', '{"enum_values":["true","false"]}'))
+		}
 	}
 }
 
@@ -663,6 +797,9 @@ fn parse_desc_float(val string, key string) !f64 {
 	}
 	f := strconv.atof64(val.trim_space()) or {
 		return error(tag_violation('invalid float for ${key}: ${val}', key, 'parse', '{"type":"float"}'))
+	}
+	if math.is_nan(f) || math.is_inf(f, 0) {
+		return error(tag_violation('${key} must be a finite float: ${val}', key, 'finite', '{"type":"float"}'))
 	}
 	if f < d.min_v || f > d.max_v {
 		return error(tag_violation('${key} out of range [${fmt_num(d.min_v)}..${fmt_num(d.max_v)}]: ${f}',
@@ -708,6 +845,7 @@ fn sync_cuda_atomics(cfg RuntimeConfig) {
 	cuda.set_moe_ballot_verify_enabled(if cfg.moe_ballot_verify_enabled { 1 } else { 0 })
 	cuda.set_nvfp4_4over6_enabled(if cfg.nvfp4_4over6_enabled { 1 } else { 0 })
 	cuda.set_moe_lda_enabled(if cfg.moe_lda_enabled { 1 } else { 0 })
+	cuda.set_pdl_enabled(if cfg.pdl_enabled { 1 } else { 0 })
 	cuda.set_sealkv_max_splits(effective_sealkv_max_splits(cfg))
 	cuda.set_deterministic_mode(cfg.deterministic)
 }
@@ -730,6 +868,16 @@ pub fn (mut s ConfigStore) set_vram_reserve_gib(gib f64) !RuntimeConfig {
 	next.epoch = s.cfg.epoch + 1
 	s.cfg = next
 	return next
+}
+
+pub fn (mut s ConfigStore) restore_snapshot(prev RuntimeConfig) {
+	s.mu.@lock()
+	defer {
+		s.mu.unlock()
+	}
+	mut restored := prev
+	restored.graph_buckets = prev.graph_buckets.clone()
+	s.cfg = restored
 }
 
 pub fn (mut s ConfigStore) reallocate_capacity(max_batch_size int, max_seq_len int, total_kv_tokens i64) !RuntimeConfig {
@@ -829,11 +977,6 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'replay_batch_cap' {
 			cfg.replay_batch_cap = parse_bool(val, key)!
 		}
-		'dev_extents' {
-			// I-1 phase-1 gate. Live like the other rider knobs; graphs and
-			// captured buckets persist, so flip-off returns to eager verify.
-			cfg.dev_extents = parse_bool(val, key)!
-		}
 		'replay_ramp_cap' {
 			cfg.replay_ramp_cap = parse_bool(val, key)!
 		}
@@ -869,8 +1012,14 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'hc_int8' {
 			cfg.hc_int8 = parse_bool(val, key)!
 		}
+		'hc_int4' {
+			cfg.hc_int4 = parse_bool(val, key)!
+		}
 		'gr_coop_enabled' {
 			cfg.gr_coop_enabled = parse_bool(val, key)!
+		}
+		'pdl_enabled' {
+			cfg.pdl_enabled = parse_bool(val, key)!
 		}
 		'mtp_shortlist_blocks' {
 			cfg.mtp_shortlist_blocks = parse_desc_int(val, key)!
@@ -900,6 +1049,55 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'draft_lm_32k_enabled' {
 			cfg.draft_lm_32k_enabled = parse_bool(val, key)!
 		}
+		'batch_spec_enabled' {
+			cfg.batch_spec_enabled = parse_bool(val, key)!
+		}
+		'spec_leviathan_enabled' {
+			cfg.spec_leviathan_enabled = parse_bool(val, key)!
+		}
+		'batch_mr_splitkv_enabled' {
+			cfg.batch_mr_splitkv_enabled = parse_bool(val, key)!
+		}
+		'batch_homogeneous_sampler_enabled' {
+			cfg.batch_homogeneous_sampler_enabled = parse_bool(val, key)!
+		}
+		'dflash_block2_enabled' {
+			cfg.dflash_block2_enabled = parse_bool(val, key)!
+		}
+		'dflash_block2_thresh' {
+			f := parse_desc_float(val, key)!
+			cfg.dflash_block2_thresh = f32(f)
+		}
+		'dflash_confidence_thresh' {
+			f := parse_desc_float(val, key)!
+			cfg.dflash_confidence_thresh = f32(f)
+		}
+		'dflash_tree_row_cost' {
+			f := parse_desc_float(val, key)!
+			cfg.dflash_tree_row_cost = f32(f)
+		}
+		'dflash_target_layer_offset' {
+			cfg.dflash_target_layer_offset = parse_desc_int(val, key)!
+		}
+		'time_share_short_prompt_threshold' {
+			cfg.time_share_short_prompt_threshold = parse_desc_int(val, key)!
+		}
+		'time_share_window_cap' {
+			cfg.time_share_window_cap = parse_desc_int(val, key)!
+		}
+		'time_share_decode_share' {
+			f := parse_desc_float(val, key)!
+			cfg.time_share_decode_share = f32(f)
+		}
+		'dflash_pres_penalty_enabled' {
+			cfg.dflash_pres_penalty_enabled = parse_bool(val, key)!
+		}
+		'dflash_mlp_fp8' {
+			cfg.dflash_mlp_fp8 = parse_bool(val, key)!
+		}
+		'dflash_banded_lm_enabled' {
+			cfg.dflash_banded_lm_enabled = parse_bool(val, key)!
+		}
 		'gdn_state_int8' {
 			cfg.gdn_state_int8 = parse_bool(val, key)!
 		}
@@ -923,6 +1121,9 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'moe_lda_enabled' {
 			cfg.moe_lda_enabled = parse_bool(val, key)!
+		}
+		'ple_gpu_resident' {
+			cfg.ple_gpu_resident = parse_bool(val, key)!
 		}
 		'gdn_state_ef_enabled' {
 			cfg.gdn_state_ef_enabled = parse_bool(val, key)!
@@ -951,15 +1152,6 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		'moe_conf_thresh' {
 			f := parse_desc_float(val, key)!
 			cfg.moe_conf_thresh = f32(f)
-		}
-		'nvfp4_online' {
-			cfg.nvfp4_online = parse_bool(val, key)!
-		}
-		'nvfp4_fast_q' {
-			cfg.nvfp4_fast_q = parse_bool(val, key)!
-		}
-		'nvfp4_fast_dq' {
-			cfg.nvfp4_fast_dq = parse_bool(val, key)!
 		}
 		'loop_passes' {
 			cfg.loop_passes = parse_desc_int(val, key)!
@@ -1015,9 +1207,9 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'draft_mode' {
 			v := val.trim_space().to_lower()
-			if v !in ['mtp', 'dflash', 'ngram', 'off'] {
-				return error(tag_violation('draft_mode must be mtp, dflash, ngram, or off: ${val}',
-					'draft_mode', 'enum_values', '{"enum_values":["mtp","dflash","ngram","off"]}'))
+			if v !in ['mtp', 'hybrid', 'dflash', 'ngram', 'off'] {
+				return error(tag_violation('draft_mode must be mtp, hybrid, dflash, ngram, or off: ${val}',
+					'draft_mode', 'enum_values', '{"enum_values":["mtp","hybrid","dflash","ngram","off"]}'))
 			}
 			cfg.draft_mode = v
 		}
@@ -1027,6 +1219,21 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 		}
 		'loopcd_ref' {
 			cfg.loopcd_ref = parse_desc_int(val, key)!
+		}
+		'loop_cd_enabled' {
+			cfg.loop_cd_enabled = parse_bool(val, key)!
+		}
+		'loop_cd_delta_thresh' {
+			f := parse_desc_float(val, key)!
+			cfg.loop_cd_delta_thresh = f32(f)
+		}
+		'loop_cd_conf_thresh' {
+			f := parse_desc_float(val, key)!
+			cfg.loop_cd_conf_thresh = f32(f)
+		}
+		'loop_recur_gate' {
+			f := parse_desc_float(val, key)!
+			cfg.loop_recur_gate = f32(f)
 		}
 		'answer_temp' {
 			f := parse_desc_float(val, key)!
@@ -1139,7 +1346,26 @@ fn apply_knob_locked(mut cfg RuntimeConfig, key string, val string) ! {
 			}
 			cfg.image_guard_mode = v
 		}
-		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'total_kv_tokens', 'contexts', 'page_size',
+		'braid_kv_enabled' {
+			cfg.braid_kv_enabled = parse_bool(val, key)!
+		}
+		'sgf_orbital_enabled' {
+			cfg.sgf_orbital_enabled = parse_bool(val, key)!
+		}
+		'relaxkv_rerope' {
+			cfg.relaxkv_rerope = parse_bool(val, key)!
+		}
+		'factorspec_fast_forward' {
+			cfg.factorspec_fast_forward = parse_bool(val, key)!
+		}
+		'selective_prefill_qkv_fp16' {
+			cfg.selective_prefill_qkv_fp16 = parse_bool(val, key)!
+		}
+		'swarm_dynamic_batch_enabled' {
+			cfg.swarm_dynamic_batch_enabled = parse_bool(val, key)!
+		}
+		'port', 'model_dir', 'max_batch_size', 'max_seq_len', 'total_kv_tokens', 'contexts',
+		'page_size',
 		'ple_hot_rows', 'gs_mmap_path', 'disk_tier_path', 'weight_keeper_sock', 'gdn_state_f16',
 		'sysmem_recurrent_mb', 'sysmem_multimodal_mb', 'vision_enabled', 'ngram_ram', 'warmup',
 		'loop_overlay_path', 'kva_split_layer', 'lora_spec', 'abl_proj_path', 'draft_model_dir',

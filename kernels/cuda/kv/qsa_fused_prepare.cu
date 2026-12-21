@@ -15,6 +15,13 @@ constexpr int QSA_RING_MASK = QSA_RING_SLOTS - 1;
 constexpr int QSA_COMPRESS_RATIO = 4;
 constexpr int QSA_BM32 = 32;
 constexpr int QSA_THREADS = 256;
+constexpr float QSA_PREP_LOG2E = 1.4426950408889634f;
+
+__device__ __forceinline__ float qsa_prep_ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
 
 // Order-preserving float -> uint32 key for radix selection.
 __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
@@ -29,9 +36,16 @@ __device__ __forceinline__ bool qsa_better(float va, int32_t ia, float vb, int32
 }
 
 __device__ __forceinline__ float qsa_block_sum(float v, float* sh_red, int d, int n_threads) {
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+    if (n_threads >= 32) {
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, mask);
+        }
+    } else {
+        const unsigned int active = (1u << n_threads) - 1u;
+        for (int mask = n_threads >> 1; mask > 0; mask >>= 1) {
+            v += __shfl_xor_sync(active, v, mask);
+        }
     }
     if (n_threads <= 32) return v;
     const int lane = d & 31;
@@ -54,10 +68,18 @@ __device__ __forceinline__ float qsa_block_sum(float v, float* sh_red, int d, in
 __device__ __forceinline__ void qsa_block_sum2(
     float v0, float v1, float* sh_red, int d, int n_threads, float& out0, float& out1)
 {
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
-        v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+    if (n_threads >= 32) {
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            v0 += __shfl_xor_sync(0xFFFFFFFFu, v0, mask);
+            v1 += __shfl_xor_sync(0xFFFFFFFFu, v1, mask);
+        }
+    } else {
+        const unsigned int active = (1u << n_threads) - 1u;
+        for (int mask = n_threads >> 1; mask > 0; mask >>= 1) {
+            v0 += __shfl_xor_sync(active, v0, mask);
+            v1 += __shfl_xor_sync(active, v1, mask);
+        }
     }
     if (n_threads <= 32) {
         out0 = v0;
@@ -91,9 +113,16 @@ __device__ __forceinline__ void qsa_block_sum2(
 }
 
 __device__ __forceinline__ float qsa_block_max(float v, float* sh_red, int d, int n_threads) {
-    #pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+    if (n_threads >= 32) {
+        #pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, mask));
+        }
+    } else {
+        const unsigned int active = (1u << n_threads) - 1u;
+        for (int mask = n_threads >> 1; mask > 0; mask >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(active, v, mask));
+        }
     }
     if (n_threads <= 32) return v;
     const int lane = d & 31;
@@ -313,14 +342,17 @@ __global__ __launch_bounds__(QSA_BM32 * 4) void qsa_indexer_bm32_score_fp8_kerne
 
     es_internal::es_pdl_wait();
 
-    if (b < num_blocks) {
-        float partial = 0.0f;
-        for (int h = 0; h < n_heads; ++h) {
-            const float hw = head_weights ? __half2float(__ldg(head_weights + h)) : 1.0f;
-            const float ks = k_blk_scales[(int64_t)b * n_heads + h];
+    const bool valid_b = (b < num_blocks);
+    float partial = 0.0f;
+    for (int h = 0; h < n_heads; ++h) {
+        float hw = 0.0f;
+        float ks = 0.0f;
+        float dot = 0.0f;
+        if (valid_b) {
+            hw = head_weights ? __half2float(__ldg(head_weights + h)) : 1.0f;
+            ks = k_blk_scales[(int64_t)b * n_heads + h];
             const half* q_ptr = q_idx + (int64_t)h * head_dim;
             const uint8_t* k_ptr = k_blk_fp8 + ((int64_t)b * n_heads + h) * head_dim;
-            float dot = 0.0f;
             if ((head_dim & 15) == 0) {
                 for (int d = lane_g * 4; d < head_dim; d += 16) {
                     const uint32_t k4 = *reinterpret_cast<const uint32_t*>(k_ptr + d);
@@ -344,17 +376,17 @@ __global__ __launch_bounds__(QSA_BM32 * 4) void qsa_indexer_bm32_score_fp8_kerne
                     dot = fmaf(__half2float(q_ptr[d]), (float)f8, dot);
                 }
             }
-            // Reduce across the 4-thread group for this block.
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
-            if (lane_g == 0) {
-                const float relu_s = fmaxf(dot * ks, 0.0f);
-                partial = fmaf(relu_s, hw, partial);
-            }
         }
-        if (lane_g == 0) {
-            out_all_scores[b] = partial;
+        // Reduce across the 4-thread group for this block; all 32 lanes participate.
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+        if (valid_b && lane_g == 0) {
+            const float relu_s = fmaxf(dot * ks, 0.0f);
+            partial = fmaf(relu_s, hw, partial);
         }
+    }
+    if (valid_b && lane_g == 0) {
+        out_all_scores[b] = partial;
     }
     es_internal::es_pdl_trigger();
 }
@@ -362,13 +394,35 @@ __global__ __launch_bounds__(QSA_BM32 * 4) void qsa_indexer_bm32_score_fp8_kerne
 // Radix-select fallback for >65K blocks (or explicit radix path):
 // 4-pass MSB-first 8-bit radix selection finds the exact K-th largest threshold in O(N),
 // then extracts exact Top-K (sorted descending with deterministic lowest-ID tie-break).
+__global__ __launch_bounds__(QSA_THREADS) void qsa_radix_init_kernel(
+    uint32_t* __restrict__ hist256,
+    uint32_t* __restrict__ d_prefix_val,
+    uint32_t* __restrict__ d_remaining_k,
+    uint32_t* __restrict__ d_count_gt,
+    uint32_t* __restrict__ d_count_eq,
+    uint32_t top_k)
+{
+    es_internal::es_pdl_wait();
+    const int tid = (int)threadIdx.x;
+    if (tid < 256) {
+        hist256[tid] = 0u;
+    }
+    if (tid == 0) {
+        *d_prefix_val = 0u;
+        *d_remaining_k = top_k;
+        *d_count_gt = 0u;
+        *d_count_eq = 0u;
+    }
+    es_internal::es_pdl_trigger();
+}
+
 __global__ __launch_bounds__(QSA_THREADS) void qsa_radix_hist_pass_kernel(
     const float* __restrict__ scores,
     uint32_t* __restrict__ hist256,
+    const uint32_t* __restrict__ d_prefix_val,
     int num_blocks,
     int shift,
-    uint32_t prefix_mask,
-    uint32_t prefix_val)
+    uint32_t prefix_mask)
 {
     __shared__ uint32_t sh_h[256];
     const int tid = (int)threadIdx.x;
@@ -378,6 +432,7 @@ __global__ __launch_bounds__(QSA_THREADS) void qsa_radix_hist_pass_kernel(
     __syncthreads();
 
     es_internal::es_pdl_wait();
+    const uint32_t prefix_val = *d_prefix_val;
 
     for (int i = start_i; i < num_blocks; i += stride) {
         uint32_t key = float_to_ordered_u32(scores[i]);
@@ -391,29 +446,59 @@ __global__ __launch_bounds__(QSA_THREADS) void qsa_radix_hist_pass_kernel(
     es_internal::es_pdl_trigger();
 }
 
-__global__ void qsa_radix_step_kernel(
-    const uint32_t* __restrict__ hist256,
+// Single-warp (32-lane) radix step: scans hist256[255..0] in parallel, updates
+// *d_prefix_val and *d_remaining_k, and clears hist256[0..255] in parallel for
+// the next pass (eliminates host sync, D2H copy, cudaMemsetAsync, and <<<1,1>>>).
+__global__ __launch_bounds__(32) void qsa_radix_step_kernel(
+    uint32_t* __restrict__ hist256,
     uint32_t* __restrict__ d_prefix_val,
     uint32_t* __restrict__ d_remaining_k,
     int shift)
 {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (blockIdx.x != 0) return;
+    const int lane = (int)threadIdx.x;
     es_internal::es_pdl_wait();
+
     uint32_t rem = *d_remaining_k;
-    uint32_t acc = 0u;
+    uint32_t chunk_acc = 0u;
     int chosen_bucket = 0;
-    // Scan from highest bucket (255) down to 0 for top-K largest.
-    for (int b = 255; b >= 0; --b) {
-        uint32_t c = hist256[b];
-        if (acc + c >= rem) {
-            chosen_bucket = b;
-            rem -= acc;
-            break;
+    bool found = false;
+
+    #pragma unroll
+    for (int chunk = 7; chunk >= 0; --chunk) {
+        const int b = chunk * 32 + lane;
+        const uint32_t c = hist256[b];
+        hist256[b] = 0u;
+
+        // Inclusive suffix sum across the 32 lanes (lane 31 down to lane 0).
+        uint32_t inc = c;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t n = __shfl_down_sync(0xFFFFFFFFu, inc, off);
+            if (lane + off < 32) inc += n;
         }
-        acc += c;
+        const uint32_t chunk_total = __shfl_sync(0xFFFFFFFFu, inc, 0);
+        if (!found && chunk_acc + chunk_total >= rem) {
+            const uint32_t prev_acc = chunk_acc + inc - c;
+            const uint32_t cur_acc = chunk_acc + inc;
+            const bool hit = (cur_acc >= rem) && (prev_acc < rem);
+            const uint32_t hit_mask = __ballot_sync(0xFFFFFFFFu, hit);
+            if (hit_mask != 0u) {
+                const int win_lane = 31 - __clz(hit_mask);
+                const uint32_t win_prev = __shfl_sync(0xFFFFFFFFu, prev_acc, win_lane);
+                chosen_bucket = chunk * 32 + win_lane;
+                rem -= win_prev;
+                found = true;
+            }
+        }
+        chunk_acc += chunk_total;
     }
-    *d_prefix_val |= ((uint32_t)chosen_bucket << shift);
-    *d_remaining_k = rem;
+
+    if (lane == 0) {
+        *d_prefix_val |= ((uint32_t)chosen_bucket << shift);
+        *d_remaining_k = rem;
+    }
+    __syncwarp();
     es_internal::es_pdl_trigger();
 }
 
@@ -552,12 +637,12 @@ __global__ __launch_bounds__(QSA_THREADS) void qsa_sparse_verify_splitk_pass1_ke
             float alpha, p, m_new;
             if (score > m_i) {
                 m_new = score;
-                alpha = (m_i == -FLT_MAX) ? 0.0f : expf(m_i - score);
+                alpha = (m_i == -FLT_MAX) ? 0.0f : qsa_prep_ex2_approx((m_i - score) * QSA_PREP_LOG2E);
                 p = 1.0f;
             } else {
                 m_new = m_i;
                 alpha = 1.0f;
-                p = expf(score - m_i);
+                p = qsa_prep_ex2_approx((score - m_i) * QSA_PREP_LOG2E);
             }
             l_i = fmaf(l_i, alpha, p);
             o_i = fmaf(o_i, alpha, p * __half2float(v_cache[kv_off]));
@@ -608,7 +693,7 @@ __global__ __launch_bounds__(QSA_THREADS) void qsa_sparse_verify_splitk_combine_
         for (int sp = 0; sp < num_splits; ++sp, po_ptr += head_dim) {
             float lse = lse_row[sp];
             if (lse == -FLT_MAX) continue;
-            float w = expf(lse - max_lse);
+            float w = qsa_prep_ex2_approx((lse - max_lse) * QSA_PREP_LOG2E);
             sum_w += w;
             acc = fmaf(w, *po_ptr, acc);
         }
@@ -754,8 +839,12 @@ es_status_t es_qsa_indexer_bm32_fp8_topk(
     uint32_t* d_cnt_eq = reinterpret_cast<uint32_t*>(meta + 1036);   // 4 B
     int32_t* d_eq_ids = reinterpret_cast<int32_t*>(meta + 2048);     // top_k * 4 B
 
-    uint32_t h_init[4] = { 0u, (uint32_t)top_k, 0u, 0u };
-    if (cudaMemcpyAsync(d_prefix, h_init, sizeof(h_init), cudaMemcpyHostToDevice, cu_stream) != cudaSuccess) {
+    if (es_internal::launch_kernel_pdl(
+            qsa_radix_init_kernel,
+            dim3(1u, 1u, 1u),
+            dim3((unsigned int)QSA_THREADS, 1u, 1u),
+            0, cu_stream,
+            d_hist, d_prefix, d_rem_k, d_cnt_gt, d_cnt_eq, (uint32_t)top_k) != cudaSuccess) {
         return ES_ERR_CUDA;
     }
 
@@ -765,27 +854,17 @@ es_status_t es_qsa_indexer_bm32_fp8_topk(
     uint32_t prefix_mask = 0u;
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - pass * 8;
-        if (cudaMemsetAsync(d_hist, 0, 256 * sizeof(uint32_t), cu_stream) != cudaSuccess) {
-            return ES_ERR_CUDA;
-        }
-        uint32_t h_prefix = 0u;
-        if (pass > 0) {
-            if (cudaMemcpyAsync(&h_prefix, d_prefix, sizeof(uint32_t), cudaMemcpyDeviceToHost, cu_stream) != cudaSuccess ||
-                cudaStreamSynchronize(cu_stream) != cudaSuccess) {
-                return ES_ERR_CUDA;
-            }
-        }
         if (es_internal::launch_kernel_pdl(
                 qsa_radix_hist_pass_kernel,
                 dim3((unsigned int)grid_r, 1u, 1u),
                 dim3((unsigned int)QSA_THREADS, 1u, 1u),
                 0, cu_stream,
-                scratch_scores, d_hist, num_blocks, shift, prefix_mask, h_prefix) != cudaSuccess) {
+                scratch_scores, d_hist, d_prefix, num_blocks, shift, prefix_mask) != cudaSuccess) {
             return ES_ERR_CUDA;
         }
         if (es_internal::launch_kernel_pdl(
                 qsa_radix_step_kernel,
-                dim3(1u, 1u, 1u), dim3(1u, 1u, 1u),
+                dim3(1u, 1u, 1u), dim3(32u, 1u, 1u),
                 0, cu_stream,
                 d_hist, d_prefix, d_rem_k, shift) != cudaSuccess) {
             return ES_ERR_CUDA;

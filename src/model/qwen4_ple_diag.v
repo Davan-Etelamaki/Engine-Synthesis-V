@@ -115,30 +115,46 @@ fn (mut m Qwen4ExpModel) execute_ple_injection(lw LayerRuntimeWeights, slot_ids 
 	}
 	if m.ple_state.gpu_ready && lw.ple_key_proj_w != unsafe { nil } && lw.ple_value_proj_w != unsafe { nil } && m.ple_state.emb_f16_dev != unsafe { nil } {
 		m.finish_pending_prefill_ple()!
-		rc_k := cuda.gemv_dense(m.ple_state.emb_f16_dev, lw.ple_key_proj_w, m.act.gate_buf, i32(rows), i32(ple_dim), i32(hc_hidden), 0, m.streams.compute)
-		if rc_k != 0 {
-			return error('ple key_proj gemv_dense failed: rc=${rc_k}')
-		}
-		rc_v := cuda.gemv_dense(m.ple_state.emb_f16_dev, lw.ple_value_proj_w, m.act.up_buf, i32(rows), i32(ple_dim), i32(hidden_dim), 0, m.streams.compute)
-		if rc_v != 0 {
-			return error('ple value_proj gemv_dense failed: rc=${rc_v}')
+		rc_kv := cuda.gemv_dense_dual(m.ple_state.emb_f16_dev, lw.ple_key_proj_w, m.act.gate_buf, i32(hc_hidden), lw.ple_value_proj_w, m.act.up_buf, i32(hidden_dim), i32(rows), i32(ple_dim), m.streams.compute)
+		if rc_kv != 0 {
+			return error('ple key/value_proj gemv_dense_dual failed: rc=${rc_kv}')
 		}
 		max_slots := if m.ple_state.conv_state_slots > 0 { m.ple_state.conv_state_slots } else { m.cfg.max_batch_size }
 		use_d_slots_gpu := slot_ids.len == rows && rows >= 1 && m.kv_bufs.d_slots != unsafe { nil }
+		use_batch_verify_gpu := staged_verify && d_parent_idx == unsafe { nil }
+			&& slot_ids.len > 1 && rows > slot_ids.len && rows % slot_ids.len == 0
+			&& m.kv_bufs.d_slots != unsafe { nil }
+		use_coalesced_prefill_gpu := !staged_verify && d_parent_idx == unsafe { nil }
+			&& slot_ids.len > 1 && rows > slot_ids.len && rows % slot_ids.len == 0
 		slot0_gpu := if slot_ids.len > 0 { int(slot_ids[0]) } else { 0 }
-		rc_inj := if d_parent_idx != unsafe { nil } {
-			cuda.ple_inject_verify_tree_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, m.kv_bufs.d_slots, i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, d_parent_idx, m.streams.compute)
+		mut rc_inj := 0
+		if d_parent_idx != unsafe { nil } {
+			rc_inj = cuda.ple_inject_verify_tree_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, m.kv_bufs.d_slots, i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, d_parent_idx, m.streams.compute)
+		} else if use_batch_verify_gpu {
+			rc_inj = cuda.ple_inject_verify_batch_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, m.kv_bufs.d_slots, i32(slot_ids.len), i32(rows / slot_ids.len), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
+		} else if use_coalesced_prefill_gpu {
+			lane_rows := rows / slot_ids.len
+			for b := 0; b < slot_ids.len; b++ {
+				streams_b := voidptr(u64(m.hc_slots.streams_f32) + u64(b * lane_rows) * u64(hc_hidden) * 4)
+				gate_b := voidptr(u64(m.act.gate_buf) + u64(b * lane_rows) * u64(hc_hidden) * 2)
+				up_b := voidptr(u64(m.act.up_buf) + u64(b * lane_rows) * u64(hidden_dim) * 2)
+				rc_b := cuda.ple_inject_slot_f32(streams_b, gate_b, up_b, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, i32(slot_ids[b]), i32(lane_rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
+				if rc_b != 0 {
+					rc_inj = rc_b
+					break
+				}
+			}
 		} else if use_d_slots_gpu {
 			if staged_verify {
-				cuda.ple_inject_verify_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, m.kv_bufs.d_slots, i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
+				rc_inj = cuda.ple_inject_verify_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, m.kv_bufs.d_slots, i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
 			} else {
-				cuda.ple_inject_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, m.kv_bufs.d_slots, i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
+				rc_inj = cuda.ple_inject_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, m.kv_bufs.d_slots, i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
 			}
 		} else {
 			if staged_verify {
-				cuda.ple_inject_verify_slot_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, i32(slot0_gpu), i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
+				rc_inj = cuda.ple_inject_verify_slot_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, i32(slot0_gpu), i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
 			} else {
-				cuda.ple_inject_slot_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, i32(slot0_gpu), i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
+				rc_inj = cuda.ple_inject_slot_f32(m.hc_slots.streams_f32, m.act.gate_buf, m.act.up_buf, lw.ple_norm_key_w, lw.ple_norm_query_w, lw.ple_norm_conv_w, lw.ple_conv1d_w, m.ple_state.conv_state_dev, i32(slot0_gpu), i32(rows), i32(hidden_dim), i32(hc_mult), i32(k_sz), i32(dilation), i32(max_slots), eps, m.streams.compute)
 			}
 		}
 		if rc_inj != 0 {

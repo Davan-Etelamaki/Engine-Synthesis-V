@@ -1,7 +1,10 @@
 module model
 
+import contracts
+import cuda
 import draft
 import kv as kvmod
+import storage
 
 // wire_kv_integrations exercises hierarchical KV/TSP policy, value block index,
 // host KV streaming/prefetch, K4V4 codec, loop pass/SWA pools, and page table scoring.
@@ -107,6 +110,152 @@ fn (m &Qwen4ExpModel) wire_kv_integrations() {
 	_ = pt.score_page_quest(0, [f32(1.0), 0.5])
 	_ = pt.layer_kv_budget(0, 64)
 	_ = pt.is_retrieval_head(0, 0, 4)
+
+	// braid_kv.v (25 pub fns)
+	bmc := kvmod.default_braid_compute_model('blackwell_sm120')
+	_ = bmc.predict_us(128, 64)
+	_ = kvmod.default_dram_bw_for_gpu('blackwell_sm120')
+	_ = kvmod.braid_bw_from_probe_for_gpu('blackwell_sm120', 3500.0, 80.0, 131072.0)
+	mut bml := kvmod.braid_bw_from_probe(3500.0, 80.0, 131072.0)
+	_ = bml.dram_load_us(2)
+	_ = bml.ssd_load_us(1)
+	_ = bml.layout_load_us(1, 1, 1)
+	bml.update_observed(.ram, 2, 100.0)
+	mut bpred := kvmod.new_tool_demand_predictor(64)
+	bpred.observe_turn('web_search', 128)
+	bdist := bpred.predict_distribution(['web_search'])
+	_, _ = bpred.predict_budget_us(128, ['web_search'], 0.8, bmc)
+	_ = kvmod.plan_braid_initial_layout_reserved(128, 4, 1, bdist, 0.8, bmc, bml)
+	blayout := kvmod.plan_braid_initial_layout(128, 4, bdist, 0.8, bmc, bml)
+	_ = kvmod.braid_expected_stall_us(128, blayout, bdist, bmc, bml)
+	_ = kvmod.compute_braid_eviction_penalties(128, blayout, bdist, bmc, bml)
+	_ = kvmod.braid_single_step_eviction_penalty(kvmod.BraidRequestEntry{}, .vram, bmc, bml)
+	mut bmgr := kvmod.new_braid_kv_manager(bmc, bml)
+	_ = bmgr.register_request('r0', 128, 4, ['web_search'], 0.8)
+	_ = bmgr.promote_request('r0', 1)
+	bmgr.touch_request('r0')
+	_ = bmgr.select_eviction(.vram)
+	_ = bmgr.unregister_request('r0')
+	_ = bmgr.check_lru_safety_valve(96, 100)
+	_ = bmgr.plan_overlapped_swap_slots(4, 24)
+
+	// sgf_orbital.v (13 pub fns)
+	sgf_cfg := kvmod.SgfConfig{}
+	mut sgf_hf := kvmod.new_sgf_head_field(sgf_cfg)
+	_ = kvmod.rope_rotate_half([f32(1.0), 0.0, 0.5, -0.5], 1.0, 4, 10000.0, false)
+	sgf_hf.append_token(kvmod.SgfExactToken{
+		token_id: 1
+		true_pos: 0.0
+		key:      [f32(1.0), 0.0]
+		value:    [f32(0.5), 0.5]
+	}, sgf_cfg)
+	w_a := kvmod.SgfWell{
+		mass:         1.0
+		key_centroid: [f32(1.0), 0.0]
+		val_centroid: [f32(0.5), 0.5]
+	}
+	w_b := kvmod.SgfWell{
+		mass:         1.0
+		key_centroid: [f32(0.8), 0.2]
+		val_centroid: [f32(0.4), 0.6]
+	}
+	_ = kvmod.sgf_merge_cost(w_a, w_b, sgf_cfg)
+	_ = kvmod.sgf_merge_wells(w_a, w_b, sgf_cfg)
+	_ = sgf_hf.logit_bias_for_well(0)
+	sgf_hf.record_attention_feedback([f32(1.0)], sgf_cfg)
+	_ = kvmod.sgf_reduce_gqa_scores([f64(1.0), 0.5], 1, 2)
+	_, _ = kvmod.sgf_layer_budget(0, 8, 64, 512)
+	sgf_hf.compute_frame_positions(sgf_cfg)
+	_ = sgf_hf.apply_frame_rerotation()
+	_ = sgf_hf.active_query_pos()
+	mut sgf_cb := kvmod.SgfTopicCodebook{}
+	_ = sgf_cb.update_or_assign([f32(1.0), 0.0], 4, 0.8)
+	_ = kvmod.idf_lexical_score(['a'], 'a b', {
+		'a': 1
+	}, 2)
+	mut sgf_ctrl := kvmod.new_sgf_orbital_controller(sgf_cfg, &storage.NativeMemoryStore{})
+	_ = kvmod.split_statement_units('A is B. C is D.')
+	_ = kvmod.extract_code_entities('SgfOrbitalController recall_for_prompt src/kv/sgf_orbital.v')
+	_ = sgf_ctrl.write_turn('c0', 0, 'A is B.', '', 0, [f64(2.0)], '2026-12-13')
+	_ = sgf_ctrl.recall_for_prompt('c0', 'A', 10, false, map[string]f64{})
+	_ = sgf_ctrl.run_turn_lifecycle(mut sgf_hf, 'c0', 1, '', 'A', false, fn (_ kvmod.OrbitalRecallCandidate, _ string) []kvmod.SgfExactToken {
+		return []kvmod.SgfExactToken{}
+	})
+
+	// aqua_kv.v (9 pub fns)
+	mut aacc := kvmod.new_aqua_ridge_accum(2, 2)
+	aacc.add_sample([f32(1.0), 0.0], [f32(0.5), 0.5])
+	_, _ = aacc.solve(1e-3) or { []f32{}, []f32{} }
+	_ = kvmod.solve_ridge_cholesky([f64(2.0), 0.0, 0.0, 2.0], [f64(1.0), 0.0, 0.0, 1.0], 2, 2,
+		1e-3) or { []f32{} }
+	acodes, ascales := kvmod.aqua_quantize_residual_2bit([f32(0.1), -0.2, 0.3, -0.4], 4, true,
+		1)
+	_ = kvmod.aqua_dequantize_residual_2bit(acodes, ascales, 4, 4, true, 1)
+	acfg := kvmod.AquaKvConfig{
+		num_layers:    2
+		d_k:           2
+		d_v:           2
+		group_size:    2
+		sink_tokens:   1
+		recent_window: 1
+	}
+	ak := [[[f32(1.0), 0.0], [f32(0.5), 0.5], [f32(0.2), 0.8]], [[f32(0.9), 0.1], [f32(0.4),
+		0.6], [f32(0.3), 0.7]]]
+	av := [[[f32(0.5), 0.5], [f32(0.6), 0.4], [f32(0.7), 0.3]], [[f32(0.4), 0.6], [f32(0.5),
+		0.5], [f32(0.8), 0.2]]]
+	apset := kvmod.aqua_calibrate_model(acfg, ak, av) or { kvmod.AquaKvPredictorSet{} }
+	_ = kvmod.aqua_calibrate_hybrid_model([0, 1], 1, ak, av, acfg) or { []kvmod.AquaLayerPredictor{} }
+	if apset.layers.len > 0 {
+		aenc, _, _ := kvmod.aqua_encode_layer(apset.layers[0], acfg, ak[0], av[0], [][]f32{},
+			[][]f32{})
+		_, _ = kvmod.aqua_decode_layer(aenc, apset.layers[0], acfg, [][]f32{}, [][]f32{})
+	}
+
+	// ffi_aqua_kv.v (7 pub fns)
+	rc_aqp := cuda.aqua_kv_predict_f16(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, 0, 0, 0, 0, cuda.Stream(unsafe { nil }))
+	if rc_aqp != 0 {
+		eprintln('model_draft_kv_wiring.v: aqua_kv_predict_f16 failed: rc=${rc_aqp}')
+	}
+	rc_aqq := cuda.aqua_kv_quant_residual_2bit(unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, unsafe { nil }, 0, 0, 32, true, cuda.Stream(unsafe { nil }))
+	if rc_aqq != 0 {
+		eprintln('model_draft_kv_wiring.v: aqua_kv_quant_residual_2bit failed: rc=${rc_aqq}')
+	}
+	rc_aqd := cuda.aqua_kv_dequant_reconstruct_f16(unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, 0, 0, 32, true, cuda.Stream(unsafe { nil }))
+	if rc_aqd != 0 {
+		eprintln('model_draft_kv_wiring.v: aqua_kv_dequant_reconstruct_f16 failed: rc=${rc_aqd}')
+	}
+	rc_aq4q := cuda.aqua_kv_anchor_4bit_quant_f16(unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, 0, 0, 32, cuda.Stream(unsafe { nil }))
+	if rc_aq4q != 0 {
+		eprintln('model_draft_kv_wiring.v: aqua_kv_anchor_4bit_quant_f16 failed: rc=${rc_aq4q}')
+	}
+	rc_aq4d := cuda.aqua_kv_anchor_4bit_dequant_f16(unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, 0, 0, 32, cuda.Stream(unsafe { nil }))
+	if rc_aq4d != 0 {
+		eprintln('model_draft_kv_wiring.v: aqua_kv_anchor_4bit_dequant_f16 failed: rc=${rc_aq4d}')
+	}
+	rc_aqf := cuda.aqua_kv_fused_predict_dequant_f16(unsafe { nil }, unsafe { nil }, unsafe { nil },
+		unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }, 0, 0, 0, 32, 1,
+		cuda.Stream(unsafe { nil }))
+	if rc_aqf != 0 {
+		eprintln('model_draft_kv_wiring.v: aqua_kv_fused_predict_dequant_f16 failed: rc=${rc_aqf}')
+	}
+	rc_sgf := cuda.sgf_rerope_slots_f16(unsafe { nil }, unsafe { nil }, 0, 1, 16, 8, 10000.0, 1.0,
+		cuda.Stream(unsafe { nil }))
+	if rc_sgf != 0 {
+		eprintln('model_draft_kv_wiring.v: sgf_rerope_slots_f16 failed: rc=${rc_sgf}')
+	}
+
+	// contracts.v (6 KV Z3 contracts)
+	_ = contracts.braid_tier_split_conservation(16, 4, 4)
+	_ = contracts.sgf_frame_slot_bound(4, 20, 12)
+	_ = contracts.aqua_2bit_packed_bytes(128)
+	_ = contracts.braid_closed_form_split_valid(16, 4, 4)
+	_ = contracts.sgf_layer_budget_bounds(0, 8, 64)
+	_ = contracts.aqua_hybrid_chain_acyclic(3, 1, 8)
 }
 
 // wire_draft_integrations exercises bidirectional Markov draft, coupled Gumbel,
@@ -118,12 +267,24 @@ fn (m &Qwen4ExpModel) wire_draft_integrations() {
 	draft.validate_slot0_clean_bidir_mask(&bmask) or {}
 	mut bpds := draft.new_bidir_prefix_draft_state(4, 2, 0) or { draft.BidirPrefixDraftState{} }
 	_ = bpds.begin_draft_block(1, 2) or { draft.Slot0CleanBidirMask{} }
-	_ = bpds.commit_or_rollback(1) or { 0 }
+	committed_drafts := bpds.commit_or_rollback(1) or {
+		eprintln('model_draft_kv_wiring.v: bpds.commit_or_rollback failed: ${err}')
+		-1
+	}
+	if committed_drafts < 0 {
+		eprintln('model_draft_kv_wiring.v: bpds.commit_or_rollback returned invalid count=${committed_drafts}')
+	}
 	_ = draft.apply_logit_softcap([f32(1.0), 2.0], 30.0)
 	mut fmh := draft.new_factored_markov_head([0, 1], 2, 30.0) or { draft.FactoredMarkovHead{} }
 	_ = fmh.score_step(0, 0, [f32(1.0), 0.5]) or { []f32{} }
 	_ = fmh.update_transition(0, 1, 0.1)
-	_ = fmh.propose_top_k(0, 0, [f32(1.0), 0.5], 1) or { []int{} }
+	topk_drafts := fmh.propose_top_k(0, 0, [f32(1.0), 0.5], 1) or {
+		eprintln('model_draft_kv_wiring.v: fmh.propose_top_k failed: ${err}')
+		[]int{}
+	}
+	if topk_drafts.len == 0 {
+		eprintln('model_draft_kv_wiring.v: fmh.propose_top_k returned empty candidates')
+	}
 
 	// coupled_gated.v (2 fns)
 	_, _ = draft.sample_coupled_gumbel([f64(-0.5), -1.0], 7, 0)

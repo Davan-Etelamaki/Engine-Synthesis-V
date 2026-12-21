@@ -3,11 +3,10 @@ module server
 import cognition
 import config
 import crypto.sha256
+import kv
 import multimodal
-import net
 import os
 import storage
-import strings
 import time
 import tokenizer
 import x.json2
@@ -20,6 +19,8 @@ const max_server_tool_depth = 4
 pub struct ServerToolContext {
 pub mut:
 	memory_store   &storage.NativeMemoryStore
+	braid_mgr      &kv.BraidKvManager
+	sgf_ctrl       &kv.SgfOrbitalController
 	search_cache   &WebSearchCache
 	session_growth &cognition.SessionGrowthTracker
 	loop_table     cognition.LoopBreakerTable
@@ -111,8 +112,10 @@ pub fn new_server_tool_context(cfg config.RuntimeConfig) &ServerToolContext {
 	data_dir := env_or_default(cfg.memory_data_dir, ['ES_MEMORY_DATA_DIR'], os.join_path(os.temp_dir(),
 		'esv_memory'))
 	searxng_url := env_or_default(cfg.searxng_url, ['SEARXNG_API_BASE', 'ES_SEARXNG_URL'], '')
-	allowed_nets := env_or_default(cfg.web_fetch_allowed_nets, ['WEB_FETCH_ALLOWED_NETS',
-		'ES_WEB_FETCH_ALLOWED_NETS'], '')
+	allowed_nets := env_or_default(cfg.web_fetch_allowed_nets, [
+		'WEB_FETCH_ALLOWED_NETS',
+		'ES_WEB_FETCH_ALLOWED_NETS',
+	], '')
 	obscura_bin := env_or_default(cfg.obscura_bin, ['ES_OBSCURA_BIN'], '')
 	mut store := storage.new_native_memory_store(data_dir) or {
 		fallback_dir := os.join_path(os.temp_dir(), 'esv_memory_fallback')
@@ -120,8 +123,21 @@ pub fn new_server_tool_context(cfg config.RuntimeConfig) &ServerToolContext {
 	}
 	store.cleanup_expired(false)
 	store.compact() or {}
+	braid_mgr := if cfg.braid_kv_enabled {
+		kv.new_braid_kv_manager(kv.default_braid_compute_model('blackwell_sm120'),
+			kv.braid_bw_from_probe(3500.0, 80.0, 131072.0))
+	} else {
+		unsafe { nil }
+	}
+	sgf_ctrl := if cfg.sgf_orbital_enabled {
+		kv.new_sgf_orbital_controller(kv.SgfConfig{}, store)
+	} else {
+		unsafe { nil }
+	}
 	return &ServerToolContext{
 		memory_store:   store
+		braid_mgr:      braid_mgr
+		sgf_ctrl:       sgf_ctrl
 		search_cache:   &WebSearchCache{}
 		session_growth: cognition.new_session_growth_tracker()
 		loop_table:     cognition.LoopBreakerTable{}
@@ -139,6 +155,10 @@ pub fn new_server_tool_context(cfg config.RuntimeConfig) &ServerToolContext {
 
 fn (mut h Handler) get_tool_ctx() &ServerToolContext {
 	cfg := h.cfg_store.snapshot()
+	h.tool_ctx_mu.@lock()
+	defer {
+		h.tool_ctx_mu.unlock()
+	}
 	if h.tool_ctx == unsafe { nil } {
 		h.tool_ctx = new_server_tool_context(cfg)
 	} else {
@@ -146,6 +166,17 @@ fn (mut h Handler) get_tool_ctx() &ServerToolContext {
 		h.tool_ctx.enabled = cfg.server_tools_enabled
 		h.tool_ctx.guard_mode = cfg.guard_score_mode
 		h.tool_ctx.image_mode = multimodal.parse_image_guard_mode(cfg.image_guard_mode)
+		if cfg.braid_kv_enabled && h.tool_ctx.braid_mgr == unsafe { nil } {
+			h.tool_ctx.braid_mgr = kv.new_braid_kv_manager(kv.default_braid_compute_model('blackwell_sm120'),
+				kv.braid_bw_from_probe(3500.0, 80.0, 131072.0))
+		} else if !cfg.braid_kv_enabled && h.tool_ctx.braid_mgr != unsafe { nil } {
+			h.tool_ctx.braid_mgr = unsafe { nil }
+		}
+		if cfg.sgf_orbital_enabled && h.tool_ctx.sgf_ctrl == unsafe { nil } {
+			h.tool_ctx.sgf_ctrl = kv.new_sgf_orbital_controller(kv.SgfConfig{}, h.tool_ctx.memory_store)
+		} else if !cfg.sgf_orbital_enabled && h.tool_ctx.sgf_ctrl != unsafe { nil } {
+			h.tool_ctx.sgf_ctrl = unsafe { nil }
+		}
 	}
 	return h.tool_ctx
 }
@@ -166,16 +197,16 @@ pub fn buffer_tool_result(raw string) string {
 	if raw.len <= server_tool_result_max_bytes {
 		return raw
 	}
-	head_end := if server_tool_result_head_bytes < raw.len {
+	head_end := utf8_floor_boundary(raw, if server_tool_result_head_bytes < raw.len {
 		server_tool_result_head_bytes
 	} else {
 		raw.len
-	}
-	tail_start := if raw.len > server_tool_result_tail_bytes {
+	})
+	tail_start := utf8_ceil_boundary(raw, if raw.len > server_tool_result_tail_bytes {
 		raw.len - server_tool_result_tail_bytes
 	} else {
 		0
-	}
+	})
 	head := raw[..head_end]
 	tail := raw[tail_start..]
 	trimmed := raw.trim_space()
@@ -200,6 +231,41 @@ pub fn derive_conversation_id(seed string) string {
 		return h[..16]
 	}
 	return h
+}
+
+pub fn penalty_history_slice(prefix []u32, prompt_len int, rep_pen f32) []u32 {
+	src := if (rep_pen == 1.0 || rep_pen <= 0.0) && prompt_len > 0 {
+		if prompt_len >= prefix.len {
+			[]u32{}
+		} else {
+			prefix[prompt_len..]
+		}
+	} else {
+		prefix
+	}
+	if src.len > 4096 {
+		return src[src.len - 4096..]
+	}
+	return src
+}
+
+pub fn penalty_gen_history_slice(prefix []u32, prompt_len int, rep_pen f32, freq_pen f32, pres_pen f32) []u32 {
+	if !((rep_pen > 0.0 && rep_pen != 1.0) && (freq_pen != 0.0 || pres_pen != 0.0)) {
+		return []u32{}
+	}
+	src := if prompt_len > 0 {
+		if prompt_len >= prefix.len {
+			[]u32{}
+		} else {
+			prefix[prompt_len..]
+		}
+	} else {
+		prefix
+	}
+	if src.len > 4096 {
+		return src[src.len - 4096..]
+	}
+	return src
 }
 
 pub fn derive_conversation_id_from_msgs(msgs []tokenizer.ChatMessage) string {
@@ -331,10 +397,14 @@ pub fn execute_server_tool(mut ctx ServerToolContext, req_id string, conv_id str
 		}
 		else {
 			ok = false
-			raw = '{"error":"unknown server tool: ${name}"}'
+			raw = '{"error":${jstr('unknown server tool: ${name}')}}'
 		}
 	}
 	buffered := buffer_tool_result(raw)
+	if ctx.braid_mgr != unsafe { nil } {
+		result_tokens := (buffered.len + 3) / 4
+		ctx.braid_mgr.predictor.observe_turn(name, result_tokens)
+	}
 	elapsed_ms := (time.now() - t0).milliseconds()
 	log_tool_execution(req_id, conv_id, name, ok, elapsed_ms)
 	return buffered
@@ -411,10 +481,6 @@ pub fn run_chat_server_tool_loop(mut ctx ServerToolContext, req_id string, conv_
 		for tm in tool_msgs {
 			appended_msgs << tm
 		}
-		mut nudge := map[string]json2.Any{}
-		nudge['role'] = json2.Any('user')
-		nudge['content'] = json2.Any('Continue using the tool results above.')
-		appended_msgs << nudge
 	}
 	return out
 }
@@ -597,526 +663,21 @@ fn (mut h Handler) prepare_server_tools_and_guards(mut req_map map[string]json2.
 	cfg := h.cfg_store.snapshot()
 	autoinject_server_tools(mut req_map, call_type, cfg)
 	mut ctx := h.get_tool_ctx()
-	seed := if mv := req_map['model'] { mv.str() } else { path }
-	conv_id := derive_conversation_id(seed)
+	mut seed := ''
+	for key in ['session_id', 'conversation_id', 'user'] {
+		if sv := req_map[key] {
+			if sv !is json2.Null {
+				t := sv.str().trim_space()
+				if t.len > 0 {
+					seed = t
+					break
+				}
+			}
+		}
+	}
+	conv_id := if seed.len > 0 { derive_conversation_id(seed) } else { 'anonymous' }
 	_ = run_request_and_stream_guards(mut ctx, ServerGuardInput{
 		session_id:  conv_id
 		stream_path: path
 	})
-}
-
-fn all_parsed_are_server_tools(tcs []cognition.ParsedToolCall) bool {
-	if tcs.len == 0 {
-		return false
-	}
-	for tc in tcs {
-		if !is_server_tool(tc.name) {
-			return false
-		}
-	}
-	return true
-}
-
-fn parsed_tcs_to_server_items(tcs []cognition.ParsedToolCall, tools []tokenizer.ChatTool, id_prefix string) []ServerToolCallItem {
-	mut items := []ServerToolCallItem{cap: tcs.len}
-	for idx, tc in tcs {
-		schema := find_tool_schema_json(tools, tc.name)
-		args_json := cognition.normalize_tool_args_json(tc.args, schema)
-		items << ServerToolCallItem{
-			id:        '${id_prefix}_${idx}'
-			name:      tc.name
-			args_json: args_json
-		}
-	}
-	return items
-}
-
-fn appended_json_to_chat_msgs(base []tokenizer.ChatMessage, appended []map[string]json2.Any) []tokenizer.ChatMessage {
-	mut out := base.clone()
-	for m in appended {
-		role := (m['role'] or { json2.Any('user') }).str()
-		if role == 'assistant' {
-			mut tcs := []tokenizer.ChatToolCall{}
-			if tc_any := m['tool_calls'] {
-				for item in tc_any.as_array() {
-					im := item.as_map()
-					fn_m := (im['function'] or { json2.Any(map[string]json2.Any{}) }).as_map()
-					tcs << tokenizer.ChatToolCall{
-						id:        (im['id'] or { json2.Any('') }).str()
-						call_type: 'function'
-						name:      (fn_m['name'] or { json2.Any('') }).str()
-						arguments: (fn_m['arguments'] or { json2.Any('{}') }).str()
-					}
-				}
-			}
-			out << tokenizer.ChatMessage{
-				role:       'assistant'
-				content:    (m['content'] or { json2.Any('') }).str()
-				tool_calls: tcs
-			}
-		} else if role == 'tool' {
-			out << tokenizer.ChatMessage{
-				role:         'tool'
-				name:         (m['name'] or { json2.Any('') }).str()
-				tool_call_id: (m['tool_call_id'] or { json2.Any('') }).str()
-				content:      (m['content'] or { json2.Any('') }).str()
-			}
-		} else if (m['type'] or { json2.Any('') }).str() == 'function_call' {
-			out << tokenizer.ChatMessage{
-				role:       'assistant'
-				tool_calls: [
-					tokenizer.ChatToolCall{
-						id:        (m['call_id'] or { json2.Any('') }).str()
-						call_type: 'function'
-						name:      (m['name'] or { json2.Any('') }).str()
-						arguments: (m['arguments'] or { json2.Any('{}') }).str()
-					},
-				]
-			}
-		} else if (m['type'] or { json2.Any('') }).str() == 'function_call_output' {
-			out << tokenizer.ChatMessage{
-				role:         'tool'
-				tool_call_id: (m['call_id'] or { json2.Any('') }).str()
-				content:      (m['output'] or { json2.Any('') }).str()
-			}
-		} else {
-			out << tokenizer.ChatMessage{
-				role:    role
-				content: (m['content'] or { json2.Any('') }).str()
-			}
-		}
-	}
-	return out
-}
-
-fn collect_round_deltas(deltas []cognition.StreamDelta) (string, string, []cognition.ParsedToolCall) {
-	mut content := ''
-	mut reasoning := ''
-	mut tcs := []cognition.ParsedToolCall{}
-	for d in deltas {
-		if d.content.len > 0 {
-			content += d.content
-		}
-		if d.reasoning.len > 0 {
-			reasoning += d.reasoning
-		}
-		if tc := d.tool_call {
-			tcs << tc
-		}
-	}
-	return content, reasoning, tcs
-}
-
-@[heap]
-struct ServerLoopCaptureState {
-pub mut:
-	last_reasoning string
-	last_tcs       []cognition.ParsedToolCall
-}
-
-@[heap]
-struct StreamServerToolBuf {
-pub mut:
-	tcs []cognition.ParsedToolCall
-}
-
-fn (mut h Handler) maybe_run_chat_server_tools(msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, fwd_extras RequestForwardExtras, req_id string, content_str string, reasoning_str string, mut parsed_tcs []cognition.ParsedToolCall, mut tc_json_list []string, finish_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
-	cfg := h.cfg_store.snapshot()
-	if !cfg.server_tools_enabled || finish_reason != 'tool_calls'
-		|| !all_parsed_are_server_tools(parsed_tcs) {
-		return content_str, reasoning_str, finish_reason, prompt_toks, comp_toks
-	}
-	mut ctx := h.get_tool_ctx()
-	conv_id := derive_conversation_id_from_msgs(msgs)
-	init_text := content_str
-	init_finish := finish_reason
-	init_items := parsed_tcs_to_server_items(parsed_tcs, tools, 'call_${req_id}')
-	init_pt := prompt_toks
-	init_ct := comp_toks
-	mut st := &ServerLoopCaptureState{
-		last_reasoning: reasoning_str
-		last_tcs:       parsed_tcs.clone()
-	}
-
-	out := run_chat_server_tool_loop(mut ctx, req_id, conv_id, false, fn [mut h, msgs, tools, enable_think, preserve_think, custom_tpl, params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras, req_id, init_text, init_finish, init_items, init_pt, init_ct, mut st] (round int, appended []map[string]json2.Any) ServerToolRoundResult {
-		if round == 0 {
-			return ServerToolRoundResult{
-				text:              init_text
-				finish_reason:     init_finish
-				tool_calls:        init_items
-				prompt_tokens:     init_pt
-				completion_tokens: init_ct
-			}
-		}
-		round_msgs := appended_json_to_chat_msgs(msgs, appended)
-		prompt := tokenizer.render_chat_prompt(round_msgs, tools, enable_think, preserve_think,
-			custom_tpl)
-		deltas, pt, ct, _, _, raw_fr, _, _, _, _ := h.run_scheduled_request_with_cache(prompt,
-			params, loop_dec, ban_eos, tools_json, response_format_json, fwd_extras)
-		c_txt, r_txt, r_tcs := collect_round_deltas(deltas)
-		st.last_reasoning = r_txt
-		st.last_tcs = r_tcs.clone()
-		fr := if r_tcs.len > 0 { 'tool_calls' } else { raw_fr }
-		return ServerToolRoundResult{
-			text:              c_txt
-			finish_reason:     fr
-			tool_calls:        parsed_tcs_to_server_items(r_tcs, tools, 'call_${req_id}_r${round}')
-			prompt_tokens:     pt
-			completion_tokens: ct
-		}
-	})
-	if out.rounds > 1 {
-		parsed_tcs = st.last_tcs.clone()
-		tc_json_list.clear()
-		for idx, tc in parsed_tcs {
-			tc_json_list << encode_tool_call_json_with_schema(tc, idx, 'call_${req_id}_f${idx}',
-				find_tool_schema_json(tools, tc.name))
-		}
-		return out.text, st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
-	}
-	return content_str, reasoning_str, finish_reason, prompt_toks, comp_toks
-}
-
-fn (mut h Handler) maybe_run_responses_server_tools(prep PreparedResponsesRequest, resp_id string, text string, reasoning_txt string, mut parsed_tcs []cognition.ParsedToolCall, finish_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
-	cfg := h.cfg_store.snapshot()
-	if !cfg.server_tools_enabled || !all_parsed_are_server_tools(parsed_tcs) {
-		return text, reasoning_txt, finish_reason, prompt_toks, comp_toks
-	}
-	mut ctx := h.get_tool_ctx()
-	conv_id := derive_conversation_id_from_msgs(prep.msgs)
-	init_text := text
-	init_finish := finish_reason
-	init_items := parsed_tcs_to_server_items(parsed_tcs, prep.tools, 'fc_${resp_id}')
-	init_pt := prompt_toks
-	init_ct := comp_toks
-	mut st := &ServerLoopCaptureState{
-		last_reasoning: reasoning_txt
-		last_tcs:       parsed_tcs.clone()
-	}
-
-	out := run_responses_server_tool_loop(mut ctx, resp_id, conv_id, false, fn [mut h, prep, resp_id, init_text, init_finish, init_items, init_pt, init_ct, mut st] (round int, appended []map[string]json2.Any, _ int, _ int) ServerToolRoundResult {
-		if round == 0 {
-			return ServerToolRoundResult{
-				text:              init_text
-				finish_reason:     init_finish
-				tool_calls:        init_items
-				prompt_tokens:     init_pt
-				completion_tokens: init_ct
-			}
-		}
-		round_msgs := appended_json_to_chat_msgs(prep.msgs, appended)
-		prompt := tokenizer.render_chat_prompt(round_msgs, prep.tools, prep.enable_think,
-			prep.preserve_think, prep.custom_tpl)
-		deltas, pt, ct, _, _, raw_fr, _, _, _, _ := h.run_scheduled_request_with_cache(prompt,
-			prep.params, prep.loop_dec, false, prep.tools_json, prep.response_format_json, prep.fwd_extras)
-		c_txt, r_txt, r_tcs := collect_round_deltas(deltas)
-		st.last_reasoning = r_txt
-		st.last_tcs = r_tcs.clone()
-		return ServerToolRoundResult{
-			text:              c_txt
-			finish_reason:     raw_fr
-			tool_calls:        parsed_tcs_to_server_items(r_tcs, prep.tools, 'fc_${resp_id}_r${round}')
-			prompt_tokens:     pt
-			completion_tokens: ct
-		}
-	})
-	if out.rounds > 1 {
-		parsed_tcs = st.last_tcs.clone()
-		return out.text, st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
-	}
-	return text, reasoning_txt, finish_reason, prompt_toks, comp_toks
-}
-
-fn (mut h Handler) maybe_run_anthropic_server_tools(msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, params cognition.SamplerParams, loop_dec cognition.LoopDecision, tools_json string, out_rf_json string, fwd_extras RequestForwardExtras, msg_id string, anth_text string, anth_reason string, mut anth_parsed_tcs []cognition.ParsedToolCall, stop_reason string, prompt_toks int, comp_toks int) (string, string, string, int, int) {
-	cfg := h.cfg_store.snapshot()
-	if !cfg.server_tools_enabled || stop_reason != 'tool_use'
-		|| !all_parsed_are_server_tools(anth_parsed_tcs) {
-		return anth_text, anth_reason, stop_reason, prompt_toks, comp_toks
-	}
-	mut ctx := h.get_tool_ctx()
-	conv_id := derive_conversation_id_from_msgs(msgs)
-	init_text := anth_text
-	init_stop := stop_reason
-	init_items := parsed_tcs_to_server_items(anth_parsed_tcs, tools, 'toolu_${msg_id}')
-	init_pt := prompt_toks
-	init_ct := comp_toks
-	mut st := &ServerLoopCaptureState{
-		last_reasoning: anth_reason
-		last_tcs:       anth_parsed_tcs.clone()
-	}
-
-	out := run_anthropic_server_tool_loop(mut ctx, msg_id, conv_id, false, fn [mut h, msgs, tools, enable_think, params, loop_dec, tools_json, out_rf_json, fwd_extras, msg_id, init_text, init_stop, init_items, init_pt, init_ct, mut st] (round int, appended []map[string]json2.Any) ServerToolRoundResult {
-		if round == 0 {
-			return ServerToolRoundResult{
-				text:              init_text
-				finish_reason:     init_stop
-				tool_calls:        init_items
-				prompt_tokens:     init_pt
-				completion_tokens: init_ct
-			}
-		}
-		round_msgs := appended_json_to_chat_msgs(msgs, appended)
-		prompt := tokenizer.render_chat_prompt(round_msgs, tools, enable_think, false, '')
-		deltas, pt, ct, _, _, raw_fr, _, _, _, _ := h.run_scheduled_request_with_cache(prompt,
-			params, loop_dec, false, tools_json, out_rf_json, fwd_extras)
-		c_txt, r_txt, r_tcs := collect_round_deltas(deltas)
-		st.last_reasoning = r_txt
-		st.last_tcs = r_tcs.clone()
-		sr := if r_tcs.len > 0 { 'tool_use' } else if raw_fr == 'length' { 'max_tokens' } else { 'end_turn' }
-		return ServerToolRoundResult{
-			text:              c_txt
-			finish_reason:     sr
-			tool_calls:        parsed_tcs_to_server_items(r_tcs, tools, 'toolu_${msg_id}_r${round}')
-			prompt_tokens:     pt
-			completion_tokens: ct
-		}
-	})
-	if out.rounds > 1 {
-		anth_parsed_tcs = st.last_tcs.clone()
-		return out.text, st.last_reasoning, out.finish_reason, out.prompt_tokens, out.completion_tokens
-	}
-	return anth_text, anth_reason, stop_reason, prompt_toks, comp_toks
-}
-
-fn (mut h Handler) stream_chat_server_tool_followup(mut conn net.TcpConn, mut emit SseEmitState, choice_pfx string, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, c_params cognition.SamplerParams, loop_dec cognition.LoopDecision, ban_eos bool, tools_json string, response_format_json string, c_extras RequestForwardExtras, req_id string, init_tcs []cognition.ParsedToolCall, init_pt int, init_ct int, init_acc int, init_rej int) (string, int, int, int, int) {
-	mut ctx := h.get_tool_ctx()
-	conv_id := derive_conversation_id_from_msgs(msgs)
-	mut cur_msgs := msgs.clone()
-	mut cur_tcs := init_tcs.clone()
-	mut pt_sum := init_pt
-	mut ct_sum := init_ct
-	mut acc_sum := init_acc
-	mut rej_sum := init_rej
-	mut final_fr := 'stop'
-	mut conn_ptr := &conn
-
-	for round in 1 .. max_server_tool_depth {
-		if cur_tcs.len == 0 || !all_parsed_are_server_tools(cur_tcs) {
-			break
-		}
-		items := parsed_tcs_to_server_items(cur_tcs, tools, 'call_${req_id}_r${round}')
-		mut asst_calls := []tokenizer.ChatToolCall{}
-		mut tool_msgs := []tokenizer.ChatMessage{}
-		for tc in items {
-			notice := '\n> 🔧 ${tc.name} …\n'
-			write_sse_chunk(mut conn_ptr, '${choice_pfx}{"content":${jstr(notice)}},"finish_reason":null}]}\n\n') or {
-				emit.write_ok = false
-				return final_fr, pt_sum, ct_sum, acc_sum, rej_sum
-			}
-			res_str := execute_server_tool(mut ctx, req_id, conv_id, tc.name, tc.args_json)
-			asst_calls << tokenizer.ChatToolCall{
-				id:        tc.id
-				call_type: 'function'
-				name:      tc.name
-				arguments: tc.args_json
-			}
-			tool_msgs << tokenizer.ChatMessage{
-				role:         'tool'
-				name:         tc.name
-				tool_call_id: tc.id
-				content:      res_str
-			}
-		}
-		cur_msgs << tokenizer.ChatMessage{
-			role:       'assistant'
-			tool_calls: asst_calls
-		}
-		for tm in tool_msgs {
-			cur_msgs << tm
-		}
-		cur_msgs << tokenizer.ChatMessage{
-			role:    'user'
-			content: 'Continue using the tool results above.'
-		}
-		prompt := tokenizer.render_chat_prompt(cur_msgs, tools, enable_think, preserve_think,
-			custom_tpl)
-		mut next_buf := &StreamServerToolBuf{}
-		on_start := fn (_ int) bool { return true }
-		on_delta := fn [mut emit, mut conn_ptr, mut next_buf, choice_pfx] (d cognition.StreamDelta) bool {
-			if d.reasoning.len > 0 {
-				write_sse_chunk(mut conn_ptr, '${choice_pfx}{"reasoning_content":${jstr(d.reasoning)},"reasoning":${jstr(d.reasoning)}},"finish_reason":null}]}\n\n') or {
-					emit.write_ok = false
-					return false
-				}
-			}
-			if d.content.len > 0 {
-				write_sse_chunk(mut conn_ptr, '${choice_pfx}{"content":${jstr(d.content)}},"finish_reason":null}]}\n\n') or {
-					emit.write_ok = false
-					return false
-				}
-			}
-			if tc := d.tool_call {
-				if is_server_tool(tc.name) {
-					next_buf.tcs << tc
-				}
-			}
-			return true
-		}
-		pt, ct, ap, rp, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, c_params,
-			loop_dec, ban_eos, tools_json, response_format_json, c_extras, on_start, on_delta)
-		pt_sum += pt
-		ct_sum += ct
-		acc_sum += ap
-		rej_sum += rp
-		final_fr = fr
-		cur_tcs = next_buf.tcs.clone()
-		if !emit.write_ok || cur_tcs.len == 0 {
-			break
-		}
-	}
-	return final_fr, pt_sum, ct_sum, acc_sum, rej_sum
-}
-
-fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesRequest, resp_id string, send_ev fn (string, string) bool, mut st ResponsesStreamState, init_tcs []cognition.ParsedToolCall, init_pt int, init_ct int) (string, int, int) {
-	mut ctx := h.get_tool_ctx()
-	conv_id := derive_conversation_id_from_msgs(prep.msgs)
-	mut cur_msgs := prep.msgs.clone()
-	mut cur_tcs := init_tcs.clone()
-	mut pt_sum := init_pt
-	mut ct_sum := init_ct
-	mut final_fr := 'stop'
-
-	for round in 1 .. max_server_tool_depth {
-		if cur_tcs.len == 0 || !all_parsed_are_server_tools(cur_tcs) {
-			break
-		}
-		items := parsed_tcs_to_server_items(cur_tcs, prep.tools, 'fc_${resp_id}_r${round}')
-		for tc in items {
-			preview := sanitize_tool_args_preview(tc.args_json)
-			notice := '\n> 🔧 ${tc.name}(${preview})\n'
-			st.seq_num++
-			send_ev('response.output_text.delta', '{"type":"response.output_text.delta","sequence_number":${st.seq_num},"output_index":${st.output_index},"content_index":0,"delta":${jstr(notice)}}')
-			res_str := execute_server_tool(mut ctx, resp_id, conv_id, tc.name, tc.args_json)
-			cur_msgs << tokenizer.ChatMessage{
-				role:       'assistant'
-				tool_calls: [
-					tokenizer.ChatToolCall{
-						id:        tc.id
-						call_type: 'function'
-						name:      tc.name
-						arguments: tc.args_json
-					},
-				]
-			}
-			cur_msgs << tokenizer.ChatMessage{
-				role:         'tool'
-				name:         tc.name
-				tool_call_id: tc.id
-				content:      res_str
-			}
-		}
-		prompt := tokenizer.render_chat_prompt(cur_msgs, prep.tools, prep.enable_think,
-			prep.preserve_think, prep.custom_tpl)
-		mut next_buf := &StreamServerToolBuf{}
-		on_start := fn (_ int) bool { return true }
-		on_delta := fn [send_ev, mut st, mut next_buf] (d cognition.StreamDelta) bool {
-			if d.content.len > 0 {
-				st.seq_num++
-				if !send_ev('response.output_text.delta', '{"type":"response.output_text.delta","sequence_number":${st.seq_num},"output_index":${st.output_index},"content_index":0,"delta":${jstr(d.content)}}') {
-					return false
-				}
-			}
-			if tc := d.tool_call {
-				if is_server_tool(tc.name) {
-					next_buf.tcs << tc
-				}
-			}
-			return true
-		}
-		pt, ct, _, _, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, prep.params,
-			prep.loop_dec, false, prep.tools_json, prep.response_format_json, prep.fwd_extras, on_start,
-			on_delta)
-		pt_sum += pt
-		ct_sum += ct
-		final_fr = fr
-		cur_tcs = next_buf.tcs.clone()
-		if cur_tcs.len == 0 {
-			break
-		}
-	}
-	return final_fr, pt_sum, ct_sum
-}
-
-fn (mut h Handler) stream_anthropic_server_tool_followup(mut conn net.TcpConn, mut emit SseEmitState, msg_id string, msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, params cognition.SamplerParams, loop_dec cognition.LoopDecision, tools_json string, response_format_json string, fwd_extras RequestForwardExtras, init_tcs []cognition.ParsedToolCall, init_ct int) (string, int) {
-	mut ctx := h.get_tool_ctx()
-	conv_id := derive_conversation_id_from_msgs(msgs)
-	mut cur_msgs := msgs.clone()
-	mut cur_tcs := init_tcs.clone()
-	mut ct_sum := init_ct
-	mut stop_reason := 'end_turn'
-	mut conn_ptr := &conn
-
-	for round in 1 .. max_server_tool_depth {
-		if cur_tcs.len == 0 || !all_parsed_are_server_tools(cur_tcs) {
-			break
-		}
-		items := parsed_tcs_to_server_items(cur_tcs, tools, 'toolu_${msg_id}_r${round}')
-		mut asst_calls := []tokenizer.ChatToolCall{}
-		mut tool_msgs := []tokenizer.ChatMessage{}
-		for tc in items {
-			notice := '\n> 🔧 ${tc.name} …\n'
-			mut nsb := strings.new_builder(128)
-			if emit.blk_type != 'text' {
-				if emit.blk_type.len > 0 {
-					sse_named_event(mut nsb, 'content_block_stop', '{"type":"content_block_stop","index":${emit.blk_idx}}')
-					emit.blk_idx++
-				}
-				emit.blk_type = 'text'
-				sse_named_event(mut nsb, 'content_block_start', '{"type":"content_block_start","index":${emit.blk_idx},"content_block":{"type":"text","text":""}}')
-			}
-			sse_named_event(mut nsb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"text_delta","text":${jstr(notice)}}}')
-			write_sse_chunk(mut conn_ptr, nsb.str()) or {
-				emit.write_ok = false
-				return stop_reason, ct_sum
-			}
-			res_str := execute_server_tool(mut ctx, msg_id, conv_id, tc.name, tc.args_json)
-			asst_calls << tokenizer.ChatToolCall{
-				id:        tc.id
-				call_type: 'function'
-				name:      tc.name
-				arguments: tc.args_json
-			}
-			tool_msgs << tokenizer.ChatMessage{
-				role:         'tool'
-				name:         tc.name
-				tool_call_id: tc.id
-				content:      res_str
-			}
-		}
-		cur_msgs << tokenizer.ChatMessage{
-			role:       'assistant'
-			tool_calls: asst_calls
-		}
-		for tm in tool_msgs {
-			cur_msgs << tm
-		}
-		prompt := tokenizer.render_chat_prompt(cur_msgs, tools, enable_think, false, '')
-		mut next_buf := &StreamServerToolBuf{}
-		on_start := fn (_ int) bool { return true }
-		on_delta := fn [mut emit, mut conn_ptr, mut next_buf] (d cognition.StreamDelta) bool {
-			if d.content.len > 0 {
-				mut dsb := strings.new_builder(128)
-				sse_named_event(mut dsb, 'content_block_delta', '{"type":"content_block_delta","index":${emit.blk_idx},"delta":{"type":"text_delta","text":${jstr(d.content)}}}')
-				write_sse_chunk(mut conn_ptr, dsb.str()) or {
-					emit.write_ok = false
-					return false
-				}
-			}
-			if tc := d.tool_call {
-				if is_server_tool(tc.name) {
-					next_buf.tcs << tc
-				}
-			}
-			return true
-		}
-		_, ct, _, _, fr, _, _, _ := h.stream_scheduled_request_with_cache(prompt, params, loop_dec,
-			false, tools_json, response_format_json, fwd_extras, on_start, on_delta)
-		ct_sum += ct
-		stop_reason = if fr == 'length' { 'max_tokens' } else { 'end_turn' }
-		cur_tcs = next_buf.tcs.clone()
-		if !emit.write_ok || cur_tcs.len == 0 {
-			break
-		}
-	}
-	return stop_reason, ct_sum
 }
