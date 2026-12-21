@@ -7,6 +7,7 @@ __pycache__/
 
 .deja/
 .reviews/
+.build_gate.receipt
 
 .scratch/
 .scratch_ba/
@@ -14,3 +15,9 @@ bench_results/
 scripts/bench/baselines/*.json
 
 vendor/
+
+/tools/cos_similarity
+/tools/evidence_db
+/tools/gen_quality
+/tools/gen_vision_fixtures
+/tools/image_coherence_check
