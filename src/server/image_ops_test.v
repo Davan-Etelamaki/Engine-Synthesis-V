@@ -243,6 +243,7 @@ fn test_image_ops_http_all_dock_tools_and_quick_ops() {
 	// 3. All draw.* dock tool payloads (stroke brush/eraser, clone, heal, dodge_burn dodge/burn, fill, gradient linear/radial/conic).
 	draw_ops := [
 		'{"op":"draw.stroke","mode":"brush","color":[10,240,30,255],"points":[0.1,0.1,0.4,0.4],"params":{"radius":2,"hardness":0.8,"opacity":0.9}}',
+		'{"op":"draw.stroke","mode":"brush","color":[255,40,40,255],"points":[[0.25,0.35],[0.75,0.35]],"params":{"radius":2,"hardness":0.8,"opacity":0.9}}',
 		'{"op":"draw.stroke","mode":"eraser","color":[0,0,0,255],"points":[0.1,0.1,0.4,0.4],"params":{"radius":2,"hardness":0.8,"opacity":1}}',
 		'{"op":"draw.clone","points":[0.75,0.75],"params":{"src_x":0.25,"src_y":0.25,"radius":3,"hardness":0.7,"opacity":1}}',
 		'{"op":"draw.heal","points":[0.6,0.6],"params":{"src_x":0.2,"src_y":0.2,"radius":3,"hardness":0.7,"opacity":1}}',
@@ -299,4 +300,13 @@ fn test_image_ops_http_all_dock_tools_and_quick_ops() {
 		assert (m_bad['error_op_index'] or { panic('missing error_op_index') }).int() == 0
 		assert (m_bad['op'] or { panic('missing op') }).str() == bad_op
 	}
+
+	// 8. Nested points [[x0,y0],[x1,y1]] parse identically to flat [x0,y0,x1,y1] on draw.stroke.
+	nested_raw := json2.decode[json2.Any]('{"op":"draw.stroke","mode":"brush","color":[255,40,40,255],"points":[[0.25,0.35],[0.75,0.35]],"params":{"radius":2}}') or {
+		panic(err)
+	}
+	nested_item := parse_image_op_item(nested_raw, 24, 24) or { panic(err) }
+	assert nested_item.points.len == 4, 'expected 4 flattened coords, got ${nested_item.points.len}'
+	assert nested_item.points[0] == f32(0.25) && nested_item.points[1] == f32(0.35)
+		&& nested_item.points[2] == f32(0.75) && nested_item.points[3] == f32(0.35)
 }

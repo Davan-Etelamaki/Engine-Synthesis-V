@@ -9557,13 +9557,19 @@ function imgStudioEnsureLayerShortIds() {
 }
 function imgStudioFindLayerById(idOrShort, lastLayerId) {
     imgStudioEnsureLayerShortIds();
+    if (!Array.isArray(imgStudioLayers))
+        return null;
     const raw = String(idOrShort || '').trim();
     if (!raw)
         return null;
-    const resolved = raw === '$last' ? String(lastLayerId || '') : raw;
+    const resolved = raw === '$last' ? String(lastLayerId || '').trim() : raw;
     if (!resolved)
         return null;
-    return imgStudioLayers.find((l) => l && (l.shortId === resolved || l.id === resolved)) || null;
+    const resLow = resolved.toLowerCase();
+    if (resLow === 'l0' || resLow === 'base' || resLow === 'original' || resLow === 'layer_base') {
+        return imgStudioLayers.find((l) => l && (l.isBase || l.id === 'layer_base')) || imgStudioLayers[0] || null;
+    }
+    return imgStudioLayers.find((l) => l && ((l.shortId && String(l.shortId).toLowerCase() === resLow) || (l.id && String(l.id).toLowerCase() === resLow))) || null;
 }
 function imgStudioBuildLayerStackSummary(turn) {
     imgStudioEnsureLayerShortIds();
@@ -9629,6 +9635,30 @@ function imgStudioIsServerPixelOp(opName) {
         || k === 'draw.heal'
         || k === 'draw.dodge_burn'
         || k === 'draw.fill';
+}
+function imgStudioFlattenPoints(pts) {
+    if (!Array.isArray(pts) || pts.length === 0)
+        return pts;
+    const needsFlatten = pts.some((p) => Array.isArray(p));
+    if (!needsFlatten)
+        return pts;
+    const flat = [];
+    for (let i = 0; i < pts.length; i++) {
+        const p = pts[i];
+        if (Array.isArray(p)) {
+            for (let j = 0; j < p.length; j++) {
+                const v = Number(p[j]);
+                if (Number.isFinite(v))
+                    flat.push(v);
+            }
+        }
+        else {
+            const v = Number(p);
+            if (Number.isFinite(v))
+                flat.push(v);
+        }
+    }
+    return flat;
 }
 function imgStudioShouldRouteToServer(opName, op) {
     const k = String(opName || '').trim().toLowerCase();
@@ -9862,6 +9892,10 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             op.layer = lastId;
         if (op.target === '$last')
             op.target = lastId;
+        if (!op.layer && op.target)
+            op.layer = op.target;
+        if (Array.isArray(op.points))
+            op.points = imgStudioFlattenPoints(op.points);
         const routeToServer = imgStudioShouldRouteToServer(opName, op);
         if (routeToServer) {
             serverBatch.push(op);
@@ -10341,15 +10375,25 @@ async function imgStudioComposeReferenceCanvas(baseUri, ops, namedRefsMap, extra
         if (kind === 'ref' || kind === 'image') {
             const refLow = rawRef.toLowerCase();
             let srcUri = '';
-            const isBaseAlias = refLow === 'original' || refLow === 'latest' || refLow === 'input' || refLow === 'current' || refLow === 'base';
+            const isBaseAlias = refLow === 'original' || refLow === 'latest' || refLow === 'input' || refLow === 'current' || refLow === 'base' || refLow === 'l0' || refLow === 'layer_base';
             if (refLow === 'original')
                 srcUri = refs.__original || baseUri;
-            else if (refLow === 'latest' || refLow === 'input' || refLow === 'current' || refLow === 'base')
+            else if (refLow === 'latest' || refLow === 'input' || refLow === 'current' || refLow === 'base' || refLow === 'l0' || refLow === 'layer_base')
                 srcUri = refs.__latest || baseUri;
             else if (rawRef) {
                 refEntry = refs[imgStudioSanitizeRefName(rawRef)] || null;
-                if (refEntry)
+                if (refEntry) {
                     srcUri = refEntry.fullUri || refEntry.uri || '';
+                }
+                else if (/^l\d+$/.test(refLow) && typeof imgStudioFindLayerById === 'function') {
+                    const matchedLayer = imgStudioFindLayerById(rawRef, '');
+                    if (matchedLayer) {
+                        if (matchedLayer.isBase || matchedLayer.id === 'layer_base')
+                            srcUri = refs.__latest || baseUri;
+                        else if (matchedLayer.canvas && typeof matchedLayer.canvas.toDataURL === 'function')
+                            srcUri = matchedLayer.canvas.toDataURL('image/png');
+                    }
+                }
             }
             if (!srcUri) {
                 skippedOps.push(tag + ': unknown ref "' + (rawRef || '(empty)') + '"');
