@@ -4,6 +4,8 @@
 module server
 
 import config
+import diffusion
+import encoding.base64
 import json2
 import os
 
@@ -316,4 +318,74 @@ fn test_agent_session_continuity_seeds_original_goal_and_history() {
 
 	// latest_agent_user_goal_locked falls back to s.original_goal when no user message exists.
 	assert latest_agent_user_goal_locked(&sess) == 'Brighten the portrait and keep the background crisp'
+}
+
+fn test_resolve_agent_diffusion_model_safetensors_suffix_and_case() {
+	mut eng := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{})
+	canonical := 'RealVisXL_V5.0_Lightning_EXL3-5bit.safetensors'
+	dummy_gen := fn (plan diffusion.WorkflowPlan, seed i64, init_img ?diffusion.DecodedPixels, mask_img ?diffusion.DecodedPixels, refs []diffusion.EncodedImage, strength f32, idx int) !diffusion.EncodedImage {
+		mut rgba := []u8{len: 64 * 64 * 4, init: 255}
+		return diffusion.encode_image(rgba, 64, 64, 4, .png, 90, 0)
+	}
+	eng.register_backend(canonical, diffusion.RegisteredBackend{
+		arch:        .sdxl
+		name:        canonical
+		generate_fn: dummy_gen
+	}) or { panic(err) }
+	_ = eng.load_model(canonical) or { panic(err) }
+
+	// Exact match without suffix resolves to canonical .safetensors name and arch.
+	m1, a1 := resolve_agent_diffusion_model('RealVisXL_V5.0_Lightning_EXL3-5bit', '', &eng) or {
+		panic(err)
+	}
+	assert m1 == canonical
+	assert a1 == 'sdxl'
+
+	// Case-insensitive match without suffix resolves to canonical name and arch.
+	m2, a2 := resolve_agent_diffusion_model('realvisxl_v5.0_lightning_exl3-5bit', '', &eng) or {
+		panic(err)
+	}
+	assert m2 == canonical
+	assert a2 == 'sdxl'
+
+	// Unknown model still fails closed with an error naming the loaded model.
+	mut failed := false
+	mut fail_msg := ''
+	if _, _ := resolve_agent_diffusion_model('Definitely_Not_A_Model', '', &eng) {
+		assert false, 'expected unknown model to fail closed'
+	} else {
+		failed = true
+		fail_msg = err.msg()
+	}
+	assert failed
+	assert fail_msg.contains('Definitely_Not_A_Model')
+	assert fail_msg.contains(canonical)
+
+	// Session active model without suffix / wrong case resolves cleanly when requested is empty.
+	m3, a3 := resolve_agent_diffusion_model('', 'realvisxl_v5.0_lightning_exl3-5bit', &eng) or {
+		panic(err)
+	}
+	assert m3 == canonical
+	assert a3 == 'sdxl'
+
+	// Through tool executor, unknown model returns error_code == 'model_not_loaded' naming canonical model.
+	configure_image_engine(mut eng)
+	enc_png := diffusion.encode_png([]u8{len: 64 * 64 * 4, init: 255}, 64, 64, 4) or { panic(err) }
+	img_b64 := base64.encode(enc_png)
+	mut sess := ImageAgentSession{
+		session_id:     'suffix-model-res-test'
+		base_width:     64
+		base_height:    64
+		base_image_b64: img_b64
+		base_rgba:      []u8{len: 64 * 64 * 4, init: 255}
+	}
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	miss_out := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit',
+		'{"prompt":"brighten","model":"Definitely_Not_A_Model"}', get_image_interrupt_epoch(),
+		'req-miss-model', mut nil_ctx)
+	assert !miss_out.ok
+	assert miss_out.error_code == 'model_not_loaded'
+	assert miss_out.summary.contains(canonical)
+	mm := decode_json_object(miss_out.result_json) or { panic(err) }
+	assert (mm['loaded_model'] or { json2.Any('') }).str() == canonical
 }

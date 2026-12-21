@@ -456,6 +456,7 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 		'inspect_result' {
 			target_id := if v := args_map['layer_id'] { v.str().trim_space() } else { '' }
 			mut found := ?ImageAgentStagedLayer(none)
+			mut fallback_used := false
 			mut base_w := 0
 			mut base_h := 0
 			mut base_thumb := ''
@@ -475,17 +476,29 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 						break
 					}
 				}
+				if target_id != 'base' && found == none && ((base_w > 0 && base_h > 0) || s.staged.len > 0) {
+					fallback_used = true
+					if s.staged.len > 0 {
+						found = s.staged[s.staged.len - 1]
+					}
+				}
 			} else if s.staged.len > 0 {
 				found = s.staged[s.staged.len - 1]
 			}
-			if found != none || ((target_id.len == 0 || target_id == 'base') && base_w > 0 && base_h > 0) {
+			if found != none
+				|| ((target_id.len == 0 || target_id == 'base' || fallback_used) && base_w > 0 && base_h > 0) {
 				s.edits_since_inspect = 0
 				s.turns_since_inspect = 0
 			}
 			s.mu.unlock()
 			if st := found {
 				diff_fields := format_staged_diff_fields_json(st, base_w, base_h)
-				res := '{"ok":true,"layer_id":${jstr(st.layer_id)},"parent_id":${jstr(st.parent_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"width":${st.width},"height":${st.height},${diff_fields},"committed":${st.committed}}'
+				fb_fields := if fallback_used {
+					',"requested_layer_id":${jstr(target_id)},"fallback_used":true'
+				} else {
+					''
+				}
+				res := '{"ok":true,"layer_id":${jstr(st.layer_id)},"parent_id":${jstr(st.parent_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"width":${st.width},"height":${st.height},${diff_fields},"committed":${st.committed}${fb_fields}}'
 				sum_diff := if st.diff_base_status == 'ok' && st.diff_vs_base >= 0.0 {
 					'diff=${st.diff_vs_base:.2f}'
 				} else {
@@ -507,9 +520,14 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 					summary:               'Inspected ${st.layer_id} (${sum_diff})'
 				}
 			}
-			if (target_id == 'base' || target_id.len == 0) && base_w > 0 && base_h > 0 {
+			if (target_id == 'base' || target_id.len == 0 || fallback_used) && base_w > 0 && base_h > 0 {
 				diff_status := if target_id == 'base' { 'base_reference' } else { 'no_staged_layer' }
-				res := '{"ok":true,"layer_id":"base","label":"base","kind":"image","width":${base_w},"height":${base_h},"mean_abs_diff_vs_base":0.000,"mean_abs_diff_vs_base_norm":0.0000,"mean_abs_diff_vs_prev":null,"mean_abs_diff_vs_prev_norm":null,"diff_status":${jstr(diff_status)},"committed":true}'
+				fb_fields := if fallback_used {
+					',"requested_layer_id":${jstr(target_id)},"fallback_used":true'
+				} else {
+					''
+				}
+				res := '{"ok":true,"layer_id":"base","label":"base","kind":"image","width":${base_w},"height":${base_h},"mean_abs_diff_vs_base":0.000,"mean_abs_diff_vs_base_norm":0.0000,"mean_abs_diff_vs_prev":null,"mean_abs_diff_vs_prev_norm":null,"diff_status":${jstr(diff_status)},"committed":true${fb_fields}}'
 				return ImageAgentToolOutcome{
 					ok:                true
 					result_json:       res
@@ -980,6 +998,14 @@ fn resolve_agent_edit_dims_capped(w int, h int, arch_name string, max_side int) 
 	return sw, sh
 }
 
+fn normalize_diffusion_model_key(name string) string {
+	low := name.trim_space().to_lower()
+	if low.ends_with('.safetensors') {
+		return low[..low.len - '.safetensors'.len]
+	}
+	return low
+}
+
 fn resolve_agent_diffusion_model(requested string, session_active string, eng &diffusion.DiffusionEngine) !(string, string) {
 	req_m := requested.trim_space()
 	sess_m := session_active.trim_space()
@@ -987,12 +1013,20 @@ fn resolve_agent_diffusion_model(requested string, session_active string, eng &d
 	loaded_m := hs.active_model.trim_space()
 	models := eng.list_models()
 	mut avail := map[string]string{}
-	for m in models {
+	mut norm_avail := map[string]int{}
+	for i, m in models {
 		avail[m.name] = m.arch
+		norm_k := normalize_diffusion_model_key(m.name)
+		if norm_k.len > 0 && norm_k !in norm_avail {
+			norm_avail[norm_k] = i
+		}
 	}
 	if req_m.len > 0 {
 		if arch := avail[req_m] {
 			return req_m, arch
+		}
+		if idx := norm_avail[normalize_diffusion_model_key(req_m)] {
+			return models[idx].name, models[idx].arch
 		}
 		if loaded_m.len > 0 {
 			return error('requested model "${req_m}" is not loaded/available; currently loaded model is "${loaded_m}". Retry with model="${loaded_m}" or ask the user to switch models.')
@@ -1002,6 +1036,9 @@ fn resolve_agent_diffusion_model(requested string, session_active string, eng &d
 	if sess_m.len > 0 {
 		if arch := avail[sess_m] {
 			return sess_m, arch
+		}
+		if idx := norm_avail[normalize_diffusion_model_key(sess_m)] {
+			return models[idx].name, models[idx].arch
 		}
 	}
 	if loaded_m.len > 0 {

@@ -415,7 +415,7 @@ fn agent_grounding_required(s &ImageAgentSession) bool {
 
 fn agent_grounding_block_outcome(s &ImageAgentSession) ImageAgentToolOutcome {
 	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
-	msg := 'Grounding checkpoint: call inspect_result to compare the current output against the original reference and user goal before another edit'
+	msg := 'Grounding checkpoint: call inspect_result (omit layer_id or pass "base") to compare the current output against the original reference and user goal, then continue working toward the original goal (do not stop or treat this as a fatal error).'
 	return ImageAgentToolOutcome{
 		ok:          false
 		error_code:  'grounding_required'
