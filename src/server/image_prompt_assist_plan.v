@@ -97,6 +97,7 @@ struct PromptAssistReviewCtx {
 	active_controlnets    string
 	named_refs_summary    string
 	workflow_plan_summary string
+	current_step_index    int
 	layer_stack_summary   string
 	mask_mime             string
 	mask_b64              string
@@ -929,7 +930,7 @@ fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) Pla
 			mut kept := []PromptAssistRegion{cap: regions.len}
 			for rg in regions {
 				if (rg.x2 - rg.x1) * (rg.y2 - rg.y1) >= 0.95 {
-					eprintln('[prompt-assist] region_dropped reason=full_canvas_masks_localized label=${rg.label}')
+					eprintln('[prompt-assist] region_dropped reason=full_canvas_masks_localized label_len=${rg.label.len}')
 					continue
 				}
 				kept << rg

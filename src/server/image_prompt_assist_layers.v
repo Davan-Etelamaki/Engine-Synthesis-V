@@ -217,7 +217,7 @@ fn normalize_prompt_assist_layer_kind(raw string) string {
 		return k
 	}
 	if k.len > 0 {
-		eprintln('[prompt-assist] layer_field_coerced field=kind raw=${sanitize_diag_snippet(raw)} default=ref')
+		eprintln('[prompt-assist] layer_field_coerced field=kind len=${raw.len} default=ref')
 	}
 	return 'ref'
 }
@@ -228,7 +228,7 @@ fn normalize_prompt_assist_blend_mode(raw string) string {
 		return b
 	}
 	if b.len > 0 {
-		eprintln('[prompt-assist] layer_field_coerced field=blend_mode raw=${sanitize_diag_snippet(raw)} default=normal')
+		eprintln('[prompt-assist] layer_field_coerced field=blend_mode len=${raw.len} default=normal')
 	}
 	return 'normal'
 }
@@ -296,7 +296,7 @@ fn validate_prompt_assist_css_color(raw string) string {
 		}
 		return s
 	}
-	eprintln('[prompt-assist] color_dropped raw=${sanitize_diag_snippet(raw)}')
+	eprintln('[prompt-assist] color_dropped field=color len=${raw.len}')
 	return ''
 }
 
@@ -572,7 +572,7 @@ fn parse_prompt_assist_points(any json2.Any) []PromptAssistPoint {
 fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 	if any !is []json2.Any {
 		if any !is json2.Null {
-			eprintln('[prompt-assist] mask_shape_dropped reason=not_array raw=${sanitize_diag_snippet(any.str())}')
+			eprintln('[prompt-assist] mask_shape_dropped reason=not_array len=${any.str().len}')
 		}
 		return []PromptAssistMaskShape{}
 	}
@@ -584,7 +584,7 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 			break
 		}
 		if item !is map[string]json2.Any {
-			eprintln('[prompt-assist] mask_shape_dropped reason=not_object raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] mask_shape_dropped reason=not_object len=${item.str().len}')
 			continue
 		}
 		sm := item.as_map()
@@ -594,7 +594,7 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 			''
 		}
 		if raw_t !in prompt_assist_mask_shape_types {
-			eprintln('[prompt-assist] mask_shape_dropped reason=invalid_type raw=${sanitize_diag_snippet(raw_t)}')
+			eprintln('[prompt-assist] mask_shape_dropped reason=invalid_type len=${raw_t.len}')
 			continue
 		}
 		x1 := pa_read_clamped(sm, 'x1', 0.0, 0.0, 1.0)
@@ -624,7 +624,7 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 			else { false }
 		}
 		if !valid {
-			eprintln('[prompt-assist] mask_shape_dropped reason=invalid_geom type=${raw_t} raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] mask_shape_dropped reason=invalid_geom type=${raw_t} len=${item.str().len}')
 			continue
 		}
 		out << PromptAssistMaskShape{
@@ -694,7 +694,7 @@ fn parse_prompt_assist_layer_adjust(m map[string]json2.Any) PromptAssistLayerAdj
 fn parse_prompt_assist_vector_shapes(any json2.Any) []PromptAssistVectorShape {
 	if any !is []json2.Any {
 		if any !is json2.Null {
-			eprintln('[prompt-assist] vector_shape_dropped reason=not_array raw=${sanitize_diag_snippet(any.str())}')
+			eprintln('[prompt-assist] vector_shape_dropped reason=not_array len=${any.str().len}')
 		}
 		return []PromptAssistVectorShape{}
 	}
@@ -706,7 +706,7 @@ fn parse_prompt_assist_vector_shapes(any json2.Any) []PromptAssistVectorShape {
 			break
 		}
 		if item !is map[string]json2.Any {
-			eprintln('[prompt-assist] vector_shape_dropped reason=not_object raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] vector_shape_dropped reason=not_object len=${item.str().len}')
 			continue
 		}
 		sm := item.as_map()
@@ -716,7 +716,7 @@ fn parse_prompt_assist_vector_shapes(any json2.Any) []PromptAssistVectorShape {
 			''
 		}
 		if raw_t !in prompt_assist_vector_shape_types {
-			eprintln('[prompt-assist] vector_shape_dropped reason=invalid_type raw=${sanitize_diag_snippet(raw_t)}')
+			eprintln('[prompt-assist] vector_shape_dropped reason=invalid_type len=${raw_t.len}')
 			continue
 		}
 		fill := if fv := sm['fill'] {

@@ -902,6 +902,9 @@ fn build_prompt_assist_upstream_body_ex(model string, action string, ctx PromptA
 		if rev.workflow_plan_summary.len > 0 {
 			user_text.write_string('Current workflow plan:\n${rev.workflow_plan_summary}\n')
 		}
+		if rev.current_step_index > 0 {
+			user_text.write_string('Current step index: ${rev.current_step_index}\n')
+		}
 		if rev.layer_stack_summary.len > 0 {
 			user_text.write_string('${rev.layer_stack_summary}\n')
 		}
@@ -1258,7 +1261,14 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 			return image_err_resp(.bad_request, 'has_mask must be a boolean', 'invalid_has_mask')
 		}
 	}
-	auto_mask_active := if v := m['auto_mask_active'] { if v is bool { v } else { false } } else { false }
+	mut auto_mask_active := false
+	if v := m['auto_mask_active'] {
+		if v is bool {
+			auto_mask_active = v
+		} else if v !is json2.Null {
+			return image_err_resp(.bad_request, 'auto_mask_active must be a boolean', 'invalid_auto_mask_active')
+		}
+	}
 	mut client_cns := []string{}
 	if v := m['available_controlnets'] {
 		if v is []json2.Any {
@@ -1408,6 +1418,13 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 			max_passes = clamp_int(v.int(), 1, 50)
 		}
 	}
+	mut current_step_index := 0
+	if v := m['current_step_index'] {
+		if json_is_numeric(v) {
+			csi := v.int()
+			current_step_index = if csi < 0 { 0 } else { csi }
+		}
+	}
 	rev := PromptAssistReviewCtx{
 		pass_index:            pass_index
 		max_passes:            max_passes
@@ -1419,6 +1436,7 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 		active_controlnets:    active_cns
 		named_refs_summary:    named_refs_summary
 		workflow_plan_summary: wf_summary
+		current_step_index:    current_step_index
 		layer_stack_summary:   parse_layer_stack_from_map(m)
 		mask_mime:             mask_mime
 		mask_b64:              mask_b64

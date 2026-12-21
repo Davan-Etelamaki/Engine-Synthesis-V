@@ -1208,8 +1208,13 @@ pub fn execute_image_ops_batch(req ImageOpBatchRequest) ImageOpBatchResult {
 					'swirl', 'twirl' { f32(3.0) }
 					else { return op_err(idx, item.op, 'unsupported xform.liquify mode: ${item.mode}') }
 				}
-				rad := clamp_f32(param_f32(item.params, 'radius', 0.15) * f32(math.min(cur_w, cur_h)),
-					1.0, f32(max_image_ops_dim))
+				min_dim := math.min(cur_w, cur_h)
+				mut r_norm := param_f32(item.params, 'radius', 0.15)
+				if r_norm > 1.0 && min_dim > 0 {
+					r_norm = r_norm / f32(min_dim)
+				}
+				r_norm = clamp_f32(r_norm, 0.03, 0.6)
+				rad := clamp_f32(r_norm * f32(min_dim), 1.0, f32(max_image_ops_dim))
 				strokes = [kind, param_f32(item.params, 'cx', 0.5) * f32(cur_w),
 					param_f32(item.params, 'cy', 0.5) * f32(cur_h),
 					param_f32(item.params, 'dx', 0.05) * f32(cur_w),

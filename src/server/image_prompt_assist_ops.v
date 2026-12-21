@@ -41,7 +41,7 @@ fn sanitize_editor_op_target(raw string) string {
 			return 'L${low[1..]}'
 		}
 	}
-	eprintln('[prompt-assist] editor_op_target_dropped raw=${sanitize_diag_snippet(raw)}')
+	eprintln('[prompt-assist] editor_op_target_dropped field=target len=${raw.len}')
 	return ''
 }
 
@@ -178,7 +178,7 @@ fn sanitize_editor_op_value(op_name string, key string, val json2.Any, depth int
 		}
 		if op_name == 'svg' && kl in ['svg', 'svg_markup'] {
 			san_svg := sanitize_prompt_assist_svg(val) or {
-				eprintln('[prompt-assist] editor_op_svg_rejected err=${sanitize_diag_snippet(err.msg())}')
+				eprintln('[prompt-assist] editor_op_svg_rejected field=svg err_len=${err.msg().len}')
 				return none
 			}
 			return jstr(san_svg)
@@ -216,7 +216,7 @@ fn sanitize_editor_op_value(op_name string, key string, val json2.Any, depth int
 fn parse_raw_editor_ops(raw json2.Any) []PromptAssistEditorOp {
 	if raw !is []json2.Any {
 		if raw !is json2.Null {
-			eprintln('[prompt-assist] editor_op_dropped reason=not_array raw=${sanitize_diag_snippet(raw.str())}')
+			eprintln('[prompt-assist] editor_op_dropped reason=not_array len=${raw.str().len}')
 		}
 		return []PromptAssistEditorOp{}
 	}
@@ -228,7 +228,7 @@ fn parse_raw_editor_ops(raw json2.Any) []PromptAssistEditorOp {
 			break
 		}
 		if item !is map[string]json2.Any {
-			eprintln('[prompt-assist] editor_op_dropped reason=not_object raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] editor_op_dropped reason=not_object len=${item.str().len}')
 			continue
 		}
 		im := item.as_map()
@@ -238,7 +238,7 @@ fn parse_raw_editor_ops(raw json2.Any) []PromptAssistEditorOp {
 			''
 		}
 		if !diffusion.is_canonical_editor_op(op_name) {
-			eprintln('[prompt-assist] editor_op_dropped reason=unknown_op op=${sanitize_diag_snippet(op_name)}')
+			eprintln('[prompt-assist] editor_op_dropped reason=unknown_op field=op len=${op_name.len}')
 			continue
 		}
 		mut target := ''
@@ -536,7 +536,7 @@ fn prompt_assist_editor_ops_rules() string {
 		'tone.levels(params:{in_black,in_white,gamma,out_black,out_white}), tone.curves(points,curve_r,curve_g,curve_b), tone.balance(params:{exposure,brightness,contrast,shadows_r,shadows_g,shadows_b,midtones_r,midtones_g,midtones_b,highlights_r,highlights_g,highlights_b}), tone.white_balance(params:{temp,tint}), tone.hsl(params:{vibrance,saturation,hue,lightness}), tone.shadow_highlight(params:{shadows,highlights}), tone.colorize(params:{hue,saturation,lightness}), tone.gradient_map(color,color2,stops), tone.quantize(params:{levels}), tone.desaturate(mode=luma|average|lightness), tone.auto_balance(); ' +
 		'fx.sharpen(params:{radius,amount,threshold}), fx.blur(mode=gaussian|motion|surface,params:{radius,threshold,angle_deg}), fx.vignette(params:{amount,midpoint,feather},color2), fx.grain(params:{amount,monochrome,seed}), fx.pixelate(params:{cell_size}); ' +
 		'style.set(mode=drop_shadow|outer_glow|stroke,color,params:{offset_x,offset_y,radius,opacity}); ' +
-		'xform.crop(params:{x,y,w,h}), xform.basic(params:{scale_x,scale_y,rotate_deg,flip_h,flip_v,tx,ty,offset_x,offset_y,skew_x,skew_y}), xform.perspective(points:[x0,y0,x1,y1,x2,y2,x3,y3]), xform.liquify(mode=push|bloat|pinch|swirl,params:{cx,cy,dx,dy,radius,strength},strokes); ' +
+		'xform.crop(params:{x,y,w,h}), xform.basic(params:{scale_x,scale_y,rotate_deg,flip_h,flip_v,tx,ty,offset_x,offset_y,skew_x,skew_y}), xform.perspective(points:[x0,y0,x1,y1,x2,y2,x3,y3]), xform.liquify(mode=push|bloat|pinch|swirl,params:{cx,cy,dx,dy,radius:0.03..0.6 (fraction of min(w,h), not px),strength},strokes); ' +
 		'draw.fill(mode=solid|flood,color,contiguous,params:{opacity,x,y,tolerance}), draw.gradient(mode=linear|radial|conic,color,color2,params:{x0,y0,x1,y1,opacity}), draw.stroke(mode=brush|eraser,color,points,params:{opacity,radius,hardness}), draw.clone(points,params:{src_x,src_y,opacity,radius,hardness}), draw.heal(points,params:{src_x,src_y,opacity,radius,hardness}), draw.dodge_burn(mode=dodge|burn,points,params:{exposure,strength,radius,hardness,range}), draw.text(text,color,params:{x,y,font_size}). ' +
-		'EXAMPLES: {"editor_ops":[{"op":"sel.subject","kind":"foreground"},{"op":"stack.mask_attach","target":"L0","source":"from_selection"},{"op":"tone.white_balance","target":"L0","temp":0.25,"tint":0.05},{"op":"fx.vignette","target":"L0","amount":0.35},{"op":"style.set","target":"L0","mode":"drop_shadow","offset_x":8,"offset_y":10,"radius":14}],"skip_diffusion":true} | {"editor_ops":[{"op":"xform.crop","x":0.05,"y":0.05,"w":0.9,"h":0.9},{"op":"fx.sharpen","target":"L0","amount":1.4,"radius":1.5},{"op":"draw.text","text":"TITLE","x":0.1,"y":0.08,"color":"#ffffff","font_size":48}],"skip_diffusion":true} | {"edit_mode":"composite","editor_ops":[{"op":"tone.desaturate","target":"L0","mode":"luma"},{"op":"tone.levels","target":"L0","in_black":0.12,"in_white":0.82,"gamma":1.0},{"op":"fx.sharpen","target":"L0","amount":1.2,"radius":1.0}],"skip_diffusion":true} | {"edit_mode":"composite","editor_ops":[{"op":"xform.liquify","target":"L0","mode":"pinch","cx":0.5,"cy":0.22,"radius":120,"strength":0.35},{"op":"xform.liquify","target":"L0","mode":"push","cx":0.5,"cy":0.34,"dx":0.0,"dy":-0.04,"radius":80,"strength":0.5}],"skip_diffusion":true}. '
+		'EXAMPLES: {"editor_ops":[{"op":"sel.subject","kind":"foreground"},{"op":"stack.mask_attach","target":"L0","source":"from_selection"},{"op":"tone.white_balance","target":"L0","temp":0.25,"tint":0.05},{"op":"fx.vignette","target":"L0","amount":0.35},{"op":"style.set","target":"L0","mode":"drop_shadow","offset_x":8,"offset_y":10,"radius":14}],"skip_diffusion":true} | {"editor_ops":[{"op":"xform.crop","x":0.05,"y":0.05,"w":0.9,"h":0.9},{"op":"fx.sharpen","target":"L0","amount":1.4,"radius":1.5},{"op":"draw.text","text":"TITLE","x":0.1,"y":0.08,"color":"#ffffff","font_size":48}],"skip_diffusion":true} | {"edit_mode":"composite","editor_ops":[{"op":"tone.desaturate","target":"L0","mode":"luma"},{"op":"tone.levels","target":"L0","in_black":0.12,"in_white":0.82,"gamma":1.0},{"op":"fx.sharpen","target":"L0","amount":1.2,"radius":1.0}],"skip_diffusion":true} | {"edit_mode":"composite","editor_ops":[{"op":"xform.liquify","target":"L0","mode":"pinch","cx":0.5,"cy":0.22,"radius":0.22,"strength":0.35},{"op":"xform.liquify","target":"L0","mode":"push","cx":0.5,"cy":0.34,"dx":0.0,"dy":-0.04,"radius":0.16,"strength":0.5}],"skip_diffusion":true}. '
 }

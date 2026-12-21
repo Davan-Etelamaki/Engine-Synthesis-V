@@ -422,3 +422,43 @@ fn test_image_ops_canonical_schema_totality_and_bijection() {
 		assert op_name in schema_set, 'web/admin.js quick/pc op missing from canonical schema: ${op_name}'
 	}
 }
+
+fn test_image_ops_liquify_pixel_radius_normalization() {
+	w, h := 256, 256
+	rgba := ops_make_test_rgba(w, h)
+	r_px := diffusion.execute_image_ops_batch(diffusion.ImageOpBatchRequest{
+		rgba: rgba, width: w, height: h
+		ops: [
+			diffusion.ImageOpItem{
+				op: 'xform.liquify'
+				mode: 'pinch'
+				params: { 'cx': 0.5, 'cy': 0.5, 'radius': 64.0, 'strength': 0.5 }
+			},
+		]
+	})
+	r_frac := diffusion.execute_image_ops_batch(diffusion.ImageOpBatchRequest{
+		rgba: rgba, width: w, height: h
+		ops: [
+			diffusion.ImageOpItem{
+				op: 'xform.liquify'
+				mode: 'pinch'
+				params: { 'cx': 0.5, 'cy': 0.5, 'radius': 0.25, 'strength': 0.5 }
+			},
+		]
+	})
+	r_max := diffusion.execute_image_ops_batch(diffusion.ImageOpBatchRequest{
+		rgba: rgba, width: w, height: h
+		ops: [
+			diffusion.ImageOpItem{
+				op: 'xform.liquify'
+				mode: 'pinch'
+				params: { 'cx': 0.5, 'cy': 0.5, 'radius': 0.6, 'strength': 0.5 }
+			},
+		]
+	})
+	assert r_px.ok, 'pixel-radius liquify failed: ${r_px.error_reason}'
+	assert r_frac.ok, 'fraction-radius liquify failed: ${r_frac.error_reason}'
+	assert r_max.ok, 'max-radius liquify failed: ${r_max.error_reason}'
+	assert ops_pixel_diff_count(r_px.rgba, r_frac.rgba) == 0, 'radius=64 on 256x256 must match radius=0.25'
+	assert ops_pixel_diff_count(r_px.rgba, r_max.rgba) > 0, 'radius=64 on 256x256 must not clamp to max 0.6'
+}

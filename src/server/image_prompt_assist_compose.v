@@ -179,19 +179,19 @@ fn parse_prompt_assist_unit_box(raw_x1 f64, raw_y1 f64, raw_x2 f64, raw_y2 f64, 
 	if math.is_nan(raw_x1) || math.is_nan(raw_y1) || math.is_nan(raw_x2) || math.is_nan(raw_y2)
 		|| math.is_inf(raw_x1, 0) || math.is_inf(raw_y1, 0) || math.is_inf(raw_x2, 0)
 		|| math.is_inf(raw_y2, 0) {
-		eprintln('[prompt-assist] region_dropped reason=non_finite label=${label} raw=${sanitize_diag_snippet(raw_src)}')
+		eprintln('[prompt-assist] region_dropped reason=non_finite len=${raw_src.len}')
 		return none
 	}
 	if raw_x1 > 1.0 || raw_y1 > 1.0 || raw_x2 > 1.0 || raw_y2 > 1.0 {
-		eprintln('[prompt-assist] region_dropped reason=pixel_coords_gt_1 label=${label} raw=${sanitize_diag_snippet(raw_src)}')
+		eprintln('[prompt-assist] region_dropped reason=pixel_coords_gt_1 len=${raw_src.len}')
 		return none
 	}
 	if raw_x1 < 0.0 || raw_y1 < 0.0 || raw_x2 < 0.0 || raw_y2 < 0.0 {
-		eprintln('[prompt-assist] region_dropped reason=negative_coords label=${label} raw=${sanitize_diag_snippet(raw_src)}')
+		eprintln('[prompt-assist] region_dropped reason=negative_coords len=${raw_src.len}')
 		return none
 	}
 	if raw_x2 <= raw_x1 || raw_y2 <= raw_y1 {
-		eprintln('[prompt-assist] region_dropped reason=collapsed_box label=${label} raw=${sanitize_diag_snippet(raw_src)}')
+		eprintln('[prompt-assist] region_dropped reason=collapsed_box len=${raw_src.len}')
 		return none
 	}
 	return PromptAssistRegion{
@@ -214,20 +214,20 @@ fn parse_prompt_assist_region_any(any json2.Any, default_label string) ?PromptAs
 		lbl := if lbl_raw.len > 0 { lbl_raw } else { default_label }
 		if xv1 := rm['x1'] {
 			yv1 := rm['y1'] or {
-				eprintln('[prompt-assist] region_dropped reason=missing_y1 label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=missing_y1 len=${any.str().len}')
 				return none
 			}
 			xv2 := rm['x2'] or {
-				eprintln('[prompt-assist] region_dropped reason=missing_x2 label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=missing_x2 len=${any.str().len}')
 				return none
 			}
 			yv2 := rm['y2'] or {
-				eprintln('[prompt-assist] region_dropped reason=missing_y2 label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=missing_y2 len=${any.str().len}')
 				return none
 			}
 			if !json_is_numeric(xv1) || !json_is_numeric(yv1) || !json_is_numeric(xv2)
 				|| !json_is_numeric(yv2) {
-				eprintln('[prompt-assist] region_dropped reason=non_numeric label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=non_numeric len=${any.str().len}')
 				return none
 			}
 			return parse_prompt_assist_unit_box(xv1.f64(), yv1.f64(), xv2.f64(), yv2.f64(),
@@ -235,7 +235,7 @@ fn parse_prompt_assist_region_any(any json2.Any, default_label string) ?PromptAs
 		}
 		if xv := rm['x'] {
 			yv := rm['y'] or {
-				eprintln('[prompt-assist] region_dropped reason=missing_y label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=missing_y len=${any.str().len}')
 				return none
 			}
 			wv := if v := rm['w'] {
@@ -243,7 +243,7 @@ fn parse_prompt_assist_region_any(any json2.Any, default_label string) ?PromptAs
 			} else if v := rm['width'] {
 				v
 			} else {
-				eprintln('[prompt-assist] region_dropped reason=missing_w label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=missing_w len=${any.str().len}')
 				return none
 			}
 			hv := if v := rm['h'] {
@@ -251,12 +251,12 @@ fn parse_prompt_assist_region_any(any json2.Any, default_label string) ?PromptAs
 			} else if v := rm['height'] {
 				v
 			} else {
-				eprintln('[prompt-assist] region_dropped reason=missing_h label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=missing_h len=${any.str().len}')
 				return none
 			}
 			if !json_is_numeric(xv) || !json_is_numeric(yv) || !json_is_numeric(wv)
 				|| !json_is_numeric(hv) {
-				eprintln('[prompt-assist] region_dropped reason=non_numeric_xywh label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=non_numeric_xywh len=${any.str().len}')
 				return none
 			}
 			x := xv.f64()
@@ -264,12 +264,12 @@ fn parse_prompt_assist_region_any(any json2.Any, default_label string) ?PromptAs
 			w := wv.f64()
 			h := hv.f64()
 			if w <= 0.0 || h <= 0.0 {
-				eprintln('[prompt-assist] region_dropped reason=non_positive_wh label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+				eprintln('[prompt-assist] region_dropped reason=non_positive_wh len=${any.str().len}')
 				return none
 			}
 			return parse_prompt_assist_unit_box(x, y, x + w, y + h, lbl, any.str())
 		}
-		eprintln('[prompt-assist] region_dropped reason=missing_keys label=${lbl} raw=${sanitize_diag_snippet(any.str())}')
+		eprintln('[prompt-assist] region_dropped reason=missing_keys len=${any.str().len}')
 		return none
 	}
 	if any is []json2.Any {
@@ -288,7 +288,7 @@ fn parse_prompt_assist_region_any(any json2.Any, default_label string) ?PromptAs
 			}
 		}
 	}
-	eprintln('[prompt-assist] region_dropped reason=invalid_shape label=${default_label} raw=${sanitize_diag_snippet(any.str())}')
+	eprintln('[prompt-assist] region_dropped reason=invalid_shape len=${any.str().len}')
 	return none
 }
 
@@ -411,7 +411,7 @@ fn parse_prompt_assist_named_refs_ex(raw json2.Any, existing_mimes []string, exi
 fn parse_raw_save_references(any json2.Any) []PromptAssistSaveRefOp {
 	if any !is []json2.Any {
 		if any !is json2.Null {
-			eprintln('[prompt-assist] save_ref_dropped reason=not_array raw=${sanitize_diag_snippet(any.str())}')
+			eprintln('[prompt-assist] save_ref_dropped reason=not_array len=${any.str().len}')
 		}
 		return []PromptAssistSaveRefOp{}
 	}
@@ -423,7 +423,7 @@ fn parse_raw_save_references(any json2.Any) []PromptAssistSaveRefOp {
 			break
 		}
 		if item !is map[string]json2.Any {
-			eprintln('[prompt-assist] save_ref_dropped reason=not_object raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] save_ref_dropped reason=not_object len=${item.str().len}')
 			continue
 		}
 		im := item.as_map()
@@ -434,7 +434,7 @@ fn parse_raw_save_references(any json2.Any) []PromptAssistSaveRefOp {
 		}
 		name := sanitize_prompt_assist_ref_name(name_raw)
 		if name.len == 0 {
-			eprintln('[prompt-assist] save_ref_dropped reason=invalid_name raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] save_ref_dropped reason=invalid_name len=${item.str().len}')
 			continue
 		}
 		src_raw := if sv := im['source'] {
@@ -444,7 +444,7 @@ fn parse_raw_save_references(any json2.Any) []PromptAssistSaveRefOp {
 		}
 		source := normalize_prompt_assist_source_id(src_raw)
 		if source.len == 0 {
-			eprintln('[prompt-assist] save_ref_dropped reason=invalid_source raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] save_ref_dropped reason=invalid_source len=${item.str().len}')
 			continue
 		}
 		mut has_region := false
@@ -476,7 +476,7 @@ fn parse_raw_save_references(any json2.Any) []PromptAssistSaveRefOp {
 fn parse_raw_composite_ops(any json2.Any) []PromptAssistCompositeOp {
 	if any !is []json2.Any {
 		if any !is json2.Null {
-			eprintln('[prompt-assist] composite_op_dropped reason=not_array raw=${sanitize_diag_snippet(any.str())}')
+			eprintln('[prompt-assist] composite_op_dropped reason=not_array len=${any.str().len}')
 		}
 		return []PromptAssistCompositeOp{}
 	}
@@ -488,7 +488,7 @@ fn parse_raw_composite_ops(any json2.Any) []PromptAssistCompositeOp {
 			break
 		}
 		if item !is map[string]json2.Any {
-			eprintln('[prompt-assist] composite_op_dropped reason=not_object raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] composite_op_dropped reason=not_object len=${item.str().len}')
 			continue
 		}
 		im := item.as_map()
@@ -555,7 +555,7 @@ fn parse_raw_composite_ops(any json2.Any) []PromptAssistCompositeOp {
 			}
 		}
 		if kind == 'ref' && ref_name.len == 0 {
-			eprintln('[prompt-assist] composite_op_dropped reason=invalid_ref raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] composite_op_dropped reason=invalid_ref len=${item.str().len}')
 			continue
 		}
 		mut svg := ''
@@ -579,7 +579,7 @@ fn parse_raw_composite_ops(any json2.Any) []PromptAssistCompositeOp {
 			continue
 		}
 		if kind == 'svg' && svg.len == 0 {
-			eprintln('[prompt-assist] composite_op_dropped reason=empty_svg raw=${sanitize_diag_snippet(item.str())}')
+			eprintln('[prompt-assist] composite_op_dropped reason=empty_svg len=${item.str().len}')
 			continue
 		}
 		name := if nv := im['name'] {
@@ -593,7 +593,7 @@ fn parse_raw_composite_ops(any json2.Any) []PromptAssistCompositeOp {
 				vis_v, bad_v := parse_bool_lenient(vv, true)
 				visible = vis_v
 				if bad_v {
-					eprintln('[prompt-assist] composite_op_dropped reason=invalid_visible raw=${sanitize_diag_snippet(vv.str())}')
+					eprintln('[prompt-assist] composite_op_dropped reason=invalid_visible field=visible len=${vv.str().len}')
 				}
 			}
 		}
@@ -698,7 +698,7 @@ fn parse_raw_composite_ops(any json2.Any) []PromptAssistCompositeOp {
 			if json_is_numeric(fv) {
 				clamp_int(fv.int(), 0, 64)
 			} else {
-				eprintln('[prompt-assist] composite_op_dropped reason=invalid_feather raw=${sanitize_diag_snippet(fv.str())}')
+				eprintln('[prompt-assist] composite_op_dropped reason=invalid_feather field=feather len=${fv.str().len}')
 				16
 			}
 		} else {
@@ -708,7 +708,7 @@ fn parse_raw_composite_ops(any json2.Any) []PromptAssistCompositeOp {
 			if json_is_numeric(ov) && !math.is_nan(ov.f64()) && !math.is_inf(ov.f64(), 0) {
 				clamp_f64(ov.f64(), 0.0, 1.0)
 			} else {
-				eprintln('[prompt-assist] composite_op_dropped reason=invalid_opacity raw=${sanitize_diag_snippet(ov.str())}')
+				eprintln('[prompt-assist] composite_op_dropped reason=invalid_opacity field=opacity len=${ov.str().len}')
 				1.0
 			}
 		} else {
@@ -720,7 +720,7 @@ fn parse_raw_composite_ops(any json2.Any) []PromptAssistCompositeOp {
 				p_val, bad_p := parse_bool_lenient(pv, false)
 				protect = p_val
 				if bad_p {
-					eprintln('[prompt-assist] composite_op_dropped reason=invalid_protect raw=${sanitize_diag_snippet(pv.str())}')
+					eprintln('[prompt-assist] composite_op_dropped reason=invalid_protect field=protect len=${pv.str().len}')
 				}
 			}
 		}
@@ -1120,22 +1120,6 @@ fn decode_prompt_assist_json_object(cleaned string) !(map[string]json2.Any, stri
 	return error(strict_err)
 }
 
-fn sanitize_diag_snippet(s string) string {
-	clean := s.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').trim_space()
-	return utf8_truncate_bytes(clean, 120)
-}
-
 fn log_prompt_assist_parse_failure(action string, parse_err string, cleaned string) {
-	head := sanitize_diag_snippet(cleaned)
-	tail_src := if cleaned.len > 120 {
-		mut cut := cleaned.len - 120
-		for cut < cleaned.len && (cleaned[cut] & 0xc0) == 0x80 {
-			cut++
-		}
-		cleaned[cut..]
-	} else {
-		cleaned
-	}
-	tail := sanitize_diag_snippet(tail_src)
-	eprintln('[prompt-assist] parse_failed action=${action} err=${parse_err} len=${cleaned.len} head=${head} tail=${tail}')
+	eprintln('[prompt-assist] parse_failed action=${action} err=${parse_err} len=${cleaned.len}')
 }

@@ -456,3 +456,20 @@ fn test_wire_contract_admin_js_l0_flatten_and_quick_ops() {
 		assert admin_js.contains(tok), 'web/admin.js missing real quick-op name: ${tok}'
 	}
 }
+
+fn test_wire_contract_current_step_index_emitted() {
+	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
+		false, [], [])
+	body_with := build_prompt_assist_upstream_body_ex('test-model', 'review_edit', ctx, 'edit',
+		'', 'refine', '', '', '', '', '', PromptAssistReviewCtx{
+		workflow_plan_summary: '1. cleanup [active]'
+		current_step_index:    2
+	})
+	assert body_with.contains('Current step index: 2'), 'upstream body must emit Current step index when > 0'
+	body_zero := build_prompt_assist_upstream_body_ex('test-model', 'review_edit', ctx, 'edit',
+		'', 'refine', '', '', '', '', '', PromptAssistReviewCtx{
+		workflow_plan_summary: '1. cleanup [active]'
+		current_step_index:    0
+	})
+	assert !body_zero.contains('Current step index:'), 'upstream body must omit Current step index when 0'
+}
