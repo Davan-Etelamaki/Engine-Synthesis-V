@@ -12,6 +12,7 @@ import json2
 import kv
 import net
 import net.http
+import strings
 import substrate
 import sync
 import time
@@ -590,4 +591,183 @@ fn test_agent_ask_user_mid_batch_deferred_placeholders_and_auth_routes() {
 	}, '/v1/image/agent/edit')
 	assert is_sse == true
 	assert (bad_map['__es_invalid_json'] or { json2.Any(false) }).bool() == true
+}
+
+fn test_agent_deterministic_ops_schema_parity_and_invalid_op_details() {
+	// Neither system prompt nor tool schemas may advertise nonexistent ops.
+	schemas_raw := image_agent_tool_schemas_json()
+	sys_prompt := build_agent_system_prompt(&ImageAgentSession{
+		base_width:  64
+		base_height: 64
+	})
+	assert !schemas_raw.contains('tone.scan_cleanup')
+	assert !schemas_raw.contains('warp.*')
+	assert !sys_prompt.contains('tone.scan_cleanup')
+	assert !sys_prompt.contains('warp.*')
+
+	// Parse tool schemas JSON and verify exact enum parity with canonical_image_op_schemas().
+	tools_any := json2.decode[json2.Any](schemas_raw) or { panic(err) }
+	assert tools_any is []json2.Any
+	mut det_enum := []string{}
+	mut sel_enum := []string{}
+	mut det_req_op := false
+	mut sel_req_op := false
+	for item in tools_any.as_array() {
+		fn_obj := item.as_map()['function'] or { continue }
+		fm := fn_obj.as_map()
+		name := (fm['name'] or { continue }).str()
+		if name != 'run_deterministic_ops' && name != 'run_selection_mask' {
+			continue
+		}
+		ops_prop := fm['parameters'] or { panic('missing parameters') }
+		ops_map := ops_prop.as_map()['properties'] or { panic('missing properties') }
+		items_obj := (ops_map.as_map()['ops'] or { panic('missing ops') }).as_map()['items'] or {
+			panic('missing items')
+		}
+		im := items_obj.as_map()
+		req_arr := (im['required'] or { panic('missing required') }).as_array()
+		has_op := req_arr.any(it.str() == 'op')
+		op_enum_arr := ((im['properties'] or { panic('missing item props') }).as_map()['op'] or {
+			panic('missing op prop')
+		}).as_map()['enum'] or { panic('missing op enum') }
+		mut collected := []string{}
+		for ev in op_enum_arr.as_array() {
+			collected << ev.str()
+		}
+		if name == 'run_deterministic_ops' {
+			det_req_op = has_op
+			det_enum = collected.clone()
+		} else {
+			sel_req_op = has_op
+			sel_enum = collected.clone()
+		}
+	}
+	assert det_req_op == true
+	assert sel_req_op == true
+	expected_det := canonical_agent_op_names(false)
+	expected_sel := canonical_agent_op_names(true)
+	assert det_enum == expected_det
+	assert sel_enum == expected_sel
+	assert 'tone.levels' in det_enum
+	assert 'xform.crop' in det_enum
+	assert 'sel.shape' in sel_enum
+	assert 'tone.scan_cleanup' !in det_enum
+
+	// Invalid op must report index, reason, valid_ops, and descriptive summary.
+	mut s := ImageAgentSession{
+		session_id:  'sess_bad_op_1'
+		base_width:  8
+		base_height: 8
+	}
+	img_b64 := make_agent_test_png_b64(8, 8, 90, 90, 90)
+	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
+	s.base_image_b64 = img_b64
+	s.base_rgba = to_rgba_u8(px) or { panic(err) }
+
+	bad := execute_agent_tool_call(mut s, 'run_deterministic_ops',
+		'{"ops":[{"op":"tone.scan_cleanup"}]}', get_image_interrupt_epoch())
+	assert bad.ok == false
+	assert bad.error_code == 'invalid_op'
+	assert bad.summary.contains('op[0]')
+	assert bad.summary.contains('tone.scan_cleanup')
+	bm := decode_json_object(bad.result_json) or { panic(err) }
+	assert (bm['index'] or { json2.Any(-1) }).int() == 0
+	assert (bm['reason'] or { json2.Any('') }).str().contains('tone.scan_cleanup')
+	assert (bm['valid_ops'] or { json2.Any('') }) is []json2.Any
+
+	// Non-selection op in run_selection_mask must report index, op, and sel.* valid_ops.
+	bad_sel := execute_agent_tool_call(mut s, 'run_selection_mask',
+		'{"ops":[{"op":"tone.hsl","saturation":0.1}]}', get_image_interrupt_epoch())
+	assert bad_sel.ok == false
+	assert bad_sel.error_code == 'non_selection_op'
+	assert bad_sel.summary.contains('op[0]')
+	assert bad_sel.summary.contains('tone.hsl')
+}
+
+fn test_agent_diffusion_edit_stride_snap_and_error_detail_sanitize() {
+	// Non-aligned working image dims must snap to architecture spatial stride before edit().
+	sdxl_w, sdxl_h := resolve_agent_edit_dims(1000, 750, 'sdxl')
+	assert sdxl_w % 64 == 0
+	assert sdxl_h % 64 == 0
+	assert sdxl_w > 0 && sdxl_h > 0
+	flux_w, flux_h := resolve_agent_edit_dims(1000, 750, 'flux')
+	assert flux_w % 16 == 0
+	assert flux_h % 16 == 0
+	qwen_w, qwen_h := resolve_agent_edit_dims(501, 703, 'qwen_image')
+	assert qwen_w % 16 == 0
+	assert qwen_h % 16 == 0
+	// Unknown arch defaults conservatively to 64-px alignment.
+	unk_w, unk_h := resolve_agent_edit_dims(501, 703, '')
+	assert unk_w % 64 == 0
+	assert unk_h % 64 == 0
+
+	// sanitize_agent_error_detail preserves safe diagnostics and redacts data URIs/control chars.
+	assert sanitize_agent_error_detail('', 'image_edit_failed') == 'image_edit_failed'
+	assert sanitize_agent_error_detail('stage dimensions 500x700 must be divisible by spatial stride 64',
+		'image_edit_failed') == 'stage dimensions 500x700 must be divisible by spatial stride 64'
+	assert sanitize_agent_error_detail('bad\npayload\twith\rctrl', 'image_edit_failed') == 'bad payload with ctrl'
+	assert sanitize_agent_error_detail('data:image/png;base64,iVBORw0KGgo=', 'image_edit_failed') == 'image_edit_failed'
+	long_msg := 'x'.repeat(300)
+	assert sanitize_agent_error_detail(long_msg, 'image_edit_failed').len == 240
+}
+
+fn test_agent_sse_tool_call_assembly_guards_concat_and_collisions() {
+	// Direct unit checks for name merge: fragments, cumulative, repeats, and complete-name guard.
+	assert merge_agent_tool_call_name('', 'inspect_') == 'inspect_'
+	assert merge_agent_tool_call_name('inspect_', 'result') == 'inspect_result'
+	assert merge_agent_tool_call_name('insp', 'inspect_result') == 'inspect_result'
+	assert merge_agent_tool_call_name('inspect_result', 'inspect_result') == 'inspect_result'
+	assert merge_agent_tool_call_name('inspect_result', 'inspect_') == 'inspect_result'
+	assert merge_agent_tool_call_name('inspect_result', '_nocall_chatcmpl-25_0') == 'inspect_result'
+	assert merge_agent_tool_call_name('inspect_result', 'nocall_chatcmpl-25_0') == 'inspect_result'
+	// Unknown tool names remain un-stripped and fail closed.
+	assert merge_agent_tool_call_name('', 'shell_exec') == 'shell_exec'
+
+	// Verify SSE delta parsing across:
+	// 1. Complete tool name followed by stray "_nocall_chatcmpl-25_0" fragment on same slot.
+	// 2. Second tool call with distinct id and missing index -> allocated to slot 1, not merged.
+	// 3. Third tool call with colliding index:0 and distinct id -> allocated to slot 2.
+	// 4. Fourth tool call streamed as fragments with repeated full name on arg continuation.
+	mut pair_ln, mut srv, mut cli := open_loopback_conn_pair()
+	defer {
+		pair_ln.close() or {}
+		srv.close() or {}
+		cli.close() or {}
+	}
+	mut reasoning_sb := strings.new_builder(32)
+	mut content_sb := strings.new_builder(32)
+	mut tc_builders := map[int]AgentToolCallBuilder{}
+	mut fr := []string{}
+
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"_nocall_chatcmpl-25_0","arguments":""}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+	// Missing index + distinct id must start a new slot instead of overwriting slot 0.
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"id":"call_chatcmpl-25_0","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+	// Colliding index:0 + distinct id must also allocate a fresh slot.
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"inspect_","arguments":"{"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"result","arguments":"\\"layer_id\\":\\"S2\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+	// Repeated full name on an existing slot must not double the name, while args still append.
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"{"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"\\"layer_id\\":\\"S3\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+
+	assert tc_builders.len == 4
+	assert tc_builders[0].id == 'c_old'
+	assert tc_builders[0].name == 'inspect_result'
+	assert tc_builders[0].args == '{"layer_id":"S1"}'
+	assert tc_builders[1].id == 'call_chatcmpl-25_0'
+	assert tc_builders[1].name == 'list_assets'
+	assert tc_builders[1].args == '{}'
+	assert tc_builders[2].id == 'call_chatcmpl-25_1'
+	assert tc_builders[2].name == 'inspect_result'
+	assert tc_builders[2].args == '{"layer_id":"S2"}'
+	assert tc_builders[3].id == 'call_chatcmpl-25_2'
+	assert tc_builders[3].name == 'inspect_result'
+	assert tc_builders[3].args == '{"layer_id":"S3"}'
 }

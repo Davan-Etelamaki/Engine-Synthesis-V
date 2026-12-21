@@ -355,13 +355,69 @@ struct ImageAgentToolOutcome {
 	allow_free_text bool = true
 }
 
+fn canonical_agent_op_names(sel_only bool) []string {
+	mut out := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		if !spec.server_exec {
+			continue
+		}
+		if sel_only && !spec.op.starts_with('sel.') {
+			continue
+		}
+		out << spec.op
+	}
+	return out
+}
+
+fn canonical_agent_op_enum_json(sel_only bool) string {
+	names := canonical_agent_op_names(sel_only)
+	mut quoted := []string{cap: names.len}
+	for name in names {
+		quoted << jstr(name)
+	}
+	return '[${quoted.join(',')}]'
+}
+
+fn canonical_agent_op_reference_text(sel_only bool) string {
+	mut parts := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		if !spec.server_exec {
+			continue
+		}
+		if sel_only && !spec.op.starts_with('sel.') {
+			continue
+		}
+		mut meta := []string{}
+		if spec.modes.len > 0 {
+			meta << 'modes=${spec.modes.join('|')}'
+		}
+		if spec.numeric_params.len > 0 {
+			meta << 'params=${spec.numeric_params.join(',')}'
+		}
+		if meta.len > 0 {
+			parts << '${spec.op}(${meta.join(';')})'
+		} else {
+			parts << spec.op
+		}
+	}
+	return parts.join(', ')
+}
+
 fn image_agent_tool_schemas_json() string {
+	det_enum := canonical_agent_op_enum_json(false)
+	sel_enum := canonical_agent_op_enum_json(true)
+	det_desc := 'Apply deterministic server pixel ops via the canonical op batch executor and stage a new layer. Valid ops: ' +
+		canonical_agent_op_reference_text(false) +
+		'. Each item requires {"op":"<name>"} and accepts optional "mode" and numeric fields either inside "params" or at top level (e.g. {"op":"tone.hsl","params":{"saturation":0.2}}).'
+	sel_desc := 'Build or refine a selection mask using canonical sel.* ops and stage the mask layer. Valid ops: ' +
+		canonical_agent_op_reference_text(true) +
+		'. Each item requires {"op":"<name>"} and accepts optional "mode" and numeric fields either inside "params" or at top level.'
 	return '[' +
 		'{"type":"function","function":{"name":"list_assets","description":"List available diffusion models, ControlNets, LoRAs, and preprocessors with readiness flags.","parameters":{"type":"object","properties":{}}}},' +
 		'{"type":"function","function":{"name":"inspect_layer_stack","description":"Inspect the base image dimensions, mask status, client layer summary, and all staged layers in this session.","parameters":{"type":"object","properties":{}}}},' +
 		'{"type":"function","function":{"name":"analyze_image_region","description":"Compute RGB/luma mean, std, min, and max statistics for a normalized [x1,y1,x2,y2] region.","parameters":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"layer_id":{"type":"string"}}}}},' +
-		'{"type":"function","function":{"name":"run_deterministic_ops","description":"Apply deterministic image ops (tone.scan_cleanup, tone.hsl, tone.balance, tone.desaturate, tone.levels, fx.*, warp.*, draw.*) via the canonical op batch executor and stage a new layer.","parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","items":{"type":"object"}}}}}},' +
-		'{"type":"function","function":{"name":"run_selection_mask","description":"Build or refine a selection mask using sel.* ops and stage the mask layer.","parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","items":{"type":"object"}}}}}},' +
+		'{"type":"function","function":{"name":"run_deterministic_ops","description":${jstr(det_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${det_enum}},"mode":{"type":"string"},"params":{"type":"object"}}}}}}}},' +
+		'{"type":"function","function":{"name":"run_selection_mask","description":${jstr(sel_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${sel_enum}},"mode":{"type":"string"},"params":{"type":"object"}}}}}}}},' +
 		'{"type":"function","function":{"name":"run_preprocessor_preview","description":"Run a ControlNet preprocessor (canny, depth, normal, lineart, openpose, seg, etc.) and stage a preview layer.","parameters":{"type":"object","required":["preprocessor"],"properties":{"preprocessor":{"type":"string"},"label":{"type":"string"},"invert":{"type":"boolean"}}}}},' +
 		'{"type":"function","function":{"name":"run_diffusion_edit","description":"Run a diffusion edit/inpaint pass using the active or specified model and stage the output layer.","parameters":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"negative_prompt":{"type":"string"},"model":{"type":"string"},"label":{"type":"string"},"strength":{"type":"number"},"steps":{"type":"integer"},"cfg_scale":{"type":"number"},"seed":{"type":"integer"}}}}},' +
 		'{"type":"function","function":{"name":"run_upscale_detail","description":"Upscale and optionally apply auto-levels, unsharp-mask, CAS sharpening, or film grain, then stage the output layer.","parameters":{"type":"object","properties":{"scale":{"type":"number"},"resampler":{"type":"string","enum":["lanczos3","bicubic"]},"auto_levels":{"type":"boolean"},"sharpen_amount":{"type":"number","minimum":0,"maximum":4},"cas_amount":{"type":"number","minimum":0,"maximum":1},"grain_intensity":{"type":"number","minimum":0,"maximum":1},"grain_saturation_mix":{"type":"number","minimum":0,"maximum":1},"grain_seed":{"type":"integer"},"label":{"type":"string"}}}}},' +
@@ -670,21 +726,24 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 	}
 	mut ops := []diffusion.ImageOpItem{cap: arr.len}
 	mut needs_subject := false
-	for raw_item in arr {
+	for i, raw_item in arr {
 		parsed := parse_image_op_item(raw_item, w, h) or {
+			valid_enum := canonical_agent_op_enum_json(sel_only)
+			reason := err.msg()
 			return ImageAgentToolOutcome{
 				ok:          false
 				error_code:  'invalid_op'
-				result_json: '{"ok":false,"error_code":"invalid_op","reason":${jstr(err.msg())}}'
-				summary:     'Invalid op item'
+				result_json: '{"ok":false,"error_code":"invalid_op","index":${i},"reason":${jstr(reason)},"valid_ops":${valid_enum}}'
+				summary:     'Invalid op[${i}]: ${reason}'
 			}
 		}
 		if sel_only && !parsed.op.to_lower().starts_with('sel.') {
+			valid_enum := canonical_agent_op_enum_json(true)
 			return ImageAgentToolOutcome{
 				ok:          false
 				error_code:  'non_selection_op'
-				result_json: '{"ok":false,"error_code":"non_selection_op"}'
-				summary:     'run_selection_mask accepts only sel.* ops'
+				result_json: '{"ok":false,"error_code":"non_selection_op","index":${i},"op":${jstr(parsed.op)},"valid_ops":${valid_enum}}'
+				summary:     'op[${i}] (${parsed.op}) is not a sel.* op'
 			}
 		}
 		if parsed.op.to_lower() == 'sel.subject' {
@@ -864,6 +923,42 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 	}
 }
 
+fn sanitize_agent_error_detail(raw string, fallback string) string {
+	tr := raw.trim_space()
+	if tr.len == 0 {
+		return fallback
+	}
+	low := tr.to_lower()
+	if low.contains('data:image') || low.contains('base64,') {
+		return fallback
+	}
+	mut out := []u8{cap: if tr.len < 240 { tr.len } else { 240 }}
+	for b in tr.bytes() {
+		if out.len >= 240 {
+			break
+		}
+		if b >= 0x20 && b != 0x7f {
+			out << b
+		} else {
+			out << ` `
+		}
+	}
+	cleaned := out.bytestr().trim_space()
+	return if cleaned.len > 0 { cleaned } else { fallback }
+}
+
+fn resolve_agent_edit_dims(w int, h int, arch_name string) (int, int) {
+	stride := match arch_name.trim_space().to_lower() {
+		'sd35' { diffusion.arch_pixel_stride(.sd35) }
+		'flux', 'flux1', 'flux2', 'flux3_klein' { diffusion.arch_pixel_stride(.flux1) }
+		'qwen_image', 'qwen_image_21', 'qwen_image_v1' { diffusion.arch_pixel_stride(.qwen_image_21) }
+		'sd15' { diffusion.arch_pixel_stride(.sd15) }
+		'sdxl' { diffusion.arch_pixel_stride(.sdxl) }
+		else { diffusion.arch_pixel_stride(.sdxl) }
+	}
+	return diffusion.snap_dim_to_stride(w, stride), diffusion.snap_dim_to_stride(h, stride)
+}
+
 fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.Any, entry_epoch i64) ImageAgentToolOutcome {
 	s.mu.@lock()
 	diff_used := s.diffusion_calls
@@ -913,6 +1008,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		active_model
 	}
 	defs := resolve_request_image_defaults(model_name)
+	edit_w, edit_h := resolve_agent_edit_dims(w, h, lookup_image_model_arch(model_name))
 	steps := if v := args_map['steps'] {
 		sv := v.int()
 		if sv >= 1 && sv <= 100 { sv } else { defs.steps }
@@ -947,8 +1043,8 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			prompt:          prompt
 			negative_prompt: neg
 			n:               1
-			width:           w
-			height:          h
+			width:           edit_w
+			height:          edit_h
 			steps:           steps
 			cfg_scale:       cfg_sc
 			sampler:         defs.sampler
@@ -983,7 +1079,8 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	timeout_ms := get_image_gen_timeout_ms()
 	begin_image_gen_watchdog(timeout_ms)
 	res := st.engine.edit(edit_req) or {
-		timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
+		raw_err := err.msg()
+		timed_out, cancelled := end_image_gen_watchdog(true, raw_err)
 		update_image_health_snapshot_locked(st)
 		st.mu.unlock()
 		code := if timed_out {
@@ -993,11 +1090,12 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		} else {
 			'image_edit_failed'
 		}
+		detail := sanitize_agent_error_detail(raw_err, code)
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  code
-			result_json: '{"ok":false,"error_code":${jstr(code)}}'
-			summary:     'Diffusion edit failed (${code})'
+			result_json: '{"ok":false,"error_code":${jstr(code)},"detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Diffusion edit failed (${code}): ${detail}'
 		}
 	}
 	timed_out, _ := end_image_gen_watchdog(false, '')

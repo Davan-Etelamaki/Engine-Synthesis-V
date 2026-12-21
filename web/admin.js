@@ -11488,10 +11488,46 @@ function imgStudioAgentSetStatus(text, isErr) {
     elStatus.textContent = text ? String(text) : 'Ready';
     elStatus.style.color = isErr ? '#fca5a5' : '';
 }
+function imgStudioAgentAutoApplyEnabled() {
+    const chk = document.getElementById('img_agent_auto_apply');
+    return chk ? !!chk.checked : true;
+}
+function imgStudioAgentResizeComposer() {
+    const compEl = document.getElementById('img_agent_composer_input');
+    if (!compEl)
+        return;
+    compEl.style.height = 'auto';
+    const nextH = Math.max(68, Math.min(180, compEl.scrollHeight || 68));
+    compEl.style.height = nextH + 'px';
+}
+function imgStudioAgentSetExpanded(expanded) {
+    const tab = document.getElementById('tab-image');
+    const isExp = !!expanded;
+    if (tab)
+        tab.classList.toggle('img-agent-expanded', isExp);
+    const label = isExp ? 'Split' : 'Expand';
+    const topLabel = isExp ? 'Split Studio' : 'Expand Chat';
+    const b1 = document.getElementById('img_agent_expand_btn');
+    if (b1)
+        b1.textContent = label;
+    const b2 = document.getElementById('img_agent_layout_toggle_btn');
+    if (b2)
+        b2.textContent = topLabel;
+}
 function imgStudioAgentShowPanel(show) {
+    const isVisible = !!show;
     const panel = document.getElementById('img_agent_panel');
     if (panel)
-        panel.style.display = show ? 'flex' : 'none';
+        panel.style.display = isVisible ? 'flex' : 'none';
+    const tab = document.getElementById('tab-image');
+    if (tab)
+        tab.classList.toggle('img-agent-hidden', !isVisible);
+    const showBtn = document.getElementById('img_agent_show_btn');
+    if (showBtn)
+        showBtn.style.display = isVisible ? 'none' : 'inline-flex';
+    const layoutBtn = document.getElementById('img_agent_layout_toggle_btn');
+    if (layoutBtn)
+        layoutBtn.style.display = isVisible ? 'inline-flex' : 'none';
 }
 function imgStudioAgentSyncBadge() {
     const badge = document.getElementById('img_agent_session_badge');
@@ -11738,6 +11774,15 @@ function imgStudioAgentHandleToolResult(ev) {
     if (!ok && ev.error_code)
         parts.push(String(ev.error_code));
     rec.meta.textContent = parts.join(' · ') || (ok ? 'ok' : 'failed');
+    if (!ok && ev.error_detail) {
+        const mainEl = rec.card.querySelector('.img-agent-tool-main');
+        if (mainEl && !mainEl.querySelector('.img-agent-tool-error')) {
+            const errEl = document.createElement('div');
+            errEl.className = 'img-agent-tool-error';
+            errEl.textContent = String(ev.error_detail);
+            mainEl.appendChild(errEl);
+        }
+    }
     if (ev.thumb_b64) {
         const uri = imgStudioAgentDataUri(ev.thumb_b64);
         if (uri) {
@@ -11782,13 +11827,51 @@ function imgStudioAgentAddStagedCard(ev) {
         height: Number(ev.height) || 0,
         thumb_b64: ev.thumb_b64 ? String(ev.thumb_b64) : '',
     };
+    if (imgStudioAgentAutoApplyEnabled() && imgStudioAgentState.sessionId) {
+        const logEl = document.getElementById('img_agent_chat_log');
+        const chip = document.createElement('div');
+        chip.className = 'img-agent-applied-chip';
+        chip.dataset['layerId'] = layerId;
+        if (meta.thumb_b64) {
+            const uri = imgStudioAgentDataUri(meta.thumb_b64);
+            if (uri) {
+                const img = document.createElement('img');
+                img.className = 'img-agent-thumb';
+                img.alt = 'Applied ' + meta.label;
+                img.src = uri;
+                img.title = 'Click to preview';
+                img.addEventListener('click', () => {
+                    imgStudioAgentOpenPreview(uri, meta.label + ' [' + layerId + ']');
+                });
+                chip.appendChild(img);
+            }
+        }
+        const txt = document.createElement('span');
+        txt.textContent = 'Applying ' + meta.label + '…';
+        chip.appendChild(txt);
+        if (logEl) {
+            logEl.appendChild(chip);
+            imgStudioAgentScrollLog();
+        }
+        imgStudioAgentCommit('accept', layerId, meta).then((ok) => {
+            if (ok !== false)
+                txt.textContent = '✓ Applied · ' + meta.label + (meta.width > 0 && meta.height > 0 ? (' (' + meta.width + '×' + meta.height + ')') : '');
+            else
+                txt.textContent = '✗ Apply failed · ' + meta.label;
+        }).catch(() => {
+            txt.textContent = '✗ Apply failed · ' + meta.label;
+        });
+        return;
+    }
     imgStudioAgentState.staged.push(meta);
     const card = document.createElement('div');
     card.className = 'img-agent-staged-card';
     card.dataset['layerId'] = layerId;
+    let previewUri = '';
     if (meta.thumb_b64) {
         const uri = imgStudioAgentDataUri(meta.thumb_b64);
         if (uri) {
+            previewUri = uri;
             const img = document.createElement('img');
             img.className = 'img-agent-thumb';
             img.alt = 'Staged ' + meta.label;
@@ -11811,6 +11894,16 @@ function imgStudioAgentAddStagedCard(ev) {
     info.appendChild(dimsEl);
     const actions = document.createElement('div');
     actions.className = 'img-agent-staged-actions';
+    if (previewUri) {
+        const prevBtn = document.createElement('button');
+        prevBtn.type = 'button';
+        prevBtn.className = 'sm';
+        prevBtn.textContent = 'Preview';
+        prevBtn.addEventListener('click', () => {
+            imgStudioAgentOpenPreview(previewUri, meta.label + ' [' + layerId + ']');
+        });
+        actions.appendChild(prevBtn);
+    }
     const acceptBtn = document.createElement('button');
     acceptBtn.type = 'button';
     acceptBtn.className = 'sm primary';
@@ -11986,10 +12079,12 @@ async function imgStudioAgentCommit(action, layerId, meta) {
             await imgStudioAgentAddAcceptedLayer(meta, resp.png_b64);
             imgStudioAgentRemoveStagedCard(layerId);
             imgStudioAgentSetStatus('accepted ' + String(layerId), false);
+            return true;
         }
         else if (action === 'reject') {
             imgStudioAgentRemoveStagedCard(layerId);
             imgStudioAgentSetStatus('rejected ' + String(layerId), false);
+            return true;
         }
         else if (action === 'revert') {
             imgStudioAgentState.staged = [];
@@ -11998,11 +12093,14 @@ async function imgStudioAgentCommit(action, layerId, meta) {
                 list.innerHTML = '';
             imgStudioAgentSetStatus('reverted staged layers', false);
             imgStudioAgentSyncBadge();
+            return true;
         }
+        return true;
     }
     catch (e) {
         const msg = e && e.message ? e.message : String(e);
         imgStudioAgentSetStatus(msg, true);
+        return false;
     }
 }
 function imgStudioAgentHandleUiAction(ev) {
@@ -12285,8 +12383,10 @@ async function imgStudioAgentRun(opts) {
     }
     else {
         imgStudioAgentAddUserMsg(instruction);
-        if (compEl && (!explicitInstr || explicitInstr === compEl.value.trim()))
+        if (compEl && (!explicitInstr || explicitInstr === compEl.value.trim())) {
             compEl.value = '';
+            imgStudioAgentResizeComposer();
+        }
         else if (instrEl && (!explicitInstr || explicitInstr === instrEl.value.trim()))
             instrEl.value = '';
     }
@@ -17284,11 +17384,23 @@ function wireImageStudio() {
     wireAssist('img_agent_new_chat_btn', () => {
         imgStudioAgentClearLocalUi(true);
         const compEl = document.getElementById('img_agent_composer_input');
-        if (compEl)
+        if (compEl) {
+            compEl.value = '';
+            imgStudioAgentResizeComposer();
             compEl.focus();
+        }
     });
+    const toggleAgentExpand = () => {
+        const tab = document.getElementById('tab-image');
+        const nextExp = !(tab && tab.classList.contains('img-agent-expanded'));
+        imgStudioAgentSetExpanded(nextExp);
+    };
+    wireAssist('img_agent_expand_btn', toggleAgentExpand);
+    wireAssist('img_agent_layout_toggle_btn', toggleAgentExpand);
+    wireAssist('img_agent_show_btn', () => { imgStudioAgentShowPanel(true); });
     const agentComposerEl = document.getElementById('img_agent_composer_input');
     if (agentComposerEl) {
+        agentComposerEl.addEventListener('input', imgStudioAgentResizeComposer);
         agentComposerEl.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();

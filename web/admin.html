@@ -2015,19 +2015,55 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 .img-studio-grid {
 	display: grid;
-	grid-template-columns: minmax(320px, 370px) minmax(0, 1.04fr) minmax(0, 1fr);
+	grid-template-columns: minmax(290px, 330px) minmax(0, 1fr) minmax(390px, 460px);
+	grid-template-areas:
+		"controls canvas agent"
+		"controls output agent";
 	gap: 14px;
 	align-items: start;
 	min-width: 0;
 }
 
+.img-studio-col-controls { grid-area: controls; }
+.img-studio-col-canvas { grid-area: canvas; }
+.img-studio-col-output { grid-area: output; }
+.img-studio-col-agent { grid-area: agent; }
+
 #tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
-	grid-template-columns: minmax(330px, 380px) minmax(0, 1fr);
-	gap: 16px;
+	grid-template-columns: minmax(290px, 330px) minmax(0, 1fr) minmax(390px, 460px);
+	grid-template-areas: "controls output agent";
+	gap: 14px;
 }
 
 #tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-col-canvas {
 	display: none;
+}
+
+#tab-image.img-agent-expanded:not(.img-agent-hidden) .img-studio-grid {
+	grid-template-columns: minmax(270px, 310px) minmax(0, 0.78fr) minmax(560px, 1.35fr);
+	grid-template-areas:
+		"controls canvas agent"
+		"controls output agent";
+}
+
+#tab-image.img-agent-expanded.img-wf-txt2img:not(.img-txt2img-canvas-open):not(.img-agent-hidden) .img-studio-grid {
+	grid-template-columns: minmax(270px, 310px) minmax(0, 0.78fr) minmax(560px, 1.35fr);
+	grid-template-areas: "controls output agent";
+}
+
+#tab-image.img-agent-hidden .img-studio-col-agent {
+	display: none;
+}
+
+#tab-image.img-agent-hidden .img-studio-grid {
+	grid-template-columns: minmax(310px, 360px) minmax(0, 1.04fr) minmax(0, 1fr);
+	grid-template-areas: "controls canvas output";
+}
+
+#tab-image.img-agent-hidden.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
+	grid-template-columns: minmax(330px, 380px) minmax(0, 1fr);
+	grid-template-areas: "controls output";
+	gap: 16px;
 }
 
 #tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-out-frame {
@@ -2035,7 +2071,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 }
 
 #tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-out-frame img {
-	max-height: 68vh;
+	max-height: 76vh;
 }
 
 #tab-image.img-wf-img2img .img-studio-col-canvas > .panel,
@@ -2054,7 +2090,28 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	padding: 12px 12px 0 12px;
 }
 
-@media (min-width: 960px) {
+@media (min-width: 1680px) {
+	.img-studio-grid {
+		grid-template-columns: minmax(300px, 340px) minmax(0, 1.08fr) minmax(0, 0.92fr) minmax(420px, 500px);
+		grid-template-areas: "controls canvas output agent";
+	}
+	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
+		grid-template-columns: minmax(310px, 350px) minmax(0, 1fr) minmax(440px, 540px);
+		grid-template-areas: "controls output agent";
+	}
+	#tab-image.img-agent-expanded:not(.img-agent-hidden) .img-studio-grid {
+		grid-template-columns: minmax(290px, 320px) minmax(0, 0.85fr) minmax(680px, 1.45fr);
+		grid-template-areas:
+			"controls canvas agent"
+			"controls output agent";
+	}
+	#tab-image.img-agent-expanded.img-wf-txt2img:not(.img-txt2img-canvas-open):not(.img-agent-hidden) .img-studio-grid {
+		grid-template-columns: minmax(290px, 320px) minmax(0, 0.85fr) minmax(680px, 1.45fr);
+		grid-template-areas: "controls output agent";
+	}
+}
+
+@media (min-width: 1200px) {
 	.img-studio-col-controls {
 		position: sticky;
 		top: 10px;
@@ -2063,26 +2120,68 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 		scrollbar-width: thin;
 		scrollbar-color: var(--border-bright) transparent;
 	}
+	.img-studio-col-agent {
+		position: sticky;
+		top: 10px;
+		height: calc(100vh - 148px);
+		min-height: 540px;
+		max-height: 84vh;
+	}
+	#tab-image.img-agent-expanded .img-studio-col-agent {
+		height: calc(100vh - 134px);
+		max-height: 88vh;
+	}
 }
 
-@media (max-width: 1359px) {
-	.img-studio-grid {
-		grid-template-columns: minmax(310px, 360px) minmax(0, 1fr);
-	}
-	#tab-image.img-wf-img2img .img-studio-col-output,
-	#tab-image.img-wf-inpaint .img-studio-col-output,
-	#tab-image.img-wf-txt2img.img-txt2img-canvas-open .img-studio-col-output {
-		grid-column: 1 / -1;
-	}
-}
-
-@media (max-width: 959px) {
+@media (max-width: 1199px) {
 	.img-studio-grid,
-	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
-		grid-template-columns: minmax(0, 1fr);
+	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid,
+	#tab-image.img-agent-expanded:not(.img-agent-hidden) .img-studio-grid,
+	#tab-image.img-agent-expanded.img-wf-txt2img:not(.img-txt2img-canvas-open):not(.img-agent-hidden) .img-studio-grid,
+	#tab-image.img-agent-hidden .img-studio-grid {
+		grid-template-columns: minmax(300px, 350px) minmax(0, 1fr);
+		grid-template-areas:
+			"agent agent"
+			"controls canvas"
+			"controls output";
 	}
-	.img-studio-col-output { grid-column: auto !important; }
-	.img-studio-col-controls { max-height: none; overflow-y: visible; }
+	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid,
+	#tab-image.img-agent-hidden.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
+		grid-template-areas:
+			"agent agent"
+			"controls output";
+	}
+	.img-studio-col-agent {
+		position: static;
+		height: auto;
+		min-height: 460px;
+		max-height: 76vh;
+	}
+	.img-studio-col-controls {
+		position: static;
+		max-height: none;
+		overflow-y: visible;
+	}
+}
+
+@media (max-width: 899px) {
+	.img-studio-grid,
+	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid,
+	#tab-image.img-agent-expanded:not(.img-agent-hidden) .img-studio-grid,
+	#tab-image.img-agent-expanded.img-wf-txt2img:not(.img-txt2img-canvas-open):not(.img-agent-hidden) .img-studio-grid,
+	#tab-image.img-agent-hidden .img-studio-grid,
+	#tab-image.img-agent-hidden.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
+		grid-template-columns: minmax(0, 1fr);
+		grid-template-areas:
+			"agent"
+			"controls"
+			"canvas"
+			"output";
+	}
+	.img-studio-col-agent {
+		min-height: 440px;
+		max-height: 74vh;
+	}
 }
 
 .img-studio-col {
@@ -2552,7 +2651,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	width: auto;
 	height: auto;
 	max-width: 100%;
-	max-height: 70vh;
+	max-height: 76vh;
 	aspect-ratio: 1 / 1;
 	margin: 0 auto;
 	border: 1px solid var(--border);
@@ -3010,6 +3109,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	margin-left: auto;
 	display: inline-flex;
 	align-items: center;
+	gap: 6px;
 }
 
 /* Workflow Visibility */
@@ -3116,124 +3216,198 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	font-size: 11.5px;
 	line-height: 1.4;
 }
-/* Agentic Image Edit Chat (Tools) */
+/* Agentic Image Edit Chat Harness (Full-Height Studio Pane) */
+.img-studio-col-agent {
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+}
 .img-agent-panel {
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
-	padding: 6px;
-	border: 1px solid rgba(56, 189, 248, 0.35);
-	border-radius: var(--radius-sm);
-	background: rgba(9, 13, 22, 0.82);
+	flex: 1 1 auto;
+	min-height: 460px;
+	height: 100%;
+	max-height: 84vh;
+	padding: 0;
+	overflow: hidden;
+	border: 1px solid rgba(56, 189, 248, 0.32);
+	border-radius: var(--radius);
+	background: linear-gradient(180deg, rgba(10, 16, 28, 0.96), rgba(7, 11, 20, 0.98));
+	box-shadow: 0 8px 30px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(56, 189, 248, 0.08) inset;
+}
+#tab-image.img-agent-expanded .img-agent-panel {
+	max-height: 88vh;
 }
 .img-agent-head {
+	flex: 0 0 auto;
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
-	gap: 6px;
+	gap: 8px;
 	flex-wrap: wrap;
-	font-size: 11px;
+	padding: 10px 12px;
+	border-bottom: 1px solid rgba(51, 65, 85, 0.65);
+	background: rgba(15, 23, 42, 0.72);
+	font-size: 12px;
+}
+.img-agent-title-group {
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+}
+.img-agent-title-dot {
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: #38bdf8;
+	box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
 }
 .img-agent-log {
+	flex: 1 1 auto;
+	min-height: 220px;
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
-	max-height: 260px;
+	gap: 10px;
 	overflow-y: auto;
-	padding: 4px;
-	border: 1px solid rgba(35, 47, 68, 0.75);
-	border-radius: var(--radius-sm);
-	background: rgba(11, 14, 20, 0.55);
+	padding: 14px 14px 18px 14px;
+	background: transparent;
+	scrollbar-width: thin;
+	scrollbar-color: rgba(100, 116, 139, 0.45) transparent;
 }
-.img-agent-log:empty {
-	display: none;
+.img-agent-log:empty::before {
+	content: "Describe an edit, critique your image, or ask the studio agent to inspect layers, generate masks, run ControlNet, or refine details.\A\AEnter to send  ·  Shift+Enter for newline";
+	white-space: pre-wrap;
+	margin: auto;
+	max-width: 340px;
+	text-align: center;
+	font-size: 12.5px;
+	line-height: 1.55;
+	color: var(--muted);
+	padding: 28px 20px;
+	border: 1px dashed rgba(71, 85, 105, 0.6);
+	border-radius: var(--radius);
+	background: rgba(15, 23, 42, 0.35);
 }
 .img-agent-msg {
 	display: flex;
 	flex-direction: column;
-	gap: 3px;
-	padding: 6px 8px;
-	border-radius: var(--radius-sm);
+	gap: 4px;
+	padding: 10px 13px;
+	border-radius: 10px;
 	border: 1px solid rgba(51, 65, 85, 0.65);
-	font-size: 11.5px;
-	line-height: 1.4;
+	font-size: 12.5px;
+	line-height: 1.55;
 	white-space: pre-wrap;
 	word-break: break-word;
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
 }
 .img-agent-msg.user {
-	background: rgba(14, 116, 144, 0.22);
-	border-color: rgba(56, 189, 248, 0.4);
+	background: linear-gradient(135deg, rgba(14, 116, 144, 0.34), rgba(3, 105, 161, 0.24));
+	border-color: rgba(56, 189, 248, 0.45);
+	border-bottom-right-radius: 3px;
 	align-self: flex-end;
-	max-width: 92%;
+	max-width: 88%;
+	color: #f0f9ff;
 }
 .img-agent-msg.assistant {
-	background: rgba(15, 23, 42, 0.82);
+	background: rgba(15, 23, 42, 0.88);
 	border-color: rgba(71, 85, 105, 0.55);
+	border-left: 3px solid rgba(56, 189, 248, 0.65);
+	border-bottom-left-radius: 3px;
 	align-self: flex-start;
-	max-width: 98%;
+	max-width: 96%;
+	color: #e2e8f0;
 }
 .img-agent-msg-head {
 	display: flex;
 	justify-content: space-between;
 	gap: 8px;
 	font-size: 10px;
-	font-weight: 600;
-	color: var(--dim);
+	font-weight: 700;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: #94a3b8;
 }
 .img-agent-thinking {
-	border: 1px solid rgba(100, 116, 139, 0.45);
-	border-radius: var(--radius-sm);
-	background: rgba(15, 23, 42, 0.5);
-	padding: 4px 6px;
+	border: 1px solid rgba(100, 116, 139, 0.38);
+	border-radius: 8px;
+	background: rgba(15, 23, 42, 0.52);
+	padding: 6px 10px;
 	font-size: 11px;
 }
 .img-agent-thinking > summary {
 	cursor: pointer;
-	color: var(--dim);
-	font-size: 10.5px;
+	color: #94a3b8;
+	font-size: 11px;
 	font-weight: 600;
 	user-select: none;
+	list-style: none;
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+.img-agent-thinking > summary::-webkit-details-marker { display: none; }
+.img-agent-thinking > summary::before {
+	content: "▸";
+	font-size: 10px;
+	transition: transform 0.12s ease;
+}
+.img-agent-thinking[open] > summary::before {
+	transform: rotate(90deg);
 }
 .img-agent-thinking-body {
-	margin-top: 4px;
+	margin-top: 6px;
+	padding-top: 6px;
+	border-top: 1px solid rgba(71, 85, 105, 0.35);
 	white-space: pre-wrap;
 	word-break: break-word;
 	color: rgba(203, 213, 225, 0.86);
-	font-family: var(--mono, ui-monospace, monospace);
-	font-size: 10.5px;
-	max-height: 160px;
+	font-family: var(--font-mono, ui-monospace, monospace);
+	font-size: 11px;
+	line-height: 1.48;
+	max-height: 220px;
 	overflow-y: auto;
 }
 .img-agent-tool-card {
 	display: flex;
 	align-items: center;
-	gap: 8px;
-	padding: 5px 8px;
-	border: 1px solid rgba(71, 85, 105, 0.6);
-	border-radius: var(--radius-sm);
-	background: rgba(17, 24, 39, 0.85);
-	font-size: 11px;
+	gap: 10px;
+	padding: 8px 11px;
+	border: 1px solid rgba(71, 85, 105, 0.58);
+	border-radius: 8px;
+	background: rgba(17, 24, 39, 0.9);
+	font-size: 11.5px;
+	box-shadow: 0 1px 4px rgba(0, 0, 0, 0.2);
+}
+.img-agent-tool-card.running {
+	border-color: rgba(56, 189, 248, 0.52);
+	background: rgba(12, 42, 66, 0.32);
 }
 .img-agent-tool-card.ok {
 	border-color: rgba(52, 211, 153, 0.45);
 }
 .img-agent-tool-card.err {
-	border-color: rgba(248, 113, 113, 0.5);
+	border-color: rgba(248, 113, 113, 0.55);
+	background: rgba(69, 10, 10, 0.28);
 }
 .img-agent-tool-icon {
-	width: 14px;
-	height: 14px;
+	width: 18px;
+	height: 18px;
+	border-radius: 50%;
+	background: rgba(30, 41, 59, 0.9);
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
 	flex: 0 0 auto;
+	font-size: 11px;
 	font-weight: 700;
 }
 .img-agent-spinner {
 	width: 12px;
 	height: 12px;
-	border: 2px solid rgba(125, 211, 252, 0.3);
-	border-top-color: #7dd3fc;
+	border: 2px solid rgba(125, 211, 252, 0.28);
+	border-top-color: #38bdf8;
 	border-radius: 50%;
 	animation: img-agent-spin 0.8s linear infinite;
 }
@@ -3243,7 +3417,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-agent-tool-main {
 	display: flex;
 	flex-direction: column;
-	gap: 2px;
+	gap: 3px;
 	min-width: 0;
 	flex: 1 1 auto;
 }
@@ -3252,29 +3426,51 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	align-items: center;
 	gap: 6px;
 	font-weight: 600;
-	color: #e2e8f0;
+	font-family: var(--font-mono, ui-monospace, monospace);
+	font-size: 11.5px;
+	color: #f1f5f9;
 }
 .img-agent-tool-meta {
-	font-size: 10px;
-	color: var(--dim);
+	font-size: 10.5px;
+	color: #94a3b8;
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
 }
+.img-agent-tool-error {
+	margin-top: 2px;
+	font-size: 10.5px;
+	line-height: 1.4;
+	color: #fca5a5;
+	white-space: pre-wrap;
+	word-break: break-word;
+	font-family: var(--font-mono, ui-monospace, monospace);
+}
 .img-agent-thumb {
-	width: 44px;
-	height: 44px;
+	width: 56px;
+	height: 56px;
 	object-fit: cover;
-	border-radius: 4px;
-	border: 1px solid rgba(125, 211, 252, 0.45);
+	border-radius: 6px;
+	border: 1px solid rgba(125, 211, 252, 0.48);
 	cursor: pointer;
 	flex: 0 0 auto;
 	background: #0b0e14;
+	transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.img-agent-thumb:hover {
+	transform: scale(1.06);
+	border-color: #7dd3fc;
 }
 .img-agent-staged-list {
+	flex: 0 0 auto;
 	display: flex;
 	flex-direction: column;
-	gap: 5px;
+	gap: 6px;
+	padding: 8px 12px;
+	max-height: 190px;
+	overflow-y: auto;
+	border-top: 1px solid rgba(56, 189, 248, 0.28);
+	background: rgba(12, 42, 66, 0.22);
 }
 .img-agent-staged-list:empty {
 	display: none;
@@ -3282,11 +3478,11 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 .img-agent-staged-card {
 	display: flex;
 	align-items: center;
-	gap: 8px;
-	padding: 6px;
-	border: 1px solid rgba(56, 189, 248, 0.4);
-	border-radius: var(--radius-sm);
-	background: rgba(12, 74, 110, 0.2);
+	gap: 10px;
+	padding: 7px 9px;
+	border: 1px solid rgba(56, 189, 248, 0.42);
+	border-radius: 8px;
+	background: rgba(12, 74, 110, 0.24);
 }
 .img-agent-staged-info {
 	display: flex;
@@ -3294,31 +3490,38 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	gap: 2px;
 	min-width: 0;
 	flex: 1 1 auto;
-	font-size: 11px;
+	font-size: 11.5px;
 }
 .img-agent-staged-actions {
 	display: flex;
-	gap: 4px;
+	gap: 5px;
+	flex-wrap: wrap;
 	flex: 0 0 auto;
+}
+.img-agent-staged-actions button {
+	border-radius: 999px;
+	padding: 3px 10px;
+	font-size: 11px;
+	font-weight: 600;
 }
 .img-agent-ask-card {
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
-	padding: 7px 8px;
-	border: 1px solid rgba(251, 191, 36, 0.5);
-	border-radius: var(--radius-sm);
-	background: rgba(120, 53, 15, 0.2);
-	font-size: 11.5px;
+	gap: 8px;
+	padding: 10px 12px;
+	border: 1px solid rgba(251, 191, 36, 0.55);
+	border-radius: 8px;
+	background: rgba(120, 53, 15, 0.24);
+	font-size: 12px;
 }
 .img-agent-ask-options {
 	display: flex;
 	flex-wrap: wrap;
-	gap: 5px;
+	gap: 6px;
 }
 .img-agent-ask-reply {
 	display: flex;
-	gap: 5px;
+	gap: 6px;
 	align-items: center;
 }
 .img-agent-ask-reply input {
@@ -3333,7 +3536,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	align-items: center;
 	justify-content: center;
 	padding: 20px;
-	background: rgba(5, 8, 15, 0.82);
+	background: rgba(5, 8, 15, 0.84);
 }
 .img-agent-preview-dialog {
 	display: flex;
@@ -3343,7 +3546,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	max-height: 90vh;
 	padding: 12px;
 	border: 1px solid rgba(125, 211, 252, 0.45);
-	border-radius: var(--radius-sm);
+	border-radius: var(--radius);
 	background: #0f172a;
 }
 .img-agent-preview-dialog img {
@@ -3354,33 +3557,108 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	background: #020617;
 }
 .img-agent-composer {
+	flex: 0 0 auto;
 	display: flex;
-	gap: 6px;
-	align-items: flex-end;
-	margin-top: 2px;
+	flex-direction: column;
+	gap: 8px;
+	padding: 10px 12px 12px 12px;
+	border-top: 1px solid rgba(51, 65, 85, 0.65);
+	background: rgba(12, 18, 30, 0.94);
 }
 .img-agent-composer textarea {
-	flex: 1 1 auto;
-	min-height: 36px;
-	max-height: 110px;
-	resize: vertical;
-	font-size: 11.5px;
-	padding: 6px 8px;
+	width: 100%;
+	box-sizing: border-box;
+	min-height: 68px;
+	max-height: 180px;
+	resize: none;
+	overflow-y: auto;
+	font-size: 13px;
+	line-height: 1.48;
+	padding: 10px 12px;
+	border-radius: 8px;
+	border: 1px solid rgba(71, 85, 105, 0.72);
+	background: rgba(7, 11, 20, 0.92);
+}
+.img-agent-composer textarea:focus {
+	border-color: rgba(56, 189, 248, 0.75);
+	box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.16);
+}
+.img-agent-composer-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+.img-agent-composer-meta {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
 }
 .img-agent-composer-actions {
 	display: flex;
-	gap: 4px;
+	align-items: center;
+	gap: 6px;
 	flex: 0 0 auto;
+}
+#img_agent_send_btn {
+	background: linear-gradient(135deg, #0284c7, #0ea5e9);
+	border-color: rgba(125, 211, 252, 0.55);
+	color: #f8fafc;
+	font-weight: 600;
+	padding: 5px 14px;
+}
+#img_agent_send_btn:hover:not(:disabled) {
+	background: linear-gradient(135deg, #0369a1, #38bdf8);
+	border-color: #bae6fd;
 }
 .img-agent-ui-action-chip {
 	align-self: flex-start;
-	padding: 2px 7px;
-	font-size: 10.5px;
-	font-family: var(--mono);
+	padding: 3px 9px;
+	font-size: 11px;
+	font-family: var(--font-mono, ui-monospace, monospace);
 	border-radius: 999px;
-	border: 1px solid rgba(56, 189, 248, 0.35);
-	background: rgba(14, 165, 233, 0.12);
+	border: 1px solid rgba(56, 189, 248, 0.38);
+	background: rgba(14, 165, 233, 0.14);
 	color: #7dd3fc;
+}
+.img-agent-auto-apply-pill {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 8px;
+	font-size: 11px;
+	font-weight: 600;
+	border-radius: 999px;
+	border: 1px solid rgba(52, 211, 153, 0.4);
+	background: rgba(16, 185, 129, 0.12);
+	color: #6ee7b7;
+	cursor: pointer;
+	user-select: none;
+}
+.img-agent-auto-apply-pill input {
+	margin: 0;
+	accent-color: #10b981;
+	cursor: pointer;
+}
+.img-agent-applied-chip {
+	align-self: flex-start;
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	padding: 4px 10px;
+	font-size: 11px;
+	font-weight: 600;
+	border-radius: 999px;
+	border: 1px solid rgba(52, 211, 153, 0.42);
+	background: rgba(16, 185, 129, 0.12);
+	color: #6ee7b7;
+}
+.img-agent-applied-chip .img-agent-thumb {
+	width: 24px;
+	height: 24px;
+	border-radius: 4px;
 }
 .img-studio-ai-refine-lbl {
 	font-size: 11.5px;
@@ -5129,6 +5407,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="pnginfo">PNG Info</button>
 			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="assets">Asset Manager</button>
 			<span class="img-studio-canvas-toggle-wrap">
+				<button id="img_agent_layout_toggle_btn" type="button" class="sm" title="Switch between Split Studio and Expanded Agent Chat">Expand Chat</button>
+				<button id="img_agent_show_btn" type="button" class="sm" style="display:none;" title="Show the full-height Agent Chat panel">Show Agent Chat</button>
 				<button id="img_canvas_toggle_btn" type="button" class="sm" title="Show or hide the interactive Canvas &amp; ControlNet column">Show Canvas</button>
 			</span>
 		</nav>
@@ -5142,84 +5422,53 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					<span id="img_status_txt" class="meta mono">ready</span>
 				</div>
 				<div class="img-studio-stack">
-					<!-- Conversational AI Edit Bar -->
-					<div id="img_ai_edit_bar" class="img-studio-ai-edit-bar" role="region" aria-label="AI Edit">
-						<div class="img-studio-field-head" style="gap:6px; flex-wrap:wrap;">
-							<div class="action-row" style="gap:6px; align-items:center;">
-								<label for="img_ai_edit_input" style="color:#7dd3fc; font-weight:600;">AI Edit</label>
-								<span id="img_ai_edit_round_badge" class="img-studio-token-badge" style="display:none;"></span>
-							</div>
-							<div class="action-row" style="gap:6px; align-items:center; flex-wrap:wrap;">
-								<span id="img_ai_edit_status" class="meta mono" aria-live="polite"></span>
-								<button id="img_ai_edit_restore_orig_btn" type="button" class="sm" style="display:none;" title="Revert Canvas: restore original source image and clear AI mask/layers while keeping chat" aria-label="Revert Canvas to original source image">Restore Original</button>
-								<button id="img_ai_edit_clear_btn" type="button" class="sm" title="Reset AI Session: cancel active AI Edit, remove AI layers/masks/auto-plans, clear chat, and restore original" aria-label="Reset AI Session and clear all AI edits">Clear AI Edits</button>
-								<button id="img_ai_edit_chat_reset_btn" type="button" class="sm" style="display:none;" title="Start a new AI Edit conversation without altering the canvas" aria-label="Start new AI Edit chat">New Chat</button>
-							</div>
-						</div>
-						<div id="img_ai_edit_refs_bar" class="img-studio-ai-refs-bar" role="region" aria-label="Reference Images">
-							<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap; width:100%;">
-								<button id="img_ai_edit_add_ref_btn" type="button" class="sm" title="Attach up to 4 extra reference images (PNG, JPEG, WebP)">+ Add Reference</button>
-								<input id="img_ai_edit_ref_file" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
-								<span id="img_ai_edit_refs_hint" class="meta" style="font-size:10.5px;"></span>
-							</div>
-							<div id="img_ai_edit_refs_list" class="img-studio-ai-refs-list"></div>
-						</div>
-						<div id="img_ai_edit_workflow_plan" class="img-studio-ai-workflow-plan" role="region" aria-label="AI Edit Workflow Plan"></div>
-						<div id="img_ai_edit_chat_log" class="img-studio-ai-chat-log" role="log" aria-live="polite" aria-label="AI Edit conversation"></div>
-						<div id="img_agent_panel" class="img-agent-panel" role="region" aria-label="Agentic Image Edit Chat">
-							<div class="img-agent-head">
-								<div class="action-row" style="gap:6px; align-items:center;">
-									<span style="color:#7dd3fc; font-weight:600;">Agent Chat</span>
-									<span id="img_agent_session_badge" class="img-studio-token-badge" style="display:none;"></span>
+					<!-- Legacy Single-Shot AI Edit (tucked cleanly behind collapsible drawer so Agent Chat is the primary workspace) -->
+					<details id="img_legacy_ai_edit_drawer" class="img-studio-drawer">
+						<summary>
+							<span class="img-studio-drawer-title">Legacy Single-Shot AI Edit</span>
+							<span class="img-studio-count-badge">classic</span>
+						</summary>
+						<div class="img-studio-drawer-body">
+							<div id="img_ai_edit_bar" class="img-studio-ai-edit-bar" role="region" aria-label="AI Edit">
+								<div class="img-studio-field-head" style="gap:6px; flex-wrap:wrap;">
+									<div class="action-row" style="gap:6px; align-items:center;">
+										<label for="img_ai_edit_input" style="color:#7dd3fc; font-weight:600;">AI Edit</label>
+										<span id="img_ai_edit_round_badge" class="img-studio-token-badge" style="display:none;"></span>
+									</div>
+									<div class="action-row" style="gap:6px; align-items:center; flex-wrap:wrap;">
+										<span id="img_ai_edit_status" class="meta mono" aria-live="polite"></span>
+										<button id="img_ai_edit_restore_orig_btn" type="button" class="sm" style="display:none;" title="Revert Canvas: restore original source image and clear AI mask/layers while keeping chat" aria-label="Revert Canvas to original source image">Restore Original</button>
+										<button id="img_ai_edit_clear_btn" type="button" class="sm" title="Reset AI Session: cancel active AI Edit, remove AI layers/masks/auto-plans, clear chat, and restore original" aria-label="Reset AI Session and clear all AI edits">Clear AI Edits</button>
+										<button id="img_ai_edit_chat_reset_btn" type="button" class="sm" style="display:none;" title="Start a new AI Edit conversation without altering the canvas" aria-label="Start new AI Edit chat">New Chat</button>
+									</div>
 								</div>
-								<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap;">
-									<span id="img_agent_status" class="meta mono" aria-live="polite">Ready</span>
-									<button id="img_agent_revert_all_btn" type="button" class="sm" style="display:none;" title="Discard all uncommitted staged agent layers without touching the live canvas">Revert Staged</button>
-									<button id="img_agent_new_chat_btn" type="button" class="sm" title="Abort active stream and start a new agent chat session">New Chat</button>
-									<button id="img_agent_hide_btn" type="button" class="sm" title="Collapse agent chat panel">Hide</button>
+								<div id="img_ai_edit_refs_bar" class="img-studio-ai-refs-bar" role="region" aria-label="Reference Images">
+									<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap; width:100%;">
+										<button id="img_ai_edit_add_ref_btn" type="button" class="sm" title="Attach up to 4 extra reference images (PNG, JPEG, WebP)">+ Add Reference</button>
+										<input id="img_ai_edit_ref_file" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
+										<span id="img_ai_edit_refs_hint" class="meta" style="font-size:10.5px;"></span>
+									</div>
+									<div id="img_ai_edit_refs_list" class="img-studio-ai-refs-list"></div>
 								</div>
-							</div>
-							<div id="img_agent_chat_log" class="img-agent-log" role="log" aria-live="polite" aria-label="Agentic edit tool stream"></div>
-							<div id="img_agent_staged_list" class="img-agent-staged-list" role="region" aria-label="Staged agent layers"></div>
-							<div class="img-agent-composer">
-								<textarea id="img_agent_composer_input" class="img-studio-textarea" rows="2" placeholder="Chat with the studio agent (Enter to send, Shift+Enter for newline)..."></textarea>
-								<div class="img-agent-composer-actions">
-									<button id="img_agent_send_btn" type="button" class="sm primary" title="Send message in the current agent chat thread">Send</button>
-									<button id="img_agent_stop_btn" type="button" class="sm" disabled title="Stop the active agent stream">Stop</button>
+								<div id="img_ai_edit_workflow_plan" class="img-studio-ai-workflow-plan" role="region" aria-label="AI Edit Workflow Plan"></div>
+								<div id="img_ai_edit_chat_log" class="img-studio-ai-chat-log" role="log" aria-live="polite" aria-label="AI Edit conversation"></div>
+								<textarea id="img_ai_edit_input" class="img-studio-textarea img-studio-ai-edit-textarea" rows="4" placeholder="Describe the edit (e.g., 'sunset sky, red jacket') — or enter follow-up corrections after a run (Ctrl+Enter to submit)"></textarea>
+								<div class="img-studio-ai-edit-row">
+									<label class="ctrl-group img-studio-ai-refine-lbl" title="Checked: refine the latest output image; Unchecked: retry from the original source image">
+										<input id="img_ai_edit_refine_prev" type="checkbox" checked> Refine previous output
+									</label>
+									<div class="action-row" style="gap:6px; align-items:center; margin-left:auto; flex-wrap:wrap;">
+										<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Max recursive AI Edit passes (1-50)">Passes
+											<input id="img_ai_edit_passes" type="number" min="1" max="50" step="1" value="8" title="Max recursive AI Edit passes (1-50)" aria-label="Max recursive AI Edit passes" style="width:58px;">
+										</label>
+										<button id="img_ai_edit_plan_only_btn" type="button" class="sm" title="Plan the multi-step AI Edit workflow in advance without running generation yet">Plan Workflow</button>
+										<button id="img_agent_chat_run_btn" type="button" class="sm" title="Run tool-calling Agentic Chat (POST /v1/image/agent/edit)">Agent Chat (Tools)</button>
+										<button id="img_ai_edit_run_btn" type="button" class="sm primary">AI Edit</button>
+									</div>
 								</div>
 							</div>
 						</div>
-						<div id="img_agent_preview_overlay" class="img-agent-preview-overlay" role="dialog" aria-modal="true" aria-label="Agent thumbnail preview" style="display:none;">
-							<div class="img-agent-preview-dialog">
-								<div class="img-agent-head">
-									<span id="img_agent_preview_caption" class="mono" style="color:#e2e8f0;">Preview</span>
-									<button id="img_agent_preview_close_btn" type="button" class="sm">Close</button>
-								</div>
-								<img id="img_agent_preview_img" alt="Staged agent layer preview">
-							</div>
-						</div>
-						<textarea id="img_ai_edit_input" class="img-studio-textarea img-studio-ai-edit-textarea" rows="5" placeholder="Describe the edit (e.g., 'sunset sky, red jacket') — or enter follow-up corrections after a run (Ctrl+Enter to submit)"></textarea>
-						<div class="img-studio-ai-edit-row">
-							<label class="ctrl-group img-studio-ai-refine-lbl" title="Checked: refine the latest output image; Unchecked: retry from the original source image">
-								<input id="img_ai_edit_refine_prev" type="checkbox" checked> Refine previous output
-							</label>
-							<div class="action-row" style="gap:6px; align-items:center; margin-left:auto; flex-wrap:wrap;">
-								<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Max recursive AI Edit passes (1-50)">Passes
-									<input id="img_ai_edit_passes" type="number" min="1" max="50" step="1" value="8" title="Max recursive AI Edit passes (1-50)" aria-label="Max recursive AI Edit passes" style="width:58px;">
-								</label>
-								<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Reasoning effort for Agent Chat (Tools)">Effort
-									<select id="img_agent_reasoning_effort" aria-label="Agent Chat reasoning effort" style="width:auto; min-width:74px; padding:2px 6px; font-size:11px;">
-										<option value="low">low</option>
-										<option value="medium" selected>medium</option>
-										<option value="high">high</option>
-									</select>
-								</label>
-								<button id="img_ai_edit_plan_only_btn" type="button" class="sm" title="Plan the multi-step AI Edit workflow in advance without running generation yet">Plan Workflow</button>
-								<button id="img_agent_chat_run_btn" type="button" class="sm" title="Run tool-calling Agentic Chat (POST /v1/image/agent/edit)">Agent Chat (Tools)</button>
-								<button id="img_ai_edit_run_btn" type="button" class="sm primary">AI Edit</button>
-							</div>
-						</div>
-					</div>
+					</details>
 
 					<div class="img-studio-field img-studio-ac-wrap">
 						<div class="img-studio-field-head">
@@ -6246,6 +6495,59 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					</div>
 				</div>
 			</div>
+
+			<!-- Right Column: Full-Height Studio Agent Chat Harness -->
+			<aside class="img-studio-col-agent" aria-label="Studio Agent Chat Workspace">
+				<div id="img_agent_panel" class="img-agent-panel" role="region" aria-label="Agentic Image Edit Chat">
+					<div class="img-agent-head">
+						<div class="img-agent-title-group">
+							<span class="img-agent-title-dot" aria-hidden="true"></span>
+							<span style="color:#f0f9ff; font-weight:700; letter-spacing:0.01em;">Agent Chat</span>
+							<span id="img_agent_session_badge" class="img-studio-token-badge" style="display:none;"></span>
+						</div>
+						<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap;">
+							<span id="img_agent_status" class="meta mono" aria-live="polite">Ready</span>
+							<label class="img-agent-auto-apply-pill" title="Automatically apply agent edits onto the non-destructive layer stack (Undo/Hide/Delete/Restore Original still work)">
+								<input id="img_agent_auto_apply" type="checkbox" checked> Auto-apply
+							</label>
+							<button id="img_agent_revert_all_btn" type="button" class="sm" style="display:none;" title="Discard all uncommitted staged agent layers without touching the live canvas">Revert Staged</button>
+							<button id="img_agent_expand_btn" type="button" class="sm" title="Expand or split Agent Chat width">Expand</button>
+							<button id="img_agent_new_chat_btn" type="button" class="sm" title="Abort active stream and start a new agent chat session">New Chat</button>
+							<button id="img_agent_hide_btn" type="button" class="sm" title="Collapse agent chat panel">Hide</button>
+						</div>
+					</div>
+					<div id="img_agent_chat_log" class="img-agent-log" role="log" aria-live="polite" aria-label="Agentic edit tool stream"></div>
+					<div id="img_agent_staged_list" class="img-agent-staged-list" role="region" aria-label="Staged agent layers"></div>
+					<div class="img-agent-composer">
+						<textarea id="img_agent_composer_input" class="img-studio-textarea" rows="3" placeholder="Ask the studio agent to edit, inspect layers, mask, or refine..."></textarea>
+						<div class="img-agent-composer-foot">
+							<div class="img-agent-composer-meta">
+								<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Reasoning effort for Agent Chat (Tools)">Effort
+									<select id="img_agent_reasoning_effort" aria-label="Agent Chat reasoning effort" style="width:auto; min-width:74px; padding:2px 6px; font-size:11px;">
+										<option value="low">low</option>
+										<option value="medium" selected>medium</option>
+										<option value="high">high</option>
+									</select>
+								</label>
+								<span class="img-studio-kbd" title="Enter sends, Shift+Enter inserts a newline">Enter ↵</span>
+							</div>
+							<div class="img-agent-composer-actions">
+								<button id="img_agent_stop_btn" type="button" class="sm" disabled title="Stop the active agent stream">Stop</button>
+								<button id="img_agent_send_btn" type="button" class="sm primary" title="Send message in the current agent chat thread">Send</button>
+							</div>
+						</div>
+					</div>
+				</div>
+				<div id="img_agent_preview_overlay" class="img-agent-preview-overlay" role="dialog" aria-modal="true" aria-label="Agent thumbnail preview" style="display:none;">
+					<div class="img-agent-preview-dialog">
+						<div class="img-agent-head">
+							<span id="img_agent_preview_caption" class="mono" style="color:#e2e8f0;">Preview</span>
+							<button id="img_agent_preview_close_btn" type="button" class="sm">Close</button>
+						</div>
+						<img id="img_agent_preview_img" alt="Staged agent layer preview">
+					</div>
+				</div>
+			</aside>
 		</div>
 
 		<!-- Parameter Grid Sub-Tab -->

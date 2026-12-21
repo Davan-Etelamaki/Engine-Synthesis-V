@@ -25,6 +25,110 @@ mut:
 	args string
 }
 
+const image_agent_known_tool_names = [
+	'list_assets',
+	'inspect_layer_stack',
+	'analyze_image_region',
+	'run_deterministic_ops',
+	'run_selection_mask',
+	'run_preprocessor_preview',
+	'run_diffusion_edit',
+	'run_upscale_detail',
+	'control_studio',
+	'inspect_result',
+	'ask_user',
+]
+
+fn is_known_agent_tool_name(name string) bool {
+	return name in image_agent_known_tool_names
+}
+
+fn next_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder) int {
+	mut next_idx := 0
+	for k, _ in tc_builders {
+		if k >= next_idx {
+			next_idx = k + 1
+		}
+	}
+	return next_idx
+}
+
+fn resolve_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder, has_index bool, raw_idx int, id_str string, fn_name string) int {
+	if has_index && raw_idx >= 0 {
+		if b := tc_builders[raw_idx] {
+			if id_str.len > 0 && b.id.len > 0 && id_str != b.id {
+				for k, eb in tc_builders {
+					if eb.id == id_str {
+						return k
+					}
+				}
+				return next_agent_tool_call_slot(tc_builders)
+			}
+			if fn_name.len > 0 && b.name.len > 0 && is_known_agent_tool_name(b.name)
+				&& is_known_agent_tool_name(fn_name) && fn_name != b.name {
+				return next_agent_tool_call_slot(tc_builders)
+			}
+		}
+		return raw_idx
+	}
+	if id_str.len > 0 {
+		for k, eb in tc_builders {
+			if eb.id == id_str {
+				return k
+			}
+		}
+		if tc_builders.len > 0 {
+			return next_agent_tool_call_slot(tc_builders)
+		}
+		return 0
+	}
+	if tc_builders.len == 0 {
+		return 0
+	}
+	mut max_idx := -1
+	for k, _ in tc_builders {
+		if k > max_idx {
+			max_idx = k
+		}
+	}
+	if max_idx >= 0 {
+		if b := tc_builders[max_idx] {
+			if fn_name.len > 0 && b.name.len > 0 && is_known_agent_tool_name(b.name)
+				&& is_known_agent_tool_name(fn_name) && fn_name != b.name {
+				return max_idx + 1
+			}
+		}
+		return max_idx
+	}
+	return 0
+}
+
+fn merge_agent_tool_call_name(cur string, chunk string) string {
+	t := chunk.trim_space()
+	if t.len == 0 {
+		return cur
+	}
+	if cur.len == 0 {
+		return t
+	}
+	if t == cur {
+		return cur
+	}
+	// Cumulative name streaming (e.g. "inspect_" then "inspect_result").
+	if t.starts_with(cur) {
+		return t
+	}
+	// Ignore shorter prefix repeats.
+	if cur.starts_with(t) {
+		return cur
+	}
+	// Never blindly append extra text or call-id boundaries onto an already-complete valid tool name.
+	if is_known_agent_tool_name(cur) {
+		return cur
+	}
+	return cur + t
+}
+
 fn write_agent_sse_event(mut conn net.TcpConn, event_name string, payload_json string) bool {
 	if is_tcp_peer_closed(conn) {
 		return false
@@ -199,7 +303,8 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 
 fn build_agent_system_prompt(s &ImageAgentSession) string {
 	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
-		'Plan carefully, think step by step, use deterministic ops (tone.scan_cleanup, tone.hsl, tone.balance, tone.desaturate, warp.*, draw.*) whenever exact pixel edits suffice, ' +
+		'Plan carefully, think step by step, use deterministic ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) from the run_deterministic_ops and run_selection_mask schemas whenever exact pixel edits suffice ' +
+		'(for example tone.levels, tone.auto_balance, tone.balance, tone.hsl, tone.desaturate, xform.crop, xform.basic), ' +
 		'and use run_diffusion_edit only when generative synthesis is required. ' +
 		'After editing, call inspect_result to verify your work before finishing. ' +
 		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}. ' +
@@ -306,27 +411,48 @@ fn process_upstream_sse_data_line(data string, turn int, mut reasoning_sb string
 					continue
 				}
 				tm := item.as_map()
-				idx := if iv := tm['index'] { iv.int() } else { 0 }
-				mut b := tc_builders[idx] or { AgentToolCallBuilder{} }
-				if idv := tm['id'] {
-					if idv !is json2.Null && idv.str().len > 0 {
-						b.id = idv.str()
+				mut has_index := false
+				mut raw_idx := -1
+				if iv := tm['index'] {
+					if iv !is json2.Null {
+						has_index = true
+						raw_idx = iv.int()
 					}
 				}
+				mut id_str := ''
+				if idv := tm['id'] {
+					if idv !is json2.Null {
+						id_str = idv.str().trim_space()
+					}
+				}
+				mut fn_name := ''
+				mut fn_args := ''
 				if fn_any := tm['function'] {
 					if fn_any is map[string]json2.Any {
 						fm := fn_any.as_map()
 						if nv := fm['name'] {
-							if nv !is json2.Null && nv.str().len > 0 {
-								b.name += nv.str()
+							if nv !is json2.Null {
+								fn_name = nv.str()
 							}
 						}
 						if av := fm['arguments'] {
-							if av !is json2.Null && av.str().len > 0 {
-								b.args += av.str()
+							if av !is json2.Null {
+								fn_args = av.str()
 							}
 						}
 					}
+				}
+				idx := resolve_agent_tool_call_slot(tc_builders, has_index, raw_idx, id_str,
+					fn_name.trim_space())
+				mut b := tc_builders[idx] or { AgentToolCallBuilder{} }
+				if id_str.len > 0 {
+					b.id = id_str
+				}
+				if fn_name.len > 0 {
+					b.name = merge_agent_tool_call_name(b.name, fn_name)
+				}
+				if fn_args.len > 0 {
+					b.args += fn_args
 				}
 				tc_builders[idx] = b
 			}
@@ -751,7 +877,8 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			if outcome.ui_action_json.len > 0 {
 				_ = write_agent_sse_event(mut conn, 'ui_action', outcome.ui_action_json)
 			}
-			_ = write_agent_sse_event(mut conn, 'tool_result', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"ok":${outcome.ok},"latency_ms":${elapsed_ms:.2f},"staged_layer_id":${jstr(staged_id)},"thumb_b64":${jstr(thumb_b64)},"error_code":${jstr(outcome.error_code)}}')
+			err_detail := if outcome.ok { '' } else { outcome.summary }
+			_ = write_agent_sse_event(mut conn, 'tool_result', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"ok":${outcome.ok},"latency_ms":${elapsed_ms:.2f},"staged_layer_id":${jstr(staged_id)},"thumb_b64":${jstr(thumb_b64)},"error_code":${jstr(outcome.error_code)},"error_detail":${jstr(err_detail)}}')
 			sess.mu.@lock()
 			sess.messages << ImageAgentMessage{
 				role:         'tool'
