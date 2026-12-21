@@ -1088,22 +1088,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
 	defs := recommended_image_defaults(model_name, arch_hint)
 	edit_w, edit_h := resolve_agent_edit_dims_capped(w, h, arch_hint, defs.max_recommended_px)
-	steps := if v := args_map['steps'] {
-		sv := v.int()
-		if sv >= 1 && sv <= 100 { sv } else { defs.steps }
-	} else {
-		defs.steps
-	}
-	cfg_sc := if v := args_map['cfg_scale'] {
-		cv := f32(v.f64())
-		if !math.is_nan(f64(cv)) && !math.is_inf(f64(cv), 0) && cv >= 0.0 && cv <= 30.0 {
-			cv
-		} else {
-			defs.cfg_scale
-		}
-	} else {
-		defs.cfg_scale
-	}
+	steps, cfg_sc, params_clamped := resolve_agent_edit_steps_cfg(args_map, defs)
 	strength := if v := args_map['strength'] {
 		sv := f32(v.f64())
 		if !math.is_nan(f64(sv)) && !math.is_inf(f64(sv), 0) && sv > 0.0 && sv <= 1.0 {
@@ -1210,9 +1195,40 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	return ImageAgentToolOutcome{
 		ok:           true
 		staged_layer: staged
-		result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"seed":${res.seed},"diffusion_calls_used":${diff_calls_used},${diff_fields}}'
+		result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"seed":${res.seed},"steps":${steps},"cfg_scale":${cfg_sc:.2f},"is_distilled":${defs.is_distilled},"params_clamped":${params_clamped},"diffusion_calls_used":${diff_calls_used},${diff_fields}}'
 		summary:      'Staged diffusion edit ${staged.layer_id}'
 	}
+}
+
+fn resolve_agent_edit_steps_cfg(args_map map[string]json2.Any, defs ImagePresetDefaults) (int, f32, bool) {
+	mut was_clamped := false
+	mut steps := defs.steps
+	if v := args_map['steps'] {
+		sv := v.int()
+		if sv >= 1 && sv <= 100 {
+			steps = sv
+		}
+	}
+	mut cfg_sc := defs.cfg_scale
+	if v := args_map['cfg_scale'] {
+		cv := f32(v.f64())
+		if !math.is_nan(f64(cv)) && !math.is_inf(f64(cv), 0) && cv >= 0.0 && cv <= 30.0 {
+			cfg_sc = cv
+		}
+	}
+	if defs.is_distilled {
+		max_distilled_steps := if defs.steps <= 8 { 12 } else { defs.steps }
+		if steps > max_distilled_steps {
+			steps = max_distilled_steps
+			was_clamped = true
+		}
+		max_distilled_cfg := if defs.cfg_scale <= 2.5 { f32(3.5) } else { f32(defs.cfg_scale + 1.5) }
+		if cfg_sc > max_distilled_cfg {
+			cfg_sc = max_distilled_cfg
+			was_clamped = true
+		}
+	}
+	return steps, cfg_sc, was_clamped
 }
 
 fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.Any) ImageAgentToolOutcome {

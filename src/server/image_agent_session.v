@@ -371,12 +371,18 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 }
 
 fn build_agent_system_prompt(s &ImageAgentSession) string {
+	mut model_defaults_note := ''
+	if s.active_model.trim_space().len > 0 {
+		defs := recommended_image_defaults(s.active_model, lookup_image_model_arch(s.active_model))
+		model_defaults_note = ' Active model defaults: steps=${defs.steps}, cfg_scale=${defs.cfg_scale:.1f}, sampler=${defs.sampler.str()}, scheduler=${defs.scheduler.str()}, is_distilled=${defs.is_distilled}, max_recommended_px=${defs.max_recommended_px}. ' +
+			'Omit steps/cfg_scale in run_diffusion_edit to use these defaults; distilled/turbo/hyper models are calibrated for ~${defs.steps} steps and low CFG (${defs.cfg_scale:.1f}) and degrade/slow sharply at 20-60 steps.'
+	}
 	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
 		'Plan carefully, think step by step, use deterministic ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) from the run_deterministic_ops and run_selection_mask schemas whenever exact pixel edits suffice ' +
 		'(for example tone.levels, tone.auto_balance, tone.balance, tone.hsl, tone.desaturate, xform.crop, xform.basic), ' +
 		'and use run_diffusion_edit only when generative synthesis is required. ' +
 		'After editing, call inspect_result to verify your work before finishing. ' +
-		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}. ' +
+		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}.${model_defaults_note} ' +
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
 

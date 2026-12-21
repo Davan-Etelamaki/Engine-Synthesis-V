@@ -211,3 +211,39 @@ fn resolve_agent_edit_max_side(arch_name string) int {
 fn resolve_agent_edit_dims(w int, h int, arch_name string) (int, int) {
 	return resolve_agent_edit_dims_capped(w, h, arch_name, resolve_agent_edit_max_side(arch_name))
 }
+
+fn test_agent_distilled_model_defaults_and_clamping() {
+	turbo_model := 'Qwen-Image-2.1-Turbo-EXL3-5bit'
+	sess := ImageAgentSession{
+		session_id:   'turbo-defaults-test'
+		active_model: turbo_model
+		base_width:   1024
+		base_height:  1024
+	}
+	prompt := build_agent_system_prompt(&sess)
+	assert prompt.contains('steps=8')
+	assert prompt.contains('cfg_scale=1.0')
+	assert prompt.contains('is_distilled=true')
+
+	turbo_defs := recommended_image_defaults(turbo_model, 'qwen_image_21')
+	assert turbo_defs.is_distilled
+	high_args := {
+		'steps':     json2.Any(54)
+		'cfg_scale': json2.Any(7.5)
+	}
+	t_steps, t_cfg, t_clamped := resolve_agent_edit_steps_cfg(high_args, turbo_defs)
+	assert t_steps == 12
+	assert t_cfg == f32(3.5)
+	assert t_clamped
+
+	sdxl_defs := recommended_image_defaults('SDXL-Base-1.0', 'sdxl')
+	assert !sdxl_defs.is_distilled
+	sdxl_args := {
+		'steps':     json2.Any(30)
+		'cfg_scale': json2.Any(7.0)
+	}
+	s_steps, s_cfg, s_clamped := resolve_agent_edit_steps_cfg(sdxl_args, sdxl_defs)
+	assert s_steps == 30
+	assert s_cfg == f32(7.0)
+	assert !s_clamped
+}
