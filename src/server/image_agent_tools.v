@@ -11,7 +11,7 @@ import time
 
 const image_agent_max_sessions = 16
 const image_agent_session_ttl_ms = i64(15) * 60 * 1000
-const image_agent_max_staged_layers_per_session = 24
+const image_agent_max_staged_layers_per_session = 64
 const image_agent_max_staged_bytes_per_session = i64(96) * 1024 * 1024
 const image_agent_max_thumb_dim = 256
 const image_agent_per_turn_timeout_ms = i64(60_000)
@@ -355,15 +355,54 @@ fn (mut s ImageAgentSession) current_working_image() (string, []u8, int, int, st
 	return s.base_image_b64, s.base_rgba, s.base_width, s.base_height, 'base'
 }
 
-fn (mut s ImageAgentSession) stage_layer(label string, kind string, rgba []u8, w int, h int, parent_id string) !ImageAgentStagedLayer {
-	if s.staged.len >= image_agent_max_staged_layers_per_session {
-		return error('staged_layer_limit_reached')
+fn (mut s ImageAgentSession) compact_staged_for_budget(incoming_bytes i64) {
+	for s.staged.len >= image_agent_max_staged_layers_per_session
+		|| s.staged_bytes + incoming_bytes > image_agent_max_staged_bytes_per_session {
+		mut evict_idx, mut committed_n, mut first_c, mut last_u := -1, 0, -1, -1
+		for i, st in s.staged {
+			if st.committed {
+				committed_n++
+				if first_c < 0 { first_c = i }
+			} else {
+				last_u = i
+			}
+		}
+		if first_c >= 0 && committed_n > 1 {
+			evict_idx = first_c
+		} else {
+			for i, st in s.staged {
+				if !st.committed && i != last_u {
+					evict_idx = i
+					break
+				}
+			}
+			if evict_idx < 0 && first_c >= 0
+				&& (s.staged.len >= image_agent_max_staged_layers_per_session
+					|| s.staged[first_c].size_bytes > 0) {
+				evict_idx = first_c
+			}
+		}
+		if evict_idx < 0 { break }
+		s.staged.delete(evict_idx)
+		mut total := i64(0)
+		for st in s.staged { total += st.size_bytes }
+		s.staged_bytes = total
 	}
+}
+
+fn (mut s ImageAgentSession) stage_layer(label string, kind string, rgba []u8, w int, h int, parent_id string) !ImageAgentStagedLayer {
 	png := diffusion.encode_png(rgba, w, h, 4) or {
 		return error('encode_png_failed')
 	}
 	png_b64 := base64.encode(png)
 	sz := i64(png_b64.len)
+	if sz > image_agent_max_staged_bytes_per_session {
+		return error('staged_bytes_limit_reached')
+	}
+	s.compact_staged_for_budget(sz)
+	if s.staged.len >= image_agent_max_staged_layers_per_session {
+		return error('staged_layer_limit_reached')
+	}
 	if s.staged_bytes + sz > image_agent_max_staged_bytes_per_session {
 		return error('staged_bytes_limit_reached')
 	}
@@ -886,15 +925,21 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		subject_fn: if needs_subject { try_neural_subject_mask } else { unsafe { nil } }
 	})
 	if !res.ok {
+		err_op := sanitize_agent_error_detail(res.error_op, 'unknown')
+		err_reason := sanitize_agent_error_detail(res.error_reason, 'op execution failed')
+		idx_str := if res.error_op_index >= 0 { '[${res.error_op_index}]' } else { '' }
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'ops_exec_failed'
-			result_json: '{"ok":false,"error_code":"ops_exec_failed","op":${jstr(res.error_op)},"reason":${jstr(res.error_reason)}}'
-			summary:     'Op execution failed'
+			result_json: '{"ok":false,"error_code":"ops_exec_failed","index":${res.error_op_index},"op":${jstr(err_op)},"reason":${jstr(err_reason)}}'
+			summary:     'Op${idx_str} (${err_op}) failed: ${err_reason}'
 		}
 	}
 	label := if v := args_map['label'] { v.str() } else { if sel_only { 'Selection Mask' } else { 'Ops Edit' } }
 	if sel_only {
+		if !res.selection_active || res.selection_coverage <= 0.0 {
+			return ImageAgentToolOutcome{ ok: false, error_code: 'empty_selection', result_json: '{"ok":false,"error_code":"empty_selection","selection_coverage":0}', summary: 'Selection matched 0 pixels' }
+		}
 		new_sel_b64 := encode_selection_mask_b64(res.selection, res.width, res.height) or { '' }
 		mut mask_rgba := []u8{len: res.width * res.height * 4}
 		for i := 0; i < res.width * res.height; i++ {

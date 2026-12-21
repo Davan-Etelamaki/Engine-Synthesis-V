@@ -1020,7 +1020,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			if sl := outcome.staged_layer {
 				staged_id = sl.layer_id
 				thumb_b64 = sl.thumb_b64
-				_ = write_agent_sse_event(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)}}')
+				_ = write_agent_sse_event(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"kind":${jstr(sl.kind)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)}}')
 				if sl.thumb_b64.len > 0 {
 					batch_visuals << ImageAgentAttachment{
 						b64:   sl.thumb_b64
@@ -1177,7 +1177,7 @@ fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
 						size_bytes: 0
 						committed:  true
 					}
-					return image_json_resp(.ok, '{"ok":true,"layer_id":${jstr(st.layer_id)},"png_b64":${jstr(resp_png_b64)},"label":${jstr(st.label)},"width":${st.width},"height":${st.height}}')
+					return image_json_resp(.ok, '{"ok":true,"layer_id":${jstr(st.layer_id)},"kind":${jstr(st.kind)},"png_b64":${jstr(resp_png_b64)},"label":${jstr(st.label)},"width":${st.width},"height":${st.height}}')
 				}
 			}
 			return image_err_resp(.not_found, 'Staged layer not found', 'layer_not_found')

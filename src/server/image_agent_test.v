@@ -258,6 +258,7 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 	am := decode_json_object(accept_resp.body) or { panic(err) }
 	assert (am['ok'] or { json2.Any(false) }).bool() == true
 	assert (am['layer_id'] or { json2.Any('') }).str() == 'S1'
+	assert (am['kind'] or { json2.Any('') }).str() == 'image'
 	assert (am['png_b64'] or { json2.Any('') }).str().len > 0
 }
 
@@ -967,4 +968,93 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 	s.grounding_every_edits = 1
 	s.edits_since_inspect = 1
 	assert agent_grounding_required(&s)
+}
+
+fn test_image_agent_staged_compaction_and_ops_error_detail() {
+	mut s := ImageAgentSession{
+		session_id:  'sess_compact_test'
+		base_width:  8
+		base_height: 8
+	}
+	img_b64 := make_agent_test_png_b64(8, 8, 90, 110, 130)
+	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
+	s.base_image_b64 = img_b64
+	s.base_rgba = to_rgba_u8(px) or { panic(err) }
+
+	// Stage and commit > image_agent_max_staged_layers_per_session (64) layers:
+	// oldest committed entries must compact cleanly with zero staged_layer_limit_reached.
+	total_committed := image_agent_max_staged_layers_per_session + 10
+	for i := 0; i < total_committed; i++ {
+		st := s.stage_layer('C${i}', 'image', s.base_rgba, 8, 8, 'base') or {
+			assert false, 'stage committed layer ${i} failed: ${err.msg()}'
+			return
+		}
+		// Simulate accept: clear payload and mark committed.
+		idx := s.staged.len - 1
+		s.staged_bytes -= s.staged[idx].size_bytes
+		s.staged[idx] = ImageAgentStagedLayer{
+			...st
+			png_b64:    ''
+			size_bytes: 0
+			committed:  true
+		}
+	}
+	assert s.staged.len == image_agent_max_staged_layers_per_session
+	assert s.staged_bytes == 0
+
+	// Stage 10 more uncommitted layers: oldest committed entries are evicted first,
+	// latest working layer is retained, and staged_bytes matches the exact sum.
+	for i := 0; i < 10; i++ {
+		_ = s.stage_layer('U${i}', 'image', s.base_rgba, 8, 8, 'base') or {
+			assert false, 'stage uncommitted layer ${i} failed: ${err.msg()}'
+			return
+		}
+	}
+	assert s.staged.len == image_agent_max_staged_layers_per_session
+	mut sum_bytes := i64(0)
+	for st in s.staged {
+		sum_bytes += st.size_bytes
+	}
+	assert s.staged_bytes == sum_bytes
+	assert s.staged_bytes > 0
+	assert s.staged[s.staged.len - 1].label == 'U9'
+	assert !s.staged[s.staged.len - 1].committed
+
+	// Stage > 64 uncommitted layers: oldest uncommitted layers evict while keeping the newest.
+	for i := 0; i < image_agent_max_staged_layers_per_session + 5; i++ {
+		_ = s.stage_layer('W${i}', 'image', s.base_rgba, 8, 8, 'base') or {
+			assert false, 'stage working layer ${i} failed: ${err.msg()}'
+			return
+		}
+	}
+	assert s.staged.len == image_agent_max_staged_layers_per_session
+	sum_bytes = 0
+	for st in s.staged {
+		sum_bytes += st.size_bytes
+	}
+	assert s.staged_bytes == sum_bytes
+	assert s.staged[s.staged.len - 1].label == 'W${image_agent_max_staged_layers_per_session + 4}'
+
+	// ops_exec_failed must surface index, op, and sanitized reason in summary and result_json.
+	fail_out := execute_agent_tool_call(mut s, 'run_deterministic_ops',
+		'{"ops":[{"op":"xform.liquify","mode":"bogus_mode"}]}', get_image_interrupt_epoch())
+	assert !fail_out.ok
+	assert fail_out.error_code == 'ops_exec_failed'
+	assert fail_out.summary.contains('xform.liquify'), 'summary missing op: ${fail_out.summary}'
+	assert fail_out.summary.contains('Op[0]'), 'summary missing index: ${fail_out.summary}'
+	assert fail_out.summary.contains('bogus_mode'), 'summary missing reason: ${fail_out.summary}'
+	assert fail_out.summary != 'Op execution failed'
+	fmap := decode_json_object(fail_out.result_json) or { panic(err) }
+	assert (fmap['error_code'] or { json2.Any('') }).str() == 'ops_exec_failed'
+	assert (fmap['index'] or { json2.Any(-1) }).int() == 0
+	assert (fmap['op'] or { json2.Any('') }).str() == 'xform.liquify'
+	assert (fmap['reason'] or { json2.Any('') }).str().contains('bogus_mode')
+
+	// Empty selection mask must return empty_selection instead of staging an all-black PNG.
+	empty_sel := execute_agent_tool_call(mut s, 'run_selection_mask',
+		'{"ops":[{"op":"sel.color_range","r":0,"g":0,"b":0,"tolerance":0}]}',
+		get_image_interrupt_epoch())
+	assert !empty_sel.ok
+	assert empty_sel.error_code == 'empty_selection'
+	assert empty_sel.summary == 'Selection matched 0 pixels'
 }
