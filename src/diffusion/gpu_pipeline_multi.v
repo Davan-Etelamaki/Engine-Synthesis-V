@@ -32,7 +32,7 @@ pub mut:
 	cancel_check       fn () bool    = unsafe { nil }
 	progress_cb        fn (int, int) = unsafe { nil }
 	preview_cb         fn (string)   = unsafe { nil }
-	preview_interval   int           = 1
+	preview_interval   int           = 4
 }
 
 // bridge_step_progress_cb adapts the engine's (active, step, total, eta) progress
@@ -48,7 +48,7 @@ fn bridge_step_progress_cb(cb fn (bool, int, int, f64)) fn (int, int) {
 
 // set_run_callbacks installs or clears per-request preview, cancel, and progress callbacks.
 fn (mut rt GpuMultiArchRuntime) set_run_callbacks(preview_cb fn (string), cancel_check fn () bool, progress_cb fn (int, int)) {
-	rt.set_preview_callback(preview_cb, if preview_cb != unsafe { nil } { 1 } else { 0 })
+	rt.set_preview_callback(preview_cb, if preview_cb != unsafe { nil } { 4 } else { 0 })
 	rt.cancel_check = cancel_check
 	rt.progress_cb = progress_cb
 }

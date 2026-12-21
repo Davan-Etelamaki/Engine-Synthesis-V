@@ -940,7 +940,7 @@ fn sanitize_agent_error_detail(raw string, fallback string) string {
 	return if cleaned.len > 0 { cleaned } else { fallback }
 }
 
-fn resolve_agent_edit_dims(w int, h int, arch_name string) (int, int) {
+fn resolve_agent_edit_dims_capped(w int, h int, arch_name string, max_side int) (int, int) {
 	stride := match arch_name.trim_space().to_lower() {
 		'sd35' { diffusion.arch_pixel_stride(.sd35) }
 		'flux', 'flux1', 'flux2', 'flux3_klein' { diffusion.arch_pixel_stride(.flux1) }
@@ -949,7 +949,33 @@ fn resolve_agent_edit_dims(w int, h int, arch_name string) (int, int) {
 		'sdxl' { diffusion.arch_pixel_stride(.sdxl) }
 		else { diffusion.arch_pixel_stride(.sdxl) }
 	}
-	return diffusion.snap_dim_to_stride(w, stride), diffusion.snap_dim_to_stride(h, stride)
+	raw_cap := if max_side > 0 { max_side } else { 1536 }
+	cap := if raw_cap >= stride { (raw_cap / stride) * stride } else { stride }
+	mut tw := w
+	mut th := h
+	if tw > 0 && th > 0 {
+		longest := if tw >= th { tw } else { th }
+		if longest > cap {
+			scale := f64(cap) / f64(longest)
+			tw = int(math.round(f64(tw) * scale))
+			th = int(math.round(f64(th) * scale))
+			if tw > cap {
+				tw = cap
+			}
+			if th > cap {
+				th = cap
+			}
+		}
+	}
+	mut sw := diffusion.snap_dim_to_stride(tw, stride)
+	mut sh := diffusion.snap_dim_to_stride(th, stride)
+	if sw > cap {
+		sw = cap
+	}
+	if sh > cap {
+		sh = cap
+	}
+	return sw, sh
 }
 
 fn resolve_agent_diffusion_model(requested string, session_active string, eng &diffusion.DiffusionEngine) !(string, string) {
@@ -1059,7 +1085,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
 	defs := recommended_image_defaults(model_name, arch_hint)
-	edit_w, edit_h := resolve_agent_edit_dims(w, h, arch_hint)
+	edit_w, edit_h := resolve_agent_edit_dims_capped(w, h, arch_hint, defs.max_recommended_px)
 	steps := if v := args_map['steps'] {
 		sv := v.int()
 		if sv >= 1 && sv <= 100 { sv } else { defs.steps }

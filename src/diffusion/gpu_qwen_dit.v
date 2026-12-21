@@ -17,7 +17,7 @@ pub mut:
 	num_layers      int
 	hidden_size     int
 	lora_epoch      u64
-	attn_backend    AttentionBackend = .fa2
+	attn_backend    AttentionBackend = .fa3_bf16
 	use_hadamard    bool
 	pag_perturb_blk int = -1
 	k_prefix        []voidptr
@@ -729,8 +729,8 @@ pub fn gpu_qwen_dit_build_prefix_kv(mut dit_weights GpuModelWeights, cfg &QwenDi
 				stream)!
 		}
 
-		causal_mmdit_sdpa_bf16(d_q, d_kl, d_vl, d_attn, cond_len, cond_len, n_h, hd, cond_len,
-			sm_scale, stream)!
+		qwen_dit_sdpa_dispatch(d_q, d_kl, d_vl, d_attn, cond_len, cond_len, n_h, hd, cond_len,
+			sm_scale, cache.attn_backend, cache.use_hadamard, stream)!
 		qwen_dit_linear_bf16(mut dit_weights, mut tc, qwen_dit_block_keys(cfg.arch, l, 'to_out'),
 			d_attn, d_proj, cond_len, h, h, loras, stream)!
 		if use_pref_mod {
@@ -1182,13 +1182,13 @@ fn qwen_dit_forward_core(mut dit_weights GpuModelWeights, cfg &QwenDitConfig, d_
 			fun_hints_b0 = qwen21_fun_forward_control(mut cn_w, mut kv_cond.fun_tc, cfg,
 				kv_cond.d_txt_embed, kv_cond.scratch.d_x, ctrl.fun_control_129, f_scale_msa,
 				f_gate_msa, f_scale_mlp, f_gate_mlp, kv_cond.d_fun_joint_pos, cond_len, img_len,
-				loras, mut kv_cond.fun_scope, stream)!
+				kv_cond.attn_backend, kv_cond.use_hadamard, loras, mut kv_cond.fun_scope, stream)!
 			if bsz == 2 {
 				fun_hints_b1 = qwen21_fun_forward_control(mut cn_w, mut kv_cond.fun_tc, cfg,
 					kv_uncond.d_txt_embed, gpu_ptr_add(kv_cond.scratch.d_x, img_tok_bytes),
 					ctrl.fun_control_129, f_scale_msa, f_gate_msa, f_scale_mlp, f_gate_mlp,
-					kv_cond.d_fun_joint_pos, cond_len, img_len, loras, mut kv_cond.fun_scope,
-					stream)!
+					kv_cond.d_fun_joint_pos, cond_len, img_len, kv_cond.attn_backend,
+					kv_cond.use_hadamard, loras, mut kv_cond.fun_scope, stream)!
 			}
 			has_fun_hints = true
 		}

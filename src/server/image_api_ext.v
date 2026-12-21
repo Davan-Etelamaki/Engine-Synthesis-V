@@ -290,7 +290,7 @@ pub struct ImageRuntimeOptions {
 pub:
 	clip_skip        int
 	sampler          diffusion.SamplerKind      = .euler
-	attn_backend     diffusion.AttentionBackend = .fa2
+	attn_backend     diffusion.AttentionBackend = .fa3_bf16
 	guidance_mode    diffusion.GuidanceMode     = .cfg
 	cache_mode       diffusion.StepCacheMode    = .none
 	rescale_phi      f32
@@ -333,7 +333,7 @@ struct ImageAdvancedParams {
 	cache_thresh        f32
 	cache_order         int
 	cache_interval      int
-	attn_backend        diffusion.AttentionBackend = .fa2
+	attn_backend        diffusion.AttentionBackend = .fa3_bf16
 	use_hadamard        bool
 	quant_mode          string
 }

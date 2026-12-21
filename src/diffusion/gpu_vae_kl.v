@@ -252,34 +252,66 @@ fn gvk_infer_conv_out_ch(w &GpuModelWeights, key_prefix string) !int {
 	return int(buf.shape[0])
 }
 
+// gvk_conv2d_cached runs a named 2D convolution on GPU BF16 tensors with optional bias,
+// caching any F16/F32->BF16 weight casts on w.bf16_cache (freed by free_gpu_weights).
+fn gvk_conv2d_cached(mut w GpuModelWeights, key_prefix string, x_ptr voidptr, out_ptr voidptr, c_in int, h_in int, w_in int, c_out int, kh int, kw int, stride int, pad int, stream cuda.Stream) ! {
+	w_buf := gvk_require_dense(&w, ['${key_prefix}.weight'], '${key_prefix}.weight')!
+	w_elems := checked_mul_u64(checked_mul_u64(u64(c_out), u64(c_in))!, u64(kh * kw))!
+	w_bf16 := gpu_weights_get_or_cache_bf16_buf(mut w, &w_buf, false, w_elems, '${key_prefix}.weight',
+		stream)!
+	mut b_bf16 := voidptr(unsafe { nil })
+	if b_buf := gvk_find_dense(&w, ['${key_prefix}.bias']) {
+		b_bf16 = gpu_weights_get_or_cache_bf16_buf(mut w, &b_buf, false, u64(c_out),
+			'${key_prefix}.bias', stream)!
+	}
+	conv2d_bf16(x_ptr, w_bf16, b_bf16, out_ptr, 1, c_in, h_in, w_in, c_out, kh, kw,
+		stride, stride, pad, pad, stream)!
+}
+
+// gvk_groupnorm_silu_cached runs GroupNorm (+ optional SiLU) caching any F16/F32->BF16
+// gamma/beta casts on w.bf16_cache (freed by free_gpu_weights).
+fn gvk_groupnorm_silu_cached(mut w GpuModelWeights, key_prefix string, x_ptr voidptr, out_ptr voidptr, c int, h int, w_sp int, groups int, eps f32, apply_silu bool, stream cuda.Stream) ! {
+	g_buf := gvk_require_dense(&w, ['${key_prefix}.weight'], '${key_prefix}.weight')!
+	b_buf := gvk_require_dense(&w, ['${key_prefix}.bias'], '${key_prefix}.bias')!
+	g_bf16 := gpu_weights_get_or_cache_bf16_buf(mut w, &g_buf, false, u64(c), '${key_prefix}.weight',
+		stream)!
+	b_bf16 := gpu_weights_get_or_cache_bf16_buf(mut w, &b_buf, false, u64(c), '${key_prefix}.bias',
+		stream)!
+	groupnorm_silu_bf16(x_ptr, g_bf16, b_bf16, out_ptr, 1, c, h * w_sp, groups, eps,
+		apply_silu, stream)!
+}
+
 // gvk_run_resnet executes one GroupNorm-SiLU-Conv3x3-GroupNorm-SiLU-Conv3x3 + shortcut ResNet block
 // using persistent per-call scratch buffers, writing the result into sc.slot(out_slot).
-fn gvk_run_resnet(w &GpuModelWeights, prefix string, x_ptr voidptr, c_in int, c_out int, h int, w_sp int, groups int, eps f32, mut sc GvkScratch, out_slot int, stream cuda.Stream) ! {
+fn gvk_run_resnet(mut w GpuModelWeights, prefix string, x_ptr voidptr, c_in int, c_out int, h int, w_sp int, groups int, eps f32, mut sc GvkScratch, out_slot int, stream cuda.Stream) ! {
 	if c_in % groups != 0 || c_out % groups != 0 {
 		return error('gpu_vae_kl: resnet ${prefix} channels (${c_in}->${c_out}) not divisible by groups=${groups}')
 	}
 	d_n1, _ := sc.n1.ensure_nchw(c_in, h, w_sp)!
-	gvk_groupnorm_silu(w, '${prefix}.norm1', x_ptr, d_n1, c_in, h, w_sp, groups, eps,
-		true, stream)!
+	gvk_groupnorm_silu_cached(mut w, '${prefix}.norm1', x_ptr, d_n1, c_in, h, w_sp, groups,
+		eps, true, stream)!
 
 	d_c1, _ := sc.c1.ensure_nchw(c_out, h, w_sp)!
-	gvk_conv2d(w, '${prefix}.conv1', d_n1, d_c1, c_in, h, w_sp, c_out, 3, 3, 1, 1, stream)!
+	gvk_conv2d_cached(mut w, '${prefix}.conv1', d_n1, d_c1, c_in, h, w_sp, c_out, 3, 3,
+		1, 1, stream)!
 
 	d_n2, _ := sc.n2.ensure_nchw(c_out, h, w_sp)!
-	gvk_groupnorm_silu(w, '${prefix}.norm2', d_c1, d_n2, c_out, h, w_sp, groups, eps,
-		true, stream)!
+	gvk_groupnorm_silu_cached(mut w, '${prefix}.norm2', d_c1, d_n2, c_out, h, w_sp, groups,
+		eps, true, stream)!
 
 	d_out, _ := sc.slot_ensure_nchw(out_slot, c_out, h, w_sp)!
-	gvk_conv2d(w, '${prefix}.conv2', d_n2, d_out, c_out, h, w_sp, c_out, 3, 3, 1, 1, stream)!
+	gvk_conv2d_cached(mut w, '${prefix}.conv2', d_n2, d_out, c_out, h, w_sp, c_out, 3, 3,
+		1, 1, stream)!
 
 	if c_in != c_out {
-		sc_prefix := if gvk_find_dense(w, ['${prefix}.conv_shortcut.weight']) != none {
+		sc_prefix := if gvk_find_dense(&w, ['${prefix}.conv_shortcut.weight']) != none {
 			'${prefix}.conv_shortcut'
 		} else {
 			'${prefix}.nin_shortcut'
 		}
 		d_sc, _ := sc.sc.ensure_nchw(c_out, h, w_sp)!
-		gvk_conv2d(w, sc_prefix, x_ptr, d_sc, c_in, h, w_sp, c_out, 1, 1, 1, 0, stream)!
+		gvk_conv2d_cached(mut w, sc_prefix, x_ptr, d_sc, c_in, h, w_sp, c_out, 1, 1, 1, 0,
+			stream)!
 		rc_add := cuda.diff_add_bias_bf16(d_out, d_sc, d_out, 1, c_out * h * w_sp, 0,
 			f32(1.0), stream)
 		if rc_add != 0 {
@@ -435,8 +467,20 @@ fn gvk_scale_latents_gpu(x_ptr voidptr, out_ptr voidptr, zc int, hw int, scaling
 	vec_bytes := checked_mul_u64(u64(zc), u64(4))!
 	d_mean := sc.mean.ensure(vec_bytes)!
 	d_std := sc.std.ensure(vec_bytes)!
-	gvk_sync_h2d(d_mean, mean_host.data, vec_bytes, stream, 'vae_kl.mean_h2d')!
-	gvk_sync_h2d(d_std, std_host.data, vec_bytes, stream, 'vae_kl.std_h2d')!
+	rc_m := cuda.memcpy_async(d_mean, mean_host.data, vec_bytes, cuda.cuda_memcpy_host_to_device,
+		stream)
+	if rc_m != 0 {
+		return error('vae_kl.mean_h2d: H2D memcpy failed rc=${rc_m}')
+	}
+	rc_s := cuda.memcpy_async(d_std, std_host.data, vec_bytes, cuda.cuda_memcpy_host_to_device,
+		stream)
+	if rc_s != 0 {
+		return error('vae_kl.std_h2d: H2D memcpy failed rc=${rc_s}')
+	}
+	rc_sync := cuda.stream_synchronize(stream)
+	if rc_sync != 0 {
+		return error('vae_kl.stats_h2d: stream sync after H2D failed rc=${rc_sync}')
+	}
 	channel_norm_bf16(x_ptr, unsafe { &f32(d_mean) }, unsafe { &f32(d_std) }, out_ptr, 1, zc,
 		hw, inverse, stream)!
 }
@@ -493,8 +537,20 @@ fn gvk_bn_scale_latents_gpu(w &GpuModelWeights, x_ptr voidptr, out_ptr voidptr, 
 	vec_bytes := checked_mul_u64(u64(zc), u64(4))!
 	d_mean := sc.mean.ensure(vec_bytes)!
 	d_std := sc.std.ensure(vec_bytes)!
-	gvk_sync_h2d(d_mean, mean_f32.data, vec_bytes, stream, 'vae_kl.bn_mean_h2d')!
-	gvk_sync_h2d(d_std, std_f32.data, vec_bytes, stream, 'vae_kl.bn_std_h2d')!
+	rc_m := cuda.memcpy_async(d_mean, mean_f32.data, vec_bytes, cuda.cuda_memcpy_host_to_device,
+		stream)
+	if rc_m != 0 {
+		return error('vae_kl.bn_mean_h2d: H2D memcpy failed rc=${rc_m}')
+	}
+	rc_s := cuda.memcpy_async(d_std, std_f32.data, vec_bytes, cuda.cuda_memcpy_host_to_device,
+		stream)
+	if rc_s != 0 {
+		return error('vae_kl.bn_std_h2d: H2D memcpy failed rc=${rc_s}')
+	}
+	rc_sync := cuda.stream_synchronize(stream)
+	if rc_sync != 0 {
+		return error('vae_kl.bn_stats_h2d: stream sync after H2D failed rc=${rc_sync}')
+	}
 	channel_norm_bf16(x_ptr, unsafe { &f32(d_mean) }, unsafe { &f32(d_std) }, out_ptr, 1, zc,
 		hw, inverse, stream)!
 }
@@ -530,7 +586,7 @@ fn gvk_bn_scale_flux2_or_direct(w &GpuModelWeights, x_ptr voidptr, out_ptr voidp
 
 // gvk_decode_single_tile runs the full AutoencoderKL GPU decoder on one latent tile
 // [1, z_channels, lat_h, lat_w] and returns CHW FP32 pixels, out_c, out_h, out_w.
-fn gvk_decode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 voidptr, lat_h int, lat_w int, d_nonfinite &int, mut sc GvkScratch, stream cuda.Stream) !([]f32, int, int, int) {
+fn gvk_decode_single_tile(mut w GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 voidptr, lat_h int, lat_w int, d_nonfinite &int, mut sc GvkScratch, stream cuda.Stream) !([]f32, int, int, int) {
 	zc := cfg.z_channels
 	g := cfg.norm_num_groups
 	eps := cfg.norm_eps
@@ -543,22 +599,22 @@ fn gvk_decode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 vo
 	mut cur_slot := 0
 	d_z, _ := sc.slot_ensure_nchw(cur_slot, zc, lat_h, lat_w)!
 	if cfg.batch_norm_eps > 0.0 {
-		if gvk_find_dense(w, ['bn.running_mean', 'vae.bn.running_mean']) == none
-			|| gvk_find_dense(w, ['bn.running_var', 'vae.bn.running_var']) == none {
+		if gvk_find_dense(&w, ['bn.running_mean', 'vae.bn.running_mean']) == none
+			|| gvk_find_dense(&w, ['bn.running_var', 'vae.bn.running_var']) == none {
 			return error('gpu_vae_kl_decode: batch_norm_eps=${cfg.batch_norm_eps} requires bn.running_mean and bn.running_var')
 		}
-		gvk_bn_scale_flux2_or_direct(w, d_latent_bf16, d_z, zc, lat_h, lat_w, cfg.batch_norm_eps,
+		gvk_bn_scale_flux2_or_direct(&w, d_latent_bf16, d_z, zc, lat_h, lat_w, cfg.batch_norm_eps,
 			true, mut sc, stream)!
 	} else {
 		gvk_scale_latents_gpu(d_latent_bf16, d_z, zc, lat_h * lat_w, cfg.scaling_factor,
 			cfg.shift_factor, true, mut sc, stream)!
 	}
 
-	if gvk_find_dense(w, ['post_quant_conv.weight']) != none {
+	if gvk_find_dense(&w, ['post_quant_conv.weight']) != none {
 		next_slot := 1 - cur_slot
 		d_pq, _ := sc.slot_ensure_nchw(next_slot, zc, lat_h, lat_w)!
-		gvk_conv2d(w, 'post_quant_conv', sc.slot_ptr(cur_slot), d_pq, zc, lat_h, lat_w, zc,
-			1, 1, 1, 0, stream)!
+		gvk_conv2d_cached(mut w, 'post_quant_conv', sc.slot_ptr(cur_slot), d_pq, zc, lat_h,
+			lat_w, zc, 1, 1, 1, 0, stream)!
 		cur_slot = next_slot
 	}
 
@@ -568,27 +624,27 @@ fn gvk_decode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 vo
 	{
 		next_slot := 1 - cur_slot
 		d_in, _ := sc.slot_ensure_nchw(next_slot, mid_ch, ch_h, ch_w)!
-		gvk_conv2d(w, 'decoder.conv_in', sc.slot_ptr(cur_slot), d_in, zc, ch_h, ch_w, mid_ch,
-			3, 3, 1, 1, stream)!
+		gvk_conv2d_cached(mut w, 'decoder.conv_in', sc.slot_ptr(cur_slot), d_in, zc, ch_h,
+			ch_w, mid_ch, 3, 3, 1, 1, stream)!
 		cur_slot = next_slot
 	}
 
 	// Mid block: resnets.0 -> attentions.0 -> resnets.1.
 	{
 		next_slot := 1 - cur_slot
-		gvk_run_resnet(w, 'decoder.mid_block.resnets.0', sc.slot_ptr(cur_slot), cur_c,
+		gvk_run_resnet(mut w, 'decoder.mid_block.resnets.0', sc.slot_ptr(cur_slot), cur_c,
 			cur_c, ch_h, ch_w, g, eps, mut sc, next_slot, stream)!
 		cur_slot = next_slot
 	}
 	{
 		next_slot := 1 - cur_slot
-		gvk_run_mid_attn(w, 'decoder.mid_block.attentions.0', sc.slot_ptr(cur_slot), cur_c,
+		gvk_run_mid_attn(&w, 'decoder.mid_block.attentions.0', sc.slot_ptr(cur_slot), cur_c,
 			ch_h, ch_w, g, eps, mut sc, next_slot, stream)!
 		cur_slot = next_slot
 	}
 	{
 		next_slot := 1 - cur_slot
-		gvk_run_resnet(w, 'decoder.mid_block.resnets.1', sc.slot_ptr(cur_slot), cur_c,
+		gvk_run_resnet(mut w, 'decoder.mid_block.resnets.1', sc.slot_ptr(cur_slot), cur_c,
 			cur_c, ch_h, ch_w, g, eps, mut sc, next_slot, stream)!
 		cur_slot = next_slot
 	}
@@ -601,13 +657,13 @@ fn gvk_decode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 vo
 		mut ran := 0
 		for ri := 0; ri < max_ri; ri++ {
 			rn_pfx := 'decoder.up_blocks.${bi}.resnets.${ri}'
-			if ri >= cfg.layers_per_block && gvk_find_dense(w, ['${rn_pfx}.norm1.weight']) == none {
+			if ri >= cfg.layers_per_block && gvk_find_dense(&w, ['${rn_pfx}.norm1.weight']) == none {
 				break
 			}
-			out_ch := gvk_infer_conv_out_ch(w, '${rn_pfx}.conv2') or { target_ch }
+			out_ch := gvk_infer_conv_out_ch(&w, '${rn_pfx}.conv2') or { target_ch }
 			next_slot := 1 - cur_slot
-			gvk_run_resnet(w, rn_pfx, sc.slot_ptr(cur_slot), cur_c, out_ch, ch_h, ch_w, g,
-				eps, mut sc, next_slot, stream)!
+			gvk_run_resnet(mut w, rn_pfx, sc.slot_ptr(cur_slot), cur_c, out_ch, ch_h, ch_w,
+				g, eps, mut sc, next_slot, stream)!
 			cur_slot = next_slot
 			cur_c = out_ch
 			ran++
@@ -616,7 +672,7 @@ fn gvk_decode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 vo
 			return error('gpu_vae_kl: decoder.up_blocks.${bi} found ${ran} resnets, expected at least ${cfg.layers_per_block}')
 		}
 		up_pfx := 'decoder.up_blocks.${bi}.upsamplers.0.conv'
-		if gvk_find_dense(w, ['${up_pfx}.weight']) != none {
+		if gvk_find_dense(&w, ['${up_pfx}.weight']) != none {
 			up_h := ch_h * 2
 			up_w := ch_w * 2
 			up_slot := 1 - cur_slot
@@ -626,8 +682,8 @@ fn gvk_decode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 vo
 			cur_slot = up_slot
 			conv_slot := 1 - cur_slot
 			d_uc, _ := sc.slot_ensure_nchw(conv_slot, cur_c, up_h, up_w)!
-			gvk_conv2d(w, up_pfx, sc.slot_ptr(cur_slot), d_uc, cur_c, up_h, up_w, cur_c, 3,
-				3, 1, 1, stream)!
+			gvk_conv2d_cached(mut w, up_pfx, sc.slot_ptr(cur_slot), d_uc, cur_c, up_h, up_w,
+				cur_c, 3, 3, 1, 1, stream)!
 			cur_slot = conv_slot
 			ch_h = up_h
 			ch_w = up_w
@@ -635,18 +691,22 @@ fn gvk_decode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 vo
 	}
 
 	d_no, _ := sc.n1.ensure_nchw(cur_c, ch_h, ch_w)!
-	gvk_groupnorm_silu(w, 'decoder.conv_norm_out', sc.slot_ptr(cur_slot), d_no, cur_c, ch_h,
-		ch_w, g, eps, true, stream)!
+	gvk_groupnorm_silu_cached(mut w, 'decoder.conv_norm_out', sc.slot_ptr(cur_slot), d_no,
+		cur_c, ch_h, ch_w, g, eps, true, stream)!
 
 	out_c := cfg.out_channels
 	d_out, out_bytes := sc.n2.ensure_nchw(out_c, ch_h, ch_w)!
-	gvk_conv2d(w, 'decoder.conv_out', d_no, d_out, cur_c, ch_h, ch_w, out_c, 3, 3, 1, 1,
-		stream)!
+	gvk_conv2d_cached(mut w, 'decoder.conv_out', d_no, d_out, cur_c, ch_h, ch_w, out_c, 3,
+		3, 1, 1, stream)!
 	check_finite_bf16_accum(d_out, i64(out_c) * i64(ch_h) * i64(ch_w), d_nonfinite, stream)!
 	flush_nonfinite_count(d_nonfinite, 'gpu_vae_kl_decode', stream)!
 
 	mut host_bf16 := []u16{len: out_c * ch_h * ch_w}
-	gvk_sync_d2h(host_bf16.data, d_out, out_bytes, stream, 'vae_kl.decode_d2h')!
+	// flush_nonfinite_count above already synchronized stream.
+	rc_d2h := cuda.memcpy_sync(host_bf16.data, d_out, out_bytes, cuda.cuda_memcpy_device_to_host)
+	if rc_d2h != 0 {
+		return error('vae_kl.decode_d2h: D2H memcpy failed rc=${rc_d2h}')
+	}
 	mut out_f32 := []f32{len: host_bf16.len}
 	for i, bv in host_bf16 {
 		out_f32[i] = gvk_bf16_to_f32(bv)
@@ -690,7 +750,7 @@ pub fn gpu_vae_kl_decode(mut w GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 
 		sc.free()
 	}
 	if lat_tile <= 0 || (lat_h <= lat_tile && lat_w <= lat_tile) {
-		return gvk_decode_single_tile(w, cfg, d_latent_bf16, lat_h, lat_w, d_nonfinite,
+		return gvk_decode_single_tile(mut w, cfg, d_latent_bf16, lat_h, lat_w, d_nonfinite,
 			mut sc, stream)
 	}
 
@@ -730,7 +790,7 @@ pub fn gpu_vae_kl_decode(mut w GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 
 				}
 			}
 			gvk_sync_h2d(d_tile, tile_host.data, tile_bytes, stream, 'vae_kl.decode_tiled.h2d')!
-			pix_tile, _, tph, tpw := gvk_decode_single_tile(w, cfg, d_tile, tlh, tlw,
+			pix_tile, _, tph, tpw := gvk_decode_single_tile(mut w, cfg, d_tile, tlh, tlw,
 				d_nonfinite, mut sc, stream)!
 			py0 := ly0 * ds
 			px0 := lx0 * ds
@@ -763,7 +823,7 @@ pub fn gpu_vae_kl_decode(mut w GpuModelWeights, cfg &VaeKlConfig, d_latent_bf16 
 
 // gvk_encode_single_tile runs the full AutoencoderKL GPU encoder on one CHW BF16 image tile.
 // Returns (scaled_latents_f32, lat_w, lat_h).
-fn gvk_encode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, chw_bf16 []u16, width int, height int, d_nonfinite &int, mut sc GvkScratch, stream cuda.Stream) !([]f32, int, int) {
+fn gvk_encode_single_tile(mut w GpuModelWeights, cfg &VaeKlConfig, chw_bf16 []u16, width int, height int, d_nonfinite &int, mut sc GvkScratch, stream cuda.Stream) !([]f32, int, int) {
 	in_c := cfg.in_channels
 	g := cfg.norm_num_groups
 	eps := cfg.norm_eps
@@ -779,27 +839,27 @@ fn gvk_encode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, chw_bf16 []u16, 
 	mut cur_c := base_ch
 	mut cur_slot := 0
 	d_init, _ := sc.slot_ensure_nchw(cur_slot, base_ch, ch_h, ch_w)!
-	gvk_conv2d(w, 'encoder.conv_in', d_in, d_init, in_c, ch_h, ch_w, base_ch, 3, 3, 1, 1,
-		stream)!
+	gvk_conv2d_cached(mut w, 'encoder.conv_in', d_in, d_init, in_c, ch_h, ch_w, base_ch, 3,
+		3, 1, 1, stream)!
 
 	for bi, target_ch in cfg.block_out_channels {
 		for ri := 0; ri < cfg.layers_per_block; ri++ {
 			rn_pfx := 'encoder.down_blocks.${bi}.resnets.${ri}'
-			out_ch := gvk_infer_conv_out_ch(w, '${rn_pfx}.conv2') or { target_ch }
+			out_ch := gvk_infer_conv_out_ch(&w, '${rn_pfx}.conv2') or { target_ch }
 			next_slot := 1 - cur_slot
-			gvk_run_resnet(w, rn_pfx, sc.slot_ptr(cur_slot), cur_c, out_ch, ch_h, ch_w, g,
-				eps, mut sc, next_slot, stream)!
+			gvk_run_resnet(mut w, rn_pfx, sc.slot_ptr(cur_slot), cur_c, out_ch, ch_h, ch_w,
+				g, eps, mut sc, next_slot, stream)!
 			cur_slot = next_slot
 			cur_c = out_ch
 		}
 		ds_pfx := 'encoder.down_blocks.${bi}.downsamplers.0.conv'
-		if gvk_find_dense(w, ['${ds_pfx}.weight']) != none {
+		if gvk_find_dense(&w, ['${ds_pfx}.weight']) != none {
 			dh := (ch_h + 2 * 1 - 3) / 2 + 1
 			dw := (ch_w + 2 * 1 - 3) / 2 + 1
 			next_slot := 1 - cur_slot
 			d_ds, _ := sc.slot_ensure_nchw(next_slot, cur_c, dh, dw)!
-			gvk_conv2d(w, ds_pfx, sc.slot_ptr(cur_slot), d_ds, cur_c, ch_h, ch_w, cur_c, 3,
-				3, 2, 1, stream)!
+			gvk_conv2d_cached(mut w, ds_pfx, sc.slot_ptr(cur_slot), d_ds, cur_c, ch_h, ch_w,
+				cur_c, 3, 3, 2, 1, stream)!
 			cur_slot = next_slot
 			ch_h = dh
 			ch_w = dw
@@ -808,41 +868,41 @@ fn gvk_encode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, chw_bf16 []u16, 
 
 	{
 		next_slot := 1 - cur_slot
-		gvk_run_resnet(w, 'encoder.mid_block.resnets.0', sc.slot_ptr(cur_slot), cur_c,
+		gvk_run_resnet(mut w, 'encoder.mid_block.resnets.0', sc.slot_ptr(cur_slot), cur_c,
 			cur_c, ch_h, ch_w, g, eps, mut sc, next_slot, stream)!
 		cur_slot = next_slot
 	}
 	{
 		next_slot := 1 - cur_slot
-		gvk_run_mid_attn(w, 'encoder.mid_block.attentions.0', sc.slot_ptr(cur_slot), cur_c,
+		gvk_run_mid_attn(&w, 'encoder.mid_block.attentions.0', sc.slot_ptr(cur_slot), cur_c,
 			ch_h, ch_w, g, eps, mut sc, next_slot, stream)!
 		cur_slot = next_slot
 	}
 	{
 		next_slot := 1 - cur_slot
-		gvk_run_resnet(w, 'encoder.mid_block.resnets.1', sc.slot_ptr(cur_slot), cur_c,
+		gvk_run_resnet(mut w, 'encoder.mid_block.resnets.1', sc.slot_ptr(cur_slot), cur_c,
 			cur_c, ch_h, ch_w, g, eps, mut sc, next_slot, stream)!
 		cur_slot = next_slot
 	}
 
 	d_no, _ := sc.n1.ensure_nchw(cur_c, ch_h, ch_w)!
-	gvk_groupnorm_silu(w, 'encoder.conv_norm_out', sc.slot_ptr(cur_slot), d_no, cur_c, ch_h,
-		ch_w, g, eps, true, stream)!
+	gvk_groupnorm_silu_cached(mut w, 'encoder.conv_norm_out', sc.slot_ptr(cur_slot), d_no,
+		cur_c, ch_h, ch_w, g, eps, true, stream)!
 
 	moments_c := 2 * cfg.z_channels
 	{
 		next_slot := 1 - cur_slot
 		d_mom, _ := sc.slot_ensure_nchw(next_slot, moments_c, ch_h, ch_w)!
-		gvk_conv2d(w, 'encoder.conv_out', d_no, d_mom, cur_c, ch_h, ch_w, moments_c, 3, 3,
-			1, 1, stream)!
+		gvk_conv2d_cached(mut w, 'encoder.conv_out', d_no, d_mom, cur_c, ch_h, ch_w, moments_c,
+			3, 3, 1, 1, stream)!
 		cur_slot = next_slot
 	}
 
-	if gvk_find_dense(w, ['quant_conv.weight']) != none {
+	if gvk_find_dense(&w, ['quant_conv.weight']) != none {
 		next_slot := 1 - cur_slot
 		d_qc, _ := sc.slot_ensure_nchw(next_slot, moments_c, ch_h, ch_w)!
-		gvk_conv2d(w, 'quant_conv', sc.slot_ptr(cur_slot), d_qc, moments_c, ch_h, ch_w,
-			moments_c, 1, 1, 1, 0, stream)!
+		gvk_conv2d_cached(mut w, 'quant_conv', sc.slot_ptr(cur_slot), d_qc, moments_c, ch_h,
+			ch_w, moments_c, 1, 1, 1, 0, stream)!
 		cur_slot = next_slot
 	}
 
@@ -850,11 +910,11 @@ fn gvk_encode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, chw_bf16 []u16, 
 	zc := cfg.z_channels
 	d_scaled, scaled_bytes := sc.n2.ensure_nchw(zc, ch_h, ch_w)!
 	if cfg.batch_norm_eps > 0.0 {
-		if gvk_find_dense(w, ['bn.running_mean', 'vae.bn.running_mean']) == none
-			|| gvk_find_dense(w, ['bn.running_var', 'vae.bn.running_var']) == none {
+		if gvk_find_dense(&w, ['bn.running_mean', 'vae.bn.running_mean']) == none
+			|| gvk_find_dense(&w, ['bn.running_var', 'vae.bn.running_var']) == none {
 			return error('gpu_vae_kl_encode: batch_norm_eps=${cfg.batch_norm_eps} requires bn.running_mean and bn.running_var')
 		}
-		gvk_bn_scale_flux2_or_direct(w, sc.slot_ptr(cur_slot), d_scaled, zc, ch_h, ch_w,
+		gvk_bn_scale_flux2_or_direct(&w, sc.slot_ptr(cur_slot), d_scaled, zc, ch_h, ch_w,
 			cfg.batch_norm_eps, false, mut sc, stream)!
 	} else {
 		gvk_scale_latents_gpu(sc.slot_ptr(cur_slot), d_scaled, zc, ch_h * ch_w, cfg.scaling_factor,
@@ -864,7 +924,11 @@ fn gvk_encode_single_tile(w &GpuModelWeights, cfg &VaeKlConfig, chw_bf16 []u16, 
 	flush_nonfinite_count(d_nonfinite, 'gpu_vae_kl_encode', stream)!
 
 	mut host_bf16 := []u16{len: zc * ch_h * ch_w}
-	gvk_sync_d2h(host_bf16.data, d_scaled, scaled_bytes, stream, 'vae_kl.encode_d2h')!
+	// flush_nonfinite_count above already synchronized stream.
+	rc_d2h := cuda.memcpy_sync(host_bf16.data, d_scaled, scaled_bytes, cuda.cuda_memcpy_device_to_host)
+	if rc_d2h != 0 {
+		return error('vae_kl.encode_d2h: D2H memcpy failed rc=${rc_d2h}')
+	}
 	mut out_f32 := []f32{len: host_bf16.len}
 	for i, bv in host_bf16 {
 		out_f32[i] = gvk_bf16_to_f32(bv)
@@ -913,7 +977,7 @@ pub fn gpu_vae_kl_encode(mut w GpuModelWeights, cfg &VaeKlConfig, img &DecodedPi
 		sc.free()
 	}
 	if tile_size <= 0 || (img.width <= tile_size && img.height <= tile_size) {
-		return gvk_encode_single_tile(w, cfg, chw_bf16, img.width, img.height, d_nonfinite,
+		return gvk_encode_single_tile(mut w, cfg, chw_bf16, img.width, img.height, d_nonfinite,
 			mut sc, stream)
 	}
 
@@ -941,7 +1005,7 @@ pub fn gpu_vae_kl_encode(mut w GpuModelWeights, cfg &VaeKlConfig, img &DecodedPi
 					copy(mut tile[dst..dst + tw], chw_bf16[src..src + tw])
 				}
 			}
-			lat_tile, tlw, tlh := gvk_encode_single_tile(w, cfg, tile, tw, th, d_nonfinite,
+			lat_tile, tlw, tlh := gvk_encode_single_tile(mut w, cfg, tile, tw, th, d_nonfinite,
 				mut sc, stream)!
 			ly0 := y0 / ds
 			lx0 := x0 / ds

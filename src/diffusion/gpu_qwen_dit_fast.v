@@ -32,7 +32,7 @@ pub mut:
 	scratch_mlp      i64
 	scratch_hidden   int
 	scratch_sinu_dim int
-	attn_backend     AttentionBackend = .fa2
+	attn_backend     AttentionBackend = .fa3_bf16
 	use_hadamard     bool
 	pag_perturb_blk  int = -1
 	d_lat_in         voidptr
@@ -85,7 +85,7 @@ pub fn (mut g GpuQwenStepGraph) free() {
 	g.scratch_mlp = 0
 	g.scratch_hidden = 0
 	g.scratch_sinu_dim = 0
-	g.attn_backend = .fa2
+	g.attn_backend = .fa3_bf16
 	g.use_hadamard = false
 	g.pag_perturb_blk = -1
 	g.replays = 0

@@ -436,7 +436,7 @@ fn qwen21_fun_scatter_img_tokens(d_img_tok voidptr, d_joint_out voidptr, cond_le
 // transformer block k on joint tokens [total_len, hidden], reusing the exact
 // base DiT shared modulation, 3D mRoPE positions, and block-causal SDPA.
 // Works seamlessly for both EXL3 5-bit and dense BF16 weights.
-fn qwen21_fun_control_block_forward(mut cn_w GpuModelWeights, mut tc QwenDitTensorCache, cfg &QwenDitConfig, k int, d_cur voidptr, d_nxt voidptr, d_norm_tmp voidptr, d_norm voidptr, d_q voidptr, d_k voidptr, d_v voidptr, d_attn voidptr, d_proj voidptr, d_g voidptr, d_p voidptr, d_act voidptr, scale_msa voidptr, gate_msa voidptr, scale_mlp voidptr, gate_mlp voidptr, d_joint_pos voidptr, cond_len int, total_len int, loras map[string][]GpuLoraAdapter, stream cuda.Stream) ! {
+fn qwen21_fun_control_block_forward(mut cn_w GpuModelWeights, mut tc QwenDitTensorCache, cfg &QwenDitConfig, k int, d_cur voidptr, d_nxt voidptr, d_norm_tmp voidptr, d_norm voidptr, d_q voidptr, d_k voidptr, d_v voidptr, d_attn voidptr, d_proj voidptr, d_g voidptr, d_p voidptr, d_act voidptr, scale_msa voidptr, gate_msa voidptr, scale_mlp voidptr, gate_mlp voidptr, d_joint_pos voidptr, cond_len int, total_len int, attn_backend AttentionBackend, use_hadamard bool, loras map[string][]GpuLoraAdapter, stream cuda.Stream) ! {
 	h := cfg.hidden_size
 	inter := cfg.intermediate_size
 	n_h := cfg.num_attention_heads
@@ -467,8 +467,8 @@ fn qwen21_fun_control_block_forward(mut cn_w GpuModelWeights, mut tc QwenDitTens
 		cfg.axes_dims_rope[0], cfg.axes_dims_rope[1], cfg.axes_dims_rope[2], theta, stream)!
 
 	// Exact block-causal attention: text prefix [0..cond_len) causal, image tokens attend all.
-	causal_mmdit_sdpa_bf16(d_q, d_k, d_v, d_attn, total_len, total_len, n_h, hd, cond_len,
-		sm_scale, stream)!
+	qwen_dit_sdpa_dispatch(d_q, d_k, d_v, d_attn, total_len, total_len, n_h, hd, cond_len,
+		sm_scale, attn_backend, use_hadamard, stream)!
 	qwen_dit_linear_bf16(mut cn_w, mut tc, ['${pfx}.attn.to_out.0', '${pfx}.attn.to_out'], d_attn,
 		d_proj, total_len, h, h, loras, stream)!
 	qwen_dit_gated_res_ln_scale_bf16(d_cur, d_proj, gate_msa, scale_mlp, d_nxt, d_norm, d_norm_tmp,
@@ -490,7 +490,7 @@ fn qwen21_fun_control_block_forward(mut cn_w GpuModelWeights, mut tc QwenDitTens
 // [img_len, h], control_129 [img_len, 129]), returning image-token hint slices
 // aligned to base DiT layer indices [0..cfg.num_layers-1].
 // All device allocations are owned by caller-supplied scope.
-fn qwen21_fun_forward_control(mut cn_w GpuModelWeights, mut tc QwenDitTensorCache, cfg &QwenDitConfig, d_txt_in voidptr, d_img_in voidptr, d_control_129 voidptr, scale_msa voidptr, gate_msa voidptr, scale_mlp voidptr, gate_mlp voidptr, d_joint_pos voidptr, cond_len int, img_len int, loras map[string][]GpuLoraAdapter, mut scope GpuBufScope, stream cuda.Stream) ![]voidptr {
+fn qwen21_fun_forward_control(mut cn_w GpuModelWeights, mut tc QwenDitTensorCache, cfg &QwenDitConfig, d_txt_in voidptr, d_img_in voidptr, d_control_129 voidptr, scale_msa voidptr, gate_msa voidptr, scale_mlp voidptr, gate_mlp voidptr, d_joint_pos voidptr, cond_len int, img_len int, attn_backend AttentionBackend, use_hadamard bool, loras map[string][]GpuLoraAdapter, mut scope GpuBufScope, stream cuda.Stream) ![]voidptr {
 	if !is_qwen21_fun_controlnet_weights(&cn_w) {
 		return error('qwen21_fun_forward_control: weights lack control_img_in / control_blocks.0')
 	}
@@ -560,7 +560,7 @@ fn qwen21_fun_forward_control(mut cn_w GpuModelWeights, mut tc QwenDitTensorCach
 		target_l := ctrl_layers[k]
 		qwen21_fun_control_block_forward(mut cn_w, mut tc, cfg, k, d_c_cur, d_c_nxt, d_norm_tmp,
 			d_norm, d_q, d_k, d_v, d_attn, d_proj, d_g, d_p, d_act, scale_msa, gate_msa, scale_mlp,
-			gate_mlp, d_joint_pos, cond_len, total_len, loras, stream)!
+			gate_mlp, d_joint_pos, cond_len, total_len, attn_backend, use_hadamard, loras, stream)!
 		// Run after_proj only on image tokens [cond_len..total_len) to save cond_len rows of VRAM & compute.
 		d_hint_img := qwen_dit_arena_bf16(mut scope, i64(img_len) * i64(h))!
 		qwen_dit_linear_bf16(mut cn_w, mut tc, ['control_blocks.${k}.after_proj'],

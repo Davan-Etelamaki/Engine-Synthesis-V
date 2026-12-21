@@ -413,6 +413,77 @@ fn svdquant_quant_shared_act_w4(x_bf16 voidptr, rows int, k_dim int, group_size 
 	return x_packed, x_scale, x_zero
 }
 
+// exl3_get_or_cache_had_bf16 returns a device-resident [n_dim, k_dim] BF16
+// weight matrix with suh/svh FWHT-128 folded in, eliminating repeated trellis
+// reconstruction across denoising steps. Stored in ws.bf16_cache so
+// free_gpu_weights synchronizes ws.fp8_stream and frees every buffer cleanly.
+// Returns nil when unsupported, VRAM headroom (< 2.5 GiB) is insufficient, or
+// any CUDA allocation/kernel call fails so the caller falls back cleanly to
+// exl3_linear_forward_f16_gpu.
+fn exl3_get_or_cache_had_bf16(layer GpuExl3Layer, k_dim int, n_dim int, mut ws GpuModelWeights, stream cuda.Stream) voidptr {
+	if !cuda.is_cuda_enabled() || layer.trellis == unsafe { nil } {
+		return unsafe { nil }
+	}
+	if !exl3_dequant_cache_supported(layer.bits, layer.codebook_id, k_dim, n_dim) {
+		return unsafe { nil }
+	}
+	cache_key := exl3_dequant_cache_key(layer.trellis, layer.suh, layer.svh, k_dim, n_dim,
+		layer.bits, layer.codebook_id)
+	if cached := ws.bf16_cache[cache_key] {
+		if cached.dev_ptr != unsafe { nil } {
+			return cached.dev_ptr
+		}
+	}
+	free_b, _ := cuda.mem_info_bytes() or { return unsafe { nil } }
+	if !exl3_dequant_cache_can_fit(free_b, k_dim, n_dim) {
+		return unsafe { nil }
+	}
+	elems := checked_mul_u64(u64(k_dim), u64(n_dim)) or { return unsafe { nil } }
+	f32_bytes := checked_mul_u64(elems, u64(4)) or { return unsafe { nil } }
+	bf16_bytes := checked_mul_u64(elems, u64(2)) or { return unsafe { nil } }
+	d_f32 := cuda.malloc_device(f32_bytes) or { return unsafe { nil } }
+	d_bf16 := cuda.malloc_device(bf16_bytes) or {
+		cuda.free_device(d_f32)
+		return unsafe { nil }
+	}
+	rc_dq := cuda.eg2_dequant_exl3_had_f32(layer.trellis, layer.suh, layer.svh, d_f32, k_dim,
+		n_dim, layer.bits, layer.codebook_id, stream)
+	if rc_dq != 0 {
+		sync_stream_log(stream, 'exl3_get_or_cache_had_bf16.dequant_err')
+		cuda.free_device(d_bf16)
+		cuda.free_device(d_f32)
+		return unsafe { nil }
+	}
+	rc_cast := cuda.diff_cast_bf16_f32(d_f32, d_bf16, i64(elems), 1, stream)
+	if rc_cast != 0 {
+		sync_stream_log(stream, 'exl3_get_or_cache_had_bf16.cast_err')
+		cuda.free_device(d_bf16)
+		cuda.free_device(d_f32)
+		return unsafe { nil }
+	}
+	rc_sync := cuda.stream_synchronize(stream)
+	if rc_sync != 0 {
+		cuda.free_device(d_bf16)
+		cuda.free_device(d_f32)
+		return unsafe { nil }
+	}
+	cuda.free_device(d_f32)
+	if ws.fp8_stream == unsafe { nil } && stream != unsafe { nil } {
+		ws.fp8_stream = stream
+	}
+	ws.bf16_cache[cache_key] = GpuTensorBuf{
+		name:    cache_key
+		dev_ptr: d_bf16
+		bytes:   bf16_bytes
+		dtype:   'BF16'
+		shape:   [i64(n_dim), i64(k_dim)]
+	}
+	ws.total_vram_bytes = checked_add_u64(ws.total_vram_bytes, bf16_bytes) or {
+		ws.total_vram_bytes
+	}
+	return d_bf16
+}
+
 // gpu_linear_bf16 executes a BF16 linear layer (out_bf16 = x_bf16 @ W^T) using
 // an EXL3 quantized layer, an SVDQuant W4A4 layer (.qweight/INT4/W4/SVDQUANT),
 // or a dense FP16/BF16/F8_E4M3 weight tensor, followed by non-destructive overlay
@@ -447,34 +518,43 @@ pub fn gpu_linear_bf16(x_bf16 voidptr, exl3 ?GpuExl3Layer, dense ?GpuTensorBuf, 
 		if layer.in_features != k_dim || layer.out_features != n_dim {
 			return error('gpu_linear_bf16: exl3 layer ${layer.name} dims (${layer.in_features}x${layer.out_features}) != (${k_dim}x${n_dim})')
 		}
-		work_x_bytes := checked_elem_bytes_2(rows, k_dim)!
-		w_f16_bytes := checked_elem_bytes_2(k_dim, n_dim)!
-		work_x_aligned := gpu_align_up_u64(work_x_bytes, 256)
-		w_f16_aligned := gpu_align_up_u64(w_f16_bytes, 256)
-		total_ws := checked_add_u64(checked_add_u64(x_f16_aligned, y_f16_aligned)!, checked_add_u64(work_x_aligned,
-			w_f16_aligned)!)!
-		base_ptr := ensure_gpu_workspace_on_stream(mut ws, total_ws, stream)!
-		x_f16 := base_ptr
-		y_f16 := gpu_ptr_add(x_f16, x_f16_aligned)
-		work_x := gpu_ptr_add(y_f16, y_f16_aligned)
-		w_f16_scratch := gpu_ptr_add(work_x, work_x_aligned)
+		cached_w_bf16 := exl3_get_or_cache_had_bf16(layer, k_dim, n_dim, mut ws, stream)
+		if cached_w_bf16 != unsafe { nil } {
+			rc := cuda.diff_linear_bf16(x_bf16, cached_w_bf16, unsafe { nil }, out_bf16, rows,
+				k_dim, n_dim, stream)
+			if rc != 0 {
+				return error('gpu_linear_bf16: cached EXL3 diff_linear_bf16(${layer.name}) failed rc=${rc}')
+			}
+		} else {
+			work_x_bytes := checked_elem_bytes_2(rows, k_dim)!
+			w_f16_bytes := checked_elem_bytes_2(k_dim, n_dim)!
+			work_x_aligned := gpu_align_up_u64(work_x_bytes, 256)
+			w_f16_aligned := gpu_align_up_u64(w_f16_bytes, 256)
+			total_ws := checked_add_u64(checked_add_u64(x_f16_aligned, y_f16_aligned)!, checked_add_u64(work_x_aligned,
+				w_f16_aligned)!)!
+			base_ptr := ensure_gpu_workspace_on_stream(mut ws, total_ws, stream)!
+			x_f16 := base_ptr
+			y_f16 := gpu_ptr_add(x_f16, x_f16_aligned)
+			work_x := gpu_ptr_add(y_f16, y_f16_aligned)
+			w_f16_scratch := gpu_ptr_add(work_x, work_x_aligned)
 
-		cast_bf16_f16(x_bf16, x_f16, x_elems, 0, stream)!
-		desc := Exl3LinearDesc{
-			name:            layer.name
-			bits_per_weight: layer.bits
-			codebook_id:     layer.codebook_id
-			in_features:     layer.in_features
-			out_features:    layer.out_features
-			has_suh:         layer.suh != unsafe { nil }
-			has_svh:         layer.svh != unsafe { nil }
+			cast_bf16_f16(x_bf16, x_f16, x_elems, 0, stream)!
+			desc := Exl3LinearDesc{
+				name:            layer.name
+				bits_per_weight: layer.bits
+				codebook_id:     layer.codebook_id
+				in_features:     layer.in_features
+				out_features:    layer.out_features
+				has_suh:         layer.suh != unsafe { nil }
+				has_svh:         layer.svh != unsafe { nil }
+			}
+			rc := exl3_linear_forward_f16_gpu(&desc, x_f16, layer.trellis, layer.suh, layer.svh,
+				work_x, w_f16_scratch, y_f16, rows, stream)
+			if rc != 0 {
+				return error('gpu_linear_bf16: exl3_linear_forward_f16_gpu(${layer.name}) failed rc=${rc}')
+			}
+			cast_bf16_f16(y_f16, out_bf16, y_elems, 1, stream)!
 		}
-		rc := exl3_linear_forward_f16_gpu(&desc, x_f16, layer.trellis, layer.suh, layer.svh,
-			work_x, w_f16_scratch, y_f16, rows, stream)
-		if rc != 0 {
-			return error('gpu_linear_bf16: exl3_linear_forward_f16_gpu(${layer.name}) failed rc=${rc}')
-		}
-		cast_bf16_f16(y_f16, out_bf16, y_elems, 1, stream)!
 	} else if d := dense {
 		if d.dev_ptr == unsafe { nil } {
 			return error('gpu_linear_bf16: dense tensor ${d.name} dev_ptr is nil')

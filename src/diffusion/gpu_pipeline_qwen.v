@@ -35,7 +35,7 @@ pub mut:
 	cancel_check         fn () bool            = unsafe { nil }
 	progress_cb          fn (int, int)         = unsafe { nil }
 	preview_cb           fn (string)           = unsafe { nil }
-	preview_interval     int                   = 1
+	preview_interval     int                   = 4
 	control_loras        map[string][]GpuLoraAdapter
 	has_control_lora     bool
 	control_hint         []f32

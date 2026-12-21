@@ -639,7 +639,7 @@ fn test_image_api_ext_options_progress_interrupt_and_validation() {
 	assert r_opt0.body.contains('"clip_skip":0')
 	assert r_opt0.body.contains('"guidance_mode":"cfg"')
 	assert r_opt0.body.contains('"cache_mode":"none"')
-	assert r_opt0.body.contains('"attn_backend":"fa2"')
+	assert r_opt0.body.contains('"attn_backend":"fa3_bf16"')
 	assert r_opt0.body.contains('"stateless":true')
 
 	r_opt1 := h.handle(img_post('/sdapi/v1/options', '{"clip_skip":2,"sampler":"dpmpp_2m_sde","attn_backend":"sage2","guidance_mode":"apg","cache_mode":"teacache","rescale_phi":0.5,"enforce_zero_snr":true,"edm_precond":true,"use_hadamard":true,"quant_mode":"fp8"}'))

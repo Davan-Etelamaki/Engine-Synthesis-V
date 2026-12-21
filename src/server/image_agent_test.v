@@ -782,18 +782,18 @@ fn test_agent_deterministic_ops_schema_parity_and_invalid_op_details() {
 
 fn test_agent_diffusion_edit_stride_snap_and_error_detail_sanitize() {
 	// Non-aligned working image dims must snap to architecture spatial stride before edit().
-	sdxl_w, sdxl_h := resolve_agent_edit_dims(1000, 750, 'sdxl')
+	sdxl_w, sdxl_h := resolve_agent_edit_dims_capped(1000, 750, 'sdxl', 1536)
 	assert sdxl_w % 64 == 0
 	assert sdxl_h % 64 == 0
 	assert sdxl_w > 0 && sdxl_h > 0
-	flux_w, flux_h := resolve_agent_edit_dims(1000, 750, 'flux')
+	flux_w, flux_h := resolve_agent_edit_dims_capped(1000, 750, 'flux', 2048)
 	assert flux_w % 16 == 0
 	assert flux_h % 16 == 0
-	qwen_w, qwen_h := resolve_agent_edit_dims(501, 703, 'qwen_image')
+	qwen_w, qwen_h := resolve_agent_edit_dims_capped(501, 703, 'qwen_image', 2048)
 	assert qwen_w % 16 == 0
 	assert qwen_h % 16 == 0
 	// Unknown arch defaults conservatively to 64-px alignment.
-	unk_w, unk_h := resolve_agent_edit_dims(501, 703, '')
+	unk_w, unk_h := resolve_agent_edit_dims_capped(501, 703, '', 1536)
 	assert unk_w % 64 == 0
 	assert unk_h % 64 == 0
 

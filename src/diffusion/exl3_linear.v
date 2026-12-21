@@ -429,3 +429,43 @@ pub fn exl3_linear_forward_f16_gpu(desc &Exl3LinearDesc, x voidptr, trellis void
 		i32(rows), i32(k_dim), i32(n_dim), i32(desc.bits_per_weight), i32(desc.codebook_id),
 		stream)
 }
+
+// Reserve >= 2.5 GiB of free VRAM for activations, attention scratch, and other
+// resident components before caching a dequantized EXL3 BF16 weight matrix.
+const exl3_dequant_cache_min_free_vram_bytes = u64(2684354560)
+
+// exl3_dequant_cache_supported reports whether cuda.eg2_dequant_exl3_had_f32
+// supports folding suh/svh FWHT-128 into a dense [n_dim, k_dim] weight matrix
+// for this layer geometry and quantization configuration.
+fn exl3_dequant_cache_supported(bits int, codebook_id int, k_dim int, n_dim int) bool {
+	if k_dim <= 0 || n_dim <= 0 || (k_dim & 127) != 0 || (n_dim & 127) != 0 {
+		return false
+	}
+	if codebook_id < 0 || codebook_id > 2 {
+		return false
+	}
+	return bits in [2, 3, 4, 5, 6, 8]
+}
+
+// exl3_dequant_cache_key returns the collision-free cache key encoding the
+// exact device weight identity (trellis/suh/svh pointers, shape, bits, codebook).
+fn exl3_dequant_cache_key(trellis voidptr, suh voidptr, svh voidptr, k_dim int, n_dim int, bits int, codebook_id int) string {
+	return '__exl3_had_bf16__:${u64(trellis)}:${u64(suh)}:${u64(svh)}:${k_dim}:${n_dim}:${bits}:${codebook_id}'
+}
+
+// exl3_dequant_cache_can_fit verifies via checked integer arithmetic that
+// allocating both the transient FP32 dequant buffer and the persistent BF16
+// cached weight buffer keeps at least exl3_dequant_cache_min_free_vram_bytes free.
+fn exl3_dequant_cache_can_fit(free_vram_bytes u64, k_dim int, n_dim int) bool {
+	if k_dim <= 0 || n_dim <= 0 {
+		return false
+	}
+	elems := checked_mul_u64(u64(k_dim), u64(n_dim)) or { return false }
+	bf16_bytes := checked_mul_u64(elems, u64(2)) or { return false }
+	f32_bytes := checked_mul_u64(elems, u64(4)) or { return false }
+	transient_need := checked_add_u64(bf16_bytes, f32_bytes) or { return false }
+	required := checked_add_u64(transient_need, exl3_dequant_cache_min_free_vram_bytes) or {
+		return false
+	}
+	return free_vram_bytes >= required
+}

@@ -1160,7 +1160,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 							active_rt.clear_control_lora()
 							free_live_gpu_lora_temps(ctrl_flat, active_rt.stream)
 						}
-						active_rt.set_preview_callback(eng.preview_cb, if eng.preview_cb != unsafe { nil } { 1 } else { 0 })
+						active_rt.set_preview_callback(eng.preview_cb, if eng.preview_cb != unsafe { nil } { 4 } else { 0 })
 						active_rt.cancel_check = eng.cancel_check
 						active_rt.progress_cb = bridge_step_progress_cb(eng.progress_cb)
 						defer {

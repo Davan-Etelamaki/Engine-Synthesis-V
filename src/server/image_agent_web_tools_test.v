@@ -160,3 +160,54 @@ fn test_build_agent_upstream_request_json_ex_web_flags() {
 	assert on_json.contains('"name":"web_search"')
 	assert on_json.contains('"name":"web_fetch"')
 }
+
+fn test_resolve_agent_edit_dims_caps_oversized_and_preserves_aspect() {
+	// Oversized SD1.5 canvas downscales preserving aspect ratio and snapping to stride 64.
+	sd15_w, sd15_h := resolve_agent_edit_dims_capped(2048, 1536, 'sd15', 1024)
+	assert sd15_w == 1024
+	assert sd15_h == 768
+	assert sd15_w % 64 == 0
+	assert sd15_h % 64 == 0
+
+	// Smaller SD1.5 canvas is never upscaled.
+	small_w, small_h := resolve_agent_edit_dims_capped(512, 512, 'sd15', 1024)
+	assert small_w == 512
+	assert small_h == 512
+
+	// Qwen-Image at its 2048 cap remains unchanged.
+	qwen_eq_w, qwen_eq_h := resolve_agent_edit_dims_capped(2048, 2048, 'qwen_image_21', 2048)
+	assert qwen_eq_w == 2048
+	assert qwen_eq_h == 2048
+
+	// Oversized Qwen-Image canvas downscales preserving aspect ratio to 2048x1024.
+	qwen_big_w, qwen_big_h := resolve_agent_edit_dims_capped(4096, 2048, 'qwen_image_21', 2048)
+	assert qwen_big_w == 2048
+	assert qwen_big_h == 1024
+	assert qwen_big_w % 16 == 0
+	assert qwen_big_h % 16 == 0
+
+	// Non-positive max_side falls back conservatively to 1536.
+	def_w, def_h := resolve_agent_edit_dims_capped(3072, 1536, 'sdxl', 0)
+	assert def_w == 1536
+	assert def_h == 768
+	assert def_w % 64 == 0
+	assert def_h % 64 == 0
+
+	// 3-arg wrapper delegates with architecture max_side cap.
+	wrap_w, wrap_h := resolve_agent_edit_dims(2048, 1536, 'sd15')
+	assert wrap_w == 1024
+	assert wrap_h == 768
+}
+
+fn resolve_agent_edit_max_side(arch_name string) int {
+	return match arch_name.trim_space().to_lower() {
+		'sd15' { 1024 }
+		'sdxl' { 1536 }
+		'sd35', 'flux', 'flux1', 'flux2', 'flux3_klein', 'qwen_image', 'qwen_image_21', 'qwen_image_v1' { 2048 }
+		else { 1536 }
+	}
+}
+
+fn resolve_agent_edit_dims(w int, h int, arch_name string) (int, int) {
+	return resolve_agent_edit_dims_capped(w, h, arch_name, resolve_agent_edit_max_side(arch_name))
+}

@@ -206,31 +206,6 @@ fn qvae_pick_num_groups(c int) int {
 	return 1
 }
 
-fn qvae_upload_f32_as_bf16(vals []f32, stream cuda.Stream) !(voidptr, u64) {
-	if vals.len == 0 {
-		return error('gpu_qwen_vae: empty BF16 upload')
-	}
-	assert_all_finite_f32(vals, 'gpu_qwen_vae.h2d_bf16')!
-	mut bf16 := []u16{len: vals.len}
-	for i, v in vals {
-		bf16[i] = qvae_f32_to_bf16(v)
-	}
-	bytes := checked_mul_u64(u64(bf16.len), u64(2))!
-	dev_ptr := cuda.malloc_device(bytes)!
-	rc := cuda.memcpy_async(dev_ptr, unsafe { voidptr(bf16.data) }, bytes,
-		cuda.cuda_memcpy_host_to_device, stream)
-	if rc != 0 {
-		cuda.free_device(dev_ptr)
-		return error('gpu_qwen_vae: H2D BF16 upload failed rc=${rc}')
-	}
-	rc_sync := cuda.stream_synchronize(stream)
-	if rc_sync != 0 {
-		cuda.free_device(dev_ptr)
-		return error('gpu_qwen_vae: stream sync after H2D BF16 upload failed rc=${rc_sync}')
-	}
-	return dev_ptr, bytes
-}
-
 fn qvae_d2h_bf16_f32(dev_ptr voidptr, elems i64, stream cuda.Stream) ![]f32 {
 	f32_bytes := checked_mul_u64(u64(elems), u64(sizeof(f32)))!
 	d_f32 := cuda.malloc_device(f32_bytes)!
@@ -346,6 +321,96 @@ fn qvae_slice_5d_last_t_bf16(buf &GpuTensorBuf, c_out int, c_in int, kt int, kh 
 	}
 }
 
+fn qvae_to_bf16_cached(mut w GpuModelWeights, buf &GpuTensorBuf, stream cuda.Stream) !(voidptr, bool) {
+	if buf.dev_ptr == unsafe { nil } {
+		return error('gpu_qwen_vae: tensor ${buf.name} dev_ptr is nil')
+	}
+	dt := buf.dtype.trim_space().to_upper()
+	if dt == 'BF16' || dt == 'BFLOAT16' {
+		return buf.dev_ptr, false
+	}
+	elems := qvae_elem_count(buf)!
+	return gpu_weights_get_or_cache_bf16_buf(mut w, buf, false, u64(elems), buf.name,
+		stream)!, false
+}
+
+fn qvae_slice_5d_last_t_bf16_cached(mut w GpuModelWeights, buf &GpuTensorBuf, c_out int, c_in int, kt int, kh int, kw int, stream cuda.Stream) !(voidptr, bool) {
+	if kt == 1 {
+		return qvae_to_bf16_cached(mut w, buf, stream)
+	}
+	out_elems := checked_mul_u64(checked_mul_u64(u64(c_out), u64(c_in))!, checked_mul_u64(u64(kh),
+		u64(kw))!)!
+	out_bytes := checked_mul_u64(out_elems, u64(2))!
+	ckey := '${buf.name}#last_t'
+	if cached := w.bf16_cache[ckey] {
+		if cached.dev_ptr != unsafe { nil } && cached.bytes >= out_bytes {
+			return cached.dev_ptr, false
+		}
+	}
+	d_out, _ := qvae_slice_5d_last_t_bf16(buf, c_out, c_in, kt, kh, kw, stream)!
+	if w.fp8_stream == unsafe { nil } && stream != unsafe { nil } {
+		w.fp8_stream = stream
+	}
+	if old := w.bf16_cache[ckey] {
+		if old.dev_ptr != unsafe { nil } {
+			sync_stream_log(stream, 'gpu_qwen_vae.bf16_cache.grow_5d')
+			cuda.free_device(old.dev_ptr)
+			if w.total_vram_bytes >= old.bytes {
+				w.total_vram_bytes -= old.bytes
+			}
+		}
+	}
+	w.bf16_cache[ckey] = GpuTensorBuf{
+		name:    ckey
+		dev_ptr: d_out
+		bytes:   out_bytes
+		dtype:   'BF16'
+		shape:   [i64(c_out), i64(c_in), i64(kh), i64(kw)]
+	}
+	w.total_vram_bytes = checked_add_u64(w.total_vram_bytes, out_bytes) or { w.total_vram_bytes }
+	return d_out, false
+}
+
+fn qvae_resolve_conv_cached(mut w GpuModelWeights, base_key string, stream cuda.Stream) !QvaeConvView {
+	w_key := '${base_key}.weight'
+	w_buf := w.dense_tensors[w_key] or { return error('gpu_qwen_vae: missing ${w_key}') }
+	mut c_out, mut c_in, mut kh, mut kw := 0, 0, 0, 0
+	mut d_w := voidptr(unsafe { nil })
+	if w_buf.shape.len == 4 {
+		c_out, c_in, kh, kw = int(w_buf.shape[0]), int(w_buf.shape[1]), int(w_buf.shape[2]), int(w_buf.shape[3])
+		d_w, _ = qvae_to_bf16_cached(mut w, &w_buf, stream)!
+	} else if w_buf.shape.len == 5 {
+		c_out, c_in, kh, kw = int(w_buf.shape[0]), int(w_buf.shape[1]), int(w_buf.shape[3]), int(w_buf.shape[4])
+		kt := int(w_buf.shape[2])
+		if kt <= 0 || kh <= 0 || kw <= 0 {
+			return error('gpu_qwen_vae: invalid 5D shape ${w_buf.shape} for ${w_key}')
+		}
+		d_w, _ = qvae_slice_5d_last_t_bf16_cached(mut w, &w_buf, c_out, c_in, kt, kh, kw,
+			stream)!
+	} else {
+		return error('gpu_qwen_vae: conv ${w_key} must be 4D/5D, got ${w_buf.shape}')
+	}
+	if c_out <= 0 || c_in <= 0 || kh <= 0 || kw <= 0 {
+		return error('gpu_qwen_vae: non-positive conv dims for ${w_key}: ${w_buf.shape}')
+	}
+	mut d_bias := voidptr(unsafe { nil })
+	if b_buf := w.dense_tensors['${base_key}.bias'] {
+		if qvae_elem_count(&b_buf)! != i64(c_out) {
+			return error('gpu_qwen_vae: conv bias ${base_key}.bias len != ${c_out}')
+		}
+		d_bias, _ = qvae_to_bf16_cached(mut w, &b_buf, stream)!
+	}
+	return QvaeConvView{
+		weight: d_w
+		bias:   d_bias
+		c_out:  c_out
+		c_in:   c_in
+		kh:     kh
+		kw:     kw
+		stream: stream
+	}
+}
+
 fn qvae_resolve_conv(w &GpuModelWeights, base_key string, stream cuda.Stream) !QvaeConvView {
 	w_key := '${base_key}.weight'
 	w_buf := w.dense_tensors[w_key] or {
@@ -359,25 +424,30 @@ fn qvae_resolve_conv(w &GpuModelWeights, base_key string, stream cuda.Stream) !Q
 	mut free_w := false
 
 	if w_buf.shape.len == 4 {
-		c_out = int(w_buf.shape[0])
-		c_in = int(w_buf.shape[1])
-		kh = int(w_buf.shape[2])
-		kw = int(w_buf.shape[3])
-		ptr, mf := qvae_to_bf16_device(&w_buf, stream)!
-		d_w = ptr
-		free_w = mf
+		c_out, c_in, kh, kw = int(w_buf.shape[0]), int(w_buf.shape[1]), int(w_buf.shape[2]), int(w_buf.shape[3])
+		if cached := w.bf16_cache[w_key] {
+			d_w = cached.dev_ptr
+		}
+		if d_w == unsafe { nil } {
+			ptr, mf := qvae_to_bf16_device(&w_buf, stream)!
+			d_w = ptr
+			free_w = mf
+		}
 	} else if w_buf.shape.len == 5 {
-		c_out = int(w_buf.shape[0])
-		c_in = int(w_buf.shape[1])
+		c_out, c_in, kh, kw = int(w_buf.shape[0]), int(w_buf.shape[1]), int(w_buf.shape[3]), int(w_buf.shape[4])
 		kt := int(w_buf.shape[2])
-		kh = int(w_buf.shape[3])
-		kw = int(w_buf.shape[4])
 		if kt <= 0 || kh <= 0 || kw <= 0 {
 			return error('gpu_qwen_vae: invalid 5D conv kernel shape ${w_buf.shape} for ${w_key}')
 		}
-		ptr, mf := qvae_slice_5d_last_t_bf16(&w_buf, c_out, c_in, kt, kh, kw, stream)!
-		d_w = ptr
-		free_w = mf
+		ckey := if kt == 1 { w_key } else { '${w_key}#last_t' }
+		if cached := w.bf16_cache[ckey] {
+			d_w = cached.dev_ptr
+		}
+		if d_w == unsafe { nil } {
+			ptr, mf := qvae_slice_5d_last_t_bf16(&w_buf, c_out, c_in, kt, kh, kw, stream)!
+			d_w = ptr
+			free_w = mf
+		}
 	} else {
 		return error('gpu_qwen_vae: conv ${w_key} must be 4D or 5D, got shape ${w_buf.shape}')
 	}
@@ -420,11 +490,44 @@ fn qvae_resolve_conv(w &GpuModelWeights, base_key string, stream cuda.Stream) !Q
 	}
 }
 
+fn qvae_resolve_norm_cached(mut w GpuModelWeights, base_key string, expected_c int, cfg &QwenVaeConfig, stream cuda.Stream) !QvaeNormView {
+	if g_buf := w.dense_tensors['${base_key}.gamma'] {
+		if qvae_elem_count(&g_buf)! != i64(expected_c) {
+			return error('gpu_qwen_vae: norm ${base_key}.gamma elems != ${expected_c}')
+		}
+		gp, _ := qvae_to_bf16_cached(mut w, &g_buf, stream)!
+		return QvaeNormView{ gamma: gp, is_rms: true, num_group: 1, stream: stream }
+	}
+	if w_buf := w.dense_tensors['${base_key}.weight'] {
+		if qvae_elem_count(&w_buf)! != i64(expected_c) {
+			return error('gpu_qwen_vae: norm ${base_key}.weight elems != ${expected_c}')
+		}
+		gp, _ := qvae_to_bf16_cached(mut w, &w_buf, stream)!
+		if cfg.use_channel_rmsnorm {
+			return QvaeNormView{ gamma: gp, is_rms: true, num_group: 1, stream: stream }
+		}
+		mut bp := voidptr(unsafe { nil })
+		if b_buf := w.dense_tensors['${base_key}.bias'] {
+			if qvae_elem_count(&b_buf)! != i64(expected_c) {
+				return error('gpu_qwen_vae: norm ${base_key}.bias elems != ${expected_c}')
+			}
+			bp, _ = qvae_to_bf16_cached(mut w, &b_buf, stream)!
+		}
+		return QvaeNormView{ gamma: gp, beta: bp, num_group: qvae_pick_num_groups(expected_c), stream: stream }
+	}
+	return error('gpu_qwen_vae: missing required norm tensor ${base_key}.gamma or ${base_key}.weight')
+}
+
 fn qvae_resolve_norm(w &GpuModelWeights, base_key string, expected_c int, cfg &QwenVaeConfig, stream cuda.Stream) !QvaeNormView {
 	if g_buf := w.dense_tensors['${base_key}.gamma'] {
 		elems := qvae_elem_count(&g_buf)!
 		if elems != i64(expected_c) {
 			return error('gpu_qwen_vae: norm ${base_key}.gamma elems ${elems} != ${expected_c}')
+		}
+		if cached := w.bf16_cache['${base_key}.gamma'] {
+			if cached.dev_ptr != unsafe { nil } {
+				return QvaeNormView{ gamma: cached.dev_ptr, is_rms: true, num_group: 1, stream: stream }
+			}
 		}
 		gp, gm := qvae_to_bf16_device(&g_buf, stream)!
 		return QvaeNormView{
@@ -497,16 +600,11 @@ fn qvae_apply_norm(d_in voidptr, d_out voidptr, norm &QvaeNormView, c int, h int
 	}
 }
 
-fn qvae_run_conv_into(w &GpuModelWeights, base_key string, d_in voidptr, c_in int, h_in int, w_in int, stride_h int, stride_w int, mut slot QvaeBufSlot, stream cuda.Stream) !(voidptr, int, int, int) {
-	conv := qvae_resolve_conv(w, base_key, stream)!
-	defer {
-		conv.free()
-	}
+fn qvae_exec_conv_into(conv &QvaeConvView, base_key string, d_in voidptr, c_in int, h_in int, w_in int, stride_h int, stride_w int, mut slot QvaeBufSlot, stream cuda.Stream) !(voidptr, int, int, int) {
 	if conv.c_in != c_in {
 		return error('gpu_qwen_vae: conv ${base_key} c_in mismatch: got ${conv.c_in}, expected ${c_in}')
 	}
-	pad_h := conv.kh / 2
-	pad_w := conv.kw / 2
+	pad_h, pad_w := conv.kh / 2, conv.kw / 2
 	h_out := (h_in + 2 * pad_h - conv.kh) / stride_h + 1
 	w_out := (w_in + 2 * pad_w - conv.kw) / stride_w + 1
 	if h_out <= 0 || w_out <= 0 {
@@ -521,16 +619,25 @@ fn qvae_run_conv_into(w &GpuModelWeights, base_key string, d_in voidptr, c_in in
 	return d_out, conv.c_out, h_out, w_out
 }
 
-fn qvae_run_conv_alloc(w &GpuModelWeights, base_key string, d_in voidptr, c_in int, h_in int, w_in int, stride_h int, stride_w int, stream cuda.Stream) !(voidptr, int, int, int) {
+fn qvae_run_conv_into(w &GpuModelWeights, base_key string, d_in voidptr, c_in int, h_in int, w_in int, stride_h int, stride_w int, mut slot QvaeBufSlot, stream cuda.Stream) !(voidptr, int, int, int) {
 	conv := qvae_resolve_conv(w, base_key, stream)!
-	defer {
-		conv.free()
-	}
+	defer { conv.free() }
+	return qvae_exec_conv_into(&conv, base_key, d_in, c_in, h_in, w_in, stride_h, stride_w,
+		mut slot, stream)
+}
+
+fn qvae_run_conv_into_cached(mut w GpuModelWeights, base_key string, d_in voidptr, c_in int, h_in int, w_in int, stride_h int, stride_w int, mut slot QvaeBufSlot, stream cuda.Stream) !(voidptr, int, int, int) {
+	conv := qvae_resolve_conv_cached(mut w, base_key, stream)!
+	return qvae_exec_conv_into(&conv, base_key, d_in, c_in, h_in, w_in, stride_h, stride_w,
+		mut slot, stream)
+}
+
+fn qvae_run_conv_alloc(mut w GpuModelWeights, base_key string, d_in voidptr, c_in int, h_in int, w_in int, stride_h int, stride_w int, stream cuda.Stream) !(voidptr, int, int, int) {
+	conv := qvae_resolve_conv_cached(mut w, base_key, stream)!
 	if conv.c_in != c_in {
 		return error('gpu_qwen_vae: conv ${base_key} c_in mismatch: got ${conv.c_in}, expected ${c_in}')
 	}
-	pad_h := conv.kh / 2
-	pad_w := conv.kw / 2
+	pad_h, pad_w := conv.kh / 2, conv.kw / 2
 	h_out := (h_in + 2 * pad_h - conv.kh) / stride_h + 1
 	w_out := (w_in + 2 * pad_w - conv.kw) / stride_w + 1
 	if h_out <= 0 || w_out <= 0 {
@@ -547,11 +654,8 @@ fn qvae_run_conv_alloc(w &GpuModelWeights, base_key string, d_in voidptr, c_in i
 	return d_out, conv.c_out, h_out, w_out
 }
 
-fn qvae_run_downsample_asym_pad_into(w &GpuModelWeights, base_key string, d_in voidptr, c_in int, h_in int, w_in int, mut pad_slot QvaeBufSlot, mut out_slot QvaeBufSlot, stream cuda.Stream) !(voidptr, int, int, int) {
-	conv := qvae_resolve_conv(w, base_key, stream)!
-	defer {
-		conv.free()
-	}
+fn qvae_run_downsample_asym_pad_into(mut w GpuModelWeights, base_key string, d_in voidptr, c_in int, h_in int, w_in int, mut pad_slot QvaeBufSlot, mut out_slot QvaeBufSlot, stream cuda.Stream) !(voidptr, int, int, int) {
+	conv := qvae_resolve_conv_cached(mut w, base_key, stream)!
 	if conv.c_in != c_in {
 		return error('gpu_qwen_vae: conv ${base_key} c_in mismatch: got ${conv.c_in}, expected ${c_in}')
 	}
@@ -642,14 +746,11 @@ fn qvae_finish_stage_res_shortcut(d_x_copy voidptr, d_out voidptr, stage_in_c in
 	qvae_check_rc(rc, 'diff_qwen21_res_shortcut_bf16(stage=${stage_idx},mode=${mode})')!
 }
 
-fn qvae_maybe_apply_time_conv_residual(w &GpuModelWeights, base_key string, d_x voidptr, c int, h int, wd int, mut sc QvaeScratch, stream cuda.Stream) ! {
+fn qvae_maybe_apply_time_conv_residual(mut w GpuModelWeights, base_key string, d_x voidptr, c int, h int, wd int, mut sc QvaeScratch, stream cuda.Stream) ! {
 	if '${base_key}.weight' !in w.dense_tensors {
 		return
 	}
-	tc := qvae_resolve_conv(w, base_key, stream)!
-	defer {
-		tc.free()
-	}
+	tc := qvae_resolve_conv_cached(mut w, base_key, stream)!
 	// In 3D causal video VAEs, temporal upsampling time_conv maps C->2C and is
 	// skipped for single-image T=1 inference; 2D residual time_conv maps C->C.
 	if tc.c_in != c || tc.c_out != c {
@@ -671,34 +772,28 @@ fn qvae_maybe_apply_time_conv_residual(w &GpuModelWeights, base_key string, d_x 
 	qvae_check_rc(rc, 'time_conv residual add ${base_key}')!
 }
 
-fn qvae_run_resblock(w &GpuModelWeights, prefix string, d_in voidptr, c_in int, h int, wd int, cfg &QwenVaeConfig, d_nonfinite &int, mut sc QvaeScratch, out_slot int, stream cuda.Stream) !int {
+fn qvae_run_resblock(mut w GpuModelWeights, prefix string, d_in voidptr, c_in int, h int, wd int, cfg &QwenVaeConfig, d_nonfinite &int, mut sc QvaeScratch, out_slot int, stream cuda.Stream) !int {
 	eps := f32(cfg.eps)
 	hw := h * wd
 	in_bytes := checked_mul_u64(checked_mul_u64(u64(c_in), u64(hw))!, u64(2))!
 
-	norm1 := qvae_resolve_norm(w, '${prefix}.norm1', c_in, cfg, stream)!
-	defer {
-		norm1.free()
-	}
+	norm1 := qvae_resolve_norm_cached(mut w, '${prefix}.norm1', c_in, cfg, stream)!
 	d_n1 := sc.n1.ensure(in_bytes)!
 	qvae_apply_norm(d_in, d_n1, &norm1, c_in, h, wd, eps, true, d_nonfinite, stream)!
 
-	d_c1, c_out, h1, w1 := qvae_run_conv_into(w, '${prefix}.conv1', d_n1, c_in, h, wd,
-		1, 1, mut sc.c1, stream)!
+	d_c1, c_out, h1, w1 := qvae_run_conv_into_cached(mut w, '${prefix}.conv1', d_n1, c_in,
+		h, wd, 1, 1, mut sc.c1, stream)!
 	if h1 != h || w1 != wd {
 		return error('gpu_qwen_vae: resblock ${prefix}.conv1 changed spatial dims (${h}x${wd} -> ${h1}x${w1})')
 	}
 
 	out_bytes := checked_mul_u64(checked_mul_u64(u64(c_out), u64(hw))!, u64(2))!
-	norm2 := qvae_resolve_norm(w, '${prefix}.norm2', c_out, cfg, stream)!
-	defer {
-		norm2.free()
-	}
+	norm2 := qvae_resolve_norm_cached(mut w, '${prefix}.norm2', c_out, cfg, stream)!
 	d_n2 := sc.n2.ensure(out_bytes)!
 	qvae_apply_norm(d_c1, d_n2, &norm2, c_out, h, wd, eps, true, d_nonfinite, stream)!
 
-	d_c2, c2_out, h2, w2 := qvae_run_conv_into(w, '${prefix}.conv2', d_n2, c_out, h, wd,
-		1, 1, mut sc.c2, stream)!
+	d_c2, c2_out, h2, w2 := qvae_run_conv_into_cached(mut w, '${prefix}.conv2', d_n2, c_out,
+		h, wd, 1, 1, mut sc.c2, stream)!
 	if c2_out != c_out || h2 != h || w2 != wd {
 		return error('gpu_qwen_vae: resblock ${prefix}.conv2 shape mismatch (${c2_out},${h2},${w2}) != (${c_out},${h},${wd})')
 	}
@@ -712,8 +807,8 @@ fn qvae_run_resblock(w &GpuModelWeights, prefix string, d_in voidptr, c_in int, 
 		''
 	}
 	if short_key.len > 0 {
-		d_skip, sc_out, sh, sw := qvae_run_conv_into(w, short_key, d_in, c_in, h, wd, 1,
-			1, mut sc.skip, stream)!
+		d_skip, sc_out, sh, sw := qvae_run_conv_into_cached(mut w, short_key, d_in, c_in, h,
+			wd, 1, 1, mut sc.skip, stream)!
 		if sc_out != c_out || sh != h || sw != wd {
 			return error('gpu_qwen_vae: resblock shortcut ${short_key} shape mismatch')
 		}
@@ -727,18 +822,18 @@ fn qvae_run_resblock(w &GpuModelWeights, prefix string, d_in voidptr, c_in int, 
 		qvae_check_rc(rc, 'resblock residual add ${prefix}')!
 	}
 
-	qvae_maybe_apply_time_conv_residual(w, '${prefix}.time_conv', d_out, c_out, h, wd,
+	qvae_maybe_apply_time_conv_residual(mut w, '${prefix}.time_conv', d_out, c_out, h, wd,
 		mut sc, stream)!
 	return c_out
 }
 
-fn qvae_run_mid_block(w &GpuModelWeights, prefix string, cur_slot int, c int, h int, wd int, cfg &QwenVaeConfig, d_nonfinite &int, mut sc QvaeScratch, stream cuda.Stream) !(int, int) {
+fn qvae_run_mid_block(mut w GpuModelWeights, prefix string, cur_slot int, c int, h int, wd int, cfg &QwenVaeConfig, d_nonfinite &int, mut sc QvaeScratch, stream cuda.Stream) !(int, int) {
 	mut slot := cur_slot
 	mut cur_c := c
 
 	if '${prefix}.resnets.0.conv1.weight' in w.dense_tensors {
 		next_slot := 1 - slot
-		next_c := qvae_run_resblock(w, '${prefix}.resnets.0', sc.slot_ptr(slot), cur_c, h,
+		next_c := qvae_run_resblock(mut w, '${prefix}.resnets.0', sc.slot_ptr(slot), cur_c, h,
 			wd, cfg, d_nonfinite, mut sc, next_slot, stream)!
 		slot = next_slot
 		cur_c = next_c
@@ -747,7 +842,7 @@ fn qvae_run_mid_block(w &GpuModelWeights, prefix string, cur_slot int, c int, h 
 	if '${prefix}.attentions.0.norm.gamma' in w.dense_tensors
 		|| '${prefix}.attentions.0.norm.weight' in w.dense_tensors {
 		next_slot := 1 - slot
-		qvae_run_mid_attn(w, '${prefix}.attentions.0', sc.slot_ptr(slot), cur_c, h, wd, cfg,
+		qvae_run_mid_attn(&w, '${prefix}.attentions.0', sc.slot_ptr(slot), cur_c, h, wd, cfg,
 			d_nonfinite, mut sc, next_slot, stream)!
 		slot = next_slot
 	}
@@ -755,7 +850,7 @@ fn qvae_run_mid_block(w &GpuModelWeights, prefix string, cur_slot int, c int, h 
 	mut ri := 1
 	for '${prefix}.resnets.${ri}.conv1.weight' in w.dense_tensors {
 		next_slot := 1 - slot
-		next_c := qvae_run_resblock(w, '${prefix}.resnets.${ri}', sc.slot_ptr(slot), cur_c,
+		next_c := qvae_run_resblock(mut w, '${prefix}.resnets.${ri}', sc.slot_ptr(slot), cur_c,
 			h, wd, cfg, d_nonfinite, mut sc, next_slot, stream)!
 		slot = next_slot
 		cur_c = next_c
@@ -851,17 +946,13 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 	if 'post_quant_conv.weight' in vae_weights.dense_tensors {
 		next_slot := 1 - cur_slot
 		if next_slot == 0 {
-			_, nc, nh, nw := qvae_run_conv_into(&vae_weights, 'post_quant_conv',
+			_, nc, nh, nw := qvae_run_conv_into_cached(mut vae_weights, 'post_quant_conv',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.ping, stream)!
-			cur_c = nc
-			cur_h = nh
-			cur_w = nw
+			cur_c, cur_h, cur_w = nc, nh, nw
 		} else {
-			_, nc, nh, nw := qvae_run_conv_into(&vae_weights, 'post_quant_conv',
+			_, nc, nh, nw := qvae_run_conv_into_cached(mut vae_weights, 'post_quant_conv',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.pong, stream)!
-			cur_c = nc
-			cur_h = nh
-			cur_w = nw
+			cur_c, cur_h, cur_w = nc, nh, nw
 		}
 		cur_slot = next_slot
 	}
@@ -869,22 +960,18 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 	{
 		next_slot := 1 - cur_slot
 		if next_slot == 0 {
-			_, cin_c, cin_h, cin_w := qvae_run_conv_into(&vae_weights, 'decoder.conv_in',
+			_, cin_c, cin_h, cin_w := qvae_run_conv_into_cached(mut vae_weights, 'decoder.conv_in',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.ping, stream)!
-			cur_c = cin_c
-			cur_h = cin_h
-			cur_w = cin_w
+			cur_c, cur_h, cur_w = cin_c, cin_h, cin_w
 		} else {
-			_, cin_c, cin_h, cin_w := qvae_run_conv_into(&vae_weights, 'decoder.conv_in',
+			_, cin_c, cin_h, cin_w := qvae_run_conv_into_cached(mut vae_weights, 'decoder.conv_in',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.pong, stream)!
-			cur_c = cin_c
-			cur_h = cin_h
-			cur_w = cin_w
+			cur_c, cur_h, cur_w = cin_c, cin_h, cin_w
 		}
 		cur_slot = next_slot
 	}
 
-	cur_slot, cur_c = qvae_run_mid_block(&vae_weights, 'decoder.mid_block', cur_slot, cur_c,
+	cur_slot, cur_c = qvae_run_mid_block(mut vae_weights, 'decoder.mid_block', cur_slot, cur_c,
 		cur_h, cur_w, cfg, d_nonfinite, mut sc, stream)!
 
 	if 'decoder.up_blocks.0.resnets.0.conv1.weight' !in vae_weights.dense_tensors {
@@ -907,7 +994,7 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 		mut ri := 0
 		for '${ubase}.resnets.${ri}.conv1.weight' in vae_weights.dense_tensors {
 			next_slot := 1 - cur_slot
-			next_c := qvae_run_resblock(&vae_weights, '${ubase}.resnets.${ri}',
+			next_c := qvae_run_resblock(mut vae_weights, '${ubase}.resnets.${ri}',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, cfg, d_nonfinite, mut sc,
 				next_slot, stream) or {
 				if d_x_copy != unsafe { nil } {
@@ -965,7 +1052,7 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 			cur_w = up_w
 			conv_slot := 1 - cur_slot
 			if conv_slot == 0 {
-				_, nc, nh, nw := qvae_run_conv_into(&vae_weights, up_conv_key,
+				_, nc, nh, nw := qvae_run_conv_into_cached(mut vae_weights, up_conv_key,
 					sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.ping, stream) or {
 					if d_x_copy != unsafe { nil } {
 						sync_stream_log(stream, 'gpu_qwen_vae.dec_up_conv_err')
@@ -973,11 +1060,9 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 					}
 					return err
 				}
-				cur_c = nc
-				cur_h = nh
-				cur_w = nw
+				cur_c, cur_h, cur_w = nc, nh, nw
 			} else {
-				_, nc, nh, nw := qvae_run_conv_into(&vae_weights, up_conv_key,
+				_, nc, nh, nw := qvae_run_conv_into_cached(mut vae_weights, up_conv_key,
 					sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.pong, stream) or {
 					if d_x_copy != unsafe { nil } {
 						sync_stream_log(stream, 'gpu_qwen_vae.dec_up_conv_err')
@@ -985,9 +1070,7 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 					}
 					return err
 				}
-				cur_c = nc
-				cur_h = nh
-				cur_w = nw
+				cur_c, cur_h, cur_w = nc, nh, nw
 			}
 			cur_slot = conv_slot
 		}
@@ -1006,10 +1089,8 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 		return error('gpu_qwen_vae_decode: upsampled spatial dims ${cur_h}x${cur_w} != expected ${expected_h}x${expected_w} (lat=${lat_h}x${lat_w}, scale=${cfg.scale_factor_spatial})')
 	}
 
-	norm_out := qvae_resolve_norm(&vae_weights, 'decoder.norm_out', cur_c, cfg, stream)!
-	defer {
-		norm_out.free()
-	}
+	norm_out := qvae_resolve_norm_cached(mut vae_weights, 'decoder.norm_out', cur_c, cfg,
+		stream)!
 	cur_bytes := checked_mul_u64(checked_mul_u64(u64(cur_c), checked_mul_u64(u64(cur_h),
 		u64(cur_w))!)!, u64(2))!
 	sc.n1.stream = stream
@@ -1017,7 +1098,7 @@ fn gpu_qwen_vae_decode_nchw_device(mut vae_weights GpuModelWeights, cfg &QwenVae
 	qvae_apply_norm(sc.slot_ptr(cur_slot), d_norm_out, &norm_out, cur_c, cur_h, cur_w, eps,
 		true, d_nonfinite, stream)!
 
-	d_final, c_out, h_out, w_out := qvae_run_conv_alloc(&vae_weights, 'decoder.conv_out',
+	d_final, c_out, h_out, w_out := qvae_run_conv_alloc(mut vae_weights, 'decoder.conv_out',
 		d_norm_out, cur_c, cur_h, cur_w, 1, 1, stream)!
 	check_finite_bf16_accum(d_final, i64(c_out) * i64(h_out) * i64(w_out), d_nonfinite,
 		stream)!
@@ -1061,6 +1142,14 @@ fn gpu_qwen_vae_decode(mut vae_weights GpuModelWeights, cfg &QwenVaeConfig, d_la
 	mut acc := []f32{len: c_out * h_out * w_out}
 	mut wsum := []f32{len: h_out * w_out}
 
+	patch_elems := checked_mul_u64(u64(z_dim), checked_mul_u64(u64(lth), u64(ltw))!)!
+	patch_bytes := checked_mul_u64(patch_elems, u64(2))!
+	d_patch := cuda.malloc_device(patch_bytes)!
+	defer {
+		sync_stream_log(stream, 'gpu_qwen_vae_decode.d_patch')
+		cuda.free_device(d_patch)
+	}
+	mut patch_bf16 := []u16{len: int(patch_elems)}
 	for yi, ly0 in ys {
 		ov_top_l, ov_bot_l := tile_overlaps_for_index(yi, ys, lth)
 		ov_top := ov_top_l * sf
@@ -1070,13 +1159,15 @@ fn gpu_qwen_vae_decode(mut vae_weights GpuModelWeights, cfg &QwenVaeConfig, d_la
 			ov_left := ov_left_l * sf
 			ov_right := ov_right_l * sf
 			z_patch := crop_nchw(lat_f32, z_dim, lat_h, lat_w, ly0, lx0, lth, ltw)
-			d_patch, _ := qvae_upload_f32_as_bf16(z_patch, stream)!
-			d_tile, tc, pth, ptw := gpu_qwen_vae_decode_nchw_device(mut vae_weights, cfg,
-				d_patch, lth, ltw, d_nonfinite, stream) or {
-				cuda.free_device(d_patch)
-				return err
+			assert_all_finite_f32(z_patch, 'gpu_qwen_vae.h2d_bf16')!
+			for pi, pv in z_patch {
+				patch_bf16[pi] = qvae_f32_to_bf16(pv)
 			}
-			cuda.free_device(d_patch)
+			qvae_check_rc(cuda.memcpy_async(d_patch, unsafe { voidptr(patch_bf16.data) },
+				patch_bytes, cuda.cuda_memcpy_host_to_device, stream), 'tile H2D')!
+			qvae_check_rc(cuda.stream_synchronize(stream), 'tile H2D sync')!
+			d_tile, tc, pth, ptw := gpu_qwen_vae_decode_nchw_device(mut vae_weights, cfg,
+				d_patch, lth, ltw, d_nonfinite, stream)!
 			tile_f32 := qvae_d2h_bf16_f32(d_tile, i64(tc) * i64(pth) * i64(ptw), stream) or {
 				cuda.free_device(d_tile)
 				return err
@@ -1163,17 +1254,13 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 	{
 		next_slot := 1 - cur_slot
 		if next_slot == 0 {
-			_, cin_c, cin_h, cin_w := qvae_run_conv_into(&vae_weights, 'encoder.conv_in',
+			_, cin_c, cin_h, cin_w := qvae_run_conv_into_cached(mut vae_weights, 'encoder.conv_in',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.ping, stream)!
-			cur_c = cin_c
-			cur_h = cin_h
-			cur_w = cin_w
+			cur_c, cur_h, cur_w = cin_c, cin_h, cin_w
 		} else {
-			_, cin_c, cin_h, cin_w := qvae_run_conv_into(&vae_weights, 'encoder.conv_in',
+			_, cin_c, cin_h, cin_w := qvae_run_conv_into_cached(mut vae_weights, 'encoder.conv_in',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.pong, stream)!
-			cur_c = cin_c
-			cur_h = cin_h
-			cur_w = cin_w
+			cur_c, cur_h, cur_w = cin_c, cin_h, cin_w
 		}
 		cur_slot = next_slot
 	}
@@ -1198,7 +1285,7 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 		mut ri := 0
 		for '${dbase}.resnets.${ri}.conv1.weight' in vae_weights.dense_tensors {
 			next_slot := 1 - cur_slot
-			next_c := qvae_run_resblock(&vae_weights, '${dbase}.resnets.${ri}',
+			next_c := qvae_run_resblock(mut vae_weights, '${dbase}.resnets.${ri}',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, cfg, d_nonfinite, mut sc,
 				next_slot, stream) or {
 				if d_x_copy != unsafe { nil } {
@@ -1216,7 +1303,7 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 			use_asym_pad := ds_conv_key.contains('.resample.')
 			if next_slot == 0 {
 				_, nc, nh, nw := if use_asym_pad {
-					qvae_run_downsample_asym_pad_into(&vae_weights, ds_conv_key,
+					qvae_run_downsample_asym_pad_into(mut vae_weights, ds_conv_key,
 						sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, mut sc.c1, mut sc.ping,
 						stream) or {
 						if d_x_copy != unsafe { nil } {
@@ -1226,7 +1313,7 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 						return err
 					}
 				} else {
-					qvae_run_conv_into(&vae_weights, ds_conv_key, sc.slot_ptr(cur_slot),
+					qvae_run_conv_into_cached(mut vae_weights, ds_conv_key, sc.slot_ptr(cur_slot),
 						cur_c, cur_h, cur_w, 2, 2, mut sc.ping, stream) or {
 						if d_x_copy != unsafe { nil } {
 							sync_stream_log(stream, 'gpu_qwen_vae.enc_ds_err')
@@ -1235,12 +1322,10 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 						return err
 					}
 				}
-				cur_c = nc
-				cur_h = nh
-				cur_w = nw
+				cur_c, cur_h, cur_w = nc, nh, nw
 			} else {
 				_, nc, nh, nw := if use_asym_pad {
-					qvae_run_downsample_asym_pad_into(&vae_weights, ds_conv_key,
+					qvae_run_downsample_asym_pad_into(mut vae_weights, ds_conv_key,
 						sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, mut sc.c1, mut sc.pong,
 						stream) or {
 						if d_x_copy != unsafe { nil } {
@@ -1250,7 +1335,7 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 						return err
 					}
 				} else {
-					qvae_run_conv_into(&vae_weights, ds_conv_key, sc.slot_ptr(cur_slot),
+					qvae_run_conv_into_cached(mut vae_weights, ds_conv_key, sc.slot_ptr(cur_slot),
 						cur_c, cur_h, cur_w, 2, 2, mut sc.pong, stream) or {
 						if d_x_copy != unsafe { nil } {
 							sync_stream_log(stream, 'gpu_qwen_vae.enc_ds_err')
@@ -1259,9 +1344,7 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 						return err
 					}
 				}
-				cur_c = nc
-				cur_h = nh
-				cur_w = nw
+				cur_c, cur_h, cur_w = nc, nh, nw
 			}
 			cur_slot = next_slot
 		}
@@ -1280,13 +1363,11 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 		return error('gpu_qwen_vae_encode: downsampled spatial dims ${cur_h}x${cur_w} != expected ${expected_lat_h}x${expected_lat_w} (img=${img.height}x${img.width}, scale=${cfg.scale_factor_spatial})')
 	}
 
-	cur_slot, cur_c = qvae_run_mid_block(&vae_weights, 'encoder.mid_block', cur_slot, cur_c,
+	cur_slot, cur_c = qvae_run_mid_block(mut vae_weights, 'encoder.mid_block', cur_slot, cur_c,
 		cur_h, cur_w, cfg, d_nonfinite, mut sc, stream)!
 
-	norm_out := qvae_resolve_norm(&vae_weights, 'encoder.norm_out', cur_c, cfg, stream)!
-	defer {
-		norm_out.free()
-	}
+	norm_out := qvae_resolve_norm_cached(mut vae_weights, 'encoder.norm_out', cur_c, cfg,
+		stream)!
 	cur_bytes := checked_mul_u64(checked_mul_u64(u64(cur_c), checked_mul_u64(u64(cur_h),
 		u64(cur_w))!)!, u64(2))!
 	sc.n1.stream = stream
@@ -1297,17 +1378,13 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 	{
 		next_slot := 1 - cur_slot
 		if next_slot == 0 {
-			_, cout_c, cout_h, cout_w := qvae_run_conv_into(&vae_weights, 'encoder.conv_out',
+			_, cout_c, cout_h, cout_w := qvae_run_conv_into_cached(mut vae_weights, 'encoder.conv_out',
 				d_norm_out, cur_c, cur_h, cur_w, 1, 1, mut sc.ping, stream)!
-			cur_c = cout_c
-			cur_h = cout_h
-			cur_w = cout_w
+			cur_c, cur_h, cur_w = cout_c, cout_h, cout_w
 		} else {
-			_, cout_c, cout_h, cout_w := qvae_run_conv_into(&vae_weights, 'encoder.conv_out',
+			_, cout_c, cout_h, cout_w := qvae_run_conv_into_cached(mut vae_weights, 'encoder.conv_out',
 				d_norm_out, cur_c, cur_h, cur_w, 1, 1, mut sc.pong, stream)!
-			cur_c = cout_c
-			cur_h = cout_h
-			cur_w = cout_w
+			cur_c, cur_h, cur_w = cout_c, cout_h, cout_w
 		}
 		cur_slot = next_slot
 	}
@@ -1315,17 +1392,13 @@ fn gpu_qwen_vae_encode_device(mut vae_weights GpuModelWeights, cfg &QwenVaeConfi
 	if 'quant_conv.weight' in vae_weights.dense_tensors {
 		next_slot := 1 - cur_slot
 		if next_slot == 0 {
-			_, qc, qh, qw := qvae_run_conv_into(&vae_weights, 'quant_conv',
+			_, qc, qh, qw := qvae_run_conv_into_cached(mut vae_weights, 'quant_conv',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.ping, stream)!
-			cur_c = qc
-			cur_h = qh
-			cur_w = qw
+			cur_c, cur_h, cur_w = qc, qh, qw
 		} else {
-			_, qc, qh, qw := qvae_run_conv_into(&vae_weights, 'quant_conv',
+			_, qc, qh, qw := qvae_run_conv_into_cached(mut vae_weights, 'quant_conv',
 				sc.slot_ptr(cur_slot), cur_c, cur_h, cur_w, 1, 1, mut sc.pong, stream)!
-			cur_c = qc
-			cur_h = qh
-			cur_w = qw
+			cur_c, cur_h, cur_w = qc, qh, qw
 		}
 		cur_slot = next_slot
 	}

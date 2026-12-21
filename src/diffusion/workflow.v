@@ -40,7 +40,7 @@ pub:
 	cache_thresh         f32
 	cache_order          int
 	cache_interval       int
-	attn_backend         AttentionBackend = .fa2
+	attn_backend         AttentionBackend = .fa3_bf16
 	use_hadamard         bool
 	quant_mode           string
 	variation_seed       i64 = -1
