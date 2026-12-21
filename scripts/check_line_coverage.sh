@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check_line_coverage.sh — Measure real executed line coverage via gcc --coverage + gcov.
 # Compiles kernels/cpu/es_image_ops_cpu.c with instrumentation into an isolated temp directory,
-# links it into src/diffusion/image_ops_exec_test.v, runs the test binary, and reports exact
+# links it across all image-ops CPU test suites, merges per-run .gcda files, and reports exact
 # executed/executable line counts, percentage, and top uncovered line ranges.
 # Zero temporary .gcno/.gcda/.gcov files are left inside the repository.
 set -euo pipefail
@@ -19,10 +19,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 TARGET_REL="kernels/cpu/es_image_ops_cpu.c"
-TEST_REL="src/diffusion/image_ops_exec_test.v"
+TEST_RELS=(
+    "src/diffusion/image_ops_exec_test.v"
+    "src/server/image_ops_test.v"
+    "src/diffusion/image_compositing_test.v"
+    "src/diffusion/image_mask_test.v"
+    "src/diffusion/image_context_crop_test.v"
+)
 TARGET_BASE="$(basename "${TARGET_REL}" .c)"
 TARGET_FILE="${REPO_ROOT}/${TARGET_REL}"
-TEST_FILE="${REPO_ROOT}/${TEST_REL}"
 TOP_RANGES=15
 MIN_PCT=""
 SELF_TEST=0
@@ -76,12 +81,17 @@ if [[ "${SELF_TEST}" -eq 1 ]]; then
     exit 0
 fi
 
-for cmd in gcc gcov v awk; do
+for cmd in gcc gcov gcov-tool v awk; do
     command -v "${cmd}" >/dev/null 2>&1 || { echo "FATAL: required tool not found: ${cmd}" >&2; exit 1; }
 done
 
 [[ -f "${TARGET_FILE}" ]] || { echo "FATAL: target source not found: ${TARGET_FILE}" >&2; exit 1; }
-[[ -f "${TEST_FILE}" ]] || { echo "FATAL: test file not found: ${TEST_FILE}" >&2; exit 1; }
+TEST_FILES=()
+for rel in "${TEST_RELS[@]}"; do
+    tf="${REPO_ROOT}/${rel}"
+    [[ -f "${tf}" ]] || { echo "FATAL: test file not found: ${tf}" >&2; exit 1; }
+    TEST_FILES+=("${tf}")
+done
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/es_line_cov.XXXXXX")"
 COV_WRAP="${TMP_DIR}/gcc_cov_wrap.sh"
@@ -90,58 +100,105 @@ GCNO_FILE="${TMP_DIR}/${TARGET_BASE}.gcno"
 GCDA_FILE="${TMP_DIR}/${TARGET_BASE}.gcda"
 GCOV_OUT="${TMP_DIR}/gcov_stdout.txt"
 
+# Pre-compile the instrumented object once so parallel test builds never race on OBJ_FILE/GCNO_FILE.
+# Omit -fprofile-dir so the default .gcda path is OBJ_FILE's directory, redirected cleanly via GCOV_PREFIX.
+gcc -O0 -fprofile-arcs -ftest-coverage \
+    "-I${REPO_ROOT}/kernels/include" "-I${REPO_ROOT}/kernels/cpu" \
+    -c "${TARGET_FILE}" -o "${OBJ_FILE}"
+[[ -f "${GCNO_FILE}" ]] || { echo "FATAL: missing .gcno artifact: ${GCNO_FILE}" >&2; exit 1; }
+
 cat > "${COV_WRAP}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-cov_dir="${TMP_DIR}"
 target_file="${TARGET_FILE}"
 obj_file="${OBJ_FILE}"
-inc_args=("-I${REPO_ROOT}/kernels/include" "-I${REPO_ROOT}/kernels/cpu")
-prev=""
-for a in "\$@"; do
-    if [[ "\${prev}" == "-I" ]]; then
-        inc_args+=("-I" "\${a}")
-    elif [[ "\${a}" == -I* ]]; then
-        inc_args+=("\${a}")
-    fi
-    prev="\${a}"
-done
 has_target=0
 args=()
 for a in "\$@"; do
     if [[ "\${a}" == "\${target_file}" || "\${a}" == *"/${TARGET_BASE}.c" ]]; then
         has_target=1
-        if [[ ! -f "\${obj_file}" ]]; then
-            gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-dir="\${cov_dir}" \\
-                "\${inc_args[@]}" -c "\${a}" -o "\${obj_file}"
-        fi
         args+=("-x" "none" "\${obj_file}")
     else
         args+=("\${a}")
     fi
 done
 if [[ "\${has_target}" -eq 1 ]]; then
+    if [[ -n "\${ES_COV_LINK_FLAG:-}" ]]; then
+        : > "\${ES_COV_LINK_FLAG}"
+    fi
     exec gcc "\${args[@]}" -lgcov
 fi
 exec gcc "\${args[@]}"
 EOF
 chmod +x "${COV_WRAP}"
 
-# Run v test using the wrapper so only TARGET_FILE is instrumented and artifacts stay in TMP_DIR.
-VTMP="${TMP_DIR}/vtmp" v -cc "${COV_WRAP}" test "${TEST_FILE}" > "${TMP_DIR}/vtest.log" 2>&1 || {
-    cat "${TMP_DIR}/vtest.log" >&2
-    echo "FATAL: coverage test run failed" >&2
-    exit 1
-}
+# Run all image-ops CPU tests in parallel, each writing its .gcda into an isolated GCOV_PREFIX dir.
+declare -a PIDS=()
+declare -a RUN_DIRS=()
+for i in "${!TEST_FILES[@]}"; do
+    run_dir="${TMP_DIR}/run_${i}"
+    mkdir -p "${run_dir}" "${run_dir}/vtmp"
+    RUN_DIRS+=("${run_dir}")
+    (
+        (
+            cd "${REPO_ROOT}"
+            ES_COV_LINK_FLAG="${run_dir}/.linked" \
+            GCOV_PREFIX="${run_dir}" \
+            GCOV_PREFIX_STRIP=0 \
+            VTMP="${run_dir}/vtmp" \
+            v -enable-globals -path "src:@vlib:@vmodules" -cc "${COV_WRAP}" test -timeout 30 "${TEST_RELS[${i}]}" > "${run_dir}/vtest.log" 2>&1
+        )
+    ) &
+    PIDS+=("$!")
+done
 
-[[ -f "${GCNO_FILE}" ]] || { echo "FATAL: missing .gcno artifact: ${GCNO_FILE}" >&2; exit 1; }
-GCDA_FOUND="$(find "${TMP_DIR}" -name "*${TARGET_BASE}.gcda" -print -quit)"
-[[ -n "${GCDA_FOUND}" && -f "${GCDA_FOUND}" ]] || {
-    echo "FATAL: missing .gcda artifact under ${TMP_DIR}" >&2
+FAIL_COUNT=0
+LINKED_RELS=()
+for i in "${!PIDS[@]}"; do
+    if ! wait "${PIDS[${i}]}"; then
+        echo "FATAL: coverage test run failed: ${TEST_RELS[${i}]}" >&2
+        cat "${RUN_DIRS[${i}]}/vtest.log" >&2
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+    elif [[ -f "${RUN_DIRS[${i}]}/.linked" ]]; then
+        LINKED_RELS+=("${TEST_RELS[${i}]}")
+    fi
+done
+if [[ "${FAIL_COUNT}" -ne 0 ]]; then
     exit 1
-}
-if [[ "${GCDA_FOUND}" != "${GCDA_FILE}" ]]; then
-    mv -f "${GCDA_FOUND}" "${GCDA_FILE}"
+fi
+
+GCDA_LIST=()
+for i in "${!RUN_DIRS[@]}"; do
+    found="$(find "${RUN_DIRS[${i}]}" -name "${TARGET_BASE}.gcda" -print -quit)"
+    if [[ -n "${found}" && -f "${found}" ]]; then
+        GCDA_LIST+=("${found}")
+    fi
+done
+if [[ "${#GCDA_LIST[@]}" -eq 0 ]]; then
+    echo "FATAL: missing .gcda artifacts across all test runs under ${TMP_DIR}" >&2
+    exit 1
+fi
+
+# Merge per-test .gcda profiles into a single GCDA_FILE via gcov-tool.
+if [[ "${#GCDA_LIST[@]}" -eq 1 ]]; then
+    mv -f "${GCDA_LIST[0]}" "${GCDA_FILE}"
+else
+    acc_dir="${TMP_DIR}/merge_0"
+    mkdir -p "${acc_dir}"
+    cp -f "${GCDA_LIST[0]}" "${acc_dir}/${TARGET_BASE}.gcda"
+    for ((i = 1; i < ${#GCDA_LIST[@]}; i++)); do
+        next_in="${TMP_DIR}/merge_in_${i}"
+        next_out="${TMP_DIR}/merge_${i}"
+        mkdir -p "${next_in}" "${next_out}"
+        cp -f "${GCDA_LIST[${i}]}" "${next_in}/${TARGET_BASE}.gcda"
+        gcov-tool merge "${acc_dir}" "${next_in}" -o "${next_out}" > "${TMP_DIR}/merge_${i}.log" 2>&1 || {
+            cat "${TMP_DIR}/merge_${i}.log" >&2
+            echo "FATAL: gcov-tool merge failed on ${GCDA_LIST[${i}]}" >&2
+            exit 1
+        }
+        acc_dir="${next_out}"
+    done
+    mv -f "${acc_dir}/${TARGET_BASE}.gcda" "${GCDA_FILE}"
 fi
 
 (
@@ -156,15 +213,85 @@ GCOV_FILE="${TMP_DIR}/${TARGET_BASE}.c.gcov"
     exit 1
 }
 
-# Compute exact executed vs total executable lines and top uncovered line ranges from .gcov.
-COV_REPORT="$(awk -v target="${TARGET_REL}" -v test_rel="${TEST_REL}" -v top_n="${TOP_RANGES}" '
+TESTS_SUMMARY="$(IFS=,; echo "${TEST_RELS[*]}")"
+LINKED_SUMMARY="$(IFS=,; echo "${LINKED_RELS[*]}")"
+
+# Build a line -> enclosing C function name table from TARGET_FILE, then compute exact coverage.
+FUNC_MAP="${TMP_DIR}/func_map.txt"
+awk '
     BEGIN {
+        brace = 0
+        cur_fn = "<file-scope>"
+        pending_fn = ""
+        pending_line = 0
+    }
+    {
+        line = $0
+        # Capture top-level C function name right before its opening brace.
+        if (brace == 0) {
+            stripped = line
+            sub(/\/\/.*$/, "", stripped)
+            if (stripped ~ /^[[:alpha:]_].*\(/ && stripped !~ /;[[:space:]]*$/) {
+                head = stripped
+                sub(/\(.*$/, "", head)
+                sub(/[[:space:]*]+$/, "", head)
+                n = split(head, parts, /[[:space:]*]+/)
+                cand = parts[n]
+                if (cand ~ /^[[:alpha:]_][[:alnum:]_]*$/ && cand != "if" && cand != "for" && cand != "while" && cand != "switch" && cand != "sizeof" && cand != "typedef" && cand != "struct") {
+                    pending_fn = cand
+                    pending_line = NR
+                }
+            }
+            if (index(stripped, "{") > 0 && pending_fn != "" && (NR - pending_line) <= 12) {
+                cur_fn = pending_fn
+                pending_fn = ""
+                printf "%d\t%s\n", NR, cur_fn
+            }
+        }
+        # Track brace depth roughly (ignoring comments/strings).
+        s = line
+        sub(/\/\/.*$/, "", s)
+        gsub(/"([^"\\]|\\.)*"/, "", s)
+        gsub(/'\''([^'\''\\]|\\.)*'\''/, "", s)
+        ob = gsub(/\{/, "{", s)
+        cb = gsub(/\}/, "}", s)
+        brace += ob - cb
+        if (brace <= 0) {
+            brace = 0
+        }
+    }
+' "${TARGET_FILE}" > "${FUNC_MAP}"
+
+# Compute exact executed vs total executable lines and top uncovered line ranges from .gcov.
+COV_REPORT="$(awk -v target="${TARGET_REL}" -v test_rel="${TESTS_SUMMARY}" -v linked_rel="${LINKED_SUMMARY}" -v top_n="${TOP_RANGES}" -v func_map="${FUNC_MAP}" '
+    BEGIN {
+        n_fn = 0
+        while ((getline fl < func_map) > 0) {
+            tab = index(fl, "\t")
+            if (tab > 0) {
+                n_fn++
+                fn_start[n_fn] = substr(fl, 1, tab - 1) + 0
+                fn_name[n_fn] = substr(fl, tab + 1)
+            }
+        }
+        close(func_map)
         exec_lines = 0
         total_lines = 0
         in_range = 0
         r_start = 0
         r_end = 0
         n_ranges = 0
+    }
+    function lookup_fn(lno,    k, res) {
+        res = "<unknown>"
+        for (k = 1; k <= n_fn; k++) {
+            if (fn_start[k] <= lno) {
+                res = fn_name[k]
+            } else {
+                break
+            }
+        }
+        return res
     }
     {
         # Format: <count>:<lineno>:<source>
@@ -218,7 +345,8 @@ COV_REPORT="$(awk -v target="${TARGET_REL}" -v test_rel="${TEST_REL}" -v top_n="
             rl[n_ranges] = r_end - r_start + 1
         }
         pct = (total_lines > 0) ? (100.0 * exec_lines / total_lines) : 0.0
-        printf "LINE_COVERAGE target=%s test=%s\n", target, test_rel
+        printf "LINE_COVERAGE target=%s tests=%s\n", target, test_rel
+        printf "LINKED_TESTS: %s\n", linked_rel
         printf "EXECUTED_LINES: %d\n", exec_lines
         printf "TOTAL_EXECUTABLE_LINES: %d\n", total_lines
         printf "UNCOVERED_LINES: %d\n", (total_lines - exec_lines)
@@ -244,10 +372,11 @@ COV_REPORT="$(awk -v target="${TARGET_REL}" -v test_rel="${TEST_REL}" -v top_n="
         limit = (top_n < n_ranges) ? top_n : n_ranges
         printf "TOP_UNCOVERED_RANGES (top %d of %d):\n", limit, n_ranges
         for (i = 1; i <= limit; i++) {
+            fn = lookup_fn(rs[i])
             if (rs[i] == re[i]) {
-                printf "  L%d (1 line)\n", rs[i]
+                printf "  L%d (1 line) [%s]\n", rs[i], fn
             } else {
-                printf "  L%d-L%d (%d lines)\n", rs[i], re[i], rl[i]
+                printf "  L%d-L%d (%d lines) [%s]\n", rs[i], re[i], rl[i], fn
             }
         }
     }

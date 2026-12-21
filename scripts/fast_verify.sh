@@ -559,7 +559,7 @@ run_verify() {
         local t_lc0 t_lc1
         line_cov_ran=1
         t_lc0="$(now_ms)"
-        if bash "${line_cov_script}" --min-pct 16.0; then
+        if bash "${line_cov_script}" --min-pct 92.5; then
             line_cov_rc=0
         else
             line_cov_rc=$?

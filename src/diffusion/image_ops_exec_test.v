@@ -657,3 +657,178 @@ fn test_comp_ops_behavioral_and_mask_respect() {
 		}
 	}
 }
+
+fn test_sel_modify_border_ring_mask() {
+	w := 32
+	h := 32
+	src := make_rgba_solid(w, h, 128, 128, 128, 255)
+	mut sel := []u8{len: w * h, init: u8(0)}
+	for y := 8; y < 24; y++ {
+		for x := 8; x < 24; x++ {
+			sel[y * w + x] = 255
+		}
+	}
+	res := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:      src
+		selection: sel
+		width:     w
+		height:    h
+		ops:       [
+			ImageOpItem{
+				op:     'sel.modify'
+				mode:   'border'
+				params: { 'radius': 2.0 }
+			},
+		]
+	})
+	assert res.ok && res.applied_count == 1, res.error_reason
+	assert res.selection_active
+	assert res.selection.len == w * h
+	// Far interior and far exterior of the [8..24) square must be 0.
+	assert res.selection[16 * w + 16] == 0
+	assert res.selection[0] == 0
+	assert res.selection[31 * w + 31] == 0
+	// Border ring spanning ±2 px around the edge must be selected (255).
+	assert res.selection[16 * w + 7] == 255
+	assert res.selection[16 * w + 8] == 255
+	assert res.selection[16 * w + 23] == 255
+	assert res.selection[16 * w + 24] == 255
+	// Outer dilated square [6..26)^2 = 400 minus inner eroded square [10..22)^2 = 144 -> 256 px border ring.
+	assert ops_count_selected(res.selection) == 256
+}
+
+fn test_tone_modes_and_mask_respect() {
+	w := 32
+	h := 16
+	mut src := []u8{len: w * h * 4}
+	mut mask := []u8{len: w * h, init: u8(0)}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 4
+			src[off] = u8(20 + x * 7)
+			src[off + 1] = u8(30 + y * 13)
+			src[off + 2] = u8(220 - x * 6)
+			src[off + 3] = 255
+			if x < 16 {
+				mask[y * w + x] = 255
+			}
+		}
+	}
+
+	cases := [
+		ImageOpItem{
+			op:            'tone.balance'
+			use_selection: true
+			params:        {
+				'shadows_r':    0.6
+				'midtones_g':   -0.5
+				'highlights_b': 0.5
+			}
+		},
+		ImageOpItem{
+			op:            'tone.hsl'
+			use_selection: true
+			params:        { 'vibrance': 0.7 }
+		},
+		ImageOpItem{
+			op:            'tone.colorize'
+			use_selection: true
+			params:        { 'hue': 210.0, 'saturation': 0.6, 'lightness': 0.05 }
+		},
+		ImageOpItem{
+			op:            'tone.quantize'
+			use_selection: true
+			params:        { 'levels': 4.0 }
+		},
+		ImageOpItem{
+			op:            'tone.white_balance'
+			use_selection: true
+			params:        { 'temperature': 0.4, 'tint': -0.25 }
+		},
+		ImageOpItem{
+			op:            'tone.shadow_highlight'
+			use_selection: true
+			params:        { 'shadows': 0.5, 'highlights': -0.4 }
+		},
+	]
+	for item in cases {
+		res := execute_image_ops_batch(ImageOpBatchRequest{
+			rgba:      src
+			selection: mask
+			width:     w
+			height:    h
+			ops:       [item]
+		})
+		assert res.ok && res.applied_count == 1, '${item.op}: ${res.error_reason}'
+		in_diffs := ops_pixel_diff_count(src, res.rgba, w, h, 0, 16)
+		out_diffs := ops_pixel_diff_count(src, res.rgba, w, h, 16, w)
+		assert in_diffs > 0, '${item.op}: expected masked pixels to change'
+		assert out_diffs == 0, '${item.op}: expected unmasked pixels preserved verbatim, got ${out_diffs} diffs'
+		if item.op == 'tone.quantize' {
+			// Levels=4 produces only {0, 85, 170, 255} on masked pixels.
+			for y := 0; y < h; y++ {
+				for x := 0; x < 16; x++ {
+					off := (y * w + x) * 4
+					for c := 0; c < 3; c++ {
+						v := res.rgba[off + c]
+						assert v == 0 || v == 85 || v == 170 || v == 255, 'unexpected quantized value ${v}'
+					}
+				}
+			}
+		}
+	}
+}
+
+fn test_blur_sharpen_mask_respect() {
+	w := 32
+	h := 32
+	mut src := []u8{len: w * h * 4}
+	mut mask := []u8{len: w * h, init: u8(0)}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 4
+			edge := if ((x / 4) + (y / 4)) % 2 == 0 { u8(220) } else { u8(35) }
+			src[off] = edge
+			src[off + 1] = u8(clamp_u8_val(f64(edge) * 0.7 + f64(x * 2)))
+			src[off + 2] = u8(clamp_u8_val(f64(255 - edge) * 0.8))
+			src[off + 3] = 255
+			if x < 16 {
+				mask[y * w + x] = 255
+			}
+		}
+	}
+	cases := [
+		ImageOpItem{
+			op:            'fx.sharpen'
+			use_selection: true
+			params:        { 'radius': 2.0, 'amount': 1.5, 'threshold': 0.0 }
+		},
+		ImageOpItem{
+			op:            'fx.blur'
+			mode:          'motion'
+			use_selection: true
+			params:        { 'radius': 3.0, 'angle_deg': 25.0 }
+		},
+		ImageOpItem{
+			op:            'fx.blur'
+			mode:          'surface'
+			use_selection: true
+			params:        { 'radius': 2.0, 'threshold': 30.0 }
+		},
+	]
+	for item in cases {
+		res := execute_image_ops_batch(ImageOpBatchRequest{
+			rgba:      src
+			selection: mask
+			width:     w
+			height:    h
+			ops:       [item]
+		})
+		label := '${item.op}:${item.mode}'
+		assert res.ok && res.applied_count == 1, '${label}: ${res.error_reason}'
+		in_diffs := ops_pixel_diff_count(src, res.rgba, w, h, 0, 16)
+		out_diffs := ops_pixel_diff_count(src, res.rgba, w, h, 16, w)
+		assert in_diffs > 0, '${label}: expected masked pixels to change'
+		assert out_diffs == 0, '${label}: expected unmasked pixels preserved verbatim, got ${out_diffs} diffs'
+	}
+}
