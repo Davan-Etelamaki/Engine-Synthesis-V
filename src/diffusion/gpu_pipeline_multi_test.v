@@ -664,16 +664,23 @@ fn test_multi_normalize_control_maps_rgb() {
 	}
 
 	// 2. Live production aspect ratio (968x1536x4 -> 512x512) yields 64x64 after ControlNet stem strides.
+	// Fill 2x2 corner blocks so half-pixel-center 3x vertical downsampling (1536->512,
+	// fy(0)=1.0, fy(511)=1534.0) samples solidly inside each corner patch.
 	mut rgba_prod := []u8{len: 968 * 1536 * 4}
-	rgba_prod[0] = 25
-	rgba_prod[1] = 130
-	rgba_prod[2] = 240
-	rgba_prod[3] = 12
-	last_p := (968 * 1536 - 1) * 4
-	rgba_prod[last_p] = 210
-	rgba_prod[last_p + 1] = 60
-	rgba_prod[last_p + 2] = 15
-	rgba_prod[last_p + 3] = 0
+	for dy := 0; dy < 2; dy++ {
+		for dx := 0; dx < 2; dx++ {
+			tl := (dy * 968 + dx) * 4
+			rgba_prod[tl] = 25
+			rgba_prod[tl + 1] = 130
+			rgba_prod[tl + 2] = 240
+			rgba_prod[tl + 3] = 12
+			br := ((1535 - dy) * 968 + (967 - dx)) * 4
+			rgba_prod[br] = 210
+			rgba_prod[br + 1] = 60
+			rgba_prod[br + 2] = 15
+			rgba_prod[br + 3] = 0
+		}
+	}
 	src_prod := DecodedPixels{
 		pixels:   rgba_prod
 		width:    968

@@ -3,6 +3,9 @@
 // resize_pixels_for_edit_mode, prepare_edit_init_px, resize_control_maps_to, mask_resize_with_mode.
 module diffusion
 
+import media
+import os
+
 fn make_striped_pixels(w int, h int, ch int) DecodedPixels {
 	mut pixels := []u8{len: w * h * ch}
 	for y := 0; y < h; y++ {
@@ -348,4 +351,80 @@ fn test_arch_pixel_stride_and_edit_dim_snapping() {
 	assert aligned_plan.stages[0].width == 640 && aligned_plan.stages[0].height == 384
 	assert aligned_plan.stages[1].width == 704 && aligned_plan.stages[1].height == 512
 	assert aligned_plan.stages[2].width == 0 && aligned_plan.stages[2].height == 0
+}
+
+fn test_shared_component_id_swap_with_distinct_and_identical_fingerprints() {
+	tmp_root := os.join_path(os.temp_dir(), 'es_shared_comp_id_${os.getpid()}')
+	os.rmdir_all(tmp_root) or {}
+	defer {
+		os.rmdir_all(tmp_root) or {}
+	}
+	model_a := os.join_path(tmp_root, 'sdxl_a')
+	model_b := os.join_path(tmp_root, 'sdxl_b')
+	model_c := os.join_path(tmp_root, 'sdxl_c')
+	for d in [model_a, model_b, model_c] {
+		os.mkdir_all(os.join_path(d, 'text_encoder'))!
+		os.mkdir_all(os.join_path(d, 'vae'))!
+	}
+	os.write_file(os.join_path(model_a, 'text_encoder', 'config.json'), '{"id":"te_a"}')!
+	os.write_file(os.join_path(model_a, 'vae', 'config.json'), '{"id":"vae_a"}')!
+	os.write_file(os.join_path(model_b, 'text_encoder', 'config.json'), '{"id":"te_b"}')!
+	os.write_file(os.join_path(model_b, 'vae', 'config.json'), '{"id":"vae_b"}')!
+	// model_c shares identical text_encoder and vae config.json bytes/size with model_a.
+	os.write_file(os.join_path(model_c, 'text_encoder', 'config.json'), '{"id":"te_a"}')!
+	os.write_file(os.join_path(model_c, 'vae', 'config.json'), '{"id":"vae_a"}')!
+
+	specs_a := build_model_component_specs('sdxl_a', model_a, '', .sdxl, 1000)
+	specs_b := build_model_component_specs('sdxl_b', model_b, '', .sdxl, 1000)
+	specs_c := build_model_component_specs('sdxl_c', model_c, '', .sdxl, 1000)
+
+	// Distinct fingerprints/sizes produce distinct component IDs.
+	assert specs_a[0].id != specs_b[0].id
+	assert specs_a[1].id != specs_b[1].id
+	assert specs_a[0].id.starts_with('te_sdxl_shared_')
+	assert specs_a[1].id.starts_with('vae_sdxl_shared_')
+
+	// Identical fingerprints and sizes produce identical component IDs.
+	assert specs_a[0].id == specs_c[0].id
+	assert specs_a[1].id == specs_c[1].id
+	assert specs_a[2].id != specs_c[2].id
+
+	mut mgr := media.new_residency_manager(0, 0, 0)
+	mut loaded := map[string]int{}
+	mut load_count := []int{len: 1}
+	on_load := fn [mut loaded, mut load_count] (s media.ComponentSpec) ! {
+		loaded[s.id] = (loaded[s.id] or { 0 }) + 1
+		load_count[0]++
+	}
+	on_evict := fn (id string, role media.ComponentRole, sz u64) {}
+
+	leases_a := mgr.swap_model(specs_a, on_load, on_evict)!
+	assert leases_a.len == 3
+	// Swap to model_b with distinct TE/VAE while model_a's leases are still held.
+	leases_b := mgr.swap_model(specs_b, on_load, on_evict)!
+	assert leases_b.len == 3
+	assert leases_b[0].id != leases_a[0].id
+	assert leases_b[1].id != leases_a[1].id
+	loaded_after_b := load_count[0]
+	assert loaded_after_b == 6
+
+	// Swap to model_c sharing model_a's TE/VAE: must reuse both hot without reloading.
+	leases_c := mgr.swap_model(specs_c, on_load, on_evict)!
+	assert leases_c.len == 3
+	assert leases_c[0].id == leases_a[0].id
+	assert leases_c[1].id == leases_a[1].id
+	assert load_count[0] == loaded_after_b + 1
+	assert (loaded['bb_sdxl_c'] or { 0 }) == 1
+	assert (loaded[specs_a[0].id] or { 0 }) == 1
+	assert (loaded[specs_a[1].id] or { 0 }) == 1
+
+	for l in leases_c {
+		mgr.release(l)!
+	}
+	for l in leases_b {
+		mgr.release(l)!
+	}
+	for l in leases_a {
+		mgr.release(l)!
+	}
 }

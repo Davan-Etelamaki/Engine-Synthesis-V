@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S):
+# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U):
 #   L. stride64_upsample_align: SD1.5/SDXL stride_px=64 + edit snap + maybe_crop_upsample_*
 #   M. ui_hydration_clear_mask_and_svg_sanitizer: refresh hydration, Clear AI Edits, mask_b64, SVG XSS/SSRF/XXE sanitizer
 #   N. sd15_clip_skip_openpose_seg_and_ref_helpers: SD1.5 clip_skip FLN, OpenPose/SegFormer, multi-ref helpers
@@ -8,6 +8,8 @@
 #   Q. no_cpu_neural_preproc_lockfree_catalog_and_interrupt_wiring: GPU preproc CUDA dispatch, lock-free catalog, cancel/interrupt wiring
 #   R. vlm_editor_ops_schema_and_admin_nocache: Required minimal schema editor_ops/skip_diffusion, LIVE LAYER STACK rules + example, /admin no-cache
 #   S. l0_ref_flatten_svg_and_sel_ops: L0/layer_base ref aliases, case-insensitive layer lookup, op.target/points normalization, SVG op allowlist+sanitize, has_sel_editor_ops guards
+#   T. no_agent_owned_service_tasks: Rule 45 policy in AGENTS.md + orchestrator-review.md, detached setsid+nohup+</dev/null launch enforcement, promote_prod.sh disown
+#   U. verify_target_and_no_remote_deploy_in_repo: Rule 46 policy in AGENTS.md + orchestrator-review.md, zero committed remote deploy scripts combining ssh/scp/rsync with systemctl restart/stop
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -316,12 +318,15 @@ check_truncated_json_repair_and_compact_retry() {
         echo "FAIL [truncated_json_repair_and_compact_retry] image_prompt_assist.v must invoke repair_truncated_llm_json_object() or try_repair_prompt_assist_responses()" >&2
         failed=1
     fi
+    pc="$(strip_c_comments "${plan}")"
     retry_blk="$(awk '/strict_retry/{f=1} f{print; if(++n>20) exit 0}' <<< "${sc}")"
     if [[ -z "${retry_blk}" ]] || ! grep -qiE 'minified|single-line|single line' <<< "${retry_blk}"; then
-        echo "FAIL [truncated_json_repair_and_compact_retry] image_prompt_assist.v strict_retry must instruct minified single-line JSON" >&2
+        retry_blk="$(awk '/if[[:space:]]+rev\.strict_retry/{f=1} f{print; if(++n>10) exit 0}' <<< "${pc}")"
+    fi
+    if [[ -z "${retry_blk}" ]] || ! grep -qiE 'minified|single-line|single line' <<< "${retry_blk}"; then
+        echo "FAIL [truncated_json_repair_and_compact_retry] strict_retry (in image_prompt_assist.v or image_prompt_assist_plan.v) must instruct minified single-line JSON" >&2
         failed=1
     fi
-    pc="$(strip_c_comments "${plan}")"
     rules_fn="$(extract_fn_body "prompt_assist_edit_rules" <<< "${pc}" || true)"
     if [[ -z "${rules_fn}" ]]; then
         rules_fn="${pc}"
@@ -571,6 +576,117 @@ check_l0_ref_flatten_svg_and_sel_ops() {
     echo "PASS [l0_ref_flatten_svg_and_sel_ops]"
 }
 
+check_no_agent_owned_service_tasks() {
+    local repo="$1" fails=0
+    local agents_f="${repo}/AGENTS.md"
+    local review_f="${repo}/.agents/rules/orchestrator-review.md"
+    local promote_f="${repo}/scripts/promote_prod.sh"
+
+    if [[ ! -f "${agents_f}" ]] || ! grep -qF 'NO-AGENT-OWNED-SERVICE-TASKS' "${agents_f}"; then
+        echo "  [T] AGENTS.md missing NO-AGENT-OWNED-SERVICE-TASKS (Rule 45)" >&2
+        fails=$((fails + 1))
+    fi
+    if [[ ! -f "${review_f}" ]] || ! grep -qF 'NO-AGENT-OWNED-SERVICE-TASKS' "${review_f}"; then
+        echo "  [T] .agents/rules/orchestrator-review.md missing NO-AGENT-OWNED-SERVICE-TASKS" >&2
+        fails=$((fails + 1))
+    fi
+    if [[ -f "${promote_f}" ]]; then
+        local le_body=""
+        le_body="$(awk '
+            /^launch_engine[ \t]*\(\)/ { in_fn = 1 }
+            in_fn { print; if (/^\}/) { in_fn = 0 } }
+        ' "${promote_f}")"
+        if ! grep -qF 'setsid nohup' <<< "${le_body}" || ! grep -qF '</dev/null' <<< "${le_body}" || ! grep -qF 'disown' <<< "${le_body}"; then
+            echo "  [T] scripts/promote_prod.sh launch_engine() must use setsid nohup, </dev/null, and disown" >&2
+            fails=$((fails + 1))
+        fi
+    fi
+
+    if [[ -d "${repo}/scripts" ]]; then
+        local sh_file="" bad_lines=""
+        while IFS= read -r sh_file; do
+            [[ -n "${sh_file}" ]] || continue
+            case "${sh_file}" in
+                "${repo}/scripts/gates/"*|"${repo}/scripts/check_"*) continue ;;
+            esac
+            bad_lines="$(awk -v rel="${sh_file#"${repo}/"}" '
+                {
+                    raw = $0
+                    sub(/\r$/, "", raw)
+                    trimmed = raw
+                    sub(/^[ \t]+/, "", trimmed)
+                    if (trimmed == "" || trimmed ~ /^#/) next
+                    if (trimmed !~ /(bin\/engine-synthesis|weight-keeper)([^A-Za-z0-9_.-]|$)/) next
+                    # Skip non-launch references (assignments, case patterns, help heredocs, text/file ops, make targets)
+                    if (trimmed ~ /^--[a-z0-9-]+([ \t]|$)/) next
+                    if (trimmed ~ /^["\047*].*\)[ \t]*(:[ \t]*;;|;;)/) next
+                    if (trimmed ~ /^(local[ \t]+|export[ \t]+|[A-Z_][A-Z0-9_]*=|echo[ \t]+|printf[ \t]+|cat[ \t]+|grep[ \t]+|awk[ \t]+|sed[ \t]+|sha256sum[ \t]+|cp[ \t]+|mv[ \t]+|chmod[ \t]+|find[ \t]+|test[ \t]+|\[|rm[ \t]+|pgrep[ \t]+|ps[ \t]+|objdump[ \t]+|readlink[ \t]+|make[ \t]+|assert_|usage|.*--help)/) next
+                    if (trimmed ~ /^[a-z_][a-z0-9_]*="\$\((sha256sum|md5sum|objdump|readlink|basename|dirname|stat|file|ls)[ \t]+/) next
+                    if (trimmed ~ /-[a-zA-Z]*[ \t]+.*(engine-synthesis|weight-keeper)\.(log|pid|sock|tmp)/) next
+                    if (trimmed ~ /(engine-synthesis|weight-keeper)\.(log|pid|sock|tmp)/ && trimmed !~ /\/bin\/engine-synthesis/) next
+                    if (trimmed ~ /"(engine-synthesis|weight-keeper)"/ && trimmed ~ /==|!=/) next
+                    # Require full session detachment on any direct launcher line
+                    has_setsid = (trimmed ~ /(^|[ \t;|&])setsid([ \t]+|$)/)
+                    has_nohup = (trimmed ~ /(^|[ \t;|&])nohup([ \t]+|$)/)
+                    has_stdin_null = (trimmed ~ /<\/dev\/null/)
+                    has_bg = (trimmed ~ /&[ \t]*$/)
+                    if (!(has_setsid && has_nohup && has_stdin_null && has_bg)) {
+                        printf "  [T] non-detached service launch in %s:%d: %s\n", rel, FNR, trimmed
+                    }
+                }
+            ' "${sh_file}")"
+            if [[ -n "${bad_lines}" ]]; then
+                printf '%s\n' "${bad_lines}" >&2
+                fails=$((fails + 1))
+            fi
+        done < <(find "${repo}/scripts" -type f -name '*.sh' | sort)
+    fi
+
+    if [[ "${fails}" -gt 0 ]]; then
+        echo "FAIL [no_agent_owned_service_tasks]: ${fails} violation(s)" >&2
+        return 1
+    fi
+    echo "PASS [no_agent_owned_service_tasks]"
+}
+
+# Gate U: verify_target_and_no_remote_deploy_in_repo
+check_verify_target_and_no_remote_deploy_in_repo() {
+    local repo="$1" fails=0
+    local agents_f="${repo}/AGENTS.md"
+    local review_f="${repo}/.agents/rules/orchestrator-review.md"
+
+    if [[ ! -f "${agents_f}" ]] || ! grep -qF 'VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK' "${agents_f}"; then
+        echo "  [U] AGENTS.md missing VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK (Rule 46)" >&2
+        fails=$((fails + 1))
+    fi
+    if [[ ! -f "${review_f}" ]] || ! grep -qF 'VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK' "${review_f}"; then
+        echo "  [U] .agents/rules/orchestrator-review.md missing VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK" >&2
+        fails=$((fails + 1))
+    fi
+
+    if [[ -d "${repo}/scripts" ]]; then
+        local sh_file="" code=""
+        while IFS= read -r sh_file; do
+            [[ -n "${sh_file}" ]] || continue
+            case "${sh_file}" in
+                "${repo}/scripts/gates/"*|"${repo}/scripts/check_"*|"${repo}/scripts/bench/"*) continue ;;
+            esac
+            code="$(awk '{ sub(/\r$/, ""); if ($0 ~ /^[ \t]*#/) next; print }' "${sh_file}")"
+            if grep -qE '(^|[^A-Za-z0-9_])(ssh|scp|rsync)([^A-Za-z0-9_]|$)' <<< "${code}" \
+                && grep -qE 'systemctl[[:space:]]+(restart|stop)([^A-Za-z0-9_]|$)' <<< "${code}"; then
+                echo "  [U] committed remote deploy script forbidden in ${sh_file#"${repo}/"}" >&2
+                fails=$((fails + 1))
+            fi
+        done < <(find "${repo}/scripts" -type f -name '*.sh' | sort)
+    fi
+
+    if [[ "${fails}" -gt 0 ]]; then
+        echo "FAIL [verify_target_and_no_remote_deploy_in_repo]: ${fails} violation(s)" >&2
+        return 1
+    fi
+    echo "PASS [verify_target_and_no_remote_deploy_in_repo]"
+}
+
 run_all() {
     local repo="$1" rc=0
     [[ -d "${repo}" ]] || { echo "FATAL: repo not found: ${repo}" >&2; return 2; }
@@ -582,6 +698,8 @@ run_all() {
     check_no_cpu_neural_preproc_lockfree_catalog_and_interrupt_wiring "${repo}" || rc=1
     check_vlm_editor_ops_schema_and_admin_nocache "${repo}" || rc=1
     check_l0_ref_flatten_svg_and_sel_ops "${repo}" || rc=1
+    check_no_agent_owned_service_tasks "${repo}" || rc=1
+    check_verify_target_and_no_remote_deploy_in_repo "${repo}" || rc=1
     return "${rc}"
 }
 
@@ -756,8 +874,23 @@ EOF
 - TRUNCATED-JSON-REPAIR-AND-LAYER-PARITY (Rule 39)
 - ZERO-SERIAL-ORCHESTRATOR-BLOCKING (Rule 40)
 - FULL-TEST-AND-CROSS-SURFACE-COVERAGE-ENFORCED (Rule 41)
+- NO-AGENT-OWNED-SERVICE-TASKS (Rule 45)
+- VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK (Rule 46)
 EOF
+    mkdir -p "${d}/.agents/rules"
+    printf -- '- NO-AGENT-OWNED-SERVICE-TASKS\n- VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK\n' > "${d}/.agents/rules/orchestrator-review.md"
     mkdir -p "${d}/scripts"
+    cat > "${d}/scripts/promote_prod.sh" <<'EOF'
+#!/usr/bin/env bash
+launch_engine() {
+	(
+		setsid nohup "${repo}/bin/engine-synthesis" --serve </dev/null >>"$LOG_FILE" 2>&1 &
+		local child_pid=$!
+		disown "$child_pid" 2>/dev/null || true
+		echo "$child_pid" > "${PID_FILE}.tmp"
+	)
+}
+EOF
     cat > "${d}/scripts/fast_verify.sh" <<'EOF'
 #!/usr/bin/env bash
 required_tests=(
@@ -818,7 +951,7 @@ run_self_test() {
     EXT_TMP_DIRS+=("${bt}")
     write_clean_ext_fixture "${bt}/pos"
     out="$(bash "${sb}" --repo "${bt}/pos" 2>&1)" || { echo "SELF-TEST FAIL: pos failed: ${out}" >&2; return 1; }
-    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S GREEN"
+    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S, T, U GREEN"
 
     write_clean_ext_fixture "${bt}/sab_l"
     sed -i 's/stride_px: 64/stride_px: 8/' "${bt}/sab_l/src/server/image_api_ext.v"
@@ -912,7 +1045,35 @@ run_self_test() {
     sed -i "s/ && !input.has_sel_editor_ops//" "${bt}/sab_s5/src/server/image_prompt_assist_plan.v"
     assert_ext_sabotage_fails "sabotage-S5-missing-has-sel-editor-ops-guard" "${bt}/sab_s5" "FAIL [l0_ref_flatten_svg_and_sel_ops]"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 23 sabotage RED proofs passed)"
+    write_clean_ext_fixture "${bt}/sab_t1"
+    sed -i '/NO-AGENT-OWNED-SERVICE-TASKS/d' "${bt}/sab_t1/AGENTS.md"
+    assert_ext_sabotage_fails "sabotage-T1-missing-rule45" "${bt}/sab_t1" "FAIL [no_agent_owned_service_tasks]"
+
+    write_clean_ext_fixture "${bt}/sab_t2"
+    printf '#!/usr/bin/env bash\n./bin/engine-synthesis --serve\n' > "${bt}/sab_t2/scripts/start_bad.sh"
+    assert_ext_sabotage_fails "sabotage-T2-foreground-service-launch" "${bt}/sab_t2" "FAIL [no_agent_owned_service_tasks]"
+
+    write_clean_ext_fixture "${bt}/sab_t3"
+    printf '#!/usr/bin/env bash\nnohup ./bin/engine-synthesis --serve &\n' > "${bt}/sab_t3/scripts/start_bad.sh"
+    assert_ext_sabotage_fails "sabotage-T3-nohup-without-setsid" "${bt}/sab_t3" "FAIL [no_agent_owned_service_tasks]"
+
+    write_clean_ext_fixture "${bt}/sab_t4"
+    printf '#!/usr/bin/env bash\nsetsid nohup ./bin/engine-synthesis --serve >>/tmp/es.log 2>&1 &\n' > "${bt}/sab_t4/scripts/start_bad.sh"
+    assert_ext_sabotage_fails "sabotage-T4-missing-stdin-devnull" "${bt}/sab_t4" "FAIL [no_agent_owned_service_tasks]"
+
+    write_clean_ext_fixture "${bt}/sab_t5"
+    sed -i '/disown/d' "${bt}/sab_t5/scripts/promote_prod.sh"
+    assert_ext_sabotage_fails "sabotage-T5-promote-missing-disown" "${bt}/sab_t5" "FAIL [no_agent_owned_service_tasks]"
+
+    write_clean_ext_fixture "${bt}/sab_u1"
+    sed -i '/VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK/d' "${bt}/sab_u1/AGENTS.md"
+    assert_ext_sabotage_fails "sabotage-U1-missing-rule46" "${bt}/sab_u1" "FAIL [verify_target_and_no_remote_deploy_in_repo]"
+
+    write_clean_ext_fixture "${bt}/sab_u2"
+    printf '#!/usr/bin/env bash\nssh target-host "systemctl restart engine-synthesis"\n' > "${bt}/sab_u2/scripts/remote_deploy_bad.sh"
+    assert_ext_sabotage_fails "sabotage-U2-remote-deploy-script" "${bt}/sab_u2" "FAIL [verify_target_and_no_remote_deploy_in_repo]"
+
+    echo "SELF-TEST VERDICT: GREEN (1 positive + 30 sabotage RED proofs passed)"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then

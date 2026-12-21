@@ -52,6 +52,7 @@ struct PromptAssistMaskParams {
 	feather                  int
 	expand                   int
 	invert_mask              bool
+	preserve_mask_polarity   bool
 	inpaint_fill             string
 	inpaint_full_res         bool
 	inpaint_full_res_padding int
@@ -780,7 +781,8 @@ fn format_cn_unit_json(u PromptAssistControlNetUnit) string {
 }
 
 fn format_mask_params_json(mp PromptAssistMaskParams) string {
-	return '{"feather":${mp.feather},"expand":${mp.expand},"invert_mask":${mp.invert_mask},"inpaint_fill":${jstr(mp.inpaint_fill)},"inpaint_full_res":${mp.inpaint_full_res},"inpaint_full_res_padding":${mp.inpaint_full_res_padding}}'
+	extra := if mp.preserve_mask_polarity { ',"preserve_mask_polarity":true' } else { '' }
+	return '{"feather":${mp.feather},"expand":${mp.expand},"invert_mask":${mp.invert_mask}${extra},"inpaint_fill":${jstr(mp.inpaint_fill)},"inpaint_full_res":${mp.inpaint_full_res},"inpaint_full_res_padding":${mp.inpaint_full_res_padding}}'
 }
 
 fn prompt_assist_example_cn_json(ctx PromptAssistModelContext, usable_cns []string) (string, string) {
@@ -865,15 +867,16 @@ fn prompt_assist_edit_rules(ctx PromptAssistModelContext, is_review bool, rev Pr
 		sb.write_string('FORBIDDEN preprocessors (neural weights not configured — DO NOT USE): [${blocked.join(', ')}]. ')
 	}
 	sb.write_string('You have full Photoshop + Diffusion art-director control: ')
-	sb.write_string('(1) Localized edits (!has_mask) -> emit "edit_mode":"inpaint" with tight contour-hugging "mask_shapes" (polygon/ellipse/round_rect; ellipse={"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.15,"ry":0.20} where rx/ry are half-width/half-height radii <=0.5, NEVER full width/height/diameters or x2/y2) and "regions" matching real visual coords (normalized [0.0,1.0]; NEVER dummy 0.25..0.75, NEVER add a [0,0,1,1] full-canvas box alongside localized regions!), "invert_mask":false, "feather":16..28, "expand":4..12, "inpaint_full_res":true when area<35% (else false), "inpaint_fill":"latent_noise" (removals/major replacements) or "fill_blur" (blending) or "original" (refinements), strength 0.72..0.92. ')
-	sb.write_string('Background swap (!has_mask) -> put the FOREGROUND SUBJECT box to KEEP in "regions" (NEVER put the sky/background in "regions" when invert_mask=true!), "edit_mode":"inpaint", "invert_mask":true, "inpaint_fill":"latent_noise", "inpaint_full_res":false, "feather":16, strength 0.85..0.95. ')
+	sb.write_string('(1) Localized edits (!has_mask) -> emit "edit_mode":"inpaint" with tight contour-hugging "mask_shapes" (polygon/ellipse/round_rect; ellipse={"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.15,"ry":0.20} where rx/ry are half-width/half-height radii <=0.5, NEVER full width/height/diameters or x2/y2) and "regions" matching real visual coords (normalized [0.0,1.0]; NEVER dummy 0.25..0.75, NEVER add a [0,0,1,1] full-canvas box alongside localized regions!), "invert_mask":false, "feather":16..28, "expand":4..12, "inpaint_full_res":true when area<35% (else false), "inpaint_fill":"original" (refinements/edits) or "fill_blur" (large removals/major replacements/blending), strength 0.72..0.92. ')
+	sb.write_string('Background swap (!has_mask) -> put the FOREGROUND SUBJECT box to KEEP in "regions" (NEVER put the sky/background in "regions" when invert_mask=true!), "edit_mode":"inpaint", "invert_mask":true, "inpaint_fill":"fill_blur", "inpaint_full_res":false, "feather":16, strength 0.85..0.95. ')
 	sb.write_string('Global change (!has_mask) -> "edit_mode":"img2img", omit "regions". Color/lighting/contrast/hue/saturation shifts -> emit a "kind":"adjustment" layer ("adjust":{"brightness":0,"contrast":0,"saturation":0,"hue_deg":0,"exposure":0,"gamma":1.0}, signed -1..1 deltas where 0=neutral). Graphics/badges/logos/frames/text -> emit "kind":"vector" ("shapes":[...]) or sanitized "kind":"svg" ("svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\" ...>...</svg>", local url(#id) allowed, NO scripts/external URLs/handlers); set "skip_diffusion":true for pure Photoshop composition passes. ')
 	sb.write_string('Actively match installed ControlNets (openpose, depth, normal, softedge, lineart, canny, seg, tile, inpaint, Qwen Union + best ready preprocessor); omit ControlNet only for pure object removals or drastic silhouette changes where old edges cause ghosting. ')
 	sb.write_string('Qwen-Image-2.1-Fun-Controlnet-Union is an all-in-one multi-mode Union ControlNet — actively select it with the best matching ready preprocessor (softedge, lineart, canny, depth, normal, tile, scribble, mlsd) whenever guiding structure, pose, geometry, layout, lighting, or detail. ')
 	sb.write_string('Manual mask (has_mask=true) -> "edit_mode":"inpaint", omit "regions"/"mask_shapes" (existing active mask is preserved untouched). ')
-	sb.write_string('MULTI-PASS SKETCH & PART RULES: (a) Cleanup first: when asked to clean up or refine rough lineart/sketches, Step 1 MUST be deterministic ("edit_mode":"composite","skip_diffusion":true) using editor_ops (tone.desaturate+tone.levels+fx.sharpen; draw.stroke(mode:"eraser")/draw.heal to clean unwanted or heavy strokes). (b) Geometry, proportions & symmetry before rendering: execute any requested proportion, alignment, or symmetry edits deterministically first ("edit_mode":"composite","skip_diffusion":true) using xform.liquify (mode:"pinch"/"push" with cx,cy,dx,dy,radius,strength), draw.clone or xform.basic(flip_h) for mirrored symmetry, sel.shape+xform.basic, or xform.perspective; add missing details with a tight localized "inpaint" mask rather than full-canvas img2img. (c) Regional multi-pass rendering: decompose multi-part subjects into sequential narrow "inpaint" passes using tight mask_shapes (polygon/ellipse) or sel.shape(mode="lasso"), NOT one full-canvas img2img pass. (d) Foreground-preserving background: run a final "inpaint" pass using sel.subject (+ optional sel.modify grow/feather) with invert_mask:true, inpaint_fill:"latent_noise", inpaint_full_res:false. (e) SVG/vector output: when the user asks for SVG/vector output or to convert/redraw an image as SVG, emit a deterministic "edit_mode":"composite","skip_diffusion":true step with a "kind":"svg" layer in composite_ops (or editor_ops op:"svg" with full <svg xmlns="http://www.w3.org/2000/svg" ...>...</svg>) instead of substituting a raster line-art filter. ')
+	sb.write_string('MULTI-PASS SKETCH & PART RULES: (a) Cleanup first: when asked to clean up or refine rough lineart/sketches, Step 1 MUST be deterministic ("edit_mode":"composite","skip_diffusion":true) using editor_ops (tone.desaturate+tone.levels+fx.sharpen; draw.stroke(mode:"eraser")/draw.heal to clean unwanted or heavy strokes). (b) Geometry, proportions & symmetry before rendering: execute any requested proportion, alignment, or symmetry edits deterministically first ("edit_mode":"composite","skip_diffusion":true) using xform.liquify (mode:"pinch"/"push" with cx,cy,dx,dy,radius,strength), draw.clone or xform.basic(flip_h) for mirrored symmetry, sel.shape+xform.basic, or xform.perspective; add missing details with a tight localized "inpaint" mask rather than full-canvas img2img. (c) Regional multi-pass rendering: decompose multi-part subjects into sequential narrow "inpaint" passes using tight mask_shapes (polygon/ellipse) or sel.shape(mode="lasso"), NOT one full-canvas img2img pass. (d) Foreground-preserving background: run a final "inpaint" pass using sel.subject (+ optional sel.modify grow/feather) with invert_mask:true, inpaint_fill:"fill_blur", inpaint_full_res:false. (e) SVG/vector output: when the user asks for SVG/vector output or to convert/redraw an image as SVG, emit a deterministic "edit_mode":"composite","skip_diffusion":true step with a "kind":"svg" layer in composite_ops (or editor_ops op:"svg" with full <svg xmlns="http://www.w3.org/2000/svg" ...>...</svg>) instead of substituting a raster line-art filter. ')
 	sb.write_string('(2) Multi-ControlNet ("suggested_controlnets", up to 2 compatible CNs; echoed in "suggested_controlnet" as first unit): {"model":"<exact CN>","preprocessor":"<ready preprocessor>","weight":0.55,"guidance_start":0.0,"guidance_end":0.80,"control_mode":"balanced|prompt|controlnet","source":"original|latest|<ref_name>"}. Use "source":"original" (default), "latest", or a saved named reference to lock pose/edges. ')
-	sb.write_string('Extra references ("ref_1",...) & Photoshop layer stack ("save_references","base_image","composite_ops"/"layers", max 12; top-level "mask_shapes"): isolate ONLY the needed element via "kind":"ref", tight "src_region", contour "mask_shapes", "cutout_bg":true, "dst_region", 2D "transform", color-matching "adjust", "blend_mode" (16 Photoshop modes), and describe its visual appearance (never "ref_1") in "prompt". ALL coords (top-level "mask_shapes", per-layer "op.mask_shapes" on "kind":"ref" ops, "src_region", "dst_region", and "regions") MUST ALWAYS be full-image normalized [0.0,1.0] relative to the referenced full image (same frame — NEVER crop-relative to "src_region", never >1.0). For "kind":"ref" layers placing a region at "dst_region" from "original"/"latest", ALWAYS emit a tight "src_region" (matching "dst_region" when preserving/editing in place) so the full image is never shrunk into "dst_region". "protect":true locks unchanged pixels; "protect":false pastes from ref for harmonization. Set "edit_mode":"composite" when applying layers without mask/regions. ')
+	sb.write_string('Extra references ("ref_1",...) & Photoshop layer stack ("save_references","base_image","composite_ops"/"layers", max 12; top-level "mask_shapes"): isolate ONLY the needed element via "kind":"ref", tight "src_region", contour "mask_shapes", "cutout_bg":true, "dst_region", 2D "transform", color-matching "adjust", "blend_mode" (30 Photoshop modes), and describe its visual appearance (never "ref_1") in "prompt". ALL coords (top-level "mask_shapes", per-layer "op.mask_shapes" on "kind":"ref" ops, "src_region", "dst_region", and "regions") MUST ALWAYS be full-image normalized [0.0,1.0] relative to the referenced full image (same frame — NEVER crop-relative to "src_region", never >1.0). For "kind":"ref" layers placing a region at "dst_region" from "original"/"latest", ALWAYS emit a tight "src_region" (matching "dst_region" when preserving/editing in place) so the full image is never shrunk into "dst_region". "protect":true locks unchanged pixels; "protect":false pastes from ref for harmonization. Set "edit_mode":"composite" when applying layers without mask/regions. ')
+	sb.write_string('SCAN-TO-ART ROUTING: match input medium to preprocessor (loose pencil -> "scribble"; clean ink/tight pencil -> "lineart"; manga/anime -> "lineart" or "softedge"; shaded 3D -> "depth" ONLY if ready). Recommended ControlNet weight 0.65..0.85, guidance_end 0.60..0.75 (dual-CN: lineart ~0.60 + depth ~0.35). Pony caution: "openpose" is unreliable on Pony base models. For scan colorization/rendering, include negative_prompt terms "sketch, pencil, monochrome, paper texture, scan artifacts". Note: direct raw lineart bypass requires invert (white-on-black). ')
 	sb.write_string('Workflow plan schema: "workflow_plan":[{"step":1,"title":"...","goal":"...","edit_mode":"img2img|inpaint|composite|generate","base_image":"original|latest|<ref_name>","save_as":"<ref_name>","status":"pending|active|done|skipped|failed"}], "current_step_index":1. ')
 	sb.write_string(prompt_assist_editor_ops_rules())
 	sb.write_string('(3) Generation controls ("suggested_params"): steps, cfg_scale, strength, sampler, scheduler, optional clip_skip (only when supports_clip_skip=true), optional guidance_mode ("cfg"|"cfg_zero_star"|"apg"|"pag"|"nag"). ')
@@ -997,10 +1000,12 @@ fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) Pla
 	} else {
 		32
 	}, 0, 256)
+	preserve_mask_polarity := ctx.has_mask && !input.has_sel_editor_ops
 	mask_params := PromptAssistMaskParams{
 		feather:                  feather
 		expand:                   expand
 		invert_mask:              invert_mask
+		preserve_mask_polarity:   preserve_mask_polarity
 		inpaint_fill:             inpaint_fill
 		inpaint_full_res:         inpaint_full_res
 		inpaint_full_res_padding: full_res_pad
@@ -1078,11 +1083,8 @@ fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) Pla
 				continue
 			}
 			if preproc !in ctx.ready_preprocessors {
-				if 'canny' in ctx.ready_preprocessors {
-					preproc = 'canny'
-				} else {
-					continue
-				}
+				eprintln('[prompt-assist] cn_unit_dropped reason=preprocessor_unready preprocessor=${preproc}')
+				continue
 			}
 			mut cn_model := raw_u.model.trim_space()
 			if cn_model.len == 0 || cn_model !in usable_cns {
@@ -1176,4 +1178,113 @@ fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) Pla
 		cns_json:    cns_json_items.join(',')
 		loras_json:  lora_json_items.join(',')
 	}
+}
+
+fn build_prompt_assist_upstream_body_ex(model string, action string, ctx PromptAssistModelContext, prompt string, neg string, instruction string, target_label string, img_mime string, img_b64 string, orig_img_mime string, orig_img_b64 string, rev PromptAssistReviewCtx) string {
+	sys_prompt := prompt_assist_system_prompt_ex(action, ctx, rev)
+	mut user_text := strings.new_builder(256)
+	user_text.write_string('Action: ${action}\n')
+	if ctx.model_name.len > 0 {
+		user_text.write_string('Target model: ${ctx.model_name}\n')
+	}
+	if ctx.arch.len > 0 {
+		user_text.write_string('Architecture: ${ctx.arch}\n')
+	}
+	if action in ['plan_edit', 'review_edit'] {
+		sched_list := if ctx.valid_schedulers.len > 0 {
+			ctx.valid_schedulers.join(', ')
+		} else {
+			ctx.scheduler
+		}
+		usable_cns := usable_prompt_assist_controlnets(ctx)
+		cn_list := if usable_cns.len > 0 {
+			usable_cns.join(', ')
+		} else {
+			'none'
+		}
+		ready_list := if ctx.ready_preprocessors.len > 0 {
+			ctx.ready_preprocessors.join(', ')
+		} else {
+			'none'
+		}
+		blocked_preprocs := unready_neural_preprocessors(ctx.ready_preprocessors)
+		lora_list := if ctx.compatible_loras.len > 0 {
+			ctx.compatible_loras.join(', ')
+		} else {
+			'none'
+		}
+		user_text.write_string('Distilled: ${ctx.is_distilled}\n')
+		user_text.write_string('Recommended params: width=${ctx.width}, height=${ctx.height}, steps=${ctx.steps}, cfg_scale=${ctx.cfg_scale:.2f}, sampler=${ctx.sampler}, scheduler=${ctx.scheduler}\n')
+		user_text.write_string('Valid schedulers: ${sched_list}\n')
+		user_text.write_string('Supports clip_skip: ${ctx.supports_clip_skip}\n')
+		user_text.write_string('Has mask: ${ctx.has_mask}\n')
+		if ctx.auto_mask_active { user_text.write_string('Auto mask active: true\n') }
+		user_text.write_string('Compatible ControlNets: ${cn_list}\n')
+		user_text.write_string('Ready preprocessors: ${ready_list}\n')
+		if blocked_preprocs.len > 0 {
+			user_text.write_string('Unavailable preprocessors (DO NOT USE): ${blocked_preprocs.join(', ')}\n')
+		}
+		user_text.write_string('Compatible LoRAs: ${lora_list}\n')
+	}
+	if action == 'review_edit' {
+		rem := if rev.max_passes > rev.pass_index { rev.max_passes - rev.pass_index } else { 0 }
+		user_text.write_string('Pass: ${rev.pass_index}/${rev.max_passes} (${rem} remaining)\n')
+		if rev.history.len > 0 {
+			user_text.write_string('History: ${rev.history}\n')
+		}
+	}
+	if action in ['plan_edit', 'review_edit'] && rev.original_prompt.len > 0 {
+		user_text.write_string('Original prompt: ${rev.original_prompt}\n')
+	}
+	if prompt.len > 0 {
+		if action == 'review_edit' {
+			user_text.write_string('Current pass prompt: ${prompt}\n')
+		} else {
+			user_text.write_string('Prompt: ${prompt}\n')
+		}
+	}
+	if neg.len > 0 {
+		user_text.write_string('Negative prompt: ${neg}\n')
+	}
+	if instruction.len > 0 {
+		user_text.write_string('Instruction: ${instruction}\n')
+	}
+	if action in ['plan_edit', 'review_edit'] {
+		if rev.active_controlnets.len > 0 {
+			user_text.write_string('Active ControlNets: ${rev.active_controlnets}\n')
+		}
+		if rev.named_refs_summary.len > 0 {
+			user_text.write_string('Saved named references: ${rev.named_refs_summary}\n')
+		}
+		if rev.workflow_plan_summary.len > 0 {
+			user_text.write_string('Current workflow plan:\n${rev.workflow_plan_summary}\n')
+		}
+		if rev.current_step_index > 0 {
+			user_text.write_string('Current step index: ${rev.current_step_index}\n')
+		}
+		if rev.layer_stack_summary.len > 0 {
+			user_text.write_string('${rev.layer_stack_summary}\n')
+		}
+		manifest := build_prompt_assist_image_manifest(action, img_b64, orig_img_b64, rev)
+		if manifest.len > 0 {
+			user_text.write_string(manifest)
+		}
+		if rev.chat_history.len > 0 {
+			user_text.write_string('Conversation history:\n${rev.chat_history}\n')
+		}
+		if rev.user_feedback.len > 0 {
+			user_text.write_string('Latest user correction: ${rev.user_feedback}\n')
+		}
+	}
+	if target_label.len > 0 {
+		user_text.write_string('Target label: ${target_label}\n')
+	}
+	if rev.strict_retry {
+		user_text.write_string('IMPORTANT: Previous output was truncated. Output ONE MINIFIED single-line RFC 8259 JSON object with ZERO whitespace indentation, omit all empty/default fields, keep notes <= 25 words and composite_ops <= 3.\n')
+	}
+	user_content := build_prompt_assist_vision_content(action, user_text.str(), img_mime,
+		img_b64, orig_img_mime, orig_img_b64, rev)
+	model_field := if model.len > 0 { '"model":${jstr(model)},' } else { '' }
+	temp_str := if rev.strict_retry { '0.1' } else { '0.4' }
+	return '{${model_field}"temperature":${temp_str},"max_tokens":${prompt_assist_max_tokens},"stream":false,"reasoning_effort":"none","messages":[{"role":"system","content":${jstr(sys_prompt)}},{"role":"user","content":${user_content}}]}'
 }

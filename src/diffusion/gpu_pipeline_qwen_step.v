@@ -152,7 +152,9 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 			have_z_init = true
 		}
 	} else {
-		if stage_idx == 0 {
+		// Preserve original init_image latent for spatial inpaint blending even when
+		// stage_idx > 0 && stage.denoise >= 1.0 (avoid silently skipping use_inpaint_blend).
+		if stage_idx == 0 || mask != none {
 			if init_img := init_image {
 				if stage.denoise < 1.0 || mask != none {
 					resized := normalize_init_image_rgb(&init_img, stage_w, stage_h)!

@@ -9,8 +9,10 @@ import diffusion
 import encoding.base64
 import json2
 import kv
+import math
 import net.http
 import os
+import time
 
 fn ops_test_handler() (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'test-model' })
@@ -73,8 +75,8 @@ fn test_image_ops_tone_family() {
 		rgba: rgba, width: w, height: h
 		ops: [
 			diffusion.ImageOpItem{ op: 'tone.white_balance', params: { 'temp': 0.35, 'tint': -0.2 } },
-			diffusion.ImageOpItem{ op: 'tone.balance', params: { 'exposure': 0.3, 'contrast': 1.2 } },
-			diffusion.ImageOpItem{ op: 'tone.hsl', params: { 'hue': 20.0, 'saturation': 1.25 } },
+			diffusion.ImageOpItem{ op: 'tone.balance', params: { 'exposure': 0.3, 'contrast': 0.2 } },
+			diffusion.ImageOpItem{ op: 'tone.hsl', params: { 'hue': 20.0, 'saturation': 0.25 } },
 			diffusion.ImageOpItem{ op: 'tone.shadow_highlight', params: { 'shadows': 0.25, 'highlights': -0.2 } },
 			diffusion.ImageOpItem{ op: 'tone.colorize', params: { 'hue': 210.0, 'saturation': 0.6 } },
 			diffusion.ImageOpItem{ op: 'tone.gradient_map', color: [f32(10.0), 20.0, 60.0, 255.0]!, color2: [f32(240.0), 220.0, 120.0, 255.0]! },
@@ -387,6 +389,13 @@ fn test_image_ops_canonical_schema_totality_and_bijection() {
 			'style.set' {
 				diffusion.ImageOpItem{ op: spec.op, mode: 'drop_shadow' }
 			}
+			'sel.shape' {
+				diffusion.ImageOpItem{
+					op: spec.op
+					mode: 'rect'
+					params: { 'x1': 0.25, 'y1': 0.25, 'x2': 0.75, 'y2': 0.75 }
+				}
+			}
 			'sel.modify' {
 				diffusion.ImageOpItem{ op: spec.op, mode: 'invert' }
 			}
@@ -500,4 +509,107 @@ fn test_image_ops_parse_flat_f32_array_rejects_non_numeric() {
 	ok_raw := json2.decode[json2.Any]('[[0.1,0.2],[0.3,0.4]]') or { panic(err) }
 	ok_arr := parse_flat_f32_array(ok_raw) or { panic(err) }
 	assert ok_arr.len == 4
+}
+
+fn test_image_ops_parse_color4_strict_hex_and_args_params_contract() {
+	// Strict hex validation rejects non-hex characters instead of silently yielding 0/black.
+	for bad in ['"#zzzzzz"', '"#12345g"', '"#123456zz"', '"12345"'] {
+		raw := json2.decode[json2.Any](bad) or { panic(err) }
+		if _ := parse_color4_any(raw, [f32(255), 255, 255, 255]!) {
+			assert false, 'parse_color4_any must reject invalid hex ${bad}'
+		}
+	}
+	ok_c := parse_color4_any(json2.decode[json2.Any]('"#ff0a1080"') or { panic(err) },
+		[f32(0), 0, 0, 0]!) or { panic(err) }
+	assert ok_c[0] == 255.0 && ok_c[1] == 10.0 && ok_c[2] == 16.0 && ok_c[3] == 128.0
+
+	// parse_image_op_item accepts both params and args (params wins on key conflict),
+	// and rejects malformed non-object params/args bags.
+	both := json2.decode[json2.Any]('{"op":"tone.hsl","params":{"saturation":0.5},"args":{"saturation":-0.5,"hue":20}}') or {
+		panic(err)
+	}
+	item := parse_image_op_item(both, 64, 64) or { panic(err) }
+	assert item.params['saturation'] == 0.5
+	assert item.params['hue'] == 20.0
+	for bad_bag in ['{"op":"tone.hsl","params":[1,2]}', '{"op":"tone.hsl","args":"bad"}'] {
+		raw := json2.decode[json2.Any](bad_bag) or { panic(err) }
+		if _ := parse_image_op_item(raw, 64, 64) {
+			assert false, 'parse_image_op_item must reject non-object bag: ${bad_bag}'
+		}
+	}
+}
+
+fn test_image_ops_color_bounds_and_non_finite_rejection() {
+	// color array components must be within [0, 255].
+	for bad_c in ['[-1,0,0]', '[0,256,0]', '[0,0,0,300]'] {
+		raw := json2.decode[json2.Any](bad_c) or { panic(err) }
+		if _ := parse_color4_any(raw, [f32(255), 255, 255, 255]!) {
+			assert false, 'parse_color4_any must reject out-of-range color ${bad_c}'
+		}
+	}
+	// Non-finite numbers in params, args, top-level scalars, and flat f32 arrays fail closed.
+	nan_f := json2.Any(math.nan())
+	inf_f := json2.Any(math.inf(1))
+	mut pmap := map[string]json2.Any{}
+	pmap['saturation'] = nan_f
+	mut op_m := map[string]json2.Any{}
+	op_m['op'] = json2.Any('tone.hsl')
+	op_m['params'] = json2.Any(pmap)
+	if _ := parse_image_op_item(json2.Any(op_m), 64, 64) {
+		assert false, 'parse_image_op_item must reject NaN param'
+	}
+	op_m.delete('params')
+	op_m['saturation'] = inf_f
+	if _ := parse_image_op_item(json2.Any(op_m), 64, 64) {
+		assert false, 'parse_image_op_item must reject Inf top-level param'
+	}
+	if _ := parse_flat_f32_array(json2.Any([json2.Any(0.1), nan_f])) {
+		assert false, 'parse_flat_f32_array must reject NaN element'
+	}
+	if _ := parse_flat_f32_array(json2.Any([json2.Any(inf_f)])) {
+		assert false, 'parse_flat_f32_array must reject Inf element'
+	}
+	// try_neural_subject_mask_with_ctx fails closed on expired deadline and stale epoch.
+	rgba := []u8{len: 4 * 4 * 4}
+	if _ := try_neural_subject_mask_with_ctx(rgba, 4, 4, time.sys_mono_now() - 1, get_image_interrupt_epoch()) {
+		assert false, 'must fail on expired deadline'
+	}
+	if _ := try_neural_subject_mask_with_ctx(rgba, 4, 4, 0, get_image_interrupt_epoch() + 1) {
+		assert false, 'must fail on stale interrupt epoch'
+	}
+}
+
+fn test_depth_map_to_subject_mask_adaptive_threshold() {
+	w, h := 10, 10
+	// Flat bright depth map (200 everywhere) must not select the whole image.
+	flat_bright := []u8{len: w * h, init: u8(200)}
+	m_flat_b := depth_map_to_subject_mask(flat_bright, 1, w, h)
+	assert m_flat_b.len == w * h && m_flat_b.all(it == 0)
+
+	// Flat dark depth map (20 everywhere) must select nothing.
+	flat_dark := []u8{len: w * h, init: u8(20)}
+	m_flat_d := depth_map_to_subject_mask(flat_dark, 1, w, h)
+	assert m_flat_d.len == w * h && m_flat_d.all(it == 0)
+
+	// Dim foreground (85) against darker background (20) must be selected.
+	mut dim_fg := []u8{len: w * h, init: u8(20)}
+	for y := 3; y <= 6; y++ {
+		for x := 3; x <= 6; x++ {
+			dim_fg[y * w + x] = 85
+		}
+	}
+	m_dim := depth_map_to_subject_mask(dim_fg, 1, w, h)
+	assert m_dim[4 * w + 4] == 255
+	assert m_dim[0] == 0
+
+	// Closer foreground (220) against bright background (120) must isolate foreground only.
+	mut bright_bg := []u8{len: w * h, init: u8(120)}
+	for y := 3; y <= 6; y++ {
+		for x := 3; x <= 6; x++ {
+			bright_bg[y * w + x] = 220
+		}
+	}
+	m_bright := depth_map_to_subject_mask(bright_bg, 1, w, h)
+	assert m_bright[4 * w + 4] == 255
+	assert m_bright[0] == 0
 }

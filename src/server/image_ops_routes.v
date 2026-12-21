@@ -6,8 +6,13 @@ module server
 import diffusion
 import encoding.base64
 import json2
+import math
 import net.http
 import time
+
+const image_ops_max_pixels = i64(16 * 1024 * 1024)
+const image_ops_max_ops = 64
+const image_ops_deadline_ns = i64(25) * 1_000_000_000
 
 fn to_rgba_u8(px diffusion.DecodedPixels) ![]u8 {
 	n := px.width * px.height
@@ -72,6 +77,25 @@ fn encode_selection_mask_b64(sel []u8, w int, h int) !string {
 	return base64.encode(png)
 }
 
+fn parse_hex_nibble(ch u8) !u8 {
+	if ch >= `0` && ch <= `9` {
+		return ch - `0`
+	}
+	if ch >= `a` && ch <= `f` {
+		return ch - `a` + 10
+	}
+	if ch >= `A` && ch <= `F` {
+		return ch - `A` + 10
+	}
+	return error('invalid hex digit')
+}
+
+fn parse_hex_byte(hi u8, lo u8) !u8 {
+	h := parse_hex_nibble(hi)!
+	l := parse_hex_nibble(lo)!
+	return (h << 4) | l
+}
+
 fn parse_color4_any(any json2.Any, fallback [4]f32) ![4]f32 {
 	if any is json2.Null {
 		return fallback
@@ -79,10 +103,14 @@ fn parse_color4_any(any json2.Any, fallback [4]f32) ![4]f32 {
 	if any is string {
 		s := any.str().trim_space().trim_left('#')
 		if s.len == 6 || s.len == 8 {
-			r := ('0x' + s[0..2]).int()
-			g := ('0x' + s[2..4]).int()
-			b := ('0x' + s[4..6]).int()
-			a := if s.len == 8 { ('0x' + s[6..8]).int() } else { 255 }
+			r := parse_hex_byte(s[0], s[1]) or { return error('invalid hex color: ${any.str()}') }
+			g := parse_hex_byte(s[2], s[3]) or { return error('invalid hex color: ${any.str()}') }
+			b := parse_hex_byte(s[4], s[5]) or { return error('invalid hex color: ${any.str()}') }
+			a := if s.len == 8 {
+				parse_hex_byte(s[6], s[7]) or { return error('invalid hex color: ${any.str()}') }
+			} else {
+				u8(255)
+			}
 			return [f32(r), f32(g), f32(b), f32(a)]!
 		}
 		return error('invalid hex color: ${any.str()}')
@@ -91,6 +119,18 @@ fn parse_color4_any(any json2.Any, fallback [4]f32) ![4]f32 {
 		arr := any.as_array()
 		if arr.len < 3 {
 			return error('color array requires at least 3 components')
+		}
+		for i := 0; i < arr.len && i < 4; i++ {
+			if !json_is_numeric(arr[i]) {
+				return error('color array components must be numeric')
+			}
+			fv := arr[i].f64()
+			if math.is_nan(fv) || math.is_inf(fv, 0) {
+				return error('color array components must be finite')
+			}
+			if fv < 0.0 || fv > 255.0 {
+				return error('color array components must be in [0, 255]')
+			}
 		}
 		mut c := [f32(arr[0].f64()), f32(arr[1].f64()), f32(arr[2].f64()),
 			if arr.len >= 4 { f32(arr[3].f64()) } else { fallback[3] }]!
@@ -114,13 +154,21 @@ fn parse_flat_f32_array(any json2.Any) ![]f32 {
 				if !json_is_numeric(sub) {
 					return error('expected numeric element in nested array')
 				}
-				out << f32(sub.f64())
+				fv := sub.f64()
+				if math.is_nan(fv) || math.is_inf(fv, 0) {
+					return error('expected finite numeric element in nested array')
+				}
+				out << f32(fv)
 			}
 		} else {
 			if !json_is_numeric(elem) {
 				return error('expected numeric element in array')
 			}
-			out << f32(elem.f64())
+			fv := elem.f64()
+			if math.is_nan(fv) || math.is_inf(fv, 0) {
+				return error('expected finite numeric element in array')
+			}
+			out << f32(fv)
 		}
 	}
 	return out
@@ -152,33 +200,65 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 	}
 	mut params := map[string]f64{}
 	if pv := m['params'] {
-		if pv is map[string]json2.Any {
-			for k, val in pv.as_map() {
-				if val !is json2.Null && val !is string && val !is []json2.Any
-					&& val !is map[string]json2.Any {
-					if val is bool {
-						params[k] = if val.bool() { 1.0 } else { 0.0 }
-					} else {
-						params[k] = val.f64()
-					}
+		if pv !is map[string]json2.Any {
+			return error('"params" must be a JSON object')
+		}
+		for k, val in pv.as_map() {
+			if val is bool {
+				params[k] = if val.bool() { 1.0 } else { 0.0 }
+			} else if json_is_numeric(val) {
+				fv := val.f64()
+				if math.is_nan(fv) || math.is_inf(fv, 0) {
+					return error('param "${k}" must be finite')
 				}
+				params[k] = fv
+			} else if val !is json2.Null && val !is string && val !is []json2.Any
+				&& val !is map[string]json2.Any {
+				return error('param "${k}" must be a finite number or boolean')
+			}
+		}
+	}
+	if av := m['args'] {
+		if av !is map[string]json2.Any {
+			return error('"args" must be a JSON object')
+		}
+		for k, val in av.as_map() {
+			if k in params {
+				continue
+			}
+			if val is bool {
+				params[k] = if val.bool() { 1.0 } else { 0.0 }
+			} else if json_is_numeric(val) {
+				fv := val.f64()
+				if math.is_nan(fv) || math.is_inf(fv, 0) {
+					return error('param "${k}" must be finite')
+				}
+				params[k] = fv
+			} else if val !is json2.Null && val !is string && val !is []json2.Any
+				&& val !is map[string]json2.Any {
+				return error('param "${k}" must be a finite number or boolean')
 			}
 		}
 	}
 	// Also accept top-level numeric scalar fields for ergonomics.
-	reserved := ['op', 'mode', 'kind', 'action', 'type', 'params', 'color', 'color2', 'points',
-		'strokes', 'stops', 'curve_r', 'curve_g', 'curve_b', 'mask_b_b64', 'invert', 'contiguous',
-		'use_selection']
+	reserved := ['op', 'mode', 'kind', 'action', 'type', 'params', 'args', 'color', 'color2',
+		'points', 'strokes', 'stops', 'curve_r', 'curve_g', 'curve_b', 'mask_b_b64', 'invert',
+		'contiguous', 'use_selection']
 	for k, val in m {
 		if k in reserved || k in params {
 			continue
 		}
-		if val !is json2.Null && val !is string && val !is []json2.Any && val !is map[string]json2.Any {
-			if val is bool {
-				params[k] = if val.bool() { 1.0 } else { 0.0 }
-			} else {
-				params[k] = val.f64()
+		if val is bool {
+			params[k] = if val.bool() { 1.0 } else { 0.0 }
+		} else if json_is_numeric(val) {
+			fv := val.f64()
+			if math.is_nan(fv) || math.is_inf(fv, 0) {
+				return error('param "${k}" must be finite')
 			}
+			params[k] = fv
+		} else if val !is json2.Null && val !is string && val !is []json2.Any
+			&& val !is map[string]json2.Any {
+			return error('param "${k}" must be a finite number or boolean')
 		}
 	}
 	color := if cv := m['color'] {
@@ -224,22 +304,36 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 	}
 }
 
-fn try_neural_subject_mask(rgba []u8, w int, h int) ![]u8 {
+fn try_neural_subject_mask_with_ctx(rgba []u8, w int, h int, deadline_ns i64, entry_epoch i64) ![]u8 {
+	if get_image_interrupt_epoch() != entry_epoch {
+		return error('image_ops cancelled before subject mask')
+	}
+	if deadline_ns > 0 && time.sys_mono_now() >= deadline_ns {
+		return error('image_ops deadline exceeded before subject mask')
+	}
 	mut st := unsafe { global_image_state }
 	st.mu.@lock()
+	if get_image_interrupt_epoch() != entry_epoch {
+		st.mu.unlock()
+		return error('image_ops cancelled while waiting for engine')
+	}
+	if deadline_ns > 0 && time.sys_mono_now() >= deadline_ns {
+		st.mu.unlock()
+		return error('image_ops deadline exceeded while waiting for engine')
+	}
 	if !st.enabled || st.engine == unsafe { nil } {
 		st.mu.unlock()
 		return error('engine unavailable')
 	}
 	ready := st.engine.ready_neural_preprocessors()
-	kind := if 'seg' in ready {
-		diffusion.PreprocessorKind.seg
-	} else if 'depth' in ready {
-		diffusion.PreprocessorKind.depth
-	} else {
+	// Never threshold colorized ADE20K seg RGB palette luminance (bright sky/walls/floor
+	// would falsely become foreground). Use depth only when ready; otherwise fail cleanly
+	// so execute_image_ops_batch falls back to the classical border-flood-fill path.
+	if 'depth' !in ready {
 		st.mu.unlock()
-		return error('no neural seg/depth preprocessor ready')
+		return error('neural_subject_mask_unavailable: raw class-id seg mask unavailable and depth not ready')
 	}
+	kind := diffusion.PreprocessorKind.depth
 	mut rgb := []u8{len: w * h * 3}
 	for i := 0; i < w * h; i++ {
 		rgb[i * 3] = rgba[i * 4]
@@ -259,15 +353,66 @@ fn try_neural_subject_mask(rgba []u8, w int, h int) ![]u8 {
 	if dec.width != w || dec.height != h {
 		return error('neural preprocessor returned mismatched dimensions')
 	}
-	mut mask := []u8{len: w * h}
-	for i := 0; i < w * h; i++ {
-		r := int(dec.pixels[i * dec.channels])
-		g := if dec.channels >= 2 { int(dec.pixels[i * dec.channels + 1]) } else { r }
-		b := if dec.channels >= 3 { int(dec.pixels[i * dec.channels + 2]) } else { r }
-		luma := (r * 77 + g * 150 + b * 29) >> 8
-		mask[i] = if luma >= 96 { u8(255) } else { u8(0) }
+	return depth_map_to_subject_mask(dec.pixels, dec.channels, w, h)
+}
+
+fn depth_map_to_subject_mask(pixels []u8, channels int, w int, h int) []u8 {
+	n := w * h
+	if n <= 0 || channels <= 0 || pixels.len < n * channels {
+		return []u8{}
+	}
+	mut luma_buf := []u8{len: n}
+	mut border_hist := [256]int{}
+	mut border_count := 0
+	mut max_luma := 0
+	for y := 0; y < h; y++ {
+		is_tb := y == 0 || y == h - 1
+		for x := 0; x < w; x++ {
+			i := y * w + x
+			base := i * channels
+			r := int(pixels[base])
+			g := if channels >= 2 { int(pixels[base + 1]) } else { r }
+			b := if channels >= 3 { int(pixels[base + 2]) } else { r }
+			luma := (r * 77 + g * 150 + b * 29) >> 8
+			luma_buf[i] = u8(luma)
+			if luma > max_luma {
+				max_luma = luma
+			}
+			if is_tb || x == 0 || x == w - 1 {
+				border_hist[luma]++
+				border_count++
+			}
+		}
+	}
+	mut border_p50 := 0
+	if border_count > 0 {
+		target := (border_count + 1) / 2
+		mut acc := 0
+		for v := 0; v < 256; v++ {
+			acc += border_hist[v]
+			if acc >= target {
+				border_p50 = v
+				break
+			}
+		}
+	}
+	spread := max_luma - border_p50
+	mut mask := []u8{len: n}
+	// Guard flat or nearly uniform depth maps so they do not select the whole image.
+	if spread < 24 {
+		return mask
+	}
+	margin := if spread / 3 > 24 { spread / 3 } else { 24 }
+	raw_thr := border_p50 + margin
+	thr := if raw_thr > 255 { 255 } else { raw_thr }
+	for i := 0; i < n; i++ {
+		mask[i] = if int(luma_buf[i]) >= thr { u8(255) } else { u8(0) }
 	}
 	return mask
+}
+
+fn try_neural_subject_mask(rgba []u8, w int, h int) ![]u8 {
+	return try_neural_subject_mask_with_ctx(rgba, w, h, 0, get_image_interrupt_epoch())
 }
 
 fn image_ops_err_json(op_idx int, op_name string, reason string) string {
@@ -276,6 +421,7 @@ fn image_ops_err_json(op_idx int, op_name string, reason string) string {
 
 pub fn handle_image_ops(body string) (int, string) {
 	t0 := time.now()
+	deadline_ns := time.sys_mono_now() + image_ops_deadline_ns
 	m := decode_json_object(body) or {
 		return 400, image_ops_err_json(-1, '', 'Invalid JSON body')
 	}
@@ -288,6 +434,9 @@ pub fn handle_image_ops(body string) (int, string) {
 	}
 	px := decode_bounded_image_b64(img_b64, 'image_ops') or {
 		return 400, image_ops_err_json(-1, '', err.msg())
+	}
+	if px.width <= 0 || px.height <= 0 || i64(px.width) * i64(px.height) > image_ops_max_pixels {
+		return 400, image_ops_err_json(-1, '', 'image dimensions exceed ${image_ops_max_pixels} pixel limit')
 	}
 	rgba := to_rgba_u8(px) or {
 		return 400, image_ops_err_json(-1, '', err.msg())
@@ -307,9 +456,15 @@ pub fn handle_image_ops(body string) (int, string) {
 		return 400, image_ops_err_json(-1, '', '"ops" must be a JSON array')
 	}
 	ops_arr := ops_raw.as_array()
+	if ops_arr.len > image_ops_max_ops {
+		return 400, image_ops_err_json(-1, '', 'ops array exceeds max ${image_ops_max_ops} items')
+	}
 	mut ops := []diffusion.ImageOpItem{cap: ops_arr.len}
 	mut needs_subject := false
 	for idx, raw_item in ops_arr {
+		if time.sys_mono_now() >= deadline_ns {
+			return 504, image_ops_err_json(idx, '', 'image_ops deadline exceeded')
+		}
 		parsed := parse_image_op_item(raw_item, px.width, px.height) or {
 			op_label := if raw_item is map[string]json2.Any {
 				if v := raw_item.as_map()['op'] { v.str() } else { '' }
@@ -323,17 +478,30 @@ pub fn handle_image_ops(body string) (int, string) {
 		}
 		ops << parsed
 	}
+	if time.sys_mono_now() >= deadline_ns {
+		return 504, image_ops_err_json(-1, '', 'image_ops deadline exceeded before execution')
+	}
+	entry_epoch := get_image_interrupt_epoch()
 	req := diffusion.ImageOpBatchRequest{
 		rgba:       rgba
 		width:      px.width
 		height:     px.height
 		selection:  sel
 		ops:        ops
-		subject_fn: if needs_subject { try_neural_subject_mask } else { unsafe { nil } }
+		subject_fn: if needs_subject {
+			fn [deadline_ns, entry_epoch] (img_rgba []u8, img_w int, img_h int) ![]u8 {
+				return try_neural_subject_mask_with_ctx(img_rgba, img_w, img_h, deadline_ns, entry_epoch)
+			}
+		} else {
+			unsafe { nil }
+		}
 	}
 	res := diffusion.execute_image_ops_batch(req)
 	if !res.ok {
 		return 400, image_ops_err_json(res.error_op_index, res.error_op, res.error_reason)
+	}
+	if time.sys_mono_now() >= deadline_ns {
+		return 504, image_ops_err_json(-1, '', 'image_ops deadline exceeded during execution')
 	}
 	out_png := diffusion.encode_png(res.rgba, res.width, res.height, 4) or {
 		return 500, image_ops_err_json(-1, '', 'encode output png failed: ${err.msg()}')
@@ -354,6 +522,7 @@ fn (mut h Handler) handle_image_ops_route(req http.Request) http.Response {
 	status := match code {
 		200 { http.Status.ok }
 		400 { http.Status.bad_request }
+		504 { http.Status.gateway_timeout }
 		else { http.Status.internal_server_error }
 	}
 	return image_json_resp(status, resp_json)

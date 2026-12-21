@@ -361,8 +361,10 @@ run_verify() {
         "src/diffusion/gpu_pipeline_qwen_test.v"
         "src/diffusion/gpu_pipeline_sd15_gpu_test.v"
         "src/diffusion/gpu_pipeline_sd_fast_gpu_test.v"
+        "src/diffusion/image_ops_exec_test.v"
         "src/diffusion/preproc_openpose_seg_test.v"
         "src/diffusion/unet_upsample_align_test.v"
+        "src/server/image_agent_test.v"
         "src/server/image_edit_smart_test.v"
         "src/server/image_ops_test.v"
         "src/server/image_prompt_assist_compose_test.v"
@@ -370,6 +372,7 @@ run_verify() {
         "src/server/image_prompt_assist_test.v"
         "src/server/image_prompt_assist_wire_contract_test.v"
         "src/server/image_routes_test.v"
+        "src/server/image_routes_validation_test.v"
     )
     for req_test in "${required_tests[@]}"; do
         if [[ -f "${root}/${req_test}" ]]; then

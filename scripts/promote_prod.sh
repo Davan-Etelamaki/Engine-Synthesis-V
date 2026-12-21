@@ -216,7 +216,9 @@ launch_engine() {
 	(
 		cd "$repo"
 		setsid nohup "${repo}/bin/engine-synthesis" "${args[@]}" </dev/null >>"$LOG_FILE" 2>&1 &
-		echo $! > "${PID_FILE}.tmp"
+		local child_pid=$!
+		disown "$child_pid" 2>/dev/null || true
+		echo "$child_pid" > "${PID_FILE}.tmp"
 		mv -f "${PID_FILE}.tmp" "$PID_FILE"
 	)
 	tr -d '[:space:]' < "$PID_FILE"

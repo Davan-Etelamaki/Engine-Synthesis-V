@@ -333,6 +333,9 @@ fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_m
 		'/v1/messages', '/v1/v1/messages' {
 			h.stream_anthropic_messages_map(sse_map, mut conn)
 		}
+		'/v1/image/agent/edit' {
+			h.stream_image_agent_edit_map(sse_map, req_id, mut conn)
+		}
 		else {
 			sse_status = 404
 		}

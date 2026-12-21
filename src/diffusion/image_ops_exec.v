@@ -69,6 +69,13 @@ fn op_err(idx int, op string, reason string) ImageOpBatchResult {
 	return ImageOpBatchResult{ ok: false, error_op_index: idx, error_op: op, error_reason: reason }
 }
 
+fn has_finite_param(m map[string]f64, key string) bool {
+	if v := m[key] {
+		return !math.is_nan(v) && !math.is_inf(v, 0)
+	}
+	return false
+}
+
 fn param_f64(m map[string]f64, key string, fallback f64) f64 {
 	if v := m[key] {
 		if !math.is_nan(v) && !math.is_inf(v, 0) {
@@ -374,16 +381,22 @@ fn build_curve_lut_256(raw_pts []f32) [256]u8 {
 	n_raw := raw_pts.len / 2
 	mut max_c := 0.0
 	for i := 0; i < n_raw * 2; i++ {
-		if f64(raw_pts[i]) > max_c {
-			max_c = f64(raw_pts[i])
+		v := f64(raw_pts[i])
+		if !math.is_nan(v) && !math.is_inf(v, 0) && v > max_c {
+			max_c = v
 		}
 	}
 	sc := if max_c > 1.5 { 1.0 / 255.0 } else { 1.0 }
 	mut xs := []f64{cap: n_raw}
 	mut ys := []f64{cap: n_raw}
 	for i := 0; i < n_raw; i++ {
-		xs << clamp_f64(f64(raw_pts[i * 2]) * sc, 0.0, 1.0)
-		ys << clamp_f64(f64(raw_pts[i * 2 + 1]) * sc, 0.0, 1.0)
+		rx := f64(raw_pts[i * 2])
+		ry := f64(raw_pts[i * 2 + 1])
+		if math.is_nan(rx) || math.is_inf(rx, 0) || math.is_nan(ry) || math.is_inf(ry, 0) {
+			continue
+		}
+		xs << clamp_f64(rx * sc, 0.0, 1.0)
+		ys << clamp_f64(ry * sc, 0.0, 1.0)
 	}
 	for i := 1; i < xs.len; i++ {
 		kx := xs[i]
@@ -588,7 +601,7 @@ fn build_affine_inv_h(p map[string]f64, w int, h int) ![9]f32 {
 	}
 	inv_det_k := 1.0 / det_k
 	rot := param_f64(p, 'rotate_deg', 0.0) * math.pi / 180.0
-	cx, cy := f64(w) * 0.5, f64(h) * 0.5
+	cx, cy := f64(w - 1) * 0.5, f64(h - 1) * 0.5
 	tx := param_f64(p, 'tx', param_f64(p, 'offset_x', 0.0))
 	ty := param_f64(p, 'ty', param_f64(p, 'offset_y', 0.0))
 	ox, oy := cx + tx * f64(w), cy + ty * f64(h)
@@ -636,10 +649,29 @@ fn rasterize_shape_mask(w int, h int, mode string, p map[string]f64, pts []f32) 
 	mut mask := []u8{len: w * h}
 	match mode.trim_space().to_lower() {
 		'', 'rect', 'rectangle' {
-			x0 := int(math.floor(clamp_f64(param_f64(p, 'x', 0.0), 0.0, 1.0) * f64(w)))
-			y0 := int(math.floor(clamp_f64(param_f64(p, 'y', 0.0), 0.0, 1.0) * f64(h)))
-			rw := int(math.ceil(clamp_f64(param_f64(p, 'w', param_f64(p, 'width', 1.0)), 0.0, 1.0) * f64(w)))
-			rh := int(math.ceil(clamp_f64(param_f64(p, 'h', param_f64(p, 'height', 1.0)), 0.0, 1.0) * f64(h)))
+			has_box := has_finite_param(p, 'x1') && has_finite_param(p, 'y1')
+				&& has_finite_param(p, 'x2') && has_finite_param(p, 'y2')
+			has_xywh := has_finite_param(p, 'x') && has_finite_param(p, 'y')
+				&& (has_finite_param(p, 'w') || has_finite_param(p, 'width'))
+				&& (has_finite_param(p, 'h') || has_finite_param(p, 'height'))
+			mut nx0, mut ny0, mut nw, mut nh := 0.0, 0.0, 0.0, 0.0
+			if has_box {
+				ax, ay := clamp_f64(p['x1'], 0.0, 1.0), clamp_f64(p['y1'], 0.0, 1.0)
+				bx, by := clamp_f64(p['x2'], 0.0, 1.0), clamp_f64(p['y2'], 0.0, 1.0)
+				nx0, ny0 = math.min(ax, bx), math.min(ay, by)
+				nw, nh = math.abs(bx - ax), math.abs(by - ay)
+			} else if has_xywh {
+				nx0 = clamp_f64(p['x'], 0.0, 1.0)
+				ny0 = clamp_f64(p['y'], 0.0, 1.0)
+				nw = clamp_f64(param_f64(p, 'w', param_f64(p, 'width', 0.0)), 0.0, 1.0)
+				nh = clamp_f64(param_f64(p, 'h', param_f64(p, 'height', 0.0)), 0.0, 1.0)
+			} else {
+				return error('sel.shape rect requires x1,y1,x2,y2 or x,y,w,h')
+			}
+			x0 := int(math.floor(nx0 * f64(w)))
+			y0 := int(math.floor(ny0 * f64(h)))
+			rw := int(math.ceil(nw * f64(w)))
+			rh := int(math.ceil(nh * f64(h)))
 			x1, y1 := if x0 + rw > w { w } else { x0 + rw }, if y0 + rh > h { h } else { y0 + rh }
 			for y := y0; y < y1; y++ {
 				for x := x0; x < x1; x++ {
@@ -648,10 +680,30 @@ fn rasterize_shape_mask(w int, h int, mode string, p map[string]f64, pts []f32) 
 			}
 		}
 		'ellipse', 'circle' {
-			cx := clamp_f64(param_f64(p, 'cx', param_f64(p, 'x', 0.5)), 0.0, 1.0) * f64(w)
-			cy := clamp_f64(param_f64(p, 'cy', param_f64(p, 'y', 0.5)), 0.0, 1.0) * f64(h)
-			rx := clamp_f64(param_f64(p, 'rx', param_f64(p, 'r', param_f64(p, 'w', 0.5) * 0.5)), 1e-3, 0.5) * f64(w)
-			ry := clamp_f64(param_f64(p, 'ry', param_f64(p, 'r', param_f64(p, 'h', 0.5) * 0.5)), 1e-3, 0.5) * f64(h)
+			has_box := has_finite_param(p, 'x1') && has_finite_param(p, 'y1')
+				&& has_finite_param(p, 'x2') && has_finite_param(p, 'y2')
+			has_center := (has_finite_param(p, 'cx') || has_finite_param(p, 'x'))
+				&& (has_finite_param(p, 'cy') || has_finite_param(p, 'y'))
+			has_rx := has_finite_param(p, 'rx') || has_finite_param(p, 'r')
+				|| has_finite_param(p, 'w') || has_finite_param(p, 'width')
+			has_ry := has_finite_param(p, 'ry') || has_finite_param(p, 'r')
+				|| has_finite_param(p, 'h') || has_finite_param(p, 'height')
+			mut cx, mut cy, mut rx, mut ry := 0.0, 0.0, 0.0, 0.0
+			if has_box {
+				ax, ay := clamp_f64(p['x1'], 0.0, 1.0), clamp_f64(p['y1'], 0.0, 1.0)
+				bx, by := clamp_f64(p['x2'], 0.0, 1.0), clamp_f64(p['y2'], 0.0, 1.0)
+				cx = (ax + bx) * 0.5 * f64(w)
+				cy = (ay + by) * 0.5 * f64(h)
+				rx = math.max(math.abs(bx - ax) * 0.5, 1e-3) * f64(w)
+				ry = math.max(math.abs(by - ay) * 0.5, 1e-3) * f64(h)
+			} else if has_center && has_rx && has_ry {
+				cx = clamp_f64(param_f64(p, 'cx', param_f64(p, 'x', 0.0)), 0.0, 1.0) * f64(w)
+				cy = clamp_f64(param_f64(p, 'cy', param_f64(p, 'y', 0.0)), 0.0, 1.0) * f64(h)
+				rx = clamp_f64(param_f64(p, 'rx', param_f64(p, 'r', param_f64(p, 'w', param_f64(p, 'width', 0.0)) * 0.5)), 1e-3, 0.5) * f64(w)
+				ry = clamp_f64(param_f64(p, 'ry', param_f64(p, 'r', param_f64(p, 'h', param_f64(p, 'height', 0.0)) * 0.5)), 1e-3, 0.5) * f64(h)
+			} else {
+				return error('sel.shape ellipse requires x1,y1,x2,y2 or cx,cy,rx/r/w,ry/r/h')
+			}
 			for y := 0; y < h; y++ {
 				dy := (f64(y) + 0.5 - cy) / ry
 				if dy * dy > 1.0 {
@@ -796,7 +848,15 @@ fn auto_balance_percentiles(rgba []u8, w int, h int) (f32, f32) {
 fn crop_rgba_and_sel(rgba []u8, sel []u8, w int, h int, p map[string]f64) !([]u8, []u8, int, int) {
 	rx, ry := param_f64(p, 'x', 0.0), param_f64(p, 'y', 0.0)
 	rw, rh := param_f64(p, 'w', param_f64(p, 'width', 1.0)), param_f64(p, 'h', param_f64(p, 'height', 1.0))
-	is_norm := rx <= 1.0 && ry <= 1.0 && rw <= 1.0 && rh <= 1.0
+	is_norm := if nv := p['normalized'] {
+		nv != 0.0
+	} else if pv := p['pixel'] {
+		pv == 0.0
+	} else if pvs := p['pixels'] {
+		pvs == 0.0
+	} else {
+		rx >= 0.0 && ry >= 0.0 && rw > 0.0 && rh > 0.0 && rx <= 1.0 && ry <= 1.0 && rw <= 1.0 && rh <= 1.0
+	}
 	x0 := if is_norm { int(math.floor(rx * f64(w))) } else { int(math.floor(rx)) }
 	y0 := if is_norm { int(math.floor(ry * f64(h))) } else { int(math.floor(ry)) }
 	cw := if is_norm { int(math.round(rw * f64(w))) } else { int(math.round(rw)) }
@@ -845,11 +905,18 @@ fn exec_tone_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h
 		'tone.balance' {
 			exp_v := clamp_f32(param_f32(item.params, 'exposure', 0.0), -3.0, 3.0)
 			brt_v := clamp_f32(param_f32(item.params, 'brightness', 0.0), -1.0, 1.0)
-			con_v := clamp_f32(param_f32(item.params, 'contrast', 1.0), 0.1, 4.0)
-			if math.abs(f64(con_v) - 1.0) > 1e-4 {
-				half := clamp_f32(0.5 / con_v, 0.02, 0.49)
-				p[0], p[1] = clamp_f32(0.5 - half, 0.0, 0.48), clamp_f32(0.5 + half, 0.52, 1.0)
+			con_delta := clamp_f32(param_f32(item.params, 'contrast', 0.0), -1.0, 1.0)
+			con_v := 1.0 + clamp_f32(con_delta, -0.9, 1.0)
+			if math.abs(f64(con_delta)) > 1e-4 {
+				if con_v > 1.0 {
+					half := clamp_f32(0.5 / con_v, 0.02, 0.49)
+					p[0], p[1] = clamp_f32(0.5 - half, 0.0, 0.48), clamp_f32(0.5 + half, 0.52, 1.0)
+				} else {
+					half := clamp_f32(0.5 * con_v, 0.05, 0.5)
+					p[3], p[4] = clamp_f32(0.5 - half, 0.0, 0.45), clamp_f32(0.5 + half, 0.55, 1.0)
+				}
 			}
+			// p[2] maps exposure via pow(2, exposure) gamma for exact parity with CPU tone_worker and CUDA img_tone_kernel.
 			p[2] = clamp_f32(f32(math.pow(2.0, f64(exp_v))), 0.1, 10.0)
 			p[13], p[14], p[15] = clamp_f32(param_f32(item.params, 'shadows_r', brt_v), -1.0, 1.0), clamp_f32(param_f32(item.params, 'shadows_g', brt_v), -1.0, 1.0), clamp_f32(param_f32(item.params, 'shadows_b', brt_v), -1.0, 1.0)
 			p[16], p[17], p[18] = clamp_f32(param_f32(item.params, 'midtones_r', brt_v), -1.0, 1.0), clamp_f32(param_f32(item.params, 'midtones_g', brt_v), -1.0, 1.0), clamp_f32(param_f32(item.params, 'midtones_b', brt_v), -1.0, 1.0)
@@ -861,7 +928,7 @@ fn exec_tone_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h
 		}
 		'tone.hsl' {
 			p[7] = clamp_f32(param_f32(item.params, 'vibrance', 0.0), -1.0, 1.0)
-			p[8] = clamp_f32(param_f32(item.params, 'saturation', 1.0) - 1.0, -1.0, 2.0)
+			p[8] = clamp_f32(param_f32(item.params, 'saturation', 0.0), -1.0, 1.0)
 			p[9] = clamp_f32(param_f32(item.params, 'hue', 0.0), -180.0, 180.0)
 			p[10] = clamp_f32(param_f32(item.params, 'lightness', 0.0), -1.0, 1.0)
 		}
@@ -884,10 +951,24 @@ fn exec_tone_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h
 			p[23] = clamp_f32(param_f32(item.params, 'levels', 8.0), 2.0, 64.0)
 		}
 		'tone.desaturate' {
-			if item.mode.trim_space().to_lower() !in ['', 'luma', 'luminance', 'average', 'avg', 'lightness'] {
-				return error('unsupported desaturate mode: ${item.mode}')
+			dmode := item.mode.trim_space().to_lower()
+			match dmode {
+				'', 'luma', 'luminance' {
+					p[22] = 16.0
+				}
+				'average', 'avg' {
+					return desaturate_rgba_mode(rgba, mask, w, h, true)
+				}
+				'lightness' {
+					return desaturate_rgba_mode(rgba, mask, w, h, false)
+				}
+				else {
+					return error('unsupported desaturate mode: ${item.mode}')
+				}
 			}
-			p[22] = 16.0
+		}
+		'tone.scan_cleanup' {
+			return exec_scan_cleanup(item, rgba, mask, w, h)
 		}
 		'tone.auto_balance' {
 			p[0], p[1] = auto_balance_percentiles(rgba, w, h)
@@ -959,71 +1040,71 @@ fn exec_fx_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h i
 }
 
 fn exec_sel_op(op_name string, item ImageOpItem, rgba []u8, cur_sel []u8, w int, h int, subject_fn fn ([]u8, int, int) ![]u8) ![]u8 {
-	match op_name {
+	mut dst_m := match op_name {
 		'sel.shape' {
 			m := rasterize_shape_mask(w, h, item.mode, item.params, item.points)!
 			feather := param_f32(item.params, 'feather', 0.0)
 			if feather > 0.5 {
 				mut sp := [8]f32{}
 				sp[0] = clamp_f32(feather, 1.0, 64.0)
-				return run_select_morph_kernel(rgba, m, []u8{}, w, h, 4, sp)
+				run_select_morph_kernel(rgba, m, []u8{}, w, h, 4, sp)!
+			} else {
+				m.clone()
 			}
-			return m
 		}
 		'sel.wand' {
 			nx := param_f64(item.params, 'x', if item.points.len >= 2 { f64(item.points[0]) } else { 0.5 })
 			ny := param_f64(item.params, 'y', if item.points.len >= 2 { f64(item.points[1]) } else { 0.5 })
-			return flood_fill_mask(rgba, w, h, nx, ny, param_f64(item.params, 'tolerance', 24.0), item.contiguous)
+			flood_fill_mask(rgba, w, h, nx, ny, param_f64(item.params, 'tolerance', 24.0), item.contiguous)
 		}
 		'sel.color_range' {
 			mut sp := [8]f32{}
 			sp[0], sp[1], sp[2] = item.color[0], item.color[1], item.color[2]
 			sp[3] = clamp_f32(param_f32(item.params, 'tolerance', 32.0), 0.0, 255.0)
 			sp[4] = clamp_f32(param_f32(item.params, 'fuzziness', 8.0), 0.0, 255.0)
-			mut dst_m := run_select_morph_kernel(rgba, cur_sel, []u8{}, w, h, 0, sp)!
-			if item.invert {
-				for i := 0; i < dst_m.len; i++ {
-					dst_m[i] = u8(255) - dst_m[i]
-				}
-			}
-			return dst_m
+			run_select_morph_kernel(rgba, cur_sel, []u8{}, w, h, 0, sp)!
 		}
 		'sel.subject' {
+			mut sm_out := []u8{}
 			if subject_fn != unsafe { nil } {
 				if sm := subject_fn(rgba, w, h) {
 					if sm.len == w * h {
-						return sm
+						sm_out = sm.clone()
 					}
 				}
 			}
-			px := DecodedPixels{ width: w, height: h, channels: 4, pixels: rgba }
-			fg := extract_foreground_alpha(&px, param_int(item.params, 'tolerance', 24), param_int(item.params, 'feather', 1))!
-			mut m := []u8{len: w * h}
-			for i := 0; i < w * h; i++ {
-				m[i] = fg.pixels[i * 4 + 3]
+			if sm_out.len == w * h {
+				sm_out.clone()
+			} else {
+				px := DecodedPixels{ width: w, height: h, channels: 4, pixels: rgba }
+				fg := extract_foreground_alpha(&px, param_int(item.params, 'tolerance', 24), param_int(item.params, 'feather', 1))!
+				mut m := []u8{len: w * h}
+				for i := 0; i < w * h; i++ {
+					m[i] = fg.pixels[i * 4 + 3]
+				}
+				m.clone()
 			}
-			return m
 		}
 		'sel.modify' {
 			act := item.mode.trim_space().to_lower()
 			if act == 'all' {
-				return []u8{len: w * h, init: u8(255)}
+				[]u8{len: w * h, init: u8(255)}
+			} else if act in ['none', 'clear'] {
+				[]u8{}
+			} else {
+				smode := match act {
+					'invert' { 1 }
+					'grow' { 2 }
+					'shrink' { 3 }
+					'feather' { 4 }
+					'border' { 5 }
+					else { return error('unsupported sel.modify mode: ${item.mode}') }
+				}
+				base := if cur_sel.len == w * h { cur_sel } else { []u8{len: w * h} }
+				mut sp := [8]f32{}
+				sp[0] = clamp_f32(param_f32(item.params, 'radius', param_f32(item.params, 'px', 2.0)), 1.0, 64.0)
+				run_select_morph_kernel(rgba, base, []u8{}, w, h, smode, sp)!
 			}
-			if act in ['none', 'clear'] {
-				return []u8{}
-			}
-			smode := match act {
-				'invert' { 1 }
-				'grow' { 2 }
-				'shrink' { 3 }
-				'feather' { 4 }
-				'border' { 5 }
-				else { return error('unsupported sel.modify mode: ${item.mode}') }
-			}
-			base := if cur_sel.len == w * h { cur_sel } else { []u8{len: w * h} }
-			mut sp := [8]f32{}
-			sp[0] = clamp_f32(param_f32(item.params, 'radius', param_f32(item.params, 'px', 2.0)), 1.0, 64.0)
-			return run_select_morph_kernel(rgba, base, []u8{}, w, h, smode, sp)
 		}
 		'sel.bool' {
 			bmode := match item.mode.trim_space().to_lower() {
@@ -1036,12 +1117,21 @@ fn exec_sel_op(op_name string, item ImageOpItem, rgba []u8, cur_sel []u8, w int,
 				return error('sel.bool requires mask_b of length ${w * h}')
 			}
 			base := if cur_sel.len == w * h { cur_sel } else { []u8{len: w * h} }
-			return run_select_morph_kernel(rgba, base, item.mask_b, w, h, bmode, [8]f32{})
+			run_select_morph_kernel(rgba, base, item.mask_b, w, h, bmode, [8]f32{})!
 		}
 		else {
 			return error('unknown selection op: ${item.op}')
 		}
 	}
+	if item.invert {
+		if dst_m.len == 0 {
+			return []u8{len: w * h, init: u8(255)}
+		}
+		for i := 0; i < dst_m.len; i++ {
+			dst_m[i] = u8(255) - dst_m[i]
+		}
+	}
+	return dst_m
 }
 
 fn exec_draw_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {

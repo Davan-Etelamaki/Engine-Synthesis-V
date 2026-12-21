@@ -130,6 +130,177 @@ pub fn build_ddim_sigmas(steps int, beta_start f64, beta_end f64, num_train_time
 	return sigmas
 }
 
+fn build_base_sigma_table(beta_start f64, beta_end f64, num_train_timesteps int) ![]f64 {
+	if num_train_timesteps < 2 || num_train_timesteps > 10000 {
+		return error('sigma_table num_train_timesteps=${num_train_timesteps} out of bounds [2, 10000]')
+	}
+	if math.is_nan(beta_start) || math.is_inf(beta_start, 0) || math.is_nan(beta_end)
+		|| math.is_inf(beta_end, 0) || beta_start <= 0.0 || beta_end <= beta_start
+		|| beta_end >= 1.0 {
+		return error('sigma_table requires finite 0 < beta_start < beta_end < 1')
+	}
+	sqrt_start := math.sqrt(beta_start)
+	sqrt_end := math.sqrt(beta_end)
+	mut table := []f64{len: num_train_timesteps}
+	mut prod := 1.0
+	for t := 0; t < num_train_timesteps; t++ {
+		frac := f64(t) / f64(num_train_timesteps - 1)
+		sb := sqrt_start + frac * (sqrt_end - sqrt_start)
+		beta := sb * sb
+		prod *= (1.0 - beta)
+		table[t] = math.sqrt((1.0 - prod) / prod)
+	}
+	return table
+}
+
+fn interp_sigma_table(table []f64, pos f64) f64 {
+	max_i := table.len - 1
+	if pos <= 0.0 {
+		return table[0]
+	}
+	if pos >= f64(max_i) {
+		return table[max_i]
+	}
+	lo := int(math.floor(pos))
+	hi := if lo < max_i { lo + 1 } else { max_i }
+	w := pos - f64(lo)
+	return table[lo] * (1.0 - w) + table[hi] * w
+}
+
+fn betacf_f64(a f64, b f64, x f64) f64 {
+	fpmin := 1e-30
+	qab := a + b
+	qap := a + 1.0
+	qam := a - 1.0
+	mut c := 1.0
+	mut d := 1.0 - qab * x / qap
+	if math.abs(d) < fpmin {
+		d = fpmin
+	}
+	d = 1.0 / d
+	mut h := d
+	for m := 1; m <= 200; m++ {
+		mf := f64(m)
+		m2 := 2.0 * mf
+		aa1 := mf * (b - mf) * x / ((qam + m2) * (a + m2))
+		d = 1.0 + aa1 * d
+		if math.abs(d) < fpmin {
+			d = fpmin
+		}
+		c = 1.0 + aa1 / c
+		if math.abs(c) < fpmin {
+			c = fpmin
+		}
+		d = 1.0 / d
+		h *= d * c
+		aa2 := -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2))
+		d = 1.0 + aa2 * d
+		if math.abs(d) < fpmin {
+			d = fpmin
+		}
+		c = 1.0 + aa2 / c
+		if math.abs(c) < fpmin {
+			c = fpmin
+		}
+		d = 1.0 / d
+		del := d * c
+		h *= del
+		if math.abs(del - 1.0) < 1e-12 {
+			break
+		}
+	}
+	return h
+}
+
+fn beta_inc_f64(x f64, a f64, b f64) f64 {
+	if x <= 0.0 {
+		return 0.0
+	}
+	if x >= 1.0 {
+		return 1.0
+	}
+	bt := math.exp(math.log_gamma(a + b) - math.log_gamma(a) - math.log_gamma(b) + a * math.log(x) +
+		b * math.log(1.0 - x))
+	if x < (a + 1.0) / (a + b + 2.0) {
+		return bt * betacf_f64(a, b, x) / a
+	}
+	return 1.0 - bt * betacf_f64(b, a, 1.0 - x) / b
+}
+
+fn beta_ppf_f64(u f64, a f64, b f64) f64 {
+	if u <= 0.0 {
+		return 0.0
+	}
+	if u >= 1.0 {
+		return 1.0
+	}
+	mut lo := 0.0
+	mut hi := 1.0
+	for iter := 0; iter < 64; iter++ {
+		mid := 0.5 * (lo + hi)
+		if beta_inc_f64(mid, a, b) < u {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return 0.5 * (lo + hi)
+}
+
+fn build_beta_sigmas(steps int, alpha f64, beta f64) ![]f64 {
+	if steps < 1 || steps > 1000 {
+		return error('beta steps=${steps} out of bounds [1, 1000]')
+	}
+	if alpha <= 0.0 || beta <= 0.0 || math.is_nan(alpha) || math.is_nan(beta)
+		|| math.is_inf(alpha, 0) || math.is_inf(beta, 0) {
+		return error('beta requires finite alpha > 0 and beta > 0')
+	}
+	table := build_base_sigma_table(0.00085, 0.012, 1000)!
+	max_i := f64(table.len - 1)
+	mut sigmas := []f64{len: steps + 1}
+	for i := 0; i < steps; i++ {
+		u := 1.0 - f64(i) / f64(steps)
+		q := beta_ppf_f64(u, alpha, beta)
+		sigmas[i] = interp_sigma_table(table, q * max_i)
+	}
+	sigmas[steps] = 0.0
+	return sigmas
+}
+
+fn build_sgm_uniform_sigmas(steps int) ![]f64 {
+	if steps < 1 || steps > 1000 {
+		return error('sgm_uniform steps=${steps} out of bounds [1, 1000]')
+	}
+	table := build_base_sigma_table(0.00085, 0.012, 1000)!
+	max_i := f64(table.len - 1)
+	mut sigmas := []f64{len: steps + 1}
+	for i := 0; i < steps; i++ {
+		pos := f64(steps - i) * max_i / f64(steps)
+		sigmas[i] = interp_sigma_table(table, pos)
+	}
+	sigmas[steps] = 0.0
+	return sigmas
+}
+
+fn build_normal_sigmas(steps int) ![]f64 {
+	if steps < 1 || steps > 1000 {
+		return error('normal steps=${steps} out of bounds [1, 1000]')
+	}
+	table := build_base_sigma_table(0.00085, 0.012, 1000)!
+	max_i := f64(table.len - 1)
+	mut sigmas := []f64{len: steps + 1}
+	for i := 0; i < steps; i++ {
+		pos := if steps == 1 {
+			max_i
+		} else {
+			f64(steps - 1 - i) * max_i / f64(steps - 1)
+		}
+		sigmas[i] = interp_sigma_table(table, pos)
+	}
+	sigmas[steps] = 0.0
+	return sigmas
+}
+
 pub fn build_sigmas(kind SchedulerKind, steps int, seq_len int) ![]f64 {
 	return match kind {
 		.flow_match {
@@ -147,6 +318,15 @@ pub fn build_sigmas(kind SchedulerKind, steps int, seq_len int) ![]f64 {
 		}
 		.ddim {
 			build_ddim_sigmas(steps, 0.00085, 0.012, 1000)
+		}
+		.beta {
+			build_beta_sigmas(steps, 0.6, 0.6)
+		}
+		.sgm_uniform {
+			build_sgm_uniform_sigmas(steps)
+		}
+		.normal {
+			build_normal_sigmas(steps)
 		}
 	}
 }

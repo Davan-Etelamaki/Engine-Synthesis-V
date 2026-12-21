@@ -1,6 +1,6 @@
 // Photoshop-style multi-layer composition schema, validation, and fail-closed
 // SVG sanitizer for AI Edit prompt-assist responses. Supports reference cutout
-// masks, 2D affine transforms, color/tone adjustments, 16 blend modes, vector
+// masks, 2D affine transforms, color/tone adjustments, 30 blend modes, vector
 // shape/text layers, and strict XSS/SSRF/XXE-hardened inline SVG layers.
 module server
 
@@ -471,6 +471,64 @@ fn svg_ensure_xmlns(trimmed string) string {
 	return trimmed
 }
 
+fn svg_count_tag_token(low string, tok string) int {
+	mut count := 0
+	mut pos := 0
+	for pos + tok.len <= low.len {
+		rel := low[pos..].index(tok) or { break }
+		idx := pos + rel
+		after := idx + tok.len
+		boundary_ok := if tok.ends_with('>') {
+			true
+		} else {
+			after < low.len && low[after] in [` `, `\t`, `\r`, `\n`, `\f`, `/`, `>`]
+		}
+		if boundary_ok {
+			count++
+		}
+		pos = idx + tok.len
+	}
+	return count
+}
+
+fn svg_strip_text_element_bodies(low string) string {
+	mut out := strings.new_builder(low.len)
+	mut pos := 0
+	for pos < low.len {
+		rel := low[pos..].index('<text') or {
+			out.write_string(low[pos..])
+			break
+		}
+		start := pos + rel
+		after := start + 5
+		if after >= low.len || low[after] !in [` `, `\t`, `\r`, `\n`, `\f`, `>`] {
+			out.write_string(low[pos..after])
+			pos = after
+			continue
+		}
+		gt_rel := low[after..].index_u8(`>`)
+		if gt_rel < 0 {
+			out.write_string(low[pos..])
+			break
+		}
+		open_end := after + gt_rel + 1
+		// Preserve the full <text ...> opening tag so attributes are still scanned for //.
+		out.write_string(low[pos..open_end])
+		close_rel := low[open_end..].index('</text>') or {
+			out.write_string(low[open_end..])
+			break
+		}
+		body := low[open_end..open_end + close_rel]
+		// If a nested tag appears inside <text>, keep scanning normally to avoid hiding markup.
+		if body.contains('<') {
+			out.write_string(body)
+		}
+		out.write_string('</text>')
+		pos = open_end + close_rel + 7
+	}
+	return out.str()
+}
+
 fn sanitize_prompt_assist_svg(raw string) !string {
 	trimmed := raw.trim_space()
 	if trimmed.len == 0 {
@@ -479,9 +537,17 @@ fn sanitize_prompt_assist_svg(raw string) !string {
 	if trimmed.len > prompt_assist_max_svg_bytes {
 		return error('svg exceeds ${prompt_assist_max_svg_bytes} byte limit (got ${trimmed.len})')
 	}
+	for ch in trimmed.bytes() {
+		if ch < 0x20 && ch != `\t` && ch != `\n` && ch != `\r` {
+			return error('svg rejected: control byte forbidden')
+		}
+	}
 	low := trimmed.to_lower()
 	if !low.starts_with('<svg') || !low.ends_with('</svg>') {
 		return error('svg must start with <svg and end with </svg>')
+	}
+	if svg_count_tag_token(low, '<svg') != 1 || svg_count_tag_token(low, '</svg>') != 1 {
+		return error('svg rejected: must contain exactly one <svg> root element')
 	}
 	mut scan_low := svg_strip_allowed_xmlns_attr(low, 'xmlns', 'http://www.w3.org/2000/svg')
 	scan_low = svg_strip_allowed_xmlns_attr(scan_low, 'xmlns:xlink', 'http://www.w3.org/1999/xlink')
@@ -506,6 +572,7 @@ fn sanitize_prompt_assist_svg(raw string) !string {
 		'<!entity',
 		'<?',
 		'&#',
+		'xml:base',
 		'javascript:',
 		'vbscript:',
 		'data:',
@@ -513,7 +580,6 @@ fn sanitize_prompt_assist_svg(raw string) !string {
 		'https://',
 		'file://',
 		'ftp://',
-		'//',
 		'@import',
 		'expression(',
 	]
@@ -521,6 +587,9 @@ fn sanitize_prompt_assist_svg(raw string) !string {
 		if scan_low.contains(tok) {
 			return error('svg rejected: forbidden token ${tok}')
 		}
+	}
+	if svg_strip_text_element_bodies(scan_low).contains('//') {
+		return error('svg rejected: forbidden token //')
 	}
 	if svg_has_external_url(scan_low) {
 		return error('svg rejected: external or invalid url() forbidden')
@@ -634,26 +703,33 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 			x2 = clamp_f64(bx + bw, 0.0, 1.0)
 			y2 = clamp_f64(by + bh, 0.0, 1.0)
 		}
-		cx := pa_read_clamped(sm, 'cx', 0.5, 0.0, 1.0)
-		cy := pa_read_clamped(sm, 'cy', 0.5, 0.0, 1.0)
+		mut cx := pa_read_clamped(sm, 'cx', 0.5, 0.0, 1.0)
+		mut cy := pa_read_clamped(sm, 'cy', 0.5, 0.0, 1.0)
 		r := if 'r' in sm {
 			pa_read_clamped(sm, 'r', 0.0, 0.0, 0.5)
 		} else {
 			pa_read_clamped(sm, 'radius', 0.0, 0.0, 0.5)
 		}
-		rx := if 'rx' in sm {
+		mut rx := if 'rx' in sm {
 			pa_read_clamped(sm, 'rx', 0.0, 0.0, 0.5)
 		} else if norm_t == 'ellipse' {
 			r
 		} else {
 			0.0
 		}
-		ry := if 'ry' in sm {
+		mut ry := if 'ry' in sm {
 			pa_read_clamped(sm, 'ry', 0.0, 0.0, 0.5)
 		} else if norm_t == 'ellipse' {
 			r
 		} else {
 			0.0
+		}
+		if norm_t == 'ellipse' && rx == 0.0 && ry == 0.0 && 'x1' in sm && 'y1' in sm
+			&& 'x2' in sm && 'y2' in sm {
+			cx = clamp_f64((x1 + x2) * 0.5, 0.0, 1.0)
+			cy = clamp_f64((y1 + y2) * 0.5, 0.0, 1.0)
+			rx = clamp_f64(math.abs(x2 - x1) * 0.5, 0.0, 0.5)
+			ry = clamp_f64(math.abs(y2 - y1) * 0.5, 0.0, 0.5)
 		}
 		pts := if pv := sm['points'] {
 			parse_prompt_assist_points(pv)
@@ -1040,9 +1116,14 @@ fn repair_truncated_llm_json_object(raw string) ?string {
 		} else if ch == `{` || ch == `[` {
 			stack << ch
 		} else if ch == `}` || ch == `]` {
-			if stack.len > 0 {
-				stack.delete_last()
+			if stack.len == 0 {
+				return none
 			}
+			expected := if ch == `}` { u8(`{`) } else { u8(`[`) }
+			if stack[stack.len - 1] != expected {
+				return none
+			}
+			stack.delete_last()
 			if stack.len == 0 {
 				return none
 			}
@@ -1062,6 +1143,7 @@ fn repair_truncated_llm_json_object(raw string) ?string {
 		if escaped && tail.len > 0 {
 			tail = tail[..tail.len - 1]
 		}
+		tail = strip_incomplete_unicode_escape(tail)
 		cands << sanitize_llm_json_object(tail) + '"' + build_lifo_closers(stack)
 	}
 	mut tried := 0
@@ -1078,6 +1160,39 @@ fn repair_truncated_llm_json_object(raw string) ?string {
 		}
 	}
 	return none
+}
+
+fn strip_incomplete_unicode_escape(s string) string {
+	// Check if s ends with unescaped \u followed by 0..3 hex digits.
+	max_lookback := if s.len < 5 { s.len } else { 5 }
+	for back := 2; back <= max_lookback; back++ {
+		idx := s.len - back
+		if s[idx] == `\\` && idx + 1 < s.len && s[idx + 1] == `u` {
+			// Count preceding backslashes to ensure \u is not escaped (\\u).
+			mut bs := 0
+			for p := idx - 1; p >= 0 && s[p] == `\\`; p-- {
+				bs++
+			}
+			if bs % 2 == 1 {
+				return s
+			}
+			mut all_hex := true
+			for j := idx + 2; j < s.len; j++ {
+				ch := s[j]
+				is_hex := (ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)
+					|| (ch >= `A` && ch <= `F`)
+				if !is_hex {
+					all_hex = false
+					break
+				}
+			}
+			if all_hex && s.len - (idx + 2) < 4 {
+				return s[..idx]
+			}
+			return s
+		}
+	}
+	return s
 }
 
 fn utf8_truncate_bytes(s string, max_bytes int) string {
@@ -1098,9 +1213,9 @@ fn try_repair_prompt_assist_responses(action string, retry_raw string, first_raw
 	if retry_raw.len > 0 {
 		if rep := repair_truncated_llm_json_object(retry_raw) {
 			eprintln('[prompt-assist] repaired_truncated_json action=${action} orig_len=${retry_raw.len} source=retry')
-			out := format_prompt_assist_response_ex(action, rep, fallback_prompt, fallback_neg,
-				ctx, retry_rev)
-			if out.contains('"ok":true') {
+			ok, out := format_prompt_assist_response_typed(action, rep, fallback_prompt,
+				fallback_neg, ctx, retry_rev)
+			if ok {
 				return out
 			}
 		}
@@ -1108,9 +1223,9 @@ fn try_repair_prompt_assist_responses(action string, retry_raw string, first_raw
 	if first_raw.len > 0 {
 		if rep := repair_truncated_llm_json_object(first_raw) {
 			eprintln('[prompt-assist] repaired_truncated_json action=${action} orig_len=${first_raw.len} source=attempt1')
-			out := format_prompt_assist_response_ex(action, rep, fallback_prompt, fallback_neg,
-				ctx, first_rev)
-			if out.contains('"ok":true') {
+			ok, out := format_prompt_assist_response_typed(action, rep, fallback_prompt,
+				fallback_neg, ctx, first_rev)
+			if ok {
 				return out
 			}
 		}

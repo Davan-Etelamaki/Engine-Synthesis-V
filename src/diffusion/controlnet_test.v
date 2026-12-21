@@ -148,18 +148,25 @@ fn test_controlnet_hint_to_latent_dimension_contract() {
 	assert sdxl_h == 128 && sdxl_w == 128
 
 	// Mismatched non-square RGBA (968x1536x4) normalized to each stage target.
+	// Fill 2x2 corner blocks so half-pixel-center 3x vertical downsampling (1536->512,
+	// fy(0)=1.0, fy(511)=1534.0) samples solidly inside each corner patch.
 	src_w := 968
 	src_h := 1536
 	mut rgba := []u8{len: src_w * src_h * 4}
-	rgba[0] = 25
-	rgba[1] = 130
-	rgba[2] = 240
-	rgba[3] = 12
-	last_p := (src_w * src_h - 1) * 4
-	rgba[last_p] = 210
-	rgba[last_p + 1] = 60
-	rgba[last_p + 2] = 15
-	rgba[last_p + 3] = 0
+	for dy := 0; dy < 2; dy++ {
+		for dx := 0; dx < 2; dx++ {
+			tl := (dy * src_w + dx) * 4
+			rgba[tl] = 25
+			rgba[tl + 1] = 130
+			rgba[tl + 2] = 240
+			rgba[tl + 3] = 12
+			br := ((src_h - 1 - dy) * src_w + (src_w - 1 - dx)) * 4
+			rgba[br] = 210
+			rgba[br + 1] = 60
+			rgba[br + 2] = 15
+			rgba[br + 3] = 0
+		}
+	}
 	src_img := DecodedPixels{
 		pixels:   rgba
 		width:    src_w

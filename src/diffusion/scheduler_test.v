@@ -386,3 +386,47 @@ fn test_slerp_noise_f32_exact_endpoints_norm_and_guards() {
 		assert false, 'expected NaN input rejection'
 	}
 }
+
+// Test: test_beta_sgm_uniform_normal_schedulers
+// Purpose: Verify beta, sgm_uniform, and normal sigma schedules are finite, strictly decreasing,
+// and match expected endpoint conventions (sigma_max start, 0.0 end).
+// Invariants: len == steps + 1, finite values, s[i] > s[i+1], s[steps] == 0.0.
+fn test_beta_sgm_uniform_normal_schedulers() {
+	table := build_base_sigma_table(0.00085, 0.012, 1000) or { panic(err) }
+	sigma_min := table[0]
+	sigma_max := table[table.len - 1]
+	for kind in [SchedulerKind.beta, .sgm_uniform, .normal] {
+		for steps in [1, 4, 12, 30] {
+			s := build_sigmas(kind, steps, 1024) or { panic(err) }
+			assert s.len == steps + 1
+			assert s[steps] == 0.0
+			assert math.abs(s[0] - sigma_max) < 1e-9, '${kind} steps=${steps} s[0]=${s[0]} != ${sigma_max}'
+			for i := 0; i < steps; i++ {
+				assert !math.is_nan(s[i]) && !math.is_inf(s[i], 0)
+				assert s[i] > s[i + 1], '${kind} steps=${steps} not strictly decreasing at ${i}: ${s[i]} <= ${s[i + 1]}'
+			}
+		}
+	}
+	// normal hits sigma_min on its last non-zero step; sgm_uniform stays strictly above sigma_min.
+	n12 := build_sigmas(.normal, 12, 1024) or { panic(err) }
+	s12 := build_sigmas(.sgm_uniform, 12, 1024) or { panic(err) }
+	b12 := build_sigmas(.beta, 12, 1024) or { panic(err) }
+	assert math.abs(n12[11] - sigma_min) < 1e-9
+	assert s12[11] > sigma_min
+	// Schedules must be mathematically distinct at interior steps.
+	assert math.abs(s12[6] - n12[6]) > 1e-4
+	assert math.abs(b12[6] - n12[6]) > 1e-4
+	// Default-DENY invalid parameters.
+	if _ := build_beta_sigmas(0, 0.6, 0.6) {
+		assert false, 'expected steps=0 error'
+	}
+	if _ := build_beta_sigmas(8, 0.0, 0.6) {
+		assert false, 'expected alpha=0 error'
+	}
+	if _ := build_sgm_uniform_sigmas(-1) {
+		assert false, 'expected negative steps error'
+	}
+	if _ := build_normal_sigmas(1001) {
+		assert false, 'expected steps>1000 error'
+	}
+}

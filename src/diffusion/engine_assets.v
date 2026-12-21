@@ -53,6 +53,11 @@ fn shared_family_tag(arch DiffusionArch) string {
 	}
 }
 
+fn shared_component_id(prefix string, fam string, fp string, size_bytes u64) string {
+	h := sha256.hexhash('${fp}:${size_bytes}')[..12]
+	return '${prefix}_${fam}_${h}'
+}
+
 fn build_model_component_specs(name string, model_dir string, shared_te_dir string, arch DiffusionArch, total_bytes u64) []media.ComponentSpec {
 	fam := shared_family_tag(arch)
 	use_shared_te := shared_te_dir.trim_space().len > 0 && os.is_dir(shared_te_dir)
@@ -73,7 +78,7 @@ fn build_model_component_specs(name string, model_dir string, shared_te_dir stri
 	bb_fp := 'backbone:${name}:${sha256.hexhash('${name}:${model_dir}:${total_bytes}')[..16]}'
 	return [
 		media.ComponentSpec{
-			id:          'te_${fam}'
+			id:          shared_component_id('te', fam, te_fp, te_bytes)
 			role:        .text_encoder
 			fingerprint: te_fp
 			size_bytes:  te_bytes
@@ -85,7 +90,7 @@ fn build_model_component_specs(name string, model_dir string, shared_te_dir stri
 			shared:      true
 		},
 		media.ComponentSpec{
-			id:          'vae_${fam}'
+			id:          shared_component_id('vae', fam, vae_fp, vae_bytes)
 			role:        .vae
 			fingerprint: vae_fp
 			size_bytes:  vae_bytes

@@ -9,6 +9,7 @@ import time
 
 const max_postproc_api_dim = 8192
 const max_postproc_api_pixels = i64(8192) * 8192
+const min_loopback_ms_per_pass = i64(2000)
 
 fn decode_bounded_image_b64(raw_b64 string, label string) !diffusion.DecodedPixels {
 	_, raw_bytes := diffusion.decode_base64_image(raw_b64)!
@@ -320,6 +321,11 @@ fn (mut h Handler) handle_image_loopback(req http.Request) http.Response {
 	color_lock := parse_opt_bool(m, 'color_lock', true) or {
 		return image_err_resp(.bad_request, err.msg(), 'invalid_loopback_options')
 	}
+	timeout_ms := get_image_gen_timeout_ms()
+	min_budget_ms := i64(iterations) * min_loopback_ms_per_pass
+	if timeout_ms < min_budget_ms {
+		return image_err_resp(.bad_request, 'iterations=${iterations} requires at least ${min_budget_ms}ms timeout budget (configured ${timeout_ms}ms)', 'invalid_loopback_options')
+	}
 	entry_epoch := get_image_interrupt_epoch()
 	mut st := unsafe { global_image_state }
 	st.mu.@lock()
@@ -331,12 +337,10 @@ fn (mut h Handler) handle_image_loopback(req http.Request) http.Response {
 		st.mu.unlock()
 		return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
 	}
-	timeout_ms := get_image_gen_timeout_ms()
-	begin_image_gen_watchdog(timeout_ms)
+	st.mu.unlock()
+	overall_deadline_ns := time.sys_mono_now() + timeout_ms * 1_000_000
 	mut cur_px := init_px
 	mut cur_b64 := base64.encode(diffusion.encode_png(cur_px.pixels, cur_px.width, cur_px.height, cur_px.channels) or {
-		_, _ := end_image_gen_watchdog(true, err.msg())
-		st.mu.unlock()
 		return image_err_resp(.bad_request, err.msg(), 'encode_failed')
 	})
 	mut pass_rows := []string{cap: iterations}
@@ -345,24 +349,17 @@ fn (mut h Handler) handle_image_loopback(req http.Request) http.Response {
 	mut last_seed := base.seed
 	mut total_ms := 0.0
 	for k := 0; k < iterations; k++ {
-		if is_image_gen_interrupted() {
-			timed_out, _ := end_image_gen_watchdog(true, 'image generation cancelled')
-			update_image_health_snapshot_locked(st)
-			st.mu.unlock()
-			if timed_out {
-				return image_err_resp(.request_timeout, 'Loopback exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
-			}
+		if get_image_interrupt_epoch() != entry_epoch {
 			return image_err_resp(.conflict, 'loopback cancelled', 'image_generation_cancelled')
+		}
+		if time.sys_mono_now() >= overall_deadline_ns {
+			return image_err_resp(.request_timeout, 'Loopback exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
 		}
 		if k > 0 && (math.abs(f64(zoom) - 1.0) >= 1e-6 || math.abs(f64(rotate_deg)) >= 1e-6) {
 			cur_px = diffusion.rotate_and_zoom_lanczos3(&cur_px, zoom, rotate_deg) or {
-				_, _ := end_image_gen_watchdog(true, err.msg())
-				st.mu.unlock()
 				return image_err_resp(.bad_request, err.msg(), 'loopback_transform_failed')
 			}
 			re_png := diffusion.encode_png(cur_px.pixels, cur_px.width, cur_px.height, cur_px.channels) or {
-				_, _ := end_image_gen_watchdog(true, err.msg())
-				st.mu.unlock()
 				return image_err_resp(.bad_request, err.msg(), 'encode_failed')
 			}
 			cur_b64 = base64.encode(re_png)
@@ -372,14 +369,32 @@ fn (mut h Handler) handle_image_loopback(req http.Request) http.Response {
 		pass_seed := if base.seed >= 0 { base.seed + i64(k) } else { i64(-1) }
 		pass_base := diffusion.ImageGenRequest{
 			...base
-			n:    1
-			seed: pass_seed
+			n:             1
+			seed:          pass_seed
+			output_format: if k < iterations - 1 { diffusion.OutputFormat.png } else { base.output_format }
 		}
 		edit_req := diffusion.ImageEditRequest{
 			base:      pass_base
 			image_b64: cur_b64
 			strength:  pass_str
 		}
+		// Lock only for the engine edit call so concurrent metadata/health/preprocess/cancel are not starved.
+		st.mu.@lock()
+		if get_image_interrupt_epoch() != entry_epoch {
+			st.mu.unlock()
+			return image_err_resp(.conflict, 'loopback cancelled', 'image_generation_cancelled')
+		}
+		if !st.enabled || st.engine == unsafe { nil } {
+			st.mu.unlock()
+			return image_err_resp(.service_unavailable, 'Image engine not configured', 'image_engine_unavailable')
+		}
+		rem_ns := overall_deadline_ns - time.sys_mono_now()
+		if rem_ns <= 0 {
+			st.mu.unlock()
+			return image_err_resp(.request_timeout, 'Loopback exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+		}
+		rem_ms := (rem_ns + 999_999) / 1_000_000
+		begin_image_gen_watchdog(rem_ms)
 		res := st.engine.edit(edit_req) or {
 			timed_out, cancelled := end_image_gen_watchdog(true, err.msg())
 			update_image_health_snapshot_locked(st)
@@ -392,27 +407,25 @@ fn (mut h Handler) handle_image_loopback(req http.Request) http.Response {
 			}
 			return image_err_resp(.bad_request, err.msg(), 'loopback_failed')
 		}
+		timed_out, _ := end_image_gen_watchdog(false, '')
+		update_image_health_snapshot_locked(st)
+		st.mu.unlock()
+		if timed_out {
+			return image_err_resp(.request_timeout, 'Loopback exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
+		}
 		if res.images.len == 0 {
-			_, _ := end_image_gen_watchdog(true, 'loopback pass returned no image')
-			st.mu.unlock()
 			return image_err_resp(.bad_request, 'loopback pass ${k} returned no image', 'loopback_failed')
 		}
 		mut pass_px := diffusion.decode_image(res.images[0].data) or {
-			_, _ := end_image_gen_watchdog(true, err.msg())
-			st.mu.unlock()
 			return image_err_resp(.bad_request, err.msg(), 'loopback_decode_failed')
 		}
 		if color_lock {
 			pass_px = diffusion.match_color_stats(&pass_px, &init_px, f32(1.0)) or {
-				_, _ := end_image_gen_watchdog(true, err.msg())
-				st.mu.unlock()
 				return image_err_resp(.bad_request, err.msg(), 'color_lock_failed')
 			}
 		}
 		cur_px = pass_px
 		enc_png := diffusion.encode_png(cur_px.pixels, cur_px.width, cur_px.height, cur_px.channels) or {
-			_, _ := end_image_gen_watchdog(true, err.msg())
-			st.mu.unlock()
 			return image_err_resp(.bad_request, err.msg(), 'encode_failed')
 		}
 		cur_b64 = base64.encode(enc_png)
@@ -421,12 +434,6 @@ fn (mut h Handler) handle_image_loopback(req http.Request) http.Response {
 		last_seed = res.seed
 		total_ms += res.duration_ms
 		pass_rows << '{"pass":${k},"strength":${pass_str:.4f},"seed":${res.seed},"width":${cur_px.width},"height":${cur_px.height},"duration_ms":${res.duration_ms:.2f}}'
-	}
-	timed_out, _ := end_image_gen_watchdog(false, '')
-	update_image_health_snapshot_locked(st)
-	st.mu.unlock()
-	if timed_out {
-		return image_err_resp(.request_timeout, 'Loopback exceeded ${timeout_ms}ms watchdog', 'image_generation_timeout')
 	}
 	return image_json_resp(.ok, '{"created":${time.now().unix()},"model":${jstr(last_model)},"arch":${jstr(last_arch)},"seed":${last_seed},"iterations_completed":${iterations},"duration_ms":${total_ms:.2f},"image_b64":${jstr(cur_b64)},"mime_type":"image/png","width":${cur_px.width},"height":${cur_px.height},"color_lock":${color_lock},"passes":[${pass_rows.join(',')}],"data":[{"b64_json":${jstr(cur_b64)},"mime_type":"image/png","width":${cur_px.width},"height":${cur_px.height},"channels":${cur_px.channels},"seed":${last_seed}}],"stateless":true}')
 }

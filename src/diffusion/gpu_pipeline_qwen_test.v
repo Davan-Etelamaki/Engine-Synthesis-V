@@ -164,10 +164,10 @@ fn test_qwen_gpu_pipeline_pure_helpers() {
 		channels: 3
 		mime:     'image/png'
 	}
-	blended := qp_blend_output_pixels(gen, 2, 1, 3, init_img, mask_img, 1.0)
+	blended := qp_blend_output_pixels(gen, 2, 1, 3, init_img, mask_img, 1.0, SoftBlendConfig{})!
 	assert blended == [u8(10), 20, 30, 200, 100, 50]
 	// Without mask, qp_blend_output_pixels returns gen unchanged (zero double-denoise ghosting).
-	unmasked := qp_blend_output_pixels(gen, 2, 1, 3, init_img, none, 0.5)
+	unmasked := qp_blend_output_pixels(gen, 2, 1, 3, init_img, none, 0.5, SoftBlendConfig{})!
 	assert unmasked == gen
 }
 
@@ -193,8 +193,10 @@ fn test_qwen_fixes_cpu_invariants() {
 		channels: 3
 		mime:     'image/png'
 	}
-	rs := qp_resize_pixels_bilinear(&src, 4, 4)
+	rs := normalize_init_image_rgb(&src, 4, 4)!
+	rs_canon := mask_resize_bilinear(&src, 4, 4)
 	assert rs.width == 4 && rs.height == 4 && rs.pixels.len == 48
+	assert rs.pixels == rs_canon.pixels
 	lm := qp_downsample_mask_to_latent(&src, 1, 2)
 	assert lm.len == 2 && lm[0] == 0.0 && lm[1] == 1.0
 
@@ -820,15 +822,18 @@ fn test_normalize_init_image_rgb_and_blend() {
 		height:   1
 		channels: 4
 	}
-	bl_rgba := qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, mask_keep_left, 1.0)
+	bl_rgba := qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, mask_keep_left, 1.0,
+		SoftBlendConfig{})!
 	assert bl_rgba[0] == 10 && bl_rgba[1] == 20 && bl_rgba[2] == 30
 	assert bl_rgba[3] == 200 && bl_rgba[4] == 100 && bl_rgba[5] == 50
 
-	bl_gray := qp_blend_output_pixels(gen3, 2, 2, 3, gray1, mask_keep_left, 1.0)
+	bl_gray := qp_blend_output_pixels(gen3, 2, 2, 3, gray1, mask_keep_left, 1.0,
+		SoftBlendConfig{})!
 	assert bl_gray[0] == 10 && bl_gray[1] == 10 && bl_gray[2] == 10
 
 	gen4 := [u8(200), 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255]
-	bl_alpha := qp_blend_output_pixels(gen4, 2, 2, 4, init_rgba_mismatch, mask_keep_left, 1.0)
+	bl_alpha := qp_blend_output_pixels(gen4, 2, 2, 4, init_rgba_mismatch, mask_keep_left, 1.0,
+		SoftBlendConfig{})!
 	assert bl_alpha[0] == 10 && bl_alpha[1] == 20 && bl_alpha[2] == 30 && bl_alpha[3] == 128
 	assert bl_alpha[4] == 200 && bl_alpha[7] == 255
 
@@ -839,18 +844,43 @@ fn test_normalize_init_image_rgb_and_blend() {
 		height:   2
 		channels: 1
 	}
-	assert qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, bad_mask, 1.0) == gen3
+	assert qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, bad_mask, 1.0,
+		SoftBlendConfig{})! == gen3
 
-	// 4-ch RGBA alpha-only mask (RGB=0, A=255 -> alpha=1.0; RGB=0, A=0 -> alpha=0.0).
-	mask_rgba_alpha_only := DecodedPixels{
+	// 4-ch RGBA mask uses canonical luma * alpha (no r==g==b==0 cliff).
+	mask_rgba_black := DecodedPixels{
 		pixels:   [u8(0), 0, 0, 0, 0, 0, 0, 255]
 		width:    2
 		height:   1
 		channels: 4
 	}
-	bl_rgba_mask := qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, mask_rgba_alpha_only, 1.0)
+	bl_rgba_mask := qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, mask_rgba_black,
+		1.0, SoftBlendConfig{})!
 	assert bl_rgba_mask[0] == 10 && bl_rgba_mask[1] == 20 && bl_rgba_mask[2] == 30
-	assert bl_rgba_mask[3] == 200 && bl_rgba_mask[4] == 100 && bl_rgba_mask[5] == 50
+	assert bl_rgba_mask[3] == 10 && bl_rgba_mask[4] == 20 && bl_rgba_mask[5] == 30
+
+	// Single-channel gray resize before interpolation prevents RGBA halo cliff:
+	// (0,0,0,0) -> 0, (255,255,255,255) -> 255. Upsampling 2x1 -> 4x1 at x=1,2 yields
+	// gray 64 (0.25) and 191 (0.75) rather than pre-multiplied RGB*A darkening.
+	mask_rgba_halo := DecodedPixels{
+		pixels:   [u8(0), 0, 0, 0, 255, 255, 255, 255]
+		width:    2
+		height:   1
+		channels: 4
+	}
+	init_4x1_zero := DecodedPixels{
+		pixels:   []u8{len: 4 * 1 * 3}
+		width:    4
+		height:   1
+		channels: 3
+	}
+	gen_4x1_200 := []u8{len: 4 * 1 * 3, init: u8(200)}
+	bl_halo := qp_blend_output_pixels(gen_4x1_200, 4, 1, 3, init_4x1_zero, mask_rgba_halo, 1.0,
+		SoftBlendConfig{})!
+	assert bl_halo[0] == 0
+	assert bl_halo[3] >= 48 && bl_halo[3] <= 52, 'expected ~50 (0.25*200), got ${bl_halo[3]}'
+	assert bl_halo[6] >= 148 && bl_halo[6] <= 152, 'expected ~150 (0.75*200), got ${bl_halo[6]}'
+	assert bl_halo[9] == 200
 
 	// 3-ch RGB mask uses luminance (pure green != channel 0).
 	mask_rgb_green := DecodedPixels{
@@ -859,10 +889,66 @@ fn test_normalize_init_image_rgb_and_blend() {
 		height:   1
 		channels: 3
 	}
-	bl_rgb_mask := qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, mask_rgb_green, 1.0)
+	bl_rgb_mask := qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, mask_rgb_green, 1.0,
+		SoftBlendConfig{})!
 	assert bl_rgb_mask[0] == 10 && bl_rgb_mask[1] == 20 && bl_rgb_mask[2] == 30
 	// luma(0,255,0) = 0.587 -> r: 0.587*200 + 0.413*10 = 121.53 -> 122
 	assert bl_rgb_mask[3] == 122
+
+	// Bilinear mask upsampling: 2x1 mask [0, 255] -> 4x1 yields smooth ramp (no stair-step).
+	init_4x1 := DecodedPixels{
+		pixels:   [u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+		width:    4
+		height:   1
+		channels: 3
+	}
+	gen_4x1 := []u8{len: 4 * 1 * 3, init: u8(200)}
+	bl_bi := qp_blend_output_pixels(gen_4x1, 4, 1, 3, init_4x1, mask_keep_left, 1.0,
+		SoftBlendConfig{})!
+	// Bilinear sample positions: x=0->0, x=1->64 (50), x=2->191 (150), x=3->255 (200).
+	assert bl_bi[0] == 0
+	assert bl_bi[3] > 35 && bl_bi[3] < 65
+	assert bl_bi[6] > 135 && bl_bi[6] < 165
+	assert bl_bi[9] == 200
+
+	// 7. normalize_init_image_rgb matches mask_resize_bilinear (half-pixel-center) for 2x1 -> 4x1.
+	init_2x1 := DecodedPixels{
+		pixels:   [u8(0), 0, 0, 255, 255, 255]
+		width:    2
+		height:   1
+		channels: 3
+	}
+	norm_4x1 := normalize_init_image_rgb(&init_2x1, 4, 1)!
+	expected_4x1 := mask_resize_bilinear(&init_2x1, 4, 1)
+	assert norm_4x1.pixels == expected_4x1.pixels
+	// Half-pixel-center samples at x=0,1,2,3 yield [0, 64, 191, 255], not align-corners [0, 85, 170, 255].
+	assert norm_4x1.pixels[3] >= 60 && norm_4x1.pixels[3] <= 68
+	assert norm_4x1.pixels[6] >= 187 && norm_4x1.pixels[6] <= 195
+
+	// 8. qp_blend_output_pixels applies soft_blend consistently with blend_decoded_inpaint_mask.
+	soft_cfg := SoftBlendConfig{
+		enabled:               true
+		schedule_bias:         1.0
+		transition_contrast:   8.0
+		preservation_strength: 0.5
+	}
+	mid_mask := DecodedPixels{
+		pixels:   [u8(0), 128, 200, 255]
+		width:    4
+		height:   1
+		channels: 1
+	}
+	bl_soft_off := qp_blend_output_pixels(gen_4x1, 4, 1, 3, init_4x1, mid_mask, 1.0, SoftBlendConfig{
+		enabled:               false
+		schedule_bias:         1.0
+		transition_contrast:   8.0
+		preservation_strength: 0.5
+	})!
+	bl_soft_on := qp_blend_output_pixels(gen_4x1, 4, 1, 3, init_4x1, mid_mask, 1.0, soft_cfg)!
+	assert bl_soft_on != bl_soft_off
+	mut ref_pixels := gen_4x1.clone()
+	blend_decoded_inpaint_mask(mut ref_pixels, &init_4x1, &mid_mask, 3, soft_cfg)!
+	assert bl_soft_on == ref_pixels
 }
 
 // Test: qp_normalize_control_map_rgb and blend_multi_control_maps_f32

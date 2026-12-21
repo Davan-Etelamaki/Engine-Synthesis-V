@@ -665,11 +665,17 @@ check_recursive_ai_edit_pass_cap_parity() {
 
 # Check H: prompt_assist_no_thinking_truncation
 check_prompt_assist_no_thinking_truncation() {
-    local srv="$1/src/server/image_prompt_assist.v" srv_clean="" body_fn="" ext_fn="" failed=0
+    local srv="$1/src/server/image_prompt_assist.v" plan="$1/src/server/image_prompt_assist_plan.v" srv_clean="" plan_clean="" body_fn="" ext_fn="" failed=0
     [[ -f "${srv}" ]] || { echo "FAIL [prompt_assist_no_thinking_truncation] missing ${srv}" >&2; return 1; }
     srv_clean="$(strip_c_comments "${srv}")"
     if ! body_fn="$(extract_fn_body "build_prompt_assist_upstream_body_ex" <<< "${srv_clean}")"; then
-        echo "FAIL [prompt_assist_no_thinking_truncation] build_prompt_assist_upstream_body_ex not found in ${srv}" >&2
+        if [[ -f "${plan}" ]]; then
+            plan_clean="$(strip_c_comments "${plan}")"
+            body_fn="$(extract_fn_body "build_prompt_assist_upstream_body_ex" <<< "${plan_clean}" || true)"
+        fi
+    fi
+    if [[ -z "${body_fn}" ]]; then
+        echo "FAIL [prompt_assist_no_thinking_truncation] build_prompt_assist_upstream_body_ex not found in ${srv} or ${plan}" >&2
         failed=1
     else
         if ! grep -qE '"reasoning_effort"[[:space:]]*:[[:space:]]*"none"' <<< "${body_fn}"; then
@@ -712,8 +718,8 @@ check_prompt_assist_no_thinking_truncation() {
 
 # Check I: ai_edit_chat_and_textarea_contract
 check_ai_edit_chat_and_textarea_contract() {
-    local html="$1/web/admin.html" js="$1/web/admin.js" srv="$1/src/server/image_prompt_assist.v" failed=0
-    local html_clean="" js_clean="" srv_clean="" pa_windows="" hdl_fn="" body_fn="" req_id=""
+    local html="$1/web/admin.html" js="$1/web/admin.js" srv="$1/src/server/image_prompt_assist.v" plan="$1/src/server/image_prompt_assist_plan.v" failed=0
+    local html_clean="" js_clean="" srv_clean="" plan_clean="" pa_windows="" hdl_fn="" body_fn="" req_id=""
     [[ -f "${html}" ]] || { echo "FAIL [ai_edit_chat_and_textarea_contract] missing ${html}" >&2; return 1; }
     [[ -f "${js}" ]] || { echo "FAIL [ai_edit_chat_and_textarea_contract] missing ${js}" >&2; return 1; }
     [[ -f "${srv}" ]] || { echo "FAIL [ai_edit_chat_and_textarea_contract] missing ${srv}" >&2; return 1; }
@@ -792,7 +798,13 @@ check_ai_edit_chat_and_textarea_contract() {
         fi
     fi
     if ! body_fn="$(extract_fn_body "build_prompt_assist_upstream_body_ex" <<< "${srv_clean}")"; then
-        echo "FAIL [ai_edit_chat_and_textarea_contract] build_prompt_assist_upstream_body_ex not found in ${srv}" >&2
+        if [[ -f "${plan}" ]]; then
+            plan_clean="$(strip_c_comments "${plan}")"
+            body_fn="$(extract_fn_body "build_prompt_assist_upstream_body_ex" <<< "${plan_clean}" || true)"
+        fi
+    fi
+    if [[ -z "${body_fn}" ]]; then
+        echo "FAIL [ai_edit_chat_and_textarea_contract] build_prompt_assist_upstream_body_ex not found in ${srv} or ${plan}" >&2
         failed=1
     else
         if ! grep -qF 'rev.chat_history' <<< "${body_fn}" || ! grep -qF 'rev.user_feedback' <<< "${body_fn}"; then
@@ -908,20 +920,23 @@ check_prompt_assist_robust_json_extract_and_retry() {
         failed=1
     else
         srv_clean="$(strip_c_comments "${srv_v}")"
-        if ! fmt_fn="$(extract_fn_body "format_prompt_assist_response_ex" <<< "${srv_clean}")"; then
-            echo "FAIL [prompt_assist_robust_json_extract_and_retry] format_prompt_assist_response_ex not found in ${srv_v}" >&2
+        if ! fmt_fn="$(extract_fn_body "format_prompt_assist_response_typed" <<< "${srv_clean}")"; then
+            fmt_fn="$(extract_fn_body "format_prompt_assist_response_ex" <<< "${srv_clean}" || true)"
+        fi
+        if [[ -z "${fmt_fn}" ]]; then
+            echo "FAIL [prompt_assist_robust_json_extract_and_retry] format_prompt_assist_response_typed/ex not found in ${srv_v}" >&2
             failed=1
         else
             if ! grep -qE 'decode_prompt_assist_json_object[[:space:]]*\(' <<< "${fmt_fn}"; then
-                echo "FAIL [prompt_assist_robust_json_extract_and_retry] format_prompt_assist_response_ex must call decode_prompt_assist_json_object()" >&2
+                echo "FAIL [prompt_assist_robust_json_extract_and_retry] format_prompt_assist_response_typed/ex must call decode_prompt_assist_json_object()" >&2
                 failed=1
             fi
             if grep -qF "!json_candidate.starts_with('{')" <<< "${fmt_fn}"; then
-                echo "FAIL [prompt_assist_robust_json_extract_and_retry] format_prompt_assist_response_ex must not use !json_candidate.starts_with('{')" >&2
+                echo "FAIL [prompt_assist_robust_json_extract_and_retry] format_prompt_assist_response_typed/ex must not use !json_candidate.starts_with('{')" >&2
                 failed=1
             fi
             if ! grep -qw 'parse_error' <<< "${fmt_fn}"; then
-                echo "FAIL [prompt_assist_robust_json_extract_and_retry] format_prompt_assist_response_ex must emit parse_error" >&2
+                echo "FAIL [prompt_assist_robust_json_extract_and_retry] format_prompt_assist_response_typed/ex must emit parse_error" >&2
                 failed=1
             fi
         fi

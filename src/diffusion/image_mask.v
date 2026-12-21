@@ -73,20 +73,7 @@ fn mask_extract_gray(mask &DecodedPixels) []u8 {
 	ch := mask.channels
 	mut gray := []u8{len: n}
 	for i := 0; i < n; i++ {
-		off := i * ch
-		r := f32(mask.pixels[off])
-		g := f32(mask.pixels[off + 1])
-		b := f32(mask.pixels[off + 2])
-		lum := 0.299 * r + 0.587 * g + 0.114 * b
-		if ch == 4 {
-			a := f32(mask.pixels[off + 3])
-			if a < 255.0 {
-				// Use alpha directly when RGB is black/zero, otherwise composite luminance by alpha.
-				gray[i] = mask_clamp_u8_f32(if lum <= 0.5 { a } else { lum * (a / 255.0) })
-				continue
-			}
-		}
-		gray[i] = mask_clamp_u8_f32(lum)
+		gray[i] = mask_clamp_u8_f32(mask_pixel_luma_f32(mask.pixels, i * ch, ch) * f32(255.0))
 	}
 	return gray
 }
@@ -615,6 +602,10 @@ pub fn paste_feathered_crop(base &DecodedPixels, patch &DecodedPixels, mask &Dec
 			b_off := (by * base.width + bx) * ch
 			p_off := (dy * box.w + dx) * pch
 			for c := 0; c < ch; c++ {
+				if c == 3 && pch < 4 {
+					// Preserve base alpha when pasting an opaque RGB patch onto an RGBA base.
+					continue
+				}
 				pv := if c < pch { f32(fit_patch.pixels[p_off + c]) } else { f32(255.0) }
 				out[b_off + c] = mask_clamp_u8_f32(f32(base.pixels[b_off + c]) * inv_a + pv * alpha)
 			}
@@ -749,12 +740,14 @@ fn blend_decoded_inpaint_mask(mut pixels []u8, src &DecodedPixels, m &DecodedPix
 			alpha := eff_vals[py * final_w + px]
 			for c := 0; c < out_ch; c++ {
 				pi := (py * final_w + px) * out_ch + c
-				si := (py * src.width + px) * src.channels + if c < src.channels {
-					c
+				sv := if c < src.channels {
+					f32(src.pixels[(py * src.width + px) * src.channels + c])
+				} else if c == 3 {
+					f32(255.0)
 				} else {
-					0
+					f32(src.pixels[(py * src.width + px) * src.channels])
 				}
-				pixels[pi] = u8(f32(src.pixels[si]) * (f32(1.0) - alpha) + f32(pixels[pi]) * alpha)
+				pixels[pi] = mask_clamp_u8_f32(sv * (f32(1.0) - alpha) + f32(pixels[pi]) * alpha)
 			}
 		}
 	}

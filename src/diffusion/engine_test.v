@@ -1244,3 +1244,229 @@ fn test_engine_single_feather_contract_and_gen_fn_guards() {
 		assert false, 'unsupported guidance_mode=pag must fail loudly'
 	}
 }
+
+// Test: test_inpaint_full_res_color_match_uses_unfilled_ref
+// Purpose: Verify engine.edit() matches generated colors against the un-filled source crop
+// (not work_init after apply_inpaint_fill) when inpaint_full_res and color_match are enabled.
+fn test_inpaint_full_res_color_match_uses_unfilled_ref() {
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		models_dir:        '/tmp/nonexistent_cm_ref_models'
+		vram_budget_bytes: u64(512) * u64(1024) * u64(1024)
+	})
+	eng.register_backend('cm_ref_probe', RegisteredBackend{
+		name:        'cm_ref_probe'
+		arch:        .qwen_image_21
+		generate_fn: fn (_ WorkflowPlan, seed i64, init_image ?DecodedPixels, _ ?DecodedPixels, _ []EncodedImage, _ f32, _ int) !EncodedImage {
+			init_px := init_image or { return error('missing init_px') }
+			// Return a mid-gray-varying patch so match_color_stats shifts mean toward ref_px.
+			mut out := []u8{len: init_px.width * init_px.height * 3}
+			for i := 0; i < init_px.width * init_px.height; i++ {
+				v := u8(100 + (i % 41))
+				out[i * 3] = v
+				out[i * 3 + 1] = v
+				out[i * 3 + 2] = v
+			}
+			return encode_image(out, init_px.width, init_px.height, 3, .png, 90, seed)
+		}
+	})!
+	// Source image is bright red-ish (R=200, G=180, B=160); mask fills center with noise/neutral.
+	w := 128
+	h := 128
+	mut src := []u8{len: w * h * 3}
+	for i := 0; i < w * h; i++ {
+		d := i % 11
+		src[i * 3] = u8(200 + d)
+		src[i * 3 + 1] = u8(180 + d)
+		src[i * 3 + 2] = u8(160 + d)
+	}
+	// Small center mask so inpaint_full_res crop is strictly smaller than 128x128.
+	mut m := []u8{len: w * h * 3, init: u8(0)}
+	for y := 48; y < 80; y++ {
+		for x := 48; x < 80; x++ {
+			off := (y * w + x) * 3
+			m[off] = 255
+			m[off + 1] = 255
+			m[off + 2] = 255
+		}
+	}
+	img_b64 := base64.encode(encode_png(src, w, h, 3) or { panic(err) })
+	mask_b64 := base64.encode(encode_png(m, w, h, 3) or { panic(err) })
+	res := eng.edit(ImageEditRequest{
+		base:                     ImageGenRequest{
+			model:       'cm_ref_probe'
+			prompt:      'match unfilled ref'
+			width:       w
+			height:      h
+			steps:       2
+			color_match: 'stats'
+		}
+		image_b64:                img_b64
+		mask_b64:                 mask_b64
+		inpaint_fill:             .latent_noise
+		inpaint_full_res:         true
+		inpaint_full_res_padding: 8
+		mask_feather:             0
+		strength:                 0.8
+	})!
+	dec := decode_image(res.images[0].data) or { panic(err) }
+	// Center pixel (masked) must reflect warm R > G > B from unfilled source, not neutral noise.
+	off := (64 * w + 64) * 3
+	r := int(dec.pixels[off])
+	g := int(dec.pixels[off + 1])
+	b := int(dec.pixels[off + 2])
+	assert r > g && g > b, 'expected warm R>G>B from unfilled ref, got (${r},${g},${b})'
+	assert r > 180, 'expected bright R>180 from unfilled ref, got ${r}'
+}
+
+// Test: test_tiled_upscale_edge_tile_stride_alignment
+// Purpose: Verify tiled_upscale pads non-aligned edge tiles up to arch_pixel_stride before
+// invoking backend.generate_fn and crops returned tiles back to exact spec.w x spec.h.
+fn test_tiled_upscale_edge_tile_stride_alignment() {
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		models_dir:        '/tmp/nonexistent_tiled_align_models'
+		vram_budget_bytes: u64(512) * u64(1024) * u64(1024)
+	})
+	mut seen_calls := [0]
+	eng.register_backend('tiled_align_probe', RegisteredBackend{
+		name:        'tiled_align_probe'
+		arch:        .sd15
+		generate_fn: fn [mut seen_calls] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, _ ?DecodedPixels, _ []EncodedImage, _ f32, _ int) !EncodedImage {
+			init_px := init_image or { return error('missing init_px') }
+			seen_calls[0]++
+			assert init_px.width % 64 == 0, 'tile width ${init_px.width} not aligned to 64'
+			assert init_px.height % 64 == 0, 'tile height ${init_px.height} not aligned to 64'
+			assert plan.stages[0].width == init_px.width
+			assert plan.stages[0].height == init_px.height
+			return encode_image(init_px.pixels, init_px.width, init_px.height, init_px.channels,
+				.png, 90, seed)
+		}
+	})!
+	// 100x80 with scale=1.5 -> canvas 150x120 (not divisible by SD1.5 stride 64).
+	src := []u8{len: 100 * 80 * 3, init: u8(120)}
+	img_b64 := base64.encode(encode_png(src, 100, 80, 3) or { panic(err) })
+	res := eng.edit(ImageEditRequest{
+		base:          ImageGenRequest{
+			model:  'tiled_align_probe'
+			prompt: 'upscale'
+			width:  128
+			height: 128
+			steps:  2
+		}
+		image_b64:     img_b64
+		tiled_upscale: TiledUpscaleConfig{
+			enabled:   true
+			scale:     1.5
+			tile_size: 128
+			overlap:   32
+			denoise:   0.35
+		}
+	})!
+	assert seen_calls[0] > 0
+	dec := decode_image(res.images[0].data) or { panic(err) }
+	assert dec.width == 150 && dec.height == 120
+
+	// Combining inpaint_full_res and tiled_upscale must fail fast.
+	mask_b64 := base64.encode(encode_png([]u8{len: 100 * 80 * 3, init: u8(255)}, 100, 80, 3) or {
+		panic(err)
+	})
+	if _ := eng.edit(ImageEditRequest{
+		base:             ImageGenRequest{
+			model:  'tiled_align_probe'
+			prompt: 'conflict'
+			width:  128
+			height: 128
+			steps:  2
+		}
+		image_b64:        img_b64
+		mask_b64:         mask_b64
+		inpaint_full_res: true
+		tiled_upscale:    TiledUpscaleConfig{
+			enabled:   true
+			scale:     1.5
+			tile_size: 128
+			overlap:   32
+			denoise:   0.35
+		}
+	}) {
+		assert false, 'expected inpaint_full_res + tiled_upscale conflict to fail'
+	}
+}
+
+// Test: test_inpaint_full_res_feathered_paste_avoids_fill_halo
+// Purpose: Verify inpaint_full_res with non-original inpaint_fill and mask_feather > 0
+// blends rim pixels against un-filled init_px using processed_mask instead of binarizing.
+fn test_inpaint_full_res_feathered_paste_avoids_fill_halo() {
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		models_dir:        '/tmp/nonexistent_halo_models'
+		vram_budget_bytes: u64(512) * u64(1024) * u64(1024)
+	})
+	eng.register_backend('halo_probe', RegisteredBackend{
+		name:        'halo_probe'
+		arch:        .qwen_image_21
+		generate_fn: fn (_ WorkflowPlan, seed i64, init_image ?DecodedPixels, _ ?DecodedPixels, _ []EncodedImage, _ f32, _ int) !EncodedImage {
+			init_px := init_image or { return error('missing init_px') }
+			// Emit pure red (255, 0, 0) everywhere inside the crop.
+			mut out := []u8{len: init_px.width * init_px.height * 3}
+			for i := 0; i < init_px.width * init_px.height; i++ {
+				out[i * 3] = 255
+			}
+			return encode_image(out, init_px.width, init_px.height, 3, .png, 90, seed)
+		}
+	})!
+	w := 128
+	h := 128
+	// Source is pure blue (0, 0, 255).
+	mut src := []u8{len: w * h * 3}
+	for i := 0; i < w * h; i++ {
+		src[i * 3 + 2] = 255
+	}
+	// Small center mask so inpaint_full_res crop is strictly smaller than 128x128.
+	mut m := []u8{len: w * h * 3}
+	for y := 48; y < 80; y++ {
+		for x := 48; x < 80; x++ {
+			off := (y * w + x) * 3
+			m[off] = 255
+			m[off + 1] = 255
+			m[off + 2] = 255
+		}
+	}
+	img_b64 := base64.encode(encode_png(src, w, h, 3) or { panic(err) })
+	mask_b64 := base64.encode(encode_png(m, w, h, 3) or { panic(err) })
+	res := eng.edit(ImageEditRequest{
+		base:                     ImageGenRequest{
+			model:  'halo_probe'
+			prompt: 'feather rim check'
+			width:  w
+			height: h
+			steps:  2
+		}
+		image_b64:                img_b64
+		mask_b64:                 mask_b64
+		inpaint_fill:             .latent_noise
+		inpaint_full_res:         true
+		inpaint_full_res_padding: 16
+		mask_feather:             8
+		strength:                 0.8
+	})!
+	dec := decode_image(res.images[0].data) or { panic(err) }
+	raw_m := decode_image(base64.decode(mask_b64)) or { panic(err) }
+	proc_m := process_inpaint_mask(&raw_m, 0, 8, false)!
+	gray := mask_extract_gray(&proc_m)
+	mut checked_rim := 0
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			mv := gray[y * w + x]
+			if mv > 40 && mv < 215 {
+				off := (y * w + x) * 3
+				alpha := f32(mv) / f32(255.0)
+				exp_r := int(alpha * 255.0)
+				exp_b := int((f32(1.0) - alpha) * 255.0)
+				assert int(dec.pixels[off]) >= exp_r - 2 && int(dec.pixels[off]) <= exp_r + 2
+				assert dec.pixels[off + 1] <= 1
+				assert int(dec.pixels[off + 2]) >= exp_b - 2 && int(dec.pixels[off + 2]) <= exp_b + 2
+				checked_rim++
+			}
+		}
+	}
+	assert checked_rim > 0, 'expected feathered rim pixels to verify'
+}

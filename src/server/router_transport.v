@@ -645,6 +645,14 @@ fn detect_streaming_sse_request(req http.Request, path string) (bool, map[string
 		return false, map[string]json2.Any{}
 	}
 	norm_path := if path.len > 1 { path.trim_right('/') } else { path }
+	if norm_path == '/v1/image/agent/edit' {
+		if m := decode_json_object(req.data) {
+			return true, m
+		}
+		return true, {
+			'__es_invalid_json': json2.Any(true)
+		}
+	}
 	if norm_path !in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
 		'/v1/v1/messages'] {
 		return false, map[string]json2.Any{}
@@ -789,6 +797,13 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 					false) or {}
 				drain_before_close(mut conn, 65536)
 				return
+			}
+			if path == '/v1/image/agent/edit' {
+				if _ := sse_map['__es_invalid_json'] {
+					write_http_response_pooled(mut conn, mut h.buf_pool, err_resp(.bad_request, 'Invalid JSON body', 'invalid_json'), false) or {}
+					drain_before_close(mut conn, 65536)
+					return
+				}
 			}
 			mut sse_tenant_key := ''
 			if h.tenant_quotas.tenants.len > 0 {

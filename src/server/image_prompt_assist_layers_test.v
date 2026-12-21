@@ -10,6 +10,11 @@ import kv
 import math
 import net.http
 
+fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, ctx, rev)
+	return out
+}
+
 fn test_layers_backwards_compat_and_12_layer_merge_cap() {
 	// Legacy composite_ops entry parses identically with default layer fields.
 	raw_leg := json2.decode[json2.Any]('[{"ref":"face_ok","src_region":[0.2,0.1,0.6,0.5],"dst_region":[0.2,0.1,0.6,0.5],"feather":12,"opacity":0.85,"protect":true}]') or {
@@ -189,7 +194,7 @@ fn test_layers_svg_sanitizer_xss_ssrf_xxe_and_plan_roundtrip() {
 	assert rules.contains('"mask_shapes"')
 	assert rules.contains('"layers"')
 	assert rules.contains('"cutout_bg":true')
-	assert rules.contains('16 Photoshop modes')
+	assert rules.contains('30 Photoshop modes')
 
 	bad_svg_esc := '<svg><script>alert(1)</script></svg>'
 	good_svg_esc := '<svg viewBox=\\"0 0 100 100\\"><circle cx=\\"50\\" cy=\\"50\\" r=\\"20\\" fill=\\"#ff0000\\"/></svg>'
@@ -618,4 +623,128 @@ fn test_layers_mask_shapes_circle_xywh_radius_and_full_canvas_polygon() {
 
 	assert shapes[3].shape_type == 'polygon'
 	assert shapes[3].points.len == 3
+}
+
+fn test_track_a_skip_diffusion_typed_ok_stack_repair_and_scan_rules() {
+	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
+		false, [], [])
+	// 1. skip_diffusion forced false when both editor_ops and composite_ops are empty.
+	ok_empty, out_empty := format_prompt_assist_response_typed('plan_edit',
+		'{"edit_mode":"composite","skip_diffusion":true,"prompt":"noop"}', 'base', '', ctx,
+		PromptAssistReviewCtx{})
+	assert ok_empty == true
+	assert ((json2.decode[json2.Any](out_empty) or { panic(err) }).as_map()['skip_diffusion'] or {
+		panic('missing')
+	}).bool() == false
+
+	// 2. Typed ok=true even when text contains literal '"ok":false'.
+	ok_lit, out_lit := format_prompt_assist_response_typed('plan_edit',
+		'{"prompt":"sign reading \\"ok\\":false","notes":"literal check"}', 'base', '', ctx,
+		PromptAssistReviewCtx{})
+	assert ok_lit == true
+	assert out_lit.contains('literal check')
+
+	// 3. Mismatched delimiter stack in repair_truncated_llm_json_object returns none.
+	assert repair_truncated_llm_json_object('{"prompt":"a","regions":[{"x1":0.1]}') == none
+	assert repair_truncated_llm_json_object('{"prompt":"a","regions":[0.1}') == none
+
+	// 4. Scan-to-Art routing & CN defaults present in prompt rules.
+	rules := prompt_assist_plan_edit_rules(ctx)
+	assert rules.contains('SCAN-TO-ART ROUTING:')
+	assert rules.contains('scribble')
+	assert rules.contains('lineart')
+	assert rules.contains('0.65..0.85')
+	assert rules.contains('0.60..0.75')
+	assert rules.contains('Pony caution')
+	assert rules.contains('sketch, pencil, monochrome, paper texture, scan artifacts')
+	assert rules.contains('white-on-black')
+	assert rules.contains('30 Photoshop modes')
+
+	// 5. preserve_mask_polarity emitted when has_mask=true and no sel.* editor_ops.
+	mask_ctx := PromptAssistModelContext{
+		...ctx
+		has_mask: true
+	}
+	_, mp_out := format_prompt_assist_response_typed('plan_edit',
+		'{"edit_mode":"inpaint","prompt":"hat","mask_params":{"invert_mask":true}}', 'base', '',
+		mask_ctx, PromptAssistReviewCtx{})
+	mp := ((json2.decode[json2.Any](mp_out) or { panic(err) }).as_map()['mask_params'] or {
+		panic('missing')
+	}).as_map()
+	assert (mp['invert_mask'] or { panic('missing') }).bool() == false
+	assert (mp['preserve_mask_polarity'] or { panic('missing') }).bool() == true
+
+	// 6. parse_raw_editor_ops accepts params + args and drops non-object bags.
+	ed_ops := parse_raw_editor_ops(json2.decode[json2.Any]('[{"op":"tone.hsl","params":{"saturation":2.5},"args":{"saturation":-0.5,"hue":15}},{"op":"tone.balance","params":"bad"},{"op":"tone.levels","args":[1,2,3]}]') or {
+		panic(err)
+	})
+	assert ed_ops.len == 1
+	assert ed_ops[0].args_json.contains('"saturation":1')
+	assert ed_ops[0].args_json.contains('"hue":15')
+
+	// 7. parse_raw_editor_ops merges top-level fields not present in params/args.
+	merged_ops := parse_raw_editor_ops(json2.decode[json2.Any]('[{"op":"tone.hsl","params":{"saturation":0.4},"hue":30,"lightness":-0.2}]') or {
+		panic(err)
+	})
+	assert merged_ops.len == 1
+	assert merged_ops[0].args_json.contains('"saturation":0.4000')
+	assert merged_ops[0].args_json.contains('"hue":30')
+	assert merged_ops[0].args_json.contains('"lightness":-0.2000')
+}
+
+fn test_clamp_editor_op_number_op_aware_ranges() {
+	assert clamp_editor_op_number('tone.colorize', 'hue', 300.0) == 300.0
+	assert clamp_editor_op_number('tone.colorize', 'hue_deg', 400.0) == 360.0
+	assert clamp_editor_op_number('tone.colorize', 'hue', -10.0) == 0.0
+	assert clamp_editor_op_number('tone.hsl', 'hue', 220.0) == 180.0
+	assert clamp_editor_op_number('xform.liquify', 'strength', -1.5) == -1.5
+	assert clamp_editor_op_number('xform.liquify', 'strength', 3.0) == 2.0
+	assert clamp_editor_op_number('tone.hsl', 'strength', -1.5) == 0.0
+	assert clamp_editor_op_number('fx.sharpen', 'amount', 4.8) == 4.8
+	assert clamp_editor_op_number('fx.sharpen', 'amount', 9.0) == 5.0
+	assert clamp_editor_op_number('fx.vignette', 'amount', 4.8) == 4.0
+}
+
+fn test_sanitize_svg_hardening_and_text_double_slash() {
+	// xml:base, control byte, and double <svg> root must be rejected.
+	if _ := sanitize_prompt_assist_svg('<svg xmlns="http://www.w3.org/2000/svg" xml:base="http://x"><rect/></svg>') {
+		assert false, 'xml:base must be rejected'
+	}
+	if _ := sanitize_prompt_assist_svg('<svg xmlns="http://www.w3.org/2000/svg"><text>hi\x01</text></svg>') {
+		assert false, 'control byte must be rejected'
+	}
+	if _ := sanitize_prompt_assist_svg('<svg xmlns="http://www.w3.org/2000/svg"></svg><svg></svg>') {
+		assert false, 'multiple svg roots must be rejected'
+	}
+	// Protocol-relative URL in href/url() must still be rejected.
+	if _ := sanitize_prompt_assist_svg('<svg xmlns="http://www.w3.org/2000/svg"><use href="//evil.example/x"/></svg>') {
+		assert false, 'protocol-relative href must be rejected'
+	}
+	// Literal // inside <text> must be allowed.
+	ok := sanitize_prompt_assist_svg('<svg xmlns="http://www.w3.org/2000/svg"><text>a // b</text></svg>') or {
+		panic(err)
+	}
+	assert ok.contains('a // b')
+}
+
+fn test_repair_truncated_llm_json_strips_incomplete_unicode_escape() {
+	trunc := '{"edit_mode":"edit","prompt":"caf\\u00'
+	repaired := repair_truncated_llm_json_object(trunc) or {
+		panic('expected repair to succeed')
+	}
+	decoded := json2.decode[json2.Any](repaired) or { panic(err) }
+	m := decoded.as_map()
+	assert (m['prompt'] or { panic('missing prompt') }).str() == 'caf'
+}
+
+fn test_parse_mask_shapes_ellipse_bbox_coords() {
+	raw := json2.decode[json2.Any]('[{"type":"ellipse","x1":0.2,"y1":0.1,"x2":0.8,"y2":0.9},{"type":"ellipse","x1":0.7,"y1":0.6,"x2":0.3,"y2":0.2},{"type":"ellipse","x1":0.0,"y1":0.0,"x2":1.0,"y2":1.0}]') or {
+		panic(err)
+	}
+	ms := parse_prompt_assist_mask_shapes(raw)
+	assert ms.len == 2, 'expected 2 valid ellipses (full-canvas rejected), got ${ms.len}'
+	assert math.abs(ms[0].cx - 0.5) < 1e-6 && math.abs(ms[0].cy - 0.5) < 1e-6
+	assert math.abs(ms[0].rx - 0.3) < 1e-6 && math.abs(ms[0].ry - 0.4) < 1e-6
+	assert math.abs(ms[1].cx - 0.5) < 1e-6 && math.abs(ms[1].cy - 0.4) < 1e-6
+	assert math.abs(ms[1].rx - 0.2) < 1e-6 && math.abs(ms[1].ry - 0.2) < 1e-6
 }

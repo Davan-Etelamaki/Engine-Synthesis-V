@@ -295,3 +295,98 @@ fn test_inpaint_crop_align_and_291_mask_regression() {
 		assert lat_w % 8 == 0 && lat_h % 8 == 0, 'expected latent dims divisible by 8, got ${lat_w}x${lat_h}'
 	}
 }
+
+fn test_paste_feathered_crop_preserves_base_alpha_for_rgb_patch() {
+	w := 16
+	h := 16
+	mut base_px := []u8{len: w * h * 4}
+	for i := 0; i < w * h; i++ {
+		base_px[i * 4] = 20
+		base_px[i * 4 + 1] = 40
+		base_px[i * 4 + 2] = 60
+		base_px[i * 4 + 3] = 128 // partial alpha must survive 3-channel patch paste
+	}
+	base := DecodedPixels{
+		pixels:   base_px
+		width:    w
+		height:   h
+		channels: 4
+		mime:     'image/png'
+	}
+	patch := make_solid_rgb(8, 8, 220, 180, 100)
+	base_mask := make_rect_mask(w, h, 4, 4, 11, 11)
+	mut m_px := base_mask.pixels.clone()
+	// Half-alpha feather pixel at (5, 5) to verify RGB blends while alpha stays 128.
+	m_off := (5 * w + 5) * 3
+	m_px[m_off] = 128
+	m_px[m_off + 1] = 128
+	m_px[m_off + 2] = 128
+	mask := DecodedPixels{
+		...base_mask
+		pixels: m_px
+	}
+	box := InpaintCropBox{ x: 4, y: 4, w: 8, h: 8 }
+	comp := paste_feathered_crop(&base, &patch, &mask, box) or { panic(err) }
+	assert comp.channels == 4
+	in_off := (6 * w + 6) * 4
+	assert comp.pixels[in_off] == 220 && comp.pixels[in_off + 1] == 180 && comp.pixels[in_off + 2] == 100
+	assert comp.pixels[in_off + 3] == 128, 'expected base alpha 128 preserved, got ${comp.pixels[in_off + 3]}'
+	feath_off := (5 * w + 5) * 4
+	assert comp.pixels[feath_off] > 20 && comp.pixels[feath_off] < 220
+	assert comp.pixels[feath_off + 3] == 128, 'expected feathered base alpha 128 preserved, got ${comp.pixels[feath_off + 3]}'
+	out_off := (1 * w + 1) * 4
+	assert comp.pixels[out_off] == 20 && comp.pixels[out_off + 3] == 128
+}
+
+fn test_mask_extract_gray_matches_luma_no_alpha_cliff() {
+	// Canonical RGBA mask parity between mask_extract_gray and mask_pixel_luma_f32:
+	// no cliff between (0,0,0,255) and (0,0,0,254), and opaque white brush is 255.
+	px := [
+		u8(0), 0, 0, 255, // unmasked opaque black
+		0, 0, 0, 254, // must match (0,0,0,255) with zero cliff
+		255, 255, 255, 255, // masked opaque white
+		255, 255, 255, 128, // half-alpha white -> ~128
+		128, 128, 128, 255, // half-gray opaque -> 128
+		0, 0, 0, 0, // transparent black -> 0
+	]
+	mask := DecodedPixels{
+		pixels:   px
+		width:    6
+		height:   1
+		channels: 4
+		mime:     'image/png'
+	}
+	gray := mask_extract_gray(&mask)
+	for i := 0; i < 6; i++ {
+		want := mask_clamp_u8_f32(mask_pixel_luma_f32(px, i * 4, 4) * f32(255.0))
+		assert gray[i] == want, 'pixel ${i}: gray=${gray[i]} != luma=${want}'
+	}
+	assert gray[0] == 0
+	assert gray[1] == 0
+	assert gray[2] == 255
+	assert gray[3] == 128
+	assert gray[4] == 128
+	assert gray[5] == 0
+}
+
+fn test_blend_decoded_inpaint_mask_3ch_to_4ch_alpha_255() {
+	src := DecodedPixels{
+		pixels:   [u8(30), 100, 180, 30, 100, 180] // R=30 must NOT leak into alpha
+		width:    2
+		height:   1
+		channels: 3
+		mime:     'image/png'
+	}
+	mask := DecodedPixels{
+		pixels:   [u8(0), 255]
+		width:    2
+		height:   1
+		channels: 1
+		mime:     'image/png'
+	}
+	mut out := [u8(200), 150, 50, 255, 200, 150, 50, 255]
+	blend_decoded_inpaint_mask(mut out, &src, &mask, 4, SoftBlendConfig{})!
+	assert out[0] == 30 && out[1] == 100 && out[2] == 180
+	assert out[3] == 255, 'expected alpha 255 for 3ch->4ch blend, got ${out[3]}'
+	assert out[4] == 200 && out[5] == 150 && out[6] == 50 && out[7] == 255
+}

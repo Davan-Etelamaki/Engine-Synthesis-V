@@ -2549,9 +2549,10 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 .img-studio-canvas-stage {
 	position: relative;
-	width: 100%;
+	width: auto;
 	height: auto;
-	max-width: 440px;
+	max-width: 100%;
+	max-height: 70vh;
 	aspect-ratio: 1 / 1;
 	margin: 0 auto;
 	border: 1px solid var(--border);
@@ -3114,6 +3115,272 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	word-break: break-word;
 	font-size: 11.5px;
 	line-height: 1.4;
+}
+/* Agentic Image Edit Chat (Tools) */
+.img-agent-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 6px;
+	border: 1px solid rgba(56, 189, 248, 0.35);
+	border-radius: var(--radius-sm);
+	background: rgba(9, 13, 22, 0.82);
+}
+.img-agent-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	flex-wrap: wrap;
+	font-size: 11px;
+}
+.img-agent-log {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	max-height: 260px;
+	overflow-y: auto;
+	padding: 4px;
+	border: 1px solid rgba(35, 47, 68, 0.75);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 14, 20, 0.55);
+}
+.img-agent-log:empty {
+	display: none;
+}
+.img-agent-msg {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	padding: 6px 8px;
+	border-radius: var(--radius-sm);
+	border: 1px solid rgba(51, 65, 85, 0.65);
+	font-size: 11.5px;
+	line-height: 1.4;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+.img-agent-msg.user {
+	background: rgba(14, 116, 144, 0.22);
+	border-color: rgba(56, 189, 248, 0.4);
+	align-self: flex-end;
+	max-width: 92%;
+}
+.img-agent-msg.assistant {
+	background: rgba(15, 23, 42, 0.82);
+	border-color: rgba(71, 85, 105, 0.55);
+	align-self: flex-start;
+	max-width: 98%;
+}
+.img-agent-msg-head {
+	display: flex;
+	justify-content: space-between;
+	gap: 8px;
+	font-size: 10px;
+	font-weight: 600;
+	color: var(--dim);
+}
+.img-agent-thinking {
+	border: 1px solid rgba(100, 116, 139, 0.45);
+	border-radius: var(--radius-sm);
+	background: rgba(15, 23, 42, 0.5);
+	padding: 4px 6px;
+	font-size: 11px;
+}
+.img-agent-thinking > summary {
+	cursor: pointer;
+	color: var(--dim);
+	font-size: 10.5px;
+	font-weight: 600;
+	user-select: none;
+}
+.img-agent-thinking-body {
+	margin-top: 4px;
+	white-space: pre-wrap;
+	word-break: break-word;
+	color: rgba(203, 213, 225, 0.86);
+	font-family: var(--mono, ui-monospace, monospace);
+	font-size: 10.5px;
+	max-height: 160px;
+	overflow-y: auto;
+}
+.img-agent-tool-card {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 5px 8px;
+	border: 1px solid rgba(71, 85, 105, 0.6);
+	border-radius: var(--radius-sm);
+	background: rgba(17, 24, 39, 0.85);
+	font-size: 11px;
+}
+.img-agent-tool-card.ok {
+	border-color: rgba(52, 211, 153, 0.45);
+}
+.img-agent-tool-card.err {
+	border-color: rgba(248, 113, 113, 0.5);
+}
+.img-agent-tool-icon {
+	width: 14px;
+	height: 14px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 auto;
+	font-weight: 700;
+}
+.img-agent-spinner {
+	width: 12px;
+	height: 12px;
+	border: 2px solid rgba(125, 211, 252, 0.3);
+	border-top-color: #7dd3fc;
+	border-radius: 50%;
+	animation: img-agent-spin 0.8s linear infinite;
+}
+@keyframes img-agent-spin {
+	to { transform: rotate(360deg); }
+}
+.img-agent-tool-main {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+	flex: 1 1 auto;
+}
+.img-agent-tool-title {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	font-weight: 600;
+	color: #e2e8f0;
+}
+.img-agent-tool-meta {
+	font-size: 10px;
+	color: var(--dim);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.img-agent-thumb {
+	width: 44px;
+	height: 44px;
+	object-fit: cover;
+	border-radius: 4px;
+	border: 1px solid rgba(125, 211, 252, 0.45);
+	cursor: pointer;
+	flex: 0 0 auto;
+	background: #0b0e14;
+}
+.img-agent-staged-list {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+.img-agent-staged-list:empty {
+	display: none;
+}
+.img-agent-staged-card {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 6px;
+	border: 1px solid rgba(56, 189, 248, 0.4);
+	border-radius: var(--radius-sm);
+	background: rgba(12, 74, 110, 0.2);
+}
+.img-agent-staged-info {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+	flex: 1 1 auto;
+	font-size: 11px;
+}
+.img-agent-staged-actions {
+	display: flex;
+	gap: 4px;
+	flex: 0 0 auto;
+}
+.img-agent-ask-card {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	padding: 7px 8px;
+	border: 1px solid rgba(251, 191, 36, 0.5);
+	border-radius: var(--radius-sm);
+	background: rgba(120, 53, 15, 0.2);
+	font-size: 11.5px;
+}
+.img-agent-ask-options {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 5px;
+}
+.img-agent-ask-reply {
+	display: flex;
+	gap: 5px;
+	align-items: center;
+}
+.img-agent-ask-reply input {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+.img-agent-preview-overlay {
+	position: fixed;
+	inset: 0;
+	z-index: 9999;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 20px;
+	background: rgba(5, 8, 15, 0.82);
+}
+.img-agent-preview-dialog {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	max-width: min(92vw, 960px);
+	max-height: 90vh;
+	padding: 12px;
+	border: 1px solid rgba(125, 211, 252, 0.45);
+	border-radius: var(--radius-sm);
+	background: #0f172a;
+}
+.img-agent-preview-dialog img {
+	max-width: 100%;
+	max-height: 74vh;
+	object-fit: contain;
+	border-radius: 4px;
+	background: #020617;
+}
+.img-agent-composer {
+	display: flex;
+	gap: 6px;
+	align-items: flex-end;
+	margin-top: 2px;
+}
+.img-agent-composer textarea {
+	flex: 1 1 auto;
+	min-height: 36px;
+	max-height: 110px;
+	resize: vertical;
+	font-size: 11.5px;
+	padding: 6px 8px;
+}
+.img-agent-composer-actions {
+	display: flex;
+	gap: 4px;
+	flex: 0 0 auto;
+}
+.img-agent-ui-action-chip {
+	align-self: flex-start;
+	padding: 2px 7px;
+	font-size: 10.5px;
+	font-family: var(--mono);
+	border-radius: 999px;
+	border: 1px solid rgba(56, 189, 248, 0.35);
+	background: rgba(14, 165, 233, 0.12);
+	color: #7dd3fc;
 }
 .img-studio-ai-refine-lbl {
 	font-size: 11.5px;
@@ -4884,9 +5151,9 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							</div>
 							<div class="action-row" style="gap:6px; align-items:center; flex-wrap:wrap;">
 								<span id="img_ai_edit_status" class="meta mono" aria-live="polite"></span>
-								<button id="img_ai_edit_restore_orig_btn" type="button" class="sm" style="display:none;" title="Restore the original source image and clear AI mask/layers">Restore Original</button>
-								<button id="img_ai_edit_clear_btn" type="button" class="sm" title="Cancel active AI Edit, remove AI layers/masks/auto-plans, and restore original">Clear AI Edits</button>
-								<button id="img_ai_edit_chat_reset_btn" type="button" class="sm" style="display:none;" title="Clear AI Edit conversation and start a new chat">New Chat</button>
+								<button id="img_ai_edit_restore_orig_btn" type="button" class="sm" style="display:none;" title="Revert Canvas: restore original source image and clear AI mask/layers while keeping chat" aria-label="Revert Canvas to original source image">Restore Original</button>
+								<button id="img_ai_edit_clear_btn" type="button" class="sm" title="Reset AI Session: cancel active AI Edit, remove AI layers/masks/auto-plans, clear chat, and restore original" aria-label="Reset AI Session and clear all AI edits">Clear AI Edits</button>
+								<button id="img_ai_edit_chat_reset_btn" type="button" class="sm" style="display:none;" title="Start a new AI Edit conversation without altering the canvas" aria-label="Start new AI Edit chat">New Chat</button>
 							</div>
 						</div>
 						<div id="img_ai_edit_refs_bar" class="img-studio-ai-refs-bar" role="region" aria-label="Reference Images">
@@ -4899,16 +5166,56 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						</div>
 						<div id="img_ai_edit_workflow_plan" class="img-studio-ai-workflow-plan" role="region" aria-label="AI Edit Workflow Plan"></div>
 						<div id="img_ai_edit_chat_log" class="img-studio-ai-chat-log" role="log" aria-live="polite" aria-label="AI Edit conversation"></div>
+						<div id="img_agent_panel" class="img-agent-panel" role="region" aria-label="Agentic Image Edit Chat">
+							<div class="img-agent-head">
+								<div class="action-row" style="gap:6px; align-items:center;">
+									<span style="color:#7dd3fc; font-weight:600;">Agent Chat</span>
+									<span id="img_agent_session_badge" class="img-studio-token-badge" style="display:none;"></span>
+								</div>
+								<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap;">
+									<span id="img_agent_status" class="meta mono" aria-live="polite">Ready</span>
+									<button id="img_agent_revert_all_btn" type="button" class="sm" style="display:none;" title="Discard all uncommitted staged agent layers without touching the live canvas">Revert Staged</button>
+									<button id="img_agent_new_chat_btn" type="button" class="sm" title="Abort active stream and start a new agent chat session">New Chat</button>
+									<button id="img_agent_hide_btn" type="button" class="sm" title="Collapse agent chat panel">Hide</button>
+								</div>
+							</div>
+							<div id="img_agent_chat_log" class="img-agent-log" role="log" aria-live="polite" aria-label="Agentic edit tool stream"></div>
+							<div id="img_agent_staged_list" class="img-agent-staged-list" role="region" aria-label="Staged agent layers"></div>
+							<div class="img-agent-composer">
+								<textarea id="img_agent_composer_input" class="img-studio-textarea" rows="2" placeholder="Chat with the studio agent (Enter to send, Shift+Enter for newline)..."></textarea>
+								<div class="img-agent-composer-actions">
+									<button id="img_agent_send_btn" type="button" class="sm primary" title="Send message in the current agent chat thread">Send</button>
+									<button id="img_agent_stop_btn" type="button" class="sm" disabled title="Stop the active agent stream">Stop</button>
+								</div>
+							</div>
+						</div>
+						<div id="img_agent_preview_overlay" class="img-agent-preview-overlay" role="dialog" aria-modal="true" aria-label="Agent thumbnail preview" style="display:none;">
+							<div class="img-agent-preview-dialog">
+								<div class="img-agent-head">
+									<span id="img_agent_preview_caption" class="mono" style="color:#e2e8f0;">Preview</span>
+									<button id="img_agent_preview_close_btn" type="button" class="sm">Close</button>
+								</div>
+								<img id="img_agent_preview_img" alt="Staged agent layer preview">
+							</div>
+						</div>
 						<textarea id="img_ai_edit_input" class="img-studio-textarea img-studio-ai-edit-textarea" rows="5" placeholder="Describe the edit (e.g., 'sunset sky, red jacket') — or enter follow-up corrections after a run (Ctrl+Enter to submit)"></textarea>
 						<div class="img-studio-ai-edit-row">
 							<label class="ctrl-group img-studio-ai-refine-lbl" title="Checked: refine the latest output image; Unchecked: retry from the original source image">
 								<input id="img_ai_edit_refine_prev" type="checkbox" checked> Refine previous output
 							</label>
-							<div class="action-row" style="gap:6px; align-items:center; margin-left:auto;">
+							<div class="action-row" style="gap:6px; align-items:center; margin-left:auto; flex-wrap:wrap;">
 								<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Max recursive AI Edit passes (1-50)">Passes
 									<input id="img_ai_edit_passes" type="number" min="1" max="50" step="1" value="8" title="Max recursive AI Edit passes (1-50)" aria-label="Max recursive AI Edit passes" style="width:58px;">
 								</label>
+								<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Reasoning effort for Agent Chat (Tools)">Effort
+									<select id="img_agent_reasoning_effort" aria-label="Agent Chat reasoning effort" style="width:auto; min-width:74px; padding:2px 6px; font-size:11px;">
+										<option value="low">low</option>
+										<option value="medium" selected>medium</option>
+										<option value="high">high</option>
+									</select>
+								</label>
 								<button id="img_ai_edit_plan_only_btn" type="button" class="sm" title="Plan the multi-step AI Edit workflow in advance without running generation yet">Plan Workflow</button>
+								<button id="img_agent_chat_run_btn" type="button" class="sm" title="Run tool-calling Agentic Chat (POST /v1/image/agent/edit)">Agent Chat (Tools)</button>
 								<button id="img_ai_edit_run_btn" type="button" class="sm primary">AI Edit</button>
 							</div>
 						</div>
@@ -5367,6 +5674,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							<button id="img_canvas_redo" type="button" class="sm" disabled>Redo</button>
 							<button id="img_canvas_clear" type="button" class="sm">Clear</button>
 							<button id="img_canvas_use_out_btn" type="button" class="sm">Use Output</button>
+							<button id="img_canvas_compare_btn" type="button" class="sm" title="Toggle or hold to compare original base image against current layers without mutating edits" aria-pressed="false">Before/After</button>
+							<button id="img_scan_to_art_btn" type="button" class="sm" title="Apply Scan-to-Art preset: negative prompt, ControlNet guidance (weight=0.75, end=0.65), and deterministic cleanup checklist">Scan-to-Art</button>
 							<span style="flex:1;"></span>
 							<button id="img_tool_draw" type="button" class="sm img-studio-tool-btn active" data-canvas-tool="draw">Brush</button>
 							<span id="img_active_tool_chip" class="img-studio-chip mono" title="Active canvas tool">Brush</span>
@@ -5389,13 +5698,13 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 									<button id="img_tool_eyedropper" type="button" class="sm img-studio-tool-btn" data-canvas-tool="eyedropper">Eyedropper</button>
 									<button id="img_tool_erase" type="button" class="sm img-studio-tool-btn" data-canvas-tool="erase">Eraser</button>
 								</div>
-								<div class="img-studio-canvas-toolbar">
+								<div class="img-studio-canvas-toolbar" title="Synced with the active tool options bar below">
 									<label class="ctrl-group">Size
-										<input id="img_brush_size" type="range" min="1" max="96" value="8" style="width:68px; accent-color:var(--acc);">
+										<input id="img_brush_size" type="range" min="1" max="128" value="8" style="width:68px; accent-color:var(--acc);">
 										<span id="img_brush_val" class="mono meta" style="min-width:28px;">8px</span>
 									</label>
 									<label class="ctrl-group">Opacity
-										<input id="img_brush_opacity" type="range" min="10" max="100" value="100" style="width:58px; accent-color:var(--acc);">
+										<input id="img_brush_opacity" type="range" min="1" max="100" value="100" style="width:58px; accent-color:var(--acc);">
 										<span id="img_brush_opacity_val" class="mono meta" style="min-width:30px;">100%</span>
 									</label>
 									<label class="ctrl-group">Hard
@@ -5465,11 +5774,11 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<button id="img_pc_sel_feather_btn" type="button" class="sm">Feather</button>
 								<button id="img_pc_sel_clear_btn" type="button" class="sm">Clear</button>
 							</div>
-							<div class="img-studio-pc-opt-grp" data-pc-opts="paint">
-								<label>Size <input id="img_pc_brush_size" type="number" min="1" max="128" step="1" value="18"></label>
-								<label>Hard <input id="img_pc_brush_hard" type="number" min="0" max="100" step="5" value="80"></label>
-								<label>Opacity <input id="img_pc_brush_opac" type="number" min="0.05" max="1" step="0.05" value="1"></label>
-								<label id="img_pc_color_wrap">Color <input id="img_pc_color" type="color" value="#38bdf8" style="width:26px;height:20px;padding:0;border:1px solid var(--border);background:none;"></label>
+							<div class="img-studio-pc-opt-grp" data-pc-opts="paint" title="Synced with Drawing &amp; Transform Tools">
+								<label>Size <input id="img_pc_brush_size" type="number" min="1" max="128" step="1" value="8"></label>
+								<label>Hard% <input id="img_pc_brush_hard" type="number" min="0" max="100" step="5" value="100"></label>
+								<label>Opacity% <input id="img_pc_brush_opac" type="number" min="1" max="100" step="1" value="100"></label>
+								<label id="img_pc_color_wrap">Color <input id="img_pc_color" type="color" value="#111111" style="width:26px;height:20px;padding:0;border:1px solid var(--border);background:none;"></label>
 							</div>
 							<div class="img-studio-pc-opt-grp" data-pc-opts="clone">
 								<span id="img_pc_clone_src_lbl" class="meta mono">Alt+Click to set source</span>
@@ -5530,7 +5839,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 							<canvas id="img_canvas_minimap" width="112" height="84" title="Click to recenter zoomed view"></canvas>
 						</div>
 						<div class="img-studio-canvas-foot">
-							<div class="img-studio-canvas-hint">Wheel zoom &middot; <span class="img-studio-kbd">Space+drag</span> pan &middot; <span class="img-studio-kbd">0</span> reset &middot; <span class="img-studio-kbd">Ctrl+V</span> paste</div>
+							<div class="img-studio-canvas-hint"><span class="img-studio-kbd">Ctrl+Wheel</span> zoom &middot; <span class="img-studio-kbd">Space+drag</span> pan &middot; <span class="img-studio-kbd">0</span> reset &middot; <span class="img-studio-kbd">Ctrl+V</span> paste</div>
 							<div class="action-row" style="gap:5px; align-items:center;">
 								<div class="img-studio-mode-seg" aria-label="Canvas zoom">
 									<button type="button" class="active" data-canvas-zoom="fit">Fit</button>
@@ -5552,7 +5861,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 									<button id="img_undo_btn" type="button" class="sm" disabled title="Undo layer/op step (Ctrl+Z)">Undo</button>
 									<button id="img_redo_btn" type="button" class="sm" disabled title="Redo layer/op step (Ctrl+Shift+Z)">Redo</button>
 									<button id="img_layer_flatten_btn" type="button" class="sm" title="Flatten all visible layers onto the base canvas">Flatten</button>
-									<button id="img_layer_clear_ai_btn" type="button" class="sm" title="Remove all AI-generated composition layers">Clear AI</button>
+									<button id="img_layer_clear_ai_btn" type="button" class="sm" title="Delete AI Layers: remove all AI-generated composition layers (undoable)" aria-label="Delete all AI-generated layers">Clear AI</button>
 								</div>
 								<div class="action-row" style="gap:5px; flex-wrap:wrap;">
 									<button id="img_layer_add_raster_btn" type="button" class="sm">+ Raster</button>
@@ -5701,7 +6010,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<button id="img_mask_clear_btn" type="button" class="sm">Clear Mask</button>
 								<button id="img_mask_alpha_btn" type="button" class="sm" title="Auto-mask transparent pixels from the last loaded image">Auto-Mask Alpha</button>
 							</div>
-							<div class="img-studio-cn-slider-line"><span>Feather</span><input id="img_mask_feather" type="range" min="0" max="32" value="0"><span id="img_mask_feather_val">0px</span></div>
+							<div class="img-studio-cn-slider-line"><span>Feather</span><input id="img_mask_feather" type="range" min="0" max="64" value="0"><span id="img_mask_feather_val">0px</span></div>
 							<div class="img-studio-cn-slider-line"><span>Expand</span><input id="img_mask_expand" type="range" min="-32" max="32" value="0"><span id="img_mask_expand_val">0px</span></div>
 							<div class="img-studio-cn-slider-line"><span>Overlay</span><input id="img_mask_opacity" type="range" min="20" max="90" value="55"><span id="img_mask_opacity_val">55%</span></div>
 							<div class="img-studio-row-3">

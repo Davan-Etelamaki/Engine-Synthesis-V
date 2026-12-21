@@ -11,6 +11,11 @@ import kv
 import net
 import net.http
 
+fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, ctx, rev)
+	return out
+}
+
 fn compose_test_new_handler() (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{
 		served_name: 'test-model'

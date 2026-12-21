@@ -95,6 +95,9 @@ pub enum SchedulerKind {
 	flow_map_klein
 	karras
 	ddim
+	beta
+	sgm_uniform
+	normal
 }
 
 pub enum OutputFormat {
@@ -184,6 +187,7 @@ pub:
 	preprocessor_low  f32
 	preprocessor_high f32
 	pixel_perfect     bool
+	union_mode        string
 }
 
 pub struct WorkflowStage {
@@ -537,6 +541,9 @@ pub fn parse_scheduler_kind(s string) !SchedulerKind {
 		'flow_map_klein', 'flow_map', 'flow-map' { .flow_map_klein }
 		'karras' { .karras }
 		'ddim' { .ddim }
+		'beta' { .beta }
+		'sgm_uniform', 'sgm-uniform' { .sgm_uniform }
+		'normal' { .normal }
 		else { return error('unknown scheduler kind: ${s}') }
 	}
 }
@@ -627,12 +634,34 @@ fn validate_lora(u LoraUnit) ! {
 	}
 }
 
+// default_union_cn_preset returns (weight, guidance_start, guidance_end) defaults
+// for ControlNet Union / Pro modes.
+pub fn default_union_cn_preset(mode string) (f32, f32, f32) {
+	return match mode.trim_space().to_lower() {
+		'canny', 'lineart', 'scribble', 'sketch', 'softedge', 'mlsd' {
+			f32(0.70), f32(0.0), f32(0.70)
+		}
+		'depth', 'normal', 'seg', 'segment' {
+			f32(0.35), f32(0.0), f32(0.65)
+		}
+		else {
+			f32(0.40), f32(0.0), f32(0.60)
+		}
+	}
+}
+
 fn validate_controlnet(c ControlNetUnit) ! {
 	if !c.enabled {
 		return
 	}
 	if c.model.trim_space().len == 0 {
 		return error('controlnet model must not be empty')
+	}
+	um := c.union_mode.trim_space().to_lower()
+	if um.len > 0 && um !in ['canny', 'tile', 'depth', 'blur', 'pose', 'gray', 'low_quality',
+		'repaint', 'openpose', 'segment', 'seg', 'normal', 'auto', 'lineart', 'scribble',
+		'sketch', 'softedge', 'mlsd'] {
+		return error('controlnet ${c.model} invalid union_mode: ${c.union_mode}')
 	}
 	if !is_finite_f32(c.weight) || c.weight < 0.0 || c.weight > 4.0 {
 		return error('controlnet ${c.model} weight must be finite in [0.0, 4.0]')
@@ -727,8 +756,8 @@ fn validate_guidance_params(req &ImageGenRequest) ! {
 		return error('token_merge_ratio must be finite in [0.0, 0.7], got ${req.token_merge_ratio}')
 	}
 	cm := req.color_match.trim_space().to_lower()
-	if cm.len > 0 && cm !in ['none', 'histogram', 'stats'] {
-		return error('unsupported color_match mode: ${req.color_match} (expected none, histogram, or stats)')
+	if cm.len > 0 && cm !in ['none', 'histogram', 'stats', 'mkl'] {
+		return error('unsupported color_match mode: ${req.color_match} (expected none, histogram, stats, or mkl)')
 	}
 	if !is_finite_f32(req.reference_guide.weight) || req.reference_guide.weight < 0.0
 		|| req.reference_guide.weight > 1.0 {
@@ -877,4 +906,89 @@ pub fn (req &ImageEditRequest) validate(arch DiffusionArch) ! {
 		return error('image edit inpaint_full_res_padding=${req.inpaint_full_res_padding} out of bounds [0, 256]')
 	}
 	validate_soft_blend_cfg(req.soft_blend)!
+}
+
+// pad_pixels_replicate extends src to (target_w, target_h) by clamping out-of-bounds
+// coordinates to the nearest edge pixel, avoiding black-border artifacts on stride-padded tiles.
+fn pad_pixels_replicate(src &DecodedPixels, target_w int, target_h int) DecodedPixels {
+	if src.width == target_w && src.height == target_h {
+		return DecodedPixels{
+			pixels:   src.pixels.clone()
+			width:    src.width
+			height:   src.height
+			channels: src.channels
+			mime:     src.mime
+		}
+	}
+	ch := src.channels
+	mut out := []u8{len: target_w * target_h * ch}
+	for y := 0; y < target_h; y++ {
+		sy := if y < src.height { y } else { src.height - 1 }
+		for x := 0; x < target_w; x++ {
+			sx := if x < src.width { x } else { src.width - 1 }
+			src_off := (sy * src.width + sx) * ch
+			dst_off := (y * target_w + x) * ch
+			for c := 0; c < ch; c++ {
+				out[dst_off + c] = src.pixels[src_off + c]
+			}
+		}
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    target_w
+		height:   target_h
+		channels: ch
+		mime:     src.mime
+	}
+}
+
+fn pad_encoded_images_replicate(imgs []EncodedImage, target_w int, target_h int) ![]EncodedImage {
+	if imgs.len == 0 {
+		return imgs
+	}
+	mut out := []EncodedImage{cap: imgs.len}
+	for im in imgs {
+		dec := decode_image(im.data)!
+		if dec.width == target_w && dec.height == target_h {
+			out << im
+			continue
+		}
+		padded := pad_pixels_replicate(&dec, target_w, target_h)
+		out << encode_image(padded.pixels, padded.width, padded.height, padded.channels,
+			im.format, 90, im.seed)!
+	}
+	return out
+}
+
+// prepare_tiled_upscale_tile crops mask/control maps for spec and replicate-pads
+// tile, mask, and control inputs up to the architecture's pixel stride alignment.
+fn prepare_tiled_upscale_tile(tile_px DecodedPixels, spec TileSpec, work_mask ?DecodedPixels, work_ctrl_maps []EncodedImage, canvas_w int, canvas_h int, arch DiffusionArch) !(DecodedPixels, ?DecodedPixels, []EncodedImage, bool) {
+	t_box := InpaintCropBox{
+		x: spec.x
+		y: spec.y
+		w: spec.w
+		h: spec.h
+	}
+	mut t_mask := work_mask
+	if wm := work_mask {
+		fit_m := if wm.width != canvas_w || wm.height != canvas_h {
+			mask_resize_bilinear(&wm, canvas_w, canvas_h)
+		} else {
+			wm
+		}
+		t_mask = crop_pixels(&fit_m, t_box)!
+	}
+	mut t_ctrl := crop_control_maps_for_box(work_ctrl_maps, t_box, canvas_w, canvas_h)!
+	align := arch_pixel_stride(arch)
+	pad_w := ((tile_px.width + align - 1) / align) * align
+	pad_h := ((tile_px.height + align - 1) / align) * align
+	need_pad := pad_w != tile_px.width || pad_h != tile_px.height
+	gen_px := if need_pad { pad_pixels_replicate(&tile_px, pad_w, pad_h) } else { tile_px }
+	if need_pad {
+		if tm := t_mask {
+			t_mask = pad_pixels_replicate(&tm, pad_w, pad_h)
+		}
+		t_ctrl = pad_encoded_images_replicate(t_ctrl, pad_w, pad_h)!
+	}
+	return gen_px, t_mask, t_ctrl, need_pad
 }

@@ -248,3 +248,81 @@ fn test_extract_foreground_alpha_border_bfs_and_hole_preservation() {
 		assert false, 'negative feather must fail'
 	}
 }
+
+fn test_color_match_mkl_cas_sharpen_and_film_grain() {
+	// MKL identity when ref == src (within rounding <= 1/255).
+	src := make_gradient_rgb(24, 24, 10, 20, 30)
+	ref_img := make_gradient_rgb(24, 24, 50, 10, 70)
+	id_mkl := apply_color_match_mkl(&src, &src, 1.0) or { panic(err) }
+	for i := 0; i < src.pixels.len; i++ {
+		diff := int(id_mkl.pixels[i]) - int(src.pixels[i])
+		assert diff >= -1 && diff <= 1, 'MKL self-match drift ${diff} at ${i}'
+	}
+	// MKL strength=0 is bit-exact.
+	mkl0 := apply_color_match_mkl(&src, &ref_img, 0.0) or { panic(err) }
+	assert mkl0.pixels == src.pixels
+
+	// MKL transfers mean and covariance toward ref_img.
+	mkl1 := apply_color_match_mkl(&src, &ref_img, 1.0) or { panic(err) }
+	mu_r, cov_r := rgb_mean_cov(&ref_img)
+	mu_s, _ := rgb_mean_cov(&src)
+	mu_o, cov_o := rgb_mean_cov(&mkl1)
+	for c := 0; c < 3; c++ {
+		assert math.abs(mu_o[c] - mu_r[c]) <= math.abs(mu_s[c] - mu_r[c]) + 1e-4
+		assert math.abs(mu_o[c] - mu_r[c]) < 0.03
+		assert math.abs(cov_o[c][c] - cov_r[c][c]) < 0.02
+	}
+
+	// MKL on flat/constant images stays finite and shifts mean toward ref without NaN/noise blowup.
+	solid_s := make_const_rgb(12, 12, 40, 60, 80)
+	solid_r := make_const_rgb(12, 12, 140, 120, 90)
+	mkl_flat := apply_color_match_mkl(&solid_s, &solid_r, 1.0) or { panic(err) }
+	assert mkl_flat.pixels[0] == 140 && mkl_flat.pixels[1] == 120 && mkl_flat.pixels[2] == 90
+
+	// Invalid MKL strength rejected.
+	if _ := apply_color_match_mkl(&src, &ref_img, 1.2) {
+		assert false, 'MKL strength > 1 must fail'
+	}
+
+	// CAS sharpen: amount=0 is bit-exact; step edge increases local contrast without NaN/overflow.
+	cas0 := apply_cas_sharpen(&src, 0.0) or { panic(err) }
+	assert cas0.pixels == src.pixels
+	mut edge_px := []u8{len: 16 * 16 * 3}
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			v := if x >= 8 { u8(190) } else { u8(70) }
+			base := (y * 16 + x) * 3
+			edge_px[base] = v
+			edge_px[base + 1] = v
+			edge_px[base + 2] = v
+		}
+	}
+	edge_img := DecodedPixels{ pixels: edge_px, width: 16, height: 16, channels: 3, mime: 'image/png' }
+	cas1 := apply_cas_sharpen(&edge_img, 0.5) or { panic(err) }
+	assert cas1.pixels[(8 * 16 + 7) * 3] <= 70
+	assert cas1.pixels[(8 * 16 + 8) * 3] >= 190
+	assert cas1.pixels != edge_img.pixels
+	if _ := apply_cas_sharpen(&src, -0.1) {
+		assert false, 'CAS negative amount must fail'
+	}
+
+	// Film grain: intensity=0 is bit-exact; deterministic per seed; differs with different seed.
+	fg0 := apply_film_grain(&src, 0.0, 0.5, 42) or { panic(err) }
+	assert fg0.pixels == src.pixels
+	fg_a := apply_film_grain(&src, 0.04, 0.5, 12345) or { panic(err) }
+	fg_b := apply_film_grain(&src, 0.04, 0.5, 12345) or { panic(err) }
+	fg_c := apply_film_grain(&src, 0.04, 0.5, 99999) or { panic(err) }
+	assert fg_a.pixels == fg_b.pixels, 'film grain must be deterministic for same seed'
+	assert fg_a.pixels != src.pixels, 'film grain must modify pixels when intensity > 0'
+	assert fg_a.pixels != fg_c.pixels, 'film grain must vary across distinct seeds'
+	// Pure monochrome grain (saturation_mix=0) adds identical delta across RGB on constant gray.
+	mid_gray := make_const_rgb(16, 16, 128, 128, 128)
+	fg_mono := apply_film_grain(&mid_gray, 0.08, 0.0, 7) or { panic(err) }
+	for i := 0; i < 16 * 16; i++ {
+		assert fg_mono.pixels[i * 3] == fg_mono.pixels[i * 3 + 1]
+		assert fg_mono.pixels[i * 3 + 1] == fg_mono.pixels[i * 3 + 2]
+	}
+	if _ := apply_film_grain(&src, 1.5, 0.5, 1) {
+		assert false, 'film grain intensity > 1 must fail'
+	}
+}

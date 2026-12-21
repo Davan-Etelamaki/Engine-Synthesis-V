@@ -877,3 +877,359 @@ pub fn rotate_and_zoom_lanczos3(img &DecodedPixels, zoom f32, deg f32) !DecodedP
 		mime:     img.mime
 	}
 }
+
+fn mat3_mul(a [3][3]f64, b [3][3]f64) [3][3]f64 {
+	mut c := [3][3]f64{}
+	for i := 0; i < 3; i++ {
+		for j := 0; j < 3; j++ {
+			c[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]
+		}
+	}
+	return c
+}
+
+fn mat3_sym(a [3][3]f64) [3][3]f64 {
+	mut s := [3][3]f64{}
+	for i := 0; i < 3; i++ {
+		for j := 0; j < 3; j++ {
+			s[i][j] = 0.5 * (a[i][j] + a[j][i])
+		}
+	}
+	return s
+}
+
+// sym3_eigen computes eigenvalues and orthonormal eigenvectors (columns of v)
+// of a real 3x3 symmetric matrix via cyclic Jacobi rotations.
+fn sym3_eigen(mat [3][3]f64) ([3]f64, [3][3]f64) {
+	mut a := mat3_sym(mat)
+	mut v := [
+		[1.0, 0.0, 0.0]!,
+		[0.0, 1.0, 0.0]!,
+		[0.0, 0.0, 1.0]!,
+	]!
+	pairs := [[0, 1]!, [0, 2]!, [1, 2]!]!
+	for _ in 0 .. 32 {
+		mut max_off := 0.0
+		for pair in pairs {
+			p := pair[0]
+			q := pair[1]
+			apq := a[p][q]
+			if math.abs(apq) > max_off {
+				max_off = math.abs(apq)
+			}
+			if math.abs(apq) < 1e-14 {
+				continue
+			}
+			app := a[p][p]
+			aqq := a[q][q]
+			tau := (aqq - app) / (2.0 * apq)
+			t := if tau >= 0.0 {
+				1.0 / (tau + math.sqrt(1.0 + tau * tau))
+			} else {
+				-1.0 / (-tau + math.sqrt(1.0 + tau * tau))
+			}
+			c := 1.0 / math.sqrt(1.0 + t * t)
+			s := t * c
+			a[p][p] = app - t * apq
+			a[q][q] = aqq + t * apq
+			a[p][q] = 0.0
+			a[q][p] = 0.0
+			for r := 0; r < 3; r++ {
+				if r != p && r != q {
+					arp := a[r][p]
+					arq := a[r][q]
+					a[r][p] = c * arp - s * arq
+					a[p][r] = a[r][p]
+					a[r][q] = s * arp + c * arq
+					a[q][r] = a[r][q]
+				}
+			}
+			for r := 0; r < 3; r++ {
+				vrp := v[r][p]
+				vrq := v[r][q]
+				v[r][p] = c * vrp - s * vrq
+				v[r][q] = s * vrp + c * vrq
+			}
+		}
+		if max_off < 1e-14 {
+			break
+		}
+	}
+	return [a[0][0], a[1][1], a[2][2]]!, v
+}
+
+fn sym3_pow(mat [3][3]f64, power f64, eps f64) [3][3]f64 {
+	evals, v := sym3_eigen(mat)
+	mut d := [3]f64{}
+	for k := 0; k < 3; k++ {
+		ev := if evals[k] > eps { evals[k] } else { eps }
+		d[k] = math.pow(ev, power)
+	}
+	mut out := [3][3]f64{}
+	for i := 0; i < 3; i++ {
+		for j := 0; j < 3; j++ {
+			out[i][j] = v[i][0] * d[0] * v[j][0] + v[i][1] * d[1] * v[j][1]
+				+ v[i][2] * d[2] * v[j][2]
+		}
+	}
+	return out
+}
+
+fn rgb_mean_cov(img &DecodedPixels) ([3]f64, [3][3]f64) {
+	n_px := img.width * img.height
+	ch := img.channels
+	inv_n := 1.0 / f64(n_px)
+	mut mu := [3]f64{}
+	for i := 0; i < n_px; i++ {
+		base := i * ch
+		mu[0] += f64(img.pixels[base]) / 255.0
+		mu[1] += f64(img.pixels[base + 1]) / 255.0
+		mu[2] += f64(img.pixels[base + 2]) / 255.0
+	}
+	mu[0] *= inv_n
+	mu[1] *= inv_n
+	mu[2] *= inv_n
+	mut cov := [3][3]f64{}
+	for i := 0; i < n_px; i++ {
+		base := i * ch
+		dr := f64(img.pixels[base]) / 255.0 - mu[0]
+		dg := f64(img.pixels[base + 1]) / 255.0 - mu[1]
+		db := f64(img.pixels[base + 2]) / 255.0 - mu[2]
+		cov[0][0] += dr * dr
+		cov[0][1] += dr * dg
+		cov[0][2] += dr * db
+		cov[1][1] += dg * dg
+		cov[1][2] += dg * db
+		cov[2][2] += db * db
+	}
+	cov[0][0] *= inv_n
+	cov[0][1] *= inv_n
+	cov[0][2] *= inv_n
+	cov[1][0] = cov[0][1]
+	cov[1][1] *= inv_n
+	cov[1][2] *= inv_n
+	cov[2][0] = cov[0][2]
+	cov[2][1] = cov[1][2]
+	cov[2][2] *= inv_n
+	return mu, cov
+}
+
+// apply_color_match_mkl transfers the full 3x3 RGB mean and covariance of ref_img
+// onto src via the Monge-Kantorovich Linear optimal transport map, blended by
+// strength in [0.0, 1.0]. Regularized for singular/flat images; preserves alpha.
+fn apply_color_match_mkl(src &DecodedPixels, ref_img &DecodedPixels, strength f32) !DecodedPixels {
+	validate_postproc_img(src, 'apply_color_match_mkl(src)')!
+	validate_postproc_img(ref_img, 'apply_color_match_mkl(ref)')!
+	if !is_finite_f32(strength) || strength < 0.0 || strength > 1.0 {
+		return error('apply_color_match_mkl: strength=${strength} must be finite in [0.0, 1.0]')
+	}
+	if strength == 0.0 {
+		return DecodedPixels{
+			pixels:   src.pixels.clone()
+			width:    src.width
+			height:   src.height
+			channels: src.channels
+			mime:     src.mime
+		}
+	}
+	mu_s, mut cov_s := rgb_mean_cov(src)
+	mu_r, mut cov_r := rgb_mean_cov(ref_img)
+	src_trace := cov_s[0][0] + cov_s[1][1] + cov_s[2][2]
+	mut t := [3][3]f64{}
+	if src_trace >= 1e-8 {
+		eps := 1e-5
+		cov_s[0][0] += eps
+		cov_s[1][1] += eps
+		cov_s[2][2] += eps
+		cov_r[0][0] += eps
+		cov_r[1][1] += eps
+		cov_r[2][2] += eps
+		s_sqrt := sym3_pow(cov_s, 0.5, eps)
+		s_inv_sqrt := sym3_pow(cov_s, -0.5, eps)
+		mid := mat3_sym(mat3_mul(mat3_mul(s_sqrt, cov_r), s_sqrt))
+		mid_sqrt := sym3_pow(mid, 0.5, eps * eps)
+		t = mat3_sym(mat3_mul(mat3_mul(s_inv_sqrt, mid_sqrt), s_inv_sqrt))
+	}
+
+	s := f64(strength)
+	one_minus_s := 1.0 - s
+	n_px := src.width * src.height
+	ch := src.channels
+	mut out := src.pixels.clone()
+	for i := 0; i < n_px; i++ {
+		base := i * ch
+		sr := f64(src.pixels[base]) / 255.0
+		sg := f64(src.pixels[base + 1]) / 255.0
+		sb := f64(src.pixels[base + 2]) / 255.0
+		dr := sr - mu_s[0]
+		dg := sg - mu_s[1]
+		db := sb - mu_s[2]
+		mr := t[0][0] * dr + t[0][1] * dg + t[0][2] * db + mu_r[0]
+		mg := t[1][0] * dr + t[1][1] * dg + t[1][2] * db + mu_r[1]
+		mb := t[2][0] * dr + t[2][1] * dg + t[2][2] * db + mu_r[2]
+		out[base] = clamp_u8_f64((one_minus_s * sr + s * mr) * 255.0)
+		out[base + 1] = clamp_u8_f64((one_minus_s * sg + s * mg) * 255.0)
+		out[base + 2] = clamp_u8_f64((one_minus_s * sb + s * mb) * 255.0)
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    src.width
+		height:   src.height
+		channels: ch
+		mime:     src.mime
+	}
+}
+
+// apply_cas_sharpen applies Contrast Adaptive Sharpening (3x3 soft min/max
+// adaptive negative lobe) to RGB channels with amount in [0.0, 1.0]. Preserves alpha.
+pub fn apply_cas_sharpen(img &DecodedPixels, amount f32) !DecodedPixels {
+	validate_postproc_img(img, 'apply_cas_sharpen')!
+	if !is_finite_f32(amount) || amount < 0.0 || amount > 1.0 {
+		return error('apply_cas_sharpen: amount=${amount} must be finite in [0.0, 1.0]')
+	}
+	if amount == 0.0 {
+		return DecodedPixels{
+			pixels:   img.pixels.clone()
+			width:    img.width
+			height:   img.height
+			channels: img.channels
+			mime:     img.mime
+		}
+	}
+	w := img.width
+	h := img.height
+	ch := img.channels
+	peak := -1.0 / (8.0 - 3.0 * f64(amount))
+	mut out := img.pixels.clone()
+	for y := 0; y < h; y++ {
+		ym := if y > 0 { y - 1 } else { 0 }
+		yp := if y + 1 < h { y + 1 } else { h - 1 }
+		for x := 0; x < w; x++ {
+			xm := if x > 0 { x - 1 } else { 0 }
+			xp := if x + 1 < w { x + 1 } else { w - 1 }
+			dst_base := (y * w + x) * ch
+			i_a := (ym * w + xm) * ch
+			i_b := (ym * w + x) * ch
+			i_c := (ym * w + xp) * ch
+			i_d := (y * w + xm) * ch
+			i_f := (y * w + xp) * ch
+			i_g := (yp * w + xm) * ch
+			i_h := (yp * w + x) * ch
+			i_i := (yp * w + xp) * ch
+			for c := 0; c < 3; c++ {
+				a := f64(img.pixels[i_a + c]) / 255.0
+				b := f64(img.pixels[i_b + c]) / 255.0
+				cc := f64(img.pixels[i_c + c]) / 255.0
+				d := f64(img.pixels[i_d + c]) / 255.0
+				e := f64(img.pixels[dst_base + c]) / 255.0
+				f := f64(img.pixels[i_f + c]) / 255.0
+				g := f64(img.pixels[i_g + c]) / 255.0
+				hh := f64(img.pixels[i_h + c]) / 255.0
+				ii := f64(img.pixels[i_i + c]) / 255.0
+				mn1 := math.min(math.min(d, e), math.min(math.min(f, b), hh))
+				mn2 := math.min(mn1, math.min(math.min(a, cc), math.min(g, ii)))
+				mn := mn1 + mn2
+				mx1 := math.max(math.max(d, e), math.max(math.max(f, b), hh))
+				mx2 := math.max(mx1, math.max(math.max(a, cc), math.max(g, ii)))
+				mx := mx1 + mx2
+				mut amp := if mx > 1e-6 {
+					math.min(mn, 2.0 - mx) / mx
+				} else {
+					0.0
+				}
+				if amp < 0.0 {
+					amp = 0.0
+				} else if amp > 1.0 {
+					amp = 1.0
+				}
+				wt := math.sqrt(amp) * peak
+				denom := 1.0 + 4.0 * wt
+				v := if math.abs(denom) > 1e-6 {
+					((b + d + f + hh) * wt + e) / denom
+				} else {
+					e
+				}
+				out[dst_base + c] = clamp_u8_f64(v * 255.0)
+			}
+		}
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    w
+		height:   h
+		channels: ch
+		mime:     img.mime
+	}
+}
+
+@[inline]
+fn splitmix64_mix(state u64) u64 {
+	mut z := state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+@[inline]
+fn rand_signed_unit(state u64) (f64, u64) {
+	// Sum of two uniform [-0.5, 0.5] samples gives a zero-mean triangular distribution in [-1, 1].
+	s1 := state + 0x9e3779b97f4a7c15
+	s2 := s1 + 0x9e3779b97f4a7c15
+	u1 := f64(splitmix64_mix(s1) >> 11) * (1.0 / 9007199254740992.0) - 0.5
+	u2 := f64(splitmix64_mix(s2) >> 11) * (1.0 / 9007199254740992.0) - 0.5
+	return u1 + u2, s2
+}
+
+// apply_film_grain adds deterministic seeded luma/chroma film grain weighted
+// toward midtones to RGB channels while preserving alpha.
+pub fn apply_film_grain(img &DecodedPixels, intensity f32, saturation_mix f32, seed u64) !DecodedPixels {
+	validate_postproc_img(img, 'apply_film_grain')!
+	if !is_finite_f32(intensity) || intensity < 0.0 || intensity > 1.0 {
+		return error('apply_film_grain: intensity=${intensity} must be finite in [0.0, 1.0]')
+	}
+	if !is_finite_f32(saturation_mix) || saturation_mix < 0.0 || saturation_mix > 1.0 {
+		return error('apply_film_grain: saturation_mix=${saturation_mix} must be finite in [0.0, 1.0]')
+	}
+	if intensity == 0.0 {
+		return DecodedPixels{
+			pixels:   img.pixels.clone()
+			width:    img.width
+			height:   img.height
+			channels: img.channels
+			mime:     img.mime
+		}
+	}
+	n_px := img.width * img.height
+	ch := img.channels
+	amt := f64(intensity)
+	sat := f64(saturation_mix)
+	one_minus_sat := 1.0 - sat
+	mut rng := seed ^ 0x517cc1b727220a95
+	mut out := img.pixels.clone()
+	for i := 0; i < n_px; i++ {
+		base := i * ch
+		r := f64(img.pixels[base]) / 255.0
+		g := f64(img.pixels[base + 1]) / 255.0
+		b := f64(img.pixels[base + 2]) / 255.0
+		luma := 0.2126 * r + 0.7152 * g + 0.0722 * b
+		env := 0.35 + 0.65 * 4.0 * luma * (1.0 - luma)
+		n_luma, rng1 := rand_signed_unit(rng)
+		n_r, rng2 := rand_signed_unit(rng1)
+		n_g, rng3 := rand_signed_unit(rng2)
+		n_b, rng4 := rand_signed_unit(rng3)
+		rng = rng4
+		gr := (one_minus_sat * n_luma + sat * n_r) * amt * env
+		gg := (one_minus_sat * n_luma + sat * n_g) * amt * env
+		gb := (one_minus_sat * n_luma + sat * n_b) * amt * env
+		out[base] = clamp_u8_f64((r + gr) * 255.0)
+		out[base + 1] = clamp_u8_f64((g + gg) * 255.0)
+		out[base + 2] = clamp_u8_f64((b + gb) * 255.0)
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    img.width
+		height:   img.height
+		channels: ch
+		mime:     img.mime
+	}
+}

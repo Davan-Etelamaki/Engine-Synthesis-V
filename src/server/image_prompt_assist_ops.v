@@ -72,7 +72,13 @@ fn clamp_editor_op_number(op_name string, key string, val f64) f64 {
 	if k in ['rx', 'ry'] {
 		return clamp_f64(val, 0.0, 0.5)
 	}
-	if k in ['opacity', 'opac', 'strength', 'hardness', 'grayscale', 'invert', 'pos', 't'] {
+	if k in ['opacity', 'opac', 'hardness', 'grayscale', 'invert', 'pos', 't'] {
+		return clamp_f64(val, 0.0, 1.0)
+	}
+	if k == 'strength' {
+		if op_name == 'xform.liquify' {
+			return clamp_f64(val, -2.0, 2.0)
+		}
 		return clamp_f64(val, 0.0, 1.0)
 	}
 	if k in ['tolerance', 'tol', 'threshold'] {
@@ -82,12 +88,18 @@ fn clamp_editor_op_number(op_name string, key string, val f64) f64 {
 		return clamp_f64(val, 0.0, 64.0)
 	}
 	if k == 'amount' {
+		if op_name == 'fx.sharpen' {
+			return clamp_f64(val, 0.0, 5.0)
+		}
 		return clamp_f64(val, 0.0, 4.0)
 	}
 	if k in ['gamma'] {
 		return clamp_f64(val, 0.1, 10.0)
 	}
 	if k in ['hue', 'hue_deg'] {
+		if op_name == 'tone.colorize' {
+			return clamp_f64(val, 0.0, 360.0)
+		}
 		return clamp_f64(val, -180.0, 180.0)
 	}
 	if k in ['rotate', 'rotate_deg', 'angle'] {
@@ -101,7 +113,8 @@ fn clamp_editor_op_number(op_name string, key string, val f64) f64 {
 	}
 	if k in ['temperature', 'temp', 'tint', 'brightness', 'light', 'lightness', 'contrast', 'saturation',
 		'sat', 'shadows', 'highlights', 'midtones', 'vibrance', 'cyan_red', 'magenta_green',
-		'yellow_blue'] {
+		'yellow_blue', 'shadows_r', 'shadows_g', 'shadows_b', 'midtones_r', 'midtones_g',
+		'midtones_b', 'highlights_r', 'highlights_g', 'highlights_b'] {
 		return clamp_f64(val, -1.0, 1.0)
 	}
 	if k in ['offset_x', 'offset_y', 'tx', 'ty', 'dx', 'dy'] {
@@ -256,38 +269,23 @@ fn parse_raw_editor_ops(raw json2.Any) []PromptAssistEditorOp {
 			}
 		}
 		mut args_pairs := []string{}
+		mut seen_keys := map[string]bool{}
 		mut svg_ok := false
 		mut svg_failed := false
-		if av := im['args'] {
-			if av is map[string]json2.Any {
-				for ak, aval in av.as_map() {
-					ck := sanitize_editor_op_key(ak)
-					if ck.len == 0 {
-						continue
-					}
-					if op_name == 'svg' && ck.to_lower() in ['svg', 'svg_markup'] {
-						if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
-							args_pairs << '${jstr(ck)}:${enc}'
-							svg_ok = true
-						} else {
-							svg_failed = true
-						}
-						continue
-					}
-					if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
-						args_pairs << '${jstr(ck)}:${enc}'
-					}
-				}
+		has_params := 'params' in im
+		has_args := 'args' in im
+		if has_params {
+			pv := im['params'] or { json2.Any(json2.Null{}) }
+			if pv !is map[string]json2.Any {
+				eprintln('[prompt-assist] editor_op_dropped reason=params_not_object op=${op_name}')
+				continue
 			}
-		} else {
-			for ak, aval in im {
-				if ak in ['op', 'target'] {
-					continue
-				}
+			for ak, aval in pv.as_map() {
 				ck := sanitize_editor_op_key(ak)
-				if ck.len == 0 {
+				if ck.len == 0 || ck in seen_keys {
 					continue
 				}
+				seen_keys[ck] = true
 				if op_name == 'svg' && ck.to_lower() in ['svg', 'svg_markup'] {
 					if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
 						args_pairs << '${jstr(ck)}:${enc}'
@@ -300,6 +298,54 @@ fn parse_raw_editor_ops(raw json2.Any) []PromptAssistEditorOp {
 				if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
 					args_pairs << '${jstr(ck)}:${enc}'
 				}
+			}
+		}
+		if has_args {
+			av := im['args'] or { json2.Any(json2.Null{}) }
+			if av !is map[string]json2.Any {
+				eprintln('[prompt-assist] editor_op_dropped reason=args_not_object op=${op_name}')
+				continue
+			}
+			for ak, aval in av.as_map() {
+				ck := sanitize_editor_op_key(ak)
+				if ck.len == 0 || ck in seen_keys {
+					continue
+				}
+				seen_keys[ck] = true
+				if op_name == 'svg' && ck.to_lower() in ['svg', 'svg_markup'] {
+					if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
+						args_pairs << '${jstr(ck)}:${enc}'
+						svg_ok = true
+					} else {
+						svg_failed = true
+					}
+					continue
+				}
+				if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
+					args_pairs << '${jstr(ck)}:${enc}'
+				}
+			}
+		}
+		for ak, aval in im {
+			if ak in ['op', 'target', 'params', 'args'] {
+				continue
+			}
+			ck := sanitize_editor_op_key(ak)
+			if ck.len == 0 || ck in seen_keys {
+				continue
+			}
+			seen_keys[ck] = true
+			if op_name == 'svg' && ck.to_lower() in ['svg', 'svg_markup'] {
+				if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
+					args_pairs << '${jstr(ck)}:${enc}'
+					svg_ok = true
+				} else {
+					svg_failed = true
+				}
+				continue
+			}
+			if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
+				args_pairs << '${jstr(ck)}:${enc}'
 			}
 		}
 		if op_name == 'svg' && (svg_failed || !svg_ok) {

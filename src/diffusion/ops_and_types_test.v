@@ -527,6 +527,10 @@ fn test_types_parsers_and_workflow_arch_helpers() {
 	assert klein_sigmas[0] == 1.0 && klein_sigmas[16] == 0.0
 	assert parse_scheduler_kind('karras') or { panic(err) } == .karras
 	assert parse_scheduler_kind('ddim') or { panic(err) } == .ddim
+	assert parse_scheduler_kind('beta') or { panic(err) } == .beta
+	assert parse_scheduler_kind('sgm_uniform') or { panic(err) } == .sgm_uniform
+	assert parse_scheduler_kind('sgm-uniform') or { panic(err) } == .sgm_uniform
+	assert parse_scheduler_kind('normal') or { panic(err) } == .normal
 	ok = true
 	parse_scheduler_kind('bogus') or { ok = false }
 	expect_err(ok, 'unknown scheduler')
@@ -581,4 +585,33 @@ fn test_types_parsers_and_workflow_arch_helpers() {
 	ok = true
 	parse_attention_backend('flash_unknown') or { ok = false }
 	expect_err(ok, 'unknown attention backend')
+
+	// ControlNetUnit.union_mode presets & validation
+	w_line, gs_line, ge_line := default_union_cn_preset('lineart')
+	assert w_line == f32(0.70) && gs_line == f32(0.0) && ge_line == f32(0.70)
+	w_depth, gs_depth, ge_depth := default_union_cn_preset('depth')
+	assert w_depth == f32(0.35) && gs_depth == f32(0.0) && ge_depth == f32(0.65)
+	w_flux, gs_flux, ge_flux := default_union_cn_preset('tile')
+	assert w_flux == f32(0.40) && gs_flux == f32(0.0) && ge_flux == f32(0.60)
+	validate_controlnet(ControlNetUnit{
+		model:      'union_cn'
+		union_mode: 'canny'
+	}) or { panic(err) }
+	ok = true
+	validate_controlnet(ControlNetUnit{
+		model:      'union_cn'
+		union_mode: 'bogus_union_mode'
+	}) or { ok = false }
+	expect_err(ok, 'invalid union_mode')
+
+	// color_match accepts mkl in request validation.
+	mkl_req := ImageGenRequest{
+		model:       'test'
+		prompt:      'p'
+		width:       64
+		height:      64
+		steps:       2
+		color_match: 'mkl'
+	}
+	validate_guidance_params(&mkl_req) or { panic(err) }
 }

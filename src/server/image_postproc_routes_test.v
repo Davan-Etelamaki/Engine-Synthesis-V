@@ -294,3 +294,39 @@ fn test_loopback_progress_preview_and_tokenize_routes() {
 	assert (tm['chunk_size'] or { panic('missing') }).int() == 512
 	assert (tm['total_tokens'] or { panic('missing') }).int() > 0
 }
+
+fn test_loopback_timeout_budget_and_per_pass_validation() {
+	_, mut h := ip_new_handler()
+	init_b64 := make_test_scene_png_b64(64, 64)
+	orig_to := get_image_gen_timeout_ms()
+	defer {
+		set_image_gen_timeout_ms(orig_to) or {}
+	}
+	// Default 30s timeout cannot satisfy 16 passes * 2000ms min budget -> HTTP 400.
+	set_image_gen_timeout_ms(default_image_gen_timeout_ms) or { panic(err) }
+	r_16 := h.handle(http.Request{
+		method: .post
+		url:    '/v1/image/loopback'
+		data:   '{"model":"sdxl_test","prompt":"budget","image_b64":"${init_b64}","iterations":16}'
+	})
+	assert r_16.status_code == 400
+
+	// Configured short timeout rejects even 2 passes upfront with HTTP 400.
+	set_image_gen_timeout_ms(3000) or { panic(err) }
+	r_short := h.handle(http.Request{
+		method: .post
+		url:    '/v1/image/loopback'
+		data:   '{"model":"sdxl_test","prompt":"budget","image_b64":"${init_b64}","iterations":2}'
+	})
+	assert r_short.status_code == 400
+	assert r_short.body.contains('timeout budget')
+
+	// Sufficient budget proceeds past validation to engine check (503 when inactive).
+	set_image_gen_timeout_ms(5000) or { panic(err) }
+	r_inactive := h.handle(http.Request{
+		method: .post
+		url:    '/v1/image/loopback'
+		data:   '{"model":"sdxl_test","prompt":"budget","image_b64":"${init_b64}","iterations":2}'
+	})
+	assert r_inactive.status_code == 503
+}

@@ -385,37 +385,7 @@ pub fn (mut rt GpuQwenImageRuntime) free() {
 	}
 }
 
-fn qp_sample_pixel_channel(img &DecodedPixels, x int, y int, out_w int, out_h int, ch int) u8 {
-	if img.width <= 0 || img.height <= 0 || img.channels <= 0 || img.pixels.len == 0 {
-		return 0
-	}
-	sx := if out_w > 0 { (x * img.width) / out_w } else { 0 }
-	sy := if out_h > 0 { (y * img.height) / out_h } else { 0 }
-	cx := if sx < 0 {
-		0
-	} else if sx >= img.width {
-		img.width - 1
-	} else {
-		sx
-	}
-	cy := if sy < 0 {
-		0
-	} else if sy >= img.height {
-		img.height - 1
-	} else {
-		sy
-	}
-	if ch >= img.channels {
-		return 255
-	}
-	off := (cy * img.width + cx) * img.channels + ch
-	if off < 0 || off >= img.pixels.len {
-		return 0
-	}
-	return img.pixels[off]
-}
-
-fn qp_blend_output_pixels(gen_pixels []u8, width int, height int, out_ch int, init_image ?DecodedPixels, mask ?DecodedPixels, denoise f32) []u8 {
+fn qp_blend_output_pixels(gen_pixels []u8, width int, height int, out_ch int, init_image ?DecodedPixels, mask ?DecodedPixels, denoise f32, soft_blend SoftBlendConfig) ![]u8 {
 	_ = denoise
 	init_img := init_image or { return gen_pixels }
 	m := mask or { return gen_pixels }
@@ -427,55 +397,61 @@ fn qp_blend_output_pixels(gen_pixels []u8, width int, height int, out_ch int, in
 		|| i64(m.pixels.len) != i64(m.width) * i64(m.height) * i64(m.channels) {
 		return gen_pixels
 	}
-	rgb_init := normalize_init_image_rgb(&init_img, width, height) or { return gen_pixels }
+	if init_img.width <= 0 || init_img.height <= 0 || init_img.channels !in [1, 2, 3, 4]
+		|| i64(init_img.pixels.len) != i64(init_img.width) * i64(init_img.height) * i64(init_img.channels) {
+		return gen_pixels
+	}
+	// Resize init image (RGB + alpha when ch==4) and single-channel gray mask with one
+	// canonical half-pixel-center filter to eliminate resize misalignment and RGBA halo cliffs.
+	fit_init := mask_resize_bilinear(&init_img, width, height)
+	m_n := m.width * m.height
+	mut m_gray_px := []u8{len: m_n}
+	for i := 0; i < m_n; i++ {
+		m_gray_px[i] = mask_clamp_u8_f32(mask_pixel_luma_f32(m.pixels, i * m.channels, m.channels) * f32(255.0))
+	}
+	gray_mask := DecodedPixels{
+		pixels:   m_gray_px
+		width:    m.width
+		height:   m.height
+		channels: 1
+		mime:     m.mime
+	}
+	fit_mask := if gray_mask.width != width || gray_mask.height != height {
+		mask_resize_bilinear(&gray_mask, width, height)
+	} else {
+		gray_mask
+	}
+	n_px := width * height
+	mut mask_vals := []f32{len: n_px}
+	for i := 0; i < n_px; i++ {
+		mask_vals[i] = f32(fit_mask.pixels[i]) / f32(255.0)
+	}
+	eff_vals := if soft_blend.enabled {
+		compute_soft_blend_mask(mask_vals, f32(1.0), soft_blend)!
+	} else {
+		mask_vals
+	}
 	mut blended := gen_pixels.clone()
 	for y := 0; y < height; y++ {
-		my := (y * m.height) / height
-		cy := if my < 0 {
-			0
-		} else if my >= m.height {
-			m.height - 1
-		} else {
-			my
-		}
 		for x := 0; x < width; x++ {
-			mx := (x * m.width) / width
-			cx := if mx < 0 {
-				0
-			} else if mx >= m.width {
-				m.width - 1
-			} else {
-				mx
-			}
-			moff := (cy * m.width + cx) * m.channels
-			raw_alpha := mask_pixel_luma_f32(m.pixels, moff, m.channels)
-			alpha := if raw_alpha <= 0.0 {
-				f32(0.0)
-			} else if raw_alpha >= 1.0 {
-				f32(1.0)
-			} else {
-				raw_alpha
-			}
+			alpha := eff_vals[y * width + x]
 			inv := f32(1.0) - alpha
 			base := (y * width + x) * out_ch
-			rgb_base := (y * width + x) * 3
+			init_base := (y * width + x) * fit_init.channels
 			for ch := 0; ch < out_ch; ch++ {
 				gv := f32(gen_pixels[base + ch])
 				iv := if ch < 3 {
-					f32(rgb_init.pixels[rgb_base + ch])
-				} else if init_img.channels == 4 {
-					f32(qp_sample_pixel_channel(&init_img, x, y, width, height, 3))
+					if fit_init.channels >= 3 {
+						f32(fit_init.pixels[init_base + ch])
+					} else {
+						f32(fit_init.pixels[init_base])
+					}
+				} else if fit_init.channels == 4 {
+					f32(fit_init.pixels[init_base + 3])
 				} else {
 					f32(255.0)
 				}
-				v := alpha * gv + inv * iv
-				blended[base + ch] = if v <= 0.0 {
-					u8(0)
-				} else if v >= 255.0 {
-					u8(255)
-				} else {
-					u8(v + 0.5)
-				}
+				blended[base + ch] = mask_clamp_u8_f32(alpha * gv + inv * iv)
 			}
 		}
 	}
@@ -506,7 +482,7 @@ fn normalize_init_image_rgb(img &DecodedPixels, target_w int, target_h int) !Dec
 		return error('normalize_init_image_rgb: target buffer size overflow for ${target_w}x${target_h}x3')
 	}
 	if img.channels == 3 {
-		return qp_resize_pixels_bilinear(img, target_w, target_h)
+		return mask_resize_bilinear(img, target_w, target_h)
 	}
 	n_px := int(hw64)
 	mut rgb := []u8{len: n_px * 3}
@@ -538,53 +514,7 @@ fn normalize_init_image_rgb(img &DecodedPixels, target_w int, target_h int) !Dec
 	if img.width == target_w && img.height == target_h {
 		return rgb_img
 	}
-	return qp_resize_pixels_bilinear(&rgb_img, target_w, target_h)
-}
-
-fn qp_resize_pixels_bilinear(img &DecodedPixels, dst_w int, dst_h int) DecodedPixels {
-	if img.width == dst_w && img.height == dst_h {
-		return DecodedPixels{
-			pixels:   img.pixels.clone()
-			width:    img.width
-			height:   img.height
-			channels: img.channels
-			mime:     img.mime
-		}
-	}
-	ch := img.channels
-	mut out := []u8{len: dst_w * dst_h * ch}
-	sy_scale := if dst_h > 1 { f64(img.height - 1) / f64(dst_h - 1) } else { 0.0 }
-	sx_scale := if dst_w > 1 { f64(img.width - 1) / f64(dst_w - 1) } else { 0.0 }
-	for y := 0; y < dst_h; y++ {
-		fy := f64(y) * sy_scale
-		y0 := int(math.floor(fy))
-		y1 := if y0 + 1 < img.height { y0 + 1 } else { y0 }
-		wy := fy - f64(y0)
-		for x := 0; x < dst_w; x++ {
-			fx := f64(x) * sx_scale
-			x0 := int(math.floor(fx))
-			x1 := if x0 + 1 < img.width { x0 + 1 } else { x0 }
-			wx := fx - f64(x0)
-			dst_base := (y * dst_w + x) * ch
-			for c := 0; c < ch; c++ {
-				v00 := f64(img.pixels[(y0 * img.width + x0) * ch + c])
-				v01 := f64(img.pixels[(y0 * img.width + x1) * ch + c])
-				v10 := f64(img.pixels[(y1 * img.width + x0) * ch + c])
-				v11 := f64(img.pixels[(y1 * img.width + x1) * ch + c])
-				top := v00 * (1.0 - wx) + v01 * wx
-				bot := v10 * (1.0 - wx) + v11 * wx
-				v := top * (1.0 - wy) + bot * wy
-				out[dst_base + c] = u8(math.max(0.0, math.min(255.0, math.round(v))))
-			}
-		}
-	}
-	return DecodedPixels{
-		pixels:   out
-		width:    dst_w
-		height:   dst_h
-		channels: ch
-		mime:     img.mime
-	}
+	return mask_resize_bilinear(&rgb_img, target_w, target_h)
 }
 
 fn qp_downsample_mask_to_latent(mask &DecodedPixels, lat_h int, lat_w int) []f32 {
@@ -1049,7 +979,8 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan WorkflowPlan, seed i64, in
 	raw_pixels := qp_nchw_f32_to_u8_pixels(nchw_f32, dec_w, dec_h, dec_ch, out_w, out_h, out_ch)
 	// Avoid double-denoise ghost blend when mask == none; only blend explicitly masked edits.
 	final_pixels := if mask != none {
-		qp_blend_output_pixels(raw_pixels, out_w, out_h, out_ch, init_image, mask, last_denoise)
+		qp_blend_output_pixels(raw_pixels, out_w, out_h, out_ch, init_image, mask, last_denoise,
+			plan.soft_blend)!
 	} else {
 		raw_pixels
 	}

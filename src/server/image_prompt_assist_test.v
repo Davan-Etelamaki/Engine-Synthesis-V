@@ -12,6 +12,11 @@ import kv
 import net
 import net.http
 
+fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, ctx, rev)
+	return out
+}
+
 fn pa_new_handler() (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{
 		served_name: 'test-model'
@@ -446,14 +451,18 @@ fn test_plan_edit_multi_cn_manual_mask_global_auto_cn_and_loras() {
 	assert body.contains('film_grain_v2')
 	assert body.contains('supports_clip_skip=true')
 
-	// Multi-ControlNet: 1 compatible depth + 1 incompatible openpose (dropped) -> keeps compatible
-	// unit's guidance_start/guidance_end/control_mode.
+	// Multi-ControlNet: unready depth + openpose are BOTH dropped (never silently rewritten to canny);
+	// ready canny + incompatible openpose keeps canny unit's guidance_start/guidance_end/control_mode.
 	multi_llm := '{"edit_mode":"img2img","prompt":"moody noir alley","suggested_params":{"steps":24,"cfg_scale":7.0,"strength":0.65,"sampler":"dpmpp_2m","scheduler":"karras","guidance_mode":"pag"},"suggested_controlnets":[{"model":"control_v11f1p_sd15_depth-EXL3-5bit","preprocessor":"depth","weight":0.80,"guidance_start":0.10,"guidance_end":0.85,"control_mode":"controlnet"},{"model":"control_sdxl_openpose","preprocessor":"openpose","weight":0.90,"guidance_start":0.0,"guidance_end":1.0,"control_mode":"prompt"}],"suggested_loras":[{"name":"film_grain_v2","weight":3.5},{"name":"unknown_lora","weight":0.8}],"notes":"multi"}'
 	multi_out := format_prompt_assist_response_ex('plan_edit', multi_llm, 'alley', '', ctx,
 		PromptAssistReviewCtx{})
 	mm := (json2.decode[json2.Any](multi_out) or { panic(err) }).as_map()
 	assert (mm['edit_mode'] or { panic('missing') }).str() == 'img2img'
-	cns := (mm['suggested_controlnets'] or { panic('missing') }).as_array()
+	assert (mm['suggested_controlnets'] or { panic('missing') }).as_array().len == 0
+	ready_llm := '{"edit_mode":"img2img","prompt":"moody noir alley","suggested_params":{"steps":24,"cfg_scale":7.0,"strength":0.65,"sampler":"dpmpp_2m","scheduler":"karras","guidance_mode":"pag"},"suggested_controlnets":[{"model":"control_v11p_sd15_canny-EXL3-5bit","preprocessor":"canny","weight":0.80,"guidance_start":0.10,"guidance_end":0.85,"control_mode":"controlnet"},{"model":"control_sdxl_openpose","preprocessor":"openpose","weight":0.90,"guidance_start":0.0,"guidance_end":1.0,"control_mode":"prompt"}],"notes":"multi"}'
+	rm_multi := (json2.decode[json2.Any](format_prompt_assist_response_ex('plan_edit', ready_llm,
+		'alley', '', ctx, PromptAssistReviewCtx{})) or { panic(err) }).as_map()
+	cns := (rm_multi['suggested_controlnets'] or { panic('missing') }).as_array()
 	assert cns.len == 1
 	c0 := cns[0].as_map()
 	assert (c0['model'] or { panic('missing') }).str() == 'control_v11p_sd15_canny-EXL3-5bit'
@@ -603,7 +612,10 @@ fn test_review_edit_recursive_multipass_and_dual_image_payload() {
 	empty_out := format_prompt_assist_response_ex('review_edit', '{"satisfied":false,"remaining_goal":"nothing","regions":[]}',
 		'jacket', '', ctx, rev)
 	em := (json2.decode[json2.Any](empty_out) or { panic('missing') }).as_map()
-	assert (em['satisfied'] or { panic('missing') }).bool() == true
+	assert (em['satisfied'] or { panic('missing') }).bool() == false
+	omitted_out := format_prompt_assist_response_ex('review_edit', '{"remaining_goal":"none","regions":[]}',
+		'jacket', '', ctx, rev)
+	assert ((json2.decode[json2.Any](omitted_out) or { panic(err) }).as_map()['satisfied'] or { panic('missing') }).bool() == true
 }
 
 fn test_plan_and_review_ready_preprocessors_depth_gating() {
@@ -636,14 +648,14 @@ fn test_plan_and_review_ready_preprocessors_depth_gating() {
 		s15_out := format_prompt_assist_response_ex(act, sd15_req, 'portrait', '', sd15_ctx, rev)
 		s15_m := (json2.decode[json2.Any](s15_out) or { panic(err) }).as_map()
 		s15_cn := (s15_m['suggested_controlnet'] or { panic('missing') }).as_map()
-		assert (s15_cn['preprocessor'] or { panic('missing') }).str() == 'canny'
-		assert (s15_cn['model'] or { panic('missing') }).str() == 'control_v11p_sd15_canny-EXL3-5bit'
+		assert (s15_cn['preprocessor'] or { panic('missing') }).str() == 'none'
+		assert 'model' !in s15_cn
 
 		sxl_out := format_prompt_assist_response_ex(act, sdxl_req, 'street', '', sdxl_ctx, rev)
 		sxl_m := (json2.decode[json2.Any](sxl_out) or { panic(err) }).as_map()
 		sxl_cn := (sxl_m['suggested_controlnet'] or { panic('missing') }).as_map()
-		assert (sxl_cn['preprocessor'] or { panic('missing') }).str() == 'canny'
-		assert (sxl_cn['model'] or { panic('missing') }).str() == 'controlnet-canny-sdxl-1.0-EXL3-5bit'
+		assert (sxl_cn['preprocessor'] or { panic('missing') }).str() == 'none'
+		assert 'model' !in sxl_cn
 	}
 
 	// Only depth CN installed and depth unavailable -> falls back cleanly to preprocessor=none.

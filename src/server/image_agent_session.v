@@ -1,0 +1,898 @@
+// Streaming Agentic Image Edit Session (POST /v1/image/agent/edit SSE)
+// and transactional layer commit route (POST /v1/image/agent/commit).
+// Reuses operator prompt-assist SSRF/DNS-pinning config, never logs raw payloads.
+module server
+
+import json2
+import net
+import net.http
+import net.ssl
+import strings
+import time
+
+struct AgentTurnStreamResult {
+mut:
+	reasoning     string
+	content       string
+	tool_calls    []ImageAgentToolCall
+	finish_reason string
+}
+
+struct AgentToolCallBuilder {
+mut:
+	id   string
+	name string
+	args string
+}
+
+fn write_agent_sse_event(mut conn net.TcpConn, event_name string, payload_json string) bool {
+	if is_tcp_peer_closed(conn) {
+		return false
+	}
+	frame := 'event: ${event_name}\ndata: ${payload_json}\n\n'
+	write_sse_chunk(mut conn, frame) or { return false }
+	return true
+}
+
+fn summarize_agent_tool_call(tool_name string, args_json string) string {
+	args_map := if args_json.trim_space().len > 0 {
+		decode_json_object(args_json) or { return 'Running ${tool_name}' }
+	} else {
+		map[string]json2.Any{}
+	}
+	match tool_name {
+		'list_assets' {
+			return 'Listing available models, ControlNets, LoRAs, and preprocessors'
+		}
+		'inspect_layer_stack' {
+			return 'Inspecting canvas and staged layer stack'
+		}
+		'analyze_image_region' {
+			x1 := if v := args_map['x1'] { v.f64() } else { 0.0 }
+			y1 := if v := args_map['y1'] { v.f64() } else { 0.0 }
+			x2 := if v := args_map['x2'] { v.f64() } else { 1.0 }
+			y2 := if v := args_map['y2'] { v.f64() } else { 1.0 }
+			return 'analyze_image_region [${x1:.2f},${y1:.2f},${x2:.2f},${y2:.2f}]'
+		}
+		'run_deterministic_ops', 'run_selection_mask' {
+			ops_any := args_map['ops'] or { return 'Running ${tool_name}' }
+			if ops_any !is []json2.Any {
+				return 'Running ${tool_name}'
+			}
+			arr := ops_any.as_array()
+			if arr.len == 0 {
+				return 'Running ${tool_name}'
+			}
+			mut parts := []string{cap: if arr.len < 4 { arr.len } else { 4 }}
+			for i, item in arr {
+				if i >= 4 {
+					parts << '+${arr.len - 4} more'
+					break
+				}
+				if item !is map[string]json2.Any {
+					continue
+				}
+				om := item.as_map()
+				op_name := (if v := om['op'] { v.str() } else { '' }).trim_space()
+				if op_name.len == 0 {
+					continue
+				}
+				mut kvs := []string{}
+				for key in ['blur', 'blur_radius', 'white', 'white_point', 'black', 'gamma',
+					'lightness', 'saturation', 'hue', 'amount', 'strength', 'scale', 'degrees',
+					'threshold'] {
+					if kv := om[key] {
+						kvs << '${key}=${kv.f64():.2g}'
+					}
+				}
+				if rv := om['region'] {
+					if rv is []json2.Any && rv.as_array().len == 4 {
+						ra := rv.as_array()
+						kvs << '[${ra[0].f64():.2g},${ra[1].f64():.2g},${ra[2].f64():.2g},${ra[3].f64():.2g}]'
+					}
+				}
+				if kvs.len > 0 {
+					parts << '${op_name} (${kvs.join(', ')})'
+				} else {
+					parts << op_name
+				}
+			}
+			if parts.len > 0 {
+				return parts.join('; ')
+			}
+			return 'Running ${tool_name}'
+		}
+		'run_preprocessor_preview' {
+			pre := (if v := args_map['preprocessor'] { v.str() } else { '' }).trim_space().to_lower()
+			inv := if v := args_map['invert'] { v.bool() } else { false }
+			if inv {
+				return 'preprocessor: ${pre} (invert)'
+			}
+			return 'preprocessor: ${pre}'
+		}
+		'run_diffusion_edit' {
+			mut details := []string{}
+			if v := args_map['model'] {
+				ms := v.str().trim_space()
+				if ms.len > 0 && ms.len <= 48 {
+					details << 'model=${ms}'
+				}
+			}
+			if v := args_map['steps'] {
+				details << 'steps=${v.int()}'
+			}
+			if v := args_map['cfg_scale'] {
+				details << 'cfg=${v.f64():.1f}'
+			}
+			if v := args_map['strength'] {
+				details << 'strength=${v.f64():.2f}'
+			}
+			if details.len > 0 {
+				return 'run_diffusion_edit (${details.join(', ')})'
+			}
+			return 'run_diffusion_edit'
+		}
+		'run_upscale_detail' {
+			mut details := []string{}
+			if v := args_map['scale'] {
+				details << 'scale=${v.f64():.2f}x'
+			}
+			if v := args_map['resampler'] {
+				rs := v.str().trim_space().to_lower()
+				if rs.len > 0 && rs.len <= 16 {
+					details << rs
+				}
+			}
+			if v := args_map['sharpen_amount'] {
+				if v.f64() > 0.0 {
+					details << 'sharpen=${v.f64():.2f}'
+				}
+			}
+			if v := args_map['cas_amount'] {
+				if v.f64() > 0.0 {
+					details << 'cas=${v.f64():.2f}'
+				}
+			}
+			if v := args_map['grain_intensity'] {
+				if v.f64() > 0.0 {
+					details << 'grain=${v.f64():.2f}'
+				}
+			}
+			if details.len > 0 {
+				return 'run_upscale_detail (${details.join(', ')})'
+			}
+			return 'run_upscale_detail'
+		}
+		'control_studio' {
+			act := (if v := args_map['action'] { v.str() } else { '' }).trim_space().to_lower()
+			return if act.len > 0 { 'control_studio: ${act}' } else { 'control_studio' }
+		}
+		'inspect_result' {
+			lid := (if v := args_map['layer_id'] { v.str() } else { '' }).trim_space()
+			return if lid.len > 0 { 'Inspecting result ${lid}' } else { 'Inspecting latest staged result' }
+		}
+		'ask_user' {
+			return 'Asking user for clarification'
+		}
+		else {
+			return 'Running ${tool_name}'
+		}
+	}
+}
+
+fn trim_agent_messages_locked(mut s ImageAgentSession) {
+	if s.messages.len <= image_agent_max_messages {
+		return
+	}
+	mut start := s.messages.len - image_agent_max_messages
+	for start < s.messages.len && s.messages[start].role != 'user' {
+		start++
+	}
+	if start >= s.messages.len {
+		start = s.messages.len - image_agent_max_messages
+		for start < s.messages.len && s.messages[start].role == 'tool' {
+			start++
+		}
+	}
+	s.messages = s.messages[start..].clone()
+}
+
+fn build_agent_system_prompt(s &ImageAgentSession) string {
+	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
+		'Plan carefully, think step by step, use deterministic ops (tone.scan_cleanup, tone.hsl, tone.balance, tone.desaturate, warp.*, draw.*) whenever exact pixel edits suffice, ' +
+		'and use run_diffusion_edit only when generative synthesis is required. ' +
+		'After editing, call inspect_result to verify your work before finishing. ' +
+		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}. ' +
+		'If the instruction is ambiguous, call ask_user with concise options.'
+}
+
+fn build_agent_upstream_request_json(model string, reasoning_effort string, s &ImageAgentSession) string {
+	mut msgs := []string{cap: s.messages.len + 1}
+	sys_prompt := build_agent_system_prompt(s)
+	msgs << '{"role":"system","content":${jstr(sys_prompt)}}'
+	for m in s.messages {
+		if m.role == 'tool' {
+			msgs << '{"role":"tool","tool_call_id":${jstr(m.tool_call_id)},"content":${jstr(m.content)}}'
+		} else if m.role == 'assistant' && m.tool_calls.len > 0 {
+			mut tcs := []string{cap: m.tool_calls.len}
+			for tc in m.tool_calls {
+				args_val := if tc.arguments.trim_space().len > 0 { tc.arguments } else { '{}' }
+				tcs << '{"id":${jstr(tc.id)},"type":"function","function":{"name":${jstr(tc.name)},"arguments":${jstr(args_val)}}}'
+			}
+			msgs << '{"role":"assistant","content":${if m.content.len > 0 { jstr(m.content) } else { 'null' }},"tool_calls":[${tcs.join(',')}]}'
+		} else {
+			msgs << '{"role":${jstr(m.role)},"content":${jstr(m.content)}}'
+		}
+	}
+	eff := normalize_reasoning_effort(reasoning_effort)
+	tools_json := image_agent_tool_schemas_json()
+	mut sb := strings.new_builder(1024 + tools_json.len)
+	sb.write_string('{')
+	if model.trim_space().len > 0 {
+		sb.write_string('"model":${jstr(model)},')
+	}
+	sb.write_string('"stream":true,')
+	sb.write_string('"reasoning_effort":${jstr(eff)},')
+	sb.write_string('"tool_choice":"auto",')
+	sb.write_string('"parallel_tool_calls":false,')
+	sb.write_string('"tools":${tools_json},')
+	sb.write_string('"messages":[${msgs.join(',')}]')
+	sb.write_u8(`}`)
+	return sb.str()
+}
+
+fn process_upstream_sse_data_line(data string, turn int, mut reasoning_sb strings.Builder, mut content_sb strings.Builder, mut tc_builders map[int]AgentToolCallBuilder, mut finish_reason_out []string, mut client_conn net.TcpConn) bool {
+	trimmed := data.trim_space()
+	if trimmed.len == 0 || trimmed == '[DONE]' {
+		return true
+	}
+	dec := json2.decode[json2.Any](trimmed) or { return true }
+	if dec !is map[string]json2.Any {
+		return true
+	}
+	root := dec.as_map()
+	choices_any := root['choices'] or { return true }
+	if choices_any !is []json2.Any {
+		return true
+	}
+	choices := choices_any.as_array()
+	if choices.len == 0 || choices[0] !is map[string]json2.Any {
+		return true
+	}
+	c0 := choices[0].as_map()
+	if fr := c0['finish_reason'] {
+		if fr !is json2.Null {
+			fs := fr.str().trim_space().to_lower()
+			if fs.len > 0 {
+				if finish_reason_out.len == 0 {
+					finish_reason_out << fs
+				} else {
+					finish_reason_out[0] = fs
+				}
+			}
+		}
+	}
+	delta_any := c0['delta'] or { return true }
+	if delta_any !is map[string]json2.Any {
+		return true
+	}
+	delta := delta_any.as_map()
+	if rc := delta['reasoning_content'] {
+		if rc !is json2.Null {
+			ds := rc.str()
+			if ds.len > 0 {
+				reasoning_sb.write_string(ds)
+				if !write_agent_sse_event(mut client_conn, 'thinking', '{"turn":${turn},"delta":${jstr(ds)}}') {
+					return false
+				}
+			}
+		}
+	}
+	if ct := delta['content'] {
+		if ct !is json2.Null {
+			ds := ct.str()
+			if ds.len > 0 {
+				content_sb.write_string(ds)
+				if !write_agent_sse_event(mut client_conn, 'message', '{"turn":${turn},"delta":${jstr(ds)}}') {
+					return false
+				}
+			}
+		}
+	}
+	if tcs_any := delta['tool_calls'] {
+		if tcs_any is []json2.Any {
+			for item in tcs_any.as_array() {
+				if item !is map[string]json2.Any {
+					continue
+				}
+				tm := item.as_map()
+				idx := if iv := tm['index'] { iv.int() } else { 0 }
+				mut b := tc_builders[idx] or { AgentToolCallBuilder{} }
+				if idv := tm['id'] {
+					if idv !is json2.Null && idv.str().len > 0 {
+						b.id = idv.str()
+					}
+				}
+				if fn_any := tm['function'] {
+					if fn_any is map[string]json2.Any {
+						fm := fn_any.as_map()
+						if nv := fm['name'] {
+							if nv !is json2.Null && nv.str().len > 0 {
+								b.name += nv.str()
+							}
+						}
+						if av := fm['arguments'] {
+							if av !is json2.Null && av.str().len > 0 {
+								b.args += av.str()
+							}
+						}
+					}
+				}
+				tc_builders[idx] = b
+			}
+		}
+	}
+	return true
+}
+
+fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, turn int, deadline_ns i64, entry_epoch i64, mut client_conn net.TcpConn) !AgentTurnStreamResult {
+	clean_key := validate_prompt_assist_api_key(api_key)!
+	rem_ns := deadline_ns - time.sys_mono_now()
+	if rem_ns <= 0 {
+		return error('turn_deadline_exceeded')
+	}
+	mut req_sb := strings.new_builder(256 + body.len)
+	req_sb.write_string('POST ${target.path} HTTP/1.1\r\n')
+	req_sb.write_string('Host: ${target.host_header}\r\n')
+	req_sb.write_string('Content-Type: application/json\r\n')
+	req_sb.write_string('Accept: text/event-stream\r\n')
+	req_sb.write_string('Content-Length: ${body.len}\r\n')
+	req_sb.write_string('Accept-Encoding: identity\r\n')
+	req_sb.write_string('Connection: close\r\n')
+	if clean_key.len > 0 {
+		req_sb.write_string('Authorization: Bearer ${clean_key}\r\n')
+	}
+	req_sb.write_string('\r\n')
+	req_sb.write_string(body)
+	req_wire := req_sb.str()
+
+	dial_addr := if target.is_v6 {
+		'[${target.pinned_ip}]:${target.port}'
+	} else {
+		'${target.pinned_ip}:${target.port}'
+	}
+	conn_timeout := if time.Duration(rem_ns) < prompt_assist_connect_timeout {
+		time.Duration(rem_ns)
+	} else {
+		prompt_assist_connect_timeout
+	}
+	mut up_conn := dial_tcp_with_timeout(dial_addr, conn_timeout)!
+	defer {
+		up_conn.close() or {}
+	}
+	up_conn.set_read_timeout(1000 * time.millisecond)
+	up_conn.set_write_timeout(10 * time.second)
+
+	mut use_ssl := false
+	mut ssl_conn := &ssl.SSLConn(unsafe { nil })
+	if target.scheme == 'https' {
+		sc := ssl.new_ssl_conn(validate: true) or { return error('tls_init_failed') }
+		ssl_conn = sc
+		ssl_conn.connect(mut up_conn, target.host) or { return error('tls_connect_failed') }
+		ssl_conn.write_string(req_wire) or { return error('upstream_write_failed') }
+		use_ssl = true
+	} else {
+		up_conn.write_string(req_wire) or { return error('upstream_write_failed') }
+	}
+	defer {
+		if use_ssl && ssl_conn != unsafe { nil } {
+			ssl_conn.shutdown() or {}
+		}
+	}
+
+	mut hdr_done := false
+	mut status_code := 0
+	mut is_chunked := false
+	mut pending := ''
+	mut line_buf := ''
+	mut buf := []u8{len: 4096}
+	mut reasoning_sb := strings.new_builder(256)
+	mut content_sb := strings.new_builder(256)
+	mut tc_builders := map[int]AgentToolCallBuilder{}
+	mut finish_reason_out := []string{}
+	mut chunk_rem := 0
+	mut chunk_raw := ''
+	mut chunk_eof := false
+	mut total_read := i64(0)
+	max_stream_bytes := i64(4) * 1024 * 1024
+
+	for {
+		if time.sys_mono_now() >= deadline_ns {
+			return error('turn_deadline_exceeded')
+		}
+		if is_tcp_peer_closed(client_conn) || get_image_interrupt_epoch() != entry_epoch {
+			return error('client_disconnected')
+		}
+		n := if use_ssl {
+			ssl_conn.read(mut buf) or {
+				if err.msg().contains('timeout') || err.msg().contains('timed out') {
+					continue
+				}
+				break
+			}
+		} else {
+			up_conn.read(mut buf) or {
+				if err.msg().contains('timeout') || err.msg().contains('timed out') {
+					continue
+				}
+				break
+			}
+		}
+		if n <= 0 {
+			break
+		}
+		total_read += i64(n)
+		if total_read > max_stream_bytes {
+			return error('upstream_stream_too_large')
+		}
+		pending += buf[..n].bytestr()
+		if !hdr_done {
+			hdr_end := pending.index('\r\n\r\n') or { continue }
+			hdr := pending[..hdr_end]
+			pending = pending[hdr_end + 4..]
+			lines := hdr.split('\r\n')
+			if lines.len == 0 {
+				return error('malformed_upstream_http')
+			}
+			parts := lines[0].split(' ')
+			if parts.len < 2 {
+				return error('malformed_upstream_status')
+			}
+			status_code = parts[1].int()
+			for ln in lines[1..] {
+				colon := ln.index(':') or { continue }
+				hk := ln[..colon].trim_space().to_lower()
+				hv := ln[colon + 1..].trim_space().to_lower()
+				if hk == 'transfer-encoding' && hv.contains('chunked') {
+					is_chunked = true
+				}
+			}
+			if status_code < 200 || status_code >= 300 {
+				return error('upstream_http_${status_code}')
+			}
+			hdr_done = true
+		}
+		mut decoded_piece := ''
+		if is_chunked {
+			chunk_raw += pending
+			pending = ''
+			for {
+				if chunk_rem > 0 {
+					if chunk_raw.len < chunk_rem + 2 {
+						break
+					}
+					if chunk_raw[chunk_rem] != `\r` || chunk_raw[chunk_rem + 1] != `\n` {
+						return error('malformed_chunk_terminator')
+					}
+					decoded_piece += chunk_raw[..chunk_rem]
+					chunk_raw = chunk_raw[chunk_rem + 2..]
+					chunk_rem = 0
+				} else {
+					nl := chunk_raw.index('\r\n') or { break }
+					sz_str := chunk_raw[..nl].all_before(';').trim_space()
+					if sz_str.len == 0 {
+						chunk_raw = chunk_raw[nl + 2..]
+						continue
+					}
+					mut sz := 0
+					for ch in sz_str.to_lower().bytes() {
+						if sz > (0x7fffffff >> 4) {
+							return error('chunk_size_overflow')
+						}
+						sz <<= 4
+						if ch >= `0` && ch <= `9` {
+							sz |= int(ch - `0`)
+						} else if ch >= `a` && ch <= `f` {
+							sz |= int(ch - `a`) + 10
+						} else {
+							return error('malformed_chunk_size')
+						}
+					}
+					chunk_raw = chunk_raw[nl + 2..]
+					if sz == 0 {
+						chunk_eof = true
+						pending = ''
+						break
+					}
+					chunk_rem = sz
+				}
+			}
+		} else {
+			decoded_piece = pending
+			pending = ''
+		}
+		line_buf += decoded_piece
+		for {
+			nl := line_buf.index('\n') or { break }
+			raw_line := line_buf[..nl].trim_right('\r')
+			line_buf = line_buf[nl + 1..]
+			if raw_line.starts_with('data:') {
+				data_val := raw_line[5..].trim_space()
+				if !process_upstream_sse_data_line(data_val, turn, mut reasoning_sb, mut
+					content_sb, mut tc_builders, mut finish_reason_out, mut client_conn)
+				{
+					return error('client_disconnected')
+				}
+			}
+		}
+		if chunk_eof {
+			break
+		}
+	}
+	if !hdr_done {
+		return error('empty_upstream_response')
+	}
+	if line_buf.trim_space().starts_with('data:') {
+		data_val := line_buf.trim_space()[5..].trim_space()
+		_ = process_upstream_sse_data_line(data_val, turn, mut reasoning_sb, mut content_sb, mut
+			tc_builders, mut finish_reason_out, mut client_conn)
+	}
+	mut idxs := tc_builders.keys()
+	idxs.sort()
+	mut calls := []ImageAgentToolCall{cap: idxs.len}
+	for idx in idxs {
+		b := tc_builders[idx]
+		if b.name.trim_space().len == 0 {
+			continue
+		}
+		cid := if b.id.trim_space().len > 0 { b.id } else { 'call_${turn}_${idx}' }
+		calls << ImageAgentToolCall{
+			id:        cid
+			name:      b.name.trim_space()
+			arguments: b.args
+		}
+	}
+	fr := if finish_reason_out.len > 0 { finish_reason_out[0] } else { '' }
+	return AgentTurnStreamResult{
+		reasoning:     reasoning_sb.str()
+		content:       content_sb.str()
+		tool_calls:    calls
+		finish_reason: fr
+	}
+}
+
+fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id string, mut conn net.TcpConn) {
+	hdr := sse_headers_string_with_req_id(req_id)
+	conn.write_string(hdr) or { return }
+	defer {
+		write_sse_end(mut conn) or {}
+	}
+
+	url, model, api_key, allow_nets := read_prompt_assist_config()
+	if url.len == 0 {
+		_ = write_agent_sse_event(mut conn, 'error', '{"code":"prompt_assist_unconfigured","message":"Agent LLM endpoint is not configured"}')
+		return
+	}
+	target := validate_prompt_assist_url_with_policy(url, allow_nets) or {
+		_ = write_agent_sse_event(mut conn, 'error', '{"code":"prompt_assist_invalid_url","message":"Configured LLM endpoint rejected by egress policy"}')
+		return
+	}
+	session_id := sanitize_agent_session_id(if v := m['session_id'] { v.str() } else { '' })
+	instruction := if v := m['instruction'] { v.str() } else { '' }
+	user_reply := if v := m['user_reply'] { v.str() } else { '' }
+	reasoning_effort := normalize_reasoning_effort(if v := m['reasoning_effort'] { v.str() } else { 'medium' })
+	max_turns := clamp_agent_max_turns(if v := m['max_turns'] { v.int() } else { image_agent_max_turns_default })
+
+	mut store := unsafe { global_image_agent_store }
+	now_ms := time.now().unix_milli()
+	mut sess := store.acquire_or_create(session_id, now_ms) or {
+		_ = write_agent_sse_event(mut conn, 'error', '{"code":"session_store_busy","message":"All agent session slots are currently active"}')
+		return
+	}
+	defer {
+		store.release(session_id, time.now().unix_milli())
+	}
+
+	new_mask_b64 := if mask_v := m['mask_b64'] { mask_v.str().trim_space() } else { '' }
+	mut has_new_img := false
+	mut new_img_b64 := ''
+	mut new_img_w := 0
+	mut new_img_h := 0
+	mut new_img_rgba := []u8{}
+	if img_v := m['image_b64'] {
+		raw_img := img_v.str().trim_space()
+		if raw_img.len > 0 {
+			px := decode_bounded_image_b64(raw_img, 'agent_base') or {
+				_ = write_agent_sse_event(mut conn, 'error', '{"code":"invalid_image","message":"Invalid base image payload"}')
+				return
+			}
+			rgba := to_rgba_u8(px) or {
+				_ = write_agent_sse_event(mut conn, 'error', '{"code":"invalid_image","message":"Unsupported image channels"}')
+				return
+			}
+			has_new_img = true
+			new_img_b64 = raw_img
+			new_img_w = px.width
+			new_img_h = px.height
+			new_img_rgba = rgba.clone()
+		}
+	}
+
+	sess.mu.@lock()
+	if has_new_img {
+		dims_changed := new_img_w != sess.base_width || new_img_h != sess.base_height
+		sess.base_image_b64 = new_img_b64
+		sess.base_width = new_img_w
+		sess.base_height = new_img_h
+		sess.base_rgba = new_img_rgba
+		if dims_changed {
+			sess.selection_b64 = ''
+			if new_mask_b64.len == 0 {
+				sess.mask_b64 = ''
+			}
+		}
+	}
+	if new_mask_b64.len > 0 {
+		sess.mask_b64 = new_mask_b64
+	}
+	if am := m['active_model'] {
+		am_s := am.str().trim_space()
+		if am_s.len > 0 {
+			sess.active_model = am_s
+		}
+	}
+	if lv := m['layers'] {
+		if lv is []json2.Any {
+			sess.client_layers_sum = '${lv.as_array().len} client layer(s)'
+		}
+	}
+	if user_reply.trim_space().len > 0 {
+		sess.messages << ImageAgentMessage{
+			role:    'user'
+			content: user_reply.trim_space()
+		}
+		sess.pending_question = ''
+		sess.pending_options = []string{}
+	} else if instruction.trim_space().len > 0 {
+		sess.messages << ImageAgentMessage{
+			role:    'user'
+			content: instruction.trim_space()
+		}
+	} else if sess.messages.len == 0 {
+		sess.mu.unlock()
+		_ = write_agent_sse_event(mut conn, 'error', '{"code":"missing_instruction","message":"instruction or user_reply is required"}')
+		return
+	}
+	trim_agent_messages_locked(mut sess)
+	sess.status = 'running'
+	sess.mu.unlock()
+
+	if !write_agent_sse_event(mut conn, 'session', '{"session_id":${jstr(session_id)},"status":"running","max_turns":${max_turns}}') {
+		return
+	}
+
+	entry_epoch := get_image_interrupt_epoch()
+	total_deadline_ns := time.sys_mono_now() + image_agent_total_deadline_ms * 1_000_000
+	mut turns_run := 0
+
+	for turn := 1; turn <= max_turns; turn++ {
+		if is_tcp_peer_closed(conn) || get_image_interrupt_epoch() != entry_epoch {
+			sess.mu.@lock()
+			sess.status = 'cancelled'
+			staged_cnt := sess.staged.len
+			sess.mu.unlock()
+			_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+			return
+		}
+		if time.sys_mono_now() >= total_deadline_ns {
+			sess.mu.@lock()
+			sess.status = 'error'
+			sess.mu.unlock()
+			_ = write_agent_sse_event(mut conn, 'error', '{"code":"session_deadline_exceeded","message":"Agent session exceeded total deadline"}')
+			return
+		}
+		turns_run = turn
+		sess.mu.@lock()
+		sess.turns_used++
+		req_body := build_agent_upstream_request_json(model, reasoning_effort, sess)
+		sess.mu.unlock()
+		turn_deadline_ns := if time.sys_mono_now() + image_agent_per_turn_timeout_ms * 1_000_000 < total_deadline_ns {
+			time.sys_mono_now() + image_agent_per_turn_timeout_ms * 1_000_000
+		} else {
+			total_deadline_ns
+		}
+		turn_res := stream_agent_turn_http(target, api_key, req_body, turn, turn_deadline_ns,
+			entry_epoch, mut conn) or {
+			code := err.msg()
+			sess.mu.@lock()
+			sess.status = if code == 'client_disconnected' { 'cancelled' } else { 'error' }
+			sess.mu.unlock()
+			_ = write_agent_sse_event(mut conn, 'error', '{"code":${jstr(code)},"message":"Agent turn failed"}')
+			return
+		}
+		sess.mu.@lock()
+		sess.messages << ImageAgentMessage{
+			role:       'assistant'
+			content:    turn_res.content
+			reasoning:  turn_res.reasoning
+			tool_calls: turn_res.tool_calls
+		}
+		if turn_res.tool_calls.len == 0 {
+			sess.status = 'completed'
+			staged_cnt := sess.staged.len
+			sess.mu.unlock()
+			_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"completed","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+			return
+		}
+		sess.mu.unlock()
+		for tc_idx, tc in turn_res.tool_calls {
+			if is_tcp_peer_closed(conn) || get_image_interrupt_epoch() != entry_epoch {
+				sess.mu.@lock()
+				sess.status = 'cancelled'
+				staged_cnt := sess.staged.len
+				sess.mu.unlock()
+				_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"cancelled","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+				return
+			}
+			start_summary := summarize_agent_tool_call(tc.name, tc.arguments)
+			_ = write_agent_sse_event(mut conn, 'tool_start', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"summary":${jstr(start_summary)}}')
+			t0 := time.sys_mono_now()
+			outcome := execute_agent_tool_call(mut sess, tc.name, tc.arguments, entry_epoch)
+			elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
+			_ = log_tool_execution(req_id, session_id, tc.name, outcome.ok, i64(elapsed_ms))
+
+			mut staged_id := ''
+			mut thumb_b64 := ''
+			if sl := outcome.staged_layer {
+				staged_id = sl.layer_id
+				thumb_b64 = sl.thumb_b64
+				_ = write_agent_sse_event(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)}}')
+			}
+			if outcome.ui_action_json.len > 0 {
+				_ = write_agent_sse_event(mut conn, 'ui_action', outcome.ui_action_json)
+			}
+			_ = write_agent_sse_event(mut conn, 'tool_result', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"ok":${outcome.ok},"latency_ms":${elapsed_ms:.2f},"staged_layer_id":${jstr(staged_id)},"thumb_b64":${jstr(thumb_b64)},"error_code":${jstr(outcome.error_code)}}')
+			sess.mu.@lock()
+			sess.messages << ImageAgentMessage{
+				role:         'tool'
+				tool_call_id: tc.id
+				content:      outcome.result_json
+			}
+			if outcome.pause_for_user {
+				// Emit deferred placeholders for any remaining tool calls in this batch so
+				// every assistant tool_call_id has a matching role: "tool" message on resume.
+				for rem_tc in turn_res.tool_calls[tc_idx + 1..] {
+					sess.messages << ImageAgentMessage{
+						role:         'tool'
+						tool_call_id: rem_tc.id
+						content:      '{"ok":false,"error_code":"deferred_waiting_user"}'
+					}
+				}
+				sess.status = 'waiting_user'
+				sess.pending_question = outcome.ask_question
+				sess.pending_options = outcome.ask_options.clone()
+				staged_cnt := sess.staged.len
+				sess.mu.unlock()
+				mut opt_json := []string{cap: outcome.ask_options.len}
+				for opt in outcome.ask_options {
+					opt_json << jstr(opt)
+				}
+				_ = write_agent_sse_event(mut conn, 'ask_user', '{"session_id":${jstr(session_id)},"question":${jstr(outcome.ask_question)},"options":[${opt_json.join(',')}],"allow_free_text":${outcome.allow_free_text}}')
+				_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"waiting_user","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+				return
+			}
+			sess.mu.unlock()
+		}
+	}
+	sess.mu.@lock()
+	sess.status = 'max_turns'
+	staged_cnt := sess.staged.len
+	sess.mu.unlock()
+	_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"max_turns","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+}
+
+fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
+	if req.method != .post {
+		return image_err_resp(.method_not_allowed, 'POST required on /v1/image/agent/commit', 'method_not_allowed')
+	}
+	m := decode_json_object(req.data) or {
+		return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+	}
+	session_id := sanitize_agent_session_id(if v := m['session_id'] { v.str() } else { '' })
+	action := (if v := m['action'] { v.str() } else { '' }).trim_space().to_lower()
+	layer_id := (if v := m['layer_id'] { v.str() } else { '' }).trim_space()
+
+	mut store := unsafe { global_image_agent_store }
+	mut sess := store.acquire_existing(session_id, time.now().unix_milli()) or {
+		return image_err_resp(.not_found, 'Agent session not found', 'session_not_found')
+	}
+	defer {
+		store.release(session_id, time.now().unix_milli())
+	}
+	sess.mu.@lock()
+	defer {
+		sess.mu.unlock()
+	}
+	match action {
+		'accept' {
+			if layer_id.len == 0 {
+				return image_err_resp(.bad_request, 'Missing layer_id for accept', 'missing_layer_id')
+			}
+			for i := 0; i < sess.staged.len; i++ {
+				if sess.staged[i].layer_id == layer_id {
+					st := sess.staged[i]
+					resp_png_b64 := st.png_b64
+					if st.kind == 'image' && st.png_b64.len > 0 {
+						px := decode_bounded_image_b64(st.png_b64, 'agent_accept') or {
+							return image_err_resp(.internal_server_error, 'Failed to decode staged layer', 'decode_failed')
+						}
+						rgba := to_rgba_u8(px) or {
+							return image_err_resp(.internal_server_error, 'Failed to convert staged layer', 'decode_failed')
+						}
+						dims_changed := px.width != sess.base_width || px.height != sess.base_height
+						sess.base_image_b64 = st.png_b64
+						sess.base_width = px.width
+						sess.base_height = px.height
+						sess.base_rgba = rgba
+						if dims_changed {
+							sess.selection_b64 = ''
+							sess.mask_b64 = ''
+						}
+					}
+					sess.staged_bytes -= st.size_bytes
+					if sess.staged_bytes < 0 {
+						sess.staged_bytes = 0
+					}
+					sess.staged[i] = ImageAgentStagedLayer{
+						...st
+						png_b64:    ''
+						size_bytes: 0
+						committed:  true
+					}
+					return image_json_resp(.ok, '{"ok":true,"layer_id":${jstr(st.layer_id)},"png_b64":${jstr(resp_png_b64)},"label":${jstr(st.label)},"width":${st.width},"height":${st.height}}')
+				}
+			}
+			return image_err_resp(.not_found, 'Staged layer not found', 'layer_not_found')
+		}
+		'reject' {
+			if layer_id.len == 0 {
+				return image_err_resp(.bad_request, 'Missing layer_id for reject', 'missing_layer_id')
+			}
+			mut next := []ImageAgentStagedLayer{cap: sess.staged.len}
+			mut found := false
+			for st in sess.staged {
+				if st.layer_id == layer_id && !st.committed {
+					sess.staged_bytes -= st.size_bytes
+					if sess.staged_bytes < 0 {
+						sess.staged_bytes = 0
+					}
+					found = true
+					continue
+				}
+				next << st
+			}
+			if !found {
+				return image_err_resp(.not_found, 'Uncommitted staged layer not found', 'layer_not_found')
+			}
+			sess.staged = next
+			return image_json_resp(.ok, '{"ok":true,"removed":${jstr(layer_id)}}')
+		}
+		'revert' {
+			mut next := []ImageAgentStagedLayer{}
+			mut next_bytes := i64(0)
+			for st in sess.staged {
+				if st.committed {
+					next << st
+					next_bytes += st.size_bytes
+				}
+			}
+			sess.staged = next
+			sess.staged_bytes = next_bytes
+			sess.selection_b64 = ''
+			return image_json_resp(.ok, '{"ok":true,"reverted":true}')
+		}
+		else {
+			return image_err_resp(.bad_request, 'Unsupported commit action: ${action}', 'invalid_action')
+		}
+	}
+}

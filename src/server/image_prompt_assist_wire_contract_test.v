@@ -8,6 +8,11 @@ module server
 import json2
 import os
 
+fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+	_, out := format_prompt_assist_response_typed(action, raw_content, fallback_prompt, fallback_neg, ctx, rev)
+	return out
+}
+
 fn wc_read_web_file(name string) string {
 	path := os.join_path(os.dir(os.dir(os.dir(@FILE))), 'web', name)
 	return os.read_file(path) or { panic('failed to read ${path}: ${err}') }
@@ -396,7 +401,7 @@ fn test_wire_contract_edit_rules_multi_pass_sketch_and_sel_subject() {
 	assert rules.contains('inpaint'), 'edit rules must mention part-by-part inpaint'
 	assert rules.contains('sel.subject'), 'edit rules must mention sel.subject background pass'
 	assert rules.contains('invert_mask:true'), 'edit rules must mention invert_mask:true for background pass'
-	assert rules.contains('inpaint_fill:"latent_noise"'), 'edit rules must mention latent_noise for background pass'
+	assert rules.contains('inpaint_fill:"fill_blur"'), 'edit rules must mention fill_blur for background pass'
 	assert rules.contains('inpaint_full_res:false'), 'edit rules must mention inpaint_full_res:false for background pass'
 	assert rules.contains('op:"svg"'), 'edit rules must mention op:"svg" routing for SVG/vector requests'
 }
@@ -500,7 +505,7 @@ fn test_wire_contract_admin_js_drops_full_canvas_ellipse_mask_shape() {
 	pos_filter := apply_plan_fn.index('const planMaskShapes = rawPlanMaskShapes.filter(') or {
 		panic('missing planMaskShapes filter')
 	}
-	pos_regions := apply_plan_fn.index('const planRegions = (localizedPlanRegions.length > 0 || planMaskShapes.length > 0)') or {
+	pos_regions := apply_plan_fn.index('const planRegions = (localizedPlanRegions.length > 0 || rawPlanMaskShapes.length > 0)') or {
 		panic('missing planRegions fallback')
 	}
 	assert pos_filter < pos_regions, 'planMaskShapes must be filtered before computing planRegions fallback'

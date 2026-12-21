@@ -1202,6 +1202,10 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 			return err
 		}
 		if req.inpaint_full_res {
+			if req.tiled_upscale.enabled {
+				e.errors_total++
+				return error('image edit: inpaint_full_res and tiled_upscale cannot be combined')
+			}
 			stride := arch.inpaint_crop_align()
 			crop_box = compute_inpaint_crop_box_aligned(&processed_mask,
 				req.inpaint_full_res_padding, init_px.width, init_px.height, stride) or {
@@ -1223,15 +1227,15 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 				}
 				if edit_plan.stages.len > 0 && crop_box.w % stride == 0 && crop_box.h % stride == 0 {
 					mut c_stages := edit_plan.stages.clone()
-					c_stages[0] = WorkflowStage{
-						...c_stages[0]
-						width:  crop_box.w
-						height: crop_box.h
+					bw, bh := c_stages[0].width, c_stages[0].height
+					for si, st in c_stages {
+						if si > 0 && (st.width != bw || st.height != bh) {
+							e.errors_total++
+							return error('image edit: inpaint_full_res does not support multi-stage size mismatch')
+						}
+						c_stages[si] = WorkflowStage{ ...st, width: crop_box.w, height: crop_box.h }
 					}
-					edit_plan = WorkflowPlan{
-						...edit_plan
-						stages: c_stages
-					}
+					edit_plan = WorkflowPlan{ ...edit_plan, stages: c_stages }
 				}
 				full_res_active = true
 			} else {
@@ -1256,34 +1260,30 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 		mut img := if req.tiled_upscale.enabled {
 			canvas_w := int(math.round(f64(work_init.width) * f64(req.tiled_upscale.scale)))
 			canvas_h := int(math.round(f64(work_init.height) * f64(req.tiled_upscale.scale)))
-			tile_cb := fn [backend, edit_plan, img_seed, work_mask, work_ctrl_maps, canvas_w, canvas_h, req] (tile_px DecodedPixels, spec TileSpec) !DecodedPixels {
-				t_box := InpaintCropBox{ x: spec.x, y: spec.y, w: spec.w, h: spec.h }
-				mut t_mask := work_mask
-				if wm := work_mask {
-					fit_m := if wm.width != canvas_w || wm.height != canvas_h {
-						mask_resize_bilinear(&wm, canvas_w, canvas_h)
-					} else {
-						wm
-					}
-					t_mask = crop_pixels(&fit_m, t_box)!
-				}
-				t_ctrl := crop_control_maps_for_box(work_ctrl_maps, t_box, canvas_w, canvas_h)!
+			tile_cb := fn [backend, edit_plan, img_seed, work_mask, work_ctrl_maps, canvas_w, canvas_h, req, arch] (tile_px DecodedPixels, spec TileSpec) !DecodedPixels {
+				gen_px, t_mask, t_ctrl, need_pad := prepare_tiled_upscale_tile(tile_px,
+					spec, work_mask, work_ctrl_maps, canvas_w, canvas_h, arch)!
 				mut t_plan := edit_plan
 				if t_plan.stages.len > 0 {
 					mut t_stages := t_plan.stages.clone()
 					t_stages[0] = WorkflowStage{
 						...t_stages[0]
-						width:  tile_px.width
-						height: tile_px.height
+						width:  gen_px.width
+						height: gen_px.height
 					}
 					t_plan = WorkflowPlan{
 						...t_plan
 						stages: t_stages
 					}
 				}
-				tile_img := backend.generate_fn(t_plan, img_seed, tile_px, t_mask, t_ctrl,
+				tile_img := backend.generate_fn(t_plan, img_seed, gen_px, t_mask, t_ctrl,
 					req.tiled_upscale.denoise, 0)!
-				return decode_image(tile_img.data)
+				out_tile := decode_image(tile_img.data)!
+				return if need_pad && (out_tile.width != spec.w || out_tile.height != spec.h) {
+					crop_pixels(&out_tile, InpaintCropBox{ x: 0, y: 0, w: spec.w, h: spec.h })!
+				} else {
+					out_tile
+				}
 			}
 			tiled_px := run_tiled_upscale_pixels_with_spec(&work_init, req.tiled_upscale,
 				tile_cb) or {
@@ -1308,36 +1308,32 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 				return err
 			}
 		}
-		// Match generated colors before compositing so unmasked source pixels remain untouched.
-		if plan.color_match in ['histogram', 'stats'] {
-			out_px := decode_image(img.data) or {
+		// Keep pixels decoded across color_match and full_res paste (single final encode).
+		need_cm := plan.color_match in ['histogram', 'stats', 'mkl']
+		if need_cm || full_res_active {
+			mut work_px := decode_image(img.data) or {
 				e.errors_total++
 				return err
 			}
-			ref_px := if full_res_active { work_init } else { init_px }
-			matched_px := if plan.color_match == 'histogram' {
-				match_color_histogram(&out_px, &ref_px, f32(1.0))!
-			} else {
-				match_color_stats(&out_px, &ref_px, f32(1.0))!
+			if need_cm {
+				ref_px := if full_res_active { crop_pixels(&init_px, crop_box)! } else { init_px }
+				work_px = if plan.color_match == 'histogram' {
+					match_color_histogram(&work_px, &ref_px, f32(1.0))!
+				} else if plan.color_match == 'mkl' {
+					apply_color_match_mkl(&work_px, &ref_px, f32(1.0))!
+				} else {
+					match_color_stats(&work_px, &ref_px, f32(1.0))!
+				}
 			}
-			img = encode_image(matched_px.pixels, matched_px.width, matched_px.height,
-				matched_px.channels, plan.output_format, plan.output_compression, img_seed) or {
-				e.errors_total++
-				return err
+			if full_res_active {
+				paste_mask := if req.inpaint_fill == .original { binarize_mask_for_paste(&processed_mask) } else { processed_mask }
+				work_px = paste_feathered_crop(&init_px, &work_px, &paste_mask, crop_box) or {
+					e.errors_total++
+					return err
+				}
 			}
-		}
-		if full_res_active {
-			patch_px := decode_image(img.data) or {
-				e.errors_total++
-				return err
-			}
-			paste_mask := binarize_mask_for_paste(&processed_mask)
-			composited := paste_feathered_crop(&init_px, &patch_px, &paste_mask, crop_box) or {
-				e.errors_total++
-				return err
-			}
-			img = encode_image(composited.pixels, composited.width, composited.height,
-				composited.channels, plan.output_format, plan.output_compression, img_seed) or {
+			img = encode_image(work_px.pixels, work_px.width, work_px.height,
+				work_px.channels, plan.output_format, plan.output_compression, img_seed) or {
 				e.errors_total++
 				return err
 			}

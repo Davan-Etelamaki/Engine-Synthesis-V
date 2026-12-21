@@ -213,6 +213,44 @@ fn parse_json_stages(any json2.Any, default_w int, default_h int, default_steps 
 	return out
 }
 
+fn validate_image_gen_bounds(w int, h int, steps int, cfg_sc f32, n_imgs int) ! {
+	if w < 16 || w > 8192 || h < 16 || h > 8192 {
+		return error('width/height must be in [16, 8192], got ${w}x${h}')
+	}
+	if i64(w) * i64(h) > i64(4096 * 4096) {
+		return error('image dimensions ${w}x${h} exceed max pixel budget')
+	}
+	if steps < 1 || steps > 200 {
+		return error('steps must be in [1, 200], got ${steps}')
+	}
+	if math.is_nan(f64(cfg_sc)) || math.is_inf(f64(cfg_sc), 0) || cfg_sc < 0.0 || cfg_sc > 50.0 {
+		return error('cfg_scale must be finite in [0.0, 50.0], got ${cfg_sc}')
+	}
+	if n_imgs < 1 || n_imgs > 16 {
+		return error('n must be in [1, 16], got ${n_imgs}')
+	}
+}
+
+fn resolve_output_compression(m map[string]json2.Any) int {
+	comp := if v := m['output_compression'] {
+		v.int()
+	} else if v := m['quality'] {
+		qstr := v.str()
+		if qstr == 'high' {
+			95
+		} else if qstr == 'low' {
+			75
+		} else if qstr == 'medium' || qstr == 'auto' {
+			90
+		} else {
+			v.int()
+		}
+	} else {
+		90
+	}
+	return if comp > 0 { comp } else { 90 }
+}
+
 fn parse_openai_image_gen_request(m map[string]json2.Any, accept_hdr string) !diffusion.ImageGenRequest {
 	model_name := if v := m['model'] { v.str() } else { '' }
 	defs := resolve_request_image_defaults(model_name)
@@ -229,36 +267,22 @@ fn parse_openai_image_gen_request(m map[string]json2.Any, accept_hdr string) !di
 	if sv := m['size'] {
 		w, h = parse_size_pair(sv.str(), w, h)!
 	}
-	if w < 16 || w > 8192 || h < 16 || h > 8192 {
-		return error('width/height must be in [16, 8192], got ${w}x${h}')
-	}
-	if i64(w) * i64(h) > i64(4096 * 4096) {
-		return error('image dimensions ${w}x${h} exceed max pixel budget')
-	}
 	steps := if v := m['steps'] {
 		if v is json2.Null { defs.steps } else { v.int() }
 	} else {
 		defs.steps
-	}
-	if steps < 1 || steps > 200 {
-		return error('steps must be in [1, 200], got ${steps}')
 	}
 	cfg_sc := if v := m['cfg_scale'] {
 		if v is json2.Null { defs.cfg_scale } else { f32(v.f64()) }
 	} else {
 		defs.cfg_scale
 	}
-	if math.is_nan(f64(cfg_sc)) || math.is_inf(f64(cfg_sc), 0) || cfg_sc < 0.0 || cfg_sc > 50.0 {
-		return error('cfg_scale must be finite in [0.0, 50.0], got ${cfg_sc}')
-	}
 	n_imgs := if v := m['n'] {
 		if v is json2.Null { 1 } else { v.int() }
 	} else {
 		1
 	}
-	if n_imgs < 1 || n_imgs > 16 {
-		return error('n must be in [1, 16], got ${n_imgs}')
-	}
+	validate_image_gen_bounds(w, h, steps, cfg_sc, n_imgs)!
 	sampler := if v := m['sampler'] {
 		if v is json2.Null {
 			defs.sampler
@@ -290,22 +314,7 @@ fn parse_openai_image_gen_request(m map[string]json2.Any, accept_hdr string) !di
 	} else if accept_hdr.contains('image/webp') {
 		fmt = .webp
 	}
-	comp := if v := m['output_compression'] {
-		v.int()
-	} else if v := m['quality'] {
-		qstr := v.str()
-		if qstr == 'high' {
-			95
-		} else if qstr == 'low' {
-			75
-		} else if qstr == 'medium' || qstr == 'auto' {
-			90
-		} else {
-			v.int()
-		}
-	} else {
-		90
-	}
+	comp := resolve_output_compression(m)
 	bg := if v := m['background'] {
 		parse_background_mode(v.str())!
 	} else {
@@ -345,7 +354,7 @@ fn parse_openai_image_gen_request(m map[string]json2.Any, accept_hdr string) !di
 			i64(-1)
 		}
 		output_format:          fmt
-		output_compression:     if comp > 0 { comp } else { 90 }
+		output_compression:     comp
 		background:             bg
 		response_format:        if v := m['response_format'] { v.str() } else { 'b64_json' }
 		loras:                  loras
@@ -475,8 +484,22 @@ fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) 
 	if s := fields['size'] {
 		w, h = parse_size_pair(s, w, h)!
 	}
-	steps := if s := fields['steps'] { s.int() } else { defs.steps }
-	cfg_sc := if s := fields['cfg_scale'] { f32(s.f64()) } else { defs.cfg_scale }
+	steps := if s := fields['steps'] {
+		if s.len > 0 { s.int() } else { defs.steps }
+	} else {
+		defs.steps
+	}
+	cfg_sc := if s := fields['cfg_scale'] {
+		if s.len > 0 { f32(s.f64()) } else { defs.cfg_scale }
+	} else {
+		defs.cfg_scale
+	}
+	n_imgs := if s := fields['n'] {
+		if s.len > 0 { s.int() } else { 1 }
+	} else {
+		1
+	}
+	validate_image_gen_bounds(w, h, steps, cfg_sc, n_imgs)!
 	sampler := if s := fields['sampler'] {
 		diffusion.parse_sampler_kind(s)!
 	} else {
@@ -541,72 +564,100 @@ fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) 
 			stages = parse_json_stages(json2.decode[json2.Any](s)!, w, h, steps, cfg_sc)!
 		}
 	}
-	defaults := get_image_runtime_options()
-	return diffusion.ImageEditRequest{
-		base:                     diffusion.ImageGenRequest{
-			model:                  fields['model'] or { '' }
-			prompt:                 fields['prompt'] or { '' }
-			negative_prompt:        fields['negative_prompt'] or { '' }
-			n:                      if s := fields['n'] { s.int() } else { 1 }
-			width:                  w
-			height:                 h
-			steps:                  steps
-			cfg_scale:              cfg_sc
-			sampler:                sampler
-			scheduler:              sched
-			seed:                   if s := fields['seed'] { s.i64() } else { i64(-1) }
-			output_format:          fmt
-			output_compression:     90
-			background:             bg
-			response_format:        fields['response_format'] or { 'b64_json' }
-			loras:                  loras
-			embeddings:             embs
-			controlnets:            cns
-			stages:                 stages
-			preset:                 fields['preset'] or { '' }
-			return_control_preview: (fields['return_control_preview'] or { '' }) == 'true'
-			guidance_mode:          if s := fields['guidance_mode'] {
-				diffusion.parse_guidance_mode(s)!
-			} else {
-				defaults.guidance_mode
+	mut wave_m := map[string]json2.Any{}
+	for key in ['reference_images_b64', 'soft_blend', 'tiled_upscale', 'regional_zones',
+		'guidance_clamp', 'blur_contrast', 'spectral_balance'] {
+		if s := fields[key] {
+			if s.len > 0 {
+				wave_m[key] = json2.decode[json2.Any](s) or {
+					return error('invalid JSON in multipart field ${key}')
+				}
 			}
-			rescale_phi:            if s := fields['rescale_phi'] {
-				f32(s.f64())
-			} else {
-				defaults.rescale_phi
-			}
-			clip_skip:              if s := fields['clip_skip'] {
-				s.int()
-			} else {
-				defaults.clip_skip
-			}
-			enforce_zero_snr:       if s := fields['enforce_zero_snr'] {
-				s == 'true'
-			} else {
-				defaults.enforce_zero_snr
-			}
-			edm_precond:            if s := fields['edm_precond'] {
-				s == 'true'
-			} else {
-				defaults.edm_precond
-			}
-			cache_mode:             if s := fields['cache_mode'] {
-				diffusion.parse_step_cache_mode(s)!
-			} else {
-				defaults.cache_mode
-			}
-			attn_backend:           if s := fields['attn_backend'] {
-				diffusion.parse_attention_backend(s)!
-			} else {
-				defaults.attn_backend
-			}
-			use_hadamard:           if s := fields['use_hadamard'] {
-				s == 'true'
-			} else {
-				defaults.use_hadamard
-			}
-			quant_mode:             fields['quant_mode'] or { defaults.quant_mode }
 		}
+	}
+	for key in ['color_match', 'quality'] {
+		if s := fields[key] {
+			if s.len > 0 {
+				wave_m[key] = json2.Any(s)
+			}
+		}
+	}
+	if s := fields['output_compression'] {
+		if s.len > 0 {
+			wave_m['output_compression'] = json2.decode[json2.Any](s) or {
+				return error('invalid numeric value in multipart field output_compression')
+			}
+		}
+	}
+	ref_imgs := parse_json_reference_images_b64(wave_m)!
+	defaults := get_image_runtime_options()
+	raw_base := apply_wave_params_to_gen_req(diffusion.ImageGenRequest{
+		model:                  fields['model'] or { '' }
+		prompt:                 fields['prompt'] or { '' }
+		negative_prompt:        fields['negative_prompt'] or { '' }
+		n:                      n_imgs
+		width:                  w
+		height:                 h
+		steps:                  steps
+		cfg_scale:              cfg_sc
+		sampler:                sampler
+		scheduler:              sched
+		seed:                   if s := fields['seed'] { s.i64() } else { i64(-1) }
+		output_format:          fmt
+		output_compression:     resolve_output_compression(wave_m)
+		background:             bg
+		response_format:        fields['response_format'] or { 'b64_json' }
+		loras:                  loras
+		embeddings:             embs
+		controlnets:            cns
+		stages:                 stages
+		preset:                 fields['preset'] or { '' }
+		return_control_preview: (fields['return_control_preview'] or { '' }) == 'true'
+		guidance_mode:          if s := fields['guidance_mode'] {
+			diffusion.parse_guidance_mode(s)!
+		} else {
+			defaults.guidance_mode
+		}
+		rescale_phi:            if s := fields['rescale_phi'] {
+			f32(s.f64())
+		} else {
+			defaults.rescale_phi
+		}
+		clip_skip:              if s := fields['clip_skip'] {
+			s.int()
+		} else {
+			defaults.clip_skip
+		}
+		enforce_zero_snr:       if s := fields['enforce_zero_snr'] {
+			s == 'true'
+		} else {
+			defaults.enforce_zero_snr
+		}
+		edm_precond:            if s := fields['edm_precond'] {
+			s == 'true'
+		} else {
+			defaults.edm_precond
+		}
+		cache_mode:             if s := fields['cache_mode'] {
+			diffusion.parse_step_cache_mode(s)!
+		} else {
+			defaults.cache_mode
+		}
+		attn_backend:           if s := fields['attn_backend'] {
+			diffusion.parse_attention_backend(s)!
+		} else {
+			defaults.attn_backend
+		}
+		use_hadamard:           if s := fields['use_hadamard'] {
+			s == 'true'
+		} else {
+			defaults.use_hadamard
+		}
+		quant_mode:             fields['quant_mode'] or { defaults.quant_mode }
+	}, wave_m)!
+	eff_base, eff_refs := attach_edit_reference_images(raw_base, ref_imgs)
+	return apply_wave_opts_to_edit_req(diffusion.ImageEditRequest{
+		base:                     eff_base
 		image_b64:                image_b64
 		mask_b64:                 mask_b64
 		strength:                 eopts.strength
@@ -617,7 +668,8 @@ fn parse_multipart_edit_request(req http.Request, ct string, accept_hdr string) 
 		inpaint_full_res:         eopts.inpaint_full_res
 		inpaint_full_res_padding: eopts.inpaint_full_res_padding
 		resize_mode:              resize_mode
-	}
+		reference_images_b64:     eff_refs
+	}, wave_m)
 }
 
 fn format_image_gen_result_json(res diffusion.ImageGenResult) string {
@@ -640,70 +692,6 @@ fn format_image_gen_result_json(res diffusion.ImageGenResult) string {
 		prev_items << '{"b64_json":${jstr(base64.encode(pv.data))},"mime_type":${jstr(pv.mime_type)},"width":${pv.width},"height":${pv.height}}'
 	}
 	return '{"created":${time.now().unix()},"model":${jstr(res.model)},"arch":${jstr(res.arch.str())},"seed":${res.seed},"steps_completed":${res.steps_completed},"duration_ms":${res.duration_ms:.2f},"stateless":true,"data":[${data_items.join(',')}],"control_previews":[${prev_items.join(',')}]}'
-}
-
-fn parse_a1111_controlnets(m map[string]json2.Any) ![]diffusion.ControlNetUnit {
-	mut out := []diffusion.ControlNetUnit{}
-	aos := m['alwayson_scripts'] or { return out }
-	if aos !is map[string]json2.Any {
-		return out
-	}
-	cn_obj := aos.as_map()['controlnet'] or { return out }
-	if cn_obj !is map[string]json2.Any {
-		return out
-	}
-	args_any := cn_obj.as_map()['args'] or { return out }
-	if args_any !is []json2.Any {
-		return out
-	}
-	for item in args_any.as_array() {
-		if item !is map[string]json2.Any {
-			continue
-		}
-		am := item.as_map()
-		if en := am['enabled'] {
-			if !en.bool() {
-				continue
-			}
-		}
-		img_b64 := if v := am['input_image'] {
-			v.str()
-		} else if v := am['image'] {
-			v.str()
-		} else {
-			''
-		}
-		if img_b64.len == 0 {
-			continue
-		}
-		pre_str := if v := am['module'] { v.str() } else { 'none' }
-		pre := diffusion.parse_preprocessor_kind(pre_str)!
-		model_name := if v := am['model'] { v.str() } else { 'default' }
-		mode_str := if v := am['control_mode'] { v.str() } else { 'balanced' }
-		cmode := diffusion.parse_control_mode(mode_str) or { diffusion.ControlMode.balanced }
-		out << diffusion.ControlNetUnit{
-			model:          model_name
-			image_b64:      img_b64
-			preprocessor:   pre
-			weight:         if v := am['weight'] { f32(v.f64()) } else { f32(1.0) }
-			guidance_start: if v := am['guidance_start'] { f32(v.f64()) } else { f32(0.0) }
-			guidance_end:   if v := am['guidance_end'] { f32(v.f64()) } else { f32(1.0) }
-			control_mode:   cmode
-			low_thresh:     if v := am['threshold_a'] {
-				t := f32(v.f64())
-				if t > 1.0 { t / 255.0 } else { t }
-			} else {
-				f32(0.1)
-			}
-			high_thresh:    if v := am['threshold_b'] {
-				t := f32(v.f64())
-				if t > 1.0 { t / 255.0 } else { t }
-			} else {
-				f32(0.25)
-			}
-		}
-	}
-	return out
 }
 
 fn parse_a1111_base_request(m map[string]json2.Any) !diffusion.ImageGenRequest {
@@ -1082,6 +1070,9 @@ fn (mut h Handler) handle_sdapi_img2img(req http.Request) http.Response {
 	if imgs_any := m['init_images'] {
 		if imgs_any is []json2.Any {
 			arr := imgs_any.as_array()
+			if arr.len > 1 {
+				return image_err_resp(.bad_request, 'init_images supports at most 1 image, got ${arr.len}', 'invalid_sdapi_request')
+			}
 			if arr.len > 0 {
 				init_b64 = arr[0].str()
 			}
@@ -1089,6 +1080,14 @@ fn (mut h Handler) handle_sdapi_img2img(req http.Request) http.Response {
 	}
 	if init_b64.len == 0 {
 		return image_err_resp(.bad_request, 'init_images requires at least one image', 'invalid_sdapi_request')
+	}
+	if ni := m['n_iter'] {
+		if ni !is json2.Null {
+			n_iter := ni.int()
+			if n_iter != 1 {
+				return image_err_resp(.bad_request, 'n_iter=${n_iter} is not supported on /sdapi/v1/img2img (only 1)', 'invalid_sdapi_request')
+			}
+		}
 	}
 	mask_b64 := if v := m['mask'] { v.str() } else { '' }
 	eopts := parse_json_edit_options(m, mask_b64.trim_space().len > 0, true) or {
@@ -1396,6 +1395,9 @@ pub fn (mut h Handler) try_handle_image_route(req http.Request, path string, que
 		}
 		'/v1/image/ops' {
 			return h.handle_image_ops_route(req)
+		}
+		'/v1/image/agent/commit' {
+			return h.handle_image_agent_commit(req)
 		}
 		'/v1/image/loopback' {
 			return h.handle_image_loopback(req)

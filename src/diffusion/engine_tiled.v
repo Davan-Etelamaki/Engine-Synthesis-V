@@ -141,9 +141,6 @@ fn mask_pixel_luma_f32(pixels []u8, off int, ch int) f32 {
 		}
 		g := f32(pixels[off]) / f32(255.0)
 		a := f32(pixels[off + 1]) / f32(255.0)
-		if pixels[off] == 0 && a > 0.0 {
-			return a
-		}
 		return g * a
 	}
 	if off + 2 >= pixels.len {
@@ -155,9 +152,6 @@ fn mask_pixel_luma_f32(pixels []u8, off int, ch int) f32 {
 	luma := (f32(0.299) * r + f32(0.587) * g + f32(0.114) * b) / f32(255.0)
 	if ch >= 4 && off + 3 < pixels.len {
 		a := f32(pixels[off + 3]) / f32(255.0)
-		if r == 0.0 && g == 0.0 && b == 0.0 && a > 0.0 {
-			return a
-		}
 		return luma * a
 	}
 	return luma

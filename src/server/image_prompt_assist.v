@@ -140,9 +140,22 @@ fn validate_prompt_assist_url_with_policy(raw_url string, allow_nets string) !Pr
 				loopback_ok = true
 				break
 			}
-			if n.is_v6 && n.v6[15] == 1 {
-				loopback_ok = true
-				break
+			if n.is_v6 {
+				if n.prefix_len == 0 {
+					loopback_ok = true
+					break
+				}
+				mut zero_prefix := true
+				for bi := 0; bi < 15; bi++ {
+					if n.v6[bi] != 0 {
+						zero_prefix = false
+						break
+					}
+				}
+				if zero_prefix && n.v6[15] == 1 {
+					loopback_ok = true
+					break
+				}
 			}
 		}
 		if !loopback_ok {
@@ -451,7 +464,7 @@ fn extract_json_string_field(raw string, key string) ?string {
 	return val
 }
 
-fn format_prompt_assist_response_ex(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) string {
+fn format_prompt_assist_response_typed(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) (bool, string) {
 	cleaned := strip_think_and_fences(raw_content)
 	mut out_prompt := fallback_prompt
 	mut got_prompt := false
@@ -688,7 +701,7 @@ fn format_prompt_assist_response_ex(action string, raw_content string, fallback_
 	}
 	if action in ['plan_edit', 'review_edit'] && !decoded_ok {
 		log_prompt_assist_parse_failure(action, parse_err, cleaned)
-		return '{"ok":false,"action":${jstr(action)},"notes":"assistant returned invalid or truncated JSON","parse_error":${jstr(parse_err)}}'
+		return false, '{"ok":false,"action":${jstr(action)},"notes":"assistant returned invalid or truncated JSON","parse_error":${jstr(parse_err)}}'
 	}
 	if !decoded_ok && cleaned.len > 0 {
 		match action {
@@ -765,14 +778,14 @@ fn format_prompt_assist_response_ex(action string, raw_content string, fallback_
 		loras_json = norm.loras_json
 		if action == 'review_edit' {
 			has_unfinished_wf := workflow_plan_has_unfinished(wf_steps)
-			satisfied := if rev.pass_index >= rev.max_passes
-				|| (!got_prompt && regions.len == 0 && comp_ops.len == 0 && editor_ops.len == 0
-				&& !has_unfinished_wf) {
+			satisfied := if rev.pass_index >= rev.max_passes {
 				true
 			} else if has_unfinished_wf {
 				false
 			} else if has_satisfied {
 				raw_satisfied
+			} else if !got_prompt && regions.len == 0 && comp_ops.len == 0 && editor_ops.len == 0 {
+				true
 			} else {
 				false
 			}
@@ -810,7 +823,7 @@ fn format_prompt_assist_response_ex(action string, raw_content string, fallback_
 	} else {
 		''
 	}
-	sd_flag := if action in ['plan_edit', 'review_edit'] {
+	sd_flag := if action in ['plan_edit', 'review_edit'] && (editor_ops.len > 0 || comp_ops.len > 0) {
 		parse_skip_diffusion(dm)
 	} else {
 		false
@@ -820,116 +833,7 @@ fn format_prompt_assist_response_ex(action string, raw_content string, fallback_
 	} else {
 		''
 	}
-	return '{"ok":true,"action":${jstr(action)},"edit_mode":${jstr(edit_mode)},"prompt":${jstr(out_prompt)},"negative_prompt":${jstr(out_neg)},"variations":[${var_json.join(',')}],"suggested_params":{${sp_parts.join(',')}},"suggested_controlnet":{${cn_parts.join(',')}},"suggested_controlnets":[${cns_json}],"suggested_loras":[${loras_json}],"mask_params":${mask_params_json},"regions":[${reg_json.join(',')}],"mask_shapes":[${ms_json}],"base_image":${jstr(bi_out)},"save_references":[${sr_json}],"composite_ops":[${co_json}],"editor_ops":[${ed_json}],"skip_diffusion":${sd_flag},"workflow_plan":[${wp_json}],"current_step_index":${csi_out},"notes":${jstr(notes)}${review_fields}}'
-}
-
-fn build_prompt_assist_upstream_body_ex(model string, action string, ctx PromptAssistModelContext, prompt string, neg string, instruction string, target_label string, img_mime string, img_b64 string, orig_img_mime string, orig_img_b64 string, rev PromptAssistReviewCtx) string {
-	sys_prompt := prompt_assist_system_prompt_ex(action, ctx, rev)
-	mut user_text := strings.new_builder(256)
-	user_text.write_string('Action: ${action}\n')
-	if ctx.model_name.len > 0 {
-		user_text.write_string('Target model: ${ctx.model_name}\n')
-	}
-	if ctx.arch.len > 0 {
-		user_text.write_string('Architecture: ${ctx.arch}\n')
-	}
-	if action in ['plan_edit', 'review_edit'] {
-		sched_list := if ctx.valid_schedulers.len > 0 {
-			ctx.valid_schedulers.join(', ')
-		} else {
-			ctx.scheduler
-		}
-		usable_cns := usable_prompt_assist_controlnets(ctx)
-		cn_list := if usable_cns.len > 0 {
-			usable_cns.join(', ')
-		} else {
-			'none'
-		}
-		ready_list := if ctx.ready_preprocessors.len > 0 {
-			ctx.ready_preprocessors.join(', ')
-		} else {
-			'none'
-		}
-		blocked_preprocs := unready_neural_preprocessors(ctx.ready_preprocessors)
-		lora_list := if ctx.compatible_loras.len > 0 {
-			ctx.compatible_loras.join(', ')
-		} else {
-			'none'
-		}
-		user_text.write_string('Distilled: ${ctx.is_distilled}\n')
-		user_text.write_string('Recommended params: width=${ctx.width}, height=${ctx.height}, steps=${ctx.steps}, cfg_scale=${ctx.cfg_scale:.2f}, sampler=${ctx.sampler}, scheduler=${ctx.scheduler}\n')
-		user_text.write_string('Valid schedulers: ${sched_list}\n')
-		user_text.write_string('Supports clip_skip: ${ctx.supports_clip_skip}\n')
-		user_text.write_string('Has mask: ${ctx.has_mask}\n')
-		if ctx.auto_mask_active { user_text.write_string('Auto mask active: true\n') }
-		user_text.write_string('Compatible ControlNets: ${cn_list}\n')
-		user_text.write_string('Ready preprocessors: ${ready_list}\n')
-		if blocked_preprocs.len > 0 {
-			user_text.write_string('Unavailable preprocessors (DO NOT USE): ${blocked_preprocs.join(', ')}\n')
-		}
-		user_text.write_string('Compatible LoRAs: ${lora_list}\n')
-	}
-	if action == 'review_edit' {
-		rem := if rev.max_passes > rev.pass_index { rev.max_passes - rev.pass_index } else { 0 }
-		user_text.write_string('Pass: ${rev.pass_index}/${rev.max_passes} (${rem} remaining)\n')
-		if rev.history.len > 0 {
-			user_text.write_string('History: ${rev.history}\n')
-		}
-	}
-	if action in ['plan_edit', 'review_edit'] && rev.original_prompt.len > 0 {
-		user_text.write_string('Original prompt: ${rev.original_prompt}\n')
-	}
-	if prompt.len > 0 {
-		if action == 'review_edit' {
-			user_text.write_string('Current pass prompt: ${prompt}\n')
-		} else {
-			user_text.write_string('Prompt: ${prompt}\n')
-		}
-	}
-	if neg.len > 0 {
-		user_text.write_string('Negative prompt: ${neg}\n')
-	}
-	if instruction.len > 0 {
-		user_text.write_string('Instruction: ${instruction}\n')
-	}
-	if action in ['plan_edit', 'review_edit'] {
-		if rev.active_controlnets.len > 0 {
-			user_text.write_string('Active ControlNets: ${rev.active_controlnets}\n')
-		}
-		if rev.named_refs_summary.len > 0 {
-			user_text.write_string('Saved named references: ${rev.named_refs_summary}\n')
-		}
-		if rev.workflow_plan_summary.len > 0 {
-			user_text.write_string('Current workflow plan:\n${rev.workflow_plan_summary}\n')
-		}
-		if rev.current_step_index > 0 {
-			user_text.write_string('Current step index: ${rev.current_step_index}\n')
-		}
-		if rev.layer_stack_summary.len > 0 {
-			user_text.write_string('${rev.layer_stack_summary}\n')
-		}
-		manifest := build_prompt_assist_image_manifest(action, img_b64, orig_img_b64, rev)
-		if manifest.len > 0 {
-			user_text.write_string(manifest)
-		}
-		if rev.chat_history.len > 0 {
-			user_text.write_string('Conversation history:\n${rev.chat_history}\n')
-		}
-		if rev.user_feedback.len > 0 {
-			user_text.write_string('Latest user correction: ${rev.user_feedback}\n')
-		}
-	}
-	if target_label.len > 0 {
-		user_text.write_string('Target label: ${target_label}\n')
-	}
-	if rev.strict_retry {
-		user_text.write_string('IMPORTANT: Previous output was truncated. Output ONE MINIFIED single-line RFC 8259 JSON object with ZERO whitespace indentation, omit all empty/default fields, keep notes <= 25 words and composite_ops <= 3.\n')
-	}
-	user_content := build_prompt_assist_vision_content(action, user_text.str(), img_mime,
-		img_b64, orig_img_mime, orig_img_b64, rev)
-	model_field := if model.len > 0 { '"model":${jstr(model)},' } else { '' }
-	temp_str := if rev.strict_retry { '0.1' } else { '0.4' }
-	return '{${model_field}"temperature":${temp_str},"max_tokens":${prompt_assist_max_tokens},"stream":false,"reasoning_effort":"none","messages":[{"role":"system","content":${jstr(sys_prompt)}},{"role":"user","content":${user_content}}]}'
+	return true, '{"ok":true,"action":${jstr(action)},"edit_mode":${jstr(edit_mode)},"prompt":${jstr(out_prompt)},"negative_prompt":${jstr(out_neg)},"variations":[${var_json.join(',')}],"suggested_params":{${sp_parts.join(',')}},"suggested_controlnet":{${cn_parts.join(',')}},"suggested_controlnets":[${cns_json}],"suggested_loras":[${loras_json}],"mask_params":${mask_params_json},"regions":[${reg_json.join(',')}],"mask_shapes":[${ms_json}],"base_image":${jstr(bi_out)},"save_references":[${sr_json}],"composite_ops":[${co_json}],"editor_ops":[${ed_json}],"skip_diffusion":${sd_flag},"workflow_plan":[${wp_json}],"current_step_index":${csi_out},"notes":${jstr(notes)}${review_fields}}'
 }
 
 fn decode_chunked_body(raw string) !string {
@@ -1115,9 +1019,12 @@ fn dial_tcp_with_timeout(addr string, timeout time.Duration) !&net.TcpConn {
 	return error('upstream connect timed out')
 }
 
-fn call_prompt_assist_upstream(target PromptAssistUrl, api_key string, body string) !(int, string) {
+fn call_prompt_assist_upstream_with_deadline(target PromptAssistUrl, api_key string, body string, deadline_ns i64) !(int, string) {
 	clean_key := validate_prompt_assist_api_key(api_key)!
-	deadline_ns := time.sys_mono_now() + prompt_assist_timeout_ns
+	rem_ns := deadline_ns - time.sys_mono_now()
+	if rem_ns <= 0 {
+		return error('upstream deadline exceeded')
+	}
 	mut req_sb := strings.new_builder(256 + body.len)
 	req_sb.write_string('POST ${target.path} HTTP/1.1\r\n')
 	req_sb.write_string('Host: ${target.host_header}\r\n')
@@ -1138,8 +1045,18 @@ fn call_prompt_assist_upstream(target PromptAssistUrl, api_key string, body stri
 	} else {
 		'${target.pinned_ip}:${target.port}'
 	}
-	mut conn := dial_tcp_with_timeout(dial_addr, prompt_assist_connect_timeout)!
-	conn.set_read_timeout(60 * time.second)
+	conn_timeout := if time.Duration(rem_ns) < prompt_assist_connect_timeout {
+		time.Duration(rem_ns)
+	} else {
+		prompt_assist_connect_timeout
+	}
+	mut conn := dial_tcp_with_timeout(dial_addr, conn_timeout)!
+	rem_after_dial := deadline_ns - time.sys_mono_now()
+	if rem_after_dial <= 0 {
+		conn.close() or {}
+		return error('upstream deadline exceeded')
+	}
+	conn.set_read_timeout(time.Duration(rem_after_dial))
 	conn.set_write_timeout(10 * time.second)
 	defer {
 		conn.close() or {}
@@ -1451,7 +1368,9 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 	// Strictly ignore any URL/endpoint field present in request body (SSRF defense).
 	upstream_body := build_prompt_assist_upstream_body_ex(model, action, ctx, prompt, neg,
 		instruction, target_label, img_mime, img_b64, orig_img_mime, orig_img_b64, rev)
-	status, resp_body := call_prompt_assist_upstream(target, api_key, upstream_body) or {
+	deadline_ns := time.sys_mono_now() + prompt_assist_timeout_ns
+	status, resp_body := call_prompt_assist_upstream_with_deadline(target, api_key, upstream_body,
+		deadline_ns) or {
 		return image_err_resp(.bad_gateway, 'Prompt assist upstream failed: ${err.msg()}', 'prompt_assist_upstream_error')
 	}
 	if status < 200 || status >= 300 {
@@ -1466,25 +1385,41 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 	content, finish_reason := extract_chat_completion_content_with_reason(resp_body) or {
 		return image_err_resp(.bad_gateway, err.msg(), 'prompt_assist_parse_error')
 	}
-	mut formatted := format_prompt_assist_response_ex(action, content, prompt, neg, ctx, rev)
-	if action in ['plan_edit', 'review_edit'] && formatted.contains('"ok":false') {
-		eprintln('[prompt-assist] retrying once action=${action} finish_reason=${finish_reason}')
+	mut fmt_ok, mut formatted := format_prompt_assist_response_typed(action, content, prompt, neg,
+		ctx, rev)
+	if action in ['plan_edit', 'review_edit'] && !fmt_ok {
+		mut r_content := ''
 		retry_rev := PromptAssistReviewCtx{
 			...rev
 			strict_retry: true
 		}
-		retry_body := build_prompt_assist_upstream_body_ex(model, action, ctx, prompt, neg,
-			instruction, target_label, img_mime, img_b64, orig_img_mime, orig_img_b64, retry_rev)
-		mut r_content := ''
-		if r_status, r_resp := call_prompt_assist_upstream(target, api_key, retry_body) {
-			if r_status >= 200 && r_status < 300 {
-				if rc, _ := extract_chat_completion_content_with_reason(r_resp) {
-					r_content = rc
-					formatted = format_prompt_assist_response_ex(action, rc, prompt, neg, ctx, retry_rev)
+		if time.sys_mono_now() < deadline_ns {
+			eprintln('[prompt-assist] retrying once action=${action} finish_reason=${finish_reason}')
+			retry_body := build_prompt_assist_upstream_body_ex(model, action, ctx, prompt, neg,
+				instruction, target_label, img_mime, img_b64, orig_img_mime, orig_img_b64,
+				retry_rev)
+			if r_status, r_resp := call_prompt_assist_upstream_with_deadline(target, api_key,
+				retry_body, deadline_ns)
+			{
+				if r_status >= 200 && r_status < 300 {
+					if rc, _ := extract_chat_completion_content_with_reason(r_resp) {
+						r_content = rc
+						fmt_ok, formatted = format_prompt_assist_response_typed(action, rc, prompt,
+							neg, ctx, retry_rev)
+					} else {
+						eprintln('[prompt-assist] retry_failed action=${action} code=parse_error')
+					}
+				} else {
+					r_err_code := extract_upstream_error_code(r_resp)
+					eprintln('[prompt-assist] retry_failed action=${action} status=${r_status} code=${r_err_code}')
 				}
+			} else {
+				eprintln('[prompt-assist] retry_failed action=${action} code=upstream_error')
 			}
+		} else {
+			eprintln('[prompt-assist] retry_skipped action=${action} code=deadline_exceeded')
 		}
-		if formatted.contains('"ok":false') {
+		if !fmt_ok {
 			if repaired := try_repair_prompt_assist_responses(action, r_content, content, prompt, neg, ctx, retry_rev, rev) {
 				formatted = repaired
 			}

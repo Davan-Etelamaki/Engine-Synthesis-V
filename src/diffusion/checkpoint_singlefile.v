@@ -821,7 +821,7 @@ fn build_single_file_component_specs(name string, path string, shared_te_dir str
 	bb_fp := 'backbone:${name}:${sha256.hexhash('${name}:${path}:${total_bytes}')[..16]}'
 	return [
 		media.ComponentSpec{
-			id:          'te_${fam}'
+			id:          shared_component_id('te', fam, te_fp, te_bytes)
 			role:        .text_encoder
 			fingerprint: te_fp
 			size_bytes:  te_bytes
@@ -829,7 +829,7 @@ fn build_single_file_component_specs(name string, path string, shared_te_dir str
 			shared:      true
 		},
 		media.ComponentSpec{
-			id:          'vae_${fam}'
+			id:          shared_component_id('vae', fam, vae_fp, vae_bytes)
 			role:        .vae
 			fingerprint: vae_fp
 			size_bytes:  vae_bytes

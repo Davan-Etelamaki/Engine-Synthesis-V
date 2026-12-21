@@ -1089,16 +1089,28 @@ fn parse_json_controlnet_units(any json2.Any) ![]diffusion.ControlNetUnit {
 			'crop'
 		}
 		rmode := diffusion.parse_control_resize_mode(rmode_str)!
+		union_mode := (if v := m['union_mode'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else if v := m['control_type'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else {
+			''
+		}).trim_space().to_lower()
+		def_w, def_gs, def_ge := if union_mode.len > 0 {
+			diffusion.default_union_cn_preset(union_mode)
+		} else {
+			f32(1.0), f32(0.0), f32(1.0)
+		}
 		pre_low := parse_opt_f32(m, 'preprocessor_low', f32(0.0))!
 		pre_high := parse_opt_f32(m, 'preprocessor_high', f32(0.0))!
 		low_t := parse_opt_f32(m, 'low_thresh', f32(0.1))!
 		high_t := parse_opt_f32(m, 'high_thresh', f32(0.25))!
-		cn_weight := parse_opt_f32(m, 'weight', f32(1.0))!
+		cn_weight := parse_opt_f32(m, 'weight', def_w)!
 		if cn_weight < 0.0 || cn_weight > 4.0 {
 			return error('controlnet weight must be finite in [0.0, 4.0]')
 		}
-		cn_start := parse_opt_f32(m, 'guidance_start', f32(0.0))!
-		cn_end := parse_opt_f32(m, 'guidance_end', f32(1.0))!
+		cn_start := parse_opt_f32(m, 'guidance_start', def_gs)!
+		cn_end := parse_opt_f32(m, 'guidance_end', def_ge)!
 		if cn_start < 0.0 || cn_end > 1.0 || cn_start > cn_end {
 			return error('controlnet guidance range must satisfy 0.0 <= guidance_start <= guidance_end <= 1.0')
 		}
@@ -1133,6 +1145,7 @@ fn parse_json_controlnet_units(any json2.Any) ![]diffusion.ControlNetUnit {
 			guidance_start:    cn_start
 			guidance_end:      cn_end
 			control_mode:      cmode
+			union_mode:        union_mode
 			resize_mode:       rmode
 			threshold:         u8(cn_thr)
 			invert:            parse_opt_bool(m, 'invert', false)!
@@ -1356,4 +1369,71 @@ fn bind_top_level_control_images(units []diffusion.ControlNetUnit, m map[string]
 fn parse_json_controlnet_units_with_top_level(any json2.Any, root map[string]json2.Any) ![]diffusion.ControlNetUnit {
 	units := parse_json_controlnet_units(any)!
 	return bind_top_level_control_images(units, root)
+}
+
+fn parse_a1111_controlnets(m map[string]json2.Any) ![]diffusion.ControlNetUnit {
+	mut out := []diffusion.ControlNetUnit{}
+	aos := m['alwayson_scripts'] or { return out }
+	if aos !is map[string]json2.Any {
+		return out
+	}
+	cn_obj := aos.as_map()['controlnet'] or { return out }
+	if cn_obj !is map[string]json2.Any {
+		return out
+	}
+	args_any := cn_obj.as_map()['args'] or { return out }
+	if args_any !is []json2.Any {
+		return out
+	}
+	for item in args_any.as_array() {
+		if item !is map[string]json2.Any {
+			continue
+		}
+		am := item.as_map()
+		if en := am['enabled'] {
+			if en !is bool { return error('controlnet enabled must be a boolean') }
+			if !en.bool() { continue }
+		}
+		img_b64 := if v := am['input_image'] { v.str() } else if v := am['image'] { v.str() } else { '' }
+		if img_b64.len == 0 { continue }
+		pre_str := if v := am['module'] { v.str() } else { 'none' }
+		pre := diffusion.parse_preprocessor_kind(pre_str)!
+		model_name := if v := am['model'] { v.str() } else { 'default' }
+		mode_str := if v := am['control_mode'] { v.str() } else { 'balanced' }
+		cmode := diffusion.parse_control_mode(mode_str)!
+		union_mode := (if v := am['union_mode'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else if v := am['control_type'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else { '' }).trim_space().to_lower()
+		def_w, def_gs, def_ge := if union_mode.len > 0 { diffusion.default_union_cn_preset(union_mode) } else { f32(1.0), f32(0.0), f32(1.0) }
+		cn_w := parse_opt_f32(am, 'weight', def_w)!
+		if cn_w < 0.0 || cn_w > 4.0 { return error('controlnet weight must be finite in [0.0, 4.0]') }
+		cn_gs := parse_opt_f32(am, 'guidance_start', def_gs)!
+		cn_ge := parse_opt_f32(am, 'guidance_end', def_ge)!
+		if cn_gs < 0.0 || cn_ge > 1.0 || cn_gs > cn_ge { return error('controlnet guidance range must satisfy 0.0 <= guidance_start <= guidance_end <= 1.0') }
+		out << diffusion.ControlNetUnit{
+			model:          model_name
+			image_b64:      img_b64
+			preprocessor:   pre
+			weight:         cn_w
+			guidance_start: cn_gs
+			guidance_end:   cn_ge
+			control_mode:   cmode
+			union_mode:     union_mode
+			low_thresh:     if v := am['threshold_a'] {
+				t := f32(v.f64())
+				if t > 1.0 { t / 255.0 } else { t }
+			} else {
+				f32(0.1)
+			}
+			high_thresh:    if v := am['threshold_b'] {
+				t := f32(v.f64())
+				if t > 1.0 { t / 255.0 } else { t }
+			} else {
+				f32(0.25)
+			}
+		}
+	}
+	return out
 }
