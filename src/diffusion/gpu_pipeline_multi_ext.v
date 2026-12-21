@@ -474,12 +474,14 @@ fn (mut rt GpuMultiArchRuntime) multi_encode_prompt_for_arch(prompt string, emb_
 			}
 			clip_ids := multi_tokenize_clip_ids(clip_tok, prompt, clip_cfg, emb_patch)!
 			use_penult := rt.arch == .sdxl || rt.arch == .sd35
+			clip_l_need_pooled := rt.arch != .sd15 && rt.arch != .sdxl
 			pc, pp := if use_bundled_te {
 				gpu_clip_encode_prompt_ext(mut rt.backbone_weights, clip_cfg, clip_ids,
-					emb_patch, clip_l_pfx, clip_skip, use_penult, d_nf, rt.stream)!
+					emb_patch, clip_l_pfx, clip_skip, use_penult, clip_l_need_pooled, d_nf,
+					rt.stream)!
 			} else {
 				gpu_clip_encode_prompt_ext(mut rt.te_weights, clip_cfg, clip_ids, emb_patch,
-					clip_l_pfx, clip_skip, use_penult, d_nf, rt.stream)!
+					clip_l_pfx, clip_skip, use_penult, clip_l_need_pooled, d_nf, rt.stream)!
 			}
 			ctx_buf = pc
 			pool_buf = pp
@@ -497,10 +499,10 @@ fn (mut rt GpuMultiArchRuntime) multi_encode_prompt_for_arch(prompt string, emb_
 				clip_g_ids := multi_tokenize_clip_ids(clip_tok, prompt, &clip_g_cfg, emb_patch)!
 				mut gc, mut gp := if use_bundled_te {
 					gpu_clip_encode_prompt_ext(mut rt.backbone_weights, &clip_g_cfg, clip_g_ids,
-						emb_patch, 'clip_g', clip_skip, true, d_nf, rt.stream)!
+						emb_patch, 'clip_g', clip_skip, true, true, d_nf, rt.stream)!
 				} else {
 					gpu_clip_encode_prompt_ext(mut rt.te_weights, &clip_g_cfg, clip_g_ids,
-						emb_patch, 'clip_g', clip_skip, true, d_nf, rt.stream)!
+						emb_patch, 'clip_g', clip_skip, true, true, d_nf, rt.stream)!
 				}
 				multi_merge_clip_g_bufs(rt.arch, mut ctx_buf, mut pool_buf, mut gc, mut gp,
 					clip_cfg.hidden_size, clip_cfg.projection_dim, clip_g_cfg.hidden_size,

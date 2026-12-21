@@ -134,7 +134,7 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		ImageOpSchemaSpec{
 			op: 'sel.shape', family: 'sel'
 			modes: ['rect', 'rectangle', 'ellipse', 'circle', 'lasso', 'polygon']
-			numeric_params: ['x', 'y', 'w', 'width', 'h', 'height', 'cx', 'cy', 'rx', 'ry', 'feather']
+			numeric_params: ['x', 'y', 'w', 'width', 'h', 'height', 'cx', 'cy', 'rx', 'ry', 'r', 'feather']
 			top_level_fields: ['points']
 			server_exec: true
 			summary: 'Create a rectangular, elliptical, or lasso selection mask.'

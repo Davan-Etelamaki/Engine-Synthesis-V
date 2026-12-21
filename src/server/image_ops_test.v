@@ -462,3 +462,42 @@ fn test_image_ops_liquify_pixel_radius_normalization() {
 	assert ops_pixel_diff_count(r_px.rgba, r_frac.rgba) == 0, 'radius=64 on 256x256 must match radius=0.25'
 	assert ops_pixel_diff_count(r_px.rgba, r_max.rgba) > 0, 'radius=64 on 256x256 must not clamp to max 0.6'
 }
+
+fn test_image_ops_sel_shape_circle_uses_r_param() {
+	mut found_r := false
+	for spec in diffusion.canonical_image_op_schemas() {
+		if spec.op == 'sel.shape' {
+			found_r = 'r' in spec.numeric_params
+			break
+		}
+	}
+	assert found_r, 'sel.shape numeric_params must include r'
+
+	w, h := 100, 100
+	rgba := ops_make_test_rgba(w, h)
+	res := diffusion.execute_image_ops_batch(diffusion.ImageOpBatchRequest{
+		rgba: rgba, width: w, height: h
+		ops: [
+			diffusion.ImageOpItem{
+				op: 'sel.shape'
+				mode: 'circle'
+				params: { 'cx': 0.5, 'cy': 0.5, 'r': 0.15 }
+			},
+		]
+	})
+	assert res.ok, 'sel.shape circle with r=0.15 failed: ${res.error_reason}'
+	assert res.selection_active
+	assert res.selection_coverage > 0.05 && res.selection_coverage < 0.10, 'expected coverage near pi*0.15^2=0.0707, got ${res.selection_coverage}'
+}
+
+fn test_image_ops_parse_flat_f32_array_rejects_non_numeric() {
+	for bad_json in ['[{"x":0.1,"y":0.2}]', '["bad"]', '[[0.1,"bad"]]'] {
+		raw := json2.decode[json2.Any](bad_json) or { panic(err) }
+		if _ := parse_flat_f32_array(raw) {
+			assert false, 'parse_flat_f32_array must reject non-numeric input: ${bad_json}'
+		}
+	}
+	ok_raw := json2.decode[json2.Any]('[[0.1,0.2],[0.3,0.4]]') or { panic(err) }
+	ok_arr := parse_flat_f32_array(ok_raw) or { panic(err) }
+	assert ok_arr.len == 4
+}

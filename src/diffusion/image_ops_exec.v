@@ -650,8 +650,8 @@ fn rasterize_shape_mask(w int, h int, mode string, p map[string]f64, pts []f32) 
 		'ellipse', 'circle' {
 			cx := clamp_f64(param_f64(p, 'cx', param_f64(p, 'x', 0.5)), 0.0, 1.0) * f64(w)
 			cy := clamp_f64(param_f64(p, 'cy', param_f64(p, 'y', 0.5)), 0.0, 1.0) * f64(h)
-			rx := clamp_f64(param_f64(p, 'rx', param_f64(p, 'w', 0.5) * 0.5), 1e-3, 0.5) * f64(w)
-			ry := clamp_f64(param_f64(p, 'ry', param_f64(p, 'h', 0.5) * 0.5), 1e-3, 0.5) * f64(h)
+			rx := clamp_f64(param_f64(p, 'rx', param_f64(p, 'r', param_f64(p, 'w', 0.5) * 0.5)), 1e-3, 0.5) * f64(w)
+			ry := clamp_f64(param_f64(p, 'ry', param_f64(p, 'r', param_f64(p, 'h', 0.5) * 0.5)), 1e-3, 0.5) * f64(h)
 			for y := 0; y < h; y++ {
 				dy := (f64(y) + 0.5 - cy) / ry
 				if dy * dy > 1.0 {

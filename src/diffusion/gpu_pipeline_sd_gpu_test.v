@@ -686,7 +686,7 @@ fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
 		ids_u32 := [u32(1), 4, 7, 2]
 		ids_int := [1, 4, 7, 2]
 		ref := enc.forward_ids(ids_u32, &patch) or { panic(err) }
-		gh, gp := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '', 0, false,
+		gh, gp := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '', 0, false, true,
 			unsafe { &int(d_nf) }, stream) or { panic(err) }
 		gsd_assert_parity(gsd_download_bf16_buf(gh.dev_ptr, ref.hidden_states.len, stream),
 			ref.hidden_states, 0.02, 0.05, '${cfg.variant}_hidden')
@@ -696,7 +696,7 @@ fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
 		// Verify gpu_clip_encode_prompt_ext: nil guards, clip_skip=0 parity, and penultimate capture.
 		mut nil_cfg_err := false
 		if _, _ := gpu_clip_encode_prompt_ext(mut gw, unsafe { nil }, ids_int, &patch, '', 0,
-			false, unsafe { &int(d_nf) }, stream)
+			false, true, unsafe { &int(d_nf) }, stream)
 		{
 			assert false, 'nil cfg must fail'
 		} else {
@@ -704,7 +704,7 @@ fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
 		}
 		assert nil_cfg_err
 		mut nil_nf_err := false
-		if _, _ := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '', 0, false,
+		if _, _ := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '', 0, false, true,
 			unsafe { nil }, stream)
 		{
 			assert false, 'nil d_nonfinite must fail'
@@ -714,7 +714,7 @@ fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
 		assert nil_nf_err
 
 		gh_ext0, gp_ext0 := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '', 0,
-			false, unsafe { &int(d_nf) }, stream) or { panic(err) }
+			false, true, unsafe { &int(d_nf) }, stream) or { panic(err) }
 		gsd_assert_parity(gsd_download_bf16_buf(gh_ext0.dev_ptr, ref.hidden_states.len, stream),
 			ref.hidden_states, 0.02, 0.05, '${cfg.variant}_ext0_hidden')
 		gsd_assert_parity(gsd_download_bf16_buf(gp_ext0.dev_ptr, ref.pooled_output.len, stream),
@@ -723,7 +723,7 @@ fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
 		cuda.free_device(gp_ext0.dev_ptr)
 
 		gh_pen, gp_pen := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '', 1,
-			true, unsafe { &int(d_nf) }, stream) or { panic(err) }
+			true, true, unsafe { &int(d_nf) }, stream) or { panic(err) }
 		pen_h := gsd_download_bf16_buf(gh_pen.dev_ptr, ref.hidden_states.len, stream)
 		fin_h := gsd_download_bf16_buf(gh.dev_ptr, ref.hidden_states.len, stream)
 		mut pen_diff := 0.0
@@ -740,12 +740,20 @@ fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
 		cuda.free_device(gh_pen.dev_ptr)
 		cuda.free_device(gp_pen.dev_ptr)
 
+		// Regression: need_pooled=false with penultimate capture skips pooled output and matches hidden states.
+		gh_np, gp_np := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '', 1,
+			true, false, unsafe { &int(d_nf) }, stream) or { panic(err) }
+		assert gp_np.dev_ptr == unsafe { nil }, '${cfg.variant}_need_pooled_false must return nil pooled buffer'
+		gsd_assert_parity(gsd_download_bf16_buf(gh_np.dev_ptr, ref.hidden_states.len, stream),
+			pen_h, 1e-6, 1e-6, '${cfg.variant}_need_pooled_false_hidden')
+		cuda.free_device(gh_np.dev_ptr)
+
 		// Regression: clip_skip=2 with use_penultimate=false (SD1.5) MUST apply final_layer_norm
 		// to hidden_states[-2], while use_penultimate=true (SDXL/SD3.5) keeps raw unnormed states.
 		gh_cs2_raw, gp_cs2_raw := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '',
-			2, true, unsafe { &int(d_nf) }, stream) or { panic(err) }
+			2, true, true, unsafe { &int(d_nf) }, stream) or { panic(err) }
 		gh_cs2_norm, gp_cs2_norm := gpu_clip_encode_prompt_ext(mut gw, &cfg, ids_int, &patch, '',
-			2, false, unsafe { &int(d_nf) }, stream) or { panic(err) }
+			2, false, true, unsafe { &int(d_nf) }, stream) or { panic(err) }
 		cs2_raw_h := gsd_download_bf16_buf(gh_cs2_raw.dev_ptr, ref.hidden_states.len, stream)
 		cs2_norm_h := gsd_download_bf16_buf(gh_cs2_norm.dev_ptr, ref.hidden_states.len, stream)
 		mut cs2_expected := []f32{len: cs2_raw_h.len}

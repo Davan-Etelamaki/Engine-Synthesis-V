@@ -494,11 +494,36 @@ fn gct_clip_run_layer(mut w GpuModelWeights, cfg &ClipEncoderConfig, prefix stri
 	}
 }
 
-// gpu_clip_encode_prompt executes full-graph causal CLIP-L / CLIP-G text encoding
+// gct_count_nonfinite_diag recounts non-finite BF16 elements for a single buffer on
+// the error path (returns -1 if the diagnostic recount itself fails).
+fn gct_count_nonfinite_diag(ptr voidptr, elems i64, d_nonfinite &int, stream cuda.Stream) int {
+	if ptr == unsafe { nil } || d_nonfinite == unsafe { nil } || elems <= 0 {
+		return 0
+	}
+	reset_nonfinite_count(d_nonfinite, stream) or { return -1 }
+	check_finite_bf16_accum(ptr, elems, d_nonfinite, stream) or { return -1 }
+	if cuda.stream_synchronize(stream) != 0 {
+		return -1
+	}
+	mut host_count := int(0)
+	if cuda.memcpy_sync(voidptr(&host_count), voidptr(d_nonfinite), u64(sizeof(int)),
+		cuda.cuda_memcpy_device_to_host) != 0 {
+		return -1
+	}
+	return host_count
+}
+
+// gct_format_clip_nonfinite_error formats diagnostic context when CLIP detects non-finite output.
+fn gct_format_clip_nonfinite_error(base_msg string, hidden_nf int, pooled_nf int, clip_skip int, use_penultimate bool, need_pooled bool, seq_len int, eos_pos int, h int, pooled_dim int) string {
+	return '${base_msg} (hidden_nf=${hidden_nf} pooled_nf=${pooled_nf} clip_skip=${clip_skip} use_penultimate=${use_penultimate} need_pooled=${need_pooled} seq_len=${seq_len} eos_pos=${eos_pos} h=${h} pooled_dim=${pooled_dim})'
+}
+
 // gpu_clip_encode_prompt_ext executes causal CLIP-L / CLIP-G text encoding on GPU
 // with optional clip_skip / penultimate un-normed hidden-state capture for SDXL/SD3.5.
-// Pooled output always runs through final_layer_norm(eos) (+ optional text_projection).
-pub fn gpu_clip_encode_prompt_ext(mut w GpuModelWeights, cfg &ClipEncoderConfig, token_ids []int, emb_patch &PromptEmbeddingPatch, prefix string, clip_skip int, use_penultimate bool, d_nonfinite &int, stream cuda.Stream) !(GpuTensorBuf, GpuTensorBuf) {
+// When need_pooled is true, pooled output runs through final_layer_norm(eos) (+ optional text_projection).
+// When need_pooled is false, d_pooled is skipped (returned as empty GpuTensorBuf) and any layers
+// after target_layer are skipped when capturing an earlier hidden state.
+pub fn gpu_clip_encode_prompt_ext(mut w GpuModelWeights, cfg &ClipEncoderConfig, token_ids []int, emb_patch &PromptEmbeddingPatch, prefix string, clip_skip int, use_penultimate bool, need_pooled bool, d_nonfinite &int, stream cuda.Stream) !(GpuTensorBuf, GpuTensorBuf) {
 	if cfg == unsafe { nil } || d_nonfinite == unsafe { nil } {
 		return error('gpu_clip_encode_prompt: cfg and d_nonfinite must be non-nil')
 	}
@@ -649,6 +674,9 @@ pub fn gpu_clip_encode_prompt_ext(mut w GpuModelWeights, cfg &ClipEncoderConfig,
 		}
 	}
 	for li := 0; li < cfg.num_layers; li++ {
+		if capture_layer && !need_pooled && li > target_layer {
+			break
+		}
 		gct_clip_run_layer(mut w, cfg, prefix, li, d_x, d_norm, d_q, d_k, d_v, d_attn,
 			d_fc1, seq_len, mut cast_sc, stream)!
 		if capture_layer && li == target_layer {
@@ -663,79 +691,93 @@ pub fn gpu_clip_encode_prompt_ext(mut w GpuModelWeights, cfg &ClipEncoderConfig,
 		}
 	}
 
-	final_ln_w_buf := gct_require_dense(w, gct_prefixed_keys(prefix, [
-		'text_model.final_layer_norm.weight',
-		'final_layer_norm.weight',
-	]), 'clip.final_layer_norm.weight')!
-	final_ln_b_buf := gct_require_dense(w, gct_prefixed_keys(prefix, [
-		'text_model.final_layer_norm.bias',
-		'final_layer_norm.bias',
-	]), 'clip.final_layer_norm.bias')!
-	fln_w, free_fln_w := gct_tensor_as_bf16(&final_ln_w_buf, u64(h), 'clip.final_ln_w', stream)!
-	defer {
-		if free_fln_w && fln_w != unsafe { nil } {
-			cuda.free_device(fln_w)
-		}
-	}
-	fln_b, free_fln_b := gct_tensor_as_bf16(&final_ln_b_buf, u64(h), 'clip.final_ln_b', stream)!
-	defer {
-		if free_fln_b && fln_b != unsafe { nil } {
-			cuda.free_device(fln_b)
-		}
-	}
-	rc_fln := cuda.diff_layernorm_bf16(d_x, fln_w, fln_b, d_x, seq_len, h, cfg.layer_norm_eps,
-		stream)
-	if rc_fln != 0 {
-		return error('gpu_clip_encode_prompt: final_layer_norm failed rc=${rc_fln}')
-	}
+	need_final_ln_on_x := need_pooled || !capture_layer
 	// SD1.5 clip_skip>=2 (use_penultimate=false) applies final_layer_norm to the skipped
 	// hidden state; SDXL/SD3.5 (use_penultimate=true) keep raw penultimate states.
-	if capture_layer && !use_penultimate && d_captured != unsafe { nil } {
-		rc_cap_fln := cuda.diff_layernorm_bf16(d_captured, fln_w, fln_b, d_captured, seq_len, h,
-			cfg.layer_norm_eps, stream)
-		if rc_cap_fln != 0 {
-			return error('gpu_clip_encode_prompt: final_layer_norm on clip_skip layer failed rc=${rc_cap_fln}')
+	need_final_ln_on_cap := capture_layer && !use_penultimate && d_captured != unsafe { nil }
+	if need_final_ln_on_x || need_final_ln_on_cap {
+		final_ln_w_buf := gct_require_dense(w, gct_prefixed_keys(prefix, [
+			'text_model.final_layer_norm.weight',
+			'final_layer_norm.weight',
+		]), 'clip.final_layer_norm.weight')!
+		final_ln_b_buf := gct_require_dense(w, gct_prefixed_keys(prefix, [
+			'text_model.final_layer_norm.bias',
+			'final_layer_norm.bias',
+		]), 'clip.final_layer_norm.bias')!
+		fln_w, free_fln_w := gct_tensor_as_bf16(&final_ln_w_buf, u64(h), 'clip.final_ln_w',
+			stream)!
+		defer {
+			if free_fln_w && fln_w != unsafe { nil } {
+				cuda.free_device(fln_w)
+			}
+		}
+		fln_b, free_fln_b := gct_tensor_as_bf16(&final_ln_b_buf, u64(h), 'clip.final_ln_b',
+			stream)!
+		defer {
+			if free_fln_b && fln_b != unsafe { nil } {
+				cuda.free_device(fln_b)
+			}
+		}
+		if need_final_ln_on_x {
+			rc_fln := cuda.diff_layernorm_bf16(d_x, fln_w, fln_b, d_x, seq_len, h,
+				cfg.layer_norm_eps, stream)
+			if rc_fln != 0 {
+				return error('gpu_clip_encode_prompt: final_layer_norm failed rc=${rc_fln}')
+			}
+		}
+		if capture_layer && !use_penultimate && d_captured != unsafe { nil } {
+			rc_cap_fln := cuda.diff_layernorm_bf16(d_captured, fln_w, fln_b, d_captured, seq_len,
+				h, cfg.layer_norm_eps, stream)
+			if rc_cap_fln != 0 {
+				return error('gpu_clip_encode_prompt: final_layer_norm on clip_skip layer failed rc=${rc_cap_fln}')
+			}
 		}
 	}
 
-	d_eos, eos_bytes := gct_alloc_bf16(1, h)!
-	mut own_eos := true
+	mut d_eos := voidptr(unsafe { nil })
+	mut own_eos := false
 	defer {
 		if own_eos && d_eos != unsafe { nil } {
 			cuda.free_device(d_eos)
 		}
 	}
-	eos_src := gct_ptr_off(d_x, checked_mul_u64(u64(eos_pos), row_bytes)!)
-	rc_eos := cuda.memcpy_async(d_eos, eos_src, row_bytes, cuda.cuda_memcpy_device_to_device,
-		stream)
-	if rc_eos != 0 {
-		return error('gpu_clip_encode_prompt: EOS row extract failed rc=${rc_eos}')
-	}
-
 	mut d_pooled := voidptr(unsafe { nil })
-	mut pooled_bytes := eos_bytes
-	mut pooled_dim := h
+	mut pooled_bytes := u64(0)
+	mut pooled_dim := 0
 	mut own_pooled := false
 	defer {
 		if own_pooled && d_pooled != unsafe { nil } {
 			cuda.free_device(d_pooled)
 		}
 	}
-	if cfg.has_projection {
-		pooled_dim = cfg.projection_dim
-		dp, pb := gct_alloc_bf16(1, pooled_dim)!
-		d_pooled = dp
-		pooled_bytes = pb
-		own_pooled = true
-		proj_keys := gct_prefixed_keys(prefix, [
-			'text_projection',
-			'text_model.text_projection',
-			'text_projection.weight',
-		])
-		gct_run_linear(mut w, '', proj_keys, d_eos, d_pooled, 1, h, pooled_dim, false,
-			'clip.text_projection', mut cast_sc, stream)!
-	} else {
-		d_pooled = unsafe { d_eos }
+	if need_pooled {
+		de, eos_bytes := gct_alloc_bf16(1, h)!
+		d_eos = de
+		own_eos = true
+		eos_src := gct_ptr_off(d_x, checked_mul_u64(u64(eos_pos), row_bytes)!)
+		rc_eos := cuda.memcpy_async(d_eos, eos_src, row_bytes, cuda.cuda_memcpy_device_to_device,
+			stream)
+		if rc_eos != 0 {
+			return error('gpu_clip_encode_prompt: EOS row extract failed rc=${rc_eos}')
+		}
+		if cfg.has_projection {
+			pooled_dim = cfg.projection_dim
+			dp, pb := gct_alloc_bf16(1, pooled_dim)!
+			d_pooled = dp
+			pooled_bytes = pb
+			own_pooled = true
+			proj_keys := gct_prefixed_keys(prefix, [
+				'text_projection',
+				'text_model.text_projection',
+				'text_projection.weight',
+			])
+			gct_run_linear(mut w, '', proj_keys, d_eos, d_pooled, 1, h, pooled_dim, false,
+				'clip.text_projection', mut cast_sc, stream)!
+		} else {
+			pooled_bytes = eos_bytes
+			pooled_dim = h
+			d_pooled = unsafe { d_eos }
+		}
 	}
 
 	d_hidden_out := if capture_layer && d_captured != unsafe { nil } {
@@ -743,10 +785,22 @@ pub fn gpu_clip_encode_prompt_ext(mut w GpuModelWeights, cfg &ClipEncoderConfig,
 	} else {
 		d_x
 	}
+	hidden_elems := i64(seq_len) * i64(h)
 	reset_nonfinite_count(d_nonfinite, stream)!
-	check_finite_bf16_accum(d_hidden_out, i64(seq_len) * i64(h), d_nonfinite, stream)!
-	check_finite_bf16_accum(d_pooled, i64(pooled_dim), d_nonfinite, stream)!
-	flush_nonfinite_count(d_nonfinite, 'gpu_clip_encode_prompt', stream)!
+	check_finite_bf16_accum(d_hidden_out, hidden_elems, d_nonfinite, stream)!
+	if need_pooled {
+		check_finite_bf16_accum(d_pooled, i64(pooled_dim), d_nonfinite, stream)!
+	}
+	flush_nonfinite_count(d_nonfinite, 'gpu_clip_encode_prompt', stream) or {
+		hidden_nf := gct_count_nonfinite_diag(d_hidden_out, hidden_elems, d_nonfinite, stream)
+		pooled_nf := if need_pooled {
+			gct_count_nonfinite_diag(d_pooled, i64(pooled_dim), d_nonfinite, stream)
+		} else {
+			0
+		}
+		return error(gct_format_clip_nonfinite_error(err.msg(), hidden_nf, pooled_nf, clip_skip,
+			use_penultimate, need_pooled, seq_len, eos_pos, h, pooled_dim))
+	}
 
 	hidden_buf := GpuTensorBuf{
 		name:    'clip_hidden_states'
@@ -755,22 +809,28 @@ pub fn gpu_clip_encode_prompt_ext(mut w GpuModelWeights, cfg &ClipEncoderConfig,
 		dtype:   'BF16'
 		shape:   [i64(seq_len), i64(h)]
 	}
-	pooled_buf := GpuTensorBuf{
-		name:    'clip_pooled_output'
-		dev_ptr: d_pooled
-		bytes:   pooled_bytes
-		dtype:   'BF16'
-		shape:   [i64(1), i64(pooled_dim)]
+	pooled_buf := if need_pooled {
+		GpuTensorBuf{
+			name:    'clip_pooled_output'
+			dev_ptr: d_pooled
+			bytes:   pooled_bytes
+			dtype:   'BF16'
+			shape:   [i64(1), i64(pooled_dim)]
+		}
+	} else {
+		GpuTensorBuf{}
 	}
 	if capture_layer && d_captured != unsafe { nil } {
 		own_captured = false
 	} else {
 		own_x = false
 	}
-	if cfg.has_projection {
-		own_pooled = false
-	} else {
-		own_eos = false
+	if need_pooled {
+		if cfg.has_projection {
+			own_pooled = false
+		} else {
+			own_eos = false
+		}
 	}
 	return hidden_buf, pooled_buf
 }

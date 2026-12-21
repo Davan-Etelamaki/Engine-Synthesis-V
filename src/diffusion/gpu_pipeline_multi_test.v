@@ -780,3 +780,31 @@ fn test_multi_tokenize_clip_ids_pad_per_encoder() {
 		assert ids_g[i] == 0, 'OpenCLIP-G pad slot ${i}=${ids_g[i]} != 0'
 	}
 }
+
+// Test: test_gct_format_clip_nonfinite_error_and_need_pooled_gating
+// Purpose: Verify CLIP non-finite fail-path diagnostics and need_pooled gating contract.
+// Covers: gct_format_clip_nonfinite_error fields, skip-after-target_layer guard, and caller wiring.
+// Invariants: Exact hidden_nf/pooled_nf breakdown; SD1.5/SDXL CLIP-L set need_pooled=false; OpenCLIP-G/SD3.5/FLUX.1 set true.
+fn test_gct_format_clip_nonfinite_error_and_need_pooled_gating() {
+	msg := gct_format_clip_nonfinite_error('gpu_clip_encode_prompt: detected 768 accumulated non-finite BF16 elements',
+		0, 768, 1, true, true, 77, 12, 768, 768)
+	assert msg.contains('hidden_nf=0')
+	assert msg.contains('pooled_nf=768')
+	assert msg.contains('clip_skip=1')
+	assert msg.contains('use_penultimate=true')
+	assert msg.contains('need_pooled=true')
+	assert msg.contains('seq_len=77')
+	assert msg.contains('eos_pos=12')
+	assert msg.contains('h=768')
+	assert msg.contains('pooled_dim=768')
+
+	te_src := os.read_file('src/diffusion/gpu_te_clip_t5.v') or { panic(err) }
+	assert te_src.contains('if capture_layer && !need_pooled && li > target_layer')
+	assert te_src.contains('need_final_ln_on_x := need_pooled || !capture_layer')
+	assert te_src.contains('if need_pooled {\n\t\tcheck_finite_bf16_accum(d_pooled')
+
+	multi_src := os.read_file('src/diffusion/gpu_pipeline_multi.v') or { panic(err) }
+	assert multi_src.contains('clip_l_need_pooled := rt.arch != .sd15 && rt.arch != .sdxl')
+	multi_ext_src := os.read_file('src/diffusion/gpu_pipeline_multi_ext.v') or { panic(err) }
+	assert multi_ext_src.contains('clip_l_need_pooled := rt.arch != .sd15 && rt.arch != .sdxl')
+}

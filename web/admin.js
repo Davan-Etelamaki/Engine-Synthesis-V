@@ -7964,6 +7964,20 @@ function imgStudioApplyEditPlan() {
             if ((Math.PI * rx * ry) >= 0.70 || (2 * rx) * (2 * ry) >= 0.90)
                 return false;
         }
+        else if (st === 'polygon' && Array.isArray(sh.points) && sh.points.length >= 3) {
+            let sum = 0;
+            for (let i = 0; i < sh.points.length; i++) {
+                const p0 = sh.points[i];
+                const p1 = sh.points[(i + 1) % sh.points.length];
+                const x0 = Array.isArray(p0) ? num(p0[0], 0) : num(p0 && p0.x, 0);
+                const y0 = Array.isArray(p0) ? num(p0[1], 0) : num(p0 && p0.y, 0);
+                const x1 = Array.isArray(p1) ? num(p1[0], 0) : num(p1 && p1.x, 0);
+                const y1 = Array.isArray(p1) ? num(p1[1], 0) : num(p1 && p1.y, 0);
+                sum += x0 * y1 - x1 * y0;
+            }
+            if (Math.abs(sum) * 0.5 >= 0.85)
+                return false;
+        }
         else if ((st === 'rect' || st === 'round_rect') && localizedPlanRegions.length > 0) {
             const x1 = (sh.x1 !== undefined && sh.x2 !== undefined) ? num(sh.x1, 0) : num(sh.x, 0);
             const y1 = (sh.x1 !== undefined && sh.x2 !== undefined) ? num(sh.y1, 0) : num(sh.y, 0);
@@ -8873,8 +8887,11 @@ function imgStudioRemapMaskShapesToCrop(shapes, srcReg) {
                 if (sh.h !== undefined) out.h = Number(sh.h) / rh;
                 if (sh.height !== undefined) out.height = Number(sh.height) / rh;
             }
-            if (sh.radius !== undefined && Number.isFinite(Number(sh.radius)))
-                out.radius = Number(sh.radius) / Math.min(rw, rh);
+            const rawRad = sh.r !== undefined ? sh.r : sh.radius;
+            if (rawRad !== undefined && Number.isFinite(Number(rawRad))) {
+                out.radius = Number(rawRad) / Math.min(rw, rh);
+                delete out.r;
+            }
         }
         else if (t === 'ellipse' || t === 'circle') {
             if (sh.cx !== undefined || sh.cy !== undefined) {
@@ -8936,7 +8953,8 @@ function imgStudioTraceMaskShape(ctx, shape, w, h) {
         if (pw <= 0.5 || ph <= 0.5)
             return false;
         if (t === 'round_rect') {
-            const rad = Math.max(0, Math.min(Math.min(pw, ph) / 2, num(shape.radius, 0.08) * Math.min(w, h)));
+            const rawRad = shape.r !== undefined ? shape.r : shape.radius;
+            const rad = Math.max(0, Math.min(Math.min(pw, ph) / 2, num(rawRad, 0.08) * Math.min(w, h)));
             imgStudioTraceRoundedMaskRect(ctx, px, py, pw, ph, rad);
         }
         else {
@@ -9740,7 +9758,7 @@ function imgStudioIsServerPixelOp(opName) {
 function imgStudioFlattenPoints(pts) {
     if (!Array.isArray(pts) || pts.length === 0)
         return pts;
-    const needsFlatten = pts.some((p) => Array.isArray(p));
+    const needsFlatten = pts.some((p) => Array.isArray(p) || (p && typeof p === 'object'));
     if (!needsFlatten)
         return pts;
     const flat = [];
@@ -9752,6 +9770,12 @@ function imgStudioFlattenPoints(pts) {
                 if (Number.isFinite(v))
                     flat.push(v);
             }
+        }
+        else if (p && typeof p === 'object' && p.x !== undefined && p.y !== undefined) {
+            const vx = Number(p.x);
+            const vy = Number(p.y);
+            if (Number.isFinite(vx) && Number.isFinite(vy))
+                flat.push(vx, vy);
         }
         else {
             const v = Number(p);

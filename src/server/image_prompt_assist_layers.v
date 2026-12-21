@@ -67,6 +67,7 @@ const prompt_assist_mask_shape_types = [
 	'rect',
 	'round_rect',
 	'ellipse',
+	'circle',
 	'polygon',
 	'path',
 ]
@@ -569,6 +570,18 @@ fn parse_prompt_assist_points(any json2.Any) []PromptAssistPoint {
 	return out
 }
 
+fn prompt_assist_polygon_area(pts []PromptAssistPoint) f64 {
+	if pts.len < 3 {
+		return 0.0
+	}
+	mut sum := 0.0
+	for i := 0; i < pts.len; i++ {
+		j := (i + 1) % pts.len
+		sum += pts[i].x * pts[j].y - pts[j].x * pts[i].y
+	}
+	return math.abs(sum) * 0.5
+}
+
 fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 	if any !is []json2.Any {
 		if any !is json2.Null {
@@ -597,15 +610,51 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 			eprintln('[prompt-assist] mask_shape_dropped reason=invalid_type len=${raw_t.len}')
 			continue
 		}
-		x1 := pa_read_clamped(sm, 'x1', 0.0, 0.0, 1.0)
-		y1 := pa_read_clamped(sm, 'y1', 0.0, 0.0, 1.0)
-		x2 := pa_read_clamped(sm, 'x2', 0.0, 0.0, 1.0)
-		y2 := pa_read_clamped(sm, 'y2', 0.0, 0.0, 1.0)
+		norm_t := if raw_t == 'circle' { 'ellipse' } else { raw_t }
+		mut x1 := pa_read_clamped(sm, 'x1', 0.0, 0.0, 1.0)
+		mut y1 := pa_read_clamped(sm, 'y1', 0.0, 0.0, 1.0)
+		mut x2 := pa_read_clamped(sm, 'x2', 0.0, 0.0, 1.0)
+		mut y2 := pa_read_clamped(sm, 'y2', 0.0, 0.0, 1.0)
+		if norm_t in ['rect', 'round_rect'] && ('x1' !in sm || 'x2' !in sm)
+			&& ('w' in sm || 'width' in sm) {
+			bx := pa_read_clamped(sm, 'x', 0.0, 0.0, 1.0)
+			by := pa_read_clamped(sm, 'y', 0.0, 0.0, 1.0)
+			bw := if 'w' in sm {
+				pa_read_clamped(sm, 'w', 0.0, 0.0, 1.0)
+			} else {
+				pa_read_clamped(sm, 'width', 0.0, 0.0, 1.0)
+			}
+			bh := if 'h' in sm {
+				pa_read_clamped(sm, 'h', 0.0, 0.0, 1.0)
+			} else {
+				pa_read_clamped(sm, 'height', 0.0, 0.0, 1.0)
+			}
+			x1 = bx
+			y1 = by
+			x2 = clamp_f64(bx + bw, 0.0, 1.0)
+			y2 = clamp_f64(by + bh, 0.0, 1.0)
+		}
 		cx := pa_read_clamped(sm, 'cx', 0.5, 0.0, 1.0)
 		cy := pa_read_clamped(sm, 'cy', 0.5, 0.0, 1.0)
-		rx := pa_read_clamped(sm, 'rx', 0.0, 0.0, 0.5)
-		ry := pa_read_clamped(sm, 'ry', 0.0, 0.0, 0.5)
-		r := pa_read_clamped(sm, 'r', 0.0, 0.0, 0.5)
+		r := if 'r' in sm {
+			pa_read_clamped(sm, 'r', 0.0, 0.0, 0.5)
+		} else {
+			pa_read_clamped(sm, 'radius', 0.0, 0.0, 0.5)
+		}
+		rx := if 'rx' in sm {
+			pa_read_clamped(sm, 'rx', 0.0, 0.0, 0.5)
+		} else if norm_t == 'ellipse' {
+			r
+		} else {
+			0.0
+		}
+		ry := if 'ry' in sm {
+			pa_read_clamped(sm, 'ry', 0.0, 0.0, 0.5)
+		} else if norm_t == 'ellipse' {
+			r
+		} else {
+			0.0
+		}
 		pts := if pv := sm['points'] {
 			parse_prompt_assist_points(pv)
 		} else {
@@ -616,7 +665,7 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 		} else {
 			''
 		}
-		valid := match raw_t {
+		valid := match norm_t {
 			'rect', 'round_rect' { x2 > x1 && y2 > y1 }
 			'ellipse' { rx > 0.0 && ry > 0.0 }
 			'polygon' { pts.len >= 3 }
@@ -624,15 +673,23 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 			else { false }
 		}
 		if !valid {
-			eprintln('[prompt-assist] mask_shape_dropped reason=invalid_geom type=${raw_t} len=${item.str().len}')
+			eprintln('[prompt-assist] mask_shape_dropped reason=invalid_geom type=${norm_t} len=${item.str().len}')
 			continue
 		}
-		if raw_t == 'ellipse' && (math.pi * rx * ry >= 0.70 || (2.0 * rx) * (2.0 * ry) >= 0.90) {
+		if norm_t in ['rect', 'round_rect'] && (x2 - x1) * (y2 - y1) >= 0.98 {
+			eprintln('[prompt-assist] mask_shape_dropped reason=full_canvas_rect')
+			continue
+		}
+		if norm_t == 'ellipse' && (math.pi * rx * ry >= 0.70 || (2.0 * rx) * (2.0 * ry) >= 0.90) {
 			eprintln('[prompt-assist] mask_shape_dropped reason=full_canvas_ellipse')
 			continue
 		}
+		if norm_t == 'polygon' && prompt_assist_polygon_area(pts) >= 0.85 {
+			eprintln('[prompt-assist] mask_shape_dropped reason=full_canvas_polygon')
+			continue
+		}
 		out << PromptAssistMaskShape{
-			shape_type: raw_t
+			shape_type: norm_t
 			x1:         x1
 			y1:         y1
 			x2:         x2

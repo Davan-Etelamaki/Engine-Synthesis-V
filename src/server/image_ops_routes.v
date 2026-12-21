@@ -111,9 +111,15 @@ fn parse_flat_f32_array(any json2.Any) ![]f32 {
 	for elem in arr {
 		if elem is []json2.Any {
 			for sub in elem.as_array() {
+				if !json_is_numeric(sub) {
+					return error('expected numeric element in nested array')
+				}
 				out << f32(sub.f64())
 			}
 		} else {
+			if !json_is_numeric(elem) {
+				return error('expected numeric element in array')
+			}
 			out << f32(elem.f64())
 		}
 	}

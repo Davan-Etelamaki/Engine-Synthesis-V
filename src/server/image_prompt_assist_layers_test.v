@@ -7,6 +7,7 @@ import config
 import diffusion
 import json2
 import kv
+import math
 import net.http
 
 fn test_layers_backwards_compat_and_12_layer_merge_cap() {
@@ -575,4 +576,46 @@ fn test_layers_full_canvas_ellipse_dropped_and_localized_kept() {
 	assert plan_rules.contains('"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.15,"ry":0.20')
 	ops_rules := prompt_assist_editor_ops_rules()
 	assert ops_rules.contains('half-width/half-height radii <=0.5')
+}
+
+fn test_clamp_editor_op_number_select_mask_ranges() {
+	assert clamp_editor_op_number('sel.wand', 'tolerance', 24.0) == 24.0
+	assert clamp_editor_op_number('sel.color_range', 'tolerance', 32.0) == 32.0
+	assert clamp_editor_op_number('sel.wand', 'tol', 18.0) == 18.0
+	assert clamp_editor_op_number('fx.blur', 'threshold', 15.0) == 15.0
+	assert clamp_editor_op_number('sel.wand', 'tolerance', 300.0) == 255.0
+	assert clamp_editor_op_number('sel.wand', 'tolerance', -5.0) == 0.0
+	assert clamp_editor_op_number('sel.shape', 'rx', 0.8) == 0.5
+	assert clamp_editor_op_number('sel.shape', 'ry', 0.9) == 0.5
+	assert clamp_editor_op_number('sel.shape', 'rx', 0.15) == 0.15
+	assert clamp_editor_op_number('sel.modify', 'px', 12.0) == 12.0
+	assert clamp_editor_op_number('sel.modify', 'px', 99.0) == 64.0
+	assert clamp_editor_op_number('sel.modify', 'px', -3.0) == 0.0
+}
+
+fn test_layers_mask_shapes_circle_xywh_radius_and_full_canvas_polygon() {
+	raw := json2.decode[json2.Any]('[' +
+		'{"type":"circle","cx":0.4,"cy":0.6,"r":0.15},' +
+		'{"type":"rect","x":0.2,"y":0.3,"w":0.4,"h":0.25},' +
+		'{"type":"round_rect","x1":0.1,"y1":0.1,"x2":0.5,"y2":0.5,"radius":0.06},' +
+		'{"type":"polygon","points":[[0.0,0.0],[1.0,0.0],[1.0,0.95],[0.0,0.95]]},' +
+		'{"type":"polygon","points":[[0.2,0.2],[0.5,0.2],[0.35,0.5]]},' +
+		'{"type":"rect","x1":0.0,"y1":0.0,"x2":1.0,"y2":1.0}' +
+		']') or { panic(err) }
+	shapes := parse_prompt_assist_mask_shapes(raw)
+	assert shapes.len == 4, 'expected 4 shapes (full-canvas polygon and rect dropped), got ${shapes.len}'
+
+	assert shapes[0].shape_type == 'ellipse'
+	assert shapes[0].cx == 0.4 && shapes[0].cy == 0.6
+	assert shapes[0].rx == 0.15 && shapes[0].ry == 0.15
+
+	assert shapes[1].shape_type == 'rect'
+	assert math.abs(shapes[1].x1 - 0.2) < 1e-6 && math.abs(shapes[1].y1 - 0.3) < 1e-6
+	assert math.abs(shapes[1].x2 - 0.6) < 1e-6 && math.abs(shapes[1].y2 - 0.55) < 1e-6
+
+	assert shapes[2].shape_type == 'round_rect'
+	assert math.abs(shapes[2].r - 0.06) < 1e-6
+
+	assert shapes[3].shape_type == 'polygon'
+	assert shapes[3].points.len == 3
 }

@@ -570,14 +570,17 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 
 	if pos_clip_ids.len > 0 {
 		use_penult := rt.arch == .sdxl || rt.arch == .sd35
+		clip_l_need_pooled := rt.arch != .sd15 && rt.arch != .sdxl
 		mut pc := GpuTensorBuf{}
 		mut pp := GpuTensorBuf{}
 		if use_bundled_te {
 			pc, pp = gpu_clip_encode_prompt_ext(mut rt.backbone_weights, &clip_cfg, pos_clip_ids,
-				emb_patch, clip_l_pfx, plan.clip_skip, use_penult, d_nf, rt.stream)!
+				emb_patch, clip_l_pfx, plan.clip_skip, use_penult, clip_l_need_pooled, d_nf,
+				rt.stream)!
 		} else {
 			pc, pp = gpu_clip_encode_prompt_ext(mut rt.te_weights, &clip_cfg, pos_clip_ids,
-				emb_patch, clip_l_pfx, plan.clip_skip, use_penult, d_nf, rt.stream)!
+				emb_patch, clip_l_pfx, plan.clip_skip, use_penult, clip_l_need_pooled, d_nf,
+				rt.stream)!
 		}
 		pos_ctx_buf = pc
 		pos_pool_buf = pp
@@ -591,11 +594,11 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 			if use_bundled_te {
 				nc, np = gpu_clip_encode_prompt_ext(mut rt.backbone_weights, &clip_cfg,
 					neg_clip_ids, &PromptEmbeddingPatch{}, clip_l_pfx, plan.clip_skip,
-					use_penult, d_nf, rt.stream)!
+					use_penult, clip_l_need_pooled, d_nf, rt.stream)!
 			} else {
 				nc, np = gpu_clip_encode_prompt_ext(mut rt.te_weights, &clip_cfg, neg_clip_ids,
-					&PromptEmbeddingPatch{}, clip_l_pfx, plan.clip_skip, use_penult, d_nf,
-					rt.stream)!
+					&PromptEmbeddingPatch{}, clip_l_pfx, plan.clip_skip, use_penult,
+					clip_l_need_pooled, d_nf, rt.stream)!
 			}
 			neg_ctx_buf = nc
 			neg_pool_buf = np
@@ -623,10 +626,12 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 			mut gp := GpuTensorBuf{}
 			if use_bundled_te {
 				gc, gp = gpu_clip_encode_prompt_ext(mut rt.backbone_weights, &clip_g_cfg,
-					pos_clip_g_ids, emb_patch, 'clip_g', plan.clip_skip, true, d_nf, rt.stream)!
+					pos_clip_g_ids, emb_patch, 'clip_g', plan.clip_skip, true, true, d_nf,
+					rt.stream)!
 			} else {
 				gc, gp = gpu_clip_encode_prompt_ext(mut rt.te_weights, &clip_g_cfg,
-					pos_clip_g_ids, emb_patch, 'clip_g', plan.clip_skip, true, d_nf, rt.stream)!
+					pos_clip_g_ids, emb_patch, 'clip_g', plan.clip_skip, true, true, d_nf,
+					rt.stream)!
 			}
 			multi_merge_clip_g_bufs(rt.arch, mut pos_ctx_buf, mut pos_pool_buf, mut gc, mut gp,
 				clip_cfg.hidden_size, clip_cfg.projection_dim, clip_g_cfg.hidden_size,
@@ -643,11 +648,11 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 				if use_bundled_te {
 					ngc, ngp = gpu_clip_encode_prompt_ext(mut rt.backbone_weights, &clip_g_cfg,
 						neg_clip_g_ids, &PromptEmbeddingPatch{}, 'clip_g', plan.clip_skip, true,
-						d_nf, rt.stream)!
+						true, d_nf, rt.stream)!
 				} else {
 					ngc, ngp = gpu_clip_encode_prompt_ext(mut rt.te_weights, &clip_g_cfg,
 						neg_clip_g_ids, &PromptEmbeddingPatch{}, 'clip_g', plan.clip_skip, true,
-						d_nf, rt.stream)!
+						true, d_nf, rt.stream)!
 				}
 				multi_merge_clip_g_bufs(rt.arch, mut neg_ctx_buf, mut neg_pool_buf, mut ngc,
 					mut ngp, clip_cfg.hidden_size, clip_cfg.projection_dim,

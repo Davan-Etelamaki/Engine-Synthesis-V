@@ -64,14 +64,22 @@ fn clamp_editor_op_number(op_name string, key string, val f64) f64 {
 		return 0.0
 	}
 	k := key.to_lower()
-	if k in ['x', 'y', 'x0', 'y0', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'rx', 'ry', 'w', 'h',
+	if k in ['x', 'y', 'x0', 'y0', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'w', 'h',
 		'src_x', 'src_y', 'dst_x', 'dst_y', 'anchor_x', 'anchor_y', 'from_x', 'from_y', 'to_x',
 		'to_y', 'black', 'white', 'in_black', 'in_white', 'out_black', 'out_white'] {
 		return clamp_f64(val, 0.0, 1.0)
 	}
-	if k in ['opacity', 'opac', 'strength', 'hardness', 'tolerance', 'tol', 'threshold', 'grayscale',
-		'invert', 'pos', 't'] {
+	if k in ['rx', 'ry'] {
+		return clamp_f64(val, 0.0, 0.5)
+	}
+	if k in ['opacity', 'opac', 'strength', 'hardness', 'grayscale', 'invert', 'pos', 't'] {
 		return clamp_f64(val, 0.0, 1.0)
+	}
+	if k in ['tolerance', 'tol', 'threshold'] {
+		return clamp_f64(val, 0.0, 255.0)
+	}
+	if k == 'px' {
+		return clamp_f64(val, 0.0, 64.0)
 	}
 	if k == 'amount' {
 		return clamp_f64(val, 0.0, 4.0)

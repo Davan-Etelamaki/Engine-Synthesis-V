@@ -505,3 +505,21 @@ fn test_wire_contract_admin_js_drops_full_canvas_ellipse_mask_shape() {
 	}
 	assert pos_filter < pos_regions, 'planMaskShapes must be filtered before computing planRegions fallback'
 }
+
+fn test_wire_contract_admin_js_round_rect_r_polygon_prune_and_obj_points() {
+	admin_js := wc_read_web_file('admin.js')
+
+	remap_fn := wc_extract_top_level_js_fn(admin_js, 'function imgStudioRemapMaskShapesToCrop(')
+	assert remap_fn.contains('sh.r !== undefined ? sh.r : sh.radius'), 'imgStudioRemapMaskShapesToCrop must read sh.r with fallback to sh.radius'
+
+	trace_fn := wc_extract_top_level_js_fn(admin_js, 'function imgStudioTraceMaskShape(')
+	assert trace_fn.contains('shape.r !== undefined ? shape.r : shape.radius'), 'imgStudioTraceMaskShape must read shape.r with fallback to shape.radius'
+
+	apply_plan_fn := wc_extract_top_level_js_fn(admin_js, 'function imgStudioApplyEditPlan()')
+	assert apply_plan_fn.contains("st === 'polygon'"), 'imgStudioApplyEditPlan must prune full-canvas polygons'
+	assert apply_plan_fn.contains('>= 0.85'), 'imgStudioApplyEditPlan must drop polygon with area >= 0.85'
+
+	flatten_fn := wc_extract_top_level_js_fn(admin_js, 'function imgStudioFlattenPoints(')
+	assert flatten_fn.contains('p.x !== undefined && p.y !== undefined'), 'imgStudioFlattenPoints must flatten {x, y} point objects'
+	assert flatten_fn.contains('flat.push(vx, vy)'), 'imgStudioFlattenPoints must push numeric vx, vy coords'
+}
