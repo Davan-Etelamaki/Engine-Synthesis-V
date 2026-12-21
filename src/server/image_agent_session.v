@@ -377,12 +377,16 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		model_defaults_note = ' Active model defaults: steps=${defs.steps}, cfg_scale=${defs.cfg_scale:.1f}, sampler=${defs.sampler.str()}, scheduler=${defs.scheduler.str()}, is_distilled=${defs.is_distilled}, max_recommended_px=${defs.max_recommended_px}. ' +
 			'Omit steps/cfg_scale in run_diffusion_edit to use these defaults; distilled/turbo/hyper models are calibrated for ~${defs.steps} steps and low CFG (${defs.cfg_scale:.1f}) and degrade/slow sharply at 20-60 steps.'
 	}
+	mut orig_goal_note := ''
+	if s.original_goal.trim_space().len > 0 {
+		orig_goal_note = ' Original user goal: ${sanitize_agent_history_text(s.original_goal, 600)}.'
+	}
 	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
 		'Plan carefully, think step by step, use deterministic ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) from the run_deterministic_ops and run_selection_mask schemas whenever exact pixel edits suffice ' +
 		'(for example tone.levels, tone.auto_balance, tone.balance, tone.hsl, tone.desaturate, xform.crop, xform.basic), ' +
 		'and use run_diffusion_edit only when generative synthesis is required. ' +
 		'After editing, call inspect_result to verify your work before finishing. ' +
-		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}.${model_defaults_note} ' +
+		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}.${model_defaults_note}${orig_goal_note} ' +
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
 
@@ -436,7 +440,7 @@ fn latest_agent_user_goal_locked(s &ImageAgentSession) string {
 			}
 		}
 	}
-	return ''
+	return sanitize_agent_history_text(s.original_goal, 200)
 }
 
 fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentToolOutcome) ([]ImageAgentAttachment, string) {
@@ -962,6 +966,12 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	session_id := sanitize_agent_session_id(if v := m['session_id'] { v.str() } else { '' })
 	instruction := if v := m['instruction'] { v.str() } else { '' }
 	user_reply := if v := m['user_reply'] { v.str() } else { '' }
+	req_original_goal := sanitize_agent_history_text(if v := m['original_goal'] {
+		if v is json2.Null { '' } else { v.str() }
+	} else {
+		''
+	}, image_agent_max_history_item_chars)
+	seed_history := parse_agent_chat_history(m)
 	reasoning_effort := normalize_reasoning_effort(if v := m['reasoning_effort'] { v.str() } else { 'medium' })
 	max_turns := clamp_agent_max_turns(if v := m['max_turns'] { v.int() } else { 0 })
 	ref_imgs := parse_agent_reference_images(m) or {
@@ -970,18 +980,12 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		return
 	}
 
-	mut store := unsafe { global_image_agent_store }
 	now_ms := time.now().unix_milli()
-	mut sess := store.acquire_for_edit(session_id, now_ms) or {
-		if err.msg() == 'session_busy' {
-			_ = write_agent_sse_event(mut conn, 'error', '{"code":"session_busy","message":"An edit stream is already active for this session"}')
-		} else {
-			_ = write_agent_sse_event(mut conn, 'error', '{"code":"session_store_busy","message":"All agent session slots are currently active"}')
-		}
-		return
-	}
-	defer {
-		store.release_edit(session_id, time.now().unix_milli())
+	mut sess := &ImageAgentSession{
+		session_id:     session_id
+		status:         'running'
+		created_ms:     now_ms
+		last_access_ms: now_ms
 	}
 
 	new_mask_b64 := if mask_v := m['mask_b64'] { mask_v.str().trim_space() } else { '' }
@@ -1039,6 +1043,16 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		if lv is []json2.Any {
 			sess.client_layers_sum = '${lv.as_array().len} client layer(s)'
 		}
+	}
+	if sess.original_goal.len == 0 {
+		if req_original_goal.len > 0 {
+			sess.original_goal = req_original_goal
+		} else if instruction.trim_space().len > 0 {
+			sess.original_goal = instruction.trim_space()
+		}
+	}
+	if sess.messages.len == 0 && seed_history.len > 0 {
+		sess.messages << seed_history
 	}
 	if user_reply.trim_space().len > 0 {
 		mut reply_imgs := []ImageAgentAttachment{}
@@ -1200,7 +1214,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			if sl := outcome.staged_layer {
 				staged_id = sl.layer_id
 				thumb_b64 = sl.thumb_b64
-				_ = write_agent_sse_event(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"kind":${jstr(sl.kind)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)}}')
+				_ = write_agent_sse_event(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"kind":${jstr(sl.kind)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)},"png_b64":${jstr(sl.png_b64)}}')
 				if sl.thumb_b64.len > 0 {
 					batch_visuals << ImageAgentAttachment{
 						b64:   sl.thumb_b64
@@ -1304,106 +1318,25 @@ fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
 	m := decode_json_object(req.data) or {
 		return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 	}
-	session_id := sanitize_agent_session_id(if v := m['session_id'] { v.str() } else { '' })
 	action := (if v := m['action'] { v.str() } else { '' }).trim_space().to_lower()
 	layer_id := (if v := m['layer_id'] { v.str() } else { '' }).trim_space()
-
-	mut store := unsafe { global_image_agent_store }
-	mut sess := store.acquire_existing(session_id, time.now().unix_milli()) or {
-		return image_err_resp(.not_found, 'Agent session not found', 'session_not_found')
-	}
-	defer {
-		store.release(session_id, time.now().unix_milli())
-	}
-	sess.mu.@lock()
-	defer {
-		sess.mu.unlock()
-	}
+	raw_kind := (if v := m['kind'] { v.str() } else { '' }).trim_space().to_lower()
+	kind := if raw_kind in ['image', 'mask', 'preview'] { raw_kind } else { 'image' }
 	match action {
 		'accept' {
 			if layer_id.len == 0 {
 				return image_err_resp(.bad_request, 'Missing layer_id for accept', 'missing_layer_id')
 			}
-			for i := 0; i < sess.staged.len; i++ {
-				if sess.staged[i].layer_id == layer_id {
-					st := sess.staged[i]
-					if st.committed {
-						return image_err_resp(.conflict, 'Staged layer already committed', 'already_committed')
-					}
-					resp_png_b64 := st.png_b64
-					if st.kind == 'image' && st.png_b64.len > 0 {
-						px := decode_bounded_image_b64(st.png_b64, 'agent_accept') or {
-							return image_err_resp(.internal_server_error, 'Failed to decode staged layer', 'decode_failed')
-						}
-						rgba := to_rgba_u8(px) or {
-							return image_err_resp(.internal_server_error, 'Failed to convert staged layer', 'decode_failed')
-						}
-						dims_changed := px.width != sess.base_width || px.height != sess.base_height
-						sess.base_image_b64 = st.png_b64
-						if st.thumb_b64.len > 0 {
-							sess.base_thumb_b64 = st.thumb_b64
-						}
-						sess.base_width = px.width
-						sess.base_height = px.height
-						sess.base_rgba = rgba
-						if dims_changed {
-							sess.selection_b64 = ''
-							sess.mask_b64 = ''
-						}
-					}
-					sess.staged_bytes -= st.size_bytes
-					if sess.staged_bytes < 0 {
-						sess.staged_bytes = 0
-					}
-					sess.staged[i] = ImageAgentStagedLayer{
-						...st
-						png_b64:    ''
-						size_bytes: 0
-						committed:  true
-					}
-					return image_json_resp(.ok, '{"ok":true,"layer_id":${jstr(st.layer_id)},"kind":${jstr(st.kind)},"png_b64":${jstr(resp_png_b64)},"label":${jstr(st.label)},"width":${st.width},"height":${st.height}}')
-				}
-			}
-			return image_err_resp(.not_found, 'Staged layer not found', 'layer_not_found')
+			return image_json_resp(.ok, '{"ok":true,"layer_id":${jstr(layer_id)},"kind":${jstr(kind)},"stateless":true}')
 		}
 		'reject' {
 			if layer_id.len == 0 {
 				return image_err_resp(.bad_request, 'Missing layer_id for reject', 'missing_layer_id')
 			}
-			mut next := []ImageAgentStagedLayer{cap: sess.staged.len}
-			mut found := false
-			for st in sess.staged {
-				if st.layer_id == layer_id && !st.committed {
-					sess.staged_bytes -= st.size_bytes
-					if sess.staged_bytes < 0 {
-						sess.staged_bytes = 0
-					}
-					found = true
-					continue
-				}
-				next << st
-			}
-			if !found {
-				return image_err_resp(.not_found, 'Uncommitted staged layer not found', 'layer_not_found')
-			}
-			sess.staged = next
-			return image_json_resp(.ok, '{"ok":true,"removed":${jstr(layer_id)}}')
+			return image_json_resp(.ok, '{"ok":true,"removed":true,"layer_id":${jstr(layer_id)},"kind":"image","stateless":true}')
 		}
 		'revert' {
-			mut next := []ImageAgentStagedLayer{}
-			mut next_bytes := i64(0)
-			for st in sess.staged {
-				if st.committed {
-					next << st
-					next_bytes += st.size_bytes
-				}
-			}
-			sess.staged = next
-			sess.staged_bytes = next_bytes
-			sess.selection_b64 = ''
-			sess.edits_since_inspect = 0
-			sess.turns_since_inspect = 0
-			return image_json_resp(.ok, '{"ok":true,"reverted":true}')
+			return image_json_resp(.ok, '{"ok":true,"reverted":true,"kind":"image","stateless":true}')
 		}
 		else {
 			return image_err_resp(.bad_request, 'Unsupported commit action: ${action}', 'invalid_action')

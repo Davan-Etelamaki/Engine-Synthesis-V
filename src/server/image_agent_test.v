@@ -241,6 +241,8 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 	assert raw_sse.contains('"tool":"run_deterministic_ops"')
 	assert raw_sse.contains('event: staged_layer')
 	assert raw_sse.contains('"layer_id":"S1"')
+	assert raw_sse.contains('"kind":"image"')
+	assert raw_sse.contains('"png_b64":')
 	assert raw_sse.contains('"tool":"inspect_result"')
 	assert raw_sse.contains('event: message')
 	assert raw_sse.contains('Done brightening the canvas.')
@@ -291,7 +293,7 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 	t4_img_count := bodies[3].count('"type":"image_url"')
 	assert t4_img_count == 2
 
-	// Verify commit endpoint: accept S1.
+	// Verify stateless commit endpoint: accept S1.
 	accept_resp := h.handle_image_agent_commit(http.Request{
 		method: .post
 		data:   '{"session_id":"sess_multi_1","action":"accept","layer_id":"S1"}'
@@ -301,7 +303,7 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 	assert (am['ok'] or { json2.Any(false) }).bool() == true
 	assert (am['layer_id'] or { json2.Any('') }).str() == 'S1'
 	assert (am['kind'] or { json2.Any('') }).str() == 'image'
-	assert (am['png_b64'] or { json2.Any('') }).str().len > 0
+	assert (am['stateless'] or { json2.Any(false) }).bool() == true
 }
 
 fn test_agent_unknown_tool_rejected_and_commit_reject_revert() {
@@ -320,18 +322,14 @@ fn test_agent_unknown_tool_rejected_and_commit_reject_revert() {
 	assert out.error_code == 'unknown_tool'
 	assert out.result_json.contains('"unknown_tool"')
 
-	// Stage two layers via deterministic ops and test reject + revert via commit handler.
-	mut store := unsafe { global_image_agent_store }
-	mut sess := store.acquire_for_edit('sess_commit_1', time.now().unix_milli()) or {
-		panic(err)
+	// Stage two layers locally via deterministic ops, then test stateless reject + revert acks.
+	mut sess := ImageAgentSession{
+		session_id:     'sess_commit_1'
+		base_image_b64: img_b64
+		base_width:     8
+		base_height:    8
+		base_rgba:      s.base_rgba.clone()
 	}
-	defer {
-		store.release_edit('sess_commit_1', time.now().unix_milli())
-	}
-	sess.base_image_b64 = img_b64
-	sess.base_width = 8
-	sess.base_height = 8
-	sess.base_rgba = s.base_rgba.clone()
 	o1 := execute_agent_tool_call(mut sess, 'run_deterministic_ops',
 		'{"label":"Op1","ops":[{"op":"tone.hsl","lightness":0.1}]}', get_image_interrupt_epoch())
 	o2 := execute_agent_tool_call(mut sess, 'run_deterministic_ops',
@@ -345,8 +343,10 @@ fn test_agent_unknown_tool_rejected_and_commit_reject_revert() {
 		data:   '{"session_id":"sess_commit_1","action":"reject","layer_id":"S1"}'
 	})
 	assert rej_resp.status_code == 200
-	assert rej_resp.body.contains('"removed":"S1"')
-	assert sess.staged.len == 1
+	assert rej_resp.body.contains('"removed":true')
+	assert rej_resp.body.contains('"layer_id":"S1"')
+	assert rej_resp.body.contains('"kind":"image"')
+	assert rej_resp.body.contains('"stateless":true')
 
 	rev_resp := h.handle_image_agent_commit(http.Request{
 		method: .post
@@ -354,7 +354,8 @@ fn test_agent_unknown_tool_rejected_and_commit_reject_revert() {
 	})
 	assert rev_resp.status_code == 200
 	assert rev_resp.body.contains('"reverted":true')
-	assert sess.staged.len == 0
+	assert rev_resp.body.contains('"kind":"image"')
+	assert rev_resp.body.contains('"stateless":true')
 }
 
 fn test_agent_ask_user_pause_and_resume() {
@@ -395,33 +396,38 @@ fn test_agent_ask_user_pause_and_resume() {
 	assert sse1.contains('"status":"waiting_user"')
 
 	// High diffusion_calls counter is telemetry-only and must not reject edits.
-	mut store := unsafe { global_image_agent_store }
-	mut sess := store.get('sess_ask_1', time.now().unix_milli()) or { panic('session missing') }
-	sess.mu.@lock()
-	sess.diffusion_calls = 500
-	sess.mu.unlock()
-	high_count := exec_agent_diffusion_edit(mut sess, map[string]json2.Any{},
+	mut local_sess := ImageAgentSession{
+		session_id:      'sess_ask_local'
+		base_image_b64:  img_b64
+		diffusion_calls: 500
+	}
+	high_count := exec_agent_diffusion_edit(mut local_sess, map[string]json2.Any{},
 		get_image_interrupt_epoch())
 	assert high_count.ok == false
 	assert high_count.error_code != 'max_diffusion_calls_reached'
 	assert high_count.error_code == 'missing_prompt'
 
-	// Turn 2: resume with user_reply — diffusion_calls must reset to 0 for the new run.
+	// Turn 2: resume statelessly via chat_history + image_b64 + user_reply.
 	mut pair_ln2, mut srv2, mut cli2 := open_loopback_conn_pair()
 	defer {
 		pair_ln2.close() or {}
 		cli2.close() or {}
 	}
-	m2 := decode_json_object('{"session_id":"sess_ask_1","user_reply":"Warm"}') or { panic(err) }
+	m2 := decode_json_object('{"session_id":"sess_ask_1","image_b64":"${img_b64}","chat_history":[{"role":"user","content":"Grade this photo"},{"role":"assistant","content":"Warm or cool grade?"}],"user_reply":"Warm"}') or {
+		panic(err)
+	}
 	h.stream_image_agent_edit_map(m2, 'req_ask_2', mut srv2)
 	srv2.close() or {}
 	sse2 := read_all_conn(mut cli2)
 	assert sse2.contains('Applying warm grade now.')
 	assert sse2.contains('"status":"completed"')
-	sess.mu.@lock()
-	reset_calls := sess.diffusion_calls
-	sess.mu.unlock()
-	assert reset_calls == 0
+	mock.mu.@lock()
+	body2 := if mock.bodies.len > 1 { mock.bodies[1] } else { '' }
+	mock.mu.unlock()
+	assert body2.contains('Grade this photo')
+	assert body2.contains('Warm or cool grade?')
+	assert body2.contains('Warm')
+	assert body2.contains('"type":"image_url"')
 }
 
 fn is_valid_hex_chunk_prefix(body string) bool {
@@ -489,32 +495,56 @@ fn test_agent_chunked_sse_framing_and_upstream_eof() {
 	assert elapsed_ms < 5000
 }
 
-fn test_agent_inflight_session_lru_protection() {
-	mut store := ImageAgentSessionStore{}
-	now := time.now().unix_milli()
-	// Acquire all slots as in-flight.
-	for i := 0; i < image_agent_max_sessions; i++ {
-		_ = store.acquire_for_edit('busy_${i}', now + i64(i)) or { panic(err) }
+fn test_agent_stateless_no_cross_request_leak() {
+	mut mock := &MockAgentUpstreamState{
+		responses: [
+			[
+				'{"choices":[{"delta":{"content":"First reply."},"finish_reason":"stop"}]}',
+			],
+			[
+				'{"choices":[{"delta":{"content":"Second reply."},"finish_reason":"stop"}]}',
+			],
+		]
 	}
-	// When every slot is in_flight, creating a new session must fail with session_store_busy.
-	mut got_busy := false
-	_ = store.acquire_for_edit('overflow_1', now + 100) or {
-		got_busy = err.msg() == 'session_store_busy'
-		&ImageAgentSession{}
+	_, up_port := start_mock_agent_upstream(mut mock)
+	defer {
+		stop_mock_agent_upstream(mut mock)
 	}
-	assert got_busy
+	configure_prompt_assist_with_policy('http://127.0.0.1:${up_port}/v1/chat/completions', 'mock-stateless',
+		'', '127.0.0.0/8') or { panic(err) }
+	_, mut h := agent_test_handler()
 
-	// Release slot 1 (not oldest slot 0): LRU eviction MUST skip busy_0 and evict busy_1.
-	store.release_edit('busy_1', now + 101)
-	_ = store.acquire_for_edit('new_ok', now + 102) or { panic(err) }
-	store.mu.@lock()
-	has_busy0 := 'busy_0' in store.sessions
-	has_busy1 := 'busy_1' in store.sessions
-	has_new := 'new_ok' in store.sessions
-	store.mu.unlock()
-	assert has_busy0 == true
-	assert has_busy1 == false
-	assert has_new == true
+	// Two sequential requests reusing the same session_id must not retain server-side history.
+	mut ln1, mut srv1, mut cli1 := open_loopback_conn_pair()
+	defer {
+		ln1.close() or {}
+		cli1.close() or {}
+	}
+	m1 := decode_json_object('{"session_id":"shared_id","instruction":"SECRET_TURN_ONE"}') or {
+		panic(err)
+	}
+	h.stream_image_agent_edit_map(m1, 'req_st_1', mut srv1)
+	srv1.close() or {}
+	_ = read_all_conn(mut cli1)
+
+	mut ln2, mut srv2, mut cli2 := open_loopback_conn_pair()
+	defer {
+		ln2.close() or {}
+		cli2.close() or {}
+	}
+	m2 := decode_json_object('{"session_id":"shared_id","instruction":"TURN_TWO_ONLY"}') or {
+		panic(err)
+	}
+	h.stream_image_agent_edit_map(m2, 'req_st_2', mut srv2)
+	srv2.close() or {}
+	sse2 := read_all_conn(mut cli2)
+	assert sse2.contains('"status":"completed"')
+
+	mock.mu.@lock()
+	body2 := if mock.bodies.len > 1 { mock.bodies[1] } else { '' }
+	mock.mu.unlock()
+	assert body2.contains('TURN_TWO_ONLY')
+	assert !body2.contains('SECRET_TURN_ONE')
 }
 
 fn test_agent_message_trim_never_starts_on_tool() {
@@ -593,21 +623,15 @@ fn test_agent_control_studio_allowlist_and_ui_action_sse() {
 }
 
 fn test_agent_accept_promotes_working_image_and_reclaims_bytes() {
-	mut store := unsafe { global_image_agent_store }
-	mut sess := store.acquire_for_edit('sess_promote_1', time.now().unix_milli()) or {
-		panic(err)
-	}
-	defer {
-		store.release_edit('sess_promote_1', time.now().unix_milli())
-	}
 	img_b64 := make_agent_test_png_b64(8, 8, 40, 40, 40)
 	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
-	sess.mu.@lock()
-	sess.base_image_b64 = img_b64
-	sess.base_width = 8
-	sess.base_height = 8
-	sess.base_rgba = to_rgba_u8(px) or { panic(err) }
-	sess.mu.unlock()
+	mut sess := ImageAgentSession{
+		session_id:     'sess_promote_1'
+		base_image_b64: img_b64
+		base_width:     8
+		base_height:    8
+		base_rgba:      to_rgba_u8(px) or { panic(err) }
+	}
 
 	// Stage a 16x16 upscaled layer via run_upscale_detail.
 	up := execute_agent_tool_call(mut sess, 'run_upscale_detail',
@@ -615,6 +639,8 @@ fn test_agent_accept_promotes_working_image_and_reclaims_bytes() {
 		get_image_interrupt_epoch())
 	assert up.ok == true
 	assert sess.staged_bytes > 0
+	assert sess.staged[0].width == 16
+	assert sess.staged[0].height == 16
 
 	// Reject out-of-range cas_amount fail-fast.
 	bad_cas := execute_agent_tool_call(mut sess, 'run_upscale_detail', '{"scale":1,"cas_amount":2.5}',
@@ -622,20 +648,16 @@ fn test_agent_accept_promotes_working_image_and_reclaims_bytes() {
 	assert bad_cas.ok == false
 	assert bad_cas.error_code == 'invalid_cas_amount'
 
-	// Accept S1: must promote base dims to 16x16 and reclaim staged_bytes.
+	// Stateless commit accept acks S1 with kind and stateless:true.
 	_, mut h := agent_test_handler()
 	resp := h.handle_image_agent_commit(http.Request{
 		method: .post
-		data:   '{"session_id":"sess_promote_1","action":"accept","layer_id":"S1"}'
+		data:   '{"session_id":"sess_promote_1","action":"accept","layer_id":"S1","kind":"image"}'
 	})
 	assert resp.status_code == 200
-	sess.mu.@lock()
-	assert sess.base_width == 16
-	assert sess.base_height == 16
-	assert sess.staged_bytes == 0
-	assert sess.staged[0].committed == true
-	assert sess.staged[0].png_b64 == ''
-	sess.mu.unlock()
+	assert resp.body.contains('"layer_id":"S1"')
+	assert resp.body.contains('"kind":"image"')
+	assert resp.body.contains('"stateless":true')
 }
 
 fn test_agent_ask_user_mid_batch_deferred_placeholders_and_auth_routes() {
@@ -663,20 +685,9 @@ fn test_agent_ask_user_mid_batch_deferred_placeholders_and_auth_routes() {
 	}
 	h.stream_image_agent_edit_map(m, 'req_mid_1', mut srv)
 	srv.close() or {}
-	_ = read_all_conn(mut cli)
-
-	mut store := unsafe { global_image_agent_store }
-	mut sess := store.get('sess_mid_ask', time.now().unix_milli()) or { panic('session missing') }
-	mut saw_deferred := false
-	sess.mu.@lock()
-	for msg in sess.messages {
-		if msg.role == 'tool' && msg.tool_call_id == 'after1'
-			&& msg.content.contains('deferred_waiting_user') {
-			saw_deferred = true
-		}
-	}
-	sess.mu.unlock()
-	assert saw_deferred == true
+	sse := read_all_conn(mut cli)
+	assert sse.contains('event: ask_user')
+	assert sse.contains('"status":"waiting_user"')
 
 	// Auth scope & invalid JSON SSE routing.
 	assert substrate.required_scope_for_route('POST', '/v1/image/agent/edit') == .inference
@@ -1126,50 +1137,48 @@ fn test_agent_audit_ab_regressions() {
 	assert tcb[1].id == 'c2'
 	assert tcb[1].args == '{"layer_id":"S1"}'
 
-	// 2. Per-session edit_active exclusivity rejects concurrent edit with session_busy.
-	mut st := ImageAgentSessionStore{}
-	now := time.now().unix_milli()
-	_ = st.acquire_for_edit('excl_1', now) or { panic(err) }
-	st.acquire_for_edit('excl_1', now + 1) or {
-		assert err.msg() == 'session_busy'
-	}
-	st.release_edit('excl_1', now + 2)
-	_ = st.acquire_for_edit('excl_1', now + 3) or { panic(err) }
-	st.release_edit('excl_1', now + 4)
-
-	// 3. Double-accept returns HTTP 409 already_committed and revert resets grounding counters.
+	// 2. Stateless commit handler validates method, action, and layer_id and returns kind + stateless.
 	_, mut h := agent_test_handler()
-	mut gstore := unsafe { global_image_agent_store }
-	mut csess := gstore.acquire_for_edit('sess_dbl_accept', now) or { panic(err) }
 	img_b64 := make_agent_test_png_b64(8, 8, 20, 40, 60)
 	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
-	csess.base_image_b64 = img_b64
-	csess.base_rgba = to_rgba_u8(px) or { panic(err) }
-	csess.base_width = 8
-	csess.base_height = 8
-	csess.base_thumb_b64 = make_thumb_b64(csess.base_rgba, 8, 8)
-	staged := csess.stage_layer('Edit1', 'image', csess.base_rgba, 8, 8, 'base') or { panic(err) }
-	gstore.release_edit('sess_dbl_accept', now)
+	r_get := h.handle_image_agent_commit(http.Request{
+		method: .get
+		data:   ''
+	})
+	assert r_get.status_code == 405
+	r_bad_act := h.handle_image_agent_commit(http.Request{
+		method: .post
+		data:   '{"action":"delete"}'
+	})
+	assert r_bad_act.status_code == 400
+	r_no_id := h.handle_image_agent_commit(http.Request{
+		method: .post
+		data:   '{"action":"accept"}'
+	})
+	assert r_no_id.status_code == 400
 	r1 := h.handle_image_agent_commit(http.Request{
 		method: .post
-		data:   '{"session_id":"sess_dbl_accept","action":"accept","layer_id":"${staged.layer_id}"}'
+		data:   '{"session_id":"sess_stateless_1","action":"accept","layer_id":"S1","kind":"mask"}'
 	})
 	assert r1.status_code == 200
+	assert r1.body.contains('"kind":"mask"')
+	assert r1.body.contains('"stateless":true')
 	r2 := h.handle_image_agent_commit(http.Request{
 		method: .post
-		data:   '{"session_id":"sess_dbl_accept","action":"accept","layer_id":"${staged.layer_id}"}'
+		data:   '{"session_id":"sess_stateless_1","action":"reject","layer_id":"S1"}'
 	})
-	assert r2.status_code == 409
-	assert r2.body.contains('already_committed')
-	csess.edits_since_inspect = 4
-	csess.turns_since_inspect = 6
+	assert r2.status_code == 200
+	assert r2.body.contains('"removed":true')
+	assert r2.body.contains('"kind":"image"')
+	assert r2.body.contains('"stateless":true')
 	r3 := h.handle_image_agent_commit(http.Request{
 		method: .post
-		data:   '{"session_id":"sess_dbl_accept","action":"revert"}'
+		data:   '{"session_id":"sess_stateless_1","action":"revert"}'
 	})
 	assert r3.status_code == 200
-	assert csess.edits_since_inspect == 0
-	assert csess.turns_since_inspect == 0
+	assert r3.body.contains('"reverted":true')
+	assert r3.body.contains('"kind":"image"')
+	assert r3.body.contains('"stateless":true')
 
 	// 4. trim_agent_messages_locked preserves Turn 1 user instruction + base image.
 	mut ts := ImageAgentSession{
@@ -1448,13 +1457,8 @@ fn test_agent_reference_images_invalid_fails_closed_no_mutation() {
 	srv1.close() or {}
 	sse1 := read_all_conn(mut cli1)
 	assert sse1.contains('"error_code":"invalid_attachment"')
-	mut store := unsafe { global_image_agent_store }
-	assert store.get('sess_ref_over', time.now().unix_milli()) == none
 
-	// 2. Corrupt attachment on existing session must fail closed without mutating messages.
-	mut sess := store.acquire_for_edit('sess_ref_exist', time.now().unix_milli()) or { panic(err) }
-	sess.messages << ImageAgentMessage{ role: 'user', content: 'Initial' }
-	store.release_edit('sess_ref_exist', time.now().unix_milli())
+	// 2. Corrupt attachment fails closed with invalid_attachment and zero crash.
 	bad_map := decode_json_object('{"session_id":"sess_ref_exist","instruction":"second","reference_images":[{"image_b64":"bm90LWFuLWltYWdl"}]}') or {
 		panic(err)
 	}
@@ -1467,10 +1471,6 @@ fn test_agent_reference_images_invalid_fails_closed_no_mutation() {
 	srv2.close() or {}
 	sse2 := read_all_conn(mut cli2)
 	assert sse2.contains('"error_code":"invalid_attachment"')
-	sess.mu.@lock()
-	assert sess.messages.len == 1
-	assert sess.messages[0].content == 'Initial'
-	sess.mu.unlock()
 }
 
 fn build_agent_upstream_request_json(model string, reasoning_effort string, s &ImageAgentSession) string {

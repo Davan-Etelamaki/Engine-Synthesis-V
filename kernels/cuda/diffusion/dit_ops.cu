@@ -30,14 +30,7 @@ __device__ __forceinline__ void welford_push_u4_dit(es_diff_internal::WelfordF32
     const float2 f1 = dit_bf162_to_f2(u.y);
     const float2 f2 = dit_bf162_to_f2(u.z);
     const float2 f3 = dit_bf162_to_f2(u.w);
-    es_diff_internal::welford_push_f32(wf, f0.x);
-    es_diff_internal::welford_push_f32(wf, f0.y);
-    es_diff_internal::welford_push_f32(wf, f1.x);
-    es_diff_internal::welford_push_f32(wf, f1.y);
-    es_diff_internal::welford_push_f32(wf, f2.x);
-    es_diff_internal::welford_push_f32(wf, f2.y);
-    es_diff_internal::welford_push_f32(wf, f3.x);
-    es_diff_internal::welford_push_f32(wf, f3.y);
+    es_diff_internal::welford_push_8_f32(wf, f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y);
 }
 
 __global__ void adaln_modulate_vec8_bf16_kernel(
@@ -253,10 +246,7 @@ __global__ void gated_res_adaln_vec8_bf16_kernel(
             compute_res_u4(tid, c0, c1, c2, c3);
             if (ro8) ro8[tid] = make_uint4(dit_f2_to_bf162(c0), dit_f2_to_bf162(c1),
                                            dit_f2_to_bf162(c2), dit_f2_to_bf162(c3));
-            es_diff_internal::welford_push_f32(wf, c0.x); es_diff_internal::welford_push_f32(wf, c0.y);
-            es_diff_internal::welford_push_f32(wf, c1.x); es_diff_internal::welford_push_f32(wf, c1.y);
-            es_diff_internal::welford_push_f32(wf, c2.x); es_diff_internal::welford_push_f32(wf, c2.y);
-            es_diff_internal::welford_push_f32(wf, c3.x); es_diff_internal::welford_push_f32(wf, c3.y);
+            es_diff_internal::welford_push_8_f32(wf, c0.x, c0.y, c1.x, c1.y, c2.x, c2.y, c3.x, c3.y);
         }
     } else {
         for (int i = tid; i < dim8; i += blockDim.x) {
@@ -264,10 +254,7 @@ __global__ void gated_res_adaln_vec8_bf16_kernel(
             compute_res_u4(i, f0, f1, f2, f3);
             if (ro8) ro8[i] = make_uint4(dit_f2_to_bf162(f0), dit_f2_to_bf162(f1),
                                          dit_f2_to_bf162(f2), dit_f2_to_bf162(f3));
-            es_diff_internal::welford_push_f32(wf, f0.x); es_diff_internal::welford_push_f32(wf, f0.y);
-            es_diff_internal::welford_push_f32(wf, f1.x); es_diff_internal::welford_push_f32(wf, f1.y);
-            es_diff_internal::welford_push_f32(wf, f2.x); es_diff_internal::welford_push_f32(wf, f2.y);
-            es_diff_internal::welford_push_f32(wf, f3.x); es_diff_internal::welford_push_f32(wf, f3.y);
+            es_diff_internal::welford_push_8_f32(wf, f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y);
         }
     }
 
@@ -337,11 +324,17 @@ __global__ void gated_res_adaln_bf16_kernel(
     }
 }
 
-__device__ __forceinline__ void dit_rope_sincos(double angle_d, float* s_out, float* c_out) {
-    // Exact FP64 range reduction into [-pi, pi] avoids Cody-Waite/Payne-Hanek STACK spill
-    // from libc sincosf while staying accurate at very large RoPE positions.
+__device__ __forceinline__ void dit_rope_sincos(float angle, float* s_out, float* c_out) {
+    // Fast FP32 hardware SFU path for typical RoPE angles; exact FP64 range reduction
+    // into [-pi, pi] only for huge positions (>= 2^20) to avoid Cody-Waite/Payne-Hanek
+    // STACK spill from libc sincosf while staying accurate at all sequence lengths.
+    if (fabsf(angle) < 1048576.0f) {
+        __sincosf(angle, s_out, c_out);
+        return;
+    }
     constexpr double kTwoPi = 6.283185307179586476925286766559;
     constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+    const double angle_d = static_cast<double>(angle);
     const double k = rint(angle_d * kInvTwoPi);
     const float red = static_cast<float>(fma(-k, kTwoPi, angle_d));
     __sincosf(red, s_out, c_out);
@@ -416,7 +409,7 @@ __global__ void mrope_3d_bf16_kernel(
 
     float sin_v = 0.0f;
     float cos_v = 0.0f;
-    dit_rope_sincos(static_cast<double>(angle), &sin_v, &cos_v);
+    dit_rope_sincos(angle, &sin_v, &cos_v);
 
     const int64_t base = (static_cast<int64_t>(s) * num_heads + h) * head_dim;
     const float x0 = __bfloat162float(qk[base + i0]);
@@ -519,7 +512,7 @@ __global__ void mrope_4d_bf16_kernel(
 
     float sin_v = 0.0f;
     float cos_v = 0.0f;
-    dit_rope_sincos(static_cast<double>(angle), &sin_v, &cos_v);
+    dit_rope_sincos(angle, &sin_v, &cos_v);
 
     const int64_t base = (static_cast<int64_t>(s) * num_heads + h) * head_dim;
     const float x0 = __bfloat162float(qk[base + i0]);

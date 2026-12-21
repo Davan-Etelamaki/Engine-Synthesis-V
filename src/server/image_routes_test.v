@@ -382,7 +382,8 @@ fn test_image_routes_full_stateless_matrix() {
 	img_js := js.all_after('// ---------- stateless Image Studio ----------')
 	assert img_js.len > 100
 	assert !img_js.contains('localStorage')
-	assert !img_js.contains('sessionStorage')
+	assert img_js.contains("const IMG_STUDIO_AGENT_CTX_KEY = 'esv_img_agent_ctx_v1';")
+	assert img_js.count('sessionStorage.') == img_js.count('sessionStorage.getItem(IMG_STUDIO_AGENT_CTX_KEY)') + img_js.count('sessionStorage.setItem(IMG_STUDIO_AGENT_CTX_KEY,') + img_js.count('sessionStorage.removeItem(IMG_STUDIO_AGENT_CTX_KEY)')
 	assert !img_js.contains('indexedDB')
 	assert !img_js.contains('document.cookie')
 	assert !img_js.contains('console.log')

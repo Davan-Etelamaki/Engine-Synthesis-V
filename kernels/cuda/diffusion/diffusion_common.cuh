@@ -195,6 +195,31 @@ __device__ __forceinline__ void chan_merge_f32(WelfordF32& a, const WelfordF32& 
     a.count = n_ab;
 }
 
+__device__ __forceinline__ void welford_push_8_f32(
+    WelfordF32& s,
+    float x0, float x1, float x2, float x3,
+    float x4, float x5, float x6, float x7)
+{
+    const float sum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+    const float mean_b = sum * 0.125f;
+    const float d0 = x0 - mean_b;
+    const float d1 = x1 - mean_b;
+    const float d2 = x2 - mean_b;
+    const float d3 = x3 - mean_b;
+    const float d4 = x4 - mean_b;
+    const float d5 = x5 - mean_b;
+    const float d6 = x6 - mean_b;
+    const float d7 = x7 - mean_b;
+    float m2_b = fmaf(d0, d0, d1 * d1);
+    m2_b = fmaf(d2, d2, m2_b);
+    m2_b = fmaf(d3, d3, m2_b);
+    m2_b = fmaf(d4, d4, m2_b);
+    m2_b = fmaf(d5, d5, m2_b);
+    m2_b = fmaf(d6, d6, m2_b);
+    m2_b = fmaf(d7, d7, m2_b);
+    chan_merge_f32(s, WelfordF32{8.0f, mean_b, m2_b});
+}
+
 __device__ __forceinline__ WelfordF32 block_welford_f32(
     WelfordF32 val, WelfordF32* sh)
 {

@@ -247,3 +247,73 @@ fn test_agent_distilled_model_defaults_and_clamping() {
 	assert s_cfg == f32(7.0)
 	assert !s_clamped
 }
+
+fn test_agent_session_continuity_seeds_original_goal_and_history() {
+	// Absent/empty/non-array chat_history returns empty.
+	assert parse_agent_chat_history(map[string]json2.Any{}).len == 0
+	assert parse_agent_chat_history({
+		'chat_history': json2.Any('not-an-array')
+	}).len == 0
+
+	// Keeps only user/assistant with non-empty content, rejects system/tool/empty,
+	// and caps to the most recent image_agent_max_history_seed entries.
+	mut items := []json2.Any{}
+	items << json2.Any({
+		'role':    json2.Any('system')
+		'content': json2.Any('ignored system message')
+	})
+	items << json2.Any({
+		'role':    json2.Any('tool')
+		'content': json2.Any('ignored tool message')
+	})
+	items << json2.Any({
+		'role':    json2.Any('user')
+		'content': json2.Any('   ')
+	})
+	for i := 0; i < image_agent_max_history_seed + 5; i++ {
+		role := if i % 2 == 0 { 'user' } else { 'assistant' }
+		items << json2.Any({
+			'role':    json2.Any(role)
+			'content': json2.Any('msg_${i}')
+		})
+	}
+	parsed := parse_agent_chat_history({
+		'chat_history': json2.Any(items)
+	})
+	assert parsed.len == image_agent_max_history_seed
+	assert parsed[0].content == 'msg_5'
+	assert parsed[parsed.len - 1].content == 'msg_${image_agent_max_history_seed + 4}'
+	for m in parsed {
+		assert m.role in ['user', 'assistant']
+	}
+
+	// Oversized history item is safely capped.
+	long_text := 'a'.repeat(image_agent_max_history_item_chars + 100)
+	long_parsed := parse_agent_chat_history({
+		'chat_history': json2.Any([
+			json2.Any({
+				'role':    json2.Any('user')
+				'content': json2.Any(long_text)
+			}),
+		])
+	})
+	assert long_parsed.len == 1
+	assert long_parsed[0].content.len == image_agent_max_history_item_chars
+
+	// UTF-8 safe truncation avoids splitting a 2-byte character.
+	utf8_raw := 'abé'
+	assert sanitize_agent_history_text(utf8_raw, 3) == 'ab'
+
+	// build_agent_system_prompt includes Original user goal when set.
+	sess := ImageAgentSession{
+		session_id:    'continuity-test'
+		original_goal: 'Brighten the portrait and keep the background crisp'
+		base_width:    512
+		base_height:   512
+	}
+	prompt := build_agent_system_prompt(&sess)
+	assert prompt.contains('Original user goal: Brighten the portrait and keep the background crisp.')
+
+	// latest_agent_user_goal_locked falls back to s.original_goal when no user message exists.
+	assert latest_agent_user_goal_locked(&sess) == 'Brighten the portrait and keep the background crisp'
+}

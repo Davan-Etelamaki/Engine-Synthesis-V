@@ -43,7 +43,7 @@ __device__ __forceinline__ uint32_t cvtc_pack_bf162(uint16_t lo, uint16_t hi) {
 }
 
 template <int TILE_H, bool APPLY_SILU>
-__global__ __launch_bounds__(256) void conv2d_3x3_s1p1_tc_bf16_kernel(
+__global__ __launch_bounds__(256, 2) void conv2d_3x3_s1p1_tc_bf16_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ weight,
     const __nv_bfloat16* __restrict__ bias,
@@ -192,27 +192,25 @@ __global__ __launch_bounds__(256) void conv2d_3x3_s1p1_tc_bf16_kernel(
                     const __nv_bfloat16* w_row = weight + (static_cast<int64_t>(oc) * c_in + ic0) * 9;
                     const uint4* wv = reinterpret_cast<const uint4*>(w_row);
                     {
-                        const int elem0 = sub * 8;
                         const uint4 u = wv[sub];
                         const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&u);
+                        int ic_i = (sub == 0) ? 0 : ((sub <= 9) ? (sub - 1) : (sub - 2));
+                        int tap = sub * 8 - ic_i * 9;
                         #pragma unroll
                         for (int e = 0; e < 8; ++e) {
-                            const int idx = elem0 + e;
-                            const int ic_i = idx / 9;
-                            const int tap = idx - ic_i * 9;
                             sh_w[tap][oc_i][ic_i] = p[e];
+                            if (++tap == 9) { tap = 0; ++ic_i; }
                         }
                     }
                     if (sub < 2) {
-                        const int elem0 = 128 + sub * 8;
                         const uint4 u = wv[16 + sub];
                         const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&u);
+                        int ic_i = 14 + sub;
+                        int tap = 2 - sub;
                         #pragma unroll
                         for (int e = 0; e < 8; ++e) {
-                            const int idx = elem0 + e;
-                            const int ic_i = idx / 9;
-                            const int tap = idx - ic_i * 9;
                             sh_w[tap][oc_i][ic_i] = p[e];
+                            if (++tap == 9) { tap = 0; ++ic_i; }
                         }
                     }
                 } else {
@@ -253,7 +251,8 @@ __global__ __launch_bounds__(256) void conv2d_3x3_s1p1_tc_bf16_kernel(
         };
 
         const int kt = tig << 1;
-        #pragma unroll
+        // Keep ky rolled (kx/hh/n/m remain unrolled) so REG <= 128 with zero spills (2 blocks/SM).
+        #pragma unroll 1
         for (int ky = 0; ky < 3; ++ky) {
             #pragma unroll
             for (int kx = 0; kx < 3; ++kx) {

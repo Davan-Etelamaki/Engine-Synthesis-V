@@ -303,7 +303,8 @@ __device__ __forceinline__ void dit_load_tile_swz(
 }
 
 template <int HEAD_DIM>
-__global__ void gqa_sdpa_mma_bf16_kernel(
+__global__ __launch_bounds__(128, (HEAD_DIM == 64) ? 4 : 2)
+void gqa_sdpa_mma_bf16_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ out,
     int32_t q_len, int32_t kv_len, int32_t num_q_heads, int32_t num_kv_heads,
@@ -322,9 +323,8 @@ __global__ void gqa_sdpa_mma_bf16_kernel(
     const int gid = lane >> 2, tlg = lane & 3;
     const int q0 = blockIdx.x * BLOCK_M, q_h = blockIdx.y;
     const int kv_h = q_h / (num_q_heads / num_kv_heads), q_offset = kv_len - q_len;
-    const int64_t q_row_stride = static_cast<int64_t>(num_q_heads) * HEAD_DIM;
-    const int64_t kv_row_stride = static_cast<int64_t>(num_kv_heads) * HEAD_DIM;
     const int32_t q_head_off = q_h * HEAD_DIM, kv_head_off = kv_h * HEAD_DIM;
+    const int64_t kv_row_stride = static_cast<int64_t>(num_kv_heads) * HEAD_DIM;
 
     int block_k_limit = 0;
     if (causal_prefix_len == 0) {
@@ -344,18 +344,21 @@ __global__ void gqa_sdpa_mma_bf16_kernel(
         dit_load_tile_swz<HEAD_DIM, BLOCK_N>(sh_v, v, 0, block_k_limit, kv_row_stride, kv_head_off, NUM_THREADS, vec8_ok);
         if (vec8_ok) dit_cp_async_commit();
     }
-    const int warp_q_row = warp * 16, qi_lo = q0 + warp_q_row + gid, qi_hi = qi_lo + 8;
-    const bool act_lo = (qi_lo < q_len), act_hi = (qi_hi < q_len);
+    const int qi_lo_init = q0 + warp * 16 + gid, qi_hi_init = qi_lo_init + 8;
+    const bool act_lo = (qi_lo_init < q_len), act_hi = (qi_hi_init < q_len);
     uint32_t q_reg[K_STEPS][4];
-    const __nv_bfloat16* qp_lo = act_lo ? (q + static_cast<int64_t>(qi_lo) * q_row_stride + q_head_off) : nullptr;
-    const __nv_bfloat16* qp_hi = act_hi ? (q + static_cast<int64_t>(qi_hi) * q_row_stride + q_head_off) : nullptr;
-    #pragma unroll
-    for (int ks = 0; ks < K_STEPS; ++ks) {
-        const int c0 = ks * 16 + tlg * 2;
-        q_reg[ks][0] = qp_lo ? (vec8_ok ? *reinterpret_cast<const uint32_t*>(qp_lo + c0) : dit_load_bf162_raw(qp_lo + c0)) : 0u;
-        q_reg[ks][1] = qp_hi ? (vec8_ok ? *reinterpret_cast<const uint32_t*>(qp_hi + c0) : dit_load_bf162_raw(qp_hi + c0)) : 0u;
-        q_reg[ks][2] = qp_lo ? (vec8_ok ? *reinterpret_cast<const uint32_t*>(qp_lo + c0 + 8) : dit_load_bf162_raw(qp_lo + c0 + 8)) : 0u;
-        q_reg[ks][3] = qp_hi ? (vec8_ok ? *reinterpret_cast<const uint32_t*>(qp_hi + c0 + 8) : dit_load_bf162_raw(qp_hi + c0 + 8)) : 0u;
+    {
+        const int64_t q_row_stride = static_cast<int64_t>(num_q_heads) * HEAD_DIM;
+        const __nv_bfloat16* qp_lo = act_lo ? (q + static_cast<int64_t>(qi_lo_init) * q_row_stride + q_head_off) : nullptr;
+        const __nv_bfloat16* qp_hi = act_hi ? (q + static_cast<int64_t>(qi_hi_init) * q_row_stride + q_head_off) : nullptr;
+        #pragma unroll
+        for (int ks = 0; ks < K_STEPS; ++ks) {
+            const int c0 = ks * 16 + tlg * 2;
+            q_reg[ks][0] = qp_lo ? (vec8_ok ? *reinterpret_cast<const uint32_t*>(qp_lo + c0) : dit_load_bf162_raw(qp_lo + c0)) : 0u;
+            q_reg[ks][1] = qp_hi ? (vec8_ok ? *reinterpret_cast<const uint32_t*>(qp_hi + c0) : dit_load_bf162_raw(qp_hi + c0)) : 0u;
+            q_reg[ks][2] = qp_lo ? (vec8_ok ? *reinterpret_cast<const uint32_t*>(qp_lo + c0 + 8) : dit_load_bf162_raw(qp_lo + c0 + 8)) : 0u;
+            q_reg[ks][3] = qp_hi ? (vec8_ok ? *reinterpret_cast<const uint32_t*>(qp_hi + c0 + 8) : dit_load_bf162_raw(qp_hi + c0 + 8)) : 0u;
+        }
     }
     if (num_tiles > 0) { if (vec8_ok) dit_cp_async_wait0(); __syncthreads(); }
     float o_acc[D_TILES8][4];
@@ -364,8 +367,8 @@ __global__ void gqa_sdpa_mma_bf16_kernel(
         o_acc[d][0] = 0.0f; o_acc[d][1] = 0.0f; o_acc[d][2] = 0.0f; o_acc[d][3] = 0.0f;
     }
     float m_lo = -INFINITY, m_hi = -INFINITY, l_lo = 0.0f, l_hi = 0.0f;
-    const int k_lim_lo = act_lo ? dit_k_lim(qi_lo, q_offset, kv_len, causal_prefix_len) : 0;
-    const int k_lim_hi = act_hi ? dit_k_lim(qi_hi, q_offset, kv_len, causal_prefix_len) : 0;
+    const int k_lim_lo = act_lo ? dit_k_lim(qi_lo_init, q_offset, kv_len, causal_prefix_len) : 0;
+    const int k_lim_hi = act_hi ? dit_k_lim(qi_hi_init, q_offset, kv_len, causal_prefix_len) : 0;
     const int ld_row = lane & 15, ld_c8_hi = lane >> 4, kv_swz_mask = ld_row & 7;
 
     for (int t = 0; t < num_tiles; ++t) {
@@ -429,8 +432,10 @@ __global__ void gqa_sdpa_mma_bf16_kernel(
         const float m_hi_new = fmaxf(m_hi, dit_quad_max(row_max_hi));
         const float alpha_lo = (m_lo == -INFINITY) ? 0.0f : dit_ex2_approx(m_lo - m_lo_new);
         const float alpha_hi = (m_hi == -INFINITY) ? 0.0f : dit_ex2_approx(m_hi - m_hi_new);
-        const float m_lo_sub = (m_lo_new == -INFINITY) ? 0.0f : m_lo_new;
-        const float m_hi_sub = (m_hi_new == -INFINITY) ? 0.0f : m_hi_new;
+        m_lo = m_lo_new;
+        m_hi = m_hi_new;
+        const float m_lo_sub = (m_lo == -INFINITY) ? 0.0f : m_lo;
+        const float m_hi_sub = (m_hi == -INFINITY) ? 0.0f : m_hi;
 
         if (__any_sync(0xFFFFFFFFu, (alpha_lo != 1.0f) || (alpha_hi != 1.0f))) {
             #pragma unroll
@@ -467,7 +472,6 @@ __global__ void gqa_sdpa_mma_bf16_kernel(
         }
         l_lo = l_lo * alpha_lo + dit_quad_sum(p_sum_lo);
         l_hi = l_hi * alpha_hi + dit_quad_sum(p_sum_hi);
-        m_lo = m_lo_new; m_hi = m_hi_new;
 
         if (has_next) {
             if (vec8_ok) {
@@ -481,29 +485,37 @@ __global__ void gqa_sdpa_mma_bf16_kernel(
         }
     }
 
+    const int ep_lane = threadIdx.x & 31, ep_warp = threadIdx.x >> 5;
+    const int ep_gid = ep_lane >> 2, ep_tlg = ep_lane & 3;
+    const int ep_q0 = blockIdx.x * BLOCK_M, ep_q_h = blockIdx.y;
+    const int ep_warp_q_row = ep_warp * 16;
+    const int ep_qi_lo = ep_q0 + ep_warp_q_row + ep_gid, ep_qi_hi = ep_qi_lo + 8;
+    const bool ep_act_lo = (ep_qi_lo < q_len), ep_act_hi = (ep_qi_hi < q_len);
+    const int32_t ep_q_head_off = ep_q_h * HEAD_DIM;
+    const int64_t q_row_stride = static_cast<int64_t>(num_q_heads) * HEAD_DIM;
     const float inv_l_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
     const float inv_l_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
     if (out_aligned16) {
         if (num_tiles > 0) __syncthreads();
-        __nv_bfloat16* sh_out = sh_k + warp_q_row * HEAD_DIM;
+        __nv_bfloat16* sh_out = sh_k + ep_warp_q_row * HEAD_DIM;
         #pragma unroll
         for (int d = 0; d < D_TILES8; ++d) {
-            const int col = d * 8 + tlg * 2;
-            *reinterpret_cast<uint32_t*>(sh_out + gid * HEAD_DIM + col) =
+            const int col = d * 8 + ep_tlg * 2;
+            *reinterpret_cast<uint32_t*>(sh_out + ep_gid * HEAD_DIM + col) =
                 dit_pack_bf162(o_acc[d][0] * inv_l_lo, o_acc[d][1] * inv_l_lo);
-            *reinterpret_cast<uint32_t*>(sh_out + (gid + 8) * HEAD_DIM + col) =
+            *reinterpret_cast<uint32_t*>(sh_out + (ep_gid + 8) * HEAD_DIM + col) =
                 dit_pack_bf162(o_acc[d][2] * inv_l_hi, o_acc[d][3] * inv_l_hi);
         }
         __syncwarp();
         constexpr int D8 = HEAD_DIM / 8;
         constexpr int D8_SHIFT = (HEAD_DIM == 128) ? 4 : 3;
         #pragma unroll
-        for (int idx = lane; idx < 16 * D8; idx += 32) {
+        for (int idx = ep_lane; idx < 16 * D8; idx += 32) {
             const int rr = idx >> D8_SHIFT;
             const int c8 = idx & (D8 - 1);
-            const int qi = q0 + warp_q_row + rr;
+            const int qi = ep_q0 + ep_warp_q_row + rr;
             if (qi < q_len) {
-                const int64_t o_off = static_cast<int64_t>(qi) * q_row_stride + q_head_off + (c8 << 3);
+                const int64_t o_off = static_cast<int64_t>(qi) * q_row_stride + ep_q_head_off + (c8 << 3);
                 *reinterpret_cast<uint4*>(out + o_off) =
                     *reinterpret_cast<const uint4*>(sh_out + rr * HEAD_DIM + (c8 << 3));
             }
@@ -511,14 +523,14 @@ __global__ void gqa_sdpa_mma_bf16_kernel(
     } else {
         #pragma unroll
         for (int d = 0; d < D_TILES8; ++d) {
-            const int col = d * 8 + tlg * 2;
-            if (act_lo) {
-                const int64_t o_off = static_cast<int64_t>(qi_lo) * q_row_stride + q_head_off + col;
+            const int col = d * 8 + ep_tlg * 2;
+            if (ep_act_lo) {
+                const int64_t o_off = static_cast<int64_t>(ep_qi_lo) * q_row_stride + ep_q_head_off + col;
                 out[o_off + 0] = __float2bfloat16_rn(o_acc[d][0] * inv_l_lo);
                 out[o_off + 1] = __float2bfloat16_rn(o_acc[d][1] * inv_l_lo);
             }
-            if (act_hi) {
-                const int64_t o_off = static_cast<int64_t>(qi_hi) * q_row_stride + q_head_off + col;
+            if (ep_act_hi) {
+                const int64_t o_off = static_cast<int64_t>(ep_qi_hi) * q_row_stride + ep_q_head_off + col;
                 out[o_off + 0] = __float2bfloat16_rn(o_acc[d][2] * inv_l_hi);
                 out[o_off + 1] = __float2bfloat16_rn(o_acc[d][3] * inv_l_hi);
             }

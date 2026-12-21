@@ -431,15 +431,15 @@ __device__ __forceinline__ void es_dq8_half_mul24(
     frag1[1] = es_decode_mul24_2(w6, w7);
 }
 
+template <int BITS>
 __global__ __launch_bounds__(128)
 void exl3_mul24_reconstruct_f16_kernel(
     const uint32_t* __restrict__ B32,
     half* __restrict__ W_f16,
-    int32_t n_dim,
-    int32_t bits)
+    int32_t n_dim)
 {
     constexpr int NT_PER_BLK = 4;
-    const int tile_u32 = bits * 8;
+    constexpr int TILE_U32 = BITS * 8;
 
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -449,11 +449,12 @@ void exl3_mul24_reconstruct_f16_kernel(
     const int ntiles = n_dim >> 4;
 
     alignas(16) __shared__ half sh_w[16][72];
-    __shared__ uint32_t sh_tile[NT_PER_BLK][64];
+    __shared__ uint32_t sh_tile[NT_PER_BLK][TILE_U32];
 
     if (nt < ntiles) {
-        const uint32_t* tp = B32 + ((size_t)kt * ntiles + nt) * tile_u32;
-        for (int i = lane; i < tile_u32; i += 32) {
+        const uint32_t* tp = B32 + ((size_t)kt * ntiles + nt) * TILE_U32;
+        #pragma unroll
+        for (int i = lane; i < TILE_U32; i += 32) {
             sh_tile[warp_id][i] = __ldcs(tp + i);
         }
         __syncwarp();
@@ -462,13 +463,13 @@ void exl3_mul24_reconstruct_f16_kernel(
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int t_idx = (lane << 3) + j;
-            const int b1 = (t_idx + 257) * bits;
+            const int b1 = (t_idx + 257) * BITS;
             const int b0 = b1 - 16;
             const int i0 = b0 >> 5;
             const int i1 = (b1 - 1) >> 5;
             const int s0 = ((i1 + 1) << 5) - b1;
-            const uint32_t a = sh_tile[warp_id][i0 % tile_u32];
-            const uint32_t b = sh_tile[warp_id][i1 % tile_u32];
+            const uint32_t a = sh_tile[warp_id][i0 % TILE_U32];
+            const uint32_t b = sh_tile[warp_id][i1 % TILE_U32];
             w[j] = __funnelshift_r(b, a, s0) & 0xffffu;
         }
         half2 f00 = es_decode_mul24_2(w[0], w[1]);
@@ -564,8 +565,80 @@ static cudaError_t launch_exl3_mul24_reconstruct_f16(
     const int32_t ktiles = k_dim >> 4;
     const dim3 grid((unsigned)((ntiles + NT_PER_BLK - 1) / NT_PER_BLK), (unsigned)ktiles, 1u);
     const dim3 block(128u, 1u, 1u);
-    exl3_mul24_reconstruct_f16_kernel<<<grid, block, 0, stream>>>(trellis, w_f16, n_dim, bits);
-    return cudaGetLastError();
+    switch (bits) {
+        case 1:
+            exl3_mul24_reconstruct_f16_kernel<1><<<grid, block, 0, stream>>>(trellis, w_f16, n_dim);
+            return cudaGetLastError();
+        case 2:
+            exl3_mul24_reconstruct_f16_kernel<2><<<grid, block, 0, stream>>>(trellis, w_f16, n_dim);
+            return cudaGetLastError();
+        case 3:
+            exl3_mul24_reconstruct_f16_kernel<3><<<grid, block, 0, stream>>>(trellis, w_f16, n_dim);
+            return cudaGetLastError();
+        case 4:
+            exl3_mul24_reconstruct_f16_kernel<4><<<grid, block, 0, stream>>>(trellis, w_f16, n_dim);
+            return cudaGetLastError();
+        case 5:
+            exl3_mul24_reconstruct_f16_kernel<5><<<grid, block, 0, stream>>>(trellis, w_f16, n_dim);
+            return cudaGetLastError();
+        case 6:
+            exl3_mul24_reconstruct_f16_kernel<6><<<grid, block, 0, stream>>>(trellis, w_f16, n_dim);
+            return cudaGetLastError();
+        case 7:
+            exl3_mul24_reconstruct_f16_kernel<7><<<grid, block, 0, stream>>>(trellis, w_f16, n_dim);
+            return cudaGetLastError();
+        case 8:
+            exl3_mul24_reconstruct_f16_kernel<8><<<grid, block, 0, stream>>>(trellis, w_f16, n_dim);
+            return cudaGetLastError();
+        default:
+            return cudaErrorInvalidValue;
+    }
+}
+
+static cublasStatus_t run_exl3_f16_cublas_gemm(
+    cublasHandle_t cublas_h,
+    const half* w_f16,
+    const half* x_mat,
+    half* y,
+    int32_t rows,
+    int32_t k_dim,
+    int32_t n_dim)
+{
+    static std::atomic<int> prefill_f32_acc_env{-1};
+    int prefill_f32_acc = prefill_f32_acc_env.load(std::memory_order_acquire);
+    if (prefill_f32_acc < 0) {
+        const char* env = getenv("EXL3_PREFILL_F32_ACC");
+        prefill_f32_acc = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
+        prefill_f32_acc_env.store(prefill_f32_acc, std::memory_order_release);
+    }
+    if (prefill_f32_acc) {
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        return cublasGemmEx(
+            cublas_h,
+            CUBLAS_OP_N, CUBLAS_OP_N,
+            n_dim, rows, k_dim,
+            &alpha,
+            w_f16, CUDA_R_16F, n_dim,
+            x_mat, CUDA_R_16F, k_dim,
+            &beta,
+            y, CUDA_R_16F, n_dim,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    const __half h_one = __float2half(1.0f);
+    const __half h_zero = __float2half(0.0f);
+    return cublasGemmEx(
+        cublas_h,
+        CUBLAS_OP_N, CUBLAS_OP_N,
+        n_dim, rows, k_dim,
+        &h_one,
+        w_f16, CUDA_R_16F, n_dim,
+        x_mat, CUDA_R_16F, k_dim,
+        &h_zero,
+        y, CUDA_R_16F, n_dim,
+        CUBLAS_COMPUTE_16F,
+        CUBLAS_GEMM_DEFAULT_TENSOR_OP);
 }
 
 static cudaError_t launch_exl3_mul24_half_reconstruct_f16(
@@ -692,19 +765,8 @@ es_status_t es_gemv_exl3_had(
                 return ES_ERR_CUDA;
             }
         }
-        const float alpha = 1.0f;
-        const float beta = 0.0f;
-        cublasStatus_t cst = cublasGemmEx(
-            cublas_h,
-            CUBLAS_OP_N, CUBLAS_OP_N,
-            n_dim, rows, k_dim,
-            &alpha,
-            w_f16, CUDA_R_16F, n_dim,
-            x_mat, CUDA_R_16F, k_dim,
-            &beta,
-            y, CUDA_R_16F, n_dim,
-            CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        cublasStatus_t cst = run_exl3_f16_cublas_gemm(
+            cublas_h, w_f16, x_mat, (half*)y, rows, k_dim, n_dim);
         if (cst != CUBLAS_STATUS_SUCCESS) return ES_ERR_CUDA;
 
         if (svh) {
@@ -1073,43 +1135,8 @@ es_status_t es_gemv_exl3_had(
                 (const uint32_t*)trellis, w_f16, n_dim, bits_per_weight, codebook_id);
             if (rerr != cudaSuccess) return ES_ERR_CUDA;
 
-            static std::atomic<int> prefill_f32_acc_env{-1};
-            int prefill_f32_acc = prefill_f32_acc_env.load(std::memory_order_acquire);
-            if (prefill_f32_acc < 0) {
-                const char* env = getenv("EXL3_PREFILL_F32_ACC");
-                prefill_f32_acc = (env && env[0] == '0' && env[1] == '\0') ? 0 : 1;
-                prefill_f32_acc_env.store(prefill_f32_acc, std::memory_order_release);
-            }
-            cublasStatus_t cst;
-            if (prefill_f32_acc) {
-                const float alpha = 1.0f;
-                const float beta = 0.0f;
-                cst = cublasGemmEx(
-                    cublas_h,
-                    CUBLAS_OP_N, CUBLAS_OP_N,
-                    n_dim, rows, k_dim,
-                    &alpha,
-                    w_f16, CUDA_R_16F, n_dim,
-                    x_mat, CUDA_R_16F, k_dim,
-                    &beta,
-                    y, CUDA_R_16F, n_dim,
-                    CUBLAS_COMPUTE_32F,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            } else {
-                const __half h_one = __float2half(1.0f);
-                const __half h_zero = __float2half(0.0f);
-                cst = cublasGemmEx(
-                    cublas_h,
-                    CUBLAS_OP_N, CUBLAS_OP_N,
-                    n_dim, rows, k_dim,
-                    &h_one,
-                    w_f16, CUDA_R_16F, n_dim,
-                    x_mat, CUDA_R_16F, k_dim,
-                    &h_zero,
-                    y, CUDA_R_16F, n_dim,
-                    CUBLAS_COMPUTE_16F,
-                    CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            }
+            cublasStatus_t cst = run_exl3_f16_cublas_gemm(
+                cublas_h, w_f16, x_mat, (half*)y, rows, k_dim, n_dim);
             if (cst == CUBLAS_STATUS_SUCCESS) {
                 used_cublas = true;
             }
@@ -1235,19 +1262,8 @@ es_status_t es_gemv_exl3_had_f16_scratch(
     cublasHandle_t cublas_h = es_internal::get_es_cublas_handle(cu_stream);
     bool used_cublas = false;
     if (cublas_h) {
-        const float alpha = 1.0f;
-        const float beta = 0.0f;
-        cublasStatus_t cst = cublasGemmEx(
-            cublas_h,
-            CUBLAS_OP_N, CUBLAS_OP_N,
-            n_dim, rows, k_dim,
-            &alpha,
-            w_f16, CUDA_R_16F, n_dim,
-            x_mat, CUDA_R_16F, k_dim,
-            &beta,
-            y, CUDA_R_16F, n_dim,
-            CUBLAS_COMPUTE_32F,
-            CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        cublasStatus_t cst = run_exl3_f16_cublas_gemm(
+            cublas_h, w_f16, x_mat, (half*)y, rows, k_dim, n_dim);
         if (cst == CUBLAS_STATUS_SUCCESS) {
             used_cublas = true;
         }

@@ -11562,6 +11562,9 @@ function imgStudioResetAiEditChat() {
 const IMG_STUDIO_AGENT_MAX_REFS = 8;
 const imgStudioAgentState = {
     sessionId: '',
+    originalGoal: '',
+    chatHistory: [],
+    turnTextBuf: new Map(),
     running: false,
     runSeq: 0,
     maxTurns: 12,
@@ -11573,6 +11576,63 @@ const imgStudioAgentState = {
     pendingAskEl: null,
     activeAbort: null,
 };
+const IMG_STUDIO_AGENT_CTX_KEY = 'esv_img_agent_ctx_v1';
+function imgStudioAgentSaveCtx() {
+    try {
+        if (typeof window === 'undefined' || !window.sessionStorage)
+            return;
+        const goal = String(imgStudioAgentState.originalGoal || '').trim().slice(0, 2000);
+        const hist = Array.isArray(imgStudioAgentState.chatHistory)
+            ? imgStudioAgentState.chatHistory.slice(-20).map((m) => ({
+                role: (m && m.role === 'assistant') ? 'assistant' : 'user',
+                content: String(m && m.content ? m.content : '').trim().slice(0, 2000),
+            })).filter((m) => m.content.length > 0)
+            : [];
+        if (!goal && hist.length === 0) {
+            window.sessionStorage.removeItem(IMG_STUDIO_AGENT_CTX_KEY);
+            return;
+        }
+        window.sessionStorage.setItem(IMG_STUDIO_AGENT_CTX_KEY, JSON.stringify({
+            originalGoal: goal,
+            chatHistory: hist,
+        }));
+    }
+    catch (_e) { }
+}
+function imgStudioAgentLoadCtx() {
+    try {
+        if (typeof window === 'undefined' || !window.sessionStorage)
+            return;
+        if (Array.isArray(imgStudioAgentState.chatHistory) && imgStudioAgentState.chatHistory.length > 0)
+            return;
+        const raw = window.sessionStorage.getItem(IMG_STUDIO_AGENT_CTX_KEY);
+        if (!raw)
+            return;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object')
+            return;
+        if (!imgStudioAgentState.originalGoal && typeof parsed.originalGoal === 'string')
+            imgStudioAgentState.originalGoal = parsed.originalGoal.trim().slice(0, 2000);
+        if (Array.isArray(parsed.chatHistory)) {
+            imgStudioAgentState.chatHistory = parsed.chatHistory.slice(-20).map((m) => ({
+                role: (m && m.role === 'assistant') ? 'assistant' : 'user',
+                content: String(m && m.content ? m.content : '').trim().slice(0, 2000),
+            })).filter((m) => m.content.length > 0);
+        }
+    }
+    catch (_e) { }
+}
+function imgStudioAgentRecordHistory(role, text) {
+    const clean = String(text || '').trim().slice(0, 2000);
+    if (!clean)
+        return;
+    if (!Array.isArray(imgStudioAgentState.chatHistory))
+        imgStudioAgentState.chatHistory = [];
+    imgStudioAgentState.chatHistory.push({ role: String(role || 'user'), content: clean });
+    if (imgStudioAgentState.chatHistory.length > 20)
+        imgStudioAgentState.chatHistory = imgStudioAgentState.chatHistory.slice(-20);
+    imgStudioAgentSaveCtx();
+}
 function imgStudioAgentDataUri(raw) {
     return imgStudioSafeDataUrl(raw);
 }
@@ -11754,6 +11814,14 @@ function imgStudioAgentClearLocalUi(resetSession) {
         stagedList.innerHTML = '';
     if (resetSession) {
         imgStudioAgentState.sessionId = '';
+        imgStudioAgentState.originalGoal = '';
+        imgStudioAgentState.chatHistory = [];
+        imgStudioAgentState.turnTextBuf.clear();
+        try {
+            if (typeof window !== 'undefined' && window.sessionStorage)
+                window.sessionStorage.removeItem(IMG_STUDIO_AGENT_CTX_KEY);
+        }
+        catch (_e) { }
         imgStudioAgentState.attachments = [];
         imgStudioAgentRenderAttachments();
         const logEl = document.getElementById('img_agent_chat_log');
@@ -12044,6 +12112,7 @@ function imgStudioAgentAddStagedCard(ev) {
         width: Number(ev.width) || 0,
         height: Number(ev.height) || 0,
         thumb_b64: ev.thumb_b64 ? String(ev.thumb_b64) : '',
+        png_b64: (ev && typeof ev.png_b64 === 'string') ? ev.png_b64 : '',
     };
     const isInspectOnly = meta.kind === 'mask' || meta.kind === 'preview';
     if (isInspectOnly) {
@@ -12385,6 +12454,29 @@ async function imgStudioAgentCommit(action, layerId, meta) {
     const reqSessionId = imgStudioAgentState.sessionId;
     const reqSeq = imgStudioAgentState.runSeq;
     try {
+        if (action === 'accept' && meta && meta.png_b64) {
+            const added = await imgStudioAgentAddAcceptedLayer(meta, meta.png_b64, reqSessionId, reqSeq);
+            if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq) {
+                return false;
+            }
+            imgStudioAgentRemoveStagedCard(layerId);
+            imgStudioAgentSetStatus('accepted ' + String(layerId), false);
+            return added !== null || (meta && (meta.kind === 'mask' || meta.kind === 'preview'));
+        }
+        if (action === 'reject') {
+            imgStudioAgentRemoveStagedCard(layerId);
+            imgStudioAgentSetStatus('rejected ' + String(layerId), false);
+            return true;
+        }
+        if (action === 'revert') {
+            imgStudioAgentState.staged = [];
+            const list = document.getElementById('img_agent_staged_list');
+            if (list)
+                list.innerHTML = '';
+            imgStudioAgentSetStatus('reverted staged layers', false);
+            imgStudioAgentSyncBadge();
+            return true;
+        }
         const body = {
             session_id: reqSessionId,
             action: String(action),
@@ -12405,20 +12497,6 @@ async function imgStudioAgentCommit(action, layerId, meta) {
             imgStudioAgentRemoveStagedCard(layerId);
             imgStudioAgentSetStatus('accepted ' + String(layerId), false);
             return added !== null || (meta && (meta.kind === 'mask' || meta.kind === 'preview'));
-        }
-        else if (action === 'reject') {
-            imgStudioAgentRemoveStagedCard(layerId);
-            imgStudioAgentSetStatus('rejected ' + String(layerId), false);
-            return true;
-        }
-        else if (action === 'revert') {
-            imgStudioAgentState.staged = [];
-            const list = document.getElementById('img_agent_staged_list');
-            if (list)
-                list.innerHTML = '';
-            imgStudioAgentSetStatus('reverted staged layers', false);
-            imgStudioAgentSyncBadge();
-            return true;
         }
         return true;
     }
@@ -12640,6 +12718,8 @@ function imgStudioAgentHandleEvent(eventName, payload) {
         const body = imgStudioAgentGetOrCreateAssistantMsg(ev.turn);
         if (body && typeof ev.delta === 'string') {
             body.textContent += ev.delta;
+            const tKey = (ev.turn !== undefined && ev.turn !== null) ? ev.turn : 0;
+            imgStudioAgentState.turnTextBuf.set(tKey, (imgStudioAgentState.turnTextBuf.get(tKey) || '') + ev.delta);
             imgStudioAgentScrollLog();
         }
     }
@@ -12656,10 +12736,20 @@ function imgStudioAgentHandleEvent(eventName, payload) {
         imgStudioAgentAddStagedCard(ev);
     }
     else if (eventName === 'ask_user') {
+        imgStudioAgentState.turnTextBuf.forEach((txt) => {
+            if (typeof txt === 'string' && txt.trim())
+                imgStudioAgentRecordHistory('assistant', txt);
+        });
+        imgStudioAgentState.turnTextBuf.clear();
         imgStudioAgentSetStatus('Waiting for your reply…', false);
         imgStudioAgentRenderAskUser(ev);
     }
     else if (eventName === 'done') {
+        imgStudioAgentState.turnTextBuf.forEach((txt) => {
+            if (typeof txt === 'string' && txt.trim())
+                imgStudioAgentRecordHistory('assistant', txt);
+        });
+        imgStudioAgentState.turnTextBuf.clear();
         imgStudioAgentClearToolTimers();
         if (ev.session_id)
             imgStudioAgentState.sessionId = String(ev.session_id);
@@ -12776,6 +12866,7 @@ async function imgStudioAgentRun(opts) {
     imgStudioAgentClearToolTimers();
     imgStudioAgentState.turnMsgEls.clear();
     imgStudioAgentState.turnThinkEls.clear();
+    imgStudioAgentState.turnTextBuf.clear();
     imgStudioAgentShowPanel(true);
     imgStudioAgentSyncBadge();
     const pendingAttachments = (!o.skipAttachments && Array.isArray(imgStudioAgentState.attachments))
@@ -12807,6 +12898,14 @@ async function imgStudioAgentRun(opts) {
     const info = typeof imgStudioActiveModelInfo === 'function' ? imgStudioActiveModelInfo() : { name: '' };
     const hasMask = typeof imgStudioMaskHasContent === 'function' ? imgStudioMaskHasContent() : false;
     const isFollowUp = !!userReply || (!!imgStudioAgentState.sessionId && !o.forceNewSession);
+    const priorHistory = Array.isArray(imgStudioAgentState.chatHistory)
+        ? imgStudioAgentState.chatHistory.slice(-20)
+        : [];
+    if (!imgStudioAgentState.originalGoal && !userReply && instruction) {
+        imgStudioAgentState.originalGoal = String(instruction).trim().slice(0, 2000);
+        imgStudioAgentSaveCtx();
+    }
+    imgStudioAgentRecordHistory('user', userReply || instruction);
     const body = isFollowUp
         ? {
             session_id: imgStudioAgentState.sessionId,
@@ -12828,6 +12927,10 @@ async function imgStudioAgentRun(opts) {
             reasoning_effort: reasoningEffort,
             max_turns: 12,
         };
+    if (imgStudioAgentState.originalGoal)
+        body.original_goal = imgStudioAgentState.originalGoal;
+    if (priorHistory.length > 0)
+        body.chat_history = priorHistory;
     if (referenceImagesPayload.length > 0)
         body.reference_images = referenceImagesPayload;
     try {
@@ -15923,6 +16026,7 @@ function wireImageStudio() {
     const canvas = document.getElementById('img_canvas');
     if (!canvas)
         return;
+    imgStudioAgentLoadCtx();
     const ctx = canvas.getContext('2d');
     if (ctx) {
         ctx.fillStyle = '#ffffff';
