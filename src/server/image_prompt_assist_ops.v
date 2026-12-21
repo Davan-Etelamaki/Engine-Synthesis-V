@@ -57,6 +57,7 @@ const prompt_assist_editor_op_allowlist = [
 	'draw.heal',
 	'draw.dodge_burn',
 	'draw.text',
+	'svg',
 ]
 
 struct PromptAssistEditorOp {
@@ -221,6 +222,13 @@ fn sanitize_editor_op_value(op_name string, key string, val json2.Any, depth int
 		if kl == 'd' {
 			return jstr(sanitize_prompt_assist_path_d(val))
 		}
+		if op_name == 'svg' && kl in ['svg', 'svg_markup'] {
+			san_svg := sanitize_prompt_assist_svg(val) or {
+				eprintln('[prompt-assist] editor_op_svg_rejected err=${sanitize_diag_snippet(err.msg())}')
+				return none
+			}
+			return jstr(san_svg)
+		}
 		return jstr(utf8_truncate_bytes(val.trim_space(), 256))
 	}
 	if val is []json2.Any {
@@ -286,11 +294,22 @@ fn parse_raw_editor_ops(raw json2.Any) []PromptAssistEditorOp {
 			}
 		}
 		mut args_pairs := []string{}
+		mut svg_ok := false
+		mut svg_failed := false
 		if av := im['args'] {
 			if av is map[string]json2.Any {
 				for ak, aval in av.as_map() {
 					ck := sanitize_editor_op_key(ak)
 					if ck.len == 0 {
+						continue
+					}
+					if op_name == 'svg' && ck.to_lower() in ['svg', 'svg_markup'] {
+						if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
+							args_pairs << '${jstr(ck)}:${enc}'
+							svg_ok = true
+						} else {
+							svg_failed = true
+						}
 						continue
 					}
 					if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
@@ -307,10 +326,23 @@ fn parse_raw_editor_ops(raw json2.Any) []PromptAssistEditorOp {
 				if ck.len == 0 {
 					continue
 				}
+				if op_name == 'svg' && ck.to_lower() in ['svg', 'svg_markup'] {
+					if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
+						args_pairs << '${jstr(ck)}:${enc}'
+						svg_ok = true
+					} else {
+						svg_failed = true
+					}
+					continue
+				}
 				if enc := sanitize_editor_op_value(op_name, ck, aval, 1) {
 					args_pairs << '${jstr(ck)}:${enc}'
 				}
 			}
+		}
+		if op_name == 'svg' && (svg_failed || !svg_ok) {
+			eprintln('[prompt-assist] editor_op_dropped reason=invalid_svg op=svg')
+			continue
 		}
 		out << PromptAssistEditorOp{
 			op:        op_name
@@ -338,6 +370,15 @@ fn format_editor_ops_json(ops []PromptAssistEditorOp) string {
 		items << '{"op":${jstr(op.op)}${tgt},"args":${op.args_json}}'
 	}
 	return items.join(',')
+}
+
+fn editor_ops_has_sel(ops []PromptAssistEditorOp) bool {
+	for eo in ops {
+		if eo.op.starts_with('sel.') {
+			return true
+		}
+	}
+	return false
 }
 
 fn format_bbox_short(any json2.Any, cw int, ch int) string {
@@ -505,15 +546,43 @@ fn unwrap_json_envelope(raw string) string {
 	return ''
 }
 
+fn validate_prompt_assist_path(raw_path string) !string {
+	mut path := raw_path
+	if hash_idx := path.index('#') {
+		path = path[..hash_idx]
+	}
+	if path.len == 0 || path == '/' {
+		return '/v1/chat/completions'
+	}
+	if !path.starts_with('/') {
+		path = '/' + path
+	}
+	if path.contains('\\') || has_unsafe_header_or_uri_bytes(path) {
+		return error('prompt-assist URL path contains invalid characters')
+	}
+	path_only := path.all_before('?')
+	lower_path := path_only.to_lower()
+	if lower_path.contains('%2e%2e') || lower_path.contains('%2f') || lower_path.contains('%5c')
+		|| lower_path.contains('%2e.') || lower_path.contains('.%2e') {
+		return error('prompt-assist URL path must not contain percent-encoded traversal or separator sequences')
+	}
+	for seg in path_only.split('/') {
+		if seg == '..' {
+			return error('prompt-assist URL path must not contain .. traversal segments')
+		}
+	}
+	return path
+}
+
 fn prompt_assist_editor_ops_rules() string {
 	return 'TOOL DECISION RULE (MANDATORY): Even when the user does not mention editing tools, whenever the request involves color/tone/lighting grading (levels, curves, white_balance, balance, hsl, shadow_highlight, colorize, gradient_map, quantize, desaturate, auto_balance), filters/styles (sharpen, blur, vignette, grain, pixelate, drop_shadow, outer_glow, stroke), subject/background cutout (sel.subject, sel.wand, sel.color_range, sel.modify), geometry/warp (crop, basic, perspective, liquify), or paint/retouch/text (fill, gradient, stroke, clone, heal, dodge_burn, text): YOU MUST populate "editor_ops":[...] using exact op names from the catalog! If the entire request can be fulfilled deterministically with editor_ops (no new objects/faces/scenes need to be generated), SET "skip_diffusion":true and "edit_mode":"composite" so the GPU pixel engine executes it cleanly in milliseconds and you inspect the result on the next review pass. Only use diffusion ("skip_diffusion":false) when generating/redrawing visual content; on hybrid edits (partly generative + partly lighting/color/text/compositing), pair "editor_ops" with diffusion ("regions"/"mask_shapes" + "suggested_controlnet") in the same turn or as a follow-up step. Always inspect "LIVE LAYER STACK:" above and target existing layer IDs (L0, L1, ...) directly via stack.update/stack.delete/stack.reorder/tone.*/fx.*/style.set instead of recreating layers. ' +
 		'STATEFUL EDITOR OPS ("editor_ops", max 16/turn, target=L0..Ln or "\$last", all coords normalized [0..1]; top-level fields: op, target, mode/kind/action/type, color, color2, points, strokes, stops, curve_r, curve_g, curve_b, mask_b_b64, invert, contiguous, use_selection; numeric scalars go in "params" or top-level; colors are [r,g,b,a] 0..255 or "#RRGGBB"; set "skip_diffusion":true for deterministic editor turns reviewed on the next pass): ' +
 		'stack.create{kind,name,opac,blend,ref}, stack.update{opac,blend,vis,name}, stack.delete, stack.reorder{to_index}, stack.duplicate, stack.merge{with}, stack.clip_mask{on}, stack.mask_attach{invert,feather}; ' +
-		'sel.shape(mode=rect|ellipse|lasso,params:{x,y,w,h|cx,cy,rx,ry,feather},points:[x,y,...]), sel.wand(params:{x,y,tolerance},contiguous), sel.color_range(color,invert,params:{tolerance,fuzziness}), sel.subject(params:{tolerance,feather}), sel.modify(mode=all|none|clear|invert|grow|shrink|feather|border,params:{radius}), sel.bool(mode=union|subtract|intersect,mask_b_b64); ' +
+		'sel.shape(mode=rect|ellipse|lasso,params:{x,y,w,h|cx,cy,rx,ry,feather},points:[x,y,...]) (use sel.shape mode="lasso" for stateful selection-driven inpaint or mask_shapes type="polygon" for direct mask polygons), sel.wand(params:{x,y,tolerance},contiguous), sel.color_range(color,invert,params:{tolerance,fuzziness}), sel.subject(params:{tolerance,feather}), sel.modify(mode=all|none|clear|invert|grow|shrink|feather|border,params:{radius}), sel.bool(mode=union|subtract|intersect,mask_b_b64); ' +
 		'tone.levels(params:{in_black,in_white,gamma,out_black,out_white}), tone.curves(points,curve_r,curve_g,curve_b), tone.balance(params:{exposure,brightness,contrast,shadows_r,shadows_g,shadows_b,midtones_r,midtones_g,midtones_b,highlights_r,highlights_g,highlights_b}), tone.white_balance(params:{temp,tint}), tone.hsl(params:{vibrance,saturation,hue,lightness}), tone.shadow_highlight(params:{shadows,highlights}), tone.colorize(params:{hue,saturation,lightness}), tone.gradient_map(color,color2,stops), tone.quantize(params:{levels}), tone.desaturate(mode=luma|average|lightness), tone.auto_balance(); ' +
 		'fx.sharpen(params:{radius,amount,threshold}), fx.blur(mode=gaussian|motion|surface,params:{radius,threshold,angle_deg}), fx.vignette(params:{amount,midpoint,feather},color2), fx.grain(params:{amount,monochrome,seed}), fx.pixelate(params:{cell_size}); ' +
 		'style.set(mode=drop_shadow|outer_glow|stroke,color,params:{offset_x,offset_y,radius,opacity}); ' +
 		'xform.crop(params:{x,y,w,h}), xform.basic(params:{scale_x,scale_y,rotate_deg,flip_h,flip_v,tx,ty,offset_x,offset_y,skew_x,skew_y}), xform.perspective(points:[x0,y0,x1,y1,x2,y2,x3,y3]), xform.liquify(mode=push|bloat|pinch|swirl,params:{cx,cy,dx,dy,radius,strength},strokes); ' +
 		'draw.fill(mode=solid|flood,color,contiguous,params:{opacity,x,y,tolerance}), draw.gradient(mode=linear|radial|conic,color,color2,params:{x0,y0,x1,y1,opacity}), draw.stroke(mode=brush|eraser,color,points,params:{opacity,radius,hardness}), draw.clone(points,params:{src_x,src_y,opacity,radius,hardness}), draw.heal(points,params:{src_x,src_y,opacity,radius,hardness}), draw.dodge_burn(mode=dodge|burn,points,params:{exposure,strength,radius,hardness,range}), draw.text(text,color,params:{x,y,font_size}). ' +
-		'EXAMPLES: {"editor_ops":[{"op":"sel.subject","kind":"foreground"},{"op":"stack.mask_attach","target":"L0","source":"from_selection"},{"op":"tone.white_balance","target":"L0","temp":0.25,"tint":0.05},{"op":"fx.vignette","target":"L0","amount":0.35},{"op":"style.set","target":"L0","mode":"drop_shadow","offset_x":8,"offset_y":10,"radius":14}],"skip_diffusion":true} | {"editor_ops":[{"op":"xform.crop","x":0.05,"y":0.05,"w":0.9,"h":0.9},{"op":"fx.sharpen","target":"L0","amount":1.4,"radius":1.5},{"op":"draw.text","text":"TITLE","x":0.1,"y":0.08,"color":"#ffffff","font_size":48}],"skip_diffusion":true}. '
+		'EXAMPLES: {"editor_ops":[{"op":"sel.subject","kind":"foreground"},{"op":"stack.mask_attach","target":"L0","source":"from_selection"},{"op":"tone.white_balance","target":"L0","temp":0.25,"tint":0.05},{"op":"fx.vignette","target":"L0","amount":0.35},{"op":"style.set","target":"L0","mode":"drop_shadow","offset_x":8,"offset_y":10,"radius":14}],"skip_diffusion":true} | {"editor_ops":[{"op":"xform.crop","x":0.05,"y":0.05,"w":0.9,"h":0.9},{"op":"fx.sharpen","target":"L0","amount":1.4,"radius":1.5},{"op":"draw.text","text":"TITLE","x":0.1,"y":0.08,"color":"#ffffff","font_size":48}],"skip_diffusion":true} | {"edit_mode":"composite","editor_ops":[{"op":"tone.desaturate","target":"L0","mode":"luma"},{"op":"tone.levels","target":"L0","in_black":0.12,"in_white":0.82,"gamma":1.0},{"op":"fx.sharpen","target":"L0","amount":1.2,"radius":1.0}],"skip_diffusion":true} | {"edit_mode":"composite","editor_ops":[{"op":"xform.liquify","target":"L0","mode":"pinch","cx":0.5,"cy":0.22,"radius":120,"strength":0.35},{"op":"xform.liquify","target":"L0","mode":"push","cx":0.5,"cy":0.34,"dx":0.0,"dy":-0.04,"radius":80,"strength":0.5}],"skip_diffusion":true}. '
 }

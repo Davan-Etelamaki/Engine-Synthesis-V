@@ -410,12 +410,21 @@ fn test_editor_ops_protocol_layer_stack_and_30_blend_modes() {
 
 	// 2. Every single allowlisted op across all 7 families parses cleanly; unknown ops rejected.
 	for op_name in prompt_assist_editor_op_allowlist {
-		raw_op := json2.decode[json2.Any]('[{"op":"${op_name}","target":"\$last","args":{"x":0.5,"y":0.5,"color":"#ff8800","blend":"soft_light"}}]') or {
+		args_json := if op_name == 'svg' {
+			'{"svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\"></svg>","x":0.5,"y":0.5,"color":"#ff8800","blend":"soft_light"}'
+		} else {
+			'{"x":0.5,"y":0.5,"color":"#ff8800","blend":"soft_light"}'
+		}
+		raw_op := json2.decode[json2.Any]('[{"op":"${op_name}","target":"\$last","args":${args_json}}]') or {
 			panic(err)
 		}
 		parsed := parse_raw_editor_ops(raw_op)
 		assert parsed.len == 1 && parsed[0].op == op_name && parsed[0].target == '\$last'
 	}
+	bare_svg_ops := parse_raw_editor_ops(json2.decode[json2.Any]('[{"op":"svg"}]') or {
+		panic(err)
+	})
+	assert bare_svg_ops.len == 0
 	bad_ops := parse_raw_editor_ops(json2.decode[json2.Any]('[{"op":"shell.exec","args":{"cmd":"rm"}},{"op":"tone.levels","target":"l2","args":{"gamma":99.0,"in_black":-1.0,"in_white":2.0,"color":"url(http://bad)"}},{"op":"draw.fill","target":"evil_id","args":{"color":"#00ff00","opacity":5.0}}]') or {
 		panic(err)
 	})

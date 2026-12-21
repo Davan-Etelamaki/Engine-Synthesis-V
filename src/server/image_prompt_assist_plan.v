@@ -27,6 +27,7 @@ struct PromptAssistModelContext {
 	valid_schedulers       []string
 	supports_clip_skip     bool
 	has_mask               bool
+	auto_mask_active       bool
 	compatible_controlnets []string
 	compatible_loras       []string
 	ready_preprocessors    []string
@@ -341,9 +342,21 @@ struct PlanEditRawInput {
 	raw_mask_params   PlanEditRawMaskParams
 	raw_controlnets   []PlanEditRawCnUnit
 	raw_loras         []PlanEditRawLora
-	regions           []PromptAssistRegion
-	has_mask_shapes   bool
-	has_composite_ops bool
+	regions            []PromptAssistRegion
+	has_mask_shapes    bool
+	has_composite_ops  bool
+	has_editor_ops     bool
+	has_sel_editor_ops bool
+}
+
+fn workflow_plan_has_unfinished(steps []PromptAssistWorkflowStep) bool {
+	for st in steps {
+		s := st.status.trim_space().to_lower()
+		if s == 'pending' || s == 'active' {
+			return true
+		}
+	}
+	return false
 }
 
 struct PlanEditNormalized {
@@ -843,7 +856,7 @@ fn prompt_assist_edit_rules(ctx PromptAssistModelContext, is_review bool, rev Pr
 	sb.write_string('CRITICAL PROMPT RULES (ALL architectures: sd15, sdxl, qwen_image_21, flux1, sd35): NEVER parrot or copy the user instruction verbatim, and NEVER put meta-jargon ("ref_1", "cut out from", "from the reference", "edit the image", "replace X with Y") inside "prompt". ALWAYS visually inspect the attached image(s) and write a rich, concrete visual description of the desired final scene. ')
 	sb.write_string('Preserve every detail of the original image AND original prompt that was not requested to change. ')
 	sb.write_string('If "Latest user correction:" is present, explicitly prioritize it over earlier plans; respect "Conversation history:" when planning or reviewing the next edit pass. ')
-	sb.write_string('Active target: model="${ctx.model_name}", arch="${ctx.arch}", is_distilled=${ctx.is_distilled}, has_mask=${ctx.has_mask}, supports_clip_skip=${ctx.supports_clip_skip}. ')
+	sb.write_string('Active target: model="${ctx.model_name}", arch="${ctx.arch}", is_distilled=${ctx.is_distilled}, has_mask=${ctx.has_mask}, auto_mask_active=${ctx.auto_mask_active}, supports_clip_skip=${ctx.supports_clip_skip}. ')
 	sb.write_string('Recommended defaults: steps=${ctx.steps}, cfg_scale=${ctx.cfg_scale:.2f}, sampler="${ctx.sampler}", scheduler="${ctx.scheduler}", valid_schedulers=[${sched_list}]. ')
 	sb.write_string('Compatible ControlNets: [${cn_list}]. Compatible LoRAs: [${lora_list}]. ')
 	sb.write_string('Ready preprocessors: [${ready_list}]. ')
@@ -857,6 +870,7 @@ fn prompt_assist_edit_rules(ctx PromptAssistModelContext, is_review bool, rev Pr
 	sb.write_string('Actively match installed ControlNets (openpose, depth, normal, softedge, lineart, canny, seg, tile, inpaint, Qwen Union + best ready preprocessor); omit ControlNet only for pure object removals or drastic silhouette changes where old edges cause ghosting. ')
 	sb.write_string('Qwen-Image-2.1-Fun-Controlnet-Union is an all-in-one multi-mode Union ControlNet — actively select it with the best matching ready preprocessor (softedge, lineart, canny, depth, normal, tile, scribble, mlsd) whenever guiding structure, pose, geometry, layout, lighting, or detail. ')
 	sb.write_string('Manual mask (has_mask=true) -> "edit_mode":"inpaint", omit "regions"/"mask_shapes" (existing active mask is preserved untouched). ')
+	sb.write_string('MULTI-PASS SKETCH & PART RULES: (a) Cleanup first: when asked to clean up or refine rough lineart/sketches, Step 1 MUST be deterministic ("edit_mode":"composite","skip_diffusion":true) using editor_ops (tone.desaturate+tone.levels+fx.sharpen; draw.stroke(mode:"eraser")/draw.heal to clean unwanted or heavy strokes). (b) Geometry, proportions & symmetry before rendering: execute any requested proportion, alignment, or symmetry edits deterministically first ("edit_mode":"composite","skip_diffusion":true) using xform.liquify (mode:"pinch"/"push" with cx,cy,dx,dy,radius,strength), draw.clone or xform.basic(flip_h) for mirrored symmetry, sel.shape+xform.basic, or xform.perspective; add missing details with a tight localized "inpaint" mask rather than full-canvas img2img. (c) Regional multi-pass rendering: decompose multi-part subjects into sequential narrow "inpaint" passes using tight mask_shapes (polygon/ellipse) or sel.shape(mode="lasso"), NOT one full-canvas img2img pass. (d) Foreground-preserving background: run a final "inpaint" pass using sel.subject (+ optional sel.modify grow/feather) with invert_mask:true, inpaint_fill:"latent_noise", inpaint_full_res:false. (e) SVG/vector output: when the user asks for SVG/vector output or to convert/redraw an image as SVG, emit a deterministic "edit_mode":"composite","skip_diffusion":true step with a "kind":"svg" layer in composite_ops (or editor_ops op:"svg" with full <svg xmlns="http://www.w3.org/2000/svg" ...>...</svg>) instead of substituting a raster line-art filter. ')
 	sb.write_string('(2) Multi-ControlNet ("suggested_controlnets", up to 2 compatible CNs; echoed in "suggested_controlnet" as first unit): {"model":"<exact CN>","preprocessor":"<ready preprocessor>","weight":0.55,"guidance_start":0.0,"guidance_end":0.80,"control_mode":"balanced|prompt|controlnet","source":"original|latest|<ref_name>"}. Use "source":"original" (default), "latest", or a saved named reference to lock pose/edges. ')
 	sb.write_string('Extra references ("ref_1",...) & Photoshop layer stack ("save_references","base_image","composite_ops"/"layers", max 12; top-level "mask_shapes"): isolate ONLY the needed element via "kind":"ref", tight "src_region", contour "mask_shapes", "cutout_bg":true, "dst_region", 2D "transform", color-matching "adjust", "blend_mode" (16 Photoshop modes), and describe its visual appearance (never "ref_1") in "prompt". ALL coords (top-level "mask_shapes", per-layer "op.mask_shapes" on "kind":"ref" ops, "src_region", "dst_region", and "regions") MUST ALWAYS be full-image normalized [0.0,1.0] relative to the referenced full image (same frame — NEVER crop-relative to "src_region", never >1.0). For "kind":"ref" layers placing a region at "dst_region" from "original"/"latest", ALWAYS emit a tight "src_region" (matching "dst_region" when preserving/editing in place) so the full image is never shrunk into "dst_region". "protect":true locks unchanged pixels; "protect":false pastes from ref for harmonization. Set "edit_mode":"composite" when applying layers without mask/regions. ')
 	sb.write_string('Workflow plan schema: "workflow_plan":[{"step":1,"title":"...","goal":"...","edit_mode":"img2img|inpaint|composite|generate","base_image":"original|latest|<ref_name>","save_as":"<ref_name>","status":"pending|active|done|skipped|failed"}], "current_step_index":1. ')
@@ -898,7 +912,11 @@ fn prompt_assist_review_edit_rules(ctx PromptAssistModelContext, rev PromptAssis
 fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) PlanEditNormalized {
 	// Never overwrite a user's manual mask with LLM-predicted regions.
 	// When >1 regions are returned alongside localized boxes, drop full-canvas catch-all boxes.
-	mut regions := if ctx.has_mask { []PromptAssistRegion{} } else { input.regions.clone() }
+	mut regions := if ctx.has_mask && !input.has_sel_editor_ops {
+		[]PromptAssistRegion{}
+	} else {
+		input.regions.clone()
+	}
 	if regions.len > 1 {
 		mut has_local := false
 		for rg in regions {
@@ -920,9 +938,10 @@ fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) Pla
 		}
 	}
 	raw_em := input.raw_edit_mode.trim_space().to_lower()
-	edit_mode := if ctx.has_mask || regions.len > 0 || input.has_mask_shapes {
+	edit_mode := if ctx.has_mask || regions.len > 0 || input.has_mask_shapes
+		|| input.has_sel_editor_ops {
 		'inpaint'
-	} else if input.has_composite_ops && raw_em == 'composite' {
+	} else if (input.has_composite_ops || input.has_editor_ops) && raw_em == 'composite' {
 		'composite'
 	} else {
 		'img2img'
@@ -931,7 +950,7 @@ fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) Pla
 	// Never clobber a user's manual mask polarity with LLM-predicted invert_mask,
 	// clear stale mask flags when normalized edit_mode is not inpaint, and flip
 	// invert_mask=false when every region label explicitly names background/sky/backdrop/bg.
-	raw_invert := if edit_mode != 'inpaint' || ctx.has_mask {
+	raw_invert := if edit_mode != 'inpaint' || (ctx.has_mask && !input.has_sel_editor_ops) {
 		false
 	} else if input.raw_mask_params.has_invert_mask {
 		input.raw_mask_params.invert_mask

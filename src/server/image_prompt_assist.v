@@ -64,34 +64,6 @@ struct PromptAssistRegion {
 	y2    f64
 }
 
-fn validate_prompt_assist_path(raw_path string) !string {
-	mut path := raw_path
-	if hash_idx := path.index('#') {
-		path = path[..hash_idx]
-	}
-	if path.len == 0 || path == '/' {
-		return '/v1/chat/completions'
-	}
-	if !path.starts_with('/') {
-		path = '/' + path
-	}
-	if path.contains('\\') || has_unsafe_header_or_uri_bytes(path) {
-		return error('prompt-assist URL path contains invalid characters')
-	}
-	path_only := path.all_before('?')
-	lower_path := path_only.to_lower()
-	if lower_path.contains('%2e%2e') || lower_path.contains('%2f') || lower_path.contains('%5c')
-		|| lower_path.contains('%2e.') || lower_path.contains('.%2e') {
-		return error('prompt-assist URL path must not contain percent-encoded traversal or separator sequences')
-	}
-	for seg in path_only.split('/') {
-		if seg == '..' {
-			return error('prompt-assist URL path must not contain .. traversal segments')
-		}
-	}
-	return path
-}
-
 fn validate_prompt_assist_url_with_policy(raw_url string, allow_nets string) !PromptAssistUrl {
 	u := raw_url.trim_space()
 	if u.len == 0 {
@@ -779,8 +751,10 @@ fn format_prompt_assist_response_ex(action string, raw_content string, fallback_
 			raw_controlnets:   raw_cns
 			raw_loras:         raw_loras
 			regions:           regions
-			has_mask_shapes:   top_mask_shapes.len > 0
-			has_composite_ops: comp_ops.len > 0
+			has_mask_shapes:    top_mask_shapes.len > 0
+			has_composite_ops:  comp_ops.len > 0
+			has_editor_ops:     editor_ops.len > 0
+			has_sel_editor_ops: editor_ops_has_sel(editor_ops)
 		}, ctx)
 		edit_mode = norm.edit_mode
 		regions = norm.regions
@@ -790,9 +764,13 @@ fn format_prompt_assist_response_ex(action string, raw_content string, fallback_
 		cns_json = norm.cns_json
 		loras_json = norm.loras_json
 		if action == 'review_edit' {
+			has_unfinished_wf := workflow_plan_has_unfinished(wf_steps)
 			satisfied := if rev.pass_index >= rev.max_passes
-				|| (!got_prompt && regions.len == 0 && comp_ops.len == 0 && editor_ops.len == 0) {
+				|| (!got_prompt && regions.len == 0 && comp_ops.len == 0 && editor_ops.len == 0
+				&& !has_unfinished_wf) {
 				true
+			} else if has_unfinished_wf {
+				false
 			} else if has_satisfied {
 				raw_satisfied
 			} else {
@@ -883,6 +861,7 @@ fn build_prompt_assist_upstream_body_ex(model string, action string, ctx PromptA
 		user_text.write_string('Valid schedulers: ${sched_list}\n')
 		user_text.write_string('Supports clip_skip: ${ctx.supports_clip_skip}\n')
 		user_text.write_string('Has mask: ${ctx.has_mask}\n')
+		if ctx.auto_mask_active { user_text.write_string('Auto mask active: true\n') }
 		user_text.write_string('Compatible ControlNets: ${cn_list}\n')
 		user_text.write_string('Ready preprocessors: ${ready_list}\n')
 		if blocked_preprocs.len > 0 {
@@ -1279,6 +1258,7 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 			return image_err_resp(.bad_request, 'has_mask must be a boolean', 'invalid_has_mask')
 		}
 	}
+	auto_mask_active := if v := m['auto_mask_active'] { if v is bool { v } else { false } } else { false }
 	mut client_cns := []string{}
 	if v := m['available_controlnets'] {
 		if v is []json2.Any {
@@ -1449,7 +1429,7 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 	if action in ['describe', 'detect_regions'] && img_b64.len == 0 {
 		return image_err_resp(.bad_request, '${action} action requires image_b64', 'missing_image_b64')
 	}
-	ctx := resolve_prompt_assist_model_context(req_model, arch, has_mask, client_cns, client_loras)
+	ctx := PromptAssistModelContext{...resolve_prompt_assist_model_context(req_model, arch, has_mask, client_cns, client_loras), auto_mask_active: auto_mask_active}
 	// Strictly ignore any URL/endpoint field present in request body (SSRF defense).
 	upstream_body := build_prompt_assist_upstream_body_ex(model, action, ctx, prompt, neg,
 		instruction, target_label, img_mime, img_b64, orig_img_mime, orig_img_b64, rev)

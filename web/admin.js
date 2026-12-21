@@ -3735,6 +3735,7 @@ const IMG_STUDIO_MAX_UNDO = 25;
 const IMG_STUDIO_MAX_UNDO_BYTES = 128 * 1024 * 1024;
 let imgStudioNextShortLayerId = 0;
 let imgStudioSelection = { active: false, coverage: 0, bbox: null, maskB64: '' };
+let imgStudioAutoSelectionApplied = false;
 let imgStudioPcTool = 'mask';
 let imgStudioPcSelImg = null;
 let imgStudioPcSelImgSrc = '';
@@ -4345,6 +4346,31 @@ function imgStudioMaskHasContent() {
     }
     imgStudioMaskHasContentCache = found;
     return found;
+}
+function imgStudioHasManualMask() {
+    const baseMaskLayer = imgStudioLayers.find((l) => l.isBaseMask);
+    const checkBuf = (buf) => {
+        if (!buf)
+            return false;
+        const c = buf.getContext('2d');
+        if (!c)
+            return false;
+        const data = c.getImageData(0, 0, buf.width, buf.height).data;
+        for (let i = 3; i < data.length; i += 4) {
+            if (data[i] > 8)
+                return true;
+        }
+        return false;
+    };
+    if (!imgStudioAutoMaskApplied && imgStudioMaskBuf && imgStudioMaskCtx && (!baseMaskLayer || baseMaskLayer.visible) && checkBuf(imgStudioMaskBuf))
+        return true;
+    for (const l of imgStudioLayers) {
+        if (!l.isBaseMask && l.type === 'mask' && l.visible && l.canvas && checkBuf(l.canvas))
+            return true;
+    }
+    if (!imgStudioAutoSelectionApplied && imgStudioSelection && imgStudioSelection.active && imgStudioSelection.maskB64)
+        return true;
+    return false;
 }
 function imgStudioUpdateMaskBadge() {
     const b = document.getElementById('img_mask_state_badge');
@@ -6042,6 +6068,8 @@ function imgStudioExportMaskB64() {
     };
     if (!imgStudioMaskBuf || !imgStudioMaskCtx)
         return selFallback();
+    if (imgStudioAutoSelectionApplied && imgStudioSelection && imgStudioSelection.active && imgStudioSelection.maskB64)
+        return selFallback();
     const extraMasks = imgStudioLayers.filter((l) => !l.isBaseMask && l.type === 'mask' && l.visible && l.canvas);
     const hasBaseMask = imgStudioMaskHasContent();
     if (!hasBaseMask && extraMasks.length === 0)
@@ -6194,7 +6222,13 @@ function imgStudioApplyRegionsToMask(regions, opts) {
         baseMaskLayer.visible = true;
     imgStudioOutpaintApplied = false;
     imgStudioAutoMaskApplied = true;
+    imgStudioSelection = { active: false, coverage: 0, bbox: null, maskB64: '' };
+    imgStudioPcSelImg = null;
+    imgStudioPcSelImgSrc = '';
+    imgStudioAutoSelectionApplied = false;
     imgStudioMaskDirty = true;
+    if (typeof imgStudioRenderSelectionOverlay === 'function')
+        imgStudioRenderSelectionOverlay();
     imgStudioRenderMaskOverlay();
     imgStudioCanvasExpandedInTxt2Img = true;
     const canvasPanel = document.getElementById('img_canvas_panel');
@@ -6377,6 +6411,7 @@ function imgStudioRestoreCanvasSnapshot(snap) {
                 bbox: Array.isArray(snap.selection.bbox) ? snap.selection.bbox.slice() : null,
                 maskB64: String(snap.selection.maskB64 || ''),
             };
+            imgStudioAutoSelectionApplied = false;
             if (typeof imgStudioRenderSelectionOverlay === 'function')
                 imgStudioRenderSelectionOverlay();
         }
@@ -7834,7 +7869,8 @@ function imgStudioApplyEditPlan() {
             }
         }
     }
-    const userHasManualMask = imgStudioMaskHasContent() && !imgStudioAutoMaskApplied;
+    const userHasManualMask = imgStudioHasManualMask();
+    const editModeLow = String(plan.edit_mode || '').trim().toLowerCase();
     const mp = plan.mask_params && typeof plan.mask_params === 'object' ? plan.mask_params : null;
     if (mp) {
         if (!imgStudioUserEditedFeather && mp.feather !== undefined && mp.feather !== null && Number.isFinite(Number(mp.feather))) {
@@ -7860,6 +7896,11 @@ function imgStudioApplyEditPlan() {
             if (mi)
                 mi.checked = !!mp.invert_mask;
         }
+        else if (!userHasManualMask && mp.invert_mask === undefined && editModeLow === 'inpaint') {
+            const mi = document.getElementById('img_mask_invert_server');
+            if (mi)
+                mi.checked = false;
+        }
         if (mp.inpaint_fill) {
             const fillKey = String(mp.inpaint_fill).trim().toLowerCase().replace(/[\s-]+/g, '_');
             const normFill = (fillKey === 'fill' || fillKey === 'blur')
@@ -7879,6 +7920,11 @@ function imgStudioApplyEditPlan() {
                 padEl.value = String(pv);
         }
     }
+    else if (!userHasManualMask && editModeLow === 'inpaint') {
+        const mi = document.getElementById('img_mask_invert_server');
+        if (mi)
+            mi.checked = false;
+    }
     let aiMaskRegionCount = 0;
     let maskCanvasMissingWarn = false;
     const rawPlanRegions = Array.isArray(plan.regions) ? plan.regions : [];
@@ -7890,7 +7936,6 @@ function imgStudioApplyEditPlan() {
     const planRegions = (localizedPlanRegions.length > 0 || planMaskShapes.length > 0)
         ? localizedPlanRegions
         : rawPlanRegions;
-    const editModeLow = String(plan.edit_mode || '').trim().toLowerCase();
     if (!userHasManualMask && (planRegions.length > 0 || planMaskShapes.length > 0)) {
         const mainCanvas = document.getElementById('img_canvas');
         if (!mainCanvas || mainCanvas.width <= 0 || mainCanvas.height <= 0) {
@@ -7905,16 +7950,16 @@ function imgStudioApplyEditPlan() {
             const applyOpts = { serverFeatherActive: serverFeatherVal > 0 };
             if (featherOpt !== undefined)
                 applyOpts.featherPx = featherOpt;
-            if (planRegions.length > 0)
-                aiMaskRegionCount += imgStudioApplyRegionsToMask(planRegions, applyOpts);
             if (planMaskShapes.length > 0 && typeof imgStudioApplyMaskShapesToMask === 'function') {
                 // Keep invert: false here because #img_mask_invert_server handles server-side inversion.
                 aiMaskRegionCount += imgStudioApplyMaskShapesToMask(planMaskShapes, {
                     ...applyOpts,
-                    append: planRegions.length > 0,
+                    append: false,
                     invert: false,
                 });
             }
+            if (aiMaskRegionCount === 0 && planRegions.length > 0)
+                aiMaskRegionCount += imgStudioApplyRegionsToMask(planRegions, applyOpts);
             if (aiMaskRegionCount > 0) {
                 imgStudioSetWorkflow('inpaint');
             }
@@ -8909,8 +8954,15 @@ function imgStudioApplyMaskShapesToMask(shapes, opts) {
     });
     if (count === 0)
         return 0;
-    if (!o.append)
+    if (!o.append) {
         imgStudioMaskCtx.clearRect(0, 0, iw, ih);
+        imgStudioSelection = { active: false, coverage: 0, bbox: null, maskB64: '' };
+        imgStudioPcSelImg = null;
+        imgStudioPcSelImgSrc = '';
+        imgStudioAutoSelectionApplied = false;
+        if (typeof imgStudioRenderSelectionOverlay === 'function')
+            imgStudioRenderSelectionOverlay();
+    }
     imgStudioMaskCtx.save();
     if (o.invert) {
         imgStudioMaskCtx.fillStyle = '#ffffff';
@@ -9660,6 +9712,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                 const dimChanged = !!(resp && Number(resp.width) > 0 && Number(resp.height) > 0 && base && (Number(resp.width) !== base.width || Number(resp.height) !== base.height));
                 const cropOp = batch.length === 1 && String(batch[0].op || batch[0].type || '').trim().toLowerCase() === 'xform.crop' ? batch[0] : null;
                 const cropRectArg = (cropOp && cropOp.params && Number(cropOp.params.w) > 0 && Number(cropOp.params.h) > 0) ? cropOp.params : null;
+                const hasSelOp = batch.some((bOp) => String(bOp.op || bOp.type || '').trim().toLowerCase().startsWith('sel.'));
                 if (resp && (resp.selection_active !== undefined || resp.selection_b64 !== undefined)) {
                     imgStudioSelection = {
                         active: !!resp.selection_active,
@@ -9667,6 +9720,14 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                         bbox: Array.isArray(resp.selection_bbox) ? resp.selection_bbox : null,
                         maskB64: String(resp.selection_b64 || ''),
                     };
+                    imgStudioAutoSelectionApplied = !!(o.fromAiEdit && imgStudioSelection.active);
+                    if (o.fromAiEdit && hasSelOp && imgStudioSelection.active && imgStudioSelection.maskB64) {
+                        if (imgStudioMaskCtx && imgStudioMaskBuf)
+                            imgStudioMaskCtx.clearRect(0, 0, imgStudioMaskBuf.width, imgStudioMaskBuf.height);
+                        imgStudioAutoMaskApplied = true;
+                        if (typeof imgStudioRenderMaskOverlay === 'function')
+                            imgStudioRenderMaskOverlay();
+                    }
                     imgStudioMaskDirty = true;
                     if (!imgStudioSelection.active) {
                         imgStudioPcSelImg = null;
@@ -9682,6 +9743,14 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                         bbox: Array.isArray(resp.selection.bbox) ? resp.selection.bbox : null,
                         maskB64: String(resp.selection.maskB64 || resp.selection.selection_b64 || ''),
                     };
+                    imgStudioAutoSelectionApplied = !!(o.fromAiEdit && imgStudioSelection.active);
+                    if (o.fromAiEdit && hasSelOp && imgStudioSelection.active && imgStudioSelection.maskB64) {
+                        if (imgStudioMaskCtx && imgStudioMaskBuf)
+                            imgStudioMaskCtx.clearRect(0, 0, imgStudioMaskBuf.width, imgStudioMaskBuf.height);
+                        imgStudioAutoMaskApplied = true;
+                        if (typeof imgStudioRenderMaskOverlay === 'function')
+                            imgStudioRenderMaskOverlay();
+                    }
                     imgStudioMaskDirty = true;
                     if (typeof imgStudioRenderSelectionOverlay === 'function')
                         imgStudioRenderSelectionOverlay();
@@ -10993,6 +11062,7 @@ async function imgStudioClearAiEdits(opts) {
     imgStudioAutoMaskApplied = false;
     imgStudioMaskDirty = true;
     imgStudioSelection = { active: false, coverage: 0, bbox: null, maskB64: '' };
+    imgStudioAutoSelectionApplied = false;
     imgStudioPcSelImg = null;
     imgStudioPcSelImgSrc = '';
     imgStudioPcCropRect = null;
@@ -11918,7 +11988,7 @@ async function imgStudioRunAutoAiEdit() {
                 history: imgStudioFormatPassHistory(passHistory, 1800),
                 model: revCtx.info.name,
                 arch: revCtx.info.rawArch || revCtx.info.arch,
-                has_mask: hasActiveMaskRev,
+                has_mask: imgStudioHasManualMask(),
                 available_controlnets: revCtx.compatCns,
                 active_controlnets: imgStudioActiveControlNetsPayload(),
                 available_loras: revCtx.availLoras,

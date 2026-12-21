@@ -337,3 +337,87 @@ fn test_wire_contract_layer_stack_normalizes_pixel_selection_bbox() {
 	y2 := parts[3].f64()
 	assert x1 == 0.13 && y1 == 0.25 && x2 == 0.38 && y2 == 0.75, 'expected normalized [x1,y1,x2,y2] = [0.13,0.25,0.38,0.75], got [${parts.join(',')}] (${out})'
 }
+
+fn test_wire_contract_normalize_plan_edit_composite_with_editor_ops() {
+	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
+		false, [], [])
+	norm := normalize_plan_edit(PlanEditRawInput{
+		raw_edit_mode:     'composite'
+		has_editor_ops:    true
+		has_composite_ops: false
+	}, ctx)
+	assert norm.edit_mode == 'composite', 'expected edit_mode=composite when has_editor_ops=true, got ${norm.edit_mode}'
+}
+
+fn test_wire_contract_normalize_plan_edit_sel_editor_ops_inpaint_and_invert() {
+	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
+		false, [], [])
+	norm := normalize_plan_edit(PlanEditRawInput{
+		raw_edit_mode:      'img2img'
+		raw_mask_params:    PlanEditRawMaskParams{
+			invert_mask:     true
+			has_invert_mask: true
+		}
+		has_editor_ops:     true
+		has_sel_editor_ops: true
+	}, ctx)
+	assert norm.edit_mode == 'inpaint', 'expected edit_mode=inpaint when has_sel_editor_ops=true, got ${norm.edit_mode}'
+	assert norm.mask_params.invert_mask == true, 'expected invert_mask=true preserved when has_sel_editor_ops=true'
+}
+
+fn test_wire_contract_workflow_plan_blocks_early_satisfied() {
+	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
+		false, [], [])
+	raw := '{"satisfied":true,"edit_mode":"composite","skip_diffusion":true,"prompt":"clean sketch","editor_ops":[{"op":"tone.desaturate","target":"L0","mode":"luma"}],"workflow_plan":[{"step":1,"title":"cleanup","status":"done"},{"step":2,"title":"wings","status":"pending"}]}'
+	out := format_prompt_assist_response_ex('review_edit', raw, 'angel', '', ctx,
+		PromptAssistReviewCtx{
+		pass_index: 1
+		max_passes: 5
+	})
+	m := (json2.decode[json2.Any](out) or { panic('invalid JSON: ${err}') }).as_map()
+	assert (m['satisfied'] or { panic('missing satisfied') }).bool() == false, 'expected satisfied forced false while workflow step pending'
+	out_final := format_prompt_assist_response_ex('review_edit', raw, 'angel', '', ctx,
+		PromptAssistReviewCtx{
+		pass_index: 5
+		max_passes: 5
+	})
+	mf := (json2.decode[json2.Any](out_final) or { panic('invalid JSON: ${err}') }).as_map()
+	assert (mf['satisfied'] or { panic('missing satisfied') }).bool() == true, 'expected satisfied true at max_passes'
+}
+
+fn test_wire_contract_edit_rules_multi_pass_sketch_and_sel_subject() {
+	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
+		false, [], [])
+	rules := prompt_assist_edit_rules(ctx, false, PromptAssistReviewCtx{})
+	assert rules.contains('tone.desaturate'), 'edit rules must mention tone.desaturate sketch cleanup'
+	assert rules.contains('draw.heal'), 'edit rules must mention draw.heal for uneven/heavy lines'
+	assert rules.contains('draw.clone'), 'edit rules must mention draw.clone for symmetry'
+	assert rules.contains('xform.liquify'), 'edit rules must mention xform.liquify proportion correction'
+	assert rules.contains('inpaint'), 'edit rules must mention part-by-part inpaint'
+	assert rules.contains('sel.subject'), 'edit rules must mention sel.subject background pass'
+	assert rules.contains('invert_mask:true'), 'edit rules must mention invert_mask:true for background pass'
+	assert rules.contains('inpaint_fill:"latent_noise"'), 'edit rules must mention latent_noise for background pass'
+	assert rules.contains('inpaint_full_res:false'), 'edit rules must mention inpaint_full_res:false for background pass'
+	assert rules.contains('op:"svg"'), 'edit rules must mention op:"svg" routing for SVG/vector requests'
+}
+
+fn test_wire_contract_editor_ops_svg_sanitization_and_length() {
+	mut paths := ''
+	for i in 0 .. 12 {
+		x := i * 8
+		paths += '<path d="M${x} 0 L${x + 4} 20 L${x} 40 Z" fill="#224466"/>'
+	}
+	long_svg := '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">${paths}</svg>'
+	assert long_svg.len > 256, 'test SVG fixture must exceed 256 bytes (got ${long_svg.len})'
+	bad_svg := '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+	raw_str := '[${'{"op":"svg","target":"L0","svg":' + jstr(long_svg) + '}'},${'{"op":"svg","args":{"svg_markup":' + jstr(long_svg) + '}}'},${'{"op":"svg","svg":' + jstr(bad_svg) + '}'},{"op":"svg"}]'
+	raw := json2.decode[json2.Any](raw_str) or { panic('invalid test JSON: ${err}') }
+	ops := parse_raw_editor_ops(raw)
+	assert ops.len == 2, 'expected 2 valid svg ops kept and 2 invalid dropped, got ${ops.len}'
+	args0 := (json2.decode[json2.Any](ops[0].args_json) or { panic('invalid args_json: ${err}') }).as_map()
+	got0 := (args0['svg'] or { panic('missing svg field') }).str()
+	assert got0 == long_svg, 'expected svg preserved intact without 256-byte truncation (got len=${got0.len}, want ${long_svg.len})'
+	args1 := (json2.decode[json2.Any](ops[1].args_json) or { panic('invalid args_json: ${err}') }).as_map()
+	got1 := (args1['svg_markup'] or { panic('missing svg_markup field') }).str()
+	assert got1 == long_svg, 'expected svg_markup preserved intact without 256-byte truncation (got len=${got1.len}, want ${long_svg.len})'
+}
