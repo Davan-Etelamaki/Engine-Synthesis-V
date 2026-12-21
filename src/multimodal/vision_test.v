@@ -4,6 +4,7 @@ module multimodal
 
 import cuda
 import encoding.base64
+import loader
 import math
 import os
 import stbi
@@ -1334,4 +1335,120 @@ fn test_media_placeholder_sanitization_and_role_guard() {
 			assert false, 'visual attachment must be rejected for role: ${bad_role}'
 		}
 	}
+}
+
+fn test_is_native_bf16_vision_tensor_and_set_device_weights() {
+	// Positive: Pixtral/NemoChonk native BF16 vision prefixes.
+	for name in [
+		'vision_encoder.patch_conv.weight',
+		'vision_encoder.transformer.layers.0.attention.wq.weight',
+		'patch_merger.merging_layer.weight',
+		'vision_language_adapter.w_in.weight',
+		'pre_mm_projector_norm.weight',
+	] {
+		assert loader.is_native_bf16_vision_tensor(name), 'expected true for ${name}'
+	}
+	// Negative: LLM and Qwen3-VL FP16 vision tensors must still be converted.
+	for name in [
+		'model.layers.0.mlp.gate_proj.weight',
+		'model.visual.blocks.0.norm1.weight',
+		'visual.patch_embed.proj.weight',
+		'vision_tower.encoder.layers.0.weight',
+		'embed_tokens.weight',
+		'',
+	] {
+		assert !loader.is_native_bf16_vision_tensor(name), 'expected false for ${name}'
+	}
+
+	// Build a minimal Pixtral manifest (native BF16 + one F16 guard tensor).
+	pix_manifest := loader.ModelManifest{
+		shards: [
+			loader.SafetensorsFile{
+				path:    'dummy_pix.safetensors'
+				tensors: {
+					'vision_encoder.patch_conv.weight': loader.TensorMeta{
+						name:   'vision_encoder.patch_conv.weight'
+						dtype:  'BF16'
+						length: 16
+					}
+					'pre_mm_projector_norm.weight':     loader.TensorMeta{
+						name:   'pre_mm_projector_norm.weight'
+						dtype:  'F16'
+						length: 16
+					}
+					'model.layers.0.weight':            loader.TensorMeta{
+						name:   'model.layers.0.weight'
+						dtype:  'BF16'
+						length: 16
+					}
+				}
+			},
+		]
+	}
+	pix_vidx := build_vision_tensor_index(pix_manifest)
+	mut pix_ve := new_vision_encoder('', pix_manifest, pix_vidx, 128, 0)
+	assert pix_ve.vcfg.is_pixtral
+	sentinel_conv := voidptr(u64(0x1000))
+	sentinel_norm := voidptr(u64(0x2000))
+	sentinel_llm := voidptr(u64(0x3000))
+	pix_ve.set_device_weights({
+		'vision_encoder.patch_conv.weight': sentinel_conv
+		'pre_mm_projector_norm.weight':     sentinel_norm
+		'model.layers.0.weight':            sentinel_llm
+		'vision_encoder.nil_tensor.weight': unsafe { nil }
+	})
+	assert pix_ve.device_ptrs.len == 2
+	assert 'model.layers.0.weight' !in pix_ve.device_ptrs
+	assert 'vision_encoder.nil_tensor.weight' !in pix_ve.device_ptrs
+	assert pix_ve.pinned_bf16_ptr('vision_encoder.patch_conv.weight') == sentinel_conv
+	// Dtype mismatch guard: F16 tensor must never enter BF16 kernel via pinned_bf16_ptr.
+	assert pix_ve.pinned_bf16_ptr('pre_mm_projector_norm.weight') == unsafe { nil }
+	// Cross-family guard: Pixtral BF16 tensor must never enter FP16 kernel.
+	assert pix_ve.pinned_f16_ptr('vision_encoder.patch_conv.weight') == unsafe { nil }
+	// Non-owned pointers must be safe on close().
+	pix_ve.close()
+	assert (pix_ve.device_ptrs['vision_encoder.patch_conv.weight'] or { unsafe { nil } }) == sentinel_conv
+
+	// Build a minimal Qwen3-VL manifest (FP16/BF16 converted to FP16 + one F32 guard tensor).
+	qw_manifest := loader.ModelManifest{
+		shards: [
+			loader.SafetensorsFile{
+				path:    'dummy_qw.safetensors'
+				tensors: {
+					'model.visual.patch_embed.proj.weight': loader.TensorMeta{
+						name:   'model.visual.patch_embed.proj.weight'
+						dtype:  'F16'
+						length: 16
+					}
+					'model.visual.blocks.0.norm1.weight':   loader.TensorMeta{
+						name:   'model.visual.blocks.0.norm1.weight'
+						dtype:  'BF16'
+						length: 16
+					}
+					'model.visual.blocks.0.norm1.bias':     loader.TensorMeta{
+						name:   'model.visual.blocks.0.norm1.bias'
+						dtype:  'F32'
+						length: 32
+					}
+				}
+			},
+		]
+	}
+	qw_vidx := build_vision_tensor_index(qw_manifest)
+	mut qw_ve := new_vision_encoder('', qw_manifest, qw_vidx, 128, 0)
+	assert !qw_ve.vcfg.is_pixtral
+	sentinel_proj := voidptr(u64(0x4000))
+	sentinel_n1w := voidptr(u64(0x5000))
+	sentinel_n1b := voidptr(u64(0x6000))
+	qw_ve.set_device_weights({
+		'model.visual.patch_embed.proj.weight': sentinel_proj
+		'model.visual.blocks.0.norm1.weight':   sentinel_n1w
+		'model.visual.blocks.0.norm1.bias':     sentinel_n1b
+	})
+	assert qw_ve.pinned_f16_ptr('model.visual.patch_embed.proj.weight') == sentinel_proj
+	assert qw_ve.pinned_f16_ptr('model.visual.blocks.0.norm1.weight') == sentinel_n1w
+	// F32 tensor in arena is not FP16 bits -> must fall back.
+	assert qw_ve.pinned_f16_ptr('model.visual.blocks.0.norm1.bias') == unsafe { nil }
+	assert qw_ve.pinned_bf16_ptr('model.visual.blocks.0.norm1.weight') == unsafe { nil }
+	qw_ve.close()
 }

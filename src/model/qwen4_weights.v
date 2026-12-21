@@ -680,6 +680,9 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 			_, _ = m.ensure_mtp_hot_blocks(mtp_vocab)
 		}
 	}
+	if !dry_run && m.vision_enc != unsafe { nil } {
+		m.vision_enc.set_device_weights(sl.device_ptrs)
+	}
 	m.loaded_tensors = sl.loaded_count
 	if m.cfg.hc_int8 && !dry_run && cuda.is_cuda_enabled() {
 		m.quantize_hc_int8_weights()!

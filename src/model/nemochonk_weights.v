@@ -1106,6 +1106,9 @@ fn (mut m Qwen4ExpModel) load_nemochonk_weights(dry_run bool) !int {
 	}
 	if !dry_run {
 		m.validate_nemochonk_weights()!
+		if m.vision_enc != unsafe { nil } {
+			m.vision_enc.set_device_weights(sl.device_ptrs)
+		}
 	}
 	m.loaded_tensors = sl.loaded_count
 	return m.loaded_tensors

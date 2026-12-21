@@ -1045,7 +1045,7 @@ pub fn (mut l ShardLoader) stage_loc_to_device(loc TensorLoc, sp &cuda.StreamPai
 				return error('mmap bounds exceeded on ${loc.shard_path} for ${loc.meta.name}: off=${file_off} len=${loc.meta.length} > ${mapped_sz}')
 			}
 			src_ptr := unsafe { voidptr(u64(base_ptr) + file_off) }
-			if loc.meta.dtype == 'BF16' {
+			if loc.meta.dtype == 'BF16' && !is_native_bf16_vision_tensor(loc.meta.name) {
 				n_elem := loc.meta.length / 2
 				src_u16 := unsafe { &u16(src_ptr) }
 				mut dst_u16 := unsafe { &u16(host_pinned) }
@@ -1059,7 +1059,7 @@ pub fn (mut l ShardLoader) stage_loc_to_device(loc TensorLoc, sp &cuda.StreamPai
 			}
 		} else {
 			raw := l.read_loc_bytes_cached(loc)!
-			if loc.meta.dtype == 'BF16' {
+			if loc.meta.dtype == 'BF16' && !is_native_bf16_vision_tensor(loc.meta.name) {
 				n_elem := raw.len / 2
 				mut dst_u16 := unsafe { &u16(host_pinned) }
 				for i := 0; i < n_elem; i++ {

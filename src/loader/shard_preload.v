@@ -113,6 +113,16 @@ fn is_embed_tokens_tensor(name string) bool {
 		|| name == 'model.language_model.embed_tokens'
 }
 
+// is_native_bf16_vision_tensor returns true for Pixtral/NemoChonk vision tower
+// tensors whose GPU kernels consume native BF16 weights directly without
+// BF16->FP16 preload conversion.
+pub fn is_native_bf16_vision_tensor(name string) bool {
+	return name.starts_with('vision_encoder.')
+		|| name.starts_with('patch_merger.')
+		|| name.starts_with('vision_language_adapter.')
+		|| name.starts_with('pre_mm_projector_norm.')
+}
+
 pub fn plan_parallel_shard_preload(manifest ModelManifest, weight_base voidptr, weight_limit u64, skip_embed_tokens bool, max_chunk_bytes u64) !PreloadPlan {
 	eff_chunk_cap := if max_chunk_bytes >= 4096 {
 		max_chunk_bytes & ~u64(1)
@@ -169,7 +179,7 @@ pub fn plan_parallel_shard_preload(manifest ModelManifest, weight_base voidptr, 
 				name:     name
 				file_off: s.data_offset + tm.offset
 				length:   tm.length
-				is_bf16:  tm.dtype == 'BF16'
+				is_bf16:  tm.dtype == 'BF16' && !is_native_bf16_vision_tensor(name)
 			}
 		}
 		if items.len == 0 {

@@ -17,6 +17,7 @@ pub:
 pub mut:
 	gpu_stream    cuda.Stream
 	gpu_arena     VisionGpuArena
+	device_ptrs   map[string]voidptr // non-owned pointers into the model 'weights' arena; never freed by close()
 	cache         MultimodalCache
 	encoder_cache VisionEncoderCache = new_vision_encoder_cache(64, 512 * 1024 * 1024)
 	gpu_mu        &sync.Mutex        = sync.new_mutex()
@@ -68,6 +69,80 @@ pub fn (mut ve VisionEncoder) close() {
 	}
 }
 
+// set_device_weights records non-owned VRAM pointers from ShardLoader.device_ptrs
+// for tensors present in ve.vidx.tensors. Pointers remain owned by the model's
+// 'weights' arena and are never freed by VisionEncoder.close().
+pub fn (mut ve VisionEncoder) set_device_weights(ptrs map[string]voidptr) {
+	ve.gpu_mu.lock()
+	defer {
+		ve.gpu_mu.unlock()
+	}
+	mut pinned := map[string]voidptr{}
+	for name, ptr in ptrs {
+		if ptr == unsafe { nil } {
+			continue
+		}
+		if name in ve.vidx.tensors {
+			pinned[name] = ptr
+		}
+	}
+	ve.device_ptrs = pinned
+}
+
+fn (ve &VisionEncoder) pinned_bf16_ptr(name string) voidptr {
+	if !ve.vcfg.is_pixtral || !loader.is_native_bf16_vision_tensor(name) {
+		return unsafe { nil }
+	}
+	loc := ve.find_loc(name) or { return unsafe { nil } }
+	if loc.meta.dtype != 'BF16' {
+		return unsafe { nil }
+	}
+	return ve.device_ptrs[name] or { unsafe { nil } }
+}
+
+fn (ve &VisionEncoder) pinned_f16_ptr(name string) voidptr {
+	if ve.vcfg.is_pixtral || loader.is_native_bf16_vision_tensor(name) {
+		return unsafe { nil }
+	}
+	loc := ve.find_loc(name) or { return unsafe { nil } }
+	if loc.meta.dtype != 'F16' && loc.meta.dtype != 'BF16' {
+		return unsafe { nil }
+	}
+	return ve.device_ptrs[name] or { unsafe { nil } }
+}
+
+fn (ve &VisionEncoder) resolve_bf16_ptr(name string, dst voidptr, cap u64, stream cuda.Stream) !voidptr {
+	p := ve.pinned_bf16_ptr(name)
+	if p != unsafe { nil } {
+		return p
+	}
+	ve.load_dense_bf16_into(name, dst, cap, stream)!
+	return dst
+}
+
+fn (ve &VisionEncoder) resolve_f16_ptr(name string, dst voidptr, cap u64, stream cuda.Stream) !voidptr {
+	p := ve.pinned_f16_ptr(name)
+	if p != unsafe { nil } {
+		return p
+	}
+	ve.load_dense_f16_into(name, dst, cap, stream)!
+	return dst
+}
+
+fn (ve &VisionEncoder) resolve_optional_bf16_ptr(name string, dst voidptr, cap u64, stream cuda.Stream) !voidptr {
+	if _ := ve.find_loc(name) {
+		return ve.resolve_bf16_ptr(name, dst, cap, stream)!
+	}
+	return unsafe { nil }
+}
+
+fn (ve &VisionEncoder) resolve_optional_f16_ptr(name string, dst voidptr, cap u64, stream cuda.Stream) !voidptr {
+	if _ := ve.find_loc(name) {
+		return ve.resolve_f16_ptr(name, dst, cap, stream)!
+	}
+	return unsafe { nil }
+}
+
 fn (ve &VisionEncoder) find_loc(name string) ?loader.TensorLoc {
 	if loc := ve.vidx.find_tensor(name) {
 		return loc
@@ -77,6 +152,26 @@ fn (ve &VisionEncoder) find_loc(name string) ?loader.TensorLoc {
 
 fn (ve &VisionEncoder) load_tensor_f32_host(name string) ![]f32 {
 	loc := ve.find_loc(name) or { return error('vision tensor not found: ${name}') }
+	if cuda.is_cuda_enabled() {
+		p := ve.pinned_f16_ptr(name)
+		if p != unsafe { nil } && loc.meta.length > 0 && (loc.meta.length % 2) == 0 {
+			n := int(loc.meta.length / 2)
+			mut h_f16 := []u16{len: n}
+			rc := cuda.memcpy_async(h_f16.data, p, loc.meta.length, cuda.cuda_memcpy_device_to_host, ve.gpu_stream)
+			if rc != 0 {
+				return error('D2H copy failed for pinned vision tensor ${name}: rc=${rc}')
+			}
+			rc_s := cuda.stream_synchronize(ve.gpu_stream)
+			if rc_s != 0 {
+				return error('stream_synchronize failed after D2H for pinned vision tensor ${name}: rc=${rc_s}')
+			}
+			mut out := []f32{len: n}
+			for i := 0; i < n; i++ {
+				out[i] = f16_bits_to_f32(h_f16[i])
+			}
+			return out
+		}
+	}
 	raw := loader.read_tensor_loc_bytes(loc)!
 	match loc.meta.dtype {
 		'F32' {
@@ -254,14 +349,6 @@ fn (ve &VisionEncoder) load_dense_bf16_into(name string, dst voidptr, cap u64, s
 	}
 }
 
-fn (ve &VisionEncoder) load_optional_bf16_into(name string, dst voidptr, cap u64, stream cuda.Stream) !bool {
-	if _ := ve.find_loc(name) {
-		ve.load_dense_bf16_into(name, dst, cap, stream)!
-		return true
-	}
-	return false
-}
-
 fn (ve &VisionEncoder) run_vision_linear_bf16_gpu(base_name string, x_dev voidptr, y_dev voidptr, rows int, k_dim int, n_dim int, mut ws VisionWeightScratch, stream cuda.Stream) ! {
 	q := ve.manifest.resolve_quant_tensor(base_name) or {
 		return error('vision linear weight not found: ${base_name}')
@@ -269,25 +356,18 @@ fn (ve &VisionEncoder) run_vision_linear_bf16_gpu(base_name string, x_dev voidpt
 	if q.fmt == .exl3 {
 		return error('EXL3 quantized linear unsupported in native BF16 vision path for ${base_name}')
 	}
-	ve.load_dense_bf16_into('${base_name}.weight', ws.w_buf, ws.w_cap, stream)!
-	rc := cuda.gemv_dense(x_dev, ws.w_buf, y_dev, i32(rows), i32(k_dim), i32(n_dim), 1, stream)
+	w_ptr := ve.resolve_bf16_ptr('${base_name}.weight', ws.w_buf, ws.w_cap, stream)!
+	rc := cuda.gemv_dense(x_dev, w_ptr, y_dev, i32(rows), i32(k_dim), i32(n_dim), 1, stream)
 	if rc != 0 {
 		return error('gemv_dense(bf16) failed for ${base_name} (${rows}x${k_dim}->${n_dim}): rc=${rc}')
 	}
-	if ve.load_optional_bf16_into('${base_name}.bias', ws.aux1, ws.aux1_cap, stream)! {
-		rc_b := cuda.vision_add_bias_bf16(y_dev, ws.aux1, rows, n_dim, stream)
+	b_ptr := ve.resolve_optional_bf16_ptr('${base_name}.bias', ws.aux1, ws.aux1_cap, stream)!
+	if b_ptr != unsafe { nil } {
+		rc_b := cuda.vision_add_bias_bf16(y_dev, b_ptr, rows, n_dim, stream)
 		if rc_b != 0 {
 			return error('vision_add_bias_bf16 failed for ${base_name}: rc=${rc_b}')
 		}
 	}
-}
-
-fn (ve &VisionEncoder) load_optional_f16_into(name string, dst voidptr, cap u64, stream cuda.Stream) !bool {
-	if _ := ve.find_loc(name) {
-		ve.load_dense_f16_into(name, dst, cap, stream)!
-		return true
-	}
-	return false
 }
 
 fn (ve &VisionEncoder) upload_raw_into(loc loader.TensorLoc, dst voidptr, cap u64, stream cuda.Stream) ! {
@@ -306,16 +386,24 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 		return error('vision linear weight not found: ${base_name}')
 	}
 	if q.fmt == .exl3 {
-		ve.upload_raw_into(q.weight, ws.w_buf, ws.w_cap, stream)!
+		pinned_w := if !ve.vcfg.is_pixtral {
+			ve.device_ptrs[q.weight.meta.name] or { unsafe { nil } }
+		} else {
+			unsafe { nil }
+		}
+		w_ptr := if pinned_w != unsafe { nil } {
+			pinned_w
+		} else {
+			ve.upload_raw_into(q.weight, ws.w_buf, ws.w_cap, stream)!
+			ws.w_buf
+		}
 		mut d_suh := voidptr(unsafe { nil })
 		if suh_loc := q.suh {
-			ve.load_dense_f16_into(suh_loc.meta.name, ws.aux1, ws.aux1_cap, stream)!
-			d_suh = ws.aux1
+			d_suh = ve.resolve_f16_ptr(suh_loc.meta.name, ws.aux1, ws.aux1_cap, stream)!
 		}
 		mut d_svh := voidptr(unsafe { nil })
 		if svh_loc := q.svh {
-			ve.load_dense_f16_into(svh_loc.meta.name, ws.aux2, ws.aux2_cap, stream)!
-			d_svh = ws.aux2
+			d_svh = ve.resolve_f16_ptr(svh_loc.meta.name, ws.aux2, ws.aux2_cap, stream)!
 		}
 		k_pad := if q.weight.meta.shape.len >= 2 { int(q.weight.meta.shape[0]) * 16 } else { k_dim }
 		n_pad := if q.weight.meta.shape.len >= 2 { int(q.weight.meta.shape[1]) * 16 } else { n_dim }
@@ -386,7 +474,7 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 			has_suh:         d_suh != unsafe { nil }
 			has_svh:         d_svh != unsafe { nil }
 		}
-		rc := diffusion.exl3_linear_forward_f16_gpu(&desc, x_in, ws.w_buf, d_suh, d_svh, work_x_dev, ws.w_recon, y_out, rows, stream)
+		rc := diffusion.exl3_linear_forward_f16_gpu(&desc, x_in, w_ptr, d_suh, d_svh, work_x_dev, ws.w_recon, y_out, rows, stream)
 		if rc != 0 {
 			return error('gemv_exl3_had_f16_scratch failed for ${base_name} (${rows}x${k_pad}->${n_pad}): rc=${rc}')
 		}
@@ -397,15 +485,16 @@ fn (ve &VisionEncoder) run_vision_linear_gpu(base_name string, x_dev voidptr, y_
 			}
 		}
 	} else {
-		ve.load_dense_f16_into('${base_name}.weight', ws.w_buf, ws.w_cap, stream)!
-		rc := cuda.gemv_dense(x_dev, ws.w_buf, y_dev, i32(rows), i32(k_dim), i32(n_dim), 0, stream)
+		w_ptr := ve.resolve_f16_ptr('${base_name}.weight', ws.w_buf, ws.w_cap, stream)!
+		rc := cuda.gemv_dense(x_dev, w_ptr, y_dev, i32(rows), i32(k_dim), i32(n_dim), 0, stream)
 		if rc != 0 {
 			return error('gemv_dense failed for ${base_name} (${rows}x${k_dim}->${n_dim}): rc=${rc}')
 		}
 	}
 
-	if ve.load_optional_f16_into('${base_name}.bias', ws.aux1, ws.aux1_cap, stream)! {
-		rc_b := cuda.vision_add_bias_f16(y_dev, ws.aux1, rows, n_dim, stream)
+	b_ptr := ve.resolve_optional_f16_ptr('${base_name}.bias', ws.aux1, ws.aux1_cap, stream)!
+	if b_ptr != unsafe { nil } {
+		rc_b := cuda.vision_add_bias_f16(y_dev, b_ptr, rows, n_dim, stream)
 		if rc_b != 0 {
 			return error('vision_add_bias_f16 failed for ${base_name}: rc=${rc_b}')
 		}
@@ -664,8 +753,8 @@ fn (mut ve VisionEncoder) encode_pixtral_patches_gpu(d_patches voidptr, grid_t i
 	ve.run_vision_linear_bf16_gpu('${pfx}.patch_conv', d_patches_bf16, d_hidden, seq_len, patch_dim, h_dim, mut ws, stream)!
 
 	// 2. ln_pre (BF16 RMSNorm, unit_offset=2 uses raw BF16 weight without +1 shift)
-	ve.load_dense_bf16_into('${pfx}.ln_pre.weight', ws.aux1, ws.aux1_cap, stream)!
-	rc_lnp := cuda.rmsnorm_f16(d_hidden, ws.aux1, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
+	ln_pre_w := ve.resolve_bf16_ptr('${pfx}.ln_pre.weight', ws.aux1, ws.aux1_cap, stream)!
+	rc_lnp := cuda.rmsnorm_f16(d_hidden, ln_pre_w, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
 	if rc_lnp != 0 {
 		return error('${pfx}.ln_pre(bf16) failed: rc=${rc_lnp}')
 	}
@@ -678,8 +767,8 @@ fn (mut ve VisionEncoder) encode_pixtral_patches_gpu(d_patches voidptr, grid_t i
 	for layer := 0; layer < vcfg.depth; layer++ {
 		blk := '${pfx}.transformer.layers.${layer}'
 
-		ve.load_dense_bf16_into('${blk}.attention_norm.weight', ws.aux1, ws.aux1_cap, stream)!
-		rc_an := cuda.rmsnorm_f16(d_hidden, ws.aux1, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
+		attn_norm_w := ve.resolve_bf16_ptr('${blk}.attention_norm.weight', ws.aux1, ws.aux1_cap, stream)!
+		rc_an := cuda.rmsnorm_f16(d_hidden, attn_norm_w, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
 		if rc_an != 0 {
 			return error('${blk}.attention_norm(bf16) failed: rc=${rc_an}')
 		}
@@ -703,8 +792,8 @@ fn (mut ve VisionEncoder) encode_pixtral_patches_gpu(d_patches voidptr, grid_t i
 			return error('${blk}.attention.residual(bf16) failed: rc=${rc_r1}')
 		}
 
-		ve.load_dense_bf16_into('${blk}.ffn_norm.weight', ws.aux1, ws.aux1_cap, stream)!
-		rc_fn := cuda.rmsnorm_f16(d_hidden, ws.aux1, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
+		ffn_norm_w := ve.resolve_bf16_ptr('${blk}.ffn_norm.weight', ws.aux1, ws.aux1_cap, stream)!
+		rc_fn := cuda.rmsnorm_f16(d_hidden, ffn_norm_w, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
 		if rc_fn != 0 {
 			return error('${blk}.ffn_norm(bf16) failed: rc=${rc_fn}')
 		}
@@ -724,8 +813,8 @@ fn (mut ve VisionEncoder) encode_pixtral_patches_gpu(d_patches voidptr, grid_t i
 
 	// 4. Optional pre_mm_projector_norm -> patch_merger.merging_layer -> vision_language_adapter (w_in -> gelu_tanh -> w_out)
 	if vcfg.add_pre_mm_projector_layer_norm {
-		ve.load_dense_bf16_into('pre_mm_projector_norm.weight', ws.aux1, ws.aux1_cap, stream)!
-		rc_pmn := cuda.rmsnorm_f16(d_hidden, ws.aux1, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
+		pmn_w := ve.resolve_bf16_ptr('pre_mm_projector_norm.weight', ws.aux1, ws.aux1_cap, stream)!
+		rc_pmn := cuda.rmsnorm_f16(d_hidden, pmn_w, unsafe { nil }, d_norm, i32(seq_len), i32(h_dim), vcfg.layernorm_eps, 0, 2, stream)
 		if rc_pmn != 0 {
 			return error('pre_mm_projector_norm(bf16) failed: rc=${rc_pmn}')
 		}
@@ -901,10 +990,9 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 		blk := '${pfx}.blocks.${layer}'
 
 		// norm1
-		ve.load_dense_f16_into('${blk}.norm1.weight', ws.aux1, ws.aux1_cap, stream)!
-		has_n1_b := ve.load_optional_f16_into('${blk}.norm1.bias', ws.aux2, ws.aux2_cap, stream)!
-		n1_b := if has_n1_b { ws.aux2 } else { unsafe { nil } }
-		rc_n1 := cuda.vision_layernorm_f16(d_norm, d_hidden, ws.aux1, n1_b, seq_len, h_dim, vcfg.layernorm_eps, stream)
+		n1_w := ve.resolve_f16_ptr('${blk}.norm1.weight', ws.aux1, ws.aux1_cap, stream)!
+		n1_b := ve.resolve_optional_f16_ptr('${blk}.norm1.bias', ws.aux2, ws.aux2_cap, stream)!
+		rc_n1 := cuda.vision_layernorm_f16(d_norm, d_hidden, n1_w, n1_b, seq_len, h_dim, vcfg.layernorm_eps, stream)
 		if rc_n1 != 0 {
 			return error('${blk}.norm1 failed: rc=${rc_n1}')
 		}
@@ -940,10 +1028,9 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 		}
 
 		// norm2
-		ve.load_dense_f16_into('${blk}.norm2.weight', ws.aux1, ws.aux1_cap, stream)!
-		has_n2_b := ve.load_optional_f16_into('${blk}.norm2.bias', ws.aux2, ws.aux2_cap, stream)!
-		n2_b := if has_n2_b { ws.aux2 } else { unsafe { nil } }
-		rc_n2 := cuda.vision_layernorm_f16(d_norm, d_hidden, ws.aux1, n2_b, seq_len, h_dim, vcfg.layernorm_eps, stream)
+		n2_w := ve.resolve_f16_ptr('${blk}.norm2.weight', ws.aux1, ws.aux1_cap, stream)!
+		n2_b := ve.resolve_optional_f16_ptr('${blk}.norm2.bias', ws.aux2, ws.aux2_cap, stream)!
+		rc_n2 := cuda.vision_layernorm_f16(d_norm, d_hidden, n2_w, n2_b, seq_len, h_dim, vcfg.layernorm_eps, stream)
 		if rc_n2 != 0 {
 			return error('${blk}.norm2 failed: rc=${rc_n2}')
 		}
@@ -966,10 +1053,9 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 			if ve.find_loc('${ds_pfx}.norm.weight') == none {
 				return error('missing configured DeepStack tap weight: ${ds_pfx}.norm.weight (layer=${layer}, tap_idx=${tap_idx})')
 			}
-			ve.load_dense_f16_into('${ds_pfx}.norm.weight', ws.aux1, ws.aux1_cap, stream)!
-			has_ds_b := ve.load_optional_f16_into('${ds_pfx}.norm.bias', ws.aux2, ws.aux2_cap, stream)!
-			ds_b := if has_ds_b { ws.aux2 } else { unsafe { nil } }
-			rc_dsn := cuda.vision_layernorm_f16(d_norm, d_hidden, ws.aux1, ds_b, seq_len, h_dim, vcfg.layernorm_eps, stream)
+			ds_w := ve.resolve_f16_ptr('${ds_pfx}.norm.weight', ws.aux1, ws.aux1_cap, stream)!
+			ds_b := ve.resolve_optional_f16_ptr('${ds_pfx}.norm.bias', ws.aux2, ws.aux2_cap, stream)!
+			rc_dsn := cuda.vision_layernorm_f16(d_norm, d_hidden, ds_w, ds_b, seq_len, h_dim, vcfg.layernorm_eps, stream)
 			if rc_dsn != 0 {
 				return error('deepstack[${tap_idx}].norm failed: rc=${rc_dsn}')
 			}
@@ -989,10 +1075,9 @@ fn (mut ve VisionEncoder) encode_device_patches_gpu(d_patches voidptr, grid_t in
 	}
 
 	// 4. Patch merger (use_postshuffle_norm = False: norm on hidden_size=1152 BEFORE reshaping [N/4, 4608])
-	ve.load_dense_f16_into('${pfx}.merger.norm.weight', ws.aux1, ws.aux1_cap, stream)!
-	has_mn_b := ve.load_optional_f16_into('${pfx}.merger.norm.bias', ws.aux2, ws.aux2_cap, stream)!
-	mn_b := if has_mn_b { ws.aux2 } else { unsafe { nil } }
-	rc_mn := cuda.vision_layernorm_f16(d_norm, d_hidden, ws.aux1, mn_b, seq_len, h_dim, vcfg.layernorm_eps, stream)
+	mn_w := ve.resolve_f16_ptr('${pfx}.merger.norm.weight', ws.aux1, ws.aux1_cap, stream)!
+	mn_b := ve.resolve_optional_f16_ptr('${pfx}.merger.norm.bias', ws.aux2, ws.aux2_cap, stream)!
+	rc_mn := cuda.vision_layernorm_f16(d_norm, d_hidden, mn_w, mn_b, seq_len, h_dim, vcfg.layernorm_eps, stream)
 	if rc_mn != 0 {
 		return error('merger.norm failed: rc=${rc_mn}')
 	}
