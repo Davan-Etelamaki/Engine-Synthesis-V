@@ -417,8 +417,9 @@ fn svdquant_quant_shared_act_w4(x_bf16 voidptr, rows int, k_dim int, group_size 
 // weight matrix with suh/svh FWHT-128 folded in, eliminating repeated trellis
 // reconstruction across denoising steps. Stored in ws.bf16_cache so
 // free_gpu_weights synchronizes ws.fp8_stream and frees every buffer cleanly.
-// Returns nil when unsupported, VRAM headroom (< 2.5 GiB) is insufficient, or
-// any CUDA allocation/kernel call fails so the caller falls back cleanly to
+// Returns nil when unsupported, VRAM headroom (< 8 GiB) is insufficient,
+// the 4 GiB per-runtime EXL3 cache cap would be exceeded, or any CUDA
+// allocation/kernel call fails so the caller falls back cleanly to
 // exl3_linear_forward_f16_gpu.
 fn exl3_get_or_cache_had_bf16(layer GpuExl3Layer, k_dim int, n_dim int, mut ws GpuModelWeights, stream cuda.Stream) voidptr {
 	if !cuda.is_cuda_enabled() || layer.trellis == unsafe { nil } {
@@ -434,8 +435,16 @@ fn exl3_get_or_cache_had_bf16(layer GpuExl3Layer, k_dim int, n_dim int, mut ws G
 			return cached.dev_ptr
 		}
 	}
+	mut current_cached_bytes := u64(0)
+	for k, buf in ws.bf16_cache {
+		if k.starts_with('__exl3_had_bf16__:') {
+			current_cached_bytes = checked_add_u64(current_cached_bytes, buf.bytes) or {
+				return unsafe { nil }
+			}
+		}
+	}
 	free_b, _ := cuda.mem_info_bytes() or { return unsafe { nil } }
-	if !exl3_dequant_cache_can_fit(free_b, k_dim, n_dim) {
+	if !exl3_dequant_cache_can_fit(free_b, current_cached_bytes, k_dim, n_dim) {
 		return unsafe { nil }
 	}
 	elems := checked_mul_u64(u64(k_dim), u64(n_dim)) or { return unsafe { nil } }

@@ -430,9 +430,11 @@ pub fn exl3_linear_forward_f16_gpu(desc &Exl3LinearDesc, x voidptr, trellis void
 		stream)
 }
 
-// Reserve >= 2.5 GiB of free VRAM for activations, attention scratch, and other
-// resident components before caching a dequantized EXL3 BF16 weight matrix.
-const exl3_dequant_cache_min_free_vram_bytes = u64(2684354560)
+// Reserve >= 8 GiB of free VRAM for activations, VAE, cuBLAS scratch, and other
+// resident components before caching a dequantized EXL3 BF16 weight matrix, and
+// cap total cached EXL3 BF16 weights per runtime at 4 GiB.
+const exl3_dequant_cache_min_free_vram_bytes = u64(8) * 1024 * 1024 * 1024
+const exl3_dequant_cache_max_bytes = u64(4) * 1024 * 1024 * 1024
 
 // exl3_dequant_cache_supported reports whether cuda.eg2_dequant_exl3_had_f32
 // supports folding suh/svh FWHT-128 into a dense [n_dim, k_dim] weight matrix
@@ -455,14 +457,19 @@ fn exl3_dequant_cache_key(trellis voidptr, suh voidptr, svh voidptr, k_dim int, 
 
 // exl3_dequant_cache_can_fit verifies via checked integer arithmetic that
 // allocating both the transient FP32 dequant buffer and the persistent BF16
-// cached weight buffer keeps at least exl3_dequant_cache_min_free_vram_bytes free.
-fn exl3_dequant_cache_can_fit(free_vram_bytes u64, k_dim int, n_dim int) bool {
+// cached weight buffer keeps at least exl3_dequant_cache_min_free_vram_bytes free
+// and keeps total cached EXL3 BF16 weights within exl3_dequant_cache_max_bytes.
+fn exl3_dequant_cache_can_fit(free_vram_bytes u64, current_cached_bytes u64, k_dim int, n_dim int) bool {
 	if k_dim <= 0 || n_dim <= 0 {
 		return false
 	}
 	elems := checked_mul_u64(u64(k_dim), u64(n_dim)) or { return false }
 	bf16_bytes := checked_mul_u64(elems, u64(2)) or { return false }
 	f32_bytes := checked_mul_u64(elems, u64(4)) or { return false }
+	projected_cached := checked_add_u64(current_cached_bytes, bf16_bytes) or { return false }
+	if projected_cached > exl3_dequant_cache_max_bytes {
+		return false
+	}
 	transient_need := checked_add_u64(bf16_bytes, f32_bytes) or { return false }
 	required := checked_add_u64(transient_need, exl3_dequant_cache_min_free_vram_bytes) or {
 		return false
