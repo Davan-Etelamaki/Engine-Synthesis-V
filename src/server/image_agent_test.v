@@ -1307,3 +1307,182 @@ fn test_agent_diffusion_edit_stale_and_unloaded_model_resolution() {
 		get_image_interrupt_epoch())
 	assert ok_out.ok, 'expected stale active_model fallback to succeed, got: ${ok_out.summary}'
 }
+
+fn make_agent_test_bmp_b64(w int, h int, r u8, g u8, b u8) string {
+	row_stride := ((w * 3 + 3) / 4) * 4
+	pix_size := row_stride * h
+	file_size := 54 + pix_size
+	mut buf := []u8{len: file_size}
+	buf[0] = `B`
+	buf[1] = `M`
+	buf[2] = u8(file_size & 0xff)
+	buf[3] = u8((file_size >> 8) & 0xff)
+	buf[4] = u8((file_size >> 16) & 0xff)
+	buf[5] = u8((file_size >> 24) & 0xff)
+	buf[10] = 54
+	buf[14] = 40
+	buf[18] = u8(w & 0xff)
+	buf[19] = u8((w >> 8) & 0xff)
+	buf[22] = u8(h & 0xff)
+	buf[23] = u8((h >> 8) & 0xff)
+	buf[26] = 1
+	buf[28] = 24
+	buf[34] = u8(pix_size & 0xff)
+	buf[35] = u8((pix_size >> 8) & 0xff)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := 54 + y * row_stride + x * 3
+			buf[off] = b
+			buf[off + 1] = g
+			buf[off + 2] = r
+		}
+	}
+	return base64.encode(buf)
+}
+
+fn test_agent_reference_images_png_and_bmp_normalized() {
+	mut mock := &MockAgentUpstreamState{
+		responses: [
+			[
+				'{"choices":[{"delta":{"content":"Using both references."},"finish_reason":"stop"}]}',
+			],
+		]
+	}
+	_, up_port := start_mock_agent_upstream(mut mock)
+	defer {
+		stop_mock_agent_upstream(mut mock)
+	}
+	configure_prompt_assist_with_policy('http://127.0.0.1:${up_port}/v1/chat/completions', 'mock-ref',
+		'', '127.0.0.0/8') or { panic(err) }
+	_, mut h := agent_test_handler()
+	base_b64 := make_agent_test_png_b64(8, 8, 20, 40, 60)
+	ref_png_b64 := make_agent_test_png_b64(8, 8, 200, 30, 30)
+	ref_bmp_b64 := make_agent_test_bmp_b64(4, 4, 30, 200, 30)
+	req_json := '{"session_id":"sess_ref_ok","instruction":"Match references","image_b64":"${base_b64}","reference_images":[{"image_b64":"data:image/png;base64,${ref_png_b64}","label":"palette\\nref.png"},{"image_b64":"${ref_bmp_b64}","label":"texture.bmp"}]}'
+	req_map := decode_json_object(req_json) or { panic(err) }
+	mut pair_ln, mut srv, mut cli := open_loopback_conn_pair()
+	defer {
+		pair_ln.close() or {}
+		cli.close() or {}
+	}
+	h.stream_image_agent_edit_map(req_map, 'req_ref_1', mut srv)
+	srv.close() or {}
+	sse := read_all_conn(mut cli)
+	assert sse.contains('"status":"completed"')
+
+	mock.mu.@lock()
+	first_body := if mock.bodies.len > 0 { mock.bodies[0] } else { '' }
+	mock.mu.unlock()
+	assert first_body.count('"type":"image_url"') == 3
+	assert first_body.contains('User reference 1: paletteref.png')
+	assert first_body.contains('User reference 2: texture.bmp')
+	assert first_body.contains('data:image/png;base64,')
+	assert !first_body.contains('data:image/bmp;base64,')
+	assert !first_body.contains('base64,Qk')
+}
+
+fn test_agent_pinned_references_survive_frame_eviction() {
+	mut s := ImageAgentSession{
+		session_id:     'sess_ref_pin'
+		base_width:     8
+		base_height:    8
+		base_thumb_b64: 'BASE_THUMB'
+	}
+	s.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'Apply style'
+		images:  [
+			ImageAgentAttachment{ b64: 'BASE_THUMB', label: 'Base:' },
+			ImageAgentAttachment{ b64: 'PIN_REF_1', label: 'User reference 1: a.png', pinned: true },
+			ImageAgentAttachment{ b64: 'PIN_REF_2', label: 'User reference 2: b.png', pinned: true },
+		]
+	}
+	for i := 0; i < image_agent_max_kept_vision_frames + 3; i++ {
+		s.messages << ImageAgentMessage{
+			role:    'user'
+			content: 'Visual preview ${i}'
+			images:  [ImageAgentAttachment{ b64: 'PREV_${i}', label: 'Preview ${i}' }]
+		}
+	}
+	req_json := build_agent_upstream_request_json('test', 'medium', &s)
+	assert req_json.contains('BASE_THUMB')
+	assert req_json.contains('PIN_REF_1')
+	assert req_json.contains('PIN_REF_2')
+	assert req_json.contains('PREV_${image_agent_max_kept_vision_frames + 2}')
+	assert !req_json.contains('PREV_0')
+
+	// Enforce total pinned cap across messages.
+	for i := 0; i < image_agent_max_ref_attachments; i++ {
+		s.messages << ImageAgentMessage{
+			role:    'user'
+			content: 'More ref ${i}'
+			images:  [ImageAgentAttachment{ b64: 'EXTRA_PIN_${i}', label: 'Ref ${i}', pinned: true }]
+		}
+	}
+	capped_json := build_agent_upstream_request_json('test', 'medium', &s)
+	assert !capped_json.contains('PIN_REF_1')
+	assert !capped_json.contains('PIN_REF_2')
+	assert capped_json.contains('EXTRA_PIN_${image_agent_max_ref_attachments - 1}')
+}
+
+fn test_agent_reference_images_invalid_fails_closed_no_mutation() {
+	configure_prompt_assist_with_policy('http://127.0.0.1:1/v1/chat/completions', 'mock-fail', '',
+		'127.0.0.0/8') or { panic(err) }
+	_, mut h := agent_test_handler()
+	png_b64 := make_agent_test_png_b64(4, 4, 10, 20, 30)
+
+	// 1. Over-count (> 8) must fail closed without creating session state.
+	mut items := []string{}
+	for _ in 0 .. image_agent_max_ref_attachments + 1 {
+		items << '{"image_b64":"${png_b64}"}'
+	}
+	over_map := decode_json_object('{"session_id":"sess_ref_over","instruction":"x","reference_images":[${items.join(',')}]}') or {
+		panic(err)
+	}
+	mut ln1, mut srv1, mut cli1 := open_loopback_conn_pair()
+	defer {
+		ln1.close() or {}
+		cli1.close() or {}
+	}
+	h.stream_image_agent_edit_map(over_map, 'req_ref_over', mut srv1)
+	srv1.close() or {}
+	sse1 := read_all_conn(mut cli1)
+	assert sse1.contains('"error_code":"invalid_attachment"')
+	mut store := unsafe { global_image_agent_store }
+	assert store.get('sess_ref_over', time.now().unix_milli()) == none
+
+	// 2. Corrupt attachment on existing session must fail closed without mutating messages.
+	mut sess := store.acquire_for_edit('sess_ref_exist', time.now().unix_milli()) or { panic(err) }
+	sess.messages << ImageAgentMessage{ role: 'user', content: 'Initial' }
+	store.release_edit('sess_ref_exist', time.now().unix_milli())
+	bad_map := decode_json_object('{"session_id":"sess_ref_exist","instruction":"second","reference_images":[{"image_b64":"bm90LWFuLWltYWdl"}]}') or {
+		panic(err)
+	}
+	mut ln2, mut srv2, mut cli2 := open_loopback_conn_pair()
+	defer {
+		ln2.close() or {}
+		cli2.close() or {}
+	}
+	h.stream_image_agent_edit_map(bad_map, 'req_ref_bad', mut srv2)
+	srv2.close() or {}
+	sse2 := read_all_conn(mut cli2)
+	assert sse2.contains('"error_code":"invalid_attachment"')
+	sess.mu.@lock()
+	assert sess.messages.len == 1
+	assert sess.messages[0].content == 'Initial'
+	sess.mu.unlock()
+}
+
+fn build_agent_upstream_request_json(model string, reasoning_effort string, s &ImageAgentSession) string {
+	return build_agent_upstream_request_json_ex(model, reasoning_effort, s, false, false)
+}
+
+fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json string, entry_epoch i64) ImageAgentToolOutcome {
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	return execute_agent_tool_call_with_ctx(mut s, tool_name, args_json, entry_epoch, '', mut
+		nil_ctx)
+}
+
+fn image_agent_tool_schemas_json() string {
+	return image_agent_tool_schemas_json_ex(false, false)
+}

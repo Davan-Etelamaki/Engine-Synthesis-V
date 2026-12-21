@@ -108,15 +108,21 @@ fn env_or_default(primary string, env_keys []string, fallback string) string {
 	return fallback
 }
 
+fn resolve_web_tools_config(cfg config.RuntimeConfig) WebToolsConfig {
+	return WebToolsConfig{
+		searxng_url:  env_or_default(cfg.searxng_url, ['SEARXNG_API_BASE', 'ES_SEARXNG_URL'], '')
+		allowed_nets: env_or_default(cfg.web_fetch_allowed_nets, [
+			'WEB_FETCH_ALLOWED_NETS',
+			'ES_WEB_FETCH_ALLOWED_NETS',
+		], '')
+		obscura_bin:  env_or_default(cfg.obscura_bin, ['ES_OBSCURA_BIN'], '')
+	}
+}
+
 pub fn new_server_tool_context(cfg config.RuntimeConfig) &ServerToolContext {
 	data_dir := env_or_default(cfg.memory_data_dir, ['ES_MEMORY_DATA_DIR'], os.join_path(os.temp_dir(),
 		'esv_memory'))
-	searxng_url := env_or_default(cfg.searxng_url, ['SEARXNG_API_BASE', 'ES_SEARXNG_URL'], '')
-	allowed_nets := env_or_default(cfg.web_fetch_allowed_nets, [
-		'WEB_FETCH_ALLOWED_NETS',
-		'ES_WEB_FETCH_ALLOWED_NETS',
-	], '')
-	obscura_bin := env_or_default(cfg.obscura_bin, ['ES_OBSCURA_BIN'], '')
+	web_cfg := resolve_web_tools_config(cfg)
 	mut store := storage.new_native_memory_store(data_dir) or {
 		fallback_dir := os.join_path(os.temp_dir(), 'esv_memory_fallback')
 		storage.new_native_memory_store(fallback_dir) or { &storage.NativeMemoryStore{} }
@@ -142,11 +148,7 @@ pub fn new_server_tool_context(cfg config.RuntimeConfig) &ServerToolContext {
 		session_growth: cognition.new_session_growth_tracker()
 		loop_table:     cognition.LoopBreakerTable{}
 		cfg:            cfg
-		web_cfg:        WebToolsConfig{
-			searxng_url:  searxng_url
-			allowed_nets: allowed_nets
-			obscura_bin:  obscura_bin
-		}
+		web_cfg:        web_cfg
 		guard_mode:     cfg.guard_score_mode
 		image_mode:     multimodal.parse_image_guard_mode(cfg.image_guard_mode)
 		enabled:        cfg.server_tools_enabled
@@ -163,6 +165,7 @@ fn (mut h Handler) get_tool_ctx() &ServerToolContext {
 		h.tool_ctx = new_server_tool_context(cfg)
 	} else {
 		h.tool_ctx.cfg = cfg
+		h.tool_ctx.web_cfg = resolve_web_tools_config(cfg)
 		h.tool_ctx.enabled = cfg.server_tools_enabled
 		h.tool_ctx.guard_mode = cfg.guard_score_mode
 		h.tool_ctx.image_mode = multimodal.parse_image_guard_mode(cfg.image_guard_mode)

@@ -243,7 +243,7 @@ fn clamp_unit_f64(v f64, fallback f64) f64 {
 	return v
 }
 
-fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json string, entry_epoch i64) ImageAgentToolOutcome {
+fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, args_json string, entry_epoch i64, req_id string, mut tool_ctx &ServerToolContext) ImageAgentToolOutcome {
 	args_map := if args_json.trim_space().len > 0 {
 		decode_json_object(args_json) or {
 			return ImageAgentToolOutcome{
@@ -563,6 +563,68 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 				ask_question:    q
 				ask_options:     opts
 				allow_free_text: allow_ft
+			}
+		}
+		'web_search', 'web_fetch' {
+			if voidptr(tool_ctx) == unsafe { nil } || !tool_ctx.enabled {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'web_tools_disabled'
+					result_json: '{"ok":false,"error_code":"web_tools_disabled"}'
+					summary:     'Web tools are disabled on this server'
+				}
+			}
+			raw := execute_server_tool(mut tool_ctx, req_id, s.session_id, tool_name, args_json)
+			mut ok := false
+			mut err_code := ''
+			mut summary := if tool_name == 'web_search' {
+				'Completed web search'
+			} else {
+				'Fetched web page'
+			}
+			if parsed := decode_json_object(raw) {
+				if sv := parsed['success'] {
+					if sv is bool {
+						ok = sv
+					}
+				}
+				if !ok {
+					if ec := parsed['error_code'] {
+						if ec !is json2.Null {
+							err_code = ec.str().trim_space()
+						}
+					}
+					if err_code.len == 0 {
+						err_code = 'web_tool_failed'
+					}
+					mut err_detail := err_code
+					if ev := parsed['error'] {
+						if ev !is json2.Null {
+							raw_err := ev.str().trim_space()
+							if raw_err.len > 0 {
+								err_detail = sanitize_agent_error_detail(raw_err, err_code)
+							}
+						}
+					}
+					summary = if tool_name == 'web_search' {
+						'Web search failed: ${err_detail}'
+					} else {
+						'Web fetch failed: ${err_detail}'
+					}
+				}
+			} else {
+				err_code = 'invalid_web_tool_response'
+				summary = if tool_name == 'web_search' {
+					'Web search failed: invalid_web_tool_response'
+				} else {
+					'Web fetch failed: invalid_web_tool_response'
+				}
+			}
+			return ImageAgentToolOutcome{
+				ok:          ok
+				error_code:  err_code
+				result_json: raw
+				summary:     summary
 			}
 		}
 		else {

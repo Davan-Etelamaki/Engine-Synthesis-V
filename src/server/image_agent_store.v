@@ -2,6 +2,7 @@
 // (/v1/image/agent/edit & /commit).
 module server
 
+import json2
 import sync
 import time
 
@@ -10,6 +11,8 @@ const image_agent_session_ttl_ms = i64(15) * 60 * 1000
 const image_agent_max_staged_layers_per_session = 64
 const image_agent_max_staged_bytes_per_session = i64(96) * 1024 * 1024
 const image_agent_max_thumb_dim = 256
+const image_agent_max_ref_attachments = 8
+const image_agent_max_ref_b64_bytes = 20 * 1024 * 1024
 const image_agent_per_turn_timeout_ms = i64(60_000)
 const image_agent_total_deadline_ms = i64(24) * 60 * 60 * 1000
 const image_agent_max_messages = 64
@@ -37,8 +40,9 @@ struct ImageAgentStagedLayer {
 }
 
 struct ImageAgentAttachment {
-	b64   string
-	label string
+	b64    string
+	label  string
+	pinned bool
 }
 
 struct ImageAgentMessage {
@@ -262,4 +266,79 @@ fn normalize_reasoning_effort(raw string) string {
 		'high' { 'high' }
 		else { 'medium' }
 	}
+}
+
+fn sanitize_agent_attachment_label(raw string) string {
+	tr := raw.trim_space()
+	if tr.len == 0 {
+		return ''
+	}
+	mut out := []u8{cap: if tr.len < 64 { tr.len } else { 64 }}
+	for b in tr.bytes() {
+		if out.len >= 64 {
+			break
+		}
+		if b >= 0x20 && b != 0x7f {
+			out << b
+		}
+	}
+	return out.bytestr().trim_space()
+}
+
+fn parse_agent_reference_images(req_map map[string]json2.Any) ![]ImageAgentAttachment {
+	raw_any := req_map['reference_images'] or { return []ImageAgentAttachment{} }
+	if raw_any is json2.Null {
+		return []ImageAgentAttachment{}
+	}
+	if raw_any !is []json2.Any {
+		return error('reference_images must be an array')
+	}
+	arr := raw_any.as_array()
+	if arr.len == 0 {
+		return []ImageAgentAttachment{}
+	}
+	if arr.len > image_agent_max_ref_attachments {
+		return error('reference_images exceeds max ${image_agent_max_ref_attachments} attachments')
+	}
+	mut out := []ImageAgentAttachment{cap: arr.len}
+	for i, item in arr {
+		if item !is map[string]json2.Any {
+			return error('reference_images[${i}] must be an object')
+		}
+		im := item.as_map()
+		raw_b64 := if v := im['image_b64'] {
+			if v is json2.Null { '' } else { v.str().trim_space() }
+		} else {
+			''
+		}
+		if raw_b64.len == 0 {
+			return error('reference_images[${i}].image_b64 is required')
+		}
+		if raw_b64.len > image_agent_max_ref_b64_bytes {
+			return error('reference_images[${i}].image_b64 exceeds ${image_agent_max_ref_b64_bytes} bytes')
+		}
+		px := decode_bounded_image_b64(raw_b64, 'reference_image')!
+		rgba := to_rgba_u8(px)!
+		png_b64 := make_thumb_b64(rgba, px.width, px.height)
+		if png_b64.len == 0 {
+			return error('reference_images[${i}] failed PNG normalization')
+		}
+		raw_label := if lv := im['label'] {
+			if lv is json2.Null { '' } else { lv.str() }
+		} else {
+			''
+		}
+		clean_label := sanitize_agent_attachment_label(raw_label)
+		label := if clean_label.len > 0 {
+			'User reference ${i + 1}: ${clean_label}'
+		} else {
+			'User reference ${i + 1}'
+		}
+		out << ImageAgentAttachment{
+			b64:    png_b64
+			label:  label
+			pinned: true
+		}
+	}
+	return out
 }

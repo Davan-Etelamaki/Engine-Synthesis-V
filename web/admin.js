@@ -3821,7 +3821,7 @@ function imgStudioRenderSelectionOverlay(previewFn) {
 }
 const IMG_STUDIO_MAX_GALLERY = 24;
 const IMG_STUDIO_ASSIST_MAX_B64_BYTES = 6 * 1024 * 1024;
-const IMG_STUDIO_ALLOWED_MIMES = ['image/png', 'image/jpeg', 'image/webp'];
+const IMG_STUDIO_ALLOWED_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/bmp', 'image/x-ms-bmp'];
 const IMG_STUDIO_PREPROCESSORS = [
     'none', 'canny', 'scribble', 'sketch', 'softedge', 'lineart', 'tile',
     'invert', 'threshold', 'mlsd', 'normal', 'depth', 'openpose', 'seg',
@@ -4236,7 +4236,7 @@ function imgStudioSafeDataUrl(raw) {
     const s = String(raw || '').trim();
     if (!s)
         return '';
-    const m = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(s);
+    const m = /^data:(image\/(?:png|jpeg|webp|bmp|x-ms-bmp));base64,/i.exec(s);
     if (m)
         return s;
     if (s.startsWith('data:'))
@@ -4249,6 +4249,8 @@ function imgStudioMimeToExt(mime, fallbackFmt) {
         return 'jpg';
     if (m === 'image/webp')
         return 'webp';
+    if (m === 'image/bmp' || m === 'image/x-ms-bmp')
+        return 'bmp';
     if (m === 'image/png')
         return 'png';
     return imgStudioSafeFmt(fallbackFmt);
@@ -5190,17 +5192,20 @@ function imgStudioBuildCnSelectOptions(sel, selectedVal, activeModelArch) {
     }
 }
 function imgStudioReadImageFileAsDataUrl(file, cb) {
-    if (!file || !imgStudioIsAllowedMime(file.type)) {
-        imgStudioSetStatus('unsupported image type (use PNG, JPEG, or WebP)', undefined, true);
+    const hasBmpExt = !!(file && !file.type && /\.bmp$/i.test(String(file.name || '')));
+    if (!file || (!imgStudioIsAllowedMime(file.type) && !hasBmpExt)) {
+        imgStudioSetStatus('unsupported image type (use PNG, JPEG, WebP, or BMP)', undefined, true);
         return;
     }
     const rd = new FileReader();
     rd.onload = () => {
-        const res = String(rd.result || '');
-        if (/^data:image\/(?:png|jpeg|webp);base64,/i.test(res))
+        let res = String(rd.result || '');
+        if (hasBmpExt && /^data:(?:application\/octet-stream)?;base64,/i.test(res))
+            res = 'data:image/bmp;base64,' + res.replace(/^data:(?:application\/octet-stream)?;base64,/i, '');
+        if (/^data:image\/(?:png|jpeg|webp|bmp|x-ms-bmp);base64,/i.test(res))
             cb(res);
         else
-            imgStudioSetStatus('invalid image data URL (use PNG, JPEG, or WebP)', undefined, true);
+            imgStudioSetStatus('invalid image data URL (use PNG, JPEG, WebP, or BMP)', undefined, true);
     };
     rd.readAsDataURL(file);
 }
@@ -7584,7 +7589,9 @@ function imgStudioBuildPayload(isEdit, opts) {
 }
 function imgStudioSafeMime(raw, fallback) {
     const m = String(raw || '').trim().toLowerCase();
-    return (m === 'image/png' || m === 'image/jpeg' || m === 'image/webp') ? m : fallback;
+    if (m === 'image/x-ms-bmp')
+        return 'image/bmp';
+    return (m === 'image/png' || m === 'image/jpeg' || m === 'image/webp' || m === 'image/bmp') ? m : fallback;
 }
 function imgStudioSafeFmt(raw) {
     const f = String(raw || '').trim().toLowerCase();
@@ -11552,12 +11559,14 @@ function imgStudioResetAiEditChat() {
         imgStudioRenderCnUnits();
 }
 // ---------- Agentic Image Edit Chat (POST /v1/image/agent/edit + /commit) ----------
+const IMG_STUDIO_AGENT_MAX_REFS = 8;
 const imgStudioAgentState = {
     sessionId: '',
     running: false,
     runSeq: 0,
     maxTurns: 12,
     staged: [],
+    attachments: [],
     toolCards: new Map(),
     turnMsgEls: new Map(),
     turnThinkEls: new Map(),
@@ -11582,9 +11591,13 @@ function imgStudioAgentResizeComposer() {
     const compEl = document.getElementById('img_agent_composer_input');
     if (!compEl)
         return;
+    const prevH = compEl.style.height;
     compEl.style.height = 'auto';
-    const nextH = Math.max(68, Math.min(180, compEl.scrollHeight || 68));
-    compEl.style.height = nextH + 'px';
+    const nextH = Math.max(68, Math.min(180, compEl.scrollHeight || 68)) + 'px';
+    if (prevH !== nextH)
+        compEl.style.height = nextH;
+    else
+        compEl.style.height = prevH;
 }
 function imgStudioSetRailTab(which) {
     const mode = which === 'controls' ? 'controls' : 'agent';
@@ -11656,9 +11669,6 @@ function imgStudioAgentSyncBadge() {
     const stopBtn = document.getElementById('img_agent_stop_btn');
     if (stopBtn)
         stopBtn.disabled = !isRunning;
-    const compEl = document.getElementById('img_agent_composer_input');
-    if (compEl)
-        compEl.disabled = isRunning;
 }
 function imgStudioAgentClearToolTimers() {
     imgStudioAgentState.toolCards.forEach((rec) => {
@@ -11744,6 +11754,8 @@ function imgStudioAgentClearLocalUi(resetSession) {
         stagedList.innerHTML = '';
     if (resetSession) {
         imgStudioAgentState.sessionId = '';
+        imgStudioAgentState.attachments = [];
+        imgStudioAgentRenderAttachments();
         const logEl = document.getElementById('img_agent_chat_log');
         if (logEl)
             logEl.innerHTML = '';
@@ -11752,7 +11764,90 @@ function imgStudioAgentClearLocalUi(resetSession) {
     }
     imgStudioAgentSyncBadge();
 }
-function imgStudioAgentAddUserMsg(text) {
+function imgStudioAgentRenderAttachments() {
+    const listEl = document.getElementById('img_agent_attachments_list');
+    if (!listEl)
+        return;
+    listEl.textContent = '';
+    const items = Array.isArray(imgStudioAgentState.attachments) ? imgStudioAgentState.attachments : [];
+    if (items.length === 0) {
+        listEl.style.display = 'none';
+        return;
+    }
+    listEl.style.display = 'flex';
+    items.forEach((att, idx) => {
+        if (!att)
+            return;
+        const safeUrl = imgStudioSafeDataUrl(att.dataUrl);
+        if (!safeUrl)
+            return;
+        const chip = document.createElement('div');
+        chip.className = 'img-agent-att-chip';
+        const img = document.createElement('img');
+        img.src = safeUrl;
+        img.alt = String(att.name || ('ref_' + (idx + 1)));
+        const nameEl = document.createElement('span');
+        nameEl.className = 'img-agent-att-name';
+        nameEl.textContent = String(att.name || ('ref_' + (idx + 1)));
+        nameEl.title = String(att.name || ('ref_' + (idx + 1)));
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'img-agent-att-rm';
+        rmBtn.setAttribute('aria-label', 'Remove attachment ' + nameEl.textContent);
+        rmBtn.title = 'Remove';
+        rmBtn.textContent = '×';
+        rmBtn.addEventListener('click', () => imgStudioAgentRemoveAttachment(idx));
+        chip.appendChild(img);
+        chip.appendChild(nameEl);
+        chip.appendChild(rmBtn);
+        listEl.appendChild(chip);
+    });
+}
+function imgStudioAgentRemoveAttachment(idx) {
+    if (!Array.isArray(imgStudioAgentState.attachments))
+        return;
+    if (idx < 0 || idx >= imgStudioAgentState.attachments.length)
+        return;
+    imgStudioAgentState.attachments.splice(idx, 1);
+    imgStudioAgentRenderAttachments();
+}
+function imgStudioAgentAddAttachments(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0)
+        return;
+    const remaining = IMG_STUDIO_AGENT_MAX_REFS - imgStudioAgentState.attachments.length;
+    if (remaining <= 0) {
+        imgStudioAgentSetStatus('Max ' + IMG_STUDIO_AGENT_MAX_REFS + ' reference images per message', true);
+        return;
+    }
+    const batch = files.slice(0, remaining);
+    if (files.length > remaining)
+        imgStudioAgentSetStatus('Attached first ' + remaining + ' image(s) (max ' + IMG_STUDIO_AGENT_MAX_REFS + ')', false);
+    batch.forEach((f) => {
+        const hasBmpExt = !!(f && !f.type && /\.bmp$/i.test(String(f.name || '')));
+        if (!imgStudioIsAllowedMime(f.type) && !hasBmpExt) {
+            imgStudioAgentSetStatus('Unsupported image type (use PNG, JPEG, WebP, or BMP)', true);
+            return;
+        }
+        imgStudioReadImageFileAsDataUrl(f, (dataUrl) => {
+            if (imgStudioAgentState.attachments.length >= IMG_STUDIO_AGENT_MAX_REFS)
+                return;
+            const safeUrl = imgStudioSafeDataUrl(dataUrl);
+            if (!safeUrl) {
+                imgStudioAgentSetStatus('Invalid image data URL (use PNG, JPEG, WebP, or BMP)', true);
+                return;
+            }
+            const nextIdx = imgStudioAgentState.attachments.length + 1;
+            imgStudioAgentState.attachments.push({
+                name: String(f.name || ('ref_' + nextIdx)),
+                dataUrl: safeUrl,
+            });
+            imgStudioAgentRenderAttachments();
+            imgStudioAgentSetStatus('Attached ' + imgStudioAgentState.attachments.length + ' reference(s)', false);
+        });
+    });
+}
+function imgStudioAgentAddUserMsg(text, attachments) {
     const logEl = document.getElementById('img_agent_chat_log');
     if (!logEl)
         return;
@@ -11765,6 +11860,23 @@ function imgStudioAgentAddUserMsg(text) {
     body.textContent = String(text);
     msg.appendChild(head);
     msg.appendChild(body);
+    if (Array.isArray(attachments) && attachments.length > 0) {
+        const refsWrap = document.createElement('div');
+        refsWrap.className = 'img-agent-msg-refs';
+        attachments.forEach((att, idx) => {
+            const safeUrl = att ? imgStudioSafeDataUrl(att.dataUrl) : '';
+            if (!safeUrl)
+                return;
+            const img = document.createElement('img');
+            img.src = safeUrl;
+            const label = String(att.name || ('ref_' + (idx + 1)));
+            img.alt = label;
+            img.title = label;
+            refsWrap.appendChild(img);
+        });
+        if (refsWrap.childNodes.length > 0)
+            msg.appendChild(refsWrap);
+    }
     logEl.appendChild(msg);
     imgStudioAgentScrollLog(true);
 }
@@ -12636,6 +12748,10 @@ async function imgStudioAgentRun(opts) {
             instrEl.focus();
         return;
     }
+    if (imgStudioAgentState.running && !userReply) {
+        imgStudioAgentSetStatus('Agent running — wait or click Stop before sending', false);
+        return;
+    }
     if (imgStudioAiEditAbortController) {
         try { imgStudioAiEditAbortController.abort(); } catch (_e) { }
     }
@@ -12649,11 +12765,22 @@ async function imgStudioAgentRun(opts) {
     imgStudioAgentState.turnThinkEls.clear();
     imgStudioAgentShowPanel(true);
     imgStudioAgentSyncBadge();
+    const pendingAttachments = (!o.skipAttachments && Array.isArray(imgStudioAgentState.attachments))
+        ? imgStudioAgentState.attachments.slice(0, IMG_STUDIO_AGENT_MAX_REFS)
+        : [];
+    const referenceImagesPayload = pendingAttachments.map((att) => ({
+        image_b64: att.dataUrl,
+        label: att.name,
+    }));
+    if (!o.skipAttachments && pendingAttachments.length > 0) {
+        imgStudioAgentState.attachments = [];
+        imgStudioAgentRenderAttachments();
+    }
     if (userReply) {
-        imgStudioAgentAddUserMsg(userReply);
+        imgStudioAgentAddUserMsg(userReply, pendingAttachments);
     }
     else {
-        imgStudioAgentAddUserMsg(instruction);
+        imgStudioAgentAddUserMsg(instruction, pendingAttachments);
         if (compEl && (!explicitInstr || explicitInstr === compEl.value.trim())) {
             compEl.value = '';
             imgStudioAgentResizeComposer();
@@ -12688,6 +12815,8 @@ async function imgStudioAgentRun(opts) {
             reasoning_effort: reasoningEffort,
             max_turns: 12,
         };
+    if (referenceImagesPayload.length > 0)
+        body.reference_images = referenceImagesPayload;
     try {
         const resp = await reqRaw('/v1/image/agent/edit', 'POST', JSON.stringify(body), aiAbort ? aiAbort.signal : undefined);
         if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)
@@ -17733,6 +17862,8 @@ function wireImageStudio() {
         });
     }
     document.addEventListener('paste', (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest('#img_agent_panel'))
+            return;
         const tab = document.getElementById('tab-image');
         if (!tab || !tab.classList.contains('active'))
             return;
@@ -17902,7 +18033,69 @@ function wireImageStudio() {
         agentComposerEl.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
+                if (imgStudioAgentState.running) {
+                    imgStudioAgentSetStatus('Agent running — wait or click Stop before sending', false);
+                    return;
+                }
                 imgStudioAgentRun({});
+            }
+        });
+        agentComposerEl.addEventListener('paste', (ev) => {
+            const items = ev.clipboardData && ev.clipboardData.items;
+            if (!items)
+                return;
+            const imgFiles = [];
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i];
+                if (it && it.kind === 'file') {
+                    const f = it.getAsFile();
+                    if (f && (imgStudioIsAllowedMime(f.type) || (!f.type && /\.bmp$/i.test(String(f.name || '')))))
+                        imgFiles.push(f);
+                }
+            }
+            if (imgFiles.length > 0) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                imgStudioAgentAddAttachments(imgFiles);
+            }
+        });
+    }
+    const agentAttachBtn = document.getElementById('img_agent_attach_btn');
+    const agentRefFileInp = document.getElementById('img_agent_ref_file');
+    if (agentAttachBtn && agentRefFileInp) {
+        agentAttachBtn.addEventListener('click', () => agentRefFileInp.click());
+        agentRefFileInp.addEventListener('change', () => {
+            if (agentRefFileInp.files && agentRefFileInp.files.length > 0)
+                imgStudioAgentAddAttachments(agentRefFileInp.files);
+            agentRefFileInp.value = '';
+        });
+    }
+    const agentPanelDrop = document.getElementById('img_agent_panel');
+    if (agentPanelDrop) {
+        const composerBox = agentPanelDrop.querySelector('.img-agent-composer');
+        const setDragOver = (on) => {
+            if (composerBox)
+                composerBox.classList.toggle('drag-over', !!on);
+            else
+                agentPanelDrop.classList.toggle('drag-over', !!on);
+        };
+        agentPanelDrop.addEventListener('dragover', (ev) => {
+            if (ev.dataTransfer && ev.dataTransfer.types && Array.from(ev.dataTransfer.types).includes('Files')) {
+                ev.preventDefault();
+                setDragOver(true);
+            }
+        });
+        agentPanelDrop.addEventListener('dragleave', (ev) => {
+            if (!ev.relatedTarget || !agentPanelDrop.contains(ev.relatedTarget))
+                setDragOver(false);
+        });
+        agentPanelDrop.addEventListener('drop', (ev) => {
+            const files = ev.dataTransfer && ev.dataTransfer.files ? Array.from(ev.dataTransfer.files) : [];
+            setDragOver(false);
+            if (files.length > 0) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                imgStudioAgentAddAttachments(files);
             }
         });
     }

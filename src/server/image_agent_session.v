@@ -38,6 +38,8 @@ const image_agent_known_tool_names = [
 	'control_studio',
 	'inspect_result',
 	'ask_user',
+	'web_search',
+	'web_fetch',
 ]
 
 fn is_known_agent_tool_name(name string) bool {
@@ -313,6 +315,12 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 		'ask_user' {
 			return 'Asking user for clarification'
 		}
+		'web_search' {
+			return 'Searching the web'
+		}
+		'web_fetch' {
+			return 'Fetching web page'
+		}
 		else {
 			return 'Running ${tool_name}'
 		}
@@ -448,17 +456,17 @@ fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentTool
 	return out, lead
 }
 
-fn build_agent_upstream_request_json(model string, reasoning_effort string, s &ImageAgentSession) string {
-	// Keep only the most recent inline image frames across the conversation so multi-turn
-	// chats stay fast and never overflow context with stale base64 blobs, while always
-	// preserving the base reference frame when base_thumb_b64 exists.
+fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
+	// Keep only the most recent non-pinned inline image frames across the conversation so
+	// multi-turn chats stay fast and never overflow context with stale base64 blobs, while
+	// always preserving the base reference frame and pinned user-attached references.
 	mut base_msg_idx := -1
 	mut base_img_idx := -1
 	if s.base_thumb_b64.len > 0 {
 		for mi, m in s.messages {
 			if m.role == 'user' && m.images.len > 0 {
 				for ii, img in m.images {
-					if img.b64 == s.base_thumb_b64 {
+					if !img.pinned && img.b64 == s.base_thumb_b64 {
 						base_msg_idx = mi
 						base_img_idx = ii
 						break
@@ -471,10 +479,16 @@ fn build_agent_upstream_request_json(model string, reasoning_effort string, s &I
 		}
 	}
 	mut total_imgs := 0
+	mut total_pinned := 0
 	for mi, m in s.messages {
 		if m.role == 'user' && m.images.len > 0 {
 			for ii, img in m.images {
-				if img.b64.len > 0 && !(mi == base_msg_idx && ii == base_img_idx) {
+				if img.b64.len == 0 {
+					continue
+				}
+				if img.pinned {
+					total_pinned++
+				} else if !(mi == base_msg_idx && ii == base_img_idx) {
 					total_imgs++
 				}
 			}
@@ -490,7 +504,13 @@ fn build_agent_upstream_request_json(model string, reasoning_effort string, s &I
 	} else {
 		0
 	}
+	skip_pinned := if total_pinned > image_agent_max_ref_attachments {
+		total_pinned - image_agent_max_ref_attachments
+	} else {
+		0
+	}
 	mut seen_imgs := 0
+	mut seen_pinned := 0
 	mut msgs := []string{cap: s.messages.len + 1}
 	sys_prompt := build_agent_system_prompt(s)
 	msgs << '{"role":"system","content":${jstr(sys_prompt)}}'
@@ -508,6 +528,13 @@ fn build_agent_upstream_request_json(model string, reasoning_effort string, s &I
 			mut kept := []ImageAgentAttachment{}
 			for ii, img in m.images {
 				if img.b64.len == 0 {
+					continue
+				}
+				if img.pinned {
+					if seen_pinned >= skip_pinned {
+						kept << img
+					}
+					seen_pinned++
 					continue
 				}
 				if mi == base_msg_idx && ii == base_img_idx {
@@ -540,7 +567,7 @@ fn build_agent_upstream_request_json(model string, reasoning_effort string, s &I
 		}
 	}
 	eff := normalize_reasoning_effort(reasoning_effort)
-	tools_json := image_agent_tool_schemas_json()
+	tools_json := image_agent_tool_schemas_json_ex(enable_web_search, enable_web_fetch)
 	mut sb := strings.new_builder(1024 + tools_json.len)
 	sb.write_string('{')
 	if model.trim_space().len > 0 {
@@ -931,6 +958,11 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	user_reply := if v := m['user_reply'] { v.str() } else { '' }
 	reasoning_effort := normalize_reasoning_effort(if v := m['reasoning_effort'] { v.str() } else { 'medium' })
 	max_turns := clamp_agent_max_turns(if v := m['max_turns'] { v.int() } else { 0 })
+	ref_imgs := parse_agent_reference_images(m) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'Invalid reference image attachment')
+		_ = write_agent_sse_event(mut conn, 'error', '{"code":"invalid_attachment","error_code":"invalid_attachment","message":${jstr(detail)}}')
+		return
+	}
 
 	mut store := unsafe { global_image_agent_store }
 	now_ms := time.now().unix_milli()
@@ -1010,6 +1042,9 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				label: 'Current canvas (${sess.base_width}x${sess.base_height}, base):'
 			}
 		}
+		for ref_img in ref_imgs {
+			reply_imgs << ref_img
+		}
 		sess.messages << ImageAgentMessage{
 			role:    'user'
 			content: user_reply.trim_space()
@@ -1025,6 +1060,9 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				b64:   sess.base_thumb_b64
 				label: 'Current canvas (${sess.base_width}x${sess.base_height}, base):'
 			}
+		}
+		for ref_img in ref_imgs {
+			turn1_imgs << ref_img
 		}
 		sess.messages << ImageAgentMessage{
 			role:    'user'
@@ -1056,6 +1094,15 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		return
 	}
 
+	cfg := h.cfg_store.snapshot()
+	mut tool_ctx := if cfg.server_tools_enabled {
+		h.get_tool_ctx()
+	} else {
+		&ServerToolContext(unsafe { nil })
+	}
+	enable_web_fetch := voidptr(tool_ctx) != unsafe { nil } && tool_ctx.enabled
+	enable_web_search := enable_web_fetch && tool_ctx.web_cfg.searxng_url.trim_space().len > 0
+
 	entry_epoch := get_image_interrupt_epoch()
 	total_deadline_ns := time.sys_mono_now() + image_agent_total_deadline_ms * 1_000_000
 	mut turns_run := 0
@@ -1079,7 +1126,8 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		turns_run = turn
 		sess.mu.@lock()
 		sess.turns_used++
-		req_body := build_agent_upstream_request_json(model, reasoning_effort, sess)
+		req_body := build_agent_upstream_request_json_ex(model, reasoning_effort, sess,
+			enable_web_search, enable_web_fetch)
 		sess.mu.unlock()
 		turn_deadline_ns := if time.sys_mono_now() + image_agent_per_turn_timeout_ms * 1_000_000 < total_deadline_ns {
 			time.sys_mono_now() + image_agent_per_turn_timeout_ms * 1_000_000
@@ -1131,9 +1179,12 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			start_summary := summarize_agent_tool_call(tc.name, tc.arguments)
 			_ = write_agent_sse_event(mut conn, 'tool_start', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"summary":${jstr(start_summary)}}')
 			t0 := time.sys_mono_now()
-			outcome := execute_agent_tool_call(mut sess, tc.name, tc.arguments, entry_epoch)
+			outcome := execute_agent_tool_call_with_ctx(mut sess, tc.name, tc.arguments,
+				entry_epoch, req_id, mut tool_ctx)
 			elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
-			_ = log_tool_execution(req_id, session_id, tc.name, outcome.ok, i64(elapsed_ms))
+			if tc.name !in ['web_search', 'web_fetch'] {
+				_ = log_tool_execution(req_id, session_id, tc.name, outcome.ok, i64(elapsed_ms))
+			}
 
 			mut staged_id := ''
 			mut thumb_b64 := ''

@@ -3268,6 +3268,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	flex-direction: column;
 	gap: 10px;
 	overflow-y: auto;
+	overflow-anchor: none;
+	overscroll-behavior: contain;
 	padding: 14px 14px 18px 14px;
 	background: transparent;
 	scrollbar-width: thin;
@@ -3562,6 +3564,71 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	padding: 10px 12px 12px 12px;
 	border-top: 1px solid rgba(51, 65, 85, 0.65);
 	background: rgba(12, 18, 30, 0.94);
+	transition: border-color 0.12s ease, background 0.12s ease;
+}
+.img-agent-composer.drag-over {
+	border-top-color: #38bdf8;
+	background: rgba(14, 116, 144, 0.2);
+	box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.65);
+}
+.img-agent-attachments {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	align-items: center;
+}
+.img-agent-att-chip {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	padding: 2px 5px 2px 3px;
+	border-radius: 6px;
+	border: 1px solid rgba(71, 85, 105, 0.72);
+	background: rgba(15, 23, 42, 0.92);
+	color: #e2e8f0;
+	font-size: 11px;
+	max-width: 170px;
+}
+.img-agent-att-chip img {
+	width: 28px;
+	height: 28px;
+	object-fit: cover;
+	border-radius: 4px;
+	flex: 0 0 auto;
+	background: #020617;
+}
+.img-agent-att-name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	min-width: 0;
+}
+.img-agent-att-rm {
+	border: none;
+	background: transparent;
+	color: #94a3b8;
+	cursor: pointer;
+	padding: 0 2px;
+	font-size: 13px;
+	line-height: 1;
+	flex: 0 0 auto;
+}
+.img-agent-att-rm:hover {
+	color: #fca5a5;
+}
+.img-agent-msg-refs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-top: 6px;
+}
+.img-agent-msg-refs img {
+	width: 48px;
+	height: 48px;
+	object-fit: cover;
+	border-radius: 4px;
+	border: 1px solid rgba(148, 163, 184, 0.35);
+	background: #020617;
 }
 .img-agent-composer textarea {
 	width: 100%;
@@ -5510,6 +5577,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 						<div id="img_agent_chat_log" class="img-agent-log" role="log" aria-live="polite" aria-label="Agentic edit tool stream"></div>
 						<div id="img_agent_staged_list" class="img-agent-staged-list" role="region" aria-label="Staged agent layers"></div>
 						<div class="img-agent-composer">
+							<div id="img_agent_attachments_list" class="img-agent-attachments" aria-label="Attached reference images" style="display:none;"></div>
+							<input id="img_agent_ref_file" type="file" multiple accept="image/png,image/jpeg,image/webp,image/bmp,image/x-ms-bmp,.bmp" style="display:none;">
 							<textarea id="img_agent_composer_input" class="img-studio-textarea" rows="3" placeholder="Ask the studio agent to edit, inspect layers, mask, or refine..."></textarea>
 							<div class="img-agent-composer-foot">
 								<div class="img-agent-composer-meta">
@@ -5523,6 +5592,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 									<span class="img-studio-kbd" title="Enter sends, Shift+Enter inserts a newline">Enter ↵</span>
 								</div>
 								<div class="img-agent-composer-actions">
+									<button id="img_agent_attach_btn" type="button" class="sm" title="Attach reference images (PNG, JPEG, WebP, BMP)">Attach</button>
 									<button id="img_agent_stop_btn" type="button" class="sm" disabled title="Stop the active agent stream">Stop</button>
 									<button id="img_agent_send_btn" type="button" class="sm primary" title="Send message in the current agent chat thread">Send</button>
 								</div>
@@ -5568,8 +5638,8 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								</div>
 								<div id="img_ai_edit_refs_bar" class="img-studio-ai-refs-bar" role="region" aria-label="Reference Images">
 									<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap; width:100%;">
-										<button id="img_ai_edit_add_ref_btn" type="button" class="sm" title="Attach up to 4 extra reference images (PNG, JPEG, WebP)">+ Add Reference</button>
-										<input id="img_ai_edit_ref_file" type="file" accept="image/png,image/jpeg,image/webp" multiple style="display:none;">
+										<button id="img_ai_edit_add_ref_btn" type="button" class="sm" title="Attach up to 4 extra reference images (PNG, JPEG, WebP, BMP)">+ Add Reference</button>
+										<input id="img_ai_edit_ref_file" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/x-ms-bmp,.bmp" multiple style="display:none;">
 										<span id="img_ai_edit_refs_hint" class="meta" style="font-size:10.5px;"></span>
 									</div>
 									<div id="img_ai_edit_refs_list" class="img-studio-ai-refs-list"></div>

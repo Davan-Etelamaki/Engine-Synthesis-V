@@ -291,6 +291,9 @@ fn matches_image_magic(raw []u8, mime string) bool {
 		&& raw[8] == `W` && raw[9] == `E` && raw[10] == `B` && raw[11] == `P` {
 		return mime == 'image/webp'
 	}
+	if raw.len >= 14 && raw[0] == `B` && raw[1] == `M` {
+		return mime == 'image/bmp'
+	}
 	return false
 }
 
@@ -315,10 +318,17 @@ fn strip_and_validate_image_b64(raw string) !(string, string) {
 		semi := hdr.index(';') or { hdr.len }
 		if semi > 0 {
 			m := hdr[..semi].trim_space()
-			if m !in ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'] {
+			if m !in ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/bmp',
+				'image/x-ms-bmp'] {
 				return error('unsupported image MIME type: ${m}')
 			}
-			mime = if m == 'image/jpg' { 'image/jpeg' } else { m }
+			mime = if m == 'image/jpg' {
+				'image/jpeg'
+			} else if m == 'image/x-ms-bmp' {
+				'image/bmp'
+			} else {
+				m
+			}
 		}
 		payload = trimmed[comma + 1..].trim_space()
 	}

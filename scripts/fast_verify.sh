@@ -368,6 +368,7 @@ run_verify() {
         "src/diffusion/preproc_openpose_seg_test.v"
         "src/diffusion/unet_upsample_align_test.v"
         "src/server/image_agent_test.v"
+        "src/server/image_agent_web_tools_test.v"
         "src/server/image_edit_smart_test.v"
         "src/server/image_ops_test.v"
         "src/server/image_prompt_assist_compose_test.v"

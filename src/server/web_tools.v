@@ -1419,6 +1419,22 @@ fn datetime_params_schema() json2.Any {
 	return json2.Any(schema)
 }
 
+const web_search_tool_desc = 'Search the web for information. Use this when you need current information or answers to questions that require up-to-date data.'
+const web_fetch_tool_desc = 'Fetch the contents of a specific web page URL. Use this to read the full content of a page, e.g. one found via web_search.'
+
+fn canonical_web_tool_schema_entries(include_search bool, include_fetch bool) []string {
+	mut entries := []string{}
+	if include_search {
+		entries << build_tool_def('web_search', web_search_tool_desc, web_search_params_schema(),
+			'openai').json_str()
+	}
+	if include_fetch {
+		entries << build_tool_def('web_fetch', web_fetch_tool_desc, web_fetch_params_schema(),
+			'openai').json_str()
+	}
+	return entries
+}
+
 pub fn inject_web_and_datetime_tools(mut tools []json2.Any, call_type string) {
 	// Strip dead native/hosted search types
 	mut filtered := []json2.Any{cap: tools.len + 3}
@@ -1429,12 +1445,12 @@ pub fn inject_web_and_datetime_tools(mut tools []json2.Any, call_type string) {
 	}
 
 	if !has_functional_tool_name(filtered, web_search_exact_names, web_search_substrings) {
-		filtered << build_tool_def('web_search', 'Search the web for information. Use this when you need current information or answers to questions that require up-to-date data.',
-			web_search_params_schema(), call_type)
+		filtered << build_tool_def('web_search', web_search_tool_desc, web_search_params_schema(),
+			call_type)
 	}
 	if !has_functional_tool_name(filtered, web_fetch_exact_names, web_fetch_substrings) {
-		filtered << build_tool_def('web_fetch', 'Fetch the contents of a specific web page URL. Use this to read the full content of a page, e.g. one found via web_search.',
-			web_fetch_params_schema(), call_type)
+		filtered << build_tool_def('web_fetch', web_fetch_tool_desc, web_fetch_params_schema(),
+			call_type)
 	}
 	if !has_functional_tool_name(filtered, datetime_exact_names, []string{}) {
 		filtered << build_tool_def('get_current_datetime', "Get the current real-world date and time. Use this whenever you need to know today's date, the current time, or the day of the week — never guess or rely on a date mentioned earlier in the conversation, since it may be stale or inaccurate.",

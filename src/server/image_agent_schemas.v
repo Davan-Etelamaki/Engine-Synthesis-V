@@ -66,10 +66,17 @@ fn image_agent_op_item_extra_props_json() string {
 		'"use_selection":{"type":"boolean","description":"Restrict op execution to the active selection mask."}'
 }
 
-fn image_agent_tool_schemas_json() string {
+fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch bool) string {
 	det_enum := canonical_agent_op_enum_json(false)
 	sel_enum := canonical_agent_op_enum_json(true)
 	extra_op_props := image_agent_op_item_extra_props_json()
+	mut web_tail := ''
+	if enable_web_search || enable_web_fetch {
+		web_entries := canonical_web_tool_schema_entries(enable_web_search, enable_web_fetch)
+		if web_entries.len > 0 {
+			web_tail = ',' + web_entries.join(',')
+		}
+	}
 	det_desc := 'Apply deterministic server pixel ops via the canonical op batch executor and stage a new layer. Valid ops: ' +
 		canonical_agent_op_reference_text(false) +
 		'. Each item requires {"op":"<name>"} and accepts optional "mode", extended fields (color, color2, points, strokes, stops, curve_r, curve_g, curve_b, mask_b_b64, invert, contiguous, use_selection), and numeric fields either inside "params" or at top level (e.g. {"op":"tone.hsl","params":{"saturation":0.2}}).'
@@ -96,5 +103,6 @@ fn image_agent_tool_schemas_json() string {
 		'{"type":"function","function":{"name":"control_studio","description":${jstr(ctrl_desc)},"parameters":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["set_params","set_prompt","set_controlnet","apply_scan_to_art","toggle_compare","undo","redo","flatten","clear_mask","open_export"]},"params":{"type":"object"}}}}},' +
 		'{"type":"function","function":{"name":"inspect_result","description":"Inspect metadata and mean absolute pixel diff vs base and previous layer so you can verify your edit. Pass base or a staged layer ID (e.g. S1).","parameters":{"type":"object","properties":{"layer_id":{"type":"string"}}}}},' +
 		'{"type":"function","function":{"name":"ask_user","description":"Pause the session and ask the user a clarifying question with optional quick-reply choices.","parameters":{"type":"object","required":["question"],"properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"allow_free_text":{"type":"boolean"}}}}}' +
+		web_tail +
 		']'
 }

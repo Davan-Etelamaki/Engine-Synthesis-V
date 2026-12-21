@@ -6,6 +6,7 @@
 module server
 
 import config
+import diffusion
 import encoding.base64
 import json2
 import kv
@@ -166,20 +167,26 @@ fn test_prompt_assist_url_validation_and_ssrf_guards() {
 }
 
 fn test_prompt_assist_image_mime_and_magic_validation() {
-	// Disallowed MIME type must be rejected (no silent fallback to image/png).
-	if _, _ := strip_and_validate_image_b64('data:text/html;base64,PGh0bWw+') {
-		assert false, 'disallowed MIME must fail'
+	for bad_uri in [
+		'data:text/html;base64,PGh0bWw+',
+		'data:image/png;base64,' + base64.encode('not-a-png'.bytes()),
+		'data:image/bmp;base64,' + base64.encode('not-a-bmp-123456'.bytes()),
+	] {
+		if _, _ := strip_and_validate_image_b64(bad_uri) {
+			assert false, 'invalid MIME/magic must fail: ${bad_uri}'
+		}
 	}
-	// Declared image/png with non-PNG bytes must fail magic validation.
-	if _, _ := strip_and_validate_image_b64('data:image/png;base64,' + base64.encode('not-a-png'.bytes())) {
-		assert false, 'mismatched PNG magic must fail'
-	}
-	// Valid PNG magic passes.
 	valid_png := [u8(0x89), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]
-	mime, payload := strip_and_validate_image_b64('data:image/png;base64,' + base64.encode(valid_png)) or {
-		panic(err)
-	}
+	mime, payload := strip_and_validate_image_b64('data:image/png;base64,' + base64.encode(valid_png)) or { panic(err) }
 	assert mime == 'image/png' && payload.len > 0
+	mut bmp := []u8{len: 58}
+	bmp[0], bmp[1], bmp[2], bmp[10], bmp[14], bmp[18], bmp[22], bmp[26], bmp[28], bmp[56] = `B`, `M`, 58, 54, 40, 1, 1, 1, 24, 255
+	bmp_b64 := base64.encode(bmp)
+	for m in ['image/bmp', 'image/x-ms-bmp'] {
+		bm, bp := strip_and_validate_image_b64('data:${m};base64,${bmp_b64}') or { panic(err) }
+		assert bm == 'image/bmp' && bp == bmp_b64
+	}
+	assert (diffusion.decode_image(bmp) or { panic(err) }).mime == 'image/bmp'
 }
 
 fn test_prompt_assist_strip_think_and_fences() {
@@ -1447,31 +1454,19 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 	_, mut h := pa_new_handler()
 
 	// Reject >4 distinct reference images, non-array, and invalid image b64.
-	assert h.handle(http.Request{
-		method: .post
-		url:    '/v1/image/prompt-assist'
-		data:   '{"action":"review_edit","prompt":"x","reference_images_b64":["${pngs[0]}","${pngs[1]}","${pngs[2]}","${pngs[3]}","${pngs[4]}"]}'
-	}).status_code == 400
-	assert h.handle(http.Request{
-		method: .post
-		url:    '/v1/image/prompt-assist'
-		data:   '{"action":"review_edit","prompt":"x","reference_images_b64":"not-array"}'
-	}).status_code == 400
-	assert h.handle(http.Request{
-		method: .post
-		url:    '/v1/image/prompt-assist'
-		data:   '{"action":"review_edit","prompt":"x","reference_images_b64":["data:image/png;base64,bm90cG5n"]}'
-	}).status_code == 400
-	assert h.handle(http.Request{
-		method: .post
-		url:    '/v1/image/prompt-assist'
-		data:   '{"action":"review_edit","prompt":"x","mask_b64":"data:image/png;base64,bm90cG5n"}'
-	}).status_code == 400
-	assert h.handle(http.Request{
-		method: .post
-		url:    '/v1/image/prompt-assist'
-		data:   '{"action":"review_edit","prompt":"x","active_controlnets":"bad"}'
-	}).status_code == 400
+	for bad_data in [
+		'{"action":"review_edit","prompt":"x","reference_images_b64":["${pngs[0]}","${pngs[1]}","${pngs[2]}","${pngs[3]}","${pngs[4]}"]}',
+		'{"action":"review_edit","prompt":"x","reference_images_b64":"not-array"}',
+		'{"action":"review_edit","prompt":"x","reference_images_b64":["data:image/png;base64,bm90cG5n"]}',
+		'{"action":"review_edit","prompt":"x","mask_b64":"data:image/png;base64,bm90cG5n"}',
+		'{"action":"review_edit","prompt":"x","active_controlnets":"bad"}',
+	] {
+		assert h.handle(http.Request{
+			method: .post
+			url:    '/v1/image/prompt-assist'
+			data:   bad_data
+		}).status_code == 400
+	}
 
 	// Valid multi-input request attaches After + Before + Mask + 2 distinct Refs (5 image_url parts) with inline labels.
 	r_ok := h.handle(http.Request{
