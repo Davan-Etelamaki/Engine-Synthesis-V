@@ -7946,10 +7946,33 @@ function imgStudioApplyEditPlan() {
     let aiMaskRegionCount = 0;
     let maskCanvasMissingWarn = false;
     const rawPlanRegions = Array.isArray(plan.regions) ? plan.regions : [];
-    const planMaskShapes = Array.isArray(plan.mask_shapes) ? plan.mask_shapes : [];
     const localizedPlanRegions = rawPlanRegions.filter((rg) => {
         const nr = imgStudioNormRefRegion(rg);
         return nr ? ((nr.x2 - nr.x1) * (nr.y2 - nr.y1) < 0.95) : false;
+    });
+    const rawPlanMaskShapes = Array.isArray(plan.mask_shapes) ? plan.mask_shapes : [];
+    const planMaskShapes = rawPlanMaskShapes.filter((sh) => {
+        if (!sh || typeof sh !== 'object')
+            return false;
+        const st = String(sh.type || sh.shape || 'rect').trim().toLowerCase();
+        const num = (v, fb) => Number.isFinite(Number(v)) ? Number(v) : fb;
+        if (st === 'ellipse' || st === 'circle') {
+            const rx = Math.max(0, Math.min(0.5, sh.rx !== undefined ? num(sh.rx, num(sh.r, 0.25)) : (num(sh.w, 0.5) / 2)));
+            const ry = Math.max(0, Math.min(0.5, sh.ry !== undefined ? num(sh.ry, num(sh.r, 0.25)) : (num(sh.h, 0.5) / 2)));
+            if (rx <= 0 || ry <= 0)
+                return false;
+            if ((Math.PI * rx * ry) >= 0.70 || (2 * rx) * (2 * ry) >= 0.90)
+                return false;
+        }
+        else if ((st === 'rect' || st === 'round_rect') && localizedPlanRegions.length > 0) {
+            const x1 = (sh.x1 !== undefined && sh.x2 !== undefined) ? num(sh.x1, 0) : num(sh.x, 0);
+            const y1 = (sh.x1 !== undefined && sh.x2 !== undefined) ? num(sh.y1, 0) : num(sh.y, 0);
+            const x2 = (sh.x1 !== undefined && sh.x2 !== undefined) ? num(sh.x2, 1) : (x1 + num(sh.w, num(sh.width, 1)));
+            const y2 = (sh.x1 !== undefined && sh.x2 !== undefined) ? num(sh.y2, 1) : (y1 + num(sh.h, num(sh.height, 1)));
+            if (Math.abs(x2 - x1) * Math.abs(y2 - y1) >= 0.95)
+                return false;
+        }
+        return true;
     });
     const planRegions = (localizedPlanRegions.length > 0 || planMaskShapes.length > 0)
         ? localizedPlanRegions

@@ -556,3 +556,23 @@ fn test_editor_ops_protocol_layer_stack_and_30_blend_modes() {
 	assert rev_rules.contains('"skip_diffusion":false')
 	assert rev_rules.contains('instead of running another diffusion pass')
 }
+
+fn test_layers_full_canvas_ellipse_dropped_and_localized_kept() {
+	raw := json2.decode[json2.Any]('[{"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.6,"ry":0.7},{"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.48,"ry":0.48},{"type":"ellipse","cx":0.45,"cy":0.55,"rx":0.15,"ry":0.20},{"type":"ellipse","rx":0.12,"ry":0.18}]') or {
+		panic(err)
+	}
+	shapes := parse_prompt_assist_mask_shapes(raw)
+	assert shapes.len == 2, 'expected full-canvas ellipses dropped and 2 localized ellipses kept, got ${shapes.len}'
+	assert shapes[0].cx == 0.45 && shapes[0].cy == 0.55
+	assert shapes[0].rx == 0.15 && shapes[0].ry == 0.20
+	assert shapes[1].cx == 0.5 && shapes[1].cy == 0.5, 'omitted ellipse cx/cy must default to 0.5'
+	assert shapes[1].rx == 0.12 && shapes[1].ry == 0.18
+
+	ctx := resolve_prompt_assist_model_context('CyberRealisticXL-EXL3-5bit.safetensors', 'sdxl',
+		false, [], [])
+	plan_rules := prompt_assist_plan_edit_rules(ctx)
+	assert plan_rules.contains('half-width/half-height radii <=0.5')
+	assert plan_rules.contains('"type":"ellipse","cx":0.5,"cy":0.5,"rx":0.15,"ry":0.20')
+	ops_rules := prompt_assist_editor_ops_rules()
+	assert ops_rules.contains('half-width/half-height radii <=0.5')
+}

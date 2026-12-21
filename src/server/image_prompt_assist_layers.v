@@ -601,10 +601,10 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 		y1 := pa_read_clamped(sm, 'y1', 0.0, 0.0, 1.0)
 		x2 := pa_read_clamped(sm, 'x2', 0.0, 0.0, 1.0)
 		y2 := pa_read_clamped(sm, 'y2', 0.0, 0.0, 1.0)
-		cx := pa_read_clamped(sm, 'cx', 0.0, 0.0, 1.0)
-		cy := pa_read_clamped(sm, 'cy', 0.0, 0.0, 1.0)
-		rx := pa_read_clamped(sm, 'rx', 0.0, 0.0, 1.0)
-		ry := pa_read_clamped(sm, 'ry', 0.0, 0.0, 1.0)
+		cx := pa_read_clamped(sm, 'cx', 0.5, 0.0, 1.0)
+		cy := pa_read_clamped(sm, 'cy', 0.5, 0.0, 1.0)
+		rx := pa_read_clamped(sm, 'rx', 0.0, 0.0, 0.5)
+		ry := pa_read_clamped(sm, 'ry', 0.0, 0.0, 0.5)
 		r := pa_read_clamped(sm, 'r', 0.0, 0.0, 0.5)
 		pts := if pv := sm['points'] {
 			parse_prompt_assist_points(pv)
@@ -625,6 +625,10 @@ fn parse_prompt_assist_mask_shapes(any json2.Any) []PromptAssistMaskShape {
 		}
 		if !valid {
 			eprintln('[prompt-assist] mask_shape_dropped reason=invalid_geom type=${raw_t} len=${item.str().len}')
+			continue
+		}
+		if raw_t == 'ellipse' && (math.pi * rx * ry >= 0.70 || (2.0 * rx) * (2.0 * ry) >= 0.90) {
+			eprintln('[prompt-assist] mask_shape_dropped reason=full_canvas_ellipse')
 			continue
 		}
 		out << PromptAssistMaskShape{

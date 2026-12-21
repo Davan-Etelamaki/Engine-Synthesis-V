@@ -487,3 +487,21 @@ fn test_extract_upstream_error_code_allowlist_and_privacy() {
 	assert extract_upstream_error_code('{"error":"plain string secret"}') == ''
 	assert extract_upstream_error_code('["not_an_object"]') == ''
 }
+
+fn test_wire_contract_admin_js_drops_full_canvas_ellipse_mask_shape() {
+	admin_js := wc_read_web_file('admin.js')
+	apply_plan_fn := wc_extract_top_level_js_fn(admin_js, 'function imgStudioApplyEditPlan()')
+	assert apply_plan_fn.contains('rawPlanMaskShapes'), 'imgStudioApplyEditPlan must filter rawPlanMaskShapes before applying'
+	assert apply_plan_fn.contains("(st === 'ellipse' || st === 'circle')"), 'client filter must check ellipse/circle mask shapes'
+	assert apply_plan_fn.contains('Math.PI * rx * ry'), 'client filter must check ellipse area threshold'
+	assert apply_plan_fn.contains('>= 0.70'), 'client filter must drop ellipse with area >= 0.70'
+	assert apply_plan_fn.contains('(2 * rx) * (2 * ry) >= 0.90'), 'client filter must drop ellipse with bbox >= 0.90'
+	assert apply_plan_fn.contains('localizedPlanRegions.length > 0'), 'client filter must drop full-canvas rect only when localizedPlanRegions exist'
+	pos_filter := apply_plan_fn.index('const planMaskShapes = rawPlanMaskShapes.filter(') or {
+		panic('missing planMaskShapes filter')
+	}
+	pos_regions := apply_plan_fn.index('const planRegions = (localizedPlanRegions.length > 0 || planMaskShapes.length > 0)') or {
+		panic('missing planRegions fallback')
+	}
+	assert pos_filter < pos_regions, 'planMaskShapes must be filtered before computing planRegions fallback'
+}
