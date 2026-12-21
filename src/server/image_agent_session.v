@@ -754,7 +754,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	instruction := if v := m['instruction'] { v.str() } else { '' }
 	user_reply := if v := m['user_reply'] { v.str() } else { '' }
 	reasoning_effort := normalize_reasoning_effort(if v := m['reasoning_effort'] { v.str() } else { 'medium' })
-	max_turns := clamp_agent_max_turns(if v := m['max_turns'] { v.int() } else { image_agent_max_turns_default })
+	max_turns := clamp_agent_max_turns(if v := m['max_turns'] { v.int() } else { 0 })
 
 	mut store := unsafe { global_image_agent_store }
 	now_ms := time.now().unix_milli()
@@ -860,7 +860,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	total_deadline_ns := time.sys_mono_now() + image_agent_total_deadline_ms * 1_000_000
 	mut turns_run := 0
 
-	for turn := 1; turn <= max_turns; turn++ {
+	for turn := 1; max_turns <= 0 || turn <= max_turns; turn++ {
 		if is_tcp_peer_closed(conn) || get_image_interrupt_epoch() != entry_epoch {
 			sess.mu.@lock()
 			sess.status = 'cancelled'

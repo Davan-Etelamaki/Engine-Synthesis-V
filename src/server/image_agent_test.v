@@ -136,11 +136,12 @@ fn read_all_conn(mut conn net.TcpConn) string {
 }
 
 fn test_agent_bounds_and_sanitization() {
-	assert clamp_agent_max_turns(0) == 32
-	assert clamp_agent_max_turns(-5) == 32
+	assert clamp_agent_max_turns(0) == 0
+	assert clamp_agent_max_turns(-5) == 0
 	assert clamp_agent_max_turns(5) == 5
 	assert clamp_agent_max_turns(99) == 99
-	assert clamp_agent_max_turns(150) == 100
+	assert clamp_agent_max_turns(500) == 500
+	assert image_agent_total_deadline_ms == i64(86_400_000)
 	assert normalize_reasoning_effort('low') == 'low'
 	assert normalize_reasoning_effort('HIGH') == 'high'
 	assert normalize_reasoning_effort('none') == 'medium'
@@ -350,17 +351,17 @@ fn test_agent_ask_user_pause_and_resume() {
 	assert sse1.contains('Warm or cool grade?')
 	assert sse1.contains('"status":"waiting_user"')
 
-	// Simulate an exhausted per-run diffusion call budget before the next user turn.
+	// High diffusion_calls counter is telemetry-only and must not reject edits.
 	mut store := unsafe { global_image_agent_store }
 	mut sess := store.get('sess_ask_1', time.now().unix_milli()) or { panic('session missing') }
 	sess.mu.@lock()
-	sess.diffusion_calls = image_agent_max_diffusion_calls_per_run
+	sess.diffusion_calls = 500
 	sess.mu.unlock()
-	exhausted := exec_agent_diffusion_edit(mut sess, map[string]json2.Any{},
+	high_count := exec_agent_diffusion_edit(mut sess, map[string]json2.Any{},
 		get_image_interrupt_epoch())
-	assert exhausted.ok == false
-	assert exhausted.error_code == 'max_diffusion_calls_reached'
-	assert exhausted.result_json.contains('"limit":${image_agent_max_diffusion_calls_per_run}')
+	assert high_count.ok == false
+	assert high_count.error_code != 'max_diffusion_calls_reached'
+	assert high_count.error_code == 'missing_prompt'
 
 	// Turn 2: resume with user_reply — diffusion_calls must reset to 0 for the new run.
 	mut pair_ln2, mut srv2, mut cli2 := open_loopback_conn_pair()
@@ -378,7 +379,6 @@ fn test_agent_ask_user_pause_and_resume() {
 	reset_calls := sess.diffusion_calls
 	sess.mu.unlock()
 	assert reset_calls == 0
-	assert image_agent_max_diffusion_calls_per_run == 100
 }
 
 fn is_valid_hex_chunk_prefix(body string) bool {
