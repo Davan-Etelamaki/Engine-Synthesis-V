@@ -30,6 +30,7 @@ Mandatory line-by-line review of every subagent diff across all `engine-synthesi
 ## 3. LLM, Hybrid GDN, MoE, Quantization & Loaders
 - Call the single canonical scalar state/boundary helper from batched/coalesced/fast paths (zero duplicated math) with `bsz=1` vs `bsz>=2` differential parity.
 - Verify BF16/FP16 FFI dtype isolation (`dflash_drafter.v`), GDN/delta-net recurrent state, and EXL3 (`0x00DCD12D` `mul24` + `exl3_validate_suh_svh_meta`), FP8, NVFP4, GGUF, and safetensors loaders against real checkpoint `config.json`/`tokenizer.json`.
+- Enforce exact approved quantization specs: never substitute another format (e.g., MXFP4) or partial overlay when a standalone quant spec (`bits`, `head_bits`, `vision_bits`, `mtp_bits`, `codebook`, calibration) was approved; verify output tensor sizes and `quant_report`, and get approval before deleting base weights.
 - Reject fabricated weights, dummy shapes, single-layer shortcuts, silent `return 0` on nil weights, or discarded CUDA/projection calls (`_ = cuda.*`, `_ = nc_linear_proj(...)`).
 - Assert real-config parsing (`mistral5_params`, `int8_w32`), `validate_nemochonk_weights` wiring, consumed multi-stage outputs (`idx_topk_buf`), and finite/NaN/Inf/subnormal/overflow/negative-index guards.
 - Enforce full-scale plateau scorecards (`>=2` rounds, `last <= prev * 1.02`, `<2.0%` delta or `roofline_pct` `[70, 100]`, `max_rel_l2 <= 0.02`, `max_abs <= 0.25`).
@@ -45,9 +46,11 @@ Mandatory line-by-line review of every subagent diff across all `engine-synthesi
 - Verify SSE streaming, tool-call parsing, canonical thinking-tag dialect, and structured-output wire contracts with zero swallowed errors or synthetic fallback responses.
 - Enforce deny-by-default egress/SSRF pinning with response caps, `SSLConnectConfig{ validate: true }`, canonical path confinement (`validate_adapter_rel_path`), checked integer arithmetic, decompression/body caps, and atomic `.tmp+fsync+rename` persistence.
 - Separate untrusted user/model data strictly from control/protocol tokens; confirm `wiring_alarms_total == 0` and `es_faulted_jobs_total == 0` on error paths.
+- Never log raw prompts, user feedback, base64 images, or raw LLM response snippets (`head=`/`tail=`/`raw=`/`label=`) even in live/debug logs; surface only structured, allowlisted error codes/types (e.g., upstream `error.code`) on non-2xx responses.
 
 ## 6. Tokenizers, Multimodal Vision/Audio & VLM/LLM Prompt Assist
 - Verify tokenizer differential parity vs upstream specs, UTF-8 safe truncation, and interleaved multimodal placeholder ordering (explicit inline `Image ${img_num}` labels before `image_url`).
+- Pin live GPU vision/adapter/projector tensors in `ShardLoader.device_ptrs` in their kernel's native dtype (e.g., native BF16 for Pixtral vs FP16 for Qwen3-VL) with explicit dtype guards and non-owned pointer safety in `close()`; never silently read model shards from disk per uncached multimodal request.
 - Preserve `"reasoning_effort":"none"` and zero `"response_format"` in `build_prompt_assist_upstream_body_ex`, with fail-closed `trim_space().len == 0`, `finish_reason == 'length'`, and `reasoning_content` diagnostics.
 - Require minified single-line JSON in `prompt_assist_edit_rules` and compact `strict_retry`, required schema defaults intact, balanced extraction + sanitization + stack-based `repair_truncated_llm_json_object` (with `parse_error`), no prompt/`ref_1` parroting, and `[0,0,1,1]` pruning when localized regions exist.
 - Verify multi-turn `chat_history` / `user_feedback` / `workflow_plan` parity and `review_edit` defaulting `satisfied = false` while passes or planned steps remain.
@@ -70,3 +73,4 @@ Mandatory line-by-line review of every subagent diff across all `engine-synthesi
 - Require every code-editing subagent to run `check_zero_unwired.sh`, `check_symbol_coverage.sh`, and `check_public_hygiene.sh` before reporting done (never wait for deploy to discover unwired `pub fn`s or hygiene misses).
 - Run `escape_rca_gates.sh` (incl. `escape_rca_gates_ext.sh`), `check_compliance.sh --strict`, and `process_efficiency_gate.sh` (positive + sabotage RED proofs for every new gate).
 - Deploy via a single-invocation `<= 120s` atomic release (overlapping build + verify, reusing hash-bound `.reviews/latest_verify_receipt.json`, zero parallel staging servers on prod), followed by read-only POST-deploy health, stress, UI, and IoU verification with auto-rollback.
+- Launch target-arch builds (`sm_89`, `sm_120`, etc.) in parallel immediately once a diff passes review (never wait for go-ahead to build; only live swap/restart waits for approval). Compare warm-swap non-regression against real loadable models (`arch != "unknown"`, excluding `preprocessors`/helper dirs), never polluted catalog counts.
