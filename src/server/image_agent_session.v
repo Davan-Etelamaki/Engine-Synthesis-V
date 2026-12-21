@@ -311,7 +311,27 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
 
+const image_agent_max_kept_vision_frames = 2
+
 fn build_agent_upstream_request_json(model string, reasoning_effort string, s &ImageAgentSession) string {
+	// Keep only the most recent inline image frames across the conversation so multi-turn
+	// chats stay fast and never overflow context with stale base64 blobs.
+	mut total_imgs := 0
+	for m in s.messages {
+		if m.role == 'user' && m.images.len > 0 {
+			for img in m.images {
+				if img.b64.len > 0 {
+					total_imgs++
+				}
+			}
+		}
+	}
+	skip_imgs := if total_imgs > image_agent_max_kept_vision_frames {
+		total_imgs - image_agent_max_kept_vision_frames
+	} else {
+		0
+	}
+	mut seen_imgs := 0
 	mut msgs := []string{cap: s.messages.len + 1}
 	sys_prompt := build_agent_system_prompt(s)
 	msgs << '{"role":"system","content":${jstr(sys_prompt)}}'
@@ -325,6 +345,33 @@ fn build_agent_upstream_request_json(model string, reasoning_effort string, s &I
 				tcs << '{"id":${jstr(tc.id)},"type":"function","function":{"name":${jstr(tc.name)},"arguments":${jstr(args_val)}}}'
 			}
 			msgs << '{"role":"assistant","content":${if m.content.len > 0 { jstr(m.content) } else { 'null' }},"tool_calls":[${tcs.join(',')}]}'
+		} else if m.role == 'user' && m.images.len > 0 {
+			mut kept := []ImageAgentAttachment{}
+			for img in m.images {
+				if img.b64.len == 0 {
+					continue
+				}
+				if seen_imgs >= skip_imgs {
+					kept << img
+				}
+				seen_imgs++
+			}
+			if kept.len == 0 {
+				msgs << '{"role":"user","content":${jstr(m.content)}}'
+			} else {
+				mut parts := []string{cap: kept.len * 2 + 1}
+				if m.content.trim_space().len > 0 {
+					parts << '{"type":"text","text":${jstr(m.content)}}'
+				}
+				for img in kept {
+					if img.label.trim_space().len > 0 && img.label != m.content {
+						parts << '{"type":"text","text":${jstr(img.label)}}'
+					}
+					data_url := 'data:image/png;base64,${img.b64}'
+					parts << '{"type":"image_url","image_url":{"url":${jstr(data_url)}}}'
+				}
+				msgs << '{"role":"user","content":[${parts.join(',')}]}'
+			}
 		} else {
 			msgs << '{"role":${jstr(m.role)},"content":${jstr(m.content)}}'
 		}
@@ -722,6 +769,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	new_mask_b64 := if mask_v := m['mask_b64'] { mask_v.str().trim_space() } else { '' }
 	mut has_new_img := false
 	mut new_img_b64 := ''
+	mut new_img_thumb_b64 := ''
 	mut new_img_w := 0
 	mut new_img_h := 0
 	mut new_img_rgba := []u8{}
@@ -738,6 +786,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			}
 			has_new_img = true
 			new_img_b64 = raw_img
+			new_img_thumb_b64 = make_thumb_b64(rgba, px.width, px.height)
 			new_img_w = px.width
 			new_img_h = px.height
 			new_img_rgba = rgba.clone()
@@ -748,6 +797,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	if has_new_img {
 		dims_changed := new_img_w != sess.base_width || new_img_h != sess.base_height
 		sess.base_image_b64 = new_img_b64
+		sess.base_thumb_b64 = new_img_thumb_b64
 		sess.base_width = new_img_w
 		sess.base_height = new_img_h
 		sess.base_rgba = new_img_rgba
@@ -780,9 +830,17 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		sess.pending_question = ''
 		sess.pending_options = []string{}
 	} else if instruction.trim_space().len > 0 {
+		mut turn1_imgs := []ImageAgentAttachment{}
+		if sess.base_thumb_b64.len > 0 {
+			turn1_imgs << ImageAgentAttachment{
+				b64:   sess.base_thumb_b64
+				label: 'Current canvas (${sess.base_width}x${sess.base_height}, base):'
+			}
+		}
 		sess.messages << ImageAgentMessage{
 			role:    'user'
 			content: instruction.trim_space()
+			images:  turn1_imgs
 		}
 	} else if sess.messages.len == 0 {
 		sess.mu.unlock()
@@ -851,6 +909,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			return
 		}
 		sess.mu.unlock()
+		mut batch_visuals := []ImageAgentAttachment{}
 		for tc_idx, tc in turn_res.tool_calls {
 			if is_tcp_peer_closed(conn) || get_image_interrupt_epoch() != entry_epoch {
 				sess.mu.@lock()
@@ -873,6 +932,18 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				staged_id = sl.layer_id
 				thumb_b64 = sl.thumb_b64
 				_ = write_agent_sse_event(mut conn, 'staged_layer', '{"layer_id":${jstr(sl.layer_id)},"parent_id":${jstr(sl.parent_id)},"label":${jstr(sl.label)},"width":${sl.width},"height":${sl.height},"thumb_b64":${jstr(sl.thumb_b64)}}')
+				if sl.thumb_b64.len > 0 {
+					batch_visuals << ImageAgentAttachment{
+						b64:   sl.thumb_b64
+						label: 'Visual preview of latest tool output (${sl.layer_id}, ${tc.name}, ${sl.width}x${sl.height}):'
+					}
+				}
+			} else if outcome.preview_thumb_b64.len > 0 {
+				thumb_b64 = outcome.preview_thumb_b64
+				batch_visuals << ImageAgentAttachment{
+					b64:   outcome.preview_thumb_b64
+					label: 'Visual preview of latest tool output (${outcome.preview_layer_id}, ${tc.name}, ${outcome.preview_dims}):'
+				}
 			}
 			if outcome.ui_action_json.len > 0 {
 				_ = write_agent_sse_event(mut conn, 'ui_action', outcome.ui_action_json)
@@ -907,6 +978,24 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				_ = write_agent_sse_event(mut conn, 'ask_user', '{"session_id":${jstr(session_id)},"question":${jstr(outcome.ask_question)},"options":[${opt_json.join(',')}],"allow_free_text":${outcome.allow_free_text}}')
 				_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"waiting_user","turns_used":${turns_run},"staged_count":${staged_cnt}}')
 				return
+			}
+			sess.mu.unlock()
+		}
+		if batch_visuals.len > 0 {
+			// Append visual preview only AFTER all role:"tool" replies for this turn so
+			// OpenAI tool_calls -> tool pairing remains strictly valid.
+			v_start := if batch_visuals.len > image_agent_max_kept_vision_frames {
+				batch_visuals.len - image_agent_max_kept_vision_frames
+			} else {
+				0
+			}
+			kept_visuals := batch_visuals[v_start..].clone()
+			lead_label := if kept_visuals.len == 1 { kept_visuals[0].label } else { 'Visual previews of latest tool outputs:' }
+			sess.mu.@lock()
+			sess.messages << ImageAgentMessage{
+				role:    'user'
+				content: lead_label
+				images:  kept_visuals
 			}
 			sess.mu.unlock()
 		}
@@ -958,6 +1047,7 @@ fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
 						}
 						dims_changed := px.width != sess.base_width || px.height != sess.base_height
 						sess.base_image_b64 = st.png_b64
+						sess.base_thumb_b64 = st.thumb_b64
 						sess.base_width = px.width
 						sess.base_height = px.height
 						sess.base_rgba = rgba

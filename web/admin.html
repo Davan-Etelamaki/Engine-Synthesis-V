@@ -2015,63 +2015,117 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 .img-studio-grid {
 	display: grid;
-	grid-template-columns: minmax(290px, 330px) minmax(0, 1fr) minmax(390px, 460px);
-	grid-template-areas:
-		"controls canvas agent"
-		"controls output agent";
-	gap: 14px;
+	grid-template-columns: minmax(380px, 440px) minmax(0, 1fr);
+	gap: 16px;
 	align-items: start;
 	min-width: 0;
 }
 
-.img-studio-col-controls { grid-area: controls; }
-.img-studio-col-canvas { grid-area: canvas; }
-.img-studio-col-output { grid-area: output; }
-.img-studio-col-agent { grid-area: agent; }
+.img-studio-left-rail {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	min-width: 0;
+	position: sticky;
+	top: 10px;
+	height: calc(100vh - 110px);
+	min-height: 460px;
+	overflow: hidden;
+}
 
-#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
-	grid-template-columns: minmax(290px, 330px) minmax(0, 1fr) minmax(390px, 460px);
-	grid-template-areas: "controls output agent";
-	gap: 14px;
+.img-studio-rail-tabs {
+	flex: 0 0 auto;
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 4px;
+	padding: 4px;
+	border: 1px solid rgba(51, 65, 85, 0.7);
+	border-radius: var(--radius-sm);
+	background: rgba(11, 15, 25, 0.72);
+}
+
+.img-studio-rail-tab {
+	appearance: none;
+	border: 1px solid transparent;
+	border-radius: calc(var(--radius-sm) - 2px);
+	background: transparent;
+	color: var(--muted);
+	font-size: 12px;
+	font-weight: 600;
+	padding: 7px 10px;
+	cursor: pointer;
+	transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+	white-space: nowrap;
+}
+
+.img-studio-rail-tab:hover {
+	color: #e2e8f0;
+	background: rgba(30, 41, 59, 0.55);
+}
+
+.img-studio-rail-tab.active {
+	background: linear-gradient(135deg, rgba(14, 116, 144, 0.36), rgba(3, 105, 161, 0.24));
+	border-color: rgba(56, 189, 248, 0.45);
+	color: #f0f9ff;
+	box-shadow: 0 1px 6px rgba(14, 165, 233, 0.18);
+}
+
+#tab-image:not(.img-rail-controls) .img-studio-col-controls {
+	display: none;
+}
+
+#tab-image:not(.img-rail-controls) .img-studio-col-agent {
+	display: flex;
+	flex: 1 1 auto;
+	min-height: 0;
+}
+
+#tab-image.img-rail-controls .img-studio-col-agent {
+	display: none;
+}
+
+#tab-image.img-rail-controls .img-studio-col-controls {
+	display: flex;
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	scrollbar-width: thin;
+	scrollbar-color: var(--border-bright) transparent;
+}
+
+#tab-image.img-agent-expanded .img-studio-grid {
+	grid-template-columns: minmax(520px, 640px) minmax(0, 1fr);
+}
+
+.img-studio-main-stage {
+	display: grid;
+	grid-template-columns: minmax(0, 1.04fr) minmax(0, 0.96fr);
+	gap: 16px;
+	align-items: start;
+	min-width: 0;
+}
+
+#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-main-stage {
+	grid-template-columns: minmax(0, 1fr);
 }
 
 #tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-col-canvas {
 	display: none;
 }
 
-#tab-image.img-agent-expanded:not(.img-agent-hidden) .img-studio-grid {
-	grid-template-columns: minmax(270px, 310px) minmax(0, 0.78fr) minmax(560px, 1.35fr);
-	grid-template-areas:
-		"controls canvas agent"
-		"controls output agent";
-}
-
-#tab-image.img-agent-expanded.img-wf-txt2img:not(.img-txt2img-canvas-open):not(.img-agent-hidden) .img-studio-grid {
-	grid-template-columns: minmax(270px, 310px) minmax(0, 0.78fr) minmax(560px, 1.35fr);
-	grid-template-areas: "controls output agent";
-}
-
-#tab-image.img-agent-hidden .img-studio-col-agent {
-	display: none;
-}
-
-#tab-image.img-agent-hidden .img-studio-grid {
-	grid-template-columns: minmax(310px, 360px) minmax(0, 1.04fr) minmax(0, 1fr);
-	grid-template-areas: "controls canvas output";
-}
-
-#tab-image.img-agent-hidden.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
-	grid-template-columns: minmax(330px, 380px) minmax(0, 1fr);
-	grid-template-areas: "controls output";
-	gap: 16px;
+#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-col-output {
+	width: 100%;
+	max-width: 1120px;
+	margin: 0 auto;
 }
 
 #tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-out-frame {
-	min-height: 460px;
+	min-height: calc(100vh - 230px);
+	max-height: 78vh;
 }
 
 #tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-out-frame img {
-	max-height: 76vh;
+	max-height: 74vh;
 }
 
 #tab-image.img-wf-img2img .img-studio-col-canvas > .panel,
@@ -2083,7 +2137,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 #tab-image.img-wf-img2img .img-studio-out-frame,
 #tab-image.img-wf-inpaint .img-studio-out-frame {
-	min-height: 360px;
+	min-height: 400px;
 }
 
 .img-studio-col-controls {
@@ -2092,95 +2146,42 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 
 @media (min-width: 1680px) {
 	.img-studio-grid {
-		grid-template-columns: minmax(300px, 340px) minmax(0, 1.08fr) minmax(0, 0.92fr) minmax(420px, 500px);
-		grid-template-areas: "controls canvas output agent";
+		grid-template-columns: minmax(420px, 500px) minmax(0, 1fr);
+		gap: 20px;
 	}
-	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
-		grid-template-columns: minmax(310px, 350px) minmax(0, 1fr) minmax(440px, 540px);
-		grid-template-areas: "controls output agent";
+	#tab-image.img-agent-expanded .img-studio-grid {
+		grid-template-columns: minmax(600px, 760px) minmax(0, 1fr);
 	}
-	#tab-image.img-agent-expanded:not(.img-agent-hidden) .img-studio-grid {
-		grid-template-columns: minmax(290px, 320px) minmax(0, 0.85fr) minmax(680px, 1.45fr);
-		grid-template-areas:
-			"controls canvas agent"
-			"controls output agent";
-	}
-	#tab-image.img-agent-expanded.img-wf-txt2img:not(.img-txt2img-canvas-open):not(.img-agent-hidden) .img-studio-grid {
-		grid-template-columns: minmax(290px, 320px) minmax(0, 0.85fr) minmax(680px, 1.45fr);
-		grid-template-areas: "controls output agent";
+	.img-studio-main-stage {
+		gap: 20px;
 	}
 }
 
-@media (min-width: 1200px) {
-	.img-studio-col-controls {
-		position: sticky;
-		top: 10px;
-		max-height: calc(100vh - 110px);
-		overflow-y: auto;
-		scrollbar-width: thin;
-		scrollbar-color: var(--border-bright) transparent;
-	}
-	.img-studio-col-agent {
-		position: sticky;
-		top: 10px;
-		height: calc(100vh - 148px);
-		min-height: 540px;
-		max-height: 84vh;
-	}
-	#tab-image.img-agent-expanded .img-studio-col-agent {
-		height: calc(100vh - 134px);
-		max-height: 88vh;
-	}
-}
-
-@media (max-width: 1199px) {
+@media (max-width: 1099px) {
 	.img-studio-grid,
-	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid,
-	#tab-image.img-agent-expanded:not(.img-agent-hidden) .img-studio-grid,
-	#tab-image.img-agent-expanded.img-wf-txt2img:not(.img-txt2img-canvas-open):not(.img-agent-hidden) .img-studio-grid,
-	#tab-image.img-agent-hidden .img-studio-grid {
-		grid-template-columns: minmax(300px, 350px) minmax(0, 1fr);
-		grid-template-areas:
-			"agent agent"
-			"controls canvas"
-			"controls output";
+	#tab-image.img-agent-expanded .img-studio-grid {
+		grid-template-columns: minmax(0, 1fr);
 	}
-	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid,
-	#tab-image.img-agent-hidden.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
-		grid-template-areas:
-			"agent agent"
-			"controls output";
-	}
-	.img-studio-col-agent {
+	.img-studio-left-rail {
 		position: static;
 		height: auto;
-		min-height: 460px;
-		max-height: 76vh;
+		min-height: 0;
+		max-height: none;
+		overflow: visible;
 	}
-	.img-studio-col-controls {
-		position: static;
+	#tab-image:not(.img-rail-controls) .img-studio-col-agent {
+		min-height: 440px;
+		max-height: 72vh;
+	}
+	#tab-image.img-rail-controls .img-studio-col-controls {
 		max-height: none;
 		overflow-y: visible;
 	}
-}
-
-@media (max-width: 899px) {
-	.img-studio-grid,
-	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid,
-	#tab-image.img-agent-expanded:not(.img-agent-hidden) .img-studio-grid,
-	#tab-image.img-agent-expanded.img-wf-txt2img:not(.img-txt2img-canvas-open):not(.img-agent-hidden) .img-studio-grid,
-	#tab-image.img-agent-hidden .img-studio-grid,
-	#tab-image.img-agent-hidden.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-grid {
+	.img-studio-main-stage {
 		grid-template-columns: minmax(0, 1fr);
-		grid-template-areas:
-			"agent"
-			"controls"
-			"canvas"
-			"output";
 	}
-	.img-studio-col-agent {
-		min-height: 440px;
-		max-height: 74vh;
+	#tab-image.img-wf-txt2img:not(.img-txt2img-canvas-open) .img-studio-out-frame {
+		min-height: 360px;
 	}
 }
 
@@ -3216,9 +3217,10 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	font-size: 11.5px;
 	line-height: 1.4;
 }
-/* Agentic Image Edit Chat Harness (Full-Height Studio Pane) */
+/* Agentic Image Edit Chat Harness (Left Rail Primary View) */
 .img-studio-col-agent {
 	min-width: 0;
+	min-height: 0;
 	display: flex;
 	flex-direction: column;
 }
@@ -3226,18 +3228,14 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	display: flex;
 	flex-direction: column;
 	flex: 1 1 auto;
-	min-height: 460px;
+	min-height: 0;
 	height: 100%;
-	max-height: 84vh;
 	padding: 0;
 	overflow: hidden;
-	border: 1px solid rgba(56, 189, 248, 0.32);
+	border: 1px solid rgba(51, 65, 85, 0.78);
 	border-radius: var(--radius);
-	background: linear-gradient(180deg, rgba(10, 16, 28, 0.96), rgba(7, 11, 20, 0.98));
-	box-shadow: 0 8px 30px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(56, 189, 248, 0.08) inset;
-}
-#tab-image.img-agent-expanded .img-agent-panel {
-	max-height: 88vh;
+	background: linear-gradient(180deg, rgba(11, 16, 28, 0.96), rgba(8, 12, 20, 0.98));
+	box-shadow: 0 6px 24px rgba(0, 0, 0, 0.24);
 }
 .img-agent-head {
 	flex: 0 0 auto;
@@ -3246,9 +3244,9 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	justify-content: space-between;
 	gap: 8px;
 	flex-wrap: wrap;
-	padding: 10px 12px;
-	border-bottom: 1px solid rgba(51, 65, 85, 0.65);
-	background: rgba(15, 23, 42, 0.72);
+	padding: 9px 12px;
+	border-bottom: 1px solid rgba(51, 65, 85, 0.6);
+	background: rgba(15, 23, 42, 0.68);
 	font-size: 12px;
 }
 .img-agent-title-group {
@@ -5371,7 +5369,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	</section>
 
 	<!-- ==================== TAB 6: IMAGE STUDIO (STATELESS) ==================== -->
-	<section id="tab-image" class="tab-panel img-wf-txt2img" aria-label="Stateless Image Studio">
+	<section id="tab-image" class="tab-panel img-wf-txt2img img-rail-agent" aria-label="Stateless Image Studio">
 		<!-- Top Studio Bar -->
 		<div class="panel img-studio-topbar">
 			<div class="img-studio-top-left">
@@ -5407,16 +5405,73 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="pnginfo">PNG Info</button>
 			<button type="button" class="img-studio-wf-tab" role="tab" aria-selected="false" data-img-workflow="assets">Asset Manager</button>
 			<span class="img-studio-canvas-toggle-wrap">
-				<button id="img_agent_layout_toggle_btn" type="button" class="sm" title="Switch between Split Studio and Expanded Agent Chat">Expand Chat</button>
+				<button id="img_agent_layout_toggle_btn" type="button" class="sm" style="display:none;" title="Switch between Split Studio and Expanded Agent Chat">Expand Chat</button>
 				<button id="img_agent_show_btn" type="button" class="sm" style="display:none;" title="Show the full-height Agent Chat panel">Show Agent Chat</button>
 				<button id="img_canvas_toggle_btn" type="button" class="sm" title="Show or hide the interactive Canvas &amp; ControlNet column">Show Canvas</button>
 			</span>
 		</nav>
 
-		<!-- Main Studio Grid (2-col in txt2img, 3-col in img2img/inpaint or when canvas open) -->
+		<!-- Calm 2-Zone Studio Grid (Left Rail: Agent Chat / Prompt & Params | Main Stage: Canvas & Output) -->
 		<div class="img-studio-grid">
-			<!-- Left Column: Essentials + Progressive-Disclosure Drawers + Sticky Actions -->
-			<div class="panel img-studio-col img-studio-col-controls">
+			<!-- Left Rail: Tabbed Agent Chat (default) or Prompt & Params -->
+			<div class="img-studio-left-rail">
+				<div class="img-studio-rail-tabs" role="tablist" aria-label="Studio left rail">
+					<button id="img_rail_tab_agent" type="button" class="img-studio-rail-tab active" role="tab" aria-selected="true" data-img-rail-tab="agent">Agent Chat</button>
+					<button id="img_rail_tab_controls" type="button" class="img-studio-rail-tab" role="tab" aria-selected="false" data-img-rail-tab="controls">Prompt &amp; Params</button>
+				</div>
+				<aside class="img-studio-col-agent" aria-label="Studio Agent Chat Workspace">
+					<div id="img_agent_panel" class="img-agent-panel" role="region" aria-label="Agentic Image Edit Chat">
+						<div class="img-agent-head">
+							<div class="img-agent-title-group">
+								<span class="img-agent-title-dot" aria-hidden="true"></span>
+								<span style="color:#f0f9ff; font-weight:700; letter-spacing:0.01em;">Agent Chat</span>
+								<span id="img_agent_session_badge" class="img-studio-token-badge" style="display:none;"></span>
+							</div>
+							<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap;">
+								<span id="img_agent_status" class="meta mono" aria-live="polite">Ready</span>
+								<label class="img-agent-auto-apply-pill" title="Automatically apply agent edits onto the non-destructive layer stack (Undo/Hide/Delete/Restore Original still work)">
+									<input id="img_agent_auto_apply" type="checkbox" checked> Auto-apply
+								</label>
+								<button id="img_agent_revert_all_btn" type="button" class="sm" style="display:none;" title="Discard all uncommitted staged agent layers without touching the live canvas">Revert Staged</button>
+								<button id="img_agent_expand_btn" type="button" class="sm" title="Widen or restore Agent Chat rail width">Expand</button>
+								<button id="img_agent_new_chat_btn" type="button" class="sm" title="Abort active stream and start a new agent chat session">New Chat</button>
+								<button id="img_agent_hide_btn" type="button" class="sm" style="display:none;" title="Switch to Prompt &amp; Params">Hide</button>
+							</div>
+						</div>
+						<div id="img_agent_chat_log" class="img-agent-log" role="log" aria-live="polite" aria-label="Agentic edit tool stream"></div>
+						<div id="img_agent_staged_list" class="img-agent-staged-list" role="region" aria-label="Staged agent layers"></div>
+						<div class="img-agent-composer">
+							<textarea id="img_agent_composer_input" class="img-studio-textarea" rows="3" placeholder="Ask the studio agent to edit, inspect layers, mask, or refine..."></textarea>
+							<div class="img-agent-composer-foot">
+								<div class="img-agent-composer-meta">
+									<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Reasoning effort for Agent Chat (Tools)">Effort
+										<select id="img_agent_reasoning_effort" aria-label="Agent Chat reasoning effort" style="width:auto; min-width:74px; padding:2px 6px; font-size:11px;">
+											<option value="low">low</option>
+											<option value="medium" selected>medium</option>
+											<option value="high">high</option>
+										</select>
+									</label>
+									<span class="img-studio-kbd" title="Enter sends, Shift+Enter inserts a newline">Enter ↵</span>
+								</div>
+								<div class="img-agent-composer-actions">
+									<button id="img_agent_stop_btn" type="button" class="sm" disabled title="Stop the active agent stream">Stop</button>
+									<button id="img_agent_send_btn" type="button" class="sm primary" title="Send message in the current agent chat thread">Send</button>
+								</div>
+							</div>
+						</div>
+					</div>
+					<div id="img_agent_preview_overlay" class="img-agent-preview-overlay" role="dialog" aria-modal="true" aria-label="Agent thumbnail preview" style="display:none;">
+						<div class="img-agent-preview-dialog">
+							<div class="img-agent-head">
+								<span id="img_agent_preview_caption" class="mono" style="color:#e2e8f0;">Preview</span>
+								<button id="img_agent_preview_close_btn" type="button" class="sm">Close</button>
+							</div>
+							<img id="img_agent_preview_img" alt="Staged agent layer preview">
+						</div>
+					</div>
+				</aside>
+				<!-- Prompt & Params (toggled cleanly by the Left Rail tab) -->
+				<div class="panel img-studio-col img-studio-col-controls">
 				<div class="panel-head">
 					<h3 class="panel-title">Prompt &amp; Parameters</h3>
 					<span id="img_status_txt" class="meta mono">ready</span>
@@ -5897,8 +5952,11 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					</div>
 				</div>
 			</div>
+			</div>
 
-			<!-- Middle Column: Interactive Canvas & Multi-Unit ControlNet Studio -->
+			<!-- Main Stage: Spacious Canvas & Output Workspace -->
+			<div class="img-studio-main-stage">
+			<!-- Interactive Canvas & Multi-Unit ControlNet Studio -->
 			<div class="img-studio-col img-studio-col-canvas">
 				<div id="img_canvas_panel" class="panel img-studio-stack img-canvas-collapsed">
 					<div class="panel-head" style="flex-wrap:wrap; gap:6px;">
@@ -6495,59 +6553,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 					</div>
 				</div>
 			</div>
-
-			<!-- Right Column: Full-Height Studio Agent Chat Harness -->
-			<aside class="img-studio-col-agent" aria-label="Studio Agent Chat Workspace">
-				<div id="img_agent_panel" class="img-agent-panel" role="region" aria-label="Agentic Image Edit Chat">
-					<div class="img-agent-head">
-						<div class="img-agent-title-group">
-							<span class="img-agent-title-dot" aria-hidden="true"></span>
-							<span style="color:#f0f9ff; font-weight:700; letter-spacing:0.01em;">Agent Chat</span>
-							<span id="img_agent_session_badge" class="img-studio-token-badge" style="display:none;"></span>
-						</div>
-						<div class="action-row" style="gap:5px; align-items:center; flex-wrap:wrap;">
-							<span id="img_agent_status" class="meta mono" aria-live="polite">Ready</span>
-							<label class="img-agent-auto-apply-pill" title="Automatically apply agent edits onto the non-destructive layer stack (Undo/Hide/Delete/Restore Original still work)">
-								<input id="img_agent_auto_apply" type="checkbox" checked> Auto-apply
-							</label>
-							<button id="img_agent_revert_all_btn" type="button" class="sm" style="display:none;" title="Discard all uncommitted staged agent layers without touching the live canvas">Revert Staged</button>
-							<button id="img_agent_expand_btn" type="button" class="sm" title="Expand or split Agent Chat width">Expand</button>
-							<button id="img_agent_new_chat_btn" type="button" class="sm" title="Abort active stream and start a new agent chat session">New Chat</button>
-							<button id="img_agent_hide_btn" type="button" class="sm" title="Collapse agent chat panel">Hide</button>
-						</div>
-					</div>
-					<div id="img_agent_chat_log" class="img-agent-log" role="log" aria-live="polite" aria-label="Agentic edit tool stream"></div>
-					<div id="img_agent_staged_list" class="img-agent-staged-list" role="region" aria-label="Staged agent layers"></div>
-					<div class="img-agent-composer">
-						<textarea id="img_agent_composer_input" class="img-studio-textarea" rows="3" placeholder="Ask the studio agent to edit, inspect layers, mask, or refine..."></textarea>
-						<div class="img-agent-composer-foot">
-							<div class="img-agent-composer-meta">
-								<label class="ctrl-group" style="gap:4px; font-size:11px; color:var(--dim);" title="Reasoning effort for Agent Chat (Tools)">Effort
-									<select id="img_agent_reasoning_effort" aria-label="Agent Chat reasoning effort" style="width:auto; min-width:74px; padding:2px 6px; font-size:11px;">
-										<option value="low">low</option>
-										<option value="medium" selected>medium</option>
-										<option value="high">high</option>
-									</select>
-								</label>
-								<span class="img-studio-kbd" title="Enter sends, Shift+Enter inserts a newline">Enter ↵</span>
-							</div>
-							<div class="img-agent-composer-actions">
-								<button id="img_agent_stop_btn" type="button" class="sm" disabled title="Stop the active agent stream">Stop</button>
-								<button id="img_agent_send_btn" type="button" class="sm primary" title="Send message in the current agent chat thread">Send</button>
-							</div>
-						</div>
-					</div>
-				</div>
-				<div id="img_agent_preview_overlay" class="img-agent-preview-overlay" role="dialog" aria-modal="true" aria-label="Agent thumbnail preview" style="display:none;">
-					<div class="img-agent-preview-dialog">
-						<div class="img-agent-head">
-							<span id="img_agent_preview_caption" class="mono" style="color:#e2e8f0;">Preview</span>
-							<button id="img_agent_preview_close_btn" type="button" class="sm">Close</button>
-						</div>
-						<img id="img_agent_preview_img" alt="Staged agent layer preview">
-					</div>
-				</div>
-			</aside>
+			</div>
 		</div>
 
 		<!-- Parameter Grid Sub-Tab -->

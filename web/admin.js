@@ -11500,13 +11500,38 @@ function imgStudioAgentResizeComposer() {
     const nextH = Math.max(68, Math.min(180, compEl.scrollHeight || 68));
     compEl.style.height = nextH + 'px';
 }
+function imgStudioSetRailTab(which) {
+    const mode = which === 'controls' ? 'controls' : 'agent';
+    const tab = document.getElementById('tab-image');
+    if (tab) {
+        tab.classList.toggle('img-rail-agent', mode === 'agent');
+        tab.classList.toggle('img-rail-controls', mode === 'controls');
+        if (mode === 'controls')
+            tab.classList.remove('img-agent-expanded');
+    }
+    const agentTabBtn = document.getElementById('img_rail_tab_agent');
+    const ctrlTabBtn = document.getElementById('img_rail_tab_controls');
+    if (agentTabBtn) {
+        agentTabBtn.classList.toggle('active', mode === 'agent');
+        agentTabBtn.setAttribute('aria-selected', mode === 'agent' ? 'true' : 'false');
+    }
+    if (ctrlTabBtn) {
+        ctrlTabBtn.classList.toggle('active', mode === 'controls');
+        ctrlTabBtn.setAttribute('aria-selected', mode === 'controls' ? 'true' : 'false');
+    }
+    const panel = document.getElementById('img_agent_panel');
+    if (panel)
+        panel.style.display = mode === 'agent' ? 'flex' : 'none';
+}
 function imgStudioAgentSetExpanded(expanded) {
     const tab = document.getElementById('tab-image');
     const isExp = !!expanded;
+    if (isExp)
+        imgStudioSetRailTab('agent');
     if (tab)
         tab.classList.toggle('img-agent-expanded', isExp);
-    const label = isExp ? 'Split' : 'Expand';
-    const topLabel = isExp ? 'Split Studio' : 'Expand Chat';
+    const label = isExp ? 'Compact' : 'Expand';
+    const topLabel = isExp ? 'Compact Chat' : 'Expand Chat';
     const b1 = document.getElementById('img_agent_expand_btn');
     if (b1)
         b1.textContent = label;
@@ -11515,19 +11540,7 @@ function imgStudioAgentSetExpanded(expanded) {
         b2.textContent = topLabel;
 }
 function imgStudioAgentShowPanel(show) {
-    const isVisible = !!show;
-    const panel = document.getElementById('img_agent_panel');
-    if (panel)
-        panel.style.display = isVisible ? 'flex' : 'none';
-    const tab = document.getElementById('tab-image');
-    if (tab)
-        tab.classList.toggle('img-agent-hidden', !isVisible);
-    const showBtn = document.getElementById('img_agent_show_btn');
-    if (showBtn)
-        showBtn.style.display = isVisible ? 'none' : 'inline-flex';
-    const layoutBtn = document.getElementById('img_agent_layout_toggle_btn');
-    if (layoutBtn)
-        layoutBtn.style.display = isVisible ? 'inline-flex' : 'none';
+    imgStudioSetRailTab(show ? 'agent' : 'controls');
 }
 function imgStudioAgentSyncBadge() {
     const badge = document.getElementById('img_agent_session_badge');
@@ -17398,6 +17411,9 @@ function wireImageStudio() {
     wireAssist('img_agent_expand_btn', toggleAgentExpand);
     wireAssist('img_agent_layout_toggle_btn', toggleAgentExpand);
     wireAssist('img_agent_show_btn', () => { imgStudioAgentShowPanel(true); });
+    wireAssist('img_rail_tab_agent', () => { imgStudioSetRailTab('agent'); });
+    wireAssist('img_rail_tab_controls', () => { imgStudioSetRailTab('controls'); });
+    imgStudioSetRailTab('agent');
     const agentComposerEl = document.getElementById('img_agent_composer_input');
     if (agentComposerEl) {
         agentComposerEl.addEventListener('input', imgStudioAgentResizeComposer);

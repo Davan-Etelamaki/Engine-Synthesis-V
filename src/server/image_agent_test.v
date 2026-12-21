@@ -204,13 +204,48 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 	assert raw_sse.contains('"status":"completed"')
 	assert raw_sse.contains('"turns_used":4')
 
-	// Upstream must have received real thinking request (not reasoning_effort:none).
+	// Upstream must have received real thinking request (not reasoning_effort:none)
+	// and real Turn 1 image_url vision attachment alongside the instruction.
 	mock.mu.@lock()
-	first_body := if mock.bodies.len > 0 { mock.bodies[0] } else { '' }
+	bodies := mock.bodies.clone()
 	mock.mu.unlock()
+	first_body := if bodies.len > 0 { bodies[0] } else { '' }
 	assert first_body.contains('"reasoning_effort":"high"')
 	assert !first_body.contains('"reasoning_effort":"none"')
 	assert first_body.contains('"parallel_tool_calls":false')
+	assert first_body.contains('"type":"image_url"')
+	assert first_body.contains('data:image/png;base64,')
+
+	// Turn 3 (index 2) must carry S1 visual preview in a role:"user" message strictly AFTER role:"tool".
+	assert bodies.len >= 4
+	t3_obj := decode_json_object(bodies[2]) or { panic(err) }
+	t3_msgs := (t3_obj['messages'] or { panic('missing messages') }).as_array()
+	mut c2_tool_idx := -1
+	mut preview_user_idx := -1
+	for i, msg_any in t3_msgs {
+		mm := msg_any.as_map()
+		role := (mm['role'] or { json2.Any('') }).str()
+		if role == 'tool' && (mm['tool_call_id'] or { json2.Any('') }).str() == 'c2' {
+			c2_tool_idx = i
+		}
+		if i > c2_tool_idx && c2_tool_idx >= 0 && role == 'user' {
+			c_any := mm['content'] or { json2.Any('') }
+			if c_any is []json2.Any {
+				for part in c_any.as_array() {
+					if part is map[string]json2.Any
+						&& (part.as_map()['type'] or { json2.Any('') }).str() == 'image_url' {
+						preview_user_idx = i
+					}
+				}
+			}
+		}
+	}
+	assert c2_tool_idx >= 0
+	assert preview_user_idx == c2_tool_idx + 1
+
+	// Turn 4 (index 3) must cap inline image_url frames to 2 (stripping stale Turn 1 frame).
+	t4_img_count := bodies[3].count('"type":"image_url"')
+	assert t4_img_count == 2
 
 	// Verify commit endpoint: accept S1.
 	accept_resp := h.handle_image_agent_commit(http.Request{
@@ -770,4 +805,70 @@ fn test_agent_sse_tool_call_assembly_guards_concat_and_collisions() {
 	assert tc_builders[3].id == 'call_chatcmpl-25_2'
 	assert tc_builders[3].name == 'inspect_result'
 	assert tc_builders[3].args == '{"layer_id":"S3"}'
+}
+
+fn test_agent_inspect_result_diff_status_and_no_negative_sentinel() {
+	mut s := ImageAgentSession{
+		session_id:  'sess_diff_1'
+		base_width:  8
+		base_height: 8
+	}
+	img_b64 := make_agent_test_png_b64(8, 8, 80, 90, 100)
+	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
+	s.base_image_b64 = img_b64
+	s.base_rgba = to_rgba_u8(px) or { panic(err) }
+
+	// 1. No staged layer yet -> returns base preview with clear status (no -1).
+	i0 := execute_agent_tool_call(mut s, 'inspect_result', '{}', get_image_interrupt_epoch())
+	assert i0.ok == true
+	assert i0.preview_thumb_b64.len > 0
+	assert !i0.result_json.contains('-1')
+	m0 := decode_json_object(i0.result_json) or { panic(err) }
+	assert (m0['diff_status'] or { json2.Any('') }).str() == 'no_staged_layer'
+	assert (m0['mean_abs_diff_vs_prev'] or { json2.Any('') }) is json2.Null
+
+	// 2. First staged layer (S1, same dims) -> exact diff vs base, no_previous_layer vs prev.
+	o1 := execute_agent_tool_call(mut s, 'run_deterministic_ops',
+		'{"label":"Bright1","ops":[{"op":"tone.hsl","lightness":0.1}]}', get_image_interrupt_epoch())
+	assert o1.ok == true
+	assert !o1.result_json.contains('-1')
+	i1 := execute_agent_tool_call(mut s, 'inspect_result', '{"layer_id":"S1"}',
+		get_image_interrupt_epoch())
+	assert i1.ok == true
+	assert i1.preview_thumb_b64.len > 0
+	assert !i1.result_json.contains('-1')
+	m1 := decode_json_object(i1.result_json) or { panic(err) }
+	assert (m1['diff_status'] or { json2.Any('') }).str() == 'no_previous_layer'
+	assert (m1['prev_diff_status'] or { json2.Any('') }).str() == 'no_previous_layer'
+	assert (m1['mean_abs_diff_vs_base'] or { json2.Any(-1.0) }).f64() > 0.0
+	assert (m1['mean_abs_diff_vs_base_norm'] or { json2.Any(-1.0) }).f64() > 0.0
+	assert (m1['mean_abs_diff_vs_prev'] or { json2.Any('') }) is json2.Null
+
+	// 3. Second staged layer (S2, same dims) -> exact diff vs base and vs prev, status ok.
+	o2 := execute_agent_tool_call(mut s, 'run_deterministic_ops',
+		'{"label":"Bright2","ops":[{"op":"tone.hsl","lightness":0.1}]}', get_image_interrupt_epoch())
+	assert o2.ok == true
+	i2 := execute_agent_tool_call(mut s, 'inspect_result', '{"layer_id":"S2"}',
+		get_image_interrupt_epoch())
+	assert i2.ok == true
+	assert !i2.result_json.contains('-1')
+	m2 := decode_json_object(i2.result_json) or { panic(err) }
+	assert (m2['diff_status'] or { json2.Any('') }).str() == 'ok'
+	assert (m2['mean_abs_diff_vs_base'] or { json2.Any(-1.0) }).f64() >= 0.0
+	assert (m2['mean_abs_diff_vs_prev'] or { json2.Any(-1.0) }).f64() >= 0.0
+
+	// 4. Upscaled layer (S3, 16x16 vs 8x8 base) -> dimension_mismatch with dims_a/dims_b, null diff.
+	o3 := execute_agent_tool_call(mut s, 'run_upscale_detail', '{"scale":2,"resampler":"bicubic"}',
+		get_image_interrupt_epoch())
+	assert o3.ok == true
+	i3 := execute_agent_tool_call(mut s, 'inspect_result', '{"layer_id":"S3"}',
+		get_image_interrupt_epoch())
+	assert i3.ok == true
+	assert i3.preview_thumb_b64.len > 0
+	assert !i3.result_json.contains('-1')
+	m3 := decode_json_object(i3.result_json) or { panic(err) }
+	assert (m3['diff_status'] or { json2.Any('') }).str() == 'dimension_mismatch'
+	assert (m3['dims_a'] or { json2.Any('') }).str() == '16x16'
+	assert (m3['dims_b'] or { json2.Any('') }).str() == '8x8'
+	assert (m3['mean_abs_diff_vs_base'] or { json2.Any('') }) is json2.Null
 }

@@ -25,18 +25,27 @@ const image_agent_allowed_ui_actions = ['set_params', 'set_prompt', 'set_control
 	'open_export']
 
 struct ImageAgentStagedLayer {
-	layer_id     string
-	parent_id    string
-	label        string
-	kind         string // 'image' | 'mask' | 'preview'
-	png_b64      string
-	thumb_b64    string
-	width        int
-	height       int
-	size_bytes   i64
-	diff_vs_base f64
-	diff_vs_prev f64
-	committed    bool
+	layer_id         string
+	parent_id        string
+	label            string
+	kind             string // 'image' | 'mask' | 'preview'
+	png_b64          string
+	thumb_b64        string
+	width            int
+	height           int
+	size_bytes       i64
+	diff_vs_base     f64
+	diff_base_status string // 'ok' | 'dimension_mismatch' | 'no_reference' | 'no_image'
+	diff_vs_prev     f64
+	diff_prev_status string // 'ok' | 'dimension_mismatch' | 'no_previous_layer' | 'no_reference' | 'no_image'
+	prev_width       int
+	prev_height      int
+	committed        bool
+}
+
+struct ImageAgentAttachment {
+	b64   string
+	label string
 }
 
 struct ImageAgentMessage {
@@ -45,6 +54,7 @@ struct ImageAgentMessage {
 	reasoning    string
 	tool_call_id string
 	tool_calls   []ImageAgentToolCall
+	images       []ImageAgentAttachment
 }
 
 struct ImageAgentToolCall {
@@ -63,6 +73,7 @@ mut:
 	last_access_ms    i64
 	active_model      string
 	base_image_b64    string
+	base_thumb_b64    string
 	base_width        int
 	base_height       int
 	base_rgba         []u8
@@ -239,9 +250,15 @@ fn normalize_reasoning_effort(raw string) string {
 	}
 }
 
-fn compute_rgba_mean_abs_diff(a []u8, aw int, ah int, b []u8, bw int, bh int) f64 {
-	if a.len == 0 || b.len == 0 || aw != bw || ah != bh || a.len != b.len {
-		return -1.0
+fn compute_rgba_diff_info(a []u8, aw int, ah int, b []u8, bw int, bh int) (f64, string) {
+	if b.len == 0 || bw <= 0 || bh <= 0 {
+		return -1.0, 'no_reference'
+	}
+	if a.len == 0 || aw <= 0 || ah <= 0 {
+		return -1.0, 'no_image'
+	}
+	if aw != bw || ah != bh || a.len != b.len {
+		return -1.0, 'dimension_mismatch'
 	}
 	mut sum := i64(0)
 	n_px := aw * ah
@@ -253,7 +270,47 @@ fn compute_rgba_mean_abs_diff(a []u8, aw int, ah int, b []u8, bw int, bh int) f6
 		sum += i64(if dr < 0 { -dr } else { dr }) + i64(if dg < 0 { -dg } else { dg }) +
 			i64(if db < 0 { -db } else { db })
 	}
-	return f64(sum) / f64(i64(n_px) * 3)
+	return f64(sum) / f64(i64(n_px) * 3), 'ok'
+}
+
+fn format_diff_value_and_status(diff f64, status string) (string, string) {
+	if status == 'ok' && diff >= 0.0 {
+		return '${diff:.3f}', '${diff / 255.0:.4f}'
+	}
+	return 'null', 'null'
+}
+
+fn format_staged_diff_fields_json(st ImageAgentStagedLayer, base_w int, base_h int) string {
+	base_status := if st.diff_base_status.len > 0 {
+		st.diff_base_status
+	} else if st.diff_vs_base >= 0.0 {
+		'ok'
+	} else {
+		'dimension_mismatch'
+	}
+	prev_status := if st.diff_prev_status.len > 0 {
+		st.diff_prev_status
+	} else if st.diff_vs_prev >= 0.0 {
+		'ok'
+	} else {
+		'no_previous_layer'
+	}
+	base_val, base_norm := format_diff_value_and_status(st.diff_vs_base, base_status)
+	prev_val, prev_norm := format_diff_value_and_status(st.diff_vs_prev, prev_status)
+	overall := if base_status != 'ok' {
+		base_status
+	} else if prev_status != 'ok' {
+		prev_status
+	} else {
+		'ok'
+	}
+	mut extra := ''
+	if base_status == 'dimension_mismatch' {
+		extra += ',"dims_a":"${st.width}x${st.height}","dims_b":"${base_w}x${base_h}"'
+	} else if prev_status == 'dimension_mismatch' && st.prev_width > 0 && st.prev_height > 0 {
+		extra += ',"dims_a":"${st.width}x${st.height}","dims_b":"${st.prev_width}x${st.prev_height}"'
+	}
+	return '"mean_abs_diff_vs_base":${base_val},"mean_abs_diff_vs_base_norm":${base_norm},"mean_abs_diff_vs_prev":${prev_val},"mean_abs_diff_vs_prev_norm":${prev_norm},"diff_status":${jstr(overall)},"prev_diff_status":${jstr(prev_status)}${extra}'
 }
 
 fn make_thumb_b64(rgba []u8, w int, h int) string {
@@ -312,9 +369,14 @@ fn (mut s ImageAgentSession) stage_layer(label string, kind string, rgba []u8, w
 	if s.staged_bytes + sz > image_agent_max_staged_bytes_per_session {
 		return error('staged_bytes_limit_reached')
 	}
-	_, prev_rgba, prev_w, prev_h, _ := s.current_working_image()
-	diff_base := compute_rgba_mean_abs_diff(rgba, w, h, s.base_rgba, s.base_width, s.base_height)
-	diff_prev := compute_rgba_mean_abs_diff(rgba, w, h, prev_rgba, prev_w, prev_h)
+	_, prev_rgba, prev_w, prev_h, prev_id := s.current_working_image()
+	diff_base, diff_base_status := compute_rgba_diff_info(rgba, w, h, s.base_rgba, s.base_width,
+		s.base_height)
+	mut diff_prev := -1.0
+	mut diff_prev_status := 'no_previous_layer'
+	if prev_id != 'base' {
+		diff_prev, diff_prev_status = compute_rgba_diff_info(rgba, w, h, prev_rgba, prev_w, prev_h)
+	}
 	thumb := make_thumb_b64(rgba, w, h)
 	s.staged_seq++
 	lid := 'S${s.staged_seq}'
@@ -324,18 +386,22 @@ fn (mut s ImageAgentSession) stage_layer(label string, kind string, rgba []u8, w
 		'${kind}_${lid}'
 	}
 	entry := ImageAgentStagedLayer{
-		layer_id:     lid
-		parent_id:    parent_id
-		label:        clean_label
-		kind:         kind
-		png_b64:      png_b64
-		thumb_b64:    thumb
-		width:        w
-		height:       h
-		size_bytes:   sz
-		diff_vs_base: diff_base
-		diff_vs_prev: diff_prev
-		committed:    false
+		layer_id:         lid
+		parent_id:        parent_id
+		label:            clean_label
+		kind:             kind
+		png_b64:          png_b64
+		thumb_b64:        thumb
+		width:            w
+		height:           h
+		size_bytes:       sz
+		diff_vs_base:     diff_base
+		diff_base_status: diff_base_status
+		diff_vs_prev:     diff_prev
+		diff_prev_status: diff_prev_status
+		prev_width:       prev_w
+		prev_height:      prev_h
+		committed:        false
 	}
 	s.staged << entry
 	s.staged_bytes += sz
@@ -343,16 +409,19 @@ fn (mut s ImageAgentSession) stage_layer(label string, kind string, rgba []u8, w
 }
 
 struct ImageAgentToolOutcome {
-	ok              bool
-	result_json     string
-	staged_layer    ?ImageAgentStagedLayer
-	ui_action_json  string
-	error_code      string
-	summary         string
-	pause_for_user  bool
-	ask_question    string
-	ask_options     []string
-	allow_free_text bool = true
+	ok               bool
+	result_json      string
+	staged_layer     ?ImageAgentStagedLayer
+	preview_thumb_b64 string
+	preview_layer_id string
+	preview_dims     string
+	ui_action_json   string
+	error_code       string
+	summary          string
+	pause_for_user   bool
+	ask_question     string
+	ask_options      []string
+	allow_free_text  bool = true
 }
 
 fn canonical_agent_op_names(sel_only bool) []string {
@@ -554,10 +623,14 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 			variance := math.max(0.0, (sl2 / fc) - (ml * ml))
 			std_l := math.sqrt(variance)
 			res := '{"ok":true,"layer_id":${jstr(lid)},"pixels":${cnt},"mean_r":${sr / fc:.2f},"mean_g":${sg / fc:.2f},"mean_b":${sb / fc:.2f},"mean_luma":${ml:.2f},"std_luma":${std_l:.2f},"min_luma":${mn},"max_luma":${mx}}'
+			thumb := make_thumb_b64(rgba, w, h)
 			return ImageAgentToolOutcome{
-				ok:          true
-				result_json: res
-				summary:     'Analyzed region (${px1 - px0}x${py1 - py0}) on ${lid}'
+				ok:                true
+				result_json:       res
+				preview_thumb_b64: thumb
+				preview_layer_id:  lid
+				preview_dims:      '${w}x${h}'
+				summary:           'Analyzed region (${px1 - px0}x${py1 - py0}) on ${lid}'
 			}
 		}
 		'run_deterministic_ops' {
@@ -609,7 +682,18 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 		'inspect_result' {
 			target_id := if v := args_map['layer_id'] { v.str().trim_space() } else { '' }
 			mut found := ?ImageAgentStagedLayer(none)
+			mut base_w := 0
+			mut base_h := 0
+			mut base_thumb := ''
 			s.mu.@lock()
+			base_w = s.base_width
+			base_h = s.base_height
+			base_thumb = s.base_thumb_b64
+			if base_thumb.len == 0 && s.base_rgba.len >= base_w * base_h * 4 && base_w > 0
+				&& base_h > 0 {
+				base_thumb = make_thumb_b64(s.base_rgba, base_w, base_h)
+				s.base_thumb_b64 = base_thumb
+			}
 			if target_id.len > 0 {
 				for st in s.staged {
 					if st.layer_id == target_id {
@@ -622,11 +706,31 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 			}
 			s.mu.unlock()
 			if st := found {
-				res := '{"ok":true,"layer_id":${jstr(st.layer_id)},"parent_id":${jstr(st.parent_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"width":${st.width},"height":${st.height},"mean_abs_diff_vs_base":${st.diff_vs_base:.3f},"mean_abs_diff_vs_prev":${st.diff_vs_prev:.3f},"committed":${st.committed}}'
+				diff_fields := format_staged_diff_fields_json(st, base_w, base_h)
+				res := '{"ok":true,"layer_id":${jstr(st.layer_id)},"parent_id":${jstr(st.parent_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"width":${st.width},"height":${st.height},${diff_fields},"committed":${st.committed}}'
+				sum_diff := if st.diff_base_status == 'ok' && st.diff_vs_base >= 0.0 {
+					'diff=${st.diff_vs_base:.2f}'
+				} else {
+					st.diff_base_status
+				}
 				return ImageAgentToolOutcome{
-					ok:          true
-					result_json: res
-					summary:     'Inspected ${st.layer_id} (diff=${st.diff_vs_base:.2f})'
+					ok:                true
+					result_json:       res
+					preview_thumb_b64: st.thumb_b64
+					preview_layer_id:  st.layer_id
+					preview_dims:      '${st.width}x${st.height}'
+					summary:           'Inspected ${st.layer_id} (${sum_diff})'
+				}
+			}
+			if target_id.len == 0 && base_w > 0 && base_h > 0 {
+				res := '{"ok":true,"layer_id":"base","label":"base","kind":"image","width":${base_w},"height":${base_h},"mean_abs_diff_vs_base":0.000,"mean_abs_diff_vs_base_norm":0.0000,"mean_abs_diff_vs_prev":null,"mean_abs_diff_vs_prev_norm":null,"diff_status":"no_staged_layer","committed":true}'
+				return ImageAgentToolOutcome{
+					ok:                true
+					result_json:       res
+					preview_thumb_b64: base_thumb
+					preview_layer_id:  'base'
+					preview_dims:      '${base_w}x${base_h}'
+					summary:           'Inspected base canvas (no staged layer)'
 				}
 			}
 			return ImageAgentToolOutcome{
@@ -810,6 +914,8 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		}
 	}
 	s.mu.@lock()
+	base_w := s.base_width
+	base_h := s.base_height
 	if res.selection.len == res.width * res.height {
 		s.selection_b64 = encode_selection_mask_b64(res.selection, res.width, res.height) or { s.selection_b64 }
 	}
@@ -823,10 +929,11 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		}
 	}
 	s.mu.unlock()
+	diff_fields := format_staged_diff_fields_json(staged, base_w, base_h)
 	return ImageAgentToolOutcome{
 		ok:           true
 		staged_layer: staged
-		result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"applied_count":${res.applied_count},"mean_abs_diff_vs_base":${staged.diff_vs_base:.3f}}'
+		result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"applied_count":${res.applied_count},${diff_fields}}'
 		summary:      'Staged ${staged.layer_id} (${res.applied_count} ops)'
 	}
 }
@@ -1132,6 +1239,8 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	label := if v := args_map['label'] { v.str() } else { 'Diffusion Edit' }
 	s.mu.@lock()
+	base_w := s.base_width
+	base_h := s.base_height
 	staged := s.stage_layer(label, 'image', rgba, dec.width, dec.height, parent_id) or {
 		s.mu.unlock()
 		return ImageAgentToolOutcome{
@@ -1142,10 +1251,11 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		}
 	}
 	s.mu.unlock()
+	diff_fields := format_staged_diff_fields_json(staged, base_w, base_h)
 	return ImageAgentToolOutcome{
 		ok:           true
 		staged_layer: staged
-		result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"seed":${res.seed},"diffusion_calls_used":${diff_calls_used},"mean_abs_diff_vs_base":${staged.diff_vs_base:.3f}}'
+		result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"width":${staged.width},"height":${staged.height},"seed":${res.seed},"diffusion_calls_used":${diff_calls_used},${diff_fields}}'
 		summary:      'Staged diffusion edit ${staged.layer_id}'
 	}
 }
