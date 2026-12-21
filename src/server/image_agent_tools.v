@@ -13,10 +13,10 @@ const image_agent_max_sessions = 16
 const image_agent_session_ttl_ms = i64(15) * 60 * 1000
 const image_agent_max_staged_layers_per_session = 24
 const image_agent_max_staged_bytes_per_session = i64(96) * 1024 * 1024
-const image_agent_max_diffusion_calls = 4
+const image_agent_max_diffusion_calls_per_run = 100
 const image_agent_max_thumb_dim = 256
-const image_agent_max_turns_default = 12
-const image_agent_max_turns_cap = 20
+const image_agent_max_turns_default = 32
+const image_agent_max_turns_cap = 100
 const image_agent_per_turn_timeout_ms = i64(60_000)
 const image_agent_total_deadline_ms = i64(240_000)
 const image_agent_max_messages = 64
@@ -1073,11 +1073,11 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	active_model := s.active_model
 	chosen_mask := if s.selection_b64.len > 0 { s.selection_b64 } else { s.mask_b64 }
 	s.mu.unlock()
-	if diff_used >= image_agent_max_diffusion_calls {
+	if diff_used >= image_agent_max_diffusion_calls_per_run {
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'max_diffusion_calls_reached'
-			result_json: '{"ok":false,"error_code":"max_diffusion_calls_reached","limit":${image_agent_max_diffusion_calls}}'
+			result_json: '{"ok":false,"error_code":"max_diffusion_calls_reached","limit":${image_agent_max_diffusion_calls_per_run}}'
 			summary:     'Diffusion call budget exhausted'
 		}
 	}

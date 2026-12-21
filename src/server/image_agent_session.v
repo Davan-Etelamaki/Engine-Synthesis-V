@@ -848,6 +848,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		return
 	}
 	trim_agent_messages_locked(mut sess)
+	sess.diffusion_calls = 0
 	sess.status = 'running'
 	sess.mu.unlock()
 

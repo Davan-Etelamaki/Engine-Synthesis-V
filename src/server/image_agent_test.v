@@ -136,10 +136,11 @@ fn read_all_conn(mut conn net.TcpConn) string {
 }
 
 fn test_agent_bounds_and_sanitization() {
-	assert clamp_agent_max_turns(0) == 12
-	assert clamp_agent_max_turns(-5) == 12
+	assert clamp_agent_max_turns(0) == 32
+	assert clamp_agent_max_turns(-5) == 32
 	assert clamp_agent_max_turns(5) == 5
-	assert clamp_agent_max_turns(99) == 20
+	assert clamp_agent_max_turns(99) == 99
+	assert clamp_agent_max_turns(150) == 100
 	assert normalize_reasoning_effort('low') == 'low'
 	assert normalize_reasoning_effort('HIGH') == 'high'
 	assert normalize_reasoning_effort('none') == 'medium'
@@ -189,7 +190,7 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 
 	raw_sse := read_all_conn(mut client_conn)
 	assert raw_sse.contains('event: session')
-	assert raw_sse.contains('"max_turns":20')
+	assert raw_sse.contains('"max_turns":25')
 	assert raw_sse.contains('event: thinking')
 	assert raw_sse.contains('First inspect assets.')
 	assert raw_sse.contains('event: tool_start')
@@ -349,7 +350,19 @@ fn test_agent_ask_user_pause_and_resume() {
 	assert sse1.contains('Warm or cool grade?')
 	assert sse1.contains('"status":"waiting_user"')
 
-	// Turn 2: resume with user_reply.
+	// Simulate an exhausted per-run diffusion call budget before the next user turn.
+	mut store := unsafe { global_image_agent_store }
+	mut sess := store.get('sess_ask_1', time.now().unix_milli()) or { panic('session missing') }
+	sess.mu.@lock()
+	sess.diffusion_calls = image_agent_max_diffusion_calls_per_run
+	sess.mu.unlock()
+	exhausted := exec_agent_diffusion_edit(mut sess, map[string]json2.Any{},
+		get_image_interrupt_epoch())
+	assert exhausted.ok == false
+	assert exhausted.error_code == 'max_diffusion_calls_reached'
+	assert exhausted.result_json.contains('"limit":${image_agent_max_diffusion_calls_per_run}')
+
+	// Turn 2: resume with user_reply — diffusion_calls must reset to 0 for the new run.
 	mut pair_ln2, mut srv2, mut cli2 := open_loopback_conn_pair()
 	defer {
 		pair_ln2.close() or {}
@@ -361,6 +374,11 @@ fn test_agent_ask_user_pause_and_resume() {
 	sse2 := read_all_conn(mut cli2)
 	assert sse2.contains('Applying warm grade now.')
 	assert sse2.contains('"status":"completed"')
+	sess.mu.@lock()
+	reset_calls := sess.diffusion_calls
+	sess.mu.unlock()
+	assert reset_calls == 0
+	assert image_agent_max_diffusion_calls_per_run == 100
 }
 
 fn is_valid_hex_chunk_prefix(body string) bool {

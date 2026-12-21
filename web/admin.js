@@ -12064,6 +12064,31 @@ function imgStudioAgentAddAcceptedLayer(meta, pngB64) {
                 imgStudioCompositeLayersPreview();
             if (typeof imgStudioRenderLayersList === 'function')
                 imgStudioRenderLayersList();
+            if (typeof imgStudioDisplayEntry === 'function') {
+                const rawB64 = String(pngB64).replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
+                const outW = img.naturalWidth || w;
+                const outH = img.naturalHeight || h;
+                imgStudioDisplayEntry({
+                    id: Date.now() + '_agent_' + shortId,
+                    uri: uri,
+                    b64: rawB64,
+                    mime: 'image/png',
+                    fmt: 'png',
+                    seed: (meta && meta.seed !== undefined && meta.seed !== null) ? meta.seed : imgStudioLastSeed,
+                    meta: {
+                        mode: 'agent',
+                        layer_id: (meta && meta.layer_id) ? String(meta.layer_id) : shortId,
+                        label: label,
+                        width: outW,
+                        height: outH,
+                    },
+                    params: imgStudioLastParams,
+                    favorite: false,
+                    tags: ['agent'],
+                });
+            }
+            if (typeof imgStudioAiEditChat === 'object' && imgStudioAiEditChat)
+                imgStudioAiEditChat.latestOutputUri = uri;
             resolve(newLayer);
         };
         img.onerror = () => reject(new Error('Failed to decode accepted layer PNG'));
