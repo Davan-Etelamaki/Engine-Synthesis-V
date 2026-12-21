@@ -890,6 +890,39 @@ fn resolve_agent_edit_dims(w int, h int, arch_name string) (int, int) {
 	return diffusion.snap_dim_to_stride(w, stride), diffusion.snap_dim_to_stride(h, stride)
 }
 
+fn resolve_agent_diffusion_model(requested string, session_active string, eng &diffusion.DiffusionEngine) !(string, string) {
+	req_m := requested.trim_space()
+	sess_m := session_active.trim_space()
+	hs := eng.health_summary()
+	loaded_m := hs.active_model.trim_space()
+	models := eng.list_models()
+	mut avail := map[string]string{}
+	for m in models {
+		avail[m.name] = m.arch
+	}
+	if req_m.len > 0 {
+		if arch := avail[req_m] {
+			return req_m, arch
+		}
+		if loaded_m.len > 0 {
+			return error('requested model "${req_m}" is not loaded/available; currently loaded model is "${loaded_m}". Retry with model="${loaded_m}" or ask the user to switch models.')
+		}
+		return error('requested model "${req_m}" is not loaded/available and no diffusion model is currently loaded.')
+	}
+	if sess_m.len > 0 {
+		if arch := avail[sess_m] {
+			return sess_m, arch
+		}
+	}
+	if loaded_m.len > 0 {
+		return loaded_m, if arch := avail[loaded_m] { arch } else { hs.active_arch }
+	}
+	if sess_m.len > 0 {
+		return error('session active model "${sess_m}" is not loaded/available and no diffusion model is currently loaded.')
+	}
+	return error('no diffusion model is currently loaded.')
+}
+
 fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.Any, entry_epoch i64) ImageAgentToolOutcome {
 	s.mu.@lock()
 	if agent_grounding_required(s) {
@@ -928,14 +961,43 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'Diffusion edit missing prompt'
 		}
 	}
-	model_name := if v := args_map['model'] {
-		m := v.str().trim_space()
-		if m.len > 0 { m } else { active_model }
-	} else {
-		active_model
+	requested_model := if v := args_map['model'] { v.str().trim_space() } else { '' }
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	if get_image_interrupt_epoch() != entry_epoch {
+		st.mu.unlock()
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'cancelled'
+			result_json: '{"ok":false,"error_code":"cancelled"}'
+			summary:     'Cancelled before diffusion edit'
+		}
 	}
-	defs := resolve_request_image_defaults(model_name)
-	edit_w, edit_h := resolve_agent_edit_dims(w, h, lookup_image_model_arch(model_name))
+	if !st.enabled || st.engine == unsafe { nil } {
+		st.mu.unlock()
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'image_engine_unavailable'
+			result_json: '{"ok":false,"error_code":"image_engine_unavailable"}'
+			summary:     'Image engine unavailable'
+		}
+	}
+	model_name, resolved_arch := resolve_agent_diffusion_model(requested_model, active_model, st.engine) or {
+		hs := st.engine.health_summary()
+		loaded_model := hs.active_model.trim_space()
+		bad_model := if requested_model.len > 0 { requested_model } else { active_model }
+		detail := sanitize_agent_error_detail(err.msg(), 'model_not_loaded')
+		st.mu.unlock()
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'model_not_loaded'
+			result_json: '{"ok":false,"error_code":"model_not_loaded","requested_model":${jstr(bad_model)},"loaded_model":${jstr(loaded_model)},"detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Diffusion edit failed (model_not_loaded): ${detail}'
+		}
+	}
+	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
+	defs := recommended_image_defaults(model_name, arch_hint)
+	edit_w, edit_h := resolve_agent_edit_dims(w, h, arch_hint)
 	steps := if v := args_map['steps'] {
 		sv := v.int()
 		if sv >= 1 && sv <= 100 { sv } else { defs.steps }
@@ -982,26 +1044,6 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		image_b64: img_b64
 		mask_b64:  chosen_mask
 		strength:  strength
-	}
-	mut st := unsafe { global_image_state }
-	st.mu.@lock()
-	if get_image_interrupt_epoch() != entry_epoch {
-		st.mu.unlock()
-		return ImageAgentToolOutcome{
-			ok:          false
-			error_code:  'cancelled'
-			result_json: '{"ok":false,"error_code":"cancelled"}'
-			summary:     'Cancelled before diffusion edit'
-		}
-	}
-	if !st.enabled || st.engine == unsafe { nil } {
-		st.mu.unlock()
-		return ImageAgentToolOutcome{
-			ok:          false
-			error_code:  'image_engine_unavailable'
-			result_json: '{"ok":false,"error_code":"image_engine_unavailable"}'
-			summary:     'Image engine unavailable'
-		}
 	}
 	timeout_ms := get_image_gen_timeout_ms()
 	begin_image_gen_watchdog(timeout_ms)

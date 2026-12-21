@@ -1240,3 +1240,70 @@ fn test_agent_audit_ab_regressions() {
 	assert asess.selection_b64 == ''
 	assert asess.mask_b64 == ''
 }
+
+fn test_agent_diffusion_edit_stale_and_unloaded_model_resolution() {
+	mut eng := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{})
+	defer {
+		clear_image_engine()
+	}
+	dummy_gen := fn (plan diffusion.WorkflowPlan, seed i64, init_image ?diffusion.DecodedPixels, mask ?diffusion.DecodedPixels, control_maps []diffusion.EncodedImage, strength f32, mask_feather int) !diffusion.EncodedImage {
+		_ = plan
+		_ = seed
+		_ = init_image
+		_ = mask
+		_ = control_maps
+		_ = strength
+		_ = mask_feather
+		mut rgba := []u8{len: 64 * 64 * 4}
+		for i := 0; i < 64 * 64; i++ {
+			rgba[i * 4] = 120
+			rgba[i * 4 + 1] = 140
+			rgba[i * 4 + 2] = 160
+			rgba[i * 4 + 3] = 255
+		}
+		return diffusion.encode_image(rgba, 64, 64, 4, .png, 90, 0)
+	}
+	eng.register_backend('live_loaded_model', diffusion.RegisteredBackend{
+		arch:        .sdxl
+		name:        'live_loaded_model'
+		generate_fn: dummy_gen
+	}) or { panic(err) }
+	_ = eng.load_model('live_loaded_model') or { panic(err) }
+	configure_image_engine(mut eng)
+
+	// 1. Omitted model + stale session active_model falls back to live loaded model.
+	resolved, resolved_arch := resolve_agent_diffusion_model('', 'stale_missing_model', &eng) or {
+		panic(err)
+	}
+	assert resolved == 'live_loaded_model'
+	assert resolved_arch == 'sdxl'
+
+	// 2. Explicit missing model fails with actionable error naming both requested and loaded models.
+	mut s := ImageAgentSession{
+		session_id:   'sess_model_res_1'
+		base_width:   64
+		base_height:  64
+		active_model: 'stale_missing_model'
+	}
+	img_b64 := make_agent_test_png_b64(64, 64, 80, 90, 100)
+	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
+	s.base_image_b64 = img_b64
+	s.base_rgba = to_rgba_u8(px) or { panic(err) }
+
+	miss_out := execute_agent_tool_call(mut s, 'run_diffusion_edit',
+		'{"prompt":"make it brighter","model":"Realistic_Vision_V6.0_B1-EXL3-5bit"}',
+		get_image_interrupt_epoch())
+	assert !miss_out.ok
+	assert miss_out.error_code == 'model_not_loaded'
+	assert miss_out.summary.contains('Realistic_Vision_V6.0_B1-EXL3-5bit')
+	assert miss_out.summary.contains('live_loaded_model')
+	mm := decode_json_object(miss_out.result_json) or { panic(err) }
+	assert (mm['requested_model'] or { json2.Any('') }).str() == 'Realistic_Vision_V6.0_B1-EXL3-5bit'
+	assert (mm['loaded_model'] or { json2.Any('') }).str() == 'live_loaded_model'
+
+	// 3. Omitted model with stale s.active_model succeeds via live loaded model fallback.
+	ok_out := execute_agent_tool_call(mut s, 'run_diffusion_edit',
+		'{"prompt":"make it brighter","steps":1,"cfg_scale":1.0,"strength":0.5}',
+		get_image_interrupt_epoch())
+	assert ok_out.ok, 'expected stale active_model fallback to succeed, got: ${ok_out.summary}'
+}
