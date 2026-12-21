@@ -578,13 +578,58 @@ fn build_affine_inv_h(p map[string]f64, w int, h int) ![9]f32 {
 	}
 	inv_sx := (if param_f64(p, 'flip_h', 0.0) != 0.0 { -1.0 } else { 1.0 }) / sx
 	inv_sy := (if param_f64(p, 'flip_v', 0.0) != 0.0 { -1.0 } else { 1.0 }) / sy
+	skew_x_deg := clamp_f64(param_f64(p, 'skew_x', param_f64(p, 'skew_x_deg', 0.0)), -80.0, 80.0)
+	skew_y_deg := clamp_f64(param_f64(p, 'skew_y', param_f64(p, 'skew_y_deg', 0.0)), -80.0, 80.0)
+	kx := math.tan(skew_x_deg * math.pi / 180.0)
+	ky := math.tan(skew_y_deg * math.pi / 180.0)
+	det_k := 1.0 - kx * ky
+	if math.abs(det_k) < 1e-4 {
+		return error('xform.basic skew matrix is singular')
+	}
+	inv_det_k := 1.0 / det_k
 	rot := param_f64(p, 'rotate_deg', 0.0) * math.pi / 180.0
 	cx, cy := f64(w) * 0.5, f64(h) * 0.5
-	ox, oy := cx + param_f64(p, 'tx', 0.0) * f64(w), cy + param_f64(p, 'ty', 0.0) * f64(h)
+	tx := param_f64(p, 'tx', param_f64(p, 'offset_x', 0.0))
+	ty := param_f64(p, 'ty', param_f64(p, 'offset_y', 0.0))
+	ox, oy := cx + tx * f64(w), cy + ty * f64(h)
 	c, s := math.cos(-rot), math.sin(-rot)
-	m00, m01, m10, m11 := inv_sx * c, -inv_sx * s, inv_sy * s, inv_sy * c
+	k00 := (c - kx * s) * inv_det_k
+	k01 := (-s - kx * c) * inv_det_k
+	k10 := (-ky * c + s) * inv_det_k
+	k11 := (ky * s + c) * inv_det_k
+	m00, m01, m10, m11 := inv_sx * k00, inv_sx * k01, inv_sy * k10, inv_sy * k11
 	return [f32(m00), f32(m01), f32(cx - (m00 * ox + m01 * oy)), f32(m10), f32(m11),
 		f32(cy - (m10 * ox + m11 * oy)), f32(0.0), f32(0.0), f32(1.0)]!
+}
+
+fn has_nonzero_mask(mask []u8) bool {
+	for b in mask {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+fn warp_mask_u8(mask []u8, w int, h int, mode int, inv_h [9]f32, strokes []f32) ![]u8 {
+	n := w * h
+	if mask.len != n {
+		return mask
+	}
+	mut packed := []u8{len: n * 4}
+	for i := 0; i < n; i++ {
+		v := mask[i]
+		packed[i * 4] = v
+		packed[i * 4 + 1] = v
+		packed[i * 4 + 2] = v
+		packed[i * 4 + 3] = 255
+	}
+	warped := run_warp_kernel(packed, w, h, mode, inv_h, strokes)!
+	mut out := []u8{len: n}
+	for i := 0; i < n; i++ {
+		out[i] = warped[i * 4]
+	}
+	return out
 }
 
 fn rasterize_shape_mask(w int, h int, mode string, p map[string]f64, pts []f32) ![]u8 {
@@ -1136,12 +1181,22 @@ pub fn execute_image_ops_batch(req ImageOpBatchRequest) ImageOpBatchResult {
 			cur_rgba = run_warp_kernel(cur_rgba, cur_w, cur_h, 0, inv_h, []f32{}) or {
 				return op_err(idx, item.op, err.msg())
 			}
+			if cur_sel.len == cur_w * cur_h && has_nonzero_mask(cur_sel) {
+				cur_sel = warp_mask_u8(cur_sel, cur_w, cur_h, 0, inv_h, []f32{}) or {
+					return op_err(idx, item.op, err.msg())
+				}
+			}
 		} else if op_name == 'xform.perspective' {
 			inv_h := solve_perspective_inv_h(item.points, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
 			cur_rgba = run_warp_kernel(cur_rgba, cur_w, cur_h, 0, inv_h, []f32{}) or {
 				return op_err(idx, item.op, err.msg())
+			}
+			if cur_sel.len == cur_w * cur_h && has_nonzero_mask(cur_sel) {
+				cur_sel = warp_mask_u8(cur_sel, cur_w, cur_h, 0, inv_h, []f32{}) or {
+					return op_err(idx, item.op, err.msg())
+				}
 			}
 		} else if op_name == 'xform.liquify' {
 			mut strokes := item.strokes.clone()
@@ -1166,6 +1221,11 @@ pub fn execute_image_ops_batch(req ImageOpBatchRequest) ImageOpBatchResult {
 			}
 			cur_rgba = run_warp_kernel(cur_rgba, cur_w, cur_h, 1, [9]f32{}, strokes) or {
 				return op_err(idx, item.op, err.msg())
+			}
+			if cur_sel.len == cur_w * cur_h && has_nonzero_mask(cur_sel) {
+				cur_sel = warp_mask_u8(cur_sel, cur_w, cur_h, 1, [9]f32{}, strokes) or {
+					return op_err(idx, item.op, err.msg())
+				}
 			}
 		} else {
 			return op_err(idx, item.op, 'unknown image op: ${item.op}')

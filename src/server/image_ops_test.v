@@ -190,3 +190,113 @@ fn test_image_ops_http_route_and_transactional_rollback() {
 	assert (m_bad['op'] or { panic('missing op') }).str() == 'bogus.unknown_op'
 	assert (m_bad['reason'] or { panic('missing reason') }).str().contains('unknown')
 }
+
+fn ops_http_post_ok(mut h Handler, body string, label string) map[string]json2.Any {
+	r := h.handle(http.Request{ method: .post, url: '/v1/image/ops', data: body })
+	assert r.status_code == 200, '${label}: expected 200, got ${r.status_code}: ${r.body}'
+	m := (json2.decode[json2.Any](r.body) or { panic('${label}: invalid JSON: ${err}') }).as_map()
+	assert (m['ok'] or { panic('${label}: missing ok') }).bool() == true
+	assert (m['image_b64'] or { panic('${label}: missing image_b64') }).str().len > 0
+	return m
+}
+
+fn test_image_ops_http_all_dock_tools_and_quick_ops() {
+	_, mut h := ops_test_handler()
+	png_b64 := ops_make_test_png_b64(24, 24)
+
+	// 1. All sel.shape modes (rect, ellipse, lasso), sel.wand, sel.color_range, sel.subject.
+	sel_cases := [
+		'{"op":"sel.shape","mode":"rect","params":{"x":0.25,"y":0.25,"w":0.5,"h":0.5}}',
+		'{"op":"sel.shape","mode":"ellipse","params":{"cx":0.5,"cy":0.5,"rx":0.25,"ry":0.25}}',
+		'{"op":"sel.shape","mode":"lasso","points":[0.2,0.2,0.8,0.2,0.8,0.8,0.2,0.8]}',
+		'{"op":"sel.wand","contiguous":true,"params":{"x":0.5,"y":0.5,"tolerance":15}}',
+		'{"op":"sel.color_range","color":[180,70,90,255],"params":{"tolerance":20}}',
+		'{"op":"sel.subject"}',
+	]
+	for op_json in sel_cases {
+		body := '{"image_b64":"${png_b64}","ops":[${op_json}]}'
+		m := ops_http_post_ok(mut h, body, op_json)
+		assert (m['applied_count'] or { panic('missing applied_count') }).int() == 1
+		assert (m['selection_active'] or { panic('missing selection_active') }).bool() == true, '${op_json}: expected selection_active=true'
+		assert (m['selection_b64'] or { panic('missing selection_b64') }).str().len > 0
+	}
+
+	// 2. sel.modify modes (invert, grow, shrink, feather, clear) starting from active rect selection.
+	rect_op := '{"op":"sel.shape","mode":"rect","params":{"x":0.25,"y":0.25,"w":0.5,"h":0.5}}'
+	for mod_op in [
+		'{"op":"sel.modify","mode":"invert"}',
+		'{"op":"sel.modify","mode":"grow","params":{"radius":4}}',
+		'{"op":"sel.modify","mode":"shrink","params":{"radius":4}}',
+		'{"op":"sel.modify","mode":"feather","params":{"radius":6}}',
+		'{"op":"sel.modify","mode":"clear"}',
+	] {
+		body := '{"image_b64":"${png_b64}","ops":[${rect_op},${mod_op}]}'
+		m := ops_http_post_ok(mut h, body, mod_op)
+		assert (m['applied_count'] or { panic('missing applied_count') }).int() == 2
+		if mod_op.contains('"clear"') {
+			assert (m['selection_active'] or { panic('missing selection_active') }).bool() == false
+		} else {
+			assert (m['selection_active'] or { panic('missing selection_active') }).bool() == true
+		}
+	}
+
+	// 3. All draw.* dock tool payloads (stroke brush/eraser, clone, heal, dodge_burn dodge/burn, fill, gradient linear/radial/conic).
+	draw_ops := [
+		'{"op":"draw.stroke","mode":"brush","color":[10,240,30,255],"points":[0.1,0.1,0.4,0.4],"params":{"radius":2,"hardness":0.8,"opacity":0.9}}',
+		'{"op":"draw.stroke","mode":"eraser","color":[0,0,0,255],"points":[0.1,0.1,0.4,0.4],"params":{"radius":2,"hardness":0.8,"opacity":1}}',
+		'{"op":"draw.clone","points":[0.75,0.75],"params":{"src_x":0.25,"src_y":0.25,"radius":3,"hardness":0.7,"opacity":1}}',
+		'{"op":"draw.heal","points":[0.6,0.6],"params":{"src_x":0.2,"src_y":0.2,"radius":3,"hardness":0.7,"opacity":1}}',
+		'{"op":"draw.dodge_burn","mode":"dodge","points":[0.3,0.7],"params":{"radius":3,"hardness":0.7,"exposure":0.5,"range":1}}',
+		'{"op":"draw.dodge_burn","mode":"burn","points":[0.7,0.3],"params":{"radius":3,"hardness":0.7,"exposure":0.5,"range":1}}',
+		'{"op":"draw.fill","mode":"flood","contiguous":true,"color":[255,200,0,255],"params":{"x":0.5,"y":0.5,"tolerance":15,"opacity":1}}',
+		'{"op":"draw.gradient","mode":"linear","color":[20,40,80,255],"color2":[220,180,40,255],"params":{"x0":0.0,"y0":0.0,"x1":1.0,"y1":1.0,"opacity":0.5}}',
+		'{"op":"draw.gradient","mode":"radial","color":[255,255,255,255],"color2":[0,0,0,255],"params":{"x0":0.5,"y0":0.5,"x1":1.0,"y1":0.5,"opacity":0.5}}',
+		'{"op":"draw.gradient","mode":"conic","color":[255,0,0,255],"color2":[0,0,255,255],"params":{"x0":0.5,"y0":0.5,"x1":1.0,"y1":0.5,"opacity":0.5}}',
+	]
+	for op_json in draw_ops {
+		body := '{"image_b64":"${png_b64}","ops":[${op_json}]}'
+		m := ops_http_post_ok(mut h, body, op_json)
+		assert (m['applied_count'] or { panic('missing applied_count') }).int() == 1
+	}
+
+	// 4. xform.crop verifies reduced output dimensions.
+	m_crop := ops_http_post_ok(mut h, '{"image_b64":"${png_b64}","ops":[{"op":"xform.crop","params":{"x":0.0,"y":0.0,"w":0.5,"h":0.5}}]}',
+		'xform.crop')
+	assert (m_crop['width'] or { panic('missing width') }).int() == 12
+	assert (m_crop['height'] or { panic('missing height') }).int() == 12
+
+	// 5. xform.basic (flip_h, rotate_deg+skew_x), xform.perspective, xform.liquify (push, bloat, pinch, swirl)
+	//    must all succeed AND preserve selection_active == true on top of an active selection.
+	xform_sel_cases := [
+		'{"op":"xform.basic","mode":"flip_h","params":{"flip_h":1}}',
+		'{"op":"xform.basic","params":{"rotate_deg":15,"scale_x":1.05,"scale_y":1.05,"skew_x":0.1,"skew_y":0.0}}',
+		'{"op":"xform.perspective","points":[0.05,0.0,0.95,0.0,1.0,1.0,0.0,1.0]}',
+		'{"op":"xform.liquify","mode":"push","params":{"cx":0.5,"cy":0.5,"dx":0.1,"dy":0.05,"radius":0.25,"strength":0.7}}',
+		'{"op":"xform.liquify","mode":"bloat","params":{"cx":0.5,"cy":0.5,"dx":0.0,"dy":0.0,"radius":0.25,"strength":0.6}}',
+		'{"op":"xform.liquify","mode":"pinch","params":{"cx":0.5,"cy":0.5,"dx":0.0,"dy":0.0,"radius":0.25,"strength":0.6}}',
+		'{"op":"xform.liquify","mode":"swirl","params":{"cx":0.5,"cy":0.5,"dx":0.0,"dy":0.0,"radius":0.25,"strength":0.6}}',
+	]
+	for op_json in xform_sel_cases {
+		body := '{"image_b64":"${png_b64}","ops":[${rect_op},${op_json}]}'
+		m := ops_http_post_ok(mut h, body, op_json)
+		assert (m['applied_count'] or { panic('missing applied_count') }).int() == 2
+		assert (m['selection_active'] or { panic('missing selection_active') }).bool() == true, '${op_json}: must preserve selection_active=true'
+	}
+
+	// 6. Fixed quick-op names succeed end-to-end.
+	quick_ok := '{"image_b64":"${png_b64}","ops":[{"op":"tone.shadow_highlight","params":{"shadows":0.25,"highlights":-0.2}},{"op":"fx.sharpen","params":{"radius":1.5,"amount":1.2}},{"op":"sel.subject"}]}'
+	m_quick := ops_http_post_ok(mut h, quick_ok, 'fixed quick ops')
+	assert (m_quick['applied_count'] or { panic('missing applied_count') }).int() == 3
+	assert (m_quick['selection_active'] or { panic('missing selection_active') }).bool() == true
+
+	// 7. Negative test: bogus legacy quick-op names must fail closed with HTTP 400.
+	for bad_op in ['tone.shadows_highlights', 'fx.unsharp_mask', 'sel.cutout'] {
+		body_bad := '{"image_b64":"${png_b64}","ops":[{"op":"${bad_op}"}]}'
+		r_bad := h.handle(http.Request{ method: .post, url: '/v1/image/ops', data: body_bad })
+		assert r_bad.status_code == 400, '${bad_op}: expected 400, got ${r_bad.status_code}: ${r_bad.body}'
+		m_bad := (json2.decode[json2.Any](r_bad.body) or { panic(err) }).as_map()
+		assert (m_bad['ok'] or { panic('missing ok') }).bool() == false
+		assert (m_bad['error_op_index'] or { panic('missing error_op_index') }).int() == 0
+		assert (m_bad['op'] or { panic('missing op') }).str() == bad_op
+	}
+}

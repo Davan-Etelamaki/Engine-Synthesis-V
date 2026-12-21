@@ -3875,6 +3875,7 @@ function imgStudioAbortActiveOps() {
     }
 }
 let imgStudioCanvasLoadSeq = 0;
+let imgStudioManualEditRev = 0;
 let imgStudioCanvasRev = 0;
 let imgStudioCnThumbCache = { rev: -1, uri: '' };
 let imgStudioModalPrevFocus = null;
@@ -4316,10 +4317,6 @@ function imgStudioMaskHasContent() {
     if (!imgStudioMaskDirty)
         return imgStudioMaskHasContentCache;
     imgStudioMaskDirty = false;
-    if (!imgStudioMaskBuf || !imgStudioMaskCtx) {
-        imgStudioMaskHasContentCache = false;
-        return false;
-    }
     const baseMaskLayer = imgStudioLayers.find((l) => l.isBaseMask);
     const checkBuf = (buf) => {
         if (!buf)
@@ -4334,7 +4331,7 @@ function imgStudioMaskHasContent() {
         }
         return false;
     };
-    let found = (!baseMaskLayer || baseMaskLayer.visible) && checkBuf(imgStudioMaskBuf);
+    let found = !!(imgStudioMaskBuf && imgStudioMaskCtx && (!baseMaskLayer || baseMaskLayer.visible) && checkBuf(imgStudioMaskBuf));
     if (!found) {
         for (const l of imgStudioLayers) {
             if (!l.isBaseMask && l.type === 'mask' && l.visible && l.canvas && checkBuf(l.canvas)) {
@@ -4342,6 +4339,9 @@ function imgStudioMaskHasContent() {
                 break;
             }
         }
+    }
+    if (!found && imgStudioSelection && imgStudioSelection.active && imgStudioSelection.maskB64) {
+        found = true;
     }
     imgStudioMaskHasContentCache = found;
     return found;
@@ -5970,7 +5970,7 @@ function imgStudioSyncCanvasDimsUI() {
     imgStudioCompositeLayersPreview();
     imgStudioRenderZonesOverlay();
 }
-function imgStudioResizeCanvasBuffers(w, h) {
+function imgStudioResizeCanvasBuffers(w, h, cropRect) {
     const canvas = document.getElementById('img_canvas');
     if (!canvas)
         return;
@@ -5980,9 +5980,31 @@ function imgStudioResizeCanvasBuffers(w, h) {
         imgStudioMaskBuf = document.createElement('canvas');
         imgStudioMaskCtx = imgStudioMaskBuf.getContext('2d');
     }
+    let prevMask = null;
+    if (imgStudioMaskBuf.width > 0 && imgStudioMaskBuf.height > 0 && (imgStudioMaskBuf.width !== w || imgStudioMaskBuf.height !== h || (cropRect && cropRect.w > 0 && cropRect.h > 0))) {
+        prevMask = document.createElement('canvas');
+        prevMask.width = imgStudioMaskBuf.width;
+        prevMask.height = imgStudioMaskBuf.height;
+        const pmc = prevMask.getContext('2d');
+        if (pmc)
+            pmc.drawImage(imgStudioMaskBuf, 0, 0);
+    }
     imgStudioMaskBuf.width = w;
     imgStudioMaskBuf.height = h;
     if (imgStudioMaskCtx) {
+        if (prevMask) {
+            imgStudioMaskCtx.clearRect(0, 0, w, h);
+            if (cropRect && Number(cropRect.w) > 0 && Number(cropRect.h) > 0) {
+                const sx = Math.max(0, Math.round(Number(cropRect.x || 0) * prevMask.width));
+                const sy = Math.max(0, Math.round(Number(cropRect.y || 0) * prevMask.height));
+                const sw = Math.max(1, Math.min(prevMask.width - sx, Math.round(Number(cropRect.w) * prevMask.width)));
+                const sh = Math.max(1, Math.min(prevMask.height - sy, Math.round(Number(cropRect.h) * prevMask.height)));
+                imgStudioMaskCtx.drawImage(prevMask, sx, sy, sw, sh, 0, 0, w, h);
+            }
+            else {
+                imgStudioMaskCtx.drawImage(prevMask, 0, 0, w, h);
+            }
+        }
         imgStudioMaskCtx.lineCap = 'round';
         imgStudioMaskCtx.lineJoin = 'round';
     }
@@ -6011,8 +6033,15 @@ function imgStudioResizeCanvasBuffers(w, h) {
     imgStudioSyncCanvasDimsUI();
 }
 function imgStudioExportMaskB64() {
-    if (!imgStudioMaskBuf || !imgStudioMaskCtx)
+    const selFallback = () => {
+        if (imgStudioSelection && imgStudioSelection.active && imgStudioSelection.maskB64) {
+            const raw = String(imgStudioSelection.maskB64);
+            return raw.startsWith('data:') ? raw : ('data:image/png;base64,' + raw);
+        }
         return '';
+    };
+    if (!imgStudioMaskBuf || !imgStudioMaskCtx)
+        return selFallback();
     const extraMasks = imgStudioLayers.filter((l) => !l.isBaseMask && l.type === 'mask' && l.visible && l.canvas);
     const hasBaseMask = imgStudioMaskHasContent();
     if (!hasBaseMask && extraMasks.length === 0)
@@ -6024,7 +6053,7 @@ function imgStudioExportMaskB64() {
     out.height = h;
     const ctx = out.getContext('2d');
     if (!ctx)
-        return '';
+        return selFallback();
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, w, h);
     const tmp = document.createElement('canvas');
@@ -6032,7 +6061,7 @@ function imgStudioExportMaskB64() {
     tmp.height = h;
     const tctx = tmp.getContext('2d');
     if (!tctx)
-        return '';
+        return selFallback();
     const baseMaskLayer = imgStudioLayers.find((l) => l.isBaseMask);
     if (!baseMaskLayer || baseMaskLayer.visible) {
         tctx.drawImage(imgStudioMaskBuf, 0, 0);
@@ -6052,7 +6081,7 @@ function imgStudioExportMaskB64() {
         }
     }
     if (!any)
-        return '';
+        return selFallback();
     tctx.globalCompositeOperation = 'source-in';
     tctx.fillStyle = '#ffffff';
     tctx.fillRect(0, 0, w, h);
@@ -6442,9 +6471,22 @@ function imgStudioLoadDataUrlOntoCanvas(dataUrl, opts) {
             nw = Math.max(64, Math.round(nw * sc));
             nh = Math.max(64, Math.round(nh * sc));
         }
-        imgStudioResizeCanvasBuffers(nw, nh);
-        if (!(opts && (opts.preserveAiEditChat || opts.preserveDims)) && !imgStudioUserEditedDims && typeof imgStudioMatchCanvasSize === 'function') {
-            imgStudioMatchCanvasSize({ silent: true, markEdited: false });
+        imgStudioResizeCanvasBuffers(nw, nh, opts && opts.cropRect ? opts.cropRect : null);
+        if (opts && opts.exactDims === true) {
+            const wEl = document.getElementById('img_width');
+            const hEl = document.getElementById('img_height');
+            if (wEl)
+                wEl.value = String(nw);
+            if (hEl)
+                hEl.value = String(nh);
+            if (typeof imgStudioSyncArPills === 'function')
+                imgStudioSyncArPills();
+        }
+        else {
+            const shouldSyncDims = (opts && opts.syncDims === true) || (!(opts && (opts.preserveAiEditChat || opts.preserveDims)) && !imgStudioUserEditedDims);
+            if (shouldSyncDims && typeof imgStudioMatchCanvasSize === 'function') {
+                imgStudioMatchCanvasSize({ silent: true, markEdited: false });
+            }
         }
         if (imgStudioWorkflow === 'txt2img' && !imgStudioCanvasExpandedInTxt2Img) {
             imgStudioCanvasExpandedInTxt2Img = true;
@@ -6489,7 +6531,8 @@ function imgStudioLoadDataUrlOntoCanvas(dataUrl, opts) {
         imgStudioCanvasRev++;
         imgStudioMaskDirty = true;
         if (imgStudioMaskCtx) {
-            imgStudioMaskCtx.clearRect(0, 0, nw, nh);
+            if (!(opts && opts.preserveMask))
+                imgStudioMaskCtx.clearRect(0, 0, nw, nh);
             imgStudioRenderMaskOverlay();
         }
         imgStudioUpdateCompareView();
@@ -8216,6 +8259,7 @@ let imgStudioAiEditChat = {
     originalInstruction: '',
     originalPrompt: '',
     originalSourceUri: '',
+    originalSourceManualRev: 0,
     latestOutputUri: '',
     composedPreviewUri: '',
     lastComposeMeta: null,
@@ -9475,12 +9519,33 @@ function imgStudioBuildLayerStackSummary(turn) {
     const w = (canvas && canvas.width > 0) ? canvas.width : 0;
     const h = (canvas && canvas.height > 0) ? canvas.height : 0;
     const sel = imgStudioSelection || { active: false, coverage: 0, bbox: null };
+    let normSelBbox = null;
+    if (Array.isArray(sel.bbox) && sel.bbox.length >= 4) {
+        const bx = Number(sel.bbox[0]);
+        const by = Number(sel.bbox[1]);
+        const bwOrX2 = Number(sel.bbox[2]);
+        const bhOrY2 = Number(sel.bbox[3]);
+        if (Number.isFinite(bx) && Number.isFinite(by) && Number.isFinite(bwOrX2) && Number.isFinite(bhOrY2)) {
+            if (w > 0 && h > 0 && (bx > 1 || by > 1 || bwOrX2 > 1 || bhOrY2 > 1)) {
+                const clamp01 = (v) => Math.max(0, Math.min(1, v));
+                normSelBbox = [
+                    Number(clamp01(bx / w).toFixed(4)),
+                    Number(clamp01(by / h).toFixed(4)),
+                    Number(clamp01((bx + bwOrX2) / w).toFixed(4)),
+                    Number(clamp01((by + bhOrY2) / h).toFixed(4)),
+                ];
+            }
+            else {
+                normSelBbox = [bx, by, bwOrX2, bhOrY2];
+            }
+        }
+    }
     return {
         canvas: { w: w, h: h, turn: Number.isFinite(Number(turn)) ? Math.round(Number(turn)) : 0 },
         selection: {
             active: !!sel.active,
             coverage: Number.isFinite(Number(sel.coverage)) ? Number(Number(sel.coverage).toFixed(4)) : 0,
-            bbox: Array.isArray(sel.bbox) ? sel.bbox : null,
+            bbox: normSelBbox,
         },
         layers: imgStudioLayers.map((l) => ({
             id: l.shortId || l.id,
@@ -9549,6 +9614,8 @@ async function imgStudioExecuteEditorOps(ops, opts) {
     const bh = (base && base.height > 0) ? base.height : 512;
     let lastId = imgStudioLayers.length > 0 ? (imgStudioLayers[imgStudioLayers.length - 1].shortId || '') : '';
     const serverBatch = [];
+    let clientMutated = false;
+    let dirtySinceServer = false;
     const resolveTarget = (raw) => {
         const found = imgStudioFindLayerById(raw, lastId);
         if (found)
@@ -9571,6 +9638,146 @@ async function imgStudioExecuteEditorOps(ops, opts) {
         }
         return layer.canvas;
     };
+    const flushServerBatch = async () => {
+        if (serverBatch.length === 0)
+            return false;
+        const batch = serverBatch.splice(0, serverBatch.length);
+        const srcUri = (dirtySinceServer && typeof imgStudioCanvasB64 === 'function')
+            ? (imgStudioCanvasB64() || out.workingUri)
+            : (out.workingUri || (typeof imgStudioCanvasB64 === 'function' ? imgStudioCanvasB64() : ''));
+        if (srcUri && typeof reqJson === 'function') {
+            const opAbort = (typeof imgStudioBeginAbortableOp === 'function') ? imgStudioBeginAbortableOp() : null;
+            try {
+                const resp = await reqJson('/v1/image/ops', 'POST', JSON.stringify({
+                    image_b64: srcUri,
+                    ops: batch,
+                    selection_b64: (imgStudioSelection && imgStudioSelection.maskB64) ? imgStudioSelection.maskB64 : '',
+                    layer_stack: imgStudioBuildLayerStackSummary(o.turn || 0),
+                    selection: imgStudioSelection,
+                }), opAbort ? opAbort.signal : undefined);
+                const outB64 = (resp && resp.image_b64) || (resp && resp.data && resp.data[0] && resp.data[0].b64_json) || '';
+                const hasNonSelOp = batch.some((bOp) => !String(bOp.op || bOp.type || '').trim().toLowerCase().startsWith('sel.'));
+                const dimChanged = !!(resp && Number(resp.width) > 0 && Number(resp.height) > 0 && base && (Number(resp.width) !== base.width || Number(resp.height) !== base.height));
+                const cropOp = batch.length === 1 && String(batch[0].op || batch[0].type || '').trim().toLowerCase() === 'xform.crop' ? batch[0] : null;
+                const cropRectArg = (cropOp && cropOp.params && Number(cropOp.params.w) > 0 && Number(cropOp.params.h) > 0) ? cropOp.params : null;
+                if (resp && (resp.selection_active !== undefined || resp.selection_b64 !== undefined)) {
+                    imgStudioSelection = {
+                        active: !!resp.selection_active,
+                        coverage: Number(resp.selection_coverage || 0),
+                        bbox: Array.isArray(resp.selection_bbox) ? resp.selection_bbox : null,
+                        maskB64: String(resp.selection_b64 || ''),
+                    };
+                    imgStudioMaskDirty = true;
+                    if (!imgStudioSelection.active) {
+                        imgStudioPcSelImg = null;
+                        imgStudioPcSelImgSrc = '';
+                    }
+                    if (typeof imgStudioRenderSelectionOverlay === 'function')
+                        imgStudioRenderSelectionOverlay();
+                }
+                else if (resp && resp.selection && typeof resp.selection === 'object') {
+                    imgStudioSelection = {
+                        active: !!resp.selection.active,
+                        coverage: Number(resp.selection.coverage || 0),
+                        bbox: Array.isArray(resp.selection.bbox) ? resp.selection.bbox : null,
+                        maskB64: String(resp.selection.maskB64 || resp.selection.selection_b64 || ''),
+                    };
+                    imgStudioMaskDirty = true;
+                    if (typeof imgStudioRenderSelectionOverlay === 'function')
+                        imgStudioRenderSelectionOverlay();
+                }
+                if (outB64) {
+                    const nextUri = outB64.startsWith('data:') ? outB64 : ('data:' + imgStudioSafeMime(resp.mime_type, 'image/png') + ';base64,' + outB64);
+                    out.workingUri = nextUri;
+                    out.serverUsed = true;
+                    dirtySinceServer = false;
+                    batch.forEach((bOp) => {
+                        const nm = String(bOp.op || bOp.type || '').toLowerCase();
+                        out.appliedOps.push(nm);
+                    });
+                    if ((hasNonSelOp || dimChanged) && typeof imgStudioLoadDataUrlOntoCanvas === 'function' && (!o.fromAiEdit || o.commitToCanvas)) {
+                        if (Array.isArray(imgStudioLayers)) {
+                            imgStudioLayers = imgStudioLayers.filter((l) => !l || l.isBase || l.isBaseMask || l.type === 'mask' || l.visible === false);
+                            if (!imgStudioLayers.some((l) => l && l.id === imgStudioActiveLayerId))
+                                imgStudioActiveLayerId = 'layer_base';
+                        }
+                        await new Promise((resolve) => {
+                            imgStudioLoadDataUrlOntoCanvas(nextUri, { preserveAiEditChat: true, preserveDims: !dimChanged, syncDims: dimChanged, cropRect: cropRectArg, preserveMask: !!cropRectArg, exactDims: !!cropRectArg, skipUndo: true, onLoaded: () => resolve(true), onError: () => resolve(false) });
+                        });
+                    }
+                    if (!o.fromAiEdit && hasNonSelOp)
+                        imgStudioManualEditRev++;
+                }
+                else if (hasNonSelOp) {
+                    out.ok = false;
+                    out.error = 'Server returned no image data';
+                    out.skippedOps.push(out.error);
+                }
+                else if (dirtySinceServer && srcUri) {
+                    out.workingUri = srcUri;
+                }
+            }
+            catch (e) {
+                if (e && e.name === 'AbortError') {
+                    out.ok = false;
+                    out.error = 'cancelled';
+                    return true;
+                }
+                // Graceful fallback when /v1/image/ops is offline/unavailable: apply local exposure/gamma, cutout, and style badges.
+                let fallbackMutated = false;
+                batch.forEach((bOp) => {
+                    const nm = String(bOp.op || bOp.type || '').toLowerCase();
+                    if (nm === 'style.set') {
+                        const tgt = resolveTarget(bOp.layer || bOp.target);
+                        if (tgt) {
+                            tgt.styles = Array.isArray(tgt.styles) ? tgt.styles : [];
+                            tgt.styles.push(String(bOp.style || bOp.kind || 'shadow'));
+                            out.appliedOps.push('style.set(local)');
+                        }
+                    }
+                    else if (nm === 'sel.cutout' && base) {
+                        const bctx = base.getContext('2d');
+                        if (bctx && imgStudioAutoCutoutBgCanvas(bctx, base.width, base.height, bOp.tolerance)) {
+                            fallbackMutated = true;
+                            out.appliedOps.push('sel.cutout(local)');
+                        }
+                        else {
+                            out.skippedOps.push('sel.cutout: /v1/image/ops unavailable');
+                        }
+                    }
+                    else if (nm === 'tone.exposure' || nm === 'tone.gamma') {
+                        const bctx = base ? base.getContext('2d') : null;
+                        if (bctx) {
+                            imgStudioApplyExposureGamma(bctx, base.width, base.height, Number(bOp.exposure || 0), Number(bOp.gamma || 1));
+                            fallbackMutated = true;
+                            out.appliedOps.push(nm + '(local)');
+                        }
+                        else {
+                            out.skippedOps.push(nm + ': /v1/image/ops unavailable');
+                        }
+                    }
+                    else if (nm === 'tone.levels') {
+                        out.skippedOps.push('tone.levels: /v1/image/ops unavailable (no local levels fallback)');
+                    }
+                    else {
+                        out.skippedOps.push(nm + ': /v1/image/ops unavailable');
+                    }
+                });
+                if (fallbackMutated && typeof imgStudioCanvasB64 === 'function') {
+                    out.workingUri = imgStudioCanvasB64() || out.workingUri;
+                    dirtySinceServer = false;
+                }
+            }
+            finally {
+                if (typeof imgStudioEndAbortableOp === 'function')
+                    imgStudioEndAbortableOp(opAbort);
+            }
+        }
+        else {
+            batch.forEach((bOp) => out.skippedOps.push(String(bOp.op || bOp.type || 'op') + ': no image/API available'));
+        }
+        return false;
+    };
     for (let i = 0; i < ops.length; i++) {
         const rawOp = ops[i];
         if (!rawOp || typeof rawOp !== 'object') {
@@ -9586,6 +9793,17 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             op.layer = lastId;
         if (op.target === '$last')
             op.target = lastId;
+        const routeToServer = imgStudioShouldRouteToServer(opName, op);
+        if (routeToServer) {
+            serverBatch.push(op);
+            continue;
+        }
+        if (serverBatch.length > 0) {
+            const aborted = await flushServerBatch();
+            if (aborted)
+                return out;
+        }
+        const prevAppliedCount = out.appliedOps.length;
         if (opName === 'stack.create') {
             const lKind = String(op.kind || op.layer_type || 'raster').trim().toLowerCase();
             const c = (lKind === 'adjustment') ? null : document.createElement('canvas');
@@ -9620,6 +9838,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             }
             imgStudioActiveLayerId = newLayer.id;
             lastId = newLayer.shortId;
+            clientMutated = true;
             out.appliedOps.push('stack.create(' + newLayer.shortId + ')');
         }
         else if (opName === 'stack.update') {
@@ -9638,6 +9857,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             if (Array.isArray(op.styles)) tgt.styles = op.styles.slice();
             if (op.layerOp && typeof op.layerOp === 'object') tgt.layerOp = { ...(tgt.layerOp || {}), ...op.layerOp };
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('stack.update(' + lastId + ')');
         }
         else if (opName === 'stack.delete') {
@@ -9650,6 +9870,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             if (imgStudioActiveLayerId === tgt.id)
                 imgStudioActiveLayerId = 'layer_base';
             lastId = imgStudioLayers.length > 0 ? (imgStudioLayers[imgStudioLayers.length - 1].shortId || '') : '';
+            clientMutated = true;
             out.appliedOps.push('stack.delete(' + (tgt.shortId || tgt.id) + ')');
         }
         else if (opName === 'stack.reorder') {
@@ -9671,6 +9892,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                 imgStudioLayers.splice(nextIdx, 0, tgt);
             }
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('stack.reorder(' + lastId + '->' + nextIdx + ')');
         }
         else if (opName === 'stack.duplicate') {
@@ -9705,6 +9927,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             imgStudioLayers.splice(pos >= 0 ? pos + 1 : imgStudioLayers.length, 0, dup);
             imgStudioActiveLayerId = dup.id;
             lastId = dup.shortId;
+            clientMutated = true;
             out.appliedOps.push('stack.duplicate(' + dup.shortId + ')');
         }
         else if (opName === 'stack.merge') {
@@ -9733,6 +9956,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             imgStudioLayers.splice(curIdx, 1);
             imgStudioActiveLayerId = below.id;
             lastId = below.shortId || below.id;
+            clientMutated = true;
             out.appliedOps.push('stack.merge(' + lastId + ')');
         }
         else if (opName === 'stack.clip_mask') {
@@ -9811,6 +10035,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             });
             ctx.restore();
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('draw.text(' + lastId + ')');
         }
         else if (opName === 'draw.gradient' && !imgStudioShouldRouteToServer(opName, op)) {
@@ -9841,6 +10066,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                 ctx.restore();
             }
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('draw.gradient(' + lastId + ')');
         }
         else if ((opName === 'draw.stroke' && !imgStudioShouldRouteToServer(opName, op)) || opName === 'vector') {
@@ -9854,6 +10080,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             const shapes = Array.isArray(op.shapes) ? op.shapes : (Array.isArray(op.points) ? [{ type: 'polyline', points: op.points, stroke: op.stroke || op.color || '#38bdf8', stroke_width: op.stroke_width || 4 }] : []);
             imgStudioRenderLayerOpToCtx(ctx, { ...op, kind: 'vector', shapes: shapes }, c.width || bw, c.height || bh, null, null);
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push(opName + '(' + lastId + ')');
         }
         else if (opName === 'svg') {
@@ -9872,6 +10099,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             const svgImg = await imgStudioRenderSvgToImage(san.svg);
             imgStudioRenderLayerOpToCtx(ctx, { ...op, kind: 'svg', svg: san.svg }, c.width || bw, c.height || bh, null, svgImg);
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('svg(' + lastId + ')');
         }
         else if (opName === 'xform.crop' && !imgStudioShouldRouteToServer(opName, op)) {
@@ -9899,13 +10127,22 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             const tc = tmp.getContext('2d');
             if (tc) {
                 tc.drawImage(base, sx, sy, sw, sh, 0, 0, sw, sh);
-                imgStudioResizeCanvasBuffers(sw, sh);
+                imgStudioResizeCanvasBuffers(sw, sh, { x: reg.x1, y: reg.y1, w: reg.x2 - reg.x1, h: reg.y2 - reg.y1 });
+                const wEl = document.getElementById('img_width');
+                const hEl = document.getElementById('img_height');
+                if (wEl)
+                    wEl.value = String(sw);
+                if (hEl)
+                    hEl.value = String(sh);
+                if (typeof imgStudioSyncArPills === 'function')
+                    imgStudioSyncArPills();
                 const bc = base.getContext('2d');
                 if (bc) {
                     bc.clearRect(0, 0, sw, sh);
                     bc.drawImage(tmp, 0, 0);
                 }
             }
+            clientMutated = true;
             out.appliedOps.push('xform.crop(' + sw + 'x' + sh + ')');
         }
         else if (opName === 'xform.basic' && !imgStudioShouldRouteToServer(opName, op)) {
@@ -9940,129 +10177,24 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             ctx.drawImage(tmp, 0, 0);
             ctx.restore();
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('xform.basic(' + (mode || 'affine') + ')');
-        }
-        else if (imgStudioShouldRouteToServer(opName, op)) {
-            serverBatch.push(op);
         }
         else {
             out.skippedOps.push('unknown editor_op "' + (opName || '(empty)') + '"');
         }
+        if (out.appliedOps.length > prevAppliedCount && clientMutated)
+            dirtySinceServer = true;
     }
     if (serverBatch.length > 0) {
-        const srcUri = out.workingUri || (typeof imgStudioCanvasB64 === 'function' ? imgStudioCanvasB64() : '');
-        if (srcUri && typeof reqJson === 'function') {
-            const opAbort = (typeof imgStudioBeginAbortableOp === 'function') ? imgStudioBeginAbortableOp() : null;
-            try {
-                const resp = await reqJson('/v1/image/ops', 'POST', JSON.stringify({
-                    image_b64: srcUri,
-                    ops: serverBatch,
-                    selection_b64: (imgStudioSelection && imgStudioSelection.maskB64) ? imgStudioSelection.maskB64 : '',
-                    layer_stack: imgStudioBuildLayerStackSummary(o.turn || 0),
-                    selection: imgStudioSelection,
-                }), opAbort ? opAbort.signal : undefined);
-                const outB64 = (resp && resp.image_b64) || (resp && resp.data && resp.data[0] && resp.data[0].b64_json) || '';
-                const hasNonSelOp = serverBatch.some((bOp) => !String(bOp.op || bOp.type || '').trim().toLowerCase().startsWith('sel.'));
-                const dimChanged = !!(resp && Number(resp.width) > 0 && Number(resp.height) > 0 && base && (Number(resp.width) !== base.width || Number(resp.height) !== base.height));
-                if (resp && (resp.selection_active !== undefined || resp.selection_b64 !== undefined)) {
-                    imgStudioSelection = {
-                        active: !!resp.selection_active,
-                        coverage: Number(resp.selection_coverage || 0),
-                        bbox: Array.isArray(resp.selection_bbox) ? resp.selection_bbox : null,
-                        maskB64: String(resp.selection_b64 || ''),
-                    };
-                    if (!imgStudioSelection.active) {
-                        imgStudioPcSelImg = null;
-                        imgStudioPcSelImgSrc = '';
-                    }
-                    if (typeof imgStudioRenderSelectionOverlay === 'function')
-                        imgStudioRenderSelectionOverlay();
-                }
-                else if (resp && resp.selection && typeof resp.selection === 'object') {
-                    imgStudioSelection = {
-                        active: !!resp.selection.active,
-                        coverage: Number(resp.selection.coverage || 0),
-                        bbox: Array.isArray(resp.selection.bbox) ? resp.selection.bbox : null,
-                        maskB64: String(resp.selection.maskB64 || resp.selection.selection_b64 || ''),
-                    };
-                    if (typeof imgStudioRenderSelectionOverlay === 'function')
-                        imgStudioRenderSelectionOverlay();
-                }
-                if (outB64) {
-                    const nextUri = outB64.startsWith('data:') ? outB64 : ('data:' + imgStudioSafeMime(resp.mime_type, 'image/png') + ';base64,' + outB64);
-                    out.workingUri = nextUri;
-                    out.serverUsed = true;
-                    serverBatch.forEach((bOp) => {
-                        const nm = String(bOp.op || bOp.type || '').toLowerCase();
-                        if (nm === 'style.set') {
-                            const tgt = resolveTarget(bOp.layer || bOp.target);
-                            if (tgt) {
-                                tgt.styles = Array.isArray(tgt.styles) ? tgt.styles : [];
-                                tgt.styles.push(bOp.style || bOp.kind || 'shadow');
-                            }
-                        }
-                        out.appliedOps.push(nm);
-                    });
-                    if ((hasNonSelOp || dimChanged) && typeof imgStudioLoadDataUrlOntoCanvas === 'function' && !o.fromAiEdit) {
-                        await new Promise((resolve) => {
-                            imgStudioLoadDataUrlOntoCanvas(nextUri, { preserveAiEditChat: true, preserveDims: !dimChanged, skipUndo: true, onLoaded: () => resolve(true), onError: () => resolve(false) });
-                        });
-                    }
-                }
-                else if (hasNonSelOp) {
-                    out.ok = false;
-                    out.error = 'Server returned no image data';
-                    out.skippedOps.push(out.error);
-                }
-            }
-            catch (e) {
-                if (e && e.name === 'AbortError') {
-                    out.ok = false;
-                    out.error = 'cancelled';
-                    return out;
-                }
-                // Graceful fallback when /v1/image/ops is offline/unavailable: apply local exposure/gamma, cutout, and style badges.
-                serverBatch.forEach((bOp) => {
-                    const nm = String(bOp.op || bOp.type || '').toLowerCase();
-                    if (nm === 'style.set') {
-                        const tgt = resolveTarget(bOp.layer || bOp.target);
-                        if (tgt) {
-                            tgt.styles = Array.isArray(tgt.styles) ? tgt.styles : [];
-                            tgt.styles.push(String(bOp.style || bOp.kind || 'shadow'));
-                            out.appliedOps.push('style.set(local)');
-                        }
-                    }
-                    else if (nm === 'sel.cutout' && base) {
-                        const bctx = base.getContext('2d');
-                        if (bctx && imgStudioAutoCutoutBgCanvas(bctx, base.width, base.height, bOp.tolerance))
-                            out.appliedOps.push('sel.cutout(local)');
-                        else
-                            out.skippedOps.push('sel.cutout: /v1/image/ops unavailable');
-                    }
-                    else if (nm === 'tone.exposure' || nm === 'tone.gamma' || nm === 'tone.levels') {
-                        const bctx = base ? base.getContext('2d') : null;
-                        if (bctx) {
-                            imgStudioApplyExposureGamma(bctx, base.width, base.height, Number(bOp.exposure || 0), Number(bOp.gamma || 1));
-                            out.appliedOps.push(nm + '(local)');
-                        }
-                        else {
-                            out.skippedOps.push(nm + ': /v1/image/ops unavailable');
-                        }
-                    }
-                    else {
-                        out.skippedOps.push(nm + ': /v1/image/ops unavailable');
-                    }
-                });
-            }
-            finally {
-                if (typeof imgStudioEndAbortableOp === 'function')
-                    imgStudioEndAbortableOp(opAbort);
-            }
-        }
-        else {
-            serverBatch.forEach((bOp) => out.skippedOps.push(String(bOp.op || bOp.type || 'op') + ': no image/API available'));
-        }
+        const aborted = await flushServerBatch();
+        if (aborted)
+            return out;
     }
+    if (dirtySinceServer && typeof imgStudioCanvasB64 === 'function')
+        out.workingUri = imgStudioCanvasB64() || out.workingUri;
+    if (!o.fromAiEdit && clientMutated)
+        imgStudioManualEditRev++;
     out.lastLayerId = lastId;
     imgStudioCanvasRev++;
     if (typeof imgStudioCompositeLayersPreview === 'function')
@@ -10814,6 +10946,7 @@ function imgStudioResetAiEditChat() {
         originalInstruction: '',
         originalPrompt: '',
         originalSourceUri: '',
+        originalSourceManualRev: 0,
         latestOutputUri: '',
         composedPreviewUri: '',
         lastComposeMeta: null,
@@ -10849,7 +10982,7 @@ async function imgStudioClearAiEdits(opts) {
         await new Promise((resolve) => {
             imgStudioLoadDataUrlOntoCanvas(origUri, {
                 preserveAiEditChat: true,
-                preserveDims: true,
+                syncDims: true,
                 onLoaded: () => resolve(true),
                 onError: () => resolve(false),
             });
@@ -11022,6 +11155,7 @@ async function imgStudioPlanAiEditWorkflowOnly() {
                 originalInstruction: inputText,
                 originalPrompt: originalPrompt,
                 originalSourceUri: originalImgB64,
+                originalSourceManualRev: imgStudioManualEditRev,
                 latestOutputUri: '',
                 composedPreviewUri: '',
                 lastComposeMeta: null,
@@ -11036,7 +11170,8 @@ async function imgStudioPlanAiEditWorkflowOnly() {
         }
         else {
             originalPrompt = imgStudioAiEditChat.originalPrompt;
-            originalImgB64 = imgStudioAiEditChat.originalSourceUri || (await imgStudioPrepareAssistImageB64(imgStudioCanvasB64()));
+            const liveOrig = (imgStudioAiEditChat.originalSourceUri && imgStudioAiEditChat.originalSourceManualRev === imgStudioManualEditRev) ? imgStudioAiEditChat.originalSourceUri : '';
+            originalImgB64 = liveOrig || (await imgStudioPrepareAssistImageB64(imgStudioCanvasB64()));
             if (seq !== imgStudioAssistSeq)
                 return;
             effectiveInstr = imgStudioAiEditChat.originalInstruction || inputText;
@@ -11291,7 +11426,8 @@ async function imgStudioRunAutoAiEdit() {
             roundNum = imgStudioAiEditChat.round || 1;
             originalPrompt = imgStudioAiEditChat.originalPrompt;
             effectiveInstr = imgStudioAiEditChat.originalInstruction || '';
-            originalImgB64 = imgStudioAiEditChat.originalSourceUri || (await imgStudioPrepareAssistImageB64(imgStudioCanvasB64()));
+            const liveOrigPlan = (imgStudioAiEditChat.originalSourceUri && imgStudioAiEditChat.originalSourceManualRev === imgStudioManualEditRev) ? imgStudioAiEditChat.originalSourceUri : '';
+            originalImgB64 = liveOrigPlan || (await imgStudioPrepareAssistImageB64(imgStudioCanvasB64()));
             if (seq !== imgStudioAssistSeq || imgStudioBatchCancelled) {
                 if (imgStudioBatchCancelled && seq === imgStudioAssistSeq)
                     setInlineStatus('AI Edit cancelled (pass 1/' + maxPasses + ')', false);
@@ -11337,6 +11473,7 @@ async function imgStudioRunAutoAiEdit() {
                     originalInstruction: inputText,
                     originalPrompt: originalPrompt,
                     originalSourceUri: originalImgB64,
+                    originalSourceManualRev: imgStudioManualEditRev,
                     latestOutputUri: '',
                     composedPreviewUri: '',
                     lastComposeMeta: null,
@@ -11355,7 +11492,8 @@ async function imgStudioRunAutoAiEdit() {
                 imgStudioAiEditChat.pendingPlan = null;
             roundNum = imgStudioAiEditChat.round + 1;
             originalPrompt = imgStudioAiEditChat.originalPrompt;
-            originalImgB64 = imgStudioAiEditChat.originalSourceUri || (await imgStudioPrepareAssistImageB64(imgStudioCanvasB64()));
+            const liveOrigFollow = (imgStudioAiEditChat.originalSourceUri && imgStudioAiEditChat.originalSourceManualRev === imgStudioManualEditRev) ? imgStudioAiEditChat.originalSourceUri : '';
+            originalImgB64 = liveOrigFollow || (await imgStudioPrepareAssistImageB64(imgStudioCanvasB64()));
             if (seq !== imgStudioAssistSeq || imgStudioBatchCancelled) {
                 if (imgStudioBatchCancelled && seq === imgStudioAssistSeq)
                     setInlineStatus('AI Edit cancelled (pass 1/' + maxPasses + ')', false);
@@ -11578,7 +11716,7 @@ async function imgStudioRunAutoAiEdit() {
                 meta.skippedOps.push('composite_ops skipped: no base image available');
             }
             if (res && Array.isArray(res.editor_ops) && res.editor_ops.length > 0 && typeof imgStudioExecuteEditorOps === 'function') {
-                const edRes = await imgStudioExecuteEditorOps(res.editor_ops, { targetUri: workingUri || baseUri, fromAiEdit: true, turn: passIdx });
+                const edRes = await imgStudioExecuteEditorOps(res.editor_ops, { targetUri: workingUri || baseUri, fromAiEdit: true, commitToCanvas: !!(res && res.skip_diffusion === true), turn: passIdx });
                 if (edRes.workingUri)
                     workingUri = edRes.workingUri;
                 if (edRes.appliedOps.length > 0) {
@@ -11621,12 +11759,15 @@ async function imgStudioRunAutoAiEdit() {
             return;
         }
         const pass1Comp = await processRefOpsAndCompose(r, useReviewForPass1 ? pass1WorkingUri : '', 1, usePendingPlan);
-        const plannedStatus = applyMaskAndWorkflowForComp(pass1Comp, r);
-        passHistory.push({ pass: 1, prompt: r.prompt ? String(r.prompt) : '', summary: plannedStatus });
-        if (maxPasses > 1)
-            setInlineStatus('Round ' + roundNum + ' · Pass 1/' + maxPasses + ': ' + (plannedStatus || 'running...'), false);
-        else
-            setInlineStatus(plannedStatus ? (plannedStatus + ' · running...') : 'running planned edit...', false);
+        let plannedStatus = '';
+        if (r.skip_diffusion !== true) {
+            plannedStatus = applyMaskAndWorkflowForComp(pass1Comp, r);
+            passHistory.push({ pass: 1, prompt: r.prompt ? String(r.prompt) : '', summary: plannedStatus });
+            if (maxPasses > 1)
+                setInlineStatus('Round ' + roundNum + ' · Pass 1/' + maxPasses + ': ' + (plannedStatus || 'running...'), false);
+            else
+                setInlineStatus(plannedStatus ? (plannedStatus + ' · running...') : 'running planned edit...', false);
+        }
         if (typeof imgStudioGenerate !== 'function') {
             if (maxPasses === 1 && statusEl && statusEl.textContent && statusEl.textContent.endsWith(' · running...'))
                 statusEl.textContent = statusEl.textContent.slice(0, -' · running...'.length);
@@ -11680,13 +11821,23 @@ async function imgStudioRunAutoAiEdit() {
         let completedPasses = 1;
         let stoppedEarly = false;
         let lastCompMeta = pass1Comp.meta;
-        if (r.skip_diffusion === true && pass1Comp.meta.appliedOps.length > 0 && pass1Comp.workingUri) {
-            promoteCompositeOnlyOutput(r, pass1Comp, 1);
-            passHistory.push({ pass: 1, prompt: r.prompt ? String(r.prompt) : '', summary: 'composed (no diffusion)' });
-            if (r.satisfied === true || maxPasses <= 1) {
+        if (r.skip_diffusion === true) {
+            if (pass1Comp.meta.appliedOps.length > 0 && pass1Comp.workingUri) {
+                promoteCompositeOnlyOutput(r, pass1Comp, 1);
+                passHistory.push({ pass: 1, prompt: r.prompt ? String(r.prompt) : '', summary: 'composed (no diffusion)' });
+                if (r.satisfied === true || maxPasses <= 1) {
+                    return;
+                }
+                // Continue into the review_edit loop so the VLM visually inspects its deterministic edits!
+            }
+            else {
+                const skipDetail = pass1Comp.meta.skippedOps.length > 0 ? (': ' + pass1Comp.meta.skippedOps.join('; ')) : '';
+                const noOpMsg = 'No diffusion requested, but no editor ops applied' + skipDetail;
+                setInlineStatus(noOpMsg, true);
+                appendAssistantTurn(r, noOpMsg, 'Round ' + roundNum + ' · no ops applied', pass1Comp.meta);
+                appendedAssistantTurn = true;
                 return;
             }
-            // Continue into the review_edit loop so the VLM visually inspects its deterministic edits!
         }
         else {
             imgStudioReconcileCnUnitsForArch(imgStudioActiveModelInfo().arch);
@@ -11815,18 +11966,27 @@ async function imgStudioRunAutoAiEdit() {
             }
             const passInputUri = imgStudioLastOutputUri;
             const revComp = await processRefOpsAndCompose(rev, passInputUri, pass + 1, false);
-            const nextSummary = applyMaskAndWorkflowForComp(revComp, rev);
             lastCompMeta = revComp.meta;
-            if (rev.skip_diffusion === true && revComp.meta.appliedOps.length > 0 && revComp.workingUri) {
-                promoteCompositeOnlyOutput(rev, revComp, pass + 1);
-                completedPasses = pass + 1;
-                passHistory.push({ pass: completedPasses, prompt: rev.prompt ? String(rev.prompt) : '', summary: 'composed (no diffusion)' });
-                if (rev.satisfied === true || completedPasses >= maxPasses) {
-                    stoppedEarly = true;
-                    break;
+            if (rev.skip_diffusion === true) {
+                if (revComp.meta.appliedOps.length > 0 && revComp.workingUri) {
+                    promoteCompositeOnlyOutput(rev, revComp, pass + 1);
+                    completedPasses = pass + 1;
+                    passHistory.push({ pass: completedPasses, prompt: rev.prompt ? String(rev.prompt) : '', summary: 'composed (no diffusion)' });
+                    if (rev.satisfied === true || completedPasses >= maxPasses) {
+                        stoppedEarly = true;
+                        break;
+                    }
+                    continue;
                 }
-                continue;
+                const skipDetail = revComp.meta.skippedOps.length > 0 ? (': ' + revComp.meta.skippedOps.join('; ')) : '';
+                const noOpMsg = 'No diffusion requested, but no editor ops applied' + skipDetail;
+                setInlineStatus(noOpMsg, true);
+                appendAssistantTurn(rev, noOpMsg, 'Round ' + roundNum + ' · no ops applied', revComp.meta);
+                appendedAssistantTurn = true;
+                stoppedEarly = true;
+                break;
             }
+            const nextSummary = applyMaskAndWorkflowForComp(revComp, rev);
             const nextGoal = (rev.remaining_goal && String(rev.remaining_goal).trim())
                 ? String(rev.remaining_goal).trim()
                 : (nextSummary || 'refining...');
@@ -13609,6 +13769,7 @@ function wireImageStudio() {
             imgStudioRenderMaskOverlay();
         }
         else {
+            imgStudioManualEditRev++;
             imgStudioCanvasRev++;
             if (useExtraLayer) {
                 imgStudioCompositeLayersPreview();
@@ -13720,6 +13881,7 @@ function wireImageStudio() {
             imgStudioSetStatus('lasso filled mask', undefined, false);
         }
         else {
+            imgStudioManualEditRev++;
             imgStudioCanvasRev++;
             imgStudioCompositeLayersPreview();
             imgStudioSetStatus('lasso filled polygon', undefined, false);
@@ -14308,7 +14470,8 @@ function wireImageStudio() {
         else
             imgStudioRenderSelectionOverlay();
     };
-    const imgStudioSetPcTool = (tool) => {
+    const imgStudioSetPcTool = (tool, opts) => {
+        const o = opts && typeof opts === 'object' ? opts : {};
         imgStudioPcTool = tool || 'mask';
         pcDragActive = false;
         pcDragStart = null;
@@ -14349,8 +14512,10 @@ function wireImageStudio() {
             imgStudioRenderSelectionOverlay();
         }
         if (imgStudioPcTool === 'mask') {
-            const mm = document.getElementById('img_mode_mask');
-            if (mm && imgStudioCanvasMode !== 'mask') mm.click();
+            if (!o.skipModeSync) {
+                const mm = document.getElementById('img_mode_mask');
+                if (mm && imgStudioCanvasMode !== 'mask') mm.click();
+            }
             setActiveTool('draw');
         }
         else if (imgStudioPcTool === 'sel_subject') {
@@ -14761,6 +14926,9 @@ function wireImageStudio() {
             modeMask.className = mode === 'mask' ? 'active-mask' : '';
         if (colorWrap)
             colorWrap.style.opacity = mode === 'mask' ? '0.35' : '1';
+        if ((mode === 'mask' || mode === 'sketch') && imgStudioPcTool !== 'mask') {
+            imgStudioSetPcTool('mask', { skipModeSync: true });
+        }
     };
     if (modeSketch)
         modeSketch.addEventListener('click', () => setCanvasMode('sketch'));
@@ -15320,6 +15488,7 @@ function wireImageStudio() {
             else if (ctx) {
                 ctx.fillStyle = '#ffffff';
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
+                imgStudioManualEditRev++;
                 imgStudioCanvasRev++;
                 imgStudioCompositeLayersPreview();
             }
@@ -16938,12 +17107,12 @@ function wireImageStudio() {
         white: opNumVal('img_op_lvl_white', 1),
     }], 'levels'));
     wireAssist('img_op_sh_apply', () => runQuickOp([{
-        op: 'tone.shadows_highlights',
+        op: 'tone.shadow_highlight',
         shadows: opNumVal('img_op_sh_shadows', 0),
         highlights: opNumVal('img_op_sh_highlights', 0),
     }], 'shadows/highlights'));
     wireAssist('img_op_usm_apply', () => runQuickOp([{
-        op: 'fx.unsharp_mask',
+        op: 'fx.sharpen',
         amount: opNumVal('img_op_usm_amount', 0.6),
         radius: opNumVal('img_op_usm_radius', 1.5),
     }], 'unsharp mask'));
@@ -16963,7 +17132,7 @@ function wireImageStudio() {
         offset_x: opNumVal('img_op_ds_offset', 8),
         offset_y: opNumVal('img_op_ds_offset', 8),
     }], 'drop shadow'));
-    wireAssist('img_op_cutout_apply', () => runQuickOp([{ op: 'sel.cutout' }], 'subject cutout'));
+    wireAssist('img_op_cutout_apply', () => runQuickOp([{ op: 'sel.subject' }], 'subject cutout'));
     // C5: Regional Zones drawer buttons
     wireAssist('img_zone_add_btn', () => {
         const norm = imgStudioNormalizeZone({ x1: 0.1, y1: 0.1, x2: 0.5, y2: 0.9, prompt: '', weight: 1.0, feather: 0.05 });

@@ -905,9 +905,37 @@ fn start_pa_capture_server(reply_json string, cap_ch chan string) !(u16, thread)
 			out <- ''
 			return
 		}
-		mut buf := []u8{len: 16384}
-		n := conn.read(mut buf) or { 0 }
-		out <- if n > 0 { buf[..n].bytestr() } else { '' }
+		mut raw := []u8{cap: 65536}
+		mut chunk := []u8{len: 16384}
+		mut header_end := -1
+		mut content_len := -1
+		for raw.len < 1048576 {
+			n := conn.read(mut chunk) or { break }
+			if n <= 0 {
+				break
+			}
+			raw << chunk[..n]
+			if header_end < 0 {
+				s := raw.bytestr()
+				idx := s.index('\r\n\r\n') or { -1 }
+				if idx >= 0 {
+					header_end = idx + 4
+					for line in s[..idx].split('\r\n') {
+						if line.to_lower().starts_with('content-length:') {
+							content_len = line['content-length:'.len..].trim_space().int()
+							break
+						}
+					}
+				}
+			}
+			if header_end >= 0 && content_len >= 0 && raw.len >= header_end + content_len {
+				break
+			}
+			if header_end >= 0 && content_len < 0 {
+				break
+			}
+		}
+		out <- raw.bytestr()
 		resp := 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
 		conn.write_string(resp) or {}
 		conn.close() or {}

@@ -292,3 +292,48 @@ fn test_wire_contract_truncated_llm_json_repair() {
 	assert repair_truncated_llm_json_object('{"prompt":"already balanced"}') == none
 	assert repair_truncated_llm_json_object('{"notes":"missing plan content') == none
 }
+
+fn test_wire_contract_editor_ops_rules_no_stale_tokens() {
+	rules := prompt_assist_editor_ops_rules()
+	assert rules.len > 0
+	stale_tokens := [
+		'from_color',
+		'to_color',
+		'from_x',
+		'from_y',
+		'color_a',
+		'color_b',
+		'levels_count',
+		'dst_x',
+		'dst_y',
+		'stroke_width',
+		'block_size',
+		'style.clear',
+		'tone.shadows_highlights',
+		'fx.unsharp_mask',
+		'sel.cutout',
+	]
+	for tok in stale_tokens {
+		assert !rules.contains(tok), 'prompt_assist_editor_ops_rules() contains stale/nonexistent token: ${tok}'
+	}
+}
+
+fn test_wire_contract_layer_stack_normalizes_pixel_selection_bbox() {
+	raw := json2.decode[json2.Any]('{"canvas":{"w":512,"h":512,"turn":1},"selection":{"active":true,"coverage":0.125,"bbox":[64,128,128,256]},"layers":[{"id":"L0","kind":"image","name":"base","vis":true,"opac":1.0,"blend":"normal"}]}') or {
+		panic('invalid layer stack json: ${err}')
+	}
+	out := parse_prompt_assist_layer_stack(raw)
+	assert out.contains('Canvas: 512x512'), 'missing canvas header in: ${out}'
+	assert out.contains('bbox=['), 'missing selection bbox in: ${out}'
+	assert !out.contains('bbox=[1.00,1.00,1.00,1.00]'), 'pixel selection.bbox must be normalized, not clamped to [1.00,1.00,1.00,1.00]: ${out}'
+	bb_idx := out.index('bbox=[') or { panic('missing bbox=[') }
+	rest := out[bb_idx + 6..]
+	close_idx := rest.index(']') or { panic('missing closing ] for bbox') }
+	parts := rest[..close_idx].split(',')
+	assert parts.len == 4, 'expected 4 bbox coordinates, got ${parts.len}: ${out}'
+	x1 := parts[0].f64()
+	y1 := parts[1].f64()
+	x2 := parts[2].f64()
+	y2 := parts[3].f64()
+	assert x1 == 0.13 && y1 == 0.25 && x2 == 0.38 && y2 == 0.75, 'expected normalized [x1,y1,x2,y2] = [0.13,0.25,0.38,0.75], got [${parts.join(',')}] (${out})'
+}
