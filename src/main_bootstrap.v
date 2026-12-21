@@ -708,6 +708,7 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	listener.close() or {
 		eprintln('[engine-synthesis] warning: listener close failed: ${err}')
 	}
+	server.request_image_gen_interrupt()
 	conn_wg.wait()
 	handler.close_resources()
 	if handler.owner != unsafe { nil } {
