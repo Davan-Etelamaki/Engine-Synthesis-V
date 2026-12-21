@@ -1211,7 +1211,28 @@ fn test_unet_fast_workspace_growth_preserves_weights_epoch() {
 		panic('cross_kv rebind after workspace growth failed: ${err}')
 	}
 
-	// Negative 1: weights_vram skew (total_vram_bytes changes without workspace_bytes) must fail RED.
+	// Simulate EXL3 FWHT-128 BF16 cache growth: __exl3_had_bf16__:* entry + both counters grow identically.
+	exl3_key := '__exl3_had_bf16__:test'
+	exl3_delta := u64(32768)
+	d_exl3_fake := cuda.malloc_device(exl3_delta) or { panic(err) }
+	gw.bf16_cache[exl3_key] = GpuTensorBuf{
+		name:    exl3_key
+		dev_ptr: d_exl3_fake
+		bytes:   exl3_delta
+		dtype:   'BF16'
+		shape:   [i64(128), i64(128)]
+	}
+	gw.exl3_had_cache_bytes += exl3_delta
+	gw.total_vram_bytes += exl3_delta
+	post_exl3_ep := unet_weights_epoch(&gw)
+	assert post_exl3_ep == pre_ep, 'EXL3 cache growth mutated unet_weights_epoch (${pre_ep} -> ${post_exl3_ep})'
+	ok_exl3, ver_exl3_ep := unet_verify_promoted_epoch(&gw, &snap)
+	assert ok_exl3 && ver_exl3_ep == pre_ep, 'unet_verify_promoted_epoch rejected derived EXL3 cache growth'
+	unet_bind_cross_kv(&ck, voidptr(&gw), post_exl3_ep, d_ctx, 3, sd15_cfg.context_dim, stream) or {
+		panic('cross_kv rebind after EXL3 cache growth failed: ${err}')
+	}
+
+	// Negative 1: weights_vram skew (total_vram_bytes changes without workspace_bytes/exl3_had_cache_bytes) must fail RED.
 	gw.total_vram_bytes += 4096
 	assert unet_weights_epoch(&gw) != pre_ep, 'weights_vram skew must change unet_weights_epoch'
 	ok_skew, _ := unet_verify_promoted_epoch(&gw, &snap)

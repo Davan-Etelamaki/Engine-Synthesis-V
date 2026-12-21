@@ -67,8 +67,9 @@ pub mut:
 	svdquant_layers     map[string]GpuSvdQuantLayer
 	dense_tensors       map[string]GpuTensorBuf
 	total_vram_bytes    u64
-	workspace_ptr       voidptr
-	workspace_bytes     u64
+	workspace_ptr        voidptr
+	workspace_bytes      u64
+	exl3_had_cache_bytes u64
 	fp8_scale_buf       voidptr
 	fp8_scale_bytes     u64
 	fp8_unit_cached     bool
@@ -649,6 +650,7 @@ pub fn free_gpu_weights(mut w GpuModelWeights) {
 	w.t5_rel_bias_cache.clear()
 	w.total_vram_bytes = 0
 	w.workspace_bytes = 0
+	w.exl3_had_cache_bytes = 0
 	w.fp8_scale_bytes = 0
 	w.fp8_unit_cached = false
 	w.fp8_stream = unsafe { nil }

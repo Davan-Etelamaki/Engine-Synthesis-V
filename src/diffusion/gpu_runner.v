@@ -490,6 +490,9 @@ fn exl3_get_or_cache_had_bf16(layer GpuExl3Layer, k_dim int, n_dim int, mut ws G
 	ws.total_vram_bytes = checked_add_u64(ws.total_vram_bytes, bf16_bytes) or {
 		ws.total_vram_bytes
 	}
+	ws.exl3_had_cache_bytes = checked_add_u64(ws.exl3_had_cache_bytes, bf16_bytes) or {
+		ws.exl3_had_cache_bytes
+	}
 	return d_bf16
 }
 

@@ -22,7 +22,7 @@ fn make_step_edge_rgb(h int, w int) []u8 {
 
 fn test_preprocessor_registry_metadata() {
 	infos := all_preprocessors()
-	assert infos.len == 14
+	assert infos.len == 15
 	assert preprocess_info(.canny).uses_gpu
 	assert preprocess_info(.scribble).uses_gpu
 	assert preprocess_info(.sketch).uses_gpu

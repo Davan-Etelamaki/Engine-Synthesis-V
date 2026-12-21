@@ -174,6 +174,7 @@ struct UnetWeightsPromSnap {
 	dense_len    int
 	exl3_len     int
 	pre_ws_bytes u64
+	pre_exl3_b   u64
 	pre_vram     u64
 	pre_bf16_cnt int
 	non_bf16     map[string]UnetPromTensorEntry
@@ -206,7 +207,21 @@ fn unet_non_bf16_target_bytes(buf &GpuTensorBuf) (bool, u64) {
 	return buf.bytes % elem_bytes == 0, (buf.bytes / elem_bytes) * u64(2)
 }
 
+fn unet_bf16_cache_stats(w &GpuModelWeights) (int, u64) {
+	mut non_exl3 := 0
+	mut exl3_b := u64(0)
+	for k, b in w.bf16_cache {
+		if k.starts_with('__exl3_had_bf16__:') {
+			exl3_b += b.bytes
+		} else {
+			non_exl3++
+		}
+	}
+	return non_exl3, exl3_b
+}
+
 fn unet_capture_prom_snap(w &GpuModelWeights, pre_epoch u64) UnetWeightsPromSnap {
+	pre_bf16_cnt, _ := unet_bf16_cache_stats(w)
 	mut non_bf16 := map[string]UnetPromTensorEntry{}
 	for k, buf in w.dense_tensors {
 		can_prom, bf16_bytes := unet_non_bf16_target_bytes(&buf)
@@ -225,8 +240,9 @@ fn unet_capture_prom_snap(w &GpuModelWeights, pre_epoch u64) UnetWeightsPromSnap
 			dense_len:    w.dense_tensors.len
 			exl3_len:     w.exl3_layers.len
 			pre_ws_bytes: w.workspace_bytes
+			pre_exl3_b:   w.exl3_had_cache_bytes
 			pre_vram:     w.total_vram_bytes
-			pre_bf16_cnt: w.bf16_cache.len
+			pre_bf16_cnt: pre_bf16_cnt
 		}
 	}
 	mut fixed := map[string]UnetPromTensorEntry{}
@@ -253,8 +269,9 @@ fn unet_capture_prom_snap(w &GpuModelWeights, pre_epoch u64) UnetWeightsPromSnap
 		dense_len:    w.dense_tensors.len
 		exl3_len:     w.exl3_layers.len
 		pre_ws_bytes: w.workspace_bytes
+		pre_exl3_b:   w.exl3_had_cache_bytes
 		pre_vram:     w.total_vram_bytes
-		pre_bf16_cnt: w.bf16_cache.len
+		pre_bf16_cnt: pre_bf16_cnt
 		non_bf16:     non_bf16
 		fixed:        fixed
 		pre_bf16_map: pre_bf16_map
@@ -263,26 +280,26 @@ fn unet_capture_prom_snap(w &GpuModelWeights, pre_epoch u64) UnetWeightsPromSnap
 
 // unet_verify_promoted_epoch returns (true, post_epoch) strictly when every
 // change to w since snap was a legitimate lazy non-BF16 -> BF16 promotion or
-// workspace growth; key changes, exl3 edits, or BF16 pointer swaps return false.
+// workspace/EXL3-cache growth; key changes, exl3 edits, or BF16 swaps return false.
 fn unet_verify_promoted_epoch(w &GpuModelWeights, snap &UnetWeightsPromSnap) (bool, u64) {
 	if !snap.active {
 		return false, u64(0)
 	}
 	if !snap.has_non_bf16 {
-		pre_weights_vram := if snap.pre_vram >= snap.pre_ws_bytes {
-			snap.pre_vram - snap.pre_ws_bytes
-		} else {
-			u64(0)
-		}
-		expected_vram := pre_weights_vram + w.workspace_bytes
+		pre_excl := snap.pre_ws_bytes + snap.pre_exl3_b
+		pre_w := if snap.pre_vram >= pre_excl { snap.pre_vram - pre_excl } else { u64(0) }
+		non_exl3_cnt, exl3_b := unet_bf16_cache_stats(w)
+		expected_vram := pre_w + w.workspace_bytes + w.exl3_had_cache_bytes
 		cur_epoch := unet_weights_epoch(w)
 		same := w.dense_tensors.len == snap.dense_len && w.exl3_layers.len == snap.exl3_len
-			&& w.bf16_cache.len == snap.pre_bf16_cnt && w.workspace_bytes >= snap.pre_ws_bytes
+			&& non_exl3_cnt == snap.pre_bf16_cnt && w.workspace_bytes >= snap.pre_ws_bytes
+			&& w.exl3_had_cache_bytes >= snap.pre_exl3_b && exl3_b == w.exl3_had_cache_bytes
 			&& w.total_vram_bytes == expected_vram && cur_epoch == snap.pre_epoch
 		return same, cur_epoch
 	}
 	if w.dense_tensors.len != snap.dense_len || w.exl3_layers.len != snap.exl3_len
-		|| w.workspace_bytes < snap.pre_ws_bytes || unet_exl3_epoch(w) != snap.pre_exl3_ep {
+		|| w.workspace_bytes < snap.pre_ws_bytes || w.exl3_had_cache_bytes < snap.pre_exl3_b
+		|| unet_exl3_epoch(w) != snap.pre_exl3_ep {
 		return false, snap.pre_epoch
 	}
 	mut expected_vram := snap.pre_vram
@@ -294,11 +311,10 @@ fn unet_verify_promoted_epoch(w &GpuModelWeights, snap &UnetWeightsPromSnap) (bo
 			if !is_bf16_dtype(post_buf.dtype) || post_buf.bytes != entry.bf16_bytes {
 				return false, snap.pre_epoch
 			}
-			expected_vram = (if expected_vram >= entry.bytes {
-				expected_vram - entry.bytes
-			} else {
-				expected_vram
-			}) + entry.bf16_bytes
+			if expected_vram >= entry.bytes {
+				expected_vram -= entry.bytes
+			}
+			expected_vram += entry.bf16_bytes
 		} else if fixed := snap.fixed[k] {
 			if post_buf.dev_ptr != fixed.dev_ptr || post_buf.bytes != fixed.bytes {
 				return false, snap.pre_epoch
@@ -308,16 +324,25 @@ fn unet_verify_promoted_epoch(w &GpuModelWeights, snap &UnetWeightsPromSnap) (bo
 		}
 	}
 	mut seen_prev := 0
+	mut exl3_b := u64(0)
 	for k, cur in w.bf16_cache {
+		if k.starts_with('__exl3_had_bf16__:') {
+			exl3_b += cur.bytes
+			if prev := snap.pre_bf16_map[k] {
+				seen_prev++
+				if cur.dev_ptr != prev.dev_ptr || cur.bytes != prev.bytes {
+					return false, snap.pre_epoch
+				}
+			}
+			continue
+		}
 		if prev := snap.pre_bf16_map[k] {
 			seen_prev++
 			if cur.dev_ptr == prev.dev_ptr && cur.bytes == prev.bytes {
 				continue
 			}
-			expected_vram = if expected_vram >= prev.bytes {
-				expected_vram - prev.bytes
-			} else {
-				expected_vram
+			if expected_vram >= prev.bytes {
+				expected_vram -= prev.bytes
 			}
 		}
 		entry := snap.non_bf16[k] or { return false, snap.pre_epoch }
@@ -326,15 +351,14 @@ fn unet_verify_promoted_epoch(w &GpuModelWeights, snap &UnetWeightsPromSnap) (bo
 		}
 		expected_vram += cur.bytes
 	}
-	if seen_prev != snap.pre_bf16_map.len {
+	if seen_prev != snap.pre_bf16_map.len || exl3_b != w.exl3_had_cache_bytes {
 		return false, snap.pre_epoch
 	}
 	if w.workspace_bytes > snap.pre_ws_bytes {
-		expected_vram = (if expected_vram >= snap.pre_ws_bytes {
-			expected_vram - snap.pre_ws_bytes
-		} else {
-			u64(0)
-		}) + w.workspace_bytes
+		expected_vram += w.workspace_bytes - snap.pre_ws_bytes
+	}
+	if w.exl3_had_cache_bytes > snap.pre_exl3_b {
+		expected_vram += w.exl3_had_cache_bytes - snap.pre_exl3_b
 	}
 	if w.total_vram_bytes != expected_vram {
 		return false, snap.pre_epoch
@@ -368,62 +392,40 @@ fn unet_sync_promoted_cross_kv(w &GpuModelWeights, snap &UnetWeightsPromSnap, ck
 }
 
 fn unet_weights_epoch(w &GpuModelWeights) u64 {
+	excl := w.workspace_bytes + w.exl3_had_cache_bytes
+	weights_vram := if w.total_vram_bytes >= excl { w.total_vram_bytes - excl } else { u64(0) }
 	mut h := u64(14695981039346656037)
-	h ^= u64(w.dense_tensors.len)
-	h *= u64(1099511628211)
-	h ^= u64(w.exl3_layers.len)
-	h *= u64(1099511628211)
-	weights_vram := if w.total_vram_bytes >= w.workspace_bytes {
-		w.total_vram_bytes - w.workspace_bytes
-	} else {
-		u64(0)
+	for v in [u64(w.dense_tensors.len), u64(w.exl3_layers.len), weights_vram] {
+		h = (h ^ v) * u64(1099511628211)
 	}
-	h ^= weights_vram
-	h *= u64(1099511628211)
 	mut dkeys := w.dense_tensors.keys()
 	dkeys.sort()
 	for k in dkeys {
 		buf := w.dense_tensors[k] or { continue }
-		h ^= u64(buf.dev_ptr)
-		h *= u64(1099511628211)
-		h ^= buf.bytes
-		h *= u64(1099511628211)
+		for v in [u64(buf.dev_ptr), buf.bytes] {
+			h = (h ^ v) * u64(1099511628211)
+		}
 	}
 	mut ekeys := w.exl3_layers.keys()
 	ekeys.sort()
 	for k in ekeys {
 		l := w.exl3_layers[k] or { continue }
-		h ^= u64(l.trellis)
-		h *= u64(1099511628211)
-		h ^= u64(l.suh)
-		h *= u64(1099511628211)
-		h ^= u64(l.svh)
-		h *= u64(1099511628211)
-		h ^= l.total_bytes
-		h *= u64(1099511628211)
+		for v in [u64(l.trellis), u64(l.suh), u64(l.svh), l.total_bytes] {
+			h = (h ^ v) * u64(1099511628211)
+		}
 	}
 	return h
 }
 
 fn unet_resolve_t_in_dim(cfg &SdUnetConfig, w &GpuModelWeights) int {
-	if l := w.exl3_layers['time_mlp1'] {
-		return l.in_features
-	}
-	if b := w.dense_tensors['time_mlp1.weight'] {
-		return int(b.shape[1])
-	}
-	if b := w.dense_tensors['time_mlp1'] {
-		return int(b.shape[1])
-	}
+	if l := w.exl3_layers['time_mlp1'] { return l.in_features }
+	if b := w.dense_tensors['time_mlp1.weight'] { return int(b.shape[1]) }
+	if b := w.dense_tensors['time_mlp1'] { return int(b.shape[1]) }
 	return cfg.block_channels[0]
 }
 
 fn unet_effective_spectral_balance(cfg &SdUnetConfig, override SpectralBalanceConfig) SpectralBalanceConfig {
-	return if !spectral_balance_is_unity(override) {
-		override
-	} else {
-		cfg.spectral_balance
-	}
+	return if !spectral_balance_is_unity(override) { override } else { cfg.spectral_balance }
 }
 
 fn unet_has_active_controlnet(params &GpuSdUnetForwardParams) bool {
