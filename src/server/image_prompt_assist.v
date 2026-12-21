@@ -1455,7 +1455,13 @@ fn (mut h Handler) handle_image_prompt_assist(req http.Request) http.Response {
 		return image_err_resp(.bad_gateway, 'Prompt assist upstream failed: ${err.msg()}', 'prompt_assist_upstream_error')
 	}
 	if status < 200 || status >= 300 {
-		return image_err_resp(.bad_gateway, 'Prompt assist upstream returned HTTP ${status}', 'prompt_assist_upstream_status')
+		err_code := extract_upstream_error_code(resp_body)
+		msg := if err_code.len > 0 {
+			'Prompt assist upstream returned HTTP ${status} (code=${err_code})'
+		} else {
+			'Prompt assist upstream returned HTTP ${status}'
+		}
+		return image_err_resp(.bad_gateway, msg, 'prompt_assist_upstream_status')
 	}
 	content, finish_reason := extract_chat_completion_content_with_reason(resp_body) or {
 		return image_err_resp(.bad_gateway, err.msg(), 'prompt_assist_parse_error')

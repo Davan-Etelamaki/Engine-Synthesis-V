@@ -528,6 +528,44 @@ fn validate_prompt_assist_path(raw_path string) !string {
 	return path
 }
 
+fn is_safe_upstream_err_token(s string) bool {
+	if s.len < 1 || s.len > 64 {
+		return false
+	}
+	for b in s.bytes() {
+		if !((b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`)
+			|| b == `_` || b == `.` || b == `-`) {
+			return false
+		}
+	}
+	return true
+}
+
+// extract_upstream_error_code returns a privacy-safe structured error.code (or error.type)
+// token matching [a-zA-Z0-9_.-]{1,64} from a JSON upstream error response, or '' otherwise.
+fn extract_upstream_error_code(body string) string {
+	raw := json2.decode[json2.Any](body) or { return '' }
+	if raw !is map[string]json2.Any {
+		return ''
+	}
+	err_val := raw.as_map()['error'] or { return '' }
+	if err_val !is map[string]json2.Any {
+		return ''
+	}
+	err_obj := err_val.as_map()
+	for k in ['code', 'type'] {
+		v := err_obj[k] or { continue }
+		if v !is string && !json_is_numeric(v) {
+			continue
+		}
+		tok := v.str().trim_space()
+		if is_safe_upstream_err_token(tok) {
+			return tok
+		}
+	}
+	return ''
+}
+
 fn prompt_assist_editor_ops_rules() string {
 	return 'TOOL DECISION RULE (MANDATORY): Even when the user does not mention editing tools, whenever the request involves color/tone/lighting grading (levels, curves, white_balance, balance, hsl, shadow_highlight, colorize, gradient_map, quantize, desaturate, auto_balance), filters/styles (sharpen, blur, vignette, grain, pixelate, drop_shadow, outer_glow, stroke), subject/background cutout (sel.subject, sel.wand, sel.color_range, sel.modify), geometry/warp (crop, basic, perspective, liquify), or paint/retouch/text (fill, gradient, stroke, clone, heal, dodge_burn, text): YOU MUST populate "editor_ops":[...] using exact op names from the catalog! If the entire request can be fulfilled deterministically with editor_ops (no new objects/faces/scenes need to be generated), SET "skip_diffusion":true and "edit_mode":"composite" so the GPU pixel engine executes it cleanly in milliseconds and you inspect the result on the next review pass. Only use diffusion ("skip_diffusion":false) when generating/redrawing visual content; on hybrid edits (partly generative + partly lighting/color/text/compositing), pair "editor_ops" with diffusion ("regions"/"mask_shapes" + "suggested_controlnet") in the same turn or as a follow-up step. Always inspect "LIVE LAYER STACK:" above and target existing layer IDs (L0, L1, ...) directly via stack.update/stack.delete/stack.reorder/tone.*/fx.*/style.set instead of recreating layers. ' +
 		'STATEFUL EDITOR OPS ("editor_ops", max 16/turn, target=L0..Ln or "\$last", all coords normalized [0..1]; top-level fields: op, target, mode/kind/action/type, color, color2, points, strokes, stops, curve_r, curve_g, curve_b, mask_b_b64, invert, contiguous, use_selection; numeric scalars go in "params" or top-level; colors are [r,g,b,a] 0..255 or "#RRGGBB"; set "skip_diffusion":true for deterministic editor turns reviewed on the next pass): ' +

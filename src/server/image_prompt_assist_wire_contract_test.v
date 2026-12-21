@@ -473,3 +473,17 @@ fn test_wire_contract_current_step_index_emitted() {
 	})
 	assert !body_zero.contains('Current step index:'), 'upstream body must omit Current step index when 0'
 }
+
+fn test_extract_upstream_error_code_allowlist_and_privacy() {
+	assert extract_upstream_error_code('{"error":{"code":"rate_limit_exceeded","message":"secret user prompt"}}') == 'rate_limit_exceeded'
+	assert extract_upstream_error_code('{"error":{"type":"invalid_request_error","message":"leaked text"}}') == 'invalid_request_error'
+	assert extract_upstream_error_code('{"error":{"code":"bad code with spaces","type":"fallback.type-1"}}') == 'fallback.type-1'
+	assert extract_upstream_error_code('{"error":{"code":429,"type":"too_many_requests"}}') == '429'
+	assert extract_upstream_error_code('{"error":{"code":null,"type":"server_error"}}') == 'server_error'
+	assert extract_upstream_error_code('{"error":{"code":"../secret","message":"nope"}}') == ''
+	assert extract_upstream_error_code('{"error":{"code":"' + 'a'.repeat(65) + '"}}') == ''
+	assert extract_upstream_error_code('{"error":{"code":"' + 'a'.repeat(64) + '"}}') == 'a'.repeat(64)
+	assert extract_upstream_error_code('raw html 502 secret prompt') == ''
+	assert extract_upstream_error_code('{"error":"plain string secret"}') == ''
+	assert extract_upstream_error_code('["not_an_object"]') == ''
+}
