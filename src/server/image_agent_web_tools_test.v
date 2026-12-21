@@ -389,3 +389,84 @@ fn test_resolve_agent_diffusion_model_safetensors_suffix_and_case() {
 	mm := decode_json_object(miss_out.result_json) or { panic(err) }
 	assert (mm['loaded_model'] or { json2.Any('') }).str() == canonical
 }
+
+fn test_agent_schema_and_validation_fixes() {
+	schemas := image_agent_tool_schemas_json_ex(false, false)
+	diff_fn := find_tool_schema_by_name(schemas, 'run_diffusion_edit') or { panic('missing run_diffusion_edit') }
+	diff_str := (diff_fn['parameters'] or { json2.Any('') }).as_map()['properties'] or { json2.Any('') }
+	strength_prop := diff_str.as_map()['strength'] or { panic('missing strength') }
+	assert 'exclusiveMinimum' in strength_prop.as_map()
+	assert 'minimum' !in strength_prop.as_map()
+
+	ask_fn := find_tool_schema_by_name(schemas, 'ask_user') or { panic('missing ask_user') }
+	ask_opts := ((ask_fn['parameters'] or { json2.Any('') }).as_map()['properties'] or { json2.Any('') }).as_map()['options'] or { panic('missing options') }
+	assert (ask_opts.as_map()['maxItems'] or { json2.Any(0) }).int() == 8
+
+	reg_fn := find_tool_schema_by_name(schemas, 'analyze_image_region') or { panic('missing analyze_image_region') }
+	reg_props := ((reg_fn['parameters'] or { json2.Any('') }).as_map()['properties'] or { json2.Any('') }).as_map()
+	for k in ['x1', 'y1', 'x2', 'y2'] {
+		p := (reg_props[k] or { panic('missing ${k}') }).as_map()
+		assert (p['minimum'] or { json2.Any(-1) }).int() == 0
+		assert (p['maximum'] or { json2.Any(-1) }).int() == 1
+	}
+
+	pre_fn := find_tool_schema_by_name(schemas, 'run_preprocessor_preview') or { panic('missing run_preprocessor_preview') }
+	pre_props := ((pre_fn['parameters'] or { json2.Any('') }).as_map()['properties'] or { json2.Any('') }).as_map()
+	for k in ['dilate_radius', 'threshold', 'low_thresh', 'high_thresh', 'gain', 'blur_radius'] {
+		assert k in pre_props
+	}
+
+	// resolve_agent_edit_steps_cfg marks was_clamped=true on out-of-range steps/cfg_scale.
+	defs := recommended_image_defaults('SDXL-Base-1.0', 'sdxl')
+	s1, _, c1 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(0) }, defs)
+	assert s1 == defs.steps && c1
+	s2, _, c2 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(150) }, defs)
+	assert s2 == defs.steps && c2
+	_, g1, c3 := resolve_agent_edit_steps_cfg({ 'cfg_scale': json2.Any(-1.0) }, defs)
+	assert g1 == defs.cfg_scale && c3
+	_, g2, c4 := resolve_agent_edit_steps_cfg({ 'cfg_scale': json2.Any(40.0) }, defs)
+	assert g2 == defs.cfg_scale && c4
+
+	// run_upscale_detail: scale: null defaults to 1.5, negative grain_seed & non-numeric sharpen fail closed.
+	rgba := []u8{len: 16 * 16 * 4, init: 128}
+	png := diffusion.encode_png(rgba, 16, 16, 4) or { panic(err) }
+	mut sess := ImageAgentSession{
+		session_id:     'validation-fixes-test'
+		base_width:     16
+		base_height:    16
+		base_image_b64: base64.encode(png)
+		base_rgba:      rgba
+	}
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+	up_ok := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":null,"resampler":""}', epoch, 'req-up-null', mut nil_ctx)
+	assert up_ok.ok
+	up_json := decode_json_object(up_ok.result_json) or { panic(err) }
+	assert (up_json['width'] or { json2.Any(0) }).int() == 24
+	assert (up_json['height'] or { json2.Any(0) }).int() == 24
+
+	up_seed := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":1.0,"grain_seed":-5}', epoch, 'req-up-seed', mut nil_ctx)
+	assert !up_seed.ok && up_seed.error_code == 'invalid_grain_seed'
+
+	up_sh := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":1.0,"sharpen_amount":"high"}', epoch, 'req-up-sh', mut nil_ctx)
+	assert !up_sh.ok && up_sh.error_code == 'invalid_sharpen_amount'
+
+	// analyze_image_region rejects out-of-range and non-numeric coords.
+	r_neg := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"x1":-0.1,"y1":0,"x2":1,"y2":1}', epoch, 'req-reg-neg', mut nil_ctx)
+	assert !r_neg.ok && r_neg.error_code == 'invalid_region'
+	r_over := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"x1":0,"y1":0,"x2":1.2,"y2":1}', epoch, 'req-reg-over', mut nil_ctx)
+	assert !r_over.ok && r_over.error_code == 'invalid_region'
+	r_str := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"x1":"bad","y1":0,"x2":1,"y2":1}', epoch, 'req-reg-str', mut nil_ctx)
+	assert !r_str.ok && r_str.error_code == 'invalid_region'
+
+	// summarize_agent_tool_call reads params sub-map for deterministic ops.
+	sum := summarize_agent_tool_call('run_deterministic_ops',
+		'{"ops":[{"op":"tone.hsl","params":{"saturation":0.25,"region":[0,0,0.5,0.5]}}]}')
+	assert sum.contains('saturation=0.25') && sum.contains('[0,0,0.5,0.5]')
+}

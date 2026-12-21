@@ -39,8 +39,8 @@ usage() {
     cat <<'EOF'
 Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--build] [--max-sec N] [--repo PATH] [--self-test]
   --changed      Run tests matching changed .v files via git status (default)
-  --all          Run all src/**/*_test.v (includes the 16 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
-  --required     Run only the 16 required diffusion/server/wire-contract tests in parallel
+  --all          Run all src/**/*_test.v (includes the 24 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
+  --required     Run only the 24 required diffusion/server/wire-contract tests in parallel
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
   --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120)
@@ -369,6 +369,7 @@ run_verify() {
         "src/diffusion/unet_upsample_align_test.v"
         "src/server/image_agent_test.v"
         "src/server/image_agent_web_tools_test.v"
+        "src/server/image_client_ops_contract_test.v"
         "src/server/image_edit_smart_test.v"
         "src/server/image_ops_test.v"
         "src/server/image_prompt_assist_compose_test.v"

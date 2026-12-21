@@ -271,6 +271,7 @@ pub fn apply_inpaint_fill(init_img &DecodedPixels, mask &DecodedPixels, mode Inp
 		return error('apply_inpaint_fill: mask dims ${mask.width}x${mask.height} != init_img dims ${init_img.width}x${init_img.height}')
 	}
 	if mode == .original {
+		_ = seed
 		return DecodedPixels{
 			pixels:   init_img.pixels.clone()
 			width:    init_img.width
@@ -279,49 +280,27 @@ pub fn apply_inpaint_fill(init_img &DecodedPixels, mask &DecodedPixels, mode Inp
 			mime:     init_img.mime
 		}
 	}
+	_ = seed
 	w := init_img.width
 	h := init_img.height
 	ch := init_img.channels
 	gray := mask_extract_gray(mask)
 	mut out := init_img.pixels.clone()
 	rgb_ch := 3
-	if mode == .fill_blur {
-		min_dim := if w < h { w } else { h }
-		blur_r := mask_clamp_int(min_dim / 16, 4, 32)
-		blurred := mask_box_blur_3pass_rgb(init_img.pixels, w, h, ch, blur_r)
-		for i := 0; i < w * h; i++ {
-			alpha := f32(gray[i]) / f32(255.0)
-			if alpha <= 0.0 {
-				continue
-			}
-			inv_a := f32(1.0) - alpha
-			base := i * ch
-			for c := 0; c < rgb_ch; c++ {
-				out[base + c] = mask_clamp_u8_f32(f32(init_img.pixels[base + c]) * inv_a + f32(blurred[base + c]) * alpha)
-			}
+	// Both .fill_blur and .latent_noise apply a deterministic smooth blur fill before VAE.encode
+	// so pixel-space RGB noise is never stacked on top of latent-space noise added post-encode.
+	min_dim := if w < h { w } else { h }
+	blur_r := mask_clamp_int(min_dim / 16, 4, 32)
+	blurred := mask_box_blur_3pass_rgb(init_img.pixels, w, h, ch, blur_r)
+	for i := 0; i < w * h; i++ {
+		alpha := f32(gray[i]) / f32(255.0)
+		if alpha <= 0.0 {
+			continue
 		}
-	} else {
-		// Note: pixel-space Gaussian proxy for .latent_noise; latent-space injection is preferred when a VAE is available.
-		noise := philox_randn_f32(u64(seed) ^ u64(0x5f3759df9e3779b9), w * h * rgb_ch)
-		for i := 0; i < w * h; i++ {
-			alpha := f32(gray[i]) / f32(255.0)
-			if alpha <= 0.0 {
-				continue
-			}
-			inv_a := f32(1.0) - alpha
-			base := i * ch
-			nbase := i * rgb_ch
-			for c := 0; c < rgb_ch; c++ {
-				nv := f32(128.0) + noise[nbase + c] * f32(64.0)
-				clamped_n := if nv < 0.0 {
-					f32(0.0)
-				} else if nv > 255.0 {
-					f32(255.0)
-				} else {
-					nv
-				}
-				out[base + c] = mask_clamp_u8_f32(f32(init_img.pixels[base + c]) * inv_a + clamped_n * alpha)
-			}
+		inv_a := f32(1.0) - alpha
+		base := i * ch
+		for c := 0; c < rgb_ch; c++ {
+			out[base + c] = mask_clamp_u8_f32(f32(init_img.pixels[base + c]) * inv_a + f32(blurred[base + c]) * alpha)
 		}
 	}
 	return DecodedPixels{

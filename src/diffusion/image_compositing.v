@@ -1057,7 +1057,7 @@ fn apply_adaptive_threshold_integral(img &DecodedPixels, win_size int, k f32, va
 // apply_clarity adjusts local contrast weighted by the midtone curve 4*L*(1-L).
 fn apply_clarity(img &DecodedPixels, amount f32, radius int) !DecodedPixels {
 	validate_postproc_img(img, 'apply_clarity')!
-	if math.is_nan(f64(amount)) || amount == 0.0 {
+	if math.is_nan(f64(amount)) || math.is_inf(f64(amount), 0) || amount == 0.0 {
 		return DecodedPixels{
 			pixels:   img.pixels.clone()
 			width:    img.width
@@ -1083,7 +1083,7 @@ fn apply_clarity(img &DecodedPixels, amount f32, radius int) !DecodedPixels {
 			f64(img.pixels[off + 2]) / 255.0)
 	}
 	blur := box_mean_f64(box_mean_f64(luma, w, h, r), w, h, r)
-	amt := f64(amount)
+	amt := clamp_f64(f64(amount), -2.0, 2.0)
 	mut out := []u8{len: n * img.channels}
 	for i := 0; i < n; i++ {
 		l := luma[i]
@@ -1169,10 +1169,12 @@ fn apply_dehaze(img &DecodedPixels, strength f32, patch_radius int, t0 f32) !Dec
 	} else {
 		patch_radius
 	}
-	min_t := if t0 <= 0.01 || math.is_nan(f64(t0)) {
+	min_t := if math.is_nan(f64(t0)) || math.is_inf(f64(t0), 0) || t0 <= 0.0 {
 		f32(0.1)
-	} else if t0 > 1.0 {
-		f32(1.0)
+	} else if t0 < 0.001 {
+		f32(0.001)
+	} else if t0 > 0.999 {
+		f32(0.999)
 	} else {
 		t0
 	}

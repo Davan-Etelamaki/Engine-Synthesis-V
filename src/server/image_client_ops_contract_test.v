@@ -1,0 +1,128 @@
+// Scope: Cross-surface contract test coupling image op schemas, agent UI actions, and op parser to web/admin.js and web/admin.html.
+// Targets: diffusion.canonical_image_op_schemas, image_agent_allowed_ui_actions, image_agent_op_item_extra_props_json, parse_image_op_item, imgStudioAgentHandleUiAction.
+// Invariants: zero unimplemented client_only ops, every allowed control_studio action handled, every advertised extra op prop parsed via lookup_op_field, and every getElementById target present in web/admin.html.
+module server
+
+import diffusion
+import json2
+import os
+
+fn co_repo_root() string {
+	return os.dir(os.dir(os.dir(@FILE)))
+}
+
+fn co_read_repo_file(rel string) string {
+	path := os.join_path(co_repo_root(), rel)
+	return os.read_file(path) or { panic('failed to read ${path}: ${err}') }
+}
+
+fn co_extract_top_level_fn(src string, header string) string {
+	start := src.index(header) or { panic('missing function header: ${header}') }
+	rest := src[start..]
+	end_rel := rest.index('\n}') or { panic('missing closing brace for function: ${header}') }
+	return rest[..end_rel + 2]
+}
+
+fn co_extract_get_element_by_ids(fn_body string) []string {
+	needle := 'document.getElementById('
+	mut ids := []string{}
+	mut pos := 0
+	for {
+		idx := fn_body.index_after(needle, pos) or { break }
+		mut i := idx + needle.len
+		for i < fn_body.len && (fn_body[i] == ` ` || fn_body[i] == `\t`) {
+			i++
+		}
+		if i >= fn_body.len {
+			break
+		}
+		q := fn_body[i]
+		if q != `'` && q != `"` {
+			pos = i + 1
+			continue
+		}
+		i++
+		start := i
+		for i < fn_body.len && fn_body[i] != q {
+			i++
+		}
+		if i < fn_body.len {
+			id := fn_body[start..i]
+			if id.len > 0 && id !in ids {
+				ids << id
+			}
+		}
+		pos = i + 1
+	}
+	return ids
+}
+
+fn test_client_only_ops_handled_in_admin_js() {
+	admin_js := co_read_repo_file('web/admin.js')
+	mut client_ops := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		if spec.client_only {
+			client_ops << spec.op
+		}
+	}
+	assert client_ops.len >= 11, 'expected at least 11 client_only ops, got ${client_ops.len}'
+	for expected in ['style.clear', 'draw.text', 'svg', 'stack.create', 'stack.update',
+		'stack.delete', 'stack.reorder', 'stack.duplicate', 'stack.merge', 'stack.clip_mask',
+		'stack.mask_attach'] {
+		assert expected in client_ops, 'expected client_only op missing from canonical schema: ${expected}'
+	}
+	mut missing := []string{}
+	for op in client_ops {
+		if !admin_js.contains("opName === '${op}'") {
+			missing << op
+		}
+	}
+	assert missing.len == 0, 'client_only ops missing handler in web/admin.js: ${missing.join(', ')}'
+}
+
+fn test_control_studio_actions_handled_in_admin_js() {
+	admin_js := co_read_repo_file('web/admin.js')
+	handler := co_extract_top_level_fn(admin_js, 'function imgStudioAgentHandleUiAction(ev)')
+	assert image_agent_allowed_ui_actions.len > 0
+	mut missing := []string{}
+	for action in image_agent_allowed_ui_actions {
+		if !handler.contains("action === '${action}'") {
+			missing << action
+		}
+	}
+	assert missing.len == 0, 'control_studio actions missing in imgStudioAgentHandleUiAction: ${missing.join(', ')}'
+}
+
+fn test_agent_op_extra_props_parsed_via_lookup_op_field() {
+	raw_props := '{' + image_agent_op_item_extra_props_json() + '}'
+	dec := json2.decode[json2.Any](raw_props) or {
+		assert false, 'failed to decode image_agent_op_item_extra_props_json(): ${err}'
+		return
+	}
+	props_map := dec.as_map()
+	assert props_map.len > 0, 'expected non-empty extra op props schema'
+	ops_routes := co_read_repo_file('src/server/image_ops_routes.v')
+	parser_body := co_extract_top_level_fn(ops_routes, 'fn parse_image_op_item(')
+	mut missing := []string{}
+	for key, _ in props_map {
+		if !parser_body.contains("lookup_op_field(p_map, a_map, m, '${key}')") {
+			missing << key
+		}
+	}
+	assert missing.len == 0, 'extra op props not parsed via lookup_op_field in parse_image_op_item: ${missing.join(', ')}'
+}
+
+fn test_ui_action_get_element_by_id_targets_exist_in_admin_html() {
+	admin_js := co_read_repo_file('web/admin.js')
+	admin_html := co_read_repo_file('web/admin.html')
+	handler := co_extract_top_level_fn(admin_js, 'function imgStudioAgentHandleUiAction(ev)')
+	ids := co_extract_get_element_by_ids(handler)
+	assert ids.len >= 1, 'expected at least 1 document.getElementById call in imgStudioAgentHandleUiAction'
+	mut missing := []string{}
+	for id in ids {
+		if !admin_html.contains('id="${id}"') {
+			missing << id
+		}
+	}
+	assert missing.len == 0, 'getElementById targets missing in web/admin.html: ${missing.join(', ')}'
+}

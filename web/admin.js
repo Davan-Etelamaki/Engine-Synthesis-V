@@ -5474,6 +5474,7 @@ function imgStudioAddCnUnit(opts) {
         preprocessor_high: Number.isFinite(o.preprocessor_high) ? o.preprocessor_high : 200,
         threshold: Number.isFinite(o.threshold) ? o.threshold : 128,
         pixel_perfect: !!o.pixel_perfect,
+        invert: !!o.invert,
         weight: Number.isFinite(o.weight) ? o.weight : 0.8,
         guidance_start: Number.isFinite(o.guidance_start) ? o.guidance_start : 0.0,
         guidance_end: Number.isFinite(o.guidance_end) ? o.guidance_end : 1.0,
@@ -10546,6 +10547,16 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             lastId = tgt.shortId || tgt.id;
             out.appliedOps.push('stack.mask_attach(' + lastId + ')');
         }
+        else if (opName === 'style.clear') {
+            const tgt = resolveTarget(op.layer || op.target || op.id);
+            if (!tgt) {
+                out.skippedOps.push('style.clear: target not found');
+                continue;
+            }
+            tgt.styles = [];
+            lastId = tgt.shortId || tgt.id;
+            out.appliedOps.push('style.clear(' + lastId + ')');
+        }
         else if (opName === 'draw.text') {
             const tgt = resolveTarget(op.layer || op.target || op.id);
             const c = ensureLayerCanvas(tgt);
@@ -12599,17 +12610,28 @@ function imgStudioAgentHandleUiAction(ev) {
             const weight = Number.isFinite(weightNum) ? weightNum : 0.75;
             const gsNum = (p.guidance_start !== undefined && p.guidance_start !== null && String(p.guidance_start).trim() !== '') ? Number(p.guidance_start) : 0.0;
             const geNum = (p.guidance_end !== undefined && p.guidance_end !== null && String(p.guidance_end).trim() !== '') ? Number(p.guidance_end) : 1.0;
-            imgStudioAddCnUnit({
+            const cnOpts = {
                 model: p.model ? String(p.model) : '',
                 preprocessor: p.preprocessor ? String(p.preprocessor) : 'canny',
                 weight: weight,
                 guidance_start: Number.isFinite(gsNum) ? gsNum : 0.0,
                 guidance_end: Number.isFinite(geNum) ? geNum : 1.0,
                 enabled: p.enabled !== false,
-            });
+            };
+            const hasInvert = typeof p.invert === 'boolean';
+            if (hasInvert)
+                cnOpts.invert = p.invert;
+            const addedUnit = imgStudioAddCnUnit(cnOpts);
+            if (hasInvert) {
+                const targetUnit = (addedUnit && typeof addedUnit === 'object')
+                    ? addedUnit
+                    : (Array.isArray(imgStudioCnUnits) && imgStudioCnUnits.length > 0 ? imgStudioCnUnits[imgStudioCnUnits.length - 1] : null);
+                if (targetUnit && typeof targetUnit === 'object')
+                    targetUnit.invert = p.invert;
+            }
             if (typeof imgStudioUpdateCnCount === 'function')
                 imgStudioUpdateCnCount();
-            summaryParts.push(String(p.preprocessor || p.model || 'unit'));
+            summaryParts.push(String(p.preprocessor || p.model || 'unit') + (hasInvert ? (' invert=' + (p.invert ? 'on' : 'off')) : ''));
         }
         else {
             summaryParts.push('unavailable');
@@ -12620,20 +12642,71 @@ function imgStudioAgentHandleUiAction(ev) {
         if (b) {
             b.click();
             summaryParts.push('preset applied');
+            if (p.threshold !== undefined && p.threshold !== null && String(p.threshold).trim() !== '') {
+                const tNum = Number(p.threshold);
+                if (Number.isFinite(tNum)) {
+                    const tVal = Math.round(Math.max(0, Math.min(255, tNum)));
+                    const scanCn = Array.isArray(imgStudioCnUnits)
+                        ? imgStudioCnUnits.find((u) => u && (u.preprocessor === 'lineart' || u.preprocessor === 'canny' || u.preprocessor === 'scribble' || u.preprocessor === 'threshold'))
+                        : null;
+                    if (scanCn) {
+                        scanCn.threshold = tVal;
+                        if (typeof imgStudioRenderCnUnits === 'function')
+                            imgStudioRenderCnUnits();
+                        summaryParts.push('threshold=' + tVal);
+                    }
+                    else {
+                        summaryParts.push('threshold=' + tVal + ' (no CN unit)');
+                    }
+                }
+            }
+            if (p.denoise !== undefined && p.denoise !== null && String(p.denoise).trim() !== '') {
+                const dV = setVal('img_edit_strength', p.denoise, false);
+                if (dV !== null) {
+                    setVal('img_strength_range', dV, false);
+                    summaryParts.push('denoise=' + dV);
+                }
+            }
+            if (typeof p.bg_mode === 'string' && p.bg_mode.trim() !== '') {
+                summaryParts.push('bg_mode=' + p.bg_mode.trim() + ' (unsupported)');
+            }
         }
         else {
             summaryParts.push('unavailable');
         }
     }
     else if (action === 'toggle_compare') {
+        const hasMode = typeof p.mode === 'string' && p.mode.trim() !== '';
+        const hasBool = (typeof p.active === 'boolean') || (typeof p.enabled === 'boolean');
+        let modeMapped = '';
+        if (hasMode) {
+            const rawMode = p.mode.trim().toLowerCase();
+            if (rawMode === 'off' || rawMode === 'none')
+                modeMapped = 'off';
+            else if (rawMode === 'canvas' || rawMode === 'before' || rawMode === 'side_by_side' || rawMode === 'split' || rawMode === 'slider')
+                modeMapped = 'canvas';
+            else if (rawMode === 'control' || rawMode === 'control_map' || rawMode === 'controlnet')
+                modeMapped = 'control';
+            const modeV = modeMapped ? setVal('img_compare_mode', modeMapped, false) : null;
+            if (modeV !== null)
+                summaryParts.push('mode=' + modeV);
+            else
+                summaryParts.push('mode=' + rawMode + ' (unsupported)');
+        }
         const cmpBtn = document.getElementById('img_canvas_compare_btn');
         if (cmpBtn) {
-            const want = (typeof p.active === 'boolean') ? p.active : (typeof p.enabled === 'boolean' ? p.enabled : !imgStudioBeforeCompareActive);
-            if (want !== imgStudioBeforeCompareActive)
+            if (hasBool || !hasMode) {
+                const want = (typeof p.active === 'boolean') ? p.active : (typeof p.enabled === 'boolean' ? p.enabled : !imgStudioBeforeCompareActive);
+                if (want !== imgStudioBeforeCompareActive)
+                    cmpBtn.click();
+                summaryParts.push(want ? 'on' : 'off');
+            }
+            else if (modeMapped === 'off' && imgStudioBeforeCompareActive) {
                 cmpBtn.click();
-            summaryParts.push(want ? 'on' : 'off');
+                summaryParts.push('off');
+            }
         }
-        else {
+        else if (!hasMode) {
             summaryParts.push('unavailable');
         }
     }
@@ -12677,6 +12750,21 @@ function imgStudioAgentHandleUiAction(ev) {
         summaryParts.push('cleared');
     }
     else if (action === 'open_export') {
+        if (typeof p.format === 'string' && p.format.trim() !== '') {
+            const rawFmt = p.format.trim().toLowerCase();
+            const normFmt = rawFmt === 'jpg' ? 'jpeg' : rawFmt;
+            const fmtV = setVal('img_format', normFmt, false);
+            if (fmtV !== null)
+                summaryParts.push('format=' + fmtV);
+            else
+                summaryParts.push('format=' + rawFmt + ' (unsupported)');
+        }
+        if (p.quality !== undefined && p.quality !== null && String(p.quality).trim() !== '') {
+            const qNum = Number(p.quality);
+            if (Number.isFinite(qNum) && qNum >= 1 && qNum <= 100) {
+                summaryParts.push('quality=' + Math.round(qNum) + ' (no numeric quality control)');
+            }
+        }
         const dl = document.getElementById('img_download_link');
         const href = dl ? String(dl.getAttribute('href') || '').trim() : '';
         const hasValidHref = !!(href && href !== '#' && !/^javascript:/i.test(href));
@@ -12835,6 +12923,29 @@ async function imgStudioAgentParseSseStream(response, onEvent) {
     }
     dispatch();
 }
+function imgStudioAgentLayersMeta() {
+    if (!Array.isArray(imgStudioLayers) || imgStudioLayers.length === 0)
+        return [];
+    if (typeof imgStudioEnsureLayerShortIds === 'function')
+        imgStudioEnsureLayerShortIds();
+    const canvas = document.getElementById('img_canvas');
+    const cw = (canvas && canvas.width > 0) ? Math.round(Number(canvas.width)) : 0;
+    const ch = (canvas && canvas.height > 0) ? Math.round(Number(canvas.height)) : 0;
+    const normBlend = typeof imgStudioNormBlendKey === 'function' ? imgStudioNormBlendKey : (v) => String(v || 'normal');
+    return imgStudioLayers
+        .filter((l) => l && typeof l === 'object')
+        .slice(0, 64)
+        .map((l) => ({
+            id: String(l.shortId || l.id || '').slice(0, 64),
+            label: String(l.name || l.label || '').slice(0, 128),
+            kind: String(l.kind || l.type || 'raster').slice(0, 32),
+            visible: l.visible !== false,
+            opacity: Number.isFinite(Number(l.opacity)) ? Number(Math.max(0, Math.min(1, Number(l.opacity))).toFixed(3)) : 1,
+            blend_mode: normBlend(l.blend || l.blend_mode || 'normal'),
+            width: (l.canvas && Number(l.canvas.width) > 0) ? Math.round(Number(l.canvas.width)) : (Number.isFinite(Number(l.width)) && Number(l.width) > 0 ? Math.round(Number(l.width)) : cw),
+            height: (l.canvas && Number(l.canvas.height) > 0) ? Math.round(Number(l.canvas.height)) : (Number.isFinite(Number(l.height)) && Number(l.height) > 0 ? Math.round(Number(l.height)) : ch),
+        }));
+}
 async function imgStudioAgentRun(opts) {
     const o = (opts && typeof opts === 'object') ? opts : {};
     const userReply = typeof o.userReply === 'string' ? o.userReply.trim() : '';
@@ -12933,6 +13044,9 @@ async function imgStudioAgentRun(opts) {
         body.chat_history = priorHistory;
     if (referenceImagesPayload.length > 0)
         body.reference_images = referenceImagesPayload;
+    const layersMeta = imgStudioAgentLayersMeta();
+    if (layersMeta.length > 0)
+        body.layers = layersMeta;
     try {
         const resp = await reqRaw('/v1/image/agent/edit', 'POST', JSON.stringify(body), aiAbort ? aiAbort.signal : undefined);
         if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)

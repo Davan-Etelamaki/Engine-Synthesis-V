@@ -137,7 +137,7 @@ fn builtin_task_mode_presets() []TaskModePreset {
 			paste_feather_px:  10
 			expand_px:         0
 			expand_factor:     1.0
-			inpaint_fill:      .latent_noise
+			inpaint_fill:      .fill_blur
 			color_match:       'mkl'
 			full_res:          false
 		},

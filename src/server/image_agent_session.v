@@ -218,15 +218,23 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 				if op_name.len == 0 {
 					continue
 				}
+				pm := if pv := om['params'] {
+					if pv is map[string]json2.Any { pv.as_map() } else { map[string]json2.Any{} }
+				} else {
+					map[string]json2.Any{}
+				}
 				mut kvs := []string{}
 				for key in ['blur', 'blur_radius', 'white', 'white_point', 'black', 'gamma',
 					'lightness', 'saturation', 'hue', 'amount', 'strength', 'scale', 'degrees',
 					'threshold'] {
 					if kv := om[key] {
 						kvs << '${key}=${kv.f64():.2g}'
+					} else if pv := pm[key] {
+						kvs << '${key}=${pv.f64():.2g}'
 					}
 				}
-				if rv := om['region'] {
+				rv_opt := if rv := om['region'] { ?json2.Any(rv) } else if pv := pm['region'] { ?json2.Any(pv) } else { none }
+				if rv := rv_opt {
 					if rv is []json2.Any && rv.as_array().len == 4 {
 						ra := rv.as_array()
 						kvs << '[${ra[0].f64():.2g},${ra[1].f64():.2g},${ra[2].f64():.2g},${ra[3].f64():.2g}]'
@@ -382,11 +390,15 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		orig_goal_note = ' Original user goal: ${sanitize_agent_history_text(s.original_goal, 600)}.'
 	}
 	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
+		'Available tools: list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user. ' +
+		'Layer workflow: inspect_layer_stack returns both client_layers metadata and staged layers S1..Sn; server edits chain off the latest uncommitted image layer; use control_studio with action="flatten" to merge layers on the client. ' +
 		'Plan carefully, think step by step, use deterministic ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) from the run_deterministic_ops and run_selection_mask schemas whenever exact pixel edits suffice ' +
 		'(for example tone.levels, tone.auto_balance, tone.balance, tone.hsl, tone.desaturate, xform.crop, xform.basic), ' +
-		'and use run_diffusion_edit only when generative synthesis is required. ' +
+		'and note that stack.*, draw.text, svg, and style.clear are client-only (rejected by run_deterministic_ops). ' +
+		'Use run_diffusion_edit only when generative synthesis is required. ' +
 		'After editing, call inspect_result to verify your work before finishing. ' +
 		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}.${model_defaults_note}${orig_goal_note} ' +
+		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
 
@@ -1039,11 +1051,9 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			sess.active_model = am_s
 		}
 	}
-	if lv := m['layers'] {
-		if lv is []json2.Any {
-			sess.client_layers_sum = '${lv.as_array().len} client layer(s)'
-		}
-	}
+	client_layers_sum, client_layers_json := parse_agent_client_layers_json(m)
+	sess.client_layers_sum = client_layers_sum
+	sess.client_layers_json = client_layers_json
 	if sess.original_goal.len == 0 {
 		if req_original_goal.len > 0 {
 			sess.original_goal = req_original_goal

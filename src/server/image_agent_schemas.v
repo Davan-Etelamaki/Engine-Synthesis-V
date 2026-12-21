@@ -2,6 +2,8 @@
 module server
 
 import diffusion
+import math
+import x.json2
 
 fn canonical_agent_op_names(sel_only bool) []string {
 	mut out := []string{}
@@ -22,6 +24,15 @@ fn canonical_agent_op_enum_json(sel_only bool) string {
 	mut quoted := []string{cap: names.len}
 	for name in names {
 		quoted << jstr(name)
+	}
+	return '[${quoted.join(',')}]'
+}
+
+fn canonical_agent_preprocessor_enum_json() string {
+	infos := diffusion.all_preprocessors()
+	mut quoted := []string{cap: infos.len}
+	for info in infos {
+		quoted << jstr(info.name)
 	}
 	return '[${quoted.join(',')}]'
 }
@@ -69,6 +80,7 @@ fn image_agent_op_item_extra_props_json() string {
 fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch bool) string {
 	det_enum := canonical_agent_op_enum_json(false)
 	sel_enum := canonical_agent_op_enum_json(true)
+	pre_enum := canonical_agent_preprocessor_enum_json()
 	extra_op_props := image_agent_op_item_extra_props_json()
 	mut web_tail := ''
 	if enable_web_search || enable_web_fetch {
@@ -85,24 +97,145 @@ fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch boo
 		'. Each item requires {"op":"<name>"} and accepts optional "mode", extended fields (color, color2, points, strokes, stops, mask_b_b64, invert, contiguous, use_selection), and numeric fields either inside "params" or at top level.'
 	ctrl_desc := 'Emit a structured interactive studio UI action to update controls, prompts, ControlNet settings, compare view, history, mask, or export dialog. ' +
 		'params keys per action: ' +
-		'set_params={steps,cfg_scale,strength,sampler,scheduler,seed,model,width,height}; ' +
+		'set_params={steps,cfg_scale,strength,sampler,scheduler,seed,model,width,height,clip_skip,batch_size}; ' +
 		'set_prompt={prompt,negative_prompt}; ' +
-		'set_controlnet={enabled,model,preprocessor,weight,guidance_start,guidance_end,invert}; ' +
+		'set_controlnet={enabled,model,preprocessor,weight,guidance_start,guidance_end,invert,clear}; ' +
 		'apply_scan_to_art={threshold,denoise,bg_mode}; ' +
 		'toggle_compare={enabled,mode}; ' +
 		'undo={}, redo={}, flatten={}, clear_mask={}, open_export={format,quality}.'
 	return '[' +
 		'{"type":"function","function":{"name":"list_assets","description":"List available diffusion models, ControlNets, LoRAs, and preprocessors with readiness flags.","parameters":{"type":"object","properties":{}}}},' +
 		'{"type":"function","function":{"name":"inspect_layer_stack","description":"Inspect the base image dimensions, mask status, client layer summary, and all staged layers in this session.","parameters":{"type":"object","properties":{}}}},' +
-		'{"type":"function","function":{"name":"analyze_image_region","description":"Compute RGB/luma mean, std, min, and max statistics for a normalized [x1,y1,x2,y2] region on base or a staged layer_id.","parameters":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"layer_id":{"type":"string","description":"Target layer: base or staged layer ID (e.g. S1). Defaults to current working image."}}}}},' +
+		'{"type":"function","function":{"name":"analyze_image_region","description":"Compute RGB/luma mean, std, min, and max statistics for a normalized [x1,y1,x2,y2] region on base or a staged layer_id.","parameters":{"type":"object","properties":{"x1":{"type":"number","minimum":0,"maximum":1},"y1":{"type":"number","minimum":0,"maximum":1},"x2":{"type":"number","minimum":0,"maximum":1},"y2":{"type":"number","minimum":0,"maximum":1},"layer_id":{"type":"string","description":"Target layer: base or staged layer ID (e.g. S1). Defaults to current working image."}}}}},' +
 		'{"type":"function","function":{"name":"run_deterministic_ops","description":${jstr(det_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${det_enum}},"mode":{"type":"string"},"params":{"type":"object"},${extra_op_props}}}}}}}},' +
 		'{"type":"function","function":{"name":"run_selection_mask","description":${jstr(sel_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${sel_enum}},"mode":{"type":"string"},"params":{"type":"object"},${extra_op_props}}}}}}}},' +
-		'{"type":"function","function":{"name":"run_preprocessor_preview","description":"Run a ControlNet preprocessor (canny, depth, normal, lineart, openpose, seg, etc.) and stage a preview layer.","parameters":{"type":"object","required":["preprocessor"],"properties":{"preprocessor":{"type":"string"},"label":{"type":"string"},"invert":{"type":"boolean"}}}}},' +
-		'{"type":"function","function":{"name":"run_diffusion_edit","description":"Run a diffusion edit/inpaint pass using the active or specified model and stage the output layer. Bounds: strength in (0, 1], steps in [1, 100], cfg_scale in [0, 30].","parameters":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"negative_prompt":{"type":"string"},"model":{"type":"string"},"label":{"type":"string"},"strength":{"type":"number","minimum":0,"maximum":1,"description":"Denoising strength in (0, 1]. Default 0.70."},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"Optional inference steps (omit to use the active model\u0027s recommended default; turbo/hyper/lightning distilled models expect ~4-8 steps and are clamped if over)."},"cfg_scale":{"type":"number","minimum":0,"maximum":30,"description":"Optional CFG scale (omit to use the active model\u0027s recommended default; distilled models use low CFG ~1.0-2.0 and are clamped if over)."},"seed":{"type":"integer"}}}}},' +
+		'{"type":"function","function":{"name":"run_preprocessor_preview","description":"Run a ControlNet preprocessor (canny, depth, normal, lineart, openpose, seg, etc.) and stage a preview layer.","parameters":{"type":"object","required":["preprocessor"],"properties":{"preprocessor":{"type":"string","enum":${pre_enum}},"label":{"type":"string"},"invert":{"type":"boolean"},"dilate_radius":{"type":"integer","minimum":0},"threshold":{"type":"integer","minimum":0,"maximum":255},"low_thresh":{"type":"number","minimum":0,"maximum":1},"high_thresh":{"type":"number","minimum":0,"maximum":1},"gain":{"type":"number","exclusiveMinimum":0},"blur_radius":{"type":"integer","minimum":0}}}}},' +
+		'{"type":"function","function":{"name":"run_diffusion_edit","description":"Run a diffusion edit/inpaint pass using the active or specified model and stage the output layer. Bounds: strength in (0, 1], steps in [1, 100], cfg_scale in [0, 30].","parameters":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"negative_prompt":{"type":"string"},"model":{"type":"string"},"label":{"type":"string"},"strength":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Denoising strength in (0, 1]. Default 0.70."},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"Optional inference steps (omit to use the active model\u0027s recommended default; turbo/hyper/lightning distilled models expect ~4-8 steps and are clamped if over)."},"cfg_scale":{"type":"number","minimum":0,"maximum":30,"description":"Optional CFG scale (omit to use the active model\u0027s recommended default; distilled models use low CFG ~1.0-2.0 and are clamped if over)."},"seed":{"type":"integer"}}}}},' +
 		'{"type":"function","function":{"name":"run_upscale_detail","description":"Upscale and optionally apply auto-levels, unsharp-mask, CAS sharpening, or film grain, then stage the output layer. Bounds: scale in (0, 4].","parameters":{"type":"object","properties":{"scale":{"type":"number","exclusiveMinimum":0,"maximum":4,"description":"Resize scale factor in (0, 4]. Default 1.5."},"resampler":{"type":"string","enum":["lanczos3","bicubic"]},"auto_levels":{"type":"boolean"},"sharpen_amount":{"type":"number","minimum":0,"maximum":4},"cas_amount":{"type":"number","minimum":0,"maximum":1},"grain_intensity":{"type":"number","minimum":0,"maximum":1},"grain_saturation_mix":{"type":"number","minimum":0,"maximum":1},"grain_seed":{"type":"integer"},"label":{"type":"string"}}}}},' +
 		'{"type":"function","function":{"name":"control_studio","description":${jstr(ctrl_desc)},"parameters":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["set_params","set_prompt","set_controlnet","apply_scan_to_art","toggle_compare","undo","redo","flatten","clear_mask","open_export"]},"params":{"type":"object"}}}}},' +
 		'{"type":"function","function":{"name":"inspect_result","description":"Inspect metadata and mean absolute pixel diff vs base and previous layer so you can verify your edit. Pass base or a staged layer ID (e.g. S1).","parameters":{"type":"object","properties":{"layer_id":{"type":"string"}}}}},' +
-		'{"type":"function","function":{"name":"ask_user","description":"Pause the session and ask the user a clarifying question with optional quick-reply choices.","parameters":{"type":"object","required":["question"],"properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"allow_free_text":{"type":"boolean"}}}}}' +
+		'{"type":"function","function":{"name":"ask_user","description":"Pause the session and ask the user a clarifying question with optional quick-reply choices.","parameters":{"type":"object","required":["question"],"properties":{"question":{"type":"string"},"options":{"type":"array","maxItems":8,"description":"Up to 8 quick-reply choices.","items":{"type":"string"}},"allow_free_text":{"type":"boolean"}}}}}' +
 		web_tail +
 		']'
+}
+
+fn resolve_agent_edit_dims_capped(w int, h int, arch_name string, max_side int) (int, int) {
+	stride := match arch_name.trim_space().to_lower() {
+		'sd35' { diffusion.arch_pixel_stride(.sd35) }
+		'flux', 'flux1', 'flux2', 'flux3_klein' { diffusion.arch_pixel_stride(.flux1) }
+		'qwen_image', 'qwen_image_21', 'qwen_image_v1' { diffusion.arch_pixel_stride(.qwen_image_21) }
+		'sd15' { diffusion.arch_pixel_stride(.sd15) }
+		'sdxl' { diffusion.arch_pixel_stride(.sdxl) }
+		else { diffusion.arch_pixel_stride(.sdxl) }
+	}
+	raw_cap := if max_side > 0 { max_side } else { 1536 }
+	cap := if raw_cap >= stride { (raw_cap / stride) * stride } else { stride }
+	mut tw := w
+	mut th := h
+	if tw > 0 && th > 0 {
+		longest := if tw >= th { tw } else { th }
+		if longest > cap {
+			scale := f64(cap) / f64(longest)
+			tw = int(math.round(f64(tw) * scale))
+			th = int(math.round(f64(th) * scale))
+			if tw > cap {
+				tw = cap
+			}
+			if th > cap {
+				th = cap
+			}
+		}
+	}
+	mut sw := diffusion.snap_dim_to_stride(tw, stride)
+	mut sh := diffusion.snap_dim_to_stride(th, stride)
+	if sw > cap {
+		sw = cap
+	}
+	if sh > cap {
+		sh = cap
+	}
+	return sw, sh
+}
+
+fn normalize_diffusion_model_key(name string) string {
+	low := name.trim_space().to_lower()
+	if low.ends_with('.safetensors') {
+		return low[..low.len - '.safetensors'.len]
+	}
+	return low
+}
+
+fn resolve_agent_diffusion_model(requested string, session_active string, eng &diffusion.DiffusionEngine) !(string, string) {
+	req_m := requested.trim_space()
+	sess_m := session_active.trim_space()
+	hs := eng.health_summary()
+	loaded_m := hs.active_model.trim_space()
+	models := eng.list_models()
+	mut avail := map[string]string{}
+	mut norm_avail := map[string]int{}
+	for i, m in models {
+		avail[m.name] = m.arch
+		norm_k := normalize_diffusion_model_key(m.name)
+		if norm_k.len > 0 && norm_k !in norm_avail {
+			norm_avail[norm_k] = i
+		}
+	}
+	if req_m.len > 0 {
+		if arch := avail[req_m] {
+			return req_m, arch
+		}
+		if idx := norm_avail[normalize_diffusion_model_key(req_m)] {
+			return models[idx].name, models[idx].arch
+		}
+		if loaded_m.len > 0 {
+			return error('requested model "${req_m}" is not loaded/available; currently loaded model is "${loaded_m}". Retry with model="${loaded_m}" or ask the user to switch models.')
+		}
+		return error('requested model "${req_m}" is not loaded/available and no diffusion model is currently loaded.')
+	}
+	if sess_m.len > 0 {
+		if arch := avail[sess_m] {
+			return sess_m, arch
+		}
+		if idx := norm_avail[normalize_diffusion_model_key(sess_m)] {
+			return models[idx].name, models[idx].arch
+		}
+	}
+	if loaded_m.len > 0 {
+		return loaded_m, if arch := avail[loaded_m] { arch } else { hs.active_arch }
+	}
+	if sess_m.len > 0 {
+		return error('session active model "${sess_m}" is not loaded/available and no diffusion model is currently loaded.')
+	}
+	return error('no diffusion model is currently loaded.')
+}
+
+fn resolve_agent_edit_steps_cfg(args_map map[string]json2.Any, defs ImagePresetDefaults) (int, f32, bool) {
+	mut was_clamped := false
+	mut steps := defs.steps
+	if v := args_map['steps'] {
+		if v !is json2.Null {
+			sv := v.int()
+			if json_any_is_num(v) && sv >= 1 && sv <= 100 { steps = sv } else { was_clamped = true }
+		}
+	}
+	mut cfg_sc := defs.cfg_scale
+	if v := args_map['cfg_scale'] {
+		if v !is json2.Null {
+			cv := f32(v.f64())
+			if json_any_is_num(v) && !math.is_nan(f64(cv)) && !math.is_inf(f64(cv), 0) && cv >= 0.0 && cv <= 30.0 { cfg_sc = cv } else { was_clamped = true }
+		}
+	}
+	if defs.is_distilled {
+		max_distilled_steps := if defs.steps <= 8 { 12 } else { defs.steps }
+		if steps > max_distilled_steps {
+			steps = max_distilled_steps
+			was_clamped = true
+		}
+		max_distilled_cfg := if defs.cfg_scale <= 2.5 { f32(3.5) } else { f32(defs.cfg_scale + 1.5) }
+		if cfg_sc > max_distilled_cfg {
+			cfg_sc = max_distilled_cfg
+			was_clamped = true
+		}
+	}
+	return steps, cfg_sc, was_clamped
 }

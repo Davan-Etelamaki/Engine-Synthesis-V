@@ -132,13 +132,15 @@ fn test_apply_inpaint_fill_modes() {
 	assert blurred.pixels[0] == 20
 	assert blurred.pixels[(16 * w + 16) * 3] < 220
 
+	// .latent_noise uses a deterministic smooth fill before VAE.encode (no pixel-space Gaussian noise).
 	noisy1 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 42) or { panic(err) }
 	noisy2 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 42) or { panic(err) }
 	noisy3 := apply_inpaint_fill(&init_img, &mask, .latent_noise, 99) or { panic(err) }
 	assert noisy1.pixels == noisy2.pixels
-	assert noisy1.pixels != noisy3.pixels
+	assert noisy1.pixels == noisy3.pixels
+	assert noisy1.pixels == blurred.pixels
 	assert noisy1.pixels[0] == 20
-	assert noisy1.pixels[(16 * w + 16) * 3] != 240
+	assert noisy1.pixels[(16 * w + 16) * 3] < 220
 	// Dim mismatch rejected cleanly by apply_inpaint_fill.
 	small_mask := make_rect_mask(16, 16, 4, 4, 8, 8)
 	if _ := apply_inpaint_fill(&init_img, &small_mask, .fill_blur, 7) {

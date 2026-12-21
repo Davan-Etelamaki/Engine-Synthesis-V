@@ -557,7 +557,7 @@ int32_t es_img_blur_sharpen_rgba_u8(
         ctx.weights = weights;
         ctx.is_unsharp = (mode == 3);
         ctx.amount = amount;
-        ctx.thresh_u8 = (threshold <= 1.0f && threshold >= 0.0f) ? (threshold * 255.0f) : fmaxf(threshold, 0.0f);
+        ctx.thresh_u8 = (threshold > 0.0f && threshold < 1.0f) ? (threshold * 255.0f) : fmaxf(threshold, 0.0f);
         es_img_parallel_rows(h, gauss_rgba_h_worker, &ctx);
         es_img_parallel_rows(h, gauss_rgba_v_worker, &ctx);
         free(tmp);
@@ -583,7 +583,7 @@ int32_t es_img_blur_sharpen_rgba_u8(
         ctx.h = h;
         ctx.k_rad = clamp_i32((int32_t)ceilf(radius), 1, 16);
         float sigma_s = fmaxf(radius, 0.5f);
-        float sigma_r = (threshold <= 0.0f) ? 25.0f : ((threshold <= 1.0f) ? (threshold * 255.0f) : threshold);
+        float sigma_r = (threshold <= 0.0f) ? 25.0f : ((threshold > 0.0f && threshold < 1.0f) ? (threshold * 255.0f) : threshold);
         ctx.inv2s_s = 0.5f / (sigma_s * sigma_s);
         ctx.inv2s_r = 0.5f / (sigma_r * sigma_r);
         ctx.dx = 0.0f; ctx.dy = 0.0f;
@@ -854,7 +854,7 @@ static void warp_worker(int tid, int nt, const void* vctx) {
                     int32_t kind = (int32_t)rintf(s[0]);
                     float cx = s[1], cy = s[2], dx = s[3], dy = s[4];
                     float rad = fmaxf(s[5], 1.0f);
-                    float str = clamp01(s[6]);
+                    float str = fminf(fmaxf(s[6], -2.0f), 2.0f);
                     float rx = sx - cx, ry = sy - cy;
                     float d2 = rx * rx + ry * ry;
                     if (d2 < rad * rad) {

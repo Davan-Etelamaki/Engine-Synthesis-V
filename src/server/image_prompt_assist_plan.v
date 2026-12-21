@@ -983,7 +983,7 @@ fn normalize_plan_edit(input PlanEditRawInput, ctx PromptAssistModelContext) Pla
 		'fill_blur', 'fill', 'blur' { 'fill_blur' }
 		'latent_noise', 'noise' { 'latent_noise' }
 		else {
-			if invert_mask { 'latent_noise' } else { 'original' }
+			if invert_mask { 'fill_blur' } else { 'original' }
 		}
 	}
 	total_area := compute_total_region_area(regions)

@@ -230,6 +230,19 @@ fn (mut s ImageAgentSession) clear_stale_masks_on_dim_change(new_w int, new_h in
 	}
 }
 
+fn json_any_is_num(v json2.Any) bool {
+	return v !is string && v !is bool && v !is json2.Null && v !is map[string]json2.Any && v !is []json2.Any
+}
+
+fn parse_unit_region_coord(args_map map[string]json2.Any, key string, fallback f64) !f64 {
+	v := args_map[key] or { return fallback }
+	if v is json2.Null { return fallback }
+	if !json_any_is_num(v) { return error('non_numeric') }
+	val := v.f64()
+	if math.is_nan(val) || math.is_inf(val, 0) || val < 0.0 || val > 1.0 { return error('out_of_range') }
+	return val
+}
+
 fn clamp_unit_f64(v f64, fallback f64) f64 {
 	if math.is_nan(v) || math.is_inf(v, 0) {
 		return fallback
@@ -288,7 +301,11 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 			for st in s.staged {
 				rows << '{"layer_id":${jstr(st.layer_id)},"parent_id":${jstr(st.parent_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"width":${st.width},"height":${st.height},"committed":${st.committed}}'
 			}
-			res := '{"ok":true,"base_width":${s.base_width},"base_height":${s.base_height},"has_mask":${s.mask_b64.len > 0},"has_selection":${s.selection_b64.len > 0},"active_model":${jstr(s.active_model)},"staged_layers":[${rows.join(',')}],"client_layers_summary":${jstr(s.client_layers_sum)}}'
+			res := '{"ok":true,"base_width":${s.base_width},"base_height":${s.base_height},"has_mask":${s.mask_b64.len > 0},"has_selection":${s.selection_b64.len > 0},"active_model":${jstr(s.active_model)},"staged_layers":[${rows.join(',')}],"client_layers":${if s.client_layers_json.len > 0 {
+				s.client_layers_json
+			} else {
+				'[]'
+			}},"client_layers_summary":${jstr(s.client_layers_sum)}}'
 			staged_len := s.staged.len
 			s.mu.unlock()
 			return ImageAgentToolOutcome{
@@ -349,10 +366,10 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 					summary:     'No image available to analyze'
 				}
 			}
-			x1 := clamp_unit_f64(if v := args_map['x1'] { v.f64() } else { 0.0 }, 0.0)
-			y1 := clamp_unit_f64(if v := args_map['y1'] { v.f64() } else { 0.0 }, 0.0)
-			x2 := clamp_unit_f64(if v := args_map['x2'] { v.f64() } else { 1.0 }, 1.0)
-			y2 := clamp_unit_f64(if v := args_map['y2'] { v.f64() } else { 1.0 }, 1.0)
+			x1 := parse_unit_region_coord(args_map, 'x1', 0.0) or { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_region', result_json: '{"ok":false,"error_code":"invalid_region"}', summary: 'Invalid region coord x1' } }
+			y1 := parse_unit_region_coord(args_map, 'y1', 0.0) or { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_region', result_json: '{"ok":false,"error_code":"invalid_region"}', summary: 'Invalid region coord y1' } }
+			x2 := parse_unit_region_coord(args_map, 'x2', 1.0) or { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_region', result_json: '{"ok":false,"error_code":"invalid_region"}', summary: 'Invalid region coord x2' } }
+			y2 := parse_unit_region_coord(args_map, 'y2', 1.0) or { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_region', result_json: '{"ok":false,"error_code":"invalid_region"}', summary: 'Invalid region coord y2' } }
 			px0 := int(math.floor(math.min(x1, x2) * f64(w)))
 			py0 := int(math.floor(math.min(y1, y2) * f64(h)))
 			px1 := int(math.min(f64(w), math.max(f64(px0 + 1), math.ceil(math.max(x1, x2) * f64(w)))))
@@ -861,8 +878,15 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 			summary:     'Invalid preprocessor: none'
 		}
 	}
+	defaults_pp := diffusion.PreprocParams{}
 	params := diffusion.PreprocParams{
-		invert: if v := args_map['invert'] { v.bool() } else { false }
+		invert:        if v := args_map['invert'] { v.bool() } else { false }
+		dilate_radius: if v := args_map['dilate_radius'] { if json_any_is_num(v) && v.int() >= 0 { v.int() } else { defaults_pp.dilate_radius } } else { defaults_pp.dilate_radius }
+		threshold:     if v := args_map['threshold'] { if json_any_is_num(v) && v.int() >= 0 && v.int() <= 255 { u8(v.int()) } else { defaults_pp.threshold } } else { defaults_pp.threshold }
+		low_thresh:    if v := args_map['low_thresh'] { if json_any_is_num(v) && !math.is_nan(v.f64()) && !math.is_inf(v.f64(), 0) { f32(v.f64()) } else { defaults_pp.low_thresh } } else { defaults_pp.low_thresh }
+		high_thresh:   if v := args_map['high_thresh'] { if json_any_is_num(v) && !math.is_nan(v.f64()) && !math.is_inf(v.f64(), 0) { f32(v.f64()) } else { defaults_pp.high_thresh } } else { defaults_pp.high_thresh }
+		gain:          if v := args_map['gain'] { if json_any_is_num(v) && !math.is_nan(v.f64()) && !math.is_inf(v.f64(), 0) && v.f64() > 0.0 { f32(v.f64()) } else { defaults_pp.gain } } else { defaults_pp.gain }
+		blur_radius:   if v := args_map['blur_radius'] { if json_any_is_num(v) && v.int() >= 0 { v.int() } else { defaults_pp.blur_radius } } else { defaults_pp.blur_radius }
 	}
 	mut st := unsafe { global_image_state }
 	st.mu.@lock()
@@ -960,96 +984,6 @@ fn sanitize_agent_error_detail(raw string, fallback string) string {
 	return if cleaned.len > 0 { cleaned } else { fallback }
 }
 
-fn resolve_agent_edit_dims_capped(w int, h int, arch_name string, max_side int) (int, int) {
-	stride := match arch_name.trim_space().to_lower() {
-		'sd35' { diffusion.arch_pixel_stride(.sd35) }
-		'flux', 'flux1', 'flux2', 'flux3_klein' { diffusion.arch_pixel_stride(.flux1) }
-		'qwen_image', 'qwen_image_21', 'qwen_image_v1' { diffusion.arch_pixel_stride(.qwen_image_21) }
-		'sd15' { diffusion.arch_pixel_stride(.sd15) }
-		'sdxl' { diffusion.arch_pixel_stride(.sdxl) }
-		else { diffusion.arch_pixel_stride(.sdxl) }
-	}
-	raw_cap := if max_side > 0 { max_side } else { 1536 }
-	cap := if raw_cap >= stride { (raw_cap / stride) * stride } else { stride }
-	mut tw := w
-	mut th := h
-	if tw > 0 && th > 0 {
-		longest := if tw >= th { tw } else { th }
-		if longest > cap {
-			scale := f64(cap) / f64(longest)
-			tw = int(math.round(f64(tw) * scale))
-			th = int(math.round(f64(th) * scale))
-			if tw > cap {
-				tw = cap
-			}
-			if th > cap {
-				th = cap
-			}
-		}
-	}
-	mut sw := diffusion.snap_dim_to_stride(tw, stride)
-	mut sh := diffusion.snap_dim_to_stride(th, stride)
-	if sw > cap {
-		sw = cap
-	}
-	if sh > cap {
-		sh = cap
-	}
-	return sw, sh
-}
-
-fn normalize_diffusion_model_key(name string) string {
-	low := name.trim_space().to_lower()
-	if low.ends_with('.safetensors') {
-		return low[..low.len - '.safetensors'.len]
-	}
-	return low
-}
-
-fn resolve_agent_diffusion_model(requested string, session_active string, eng &diffusion.DiffusionEngine) !(string, string) {
-	req_m := requested.trim_space()
-	sess_m := session_active.trim_space()
-	hs := eng.health_summary()
-	loaded_m := hs.active_model.trim_space()
-	models := eng.list_models()
-	mut avail := map[string]string{}
-	mut norm_avail := map[string]int{}
-	for i, m in models {
-		avail[m.name] = m.arch
-		norm_k := normalize_diffusion_model_key(m.name)
-		if norm_k.len > 0 && norm_k !in norm_avail {
-			norm_avail[norm_k] = i
-		}
-	}
-	if req_m.len > 0 {
-		if arch := avail[req_m] {
-			return req_m, arch
-		}
-		if idx := norm_avail[normalize_diffusion_model_key(req_m)] {
-			return models[idx].name, models[idx].arch
-		}
-		if loaded_m.len > 0 {
-			return error('requested model "${req_m}" is not loaded/available; currently loaded model is "${loaded_m}". Retry with model="${loaded_m}" or ask the user to switch models.')
-		}
-		return error('requested model "${req_m}" is not loaded/available and no diffusion model is currently loaded.')
-	}
-	if sess_m.len > 0 {
-		if arch := avail[sess_m] {
-			return sess_m, arch
-		}
-		if idx := norm_avail[normalize_diffusion_model_key(sess_m)] {
-			return models[idx].name, models[idx].arch
-		}
-	}
-	if loaded_m.len > 0 {
-		return loaded_m, if arch := avail[loaded_m] { arch } else { hs.active_arch }
-	}
-	if sess_m.len > 0 {
-		return error('session active model "${sess_m}" is not loaded/available and no diffusion model is currently loaded.')
-	}
-	return error('no diffusion model is currently loaded.')
-}
-
 fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.Any, entry_epoch i64) ImageAgentToolOutcome {
 	s.mu.@lock()
 	if agent_grounding_required(s) {
@@ -1125,16 +1059,17 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
 	defs := recommended_image_defaults(model_name, arch_hint)
 	edit_w, edit_h := resolve_agent_edit_dims_capped(w, h, arch_hint, defs.max_recommended_px)
-	steps, cfg_sc, params_clamped := resolve_agent_edit_steps_cfg(args_map, defs)
-	strength := if v := args_map['strength'] {
-		sv := f32(v.f64())
-		if !math.is_nan(f64(sv)) && !math.is_inf(f64(sv), 0) && sv > 0.0 && sv <= 1.0 {
-			sv
-		} else {
-			f32(0.70)
+	steps, cfg_sc, mut params_clamped := resolve_agent_edit_steps_cfg(args_map, defs)
+	mut strength := f32(0.70)
+	if v := args_map['strength'] {
+		if v !is json2.Null {
+			sv := f32(v.f64())
+			if json_any_is_num(v) && !math.is_nan(f64(sv)) && !math.is_inf(f64(sv), 0) && sv > 0.0 && sv <= 1.0 {
+				strength = sv
+			} else {
+				params_clamped = true
+			}
 		}
-	} else {
-		f32(0.70)
 	}
 	seed := if v := args_map['seed'] { v.i64() } else { i64(-1) }
 	neg := if v := args_map['negative_prompt'] { v.str() } else { '' }
@@ -1237,37 +1172,6 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 }
 
-fn resolve_agent_edit_steps_cfg(args_map map[string]json2.Any, defs ImagePresetDefaults) (int, f32, bool) {
-	mut was_clamped := false
-	mut steps := defs.steps
-	if v := args_map['steps'] {
-		sv := v.int()
-		if sv >= 1 && sv <= 100 {
-			steps = sv
-		}
-	}
-	mut cfg_sc := defs.cfg_scale
-	if v := args_map['cfg_scale'] {
-		cv := f32(v.f64())
-		if !math.is_nan(f64(cv)) && !math.is_inf(f64(cv), 0) && cv >= 0.0 && cv <= 30.0 {
-			cfg_sc = cv
-		}
-	}
-	if defs.is_distilled {
-		max_distilled_steps := if defs.steps <= 8 { 12 } else { defs.steps }
-		if steps > max_distilled_steps {
-			steps = max_distilled_steps
-			was_clamped = true
-		}
-		max_distilled_cfg := if defs.cfg_scale <= 2.5 { f32(3.5) } else { f32(defs.cfg_scale + 1.5) }
-		if cfg_sc > max_distilled_cfg {
-			cfg_sc = max_distilled_cfg
-			was_clamped = true
-		}
-	}
-	return steps, cfg_sc, was_clamped
-}
-
 fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.Any) ImageAgentToolOutcome {
 	s.mu.@lock()
 	_, rgba, w, h, parent_id := s.current_working_image()
@@ -1280,7 +1184,9 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'No image available'
 		}
 	}
-	scale := if v := args_map['scale'] { f32(v.f64()) } else { f32(1.5) }
+	scale := if v := args_map['scale'] {
+		if v is json2.Null { f32(1.5) } else if !json_any_is_num(v) { f32(-1.0) } else { f32(v.f64()) }
+	} else { f32(1.5) }
 	if math.is_nan(f64(scale)) || math.is_inf(f64(scale), 0) || scale <= 0.0 || scale > 4.0 {
 		return ImageAgentToolOutcome{
 			ok:          false
@@ -1300,13 +1206,23 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'Upscale target dims out of bounds'
 		}
 	}
-	resampler := (if v := args_map['resampler'] { v.str() } else { 'lanczos3' }).trim_space().to_lower()
+	raw_resampler := if v := args_map['resampler'] {
+		if v is json2.Null { 'lanczos3' } else { v.str().trim_space().to_lower() }
+	} else { 'lanczos3' }
+	resampler := if raw_resampler.len == 0 { 'lanczos3' } else { raw_resampler }
 	if resampler != 'lanczos3' && resampler != 'bicubic' {
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'invalid_resampler'
 			result_json: '{"ok":false,"error_code":"invalid_resampler"}'
 			summary:     'Unsupported resampler'
+		}
+	}
+	mut grain_seed := u64(42)
+	if gs := args_map['grain_seed'] {
+		if gs !is json2.Null {
+			if !json_any_is_num(gs) || gs.i64() < 0 { return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_grain_seed', result_json: '{"ok":false,"error_code":"invalid_grain_seed"}', summary: 'Invalid grain_seed' } }
+			grain_seed = u64(gs.i64())
 		}
 	}
 	mut cur := diffusion.DecodedPixels{
@@ -1352,82 +1268,53 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 		}
 	}
 	if sh := args_map['sharpen_amount'] {
-		amt := f32(sh.f64())
-		if math.is_nan(f64(amt)) || math.is_inf(f64(amt), 0) || amt < 0.0 || amt > 4.0 {
-			return ImageAgentToolOutcome{
-				ok:          false
-				error_code:  'invalid_sharpen_amount'
-				result_json: '{"ok":false,"error_code":"invalid_sharpen_amount"}'
-				summary:     'Invalid sharpen_amount'
+		if sh !is json2.Null {
+			amt := if json_any_is_num(sh) { f32(sh.f64()) } else { f32(-1.0) }
+			if math.is_nan(f64(amt)) || math.is_inf(f64(amt), 0) || amt < 0.0 || amt > 4.0 {
+				return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_sharpen_amount', result_json: '{"ok":false,"error_code":"invalid_sharpen_amount"}', summary: 'Invalid sharpen_amount' }
 			}
-		}
-		if amt > 0.0 {
-			cur = diffusion.apply_unsharp_mask(&cur, amt, 1, 0) or {
-				detail := sanitize_agent_error_detail(err.msg(), 'sharpen_failed')
-				return ImageAgentToolOutcome{
-					ok:          false
-					error_code:  'sharpen_failed'
-					result_json: '{"ok":false,"error_code":"sharpen_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
-					summary:     'Unsharp mask failed: ${detail}'
+			if amt > 0.0 {
+				cur = diffusion.apply_unsharp_mask(&cur, amt, 1, 0) or {
+					detail := sanitize_agent_error_detail(err.msg(), 'sharpen_failed')
+					return ImageAgentToolOutcome{ ok: false, error_code: 'sharpen_failed', result_json: '{"ok":false,"error_code":"sharpen_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}', summary: 'Unsharp mask failed: ${detail}' }
 				}
 			}
 		}
 	}
 	if ca := args_map['cas_amount'] {
-		amt := f32(ca.f64())
-		if math.is_nan(f64(amt)) || math.is_inf(f64(amt), 0) || amt < 0.0 || amt > 1.0 {
-			return ImageAgentToolOutcome{
-				ok:          false
-				error_code:  'invalid_cas_amount'
-				result_json: '{"ok":false,"error_code":"invalid_cas_amount"}'
-				summary:     'Invalid cas_amount'
+		if ca !is json2.Null {
+			amt := if json_any_is_num(ca) { f32(ca.f64()) } else { f32(-1.0) }
+			if math.is_nan(f64(amt)) || math.is_inf(f64(amt), 0) || amt < 0.0 || amt > 1.0 {
+				return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_cas_amount', result_json: '{"ok":false,"error_code":"invalid_cas_amount"}', summary: 'Invalid cas_amount' }
 			}
-		}
-		if amt > 0.0 {
-			cur = diffusion.apply_cas_sharpen(&cur, amt) or {
-				detail := sanitize_agent_error_detail(err.msg(), 'cas_sharpen_failed')
-				return ImageAgentToolOutcome{
-					ok:          false
-					error_code:  'cas_sharpen_failed'
-					result_json: '{"ok":false,"error_code":"cas_sharpen_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
-					summary:     'CAS sharpen failed: ${detail}'
+			if amt > 0.0 {
+				cur = diffusion.apply_cas_sharpen(&cur, amt) or {
+					detail := sanitize_agent_error_detail(err.msg(), 'cas_sharpen_failed')
+					return ImageAgentToolOutcome{ ok: false, error_code: 'cas_sharpen_failed', result_json: '{"ok":false,"error_code":"cas_sharpen_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}', summary: 'CAS sharpen failed: ${detail}' }
 				}
 			}
 		}
 	}
 	if gi := args_map['grain_intensity'] {
-		intensity := f32(gi.f64())
-		if math.is_nan(f64(intensity)) || math.is_inf(f64(intensity), 0) || intensity < 0.0
-			|| intensity > 1.0 {
-			return ImageAgentToolOutcome{
-				ok:          false
-				error_code:  'invalid_grain_intensity'
-				result_json: '{"ok":false,"error_code":"invalid_grain_intensity"}'
-				summary:     'Invalid grain_intensity'
+		if gi !is json2.Null {
+			intensity := if json_any_is_num(gi) { f32(gi.f64()) } else { f32(-1.0) }
+			if math.is_nan(f64(intensity)) || math.is_inf(f64(intensity), 0) || intensity < 0.0 || intensity > 1.0 {
+				return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_grain_intensity', result_json: '{"ok":false,"error_code":"invalid_grain_intensity"}', summary: 'Invalid grain_intensity' }
 			}
-		}
-		if intensity > 0.0 {
-			mut sat_mix := f32(0.5)
-			if sm := args_map['grain_saturation_mix'] {
-				sv := f32(sm.f64())
-				if math.is_nan(f64(sv)) || math.is_inf(f64(sv), 0) || sv < 0.0 || sv > 1.0 {
-					return ImageAgentToolOutcome{
-						ok:          false
-						error_code:  'invalid_grain_saturation_mix'
-						result_json: '{"ok":false,"error_code":"invalid_grain_saturation_mix"}'
-						summary:     'Invalid grain_saturation_mix'
+			if intensity > 0.0 {
+				mut sat_mix := f32(0.5)
+				if sm := args_map['grain_saturation_mix'] {
+					if sm !is json2.Null {
+						sv := if json_any_is_num(sm) { f32(sm.f64()) } else { f32(-1.0) }
+						if math.is_nan(f64(sv)) || math.is_inf(f64(sv), 0) || sv < 0.0 || sv > 1.0 {
+							return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_grain_saturation_mix', result_json: '{"ok":false,"error_code":"invalid_grain_saturation_mix"}', summary: 'Invalid grain_saturation_mix' }
+						}
+						sat_mix = sv
 					}
 				}
-				sat_mix = sv
-			}
-			grain_seed := if gs := args_map['grain_seed'] { u64(gs.i64()) } else { u64(42) }
-			cur = diffusion.apply_film_grain(&cur, intensity, sat_mix, grain_seed) or {
-				detail := sanitize_agent_error_detail(err.msg(), 'film_grain_failed')
-				return ImageAgentToolOutcome{
-					ok:          false
-					error_code:  'film_grain_failed'
-					result_json: '{"ok":false,"error_code":"film_grain_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
-					summary:     'Film grain failed: ${detail}'
+				cur = diffusion.apply_film_grain(&cur, intensity, sat_mix, grain_seed) or {
+					detail := sanitize_agent_error_detail(err.msg(), 'film_grain_failed')
+					return ImageAgentToolOutcome{ ok: false, error_code: 'film_grain_failed', result_json: '{"ok":false,"error_code":"film_grain_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}', summary: 'Film grain failed: ${detail}' }
 				}
 			}
 		}

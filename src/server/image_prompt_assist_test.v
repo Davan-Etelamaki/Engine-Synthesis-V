@@ -849,14 +849,14 @@ fn test_prompt_assist_enums_promax_manual_mask_and_bounds() {
 		}).as_map()
 		assert (mp['inpaint_fill'] or { panic('missing') }).str() == want
 	}
-	// Unknown/latent_nothing defaults to latent_noise when invert_mask=true (auto-mask).
+	// Unknown/latent_nothing defaults to fill_blur when invert_mask=true (auto-mask).
 	inv_out := format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"inpaint","prompt":"bg","regions":[{"label":"fg","x1":0.2,"y1":0.2,"x2":0.6,"y2":0.8}],"mask_params":{"invert_mask":true,"inpaint_fill":"latent_nothing"}}',
 		'fg', '', base_ctx, PromptAssistReviewCtx{})
 	inv_mp := ((json2.decode[json2.Any](inv_out) or { panic(err) }).as_map()['mask_params'] or {
 		panic('missing')
 	}).as_map()
-	assert (inv_mp['inpaint_fill'] or { panic('missing') }).str() == 'latent_noise'
+	assert (inv_mp['inpaint_fill'] or { panic('missing') }).str() == 'fill_blur'
 
 	// guidance_mode canonical normalization.
 	assert normalize_prompt_assist_guidance_mode('standard') == 'cfg'

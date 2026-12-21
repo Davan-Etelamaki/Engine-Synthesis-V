@@ -408,6 +408,9 @@ fn test_image_ops_canonical_schema_totality_and_bijection() {
 					points: [f32(0.05), 0.0, 0.95, 0.0, 1.0, 1.0, 0.0, 1.0]
 				}
 			}
+			'comp.freq_color_lock', 'comp.pyramid_blend', 'comp.gradient_clone' {
+				diffusion.ImageOpItem{ op: spec.op, mask_b: rgba }
+			}
 			'draw.stroke', 'draw.clone', 'draw.heal', 'draw.dodge_burn' {
 				diffusion.ImageOpItem{ op: spec.op, points: [f32(0.25), 0.25, 0.5, 0.5] }
 			}
@@ -415,8 +418,13 @@ fn test_image_ops_canonical_schema_totality_and_bijection() {
 				diffusion.ImageOpItem{ op: spec.op }
 			}
 		}
+		batch_mask := if spec.op in ['comp.refine_mask', 'comp.pyramid_blend', 'comp.gradient_clone'] {
+			[]u8{len: w * h, init: 255}
+		} else {
+			[]u8{}
+		}
 		res := diffusion.execute_image_ops_batch(diffusion.ImageOpBatchRequest{
-			rgba: rgba, width: w, height: h, ops: [item]
+			rgba: rgba, width: w, height: h, selection: batch_mask, ops: [item]
 		})
 		assert !res.error_reason.to_lower().contains('unknown'), '${spec.op} rejected as unknown: ${res.error_reason}'
 		assert res.ok, '${spec.op} failed in execute_image_ops_batch: ${res.error_reason}'
@@ -612,4 +620,111 @@ fn test_depth_map_to_subject_mask_adaptive_threshold() {
 	m_bright := depth_map_to_subject_mask(bright_bg, 1, w, h)
 	assert m_bright[4 * w + 4] == 255
 	assert m_bright[0] == 0
+}
+
+fn test_image_ops_params_args_precedence_rgb_and_color4() {
+	// 1. 3-digit hex expands each nibble cleanly; invalid 3-digit hex fails closed.
+	c_white := parse_color4_any(json2.decode[json2.Any]('"#fff"') or { panic(err) },
+		[f32(0), 0, 0, 0]!) or { panic(err) }
+	assert c_white[0] == 255.0 && c_white[1] == 255.0 && c_white[2] == 255.0 && c_white[3] == 255.0
+	c_mag := parse_color4_any(json2.decode[json2.Any]('"#f0a"') or { panic(err) },
+		[f32(0), 0, 0, 0]!) or { panic(err) }
+	assert c_mag[0] == 255.0 && c_mag[1] == 0.0 && c_mag[2] == 170.0 && c_mag[3] == 255.0
+	if _ := parse_color4_any(json2.decode[json2.Any]('"#f0z"') or { panic(err) }, [f32(0), 0, 0, 0]!) {
+		assert false, 'invalid 3-digit hex must fail'
+	}
+
+	// 2. Normalized float [r,g,b] array auto-scales to 0..255; integer [0,0,0]/[1,0,0] stay unscaled.
+	c_norm := parse_color4_any(json2.decode[json2.Any]('[0.5, 0.0, 1.0]') or { panic(err) },
+		[f32(0), 0, 0, 255]!) or { panic(err) }
+	assert math.abs(f64(c_norm[0]) - 127.5) < 1e-3 && c_norm[1] == 0.0 && c_norm[2] == 255.0 && c_norm[3] == 255.0
+	c_int := parse_color4_any(json2.decode[json2.Any]('[1, 0, 0]') or { panic(err) },
+		[f32(0), 0, 0, 255]!) or { panic(err) }
+	assert c_int[0] == 1.0 && c_int[1] == 0.0 && c_int[2] == 0.0 && c_int[3] == 255.0
+
+	// 3. parse_image_op_item reads color, color2, points, invert, contiguous with params > args > top-level.
+	raw_p := json2.decode[json2.Any]('{"op":"sel.color_range","color":"#000000","invert":false,"contiguous":true,"params":{"color":"#ff2040","color2":"#0f0","points":[0.1,0.2,0.3,0.4],"invert":true,"contiguous":false},"args":{"color":"#00ff00","invert":false}}') or {
+		panic(err)
+	}
+	it_p := parse_image_op_item(raw_p, 64, 64) or { panic(err) }
+	assert it_p.color[0] == 255.0 && it_p.color[1] == 32.0 && it_p.color[2] == 64.0 && it_p.color[3] == 255.0
+	assert it_p.color2[0] == 0.0 && it_p.color2[1] == 255.0 && it_p.color2[2] == 0.0 && it_p.color2[3] == 255.0
+	assert it_p.points.len == 4 && it_p.points[0] == f32(0.1) && it_p.points[3] == f32(0.4)
+	assert it_p.invert == true
+	assert it_p.contiguous == false
+
+	// 4. args beats top-level when params omits the field.
+	raw_a := json2.decode[json2.Any]('{"op":"sel.color_range","color":"#000000","args":{"color":[12,34,56],"invert":true}}') or {
+		panic(err)
+	}
+	it_a := parse_image_op_item(raw_a, 64, 64) or { panic(err) }
+	assert it_a.color[0] == 12.0 && it_a.color[1] == 34.0 && it_a.color[2] == 56.0 && it_a.color[3] == 255.0
+	assert it_a.invert == true
+
+	// 5. r/g/b (and optional a) numeric keys in params/args/top-level populate color when color is absent.
+	raw_rgb := json2.decode[json2.Any]('{"op":"sel.color_range","params":{"r":180,"g":70,"b":90,"tolerance":0.15}}') or {
+		panic(err)
+	}
+	it_rgb := parse_image_op_item(raw_rgb, 64, 64) or { panic(err) }
+	assert it_rgb.color[0] == 180.0 && it_rgb.color[1] == 70.0 && it_rgb.color[2] == 90.0 && it_rgb.color[3] == 255.0
+	assert it_rgb.params['tolerance'] == 0.15
+
+	raw_rgba := json2.decode[json2.Any]('{"op":"sel.color_range","args":{"r":10,"g":20,"b":30,"a":128}}') or {
+		panic(err)
+	}
+	it_rgba := parse_image_op_item(raw_rgba, 64, 64) or { panic(err) }
+	assert it_rgba.color[0] == 10.0 && it_rgba.color[1] == 20.0 && it_rgba.color[2] == 30.0 && it_rgba.color[3] == 128.0
+}
+
+fn test_image_ops_mode_and_extended_fields_precedence() {
+	// 1. mode inside params and args is preserved (not silently dropped).
+	raw_sel := json2.decode[json2.Any]('{"op":"sel.bool","params":{"mode":"union"}}') or {
+		panic(err)
+	}
+	it_sel := parse_image_op_item(raw_sel, 64, 64) or { panic(err) }
+	assert it_sel.mode == 'union', 'expected mode=union, got ${it_sel.mode}'
+
+	raw_flip := json2.decode[json2.Any]('{"op":"xform.basic","args":{"mode":"horizontal"}}') or {
+		panic(err)
+	}
+	it_flip := parse_image_op_item(raw_flip, 64, 64) or { panic(err) }
+	assert it_flip.mode == 'horizontal', 'expected mode=horizontal, got ${it_flip.mode}'
+
+	// 2. Extended fields (mode, strokes, stops, curve_r/g/b, use_selection) obey params > args > top-level.
+	raw_p := json2.decode[json2.Any]('{"op":"tone.curves","mode":"top","strokes":[1,1],"stops":[0.9],"curve_r":[0.1,0.1],"curve_g":[0.2,0.2],"curve_b":[0.3,0.3],"use_selection":true,"args":{"mode":"args","strokes":[2,2],"stops":[0.5],"curve_r":[0.4,0.4],"curve_g":[0.5,0.5],"curve_b":[0.6,0.6],"use_selection":true},"params":{"mode":"params","strokes":[0.1,0.2,0.3,0.4],"stops":[0.0,0.5,1.0],"curve_r":[0.0,0.25,1.0,1.0],"curve_g":[0.0,0.5,1.0,1.0],"curve_b":[0.0,0.75,1.0,1.0],"use_selection":false}}') or {
+		panic(err)
+	}
+	it_p := parse_image_op_item(raw_p, 64, 64) or { panic(err) }
+	assert it_p.mode == 'params'
+	assert it_p.strokes == [f32(0.1), 0.2, 0.3, 0.4]
+	assert it_p.stops == [f32(0.0), 0.5, 1.0]
+	assert it_p.curve_r == [f32(0.0), 0.25, 1.0, 1.0]
+	assert it_p.curve_g == [f32(0.0), 0.5, 1.0, 1.0]
+	assert it_p.curve_b == [f32(0.0), 0.75, 1.0, 1.0]
+	assert it_p.use_selection == false
+
+	raw_a := json2.decode[json2.Any]('{"op":"tone.curves","mode":"top","strokes":[1,1],"stops":[0.9],"curve_r":[0.1,0.1],"curve_g":[0.2,0.2],"curve_b":[0.3,0.3],"use_selection":true,"args":{"mode":"args","strokes":[0.2,0.4],"stops":[0.25,0.75],"curve_r":[0.0,0.3],"curve_g":[0.0,0.6],"curve_b":[0.0,0.9],"use_selection":false}}') or {
+		panic(err)
+	}
+	it_a := parse_image_op_item(raw_a, 64, 64) or { panic(err) }
+	assert it_a.mode == 'args'
+	assert it_a.strokes == [f32(0.2), 0.4]
+	assert it_a.stops == [f32(0.25), 0.75]
+	assert it_a.curve_r == [f32(0.0), 0.3]
+	assert it_a.curve_g == [f32(0.0), 0.6]
+	assert it_a.curve_b == [f32(0.0), 0.9]
+	assert it_a.use_selection == false
+
+	// 3. Top-level fallback still works when neither params nor args provides the field.
+	raw_t := json2.decode[json2.Any]('{"op":"tone.curves","mode":"top","strokes":[0.5,0.6],"stops":[0.2],"curve_r":[0.1,0.9],"curve_g":[0.2,0.8],"curve_b":[0.3,0.7],"use_selection":false}') or {
+		panic(err)
+	}
+	it_t := parse_image_op_item(raw_t, 64, 64) or { panic(err) }
+	assert it_t.mode == 'top'
+	assert it_t.strokes == [f32(0.5), 0.6]
+	assert it_t.stops == [f32(0.2)]
+	assert it_t.curve_r == [f32(0.1), 0.9]
+	assert it_t.curve_g == [f32(0.2), 0.8]
+	assert it_t.curve_b == [f32(0.3), 0.7]
+	assert it_t.use_selection == false
 }

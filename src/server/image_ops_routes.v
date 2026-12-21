@@ -102,6 +102,12 @@ fn parse_color4_any(any json2.Any, fallback [4]f32) ![4]f32 {
 	}
 	if any is string {
 		s := any.str().trim_space().trim_left('#')
+		if s.len == 3 {
+			rn := parse_hex_nibble(s[0]) or { return error('invalid hex color: ${any.str()}') }
+			gn := parse_hex_nibble(s[1]) or { return error('invalid hex color: ${any.str()}') }
+			bn := parse_hex_nibble(s[2]) or { return error('invalid hex color: ${any.str()}') }
+			return [f32((rn << 4) | rn), f32((gn << 4) | gn), f32((bn << 4) | bn), f32(255)]!
+		}
 		if s.len == 6 || s.len == 8 {
 			r := parse_hex_byte(s[0], s[1]) or { return error('invalid hex color: ${any.str()}') }
 			g := parse_hex_byte(s[2], s[3]) or { return error('invalid hex color: ${any.str()}') }
@@ -120,6 +126,9 @@ fn parse_color4_any(any json2.Any, fallback [4]f32) ![4]f32 {
 		if arr.len < 3 {
 			return error('color array requires at least 3 components')
 		}
+		mut max_v := 0.0
+		mut has_frac := false
+		mut c := [fallback[0], fallback[1], fallback[2], fallback[3]]!
 		for i := 0; i < arr.len && i < 4; i++ {
 			if !json_is_numeric(arr[i]) {
 				return error('color array components must be numeric')
@@ -131,9 +140,19 @@ fn parse_color4_any(any json2.Any, fallback [4]f32) ![4]f32 {
 			if fv < 0.0 || fv > 255.0 {
 				return error('color array components must be in [0, 255]')
 			}
+			if fv > max_v {
+				max_v = fv
+			}
+			if fv > 0.0 && fv < 1.0 {
+				has_frac = true
+			}
+			c[i] = f32(fv)
 		}
-		mut c := [f32(arr[0].f64()), f32(arr[1].f64()), f32(arr[2].f64()),
-			if arr.len >= 4 { f32(arr[3].f64()) } else { fallback[3] }]!
+		if max_v <= 1.0 && has_frac {
+			for i := 0; i < arr.len && i < 4; i++ {
+				c[i] *= 255.0
+			}
+		}
 		return c
 	}
 	return error('color must be hex string or [r,g,b(,a)] array')
@@ -174,6 +193,35 @@ fn parse_flat_f32_array(any json2.Any) ![]f32 {
 	return out
 }
 
+fn lookup_op_field(p_map map[string]json2.Any, a_map map[string]json2.Any, top map[string]json2.Any, key string) ?json2.Any {
+	if v := p_map[key] {
+		if v !is json2.Null {
+			return v
+		}
+	}
+	if v := a_map[key] {
+		if v !is json2.Null {
+			return v
+		}
+	}
+	if v := top[key] {
+		if v !is json2.Null {
+			return v
+		}
+	}
+	return none
+}
+
+fn parse_opt_bool_any(v json2.Any, key string, fallback bool) !bool {
+	if v is json2.Null {
+		return fallback
+	}
+	if v !is bool {
+		return error('${key} must be a boolean')
+	}
+	return v.bool()
+}
+
 fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpItem {
 	if raw !is map[string]json2.Any {
 		return error('each op entry must be a JSON object')
@@ -186,24 +234,14 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 	if !diffusion.is_canonical_server_op(op_name) {
 		return error('unknown image op: ${op_name}')
 	}
-	mut mode := ''
-	for mk in ['mode', 'kind', 'action', 'type'] {
-		if v := m[mk] {
-			if v !is json2.Null {
-				s := v.str().trim_space()
-				if s.len > 0 {
-					mode = s
-					break
-				}
-			}
-		}
-	}
+	mut p_map := map[string]json2.Any{}
 	mut params := map[string]f64{}
 	if pv := m['params'] {
 		if pv !is map[string]json2.Any {
 			return error('"params" must be a JSON object')
 		}
-		for k, val in pv.as_map() {
+		p_map = pv.as_map()
+		for k, val in p_map {
 			if val is bool {
 				params[k] = if val.bool() { 1.0 } else { 0.0 }
 			} else if json_is_numeric(val) {
@@ -218,11 +256,13 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 			}
 		}
 	}
+	mut a_map := map[string]json2.Any{}
 	if av := m['args'] {
 		if av !is map[string]json2.Any {
 			return error('"args" must be a JSON object')
 		}
-		for k, val in av.as_map() {
+		a_map = av.as_map()
+		for k, val in a_map {
 			if k in params {
 				continue
 			}
@@ -237,6 +277,16 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 			} else if val !is json2.Null && val !is string && val !is []json2.Any
 				&& val !is map[string]json2.Any {
 				return error('param "${k}" must be a finite number or boolean')
+			}
+		}
+	}
+	mut mode := ''
+	for mk in ['mode', 'kind', 'action', 'type'] {
+		if v := lookup_op_field(p_map, a_map, m, mk) {
+			s := v.str().trim_space()
+			if s.len > 0 {
+				mode = s
+				break
 			}
 		}
 	}
@@ -261,30 +311,87 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 			return error('param "${k}" must be a finite number or boolean')
 		}
 	}
-	color := if cv := m['color'] {
+	color := if cv := lookup_op_field(p_map, a_map, m, 'color') {
 		parse_color4_any(cv, [f32(255.0), 255.0, 255.0, 255.0]!)!
+	} else if ('r' in params) && ('g' in params) && ('b' in params) {
+		a_val := if 'a' in params { params['a'] } else { 255.0 }
+		if params['r'] < 0.0 || params['r'] > 255.0 || params['g'] < 0.0 || params['g'] > 255.0
+			|| params['b'] < 0.0 || params['b'] > 255.0 || a_val < 0.0 || a_val > 255.0 {
+			return error('color r/g/b/a components must be in [0, 255]')
+		}
+		mut c := [f32(params['r']), f32(params['g']), f32(params['b']), f32(a_val)]!
+		max_c := math.max(params['r'], math.max(params['g'], params['b']))
+		has_frac := (params['r'] > 0.0 && params['r'] < 1.0)
+			|| (params['g'] > 0.0 && params['g'] < 1.0)
+			|| (params['b'] > 0.0 && params['b'] < 1.0)
+			|| ('a' in params && params['a'] > 0.0 && params['a'] < 1.0)
+		if max_c <= 1.0 && has_frac {
+			c[0] *= 255.0
+			c[1] *= 255.0
+			c[2] *= 255.0
+			if 'a' in params {
+				c[3] *= 255.0
+			}
+		}
+		c
 	} else {
 		[f32(255.0), 255.0, 255.0, 255.0]!
 	}
-	color2 := if cv := m['color2'] {
+	color2 := if cv := lookup_op_field(p_map, a_map, m, 'color2') {
 		parse_color4_any(cv, [f32(0.0), 0.0, 0.0, 255.0]!)!
 	} else {
 		[f32(0.0), 0.0, 0.0, 255.0]!
 	}
-	points := if pv := m['points'] { parse_flat_f32_array(pv)! } else { []f32{} }
-	strokes := if sv := m['strokes'] { parse_flat_f32_array(sv)! } else { []f32{} }
-	stops := if stv := m['stops'] { parse_flat_f32_array(stv)! } else { []f32{} }
-	curve_r := if rv := m['curve_r'] { parse_flat_f32_array(rv)! } else { []f32{} }
-	curve_g := if gv := m['curve_g'] { parse_flat_f32_array(gv)! } else { []f32{} }
-	curve_b := if bv := m['curve_b'] { parse_flat_f32_array(bv)! } else { []f32{} }
-	mask_b := if mv := m['mask_b_b64'] {
-		if mv is json2.Null { []u8{} } else { decode_selection_mask_b64(mv.str(), img_w, img_h)! }
+	points := if pv := lookup_op_field(p_map, a_map, m, 'points') {
+		parse_flat_f32_array(pv)!
+	} else {
+		[]f32{}
+	}
+	strokes := if sv := lookup_op_field(p_map, a_map, m, 'strokes') {
+		parse_flat_f32_array(sv)!
+	} else {
+		[]f32{}
+	}
+	stops := if stv := lookup_op_field(p_map, a_map, m, 'stops') {
+		parse_flat_f32_array(stv)!
+	} else {
+		[]f32{}
+	}
+	curve_r := if rv := lookup_op_field(p_map, a_map, m, 'curve_r') {
+		parse_flat_f32_array(rv)!
+	} else {
+		[]f32{}
+	}
+	curve_g := if gv := lookup_op_field(p_map, a_map, m, 'curve_g') {
+		parse_flat_f32_array(gv)!
+	} else {
+		[]f32{}
+	}
+	curve_b := if bv := lookup_op_field(p_map, a_map, m, 'curve_b') {
+		parse_flat_f32_array(bv)!
+	} else {
+		[]f32{}
+	}
+	mask_b := if mv := lookup_op_field(p_map, a_map, m, 'mask_b_b64') {
+		decode_selection_mask_b64(mv.str(), img_w, img_h)!
 	} else {
 		[]u8{}
 	}
-	invert := parse_opt_bool(m, 'invert', false)!
-	contiguous := parse_opt_bool(m, 'contiguous', true)!
-	use_selection := parse_opt_bool(m, 'use_selection', true)!
+	invert := if iv := lookup_op_field(p_map, a_map, m, 'invert') {
+		parse_opt_bool_any(iv, 'invert', false)!
+	} else {
+		false
+	}
+	contiguous := if cv := lookup_op_field(p_map, a_map, m, 'contiguous') {
+		parse_opt_bool_any(cv, 'contiguous', true)!
+	} else {
+		true
+	}
+	use_selection := if uv := lookup_op_field(p_map, a_map, m, 'use_selection') {
+		parse_opt_bool_any(uv, 'use_selection', true)!
+	} else {
+		true
+	}
 	return diffusion.ImageOpItem{
 		op:            op_name
 		mode:          mode

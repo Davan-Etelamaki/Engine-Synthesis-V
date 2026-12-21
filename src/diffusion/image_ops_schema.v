@@ -84,6 +84,14 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 			server_exec: true
 			summary: 'Percentile-based automatic contrast stretch.'
 		},
+		ImageOpSchemaSpec{
+			op: 'tone.scan_cleanup', family: 'tone'
+			modes: ['luma', 'luminance', 'average', 'avg', 'lightness']
+			numeric_params: ['blur_radius', 'radius', 'black_point', 'in_black', 'white_point',
+				'in_white', 'gamma']
+			server_exec: true
+			summary: 'Desaturate, flatten background lighting, and crush ink/paper levels.'
+		},
 		// FX & Style family
 		ImageOpSchemaSpec{
 			op: 'fx.sharpen', family: 'fx'
@@ -182,7 +190,8 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 		},
 		ImageOpSchemaSpec{
 			op: 'xform.basic', family: 'xform'
-			modes: ['flip_h', 'flip_v', 'rot_cw', 'rot_ccw']
+			modes: ['flip_h', 'horizontal', 'flip_v', 'vertical', 'rot_cw', 'rot90', 'cw',
+				'rot_ccw', 'rot270', 'ccw', 'rot_180']
 			numeric_params: ['scale', 'scale_x', 'scale_y', 'rotate_deg', 'flip_h', 'flip_v',
 				'tx', 'ty', 'offset_x', 'offset_y', 'skew_x', 'skew_x_deg', 'skew_y', 'skew_y_deg']
 			server_exec: true
@@ -255,6 +264,71 @@ pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
 			top_level_fields: ['text', 'color', 'fill']
 			client_only: true
 			summary: 'Client-side raster/layer text overlay.'
+		},
+		// Compositing family (server GPU/SIMD executable)
+		ImageOpSchemaSpec{
+			op: 'comp.clarity', family: 'comp'
+			numeric_params: ['amount', 'radius', 'dirty_x', 'dirty_y', 'dirty_w', 'dirty_h']
+			server_exec: true
+			summary: 'Local midtone contrast enhancement.'
+		},
+		ImageOpSchemaSpec{
+			op: 'comp.dehaze', family: 'comp'
+			numeric_params: ['strength', 'patch_radius', 't0', 'dirty_x', 'dirty_y', 'dirty_w',
+				'dirty_h']
+			server_exec: true
+			summary: 'Dark-channel atmospheric haze removal.'
+		},
+		ImageOpSchemaSpec{
+			op: 'comp.flatten_shadows', family: 'comp'
+			numeric_params: ['win_size', 'black_clip', 'white_clip', 'dirty_x', 'dirty_y',
+				'dirty_w', 'dirty_h']
+			server_exec: true
+			summary: 'Integral-image local shadow flattening and contrast normalization.'
+		},
+		ImageOpSchemaSpec{
+			op: 'comp.adaptive_threshold', family: 'comp'
+			numeric_params: ['win_size', 'k', 'variance_mode', 'dirty_x', 'dirty_y', 'dirty_w',
+				'dirty_h']
+			top_level_fields: ['invert']
+			server_exec: true
+			summary: 'Integral-image adaptive binary thresholding.'
+		},
+		ImageOpSchemaSpec{
+			op: 'comp.freq_color_lock', family: 'comp'
+			numeric_params: ['levels', 'strength', 'dirty_x', 'dirty_y', 'dirty_w', 'dirty_h']
+			top_level_fields: ['mask_b_b64']
+			server_exec: true
+			summary: 'Transfer low-frequency color from reference RGBA in mask_b.'
+		},
+		ImageOpSchemaSpec{
+			op: 'comp.refine_mask', family: 'comp'
+			numeric_params: ['radius', 'eps', 'subsample', 'dirty_x', 'dirty_y', 'dirty_w',
+				'dirty_h']
+			server_exec: true
+			summary: 'Edge-aware guided refinement of the active selection mask.'
+		},
+		ImageOpSchemaSpec{
+			op: 'comp.over_linear', family: 'comp'
+			numeric_params: ['dirty_x', 'dirty_y', 'dirty_w', 'dirty_h']
+			top_level_fields: ['mask_b_b64', 'color2']
+			server_exec: true
+			summary: 'Premultiplied linear-light alpha composite over mask_b or color2.'
+		},
+		ImageOpSchemaSpec{
+			op: 'comp.pyramid_blend', family: 'comp'
+			numeric_params: ['levels', 'dirty_x', 'dirty_y', 'dirty_w', 'dirty_h']
+			top_level_fields: ['mask_b_b64']
+			server_exec: true
+			summary: 'Multi-band Laplacian pyramid blend with mask_b using selection.'
+		},
+		ImageOpSchemaSpec{
+			op: 'comp.gradient_clone', family: 'comp'
+			numeric_params: ['mixed_gradient', 'coarse_iters', 'fine_iters', 'dirty_x', 'dirty_y',
+				'dirty_w', 'dirty_h']
+			top_level_fields: ['mask_b_b64']
+			server_exec: true
+			summary: 'Poisson gradient-domain clone into mask_b using selection.'
 		},
 		// Client-only SVG & Layer Stack family
 		ImageOpSchemaSpec{

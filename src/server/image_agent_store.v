@@ -78,6 +78,7 @@ mut:
 	mask_b64              string
 	selection_b64         string
 	client_layers_sum     string
+	client_layers_json    string
 	original_goal         string
 	messages              []ImageAgentMessage
 	staged                []ImageAgentStagedLayer
@@ -261,4 +262,81 @@ fn parse_agent_chat_history(req_map map[string]json2.Any) []ImageAgentMessage {
 		return valid[valid.len - image_agent_max_history_seed..].clone()
 	}
 	return valid
+}
+
+fn parse_agent_client_layers_json(req_map map[string]json2.Any) (string, string) {
+	raw_any := req_map['layers'] or { return '', '[]' }
+	if raw_any is json2.Null || raw_any !is []json2.Any {
+		return '', '[]'
+	}
+	arr := raw_any.as_array()
+	if arr.len == 0 {
+		return '', '[]'
+	}
+	max_items := 64
+	mut rows := []string{cap: if arr.len < max_items { arr.len } else { max_items }}
+	for item in arr {
+		if rows.len >= max_items {
+			break
+		}
+		if item !is map[string]json2.Any {
+			continue
+		}
+		im := item.as_map()
+		id := sanitize_agent_attachment_label(if v := im['id'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else {
+			''
+		})
+		label := sanitize_agent_attachment_label(if v := im['label'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else {
+			''
+		})
+		kind := sanitize_agent_attachment_label(if v := im['kind'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else {
+			''
+		})
+		visible := if v := im['visible'] {
+			if v is bool { v } else { true }
+		} else {
+			true
+		}
+		opacity := if v := im['opacity'] {
+			if v is json2.Null { 1.0 } else { clamp_unit_f64(v.f64(), 1.0) }
+		} else {
+			1.0
+		}
+		blend_mode := sanitize_agent_attachment_label(if v := im['blend_mode'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else {
+			''
+		})
+		width := if v := im['width'] {
+			if v is json2.Null {
+				0
+			} else {
+				w := v.int()
+				if w > 0 { w } else { 0 }
+			}
+		} else {
+			0
+		}
+		height := if v := im['height'] {
+			if v is json2.Null {
+				0
+			} else {
+				h := v.int()
+				if h > 0 { h } else { 0 }
+			}
+		} else {
+			0
+		}
+		rows << '{"id":${jstr(id)},"label":${jstr(label)},"kind":${jstr(kind)},"visible":${visible},"opacity":${opacity:.3f},"blend_mode":${jstr(blend_mode)},"width":${width},"height":${height}}'
+	}
+	if rows.len == 0 {
+		return '', '[]'
+	}
+	return '${rows.len} client layer(s)', '[${rows.join(',')}]'
 }

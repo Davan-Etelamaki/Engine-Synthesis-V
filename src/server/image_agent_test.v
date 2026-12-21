@@ -707,7 +707,7 @@ fn test_agent_deterministic_ops_schema_parity_and_invalid_op_details() {
 		base_width:  64
 		base_height: 64
 	})
-	assert !schemas_raw.contains('tone.scan_cleanup')
+	assert schemas_raw.contains('tone.scan_cleanup')
 	assert !schemas_raw.contains('warp.*')
 	assert !sys_prompt.contains('tone.scan_cleanup')
 	assert !sys_prompt.contains('warp.*')
@@ -758,7 +758,7 @@ fn test_agent_deterministic_ops_schema_parity_and_invalid_op_details() {
 	assert 'tone.levels' in det_enum
 	assert 'xform.crop' in det_enum
 	assert 'sel.shape' in sel_enum
-	assert 'tone.scan_cleanup' !in det_enum
+	assert 'tone.scan_cleanup' in det_enum
 
 	// Invalid op must report index, reason, valid_ops, and descriptive summary.
 	mut s := ImageAgentSession{
@@ -772,14 +772,14 @@ fn test_agent_deterministic_ops_schema_parity_and_invalid_op_details() {
 	s.base_rgba = to_rgba_u8(px) or { panic(err) }
 
 	bad := execute_agent_tool_call(mut s, 'run_deterministic_ops',
-		'{"ops":[{"op":"tone.scan_cleanup"}]}', get_image_interrupt_epoch())
+		'{"ops":[{"op":"tone.nonexistent_op"}]}', get_image_interrupt_epoch())
 	assert bad.ok == false
 	assert bad.error_code == 'invalid_op'
 	assert bad.summary.contains('op[0]')
-	assert bad.summary.contains('tone.scan_cleanup')
+	assert bad.summary.contains('tone.nonexistent_op')
 	bm := decode_json_object(bad.result_json) or { panic(err) }
 	assert (bm['index'] or { json2.Any(-1) }).int() == 0
-	assert (bm['reason'] or { json2.Any('') }).str().contains('tone.scan_cleanup')
+	assert (bm['reason'] or { json2.Any('') }).str().contains('tone.nonexistent_op')
 	assert (bm['valid_ops'] or { json2.Any('') }) is []json2.Any
 
 	// Non-selection op in run_selection_mask must report index, op, and sel.* valid_ops.

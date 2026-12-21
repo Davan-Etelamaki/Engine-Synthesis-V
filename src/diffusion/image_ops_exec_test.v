@@ -307,3 +307,353 @@ fn test_rasterize_shape_mask_x1y1x2y2_and_fail_closed() {
 		assert false, 'expected ellipse missing radii to fail'
 	}
 }
+
+fn test_sel_color_range_normalized_tolerance_matches_pixels() {
+	w := 16
+	h := 16
+	mut rgba := make_rgba_solid(w, h, 20, 30, 200, 255)
+	// Center 4x4 patch close to (200, 50, 50) within ~15% of 255 (~38).
+	for y := 6; y < 10; y++ {
+		for x := 6; x < 10; x++ {
+			off := (y * w + x) * 4
+			rgba[off] = 215
+			rgba[off + 1] = 60
+			rgba[off + 2] = 55
+		}
+	}
+	noop_subject := fn (_ []u8, _ int, _ int) ![]u8 {
+		return error('unused')
+	}
+	mask := exec_sel_op('sel.color_range', ImageOpItem{
+		op:     'sel.color_range'
+		color:  [f32(200), 50, 50, 255]!
+		params: { 'tolerance': 0.15, 'fuzziness': 0.0 }
+	}, rgba, []u8{}, w, h, noop_subject)!
+	assert mask[7 * w + 7] == 255, 'expected near-target pixel to match normalized tolerance 0.15'
+	assert mask[0] == 0, 'expected distant background pixel to stay unselected'
+}
+
+fn test_sel_shape_pixel_coords_rect_and_polygon() {
+	w := 64
+	h := 64
+	m_rect := rasterize_shape_mask(w, h, 'rect', {
+		'x': 10.0, 'y': 10.0, 'w': 20.0, 'h': 20.0
+	}, []f32{})!
+	assert m_rect[15 * w + 15] == 255, 'expected inside rect pixel (15,15) to be selected'
+	assert m_rect[0] == 0, 'expected outside rect pixel (0,0) to be unselected'
+	assert m_rect[40 * w + 40] == 0, 'expected outside rect pixel (40,40) to be unselected'
+
+	m_poly := rasterize_shape_mask(w, h, 'polygon', map[string]f64{}, [
+		f32(10), 10,
+		30, 10,
+		30, 30,
+		10, 30,
+	])!
+	assert m_poly[20 * w + 20] == 255, 'expected inside polygon pixel (20,20) to be selected'
+	assert m_poly[2 * w + 2] == 0, 'expected outside polygon pixel (2,2) to be unselected'
+	assert m_poly[50 * w + 50] == 0, 'expected outside polygon pixel (50,50) to be unselected'
+
+	m_ell := rasterize_shape_mask(w, h, 'ellipse', {
+		'cx': 32.0, 'cy': 32.0, 'rx': 10.0, 'ry': 10.0
+	}, []f32{})!
+	assert m_ell[32 * w + 32] == 255, 'expected inside ellipse center (32,32) to be selected'
+	assert m_ell[5 * w + 5] == 0, 'expected outside ellipse corner (5,5) to be unselected'
+}
+
+fn test_xform_basic_mode_flip_h() {
+	w := 8
+	h := 4
+	mut src := []u8{len: w * h * 4}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			v := if x < w / 2 { u8(240) } else { u8(20) }
+			off := (y * w + x) * 4
+			src[off] = v
+			src[off + 1] = v
+			src[off + 2] = v
+			src[off + 3] = 255
+		}
+	}
+	res := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:   src
+		width:  w
+		height: h
+		ops:    [ImageOpItem{ op: 'xform.basic', mode: 'flip_h' }]
+	})
+	assert res.ok, res.error_reason
+	// Left-bright / right-dark image must flip to left-dark / right-bright.
+	assert res.rgba[(1 * w + 0) * 4] == 20
+	assert res.rgba[(1 * w + 1) * 4] == 20
+	assert res.rgba[(1 * w + (w - 2)) * 4] == 240
+	assert res.rgba[(1 * w + (w - 1)) * 4] == 240
+}
+
+fn test_comp_refine_mask_preserves_rgba_and_updates_selection() {
+	w := 16
+	h := 16
+	mut src := make_rgba_solid(w, h, 30, 60, 200, 255)
+	mut sel := []u8{len: w * h, init: u8(0)}
+	for y := 4; y < 12; y++ {
+		for x := 4; x < 12; x++ {
+			off := (y * w + x) * 4
+			src[off] = 220
+			src[off + 1] = 40
+			src[off + 2] = 50
+			sel[y * w + x] = 255
+		}
+	}
+	res := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:      src
+		selection: sel
+		width:     w
+		height:    h
+		ops:       [
+			ImageOpItem{
+				op:            'comp.refine_mask'
+				use_selection: true
+				params:        { 'radius': 2.0, 'eps': 1e-3, 'subsample': 1.0 }
+			},
+		]
+	})
+	assert res.ok, res.error_reason
+	assert res.rgba == src, 'comp.refine_mask must leave cur_rgba untouched'
+	assert res.selection.len == w * h
+	assert res.selection_active
+	assert res.selection[8 * w + 8] > 200
+	assert res.selection[0] < 55
+}
+
+fn test_canonical_server_op_schemas_registered() {
+	assert is_canonical_server_op('tone.scan_cleanup')
+	assert is_canonical_server_op('comp.clarity')
+	assert is_canonical_server_op('comp.dehaze')
+	assert is_canonical_server_op('comp.flatten_shadows')
+	assert is_canonical_server_op('comp.adaptive_threshold')
+	assert is_canonical_server_op('comp.freq_color_lock')
+	assert is_canonical_server_op('comp.refine_mask')
+	assert is_canonical_server_op('comp.over_linear')
+	assert is_canonical_server_op('comp.pyramid_blend')
+	assert is_canonical_server_op('comp.gradient_clone')
+}
+
+fn ops_pixel_diff_count(a []u8, b []u8, w int, h int, x_lo int, x_hi int) int {
+	mut diff := 0
+	for y := 0; y < h; y++ {
+		for x := x_lo; x < x_hi; x++ {
+			off := (y * w + x) * 4
+			if a[off] != b[off] || a[off + 1] != b[off + 1] || a[off + 2] != b[off + 2]
+				|| a[off + 3] != b[off + 3] {
+				diff++
+			}
+		}
+	}
+	return diff
+}
+
+fn ops_count_selected(mask []u8) int {
+	mut count := 0
+	for v in mask {
+		if v > 0 {
+			count++
+		}
+	}
+	return count
+}
+
+fn test_sel_bool_union_subtract_intersect() {
+	w := 64
+	h := 16
+	src := make_rgba_solid(w, h, 128, 128, 128, 255)
+	mut sel_left := []u8{len: w * h, init: u8(0)}
+	mut mask_b := []u8{len: w * h, init: u8(0)}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x < 32 {
+				sel_left[y * w + x] = 255
+			}
+			if x >= 16 && x < 48 {
+				mask_b[y * w + x] = 255
+			}
+		}
+	}
+	res_union := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:      src
+		selection: sel_left
+		width:     w
+		height:    h
+		ops:       [ImageOpItem{ op: 'sel.bool', mode: 'union', mask_b: mask_b }]
+	})
+	assert res_union.ok && res_union.applied_count == 1, res_union.error_reason
+	assert ops_count_selected(res_union.selection) == 48 * h
+	assert math.abs(res_union.selection_coverage - 0.75) < 1e-6
+
+	res_sub := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:      src
+		selection: sel_left
+		width:     w
+		height:    h
+		ops:       [ImageOpItem{ op: 'sel.bool', mode: 'subtract', mask_b: mask_b }]
+	})
+	assert res_sub.ok && res_sub.applied_count == 1, res_sub.error_reason
+	assert ops_count_selected(res_sub.selection) == 16 * h
+	assert math.abs(res_sub.selection_coverage - 0.25) < 1e-6
+
+	res_inter := execute_image_ops_batch(ImageOpBatchRequest{
+		rgba:      src
+		selection: sel_left
+		width:     w
+		height:    h
+		ops:       [ImageOpItem{ op: 'sel.bool', mode: 'intersect', mask_b: mask_b }]
+	})
+	assert res_inter.ok && res_inter.applied_count == 1, res_inter.error_reason
+	assert ops_count_selected(res_inter.selection) == 16 * h
+	assert math.abs(res_inter.selection_coverage - 0.25) < 1e-6
+
+	// Verify exact spatial regions for each boolean mode.
+	assert res_union.selection[0] == 255 && res_union.selection[40] == 255
+		&& res_union.selection[56] == 0
+	assert res_sub.selection[8] == 255 && res_sub.selection[24] == 0
+		&& res_sub.selection[40] == 0
+	assert res_inter.selection[8] == 0 && res_inter.selection[24] == 255
+		&& res_inter.selection[40] == 0
+}
+
+fn test_comp_ops_behavioral_and_mask_respect() {
+	w := 32
+	h := 32
+	mut src := []u8{len: w * h * 4}
+	mut src_semi := []u8{len: w * h * 4}
+	mut ref_rgba := []u8{len: w * h * 4}
+	mut mask := []u8{len: w * h, init: u8(0)}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := (y * w + x) * 4
+			checker := if ((x / 2) + (y / 2)) % 2 == 0 { 45 } else { 0 }
+			r := u8(clamp_u8_val(f64(30 + x * 5 + checker)))
+			g := u8(clamp_u8_val(f64(25 + y * 5 + (checker / 2))))
+			b := u8(clamp_u8_val(f64(80 + ((x + y) * 2) - checker)))
+			src[off] = r
+			src[off + 1] = g
+			src[off + 2] = b
+			src[off + 3] = 255
+			src_semi[off] = r
+			src_semi[off + 1] = g
+			src_semi[off + 2] = b
+			src_semi[off + 3] = 180
+			ref_rgba[off] = u8(220 - y * 4)
+			ref_rgba[off + 1] = u8(40 + x * 5)
+			ref_rgba[off + 2] = u8(190 - x * 3)
+			ref_rgba[off + 3] = 255
+			if x < 16 {
+				mask[y * w + x] = 255
+			}
+		}
+	}
+
+	struct CompOpCase {
+		op_name      string
+		use_semi     bool
+		mask_blended bool
+		item         ImageOpItem
+	}
+	cases := [
+		CompOpCase{
+			op_name:      'comp.clarity'
+			mask_blended: true
+			item:         ImageOpItem{
+				op:            'comp.clarity'
+				use_selection: true
+				params:        { 'amount': 0.8, 'radius': 4.0 }
+			}
+		},
+		CompOpCase{
+			op_name:      'comp.dehaze'
+			mask_blended: true
+			item:         ImageOpItem{
+				op:            'comp.dehaze'
+				use_selection: true
+				params:        { 'strength': 0.8, 'patch_radius': 3.0, 't0': 0.1 }
+			}
+		},
+		CompOpCase{
+			op_name:      'comp.flatten_shadows'
+			mask_blended: true
+			item:         ImageOpItem{
+				op:            'comp.flatten_shadows'
+				use_selection: true
+				params:        { 'win_size': 9.0, 'black_clip': 0.02, 'white_clip': 0.98 }
+			}
+		},
+		CompOpCase{
+			op_name:      'comp.adaptive_threshold'
+			mask_blended: true
+			item:         ImageOpItem{
+				op:            'comp.adaptive_threshold'
+				use_selection: true
+				params:        { 'win_size': 9.0, 'k': 0.15 }
+			}
+		},
+		CompOpCase{
+			op_name:      'comp.freq_color_lock'
+			mask_blended: true
+			item:         ImageOpItem{
+				op:            'comp.freq_color_lock'
+				use_selection: true
+				mask_b:        ref_rgba
+				params:        { 'levels': 4.0, 'strength': 1.0 }
+			}
+		},
+		CompOpCase{
+			op_name:      'comp.over_linear'
+			use_semi:     true
+			mask_blended: true
+			item:         ImageOpItem{
+				op:            'comp.over_linear'
+				use_selection: true
+				mask_b:        ref_rgba
+			}
+		},
+		CompOpCase{
+			op_name:      'comp.pyramid_blend'
+			mask_blended: false
+			item:         ImageOpItem{
+				op:            'comp.pyramid_blend'
+				use_selection: true
+				mask_b:        ref_rgba
+				params:        { 'levels': 4.0 }
+			}
+		},
+		CompOpCase{
+			op_name:      'comp.gradient_clone'
+			mask_blended: false
+			item:         ImageOpItem{
+				op:            'comp.gradient_clone'
+				use_selection: true
+				mask_b:        ref_rgba
+				params:        { 'coarse_iters': 40.0, 'fine_iters': 60.0 }
+			}
+		},
+	]
+
+	for tc in cases {
+		input_rgba := if tc.use_semi { src_semi } else { src }
+		res := execute_image_ops_batch(ImageOpBatchRequest{
+			rgba:      input_rgba
+			selection: mask
+			width:     w
+			height:    h
+			ops:       [tc.item]
+		})
+		assert res.ok && res.applied_count == 1, '${tc.op_name}: ${res.error_reason}'
+		assert res.rgba.len == w * h * 4, '${tc.op_name}: unexpected output len ${res.rgba.len}'
+		if tc.mask_blended {
+			in_diffs := ops_pixel_diff_count(input_rgba, res.rgba, w, h, 0, 16)
+			out_diffs := ops_pixel_diff_count(input_rgba, res.rgba, w, h, 16, w)
+			assert in_diffs > 0, '${tc.op_name}: expected masked pixels to change'
+			assert out_diffs == 0, '${tc.op_name}: expected unmasked pixels (x >= 16) preserved verbatim, got ${out_diffs} diffs'
+		} else {
+			total_diffs := ops_pixel_diff_count(input_rgba, res.rgba, w, h, 0, w)
+			assert total_diffs > 0, '${tc.op_name}: expected output pixels to change'
+		}
+	}
+}

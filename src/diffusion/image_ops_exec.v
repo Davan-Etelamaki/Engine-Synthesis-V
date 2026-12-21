@@ -656,15 +656,27 @@ fn rasterize_shape_mask(w int, h int, mode string, p map[string]f64, pts []f32) 
 				&& (has_finite_param(p, 'h') || has_finite_param(p, 'height'))
 			mut nx0, mut ny0, mut nw, mut nh := 0.0, 0.0, 0.0, 0.0
 			if has_box {
-				ax, ay := clamp_f64(p['x1'], 0.0, 1.0), clamp_f64(p['y1'], 0.0, 1.0)
-				bx, by := clamp_f64(p['x2'], 0.0, 1.0), clamp_f64(p['y2'], 0.0, 1.0)
+				mut rx1, mut ry1, mut rx2, mut ry2 := p['x1'], p['y1'], p['x2'], p['y2']
+				if math.max(math.max(rx1, rx2), math.max(ry1, ry2)) > 1.0 {
+					rx1, rx2 = rx1 / f64(w), rx2 / f64(w)
+					ry1, ry2 = ry1 / f64(h), ry2 / f64(h)
+				}
+				ax, ay := clamp_f64(rx1, 0.0, 1.0), clamp_f64(ry1, 0.0, 1.0)
+				bx, by := clamp_f64(rx2, 0.0, 1.0), clamp_f64(ry2, 0.0, 1.0)
 				nx0, ny0 = math.min(ax, bx), math.min(ay, by)
 				nw, nh = math.abs(bx - ax), math.abs(by - ay)
 			} else if has_xywh {
-				nx0 = clamp_f64(p['x'], 0.0, 1.0)
-				ny0 = clamp_f64(p['y'], 0.0, 1.0)
-				nw = clamp_f64(param_f64(p, 'w', param_f64(p, 'width', 0.0)), 0.0, 1.0)
-				nh = clamp_f64(param_f64(p, 'h', param_f64(p, 'height', 0.0)), 0.0, 1.0)
+				mut rx, mut ry := p['x'], p['y']
+				mut rw_raw := param_f64(p, 'w', param_f64(p, 'width', 0.0))
+				mut rh_raw := param_f64(p, 'h', param_f64(p, 'height', 0.0))
+				if math.max(math.max(rx, ry), math.max(rw_raw, rh_raw)) > 1.0 {
+					rx, rw_raw = rx / f64(w), rw_raw / f64(w)
+					ry, rh_raw = ry / f64(h), rh_raw / f64(h)
+				}
+				nx0 = clamp_f64(rx, 0.0, 1.0)
+				ny0 = clamp_f64(ry, 0.0, 1.0)
+				nw = clamp_f64(rw_raw, 0.0, 1.0)
+				nh = clamp_f64(rh_raw, 0.0, 1.0)
 			} else {
 				return error('sel.shape rect requires x1,y1,x2,y2 or x,y,w,h')
 			}
@@ -690,17 +702,30 @@ fn rasterize_shape_mask(w int, h int, mode string, p map[string]f64, pts []f32) 
 				|| has_finite_param(p, 'h') || has_finite_param(p, 'height')
 			mut cx, mut cy, mut rx, mut ry := 0.0, 0.0, 0.0, 0.0
 			if has_box {
-				ax, ay := clamp_f64(p['x1'], 0.0, 1.0), clamp_f64(p['y1'], 0.0, 1.0)
-				bx, by := clamp_f64(p['x2'], 0.0, 1.0), clamp_f64(p['y2'], 0.0, 1.0)
+				mut rx1, mut ry1, mut rx2, mut ry2 := p['x1'], p['y1'], p['x2'], p['y2']
+				if math.max(math.max(rx1, rx2), math.max(ry1, ry2)) > 1.0 {
+					rx1, rx2 = rx1 / f64(w), rx2 / f64(w)
+					ry1, ry2 = ry1 / f64(h), ry2 / f64(h)
+				}
+				ax, ay := clamp_f64(rx1, 0.0, 1.0), clamp_f64(ry1, 0.0, 1.0)
+				bx, by := clamp_f64(rx2, 0.0, 1.0), clamp_f64(ry2, 0.0, 1.0)
 				cx = (ax + bx) * 0.5 * f64(w)
 				cy = (ay + by) * 0.5 * f64(h)
 				rx = math.max(math.abs(bx - ax) * 0.5, 1e-3) * f64(w)
 				ry = math.max(math.abs(by - ay) * 0.5, 1e-3) * f64(h)
 			} else if has_center && has_rx && has_ry {
-				cx = clamp_f64(param_f64(p, 'cx', param_f64(p, 'x', 0.0)), 0.0, 1.0) * f64(w)
-				cy = clamp_f64(param_f64(p, 'cy', param_f64(p, 'y', 0.0)), 0.0, 1.0) * f64(h)
-				rx = clamp_f64(param_f64(p, 'rx', param_f64(p, 'r', param_f64(p, 'w', param_f64(p, 'width', 0.0)) * 0.5)), 1e-3, 0.5) * f64(w)
-				ry = clamp_f64(param_f64(p, 'ry', param_f64(p, 'r', param_f64(p, 'h', param_f64(p, 'height', 0.0)) * 0.5)), 1e-3, 0.5) * f64(h)
+				mut rcx := param_f64(p, 'cx', param_f64(p, 'x', 0.0))
+				mut rcy := param_f64(p, 'cy', param_f64(p, 'y', 0.0))
+				mut rrx := param_f64(p, 'rx', param_f64(p, 'r', param_f64(p, 'w', param_f64(p, 'width', 0.0)) * 0.5))
+				mut rry := param_f64(p, 'ry', param_f64(p, 'r', param_f64(p, 'h', param_f64(p, 'height', 0.0)) * 0.5))
+				if math.max(math.max(rcx, rcy), math.max(rrx, rry)) > 1.0 {
+					rcx, rrx = rcx / f64(w), rrx / f64(w)
+					rcy, rry = rcy / f64(h), rry / f64(h)
+				}
+				cx = clamp_f64(rcx, 0.0, 1.0) * f64(w)
+				cy = clamp_f64(rcy, 0.0, 1.0) * f64(h)
+				rx = clamp_f64(rrx, 1e-3, 0.5) * f64(w)
+				ry = clamp_f64(rry, 1e-3, 0.5) * f64(h)
 			} else {
 				return error('sel.shape ellipse requires x1,y1,x2,y2 or cx,cy,rx/r/w,ry/r/h')
 			}
@@ -724,8 +749,21 @@ fn rasterize_shape_mask(w int, h int, mode string, p map[string]f64, pts []f32) 
 			}
 			mut px := []f64{len: n_pts}
 			mut py := []f64{len: n_pts}
+			mut is_px := false
+			for i := 0; i < n_pts * 2; i++ {
+				if f64(pts[i]) > 1.0 {
+					is_px = true
+					break
+				}
+			}
 			for i := 0; i < n_pts; i++ {
-				px[i], py[i] = f64(pts[i * 2]) * f64(w), f64(pts[i * 2 + 1]) * f64(h)
+				mut nx := f64(pts[i * 2])
+				mut ny := f64(pts[i * 2 + 1])
+				if is_px {
+					nx = clamp_f64(nx / f64(w), 0.0, 1.0)
+					ny = clamp_f64(ny / f64(h), 0.0, 1.0)
+				}
+				px[i], py[i] = nx * f64(w), ny * f64(h)
 			}
 			for y := 0; y < h; y++ {
 				fy := f64(y) + 0.5
@@ -1060,7 +1098,11 @@ fn exec_sel_op(op_name string, item ImageOpItem, rgba []u8, cur_sel []u8, w int,
 		'sel.color_range' {
 			mut sp := [8]f32{}
 			sp[0], sp[1], sp[2] = item.color[0], item.color[1], item.color[2]
-			sp[3] = clamp_f32(param_f32(item.params, 'tolerance', 32.0), 0.0, 255.0)
+			mut tol := param_f32(item.params, 'tolerance', 32.0)
+			if tol > 0.0 && tol <= 1.0 {
+				tol *= 255.0
+			}
+			sp[3] = clamp_f32(tol, 0.0, 255.0)
 			sp[4] = clamp_f32(param_f32(item.params, 'fuzziness', 8.0), 0.0, 255.0)
 			run_select_morph_kernel(rgba, cur_sel, []u8{}, w, h, 0, sp)!
 		}
@@ -1260,8 +1302,18 @@ pub fn execute_image_ops_batch(req ImageOpBatchRequest) ImageOpBatchResult {
 				return op_err(idx, item.op, err.msg())
 			}
 		} else if op_name.starts_with('comp.') {
-			cur_rgba = dispatch_compositing_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
+			comp_out := dispatch_compositing_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
+			}
+			if op_name == 'comp.refine_mask' {
+				n_px := cur_w * cur_h
+				mut refined_sel := []u8{len: n_px}
+				for i := 0; i < n_px; i++ {
+					refined_sel[i] = comp_out[i * 4]
+				}
+				cur_sel = refined_sel.clone()
+			} else {
+				cur_rgba = comp_out.clone()
 			}
 		} else if op_name == 'xform.crop' {
 			new_rgba, new_sel, nw, nh := crop_rgba_and_sel(cur_rgba, cur_sel, cur_w, cur_h, item.params) or {
@@ -1269,7 +1321,10 @@ pub fn execute_image_ops_batch(req ImageOpBatchRequest) ImageOpBatchResult {
 			}
 			cur_rgba, cur_sel, cur_w, cur_h = new_rgba.clone(), new_sel.clone(), nw, nh
 		} else if op_name == 'xform.basic' {
-			inv_h := build_affine_inv_h(item.params, cur_w, cur_h) or {
+			params := apply_xform_basic_mode(item.params, item.mode) or {
+				return op_err(idx, item.op, err.msg())
+			}
+			inv_h := build_affine_inv_h(params, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
 			cur_rgba = run_warp_kernel(cur_rgba, cur_w, cur_h, 0, inv_h, []f32{}) or {

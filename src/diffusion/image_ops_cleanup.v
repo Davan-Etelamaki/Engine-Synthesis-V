@@ -186,6 +186,23 @@ fn rgba_decoded(rgba []u8, w int, h int) DecodedPixels {
 	}
 }
 
+fn blend_comp_with_mask(src []u8, dst []u8, mask []u8, w int, h int, ch int) []u8 {
+	n := w * h
+	if mask.len != n || ch <= 0 || src.len < n * ch || dst.len < n * ch {
+		return dst
+	}
+	mut out := []u8{len: dst.len}
+	for i := 0; i < n; i++ {
+		alpha := f32(mask[i]) / f32(255.0)
+		inv_alpha := f32(1.0) - alpha
+		off := i * ch
+		for c := 0; c < ch; c++ {
+			out[off + c] = clamp_u8_val(f64(f32(src[off + c]) * inv_alpha + f32(dst[off + c]) * alpha))
+		}
+	}
+	return out
+}
+
 fn dispatch_compositing_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
 	halo := param_int(item.params, 'radius', param_int(item.params, 'win_size', 8))
 	if eval_dirty_tile_plan(w, h, op_name, item.params, halo).len == 0 {
@@ -271,5 +288,37 @@ fn dispatch_compositing_op(op_name string, item ImageOpItem, rgba []u8, mask []u
 			return error('unknown compositing op: ${item.op}')
 		}
 	}
+	if op_name in ['comp.clarity', 'comp.dehaze', 'comp.flatten_shadows', 'comp.adaptive_threshold', 'comp.freq_color_lock', 'comp.over_linear'] {
+		return blend_comp_with_mask(rgba, res.pixels, mask, w, h, res.channels)
+	}
 	return res.pixels
+}
+
+fn apply_xform_basic_mode(src map[string]f64, mode string) !map[string]f64 {
+	m := mode.trim_space().to_lower()
+	if m == '' {
+		return src
+	}
+	mut p := src.clone()
+	match m {
+		'flip_h', 'horizontal' {
+			p['flip_h'] = 1.0
+		}
+		'flip_v', 'vertical' {
+			p['flip_v'] = 1.0
+		}
+		'rot_cw', 'rot90', 'cw' {
+			p['rotate_deg'] = 90.0
+		}
+		'rot_ccw', 'rot270', 'ccw' {
+			p['rotate_deg'] = -90.0
+		}
+		'rot_180' {
+			p['rotate_deg'] = 180.0
+		}
+		else {
+			return error('unsupported xform.basic mode: ${mode}')
+		}
+	}
+	return p
 }
