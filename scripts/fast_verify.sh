@@ -554,6 +554,22 @@ run_verify() {
     fi
     t_tests1="$(now_ms)"
     tests_ms=$((t_tests1 - t_tests0))
+    local line_cov_rc=0 line_cov_ms=0 line_cov_ran=0 line_cov_script="${root}/scripts/check_line_coverage.sh"
+    if [[ -f "${line_cov_script}" ]] && command -v gcc >/dev/null 2>&1 && command -v gcov >/dev/null 2>&1; then
+        local t_lc0 t_lc1
+        line_cov_ran=1
+        t_lc0="$(now_ms)"
+        if bash "${line_cov_script}" --min-pct 16.0; then
+            line_cov_rc=0
+        else
+            line_cov_rc=$?
+        fi
+        t_lc1="$(now_ms)"
+        line_cov_ms=$((t_lc1 - t_lc0))
+        pb_record_stage_ms "line_coverage" "${line_cov_ms}" "$([[ "${line_cov_rc}" -eq 0 ]] && echo ok || echo fail)"
+    else
+        pb_mark_skipped "line_coverage"
+    fi
     if [[ -n "${COMP_PID}" ]]; then
         wait "${COMP_PID}" || true
         COMP_PID=""
@@ -575,6 +591,9 @@ run_verify() {
     fi
     printf "  %-16s %8ss  (rc=%d)\n" "compliance_sec" "$(fmt_sec "${comp_ms}")" "${comp_rc}"
     printf "  %-16s %8ss  (rc=%d, files=%d)\n" "tests_sec" "$(fmt_sec "${tests_ms}")" "${tests_rc}" "${test_count}"
+    if [[ "${line_cov_ran}" -eq 1 ]]; then
+        printf "  %-16s %8ss  (rc=%d)\n" "line_cov_sec" "$(fmt_sec "${line_cov_ms}")" "${line_cov_rc}"
+    fi
     printf "  %-16s %8ss\n" "TOTAL_sec" "$(fmt_sec "${total_ms}")"
     printf "  %-16s %8ss\n" "budget_sec" "${max_sec}"
     pb_record_stage_ms "compliance" "${comp_ms}" "$([[ "${comp_rc}" -eq 0 ]] && echo ok || echo fail)"
@@ -594,6 +613,11 @@ run_verify() {
         overall_rc=1
         reason="${reason} tests_rc=${tests_rc}"
         pb_set_defect_origin "tests"
+    fi
+    if [[ "${line_cov_rc}" -ne 0 ]]; then
+        overall_rc=1
+        reason="${reason} line_cov_rc=${line_cov_rc}"
+        pb_set_defect_origin "line_coverage"
     fi
     if [[ "${budget_rc}" -ne 0 ]]; then
         overall_rc=1

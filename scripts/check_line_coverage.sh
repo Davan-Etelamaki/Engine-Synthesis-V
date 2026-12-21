@@ -24,6 +24,8 @@ TARGET_BASE="$(basename "${TARGET_REL}" .c)"
 TARGET_FILE="${REPO_ROOT}/${TARGET_REL}"
 TEST_FILE="${REPO_ROOT}/${TEST_REL}"
 TOP_RANGES=15
+MIN_PCT=""
+SELF_TEST=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -32,8 +34,17 @@ while [[ $# -gt 0 ]]; do
             [[ "${TOP_RANGES}" =~ ^[0-9]+$ ]] || { echo "FATAL: --top requires a non-negative integer" >&2; exit 2; }
             shift 2
             ;;
+        --min-pct)
+            MIN_PCT="${2:-}"
+            [[ "${MIN_PCT}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "FATAL: --min-pct requires a non-negative number" >&2; exit 2; }
+            shift 2
+            ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: check_line_coverage.sh [--top N]"
+            echo "Usage: check_line_coverage.sh [--top N] [--min-pct FLOAT] [--self-test]"
             exit 0
             ;;
         *)
@@ -42,6 +53,28 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${SELF_TEST}" -eq 1 ]]; then
+    self_bin="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+    pos_rc=0
+    sab_rc=0
+    pos_out="$(bash "${self_bin}" --min-pct 0.1 --top 5 2>&1)" || pos_rc=$?
+    sab_out="$(bash "${self_bin}" --min-pct 99.9 --top 5 2>&1)" || sab_rc=$?
+    if [[ "${pos_rc}" -ne 0 ]] || ! grep -q '^\[PASS\] line coverage ' <<< "${pos_out}"; then
+        echo "SELF-TEST FAIL: positive control (--min-pct 0.1) failed (rc=${pos_rc})" >&2
+        printf '%s\n' "${pos_out}" >&2
+        exit 1
+    fi
+    if [[ "${sab_rc}" -ne 1 ]] || ! grep -q '^\[FAIL\] line coverage ' <<< "${sab_out}"; then
+        echo "SELF-TEST FAIL: sabotage control (--min-pct 99.9) did not exit 1 with [FAIL] (rc=${sab_rc})" >&2
+        printf '%s\n' "${sab_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [positive]: --min-pct 0.1 exited 0"
+    echo "SELF-TEST PASS [sabotage]: --min-pct 99.9 exited 1"
+    echo "SELF-TEST VERDICT: GREEN"
+    exit 0
+fi
 
 for cmd in gcc gcov v awk; do
     command -v "${cmd}" >/dev/null 2>&1 || { echo "FATAL: required tool not found: ${cmd}" >&2; exit 1; }
@@ -124,7 +157,7 @@ GCOV_FILE="${TMP_DIR}/${TARGET_BASE}.c.gcov"
 }
 
 # Compute exact executed vs total executable lines and top uncovered line ranges from .gcov.
-awk -v target="${TARGET_REL}" -v test_rel="${TEST_REL}" -v top_n="${TOP_RANGES}" '
+COV_REPORT="$(awk -v target="${TARGET_REL}" -v test_rel="${TEST_REL}" -v top_n="${TOP_RANGES}" '
     BEGIN {
         exec_lines = 0
         total_lines = 0
@@ -218,4 +251,18 @@ awk -v target="${TARGET_REL}" -v test_rel="${TEST_REL}" -v top_n="${TOP_RANGES}"
             }
         }
     }
-' "${GCOV_FILE}"
+' "${GCOV_FILE}")"
+printf '%s\n' "${COV_REPORT}"
+
+if [[ -n "${MIN_PCT}" ]]; then
+    COV_PCT="$(awk -F'[ %]+' '/^COVERAGE_PCT:/ { print $2; exit }' <<< "${COV_REPORT}")"
+    if [[ -z "${COV_PCT}" ]]; then
+        echo "[FAIL] line coverage missing COVERAGE_PCT line" >&2
+        exit 1
+    fi
+    if awk -v p="${COV_PCT}" -v m="${MIN_PCT}" 'BEGIN { exit !(p + 0 < m + 0) }'; then
+        echo "[FAIL] line coverage ${COV_PCT}% < min ${MIN_PCT}%" >&2
+        exit 1
+    fi
+    echo "[PASS] line coverage ${COV_PCT}% >= min ${MIN_PCT}%"
+fi

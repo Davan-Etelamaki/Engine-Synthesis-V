@@ -88,7 +88,11 @@ run_sibling_gate() {
     rc=$?
     set -e
     if [[ "${rc}" -eq 0 ]]; then
-        echo "${label}: PASS"
+        if [[ "${label}" == "symbol_coverage_gate" ]]; then
+            echo "${label}: PASS (lexical; line/branch gcov ratchet runs in fast_verify.sh via check_line_coverage.sh)"
+        else
+            echo "${label}: PASS"
+        fi
         return 0
     fi
     echo "${label}: FAIL (rc=${rc})"
