@@ -628,11 +628,13 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 			}
 		}
 		else {
+			safe_tool := sanitize_agent_error_detail(tool_name, 'unknown')
+			valid_tools := image_agent_known_tool_names.map(jstr(it)).join(',')
 			return ImageAgentToolOutcome{
 				ok:          false
 				error_code:  'unknown_tool'
-				result_json: '{"ok":false,"error_code":"unknown_tool","tool":${jstr(tool_name)}}'
-				summary:     'Rejected unknown tool'
+				result_json: '{"ok":false,"error_code":"unknown_tool","tool":${jstr(tool_name)},"valid_tools":[${valid_tools}]}'
+				summary:     'Rejected unknown tool: ${safe_tool}'
 			}
 		}
 	}

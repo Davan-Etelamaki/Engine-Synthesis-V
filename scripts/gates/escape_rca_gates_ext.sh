@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U, V):
+# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U, V, W):
 #   L. stride64_upsample_align: SD1.5/SDXL stride_px=64 + edit snap + maybe_crop_upsample_*
 #   M. ui_hydration_clear_mask_and_svg_sanitizer: refresh hydration, Clear AI Edits, mask_b64, SVG XSS/SSRF/XXE sanitizer
 #   N. sd15_clip_skip_openpose_seg_and_ref_helpers: SD1.5 clip_skip FLN, OpenPose/SegFormer, multi-ref helpers
@@ -11,6 +11,7 @@
 #   T. no_agent_owned_service_tasks: Rule 45 policy in AGENTS.md + orchestrator-review.md, detached setsid+nohup+</dev/null launch enforcement, promote_prod.sh disown
 #   U. verify_target_and_no_remote_deploy_in_repo: Rule 46 policy in AGENTS.md + orchestrator-review.md, zero committed remote deploy scripts combining ssh/scp/rsync with systemctl restart/stop
 #   V. agent_surface_dom_and_wire_contract: Rule 47 policy in AGENTS.md + orchestrator-review.md, imgStudioAgentHandleUiAction DOM IDs exist in web/admin.html, staged_layer SSE + commit response include "kind":
+#   W. exl3_dequant_cache_vram_guard: EXL3 BF16 dequant cache reserves >= 8 GiB free VRAM, caps total cached bytes <= 4 GiB, and enforces both bounds in exl3_dequant_cache_can_fit and gpu_runner.v
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -760,6 +761,101 @@ check_agent_surface_dom_and_wire_contract() {
     echo "PASS [agent_surface_dom_and_wire_contract]"
 }
 
+# Gate W: exl3_dequant_cache_vram_guard
+check_exl3_dequant_cache_vram_guard() {
+    local r="$1" failed=0
+    local exl3_f="${r}/src/diffusion/exl3_linear.v"
+    local runner_f="${r}/src/diffusion/gpu_runner.v"
+    if [[ ! -f "${exl3_f}" ]] || [[ ! -f "${runner_f}" ]]; then
+        echo "FAIL [exl3_dequant_cache_vram_guard] missing ${exl3_f} or ${runner_f}" >&2
+        return 1
+    fi
+    local ec="" rc="" min_free_val="" max_bytes_val="" can_fit_fn="" cache_fn=""
+    ec="$(strip_c_comments "${exl3_f}")"
+    min_free_val="$(awk '
+        function parse_expr(s,    n, parts, i, prod, tok) {
+            gsub(/[[:space:]_]/, "", s)
+            if (s == "") return -1
+            n = split(s, parts, /\*/)
+            prod = 1
+            for (i = 1; i <= n; i++) {
+                tok = parts[i]
+                sub(/^u64\(/, "", tok)
+                sub(/\)$/, "", tok)
+                if (tok !~ /^[0-9]+$/) return -1
+                prod = prod * (tok + 0)
+            }
+            return prod
+        }
+        /^[ \t]*(pub[ \t]+)?const[ \t]+exl3_dequant_cache_min_free_vram_bytes[ \t]*=/ {
+            rhs = $0
+            sub(/^[^=]*=/, "", rhs)
+            printf "%.0f\n", parse_expr(rhs)
+            found = 1
+            exit 0
+        }
+        END { if (!found) print "-1" }
+    ' <<< "${ec}")"
+    if [[ -z "${min_free_val}" || "${min_free_val}" -lt 8589934592 ]]; then
+        echo "  [W] exl3_linear.v exl3_dequant_cache_min_free_vram_bytes must be >= 8589934592 (8 GiB), got ${min_free_val:-missing}" >&2
+        failed=1
+    fi
+    max_bytes_val="$(awk '
+        function parse_expr(s,    n, parts, i, prod, tok) {
+            gsub(/[[:space:]_]/, "", s)
+            if (s == "") return -1
+            n = split(s, parts, /\*/)
+            prod = 1
+            for (i = 1; i <= n; i++) {
+                tok = parts[i]
+                sub(/^u64\(/, "", tok)
+                sub(/\)$/, "", tok)
+                if (tok !~ /^[0-9]+$/) return -1
+                prod = prod * (tok + 0)
+            }
+            return prod
+        }
+        /^[ \t]*(pub[ \t]+)?const[ \t]+exl3_dequant_cache_max_bytes[ \t]*=/ {
+            rhs = $0
+            sub(/^[^=]*=/, "", rhs)
+            printf "%.0f\n", parse_expr(rhs)
+            found = 1
+            exit 0
+        }
+        END { if (!found) print "-1" }
+    ' <<< "${ec}")"
+    if [[ -z "${max_bytes_val}" || "${max_bytes_val}" -le 0 || "${max_bytes_val}" -gt 4294967296 ]]; then
+        echo "  [W] exl3_linear.v exl3_dequant_cache_max_bytes must be in (0, 4294967296] (<= 4 GiB), got ${max_bytes_val:-missing}" >&2
+        failed=1
+    fi
+    can_fit_fn="$(extract_fn_body "exl3_dequant_cache_can_fit" <<< "${ec}" || true)"
+    if [[ -z "${can_fit_fn}" ]]; then
+        echo "  [W] exl3_linear.v missing fn exl3_dequant_cache_can_fit()" >&2
+        failed=1
+    else
+        grep -qF 'current_cached_bytes' <<< "${can_fit_fn}" && grep -qF 'exl3_dequant_cache_max_bytes' <<< "${can_fit_fn}" \
+            || { echo "  [W] exl3_dequant_cache_can_fit must check current_cached_bytes against exl3_dequant_cache_max_bytes" >&2; failed=1; }
+        grep -qF 'free_vram_bytes' <<< "${can_fit_fn}" && grep -qF 'exl3_dequant_cache_min_free_vram_bytes' <<< "${can_fit_fn}" \
+            || { echo "  [W] exl3_dequant_cache_can_fit must check free_vram_bytes against exl3_dequant_cache_min_free_vram_bytes" >&2; failed=1; }
+    fi
+    rc="$(strip_c_comments "${runner_f}")"
+    cache_fn="$(extract_fn_body "exl3_get_or_cache_had_bf16" <<< "${rc}" || true)"
+    if [[ -z "${cache_fn}" ]]; then
+        echo "  [W] gpu_runner.v missing fn exl3_get_or_cache_had_bf16()" >&2
+        failed=1
+    else
+        grep -qF 'current_cached_bytes' <<< "${cache_fn}" && grep -qF "'__exl3_had_bf16__:'" <<< "${cache_fn}" \
+            || { echo "  [W] gpu_runner.v must accumulate current_cached_bytes for '__exl3_had_bf16__:'" >&2; failed=1; }
+        grep -qF 'exl3_dequant_cache_can_fit(free_b, current_cached_bytes,' <<< "${cache_fn}" \
+            || { echo "  [W] gpu_runner.v must call exl3_dequant_cache_can_fit(free_b, current_cached_bytes," >&2; failed=1; }
+    fi
+    if [[ "${failed}" -gt 0 ]]; then
+        echo "FAIL [exl3_dequant_cache_vram_guard]: ${failed} violation(s)" >&2
+        return 1
+    fi
+    echo "PASS [exl3_dequant_cache_vram_guard]"
+}
+
 run_all() {
     local repo="$1" rc=0
     [[ -d "${repo}" ]] || { echo "FATAL: repo not found: ${repo}" >&2; return 2; }
@@ -774,6 +870,7 @@ run_all() {
     check_no_agent_owned_service_tasks "${repo}" || rc=1
     check_verify_target_and_no_remote_deploy_in_repo "${repo}" || rc=1
     check_agent_surface_dom_and_wire_contract "${repo}" || rc=1
+    check_exl3_dequant_cache_vram_guard "${repo}" || rc=1
     return "${rc}"
 }
 
@@ -1021,6 +1118,29 @@ fn decode_resize_ref_rgb() {}
 fn validate_reference_images_b64() {}
 EOF
     awk 'BEGIN { for (i = 0; i < 1005; i++) print "// helper line " i }' > "${d}/src/diffusion/gpu_pipeline_multi_helpers.v"
+    cat > "${d}/src/diffusion/exl3_linear.v" <<'EOF'
+const exl3_dequant_cache_min_free_vram_bytes = u64(8) * 1024 * 1024 * 1024
+const exl3_dequant_cache_max_bytes = u64(4) * 1024 * 1024 * 1024
+fn exl3_dequant_cache_can_fit(free_vram_bytes u64, current_cached_bytes u64, k_dim int, n_dim int) bool {
+	if current_cached_bytes > exl3_dequant_cache_max_bytes {
+		return false
+	}
+	return free_vram_bytes >= exl3_dequant_cache_min_free_vram_bytes
+}
+EOF
+    cat > "${d}/src/diffusion/gpu_runner.v" <<'EOF'
+fn exl3_get_or_cache_had_bf16() {
+	mut current_cached_bytes := u64(0)
+	for k, buf in ws.bf16_cache {
+		if k.starts_with('__exl3_had_bf16__:') {
+			current_cached_bytes += buf.bytes
+		}
+	}
+	if !exl3_dequant_cache_can_fit(free_b, current_cached_bytes, k_dim, n_dim) {
+		return
+	}
+}
+EOF
 }
 
 assert_ext_sabotage_fails() {
@@ -1043,7 +1163,7 @@ run_self_test() {
     EXT_TMP_DIRS+=("${bt}")
     write_clean_ext_fixture "${bt}/pos"
     out="$(bash "${sb}" --repo "${bt}/pos" 2>&1)" || { echo "SELF-TEST FAIL: pos failed: ${out}" >&2; return 1; }
-    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S, T, U, V GREEN"
+    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S, T, U, V, W GREEN"
 
     write_clean_ext_fixture "${bt}/sab_l"
     sed -i 's/stride_px: 64/stride_px: 8/' "${bt}/sab_l/src/server/image_api_ext.v"
@@ -1177,7 +1297,23 @@ run_self_test() {
     sed -i 's/,"kind":"image"//g' "${bt}/sab_v3/src/server/image_agent_session.v"
     assert_ext_sabotage_fails "sabotage-V3-missing-staged-kind" "${bt}/sab_v3" "FAIL [agent_surface_dom_and_wire_contract]"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 33 sabotage RED proofs passed)"
+    write_clean_ext_fixture "${bt}/sab_w1"
+    sed -i 's/u64(8)/u64(2)/' "${bt}/sab_w1/src/diffusion/exl3_linear.v"
+    assert_ext_sabotage_fails "sabotage-W1-low-vram-floor" "${bt}/sab_w1" "FAIL [exl3_dequant_cache_vram_guard]"
+
+    write_clean_ext_fixture "${bt}/sab_w2"
+    sed -i '/exl3_dequant_cache_max_bytes/d' "${bt}/sab_w2/src/diffusion/exl3_linear.v"
+    assert_ext_sabotage_fails "sabotage-W2-missing-max-bytes" "${bt}/sab_w2" "FAIL [exl3_dequant_cache_vram_guard]"
+
+    write_clean_ext_fixture "${bt}/sab_w3"
+    sed -i 's/u64(4)/u64(8)/' "${bt}/sab_w3/src/diffusion/exl3_linear.v"
+    assert_ext_sabotage_fails "sabotage-W3-over-cap" "${bt}/sab_w3" "FAIL [exl3_dequant_cache_vram_guard]"
+
+    write_clean_ext_fixture "${bt}/sab_w4"
+    sed -i 's/exl3_dequant_cache_can_fit(free_b, current_cached_bytes,/exl3_dequant_cache_can_fit(free_b, u64(0),/' "${bt}/sab_w4/src/diffusion/gpu_runner.v"
+    assert_ext_sabotage_fails "sabotage-W4-runner-missing-cached-arg" "${bt}/sab_w4" "FAIL [exl3_dequant_cache_vram_guard]"
+
+    echo "SELF-TEST VERDICT: GREEN (1 positive + 37 sabotage RED proofs passed)"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then

@@ -219,3 +219,31 @@ fn test_exl3_mul1_mul24_and_suh_svh_validation() {
 		assert false, 'non-128-aligned out_features=320 with svh must fail'
 	}
 }
+
+fn test_exl3_dequant_cache_vram_and_cap_bounds() {
+	gib := u64(1024) * 1024 * 1024
+	assert exl3_dequant_cache_min_free_vram_bytes >= u64(8) * gib
+	assert exl3_dequant_cache_max_bytes <= u64(4) * gib
+
+	// 1024 x 1024 matrix -> 2 MiB BF16 persistent + 4 MiB FP32 transient = 6 MiB peak.
+	k_dim := 1024
+	n_dim := 1024
+	bf16_bytes := u64(k_dim) * u64(n_dim) * u64(2)
+	f32_bytes := u64(k_dim) * u64(n_dim) * u64(4)
+	peak_bytes := bf16_bytes + f32_bytes
+	exact_min_free := exl3_dequant_cache_min_free_vram_bytes + peak_bytes
+
+	// Must reject when free VRAM would leave < 8 GiB headroom.
+	assert !exl3_dequant_cache_can_fit(exact_min_free - 1, 0, k_dim, n_dim)
+	assert !exl3_dequant_cache_can_fit(u64(8) * gib, 0, k_dim, n_dim)
+
+	// Must reject when current_cached_bytes + bf16_bytes > 4 GiB cap.
+	over_cap_cached := exl3_dequant_cache_max_bytes - bf16_bytes + 1
+	assert !exl3_dequant_cache_can_fit(u64(24) * gib, over_cap_cached, k_dim, n_dim)
+	assert !exl3_dequant_cache_can_fit(u64(24) * gib, exl3_dequant_cache_max_bytes, k_dim, n_dim)
+
+	// Must accept when both free-VRAM headroom and cache cap bounds are satisfied.
+	exact_cap_cached := exl3_dequant_cache_max_bytes - bf16_bytes
+	assert exl3_dequant_cache_can_fit(exact_min_free, 0, k_dim, n_dim)
+	assert exl3_dequant_cache_can_fit(exact_min_free, exact_cap_cached, k_dim, n_dim)
+}
