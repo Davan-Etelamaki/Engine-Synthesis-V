@@ -33,45 +33,102 @@ __global__ void gdn_v2_all_conv_update_kernel(
 // ---------------------------------------------------------------------------
 // 2D-Parallel Halo-Split Conv1D+SiLU (half2/thread, zero __syncthreads()).
 // ---------------------------------------------------------------------------
-struct GdnConvHaloScratch {
-    std::mutex mu;
+constexpr int kConvHaloMaxDevices = 16;
+constexpr int kConvHaloMaxStreams = 32;
+
+struct ConvHaloRetiredNode {
+    void* ptr = nullptr;
+    ConvHaloRetiredNode* next = nullptr;
+};
+
+struct ConvHaloStreamSlot {
+    bool valid = false;
+    bool pinned_by_graph = false;
+    cudaStream_t stream = nullptr;
     void* ptr = nullptr;
     size_t cap = 0;
 };
 
-GdnConvHaloScratch& gdn_conv_halo_scratch(int dev_id) {
-    static GdnConvHaloScratch s_devs[16];
-    return s_devs[dev_id];
+struct GdnConvHaloScratchTable {
+    std::mutex mu;
+    ConvHaloStreamSlot slots[kConvHaloMaxDevices][kConvHaloMaxStreams];
+    ConvHaloRetiredNode* retired[kConvHaloMaxDevices] = {};
+};
+
+GdnConvHaloScratchTable& gdn_conv_halo_table() {
+    static GdnConvHaloScratchTable s_tbl;
+    return s_tbl;
 }
 
 void* gdn_ensure_conv_halo_scratch(size_t need_bytes, cudaStream_t cu_stream) {
+    if (need_bytes == 0) return nullptr;
     int dev_id = 0;
-    if (cudaGetDevice(&dev_id) != cudaSuccess || dev_id < 0 || dev_id >= 16) {
+    if (cudaGetDevice(&dev_id) != cudaSuccess || dev_id < 0 || dev_id >= kConvHaloMaxDevices) {
+        (void)cudaGetLastError();
         return nullptr;
-    }
-    GdnConvHaloScratch& s = gdn_conv_halo_scratch(dev_id);
-    std::lock_guard<std::mutex> lock(s.mu);
-    if (s.cap >= need_bytes && s.ptr != nullptr) {
-        return s.ptr;
     }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
+    const bool is_capturing = (cudaStreamIsCapturing(cu_stream, &cap_status) == cudaSuccess &&
+                               cap_status != cudaStreamCaptureStatusNone);
+    GdnConvHaloScratchTable& tbl = gdn_conv_halo_table();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+
+    int match = -1;
+    int free_idx = -1;
+    for (int i = 0; i < kConvHaloMaxStreams; ++i) {
+        if (tbl.slots[dev_id][i].valid) {
+            if (tbl.slots[dev_id][i].stream == cu_stream) {
+                match = i;
+                break;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
     }
-    if (s.ptr != nullptr) {
-        cudaStreamSynchronize(cu_stream);
-        cudaFree(s.ptr);
-        s.ptr = nullptr;
-        s.cap = 0;
+
+    if (match >= 0) {
+        ConvHaloStreamSlot& sl = tbl.slots[dev_id][match];
+        if (sl.cap >= need_bytes && sl.ptr != nullptr) {
+            if (is_capturing) sl.pinned_by_graph = true;
+            return sl.ptr;
+        }
+        if (is_capturing) return nullptr;
+        void* p = nullptr;
+        if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        if (sl.ptr != nullptr) {
+            if (cudaStreamSynchronize(cu_stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaFree(p);
+                return nullptr;
+            }
+            if (sl.pinned_by_graph) {
+                tbl.retired[dev_id] = new ConvHaloRetiredNode{sl.ptr, tbl.retired[dev_id]};
+            } else {
+                (void)cudaFree(sl.ptr);
+            }
+        }
+        sl.ptr = p;
+        sl.cap = need_bytes;
+        sl.pinned_by_graph = false;
+        return sl.ptr;
     }
+
+    if (free_idx < 0 || is_capturing) return nullptr;
     void* p = nullptr;
     if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
         return nullptr;
     }
-    s.ptr = p;
-    s.cap = need_bytes;
-    return s.ptr;
+    ConvHaloStreamSlot& sl = tbl.slots[dev_id][free_idx];
+    sl.valid = true;
+    sl.pinned_by_graph = false;
+    sl.stream = cu_stream;
+    sl.ptr = p;
+    sl.cap = need_bytes;
+    return sl.ptr;
 }
 
 __global__ __launch_bounds__(128)

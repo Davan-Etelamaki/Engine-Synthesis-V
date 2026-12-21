@@ -641,7 +641,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
         unsigned int prev = atomicAdd(&g_moe_router_done[0], 1u);
 #endif
         bool is_last = (prev + 1u == gridDim.x);
-        if (is_last) g_moe_router_done[0] = 0u;
+        if (is_last) atomicExch(&g_moe_router_done[0], 0u);
         sh_is_last = is_last ? 1 : 0;
     }
     __syncthreads();

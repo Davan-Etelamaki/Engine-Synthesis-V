@@ -342,8 +342,9 @@ pub fn (pt &PageTable) bytes_per_token(num_kv_layers int, num_kv_heads int, head
 pub fn (mut pt PageTable) configure_host_kv(resident_tokens int, sysmem_kv_mb int) {
 	ps := if pt.page_size > 0 { pt.page_size } else { 256 }
 	res_pages := if resident_tokens > 0 { (resident_tokens + ps - 1) / ps } else { 0 }
+	new_pool := new_host_kv_stream_pool(res_pages, sysmem_kv_mb)
 	pt.host_kv_pool.free_all()
-	pt.host_kv_pool = new_host_kv_stream_pool(res_pages, sysmem_kv_mb)
+	pt.host_kv_pool = new_pool
 	if sysmem_kv_mb > 0 {
 		pt.max_ram_bytes = u64(sysmem_kv_mb) * 1024 * 1024
 	}
@@ -525,11 +526,10 @@ pub fn (mut pt PageTable) drain_pending_ram_demotions(max_items int) int {
 		}
 		if pt.disk_tier != unsafe { nil } {
 			pt.demote_ram_to_disk(old_h) or {
-				pt.ram_delete_page(old_h)
-				pt.host_kv_pool.remove_page(old_h, 0)
+				eprintln('[pagetable] demote_ram_to_disk failed for page ${old_h}: ${err}; retaining in RAM')
+				pt.ram_lru_touch(old_h)
 				u64(0)
 			}
-			pt.ram_delete_page(old_h)
 		} else {
 			pt.ram_delete_page(old_h)
 			pt.host_kv_pool.remove_page(old_h, 0)
@@ -611,11 +611,10 @@ fn (mut pt PageTable) store_offloaded_prefix_page_inner(phash u64, data []u8, de
 				pt.pending_ram_demotions << old_h
 			} else {
 				pt.demote_ram_to_disk(old_h) or {
-					pt.ram_delete_page(old_h)
-					pt.host_kv_pool.remove_page(old_h, 0)
-					u64(0)
+					eprintln('[pagetable] demote_ram_to_disk failed for page ${old_h}: ${err}; retaining in RAM')
+					pt.ram_lru_touch(old_h)
+					break
 				}
-				pt.ram_delete_page(old_h)
 			}
 		} else {
 			pt.ram_delete_page(old_h)

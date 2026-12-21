@@ -4,6 +4,7 @@
 // and numeric bounds, sanitizes layer IDs/$last aliases, and rejects unknown ops.
 module server
 
+import diffusion
 import json2
 import math
 import strings
@@ -12,53 +13,6 @@ const prompt_assist_max_editor_ops = 16
 const prompt_assist_max_stack_layers_summary = 32
 const prompt_assist_max_op_depth = 4
 const prompt_assist_max_op_array_len = 64
-
-const prompt_assist_editor_op_allowlist = [
-	'stack.create',
-	'stack.update',
-	'stack.delete',
-	'stack.reorder',
-	'stack.duplicate',
-	'stack.merge',
-	'stack.clip_mask',
-	'stack.mask_attach',
-	'sel.shape',
-	'sel.wand',
-	'sel.color_range',
-	'sel.subject',
-	'sel.modify',
-	'sel.bool',
-	'tone.levels',
-	'tone.curves',
-	'tone.balance',
-	'tone.white_balance',
-	'tone.hsl',
-	'tone.shadow_highlight',
-	'tone.colorize',
-	'tone.gradient_map',
-	'tone.quantize',
-	'tone.desaturate',
-	'tone.auto_balance',
-	'fx.sharpen',
-	'fx.blur',
-	'fx.vignette',
-	'fx.grain',
-	'fx.pixelate',
-	'style.set',
-	'style.clear',
-	'xform.crop',
-	'xform.basic',
-	'xform.perspective',
-	'xform.liquify',
-	'draw.fill',
-	'draw.gradient',
-	'draw.stroke',
-	'draw.clone',
-	'draw.heal',
-	'draw.dodge_burn',
-	'draw.text',
-	'svg',
-]
 
 struct PromptAssistEditorOp {
 	op        string
@@ -283,7 +237,7 @@ fn parse_raw_editor_ops(raw json2.Any) []PromptAssistEditorOp {
 		} else {
 			''
 		}
-		if op_name !in prompt_assist_editor_op_allowlist {
+		if !diffusion.is_canonical_editor_op(op_name) {
 			eprintln('[prompt-assist] editor_op_dropped reason=unknown_op op=${sanitize_diag_snippet(op_name)}')
 			continue
 		}

@@ -262,7 +262,8 @@ pub fn write_safetensors(path string, tensors map[string]TensorSpec) ! {
 		for d in spec.shape {
 			shape_strs << d.str()
 		}
-		parts << '"${k}":{"dtype":"F32","shape":[${shape_strs.join(",")}],"data_offsets":[${offset},${offset + byte_len}]}'
+		k_json := json2.encode(k)
+		parts << '${k_json}:{"dtype":"F32","shape":[${shape_strs.join(",")}],"data_offsets":[${offset},${offset + byte_len}]}'
 		offset += byte_len
 	}
 	hdr_json := '{${parts.join(",")}}'
@@ -511,7 +512,8 @@ pub fn write_safetensors_bf16(path string, tensors map[string]TensorSpec) ! {
 		for d in spec.shape {
 			shape_strs << d.str()
 		}
-		parts << '"${k}":{"dtype":"${dt}","shape":[${shape_strs.join(",")}],"data_offsets":[${offset},${offset + byte_len}]}'
+		k_json := json2.encode(k)
+		parts << '${k_json}:{"dtype":"${dt}","shape":[${shape_strs.join(",")}],"data_offsets":[${offset},${offset + byte_len}]}'
 		offset += byte_len
 	}
 	hdr_json := '{${parts.join(",")}}'
@@ -568,7 +570,9 @@ pub fn write_safetensors_index(path string, weight_map map[string]string) ! {
 	keys.sort()
 	mut parts := []string{cap: keys.len}
 	for k in keys {
-		parts << '"${k}":"${weight_map[k]}"'
+		k_json := json2.encode(k)
+		v_json := json2.encode(weight_map[k])
+		parts << '${k_json}:${v_json}'
 	}
 	body := '{"metadata":{},"weight_map":{${parts.join(",")}}}'
 	os.write_file(path, body)!

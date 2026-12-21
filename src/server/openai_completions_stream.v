@@ -575,7 +575,7 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 			if !emit.headers_sent {
 				write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
 			} else {
-				write_sse_chunk(mut conn, 'event: error\ndata: {"error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {}
+				write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {}
 				write_sse_end(mut conn) or {}
 			}
 			return
@@ -933,7 +933,7 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 			if !emit.headers_sent {
 				write_http_response(mut conn, err_resp(.service_unavailable, 'Scheduler queue/batch capacity exceeded', 'overloaded'), false) or {}
 			} else {
-				write_sse_chunk(mut conn, 'event: error\ndata: {"error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {}
+				write_sse_chunk(mut conn, 'event: error\ndata: {"type":"error","error":{"message":"Scheduler queue/batch capacity exceeded","type":"overloaded_error","code":"overloaded"}}\n\n') or {}
 				write_sse_end(mut conn) or {}
 			}
 			return

@@ -1,60 +1,8 @@
 #include "moe/moe_common.cuh"
 #include "common/es_l2_hint.cuh"
 #include <atomic>
-#include <mutex>
 
 namespace {
-
-static float* get_ballot_dn_det_scratch(size_t need_floats, cudaStream_t stream) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    static std::mutex mu;
-    static float* ptrs[16] = {};
-    static size_t caps[16] = {};
-    std::lock_guard<std::mutex> lock(mu);
-    if (caps[dev] >= need_floats && ptrs[dev] != nullptr) {
-        return ptrs[dev];
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
-    }
-    if (ptrs[dev] != nullptr) {
-        cudaFree(ptrs[dev]);
-        ptrs[dev] = nullptr;
-        caps[dev] = 0;
-    }
-    size_t alloc_floats = need_floats < 131072u ? 131072u : need_floats;
-    float* p = nullptr;
-    if (cudaMalloc(&p, alloc_floats * sizeof(float)) != cudaSuccess) {
-        return nullptr;
-    }
-    ptrs[dev] = p;
-    caps[dev] = alloc_floats;
-    return p;
-}
-
-__global__ __launch_bounds__(128)
-void moe_ballot_dn_det_reduce_f32_kernel(
-    const float* __restrict__ det_partials,
-    float* __restrict__ out_f32,
-    int32_t hidden_dim,
-    int32_t dn_nchunks,
-    int32_t total_contributors)
-{
-    const int nb = (int)blockIdx.x;
-    const int r = (int)blockIdx.y;
-    const int col = nb * 128 + (int)threadIdx.x;
-    if (col >= hidden_dim) return;
-
-    const int64_t chunk_base = ((int64_t)r * dn_nchunks + nb) * total_contributors * 128 + (int)threadIdx.x;
-    float sum = 0.0f;
-    for (int c = 0; c < total_contributors; ++c) {
-        sum += __ldcg(det_partials + chunk_base + (int64_t)c * 128);
-    }
-    out_f32[(int64_t)r * hidden_dim + col] = sum;
-}
 
 static std::atomic<int32_t> g_moe_ballot_verify_enabled{0};
 
@@ -1377,7 +1325,7 @@ cudaError_t launch_moe_ballot_dn(
     const int32_t dn_nchunks = (hidden_dim + 127) >> 7;
     const size_t need_det = (size_t)rows * (size_t)dn_nchunks * (size_t)top_k * 128u;
     if (det_partials == nullptr) {
-        det_partials = get_ballot_dn_det_scratch(need_det, stream);
+        det_partials = get_moe_det_scratch(need_det, stream);
         if (det_partials == nullptr) {
             return cudaErrorMemoryAllocation;
         }
@@ -1393,10 +1341,8 @@ cudaError_t launch_moe_ballot_dn(
     if (err != cudaSuccess) return err;
 
     if (fused_out_f16 == nullptr || done_counters == nullptr) {
-        dim3 red_grid((unsigned)dn_nchunks, (unsigned)rows, 1u);
-        moe_ballot_dn_det_reduce_f32_kernel<<<red_grid, 128, 0, stream>>>(
-            det_partials, d_out_f32, hidden_dim, dn_nchunks, top_k);
-        return cudaGetLastError();
+        return launch_moe_det_reduce_to_f32(
+            det_partials, d_out_f32, hidden_dim, dn_nchunks, top_k, rows, stream);
     }
     return cudaSuccess;
 }

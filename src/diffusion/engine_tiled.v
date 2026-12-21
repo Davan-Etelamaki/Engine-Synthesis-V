@@ -129,11 +129,31 @@ fn build_pass1_seam_mask(plan &TilePlan) []f32 {
 }
 
 fn mask_pixel_luma_f32(pixels []u8, off int, ch int) f32 {
+	if ch <= 0 || off < 0 || off >= pixels.len {
+		return f32(0.0)
+	}
+	if ch == 1 {
+		return f32(pixels[off]) / f32(255.0)
+	}
+	if ch == 2 {
+		if off + 1 >= pixels.len {
+			return f32(pixels[off]) / f32(255.0)
+		}
+		g := f32(pixels[off]) / f32(255.0)
+		a := f32(pixels[off + 1]) / f32(255.0)
+		if pixels[off] == 0 && a > 0.0 {
+			return a
+		}
+		return g * a
+	}
+	if off + 2 >= pixels.len {
+		return f32(pixels[off]) / f32(255.0)
+	}
 	r := f32(pixels[off])
 	g := f32(pixels[off + 1])
 	b := f32(pixels[off + 2])
 	luma := (f32(0.299) * r + f32(0.587) * g + f32(0.114) * b) / f32(255.0)
-	if ch >= 4 {
+	if ch >= 4 && off + 3 < pixels.len {
 		a := f32(pixels[off + 3]) / f32(255.0)
 		if r == 0.0 && g == 0.0 && b == 0.0 && a > 0.0 {
 			return a

@@ -4,6 +4,7 @@
 module server
 
 import config
+import diffusion
 import json2
 import kv
 import net.http
@@ -409,7 +410,8 @@ fn test_editor_ops_protocol_layer_stack_and_30_blend_modes() {
 	assert normalize_prompt_assist_blend_mode('not_a_mode') == 'normal'
 
 	// 2. Every single allowlisted op across all 7 families parses cleanly; unknown ops rejected.
-	for op_name in prompt_assist_editor_op_allowlist {
+	for spec in diffusion.canonical_image_op_schemas() {
+		op_name := spec.op
 		args_json := if op_name == 'svg' {
 			'{"svg":"<svg xmlns=\\"http://www.w3.org/2000/svg\\"></svg>","x":0.5,"y":0.5,"color":"#ff8800","blend":"soft_light"}'
 		} else {

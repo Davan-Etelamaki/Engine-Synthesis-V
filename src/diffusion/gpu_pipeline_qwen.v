@@ -430,9 +430,32 @@ fn qp_blend_output_pixels(gen_pixels []u8, width int, height int, out_ch int, in
 	rgb_init := normalize_init_image_rgb(&init_img, width, height) or { return gen_pixels }
 	mut blended := gen_pixels.clone()
 	for y := 0; y < height; y++ {
+		my := (y * m.height) / height
+		cy := if my < 0 {
+			0
+		} else if my >= m.height {
+			m.height - 1
+		} else {
+			my
+		}
 		for x := 0; x < width; x++ {
-			mv := qp_sample_pixel_channel(&m, x, y, width, height, 0)
-			alpha := f32(mv) / f32(255.0)
+			mx := (x * m.width) / width
+			cx := if mx < 0 {
+				0
+			} else if mx >= m.width {
+				m.width - 1
+			} else {
+				mx
+			}
+			moff := (cy * m.width + cx) * m.channels
+			raw_alpha := mask_pixel_luma_f32(m.pixels, moff, m.channels)
+			alpha := if raw_alpha <= 0.0 {
+				f32(0.0)
+			} else if raw_alpha >= 1.0 {
+				f32(1.0)
+			} else {
+				raw_alpha
+			}
 			inv := f32(1.0) - alpha
 			base := (y * width + x) * out_ch
 			rgb_base := (y * width + x) * 3

@@ -146,6 +146,7 @@ pub:
 	bounce_slots_total int
 pub mut:
 	bounce_slots_free   int
+	free_bounce_slots   []int
 	cancel_epoch        u64
 	next_cmd_id         u64
 	urgent_ring         TransferTierRing
@@ -166,10 +167,15 @@ pub fn new_async_transfer_ring(per_tier_cap int, bounce_slots int) !AsyncTransfe
 	if bounce_slots < 0 {
 		return error('bounce_slots must be non-negative, got ${bounce_slots}')
 	}
+	mut free_bounce_slots := []int{cap: bounce_slots}
+	for i := bounce_slots - 1; i >= 0; i-- {
+		free_bounce_slots << i
+	}
 	return AsyncTransferRing{
 		per_tier_cap:       per_tier_cap
 		bounce_slots_total: bounce_slots
 		bounce_slots_free:  bounce_slots
+		free_bounce_slots:  free_bounce_slots
 		cancel_epoch:       1
 		next_cmd_id:        1
 		urgent_ring:        new_transfer_tier_ring(per_tier_cap)
@@ -245,7 +251,7 @@ pub fn (mut r AsyncTransferRing) advance_cancel_epoch() u64 {
 // blocking non-disk_to_dev transfers when bounce_slots_free == 0, and routes
 // dev_to_host onto the dedicated full-duplex D2H lane.
 pub fn (mut r AsyncTransferRing) dispatch_next() !TransferCommand {
-	allow_d2d := r.bounce_slots_free > 0
+	allow_d2d := r.free_bounce_slots.len > 0
 	mut saw_blocked_d2d := false
 	mut cmd := TransferCommand{}
 	mut found := false
@@ -291,8 +297,9 @@ pub fn (mut r AsyncTransferRing) dispatch_next() !TransferCommand {
 		return error('no eligible transfer commands queued')
 	}
 	if cmd.direction == .disk_to_dev {
-		r.bounce_slots_free--
-		cmd.bounce_slot = r.bounce_slots_total - r.bounce_slots_free - 1
+		slot := r.free_bounce_slots.pop()
+		r.bounce_slots_free = r.free_bounce_slots.len
+		cmd.bounce_slot = slot
 	}
 	cmd.status = .in_flight
 	if cmd.direction == .dev_to_host {
@@ -331,8 +338,10 @@ pub fn (mut r AsyncTransferRing) complete_transfer(cmd_id u64, faulted bool) !u6
 	} else {
 		r.in_flight_h2d.delete(found_idx)
 	}
-	if cmd.direction == .disk_to_dev && r.bounce_slots_free < r.bounce_slots_total {
-		r.bounce_slots_free++
+	if cmd.direction == .disk_to_dev && cmd.bounce_slot >= 0
+		&& cmd.bounce_slot < r.bounce_slots_total {
+		r.free_bounce_slots << cmd.bounce_slot
+		r.bounce_slots_free = r.free_bounce_slots.len
 	}
 	cookie := make_completion_cookie(cmd_id, faulted)
 	cmd.cookie_value = cookie
@@ -349,10 +358,11 @@ pub fn (mut r AsyncTransferRing) complete_transfer(cmd_id u64, faulted bool) !u6
 // read_completion_payload_safe enforces the bit-63 fault sentinel invariant:
 // callers are blocked from consuming any transfer whose completion cookie has
 // bit 63 set.
-pub fn (r &AsyncTransferRing) read_completion_payload_safe(cmd_id u64) !u64 {
+pub fn (mut r AsyncTransferRing) read_completion_payload_safe(cmd_id u64) !u64 {
 	cookie := r.completions[cmd_id] or {
 		return error('transfer cmd_id=${cmd_id} has not completed')
 	}
+	r.completions.delete(cmd_id)
 	if completion_cookie_is_fault(cookie) {
 		return error('DMA completion fault sentinel (bit 63) set for cmd_id=${cmd_id}')
 	}

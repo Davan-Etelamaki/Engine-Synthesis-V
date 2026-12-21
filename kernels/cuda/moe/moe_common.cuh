@@ -3,6 +3,8 @@
 #include "gemv/gemv_common.cuh"
 #include "common/es_l2_hint.cuh"
 #include "common/es_pdl.cuh"
+#include <cstdio>
+#include <mutex>
 
 inline constexpr int32_t MOE_MAX_EXPERTS = 2048;
 inline constexpr int32_t MOE_GROUP_TM = 64;
@@ -1144,6 +1146,121 @@ cudaError_t launch_moe_det_reduce_f16_to_f16(
     int32_t rows,
     int32_t top_k,
     int32_t hidden_dim,
+    cudaStream_t stream);
+
+inline constexpr int kMoeDetMaxDevices = 16;
+inline constexpr int kMoeDetMaxStreams = 32;
+
+struct MoeDetRetiredNode {
+    float* ptr = nullptr;
+    MoeDetRetiredNode* next = nullptr;
+};
+
+struct MoeDetStreamSlot {
+    bool valid = false;
+    bool pinned_by_graph = false;
+    cudaStream_t stream = nullptr;
+    float* ptr = nullptr;
+    size_t cap_floats = 0;
+};
+
+struct MoeDetScratchTable {
+    std::mutex mu;
+    MoeDetStreamSlot slots[kMoeDetMaxDevices][kMoeDetMaxStreams];
+    MoeDetRetiredNode* retired[kMoeDetMaxDevices] = {};
+};
+
+inline MoeDetScratchTable& moe_det_scratch_table() {
+    static MoeDetScratchTable tbl;
+    return tbl;
+}
+
+inline float* get_moe_det_scratch(size_t need_floats, cudaStream_t stream) {
+    if (need_floats == 0) return nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMoeDetMaxDevices) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool is_capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                               cap_status != cudaStreamCaptureStatusNone);
+    MoeDetScratchTable& tbl = moe_det_scratch_table();
+    std::lock_guard<std::mutex> lock(tbl.mu);
+
+    int match = -1;
+    int free_idx = -1;
+    for (int i = 0; i < kMoeDetMaxStreams; ++i) {
+        if (tbl.slots[dev][i].valid) {
+            if (tbl.slots[dev][i].stream == stream) {
+                match = i;
+                break;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+
+    if (match >= 0) {
+        MoeDetStreamSlot& sl = tbl.slots[dev][match];
+        if (sl.cap_floats >= need_floats && sl.ptr != nullptr) {
+            if (is_capturing) sl.pinned_by_graph = true;
+            return sl.ptr;
+        }
+        if (is_capturing) return nullptr;
+        const size_t alloc_floats = need_floats < 131072u ? 131072u : need_floats;
+        float* new_ptr = nullptr;
+        cudaError_t err_m = cudaMalloc(&new_ptr, alloc_floats * sizeof(float));
+        if (err_m != cudaSuccess) {
+            fprintf(stderr, "[moe_det_scratch] cudaMalloc(%zu) failed: %s\n",
+                    alloc_floats * sizeof(float), cudaGetErrorString(err_m));
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        if (sl.ptr != nullptr) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaFree(new_ptr);
+                return nullptr;
+            }
+            if (sl.pinned_by_graph) {
+                tbl.retired[dev] = new MoeDetRetiredNode{sl.ptr, tbl.retired[dev]};
+            } else {
+                (void)cudaFree(sl.ptr);
+            }
+        }
+        sl.ptr = new_ptr;
+        sl.cap_floats = alloc_floats;
+        sl.pinned_by_graph = false;
+        return sl.ptr;
+    }
+
+    if (free_idx < 0 || is_capturing) return nullptr;
+    const size_t alloc_floats = need_floats < 131072u ? 131072u : need_floats;
+    float* new_ptr = nullptr;
+    cudaError_t err_m = cudaMalloc(&new_ptr, alloc_floats * sizeof(float));
+    if (err_m != cudaSuccess) {
+        fprintf(stderr, "[moe_det_scratch] cudaMalloc(%zu) failed: %s\n",
+                alloc_floats * sizeof(float), cudaGetErrorString(err_m));
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    MoeDetStreamSlot& sl = tbl.slots[dev][free_idx];
+    sl.valid = true;
+    sl.pinned_by_graph = false;
+    sl.stream = stream;
+    sl.ptr = new_ptr;
+    sl.cap_floats = alloc_floats;
+    return sl.ptr;
+}
+
+cudaError_t launch_moe_det_reduce_to_f32(
+    const float* det_partials,
+    float* out_f32,
+    int32_t hidden_dim,
+    int32_t dn_nchunks,
+    int32_t total_contributors,
+    int32_t rows,
     cudaStream_t stream);
 
 cudaError_t launch_moe_svh_scatter_add_padded_f16(

@@ -1,5 +1,4 @@
 #include "moe/moe_common.cuh"
-#include <mutex>
 
 namespace {
 
@@ -26,38 +25,8 @@ __device__ __forceinline__ uint32_t moe_dn_pdl_prefetch_u4(const uint32_t* ptr, 
 }
 #endif
 
-static float* get_dn_det_scratch(size_t need_floats, cudaStream_t stream) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    static std::mutex mu;
-    static float* ptrs[16] = {};
-    static size_t caps[16] = {};
-    std::lock_guard<std::mutex> lock(mu);
-    if (caps[dev] >= need_floats && ptrs[dev] != nullptr) {
-        return ptrs[dev];
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return nullptr;
-    }
-    if (ptrs[dev] != nullptr) {
-        cudaFree(ptrs[dev]);
-        ptrs[dev] = nullptr;
-        caps[dev] = 0;
-    }
-    size_t alloc_floats = need_floats < 131072u ? 131072u : need_floats;
-    float* p = nullptr;
-    if (cudaMalloc(&p, alloc_floats * sizeof(float)) != cudaSuccess) {
-        return nullptr;
-    }
-    ptrs[dev] = p;
-    caps[dev] = alloc_floats;
-    return p;
-}
-
 __global__ __launch_bounds__(128)
-void moe_dn_det_reduce_to_f32_kernel(
+void moe_det_reduce_to_f32_kernel(
     const float* __restrict__ det_partials,
     float* __restrict__ out_f32,
     int32_t hidden_dim,
@@ -599,7 +568,7 @@ void moe_exl3_down_accum_kernel(
             const int done = atomicAdd(&done_counters[counter_idx], 1) + 1;
 #endif
             if (done == total_contributors) {
-                done_counters[counter_idx] = 0;
+                atomicExch(&done_counters[counter_idx], 0);
                 sh_is_last = 1;
             } else {
                 sh_is_last = 0;
@@ -699,6 +668,24 @@ static cudaError_t launch_moe_dn_decode_cb(
 
 namespace es_internal {
 
+cudaError_t launch_moe_det_reduce_to_f32(
+    const float* det_partials,
+    float* out_f32,
+    int32_t hidden_dim,
+    int32_t dn_nchunks,
+    int32_t total_contributors,
+    int32_t rows,
+    cudaStream_t stream)
+{
+    if (rows <= 0 || rows > 65535 || dn_nchunks <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    dim3 red_grid((unsigned)dn_nchunks, (unsigned)rows, 1u);
+    moe_det_reduce_to_f32_kernel<<<red_grid, 128, 0, stream>>>(
+        det_partials, out_f32, hidden_dim, dn_nchunks, total_contributors);
+    return cudaGetLastError();
+}
+
 cudaError_t launch_moe_dn_decode(
     int32_t bits, int32_t cb, int32_t split_k,
     cudaStream_t stream, dim3 dn_grid,
@@ -712,7 +699,7 @@ cudaError_t launch_moe_dn_decode(
     const int32_t total_contributors = top_k * split_k;
     const size_t need_det = (size_t)rows * (size_t)dn_nchunks * (size_t)total_contributors * 128u;
     if (det_partials == nullptr) {
-        det_partials = get_dn_det_scratch(need_det, stream);
+        det_partials = get_moe_det_scratch(need_det, stream);
         if (det_partials == nullptr) {
             return cudaErrorMemoryAllocation;
         }
@@ -746,13 +733,8 @@ cudaError_t launch_moe_dn_decode(
     if (fused_out_f16 != nullptr) {
         return cudaSuccess;
     }
-    if (rows <= 0 || rows > 65535) {
-        return cudaErrorInvalidValue;
-    }
-    dim3 red_grid((unsigned)dn_nchunks, (unsigned)rows, 1u);
-    moe_dn_det_reduce_to_f32_kernel<<<red_grid, 128, 0, stream>>>(
-        det_partials, d_out_f32, hidden_dim, dn_nchunks, total_contributors);
-    return cudaGetLastError();
+    return launch_moe_det_reduce_to_f32(
+        det_partials, d_out_f32, hidden_dim, dn_nchunks, total_contributors, rows, stream);
 }
 
 }  // namespace es_internal

@@ -1331,7 +1331,8 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 				e.errors_total++
 				return err
 			}
-			composited := paste_feathered_crop(&init_px, &patch_px, &processed_mask, crop_box) or {
+			paste_mask := binarize_mask_for_paste(&processed_mask)
+			composited := paste_feathered_crop(&init_px, &patch_px, &paste_mask, crop_box) or {
 				e.errors_total++
 				return err
 			}

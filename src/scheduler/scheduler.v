@@ -893,10 +893,12 @@ fn (mut s Scheduler) ensure_free_pages_protecting(need int, protect_jids []int) 
 					mut offloaded_ok := false
 					if data := exp_fn(v.page_id) {
 						_ = s.cluster_ctrl.check_kv_p2p_offload(u64(v.page_id) * 4096, u64(data.len))
+						mut stored := true
 						s.pt.store_offloaded_prefix_page(phash, data) or {
-							offloaded_ok = false
+							stored = false
 						}
-						if phash in s.pt.ram_pages || (s.pt.disk_tier != unsafe { nil } && phash in s.pt.disk_pages) {
+						if stored
+							&& (phash in s.pt.ram_pages || (s.pt.disk_tier != unsafe { nil } && phash in s.pt.disk_pages)) {
 							offloaded_ok = true
 						}
 					}

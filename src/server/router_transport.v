@@ -723,6 +723,11 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 				return
 			}
 			mut ws_tenant_key := ''
+			defer {
+				if ws_tenant_key.len > 0 {
+					h.tenant_quotas.release_slot(ws_tenant_key)
+				}
+			}
 			if h.tenant_quotas.tenants.len > 0 {
 				presented := extract_presented_api_key(req)
 				if presented.len == 0 {
@@ -739,13 +744,15 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 			mut ws_lane := LaneAdmissionReservation{
 				released: true
 			}
+			defer {
+				if h.lane_admission != unsafe { nil } && !ws_lane.released {
+					h.lane_admission.release(mut ws_lane)
+				}
+			}
 			if h.lane_admission != unsafe { nil } {
 				if res := h.lane_admission.admit('inference', 1) {
 					ws_lane = res
 					if ws_lane.outcome == .shed_enforced {
-						if ws_tenant_key.len > 0 {
-							h.tenant_quotas.release_slot(ws_tenant_key)
-						}
 						write_http_response(mut conn, err_resp(.too_many_requests, 'Inference lane overloaded', 'lane_admission_shed'), false) or {}
 						return
 					}
@@ -753,12 +760,6 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 			}
 			mut ws_p3 := p3_compat_state()
 			if sup_resp := ws_p3.check_supervisor_inference_gate(path) {
-				if h.lane_admission != unsafe { nil } && !ws_lane.released {
-					h.lane_admission.release(mut ws_lane)
-				}
-				if ws_tenant_key.len > 0 {
-					h.tenant_quotas.release_slot(ws_tenant_key)
-				}
 				write_http_response(mut conn, sup_resp, false) or {}
 				return
 			}
@@ -766,12 +767,6 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 				h.serve_prefill_websocket(req, mut reader, mut conn)
 			} else {
 				h.serve_responses_websocket(req, mut reader, mut conn)
-			}
-			if h.lane_admission != unsafe { nil } && !ws_lane.released {
-				h.lane_admission.release(mut ws_lane)
-			}
-			if ws_tenant_key.len > 0 {
-				h.tenant_quotas.release_slot(ws_tenant_key)
 			}
 			return
 		}

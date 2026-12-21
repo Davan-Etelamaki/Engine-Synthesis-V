@@ -69,9 +69,25 @@ pub mut:
 }
 
 pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec string) {
+	if rt.model_fp == model_fp && rt.lora_id == lora_id && rt.kv_codec == kv_codec {
+		return
+	}
 	rt.model_fp = model_fp
 	rt.lora_id = lora_id
 	rt.kv_codec = kv_codec
+	root := RadixNode{
+		page_id:  -1
+		parent:   -1
+		children: map[u64]int{}
+		alive:    true
+	}
+	rt.nodes = [root]
+	rt.free_nodes = []int{}
+	rt.total_pages = 0
+	rt.lru_heap = []EvictHeapEntry{}
+	rt.lru_heap_pos = map[int]int{}
+	rt.lru_heap_ready = true
+	rt.img_span_hash_cache = map[u64]u64{}
 }
 
 pub fn (rt &RadixTree) salt_hash() u64 {
@@ -544,10 +560,6 @@ pub fn compute_block_chained_hashes_salted(tokens []u32, page_size int, salt u64
 		out[b] = prev
 	}
 	return out
-}
-
-pub fn compute_block_chained_hashes(tokens []u32, page_size int) []u64 {
-	return compute_block_chained_hashes_salted(tokens, page_size, 0)
 }
 
 pub fn (rt &RadixTree) node_chained_hash(node_idx int) u64 {

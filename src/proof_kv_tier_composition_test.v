@@ -179,7 +179,7 @@ fn mp2_flip_single_byte_in_file(path string, byte_offset u64) ! {
 fn mp2_run_prefix(mut sched scheduler.Scheduler, mut expected_by_prefix map[int][][]u8, mut hashes_by_prefix map[int][]u64, mut prefixes map[int][]u32, idx int, page_size int, prefix_len int) {
 	pref, prompt := mp2_make_prompt(idx, prefix_len, u32(90000 + idx))
 	prefixes[idx] = pref
-	chashes := kv.compute_block_chained_hashes(pref, page_size)
+	chashes := kv.compute_block_chained_hashes_salted(pref, page_size, 0)
 	assert chashes.len == 2
 	hashes_by_prefix[idx] = chashes
 
@@ -450,7 +450,7 @@ fn test_kv_tier_composition_sabotage_disk_corruption_rejected() {
 	for idx in 1 .. 5 {
 		pref, prompt := mp2_make_prompt(idx, prefix_len, u32(88000 + idx))
 		prefixes[idx] = pref
-		hashes_by_prefix[idx] = kv.compute_block_chained_hashes(pref, page_size)
+		hashes_by_prefix[idx] = kv.compute_block_chained_hashes_salted(pref, page_size, 0)
 		_ := sched.submit_request(scheduler.SubmitReq{
 			prompt_tokens:  prompt
 			max_new_tokens: 1

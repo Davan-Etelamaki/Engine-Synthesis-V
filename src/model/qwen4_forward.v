@@ -1156,18 +1156,21 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 			eff_new = en
 			ring_starts[0] = i32(ring_start)
 		} else {
-			if bsz * eff_new > cap {
-				eff_new = if cap / bsz > 0 { cap / bsz } else { 1 }
-			}
+			per_slot_cap := if cap / bsz > 0 { cap / bsz } else { 1 }
 			for b := 0; b < bsz; b++ {
 				pos_idx := b * batch.extra_tokens
-				ring_starts[b] = if pos_idx < batch.positions.len {
-					batch.positions[pos_idx]
+				start_p := if pos_idx < batch.positions.len {
+					int(batch.positions[pos_idx])
 				} else if b < seq_host.len {
-					seq_host[b]
+					int(seq_host[b])
 				} else {
-					i32(0)
+					0
 				}
+				en, _, ring_start := dflash_prefill_ring_window(start_p, batch.extra_tokens, per_slot_cap)
+				if b == 0 {
+					eff_new = en
+				}
+				ring_starts[b] = i32(ring_start)
 			}
 		}
 		if eff_new > 0 {

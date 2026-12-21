@@ -563,6 +563,28 @@ pub fn mask_resize_with_mode(img &DecodedPixels, target_w int, target_h int, mod
 	}
 }
 
+// binarize_mask_for_paste converts any non-zero mask pixel to 255 while keeping
+// zero pixels at 0 so pasting an already-feathered inpaint patch preserves its
+// single-pass alpha blend instead of applying alpha^2 double-feathering.
+fn binarize_mask_for_paste(mask &DecodedPixels) DecodedPixels {
+	gray := mask_extract_gray(mask)
+	mut out := []u8{len: gray.len * 3}
+	for i, v in gray {
+		b := if v > 0 { u8(255) } else { u8(0) }
+		off := i * 3
+		out[off] = b
+		out[off + 1] = b
+		out[off + 2] = b
+	}
+	return DecodedPixels{
+		pixels:   out
+		width:    mask.width
+		height:   mask.height
+		channels: 3
+		mime:     mask.mime
+	}
+}
+
 // paste_feathered_crop composites patch back into base inside box using mask alpha.
 // Unmasked pixels outside box remain bit-exact identical to base.
 pub fn paste_feathered_crop(base &DecodedPixels, patch &DecodedPixels, mask &DecodedPixels, box InpaintCropBox) !DecodedPixels {

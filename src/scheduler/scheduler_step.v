@@ -85,8 +85,8 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg config.RuntimeConfig, ps 
 										}
 									}
 									if need_phash {
-										chashes := kv.compute_block_chained_hashes(j_prefix_keys[..snap_toks],
-											ps)
+										chashes := kv.compute_block_chained_hashes_salted(j_prefix_keys[..snap_toks],
+											ps, s.radix_tree.salt_hash())
 										for k := 0; k < prefix_pages.len
 											&& k < chashes.len; k++ {
 											pid := prefix_pages[k]
@@ -133,8 +133,8 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg config.RuntimeConfig, ps 
 				}
 			}
 			if need_phash {
-				chashes := kv.compute_block_chained_hashes(j_prefix_keys[..j.prefill_ingested],
-					ps)
+				chashes := kv.compute_block_chained_hashes_salted(j_prefix_keys[..j.prefill_ingested],
+					ps, s.radix_tree.salt_hash())
 				for k := 0; k < j.page_ids.len && k < chashes.len; k++ {
 					pid := j.page_ids[k]
 					if pid >= 0 && pid < s.pt.pages.len && chashes[k] != 0 {
@@ -1276,14 +1276,7 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				prompt_end := j.tokens.len - j.generated_tokens
 				prompt_toks := unsafe { j.tokens[..prompt_end] }
 				out_toks := unsafe { j.tokens[prompt_end..] }
-				_ = s.pt.response_cache.put(prompt_toks, kv.GreedyResponseParams{
-					temperature:   j.temperature
-					top_p:         j.top_p
-					top_k:         j.top_k
-					max_tokens:    j.max_new_tokens
-					seed:          i64(j.seed)
-					model_fp_hash: s.radix_tree.model_fp
-				}, out_toks, reason)
+				_ = s.pt.response_cache.put(prompt_toks, s.greedy_response_params(j), out_toks, reason)
 			}
 			s.completed_jobs++
 			s.release_job_resources(*j)
@@ -1347,4 +1340,31 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 	}
 	_ = total_proposed_step
 	return outputs
+}
+
+fn hash_stop_tokens(stop_tokens []u32) u64 {
+	if stop_tokens.len == 0 {
+		return 0
+	}
+	mut h := u64(0xcbf29ce484222325)
+	for tok in stop_tokens {
+		h ^= u64(tok)
+		h *= u64(0x100000001b3)
+	}
+	return h
+}
+
+fn (s &Scheduler) greedy_response_params(j &Job) kv.GreedyResponseParams {
+	return kv.GreedyResponseParams{
+		temperature:     j.temperature
+		top_p:           j.top_p
+		top_k:           j.top_k
+		max_tokens:      j.max_new_tokens
+		seed:            i64(j.seed)
+		grammar_hash:    0
+		model_fp_hash:   s.radix_tree.salt_hash()
+		stop_words_hash: hash_stop_tokens(j.stop_tokens)
+		enable_thinking: j.enable_thinking
+		loop_passes:     j.loop_passes
+	}
 }

@@ -227,11 +227,15 @@ pub fn translate_exl3_to_safetensors(in_path string, out_path string) ! {
 		if name.ends_with('.svh') && name.all_before_last('.svh') in exl3_stems {
 			continue
 		}
-		dt := store.tensor_dtype(name) or { continue }
+		dt := store.tensor_dtype(name) or {
+			return error('exl3_translate: failed to read dtype for tensor ${name}')
+		}
 		if !is_float_dtype(dt) {
 			continue
 		}
-		shape := store.tensor_shape(name) or { continue }
+		shape := store.tensor_shape(name) or {
+			return error('exl3_translate: failed to read shape for tensor ${name}')
+		}
 		if shape.len == 2 {
 			t := store.read_tensor_2d(name)!
 			out_tensors[name] = TensorSpec{shape: [t.rows, t.cols], data: t.data}

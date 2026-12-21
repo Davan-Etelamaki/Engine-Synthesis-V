@@ -149,6 +149,10 @@ pub fn (mut s Scheduler) ensure_resident_gdn_slot(job_idx int, protected_ids []i
 			mut slab := s.gdn_milestones.alloc_slot(ckpt_id, s.jobs[victim_idx].seq_len, []i64{}, 0) or {
 				return err
 			}
+			if s.gdn_milestones.last_evicted_ckpt >= 0
+				&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
+				s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+			}
 			hist, plen := snap_fn(s.jobs[victim_idx].gdn_slot, slab.gdn_ptr, slab.ple_ptr) or {
 				s.gdn_milestones.evict_slot(ckpt_id)
 				return err
@@ -213,6 +217,11 @@ fn (mut s Scheduler) restore_side_lane_slot() !BorrowedSlotLease {
 	for i := 0; i < s.jobs.len; i++ {
 		if s.jobs[i].id == owner_id {
 			return s.side_lane.restore_slot(mut s.jobs[i])
+		}
+	}
+	if released := s.side_lane.release_owner_exit(owner_id) {
+		if released.saved_gdn_slot >= 0 {
+			s.gdn_mgr.free_slot(released.saved_gdn_slot) or {}
 		}
 	}
 	return error('borrowed owner job ${owner_id} no longer present')

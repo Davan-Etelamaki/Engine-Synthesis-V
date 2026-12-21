@@ -102,13 +102,14 @@ fn compute_staging_bytes(cfg &config.RuntimeConfig, hidden_size int, vocab_size 
 	} else {
 		eff_h * eff_v * u64(2)
 	}
-	// When staged, reserve one recurrent staging slab per active context (bounded by ctx_count).
-	gdn_stage_bytes := if cfg.gdn_staged {
+	// When staged and contexts are active, reserve one shared recurrent staging slab.
+	// compute_recurrent_bytes_per_ctx already includes the 2x per-context staged copy,
+	// so do not multiply by ctx_count here to avoid double-counting gdn_staged.
+	gdn_stage_bytes := if cfg.gdn_staged && ctx_count > 0 {
 		rec_per_ctx / u64(2)
 	} else {
 		u64(0)
 	}
-	_ = ctx_count
 	return act_bytes + logits_bytes + head_alias_bytes + gdn_stage_bytes
 }
 
@@ -167,6 +168,8 @@ pub fn compute_plan(cfg config.RuntimeConfig, card_gib f64, hbm_bw_gbs f64) Plan
 					}
 				}
 			}
+		} else {
+			eprintln('[planner] load_model_manifest failed for ${cfg.model_dir}: ${err}; falling back to default architecture estimates')
 		}
 	}
 	if cfg.kva_split_layer >= 0 && cfg.kva_split_layer < num_kv_layers {

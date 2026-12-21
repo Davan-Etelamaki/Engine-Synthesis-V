@@ -110,54 +110,98 @@ struct NcMoeRetiredPtr {
     NcMoeRetiredPtr* next;
 };
 
+constexpr int kNcMoeMaxDevs = 16;
+constexpr int kNcMoeMaxStreams = 32;
+
+struct NcMoeF32Slot {
+    bool valid = false;
+    bool pinned_by_graph = false;
+    cudaStream_t stream = nullptr;
+    float* ptr = nullptr;
+    size_t cap = 0;
+};
+
+struct NcMoeF32Table {
+    std::mutex mu;
+    NcMoeF32Slot slots[2][kNcMoeMaxDevs][kNcMoeMaxStreams];
+    NcMoeRetiredPtr* retired[2][kNcMoeMaxDevs] = {};
+};
+
 static float* get_nc_moe_f32_scratch(size_t need_floats, bool eager_pool, cudaStream_t stream) {
+    if (need_floats == 0) return nullptr;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kNcMoeMaxDevs) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
     const int pool = eager_pool ? 1 : 0;
-    static std::mutex mu;
-    static float* ptrs[2][16] = {};
-    static size_t caps[2][16] = {};
-    static bool pinned_by_graph[2][16] = {};
-    static NcMoeRetiredPtr* retired[2][16] = {};
+    static NcMoeF32Table tbl;
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     const bool capturing =
         (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
          cap_status != cudaStreamCaptureStatusNone);
-    std::lock_guard<std::mutex> lock(mu);
-    if (caps[pool][dev] >= need_floats && ptrs[pool][dev] != nullptr) {
-        if (capturing) {
-            pinned_by_graph[pool][dev] = true;
+    std::lock_guard<std::mutex> lock(tbl.mu);
+
+    int match = -1;
+    int free_idx = -1;
+    for (int i = 0; i < kNcMoeMaxStreams; ++i) {
+        if (tbl.slots[pool][dev][i].valid) {
+            if (tbl.slots[pool][dev][i].stream == stream) {
+                match = i;
+                break;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
         }
-        return ptrs[pool][dev];
     }
-    if (capturing) {
-        return nullptr;
-    }
+
     size_t alloc_floats = need_floats < 131072u ? 131072u : need_floats;
     if (alloc_floats > SIZE_MAX / sizeof(float)) {
         return nullptr;
     }
+
+    if (match >= 0) {
+        NcMoeF32Slot& sl = tbl.slots[pool][dev][match];
+        if (sl.cap >= need_floats && sl.ptr != nullptr) {
+            if (capturing) sl.pinned_by_graph = true;
+            return sl.ptr;
+        }
+        if (capturing) return nullptr;
+        float* p = nullptr;
+        if (cudaMalloc(&p, alloc_floats * sizeof(float)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        if (sl.ptr != nullptr) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaFree(p);
+                return nullptr;
+            }
+            if (sl.pinned_by_graph) {
+                tbl.retired[pool][dev] = new NcMoeRetiredPtr{sl.ptr, tbl.retired[pool][dev]};
+            } else {
+                (void)cudaFree(sl.ptr);
+            }
+        }
+        sl.ptr = p;
+        sl.cap = alloc_floats;
+        sl.pinned_by_graph = false;
+        return p;
+    }
+
+    if (free_idx < 0 || capturing) return nullptr;
     float* p = nullptr;
     if (cudaMalloc(&p, alloc_floats * sizeof(float)) != cudaSuccess) {
         (void)cudaGetLastError();
         return nullptr;
     }
-    if (ptrs[pool][dev] != nullptr) {
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            (void)cudaGetLastError();
-            (void)cudaFree(p);
-            return nullptr;
-        }
-        if (pinned_by_graph[pool][dev]) {
-            // Keep pointers alive permanently if captured by any CUDA graph.
-            retired[pool][dev] = new NcMoeRetiredPtr{ptrs[pool][dev], retired[pool][dev]};
-        } else {
-            (void)cudaFree(ptrs[pool][dev]);
-        }
-        pinned_by_graph[pool][dev] = false;
-    }
-    ptrs[pool][dev] = p;
-    caps[pool][dev] = alloc_floats;
+    NcMoeF32Slot& sl = tbl.slots[pool][dev][free_idx];
+    sl.valid = true;
+    sl.pinned_by_graph = false;
+    sl.stream = stream;
+    sl.ptr = p;
+    sl.cap = alloc_floats;
     return p;
 }
 

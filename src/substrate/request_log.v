@@ -90,13 +90,17 @@ fn (mut l RotatingRequestLogger) rotate_locked() ! {
 	}
 	oldest := '${l.path}.${l.max_backups}'
 	if os.exists(oldest) {
-		os.rm(oldest) or {}
+		os.rm(oldest) or {
+			eprintln('[engine-synthesis] request_log rotate: failed to remove ${oldest}: ${err}')
+		}
 	}
 	for i := l.max_backups - 1; i >= 1; i-- {
 		src := '${l.path}.${i}'
 		dst := '${l.path}.${i + 1}'
 		if os.exists(src) {
-			os.mv(src, dst) or {}
+			os.mv(src, dst) or {
+				eprintln('[engine-synthesis] request_log rotate: failed to move ${src} -> ${dst}: ${err}')
+			}
 		}
 	}
 	if os.exists(l.path) {

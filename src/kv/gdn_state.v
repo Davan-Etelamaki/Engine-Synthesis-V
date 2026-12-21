@@ -689,7 +689,6 @@ pub fn (mut c GdnMilestoneCache) free_slabs() {
 }
 
 pub fn (mut c GdnMilestoneCache) configure_slabs(max_slots int, gdn_bytes u64, ple_bytes u64) {
-	c.free_slabs()
 	n := if max_slots > 0 { max_slots } else { 16 }
 	mut slabs := []&GdnMilestoneSlab{cap: n}
 	for i := 0; i < n; i++ {
@@ -739,6 +738,7 @@ pub fn (mut c GdnMilestoneCache) configure_slabs(max_slots int, gdn_bytes u64, p
 			in_use:    false
 		}
 	}
+	c.free_slabs()
 	c.slab_max_slots = n
 	c.slab_gdn_bytes = gdn_bytes
 	c.slab_ple_bytes = ple_bytes

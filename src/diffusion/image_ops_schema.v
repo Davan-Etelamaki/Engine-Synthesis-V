@@ -1,0 +1,345 @@
+// Single canonical schema table for all stateful image editor and server pixel ops.
+// Shared by /v1/image/ops route validation, AI Edit editor_ops allowlist, and contract tests.
+module diffusion
+
+pub struct ImageOpSchemaSpec {
+pub:
+	op               string
+	family           string
+	modes            []string
+	numeric_params   []string
+	top_level_fields []string
+	server_exec      bool
+	client_only      bool
+	summary          string
+}
+
+pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
+	return [
+		// Tone family (server GPU/SIMD executable)
+		ImageOpSchemaSpec{
+			op: 'tone.levels', family: 'tone'
+			numeric_params: ['in_black', 'in_white', 'gamma', 'out_black', 'out_white']
+			server_exec: true
+			summary: 'Input/output levels and gamma curve adjustment.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.curves', family: 'tone'
+			top_level_fields: ['points', 'curve_r', 'curve_g', 'curve_b']
+			server_exec: true
+			summary: 'Master and per-channel monotone cubic spline curves.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.balance', family: 'tone'
+			numeric_params: ['exposure', 'brightness', 'contrast', 'shadows_r', 'shadows_g',
+				'shadows_b', 'midtones_r', 'midtones_g', 'midtones_b', 'highlights_r',
+				'highlights_g', 'highlights_b']
+			server_exec: true
+			summary: 'Exposure, contrast, and 3-way RGB color balance.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.white_balance', family: 'tone'
+			numeric_params: ['temp', 'temperature', 'tint']
+			server_exec: true
+			summary: 'Color temperature and green-magenta tint shift.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.hsl', family: 'tone'
+			numeric_params: ['vibrance', 'saturation', 'hue', 'lightness']
+			server_exec: true
+			summary: 'Hue, saturation, vibrance, and lightness grading.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.shadow_highlight', family: 'tone'
+			numeric_params: ['shadows', 'highlights']
+			server_exec: true
+			summary: 'Shadow lift and highlight recovery.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.colorize', family: 'tone'
+			numeric_params: ['hue', 'saturation', 'lightness']
+			server_exec: true
+			summary: 'Monochrome hue/saturation colorization.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.gradient_map', family: 'tone'
+			top_level_fields: ['color', 'color2', 'stops']
+			server_exec: true
+			summary: 'Map luminance through a color gradient LUT.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.quantize', family: 'tone'
+			numeric_params: ['levels']
+			server_exec: true
+			summary: 'Posterize channel levels.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.desaturate', family: 'tone'
+			modes: ['luma', 'luminance', 'average', 'avg', 'lightness']
+			server_exec: true
+			summary: 'Convert pixels to grayscale.'
+		},
+		ImageOpSchemaSpec{
+			op: 'tone.auto_balance', family: 'tone'
+			server_exec: true
+			summary: 'Percentile-based automatic contrast stretch.'
+		},
+		// FX & Style family
+		ImageOpSchemaSpec{
+			op: 'fx.sharpen', family: 'fx'
+			numeric_params: ['radius', 'amount', 'threshold']
+			server_exec: true
+			summary: 'Unsharp mask sharpening.'
+		},
+		ImageOpSchemaSpec{
+			op: 'fx.blur', family: 'fx'
+			modes: ['gaussian', 'motion', 'surface', 'bilateral']
+			numeric_params: ['radius', 'threshold', 'angle_deg', 'angle']
+			server_exec: true
+			summary: 'Gaussian, motion, or edge-preserving surface blur.'
+		},
+		ImageOpSchemaSpec{
+			op: 'fx.vignette', family: 'fx'
+			numeric_params: ['amount', 'midpoint', 'feather']
+			top_level_fields: ['color2']
+			server_exec: true
+			summary: 'Radial edge darkening or tint vignette.'
+		},
+		ImageOpSchemaSpec{
+			op: 'fx.grain', family: 'fx'
+			numeric_params: ['amount', 'monochrome', 'seed']
+			server_exec: true
+			summary: 'Deterministic film grain noise.'
+		},
+		ImageOpSchemaSpec{
+			op: 'fx.pixelate', family: 'fx'
+			numeric_params: ['cell_size', 'size']
+			server_exec: true
+			summary: 'Mosaic block pixelation.'
+		},
+		ImageOpSchemaSpec{
+			op: 'style.set', family: 'style'
+			modes: ['drop_shadow', 'outer_glow', 'stroke']
+			numeric_params: ['offset_x', 'offset_y', 'radius', 'size', 'opacity']
+			top_level_fields: ['color']
+			server_exec: true
+			summary: 'Apply drop shadow, outer glow, or stroke layer style.'
+		},
+		ImageOpSchemaSpec{
+			op: 'style.clear', family: 'style'
+			client_only: true
+			summary: 'Clear active layer styles on the client stack.'
+		},
+		// Selection family (server GPU/SIMD executable)
+		ImageOpSchemaSpec{
+			op: 'sel.shape', family: 'sel'
+			modes: ['rect', 'rectangle', 'ellipse', 'circle', 'lasso', 'polygon']
+			numeric_params: ['x', 'y', 'w', 'width', 'h', 'height', 'cx', 'cy', 'rx', 'ry', 'feather']
+			top_level_fields: ['points']
+			server_exec: true
+			summary: 'Create a rectangular, elliptical, or lasso selection mask.'
+		},
+		ImageOpSchemaSpec{
+			op: 'sel.wand', family: 'sel'
+			numeric_params: ['x', 'y', 'tolerance']
+			top_level_fields: ['points', 'contiguous']
+			server_exec: true
+			summary: 'Color-tolerance flood-fill magic wand selection.'
+		},
+		ImageOpSchemaSpec{
+			op: 'sel.color_range', family: 'sel'
+			numeric_params: ['tolerance', 'fuzziness']
+			top_level_fields: ['color', 'invert']
+			server_exec: true
+			summary: 'Select pixels matching a target RGB color range.'
+		},
+		ImageOpSchemaSpec{
+			op: 'sel.subject', family: 'sel'
+			numeric_params: ['tolerance', 'feather']
+			server_exec: true
+			summary: 'Segment foreground subject into a selection mask.'
+		},
+		ImageOpSchemaSpec{
+			op: 'sel.modify', family: 'sel'
+			modes: ['all', 'none', 'clear', 'invert', 'grow', 'shrink', 'feather', 'border']
+			numeric_params: ['radius', 'px']
+			server_exec: true
+			summary: 'Modify or clear the active selection mask.'
+		},
+		ImageOpSchemaSpec{
+			op: 'sel.bool', family: 'sel'
+			modes: ['union', 'add', 'subtract', 'sub', 'intersect', 'and']
+			top_level_fields: ['mask_b_b64']
+			server_exec: true
+			summary: 'Combine current selection with mask_b via boolean op.'
+		},
+		// Transform family (server GPU/SIMD executable)
+		ImageOpSchemaSpec{
+			op: 'xform.crop', family: 'xform'
+			numeric_params: ['x', 'y', 'w', 'width', 'h', 'height']
+			server_exec: true
+			summary: 'Crop canvas and selection to rectangle.'
+		},
+		ImageOpSchemaSpec{
+			op: 'xform.basic', family: 'xform'
+			modes: ['flip_h', 'flip_v', 'rot_cw', 'rot_ccw']
+			numeric_params: ['scale', 'scale_x', 'scale_y', 'rotate_deg', 'flip_h', 'flip_v',
+				'tx', 'ty', 'offset_x', 'offset_y', 'skew_x', 'skew_x_deg', 'skew_y', 'skew_y_deg']
+			server_exec: true
+			summary: 'Affine scale, rotate, flip, skew, and translate transform.'
+		},
+		ImageOpSchemaSpec{
+			op: 'xform.perspective', family: 'xform'
+			top_level_fields: ['points']
+			server_exec: true
+			summary: '4-corner homography perspective warp.'
+		},
+		ImageOpSchemaSpec{
+			op: 'xform.liquify', family: 'xform'
+			modes: ['push', 'bloat', 'pinch', 'swirl', 'twirl']
+			numeric_params: ['cx', 'cy', 'dx', 'dy', 'radius', 'strength']
+			top_level_fields: ['strokes']
+			server_exec: true
+			summary: 'Displacement-field liquify warp strokes.'
+		},
+		// Draw / Retouch family
+		ImageOpSchemaSpec{
+			op: 'draw.fill', family: 'draw'
+			modes: ['solid', 'flood']
+			numeric_params: ['opacity', 'x', 'y', 'tolerance']
+			top_level_fields: ['color', 'points', 'contiguous']
+			server_exec: true
+			summary: 'Solid or flood-fill paint operation.'
+		},
+		ImageOpSchemaSpec{
+			op: 'draw.gradient', family: 'draw'
+			modes: ['linear', 'radial', 'conic', 'angle']
+			numeric_params: ['x0', 'y0', 'x1', 'y1', 'opacity']
+			top_level_fields: ['color', 'color2']
+			server_exec: true
+			summary: 'Linear, radial, or conic gradient fill.'
+		},
+		ImageOpSchemaSpec{
+			op: 'draw.stroke', family: 'draw'
+			modes: ['brush', 'eraser']
+			numeric_params: ['opacity', 'radius', 'hardness']
+			top_level_fields: ['color', 'points']
+			server_exec: true
+			summary: 'Brush or eraser polyline stroke.'
+		},
+		ImageOpSchemaSpec{
+			op: 'draw.clone', family: 'draw'
+			numeric_params: ['src_x', 'src_y', 'opacity', 'radius', 'hardness']
+			top_level_fields: ['points']
+			server_exec: true
+			summary: 'Source-sampled clone stamp stroke.'
+		},
+		ImageOpSchemaSpec{
+			op: 'draw.heal', family: 'draw'
+			numeric_params: ['src_x', 'src_y', 'opacity', 'radius', 'hardness']
+			top_level_fields: ['points']
+			server_exec: true
+			summary: 'Healing brush blending source texture with destination.'
+		},
+		ImageOpSchemaSpec{
+			op: 'draw.dodge_burn', family: 'draw'
+			modes: ['dodge', 'burn']
+			numeric_params: ['exposure', 'strength', 'radius', 'hardness', 'range']
+			top_level_fields: ['points']
+			server_exec: true
+			summary: 'Local dodge (lighten) or burn (darken) brush stroke.'
+		},
+		ImageOpSchemaSpec{
+			op: 'draw.text', family: 'draw'
+			numeric_params: ['x', 'y', 'font_size']
+			top_level_fields: ['text', 'color', 'fill']
+			client_only: true
+			summary: 'Client-side raster/layer text overlay.'
+		},
+		// Client-only SVG & Layer Stack family
+		ImageOpSchemaSpec{
+			op: 'svg', family: 'svg'
+			top_level_fields: ['svg', 'svg_markup']
+			client_only: true
+			summary: 'Client-side sanitized vector SVG overlay layer.'
+		},
+		ImageOpSchemaSpec{
+			op: 'stack.create', family: 'stack'
+			numeric_params: ['opac']
+			top_level_fields: ['kind', 'name', 'blend', 'ref']
+			client_only: true
+			summary: 'Create a new layer in the client layer stack.'
+		},
+		ImageOpSchemaSpec{
+			op: 'stack.update', family: 'stack'
+			numeric_params: ['opac']
+			top_level_fields: ['target', 'blend', 'vis', 'name']
+			client_only: true
+			summary: 'Update opacity, blend mode, visibility, or name of a layer.'
+		},
+		ImageOpSchemaSpec{
+			op: 'stack.delete', family: 'stack'
+			top_level_fields: ['target']
+			client_only: true
+			summary: 'Delete a layer from the client stack.'
+		},
+		ImageOpSchemaSpec{
+			op: 'stack.reorder', family: 'stack'
+			numeric_params: ['to_index']
+			top_level_fields: ['target']
+			client_only: true
+			summary: 'Reorder a layer to a target stack index.'
+		},
+		ImageOpSchemaSpec{
+			op: 'stack.duplicate', family: 'stack'
+			top_level_fields: ['target']
+			client_only: true
+			summary: 'Duplicate a layer in the client stack.'
+		},
+		ImageOpSchemaSpec{
+			op: 'stack.merge', family: 'stack'
+			top_level_fields: ['target', 'with']
+			client_only: true
+			summary: 'Merge target layer with another layer.'
+		},
+		ImageOpSchemaSpec{
+			op: 'stack.clip_mask', family: 'stack'
+			top_level_fields: ['target', 'on']
+			client_only: true
+			summary: 'Toggle clipping mask state on a layer.'
+		},
+		ImageOpSchemaSpec{
+			op: 'stack.mask_attach', family: 'stack'
+			numeric_params: ['feather']
+			top_level_fields: ['target', 'invert', 'source']
+			client_only: true
+			summary: 'Attach active selection as a layer mask.'
+		},
+	]
+}
+
+pub fn is_canonical_server_op(op_name string) bool {
+	norm := op_name.trim_space().to_lower()
+	if norm.len == 0 {
+		return false
+	}
+	for spec in canonical_image_op_schemas() {
+		if spec.op == norm {
+			return spec.server_exec
+		}
+	}
+	return false
+}
+
+pub fn is_canonical_editor_op(op_name string) bool {
+	norm := op_name.trim_space().to_lower()
+	if norm.len == 0 {
+		return false
+	}
+	for spec in canonical_image_op_schemas() {
+		if spec.op == norm {
+			return spec.server_exec || spec.client_only
+		}
+	}
+	return false
+}

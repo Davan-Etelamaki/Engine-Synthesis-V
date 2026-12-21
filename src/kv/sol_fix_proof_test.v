@@ -235,3 +235,46 @@ fn test_pagetable_is_page_owned_by_active_seq() {
 	pt.free_sequence(1)
 	assert !pt.is_page_owned_by_active_seq(pid)
 }
+
+fn test_gdn_milestone_configure_slabs_transactional() {
+	mut mc := new_gdn_milestone_cache(2)
+	mc.configure_slabs(2, 64, 32)
+	defer {
+		mc.free_slabs()
+	}
+	slab := mc.alloc_slot(7, 4, [i64(42)], 2) or { panic('alloc_slot failed') }
+	assert slab.id == 7
+	orig_ptr := voidptr(slab.gdn_ptr)
+	// Force C.malloc failure with a huge allocation; existing slabs must remain intact.
+	mc.configure_slabs(2, u64(0x7ffffffffffff000), 32)
+	assert mc.slabs.len == 2
+	assert mc.slab_max_slots == 2
+	assert mc.slab_gdn_bytes == 64
+	assert mc.slab_ple_bytes == 32
+	kept := mc.get_slot(7) or {
+		assert false, 'existing slab 7 must remain intact after failed configure_slabs'
+		return
+	}
+	assert voidptr(kept.gdn_ptr) == orig_ptr
+}
+
+fn test_radix_tree_set_cache_salt_resets_on_change() {
+	mut rt := new_radix_tree()
+	rt.set_cache_salt(u64(0x1111), 'lora_a', 'nvfp4')
+	tokens := [u32(10), 20, 30, 40]
+	rt.insert_prefix(tokens, [5], 4)
+	rt.img_span_hash_cache[u64(99)] = u64(12345)
+	// Re-applying identical salt must be idempotent.
+	rt.set_cache_salt(u64(0x1111), 'lora_a', 'nvfp4')
+	assert rt.cached_pages() == 1
+	m1, _ := rt.match_prefix(tokens, 4)
+	assert m1 == 4
+	assert u64(99) in rt.img_span_hash_cache
+	// Changing salt must clear stale nodes, total_pages, and img_span_hash_cache.
+	rt.set_cache_salt(u64(0x2222), 'lora_a', 'nvfp4')
+	assert rt.cached_pages() == 0
+	assert rt.nodes.len == 1
+	assert rt.img_span_hash_cache.len == 0
+	m2, _ := rt.match_prefix(tokens, 4)
+	assert m2 == 0
+}

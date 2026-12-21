@@ -202,8 +202,10 @@ fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.
 		}
 		return true, .ok, ''
 	}
-	if req.method == .options || norm_path == '/health' || norm_path == '/ping'
-		|| norm_path == '/ready' || norm_path == '/health/ready' {
+	if req.method == .options
+		|| ((req.method == .get || req.method == .head)
+		&& (norm_path == '/health' || norm_path == '/ping' || norm_path == '/ready'
+		|| norm_path == '/health/ready')) {
 		return true, .ok, ''
 	}
 	if !h.scoped_auth.is_configured() {
@@ -291,7 +293,7 @@ fn (mut h Handler) handle_with_peer_admitted(req http.Request, peer_ip string, a
 	}
 	if h.lane_admission != unsafe { nil }
 		&& path in ['/v1/chat/completions', '/v1/completions', '/v1/responses', '/v1/messages',
-			'/v1/decisions'] {
+			'/v1/v1/messages', '/v1/decisions'] {
 		if res := h.lane_admission.admit('inference', 1) {
 			lane_res = res
 			if lane_res.outcome == .shed_enforced {

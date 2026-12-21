@@ -111,3 +111,42 @@ fn test_proof_async_transfer_ring_zero_hol_blocking_when_no_bounce_slots() {
 	assert c4.id == d2d_blocked && c4.direction == .disk_to_dev
 	assert ring.bounce_slots_free == 0
 }
+
+fn test_proof_async_transfer_ring_ooo_bounce_slots_and_completion_prune() {
+	mut ring := new_async_transfer_ring(8, 3) or {
+		assert false, 'new_async_transfer_ring failed: ${err}'
+		return
+	}
+	id0 := ring.enqueue(.normal, .disk_to_dev, 0x1000, 0x2000, 1024) or { panic(err) }
+	id1 := ring.enqueue(.normal, .disk_to_dev, 0x3000, 0x4000, 1024) or { panic(err) }
+	id2 := ring.enqueue(.normal, .disk_to_dev, 0x5000, 0x6000, 1024) or { panic(err) }
+	c0 := ring.dispatch_next() or { panic(err) }
+	c1 := ring.dispatch_next() or { panic(err) }
+	c2 := ring.dispatch_next() or { panic(err) }
+	assert c0.id == id0 && c1.id == id1 && c2.id == id2
+	assert c0.bounce_slot != c1.bounce_slot
+	assert c1.bounce_slot != c2.bounce_slot
+	assert c0.bounce_slot != c2.bounce_slot
+	assert ring.bounce_slots_free == 0
+
+	// Complete the middle transfer out of order; next dispatch must reuse c1's slot without colliding.
+	_ = ring.complete_transfer(c1.id, false) or { panic(err) }
+	assert ring.bounce_slots_free == 1
+	id3 := ring.enqueue(.normal, .disk_to_dev, 0x7000, 0x8000, 1024) or { panic(err) }
+	c3 := ring.dispatch_next() or { panic(err) }
+	assert c3.id == id3
+	assert c3.bounce_slot == c1.bounce_slot
+	assert c3.bounce_slot != c0.bounce_slot && c3.bounce_slot != c2.bounce_slot
+
+	// Complete remaining transfers and verify completions map is pruned cleanly on read.
+	_ = ring.complete_transfer(c0.id, false) or { panic(err) }
+	_ = ring.complete_transfer(c2.id, false) or { panic(err) }
+	_ = ring.complete_transfer(c3.id, false) or { panic(err) }
+	assert ring.completions.len == 4
+	assert (ring.read_completion_payload_safe(c0.id) or { panic(err) }) == c0.id
+	assert (ring.read_completion_payload_safe(c1.id) or { panic(err) }) == c1.id
+	assert (ring.read_completion_payload_safe(c2.id) or { panic(err) }) == c2.id
+	assert (ring.read_completion_payload_safe(c3.id) or { panic(err) }) == c3.id
+	assert ring.completions.len == 0
+	assert ring.bounce_slots_free == 3
+}

@@ -349,7 +349,7 @@ pub fn (mut m Qwen4ExpModel) record_slot_supp_tokens(slot int, toks []u32) {
 // sync_slot_supp_blocks_dev keeps two fixed device addresses (d_supp_blocks_active
 // and d_num_supp_blocks) updated via async H2D copy so the captured MTP CUDA graph
 // never invalidates or re-captures when supplement blocks grow or slots switch.
-fn (mut m Qwen4ExpModel) sync_slot_supp_blocks_dev(slot int) (&i32, &i32) {
+fn (mut m Qwen4ExpModel) sync_slot_supp_blocks_dev(slot int) !(&i32, &i32) {
 	if slot < 0 || !cuda.is_cuda_enabled() || m.device_arena.dry_run {
 		return unsafe { &i32(nil) }, unsafe { &i32(nil) }
 	}
@@ -372,10 +372,16 @@ fn (mut m Qwen4ExpModel) sync_slot_supp_blocks_dev(slot int) (&i32, &i32) {
 	need_sync := m.mtp_head.supp_active_slot != slot || m.mtp_head.supp_dirty[slot] || m.mtp_head.supp_active_count != n
 	if need_sync {
 		if n > 0 {
-			m.stage_aux_h2d_async(voidptr(m.mtp_head.d_supp_blocks_active), m.mtp_head.supp_ids_host[slot].data, u64(n) * 4) or {}
+			m.stage_aux_h2d_async(voidptr(m.mtp_head.d_supp_blocks_active), m.mtp_head.supp_ids_host[slot].data, u64(n) * 4) or {
+				m.mtp_head.supp_dirty[slot] = true
+				return error('sync_slot_supp_blocks_dev: failed staging supp_blocks for slot ${slot}: ${err}')
+			}
 		}
 		n_arr := [i32(n)]
-		m.stage_aux_h2d_async(voidptr(m.mtp_head.d_num_supp_blocks), n_arr.data, 4) or {}
+		m.stage_aux_h2d_async(voidptr(m.mtp_head.d_num_supp_blocks), n_arr.data, 4) or {
+			m.mtp_head.supp_dirty[slot] = true
+			return error('sync_slot_supp_blocks_dev: failed staging supp_blocks count for slot ${slot}: ${err}')
+		}
 		m.mtp_head.supp_dirty[slot] = false
 		m.mtp_head.supp_active_slot = slot
 		m.mtp_head.supp_active_count = n
@@ -624,7 +630,7 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 		if bsz == 1 && m.cfg.draft_lm_32k_enabled {
 			use_draft_32k = m.ensure_draft_lm32k(hidden_dim, vocab_size)
 			if use_draft_32k {
-				d_supp_ptr, d_num_supp_ptr = m.sync_slot_supp_blocks_dev(slot)
+				d_supp_ptr, d_num_supp_ptr = m.sync_slot_supp_blocks_dev(slot)!
 			}
 		}
 		if m.mtp_head.step_graph_captured && m.mtp_head.step_graph_draft32k != use_draft_32k {

@@ -11,6 +11,31 @@ import strings
 import substrate
 import tokenizer
 
+#include <unistd.h>
+
+fn C.fsync(fd int) int
+
+fn write_slot_manifest_atomic(slot_file string, manifest string) ! {
+	tmp_path := '${slot_file}.tmp'
+	mut f := os.create(tmp_path)!
+	f.write_string(manifest) or {
+		f.close()
+		os.rm(tmp_path) or {}
+		return err
+	}
+	f.flush()
+	if C.fsync(f.fd) != 0 {
+		f.close()
+		os.rm(tmp_path) or {}
+		return error('fsync failed for ${tmp_path}')
+	}
+	f.close()
+	os.mv(tmp_path, slot_file) or {
+		os.rm(tmp_path) or {}
+		return err
+	}
+}
+
 fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) http.Response {
 	if req.method == .post {
 		mut page_ids := []int{}
@@ -1174,7 +1199,7 @@ fn (mut h Handler) handle_slots_action(req http.Request, slot_id_str string, que
 			os.mkdir_all(save_dir) or {
 				return err_resp(.internal_server_error, 'Failed to create slot save dir: ${err}', 'slot_save_failed')
 			}
-			os.write_file(slot_file, manifest) or {
+			write_slot_manifest_atomic(slot_file, manifest) or {
 				return err_resp(.internal_server_error, 'Failed to write slot manifest: ${err}', 'slot_save_failed')
 			}
 			encoded_meta := encode_slot_save_meta(SlotSaveMeta{

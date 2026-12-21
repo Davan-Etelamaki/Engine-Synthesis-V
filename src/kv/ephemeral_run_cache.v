@@ -143,16 +143,19 @@ pub fn new_ephemeral_run_cache(max_bytes u64, default_ttl_sec int) EphemeralRunC
 	}
 }
 
+fn ephemeral_frame_id_tenant(run_id string, tenant_salt string) []u8 {
+	return '${run_id.len}:${run_id}|${tenant_salt.len}:${tenant_salt}'.bytes()
+}
+
 fn (c &EphemeralRunCache) derive_two_factor_key(run_id string, client_secret []u8, tenant_salt string) []u8 {
-	mut material := []u8{cap: c.server_master.len + client_secret.len + run_id.len + tenant_salt.len + 16}
+	framed := ephemeral_frame_id_tenant(run_id, tenant_salt)
+	mut material := []u8{cap: c.server_master.len + client_secret.len + framed.len + 16}
 	material << 'esv-2fa-v1|'.bytes()
 	material << c.server_master
 	material << u8(`|`)
 	material << client_secret
 	material << u8(`|`)
-	material << run_id.bytes()
-	material << u8(`|`)
-	material << tenant_salt.bytes()
+	material << framed
 	return sha256.sum256(material)
 }
 
@@ -212,7 +215,7 @@ pub fn (mut c EphemeralRunCache) put_at(run_id string, client_secret []u8, tenan
 	for i := 0; i < 4; i++ {
 		nonce[8 + i] ^= u8((c.nonce_counter >> u64(i * 8)) & 0xff)
 	}
-	aad := '${run_id}|${tenant_salt}'.bytes()
+	aad := ephemeral_frame_id_tenant(run_id, tenant_salt)
 	ct := gcm.encrypt(plaintext, nonce, aad)!
 	ct_sz := u64(ct.len)
 	if c.max_bytes > 0 && ct_sz > c.max_bytes {

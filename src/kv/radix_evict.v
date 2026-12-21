@@ -674,11 +674,18 @@ pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResul
 			if parent_idx < 0 || parent_idx >= rt.nodes.len || !rt.nodes[parent_idx].alive {
 				continue
 			}
+			i_has_keys := rt.nodes[i].keys_u64.len > 0
+			c_has_keys := rt.nodes[only_child].keys_u64.len > 0
+			if (i_has_keys || c_has_keys)
+				&& (rt.nodes[i].keys_u64.len != rt.nodes[i].tokens.len
+					|| rt.nodes[only_child].keys_u64.len != rt.nodes[only_child].tokens.len) {
+				continue
+			}
 			mut merged_tokens := []u32{cap: rt.nodes[i].tokens.len + rt.nodes[only_child].tokens.len}
 			merged_tokens << rt.nodes[i].tokens
 			merged_tokens << rt.nodes[only_child].tokens
 			mut merged_keys := []u64{}
-			if rt.nodes[i].keys_u64.len > 0 || rt.nodes[only_child].keys_u64.len > 0 {
+			if i_has_keys && c_has_keys {
 				merged_keys = []u64{cap: rt.nodes[i].keys_u64.len + rt.nodes[only_child].keys_u64.len}
 				merged_keys << rt.nodes[i].keys_u64
 				merged_keys << rt.nodes[only_child].keys_u64
@@ -775,6 +782,8 @@ pub:
 	grammar_hash    u64
 	model_fp_hash   u64
 	stop_words_hash u64
+	enable_thinking bool = true
+	loop_passes     int  = 1
 }
 
 pub struct ResponseCacheEntry {
@@ -814,8 +823,10 @@ pub fn is_deterministic_greedy(params GreedyResponseParams) bool {
 pub fn response_cache_key(prompt_tokens []u32, params GreedyResponseParams) (u64, u64) {
 	mut h0 := u64(0xcbf29ce484222325) ^ params.model_fp_hash
 	mut h1 := u64(0x9e3779b97f4a7c15) ^ params.grammar_hash
-	h0 = splitmix64(h0 ^ u64(params.max_tokens) ^ (u64(params.top_k) << 32))
-	h1 = splitmix64(h1 ^ u64(params.seed) ^ params.stop_words_hash)
+	think_bit := if params.enable_thinking { u64(1) } else { u64(0) }
+	passes := if params.loop_passes > 0 { u64(params.loop_passes) } else { u64(1) }
+	h0 = splitmix64(h0 ^ u64(params.max_tokens) ^ (u64(params.top_k) << 32) ^ (think_bit << 63))
+	h1 = splitmix64(h1 ^ u64(params.seed) ^ params.stop_words_hash ^ (passes * 0xbf58476d1ce4e5b9))
 	for tok in prompt_tokens {
 		h0 = splitmix64(h0 ^ u64(tok) ^ 0x517cc1b727220a95)
 		h1 = splitmix64(h1 ^ (u64(tok) * 0xbf58476d1ce4e5b9) ^ h0)

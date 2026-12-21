@@ -4,146 +4,185 @@
 
 namespace {
 
+constexpr int kGuMaxDevs = 16;
+constexpr int kGuMaxStreams = 32;
+
+struct GuRetiredNode {
+    void* ptr = nullptr;
+    GuRetiredNode* next = nullptr;
+};
+
 struct GuSplitKScratch {
     float* partials = nullptr;
     size_t cap_floats = 0;
+    bool p_pinned = false;
     int32_t* done = nullptr;
     size_t cap_done = 0;
+    bool d_pinned = false;
 };
+
+struct GuSplitKSlot {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
+    GuSplitKScratch dec;
+    GuSplitKScratch prefill;
+};
+
+struct GuRotXScratch {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
+    half* x_rot = nullptr;
+    size_t cap_halfs = 0;
+    bool pinned = false;
+};
+
+template <typename SlotT>
+static SlotT* gu_find_slot(SlotT slots[kGuMaxDevs][kGuMaxStreams], int dev, cudaStream_t stream, bool allow_create) {
+    int free_idx = -1;
+    for (int i = 0; i < kGuMaxStreams; ++i) {
+        if (slots[dev][i].valid) {
+            if (slots[dev][i].stream == stream) return &slots[dev][i];
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (!allow_create || free_idx < 0) return nullptr;
+    SlotT& sl = slots[dev][free_idx];
+    sl.valid = true;
+    sl.stream = stream;
+    return &sl;
+}
+
+static bool gu_ensure_buf(
+    void** slot_ptr, size_t* slot_cap, bool* slot_pinned,
+    size_t need_bytes, size_t alloc_bytes, bool zero_init,
+    cudaStream_t stream, bool capturing, GuRetiredNode** retired)
+{
+    if (*slot_ptr != nullptr && *slot_cap >= need_bytes) {
+        if (capturing) *slot_pinned = true;
+        return true;
+    }
+    if (capturing) return false;
+    void* new_ptr = nullptr;
+    if (cudaMalloc(&new_ptr, alloc_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (zero_init && cudaMemsetAsync(new_ptr, 0, alloc_bytes, stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        (void)cudaFree(new_ptr);
+        return false;
+    }
+    if (*slot_ptr != nullptr) {
+        if (cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            (void)cudaFree(new_ptr);
+            return false;
+        }
+        if (*slot_pinned) {
+            *retired = new GuRetiredNode{*slot_ptr, *retired};
+        } else {
+            (void)cudaFree(*slot_ptr);
+        }
+    }
+    *slot_ptr = new_ptr;
+    *slot_cap = alloc_bytes;
+    *slot_pinned = false;
+    return true;
+}
 
 static bool get_gu_splitk_scratch(
     size_t need_floats, size_t need_done, cudaStream_t stream,
     float** out_partials, int32_t** out_done)
 {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kGuMaxDevs) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                            cap_status != cudaStreamCaptureStatusNone);
     static std::mutex mu;
-    static GuSplitKScratch dec_bufs[16];
-    static GuSplitKScratch prefill_bufs[16];
+    static GuSplitKSlot slots[kGuMaxDevs][kGuMaxStreams];
+    static GuRetiredNode* retired[kGuMaxDevs] = {};
     std::lock_guard<std::mutex> lock(mu);
-    GuSplitKScratch& dec = dec_bufs[dev];
+    GuSplitKSlot* sp = gu_find_slot(slots, dev, stream, !capturing);
+    if (!sp) return false;
+    GuSplitKScratch& dec = sp->dec;
     if (!dec.partials || !dec.done) {
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-            cap_status != cudaStreamCaptureStatusNone) {
-            return false;
-        }
+        if (capturing) return false;
+        size_t af = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
+        size_t dec_fb = dec.cap_floats * sizeof(float);
         if (!dec.partials) {
-            size_t alloc_floats = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
-            if (cudaMalloc(&dec.partials, alloc_floats * sizeof(float)) != cudaSuccess) {
-                cudaGetLastError();
+            if (!gu_ensure_buf(reinterpret_cast<void**>(&dec.partials), &dec_fb, &dec.p_pinned,
+                               af * sizeof(float), af * sizeof(float), false, stream, capturing, &retired[dev])) {
                 return false;
             }
-            dec.cap_floats = alloc_floats;
+            dec.cap_floats = dec_fb / sizeof(float);
         }
+        size_t ad = need_done < 65536ULL ? 65536ULL : need_done;
+        size_t dec_db = dec.cap_done * sizeof(int32_t);
         if (!dec.done) {
-            size_t alloc_done = need_done < 65536ULL ? 65536ULL : need_done;
-            if (cudaMalloc(&dec.done, alloc_done * sizeof(int32_t)) != cudaSuccess) {
-                cudaGetLastError();
+            if (!gu_ensure_buf(reinterpret_cast<void**>(&dec.done), &dec_db, &dec.d_pinned,
+                               ad * sizeof(int32_t), ad * sizeof(int32_t), true, stream, capturing, &retired[dev])) {
                 return false;
             }
-            if (cudaMemsetAsync(dec.done, 0, alloc_done * sizeof(int32_t), stream) != cudaSuccess) {
-                cudaGetLastError();
-                cudaFree(dec.done);
-                dec.done = nullptr;
-                return false;
-            }
-            dec.cap_done = alloc_done;
+            dec.cap_done = dec_db / sizeof(int32_t);
         }
     }
     if (need_floats <= dec.cap_floats && need_done <= dec.cap_done) {
+        if (capturing) { dec.p_pinned = true; dec.d_pinned = true; }
         *out_partials = dec.partials;
         *out_done = dec.done;
         return true;
     }
-    GuSplitKScratch& b = prefill_bufs[dev];
-    const bool ok_partials = (b.partials != nullptr && b.cap_floats >= need_floats);
-    const bool ok_done = (b.done != nullptr && b.cap_done >= need_done);
-    if (ok_partials && ok_done) {
-        *out_partials = b.partials;
-        *out_done = b.done;
-        return true;
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
+    GuSplitKScratch& b = sp->prefill;
+    size_t af = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
+    size_t fb = b.cap_floats * sizeof(float);
+    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.partials), &fb, &b.p_pinned,
+                       need_floats * sizeof(float), af * sizeof(float), false, stream, capturing, &retired[dev])) {
         return false;
     }
-    if (!ok_partials) {
-        if (b.partials) {
-            cudaStreamSynchronize(stream);
-            cudaFree(b.partials);
-            b.partials = nullptr;
-            b.cap_floats = 0;
-        }
-        size_t alloc_floats = need_floats < (4ULL << 20) ? (4ULL << 20) : need_floats;
-        if (cudaMalloc(&b.partials, alloc_floats * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        b.cap_floats = alloc_floats;
+    b.cap_floats = fb / sizeof(float);
+    size_t ad = need_done < 65536ULL ? 65536ULL : need_done;
+    size_t db = b.cap_done * sizeof(int32_t);
+    if (!gu_ensure_buf(reinterpret_cast<void**>(&b.done), &db, &b.d_pinned,
+                       need_done * sizeof(int32_t), ad * sizeof(int32_t), true, stream, capturing, &retired[dev])) {
+        return false;
     }
-    if (!ok_done) {
-        if (b.done) {
-            cudaStreamSynchronize(stream);
-            cudaFree(b.done);
-            b.done = nullptr;
-            b.cap_done = 0;
-        }
-        size_t alloc_done = need_done < 65536ULL ? 65536ULL : need_done;
-        if (cudaMalloc(&b.done, alloc_done * sizeof(int32_t)) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        if (cudaMemsetAsync(b.done, 0, alloc_done * sizeof(int32_t), stream) != cudaSuccess) {
-            cudaGetLastError();
-            cudaFree(b.done);
-            b.done = nullptr;
-            return false;
-        }
-        b.cap_done = alloc_done;
-    }
+    b.cap_done = db / sizeof(int32_t);
     *out_partials = b.partials;
     *out_done = b.done;
     return true;
 }
 
-struct GuRotXScratch {
-    half* x_rot = nullptr;
-    size_t cap_halfs = 0;
-};
-
 static bool get_gu_rot_x_scratch(
     size_t need_halfs, cudaStream_t stream, half** out_x_rot)
 {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    static std::mutex mu;
-    static GuRotXScratch bufs[16];
-    std::lock_guard<std::mutex> lock(mu);
-    GuRotXScratch& b = bufs[dev];
-    if (b.x_rot != nullptr && b.cap_halfs >= need_halfs) {
-        *out_x_rot = b.x_rot;
-        return true;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kGuMaxDevs) {
+        (void)cudaGetLastError();
+        return false;
     }
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
-        return false;
-    }
-    if (b.x_rot != nullptr) {
-        cudaStreamSynchronize(stream);
-        cudaFree(b.x_rot);
-        b.x_rot = nullptr;
-        b.cap_halfs = 0;
-    }
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                            cap_status != cudaStreamCaptureStatusNone);
+    static std::mutex mu;
+    static GuRotXScratch slots[kGuMaxDevs][kGuMaxStreams];
+    static GuRetiredNode* retired[kGuMaxDevs] = {};
+    std::lock_guard<std::mutex> lock(mu);
+    GuRotXScratch* sp = gu_find_slot(slots, dev, stream, !capturing);
+    if (!sp) return false;
     size_t alloc_halfs = need_halfs < (2ULL << 20) ? (2ULL << 20) : need_halfs;  // >= 4 MiB
-    if (cudaMalloc(&b.x_rot, alloc_halfs * sizeof(half)) != cudaSuccess) {
-        cudaGetLastError();
+    size_t cap_bytes = sp->cap_halfs * sizeof(half);
+    if (!gu_ensure_buf(reinterpret_cast<void**>(&sp->x_rot), &cap_bytes, &sp->pinned,
+                       need_halfs * sizeof(half), alloc_halfs * sizeof(half), false,
+                       stream, capturing, &retired[dev])) {
         return false;
     }
-    b.cap_halfs = alloc_halfs;
-    *out_x_rot = b.x_rot;
+    sp->cap_halfs = cap_bytes / sizeof(half);
+    *out_x_rot = sp->x_rot;
     return true;
 }
 

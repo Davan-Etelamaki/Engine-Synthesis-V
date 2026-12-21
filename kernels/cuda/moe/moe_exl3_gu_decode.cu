@@ -486,7 +486,7 @@ void moe_exl3_gate_up_splitk_kernel(
         const int done = atomicAdd(&g_moe_gu_splitk_done[counter_idx], 1) + 1;
 #endif
         if (done == expected_contribs) {
-            g_moe_gu_splitk_done[counter_idx] = 0;
+            atomicExch(&g_moe_gu_splitk_done[counter_idx], 0);
             sh_is_last = 1;
         } else {
             sh_is_last = 0;

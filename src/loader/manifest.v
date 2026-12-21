@@ -53,7 +53,9 @@ pub fn load_model_manifest(dir string) !ModelManifest {
 	// Validate any shard basenames declared in model.safetensors.index.json against path traversal.
 	idx_path := os.join_path(dir, 'model.safetensors.index.json')
 	if os.exists(idx_path) {
-		idx_txt := os.read_file(idx_path) or { '' }
+		idx_txt := os.read_file(idx_path) or {
+			return error('failed to read ${idx_path}: ${err}')
+		}
 		if idx_txt.len > 0 {
 			idx_root := json2.decode[json2.Any](idx_txt)!.as_map()
 			if 'weight_map' in idx_root {

@@ -173,6 +173,10 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 							ckpt_id := s.next_ckpt_id
 							s.next_ckpt_id++
 							if mut slab := s.gdn_milestones.alloc_slot(ckpt_id, v.seq_len, []i64{}, 0) {
+								if s.gdn_milestones.last_evicted_ckpt >= 0
+									&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
+									s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+								}
 								if hist, plen := snap_fn(ev_slot, slab.gdn_ptr, slab.ple_ptr) {
 									slab.slot_id_hist = hist
 									slab.photon_coarse_len = plen
@@ -272,7 +276,8 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 			&& req.prompt_tokens.len > ps {
 			max_prefix_toks := ((req.prompt_tokens.len - 1) / ps) * ps
 			if max_prefix_toks >= ps && max_prefix_toks > vram_usable_toks {
-				chashes := kv.compute_block_chained_hashes(prefix_keys[..max_prefix_toks], ps)
+				chashes := kv.compute_block_chained_hashes_salted(prefix_keys[..max_prefix_toks], ps,
+					s.radix_tree.salt_hash())
 				mut best_k := 0
 				for k := vram_usable_toks / ps; k < chashes.len; k++ {
 					if !s.pt.has_offloaded_prefix_page(chashes[k]) {
@@ -939,6 +944,10 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 					mut slab := s.gdn_milestones.alloc_slot(ckpt_id, victim.seq_len, []i64{}, 0) or {
 						return error('preempt_job id=${id}: failed to allocate GDN milestone slab')
 					}
+					if s.gdn_milestones.last_evicted_ckpt >= 0
+						&& !s.gdn_milestones.contains(s.gdn_milestones.last_evicted_ckpt) {
+						s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
+					}
 					hist, plen := snap_fn(victim.gdn_slot, slab.gdn_ptr, slab.ple_ptr) or {
 						s.gdn_milestones.evict_slot(ckpt_id)
 						return err
@@ -964,11 +973,17 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 				if pid >= 0 && pid < s.pt.pages.len && s.pt.pages[pid].ref_count == 1
 					&& s.pt.pages[pid].state != .fp16_sink {
 					if s.pt.max_ram_bytes > 0 {
-						s.pt.demote_to_ram(pid) or {}
+						s.pt.demote_to_ram(pid) or {
+							eprintln('[scheduler] WARN: preempt_job id=${id} demote_to_ram failed pid=${pid}: ${err.msg()}')
+						}
 					} else if s.pt.disk_tier != unsafe { nil } {
-						s.pt.demote_to_disk(pid) or {}
+						s.pt.demote_to_disk(pid) or {
+							eprintln('[scheduler] WARN: preempt_job id=${id} demote_to_disk failed pid=${pid}: ${err.msg()}')
+						}
 					} else {
-						s.pt.demote_to_ram(pid) or {}
+						s.pt.demote_to_ram(pid) or {
+							eprintln('[scheduler] WARN: preempt_job id=${id} demote_to_ram failed pid=${pid}: ${err.msg()}')
+						}
 					}
 				}
 			}

@@ -5,7 +5,6 @@
 #include "common/es_pdl.cuh"
 #include <limits.h>
 #include <mutex>
-#include <vector>
 
 namespace {
 
@@ -32,38 +31,95 @@ __device__ __forceinline__ float load_logit_f32<half>(const half* ptr, int idx) 
     return __half2float(ptr[idx]);
 }
 
+struct DFlash2RetiredNode {
+    void* ptr = nullptr;
+    DFlash2RetiredNode* next = nullptr;
+};
+
+struct DFlash2SelectSlot {
+    bool valid = false;
+    bool pinned_by_graph = false;
+    cudaStream_t stream = nullptr;
+    void* ptr = nullptr;
+    size_t cap = 0;
+};
+
 static DFlash2ChunkTopK* get_dflash2_select_scratch(size_t need_bytes, cudaStream_t stream) {
     constexpr int kMaxDevs = 16;
-    static std::mutex s_mu;
-    static void* s_ptrs[kMaxDevs] = {};
-    static size_t s_caps[kMaxDevs] = {};
-    static std::vector<void*> s_retired[kMaxDevs];
+    constexpr int kMaxStreams = 32;
+    if (need_bytes == 0) return nullptr;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
-        dev = 0;
-    }
-    std::lock_guard<std::mutex> lk(s_mu);
-    if (s_ptrs[dev] != nullptr && s_caps[dev] >= need_bytes) {
-        return reinterpret_cast<DFlash2ChunkTopK*>(s_ptrs[dev]);
-    }
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
+        (void)cudaGetLastError();
         return nullptr;
     }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+                            cap_status != cudaStreamCaptureStatusNone);
+    static std::mutex s_mu;
+    static DFlash2SelectSlot s_slots[kMaxDevs][kMaxStreams];
+    static DFlash2RetiredNode* s_retired[kMaxDevs] = {};
+    std::lock_guard<std::mutex> lk(s_mu);
+
+    int match = -1;
+    int free_idx = -1;
+    for (int i = 0; i < kMaxStreams; ++i) {
+        if (s_slots[dev][i].valid) {
+            if (s_slots[dev][i].stream == stream) {
+                match = i;
+                break;
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+
     const size_t min_bytes = 8u * 7u * (size_t)kDFlash2SelectChunks * sizeof(DFlash2ChunkTopK);
     const size_t alloc_bytes = need_bytes < min_bytes ? min_bytes : need_bytes;
+
+    if (match >= 0) {
+        DFlash2SelectSlot& sl = s_slots[dev][match];
+        if (sl.ptr != nullptr && sl.cap >= need_bytes) {
+            if (capturing) sl.pinned_by_graph = true;
+            return reinterpret_cast<DFlash2ChunkTopK*>(sl.ptr);
+        }
+        if (capturing) return nullptr;
+        void* p = nullptr;
+        if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        if (sl.ptr != nullptr) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                (void)cudaFree(p);
+                return nullptr;
+            }
+            if (sl.pinned_by_graph) {
+                s_retired[dev] = new DFlash2RetiredNode{sl.ptr, s_retired[dev]};
+            } else {
+                (void)cudaFree(sl.ptr);
+            }
+        }
+        sl.ptr = p;
+        sl.cap = alloc_bytes;
+        sl.pinned_by_graph = false;
+        return reinterpret_cast<DFlash2ChunkTopK*>(sl.ptr);
+    }
+
+    if (free_idx < 0 || capturing) return nullptr;
     void* p = nullptr;
     if (cudaMalloc(&p, alloc_bytes) != cudaSuccess) {
         (void)cudaGetLastError();
         return nullptr;
     }
-    if (s_ptrs[dev] != nullptr) {
-        s_retired[dev].push_back(s_ptrs[dev]);
-    }
-    s_ptrs[dev] = p;
-    s_caps[dev] = alloc_bytes;
-    return reinterpret_cast<DFlash2ChunkTopK*>(s_ptrs[dev]);
+    DFlash2SelectSlot& sl = s_slots[dev][free_idx];
+    sl.valid = true;
+    sl.pinned_by_graph = false;
+    sl.stream = stream;
+    sl.ptr = p;
+    sl.cap = alloc_bytes;
+    return reinterpret_cast<DFlash2ChunkTopK*>(sl.ptr);
 }
 
 constexpr float DF2_LOG2E = 1.4426950408889634f;

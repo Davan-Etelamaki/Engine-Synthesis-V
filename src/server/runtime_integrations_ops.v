@@ -59,15 +59,24 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 	ephem_hmac := (rand.bytes(16) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
 	ephem_pin := (rand.bytes(4) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
 	token_file := os.join_path(tmp_root, 'http.token')
-	os.write_file(token_file, ephem_http) or {}
+	write_slot_manifest_atomic(token_file, ephem_http) or {
+		eprintln('[engine-synthesis] runtime_observability token write failed: ${err}')
+		return err_resp(.internal_server_error, 'failed to write ephemeral token: ${err}', 'token_write_error')
+	}
 	mut token_store := substrate.new_hot_token_store(ephem_http, ephem_metrics)
-	token_store.reload_http_token_from_file(token_file) or {}
+	token_store.reload_http_token_from_file(token_file) or {
+		eprintln('[engine-synthesis] runtime_observability token reload failed: ${err}')
+		return err_resp(.internal_server_error, 'failed to reload ephemeral token: ${err}', 'token_reload_error')
+	}
 	metrics_tok_ok := token_store.verify_metrics_token(ephem_metrics)
 	cidr_ok := substrate.cidr_allows_ip([]substrate.CidrRule{}, '127.0.0.1')
 	signer := substrate.HmacCookieSigner{
 		secret: ephem_hmac
 	}
-	cookie := signer.sign_session('admin', now_s + 300) or { '' }
+	cookie := signer.sign_session('admin', now_s + 300) or {
+		eprintln('[engine-synthesis] runtime_observability sign_session failed: ${err}')
+		return err_resp(.internal_server_error, 'failed to sign session cookie: ${err}', 'cookie_sign_error')
+	}
 	cookie_ok := signer.verify_session(cookie, now_s)
 	mut login_lim := substrate.new_login_rate_limiter(10, 60)
 	login_ok := login_lim.allow_attempt('127.0.0.1', now_s)
@@ -78,11 +87,15 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 		service_name: 'esv-node'
 		port:         8888
 	}
-	peer_commit := pairing.transcript_commitment() or { '' }
+	peer_commit := pairing.transcript_commitment() or {
+		eprintln('[engine-synthesis] runtime_observability transcript_commitment failed: ${err}')
+		return err_resp(.internal_server_error, 'failed to compute pairing commitment: ${err}', 'pairing_commit_error')
+	}
 	peer_ok := pairing.verify_peer_commitment(peer_commit)
 	mdns_rec := pairing.mdns_service_record()
 	ssh_args := substrate.build_engine_ctl_ssh_args('127.0.0.1', 'admin', 22, .status) or {
-		[]string{}
+		eprintln('[engine-synthesis] runtime_observability build_engine_ctl_ssh_args failed: ${err}')
+		return err_resp(.internal_server_error, 'failed to build ssh args: ${err}', 'ssh_args_error')
 	}
 	scoped_store := substrate.new_scoped_api_key_store()
 	scoped_ok := scoped_store.authorize(query['api_key'] or { '' }, .read)

@@ -840,6 +840,29 @@ fn test_normalize_init_image_rgb_and_blend() {
 		channels: 1
 	}
 	assert qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, bad_mask, 1.0) == gen3
+
+	// 4-ch RGBA alpha-only mask (RGB=0, A=255 -> alpha=1.0; RGB=0, A=0 -> alpha=0.0).
+	mask_rgba_alpha_only := DecodedPixels{
+		pixels:   [u8(0), 0, 0, 0, 0, 0, 0, 255]
+		width:    2
+		height:   1
+		channels: 4
+	}
+	bl_rgba_mask := qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, mask_rgba_alpha_only, 1.0)
+	assert bl_rgba_mask[0] == 10 && bl_rgba_mask[1] == 20 && bl_rgba_mask[2] == 30
+	assert bl_rgba_mask[3] == 200 && bl_rgba_mask[4] == 100 && bl_rgba_mask[5] == 50
+
+	// 3-ch RGB mask uses luminance (pure green != channel 0).
+	mask_rgb_green := DecodedPixels{
+		pixels:   [u8(0), 0, 0, 0, 255, 0]
+		width:    2
+		height:   1
+		channels: 3
+	}
+	bl_rgb_mask := qp_blend_output_pixels(gen3, 2, 2, 3, init_rgba_mismatch, mask_rgb_green, 1.0)
+	assert bl_rgb_mask[0] == 10 && bl_rgb_mask[1] == 20 && bl_rgb_mask[2] == 30
+	// luma(0,255,0) = 0.587 -> r: 0.587*200 + 0.413*10 = 121.53 -> 122
+	assert bl_rgb_mask[3] == 122
 }
 
 // Test: qp_normalize_control_map_rgb and blend_multi_control_maps_f32

@@ -439,9 +439,16 @@ pub fn vmm_page_block_range(page_id int, page_bytes u64, block_mem_bytes u64) !V
 		return error('block_mem_bytes cannot exceed page_bytes')
 	}
 	p_u64 := u64(page_id)
+	if p_u64 > max_u64 - 1 || (p_u64 + 1) > max_u64 / page_bytes {
+		return error('vmm page byte range overflow')
+	}
 	page_start := p_u64 * page_bytes
 	page_end := (p_u64 + 1) * page_bytes
-	start_block := (page_start + block_mem_bytes - 1) / block_mem_bytes
+	block_pad := block_mem_bytes - 1
+	if page_start > max_u64 - block_pad {
+		return error('vmm page start_block overflow')
+	}
+	start_block := (page_start + block_pad) / block_mem_bytes
 	end_block := page_end / block_mem_bytes
 	return VmmPageBlockRange{
 		page_id:     page_id
@@ -619,11 +626,15 @@ pub fn vmm_multipool_allocate_atomic(mut pools []VmmAtomicTxPool, pages_per_pool
 		for _ in 0 .. need {
 			from_reserve := pools[pool_idx].reserved_page_ids.len > 0
 			pid := pools[pool_idx].fast_alloc_page() or {
+				alloc_err := err.msg()
 				mut rolled_back := 0
 				mut recovered_reserve := 0
 				for k := allocated.len - 1; k >= 0; k-- {
 					entry := allocated[k]
-					unmapped := pools[entry.pool_idx].fast_free_page(entry.page_id) or { continue }
+					unmapped := pools[entry.pool_idx].fast_free_page(entry.page_id) or {
+						eprintln('[vmm_atomic_tx] rollback fast_free_page failed pool=${entry.pool_idx} page=${entry.page_id}: ${err.msg()}')
+						continue
+					}
 					rolled_back++
 					if !unmapped {
 						recovered_reserve++
@@ -649,7 +660,7 @@ pub fn vmm_multipool_allocate_atomic(mut pools []VmmAtomicTxPool, pages_per_pool
 					rolled_back_pages:       rolled_back
 					recovered_reserve_pages: recovered_reserve
 					leaked_pages:            leaked
-					err_msg:                 'pool ${pool_idx} allocation failed: ${err.msg()}'
+					err_msg:                 'pool ${pool_idx} allocation failed: ${alloc_err}'
 				}
 			}
 			allocated << VmmMultiPoolAllocEntry{

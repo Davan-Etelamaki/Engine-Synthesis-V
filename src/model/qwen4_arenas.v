@@ -793,11 +793,11 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 	if act_base := m.device_arena.region_ptr('act_scratch_and_graph_desc') {
 		if act_sz > 0 {
 			m.vram_arena.begin_measure()
-			_ = m.vram_arena.measure_aligned('act_scratch_and_graph_desc', act_sz, 256) or { u64(0) }
-			_ = m.vram_arena.finalize_measure() or { u64(0) }
-			m.vram_arena.begin_bind(act_base) or {}
-			_ = m.vram_arena.bind_aligned('act_scratch_and_graph_desc', act_sz, 256) or { act_base }
-			m.vram_arena.assert_exact_fill() or {}
+			_ = m.vram_arena.measure_aligned('act_scratch_and_graph_desc', act_sz, 256)!
+			_ = m.vram_arena.finalize_measure()!
+			m.vram_arena.begin_bind(act_base)!
+			_ = m.vram_arena.bind_aligned('act_scratch_and_graph_desc', act_sz, 256)!
+			m.vram_arena.assert_exact_fill()!
 		}
 		b := u64(act_base)
 		// Contiguous non-overlapping layout inside act_scratch_and_graph_desc

@@ -1001,30 +1001,64 @@ struct MoeNvfp4HostState {
 
 static MoeNvfp4HostState g_moe_nvfp4_host[16];
 
+struct MoeNvfp4Retired { void* ptr; MoeNvfp4Retired* next; };
+struct MoeNvfp4StreamSlot {
+    bool valid = false;
+    cudaStream_t stream = nullptr;
+    uint8_t* ptrs[6] = {};
+    size_t caps[6] = {};
+    bool pinned[6] = {};
+};
+
 static uint8_t* get_moe_nvfp4_scratch(int slot, size_t need_bytes, cudaStream_t s) {
+    constexpr int kMaxDevs = 16, kMaxStreams = 32;
     if (need_bytes == 0 || slot < 0 || slot >= 6) return nullptr;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    static std::mutex mu;
-    static uint8_t* ptrs[6][16] = {};
-    static size_t caps[6][16] = {};
-    std::lock_guard<std::mutex> lock(mu);
-    if (caps[slot][dev] >= need_bytes) return ptrs[slot][dev];
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
-        cap_status != cudaStreamCaptureStatusNone) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs) {
+        (void)cudaGetLastError();
         return nullptr;
     }
-    if (ptrs[slot][dev]) {
-        cudaStreamSynchronize(s);
-        cudaFree(ptrs[slot][dev]);
-        ptrs[slot][dev] = nullptr;
-        caps[slot][dev] = 0;
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(s, &cap_status) == cudaSuccess &&
+                            cap_status != cudaStreamCaptureStatusNone);
+    static std::mutex mu;
+    static MoeNvfp4StreamSlot slots[kMaxDevs][kMaxStreams];
+    static MoeNvfp4Retired* retired[kMaxDevs] = {};
+    std::lock_guard<std::mutex> lock(mu);
+    int idx = -1, free_idx = -1;
+    for (int i = 0; i < kMaxStreams; ++i) {
+        if (slots[dev][i].valid) {
+            if (slots[dev][i].stream == s) { idx = i; break; }
+        } else if (free_idx < 0) { free_idx = i; }
     }
+    if (idx >= 0) {
+        MoeNvfp4StreamSlot& sl = slots[dev][idx];
+        if (sl.ptrs[slot] != nullptr && sl.caps[slot] >= need_bytes) {
+            if (capturing) sl.pinned[slot] = true;
+            return sl.ptrs[slot];
+        }
+        if (capturing) return nullptr;
+        uint8_t* p = nullptr;
+        if (cudaMalloc(&p, need_bytes) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+        if (sl.ptrs[slot] != nullptr) {
+            if (cudaStreamSynchronize(s) != cudaSuccess) { (void)cudaGetLastError(); (void)cudaFree(p); return nullptr; }
+            if (sl.pinned[slot]) { retired[dev] = new MoeNvfp4Retired{sl.ptrs[slot], retired[dev]}; }
+            else { (void)cudaFree(sl.ptrs[slot]); }
+        }
+        sl.ptrs[slot] = p;
+        sl.caps[slot] = need_bytes;
+        sl.pinned[slot] = false;
+        return p;
+    }
+    if (free_idx < 0 || capturing) return nullptr;
     uint8_t* p = nullptr;
-    if (cudaMalloc(&p, need_bytes) != cudaSuccess) return nullptr;
-    ptrs[slot][dev] = p;
-    caps[slot][dev] = need_bytes;
+    if (cudaMalloc(&p, need_bytes) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    MoeNvfp4StreamSlot& sl = slots[dev][free_idx];
+    sl.valid = true;
+    sl.stream = s;
+    sl.ptrs[slot] = p;
+    sl.caps[slot] = need_bytes;
+    sl.pinned[slot] = false;
     return p;
 }
 

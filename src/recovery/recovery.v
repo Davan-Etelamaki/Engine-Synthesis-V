@@ -64,7 +64,10 @@ pub fn quarantine_corrupt_file(path string, backup_dir string) !string {
 		dst = '${base}.${suffix}'
 		suffix++
 	}
-	os.mv(path, dst)!
+	os.mv(path, dst) or {
+		eprintln('[recovery] quarantine_corrupt_file mv failed (${path} -> ${dst}): ${err}')
+		return err
+	}
 	return dst
 }
 
@@ -139,9 +142,24 @@ pub fn (mut r RecoveryManager) quarantine_and_rebuild_mmap(path string, cap int)
 	backup_dir := r.backup_dir
 	mut quarantined := ''
 	if os.exists(path) {
-		quarantined = quarantine_corrupt_file(path, backup_dir)!
+		quarantined = quarantine_corrupt_file(path, backup_dir) or {
+			eprintln('[recovery] quarantine_corrupt_file failed for ${path} -> ${backup_dir}: ${err}')
+			return err
+		}
 	}
-	store := draft.open_mmap_file(path, cap)!
+	store := draft.open_mmap_file(path, cap) or {
+		eprintln('[recovery] open_mmap_file failed after quarantine for ${path} (quarantined=${quarantined}): ${err}')
+		r.mu.@lock()
+		r.mmap_quarantines++
+		r.append_fault_locked(FaultRecord{
+			job_id: -1
+			stage: 'mmap_store_load'
+			message: 'quarantined ${path} -> ${quarantined}; reopen failed: ${err}'
+			action: .quarantine_store
+		})
+		r.mu.unlock()
+		return err
+	}
 	r.mu.@lock()
 	r.mmap_quarantines++
 	r.append_fault_locked(FaultRecord{

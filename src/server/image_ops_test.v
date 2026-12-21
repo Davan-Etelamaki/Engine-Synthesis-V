@@ -10,6 +10,7 @@ import encoding.base64
 import json2
 import kv
 import net.http
+import os
 
 fn ops_test_handler() (&config.ConfigStore, Handler) {
 	mut cs := config.new_config_store(config.RuntimeConfig{ served_name: 'test-model' })
@@ -309,4 +310,115 @@ fn test_image_ops_http_all_dock_tools_and_quick_ops() {
 	assert nested_item.points.len == 4, 'expected 4 flattened coords, got ${nested_item.points.len}'
 	assert nested_item.points[0] == f32(0.25) && nested_item.points[1] == f32(0.35)
 		&& nested_item.points[2] == f32(0.75) && nested_item.points[3] == f32(0.35)
+}
+
+fn prompt_assist_editor_op_allowlist() []string {
+	mut out := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		if diffusion.is_canonical_editor_op(spec.op) {
+			out << spec.op
+		}
+	}
+	return out
+}
+
+fn ops_extract_admin_js_op_names(js string) []string {
+	mut found := map[string]bool{}
+	for marker in ['runQuickOp([', 'pcRunOp(['] {
+		mut pos := 0
+		for {
+			idx := js.index_after(marker, pos) or { break }
+			pos = idx + marker.len
+			window_end := if idx + 240 < js.len { idx + 240 } else { js.len }
+			seg := js[idx..window_end]
+			op_idx := seg.index("op: '") or { continue }
+			rest := seg[op_idx + 5..]
+			end_q := rest.index("'") or { continue }
+			op_name := rest[..end_q].trim_space().to_lower()
+			if op_name.len > 0 {
+				found[op_name] = true
+			}
+		}
+	}
+	mut out := found.keys()
+	out.sort()
+	return out
+}
+
+fn test_image_ops_canonical_schema_totality_and_bijection() {
+	schemas := diffusion.canonical_image_op_schemas()
+	assert schemas.len > 0, 'canonical schema table must be non-empty'
+
+	// 1. No duplicate op names; flags are mutually exclusive and cover every entry.
+	mut schema_set := map[string]bool{}
+	for spec in schemas {
+		assert spec.op.len > 0 && spec.op == spec.op.to_lower()
+		assert spec.op !in schema_set, 'duplicate op in canonical_image_op_schemas: ${spec.op}'
+		schema_set[spec.op] = true
+		assert spec.server_exec != spec.client_only, '${spec.op}: must be either server_exec or client_only'
+		assert diffusion.is_canonical_editor_op(spec.op)
+		assert diffusion.is_canonical_server_op(spec.op) == spec.server_exec
+	}
+	assert !diffusion.is_canonical_server_op('bogus.unknown_op')
+	assert !diffusion.is_canonical_editor_op('bogus.unknown_op')
+	assert !diffusion.is_canonical_server_op('stack.create')
+	assert diffusion.is_canonical_editor_op('stack.create')
+
+	// 2. Bijection with prompt_assist_editor_op_allowlist (zero drift).
+	allowlist := prompt_assist_editor_op_allowlist()
+	assert allowlist.len == schemas.len, 'allowlist len ${allowlist.len} != schema len ${schemas.len}'
+	mut allow_set := map[string]bool{}
+	for op_name in allowlist {
+		assert op_name in schema_set, 'allowlist op missing from schema: ${op_name}'
+		allow_set[op_name] = true
+	}
+	for spec in schemas {
+		assert spec.op in allow_set, 'schema op missing from allowlist: ${spec.op}'
+	}
+
+	// 3. Every server_exec op in canonical_image_op_schemas() is accepted by image_ops_exec.v.
+	w, h := 16, 16
+	rgba := ops_make_test_rgba(w, h)
+	for spec in schemas {
+		if !spec.server_exec {
+			continue
+		}
+		item := match spec.op {
+			'style.set' {
+				diffusion.ImageOpItem{ op: spec.op, mode: 'drop_shadow' }
+			}
+			'sel.modify' {
+				diffusion.ImageOpItem{ op: spec.op, mode: 'invert' }
+			}
+			'sel.bool' {
+				diffusion.ImageOpItem{ op: spec.op, mode: 'union', mask_b: []u8{len: w * h} }
+			}
+			'xform.perspective' {
+				diffusion.ImageOpItem{
+					op: spec.op
+					points: [f32(0.05), 0.0, 0.95, 0.0, 1.0, 1.0, 0.0, 1.0]
+				}
+			}
+			'draw.stroke', 'draw.clone', 'draw.heal', 'draw.dodge_burn' {
+				diffusion.ImageOpItem{ op: spec.op, points: [f32(0.25), 0.25, 0.5, 0.5] }
+			}
+			else {
+				diffusion.ImageOpItem{ op: spec.op }
+			}
+		}
+		res := diffusion.execute_image_ops_batch(diffusion.ImageOpBatchRequest{
+			rgba: rgba, width: w, height: h, ops: [item]
+		})
+		assert !res.error_reason.to_lower().contains('unknown'), '${spec.op} rejected as unknown: ${res.error_reason}'
+		assert res.ok, '${spec.op} failed in execute_image_ops_batch: ${res.error_reason}'
+	}
+
+	// 4. Every op referenced by runQuickOp([{ op: '...' }]) / pcRunOp([{ op: '...' }]) in web/admin.js is in schema.
+	js_path := os.join_path(@VMODROOT, 'web', 'admin.js')
+	js_src := os.read_file(js_path) or { panic('failed reading ${js_path}: ${err}') }
+	js_ops := ops_extract_admin_js_op_names(js_src)
+	assert js_ops.len > 0, 'expected to extract op names from web/admin.js'
+	for op_name in js_ops {
+		assert op_name in schema_set, 'web/admin.js quick/pc op missing from canonical schema: ${op_name}'
+	}
 }

@@ -537,12 +537,20 @@ check_l0_ref_flatten_svg_and_sel_ops() {
         echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S3: imgStudioExecuteEditorOps missing imgStudioFlattenPoints normalization" >&2
         failed=1
     fi
-    # S4: image_prompt_assist_ops.v allowlists 'svg' and calls sanitize_prompt_assist_svg
+    # S4: image_prompt_assist_ops.v allowlists 'svg' (via canonical schema or legacy const) and calls sanitize_prompt_assist_svg
     c="$(strip_c_comments "${ops}")"
-    allow_list="$(awk '/const[ \t]+prompt_assist_editor_op_allowlist[ \t]*=/{f=1} f{print; if(/\]/) exit 0}' <<< "${c}")"
-    if [[ -z "${allow_list}" ]] || ! grep -qF "'svg'" <<< "${allow_list}"; then
-        echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S4: prompt_assist_editor_op_allowlist missing 'svg'" >&2
-        failed=1
+    local schema_file="$1/src/diffusion/image_ops_schema.v"
+    if grep -qE 'diffusion\.is_canonical_editor_op[[:space:]]*\(' <<< "${c}"; then
+        if [[ ! -f "${schema_file}" ]] || ! grep -qE "op:[[:space:]]*'svg'" "${schema_file}"; then
+            echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S4: canonical image_ops_schema.v missing 'svg'" >&2
+            failed=1
+        fi
+    else
+        allow_list="$(awk '/const[ \t]+prompt_assist_editor_op_allowlist[ \t]*=/{f=1} f{print; if(/\]/) exit 0}' <<< "${c}")"
+        if [[ -z "${allow_list}" ]] || ! grep -qF "'svg'" <<< "${allow_list}"; then
+            echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S4: prompt_assist_editor_op_allowlist missing 'svg'" >&2
+            failed=1
+        fi
     fi
     if ! grep -qE 'sanitize_prompt_assist_svg[[:space:]]*\(' <<< "${c}"; then
         echo "FAIL [l0_ref_flatten_svg_and_sel_ops] S4: image_prompt_assist_ops.v missing sanitize_prompt_assist_svg() call" >&2

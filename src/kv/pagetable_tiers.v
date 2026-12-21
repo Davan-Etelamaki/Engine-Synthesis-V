@@ -48,10 +48,14 @@ fn (mut pt PageTable) evict_ram_lru_if_needed(incoming_phash u64) {
 	}
 	if found {
 		if pt.disk_tier != unsafe { nil } {
-			pt.demote_ram_to_disk(oldest_k) or {}
+			pt.demote_ram_to_disk(oldest_k) or {
+				eprintln('[pagetable] demote_ram_to_disk failed for page ${oldest_k}: ${err}; retaining in RAM')
+				return
+			}
+		} else {
+			pt.ram_delete_page(oldest_k)
+			pt.host_kv_pool.remove_page(oldest_k, 0)
 		}
-		pt.ram_delete_page(oldest_k)
-		pt.host_kv_pool.remove_page(oldest_k, 0)
 	}
 }
 

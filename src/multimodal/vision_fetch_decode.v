@@ -4,8 +4,11 @@ import crypto.sha256
 import cuda
 import dl
 import encoding.base64
+import io
 import math
+import net
 import net.http
+import net.ssl
 import strings
 import time
 
@@ -802,33 +805,6 @@ pub fn validate_media_role(role string) ! {
 	}
 }
 
-fn extract_http_host(url string) string {
-	scheme_end := url.index('://') or { return '' }
-	rest := url[scheme_end + 3..]
-	mut end := rest.len
-	for i := 0; i < rest.len; i++ {
-		c := rest[i]
-		if c == `/` || c == `?` || c == `#` {
-			end = i
-			break
-		}
-	}
-	mut authority := rest[..end]
-	if at := authority.last_index('@') {
-		authority = authority[at + 1..]
-	}
-	if authority.starts_with('[') {
-		if close := authority.index(']') {
-			return authority[..close + 1].to_lower()
-		}
-		return authority.to_lower()
-	}
-	if colon := authority.index(':') {
-		return authority[..colon].to_lower()
-	}
-	return authority.to_lower()
-}
-
 fn is_private_or_reserved_ipv4(a u8, b u8, c u8, d u8) bool {
 	_ = d
 	// 0.0.0.0/8 ("this" network)
@@ -963,33 +939,176 @@ pub fn is_private_or_reserved_ip(ip_str string) bool {
 	return false
 }
 
-fn validate_http_image_url(url string) ! {
-	lower := url.trim_space().to_lower()
-	if !lower.starts_with('http://') && !lower.starts_with('https://') {
-		return error('unsupported image URL scheme: ${url}')
+struct PinnedImageTarget {
+	scheme      string
+	host        string
+	port        int
+	host_header string
+	request_uri string
+	pinned_ip   string
+	is_v6       bool
+}
+
+fn parse_strict_image_port(p_str string) !int {
+	if p_str.len == 0 || p_str.len > 5 {
+		return error('invalid port in image URL')
 	}
-	host := extract_http_host(url)
+	mut p := 0
+	for ch in p_str.bytes() {
+		if ch < `0` || ch > `9` {
+			return error('invalid port in image URL')
+		}
+		p = p * 10 + int(ch - `0`)
+	}
+	if p <= 0 || p > 65535 {
+		return error('invalid port in image URL')
+	}
+	return p
+}
+
+fn has_unsafe_image_url_bytes(s string) bool {
+	for b in s.bytes() {
+		if b <= 0x20 || b >= 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+fn is_obfuscated_image_ip_literal(host string) bool {
+	mut h := host.trim_space().to_lower()
+	if h.ends_with('.') && h.len > 1 {
+		h = h[..h.len - 1]
+	}
+	if h.len == 0 || h.contains(':') {
+		return false
+	}
+	parts := h.split('.')
+	if parts.len == 1 {
+		if h.starts_with('0x') {
+			mut all_hex := h.len > 2
+			for ch in h[2..].bytes() {
+				if !((ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)) {
+					all_hex = false
+					break
+				}
+			}
+			return all_hex
+		}
+		mut all_digits := true
+		for ch in h.bytes() {
+			if ch < `0` || ch > `9` {
+				all_digits = false
+				break
+			}
+		}
+		return all_digits
+	}
+	mut all_numeric_parts := true
+	mut has_hex_or_octal := false
+	for part in parts {
+		if part.len == 0 {
+			return false
+		}
+		if part.starts_with('0x') && part.len > 2 {
+			mut ok_hex := true
+			for ch in part[2..].bytes() {
+				if !((ch >= `0` && ch <= `9`) || (ch >= `a` && ch <= `f`)) {
+					ok_hex = false
+					break
+				}
+			}
+			if ok_hex {
+				has_hex_or_octal = true
+				continue
+			}
+			all_numeric_parts = false
+			break
+		}
+		mut ok_dec := true
+		for ch in part.bytes() {
+			if ch < `0` || ch > `9` {
+				ok_dec = false
+				break
+			}
+		}
+		if !ok_dec {
+			all_numeric_parts = false
+			break
+		}
+		if part.len > 1 && part[0] == `0` {
+			has_hex_or_octal = true
+		}
+	}
+	return all_numeric_parts && (parts.len != 4 || has_hex_or_octal)
+}
+
+fn parse_pinned_image_target(raw_url string) !PinnedImageTarget {
+	u := raw_url.trim_space()
+	scheme_end := u.index('://') or {
+		return error('unsupported image URL scheme: ${raw_url}')
+	}
+	scheme := u[..scheme_end].to_lower()
+	if scheme != 'http' && scheme != 'https' {
+		return error('unsupported image URL scheme: ${raw_url}')
+	}
+	rest := u[scheme_end + 3..]
+	mut auth_end := rest.len
+	for i := 0; i < rest.len; i++ {
+		c := rest[i]
+		if c == `/` || c == `?` || c == `#` {
+			auth_end = i
+			break
+		}
+	}
+	mut authority := rest[..auth_end]
+	if at_idx := authority.last_index('@') {
+		authority = authority[at_idx + 1..]
+	}
+	if authority.len == 0 {
+		return error('invalid image URL: empty host')
+	}
+	default_port := if scheme == 'https' { 443 } else { 80 }
+	mut host := ''
+	mut port := default_port
+	if authority.starts_with('[') {
+		close_idx := authority.index(']') or { return error('invalid IPv6 host in image URL') }
+		host = authority[1..close_idx].trim_space().to_lower()
+		after := authority[close_idx + 1..]
+		if after.len > 0 {
+			if !after.starts_with(':') {
+				return error('invalid authority suffix in image URL')
+			}
+			port = parse_strict_image_port(after[1..])!
+		}
+	} else if colon_idx := authority.last_index(':') {
+		host = authority[..colon_idx].trim_space().to_lower()
+		port = parse_strict_image_port(authority[colon_idx + 1..])!
+	} else {
+		host = authority.trim_space().to_lower()
+	}
 	if host.len == 0 {
 		return error('invalid image URL: empty host')
 	}
-	mut bare_host := host
-	if bare_host.starts_with('[') && bare_host.ends_with(']') && bare_host.len >= 2 {
-		bare_host = bare_host[1..bare_host.len - 1]
+	if is_obfuscated_image_ip_literal(host) {
+		return error('blocked SSRF obfuscated numeric IP literal: ${host}')
 	}
-	if bare_host == 'localhost' || bare_host == 'localhost.localdomain'
-		|| bare_host.ends_with('.localhost') {
+	if has_unsafe_image_url_bytes(host) {
+		return error('invalid control/whitespace/non-ASCII character in image URL host')
+	}
+	if host == 'localhost' || host == 'localhost.localdomain' || host.ends_with('.localhost') {
 		return error('blocked SSRF image URL host: ${host}')
 	}
-	if is_private_or_reserved_ip(bare_host) {
+	if is_private_or_reserved_ip(host) {
 		return error('blocked SSRF private/reserved IP: ${host}')
 	}
-	// Resolve host via getaddrinfo BEFORE connecting and block if ANY resolved IP is private/reserved.
+	// Resolve host via getaddrinfo ONCE and block if ANY resolved IP is private/reserved.
 	mut hints := C.addrinfo{
 		ai_family:   C.AF_UNSPEC
 		ai_socktype: C.SOCK_STREAM
 	}
 	mut res := &C.addrinfo(unsafe { nil })
-	rc := C.getaddrinfo(bare_host.str, unsafe { nil }, &hints, &res)
+	rc := C.getaddrinfo(host.str, unsafe { nil }, &hints, &res)
 	if rc != 0 || res == unsafe { nil } {
 		return error('SSRF DNS resolution failed for host ${host} (rc=${rc})')
 	}
@@ -997,6 +1116,8 @@ fn validate_http_image_url(url string) ! {
 		C.freeaddrinfo(res)
 	}
 	mut cur := res
+	mut pinned_ip := ''
+	mut pinned_v6 := false
 	mut resolved_count := 0
 	for cur != unsafe { nil } {
 		if cur.ai_family == C.AF_INET || cur.ai_family == C.AF_INET6 {
@@ -1010,13 +1131,117 @@ fn validate_http_image_url(url string) ! {
 			if is_private_or_reserved_ip(ip_s) {
 				return error('blocked SSRF image URL host ${host} resolved to private/reserved IP ${ip_s}')
 			}
+			if pinned_ip.len == 0 {
+				pinned_ip = ip_s
+				pinned_v6 = cur.ai_family == C.AF_INET6
+			}
 			resolved_count++
 		}
 		cur = cur.ai_next
 	}
-	if resolved_count == 0 {
+	if resolved_count == 0 || pinned_ip.len == 0 {
 		return error('SSRF DNS resolution returned no IP addresses for host ${host}')
 	}
+	mut uri := if auth_end < rest.len { rest[auth_end..] } else { '/' }
+	if hash_idx := uri.index('#') {
+		uri = uri[..hash_idx]
+	}
+	if uri.len == 0 {
+		uri = '/'
+	} else if uri.starts_with('?') {
+		uri = '/' + uri
+	}
+	if has_unsafe_image_url_bytes(uri) {
+		return error('invalid control/whitespace/non-ASCII character in image URL request URI')
+	}
+	host_base := if host.contains(':') { '[${host}]' } else { host }
+	host_header := if port == default_port { host_base } else { '${host_base}:${port}' }
+	return PinnedImageTarget{
+		scheme:      scheme
+		host:        host
+		port:        port
+		host_header: host_header
+		request_uri: uri
+		pinned_ip:   pinned_ip
+		is_v6:       pinned_v6
+	}
+}
+
+fn validate_http_image_url(url string) ! {
+	_ := parse_pinned_image_target(url)!
+}
+
+fn read_all_image_bytes_capped(mut r io.Reader, max_bytes int, deadline_ns i64) ![]u8 {
+	mut out := []u8{cap: 16384}
+	mut buf := [8192]u8{}
+	for {
+		if time.sys_mono_now() >= deadline_ns {
+			return error('image URL response read deadline exceeded')
+		}
+		rem := max_bytes - out.len
+		want := if rem <= 0 { 1 } else if rem < buf.len { rem } else { buf.len }
+		n := r.read(mut buf[..want]) or {
+			if err is io.Eof {
+				break
+			}
+			emsg := err.msg().to_lower()
+			if emsg.contains('eof') || emsg.contains('closed') {
+				break
+			}
+			return err
+		}
+		if n <= 0 {
+			break
+		}
+		if rem <= 0 {
+			return error('image URL response exceeds ${max_bytes} byte limit')
+		}
+		out << buf[..n]
+	}
+	return out
+}
+
+// fetch_image_url_pinned resolves DNS once, validates every returned IP, and connects
+// directly to the pinned IP literal to eliminate DNS-rebinding TOCTOU while preserving
+// the Host header and TLS SNI/certificate validation.
+fn fetch_image_url_pinned(raw_url string, timeout time.Duration, max_body_bytes int) !http.Response {
+	target := parse_pinned_image_target(raw_url)!
+	dial_addr := if target.is_v6 {
+		'[${target.pinned_ip}]:${target.port}'
+	} else {
+		'${target.pinned_ip}:${target.port}'
+	}
+	deadline_ns := time.sys_mono_now() + i64(timeout)
+	mut conn := net.dial_tcp(dial_addr)!
+	defer {
+		conn.close() or {}
+	}
+	conn.set_read_timeout(timeout)
+	conn.set_write_timeout(timeout)
+	mut req_sb := strings.new_builder(256)
+	req_sb.write_string('GET ${target.request_uri} HTTP/1.1\r\n')
+	req_sb.write_string('Host: ${target.host_header}\r\n')
+	req_sb.write_string('Accept-Encoding: identity\r\n')
+	req_sb.write_string('Connection: close\r\n\r\n')
+	req_bytes := req_sb.str().bytes()
+	max_raw := max_body_bytes + 65536
+	mut raw_bytes := []u8{}
+	if target.scheme == 'https' {
+		mut ssl_conn := ssl.new_ssl_conn(validate: true)!
+		defer {
+			ssl_conn.shutdown() or {}
+		}
+		ssl_conn.connect(mut conn, target.host)!
+		ssl_conn.write(req_bytes)!
+		raw_bytes = read_all_image_bytes_capped(mut ssl_conn, max_raw, deadline_ns)!
+	} else {
+		conn.write(req_bytes)!
+		raw_bytes = read_all_image_bytes_capped(mut conn, max_raw, deadline_ns)!
+	}
+	if raw_bytes.len == 0 {
+		return error('image URL returned empty response')
+	}
+	return http.parse_response(raw_bytes.bytestr())!
 }
 
 fn resolve_redirect_url(base_url string, location string) string {
@@ -1052,17 +1277,9 @@ pub fn fetch_image_bytes(url string) !(string, []u8) {
 		mut cur_url := trimmed
 		max_redirects := 5
 		for hop := 0; hop <= max_redirects; hop++ {
-			validate_http_image_url(cur_url)!
-			resp := http.fetch(http.FetchConfig{
-				url:                          cur_url
-				method:                       .get
-				read_timeout:                 15 * time.second
-				write_timeout:                15 * time.second
-				allow_redirect:               false
-				stop_copying_limit:           i64(max_http_image_bytes) + 1
-				stop_receiving_limit:         i64(max_http_image_bytes) + 1
-				max_total_decompressed_bytes: i64(max_http_image_bytes) + 1
-			}) or { return error('failed to fetch image URL: ${err}') }
+			resp := fetch_image_url_pinned(cur_url, 15 * time.second, max_http_image_bytes) or {
+				return error('failed to fetch image URL: ${err}')
+			}
 			if resp.status_code in [301, 302, 303, 307, 308] {
 				if hop == max_redirects {
 					return error('image URL exceeded maximum redirect hops (${max_redirects})')

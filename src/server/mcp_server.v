@@ -40,9 +40,10 @@ fn mcp_tools_list_json() string {
 
 fn mcp_required_scope_for_tool(tool_name string) substrate.ApiKeyScope {
 	return match tool_name {
+		'esv_status', 'esv_telemetry', 'esv_knobs_get', 'esv_csr_search' { .read }
 		'esv_knobs_set', 'esv_benchmark' { .admin }
 		'esv_prewarm' { .inference }
-		else { .read }
+		else { .admin }
 	}
 }
 

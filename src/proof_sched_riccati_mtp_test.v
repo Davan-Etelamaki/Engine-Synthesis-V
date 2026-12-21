@@ -616,7 +616,7 @@ fn test_proof_disk_tier_deeper_prefix_beats_shallow_vram_match() {
 	pt.free_page(p0)
 
 	// Populate a deeper 3-page (48-token) prefix on DiskTier + GDN milestone disk cache.
-	chashes := kv.compute_block_chained_hashes(prompt[..ps * 4], ps)
+	chashes := kv.compute_block_chained_hashes_salted(prompt[..ps * 4], ps, 0)
 	for i := 0; i < 3; i++ {
 		dt.put_page(chashes[i], [u8(0xA0 + i), 1, 2, 3, 4, 5, 6, 7]) or {
 			assert false, 'dt.put_page failed: ${err}'

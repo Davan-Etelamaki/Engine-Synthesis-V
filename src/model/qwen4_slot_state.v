@@ -398,6 +398,9 @@ fn f32_to_f16_bits(v f32) u16 {
 		return sign | u16((m + 0x1000) >> 13)
 	}
 	if exp >= 31 {
+		if (bits & 0x7f800000) == 0x7f800000 && mant != 0 {
+			return u16(0x7e00)
+		}
 		return sign | u16(0x7c00)
 	}
 	return sign | u16(exp << 10) | u16((mant + 0x1000) >> 13)

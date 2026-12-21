@@ -268,7 +268,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_fused_kernel(
         unsigned int prev = atomicAdd(&g_tf_route_done[0], 1u);
 #endif
         bool is_last = (prev + 1u == gridDim.y);
-        if (is_last) g_tf_route_done[0] = 0u;
+        if (is_last) atomicExch(&g_tf_route_done[0], 0u);
         sh_last = is_last ? 1u : 0u;
     }
     __syncthreads();
@@ -1234,7 +1234,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
 
     __syncthreads();
     if (tid == 0) {
-        g_tf_route_done[0] = 0u;
+        atomicExch(&g_tf_route_done[0], 0u);
     }
     es_internal::es_pdl_trigger_block();
 }

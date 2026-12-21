@@ -337,11 +337,14 @@ pub fn (mut d DFlashDrafter) load_gpu_weights(dry_run bool) ! {
 		d.close()
 		return err
 	}
-	d.quantize_mlp_weights_fp8()
+	d.quantize_mlp_weights_fp8() or {
+		d.close()
+		return err
+	}
 	d.gpu_ready = true
 }
 
-fn (mut d DFlashDrafter) quantize_mlp_weights_fp8() {
+fn (mut d DFlashDrafter) quantize_mlp_weights_fp8() ! {
 	h := i32(d.cfg.hidden_size)
 	inter := i32(d.cfg.intermediate_size)
 	if h <= 0 || inter <= 0 {
@@ -356,28 +359,30 @@ fn (mut d DFlashDrafter) quantize_mlp_weights_fp8() {
 			|| d.layers[li].down_proj_w == unsafe { nil } {
 			continue
 		}
-		g_fp8 := cuda.malloc_device(w_bytes) or { continue }
+		g_fp8 := cuda.malloc_device(w_bytes) or {
+			return error('dflash quantize_mlp_weights_fp8: layer ${li} gate_proj_fp8 alloc failed: ${err}')
+		}
 		g_sc := cuda.malloc_device(inter_sc_bytes) or {
 			cuda.free_device(g_fp8)
-			continue
+			return error('dflash quantize_mlp_weights_fp8: layer ${li} gate_proj_sc alloc failed: ${err}')
 		}
 		u_fp8 := cuda.malloc_device(w_bytes) or {
 			cuda.free_device(g_fp8)
 			cuda.free_device(g_sc)
-			continue
+			return error('dflash quantize_mlp_weights_fp8: layer ${li} up_proj_fp8 alloc failed: ${err}')
 		}
 		u_sc := cuda.malloc_device(inter_sc_bytes) or {
 			cuda.free_device(g_fp8)
 			cuda.free_device(g_sc)
 			cuda.free_device(u_fp8)
-			continue
+			return error('dflash quantize_mlp_weights_fp8: layer ${li} up_proj_sc alloc failed: ${err}')
 		}
 		d_fp8 := cuda.malloc_device(w_bytes) or {
 			cuda.free_device(g_fp8)
 			cuda.free_device(g_sc)
 			cuda.free_device(u_fp8)
 			cuda.free_device(u_sc)
-			continue
+			return error('dflash quantize_mlp_weights_fp8: layer ${li} down_proj_fp8 alloc failed: ${err}')
 		}
 		d_sc := cuda.malloc_device(h_sc_bytes) or {
 			cuda.free_device(g_fp8)
@@ -385,7 +390,7 @@ fn (mut d DFlashDrafter) quantize_mlp_weights_fp8() {
 			cuda.free_device(u_fp8)
 			cuda.free_device(u_sc)
 			cuda.free_device(d_fp8)
-			continue
+			return error('dflash quantize_mlp_weights_fp8: layer ${li} down_proj_sc alloc failed: ${err}')
 		}
 		g_fp8_p := unsafe { &u8(g_fp8) }
 		g_sc_p := unsafe { &f32(g_sc) }
@@ -413,11 +418,12 @@ fn (mut d DFlashDrafter) quantize_mlp_weights_fp8() {
 			cuda.free_device(u_sc)
 			cuda.free_device(d_fp8)
 			cuda.free_device(d_sc)
+			return error('dflash quantize_mlp_weights_fp8: layer ${li} quantize kernel failed (rc_g=${rc_g}, rc_u=${rc_u}, rc_d=${rc_d})')
 		}
 	}
 	rc_sync := cuda.stream_synchronize(stream)
 	if rc_sync != 0 {
-		eprintln('[dflash_drafter] quantize_mlp_weights_fp8 stream_synchronize failed: rc=${rc_sync}')
+		return error('dflash quantize_mlp_weights_fp8: stream_synchronize failed: rc=${rc_sync}')
 	}
 }
 

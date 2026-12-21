@@ -129,6 +129,9 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 	if op_name.len == 0 {
 		return error('op entry has empty "op" field')
 	}
+	if !diffusion.is_canonical_server_op(op_name) {
+		return error('unknown image op: ${op_name}')
+	}
 	mut mode := ''
 	for mk in ['mode', 'kind', 'action', 'type'] {
 		if v := m[mk] {

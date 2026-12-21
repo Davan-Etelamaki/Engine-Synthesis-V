@@ -283,8 +283,8 @@ fn test_radix_tree_chained_hashes_match_compute_block_chained_hashes() {
 	assert rt.node_chained_hash(-1) == 0
 	assert rt.node_chained_hash(9999) == 0
 
-	expected_a := kv.compute_block_chained_hashes(pref_a, 4)
-	expected_b := kv.compute_block_chained_hashes(pref_b, 4)
+	expected_a := kv.compute_block_chained_hashes_salted(pref_a, 4, 0)
+	expected_b := kv.compute_block_chained_hashes_salted(pref_b, 4, 0)
 	assert expected_a.len == 3
 	assert expected_b.len == 3
 

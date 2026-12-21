@@ -838,7 +838,7 @@ fn test_disk_tier_prefix_shadowing_recovers_deeper_disk_and_multimodal_no_collis
 
 	// 16 tokens = 4 blocks of page_size=4.
 	prompt := [u32(10), 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43]
-	chashes := kv.compute_block_chained_hashes(prompt, 4)
+	chashes := kv.compute_block_chained_hashes_salted(prompt, 4, 0)
 	assert chashes.len == 4
 
 	// Persist all 4 blocks to DiskTier (L3).
@@ -904,7 +904,7 @@ fn test_disk_tier_prefix_shadowing_recovers_deeper_disk_and_multimodal_no_collis
 		img_hash:   u64(0x5555666677778888)
 	}
 	toks_a := kv.build_multimodal_radix_tokens(mm_prompt, [span_a])
-	ch_a := kv.compute_block_chained_hashes(toks_a, 4)
+	ch_a := kv.compute_block_chained_hashes_salted(toks_a, 4, 0)
 	for i := 0; i < 3; i++ {
 		dt.put_page(ch_a[i], []u8{len: 128, init: u8(0xa0 + i)}) or { panic(err) }
 	}

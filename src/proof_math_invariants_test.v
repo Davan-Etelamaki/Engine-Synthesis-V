@@ -743,8 +743,8 @@ fn test_math_grammar_trie_trigger_radix_logprobs_and_tiers() {
 	dt.set_admit_after(1)
 	short_toks := [u32(10), 20, 30, 40]
 	deep_toks := [u32(10), 20, 30, 40, 50, 60, 70, 80]
-	h_short := kv.compute_block_chained_hashes(short_toks, 4)[0]
-	h_deep := kv.compute_block_chained_hashes(deep_toks, 4)[1]
+	h_short := kv.compute_block_chained_hashes_salted(short_toks, 4, 0)[0]
+	h_deep := kv.compute_block_chained_hashes_salted(deep_toks, 4, 0)[1]
 	_ = dt.put_page_admitted_with_tokens(h_short, payload, short_toks, true) or { panic(err) }
 	_ = dt.put_page_admitted_with_tokens(h_deep, payload, deep_toks, true) or { panic(err) }
 	assert dt.has_page(h_short) && dt.has_page(h_deep)
