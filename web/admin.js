@@ -11649,6 +11649,7 @@ function imgStudioAgentClearLocalUi(resetSession) {
     imgStudioAgentClearToolTimers();
     imgStudioAgentState.staged = [];
     imgStudioAgentState.toolCards.clear();
+    imgStudioAgentClearToolTimers();
     imgStudioAgentState.turnMsgEls.clear();
     imgStudioAgentState.turnThinkEls.clear();
     imgStudioAgentState.pendingAskEl = null;
@@ -11754,6 +11755,11 @@ function imgStudioAgentHandleToolStart(ev) {
         const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
         meta.textContent = baseSummary + ' · ' + elapsed + 's';
     }, 250);
+    const prevRec = imgStudioAgentState.toolCards.get(callId);
+    if (prevRec && prevRec.timerId) {
+        clearInterval(prevRec.timerId);
+        prevRec.timerId = null;
+    }
     imgStudioAgentState.toolCards.set(callId, { card, icon, title, meta, timerId, baseSummary });
     imgStudioAgentSetStatus('Running ' + String(ev.tool || 'tool') + '…', false);
     imgStudioAgentScrollLog();
@@ -11836,11 +11842,42 @@ function imgStudioAgentAddStagedCard(ev) {
         layer_id: layerId,
         parent_id: ev.parent_id ? String(ev.parent_id) : '',
         label: ev.label ? String(ev.label) : layerId,
+        kind: ev.kind ? String(ev.kind) : 'image',
         width: Number(ev.width) || 0,
         height: Number(ev.height) || 0,
         thumb_b64: ev.thumb_b64 ? String(ev.thumb_b64) : '',
     };
-    if (imgStudioAgentAutoApplyEnabled() && imgStudioAgentState.sessionId) {
+    const isInspectOnly = meta.kind === 'mask' || meta.kind === 'preview';
+    if (isInspectOnly) {
+        const logEl = document.getElementById('img_agent_chat_log');
+        const chip = document.createElement('div');
+        chip.className = 'img-agent-applied-chip';
+        chip.dataset['layerId'] = layerId;
+        chip.dataset['kind'] = meta.kind;
+        if (meta.thumb_b64) {
+            const uri = imgStudioAgentDataUri(meta.thumb_b64);
+            if (uri) {
+                const img = document.createElement('img');
+                img.className = 'img-agent-thumb';
+                img.alt = meta.kind + ' ' + meta.label;
+                img.src = uri;
+                img.title = 'Click to inspect ' + meta.kind;
+                img.addEventListener('click', () => {
+                    imgStudioAgentOpenPreview(uri, meta.label + ' [' + layerId + '] (' + meta.kind + ')');
+                });
+                chip.appendChild(img);
+            }
+        }
+        const txt = document.createElement('span');
+        txt.textContent = meta.kind.charAt(0).toUpperCase() + meta.kind.slice(1) + ' · ' + meta.label + (meta.width > 0 && meta.height > 0 ? (' (' + meta.width + '×' + meta.height + ')') : '');
+        chip.appendChild(txt);
+        if (logEl) {
+            logEl.appendChild(chip);
+            imgStudioAgentScrollLog();
+        }
+        return;
+    }
+    if (meta.kind === 'image' && imgStudioAgentAutoApplyEnabled() && imgStudioAgentState.sessionId) {
         const logEl = document.getElementById('img_agent_chat_log');
         const chip = document.createElement('div');
         chip.className = 'img-agent-applied-chip';
@@ -11866,12 +11903,18 @@ function imgStudioAgentAddStagedCard(ev) {
             logEl.appendChild(chip);
             imgStudioAgentScrollLog();
         }
+        const reqSessionId = imgStudioAgentState.sessionId;
+        const reqSeq = imgStudioAgentState.runSeq;
         imgStudioAgentCommit('accept', layerId, meta).then((ok) => {
+            if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)
+                return;
             if (ok !== false)
                 txt.textContent = '✓ Applied · ' + meta.label + (meta.width > 0 && meta.height > 0 ? (' (' + meta.width + '×' + meta.height + ')') : '');
             else
                 txt.textContent = '✗ Apply failed · ' + meta.label;
         }).catch(() => {
+            if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)
+                return;
             txt.textContent = '✗ Apply failed · ' + meta.label;
         });
         return;
@@ -12014,7 +12057,11 @@ function imgStudioAgentRenderAskUser(ev) {
     imgStudioAgentScrollLog();
     imgStudioAgentSyncBadge();
 }
-function imgStudioAgentAddAcceptedLayer(meta, pngB64) {
+function imgStudioAgentAddAcceptedLayer(meta, pngB64, reqSessionId, reqSeq) {
+    const kind = (meta && meta.kind) ? String(meta.kind) : 'image';
+    if (kind === 'mask' || kind === 'preview') {
+        return Promise.resolve(null);
+    }
     return new Promise((resolve, reject) => {
         const uri = imgStudioAgentDataUri(pngB64);
         if (!uri) {
@@ -12023,15 +12070,36 @@ function imgStudioAgentAddAcceptedLayer(meta, pngB64) {
         }
         const img = new Image();
         img.onload = () => {
+            if ((reqSessionId !== undefined && imgStudioAgentState.sessionId !== reqSessionId) ||
+                (reqSeq !== undefined && imgStudioAgentState.runSeq !== reqSeq)) {
+                resolve(null);
+                return;
+            }
             if (typeof imgStudioPushUndo === 'function')
                 imgStudioPushUndo();
             if (typeof imgStudioEnsureLayers === 'function')
                 imgStudioEnsureLayers();
             if (typeof imgStudioEnsureLayerShortIds === 'function')
                 imgStudioEnsureLayerShortIds();
+            const natW = img.naturalWidth || ((meta && meta.width) ? Number(meta.width) : 0);
+            const natH = img.naturalHeight || ((meta && meta.height) ? Number(meta.height) : 0);
             const baseCanvas = document.getElementById('img_canvas');
-            const w = (baseCanvas && baseCanvas.width > 0) ? baseCanvas.width : (img.naturalWidth || (meta && meta.width) || 512);
-            const h = (baseCanvas && baseCanvas.height > 0) ? baseCanvas.height : (img.naturalHeight || (meta && meta.height) || 512);
+            let w = (baseCanvas && baseCanvas.width > 0) ? baseCanvas.width : (natW || 512);
+            let h = (baseCanvas && baseCanvas.height > 0) ? baseCanvas.height : (natH || 512);
+            if (natW > 0 && natH > 0 && (natW !== w || natH !== h)) {
+                if (typeof imgStudioResizeCanvasBuffers === 'function')
+                    imgStudioResizeCanvasBuffers(natW, natH);
+                w = natW;
+                h = natH;
+                const wEl = document.getElementById('img_width');
+                const hEl = document.getElementById('img_height');
+                if (wEl)
+                    wEl.value = String(natW);
+                if (hEl)
+                    hEl.value = String(natH);
+                if (typeof imgStudioSyncArPills === 'function')
+                    imgStudioSyncArPills();
+            }
             const off = document.createElement('canvas');
             off.width = w;
             off.height = h;
@@ -12103,21 +12171,29 @@ async function imgStudioAgentCommit(action, layerId, meta) {
             imgStudioAgentRemoveStagedCard(layerId);
         return;
     }
+    const reqSessionId = imgStudioAgentState.sessionId;
+    const reqSeq = imgStudioAgentState.runSeq;
     try {
         const body = {
-            session_id: imgStudioAgentState.sessionId,
+            session_id: reqSessionId,
             action: String(action),
             layer_id: layerId ? String(layerId) : '',
         };
         const resp = await reqJson('/v1/image/agent/commit', 'POST', JSON.stringify(body));
+        if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq) {
+            return false;
+        }
         if (action === 'accept') {
             if (!resp || !resp.png_b64) {
                 throw new Error('Server did not return png_b64 for accepted layer');
             }
-            await imgStudioAgentAddAcceptedLayer(meta, resp.png_b64);
+            const added = await imgStudioAgentAddAcceptedLayer(meta, resp.png_b64, reqSessionId, reqSeq);
+            if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq) {
+                return false;
+            }
             imgStudioAgentRemoveStagedCard(layerId);
             imgStudioAgentSetStatus('accepted ' + String(layerId), false);
-            return true;
+            return added !== null || (meta && (meta.kind === 'mask' || meta.kind === 'preview'));
         }
         else if (action === 'reject') {
             imgStudioAgentRemoveStagedCard(layerId);
@@ -12136,6 +12212,8 @@ async function imgStudioAgentCommit(action, layerId, meta) {
         return true;
     }
     catch (e) {
+        if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)
+            return false;
         const msg = e && e.message ? e.message : String(e);
         imgStudioAgentSetStatus(msg, true);
         return false;
@@ -12146,45 +12224,78 @@ function imgStudioAgentHandleUiAction(ev) {
     const p = (ev && ev.params && typeof ev.params === 'object') ? ev.params : ((ev && ev.args && typeof ev.args === 'object') ? ev.args : (ev || {}));
     const logEl = document.getElementById('img_agent_chat_log');
     const summaryParts = [];
-    const setVal = (id, v) => {
+    const setVal = (id, v, allowEmpty) => {
         const el = document.getElementById(id);
-        if (!el || v === undefined || v === null || v === '')
-            return false;
-        el.value = String(v);
+        if (!el || v === undefined || v === null)
+            return null;
+        if (!allowEmpty && String(v) === '')
+            return null;
+        let finalVal = String(v);
+        if (el.tagName === 'SELECT') {
+            const exists = Array.from(el.options).some((o) => o.value === finalVal);
+            if (!exists)
+                return null;
+        }
+        else if (el.type === 'number' || el.type === 'range') {
+            let n = Number(v);
+            if (!Number.isFinite(n))
+                return null;
+            if (el.min !== '' && Number.isFinite(Number(el.min)))
+                n = Math.max(Number(el.min), n);
+            if (el.max !== '' && Number.isFinite(Number(el.max)))
+                n = Math.min(Number(el.max), n);
+            finalVal = String(n);
+        }
+        el.value = finalVal;
         el.dispatchEvent(new Event('change', { bubbles: true }));
         el.dispatchEvent(new Event('input', { bubbles: true }));
-        return true;
+        return finalVal;
     };
     if (action === 'set_params') {
-        if (setVal('img_width', p.width)) summaryParts.push('w=' + p.width);
-        if (setVal('img_height', p.height)) summaryParts.push('h=' + p.height);
-        if (setVal('img_steps', p.steps)) summaryParts.push('steps=' + p.steps);
-        const cfgV = p.cfg !== undefined ? p.cfg : p.cfg_scale;
-        if (setVal('img_cfg', cfgV)) summaryParts.push('cfg=' + cfgV);
-        if (setVal('img_seed', p.seed)) summaryParts.push('seed=' + p.seed);
-        const strV = p.strength !== undefined ? p.strength : p.denoising_strength;
-        if (setVal('img_strength', strV)) summaryParts.push('str=' + strV);
-        const smpV = p.sampler !== undefined ? p.sampler : p.sampler_name;
-        if (setVal('img_sampler', smpV)) summaryParts.push('sampler=' + smpV);
-        if (setVal('img_scheduler', p.scheduler)) summaryParts.push('sched=' + p.scheduler);
-        if (setVal('img_clip_skip', p.clip_skip)) summaryParts.push('clip=' + p.clip_skip);
-        if (setVal('img_batch_size', p.batch_size)) summaryParts.push('batch=' + p.batch_size);
-        const mdlV = p.active_model !== undefined ? p.active_model : p.model;
-        if (setVal('img_model_select', mdlV)) summaryParts.push('model=' + mdlV);
+        const wV = setVal('img_width', p.width, false);
+        if (wV !== null) summaryParts.push('w=' + wV);
+        const hV = setVal('img_height', p.height, false);
+        if (hV !== null) summaryParts.push('h=' + hV);
+        const stV = setVal('img_steps', p.steps, false);
+        if (stV !== null) summaryParts.push('steps=' + stV);
+        const cfgV = setVal('img_cfg', p.cfg !== undefined ? p.cfg : p.cfg_scale, false);
+        if (cfgV !== null) summaryParts.push('cfg=' + cfgV);
+        const seedV = setVal('img_seed', p.seed, false);
+        if (seedV !== null) summaryParts.push('seed=' + seedV);
+        const rawStr = p.strength !== undefined ? p.strength : p.denoising_strength;
+        const strV = setVal('img_edit_strength', rawStr, false);
+        if (strV !== null) {
+            setVal('img_strength_range', strV, false);
+            summaryParts.push('str=' + strV);
+        }
+        const smpV = setVal('img_sampler', p.sampler !== undefined ? p.sampler : p.sampler_name, false);
+        if (smpV !== null) summaryParts.push('sampler=' + smpV);
+        const schV = setVal('img_scheduler', p.scheduler, false);
+        if (schV !== null) summaryParts.push('sched=' + schV);
+        const clipV = setVal('img_clip_skip', p.clip_skip, false);
+        if (clipV !== null) summaryParts.push('clip=' + clipV);
+        const batchV = setVal('img_batch_count', p.batch_size, false);
+        if (batchV !== null) summaryParts.push('batch=' + batchV);
+        const mdlV = setVal('img_model', p.active_model !== undefined ? p.active_model : p.model, false);
+        if (mdlV !== null) summaryParts.push('model=' + mdlV);
         if (typeof imgStudioSyncArPills === 'function')
             imgStudioSyncArPills();
+        if (summaryParts.length === 0)
+            summaryParts.push('skipped');
     }
     else if (action === 'set_prompt') {
-        if (p.prompt !== undefined && setVal('img_prompt', p.prompt)) {
+        if (p.prompt !== undefined && p.prompt !== null && setVal('img_prompt', p.prompt, true) !== null) {
             if (typeof imgStudioRefreshPromptMeta === 'function')
                 imgStudioRefreshPromptMeta();
-            summaryParts.push('prompt');
+            summaryParts.push(p.prompt === '' ? 'prompt cleared' : 'prompt');
         }
         const negV = p.negative_prompt !== undefined ? p.negative_prompt : p.neg_prompt;
-        if (negV !== undefined && setVal('img_neg_prompt', negV)) {
+        if (negV !== undefined && negV !== null && setVal('img_neg_prompt', negV, true) !== null) {
             imgStudioUserEditedNegPrompt = true;
-            summaryParts.push('negative');
+            summaryParts.push(negV === '' ? 'negative cleared' : 'negative');
         }
+        if (summaryParts.length === 0)
+            summaryParts.push('skipped');
     }
     else if (action === 'set_controlnet') {
         if (p.clear && Array.isArray(imgStudioCnUnits)) {
@@ -12194,65 +12305,98 @@ function imgStudioAgentHandleUiAction(ev) {
             summaryParts.push('cleared');
         }
         else if (typeof imgStudioAddCnUnit === 'function') {
+            const hasWeight = p.weight !== undefined && p.weight !== null && String(p.weight).trim() !== '';
+            const weightNum = hasWeight ? Number(p.weight) : 0.75;
+            const weight = Number.isFinite(weightNum) ? weightNum : 0.75;
+            const gsNum = (p.guidance_start !== undefined && p.guidance_start !== null && String(p.guidance_start).trim() !== '') ? Number(p.guidance_start) : 0.0;
+            const geNum = (p.guidance_end !== undefined && p.guidance_end !== null && String(p.guidance_end).trim() !== '') ? Number(p.guidance_end) : 1.0;
             imgStudioAddCnUnit({
                 model: p.model ? String(p.model) : '',
                 preprocessor: p.preprocessor ? String(p.preprocessor) : 'canny',
-                weight: p.weight !== undefined ? Number(p.weight) : 0.75,
-                guidance_start: p.guidance_start !== undefined ? Number(p.guidance_start) : 0.0,
-                guidance_end: p.guidance_end !== undefined ? Number(p.guidance_end) : 1.0,
+                weight: weight,
+                guidance_start: Number.isFinite(gsNum) ? gsNum : 0.0,
+                guidance_end: Number.isFinite(geNum) ? geNum : 1.0,
                 enabled: p.enabled !== false,
             });
+            if (typeof imgStudioUpdateCnCount === 'function')
+                imgStudioUpdateCnCount();
             summaryParts.push(String(p.preprocessor || p.model || 'unit'));
+        }
+        else {
+            summaryParts.push('unavailable');
         }
     }
     else if (action === 'apply_scan_to_art') {
         const b = document.getElementById('img_scan_to_art_btn');
-        if (b) b.click();
-        summaryParts.push('preset applied');
+        if (b) {
+            b.click();
+            summaryParts.push('preset applied');
+        }
+        else {
+            summaryParts.push('unavailable');
+        }
     }
     else if (action === 'toggle_compare') {
-        const cmpBtn = document.getElementById('img_compare_before_btn');
+        const cmpBtn = document.getElementById('img_canvas_compare_btn');
         if (cmpBtn) {
             const want = (typeof p.active === 'boolean') ? p.active : (typeof p.enabled === 'boolean' ? p.enabled : !imgStudioBeforeCompareActive);
             if (want !== imgStudioBeforeCompareActive)
                 cmpBtn.click();
             summaryParts.push(want ? 'on' : 'off');
         }
+        else {
+            summaryParts.push('unavailable');
+        }
     }
     else if (action === 'undo') {
-        if (typeof imgStudioPerformUndo === 'function') imgStudioPerformUndo();
-        summaryParts.push('done');
+        if (typeof imgStudioPerformUndo === 'function') {
+            imgStudioPerformUndo();
+            summaryParts.push('done');
+        }
+        else {
+            summaryParts.push('unavailable');
+        }
     }
     else if (action === 'redo') {
-        if (typeof imgStudioPerformRedo === 'function') imgStudioPerformRedo();
-        summaryParts.push('done');
+        if (typeof imgStudioPerformRedo === 'function') {
+            imgStudioPerformRedo();
+            summaryParts.push('done');
+        }
+        else {
+            summaryParts.push('unavailable');
+        }
     }
     else if (action === 'flatten') {
-        if (typeof imgStudioFlattenLayersToCanvas === 'function') imgStudioFlattenLayersToCanvas();
-        summaryParts.push('done');
+        if (typeof imgStudioFlattenLayersToCanvas === 'function') {
+            imgStudioFlattenLayersToCanvas();
+            summaryParts.push('done');
+        }
+        else {
+            summaryParts.push('unavailable');
+        }
     }
     else if (action === 'clear_mask') {
         if (imgStudioMaskCtx && imgStudioMaskBuf)
             imgStudioMaskCtx.clearRect(0, 0, imgStudioMaskBuf.width, imgStudioMaskBuf.height);
         imgStudioAutoMaskApplied = false;
         imgStudioAutoSelectionApplied = false;
+        imgStudioSelection = { active: false, coverage: 0, bbox: null, maskB64: '' };
         imgStudioMaskDirty = true;
         if (typeof imgStudioRenderMaskOverlay === 'function') imgStudioRenderMaskOverlay();
         if (typeof imgStudioRenderSelectionOverlay === 'function') imgStudioRenderSelectionOverlay();
+        if (typeof imgStudioUpdateMaskBadge === 'function') imgStudioUpdateMaskBadge();
         summaryParts.push('cleared');
     }
     else if (action === 'open_export') {
-        const exBtn = document.getElementById('img_export_btn') || document.getElementById('img_canvas_export_btn');
-        if (exBtn) {
-            exBtn.click();
-            summaryParts.push('opened');
+        const dl = document.getElementById('img_download_link');
+        const href = dl ? String(dl.getAttribute('href') || '').trim() : '';
+        const hasValidHref = !!(href && href !== '#' && !/^javascript:/i.test(href));
+        if (dl && hasValidHref) {
+            dl.click();
+            summaryParts.push('downloaded');
         }
         else {
-            const exModal = document.getElementById('img_export_modal');
-            if (exModal) {
-                exModal.style.display = 'flex';
-                summaryParts.push('opened');
-            }
+            summaryParts.push('no output to export');
         }
     }
     if (logEl && action) {
@@ -12305,6 +12449,7 @@ function imgStudioAgentHandleEvent(eventName, payload) {
         imgStudioAgentRenderAskUser(ev);
     }
     else if (eventName === 'done') {
+        imgStudioAgentClearToolTimers();
         if (ev.session_id)
             imgStudioAgentState.sessionId = String(ev.session_id);
         const turnsUsed = ev.turns_used !== undefined ? String(ev.turns_used) : '?';
@@ -12313,6 +12458,7 @@ function imgStudioAgentHandleEvent(eventName, payload) {
         imgStudioAgentSyncBadge();
     }
     else if (eventName === 'error') {
+        imgStudioAgentClearToolTimers();
         const code = ev.code ? '[' + String(ev.code) + '] ' : '';
         const msg = ev.message ? String(ev.message) : 'agent error';
         imgStudioAgentSetStatus(code + msg, true);
@@ -12412,6 +12558,7 @@ async function imgStudioAgentRun(opts) {
     imgStudioAiEditAbortController = aiAbort;
     imgStudioAgentState.activeAbort = aiAbort;
     imgStudioAgentState.running = true;
+    imgStudioAgentClearToolTimers();
     imgStudioAgentState.turnMsgEls.clear();
     imgStudioAgentState.turnThinkEls.clear();
     imgStudioAgentShowPanel(true);

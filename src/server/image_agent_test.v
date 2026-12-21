@@ -30,6 +30,9 @@ mut:
 	req_count int
 	bodies    []string
 	responses [][]string
+	stop      bool
+	port      int
+	done_ch   chan bool = chan bool{cap: 1}
 }
 
 fn make_agent_test_png_b64(w int, h int, r u8, g u8, b u8) string {
@@ -78,9 +81,30 @@ fn start_mock_agent_upstream(mut state MockAgentUpstreamState) (&net.TcpListener
 	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
 	addr := ln.addr() or { panic(err) }
 	port := addr.port() or { panic(err) }
+	state.mu.@lock()
+	state.stop = false
+	state.port = port
+	state.mu.unlock()
 	spawn fn (mut listener net.TcpListener, mut st MockAgentUpstreamState) {
+		defer {
+			listener.close() or {}
+			st.done_ch <- true
+		}
 		for {
+			st.mu.@lock()
+			should_stop := st.stop
+			st.mu.unlock()
+			if should_stop {
+				break
+			}
 			mut c := listener.accept() or { break }
+			st.mu.@lock()
+			stopped_after := st.stop
+			st.mu.unlock()
+			if stopped_after {
+				c.close() or {}
+				break
+			}
 			raw := read_http_request_raw(mut c)
 			mut body := ''
 			if idx := raw.index('\r\n\r\n') {
@@ -105,6 +129,24 @@ fn start_mock_agent_upstream(mut state MockAgentUpstreamState) (&net.TcpListener
 		}
 	}(mut ln, mut state)
 	return ln, port
+}
+
+fn stop_mock_agent_upstream(mut state MockAgentUpstreamState) {
+	state.mu.@lock()
+	if state.stop {
+		state.mu.unlock()
+		return
+	}
+	state.stop = true
+	port := state.port
+	state.mu.unlock()
+	// Wake the blocked accept() immediately without closing the fd from another thread.
+	if port > 0 {
+		if mut wake := net.dial_tcp('127.0.0.1:${port}') {
+			wake.close() or {}
+		}
+	}
+	_ = <-state.done_ch
 }
 
 fn open_loopback_conn_pair() (&net.TcpListener, &net.TcpConn, &net.TcpConn) {
@@ -169,9 +211,9 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 			],
 		]
 	}
-	mut up_ln, up_port := start_mock_agent_upstream(mut mock)
+	_, up_port := start_mock_agent_upstream(mut mock)
 	defer {
-		up_ln.close() or {}
+		stop_mock_agent_upstream(mut mock)
 	}
 	configure_prompt_assist_with_policy('http://127.0.0.1:${up_port}/v1/chat/completions', 'mock-thinker',
 		'', '127.0.0.0/8') or { panic(err) }
@@ -280,11 +322,11 @@ fn test_agent_unknown_tool_rejected_and_commit_reject_revert() {
 
 	// Stage two layers via deterministic ops and test reject + revert via commit handler.
 	mut store := unsafe { global_image_agent_store }
-	mut sess := store.acquire_or_create('sess_commit_1', time.now().unix_milli()) or {
+	mut sess := store.acquire_for_edit('sess_commit_1', time.now().unix_milli()) or {
 		panic(err)
 	}
 	defer {
-		store.release('sess_commit_1', time.now().unix_milli())
+		store.release_edit('sess_commit_1', time.now().unix_milli())
 	}
 	sess.base_image_b64 = img_b64
 	sess.base_width = 8
@@ -326,9 +368,9 @@ fn test_agent_ask_user_pause_and_resume() {
 			],
 		]
 	}
-	mut up_ln, up_port := start_mock_agent_upstream(mut mock)
+	_, up_port := start_mock_agent_upstream(mut mock)
 	defer {
-		up_ln.close() or {}
+		stop_mock_agent_upstream(mut mock)
 	}
 	configure_prompt_assist_with_policy('http://127.0.0.1:${up_port}/v1/chat/completions', 'mock-ask',
 		'', '127.0.0.0/8') or { panic(err) }
@@ -452,19 +494,19 @@ fn test_agent_inflight_session_lru_protection() {
 	now := time.now().unix_milli()
 	// Acquire all slots as in-flight.
 	for i := 0; i < image_agent_max_sessions; i++ {
-		_ = store.acquire_or_create('busy_${i}', now + i64(i)) or { panic(err) }
+		_ = store.acquire_for_edit('busy_${i}', now + i64(i)) or { panic(err) }
 	}
 	// When every slot is in_flight, creating a new session must fail with session_store_busy.
 	mut got_busy := false
-	_ = store.acquire_or_create('overflow_1', now + 100) or {
+	_ = store.acquire_for_edit('overflow_1', now + 100) or {
 		got_busy = err.msg() == 'session_store_busy'
 		&ImageAgentSession{}
 	}
 	assert got_busy
 
 	// Release slot 1 (not oldest slot 0): LRU eviction MUST skip busy_0 and evict busy_1.
-	store.release('busy_1', now + 101)
-	_ = store.acquire_or_create('new_ok', now + 102) or { panic(err) }
+	store.release_edit('busy_1', now + 101)
+	_ = store.acquire_for_edit('new_ok', now + 102) or { panic(err) }
 	store.mu.@lock()
 	has_busy0 := 'busy_0' in store.sessions
 	has_busy1 := 'busy_1' in store.sessions
@@ -526,9 +568,9 @@ fn test_agent_control_studio_allowlist_and_ui_action_sse() {
 			],
 		]
 	}
-	mut up_ln, up_port := start_mock_agent_upstream(mut mock)
+	_, up_port := start_mock_agent_upstream(mut mock)
 	defer {
-		up_ln.close() or {}
+		stop_mock_agent_upstream(mut mock)
 	}
 	configure_prompt_assist_with_policy('http://127.0.0.1:${up_port}/v1/chat/completions', 'mock-ui',
 		'', '127.0.0.0/8') or { panic(err) }
@@ -552,11 +594,11 @@ fn test_agent_control_studio_allowlist_and_ui_action_sse() {
 
 fn test_agent_accept_promotes_working_image_and_reclaims_bytes() {
 	mut store := unsafe { global_image_agent_store }
-	mut sess := store.acquire_or_create('sess_promote_1', time.now().unix_milli()) or {
+	mut sess := store.acquire_for_edit('sess_promote_1', time.now().unix_milli()) or {
 		panic(err)
 	}
 	defer {
-		store.release('sess_promote_1', time.now().unix_milli())
+		store.release_edit('sess_promote_1', time.now().unix_milli())
 	}
 	img_b64 := make_agent_test_png_b64(8, 8, 40, 40, 40)
 	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
@@ -604,9 +646,9 @@ fn test_agent_ask_user_mid_batch_deferred_placeholders_and_auth_routes() {
 			],
 		]
 	}
-	mut up_ln, up_port := start_mock_agent_upstream(mut mock)
+	_, up_port := start_mock_agent_upstream(mut mock)
 	defer {
-		up_ln.close() or {}
+		stop_mock_agent_upstream(mut mock)
 	}
 	configure_prompt_assist_with_policy('http://127.0.0.1:${up_port}/v1/chat/completions', 'mock-mid',
 		'', '127.0.0.0/8') or { panic(err) }
@@ -791,25 +833,26 @@ fn test_agent_sse_tool_call_assembly_guards_concat_and_collisions() {
 	mut reasoning_sb := strings.new_builder(32)
 	mut content_sb := strings.new_builder(32)
 	mut tc_builders := map[int]AgentToolCallBuilder{}
+	mut slot_redirects := map[int]int{}
 	mut fr := []string{}
 
 	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
 	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"_nocall_chatcmpl-25_0","arguments":""}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
 	// Missing index + distinct id must start a new slot instead of overwriting slot 0.
 	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"id":"call_chatcmpl-25_0","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
 	// Colliding index:0 + distinct id must also allocate a fresh slot.
 	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"inspect_","arguments":"{"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
 	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"result","arguments":"\\"layer_id\\":\\"S2\\"}"}}]},"finish_reason":"tool_calls"}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
 	// Repeated full name on an existing slot must not double the name, while args still append.
 	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"{"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
 	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"\\"layer_id\\":\\"S3\\"}"}}]},"finish_reason":"tool_calls"}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut fr, mut srv)
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
 
 	assert tc_builders.len == 4
 	assert tc_builders[0].id == 'c_old'
@@ -1057,4 +1100,143 @@ fn test_image_agent_staged_compaction_and_ops_error_detail() {
 	assert !empty_sel.ok
 	assert empty_sel.error_code == 'empty_selection'
 	assert empty_sel.summary == 'Selection matched 0 pixels'
+}
+
+fn test_agent_audit_ab_regressions() {
+	// 1. Redirected tool_calls slot follows index-only argument chunks without corrupting slot 0.
+	mut pair_ln, mut srv, mut cli := open_loopback_conn_pair()
+	defer {
+		pair_ln.close() or {}
+		srv.close() or {}
+		cli.close() or {}
+	}
+	mut rsb := strings.new_builder(32)
+	mut csb := strings.new_builder(32)
+	mut tcb := map[int]AgentToolCallBuilder{}
+	mut redir := map[int]int{}
+	mut fr := []string{}
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"list_assets","arguments":"{}"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv)
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv)
+	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"S1\\"}"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv)
+	assert tcb.len == 2
+	assert tcb[0].args == '{}'
+	assert tcb[1].id == 'c2'
+	assert tcb[1].args == '{"layer_id":"S1"}'
+
+	// 2. Per-session edit_active exclusivity rejects concurrent edit with session_busy.
+	mut st := ImageAgentSessionStore{}
+	now := time.now().unix_milli()
+	_ = st.acquire_for_edit('excl_1', now) or { panic(err) }
+	st.acquire_for_edit('excl_1', now + 1) or {
+		assert err.msg() == 'session_busy'
+	}
+	st.release_edit('excl_1', now + 2)
+	_ = st.acquire_for_edit('excl_1', now + 3) or { panic(err) }
+	st.release_edit('excl_1', now + 4)
+
+	// 3. Double-accept returns HTTP 409 already_committed and revert resets grounding counters.
+	_, mut h := agent_test_handler()
+	mut gstore := unsafe { global_image_agent_store }
+	mut csess := gstore.acquire_for_edit('sess_dbl_accept', now) or { panic(err) }
+	img_b64 := make_agent_test_png_b64(8, 8, 20, 40, 60)
+	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
+	csess.base_image_b64 = img_b64
+	csess.base_rgba = to_rgba_u8(px) or { panic(err) }
+	csess.base_width = 8
+	csess.base_height = 8
+	csess.base_thumb_b64 = make_thumb_b64(csess.base_rgba, 8, 8)
+	staged := csess.stage_layer('Edit1', 'image', csess.base_rgba, 8, 8, 'base') or { panic(err) }
+	gstore.release_edit('sess_dbl_accept', now)
+	r1 := h.handle_image_agent_commit(http.Request{
+		method: .post
+		data:   '{"session_id":"sess_dbl_accept","action":"accept","layer_id":"${staged.layer_id}"}'
+	})
+	assert r1.status_code == 200
+	r2 := h.handle_image_agent_commit(http.Request{
+		method: .post
+		data:   '{"session_id":"sess_dbl_accept","action":"accept","layer_id":"${staged.layer_id}"}'
+	})
+	assert r2.status_code == 409
+	assert r2.body.contains('already_committed')
+	csess.edits_since_inspect = 4
+	csess.turns_since_inspect = 6
+	r3 := h.handle_image_agent_commit(http.Request{
+		method: .post
+		data:   '{"session_id":"sess_dbl_accept","action":"revert"}'
+	})
+	assert r3.status_code == 200
+	assert csess.edits_since_inspect == 0
+	assert csess.turns_since_inspect == 0
+
+	// 4. trim_agent_messages_locked preserves Turn 1 user instruction + base image.
+	mut ts := ImageAgentSession{
+		session_id:     'sess_trim_keep_t1'
+		base_width:     8
+		base_height:    8
+		base_thumb_b64: 'BASE_THUMB'
+	}
+	ts.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'Original turn 1 goal'
+		images:  [ImageAgentAttachment{ b64: 'BASE_THUMB', label: 'Base:' }]
+	}
+	for i := 0; i < image_agent_max_messages + 10; i++ {
+		ts.messages << ImageAgentMessage{
+			role:    if i % 2 == 0 { 'assistant' } else { 'user' }
+			content: 'msg_${i}'
+		}
+	}
+	trim_agent_messages_locked(mut ts)
+	assert ts.messages.len <= image_agent_max_messages
+	assert ts.messages[0].role == 'user'
+	assert ts.messages[0].content == 'Original turn 1 goal'
+	req_json := build_agent_upstream_request_json('test', 'medium', &ts)
+	assert req_json.contains('BASE_THUMB')
+
+	// 5. analyze_image_region and inspect_result accept explicit layer_id="base".
+	mut asess := ImageAgentSession{
+		session_id:  'sess_layer_id_base'
+		base_width:  8
+		base_height: 8
+	}
+	asess.base_image_b64 = img_b64
+	asess.base_rgba = to_rgba_u8(px) or { panic(err) }
+	asess.edits_since_inspect = 3
+	asess.turns_since_inspect = 5
+	a_base := execute_agent_tool_call(mut asess, 'analyze_image_region', '{"layer_id":"base"}',
+		get_image_interrupt_epoch())
+	assert a_base.ok
+	assert a_base.result_json.contains('"layer_id":"base"')
+	a_miss := execute_agent_tool_call(mut asess, 'analyze_image_region', '{"layer_id":"S999"}',
+		get_image_interrupt_epoch())
+	assert !a_miss.ok
+	assert a_miss.error_code == 'layer_not_found'
+	i_base := execute_agent_tool_call(mut asess, 'inspect_result', '{"layer_id":"base"}',
+		get_image_interrupt_epoch())
+	assert i_base.ok
+	assert i_base.result_json.contains('"layer_id":"base"')
+	assert asess.edits_since_inspect == 0
+	assert asess.turns_since_inspect == 0
+
+	// 6. run_preprocessor_preview rejects "none" and empty string.
+	p_none := execute_agent_tool_call(mut asess, 'run_preprocessor_preview',
+		'{"preprocessor":"none"}', get_image_interrupt_epoch())
+	assert !p_none.ok
+	assert p_none.error_code == 'invalid_preprocessor'
+	p_empty := execute_agent_tool_call(mut asess, 'run_preprocessor_preview',
+		'{"preprocessor":""}', get_image_interrupt_epoch())
+	assert !p_empty.ok
+	assert p_empty.error_code == 'invalid_preprocessor'
+
+	// 7. Upscale clears stale selection_b64 and mask_b64 when dims change.
+	asess.selection_b64 = 'STALE_SEL'
+	asess.mask_b64 = 'STALE_MASK'
+	up_out := execute_agent_tool_call(mut asess, 'run_upscale_detail', '{"scale":2,"resampler":"bicubic"}',
+		get_image_interrupt_epoch())
+	assert up_out.ok
+	assert asess.selection_b64 == ''
+	assert asess.mask_b64 == ''
 }

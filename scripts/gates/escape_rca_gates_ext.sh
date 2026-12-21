@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U):
+# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U, V):
 #   L. stride64_upsample_align: SD1.5/SDXL stride_px=64 + edit snap + maybe_crop_upsample_*
 #   M. ui_hydration_clear_mask_and_svg_sanitizer: refresh hydration, Clear AI Edits, mask_b64, SVG XSS/SSRF/XXE sanitizer
 #   N. sd15_clip_skip_openpose_seg_and_ref_helpers: SD1.5 clip_skip FLN, OpenPose/SegFormer, multi-ref helpers
@@ -10,6 +10,7 @@
 #   S. l0_ref_flatten_svg_and_sel_ops: L0/layer_base ref aliases, case-insensitive layer lookup, op.target/points normalization, SVG op allowlist+sanitize, has_sel_editor_ops guards
 #   T. no_agent_owned_service_tasks: Rule 45 policy in AGENTS.md + orchestrator-review.md, detached setsid+nohup+</dev/null launch enforcement, promote_prod.sh disown
 #   U. verify_target_and_no_remote_deploy_in_repo: Rule 46 policy in AGENTS.md + orchestrator-review.md, zero committed remote deploy scripts combining ssh/scp/rsync with systemctl restart/stop
+#   V. agent_surface_dom_and_wire_contract: Rule 47 policy in AGENTS.md + orchestrator-review.md, imgStudioAgentHandleUiAction DOM IDs exist in web/admin.html, staged_layer SSE + commit response include "kind":
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -687,6 +688,78 @@ check_verify_target_and_no_remote_deploy_in_repo() {
     echo "PASS [verify_target_and_no_remote_deploy_in_repo]"
 }
 
+# Gate V: agent_surface_dom_and_wire_contract
+check_agent_surface_dom_and_wire_contract() {
+    local r="$1" failed=0
+    local agents_f="${r}/AGENTS.md"
+    local review_f="${r}/.agents/rules/orchestrator-review.md"
+    local js_f="${r}/web/admin.js"
+    local html_f="${r}/web/admin.html"
+    local sess_f="${r}/src/server/image_agent_session.v"
+
+    if [[ ! -f "${agents_f}" ]] || ! grep -qF 'NEW-SURFACE-CONTRACT-AND-STRESS-TEST' "${agents_f}"; then
+        echo "  [V] AGENTS.md missing NEW-SURFACE-CONTRACT-AND-STRESS-TEST (Rule 47)" >&2
+        failed=1
+    fi
+    if [[ ! -f "${review_f}" ]] || ! grep -qF 'NEW-SURFACE-CONTRACT-AND-STRESS-TEST' "${review_f}"; then
+        echo "  [V] .agents/rules/orchestrator-review.md missing NEW-SURFACE-CONTRACT-AND-STRESS-TEST" >&2
+        failed=1
+    fi
+
+    if [[ ! -f "${js_f}" ]] || [[ ! -f "${html_f}" ]]; then
+        echo "  [V] missing web/admin.js or web/admin.html" >&2
+        failed=1
+    else
+        local jc="" hc="" fn="" dom_ids="" id=""
+        jc="$(strip_c_comments "${js_f}")"
+        hc="$(strip_html_comments "${html_f}")"
+        fn="$(extract_fn_body "imgStudioAgentHandleUiAction" <<< "${jc}" || true)"
+        if [[ -z "${fn}" ]]; then
+            echo "  [V] web/admin.js missing function imgStudioAgentHandleUiAction" >&2
+            failed=1
+        else
+            dom_ids="$(grep -oE "(getElementById|setVal|clickBtn)\([[:space:]]*['\"][A-Za-z0-9_-]+['\"]" <<< "${fn}" \
+                | sed -E "s/.*['\"]([A-Za-z0-9_-]+)['\"]$/\1/" | sort -u || true)"
+            if [[ -z "${dom_ids}" ]]; then
+                echo "  [V] imgStudioAgentHandleUiAction yielded zero DOM IDs to check" >&2
+                failed=1
+            else
+                while IFS= read -r id; do
+                    [[ -n "${id}" ]] || continue
+                    if ! grep -qF "id=\"${id}\"" <<< "${hc}"; then
+                        echo "  [V] imgStudioAgentHandleUiAction references missing DOM id=\"${id}\" in web/admin.html" >&2
+                        failed=1
+                    fi
+                done <<< "${dom_ids}"
+            fi
+        fi
+    fi
+
+    if [[ ! -f "${sess_f}" ]]; then
+        echo "  [V] missing src/server/image_agent_session.v" >&2
+        failed=1
+    else
+        local sc="" sse_lines="" commit_fn=""
+        sc="$(strip_c_comments "${sess_f}")"
+        sse_lines="$(grep -F "write_agent_sse_event(" <<< "${sc}" | grep -F "'staged_layer'" || true)"
+        if [[ -z "${sse_lines}" ]] || ! grep -qF '"kind":' <<< "${sse_lines}"; then
+            echo "  [V] image_agent_session.v staged_layer SSE event missing \"kind\":" >&2
+            failed=1
+        fi
+        commit_fn="$(extract_fn_body "handle_image_agent_commit" <<< "${sc}" || true)"
+        if [[ -z "${commit_fn}" ]] || ! grep -F 'image_json_resp(.ok' <<< "${commit_fn}" | grep -qF '"kind":'; then
+            echo "  [V] image_agent_session.v handle_image_agent_commit ok response missing \"kind\":" >&2
+            failed=1
+        fi
+    fi
+
+    if [[ "${failed}" -gt 0 ]]; then
+        echo "FAIL [agent_surface_dom_and_wire_contract]: ${failed} violation(s)" >&2
+        return 1
+    fi
+    echo "PASS [agent_surface_dom_and_wire_contract]"
+}
+
 run_all() {
     local repo="$1" rc=0
     [[ -d "${repo}" ]] || { echo "FATAL: repo not found: ${repo}" >&2; return 2; }
@@ -700,6 +773,7 @@ run_all() {
     check_l0_ref_flatten_svg_and_sel_ops "${repo}" || rc=1
     check_no_agent_owned_service_tasks "${repo}" || rc=1
     check_verify_target_and_no_remote_deploy_in_repo "${repo}" || rc=1
+    check_agent_surface_dom_and_wire_contract "${repo}" || rc=1
     return "${rc}"
 }
 
@@ -768,6 +842,9 @@ EOF
 <button id="img_ai_edit_restore_orig_btn"></button>
 <div id="img_layer_modal"></div>
 <div id="img_ref_preview_modal"></div>
+<div id="img_agent_chat_log"></div>
+<input id="img_width" type="number" />
+<button id="img_scan_to_art_btn"></button>
 EOF
     cat > "${d}/web/admin.js" <<'EOF'
 async function reqJson(path, method, body, signal) {
@@ -816,6 +893,12 @@ async function imgStudioComposeReferenceCanvas(rawRef) {
 	const isBaseAlias = refLow === 'original' || refLow === 'base' || refLow === 'l0' || refLow === 'layer_base';
 	if (isBaseAlias) return;
 	if (/^l\d+$/.test(refLow)) return;
+}
+function imgStudioAgentHandleUiAction(ev) {
+	const logEl = document.getElementById('img_agent_chat_log');
+	setVal('img_width', ev.width, false);
+	clickBtn('img_scan_to_art_btn');
+	return logEl;
 }
 EOF
     cat > "${d}/src/server/image_prompt_assist_layers.v" <<'EOF'
@@ -876,9 +959,18 @@ EOF
 - FULL-TEST-AND-CROSS-SURFACE-COVERAGE-ENFORCED (Rule 41)
 - NO-AGENT-OWNED-SERVICE-TASKS (Rule 45)
 - VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK (Rule 46)
+- NEW-SURFACE-CONTRACT-AND-STRESS-TEST (Rule 47)
 EOF
     mkdir -p "${d}/.agents/rules"
-    printf -- '- NO-AGENT-OWNED-SERVICE-TASKS\n- VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK\n' > "${d}/.agents/rules/orchestrator-review.md"
+    printf -- '- NO-AGENT-OWNED-SERVICE-TASKS\n- VERIFY-TARGET-SERVICE-AND-PRE-DEPLOY-CHECK\n- NEW-SURFACE-CONTRACT-AND-STRESS-TEST\n' > "${d}/.agents/rules/orchestrator-review.md"
+    cat > "${d}/src/server/image_agent_session.v" <<'EOF'
+fn stream_turn() {
+	_ = write_agent_sse_event(mut conn, 'staged_layer', '{"layer_id":"L1","kind":"image"}')
+}
+fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
+	return image_json_resp(.ok, '{"ok":true,"layer_id":"L1","kind":"image"}')
+}
+EOF
     mkdir -p "${d}/scripts"
     cat > "${d}/scripts/promote_prod.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -951,7 +1043,7 @@ run_self_test() {
     EXT_TMP_DIRS+=("${bt}")
     write_clean_ext_fixture "${bt}/pos"
     out="$(bash "${sb}" --repo "${bt}/pos" 2>&1)" || { echo "SELF-TEST FAIL: pos failed: ${out}" >&2; return 1; }
-    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S, T, U GREEN"
+    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S, T, U, V GREEN"
 
     write_clean_ext_fixture "${bt}/sab_l"
     sed -i 's/stride_px: 64/stride_px: 8/' "${bt}/sab_l/src/server/image_api_ext.v"
@@ -1073,7 +1165,19 @@ run_self_test() {
     printf '#!/usr/bin/env bash\nssh target-host "systemctl restart engine-synthesis"\n' > "${bt}/sab_u2/scripts/remote_deploy_bad.sh"
     assert_ext_sabotage_fails "sabotage-U2-remote-deploy-script" "${bt}/sab_u2" "FAIL [verify_target_and_no_remote_deploy_in_repo]"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 30 sabotage RED proofs passed)"
+    write_clean_ext_fixture "${bt}/sab_v1"
+    sed -i '/NEW-SURFACE-CONTRACT-AND-STRESS-TEST/d' "${bt}/sab_v1/AGENTS.md"
+    assert_ext_sabotage_fails "sabotage-V1-missing-rule47" "${bt}/sab_v1" "FAIL [agent_surface_dom_and_wire_contract]"
+
+    write_clean_ext_fixture "${bt}/sab_v2"
+    sed -i '/img_scan_to_art_btn/d' "${bt}/sab_v2/web/admin.html"
+    assert_ext_sabotage_fails "sabotage-V2-dead-ui-action-dom-id" "${bt}/sab_v2" "FAIL [agent_surface_dom_and_wire_contract]"
+
+    write_clean_ext_fixture "${bt}/sab_v3"
+    sed -i 's/,"kind":"image"//g' "${bt}/sab_v3/src/server/image_agent_session.v"
+    assert_ext_sabotage_fails "sabotage-V3-missing-staged-kind" "${bt}/sab_v3" "FAIL [agent_surface_dom_and_wire_contract]"
+
+    echo "SELF-TEST VERDICT: GREEN (1 positive + 33 sabotage RED proofs passed)"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then

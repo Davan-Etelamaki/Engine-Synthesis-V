@@ -1,252 +1,11 @@
-// Fail-closed tool allowlist, OpenAI tool schemas, and bounded session store
-// for the Agentic Image Edit Session (/v1/image/agent/edit & /commit).
+// Fail-closed tool allowlist and executors for the Agentic Image Edit Session
+// (/v1/image/agent/edit & /commit).
 module server
 
 import diffusion
 import encoding.base64
 import json2
 import math
-import sync
-import time
-
-const image_agent_max_sessions = 16
-const image_agent_session_ttl_ms = i64(15) * 60 * 1000
-const image_agent_max_staged_layers_per_session = 64
-const image_agent_max_staged_bytes_per_session = i64(96) * 1024 * 1024
-const image_agent_max_thumb_dim = 256
-const image_agent_per_turn_timeout_ms = i64(60_000)
-const image_agent_total_deadline_ms = i64(24) * 60 * 60 * 1000
-const image_agent_max_messages = 64
-const image_agent_allowed_ui_actions = ['set_params', 'set_prompt', 'set_controlnet',
-	'apply_scan_to_art', 'toggle_compare', 'undo', 'redo', 'flatten', 'clear_mask',
-	'open_export']
-
-struct ImageAgentStagedLayer {
-	layer_id         string
-	parent_id        string
-	label            string
-	kind             string // 'image' | 'mask' | 'preview'
-	png_b64          string
-	thumb_b64        string
-	width            int
-	height           int
-	size_bytes       i64
-	diff_vs_base     f64
-	diff_base_status string // 'ok' | 'dimension_mismatch' | 'no_reference' | 'no_image'
-	diff_vs_prev     f64
-	diff_prev_status string // 'ok' | 'dimension_mismatch' | 'no_previous_layer' | 'no_reference' | 'no_image'
-	prev_width       int
-	prev_height      int
-	committed        bool
-}
-
-struct ImageAgentAttachment {
-	b64   string
-	label string
-}
-
-struct ImageAgentMessage {
-	role         string
-	content      string
-	reasoning    string
-	tool_call_id string
-	tool_calls   []ImageAgentToolCall
-	images       []ImageAgentAttachment
-}
-
-struct ImageAgentToolCall {
-	id        string
-	name      string
-	arguments string
-}
-
-struct ImageAgentSession {
-mut:
-	mu                sync.Mutex
-	in_flight         int // guarded strictly by ImageAgentSessionStore.mu
-	session_id        string
-	status            string // 'running' | 'waiting_user' | 'completed' | 'cancelled' | 'error'
-	created_ms        i64
-	last_access_ms    i64
-	active_model      string
-	base_image_b64    string
-	base_thumb_b64    string
-	base_width        int
-	base_height       int
-	base_rgba         []u8
-	mask_b64          string
-	selection_b64     string
-	client_layers_sum string
-	messages          []ImageAgentMessage
-	staged            []ImageAgentStagedLayer
-	staged_seq        int
-	staged_bytes      i64
-	turns_used            int
-	diffusion_calls       int
-	edits_since_inspect   int
-	turns_since_inspect   int
-	grounding_every_edits int
-	grounding_every_turns int
-	pending_question      string
-	pending_options       []string
-}
-
-@[heap]
-struct ImageAgentSessionStore {
-mut:
-	mu       sync.Mutex
-	sessions map[string]&ImageAgentSession
-	order    []string
-}
-
-const global_image_agent_store = &ImageAgentSessionStore{}
-
-fn (mut store ImageAgentSessionStore) reap_expired_locked(now_ms i64) {
-	mut keep := []string{cap: store.order.len}
-	for id in store.order {
-		if s := store.sessions[id] {
-			if s.in_flight > 0 || now_ms - s.last_access_ms <= image_agent_session_ttl_ms {
-				keep << id
-			} else {
-				store.sessions.delete(id)
-			}
-		}
-	}
-	store.order = keep
-}
-
-fn (mut store ImageAgentSessionStore) evict_lru_idle_locked() bool {
-	for i := 0; i < store.order.len; i++ {
-		evict_id := store.order[i]
-		if s := store.sessions[evict_id] {
-			if s.in_flight > 0 {
-				continue
-			}
-		}
-		store.order.delete(i)
-		store.sessions.delete(evict_id)
-		return true
-	}
-	return false
-}
-
-fn (mut store ImageAgentSessionStore) touch_locked(id string, now_ms i64) {
-	if mut s := store.sessions[id] {
-		s.last_access_ms = now_ms
-	}
-	mut next := []string{cap: store.order.len + 1}
-	for k in store.order {
-		if k != id {
-			next << k
-		}
-	}
-	next << id
-	store.order = next
-}
-
-fn (mut store ImageAgentSessionStore) acquire_or_create(id string, now_ms i64) !&ImageAgentSession {
-	store.mu.@lock()
-	defer {
-		store.mu.unlock()
-	}
-	store.reap_expired_locked(now_ms)
-	if mut existing := store.sessions[id] {
-		existing.in_flight++
-		store.touch_locked(id, now_ms)
-		return existing
-	}
-	for store.order.len >= image_agent_max_sessions {
-		if !store.evict_lru_idle_locked() {
-			return error('session_store_busy')
-		}
-	}
-	s := &ImageAgentSession{
-		session_id:     id
-		status:         'running'
-		in_flight:      1
-		created_ms:     now_ms
-		last_access_ms: now_ms
-	}
-	store.sessions[id] = s
-	store.order << id
-	return s
-}
-
-fn (mut store ImageAgentSessionStore) acquire_existing(id string, now_ms i64) ?&ImageAgentSession {
-	store.mu.@lock()
-	defer {
-		store.mu.unlock()
-	}
-	store.reap_expired_locked(now_ms)
-	if mut existing := store.sessions[id] {
-		existing.in_flight++
-		store.touch_locked(id, now_ms)
-		return existing
-	}
-	return none
-}
-
-fn (mut store ImageAgentSessionStore) release(id string, now_ms i64) {
-	store.mu.@lock()
-	defer {
-		store.mu.unlock()
-	}
-	if mut existing := store.sessions[id] {
-		if existing.in_flight > 0 {
-			existing.in_flight--
-		}
-		existing.last_access_ms = now_ms
-	}
-}
-
-fn (mut store ImageAgentSessionStore) get(id string, now_ms i64) ?&ImageAgentSession {
-	store.mu.@lock()
-	defer {
-		store.mu.unlock()
-	}
-	store.reap_expired_locked(now_ms)
-	if existing := store.sessions[id] {
-		store.touch_locked(id, now_ms)
-		return existing
-	}
-	return none
-}
-
-fn sanitize_agent_session_id(raw string) string {
-	tr := raw.trim_space()
-	if tr.len == 0 {
-		return 'img_${time.now().unix_milli()}'
-	}
-	mut out := []u8{cap: if tr.len < 96 { tr.len } else { 96 }}
-	for b in tr.bytes() {
-		if out.len >= 96 {
-			break
-		}
-		if (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`) || (b >= `0` && b <= `9`)
-			|| b == `-` || b == `_` || b == `.` {
-			out << b
-		}
-	}
-	if out.len == 0 {
-		return 'img_${time.now().unix_milli()}'
-	}
-	return out.bytestr()
-}
-
-fn clamp_agent_max_turns(raw int) int {
-	if raw <= 0 {
-		return 0
-	}
-	return raw
-}
-
-fn normalize_reasoning_effort(raw string) string {
-	return match raw.trim_space().to_lower() {
-		'low' { 'low' }
-		'high' { 'high' }
-		else { 'medium' }
-	}
-}
 
 fn compute_rgba_diff_info(a []u8, aw int, ah int, b []u8, bw int, bh int) (f64, string) {
 	if b.len == 0 || bw <= 0 || bh <= 0 {
@@ -462,76 +221,13 @@ struct ImageAgentToolOutcome {
 	allow_free_text       bool = true
 }
 
-fn canonical_agent_op_names(sel_only bool) []string {
-	mut out := []string{}
-	for spec in diffusion.canonical_image_op_schemas() {
-		if !spec.server_exec {
-			continue
-		}
-		if sel_only && !spec.op.starts_with('sel.') {
-			continue
-		}
-		out << spec.op
+fn (mut s ImageAgentSession) clear_stale_masks_on_dim_change(new_w int, new_h int, prev_w int, prev_h int) {
+	if prev_w > 0 && prev_h > 0 && (new_w != prev_w || new_h != prev_h) {
+		s.selection_b64 = ''
 	}
-	return out
-}
-
-fn canonical_agent_op_enum_json(sel_only bool) string {
-	names := canonical_agent_op_names(sel_only)
-	mut quoted := []string{cap: names.len}
-	for name in names {
-		quoted << jstr(name)
+	if s.base_width > 0 && s.base_height > 0 && (new_w != s.base_width || new_h != s.base_height) {
+		s.mask_b64 = ''
 	}
-	return '[${quoted.join(',')}]'
-}
-
-fn canonical_agent_op_reference_text(sel_only bool) string {
-	mut parts := []string{}
-	for spec in diffusion.canonical_image_op_schemas() {
-		if !spec.server_exec {
-			continue
-		}
-		if sel_only && !spec.op.starts_with('sel.') {
-			continue
-		}
-		mut meta := []string{}
-		if spec.modes.len > 0 {
-			meta << 'modes=${spec.modes.join('|')}'
-		}
-		if spec.numeric_params.len > 0 {
-			meta << 'params=${spec.numeric_params.join(',')}'
-		}
-		if meta.len > 0 {
-			parts << '${spec.op}(${meta.join(';')})'
-		} else {
-			parts << spec.op
-		}
-	}
-	return parts.join(', ')
-}
-
-fn image_agent_tool_schemas_json() string {
-	det_enum := canonical_agent_op_enum_json(false)
-	sel_enum := canonical_agent_op_enum_json(true)
-	det_desc := 'Apply deterministic server pixel ops via the canonical op batch executor and stage a new layer. Valid ops: ' +
-		canonical_agent_op_reference_text(false) +
-		'. Each item requires {"op":"<name>"} and accepts optional "mode" and numeric fields either inside "params" or at top level (e.g. {"op":"tone.hsl","params":{"saturation":0.2}}).'
-	sel_desc := 'Build or refine a selection mask using canonical sel.* ops and stage the mask layer. Valid ops: ' +
-		canonical_agent_op_reference_text(true) +
-		'. Each item requires {"op":"<name>"} and accepts optional "mode" and numeric fields either inside "params" or at top level.'
-	return '[' +
-		'{"type":"function","function":{"name":"list_assets","description":"List available diffusion models, ControlNets, LoRAs, and preprocessors with readiness flags.","parameters":{"type":"object","properties":{}}}},' +
-		'{"type":"function","function":{"name":"inspect_layer_stack","description":"Inspect the base image dimensions, mask status, client layer summary, and all staged layers in this session.","parameters":{"type":"object","properties":{}}}},' +
-		'{"type":"function","function":{"name":"analyze_image_region","description":"Compute RGB/luma mean, std, min, and max statistics for a normalized [x1,y1,x2,y2] region.","parameters":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"layer_id":{"type":"string"}}}}},' +
-		'{"type":"function","function":{"name":"run_deterministic_ops","description":${jstr(det_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${det_enum}},"mode":{"type":"string"},"params":{"type":"object"}}}}}}}},' +
-		'{"type":"function","function":{"name":"run_selection_mask","description":${jstr(sel_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${sel_enum}},"mode":{"type":"string"},"params":{"type":"object"}}}}}}}},' +
-		'{"type":"function","function":{"name":"run_preprocessor_preview","description":"Run a ControlNet preprocessor (canny, depth, normal, lineart, openpose, seg, etc.) and stage a preview layer.","parameters":{"type":"object","required":["preprocessor"],"properties":{"preprocessor":{"type":"string"},"label":{"type":"string"},"invert":{"type":"boolean"}}}}},' +
-		'{"type":"function","function":{"name":"run_diffusion_edit","description":"Run a diffusion edit/inpaint pass using the active or specified model and stage the output layer.","parameters":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"negative_prompt":{"type":"string"},"model":{"type":"string"},"label":{"type":"string"},"strength":{"type":"number"},"steps":{"type":"integer"},"cfg_scale":{"type":"number"},"seed":{"type":"integer"}}}}},' +
-		'{"type":"function","function":{"name":"run_upscale_detail","description":"Upscale and optionally apply auto-levels, unsharp-mask, CAS sharpening, or film grain, then stage the output layer.","parameters":{"type":"object","properties":{"scale":{"type":"number"},"resampler":{"type":"string","enum":["lanczos3","bicubic"]},"auto_levels":{"type":"boolean"},"sharpen_amount":{"type":"number","minimum":0,"maximum":4},"cas_amount":{"type":"number","minimum":0,"maximum":1},"grain_intensity":{"type":"number","minimum":0,"maximum":1},"grain_saturation_mix":{"type":"number","minimum":0,"maximum":1},"grain_seed":{"type":"integer"},"label":{"type":"string"}}}}},' +
-		'{"type":"function","function":{"name":"control_studio","description":"Emit a structured interactive studio UI action to update controls, prompts, ControlNet settings, compare view, history, mask, or export dialog.","parameters":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["set_params","set_prompt","set_controlnet","apply_scan_to_art","toggle_compare","undo","redo","flatten","clear_mask","open_export"]},"params":{"type":"object"}}}}},' +
-		'{"type":"function","function":{"name":"inspect_result","description":"Inspect metadata and mean absolute pixel diff vs base and previous layer so you can verify your edit.","parameters":{"type":"object","properties":{"layer_id":{"type":"string"}}}}},' +
-		'{"type":"function","function":{"name":"ask_user","description":"Pause the session and ask the user a clarifying question with optional quick-reply choices.","parameters":{"type":"object","required":["question"],"properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"allow_free_text":{"type":"boolean"}}}}}' +
-		']'
 }
 
 fn clamp_unit_f64(v f64, fallback f64) f64 {
@@ -602,9 +298,49 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 			}
 		}
 		'analyze_image_region' {
+			target_id := if v := args_map['layer_id'] { v.str().trim_space() } else { '' }
+			mut rgba := []u8{}
+			mut w := 0
+			mut h := 0
+			mut lid := ''
+			mut not_found := false
 			s.mu.@lock()
-			_, rgba, w, h, lid := s.current_working_image()
+			if target_id.len == 0 {
+				_, rgba, w, h, lid = s.current_working_image()
+			} else if target_id == 'base' {
+				rgba = s.base_rgba.clone()
+				w = s.base_width
+				h = s.base_height
+				lid = 'base'
+			} else {
+				mut matched := false
+				for st in s.staged {
+					if st.layer_id == target_id && st.png_b64.len > 0 {
+						if px := decode_bounded_image_b64(st.png_b64, 'agent_analyze') {
+							if dec_rgba := to_rgba_u8(px) {
+								rgba = dec_rgba.clone()
+								w = px.width
+								h = px.height
+								lid = st.layer_id
+								matched = true
+							}
+						}
+						break
+					}
+				}
+				if !matched {
+					not_found = true
+				}
+			}
 			s.mu.unlock()
+			if not_found {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'layer_not_found'
+					result_json: '{"ok":false,"error_code":"layer_not_found","layer_id":${jstr(target_id)}}'
+					summary:     'Layer not found: ${target_id}'
+				}
+			}
 			if w <= 0 || h <= 0 || rgba.len < w * h * 4 {
 				return ImageAgentToolOutcome{
 					ok:          false
@@ -742,7 +478,7 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 			} else if s.staged.len > 0 {
 				found = s.staged[s.staged.len - 1]
 			}
-			if found != none || (target_id.len == 0 && base_w > 0 && base_h > 0) {
+			if found != none || ((target_id.len == 0 || target_id == 'base') && base_w > 0 && base_h > 0) {
 				s.edits_since_inspect = 0
 				s.turns_since_inspect = 0
 			}
@@ -771,15 +507,16 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 					summary:               'Inspected ${st.layer_id} (${sum_diff})'
 				}
 			}
-			if target_id.len == 0 && base_w > 0 && base_h > 0 {
-				res := '{"ok":true,"layer_id":"base","label":"base","kind":"image","width":${base_w},"height":${base_h},"mean_abs_diff_vs_base":0.000,"mean_abs_diff_vs_base_norm":0.0000,"mean_abs_diff_vs_prev":null,"mean_abs_diff_vs_prev_norm":null,"diff_status":"no_staged_layer","committed":true}'
+			if (target_id == 'base' || target_id.len == 0) && base_w > 0 && base_h > 0 {
+				diff_status := if target_id == 'base' { 'base_reference' } else { 'no_staged_layer' }
+				res := '{"ok":true,"layer_id":"base","label":"base","kind":"image","width":${base_w},"height":${base_h},"mean_abs_diff_vs_base":0.000,"mean_abs_diff_vs_base_norm":0.0000,"mean_abs_diff_vs_prev":null,"mean_abs_diff_vs_prev_norm":null,"diff_status":${jstr(diff_status)},"committed":true}'
 				return ImageAgentToolOutcome{
 					ok:                true
 					result_json:       res
 					preview_thumb_b64: base_thumb
 					preview_layer_id:  'base'
 					preview_dims:      '${base_w}x${base_h}'
-					summary:           'Inspected base canvas (no staged layer)'
+					summary:           'Inspected base canvas (${base_w}x${base_h})'
 				}
 			}
 			return ImageAgentToolOutcome{
@@ -940,7 +677,15 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		if !res.selection_active || res.selection_coverage <= 0.0 {
 			return ImageAgentToolOutcome{ ok: false, error_code: 'empty_selection', result_json: '{"ok":false,"error_code":"empty_selection","selection_coverage":0}', summary: 'Selection matched 0 pixels' }
 		}
-		new_sel_b64 := encode_selection_mask_b64(res.selection, res.width, res.height) or { '' }
+		new_sel_b64 := encode_selection_mask_b64(res.selection, res.width, res.height) or {
+			detail := sanitize_agent_error_detail(err.msg(), 'selection_encode_failed')
+			return ImageAgentToolOutcome{
+				ok:          false
+				error_code:  'selection_encode_failed'
+				result_json: '{"ok":false,"error_code":"selection_encode_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+				summary:     'Failed to encode selection mask: ${detail}'
+			}
+		}
 		mut mask_rgba := []u8{len: res.width * res.height * 4}
 		for i := 0; i < res.width * res.height; i++ {
 			v := if i < res.selection.len { res.selection[i] } else { u8(0) }
@@ -971,17 +716,20 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 	s.mu.@lock()
 	base_w := s.base_width
 	base_h := s.base_height
-	if res.selection.len == res.width * res.height {
-		s.selection_b64 = encode_selection_mask_b64(res.selection, res.width, res.height) or { s.selection_b64 }
-	}
 	staged := s.stage_layer(label, 'image', res.rgba, res.width, res.height, parent_id) or {
 		s.mu.unlock()
+		detail := sanitize_agent_error_detail(err.msg(), 'stage_layer_failed')
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  err.msg()
-			result_json: '{"ok":false,"error_code":${jstr(err.msg())}}'
-			summary:     'Failed to stage layer'
+			result_json: '{"ok":false,"error_code":${jstr(err.msg())},"detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Failed to stage layer: ${detail}'
 		}
+	}
+	if res.width != w || res.height != h {
+		s.clear_stale_masks_on_dim_change(res.width, res.height, w, h)
+	} else if res.selection.len == res.width * res.height {
+		s.selection_b64 = encode_selection_mask_b64(res.selection, res.width, res.height) or { s.selection_b64 }
 	}
 	s.mu.unlock()
 	diff_fields := format_staged_diff_fields_json(staged, base_w, base_h)
@@ -1006,12 +754,29 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 		}
 	}
 	pre_str := (if v := args_map['preprocessor'] { v.str() } else { '' }).trim_space().to_lower()
-	kind := diffusion.parse_preprocessor_kind(pre_str) or {
+	if pre_str.len == 0 || pre_str == 'none' {
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'invalid_preprocessor'
-			result_json: '{"ok":false,"error_code":"invalid_preprocessor"}'
-			summary:     'Invalid preprocessor'
+			result_json: '{"ok":false,"error_code":"invalid_preprocessor","detail":"preprocessor must not be empty or none","reason":"preprocessor must not be empty or none"}'
+			summary:     'Invalid preprocessor: must not be empty or none'
+		}
+	}
+	kind := diffusion.parse_preprocessor_kind(pre_str) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'invalid_preprocessor')
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'invalid_preprocessor'
+			result_json: '{"ok":false,"error_code":"invalid_preprocessor","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Invalid preprocessor: ${detail}'
+		}
+	}
+	if kind == .none {
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'invalid_preprocessor'
+			result_json: '{"ok":false,"error_code":"invalid_preprocessor","detail":"preprocessor none is not supported","reason":"preprocessor none is not supported"}'
+			summary:     'Invalid preprocessor: none'
 		}
 	}
 	params := diffusion.PreprocParams{
@@ -1038,42 +803,46 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 		}
 	}
 	enc := st.engine.preprocess_image(img_b64, kind, params) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'preprocess_failed')
 		update_image_health_snapshot_locked(st)
 		st.mu.unlock()
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'preprocess_failed'
-			result_json: '{"ok":false,"error_code":"preprocess_failed"}'
-			summary:     'Preprocessor failed'
+			result_json: '{"ok":false,"error_code":"preprocess_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Preprocessor failed: ${detail}'
 		}
 	}
 	update_image_health_snapshot_locked(st)
 	st.mu.unlock()
 	dec := diffusion.decode_image(enc.data) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'decode_failed')
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'decode_failed'
-			result_json: '{"ok":false,"error_code":"decode_failed"}'
-			summary:     'Decode preview failed'
+			result_json: '{"ok":false,"error_code":"decode_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Decode preview failed: ${detail}'
 		}
 	}
 	rgba := to_rgba_u8(dec) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'decode_failed')
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'decode_failed'
-			result_json: '{"ok":false,"error_code":"decode_failed"}'
-			summary:     'Convert preview RGBA failed'
+			result_json: '{"ok":false,"error_code":"decode_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Convert preview RGBA failed: ${detail}'
 		}
 	}
 	label := if v := args_map['label'] { v.str() } else { 'Preview: ${pre_str}' }
 	s.mu.@lock()
 	staged := s.stage_layer(label, 'preview', rgba, dec.width, dec.height, parent_id) or {
 		s.mu.unlock()
+		detail := sanitize_agent_error_detail(err.msg(), 'stage_layer_failed')
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  err.msg()
-			result_json: '{"ok":false,"error_code":${jstr(err.msg())}}'
-			summary:     'Failed to stage preview'
+			result_json: '{"ok":false,"error_code":${jstr(err.msg())},"detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Failed to stage preview: ${detail}'
 		}
 	}
 	s.mu.unlock()
@@ -1268,25 +1037,22 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'Diffusion edit returned no output'
 		}
 	}
-	s.mu.@lock()
-	s.diffusion_calls++
-	s.edits_since_inspect++
-	diff_calls_used := s.diffusion_calls
-	s.mu.unlock()
 	dec := diffusion.decode_image(res.images[0].data) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'decode_failed')
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'decode_failed'
-			result_json: '{"ok":false,"error_code":"decode_failed"}'
-			summary:     'Failed to decode diffusion output'
+			result_json: '{"ok":false,"error_code":"decode_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Failed to decode diffusion output: ${detail}'
 		}
 	}
 	rgba := to_rgba_u8(dec) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'decode_failed')
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  'decode_failed'
-			result_json: '{"ok":false,"error_code":"decode_failed"}'
-			summary:     'Failed to convert diffusion output'
+			result_json: '{"ok":false,"error_code":"decode_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Failed to convert diffusion output: ${detail}'
 		}
 	}
 	label := if v := args_map['label'] { v.str() } else { 'Diffusion Edit' }
@@ -1295,13 +1061,18 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	base_h := s.base_height
 	staged := s.stage_layer(label, 'image', rgba, dec.width, dec.height, parent_id) or {
 		s.mu.unlock()
+		detail := sanitize_agent_error_detail(err.msg(), 'stage_layer_failed')
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  err.msg()
-			result_json: '{"ok":false,"error_code":${jstr(err.msg())}}'
-			summary:     'Failed to stage diffusion output'
+			result_json: '{"ok":false,"error_code":${jstr(err.msg())},"detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Failed to stage diffusion output: ${detail}'
 		}
 	}
+	s.diffusion_calls++
+	s.edits_since_inspect++
+	diff_calls_used := s.diffusion_calls
+	s.clear_stale_masks_on_dim_change(dec.width, dec.height, w, h)
 	s.mu.unlock()
 	diff_fields := format_staged_diff_fields_json(staged, base_w, base_h)
 	return ImageAgentToolOutcome{
@@ -1362,20 +1133,22 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 	if dst_w != w || dst_h != h {
 		cur = if resampler == 'bicubic' {
 			diffusion.resize_bicubic(&cur, dst_w, dst_h) or {
+				detail := sanitize_agent_error_detail(err.msg(), 'resize_failed')
 				return ImageAgentToolOutcome{
 					ok:          false
 					error_code:  'resize_failed'
-					result_json: '{"ok":false,"error_code":"resize_failed"}'
-					summary:     'Upscale resize failed'
+					result_json: '{"ok":false,"error_code":"resize_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+					summary:     'Upscale resize failed: ${detail}'
 				}
 			}
 		} else {
 			diffusion.resize_lanczos3(&cur, dst_w, dst_h) or {
+				detail := sanitize_agent_error_detail(err.msg(), 'resize_failed')
 				return ImageAgentToolOutcome{
 					ok:          false
 					error_code:  'resize_failed'
-					result_json: '{"ok":false,"error_code":"resize_failed"}'
-					summary:     'Upscale resize failed'
+					result_json: '{"ok":false,"error_code":"resize_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+					summary:     'Upscale resize failed: ${detail}'
 				}
 			}
 		}
@@ -1383,11 +1156,12 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 	if auto_lv := args_map['auto_levels'] {
 		if auto_lv.bool() {
 			cur = diffusion.apply_auto_levels(&cur) or {
+				detail := sanitize_agent_error_detail(err.msg(), 'auto_levels_failed')
 				return ImageAgentToolOutcome{
 					ok:          false
 					error_code:  'auto_levels_failed'
-					result_json: '{"ok":false,"error_code":"auto_levels_failed"}'
-					summary:     'Auto levels failed'
+					result_json: '{"ok":false,"error_code":"auto_levels_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+					summary:     'Auto levels failed: ${detail}'
 				}
 			}
 		}
@@ -1404,11 +1178,12 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 		}
 		if amt > 0.0 {
 			cur = diffusion.apply_unsharp_mask(&cur, amt, 1, 0) or {
+				detail := sanitize_agent_error_detail(err.msg(), 'sharpen_failed')
 				return ImageAgentToolOutcome{
 					ok:          false
 					error_code:  'sharpen_failed'
-					result_json: '{"ok":false,"error_code":"sharpen_failed"}'
-					summary:     'Unsharp mask failed'
+					result_json: '{"ok":false,"error_code":"sharpen_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+					summary:     'Unsharp mask failed: ${detail}'
 				}
 			}
 		}
@@ -1425,11 +1200,12 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 		}
 		if amt > 0.0 {
 			cur = diffusion.apply_cas_sharpen(&cur, amt) or {
+				detail := sanitize_agent_error_detail(err.msg(), 'cas_sharpen_failed')
 				return ImageAgentToolOutcome{
 					ok:          false
 					error_code:  'cas_sharpen_failed'
-					result_json: '{"ok":false,"error_code":"cas_sharpen_failed"}'
-					summary:     'CAS sharpen failed'
+					result_json: '{"ok":false,"error_code":"cas_sharpen_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+					summary:     'CAS sharpen failed: ${detail}'
 				}
 			}
 		}
@@ -1461,11 +1237,12 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 			}
 			grain_seed := if gs := args_map['grain_seed'] { u64(gs.i64()) } else { u64(42) }
 			cur = diffusion.apply_film_grain(&cur, intensity, sat_mix, grain_seed) or {
+				detail := sanitize_agent_error_detail(err.msg(), 'film_grain_failed')
 				return ImageAgentToolOutcome{
 					ok:          false
 					error_code:  'film_grain_failed'
-					result_json: '{"ok":false,"error_code":"film_grain_failed"}'
-					summary:     'Film grain failed'
+					result_json: '{"ok":false,"error_code":"film_grain_failed","detail":${jstr(detail)},"reason":${jstr(detail)}}'
+					summary:     'Film grain failed: ${detail}'
 				}
 			}
 		}
@@ -1474,13 +1251,15 @@ fn exec_agent_upscale_detail(mut s ImageAgentSession, args_map map[string]json2.
 	s.mu.@lock()
 	staged := s.stage_layer(label, 'image', cur.pixels, cur.width, cur.height, parent_id) or {
 		s.mu.unlock()
+		detail := sanitize_agent_error_detail(err.msg(), 'stage_layer_failed')
 		return ImageAgentToolOutcome{
 			ok:          false
 			error_code:  err.msg()
-			result_json: '{"ok":false,"error_code":${jstr(err.msg())}}'
-			summary:     'Failed to stage upscale'
+			result_json: '{"ok":false,"error_code":${jstr(err.msg())},"detail":${jstr(detail)},"reason":${jstr(detail)}}'
+			summary:     'Failed to stage upscale: ${detail}'
 		}
 	}
+	s.clear_stale_masks_on_dim_change(cur.width, cur.height, w, h)
 	s.mu.unlock()
 	return ImageAgentToolOutcome{
 		ok:           true

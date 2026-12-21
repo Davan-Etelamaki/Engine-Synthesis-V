@@ -3,6 +3,7 @@
 // Reuses operator prompt-assist SSRF/DNS-pinning config, never logs raw payloads.
 module server
 
+import io
 import json2
 import net
 import net.http
@@ -53,20 +54,54 @@ fn next_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder) int {
 	return next_idx
 }
 
-fn resolve_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder, has_index bool, raw_idx int, id_str string, fn_name string) int {
+fn resolve_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder, mut slot_redirects map[int]int, has_index bool, raw_idx int, id_str string, fn_name string) int {
 	if has_index && raw_idx >= 0 {
+		if redirected := slot_redirects[raw_idx] {
+			if rb := tc_builders[redirected] {
+				if id_str.len == 0 && fn_name.len == 0 {
+					return redirected
+				}
+				if id_str.len > 0 && rb.id == id_str {
+					return redirected
+				}
+				if id_str.len == 0 && fn_name.len > 0
+					&& (rb.name.len == 0 || rb.name == fn_name || !is_known_agent_tool_name(rb.name)) {
+					return redirected
+				}
+			}
+		}
 		if b := tc_builders[raw_idx] {
 			if id_str.len > 0 && b.id.len > 0 && id_str != b.id {
 				for k, eb in tc_builders {
 					if eb.id == id_str {
+						slot_redirects[raw_idx] = k
 						return k
 					}
 				}
-				return next_agent_tool_call_slot(tc_builders)
+				new_slot := next_agent_tool_call_slot(tc_builders)
+				slot_redirects[raw_idx] = new_slot
+				return new_slot
 			}
 			if fn_name.len > 0 && b.name.len > 0 && is_known_agent_tool_name(b.name)
 				&& is_known_agent_tool_name(fn_name) && fn_name != b.name {
-				return next_agent_tool_call_slot(tc_builders)
+				new_slot := next_agent_tool_call_slot(tc_builders)
+				slot_redirects[raw_idx] = new_slot
+				return new_slot
+			}
+		}
+		if redirected := slot_redirects[raw_idx] {
+			if rb := tc_builders[redirected] {
+				if id_str.len > 0 && rb.id.len > 0 && id_str != rb.id {
+					for k, eb in tc_builders {
+						if eb.id == id_str {
+							slot_redirects[raw_idx] = k
+							return k
+						}
+					}
+					new_slot := next_agent_tool_call_slot(tc_builders)
+					slot_redirects[raw_idx] = new_slot
+					return new_slot
+				}
 			}
 		}
 		return raw_idx
@@ -288,6 +323,32 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 	if s.messages.len <= image_agent_max_messages {
 		return
 	}
+	keep_first := s.messages[0].role == 'user'
+	if keep_first {
+		budget := image_agent_max_messages - 1
+		if budget <= 0 {
+			s.messages = [s.messages[0]]
+			return
+		}
+		mut start := s.messages.len - budget
+		if start < 1 {
+			return
+		}
+		for start < s.messages.len && s.messages[start].role != 'user' {
+			start++
+		}
+		if start >= s.messages.len {
+			start = s.messages.len - budget
+			for start < s.messages.len && s.messages[start].role == 'tool' {
+				start++
+			}
+		}
+		mut trimmed := []ImageAgentMessage{cap: 1 + (s.messages.len - start)}
+		trimmed << s.messages[0]
+		trimmed << s.messages[start..]
+		s.messages = trimmed
+		return
+	}
 	mut start := s.messages.len - image_agent_max_messages
 	for start < s.messages.len && s.messages[start].role != 'user' {
 		start++
@@ -389,19 +450,43 @@ fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentTool
 
 fn build_agent_upstream_request_json(model string, reasoning_effort string, s &ImageAgentSession) string {
 	// Keep only the most recent inline image frames across the conversation so multi-turn
-	// chats stay fast and never overflow context with stale base64 blobs.
+	// chats stay fast and never overflow context with stale base64 blobs, while always
+	// preserving the base reference frame when base_thumb_b64 exists.
+	mut base_msg_idx := -1
+	mut base_img_idx := -1
+	if s.base_thumb_b64.len > 0 {
+		for mi, m in s.messages {
+			if m.role == 'user' && m.images.len > 0 {
+				for ii, img in m.images {
+					if img.b64 == s.base_thumb_b64 {
+						base_msg_idx = mi
+						base_img_idx = ii
+						break
+					}
+				}
+				if base_msg_idx >= 0 {
+					break
+				}
+			}
+		}
+	}
 	mut total_imgs := 0
-	for m in s.messages {
+	for mi, m in s.messages {
 		if m.role == 'user' && m.images.len > 0 {
-			for img in m.images {
-				if img.b64.len > 0 {
+			for ii, img in m.images {
+				if img.b64.len > 0 && !(mi == base_msg_idx && ii == base_img_idx) {
 					total_imgs++
 				}
 			}
 		}
 	}
-	skip_imgs := if total_imgs > image_agent_max_kept_vision_frames {
-		total_imgs - image_agent_max_kept_vision_frames
+	non_base_cap := if base_msg_idx >= 0 && image_agent_max_kept_vision_frames > 0 {
+		image_agent_max_kept_vision_frames - 1
+	} else {
+		image_agent_max_kept_vision_frames
+	}
+	skip_imgs := if total_imgs > non_base_cap {
+		total_imgs - non_base_cap
 	} else {
 		0
 	}
@@ -409,7 +494,7 @@ fn build_agent_upstream_request_json(model string, reasoning_effort string, s &I
 	mut msgs := []string{cap: s.messages.len + 1}
 	sys_prompt := build_agent_system_prompt(s)
 	msgs << '{"role":"system","content":${jstr(sys_prompt)}}'
-	for m in s.messages {
+	for mi, m in s.messages {
 		if m.role == 'tool' {
 			msgs << '{"role":"tool","tool_call_id":${jstr(m.tool_call_id)},"content":${jstr(m.content)}}'
 		} else if m.role == 'assistant' && m.tool_calls.len > 0 {
@@ -421,8 +506,12 @@ fn build_agent_upstream_request_json(model string, reasoning_effort string, s &I
 			msgs << '{"role":"assistant","content":${if m.content.len > 0 { jstr(m.content) } else { 'null' }},"tool_calls":[${tcs.join(',')}]}'
 		} else if m.role == 'user' && m.images.len > 0 {
 			mut kept := []ImageAgentAttachment{}
-			for img in m.images {
+			for ii, img in m.images {
 				if img.b64.len == 0 {
+					continue
+				}
+				if mi == base_msg_idx && ii == base_img_idx {
+					kept << img
 					continue
 				}
 				if seen_imgs >= skip_imgs {
@@ -467,7 +556,7 @@ fn build_agent_upstream_request_json(model string, reasoning_effort string, s &I
 	return sb.str()
 }
 
-fn process_upstream_sse_data_line(data string, turn int, mut reasoning_sb strings.Builder, mut content_sb strings.Builder, mut tc_builders map[int]AgentToolCallBuilder, mut finish_reason_out []string, mut client_conn net.TcpConn) bool {
+fn process_upstream_sse_data_line(data string, turn int, mut reasoning_sb strings.Builder, mut content_sb strings.Builder, mut tc_builders map[int]AgentToolCallBuilder, mut slot_redirects map[int]int, mut finish_reason_out []string, mut client_conn net.TcpConn) bool {
 	trimmed := data.trim_space()
 	if trimmed.len == 0 || trimmed == '[DONE]' {
 		return true
@@ -563,8 +652,8 @@ fn process_upstream_sse_data_line(data string, turn int, mut reasoning_sb string
 						}
 					}
 				}
-				idx := resolve_agent_tool_call_slot(tc_builders, has_index, raw_idx, id_str,
-					fn_name.trim_space())
+				idx := resolve_agent_tool_call_slot(tc_builders, mut slot_redirects, has_index,
+					raw_idx, id_str, fn_name.trim_space())
 				mut b := tc_builders[idx] or { AgentToolCallBuilder{} }
 				if id_str.len > 0 {
 					b.id = id_str
@@ -646,6 +735,7 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 	mut reasoning_sb := strings.new_builder(256)
 	mut content_sb := strings.new_builder(256)
 	mut tc_builders := map[int]AgentToolCallBuilder{}
+	mut slot_redirects := map[int]int{}
 	mut finish_reason_out := []string{}
 	mut chunk_rem := 0
 	mut chunk_raw := ''
@@ -662,17 +752,25 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 		}
 		n := if use_ssl {
 			ssl_conn.read(mut buf) or {
-				if err.msg().contains('timeout') || err.msg().contains('timed out') {
+				msg := err.msg().to_lower()
+				if msg.contains('timeout') || msg.contains('timed out') {
 					continue
 				}
-				break
+				if err is io.Eof || msg.contains('eof') || msg == 'none' {
+					break
+				}
+				return error('upstream_stream_error')
 			}
 		} else {
 			up_conn.read(mut buf) or {
-				if err.msg().contains('timeout') || err.msg().contains('timed out') {
+				msg := err.msg().to_lower()
+				if msg.contains('timeout') || msg.contains('timed out') {
 					continue
 				}
-				break
+				if err is io.Eof || msg.contains('eof') || msg == 'none' {
+					break
+				}
+				return error('upstream_stream_error')
 			}
 		}
 		if n <= 0 {
@@ -766,7 +864,8 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 			if raw_line.starts_with('data:') {
 				data_val := raw_line[5..].trim_space()
 				if !process_upstream_sse_data_line(data_val, turn, mut reasoning_sb, mut
-					content_sb, mut tc_builders, mut finish_reason_out, mut client_conn)
+					content_sb, mut tc_builders, mut slot_redirects, mut finish_reason_out, mut
+					client_conn)
 				{
 					return error('client_disconnected')
 				}
@@ -779,10 +878,13 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 	if !hdr_done {
 		return error('empty_upstream_response')
 	}
+	if is_chunked && !chunk_eof {
+		return error('upstream_stream_error')
+	}
 	if line_buf.trim_space().starts_with('data:') {
 		data_val := line_buf.trim_space()[5..].trim_space()
 		_ = process_upstream_sse_data_line(data_val, turn, mut reasoning_sb, mut content_sb, mut
-			tc_builders, mut finish_reason_out, mut client_conn)
+			tc_builders, mut slot_redirects, mut finish_reason_out, mut client_conn)
 	}
 	mut idxs := tc_builders.keys()
 	idxs.sort()
@@ -832,12 +934,16 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 
 	mut store := unsafe { global_image_agent_store }
 	now_ms := time.now().unix_milli()
-	mut sess := store.acquire_or_create(session_id, now_ms) or {
-		_ = write_agent_sse_event(mut conn, 'error', '{"code":"session_store_busy","message":"All agent session slots are currently active"}')
+	mut sess := store.acquire_for_edit(session_id, now_ms) or {
+		if err.msg() == 'session_busy' {
+			_ = write_agent_sse_event(mut conn, 'error', '{"code":"session_busy","message":"An edit stream is already active for this session"}')
+		} else {
+			_ = write_agent_sse_event(mut conn, 'error', '{"code":"session_store_busy","message":"All agent session slots are currently active"}')
+		}
 		return
 	}
 	defer {
-		store.release(session_id, time.now().unix_milli())
+		store.release_edit(session_id, time.now().unix_milli())
 	}
 
 	new_mask_b64 := if mask_v := m['mask_b64'] { mask_v.str().trim_space() } else { '' }
@@ -897,9 +1003,17 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		}
 	}
 	if user_reply.trim_space().len > 0 {
+		mut reply_imgs := []ImageAgentAttachment{}
+		if has_new_img && sess.base_thumb_b64.len > 0 {
+			reply_imgs << ImageAgentAttachment{
+				b64:   sess.base_thumb_b64
+				label: 'Current canvas (${sess.base_width}x${sess.base_height}, base):'
+			}
+		}
 		sess.messages << ImageAgentMessage{
 			role:    'user'
 			content: user_reply.trim_space()
+			images:  reply_imgs
 		}
 		sess.turns_since_inspect = 0
 		sess.pending_question = ''
@@ -988,6 +1102,12 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			reasoning:  turn_res.reasoning
 			tool_calls: turn_res.tool_calls
 		}
+		if turn_res.finish_reason == 'length' {
+			sess.status = 'error'
+			sess.mu.unlock()
+			_ = write_agent_sse_event(mut conn, 'error', '{"code":"upstream_output_truncated","message":"Agent turn output was truncated (finish_reason=length)"}')
+			return
+		}
 		if turn_res.tool_calls.len == 0 {
 			sess.status = 'completed'
 			staged_cnt := sess.staged.len
@@ -1017,6 +1137,9 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 
 			mut staged_id := ''
 			mut thumb_b64 := ''
+			if tc.name == 'inspect_result' && outcome.ok {
+				turn_called_inspect = true
+			}
 			if sl := outcome.staged_layer {
 				staged_id = sl.layer_id
 				thumb_b64 = sl.thumb_b64
@@ -1030,7 +1153,6 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			} else if outcome.preview_thumb_b64.len > 0 {
 				thumb_b64 = outcome.preview_thumb_b64
 				if tc.name == 'inspect_result' && outcome.ok {
-					turn_called_inspect = true
 					sess.mu.@lock()
 					insp_imgs, insp_lead := build_inspect_visual_attachments(sess, outcome)
 					sess.mu.unlock()
@@ -1148,6 +1270,9 @@ fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
 			for i := 0; i < sess.staged.len; i++ {
 				if sess.staged[i].layer_id == layer_id {
 					st := sess.staged[i]
+					if st.committed {
+						return image_err_resp(.conflict, 'Staged layer already committed', 'already_committed')
+					}
 					resp_png_b64 := st.png_b64
 					if st.kind == 'image' && st.png_b64.len > 0 {
 						px := decode_bounded_image_b64(st.png_b64, 'agent_accept') or {
@@ -1158,7 +1283,9 @@ fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
 						}
 						dims_changed := px.width != sess.base_width || px.height != sess.base_height
 						sess.base_image_b64 = st.png_b64
-						sess.base_thumb_b64 = st.thumb_b64
+						if st.thumb_b64.len > 0 {
+							sess.base_thumb_b64 = st.thumb_b64
+						}
 						sess.base_width = px.width
 						sess.base_height = px.height
 						sess.base_rgba = rgba
@@ -1217,6 +1344,8 @@ fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
 			sess.staged = next
 			sess.staged_bytes = next_bytes
 			sess.selection_b64 = ''
+			sess.edits_since_inspect = 0
+			sess.turns_since_inspect = 0
 			return image_json_resp(.ok, '{"ok":true,"reverted":true}')
 		}
 		else {

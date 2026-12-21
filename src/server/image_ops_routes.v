@@ -353,7 +353,11 @@ fn try_neural_subject_mask_with_ctx(rgba []u8, w int, h int, deadline_ns i64, en
 	if dec.width != w || dec.height != h {
 		return error('neural preprocessor returned mismatched dimensions')
 	}
-	return depth_map_to_subject_mask(dec.pixels, dec.channels, w, h)
+	mask := depth_map_to_subject_mask(dec.pixels, dec.channels, w, h)
+	if mask.len != w * h || !mask.any(it > 0) {
+		return error('neural_subject_mask_flat: depth map produced empty mask')
+	}
+	return mask
 }
 
 fn depth_map_to_subject_mask(pixels []u8, channels int, w int, h int) []u8 {

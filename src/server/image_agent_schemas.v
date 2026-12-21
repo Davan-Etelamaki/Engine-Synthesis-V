@@ -1,0 +1,100 @@
+// OpenAI tool schemas and canonical op schema helpers for the Agentic Image Edit Session.
+module server
+
+import diffusion
+
+fn canonical_agent_op_names(sel_only bool) []string {
+	mut out := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		if !spec.server_exec {
+			continue
+		}
+		if sel_only && !spec.op.starts_with('sel.') {
+			continue
+		}
+		out << spec.op
+	}
+	return out
+}
+
+fn canonical_agent_op_enum_json(sel_only bool) string {
+	names := canonical_agent_op_names(sel_only)
+	mut quoted := []string{cap: names.len}
+	for name in names {
+		quoted << jstr(name)
+	}
+	return '[${quoted.join(',')}]'
+}
+
+fn canonical_agent_op_reference_text(sel_only bool) string {
+	mut parts := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		if !spec.server_exec {
+			continue
+		}
+		if sel_only && !spec.op.starts_with('sel.') {
+			continue
+		}
+		mut meta := []string{}
+		if spec.modes.len > 0 {
+			meta << 'modes=${spec.modes.join('|')}'
+		}
+		if spec.numeric_params.len > 0 {
+			meta << 'params=${spec.numeric_params.join(',')}'
+		}
+		if meta.len > 0 {
+			parts << '${spec.op}(${meta.join(';')})'
+		} else {
+			parts << spec.op
+		}
+	}
+	return parts.join(', ')
+}
+
+fn image_agent_op_item_extra_props_json() string {
+	return '"color":{"type":"string","description":"Hex or RGB color string (e.g. #ff0000)."},' +
+		'"color2":{"type":"string","description":"Secondary hex or RGB color string."},' +
+		'"points":{"type":"array","description":"Normalized [x,y] point list.","items":{"type":"array","items":{"type":"number"}}},' +
+		'"strokes":{"type":"array","description":"Brush/liquify stroke list.","items":{"type":"object"}},' +
+		'"stops":{"type":"array","description":"Gradient color stops.","items":{"type":"object"}},' +
+		'"curve_r":{"type":"array","description":"Red channel curve control points.","items":{"type":"array","items":{"type":"number"}}},' +
+		'"curve_g":{"type":"array","description":"Green channel curve control points.","items":{"type":"array","items":{"type":"number"}}},' +
+		'"curve_b":{"type":"array","description":"Blue channel curve control points.","items":{"type":"array","items":{"type":"number"}}},' +
+		'"mask_b_b64":{"type":"string","description":"Base64 PNG second mask for sel.combine."},' +
+		'"invert":{"type":"boolean","description":"Invert selection mask."},' +
+		'"contiguous":{"type":"boolean","description":"Restrict magic wand/fill to contiguous pixels."},' +
+		'"use_selection":{"type":"boolean","description":"Restrict op execution to the active selection mask."}'
+}
+
+fn image_agent_tool_schemas_json() string {
+	det_enum := canonical_agent_op_enum_json(false)
+	sel_enum := canonical_agent_op_enum_json(true)
+	extra_op_props := image_agent_op_item_extra_props_json()
+	det_desc := 'Apply deterministic server pixel ops via the canonical op batch executor and stage a new layer. Valid ops: ' +
+		canonical_agent_op_reference_text(false) +
+		'. Each item requires {"op":"<name>"} and accepts optional "mode", extended fields (color, color2, points, strokes, stops, curve_r, curve_g, curve_b, mask_b_b64, invert, contiguous, use_selection), and numeric fields either inside "params" or at top level (e.g. {"op":"tone.hsl","params":{"saturation":0.2}}).'
+	sel_desc := 'Build or refine a selection mask using canonical sel.* ops and stage the mask layer. Valid ops: ' +
+		canonical_agent_op_reference_text(true) +
+		'. Each item requires {"op":"<name>"} and accepts optional "mode", extended fields (color, color2, points, strokes, stops, mask_b_b64, invert, contiguous, use_selection), and numeric fields either inside "params" or at top level.'
+	ctrl_desc := 'Emit a structured interactive studio UI action to update controls, prompts, ControlNet settings, compare view, history, mask, or export dialog. ' +
+		'params keys per action: ' +
+		'set_params={steps,cfg_scale,strength,sampler,scheduler,seed,model,width,height}; ' +
+		'set_prompt={prompt,negative_prompt}; ' +
+		'set_controlnet={enabled,model,preprocessor,weight,guidance_start,guidance_end,invert}; ' +
+		'apply_scan_to_art={threshold,denoise,bg_mode}; ' +
+		'toggle_compare={enabled,mode}; ' +
+		'undo={}, redo={}, flatten={}, clear_mask={}, open_export={format,quality}.'
+	return '[' +
+		'{"type":"function","function":{"name":"list_assets","description":"List available diffusion models, ControlNets, LoRAs, and preprocessors with readiness flags.","parameters":{"type":"object","properties":{}}}},' +
+		'{"type":"function","function":{"name":"inspect_layer_stack","description":"Inspect the base image dimensions, mask status, client layer summary, and all staged layers in this session.","parameters":{"type":"object","properties":{}}}},' +
+		'{"type":"function","function":{"name":"analyze_image_region","description":"Compute RGB/luma mean, std, min, and max statistics for a normalized [x1,y1,x2,y2] region on base or a staged layer_id.","parameters":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"layer_id":{"type":"string","description":"Target layer: base or staged layer ID (e.g. S1). Defaults to current working image."}}}}},' +
+		'{"type":"function","function":{"name":"run_deterministic_ops","description":${jstr(det_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${det_enum}},"mode":{"type":"string"},"params":{"type":"object"},${extra_op_props}}}}}}}},' +
+		'{"type":"function","function":{"name":"run_selection_mask","description":${jstr(sel_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${sel_enum}},"mode":{"type":"string"},"params":{"type":"object"},${extra_op_props}}}}}}}},' +
+		'{"type":"function","function":{"name":"run_preprocessor_preview","description":"Run a ControlNet preprocessor (canny, depth, normal, lineart, openpose, seg, etc.) and stage a preview layer.","parameters":{"type":"object","required":["preprocessor"],"properties":{"preprocessor":{"type":"string"},"label":{"type":"string"},"invert":{"type":"boolean"}}}}},' +
+		'{"type":"function","function":{"name":"run_diffusion_edit","description":"Run a diffusion edit/inpaint pass using the active or specified model and stage the output layer. Bounds: strength in (0, 1], steps in [1, 100], cfg_scale in [0, 30].","parameters":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"negative_prompt":{"type":"string"},"model":{"type":"string"},"label":{"type":"string"},"strength":{"type":"number","minimum":0,"maximum":1,"description":"Denoising strength in (0, 1]. Default 0.70."},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"Inference steps in [1, 100]."},"cfg_scale":{"type":"number","minimum":0,"maximum":30,"description":"Classifier-free guidance scale in [0, 30]."},"seed":{"type":"integer"}}}}},' +
+		'{"type":"function","function":{"name":"run_upscale_detail","description":"Upscale and optionally apply auto-levels, unsharp-mask, CAS sharpening, or film grain, then stage the output layer. Bounds: scale in (0, 4].","parameters":{"type":"object","properties":{"scale":{"type":"number","exclusiveMinimum":0,"maximum":4,"description":"Resize scale factor in (0, 4]. Default 1.5."},"resampler":{"type":"string","enum":["lanczos3","bicubic"]},"auto_levels":{"type":"boolean"},"sharpen_amount":{"type":"number","minimum":0,"maximum":4},"cas_amount":{"type":"number","minimum":0,"maximum":1},"grain_intensity":{"type":"number","minimum":0,"maximum":1},"grain_saturation_mix":{"type":"number","minimum":0,"maximum":1},"grain_seed":{"type":"integer"},"label":{"type":"string"}}}}},' +
+		'{"type":"function","function":{"name":"control_studio","description":${jstr(ctrl_desc)},"parameters":{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["set_params","set_prompt","set_controlnet","apply_scan_to_art","toggle_compare","undo","redo","flatten","clear_mask","open_export"]},"params":{"type":"object"}}}}},' +
+		'{"type":"function","function":{"name":"inspect_result","description":"Inspect metadata and mean absolute pixel diff vs base and previous layer so you can verify your edit. Pass base or a staged layer ID (e.g. S1).","parameters":{"type":"object","properties":{"layer_id":{"type":"string"}}}}},' +
+		'{"type":"function","function":{"name":"ask_user","description":"Pause the session and ask the user a clarifying question with optional quick-reply choices.","parameters":{"type":"object","required":["question"],"properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"allow_free_text":{"type":"boolean"}}}}}' +
+		']'
+}
