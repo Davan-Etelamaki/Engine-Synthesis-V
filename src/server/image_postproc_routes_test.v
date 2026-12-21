@@ -302,8 +302,8 @@ fn test_loopback_timeout_budget_and_per_pass_validation() {
 	defer {
 		set_image_gen_timeout_ms(orig_to) or {}
 	}
-	// Default 30s timeout cannot satisfy 16 passes * 2000ms min budget -> HTTP 400.
-	set_image_gen_timeout_ms(default_image_gen_timeout_ms) or { panic(err) }
+	// Explicit 30s timeout cannot satisfy 16 passes * 2000ms min budget -> HTTP 400.
+	set_image_gen_timeout_ms(30_000) or { panic(err) }
 	r_16 := h.handle(http.Request{
 		method: .post
 		url:    '/v1/image/loopback'

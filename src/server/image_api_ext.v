@@ -281,8 +281,8 @@ fn resolve_request_image_defaults(model_name string) ImagePresetDefaults {
 	return recommended_image_defaults(model_name, arch)
 }
 
-pub const default_image_gen_timeout_ms = i64(30_000)
-pub const max_image_gen_timeout_ms = i64(30_000)
+pub const default_image_gen_timeout_ms = i64(300_000)
+pub const max_image_gen_timeout_ms = i64(600_000)
 
 // ImageRuntimeOptions stores stateless in-memory generation defaults exposed via
 // GET/POST /sdapi/v1/options (zero disk persistence).

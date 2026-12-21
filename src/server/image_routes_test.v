@@ -1060,7 +1060,7 @@ fn test_close_all_image_routes_callbacks_watchdog_reaper_and_filenames() {
 		assert false, 'timeout_ms=0 must be rejected'
 	}
 	if _ := set_image_gen_timeout_ms(max_image_gen_timeout_ms + 1) {
-		assert false, 'timeout_ms > 30s must be rejected'
+		assert false, 'timeout_ms > max must be rejected'
 	}
 
 	_, mut h := img_new_handler()
