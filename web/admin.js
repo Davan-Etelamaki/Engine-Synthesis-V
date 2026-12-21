@@ -12334,8 +12334,10 @@ function imgStudioAgentAddAcceptedLayer(meta, pngB64, reqSessionId, reqSeq) {
                 const rawB64 = String(pngB64).replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
                 const outW = img.naturalWidth || w;
                 const outH = img.naturalHeight || h;
-                imgStudioDisplayEntry({
-                    id: Date.now() + '_agent_' + shortId,
+                const nowMs = Date.now();
+                const agentEntry = {
+                    id: nowMs + '_agent_' + shortId,
+                    created_at: nowMs,
                     uri: uri,
                     b64: rawB64,
                     mime: 'image/png',
@@ -12351,7 +12353,18 @@ function imgStudioAgentAddAcceptedLayer(meta, pngB64, reqSessionId, reqSeq) {
                     params: imgStudioLastParams,
                     favorite: false,
                     tags: ['agent'],
-                });
+                };
+                if (Array.isArray(imgStudioGallery)) {
+                    imgStudioGallery.unshift(agentEntry);
+                    if (imgStudioGallery.length > IMG_STUDIO_MAX_GALLERY)
+                        imgStudioGallery.length = IMG_STUDIO_MAX_GALLERY;
+                    if (imgStudioGalleryPersist && typeof imgStudioIdbSaveEntry === 'function')
+                        imgStudioIdbSaveEntry(agentEntry);
+                    imgStudioSelectedGalleryIdx = 0;
+                }
+                imgStudioDisplayEntry(agentEntry);
+                if (typeof imgStudioRenderGallery === 'function')
+                    imgStudioRenderGallery();
             }
             if (typeof imgStudioAiEditChat === 'object' && imgStudioAiEditChat)
                 imgStudioAiEditChat.latestOutputUri = uri;
