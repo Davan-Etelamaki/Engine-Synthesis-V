@@ -1089,6 +1089,10 @@ fn parse_json_controlnet_units(any json2.Any) ![]diffusion.ControlNetUnit {
 			'crop'
 		}
 		rmode := diffusion.parse_control_resize_mode(rmode_str)!
+		curve_str := if v := m['timestep_curve'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else { '' }
+		tcurve := diffusion.parse_control_timestep_curve(curve_str)!
 		union_mode := (if v := m['union_mode'] {
 			if v is json2.Null { '' } else { v.str() }
 		} else if v := m['control_type'] {
@@ -1156,6 +1160,7 @@ fn parse_json_controlnet_units(any json2.Any) ![]diffusion.ControlNetUnit {
 			preprocessor_low:  pre_low
 			preprocessor_high: pre_high
 			pixel_perfect:     parse_opt_bool(m, 'pixel_perfect', false)!
+			timestep_curve:    tcurve
 		}
 	}
 	return out
@@ -1197,22 +1202,22 @@ fn validate_edit_option_bounds(opts ParsedEditOptions) !ParsedEditOptions {
 }
 
 fn parse_json_edit_options(m map[string]json2.Any, has_mask bool, is_sdapi bool) !ParsedEditOptions {
-	default_strength := if has_mask { f32(0.85) } else { f32(0.75) }
+	preset_opt := if v := m['task_mode'] {
+		if v is json2.Null { ?diffusion.TaskModePreset(none) } else { diffusion.resolve_task_mode_preset(v.str()) }
+	} else { ?diffusion.TaskModePreset(none) }
+	default_strength := if p := preset_opt { p.strength } else if has_mask { f32(0.85) } else { f32(0.75) }
 	strength := if is_sdapi {
 		parse_opt_f32(m, 'denoising_strength', default_strength)!
 	} else {
 		parse_opt_f32(m, 'strength', default_strength)!
 	}
+	def_feather := if p := preset_opt { p.paste_feather_px } else { 4 }
 	feather := if is_sdapi {
-		if 'mask_blur' in m {
-			parse_opt_int(m, 'mask_blur', 4)!
-		} else {
-			parse_opt_int(m, 'mask_feather', 4)!
-		}
+		if 'mask_blur' in m { parse_opt_int(m, 'mask_blur', def_feather)! } else { parse_opt_int(m, 'mask_feather', def_feather)! }
 	} else {
-		parse_opt_int(m, 'mask_feather', 4)!
+		parse_opt_int(m, 'mask_feather', def_feather)!
 	}
-	expand := parse_opt_int(m, 'mask_expand', 0)!
+	expand := parse_opt_int(m, 'mask_expand', if p := preset_opt { p.dilation_px } else { 0 })!
 	invert := if is_sdapi {
 		if v := m['inpainting_mask_invert'] {
 			if v is bool { v.bool() } else { v.int() != 0 }
@@ -1245,9 +1250,13 @@ fn parse_json_edit_options(m map[string]json2.Any, has_mask bool, is_sdapi bool)
 	} else {
 		'original'
 	}
-	fill := parse_strict_inpaint_fill(fill_raw)!
-	full_res := parse_opt_bool(m, 'inpaint_full_res', false)!
-	full_res_pad := parse_opt_int(m, 'inpaint_full_res_padding', 32)!
+	fill := if 'inpaint_fill' !in m && 'inpainting_fill' !in m {
+		if p := preset_opt { p.inpaint_fill } else { parse_strict_inpaint_fill(fill_raw)! }
+	} else {
+		parse_strict_inpaint_fill(fill_raw)!
+	}
+	full_res := parse_opt_bool(m, 'inpaint_full_res', if p := preset_opt { p.full_res } else { false })!
+	full_res_pad := parse_opt_int(m, 'inpaint_full_res_padding', if p := preset_opt { p.expand_px } else { 32 })!
 	return validate_edit_option_bounds(ParsedEditOptions{
 		strength:                 strength
 		mask_feather:             feather

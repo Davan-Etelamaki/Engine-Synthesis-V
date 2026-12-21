@@ -3825,8 +3825,22 @@ const IMG_STUDIO_ALLOWED_MIMES = ['image/png', 'image/jpeg', 'image/webp'];
 const IMG_STUDIO_PREPROCESSORS = [
     'none', 'canny', 'scribble', 'sketch', 'softedge', 'lineart', 'tile',
     'invert', 'threshold', 'mlsd', 'normal', 'depth', 'openpose', 'seg',
-    'palette', 'patch_shuffle',
+    'palette', 'patch_shuffle', 'xdog',
 ];
+const IMG_STUDIO_PREPROC_LABELS = {
+    xdog: 'XDoG (Sketch Contours)',
+};
+const IMG_STUDIO_CHILD_ADJS = [
+    { key: 'exposure', label: 'Exposure', min: -2, max: 2, step: 0.05, def: 0 },
+    { key: 'levels', label: 'Levels', min: -1, max: 1, step: 0.05, def: 0 },
+    { key: 'clarity', label: 'Clarity', min: -1, max: 1, step: 0.05, def: 0 },
+    { key: 'dehaze', label: 'Dehaze', min: -1, max: 1, step: 0.05, def: 0 },
+    { key: 'grain', label: 'Grain', min: 0, max: 1, step: 0.05, def: 0 },
+];
+function imgStudioPreprocDisplayLabel(pName) {
+    const k = String(pName || '').trim().toLowerCase();
+    return IMG_STUDIO_PREPROC_LABELS[k] || String(pName || '');
+}
 let imgStudioLoras = [];
 let imgStudioCns = [];
 let imgStudioCnUnits = [];
@@ -3886,6 +3900,8 @@ let imgStudioInitialPresetDone = false;
 let imgStudioGallery = [];
 let imgStudioSelectedGalleryIdx = -1;
 let imgStudioLastSeed = null;
+let imgStudioSeedLocked = false;
+let imgStudioAdjPickerOpenLayerId = '';
 let imgStudioLastOutputUri = '';
 let imgStudioLastOutputB64 = '';
 let imgStudioLastOutputMime = 'image/png';
@@ -4377,6 +4393,65 @@ function imgStudioHasManualMask() {
         return true;
     return false;
 }
+function imgStudioMaskTouchesEdge() {
+    if (imgStudioOutpaintApplied)
+        return true;
+    if (!imgStudioMaskBuf || !imgStudioMaskCtx)
+        return false;
+    const w = imgStudioMaskBuf.width;
+    const h = imgStudioMaskBuf.height;
+    if (w <= 0 || h <= 0)
+        return false;
+    try {
+        const d = imgStudioMaskCtx.getImageData(0, 0, w, h).data;
+        const isOn = (x, y) => {
+            const idx = (y * w + x) * 4;
+            return d[idx + 3] > 16 && (d[idx] > 16 || d[idx + 1] > 16 || d[idx + 2] > 16);
+        };
+        const stepX = Math.max(1, Math.floor(w / 128));
+        const stepY = Math.max(1, Math.floor(h / 128));
+        for (let x = 0; x < w; x += stepX) {
+            if (isOn(x, 0) || isOn(x, h - 1))
+                return true;
+        }
+        for (let y = 0; y < h; y += stepY) {
+            if (isOn(0, y) || isOn(w - 1, y))
+                return true;
+        }
+    }
+    catch (_e) { }
+    return false;
+}
+function imgStudioRecommendInpaintMode() {
+    if (!imgStudioMaskHasContent())
+        return { mode: '', fill: 'original', cls: '' };
+    if (imgStudioOutpaintApplied || imgStudioMaskTouchesEdge())
+        return { mode: 'Expand', fill: 'fill_blur', cls: 'is-expand' };
+    const stEl = document.getElementById('img_edit_strength');
+    const strength = imgStudioNumOr(stEl ? stEl.value : '0.75', 0.75);
+    if (strength < 0.75)
+        return { mode: 'Refine', fill: 'original', cls: 'is-refine' };
+    return { mode: 'Fill', fill: 'fill_blur', cls: 'is-fill' };
+}
+function imgStudioResolveInpaintFill(rawFill) {
+    const f = String(rawFill || 'original').trim().toLowerCase();
+    if (f === 'auto')
+        return imgStudioRecommendInpaintMode().fill;
+    return rawFill || 'original';
+}
+function imgStudioUpdateInpaintModeBadge() {
+    const badge = document.getElementById('img_inpaint_mode_badge');
+    if (!badge)
+        return;
+    const rec = imgStudioRecommendInpaintMode();
+    badge.classList.remove('active', 'is-expand', 'is-refine', 'is-fill');
+    if (!rec.mode) {
+        badge.textContent = '';
+        return;
+    }
+    badge.textContent = rec.mode;
+    badge.classList.add('active', rec.cls);
+}
 function imgStudioUpdateMaskBadge() {
     const b = document.getElementById('img_mask_state_badge');
     if (!b)
@@ -4384,6 +4459,7 @@ function imgStudioUpdateMaskBadge() {
     const has = imgStudioMaskHasContent();
     b.textContent = has ? (imgStudioOutpaintApplied ? 'outpaint' : 'masked') : 'empty';
     b.classList.toggle('active', has);
+    imgStudioUpdateInpaintModeBadge();
 }
 function imgStudioGcd(a, b) {
     let x = Math.abs(Math.round(a));
@@ -5635,8 +5711,9 @@ function imgStudioRenderCnUnits() {
         imgStudioPreprocessorsList.forEach((pName) => {
             const o = document.createElement('option');
             const isReady = imgStudioPreprocIsReady(pName);
+            const dispLabel = imgStudioPreprocDisplayLabel(pName);
             o.value = pName;
-            o.textContent = isReady ? pName : (pName + ' (unavailable — missing weights)');
+            o.textContent = isReady ? dispLabel : (dispLabel + ' (unavailable — missing weights)');
             if (!isReady && pName !== u.preprocessor)
                 o.disabled = true;
             preSel.appendChild(o);
@@ -6460,6 +6537,7 @@ function imgStudioCaptureCanvasSnapshot() {
             transformSummary: l.transformSummary || '',
             colorSummary: l.colorSummary || '',
             layerOp: l.layerOp ? JSON.parse(JSON.stringify(l.layerOp)) : null,
+            adjustments: Array.isArray(l.adjustments) ? l.adjustments.map((a) => ({ type: String(a.type || ''), enabled: a.enabled !== false, value: Number(a.value || 0) })) : [],
             hasCanvas: !!l.canvas,
             w: l.canvas ? l.canvas.width : canvas.width,
             h: l.canvas ? l.canvas.height : canvas.height,
@@ -6564,6 +6642,7 @@ function imgStudioRestoreCanvasSnapshot(snap) {
                 transformSummary: el.transformSummary || '',
                 colorSummary: el.colorSummary || '',
                 layerOp: el.layerOp ? JSON.parse(JSON.stringify(el.layerOp)) : null,
+                adjustments: Array.isArray(el.adjustments) ? el.adjustments.map((a) => ({ type: String(a.type || ''), enabled: a.enabled !== false, value: Number(a.value || 0) })) : [],
                 isBase: false,
                 isBaseMask: false,
                 canvas: buf,
@@ -7365,7 +7444,11 @@ async function imgStudioLoadCatalogs() {
                 };
             });
             imgStudioPreprocessorsMeta = nextMeta;
-            imgStudioFillSelect('img_preproc', preps, 'none', 'name', 'name');
+            const prepsLabeled = preps.map((p) => ({
+                ...p,
+                label: imgStudioPreprocDisplayLabel(p.name),
+            }));
+            imgStudioFillSelect('img_preproc', prepsLabeled, 'none', 'name', 'label');
         }
         imgStudioRenderCnUnits();
         imgStudioRenderAssetsTable();
@@ -9773,9 +9856,12 @@ function imgStudioDrawStackToCtx(ctx, baseCanvas, w, h) {
             imgStudioRenderLayerOpToCtx(ctx, l.layerOp || { kind: 'adjustment', opacity: l.opacity, blend_mode: l.blend }, w, h, ctx.canvas, null);
             return;
         }
-        const src = l.isBase ? baseCanvas : l.canvas;
-        if (!src)
+        const rawSrc = l.isBase ? baseCanvas : l.canvas;
+        if (!rawSrc)
             return;
+        const src = imgStudioHasActiveChildAdjs(l)
+            ? imgStudioApplyChildAdjustmentsToCanvas(rawSrc, w, h, l.adjustments)
+            : rawSrc;
         const opCfg = l.layerOp;
         const cCfg = imgStudioReadLayerColorCfg(opCfg);
         const hasLiveTf = opCfg && (Number(opCfg.rotate_deg) || Number(opCfg.skew_x_deg) || Number(opCfg.skew_y_deg) || opCfg.flip_h || opCfg.flip_v
@@ -14430,6 +14516,121 @@ function imgStudioAddLayer(type) {
     imgStudioCompositeLayersPreview();
     imgStudioRenderLayersList();
 }
+function imgStudioHasActiveChildAdjs(l) {
+    if (!l || !Array.isArray(l.adjustments) || l.adjustments.length === 0)
+        return false;
+    return l.adjustments.some((a) => a && a.enabled !== false && Math.abs(Number(a.value || 0)) > 0.004);
+}
+function imgStudioApplyChildAdjustmentsToCanvas(src, w, h, adjs) {
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    const octx = out.getContext('2d');
+    if (!octx)
+        return src;
+    let bright = 1;
+    let contrast = 1;
+    let saturate = 1;
+    let grain = 0;
+    adjs.forEach((a) => {
+        if (!a || a.enabled === false)
+            return;
+        const v = Number(a.value || 0);
+        if (!Number.isFinite(v) || Math.abs(v) <= 0.004)
+            return;
+        if (a.type === 'exposure') {
+            bright *= Math.max(0.1, Math.pow(2, v * 0.55));
+        }
+        else if (a.type === 'levels') {
+            contrast *= Math.max(0.2, 1 + v * 0.65);
+            bright *= Math.max(0.2, 1 + v * 0.12);
+        }
+        else if (a.type === 'clarity') {
+            contrast *= Math.max(0.2, 1 + v * 0.45);
+            saturate *= Math.max(0, 1 + v * 0.25);
+        }
+        else if (a.type === 'dehaze') {
+            contrast *= Math.max(0.2, 1 + v * 0.5);
+            bright *= Math.max(0.2, 1 - v * 0.08);
+            saturate *= Math.max(0, 1 + v * 0.35);
+        }
+        else if (a.type === 'grain') {
+            grain = Math.max(0, Math.min(1, grain + v));
+        }
+    });
+    octx.save();
+    octx.filter = 'brightness(' + bright.toFixed(3) + ') contrast(' + contrast.toFixed(3) + ') saturate(' + saturate.toFixed(3) + ')';
+    octx.drawImage(src, 0, 0, w, h);
+    octx.restore();
+    if (grain > 0.005) {
+        try {
+            const imgData = octx.getImageData(0, 0, w, h);
+            const px = imgData.data;
+            const amp = grain * 42;
+            let seed = 0x5f3759df;
+            for (let i = 0; i < px.length; i += 4) {
+                if (px[i + 3] === 0)
+                    continue;
+                seed = (seed * 1664525 + 1013904223) >>> 0;
+                const n = ((seed / 4294967296) - 0.5) * 2 * amp;
+                px[i] = Math.max(0, Math.min(255, px[i] + n));
+                px[i + 1] = Math.max(0, Math.min(255, px[i + 1] + n));
+                px[i + 2] = Math.max(0, Math.min(255, px[i + 2] + n));
+            }
+            octx.putImageData(imgData, 0, 0);
+        }
+        catch (_e) { }
+    }
+    return out;
+}
+function imgStudioLayerAlphaToMask(layer) {
+    if (!layer || !layer.canvas || layer.canvas.width <= 0 || layer.canvas.height <= 0)
+        return false;
+    const base = document.getElementById('img_canvas');
+    const mw = (base && base.width > 0) ? base.width : layer.canvas.width;
+    const mh = (base && base.height > 0) ? base.height : layer.canvas.height;
+    if (typeof imgStudioPushUndo === 'function')
+        imgStudioPushUndo();
+    if (!imgStudioMaskBuf) {
+        imgStudioMaskBuf = document.createElement('canvas');
+        imgStudioMaskCtx = imgStudioMaskBuf.getContext('2d');
+    }
+    if (imgStudioMaskBuf.width !== mw || imgStudioMaskBuf.height !== mh) {
+        imgStudioMaskBuf.width = mw;
+        imgStudioMaskBuf.height = mh;
+    }
+    if (!imgStudioMaskCtx)
+        return false;
+    const tmp = document.createElement('canvas');
+    tmp.width = mw;
+    tmp.height = mh;
+    const tctx = tmp.getContext('2d');
+    if (!tctx)
+        return false;
+    tctx.clearRect(0, 0, mw, mh);
+    tctx.drawImage(layer.canvas, 0, 0, mw, mh);
+    const srcData = tctx.getImageData(0, 0, mw, mh);
+    const dstData = imgStudioMaskCtx.createImageData(mw, mh);
+    const sd = srcData.data;
+    const dd = dstData.data;
+    for (let i = 0; i < sd.length; i += 4) {
+        const a = sd[i + 3];
+        dd[i] = 255;
+        dd[i + 1] = 255;
+        dd[i + 2] = 255;
+        dd[i + 3] = a;
+    }
+    imgStudioMaskCtx.putImageData(dstData, 0, 0);
+    const baseMaskLayer = imgStudioLayers.find((x) => x && x.isBaseMask);
+    if (baseMaskLayer)
+        baseMaskLayer.visible = true;
+    imgStudioAutoMaskApplied = false;
+    imgStudioMaskDirty = true;
+    imgStudioRenderMaskOverlay();
+    if (typeof imgStudioSetStatus === 'function')
+        imgStudioSetStatus('copied layer alpha to mask', undefined, false);
+    return true;
+}
 function imgStudioCompositeLayersPreview() {
     const pv = document.getElementById('img_layers_preview');
     const base = document.getElementById('img_canvas');
@@ -14456,7 +14657,8 @@ function imgStudioCompositeLayersPreview() {
     const extraVisible = imgStudioLayers.filter((l) => !l.isBase && l.type !== 'mask' && l.visible && (l.canvas || l.type === 'adjustment' || l.layerOp));
     const baseLayer = imgStudioLayers.find((l) => l.isBase);
     const baseHidden = !!(baseLayer && !baseLayer.visible);
-    if (extraVisible.length === 0 && !baseHidden && (!baseLayer || (baseLayer.opacity >= 0.999 && baseLayer.blend === 'normal'))) {
+    const anyAdj = imgStudioLayers.some((l) => l && l.visible && imgStudioHasActiveChildAdjs(l));
+    if (extraVisible.length === 0 && !baseHidden && !anyAdj && (!baseLayer || (baseLayer.opacity >= 0.999 && baseLayer.blend === 'normal'))) {
         return;
     }
     imgStudioDrawStackToCtx(ctx, base, pv.width, pv.height);
@@ -14580,7 +14782,16 @@ function imgStudioRenderLayersList() {
         delBtn.title = 'Delete layer';
         delBtn.setAttribute('aria-label', 'Delete layer');
         delBtn.disabled = !!(l.isBase || l.isBaseMask);
-        top.append(eye, idTag, nameEl, typeTag, clipBtn, dupBtn, mergeBtn, upBtn, dnBtn, delBtn);
+        top.append(eye, idTag, nameEl, typeTag, clipBtn);
+        if (!l.isBase && !l.isBaseMask && l.type === 'raster' && l.canvas) {
+            const alphaMaskBtn = imgStudioMkBtn('M', 'sm img-studio-layer-alpha-mask', () => {
+                imgStudioLayerAlphaToMask(l);
+            });
+            alphaMaskBtn.title = 'Copy layer alpha to mask (Alpha\u2192Mask)';
+            alphaMaskBtn.setAttribute('aria-label', 'Alpha\u2192Mask for ' + l.name);
+            top.appendChild(alphaMaskBtn);
+        }
+        top.append(dupBtn, mergeBtn, upBtn, dnBtn, delBtn);
         const bot = document.createElement('div');
         bot.className = 'action-row';
         bot.style.gap = '6px';
@@ -14640,7 +14851,106 @@ function imgStudioRenderLayersList() {
             imgStudioCompositeLayersPreview();
         });
         bot.append(opRng, opTxt, blendSel);
+        if (l.type === 'raster' || l.isBase) {
+            const addAdjBtn = imgStudioMkBtn('+ Adj', 'sm img-studio-layer-adj-add', () => {
+                imgStudioAdjPickerOpenLayerId = (imgStudioAdjPickerOpenLayerId === l.id) ? '' : l.id;
+                imgStudioRenderLayersList();
+            });
+            addAdjBtn.title = 'Add non-destructive child adjustment';
+            addAdjBtn.setAttribute('aria-label', 'Add adjustment to ' + l.name);
+            bot.appendChild(addAdjBtn);
+        }
         row.append(top, bot);
+        if (imgStudioAdjPickerOpenLayerId === l.id && (l.type === 'raster' || l.isBase)) {
+            const picker = document.createElement('div');
+            picker.className = 'img-studio-layer-adj-picker';
+            if (!Array.isArray(l.adjustments))
+                l.adjustments = [];
+            IMG_STUDIO_CHILD_ADJS.forEach((def) => {
+                const exists = l.adjustments.some((a) => a && a.type === def.key);
+                const chip = imgStudioMkBtn(def.label, 'sm' + (exists ? ' active' : ''), () => {
+                    if (typeof imgStudioPushUndo === 'function')
+                        imgStudioPushUndo();
+                    if (!Array.isArray(l.adjustments))
+                        l.adjustments = [];
+                    const idx = l.adjustments.findIndex((a) => a && a.type === def.key);
+                    if (idx >= 0)
+                        l.adjustments.splice(idx, 1);
+                    else
+                        l.adjustments.push({ type: def.key, enabled: true, value: def.def });
+                    imgStudioCompositeLayersPreview();
+                    imgStudioRenderLayersList();
+                });
+                picker.appendChild(chip);
+            });
+            row.appendChild(picker);
+        }
+        if (Array.isArray(l.adjustments) && l.adjustments.length > 0 && (l.type === 'raster' || l.isBase)) {
+            const adjWrap = document.createElement('div');
+            adjWrap.className = 'img-studio-layer-adj-children';
+            l.adjustments.forEach((adj, adjIdx) => {
+                const def = IMG_STUDIO_CHILD_ADJS.find((d) => d.key === (adj && adj.type)) || IMG_STUDIO_CHILD_ADJS[0];
+                if (!adj)
+                    return;
+                const aRow = document.createElement('div');
+                aRow.className = 'img-studio-layer-adj-row';
+                const aChk = document.createElement('input');
+                aChk.type = 'checkbox';
+                aChk.checked = adj.enabled !== false;
+                aChk.title = 'Toggle ' + def.label;
+                aChk.setAttribute('aria-label', 'Toggle ' + def.label + ' on ' + l.name);
+                aChk.addEventListener('change', () => {
+                    if (typeof imgStudioPushUndo === 'function')
+                        imgStudioPushUndo();
+                    adj.enabled = aChk.checked;
+                    imgStudioCompositeLayersPreview();
+                });
+                const aLbl = document.createElement('span');
+                aLbl.style.minWidth = '50px';
+                aLbl.textContent = def.label;
+                const aRng = document.createElement('input');
+                aRng.type = 'range';
+                aRng.min = String(def.min);
+                aRng.max = String(def.max);
+                aRng.step = String(def.step);
+                aRng.value = String(Number.isFinite(Number(adj.value)) ? Number(adj.value) : def.def);
+                aRng.setAttribute('aria-label', def.label + ' amount for ' + l.name);
+                const aVal = document.createElement('span');
+                aVal.className = 'meta mono';
+                aVal.style.minWidth = '34px';
+                aVal.style.textAlign = 'right';
+                aVal.textContent = Number(aRng.value).toFixed(2);
+                let adjUndoArmed = false;
+                aRng.addEventListener('pointerdown', () => {
+                    if (!adjUndoArmed) {
+                        adjUndoArmed = true;
+                        if (typeof imgStudioPushUndo === 'function')
+                            imgStudioPushUndo();
+                    }
+                });
+                const resetAdjUndo = () => { adjUndoArmed = false; };
+                aRng.addEventListener('pointerup', resetAdjUndo);
+                aRng.addEventListener('change', resetAdjUndo);
+                aRng.addEventListener('input', () => {
+                    const nv = Number(aRng.value);
+                    adj.value = Number.isFinite(nv) ? nv : def.def;
+                    aVal.textContent = adj.value.toFixed(2);
+                    imgStudioCompositeLayersPreview();
+                });
+                const aRm = imgStudioMkBtn('×', 'sm', () => {
+                    if (typeof imgStudioPushUndo === 'function')
+                        imgStudioPushUndo();
+                    l.adjustments.splice(adjIdx, 1);
+                    imgStudioCompositeLayersPreview();
+                    imgStudioRenderLayersList();
+                });
+                aRm.title = 'Remove ' + def.label;
+                aRm.setAttribute('aria-label', 'Remove ' + def.label);
+                aRow.append(aChk, aLbl, aRng, aVal, aRm);
+                adjWrap.appendChild(aRow);
+            });
+            row.appendChild(adjWrap);
+        }
         const hasStyles = Array.isArray(l.styles) && l.styles.length > 0;
         if (l.aiGenerated || l.clip || hasStyles || l.maskSummary || l.transformSummary || l.colorSummary) {
             const tags = document.createElement('div');
@@ -17493,7 +17803,7 @@ function wireImageStudio() {
     };
     bindPair('img_steps_range', 'img_steps', () => { imgStudioUserEditedSteps = true; imgStudioUpdateGenSettingsSummary(); });
     bindPair('img_cfg_range', 'img_cfg', () => { imgStudioUserEditedCfg = true; imgStudioUpdateDimsAndTips(); });
-    bindPair('img_strength_range', 'img_edit_strength', () => { imgStudioUserEditedStrength = true; });
+    bindPair('img_strength_range', 'img_edit_strength', () => { imgStudioUserEditedStrength = true; imgStudioUpdateInpaintModeBadge(); });
     bindPair('img_stage_denoise_range', 'img_stage_denoise');
     const stageScaleEl = document.getElementById('img_stage_scale');
     if (stageScaleEl)
@@ -17701,12 +18011,47 @@ function wireImageStudio() {
         });
     }
     // Seed buttons
+    const seedLockBtn = document.getElementById('img_seed_lock_toggle');
+    const syncSeedLockUI = () => {
+        if (!seedLockBtn)
+            return;
+        seedLockBtn.classList.toggle('active', imgStudioSeedLocked);
+        seedLockBtn.setAttribute('aria-pressed', imgStudioSeedLocked ? 'true' : 'false');
+        seedLockBtn.textContent = imgStudioSeedLocked ? '\uD83D\uDD12' : '\uD83D\uDD13';
+        seedLockBtn.title = imgStudioSeedLocked
+            ? 'Seed locked (click to unlock)'
+            : 'Lock current seed across edits and regenerations';
+    };
+    if (seedLockBtn) {
+        syncSeedLockUI();
+        seedLockBtn.addEventListener('click', () => {
+            imgStudioSeedLocked = !imgStudioSeedLocked;
+            if (imgStudioSeedLocked) {
+                const s = document.getElementById('img_seed');
+                if (s) {
+                    const cur = imgStudioIntOr(s.value, -1);
+                    if (cur < 0) {
+                        const pin = (imgStudioLastSeed !== null && imgStudioLastSeed >= 0)
+                            ? imgStudioLastSeed
+                            : Math.floor(Math.random() * 2147483000);
+                        s.value = String(pin);
+                    }
+                }
+            }
+            syncSeedLockUI();
+            imgStudioSetStatus(imgStudioSeedLocked ? 'seed locked' : 'seed unlocked', undefined, false);
+        });
+    }
     const seedRandBtn = document.getElementById('img_seed_random_btn');
     if (seedRandBtn) {
         seedRandBtn.addEventListener('click', () => {
             const s = document.getElementById('img_seed');
             if (s)
                 s.value = '-1';
+            if (imgStudioSeedLocked) {
+                imgStudioSeedLocked = false;
+                syncSeedLockUI();
+            }
         });
     }
     const seedLastBtn = document.getElementById('img_seed_last_btn');
@@ -17717,6 +18062,9 @@ function wireImageStudio() {
                 s.value = String(imgStudioLastSeed);
         });
     }
+    const inpaintFillSel = document.getElementById('img_inpaint_fill');
+    if (inpaintFillSel)
+        inpaintFillSel.addEventListener('change', imgStudioUpdateInpaintModeBadge);
     // Reset defaults
     const resetBtn = document.getElementById('img_reset_defaults_btn');
     if (resetBtn) {
@@ -18263,7 +18611,7 @@ function wireImageStudio() {
         p.mask_feather = imgStudioIntOr(mf ? mf.value : '0', 0);
         p.mask_expand = imgStudioIntOr(me ? me.value : '0', 0);
         p.invert_mask = !!(mi && mi.checked);
-        p.inpaint_fill = fill ? fill.value : 'original';
+        p.inpaint_fill = imgStudioResolveInpaintFill(fill ? fill.value : 'original');
         p.inpaint_full_res = !!(fr && fr.value === '1');
         p.inpaint_full_res_padding = imgStudioIntOr(pad ? pad.value : '32', 32);
     };
@@ -18277,8 +18625,11 @@ function wireImageStudio() {
             : '';
         const bcEl = document.getElementById('img_batch_count');
         const batchCount = Math.max(1, Math.min(8, imgStudioIntOr(bcEl ? bcEl.value : '1', 1)));
-        const rawSeed = imgStudioIntOr((document.getElementById('img_seed') || {}).value, -1);
+        const seedEl = document.getElementById('img_seed');
+        const rawSeed = imgStudioIntOr((seedEl || {}).value, -1);
         const baseSeed = rawSeed >= 0 ? rawSeed : Math.floor(Math.random() * 2147483000);
+        if (imgStudioSeedLocked && seedEl && rawSeed < 0)
+            seedEl.value = String(baseSeed);
         const batchAbort = imgStudioBeginAbortableOp();
         const batchSignal = batchAbort ? batchAbort.signal : undefined;
         if (!(opts && opts.fromAiEdit))

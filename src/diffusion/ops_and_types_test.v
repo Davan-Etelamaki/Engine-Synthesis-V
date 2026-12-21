@@ -614,4 +614,45 @@ fn test_types_parsers_and_workflow_arch_helpers() {
 		color_match: 'mkl'
 	}
 	validate_guidance_params(&mkl_req) or { panic(err) }
+
+	// xdog PreprocessorKind parse and string roundtrip + default PreprocParams.
+	assert parse_preprocessor_kind('xdog') or { panic(err) } == .xdog
+	assert PreprocessorKind.xdog.str() == 'xdog'
+	xdog_p := PreprocParams{}
+	assert math.abs(xdog_p.xdog_sigma - 0.5) < 1e-6
+	assert math.abs(xdog_p.xdog_k - 1.6) < 1e-6
+	assert math.abs(xdog_p.xdog_p - 19.0) < 1e-6
+	assert math.abs(xdog_p.xdog_epsilon - 0.78) < 1e-6
+	assert math.abs(xdog_p.xdog_phi - 10.0) < 1e-6
+
+	// ControlTimestepCurve parser.
+	assert parse_control_timestep_curve('') or { panic(err) } == .step
+	assert parse_control_timestep_curve('cosine_taper') or { panic(err) } == .cosine_taper
+	assert parse_control_timestep_curve('piecewise_linear') or { panic(err) } == .piecewise_linear
+	assert parse_control_timestep_curve('early_structure') or { panic(err) } == .early_structure
+	assert parse_control_timestep_curve('mid_detail') or { panic(err) } == .mid_detail
+	ok = true
+	parse_control_timestep_curve('invalid_curve') or { ok = false }
+	expect_err(ok, 'unknown control timestep curve')
+
+	// TaskModePreset lookup and bounds invariants across all 7 canonical presets.
+	presets := builtin_task_mode_presets()
+	assert presets.len == 7
+	expected_ids := ['remove', 'replace', 'outpaint', 'detail_face', 'detail_hands', 'detail_eyes',
+		'scan_to_art']
+	for id in expected_ids {
+		p := resolve_task_mode_preset(id) or { panic('missing task mode preset ${id}') }
+		assert p.id == id
+		assert p.strength > 0.0 && p.strength <= 1.0
+		assert p.cfg > 0.0 && p.cfg <= 30.0
+		assert p.steps >= 1 && p.steps <= 200
+		assert p.dilation_px >= 0
+		assert p.latent_feather_px >= 0
+		assert p.paste_feather_px >= 0
+		assert p.expand_px >= 0
+		assert p.expand_factor >= 1.0
+	}
+	assert resolve_task_mode_preset('nonexistent_mode') == none
+	rem := resolve_task_mode_preset('  REMOVE ') or { panic('case-insensitive remove lookup failed') }
+	assert rem.id == 'remove'
 }

@@ -12,6 +12,7 @@ pub fn all_preprocessors() []PreprocessorInfo {
 		preprocess_info(.sketch),
 		preprocess_info(.softedge),
 		preprocess_info(.lineart),
+		preprocess_info(.xdog),
 		preprocess_info(.tile),
 		preprocess_info(.invert),
 		preprocess_info(.threshold),
@@ -71,6 +72,13 @@ pub fn preprocess_info(kind PreprocessorKind) PreprocessorInfo {
 				name:        'lineart'
 				description: 'Difference-of-Gaussians line art map'
 				uses_gpu:    true
+			}
+		}
+		.xdog {
+			PreprocessorInfo{
+				kind:        .xdog
+				name:        'xdog'
+				description: 'Extended Difference-of-Gaussians edge line map (CPU)'
 			}
 		}
 		.tile {
@@ -219,7 +227,7 @@ pub fn preprocess_rgb_gpu(kind PreprocessorKind, rgb_in &u8, rgb_out &u8, scratc
 				return error('preprocess_rgb_gpu(tile): es_diff_preproc_tile_u8 failed rc=${rc}')
 			}
 		}
-		.invert, .threshold, .mlsd {
+		.invert, .threshold, .mlsd, .xdog {
 			return error('preprocess_rgb_gpu: kind ${kind} has no GPU kernel; use preprocess_rgb_cpu')
 		}
 		.depth {
@@ -640,6 +648,10 @@ pub fn preprocess_rgb_cpu_with_neural(kind PreprocessorKind, rgb []u8, h int, w 
 			}
 			preproc_softedge_cpu(rgb, h, w, params.gain, true)
 		}
+		.xdog {
+			apply_xdog_rgb(rgb, w, h, params.xdog_sigma, params.xdog_k, params.xdog_p,
+				params.xdog_epsilon, params.xdog_phi, params.invert)!
+		}
 		.tile {
 			preproc_tile_cpu(rgb, h, w, params.blur_radius)
 		}
@@ -1002,4 +1014,118 @@ pub fn preprocess_patch_shuffle(px &DecodedPixels, patch_px int, seed u64) !Deco
 		channels: ch
 		mime:     px.mime
 	}
+}
+
+fn build_gauss_kernel_1d(sigma f32) []f32 {
+	mut radius := int(math.ceil(f64(3.0 * sigma)))
+	if radius < 1 {
+		radius = 1
+	}
+	len := 2 * radius + 1
+	mut k := []f32{len: len}
+	inv_2s2 := -0.5 / (f64(sigma) * f64(sigma))
+	mut sum := f64(0.0)
+	for i in -radius .. radius + 1 {
+		w := math.exp(f64(i * i) * inv_2s2)
+		k[i + radius] = f32(w)
+		sum += w
+	}
+	if sum > 0.0 {
+		inv := f32(1.0 / sum)
+		for i in 0 .. len {
+			k[i] *= inv
+		}
+	}
+	return k
+}
+
+fn gaussian_blur_separable_f32(src []f32, w int, h int, sigma f32) []f32 {
+	k := build_gauss_kernel_1d(sigma)
+	radius := k.len / 2
+	mut tmp := []f32{len: h * w}
+	for y in 0 .. h {
+		row := y * w
+		for x in 0 .. w {
+			mut sum := f32(0.0)
+			for i in -radius .. radius + 1 {
+				xx := clamp_i(x + i, 0, w - 1)
+				sum += src[row + xx] * k[i + radius]
+			}
+			tmp[row + x] = sum
+		}
+	}
+	mut dst := []f32{len: h * w}
+	for y in 0 .. h {
+		row := y * w
+		for x in 0 .. w {
+			mut sum := f32(0.0)
+			for i in -radius .. radius + 1 {
+				yy := clamp_i(y + i, 0, h - 1)
+				sum += tmp[yy * w + x] * k[i + radius]
+			}
+			dst[row + x] = sum
+		}
+	}
+	return dst
+}
+
+// apply_xdog_rgb computes an Extended Difference of Gaussians edge map on RGB8 HxWx3 data.
+// Uses Rec. 709 luminance, separable Gaussian blurs (sigma and k*sigma, clamp-to-edge),
+// and soft tanh thresholding. Outputs white strokes on black canvas by default.
+fn apply_xdog_rgb(rgb []u8, w int, h int, sigma f32, k f32, p f32, epsilon f32, phi f32, invert bool) ![]u8 {
+	if w <= 0 || h <= 0 {
+		return error('apply_xdog_rgb: invalid image dims ${w}x${h}')
+	}
+	expected := i64(h) * i64(w) * 3
+	if i64(rgb.len) != expected {
+		return error('apply_xdog_rgb: expected ${expected} RGB bytes, got ${rgb.len}')
+	}
+	if !is_finite_f32(sigma) || sigma <= 0.0 {
+		return error('apply_xdog_rgb: sigma must be finite and > 0, got ${sigma}')
+	}
+	if !is_finite_f32(k) || k <= 1.0 {
+		return error('apply_xdog_rgb: k must be finite and > 1, got ${k}')
+	}
+	if !is_finite_f32(p) {
+		return error('apply_xdog_rgb: p must be finite, got ${p}')
+	}
+	if !is_finite_f32(epsilon) {
+		return error('apply_xdog_rgb: epsilon must be finite, got ${epsilon}')
+	}
+	if !is_finite_f32(phi) || phi <= 0.0 {
+		return error('apply_xdog_rgb: phi must be finite and > 0, got ${phi}')
+	}
+	n := h * w
+	mut luma := []f32{len: n}
+	inv_255 := f32(1.0 / 255.0)
+	for i in 0 .. n {
+		base := i * 3
+		luma[i] = (0.2126 * f32(rgb[base]) + 0.7152 * f32(rgb[base + 1]) +
+			0.0722 * f32(rgb[base + 2])) * inv_255
+	}
+	g1 := gaussian_blur_separable_f32(luma, w, h, sigma)
+	g2 := gaussian_blur_separable_f32(luma, w, h, k * sigma)
+	mut out := []u8{len: n * 3}
+	one_plus_p := f32(1.0) + p
+	for i in 0 .. n {
+		d := one_plus_p * g1[i] - p * g2[i]
+		mut t := f32(1.0)
+		if d < epsilon {
+			raw := f32(1.0 + math.tanh(f64(phi * (d - epsilon))))
+			t = if raw < 0.0 {
+				f32(0.0)
+			} else if raw > 1.0 {
+				f32(1.0)
+			} else {
+				raw
+			}
+		}
+		v := if invert { t } else { f32(1.0) - t }
+		b := clamp_u8_f32(v * 255.0)
+		base := i * 3
+		out[base] = b
+		out[base + 1] = b
+		out[base + 2] = b
+	}
+	return out
 }

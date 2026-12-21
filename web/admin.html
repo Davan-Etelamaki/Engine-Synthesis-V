@@ -3818,6 +3818,75 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 	color: #fde68a;
 	font-family: var(--font-mono);
 }
+.img-studio-inpaint-badge {
+	display: none;
+	font-size: 9.5px;
+	font-weight: 600;
+	padding: 1px 6px;
+	border-radius: 999px;
+	margin-left: 6px;
+	vertical-align: middle;
+	letter-spacing: 0.02em;
+	border: 1px solid var(--border);
+	background: rgba(148, 163, 184, 0.16);
+	color: var(--fg-muted);
+}
+.img-studio-inpaint-badge.active {
+	display: inline-block;
+}
+.img-studio-inpaint-badge.is-expand {
+	border-color: rgba(56, 189, 248, 0.55);
+	background: rgba(14, 116, 144, 0.25);
+	color: #bae6fd;
+}
+.img-studio-inpaint-badge.is-refine {
+	border-color: rgba(74, 222, 128, 0.55);
+	background: rgba(21, 128, 61, 0.25);
+	color: #bbf7d0;
+}
+.img-studio-inpaint-badge.is-fill {
+	border-color: rgba(251, 191, 36, 0.55);
+	background: rgba(180, 83, 9, 0.25);
+	color: #fde68a;
+}
+.img-studio-seed-lock.active {
+	border-color: rgba(251, 191, 36, 0.65);
+	background: rgba(245, 158, 11, 0.2);
+	color: #fde68a;
+}
+.img-studio-layer-alpha-mask {
+	font-size: 10px;
+	font-weight: 600;
+	padding: 1px 5px;
+	min-width: 20px;
+}
+.img-studio-layer-adj-children {
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	margin-top: 4px;
+	padding: 4px 6px;
+	border-left: 2px solid rgba(56, 189, 248, 0.45);
+	background: rgba(15, 23, 42, 0.35);
+	border-radius: 3px;
+}
+.img-studio-layer-adj-row {
+	display: flex;
+	align-items: center;
+	gap: 5px;
+	font-size: 10.5px;
+}
+.img-studio-layer-adj-row input[type="range"] {
+	flex: 1;
+	min-width: 50px;
+	accent-color: var(--acc);
+}
+.img-studio-layer-adj-picker {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 3px;
+	margin-top: 4px;
+}
 .img-studio-ops-grid {
 	display: grid;
 	grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -5664,6 +5733,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 											<input id="img_seed" type="number" value="-1">
 											<button id="img_seed_random_btn" type="button" class="sm" title="Set seed to -1 (random)">&#127922;</button>
 											<button id="img_seed_last_btn" type="button" class="sm" title="Copy seed from the last generated image" disabled>&#9851;</button>
+											<button id="img_seed_lock_toggle" type="button" class="sm img-studio-seed-lock" aria-pressed="false" title="Lock current seed across edits and regenerations">&#128275;</button>
 										</div>
 									</div>
 									<label class="img-studio-field">Batch Count (1&ndash;8)
@@ -6330,8 +6400,9 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 								<label class="img-studio-field">Padding (px)
 									<input id="img_inpaint_padding" type="number" min="0" max="256" step="8" value="32">
 								</label>
-								<label class="img-studio-field">Masked Fill
+								<label class="img-studio-field"><span>Masked Fill <span id="img_inpaint_mode_badge" class="img-studio-inpaint-badge" title="Recommended inpaint mode from current selection and strength"></span></span>
 									<select id="img_inpaint_fill">
+										<option value="auto">Auto (Selection-Driven)</option>
 										<option value="original">Original</option>
 										<option value="fill_blur">Fill Blur</option>
 										<option value="latent_noise">Latent Noise</option>
@@ -6362,6 +6433,7 @@ body.layout-edge .cluster-grid .json-box { max-height: 170px; }
 										<option value="seg">seg</option>
 										<option value="palette">palette</option>
 										<option value="patch_shuffle">patch_shuffle</option>
+										<option value="xdog">XDoG (Sketch Contours)</option>
 									</select>
 								</label>
 								<button id="img_preproc_btn" type="button" class="sm">Preview Map</button>

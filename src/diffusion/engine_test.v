@@ -267,7 +267,7 @@ fn test_lru_lora_controlnet_and_mtime_refresh() {
 	assert eng.list_samplers().len == 7
 	assert eng.list_samplers()[0].schedulers.contains('flow_map_klein')
 	assert eng.list_presets().len == 3
-	assert eng.list_preprocessors().len == 14
+	assert eng.list_preprocessors().len == 15
 	assert eng.list_models().len == 1
 	assert eng.list_loras().len == 3
 	assert eng.list_embeddings().len == 0

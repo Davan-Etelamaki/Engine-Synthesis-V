@@ -145,3 +145,131 @@ fn exec_scan_cleanup(item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8
 	}
 	return dst
 }
+
+fn eval_dirty_tile_plan(w int, h int, op_name string, params map[string]f64, halo_px int) []TileKey {
+	bounds := RectI{ x: 0, y: 0, w: w, h: h }
+	rx := param_int(params, 'dirty_x', 0)
+	ry := param_int(params, 'dirty_y', 0)
+	rw := param_int(params, 'dirty_w', w)
+	rh := param_int(params, 'dirty_h', h)
+	region := RectI{ x: rx, y: ry, w: rw, h: rh }
+	if !rects_overlap(region, bounds) {
+		return []TileKey{}
+	}
+	nodes := [
+		EditNode{ id: 1, kind: .source_layer, op_name: 'source', region: bounds },
+		EditNode{
+			id:      2
+			kind:    .adjustment
+			parent_id: 1
+			op_name: op_name
+			region:  region
+			halo_px: halo_px
+		},
+	]
+	mut tracker := DirtyTracker{}
+	dirty := dirty_propagate(nodes, 2, bounds, mut tracker)
+	mut keys := []TileKey{}
+	for r in dirty {
+		keys << tile_keys_for_rect(r, 256, 0, 2, u64(op_name.len))
+	}
+	return keys
+}
+
+fn rgba_decoded(rgba []u8, w int, h int) DecodedPixels {
+	return DecodedPixels{
+		pixels:   rgba
+		width:    w
+		height:   h
+		channels: 4
+		mime:     'image/png'
+	}
+}
+
+fn dispatch_compositing_op(op_name string, item ImageOpItem, rgba []u8, mask []u8, w int, h int) ![]u8 {
+	halo := param_int(item.params, 'radius', param_int(item.params, 'win_size', 8))
+	if eval_dirty_tile_plan(w, h, op_name, item.params, halo).len == 0 {
+		return rgba.clone()
+	}
+	src := rgba_decoded(rgba, w, h)
+	res := match op_name {
+		'comp.clarity' {
+			apply_clarity(&src, param_f32(item.params, 'amount', 0.25),
+				param_int(item.params, 'radius', 8))!
+		}
+		'comp.dehaze' {
+			apply_dehaze(&src, param_f32(item.params, 'strength', 0.5),
+				param_int(item.params, 'patch_radius', 7), param_f32(item.params, 't0', 0.1))!
+		}
+		'comp.flatten_shadows' {
+			flatten_shadows_integral(&src, param_int(item.params, 'win_size', 31),
+				param_f32(item.params, 'black_clip', 0.0), param_f32(item.params, 'white_clip', 1.0))!
+		}
+		'comp.adaptive_threshold' {
+			apply_adaptive_threshold_integral(&src, param_int(item.params, 'win_size', 31),
+				param_f32(item.params, 'k', 0.15), param_f64(item.params, 'variance_mode', 0.0) != 0.0,
+				item.invert)!
+		}
+		'comp.freq_color_lock' {
+			if item.mask_b.len != w * h * 4 {
+				return error('comp.freq_color_lock requires reference RGBA in mask_b (${w * h * 4} bytes)')
+			}
+			ref_px := rgba_decoded(item.mask_b, w, h)
+			apply_frequency_color_lock(&src, &ref_px, param_int(item.params, 'levels', 5),
+				param_f32(item.params, 'strength', 1.0))!
+		}
+		'comp.refine_mask' {
+			if mask.len != w * h {
+				return error('comp.refine_mask requires active selection mask (${w * h} bytes)')
+			}
+			m_px := DecodedPixels{ pixels: mask, width: w, height: h, channels: 1, mime: 'image/png' }
+			refined := refine_mask_edge_aware(&src, &m_px, param_int(item.params, 'radius', 16),
+				param_f32(item.params, 'eps', 1e-3), param_int(item.params, 'subsample', 1))!
+			mut out := []u8{len: rgba.len}
+			for i := 0; i < w * h; i++ {
+				v := refined.pixels[i]
+				out[i * 4] = v
+				out[i * 4 + 1] = v
+				out[i * 4 + 2] = v
+				out[i * 4 + 3] = rgba[i * 4 + 3]
+			}
+			return out
+		}
+		'comp.over_linear' {
+			bg := if item.mask_b.len == w * h * 4 {
+				rgba_decoded(item.mask_b, w, h)
+			} else {
+				mut solid := []u8{len: w * h * 4}
+				r, g, b, a := clamp_u8_val(f64(item.color2[0])), clamp_u8_val(f64(item.color2[1])), clamp_u8_val(f64(item.color2[2])), clamp_u8_val(f64(item.color2[3]))
+				for i := 0; i < w * h; i++ {
+					solid[i * 4], solid[i * 4 + 1], solid[i * 4 + 2], solid[i * 4 + 3] = r, g, b, a
+				}
+				rgba_decoded(solid, w, h)
+			}
+			composite_over_premul_linear(&src, &bg)!
+		}
+		'comp.pyramid_blend' {
+			if item.mask_b.len != w * h * 4 || mask.len != w * h {
+				return error('comp.pyramid_blend requires mask_b RGBA and active selection mask')
+			}
+			b_px := rgba_decoded(item.mask_b, w, h)
+			m_px := DecodedPixels{ pixels: mask, width: w, height: h, channels: 1, mime: 'image/png' }
+			pyramid_blend_rgba(&src, &b_px, &m_px, param_int(item.params, 'levels', 5))!
+		}
+		'comp.gradient_clone' {
+			if item.mask_b.len != w * h * 4 || mask.len != w * h {
+				return error('comp.gradient_clone requires mask_b RGBA and active selection mask')
+			}
+			dst_px := rgba_decoded(item.mask_b, w, h)
+			m_px := DecodedPixels{ pixels: mask, width: w, height: h, channels: 1, mime: 'image/png' }
+			gradient_domain_clone(&src, &dst_px, &m_px,
+				param_f64(item.params, 'mixed_gradient', 0.0) != 0.0,
+				param_int(item.params, 'coarse_iters', 200),
+				param_int(item.params, 'fine_iters', 400))!
+		}
+		else {
+			return error('unknown compositing op: ${item.op}')
+		}
+	}
+	return res.pixels
+}

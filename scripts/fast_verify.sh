@@ -354,6 +354,7 @@ run_verify() {
     local req_test
     local -a required_tests=(
         "src/diffusion/controlnet_test.v"
+        "src/diffusion/edit_graph_test.v"
         "src/diffusion/engine_assets_test.v"
         "src/diffusion/engine_test.v"
         "src/diffusion/gpu_pipeline_multi_test.v"
@@ -361,6 +362,8 @@ run_verify() {
         "src/diffusion/gpu_pipeline_qwen_test.v"
         "src/diffusion/gpu_pipeline_sd15_gpu_test.v"
         "src/diffusion/gpu_pipeline_sd_fast_gpu_test.v"
+        "src/diffusion/image_compositing_test.v"
+        "src/diffusion/image_context_crop_test.v"
         "src/diffusion/image_ops_exec_test.v"
         "src/diffusion/preproc_openpose_seg_test.v"
         "src/diffusion/unet_upsample_align_test.v"

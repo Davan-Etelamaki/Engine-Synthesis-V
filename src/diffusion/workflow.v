@@ -76,6 +76,147 @@ pub:
 	default_background BackgroundMode
 }
 
+// TaskModePreset defines canonical edit/restoration defaults for a task mode.
+pub struct TaskModePreset {
+pub:
+	id                string
+	label             string
+	strength          f32
+	cfg               f32
+	steps             int
+	dilation_px       int
+	latent_feather_px int
+	paste_feather_px  int
+	expand_px         int
+	expand_factor     f32
+	inpaint_fill      InpaintFillMode
+	color_match       string
+	full_res          bool
+}
+
+fn builtin_task_mode_presets() []TaskModePreset {
+	return [
+		TaskModePreset{
+			id:                'remove'
+			label:             'Remove Object'
+			strength:          0.95
+			cfg:               5.5
+			steps:             28
+			dilation_px:       8
+			latent_feather_px: 12
+			paste_feather_px:  6
+			expand_px:         64
+			expand_factor:     1.35
+			inpaint_fill:      .fill_blur
+			color_match:       'stats'
+			full_res:          true
+		},
+		TaskModePreset{
+			id:                'replace'
+			label:             'Replace Region'
+			strength:          0.90
+			cfg:               6.5
+			steps:             30
+			dilation_px:       4
+			latent_feather_px: 8
+			paste_feather_px:  4
+			expand_px:         48
+			expand_factor:     1.25
+			inpaint_fill:      .original
+			color_match:       'stats'
+			full_res:          true
+		},
+		TaskModePreset{
+			id:                'outpaint'
+			label:             'Outpaint Canvas'
+			strength:          1.0
+			cfg:               6.0
+			steps:             30
+			dilation_px:       4
+			latent_feather_px: 20
+			paste_feather_px:  10
+			expand_px:         0
+			expand_factor:     1.0
+			inpaint_fill:      .latent_noise
+			color_match:       'mkl'
+			full_res:          false
+		},
+		TaskModePreset{
+			id:                'detail_face'
+			label:             'Detail Face'
+			strength:          0.42
+			cfg:               5.5
+			steps:             24
+			dilation_px:       6
+			latent_feather_px: 14
+			paste_feather_px:  8
+			expand_px:         40
+			expand_factor:     1.60
+			inpaint_fill:      .original
+			color_match:       'mkl'
+			full_res:          true
+		},
+		TaskModePreset{
+			id:                'detail_hands'
+			label:             'Detail Hands'
+			strength:          0.48
+			cfg:               6.0
+			steps:             26
+			dilation_px:       6
+			latent_feather_px: 10
+			paste_feather_px:  6
+			expand_px:         32
+			expand_factor:     1.80
+			inpaint_fill:      .original
+			color_match:       'stats'
+			full_res:          true
+		},
+		TaskModePreset{
+			id:                'detail_eyes'
+			label:             'Detail Eyes'
+			strength:          0.35
+			cfg:               5.0
+			steps:             20
+			dilation_px:       4
+			latent_feather_px: 8
+			paste_feather_px:  4
+			expand_px:         24
+			expand_factor:     2.20
+			inpaint_fill:      .original
+			color_match:       'mkl'
+			full_res:          true
+		},
+		TaskModePreset{
+			id:                'scan_to_art'
+			label:             'Scan To Art'
+			strength:          0.85
+			cfg:               7.0
+			steps:             32
+			dilation_px:       0
+			latent_feather_px: 0
+			paste_feather_px:  0
+			expand_px:         0
+			expand_factor:     1.0
+			inpaint_fill:      .original
+			color_match:       'none'
+			full_res:          false
+		},
+	]
+}
+
+pub fn resolve_task_mode_preset(id string) ?TaskModePreset {
+	target := id.trim_space().to_lower()
+	if target.len == 0 {
+		return none
+	}
+	for p in builtin_task_mode_presets() {
+		if p.id == target {
+			return p
+		}
+	}
+	return none
+}
+
 // arch_spatial_stride returns the required latent-grid pixel divisibility for arch.
 pub fn arch_spatial_stride(arch DiffusionArch) int {
 	return arch.spatial_stride()

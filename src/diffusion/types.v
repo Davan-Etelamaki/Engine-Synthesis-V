@@ -33,6 +33,14 @@ pub enum ControlResizeMode {
 	just_resize
 }
 
+pub enum ControlTimestepCurve {
+	step
+	cosine_taper
+	piecewise_linear
+	early_structure
+	mid_detail
+}
+
 pub enum EditResizeMode {
 	pad
 	crop
@@ -54,6 +62,7 @@ pub enum PreprocessorKind {
 	normal
 	mlsd
 	seg
+	xdog
 }
 
 pub enum SamplerKind {
@@ -188,6 +197,9 @@ pub:
 	preprocessor_high f32
 	pixel_perfect     bool
 	union_mode        string
+	timestep_curve    ControlTimestepCurve = .step
+	ramp_in           f32
+	ramp_out          f32
 }
 
 pub struct WorkflowStage {
@@ -290,6 +302,10 @@ pub:
 	tiled_upscale            TiledUpscaleConfig
 	resize_mode              EditResizeMode = .pad
 	reference_images_b64     []string
+	latent_feather_px        int = -1
+	paste_feather_px         int = -1
+	context_expand_pixels    int
+	context_expand_factor    f32
 }
 
 pub struct EncodedImage {
@@ -327,6 +343,11 @@ pub:
 	mlsd_grad_thresh  f32 = 0.08
 	mlsd_min_len      f32 = 10.0
 	mlsd_angle_tol    f32 = 22.5
+	xdog_sigma        f32 = 0.5
+	xdog_k            f32 = 1.6
+	xdog_p            f32 = 19.0
+	xdog_epsilon      f32 = 0.78
+	xdog_phi          f32 = 10.0
 }
 
 pub interface DiffusionTextEncoder {
@@ -425,6 +446,7 @@ pub fn (p PreprocessorKind) str() string {
 		.normal { 'normal' }
 		.mlsd { 'mlsd' }
 		.seg { 'seg' }
+		.xdog { 'xdog' }
 	}
 }
 
@@ -485,6 +507,7 @@ pub fn parse_preprocessor_kind(s string) !PreprocessorKind {
 		'normal', 'normal_bae', 'normals' { .normal }
 		'mlsd', 'line_segments' { .mlsd }
 		'seg', 'segmentation', 'ade20k' { .seg }
+		'xdog' { .xdog }
 		else { return error('unknown preprocessor kind: ${s}') }
 	}
 }
@@ -583,6 +606,17 @@ pub fn parse_control_resize_mode(s string) !ControlResizeMode {
 	}
 }
 
+pub fn parse_control_timestep_curve(s string) !ControlTimestepCurve {
+	return match s.trim_space().to_lower() {
+		'', 'step' { .step }
+		'cosine_taper', 'cosine' { .cosine_taper }
+		'piecewise_linear', 'linear' { .piecewise_linear }
+		'early_structure', 'early' { .early_structure }
+		'mid_detail', 'mid' { .mid_detail }
+		else { return error('unknown control timestep curve: ${s}') }
+	}
+}
+
 pub fn (r EditResizeMode) str() string {
 	return match r {
 		.pad { 'pad' }
@@ -669,6 +703,12 @@ fn validate_controlnet(c ControlNetUnit) ! {
 	if !is_finite_f32(c.guidance_start) || !is_finite_f32(c.guidance_end) || c.guidance_start < 0.0
 		|| c.guidance_end > 1.0 || c.guidance_start > c.guidance_end {
 		return error('controlnet ${c.model} guidance range must satisfy 0.0 <= guidance_start <= guidance_end <= 1.0')
+	}
+	if !is_finite_f32(c.ramp_in) || c.ramp_in < 0.0 || c.ramp_in > 1.0 {
+		return error('controlnet ${c.model} ramp_in must be finite in [0.0, 1.0]')
+	}
+	if !is_finite_f32(c.ramp_out) || c.ramp_out < 0.0 || c.ramp_out > 1.0 {
+		return error('controlnet ${c.model} ramp_out must be finite in [0.0, 1.0]')
 	}
 	if c.dilate_radius < 0 || c.dilate_radius > 16 {
 		return error('controlnet ${c.model} dilate_radius must be in [0, 16]')

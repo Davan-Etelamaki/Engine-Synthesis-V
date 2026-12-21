@@ -1187,17 +1187,12 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 	mut crop_box := InpaintCropBox{}
 	mut processed_mask := DecodedPixels{}
 	mut edit_plan := plan
+	mut ctx_stitch := ContextStitchRecord{}
+	mut ctx_stitch_active := false
 	if raw_mask := mask_opt {
-		processed_mask = process_inpaint_mask(&raw_mask, req.mask_expand, req.mask_feather,
-			req.invert_mask) or {
-			e.errors_total++
-			return err
-		}
-		if processed_mask.width != init_px.width || processed_mask.height != init_px.height {
-			processed_mask = mask_resize_with_mode(&processed_mask, init_px.width, init_px.height,
-				req.resize_mode)
-		}
-		work_init = apply_inpaint_fill(&init_px, &processed_mask, req.inpaint_fill, base_seed) or {
+		stride := arch.inpaint_crop_align()
+		work_init, processed_mask, ctx_stitch, crop_box, ctx_stitch_active = engine_prepare_mask_and_fill(&init_px,
+			&raw_mask, &req, stride, base_seed) or {
 			e.errors_total++
 			return err
 		}
@@ -1206,11 +1201,11 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 				e.errors_total++
 				return error('image edit: inpaint_full_res and tiled_upscale cannot be combined')
 			}
-			stride := arch.inpaint_crop_align()
-			crop_box = compute_inpaint_crop_box_aligned(&processed_mask,
-				req.inpaint_full_res_padding, init_px.width, init_px.height, stride) or {
-				e.errors_total++
-				return err
+			if !ctx_stitch_active {
+				crop_box = compute_inpaint_crop_box_aligned(&processed_mask, req.inpaint_full_res_padding, init_px.width, init_px.height, stride) or {
+					e.errors_total++
+					return err
+				}
 			}
 			if crop_box.w < init_px.width || crop_box.h < init_px.height {
 				work_init = crop_pixels(&work_init, crop_box) or {
@@ -1327,9 +1322,10 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 			}
 			if full_res_active {
 				paste_mask := if req.inpaint_fill == .original { binarize_mask_for_paste(&processed_mask) } else { processed_mask }
-				work_px = paste_feathered_crop(&init_px, &work_px, &paste_mask, crop_box) or {
-					e.errors_total++
-					return err
+				work_px = if ctx_stitch_active {
+					stitch_context_crop(&init_px, &work_px, &ctx_stitch) or { e.errors_total++; return err }
+				} else {
+					paste_feathered_crop(&init_px, &work_px, &paste_mask, crop_box) or { e.errors_total++; return err }
 				}
 			}
 			img = encode_image(work_px.pixels, work_px.width, work_px.height,

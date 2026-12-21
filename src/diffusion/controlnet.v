@@ -84,6 +84,100 @@ pub fn validate_controlnet_unit(unit ControlNetUnit, arch DiffusionArch) ! {
 	}
 }
 
+// controlnet_timestep_envelope evaluates the per-step schedule envelope in [0.0, 1.0]
+// for unit at normalized denoising step step_frac.
+fn controlnet_timestep_envelope(unit ControlNetUnit, step_frac f32) f32 {
+	if !is_finite_f32(step_frac) || !is_finite_f32(unit.guidance_start)
+		|| !is_finite_f32(unit.guidance_end) {
+		return 0.0
+	}
+	if step_frac < unit.guidance_start || step_frac > unit.guidance_end {
+		return 0.0
+	}
+	span := unit.guidance_end - unit.guidance_start
+	rin := if is_finite_f32(unit.ramp_in) && unit.ramp_in > 0.0 { unit.ramp_in } else { f32(0.0) }
+	rout := if is_finite_f32(unit.ramp_out) && unit.ramp_out > 0.0 {
+		unit.ramp_out
+	} else {
+		f32(0.0)
+	}
+	return match unit.timestep_curve {
+		.step {
+			f32(1.0)
+		}
+		.cosine_taper {
+			if span <= 0.0 {
+				f32(1.0)
+			} else if rin <= 0.0 && rout <= 0.0 {
+				u := (step_frac - unit.guidance_start) / span
+				v := f32(0.5 * (1.0 + math.cos(math.pi * f64(u))))
+				clamp_unit_f32(v)
+			} else {
+				t_in := if rin > 0.0 && step_frac < unit.guidance_start + rin {
+					f32(0.5 * (1.0 - math.cos(math.pi * f64((step_frac - unit.guidance_start) / rin))))
+				} else {
+					f32(1.0)
+				}
+				t_out := if rout > 0.0 && step_frac > unit.guidance_end - rout {
+					f32(0.5 * (1.0 - math.cos(math.pi * f64((unit.guidance_end - step_frac) / rout))))
+				} else {
+					f32(1.0)
+				}
+				clamp_unit_f32(if t_in < t_out { t_in } else { t_out })
+			}
+		}
+		.piecewise_linear {
+			if span <= 0.0 {
+				f32(1.0)
+			} else if rin <= 0.0 && rout <= 0.0 {
+				clamp_unit_f32(f32(1.0) - (step_frac - unit.guidance_start) / span)
+			} else {
+				t_in := if rin > 0.0 && step_frac < unit.guidance_start + rin {
+					(step_frac - unit.guidance_start) / rin
+				} else {
+					f32(1.0)
+				}
+				t_out := if rout > 0.0 && step_frac > unit.guidance_end - rout {
+					(unit.guidance_end - step_frac) / rout
+				} else {
+					f32(1.0)
+				}
+				clamp_unit_f32(if t_in < t_out { t_in } else { t_out })
+			}
+		}
+		.early_structure {
+			if step_frac <= f32(0.45) {
+				f32(1.0)
+			} else if step_frac >= f32(0.75) {
+				f32(0.0)
+			} else {
+				clamp_unit_f32((f32(0.75) - step_frac) / f32(0.30))
+			}
+		}
+		.mid_detail {
+			if step_frac <= f32(0.0) || step_frac >= f32(0.90) {
+				f32(0.0)
+			} else if step_frac < f32(0.25) {
+				clamp_unit_f32(step_frac / f32(0.25))
+			} else if step_frac <= f32(0.65) {
+				f32(1.0)
+			} else {
+				clamp_unit_f32((f32(0.90) - step_frac) / f32(0.25))
+			}
+		}
+	}
+}
+
+fn clamp_unit_f32(v f32) f32 {
+	if !is_finite_f32(v) || v < 0.0 {
+		return 0.0
+	}
+	if v > 1.0 {
+		return 1.0
+	}
+	return v
+}
+
 // controlnet_effective_weight computes the effective residual scale for a ControlNet
 // unit at normalized denoising step step_frac and transformer/UNet block index.
 pub fn controlnet_effective_weight(unit ControlNetUnit, step_frac f32, block_index int, total_blocks int) f32 {
@@ -91,7 +185,8 @@ pub fn controlnet_effective_weight(unit ControlNetUnit, step_frac f32, block_ind
 		|| unit.weight <= 0.0 {
 		return 0.0
 	}
-	if step_frac < unit.guidance_start || step_frac > unit.guidance_end {
+	env := controlnet_timestep_envelope(unit, step_frac)
+	if env <= 0.0 {
 		return 0.0
 	}
 	mut depth := f32(0.5)
@@ -105,7 +200,7 @@ pub fn controlnet_effective_weight(unit ControlNetUnit, step_frac f32, block_ind
 			raw_d
 		}
 	}
-	return match unit.control_mode {
+	base := match unit.control_mode {
 		.balanced {
 			unit.weight
 		}
@@ -118,15 +213,45 @@ pub fn controlnet_effective_weight(unit ControlNetUnit, step_frac f32, block_ind
 			unit.weight * (f32(0.25) + f32(0.75) * depth)
 		}
 	}
+	return base * env
+}
+
+// resolve_multi_branch_weights computes effective weights across active ControlNet
+// branches and softly normalizes them when their sum exceeds the conflict budget.
+fn resolve_multi_branch_weights(units []ControlNetUnit, step_frac f32, block_index int, total_blocks int, budget f32) []f32 {
+	mut weights := []f32{len: units.len}
+	mut total := f32(0.0)
+	for i, u in units {
+		w := controlnet_effective_weight(u, step_frac, block_index, total_blocks)
+		weights[i] = w
+		total += w
+	}
+	eff_budget := if is_finite_f32(budget) && budget > 0.0 { budget } else { f32(1.25) }
+	if total > eff_budget && total > 0.0 {
+		scale := eff_budget / total
+		for i := 0; i < weights.len; i++ {
+			weights[i] *= scale
+		}
+	}
+	return weights
 }
 
 // schedule_controlnets_for_step resolves scheduling descriptors for all units at
 // a given denoising step fraction and block index.
 pub fn schedule_controlnets_for_step(units []ControlNetUnit, arch DiffusionArch, step_frac f32, block_index int, total_blocks int) []ControlNetSchedule {
 	kind := compatible_controlnet_kind(arch)
+	resolved := if units.len >= 2 {
+		resolve_multi_branch_weights(units, step_frac, block_index, total_blocks, 0.0)
+	} else {
+		[]f32{}
+	}
 	mut out := []ControlNetSchedule{cap: units.len}
-	for u in units {
-		eff := controlnet_effective_weight(u, step_frac, block_index, total_blocks)
+	for i, u in units {
+		eff := if units.len >= 2 {
+			resolved[i]
+		} else {
+			controlnet_effective_weight(u, step_frac, block_index, total_blocks)
+		}
 		out << ControlNetSchedule{
 			model:            u.model
 			kind:             kind

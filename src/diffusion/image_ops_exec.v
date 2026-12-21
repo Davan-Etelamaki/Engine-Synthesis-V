@@ -1259,6 +1259,10 @@ pub fn execute_image_ops_batch(req ImageOpBatchRequest) ImageOpBatchResult {
 			cur_rgba = exec_draw_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
 				return op_err(idx, item.op, err.msg())
 			}
+		} else if op_name.starts_with('comp.') {
+			cur_rgba = dispatch_compositing_op(op_name, item, cur_rgba, mask, cur_w, cur_h) or {
+				return op_err(idx, item.op, err.msg())
+			}
 		} else if op_name == 'xform.crop' {
 			new_rgba, new_sel, nw, nh := crop_rgba_and_sel(cur_rgba, cur_sel, cur_w, cur_h, item.params) or {
 				return op_err(idx, item.op, err.msg())

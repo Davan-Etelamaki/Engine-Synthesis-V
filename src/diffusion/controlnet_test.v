@@ -264,3 +264,133 @@ fn test_controlnet_arch_rejects_sd15_on_qwen21_and_sdxl() {
 		assert sdxl_err.contains('mismatch')
 	}
 }
+
+// Scope: Multi-branch ControlNet timestep envelope curves and conflict-budget normalization.
+// Targets: controlnet_timestep_envelope, controlnet_effective_weight, resolve_multi_branch_weights.
+// Invariants: .step matches legacy constant weight, curves hit expected endpoints/monotonicity/zeros, sum <= budget.
+fn test_controlnet_timestep_curves_and_budget() {
+	// Default .step is 100% backward-compatible inside window and 0 outside.
+	u_step := ControlNetUnit{
+		model:          'step_cn'
+		image_b64:      'AA'
+		weight:         0.8
+		guidance_start: 0.2
+		guidance_end:   0.8
+		timestep_curve: .step
+	}
+	assert controlnet_timestep_envelope(u_step, 0.19) == 0.0
+	assert controlnet_timestep_envelope(u_step, 0.20) == 1.0
+	assert controlnet_timestep_envelope(u_step, 0.50) == 1.0
+	assert controlnet_timestep_envelope(u_step, 0.80) == 1.0
+	assert controlnet_timestep_envelope(u_step, 0.81) == 0.0
+	assert math.abs(controlnet_effective_weight(u_step, 0.5, 0, 8) - 0.8) < 1e-6
+
+	// Cosine taper without explicit ramps tapers smoothly from 1.0 to 0.0.
+	u_cos := ControlNetUnit{
+		model:          'cos_cn'
+		image_b64:      'AA'
+		weight:         1.0
+		guidance_start: 0.0
+		guidance_end:   1.0
+		timestep_curve: .cosine_taper
+	}
+	assert math.abs(controlnet_timestep_envelope(u_cos, 0.0) - 1.0) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(u_cos, 0.5) - 0.5) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(u_cos, 1.0) - 0.0) < 1e-6
+	assert controlnet_timestep_envelope(u_cos, 0.25) > controlnet_timestep_envelope(u_cos, 0.75)
+
+	// Cosine taper with ramp_in / ramp_out.
+	u_cos_r := ControlNetUnit{
+		model:          'cos_r_cn'
+		image_b64:      'AA'
+		weight:         1.0
+		guidance_start: 0.0
+		guidance_end:   1.0
+		timestep_curve: .cosine_taper
+		ramp_in:        0.2
+		ramp_out:       0.2
+	}
+	assert math.abs(controlnet_timestep_envelope(u_cos_r, 0.0)) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(u_cos_r, 0.5) - 1.0) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(u_cos_r, 1.0)) < 1e-6
+
+	// Piecewise linear with ramp_in / ramp_out.
+	u_lin := ControlNetUnit{
+		model:          'lin_cn'
+		image_b64:      'AA'
+		weight:         1.0
+		guidance_start: 0.0
+		guidance_end:   1.0
+		timestep_curve: .piecewise_linear
+		ramp_in:        0.2
+		ramp_out:       0.2
+	}
+	assert math.abs(controlnet_timestep_envelope(u_lin, 0.1) - 0.5) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(u_lin, 0.5) - 1.0) < 1e-6
+	assert math.abs(controlnet_timestep_envelope(u_lin, 0.9) - 0.5) < 1e-6
+
+	// Early structure: strong 0..0.45, decays monotonically to 0 by 0.75.
+	u_early := ControlNetUnit{
+		model:          'early_cn'
+		image_b64:      'AA'
+		weight:         1.0
+		guidance_start: 0.0
+		guidance_end:   1.0
+		timestep_curve: .early_structure
+	}
+	assert controlnet_timestep_envelope(u_early, 0.0) == 1.0
+	assert controlnet_timestep_envelope(u_early, 0.45) == 1.0
+	assert math.abs(controlnet_timestep_envelope(u_early, 0.60) - 0.5) < 1e-5
+	assert controlnet_timestep_envelope(u_early, 0.75) == 0.0
+	assert controlnet_timestep_envelope(u_early, 0.95) == 0.0
+
+	// Mid detail: ramps up to 0.25, peaks 0.25..0.65, fades by 0.90.
+	u_mid := ControlNetUnit{
+		model:          'mid_cn'
+		image_b64:      'AA'
+		weight:         1.0
+		guidance_start: 0.0
+		guidance_end:   1.0
+		timestep_curve: .mid_detail
+	}
+	assert controlnet_timestep_envelope(u_mid, 0.0) == 0.0
+	assert math.abs(controlnet_timestep_envelope(u_mid, 0.125) - 0.5) < 1e-5
+	assert controlnet_timestep_envelope(u_mid, 0.45) == 1.0
+	assert controlnet_timestep_envelope(u_mid, 0.65) == 1.0
+	assert math.abs(controlnet_timestep_envelope(u_mid, 0.775) - 0.5) < 1e-5
+	assert controlnet_timestep_envelope(u_mid, 0.90) == 0.0
+
+	// Multi-branch conflict budget normalization (default 1.25 when budget <= 0).
+	branches := [
+		ControlNetUnit{
+			model:     'b1'
+			image_b64: 'AA'
+			weight:    1.0
+		},
+		ControlNetUnit{
+			model:     'b2'
+			image_b64: 'AA'
+			weight:    1.0
+		},
+	]
+	norm := resolve_multi_branch_weights(branches, 0.5, 4, 8, 0.0)
+	assert norm.len == 2
+	assert math.abs((norm[0] + norm[1]) - 1.25) < 1e-5
+	assert math.abs(norm[0] - 0.625) < 1e-5
+
+	// Under budget leaves weights untouched.
+	under := resolve_multi_branch_weights([
+		ControlNetUnit{
+			model:     'b1'
+			image_b64: 'AA'
+			weight:    0.4
+		},
+		ControlNetUnit{
+			model:     'b2'
+			image_b64: 'AA'
+			weight:    0.5
+		},
+	], 0.5, 4, 8, 1.25)
+	assert math.abs(under[0] - 0.4) < 1e-6
+	assert math.abs(under[1] - 0.5) < 1e-6
+}
