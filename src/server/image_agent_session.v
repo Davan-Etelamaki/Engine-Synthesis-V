@@ -312,6 +312,80 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 }
 
 const image_agent_max_kept_vision_frames = 2
+const image_agent_grounding_every_edits = 3
+const image_agent_grounding_every_turns = 5
+
+fn resolve_agent_grounding_thresholds(s &ImageAgentSession) (int, int) {
+	edits_thr := if s.grounding_every_edits > 0 {
+		s.grounding_every_edits
+	} else {
+		image_agent_grounding_every_edits
+	}
+	turns_thr := if s.grounding_every_turns > 0 {
+		s.grounding_every_turns
+	} else {
+		image_agent_grounding_every_turns
+	}
+	return edits_thr, turns_thr
+}
+
+fn agent_grounding_required(s &ImageAgentSession) bool {
+	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
+	return s.edits_since_inspect >= edits_thr || s.turns_since_inspect >= turns_thr
+}
+
+fn agent_grounding_block_outcome(s &ImageAgentSession) ImageAgentToolOutcome {
+	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
+	msg := 'Grounding checkpoint: call inspect_result to compare the current output against the original reference and user goal before another edit'
+	return ImageAgentToolOutcome{
+		ok:          false
+		error_code:  'grounding_required'
+		result_json: '{"ok":false,"error_code":"grounding_required","edits_since_inspect":${s.edits_since_inspect},"turns_since_inspect":${s.turns_since_inspect},"grounding_every_edits":${edits_thr},"grounding_every_turns":${turns_thr},"next_action":"inspect_result","message":${jstr(msg)}}'
+		summary:     msg
+	}
+}
+
+fn latest_agent_user_goal_locked(s &ImageAgentSession) string {
+	for i := s.messages.len - 1; i >= 0; i-- {
+		m := s.messages[i]
+		if m.role == 'user' && m.images.len == 0 {
+			txt := m.content.trim_space()
+			if txt.len > 0 {
+				return if txt.len > 200 { txt[..200] } else { txt }
+			}
+		} else if m.role == 'user' && m.images.len > 0 {
+			txt := m.content.trim_space()
+			if txt.len > 0 && !txt.starts_with('Visual preview')
+				&& !txt.starts_with('Grounding check') {
+				return if txt.len > 200 { txt[..200] } else { txt }
+			}
+		}
+	}
+	return ''
+}
+
+fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentToolOutcome) ([]ImageAgentAttachment, string) {
+	goal := latest_agent_user_goal_locked(s)
+	mut out := []ImageAgentAttachment{}
+	if outcome.preview_ref_thumb_b64.len > 0 {
+		out << ImageAgentAttachment{
+			b64:   outcome.preview_ref_thumb_b64
+			label: 'Original reference image:'
+		}
+	}
+	if outcome.preview_thumb_b64.len > 0 {
+		out << ImageAgentAttachment{
+			b64:   outcome.preview_thumb_b64
+			label: 'Current output (${outcome.preview_layer_id}):'
+		}
+	}
+	lead := if goal.len > 0 {
+		'Grounding check — compare the original reference and current output against the user goal: ${goal}'
+	} else {
+		'Grounding check — compare the original reference and current output:'
+	}
+	return out, lead
+}
 
 fn build_agent_upstream_request_json(model string, reasoning_effort string, s &ImageAgentSession) string {
 	// Keep only the most recent inline image frames across the conversation so multi-turn
@@ -827,6 +901,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			role:    'user'
 			content: user_reply.trim_space()
 		}
+		sess.turns_since_inspect = 0
 		sess.pending_question = ''
 		sess.pending_options = []string{}
 	} else if instruction.trim_space().len > 0 {
@@ -842,10 +917,21 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			content: instruction.trim_space()
 			images:  turn1_imgs
 		}
+		sess.turns_since_inspect = 0
 	} else if sess.messages.len == 0 {
 		sess.mu.unlock()
 		_ = write_agent_sse_event(mut conn, 'error', '{"code":"missing_instruction","message":"instruction or user_reply is required"}')
 		return
+	}
+	if gv := m['grounding_every_edits'] {
+		if gv.int() > 0 {
+			sess.grounding_every_edits = gv.int()
+		}
+	}
+	if gv := m['grounding_every_turns'] {
+		if gv.int() > 0 {
+			sess.grounding_every_turns = gv.int()
+		}
 	}
 	trim_agent_messages_locked(mut sess)
 	sess.diffusion_calls = 0
@@ -911,6 +997,8 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		}
 		sess.mu.unlock()
 		mut batch_visuals := []ImageAgentAttachment{}
+		mut batch_lead_override := ''
+		mut turn_called_inspect := false
 		for tc_idx, tc in turn_res.tool_calls {
 			if is_tcp_peer_closed(conn) || get_image_interrupt_epoch() != entry_epoch {
 				sess.mu.@lock()
@@ -941,9 +1029,20 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				}
 			} else if outcome.preview_thumb_b64.len > 0 {
 				thumb_b64 = outcome.preview_thumb_b64
-				batch_visuals << ImageAgentAttachment{
-					b64:   outcome.preview_thumb_b64
-					label: 'Visual preview of latest tool output (${outcome.preview_layer_id}, ${tc.name}, ${outcome.preview_dims}):'
+				if tc.name == 'inspect_result' && outcome.ok {
+					turn_called_inspect = true
+					sess.mu.@lock()
+					insp_imgs, insp_lead := build_inspect_visual_attachments(sess, outcome)
+					sess.mu.unlock()
+					for img in insp_imgs {
+						batch_visuals << img
+					}
+					batch_lead_override = insp_lead
+				} else {
+					batch_visuals << ImageAgentAttachment{
+						b64:   outcome.preview_thumb_b64
+						label: 'Visual preview of latest tool output (${outcome.preview_layer_id}, ${tc.name}, ${outcome.preview_dims}):'
+					}
 				}
 			}
 			if outcome.ui_action_json.len > 0 {
@@ -982,6 +1081,11 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			}
 			sess.mu.unlock()
 		}
+		if !turn_called_inspect {
+			sess.mu.@lock()
+			sess.turns_since_inspect++
+			sess.mu.unlock()
+		}
 		if batch_visuals.len > 0 {
 			// Append visual preview only AFTER all role:"tool" replies for this turn so
 			// OpenAI tool_calls -> tool pairing remains strictly valid.
@@ -991,7 +1095,13 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				0
 			}
 			kept_visuals := batch_visuals[v_start..].clone()
-			lead_label := if kept_visuals.len == 1 { kept_visuals[0].label } else { 'Visual previews of latest tool outputs:' }
+			lead_label := if batch_lead_override.len > 0 {
+				batch_lead_override
+			} else if kept_visuals.len == 1 {
+				kept_visuals[0].label
+			} else {
+				'Visual previews of latest tool outputs:'
+			}
 			sess.mu.@lock()
 			sess.messages << ImageAgentMessage{
 				role:    'user'

@@ -81,10 +81,14 @@ mut:
 	staged            []ImageAgentStagedLayer
 	staged_seq        int
 	staged_bytes      i64
-	turns_used        int
-	diffusion_calls   int
-	pending_question  string
-	pending_options   []string
+	turns_used            int
+	diffusion_calls       int
+	edits_since_inspect   int
+	turns_since_inspect   int
+	grounding_every_edits int
+	grounding_every_turns int
+	pending_question      string
+	pending_options       []string
 }
 
 @[heap]
@@ -403,19 +407,20 @@ fn (mut s ImageAgentSession) stage_layer(label string, kind string, rgba []u8, w
 }
 
 struct ImageAgentToolOutcome {
-	ok               bool
-	result_json      string
-	staged_layer     ?ImageAgentStagedLayer
-	preview_thumb_b64 string
-	preview_layer_id string
-	preview_dims     string
-	ui_action_json   string
-	error_code       string
-	summary          string
-	pause_for_user   bool
-	ask_question     string
-	ask_options      []string
-	allow_free_text  bool = true
+	ok                    bool
+	result_json           string
+	staged_layer          ?ImageAgentStagedLayer
+	preview_thumb_b64     string
+	preview_layer_id      string
+	preview_dims          string
+	preview_ref_thumb_b64 string
+	ui_action_json        string
+	error_code            string
+	summary               string
+	pause_for_user        bool
+	ask_question          string
+	ask_options           []string
+	allow_free_text       bool = true
 }
 
 fn canonical_agent_op_names(sel_only bool) []string {
@@ -698,6 +703,10 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 			} else if s.staged.len > 0 {
 				found = s.staged[s.staged.len - 1]
 			}
+			if found != none || (target_id.len == 0 && base_w > 0 && base_h > 0) {
+				s.edits_since_inspect = 0
+				s.turns_since_inspect = 0
+			}
 			s.mu.unlock()
 			if st := found {
 				diff_fields := format_staged_diff_fields_json(st, base_w, base_h)
@@ -707,13 +716,20 @@ fn execute_agent_tool_call(mut s ImageAgentSession, tool_name string, args_json 
 				} else {
 					st.diff_base_status
 				}
+				ref_thumb := if base_thumb.len > 0 && st.thumb_b64.len > 0
+					&& base_thumb != st.thumb_b64 {
+					base_thumb
+				} else {
+					''
+				}
 				return ImageAgentToolOutcome{
-					ok:                true
-					result_json:       res
-					preview_thumb_b64: st.thumb_b64
-					preview_layer_id:  st.layer_id
-					preview_dims:      '${st.width}x${st.height}'
-					summary:           'Inspected ${st.layer_id} (${sum_diff})'
+					ok:                    true
+					result_json:           res
+					preview_thumb_b64:     st.thumb_b64
+					preview_layer_id:      st.layer_id
+					preview_dims:          '${st.width}x${st.height}'
+					preview_ref_thumb_b64: ref_thumb
+					summary:               'Inspected ${st.layer_id} (${sum_diff})'
 				}
 			}
 			if target_id.len == 0 && base_w > 0 && base_h > 0 {
@@ -1062,6 +1078,11 @@ fn resolve_agent_edit_dims(w int, h int, arch_name string) (int, int) {
 
 fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.Any, entry_epoch i64) ImageAgentToolOutcome {
 	s.mu.@lock()
+	if agent_grounding_required(s) {
+		blocked := agent_grounding_block_outcome(s)
+		s.mu.unlock()
+		return blocked
+	}
 	img_b64, _, w, h, parent_id := s.current_working_image()
 	active_model := s.active_model
 	chosen_mask := if s.selection_b64.len > 0 { s.selection_b64 } else { s.mask_b64 }
@@ -1204,6 +1225,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	s.mu.@lock()
 	s.diffusion_calls++
+	s.edits_since_inspect++
 	diff_calls_used := s.diffusion_calls
 	s.mu.unlock()
 	dec := diffusion.decode_image(res.images[0].data) or {

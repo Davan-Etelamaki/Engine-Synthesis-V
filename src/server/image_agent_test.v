@@ -890,3 +890,81 @@ fn test_agent_inspect_result_diff_status_and_no_negative_sentinel() {
 	assert (m3['dims_b'] or { json2.Any('') }).str() == '8x8'
 	assert (m3['mean_abs_diff_vs_base'] or { json2.Any('') }) is json2.Null
 }
+
+fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
+	mut s := ImageAgentSession{
+		session_id:  'sess_ground_1'
+		base_width:  8
+		base_height: 8
+	}
+	img_b64 := make_agent_test_png_b64(8, 8, 80, 90, 100)
+	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
+	s.base_image_b64 = img_b64
+	s.base_rgba = to_rgba_u8(px) or { panic(err) }
+	s.base_thumb_b64 = make_thumb_b64(s.base_rgba, 8, 8)
+	s.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'Keep the subject face intact while warming the background'
+	}
+
+	// Below default thresholds (edits < 3, turns < 5): grounding is not required.
+	assert !agent_grounding_required(&s)
+	s.edits_since_inspect = image_agent_grounding_every_edits - 1
+	s.turns_since_inspect = image_agent_grounding_every_turns - 1
+	assert !agent_grounding_required(&s)
+
+	// Hit edits_since_inspect == 3 -> run_diffusion_edit soft-blocks with grounding_required.
+	s.edits_since_inspect = image_agent_grounding_every_edits
+	s.turns_since_inspect = 0
+	assert agent_grounding_required(&s)
+	b_edits := execute_agent_tool_call(mut s, 'run_diffusion_edit', '{"prompt":"warm sunset"}',
+		get_image_interrupt_epoch())
+	assert !b_edits.ok
+	assert b_edits.error_code == 'grounding_required'
+	assert b_edits.summary.contains('inspect_result')
+	be_map := decode_json_object(b_edits.result_json) or { panic(err) }
+	assert (be_map['error_code'] or { json2.Any('') }).str() == 'grounding_required'
+	assert (be_map['next_action'] or { json2.Any('') }).str() == 'inspect_result'
+	assert (be_map['edits_since_inspect'] or { json2.Any(0) }).int() == 3
+
+	// Hit turns_since_inspect == 5 -> run_diffusion_edit soft-blocks with grounding_required.
+	s.edits_since_inspect = 0
+	s.turns_since_inspect = image_agent_grounding_every_turns
+	assert agent_grounding_required(&s)
+	b_turns := execute_agent_tool_call(mut s, 'run_diffusion_edit', '{"prompt":"warm sunset"}',
+		get_image_interrupt_epoch())
+	assert !b_turns.ok
+	assert b_turns.error_code == 'grounding_required'
+	bt_map := decode_json_object(b_turns.result_json) or { panic(err) }
+	assert (bt_map['error_code'] or { json2.Any('') }).str() == 'grounding_required'
+	assert (bt_map['turns_since_inspect'] or { json2.Any(0) }).int() == 5
+
+	// Stage a distinct layer (S1) and call inspect_result: resets both counters and attaches
+	// both the original reference thumbnail and the current output thumbnail.
+	s.edits_since_inspect = 3
+	s.turns_since_inspect = 5
+	o1 := execute_agent_tool_call(mut s, 'run_deterministic_ops',
+		'{"label":"Warm1","ops":[{"op":"tone.hsl","lightness":0.15}]}', get_image_interrupt_epoch())
+	assert o1.ok
+	insp := execute_agent_tool_call(mut s, 'inspect_result', '{"layer_id":"S1"}',
+		get_image_interrupt_epoch())
+	assert insp.ok
+	assert s.edits_since_inspect == 0
+	assert s.turns_since_inspect == 0
+	assert insp.preview_ref_thumb_b64 == s.base_thumb_b64
+	assert insp.preview_thumb_b64.len > 0
+	assert insp.preview_ref_thumb_b64 != insp.preview_thumb_b64
+	imgs, lead := build_inspect_visual_attachments(&s, insp)
+	assert imgs.len == 2
+	assert imgs[0].label == 'Original reference image:'
+	assert imgs[0].b64 == s.base_thumb_b64
+	assert imgs[1].label == 'Current output (S1):'
+	assert imgs[1].b64 == insp.preview_thumb_b64
+	assert lead.contains('Keep the subject face intact')
+	assert !agent_grounding_required(&s)
+
+	// Optional per-session threshold override.
+	s.grounding_every_edits = 1
+	s.edits_since_inspect = 1
+	assert agent_grounding_required(&s)
+}
