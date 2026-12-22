@@ -50,9 +50,7 @@ fn w222c_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave222c_gr_mix_int4_320cta_rows4_8_and_graph_replays() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -359,9 +357,7 @@ fn w233c_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave233c_gr_mix_int4_red_global_add_rows4_8_and_graph_replays() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

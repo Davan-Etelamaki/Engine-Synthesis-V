@@ -77,9 +77,7 @@ fn q4ops_w95_f16_to_f32(h u16) f32 {
 // =============================================================================
 
 fn test_gpu_gr_mix_batch_fast_parity_and_reset() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -248,9 +246,7 @@ fn test_gpu_gr_mix_batch_fast_parity_and_reset() {
 }
 
 fn test_gpu_gr_mix_batch_fast_rows4_8_16_determinism_and_parity() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	hidden_dim := 2560
 	hc_mult := 4
 	lowrank := 320
@@ -398,9 +394,7 @@ fn test_gpu_gr_mix_batch_fast_rows4_8_16_determinism_and_parity() {
 }
 
 fn test_gpu_gr_mix_int4_fwht_batch_fast_parity_and_determinism() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	hidden_dim := 2560
 	hc_mult := 4
 	lowrank := 320
@@ -681,9 +675,7 @@ fn test_gpu_gr_mix_int4_fwht_batch_fast_parity_and_determinism() {
 // 5x determinism, and CUDA-graph capture+replay bit-exactness.
 
 fn test_gpu_wave188_gr_mix_int4_r1_dp4a_bit_exact_proof() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -957,9 +949,7 @@ fn q4ops_fc_alloc_zero(bytes u64, stream Stream) voidptr {
 // =============================================================================
 
 fn test_gpu_fc_loopcd_spec_penalties_and_ephemeral_patch() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { stream_destroy(stream) }

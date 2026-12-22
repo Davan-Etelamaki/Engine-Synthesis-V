@@ -54,7 +54,10 @@ fn (mut h Handler) handle_runtime_multimodal(req http.Request) http.Response {
 	mut raw_text := '<|vision_start|><|image_pad|><|vision_end|>describe image'
 	mut req_id := u64(1)
 	mut run_gpu_pack := false
-	if m := decode_json_object(req.data) {
+	if req.method == .post && req.data.trim_space().len > 0 {
+		m := decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 		if tv := m['text'] {
 			raw_text = tv.str()
 		}
@@ -114,7 +117,10 @@ fn (mut h Handler) handle_runtime_tokenizer(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
 	mut text := 'hello world'
-	if m := decode_json_object(req.data) {
+	if req.method == .post && req.data.trim_space().len > 0 {
+		m := decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 		if tv := m['text'] {
 			text = tv.str()
 		}
@@ -152,7 +158,10 @@ fn (mut h Handler) handle_runtime_cognition(req http.Request) http.Response {
 	mut prompt_text := 'Summarize in JSON'
 	mut schema_json := '{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}'
 	mut regex_pat := '^[a-z0-9_]+$'
-	if m := decode_json_object(req.data) {
+	if req.method == .post && req.data.trim_space().len > 0 {
+		m := decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 		if pv := m['prompt'] {
 			prompt_text = pv.str()
 		}
@@ -283,7 +292,10 @@ fn (mut h Handler) handle_runtime_parser_splade(req http.Request) http.Response 
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
 	mut sample_text := '  hello <tool> world  '
-	if m := decode_json_object(req.data) {
+	if req.method == .post && req.data.trim_space().len > 0 {
+		m := decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 		if tv := m['text'] {
 			sample_text = tv.str()
 		}
@@ -346,7 +358,10 @@ fn (mut h Handler) handle_runtime_kv(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
 	mut session_id := 'default-session'
-	if m := decode_json_object(req.data) {
+	if req.method == .post && req.data.trim_space().len > 0 {
+		m := decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 		if sv := m['session_id'] {
 			session_id = sv.str()
 		}
@@ -411,6 +426,11 @@ fn (mut h Handler) handle_runtime_kv(req http.Request) http.Response {
 fn (mut h Handler) handle_runtime_storage(req http.Request) http.Response {
 	if req.method != .post && req.method != .get {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
+	}
+	if req.method == .post && req.data.trim_space().len > 0 {
+		_ = decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 	}
 	tmp_root := config.create_private_temp_dir('esv_runtime_storage') or {
 		return err_resp(.internal_server_error, 'failed to create private temp dir: ${err}', 'runtime_dir_error')

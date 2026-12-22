@@ -135,5 +135,5 @@ fn test_tekken_encode_plain() {
 	// Special token text '<s>' must NOT map to special ID 1 in encode_plain; it encodes as plain bytes.
 	got := tok.encode_plain('<s>')
 	assert u32(1) !in got
-	assert got.len > 0
+	assert got == [u32(13), u32(14), u32(15)]
 }

@@ -238,9 +238,7 @@ fn nc_lc_build_model_pos(max_slots int, max_pos int, mut allocs []voidptr) !Qwen
 }
 
 fn test_nemochonk_mtp_prefill_to_decode_and_skipped_draft_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model(2, mut allocs) or { panic(err) }
 	defer {
@@ -326,9 +324,7 @@ fn test_nemochonk_mtp_prefill_to_decode_and_skipped_draft_gpu() {
 }
 
 fn test_nemochonk_mtp_verify_commit_and_hole_guard_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model(2, mut allocs) or { panic(err) }
 	defer {
@@ -417,9 +413,7 @@ fn test_nemochonk_mtp_verify_commit_and_hole_guard_gpu() {
 }
 
 fn test_nemochonk_mtp_large_verify_partial_replay_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model(2, mut allocs) or { panic(err) }
 	defer {
@@ -514,9 +508,7 @@ fn test_nemochonk_mtp_large_verify_partial_replay_gpu() {
 }
 
 fn test_nemochonk_mtp_large_verify_full_accept_replay_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model(2, mut allocs) or { panic(err) }
 	defer {
@@ -606,9 +598,7 @@ fn test_nemochonk_mtp_large_verify_full_accept_replay_gpu() {
 }
 
 fn test_nemochonk_meta_cap_min_8_and_verify_buckets_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model(2, mut allocs) or { panic(err) }
 	defer {
@@ -681,9 +671,7 @@ fn test_nemochonk_meta_cap_min_8_and_verify_buckets_gpu() {
 }
 
 fn test_nemochonk_mtp_prefill_to_verify_and_full_accept_bitexact_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model(2, mut allocs) or { panic(err) }
 	defer {
@@ -862,9 +850,7 @@ fn test_nemochonk_mtp_prefill_to_verify_and_full_accept_bitexact_gpu() {
 }
 
 fn test_nemochonk_mtp_bsz2_decode_and_vision_verify_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model(2, mut allocs) or { panic(err) }
 	defer {
@@ -984,9 +970,7 @@ fn test_nemochonk_mtp_bsz2_decode_and_vision_verify_gpu() {
 }
 
 fn test_nemochonk_max_slots_lt_stride_verify_graph_proj_keep_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	// Case (i): max_slots=6 < stride=16 (and < nc_proj_keep_max_stride=64) must execute
 	// via verify_graph + proj_keep with zero OOB on metadata/logits/staging buffers.
@@ -1124,9 +1108,7 @@ fn test_nemochonk_commit_fallback_path_missing_hidden_loud_error() {
 }
 
 fn test_nemochonk_mtp_shortlist_and_fp8_ffi_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	_ = cuda.supports_fp8_tc()
 	sp := cuda.new_stream_pair()
 	defer {
@@ -1225,9 +1207,7 @@ fn test_nemochonk_sink_ring_treewy_coprune_invariants() {
 }
 
 fn test_nemochonk_batch3_gate9_ffi_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	sp := cuda.new_stream_pair()
 	defer {
 		mut s := sp
@@ -1309,9 +1289,7 @@ fn test_nemochonk_batch3_gate9_ffi_gpu() {
 }
 
 fn test_nemochonk_mtp_skip_after_verify_commit_flushes_pending_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model(2, mut allocs) or { panic(err) }
 	defer {
@@ -1386,9 +1364,7 @@ fn test_nemochonk_mtp_skip_after_verify_commit_flushes_pending_gpu() {
 }
 
 fn test_nemochonk_verify_graph_16_grow_32_prefill_128_replay_16_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	mut mdl := nc_lc_build_model_pos(6, 256, mut allocs) or { panic(err) }
 	mdl.cfg.max_seq_len = 256

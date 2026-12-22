@@ -367,53 +367,42 @@ static void run_case(
         rows, start_pos, kv_len, fx.max_seq_pages,
         num_q_heads, num_kv_heads, head_dim, page_size, sm_scale, ref_deq);
 
-    half* d_q = nullptr;
-    uint8_t* d_k_nvfp4 = nullptr;
-    __nv_fp8_e4m3* d_k_sc = nullptr;
-    half* d_k_mean = nullptr;
-    uint8_t* d_v_nvfp4 = nullptr;
-    __nv_fp8_e4m3* d_v_sc = nullptr;
-    half* d_fp16_buf = nullptr;
-    int32_t* d_fp16_slot = nullptr;
-    int32_t* d_bt = nullptr;
-    int32_t* d_topk = nullptr;
-    half* d_out = nullptr;
+    law33::GuardedBuf<half> d_q(h_q.size());
+    law33::GuardedBuf<uint8_t> d_k_nvfp4(fx.k_nvfp4.size());
+    law33::GuardedBuf<__nv_fp8_e4m3> d_k_sc(fx.k_scales.size());
+    law33::GuardedBuf<half> d_k_mean(fx.k_mean.size());
+    law33::GuardedBuf<uint8_t> d_v_nvfp4(fx.v_nvfp4.size());
+    law33::GuardedBuf<__nv_fp8_e4m3> d_v_sc(fx.v_scales.size());
+    law33::GuardedBuf<int32_t> d_bt(fx.block_table.size());
+    law33::GuardedBuf<half> d_out(h_q.size());
+    law33::GuardedBuf<half> d_fp16_buf(use_open_tail_fp16 ? fx.page_fp16_buf.size() : 1u);
+    law33::GuardedBuf<int32_t> d_fp16_slot(use_open_tail_fp16 ? fx.page_fp16_slot.size() : 1u);
+    law33::GuardedBuf<int32_t> d_topk(!h_topk.empty() ? h_topk.size() : 1u);
 
-    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_k_nvfp4, fx.k_nvfp4.size() * sizeof(uint8_t)));
-    CUDA_CHECK(cudaMalloc(&d_k_sc, fx.k_scales.size() * sizeof(__nv_fp8_e4m3)));
-    CUDA_CHECK(cudaMalloc(&d_k_mean, fx.k_mean.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_v_nvfp4, fx.v_nvfp4.size() * sizeof(uint8_t)));
-    CUDA_CHECK(cudaMalloc(&d_v_sc, fx.v_scales.size() * sizeof(__nv_fp8_e4m3)));
-    CUDA_CHECK(cudaMalloc(&d_bt, fx.block_table.size() * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_out, h_q.size() * sizeof(half)));
-
-    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_k_nvfp4, fx.k_nvfp4.data(), fx.k_nvfp4.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_k_sc, fx.k_scales.data(), fx.k_scales.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_k_mean, fx.k_mean.data(), fx.k_mean.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_v_nvfp4, fx.v_nvfp4.data(), fx.v_nvfp4.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_v_sc, fx.v_scales.data(), fx.v_scales.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_bt, fx.block_table.data(), fx.block_table.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-
+    d_q.upload(h_q);
+    d_k_nvfp4.upload(fx.k_nvfp4);
+    d_k_sc.upload(fx.k_scales);
+    d_k_mean.upload(fx.k_mean);
+    d_v_nvfp4.upload(fx.v_nvfp4);
+    d_v_sc.upload(fx.v_scales);
+    d_bt.upload(fx.block_table);
     if (use_open_tail_fp16) {
-        CUDA_CHECK(cudaMalloc(&d_fp16_buf, fx.page_fp16_buf.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_fp16_slot, fx.page_fp16_slot.size() * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemcpy(d_fp16_buf, fx.page_fp16_buf.data(), fx.page_fp16_buf.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_fp16_slot, fx.page_fp16_slot.data(), fx.page_fp16_slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        d_fp16_buf.upload(fx.page_fp16_buf);
+        d_fp16_slot.upload(fx.page_fp16_slot);
     }
     if (!h_topk.empty()) {
-        CUDA_CHECK(cudaMalloc(&d_topk, h_topk.size() * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemcpy(d_topk, h_topk.data(), h_topk.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        d_topk.upload(h_topk);
     }
 
     auto launch = [&]() {
         int rc = es_nvfp4_paged_prefill_gqa_tc(
-            d_q, d_k_nvfp4, d_k_sc, d_k_mean, d_v_nvfp4, d_v_sc,
-            d_fp16_buf, d_fp16_slot, d_bt, d_out,
+            d_q.ptr(), d_k_nvfp4.ptr(), d_k_sc.ptr(), d_k_mean.ptr(), d_v_nvfp4.ptr(), d_v_sc.ptr(),
+            use_open_tail_fp16 ? d_fp16_buf.ptr() : nullptr,
+            use_open_tail_fp16 ? d_fp16_slot.ptr() : nullptr,
+            d_bt.ptr(), d_out.ptr(),
             rows, start_pos, kv_len, fx.max_seq_pages,
             num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
-            d_topk, topk_k, nullptr);
+            h_topk.empty() ? nullptr : d_topk.ptr(), topk_k, nullptr);
         if (rc != ES_OK) {
             std::fprintf(stderr, "es_nvfp4_paged_prefill_gqa_tc failed: rc=%d\n", rc);
             std::exit(1);
@@ -421,24 +410,18 @@ static void run_case(
     };
 
     // Poison output buffer with FP16 qNaN and verify landed before kernel launch.
-    std::vector<uint16_t> h_poison(h_q.size(), 0x7E12u);
-    std::vector<uint16_t> h_poison_rb(h_q.size(), 0u);
-    CUDA_CHECK(cudaMemcpy(d_out, h_poison.data(), h_poison.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(h_poison_rb.data(), d_out, h_poison_rb.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    if (std::memcmp(h_poison.data(), h_poison_rb.data(), h_poison.size() * sizeof(uint16_t)) != 0) {
-        std::fprintf(stderr, "FATAL: %s NaN poison failed to land\n", label);
-        std::exit(1);
-    }
+    d_out.poison_and_verify();
 
     launch();
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<half> h_out(h_q.size());
-    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    const bool canary_ok = d_out.verify_canaries(label) && d_q.verify_canaries(label);
+    std::vector<half> h_out = d_out.download();
+    bool finite_ok = true;
     for (size_t i = 0; i < h_out.size(); ++i) {
         if (!std::isfinite(f16_to_f32(h_out[i]))) {
             std::fprintf(stderr, "FAIL: %s output retained NaN/Inf at %zu\n", label, i);
-            ++fail_count;
+            finite_ok = false;
             break;
         }
     }
@@ -449,41 +432,29 @@ static void run_case(
     // Sabotage / negative-control RED arm: negate queries and verify output diverges.
     std::vector<half> h_q_sab(h_q.size());
     for (size_t i = 0; i < h_q.size(); ++i) h_q_sab[i] = f32_to_f16(-f16_to_f32(h_q[i]));
-    CUDA_CHECK(cudaMemcpy(d_q, h_q_sab.data(), h_q_sab.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_out, h_poison.data(), h_poison.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    d_q.upload(h_q_sab);
+    d_out.poison_and_verify(1);
     launch();
     CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<half> h_out_sab(h_q.size());
-    CUDA_CHECK(cudaMemcpy(h_out_sab.data(), d_out, h_out_sab.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    const bool sab_canary_ok = d_out.verify_canaries(label);
+    std::vector<half> h_out_sab = d_out.download();
     const bool sab_caught = (std::memcmp(h_out.data(), h_out_sab.data(), h_out.size() * sizeof(half)) != 0);
     if (!sab_caught) {
         std::fprintf(stderr, "FAIL: %s sabotage arm did not diverge\n", label);
-        ++fail_count;
     }
-    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
+    d_q.upload(h_q);
 
     CudaTimer timer;
     float us = timer.measure_us(launch, args.warmup, args.iters);
 
     const float orig_tol = (start_pos == 0) ? 1.5e-1f : 2e-2f;
-    const bool pass = (err_orig.max_abs < orig_tol) && (err_deq.max_abs < 2e-3f) && sab_caught;
+    const bool pass = canary_ok && sab_canary_ok && finite_ok &&
+                      (err_orig.max_abs < orig_tol) && (err_deq.max_abs < 2e-3f) && sab_caught;
     double avg_kv = (topk_k > 0) ? (double)(topk_k * page_size) : (double)(start_pos + rows * 0.5);
     double flops = 4.0 * (double)rows * avg_kv * (double)num_q_heads * (double)head_dim;
     report_case(label, pass, err_deq.max_abs, err_deq.rel_l2, us, 0.0, flops, fail_count);
     std::printf("       vs_orig_fp32_max_err=%.3e (tol<%.1e)  vs_deq_fp16_max_err=%.3e (tol<2.0e-3)\n",
                 err_orig.max_abs, orig_tol, err_deq.max_abs);
-
-    CUDA_CHECK(cudaFree(d_q));
-    CUDA_CHECK(cudaFree(d_k_nvfp4));
-    CUDA_CHECK(cudaFree(d_k_sc));
-    CUDA_CHECK(cudaFree(d_k_mean));
-    CUDA_CHECK(cudaFree(d_v_nvfp4));
-    CUDA_CHECK(cudaFree(d_v_sc));
-    CUDA_CHECK(cudaFree(d_bt));
-    CUDA_CHECK(cudaFree(d_out));
-    if (d_fp16_buf) CUDA_CHECK(cudaFree(d_fp16_buf));
-    if (d_fp16_slot) CUDA_CHECK(cudaFree(d_fp16_slot));
-    if (d_topk) CUDA_CHECK(cudaFree(d_topk));
 }
 
 }  // namespace

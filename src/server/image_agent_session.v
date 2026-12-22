@@ -32,6 +32,7 @@ const image_agent_known_tool_names = [
 	'analyze_image_region',
 	'run_deterministic_ops',
 	'run_selection_mask',
+	'run_layer_ops',
 	'run_preprocessor_preview',
 	'run_diffusion_edit',
 	'run_upscale_detail',
@@ -251,6 +252,13 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 			}
 			return 'Running ${tool_name}'
 		}
+		'run_layer_ops' {
+			ops_any := args_map['ops'] or { return 'Applying layer ops' }
+			if ops_any !is []json2.Any {
+				return 'Applying layer ops'
+			}
+			return 'Applying ${ops_any.as_array().len} layer op(s)'
+		}
 		'run_preprocessor_preview' {
 			pre := (if v := args_map['preprocessor'] { v.str() } else { '' }).trim_space().to_lower()
 			inv := if v := args_map['invert'] { v.bool() } else { false }
@@ -390,11 +398,11 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		orig_goal_note = ' Original user goal: ${sanitize_agent_history_text(s.original_goal, 600)}.'
 	}
 	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
-		'Available tools: list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user. ' +
+		'Available tools: list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_layer_ops, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user. ' +
 		'Layer workflow: inspect_layer_stack returns both client_layers metadata and staged layers S1..Sn; server edits chain off the latest uncommitted image layer; use control_studio with action="flatten" to merge layers on the client. ' +
 		'Plan carefully, think step by step, use deterministic ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) from the run_deterministic_ops and run_selection_mask schemas whenever exact pixel edits suffice ' +
 		'(for example tone.levels, tone.auto_balance, tone.balance, tone.hsl, tone.desaturate, xform.crop, xform.basic), ' +
-		'and note that stack.*, draw.text, svg, and style.clear are client-only (rejected by run_deterministic_ops). ' +
+		'and use run_layer_ops for live browser layer stack mutations (stack.*, style.clear, draw.text, svg). ' +
 		'Use run_diffusion_edit only when generative synthesis is required. ' +
 		'After editing, call inspect_result to verify your work before finishing. ' +
 		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}.${model_defaults_note}${orig_goal_note} ' +

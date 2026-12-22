@@ -18,6 +18,16 @@ fn test_block_factor_dispatch_unarmed_noops() {
 		assert dispatch_block_factor_dual_attn(BlockFactorDualAttnArgs{ mode: mode }, s) == 0
 	}
 
-	m := Qwen4ExpModel{}
+	mut m := Qwen4ExpModel{}
+	m.cfg.kv_codec = 'block_factor_xor4'
 	m.block_factor_step_dispatch(1, 1, false, true)
+	assert m.cfg.kv_codec == 'block_factor_xor4'
+	assert m.act.normed == unsafe { nil }
+	assert m.act.attn_out == unsafe { nil }
+	assert m.kv_bufs.flat_kv_k_buf == unsafe { nil }
+	assert m.kv_bufs.flat_kv_v_buf == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
+	m.block_factor_step_dispatch(0, 1, false, false)
+	assert m.act.attn_out == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
 }

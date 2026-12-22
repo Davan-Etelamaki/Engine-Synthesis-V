@@ -954,6 +954,11 @@ fn (mut h Handler) handle_sdapi_interrupt(req http.Request) http.Response {
 	if req.method != .post {
 		return image_err_resp(.method_not_allowed, 'POST required on /sdapi/v1/interrupt', 'method_not_allowed')
 	}
+	if req.data.trim_space().len > 0 {
+		_ = decode_json_object(req.data) or {
+			return image_err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
+	}
 	request_image_gen_interrupt()
 	return image_json_resp(.ok, '{"ok":true,"interrupted":true,"stateless":true}')
 }

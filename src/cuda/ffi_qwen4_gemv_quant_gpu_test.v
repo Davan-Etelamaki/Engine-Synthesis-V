@@ -82,9 +82,7 @@ fn q4gemv_w206b_rel_l2(a []u16, b []u16, n int) f64 {
 // =============================================================================
 
 fn test_wave206b_wide_gemv_and_had128_small_n() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -243,9 +241,7 @@ fn q4gemv_w236a_rel_l2_bf16(got []u16, want []f32, n int, label string) f64 {
 // =============================================================================
 
 fn test_wave236a_bf16_gemv_and_gate_up_swiglu_m8_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -385,9 +381,7 @@ fn test_wave236a_bf16_gemv_and_gate_up_swiglu_m8_parity_and_graph_replays() {
 }
 
 fn test_wave263a_gemv_exl3_had_banded_bf16_bit_exact() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -579,9 +573,7 @@ fn q4gemv_w95_f16_to_f32(h u16) f32 {
 // =============================================================================
 
 fn test_gpu_gemv_dense_dual_coherency_parity() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -669,9 +661,7 @@ fn test_gpu_gemv_dense_dual_coherency_parity() {
 // row-0 parity, 5x bit-exact determinism, and canary OOB proof.
 
 fn test_gpu_exl3_qkv_and_dual_row1_parity_and_determinism() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	canary_n := 64
 	canary_h := u16(0xBEEF)
 	k_dim := 2560
@@ -920,9 +910,7 @@ fn test_gpu_exl3_qkv_and_dual_row1_parity_and_determinism() {
 // parity, 5x bit-exact determinism, and canary OOB proof.
 
 fn test_gpu_exl3_had_row1_mma_z_parity_and_determinism() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	cases := [
 		[2560, 2560, 3, 2],
 		[4096, 2560, 4, 2],

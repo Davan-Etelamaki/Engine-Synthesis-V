@@ -210,6 +210,8 @@ fn test_dflash2_select_tree_f16_mapped_ffi_wired_and_deep_spine_floor() {
 	scores[2] = 0.70
 	pruned := choose_tree_count(scores, f32(0.05))
 	assert pruned < 8
-	eff_n := if pruned < 8 { 8 } else { pruned }
+	eff_n := clamp_dflash_tree_count(pruned, 8, scores.len)
 	assert eff_n == 8
+	assert clamp_dflash_tree_count(15, 8, 12) == 12
+	assert clamp_dflash_tree_count(10, 8, 12) == 10
 }

@@ -38,17 +38,16 @@ static bool check_case(const char* name, int rows, int vocab, bool inject_tie_an
         expected[r] = (best_i >= 0) ? best_i : 0;
     }
 
-    half* d_logits = nullptr;
-    int32_t* d_out = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_logits, h_logits.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_out, (size_t)rows * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(half), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<half> d_logits(h_logits.size());
+    law33::GuardedBuf<int32_t> d_out(static_cast<size_t>(rows));
+    d_logits.upload(h_logits);
+    d_out.poison_and_verify();
 
-    es_status_t st = es_argmax_f16_rows(d_logits, d_out, rows, vocab, nullptr);
+    es_status_t st = es_argmax_f16_rows(d_logits.ptr(), d_out.ptr(), rows, vocab, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<int32_t> h_out(rows, -1);
-    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, (size_t)rows * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    const bool canary_ok = d_out.verify_canaries(name) && d_logits.verify_canaries(name);
+    std::vector<int32_t> h_out = d_out.download();
 
     int mism = 0;
     for (int r = 0; r < rows; ++r) {
@@ -58,12 +57,11 @@ static bool check_case(const char* name, int rows, int vocab, bool inject_tie_an
     }
     const double bytes_moved = (double)h_logits.size() * sizeof(half) + (double)rows * sizeof(int32_t);
     const law33::RooflineMetrics rm = law33::measure_roofline(2, 5, bytes_moved, [&]() {
-        ES_CHECK(es_argmax_f16_rows(d_logits, d_out, rows, vocab, nullptr));
+        ES_CHECK(es_argmax_f16_rows(d_logits.ptr(), d_out.ptr(), rows, vocab, nullptr));
     });
-    CUDA_CHECK(cudaFree(d_logits));
-    CUDA_CHECK(cudaFree(d_out));
+    const bool bench_canary_ok = d_out.verify_canaries(name);
 
-    bool ok = (st == ES_OK) && (mism == 0);
+    bool ok = (st == ES_OK) && (mism == 0) && canary_ok && bench_canary_ok;
     law33::report_roofline(name, ok, (double)mism, 0.0, rm, "argmax_f16_scan", fails);
     return ok;
 }
@@ -84,14 +82,14 @@ int main(int argc, char** argv) {
     check_case("argmax_f16_rows4_v5003_unaligned", 4, 5003, true, fails);
     check_case("argmax_f16_rows4_v127_small", 4, 127, true, fails);
 
-    int32_t* d_dummy = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_dummy, sizeof(int32_t)));
+    law33::GuardedBuf<int32_t> d_dummy(1);
+    d_dummy.poison_and_verify();
     bool guard_ok =
-        (es_argmax_f16_rows(nullptr, d_dummy, 1, 16, nullptr) == ES_ERR_INVALID_ARG) &&
-        (es_argmax_f16_rows(d_dummy, nullptr, 1, 16, nullptr) == ES_ERR_INVALID_ARG) &&
-        (es_argmax_f16_rows(d_dummy, d_dummy, 1, 0, nullptr) == ES_ERR_INVALID_ARG) &&
-        (es_argmax_f16_rows(d_dummy, d_dummy, 0, 16, nullptr) == ES_OK);
-    CUDA_CHECK(cudaFree(d_dummy));
+        (es_argmax_f16_rows(nullptr, d_dummy.ptr(), 1, 16, nullptr) == ES_ERR_INVALID_ARG) &&
+        (es_argmax_f16_rows(d_dummy.ptr(), nullptr, 1, 16, nullptr) == ES_ERR_INVALID_ARG) &&
+        (es_argmax_f16_rows(d_dummy.ptr(), d_dummy.ptr(), 1, 0, nullptr) == ES_ERR_INVALID_ARG) &&
+        (es_argmax_f16_rows(d_dummy.ptr(), d_dummy.ptr(), 0, 16, nullptr) == ES_OK) &&
+        d_dummy.verify_canaries("argmax_f16_invalid_args");
     report_case("argmax_f16_invalid_args", guard_ok, guard_ok ? 0.0f : 1.0f, 0.0f, 0.0f, 0.0, 0.0, fails);
 
     std::printf("=== Summary: %d failed ===\n", fails);

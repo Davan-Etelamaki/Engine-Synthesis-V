@@ -4,7 +4,6 @@
 // Roofline: O(1) guard/config transitions and bounded O(edits) map updates.
 module model
 
-import cuda
 import loader
 import multimodal
 
@@ -165,7 +164,6 @@ fn test_qwen4_dflash2_slot_wrappers_and_ple_commit_offset() {
 	m.commit_ple_verify_slot_offset(0, 2, 1, 1, [u32(42), u32(10_000_007)]) or { panic(err) }
 	assert m.ple_state.slot_id_hist[0] == [i64(42), i64(248056)]
 	assert m.hc_slots.last_offset == 1
-	_ = cuda.is_cuda_enabled()
 }
 
 fn test_run_cpu_chat_missing_dir_errors() {

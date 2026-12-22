@@ -4,9 +4,7 @@
 module cuda
 
 fn test_gpu_dflash2_splitk_graph_bsz1_survives_bsz8_growth() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {

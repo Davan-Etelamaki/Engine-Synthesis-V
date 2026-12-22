@@ -182,9 +182,7 @@ fn wave212a_check_canaries(
 }
 
 fn test_gpu_wave212a_moe_topk_with_shared_1wave_parity_and_graph() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -387,9 +385,7 @@ fn w216b_rel_l2(a []u16, b []u16) f64 {
 }
 
 fn test_wave216b_moe_c1_decode_no_down_suh() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -669,9 +665,7 @@ fn w217a_rel_l2(a []u16, b []u16) f64 {
 }
 
 fn test_wave217a_moe_c1_wnt4_wk4_and_gu_l2_128b() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -986,9 +980,7 @@ fn w217b_rel_l2_f32(got_f16 []u16, ref_f32 []f32) f64 {
 }
 
 fn test_wave217b_moe_grouped_b3_c4_c8_cpu_ref() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

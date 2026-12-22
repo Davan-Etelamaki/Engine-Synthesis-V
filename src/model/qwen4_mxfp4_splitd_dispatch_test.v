@@ -18,6 +18,18 @@ fn test_mxfp4_splitd_dispatch_unarmed_noops() {
 		assert dispatch_euler_tree_gdn_sample(EulerTreeGdnSampleArgs{ mode: mode }, s) == 0
 	}
 
-	m := Qwen4ExpModel{}
+	mut m := Qwen4ExpModel{}
+	m.cfg.kv_codec = 'mxfp4_exl3'
 	m.mxfp4_splitd_step_dispatch(1, 1, false, true)
+	assert m.cfg.kv_codec == 'mxfp4_exl3'
+	assert m.act.normed == unsafe { nil }
+	assert m.act.q_buf == unsafe { nil }
+	assert m.act.attn_out == unsafe { nil }
+	assert m.kv_bufs.flat_kv_k_buf == unsafe { nil }
+	assert m.kv_bufs.flat_kv_v_buf == unsafe { nil }
+	assert m.gdn_bufs.d_parent_idx == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
+	m.mxfp4_splitd_step_dispatch(0, 1, false, false)
+	assert m.act.attn_out == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
 }

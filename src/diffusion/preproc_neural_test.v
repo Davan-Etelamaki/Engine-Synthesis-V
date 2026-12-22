@@ -1067,3 +1067,257 @@ fn test_neural_preproc_runtime_ready_and_engine_preprocess() {
 	}
 	assert n_max > n_min, 'expected non-flat neural normal PNG output'
 }
+
+fn pn_im2col_nhwc_ref(x_g []f32, in_g int, h int, w int, ow int, kh int, kw int, stride int, pad int, col0 int, nc int) []f32 {
+	k_dim := in_g * kh * kw
+	mut out := []f32{len: nc * k_dim}
+	in_hw := h * w
+	for j in 0 .. nc {
+		p := col0 + j
+		oy := p / ow
+		ox := p % ow
+		iy0 := oy * stride - pad
+		ix0 := ox * stride - pad
+		mut idx := 0
+		for ic in 0 .. in_g {
+			for ky in 0 .. kh {
+				iy := iy0 + ky
+				for kx in 0 .. kw {
+					ix := ix0 + kx
+					if iy >= 0 && iy < h && ix >= 0 && ix < w {
+						out[j * k_dim + idx] = x_g[ic * in_hw + iy * w + ix]
+					}
+					idx++
+				}
+			}
+		}
+	}
+	return out
+}
+
+fn pn_col2im_nhwc_ref(col_t []f32, h int, w int, c_out int, oh int, ow int, kh int, kw int, stride int, pad int, bias []f32) []f32 {
+	out_hw := oh * ow
+	ksz := kh * kw
+	m_dim := c_out * ksz
+	mut out := []f32{len: c_out * out_hw}
+	for oc in 0 .. c_out {
+		bv := if bias.len > 0 { bias[oc] } else { f32(0.0) }
+		for i in 0 .. out_hw {
+			out[oc * out_hw + i] = bv
+		}
+		col_base := oc * ksz
+		for iy in 0 .. h {
+			for ix in 0 .. w {
+				row_off := (iy * w + ix) * m_dim + col_base
+				for ky in 0 .. kh {
+					oy := iy * stride - pad + ky
+					if oy < 0 || oy >= oh {
+						continue
+					}
+					for kx in 0 .. kw {
+						ox := ix * stride - pad + kx
+						if ox >= 0 && ox < ow {
+							out[oc * out_hw + oy * ow + ox] += col_t[row_off + ky * kw + kx]
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+fn test_preproc_kernels_nhwc_helpers_and_guards() {
+	nil_f := &f32(unsafe { nil })
+	dummy := [f32(1.0)]
+	mut dummy_out := [f32(0.0)]
+
+	// Invalid/null argument guards across all public C preprocessor kernels.
+	assert C.es_preproc_linear_f32(nil_f, 1, 1, dummy.data, nil_f, 1, dummy_out.data) == -1
+	assert C.es_preproc_linear_f32(dummy.data, 0, 1, dummy.data, nil_f, 1, dummy_out.data) == -1
+	assert C.es_preproc_conv2d_nchw_f32(nil_f, 1, 1, 1, dummy.data, nil_f, 1, 1, 1, 1, 0, 1,
+		dummy_out.data) == -1
+	assert C.es_preproc_conv2d_nchw_f32(dummy.data, 3, 2, 2, dummy.data, nil_f, 2, 1, 1, 1, 0, 2,
+		dummy_out.data) == -1
+	assert C.es_preproc_conv_transpose2d_nchw_f32(nil_f, 1, 1, 1, dummy.data, nil_f, 1, 1, 1, 1,
+		0, dummy_out.data) == -1
+	assert C.es_preproc_conv_transpose2d_nchw_f32(dummy.data, 1, 1, 1, dummy.data, nil_f, 1, 1, 1,
+		1, 5, dummy_out.data) == -1
+	assert C.es_preproc_mhsa_f32(nil_f, 4, dummy.data, 4, dummy.data, 4, 1, 1, 4, 2, dummy_out.data) == -1
+	assert C.es_preproc_mhsa_f32(dummy.data, 4, dummy.data, 4, dummy.data, 4, 1, 1, 5, 2,
+		dummy_out.data) == -1
+	assert C.es_preproc_im2col_nhwc_f32(nil_f, 1, 2, 2, 2, 2, 3, 3, 1, 1, 0, 4, dummy_out.data) == -1
+	assert C.es_preproc_im2col_nhwc_f32(dummy.data, 1, 2, 2, 2, 2, 3, 3, 1, -1, 0, 4,
+		dummy_out.data) == -1
+	assert C.es_preproc_transpose_add_bias_f32(nil_f, 2, 2, nil_f, 0, 4, dummy_out.data) == -1
+	assert C.es_preproc_transpose_add_bias_f32(dummy.data, 3, 2, nil_f, 2, 4, dummy_out.data) == -1
+	assert C.es_preproc_col2im_nhwc_f32(nil_f, 2, 2, 1, 4, 4, 3, 3, 2, 1, nil_f, dummy_out.data) == -1
+	assert C.es_preproc_col2im_nhwc_f32(dummy.data, 2, 2, 1, 4, 4, 3, 3, 0, 1, nil_f,
+		dummy_out.data) == -1
+
+	// im2col_nhwc: small single-threaded with padding boundaries (iy<0, iy>=h, ix<0, ix>=w) and col0>0.
+	{
+		in_g, h, w, oh, ow, kh, kw, stride, pad, col0, nc := 2, 4, 4, 4, 4, 3, 3, 1, 1, 3, 13
+		x_g := pn_det_vals(201, in_g * h * w, 1.0)
+		mut got := []f32{len: nc * in_g * kh * kw, init: -999.0}
+		rc := C.es_preproc_im2col_nhwc_f32(x_g.data, i32(in_g), i32(h), i32(w), i32(oh), i32(ow),
+			i32(kh), i32(kw), i32(stride), i32(pad), i32(col0), i32(nc), got.data)
+		assert rc == 0
+		ref := pn_im2col_nhwc_ref(x_g, in_g, h, w, ow, kh, kw, stride, pad, col0, nc)
+		for i in 0 .. ref.len {
+			assert got[i] == ref[i], 'im2col small idx=${i} got=${got[i]} ref=${ref[i]}'
+		}
+	}
+
+	// im2col_nhwc: large multi-threaded path (>= 16384 output elements).
+	{
+		in_g, h, w, oh, ow, kh, kw, stride, pad, col0, nc := 8, 16, 16, 16, 16, 3, 3, 1, 1, 0, 256
+		x_g := pn_det_vals(202, in_g * h * w, 1.0)
+		mut got := []f32{len: nc * in_g * kh * kw, init: -999.0}
+		rc := C.es_preproc_im2col_nhwc_f32(x_g.data, i32(in_g), i32(h), i32(w), i32(oh), i32(ow),
+			i32(kh), i32(kw), i32(stride), i32(pad), i32(col0), i32(nc), got.data)
+		assert rc == 0
+		ref := pn_im2col_nhwc_ref(x_g, in_g, h, w, ow, kh, kw, stride, pad, col0, nc)
+		for i in 0 .. ref.len {
+			assert got[i] == ref[i], 'im2col mt idx=${i} got=${got[i]} ref=${ref[i]}'
+		}
+	}
+
+	// transpose_add_bias: small with/without bias and non-zero col0 sentinel preservation.
+	{
+		nc, out_g, col0, out_hw := 7, 5, 3, 12
+		y_t := pn_det_vals(203, nc * out_g, 1.0)
+		bias := pn_det_vals(204, out_g, 0.5)
+		sentinel := f32(-77.5)
+		mut got_b := []f32{len: out_g * out_hw, init: sentinel}
+		rc_b := C.es_preproc_transpose_add_bias_f32(y_t.data, i32(nc), i32(out_g), bias.data,
+			i32(col0), i32(out_hw), got_b.data)
+		assert rc_b == 0
+		for oc in 0 .. out_g {
+			for p in 0 .. out_hw {
+				v := got_b[oc * out_hw + p]
+				if p >= col0 && p < col0 + nc {
+					expected := y_t[(p - col0) * out_g + oc] + bias[oc]
+					assert math.abs(f64(v - expected)) < 1e-6
+				} else {
+					assert v == sentinel, 'transpose_add_bias overwrote out-of-range oc=${oc} p=${p}'
+				}
+			}
+		}
+
+		mut got_nb := []f32{len: out_g * out_hw, init: sentinel}
+		rc_nb := C.es_preproc_transpose_add_bias_f32(y_t.data, i32(nc), i32(out_g), nil_f,
+			i32(col0), i32(out_hw), got_nb.data)
+		assert rc_nb == 0
+		for oc in 0 .. out_g {
+			for j in 0 .. nc {
+				assert got_nb[oc * out_hw + col0 + j] == y_t[j * out_g + oc]
+			}
+		}
+	}
+
+	// transpose_add_bias: large multi-threaded path (>= 16384 elements).
+	{
+		nc, out_g, col0, out_hw := 256, 80, 0, 256
+		y_t := pn_det_vals(205, nc * out_g, 1.0)
+		bias := pn_det_vals(206, out_g, 0.25)
+		mut got := []f32{len: out_g * out_hw, init: -999.0}
+		rc := C.es_preproc_transpose_add_bias_f32(y_t.data, i32(nc), i32(out_g), bias.data,
+			i32(col0), i32(out_hw), got.data)
+		assert rc == 0
+		for oc in 0 .. out_g {
+			for j in 0 .. nc {
+				expected := y_t[j * out_g + oc] + bias[oc]
+				assert math.abs(f64(got[oc * out_hw + j] - expected)) < 1e-6
+			}
+		}
+	}
+
+	// col2im_nhwc: small single-threaded with overlap + out-of-bounds (with and without bias).
+	{
+		h, w, c_out, oh, ow, kh, kw, stride, pad := 3, 4, 3, 6, 8, 3, 3, 2, 1
+		col_t := pn_det_vals(207, h * w * c_out * kh * kw, 0.5)
+		bias := pn_det_vals(208, c_out, 0.3)
+		mut got_b := []f32{len: c_out * oh * ow, init: -999.0}
+		rc_b := C.es_preproc_col2im_nhwc_f32(col_t.data, i32(h), i32(w), i32(c_out), i32(oh),
+			i32(ow), i32(kh), i32(kw), i32(stride), i32(pad), bias.data, got_b.data)
+		assert rc_b == 0
+		ref_b := pn_col2im_nhwc_ref(col_t, h, w, c_out, oh, ow, kh, kw, stride, pad, bias)
+		for i in 0 .. ref_b.len {
+			assert math.abs(f64(got_b[i] - ref_b[i])) < 1e-5
+		}
+
+		mut got_nb := []f32{len: c_out * oh * ow, init: -999.0}
+		rc_nb := C.es_preproc_col2im_nhwc_f32(col_t.data, i32(h), i32(w), i32(c_out), i32(oh),
+			i32(ow), i32(kh), i32(kw), i32(stride), i32(pad), nil_f, got_nb.data)
+		assert rc_nb == 0
+		ref_nb := pn_col2im_nhwc_ref(col_t, h, w, c_out, oh, ow, kh, kw, stride, pad, []f32{})
+		for i in 0 .. ref_nb.len {
+			assert math.abs(f64(got_nb[i] - ref_nb[i])) < 1e-5
+		}
+	}
+
+	// col2im_nhwc: large multi-threaded path (>= 16384 elements).
+	{
+		h, w, c_out, oh, ow, kh, kw, stride, pad := 16, 16, 16, 32, 32, 2, 2, 2, 0
+		col_t := pn_det_vals(209, h * w * c_out * kh * kw, 0.25)
+		bias := pn_det_vals(210, c_out, 0.1)
+		mut got := []f32{len: c_out * oh * ow, init: -999.0}
+		rc := C.es_preproc_col2im_nhwc_f32(col_t.data, i32(h), i32(w), i32(c_out), i32(oh),
+			i32(ow), i32(kh), i32(kw), i32(stride), i32(pad), bias.data, got.data)
+		assert rc == 0
+		ref := pn_col2im_nhwc_ref(col_t, h, w, c_out, oh, ow, kh, kw, stride, pad, bias)
+		for i in 0 .. ref.len {
+			assert math.abs(f64(got[i] - ref[i])) < 1e-5
+		}
+	}
+
+	// MHSA heap-allocated scores path (n_kv = 2049 > 2048 stack buffer) vs FP64 oracle.
+	{
+		n_q, n_kv, dim, num_heads := 1, 2049, 4, 2
+		hd_dim := dim / num_heads
+		scale := 1.0 / math.sqrt(f64(hd_dim))
+		q := [f32(1.0), 0.0, 0.0, 1.0]
+		mut k := []f32{len: n_kv * dim}
+		mut v := []f32{len: n_kv * dim}
+		for j in 0 .. n_kv {
+			for d in 0 .. dim {
+				k[j * dim + d] = f32(math.sin(f64((j + 1) * 7 + (d + 1) * 13) * 0.1))
+				v[j * dim + d] = f32(math.cos(f64((j + 1) * 5 + (d + 1) * 11) * 0.1))
+			}
+		}
+		mut got := []f32{len: n_q * dim}
+		rc := C.es_preproc_mhsa_f32(q.data, i32(dim), k.data, i32(dim), v.data, i32(dim),
+			i32(n_q), i32(n_kv), i32(dim), i32(num_heads), got.data)
+		assert rc == 0
+		for hd in 0 .. num_heads {
+			ho := hd * hd_dim
+			mut ms := -1e30
+			mut scores := []f64{len: n_kv}
+			for j in 0 .. n_kv {
+				mut dot := 0.0
+				for d in 0 .. hd_dim {
+					dot += f64(q[ho + d]) * f64(k[j * dim + ho + d])
+				}
+				s := dot * scale
+				scores[j] = s
+				if s > ms {
+					ms = s
+				}
+			}
+			mut es := 0.0
+			for j in 0 .. n_kv {
+				e := math.exp(scores[j] - ms)
+				scores[j] = e
+				es += e
+			}
+			for d in 0 .. hd_dim {
+				mut acc := 0.0
+				for j in 0 .. n_kv {
+					acc += (scores[j] / es) * f64(v[j * dim + ho + d])
+				}
+				assert math.abs(f64(got[ho + d]) - acc) < 1e-5, 'mhsa heap hd=${hd} d=${d} got=${got[ho + d]} ref=${acc}'
+			}
+		}
+	}
+}

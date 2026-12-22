@@ -708,9 +708,10 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 	}
 	mut include_pinned := false
 	if req.data.trim_space().len > 0 {
-		if m := decode_json_object(req.data) {
-			include_pinned = (m['include_pinned'] or { json2.Any(false) }).bool()
+		m := decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
 		}
+		include_pinned = (m['include_pinned'] or { json2.Any(false) }).bool()
 	}
 	mut cleared_ram := 0
 	mut cleared_radix := 0
@@ -848,6 +849,11 @@ pub fn (mut h Handler) handle_cache_run(req http.Request, run_id string) http.Re
 pub fn (mut h Handler) handle_admin_hibernate(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /v1/admin/hibernate', 'method_not_allowed')
+	}
+	if req.data.trim_space().len > 0 {
+		_ = decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 	}
 	// Inline non-draining hibernation: never waits 5s for active jobs to drain.
 	h.metrics.mu.@lock()

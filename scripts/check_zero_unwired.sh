@@ -1313,11 +1313,11 @@ WATCHDOG_FAILS=0
 WATCHDOG_REPORT="${TMP_DIR}/watchdog_report.txt"
 : > "${WATCHDOG_REPORT}"
 
-# 4a. Zero .py files in repository (full tree depth)
-PY_FILES="$(find "${REPO_ROOT}" -name '*.py' -not -path '*/.git/*' -not -path '*/build/*' || true)"
+# 4a. Zero forbidden dynamic-script files in repository (full tree depth; browser web/*.js excluded)
+PY_FILES="$(find "${REPO_ROOT}" \( -name '*.py' -o -name '*.rb' -o -name '*.pl' -o -name '*.lua' -o \( -name '*.js' -not -path '*/web/*' \) \) -not -path '*/.git/*' -not -path '*/build/*' || true)"
 if [[ -n "${PY_FILES}" ]]; then
     WATCHDOG_FAILS=$(( WATCHDOG_FAILS + 1 ))
-    printf '  [FAIL] forbidden .py files detected:\n%s\n' "${PY_FILES}" >> "${WATCHDOG_REPORT}"
+    printf '  [FAIL] forbidden dynamic-script files detected:\n%s\n' "${PY_FILES}" >> "${WATCHDOG_REPORT}"
 fi
 
 # 4b. Zero sleep invocations or unbaselined inline dynamic interpreters in scripts/**/*.sh
@@ -1377,8 +1377,8 @@ if [[ -n "${LIVE_COVERAGE_URL}" ]]; then
         WATCHDOG_FAILS=$(( WATCHDOG_FAILS + 1 ))
         printf '  [FAIL] live kernel-coverage HTTP %s from %s\n' "${COV_CODE}" "${LIVE_COVERAGE_URL}" >> "${WATCHDOG_REPORT}"
     else
-        LIVE_FAULTS="$(jq -r '.faulted_jobs // 0' "${COV_JSON}" 2>/dev/null || echo -1)"
-        LIVE_GMISS="$(jq -r '.graph_misses // 0' "${COV_JSON}" 2>/dev/null || echo -1)"
+        LIVE_FAULTS="$(jq -r 'if (type == "object") and has("faulted_jobs") and (.faulted_jobs | type == "number" and floor == .) then (.faulted_jobs | tostring) else -1 end' "${COV_JSON}" 2>/dev/null || echo -1)"
+        LIVE_GMISS="$(jq -r 'if (type == "object") and has("graph_misses") and (.graph_misses | type == "number" and floor == .) then (.graph_misses | tostring) else -1 end' "${COV_JSON}" 2>/dev/null || echo -1)"
         if [[ "${LIVE_FAULTS}" != "0" || "${LIVE_GMISS}" != "0" ]]; then
             WATCHDOG_FAILS=$(( WATCHDOG_FAILS + 1 ))
             printf '  [FAIL] live kernel-coverage unhealthy: faulted_jobs=%s graph_misses=%s\n' "${LIVE_FAULTS}" "${LIVE_GMISS}" >> "${WATCHDOG_REPORT}"
@@ -1414,6 +1414,8 @@ for mod_dir in "${SRC_DIR}"/*/; do
     cur_cnt="$(awk -v m="${mod}" '$1 == m { c++ } END { print c + 0 }' "${REPO_PUB_UNWIRED}")"
     if [[ "${cur_cnt}" -gt "${max_allowed}" ]]; then
         printf '  [ALARM] module src/%s unwired pub fn=%s exceeds ratchet ceiling=%s\n' "${mod}" "${cur_cnt}" "${max_allowed}" >> "${RATCHET_BREACHES}"
+    elif [[ -n "${RATCHET_CEILING[${mod}]+x}" && "${cur_cnt}" -lt "${max_allowed}" ]]; then
+        printf '  [STALE] module src/%s unwired pub fn=%s below ratchet ceiling=%s; lower scripts/wiring_ratchet.baseline\n' "${mod}" "${cur_cnt}" "${max_allowed}" >> "${RATCHET_BREACHES}"
     fi
 done
 if [[ -s "${RATCHET_BREACHES}" ]]; then

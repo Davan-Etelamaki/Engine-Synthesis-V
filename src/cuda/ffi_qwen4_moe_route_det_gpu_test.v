@@ -156,9 +156,7 @@ fn wave220b_check_canaries(
 }
 
 fn test_gpu_wave220b_moe_route_1wave_fused_c1() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -292,9 +290,7 @@ fn test_gpu_wave220b_moe_route_1wave_fused_c1() {
 // Across norm_topk_prob in [1, 0] with Law 33 qNaN/sentinel output poisoning, trailing canaries,
 // exact CPU FP32 reference parity, and 10-replay CUDA-graph bit-exact determinism.
 fn test_gpu_wave247_moe_route_hidden2048_fastpaths() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -526,9 +522,7 @@ fn w223c_rel_l2_f16(got []u16, ref []u16, n int) f64 {
 }
 
 fn test_wave223c_moe_dn_decode_c1_wnt8_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -883,9 +877,7 @@ fn w226a_cpu_moe_ref(h_x []u16, h_ids []i32, h_wts []f32, w_gate [][]f32, w_up [
 }
 
 fn test_wave226a_moe_grouped_use_det_and_gu_sk1_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	prev_ballot := get_moe_ballot_verify_enabled()
 	set_moe_ballot_verify_enabled(0)
 	defer {

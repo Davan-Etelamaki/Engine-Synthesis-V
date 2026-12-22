@@ -196,9 +196,7 @@ fn wave199a_cpu_gdn_ref(
 }
 
 fn test_gpu_wave199a_gdn_v2_decode_l1_streaming_parity_and_graph() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -565,9 +563,7 @@ fn w208a_rel_l2_f16(a []u16, b []u16, n int) f64 {
 }
 
 fn test_wave208a_gdn_qk_conv_inplace_and_graph_replays() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

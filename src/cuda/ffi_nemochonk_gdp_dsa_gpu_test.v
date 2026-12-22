@@ -254,9 +254,7 @@ fn nc_gd_gdp_cpu_ref(
 }
 
 fn test_nemochonk_gdp_step_f16_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -574,9 +572,7 @@ fn nc_gd_dsa_cpu_ref(
 }
 
 fn test_nemochonk_dsa_indexer_topk_f16_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -1010,9 +1006,7 @@ fn test_nemochonk_dsa_dpos_kernels_gpu() {
 }
 
 fn test_nemochonk_gdp_wy_prefill_parity_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 	batch := 1
 	seq_len := 64

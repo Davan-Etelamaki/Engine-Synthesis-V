@@ -44,6 +44,55 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+strip_v_comments() {
+    awk '{
+        line = $0
+        sub(/\r$/, "", line)
+        n = length(line)
+        out = ""
+        for (i = 1; i <= n; i++) {
+            c = substr(line, i, 1)
+            nc = (i < n) ? substr(line, i + 1, 1) : ""
+            if (in_block) {
+                if (c == "*" && nc == "/") { in_block = 0; i++ }
+                continue
+            }
+            if (in_sq) {
+                out = out c
+                if (c == "\\" && i < n) { i++; out = out nc } else if (c == "\047") { in_sq = 0 }
+                continue
+            }
+            if (in_dq) {
+                out = out c
+                if (c == "\\" && i < n) { i++; out = out nc } else if (c == "\"") { in_dq = 0 }
+                continue
+            }
+            if (in_bt) {
+                out = out c
+                if (c == "\\" && i < n) { i++; out = out nc } else if (c == "`") { in_bt = 0 }
+                continue
+            }
+            if (c == "/" && nc == "/") break
+            if (c == "/" && nc == "*") { in_block = 1; i++; continue }
+            if (c == "\047") in_sq = 1
+            if (c == "\"") in_dq = 1
+            if (c == "`") in_bt = 1
+            out = out c
+        }
+        print out
+    }' "$1"
+}
+
+strip_sh_comments() {
+    awk '{
+        line = $0
+        sub(/\r$/, "", line)
+        if (line ~ /^[ \t]*#/) next
+        if (line ~ /[ \t]#/) sub(/[ \t]#.*$/, "", line)
+        print line
+    }' "$1"
+}
+
 check_repo() {
     local root="$1"
     local errs=""
@@ -68,7 +117,7 @@ check_repo() {
             local sf
             while IFS= read -r sf; do
                 [[ -n "${sf}" ]] || continue
-                if ! awk '
+                if ! strip_v_comments "${sf}" | awk '
                     /fn parse_one_adapter_spec\(/ { in_fn = 1; found = 1; body = "" }
                     in_fn {
                         body = body "\n" $0
@@ -80,22 +129,25 @@ check_repo() {
                         }
                     }
                     END { exit (found && bad) ? 1 : 0 }
-                ' "${sf}"; then
+                '; then
                     errs+="    ${sf#"${root}/"}: parse_one_adapter_spec missing path confinement check"$'\n'
                 fi
             done <<< "${spec_hits}"
         fi
     fi
 
-    # 3. SSLConnectConfig must explicitly set validate: true (Rule 34b)
-    if [[ -d "${root}/src/server" ]]; then
+    # 3. SSLConnectConfig must explicitly set validate: true across src/ and tools/ (Rule 34b)
+    local ssl_dirs=()
+    [[ -d "${root}/src" ]] && ssl_dirs+=("${root}/src")
+    [[ -d "${root}/tools" ]] && ssl_dirs+=("${root}/tools")
+    if [[ "${#ssl_dirs[@]}" -gt 0 ]]; then
         local ssl_hits
-        ssl_hits="$(grep -rlE 'SSLConnectConfig[[:space:]]*\{' "${root}/src/server" --include='*.v' --exclude='*_test.v' 2>/dev/null || true)"
+        ssl_hits="$(grep -rlE 'SSLConnectConfig[[:space:]]*\{' "${ssl_dirs[@]}" --include='*.v' --exclude='*_test.v' 2>/dev/null || true)"
         if [[ -n "${ssl_hits}" ]]; then
             local ssl_f
             while IFS= read -r ssl_f; do
                 [[ -n "${ssl_f}" ]] || continue
-                if ! awk '
+                if ! strip_v_comments "${ssl_f}" | awk '
                     function check_buf() {
                         if (buf !~ /validate[ \t]*:[ \t]*true/ || buf ~ /validate[ \t]*:[ \t]*false/) {
                             printf "%d\n", start_ln
@@ -114,7 +166,7 @@ check_repo() {
                         if (depth <= 0) { check_buf(); in_cfg = 0 }
                     }
                     END { exit bad ? 1 : 0 }
-                ' "${ssl_f}" >/dev/null; then
+                ' >/dev/null; then
                     errs+="    ${ssl_f#"${root}/"}: SSLConnectConfig missing validate: true"$'\n'
                 fi
             done <<< "${ssl_hits}"
@@ -124,8 +176,8 @@ check_repo() {
     # 4. compute_inpaint_crop_box stride alignment (Rule 34c)
     local mask_file="${root}/src/diffusion/image_mask.v"
     if [[ -f "${mask_file}" ]]; then
-        if grep -qE 'pub fn compute_inpaint_crop_box\(' "${mask_file}"; then
-            if ! awk '
+        if strip_v_comments "${mask_file}" | grep -qE 'pub fn compute_inpaint_crop_box\('; then
+            if ! strip_v_comments "${mask_file}" | awk '
                 /pub fn compute_inpaint_crop_box\(/ { in_fn = 1; found = 1; body = "" }
                 in_fn {
                     body = body "\n" $0
@@ -137,7 +189,7 @@ check_repo() {
                     }
                 }
                 END { exit (found && bad) ? 1 : 0 }
-            ' "${mask_file}"; then
+            '; then
                 errs+="    src/diffusion/image_mask.v: compute_inpaint_crop_box missing stride alignment"$'\n'
             fi
         fi
@@ -146,7 +198,7 @@ check_repo() {
     # 5. tools/admin-ui/build.sh stale-source guard
     local admin_build="${root}/tools/admin-ui/build.sh"
     if [[ -f "${admin_build}" ]]; then
-        if ! grep -q -- '--force-stale-admin-ts' "${admin_build}"; then
+        if ! strip_sh_comments "${admin_build}" | grep -q -- '--force-stale-admin-ts'; then
             errs+="    tools/admin-ui/build.sh: missing stale-source guard (--force-stale-admin-ts)"$'\n'
         fi
     fi

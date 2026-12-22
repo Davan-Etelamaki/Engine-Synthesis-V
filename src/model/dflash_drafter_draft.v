@@ -680,6 +680,16 @@ pub fn choose_tree_count(joint_probs []f32, row_cost f32) int {
 	return best_k
 }
 
+fn clamp_dflash_tree_count(pruned int, min_spine int, max_n int) int {
+	if pruned < min_spine {
+		return min_spine
+	}
+	if pruned > max_n {
+		return max_n
+	}
+	return pruned
+}
+
 pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx_len i32, base_pos i32, embed_w voidptr, lm_head_fn fn (voidptr, voidptr, int) !, max_nodes int, branch_factor int, stream cuda.Stream) !DFlashTreeResult {
 	if !d.active || !d.gpu_ready {
 		return error('forward_draft_tree: drafter not GPU-ready')
@@ -806,7 +816,7 @@ pub fn (mut d DFlashDrafter) forward_draft_tree(root_token i32, slot_id i32, ctx
 	if n >= 3 {
 		plan := draft.staircut_admit_merged_tree(toks[..min_spine], scores[..min_spine], toks[min_spine..], parents[min_spine..], scores[min_spine..], []u32{}, f32(0.0), &d.prob_deciles, d.tree_row_cost, n)
 		pruned := if plan.tokens.len >= min_spine { plan.tokens.len } else { choose_tree_count(scores[..n], d.tree_row_cost) }
-		n = if pruned < min_spine { min_spine } else if pruned > n { n } else { pruned }
+		n = clamp_dflash_tree_count(pruned, min_spine, n)
 		toks = toks[..n]
 		parents = parents[..n]
 		scores = scores[..n]

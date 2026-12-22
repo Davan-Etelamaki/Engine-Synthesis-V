@@ -45,9 +45,7 @@ fn q4moe_w95_f16_to_f32(h u16) f32 {
 // NaN-poisoned scratch & output before every launch, and CUDA-graph capture+replay.
 
 fn test_gpu_wave187_191_moe_fused_rot_group_and_ballot_det_reduce_proof() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -475,9 +473,7 @@ fn w192b_run_uniform_case(bpw int, cb int, stream Stream) {
 }
 
 fn test_gpu_wave192b_moe_ksplit_w4_b3_ldg128_and_mixed() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -1118,9 +1114,7 @@ fn w195a_run_mixed_case(cb int, stream Stream) {
 }
 
 fn test_gpu_wave195a_moe_rows1_dn_splitk1_and_parity() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {

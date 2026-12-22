@@ -133,9 +133,7 @@ fn gpucov4_new_tiny_model() !Qwen4ExpModel {
 // ============================================================================
 
 fn test_gpu_loader_real_cuda_transfers() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	tmp_dir := gpucov4_temp_dir('gloader') or {
 		assert false, 'mkdir failed: ${err}'
 		return
@@ -249,9 +247,7 @@ fn test_gpu_loader_real_cuda_transfers() {
 // ============================================================================
 
 fn test_dflash_gpu_weights_trim_and_eg2_loader() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	tmp_dir := gpucov4_temp_dir('dflash') or {
 		assert false, 'mkdir failed: ${err}'
 		return
@@ -338,9 +334,7 @@ fn test_dflash_gpu_weights_trim_and_eg2_loader() {
 // ============================================================================
 
 fn test_qwen4_arenas_exp_and_specache_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut m := gpucov4_new_tiny_model() or {
 		assert false, 'new tiny model failed: ${err}'
 		return
@@ -493,9 +487,7 @@ fn test_qwen4_arenas_exp_and_specache_gpu() {
 // ============================================================================
 
 fn test_qwen4_mtp_and_slot_state_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut m := gpucov4_new_tiny_model() or {
 		assert false, 'new tiny model failed: ${err}'
 		return
@@ -750,9 +742,7 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 // ============================================================================
 
 fn test_qwen4_ext_all_10_dispatch_routines_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut m := gpucov4_new_tiny_model() or {
 		assert false, 'new tiny model failed: ${err}'
 		return

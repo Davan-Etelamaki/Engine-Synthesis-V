@@ -32,6 +32,38 @@ fn qp_h2d_f32(ptr voidptr, host []f32, stream cuda.Stream, label string) ! {
 	}
 }
 
+// resolve_denoise_sigmas_tail slices the sigma schedule for img2img/inpaint denoise < 0.999.
+// When the sliced start sigma exceeds denoise (e.g. top-heavy flow_match_turbo schedules),
+// it rescales the tail monotonically to start at denoise and end at 0.0.
+fn resolve_denoise_sigmas_tail(sigmas []f64, denoise f32, steps int) []f64 {
+	if denoise >= f32(0.999) || sigmas.len < 2 {
+		return sigmas.clone()
+	}
+	d := math.max(0.0, math.min(1.0, f64(denoise)))
+	eff_steps := if steps > 0 { steps } else { sigmas.len - 1 }
+	max_start := sigmas.len - 2
+	mut start_idx := 0
+	if eff_steps > 1 {
+		run_steps := int(math.max(1.0, math.round(f64(eff_steps) * d)))
+		start_idx = eff_steps - run_steps
+		if start_idx < 0 {
+			start_idx = 0
+		} else if start_idx > max_start {
+			start_idx = max_start
+		}
+	}
+	mut tail := sigmas[start_idx..].clone()
+	if tail[0] > d && tail[0] > 0.0 {
+		scale := d / tail[0]
+		for i := 0; i < tail.len; i++ {
+			tail[i] *= scale
+		}
+		tail[0] = d
+		tail[tail.len - 1] = 0.0
+	}
+	return tail
+}
+
 fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage WorkflowStage, stage_idx int, stage_seed i64, stage_w int, stage_h int, lat_w int, lat_h int, cond_buf GpuTensorBuf, cond_hash u64, uncond_buf GpuTensorBuf, uncond_hash u64, use_cfg bool, prev_lat GpuStageLatent, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras map[string][]GpuLoraAdapter, lora_epoch u64, emb_patch &PromptEmbeddingPatch, use_prefix_kv bool) !GpuStageLatent {
 	ps := rt.dit_cfg.patch_size
 	z_dim := rt.vae_cfg.z_dim
@@ -57,15 +89,9 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 	has_prev := prev_lat.ptr != unsafe { nil } && prev_lat.elems > 0 && prev_lat.w > 0
 		&& prev_lat.h > 0
 	has_source := has_prev || init_image != none
-	mut start_idx := 0
-	mut single_step_denoise_scale := f32(1.0)
-	if has_source && stage.denoise < 1.0 {
-		if steps > 1 {
-			run_steps := int(math.max(1.0, math.round(f64(steps) * f64(stage.denoise))))
-			start_idx = steps - run_steps
-		} else {
-			single_step_denoise_scale = stage.denoise
-		}
+	start_idx := 0
+	if has_source && stage.denoise < f32(0.999) {
+		sigmas = resolve_denoise_sigmas_tail(sigmas, stage.denoise, steps)
 	}
 
 	// Build reusable per-stage device arena.
@@ -126,7 +152,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 	use_ref_req := plan.reference_guide.weight > f32(0.0)
 
 	if has_prev && stage.denoise < 1.0 {
-		s0 := f32(sigmas[start_idx]) * single_step_denoise_scale
+		s0 := f32(sigmas[start_idx])
 		one_minus := f32(1.0) - s0
 		if prev_lat.h == lat_h && prev_lat.w == lat_w && prev_lat.elems == lat_elems {
 			d_z_init = step_scope.alloc(lat_bytes)!
@@ -172,7 +198,7 @@ fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage Work
 					}
 					have_z_init = true
 					if stage.denoise < 1.0 {
-						s0 := f32(sigmas[start_idx]) * single_step_denoise_scale
+						s0 := f32(sigmas[start_idx])
 						one_minus := f32(1.0) - s0
 						qwen_dit_checked_ok(cuda.diff_edm_precond_f32(unsafe { &f32(d_z_init) },
 							unsafe { &f32(d_eps_init) }, unsafe { &f32(cur_lat) }, n64, one_minus,

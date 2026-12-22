@@ -10527,7 +10527,8 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                 out.skippedOps.push('stack.clip_mask: invalid target');
                 continue;
             }
-            tgt.clip = op.clip !== undefined ? !!op.clip : !tgt.clip;
+            const clipVal = op.clip !== undefined ? op.clip : op.on;
+            tgt.clip = clipVal !== undefined ? !!clipVal : !tgt.clip;
             lastId = tgt.shortId || tgt.id;
             out.appliedOps.push('stack.clip_mask(' + lastId + '=' + tgt.clip + ')');
         }
@@ -12774,6 +12775,19 @@ function imgStudioAgentHandleUiAction(ev) {
         }
         else {
             summaryParts.push('no output to export');
+        }
+    }
+    else if (action === 'run_layer_ops') {
+        const opsArr = Array.isArray(p.ops) ? p.ops : [];
+        if (opsArr.length === 0) {
+            summaryParts.push('no layer ops');
+        }
+        else if (typeof imgStudioExecuteEditorOps === 'function') {
+            imgStudioExecuteEditorOps(opsArr, { fromAgent: true });
+            summaryParts.push(opsArr.length + ' layer op(s)');
+        }
+        else {
+            summaryParts.push('layer ops unavailable');
         }
     }
     if (logEl && action) {

@@ -56,9 +56,7 @@ fn wave192a_poison_f16(d_ptr voidptr, elems int, stream Stream) {
 }
 
 fn test_gpu_wave192a_exl3_had_prescale_smem_and_graph_parity() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -266,9 +264,7 @@ fn wave196b_poison_f16(d_ptr voidptr, elems int, stream Stream) {
 }
 
 fn test_gpu_wave196b_exl3_had_const_prescale_and_graph_parity() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -504,9 +500,7 @@ fn wave200b_poison_f16_outputs(
 }
 
 fn test_gpu_wave200b_gemv_exl3_had_dual_ab_inline_suh_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -746,9 +740,7 @@ fn w203b_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave203b_exl3_dual_prerot_and_z_r8_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

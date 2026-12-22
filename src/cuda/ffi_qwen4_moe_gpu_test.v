@@ -58,9 +58,7 @@ fn q4moe_w95_f16_to_f32(h u16) f32 {
 // =============================================================================
 
 fn test_gpu_moe_router_topk_parity_rows_1_to_8() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -249,9 +247,7 @@ fn test_gpu_moe_router_topk_parity_rows_1_to_8() {
 // 5x bit-exact determinism, and canary OOB proof.
 
 fn test_gpu_moe_experts_exl3_mixed_rows1_4_8_parity() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	num_exp := 8
 	hidden_dim := 512
 	inter_dim := 256
@@ -407,9 +403,7 @@ fn test_gpu_moe_experts_exl3_mixed_rows1_4_8_parity() {
 }
 
 fn test_gpu_moe_topk_with_shared_rows1_4_parity() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	hidden_dim := 2560
 	num_experts := 256
 	top_k := 8
@@ -497,9 +491,7 @@ fn test_gpu_moe_topk_with_shared_rows1_4_parity() {
 // moe_exl3_gu_ksplit_epilogue_kernel + launch_moe_det_reduce_f16_to_f16 for rows={1, 4, 8}.
 
 fn test_gpu_moe_ksplit_epilogue_prod_shape() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	num_exp := 16
 	hidden_dim := 2560
 	inter_dim := 512
@@ -654,9 +646,7 @@ fn test_gpu_moe_ksplit_epilogue_prod_shape() {
 }
 
 fn test_gpu_moe_topk_mutated_x_l1_coherency() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	hidden_dim := 2560
 	num_experts := 512
 	top_k := 8
@@ -741,9 +731,7 @@ fn test_gpu_moe_topk_mutated_x_l1_coherency() {
 }
 
 fn test_gpu_moe_experts_exl3_prod_shape_rows8_determinism() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	hidden_dim := 2560
 	inter_dim := 512
 	top_k := 8
@@ -869,9 +857,7 @@ fn test_gpu_moe_experts_exl3_prod_shape_rows8_determinism() {
 // rows=1 decode vs rows=4 grouped parity, non-zero finite check, canary OOB, and 10x bit-exact determinism.
 
 fn test_gpu_moe_exl3_down_decode_b3_parity() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	num_exp := 16
 	hidden_dim := 2560
 	inter_dim := 640

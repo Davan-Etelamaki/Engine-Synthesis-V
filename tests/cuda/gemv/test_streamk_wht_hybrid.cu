@@ -220,16 +220,10 @@ void test_fused_smooth_nvfp4_lora_down(int& fail_count) {
         }
     }
 
-    half *d_x = nullptr, *d_smooth = nullptr;
-    uint8_t *d_qout = nullptr, *d_oscales = nullptr;
-    int32_t* d_regime = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_smooth, h_smooth.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_qout, ref_qout.size()));
-    CUDA_CHECK(cudaMalloc(&d_oscales, ref_oscales.size()));
-    CUDA_CHECK(cudaMalloc(&d_regime, sizeof(int32_t)));
-    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_smooth, h_smooth.data(), h_smooth.size() * sizeof(half), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<half> d_x(h_x.size()), d_smooth(h_smooth.size());
+    law33::GuardedBuf<uint8_t> d_qout(ref_qout.size()), d_oscales(ref_oscales.size());
+    law33::GuardedBuf<int32_t> d_regime(1);
+    d_x.upload(h_x); d_smooth.upload(h_smooth);
 
     const int ranks[4] = {16, 32, 64, 128};
     CudaTimer timer;
@@ -250,26 +244,27 @@ void test_fused_smooth_nvfp4_lora_down(int& fail_count) {
             }
         }
 
-        half* d_ld = nullptr;
-        float* d_lora = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_ld, h_ld.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_lora, ref_lora.size() * sizeof(float)));
-        CUDA_CHECK(cudaMemcpy(d_ld, h_ld.data(), h_ld.size() * sizeof(half), cudaMemcpyHostToDevice));
+        law33::GuardedBuf<half> d_ld(h_ld.size());
+        law33::GuardedBuf<float> d_lora(ref_lora.size());
+        d_ld.upload(h_ld);
+        d_qout.poison_and_verify(static_cast<uint8_t>(ri));
+        d_oscales.poison_and_verify(static_cast<uint8_t>(ri));
+        d_lora.poison_and_verify(static_cast<uint8_t>(ri));
+        d_regime.poison_and_verify(static_cast<uint8_t>(ri));
 
         float us = timer.measure_us([&]() {
             ES_CHECK(es_fused_smooth_nvfp4_lora_down_f16(
-                d_x, d_smooth, d_ld, d_qout, d_oscales, d_lora, d_regime,
+                d_x.ptr(), d_smooth.ptr(), d_ld.ptr(), d_qout.ptr(), d_oscales.ptr(), d_lora.ptr(), d_regime.ptr(),
                 M, K, R, 0, global_scale, nullptr));
         }, 1, 3);
+        bool c_ok = d_qout.verify_canaries("smooth_nvfp4_q") && d_oscales.verify_canaries("smooth_nvfp4_sc") &&
+                    d_lora.verify_canaries("smooth_nvfp4_lora") && d_regime.verify_canaries("smooth_nvfp4_reg");
 
-        std::vector<uint8_t> got_qout(ref_qout.size());
-        std::vector<uint8_t> got_oscales(ref_oscales.size());
-        std::vector<float> got_lora(ref_lora.size());
-        int32_t got_regime = -1;
-        CUDA_CHECK(cudaMemcpy(got_qout.data(), d_qout, got_qout.size(), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_oscales.data(), d_oscales, got_oscales.size(), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_lora.data(), d_lora, got_lora.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(&got_regime, d_regime, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> got_qout = d_qout.download(), got_oscales = d_oscales.download();
+        std::vector<float> got_lora = d_lora.download();
+        int32_t got_regime = d_regime.download()[0];
+        bool finite_ok = true;
+        for (float v : got_lora) if (!std::isfinite(v)) { finite_ok = false; break; }
 
         int q_diff = 0, sc_diff = 0;
         for (size_t i = 0; i < ref_qout.size(); ++i) if (got_qout[i] != ref_qout[i]) ++q_diff;
@@ -277,41 +272,31 @@ void test_fused_smooth_nvfp4_lora_down(int& fail_count) {
 
         ErrStats e = compute_err_f32(got_lora.data(), ref_lora.data(), ref_lora.size());
         int expected_regime = (R <= 32) ? 0 : 1;
-        bool ok = (q_diff == 0) && (sc_diff == 0) && (got_regime == expected_regime) && (e.rel_l2 < 1e-3f);
+        bool ok = c_ok && finite_ok && (q_diff == 0) && (sc_diff == 0) && (got_regime == expected_regime) && (e.rel_l2 < 1e-3f);
         char label[64];
         std::snprintf(label, sizeof(label), "fused_smooth_nvfp4_lora_R%d_reg%d", R, got_regime);
         report_case(label, ok, e.max_abs, e.rel_l2, us, 0.0, 0.0, fail_count);
-
-        CUDA_CHECK(cudaFree(d_ld));
-        CUDA_CHECK(cudaFree(d_lora));
     }
 
     // Negative-control sabotage arm: perturb smooth vector and verify qout/oscales diverge.
     std::vector<half> bad_smooth = h_smooth;
     for (int k = 0; k < 16; ++k) bad_smooth[k] = f32_to_f16(f16_to_f32(bad_smooth[k]) * 4.0f);
-    CUDA_CHECK(cudaMemcpy(d_smooth, bad_smooth.data(), bad_smooth.size() * sizeof(half), cudaMemcpyHostToDevice));
-    half* d_ld_s = nullptr;
-    float* d_lora_s = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_ld_s, K * 16 * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_lora_s, M * 16 * sizeof(float)));
-    CUDA_CHECK(cudaMemset(d_ld_s, 0, K * 16 * sizeof(half)));
+    d_smooth.upload(bad_smooth);
+    law33::GuardedBuf<half> d_ld_s(static_cast<size_t>(K * 16));
+    law33::GuardedBuf<float> d_lora_s(static_cast<size_t>(M * 16));
+    CUDA_CHECK(cudaMemset(d_ld_s.ptr(), 0, K * 16 * sizeof(half)));
+    d_qout.poison_and_verify(9);
+    d_oscales.poison_and_verify(9);
+    d_lora_s.poison_and_verify(9);
     ES_CHECK(es_fused_smooth_nvfp4_lora_down_f16(
-        d_x, d_smooth, d_ld_s, d_qout, d_oscales, d_lora_s, d_regime,
+        d_x.ptr(), d_smooth.ptr(), d_ld_s.ptr(), d_qout.ptr(), d_oscales.ptr(), d_lora_s.ptr(), d_regime.ptr(),
         M, K, 16, 0, global_scale, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<uint8_t> sab_oscales(ref_oscales.size());
-    CUDA_CHECK(cudaMemcpy(sab_oscales.data(), d_oscales, sab_oscales.size(), cudaMemcpyDeviceToHost));
+    bool sc_ok = d_qout.verify_canaries("smooth_nvfp4_sab_q") && d_oscales.verify_canaries("smooth_nvfp4_sab_sc");
+    std::vector<uint8_t> sab_oscales = d_oscales.download();
     int sab_diff = 0;
     for (size_t i = 0; i < ref_oscales.size(); ++i) if (sab_oscales[i] != ref_oscales[i]) ++sab_diff;
-    report_case("fused_smooth_nvfp4_sabotage_ctl", sab_diff > 0, static_cast<float>(sab_diff), 0.0f, 0.0f, 0.0, 0.0, fail_count);
-
-    CUDA_CHECK(cudaFree(d_ld_s));
-    CUDA_CHECK(cudaFree(d_lora_s));
-    CUDA_CHECK(cudaFree(d_x));
-    CUDA_CHECK(cudaFree(d_smooth));
-    CUDA_CHECK(cudaFree(d_qout));
-    CUDA_CHECK(cudaFree(d_oscales));
-    CUDA_CHECK(cudaFree(d_regime));
+    report_case("fused_smooth_nvfp4_sabotage_ctl", sc_ok && sab_diff > 0, static_cast<float>(sab_diff), 0.0f, 0.0f, 0.0, 0.0, fail_count);
 }
 
 // ============================================================================
@@ -363,38 +348,35 @@ void test_streamk_grouped_moe_expbias(int& fail_count) {
     const int expected_tiles = expected_m_blocks * n_blocks;
     const int max_tiles = ((total_tokens + num_experts * 16) / 16 + 1) * n_blocks;
 
-    half *d_x = nullptr, *d_scales = nullptr, *d_y = nullptr;
-    uint8_t* d_w = nullptr;
-    int32_t *d_offsets = nullptr, *d_counters = nullptr, *d_audit = nullptr, *d_align_err = nullptr;
-    float* d_partial = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_w, h_w.size()));
-    CUDA_CHECK(cudaMalloc(&d_scales, h_scales.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_offsets, h_offsets.size() * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_y, ref_y.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_partial, ref_y.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_counters, max_tiles * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_audit, max_tiles * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_align_err, sizeof(int32_t)));
-
-    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_scales, h_scales.data(), h_scales.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_offsets, h_offsets.data(), h_offsets.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<half> d_x(h_x.size()), d_scales(h_scales.size()), d_y(ref_y.size());
+    law33::GuardedBuf<uint8_t> d_w(h_w.size());
+    law33::GuardedBuf<int32_t> d_offsets(h_offsets.size()), d_counters(max_tiles), d_audit(max_tiles), d_align_err(1);
+    law33::GuardedBuf<float> d_partial(ref_y.size());
+    d_x.upload(h_x);
+    d_w.upload(h_w);
+    d_scales.upload(h_scales);
+    d_offsets.upload(h_offsets);
+    d_y.poison_and_verify();
+    d_partial.poison_and_verify();
+    d_counters.poison_and_verify();
+    d_audit.poison_and_verify(); d_align_err.poison_and_verify();
 
     CudaTimer timer;
     float us = timer.measure_us([&]() {
         ES_CHECK(es_streamk_grouped_moe_expbias_f16(
-            d_x, d_w, d_scales, d_offsets, d_y, d_partial, d_counters, d_audit, d_align_err,
+            d_x.ptr(), d_w.ptr(), d_scales.ptr(), d_offsets.ptr(), d_y.ptr(), d_partial.ptr(),
+            d_counters.ptr(), d_audit.ptr(), d_align_err.ptr(),
             num_experts, total_tokens, N, K, num_ctas, nullptr));
     }, 1, 3);
+    bool c_ok = d_y.verify_canaries("streamk_y") && d_partial.verify_canaries("streamk_partial") &&
+                d_counters.verify_canaries("streamk_ctrs") && d_audit.verify_canaries("streamk_audit") &&
+                d_align_err.verify_canaries("streamk_align");
 
-    std::vector<half> got_y(ref_y.size());
-    std::vector<int32_t> got_audit(max_tiles, 0);
-    int32_t align_err = -1;
-    CUDA_CHECK(cudaMemcpy(got_y.data(), d_y, got_y.size() * sizeof(half), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_audit.data(), d_audit, got_audit.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(&align_err, d_align_err, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    std::vector<half> got_y = d_y.download();
+    std::vector<int32_t> got_audit = d_audit.download();
+    int32_t align_err = d_align_err.download()[0];
+    bool finite_ok = true;
+    for (half v : got_y) if (!std::isfinite(f16_to_f32(v))) { finite_ok = false; break; }
 
     ErrStats e = compute_err_f16(got_y.data(), ref_y.data(), ref_y.size());
     const int k_blocks = K / 32;
@@ -405,30 +387,22 @@ void test_streamk_grouped_moe_expbias(int& fail_count) {
     for (int t = expected_tiles; t < max_tiles; ++t) {
         if (got_audit[t] != 0) ++audit_bad;
     }
-    bool ok = (e.max_abs < 0.05f) && (e.rel_l2 < 2e-3f) && (audit_bad == 0) && (align_err == 0);
+    bool ok = c_ok && finite_ok && (e.max_abs < 0.05f) && (e.rel_l2 < 2e-3f) && (audit_bad == 0) && (align_err == 0);
     report_case("streamk_grouped_moe_expbias", ok, e.max_abs, e.rel_l2, us, 0.0, 0.0, fail_count);
 
     // Negative-control sabotage arm: corrupt scales by 2x and verify error exceeds tolerance.
     std::vector<half> bad_scales = h_scales;
     for (auto& s : bad_scales) s = f32_to_f16(f16_to_f32(s) * 2.0f);
-    CUDA_CHECK(cudaMemcpy(d_scales, bad_scales.data(), bad_scales.size() * sizeof(half), cudaMemcpyHostToDevice));
+    d_scales.upload(bad_scales); d_y.poison_and_verify(1);
     ES_CHECK(es_streamk_grouped_moe_expbias_f16(
-        d_x, d_w, d_scales, d_offsets, d_y, d_partial, d_counters, d_audit, d_align_err,
+        d_x.ptr(), d_w.ptr(), d_scales.ptr(), d_offsets.ptr(), d_y.ptr(), d_partial.ptr(),
+        d_counters.ptr(), d_audit.ptr(), d_align_err.ptr(),
         num_experts, total_tokens, N, K, num_ctas, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(got_y.data(), d_y, got_y.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    bool sab_c_ok = d_y.verify_canaries("streamk_y_sab");
+    got_y = d_y.download();
     ErrStats e_sab = compute_err_f16(got_y.data(), ref_y.data(), ref_y.size());
-    report_case("streamk_grouped_moe_sabotage_ctl", e_sab.rel_l2 > 0.5f, e_sab.max_abs, e_sab.rel_l2, 0.0f, 0.0, 0.0, fail_count);
-
-    CUDA_CHECK(cudaFree(d_x));
-    CUDA_CHECK(cudaFree(d_w));
-    CUDA_CHECK(cudaFree(d_scales));
-    CUDA_CHECK(cudaFree(d_offsets));
-    CUDA_CHECK(cudaFree(d_y));
-    CUDA_CHECK(cudaFree(d_partial));
-    CUDA_CHECK(cudaFree(d_counters));
-    CUDA_CHECK(cudaFree(d_audit));
-    CUDA_CHECK(cudaFree(d_align_err));
+    report_case("streamk_grouped_moe_sabotage_ctl", sab_c_ok && e_sab.rel_l2 > 0.5f, e_sab.max_abs, e_sab.rel_l2, 0.0f, 0.0, 0.0, fail_count);
 }
 
 // ============================================================================
@@ -502,51 +476,41 @@ void test_fp8_w8a8_twolevel_fp32_promo(int& fail_count) {
         }
     }
 
-    uint8_t *d_a = nullptr, *d_b = nullptr;
-    float *d_sa = nullptr, *d_sb = nullptr, *d_amax = nullptr;
-    half* d_y = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_a, h_a.size()));
-    CUDA_CHECK(cudaMalloc(&d_b, h_b.size()));
-    CUDA_CHECK(cudaMalloc(&d_sa, h_sa.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_sb, h_sb.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_y, ref_y.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_amax, sizeof(float)));
-
-    CUDA_CHECK(cudaMemcpy(d_a, h_a.data(), h_a.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), h_b.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sa, h_sa.data(), h_sa.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sb, h_sb.data(), h_sb.size() * sizeof(float), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<uint8_t> d_a(h_a.size()), d_b(h_b.size());
+    law33::GuardedBuf<float> d_sa(h_sa.size()), d_sb(h_sb.size()), d_amax(1);
+    law33::GuardedBuf<half> d_y(ref_y.size());
+    d_a.upload(h_a);
+    d_b.upload(h_b);
+    d_sa.upload(h_sa);
+    d_sb.upload(h_sb);
+    d_y.poison_and_verify(); d_amax.poison_and_verify();
 
     CudaTimer timer;
     float us = timer.measure_us([&]() {
         ES_CHECK(es_fp8_w8a8_twolevel_fp32_promo_f16(
-            d_a, d_b, d_sa, d_sb, d_y, d_amax, M, N, K, 0, nullptr));
+            d_a.ptr(), d_b.ptr(), d_sa.ptr(), d_sb.ptr(), d_y.ptr(), d_amax.ptr(), M, N, K, 0, nullptr));
     }, 1, 3);
+    bool c_ok = d_y.verify_canaries("fp8_promo_y") && d_amax.verify_canaries("fp8_promo_amax");
 
-    std::vector<half> got_y(ref_y.size());
-    float got_amax = 0.0f;
-    CUDA_CHECK(cudaMemcpy(got_y.data(), d_y, got_y.size() * sizeof(half), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(&got_amax, d_amax, sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<half> got_y = d_y.download();
+    float got_amax = d_amax.download()[0];
+    bool finite_ok = std::isfinite(got_amax);
+    for (half v : got_y) if (!std::isfinite(f16_to_f32(v))) { finite_ok = false; break; }
 
     ErrStats e = compute_err_f16(got_y.data(), ref_y.data(), ref_y.size());
     bool amax_ok = std::fabs(got_amax - ref_amax) <= 1e-2f;
-    bool ok = (e.rel_l2 < 1e-3f) && amax_ok;
+    bool ok = c_ok && finite_ok && (e.rel_l2 < 1e-3f) && amax_ok;
     report_case("fp8_w8a8_twolevel_fp32_promo_K8192", ok, e.max_abs, e.rel_l2, us, 0.0, 0.0, fail_count);
 
     // Negative-control sabotage arm: disable two-level promotion -> FP22 drift > 10%
+    d_y.poison_and_verify(1); d_amax.poison_and_verify(1);
     ES_CHECK(es_fp8_w8a8_twolevel_fp32_promo_f16(
-        d_a, d_b, d_sa, d_sb, d_y, d_amax, M, N, K, 1, nullptr));
+        d_a.ptr(), d_b.ptr(), d_sa.ptr(), d_sb.ptr(), d_y.ptr(), d_amax.ptr(), M, N, K, 1, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(got_y.data(), d_y, got_y.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    bool sab_c_ok = d_y.verify_canaries("fp8_promo_y_sab") && d_amax.verify_canaries("fp8_promo_amax_sab");
+    got_y = d_y.download();
     ErrStats e_sab = compute_err_f16(got_y.data(), ref_y.data(), ref_y.size());
-    report_case("fp8_w8a8_no_promo_drift_sabotage", e_sab.rel_l2 > 0.10f, e_sab.max_abs, e_sab.rel_l2, 0.0f, 0.0, 0.0, fail_count);
-
-    CUDA_CHECK(cudaFree(d_a));
-    CUDA_CHECK(cudaFree(d_b));
-    CUDA_CHECK(cudaFree(d_sa));
-    CUDA_CHECK(cudaFree(d_sb));
-    CUDA_CHECK(cudaFree(d_y));
-    CUDA_CHECK(cudaFree(d_amax));
+    report_case("fp8_w8a8_no_promo_drift_sabotage", sab_c_ok && e_sab.rel_l2 > 0.10f, e_sab.max_abs, e_sab.rel_l2, 0.0f, 0.0, 0.0, fail_count);
 }
 
 // ============================================================================
@@ -597,41 +561,34 @@ void test_nvfp4_schur_replay_scale(int& fail_count) {
         }
     }
 
-    float *d_w = nullptr, *d_H = nullptr, *d_loss_schur = nullptr, *d_loss_naive = nullptr;
-    uint8_t *d_q_schur = nullptr, *d_sc_schur = nullptr, *d_q_naive = nullptr, *d_sc_naive = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_H, h_H.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_q_schur, M * (K / 2)));
-    CUDA_CHECK(cudaMalloc(&d_sc_schur, M * num_groups));
-    CUDA_CHECK(cudaMalloc(&d_loss_schur, M * num_groups * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_q_naive, M * (K / 2)));
-    CUDA_CHECK(cudaMalloc(&d_sc_naive, M * num_groups));
-    CUDA_CHECK(cudaMalloc(&d_loss_naive, M * num_groups * sizeof(float)));
-
-    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_H, h_H.data(), h_H.size() * sizeof(float), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<float> d_w(h_w.size()), d_H(h_H.size()), d_loss_schur(M * num_groups), d_loss_naive(M * num_groups);
+    law33::GuardedBuf<uint8_t> d_q_schur(M * (K / 2)), d_sc_schur(M * num_groups), d_q_naive(M * (K / 2)), d_sc_naive(M * num_groups);
+    d_w.upload(h_w); d_H.upload(h_H);
+    d_q_schur.poison_and_verify();
+    d_sc_schur.poison_and_verify();
+    d_loss_schur.poison_and_verify();
+    d_q_naive.poison_and_verify();
+    d_sc_naive.poison_and_verify();
+    d_loss_naive.poison_and_verify();
 
     CudaTimer timer;
     float us = timer.measure_us([&]() {
         ES_CHECK(es_nvfp4_schur_replay_scale_f32(
-            d_w, d_H, d_q_schur, d_sc_schur, d_loss_schur,
+            d_w.ptr(), d_H.ptr(), d_q_schur.ptr(), d_sc_schur.ptr(), d_loss_schur.ptr(),
             M, K, 1.0f, 0.01f, 0, nullptr));
     }, 1, 3);
 
     ES_CHECK(es_nvfp4_schur_replay_scale_f32(
-        d_w, d_H, d_q_naive, d_sc_naive, d_loss_naive,
+        d_w.ptr(), d_H.ptr(), d_q_naive.ptr(), d_sc_naive.ptr(), d_loss_naive.ptr(),
         M, K, 1.0f, 0.01f, 1, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
+    bool c_ok = d_q_schur.verify_canaries("schur_q") && d_sc_schur.verify_canaries("schur_sc") &&
+                d_loss_schur.verify_canaries("schur_loss") && d_q_naive.verify_canaries("naive_q") &&
+                d_sc_naive.verify_canaries("naive_sc") && d_loss_naive.verify_canaries("naive_loss");
 
-    std::vector<uint8_t> got_q_schur(M * (K / 2)), got_sc_schur(M * num_groups);
-    std::vector<uint8_t> got_q_naive(M * (K / 2)), got_sc_naive(M * num_groups);
-    std::vector<float> got_loss_schur(M * num_groups), got_loss_naive(M * num_groups);
-    CUDA_CHECK(cudaMemcpy(got_q_schur.data(), d_q_schur, got_q_schur.size(), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_sc_schur.data(), d_sc_schur, got_sc_schur.size(), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_loss_schur.data(), d_loss_schur, got_loss_schur.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_q_naive.data(), d_q_naive, got_q_naive.size(), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_sc_naive.data(), d_sc_naive, got_sc_naive.size(), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_loss_naive.data(), d_loss_naive, got_loss_naive.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> got_q_schur = d_q_schur.download(), got_sc_schur = d_sc_schur.download();
+    std::vector<uint8_t> got_q_naive = d_q_naive.download(), got_sc_naive = d_sc_naive.download();
+    std::vector<float> got_loss_schur = d_loss_schur.download(), got_loss_naive = d_loss_naive.download();
 
     // Verify E4M3 [1..126] invariants + finite losses + strict curvature loss improvement.
     int inv_bad = 0;
@@ -641,7 +598,7 @@ void test_nvfp4_schur_replay_scale(int& fail_count) {
             uint8_t sc = got_sc_schur[m * num_groups + g];
             float ls = got_loss_schur[m * num_groups + g];
             float ln = got_loss_naive[m * num_groups + g];
-            if (std::isnan(ls) || std::isinf(ls)) ++inv_bad;
+            if (!std::isfinite(ls) || !std::isfinite(ln)) ++inv_bad;
             if (m == 0) {
                 if (sc != 0u) ++inv_bad;
             } else {
@@ -673,20 +630,11 @@ void test_nvfp4_schur_replay_scale(int& fail_count) {
     }
 
     float ratio = static_cast<float>(sum_loss_schur / (sum_loss_naive + 1e-12));
-    bool ok = (inv_bad == 0) && (sum_loss_schur < sum_loss_naive * 0.75);
+    bool ok = c_ok && (inv_bad == 0) && (sum_loss_schur < sum_loss_naive * 0.75);
     report_case("nvfp4_schur_replay_scale", ok, static_cast<float>(inv_bad), ratio, us, 0.0, 0.0, fail_count);
     // Negative-control arm: disabling Schur replay gives significantly higher curvature loss.
     report_case("nvfp4_schur_naive_sabotage_ctl", sum_loss_naive > sum_loss_schur * 1.3,
                 static_cast<float>(sum_loss_naive), static_cast<float>(sum_loss_schur), 0.0f, 0.0, 0.0, fail_count);
-
-    CUDA_CHECK(cudaFree(d_w));
-    CUDA_CHECK(cudaFree(d_H));
-    CUDA_CHECK(cudaFree(d_q_schur));
-    CUDA_CHECK(cudaFree(d_sc_schur));
-    CUDA_CHECK(cudaFree(d_loss_schur));
-    CUDA_CHECK(cudaFree(d_q_naive));
-    CUDA_CHECK(cudaFree(d_sc_naive));
-    CUDA_CHECK(cudaFree(d_loss_naive));
 }
 
 // ============================================================================
@@ -712,33 +660,32 @@ void test_wht_reg_shuffle_pow2(int& fail_count) {
         }
         for (int c = 0; c < D; ++c) h_km[c] /= static_cast<float>(num_rows);
 
-        half *d_q = nullptr, *d_qh = nullptr, *d_k = nullptr, *d_kh = nullptr, *d_khh = nullptr;
-        float *d_km = nullptr, *d_kmh = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_qh, h_q.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_kh, h_k.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_khh, h_k.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_km, D * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_kmh, D * sizeof(float)));
-
-        CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_km, h_km.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+        law33::GuardedBuf<half> d_q(h_q.size()), d_qh(h_q.size()), d_k(h_k.size()), d_kh(h_k.size()), d_khh(h_k.size());
+        law33::GuardedBuf<float> d_km(D), d_kmh(D);
+        d_q.upload(h_q);
+        d_k.upload(h_k);
+        d_km.upload(h_km);
+        d_qh.poison_and_verify();
+        d_kh.poison_and_verify();
+        d_khh.poison_and_verify();
+        d_kmh.poison_and_verify();
 
         float us = timer.measure_us([&]() {
-            ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_k, d_kh, d_km, d_kmh, num_rows, 1, D, D, nullptr));
+            ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_k.ptr(), d_kh.ptr(), d_km.ptr(), d_kmh.ptr(), num_rows, 1, D, D, nullptr));
         }, 1, 3);
-        ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_q, d_qh, nullptr, nullptr, num_rows, 0, D, D, nullptr));
-        ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_kh, d_khh, nullptr, nullptr, num_rows, 0, D, D, nullptr));
+        ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_q.ptr(), d_qh.ptr(), nullptr, nullptr, num_rows, 0, D, D, nullptr));
+        ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_kh.ptr(), d_khh.ptr(), nullptr, nullptr, num_rows, 0, D, D, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
+        bool c_ok = d_qh.verify_canaries("wht_qh") && d_kh.verify_canaries("wht_kh") &&
+                    d_khh.verify_canaries("wht_khh") && d_kmh.verify_canaries("wht_kmh");
 
-        std::vector<half> got_qh(h_q.size()), got_kh(h_k.size()), got_khh(h_k.size());
-        std::vector<float> got_kmh(D);
-        CUDA_CHECK(cudaMemcpy(got_qh.data(), d_qh, got_qh.size() * sizeof(half), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_kh.data(), d_kh, got_kh.size() * sizeof(half), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_khh.data(), d_khh, got_khh.size() * sizeof(half), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_kmh.data(), d_kmh, D * sizeof(float), cudaMemcpyDeviceToHost));
+        std::vector<half> got_qh = d_qh.download(), got_kh = d_kh.download(), got_khh = d_khh.download();
+        std::vector<float> got_kmh = d_kmh.download();
+        bool finite_ok = true;
+        for (half v : got_qh) if (!std::isfinite(f16_to_f32(v))) finite_ok = false;
+        for (half v : got_kh) if (!std::isfinite(f16_to_f32(v))) finite_ok = false;
+        for (half v : got_khh) if (!std::isfinite(f16_to_f32(v))) finite_ok = false;
+        for (float v : got_kmh) if (!std::isfinite(v)) finite_ok = false;
 
         // 1. Orthogonality: (Q H)(K H)^T == Q K^T
         float max_dot_err = 0.0f;
@@ -772,18 +719,10 @@ void test_wht_reg_shuffle_pow2(int& fail_count) {
             max_inv_err = std::fmax(max_inv_err, std::fabs(f16_to_f32(got_khh[i]) - f16_to_f32(h_k[i])));
         }
 
-        bool ok = (max_dot_err < 0.08f) && (max_mean_err < 1e-5f) && (max_lin_err < 2e-3f) && (max_inv_err < 5e-3f);
+        bool ok = c_ok && finite_ok && (max_dot_err < 0.08f) && (max_mean_err < 1e-5f) && (max_lin_err < 2e-3f) && (max_inv_err < 5e-3f);
         char label[64];
         std::snprintf(label, sizeof(label), "wht_reg_shuffle_pow2_D%d", D);
         report_case(label, ok, max_dot_err, max_mean_err, us, 0.0, 0.0, fail_count);
-
-        CUDA_CHECK(cudaFree(d_q));
-        CUDA_CHECK(cudaFree(d_qh));
-        CUDA_CHECK(cudaFree(d_k));
-        CUDA_CHECK(cudaFree(d_kh));
-        CUDA_CHECK(cudaFree(d_khh));
-        CUDA_CHECK(cudaFree(d_km));
-        CUDA_CHECK(cudaFree(d_kmh));
     }
 
     // Non-power-of-two padding test: d_orig = 192 -> d_pad = 256 + sabotage truncation arm.
@@ -792,21 +731,19 @@ void test_wht_reg_shuffle_pow2(int& fail_count) {
     fill_rand_f16(h_q192, rng, -1.0f, 1.0f);
     fill_rand_f16(h_k192, rng, -1.0f, 1.0f);
 
-    half *d_q192 = nullptr, *d_q256 = nullptr, *d_k192 = nullptr, *d_k256 = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_q192, h_q192.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_q256, num_rows * d_pad * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_k192, h_k192.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_k256, num_rows * d_pad * sizeof(half)));
-    CUDA_CHECK(cudaMemcpy(d_q192, h_q192.data(), h_q192.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_k192, h_k192.data(), h_k192.size() * sizeof(half), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<half> d_q192(h_q192.size()), d_q256(num_rows * d_pad), d_k192(h_k192.size()), d_k256(num_rows * d_pad);
+    d_q192.upload(h_q192); d_k192.upload(h_k192);
+    d_q256.poison_and_verify(); d_k256.poison_and_verify();
 
-    ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_q192, d_q256, nullptr, nullptr, num_rows, 0, d_orig, d_pad, nullptr));
-    ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_k192, d_k256, nullptr, nullptr, num_rows, 0, d_orig, d_pad, nullptr));
+    ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_q192.ptr(), d_q256.ptr(), nullptr, nullptr, num_rows, 0, d_orig, d_pad, nullptr));
+    ES_CHECK(es_wht_reg_shuffle_pow2_f16(d_k192.ptr(), d_k256.ptr(), nullptr, nullptr, num_rows, 0, d_orig, d_pad, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
+    bool p_c_ok = d_q256.verify_canaries("wht_q256") && d_k256.verify_canaries("wht_k256");
 
-    std::vector<half> got_q256(num_rows * d_pad), got_k256(num_rows * d_pad);
-    CUDA_CHECK(cudaMemcpy(got_q256.data(), d_q256, got_q256.size() * sizeof(half), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_k256.data(), d_k256, got_k256.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    std::vector<half> got_q256 = d_q256.download(), got_k256 = d_k256.download();
+    bool p_fin = true;
+    for (half v : got_q256) if (!std::isfinite(f16_to_f32(v))) p_fin = false;
+    for (half v : got_k256) if (!std::isfinite(f16_to_f32(v))) p_fin = false;
 
     float max_full_err = 0.0f, max_trunc_err = 0.0f;
     for (int r = 0; r < num_rows; ++r) {
@@ -821,13 +758,8 @@ void test_wht_reg_shuffle_pow2(int& fail_count) {
         max_full_err = std::fmax(max_full_err, static_cast<float>(std::fabs(d_ref - d_full)));
         max_trunc_err = std::fmax(max_trunc_err, static_cast<float>(std::fabs(d_ref - d_trunc)));
     }
-    report_case("wht_reg_shuffle_pad_192_to_256", max_full_err < 0.05f, max_full_err, 0.0f, 0.0f, 0.0, 0.0, fail_count);
+    report_case("wht_reg_shuffle_pad_192_to_256", p_c_ok && p_fin && max_full_err < 0.05f, max_full_err, 0.0f, 0.0f, 0.0, 0.0, fail_count);
     report_case("wht_pad_truncation_sabotage_ctl", max_trunc_err > 1.0f, max_trunc_err, 0.0f, 0.0f, 0.0, 0.0, fail_count);
-
-    CUDA_CHECK(cudaFree(d_q192));
-    CUDA_CHECK(cudaFree(d_q256));
-    CUDA_CHECK(cudaFree(d_k192));
-    CUDA_CHECK(cudaFree(d_k256));
 }
 
 // ============================================================================
@@ -1010,118 +942,93 @@ void test_attn_hybrid_sink_fp16_tail_q(int& fail_count) {
     run_cpu_ref(n_early, 0, ref_hyb_fp8, ref_lse_fp8);
     run_cpu_ref(n_early, 1, ref_hyb_fp4, ref_lse_fp4);
 
-    half *d_q = nullptr, *d_ke = nullptr, *d_ve = nullptr, *d_out = nullptr;
-    float* d_lse = nullptr;
-    uint8_t *d_kt_fp8 = nullptr, *d_vt_fp8 = nullptr;
-    float *d_ks_fp8 = nullptr, *d_vs_fp8 = nullptr;
-    uint8_t *d_kt_fp4 = nullptr, *d_vt_fp4 = nullptr, *d_ks_fp4 = nullptr, *d_vs_fp4 = nullptr;
-    uint8_t *d_ka_fp4 = nullptr, *d_va_fp4 = nullptr, *d_ksa_fp4 = nullptr, *d_vsa_fp4 = nullptr;
+    law33::GuardedBuf<half> d_q(h_q.size()), d_ke(n_early * num_kv_heads * head_dim), d_ve(n_early * num_kv_heads * head_dim);
+    law33::GuardedBuf<half> d_out(h_q.size());
+    law33::GuardedBuf<float> d_lse(q_len * num_q_heads), d_ks_fp8(h_ks_fp8.size()), d_vs_fp8(h_vs_fp8.size());
+    law33::GuardedBuf<uint8_t> d_kt_fp8(h_k_fp8.size()), d_vt_fp8(h_v_fp8.size());
+    law33::GuardedBuf<uint8_t> d_kt_fp4(h_k_fp4_tail.size()), d_vt_fp4(h_v_fp4_tail.size());
+    law33::GuardedBuf<uint8_t> d_ks_fp4(h_ks_fp4_tail.size()), d_vs_fp4(h_vs_fp4_tail.size());
+    law33::GuardedBuf<uint8_t> d_ka_fp4(h_k_fp4_all.size()), d_va_fp4(h_v_fp4_all.size());
+    law33::GuardedBuf<uint8_t> d_ksa_fp4(h_ks_fp4_all.size()), d_vsa_fp4(h_vs_fp4_all.size());
 
-    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_ke, n_early * num_kv_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_ve, n_early * num_kv_heads * head_dim * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_out, h_q.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_lse, q_len * num_q_heads * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_kt_fp8, h_k_fp8.size()));
-    CUDA_CHECK(cudaMalloc(&d_vt_fp8, h_v_fp8.size()));
-    CUDA_CHECK(cudaMalloc(&d_ks_fp8, h_ks_fp8.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_vs_fp8, h_vs_fp8.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_kt_fp4, h_k_fp4_tail.size()));
-    CUDA_CHECK(cudaMalloc(&d_vt_fp4, h_v_fp4_tail.size()));
-    CUDA_CHECK(cudaMalloc(&d_ks_fp4, h_ks_fp4_tail.size()));
-    CUDA_CHECK(cudaMalloc(&d_vs_fp4, h_vs_fp4_tail.size()));
-    CUDA_CHECK(cudaMalloc(&d_ka_fp4, h_k_fp4_all.size()));
-    CUDA_CHECK(cudaMalloc(&d_va_fp4, h_v_fp4_all.size()));
-    CUDA_CHECK(cudaMalloc(&d_ksa_fp4, h_ks_fp4_all.size()));
-    CUDA_CHECK(cudaMalloc(&d_vsa_fp4, h_vs_fp4_all.size()));
-
-    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_ke, h_k_full.data(), n_early * num_kv_heads * head_dim * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_ve, h_v_full.data(), n_early * num_kv_heads * head_dim * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_kt_fp8, h_k_fp8.data(), h_k_fp8.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_vt_fp8, h_v_fp8.data(), h_v_fp8.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_ks_fp8, h_ks_fp8.data(), h_ks_fp8.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_vs_fp8, h_vs_fp8.data(), h_vs_fp8.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_kt_fp4, h_k_fp4_tail.data(), h_k_fp4_tail.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_vt_fp4, h_v_fp4_tail.data(), h_v_fp4_tail.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_ks_fp4, h_ks_fp4_tail.data(), h_ks_fp4_tail.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_vs_fp4, h_vs_fp4_tail.data(), h_vs_fp4_tail.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_ka_fp4, h_k_fp4_all.data(), h_k_fp4_all.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_va_fp4, h_v_fp4_all.data(), h_v_fp4_all.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_ksa_fp4, h_ks_fp4_all.data(), h_ks_fp4_all.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_vsa_fp4, h_vs_fp4_all.data(), h_vs_fp4_all.size(), cudaMemcpyHostToDevice));
+    d_q.upload(h_q);
+    d_ke.upload(std::vector<half>(h_k_full.begin(), h_k_full.begin() + n_early * num_kv_heads * head_dim));
+    d_ve.upload(std::vector<half>(h_v_full.begin(), h_v_full.begin() + n_early * num_kv_heads * head_dim));
+    d_kt_fp8.upload(h_k_fp8);
+    d_vt_fp8.upload(h_v_fp8);
+    d_ks_fp8.upload(h_ks_fp8);
+    d_vs_fp8.upload(h_vs_fp8);
+    d_kt_fp4.upload(h_k_fp4_tail);
+    d_vt_fp4.upload(h_v_fp4_tail);
+    d_ks_fp4.upload(h_ks_fp4_tail);
+    d_vs_fp4.upload(h_vs_fp4_tail);
+    d_ka_fp4.upload(h_k_fp4_all);
+    d_va_fp4.upload(h_v_fp4_all);
+    d_ksa_fp4.upload(h_ks_fp4_all);
+    d_vsa_fp4.upload(h_vs_fp4_all);
 
     CudaTimer timer;
-    std::vector<half> got_out(h_q.size());
-    std::vector<float> got_lse(q_len * num_q_heads);
-
     // 1. Hybrid FP16 sink (N_early=256) + FP8 tail
+    d_out.poison_and_verify(); d_lse.poison_and_verify();
     float us_fp8 = timer.measure_us([&]() {
         ES_CHECK(es_attn_hybrid_sink_fp16_tail_q_f16(
-            d_q, d_ke, d_ve, d_kt_fp8, d_vt_fp8, d_ks_fp8, d_vs_fp8, d_out, d_lse,
-            bsz, q_len, kv_len, n_early, num_q_heads, num_kv_heads, head_dim,
+            d_q.ptr(), d_ke.ptr(), d_ve.ptr(), d_kt_fp8.ptr(), d_vt_fp8.ptr(), d_ks_fp8.ptr(), d_vs_fp8.ptr(),
+            d_out.ptr(), d_lse.ptr(), bsz, q_len, kv_len, n_early, num_q_heads, num_kv_heads, head_dim,
             sm_scale, 1, q_offset, 0, nullptr));
     }, 1, 3);
-    CUDA_CHECK(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_lse.data(), d_lse, got_lse.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    bool c_fp8 = d_out.verify_canaries("hybrid_fp8_out") && d_lse.verify_canaries("hybrid_fp8_lse");
+    std::vector<half> got_out = d_out.download();
+    std::vector<float> got_lse = d_lse.download();
+    bool fin_fp8 = true;
+    for (half v : got_out) if (!std::isfinite(f16_to_f32(v))) fin_fp8 = false;
+    for (float v : got_lse) if (!std::isfinite(v)) fin_fp8 = false;
     ErrStats e_fp8 = compute_err_f16(got_out.data(), ref_hyb_fp8.data(), ref_hyb_fp8.size());
     ErrStats el_fp8 = compute_err_f32(got_lse.data(), ref_lse_fp8.data(), ref_lse_fp8.size());
     report_case("attn_hybrid_sink256_fp8_tail",
-                (e_fp8.max_abs < 5e-3f) && (el_fp8.max_abs < 2e-4f),
+                c_fp8 && fin_fp8 && (e_fp8.max_abs < 5e-3f) && (el_fp8.max_abs < 2e-4f),
                 e_fp8.max_abs, el_fp8.max_abs, us_fp8, 0.0, 0.0, fail_count);
 
     // 2. Hybrid FP16 sink (N_early=256) + NVFP4 tail (with CUDA-event roofline)
+    d_out.poison_and_verify(1); d_lse.poison_and_verify(1);
     const double bytes_moved = (double)(bsz * q_len * num_q_heads * head_dim) * sizeof(half) * 2.0
                              + (double)(bsz * n_early * num_kv_heads * head_dim) * sizeof(half) * 2.0
                              + (double)(bsz * (kv_len - n_early) * num_kv_heads * (head_dim / 2)) * 2.0;
     const law33::RooflineMetrics rm_fp4 = law33::measure_roofline(2, 10, bytes_moved, [&]() {
         ES_CHECK(es_attn_hybrid_sink_fp16_tail_q_f16(
-            d_q, d_ke, d_ve, d_kt_fp4, d_vt_fp4, d_ks_fp4, d_vs_fp4, d_out, d_lse,
-            bsz, q_len, kv_len, n_early, num_q_heads, num_kv_heads, head_dim,
+            d_q.ptr(), d_ke.ptr(), d_ve.ptr(), d_kt_fp4.ptr(), d_vt_fp4.ptr(), d_ks_fp4.ptr(), d_vs_fp4.ptr(),
+            d_out.ptr(), d_lse.ptr(), bsz, q_len, kv_len, n_early, num_q_heads, num_kv_heads, head_dim,
             sm_scale, 1, q_offset, 1, nullptr));
     });
+    bool c_fp4 = d_out.verify_canaries("hybrid_fp4_out") && d_lse.verify_canaries("hybrid_fp4_lse");
     const float us_fp4 = static_cast<float>(rm_fp4.ms * 1000.0);
-    CUDA_CHECK(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_lse.data(), d_lse, got_lse.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    got_out = d_out.download();
+    got_lse = d_lse.download();
+    bool fin_fp4 = true;
+    for (half v : got_out) if (!std::isfinite(f16_to_f32(v))) fin_fp4 = false;
+    for (float v : got_lse) if (!std::isfinite(v)) fin_fp4 = false;
     ErrStats e_fp4 = compute_err_f16(got_out.data(), ref_hyb_fp4.data(), ref_hyb_fp4.size());
     ErrStats el_fp4 = compute_err_f32(got_lse.data(), ref_lse_fp4.data(), ref_lse_fp4.size());
     ErrStats e_hyb_vs_exact = compute_err_f16(got_out.data(), ref_exact_fp16.data(), ref_exact_fp16.size());
     report_case("attn_hybrid_sink256_nvfp4_tail",
-                (e_fp4.max_abs < 5e-3f) && (el_fp4.max_abs < 2e-4f),
+                c_fp4 && fin_fp4 && (e_fp4.max_abs < 5e-3f) && (el_fp4.max_abs < 2e-4f),
                 e_fp4.max_abs, el_fp4.max_abs, us_fp4, bytes_moved, 0.0, fail_count);
     std::printf("[ROOFLINE] attn_hybrid_sink256_nvfp4_tail: %.4f ms, %.1f GB/s (%.1f%% HBM roof)\n",
                 rm_fp4.ms, rm_fp4.gbs, rm_fp4.pct_roof);
 
     // 3. Negative-control sabotage arm: uniform NVFP4 (n_early = 0, no sink protection)
     //    exhibits much larger error vs exact FP16 attention than hybrid sink256.
+    d_out.poison_and_verify(2); d_lse.poison_and_verify(2);
     ES_CHECK(es_attn_hybrid_sink_fp16_tail_q_f16(
-        d_q, nullptr, nullptr, d_ka_fp4, d_va_fp4, d_ksa_fp4, d_vsa_fp4, d_out, d_lse,
-        bsz, q_len, kv_len, 0, num_q_heads, num_kv_heads, head_dim,
+        d_q.ptr(), nullptr, nullptr, d_ka_fp4.ptr(), d_va_fp4.ptr(), d_ksa_fp4.ptr(), d_vsa_fp4.ptr(),
+        d_out.ptr(), d_lse.ptr(), bsz, q_len, kv_len, 0, num_q_heads, num_kv_heads, head_dim,
         sm_scale, 1, q_offset, 1, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(got_out.data(), d_out, got_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    bool c_sab = d_out.verify_canaries("hybrid_sab_out") && d_lse.verify_canaries("hybrid_sab_lse");
+    got_out = d_out.download();
     ErrStats e_unif_vs_exact = compute_err_f16(got_out.data(), ref_exact_fp16.data(), ref_exact_fp16.size());
     report_case("attn_uniform_nvfp4_sink_sabotage",
-                e_unif_vs_exact.max_abs > e_hyb_vs_exact.max_abs * 3.0f,
+                c_sab && e_unif_vs_exact.max_abs > e_hyb_vs_exact.max_abs * 3.0f,
                 e_unif_vs_exact.max_abs, e_hyb_vs_exact.max_abs, 0.0f, 0.0, 0.0, fail_count);
-
-    CUDA_CHECK(cudaFree(d_q));
-    CUDA_CHECK(cudaFree(d_ke));
-    CUDA_CHECK(cudaFree(d_ve));
-    CUDA_CHECK(cudaFree(d_out));
-    CUDA_CHECK(cudaFree(d_lse));
-    CUDA_CHECK(cudaFree(d_kt_fp8));
-    CUDA_CHECK(cudaFree(d_vt_fp8));
-    CUDA_CHECK(cudaFree(d_ks_fp8));
-    CUDA_CHECK(cudaFree(d_vs_fp8));
-    CUDA_CHECK(cudaFree(d_kt_fp4));
-    CUDA_CHECK(cudaFree(d_vt_fp4));
-    CUDA_CHECK(cudaFree(d_ks_fp4));
-    CUDA_CHECK(cudaFree(d_vs_fp4));
-    CUDA_CHECK(cudaFree(d_ka_fp4));
-    CUDA_CHECK(cudaFree(d_va_fp4));
-    CUDA_CHECK(cudaFree(d_ksa_fp4));
-    CUDA_CHECK(cudaFree(d_vsa_fp4));
 }
 
 } // namespace

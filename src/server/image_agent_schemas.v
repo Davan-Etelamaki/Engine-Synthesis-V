@@ -28,6 +28,25 @@ fn canonical_agent_op_enum_json(sel_only bool) string {
 	return '[${quoted.join(',')}]'
 }
 
+fn canonical_agent_client_op_names() []string {
+	mut out := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		if !spec.server_exec {
+			out << spec.op
+		}
+	}
+	return out
+}
+
+fn canonical_agent_client_op_enum_json() string {
+	names := canonical_agent_client_op_names()
+	mut quoted := []string{cap: names.len}
+	for name in names {
+		quoted << jstr(name)
+	}
+	return '[${quoted.join(',')}]'
+}
+
 fn canonical_agent_preprocessor_enum_json() string {
 	infos := diffusion.all_preprocessors()
 	mut quoted := []string{cap: infos.len}
@@ -80,6 +99,7 @@ fn image_agent_op_item_extra_props_json() string {
 fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch bool) string {
 	det_enum := canonical_agent_op_enum_json(false)
 	sel_enum := canonical_agent_op_enum_json(true)
+	client_enum := canonical_agent_client_op_enum_json()
 	pre_enum := canonical_agent_preprocessor_enum_json()
 	extra_op_props := image_agent_op_item_extra_props_json()
 	mut web_tail := ''
@@ -95,6 +115,7 @@ fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch boo
 	sel_desc := 'Build or refine a selection mask using canonical sel.* ops and stage the mask layer. Valid ops: ' +
 		canonical_agent_op_reference_text(true) +
 		'. Each item requires {"op":"<name>"} and accepts optional "mode", extended fields (color, color2, points, strokes, stops, mask_b_b64, invert, contiguous, use_selection), and numeric fields either inside "params" or at top level.'
+	layer_ops_desc := 'Apply live browser layer stack mutations (stack.create, stack.update, stack.delete, stack.reorder, stack.duplicate, stack.merge, stack.clip_mask, stack.mask_attach, style.clear, draw.text, svg) on the active client layer stack.'
 	ctrl_desc := 'Emit a structured interactive studio UI action to update controls, prompts, ControlNet settings, compare view, history, mask, or export dialog. ' +
 		'params keys per action: ' +
 		'set_params={steps,cfg_scale,strength,sampler,scheduler,seed,model,width,height,clip_skip,batch_size}; ' +
@@ -109,6 +130,7 @@ fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch boo
 		'{"type":"function","function":{"name":"analyze_image_region","description":"Compute RGB/luma mean, std, min, and max statistics for a normalized [x1,y1,x2,y2] region on base or a staged layer_id.","parameters":{"type":"object","properties":{"x1":{"type":"number","minimum":0,"maximum":1},"y1":{"type":"number","minimum":0,"maximum":1},"x2":{"type":"number","minimum":0,"maximum":1},"y2":{"type":"number","minimum":0,"maximum":1},"layer_id":{"type":"string","description":"Target layer: base or staged layer ID (e.g. S1). Defaults to current working image."}}}}},' +
 		'{"type":"function","function":{"name":"run_deterministic_ops","description":${jstr(det_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${det_enum}},"mode":{"type":"string"},"params":{"type":"object"},${extra_op_props}}}}}}}},' +
 		'{"type":"function","function":{"name":"run_selection_mask","description":${jstr(sel_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"label":{"type":"string"},"ops":{"type":"array","minItems":1,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${sel_enum}},"mode":{"type":"string"},"params":{"type":"object"},${extra_op_props}}}}}}}},' +
+		'{"type":"function","function":{"name":"run_layer_ops","description":${jstr(layer_ops_desc)},"parameters":{"type":"object","required":["ops"],"properties":{"ops":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["op"],"additionalProperties":true,"properties":{"op":{"type":"string","enum":${client_enum}},"target":{"type":"string"},"layer":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"},"visible":{"type":"boolean"},"opacity":{"type":"number","minimum":0,"maximum":1},"blend":{"type":"string"},"index":{"type":"integer"},"text":{"type":"string"},"svg":{"type":"string"},"styles":{"type":"array","items":{"type":"object"}}}}}}}}},' +
 		'{"type":"function","function":{"name":"run_preprocessor_preview","description":"Run a ControlNet preprocessor (canny, depth, normal, lineart, openpose, seg, etc.) and stage a preview layer.","parameters":{"type":"object","required":["preprocessor"],"properties":{"preprocessor":{"type":"string","enum":${pre_enum}},"label":{"type":"string"},"invert":{"type":"boolean"},"dilate_radius":{"type":"integer","minimum":0},"threshold":{"type":"integer","minimum":0,"maximum":255},"low_thresh":{"type":"number","minimum":0,"maximum":1},"high_thresh":{"type":"number","minimum":0,"maximum":1},"gain":{"type":"number","exclusiveMinimum":0},"blur_radius":{"type":"integer","minimum":0}}}}},' +
 		'{"type":"function","function":{"name":"run_diffusion_edit","description":"Run a diffusion edit/inpaint pass using the active or specified model and stage the output layer. Bounds: strength in (0, 1], steps in [1, 100], cfg_scale in [0, 30].","parameters":{"type":"object","required":["prompt"],"properties":{"prompt":{"type":"string"},"negative_prompt":{"type":"string"},"model":{"type":"string"},"label":{"type":"string"},"strength":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Denoising strength in (0, 1]. Default 0.70."},"steps":{"type":"integer","minimum":1,"maximum":100,"description":"Optional inference steps (omit to use the active model\u0027s recommended default; turbo/hyper/lightning distilled models expect ~4-8 steps and are clamped if over)."},"cfg_scale":{"type":"number","minimum":0,"maximum":30,"description":"Optional CFG scale (omit to use the active model\u0027s recommended default; distilled models use low CFG ~1.0-2.0 and are clamped if over)."},"seed":{"type":"integer"}}}}},' +
 		'{"type":"function","function":{"name":"run_upscale_detail","description":"Upscale and optionally apply auto-levels, unsharp-mask, CAS sharpening, or film grain, then stage the output layer. Bounds: scale in (0, 4].","parameters":{"type":"object","properties":{"scale":{"type":"number","exclusiveMinimum":0,"maximum":4,"description":"Resize scale factor in (0, 4]. Default 1.5."},"resampler":{"type":"string","enum":["lanczos3","bicubic"]},"auto_levels":{"type":"boolean"},"sharpen_amount":{"type":"number","minimum":0,"maximum":4},"cas_amount":{"type":"number","minimum":0,"maximum":1},"grain_intensity":{"type":"number","minimum":0,"maximum":1},"grain_saturation_mix":{"type":"number","minimum":0,"maximum":1},"grain_seed":{"type":"integer"},"label":{"type":"string"}}}}},' +

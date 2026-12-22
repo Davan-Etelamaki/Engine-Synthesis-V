@@ -109,9 +109,7 @@ fn nc_test_rel_l2(a []f32, b []f32) f64 {
 }
 
 fn test_nemochonk_gpu_integration_hybrid_and_mtp() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	defer {
 		for p in allocs {
@@ -409,9 +407,7 @@ fn test_nemochonk_gpu_integration_hybrid_and_mtp() {
 }
 
 fn test_nemochonk_slot_snapshot_restore_and_commit_gpu() {
-	if !cuda.is_cuda_enabled() {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gdp_hv := 2
 	gdp_dk := 4
 	gdp_dv := 4
@@ -579,9 +575,7 @@ fn test_nemochonk_gdn_milestone_isolation_and_realloc_gpu() {
 }
 
 fn test_nemochonk_dsa_slot_cap_dynamic_grow_preserves_kv_gpu() {
-	if !cuda.is_cuda_enabled() || cuda.device_count() <= 0 {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	kv_heads := 2
 	hd := 256
 	dsa_hd := 128
@@ -777,9 +771,7 @@ fn nc_test_checked_upload_f32(vals []f32, mut allocs []voidptr) !&f32 {
 }
 
 fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
-	if !cuda.is_cuda_enabled() || cuda.device_count() <= 0 {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	defer {
 		for p in allocs {
@@ -1037,9 +1029,7 @@ fn test_nemochonk_image_spans_splice_clamp_and_graph_bypass_gpu() {
 }
 
 fn test_nemochonk_graphed_sampled_decode_and_telemetry_gpu() {
-	if !cuda.is_cuda_enabled() || cuda.device_count() <= 0 {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	defer {
 		for p in allocs {
@@ -1313,7 +1303,7 @@ fn nc_test_minimal_cfg(pattern string) loader.ModelConfig {
 }
 
 fn test_nemochonk_slot_lifecycle_commit_resize_free_gpu() {
-	if !cuda.is_cuda_enabled() || cuda.device_count() <= 0 { return }
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut mdl := Qwen4ExpModel{
 		manifest:    loader.ModelManifest{ cfg: nc_test_minimal_cfg('M*') }
 		cfg:         config.RuntimeConfig{ max_seq_len: 16 }
@@ -1393,7 +1383,7 @@ fn test_nemochonk_slot_lifecycle_commit_resize_free_gpu() {
 }
 
 fn test_nemochonk_mtp_seed_and_draft_guards_gpu() {
-	if !cuda.is_cuda_enabled() || cuda.device_count() <= 0 { return }
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut allocs := []voidptr{}
 	defer { for p in allocs { cuda.free_device(p) } }
 

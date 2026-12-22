@@ -3,7 +3,8 @@
 // Scope & shapes:
 //   - Single-threaded path (out_d < 256): (13, 37), (1, 5), (7, 65).
 //   - Multi-threaded pool dispatch path (out_d >= 256): 12 rounds of (317, 73).
-//   - Argmax reduction across cacheline-isolated slots at (317, 73).
+//   - Argmax reduction across cacheline-isolated slots at (317, 73) and
+//     fewer-rows-than-threads cases (1, 5, 13) to cover idle worker slices.
 //
 // Invariants:
 //   - Every output row matches an FP64 BF16-decoded dot product within 1e-4.
@@ -86,4 +87,32 @@ fn test_cpu_bf16_argmax_cacheline_isolated_slots() {
 	}
 	got_i := int(C.es_cpu_bf16_argmax(w.data, x.data, i32(out_d), i32(in_d)))
 	assert got_i == best_ref_i, 'argmax mismatch: got=${got_i} ref=${best_ref_i}'
+}
+
+fn test_cpu_bf16_argmax_fewer_rows_than_threads() {
+	in_d := 37
+	mut x := []f32{len: in_d}
+	for c in 0 .. in_d {
+		x[c] = f32(math.cos(f64(c + 2) * 0.29))
+	}
+	for out_d in [1, 5, 13] {
+		mut w := []u16{len: out_d * in_d}
+		mut best_ref_i := 0
+		mut best_ref_v := f64(-1e30)
+		for r in 0 .. out_d {
+			mut acc := f64(0.0)
+			for c in 0 .. in_d {
+				v := f32(math.sin(f64((r + 1) * 19 + (c + 1) * 7 + out_d * 3) * 0.17))
+				b := f32_to_bf16_bits(v)
+				w[r * in_d + c] = b
+				acc += f64(bf16_bits_to_f32(b)) * f64(x[c])
+			}
+			if acc > best_ref_v {
+				best_ref_v = acc
+				best_ref_i = r
+			}
+		}
+		got_i := int(C.es_cpu_bf16_argmax(w.data, x.data, i32(out_d), i32(in_d)))
+		assert got_i == best_ref_i, 'small argmax out_d=${out_d}: got=${got_i} ref=${best_ref_i}'
+	}
 }

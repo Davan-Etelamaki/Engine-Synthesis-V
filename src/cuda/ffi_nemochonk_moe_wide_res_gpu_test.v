@@ -154,9 +154,7 @@ fn nc_ox_wide_res_read_rmsnorm_cpu_fp64(
 }
 
 fn test_nemochonk_moe_mul24_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	num_experts := 3
 	top_k := 2
 	latent_dim := 128
@@ -592,9 +590,7 @@ fn test_nemochonk_gemv_mul24_decode_gpu() {
 }
 
 fn test_nemochonk_wide_res_read_raw_unnorm_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 	canary_n := 16
 	canary_u16 := u16(0x5a5a)
@@ -656,9 +652,7 @@ fn test_nemochonk_wide_res_read_raw_unnorm_gpu() {
 }
 
 fn test_nemochonk_wide_res_write_read_rmsnorm_parity_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 	canary_n := 16
 	canary_u16 := u16(0x5a5a)
@@ -780,9 +774,7 @@ fn test_nemochonk_wide_res_write_read_rmsnorm_parity_gpu() {
 }
 
 fn test_nemochonk_wide_res_real_dims_fp64_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 	canary_n := 16
 	canary_u16 := u16(0x5a5a)
@@ -947,9 +939,7 @@ fn test_nemochonk_wide_res_real_dims_fp64_gpu() {
 }
 
 fn test_nemochonk_gemv_4b6b_prewarm_and_ops_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

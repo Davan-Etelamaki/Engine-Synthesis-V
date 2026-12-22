@@ -40,9 +40,7 @@ fn q4gemv_w95_f16_to_f32(h u16) f32 {
 }
 
 fn test_gpu_exl3_dual_ab_rows1_4_8_16_parity() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	k := 2560
 	n_a := 512
 	n_b := 256
@@ -194,9 +192,7 @@ fn test_gpu_exl3_dual_ab_rows1_4_8_16_parity() {
 // parity at rows={4, 8} vs rows=1 scalar reference, 10x bit-exact determinism, and canary OOB proof.
 
 fn test_gpu_gemv_dense_dual_ple_cublas_parity() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	n_a := 10240
 	n_b := 2560
 	k := 2560
@@ -288,9 +284,7 @@ fn test_gpu_gemv_dense_dual_ple_cublas_parity() {
 }
 
 fn test_gpu_gemv_exl3_had_dual_l1_x_prod_shape_parity() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	k := 2560
 	n_a := 512
 	n_b := 512
@@ -432,9 +426,7 @@ fn test_gpu_gemv_exl3_had_dual_l1_x_prod_shape_parity() {
 }
 
 fn test_gpu_exl3_mma_z_r8_dual_and_had_parity() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	k_dim := 2560
 	n_a := 4096
 	n_b := 4096
@@ -561,9 +553,7 @@ fn test_gpu_exl3_mma_z_r8_dual_and_had_parity() {
 // at Qwen3.8-Flash-Next GDN prod shape (k=2560, n_a=8192, n_b=4096, n_da=32, n_db=32, bpw=3, cb=2).
 
 fn test_gpu_gemv_exl3_had_dual_ab_gdn_prod_shape_parity() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	k := 2560
 	n_a := 8192
 	n_b := 4096
@@ -766,9 +756,7 @@ fn test_gpu_gemv_exl3_had_dual_ab_gdn_prod_shape_parity() {
 // at Qwen3.8-Flash-Next out_proj / o_proj prod shape (k=4096, n=2560, bpw=3, cb=2, suh=nil).
 
 fn test_gpu_gemv_exl3_had_outproj_prod_shape_parity() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	k := 4096
 	n := 2560
 	bpw := 3
@@ -846,9 +834,7 @@ fn test_gpu_gemv_exl3_had_outproj_prod_shape_parity() {
 // output poison, 5x determinism, and CUDA-graph capture+replay bit-exactness.
 
 fn test_gpu_wave186_exl3_mma_z_argmax_parity_and_determinism() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -1029,9 +1015,7 @@ fn q4gemv_fc_alloc_zero(bytes u64, stream Stream) voidptr {
 // =============================================================================
 
 fn test_gpu_fc_bf16_fp8_quant_gemv_and_exl3_banded() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { stream_destroy(stream) }

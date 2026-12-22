@@ -112,8 +112,12 @@ fn test_http_core_setup_and_bounded_conn() {
 	sem := chan bool{cap: 1}
 	sem <- true
 	mut h_ptr := &h
-	th := spawn fn [mut ln, mut h_ptr, sem] () {
-		mut c := ln.accept() or { return }
+	accept_err_ch := chan string{cap: 1}
+	th := spawn fn [mut ln, mut h_ptr, sem, accept_err_ch] () {
+		mut c := ln.accept() or {
+			accept_err_ch <- err.msg()
+			return
+		}
 		defer {
 			_ = <-sem
 		}
@@ -128,6 +132,14 @@ fn test_http_core_setup_and_bounded_conn() {
 	n := cli.read(mut buf) or { 0 }
 	cli.close() or {}
 	th.wait()
+	mut accept_err := ''
+	select {
+		msg := <-accept_err_ch {
+			accept_err = msg
+		}
+		else {}
+	}
+	assert accept_err == '', 'unexpected ln.accept() error: ${accept_err}'
 	assert n > 0 && buf[..n].bytestr().contains('200 OK')
 	// Semaphore slot must have been released so we can acquire again without blocking
 	mut reacquired := false
@@ -710,8 +722,12 @@ fn test_ws_prefill_rfc6455_upgrade_prefill_commit_and_waking() {
 	}
 	addr := ln.addr() or { panic('addr: ${err}') }
 	mut h_ptr := &h_post
-	t := spawn fn [mut h_ptr, mut ln] () {
-		mut sconn := ln.accept() or { return }
+	accept_err_ch := chan string{cap: 1}
+	t := spawn fn [mut h_ptr, mut ln, accept_err_ch] () {
+		mut sconn := ln.accept() or {
+			accept_err_ch <- err.msg()
+			return
+		}
 		serve_tcp_conn(mut h_ptr, mut sconn)
 	}()
 
@@ -772,6 +788,14 @@ fn test_ws_prefill_rfc6455_upgrade_prefill_commit_and_waking() {
 	// Close cleanly
 	cli.write(cov_ws_mask_frame(0x08, [u8(0x03), 0xe8])) or {}
 	t.wait()
+	mut accept_err := ''
+	select {
+		msg := <-accept_err_ch {
+			accept_err = msg
+		}
+		else {}
+	}
+	assert accept_err == '', 'unexpected ln.accept() error: ${accept_err}'
 }
 
 fn test_slots_list_save_restore_erase_and_sleep_wake() {

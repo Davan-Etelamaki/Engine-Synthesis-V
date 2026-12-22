@@ -132,16 +132,37 @@ fn test_new_server_tool_context_and_execute() {
 	assert ctx.enabled
 
 	dt := execute_server_tool(mut ctx, 'req-1', 'conv-1', 'get_current_datetime', '{}')
-	assert dt.len > 0
+	dt_any := json2.decode[json2.Any](dt) or { panic('get_current_datetime invalid JSON: ${err}: ${dt}') }
+	dt_obj := dt_any.as_map()
+	assert (dt_obj['success'] or { json2.Any(false) }).bool(), 'get_current_datetime must succeed: ${dt}'
+	assert (dt_obj['utc'] or { json2.Any('') }).str().len > 0
 
 	stored := execute_server_tool(mut ctx, 'req-2', 'conv-1', 'store_memory', '{"content":"phase2 memory test","title":"p2"}')
-	assert stored.contains('storage_key')
+	stored_any := json2.decode[json2.Any](stored) or { panic('store_memory invalid JSON: ${err}: ${stored}') }
+	stored_obj := stored_any.as_map()
+	assert (stored_obj['success'] or { json2.Any(false) }).bool(), 'store_memory must succeed: ${stored}'
+	stored_key := (stored_obj['storage_key'] or { json2.Any('') }).str()
+	assert stored_key.len > 0, 'store_memory must return non-empty storage_key: ${stored}'
 
 	listed := execute_server_tool(mut ctx, 'req-3', 'conv-1', 'list_memories', '{}')
-	assert listed.len > 0
+	listed_any := json2.decode[json2.Any](listed) or { panic('list_memories invalid JSON: ${err}: ${listed}') }
+	listed_obj := listed_any.as_map()
+	assert (listed_obj['success'] or { json2.Any(false) }).bool(), 'list_memories must succeed: ${listed}'
+	results := (listed_obj['results'] or { json2.Any([]json2.Any{}) }).as_array()
+	mut found_key := false
+	for item in results {
+		item_obj := item.as_map()
+		if (item_obj['storage_key'] or { json2.Any('') }).str() == stored_key {
+			found_key = true
+			break
+		}
+	}
+	assert found_key, 'list_memories must contain stored storage_key=${stored_key}: ${listed}'
 
 	unk := execute_server_tool(mut ctx, 'req-4', 'conv-1', 'nonexistent_tool', '{}')
-	assert unk.contains('unknown server tool')
+	unk_any := json2.decode[json2.Any](unk) or { panic('unknown tool invalid JSON: ${err}: ${unk}') }
+	unk_obj := unk_any.as_map()
+	assert (unk_obj['error'] or { json2.Any('') }).str().contains('unknown server tool')
 }
 
 fn test_run_chat_server_tool_loop() {

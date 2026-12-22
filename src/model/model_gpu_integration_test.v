@@ -1224,9 +1224,7 @@ fn test_gpu_sealkv_mr4_long_context_shared_kv_parity() {
 }
 
 fn test_graph_runner_evict_other_graphs_preserves_target() {
-	if !cuda.is_cuda_enabled() || cuda.device_count() <= 0 {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut runner := cuda.new_graph_bucket_runner([1, 2, 4], 16)
 	defer {
 		runner.destroy()

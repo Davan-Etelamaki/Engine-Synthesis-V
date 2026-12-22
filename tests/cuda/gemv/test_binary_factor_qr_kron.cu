@@ -203,51 +203,37 @@ static void test_binary_xor4_factored_gemv() {
         }
     }
 
-    half *d_x = nullptr, *d_sg = nullptr, *d_sl = nullptr, *d_sh = nullptr, *d_z = nullptr, *d_y = nullptr;
-    uint32_t *d_u = nullptr, *d_v = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_sg, h_sg.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_sl, h_sl.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_sh, h_sh.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_z, static_cast<size_t>(M * R) * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_y, static_cast<size_t>(M * N) * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_u, h_u.size() * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_v, h_v.size() * sizeof(uint32_t)));
+    law33::GuardedBuf<half> d_x(h_x.size()), d_sg(h_sg.size()), d_sl(h_sl.size()), d_sh(h_sh.size());
+    law33::GuardedBuf<half> d_z(static_cast<size_t>(M * R)), d_y(static_cast<size_t>(M * N));
+    law33::GuardedBuf<uint32_t> d_u(h_u.size()), d_v(h_v.size());
+    d_x.upload(h_x);
+    d_sg.upload(h_sg);
+    d_sl.upload(h_sl);
+    d_sh.upload(h_sh);
+    d_u.upload(h_u); d_v.upload(h_v);
+    d_z.poison_and_verify(); d_y.poison_and_verify();
 
-    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sg, h_sg.data(), h_sg.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sl, h_sl.data(), h_sl.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sh, h_sh.data(), h_sh.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_u, h_u.data(), h_u.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-
-    ES_CHECK(es_binary_xor4_factored_gemv_f16(d_x, d_sg, d_u, d_sl, d_v, d_sh, d_z, d_y, M, K, R, N, nullptr));
+    ES_CHECK(es_binary_xor4_factored_gemv_f16(d_x.ptr(), d_sg.ptr(), d_u.ptr(), d_sl.ptr(), d_v.ptr(), d_sh.ptr(), d_z.ptr(), d_y.ptr(), M, K, R, N, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
+    TEST_ASSERT(d_z.verify_canaries("binary_xor4_z") && d_y.verify_canaries("binary_xor4_y"), "binary_xor4 canary failed");
 
-    std::vector<half> h_y(static_cast<size_t>(M * N));
-    CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    std::vector<half> h_y = d_y.download();
+    for (half v : h_y) TEST_ASSERT(std::isfinite(f16_to_f32(v)), "binary_xor4_factored_gemv_f16 non-finite output");
     const ErrStats err = compute_err_f16(h_y.data(), ref_y.data(), h_y.size());
     std::printf("[PASS] binary_xor4_factored_gemv_f16: max_abs=%.6f rel_l2=%.6f\n", err.max_abs, err.rel_l2);
     TEST_ASSERT(err.max_abs < 5e-3f && err.rel_l2 < 5e-3f, "binary_xor4_factored_gemv_f16 accuracy failed");
 
     // Negative-control sabotage: flip sign bits in u_bits
     for (int32_t i = 0; i < 4; ++i) h_u[static_cast<size_t>(i)] ^= 0xFFFFFFFFu;
-    CUDA_CHECK(cudaMemcpy(d_u, h_u.data(), h_u.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    ES_CHECK(es_binary_xor4_factored_gemv_f16(d_x, d_sg, d_u, d_sl, d_v, d_sh, d_z, d_y, M, K, R, N, nullptr));
+    d_u.upload(h_u);
+    d_z.poison_and_verify(1); d_y.poison_and_verify(1);
+    ES_CHECK(es_binary_xor4_factored_gemv_f16(d_x.ptr(), d_sg.ptr(), d_u.ptr(), d_sl.ptr(), d_v.ptr(), d_sh.ptr(), d_z.ptr(), d_y.ptr(), M, K, R, N, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    TEST_ASSERT(d_z.verify_canaries("binary_xor4_z_sab") && d_y.verify_canaries("binary_xor4_y_sab"), "binary_xor4 sab canary failed");
+    h_y = d_y.download();
     const ErrStats sab = compute_err_f16(h_y.data(), ref_y.data(), h_y.size());
     std::printf("[SABOTAGE-OK] binary_xor4_factored_gemv_f16: flipped_max_abs=%.6f\n", sab.max_abs);
     TEST_ASSERT(sab.max_abs > 2e-2f, "binary_xor4_factored_gemv_f16 sabotage did not trigger");
-
-    CUDA_CHECK(cudaFree(d_x));
-    CUDA_CHECK(cudaFree(d_sg));
-    CUDA_CHECK(cudaFree(d_sl));
-    CUDA_CHECK(cudaFree(d_sh));
-    CUDA_CHECK(cudaFree(d_z));
-    CUDA_CHECK(cudaFree(d_y));
-    CUDA_CHECK(cudaFree(d_u));
-    CUDA_CHECK(cudaFree(d_v));
 }
 
 // ============================================================================
@@ -362,33 +348,25 @@ static void test_moe_swiglu_kronecker_had_nvfp4() {
             }
         }
 
-        half *d_gate = nullptr, *d_up = nullptr;
-        int32_t* d_idx = nullptr;
-        float* d_rw = nullptr;
-        int8_t* d_rad = nullptr;
-        uint8_t *d_q = nullptr, *d_sc = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_gate, h_gate.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_up, h_up.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_idx, h_idx.size() * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_rw, h_rw.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_rad, h_rad.size() * sizeof(int8_t)));
-        CUDA_CHECK(cudaMalloc(&d_q, static_cast<size_t>(T * (D / 2))));
-        CUDA_CHECK(cudaMalloc(&d_sc, static_cast<size_t>(T * (D / 16))));
-
-        CUDA_CHECK(cudaMemcpy(d_gate, h_gate.data(), h_gate.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_up, h_up.data(), h_up.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_idx, h_idx.data(), h_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_rw, h_rw.data(), h_rw.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_rad, h_rad.data(), h_rad.size() * sizeof(int8_t), cudaMemcpyHostToDevice));
+        law33::GuardedBuf<half> d_gate(h_gate.size()), d_up(h_up.size());
+        law33::GuardedBuf<int32_t> d_idx(h_idx.size());
+        law33::GuardedBuf<float> d_rw(h_rw.size());
+        law33::GuardedBuf<int8_t> d_rad(h_rad.size());
+        law33::GuardedBuf<uint8_t> d_q(static_cast<size_t>(T * (D / 2))), d_sc(static_cast<size_t>(T * (D / 16)));
+        d_gate.upload(h_gate);
+        d_up.upload(h_up);
+        d_idx.upload(h_idx);
+        d_rw.upload(h_rw);
+        d_rad.upload(h_rad);
+        d_q.poison_and_verify(); d_sc.poison_and_verify();
 
         ES_CHECK(es_moe_swiglu_kronecker_had_nvfp4_f16(
-            d_gate, d_up, d_idx, d_rw, d_rad, d_q, d_sc, T, Q, N, nullptr));
+            d_gate.ptr(), d_up.ptr(), d_idx.ptr(), d_rw.ptr(), d_rad.ptr(), d_q.ptr(), d_sc.ptr(), T, Q, N, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
+        TEST_ASSERT(d_q.verify_canaries("moe_kron_q") && d_sc.verify_canaries("moe_kron_sc"), "moe_kron canary failed");
 
-        std::vector<uint8_t> h_q(static_cast<size_t>(T * (D / 2)));
-        std::vector<uint8_t> h_sc(static_cast<size_t>(T * (D / 16)));
-        CUDA_CHECK(cudaMemcpy(h_q.data(), d_q, h_q.size(), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(h_sc.data(), d_sc, h_sc.size(), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> h_q = d_q.download();
+        std::vector<uint8_t> h_sc = d_sc.download();
 
         // Dequantize GPU NVFP4 and compare against exact FP64 rotated reference
         std::vector<float> deq(static_cast<size_t>(T * D), 0.0f);
@@ -397,6 +375,7 @@ static void test_moe_swiglu_kronecker_had_nvfp4() {
                 __nv_fp8_e4m3 f8;
                 f8.__x = h_sc[static_cast<size_t>(t * (D / 16) + b)];
                 const float sc = static_cast<float>(f8);
+                TEST_ASSERT(std::isfinite(sc), "moe_swiglu_kronecker_had_nvfp4_f16 non-finite scale");
                 for (int32_t j = 0; j < 8; ++j) {
                     const uint8_t byte = h_q[static_cast<size_t>(t * (D / 2) + b * 8 + j)];
                     deq[static_cast<size_t>(t * D + b * 16 + 2 * j)] = host_dequant_e2m1_nib(byte & 0x0Fu) * sc;
@@ -404,6 +383,7 @@ static void test_moe_swiglu_kronecker_had_nvfp4() {
                 }
             }
         }
+        for (float v : deq) TEST_ASSERT(std::isfinite(v), "moe_swiglu_kronecker_had_nvfp4_f16 non-finite deq");
         const ErrStats err = compute_err_f32(deq.data(), ref_rot.data(), deq.size());
         std::printf("[PASS] moe_swiglu_kronecker_had_nvfp4_f16 (Q=%d, N=%d, D=%d): rel_l2=%.5f\n",
                     Q, N, D, err.rel_l2);
@@ -413,12 +393,14 @@ static void test_moe_swiglu_kronecker_had_nvfp4() {
         // Negative-control sabotage on Q=28: negate all Rademacher signs -> rel_l2 ~ 2.0
         if (Q == 28) {
             for (int8_t& s : h_rad) s = static_cast<int8_t>(-s);
-            CUDA_CHECK(cudaMemcpy(d_rad, h_rad.data(), h_rad.size() * sizeof(int8_t), cudaMemcpyHostToDevice));
+            d_rad.upload(h_rad);
+            d_q.poison_and_verify(1); d_sc.poison_and_verify(1);
             ES_CHECK(es_moe_swiglu_kronecker_had_nvfp4_f16(
-                d_gate, d_up, d_idx, d_rw, d_rad, d_q, d_sc, T, Q, N, nullptr));
+                d_gate.ptr(), d_up.ptr(), d_idx.ptr(), d_rw.ptr(), d_rad.ptr(), d_q.ptr(), d_sc.ptr(), T, Q, N, nullptr));
             CUDA_CHECK(cudaDeviceSynchronize());
-            CUDA_CHECK(cudaMemcpy(h_q.data(), d_q, h_q.size(), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(h_sc.data(), d_sc, h_sc.size(), cudaMemcpyDeviceToHost));
+            TEST_ASSERT(d_q.verify_canaries("moe_kron_q_sab") && d_sc.verify_canaries("moe_kron_sc_sab"), "moe_kron sab canary failed");
+            h_q = d_q.download();
+            h_sc = d_sc.download();
             for (int32_t t = 0; t < T; ++t) {
                 for (int32_t b = 0; b < D / 16; ++b) {
                     __nv_fp8_e4m3 f8;
@@ -435,14 +417,6 @@ static void test_moe_swiglu_kronecker_had_nvfp4() {
             std::printf("[SABOTAGE-OK] moe_swiglu_kronecker_had_nvfp4_f16: negated_rel_l2=%.5f\n", sab.rel_l2);
             TEST_ASSERT(sab.rel_l2 > 1.5f, "moe_swiglu_kronecker_had_nvfp4_f16 sabotage did not trigger");
         }
-
-        CUDA_CHECK(cudaFree(d_gate));
-        CUDA_CHECK(cudaFree(d_up));
-        CUDA_CHECK(cudaFree(d_idx));
-        CUDA_CHECK(cudaFree(d_rw));
-        CUDA_CHECK(cudaFree(d_rad));
-        CUDA_CHECK(cudaFree(d_q));
-        CUDA_CHECK(cudaFree(d_sc));
     }
 }
 
@@ -492,34 +466,31 @@ static void test_gdn_single_pass_kq_step() {
             }
         }
 
-        float *d_s = nullptr, *d_ring = nullptr, *d_k = nullptr, *d_q = nullptr;
-        float *d_v = nullptr, *d_gm = nullptr, *d_bt = nullptr, *d_o = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_s, h_s0.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_ring, static_cast<size_t>(ring_cap) * h_s0.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_gm, h_gamma.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_bt, h_beta.size() * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_o, ref_o.size() * sizeof(float)));
-
-        CUDA_CHECK(cudaMemcpy(d_s, h_s0.data(), h_s0.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemset(d_ring, 0, static_cast<size_t>(ring_cap) * h_s0.size() * sizeof(float)));
-        CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_gm, h_gamma.data(), h_gamma.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_bt, h_beta.data(), h_beta.size() * sizeof(float), cudaMemcpyHostToDevice));
+        law33::GuardedBuf<float> d_s(h_s0.size()), d_ring(static_cast<size_t>(ring_cap) * h_s0.size());
+        law33::GuardedBuf<float> d_k(h_k.size()), d_q(h_q.size()), d_v(h_v.size());
+        law33::GuardedBuf<float> d_gm(h_gamma.size()), d_bt(h_beta.size()), d_o(ref_o.size());
+        d_s.upload(h_s0);
+        d_ring.poison_and_verify();
+        d_k.upload(h_k);
+        d_q.upload(h_q);
+        d_v.upload(h_v);
+        d_gm.upload(h_gamma);
+        d_bt.upload(h_beta);
+        d_o.poison_and_verify();
 
         ES_CHECK(es_gdn_single_pass_kq_step_f32(
-            d_s, d_ring, d_k, d_q, d_v, d_gm, d_bt, d_o, BH, Dk, Dv, ring_slot, ring_cap, nullptr));
+            d_s.ptr(), d_ring.ptr(), d_k.ptr(), d_q.ptr(), d_v.ptr(), d_gm.ptr(), d_bt.ptr(), d_o.ptr(),
+            BH, Dk, Dv, ring_slot, ring_cap, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
+        TEST_ASSERT(d_s.verify_canaries("gdn_kq_s") && d_ring.verify_canaries("gdn_kq_ring") &&
+                    d_o.verify_canaries("gdn_kq_o"), "gdn_kq canary failed");
 
-        std::vector<float> got_s(h_s0.size()), got_o(ref_o.size()), got_snap(h_s0.size());
-        CUDA_CHECK(cudaMemcpy(got_s.data(), d_s, got_s.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_o.data(), d_o, got_o.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_snap.data(), d_ring + static_cast<size_t>(ring_slot) * h_s0.size(),
+        std::vector<float> got_s = d_s.download(), got_o = d_o.download(), got_snap(h_s0.size());
+        CUDA_CHECK(cudaMemcpy(got_snap.data(), d_ring.ptr() + static_cast<size_t>(ring_slot) * h_s0.size(),
                               got_snap.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (float v : got_o) TEST_ASSERT(std::isfinite(v), "gdn_single_pass_kq_step_f32 non-finite o");
+        for (float v : got_s) TEST_ASSERT(std::isfinite(v), "gdn_single_pass_kq_step_f32 non-finite s");
+        for (float v : got_snap) TEST_ASSERT(std::isfinite(v), "gdn_single_pass_kq_step_f32 non-finite snap");
 
         const ErrStats eo = compute_err_f32(got_o.data(), ref_o.data(), got_o.size());
         const ErrStats es = compute_err_f32(got_s.data(), ref_s.data(), got_s.size());
@@ -532,25 +503,19 @@ static void test_gdn_single_pass_kq_step() {
         // Negative-control sabotage on Dk=48: zero out beta
         if (Dk == 48) {
             std::vector<float> zero_bt(static_cast<size_t>(BH), 0.0f);
-            CUDA_CHECK(cudaMemcpy(d_s, h_s0.data(), h_s0.size() * sizeof(float), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(d_bt, zero_bt.data(), zero_bt.size() * sizeof(float), cudaMemcpyHostToDevice));
+            d_s.upload(h_s0);
+            d_bt.upload(zero_bt);
+            d_o.poison_and_verify(1);
             ES_CHECK(es_gdn_single_pass_kq_step_f32(
-                d_s, nullptr, d_k, d_q, d_v, d_gm, d_bt, d_o, BH, Dk, Dv, 0, 0, nullptr));
+                d_s.ptr(), nullptr, d_k.ptr(), d_q.ptr(), d_v.ptr(), d_gm.ptr(), d_bt.ptr(), d_o.ptr(),
+                BH, Dk, Dv, 0, 0, nullptr));
             CUDA_CHECK(cudaDeviceSynchronize());
-            CUDA_CHECK(cudaMemcpy(got_o.data(), d_o, got_o.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            TEST_ASSERT(d_s.verify_canaries("gdn_kq_s_sab") && d_o.verify_canaries("gdn_kq_o_sab"), "gdn_kq sab canary failed");
+            got_o = d_o.download();
             const ErrStats sab = compute_err_f32(got_o.data(), ref_o.data(), got_o.size());
             std::printf("[SABOTAGE-OK] gdn_single_pass_kq_step_f32: zero_beta_max=%.4f\n", sab.max_abs);
             TEST_ASSERT(sab.max_abs > 1e-2f, "gdn_single_pass_kq_step_f32 sabotage did not trigger");
         }
-
-        CUDA_CHECK(cudaFree(d_s));
-        CUDA_CHECK(cudaFree(d_ring));
-        CUDA_CHECK(cudaFree(d_k));
-        CUDA_CHECK(cudaFree(d_q));
-        CUDA_CHECK(cudaFree(d_v));
-        CUDA_CHECK(cudaFree(d_gm));
-        CUDA_CHECK(cudaFree(d_bt));
-        CUDA_CHECK(cudaFree(d_o));
     }
 }
 
@@ -577,47 +542,42 @@ static void test_householder_qr_beta_lloydmax() {
         h_v[static_cast<size_t>(1 * kv_dim + j)] = 1e-10f * static_cast<float>((j % 3) - 1);
     }
 
-    float *d_a = nullptr, *d_q = nullptr, *d_r = nullptr, *d_c = nullptr;
-    float *d_k = nullptr, *d_v = nullptr;
-    int8_t* d_kq = nullptr;
-    uint8_t* d_vq = nullptr;
-    uint16_t *d_ks = nullptr, *d_vs = nullptr;
-    int32_t* d_err = nullptr;
+    law33::GuardedBuf<float> d_a(h_a.size()), d_q(h_a.size()), d_r(h_a.size()), d_c(static_cast<size_t>(L));
+    law33::GuardedBuf<float> d_k(h_k.size()), d_v(h_v.size());
+    law33::GuardedBuf<int8_t> d_kq(h_k.size());
+    law33::GuardedBuf<uint8_t> d_vq(static_cast<size_t>(kv_rows * (kv_dim / 2)));
+    law33::GuardedBuf<uint16_t> d_ks(static_cast<size_t>(kv_rows)), d_vs(static_cast<size_t>(kv_rows));
+    law33::GuardedBuf<int32_t> d_err(1);
 
-    CUDA_CHECK(cudaMalloc(&d_a, h_a.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_q, h_a.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_r, h_a.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_c, static_cast<size_t>(L) * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_kq, h_k.size() * sizeof(int8_t)));
-    CUDA_CHECK(cudaMalloc(&d_vq, static_cast<size_t>(kv_rows * (kv_dim / 2))));
-    CUDA_CHECK(cudaMalloc(&d_ks, static_cast<size_t>(kv_rows) * sizeof(uint16_t)));
-    CUDA_CHECK(cudaMalloc(&d_vs, static_cast<size_t>(kv_rows) * sizeof(uint16_t)));
-    CUDA_CHECK(cudaMalloc(&d_err, sizeof(int32_t)));
-
-    CUDA_CHECK(cudaMemcpy(d_a, h_a.data(), h_a.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemset(d_err, 0, sizeof(int32_t)));
+    d_a.upload(h_a);
+    d_k.upload(h_k);
+    d_v.upload(h_v);
+    d_q.poison_and_verify();
+    d_r.poison_and_verify();
+    d_c.poison_and_verify();
+    d_kq.poison_and_verify();
+    d_vq.poison_and_verify();
+    d_ks.poison_and_verify();
+    d_vs.poison_and_verify();
+    d_err.reset_canaries();
+    CUDA_CHECK(cudaMemset(d_err.ptr(), 0, sizeof(int32_t)));
 
     ES_CHECK(es_householder_qr_beta_lloydmax_f32(
-        d_a, d_q, d_r, D, d_c, L, 40,
-        d_k, d_v, d_kq, d_ks, d_vq, d_vs, d_err, kv_rows, kv_dim, nullptr));
+        d_a.ptr(), d_q.ptr(), d_r.ptr(), D, d_c.ptr(), L, 40,
+        d_k.ptr(), d_v.ptr(), d_kq.ptr(), d_ks.ptr(), d_vq.ptr(), d_vs.ptr(), d_err.ptr(), kv_rows, kv_dim, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
+    TEST_ASSERT(d_q.verify_canaries("qr_q") && d_r.verify_canaries("qr_r") && d_c.verify_canaries("qr_c") &&
+                d_kq.verify_canaries("qr_kq") && d_vq.verify_canaries("qr_vq") &&
+                d_ks.verify_canaries("qr_ks") && d_vs.verify_canaries("qr_vs") && d_err.verify_canaries("qr_err"),
+                "householder_qr canary failed");
 
-    std::vector<float> got_q(h_a.size()), got_c(static_cast<size_t>(L));
-    std::vector<int8_t> got_kq(h_k.size());
-    std::vector<uint8_t> got_vq(static_cast<size_t>(kv_rows * (kv_dim / 2)));
-    std::vector<uint16_t> got_ks(static_cast<size_t>(kv_rows)), got_vs(static_cast<size_t>(kv_rows));
-    int32_t err_cnt = -1;
-    CUDA_CHECK(cudaMemcpy(got_q.data(), d_q, got_q.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_c.data(), d_c, got_c.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_kq.data(), d_kq, got_kq.size() * sizeof(int8_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_vq.data(), d_vq, got_vq.size(), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_ks.data(), d_ks, got_ks.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(got_vs.data(), d_vs, got_vs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(&err_cnt, d_err, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    std::vector<float> got_q = d_q.download(), got_c = d_c.download();
+    std::vector<int8_t> got_kq = d_kq.download();
+    std::vector<uint8_t> got_vq = d_vq.download();
+    std::vector<uint16_t> got_ks = d_ks.download(), got_vs = d_vs.download();
+    int32_t err_cnt = d_err.download()[0];
+    for (float v : got_q) TEST_ASSERT(std::isfinite(v), "householder_qr non-finite Q");
+    for (float v : got_c) TEST_ASSERT(std::isfinite(v), "householder_qr non-finite centroid");
 
     // Verify Q^T Q == I and (Q^T A) is upper triangular with non-negative diagonal (Mezzadri sign)
     double max_ortho = 0.0;
@@ -668,27 +628,16 @@ static void test_householder_qr_beta_lloydmax() {
 
     // Negative-control sabotage: inject NaN into row 2 of K -> must trigger contract_err_count == 1
     h_k[static_cast<size_t>(2 * kv_dim + 5)] = std::nanf("");
-    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemset(d_err, 0, sizeof(int32_t)));
+    d_k.upload(h_k);
+    CUDA_CHECK(cudaMemset(d_err.ptr(), 0, sizeof(int32_t)));
     ES_CHECK(es_householder_qr_beta_lloydmax_f32(
         nullptr, nullptr, nullptr, D, nullptr, 0, 0,
-        d_k, d_v, d_kq, d_ks, d_vq, d_vs, d_err, kv_rows, kv_dim, nullptr));
+        d_k.ptr(), d_v.ptr(), d_kq.ptr(), d_ks.ptr(), d_vq.ptr(), d_vs.ptr(), d_err.ptr(), kv_rows, kv_dim, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(&err_cnt, d_err, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    TEST_ASSERT(d_err.verify_canaries("qr_err_sab"), "householder_qr sab canary failed");
+    err_cnt = d_err.download()[0];
     std::printf("[SABOTAGE-OK] householder_qr_beta_lloydmax_f32: nan_contract_err=%d\n", err_cnt);
     TEST_ASSERT(err_cnt == 1, "k8v4 NaN contract sabotage did not trigger");
-
-    CUDA_CHECK(cudaFree(d_a));
-    CUDA_CHECK(cudaFree(d_q));
-    CUDA_CHECK(cudaFree(d_r));
-    CUDA_CHECK(cudaFree(d_c));
-    CUDA_CHECK(cudaFree(d_k));
-    CUDA_CHECK(cudaFree(d_v));
-    CUDA_CHECK(cudaFree(d_kq));
-    CUDA_CHECK(cudaFree(d_vq));
-    CUDA_CHECK(cudaFree(d_ks));
-    CUDA_CHECK(cudaFree(d_vs));
-    CUDA_CHECK(cudaFree(d_err));
 }
 
 // ============================================================================
@@ -761,68 +710,55 @@ static void test_kronecker_lstm_chunk() {
         }
     }
 
-    float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_g = nullptr;
-    float *d_beta = nullptr, *d_c = nullptr, *d_s = nullptr, *d_o = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_v, h_v.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_g, h_g.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_beta, h_beta.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_c, h_c.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_s, h_s0.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_o, ref_o.size() * sizeof(float)));
-
-    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_g, h_g.data(), h_g.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_beta, h_beta.data(), h_beta.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_c, h_c.data(), h_c.size() * sizeof(float), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_g(h_g.size());
+    law33::GuardedBuf<float> d_beta(h_beta.size()), d_c(h_c.size()), d_s(h_s0.size()), d_o(ref_o.size());
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+    d_v.upload(h_v);
+    d_g.upload(h_g);
+    d_beta.upload(h_beta); d_c.upload(h_c);
 
     // Mode A: Fused recurrent (chunk_size = 1)
-    CUDA_CHECK(cudaMemcpy(d_s, h_s0.data(), h_s0.size() * sizeof(float), cudaMemcpyHostToDevice));
+    d_s.upload(h_s0); d_o.poison_and_verify();
     ES_CHECK(es_kronecker_lstm_chunk_f32(
-        d_q, d_k, d_v, d_g, d_beta, d_c, d_s, d_o, BH, T, K, V, 1, 1, beta_max, nullptr));
+        d_q.ptr(), d_k.ptr(), d_v.ptr(), d_g.ptr(), d_beta.ptr(), d_c.ptr(), d_s.ptr(), d_o.ptr(),
+        BH, T, K, V, 1, 1, beta_max, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<float> rec_o(ref_o.size()), rec_s(ref_s.size());
-    CUDA_CHECK(cudaMemcpy(rec_o.data(), d_o, rec_o.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(rec_s.data(), d_s, rec_s.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    TEST_ASSERT(d_s.verify_canaries("kron_lstm_rec_s") && d_o.verify_canaries("kron_lstm_rec_o"), "kron_lstm rec canary failed");
+    std::vector<float> rec_o = d_o.download(), rec_s = d_s.download();
+    for (float v : rec_o) TEST_ASSERT(std::isfinite(v), "kronecker_lstm recurrent non-finite o");
+    for (float v : rec_s) TEST_ASSERT(std::isfinite(v), "kronecker_lstm recurrent non-finite s");
     const ErrStats er_o = compute_err_f32(rec_o.data(), ref_o.data(), rec_o.size());
     const ErrStats er_s = compute_err_f32(rec_s.data(), ref_s.data(), rec_s.size());
     std::printf("[PASS] kronecker_lstm_chunk_f32 (recurrent): o_max=%.2e s_max=%.2e\n", er_o.max_abs, er_s.max_abs);
     TEST_ASSERT(er_o.max_abs < 1e-4f && er_s.max_abs < 1e-4f, "kronecker_lstm recurrent mode failed");
 
     // Mode B: Chunkwise WY (chunk_size = 16)
-    CUDA_CHECK(cudaMemcpy(d_s, h_s0.data(), h_s0.size() * sizeof(float), cudaMemcpyHostToDevice));
+    d_s.upload(h_s0); d_o.poison_and_verify(1);
     ES_CHECK(es_kronecker_lstm_chunk_f32(
-        d_q, d_k, d_v, d_g, d_beta, d_c, d_s, d_o, BH, T, K, V, 16, 1, beta_max, nullptr));
+        d_q.ptr(), d_k.ptr(), d_v.ptr(), d_g.ptr(), d_beta.ptr(), d_c.ptr(), d_s.ptr(), d_o.ptr(),
+        BH, T, K, V, 16, 1, beta_max, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<float> wy_o(ref_o.size()), wy_s(ref_s.size());
-    CUDA_CHECK(cudaMemcpy(wy_o.data(), d_o, wy_o.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(wy_s.data(), d_s, wy_s.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    TEST_ASSERT(d_s.verify_canaries("kron_lstm_wy_s") && d_o.verify_canaries("kron_lstm_wy_o"), "kron_lstm wy canary failed");
+    std::vector<float> wy_o = d_o.download(), wy_s = d_s.download();
+    for (float v : wy_o) TEST_ASSERT(std::isfinite(v), "kronecker_lstm wy non-finite o");
+    for (float v : wy_s) TEST_ASSERT(std::isfinite(v), "kronecker_lstm wy non-finite s");
     const ErrStats ew_o = compute_err_f32(wy_o.data(), ref_o.data(), wy_o.size());
     const ErrStats ew_s = compute_err_f32(wy_s.data(), ref_s.data(), wy_s.size());
     std::printf("[PASS] kronecker_lstm_chunk_f32 (chunk_wy C=16): o_max=%.2e s_max=%.2e\n", ew_o.max_abs, ew_s.max_abs);
     TEST_ASSERT(ew_o.max_abs < 1e-4f && ew_s.max_abs < 1e-4f, "kronecker_lstm chunkwise WY mode failed");
 
     // Negative-control sabotage: flip allow_neg_eig from 1 to 0
-    CUDA_CHECK(cudaMemcpy(d_s, h_s0.data(), h_s0.size() * sizeof(float), cudaMemcpyHostToDevice));
+    d_s.upload(h_s0); d_o.poison_and_verify(2);
     ES_CHECK(es_kronecker_lstm_chunk_f32(
-        d_q, d_k, d_v, d_g, d_beta, d_c, d_s, d_o, BH, T, K, V, 16, 0, beta_max, nullptr));
+        d_q.ptr(), d_k.ptr(), d_v.ptr(), d_g.ptr(), d_beta.ptr(), d_c.ptr(), d_s.ptr(), d_o.ptr(),
+        BH, T, K, V, 16, 0, beta_max, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaMemcpy(wy_o.data(), d_o, wy_o.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    TEST_ASSERT(d_s.verify_canaries("kron_lstm_sab_s") && d_o.verify_canaries("kron_lstm_sab_o"), "kron_lstm sab canary failed");
+    wy_o = d_o.download();
     const ErrStats sab = compute_err_f32(wy_o.data(), ref_o.data(), wy_o.size());
     std::printf("[SABOTAGE-OK] kronecker_lstm_chunk_f32: flipped_eig_max=%.5f\n", sab.max_abs);
     TEST_ASSERT(sab.max_abs > 1e-2f, "kronecker_lstm sabotage did not trigger");
-
-    CUDA_CHECK(cudaFree(d_q));
-    CUDA_CHECK(cudaFree(d_k));
-    CUDA_CHECK(cudaFree(d_v));
-    CUDA_CHECK(cudaFree(d_g));
-    CUDA_CHECK(cudaFree(d_beta));
-    CUDA_CHECK(cudaFree(d_c));
-    CUDA_CHECK(cudaFree(d_s));
-    CUDA_CHECK(cudaFree(d_o));
 }
 
 // ============================================================================
@@ -928,12 +864,10 @@ static void test_thin_m_apage_dual_attn() {
         }
     }
 
-    half *d_ta = nullptr, *d_tb = nullptr, *d_tc = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_ta, h_ta.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_tb, h_tb.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_tc, ref_tc.size() * sizeof(half)));
-    CUDA_CHECK(cudaMemcpy(d_ta, h_ta.data(), h_ta.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_tb, h_tb.data(), h_tb.size() * sizeof(half), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<half> d_ta(h_ta.size()), d_tb(h_tb.size()), d_tc(ref_tc.size());
+    d_ta.upload(h_ta);
+    d_tb.upload(h_tb);
+    d_tc.poison_and_verify();
 
     // Part B & C: Dual-Mode 1-Wave Decode Attention (Split-KV & Head-Parallel)
     const int32_t D = 64;
@@ -944,22 +878,16 @@ static void test_thin_m_apage_dual_attn() {
         h_cos[static_cast<size_t>(i)] = std::cos(ang);
         h_sin[static_cast<size_t>(i)] = std::sin(ang);
     }
-    float *d_cos = nullptr, *d_sin = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_cos, h_cos.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_sin, h_sin.size() * sizeof(float)));
-    CUDA_CHECK(cudaMemcpy(d_cos, h_cos.data(), h_cos.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sin, h_sin.data(), h_sin.size() * sizeof(float), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<float> d_cos(h_cos.size()), d_sin(h_sin.size());
+    d_cos.upload(h_cos); d_sin.upload(h_sin);
 
     // Trace ring buffer & watchdog counter
     const uint32_t trace_cap = 256u;
-    TraceEventHost* d_trace = nullptr;
-    uint32_t *d_cursor = nullptr, *d_wd_faults = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_trace, trace_cap * sizeof(TraceEventHost)));
-    CUDA_CHECK(cudaMalloc(&d_cursor, sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&d_wd_faults, sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemset(d_trace, 0, trace_cap * sizeof(TraceEventHost)));
-    CUDA_CHECK(cudaMemset(d_cursor, 0, sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemset(d_wd_faults, 0, sizeof(uint32_t)));
+    law33::GuardedBuf<TraceEventHost> d_trace(trace_cap);
+    law33::GuardedBuf<uint32_t> d_cursor(1), d_wd_faults(1);
+    CUDA_CHECK(cudaMemset(d_trace.ptr(), 0, trace_cap * sizeof(TraceEventHost)));
+    CUDA_CHECK(cudaMemset(d_cursor.ptr(), 0, sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(d_wd_faults.ptr(), 0, sizeof(uint32_t)));
 
     // --- Mode 0: 1-Wave Strided Split-KV (B=1, Hq=8, Hkv=2, seq_len=64, sm_count=16 -> splits=8) ---
     {
@@ -978,48 +906,46 @@ static void test_thin_m_apage_dual_attn() {
         std::vector<float> ref_o;
         cpu_ref_decode_attn(h_q, h_kc, h_vc, h_kn, h_vn, h_cos, h_sin, ref_o, B, Hq, Hkv, seq_len, max_seq, D);
 
-        half *d_q = nullptr, *d_kc = nullptr, *d_vc = nullptr, *d_kn = nullptr, *d_vn = nullptr, *d_o = nullptr;
-        float *d_po = nullptr, *d_pm = nullptr, *d_pl = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_kc, h_kc.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_vc, h_vc.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_kn, h_kn.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_vn, h_vn.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_o, h_q.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_po, static_cast<size_t>(B * Hq * max_splits * D) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_pm, static_cast<size_t>(B * Hq * max_splits) * sizeof(float)));
-        CUDA_CHECK(cudaMalloc(&d_pl, static_cast<size_t>(B * Hq * max_splits) * sizeof(float)));
-
-        CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_kc, h_kc.data(), h_kc.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_vc, h_vc.data(), h_vc.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_kn, h_kn.data(), h_kn.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_vn, h_vn.data(), h_vn.size() * sizeof(half), cudaMemcpyHostToDevice));
+        law33::GuardedBuf<half> d_q(h_q.size()), d_kc(h_kc.size()), d_vc(h_vc.size());
+        law33::GuardedBuf<half> d_kn(h_kn.size()), d_vn(h_vn.size()), d_o(h_q.size());
+        law33::GuardedBuf<float> d_po(static_cast<size_t>(B * Hq * max_splits * D));
+        law33::GuardedBuf<float> d_pm(static_cast<size_t>(B * Hq * max_splits));
+        law33::GuardedBuf<float> d_pl(static_cast<size_t>(B * Hq * max_splits));
+        d_q.upload(h_q);
+        d_kc.upload(h_kc);
+        d_vc.upload(h_vc);
+        d_kn.upload(h_kn);
+        d_vn.upload(h_vn);
+        d_o.poison_and_verify();
+        d_po.poison_and_verify();
+        d_pm.poison_and_verify();
+        d_pl.poison_and_verify();
 
         int32_t sel_mode = -1, sel_splits = -1;
         ES_CHECK(es_thin_m_apage_dual_attn_f16(
-            d_ta, d_tb, d_tc, tM, tN, tK,
-            d_q, d_kc, d_vc, d_kn, d_vn, d_cos, d_sin,
-            d_po, d_pm, d_pl, d_o,
+            d_ta.ptr(), d_tb.ptr(), d_tc.ptr(), tM, tN, tK,
+            d_q.ptr(), d_kc.ptr(), d_vc.ptr(), d_kn.ptr(), d_vn.ptr(), d_cos.ptr(), d_sin.ptr(),
+            d_po.ptr(), d_pm.ptr(), d_pl.ptr(), d_o.ptr(),
             B, Hq, Hkv, seq_len, max_seq, D, sm_count, max_splits,
             &sel_mode, &sel_splits,
-            d_trace, d_cursor, trace_cap, 1u << 22, d_wd_faults, 0, nullptr));
+            d_trace.ptr(), d_cursor.ptr(), trace_cap, 1u << 22, d_wd_faults.ptr(), 0, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
+        TEST_ASSERT(d_tc.verify_canaries("thin_m_tc") && d_o.verify_canaries("dual_attn_skv_o") &&
+                    d_po.verify_canaries("dual_attn_skv_po") && d_trace.verify_canaries("dual_attn_trace") &&
+                    d_cursor.verify_canaries("dual_attn_cursor") && d_wd_faults.verify_canaries("dual_attn_wd"),
+                    "thin_m/split_kv canary failed");
 
         TEST_ASSERT(sel_mode == 0 && sel_splits == 8, "1-wave Split-KV selector mismatch");
 
-        std::vector<half> got_tc(ref_tc.size()), got_o(h_q.size());
-        CUDA_CHECK(cudaMemcpy(got_tc.data(), d_tc, got_tc.size() * sizeof(half), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(got_o.data(), d_o, got_o.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        std::vector<half> got_tc = d_tc.download(), got_o = d_o.download();
+        for (half v : got_tc) TEST_ASSERT(std::isfinite(f16_to_f32(v)), "thin_m_apage_gemm non-finite output");
+        for (half v : got_o) TEST_ASSERT(std::isfinite(f16_to_f32(v)), "dual_attn split_kv non-finite output");
 
         const ErrStats e_tc = compute_err_f16(got_tc.data(), ref_tc.data(), got_tc.size());
         const ErrStats e_o = compute_err_f16(got_o.data(), ref_o.data(), got_o.size());
 
-        uint32_t cursor = 0, wd_faults = 0;
-        CUDA_CHECK(cudaMemcpy(&cursor, d_cursor, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(&wd_faults, d_wd_faults, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        std::vector<TraceEventHost> h_trace(trace_cap);
-        CUDA_CHECK(cudaMemcpy(h_trace.data(), d_trace, trace_cap * sizeof(TraceEventHost), cudaMemcpyDeviceToHost));
+        uint32_t cursor = d_cursor.download()[0], wd_faults = d_wd_faults.download()[0];
+        std::vector<TraceEventHost> h_trace = d_trace.download();
 
         TEST_ASSERT(e_tc.max_abs < 1e-2f, "Thin-M packed A-page GEMM failed");
         TEST_ASSERT(e_o.max_abs < 5e-3f && e_o.rel_l2 < 5e-3f, "Split-KV decode attention failed");
@@ -1034,25 +960,16 @@ static void test_thin_m_apage_dual_attn() {
         // Negative-control sabotage: trigger stuck-barrier watchdog with limit=64 (safe, non-hanging)
         ES_CHECK(es_thin_m_apage_dual_attn_f16(
             nullptr, nullptr, nullptr, 0, 0, 0,
-            d_q, d_kc, d_vc, d_kn, d_vn, d_cos, d_sin,
-            d_po, d_pm, d_pl, d_o,
+            d_q.ptr(), d_kc.ptr(), d_vc.ptr(), d_kn.ptr(), d_vn.ptr(), d_cos.ptr(), d_sin.ptr(),
+            d_po.ptr(), d_pm.ptr(), d_pl.ptr(), d_o.ptr(),
             B, Hq, Hkv, seq_len, max_seq, D, sm_count, max_splits,
             &sel_mode, &sel_splits,
-            d_trace, d_cursor, trace_cap, 64u, d_wd_faults, 1, nullptr));
+            d_trace.ptr(), d_cursor.ptr(), trace_cap, 64u, d_wd_faults.ptr(), 1, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(&wd_faults, d_wd_faults, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        TEST_ASSERT(d_wd_faults.verify_canaries("dual_attn_wd_sab"), "watchdog sab canary failed");
+        wd_faults = d_wd_faults.download()[0];
         std::printf("[SABOTAGE-OK] stuck_barrier_watchdog: triggered_faults=%u\n", wd_faults);
         TEST_ASSERT(wd_faults >= 1u, "Stuck-barrier watchdog did not trigger on negative control");
-
-        CUDA_CHECK(cudaFree(d_q));
-        CUDA_CHECK(cudaFree(d_kc));
-        CUDA_CHECK(cudaFree(d_vc));
-        CUDA_CHECK(cudaFree(d_kn));
-        CUDA_CHECK(cudaFree(d_vn));
-        CUDA_CHECK(cudaFree(d_o));
-        CUDA_CHECK(cudaFree(d_po));
-        CUDA_CHECK(cudaFree(d_pm));
-        CUDA_CHECK(cudaFree(d_pl));
     }
 
     // --- Mode 1: Head-Parallel (B=4, Hq=16, Hkv=4, seq_len=48, sm_count=4 -> B*Hkv=16 > 2*4) ---
@@ -1072,34 +989,30 @@ static void test_thin_m_apage_dual_attn() {
         std::vector<float> ref_o;
         cpu_ref_decode_attn(h_q, h_kc, h_vc, h_kn, h_vn, h_cos, h_sin, ref_o, B, Hq, Hkv, seq_len, max_seq, D);
 
-        half *d_q = nullptr, *d_kc = nullptr, *d_vc = nullptr, *d_kn = nullptr, *d_vn = nullptr, *d_o = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_kc, h_kc.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_vc, h_vc.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_kn, h_kn.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_vn, h_vn.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_o, h_q.size() * sizeof(half)));
-
-        CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_kc, h_kc.data(), h_kc.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_vc, h_vc.data(), h_vc.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_kn, h_kn.data(), h_kn.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_vn, h_vn.data(), h_vn.size() * sizeof(half), cudaMemcpyHostToDevice));
+        law33::GuardedBuf<half> d_q(h_q.size()), d_kc(h_kc.size()), d_vc(h_vc.size());
+        law33::GuardedBuf<half> d_kn(h_kn.size()), d_vn(h_vn.size()), d_o(h_q.size());
+        d_q.upload(h_q);
+        d_kc.upload(h_kc);
+        d_vc.upload(h_vc);
+        d_kn.upload(h_kn);
+        d_vn.upload(h_vn);
+        d_o.poison_and_verify();
 
         int32_t sel_mode = -1, sel_splits = -1;
         ES_CHECK(es_thin_m_apage_dual_attn_f16(
             nullptr, nullptr, nullptr, 0, 0, 0,
-            d_q, d_kc, d_vc, d_kn, d_vn, d_cos, d_sin,
-            nullptr, nullptr, nullptr, d_o,
+            d_q.ptr(), d_kc.ptr(), d_vc.ptr(), d_kn.ptr(), d_vn.ptr(), d_cos.ptr(), d_sin.ptr(),
+            nullptr, nullptr, nullptr, d_o.ptr(),
             B, Hq, Hkv, seq_len, max_seq, D, sm_count, max_splits,
             &sel_mode, &sel_splits,
-            d_trace, d_cursor, trace_cap, 1u << 22, d_wd_faults, 0, nullptr));
+            d_trace.ptr(), d_cursor.ptr(), trace_cap, 1u << 22, d_wd_faults.ptr(), 0, nullptr));
         CUDA_CHECK(cudaDeviceSynchronize());
+        TEST_ASSERT(d_o.verify_canaries("dual_attn_hp_o"), "dual_attn head_parallel canary failed");
 
         TEST_ASSERT(sel_mode == 1 && sel_splits == 1, "Head-Parallel selector mismatch");
 
-        std::vector<half> got_o(h_q.size());
-        CUDA_CHECK(cudaMemcpy(got_o.data(), d_o, got_o.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        std::vector<half> got_o = d_o.download();
+        for (half v : got_o) TEST_ASSERT(std::isfinite(f16_to_f32(v)), "dual_attn head_parallel non-finite output");
         const ErrStats e_o = compute_err_f16(got_o.data(), ref_o.data(), got_o.size());
         std::printf("[PASS] dual_attn head_parallel (mode=%d splits=%d): max_abs=%.5f rel_l2=%.5f\n",
                     sel_mode, sel_splits, e_o.max_abs, e_o.rel_l2);
@@ -1110,32 +1023,16 @@ static void test_thin_m_apage_dual_attn() {
         const law33::RooflineMetrics rm = law33::measure_roofline(2, 10, bytes_moved, [&]() {
             ES_CHECK(es_thin_m_apage_dual_attn_f16(
                 nullptr, nullptr, nullptr, 0, 0, 0,
-                d_q, d_kc, d_vc, d_kn, d_vn, d_cos, d_sin,
-                nullptr, nullptr, nullptr, d_o,
+                d_q.ptr(), d_kc.ptr(), d_vc.ptr(), d_kn.ptr(), d_vn.ptr(), d_cos.ptr(), d_sin.ptr(),
+                nullptr, nullptr, nullptr, d_o.ptr(),
                 B, Hq, Hkv, seq_len, max_seq, D, sm_count, max_splits,
                 &sel_mode, &sel_splits,
-                d_trace, d_cursor, trace_cap, 1u << 22, d_wd_faults, 0, nullptr));
+                d_trace.ptr(), d_cursor.ptr(), trace_cap, 1u << 22, d_wd_faults.ptr(), 0, nullptr));
         });
         std::printf("[ROOFLINE] dual_attn head_parallel: %.4f ms, %.1f GB/s (%.1f%% HBM roof, bytes_moved=%.0f)\n",
                     rm.ms, rm.gbs, rm.pct_roof, bytes_moved);
         TEST_ASSERT(rm.ms > 0.0 && rm.gbs > 0.0, "Head-Parallel roofline timing failed");
-
-        CUDA_CHECK(cudaFree(d_q));
-        CUDA_CHECK(cudaFree(d_kc));
-        CUDA_CHECK(cudaFree(d_vc));
-        CUDA_CHECK(cudaFree(d_kn));
-        CUDA_CHECK(cudaFree(d_vn));
-        CUDA_CHECK(cudaFree(d_o));
     }
-
-    CUDA_CHECK(cudaFree(d_ta));
-    CUDA_CHECK(cudaFree(d_tb));
-    CUDA_CHECK(cudaFree(d_tc));
-    CUDA_CHECK(cudaFree(d_cos));
-    CUDA_CHECK(cudaFree(d_sin));
-    CUDA_CHECK(cudaFree(d_trace));
-    CUDA_CHECK(cudaFree(d_cursor));
-    CUDA_CHECK(cudaFree(d_wd_faults));
 }
 
 } // namespace

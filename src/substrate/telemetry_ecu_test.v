@@ -39,9 +39,7 @@ fn test_nvml_desktop_safe_gate() {
 }
 
 fn test_shm_telemetry_roundtrip() {
-	if !os.is_dir('/dev/shm') {
-		return
-	}
+	assert os.is_dir('/dev/shm'), '/dev/shm must exist on Linux for SHM telemetry test'
 	port := 59991
 	path := shm_telemetry_path(port)
 	defer {

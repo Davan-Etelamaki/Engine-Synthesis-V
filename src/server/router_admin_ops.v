@@ -69,8 +69,13 @@ fn (mut h Handler) handle_snapshots(req http.Request, query map[string]string) h
 				}
 			}
 			snap_id := pt_ref.create_snapshot(page_ids, num_toks, gdn_slot)
+			snap_page_count := if snap := pt_ref.snapshots[snap_id] {
+				snap.page_ids.len
+			} else {
+				0
+			}
 			unsafe {
-				*resp_ptr = json_resp(.ok, '{"snapshot_id":${snap_id},"num_toks":${num_toks},"page_count":${page_ids.len},"active_snapshots":${pt_ref.snapshots.len}}')
+				*resp_ptr = json_resp(.ok, '{"snapshot_id":${snap_id},"num_toks":${num_toks},"page_count":${snap_page_count},"active_snapshots":${pt_ref.snapshots.len}}')
 			}
 		})
 		return resp
@@ -469,6 +474,9 @@ fn (mut h Handler) collect_wiring_alarms(cfg config.RuntimeConfig, sched_m sched
 }
 
 fn (mut h Handler) handle_metrics(req http.Request, query map[string]string) http.Response {
+	if req.method != .get && req.method != .head {
+		return err_resp(.method_not_allowed, 'GET or HEAD required on /metrics', 'method_not_allowed')
+	}
 	cfg := h.cfg_store.snapshot()
 	tel := h.get_telemetry_snapshot()
 	used_pages := tel.used_pages
@@ -800,6 +808,11 @@ fn (mut h Handler) handle_sleep(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /sleep', 'method_not_allowed')
 	}
+	if req.data.trim_space().len > 0 {
+		_ = decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
+	}
 	if h.guest_guard == unsafe { nil } {
 		return err_resp(.internal_server_error, 'GuestModeGuard not initialized', 'guest_mode_unavailable')
 	}
@@ -864,6 +877,11 @@ fn (mut h Handler) handle_sleep(req http.Request) http.Response {
 fn (mut h Handler) handle_wake(req http.Request) http.Response {
 	if req.method != .post {
 		return err_resp(.method_not_allowed, 'POST required on /wake', 'method_not_allowed')
+	}
+	if req.data.trim_space().len > 0 {
+		_ = decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 	}
 	if h.guest_guard == unsafe { nil } {
 		return err_resp(.internal_server_error, 'GuestModeGuard not initialized', 'guest_mode_unavailable')

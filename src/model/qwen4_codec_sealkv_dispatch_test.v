@@ -18,6 +18,17 @@ fn test_codec_sealkv_dispatch_unarmed_noops() {
 		assert dispatch_photon_qsa_loop(PhotonQsaLoopArgs{ mode: mode }, s) == 0
 	}
 
-	m := Qwen4ExpModel{}
+	mut m := Qwen4ExpModel{}
+	m.cfg.sealkv_enabled = true
+	m.cfg.kv_codec = 'sealkv_packed'
 	m.codec_sealkv_step_dispatch(1, 1, false, true)
+	assert m.cfg.sealkv_enabled
+	assert m.cfg.kv_codec == 'sealkv_packed'
+	assert m.act.normed == unsafe { nil }
+	assert m.act.attn_out == unsafe { nil }
+	assert m.kv_bufs.photon_fine_k_ring == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
+	m.codec_sealkv_step_dispatch(0, 1, false, false)
+	assert m.act.attn_out == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
 }

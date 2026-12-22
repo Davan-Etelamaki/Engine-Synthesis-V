@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 ACTION="check"
 ALLOW_DIRTY=0
+MAX_AGE_SEC=7200
 RR_GATE_OVERRIDE=""
 RISK_TMP_DIRS=()
 
@@ -58,6 +59,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${ALLOW_DIRTY}" -eq 1 && "${ACTION}" != "self_test" ]]; then
+    echo "FATAL: --allow-dirty is restricted strictly to --self-test mode" >&2
+    exit 2
+fi
 
 resolve_rr_gate() {
     local repo="$1"
@@ -114,9 +120,14 @@ cmd_check() {
         if ! git -C "${repo_real}" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
             record_blocker "not a git work tree: ${repo_real}"
         else
-            local dirty_tracked=""
-            dirty_tracked="$(git -C "${repo_real}" status --porcelain --untracked-files=no 2>/dev/null || true)"
-            if [[ -n "${dirty_tracked}" ]]; then
+            local dirty_tracked="" git_rc=0
+            set +e
+            dirty_tracked="$(git -C "${repo_real}" status --porcelain --untracked-files=no 2>&1)"
+            git_rc=$?
+            set -e
+            if [[ "${git_rc}" -ne 0 ]]; then
+                record_blocker "git status failed (rc=${git_rc})"
+            elif [[ -n "${dirty_tracked}" ]]; then
                 record_blocker "dirty tracked git files detected:"
                 printf '%s\n' "${dirty_tracked}" | sed 's/^/  /' >&2
             fi
@@ -150,6 +161,28 @@ cmd_check() {
             record_blocker "verify receipt missing/invalid source_tree_sha256"
         elif [[ -n "${live_hash}" && "${vr_hash}" != "${live_hash}" ]]; then
             record_blocker "verify receipt source_tree_sha256 mismatch (receipt=${vr_hash:0:12}, live=${live_hash:0:12})"
+        fi
+        if ! jq -e '.compliance_ok == true' >/dev/null 2>&1 < "${verify_receipt}"; then
+            record_blocker "verify receipt compliance_ok must be true"
+        fi
+        if ! jq -e '.tests_ok == true' >/dev/null 2>&1 < "${verify_receipt}"; then
+            record_blocker "verify receipt tests_ok must be true"
+        fi
+        local vr_ts="" now_epoch="" vr_age=0
+        vr_ts="$(jq -r 'if (.timestamp_epoch | type == "number" and floor == .) then (.timestamp_epoch | tostring) else "" end' "${verify_receipt}")"
+        if [[ ! "${vr_ts}" =~ ^[0-9]+$ ]]; then
+            record_blocker "verify receipt missing/invalid timestamp_epoch"
+        else
+            now_epoch="$(date +%s)"
+            if [[ "${vr_ts}" -gt $((now_epoch + 60)) ]]; then
+                record_blocker "verify receipt timestamp is in the future (ts=${vr_ts}, now=${now_epoch})"
+            else
+                vr_age=$((now_epoch - vr_ts))
+                [[ "${vr_age}" -lt 0 ]] && vr_age=0
+                if [[ "${vr_age}" -gt "${MAX_AGE_SEC}" ]]; then
+                    record_blocker "verify receipt expired (age=${vr_age}s > max_age=${MAX_AGE_SEC}s)"
+                fi
+            fi
         fi
     fi
 
@@ -305,7 +338,51 @@ run_self_test() {
     write_valid_verify_receipt "${repo}" "${tree_hash}" "RED"
     assert_check_fails "sabotage-5-non-green-verify" "${repo}" "verify receipt verdict is 'RED'"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 5 sabotage categories / 7 RED proofs passed)"
+    # Sabotage 6: verify receipt compliance_ok=false / missing.
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.compliance_ok = false' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_check_fails "sabotage-6a-compliance-false" "${repo}" "verify receipt compliance_ok must be true"
+    jq 'del(.compliance_ok)' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_check_fails "sabotage-6b-compliance-missing" "${repo}" "verify receipt compliance_ok must be true"
+
+    # Sabotage 7: verify receipt tests_ok=false / missing.
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq '.tests_ok = false' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_check_fails "sabotage-7a-tests-false" "${repo}" "verify receipt tests_ok must be true"
+    jq 'del(.tests_ok)' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_check_fails "sabotage-7b-tests-missing" "${repo}" "verify receipt tests_ok must be true"
+
+    # Sabotage 8: verify receipt timestamp_epoch missing, future, and expired.
+    write_valid_verify_receipt "${repo}" "${tree_hash}" "GREEN"
+    jq 'del(.timestamp_epoch)' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_check_fails "sabotage-8a-timestamp-missing" "${repo}" "verify receipt missing/invalid timestamp_epoch"
+    local now_ts=""
+    now_ts="$(date +%s)"
+    jq --argjson ts "$((now_ts + 300))" '.timestamp_epoch = $ts' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_check_fails "sabotage-8b-timestamp-future" "${repo}" "verify receipt timestamp is in the future"
+    jq --argjson ts "$((now_ts - MAX_AGE_SEC - 10))" '.timestamp_epoch = $ts' "${repo}/.reviews/latest_verify_receipt.json" > "${repo}/.reviews/vr.tmp"
+    mv -f "${repo}/.reviews/vr.tmp" "${repo}/.reviews/latest_verify_receipt.json"
+    assert_check_fails "sabotage-8c-timestamp-expired" "${repo}" "verify receipt expired"
+
+    # Sabotage 9: --allow-dirty rejected outside --self-test mode.
+    local ad_out="" ad_rc=0
+    set +e
+    ad_out="$(bash "${self_bin}" --repo "${repo}" --allow-dirty 2>&1)"
+    ad_rc=$?
+    set -e
+    if [[ "${ad_rc}" -eq 0 ]] || ! grep -qF "restricted strictly to --self-test" <<< "${ad_out}"; then
+        echo "SELF-TEST FAIL [sabotage-9-allow-dirty-outside-selftest]: expected refusal (rc=${ad_rc}): ${ad_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-9-allow-dirty-outside-selftest]: rejected RED"
+
+    echo "SELF-TEST VERDICT: GREEN (1 positive + 9 sabotage categories / 15 RED proofs passed)"
 }
 
 case "${ACTION}" in

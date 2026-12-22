@@ -331,10 +331,12 @@ check_truncated_json_repair_and_compact_retry() {
     fi
     rules_fn="$(extract_fn_body "prompt_assist_edit_rules" <<< "${pc}" || true)"
     if [[ -z "${rules_fn}" ]]; then
-        rules_fn="${pc}"
+        echo "FAIL [truncated_json_repair_and_compact_retry] prompt_assist_edit_rules() missing in image_prompt_assist_plan.v" >&2
+        failed=1
+    else
+        grep -qiE 'minified|single-line|single line' <<< "${rules_fn}" \
+            || { echo "FAIL [truncated_json_repair_and_compact_retry] image_prompt_assist_plan.v must require minified single-line JSON" >&2; failed=1; }
     fi
-    grep -qiE 'minified|single-line|single line' <<< "${rules_fn}" \
-        || { echo "FAIL [truncated_json_repair_and_compact_retry] image_prompt_assist_plan.v must require minified single-line JSON" >&2; failed=1; }
     norm_fn="$(extract_fn_body "normalize_plan_edit" <<< "${pc}" || true)"
     if [[ -z "${norm_fn}" ]] \
         || ! grep -qE 'x1' <<< "${norm_fn}" || ! grep -qE 'x2' <<< "${norm_fn}" \
@@ -622,7 +624,7 @@ check_no_agent_owned_service_tasks() {
                     # Skip non-launch references (assignments, case patterns, help heredocs, text/file ops, make targets)
                     if (trimmed ~ /^--[a-z0-9-]+([ \t]|$)/) next
                     if (trimmed ~ /^["\047*].*\)[ \t]*(:[ \t]*;;|;;)/) next
-                    if (trimmed ~ /^(local[ \t]+|export[ \t]+|[A-Z_][A-Z0-9_]*=|echo[ \t]+|printf[ \t]+|cat[ \t]+|grep[ \t]+|awk[ \t]+|sed[ \t]+|sha256sum[ \t]+|cp[ \t]+|mv[ \t]+|chmod[ \t]+|find[ \t]+|test[ \t]+|\[|rm[ \t]+|pgrep[ \t]+|ps[ \t]+|objdump[ \t]+|readlink[ \t]+|make[ \t]+|assert_|usage|.*--help)/) next
+                    if (trimmed ~ /^(local[ \t]+|export[ \t]+|[A-Z_][A-Z0-9_]*=|echo[ \t]+|printf[ \t]+|cat[ \t]+|grep[ \t]+|awk[ \t]+|sed[ \t]+|sha256sum[ \t]+|cp[ \t]+|mv[ \t]+|chmod[ \t]+|find[ \t]+|test[ \t]+|\[|rm[ \t]+|pgrep[ \t]+|ps[ \t]+|objdump[ \t]+|readlink[ \t]+|make[ \t]+|assert_|usage|(-h\|)?--help([ \t\)]|$))/) next
                     if (trimmed ~ /^[a-z_][a-z0-9_]*="\$\((sha256sum|md5sum|objdump|readlink|basename|dirname|stat|file|ls)[ \t]+/) next
                     if (trimmed ~ /-[a-zA-Z]*[ \t]+.*(engine-synthesis|weight-keeper)\.(log|pid|sock|tmp)/) next
                     if (trimmed ~ /(engine-synthesis|weight-keeper)\.(log|pid|sock|tmp)/ && trimmed !~ /\/bin\/engine-synthesis/) next
@@ -671,7 +673,7 @@ check_verify_target_and_no_remote_deploy_in_repo() {
         while IFS= read -r sh_file; do
             [[ -n "${sh_file}" ]] || continue
             case "${sh_file}" in
-                "${repo}/scripts/gates/"*|"${repo}/scripts/check_"*|"${repo}/scripts/bench/"*) continue ;;
+                "${repo}/scripts/gates/"*|"${repo}/scripts/check_"*) continue ;;
             esac
             code="$(awk '{ sub(/\r$/, ""); if ($0 ~ /^[ \t]*#/) next; print }' "${sh_file}")"
             if grep -qE '(^|[^A-Za-z0-9_])(ssh|scp|rsync)([^A-Za-z0-9_]|$)' <<< "${code}" \

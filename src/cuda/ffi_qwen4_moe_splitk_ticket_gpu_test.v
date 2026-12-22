@@ -458,9 +458,7 @@ fn w196a_run_mixed_case(cb int, stream Stream) {
 }
 
 fn test_gpu_wave196a_moe_dn_splitk2_and_ticket_fused_gu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -617,9 +615,7 @@ fn wave200a_cpu_moe_router_ref(
 }
 
 fn test_gpu_wave200a_moe_router_splitk5_ticket_fused_parity_and_graph_replays() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -1206,9 +1202,7 @@ fn w202a_run_mixed_case(cb int, stream Stream) {
 }
 
 fn test_gpu_wave202a_moe_dn_ksplit_w4_ticket_fused_det() {
-	if device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

@@ -102,7 +102,10 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --max-age-sec)
-            [[ $# -ge 2 && "${2}" =~ ^[0-9]+$ ]] || { echo "FATAL: --max-age-sec requires a non-negative integer" >&2; exit 2; }
+            if [[ $# -lt 2 || ! "${2}" =~ ^[1-9][0-9]*$ ]] || (( ${#2} > 4 || 10#${2} > 7200 )); then
+                echo "FATAL: --max-age-sec requires an integer in 1..7200" >&2
+                exit 2
+            fi
             MAX_AGE_SEC="$2"
             shift 2 ;;
         -h|--help)
@@ -124,11 +127,15 @@ compute_source_tree_hash() {
     RR_TMP_DIRS+=("${tmp_dir}")
     list_file="${tmp_dir}/files.list"
     {
-        [[ -d "${repo}/src" ]] && (cd "${repo}" && find src -type f -name '*.v')
+        [[ -d "${repo}/src" ]] && (cd "${repo}" && find src -type f \( -name '*.v' -o -name '*.c' \))
         [[ -f "${repo}/web/admin.html" ]] && printf '%s\n' "web/admin.html"
         [[ -f "${repo}/web/admin.js" ]] && printf '%s\n' "web/admin.js"
+        [[ -d "${repo}/web" ]] && (cd "${repo}" && find web -maxdepth 1 -type f -name '*.css')
+        [[ -d "${repo}/tools" ]] && (cd "${repo}" && find tools -type f -name '*.v')
+        [[ -d "${repo}/scripts" ]] && (cd "${repo}" && find scripts -type f -name '*.sh')
         [[ -d "${repo}/kernels/cuda" ]] && (cd "${repo}" && find kernels/cuda -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.h' \))
         [[ -d "${repo}/kernels/include" ]] && (cd "${repo}" && find kernels/include -type f -name '*.h')
+        [[ -d "${repo}/kernels" ]] && (cd "${repo}" && find kernels -type f -name '*.c')
         if [[ -f "${repo}/Makefile" ]]; then
             printf '%s\n' "Makefile"
         fi
@@ -338,11 +345,16 @@ run_self_test() {
     base_tmp="$(mktemp -d "${TMPDIR:-/tmp}/rr_gate_selftest.XXXXXX")"
     RR_TMP_DIRS+=("${base_tmp}")
     local repo="${base_tmp}/repo"
-    mkdir -p "${repo}/src/diffusion" "${repo}/web" "${repo}/kernels/cuda" "${repo}/.agents/rules"
+    mkdir -p "${repo}/src/diffusion" "${repo}/web" "${repo}/kernels/cuda" "${repo}/scripts" "${repo}/tools" "${repo}/.agents/rules"
     printf 'fn main() {}\n' > "${repo}/src/diffusion/main.v"
+    printf 'int src_stub(void) { return 0; }\n' > "${repo}/src/diffusion/stub.c"
     printf '<html></html>\n' > "${repo}/web/admin.html"
     printf 'function ok() { return 1; }\n' > "${repo}/web/admin.js"
+    printf 'body { margin: 0; }\n' > "${repo}/web/admin.css"
+    printf 'fn tool_main() {}\n' > "${repo}/tools/tool.v"
+    printf '#!/usr/bin/env bash\necho ok\n' > "${repo}/scripts/helper.sh"
     printf '__global__ void k() {}\n' > "${repo}/kernels/cuda/k.cu"
+    printf 'int kernel_stub(void) { return 0; }\n' > "${repo}/kernels/cuda/es_stub.c"
     printf '# Checklist\n- 1_diff_hygiene\n- 8_release_protocol\n' > "${repo}/${CHECKLIST_REL}"
 
     out="$(bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains 2>&1)" \
@@ -419,7 +431,40 @@ run_self_test() {
     mv -f "${repo}/.reviews/latest.tmp" "${repo}/.reviews/latest_review_receipt.json"
     assert_verify_fails "sabotage-14-missing-live-field" "${repo}" "live_behavioral_pass"
 
-    echo "SELF-TEST VERDICT: GREEN (2 positive + 15 sabotage RED proofs passed)"
+    bash "${self_bin}" --stamp --repo "${repo}" --reviewer "rev-1" --findings 0 --cuda-pass 1 --live-behavioral-pass 1 --all-domains >/dev/null
+    printf '#!/usr/bin/env bash\necho dirty\n' > "${repo}/scripts/helper.sh"
+    assert_verify_fails "sabotage-15-dirty-script" "${repo}" "mismatch"
+    printf '#!/usr/bin/env bash\necho ok\n' > "${repo}/scripts/helper.sh"
+
+    printf 'int kernel_stub(void) { return 1; }\n' > "${repo}/kernels/cuda/es_stub.c"
+    assert_verify_fails "sabotage-16-dirty-c-stub" "${repo}" "mismatch"
+    printf 'int kernel_stub(void) { return 0; }\n' > "${repo}/kernels/cuda/es_stub.c"
+
+    printf 'int src_stub(void) { return 1; }\n' > "${repo}/src/diffusion/stub.c"
+    assert_verify_fails "sabotage-17-dirty-src-c" "${repo}" "mismatch"
+    printf 'int src_stub(void) { return 0; }\n' > "${repo}/src/diffusion/stub.c"
+
+    printf 'fn tool_main() { println("dirty") }\n' > "${repo}/tools/tool.v"
+    assert_verify_fails "sabotage-18-dirty-tool-v" "${repo}" "mismatch"
+    printf 'fn tool_main() {}\n' > "${repo}/tools/tool.v"
+
+    printf 'body { margin: 1px; }\n' > "${repo}/web/admin.css"
+    assert_verify_fails "sabotage-19-dirty-web-css" "${repo}" "mismatch"
+    printf 'body { margin: 0; }\n' > "${repo}/web/admin.css"
+
+    for bad_age in 0 7201 999999; do
+        set +e
+        out="$(bash "${self_bin}" --verify --repo "${repo}" --max-age-sec "${bad_age}" 2>&1)"
+        rc=$?
+        set -e
+        if [[ "${rc}" -eq 0 ]] || ! grep -qF "1..7200" <<< "${out}"; then
+            echo "SELF-TEST FAIL: sabotage-20-max-age-${bad_age} did not fail with '1..7200' (rc=${rc}): ${out}" >&2
+            return 1
+        fi
+        echo "SELF-TEST PASS [sabotage-20-max-age-${bad_age}]: rejected RED"
+    done
+
+    echo "SELF-TEST VERDICT: GREEN (2 positive + 24 sabotage RED proofs passed)"
 }
 
 case "${ACTION}" in

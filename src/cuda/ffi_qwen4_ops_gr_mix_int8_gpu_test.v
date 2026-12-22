@@ -54,9 +54,7 @@ fn w210b_sigmoid(x f64) f64 {
 }
 
 fn test_wave210b_gr_mix_int8_224t_l2_prefetch() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -395,9 +393,7 @@ fn w218b_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave218b_gr_mix_int4_deferred_inject_c4_c8() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -1036,9 +1032,7 @@ fn w221a_run_case(exact_f16_inj bool) {
 }
 
 fn test_gpu_wave221a_gr_mix_r1_decluster_dtile8() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	w221a_run_case(true)
 	w221a_run_case(false)
 }

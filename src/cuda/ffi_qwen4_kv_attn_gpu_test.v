@@ -65,9 +65,7 @@ fn q4kv_w95_rand_f32(mut seed []u64, scale f32) f32 {
 // =============================================================================
 
 fn test_ple_inject_small_conv4_determinism_and_parity() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -294,9 +292,7 @@ fn q4kv_fc_alloc_zero(bytes u64, stream Stream) voidptr {
 // =============================================================================
 
 fn test_gpu_fc_attn_qsa_ple_and_grmix_prefill() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { stream_destroy(stream) }
@@ -806,9 +802,7 @@ fn w222a_run_case(rows int, q_n int, k_n int, v_n int, k int, head_dim int, bpw 
 }
 
 fn test_gpu_wave222a_qsa_proj_sk_cap_lift_rows4_8_parity_and_graph() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	// blocks_x = 64 (q_n=6144 -> 48, k_n=1024 -> 8, v_n=1024 -> 8)
 	w222a_run_case(4, 6144, 1024, 1024, 4096, 128, 4, 1, u32(0x222A0001))
 	w222a_run_case(8, 6144, 1024, 1024, 4096, 128, 4, 1, u32(0x222A0002))
@@ -895,9 +889,7 @@ fn w228_compute_ngram_row_ids(token_history []i64, ngram_size int, heads_per_ngr
 }
 
 fn test_wave228_ple_ngram_gather_f16_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

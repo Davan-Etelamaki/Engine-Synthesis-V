@@ -37,9 +37,7 @@ fn q4df_w236a_bf16_to_f32(b u16) f32 {
 // =============================================================================
 
 fn test_wave252b_dflash_batched_kv_proj_and_ring_append_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	n_layers := 5
 	bsz := 1
 	eff_new := 4
@@ -335,9 +333,7 @@ fn q4df_fc_alloc_zero(bytes u64, stream Stream) voidptr {
 // =============================================================================
 
 fn test_gpu_fc_dflash2_elementwise_and_embed_kernels() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { stream_destroy(stream) }
@@ -492,9 +488,7 @@ fn test_gpu_fc_dflash2_elementwise_and_embed_kernels() {
 }
 
 fn test_gpu_fc_dflash2_conv_kv_tap_and_selectors() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { stream_destroy(stream) }
@@ -769,9 +763,7 @@ fn w206c_f32_to_bf16(v f32) u16 {
 }
 
 fn test_wave206c_dflash2_select_chain_banded_vocab_remap() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -949,9 +941,7 @@ fn w209a_rel_l2_bf16(a []u16, b []u16) f64 {
 }
 
 fn test_wave209a_dflash2_dynamic_conv_res_rmsnorm_bf16_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { stream_destroy(stream) }

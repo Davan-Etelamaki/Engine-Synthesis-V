@@ -50,9 +50,7 @@ fn w197a_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave197a_gr_mix_int4_pdl_parity_and_graph_replay() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -362,9 +360,7 @@ fn w201a_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave201a_gr_mix_int4_160cta_parity_and_graph_replays() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -680,9 +676,7 @@ fn w203a_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave203a_gr_mix_int4_240cta_split_parity_and_graph_replays() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -998,9 +992,7 @@ fn w205c_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave205c_gr_mix_int4_preload_overlap_and_packed_t_i8() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

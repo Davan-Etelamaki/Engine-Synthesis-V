@@ -78,6 +78,7 @@ check_no_inline_python() {
     fi
 
     # Scan all shell scripts in one awk pass (skipping comment lines and echo/skip/printf-only prose).
+    local awk_rc=0
     (
         cd "${root}"
         LC_ALL=C awk -v pat="${PAT_INLINE_INTERP}" '
@@ -95,7 +96,12 @@ check_no_inline_python() {
                 }
             }
         ' "${sh_files[@]}"
-    ) > "${tmp_hits}" || true
+    ) > "${tmp_hits}" || awk_rc=$?
+    if [[ "${awk_rc}" -ne 0 ]]; then
+        printf 'FAIL [public-hygiene:no-inline-python] awk scan failed (rc=%d)\n' "${awk_rc}" >&2
+        rm -f "${tmp_hits}"
+        return 1
+    fi
 
     local rc=0
     if [[ -f "${baseline_file}" ]]; then
@@ -180,11 +186,22 @@ scan_file_list() {
 
     # Vectorized parallel grep -rnIE (skips binary files natively without per-file fork).
     if [[ "${#text_files[@]}" -gt 0 ]]; then
+        local main_rc=0
         (
             cd "${root}"
             printf '%s\0' "${text_files[@]}" \
-                | LC_ALL=C xargs -0 -r -n 128 -P "${JOBS}" grep -HnIE "${PAT_MAIN}" 2>/dev/null || true
-        ) > "${tmpd}/main.hits"
+                | LC_ALL=C xargs -0 -r -n 128 -P "${JOBS}" bash -c '
+                    pat="$1"; shift
+                    grep -HnIE "${pat}" "$@"
+                    rc=$?
+                    if [[ "${rc}" -le 1 ]]; then exit 0; fi
+                    exit "${rc}"
+                ' _ "${PAT_MAIN}"
+        ) > "${tmpd}/main.hits" || main_rc=$?
+        if [[ "${main_rc}" -ne 0 ]]; then
+            printf 'FAIL [public-hygiene:grep] PAT_MAIN scan failed (rc=%d)\n' "${main_rc}" >&2
+            hits=$((hits + 1))
+        fi
         if [[ -s "${tmpd}/main.hits" ]]; then
             awk '{ printf "FAIL [public-hygiene] %s\n", $0 }' "${tmpd}/main.hits" >&2
             hits=$((hits + 1))
@@ -192,11 +209,22 @@ scan_file_list() {
     fi
 
     if [[ "${#ip_files[@]}" -gt 0 ]]; then
+        local ip_rc=0
         (
             cd "${root}"
             printf '%s\0' "${ip_files[@]}" \
-                | LC_ALL=C xargs -0 -r -n 128 -P "${JOBS}" grep -HnIE "${PAT_IP}" 2>/dev/null || true
-        ) > "${tmpd}/ip.hits"
+                | LC_ALL=C xargs -0 -r -n 128 -P "${JOBS}" bash -c '
+                    pat="$1"; shift
+                    grep -HnIE "${pat}" "$@"
+                    rc=$?
+                    if [[ "${rc}" -le 1 ]]; then exit 0; fi
+                    exit "${rc}"
+                ' _ "${PAT_IP}"
+        ) > "${tmpd}/ip.hits" || ip_rc=$?
+        if [[ "${ip_rc}" -ne 0 ]]; then
+            printf 'FAIL [public-hygiene:grep] PAT_IP scan failed (rc=%d)\n' "${ip_rc}" >&2
+            hits=$((hits + 1))
+        fi
         if [[ -s "${tmpd}/ip.hits" ]]; then
             awk '{ printf "FAIL [public-hygiene:ip] %s\n", $0 }' "${tmpd}/ip.hits" >&2
             hits=$((hits + 1))

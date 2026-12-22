@@ -84,9 +84,7 @@ fn q4moe_w206b_rel_l2(a []u16, b []u16, n int) f64 {
 // =============================================================================
 
 fn test_wave206b_moe_c1_c4_c8_gu_sk2() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -327,9 +325,7 @@ fn w202b_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave202b_moe_exl3_ticket_fused_decode_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -604,9 +600,7 @@ fn w204b_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave204b_moe_exl3_b3_smem_staged_decode_and_grouped() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -873,9 +867,7 @@ fn w205b_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave205b_moe_c1_c4_c8_regimes() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

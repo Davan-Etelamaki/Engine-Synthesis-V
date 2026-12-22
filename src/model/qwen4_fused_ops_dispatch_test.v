@@ -20,6 +20,17 @@ fn test_fused_ops_dispatch_unarmed_noops() {
 		assert dispatch_fused_cumulant_trie(FusedCumulantTrieArgs{ mode: mode }, s) == 0
 	}
 
-	m := Qwen4ExpModel{}
+	mut m := Qwen4ExpModel{}
+	m.cfg.kv_codec = 'fused_exl3_quant'
 	m.fused_ops_step_dispatch(1, 1, false, true)
+	assert m.cfg.kv_codec == 'fused_exl3_quant'
+	assert m.act.d_token_ids == unsafe { nil }
+	assert m.act.normed == unsafe { nil }
+	assert m.act.residual == unsafe { nil }
+	assert m.act.hidden == unsafe { nil }
+	assert m.act.d_expert_ids == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
+	m.fused_ops_step_dispatch(0, 1, false, false)
+	assert m.act.hidden == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
 }

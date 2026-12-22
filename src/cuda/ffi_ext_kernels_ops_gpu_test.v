@@ -482,9 +482,7 @@ fn test_ffi_remaining_abi_and_error_paths() {
 }
 
 fn test_embed_hc_expand_f32_bit_exact() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := stream_create_non_blocking()
 	assert s != unsafe { nil }
 	defer { stream_destroy(s) }
@@ -544,9 +542,7 @@ fn test_embed_hc_expand_f32_bit_exact() {
 }
 
 fn test_nvfp4_paged_attn_decode_mr_gated_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s := stream_create_non_blocking()
 	assert s != unsafe { nil }
 	defer { stream_destroy(s) }
@@ -691,9 +687,7 @@ fn test_nvfp4_paged_attn_decode_mr_gated_gpu() {
 }
 
 fn test_vision_bf16_wrappers_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	unsafe {
 		s := stream_create_non_blocking()
 		defer { stream_destroy(s) }

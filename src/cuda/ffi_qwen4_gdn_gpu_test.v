@@ -69,9 +69,7 @@ fn q4gdn_w95_rand_f32(mut seed []u64, scale f32) f32 {
 // =============================================================================
 
 fn test_gdn_v2_decode_vt128_fused_norm_had_parity() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -540,9 +538,7 @@ fn test_gpu_gdn_v2_decode_mutated_qkv_l1_coherency() {
 }
 
 fn test_gpu_gdn_v2_decode_v128_prod_shape_parity() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	num_k_heads := 16
 	head_k_dim := 128
 	num_v_heads := 32
@@ -690,9 +686,7 @@ fn test_gpu_gdn_v2_decode_v128_prod_shape_parity() {
 // equality between synchronized reference, pipelined PDL, and CUDA-graph replay.
 
 fn test_gpu_wave191_gdn_pdl_pipeline_and_splitk_min8_proof() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -1014,9 +1008,7 @@ fn q4gdn_fc_alloc_zero(bytes u64, stream Stream) voidptr {
 // =============================================================================
 
 fn test_gpu_fc_gdn_all_13_kernels_and_cross_path_parity() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { stream_destroy(stream) }

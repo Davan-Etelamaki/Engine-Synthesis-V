@@ -1,0 +1,674 @@
+// Scope: Real Handler.handle() coverage for 37 previously untested HTTP routes.
+// Targets: core router_dispatch, compat_routes /api/hf/search, and all 9 runtime_integrations routes.
+// Invariants: real status codes, JSON shapes, 400/404/405/auth negative controls, and auth discrepancy checks.
+// No live GPU required; uses InferenceHook where completion generation is invoked.
+// Every assertion verifies exact response fields without mocking the dispatcher.
+module server
+
+import cognition
+import config
+import json2
+import kv
+import net.http
+
+fn arc_new_handler(infer ?InferenceHook) (&config.ConfigStore, Handler) {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name:       'arc-test-model'
+		max_seq_len:       4096
+		chunk_size:        1024
+		shared_chunk_size: 512
+		page_size:         256
+	})
+	mut pt := kv.new_page_table(32, 256, true, true)
+	h := new_handler(mut cs, mut pt, ServerOptions{
+		infer_fn: infer
+	})
+	return cs, h
+}
+
+fn arc_new_authed_handler(api_key string) (&config.ConfigStore, Handler) {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name:       'arc-auth-model'
+		api_key:           api_key
+		max_seq_len:       4096
+		chunk_size:        1024
+		shared_chunk_size: 512
+		page_size:         256
+	})
+	mut pt := kv.new_page_table(32, 256, true, true)
+	h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run: true
+	})
+	return cs, h
+}
+
+fn arc_req(method http.Method, url string, body string) http.Request {
+	mut hdr := http.new_header()
+	if body.len > 0 {
+		hdr.set(.content_type, 'application/json')
+	}
+	return http.Request{
+		method: method
+		url:    url
+		header: hdr
+		data:   body
+	}
+}
+
+fn arc_req_key(method http.Method, url string, api_key string, body string) http.Request {
+	mut hdr := http.new_header()
+	if body.len > 0 {
+		hdr.set(.content_type, 'application/json')
+	}
+	if api_key.len > 0 {
+		hdr.set(.authorization, 'Bearer ${api_key}')
+	}
+	return http.Request{
+		method: method
+		url:    url
+		header: hdr
+		data:   body
+	}
+}
+
+fn arc_json(resp http.Response) map[string]json2.Any {
+	return decode_json_object(resp.body) or {
+		panic('expected valid JSON body (status=${resp.status_code}): ${err}; body=${resp.body}')
+	}
+}
+
+fn arc_mock_infer(_p []u32, _params cognition.SamplerParams, _ld cognition.LoopDecision) InferenceResult {
+	return InferenceResult{
+		chunks:            ['Compact summary text']
+		completion_tokens: 3
+		finish_reason:     'stop'
+	}
+}
+
+// ===== Group A1: Health, Readiness, Status & Auth Discrepancy =====
+
+fn test_group_a_ping_ready_health_ready_and_auth_discrepancy() {
+	// Ready handler (with infer_fn -> decode_ready=true)
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	r_ping := h.handle(arc_req(.get, '/ping', ''))
+	assert r_ping.status_code == 200
+	mp := arc_json(r_ping)
+	assert (mp['status'] or { json2.Any('') }).str() == 'ok'
+	assert (mp['phase'] or { json2.Any('') }).str() == 'liveness'
+	assert (mp['prefill_ready'] or { json2.Any(false) }).bool() == true
+	assert (mp['decode_ready'] or { json2.Any(false) }).bool() == true
+
+	r_ping_head := h.handle(arc_req(.head, '/ping', ''))
+	assert r_ping_head.status_code == 200
+
+	r_ping_405 := h.handle(arc_req(.post, '/ping', ''))
+	assert r_ping_405.status_code == 405
+
+	r_ready := h.handle(arc_req(.get, '/ready', ''))
+	assert r_ready.status_code == 200
+	mr := arc_json(r_ready)
+	assert (mr['status'] or { json2.Any('') }).str() == 'ok'
+	assert (mr['phase'] or { json2.Any('') }).str() == 'readiness'
+	assert (mr['decode_ready'] or { json2.Any(false) }).bool() == true
+	assert (mr['served_name'] or { json2.Any('') }).str() == 'arc-test-model'
+
+	r_hready := h.handle(arc_req(.get, '/health/ready', ''))
+	assert r_hready.status_code == 200
+	mhr := arc_json(r_hready)
+	assert (mhr['status'] or { json2.Any('') }).str() == 'ok'
+	assert (mhr['decode_ready'] or { json2.Any(false) }).bool() == true
+
+	r_hready_405 := h.handle(arc_req(.post, '/health/ready', ''))
+	assert r_hready_405.status_code == 405
+
+	// Not-ready handler (no backend -> decode_ready=false -> 503 on /ready and /health/ready, 200 on /ping)
+	_, mut h_unready := arc_new_handler(none)
+	r_ping_nr := h_unready.handle(arc_req(.get, '/ping', ''))
+	assert r_ping_nr.status_code == 200
+	assert (arc_json(r_ping_nr)['decode_ready'] or { json2.Any(true) }).bool() == false
+
+	r_ready_503 := h_unready.handle(arc_req(.get, '/ready', ''))
+	assert r_ready_503.status_code == 503
+	assert (arc_json(r_ready_503)['status'] or { json2.Any('') }).str() == 'not_ready'
+
+	r_hready_503 := h_unready.handle(arc_req(.get, '/health/ready', ''))
+	assert r_hready_503.status_code == 503
+	assert (arc_json(r_hready_503)['status'] or { json2.Any('') }).str() == 'not_ready'
+
+	// Auth parity between check_scoped_auth and legacy check_auth when api_key is set:
+	// both exempt GET/HEAD on /health, /ping, /ready, and /health/ready.
+	_, mut h_auth := arc_new_authed_handler('secret-arc-key')
+	for p in ['/health', '/ping', '/ready', '/health/ready'] {
+		assert h_auth.handle(arc_req(.get, p, '')).status_code == 200
+		assert h_auth.handle(arc_req(.head, p, '')).status_code == 200
+		assert h_auth.check_auth(arc_req(.get, p, ''), p) == true
+		assert h_auth.check_auth(arc_req(.head, p, ''), p) == true
+		assert h_auth.check_auth(arc_req(.post, p, ''), p) == false
+	}
+	// Protected route still rejects without key and succeeds with key:
+	assert h_auth.handle(arc_req(.get, '/api/status', '')).status_code == 401
+	assert h_auth.handle(arc_req_key(.get, '/api/status', 'secret-arc-key', '')).status_code == 200
+}
+
+fn test_group_a_api_status_props_and_v1_status() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	r_status := h.handle(arc_req(.get, '/api/status', ''))
+	assert r_status.status_code == 200
+	ms := arc_json(r_status)
+	assert (ms['status'] or { json2.Any('') }).str() == 'ok'
+	assert (ms['served_name'] or { json2.Any('') }).str() == 'arc-test-model'
+	assert (ms['version'] or { json2.Any('') }).str().trim_space().len > 0
+	assert (ms['active_jobs'] or { json2.Any(-1) }).int() == 0
+	assert h.handle(arc_req(.post, '/api/status', '')).status_code == 405
+
+	for route in ['/props', '/v1/status'] {
+		rp := h.handle(arc_req(.get, route, ''))
+		assert rp.status_code == 200
+		mp := arc_json(rp)
+		assert (mp['status'] or { json2.Any('') }).str() == 'ok'
+		assert (mp['served_name'] or { json2.Any('') }).str() == 'arc-test-model'
+		assert (mp['model'] or { json2.Any('') }).str() == 'arc-test-model'
+		assert (mp['kv_pages_total'] or { json2.Any(0) }).int() == 32
+		assert (mp['page_size'] or { json2.Any(0) }).int() == 256
+		assert h.handle(arc_req(.post, route, '')).status_code == 405
+	}
+}
+
+// ===== Group A2: Consensus, Responses Compact, Count Tokens, Detokenize, Template =====
+
+fn test_group_a_consensus_select() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+	body := '{"metric":"f1","candidates":[{"index":0,"text":"answer alpha beta","finish_reason":"stop","logprob_sum":-1.0},{"index":1,"text":"answer alpha beta","finish_reason":"stop","logprob_sum":-0.5},{"index":2,"text":"completely different","finish_reason":"stop","logprob_sum":-2.0}]}'
+	r := h.handle(arc_req(.post, '/v1/consensus/select', body))
+	assert r.status_code == 200
+	m := arc_json(r)
+	assert (m['ok'] or { json2.Any(false) }).bool() == true
+	assert (m['selected_text'] or { json2.Any('') }).str() == 'answer alpha beta'
+	assert (m['checked_candidates'] or { json2.Any(0) }).int() == 3
+	assert (m['resolution_path'] or { json2.Any('') }).str().trim_space().len > 0
+	assert (m['canonical_fingerprint'] or { json2.Any('') }).str().trim_space().len > 0
+
+	// Error / method cases
+	assert h.handle(arc_req(.get, '/v1/consensus/select', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/v1/consensus/select', '{bad')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/consensus/select', '{"candidates":[]}')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/consensus/select', '{}')).status_code == 400
+}
+
+fn test_group_a_responses_compact_and_anthropic_count_tokens() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	r_cmp := h.handle(arc_req(.post, '/v1/responses/compact', '{"model":"arc-test-model","input":"Summarize our deployment plan."}'))
+	assert r_cmp.status_code == 200
+	mc := arc_json(r_cmp)
+	assert (mc['object'] or { json2.Any('') }).str() == 'response.compaction'
+	out_arr := (mc['output'] or { panic('missing output') }).as_array()
+	assert out_arr.len == 1
+	out0 := out_arr[0].as_map()
+	assert (out0['type'] or { json2.Any('') }).str() == 'compaction'
+	assert (out0['encrypted_content'] or { json2.Any('') }).str().len > 0
+	usage_any := mc['usage'] or { panic('missing usage') }
+	assert usage_any is map[string]json2.Any
+	usage_map := usage_any.as_map()
+	assert (usage_map['input_tokens'] or { json2.Any(-1) }).int() >= 0
+
+	assert h.handle(arc_req(.get, '/v1/responses/compact', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/v1/responses/compact', '{bad')).status_code == 400
+
+	r_ct := h.handle(arc_req(.post, '/v1/v1/messages/count_tokens', '{"model":"arc-test-model","messages":[{"role":"user","content":"Hello world"}]}'))
+	assert r_ct.status_code == 200
+	mct := arc_json(r_ct)
+	assert (mct['input_tokens'] or { json2.Any(0) }).int() > 0
+
+	assert h.handle(arc_req(.get, '/v1/v1/messages/count_tokens', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/v1/v1/messages/count_tokens', '{bad')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/v1/messages/count_tokens', '{"model":"arc-test-model","messages":[]}')).status_code == 400
+}
+
+fn test_group_a_detokenize_and_apply_template() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	for route in ['/detokenize', '/v1/detokenize'] {
+		r := h.handle(arc_req(.post, route, '{"tokens":[1,2,3]}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		text_any := m['text'] or { panic('missing text') }
+		assert text_any is string
+		assert text_any.str() == ''
+		assert h.handle(arc_req(.get, route, '')).status_code == 405
+		assert h.handle(arc_req(.post, route, '{bad')).status_code == 400
+	}
+
+	for route in ['/apply-template', '/v1/apply-template'] {
+		r := h.handle(arc_req(.post, route, '{"messages":[{"role":"user","content":"Ping template"}],"enable_thinking":false}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		prompt := (m['prompt'] or { json2.Any('') }).str()
+		assert prompt.contains('Ping template')
+		assert h.handle(arc_req(.get, route, '')).status_code == 405
+		assert h.handle(arc_req(.post, route, '{bad')).status_code == 400
+	}
+}
+
+// ===== Group A3: Snapshots, KV Import/Pivot, Compact, Cache & Hibernate =====
+
+fn test_group_a_snapshots_and_kv_import_pivot() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	// Empty GET
+	r_get0 := h.handle(arc_req(.get, '/v1/snapshots', ''))
+	assert r_get0.status_code == 200
+	assert (arc_json(r_get0)['active_snapshots'] or { json2.Any(-1) }).int() == 0
+
+	// POST create snapshot (free pages are skipped by create_snapshot, so allocate 2 pages first)
+	p0 := h.pt.alloc_page(false) or { panic(err) }
+	p1 := h.pt.alloc_page(false) or { panic(err) }
+	r_post := h.handle(arc_req(.post, '/v1/snapshots', '{"page_ids":[${p0},${p1}],"num_toks":128,"gdn_slot":-1}'))
+	assert r_post.status_code == 200
+	mp := arc_json(r_post)
+	sid := (mp['snapshot_id'] or { json2.Any(0) }).int()
+	assert sid > 0
+	assert (mp['page_count'] or { json2.Any(0) }).int() == 2
+	assert (mp['active_snapshots'] or { json2.Any(0) }).int() == 1
+
+	// GET lists snapshot
+	r_get1 := h.handle(arc_req(.get, '/v1/snapshots', ''))
+	assert r_get1.status_code == 200
+	assert (arc_json(r_get1)['active_snapshots'] or { json2.Any(0) }).int() == 1
+
+	// POST invalid page_id -> 400
+	assert h.handle(arc_req(.post, '/v1/snapshots', '{"page_ids":[9999]}')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/snapshots', '{bad')).status_code == 400
+	assert h.handle(arc_req(.put, '/v1/snapshots', '')).status_code == 405
+
+	// DELETE snapshot
+	r_del := h.handle(arc_req(.delete, '/v1/snapshots?snapshot_id=${sid}', ''))
+	assert r_del.status_code == 200
+	assert (arc_json(r_del)['released'] or { json2.Any(0) }).int() == sid
+	assert h.handle(arc_req(.delete, '/v1/snapshots?snapshot_id=${sid}', '')).status_code == 404
+
+	// /v1/kv/import
+	r_imp := h.handle(arc_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_size":256,"seq_len":128,"page_hashes":["0000000000000001"]}'))
+	assert r_imp.status_code == 200
+	mi := arc_json(r_imp)
+	assert (mi['ok'] or { json2.Any(false) }).bool() == true
+	assert (mi['status'] or { json2.Any('') }).str() == 'imported'
+	assert (mi['page_count'] or { json2.Any(0) }).int() == 1
+
+	assert h.handle(arc_req(.get, '/v1/kv/import', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/v1/kv/import', '{"snapshot_id":0,"page_hashes":["abc"]}')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_hashes":[]}')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/kv/import', '{"snapshot_id":1,"page_size":512,"page_hashes":["abc"]}')).status_code == 400
+
+	// /v1/kv/pivot
+	r_piv := h.handle(arc_req(.post, '/v1/kv/pivot', '{"snapshot_id":"s1","split_layer":8,"prefill_load":0.25,"decode_load":0.75}'))
+	assert r_piv.status_code == 200
+	mv := arc_json(r_piv)
+	assert (mv['ok'] or { json2.Any(false) }).bool() == true
+	assert (mv['status'] or { json2.Any('') }).str() == 'pivoted'
+	assert (mv['split_layer'] or { json2.Any(-1) }).int() == 8
+	assert (mv['recommended_split_layer'] or { json2.Any(-1) }).int() == 10
+
+	assert h.handle(arc_req(.get, '/v1/kv/pivot', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/v1/kv/pivot', '{"split_layer":9999}')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/kv/pivot', '{"split_layer":4,"prefill_load":-1.0}')).status_code == 400
+}
+
+fn test_group_a_compact_cache_and_hibernate() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	// /compact and /v1/compact
+	for route in ['/compact', '/v1/compact'] {
+		r := h.handle(arc_req(.post, route, '{"session_id":"s-arc","messages":[{"role":"user","content":"Hello","tokens":100},{"role":"assistant","content":"Hi there","tokens":100}],"max_context_tokens":4096}'))
+		assert r.status_code == 200
+		mc := arc_json(r)
+		assert (mc['ok'] or { json2.Any(false) }).bool() == true
+		assert (mc['compacted'] or { json2.Any(true) }).bool() == false
+		msgs_any := mc['messages'] or { panic('missing messages') }
+		assert msgs_any is []json2.Any
+		assert msgs_any.as_array().len == 2
+		assert (mc['compacted_tokens'] or { json2.Any(-1) }).int() == 0
+		assert (mc['reason'] or { json2.Any('') }).str().trim_space().len > 0
+		assert h.handle(arc_req(.get, route, '')).status_code == 405
+		assert h.handle(arc_req(.post, route, '{bad')).status_code == 400
+	}
+
+	// /v1/cache/peek
+	r_peek := h.handle(arc_req(.post, '/v1/cache/peek', '{"prompt":"hello cache peek","cache_salt":"tenant-a"}'))
+	assert r_peek.status_code == 200
+	mpk := arc_json(r_peek)
+	assert (mpk['cache_salt_applied'] or { json2.Any(false) }).bool() == true
+	hit_tier := (mpk['hit_tier'] or { json2.Any('') }).str()
+	assert hit_tier.len > 0
+	assert (mpk['matched_tokens'] or { json2.Any(-1) }).int() == 0
+	pc_any := mpk['prompt_cache'] or { panic('missing prompt_cache') }
+	assert pc_any is map[string]json2.Any
+	pc_map := pc_any.as_map()
+	assert (pc_map['tier'] or { json2.Any('') }).str() == hit_tier
+	assert (pc_map['salt_applied'] or { json2.Any(false) }).bool() == true
+	assert h.handle(arc_req(.get, '/v1/cache/peek', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/v1/cache/peek', '{"tokens":"not-an-array"}')).status_code == 400
+
+	// /v1/cache/release (empty cache -> 0 released, then real snapshot -> 2 released)
+	r_rel := h.handle(arc_req(.post, '/v1/cache/release', '{"evict_pages":1}'))
+	assert r_rel.status_code == 200
+	mrl := arc_json(r_rel)
+	assert (mrl['ok'] or { json2.Any(false) }).bool() == true
+	assert (mrl['released_pages'] or { json2.Any(-1) }).int() == 0
+	assert (mrl['released_sys'] or { json2.Any(true) }).bool() == false
+
+	rp0 := h.pt.alloc_page(false) or { panic(err) }
+	rp1 := h.pt.alloc_page(false) or { panic(err) }
+	r_snap_rel := h.handle(arc_req(.post, '/v1/snapshots', '{"page_ids":[${rp0},${rp1}],"num_toks":64,"gdn_slot":-1}'))
+	assert r_snap_rel.status_code == 200
+	rel_sid := (arc_json(r_snap_rel)['snapshot_id'] or { json2.Any(0) }).int()
+	assert rel_sid > 0
+	r_rel2 := h.handle(arc_req(.post, '/v1/cache/release', '{"snapshot_id":${rel_sid}}'))
+	assert r_rel2.status_code == 200
+	assert (arc_json(r_rel2)['released_pages'] or { json2.Any(-1) }).int() == 2
+	assert (arc_json(h.handle(arc_req(.get, '/v1/snapshots', '')))['active_snapshots'] or {
+		json2.Any(-1)
+	}).int() == 0
+	assert h.handle(arc_req(.get, '/v1/cache/release', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/v1/cache/release', '{bad')).status_code == 400
+
+	// /v1/cache/clear (seed ephemeral run -> verify real state delta >= 1 cleared)
+	r_seed := h.handle(arc_req(.put, '/v1/cache/run/arc-clear-seed', '{"payload":"seed-bytes","ttl_sec":60}'))
+	assert r_seed.status_code == 200
+	r_clr := h.handle(arc_req(.post, '/v1/cache/clear', '{"include_pinned":false}'))
+	assert r_clr.status_code == 200
+	mcl := arc_json(r_clr)
+	assert (mcl['ok'] or { json2.Any(false) }).bool() == true
+	assert (mcl['cleared_radix_pages'] or { json2.Any(-1) }).int() == 0
+	assert (mcl['cleared_ram_pages'] or { json2.Any(-1) }).int() == 0
+	assert (mcl['preserved_pinned_sys'] or { json2.Any(-1) }).int() == 0
+	assert (mcl['cleared_ephemeral_runs'] or { json2.Any(0) }).int() >= 1
+	assert h.handle(arc_req(.get, '/v1/cache/clear', '')).status_code == 405
+	// Malformed JSON must fail closed with 400 (do not silently ignore decode error).
+	assert h.handle(arc_req(.post, '/v1/cache/clear', '{bad')).status_code == 400
+
+	// /v1/cache/run/{id}: handler supports GET, PUT, DELETE; POST returns 405
+	rid := 'arc-run-1'
+	r_put := h.handle(arc_req(.put, '/v1/cache/run/${rid}', '{"payload":"cached-bytes","ttl_sec":60}'))
+	assert r_put.status_code == 200
+	assert (arc_json(r_put)['ok'] or { json2.Any(false) }).bool() == true
+
+	r_run_get := h.handle(arc_req(.get, '/v1/cache/run/${rid}', ''))
+	assert r_run_get.status_code == 200
+	assert (arc_json(r_run_get)['run_id'] or { json2.Any('') }).str() == rid
+
+	assert h.handle(arc_req(.post, '/v1/cache/run/${rid}', '{}')).status_code == 405
+
+	r_run_del := h.handle(arc_req(.delete, '/v1/cache/run/${rid}', ''))
+	assert r_run_del.status_code == 200
+	assert (arc_json(r_run_del)['fenced'] or { json2.Any(false) }).bool() == true
+
+	assert h.handle(arc_req(.put, '/v1/cache/run/${rid}-empty', '{}')).status_code == 400
+
+	// /v1/admin/hibernate
+	r_hib := h.handle(arc_req(.post, '/v1/admin/hibernate', '{}'))
+	assert r_hib.status_code == 200
+	mh := arc_json(r_hib)
+	assert (mh['ok'] or { json2.Any(false) }).bool() == true
+	assert (mh['hibernated'] or { json2.Any(false) }).bool() == true
+	assert (mh['non_draining'] or { json2.Any(false) }).bool() == true
+	assert h.handle(arc_req(.get, '/v1/admin/hibernate', '')).status_code == 405
+}
+
+// ===== Group A4: Knobs, Reallocate, Loop Count & Benchmark =====
+
+fn test_group_a_knobs_reallocate_loop_count_and_benchmark() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	// /v1/knobs GET and POST
+	r_kg := h.handle(arc_req(.get, '/v1/knobs', ''))
+	assert r_kg.status_code == 200
+	mkg := arc_json(r_kg)
+	assert (mkg['loop_passes'] or { json2.Any(0) }).int() == 1
+
+	r_kp := h.handle(arc_req(.post, '/v1/knobs', '{"loop_passes":2}'))
+	assert r_kp.status_code == 200
+	mkp := arc_json(r_kp)
+	assert (mkp['ok'] or { json2.Any(false) }).bool() == true
+	assert (mkp['epoch'] or { json2.Any(0) }).int() > 0
+	assert (arc_json(h.handle(arc_req(.get, '/v1/knobs', '')))['loop_passes'] or { json2.Any(0) }).int() == 2
+	assert h.handle(arc_req(.post, '/v1/knobs', '{bad')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/knobs', '{"loop_passes":0}')).status_code == 400
+	assert h.handle(arc_req(.post, '/v1/knobs', '{"loop_passes":9999}')).status_code == 400
+	assert h.handle(arc_req(.delete, '/v1/knobs', '')).status_code == 405
+	assert h.handle(arc_req(.put, '/v1/knobs', '{}')).status_code == 405
+
+	// /admin/reallocate
+	r_re := h.handle(arc_req(.post, '/admin/reallocate', '{"max_batch_size":2,"max_seq_len":2048,"total_kv_tokens":4096}'))
+	assert r_re.status_code == 200
+	mre := arc_json(r_re)
+	assert (mre['ok'] or { json2.Any(false) }).bool() == true
+	assert (mre['max_batch_size'] or { json2.Any(0) }).int() == 2
+	assert (mre['max_seq_len'] or { json2.Any(0) }).int() == 2048
+	assert h.handle(arc_req(.get, '/admin/reallocate', '')).status_code == 405
+	assert h.handle(arc_req(.post, '/admin/reallocate', '{bad')).status_code == 400
+
+	// /admin/loop_count GET and POST
+	r_lg := h.handle(arc_req(.get, '/admin/loop_count', ''))
+	assert r_lg.status_code == 200
+	assert (arc_json(r_lg)['loop_passes'] or { json2.Any(0) }).int() == 2
+
+	r_lp := h.handle(arc_req(.post, '/admin/loop_count', '{"loop_count":3}'))
+	assert r_lp.status_code == 200
+	mlp := arc_json(r_lp)
+	assert (mlp['ok'] or { json2.Any(false) }).bool() == true
+	assert (mlp['loop_passes'] or { json2.Any(0) }).int() == 3
+	assert (arc_json(h.handle(arc_req(.get, '/admin/loop_count', '')))['loop_passes'] or {
+		json2.Any(0)
+	}).int() == 3
+	assert h.handle(arc_req(.post, '/admin/loop_count', '{bad')).status_code == 400
+	assert h.handle(arc_req(.post, '/admin/loop_count', '{"loop_count":0}')).status_code == 400
+	assert h.handle(arc_req(.post, '/admin/loop_count', '{"loop_count":9999}')).status_code == 400
+	assert h.handle(arc_req(.delete, '/admin/loop_count', '')).status_code == 405
+	assert h.handle(arc_req(.put, '/admin/loop_count', '{}')).status_code == 405
+
+	// /admin/benchmark
+	r_bm := h.handle(arc_req(.get, '/admin/benchmark', ''))
+	assert r_bm.status_code == 200
+	mbm := arc_json(r_bm)
+	assert (mbm['epoch'] or { json2.Any(-1) }).int() >= 0
+	assert (mbm['requests_total'] or { json2.Any(-1) }).int() == 0
+	stages_any := mbm['stages'] or { panic('missing stages') }
+	assert stages_any is map[string]json2.Any || stages_any is []json2.Any
+	assert h.handle(arc_req(.post, '/admin/benchmark', '')).status_code == 405
+}
+
+// ===== Group B: compat_routes.v /api/hf/search =====
+
+fn test_group_b_hf_search() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/api/hf/search', ''))
+		assert r.status_code == 200
+		m := arc_json(r)
+		models := (m['models'] or { panic('missing models') }).as_array()
+		assert models.len == 1
+		m0 := models[0].as_map()
+		assert (m0['repo_id'] or { json2.Any('') }).str() == 'arc-test-model'
+		assert (m0['local'] or { json2.Any(false) }).bool() == true
+	}
+	assert h.handle(arc_req(.delete, '/api/hf/search', '')).status_code == 405
+}
+
+// ===== Group C: runtime_integrations.v (all 9 routes) =====
+
+fn test_group_c_runtime_integrations_all_9_routes() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+
+	// 1. /v1/runtime/multimodal
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/multimodal', '{"text":"<|image_pad|>hi","request_id":7}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert (m['cached_tokens'] or { json2.Any(0) }).int() == 4
+		assert (m['has_ptr'] or { json2.Any(false) }).bool() == true
+		assert (m['pinned_before'] or { json2.Any(false) }).bool() == true
+		assert (m['pinned_after'] or { json2.Any(true) }).bool() == false
+	}
+	assert h.handle(arc_req(.delete, '/v1/runtime/multimodal', '')).status_code == 405
+
+	// 2. /v1/runtime/tokenizer
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/tokenizer', '{"text":"hello"}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert 'streamed' in m
+		assert 'reference' in m
+		assert (m['shortcut_mask_words'] or { json2.Any(0) }).int() > 0
+	}
+	assert h.handle(arc_req(.delete, '/v1/runtime/tokenizer', '')).status_code == 405
+
+	// 3. /v1/runtime/cognition
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/cognition', '{"prompt":"Summarize"}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert (m['regex_valid'] or { json2.Any(false) }).bool() == true
+		assert (m['sandbox_ok'] or { json2.Any(false) }).bool() == true
+	}
+	assert h.handle(arc_req(.delete, '/v1/runtime/cognition', '')).status_code == 405
+
+	// 4. /v1/runtime/cognition/parser-splade
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/cognition/parser-splade', '{"text":"hi <tool> there"}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert (m['seeded'] or { json2.Any(false) }).bool() == true
+		assert (m['unpacked_len'] or { json2.Any(0) }).int() == 4
+	}
+	assert h.handle(arc_req(.delete, '/v1/runtime/cognition/parser-splade', '')).status_code == 405
+
+	// 5. /v1/runtime/kv
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/kv', '{"session_id":"arc-kv"}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert (m['guest_mode'] or { json2.Any(false) }).bool() == true
+		assert (m['mm_inserted_pages'] or { json2.Any(0) }).int() == -1
+		assert (m['mm_matched_tokens'] or { json2.Any(-1) }).int() == 0
+	}
+	assert h.handle(arc_req(.delete, '/v1/runtime/kv', '')).status_code == 405
+
+	// 6. /v1/runtime/storage
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/storage', '{}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert (m['relayout_ok'] or { json2.Any(false) }).bool() == true
+		assert (m['drained'] or { json2.Any(0) }).int() == 1
+		assert (m['restored'] or { json2.Any(0) }).int() == 1
+		assert (m['deleted'] or { json2.Any(false) }).bool() == true
+	}
+	assert h.handle(arc_req(.delete, '/v1/runtime/storage', '')).status_code == 405
+}
+
+fn test_group_c_runtime_observability() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/observability', '{}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert (m['metrics_tok_ok'] or { json2.Any(false) }).bool() == true
+		assert (m['cookie_ok'] or { json2.Any(false) }).bool() == true
+		assert (m['peer_ok'] or { json2.Any(false) }).bool() == true
+		assert (m['grafana_len'] or { json2.Any(0) }).int() > 0
+	}
+	assert h.handle(arc_req(.delete, '/v1/runtime/observability', '')).status_code == 405
+}
+
+fn test_group_c_runtime_stream_draft() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+	// 8. /v1/runtime/stream-draft
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/stream-draft', '{}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert (m['prompt_logprobs'] or { json2.Any(0) }).int() == 2
+		assert (m['snap_restored'] or { json2.Any(false) }).bool() == true
+		assert (m['active_before'] or { json2.Any(0) }).int() == 1
+		assert (m['active_after'] or { json2.Any(-1) }).int() == 0
+	}
+	// reset_compat forbidden guard:
+	assert h.handle(arc_req(.post, '/v1/runtime/stream-draft', '{"reset_compat":true}')).status_code == 403
+	assert h.handle(arc_req(.delete, '/v1/runtime/stream-draft', '')).status_code == 405
+}
+
+fn test_group_c_runtime_scheduler() {
+	_, mut h := arc_new_handler(arc_mock_infer)
+	// 9. /v1/runtime/scheduler
+	for method in [http.Method.get, http.Method.post] {
+		r := h.handle(arc_req(method, '/v1/runtime/scheduler', '{}'))
+		assert r.status_code == 200
+		m := arc_json(r)
+		assert (m['cmd_ok'] or { json2.Any(false) }).bool() == true
+		assert (m['topo_ok'] or { json2.Any(false) }).bool() == true
+		assert (m['oracle_violations'] or { json2.Any(-1) }).int() == 0
+	}
+	assert h.handle(arc_req(.delete, '/v1/runtime/scheduler', '')).status_code == 405
+}
+
+// ===== Group D: Auth Edge Cases & Path Hardening =====
+
+fn test_group_d_auth_edge_cases_and_path_hardening() {
+	secret := 'secret-arc-key-full'
+	_, mut h_auth := arc_new_authed_handler(secret)
+
+	// Wrong and truncated API keys must fail with 401; full key succeeds.
+	assert h_auth.handle(arc_req_key(.get, '/api/status', 'wrong-key', '')).status_code == 401
+	assert h_auth.handle(arc_req_key(.get, '/api/status', secret[..secret.len - 1], '')).status_code == 401
+	assert h_auth.handle(arc_req_key(.get, '/api/status', secret, '')).status_code == 200
+
+	// Trailing slash normalization preserves route behavior and auth exemptions.
+	assert h_auth.handle(arc_req(.get, '/ping/', '')).status_code == 200
+	assert h_auth.handle(arc_req(.head, '/ping/', '')).status_code == 200
+	assert h_auth.handle(arc_req(.head, '/ready/', '')).status_code == 200
+	assert h_auth.handle(arc_req(.get, '/api/status/', '')).status_code == 401
+	assert h_auth.handle(arc_req_key(.get, '/api/status/', secret, '')).status_code == 200
+
+	// Double-slash and percent-encoded separator/traversal paths must fail closed.
+	assert h_auth.handle(arc_req_key(.get, '/v1/%2fstatus', secret, '')).status_code == 400
+	assert h_auth.handle(arc_req_key(.get, '/v1/..%2fadmin', secret, '')).status_code == 400
+	r_dbl := h_auth.handle(arc_req_key(.get, '//ping', secret, ''))
+	assert r_dbl.status_code == 400 || r_dbl.status_code == 404
+
+	// Auth enforcement on all /v1/runtime/* routes.
+	runtime_routes := [
+		'/v1/runtime/multimodal',
+		'/v1/runtime/tokenizer',
+		'/v1/runtime/cognition',
+		'/v1/runtime/cognition/parser-splade',
+		'/v1/runtime/kv',
+		'/v1/runtime/storage',
+		'/v1/runtime/observability',
+		'/v1/runtime/stream-draft',
+		'/v1/runtime/scheduler',
+	]
+	for route in runtime_routes {
+		assert h_auth.handle(arc_req(.get, route, '')).status_code == 401
+		assert h_auth.handle(arc_req(.post, route, '{}')).status_code == 401
+		assert h_auth.handle(arc_req_key(.post, route, 'wrong-key', '{}')).status_code == 401
+		assert h_auth.handle(arc_req_key(.post, route, secret[..6], '{}')).status_code == 401
+		assert h_auth.handle(arc_req_key(.post, route, secret, '{}')).status_code == 200
+	}
+
+	// Auth enforcement on /admin/* and /v1/admin/* mutations.
+	admin_mutations := [
+		'/admin/knobs',
+		'/admin/reallocate',
+		'/admin/loop_count',
+		'/v1/admin/hibernate',
+	]
+	for route in admin_mutations {
+		assert h_auth.handle(arc_req(.post, route, '{}')).status_code == 401
+		assert h_auth.handle(arc_req_key(.post, route, 'wrong-key', '{}')).status_code == 401
+		assert h_auth.handle(arc_req_key(.post, route, secret[..6], '{}')).status_code == 401
+	}
+}

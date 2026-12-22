@@ -430,6 +430,35 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 		'run_selection_mask' {
 			return exec_agent_deterministic_ops(mut s, args_map, true)
 		}
+		'run_layer_ops' {
+			ops_raw := args_map['ops'] or {
+				return ImageAgentToolOutcome{ ok: false, error_code: 'missing_ops', result_json: '{"ok":false,"error_code":"missing_ops"}', summary: 'Missing ops array' }
+			}
+			if ops_raw !is []json2.Any {
+				return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_ops', result_json: '{"ok":false,"error_code":"invalid_ops"}', summary: 'ops must be an array' }
+			}
+			arr := ops_raw.as_array()
+			if arr.len == 0 || arr.len > 32 {
+				return ImageAgentToolOutcome{ ok: false, error_code: 'ops_count_out_of_bounds', result_json: '{"ok":false,"error_code":"ops_count_out_of_bounds","max":32}', summary: 'ops count out of bounds (1..32)' }
+			}
+			valid_ops := canonical_agent_client_op_names()
+			valid_enum := canonical_agent_client_op_enum_json()
+			mut out_ops := []string{cap: arr.len}
+			for i, item in arr {
+				if item !is map[string]json2.Any {
+					return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_layer_op', result_json: '{"ok":false,"error_code":"invalid_layer_op","index":${i},"reason":"op item must be an object","valid_ops":${valid_enum}}', summary: 'Invalid layer op[${i}]: expected object' }
+				}
+				om := item.as_map()
+				op_name := (if v := om['op'] { v.str() } else { '' }).trim_space()
+				if op_name !in valid_ops {
+					safe_op := sanitize_agent_error_detail(op_name, 'empty')
+					return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_layer_op', result_json: '{"ok":false,"error_code":"invalid_layer_op","index":${i},"op":${jstr(op_name)},"valid_ops":${valid_enum}}', summary: 'Invalid layer op[${i}]: ${safe_op}' }
+				}
+				out_ops << item.json_str()
+			}
+			ui_payload := '{"action":"run_layer_ops","params":{"ops":[${out_ops.join(',')}]}}'
+			return ImageAgentToolOutcome{ ok: true, ui_action_json: ui_payload, result_json: '{"ok":true,"queued":${arr.len},"emitted":true}', summary: 'Queued ${arr.len} layer op(s)' }
+		}
 		'run_preprocessor_preview' {
 			return exec_agent_preprocessor_preview(mut s, args_map, entry_epoch)
 		}
@@ -879,12 +908,46 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 		}
 	}
 	defaults_pp := diffusion.PreprocParams{}
+	mut low_thresh := defaults_pp.low_thresh
+	mut high_thresh := defaults_pp.high_thresh
+	if v := args_map['low_thresh'] {
+		lt := v.f64()
+		if !json_any_is_num(v) || math.is_nan(lt) || math.is_inf(lt, 0) || lt < 0.0 || lt > 1.0 {
+			return ImageAgentToolOutcome{
+				ok:          false
+				error_code:  'invalid_threshold'
+				result_json: '{"ok":false,"error_code":"invalid_threshold","detail":"low_thresh must be a finite number in [0, 1]","reason":"low_thresh must be a finite number in [0, 1]"}'
+				summary:     'Invalid low_thresh: must be a finite number in [0, 1]'
+			}
+		}
+		low_thresh = f32(lt)
+	}
+	if v := args_map['high_thresh'] {
+		ht := v.f64()
+		if !json_any_is_num(v) || math.is_nan(ht) || math.is_inf(ht, 0) || ht < 0.0 || ht > 1.0 {
+			return ImageAgentToolOutcome{
+				ok:          false
+				error_code:  'invalid_threshold'
+				result_json: '{"ok":false,"error_code":"invalid_threshold","detail":"high_thresh must be a finite number in [0, 1]","reason":"high_thresh must be a finite number in [0, 1]"}'
+				summary:     'Invalid high_thresh: must be a finite number in [0, 1]'
+			}
+		}
+		high_thresh = f32(ht)
+	}
+	if low_thresh > high_thresh {
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'invalid_threshold'
+			result_json: '{"ok":false,"error_code":"invalid_threshold","detail":"low_thresh must be <= high_thresh","reason":"low_thresh must be <= high_thresh"}'
+			summary:     'Invalid threshold range: low_thresh must be <= high_thresh'
+		}
+	}
 	params := diffusion.PreprocParams{
 		invert:        if v := args_map['invert'] { v.bool() } else { false }
 		dilate_radius: if v := args_map['dilate_radius'] { if json_any_is_num(v) && v.int() >= 0 { v.int() } else { defaults_pp.dilate_radius } } else { defaults_pp.dilate_radius }
 		threshold:     if v := args_map['threshold'] { if json_any_is_num(v) && v.int() >= 0 && v.int() <= 255 { u8(v.int()) } else { defaults_pp.threshold } } else { defaults_pp.threshold }
-		low_thresh:    if v := args_map['low_thresh'] { if json_any_is_num(v) && !math.is_nan(v.f64()) && !math.is_inf(v.f64(), 0) { f32(v.f64()) } else { defaults_pp.low_thresh } } else { defaults_pp.low_thresh }
-		high_thresh:   if v := args_map['high_thresh'] { if json_any_is_num(v) && !math.is_nan(v.f64()) && !math.is_inf(v.f64(), 0) { f32(v.f64()) } else { defaults_pp.high_thresh } } else { defaults_pp.high_thresh }
+		low_thresh:    low_thresh
+		high_thresh:   high_thresh
 		gain:          if v := args_map['gain'] { if json_any_is_num(v) && !math.is_nan(v.f64()) && !math.is_inf(v.f64(), 0) && v.f64() > 0.0 { f32(v.f64()) } else { defaults_pp.gain } } else { defaults_pp.gain }
 		blur_radius:   if v := args_map['blur_radius'] { if json_any_is_num(v) && v.int() >= 0 { v.int() } else { defaults_pp.blur_radius } } else { defaults_pp.blur_radius }
 	}

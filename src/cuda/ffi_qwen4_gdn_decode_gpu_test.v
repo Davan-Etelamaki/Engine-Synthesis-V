@@ -197,9 +197,7 @@ fn wave195b_cpu_gdn_ref(
 }
 
 fn test_gpu_wave195b_gdn_v2_decode_warp_local_parity_and_graph() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {
@@ -678,9 +676,7 @@ fn wave198b_cpu_gdn_ref(
 }
 
 fn test_gpu_wave198b_gdn_v2_decode_v_coalesced_parity_and_graph() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'
 	defer {

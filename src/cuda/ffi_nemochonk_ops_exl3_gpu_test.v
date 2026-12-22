@@ -129,9 +129,7 @@ fn nc_ox_decode_mul24_f32(w u32) f32 {
 }
 
 fn test_nemochonk_wide_res_ops_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -316,9 +314,7 @@ fn test_nemochonk_wide_res_ops_gpu() {
 }
 
 fn test_nemochonk_act_router_layernorm_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

@@ -100,6 +100,7 @@ $(OUT_BIN): $(V_SRCS) $(ES_KERNEL_HDRS) src/server/admin_assets.v bin/libes_kern
 
 build:
 	./scripts/check_compliance.sh
+	./scripts/check_full_coverage_gate.sh
 	$(MAKE) $(OUT_BIN)
 
 bin/esctl: tools/esctl.v

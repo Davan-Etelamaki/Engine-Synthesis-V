@@ -6,7 +6,8 @@ set -euo pipefail
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${DEFAULT_REPO_ROOT}"
 source "${SCRIPT_DIR}/lib/process_bench.sh"
 MODE="changed"
 INCLUDE_CUDA=0
@@ -39,8 +40,8 @@ usage() {
     cat <<'EOF'
 Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--build] [--max-sec N] [--repo PATH] [--self-test]
   --changed      Run tests matching changed .v files via git status (default)
-  --all          Run all src/**/*_test.v (includes the 24 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
-  --required     Run only the 24 required diffusion/server/wire-contract tests in parallel
+  --all          Run all src/**/*_test.v (includes the 31 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
+  --required     Run only the 31 required diffusion/server/wire-contract tests in parallel
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
   --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120)
@@ -181,11 +182,16 @@ resolve_local_cuda_lib_dir() {
     fi
     magic="$(od -An -tx1 -N4 "${lib_path}" 2>/dev/null | tr -d ' \n' || echo "")"
     if [[ "${magic}" == "7f454c46" ]]; then
-        if cuobj="$(resolve_cuobjdump_bin)"; then
-            elf_list="$("${cuobj}" --list-elf "${lib_path}" 2>/dev/null || echo "")"
-            if ! grep -qE "\.${local_arch}(a)?\.cubin" <<< "${elf_list}"; then
-                return 0
-            fi
+        if ! cuobj="$(resolve_cuobjdump_bin)"; then
+            echo "FAIL [cuda] local GPU arch=${local_arch} and ELF ${lib_path} present, but cuobjdump not found; refusing to skip ELF arch verification" >&2
+            return 1
+        fi
+        if ! elf_list="$("${cuobj}" --list-elf "${lib_path}" 2>/dev/null)"; then
+            echo "FAIL [cuda] cuobjdump --list-elf failed on ${lib_path}" >&2
+            return 1
+        fi
+        if ! grep -qE "\.${local_arch}(a)?\.cubin" <<< "${elf_list}"; then
+            return 0
         fi
     fi
     echo "${lib_dir}"
@@ -194,15 +200,21 @@ resolve_local_cuda_lib_dir() {
 
 write_verify_receipt() {
     local root="$1" rr_script="$1/scripts/gates/review_receipt_gate.sh"
-    [[ -f "${rr_script}" ]] || return 0
-    local tree_hash="" now_epoch="" now_utc="" rdir="${root}/.reviews" rpath tmp_r
-    if ! tree_hash="$(bash "${rr_script}" --hash --repo "${root}")"; then
-        echo "WARN: review_receipt_gate.sh --hash failed; skipping verify receipt" >&2
+    if [[ ! -f "${rr_script}" ]]; then
+        if [[ "$(cd "${root}" && pwd)" == "${DEFAULT_REPO_ROOT}" ]]; then
+            echo "FAIL [receipt] missing ${rr_script}" >&2
+            return 1
+        fi
         return 0
     fi
+    local tree_hash="" now_epoch="" now_utc="" rdir="${root}/.reviews" rpath tmp_r
+    if ! tree_hash="$(bash "${rr_script}" --hash --repo "${root}")"; then
+        echo "FAIL [receipt] review_receipt_gate.sh --hash failed" >&2
+        return 1
+    fi
     if [[ ! "${tree_hash}" =~ ^[0-9a-f]{64}$ ]]; then
-        echo "WARN: invalid source_tree_sha256='${tree_hash}'; skipping verify receipt" >&2
-        return 0
+        echo "FAIL [receipt] invalid source_tree_sha256='${tree_hash}'" >&2
+        return 1
     fi
     rpath="${rdir}/latest_verify_receipt.json"
     tmp_r="${rpath}.tmp.$$"
@@ -219,7 +231,8 @@ write_verify_receipt() {
         '{source_tree_sha256:$source_tree_sha256,verdict:$verdict,compliance_ok:$compliance_ok,tests_ok:$tests_ok,timestamp_epoch:$timestamp_epoch,timestamp_utc:$timestamp_utc}' \
         > "${tmp_r}"; then
         rm -f "${tmp_r}"
-        return 0
+        echo "FAIL [receipt] jq failed writing ${rpath}" >&2
+        return 1
     fi
     chmod 644 "${tmp_r}"
     mv -f "${tmp_r}" "${rpath}"
@@ -228,9 +241,9 @@ write_verify_receipt() {
 
 collect_changed_tests() {
     local root="$1" include_cuda="$2" raw_lines=""
-    if ! raw_lines="$(git -C "${root}" status --porcelain -uall 2>/dev/null)"; then
-        echo "WARN: git status failed in ${root}; 0 changed tests" >&2
-        return 0
+    if ! raw_lines="$(git -C "${root}" status --porcelain -uall)"; then
+        echo "FAIL [tests] git status failed in ${root}" >&2
+        return 1
     fi
     local -A seen=()
     local -a results=()
@@ -342,14 +355,21 @@ run_verify() {
         echo "0" >"${comp_ms_file}"
         echo "1" >"${comp_rc_file}"
     fi
-    local t_tests0 t_tests1 test_list_file="${WORK_TMP}/tests.list" test_count
+    local t_tests0 t_tests1 test_list_file="${WORK_TMP}/tests.list" test_count is_real_repo=0
+    if [[ "$(cd "${root}" && pwd)" == "${DEFAULT_REPO_ROOT}" ]]; then
+        is_real_repo=1
+    fi
     t_tests0="$(now_ms)"
     if [[ "${mode}" == "all" ]]; then
         collect_all_tests "${root}" "${include_cuda}" >"${test_list_file}"
     elif [[ "${mode}" == "required" ]]; then
         : >"${test_list_file}"
     else
-        collect_changed_tests "${root}" "${include_cuda}" >"${test_list_file}"
+        if ! collect_changed_tests "${root}" "${include_cuda}" >"${test_list_file}"; then
+            echo "FAIL [tests] collect_changed_tests failed in ${root}" >&2
+            tests_rc=1
+            : >"${test_list_file}"
+        fi
     fi
     local req_test
     local -a required_tests=(
@@ -364,13 +384,19 @@ run_verify() {
         "src/diffusion/gpu_pipeline_sd_fast_gpu_test.v"
         "src/diffusion/image_compositing_test.v"
         "src/diffusion/image_context_crop_test.v"
+        "src/diffusion/image_ops_edge_test.v"
         "src/diffusion/image_ops_exec_test.v"
         "src/diffusion/preproc_openpose_seg_test.v"
         "src/diffusion/unet_upsample_align_test.v"
+        "src/server/all_routes_coverage_test.v"
+        "src/server/dynamic_contract_sweep_test.v"
+        "src/server/dynamic_http_routes_sweep_test.v"
+        "src/server/image_agent_all_tools_test.v"
         "src/server/image_agent_test.v"
         "src/server/image_agent_web_tools_test.v"
         "src/server/image_client_ops_contract_test.v"
         "src/server/image_edit_smart_test.v"
+        "src/server/image_ops_all_54_test.v"
         "src/server/image_ops_test.v"
         "src/server/image_prompt_assist_compose_test.v"
         "src/server/image_prompt_assist_layers_test.v"
@@ -382,11 +408,14 @@ run_verify() {
     for req_test in "${required_tests[@]}"; do
         if [[ -f "${root}/${req_test}" ]]; then
             printf '%s\n' "${req_test}" >>"${test_list_file}"
+        elif [[ "${is_real_repo}" -eq 1 ]]; then
+            echo "FAIL [required_tests] missing required test file: ${req_test}" >&2
+            tests_rc=1
         fi
     done
     sort -u "${test_list_file}" -o "${test_list_file}"
     test_count="$(wc -l < "${test_list_file}" | tr -d ' ')"
-    if [[ "${test_count}" -gt 0 ]]; then
+    if [[ "${tests_rc}" -eq 0 && "${test_count}" -gt 0 ]]; then
         local v_bin cache_base="/tmp" vcache
         v_bin="$(resolve_v_bin)"
         if [[ -w /dev/shm ]]; then
@@ -404,8 +433,12 @@ run_verify() {
             fi
         done < "${test_list_file}"
         local_cuda_arch="$(resolve_local_cuda_arch)"
-        local_cuda_dir="$(resolve_local_cuda_lib_dir "${root}")"
-        if [[ "${has_gpu_test}" -eq 1 && "${local_cuda_arch}" == "MISSING_NVIDIA_SMI" ]]; then
+        if ! local_cuda_dir="$(resolve_local_cuda_lib_dir "${root}")"; then
+            tests_rc=1
+        fi
+        if [[ "${tests_rc}" -ne 0 ]]; then
+            :
+        elif [[ "${has_gpu_test}" -eq 1 && "${local_cuda_arch}" == "MISSING_NVIDIA_SMI" ]]; then
             echo "FAIL [tests] /dev/nvidia0 present but nvidia-smi missing; refusing silent CPU fallback" >&2
             tests_rc=1
         elif [[ "${has_gpu_test}" -eq 1 && -n "${local_cuda_arch}" && -z "${local_cuda_dir}" ]]; then
@@ -559,7 +592,7 @@ run_verify() {
         local t_lc0 t_lc1
         line_cov_ran=1
         t_lc0="$(now_ms)"
-        if bash "${line_cov_script}" --min-pct 92.5; then
+        if bash "${line_cov_script}" --min-pct 98.0; then
             line_cov_rc=0
         else
             line_cov_rc=$?
@@ -567,6 +600,14 @@ run_verify() {
         t_lc1="$(now_ms)"
         line_cov_ms=$((t_lc1 - t_lc0))
         pb_record_stage_ms "line_coverage" "${line_cov_ms}" "$([[ "${line_cov_rc}" -eq 0 ]] && echo ok || echo fail)"
+    elif [[ "${mode}" == "required" && "${is_real_repo}" -eq 1 ]]; then
+        local lc_miss=""
+        [[ -f "${line_cov_script}" ]] || lc_miss+=" check_line_coverage.sh"
+        command -v gcc >/dev/null 2>&1 || lc_miss+=" gcc"
+        command -v gcov >/dev/null 2>&1 || lc_miss+=" gcov"
+        echo "FAIL [line_coverage] missing prerequisite(s) in required mode:${lc_miss}" >&2
+        line_cov_rc=1
+        pb_record_stage_ms "line_coverage" "0" "fail"
     else
         pb_mark_skipped "line_coverage"
     fi
@@ -628,7 +669,11 @@ run_verify() {
     WORK_TMP=""
     if [[ "${overall_rc}" -eq 0 ]]; then
         if [[ "${mode}" == "required" && "${comp_rc}" -eq 0 && "${tests_rc}" -eq 0 ]]; then
-            write_verify_receipt "${root}"
+            if ! write_verify_receipt "${root}"; then
+                pb_finish "RED"
+                echo "VERDICT: RED (verify_receipt_failed)" >&2
+                return 1
+            fi
         fi
         pb_finish "GREEN"
         echo "VERDICT: GREEN"

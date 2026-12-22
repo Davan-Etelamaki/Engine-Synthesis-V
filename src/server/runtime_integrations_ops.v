@@ -15,6 +15,11 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 	if req.method != .get && req.method != .post {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
+	if req.method == .post && req.data.trim_space().len > 0 {
+		_ = decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
+	}
 	now_s := time.now().unix()
 	now_ms := time.now().unix_milli()
 	tmp_root := config.create_private_temp_dir('esv_runtime_obs') or {
@@ -57,7 +62,9 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 	ephem_http := (rand.bytes(16) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
 	ephem_metrics := (rand.bytes(16) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
 	ephem_hmac := (rand.bytes(16) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
-	ephem_pin := (rand.bytes(4) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
+	pin_bytes := rand.bytes(4) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }
+	pin_num := (u32(pin_bytes[0]) << 24 | u32(pin_bytes[1]) << 16 | u32(pin_bytes[2]) << 8 | u32(pin_bytes[3])) % 1_000_000
+	ephem_pin := '${int(pin_num):06d}'
 	token_file := os.join_path(tmp_root, 'http.token')
 	write_slot_manifest_atomic(token_file, ephem_http) or {
 		eprintln('[engine-synthesis] runtime_observability token write failed: ${err}')
@@ -80,10 +87,12 @@ fn (mut h Handler) handle_runtime_observability(req http.Request, query map[stri
 	cookie_ok := signer.verify_session(cookie, now_s)
 	mut login_lim := substrate.new_login_rate_limiter(10, 60)
 	login_ok := login_lim.allow_attempt('127.0.0.1', now_s)
+	client_nonce := (rand.bytes(8) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
+	server_nonce := (rand.bytes(8) or { return err_resp(.internal_server_error, 'CSPRNG failed', 'csprng_error') }).hex()
 	pairing := substrate.Spake2PairingSession{
 		pin_code:     ephem_pin
-		client_nonce: 'c-nonce'
-		server_nonce: 's-nonce'
+		client_nonce: client_nonce
+		server_nonce: server_nonce
 		service_name: 'esv-node'
 		port:         8888
 	}
@@ -150,7 +159,10 @@ fn (mut h Handler) handle_runtime_stream_draft(req http.Request) http.Response {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
 	mut do_reset := false
-	if m := decode_json_object(req.data) {
+	if req.method == .post && req.data.trim_space().len > 0 {
+		m := decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
 		if rv := m['reset_compat'] {
 			do_reset = rv.bool()
 		}
@@ -216,6 +228,11 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 	if req.method != .post && req.method != .get {
 		return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 	}
+	if req.method == .post && req.data.trim_space().len > 0 {
+		_ = decode_json_object(req.data) or {
+			return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+		}
+	}
 	now_s := time.now().unix()
 	tmp_root := config.create_private_temp_dir('esv_runtime_sched') or {
 		return err_resp(.internal_server_error, 'failed to create private temp dir: ${err}', 'runtime_dir_error')
@@ -273,7 +290,7 @@ fn (mut h Handler) handle_runtime_scheduler(req http.Request) http.Response {
 		}
 	}
 	mut topo_ok := false
-	if _ := scheduler.new_shm_cluster_topology(1, 8, 8, 64) {
+	if _ := scheduler.new_shm_cluster_topology(2, 8, 8, 64) {
 		topo_ok = true
 	}
 	mut sup_shut := false

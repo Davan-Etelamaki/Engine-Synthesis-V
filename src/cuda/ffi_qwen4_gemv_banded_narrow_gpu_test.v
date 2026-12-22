@@ -50,9 +50,7 @@ fn w205a_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave205a_narrow_gdn_out_sk24_and_b3_b4_loaders() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -207,9 +205,7 @@ fn test_wave205a_narrow_gdn_out_sk24_and_b3_b4_loaders() {
 }
 
 fn test_wave205a_dual_qkv_z_prerot_r6_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -465,9 +461,7 @@ fn w208b_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave208b_gemv_exl3_had_banded_r8_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -769,9 +763,7 @@ fn w208c_run_shape(stream Stream, rows int, k_dim int, n_dim int, seed_init u32)
 }
 
 fn test_wave208c_gemv_dense_bf16_splitk_in_kernel_and_rows1() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

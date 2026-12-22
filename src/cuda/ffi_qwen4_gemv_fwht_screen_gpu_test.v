@@ -96,9 +96,7 @@ fn wave210a_check_canaries(buf []u16, n int, canary_n int, canary_h u16, label s
 }
 
 fn test_gpu_wave210a_gemv_exl3_had_dual_ab_parallel_fwht_and_pdl_prefetch() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -377,9 +375,7 @@ fn wave216a_check_canaries(buf []u16, n int, canary_n int, canary_h u16, label s
 }
 
 fn test_gpu_wave216a_fast_wide_rows1_dual_had_qkv_parity_and_graph() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -773,9 +769,7 @@ fn w218c_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave218c_lm_head_screen_pass1_4bit_rows_1_4_8() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -1068,9 +1062,7 @@ fn wave219b_check_canaries(buf []u16, n int, canary_n int, canary_h u16, label s
 }
 
 fn test_gpu_wave219b_dual_ab_dense_splitk_pack() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

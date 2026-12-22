@@ -1,0 +1,762 @@
+// Scope: End-to-end executor behavioral coverage for all 14 tools in image_agent_known_tool_names.
+// Targets: execute_agent_tool_call_with_ctx across catalog, layer stack, region analysis, ops, selection, preprocessor, diffusion, upscale, UI control, inspect, ask_user, and web tools.
+// Invariants: positive state/pixel mutations verified for every tool, fail-closed error codes on invalid inputs, SSRF default-deny, and zero stub/skip bypasses.
+module server
+
+import config
+import diffusion
+import encoding.base64
+import json2
+import net
+import os
+
+fn all_tools_make_session_from_rgba(session_id string, rgba []u8, w int, h int) ImageAgentSession {
+	png := diffusion.encode_png(rgba, w, h, 4) or { panic(err) }
+	return ImageAgentSession{
+		session_id:     session_id
+		base_width:     w
+		base_height:    h
+		base_image_b64: base64.encode(png)
+		base_rgba:      rgba.clone()
+	}
+}
+
+fn all_tools_make_split_rgba(w int, h int) []u8 {
+	mut rgba := []u8{len: w * h * 4, init: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := (y * w + x) * 4
+			if y < h / 2 && x < w / 2 {
+				// Top-left: bright red
+				rgba[idx] = 240
+				rgba[idx + 1] = 20
+				rgba[idx + 2] = 20
+			} else if y >= h / 2 && x >= w / 2 {
+				// Bottom-right: dark blue
+				rgba[idx] = 10
+				rgba[idx + 1] = 25
+				rgba[idx + 2] = 140
+			} else {
+				// Other quadrants: mid gray
+				rgba[idx] = 120
+				rgba[idx + 1] = 120
+				rgba[idx + 2] = 120
+			}
+			rgba[idx + 3] = 255
+		}
+	}
+	return rgba
+}
+
+fn all_tools_make_edge_rgba(w int, h int) []u8 {
+	mut rgba := []u8{len: w * h * 4, init: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := (y * w + x) * 4
+			// High-contrast vertical bar and horizontal bar for strong canny edges.
+			is_white := (x >= w / 4 && x < (3 * w) / 4 && y >= h / 4 && y < (3 * h) / 4)
+			val := if is_white { u8(250) } else { u8(10) }
+			rgba[idx] = val
+			rgba[idx + 1] = val
+			rgba[idx + 2] = val
+			rgba[idx + 3] = 255
+		}
+	}
+	return rgba
+}
+
+fn all_tools_make_mock_gradient(w int, h int) []u8 {
+	mut rgba := []u8{len: w * h * 4, init: 255}
+	dx := if w > 1 { w - 1 } else { 1 }
+	dy := if h > 1 { h - 1 } else { 1 }
+	dxy := if w + h > 2 { w + h - 2 } else { 1 }
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			idx := (y * w + x) * 4
+			rgba[idx] = u8(60 + (x * 120) / dx)
+			rgba[idx + 1] = u8(80 + (y * 120) / dy)
+			rgba[idx + 2] = u8(100 + ((x + y) * 100) / dxy)
+			rgba[idx + 3] = 255
+		}
+	}
+	return rgba
+}
+
+fn all_tools_mean_luma(rgba []u8, w int, h int) f64 {
+	total := w * h
+	if total <= 0 {
+		return 0.0
+	}
+	mut sum := 0.0
+	for i := 0; i < total; i++ {
+		idx := i * 4
+		sum += 0.299 * f64(rgba[idx]) + 0.587 * f64(rgba[idx + 1]) + 0.114 * f64(rgba[idx + 2])
+	}
+	return sum / f64(total)
+}
+
+fn all_tools_rgb_stats(rgba []u8, w int, h int) (f64, int, int) {
+	total := w * h
+	if total <= 0 {
+		return 0.0, 0, 0
+	}
+	mean_l := all_tools_mean_luma(rgba, w, h)
+	mut var_sum := 0.0
+	mut min_rgb := 255
+	mut max_rgb := 0
+	for i := 0; i < total; i++ {
+		idx := i * 4
+		r := int(rgba[idx])
+		g := int(rgba[idx + 1])
+		b := int(rgba[idx + 2])
+		luma := 0.299 * f64(r) + 0.587 * f64(g) + 0.114 * f64(b)
+		d := luma - mean_l
+		var_sum += d * d
+		if r < min_rgb {
+			min_rgb = r
+		}
+		if g < min_rgb {
+			min_rgb = g
+		}
+		if b < min_rgb {
+			min_rgb = b
+		}
+		if r > max_rgb {
+			max_rgb = r
+		}
+		if g > max_rgb {
+			max_rgb = g
+		}
+		if b > max_rgb {
+			max_rgb = b
+		}
+	}
+	return var_sum / f64(total), min_rgb, max_rgb
+}
+
+@[heap]
+struct AllToolsMockGenCapture {
+mut:
+	calls        int
+	prompt       string
+	seed         i64
+	has_init_img bool
+	strength     f32
+}
+
+fn all_tools_decode_obj(raw string) map[string]json2.Any {
+	return decode_json_object(raw) or { panic('expected JSON object, got: ${raw} (${err})') }
+}
+
+fn all_tools_start_mock_http(handler fn (string) string) !(u16, &net.TcpListener, thread) {
+	mut listener := net.listen_tcp(.ip, '127.0.0.1:0')!
+	addr := listener.addr()!
+	port := addr.port()!
+	t := spawn fn (mut l net.TcpListener, h fn (string) string) {
+		for {
+			mut conn := l.accept() or { break }
+			mut buf := []u8{len: 8192}
+			n := conn.read(mut buf) or { 0 }
+			req := if n > 0 { buf[..n].bytestr() } else { '' }
+			resp := h(req)
+			conn.write_string(resp) or {}
+			conn.close() or {}
+		}
+	}(mut listener, handler)
+	return port, listener, t
+}
+
+fn all_tools_req_path(req string) string {
+	lines := req.split('\r\n')
+	if lines.len == 0 {
+		return '/'
+	}
+	parts := lines[0].split(' ')
+	if parts.len >= 2 {
+		return parts[1]
+	}
+	return '/'
+}
+
+fn all_tools_make_web_ctx(enabled bool, searxng_url string, allowed_nets string) (&ServerToolContext, string) {
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_all_tools_web_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or {}
+	mut cfg := config.RuntimeConfig{}
+	cfg.server_tools_enabled = enabled
+	cfg.searxng_url = searxng_url
+	cfg.memory_data_dir = tmp_dir
+	cfg.guard_score_mode = 'shadow'
+	cfg.image_guard_mode = 'note'
+	mut ctx := new_server_tool_context(cfg)
+	ctx.web_cfg = WebToolsConfig{
+		searxng_url:  searxng_url
+		allowed_nets: allowed_nets
+	}
+	return ctx, tmp_dir
+}
+
+fn all_tools_set_catalog_snapshot(snap ImageCatalogSnapshot) {
+	mut st := unsafe { global_image_state }
+	st.catalog_mu.@lock()
+	st.catalog_snap = snap
+	st.catalog_mu.unlock()
+}
+
+fn record_tool_cov(trace_path string, tool string) {
+	if trace_path.len == 0 {
+		return
+	}
+	mut f := os.open_append(trace_path) or {
+		assert false, 'failed to open ES_COV_TRACE_FILE ${trace_path}: ${err}'
+		return
+	}
+	defer {
+		f.close()
+	}
+	f.write_string('TOOL_COV ${tool} ok\n') or {
+		assert false, 'failed to write TOOL_COV for ${tool} to ${trace_path}: ${err}'
+	}
+}
+
+fn test_all_14_tools_covered_list_assets_and_inspect_layer_stack() {
+	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
+	assert image_agent_known_tool_names.len == 14
+	old_snap := read_image_catalog_snapshot()
+	defer {
+		all_tools_set_catalog_snapshot(old_snap)
+	}
+	all_tools_set_catalog_snapshot(ImageCatalogSnapshot{
+		enabled:            true
+		active_model:       'Mock-SDXL-Base'
+		active_arch:        'sdxl'
+		model_arches:       {
+			'Mock-SDXL-Base': 'sdxl'
+		}
+		models_json:        '{"models":[{"name":"Mock-SDXL-Base","arch":"sdxl"}]}'
+		controlnets_json:   '{"controlnets":[{"name":"cn_canny"}]}'
+		loras_json:         '{"loras":[{"name":"lora_detail"}]}'
+		preprocessors_json: '{"preprocessors":[{"name":"canny","ready":true}]}'
+		presets_json:       '{"presets":[{"name":"default"}]}'
+	})
+
+	mut sess := all_tools_make_session_from_rgba('all-tools-catalog', all_tools_make_split_rgba(32,
+		32), 32, 32)
+	sess.active_model = 'Mock-SDXL-Base'
+	sess.client_layers_json = '[{"id":"L0","name":"Background","kind":"image","vis":true,"opac":1.0}]'
+	sess.client_layers_sum = 'L0 Background (image)'
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	// 1. list_assets
+	la := execute_agent_tool_call_with_ctx(mut sess, 'list_assets', '{}', epoch, 'req-la', mut
+		nil_ctx)
+	assert la.ok
+	assert la.error_code == ''
+	la_obj := all_tools_decode_obj(la.result_json)
+	assert (la_obj['enabled'] or { json2.Any(false) }).bool() == true
+	assert (la_obj['active_model'] or { json2.Any('') }).str() == 'Mock-SDXL-Base'
+	assert (la_obj['active_arch'] or { json2.Any('') }).str() == 'sdxl'
+	assert la.result_json.contains('Mock-SDXL-Base')
+	assert la.result_json.contains('cn_canny')
+	assert la.result_json.contains('canny')
+	assert la.result_json.contains('lora_detail')
+	record_tool_cov(trace_path, 'list_assets')
+
+	// 2. inspect_layer_stack (with BOTH live client_layers_json AND staged layers S1..S2)
+	_ = sess.stage_layer('First Edit', 'image', all_tools_make_split_rgba(32, 32), 32,
+		32, 'base') or { panic(err) }
+	_ = sess.stage_layer('Second Edit', 'preview', all_tools_make_edge_rgba(32, 32), 32,
+		32, 'S1') or { panic(err) }
+	ils := execute_agent_tool_call_with_ctx(mut sess, 'inspect_layer_stack', '{}', epoch,
+		'req-ils', mut nil_ctx)
+	assert ils.ok
+	assert ils.summary.contains('2 staged layers')
+	ils_obj := all_tools_decode_obj(ils.result_json)
+	assert (ils_obj['base_width'] or { json2.Any(0) }).int() == 32
+	assert (ils_obj['base_height'] or { json2.Any(0) }).int() == 32
+	assert (ils_obj['client_layers_summary'] or { json2.Any('') }).str() == 'L0 Background (image)'
+	staged_arr := (ils_obj['staged_layers'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert staged_arr.len == 2
+	assert (staged_arr[0].as_map()['layer_id'] or { json2.Any('') }).str() == 'S1'
+	assert (staged_arr[1].as_map()['layer_id'] or { json2.Any('') }).str() == 'S2'
+	client_arr := (ils_obj['client_layers'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert client_arr.len == 1
+	assert (client_arr[0].as_map()['id'] or { json2.Any('') }).str() == 'L0'
+	record_tool_cov(trace_path, 'inspect_layer_stack')
+}
+
+fn test_analyze_image_region_split_color_and_staged_layer() {
+	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
+	split := all_tools_make_split_rgba(32, 32)
+	mut sess := all_tools_make_session_from_rgba('all-tools-region', split, 32, 32)
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	// 3. analyze_image_region: top-left (bright red) vs bottom-right (dark blue)
+	tl := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"layer_id":"base","x1":0.0,"y1":0.0,"x2":0.49,"y2":0.49}', epoch, 'req-tl', mut
+		nil_ctx)
+	assert tl.ok
+	tl_obj := all_tools_decode_obj(tl.result_json)
+	tl_r := (tl_obj['mean_r'] or { json2.Any(0.0) }).f64()
+	tl_b := (tl_obj['mean_b'] or { json2.Any(0.0) }).f64()
+	tl_luma := (tl_obj['mean_luma'] or { json2.Any(0.0) }).f64()
+	assert tl_r > 235.0 && tl_b < 25.0
+
+	br := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"layer_id":"base","x1":0.51,"y1":0.51,"x2":1.0,"y2":1.0}', epoch, 'req-br', mut
+		nil_ctx)
+	assert br.ok
+	br_obj := all_tools_decode_obj(br.result_json)
+	br_r := (br_obj['mean_r'] or { json2.Any(0.0) }).f64()
+	br_b := (br_obj['mean_b'] or { json2.Any(0.0) }).f64()
+	br_luma := (br_obj['mean_luma'] or { json2.Any(0.0) }).f64()
+	assert br_r < 20.0 && br_b > 135.0
+	assert tl_r != br_r
+	assert tl_b != br_b
+	assert tl_luma > br_luma
+
+	// Analyze staged layer S1 with distinct uniform green color.
+	mut green := []u8{len: 32 * 32 * 4, init: 255}
+	for i := 0; i < 32 * 32; i++ {
+		green[i * 4] = 10
+		green[i * 4 + 1] = 220
+		green[i * 4 + 2] = 15
+		green[i * 4 + 3] = 255
+	}
+	_ = sess.stage_layer('Green', 'image', green, 32, 32, 'base') or { panic(err) }
+	s1_res := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"layer_id":"S1","x1":0.0,"y1":0.0,"x2":1.0,"y2":1.0}', epoch, 'req-s1-reg', mut
+		nil_ctx)
+	assert s1_res.ok
+	s1_obj := all_tools_decode_obj(s1_res.result_json)
+	assert (s1_obj['layer_id'] or { json2.Any('') }).str() == 'S1'
+	assert (s1_obj['mean_g'] or { json2.Any(0.0) }).f64() > 215.0
+
+	// Error paths: layer_not_found and invalid_region
+	miss := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"layer_id":"S999"}', epoch, 'req-reg-miss', mut nil_ctx)
+	assert !miss.ok && miss.error_code == 'layer_not_found'
+	bad_xy := execute_agent_tool_call_with_ctx(mut sess, 'analyze_image_region',
+		'{"x1":1.5,"y1":0.0,"x2":1.0,"y2":1.0}', epoch, 'req-reg-bad', mut nil_ctx)
+	assert !bad_xy.ok && bad_xy.error_code == 'invalid_region'
+	record_tool_cov(trace_path, 'analyze_image_region')
+}
+
+fn test_run_deterministic_ops_selection_mask_and_layer_ops() {
+	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
+	mut base := []u8{len: 32 * 32 * 4, init: 255}
+	for y := 0; y < 32; y++ {
+		for x := 0; x < 32; x++ {
+			idx := (y * 32 + x) * 4
+			v := u8((x * 5 + y * 3) % 200 + 20)
+			base[idx] = v
+			base[idx + 1] = v
+			base[idx + 2] = v
+			base[idx + 3] = 255
+		}
+	}
+	mut sess := all_tools_make_session_from_rgba('all-tools-ops', base, 32, 32)
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	// 4. run_deterministic_ops: tone.levels directional lift/darken + invalid_op error
+	base_luma := all_tools_mean_luma(base, 32, 32)
+	det_ok := execute_agent_tool_call_with_ctx(mut sess, 'run_deterministic_ops',
+		'{"label":"Levels Boost","ops":[{"op":"tone.levels","params":{"in_black":0.1,"in_white":0.85,"gamma":1.4}}]}',
+		epoch, 'req-det-ok', mut nil_ctx)
+	assert det_ok.ok
+	det_obj := all_tools_decode_obj(det_ok.result_json)
+	assert (det_obj['staged_layer_id'] or { json2.Any('') }).str() == 'S1'
+	assert (det_obj['mean_abs_diff_vs_base'] or { json2.Any(0.0) }).f64() > 1.0
+	st1 := det_ok.staged_layer or { panic('expected staged layer S1') }
+	assert st1.layer_id == 'S1' && st1.kind == 'image'
+	st1_dec := decode_bounded_image_b64(st1.png_b64, 'test_levels_lift') or { panic(err) }
+	st1_rgba := to_rgba_u8(st1_dec) or { panic(err) }
+	lift_luma := all_tools_mean_luma(st1_rgba, st1_dec.width, st1_dec.height)
+	assert lift_luma > base_luma + 5.0, 'expected levels lift to brighten: base=${base_luma} lift=${lift_luma}'
+
+	mut dark_sess := all_tools_make_session_from_rgba('all-tools-ops-dark', base, 32, 32)
+	det_dark := execute_agent_tool_call_with_ctx(mut dark_sess, 'run_deterministic_ops',
+		'{"label":"Levels Darken","ops":[{"op":"tone.levels","params":{"in_black":0.2,"in_white":1.0,"gamma":0.6}}]}',
+		epoch, 'req-det-dark', mut nil_ctx)
+	assert det_dark.ok
+	st_dark := det_dark.staged_layer or { panic('expected staged layer dark') }
+	dark_dec := decode_bounded_image_b64(st_dark.png_b64, 'test_levels_dark') or { panic(err) }
+	dark_rgba := to_rgba_u8(dark_dec) or { panic(err) }
+	dark_luma := all_tools_mean_luma(dark_rgba, dark_dec.width, dark_dec.height)
+	assert dark_luma < base_luma - 5.0, 'expected levels darken to lower luma: base=${base_luma} dark=${dark_luma}'
+
+	det_bad := execute_agent_tool_call_with_ctx(mut sess, 'run_deterministic_ops',
+		'{"ops":[{"op":"bogus.not_real"}]}', epoch, 'req-det-bad', mut nil_ctx)
+	assert !det_bad.ok && det_bad.error_code == 'invalid_op'
+	record_tool_cov(trace_path, 'run_deterministic_ops')
+
+	// 5. run_selection_mask: sel.shape positive + non_selection_op + empty_selection
+	sel_ok := execute_agent_tool_call_with_ctx(mut sess, 'run_selection_mask',
+		'{"label":"Center Rect","ops":[{"op":"sel.shape","mode":"rect","params":{"x":0.25,"y":0.25,"w":0.5,"h":0.5}}]}',
+		epoch, 'req-sel-ok', mut nil_ctx)
+	assert sel_ok.ok
+	sel_obj := all_tools_decode_obj(sel_ok.result_json)
+	assert (sel_obj['staged_layer_id'] or { json2.Any('') }).str() == 'S2'
+	assert (sel_obj['kind'] or { json2.Any('') }).str() == 'mask'
+	assert (sel_obj['selection_active'] or { json2.Any(false) }).bool() == true
+	assert (sel_obj['selection_coverage'] or { json2.Any(0.0) }).f64() > 0.2
+	assert sess.selection_b64.len > 0
+
+	sel_non := execute_agent_tool_call_with_ctx(mut sess, 'run_selection_mask',
+		'{"ops":[{"op":"tone.levels","params":{"gamma":1.2}}]}', epoch, 'req-sel-non', mut
+		nil_ctx)
+	assert !sel_non.ok && sel_non.error_code == 'non_selection_op'
+
+	// Empty selection: zero-sized rectangle / out-of-bounds shape produces 0 coverage.
+	mut empty_sel_sess := all_tools_make_session_from_rgba('all-tools-empty-sel', base,
+		32, 32)
+	sel_empty := execute_agent_tool_call_with_ctx(mut empty_sel_sess, 'run_selection_mask',
+		'{"ops":[{"op":"sel.shape","mode":"rect","params":{"x":0.5,"y":0.5,"w":0.0,"h":0.0}}]}',
+		epoch, 'req-sel-empty', mut nil_ctx)
+	assert !sel_empty.ok && sel_empty.error_code == 'empty_selection'
+	record_tool_cov(trace_path, 'run_selection_mask')
+
+	// 6. run_layer_ops: valid batch + missing_ops + invalid_ops + bounds (0, 33) + invalid_layer_op
+	lo_ok := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops',
+		'{"ops":[{"op":"stack.create","kind":"image","name":"Overlay"},{"op":"stack.update","target":"L0","opac":0.8}]}',
+		epoch, 'req-lo-ok', mut nil_ctx)
+	assert lo_ok.ok
+	assert lo_ok.ui_action_json.contains('"action":"run_layer_ops"')
+	assert lo_ok.ui_action_json.contains('stack.create')
+	lo_obj := all_tools_decode_obj(lo_ok.result_json)
+	assert (lo_obj['queued'] or { json2.Any(0) }).int() == 2
+
+	lo_miss := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{}', epoch,
+		'req-lo-miss', mut nil_ctx)
+	assert !lo_miss.ok && lo_miss.error_code == 'missing_ops'
+
+	lo_type := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":"not-array"}',
+		epoch, 'req-lo-type', mut nil_ctx)
+	assert !lo_type.ok && lo_type.error_code == 'invalid_ops'
+
+	lo_zero := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops', '{"ops":[]}',
+		epoch, 'req-lo-zero', mut nil_ctx)
+	assert !lo_zero.ok && lo_zero.error_code == 'ops_count_out_of_bounds'
+
+	mut too_many := []string{cap: 33}
+	for i := 0; i < 33; i++ {
+		too_many << '{"op":"stack.duplicate","target":"L0"}'
+	}
+	lo_33 := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops',
+		'{"ops":[${too_many.join(',')}]}', epoch, 'req-lo-33', mut nil_ctx)
+	assert !lo_33.ok && lo_33.error_code == 'ops_count_out_of_bounds'
+
+	lo_bad := execute_agent_tool_call_with_ctx(mut sess, 'run_layer_ops',
+		'{"ops":[{"op":"tone.levels"}]}', epoch, 'req-lo-bad', mut nil_ctx)
+	assert !lo_bad.ok && lo_bad.error_code == 'invalid_layer_op'
+	record_tool_cov(trace_path, 'run_layer_ops')
+}
+
+fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
+	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
+	mut st_ref := unsafe { global_image_state }
+	st_ref.mu.@lock()
+	old_eng := st_ref.engine
+	old_enabled := st_ref.enabled
+	st_ref.mu.unlock()
+	mut eng := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{})
+	turbo_name := 'Mock-Qwen-Turbo-EXL3-5bit.safetensors'
+	expected_mock_rgba := all_tools_make_mock_gradient(64, 64)
+	mut cap := &AllToolsMockGenCapture{}
+	mock_gen := fn [mut cap, expected_mock_rgba] (plan diffusion.WorkflowPlan, seed i64, init_img ?diffusion.DecodedPixels, mask_img ?diffusion.DecodedPixels, refs []diffusion.EncodedImage, strength f32, idx int) !diffusion.EncodedImage {
+		cap.calls++
+		cap.prompt = plan.prompt
+		cap.seed = seed
+		cap.has_init_img = init_img != none
+		cap.strength = strength
+		return diffusion.encode_image(expected_mock_rgba, 64, 64, 4, .png, 90, 0)
+	}
+	eng.register_backend(turbo_name, diffusion.RegisteredBackend{
+		arch:        .qwen_image_21
+		name:        turbo_name
+		generate_fn: mock_gen
+	}) or { panic(err) }
+	_ = eng.load_model(turbo_name) or { panic(err) }
+	configure_image_engine(mut eng)
+	defer {
+		mut s_restore := unsafe { global_image_state }
+		s_restore.mu.@lock()
+		s_restore.engine = old_eng
+		s_restore.enabled = old_enabled
+		s_restore.mu.unlock()
+	}
+
+	edge_rgba := all_tools_make_edge_rgba(64, 64)
+	mut sess := all_tools_make_session_from_rgba('all-tools-gpu-mock', edge_rgba, 64,
+		64)
+	sess.active_model = 'mock-qwen-turbo-exl3-5bit'
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	// 7. run_preprocessor_preview: real canny on high-contrast edge image + invalid error path
+	pre_ok := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{"preprocessor":"canny","low_thresh":0.1,"high_thresh":0.3}', epoch, 'req-pre-ok', mut
+		nil_ctx)
+	assert pre_ok.ok
+	pre_obj := all_tools_decode_obj(pre_ok.result_json)
+	assert (pre_obj['staged_layer_id'] or { json2.Any('') }).str() == 'S1'
+	assert (pre_obj['kind'] or { json2.Any('') }).str() == 'preview'
+	assert (pre_obj['preprocessor'] or { json2.Any('') }).str() == 'canny'
+	pre_st := pre_ok.staged_layer or { panic('expected staged preview S1') }
+	pre_dec := decode_bounded_image_b64(pre_st.png_b64, 'test_canny') or { panic(err) }
+	pre_rgba := to_rgba_u8(pre_dec) or { panic(err) }
+	assert pre_dec.width == 64 && pre_dec.height == 64
+	mut flat_interior_nonzero := 0
+	mut flat_exterior_nonzero := 0
+	mut edge_band_bright := 0
+	for y := 0; y < pre_dec.height; y++ {
+		for x := 0; x < pre_dec.width; x++ {
+			idx := (y * pre_dec.width + x) * 4
+			r := int(pre_rgba[idx])
+			g := int(pre_rgba[idx + 1])
+			b := int(pre_rgba[idx + 2])
+			in_interior := x >= 24 && x < 40 && y >= 24 && y < 40
+			in_exterior := x < 8 || x >= 56 || y < 8 || y >= 56
+			on_box_edge := (x >= 14 && x <= 50 && y >= 14 && y <= 50)
+				&& (x <= 18 || x >= 46 || y <= 18 || y >= 46)
+			if in_interior && (r != 0 || g != 0 || b != 0) {
+				flat_interior_nonzero++
+			}
+			if in_exterior && (r != 0 || g != 0 || b != 0) {
+				flat_exterior_nonzero++
+			}
+			if on_box_edge && (r > 200 || g > 200 || b > 200) {
+				edge_band_bright++
+			}
+		}
+	}
+	assert flat_interior_nonzero == 0, 'expected flat interior black, got ${flat_interior_nonzero} nonzero'
+	assert flat_exterior_nonzero == 0, 'expected flat exterior black, got ${flat_exterior_nonzero} nonzero'
+	assert edge_band_bright > 0, 'expected box-edge pixels > 200, got 0'
+
+	pre_bad := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{"preprocessor":"not_a_preproc"}', epoch, 'req-pre-bad', mut nil_ctx)
+	assert !pre_bad.ok && pre_bad.error_code == 'invalid_preprocessor'
+
+	pre_oor := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{"preprocessor":"canny","low_thresh":50}', epoch, 'req-pre-oor', mut nil_ctx)
+	assert !pre_oor.ok && pre_oor.error_code == 'invalid_threshold'
+
+	pre_lt_neg := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{"preprocessor":"canny","low_thresh":-0.1}', epoch, 'req-pre-lt-neg', mut nil_ctx)
+	assert !pre_lt_neg.ok && pre_lt_neg.error_code == 'invalid_threshold'
+		&& pre_lt_neg.result_json.contains('[0, 1]')
+
+	pre_ht_hi := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{"preprocessor":"canny","high_thresh":1.5}', epoch, 'req-pre-ht-hi', mut nil_ctx)
+	assert !pre_ht_hi.ok && pre_ht_hi.error_code == 'invalid_threshold'
+		&& pre_ht_hi.result_json.contains('[0, 1]')
+	record_tool_cov(trace_path, 'run_preprocessor_preview')
+
+	// 8. run_diffusion_edit: model resolution + distilled clamping + forwarded args + pixel match + error paths
+	diff_ok := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit',
+		'{"prompt":"add sunset sky","steps":50,"cfg_scale":8.0,"strength":0.6,"seed":7}',
+		epoch, 'req-diff-ok', mut nil_ctx)
+	assert diff_ok.ok
+	diff_obj := all_tools_decode_obj(diff_ok.result_json)
+	assert (diff_obj['staged_layer_id'] or { json2.Any('') }).str() == 'S2'
+	assert (diff_obj['is_distilled'] or { json2.Any(false) }).bool() == true
+	assert (diff_obj['params_clamped'] or { json2.Any(false) }).bool() == true
+	assert (diff_obj['steps'] or { json2.Any(0) }).int() == 12
+	assert (diff_obj['cfg_scale'] or { json2.Any(0.0) }).f64() == 3.5
+	assert (diff_obj['diffusion_calls_used'] or { json2.Any(0) }).int() == 1
+	assert cap.calls == 1, 'expected mock_gen called once, got ${cap.calls}'
+	assert cap.prompt == 'add sunset sky', 'unexpected forwarded prompt: ${cap.prompt}'
+	assert cap.seed == 7, 'unexpected forwarded seed: ${cap.seed}'
+	assert cap.has_init_img, 'expected init_img != none forwarded to mock_gen'
+	assert cap.strength > 0.59 && cap.strength < 0.61, 'unexpected forwarded strength: ${cap.strength}'
+	diff_st := diff_ok.staged_layer or { panic('expected staged diffusion S2') }
+	diff_dec := decode_bounded_image_b64(diff_st.png_b64, 'test_diff_out') or { panic(err) }
+	diff_rgba := to_rgba_u8(diff_dec) or { panic(err) }
+	assert diff_dec.width == 64 && diff_dec.height == 64
+	assert diff_rgba == expected_mock_rgba, 'staged diffusion layer pixels did not match mock_gen output'
+
+	diff_miss_p := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit',
+		'{"prompt":"   "}', epoch, 'req-diff-mp', mut nil_ctx)
+	assert !diff_miss_p.ok && diff_miss_p.error_code == 'missing_prompt'
+
+	diff_miss_m := execute_agent_tool_call_with_ctx(mut sess, 'run_diffusion_edit',
+		'{"prompt":"make brighter","model":"Unknown-Model"}', epoch, 'req-diff-mm', mut
+		nil_ctx)
+	assert !diff_miss_m.ok && diff_miss_m.error_code == 'model_not_loaded'
+	record_tool_cov(trace_path, 'run_diffusion_edit')
+
+	// 9. run_upscale_detail: lanczos3 AND auto_levels: true vs auto_levels: false
+	mut sess_no_al := all_tools_make_session_from_rgba('all-tools-upscale-no-al',
+		expected_mock_rgba, 64, 64)
+	up_no_al := execute_agent_tool_call_with_ctx(mut sess_no_al, 'run_upscale_detail',
+		'{"scale":1.5,"resampler":"lanczos3","auto_levels":false}', epoch, 'req-up-no-al', mut
+		nil_ctx)
+	assert up_no_al.ok
+	up_no_al_st := up_no_al.staged_layer or { panic('expected staged upscale without auto_levels') }
+	up_no_al_dec := decode_bounded_image_b64(up_no_al_st.png_b64, 'test_up_no_al') or {
+		panic(err)
+	}
+	up_no_al_rgba := to_rgba_u8(up_no_al_dec) or { panic(err) }
+	assert up_no_al_dec.width == 96 && up_no_al_dec.height == 96
+	no_al_var, no_al_min, no_al_max := all_tools_rgb_stats(up_no_al_rgba, up_no_al_dec.width,
+		up_no_al_dec.height)
+	assert no_al_var > 50.0, 'expected non-trivial pixel variance without auto_levels, got ${no_al_var}'
+
+	up_ok := execute_agent_tool_call_with_ctx(mut sess, 'run_upscale_detail',
+		'{"scale":1.5,"resampler":"lanczos3","auto_levels":true}', epoch, 'req-up-ok', mut
+		nil_ctx)
+	assert up_ok.ok
+	up_obj := all_tools_decode_obj(up_ok.result_json)
+	assert (up_obj['staged_layer_id'] or { json2.Any('') }).str() == 'S3'
+	assert (up_obj['width'] or { json2.Any(0) }).int() == 96
+	assert (up_obj['height'] or { json2.Any(0) }).int() == 96
+	up_st := up_ok.staged_layer or { panic('expected staged upscale S3') }
+	assert up_st.png_b64.len > 0 && up_st.width == 96 && up_st.height == 96
+	up_dec := decode_bounded_image_b64(up_st.png_b64, 'test_up_al') or { panic(err) }
+	up_rgba := to_rgba_u8(up_dec) or { panic(err) }
+	assert up_dec.width == 96 && up_dec.height == 96
+	al_var, al_min, al_max := all_tools_rgb_stats(up_rgba, up_dec.width, up_dec.height)
+	assert al_var > 50.0, 'expected non-trivial pixel variance with auto_levels, got ${al_var}'
+	al_range := al_max - al_min
+	no_al_range := no_al_max - no_al_min
+	assert al_range > no_al_range, 'expected auto_levels range (${al_range}) > non-auto_levels range (${no_al_range})'
+	assert al_min <= 1 && al_max >= 254, 'expected auto_levels full stretch [0..255], got [${al_min}..${al_max}]'
+	record_tool_cov(trace_path, 'run_upscale_detail')
+}
+
+fn test_control_studio_inspect_result_and_ask_user() {
+	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
+	assert image_agent_allowed_ui_actions.len == 11
+	mut sess := all_tools_make_session_from_rgba('all-tools-ui', all_tools_make_split_rgba(16,
+		16), 16, 16)
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	// 10. control_studio: ALL 11 allowed UI actions + reject exec_js
+	for action in image_agent_allowed_ui_actions {
+		out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
+			'{"action":"${action}","params":{"steps":20}}', epoch, 'req-cs-${action}', mut
+			nil_ctx)
+		assert out.ok, 'control_studio failed for allowed action ${action}: ${out.result_json}'
+		assert out.ui_action_json.contains('"action":"${action}"')
+		assert out.ui_action_json.contains('"steps":20')
+	}
+	cs_bad := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
+		'{"action":"exec_js","params":{"code":"alert(1)"}}', epoch, 'req-cs-bad', mut
+		nil_ctx)
+	assert !cs_bad.ok && cs_bad.error_code == 'invalid_ui_action'
+	record_tool_cov(trace_path, 'control_studio')
+
+	// 11. inspect_result: base, staged S1, fallback on missing with base, and layer_not_found on empty session
+	ir_base := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{"layer_id":"base"}',
+		epoch, 'req-ir-base', mut nil_ctx)
+	assert ir_base.ok
+	assert ir_base.preview_layer_id == 'base'
+	assert ir_base.preview_thumb_b64.len > 0
+
+	_ = sess.stage_layer('Bright', 'image', all_tools_make_edge_rgba(16, 16), 16, 16,
+		'base') or { panic(err) }
+	ir_s1 := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{"layer_id":"S1"}',
+		epoch, 'req-ir-s1', mut nil_ctx)
+	assert ir_s1.ok
+	assert ir_s1.preview_layer_id == 'S1'
+	assert ir_s1.preview_ref_thumb_b64.len > 0
+
+	ir_fb := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{"layer_id":"S999"}',
+		epoch, 'req-ir-fb', mut nil_ctx)
+	assert ir_fb.ok
+	fb_obj := all_tools_decode_obj(ir_fb.result_json)
+	assert (fb_obj['fallback_used'] or { json2.Any(false) }).bool() == true
+	assert (fb_obj['requested_layer_id'] or { json2.Any('') }).str() == 'S999'
+
+	mut empty_sess := ImageAgentSession{
+		session_id: 'empty-inspect'
+	}
+	ir_miss := execute_agent_tool_call_with_ctx(mut empty_sess, 'inspect_result',
+		'{"layer_id":"S999"}', epoch, 'req-ir-miss', mut nil_ctx)
+	assert !ir_miss.ok && ir_miss.error_code == 'layer_not_found'
+	record_tool_cov(trace_path, 'inspect_result')
+
+	// 12. ask_user: valid question + missing_question
+	au_ok := execute_agent_tool_call_with_ctx(mut sess, 'ask_user',
+		'{"question":"Keep background warm or cool?","options":["Warm","Cool"],"allow_free_text":false}',
+		epoch, 'req-au-ok', mut nil_ctx)
+	assert au_ok.ok
+	assert au_ok.pause_for_user
+	assert au_ok.ask_question == 'Keep background warm or cool?'
+	assert au_ok.ask_options == ['Warm', 'Cool']
+	assert !au_ok.allow_free_text
+
+	au_miss := execute_agent_tool_call_with_ctx(mut sess, 'ask_user', '{"question":"   "}',
+		epoch, 'req-au-miss', mut nil_ctx)
+	assert !au_miss.ok && au_miss.error_code == 'missing_question'
+	record_tool_cov(trace_path, 'ask_user')
+}
+
+fn test_web_search_and_web_fetch_positive_loopback_and_ssrf_deny() {
+	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
+	port, mut listener, srv_thread := all_tools_start_mock_http(fn (req string) string {
+		path := all_tools_req_path(req)
+		if path.starts_with('/search') {
+			body := '{"results":[{"title":"Color Grading Guide","url":"https://example.invalid/guide","content":"Use curves for balanced midtones."}]}'
+			return 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+		}
+		if path == '/page' {
+			body := '<html><body><h1>Studio Lighting</h1><p>Soft key light reduces harsh shadows across portrait subjects consistently and evenly.</p></body></html>'
+			return 'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}'
+		}
+		return 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+	}) or { panic(err) }
+	defer {
+		listener.close() or {}
+		srv_thread.wait()
+	}
+
+	mut sess := ImageAgentSession{
+		session_id: 'all-tools-web'
+	}
+	epoch := get_image_interrupt_epoch()
+
+	// 13 & 14 positive paths via explicit loopback test allowlist (127.0.0.0/8).
+	mut allow_ctx, tmp_dir := all_tools_make_web_ctx(true, 'http://127.0.0.1:${port}',
+		'127.0.0.0/8')
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	ws_ok := execute_agent_tool_call_with_ctx(mut sess, 'web_search',
+		'{"query":"color grading curves"}', epoch, 'req-ws-ok', mut allow_ctx)
+	assert ws_ok.ok, 'web_search loopback failed: ${ws_ok.result_json}'
+	ws_obj := all_tools_decode_obj(ws_ok.result_json)
+	assert (ws_obj['success'] or { json2.Any(false) }).bool() == true
+	ws_results := (ws_obj['results'] or { json2.Any([]json2.Any{}) }).as_array()
+	assert ws_results.len == 1
+	assert (ws_results[0].as_map()['title'] or { json2.Any('') }).str() == 'Color Grading Guide'
+	record_tool_cov(trace_path, 'web_search')
+
+	wf_ok := execute_agent_tool_call_with_ctx(mut sess, 'web_fetch',
+		'{"url":"http://127.0.0.1:${port}/page"}', epoch, 'req-wf-ok', mut allow_ctx)
+	assert wf_ok.ok, 'web_fetch loopback failed: ${wf_ok.result_json}'
+	wf_obj := all_tools_decode_obj(wf_ok.result_json)
+	assert (wf_obj['success'] or { json2.Any(false) }).bool() == true
+	assert (wf_obj['content'] or { json2.Any('') }).str().contains('Studio Lighting')
+
+	// Unconditional metadata SSRF denial even when loopback is allowlisted.
+	wf_meta := execute_agent_tool_call_with_ctx(mut sess, 'web_fetch',
+		'{"url":"http://169.254.169.254/latest/meta-data/"}', epoch, 'req-wf-meta', mut
+		allow_ctx)
+	assert !wf_meta.ok && wf_meta.error_code == 'ssrf_refused'
+
+	// Default-deny loopback when allowed_nets is empty.
+	mut deny_ctx, tmp_dir2 := all_tools_make_web_ctx(true, 'http://127.0.0.1:${port}',
+		'')
+	defer {
+		os.rmdir_all(tmp_dir2) or {}
+	}
+	wf_loop_deny := execute_agent_tool_call_with_ctx(mut sess, 'web_fetch',
+		'{"url":"http://127.0.0.1:${port}/page"}', epoch, 'req-wf-deny', mut deny_ctx)
+	assert !wf_loop_deny.ok && wf_loop_deny.error_code == 'ssrf_refused'
+	record_tool_cov(trace_path, 'web_fetch')
+}

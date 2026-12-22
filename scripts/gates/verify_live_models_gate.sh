@@ -103,8 +103,15 @@ vlm_discover_pid_by_port() {
         return 0
     fi
     if command -v ss >/dev/null 2>&1; then
-        local ss_pid
-        ss_pid="$(ss -tlnp "sport = :${port}" 2>/dev/null | awk -F'pid=' 'NF>1{split($2,a,","); if(a[1]~/^[0-9]+$/){print a[1]; exit}}' || true)"
+        local ss_out="" ss_rc=0 ss_pid="" awk_rc=0
+        ss_out="$(ss -tlnp "sport = :${port}" 2>/dev/null)" || ss_rc=$?
+        if (( ss_rc == 0 )) && [[ -n "${ss_out}" ]]; then
+            ss_pid="$(printf '%s\n' "${ss_out}" | awk -F'pid=' 'NF>1{split($2,a,","); if(a[1]~/^[0-9]+$/){print a[1]; exit}}')" || awk_rc=$?
+            if (( awk_rc != 0 )); then
+                printf 'vlm_discover_pid_by_port: awk failed (rc=%d) parsing ss output for port %s\n' "${awk_rc}" "${port}" >&2
+                return "${awk_rc}"
+            fi
+        fi
         if [[ -n "${ss_pid}" ]]; then
             printf '%s\n' "${ss_pid}"
             return 0
@@ -116,10 +123,15 @@ vlm_discover_pid_by_port() {
     local tbl
     for tbl in /proc/net/tcp /proc/net/tcp6; do
         [[ -r "${tbl}" ]] || continue
-        local hits
-        hits="$(awk -v hp=":${hex_port}" '$4 == "0A" && $2 ~ (hp "$") { print $10 }' "${tbl}" 2>/dev/null || true)"
-        if [[ -n "${hits}" ]]; then
-            inodes+="${hits}"$'\n'
+        local hits="" hits_rc=0
+        hits="$(awk -v hp=":${hex_port}" '$4 == "0A" && $2 ~ (hp "$") { print $10 }' "${tbl}")" || hits_rc=$?
+        if (( hits_rc == 0 )); then
+            if [[ -n "${hits}" ]]; then
+                inodes+="${hits}"$'\n'
+            fi
+        elif (( hits_rc != 1 )); then
+            printf 'vlm_discover_pid_by_port: awk failed (rc=%d) reading %s\n' "${hits_rc}" "${tbl}" >&2
+            return "${hits_rc}"
         fi
     done
     [[ -n "${inodes}" ]] || return 0
@@ -466,7 +478,7 @@ vlm_steps_for_model() {
 }
 
 # Resolve explicit probe WxH: UNet (sd15/sdxl) uses 256x256 for speed while default_params
-# still verifies native 512x512/1024x1024; DiTs use .recommended.width/.recommended.height.
+# still verifies native 512x512/1024x1024; DiTs MUST specify valid positive integer .recommended.width/.height.
 vlm_size_for_model() {
     local meta_json="${1:-{}}"
     local arch rw rh
@@ -479,9 +491,10 @@ vlm_size_for_model() {
     rh="$(printf '%s' "${meta_json}" | jq -r '.recommended.height // empty | if (type == "number") and (. > 0) and (floor == .) then tostring else empty end' 2>/dev/null || true)"
     if [[ -n "${rw}" && -n "${rh}" ]]; then
         printf '%sx%s' "${rw}" "${rh}"
-    else
-        printf '256x256'
+        return 0
     fi
+    echo "  [FAIL] model manifest (arch=${arch:-unknown}) missing valid positive integer .recommended.width/.recommended.height" >&2
+    return 1
 }
 
 vlm_generate_and_verify_one() {
@@ -813,7 +826,10 @@ verify_live_models() {
         fi
         local m_size="${req_size}" exp_w="${fixed_w}" exp_h="${fixed_h}"
         if [[ "${auto_size}" -eq 1 ]]; then
-            m_size="$(vlm_size_for_model "${meta_json}")"
+            if ! m_size="$(vlm_size_for_model "${meta_json}")"; then
+                fails=$((fails + 1))
+                continue
+            fi
             exp_w="${m_size%x*}"
             exp_h="${m_size#*x}"
         fi
@@ -1165,13 +1181,13 @@ run_vlm_self_test() {
         || [[ "$(vlm_size_for_model '{"arch":"flux3_klein","recommended":{"width":1024,"height":1024}}')" != "1024x1024" ]] \
         || [[ "$(vlm_size_for_model '{"arch":"sd35","recommended":{"width":1024,"height":1024}}')" != "1024x1024" ]] \
         || [[ "$(vlm_size_for_model '{"recommended":{"width":1024,"height":1024}}')" != "1024x1024" ]] \
-        || [[ "$(vlm_size_for_model '{}')" != "256x256" ]] \
-        || [[ "$(vlm_size_for_model '{"recommended":{"width":0,"height":512}}')" != "256x256" ]]; then
+        || vlm_size_for_model '{}' >/dev/null 2>&1 \
+        || vlm_size_for_model '{"recommended":{"width":0,"height":512}}' >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: --size auto resolution mismatch (observed=${observed_size})" >&2
         return 1
     fi
     pos_cnt=$((pos_cnt + 1))
-    echo "  [PASS] Size control (--size auto -> UNet sd15/sdxl 256x256, DiTs .recommended WxH, fallback 256x256): GREEN"
+    echo "  [PASS] Size control (--size auto -> UNet sd15/sdxl 256x256, DiTs .recommended WxH, missing/invalid fails closed): GREEN"
 
     MOCK_SCENARIO="ok"
     MOCK_REMOTE_CALL=0

@@ -18,7 +18,7 @@ const image_agent_max_history_seed = 20
 const image_agent_max_history_item_chars = 2000
 const image_agent_allowed_ui_actions = ['set_params', 'set_prompt', 'set_controlnet',
 	'apply_scan_to_art', 'toggle_compare', 'undo', 'redo', 'flatten', 'clear_mask',
-	'open_export']
+	'open_export', 'run_layer_ops']
 
 struct ImageAgentStagedLayer {
 	layer_id         string

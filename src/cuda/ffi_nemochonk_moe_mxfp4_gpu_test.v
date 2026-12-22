@@ -104,9 +104,7 @@ struct NcMmScoredIdx {
 }
 
 fn test_nemochonk_moe_mxfp4_prewarm_scratch_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 	assert nc_moe_mxfp4_prewarm_scratch(8, 4096, stream) == 0
 	assert nc_moe_mxfp4_prewarm_scratch(0, 4096, stream) != 0
@@ -694,9 +692,7 @@ fn nc_mm_verify_router_case(
 }
 
 fn test_nemochonk_router_all_three_paths_fp64_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	// Path 1: rows=1 (scores + 4-warp parallel topk_only) at real NemoChonk 512x3072
 	nc_mm_verify_router_case(1, 3072, 512, 8, f32(2.5), 'path1_rows1_512x3072')
 	// Path 1 upper boundary: rows=8
@@ -945,9 +941,7 @@ fn nc_mm_mxfp4_verify_pooled_regime(
 }
 
 fn test_nemochonk_moe_mxfp4_real_dims_and_outlier_stress_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	// 1. rows=1 decode1<true> (smem path, latent_dim=768, num_groups=24, moe_inter=4096, num_experts=512)
 	ids_r1 := [i32(0), 17, 127, 255, 256, 301, 444, 511]
 	nc_mm_mxfp4_verify_pooled_regime(1, 8, 512, 8, 768, 4096, ids_r1, 'decode1_smem_true_768x4096')
@@ -977,9 +971,7 @@ fn test_nemochonk_moe_mxfp4_real_dims_and_outlier_stress_gpu() {
 }
 
 fn test_nemochonk_moe_mxfp4_w4a16_outlier_and_clamp_stress_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 	rows := 64
 	top_k := 2

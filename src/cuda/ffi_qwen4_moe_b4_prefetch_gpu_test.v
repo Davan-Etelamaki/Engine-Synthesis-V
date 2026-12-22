@@ -105,9 +105,7 @@ fn w233b_cpu_moe_ref(h_x []u16, h_ids []i32, h_wts []f32, w_gate [][]f32, w_up [
 }
 
 fn test_wave233b_moe_grouped_b4_u32x4_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	prev_ballot := get_moe_ballot_verify_enabled()
 	set_moe_ballot_verify_enabled(0)
 	defer {
@@ -447,9 +445,7 @@ fn w235b_cpu_moe_ref(h_x []u16, h_ids []i32, h_wts []f32, w_gate [][]f32, w_up [
 }
 
 fn test_wave235b_moe_next_expert_l2_prefetch_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	prev_ballot := get_moe_ballot_verify_enabled()
 	set_moe_ballot_verify_enabled(0)
 	defer {

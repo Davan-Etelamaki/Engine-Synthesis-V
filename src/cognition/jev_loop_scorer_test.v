@@ -295,7 +295,8 @@ fn test_holtzman_degradation_axes_and_fullwidth_folding() {
 	leans := jev_filters(feats, depths)
 	assert feats.reps >= 3
 	assert depths.len >= 1
-	assert leans.model.len > 0
+	assert leans.model == 'block'
+	assert leans.error_pairing == 'block'
 }
 
 

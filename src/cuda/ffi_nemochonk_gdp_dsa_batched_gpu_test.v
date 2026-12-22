@@ -435,9 +435,7 @@ fn nc_gd_verify_indexer_topk_case(
 }
 
 fn test_nemochonk_dsa_indexer_topk_all_paths_fp64_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	// 1. valid_len <= topk fast-exit (exact 0..valid_len-1 + -1 pad) at real topk=2048
 	nc_gd_verify_indexer_topk_case(4, 256, 10, 4, 128, 2048, false, 'fast_exit_topk2048')
 	nc_gd_verify_indexer_topk_case(3, 128, 5, 4, 128, 2048, true, 'dpos_fast_exit_topk2048')
@@ -463,9 +461,7 @@ fn test_nemochonk_dsa_indexer_topk_all_paths_fp64_gpu() {
 }
 
 fn test_nemochonk_gdp_wy_192cta_and_dsa_sparse_attn_real_dims_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 
 	// 1. GDP-3 WY 192-CTA stage3 check: h_v=24 * NC_WY_DV_SPLITS(8) = 192 CTAs at seq_len=64, d_k=128, d_v=64
@@ -716,9 +712,7 @@ fn test_nemochonk_gdp_wy_192cta_and_dsa_sparse_attn_real_dims_gpu() {
 }
 
 fn test_nemochonk_gdp_step_batched_f16_parity_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 
 	bsz := 4
@@ -856,9 +850,7 @@ fn test_nemochonk_gdp_step_batched_f16_parity_gpu() {
 }
 
 fn test_nemochonk_dsa_batched_dpos_parity_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 
 	bsz := 4
@@ -993,9 +985,7 @@ fn test_nemochonk_dsa_batched_dpos_parity_gpu() {
 }
 
 fn test_nemochonk_gdp_step_verify_dpos_parity_gpu() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := Stream(unsafe { nil })
 	stride := 4
 	max_slots := 2
@@ -1184,9 +1174,7 @@ fn test_nemochonk_gdp_step_verify_dpos_parity_gpu() {
 }
 
 fn test_nemochonk_dsa_prewarm_scratch_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -1204,9 +1192,7 @@ fn test_nemochonk_dsa_prewarm_scratch_gpu() {
 }
 
 fn test_nemochonk_gdp_wy_unwrite_tree_batched_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

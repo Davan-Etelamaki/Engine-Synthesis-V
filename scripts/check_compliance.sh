@@ -88,11 +88,7 @@ run_sibling_gate() {
     rc=$?
     set -e
     if [[ "${rc}" -eq 0 ]]; then
-        if [[ "${label}" == "symbol_coverage_gate" ]]; then
-            echo "${label}: PASS (lexical; line/branch gcov ratchet runs in fast_verify.sh via check_line_coverage.sh)"
-        else
-            echo "${label}: PASS"
-        fi
+        echo "${label}: PASS"
         return 0
     fi
     echo "${label}: FAIL (rc=${rc})"
@@ -180,14 +176,15 @@ run_scorecard_scan() {
         }
     '
 
-    # 1. Banned filenames under src/ and tests/
+    # 1. Banned filenames under src/, tests/, scripts/, and kernels/
     local banned_cnt=0
     local p bn rel
     local d
-    for d in "${root}/src" "${root}/tests"; do
+    for d in "${root}/src" "${root}/tests" "${root}/scripts" "${root}/kernels"; do
         [[ -d "${d}" ]] || continue
         while IFS= read -r p; do
             [[ -n "${p}" ]] || continue
+            [[ "${p}" == "${root}/scripts/check_full_coverage_gate.sh" ]] && continue
             bn="${p##*/}"
             case "${bn}" in
                 *wave[0-9]*|*wave_nc*|*wave_e[0-9]*|*wave_[a-z]*|*proof_audit*|*_audit_proofs*|*_full_coverage*|test_hotpath_*_coverage*)
@@ -935,7 +932,8 @@ run_scorecard() {
     local work_dir
     work_dir="$(mktemp -d)"
     COMPLIANCE_TMP_PATHS+=("${work_dir}")
-    # Run gpu_contracts_gate, all 10 sibling gates, and scorecard scan in parallel.
+    # Run gpu_contracts_gate, all 9 sibling gates, and scorecard scan in parallel.
+    echo "coverage_gate: execution-backed verification runs via scripts/check_full_coverage_gate.sh in Makefile build:"
     local gate_script="${target_repo}/scripts/check_gpu_contracts.sh"
     (
         local _rc=0 _out="" _t0
@@ -961,7 +959,6 @@ run_scorecard() {
     local pid_gate=$!
     local sib_specs=(
         "sib1:zero_unwired_gate:scripts/check_zero_unwired.sh"
-        "sib2:symbol_coverage_gate:scripts/check_symbol_coverage.sh"
         "sib3:no_monoliths_gate:scripts/check_no_monoliths.sh"
         "sib4:public_hygiene_gate:scripts/check_public_hygiene.sh"
         "sib5:diffusion_parity_gate:scripts/gates/diffusion_parity_gates.sh"

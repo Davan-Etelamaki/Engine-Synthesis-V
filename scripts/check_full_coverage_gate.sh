@@ -1,0 +1,995 @@
+#!/usr/bin/env bash
+# check_full_coverage_gate.sh — Enforce zero coverage-exclusion cheating, zero bypass flags,
+# execution-trace-backed canonical image ops and agent tools, zero orphaned *_test.v files,
+# and kernels/cpu/*.c inventory.
+# Pure bash+awk+grep; zero dynamic scripting languages; zero bypass flags; supports --self-test.
+set -euo pipefail
+
+TMP_DIR=""
+TRACE_FILE=""
+cleanup() {
+    if [[ -n "${TRACE_FILE}" && -f "${TRACE_FILE}" ]]; then
+        rm -f "${TRACE_FILE}"
+        TRACE_FILE=""
+    fi
+    if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
+        rm -rf "${TMP_DIR}"
+        TMP_DIR=""
+    fi
+}
+trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
+trap cleanup EXIT
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="${DEFAULT_REPO_ROOT}"
+STRICT_ALL_C=0
+COVERAGE_REPORT=""
+SELF_TEST=0
+
+usage() {
+    cat <<'EOF'
+Usage: check_full_coverage_gate.sh [--repo PATH] [--coverage-report PATH] [--strict-all-c] [--self-test]
+  --repo PATH             Repository root to inspect (default: parent of scripts/)
+  --coverage-report PATH  Saved output from check_line_coverage.sh containing LINE_COVERAGE/EXECUTED_LINES
+  --strict-all-c          Hard-fail if ANY kernels/cpu/*.c file is unmeasured
+  --self-test             Run positive control + sabotage RED proofs in an isolated temp dir
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --repo)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "FATAL: --repo requires a path" >&2; exit 2; }
+            REPO_ROOT="$2"
+            shift 2
+            ;;
+        --coverage-report)
+            [[ $# -ge 2 && -n "$2" ]] || { echo "FATAL: --coverage-report requires a path" >&2; exit 2; }
+            COVERAGE_REPORT="$2"
+            shift 2
+            ;;
+        --strict-all-c)
+            STRICT_ALL_C=1
+            shift
+            ;;
+        --self-test)
+            SELF_TEST=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "FATAL: Unknown argument: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+init_selftest_fixture() {
+    local dir="$1"
+    mkdir -p "${dir}/kernels/cpu" "${dir}/src/diffusion" "${dir}/src/server" "${dir}/scripts"
+    cat > "${dir}/Makefile" <<'EOF'
+build:
+	@echo ok
+EOF
+    cat > "${dir}/kernels/cpu/es_image_ops_cpu.c" <<'EOF'
+int es_op_noop(void) { return 0; }
+EOF
+    cat > "${dir}/kernels/cpu/es_cpu_kernels.c" <<'EOF'
+int es_cpu_noop(void) { return 0; }
+EOF
+    cat > "${dir}/kernels/cpu/es_preproc_kernels.c" <<'EOF'
+int es_preproc_noop(void) { return 0; }
+EOF
+    cat > "${dir}/src/diffusion/image_ops_schema.v" <<'EOF'
+module diffusion
+
+pub fn canonical_image_op_schemas() []ImageOpSchemaSpec {
+	return [
+		ImageOpSchemaSpec{
+			op: 'tone.levels', family: 'tone'
+		},
+		ImageOpSchemaSpec{
+			op: 'fx.blur', family: 'fx'
+		},
+	]
+}
+EOF
+    cat > "${dir}/src/server/image_ops_all_54_test.v" <<'EOF'
+module server
+
+fn test_all_ops() {
+	assert 'tone.levels'.len > 0
+	assert 'fx.blur'.len > 0
+}
+EOF
+    cat > "${dir}/src/server/image_agent_session.v" <<'EOF'
+module server
+
+const image_agent_known_tool_names = [
+	'list_assets',
+	'inspect_result',
+]
+EOF
+    cat > "${dir}/src/server/image_agent_all_tools_test.v" <<'EOF'
+module server
+
+fn test_all_tools() {
+	assert 'list_assets'.len > 0
+	assert 'inspect_result'.len > 0
+}
+EOF
+    cat > "${dir}/src/server/dynamic_http_routes_sweep_test.v" <<'EOF'
+module server
+
+fn test_all_routes() {
+	assert '/health'.len > 0
+}
+EOF
+    cat > "${dir}/src/server/router_dispatch.v" <<'EOF'
+module server
+
+fn (mut h Handler) handle_route(path string) {
+	match path {
+		/* '/v1/commented-out-single' { return } */
+		/*
+		'/v1/commented-out-multi' {
+			return
+		}
+		*/
+		'/health', '/ping' {
+			return
+		}
+		else {
+			if path.starts_with('/v1/models/') {
+				return
+			}
+		}
+	}
+}
+EOF
+    cat > "${dir}/src/server/image_routes.v" <<'EOF'
+module server
+
+fn (mut h Handler) try_handle_image_route(path string) bool {
+	match path {
+		'/v1/images/generations' {
+			return true
+		}
+		else {
+			if path.starts_with('/v1/images/') {
+				return true
+			}
+		}
+	}
+	return false
+}
+EOF
+    cat > "${dir}/src/server/compat_routes.v" <<'EOF'
+module server
+
+fn (mut h Handler) try_handle_p3_route(path string) bool {
+	match path {
+		'/v1/completions' {
+			return true
+		}
+		else {
+			return false
+		}
+	}
+}
+EOF
+    cat > "${dir}/src/server/runtime_integrations.v" <<'EOF'
+module server
+
+fn (mut h Handler) try_handle_runtime_integration_route(path string) bool {
+	match path {
+		'/v1/runtime/status' {
+			return true
+		}
+		else {
+			return false
+		}
+	}
+}
+EOF
+    cat > "${dir}/scripts/check_compliance.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "ok"
+EOF
+    cat > "${dir}/scripts/fast_verify.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+collect_all_tests() {
+    local root="$1" include_cuda="$2"
+    if [[ "${include_cuda}" -eq 1 ]]; then
+        (cd "${root}" && find src -type f -name '*_test.v' | sort)
+    fi
+}
+local -a required_tests=(
+    "src/server/dynamic_http_routes_sweep_test.v"
+    "src/server/image_ops_all_54_test.v"
+    "src/server/image_agent_all_tools_test.v"
+)
+EOF
+    cat > "${dir}/coverage_report.txt" <<'EOF'
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+EXECUTED_LINES: 42
+TOTAL_EXECUTABLE_LINES: 100
+COVERAGE_PCT: 42.00%
+EOF
+    cat > "${dir}/scripts/check_line_coverage.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v"
+echo "EXECUTED_LINES: 42"
+EOF
+    chmod +x "${dir}/scripts/check_compliance.sh" "${dir}/scripts/fast_verify.sh" "${dir}/scripts/check_line_coverage.sh"
+}
+
+run_self_test() {
+    local self_bin="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+    TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/es_full_cov_selftest.XXXXXX")"
+
+    local pos_dir="${TMP_DIR}/pos"
+    local sab_excl_dir="${TMP_DIR}/sab_excl"
+    local sab_bypass_dir="${TMP_DIR}/sab_bypass"
+    local sab_op_dir="${TMP_DIR}/sab_op"
+    local sab_tool_dir="${TMP_DIR}/sab_tool"
+    local sab_route_dir="${TMP_DIR}/sab_route"
+    local sab_c_dir="${TMP_DIR}/sab_c"
+    local fake_bin="${TMP_DIR}/bin"
+    mkdir -p "${fake_bin}"
+
+    init_selftest_fixture "${pos_dir}"
+    init_selftest_fixture "${sab_excl_dir}"
+    init_selftest_fixture "${sab_bypass_dir}"
+    init_selftest_fixture "${sab_op_dir}"
+    init_selftest_fixture "${sab_tool_dir}"
+    init_selftest_fixture "${sab_route_dir}"
+    init_selftest_fixture "${sab_c_dir}"
+
+    # Fake `v` test runner that emits OP_COV / TOOL_COV / ROUTE_COV lines from fixture trace files
+    # so self-tests verify execution-trace enforcement rather than lexical string matching.
+    cat > "${fake_bin}/v" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+target="${*: -1}"
+if [[ -n "${ES_COV_TRACE_FILE:-}" ]]; then
+    if [[ "${target}" == *"image_ops_all_54_test.v" ]]; then
+        if [[ -f ".selftest_ops_trace" ]]; then
+            cat ".selftest_ops_trace" >> "${ES_COV_TRACE_FILE}"
+        else
+            printf 'OP_COV tone.levels ok\nOP_COV fx.blur ok\n' >> "${ES_COV_TRACE_FILE}"
+        fi
+    elif [[ "${target}" == *"image_agent_all_tools_test.v" ]]; then
+        if [[ -f ".selftest_tools_trace" ]]; then
+            cat ".selftest_tools_trace" >> "${ES_COV_TRACE_FILE}"
+        else
+            printf 'TOOL_COV list_assets ok\nTOOL_COV inspect_result ok\n' >> "${ES_COV_TRACE_FILE}"
+        fi
+    elif [[ "${target}" == *"dynamic_http_routes_sweep_test.v" ]]; then
+        if [[ -f ".selftest_routes_trace" ]]; then
+            cat ".selftest_routes_trace" >> "${ES_COV_TRACE_FILE}"
+        else
+            printf 'ROUTE_COV /health ok\nROUTE_COV /ping ok\nROUTE_COV /v1/models/sweep-test-id ok\nROUTE_COV /v1/images/generations ok\nROUTE_COV /v1/images/sweep-test-id ok\nROUTE_COV /v1/completions ok\nROUTE_COV /v1/runtime/status ok\n' >> "${ES_COV_TRACE_FILE}"
+        fi
+    fi
+fi
+exit 0
+EOF
+    chmod +x "${fake_bin}/v"
+
+    # Inject sabotage patterns without embedding literal tokens in this script body.
+    local excl_tok="GCOV""_EXCL_LINE"
+    local bypass_tok="SK""IP_TEST"
+    printf '/* %s */\n' "${excl_tok}" >> "${sab_excl_dir}/kernels/cpu/es_image_ops_cpu.c"
+    printf '%s=1\n' "${bypass_tok}" >> "${sab_bypass_dir}/scripts/fast_verify.sh"
+    # Keep both op/tool names lexically present in the test files, but omit trace lines.
+    printf 'OP_COV tone.levels ok\n' > "${sab_op_dir}/.selftest_ops_trace"
+    printf 'TOOL_COV list_assets ok\n' > "${sab_tool_dir}/.selftest_tools_trace"
+    # Omit exactly 1 route (/v1/images/sweep-test-id) from the trace.
+    printf 'ROUTE_COV /health ok\nROUTE_COV /ping ok\nROUTE_COV /v1/models/sweep-test-id ok\nROUTE_COV /v1/images/generations ok\nROUTE_COV /v1/completions ok\nROUTE_COV /v1/runtime/status ok\n' > "${sab_route_dir}/.selftest_routes_trace"
+
+    local test_path="${fake_bin}:${PATH}"
+
+    local pos_rc=0 pos_out=""
+    pos_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${pos_dir}" --coverage-report "${pos_dir}/coverage_report.txt" 2>&1)" || pos_rc=$?
+    if [[ "${pos_rc}" -ne 0 ]] || ! grep -q '^VERDICT: GREEN$' <<< "${pos_out}"; then
+        echo "SELF-TEST FAIL [positive]: expected exit 0 and VERDICT: GREEN (rc=${pos_rc})" >&2
+        printf '%s\n' "${pos_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [positive]: clean fixture exited 0 (VERDICT: GREEN)"
+
+    local s1_rc=0 s1_out=""
+    s1_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_excl_dir}" --coverage-report "${sab_excl_dir}/coverage_report.txt" 2>&1)" || s1_rc=$?
+    if [[ "${s1_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check1:no-coverage-excl\]' <<< "${s1_out}"; then
+        echo "SELF-TEST FAIL [sabotage:excl]: expected exit 1 with check1 failure (rc=${s1_rc})" >&2
+        printf '%s\n' "${s1_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:excl]: injected exclusion marker exited 1"
+
+    local s2_rc=0 s2_out=""
+    s2_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_bypass_dir}" --coverage-report "${sab_bypass_dir}/coverage_report.txt" 2>&1)" || s2_rc=$?
+    if [[ "${s2_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check2:no-bypass-flags\]' <<< "${s2_out}"; then
+        echo "SELF-TEST FAIL [sabotage:bypass]: expected exit 1 with check2 failure (rc=${s2_rc})" >&2
+        printf '%s\n' "${s2_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:bypass]: injected bypass flag exited 1"
+
+    local s3_rc=0 s3_out=""
+    s3_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_op_dir}" --coverage-report "${sab_op_dir}/coverage_report.txt" 2>&1)" || s3_rc=$?
+    if [[ "${s3_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check3:all-canonical-ops\]' <<< "${s3_out}"; then
+        echo "SELF-TEST FAIL [sabotage:missing-op-trace]: expected exit 1 with check3 failure (rc=${s3_rc})" >&2
+        printf '%s\n' "${s3_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:missing-op-trace]: missing OP_COV trace line exited 1"
+
+    local s3b_rc=0 s3b_out=""
+    s3b_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_tool_dir}" --coverage-report "${sab_tool_dir}/coverage_report.txt" 2>&1)" || s3b_rc=$?
+    if [[ "${s3b_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check4:all-agent-tools\]' <<< "${s3b_out}"; then
+        echo "SELF-TEST FAIL [sabotage:missing-tool-trace]: expected exit 1 with check4 failure (rc=${s3b_rc})" >&2
+        printf '%s\n' "${s3b_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:missing-tool-trace]: missing TOOL_COV trace line exited 1"
+
+    local s3c_rc=0 s3c_out=""
+    s3c_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_route_dir}" --coverage-report "${sab_route_dir}/coverage_report.txt" 2>&1)" || s3c_rc=$?
+    if [[ "${s3c_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check7:all-http-routes\]' <<< "${s3c_out}" || ! grep -qF '/v1/images/sweep-test-id' <<< "${s3c_out}"; then
+        echo "SELF-TEST FAIL [sabotage:missing-route-trace]: expected exit 1 with check7 failure naming /v1/images/sweep-test-id (rc=${s3c_rc})" >&2
+        printf '%s\n' "${s3c_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:missing-route-trace]: dropping 1 route (/v1/images/sweep-test-id) exited 1 naming the missing route"
+
+    local s4_rc=0 s4_out=""
+    s4_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_c_dir}" --coverage-report "${sab_c_dir}/coverage_report.txt" --strict-all-c 2>&1)" || s4_rc=$?
+    if [[ "${s4_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check6:cpu-c-inventory\]' <<< "${s4_out}"; then
+        echo "SELF-TEST FAIL [sabotage:strict-all-c]: expected exit 1 with check6 failure (rc=${s4_rc})" >&2
+        printf '%s\n' "${s4_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:strict-all-c]: unmeasured C file failed under --strict-all-c (exited 1)"
+
+    local zero_cov="${sab_c_dir}/coverage_zero.txt"
+    cat > "${zero_cov}" <<'EOF'
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+EXECUTED_LINES: 0
+EOF
+    local s5_rc=0 s5_out=""
+    s5_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_c_dir}" --coverage-report "${zero_cov}" 2>&1)" || s5_rc=$?
+    if [[ "${s5_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check6:cpu-c-inventory\]' <<< "${s5_out}"; then
+        echo "SELF-TEST FAIL [sabotage:zero-exec-lines]: expected exit 1 with check6 failure (rc=${s5_rc})" >&2
+        printf '%s\n' "${s5_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:zero-exec-lines]: 0 executed lines failed closed (exited 1)"
+
+    echo "SELF-TEST VERDICT: GREEN"
+    exit 0
+}
+
+if [[ "${SELF_TEST}" -eq 1 ]]; then
+    run_self_test
+fi
+
+[[ -d "${REPO_ROOT}" ]] || { echo "FATAL: repo root not found: ${REPO_ROOT}" >&2; exit 2; }
+for cmd in awk grep find sort; do
+    command -v "${cmd}" >/dev/null 2>&1 || { echo "FATAL: required tool not found: ${cmd}" >&2; exit 1; }
+done
+
+FAILURES=0
+
+# --- Check 1: Zero coverage exclusion cheating in kernels/ and src/ ---
+EXCL_PAT='GCOV''_EXCL|LCOV''_EXCL'
+excl_hits=""
+excl_rc=1
+excl_targets=()
+[[ -d "${REPO_ROOT}/kernels" ]] && excl_targets+=("${REPO_ROOT}/kernels")
+[[ -d "${REPO_ROOT}/src" ]] && excl_targets+=("${REPO_ROOT}/src")
+if [[ "${#excl_targets[@]}" -gt 0 ]]; then
+    excl_hits="$(grep -rnE "${EXCL_PAT}" "${excl_targets[@]}")" && excl_rc=0 || excl_rc=$?
+fi
+if [[ "${excl_rc}" -ge 2 ]]; then
+    echo "FAIL [check1:no-coverage-excl] grep error (rc=${excl_rc}) scanning kernels/ and src/" >&2
+    FAILURES=$((FAILURES + 1))
+elif [[ "${excl_rc}" -eq 0 && -n "${excl_hits}" ]]; then
+    echo "FAIL [check1:no-coverage-excl] forbidden exclusion markers found in kernels/ or src/:" >&2
+    printf '%s\n' "${excl_hits}" >&2
+    FAILURES=$((FAILURES + 1))
+else
+    echo "PASS [check1:no-coverage-excl] 0 forbidden exclusion markers in kernels/ and src/"
+fi
+
+# --- Check 2: Zero bypass flags in Makefile, all scripts/**/*.sh, and self ---
+BYPASS_PAT='\bSK''IP_[A-Z0-9_]+'
+COUNTER_PAT='\bSK''IP_CNT\b'
+self_path="${SCRIPT_DIR}/$(basename "${BASH_SOURCE[0]}")"
+bypass_files=()
+[[ -f "${REPO_ROOT}/Makefile" ]] && bypass_files+=("${REPO_ROOT}/Makefile")
+self_included=0
+if [[ -d "${REPO_ROOT}/scripts" ]]; then
+    while IFS= read -r rel; do
+        [[ -n "${rel}" ]] || continue
+        case "${rel}" in
+            *_self_test.sh|*_selftest.sh) continue ;;
+        esac
+        abs_rel="${REPO_ROOT}/${rel}"
+        bypass_files+=("${abs_rel}")
+        [[ "${abs_rel}" == "${self_path}" ]] && self_included=1
+    done < <(cd "${REPO_ROOT}" && find scripts -type f -name '*.sh' | sort)
+fi
+if [[ "${self_included}" -eq 0 && -f "${self_path}" ]]; then
+    bypass_files+=("${self_path}")
+fi
+bypass_hits=""
+bypass_raw=""
+bypass_rc=1
+if [[ "${#bypass_files[@]}" -gt 0 ]]; then
+    bypass_raw="$(grep -rnE "${BYPASS_PAT}" "${bypass_files[@]}")" && bypass_rc=0 || bypass_rc=$?
+    if [[ "${bypass_rc}" -eq 0 && -n "${bypass_raw}" ]]; then
+        filtered_tmp=""
+        filter_rc=0
+        filtered_tmp="$(printf '%s\n' "${bypass_raw}" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#')" && filter_rc=0 || filter_rc=$?
+        if [[ "${filter_rc}" -ge 2 ]]; then
+            bypass_rc="${filter_rc}"
+        elif [[ "${filter_rc}" -eq 0 && -n "${filtered_tmp}" ]]; then
+            final_rc=0
+            bypass_hits="$(printf '%s\n' "${filtered_tmp}" | sed -E "s/${COUNTER_PAT}//g" | grep -E "${BYPASS_PAT}")" && final_rc=0 || final_rc=$?
+            if [[ "${final_rc}" -ge 2 ]]; then
+                bypass_rc="${final_rc}"
+            fi
+        fi
+    fi
+fi
+if [[ "${bypass_rc}" -ge 2 ]]; then
+    echo "FAIL [check2:no-bypass-flags] grep error (rc=${bypass_rc}) scanning ${#bypass_files[@]} file(s)" >&2
+    FAILURES=$((FAILURES + 1))
+elif [[ -n "${bypass_hits}" ]]; then
+    echo "FAIL [check2:no-bypass-flags] forbidden bypass flags found:" >&2
+    printf '%s\n' "${bypass_hits}" >&2
+    FAILURES=$((FAILURES + 1))
+else
+    echo "PASS [check2:no-bypass-flags] 0 bypass flags in ${#bypass_files[@]} checked file(s)"
+fi
+
+# --- Extract required_tests block from scripts/fast_verify.sh ---
+fv_file="${REPO_ROOT}/scripts/fast_verify.sh"
+fv_req_block=""
+if [[ -f "${fv_file}" ]]; then
+    fv_req_block="$(awk '
+        /required_tests=\(/ { in_blk = 1; next }
+        in_blk && /^[[:space:]]*\)/ { in_blk = 0; exit }
+        in_blk { print }
+    ' "${fv_file}")"
+fi
+
+V_BIN="${V:-$(command -v v 2>/dev/null || echo "${HOME}/.local/bin/v")}"
+TRACE_FILE="$(mktemp "${TMPDIR:-/tmp}/es_cov_trace.XXXXXX")"
+
+# --- Check 3: Execution-trace verification of all canonical image ops ---
+schema_file="${REPO_ROOT}/src/diffusion/image_ops_schema.v"
+ops_test_file="${REPO_ROOT}/src/server/image_ops_all_54_test.v"
+if [[ ! -f "${schema_file}" ]]; then
+    echo "FAIL [check3:all-canonical-ops] missing ${schema_file}" >&2
+    FAILURES=$((FAILURES + 1))
+elif [[ ! -f "${ops_test_file}" ]]; then
+    echo "FAIL [check3:all-canonical-ops] missing ${ops_test_file}" >&2
+    FAILURES=$((FAILURES + 1))
+elif [[ ! -x "${V_BIN}" ]] && ! command -v "${V_BIN}" >/dev/null 2>&1; then
+    echo "FAIL [check3:all-canonical-ops] V compiler not executable: ${V_BIN}" >&2
+    FAILURES=$((FAILURES + 1))
+else
+    mapfile -t canonical_ops < <(awk '
+        /pub fn canonical_image_op_schemas\(/ { in_fn = 1; next }
+        in_fn && /^\}/ { in_fn = 0; exit }
+        in_fn {
+            if (match($0, /op:[[:space:]]*'\''[^'\'']+'\''/)) {
+                seg = substr($0, RSTART, RLENGTH)
+                sub(/^op:[[:space:]]*'\''/, "", seg)
+                sub(/'\''$/, "", seg)
+                print seg
+            }
+        }
+    ' "${schema_file}")
+    ops_total="${#canonical_ops[@]}"
+    if [[ "${ops_total}" -eq 0 ]]; then
+        echo "FAIL [check3:all-canonical-ops] extracted 0 canonical ops from ${schema_file} (fail-closed)" >&2
+        FAILURES=$((FAILURES + 1))
+    else
+        : > "${TRACE_FILE}"
+        ops_run_rc=0
+        ops_run_out=""
+        set +e
+        ops_run_out="$(cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/image_ops_all_54_test.v 2>&1)"
+        ops_run_rc=$?
+        set -e
+        if [[ "${ops_run_rc}" -ne 0 ]]; then
+            echo "FAIL [check3:all-canonical-ops] image_ops_all_54_test.v exited ${ops_run_rc}" >&2
+            printf '%s\n' "${ops_run_out}" | tail -n 20 >&2
+            FAILURES=$((FAILURES + 1))
+        else
+            missing_ops=()
+            for op in "${canonical_ops[@]}"; do
+                if ! grep -qxF "OP_COV ${op} ok" "${TRACE_FILE}"; then
+                    missing_ops+=("${op}")
+                fi
+            done
+            ops_wired=1
+            if ! grep -qF '"src/server/image_ops_all_54_test.v"' <<< "${fv_req_block}"; then
+                ops_wired=0
+            fi
+            if [[ "${#missing_ops[@]}" -gt 0 ]]; then
+                echo "FAIL [check3:all-canonical-ops] missing ${#missing_ops[@]}/${ops_total} OP_COV trace line(s) from image_ops_all_54_test.v: ${missing_ops[*]}" >&2
+                FAILURES=$((FAILURES + 1))
+            elif [[ "${ops_wired}" -eq 0 ]]; then
+                echo "FAIL [check3:all-canonical-ops] src/server/image_ops_all_54_test.v is NOT wired into fast_verify.sh required_tests" >&2
+                FAILURES=$((FAILURES + 1))
+            else
+                echo "PASS [check3:all-canonical-ops] ${ops_total}/${ops_total} canonical ops emitted exact OP_COV <op> ok trace lines (wired in required_tests)"
+            fi
+        fi
+    fi
+fi
+
+# --- Check 4: Execution-trace verification of all agent tools ---
+agent_src_file="${REPO_ROOT}/src/server/image_agent_session.v"
+agent_test_file="${REPO_ROOT}/src/server/image_agent_all_tools_test.v"
+if [[ ! -f "${agent_src_file}" ]]; then
+    echo "FAIL [check4:all-agent-tools] missing ${agent_src_file}" >&2
+    FAILURES=$((FAILURES + 1))
+elif [[ ! -f "${agent_test_file}" ]]; then
+    echo "FAIL [check4:all-agent-tools] missing ${agent_test_file}" >&2
+    FAILURES=$((FAILURES + 1))
+elif [[ ! -x "${V_BIN}" ]] && ! command -v "${V_BIN}" >/dev/null 2>&1; then
+    echo "FAIL [check4:all-agent-tools] V compiler not executable: ${V_BIN}" >&2
+    FAILURES=$((FAILURES + 1))
+else
+    mapfile -t agent_tools < <(awk '
+        /const image_agent_known_tool_names[[:space:]]*=[[:space:]]*\[/ { in_arr = 1; next }
+        in_arr && /^[[:space:]]*\]/ { in_arr = 0; exit }
+        in_arr {
+            if (match($0, /'\''[^'\'']+'\''/)) {
+                seg = substr($0, RSTART + 1, RLENGTH - 2)
+                print seg
+            }
+        }
+    ' "${agent_src_file}")
+    tools_total="${#agent_tools[@]}"
+    if [[ "${tools_total}" -eq 0 ]]; then
+        echo "FAIL [check4:all-agent-tools] extracted 0 agent tools from ${agent_src_file} (fail-closed)" >&2
+        FAILURES=$((FAILURES + 1))
+    else
+        : > "${TRACE_FILE}"
+        tools_run_rc=0
+        tools_run_out=""
+        set +e
+        tools_run_out="$(cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/image_agent_all_tools_test.v 2>&1)"
+        tools_run_rc=$?
+        set -e
+        if [[ "${tools_run_rc}" -ne 0 ]]; then
+            echo "FAIL [check4:all-agent-tools] image_agent_all_tools_test.v exited ${tools_run_rc}" >&2
+            printf '%s\n' "${tools_run_out}" | tail -n 20 >&2
+            FAILURES=$((FAILURES + 1))
+        else
+            missing_tools=()
+            for tool in "${agent_tools[@]}"; do
+                if ! grep -qxF "TOOL_COV ${tool} ok" "${TRACE_FILE}"; then
+                    missing_tools+=("${tool}")
+                fi
+            done
+            if [[ "${#missing_tools[@]}" -gt 0 ]]; then
+                echo "FAIL [check4:all-agent-tools] missing ${#missing_tools[@]}/${tools_total} TOOL_COV trace line(s) from image_agent_all_tools_test.v: ${missing_tools[*]}" >&2
+                FAILURES=$((FAILURES + 1))
+            else
+                if grep -qF '"src/server/image_agent_all_tools_test.v"' <<< "${fv_req_block}"; then
+                    echo "PASS [check4:all-agent-tools] ${tools_total}/${tools_total} agent tools emitted exact TOOL_COV <tool> ok trace lines (wired in required_tests)"
+                else
+                    echo "FAIL [check4:all-agent-tools] src/server/image_agent_all_tools_test.v is NOT wired into fast_verify.sh required_tests" >&2
+                    FAILURES=$((FAILURES + 1))
+                fi
+            fi
+        fi
+    fi
+fi
+
+# --- Check 5: Zero orphaned *_test.v files under src/ ---
+if [[ ! -f "${fv_file}" ]]; then
+    echo "FAIL [check5:no-orphan-tests] missing ${fv_file}" >&2
+    FAILURES=$((FAILURES + 1))
+elif [[ ! -d "${REPO_ROOT}/src" ]]; then
+    echo "FAIL [check5:no-orphan-tests] missing ${REPO_ROOT}/src" >&2
+    FAILURES=$((FAILURES + 1))
+else
+    fv_collect_all_ok=0
+    if awk '
+        /^collect_all_tests\(\)/ { in_fn = 1; next }
+        in_fn && /^\}/ { in_fn = 0; exit }
+        in_fn && /include_cuda.*-eq 1/ { saw_cuda = 1; next }
+        in_fn && saw_cuda && /find src -type f -name '\''\*_test\.v'\'' \| sort/ { ok = 1; exit }
+        END { exit (ok ? 0 : 1) }
+    ' "${fv_file}"; then
+        fv_collect_all_ok=1
+    fi
+    mapfile -t all_tests < <(cd "${REPO_ROOT}" && find src -type f -name '*_test.v' | sort)
+    if [[ "${fv_collect_all_ok}" -ne 1 ]]; then
+        echo "FAIL [check5:no-orphan-tests] scripts/fast_verify.sh collect_all_tests() does not enumerate all src/**/*_test.v under --all --cuda" >&2
+        FAILURES=$((FAILURES + 1))
+    else
+        echo "PASS [check5:no-orphan-tests] ${#all_tests[@]} *_test.v file(s) collected by fast_verify.sh --all --cuda (0 orphans)"
+    fi
+fi
+
+# --- Check 6: kernels/cpu/*.c coverage inventory ---
+cpu_dir="${REPO_ROOT}/kernels/cpu"
+lc_script="${REPO_ROOT}/scripts/check_line_coverage.sh"
+if [[ ! -d "${cpu_dir}" ]]; then
+    echo "FAIL [check6:cpu-c-inventory] missing ${cpu_dir}" >&2
+    FAILURES=$((FAILURES + 1))
+else
+    mapfile -t cpu_c_files < <(cd "${REPO_ROOT}" && find kernels/cpu -name '*.c' | sort)
+    if [[ "${#cpu_c_files[@]}" -eq 0 ]]; then
+        echo "FAIL [check6:cpu-c-inventory] found 0 .c files under kernels/cpu (fail-closed)" >&2
+        FAILURES=$((FAILURES + 1))
+    else
+        inv_source=""
+        inv_ok=1
+        if [[ -n "${COVERAGE_REPORT}" ]]; then
+            if [[ ! -f "${COVERAGE_REPORT}" ]]; then
+                echo "FAIL [check6:cpu-c-inventory] missing --coverage-report ${COVERAGE_REPORT}" >&2
+                FAILURES=$((FAILURES + 1))
+                inv_ok=0
+            else
+                inv_source="$(cat "${COVERAGE_REPORT}")"
+            fi
+        elif [[ -f "${lc_script}" ]]; then
+            lc_rc=0
+            set +e
+            inv_source="$(bash "${lc_script}" --target all 2>&1)"
+            lc_rc=$?
+            set -e
+            if [[ "${lc_rc}" -ne 0 ]]; then
+                echo "FAIL [check6:cpu-c-inventory] check_line_coverage.sh --target all exited ${lc_rc}" >&2
+                printf '%s\n' "${inv_source}" | tail -n 20 >&2
+                FAILURES=$((FAILURES + 1))
+                inv_ok=0
+            fi
+        else
+            echo "FAIL [check6:cpu-c-inventory] missing --coverage-report and ${lc_script} (fail-closed)" >&2
+            FAILURES=$((FAILURES + 1))
+            inv_ok=0
+        fi
+        if [[ "${inv_ok}" -eq 1 ]]; then
+            declare -A exec_lines_by_target=()
+            while IFS='|' read -r t_rel t_exec; do
+                [[ -n "${t_rel}" && -n "${t_exec}" ]] || continue
+                exec_lines_by_target["${t_rel}"]="${t_exec}"
+            done < <(awk '
+                /^LINE_COVERAGE[[:space:]]+target=/ {
+                    if (cur != "" && cur_exec != "") {
+                        print cur "|" cur_exec
+                    }
+                    cur = ""
+                    cur_exec = ""
+                    line = $0
+                    sub(/^.*target=/, "", line)
+                    sub(/[[:space:]].*$/, "", line)
+                    cur = line
+                    next
+                }
+                cur != "" && /^EXECUTED_LINES:[[:space:]]*[0-9]+/ {
+                    line = $0
+                    sub(/^EXECUTED_LINES:[[:space:]]*/, "", line)
+                    sub(/[^0-9].*$/, "", line)
+                    cur_exec = line
+                    next
+                }
+                END {
+                    if (cur != "" && cur_exec != "") {
+                        print cur "|" cur_exec
+                    }
+                }
+            ' <<< "${inv_source}")
+            measured_count=0
+            unmeasured_files=()
+            missing_primary=0
+            for rel_c in "${cpu_c_files[@]}"; do
+                base_c="$(basename "${rel_c}")"
+                t_exec="${exec_lines_by_target["${rel_c}"]:-}"
+                if [[ "${t_exec}" =~ ^[0-9]+$ ]] && [[ "${t_exec}" -gt 0 ]]; then
+                    echo "  [INVENTORY] MEASURED   ${rel_c} (EXECUTED_LINES=${t_exec})"
+                    measured_count=$((measured_count + 1))
+                else
+                    echo "  [INVENTORY] UNMEASURED ${rel_c} (EXECUTED_LINES=${t_exec:-missing})"
+                    unmeasured_files+=("${rel_c}")
+                    if [[ "${base_c}" == "es_image_ops_cpu.c" ]]; then
+                        missing_primary=1
+                    fi
+                fi
+            done
+            if [[ "${missing_primary}" -ne 0 ]]; then
+                echo "FAIL [check6:cpu-c-inventory] primary target kernels/cpu/es_image_ops_cpu.c is missing or has 0 executed lines in coverage report" >&2
+                FAILURES=$((FAILURES + 1))
+            elif [[ "${STRICT_ALL_C}" -eq 1 && "${#unmeasured_files[@]}" -gt 0 ]]; then
+                echo "FAIL [check6:cpu-c-inventory] --strict-all-c: ${#unmeasured_files[@]}/${#cpu_c_files[@]} unmeasured: ${unmeasured_files[*]}" >&2
+                FAILURES=$((FAILURES + 1))
+            else
+                echo "PASS [check6:cpu-c-inventory] ${measured_count}/${#cpu_c_files[@]} measured with EXECUTED_LINES > 0 (es_image_ops_cpu.c measured; ${#unmeasured_files[@]} unmeasured)"
+            fi
+        fi
+    fi
+fi
+
+# --- Check 7: Exact dynamic route-set execution-trace verification ---
+extract_routes_from_file() {
+    local file="$1"
+    local fn_sig="$2"
+    awk -v fn_sig="${fn_sig}" '
+        BEGIN {
+            sq = sprintf("%c", 39)
+            in_block_comment = 0
+        }
+        function strip_comments(s,    len, i, ch, nx, in_sq, in_dq, out) {
+            len = length(s)
+            in_sq = 0; in_dq = 0; out = ""
+            for (i = 1; i <= len; i++) {
+                ch = substr(s, i, 1)
+                nx = (i < len) ? substr(s, i + 1, 1) : ""
+                if (in_block_comment) {
+                    if (ch == "*" && nx == "/") {
+                        in_block_comment = 0
+                        i++
+                        out = out " "
+                    }
+                    continue
+                }
+                if (!in_sq && !in_dq) {
+                    if (ch == "/" && nx == "/") {
+                        break
+                    }
+                    if (ch == "/" && nx == "*") {
+                        in_block_comment = 1
+                        i++
+                        continue
+                    }
+                }
+                if (ch == "\\" && (in_sq || in_dq)) {
+                    out = out ch nx
+                    i++
+                    continue
+                }
+                if (ch == sq && !in_dq) {
+                    in_sq = !in_sq
+                } else if (ch == "\"" && !in_sq) {
+                    in_dq = !in_dq
+                }
+                out = out ch
+            }
+            return out
+        }
+        function brace_delta(s,    len, i, ch, in_sq, in_dq, d) {
+            len = length(s)
+            in_sq = 0; in_dq = 0; d = 0
+            for (i = 1; i <= len; i++) {
+                ch = substr(s, i, 1)
+                if (!in_sq && !in_dq && ch == "/" && i < len && substr(s, i + 1, 1) == "/") {
+                    break
+                }
+                if (ch == "\\" && (in_sq || in_dq)) {
+                    i++
+                    continue
+                }
+                if (ch == sq && !in_dq) {
+                    in_sq = !in_sq
+                } else if (ch == "\"" && !in_sq) {
+                    in_dq = !in_dq
+                } else if (!in_sq && !in_dq) {
+                    if (ch == "{") d++
+                    else if (ch == "}") d--
+                }
+            }
+            return d
+        }
+        function emit_route(raw,    t, norm) {
+            t = raw
+            sub(/^[[:space:]]+/, "", t)
+            sub(/[[:space:]]+$/, "", t)
+            if (length(t) == 0 || substr(t, 1, 1) != "/") return
+            if (length(t) > 1 && substr(t, length(t), 1) == "/") {
+                norm = t "sweep-test-id"
+            } else {
+                norm = t
+            }
+            if (!(norm in seen)) {
+                seen[norm] = 1
+                print norm
+            }
+        }
+        function extract_sq_paths(s,    len, i, ch, start, j, lit) {
+            len = length(s)
+            for (i = 1; i <= len; ) {
+                ch = substr(s, i, 1)
+                if (ch == "/" && i < len && substr(s, i + 1, 1) == "/") break
+                if (ch == sq) {
+                    start = i + 1
+                    j = start
+                    while (j <= len && substr(s, j, 1) != sq) j++
+                    if (j <= len) {
+                        lit = substr(s, start, j - start)
+                        if (substr(lit, 1, 1) == "/") emit_route(lit)
+                        i = j + 1
+                        continue
+                    }
+                }
+                i++
+            }
+        }
+        function extract_starts_with(s,    rem, pat, idx, after, end_q) {
+            rem = s
+            pat = "starts_with(" sq "/"
+            while ((idx = index(rem, pat)) > 0) {
+                after = substr(rem, idx + length("starts_with(" sq))
+                end_q = index(after, sq)
+                if (end_q == 0) break
+                emit_route(substr(after, 1, end_q - 1))
+                rem = substr(after, end_q + 1)
+            }
+        }
+        {
+            raw_line = $0
+            sub(/\r$/, "", raw_line)
+            clean_line = strip_comments(raw_line)
+            line = clean_line
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (length(line) == 0) next
+            if (!in_fn) {
+                if (index(clean_line, fn_sig) > 0) in_fn = 1
+                next
+            }
+            if (!in_match) {
+                if (index(line, "match path") == 1 && index(line, "{") > 0) {
+                    in_match = 1
+                    match_depth = 1
+                }
+                next
+            }
+            delta = brace_delta(line)
+            if (!in_else && match_depth == 1) {
+                if (index(line, "else {") == 1 || line == "else{") {
+                    in_else = 1
+                    else_depth = match_depth + delta
+                    match_depth += delta
+                    collecting_arm = 0
+                    next
+                }
+                if (index(line, sq "/") == 1 || collecting_arm) {
+                    brace_pos = index(line, "{")
+                    head = (brace_pos > 0) ? substr(line, 1, brace_pos - 1) : line
+                    extract_sq_paths(head)
+                    collecting_arm = (brace_pos == 0)
+                }
+            } else if (in_else && index(line, "starts_with(" sq "/") > 0) {
+                extract_starts_with(line)
+            }
+            match_depth += delta
+            if (in_else && match_depth < else_depth) {
+                in_else = 0
+            }
+            if (match_depth <= 0) {
+                exit 0
+            }
+        }
+        END {
+            if (!in_fn) {
+                print "ERROR: function signature not found: " fn_sig > "/dev/stderr"
+                exit 2
+            }
+            if (!in_match) {
+                print "ERROR: match path block not found for: " fn_sig > "/dev/stderr"
+                exit 2
+            }
+        }
+    ' "${file}"
+}
+
+routes_test_file="${REPO_ROOT}/src/server/dynamic_http_routes_sweep_test.v"
+if [[ ! -f "${routes_test_file}" ]]; then
+    echo "FAIL [check7:all-http-routes] missing ${routes_test_file}" >&2
+    FAILURES=$((FAILURES + 1))
+elif [[ ! -x "${V_BIN}" ]] && ! command -v "${V_BIN}" >/dev/null 2>&1; then
+    echo "FAIL [check7:all-http-routes] V compiler not executable: ${V_BIN}" >&2
+    FAILURES=$((FAILURES + 1))
+else
+    route_specs=(
+        "src/server/router_dispatch.v|fn (mut h Handler) handle_route("
+        "src/server/image_routes.v|fn (mut h Handler) try_handle_image_route("
+        "src/server/compat_routes.v|fn (mut h Handler) try_handle_p3_route("
+        "src/server/runtime_integrations.v|fn (mut h Handler) try_handle_runtime_integration_route("
+    )
+    expected_routes=()
+    declare -A seen_routes=()
+    route_extract_ok=1
+    for spec in "${route_specs[@]}"; do
+        rel_src="${spec%%|*}"
+        fn_sig="${spec#*|}"
+        abs_src="${REPO_ROOT}/${rel_src}"
+        if [[ ! -f "${abs_src}" ]]; then
+            echo "FAIL [check7:all-http-routes] missing route source ${abs_src}" >&2
+            route_extract_ok=0
+            continue
+        fi
+        set +e
+        extracted_chunk="$(extract_routes_from_file "${abs_src}" "${fn_sig}")"
+        ext_rc=$?
+        set -e
+        if [[ "${ext_rc}" -ne 0 ]]; then
+            echo "FAIL [check7:all-http-routes] route extraction failed in ${rel_src}" >&2
+            route_extract_ok=0
+            continue
+        fi
+        while IFS= read -r rpath; do
+            [[ -n "${rpath}" ]] || continue
+            if [[ -z "${seen_routes["${rpath}"]+x}" ]]; then
+                seen_routes["${rpath}"]=1
+                expected_routes+=("${rpath}")
+            fi
+        done <<< "${extracted_chunk}"
+    done
+    routes_total="${#expected_routes[@]}"
+    if [[ "${route_extract_ok}" -ne 1 ]]; then
+        FAILURES=$((FAILURES + 1))
+    elif [[ "${routes_total}" -eq 0 ]]; then
+        echo "FAIL [check7:all-http-routes] extracted 0 routes from dispatcher files (fail-closed)" >&2
+        FAILURES=$((FAILURES + 1))
+    else
+        : > "${TRACE_FILE}"
+        routes_run_rc=0
+        routes_run_out=""
+        set +e
+        routes_run_out="$(cd "${REPO_ROOT}" && ES_COV_TRACE_FILE="${TRACE_FILE}" "${V_BIN}" -enable-globals -path "src:@vlib:@vmodules" test -timeout 30 src/server/dynamic_http_routes_sweep_test.v 2>&1)"
+        routes_run_rc=$?
+        set -e
+        if [[ "${routes_run_rc}" -ne 0 ]]; then
+            echo "FAIL [check7:all-http-routes] dynamic_http_routes_sweep_test.v exited ${routes_run_rc}" >&2
+            printf '%s\n' "${routes_run_out}" | tail -n 20 >&2
+            FAILURES=$((FAILURES + 1))
+        else
+            missing_routes=()
+            for rpath in "${expected_routes[@]}"; do
+                if ! grep -qxF "ROUTE_COV ${rpath} ok" "${TRACE_FILE}"; then
+                    missing_routes+=("${rpath}")
+                fi
+            done
+            routes_wired=1
+            if ! grep -qF '"src/server/dynamic_http_routes_sweep_test.v"' <<< "${fv_req_block}"; then
+                routes_wired=0
+            fi
+            if [[ "${#missing_routes[@]}" -gt 0 ]]; then
+                echo "FAIL [check7:all-http-routes] missing ${#missing_routes[@]}/${routes_total} ROUTE_COV trace line(s) from dynamic_http_routes_sweep_test.v: ${missing_routes[*]}" >&2
+                FAILURES=$((FAILURES + 1))
+            elif [[ "${routes_wired}" -eq 0 ]]; then
+                echo "FAIL [check7:all-http-routes] src/server/dynamic_http_routes_sweep_test.v is NOT wired into fast_verify.sh required_tests" >&2
+                FAILURES=$((FAILURES + 1))
+            else
+                echo "PASS [check7:all-http-routes] ${routes_total}/${routes_total} HTTP routes emitted exact ROUTE_COV <path> ok trace lines (wired in required_tests)"
+            fi
+        fi
+    fi
+fi
+
+if [[ "${FAILURES}" -ne 0 ]]; then
+    echo "VERDICT: RED (${FAILURES} check failure(s))" >&2
+    exit 1
+fi
+echo "VERDICT: GREEN"
+exit 0

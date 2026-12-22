@@ -582,6 +582,11 @@ fn (mut h Handler) handle_p3_hf_and_download(req http.Request, path string) http
 		if req.method != .get && req.method != .post {
 			return err_resp(.method_not_allowed, 'GET or POST required', 'method_not_allowed')
 		}
+		if req.method == .post && req.data.trim_space().len > 0 {
+			_ = decode_json_object(req.data) or {
+				return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+			}
+		}
 		cfg := h.cfg_store.snapshot()
 		return json_resp(.ok, '{"models":[{"repo_id":${jstr(cfg.served_name)},"local":true,"format":"safetensors"}]}')
 	}
@@ -1076,6 +1081,9 @@ fn (mut h Handler) handle_p3_observability(req http.Request, path string, query 
 			return json_resp(.ok, '{"settings":{${pairs.join(',')}}}')
 		}
 		'/debug/profile' {
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET or HEAD required on /debug/profile', 'method_not_allowed')
+			}
 			want_counters := (query['counters'] or { '0' }) == '1'
 			cfg := h.cfg_store.snapshot()
 			h.metrics.mu.@lock()
@@ -1091,12 +1099,20 @@ fn (mut h Handler) handle_p3_observability(req http.Request, path string, query 
 			return json_resp(.ok, '{"profile_stages":${cfg.profile_stages},"epoch":${cfg.epoch}${counters_json}}')
 		}
 		'/debug/ecu' {
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET or HEAD required on /debug/ecu', 'method_not_allowed')
+			}
 			cfg := h.cfg_store.snapshot()
 			return json_resp(.ok, '{"power_mode":${jstr(cfg.power_mode)},"ecu_active":${h.ecu != unsafe { nil }}}')
 		}
 		'/debug/kernel-coverage/reset' {
 			if req.method != .post {
 				return err_resp(.method_not_allowed, 'POST required on /debug/kernel-coverage/reset', 'method_not_allowed')
+			}
+			if req.data.trim_space().len > 0 {
+				_ = decode_json_object(req.data) or {
+					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+				}
 			}
 			if h.kernel_watchdog != unsafe { nil } {
 				h.kernel_watchdog.reset()
@@ -1108,6 +1124,9 @@ fn (mut h Handler) handle_p3_observability(req http.Request, path string, query 
 			return json_resp(.ok, '{"ok":true,"reset_count":${rc}}')
 		}
 		'/debug/traces/recent' {
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET or HEAD required on /debug/traces/recent', 'method_not_allowed')
+			}
 			since_seq := (query['since'] or { '0' }).u64()
 			raw_limit := (query['limit'] or { '32' }).int()
 			limit := if raw_limit <= 0 {
@@ -1147,6 +1166,9 @@ fn (mut h Handler) handle_p3_observability(req http.Request, path string, query 
 			return json_resp(.ok, '{"traces":[${arr.join(',')}],"count":${arr.len},"next_cursor":${next_cursor}}')
 		}
 		'/openapi.json' {
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET or HEAD required on /openapi.json', 'method_not_allowed')
+			}
 			return json_resp(.ok, '{"openapi":"3.1.0","info":{"title":"Engine-Synthesis-V API","version":"1.0.0"},"paths":{"/v1/chat/completions":{"post":{}},"/v1/completions":{"post":{}},"/v1/messages":{"post":{}},"/v1/responses":{"post":{}},"/v1/audio/transcriptions":{"post":{}},"/v1/audio/speech":{"post":{}},"/v1/images/generations":{"post":{}},"/v1/images/edits":{"post":{}},"/doc/extract":{"post":{}},"/v1/vram":{"get":{},"post":{}},"/v1/supervisor/status":{"get":{}},"/metrics":{"get":{}}}}')
 		}
 		'/v1/laya/control', '/v1/narrator/control', '/v1/shadow/control' {
@@ -1203,6 +1225,9 @@ fn (mut h Handler) handle_p3_supervisor(req http.Request, path string) http.Resp
 	mut st := p3_compat_state()
 	match path {
 		'/v1/supervisor/status' {
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET or HEAD required on /v1/supervisor/status', 'method_not_allowed')
+			}
 			st.mu.@lock()
 			sv := st.supervisor
 			st.mu.unlock()
@@ -1213,7 +1238,10 @@ fn (mut h Handler) handle_p3_supervisor(req http.Request, path string) http.Resp
 				return err_resp(.method_not_allowed, 'POST required', 'method_not_allowed')
 			}
 			mut reason := 'maintenance_pause'
-			if m := decode_json_object(req.data) {
+			if req.data.trim_space().len > 0 {
+				m := decode_json_object(req.data) or {
+					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+				}
 				if rv := m['reason'] {
 					if rv.str().len > 0 {
 						reason = rv.str()
@@ -1229,6 +1257,11 @@ fn (mut h Handler) handle_p3_supervisor(req http.Request, path string) http.Resp
 		'/v1/supervisor/resume' {
 			if req.method != .post {
 				return err_resp(.method_not_allowed, 'POST required', 'method_not_allowed')
+			}
+			if req.data.trim_space().len > 0 {
+				_ = decode_json_object(req.data) or {
+					return err_resp(.bad_request, 'Invalid JSON body', 'invalid_json')
+				}
 			}
 			st.mu.@lock()
 			st.supervisor.paused = false

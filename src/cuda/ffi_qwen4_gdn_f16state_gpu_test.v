@@ -84,9 +84,7 @@ fn w219a_had128(mut v []f32) {
 }
 
 fn test_wave219a_gdn_v2_f16state_fused_norm_had_bsz_1_4_8() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -511,9 +509,7 @@ fn w221b_had128(mut v []f32) {
 }
 
 fn test_wave221b_gdn_v2_f16state_ckpt_fused_norm_had_seqlen_2_4_8() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -862,9 +858,7 @@ fn test_wave221b_gdn_v2_f16state_ckpt_fused_norm_had_seqlen_2_4_8() {
 // es_gdn_deltalog_step_f16state + es_gdn_gated_rmsnorm_suh_had_v2_f16 at seqlen = 1, 4
 // with Law 33 NaN poisoning (0x7E00), trailing canaries (0xCAFE), and 3x CUDA-graph replay.
 fn test_wave274a_gdn_deltalog_step_f16state_fused_norm_had() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

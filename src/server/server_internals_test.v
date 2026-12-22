@@ -663,7 +663,9 @@ fn test_r8_w1_responses_gbnf_numeric_strings_and_eof_fc_closure() {
 	assert prep.params.temperature == f32(0.5)
 	assert prep.params.top_p == f32(0.9)
 	assert prep.params.max_tokens == 64
-	assert prep.fwd_extras.grammar_src.len > 0
+	assert prep.fwd_extras.grammar_src.contains('root ::=')
+	assert prep.fwd_extras.grammar_src.contains('"\\"ok\\""')
+	assert prep.fwd_extras.grammar_src.contains('json_bool')
 
 	// Numeric string on /v1/completions max_tokens accepted.
 	cm := decode_json_object('{"prompt":"hi","max_tokens":"0"}') or { panic(err) }

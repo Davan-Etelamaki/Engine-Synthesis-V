@@ -226,7 +226,11 @@ fn test_live_tcp_loopback_http_and_sse_endpoints() {
 	assert st_t == 200, 'POST /v1/tokenize failed: ${st_t} ${body_t}'
 	mt := decode_json_object(body_t) or { panic('bad /v1/tokenize json: ${err}') }
 	toks := (mt['tokens'] or { json2.Any([]json2.Any{}) }).as_array()
-	assert toks.len > 0
+	tok_len := (mt['length'] or { json2.Any(-1) }).int()
+	assert toks.len == 'hello world'.len
+	assert tok_len == toks.len
+	assert toks[0].int() == int(`h`) + 1
+	assert toks[toks.len - 1].int() == int(`d`) + 1
 
 	// 4. POST /v1/messages (non-stream + stream SSE)
 	st_a, _, body_a := lb_http_post(srv.addr, '/v1/messages', '{"model":"loopback-model","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"Hi"}]}')

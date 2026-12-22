@@ -222,6 +222,53 @@ fn parse_opt_bool_any(v json2.Any, key string, fallback bool) !bool {
 	return v.bool()
 }
 
+fn find_canonical_server_op_numeric_params(op_name string) []string {
+	norm := op_name.trim_space().to_lower()
+	for spec in diffusion.canonical_image_op_schemas() {
+		if spec.op == norm {
+			return spec.numeric_params
+		}
+	}
+	return []string{}
+}
+
+fn is_op_bool_flag_param(key string) bool {
+	return key in ['monochrome', 'flip_h', 'flip_v', 'mixed_gradient', 'variance_mode']
+}
+
+fn insert_op_numeric_param(mut params map[string]f64, k string, val json2.Any, numeric_params []string) ! {
+	if k in numeric_params {
+		if val is json2.Null {
+			return
+		}
+		if val is bool && is_op_bool_flag_param(k) {
+			params[k] = if val.bool() { 1.0 } else { 0.0 }
+			return
+		}
+		if json_is_numeric(val) {
+			fv := val.f64()
+			if math.is_nan(fv) || math.is_inf(fv, 0) {
+				return error('param "${k}" must be finite')
+			}
+			params[k] = fv
+			return
+		}
+		return error('param "${k}" must be a finite number')
+	}
+	if val is bool {
+		params[k] = if val.bool() { 1.0 } else { 0.0 }
+	} else if json_is_numeric(val) {
+		fv := val.f64()
+		if math.is_nan(fv) || math.is_inf(fv, 0) {
+			return error('param "${k}" must be finite')
+		}
+		params[k] = fv
+	} else if val !is json2.Null && val !is string && val !is []json2.Any
+		&& val !is map[string]json2.Any {
+		return error('param "${k}" must be a finite number or boolean')
+	}
+}
+
 fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpItem {
 	if raw !is map[string]json2.Any {
 		return error('each op entry must be a JSON object')
@@ -234,6 +281,7 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 	if !diffusion.is_canonical_server_op(op_name) {
 		return error('unknown image op: ${op_name}')
 	}
+	numeric_params := find_canonical_server_op_numeric_params(op_name)
 	mut p_map := map[string]json2.Any{}
 	mut params := map[string]f64{}
 	if pv := m['params'] {
@@ -242,18 +290,7 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 		}
 		p_map = pv.as_map()
 		for k, val in p_map {
-			if val is bool {
-				params[k] = if val.bool() { 1.0 } else { 0.0 }
-			} else if json_is_numeric(val) {
-				fv := val.f64()
-				if math.is_nan(fv) || math.is_inf(fv, 0) {
-					return error('param "${k}" must be finite')
-				}
-				params[k] = fv
-			} else if val !is json2.Null && val !is string && val !is []json2.Any
-				&& val !is map[string]json2.Any {
-				return error('param "${k}" must be a finite number or boolean')
-			}
+			insert_op_numeric_param(mut params, k, val, numeric_params)!
 		}
 	}
 	mut a_map := map[string]json2.Any{}
@@ -266,18 +303,7 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 			if k in params {
 				continue
 			}
-			if val is bool {
-				params[k] = if val.bool() { 1.0 } else { 0.0 }
-			} else if json_is_numeric(val) {
-				fv := val.f64()
-				if math.is_nan(fv) || math.is_inf(fv, 0) {
-					return error('param "${k}" must be finite')
-				}
-				params[k] = fv
-			} else if val !is json2.Null && val !is string && val !is []json2.Any
-				&& val !is map[string]json2.Any {
-				return error('param "${k}" must be a finite number or boolean')
-			}
+			insert_op_numeric_param(mut params, k, val, numeric_params)!
 		}
 	}
 	mut mode := ''
@@ -298,18 +324,7 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 		if k in reserved || k in params {
 			continue
 		}
-		if val is bool {
-			params[k] = if val.bool() { 1.0 } else { 0.0 }
-		} else if json_is_numeric(val) {
-			fv := val.f64()
-			if math.is_nan(fv) || math.is_inf(fv, 0) {
-				return error('param "${k}" must be finite')
-			}
-			params[k] = fv
-		} else if val !is json2.Null && val !is string && val !is []json2.Any
-			&& val !is map[string]json2.Any {
-			return error('param "${k}" must be a finite number or boolean')
-		}
+		insert_op_numeric_param(mut params, k, val, numeric_params)!
 	}
 	color := if cv := lookup_op_field(p_map, a_map, m, 'color') {
 		parse_color4_any(cv, [f32(255.0), 255.0, 255.0, 255.0]!)!
@@ -373,7 +388,19 @@ fn parse_image_op_item(raw json2.Any, img_w int, img_h int) !diffusion.ImageOpIt
 		[]f32{}
 	}
 	mask_b := if mv := lookup_op_field(p_map, a_map, m, 'mask_b_b64') {
-		decode_selection_mask_b64(mv.str(), img_w, img_h)!
+		raw_mb := mv.str().trim_space()
+		if raw_mb.len == 0 {
+			[]u8{}
+		} else if op_name.to_lower() in ['comp.freq_color_lock', 'comp.over_linear',
+			'comp.pyramid_blend', 'comp.gradient_clone'] {
+			px_b := decode_bounded_image_b64(raw_mb, 'mask_b')!
+			if px_b.width != img_w || px_b.height != img_h {
+				return error('mask_b dimensions ${px_b.width}x${px_b.height} != image ${img_w}x${img_h}')
+			}
+			to_rgba_u8(px_b)!
+		} else {
+			decode_selection_mask_b64(raw_mb, img_w, img_h)!
+		}
 	} else {
 		[]u8{}
 	}

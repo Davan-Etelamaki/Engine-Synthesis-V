@@ -1348,3 +1348,21 @@ fn test_gpu_buf_scope_next_cap_and_qwen_dit_exact_reserve_math() {
 		assert false, 'expected zero in_lat rejection'
 	}
 }
+
+fn test_resolve_denoise_sigmas_tail_turbo() {
+	full := resolve_denoise_sigmas_tail(turbo_8_step_sigmas, 1.0, 8)
+	assert full.len == 9
+	assert full[0] == 1.0
+	assert full[full.len - 1] == 0.0
+	assert full == turbo_8_step_sigmas
+
+	for target in [f32(0.70), f32(0.50)] {
+		tail := resolve_denoise_sigmas_tail(turbo_8_step_sigmas, target, 8)
+		assert tail.len >= 3, 'expected >= 2 steps for denoise=${target}, got len=${tail.len}'
+		assert tail[0] <= f64(target) + 0.001, 'expected s0 <= ${target}, got ${tail[0]}'
+		assert tail[tail.len - 1] == 0.0, 'expected terminal sigma 0.0, got ${tail[tail.len - 1]}'
+		for i := 0; i < tail.len - 1; i++ {
+			assert tail[i] > tail[i + 1], 'expected strictly decreasing tail at ${i}: ${tail[i]} vs ${tail[i + 1]}'
+		}
+	}
+}

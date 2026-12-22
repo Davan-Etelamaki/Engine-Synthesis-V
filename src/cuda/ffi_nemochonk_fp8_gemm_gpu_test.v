@@ -429,9 +429,7 @@ fn nc_fg_attn_cpu_row_ref(
 }
 
 fn test_nc_fp8_prewarm_and_kv_quant_append_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -647,9 +645,7 @@ fn test_nc_fp8_prewarm_and_kv_quant_append_gpu() {
 }
 
 fn test_nc_fp8_indexer_topk_and_dpos_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -815,9 +811,7 @@ fn test_nc_fp8_indexer_topk_and_dpos_gpu() {
 }
 
 fn test_nc_fp8_sparse_attn_and_dpos_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -1011,9 +1005,7 @@ fn test_nc_fp8_sparse_attn_and_dpos_gpu() {
 }
 
 fn test_nc_gemm_4b6b_prefill_f16_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -1260,9 +1252,7 @@ fn nc_fg_dense_pair_case(
 }
 
 fn test_nc_gemv_dense_pair_f16_gpu() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

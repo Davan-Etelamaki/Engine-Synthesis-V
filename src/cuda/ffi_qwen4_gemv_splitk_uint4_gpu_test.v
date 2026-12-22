@@ -129,9 +129,7 @@ fn wave220a_check_canaries(buf []u16, n int, canary_n int, canary_h u16, label s
 }
 
 fn test_gpu_wave220a_dual_ab_multirow_splitk() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {
@@ -655,9 +653,7 @@ fn w223a_run_case(bpw int, cb int, seed_init u32) {
 }
 
 fn test_gpu_wave223a_gdn_proj_c1_dual_ab_parity_and_graph_replays() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut seed := u32(0x223A0001)
 	for bpw in [3, 4] {
 		for cb in [0, 1, 2] {
@@ -1011,9 +1007,7 @@ fn w233a_run_case(rows int, bpw int, cb int, seed_init u32) {
 }
 
 fn test_gpu_wave233a_uint4_exl3_gemv_had_and_dual_ab() {
-	if !is_cuda_enabled() || device_count() <= 0 {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	mut seed := u32(0x233A0001)
 	for rows in [1, 4, 8] {
 		for bpw in [3, 4] {

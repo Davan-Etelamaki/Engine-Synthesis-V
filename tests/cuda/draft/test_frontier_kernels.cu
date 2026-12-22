@@ -81,23 +81,20 @@ void test_green_ctx(int& fail_count) {
     }
 
     // Exercise both streams with async device ops and synchronize.
-    uint8_t* d_buf = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_buf, 4096));
-    CUDA_CHECK(cudaMemsetAsync(d_buf, 0x5A, 2048, reinterpret_cast<cudaStream_t>(s_dec)));
-    CUDA_CHECK(cudaMemsetAsync(d_buf + 2048, 0xA5, 2048, reinterpret_cast<cudaStream_t>(s_pre)));
+    law33::GuardedBuf<uint8_t> d_buf(4096);
+    d_buf.poison_and_verify();
+    CUDA_CHECK(cudaMemsetAsync(d_buf.ptr(), 0x5A, 2048, reinterpret_cast<cudaStream_t>(s_dec)));
+    CUDA_CHECK(cudaMemsetAsync(d_buf.ptr() + 2048, 0xA5, 2048, reinterpret_cast<cudaStream_t>(s_pre)));
     CUDA_CHECK(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(s_dec)));
     CUDA_CHECK(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(s_pre)));
 
-    std::vector<uint8_t> h_buf(4096, 0);
-    CUDA_CHECK(cudaMemcpy(h_buf.data(), d_buf, 4096, cudaMemcpyDeviceToHost));
-    bool ok = true;
-    for (int i = 0; i < 2048; ++i) {
+    bool ok = d_buf.verify_canaries("es_green_ctx_create_pair");
+    std::vector<uint8_t> h_buf = d_buf.download();
+    for (int i = 0; i < 2048 && ok; ++i) {
         if (h_buf[i] != 0x5A || h_buf[2048 + i] != 0xA5) {
             ok = false;
-            break;
         }
     }
-    CUDA_CHECK(cudaFree(d_buf));
 
     int drc = es_green_ctx_destroy_pair(s_dec, s_pre);
     if (!ok || drc != ES_OK) {
@@ -161,35 +158,28 @@ void test_attn_cluster_decode(int seq_len, int num_q_heads, int num_kv_heads,
         }
     }
 
-    half *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_g = nullptr, *d_out = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_v, h_v.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_out, ref.size() * sizeof(half)));
-    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(half), cudaMemcpyHostToDevice));
-    if (use_gate) {
-        CUDA_CHECK(cudaMalloc(&d_g, h_gate.size() * sizeof(half)));
-        CUDA_CHECK(cudaMemcpy(d_g, h_gate.data(), h_gate.size() * sizeof(half), cudaMemcpyHostToDevice));
-    }
+    law33::GuardedBuf<half> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_out(ref.size());
+    law33::GuardedBuf<half> d_g(use_gate ? h_gate.size() : 1u);
+    d_q.upload(h_q);
+    d_k.upload(h_k);
+    d_v.upload(h_v);
+    if (use_gate) d_g.upload(h_gate);
+    d_out.poison_and_verify();
 
     int rc = es_attn_cluster_decode_f16(
-        d_out, d_q, d_k, d_v, d_g, seq_len, num_q_heads, num_kv_heads, head_dim, scale, nullptr);
+        d_out.ptr(), d_q.ptr(), d_k.ptr(), d_v.ptr(), use_gate ? d_g.ptr() : nullptr,
+        seq_len, num_q_heads, num_kv_heads, head_dim, scale, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<half> h_out(ref.size());
-    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    bool canary_ok = d_out.verify_canaries(name);
+    std::vector<half> h_out = d_out.download();
+    bool finite_ok = true;
+    for (half v : h_out) if (!std::isfinite(f16_to_f32(v))) { finite_ok = false; break; }
     ErrStats err = compute_err_f16(h_out.data(), ref.data(), ref.size());
 
-    CUDA_CHECK(cudaFree(d_q));
-    CUDA_CHECK(cudaFree(d_k));
-    CUDA_CHECK(cudaFree(d_v));
-    CUDA_CHECK(cudaFree(d_out));
-    if (d_g) CUDA_CHECK(cudaFree(d_g));
-
-    if (rc != ES_OK || err.max_abs > 5e-3f || err.rel_l2 > 5e-3f) {
-        std::printf("[FAIL] %s rc=%d max_abs=%.6f rel_l2=%.6f\n", name, rc, err.max_abs, err.rel_l2);
+    if (!canary_ok || !finite_ok || rc != ES_OK || err.max_abs > 5e-3f || err.rel_l2 > 5e-3f) {
+        std::printf("[FAIL] %s rc=%d canary=%d finite=%d max_abs=%.6f rel_l2=%.6f\n",
+                    name, rc, (int)canary_ok, (int)finite_ok, err.max_abs, err.rel_l2);
         ++fail_count;
     } else {
         std::printf("[PASS] %s max_abs=%.6f rel_l2=%.6f\n", name, err.max_abs, err.rel_l2);
@@ -230,29 +220,24 @@ void test_gr_cluster_norm_down(int rows, int n_streams, int dim, const char* nam
         }
     }
 
-    half *d_s = nullptr, *d_nw = nullptr, *d_dw = nullptr, *d_out = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_s, h_s.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_nw, h_nw.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_dw, h_dw.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_out, ref.size() * sizeof(half)));
-    CUDA_CHECK(cudaMemcpy(d_s, h_s.data(), h_s.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_dw, h_dw.data(), h_dw.size() * sizeof(half), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<half> d_s(h_s.size()), d_nw(h_nw.size()), d_dw(h_dw.size()), d_out(ref.size());
+    d_s.upload(h_s);
+    d_nw.upload(h_nw);
+    d_dw.upload(h_dw);
+    d_out.poison_and_verify();
 
-    int rc = es_gr_cluster_norm_down_f16(d_out, d_s, d_nw, d_dw, rows, n_streams, dim, eps, nullptr);
+    int rc = es_gr_cluster_norm_down_f16(d_out.ptr(), d_s.ptr(), d_nw.ptr(), d_dw.ptr(), rows, n_streams, dim, eps, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<half> h_out(ref.size());
-    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    bool canary_ok = d_out.verify_canaries(name);
+    std::vector<half> h_out = d_out.download();
+    bool finite_ok = true;
+    for (half v : h_out) if (!std::isfinite(f16_to_f32(v))) { finite_ok = false; break; }
     ErrStats err = compute_err_f16(h_out.data(), ref.data(), ref.size());
 
-    CUDA_CHECK(cudaFree(d_s));
-    CUDA_CHECK(cudaFree(d_nw));
-    CUDA_CHECK(cudaFree(d_dw));
-    CUDA_CHECK(cudaFree(d_out));
-
-    if (rc != ES_OK || err.max_abs > 1e-2f || err.rel_l2 > 5e-3f) {
-        std::printf("[FAIL] %s rc=%d max_abs=%.6f rel_l2=%.6f\n", name, rc, err.max_abs, err.rel_l2);
+    if (!canary_ok || !finite_ok || rc != ES_OK || err.max_abs > 1e-2f || err.rel_l2 > 5e-3f) {
+        std::printf("[FAIL] %s rc=%d canary=%d finite=%d max_abs=%.6f rel_l2=%.6f\n",
+                    name, rc, (int)canary_ok, (int)finite_ok, err.max_abs, err.rel_l2);
         ++fail_count;
     } else {
         std::printf("[PASS] %s max_abs=%.6f rel_l2=%.6f\n", name, err.max_abs, err.rel_l2);
@@ -278,26 +263,23 @@ void test_moe_expdec_smem(int rows, int in_dim, int out_dim, const char* name, i
         }
     }
 
-    half *d_x = nullptr, *d_w = nullptr, *d_out = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_out, ref.size() * sizeof(half)));
-    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(half), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<half> d_x(h_x.size()), d_w(h_w.size()), d_out(ref.size());
+    d_x.upload(h_x);
+    d_w.upload(h_w);
+    d_out.poison_and_verify();
 
-    int rc = es_moe_expdec_smem_f16(d_out, d_x, d_w, rows, in_dim, out_dim, nullptr);
+    int rc = es_moe_expdec_smem_f16(d_out.ptr(), d_x.ptr(), d_w.ptr(), rows, in_dim, out_dim, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<half> h_out(ref.size());
-    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    bool canary_ok = d_out.verify_canaries(name);
+    std::vector<half> h_out = d_out.download();
+    bool finite_ok = true;
+    for (half v : h_out) if (!std::isfinite(f16_to_f32(v))) { finite_ok = false; break; }
     ErrStats err = compute_err_f16(h_out.data(), ref.data(), ref.size());
 
-    CUDA_CHECK(cudaFree(d_x));
-    CUDA_CHECK(cudaFree(d_w));
-    CUDA_CHECK(cudaFree(d_out));
-
-    if (rc != ES_OK || err.max_abs > 1e-2f || err.rel_l2 > 5e-3f) {
-        std::printf("[FAIL] %s rc=%d max_abs=%.6f rel_l2=%.6f\n", name, rc, err.max_abs, err.rel_l2);
+    if (!canary_ok || !finite_ok || rc != ES_OK || err.max_abs > 1e-2f || err.rel_l2 > 5e-3f) {
+        std::printf("[FAIL] %s rc=%d canary=%d finite=%d max_abs=%.6f rel_l2=%.6f\n",
+                    name, rc, (int)canary_ok, (int)finite_ok, err.max_abs, err.rel_l2);
         ++fail_count;
     } else {
         std::printf("[PASS] %s max_abs=%.6f rel_l2=%.6f\n", name, err.max_abs, err.rel_l2);
@@ -362,33 +344,29 @@ void test_moe_share_redirect(int& fail_count) {
         }
     }
 
-    int* d_ids = nullptr;
-    float* d_w = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
-    CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<int> d_ids(h_ids.size());
+    law33::GuardedBuf<float> d_w(h_w.size());
+    d_ids.upload(h_ids);
+    d_w.upload(h_w);
 
     // Batch < 17 must be a no-op.
-    int rc_small = es_moe_share_redirect_ids(d_ids, d_w, 16, top_k, num_experts, min_ratio, nullptr);
+    int rc_small = es_moe_share_redirect_ids(d_ids.ptr(), d_w.ptr(), 16, top_k, num_experts, min_ratio, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<int> after_small(h_ids.size());
-    CUDA_CHECK(cudaMemcpy(after_small.data(), d_ids, h_ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    bool canary_ok = d_ids.verify_canaries("moe_share_redirect_small") && d_w.verify_canaries("moe_share_redirect_small");
+    std::vector<int> after_small = d_ids.download();
     bool small_noop = (after_small == h_ids);
 
-    int rc_big = es_moe_share_redirect_ids(d_ids, d_w, batch_size, top_k, num_experts, min_ratio, nullptr);
+    int rc_big = es_moe_share_redirect_ids(d_ids.ptr(), d_w.ptr(), batch_size, top_k, num_experts, min_ratio, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<int> after_big(h_ids.size());
-    CUDA_CHECK(cudaMemcpy(after_big.data(), d_ids, h_ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    canary_ok = canary_ok && d_ids.verify_canaries("moe_share_redirect_big") && d_w.verify_canaries("moe_share_redirect_big");
+    std::vector<int> after_big = d_ids.download();
 
     std::set<int> uniq_after(after_big.begin(), after_big.end());
-    CUDA_CHECK(cudaFree(d_ids));
-    CUDA_CHECK(cudaFree(d_w));
 
-    if (rc_small != ES_OK || rc_big != ES_OK || !small_noop || after_big != ref_ids ||
+    if (!canary_ok || rc_small != ES_OK || rc_big != ES_OK || !small_noop || after_big != ref_ids ||
         uniq_after.size() >= uniq_before.size()) {
-        std::printf("[FAIL] es_moe_share_redirect_ids rc=%d/%d noop=%d match=%d uniq=%zu->%zu\n",
-                    rc_small, rc_big, (int)small_noop, (int)(after_big == ref_ids),
+        std::printf("[FAIL] es_moe_share_redirect_ids rc=%d/%d canary=%d noop=%d match=%d uniq=%zu->%zu\n",
+                    rc_small, rc_big, (int)canary_ok, (int)small_noop, (int)(after_big == ref_ids),
                     uniq_before.size(), uniq_after.size());
         ++fail_count;
     } else {
@@ -427,32 +405,26 @@ void test_gemm_fp8_rowscaled(int rows, int in_dim, int out_dim, int& fail_count)
         }
     }
 
-    half *d_x = nullptr, *d_out = nullptr;
-    uint8_t* d_w = nullptr;
-    float* d_scales = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
-    CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * sizeof(uint8_t)));
-    CUDA_CHECK(cudaMalloc(&d_scales, h_scales.size() * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_out, ref.size() * sizeof(half)));
-    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_scales, h_scales.data(), h_scales.size() * sizeof(float), cudaMemcpyHostToDevice));
+    law33::GuardedBuf<half> d_x(h_x.size()), d_out(ref.size());
+    law33::GuardedBuf<uint8_t> d_w(h_w.size());
+    law33::GuardedBuf<float> d_scales(h_scales.size());
+    d_x.upload(h_x);
+    d_w.upload(h_w);
+    d_scales.upload(h_scales);
+    d_out.poison_and_verify();
 
-    int rc = es_gemm_fp8_rowscaled_f16(d_out, d_x, d_w, d_scales, rows, in_dim, out_dim, nullptr);
+    int rc = es_gemm_fp8_rowscaled_f16(d_out.ptr(), d_x.ptr(), d_w.ptr(), d_scales.ptr(), rows, in_dim, out_dim, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<half> h_out(ref.size());
-    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    bool canary_ok = d_out.verify_canaries("es_gemm_fp8_rowscaled_f16");
+    std::vector<half> h_out = d_out.download();
+    bool finite_ok = true;
+    for (half v : h_out) if (!std::isfinite(f16_to_f32(v))) { finite_ok = false; break; }
     ErrStats err = compute_err_f16(h_out.data(), ref.data(), ref.size());
 
-    CUDA_CHECK(cudaFree(d_x));
-    CUDA_CHECK(cudaFree(d_w));
-    CUDA_CHECK(cudaFree(d_scales));
-    CUDA_CHECK(cudaFree(d_out));
-
-    if (rc != ES_OK || err.max_abs > 5e-2f || err.rel_l2 > 5e-3f) {
-        std::printf("[FAIL] es_gemm_fp8_rowscaled_f16 rc=%d max_abs=%.6f rel_l2=%.6f\n",
-                    rc, err.max_abs, err.rel_l2);
+    if (!canary_ok || !finite_ok || rc != ES_OK || err.max_abs > 5e-2f || err.rel_l2 > 5e-3f) {
+        std::printf("[FAIL] es_gemm_fp8_rowscaled_f16 rc=%d canary=%d finite=%d max_abs=%.6f rel_l2=%.6f\n",
+                    rc, (int)canary_ok, (int)finite_ok, err.max_abs, err.rel_l2);
         ++fail_count;
     } else {
         std::printf("[PASS] es_gemm_fp8_rowscaled_f16 max_abs=%.6f rel_l2=%.6f\n",
@@ -461,10 +433,8 @@ void test_gemm_fp8_rowscaled(int rows, int in_dim, int out_dim, int& fail_count)
 }
 
 void test_spec_select_bucket_and_gdn_bg_copy(int& fail_count) {
-    float* d_conf = nullptr;
-    int* d_bucket = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_conf, 8 * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_bucket, sizeof(int)));
+    law33::GuardedBuf<float> d_conf(8);
+    law33::GuardedBuf<int> d_bucket(1);
 
     struct Case {
         float conf[8];
@@ -478,20 +448,20 @@ void test_spec_select_bucket_and_gdn_bg_copy(int& fail_count) {
 
     bool bucket_ok = true;
     for (int i = 0; i < 3; ++i) {
-        CUDA_CHECK(cudaMemcpy(d_conf, cases[i].conf, 8 * sizeof(float), cudaMemcpyHostToDevice));
-        int rc = es_spec_select_bucket_dev(d_bucket, d_conf, 8, 0.7f, nullptr);
+        std::vector<float> h_c(cases[i].conf, cases[i].conf + 8);
+        d_conf.upload(h_c);
+        d_bucket.poison_and_verify(static_cast<uint8_t>(i));
+        int rc = es_spec_select_bucket_dev(d_bucket.ptr(), d_conf.ptr(), 8, 0.7f, nullptr);
         CUDA_CHECK(cudaDeviceSynchronize());
-        int got = -1;
-        CUDA_CHECK(cudaMemcpy(&got, d_bucket, sizeof(int), cudaMemcpyDeviceToHost));
-        if (rc != ES_OK || got != cases[i].expected) {
-            std::printf("[FAIL] es_spec_select_bucket_dev case=%d rc=%d got=%d expected=%d\n",
-                        i, rc, got, cases[i].expected);
+        bool c_ok = d_bucket.verify_canaries("es_spec_select_bucket_dev");
+        int got = d_bucket.download()[0];
+        if (!c_ok || rc != ES_OK || got != cases[i].expected) {
+            std::printf("[FAIL] es_spec_select_bucket_dev case=%d rc=%d canary=%d got=%d expected=%d\n",
+                        i, rc, (int)c_ok, got, cases[i].expected);
             bucket_ok = false;
             ++fail_count;
         }
     }
-    CUDA_CHECK(cudaFree(d_conf));
-    CUDA_CHECK(cudaFree(d_bucket));
     if (bucket_ok) {
         std::printf("[PASS] es_spec_select_bucket_dev {2,4,8}\n");
     }
@@ -501,25 +471,22 @@ void test_spec_select_bucket_and_gdn_bg_copy(int& fail_count) {
     std::vector<uint8_t> h_src(nbytes);
     for (size_t i = 0; i < nbytes; ++i) h_src[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
 
-    uint8_t *d_src = nullptr, *d_dst = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_src, nbytes));
-    CUDA_CHECK(cudaMalloc(&d_dst, nbytes));
-    CUDA_CHECK(cudaMemcpy(d_src, h_src.data(), nbytes, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemset(d_dst, 0, nbytes));
+    law33::GuardedBuf<uint8_t> d_src(nbytes), d_dst(nbytes);
+    d_src.upload(h_src);
+    d_dst.poison_and_verify();
 
     cudaStream_t aux = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&aux, cudaStreamNonBlocking));
-    int rc_cp = es_gdn_fold_bg_copy(d_dst, d_src, (unsigned long long)nbytes, 32, aux);
+    int rc_cp = es_gdn_fold_bg_copy(d_dst.ptr(), d_src.ptr(), (unsigned long long)nbytes, 32, aux);
     CUDA_CHECK(cudaStreamSynchronize(aux));
     CUDA_CHECK(cudaStreamDestroy(aux));
 
-    std::vector<uint8_t> h_dst(nbytes, 0);
-    CUDA_CHECK(cudaMemcpy(h_dst.data(), d_dst, nbytes, cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaFree(d_src));
-    CUDA_CHECK(cudaFree(d_dst));
+    bool cp_canary = d_dst.verify_canaries("es_gdn_fold_bg_copy");
+    std::vector<uint8_t> h_dst = d_dst.download();
 
-    if (rc_cp != ES_OK || h_dst != h_src) {
-        std::printf("[FAIL] es_gdn_fold_bg_copy rc=%d match=%d\n", rc_cp, (int)(h_dst == h_src));
+    if (!cp_canary || rc_cp != ES_OK || h_dst != h_src) {
+        std::printf("[FAIL] es_gdn_fold_bg_copy rc=%d canary=%d match=%d\n",
+                    rc_cp, (int)cp_canary, (int)(h_dst == h_src));
         ++fail_count;
     } else {
         std::printf("[PASS] es_gdn_fold_bg_copy bytes=%zu max_ctas=32\n", nbytes);
@@ -560,43 +527,39 @@ void test_frontier_boundaries_and_sabotage(int& fail_count) {
         fill_rand_f16(h_q, rng, -0.5f, 0.5f);
         fill_rand_f16(h_k, rng, -0.5f, 0.5f);
         fill_rand_f16(h_v, rng, -0.5f, 0.5f);
-        half *d_q, *d_k, *d_v, *d_g, *d_o;
-        CUDA_CHECK(cudaMalloc(&d_q, h_q.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_k, h_k.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_v, h_v.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_g, h_g.size() * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_o, h_q.size() * sizeof(half)));
-        CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_g, h_g.data(), h_g.size() * sizeof(half), cudaMemcpyHostToDevice));
+        law33::GuardedBuf<half> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_g(h_g.size()), d_o(h_q.size());
+        d_q.upload(h_q);
+        d_k.upload(h_k);
+        d_v.upload(h_v);
+        d_g.upload(h_g);
+        d_o.poison_and_verify();
         float sc = 1.0f / std::sqrt((float)hd);
-        bool ok_ac = (es_attn_cluster_decode_f16(d_o, d_q, d_k, d_v, d_g, seq, nh, nkvh, hd, sc, nullptr) == 0);
+        bool ok_ac = (es_attn_cluster_decode_f16(d_o.ptr(), d_q.ptr(), d_k.ptr(), d_v.ptr(), d_g.ptr(), seq, nh, nkvh, hd, sc, nullptr) == 0);
         CUDA_CHECK(cudaDeviceSynchronize());
-        std::vector<half> o0(h_q.size()), o1(h_q.size());
-        CUDA_CHECK(cudaMemcpy(o0.data(), d_o, o0.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        ok_ac &= d_o.verify_canaries("attn_cluster_seq1");
+        std::vector<half> o0 = d_o.download();
         double ac_err = 0.0;
         for (int h = 0; h < nh; ++h) {
             int kh = h / (nh / nkvh);
-            for (int d = 0; d < hd; ++d)
-                ac_err = std::max(ac_err, std::fabs((double)f16_to_f32(o0[h * hd + d]) - 0.5 * (double)f16_to_f32(h_v[kh * hd + d])));
+            for (int d = 0; d < hd; ++d) {
+                float gv = f16_to_f32(o0[h * hd + d]);
+                if (!std::isfinite(gv)) ok_ac = false;
+                ac_err = std::max(ac_err, std::fabs((double)gv - 0.5 * (double)f16_to_f32(h_v[kh * hd + d])));
+            }
         }
         for (auto& x : h_v) x = f32_to_f16(f16_to_f32(x) + 4.0f);
-        CUDA_CHECK(cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(half), cudaMemcpyHostToDevice));
-        ok_ac &= (es_attn_cluster_decode_f16(d_o, d_q, d_k, d_v, d_g, seq, nh, nkvh, hd, sc, nullptr) == 0);
+        d_v.upload(h_v);
+        d_o.poison_and_verify(1);
+        ok_ac &= (es_attn_cluster_decode_f16(d_o.ptr(), d_q.ptr(), d_k.ptr(), d_v.ptr(), d_g.ptr(), seq, nh, nkvh, hd, sc, nullptr) == 0);
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(o1.data(), d_o, o1.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        ok_ac &= d_o.verify_canaries("attn_cluster_seq1_sab");
+        std::vector<half> o1 = d_o.download();
         float ac_sab = 0.0f;
         for (size_t i = 0; i < o0.size(); ++i) ac_sab = std::max(ac_sab, std::fabs(f16_to_f32(o0[i]) - f16_to_f32(o1[i])));
         ok_ac &= (ac_err < 2e-3 && ac_sab > 1.5f);
         std::printf("[%s] es_attn_cluster_decode_f16 seq=1 exact_0.5*V + sab_V (err=%.2e sab=%.2f)\n",
                     ok_ac ? "PASS" : "FAIL", ac_err, ac_sab);
         if (!ok_ac) ++fail_count;
-        cudaFree(d_q);
-        cudaFree(d_k);
-        cudaFree(d_v);
-        cudaFree(d_g);
-        cudaFree(d_o);
     }
 
     // 2. es_gemm_fp8_rowscaled_f16: rows=1 odd out_dim=19 FP64 + 8x row_scale sabotage
@@ -619,7 +582,7 @@ void test_frontier_boundaries_and_sabotage(int& fail_count) {
             for (size_t i = 0; i < n; ++i) {
                 double g = (double)f16_to_f32(got[i]);
                 double d = std::fabs(g - ref[i]);
-                if (std::isnan(g) || std::isinf(g)) mx = 1e30f;
+                if (!std::isfinite(g)) mx = 1e30f;
                 else if ((float)d > mx) mx = (float)d;
                 num += d * d;
                 den += ref[i] * ref[i];
@@ -629,77 +592,69 @@ void test_frontier_boundaries_and_sabotage(int& fail_count) {
             e.rel_l2 = (float)std::sqrt(num / (den + 1e-24));
             return e;
         };
-        half* d_fx;
-        half* d_fo;
-        uint8_t* d_fw;
-        float* d_rsc;
-        CUDA_CHECK(cudaMalloc(&d_fx, in_d * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_fo, out_d * sizeof(half)));
-        CUDA_CHECK(cudaMalloc(&d_fw, h_fw.size()));
-        CUDA_CHECK(cudaMalloc(&d_rsc, out_d * sizeof(float)));
-        CUDA_CHECK(cudaMemcpy(d_fx, h_fx.data(), in_d * sizeof(half), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_fw, h_fw.data(), h_fw.size(), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_rsc, h_rsc.data(), out_d * sizeof(float), cudaMemcpyHostToDevice));
-        bool ok_f8 = (es_gemm_fp8_rowscaled_f16(d_fo, d_fx, d_fw, d_rsc, 1, in_d, out_d, nullptr) == 0);
+        law33::GuardedBuf<half> d_fx(in_d), d_fo(out_d);
+        law33::GuardedBuf<uint8_t> d_fw(h_fw.size());
+        law33::GuardedBuf<float> d_rsc(out_d);
+        d_fx.upload(h_fx);
+        d_fw.upload(h_fw);
+        d_rsc.upload(h_rsc);
+        d_fo.poison_and_verify();
+        bool ok_f8 = (es_gemm_fp8_rowscaled_f16(d_fo.ptr(), d_fx.ptr(), d_fw.ptr(), d_rsc.ptr(), 1, in_d, out_d, nullptr) == 0);
         CUDA_CHECK(cudaDeviceSynchronize());
-        std::vector<half> got_f8(out_d), sab_f8(out_d);
-        CUDA_CHECK(cudaMemcpy(got_f8.data(), d_fo, out_d * sizeof(half), cudaMemcpyDeviceToHost));
+        ok_f8 &= d_fo.verify_canaries("gemm_fp8_oddN19");
+        std::vector<half> got_f8 = d_fo.download();
+        for (half v : got_f8) if (!std::isfinite(f16_to_f32(v))) ok_f8 = false;
         ErrStats ef8 = err_vs_f64(got_f8.data(), ref_fp8.data(), out_d);
         std::fill(h_rsc.begin(), h_rsc.end(), 4.0f);
-        CUDA_CHECK(cudaMemcpy(d_rsc, h_rsc.data(), out_d * sizeof(float), cudaMemcpyHostToDevice));
-        ok_f8 &= (es_gemm_fp8_rowscaled_f16(d_fo, d_fx, d_fw, d_rsc, 1, in_d, out_d, nullptr) == 0);
+        d_rsc.upload(h_rsc);
+        d_fo.poison_and_verify(1);
+        ok_f8 &= (es_gemm_fp8_rowscaled_f16(d_fo.ptr(), d_fx.ptr(), d_fw.ptr(), d_rsc.ptr(), 1, in_d, out_d, nullptr) == 0);
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(sab_f8.data(), d_fo, out_d * sizeof(half), cudaMemcpyDeviceToHost));
+        ok_f8 &= d_fo.verify_canaries("gemm_fp8_oddN19_sab");
+        std::vector<half> sab_f8 = d_fo.download();
         ErrStats ef8_sab = err_vs_f64(sab_f8.data(), ref_fp8.data(), out_d);
         ok_f8 &= (ef8.rel_l2 < 2e-3f && ef8_sab.max_abs > 1.0f);
         std::printf("[%s] es_gemm_fp8_rowscaled_f16 rows=1 oddN=19 sab_scale (rel=%.2e sab=%.2f)\n",
                     ok_f8 ? "PASS" : "FAIL", ef8.rel_l2, ef8_sab.max_abs);
         if (!ok_f8) ++fail_count;
-        cudaFree(d_fx);
-        cudaFree(d_fo);
-        cudaFree(d_fw);
-        cudaFree(d_rsc);
     }
 
     // 4. es_spec_select_bucket_dev: max_draft=4 high- vs low-confidence sabotage
     {
-        int32_t* d_bkt; float* d_conf;
-        CUDA_CHECK(cudaMalloc(&d_bkt, sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_conf, 4 * sizeof(float)));
-        float c_hi[4] = {0.9f, 0.9f, 0.9f, 0.9f};
-        float c_lo[4] = {0.1f, 0.1f, 0.1f, 0.1f};
-        CUDA_CHECK(cudaMemcpy(d_conf, c_hi, sizeof(c_hi), cudaMemcpyHostToDevice));
-        bool ok_sb = (es_spec_select_bucket_dev(d_bkt, d_conf, 4, 0.5f, nullptr) == 0);
+        law33::GuardedBuf<int32_t> d_bkt(1);
+        law33::GuardedBuf<float> d_conf(4);
+        d_conf.upload({0.9f, 0.9f, 0.9f, 0.9f});
+        d_bkt.poison_and_verify();
+        bool ok_sb = (es_spec_select_bucket_dev(d_bkt.ptr(), d_conf.ptr(), 4, 0.5f, nullptr) == 0);
         CUDA_CHECK(cudaDeviceSynchronize());
-        int32_t b_hi = -1, b_lo = -1;
-        CUDA_CHECK(cudaMemcpy(&b_hi, d_bkt, sizeof(int32_t), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(d_conf, c_lo, sizeof(c_lo), cudaMemcpyHostToDevice));
-        ok_sb &= (es_spec_select_bucket_dev(d_bkt, d_conf, 4, 0.5f, nullptr) == 0);
+        ok_sb &= d_bkt.verify_canaries("spec_select_bucket_hi");
+        int32_t b_hi = d_bkt.download()[0];
+        d_conf.upload({0.1f, 0.1f, 0.1f, 0.1f});
+        d_bkt.poison_and_verify(1);
+        ok_sb &= (es_spec_select_bucket_dev(d_bkt.ptr(), d_conf.ptr(), 4, 0.5f, nullptr) == 0);
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(&b_lo, d_bkt, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        ok_sb &= d_bkt.verify_canaries("spec_select_bucket_lo");
+        int32_t b_lo = d_bkt.download()[0];
         ok_sb &= (b_hi > b_lo);
         std::printf("[%s] es_spec_select_bucket_dev max_draft=4 hi=%d>lo=%d\n",
                     ok_sb ? "PASS" : "FAIL", b_hi, b_lo);
         if (!ok_sb) ++fail_count;
-        cudaFree(d_bkt); cudaFree(d_conf);
     }
 
     // 5. es_gdn_fold_bg_copy: odd small byte count 137, max_ctas=2 exact parity
     {
-        std::vector<uint8_t> h_src(137), h_dst(137, 0);
+        std::vector<uint8_t> h_src(137);
         for (size_t i = 0; i < h_src.size(); ++i) h_src[i] = (uint8_t)((i * 37 + 13) & 0xFFu);
-        uint8_t *d_src, *d_dst;
-        CUDA_CHECK(cudaMalloc(&d_src, 137));
-        CUDA_CHECK(cudaMalloc(&d_dst, 137));
-        CUDA_CHECK(cudaMemset(d_dst, 0, 137));
-        CUDA_CHECK(cudaMemcpy(d_src, h_src.data(), 137, cudaMemcpyHostToDevice));
-        bool ok_bg = (es_gdn_fold_bg_copy(d_dst, d_src, 137, 2, nullptr) == 0);
+        law33::GuardedBuf<uint8_t> d_src(137), d_dst(137);
+        d_src.upload(h_src);
+        d_dst.poison_and_verify();
+        bool ok_bg = (es_gdn_fold_bg_copy(d_dst.ptr(), d_src.ptr(), 137, 2, nullptr) == 0);
         CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(h_dst.data(), d_dst, 137, cudaMemcpyDeviceToHost));
+        ok_bg &= d_dst.verify_canaries("gdn_fold_bg_copy_137");
+        std::vector<uint8_t> h_dst = d_dst.download();
         ok_bg &= (h_dst == h_src);
         std::printf("[%s] es_gdn_fold_bg_copy bytes=137 max_ctas=2\n", ok_bg ? "PASS" : "FAIL");
         if (!ok_bg) ++fail_count;
-        cudaFree(d_src); cudaFree(d_dst);
     }
 }
 

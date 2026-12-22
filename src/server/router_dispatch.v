@@ -380,6 +380,9 @@ fn (h &Handler) check_loopback_dns_rebinding(req http.Request, _path string) boo
 }
 
 fn (mut h Handler) handle_route(req http.Request, path string, query map[string]string) http.Response {
+	if req.method == .trace || req.method == .connect {
+		return err_resp(.method_not_allowed, 'Method ${req.method.str()} is not allowed', 'method_not_allowed')
+	}
 	match path {
 		'/ping' {
 			return h.handle_ping(req)
@@ -391,6 +394,9 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			return h.handle_consensus_select(req)
 		}
 		'/health' {
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET or HEAD required on /health', 'method_not_allowed')
+			}
 			if (h.active_api_key().len > 0 && !h.has_valid_api_key(req))
 				|| (h.scoped_auth.is_configured() && !h.has_valid_scoped_or_master_key(req, '/health')) {
 				return json_resp(.ok, '{"status":"ok"}')
@@ -440,10 +446,16 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 			return h.handle_ollama_show(req)
 		}
 		'/v1/model' {
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET or HEAD required on /v1/model', 'method_not_allowed')
+			}
 			cfg := h.cfg_store.snapshot()
 			return json_resp(.ok, '{"id":${jstr(cfg.served_name)},"object":"model","owned_by":"engine-synthesis","parameters":{"max_seq_len":${cfg.max_seq_len},"max_batch_size":${cfg.max_batch_size},"vram_reserve_gib":${cfg.vram_reserve_gib:.2f},"cache_mode":${jstr(h.opts.cache_mode)},"page_size":${cfg.page_size},"chunk_size":${cfg.chunk_size},"draft_tokens":${cfg.draft_tokens},"hybrid_tokens":${cfg.hybrid_tokens},"loop_passes":${cfg.loop_passes},"sealkv_enabled":${cfg.sealkv_enabled},"xpool_reclaim":${cfg.xpool_reclaim},"cow_snapshots":${cfg.cow_snapshots},"gdn_staged":${cfg.gdn_staged}}}')
 		}
 		'/v1/models' {
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET or HEAD required on /v1/models', 'method_not_allowed')
+			}
 			cfg := h.cfg_store.snapshot()
 			created := time.now().unix()
 			has_vision := h.opts.model != unsafe { nil } && h.opts.model.has_vision_encoder()
@@ -604,6 +616,9 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 				}
 				return json_resp(.ok, '{"ok":true,"epoch":${ep}}')
 			}
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET, HEAD, or POST required on ${path}', 'method_not_allowed')
+			}
 			cfg := h.cfg_store.snapshot()
 			return json_resp(.ok, cfg.knobs_json(true))
 		}
@@ -733,6 +748,9 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 					}
 				})
 				return json_resp(.ok, '{"ok":true,"loop_passes":${next_cfg.loop_passes},"epoch":${ep}}')
+			}
+			if req.method != .get && req.method != .head {
+				return err_resp(.method_not_allowed, 'GET, HEAD, or POST required on ${path}', 'method_not_allowed')
 			}
 			return json_resp(.ok, '{"loop_passes":${h.cfg_store.snapshot().loop_passes}}')
 		}

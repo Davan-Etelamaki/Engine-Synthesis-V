@@ -1096,7 +1096,7 @@ void test_aqua_kv_all_6(int& fails) {
         ErrStats ed = compute_err_f16(r2.data(), r1f.data(), total);
         q2_err = std::max(q2_err, eq.rel_l2);
         dq2_err = std::max(dq2_err, ed.max_abs);
-        if (has_nonfinite_f16(r1) || eq.rel_l2 > 0.65f) q2_ok = false;
+        if (has_nonfinite_f16(r1) || eq.rel_l2 > 0.42f) q2_ok = false;
         if (has_nonfinite_f16(r2) || ed.max_abs != 0.0f) dq2_ok = false;
 
         // Verify fused_predict_dequant matches (predict_a + dequant_residual)

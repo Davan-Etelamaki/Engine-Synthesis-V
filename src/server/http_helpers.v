@@ -885,7 +885,10 @@ fn (mut h Handler) check_auth(req http.Request, path string) bool {
 	if norm_path == '/metrics' && h.token_store.metrics_token_hash.len > 0 {
 		return h.token_store.verify_metrics_token(extract_presented_api_key(req))
 	}
-	if expected.len == 0 || (req.method == .get && (norm_path == '/health' || norm_path == '/ready')) {
+	if expected.len == 0
+		|| ((req.method == .get || req.method == .head)
+		&& (norm_path == '/health' || norm_path == '/ping' || norm_path == '/ready'
+		|| norm_path == '/health/ready')) {
 		return true
 	}
 	// Static console assets are unauthenticated; all data/config endpoints stay guarded.

@@ -154,10 +154,11 @@ fn test_qwen_bpe_single_digit_regression() {
 
 fn test_tekken_live_differential_against_python_reference() {
 	live_tekken_path := os.getenv('ES_TEST_TEKKEN_JSON')
-	if live_tekken_path.len == 0 || !os.exists(live_tekken_path) {
-		eprintln('SKIP: ES_TEST_TEKKEN_JSON unset or not present')
+	if live_tekken_path.len == 0 {
+		// Optional live-fixture differential test: only runs when ES_TEST_TEKKEN_JSON is set.
 		return
 	}
+	assert os.is_file(live_tekken_path), 'ES_TEST_TEKKEN_JSON does not point to an existing file: ${live_tekken_path}'
 	t0 := time.now()
 	mut bpe := load_tekken_as_bpe(live_tekken_path) or {
 		assert false, 'load_tekken_as_bpe failed: ${err}'

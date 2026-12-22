@@ -50,9 +50,7 @@ fn w206a_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave206a_gr_mix_int4_r1_dp4a_up_and_inj_offload() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -437,9 +435,7 @@ fn w207a_rel_l2_f32(a []f32, b []f32, n int) f64 {
 }
 
 fn test_wave207a_gr_mix_int4_decode_c1_parity_and_graph_replays() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)
@@ -730,9 +726,7 @@ fn w209b_f16_to_f32(h u16) f32 {
 }
 
 fn test_wave209b_gr_mix_int4_fused_p25_zero_barrier3() {
-	if !is_cuda_enabled() {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := stream_create_non_blocking()
 	defer {
 		stream_destroy(stream)

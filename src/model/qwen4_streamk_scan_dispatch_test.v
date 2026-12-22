@@ -16,6 +16,15 @@ fn test_streamk_scan_dispatch_unarmed_noops() {
 		assert dispatch_ranked_scan_kdtree(RankedScanKdTreeArgs{ mode: mode }, s) == 0
 	}
 
-	m := Qwen4ExpModel{}
+	mut m := Qwen4ExpModel{}
+	m.cfg.kv_codec = 'streamk_lora_wht'
+	m.cfg.lora_spec = 'test_lora'
 	m.streamk_scan_step_dispatch(1, 1, false, true)
+	assert m.cfg.kv_codec == 'streamk_lora_wht'
+	assert m.cfg.lora_spec == 'test_lora'
+	assert m.act.normed == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
+	m.streamk_scan_step_dispatch(0, 1, false, false)
+	assert m.act.normed == unsafe { nil }
+	assert m.streams.compute == unsafe { nil }
 }
