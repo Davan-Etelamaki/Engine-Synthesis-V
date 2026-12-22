@@ -655,7 +655,7 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 	sb.write_string('"stream":true,')
 	sb.write_string('"reasoning_effort":${jstr(eff)},')
 	sb.write_string('"tool_choice":"auto",')
-	sb.write_string('"parallel_tool_calls":false,')
+	sb.write_string('"parallel_tool_calls":true,')
 	sb.write_string('"tools":${tools_json},')
 	sb.write_string('"messages":[${msgs.join(',')}]')
 	sb.write_u8(`}`)
@@ -1192,6 +1192,8 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	entry_epoch := get_image_interrupt_epoch()
 	total_deadline_ns := time.sys_mono_now() + image_agent_total_deadline_ms * 1_000_000
 	mut turns_run := 0
+	mut last_turn_setup_only := false
+	mut setup_nudge_sent := false
 
 	for turn := 1; max_turns <= 0 || turn <= max_turns; turn++ {
 		if is_tcp_peer_closed(conn) || get_image_interrupt_epoch() != entry_epoch {
@@ -1243,6 +1245,14 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			return
 		}
 		if turn_res.tool_calls.len == 0 {
+			if last_turn_setup_only && !setup_nudge_sent && (max_turns <= 0 || turn < max_turns) {
+				setup_nudge_sent = true
+				last_turn_setup_only = false
+				append_agent_user_message(mut sess.messages, 'You staged a mask/preview/setup action but have not executed or inspected an edit yet. Continue now with the requested edit tool (e.g. run_diffusion_edit or run_deterministic_ops), or state clearly if the user only asked for setup.',
+					[]ImageAgentAttachment{})
+				sess.mu.unlock()
+				continue
+			}
 			sess.status = 'completed'
 			staged_cnt := sess.staged.len
 			sess.mu.unlock()
@@ -1253,7 +1263,11 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		mut batch_visuals := []ImageAgentAttachment{}
 		mut batch_lead_override := ''
 		mut turn_called_inspect := false
+		mut all_setup_only := true
 		for tc_idx, tc in turn_res.tool_calls {
+			if !is_setup_only_agent_tool(tc.name) {
+				all_setup_only = false
+			}
 			if is_tcp_peer_closed(conn) || get_image_interrupt_epoch() != entry_epoch {
 				sess.mu.@lock()
 				sess.status = 'cancelled'
@@ -1347,6 +1361,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			}
 			sess.mu.unlock()
 		}
+		last_turn_setup_only = all_setup_only
 		if batch_visuals.len > 0 {
 			// Append visual preview only AFTER all role:"tool" replies for this turn so
 			// OpenAI tool_calls -> tool pairing remains strictly valid.
@@ -1377,6 +1392,10 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	staged_cnt := sess.staged.len
 	sess.mu.unlock()
 	_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"max_turns","turns_used":${turns_run},"staged_count":${staged_cnt}}')
+}
+
+fn is_setup_only_agent_tool(name string) bool {
+	return name in ['run_selection_mask', 'run_preprocessor_preview', 'control_studio']
 }
 
 fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {

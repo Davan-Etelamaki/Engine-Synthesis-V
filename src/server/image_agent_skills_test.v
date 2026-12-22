@@ -6,6 +6,8 @@
 module server
 
 import config
+import diffusion
+import encoding.base64
 import json2
 import kv
 import net.http
@@ -284,6 +286,7 @@ fn test_agent_skills_tools_via_executor() {
 	rs_miss := execute_agent_tool_call_with_ctx(mut sess, 'read_skill', '{"id":"does_not_exist"}',
 		epoch, 'req-rs-miss', mut nil_ctx)
 	assert !rs_miss.ok && rs_miss.error_code == 'skill_not_found'
+		&& rs_miss.result_json.contains('"available_ids"')
 
 	// 3a. save_skill scope="session" emits ui_action_json and does NOT write to server file.
 	ss_sess := execute_agent_tool_call_with_ctx(mut sess, 'save_skill',
@@ -356,4 +359,56 @@ fn test_parse_agent_chat_history_coalesces_consecutive_roles() {
 	assert msgs[1].content == 'old user\n\nnew user'
 	assert msgs[1].images.len == 1
 	assert msgs[1].images[0].b64 == 'iVBORw0KGgo='
+}
+
+fn test_setup_only_agent_tools_emit_next_step() {
+	assert is_setup_only_agent_tool('run_selection_mask')
+	assert is_setup_only_agent_tool('run_preprocessor_preview')
+	assert is_setup_only_agent_tool('control_studio')
+	assert !is_setup_only_agent_tool('run_diffusion_edit')
+	assert !is_setup_only_agent_tool('run_deterministic_ops')
+	assert !is_setup_only_agent_tool('inspect_result')
+
+	mut rgba := []u8{len: 64 * 64 * 4, init: u8(255)}
+	enc_png := diffusion.encode_image(rgba, 64, 64, 4, .png, 90, 0) or { panic(err) }
+	mut sess := &ImageAgentSession{
+		session_id:  'setup-next-step'
+		base_image_b64: base64.encode(enc_png.data)
+		base_rgba:   rgba
+		base_width:  64
+		base_height: 64
+	}
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	cs_set := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
+		'{"action":"set_params","params":{"steps":12}}', epoch, 'req-cs-set', mut nil_ctx)
+	assert cs_set.ok && cs_set.result_json.contains('"next_step"')
+	cs_other := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
+		'{"action":"flatten"}', epoch, 'req-cs-oth', mut nil_ctx)
+	assert cs_other.ok && !cs_other.result_json.contains('"next_step"')
+
+	sel := execute_agent_tool_call_with_ctx(mut sess, 'run_selection_mask',
+		'{"ops":[{"op":"sel.shape","shape":"rect","x":0.1,"y":0.1,"w":0.5,"h":0.5}]}', epoch,
+		'req-sel-ns', mut nil_ctx)
+	assert sel.ok && sel.result_json.contains('"next_step"')
+
+	mut st := unsafe { global_image_state }
+	st.mu.@lock()
+	old_eng := st.engine
+	old_enabled := st.enabled
+	st.mu.unlock()
+	mut eng := diffusion.new_diffusion_engine(diffusion.DiffusionEngineConfig{})
+	configure_image_engine(mut eng)
+	defer {
+		mut sr := unsafe { global_image_state }
+		sr.mu.@lock()
+		sr.engine = old_eng
+		sr.enabled = old_enabled
+		sr.mu.unlock()
+	}
+	pre := execute_agent_tool_call_with_ctx(mut sess, 'run_preprocessor_preview',
+		'{"preprocessor":"canny","low_thresh":0.1,"high_thresh":0.3}', epoch, 'req-pre-ns', mut
+		nil_ctx)
+	assert pre.ok && pre.result_json.contains('"next_step"')
 }

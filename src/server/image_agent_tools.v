@@ -492,10 +492,11 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 				}
 			}
 			ui_payload := '{"action":${jstr(action)},"params":${params_json}}'
+			next_kv := if action in ['set_controlnet', 'set_params', 'set_prompt'] { ',"next_step":"UI updated; continue if pixel/diffusion edits remain."' } else { '' }
 			return ImageAgentToolOutcome{
 				ok:             true
 				ui_action_json: ui_payload
-				result_json:    '{"ok":true,"action":${jstr(action)},"emitted":true}'
+				result_json:    '{"ok":true,"action":${jstr(action)},"emitted":true${next_kv}}'
 				summary:        'Emitted studio UI action ${action}'
 			}
 		}
@@ -840,7 +841,7 @@ fn exec_agent_deterministic_ops(mut s ImageAgentSession, args_map map[string]jso
 		return ImageAgentToolOutcome{
 			ok:           true
 			staged_layer: staged
-			result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"kind":"mask","selection_active":${res.selection_active},"selection_coverage":${res.selection_coverage:.6f},"applied_count":${res.applied_count}}'
+			result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"kind":"mask","selection_active":${res.selection_active},"selection_coverage":${res.selection_coverage:.6f},"applied_count":${res.applied_count},"next_step":"Selection mask staged; now apply the edit (e.g. run_diffusion_edit) unless only a mask was requested."}'
 			summary:      'Staged mask ${staged.layer_id} (${res.applied_count} ops)'
 		}
 	}
@@ -1021,7 +1022,7 @@ fn exec_agent_preprocessor_preview(mut s ImageAgentSession, args_map map[string]
 	return ImageAgentToolOutcome{
 		ok:           true
 		staged_layer: staged
-		result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"kind":"preview","preprocessor":${jstr(pre_str)},"width":${staged.width},"height":${staged.height}}'
+		result_json:  '{"ok":true,"staged_layer_id":${jstr(staged.layer_id)},"kind":"preview","preprocessor":${jstr(pre_str)},"width":${staged.width},"height":${staged.height},"next_step":"Preview staged; continue with the requested edit unless only a preview was requested."}'
 		summary:      'Staged ${pre_str} preview ${staged.layer_id}'
 	}
 }

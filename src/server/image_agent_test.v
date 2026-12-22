@@ -258,7 +258,7 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 	first_body := if bodies.len > 0 { bodies[0] } else { '' }
 	assert first_body.contains('"reasoning_effort":"high"')
 	assert !first_body.contains('"reasoning_effort":"none"')
-	assert first_body.contains('"parallel_tool_calls":false')
+	assert first_body.contains('"parallel_tool_calls":true')
 	assert first_body.contains('"type":"image_url"')
 	assert first_body.contains('data:image/png;base64,')
 

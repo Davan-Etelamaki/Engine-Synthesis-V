@@ -605,10 +605,14 @@ fn exec_agent_skill_tool(mut s ImageAgentSession, tool_name string, args_map map
 					}
 				}
 			}
+			mut avail := []string{cap: all.len}
+			for sk in all {
+				avail << jstr(sk.id)
+			}
 			return ImageAgentToolOutcome{
 				ok:          false
 				error_code:  'skill_not_found'
-				result_json: '{"ok":false,"error_code":"skill_not_found","id":${jstr(id)}}'
+				result_json: '{"ok":false,"error_code":"skill_not_found","id":${jstr(id)},"available_ids":[${avail.join(',')}]}'
 				summary:     'Skill not found: ${id}'
 			}
 		}
