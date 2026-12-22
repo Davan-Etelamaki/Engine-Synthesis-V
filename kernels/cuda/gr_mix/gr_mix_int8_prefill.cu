@@ -336,35 +336,38 @@ es_status_t gr_launch_int8_prefill_or_fallback(
         size_t t_f16_bytes = gr_align256((size_t)rows * (size_t)lowrank * sizeof(half));
         size_t need_bytes = norm_f16_bytes + norm_i8_bytes + norm_sc_bytes + t_f16_bytes;
 
-        GrWorkspace& ws = gr_workspace(cu_stream);
-        std::lock_guard<std::mutex> lock(ws.mu);
-        void* base_ws = gr_ensure_workspace_locked(ws, need_bytes, cu_stream);
-        if (base_ws) {
-            uint8_t* ptr = reinterpret_cast<uint8_t*>(base_ws);
-            half* norm_s_f16 = reinterpret_cast<half*>(ptr); ptr += norm_f16_bytes;
-            int8_t* norm_s_i8 = reinterpret_cast<int8_t*>(ptr); ptr += norm_i8_bytes;
-            half* norm_s_sc = reinterpret_cast<half*>(ptr); ptr += norm_sc_bytes;
-            half* t_f16 = reinterpret_cast<half*>(ptr);
+        GrWorkspace* ws_ptr = gr_workspace(cu_stream);
+        if (ws_ptr) {
+            GrWorkspace& ws = *ws_ptr;
+            std::lock_guard<std::mutex> lock(ws.mu);
+            void* base_ws = gr_ensure_workspace_locked(ws, need_bytes, cu_stream);
+            if (base_ws) {
+                uint8_t* ptr = reinterpret_cast<uint8_t*>(base_ws);
+                half* norm_s_f16 = reinterpret_cast<half*>(ptr); ptr += norm_f16_bytes;
+                int8_t* norm_s_i8 = reinterpret_cast<int8_t*>(ptr); ptr += norm_i8_bytes;
+                half* norm_s_sc = reinterpret_cast<half*>(ptr); ptr += norm_sc_bytes;
+                half* t_f16 = reinterpret_cast<half*>(ptr);
 
-            size_t norm_smem = (size_t)(hc_mult + 32) * sizeof(float);
-            gr_norm_quant_int8_kernel<<<(unsigned)rows, 128, norm_smem, cu_stream>>>(
-                streams_f32, (const half*)hc_norm_w,
-                norm_s_f16, norm_s_i8, norm_s_sc,
-                hidden_dim, hc_mult, rms_eps, k_pad, num_groups);
-            if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+                size_t norm_smem = (size_t)(hc_mult + 32) * sizeof(float);
+                gr_norm_quant_int8_kernel<<<(unsigned)rows, 128, norm_smem, cu_stream>>>(
+                    streams_f32, (const half*)hc_norm_w,
+                    norm_s_f16, norm_s_i8, norm_s_sc,
+                    hidden_dim, hc_mult, rms_eps, k_pad, num_groups);
+                if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
 
-            dim3 down_grid((unsigned)((total_m + 3) / 4), (unsigned)rows, 1);
-            gr_mix_down_int8_general_kernel<<<down_grid, 128, 0, cu_stream>>>(
-                norm_s_i8, norm_s_sc,
-                down_i8, (const half*)down_sc,
-                inject_i8, (const half*)inject_sc,
-                post_out, t_f16, (float*)dots_f32,
-                k_i32, k_pad, num_groups, hc_mult, lowrank, total_m, 1.0f / (float)hc_mult);
-            if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
+                dim3 down_grid((unsigned)((total_m + 3) / 4), (unsigned)rows, 1);
+                gr_mix_down_int8_general_kernel<<<down_grid, 128, 0, cu_stream>>>(
+                    norm_s_i8, norm_s_sc,
+                    down_i8, (const half*)down_sc,
+                    inject_i8, (const half*)inject_sc,
+                    post_out, t_f16, (float*)dots_f32,
+                    k_i32, k_pad, num_groups, hc_mult, lowrank, total_m, 1.0f / (float)hc_mult);
+                if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
 
-            return gr_launch_int8_up_general(
-                up_i8, up_sc, t_f16, norm_s_f16, (half*)mixed_f16,
-                rows, hidden_dim, hc_mult, lowrank, cu_stream);
+                return gr_launch_int8_up_general(
+                    up_i8, up_sc, t_f16, norm_s_f16, (half*)mixed_f16,
+                    rows, hidden_dim, hc_mult, lowrank, cu_stream);
+            }
         }
     }
 

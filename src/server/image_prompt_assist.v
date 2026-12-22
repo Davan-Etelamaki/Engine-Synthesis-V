@@ -424,54 +424,91 @@ fn prompt_assist_clamp_unit(v f64) f64 {
 	return v
 }
 
-// extract_json_string_field salvages a JSON string value for `key` from a slightly
+// extract_json_string_field salvages a top-level JSON string value for `key` from a slightly
 // truncated JSON object (e.g. when an upstream model hit max_tokens mid-response).
+// Depth-aware scanning skips nested objects/arrays and string contents to prevent decoy matches.
 fn extract_json_string_field(raw string, key string) ?string {
 	needle := '"${key}"'
-	key_pos := raw.index(needle) or { return none }
-	mut i := key_pos + needle.len
-	for i < raw.len && raw[i] in [` `, `\t`, `\r`, `\n`] {
-		i++
-	}
-	if i >= raw.len || raw[i] != `:` {
-		return none
-	}
-	i++
-	for i < raw.len && raw[i] in [` `, `\t`, `\r`, `\n`] {
-		i++
-	}
-	if i >= raw.len || raw[i] != `"` {
-		return none
-	}
-	i++
-	mut sb := strings.new_builder(128)
+	mut i := 0
+	mut depth := 0
+	mut in_str := false
 	for i < raw.len {
 		ch := raw[i]
-		if ch == `\\` && i + 1 < raw.len {
-			nx := raw[i + 1]
-			match nx {
-				`"` { sb.write_u8(`"`) }
-				`\\` { sb.write_u8(`\\`) }
-				`/` { sb.write_u8(`/`) }
-				`n` { sb.write_u8(`\n`) }
-				`r` { sb.write_u8(`\r`) }
-				`t` { sb.write_u8(`\t`) }
-				else { sb.write_u8(nx) }
+		if in_str {
+			if ch == `\\` && i + 1 < raw.len {
+				i += 2
+				continue
 			}
-			i += 2
+			if ch == `"` {
+				in_str = false
+			}
+			i++
+			continue
+		}
+		if ch == `{` || ch == `[` {
+			depth++
+			i++
+			continue
+		}
+		if ch == `}` || ch == `]` {
+			if depth > 0 {
+				depth--
+			}
+			i++
 			continue
 		}
 		if ch == `"` {
-			break
+			if depth == 1 && raw[i..].starts_with(needle) {
+				mut j := i + needle.len
+				for j < raw.len && raw[j] in [` `, `\t`, `\r`, `\n`] {
+					j++
+				}
+				if j < raw.len && raw[j] == `:` {
+					j++
+					for j < raw.len && raw[j] in [` `, `\t`, `\r`, `\n`] {
+						j++
+					}
+					if j >= raw.len || raw[j] != `"` {
+						return none
+					}
+					j++
+					mut sb := strings.new_builder(128)
+					for j < raw.len {
+						c := raw[j]
+						if c == `\\` && j + 1 < raw.len {
+							nx := raw[j + 1]
+							match nx {
+								`"` { sb.write_u8(`"`) }
+								`\\` { sb.write_u8(`\\`) }
+								`/` { sb.write_u8(`/`) }
+								`n` { sb.write_u8(`\n`) }
+								`r` { sb.write_u8(`\r`) }
+								`t` { sb.write_u8(`\t`) }
+								else { sb.write_u8(nx) }
+							}
+							j += 2
+							continue
+						}
+						if c == `"` {
+							break
+						}
+						sb.write_u8(c)
+						j++
+					}
+					val := sb.str().trim_space()
+					if val.len == 0 {
+						return none
+					}
+					return val
+				}
+			}
+			in_str = true
+			i++
+			continue
 		}
-		sb.write_u8(ch)
 		i++
 	}
-	val := sb.str().trim_space()
-	if val.len == 0 {
-		return none
-	}
-	return val
+	return none
 }
 
 fn format_prompt_assist_response_typed(action string, raw_content string, fallback_prompt string, fallback_neg string, ctx PromptAssistModelContext, rev PromptAssistReviewCtx) (bool, string) {

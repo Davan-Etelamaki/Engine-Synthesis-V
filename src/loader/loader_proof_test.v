@@ -621,3 +621,174 @@ fn test_parse_and_load_trellis_v4_manifest_real_fields() {
 		assert false, 'load_model_manifest must reject overlay base_crc32 mismatch'
 	}
 }
+
+fn test_bf16_bits_to_f16_bits_subnormal_rne() {
+	// Exact 2^-25 (exp=102, mant=0): tie rounds to even (0x0000).
+	assert bf16_bits_to_f16_bits(u16(0x3300)) == u16(0x0000)
+	// Strictly inside (2^-25, 2^-24): smallest BF16 above 2^-25 rounds up to 0x0001 (2^-24).
+	assert bf16_bits_to_f16_bits(u16(0x3301)) == u16(0x0001)
+	assert bf16_bits_to_f16_bits(u16(0x337F)) == u16(0x0001)
+	// Negative counterparts preserve sign bit.
+	assert bf16_bits_to_f16_bits(u16(0xB300)) == u16(0x8000)
+	assert bf16_bits_to_f16_bits(u16(0xB301)) == u16(0x8001)
+	// Exact smallest F16 subnormal 2^-24 (exp=103, mant=0) stays 0x0001.
+	assert bf16_bits_to_f16_bits(u16(0x3380)) == u16(0x0001)
+	// Subnormal 2^-24 * 1.5 (exp=103, mant=0x400000 -> BF16 0x33C0) rounds to even 0x0002.
+	assert bf16_bits_to_f16_bits(u16(0x33C0)) == u16(0x0002)
+	// Strictly below 2^-25 underflows to signed zero.
+	assert bf16_bits_to_f16_bits(u16(0x32FF)) == u16(0x0000)
+	assert bf16_bits_to_f16_bits(u16(0xB2FF)) == u16(0x8000)
+}
+
+fn test_quant_tensor_bytes_overflow() {
+	// Verify exact max non-overflowing boundary and +1 overflow with f32 (block_size=1, type_bytes=4).
+	f32_spec := quant_format_spec(.f32)
+	assert f32_spec.block_size == 1 && f32_spec.type_bytes == 4
+	max_f32_elems := ~u64(0) / u64(f32_spec.type_bytes)
+	ok_f32 := quant_tensor_bytes(.f32, max_f32_elems) or {
+		assert false, 'valid max_f32_elems should not overflow: ${err}'
+		return
+	}
+	assert ok_f32 == max_f32_elems * u64(f32_spec.type_bytes)
+	if _ := quant_tensor_bytes(.f32, max_f32_elems + 1) {
+		assert false, 'quant_tensor_bytes must reject f32 u64 overflow'
+	}
+	// Verify non-divisible block size rejection and normal q4_k calculation.
+	spec := quant_format_spec(.q4_k)
+	ok_q4 := quant_tensor_bytes(.q4_k, u64(spec.block_size) * 4) or {
+		assert false, 'valid q4_k byte count failed: ${err}'
+		return
+	}
+	assert ok_q4 == u64(spec.type_bytes) * 4
+	if _ := quant_tensor_bytes(.q4_k, u64(spec.block_size) - 1) {
+		assert false, 'quant_tensor_bytes must reject nelements not divisible by block_size'
+	}
+}
+
+fn write_raw_safetensors_header(path string, hdr string) ! {
+	hdr_bytes := hdr.bytes()
+	mut f := os.create(path)!
+	defer {
+		f.close()
+	}
+	mut len_buf := []u8{len: 8}
+	binary.little_endian_put_u64(mut len_buf, u64(hdr_bytes.len))
+	f.write(len_buf)!
+	f.write(hdr_bytes)!
+}
+
+fn test_open_safetensors_header_rejects_non_object_json() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_st_nonobj_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	bad_hdrs := [
+		'[]',
+		'"str"',
+		'123',
+		'null',
+		'{"__metadata__":[]}',
+		'{"w":[]}',
+		'{"w":"bad"}',
+		'{"w":{"dtype":"F32","shape":{},"data_offsets":[0,0]}}',
+		'{"w":{"dtype":"F32","shape":[1],"data_offsets":{}}}',
+	]
+	for i, hdr in bad_hdrs {
+		p := os.join_path(tmp_dir, 'bad_${i}.safetensors')
+		write_raw_safetensors_header(p, hdr) or { panic(err) }
+		if _ := open_safetensors_header(p) {
+			assert false, 'open_safetensors_header must reject non-object/malformed JSON: ${hdr}'
+		}
+	}
+}
+
+fn test_load_model_config_hybrid_pattern_validation() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_hybrid_pat_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	// Unknown char in hybrid_layer_pattern must fail closed.
+	bad_char_cfg := '{"model_type":"nemochonk","num_hidden_layers":3,"hybrid_layer_pattern":"M?E"}'
+	os.write_file(os.join_path(tmp_dir, 'config.json'), bad_char_cfg) or { panic(err) }
+	if _ := load_model_config(tmp_dir) {
+		assert false, 'load_model_config must reject unknown char in hybrid_layer_pattern'
+	}
+	// Length mismatch vs num_hidden_layers must fail closed.
+	bad_len_cfg := '{"model_type":"nemochonk","num_hidden_layers":4,"hybrid_layer_pattern":"M*E"}'
+	os.write_file(os.join_path(tmp_dir, 'config.json'), bad_len_cfg) or { panic(err) }
+	if _ := load_model_config(tmp_dir) {
+		assert false, 'load_model_config must reject hybrid_layer_pattern length mismatch'
+	}
+	// Valid pattern matching num_hidden_layers succeeds.
+	ok_cfg := '{"model_type":"nemochonk","num_hidden_layers":3,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"hidden_size":128,"vocab_size":256,"hybrid_layer_pattern":"M*E"}'
+	os.write_file(os.join_path(tmp_dir, 'config.json'), ok_cfg) or { panic(err) }
+	cfg := load_model_config(tmp_dir) or {
+		assert false, 'valid hybrid_layer_pattern failed: ${err}'
+		return
+	}
+	assert cfg.layer_specs.len == 3
+}
+
+fn test_load_model_manifest_rejects_duplicate_base_tensor() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_dup_base_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	cfg_json := '{"model_type":"qwen3","num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":4,"hidden_size":8,"vocab_size":16}'
+	os.write_file(os.join_path(tmp_dir, 'config.json'), cfg_json) or { panic(err) }
+	write_minimal_safetensors(os.join_path(tmp_dir, 'model-00001-of-00002.safetensors'),
+		'model.norm.weight', [f32(1.0), 2.0]) or { panic(err) }
+	write_minimal_safetensors(os.join_path(tmp_dir, 'model-00002-of-00002.safetensors'),
+		'model.norm.weight', [f32(3.0), 4.0]) or { panic(err) }
+	if _ := load_model_manifest(tmp_dir) {
+		assert false, 'load_model_manifest must reject duplicate tensor across base shards'
+	}
+	// Replace second base shard with an exl3_ overlay shard: allowed.
+	os.rm(os.join_path(tmp_dir, 'model-00002-of-00002.safetensors')) or { panic(err) }
+	write_minimal_safetensors(os.join_path(tmp_dir, 'exl3_overlay.safetensors'),
+		'model.norm.weight', [f32(3.0), 4.0]) or { panic(err) }
+	m := load_model_manifest(tmp_dir) or {
+		assert false, 'exl3_ overlay overriding base tensor should be allowed: ${err}'
+		return
+	}
+	assert m.find_tensor('model.norm.weight') != none
+}
+
+fn test_rans256_decode_rejects_trailing_garbage_and_bad_state() {
+	syms := [u8(0), 1, 2, 1, 0, 3, 2, 1, 0, 0]
+	mut freq := [256]u32{}
+	for s in syms {
+		freq[int(s)]++
+	}
+	enc := rans256_encode_symbols(syms, freq) or {
+		assert false, 'rans256_encode_symbols failed: ${err}'
+		return
+	}
+	dec := rans256_decode_symbols(enc, freq, syms.len) or {
+		assert false, 'rans256_decode_symbols failed on valid stream: ${err}'
+		return
+	}
+	assert dec == syms
+	// Trailing garbage byte must fail closed.
+	mut with_garbage := enc.clone()
+	with_garbage << u8(0xAA)
+	if _ := rans256_decode_symbols(with_garbage, freq, syms.len) {
+		assert false, 'rans256_decode_symbols must reject trailing garbage'
+	}
+	// Decoding too few symbols leaves non-initial state / unconsumed bytes and must fail closed.
+	if _ := rans256_decode_symbols(enc, freq, syms.len - 1) {
+		assert false, 'rans256_decode_symbols must reject bad final state / premature stop'
+	}
+	// Corrupted initial state (valid >= rans_l but wrong) must fail final state check.
+	mut bad_state := enc.clone()
+	bad_state[0] ^= u8(0x01)
+	if _ := rans256_decode_symbols(bad_state, freq, syms.len) {
+		assert false, 'rans256_decode_symbols must reject corrupted final state'
+	}
+}

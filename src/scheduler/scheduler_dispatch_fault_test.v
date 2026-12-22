@@ -277,3 +277,55 @@ fn test_attach_prefix_pages_free_slot_and_restore_side_lane_fault_invariants() {
 	assert pt.free_list.len == base_pages, 'failed snapshot restore leaked KV pages'
 	assert sa.gdn_mgr.free_ids.len == base_slots, 'failed snapshot restore leaked GDN slot'
 }
+
+fn test_parse_braid_job_id_strict_positive() {
+	assert (parse_braid_job_id('job_1') or { -1 }) == 1
+	assert (parse_braid_job_id('job_42') or { -1 }) == 42
+	assert (parse_braid_job_id('job_2147483647') or { -1 }) == 2147483647
+	assert parse_braid_job_id('job_abc') == none
+	assert parse_braid_job_id('job_0') == none
+	assert parse_braid_job_id('job_-1') == none
+	assert parse_braid_job_id('job_12x') == none
+	assert parse_braid_job_id('job_2147483648') == none
+	assert parse_braid_job_id('job_') == none
+	assert parse_braid_job_id('req_1') == none
+	assert parse_braid_job_id('') == none
+}
+
+fn test_side_lane_owner_exit_defers_free_while_borrower_live() {
+	mut sa, mut pt, mut st := new_fault_test_scheduler(16, 16, 4)
+	sa.pt = &pt
+	sa.store = unsafe { &st }
+	base_pages := pt.free_list.len
+	base_slots := sa.gdn_mgr.free_ids.len
+
+	owner := sa.submit_request(SubmitReq{
+		prompt_tokens:  fault_test_prompt(60, 20)
+		max_new_tokens: 16
+	}) or { panic('owner submit failed: ${err}') }
+	_ = sa.step_batch() or { panic('owner step failed: ${err}') }
+	shared_slot := sa.jobs[0].gdn_slot
+	assert shared_slot >= 0
+	assert sa.gdn_mgr.free_ids.len == base_slots - 1
+
+	// Register live borrower holding shared_slot.
+	lease := sa.borrow_side_lane_slot(2001, 16, 8) or { panic('borrow failed: ${err}') }
+	assert lease.borrowed_slot == shared_slot
+	sa.jobs << Job{
+		id:          2001
+		gdn_slot:    shared_slot
+		prompt_left: 0
+		seq_len:     16
+	}
+
+	// Owner preempted while borrower 2001 is live: lease clears, slot stays owned by 2001.
+	sa.preempt_job(owner) or { panic('owner preempt failed: ${err}') }
+	assert !sa.side_lane.active_lease.active
+	assert sa.gdn_mgr.free_ids.len == base_slots - 1, 'owner exit freed slot still held by live borrower'
+
+	// Once borrower 2001 exits, the slot is returned cleanly.
+	sa.preempt_job(2001) or { panic('borrower preempt failed: ${err}') }
+	sa.reset_radix_cache()
+	assert sa.gdn_mgr.free_ids.len == base_slots, 'borrower exit leaked GDN slot'
+	assert pt.free_list.len == base_pages, 'owner/borrower exit leaked KV pages'
+}

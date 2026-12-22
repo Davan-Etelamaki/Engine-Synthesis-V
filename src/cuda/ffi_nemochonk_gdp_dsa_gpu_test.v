@@ -827,9 +827,7 @@ fn nc_gd_run_dsa_sparse_attn_case(
 }
 
 fn test_nemochonk_dsa_sparse_attn_f16_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	// Case A: kv_len <= topk (dense causal path) with head_dim=256, q_heads=16, kv_heads=1
 	idx_dummy := []i32{len: 3 * 16, init: i32(-1)}
 	nc_gd_run_dsa_sparse_attn_case(3, 8, 16, 1, 256, 16, 5, idx_dummy, 'dense_causal')
@@ -843,9 +841,7 @@ fn test_nemochonk_dsa_sparse_attn_f16_gpu() {
 }
 
 fn test_nemochonk_dsa_dpos_kernels_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	kv_cap := 8
 	pos := i32(3)
 	kv_len := int(pos + 1)

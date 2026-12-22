@@ -161,18 +161,28 @@ __global__ void sample_pure_temp_stage2_kernel(
     }
 
     if (tid == 0) {
-        float u_target = splitmix64_u01(rng_seed ^ ((uint64_t)b * 0x9E3779B97F4A7C15ULL + 1ULL)) * gsum;
+        float u01 = splitmix64_u01(rng_seed ^ ((uint64_t)b * 0x9E3779B97F4A7C15ULL + 1ULL));
+        u01 = fminf(fmaxf(u01, 5.9604644775390625e-8f), 1.0f - 5.9604644775390625e-8f);
+        float u_target = u01 * gsum;
         float pref = 0.0f;
-        int32_t t_cta = ARGMAX_GRID_X - 1;
+        int32_t t_cta = -1;
+        int32_t last_pos_cta = -1;
         float rem = 0.0f;
         for (int c = 0; c < ARGMAX_GRID_X; ++c) {
             float cw = sh_cta_w[c];
-            if (pref + cw >= u_target && cw > 0.0f) {
-                t_cta = c;
-                rem = u_target - pref;
-                break;
+            if (cw > 0.0f) {
+                last_pos_cta = c;
+                if (pref + cw >= u_target) {
+                    t_cta = c;
+                    rem = fmaxf(0.0f, u_target - pref);
+                    break;
+                }
+                pref += cw;
             }
-            pref += cw;
+        }
+        if (t_cta < 0) {
+            t_cta = (last_pos_cta >= 0) ? last_pos_cta : 0;
+            rem = 0.0f;
         }
         sh_target_cta = t_cta;
         sh_u_rem = rem;
@@ -199,11 +209,14 @@ __global__ void sample_pure_temp_stage2_kernel(
         __syncthreads();
         if (tid == 0) {
             for (int j = 0; j < blockDim.x && (pos + j) < c_end; ++j) {
-                pref += sh_w[j];
-                if (pref >= u_rem) {
-                    sh_chosen = pos + j;
-                    sh_done = 1;
-                    break;
+                float w = sh_w[j];
+                if (w > 0.0f) {
+                    pref += w;
+                    if (pref >= u_rem) {
+                        sh_chosen = pos + j;
+                        sh_done = 1;
+                        break;
+                    }
                 }
             }
         }
@@ -570,19 +583,31 @@ __global__ void sample_top_p_select_kernel(
 
     if (tid == 0) {
         float kept_mass = 0.0f;
-        for (int c = 0; c < ARGMAX_GRID_X; ++c) kept_mass += sh_cta_w[c];
-        float u_target = splitmix64_u01(rng_seed ^ ((uint64_t)b * 0x9E3779B97F4A7C15ULL + 1ULL)) * kept_mass;
+        for (int c = 0; c < ARGMAX_GRID_X; ++c) {
+            if (sh_cta_w[c] > 0.0f) kept_mass += sh_cta_w[c];
+        }
+        float u01 = splitmix64_u01(rng_seed ^ ((uint64_t)b * 0x9E3779B97F4A7C15ULL + 1ULL));
+        u01 = fminf(fmaxf(u01, 5.9604644775390625e-8f), 1.0f - 5.9604644775390625e-8f);
+        float u_target = u01 * kept_mass;
         float pref = 0.0f;
-        int32_t t_cta = ARGMAX_GRID_X - 1;
+        int32_t t_cta = -1;
+        int32_t last_pos_cta = -1;
         float rem = 0.0f;
         for (int c = 0; c < ARGMAX_GRID_X; ++c) {
             float cw = sh_cta_w[c];
-            if (pref + cw >= u_target && cw > 0.0f) {
-                t_cta = c;
-                rem = u_target - pref;
-                break;
+            if (cw > 0.0f) {
+                last_pos_cta = c;
+                if (pref + cw >= u_target) {
+                    t_cta = c;
+                    rem = fmaxf(0.0f, u_target - pref);
+                    break;
+                }
+                pref += cw;
             }
-            pref += cw;
+        }
+        if (t_cta < 0) {
+            t_cta = (last_pos_cta >= 0) ? last_pos_cta : 0;
+            rem = 0.0f;
         }
         sh_target_cta = t_cta;
         sh_u_rem = rem;
@@ -614,11 +639,14 @@ __global__ void sample_top_p_select_kernel(
             __syncthreads();
             if (tid == 0) {
                 for (int j = 0; j < blockDim.x && (pos + j) < c_end; ++j) {
-                    pref += sh_w[j];
-                    if (pref >= u_rem) {
-                        sh_chosen = pos + j;
-                        sh_done = 1;
-                        break;
+                    float w = sh_w[j];
+                    if (w > 0.0f) {
+                        pref += w;
+                        if (pref >= u_rem) {
+                            sh_chosen = pos + j;
+                            sh_done = 1;
+                            break;
+                        }
                     }
                 }
             }
@@ -1173,7 +1201,11 @@ es_status_t es_sample_top_k_p(
     int32_t top_k, float top_p, float rep_penalty, float freq_penalty,
     float pres_penalty, uint64_t rng_seed, es_stream_t stream)
 {
-    if (!logits || !d_out_tokens || vocab_size <= 0) return ES_ERR_INVALID_ARG;
+    if (!logits || !d_out_tokens || vocab_size <= 0 ||
+        !isfinite(temperature) || !isfinite(top_p) ||
+        top_p < 0.0f || top_p > 1.0f || top_k < 0 || top_k > 256) {
+        return ES_ERR_INVALID_ARG;
+    }
     if (bsz <= 0) return ES_OK;
 
     es_status_t pen_st = es_apply_penalties_f32(
@@ -1251,7 +1283,9 @@ es_status_t es_top_k_p_filter_f32(
     float temperature, int32_t top_k, float top_p, es_stream_t stream)
 {
     if (!logits || vocab_size <= 0 || rows < 0 ||
-        !(temperature > 0.0f) || !isfinite(temperature)) {
+        !(temperature > 0.0f) || !isfinite(temperature) ||
+        !isfinite(top_p) || top_p < 0.0f || top_p > 1.0f ||
+        top_k < 0 || top_k > 256) {
         return ES_ERR_INVALID_ARG;
     }
     const bool has_topk = (top_k > 0);

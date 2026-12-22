@@ -1,6 +1,6 @@
 # Testing, Mathematical Proofs, and Zero-Stub Contract
 
-Binding contract for `engine-synthesis-v` (enforced by `scripts/check_gpu_contracts.sh` Gates 1–16 at `make build`).
+Binding contract for `engine-synthesis-v` (enforced by `scripts/check_gpu_contracts.sh` Gates 1–26 at `make build`).
 
 ## 1. Real Model Dimensions & Shapes
 - Validate kernels, FFI wrappers, and end-to-end paths at actual deployed model dimensions, head counts, quantization layouts, and dtypes (e.g., BF16 vs FP16, `int8_w32`, real config headers such as `mistral5_params`).
@@ -21,7 +21,7 @@ Every kernel and math routine must document and verify:
 
 ## 4. Positive Controls & Sabotage Proofs (Laws 5, 7b, 21)
 - Every static gate, test harness, and zero-emitting check must include a positive control (asserting non-empty scan/input) and a negative sabotage proof demonstrating it fires RED on the defect class it guards.
-- `scripts/check_gpu_contracts.sh --self-test` verifies clean positive controls and sabotaged negative controls for Gates 1–16.
+- `scripts/check_gpu_contracts.sh --self-test` verifies clean positive controls and sabotaged negative controls for Gates 1–26.
 
 ## 5. Cross-Layer Differential & State-Machine Transition Proofs
 Isolated kernel proofs and pre-seeded state checks miss host-side tokenization divergence and multi-step KV lifecycle desync (the root causes of the two live `:8888` failures). Every model stack must additionally satisfy:
@@ -64,6 +64,16 @@ Before claiming runtime readiness, verify on live server traffic (`scripts/e2e_v
 | 14 | Zero stub/placeholder markers in production `kernels/cuda/` and `src/` (tests excluded) |
 | 15 | Repository layout, banned filenames, and top-5-line test/proof docblocks (`docs/REPO_LAYOUT.md`) |
 | 16 | Full-stack differential tokenizer & MTP lifecycle proof wiring + zero-new-monolith >1500 LOC ratchet |
+| 17 | Whole-repo multi-stream CUDA `__device__` globals & `ws_ptrs` isolation |
+| 18 | Whole-repo GPU-scope `__threadfence()` before GPU-scope atomics |
+| 19 | Parallel/atomic/zero-bypass Makefile (`MAKEFLAGS -j`, `xargs -P`, `.tmp+mv`) |
+| 20 | Whole-repo resizable CUDA scratch pins & retires graph-captured pointers |
+| 21 | Whole-repo V `cuda.free_device()` guarded by graph invalidation |
+| 22 | Independent oracle & anti-circular-test guard |
+| 23 | Host static per-device CUDA/cuBLAS handle/desc/plan cache guard |
+| 24 | Zero silent swallows & canonical `[THINK]`/`<think>` dialect guard |
+| 25 | Zero fabricated/shortcut/deceptive diffusion GPU pipelines, runtime wiring/ptr-identity/git-sha invariants & 13/13 GPU-vs-CPU parity tests |
+| 26 | Solution hardening (CUDA ISA/occupancy, security/SSRF/injection/traversal, no synthetic fallback/swallowed errors/media stubs, REV-PERF-1..3 perf/concurrency) |
 
 Companion build/verify scripts: `scripts/check_kernel_spills.sh` (binary `STACK == 0` & PDL prefetch), `scripts/check_zero_unwired.sh` (unwired symbol ratchet), `scripts/e2e_verify.sh` (live HTTP/metrics verification).
 Domain proof reports & roofline shortfall analysis: [`docs/NEMOCHONK_MATH_PROOFS.md`](NEMOCHONK_MATH_PROOFS.md), [`docs/QWEN4_MATH_PROOFS.md`](QWEN4_MATH_PROOFS.md).

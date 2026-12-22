@@ -15,9 +15,7 @@ fn qdh_cpu_fnv1a64(bytes []u8) u64 {
 }
 
 fn test_qwen_dit_hash_bf16_device_parity_and_guards() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer {

@@ -140,6 +140,12 @@ fn test_gdn_and_safe_runtime_knobs_live_toggle_and_boot_hard_reject() {
 	assert snap.gdn_staged == false
 	assert snap.gdn_state_fp8s_mode == 1
 	assert snap.gdn_state_fp32_mask == 3
+	assert fmt_num(descs['gdn_state_fp32_mask'].max_v) == '18446744073709551615'
+	assert fmt_num(0.0) == '0'
+	assert fmt_num(-1.0) == '-1'
+	assert fmt_num(393216.0) == '393216'
+	assert fmt_num(0.25) == '0.25'
+	assert knob_descriptors_json().contains('"gdn_state_fp32_mask":{"type":"int","unit":"bitmask","min":0,"max":18446744073709551615,')
 
 	// Boot-only allocation knobs (including gdn_state_f16, which sizes the GPU SSM arena 2x)
 	// must be hot: false and rejected with boot_hard.

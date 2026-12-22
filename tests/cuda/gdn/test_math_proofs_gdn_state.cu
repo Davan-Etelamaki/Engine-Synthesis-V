@@ -1040,13 +1040,55 @@ void test_gdn_ext_boundaries_and_sabotage(int& fails) {
     CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_gkc, h_gkc.data(), Dk * sizeof(float), cudaMemcpyHostToDevice));
 
-    // Deferred replay flush boundary + decay sabotage
+    // Deferred replay flush boundary + FP64 sequential recurrence oracle + decay sabotage
     bool ok_def = (es_gdn_deferred_replay_flush_f32(nullptr, d_q, d_k, d_v, d_g, d_b, d_y, 1, H, Dk, Dv, nullptr) == ES_ERR_INVALID_ARG) &&
                   (es_gdn_deferred_replay_flush_f32(d_S, d_q, d_k, d_v, d_g, d_b, d_y, 1, H, 7, Dv, nullptr) == ES_ERR_INVALID_ARG);
     ES_CHECK(es_gdn_deferred_replay_flush_f32(d_S, d_q, d_k, d_v, d_g, d_b, d_y, 1, H, Dk, Dv, nullptr));
     CUDA_CHECK(cudaDeviceSynchronize());
-    std::vector<float> y1(Dv), y1_sab(Dv);
+    std::vector<float> y1(Dv), s1(Dk * Dv), y1_sab(Dv);
     CUDA_CHECK(cudaMemcpy(y1.data(), d_y, Dv * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(s1.data(), d_S, s1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // Independent sequential FP64 recurrence oracle for n_accepted=1, H=1
+    std::vector<double> s_ref(Dk * Dv), y_ref(Dv, 0.0);
+    const double decay_ref = std::exp((double)h_g[0]);
+    const double beta_ref = (double)h_b[0];
+    double y_max_abs = 0.0, y_err_l2 = 0.0, y_ref_l2 = 0.0;
+    double s_max_abs = 0.0, s_err_l2 = 0.0, s_ref_l2 = 0.0;
+    for (int dv = 0; dv < Dv; ++dv) {
+        double kv_mem = 0.0;
+        for (int dk = 0; dk < Dk; ++dk) {
+            const int idx = dk * Dv + dv;
+            const double sd = (double)h_S[idx] * decay_ref;
+            s_ref[idx] = sd;
+            kv_mem += sd * (double)h_k[dk];
+        }
+        const double delta = ((double)h_v[dv] - kv_mem) * beta_ref;
+        double y_acc = 0.0;
+        for (int dk = 0; dk < Dk; ++dk) {
+            const int idx = dk * Dv + dv;
+            const double sd = s_ref[idx] + (double)h_k[dk] * delta;
+            s_ref[idx] = sd;
+            y_acc += sd * (double)h_q[dk];
+            if (!std::isfinite(s1[idx])) ok_def = false;
+            const double se = std::fabs((double)s1[idx] - sd);
+            s_max_abs = std::max(s_max_abs, se);
+            s_err_l2 += se * se;
+            s_ref_l2 += sd * sd;
+        }
+        y_ref[dv] = y_acc;
+        if (!std::isfinite(y1[dv])) ok_def = false;
+        const double ye = std::fabs((double)y1[dv] - y_acc);
+        y_max_abs = std::max(y_max_abs, ye);
+        y_err_l2 += ye * ye;
+        y_ref_l2 += y_acc * y_acc;
+    }
+    const double y_rel_l2 = std::sqrt(y_err_l2) / std::max(std::sqrt(y_ref_l2), 1e-12);
+    const double s_rel_l2 = std::sqrt(s_err_l2) / std::max(std::sqrt(s_ref_l2), 1e-12);
+    const float def_max_abs = (float)std::max(y_max_abs, s_max_abs);
+    const float def_rel_l2 = (float)std::max(y_rel_l2, s_rel_l2);
+    ok_def &= (def_max_abs < 1e-5f) && (def_rel_l2 < 1e-5f);
+
     float g_sab = -10.0f;
     CUDA_CHECK(cudaMemcpy(d_S, h_S.data(), h_S.size() * sizeof(float), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_g, &g_sab, sizeof(float), cudaMemcpyHostToDevice));
@@ -1056,7 +1098,7 @@ void test_gdn_ext_boundaries_and_sabotage(int& fails) {
     float def_diff = 0.0f;
     for (int i = 0; i < Dv; ++i) def_diff = std::max(def_diff, std::fabs(y1[i] - y1_sab[i]));
     ok_def &= (def_diff > 1e-3f);
-    report_case("gdn_deferred_replay_T1_oddDv5_sab", ok_def, def_diff, 0.0f, 0.0f, 0.0, 0.0, fails);
+    report_case("gdn_deferred_replay_T1_oddDv5_fp64_sab", ok_def, def_max_abs, def_rel_l2, 0.0f, 0.0, 0.0, fails);
 
     // Per-key-channel decay PDL boundary + channel-0 sabotage
     CUDA_CHECK(cudaMemcpy(d_S, h_S.data(), h_S.size() * sizeof(float), cudaMemcpyHostToDevice));

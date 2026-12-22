@@ -163,9 +163,13 @@ pub fn sabotage_untested_v_fn(x int) int {
 	return x * 2
 }
 EOF
-    # Mention it only in a comment in the test file to prove comment-only mentions fail
+    # Mention it only in a comment and string literal in the test file to prove neither counts
     cat >> "${r1_dir}/src/demo/math_test.v" <<'EOF'
 // sabotage_untested_v_fn(1)
+fn test_str_mention() {
+	_ := 'sabotage_untested_v_fn(1)'
+	_ := "sabotage_untested_v_fn(1)"
+}
 EOF
 
     if "${self_bin}" \
@@ -176,7 +180,7 @@ EOF
         echo "FAIL: self-test RED sabotage arm 1 (untested V pub fn) unexpectedly passed" >&2
         return 1
     fi
-    echo "[PASS] self-test RED sabotage arm 1 detected untested V pub fn"
+    echo "[PASS] self-test RED sabotage arm 1 detected untested V pub fn (comment + string literal rejected)"
 
     # --- Arm 3: RED sabotage (untested CUDA es_* kernel) ---
     local r2_dir="${ST_TMP}/red_cuda"
@@ -189,9 +193,10 @@ es_status_t es_demo_kernel(void* ptr, int n);
 es_status_t es_sabotage_untested_kernel(void* ptr, int n);
 #endif
 EOF
-    # Mention it only in a comment in the CUDA test to prove comment-only mentions fail
+    # Mention it only in a comment and string literal in the CUDA test to prove neither counts
     cat >> "${r2_dir}/cuda_tests/test_demo.cu" <<'EOF'
 // es_sabotage_untested_kernel(nullptr, 16);
+const char* _s_mention = "es_sabotage_untested_kernel(nullptr, 16)";
 EOF
 
     if "${self_bin}" \
@@ -202,7 +207,7 @@ EOF
         echo "FAIL: self-test RED sabotage arm 2 (untested CUDA es_* kernel) unexpectedly passed" >&2
         return 1
     fi
-    echo "[PASS] self-test RED sabotage arm 2 detected untested CUDA es_* kernel"
+    echo "[PASS] self-test RED sabotage arm 2 detected untested CUDA es_* kernel (comment + string literal rejected)"
 
     echo "=== check_symbol_coverage.sh self-test summary: PASS=3 FAIL=0 ==="
     return 0
@@ -280,38 +285,57 @@ if [[ "${V_PUB_TOTAL}" -eq 0 ]]; then
     exit 2
 fi
 
-# Extract all whole-word identifier tokens from non-comment code in *_test.v
+# Extract all whole-word identifier tokens from non-comment, non-string-literal code in *_test.v
 : > "${V_TEST_WORDS}"
 if [[ -s "${V_TEST_FILES}" ]]; then
     xargs -r awk '
-    BEGIN { in_blk = 0 }
-    FNR == 1 { in_blk = 0 }
+    BEGIN { in_blk = 0; str_q = ""; str_raw = 0 }
+    FNR == 1 { in_blk = 0; str_q = ""; str_raw = 0 }
     {
         line = $0
+        n = length(line)
         out = ""
-        while (length(line) > 0) {
+        i = 1
+        while (i <= n) {
+            c = substr(line, i, 1)
+            c2 = (i < n) ? substr(line, i, 2) : ""
             if (in_blk) {
-                idx = index(line, "*/")
-                if (idx == 0) { line = ""; break }
-                line = substr(line, idx + 2)
-                in_blk = 0
-            } else {
-                idx_blk = index(line, "/*")
-                idx_sl  = index(line, "//")
-                if (idx_sl > 0 && (idx_blk == 0 || idx_sl < idx_blk)) {
-                    out = out substr(line, 1, idx_sl - 1)
-                    line = ""
-                    break
-                } else if (idx_blk > 0) {
-                    out = out substr(line, 1, idx_blk - 1)
-                    line = substr(line, idx_blk + 2)
-                    in_blk = 1
-                } else {
-                    out = out line
-                    line = ""
-                    break
+                if (c2 == "*/") { in_blk = 0; i += 2; continue }
+                i++; continue
+            }
+            if (str_q != "") {
+                if (!str_raw && c == "\\") { i += 2; continue }
+                if (c == str_q) { str_q = ""; str_raw = 0; out = out " " }
+                i++; continue
+            }
+            if (c2 == "//") {
+                break
+            }
+            if (c2 == "/*") {
+                in_blk = 1; i += 2; continue
+            }
+            if (c == "r" && i < n) {
+                nxt = substr(line, i + 1, 1)
+                if (nxt == "\x27" || nxt == "\"") {
+                    prev = (i > 1) ? substr(line, i - 1, 1) : ""
+                    if (prev !~ /[a-zA-Z0-9_]/) {
+                        str_q = nxt
+                        str_raw = 1
+                        out = out " "
+                        i += 2
+                        continue
+                    }
                 }
             }
+            if (c == "\x27" || c == "\"" || c == "`") {
+                str_q = c
+                str_raw = 0
+                out = out " "
+                i++
+                continue
+            }
+            out = out c
+            i++
         }
         while (match(out, /[a-zA-Z0-9_]+/)) {
             w = substr(out, RSTART, RLENGTH)
@@ -436,37 +460,42 @@ find "${CUDA_TESTS_DIR}" -type f -name 'test_*.cu' | sort > "${CUDA_TEST_FILES}"
 
 while IFS= read -r cu_file; do
     [[ -n "${cu_file}" ]] || continue
-    # Strip C/C++ comments into a per-file clean buffer, check for assertion patterns,
-    # and extract invoked es_* calls (`es_foo(`).
+    # Strip C/C++ comments and string/char literals into a per-file clean buffer,
+    # check for assertion patterns, and extract invoked es_* calls (`es_foo(`).
     cu_clean="${WORK_TMP}/cu_clean.txt"
     awk '
-    BEGIN { in_blk = 0 }
+    BEGIN { in_blk = 0; str_q = "" }
     {
         line = $0
+        n = length(line)
         out = ""
-        while (length(line) > 0) {
+        i = 1
+        while (i <= n) {
+            c = substr(line, i, 1)
+            c2 = (i < n) ? substr(line, i, 2) : ""
             if (in_blk) {
-                idx = index(line, "*/")
-                if (idx == 0) { line = ""; break }
-                line = substr(line, idx + 2)
-                in_blk = 0
-            } else {
-                idx_blk = index(line, "/*")
-                idx_sl  = index(line, "//")
-                if (idx_sl > 0 && (idx_blk == 0 || idx_sl < idx_blk)) {
-                    out = out substr(line, 1, idx_sl - 1)
-                    line = ""
-                    break
-                } else if (idx_blk > 0) {
-                    out = out substr(line, 1, idx_blk - 1)
-                    line = substr(line, idx_blk + 2)
-                    in_blk = 1
-                } else {
-                    out = out line
-                    line = ""
-                    break
-                }
+                if (c2 == "*/") { in_blk = 0; i += 2; continue }
+                i++; continue
             }
+            if (str_q != "") {
+                if (c == "\\") { i += 2; continue }
+                if (c == str_q) { str_q = ""; out = out " " }
+                i++; continue
+            }
+            if (c2 == "//") {
+                break
+            }
+            if (c2 == "/*") {
+                in_blk = 1; i += 2; continue
+            }
+            if (c == "\"" || c == "\x27") {
+                str_q = c
+                out = out " "
+                i++
+                continue
+            }
+            out = out c
+            i++
         }
         print out
     }

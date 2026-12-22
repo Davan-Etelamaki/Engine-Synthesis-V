@@ -247,6 +247,9 @@ fn is_sensitive_cors_path(path string) bool {
 		|| path.starts_with('/api/download') || path.starts_with('/api/v1/instances')
 		|| path.starts_with('/v1/image/') || path.starts_with('/sdapi/v1/')
 		|| path == '/metrics' || path == '/v1/telemetry'
+		|| path == '/api/expert-heat' || path == '/debug/kernel-coverage'
+		|| path == '/v1/replica/identity' || path == '/props'
+		|| path == '/v1/status' || path == '/api/system-one/config'
 }
 
 fn strip_cors_if_sensitive(resp http.Response, path string) http.Response {

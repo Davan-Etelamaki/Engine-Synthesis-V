@@ -31,17 +31,48 @@ pub fn (mut m Qwen4ExpModel) reset_dflash2_kv(slot int) {
 	}
 }
 
+fn (m &Qwen4ExpModel) mtp_kv_populate_missing_reason() string {
+	if m.mtp_head.fc_hidden_lin.w == unsafe { nil } {
+		return 'fc_hidden_lin.w'
+	}
+	if m.mtp_head.fc_embed_lin.w == unsafe { nil } {
+		return 'fc_embed_lin.w'
+	}
+	if m.mtp_head.layer0.k_proj == unsafe { nil } {
+		return 'layer0.k_proj'
+	}
+	if m.mtp_head.layer0.v_proj == unsafe { nil } {
+		return 'layer0.v_proj'
+	}
+	if m.mtp_head.streams_f32 == unsafe { nil } {
+		return 'streams_f32'
+	}
+	if m.mtp_head.d_tok_buf == unsafe { nil } {
+		return 'd_tok_buf'
+	}
+	if m.mtp_head.tok_emb_buf == unsafe { nil } {
+		return 'tok_emb_buf'
+	}
+	if m.act.embed_w == unsafe { nil } {
+		return 'act.embed_w'
+	}
+	if m.kv_bufs.k_nvfp4 == unsafe { nil } {
+		return 'kv_bufs.k_nvfp4'
+	}
+	if m.kv_bufs.d_block_table == unsafe { nil } {
+		return 'kv_bufs.d_block_table'
+	}
+	return ''
+}
+
 fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, positions []i32, block_table []i32, kv_start int, streams_src &f32, shift_by_one bool, prev_stream_ptr voidptr, dry_run bool) ! {
 	n_toks := token_ids.len
 	if n_toks <= 0 || dry_run || !cuda.is_cuda_enabled() || !m.mtp_head.active {
 		return
 	}
-	if m.mtp_head.fc_hidden_lin.w == unsafe { nil } || m.mtp_head.fc_embed_lin.w == unsafe { nil }
-		|| m.mtp_head.layer0.k_proj == unsafe { nil } || m.mtp_head.layer0.v_proj == unsafe { nil }
-		|| m.mtp_head.streams_f32 == unsafe { nil } || m.mtp_head.d_tok_buf == unsafe { nil }
-		|| m.mtp_head.tok_emb_buf == unsafe { nil } || m.act.embed_w == unsafe { nil }
-		|| m.kv_bufs.k_nvfp4 == unsafe { nil } || m.kv_bufs.d_block_table == unsafe { nil } {
-		return
+	missing := m.mtp_kv_populate_missing_reason()
+	if missing.len > 0 {
+		return error('mtp kv_populate: missing required buffer (${missing})')
 	}
 	if m.manifest.cfg.hidden_size <= 0 || m.manifest.cfg.num_attention_heads <= 0
 		|| m.manifest.cfg.num_key_value_heads <= 0 || m.manifest.cfg.head_dim <= 0
@@ -171,13 +202,19 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 
 	if block_table.len > 0 {
 		bt_src := if use_pinned { unsafe { voidptr(&pin_i32[bt_off]) } } else { block_table.data }
-		cuda.memcpy_async(voidptr(m.kv_bufs.d_block_table), bt_src, u64(block_table.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		rc_bt := cuda.memcpy_async(voidptr(m.kv_bufs.d_block_table), bt_src, u64(block_table.len) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		if rc_bt != 0 {
+			return error('mtp kv_populate block_table h2d failed: rc=${rc_bt}')
+		}
 		m.set_mtp_max_kv_slots(slot, block_table.len * ps)
 	}
 	slot_arr := [i32(slot)]
 	if m.kv_bufs.d_slots != unsafe { nil } {
 		slot_src := if use_pinned { unsafe { voidptr(&pin_i32[slot_off]) } } else { slot_arr.data }
-		cuda.memcpy_async(voidptr(m.kv_bufs.d_slots), slot_src, 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		rc_sl := cuda.memcpy_async(voidptr(m.kv_bufs.d_slots), slot_src, 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		if rc_sl != 0 {
+			return error('mtp kv_populate d_slots h2d failed: rc=${rc_sl}')
+		}
 	}
 
 	mut tok_i32 := []i32{}
@@ -196,24 +233,42 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 			if shift_by_one {
 				if c0 == 0 {
 					if prev_stream_ptr != unsafe { nil } {
-						cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), prev_stream_ptr, row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+						rc_ps := cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), prev_stream_ptr, row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+						if rc_ps != 0 {
+							return error('mtp kv_populate prev_stream copy failed: rc=${rc_ps}')
+						}
 					} else {
-						cuda.memset_async(voidptr(m.mtp_head.streams_f32), 0, row_bytes, m.streams.compute)
+						rc_pz := cuda.memset_async(voidptr(m.mtp_head.streams_f32), 0, row_bytes, m.streams.compute)
+						if rc_pz != 0 {
+							return error('mtp kv_populate prev_stream zero failed: rc=${rc_pz}')
+						}
 					}
 					if n > 1 {
 						dst_rest := unsafe { voidptr(u64(m.mtp_head.streams_f32) + row_bytes) }
-						cuda.memcpy_async(dst_rest, voidptr(streams_src), u64(n - 1) * row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+						rc_sr := cuda.memcpy_async(dst_rest, voidptr(streams_src), u64(n - 1) * row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+						if rc_sr != 0 {
+							return error('mtp kv_populate streams shift copy failed: rc=${rc_sr}')
+						}
 					}
 				} else {
 					src_ptr := unsafe { voidptr(u64(streams_src) + u64(c0 - 1) * row_bytes) }
-					cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), src_ptr, u64(n) * row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+					rc_sc := cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), src_ptr, u64(n) * row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+					if rc_sc != 0 {
+						return error('mtp kv_populate streams chunk copy failed: rc=${rc_sc}')
+					}
 				}
 			} else {
 				src_ptr := unsafe { voidptr(u64(streams_src) + u64(c0) * row_bytes) }
-				cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), src_ptr, u64(n) * row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+				rc_sc := cuda.memcpy_async(voidptr(m.mtp_head.streams_f32), src_ptr, u64(n) * row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+				if rc_sc != 0 {
+					return error('mtp kv_populate streams copy failed: rc=${rc_sc}')
+				}
 			}
 		} else {
-			cuda.memset_async(voidptr(m.mtp_head.streams_f32), 0, u64(n) * row_bytes, m.streams.compute)
+			rc_sz := cuda.memset_async(voidptr(m.mtp_head.streams_f32), 0, u64(n) * row_bytes, m.streams.compute)
+			if rc_sz != 0 {
+				return error('mtp kv_populate streams zero failed: rc=${rc_sz}')
+			}
 		}
 
 		mut tok_src := voidptr(0)
@@ -233,12 +288,21 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 			pos_src = pos_i32.data
 			seq_src = seq_arr.data
 		}
-		cuda.memcpy_async(voidptr(m.mtp_head.d_tok_buf), tok_src, u64(n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		rc_tk := cuda.memcpy_async(voidptr(m.mtp_head.d_tok_buf), tok_src, u64(n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+		if rc_tk != 0 {
+			return error('mtp kv_populate d_tok_buf h2d failed: rc=${rc_tk}')
+		}
 		if m.kv_bufs.d_positions != unsafe { nil } {
-			cuda.memcpy_async(voidptr(m.kv_bufs.d_positions), pos_src, u64(n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			rc_pos := cuda.memcpy_async(voidptr(m.kv_bufs.d_positions), pos_src, u64(n) * 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			if rc_pos != 0 {
+				return error('mtp kv_populate d_positions h2d failed: rc=${rc_pos}')
+			}
 		}
 		if m.kv_bufs.d_seqlens != unsafe { nil } {
-			cuda.memcpy_async(voidptr(m.kv_bufs.d_seqlens), seq_src, 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			rc_sq := cuda.memcpy_async(voidptr(m.kv_bufs.d_seqlens), seq_src, 4, cuda.cuda_memcpy_host_to_device, m.streams.compute)
+			if rc_sq != 0 {
+				return error('mtp kv_populate d_seqlens h2d failed: rc=${rc_sq}')
+			}
 		}
 
 		rc_emb := cuda.embed_lookup_f16(m.mtp_head.d_tok_buf, m.act.embed_w, m.mtp_head.tok_emb_buf, i32(n), i32(hidden_dim), i32(vocab_size), m.streams.compute)
@@ -393,7 +457,10 @@ pub fn (mut m Qwen4ExpModel) prefill_mtp_kv(slot int, token_ids []u32, positions
 		}
 		if m.mtp_head.prev_trunk_streams[slot] != unsafe { nil } {
 			last_src := unsafe { voidptr(u64(m.hc_slots.streams_f32) + u64(eff_toks.len - 1) * row_bytes) }
-			cuda.memcpy_async(m.mtp_head.prev_trunk_streams[slot], last_src, row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+			rc_sv := cuda.memcpy_async(m.mtp_head.prev_trunk_streams[slot], last_src, row_bytes, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+			if rc_sv != 0 {
+				return error('prefill_mtp_kv save prev_trunk_streams failed: rc=${rc_sv}')
+			}
 		}
 	}
 	m.set_mtp_kv_len(slot, start_pos + token_ids.len)

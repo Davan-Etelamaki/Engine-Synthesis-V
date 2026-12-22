@@ -88,6 +88,8 @@ pub fn rate_limit_reset() {
 	mut rl := unsafe { global_rate_limiter }
 	rl.mu.@lock()
 	rl.buckets.clear()
+	rl.ring.clear()
+	rl.ring_head = 0
 	rl.mu.unlock()
 }
 

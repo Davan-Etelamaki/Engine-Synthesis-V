@@ -701,12 +701,20 @@ fn qp_f64_to_f32(src []f64) []f32 {
 	return dst
 }
 
+fn qp_effective_guidance_mode(mode GuidanceMode, pag_scale f32) GuidanceMode {
+	if mode == .pag && pag_scale <= 0.0 {
+		return .cfg
+	}
+	return mode
+}
+
 fn qp_apply_guidance_gpu(plan WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voidptr, d_pert_vel voidptr, d_cfg voidptr, n int, token_rows int, token_dim int, lat_h int, lat_w int, eff_guidance f32, use_cfg bool, step_idx int, mut apg_state ProjectedGuidanceState, d_tmp_pair &f64, stream cuda.Stream) ! {
 	uncond_ptr := if use_cfg { d_uncond_vel } else { d_cond_vel }
+	eff_mode := qp_effective_guidance_mode(plan.guidance_mode, plan.pag_scale)
 	use_clamp := use_cfg && plan.guidance_clamp.enabled && plan.guidance_clamp.percentile < 1.0
 	use_blur := plan.blur_contrast.scale > 0.0 && plan.blur_contrast.blur_radius > 0
 		&& lat_h > 0 && lat_w > 0 && token_rows > 0 && token_rows * lat_h * lat_w == n
-	if plan.guidance_mode == .pag && plan.pag_scale != 0.0 {
+	if eff_mode == .pag {
 		if d_pert_vel == unsafe { nil } {
 			return error('guidance_mode=pag requires non-nil perturbed-attention velocity buffer')
 		}
@@ -739,12 +747,12 @@ fn qp_apply_guidance_gpu(plan WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voi
 		qp_h2d_f32(d_cfg, out32, stream, 'pag.out')!
 		return
 	}
-	if (plan.guidance_mode == .cfg || !use_cfg) && !use_clamp && !use_blur {
+	if (eff_mode == .cfg || !use_cfg) && !use_clamp && !use_blur {
 		cfg_combine_f32(unsafe { &f32(uncond_ptr) }, unsafe { &f32(d_cond_vel) },
 			unsafe { &f32(d_cfg) }, i64(n), eff_guidance, plan.rescale_phi, stream)!
 		return
 	}
-	if plan.guidance_mode == .cfg_zero_star && !use_clamp && !use_blur {
+	if eff_mode == .cfg_zero_star && !use_clamp && !use_blur {
 		if step_idx < 0 {
 			return error('cfg_zero_star: step_idx must be >= 0, got ${step_idx}')
 		}
@@ -764,7 +772,7 @@ fn qp_apply_guidance_gpu(plan WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voi
 	} else {
 		c64.clone()
 	}
-	out64 := match plan.guidance_mode {
+	out64 := match eff_mode {
 		.cfg {
 			if use_clamp {
 				mut clamped := apply_guidance_percentile_clamp_f64(uncond64, c64, f64(eff_guidance),

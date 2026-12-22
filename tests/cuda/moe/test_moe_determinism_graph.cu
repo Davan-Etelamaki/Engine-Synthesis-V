@@ -322,7 +322,7 @@ void run_moe_prefill_nvfp4_bit_exact_determinism_case(
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [SKIP] %s (sm_%d0 < sm_120)\n", name, major);
+        std::printf("  [UNSUPPORTED_ARCH] %s (sm_%d0 < sm_120)\n", name, major);
         return;
     }
 

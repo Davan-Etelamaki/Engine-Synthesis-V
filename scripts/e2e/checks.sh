@@ -119,8 +119,16 @@ compare_oracle_logits() {
 	[[ "$ok" == "1" ]]
 }
 
+# Returns 0 iff finish_reason is a rejected error/fault/cancellation terminal reason.
+is_bad_finish_reason() {
+	case "${1:-}" in
+		fault|error|cancelled) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
 # Pure bash/awk Prometheus /metrics oracle for --expect-dflash:
-# Asserts es_dflash_drafts_total > 0 and es_faulted_jobs_total == 0.
+# Asserts es_dflash_drafts_total > 0, es_faulted_jobs_total == 0, and es_wiring_alarms_total == 0.
 check_dflash_metrics_file() {
 	local metrics_file="$1"
 	local res
@@ -141,9 +149,10 @@ check_dflash_metrics_file() {
 		END {
 			if (!drafts_seen) { print "MISSING_DRAFTS"; exit }
 			if (!faults_seen) { print "MISSING_FAULTS"; exit }
+			if (!alarms_seen) { print "MISSING_ALARMS"; exit }
 			if (drafts_val <= 0) { printf "ZERO_DRAFTS:%g\n", drafts_val; exit }
 			if (faults_val != 0) { printf "NONZERO_FAULTS:%g\n", faults_val; exit }
-			if (alarms_seen && alarms_val != 0) { printf "NONZERO_ALARMS:%g\n", alarms_val; exit }
+			if (alarms_val != 0) { printf "NONZERO_ALARMS:%g\n", alarms_val; exit }
 			printf "OK:%g:%g\n", drafts_val, faults_val
 		}
 	' "$metrics_file")"
@@ -152,7 +161,7 @@ check_dflash_metrics_file() {
 }
 
 # Pure bash/jq/awk oracle for Gate 7 (full max_batch concurrency saturation):
-# Checks all N response codes == 200, non-empty content/reasoning, 0 finish_reason=="fault",
+# Checks all N response codes == 200, non-empty content/reasoning, no bad finish_reason,
 # /health wiring_alarms_total == 0, and /metrics es_faulted_jobs_total == 0.
 check_batch_saturation_results() {
 	local dir="$1"
@@ -167,8 +176,8 @@ check_batch_saturation_results() {
 			return 1
 		fi
 		fr="$(jq -r '.choices[0].finish_reason // ""' "${dir}/sat_${i}.json" 2>/dev/null || true)"
-		if [[ "$fr" == "fault" ]]; then
-			echo "batch_sat: lane ${i} finish_reason=fault" >&2
+		if is_bad_finish_reason "$fr"; then
+			echo "batch_sat: lane ${i} finish_reason=${fr}" >&2
 			return 1
 		fi
 		txt="$(jq -r '(.choices[0].message.content // "") + (.choices[0].message.reasoning_content // "")' "${dir}/sat_${i}.json" 2>/dev/null || true)"
@@ -326,6 +335,10 @@ check_sse_stream_file() {
 		fi
 		fr="$(printf '%s' "$payload" | jq -r '.choices[0].finish_reason // empty' 2>/dev/null || true)"
 		if [[ -n "$fr" ]]; then
+			if is_bad_finish_reason "$fr"; then
+				echo "sse_stream: rejected finish_reason=${fr}" >&2
+				return 1
+			fi
 			has_finish=1
 		fi
 	done < "$sse_file"

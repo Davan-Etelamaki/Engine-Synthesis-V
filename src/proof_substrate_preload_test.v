@@ -446,11 +446,13 @@ fn test_model_cpu_abliteration_eg2_loop_lora_qmmf() {
 	assert lstack.adapters.len == 1
 	// eff_scale = spec.scale (0.5) * (alpha (4.0) / rank (2)) = 1.0
 	assert math.abs(f64(lstack.adapters[0].scale) - 1.0) < 1e-6
-	assert lstack.apply_module('layers.0.q_proj', unsafe { nil }, unsafe { nil }, 1, unsafe { nil }) == 0
+	assert lstack.apply_module('layers.0.q_proj', unsafe { nil }, unsafe { nil }, 1, 4, 4, unsafe { nil }) == 0
 	mut dummy_x := u16(0)
 	mut dummy_y := u16(0)
-	// In dry_run, a_dev/b_dev are nil so apply_module cleanly returns 0 without launching CUDA.
-	assert lstack.apply_module('layers.0.q_proj', voidptr(&dummy_y), voidptr(&dummy_x), 1, unsafe { nil }) == 0
+	// In dry_run, a_dev/b_dev are nil so apply_module cleanly returns 0 on matching dims and -1 on mismatched dims.
+	assert lstack.apply_module('layers.0.q_proj', voidptr(&dummy_y), voidptr(&dummy_x), 1, 4, 4, unsafe { nil }) == 0
+	assert lstack.apply_module('layers.0.q_proj', voidptr(&dummy_y), voidptr(&dummy_x), 1, 8, 4, unsafe { nil }) == -1
+	assert lstack.apply_module('layers.0.q_proj', voidptr(&dummy_y), voidptr(&dummy_x), 1, 4, 8, unsafe { nil }) == -1
 
 	// qwen4_ext_dispatch.v: qmmf_use_half_below
 	assert model.qmmf_use_half_below(-1) == false

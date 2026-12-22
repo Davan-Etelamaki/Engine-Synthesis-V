@@ -343,9 +343,7 @@ fn gsdf_diff_metrics(got []f32, ref []f32, label string) (f64, f64) {
 // Targets: gpu_unet_forward_cfg_batched, GpuUnetCrossKvCache reuse, FreeU, PAG, LoRA.
 // Invariants: rel_l2 < 1e-3 on both branches; zero NaN/Inf; aliasing fails fast.
 fn test_unet_fast_batched_cfg_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsdf_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -595,9 +593,7 @@ fn test_unet_fast_batched_cfg_parity() {
 // Targets: gpu_unet_graph_step, Rule 33 cache-key invalidation, >= 2 replays, free_on_stream.
 // Invariants: rel_l2 < 1e-3 vs eager across changing sigma/latents/context; default-deny on CN/ToMe.
 fn test_unet_fast_step_graph_parity_and_lifecycle() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsdf_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -783,9 +779,7 @@ fn test_unet_fast_step_graph_parity_and_lifecycle() {
 // Targets: gpu_unet_apply_tome_self_attn, gpu_unet_sd_forward_with_scope, gpu_unet_forward_cfg_batched.
 // Invariants: ratio=0.0 is exact identity; ratio=0.25 finite bounded non-zero delta; bad ratio errors.
 fn test_unet_fast_tome_identity_and_active_delta() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsdf_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -983,9 +977,7 @@ fn gsdf_swap_weight_and_expect_reject(mut gw GpuModelWeights, swap_key string, l
 // Targets: gpu_unet_forward_cfg_batched, gpu_unet_sd_forward_with_scope, gpu_unet_graph_step.
 // Invariants: Step 0+1 succeed on fresh F16 weights with KV reuse; d_merged swap still fails closed.
 fn test_unet_fast_f16_lazy_promote_cross_kv_and_swap() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsdf_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -1165,9 +1157,7 @@ fn test_unet_fast_f16_lazy_promote_cross_kv_and_swap() {
 // Targets: unet_weights_epoch, unet_capture_prom_snap, unet_verify_promoted_epoch, unet_bind_cross_kv.
 // Invariants: Pure workspace delta keeps epoch identical; dev_ptr or weights_vram skew fails closed.
 fn test_unet_fast_workspace_growth_preserves_weights_epoch() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsdf_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	defer {
@@ -1268,9 +1258,7 @@ fn test_unet_fast_workspace_growth_preserves_weights_epoch() {
 // Invariants: chunks <= 64 MiB; total_vram_bytes <= 1536 MiB (zero 5.9 GiB graveyard);
 //             zero grows on steps 1..24 with exact pointer reuse; total_vram_bytes == 0 after free_all().
 fn test_gpu_buf_scope_multistep_real_cuda() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsdf_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }, 'stream_create_non_blocking returned nil'

@@ -961,7 +961,7 @@ fn (mut m Qwen4ExpModel) ensure_penalty_bufs(need_hist_b u64, need_lens_b u64) !
 fn (mut m Qwen4ExpModel) sample_prepared_logits_rows(batch ForwardBatch, sample_rows int, row_start int, c_rows int, vocab_size int, has_penalties bool, eff_seed u64, out_tokens &i32, out_logprob &f32, tag string) ! {
 	if batch.row_samplers.len == sample_rows && sample_rows > 1 {
 		rs_slice := batch.row_samplers[row_start..row_start + c_rows]
-		if c_rows > 1 && m.cfg.batch_homogeneous_sampler_enabled && row_samplers_are_homogeneous(rs_slice) {
+		if m.cfg.batch_homogeneous_sampler_enabled && can_use_batch_homog_sampler(rs_slice) {
 			rs0 := rs_slice[0]
 			b_has_pen := ((rs0.rep_penalty > 0.0 && rs0.rep_penalty != 1.0)
 				|| rs0.freq_penalty != 0.0 || rs0.pres_penalty != 0.0)
@@ -1233,11 +1233,24 @@ pub fn row_samplers_are_homogeneous(rows []RowSamplerSpec) bool {
 		ri := rows[i]
 		if ri.temperature != r0.temperature || ri.top_k != r0.top_k || ri.top_p != r0.top_p
 			|| ri.min_p != r0.min_p || ri.rep_penalty != r0.rep_penalty
-			|| ri.freq_penalty != r0.freq_penalty || ri.pres_penalty != r0.pres_penalty {
+			|| ri.freq_penalty != r0.freq_penalty || ri.pres_penalty != r0.pres_penalty
+			|| ri.rng_seed != r0.rng_seed {
 			return false
 		}
 	}
 	return true
+}
+
+// can_use_batch_homog_sampler gates the single-launch batched sampler fast path.
+// Seeded stochastic batches (temperature > 0 && rng_seed != 0) must use the per-row
+// path because the CUDA kernel XORs rng_seed with the batch row index, breaking
+// differential parity with single-row sampling.
+pub fn can_use_batch_homog_sampler(rows []RowSamplerSpec) bool {
+	if rows.len <= 1 || !row_samplers_are_homogeneous(rows) {
+		return false
+	}
+	r0 := rows[0]
+	return r0.temperature <= 0.0 || r0.rng_seed == 0
 }
 
 pub fn pack_row_sampler_histories(rows []RowSamplerSpec, use_gen bool, mut h_buf []i32, mut l_buf []i32) int {

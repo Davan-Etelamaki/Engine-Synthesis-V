@@ -340,9 +340,18 @@ pub fn load_model_manifest(dir string) !ModelManifest {
 	mut shards := []SafetensorsFile{cap: names.len}
 	mut total_bytes := u64(0)
 	mut ple_path := ''
+	mut seen_base_tensors := map[string]string{}
 	for name in names {
 		full := os.join_path(dir, name)
 		st := open_safetensors_header(full)!
+		if !name.starts_with('exl3_') {
+			for tname, _ in st.tensors {
+				if prev_shard := seen_base_tensors[tname] {
+					return error('duplicate tensor ${tname} across base shards ${prev_shard} and ${name}')
+				}
+				seen_base_tensors[tname] = name
+			}
+		}
 		total_bytes += os.file_size(full)
 		if name == 'ngram_embedding.safetensors' {
 			ple_path = full

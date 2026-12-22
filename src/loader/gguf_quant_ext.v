@@ -138,7 +138,11 @@ pub fn quant_tensor_bytes(fmt GgmlQuantFormat, nelements u64) !u64 {
 		return error('nelements ${nelements} not divisible by ${spec.name} block_size ${spec.block_size}')
 	}
 	blocks := nelements / u64(spec.block_size)
-	return blocks * u64(spec.type_bytes)
+	type_bytes := u64(spec.type_bytes)
+	if type_bytes > 0 && blocks > ~u64(0) / type_bytes {
+		return error('quant_tensor_bytes overflow for ${spec.name}: blocks=${blocks} type_bytes=${type_bytes}')
+	}
+	return blocks * type_bytes
 }
 
 pub fn detect_container_format(path string) ContainerFormat {
@@ -608,6 +612,12 @@ pub fn rans256_decode_symbols(encoded []u8, raw_freq [256]u32, count int) ![]u8 
 			state = (state << 8) | u32(encoded[pos])
 			pos++
 		}
+	}
+	if pos != encoded.len {
+		return error('trailing garbage in rANS bitstream: consumed ${pos} of ${encoded.len} bytes')
+	}
+	if state != rans_l {
+		return error('corrupt rANS final state: got ${state}, expected ${rans_l}')
 	}
 	return out
 }

@@ -24,6 +24,22 @@ extern "C" int es_philox_gumbel_max_sample_f32(
 
 namespace {
 
+#define PHILOX_CHECK(cond, fmt, ...)                                      \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            std::printf("FAIL: " fmt "\n", ##__VA_ARGS__);                \
+            return 1;                                                     \
+        }                                                                 \
+    } while (0)
+
+#define PHILOX_CHECK_BOOL(cond, fmt, ...)                                 \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            std::printf("FAIL: " fmt "\n", ##__VA_ARGS__);                \
+            return false;                                                 \
+        }                                                                 \
+    } while (0)
+
 constexpr uint32_t CPU_PHILOX_M0 = 0xD2511F53u;
 constexpr uint32_t CPU_PHILOX_M1 = 0xCD9E8D57u;
 constexpr uint32_t CPU_PHILOX_W0 = 0x9E3779B9u;
@@ -156,10 +172,7 @@ static bool run_parity_case(int batch_size, int vocab_size, float temperature, u
     cudaFree(d_rev_off);
     cudaFree(d_rev_word);
 
-    if (rc != ES_OK) {
-        std::printf("FAIL: es_philox_gumbel_max_sample_f32 returned rc=%d\n", rc);
-        return false;
-    }
+    PHILOX_CHECK_BOOL(rc == ES_OK, "es_philox_gumbel_max_sample_f32 returned rc=%d", rc);
 
     const bool greedy = (temperature <= 0.0f);
     const float inv_temp = greedy ? 1.0f : (1.0f / temperature);
@@ -185,16 +198,12 @@ static bool run_parity_case(int batch_size, int vocab_size, float temperature, u
         uint32_t exp_off = 0u, exp_word = 0u;
         cpu_revidx((uint32_t)best_id, (uint32_t)vocab_size, &exp_off, &exp_word);
 
-        if (h_tokens[b] != best_id) {
-            std::printf("FAIL: B=%d V=%d b=%d token mismatch gpu=%d cpu=%d\n",
-                        batch_size, vocab_size, b, h_tokens[b], best_id);
-            return false;
-        }
-        if (h_rev_off[b] != exp_off || h_rev_word[b] != exp_word) {
-            std::printf("FAIL: B=%d V=%d b=%d revidx mismatch gpu=(%u,%u) cpu=(%u,%u)\n",
-                        batch_size, vocab_size, b, h_rev_off[b], h_rev_word[b], exp_off, exp_word);
-            return false;
-        }
+        PHILOX_CHECK_BOOL(h_tokens[b] == best_id,
+                          "B=%d V=%d b=%d token mismatch gpu=%d cpu=%d",
+                          batch_size, vocab_size, b, h_tokens[b], best_id);
+        PHILOX_CHECK_BOOL(h_rev_off[b] == exp_off && h_rev_word[b] == exp_word,
+                          "B=%d V=%d b=%d revidx mismatch gpu=(%u,%u) cpu=(%u,%u)",
+                          batch_size, vocab_size, b, h_rev_off[b], h_rev_word[b], exp_off, exp_word);
         // Verify O(1) revidx reproduces the exact Gumbel noise bit-for-bit (or within 1 ULP for transcendentals).
         uint32_t rw[4];
         cpu_philox4x32_10(h_rev_off[b], (uint32_t)b, seed, rw);
@@ -202,11 +211,9 @@ static bool run_parity_case(int batch_size, int vocab_size, float temperature, u
         uint32_t gb_gpu = f32_bits(h_gumbel[b]);
         uint32_t gb_cpu = f32_bits(rev_g);
         uint32_t ulp_diff = (gb_gpu >= gb_cpu) ? (gb_gpu - gb_cpu) : (gb_cpu - gb_gpu);
-        if (ulp_diff > 1u || !std::isfinite(h_gumbel[b]) || f32_bits(best_g) != gb_cpu) {
-            std::printf("FAIL: B=%d V=%d b=%d gumbel mismatch gpu=%.8f (0x%08x) cpu=%.8f (0x%08x) ulp=%u\n",
-                        batch_size, vocab_size, b, h_gumbel[b], gb_gpu, rev_g, gb_cpu, ulp_diff);
-            return false;
-        }
+        PHILOX_CHECK_BOOL(ulp_diff <= 1u && std::isfinite(h_gumbel[b]) && f32_bits(best_g) == gb_cpu,
+                          "B=%d V=%d b=%d gumbel mismatch gpu=%.8f (0x%08x) cpu=%.8f (0x%08x) ulp=%u",
+                          batch_size, vocab_size, b, h_gumbel[b], gb_gpu, rev_g, gb_cpu, ulp_diff);
     }
     return true;
 }
@@ -215,10 +222,8 @@ static bool run_parity_case(int batch_size, int vocab_size, float temperature, u
 
 int main() {
     int dev_count = 0;
-    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
-        std::printf("FAIL: no CUDA device available\n");
-        return 1;
-    }
+    PHILOX_CHECK(cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0,
+                 "no CUDA device available");
 
     // 1. Open-interval [2^-24, 1 - 2^-24] clamp proof on extreme u=0 and u=1 words.
     const uint32_t h_words[6] = {
@@ -251,22 +256,16 @@ int main() {
     for (int i = 0; i < 6; ++i) {
         float cpu_u = cpu_word_to_open_u01(h_words[i]);
         float cpu_g = cpu_word_to_gumbel_f32(h_words[i]);
-        if (f32_bits(h_u[i]) != f32_bits(cpu_u)) {
-            std::printf("FAIL: clamp u bit mismatch at i=%d gpu=0x%08x cpu=0x%08x\n",
-                        i, f32_bits(h_u[i]), f32_bits(cpu_u));
-            return 1;
-        }
-        if (h_u[i] < lo_u || h_u[i] > hi_u || !std::isfinite(h_g[i])) {
-            std::printf("FAIL: clamp bounds violated at i=%d u=%.9g g=%.9g\n", i, h_u[i], h_g[i]);
-            return 1;
-        }
+        PHILOX_CHECK(f32_bits(h_u[i]) == f32_bits(cpu_u),
+                     "clamp u bit mismatch at i=%d gpu=0x%08x cpu=0x%08x",
+                     i, f32_bits(h_u[i]), f32_bits(cpu_u));
+        PHILOX_CHECK(h_u[i] >= lo_u && h_u[i] <= hi_u && std::isfinite(h_g[i]),
+                     "clamp bounds violated at i=%d u=%.9g g=%.9g", i, h_u[i], h_g[i]);
         uint32_t dg = (f32_bits(h_g[i]) >= f32_bits(cpu_g))
                           ? (f32_bits(h_g[i]) - f32_bits(cpu_g))
                           : (f32_bits(cpu_g) - f32_bits(h_g[i]));
-        if (dg > 1u) {
-            std::printf("FAIL: extreme gumbel mismatch at i=%d gpu=%.8f cpu=%.8f\n", i, h_g[i], cpu_g);
-            return 1;
-        }
+        PHILOX_CHECK(dg <= 1u,
+                     "extreme gumbel mismatch at i=%d gpu=%.8f cpu=%.8f", i, h_g[i], cpu_g);
     }
     std::printf("PASS: open-interval [2^-24, 1 - 2^-24] clamp finite on all extreme words (g_min=%.6f g_max=%.6f)\n",
                 h_g[0], h_g[5]);
@@ -279,16 +278,12 @@ int main() {
     std::printf("PASS: cross-device Philox4x32-10 Gumbel-max & O(1) revidx parity verified across 4 configs\n");
 
     // 3. Invalid-arg & zero-batch contract.
-    if (es_philox_gumbel_max_sample_f32(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 16, 1.0f, 1ULL, nullptr) == ES_OK) {
-        std::printf("FAIL: null pointers must return error\n");
-        return 1;
-    }
+    PHILOX_CHECK(es_philox_gumbel_max_sample_f32(nullptr, nullptr, nullptr, nullptr, nullptr, 1, 16, 1.0f, 1ULL, nullptr) != ES_OK,
+                 "null pointers must return error");
     int32_t dummy_tok = 0;
     float dummy_logit = 0.0f;
-    if (es_philox_gumbel_max_sample_f32(&dummy_tok, nullptr, nullptr, nullptr, &dummy_logit, 0, 16, 1.0f, 1ULL, nullptr) != ES_OK) {
-        std::printf("FAIL: batch_size=0 must return ES_OK\n");
-        return 1;
-    }
+    PHILOX_CHECK(es_philox_gumbel_max_sample_f32(&dummy_tok, nullptr, nullptr, nullptr, &dummy_logit, 0, 16, 1.0f, 1ULL, nullptr) == ES_OK,
+                 "batch_size=0 must return ES_OK");
 
     // 4. Sabotage arm:
     //    (a) Verify unclamped u=0.0f and u=1.0f produce non-finite Gumbel noise (proving clamp is essential).
@@ -297,17 +292,13 @@ int main() {
     volatile float one_u = 1.0f;
     float bad_g0 = -std::log(-std::log((float)zero_u));
     float bad_g1 = -std::log(-std::log((float)one_u));
-    if (std::isfinite(bad_g0) || std::isfinite(bad_g1)) {
-        std::printf("FAIL: sabotage arm expected non-finite Gumbel on unclamped 0.0f/1.0f\n");
-        return 1;
-    }
+    PHILOX_CHECK(!std::isfinite(bad_g0) && !std::isfinite(bad_g1),
+                 "sabotage arm expected non-finite Gumbel on unclamped 0.0f/1.0f");
     uint32_t w_good[4], w_bad[4];
     cpu_philox4x32_10(7u, 0u, 0x123456789ABCDEF0ULL, w_good);
     cpu_philox4x32_10(7u, 0u, 0x123456789ABCDEF1ULL, w_bad);
-    if (w_good[0] == w_bad[0] && w_good[1] == w_bad[1] && w_good[2] == w_bad[2] && w_good[3] == w_bad[3]) {
-        std::printf("FAIL: sabotage arm seed perturbation produced identical Philox output\n");
-        return 1;
-    }
+    PHILOX_CHECK(!(w_good[0] == w_bad[0] && w_good[1] == w_bad[1] && w_good[2] == w_bad[2] && w_good[3] == w_bad[3]),
+                 "sabotage arm seed perturbation produced identical Philox output");
     std::printf("PASS: sabotage arm caught unclamped NaN/Inf and perturbed-seed mismatch\n");
 
     // 5. CUDA-event roofline measurement on batch=4, vocab=32000 Gumbel-max sampling.
@@ -324,20 +315,16 @@ int main() {
         cudaEventCreate(&ev0);
         cudaEventCreate(&ev1);
         for (int i = 0; i < 2; ++i) {
-            if (es_philox_gumbel_max_sample_f32(d_tok, nullptr, nullptr, nullptr, d_logits,
-                                                r_batch, r_vocab, 1.0f, 0xBEEF0001ULL + (uint64_t)i, nullptr) != ES_OK) {
-                std::printf("FAIL: roofline warmup failed\n");
-                return 1;
-            }
+            PHILOX_CHECK(es_philox_gumbel_max_sample_f32(d_tok, nullptr, nullptr, nullptr, d_logits,
+                                                         r_batch, r_vocab, 1.0f, 0xBEEF0001ULL + (uint64_t)i, nullptr) == ES_OK,
+                         "roofline warmup failed");
         }
         constexpr int kIters = 10;
         cudaEventRecord(ev0, nullptr);
         for (int i = 0; i < kIters; ++i) {
-            if (es_philox_gumbel_max_sample_f32(d_tok, nullptr, nullptr, nullptr, d_logits,
-                                                r_batch, r_vocab, 1.0f, 0xBEEF0010ULL + (uint64_t)i, nullptr) != ES_OK) {
-                std::printf("FAIL: roofline iter failed\n");
-                return 1;
-            }
+            PHILOX_CHECK(es_philox_gumbel_max_sample_f32(d_tok, nullptr, nullptr, nullptr, d_logits,
+                                                         r_batch, r_vocab, 1.0f, 0xBEEF0010ULL + (uint64_t)i, nullptr) == ES_OK,
+                         "roofline iter failed");
         }
         cudaEventRecord(ev1, nullptr);
         cudaEventSynchronize(ev1);

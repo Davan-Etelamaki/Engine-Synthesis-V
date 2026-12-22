@@ -334,9 +334,7 @@ fn gsd_upload_classic_cn(mut gw GpuModelWeights, cn &ClassicControlNet, stream c
 // Targets: gpu_unet_sd_forward & gpu_controlnet_sd_forward vs unet_sd.v CPU reference.
 // Invariants: rel_l2 < 0.02, bounded max_abs, fail-fast on missing CN weights, zero NaN/Inf.
 fn test_oracle_parity_sdxl_sd15_and_classic_multi_controlnet() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsd_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -559,9 +557,7 @@ fn test_oracle_parity_sdxl_sd15_and_classic_multi_controlnet() {
 // Targets: gpu_clip_encode_prompt & gpu_t5_encode_prompt vs CPU ClipTextEncoder / T5TextEncoder.
 // Invariants: rel_l2 < 0.02, bounded max_abs, zero NaN/Inf, returned device buffers freed cleanly.
 fn test_oracle_parity_text_encoder_clip_t5_and_ti() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsd_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -975,9 +971,7 @@ fn gsd_make_vae_attn(seed u64, c int) VaeMidAttnWeights {
 // Targets: gpu_vae_kl_encode & gpu_vae_kl_decode vs vae_kl.v CPU AutoencoderKL.
 // Invariants: rel_l2 < 0.02, bounded max_abs, zero NaN/Inf across both 4-ch and 16-ch.
 fn test_oracle_parity_vae_kl_4ch_and_16ch() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gsd_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }

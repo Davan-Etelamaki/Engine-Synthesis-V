@@ -6,6 +6,7 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <math.h>
 #include <mutex>
 #include <stdint.h>
@@ -29,6 +30,22 @@ struct GrStaticBufs {
     half* norm_s_sc;
 };
 
+struct GrPrefillPrenormState {
+    half* buf = nullptr;
+    size_t cap = 0;
+    bool valid = false;
+    bool post_valid = false;
+    const float* streams_f32 = nullptr;
+    const void* hc_norm_w = nullptr;
+    const void* inject_w = nullptr;
+    const float* post_out = nullptr;
+    int32_t rows = 0;
+    int32_t hidden_dim = 0;
+    int32_t hc_mult = 0;
+    float rms_eps = 0.0f;
+    cudaStream_t stream = nullptr;
+};
+
 struct GrWorkspace {
     std::mutex mu;
     cublasHandle_t cublas = nullptr;
@@ -37,10 +54,11 @@ struct GrWorkspace {
     bool valid = false;
     bool pinned_by_graph = false;
     cudaStream_t stream = nullptr;
+    GrPrefillPrenormState prenorm;
 };
 
 GrStaticBufs get_gr_static_bufs();
-GrWorkspace& gr_workspace(cudaStream_t stream);
+GrWorkspace* gr_workspace(cudaStream_t stream);
 inline bool gr_device_supports_pdl() { return es_internal::device_supports_pdl(); }
 bool gr_stream_is_capturing(cudaStream_t stream);
 void* gr_ensure_workspace_locked(GrWorkspace& ws, size_t need_bytes, cudaStream_t stream);

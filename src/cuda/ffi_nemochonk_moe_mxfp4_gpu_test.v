@@ -113,9 +113,7 @@ fn test_nemochonk_moe_mxfp4_prewarm_scratch_gpu() {
 }
 
 fn test_nemochonk_moe_mxfp4_w1_w2_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	rows := 2
 	top_k := 3
 	num_experts := 4
@@ -539,9 +537,7 @@ fn nc_mm_mxfp4_verify_regime(rows int, top_k int, num_experts int, latent_dim in
 }
 
 fn test_nemochonk_moe_mxfp4_regimes_parity_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	// rows=1: fused decode1 path (half-warp & full-warp)
 	nc_mm_mxfp4_verify_regime(1, 3, 5, 64, 128)
 	// rows=4: graph-safe expert-grouped multi-row decode

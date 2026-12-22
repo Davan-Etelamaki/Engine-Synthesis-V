@@ -245,7 +245,7 @@ fn test_gpu_preprocess_control_fallback_and_validation() {
 	}
 
 	// CPU-only kinds always execute via preprocess_rgb_cpu identically on CPU & GPU builds.
-	for kind in [PreprocessorKind.none, .invert, .threshold] {
+	for kind in [PreprocessorKind.none, .invert, .threshold, .xdog] {
 		got := gpu_preprocess_control(kind, rgb, h, w, PreprocParams{
 			threshold: 120
 		}, stream) or { panic('gpu_preprocess_control(${kind}) failed: ${err}') }

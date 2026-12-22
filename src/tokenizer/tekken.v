@@ -137,7 +137,10 @@ fn parse_tekken_json(txt string) !TekkenTokenizer {
 	}
 	num_special := if 'default_num_special_tokens' in cfg_map {
 		v := (cfg_map['default_num_special_tokens'] or { json2.Any(tekken_default_num_special_tokens) }).int()
-		if v > 0 { v } else { tekken_default_num_special_tokens }
+		if v <= 0 || v > max_tokenizer_id {
+			return error('tekken.json invalid default_num_special_tokens ${v} (must be in [1, ${max_tokenizer_id}])')
+		}
+		v
 	} else {
 		tekken_default_num_special_tokens
 	}
@@ -157,13 +160,24 @@ fn parse_tekken_json(txt string) !TekkenTokenizer {
 	mut id_to_special := tekken_v15_default_specials()
 	if 'special_tokens' in root {
 		sp_arr := root['special_tokens'] or { json2.Any([]json2.Any{}) }.as_array()
+		mut seen_sp_ranks := map[int]string{}
 		for item in sp_arr {
 			sm := item.as_map()
 			rank := (sm['rank'] or { json2.Any(-1) }).int()
 			tstr := (sm['token_str'] or { json2.Any('') }).str()
-			if rank >= 0 && rank < num_special && tstr.len > 0 {
-				id_to_special[u32(rank)] = tstr
+			if rank < 0 || rank >= num_special {
+				return error('tekken.json special_token rank ${rank} out of bounds [0, ${num_special})')
 			}
+			if tstr.len == 0 {
+				continue
+			}
+			if prev := seen_sp_ranks[rank] {
+				if prev != tstr {
+					return error('tekken.json duplicate special_token rank ${rank} for "${tstr}" (already used by "${prev}")')
+				}
+			}
+			seen_sp_ranks[rank] = tstr
+			id_to_special[u32(rank)] = tstr
 		}
 	}
 	for id, tstr in id_to_special {
@@ -190,6 +204,12 @@ fn parse_tekken_json(txt string) !TekkenTokenizer {
 		}
 		if rank < 0 || rank > max_tokenizer_id {
 			return error('tekken.json invalid vocab rank ${rank} at index ${idx}')
+		}
+		if i64(num_special) + i64(rank) > i64(max_tokenizer_id) {
+			return error('tekken.json vocab token id ${i64(num_special) + i64(rank)} exceeds max_tokenizer_id ${max_tokenizer_id}')
+		}
+		if rank in rank_to_bytes {
+			return error('tekken.json duplicate vocab rank ${rank} at index ${idx}')
 		}
 		b64 := (vm['token_bytes'] or { json2.Any('') }).str()
 		if b64.len == 0 || b64.len > 8192 || b64.len % 4 != 0 {

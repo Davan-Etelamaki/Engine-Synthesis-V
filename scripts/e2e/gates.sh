@@ -250,18 +250,19 @@ gate_6_overflow_and_coverage() {
 	local ccov
 	ccov="$(get_json "/debug/kernel-coverage" "${TMP_DIR}/cov.json")"
 	if [[ "$ccov" == "200" ]]; then
-		local faults gmisses ghr ghr_ok
+		local faults ghits gmisses ghr ghr_ok
 		faults="$(jq -r 'if (type == "object") and has("faulted_jobs") and ((.faulted_jobs | type) == "number") then (.faulted_jobs | tostring) else "missing_or_invalid" end' "${TMP_DIR}/cov.json" 2>/dev/null || echo "invalid")"
+		ghits="$(jq -r 'if (type == "object") and has("graph_hits") and ((.graph_hits | type) == "number") then (.graph_hits | tostring) else "missing_or_invalid" end' "${TMP_DIR}/cov.json" 2>/dev/null || echo "invalid")"
 		gmisses="$(jq -r 'if (type == "object") and has("graph_misses") and ((.graph_misses | type) == "number") then (.graph_misses | tostring) else "missing_or_invalid" end' "${TMP_DIR}/cov.json" 2>/dev/null || echo "invalid")"
 		ghr="$(jq -r 'if (type == "object") and has("graph_hit_rate") and ((.graph_hit_rate | type) == "number") then (.graph_hit_rate | tostring) else "missing_or_invalid" end' "${TMP_DIR}/cov.json" 2>/dev/null || echo "invalid")"
-		if [[ "$faults" == "missing_or_invalid" || "$faults" == "invalid" || "$gmisses" == "missing_or_invalid" || "$gmisses" == "invalid" || "$ghr" == "missing_or_invalid" || "$ghr" == "invalid" ]]; then
-			fail "Gate 6b: /debug/kernel-coverage missing or non-numeric required fields (faulted_jobs=${faults}, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
+		if [[ "$faults" == "missing_or_invalid" || "$faults" == "invalid" || "$ghits" == "missing_or_invalid" || "$ghits" == "invalid" || "$gmisses" == "missing_or_invalid" || "$gmisses" == "invalid" || "$ghr" == "missing_or_invalid" || "$ghr" == "invalid" ]]; then
+			fail "Gate 6b: /debug/kernel-coverage missing or non-numeric required fields (faulted_jobs=${faults}, graph_hits=${ghits}, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
 		else
-			ghr_ok="$(awk -v r="$ghr" -v m="$gmisses" 'BEGIN{print ((r+0 >= 0.95) || (m+0 <= 2)) ? 1 : 0}')"
+			ghr_ok="$(awk -v r="$ghr" -v h="$ghits" -v m="$gmisses" 'BEGIN{print (((h+m) > 0) && ((r+0 >= 0.95) || (m+0 <= 2))) ? 1 : 0}')"
 			if [[ "$faults" == "0" && "$ghr_ok" == "1" ]]; then
-				pass "Gate 6b: /debug/kernel-coverage clean (faulted_jobs=0, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
+				pass "Gate 6b: /debug/kernel-coverage clean (faulted_jobs=0, graph_hits=${ghits}, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
 			else
-				fail "Gate 6b: /debug/kernel-coverage unhealthy (faulted_jobs=${faults}, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
+				fail "Gate 6b: /debug/kernel-coverage unhealthy (faulted_jobs=${faults}, graph_hits=${ghits}, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
 			fi
 		fi
 	else
@@ -483,7 +484,7 @@ gate_9_scaling_and_mixed_samplers() {
 		code="$(cat "${TMP_DIR}/g9/het_${i}.code" 2>/dev/null || printf '000')"
 		fr="$(jq -r '.choices[0].finish_reason // ""' "${TMP_DIR}/g9/het_res_${i}.json" 2>/dev/null || true)"
 		txt="$(jq -r '(.choices[0].message.content // "") + (.choices[0].message.reasoning_content // "")' "${TMP_DIR}/g9/het_res_${i}.json" 2>/dev/null || true)"
-		if [[ "$code" != "200" || "$fr" == "fault" || -z "$txt" ]]; then
+		if [[ "$code" != "200" ]] || is_bad_finish_reason "$fr" || [[ -z "$txt" ]]; then
 			het_ok=0
 		fi
 	done
@@ -888,7 +889,7 @@ gate_15_prod_matrix_coherence_and_alarms() {
 			"${TMP_DIR}/g15/res_c1.json" > "${TMP_DIR}/g15/c1.txt" 2>/dev/null || : > "${TMP_DIR}/g15/c1.txt"
 		jq -r '(.choices[0].message.reasoning_content // "") + "\n" + (.choices[0].message.content // "")' \
 			"${TMP_DIR}/g15/res_c2.json" > "${TMP_DIR}/g15/c2.txt" 2>/dev/null || : > "${TMP_DIR}/g15/c2.txt"
-		if [[ "$fr1" != "fault" && "$fr2" != "fault" ]] \
+		if ! is_bad_finish_reason "$fr1" && ! is_bad_finish_reason "$fr2" \
 			&& c1_res="$(check_prod_matrix_text_file "${TMP_DIR}/g15/c1.txt" "bsz2_lane1")" \
 			&& c2_res="$(check_prod_matrix_text_file "${TMP_DIR}/g15/c2.txt" "bsz2_lane2")"; then
 			pass "Gate 15c (prod_matrix_bsz2): concurrent bsz=2 both 200 coherent (${c1_res}, ${c2_res})"
@@ -941,7 +942,7 @@ gate_15_prod_matrix_coherence_and_alarms() {
 			v_fr="$(jq -r '.choices[0].finish_reason // ""' "${TMP_DIR}/g15/res_vision.json" 2>/dev/null || true)"
 			jq -r '(.choices[0].message.reasoning_content // "") + "\n" + (.choices[0].message.content // "")' \
 				"${TMP_DIR}/g15/res_vision.json" > "${TMP_DIR}/g15/vision.txt" 2>/dev/null || : > "${TMP_DIR}/g15/vision.txt"
-			if [[ "$v_fr" != "fault" ]] && v_res="$(check_prod_matrix_text_file "${TMP_DIR}/g15/vision.txt" "vision")"; then
+			if ! is_bad_finish_reason "$v_fr" && v_res="$(check_prod_matrix_text_file "${TMP_DIR}/g15/vision.txt" "vision")"; then
 				pass "Gate 15e (prod_matrix_vision): vision 200 coherent, 0 <unk> collapse, 0 loops (${v_res})"
 			else
 				fail "Gate 15e (prod_matrix_vision): failed (fr=${v_fr} ${v_res:-fail})"

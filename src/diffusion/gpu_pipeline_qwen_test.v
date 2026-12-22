@@ -1441,3 +1441,13 @@ fn test_guidance_clamp_zero_origin_rescale_parity() {
 	apply_cfg_rescale_f64(mut varying, [2.0, 2.0, 2.0, 2.0], 1.0)
 	assert varying == [1.0, 2.0, 4.0, 5.0]
 }
+
+fn test_qp_effective_guidance_mode_pag_zero_falls_back_to_cfg() {
+	assert qp_effective_guidance_mode(.pag, 0.0) == .cfg
+	assert qp_effective_guidance_mode(.pag, -0.5) == .cfg
+	assert qp_effective_guidance_mode(.pag, 1.5) == .pag
+	for mode in [GuidanceMode.cfg, .cfg_zero_star, .apg, .nag] {
+		assert qp_effective_guidance_mode(mode, 0.0) == mode
+		assert qp_effective_guidance_mode(mode, 1.5) == mode
+	}
+}

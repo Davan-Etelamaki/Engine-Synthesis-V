@@ -2934,6 +2934,131 @@ async function runAssistantStream() {
         const reader = resp.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let buf = '';
+        let curEvent = 'message';
+        let curData = [];
+        const formatChatSseError = (parsed, rawStr) => {
+            if (parsed && typeof parsed === 'object') {
+                const errObj = parsed['error'];
+                if (errObj && typeof errObj === 'object') {
+                    const code = typeof errObj['code'] === 'string'
+                        ? errObj['code']
+                        : (typeof errObj['type'] === 'string' ? errObj['type'] : '');
+                    const msg = typeof errObj['message'] === 'string' ? errObj['message'] : '';
+                    return (code ? '[' + code + '] ' : '') + (msg || 'Stream error');
+                }
+                if (typeof errObj === 'string' && errObj.length > 0) {
+                    return errObj;
+                }
+                if (typeof parsed['message'] === 'string' && parsed['message'].length > 0) {
+                    const code = typeof parsed['code'] === 'string' ? parsed['code'] : '';
+                    return (code ? '[' + code + '] ' : '') + parsed['message'];
+                }
+            }
+            return rawStr ? rawStr.slice(0, 200) : 'Stream error';
+        };
+        const dispatchChatSseEvent = () => {
+            if (curData.length === 0) {
+                curEvent = 'message';
+                return;
+            }
+            const dataStr = curData.join('\n').trim();
+            const evt = curEvent;
+            curEvent = 'message';
+            curData = [];
+            if (dataStr === '[DONE]' || dataStr.length === 0) {
+                if (evt === 'error') {
+                    throw new Error('Stream error');
+                }
+                return;
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(dataStr);
+            }
+            catch (_e) {
+                if (evt === 'error') {
+                    throw new Error(dataStr.slice(0, 200) || 'Malformed SSE error event');
+                }
+                return;
+            }
+            if (evt === 'error' || (parsed && (parsed['type'] === 'error' || (parsed['error'] !== undefined && parsed['error'] !== null)))) {
+                throw new Error(formatChatSseError(parsed, dataStr));
+            }
+            const usage = parsed['usage'];
+            if (usage !== undefined && usage !== null) {
+                if (typeof usage['prompt_tokens'] === 'number')
+                    promptTokens = usage['prompt_tokens'];
+                if (typeof usage['completion_tokens'] === 'number')
+                    completionTokens = usage['completion_tokens'];
+                if (typeof usage['spec_accept_rate'] === 'number') {
+                    streamSpecAlpha = usage['spec_accept_rate'];
+                }
+                else if (typeof usage['draft_accept_rate'] === 'number') {
+                    streamSpecAlpha = usage['draft_accept_rate'];
+                }
+            }
+            const choices = parsed['choices'];
+            if (!Array.isArray(choices) || choices.length === 0) {
+                return;
+            }
+            const delta = choices[0]['delta'];
+            if (delta === undefined || delta === null) {
+                return;
+            }
+            const rChunk = (typeof delta['reasoning_content'] === 'string' ? delta['reasoning_content'] : '')
+                + (typeof delta['reasoning'] === 'string' ? delta['reasoning'] : '');
+            const cChunk = typeof delta['content'] === 'string' ? delta['content'] : '';
+            if (rChunk.length > 0 || cChunk.length > 0) {
+                if (tFirstToken === 0) {
+                    tFirstToken = performance.now();
+                }
+                chunkCount++;
+                explicitReasoning += rChunk;
+                rawContent += cChunk;
+            }
+            const tcDelta = delta['tool_calls'];
+            if (Array.isArray(tcDelta)) {
+                if (tFirstToken === 0) {
+                    tFirstToken = performance.now();
+                }
+                for (const tc of tcDelta) {
+                    const idx = typeof tc['index'] === 'number' ? tc['index'] : 0;
+                    if (toolMap[idx] === undefined) {
+                        toolMap[idx] = { id: '', type: 'function', name: '', arguments: '' };
+                    }
+                    if (typeof tc['id'] === 'string' && tc['id'].length > 0) {
+                        toolMap[idx].id = tc['id'];
+                    }
+                    if (typeof tc['type'] === 'string' && tc['type'].length > 0) {
+                        toolMap[idx].type = tc['type'];
+                    }
+                    const fnObj = tc['function'];
+                    if (fnObj !== undefined && fnObj !== null) {
+                        if (typeof fnObj['name'] === 'string')
+                            toolMap[idx].name += fnObj['name'];
+                        if (typeof fnObj['arguments'] === 'string')
+                            toolMap[idx].arguments += fnObj['arguments'];
+                    }
+                }
+            }
+            syncAssistantDom();
+        };
+        const processChatSseLine = (rawLine) => {
+            const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+            if (line === '') {
+                dispatchChatSseEvent();
+            }
+            else if (line.startsWith(':')) {
+                // SSE comment heartbeat
+            }
+            else if (line.startsWith('event:')) {
+                curEvent = line.slice(6).trim() || 'message';
+            }
+            else if (line.startsWith('data:')) {
+                const v = line.slice(5);
+                curData.push(v.startsWith(' ') ? v.slice(1) : v);
+            }
+        };
         while (true) {
             const { value, done } = await reader.read();
             if (done) {
@@ -2942,82 +3067,18 @@ async function runAssistantStream() {
             buf += decoder.decode(value, { stream: true });
             let nlIdx = buf.indexOf('\n');
             while (nlIdx >= 0) {
-                const line = buf.slice(0, nlIdx).trim();
+                const rawLine = buf.slice(0, nlIdx);
                 buf = buf.slice(nlIdx + 1);
                 nlIdx = buf.indexOf('\n');
-                if (!line.startsWith('data:')) {
-                    continue;
-                }
-                const dataStr = line.slice(5).trim();
-                if (dataStr === '[DONE]' || dataStr.length === 0) {
-                    continue;
-                }
-                let parsed;
-                try {
-                    parsed = JSON.parse(dataStr);
-                }
-                catch (_e) {
-                    continue;
-                }
-                const usage = parsed['usage'];
-                if (usage !== undefined && usage !== null) {
-                    if (typeof usage['prompt_tokens'] === 'number')
-                        promptTokens = usage['prompt_tokens'];
-                    if (typeof usage['completion_tokens'] === 'number')
-                        completionTokens = usage['completion_tokens'];
-                    if (typeof usage['spec_accept_rate'] === 'number') {
-                        streamSpecAlpha = usage['spec_accept_rate'];
-                    }
-                    else if (typeof usage['draft_accept_rate'] === 'number') {
-                        streamSpecAlpha = usage['draft_accept_rate'];
-                    }
-                }
-                const choices = parsed['choices'];
-                if (!Array.isArray(choices) || choices.length === 0) {
-                    continue;
-                }
-                const delta = choices[0]['delta'];
-                if (delta === undefined || delta === null) {
-                    continue;
-                }
-                const rChunk = (typeof delta['reasoning_content'] === 'string' ? delta['reasoning_content'] : '')
-                    + (typeof delta['reasoning'] === 'string' ? delta['reasoning'] : '');
-                const cChunk = typeof delta['content'] === 'string' ? delta['content'] : '';
-                if (rChunk.length > 0 || cChunk.length > 0) {
-                    if (tFirstToken === 0) {
-                        tFirstToken = performance.now();
-                    }
-                    chunkCount++;
-                    explicitReasoning += rChunk;
-                    rawContent += cChunk;
-                }
-                const tcDelta = delta['tool_calls'];
-                if (Array.isArray(tcDelta)) {
-                    if (tFirstToken === 0) {
-                        tFirstToken = performance.now();
-                    }
-                    for (const tc of tcDelta) {
-                        const idx = typeof tc['index'] === 'number' ? tc['index'] : 0;
-                        if (toolMap[idx] === undefined) {
-                            toolMap[idx] = { id: '', type: 'function', name: '', arguments: '' };
-                        }
-                        if (typeof tc['id'] === 'string' && tc['id'].length > 0) {
-                            toolMap[idx].id = tc['id'];
-                        }
-                        if (typeof tc['type'] === 'string' && tc['type'].length > 0) {
-                            toolMap[idx].type = tc['type'];
-                        }
-                        const fnObj = tc['function'];
-                        if (fnObj !== undefined && fnObj !== null) {
-                            if (typeof fnObj['name'] === 'string')
-                                toolMap[idx].name += fnObj['name'];
-                            if (typeof fnObj['arguments'] === 'string')
-                                toolMap[idx].arguments += fnObj['arguments'];
-                        }
-                    }
-                }
-                syncAssistantDom();
+                processChatSseLine(rawLine);
             }
+        }
+        buf += decoder.decode();
+        if (buf.length > 0) {
+            processChatSseLine(buf);
+        }
+        if (curData.length > 0) {
+            dispatchChatSseEvent();
         }
         const inlineFinal = splitInlineThink(rawContent);
         asstTurn.text = inlineFinal.answer;
@@ -10119,18 +10180,26 @@ function imgStudioBuildLayerStackSummary(turn) {
         })),
     };
 }
+const IMG_STUDIO_SERVER_EXEC_OPS = new Set([
+    'tone.levels', 'tone.curves', 'tone.balance', 'tone.white_balance',
+    'tone.hsl', 'tone.shadow_highlight', 'tone.colorize', 'tone.gradient_map',
+    'tone.quantize', 'tone.desaturate', 'tone.auto_balance', 'tone.scan_cleanup',
+    'fx.sharpen', 'fx.blur', 'fx.vignette', 'fx.grain', 'fx.pixelate',
+    'style.set',
+    'sel.shape', 'sel.wand', 'sel.color_range', 'sel.subject', 'sel.modify', 'sel.bool',
+    'xform.perspective', 'xform.liquify',
+    'draw.fill', 'draw.clone', 'draw.heal', 'draw.dodge_burn',
+    'comp.clarity', 'comp.dehaze', 'comp.flatten_shadows', 'comp.adaptive_threshold',
+    'comp.freq_color_lock', 'comp.refine_mask', 'comp.over_linear', 'comp.pyramid_blend',
+    'comp.gradient_clone',
+]);
 function imgStudioIsServerPixelOp(opName) {
     const k = String(opName || '').trim().toLowerCase();
-    return k.startsWith('tone.')
+    return IMG_STUDIO_SERVER_EXEC_OPS.has(k)
+        || k.startsWith('tone.')
         || k.startsWith('fx.')
-        || k === 'style.set'
         || k.startsWith('sel.')
-        || k === 'xform.perspective'
-        || k === 'xform.liquify'
-        || k === 'draw.clone'
-        || k === 'draw.heal'
-        || k === 'draw.dodge_burn'
-        || k === 'draw.fill';
+        || k.startsWith('comp.');
 }
 function imgStudioFlattenPoints(pts) {
     if (!Array.isArray(pts) || pts.length === 0)
@@ -10324,7 +10393,21 @@ async function imgStudioExecuteEditorOps(ops, opts) {
                     out.error = 'cancelled';
                     return true;
                 }
-                // Graceful fallback when /v1/image/ops is offline/unavailable: apply local exposure/gamma, cutout, and style badges.
+                const httpStatus = (e && typeof e.status === 'number') ? e.status : 0;
+                const errMsg = String((e && typeof e.message === 'string' && e.message) ? e.message : (e || 'Server op request failed')).slice(0, 400);
+                // Fail closed on HTTP 4xx/5xx validation/execution errors and unless offline fallback is explicitly opted in.
+                if (httpStatus >= 400 || !o.allowLocalFallback) {
+                    out.ok = false;
+                    out.error = errMsg;
+                    batch.forEach((bOp) => {
+                        const nm = String(bOp.op || bOp.type || 'op').toLowerCase();
+                        out.skippedOps.push(nm + ': ' + (httpStatus >= 400 ? ('HTTP ' + httpStatus + ' ') : '') + errMsg);
+                    });
+                    if (typeof imgStudioSetStatus === 'function')
+                        imgStudioSetStatus('Server op failed: ' + errMsg, undefined, true);
+                    return false;
+                }
+                // Explicit offline-only fallback when /v1/image/ops is unreachable and opts.allowLocalFallback === true.
                 let fallbackMutated = false;
                 batch.forEach((bOp) => {
                     const nm = String(bOp.op || bOp.type || '').toLowerCase();

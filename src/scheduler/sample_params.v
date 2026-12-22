@@ -1,5 +1,13 @@
 module scheduler
 
+import math
+
+// is_finite_f32 returns true when x is neither NaN nor positive/negative infinity.
+fn is_finite_f32(x f32) bool {
+	xd := f64(x)
+	return !math.is_nan(xd) && !math.is_inf(xd, 0)
+}
+
 // SampleParams carries per-lane sampling configuration for heterogeneous batches
 // so concurrent lanes can mix greedy, stochastic, top-k/top-p, seed, and penalty
 // settings inside one batched forward step without forcing homogeneous fallback.
@@ -17,13 +25,21 @@ pub:
 
 pub fn (p SampleParams) normalized() SampleParams {
 	return SampleParams{
-		temperature:  if p.temperature > 0.0 { p.temperature } else { f32(0.0) }
+		temperature:  if is_finite_f32(p.temperature) && p.temperature > 0.0 {
+			p.temperature
+		} else {
+			f32(0.0)
+		}
 		top_p:        if p.top_p > 0.0 && p.top_p <= 1.0 { p.top_p } else { f32(1.0) }
 		top_k:        if p.top_k > 0 { p.top_k } else { 0 }
 		min_p:        if p.min_p > 0.0 && p.min_p <= 1.0 { p.min_p } else { f32(0.0) }
-		rep_penalty:  if p.rep_penalty > 0.0 { p.rep_penalty } else { f32(1.0) }
-		freq_penalty: p.freq_penalty
-		pres_penalty: p.pres_penalty
+		rep_penalty:  if is_finite_f32(p.rep_penalty) && p.rep_penalty > 0.0 {
+			p.rep_penalty
+		} else {
+			f32(1.0)
+		}
+		freq_penalty: if is_finite_f32(p.freq_penalty) { p.freq_penalty } else { f32(0.0) }
+		pres_penalty: if is_finite_f32(p.pres_penalty) { p.pres_penalty } else { f32(0.0) }
 		seed:         p.seed
 	}
 }

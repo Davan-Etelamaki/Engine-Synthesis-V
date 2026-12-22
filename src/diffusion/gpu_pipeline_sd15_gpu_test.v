@@ -232,9 +232,7 @@ fn s15_cpu_conv1x1(x []f32, w []f32, b []f32, n int, c_in int, c_out int, hw int
 }
 
 fn test_sd15_real_head_dims_40_80_160_sdpa_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s15_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	defer {
@@ -267,9 +265,7 @@ fn test_sd15_real_head_dims_40_80_160_sdpa_parity() {
 }
 
 fn test_sd15_real_scale_conv_and_split_groupnorm_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s15_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	defer {
@@ -546,9 +542,7 @@ fn test_sd15_real_scale_conv_and_split_groupnorm_parity() {
 }
 
 fn test_sd15_exl3_5bit_k640_k768_rows1_vs_rows64_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s15_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	defer {
@@ -953,9 +947,7 @@ fn s15_fast_unet_weights(cfg &SdUnetConfig, seed u64) SdUnetWeights {
 }
 
 fn test_sd15_unet_h8_hd40_80_bsz1_bsz2_graph_vs_cpu_oracle() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s15_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -1109,9 +1101,7 @@ fn s15_gelu_tanh_f64(x f64) f64 {
 // 5. diff_channel_norm_bf16 (VAE scaling_factor=0.18215 inverse decode)
 // 6. Analytic 20-step DDIM & DPM++ 2M ODE convergence on SD1.5 schedules
 fn test_sd15_untested_512_vae_geglu_b2_and_ode_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	s15_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	defer {

@@ -5,6 +5,9 @@
 // real phash restore from HostKvStreamPool, and VMM double-free guard.
 module kv
 
+import os
+import storage
+
 fn test_gdn_partial_accept_matches_sequential_oracle() {
 	draft := [u32(3), 7, 11, 13, 17]
 	kept := 2
@@ -415,4 +418,184 @@ fn test_pagetable_reset_clears_ram_disk_host_pool_and_sys_stash() {
 	assert pt.sys_stash.len == 0
 	assert pt.pinned_sys_pages.len == 0
 	assert pt.user_branch_pages.len == 0
+}
+
+fn test_pagetable_clear_ram_and_host_kv() {
+	mut pt := new_page_table(4, 16, false, false)
+	pt.configure_host_kv(64, 4)
+	defer {
+		pt.close_pools()
+	}
+	ph1 := u64(0x111222)
+	ph2 := u64(0x333444)
+	payload := []u8{len: 2048, init: u8(0x55)}
+	pt.store_offloaded_prefix_page(ph1, payload) or { panic(err) }
+	pt.store_offloaded_prefix_page(ph2, payload) or { panic(err) }
+	pt.pending_ram_demotions << ph1
+	pt.host_kv_owners[ph1] = HostKvOwnerLoc{
+		seq_id:   1
+		page_idx: 0
+		pid:      0
+	}
+	pt.host_kv_pool.alloc_slabs_count = 3
+	assert pt.ram_pages.len == 2
+	assert pt.ram_bytes_used == 4096
+	assert pt.host_kv_pool.pages.len == 2
+
+	cleared := pt.clear_ram_and_host_kv()
+	assert cleared == 2
+	assert pt.ram_pages.len == 0
+	assert pt.ram_lru_prev.len == 0
+	assert pt.ram_lru_next.len == 0
+	assert pt.ram_lru_head == 0
+	assert pt.ram_lru_tail == 0
+	assert pt.ram_lru_len == 0
+	assert pt.ram_bytes_used == 0
+	assert pt.pending_ram_demotions.len == 0
+	assert pt.host_kv_owners.len == 0
+	assert pt.host_kv_pool.pages.len == 0
+	assert pt.host_kv_pool.used_host_bytes == 0
+	assert pt.host_kv_pool.alloc_slabs_count == 0
+	assert pt.host_kv_pool.hot_tracker.resident_count() == 0
+	assert !pt.has_offloaded_prefix_page(ph1)
+	assert !pt.has_offloaded_prefix_page(ph2)
+	// Clearing an already-empty pool returns 0.
+	assert pt.clear_ram_and_host_kv() == 0
+}
+
+fn test_pagetable_reset_invokes_on_free_page_and_clears_all_pools() {
+	mut pt := new_page_table(4, 16, false, false)
+	pt.configure_host_chats(2)
+	mut freed := []int{}
+	freed_ptr := &freed
+	pt.on_free_page = fn [freed_ptr] (pid int) {
+		unsafe {
+			(*freed_ptr) << pid
+		}
+	}
+	pid := pt.alloc_page(false) or { panic(err) }
+	pt.provenance.issue_stamp(pid)
+	pt.prefix_ring.packs = 7
+	_ = pt.branch_wb.enqueue(1, 2, pt.provenance.stamps[pid], [u8(1), 2])
+	pt.typed_history.put(KvDomainEntry{ key: 1, domain: .token })
+	pt.recurrent_tape.record(.conv_window, 1, [f32(1.0)])
+	pt.response_cache.entries[u64(42)] = ResponseCacheEntry{}
+	pt.host_chats_pool.put_chat('chat-1', [u8(9), 8], [u8(7)]) or { panic(err) }
+
+	orig_chats_max := pt.host_chats_pool.max_bytes
+	orig_tape_max := pt.recurrent_tape.max_frames
+	orig_resp_cap := pt.response_cache.capacity
+	orig_ring_cap := pt.prefix_ring.slot_cap_bytes
+
+	pt.reset(4)
+	assert freed == [pid]
+	assert pt.provenance.stamps.len == 0
+	assert pt.prefix_ring.packs == 0
+	assert pt.prefix_ring.slot_cap_bytes == orig_ring_cap
+	assert pt.branch_wb.pending.len == 0
+	assert pt.typed_history.entries.len == 0
+	assert pt.typed_history.counts.len == 0
+	assert pt.recurrent_tape.frames.len == 0
+	assert pt.recurrent_tape.max_frames == orig_tape_max
+	assert pt.response_cache.entries.len == 0
+	assert pt.response_cache.capacity == orig_resp_cap
+	assert pt.host_chats_pool.chats.len == 0
+	assert pt.host_chats_pool.used_bytes == 0
+	assert pt.host_chats_pool.max_bytes == orig_chats_max
+}
+
+fn test_radix_tree_set_cache_salt_unpins_tier_pt_pages() {
+	mut pt := new_page_table(4, 4, false, false)
+	p0 := pt.alloc_page(false) or { panic(err) }
+	p1 := pt.alloc_page(false) or { panic(err) }
+	pt.pin_pages([p0, p1])
+	assert pt.pages[p0].ref_count == 2
+	assert pt.pages[p1].ref_count == 2
+
+	mut rt := new_radix_tree()
+	rt.tier_pt = &pt
+	rt.set_cache_salt(u64(0x1111), 'lora_a', 'nvfp4')
+	_, _ = rt.insert_prefix_with_state_tracked([u32(1), 2, 3, 4, 5, 6, 7, 8], [p0, p1],
+		4, -1, 0)
+	_ = rt.compact_interior_checkpoints()
+	rt.gdsf_clock = 5.0
+	rt.last_replaced_ckpt = 9
+
+	rt.set_cache_salt(u64(0x2222), 'lora_a', 'nvfp4')
+	assert pt.pages[p0].ref_count == 1
+	assert pt.pages[p1].ref_count == 1
+	assert rt.cached_pages() == 0
+	assert rt.gdsf_clock == 0.0
+	assert rt.last_replaced_ckpt == -1
+}
+
+fn test_gdn_milestone_contains_and_evict_slot_disk_keys() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_gdn_disk_test_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	mut dt := storage.new_disk_tier(tmp_dir, 16)
+	defer {
+		dt.close_all()
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut mc := new_gdn_milestone_cache(2)
+	mc.configure_slabs(1, 16, 16)
+	defer {
+		mc.free_slabs()
+	}
+	mc.attach_disk_tier(&dt)
+
+	h1 := u64(0xdeadbeef12345678)
+	mut s1 := mc.alloc_slot(1, 8, [i64(1)], 4) or { panic('alloc_slot failed') }
+	s1.chained_hash = h1
+	mc.spill_slab_to_disk(s1) or { panic(err) }
+	assert dt.has_page(gdn_ckpt_disk_key(1))
+	assert dt.has_page(gdn_hash_disk_key(h1))
+	assert mc.contains(1)
+
+	// Evict ckpt 1 from RAM by allocating ckpt 2 into the single slab.
+	h2 := u64(0xcafebabe87654321)
+	mut s2 := mc.alloc_slot(2, 12, [i64(2)], 4) or { panic('alloc_slot 2 failed') }
+	s2.chained_hash = h2
+	assert mc.contains(1) // still present on disk
+
+	// If the underlying disk page vanishes, contains() must return false.
+	assert dt.delete_page(gdn_ckpt_disk_key(1))
+	assert !mc.contains(1)
+
+	// Spill ckpt 2 and evict it: both ckpt and hash disk keys must be deleted.
+	mc.spill_slab_to_disk(s2) or { panic(err) }
+	assert dt.has_page(gdn_ckpt_disk_key(2))
+	assert dt.has_page(gdn_hash_disk_key(h2))
+	// Recycle slab with ckpt 3 first so evict_slot(2) must rely on tracked hash.
+	_ = mc.alloc_slot(3, 16, [i64(3)], 4) or { panic('alloc_slot 3 failed') }
+	mc.evict_slot(2)
+	assert !dt.has_page(gdn_ckpt_disk_key(2))
+	assert !dt.has_page(gdn_hash_disk_key(h2))
+	assert !mc.contains(2)
+}
+
+fn test_enforce_os_ram_floor_retains_ram_on_demote_failure() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_ram_floor_test_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	mut dt := storage.new_disk_tier(tmp_dir, 16)
+	defer {
+		dt.close_all()
+		os.rmdir_all(tmp_dir) or {}
+	}
+	mut pt := new_page_table(4, 16, false, false)
+	pt.configure_host_kv(64, 4)
+	pt.disk_tier = &dt
+	defer {
+		pt.close_pools()
+	}
+	ph := u64(0x998877)
+	payload := []u8{len: 1024, init: u8(0x33)}
+	pt.store_offloaded_prefix_page(ph, payload) or { panic(err) }
+	assert ph in pt.ram_pages
+	// Remove host_kv_pool backing so demote_ram_to_disk fails cleanly.
+	assert pt.host_kv_pool.remove_page(ph, 0)
+	evicted := pt.enforce_os_ram_floor(0, 4096)
+	assert evicted == 0
+	assert ph in pt.ram_pages
+	assert pt.ram_bytes_used == 1024
 }

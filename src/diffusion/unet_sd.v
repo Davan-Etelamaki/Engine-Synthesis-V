@@ -1214,9 +1214,7 @@ pub fn run_sd_unet_denoising(pipe &SdUnetPipeline, params SdUnetDenoiseParams) !
 				.dpmpp_2m {
 					x0 := convert_pred_to_x0_f64(s64, v1, sigma, .eps)!
 					_ = ms_state.current_order()
-					a_s := 1.0 / math.sqrt(1.0 + sigma * sigma)
-					a_t := 1.0 / math.sqrt(1.0 + sigma_next * sigma_next)
-					next64 = ms_state.step_f64(s64, x0, a_s, math.max(1e-6, sigma), a_t,
+					next64 = ms_state.step_f64(s64, x0, 1.0, math.max(1e-6, sigma), 1.0,
 						sigma_next)!
 				}
 				.unipc {

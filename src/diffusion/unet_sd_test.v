@@ -1098,3 +1098,104 @@ fn test_sd_unet_spectral_balance_config_wiring() {
 		SdxlMicroCond{}, []LoraUnit{}, []ControlNetUnit{}, [][]f32{}, 0, 0, f32(0.0))!
 	assert out_uni == out_base
 }
+
+fn test_unet_cpu_dpmpp_2m_ve_coordinates_analytical_oracle() {
+	// 1. Pure VE coordinates (alpha_s = alpha_t = 1.0) integrate constant x0 exactly
+	//    across a multi-step sigma schedule, whereas mixed VP/VE alphas diverge.
+	x0_true := [1.5, -2.0, 0.75, 3.25]
+	eps_true := [-0.5, 1.25, -1.0, 0.5]
+	sigmas_ve := [4.0, 2.0, 1.0, 0.5, 0.0]
+	mut x_ve := []f64{len: x0_true.len}
+	mut x_mixed := []f64{len: x0_true.len}
+	for i := 0; i < x0_true.len; i++ {
+		v := x0_true[i] + sigmas_ve[0] * eps_true[i]
+		x_ve[i] = v
+		x_mixed[i] = v
+	}
+	mut st_ve := MultistepSolverState{}
+	mut st_mixed := MultistepSolverState{}
+	mut max_mixed_err := 0.0
+	for step := 0; step < sigmas_ve.len - 1; step++ {
+		s := sigmas_ve[step]
+		sn := sigmas_ve[step + 1]
+		x_ve = st_ve.step_f64(x_ve, x0_true, 1.0, math.max(1e-6, s), 1.0, sn)!
+		a_s := 1.0 / math.sqrt(1.0 + s * s)
+		a_t := 1.0 / math.sqrt(1.0 + sn * sn)
+		x_mixed = st_mixed.step_f64(x_mixed, x0_true, a_s, math.max(1e-6, s), a_t, sn)!
+		for i := 0; i < x0_true.len; i++ {
+			want := x0_true[i] + sn * eps_true[i]
+			assert math.abs(x_ve[i] - want) < 1e-12, 'VE mismatch step=${step} i=${i}: ${x_ve[i]} vs ${want}'
+			dm := math.abs(x_mixed[i] - want)
+			if dm > max_mixed_err {
+				max_mixed_err = dm
+			}
+		}
+	}
+	assert max_mixed_err > 1e-3, 'expected mixed VP/VE coordinates to diverge on intermediate steps, got ${max_mixed_err}'
+
+	// 2. End-to-end run_sd_unet_denoising(.dpmpp_2m) matches manual VE MultistepSolverState oracle.
+	cfg := SdUnetConfig{
+		in_channels:           4
+		out_channels:          4
+		block_channels:        [4, 8]
+		layers_per_block:      1
+		transformer_depths:    [0, 0]
+		mid_transformer_depth: 0
+		attention_head_dim:    4
+		context_dim:           4
+		time_embed_dim:        8
+		num_groups:            2
+	}
+	w := init_sd_unet_deterministic_weights(cfg, u64(99))!
+	pipe := SdUnetPipeline{
+		cfg:     cfg
+		weights: w
+	}
+	ctx := philox_randn_f32(u64(123), 2 * 4)
+	neg_ctx := philox_randn_f32(u64(124), 2 * 4)
+	res := run_sd_unet_denoising(&pipe, SdUnetDenoiseParams{
+		width:       4
+		height:      4
+		steps:       4
+		cfg_scale:   3.0
+		denoise:     1.0
+		sampler:     .dpmpp_2m
+		scheduler:   .karras
+		seed:        55
+		pos_context: ctx
+		pos_ctx_len: 2
+		neg_context: neg_ctx
+		neg_ctx_len: 2
+	})!
+	noise := philox_randn_f32(u64(55), 4 * 4 * 4)
+	mut lat_ref := []f32{len: noise.len}
+	for i := 0; i < noise.len; i++ {
+		lat_ref[i] = f32(res.sigmas[0] * f64(noise[i]))
+	}
+	mut ref_state := MultistepSolverState{}
+	for i := 0; i < 4; i++ {
+		step_frac := f32(i) / f32(4)
+		sigma := res.sigmas[i]
+		sigma_next := res.sigmas[i + 1]
+		mut s64 := []f64{len: lat_ref.len}
+		for j, v in lat_ref {
+			s64[j] = f64(v)
+		}
+		pred_next32 := sd_unet_denoise_step_rescaled(&pipe, lat_ref, 4, 4, f32(sigma),
+			f32(sigma_next), 3.0, 0.0, ctx, 2, []f32{}, neg_ctx, 2, []f32{}, SdxlMicroCond{},
+			[]LoraUnit{}, []ControlNetUnit{}, [][]f32{}, 0, 0, step_frac)!
+		mut v1 := []f64{len: lat_ref.len}
+		if sigma != sigma_next {
+			inv_dt := 1.0 / (sigma_next - sigma)
+			for j := 0; j < lat_ref.len; j++ {
+				v1[j] = (f64(pred_next32[j]) - s64[j]) * inv_dt
+			}
+		}
+		x0 := convert_pred_to_x0_f64(s64, v1, sigma, .eps)!
+		next64 := ref_state.step_f64(s64, x0, 1.0, math.max(1e-6, sigma), 1.0, sigma_next)!
+		for j, nv in next64 {
+			lat_ref[j] = f32(nv)
+		}
+	}
+	assert res.latent == lat_ref, 'run_sd_unet_denoising(.dpmpp_2m) did not match VE MultistepSolverState oracle'
+}

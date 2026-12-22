@@ -252,7 +252,7 @@ fn sanitize_prompt_assist_path_d(raw string) string {
 		}
 		is_cmd := ch in [`M`, `m`, `L`, `l`, `H`, `h`, `V`, `v`, `C`, `c`, `S`, `s`, `Q`, `q`,
 			`T`, `t`, `A`, `a`, `Z`, `z`]
-		is_num := (ch >= `0` && ch <= `9`) || ch in [`.`, `,`, `+`, `-`, ` `, `\t`, `\r`, `\n`]
+		is_num := (ch >= `0` && ch <= `9`) || ch in [`.`, `,`, `+`, `-`, `e`, `E`, ` `, `\t`, `\r`, `\n`]
 		if is_cmd || is_num {
 			out << ch
 		} else {
@@ -586,6 +586,53 @@ fn svg_find_disallowed_tag(low string) string {
 	return ''
 }
 
+fn svg_style_has_css_escape(low string) bool {
+	mut pos := 0
+	for pos + 5 < low.len {
+		rel := low[pos..].index('style') or { return false }
+		idx := pos + rel
+		prev_ok := idx == 0 || low[idx - 1] in [` `, `\t`, `\r`, `\n`, `\f`, `/`, `"`, `'`]
+		if prev_ok {
+			mut k := idx + 5
+			for k < low.len && low[k] in [` `, `\t`, `\r`, `\n`, `\f`] {
+				k++
+			}
+			if k < low.len && low[k] == `=` {
+				k++
+				for k < low.len && low[k] in [` `, `\t`, `\r`, `\n`, `\f`] {
+					k++
+				}
+				if k >= low.len {
+					return false
+				}
+				q := low[k]
+				if q == `"` || q == `'` {
+					end := low[k + 1..].index_u8(q)
+					if end < 0 {
+						return true
+					}
+					if low[k + 1..k + 1 + end].contains('\\') {
+						return true
+					}
+					pos = k + 1 + end + 1
+					continue
+				}
+				mut end := k
+				for end < low.len && low[end] !in [` `, `\t`, `\r`, `\n`, `\f`, `>`] {
+					end++
+				}
+				if low[k..end].contains('\\') {
+					return true
+				}
+				pos = end
+				continue
+			}
+		}
+		pos = idx + 5
+	}
+	return false
+}
+
 fn sanitize_prompt_assist_svg(raw string) !string {
 	trimmed := raw.trim_space()
 	if trimmed.len == 0 {
@@ -651,6 +698,9 @@ fn sanitize_prompt_assist_svg(raw string) !string {
 	}
 	if svg_strip_text_element_bodies(scan_low).contains('//') {
 		return error('svg rejected: forbidden token //')
+	}
+	if svg_style_has_css_escape(scan_low) {
+		return error('svg rejected: CSS backslash escape in style attribute forbidden')
 	}
 	if svg_has_external_url(scan_low) {
 		return error('svg rejected: external or invalid url() forbidden')

@@ -522,3 +522,27 @@ fn test_flux1_and_flux2_end_to_end_pipeline_determinism() {
 	img2b := p2.generate_txt2img(req2, unsafe { nil }, []FluxControlInput{}, unsafe { nil }, unsafe { nil }) or { panic(err) }
 	assert img2a.data == img2b.data && img2a.format == .jpeg
 }
+
+fn test_flux_sigma_blend_init_uses_sigmas_start_idx() {
+	src := [f32(1.0), 2.0, -3.0, 4.0]
+	noise := [f32(-0.5), 0.5, 1.5, -2.5]
+	steps := 4
+	strength := f32(0.5)
+	sigmas := build_sigmas(.flow_match, steps, 4) or { panic(err) }
+	start_idx := int(math.floor(f64(steps) * (1.0 - f64(strength))))
+	t0 := f32(sigmas[start_idx])
+	blended := flux_sigma_blend_init(src, noise, .flow_match, steps, strength, 4, 4) or {
+		panic(err)
+	}
+	assert blended.len == src.len
+	for i := 0; i < src.len; i++ {
+		want := (f32(1.0) - t0) * src[i] + t0 * noise[i]
+		assert math.abs(f64(blended[i] - want)) < 1e-6
+	}
+	if _ := flux_sigma_blend_init(src, noise, .flow_match, steps, f32(0.0), 4, 4) {
+		assert false, 'expected error for strength=0.0'
+	}
+	if _ := flux_sigma_blend_init(src, noise[..2], .flow_match, steps, strength, 4, 4) {
+		assert false, 'expected error for mismatched latent lengths'
+	}
+}

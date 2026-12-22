@@ -812,7 +812,8 @@ pub fn gpu_denoise_step_f32(x &f32, uncond &f32, cond &f32, cfg_out &f32, d_prev
 
 // gpu_preprocess_control executes a ControlNet RGB8 preprocessor on GPU when
 // CUDA is enabled and the kind has a GPU kernel, falling back cleanly to CPU
-// for .none, .invert, .threshold, or CPU-only builds.
+// for .none, .invert, .threshold, .mlsd, .xdog, .normal, .depth, .openpose, .seg,
+// or CPU-only builds.
 pub fn gpu_preprocess_control(kind PreprocessorKind, rgb_in []u8, h int, w int, params PreprocParams, stream cuda.Stream) ![]u8 {
 	if h <= 0 || w <= 0 {
 		return error('gpu_preprocess_control: invalid image dims ${w}x${h}')
@@ -821,7 +822,7 @@ pub fn gpu_preprocess_control(kind PreprocessorKind, rgb_in []u8, h int, w int, 
 	if rgb_in.len != img_len {
 		return error('gpu_preprocess_control: expected ${img_len} RGB bytes, got ${rgb_in.len}')
 	}
-	if kind in [.none, .invert, .threshold, .mlsd, .normal, .depth, .openpose, .seg]
+	if kind in [.none, .invert, .threshold, .mlsd, .xdog, .normal, .depth, .openpose, .seg]
 		|| !cuda.is_cuda_enabled() {
 		return preprocess_rgb_cpu(kind, rgb_in, h, w, params)
 	}

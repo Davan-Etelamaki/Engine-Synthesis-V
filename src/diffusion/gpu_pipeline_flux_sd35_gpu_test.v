@@ -228,9 +228,7 @@ fn gop_upload_sd35_model(mut gw GpuModelWeights, w &Sd35ModelWeights, hd int, st
 // Targets: gpu_sd35_forward vs dit_sd3.v sd35_forward across identical deterministic weights.
 // Invariants: rel_l2 < 0.02, bounded max_abs, zero NaN/Inf, zero VRAM leaks on free.
 fn test_oracle_parity_sd35_lora_and_controlnet() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gop_warmup_cuda()
 	free_before := gop_vram_free()
 	stream := cuda.stream_create_non_blocking()
@@ -428,9 +426,7 @@ fn test_oracle_parity_sd35_lora_and_controlnet() {
 // Targets: gpu_flux3_klein_forward & gpu_flux_forward vs dit_flux3_klein.v / dit_flux.v.
 // Invariants: rel_l2 < 0.02, bounded max_abs, zero NaN/Inf, zero VRAM leaks on free.
 fn test_oracle_parity_flux3_klein_flux1_and_flux2() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gop_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -858,9 +854,7 @@ fn gop_upload_flux_test_model(mut gf GpuModelWeights, fh int, fm int, n_dbl int,
 //        and mid-depth PAG identity-attention perturbation.
 // Invariants: rel_l2 < 1e-3 across all equivalence proofs; finite non-zero PAG delta; idempotent free_gpu.
 fn test_flux_text_kv_cfg_graph_and_pag_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gop_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -1086,9 +1080,7 @@ fn test_flux_text_kv_cfg_graph_and_pag_gpu() {
 //        rejection + teardown), and mid-depth PAG identity-attention perturbation.
 // Invariants: rel_l2 < 1e-3 across all equivalence proofs; finite non-zero PAG delta; idempotent free_gpu.
 fn test_sd35_text_kv_cfg_graph_and_pag_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	gop_warmup_cuda()
 	stream := cuda.stream_create_non_blocking()
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }

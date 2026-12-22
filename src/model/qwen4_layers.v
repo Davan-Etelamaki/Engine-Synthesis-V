@@ -38,7 +38,7 @@ fn (mut m Qwen4ExpModel) any_trained_qsa_indexer() bool {
 	return m.qsa_indexer_present
 }
 
-pub fn (mut m Qwen4ExpModel) run_qsa_trained_indexer_step(lw LayerRuntimeWeights, q_idx voidptr, k_src voidptr, k_blocks voidptr, out_block_ids &i32, out_scores &f32, hot_page_recency &i32, num_tokens int, num_blocks int, top_k int, page_blocks int, token_pos int) ! {
+fn (mut m Qwen4ExpModel) run_qsa_trained_indexer_step(lw LayerRuntimeWeights, q_idx voidptr, k_src voidptr, k_blocks voidptr, out_block_ids &i32, out_scores &f32, hot_page_recency &i32, num_tokens int, num_blocks int, top_k int, page_blocks int, token_pos int) ! {
 	idx_heads := if m.manifest.cfg.indexer_n_heads > 0 { m.manifest.cfg.indexer_n_heads } else { 4 }
 	idx_dim := if m.manifest.cfg.indexer_head_dim > 0 {
 		m.manifest.cfg.indexer_head_dim
@@ -156,15 +156,15 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 	}
 	if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
 		prefix := 'model.layers.${lw.idx}.self_attn'
-		rc_lq := m.lora_stack.apply_module('${prefix}.q_proj', m.act.q_buf, m.act.normed, rows, voidptr(m.streams.compute))
+		rc_lq := m.lora_stack.apply_module('${prefix}.q_proj', m.act.q_buf, m.act.normed, rows, hidden_dim, q_dim, voidptr(m.streams.compute))
 		if rc_lq != 0 {
 			return error('${layer_label} lora q_proj failed: rc=${rc_lq}')
 		}
-		rc_lk := m.lora_stack.apply_module('${prefix}.k_proj', m.act.k_buf, m.act.normed, rows, voidptr(m.streams.compute))
+		rc_lk := m.lora_stack.apply_module('${prefix}.k_proj', m.act.k_buf, m.act.normed, rows, hidden_dim, kv_dim, voidptr(m.streams.compute))
 		if rc_lk != 0 {
 			return error('${layer_label} lora k_proj failed: rc=${rc_lk}')
 		}
-		rc_lv := m.lora_stack.apply_module('${prefix}.v_proj', m.act.v_buf, m.act.normed, rows, voidptr(m.streams.compute))
+		rc_lv := m.lora_stack.apply_module('${prefix}.v_proj', m.act.v_buf, m.act.normed, rows, hidden_dim, kv_dim, voidptr(m.streams.compute))
 		if rc_lv != 0 {
 			return error('${layer_label} lora v_proj failed: rc=${rc_lv}')
 		}
@@ -861,7 +861,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 			return error('${layer_label} o_proj failed: rc=${rc_o}')
 		}
 		if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-			rc_lo := m.lora_stack.apply_module('model.layers.${lw.idx}.self_attn.o_proj', o_out_buf, o_in, rows, voidptr(attn_stream))
+			rc_lo := m.lora_stack.apply_module('model.layers.${lw.idx}.self_attn.o_proj', o_out_buf, o_in, rows, q_dim, hidden_dim, voidptr(attn_stream))
 			if rc_lo != 0 {
 				return error('${layer_label} lora o_proj failed: rc=${rc_lo}')
 			}
@@ -1014,7 +1014,7 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 				return error('${layer_label} shared_expert.gate_proj failed: rc=${rc_sg}')
 			}
 			if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-				rc_lsg := m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.gate_proj', m.act.gate_buf, m.act.normed, rows, voidptr(sh_stream))
+				rc_lsg := m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.gate_proj', m.act.gate_buf, m.act.normed, rows, hidden_dim, shared_inter_dim, voidptr(sh_stream))
 				if rc_lsg != 0 {
 					return error('${layer_label} lora shared_expert.gate_proj failed: rc=${rc_lsg}')
 				}
@@ -1024,7 +1024,7 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 				return error('${layer_label} shared_expert.up_proj failed: rc=${rc_su}')
 			}
 			if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-				rc_lsu := m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.up_proj', m.act.up_buf, m.act.normed, rows, voidptr(sh_stream))
+				rc_lsu := m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.up_proj', m.act.up_buf, m.act.normed, rows, hidden_dim, shared_inter_dim, voidptr(sh_stream))
 				if rc_lsu != 0 {
 					return error('${layer_label} lora shared_expert.up_proj failed: rc=${rc_lsu}')
 				}
@@ -1038,7 +1038,7 @@ fn (mut m Qwen4ExpModel) run_moe_exl3_block(lw LayerRuntimeWeights, layer_label 
 				return error('${layer_label} shared_expert.down_proj failed: rc=${rc_sd}')
 			}
 			if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-				rc_lsd := m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.down_proj', m.act.shared_out_buf, m.act.shared_inter_buf, rows, voidptr(sh_stream))
+				rc_lsd := m.lora_stack.apply_module('model.layers.${lw.idx}.mlp.shared_expert.down_proj', m.act.shared_out_buf, m.act.shared_inter_buf, rows, shared_inter_dim, hidden_dim, voidptr(sh_stream))
 				if rc_lsd != 0 {
 					return error('${layer_label} lora shared_expert.down_proj failed: rc=${rc_lsd}')
 				}

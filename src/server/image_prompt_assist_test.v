@@ -52,7 +52,6 @@ fn test_prompt_assist_status_and_unconfigured_503() {
 	assert r_stat.status_code == 200
 	assert r_stat.body.contains('"configured":false')
 	assert r_stat.body.contains('"supports_vision":true')
-
 	r_post := h.handle(http.Request{
 		method: .post
 		url:    '/v1/image/prompt-assist'
@@ -98,7 +97,6 @@ fn test_prompt_assist_url_validation_and_ssrf_guards() {
 			assert false, 'expected configure_prompt_assist_with_policy rejection for ${bad}'
 		}
 	}
-
 	// Metadata stays unconditionally blocked even when private CIDRs or metadata CIDR are allowlisted.
 	if _ := validate_prompt_assist_url_with_policy('http://169.254.169.254/latest/meta-data/',
 		'169.254.0.0/16,' + build_private_egress_cidrs())
@@ -110,7 +108,6 @@ fn test_prompt_assist_url_validation_and_ssrf_guards() {
 	{
 		assert false, '0.0.0.0 must remain unconditionally blocked'
 	}
-
 	// CRLF / control character rejection in api_key.
 	if _ := configure_prompt_assist_with_policy('https://1.1.1.1/v1/chat/completions', 'm',
 		'good\r\nX-Injected: evil', '')
@@ -1325,7 +1322,6 @@ fn test_prompt_assist_chat_history_and_user_feedback_contract() {
 		assert !b_without.contains('Conversation history:\n')
 		assert !b_without.contains('Latest user correction: ')
 	}
-
 	// HTTP contract: invalid chat_history, non-string user_feedback, oversized user_feedback -> 400.
 	mock_resp := '{"choices":[{"finish_reason":"stop","message":{"content":"{\\"prompt\\":\\"navy jacket\\",\\"notes\\":\\"ok\\"}"}}]}'
 	port, t := start_pa_mock_server(mock_resp) or { panic(err) }
@@ -1341,14 +1337,12 @@ fn test_prompt_assist_chat_history_and_user_feedback_contract() {
 		data:   '{"action":"plan_edit","prompt":"x","chat_history":[{"role":"system","text":"nope"}]}'
 	})
 	assert r_bad_ch.status_code == 400 && r_bad_ch.body.contains('invalid_chat_history')
-
 	r_bad_uf := h.handle(http.Request{
 		method: .post
 		url:    '/v1/image/prompt-assist'
 		data:   '{"action":"review_edit","prompt":"x","user_feedback":123}'
 	})
 	assert r_bad_uf.status_code == 400 && r_bad_uf.body.contains('invalid_user_feedback')
-
 	too_long_uf := 'f'.repeat(prompt_assist_max_instruction_len + 1)
 	r_long_uf := h.handle(http.Request{
 		method: .post
@@ -1356,7 +1350,6 @@ fn test_prompt_assist_chat_history_and_user_feedback_contract() {
 		data:   '{"action":"review_edit","prompt":"x","user_feedback":"${too_long_uf}"}'
 	})
 	assert r_long_uf.status_code == 400 && r_long_uf.body.contains('user_feedback_too_long')
-
 	// Valid request with chat_history + user_feedback succeeds cleanly (200).
 	r_ok := h.handle(http.Request{
 		method: .post
@@ -1374,21 +1367,17 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 	})
 	assert obj_regs.len == 1 && obj_regs[0].label == 'jacket'
 	assert obj_regs[0].x1 == 0.0 && obj_regs[0].x2 == 0.8 && obj_regs[0].y2 == 1.0
-
 	nested_regs := parse_prompt_assist_regions(json2.decode[json2.Any]('[[0.30,0.10,0.70,0.95],[0.9,0.2,0.2,0.8]]') or {
 		panic(err)
 	})
 	assert nested_regs.len == 1 && nested_regs[0].x1 == 0.30 && nested_regs[0].x2 == 0.70
-
 	flat_regs := parse_prompt_assist_regions(json2.decode[json2.Any]('[0.25,0.25,0.75,0.75]') or {
 		panic(err)
 	})
 	assert flat_regs.len == 1 && flat_regs[0].x1 == 0.25 && flat_regs[0].y2 == 0.75
-
 	// Invalid flat arrays drop cleanly.
 	assert parse_prompt_assist_regions(json2.decode[json2.Any]('[0.1,0.2,0.3]') or { panic(err) }).len == 0
 	assert parse_prompt_assist_regions(json2.decode[json2.Any]('[0.8,0.2,0.2,0.8]') or { panic(err) }).len == 0
-
 	// Flat & nested regions preserve edit_mode="inpaint" instead of downgrading to img2img.
 	ctx := resolve_prompt_assist_model_context('RealVisXL_V5.0_Lightning_EXL3-5bit.safetensors',
 		'sdxl', false, ['diffusers_xl_canny_full-EXL3-5bit'], [])
@@ -1401,7 +1390,6 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 	fcn := (fm['suggested_controlnet'] or { panic('missing') }).as_map()
 	assert (fcn['weight'] or { panic('missing') }).f64() == 0.55
 	assert (fcn['source'] or { panic('missing') }).str() == 'original'
-
 	// Stale invert_mask/inpaint_full_res cleared when normalized edit_mode is global img2img.
 	img2img_out := format_prompt_assist_response_ex('plan_edit',
 		'{"edit_mode":"img2img","prompt":"warmer sunset","regions":[],"mask_params":{"invert_mask":true,"inpaint_full_res":true}}',
@@ -1411,7 +1399,6 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 	imp := (im['mask_params'] or { panic('missing') }).as_map()
 	assert (imp['invert_mask'] or { panic('missing') }).bool() == false
 	assert (imp['inpaint_full_res'] or { panic('missing') }).bool() == false
-
 	// ControlNet source: "latest" preserved; absent/unknown defaults to "original".
 	cn_out := format_prompt_assist_response_ex('review_edit',
 		'{"satisfied":false,"prompt":"red leather jacket","suggested_controlnets":[{"model":"diffusers_xl_canny_full-EXL3-5bit","preprocessor":"canny","weight":0.55,"source":"latest"}]}',
@@ -1426,14 +1413,12 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 	assert (cm['suggested_controlnets'] or { panic('missing') }).as_array()[0].as_map()['source'] or {
 		panic('missing')
 	}.str() == 'latest'
-
 	// Prompt rules require contour-hugging mask_shapes (no dummy 0.25..0.75) and foreground-subject invert_mask warning.
 	rules := prompt_assist_plan_edit_rules(ctx)
 	assert rules.contains('tight contour-hugging "mask_shapes"')
 	assert rules.contains('NEVER dummy 0.25..0.75')
 	assert rules.contains('FOREGROUND SUBJECT')
 	assert rules.contains('"source":"original|latest|<ref_name>"')
-
 	// 2. Multi-input HTTP contract: mask_b64, reference_images_b64 (<=4 distinct), active_controlnets.
 	png_hdr := [u8(0x89), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 	mut pngs := []string{cap: 5}
@@ -1452,7 +1437,6 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 		configure_prompt_assist_with_policy('', '', '', '') or {}
 	}
 	_, mut h := pa_new_handler()
-
 	// Reject >4 distinct reference images, non-array, and invalid image b64.
 	for bad_data in [
 		'{"action":"review_edit","prompt":"x","reference_images_b64":["${pngs[0]}","${pngs[1]}","${pngs[2]}","${pngs[3]}","${pngs[4]}"]}',
@@ -1467,7 +1451,6 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 			data:   bad_data
 		}).status_code == 400
 	}
-
 	// Valid multi-input request attaches After + Before + Mask + 2 distinct Refs (5 image_url parts) with inline labels.
 	r_ok := h.handle(http.Request{
 		method: .post
@@ -1486,4 +1469,18 @@ fn test_prompt_assist_regions_formats_multi_input_and_cn_source() {
 	assert got_wire.count('"type":"image_url"') == 5
 	assert r_ok.body.contains('"edit_mode":"inpaint"')
 	assert r_ok.body.contains('"source":"original"')
+}
+
+fn test_extract_json_string_field_depth_aware_ignores_nested_decoys() {
+	// Nested object decoy must be ignored when top-level key is absent.
+	only_nested := '{"meta":{"prompt":"decoy_nested"},"items":[{"prompt":"decoy_arr"}'
+	if v := extract_json_string_field(only_nested, 'prompt') {
+		assert false, 'expected nested decoy to be ignored, got: ${v}'
+	}
+	// String-value decoy containing `"prompt": "..."` must be ignored.
+	str_decoy := '{"notes":"example {\\"prompt\\": \\"decoy_str\\"}","prompt":"real_top"'
+	assert (extract_json_string_field(str_decoy, 'prompt') or { '' }) == 'real_top'
+	// Nested decoy preceding real top-level key must return the top-level value.
+	nested_before := '{"meta":{"prompt":"decoy"},"prompt":"actual_value","other":"x'
+	assert (extract_json_string_field(nested_before, 'prompt') or { '' }) == 'actual_value'
 }

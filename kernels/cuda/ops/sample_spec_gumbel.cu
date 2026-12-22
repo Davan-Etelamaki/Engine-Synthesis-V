@@ -1143,7 +1143,8 @@ extern "C" int es_spec_leviathan_accept_f32(
     unsigned long long seed,
     void* stream)
 {
-    if (!out_accepted_count || !logits_f32 || draft_len < 0 || draft_len > LEV_MAX_DRAFT || vocab <= 0) {
+    if (!out_accepted_count || !logits_f32 || draft_len < 0 || draft_len > LEV_MAX_DRAFT ||
+        vocab <= 0 || !isfinite(temperature)) {
         return ES_ERR_INVALID_ARG;
     }
     if (draft_len == 0) {

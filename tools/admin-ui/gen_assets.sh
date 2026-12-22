@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 OUT=../../src/server/admin_assets.v
+TMP="${OUT}.tmp.$$"
+trap 'rm -f "$TMP"' EXIT
 {
 	echo 'module server'
 	echo
@@ -13,8 +15,8 @@ OUT=../../src/server/admin_assets.v
 	echo
 	echo 'import encoding.base64'
 	echo
-	printf "const admin_html_b64 = '%s'\n\n" "$(base64 -w0 ../../web/admin.html)"
-	printf "const admin_js_b64 = '%s'\n\n" "$(base64 -w0 ../../web/admin.js)"
+	printf "const admin_html_b64 = '%s'\n\n" "$(base64 ../../web/admin.html | tr -d '\n')"
+	printf "const admin_js_b64 = '%s'\n\n" "$(base64 ../../web/admin.js | tr -d '\n')"
 	echo 'pub fn admin_html() string {'
 	echo '	return base64.decode_str(admin_html_b64)'
 	echo '}'
@@ -22,5 +24,6 @@ OUT=../../src/server/admin_assets.v
 	echo 'pub fn admin_js() string {'
 	echo '	return base64.decode_str(admin_js_b64)'
 	echo '}'
-} > "$OUT"
+} > "$TMP"
+mv -f "$TMP" "$OUT"
 echo "wrote $OUT ($(wc -c < "$OUT") bytes)"

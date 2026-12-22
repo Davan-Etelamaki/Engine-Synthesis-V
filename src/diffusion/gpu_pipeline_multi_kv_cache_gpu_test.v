@@ -239,9 +239,7 @@ fn ukv_rel_l2_and_max(got []f32, ref []f32) (f64, f64) {
 }
 
 fn test_unet_cross_attn_kv_cache_parity_and_guards_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }

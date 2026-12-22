@@ -25,9 +25,48 @@ fn test_row_samplers_are_homogeneous_invariants() {
 		freq_penalty: 0.0
 		pres_penalty: 1.5
 		history_tokens: [u32(30), 40, 50]
-		rng_seed: 202
+		rng_seed: 101
 	}
 	assert row_samplers_are_homogeneous([base, same_diff_hist])
+	assert !can_use_batch_homog_sampler([base, same_diff_hist])
+
+	diff_seed := RowSamplerSpec{
+		temperature: 1.0
+		top_k: 20
+		top_p: 0.95
+		min_p: 0.0
+		rep_penalty: 1.0
+		freq_penalty: 0.0
+		pres_penalty: 1.5
+		history_tokens: [u32(30), 40, 50]
+		rng_seed: 202
+	}
+	assert !row_samplers_are_homogeneous([base, diff_seed])
+	assert !can_use_batch_homog_sampler([base, diff_seed])
+
+	unseeded_a := RowSamplerSpec{
+		temperature: 1.0
+		top_k: 20
+		top_p: 0.95
+		rng_seed: 0
+	}
+	unseeded_b := RowSamplerSpec{
+		temperature: 1.0
+		top_k: 20
+		top_p: 0.95
+		rng_seed: 0
+	}
+	assert can_use_batch_homog_sampler([unseeded_a, unseeded_b])
+
+	greedy_a := RowSamplerSpec{
+		temperature: 0.0
+		rng_seed: 101
+	}
+	greedy_b := RowSamplerSpec{
+		temperature: 0.0
+		rng_seed: 101
+	}
+	assert can_use_batch_homog_sampler([greedy_a, greedy_b])
 
 	diff_temp := RowSamplerSpec{
 		temperature: 0.7

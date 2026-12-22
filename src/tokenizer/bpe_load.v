@@ -248,6 +248,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	mut vocab := map[string]u32{}
 	mut merge_list := []string{}
 	mut added := map[string]u32{}
+	mut added_id_to_tok := map[u32]string{}
 	mut added_specs := []AddedTokenSpec{}
 	mut has_strip_spec := false
 	mut ignore_merges := false
@@ -297,6 +298,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 						j.p++
 						mut tok_str := ''
 						mut tok_id := -1
+						mut has_tok_id := false
 						mut tok_lstrip := false
 						mut tok_rstrip := false
 						for {
@@ -319,6 +321,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 								tok_str = j.read_str()!
 							} else if ak == 'id' {
 								tok_id = j.read_int()!
+								has_tok_id = true
 							} else if ak == 'lstrip' {
 								j.skip_ws()
 								if j.p + 4 <= j.s.len && j.s[j.p..j.p + 4] == 'true' {
@@ -339,14 +342,32 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 								j.skip_val()!
 							}
 						}
-						if tok_str.len > 0 && tok_id >= 0 {
-							added[tok_str] = u32(tok_id)
+						if tok_str.len > 0 && has_tok_id {
+							if tok_id < 0 || tok_id > max_tokenizer_id {
+								return error('added_token id ${tok_id} out of bounds [0, ${max_tokenizer_id}] for token "${tok_str}"')
+							}
+							if tok_str !in added && added.len >= max_tokenizer_vocab_entries {
+								return error('added_tokens entry count exceeds cap (${max_tokenizer_vocab_entries})')
+							}
+							uid := u32(tok_id)
+							if prev_tok := added_id_to_tok[uid] {
+								if prev_tok != tok_str {
+									return error('duplicate added_token id ${tok_id} for "${tok_str}" (already used by "${prev_tok}")')
+								}
+							}
+							if prev_id := added[tok_str] {
+								if prev_id != uid {
+									return error('conflicting added_token ids for "${tok_str}": ${prev_id} vs ${uid}')
+								}
+							}
+							added[tok_str] = uid
+							added_id_to_tok[uid] = tok_str
 							if tok_lstrip || tok_rstrip {
 								has_strip_spec = true
 							}
 							added_specs << AddedTokenSpec{
 								content: tok_str
-								id:      u32(tok_id)
+								id:      uid
 								lstrip:  tok_lstrip
 								rstrip:  tok_rstrip
 							}
@@ -506,6 +527,22 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	}
 	if !saw_vocab {
 		return error('tokenizer.json missing model.vocab')
+	}
+	mut vocab_id_to_tok := map[u32]string{}
+	for vtok, vid in vocab {
+		vocab_id_to_tok[vid] = vtok
+	}
+	for atok, aid in added {
+		if vtok := vocab_id_to_tok[aid] {
+			if vtok != atok {
+				return error('added_token "${atok}" id ${aid} collides with vocab token "${vtok}"')
+			}
+		}
+		if vid := vocab[atok] {
+			if vid != aid {
+				return error('added_token "${atok}" id ${aid} conflicts with vocab id ${vid}')
+			}
+		}
 	}
 	mut tok := new_bpe_tokenizer(vocab, merge_list, added)
 	if has_strip_spec {

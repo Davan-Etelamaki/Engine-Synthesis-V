@@ -166,7 +166,12 @@ __global__ __launch_bounds__(512, 2) void ple_inject_small_conv4_f32_kernel(
 
         float scale = sig * inv_c;
         int slot = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[r] : 0);
-        if (slot < 0 || slot >= max_slots) slot = 0;
+        if (slot < 0 || slot >= max_slots) {
+            if (r + 1 < r_end) {
+                __syncthreads();
+            }
+            continue;
+        }
         constexpr int WIN = 3 * DILATION;
         float4* st4_r = reinterpret_cast<float4*>(conv_state + (int64_t)slot * WIN * hc_hidden + base);
         #pragma unroll
@@ -273,7 +278,7 @@ __global__ __launch_bounds__(256, 2) void ple_inject_f32_kernel(
         } else if (d_slots) {
             slot = d_slots[r];
         }
-        if (slot < 0 || slot >= max_slots) slot = 0;
+        if (slot < 0 || slot >= max_slots) continue;
         int64_t s_base = (int64_t)r * hc_hidden + base;
         int64_t k_base = (int64_t)r * hc_hidden + base;
         int64_t v_base = (int64_t)r * hidden_dim;
@@ -624,31 +629,34 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
 
     gr_pdl_wait();
 
-    // Classify slot layout across all rows: 0 = single slot, 1 = pairwise distinct, 2 = mixed.
+    // Classify slot layout across all rows: 0 = single slot, 1 = pairwise distinct, 2 = mixed/invalid.
     if (h == 0 && r == 0 && tid == 0) {
         int s0 = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[0] : 0);
-        if (s0 < 0 || s0 >= max_slots) s0 = 0;
-        slot_state->slot0 = s0;
-        int mode = 0;
-        if (fixed_slot < 0 && d_slots != nullptr && rows > 1) {
+        bool all_valid = (s0 >= 0 && s0 < max_slots);
+        slot_state->slot0 = all_valid ? s0 : -1;
+        int mode = all_valid ? 0 : 2;
+        if (all_valid && fixed_slot < 0 && d_slots != nullptr && rows > 1) {
             bool all_equal = true;
             for (int i = 1; i < rows; ++i) {
                 int si = d_slots[i];
-                if (si < 0 || si >= max_slots) si = 0;
-                if (si != s0) {
+                if (si < 0 || si >= max_slots) {
+                    all_valid = false;
                     all_equal = false;
                     break;
                 }
+                if (si != s0) {
+                    all_equal = false;
+                }
             }
-            if (!all_equal) {
+            if (!all_valid) {
+                mode = 2;
+            } else if (!all_equal) {
                 bool distinct = (rows <= max_slots);
                 if (distinct) {
                     for (int i = 0; i < rows && distinct; ++i) {
                         int si = d_slots[i];
-                        if (si < 0 || si >= max_slots) si = 0;
                         for (int j = i + 1; j < rows; ++j) {
                             int sj = d_slots[j];
-                            if (sj < 0 || sj >= max_slots) sj = 0;
                             if (si == sj) {
                                 distinct = false;
                                 break;
@@ -895,6 +903,10 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
             return;
         }
         int slot = slot_state->slot0;
+        if (slot < 0 || slot >= max_slots) {
+            gr_pdl_trigger();
+            return;
+        }
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
 
         if (vec4_ok && conv_k == 4 && dilation == 1 && rows >= 3 && ((((uintptr_t)conv1d_w) & 15) == 0)) {
@@ -984,7 +996,10 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
     } else {
         // mode == 1: all rows have pairwise-distinct slots, safe to update per-slot state in parallel.
         int slot = d_slots ? d_slots[r] : 0;
-        if (slot < 0 || slot >= max_slots) slot = 0;
+        if (slot < 0 || slot >= max_slots) {
+            gr_pdl_trigger();
+            return;
+        }
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
         if (vec4_ok && conv_k == 4 && ((((uintptr_t)conv1d_w) & 15) == 0)) {
             float4* st4 = reinterpret_cast<float4*>(conv_state + slot_st_base);
@@ -1087,7 +1102,7 @@ __global__ __launch_bounds__(256, 3) void ple_update_conv_state_kernel(
     // mode == 2: mixed-slot serial fallback.
     for (int r = 0; r < rows; ++r) {
         int slot = d_slots ? d_slots[r] : 0;
-        if (slot < 0 || slot >= max_slots) slot = 0;
+        if (slot < 0 || slot >= max_slots) continue;
         int64_t s_base = (int64_t)r * hc_hidden + base;
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
         for (int d = tid; d < hidden_dim; d += blockDim.x) {
@@ -1238,10 +1253,12 @@ es_status_t es_ple_inject_slot_f32(
     int32_t conv_k, int32_t dilation, int32_t max_slots, float eps,
     es_stream_t stream)
 {
-    int32_t safe_slot = (slot >= 0 && slot < max_slots) ? slot : 0;
+    if (max_slots <= 0 || slot < 0 || slot >= max_slots) {
+        return ES_ERR_INVALID_ARG;
+    }
     return es_ple_inject_impl(
         streams_f32, key_f16, val_f16, norm_key_w, norm_query_w, norm_conv_w,
-        conv1d_w, conv_state, nullptr, safe_slot,
+        conv1d_w, conv_state, nullptr, slot,
         rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, eps, stream);
 }
 

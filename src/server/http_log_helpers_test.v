@@ -5,8 +5,13 @@
 module server
 
 import config
+import io
 import json2
 import kv
+import net
+import net.http
+import os
+import time
 
 fn test_json_any_non_null_str() {
 	assert json_any_non_null_str(json2.Any(json2.Null{})) == ''
@@ -113,4 +118,205 @@ fn test_telemetry_snapshot_bus_escape_csprng_and_close() {
 	snap := h.get_telemetry_snapshot()
 	assert snap.total_pages == 8
 	assert snap.used_pages == 0
+}
+
+fn test_area9_cors_paths_and_rate_limit_reset() {
+	sensitive := [
+		'/api/expert-heat',
+		'/debug/kernel-coverage',
+		'/v1/replica/identity',
+		'/props',
+		'/v1/status',
+		'/api/system-one/config',
+	]
+	for p in sensitive {
+		assert is_sensitive_cors_path(p), 'expected ${p} to be sensitive CORS path'
+	}
+	assert !is_sensitive_cors_path('/v1/models')
+
+	mut rl := unsafe { global_rate_limiter }
+	rl.mu.@lock()
+	rl.buckets['k1'] = ClientTokenBucket{
+		tokens:      1.0
+		last_refill: 1
+	}
+	rl.ring << 'k1'
+	rl.ring_head = 1
+	rl.mu.unlock()
+
+	rate_limit_reset()
+
+	rl.mu.@lock()
+	assert rl.buckets.len == 0
+	assert rl.ring.len == 0
+	assert rl.ring_head == 0
+	rl.mu.unlock()
+}
+
+fn test_area9_parse_tenant_quotas_env_fail_closed() {
+	qs := parse_tenant_quotas_env('t1:key1, t2:key2:8:25.5') or {
+		assert false, 'unexpected error: ${err}'
+		return
+	}
+	assert qs.len == 2
+	assert qs[0].tenant_id == 't1' && qs[0].api_key == 'key1' && qs[0].max_concurrency == 4
+		&& qs[0].rps_limit == 10.0
+	assert qs[1].tenant_id == 't2' && qs[1].api_key == 'key2' && qs[1].max_concurrency == 8
+		&& qs[1].rps_limit == 25.5
+
+	bad_cases := [
+		'onlyone',
+		't1:',
+		':key1',
+		't1:key1:',
+		't1:key1:0',
+		't1:key1:-2',
+		't1:key1:abc',
+		't1:key1:4:',
+		't1:key1:4:0',
+		't1:key1:4:-1',
+		't1:key1:4:nan',
+		't1:key1:4:inf',
+		't1:key1:4:xyz',
+		't1:key1:4:1.0:extra',
+	]
+	for bc in bad_cases {
+		if _ := parse_tenant_quotas_env(bc) {
+			assert false, 'expected malformed ESV_TENANT_QUOTAS "${bc}" to fail'
+		}
+	}
+}
+
+fn test_area9_head_omits_body_and_sse_cors_and_outcome() {
+	// 1. HEAD omits body while keeping Content-Length; GET sends body.
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	defer {
+		ln.close() or {}
+	}
+	port := ln.addr() or { panic(err) }.port() or { panic(err) }
+	mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	defer {
+		cli.close() or {}
+	}
+	mut srv := ln.accept() or { panic(err) }
+	defer {
+		srv.close() or {}
+	}
+	cli.set_read_timeout(2 * time.second)
+
+	mut nil_pool := &ServerBufferPool(unsafe { nil })
+	sample := http.new_response(
+		status: .ok
+		header: http.new_header(key: .content_type, value: 'text/plain')
+		body:   'hello world'
+	)
+	write_http_response_pooled_ex(mut srv, mut nil_pool, sample, true, true) or { panic(err) }
+	mut buf := []u8{len: 512}
+	n1 := cli.read(mut buf) or { 0 }
+	head_wire := buf[..n1].bytestr()
+	assert head_wire.contains('Content-Length: 11\r\n')
+	assert head_wire.ends_with('\r\n\r\n')
+	assert !head_wire.contains('hello world')
+
+	write_http_response_pooled_ex(mut srv, mut nil_pool, sample, true, false) or { panic(err) }
+	n2 := cli.read(mut buf) or { 0 }
+	get_wire := buf[..n2].bytestr()
+	assert get_wire.contains('Content-Length: 11\r\n')
+	assert get_wire.ends_with('\r\n\r\nhello world')
+
+	// 2. write_sse_headers threads real http.Request for CORS and records outcome.
+	prev_cors := os.getenv('ESV_CORS_ORIGIN')
+	os.setenv('ESV_CORS_ORIGIN', 'https://allowed.example', true)
+	defer {
+		if prev_cors.len > 0 {
+			os.setenv('ESV_CORS_ORIGIN', prev_cors, true)
+		} else {
+			os.unsetenv('ESV_CORS_ORIGIN')
+		}
+	}
+	mut req_ok := http.Request{
+		method: .post
+		url:    '/v1/chat/completions'
+		header: http.new_header(key: .origin, value: 'https://allowed.example')
+	}
+	set_conn_request_context(srv.handle, 'sse-cors-1', req_ok)
+	write_sse_headers(mut srv) or { panic(err) }
+	n3 := cli.read(mut buf) or { 0 }
+	sse_wire := buf[..n3].bytestr()
+	assert sse_wire.contains('Access-Control-Allow-Origin: https://allowed.example\r\n')
+	assert sse_wire.contains('X-Request-Id: sse-cors-1\r\n')
+	st_ok, det_ok := get_conn_sse_outcome(srv.handle)
+	assert st_ok == 200 && det_ok == ''
+
+	// Pre-stream HTTP error overrides SSE outcome.
+	write_http_response_pooled(mut srv, mut nil_pool, err_resp(.bad_request, 'bad', 'bad_req'), false) or {
+		panic(err)
+	}
+	st_err, det_err := get_conn_sse_outcome(srv.handle)
+	assert st_err == 400 && det_err == 'http_error'
+	clear_conn_request_id(srv.handle)
+	st_clr, det_clr := get_conn_sse_outcome(srv.handle)
+	assert st_clr == 0 && det_clr == ''
+}
+
+fn test_area9_slowloris_absolute_request_head_deadline() {
+	prev_dl := os.getenv('ESV_READ_DEADLINE_SEC')
+	os.setenv('ESV_READ_DEADLINE_SEC', '1', true)
+	defer {
+		if prev_dl.len > 0 {
+			os.setenv('ESV_READ_DEADLINE_SEC', prev_dl, true)
+		} else {
+			os.unsetenv('ESV_READ_DEADLINE_SEC')
+		}
+	}
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'slowloris-test'
+	})
+	mut pt := kv.new_page_table(8, 16, false, false)
+	mut h := new_handler(mut cs, mut pt, ServerOptions{})
+	defer {
+		h.close_resources()
+	}
+
+	mut ln := net.listen_tcp(.ip, '127.0.0.1:0') or { panic(err) }
+	defer {
+		ln.close() or {}
+	}
+	port := ln.addr() or { panic(err) }.port() or { panic(err) }
+	mut cli := net.dial_tcp('127.0.0.1:${port}') or { panic(err) }
+	defer {
+		cli.close() or {}
+	}
+	mut srv := ln.accept() or { panic(err) }
+	defer {
+		srv.close() or {}
+	}
+
+	// Drip partial request headers every 350ms (>1s total while each gap < 1s).
+	sender := spawn fn (mut c net.TcpConn) {
+		chunks := ['GET /health ', 'HTTP/1.1\r\n', 'Host: 127.0.0.1\r\n', 'X-Pad: a\r\n',
+			'X-Pad: b\r\n', 'X-Pad: c\r\n']
+		for ch in chunks {
+			c.write_string(ch) or { return }
+			time.sleep(350 * time.millisecond)
+		}
+	}(mut cli)
+
+	mut conn_reader := TcpConnDeadlineReader{
+		conn: srv
+	}
+	mut reader := io.new_buffered_reader(reader: conn_reader)
+	defer {
+		unsafe {
+			reader.free()
+		}
+	}
+	_, err_opt, ok := read_http1_request_checked(mut h, mut reader, mut srv, '127.0.0.1')
+	sender.wait()
+	assert ok == true
+	err_r := err_opt or {
+		assert false, 'expected 408 request_timeout on slowloris drip'
+		return
+	}
+	assert err_r.status_code == 408
 }

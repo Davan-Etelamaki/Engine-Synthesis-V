@@ -350,6 +350,44 @@ fn test_qwen_pipeline_lora_hotswap_and_controlnet_identity() {
 	assert pipe.last_stats.controlnet_active_steps == 4
 }
 
+fn test_qwen_pipeline_unregistered_controlnet_fails_closed() {
+	mut pipe := build_tiny_qwen_pipeline(.qwen_image_21) or { panic(err) }
+	ctrl_px := []u8{len: 4 * 4 * 3, init: 180}
+	ctrl_png := encode_png(ctrl_px, 4, 4, 3) or { panic(err) }
+	ctrl_b64 := base64.encode(ctrl_png)
+
+	unreg_req := ImageGenRequest{
+		model:         'qwen-image-2.1'
+		prompt:        'red geometric cube'
+		n:             1
+		width:         4
+		height:        4
+		steps:         2
+		cfg_scale:     1.0
+		sampler:       .euler
+		scheduler:     .flow_match_turbo
+		seed:          77
+		output_format: .png
+		background:    .opaque
+		controlnets:   [
+			ControlNetUnit{
+				model:     'unregistered-ctrl'
+				image_b64: ctrl_b64
+				weight:    0.9
+			},
+		]
+	}
+	mut failed := false
+	mut err_msg := ''
+	_ = pipe.generate(unreg_req) or {
+		failed = true
+		err_msg = err.msg()
+		[]EncodedImage{}
+	}
+	assert failed, 'expected unregistered controlnet adapter to fail closed'
+	assert err_msg.contains('not registered'), 'unexpected error: ${err_msg}'
+}
+
 fn test_qwen_pipeline_img2img_and_inpaint_mask_blend() {
 	mut pipe := build_tiny_qwen_pipeline(.qwen_image_21) or { panic(err) }
 	// 4x4 RGBA base image with distinct left/right halves.

@@ -104,6 +104,7 @@ __global__ void moe_gpu_lru_cache_update_kernel(
         uint32_t uniq_mask = __ballot_sync(0xffffffffu, is_unique_miss);
 
         int32_t miss_idx = 0;
+        bool alloc_failed = false;
         while (uniq_mask != 0u) {
             const int src_lane = __ffs(static_cast<int>(uniq_mask)) - 1;
             uniq_mask &= (uniq_mask - 1u);
@@ -136,23 +137,30 @@ __global__ void moe_gpu_lru_cache_update_kernel(
                 }
             }
 
-            if (lane == 0 && best_slot >= 0) {
-                const int32_t old_e = slot_expert[best_slot];
-                if (old_e >= 0 && old_e < num_experts) {
-                    expert_slot[old_e] = -1;
+            if (lane == 0) {
+                if (best_slot >= 0) {
+                    const int32_t old_e = slot_expert[best_slot];
+                    if (old_e >= 0 && old_e < num_experts) {
+                        expert_slot[old_e] = -1;
+                    }
+                    expert_slot[e_miss] = best_slot;
+                    slot_expert[best_slot] = e_miss;
+                    slot_stamp[best_slot] = now;
+                    out_miss_experts[miss_idx] = e_miss;
+                    out_miss_slots[miss_idx] = best_slot;
+                    miss_idx++;
+                } else {
+                    alloc_failed = true;
                 }
-                expert_slot[e_miss] = best_slot;
-                slot_expert[best_slot] = e_miss;
-                slot_stamp[best_slot] = now;
-                out_miss_experts[miss_idx] = e_miss;
-                out_miss_slots[miss_idx] = best_slot;
-                miss_idx++;
+            }
+            if (__shfl_sync(0xffffffffu, alloc_failed ? 1 : 0, 0) != 0) {
+                break;
             }
             __syncwarp();
         }
 
         if (lane == 0) {
-            *out_miss_count = miss_idx;
+            *out_miss_count = alloc_failed ? -1 : miss_idx;
         }
         __syncwarp();
 
@@ -179,6 +187,7 @@ __global__ void moe_gpu_lru_cache_update_kernel(
 
     // Step 2: Handle misses deterministically with cooperative warp victim search.
     int32_t miss_idx = 0;
+    bool alloc_failed = false;
     for (int32_t i = 0; i < num_req; ++i) {
         int32_t e_miss = -1;
         if (lane == 0) {
@@ -212,23 +221,30 @@ __global__ void moe_gpu_lru_cache_update_kernel(
                 best_slot = o_slot;
             }
         }
-        if (lane == 0 && best_slot >= 0) {
-            const int32_t old_e = slot_expert[best_slot];
-            if (old_e >= 0 && old_e < num_experts) {
-                expert_slot[old_e] = -1;
+        if (lane == 0) {
+            if (best_slot >= 0) {
+                const int32_t old_e = slot_expert[best_slot];
+                if (old_e >= 0 && old_e < num_experts) {
+                    expert_slot[old_e] = -1;
+                }
+                expert_slot[e_miss] = best_slot;
+                slot_expert[best_slot] = e_miss;
+                slot_stamp[best_slot] = now;
+                out_miss_experts[miss_idx] = e_miss;
+                out_miss_slots[miss_idx] = best_slot;
+                miss_idx++;
+            } else {
+                alloc_failed = true;
             }
-            expert_slot[e_miss] = best_slot;
-            slot_expert[best_slot] = e_miss;
-            slot_stamp[best_slot] = now;
-            out_miss_experts[miss_idx] = e_miss;
-            out_miss_slots[miss_idx] = best_slot;
-            miss_idx++;
+        }
+        if (__shfl_sync(0xffffffffu, alloc_failed ? 1 : 0, 0) != 0) {
+            break;
         }
         __syncwarp();
     }
 
     if (lane == 0) {
-        *out_miss_count = miss_idx;
+        *out_miss_count = alloc_failed ? -1 : miss_idx;
     }
     __syncwarp();
 
@@ -515,6 +531,16 @@ es_status_t es_cuda_enforce_zero_stack_limit(
     if (cudaDeviceSetLimit(cudaLimitStackSize, 0) != cudaSuccess) {
         return ES_ERR_CUDA;
     }
+
+    struct StackLimitGuard {
+        size_t restore_limit;
+        bool active;
+        ~StackLimitGuard() {
+            if (active) {
+                (void)cudaDeviceSetLimit(cudaLimitStackSize, restore_limit);
+            }
+        }
+    } restore_guard{prev_limit, true};
 
     size_t new_limit = 0;
     if (cudaDeviceGetLimit(&new_limit, cudaLimitStackSize) != cudaSuccess) {

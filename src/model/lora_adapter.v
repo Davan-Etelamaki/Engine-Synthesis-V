@@ -52,8 +52,13 @@ pub fn (ap &AblProjSidecar) apply(hidden_f16 voidptr, rows int, hidden_dim int, 
 pub fn (ls &LoraStack) validate_base_fingerprint(expected string) ! {
 	exp := expected.trim_space()
 	got := ls.base_fingerprint.trim_space()
-	if exp.len > 0 && got.len > 0 && got != exp {
-		return error('lora base_fingerprint mismatch: adapter=${got} expected=${exp}')
+	if exp.len > 0 {
+		if got.len == 0 {
+			return error('lora base_fingerprint missing: expected=${exp}')
+		}
+		if got != exp {
+			return error('lora base_fingerprint mismatch: adapter=${got} expected=${exp}')
+		}
 	}
 }
 
@@ -422,7 +427,7 @@ pub fn load_lora_stack(spec_str string, abl_proj_path string, dry_run bool) !Lor
 	return stack
 }
 
-pub fn (ls &LoraStack) apply_module(module_key string, y_f16 voidptr, x_f16 voidptr, rows int, stream voidptr) int {
+pub fn (ls &LoraStack) apply_module(module_key string, y_f16 voidptr, x_f16 voidptr, rows int, expected_in_dim int, expected_out_dim int, stream voidptr) int {
 	if !ls.active || rows <= 0 || y_f16 == unsafe { nil } || x_f16 == unsafe { nil } {
 		return 0
 	}
@@ -432,6 +437,11 @@ pub fn (ls &LoraStack) apply_module(module_key string, y_f16 voidptr, x_f16 void
 			continue
 		}
 		ad := ls.adapters[idx]
+		if expected_in_dim <= 0 || expected_out_dim <= 0 || ad.in_dim != expected_in_dim
+			|| ad.out_dim != expected_out_dim {
+			eprintln('[lora] ERROR: dimension mismatch for ${module_key}: adapter=(in=${ad.in_dim}, out=${ad.out_dim}) expected=(in=${expected_in_dim}, out=${expected_out_dim})')
+			return -1
+		}
 		if ad.a_dev == unsafe { nil } || ad.b_dev == unsafe { nil } || ad.rank <= 0 {
 			continue
 		}

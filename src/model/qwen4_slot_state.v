@@ -745,40 +745,65 @@ pub fn (mut m Qwen4ExpModel) replay_proj_keep_many_slots(slot_ids []i32, keep_co
 	if m.active_arch.family == .nemochonk {
 		return
 	}
+	was_active := m.gdn_bufs.proj_keep_active
 	m.gdn_bufs.proj_keep_active = false
-	num_lanes := if slot_ids.len < keep_counts.len { slot_ids.len } else { keep_counts.len }
-	if num_lanes <= 0 || m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+	if slot_ids.len != keep_counts.len {
+		return error('replay_proj_keep_many_slots: slot_ids.len=${slot_ids.len} != keep_counts.len=${keep_counts.len}')
+	}
+	num_lanes := slot_ids.len
+	if num_lanes <= 0 {
+		return
+	}
+	if num_lanes > 16 {
+		return error('replay_proj_keep_many_slots: num_lanes=${num_lanes} exceeds max 16')
+	}
+	if m.device_arena.dry_run || !cuda.is_cuda_enabled() {
 		return
 	}
 	n_gdn := m.manifest.cfg.gdn_layer_count()
+	if n_gdn <= 0 {
+		return
+	}
+	if !was_active {
+		return error('replay_proj_keep_many_slots: proj_keep arena was not captured for this pass (num_lanes=${num_lanes})')
+	}
 	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
-	if n_gdn <= 0 || m.gdn_bufs.proj_keep_base == unsafe { nil }
+	if m.gdn_bufs.proj_keep_base == unsafe { nil }
 		|| m.gdn_bufs.base_conv_state == unsafe { nil }
 		|| m.gdn_bufs.base_ssm_state == unsafe { nil }
 		|| m.gdn_bufs.a_log_f32 == unsafe { nil }
 		|| m.gdn_bufs.dt_bias_f32 == unsafe { nil }
 		|| m.kv_bufs.d_slots == unsafe { nil } {
-		return
+		return error('replay_proj_keep_many_slots: missing required GDN/proj_keep buffer (proj_keep_base=${m.gdn_bufs.proj_keep_base != unsafe { nil }}, base_conv=${m.gdn_bufs.base_conv_state != unsafe { nil }}, base_ssm=${m.gdn_bufs.base_ssm_state != unsafe { nil }}, a_log=${m.gdn_bufs.a_log_f32 != unsafe { nil }}, dt_bias=${m.gdn_bufs.dt_bias_f32 != unsafe { nil }}, d_slots=${m.kv_bufs.d_slots != unsafe { nil }})')
+	}
+	eff_stride := if lane_proj_stride > 0 { lane_proj_stride } else { 1 }
+	if m.gdn_bufs.proj_keep_cap_rows > 0 && num_lanes * eff_stride > m.gdn_bufs.proj_keep_cap_rows {
+		return error('replay_proj_keep_many_slots: required rows=${num_lanes * eff_stride} exceeds proj_keep_cap_rows=${m.gdn_bufs.proj_keep_cap_rows}')
 	}
 	if m.gdn_bufs.d_accept_path == unsafe { nil } {
 		m.gdn_bufs.d_accept_path = unsafe { &i32(cuda.malloc_device(64)!) }
 	}
-	eff_lanes := if num_lanes > 16 { 16 } else { num_lanes }
-	for li := 0; li < eff_lanes; li++ {
-		if slot_ids[li] < 0 || int(slot_ids[li]) >= slots {
-			return error('replay_proj_keep_many_slots: slot_ids[${li}]=${slot_ids[li]} out of bounds 0..${slots - 1}')
+	for li := 0; li < num_lanes; li++ {
+		sid := int(slot_ids[li])
+		if sid < 0 || sid >= slots {
+			return error('replay_proj_keep_many_slots: slot_ids[${li}]=${sid} out of bounds 0..${slots - 1}')
+		}
+		if sid < m.gdn_bufs.slot_gdn_is_fp8s.len && m.gdn_bufs.slot_gdn_is_fp8s[sid] {
+			return error('replay_proj_keep_many_slots: slot ${sid} uses fp8s GDN state (proj_keep not captured)')
+		}
+		if keep_counts[li] < 0 || int(keep_counts[li]) > eff_stride {
+			return error('replay_proj_keep_many_slots: keep_counts[${li}]=${keep_counts[li]} out of bounds 0..${eff_stride}')
 		}
 	}
-	m.stage_aux_h2d_async(voidptr(m.kv_bufs.d_slots), slot_ids.data, u64(eff_lanes) * 4)!
+	m.stage_aux_h2d_async(voidptr(m.kv_bufs.d_slots), slot_ids.data, u64(num_lanes) * 4)!
 	m.kv_bufs.last_md_bsz = 0
-	m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_accept_path), keep_counts.data, u64(eff_lanes) * 4)!
+	m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_accept_path), keep_counts.data, u64(num_lanes) * 4)!
 	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
 	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
 	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
 	hvd := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
 	group := if lkh > 0 && lvh % lkh == 0 { lvh / lkh } else { -1 }
 	state_is_f16 := if m.cfg.gdn_state_f16 { i32(1) } else { i32(0) }
-	eff_stride := if lane_proj_stride > 0 { lane_proj_stride } else { 1 }
 	use_aux := m.streams.aux != unsafe { nil }
 	if use_aux {
 		m.streams.fork_aux()
@@ -804,7 +829,7 @@ pub fn (mut m Qwen4ExpModel) replay_proj_keep_many_slots(slot_ids []i32, keep_co
 		conv_hist_li := unsafe { voidptr(u64(m.gdn_bufs.proj_keep_conv_hist) + u64(gdn_idx) * m.gdn_bufs.proj_keep_conv_stride) }
 		a_log_li := unsafe { voidptr(u64(m.gdn_bufs.a_log_f32) + u64(l.idx) * 256) }
 		dt_bias_li := unsafe { voidptr(u64(m.gdn_bufs.dt_bias_f32) + u64(l.idx) * 256) }
-		rc := cuda.gdn_proj_replay_many_v2(keep_qkv_li, keep_a_li, keep_b_li, conv_hist_li, lw.gdn_conv_w, lw.gdn_conv_b, a_log_li, dt_bias_li, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.kv_bufs.d_slots, m.gdn_bufs.d_accept_path, i32(eff_lanes), i32(eff_stride), i32(lkh), i32(hkd), i32(lvh), i32(hvd), i32(n_gdn), i32(slots), i32(group), i32(gdn_idx), state_is_f16, replay_stream)
+		rc := cuda.gdn_proj_replay_many_v2(keep_qkv_li, keep_a_li, keep_b_li, conv_hist_li, lw.gdn_conv_w, lw.gdn_conv_b, a_log_li, dt_bias_li, m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.kv_bufs.d_slots, m.gdn_bufs.d_accept_path, i32(num_lanes), i32(eff_stride), i32(lkh), i32(hkd), i32(lvh), i32(hvd), i32(n_gdn), i32(slots), i32(group), i32(gdn_idx), state_is_f16, replay_stream)
 		if rc != 0 {
 			if use_aux {
 				m.streams.join_aux()

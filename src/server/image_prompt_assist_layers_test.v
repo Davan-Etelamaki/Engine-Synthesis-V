@@ -750,3 +750,28 @@ fn test_parse_mask_shapes_ellipse_bbox_coords() {
 	assert math.abs(ms[1].cx - 0.5) < 1e-6 && math.abs(ms[1].cy - 0.4) < 1e-6
 	assert math.abs(ms[1].rx - 0.2) < 1e-6 && math.abs(ms[1].ry - 0.2) < 1e-6
 }
+
+fn test_sanitize_path_d_preserves_scientific_notation() {
+	raw := 'M 1e-3,2.5E+4 L 3.0e2,-4E-1 Z'
+	got := sanitize_prompt_assist_path_d(raw)
+	assert got == raw, 'expected scientific notation preserved, got: ${got}'
+	stripped := sanitize_prompt_assist_path_d('M 1e-3 2;alert(1) Z')
+	assert stripped.contains('1e-3')
+	assert !stripped.contains(';') && !stripped.contains('(')
+}
+
+fn test_sanitize_svg_rejects_style_backslash_css_escape() {
+	for bad_svg in [
+		'<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="fill:\\75 rl(#grad)"/></svg>',
+		"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\" style='fill:u\\rl(#grad)'/></svg>",
+		'<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style=fill:\\75rl(#grad)/></svg>',
+	] {
+		if _ := sanitize_prompt_assist_svg(bad_svg) {
+			assert false, 'expected CSS backslash escape in style attribute to be rejected: ${bad_svg}'
+		}
+	}
+	ok := sanitize_prompt_assist_svg('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10" style="fill:#ff0000;stroke-width:2"/></svg>') or {
+		panic(err)
+	}
+	assert ok.contains('fill:#ff0000')
+}

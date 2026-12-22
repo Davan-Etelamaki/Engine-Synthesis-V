@@ -1096,7 +1096,12 @@ pub fn (mut s Scheduler) step_batch_with_cfg(cfg config.RuntimeConfig) ![]StepOu
 				outputs << s.fault_job(idx, 'kv_rewind', err.msg(), bucket)
 				continue
 			}
-			j.page_ids = (s.pt.seq_pages[j.id] or { []int{} }).clone()
+			rewound_pages := s.pt.seq_pages[j.id] or {
+				eprintln('[scheduler] ERROR: seq_pages missing after kv_rewind job=${j.id} rewound=${rewound}')
+				outputs << s.fault_job(idx, 'kv_rewind_missing_pages', 'seq_pages missing for job ${j.id} after rewind', bucket)
+				continue
+			}
+			j.page_ids = rewound_pages.clone()
 			j.kv_noop_limit = j.page_ids.len * ps
 			if j.gdn_state.staged_active {
 				if kept_drafts > 0 {

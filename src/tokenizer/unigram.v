@@ -133,7 +133,7 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 	for {
 		j.skip_ws()
 		if j.p >= j.s.len {
-			break
+			return error('unexpected EOF in unigram tokenizer.json object')
 		}
 		if j.s[j.p] == `}` {
 			j.p++
@@ -155,10 +155,11 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 				j.p++
 				for {
 					j.skip_ws()
-					if j.p >= j.s.len || j.s[j.p] == `]` {
-						if j.p < j.s.len {
-							j.p++
-						}
+					if j.p >= j.s.len {
+						return error('unexpected EOF in unigram tokenizer.json added_tokens array')
+					}
+					if j.s[j.p] == `]` {
+						j.p++
 						break
 					}
 					if j.s[j.p] == `,` {
@@ -171,10 +172,11 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 						mut tok_id := -1
 						for {
 							j.skip_ws()
-							if j.p >= j.s.len || j.s[j.p] == `}` {
-								if j.p < j.s.len {
-									j.p++
-								}
+							if j.p >= j.s.len {
+								return error('unexpected EOF in unigram tokenizer.json added_tokens object')
+							}
+							if j.s[j.p] == `}` {
+								j.p++
 								break
 							}
 							if j.s[j.p] == `,` {
@@ -183,9 +185,10 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 							}
 							ak := j.read_str()!
 							j.skip_ws()
-							if j.p < j.s.len && j.s[j.p] == `:` {
-								j.p++
+							if j.p >= j.s.len || j.s[j.p] != `:` {
+								return error('expected : after added_tokens key ${ak}')
 							}
+							j.p++
 							if ak == 'content' {
 								tok_str = j.read_str()!
 							} else if ak == 'id' {
@@ -212,10 +215,11 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 			j.p++
 			for {
 				j.skip_ws()
-				if j.p >= j.s.len || j.s[j.p] == `}` {
-					if j.p < j.s.len {
-						j.p++
-					}
+				if j.p >= j.s.len {
+					return error('unexpected EOF in unigram tokenizer.json model object')
+				}
+				if j.s[j.p] == `}` {
+					j.p++
 					break
 				}
 				if j.s[j.p] == `,` {
@@ -224,9 +228,10 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 				}
 				mk := j.read_str()!
 				j.skip_ws()
-				if j.p < j.s.len && j.s[j.p] == `:` {
-					j.p++
+				if j.p >= j.s.len || j.s[j.p] != `:` {
+					return error('expected : after model key ${mk}')
 				}
+				j.p++
 				if mk == 'vocab' {
 					j.skip_ws()
 					if j.p < j.s.len && j.s[j.p] == `[` {
@@ -234,10 +239,11 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 						saw_vocab = true
 						for {
 							j.skip_ws()
-							if j.p >= j.s.len || j.s[j.p] == `]` {
-								if j.p < j.s.len {
-									j.p++
-								}
+							if j.p >= j.s.len {
+								return error('unexpected EOF in unigram tokenizer.json vocab array')
+							}
+							if j.s[j.p] == `]` {
+								j.p++
 								break
 							}
 							if j.s[j.p] == `,` {
@@ -271,10 +277,11 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 						saw_vocab = true
 						for {
 							j.skip_ws()
-							if j.p >= j.s.len || j.s[j.p] == `}` {
-								if j.p < j.s.len {
-									j.p++
-								}
+							if j.p >= j.s.len {
+								return error('unexpected EOF in unigram tokenizer.json BPE vocab object')
+							}
+							if j.s[j.p] == `}` {
+								j.p++
 								break
 							}
 							if j.s[j.p] == `,` {
@@ -283,9 +290,10 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 							}
 							vk := j.read_str()!
 							j.skip_ws()
-							if j.p < j.s.len && j.s[j.p] == `:` {
-								j.p++
+							if j.p >= j.s.len || j.s[j.p] != `:` {
+								return error('expected : after vocab key ${vk}')
 							}
+							j.p++
 							vid := j.read_int()!
 							if vid >= 0 {
 								uid := u32(vid)
@@ -304,10 +312,11 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 						j.p++
 						for {
 							j.skip_ws()
-							if j.p >= j.s.len || j.s[j.p] == `]` {
-								if j.p < j.s.len {
-									j.p++
-								}
+							if j.p >= j.s.len {
+								return error('unexpected EOF in unigram tokenizer.json merges array')
+							}
+							if j.s[j.p] == `]` {
+								j.p++
 								break
 							}
 							if j.s[j.p] == `,` {
@@ -318,14 +327,22 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 								j.p++
 								l_str := j.read_str()!
 								j.skip_ws()
-								if j.p < j.s.len && j.s[j.p] == `,` {
-									j.p++
+								if j.p >= j.s.len {
+									return error('unexpected EOF in unigram tokenizer.json merges pair')
 								}
+								if j.s[j.p] != `,` {
+									return error('expected "," in unigram merges pair at ${j.p}')
+								}
+								j.p++
 								r_str := j.read_str()!
 								j.skip_ws()
-								if j.p < j.s.len && j.s[j.p] == `]` {
-									j.p++
+								if j.p >= j.s.len {
+									return error('unexpected EOF in unigram tokenizer.json merges pair')
 								}
+								if j.s[j.p] != `]` {
+									return error('expected "]" in unigram merges pair at ${j.p}')
+								}
+								j.p++
 								merges_l << l_str
 								merges_r << r_str
 							} else if j.s[j.p] == `"` {
@@ -360,6 +377,10 @@ pub fn load_unigram_tokenizer(path string) !UnigramTokenizer {
 		} else {
 			j.skip_val()!
 		}
+	}
+	j.skip_ws()
+	if j.p < j.s.len {
+		return error('unexpected trailing bytes in unigram tokenizer.json at offset ${j.p}')
 	}
 
 	if !saw_vocab || (!is_bpe && pieces.len == 0) || (is_bpe && bpe_vocab.len == 0) {

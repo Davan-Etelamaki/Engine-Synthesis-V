@@ -132,6 +132,18 @@ pub:
 	gdp_layer_idx    int = -1
 }
 
+fn validate_hybrid_layer_pattern(pattern string) ! {
+	for i := 0; i < pattern.len; i++ {
+		ch := pattern[i]
+		match ch {
+			`M`, `*`, `-`, `E` {}
+			else {
+				return error('invalid hybrid_layer_pattern char 0x${ch:02x} at index ${i}')
+			}
+		}
+	}
+}
+
 pub fn parse_hybrid_layer_pattern(pattern string, shortcut_moe_pos1 bool) ([]LayerSpec, int) {
 	mut specs := []LayerSpec{cap: pattern.len}
 	mut next_container := 0
@@ -211,8 +223,13 @@ pub fn parse_hybrid_layer_pattern(pattern string, shortcut_moe_pos1 bool) ([]Lay
 					gdp_layer_idx:    -1
 				}
 			}
-			else {}
+			else {
+				panic('invalid hybrid_layer_pattern char 0x${ch:02x} at index ${i}')
+			}
 		}
+	}
+	if specs.len != pattern.len {
+		panic('hybrid_layer_pattern length mismatch: parsed ${specs.len} != ${pattern.len}')
 	}
 	return specs, next_container
 }
@@ -535,24 +552,37 @@ pub fn open_safetensors_header(path string) !SafetensorsFile {
 		return error('incomplete safetensors header json: ${path}')
 	}
 	raw := json2.decode[json2.Any](json_buf.bytestr())!
-	obj := raw.as_map()
+	if raw !is map[string]json2.Any {
+		return error('safetensors header JSON root must be an object: ${path}')
+	}
+	obj := raw as map[string]json2.Any
 	mut tensors := map[string]TensorMeta{}
 	mut metadata := map[string]string{}
 	for k, v in obj {
 		if k == '__metadata__' {
-			meta_map := v.as_map()
+			if v !is map[string]json2.Any {
+				return error('safetensors __metadata__ must be an object: ${path}')
+			}
+			meta_map := v as map[string]json2.Any
 			for mk, mv in meta_map {
 				metadata[mk] = mv.str()
 			}
 			continue
 		}
-		tm := v.as_map()
+		if v !is map[string]json2.Any {
+			return error('safetensors tensor ${k} entry must be an object: ${path}')
+		}
+		tm := v as map[string]json2.Any
 		dtype := (tm['dtype'] or { return error('safetensors tensor ${k} missing dtype: ${path}') }).str()
 		if dtype.len == 0 {
 			return error('safetensors tensor ${k} has empty dtype: ${path}')
 		}
 		width := safetensors_dtype_width(dtype)!
-		shape_arr := (tm['shape'] or { return error('safetensors tensor ${k} missing shape: ${path}') }).as_array()
+		shape_any := tm['shape'] or { return error('safetensors tensor ${k} missing shape: ${path}') }
+		if shape_any !is []json2.Any {
+			return error('safetensors tensor ${k} shape must be an array: ${path}')
+		}
+		shape_arr := shape_any as []json2.Any
 		mut shape := []i64{cap: shape_arr.len}
 		mut elem_count := u64(1)
 		for s in shape_arr {
@@ -575,7 +605,13 @@ pub fn open_safetensors_header(path string) !SafetensorsFile {
 			return error('safetensors tensor ${k} byte size overflow: ${path}')
 		}
 		expected_bytes := elem_count * width
-		offs := (tm['data_offsets'] or { return error('safetensors tensor ${k} missing data_offsets: ${path}') }).as_array()
+		offs_any := tm['data_offsets'] or {
+			return error('safetensors tensor ${k} missing data_offsets: ${path}')
+		}
+		if offs_any !is []json2.Any {
+			return error('safetensors tensor ${k} data_offsets must be an array: ${path}')
+		}
+		offs := offs_any as []json2.Any
 		if offs.len != 2 {
 			return error('safetensors tensor ${k} has invalid data_offsets len ${offs.len}: ${path}')
 		}
@@ -858,6 +894,9 @@ pub fn load_model_config(dir string) !ModelConfig {
 
 	moe_shortcut_moe_pos1 := (moe['shortcut_moe_pos1'] or { json2.Any(false) }).bool()
 	hybrid_pattern := (tc['hybrid_layer_pattern'] or { json2.Any('') }).str()
+	if hybrid_pattern.len > 0 {
+		validate_hybrid_layer_pattern(hybrid_pattern)!
+	}
 	layer_specs, num_weight_layers := if hybrid_pattern.len > 0 {
 		parse_hybrid_layer_pattern(hybrid_pattern, moe_shortcut_moe_pos1)
 	} else {
@@ -872,6 +911,9 @@ pub fn load_model_config(dir string) !ModelConfig {
 		(root['num_hidden_layers'] or { json2.Any(0) }).int()
 	} else {
 		layer_specs.len
+	}
+	if hybrid_pattern.len > 0 && n_hidden_layers != layer_specs.len {
+		return error('hybrid_layer_pattern length ${layer_specs.len} != num_hidden_layers ${n_hidden_layers}')
 	}
 	n_attn_heads := if 'num_attention_heads' in tc {
 		(tc['num_attention_heads'] or { json2.Any(0) }).int()

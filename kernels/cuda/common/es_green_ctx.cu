@@ -155,7 +155,10 @@ int es_green_ctx_create_pair(
     }
 
     // 8-SM partition ladder defaults when caller leaves counts unspecified.
-    if (decode_sms <= 0 || prefill_sms <= 0) {
+    if (decode_sms < 0 || prefill_sms < 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (decode_sms == 0 && prefill_sms == 0) {
         if (sm_count == 188) {
             decode_sms = 160;
             prefill_sms = 28;
@@ -169,12 +172,20 @@ int es_green_ctx_create_pair(
             decode_sms = d;
             prefill_sms = sm_count - d;
         }
+    } else if (decode_sms == 0 || prefill_sms == 0) {
+        return ES_ERR_INVALID_ARG;
     } else {
+        if (sm_count <= 0 || (int64_t)decode_sms + (int64_t)prefill_sms > (int64_t)sm_count) {
+            return ES_ERR_INVALID_ARG;
+        }
         // Snap requested decode_sms onto the 8-SM partition ladder.
         int snapped = align_down_8(decode_sms);
         if (snapped < 8) snapped = 8;
         if (sm_count > 16 && snapped > sm_count - 8) {
             snapped = align_down_8(sm_count - 8);
+        }
+        if (snapped >= sm_count) {
+            return ES_ERR_INVALID_ARG;
         }
         decode_sms = snapped;
     }
@@ -547,9 +558,9 @@ es_status_t es_green_ctx_create_trio(
     *out_transfer_stream = reinterpret_cast<void*>(s_xfer);
     *out_aux_stream = reinterpret_cast<void*>(s_aux);
     if (out_active) *out_active = 0;
-    if (out_compute_sms) *out_compute_sms = sm_count;
-    if (out_transfer_sms) *out_transfer_sms = sm_count;
-    if (out_aux_sms) *out_aux_sms = sm_count;
+    if (out_compute_sms) *out_compute_sms = 0;
+    if (out_transfer_sms) *out_transfer_sms = 0;
+    if (out_aux_sms) *out_aux_sms = 0;
     return ES_OK;
 }
 

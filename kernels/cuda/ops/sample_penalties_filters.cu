@@ -278,6 +278,7 @@ __global__ void sample_top_k_p_kernel(
         return;
     }
 
+    if (top_k > 256) return;
     // 2. Top-k shortlist path when 1 < top_k <= 256
     if (top_k > 1 && top_k <= 256) {
         float cand_sum = 0.0f;
@@ -638,6 +639,7 @@ __global__ void top_k_p_filter_fallback_kernel(
     sample_block_max_idx(lmax, lmax_id, sh_warps, sh_idx, num_warps, &global_max, &argmax_id);
     if (!isfinite(global_max) || argmax_id < 0) return;
 
+    if (top_k > 256) return;
     if (top_k > 0 && top_k <= 256) {
         float cand_sum = 0.0f;
         int k_eff = 0;
@@ -1277,8 +1279,11 @@ es_status_t es_apply_penalties_f32(
 {
     if (!logits || vocab_size <= 0) return ES_ERR_INVALID_ARG;
     if (rows <= 0) return ES_OK;
-    if (history && hist_lens && hist_stride > 0 &&
-        (rep_penalty != 1.0f || freq_penalty != 0.0f || pres_penalty != 0.0f)) {
+    const bool has_penalty = (rep_penalty != 1.0f || freq_penalty != 0.0f || pres_penalty != 0.0f);
+    if (has_penalty) {
+        if (!history || !hist_lens || hist_stride <= 0) {
+            return ES_ERR_INVALID_ARG;
+        }
         cudaStream_t cu_stream = (cudaStream_t)stream;
         if (hist_stride <= (PENALTY_SMEM_SLOTS / 2)) {
             apply_penalties_smem_kernel<<<(unsigned)rows, 256, 0, cu_stream>>>(

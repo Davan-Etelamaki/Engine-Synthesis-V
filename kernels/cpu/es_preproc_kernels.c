@@ -1,5 +1,6 @@
 #include "es_preproc_kernels.h"
 
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -587,14 +588,18 @@ int32_t es_preproc_conv2d_nchw_f32(
         || (c_in % groups) != 0 || (c_out % groups) != 0) {
         return -1;
     }
-    int32_t nh = h + 2 * pad - kh;
-    int32_t nw = w + 2 * pad - kw;
+    int64_t nh = (int64_t)h + 2 * (int64_t)pad - (int64_t)kh;
+    int64_t nw = (int64_t)w + 2 * (int64_t)pad - (int64_t)kw;
     if (nh < 0 || nw < 0) return -1;
-    int32_t oh = nh / stride + 1;
-    int32_t ow = nw / stride + 1;
+    int64_t oh64 = nh / stride + 1;
+    int64_t ow64 = nw / stride + 1;
+    int64_t out_hw64 = oh64 * ow64;
+    if (oh64 > INT32_MAX || ow64 > INT32_MAX || out_hw64 > INT32_MAX) return -1;
+    int32_t oh = (int32_t)oh64;
+    int32_t ow = (int32_t)ow64;
     int32_t in_g = c_in / groups;
     int32_t out_g = c_out / groups;
-    int32_t out_hw = oh * ow;
+    int32_t out_hw = (int32_t)out_hw64;
 
     if (groups == c_in && groups == c_out && !(kh == 1 && kw == 1 && stride == 1 && pad == 0)) {
         es_pp_dw_ctx_t ctx = {
@@ -621,7 +626,11 @@ int32_t es_preproc_conv2d_nchw_f32(
         return 0;
     }
 
-    int32_t k_dim = in_g * kh * kw;
+    int64_t ksz64 = (int64_t)kh * (int64_t)kw;
+    if (ksz64 <= 0 || ksz64 > INT32_MAX) return -1;
+    int64_t k_dim64 = (int64_t)in_g * ksz64;
+    if (k_dim64 <= 0 || k_dim64 > INT32_MAX) return -1;
+    int32_t k_dim = (int32_t)k_dim64;
     int32_t n_chunk = (1024 * 1024) / (k_dim > 0 ? k_dim : 1);
     if (n_chunk < 64) n_chunk = 64;
     if (n_chunk > out_hw) n_chunk = out_hw;
@@ -712,13 +721,20 @@ int32_t es_preproc_conv_transpose2d_nchw_f32(
         || kh <= 0 || kw <= 0 || stride <= 0 || pad < 0) {
         return -1;
     }
-    int32_t oh = (h - 1) * stride - 2 * pad + kh;
-    int32_t ow = (w - 1) * stride - 2 * pad + kw;
-    if (oh <= 0 || ow <= 0) return -1;
+    int64_t oh64 = (int64_t)(h - 1) * (int64_t)stride - 2 * (int64_t)pad + (int64_t)kh;
+    int64_t ow64 = (int64_t)(w - 1) * (int64_t)stride - 2 * (int64_t)pad + (int64_t)kw;
+    if (oh64 <= 0 || ow64 <= 0 || oh64 > INT32_MAX || ow64 > INT32_MAX) return -1;
+    int32_t oh = (int32_t)oh64;
+    int32_t ow = (int32_t)ow64;
 
-    int32_t m_dim = c_out * kh * kw;
-    int32_t in_hw = h * w;
-    int64_t out_hw = (int64_t)oh * ow;
+    int64_t ksz64 = (int64_t)kh * (int64_t)kw;
+    if (ksz64 <= 0 || ksz64 > INT32_MAX) return -1;
+    int64_t m_dim64 = (int64_t)c_out * ksz64;
+    int64_t in_hw64 = (int64_t)h * (int64_t)w;
+    if (m_dim64 <= 0 || m_dim64 > INT32_MAX || in_hw64 <= 0 || in_hw64 > INT32_MAX) return -1;
+    int32_t m_dim = (int32_t)m_dim64;
+    int32_t in_hw = (int32_t)in_hw64;
+    int64_t out_hw = oh64 * ow64;
 
     float* w_t = (float*)malloc((size_t)m_dim * (size_t)c_in * sizeof(float));
     if (!w_t) return -2;
@@ -969,13 +985,19 @@ int32_t es_preproc_im2col_nhwc_f32(
         || kh <= 0 || kw <= 0 || stride <= 0 || pad < 0 || col0 < 0 || nc <= 0) {
         return -1;
     }
+    int64_t ksz64 = (int64_t)kh * (int64_t)kw;
+    if (ksz64 <= 0 || ksz64 > INT32_MAX) return -1;
+    int64_t k_dim64 = (int64_t)in_g * ksz64;
+    if (k_dim64 <= 0 || k_dim64 > INT32_MAX) return -1;
+    int64_t out_hw64 = (int64_t)oh * (int64_t)ow;
+    if ((int64_t)col0 + (int64_t)nc > out_hw64) return -1;
     es_pp_im2col_nhwc_ctx_t ctx = {
         .x_g = x_g, .col_t = col_t,
         .in_g = in_g, .h = h, .w = w, .oh = oh, .ow = ow,
         .kh = kh, .kw = kw, .stride = stride, .pad = pad,
         .col0 = col0, .nc = nc,
     };
-    int64_t elems = (int64_t)nc * in_g * kh * kw;
+    int64_t elems = (int64_t)nc * k_dim64;
     int want = (elems < 16384) ? 1 : nc;
     if (want > ES_PP_MAX_THREADS) want = ES_PP_MAX_THREADS;
     es_pp_parallel_for(want, es_pp_im2col_nhwc_worker, &ctx);

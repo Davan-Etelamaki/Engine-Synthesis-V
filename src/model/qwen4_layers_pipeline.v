@@ -285,7 +285,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					m.prof.gdn_proj_us += m.prof_mark() - t_gp0
 				}
 				if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-					rc_lqkv := m.lora_stack.apply_module('model.layers.${l.idx}.linear_attn.in_proj_qkv', m.act.q_buf, m.act.normed, cur_rows, voidptr(m.streams.compute))
+					rc_lqkv := m.lora_stack.apply_module('model.layers.${l.idx}.linear_attn.in_proj_qkv', m.act.q_buf, m.act.normed, cur_rows, hidden_dim, qkv_dim, voidptr(m.streams.compute))
 					if rc_lqkv != 0 {
 						return error('layer ${l.idx} lora linear_attn.in_proj_qkv failed: rc=${rc_lqkv}')
 					}
@@ -519,7 +519,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 						return error('layer ${l.idx} gdn out_proj failed: rc=${rc_go}')
 					}
 					if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-						rc_lgo := m.lora_stack.apply_module('model.layers.${l.idx}.linear_attn.out_proj', m.act.normed, o_in, cur_rows, voidptr(m.streams.compute))
+						rc_lgo := m.lora_stack.apply_module('model.layers.${l.idx}.linear_attn.out_proj', m.act.normed, o_in, cur_rows, z_dim, hidden_dim, voidptr(m.streams.compute))
 						if rc_lgo != 0 {
 							return error('layer ${l.idx} lora linear_attn.out_proj failed: rc=${rc_lgo}')
 						}
@@ -794,7 +794,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					return error('layer ${l.idx} gate_proj failed: rc=${rc_sg}')
 				}
 				if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-					rc_lg := m.lora_stack.apply_module('model.layers.${l.idx}.mlp.gate_proj', m.act.gate_buf, m.act.normed, cur_rows, voidptr(m.streams.compute))
+					rc_lg := m.lora_stack.apply_module('model.layers.${l.idx}.mlp.gate_proj', m.act.gate_buf, m.act.normed, cur_rows, hidden_dim, inter_dim, voidptr(m.streams.compute))
 					if rc_lg != 0 {
 						return error('layer ${l.idx} lora mlp.gate_proj failed: rc=${rc_lg}')
 					}
@@ -804,7 +804,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					return error('layer ${l.idx} up_proj failed: rc=${rc_su}')
 				}
 				if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-					rc_lu := m.lora_stack.apply_module('model.layers.${l.idx}.mlp.up_proj', m.act.up_buf, m.act.normed, cur_rows, voidptr(m.streams.compute))
+					rc_lu := m.lora_stack.apply_module('model.layers.${l.idx}.mlp.up_proj', m.act.up_buf, m.act.normed, cur_rows, hidden_dim, inter_dim, voidptr(m.streams.compute))
 					if rc_lu != 0 {
 						return error('layer ${l.idx} lora mlp.up_proj failed: rc=${rc_lu}')
 					}
@@ -824,7 +824,7 @@ fn (mut m Qwen4ExpModel) execute_layer_pipeline(batch ForwardBatch, bsz int, row
 					return error('layer ${l.idx} down_proj failed: rc=${rc_sd}')
 				}
 				if m.lora_stack.active && m.lora_stack.adapters.len > 0 {
-					rc_ld := m.lora_stack.apply_module('model.layers.${l.idx}.mlp.down_proj', m.act.normed, m.act.moe_out, cur_rows, voidptr(m.streams.compute))
+					rc_ld := m.lora_stack.apply_module('model.layers.${l.idx}.mlp.down_proj', m.act.normed, m.act.moe_out, cur_rows, inter_dim, hidden_dim, voidptr(m.streams.compute))
 					if rc_ld != 0 {
 						return error('layer ${l.idx} lora mlp.down_proj failed: rc=${rc_ld}')
 					}

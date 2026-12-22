@@ -73,6 +73,27 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 	if rt.model_fp == model_fp && rt.lora_id == lora_id && rt.kv_codec == kv_codec {
 		return
 	}
+	if rt.tier_pt != unsafe { nil } {
+		mut pids := []int{}
+		for n in rt.nodes {
+			if !n.alive {
+				continue
+			}
+			if n.page_id >= 0 {
+				pids << n.page_id
+			}
+			for cpid in n.compacted_page_ids {
+				if cpid >= 0 {
+					pids << cpid
+				}
+			}
+		}
+		if pids.len > 0 {
+			unsafe {
+				rt.tier_pt.unpin_pages(pids)
+			}
+		}
+	}
 	rt.model_fp = model_fp
 	rt.lora_id = lora_id
 	rt.kv_codec = kv_codec
@@ -85,6 +106,11 @@ pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec 
 	rt.nodes = [root]
 	rt.free_nodes = []int{}
 	rt.total_pages = 0
+	rt.gdsf_clock = 0
+	rt.completed_fence_epoch = 0
+	rt.gdsf_evictions = 0
+	rt.compacted_interior_nodes = 0
+	rt.last_replaced_ckpt = -1
 	rt.lru_heap = []EvictHeapEntry{}
 	rt.lru_heap_pos = map[int]int{}
 	rt.lru_heap_ready = true

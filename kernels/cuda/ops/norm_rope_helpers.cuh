@@ -155,6 +155,7 @@ __global__ void rmsnorm_f16_kernel(
                         x7 += r7;
                         xv = pack_f8_to_u4(x0, x1, x2, x3, x4v, x5, x6, x7);
                         r4[v] = xv;
+                        unpack_u4_to_f8(xv, x0, x1, x2, x3, x4v, x5, x6, x7);
                     }
                     reg_v[k] = xv;
                     sq_sum += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
@@ -201,7 +202,9 @@ __global__ void rmsnorm_f16_kernel(
                     x5 += r5;
                     x6 += r6;
                     x7 += r7;
-                    r4[v] = pack_f8_to_u4(x0, x1, x2, x3, x4v, x5, x6, x7);
+                    uint4 xv = pack_f8_to_u4(x0, x1, x2, x3, x4v, x5, x6, x7);
+                    r4[v] = xv;
+                    unpack_u4_to_f8(xv, x0, x1, x2, x3, x4v, x5, x6, x7);
                     sq_sum += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3 +
                               x4v * x4v + x5 * x5 + x6 * x6 + x7 * x7;
                 }
@@ -244,8 +247,10 @@ __global__ void rmsnorm_f16_kernel(
     if (add_residual && res_row) {
         for (int d = tid; d < hidden_dim; d += blockDim.x) {
             float v = __half2float(x_row[d]) + __half2float(res_row[d]);
-            res_row[d] = __float2half(v);
-            sq_sum += v * v;
+            half vh = __float2half(v);
+            res_row[d] = vh;
+            float vr = __half2float(vh);
+            sq_sum += vr * vr;
         }
     } else {
         for (int d = tid; d < hidden_dim; d += blockDim.x) {

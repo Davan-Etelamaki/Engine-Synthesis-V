@@ -261,3 +261,68 @@ fn test_run_layer_ops_queue_guards_in_admin_js() {
 	assert body[catch_idx..assign_q].contains('return false;'), '.catch must return false to resolve queuedOps cleanly'
 	assert assign_q > catch_idx, 'window._imgStudioAgentApplyQueue must be updated to the caught queuedOps promise'
 }
+
+fn test_chat_sse_client_parses_event_and_error_frames() {
+	admin_js := co_read_repo_file('web/admin.js')
+	stream_v := co_read_repo_file('src/server/openai_completions_stream.v')
+	assert stream_v.contains("event: error\\ndata: "), 'server must emit event: error SSE frames'
+	assert admin_js.contains("let curEvent = 'message';"), 'chat SSE client must track curEvent'
+	assert admin_js.contains("else if (line.startsWith('event:'))"), 'chat SSE client must parse event: lines'
+	assert admin_js.contains("if (evt === 'error' || (parsed && (parsed['type'] === 'error' || (parsed['error'] !== undefined && parsed['error'] !== null))))"), 'chat SSE client must detect event: error and structured error payloads'
+	assert admin_js.contains('throw new Error(formatChatSseError(parsed, dataStr));'), 'chat SSE client must throw on SSE error frames instead of marking ready'
+	assert admin_js.contains('if (curData.length > 0) {\n            dispatchChatSseEvent();'), 'chat SSE client must flush trailing SSE event at EOF'
+}
+
+fn test_server_exec_ops_routed_in_admin_js() {
+	admin_js := co_read_repo_file('web/admin.js')
+	set_start := admin_js.index('const IMG_STUDIO_SERVER_EXEC_OPS = new Set([') or {
+		assert false, 'missing IMG_STUDIO_SERVER_EXEC_OPS set in web/admin.js'
+		return
+	}
+	set_rest := admin_js[set_start..]
+	set_end := set_rest.index(']);') or {
+		assert false, 'missing closing delimiter for IMG_STUDIO_SERVER_EXEC_OPS'
+		return
+	}
+	set_body := set_rest[..set_end + 3]
+	route_fn := co_extract_top_level_fn(admin_js, 'function imgStudioShouldRouteToServer(opName, op)')
+	dual_path := ['draw.stroke', 'draw.gradient', 'xform.crop', 'xform.basic']
+	mut server_ops := []string{}
+	mut missing := []string{}
+	for spec in diffusion.canonical_image_op_schemas() {
+		if !spec.server_exec {
+			continue
+		}
+		server_ops << spec.op
+		if spec.op in dual_path {
+			if !route_fn.contains("k === '${spec.op}'") {
+				missing << '${spec.op} (missing dual-path branch in imgStudioShouldRouteToServer)'
+			}
+		} else if !set_body.contains("'${spec.op}'") {
+			missing << spec.op
+		}
+	}
+	assert server_ops.len >= 40, 'expected at least 40 server_exec ops, got ${server_ops.len}'
+	assert missing.len == 0, 'canonical server_exec ops missing from web/admin.js routing: ${missing.join(', ')}'
+	assert admin_js.contains("k.startsWith('comp.')"), 'imgStudioIsServerPixelOp must include comp.* prefix'
+}
+
+fn test_server_ops_fail_closed_on_http_error_in_admin_js() {
+	admin_js := co_read_repo_file('web/admin.js')
+	exec_fn := co_extract_top_level_fn(admin_js, 'async function imgStudioExecuteEditorOps(ops, opts)')
+	guard_idx := exec_fn.index('if (httpStatus >= 400 || !o.allowLocalFallback)') or {
+		assert false, 'flushServerBatch catch must fail closed on HTTP >= 400 or without explicit allowLocalFallback'
+		return
+	}
+	fallback_idx := exec_fn.index("out.appliedOps.push('style.set(local)')") or {
+		assert false, 'expected explicit offline fallback branch after fail-closed guard'
+		return
+	}
+	assert guard_idx < fallback_idx, 'fail-closed guard must run before any local fallback mutation'
+	guard_block := exec_fn[guard_idx..fallback_idx]
+	assert guard_block.contains('out.ok = false;'), 'fail-closed branch must set out.ok = false'
+	assert guard_block.contains('out.error = errMsg;'), 'fail-closed branch must propagate sanitized error'
+	assert guard_block.contains('out.skippedOps.push('), 'fail-closed branch must record skipped ops'
+	assert guard_block.contains("imgStudioSetStatus('Server op failed: '"), 'fail-closed branch must surface error in status'
+	assert guard_block.contains('return false;'), 'fail-closed branch must return before local approximations'
+}

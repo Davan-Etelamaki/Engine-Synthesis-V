@@ -4,6 +4,13 @@ module kv
 // clearing active sequence/snapshot mappings while preserving config and
 // tier attachments. Callers must hold the server lock with 0 active jobs.
 pub fn (mut pt PageTable) reset(num_pages int) {
+	if pt.on_free_page != unsafe { nil } {
+		for p in pt.pages {
+			if p.state != .free_page {
+				pt.on_free_page(p.page_id)
+			}
+		}
+	}
 	n := if num_pages > 0 { num_pages } else { 1 }
 	mut pages := []PageMeta{len: n}
 	mut free_list := []int{cap: n}
@@ -29,6 +36,13 @@ pub fn (mut pt PageTable) reset(num_pages int) {
 	pt.sys_stash.clear()
 	pt.pinned_sys_pages.clear()
 	pt.user_branch_pages.clear()
+	pt.provenance = new_page_provenance_table()
+	pt.prefix_ring = new_double_buffered_prefix_ring(pt.prefix_ring.slot_cap_bytes)
+	pt.branch_wb = new_branch_write_behind_queue()
+	pt.typed_history = new_typed_kv_history()
+	pt.recurrent_tape = new_unified_recurrent_tape(pt.recurrent_tape.max_frames)
+	pt.response_cache = new_response_cache(pt.response_cache.capacity)
+	pt.host_chats_pool = new_host_chats_pool_bytes(pt.host_chats_pool.max_bytes)
 	pt.vmm_pool.close()
 	eff_ps := if pt.page_size > 0 { pt.page_size } else { 256 }
 	vmm_bytes := compute_vmm_pool_bytes(pt.kv_codec, n, eff_ps, pt.vmm_num_kv_layers,

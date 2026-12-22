@@ -167,8 +167,14 @@ void test_green_ctx_trio() {
     REQUIRE(st == ES_OK, "es_green_ctx_create_trio failed");
     REQUIRE(s0 != nullptr && s1 != nullptr && s2 != nullptr, "trio streams must be non-null");
     REQUIRE(s0 != s1 && s1 != s2 && s0 != s2, "trio streams must be distinct");
-    REQUIRE(comp_sms > 0 && xfer_sms > 0 && aux_sms > 0, "SM counts must be positive");
     REQUIRE(active >= 0 && active <= 2, "active mode must be in [0, 2]");
+    if (active == 0) {
+        REQUIRE(comp_sms == 0 && xfer_sms == 0 && aux_sms == 0,
+                "fallback mode (active == 0) must report zero SM counts");
+    } else {
+        REQUIRE(comp_sms > 0 && xfer_sms > 0 && aux_sms > 0,
+                "SM counts must be positive when green contexts are active");
+    }
 
     // Execute kernels on all 3 streams and verify exact results.
     constexpr int kN = 256;
@@ -291,7 +297,7 @@ void test_graph_pdl_flush() {
                     "mixed PDL add_deps_flushed failed");
             REQUIRE(flushes == 3, "mixed {0, 1, 0} batch must flush 3 times");
         } else {
-            std::printf("  [SKIP] mixed PDL graph edge test requires sm_90+ (found sm_%d)\n",
+            std::printf("  [UNSUPPORTED_ARCH] mixed PDL graph edge test requires sm_90+ (found sm_%d)\n",
                         cc_major * 10 + cc_minor);
             int32_t types[3] = { 0, 0, 0 };  // Default-only on < sm_90
             REQUIRE(es_graph_add_deps_flushed(g_mix, from_arr, to_arr, types, 3, &flushes) == ES_OK,

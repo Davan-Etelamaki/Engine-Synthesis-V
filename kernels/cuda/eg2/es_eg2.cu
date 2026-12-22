@@ -444,7 +444,7 @@ int es_eg2_geglu_tanh_f32(
     int n,
     es_stream_t stream_raw) {
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    if (n <= 0) return 0;
+    if (n <= 0) return (int)cudaErrorInvalidValue;
     if (!gate || !up || !out) return (int)cudaErrorInvalidValue;
     const int threads = 256;
     const int blocks = (n + threads - 1) / threads;
@@ -466,7 +466,7 @@ int es_eg2_attn_bidir_f32(
     float scale,
     es_stream_t stream_raw) {
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    if (seq_len <= 0 || n_heads <= 0 || head_dim <= 0) return 0;
+    if (seq_len <= 0 || n_heads <= 0 || head_dim <= 0) return (int)cudaErrorInvalidValue;
     if (!Q || !K || !V || !O || n_kv_heads <= 0 || n_heads < n_kv_heads ||
         (n_heads % n_kv_heads) != 0 || head_dim > 1024) {
         return (int)cudaErrorInvalidValue;
@@ -492,7 +492,7 @@ int es_eg2_mean_pool_l2_f32(
     int out_dim,
     es_stream_t stream_raw) {
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    if (seq_len <= 0 || hidden_dim <= 0 || out_dim <= 0) return 0;
+    if (seq_len <= 0 || hidden_dim <= 0 || out_dim <= 0) return (int)cudaErrorInvalidValue;
     if (!hidden || !out) return (int)cudaErrorInvalidValue;
     const int threads = 256;
     size_t smem_bytes = (size_t)(hidden_dim + threads) * sizeof(float);
@@ -547,7 +547,7 @@ int es_eg2_gemm_f32(
     int out_dim,
     es_stream_t stream_raw) {
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    if (rows <= 0 || in_dim <= 0 || out_dim <= 0) return 0;
+    if (rows <= 0 || in_dim <= 0 || out_dim <= 0) return (int)cudaErrorInvalidValue;
     if (!x || !w || !y) return (int)cudaErrorInvalidValue;
 
     if (rows >= 2) {
@@ -592,7 +592,7 @@ int es_eg2_rmsnorm_f32(
     float eps,
     es_stream_t stream_raw) {
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    if (rows <= 0 || dim <= 0) return 0;
+    if (rows <= 0 || dim <= 0) return (int)cudaErrorInvalidValue;
     if (!x || !out) return (int)cudaErrorInvalidValue;
     eg2_rmsnorm_f32_kernel<<<(unsigned int)rows, 256, 0, stream>>>(x, w, out, rows, dim, eps);
     return (int)cudaGetLastError();
@@ -608,7 +608,7 @@ int es_eg2_rmsnorm_res_scale_f32(
     float layer_scale,
     es_stream_t stream_raw) {
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    if (rows <= 0 || dim <= 0) return 0;
+    if (rows <= 0 || dim <= 0) return (int)cudaErrorInvalidValue;
     if (!x || !residual) return (int)cudaErrorInvalidValue;
     eg2_rmsnorm_res_scale_f32_kernel<<<(unsigned int)rows, 256, 0, stream>>>(
         x, w, residual, rows, dim, eps, layer_scale);
@@ -623,7 +623,7 @@ int es_eg2_rope_f32(
     float theta,
     es_stream_t stream_raw) {
     cudaStream_t stream = static_cast<cudaStream_t>(stream_raw);
-    if (seq_len <= 0 || n_heads <= 0 || head_dim <= 1) return 0;
+    if (seq_len <= 0 || n_heads <= 0 || head_dim <= 1) return (int)cudaErrorInvalidValue;
     if (!vec) return (int)cudaErrorInvalidValue;
     if (n_heads > 65535) return (int)cudaErrorInvalidValue;
     const int half = head_dim >> 1;
@@ -743,14 +743,14 @@ static int launch_eg2_dequant_exl3_had_f32(
     constexpr size_t smem_bytes = 128u * 129u * sizeof(float);  // 66,048 B
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return (int)cudaErrorInvalidDevice;
-    static bool attr_set[16] = {};
-    if (!attr_set[dev]) {
+    static std::atomic<bool> attr_set[16] = {};
+    if (!attr_set[dev].load(std::memory_order_acquire)) {
         cudaError_t aerr = cudaFuncSetAttribute(
             eg2_dequant_exl3_had_128x128_kernel<bits, cb>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             (int)smem_bytes);
         if (aerr != cudaSuccess) return (int)aerr;
-        attr_set[dev] = true;
+        attr_set[dev].store(true, std::memory_order_release);
     }
     dim3 grid((unsigned int)(n_dim >> 7), (unsigned int)(k_dim >> 7), 1);
     eg2_dequant_exl3_had_128x128_kernel<bits, cb><<<grid, 128, smem_bytes, stream>>>(

@@ -311,12 +311,17 @@ extern "C" es_status_t es_ple_ngram_gather_f16(
     int64_t eos_token_id,
     int32_t update_hist,
     es_stream_t stream) {
-    if (rows <= 0 || num_heads <= 0 || head_dim <= 0) {
+    if (rows < 0 || num_heads < 0 || head_dim < 0 || total_rows < 0) {
+        return ES_ERR_INVALID_ARG;
+    }
+    if (rows == 0 || num_heads == 0 || head_dim == 0) {
         return ES_OK;
     }
     if (!d_token_ids || !d_slots || !d_slot_tok_hist || !table_bf16_dev ||
         !d_head_offsets || !d_head_vocab_sizes || !d_layer_multipliers || !out_f16 ||
-        ngram_size < 2 || heads_per_ngram <= 0 || num_heads > 64) {
+        ngram_size < 2 || heads_per_ngram <= 0 || num_heads > 64 ||
+        heads_per_ngram > num_heads ||
+        2 + (num_heads - 1) / heads_per_ngram > ngram_size) {
         return ES_ERR_INVALID_ARG;
     }
     const int warps = (num_heads < 8) ? num_heads : 8;

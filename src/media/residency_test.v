@@ -516,6 +516,7 @@ fn test_refresh_discovers_symlinked_files_and_dirs_while_excluding_controlnets()
 
 	// Fail-closed by default: escaping symlinks outside models_dir are rejected when allowed_model_roots is empty.
 	configure_allowed_model_roots('')
+	assert allowed_model_roots().len == 0
 	mut mgr := new_residency_manager(u64(4096), u64(512), u64(512))
 	mgr.configure_dirs(models_dir, '', '', cn_dir)
 	_ = mgr.refresh() or { panic(err) }
@@ -529,6 +530,9 @@ fn test_refresh_discovers_symlinked_files_and_dirs_while_excluding_controlnets()
 	defer {
 		configure_allowed_model_roots('')
 	}
+	roots := allowed_model_roots()
+	assert roots.len == 1
+	assert roots[0] == os.real_path(ext_dir)
 	nested_dir := os.join_path(models_dir, 'nested_flux', 'transformer')
 	os.mkdir_all(nested_dir) or { panic(err) }
 	os.write_file(os.join_path(nested_dir, 'model.safetensors'), 'flux-w') or { panic(err) }

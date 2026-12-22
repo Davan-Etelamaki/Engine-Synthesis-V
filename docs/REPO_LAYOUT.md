@@ -20,8 +20,8 @@ kernels/cuda/
   es_*_stub.c   C FFI bridge stubs
 
 src/
-  <package>/    V modules (cognition, config, contracts, cuda, draft, kv,
-                loader, model, multimodal, planner, recovery, scheduler,
+  <package>/    V modules (cognition, config, contracts, cuda, diffusion, draft, kv,
+                loader, media, model, multimodal, planner, recovery, scheduler,
                 server, storage, substrate, tokenizer, truth, weight_reader)
                 plus domain-named *_test.v / *_gpu_test.v files
   main.v        Server entrypoint
@@ -32,6 +32,7 @@ tests/cuda/
                   exl3_ref.cuh
                   nc_proof_common.cuh
   nemochonk/    Nemochonk kernel, config & math proof tests
+  diffusion/    Diffusion, UNet & DiT CUDA tests
   vision/       Vision / multimodal CUDA tests
   gdn/          Gated DeltaNet & GR-mix CUDA tests
   kv/           KV cache, SealKV & attention CUDA tests
@@ -42,6 +43,7 @@ tests/cuda/
 
 docs/           Short, human-readable engineering contracts & proof docs
 scripts/        Mechanical gates, ratchets & verification helpers
+  gates/        Modular static contract & hardening gate scripts
 ```
 
 **Root-cleanliness rule:** Zero loose `test_*.cu` or `*.cuh` files are permitted directly under `tests/cuda/`. Every CUDA test belongs in `tests/cuda/<domain>/`; every shared test header belongs in `tests/cuda/common/`.

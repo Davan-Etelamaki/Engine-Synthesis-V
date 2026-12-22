@@ -1088,6 +1088,29 @@ pub fn (mut p FluxPipeline) generate_txt2img(req ImageGenRequest, loras &FluxLor
 	return encode_image(pixels, req.width, req.height, p.vae.cfg.out_channels, req.output_format, req.output_compression, i64(seed))
 }
 
+fn flux_sigma_blend_init(src_lat []f32, noise []f32, scheduler SchedulerKind, steps int, strength f32, lat_w int, lat_h int) ![]f32 {
+	if steps < 1 || steps > 200 {
+		return error('flux pipeline steps=${steps} out of bounds [1, 200]')
+	}
+	if !is_finite_f32(strength) || strength <= 0.0 || strength > 1.0 {
+		return error('flux pipeline strength must be finite in (0.0, 1.0]')
+	}
+	if src_lat.len != noise.len {
+		return error('flux sigma blend latent len mismatch: src=${src_lat.len} noise=${noise.len}')
+	}
+	sigmas := build_sigmas(scheduler, steps, (lat_h / 2) * (lat_w / 2))!
+	mut start_idx := int(math.floor(f64(steps) * (1.0 - f64(strength))))
+	if start_idx >= steps {
+		start_idx = steps - 1
+	}
+	t0 := f32(sigmas[start_idx])
+	mut noisy := []f32{len: src_lat.len}
+	for i := 0; i < src_lat.len; i++ {
+		noisy[i] = (f32(1.0) - t0) * src_lat[i] + t0 * noise[i]
+	}
+	return noisy
+}
+
 // generate_img2img runs stateless image-to-image denoising starting from a base64-encoded image.
 pub fn (mut p FluxPipeline) generate_img2img(req ImageEditRequest, loras &FluxLoraBundle, controls []FluxControlInput, patch_clip &PromptEmbeddingPatch, patch_t5 &PromptEmbeddingPatch) !EncodedImage {
 	p.require_components()!
@@ -1100,16 +1123,7 @@ pub fn (mut p FluxPipeline) generate_img2img(req ImageEditRequest, loras &FluxLo
 	src_lat, _, _ := p.vae.encode(decoded.pixels, decoded.width, decoded.height, p.vae.cfg.in_channels)!
 	seed := if req.base.seed >= 0 { u64(req.base.seed) } else { u64(42) }
 	noise := philox_randn_f32(seed, src_lat.len)
-	sigmas := build_sigmas(req.base.scheduler, req.base.steps, (lat_h / 2) * (lat_w / 2))!
-	mut start_idx := int(math.floor(f64(req.base.steps) * (1.0 - f64(req.strength))))
-	if start_idx >= req.base.steps {
-		start_idx = req.base.steps - 1
-	}
-	t0 := f32(sigmas[start_idx])
-	mut noisy := []f32{len: src_lat.len}
-	for i := 0; i < src_lat.len; i++ {
-		noisy[i] = (f32(1.0) - t0) * src_lat[i] + t0 * noise[i]
-	}
+	noisy := flux_sigma_blend_init(src_lat, noise, req.base.scheduler, req.base.steps, req.strength, lat_w, lat_h)!
 	latents := p.denoise_latents(noisy, lat_w, lat_h, req.base.steps, req.base.cfg_scale, req.strength, req.base.scheduler, req.base.prompt, req.base.negative_prompt, loras, controls, patch_clip, patch_t5)!
 	pixels := p.vae.decode(latents, lat_w, lat_h, p.vae.cfg.out_channels)!
 	return encode_image(pixels, decoded.width, decoded.height, p.vae.cfg.out_channels, req.base.output_format, req.base.output_compression, i64(seed))
@@ -1132,10 +1146,7 @@ pub fn (mut p FluxPipeline) generate_inpaint(req ImageEditRequest, loras &FluxLo
 	src_lat, _, _ := p.vae.encode(src_img.pixels, src_img.width, src_img.height, p.vae.cfg.in_channels)!
 	seed := if req.base.seed >= 0 { u64(req.base.seed) } else { u64(42) }
 	noise := philox_randn_f32(seed, src_lat.len)
-	mut noisy := []f32{len: src_lat.len}
-	for i := 0; i < src_lat.len; i++ {
-		noisy[i] = (f32(1.0) - req.strength) * src_lat[i] + req.strength * noise[i]
-	}
+	noisy := flux_sigma_blend_init(src_lat, noise, req.base.scheduler, req.base.steps, req.strength, lat_w, lat_h)!
 	gen_lat := p.denoise_latents(noisy, lat_w, lat_h, req.base.steps, req.base.cfg_scale, req.strength, req.base.scheduler, req.base.prompt, req.base.negative_prompt, loras, controls, patch_clip, patch_t5)!
 	// Downsample luminance mask to latent grid and composite generated vs original latents.
 	ds := p.vae.spatial_factor()
@@ -1167,10 +1178,7 @@ pub fn (mut p FluxPipeline) generate_hires_refine(req ImageGenRequest, refine_wi
 	base_lat := p.denoise_latents(base_noise, base_lw, base_lh, req.steps, req.cfg_scale, f32(1.0), req.scheduler, req.prompt, req.negative_prompt, loras, controls, patch_clip, patch_t5)!
 	up_lat := flux_bilin_resize_chw(base_lat, lat_c, base_lh, base_lw, ref_lh, ref_lw)
 	ref_noise := philox_randn_f32(seed ^ u64(0x9E3779B97F4A7C15), up_lat.len)
-	mut noisy := []f32{len: up_lat.len}
-	for i := 0; i < up_lat.len; i++ {
-		noisy[i] = (f32(1.0) - denoise) * up_lat[i] + denoise * ref_noise[i]
-	}
+	noisy := flux_sigma_blend_init(up_lat, ref_noise, req.scheduler, refine_steps, denoise, ref_lw, ref_lh)!
 	final_lat := p.denoise_latents(noisy, ref_lw, ref_lh, refine_steps, req.cfg_scale, denoise, req.scheduler, req.prompt, req.negative_prompt, loras, controls, patch_clip, patch_t5)!
 	pixels := p.vae.decode(final_lat, ref_lw, ref_lh, p.vae.cfg.out_channels)!
 	return encode_image(pixels, refine_width, refine_height, p.vae.cfg.out_channels, req.output_format, req.output_compression, i64(seed))

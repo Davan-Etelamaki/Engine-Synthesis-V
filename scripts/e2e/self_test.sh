@@ -103,15 +103,15 @@ run_self_test() {
 	fi
 
 	# 10. --expect-dflash metrics GREEN arm
-	printf '# TYPE es_dflash_drafts_total counter\nes_dflash_drafts_total 12\nes_faulted_jobs_total 0\n' > "${tmp}/metrics_ok.txt"
+	printf '# TYPE es_dflash_drafts_total counter\nes_dflash_drafts_total 12\nes_faulted_jobs_total 0\nes_wiring_alarms_total 0\n' > "${tmp}/metrics_ok.txt"
 	if check_dflash_metrics_file "${tmp}/metrics_ok.txt" >/dev/null; then
-		pass "self-test expect_dflash GREEN arm (drafts > 0, faulted_jobs == 0)"
+		pass "self-test expect_dflash GREEN arm (drafts > 0, faulted_jobs == 0, wiring_alarms == 0)"
 	else
 		fail "self-test expect_dflash GREEN arm unexpectedly failed"
 	fi
 
 	# 11. --expect-dflash metrics RED sabotage arm (zero drafts)
-	printf 'es_dflash_drafts_total 0\nes_faulted_jobs_total 0\n' > "${tmp}/metrics_zero.txt"
+	printf 'es_dflash_drafts_total 0\nes_faulted_jobs_total 0\nes_wiring_alarms_total 0\n' > "${tmp}/metrics_zero.txt"
 	if check_dflash_metrics_file "${tmp}/metrics_zero.txt" >/dev/null; then
 		fail "self-test expect_dflash RED zero-drafts sabotage arm failed to detect zero drafts"
 	else
@@ -119,11 +119,30 @@ run_self_test() {
 	fi
 
 	# 12. --expect-dflash metrics RED sabotage arm (faulted jobs > 0)
-	printf 'es_dflash_drafts_total 5\nes_faulted_jobs_total 1\n' > "${tmp}/metrics_fault.txt"
+	printf 'es_dflash_drafts_total 5\nes_faulted_jobs_total 1\nes_wiring_alarms_total 0\n' > "${tmp}/metrics_fault.txt"
 	if check_dflash_metrics_file "${tmp}/metrics_fault.txt" >/dev/null; then
 		fail "self-test expect_dflash RED faulted-jobs sabotage arm failed to detect faulted jobs"
 	else
 		pass "self-test expect_dflash RED faulted-jobs sabotage arm rejected faulted jobs"
+	fi
+
+	# 12b. --expect-dflash metrics RED sabotage arm (missing es_wiring_alarms_total)
+	printf 'es_dflash_drafts_total 5\nes_faulted_jobs_total 0\n' > "${tmp}/metrics_no_alarms.txt"
+	local no_alarm_out=""
+	if no_alarm_out="$(check_dflash_metrics_file "${tmp}/metrics_no_alarms.txt")"; then
+		fail "self-test expect_dflash RED missing-alarms arm silently passed"
+	elif [[ "$no_alarm_out" == "MISSING_ALARMS" ]]; then
+		pass "self-test expect_dflash RED missing-alarms arm returned MISSING_ALARMS"
+	else
+		fail "self-test expect_dflash RED missing-alarms arm returned unexpected output: ${no_alarm_out}"
+	fi
+
+	# 12c. --expect-dflash metrics RED sabotage arm (nonzero es_wiring_alarms_total)
+	printf 'es_dflash_drafts_total 5\nes_faulted_jobs_total 0\nes_wiring_alarms_total 2\n' > "${tmp}/metrics_nz_alarms.txt"
+	if check_dflash_metrics_file "${tmp}/metrics_nz_alarms.txt" >/dev/null; then
+		fail "self-test expect_dflash RED nonzero-alarms arm failed to reject wiring alarms"
+	else
+		pass "self-test expect_dflash RED nonzero-alarms arm rejected es_wiring_alarms_total=2"
 	fi
 
 	# 13. Gate 7 batch saturation GREEN arm
@@ -140,7 +159,7 @@ run_self_test() {
 		fail "self-test Gate 7 batch_sat GREEN arm unexpectedly failed"
 	fi
 
-	# 14. Gate 7 batch saturation RED sabotage arm (finish_reason == "fault")
+	# 14. Gate 7 batch saturation RED sabotage arm (finish_reason == "fault" | "error" | "cancelled")
 	mkdir -p "${tmp}/sat_fault"
 	printf '200' > "${tmp}/sat_fault/sat_1.code"
 	printf '{"choices":[{"finish_reason":"fault","message":{"content":"err"}}]}\n' > "${tmp}/sat_fault/sat_1.json"
@@ -149,6 +168,15 @@ run_self_test() {
 	else
 		pass "self-test Gate 7 batch_sat RED fault-reason sabotage arm rejected finish_reason=fault"
 	fi
+	local bad_fr
+	for bad_fr in error cancelled; do
+		printf '{"choices":[{"finish_reason":"%s","message":{"content":"err"}}]}\n' "$bad_fr" > "${tmp}/sat_fault/sat_1.json"
+		if check_batch_saturation_results "${tmp}/sat_fault" 1 "${tmp}/sat_health_ok.json" "${tmp}/sat_metrics_ok.prom" 2>/dev/null; then
+			fail "self-test Gate 7 batch_sat RED bad-reason arm failed to reject finish_reason=${bad_fr}"
+		else
+			pass "self-test Gate 7 batch_sat RED bad-reason arm rejected finish_reason=${bad_fr}"
+		fi
+	done
 
 	# 15. Gate 7 batch saturation RED sabotage arm (es_faulted_jobs_total == 1)
 	printf 'es_faulted_jobs_total 1\n' > "${tmp}/sat_metrics_bad.prom"
@@ -245,13 +273,21 @@ run_self_test() {
 		fail "self-test Gate 10d sse_stream GREEN arm unexpectedly failed"
 	fi
 
-	# 27. Gate 10d SSE stream RED sabotage arm (missing [DONE])
+	# 27. Gate 10d SSE stream RED sabotage arm (missing [DONE] / bad finish_reason)
 	printf 'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n\n' > "${tmp}/sse_bad.txt"
 	if check_sse_stream_file "${tmp}/sse_bad.txt" 2>/dev/null; then
 		fail "self-test Gate 10d sse_stream RED sabotage arm failed to detect missing [DONE]"
 	else
 		pass "self-test Gate 10d sse_stream RED sabotage arm rejected stream missing [DONE]"
 	fi
+	for bad_fr in fault error cancelled; do
+		printf 'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"%s"}]}\n\ndata: [DONE]\n\n' "$bad_fr" > "${tmp}/sse_bad_fr.txt"
+		if check_sse_stream_file "${tmp}/sse_bad_fr.txt" 2>/dev/null; then
+			fail "self-test Gate 10d sse_stream RED bad-finish_reason arm failed to reject ${bad_fr}"
+		else
+			pass "self-test Gate 10d sse_stream RED bad-finish_reason arm rejected finish_reason=${bad_fr}"
+		fi
+	done
 
 	# 28. Gate 11 DFlash health & accept GREEN arm
 	printf 'es_draft_accept_rate 0.62\nes_dflash_lm32k_active 0\nes_draft_proposed_by_source_total{source="ngram"} 0\nes_faulted_jobs_total 0\n' > "${tmp}/g11_ok.prom"

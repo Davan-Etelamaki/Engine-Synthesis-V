@@ -42,7 +42,7 @@ usage() {
 Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--cuda-proofs] [--build] [--max-sec N] [--repo PATH] [--self-test]
   --changed      Run tests matching changed .v files via git status (default)
   --all          Run all src/**/*_test.v (verifies critical required_tests[] exist; includes GPU tests with --cuda)
-  --required     Run all discovered src/**/*_test.v in parallel and fail-closed verify every critical required_tests[] entry exists
+  --required     Run all discovered src/**/*_test.v (CPU+GPU, implies --cuda; auto-enables --cuda-proofs on real repo with local GPU) in parallel and fail-closed verify every critical required_tests[] entry exists
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
   --cuda-proofs  Verify tests/cuda/**/test_*.cu manifest parity (zero orphans) and compile/run CUDA proof binaries
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
@@ -64,6 +64,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --required)
             MODE="required"
+            INCLUDE_CUDA=1
             shift
             ;;
         --cuda)
@@ -205,7 +206,8 @@ resolve_local_cuda_lib_dir() {
 }
 
 write_verify_receipt() {
-    local root="$1" rr_script="$1/scripts/gates/review_receipt_gate.sh"
+    local root="$1" mode="${2:-}" include_cuda="${3:-0}" test_count="${4:-0}" cuda_proofs="${5:-0}"
+    local rr_script="${root}/scripts/gates/review_receipt_gate.sh"
     if [[ ! -f "${rr_script}" ]]; then
         if [[ "$(cd "${root}" && pwd)" == "${DEFAULT_REPO_ROOT}" ]]; then
             echo "FAIL [receipt] missing ${rr_script}" >&2
@@ -213,7 +215,17 @@ write_verify_receipt() {
         fi
         return 0
     fi
-    local tree_hash="" now_epoch="" now_utc="" rdir="${root}/.reviews" rpath tmp_r
+    local tree_hash="" now_epoch="" now_utc="" rdir="${root}/.reviews" rpath tmp_r include_cuda_json="false" cuda_proofs_json="false"
+    if [[ "${include_cuda}" -eq 1 ]]; then
+        include_cuda_json="true"
+    fi
+    if [[ "${cuda_proofs}" -eq 1 ]]; then
+        cuda_proofs_json="true"
+    fi
+    if ! [[ "${test_count}" =~ ^[0-9]+$ ]]; then
+        echo "FAIL [receipt] invalid test_count='${test_count}'" >&2
+        return 1
+    fi
     if ! tree_hash="$(bash "${rr_script}" --hash --repo "${root}")"; then
         echo "FAIL [receipt] review_receipt_gate.sh --hash failed" >&2
         return 1
@@ -230,11 +242,15 @@ write_verify_receipt() {
     if ! jq -n \
         --arg source_tree_sha256 "${tree_hash}" \
         --arg verdict "GREEN" \
+        --arg mode "${mode}" \
+        --argjson include_cuda "${include_cuda_json}" \
+        --argjson cuda_proofs "${cuda_proofs_json}" \
+        --argjson test_count "${test_count}" \
         --argjson compliance_ok true \
         --argjson tests_ok true \
         --argjson timestamp_epoch "${now_epoch}" \
         --arg timestamp_utc "${now_utc}" \
-        '{source_tree_sha256:$source_tree_sha256,verdict:$verdict,compliance_ok:$compliance_ok,tests_ok:$tests_ok,timestamp_epoch:$timestamp_epoch,timestamp_utc:$timestamp_utc}' \
+        '{source_tree_sha256:$source_tree_sha256,verdict:$verdict,mode:$mode,include_cuda:$include_cuda,cuda_proofs:$cuda_proofs,test_count:$test_count,compliance_ok:$compliance_ok,tests_ok:$tests_ok,timestamp_epoch:$timestamp_epoch,timestamp_utc:$timestamp_utc}' \
         > "${tmp_r}"; then
         rm -f "${tmp_r}"
         echo "FAIL [receipt] jq failed writing ${rpath}" >&2
@@ -242,7 +258,7 @@ write_verify_receipt() {
     fi
     chmod 644 "${tmp_r}"
     mv -f "${tmp_r}" "${rpath}"
-    echo "[receipt] wrote ${rpath} (sha256=${tree_hash:0:12}, utc=${now_utc})"
+    echo "[receipt] wrote ${rpath} (sha256=${tree_hash:0:12}, mode=${mode}, include_cuda=${include_cuda_json}, cuda_proofs=${cuda_proofs_json}, test_count=${test_count}, utc=${now_utc})"
 }
 
 collect_changed_tests() {
@@ -253,10 +269,13 @@ collect_changed_tests() {
     fi
     local -A seen=()
     local -a results=()
-    local line path dir base stem matched_direct saw_unmatched_src=0
+    local line path dir base stem matched_direct saw_unmatched_src=0 saw_skipped_gpu=0
     record_test() {
         local rel="$1"
-        if [[ "${include_cuda}" -eq 0 ]] && is_cuda_test "${rel}"; then return 0; fi
+        if [[ "${include_cuda}" -eq 0 ]] && is_cuda_test "${rel}"; then
+            echo "WARN [tests] skipping matched GPU test ${rel} without --cuda" >&2
+            return 0
+        fi
         if [[ -z "${seen[${rel}]:-}" ]]; then
             seen["${rel}"]=1
             results+=("${rel}")
@@ -270,6 +289,11 @@ collect_changed_tests() {
         path="${path%\"}"
         [[ "${path}" == src/*.v && -f "${root}/${path}" ]] || continue
         if [[ "${path}" == *_test.v ]]; then
+            if [[ "${include_cuda}" -eq 0 ]] && is_cuda_test "${path}"; then
+                saw_skipped_gpu=1
+                echo "FAIL [tests] changed GPU test ${path} requires --cuda; refusing silent skip" >&2
+                continue
+            fi
             record_test "${path}"
             continue
         fi
@@ -295,6 +319,9 @@ collect_changed_tests() {
             fi
         fi
     done <<< "${raw_lines}"
+    if [[ "${saw_skipped_gpu}" -eq 1 ]]; then
+        return 4
+    fi
     if [[ "${#results[@]}" -gt 0 ]]; then
         printf '%s\n' "${results[@]}" | sort -u
     elif [[ "${saw_unmatched_src}" -eq 1 ]]; then
@@ -405,6 +432,20 @@ run_cuda_proofs() {
 run_verify() {
     local root="$1" mode="$2" include_cuda="$3" do_build="$4" max_sec="$5" do_cuda_proofs="${6:-0}"
     [[ -d "${root}" ]] || { echo "FATAL: repo root not found: ${root}" >&2; return 2; }
+    local is_real_repo=0
+    if [[ "$(cd "${root}" && pwd)" == "${DEFAULT_REPO_ROOT}" ]]; then
+        is_real_repo=1
+    fi
+    if [[ "${mode}" == "required" ]]; then
+        include_cuda=1
+        if [[ "${do_cuda_proofs}" -eq 0 && "${is_real_repo}" -eq 1 ]]; then
+            local auto_cuda_arch=""
+            auto_cuda_arch="$(resolve_local_cuda_arch)"
+            if [[ -n "${auto_cuda_arch}" ]]; then
+                do_cuda_proofs=1
+            fi
+        fi
+    fi
     local jobs
     jobs="$(nproc 2>/dev/null || echo 4)"
     if [[ "${jobs}" -lt 1 ]]; then jobs=1; fi
@@ -446,13 +487,13 @@ run_verify() {
         echo "0" >"${comp_ms_file}"
         echo "1" >"${comp_rc_file}"
     fi
-    local t_tests0 t_tests1 test_list_file="${WORK_TMP}/tests.list" test_count is_real_repo=0 changed_unmatched=0
-    if [[ "$(cd "${root}" && pwd)" == "${DEFAULT_REPO_ROOT}" ]]; then
-        is_real_repo=1
-    fi
+    local t_tests0 t_tests1 test_list_file="${WORK_TMP}/tests.list" test_count discovered_count=0 changed_unmatched=0
     t_tests0="$(now_ms)"
     if [[ "${mode}" == "all" || "${mode}" == "required" ]]; then
         collect_all_tests "${root}" "${include_cuda}" >"${test_list_file}"
+        if [[ "${mode}" == "required" ]]; then
+            discovered_count="$(collect_all_tests "${root}" 1 | wc -l | tr -d ' ')"
+        fi
     else
         local cc_rc=0
         set +e
@@ -461,6 +502,10 @@ run_verify() {
         set -e
         if [[ "${cc_rc}" -eq 3 ]]; then
             changed_unmatched=1
+        elif [[ "${cc_rc}" -eq 4 ]]; then
+            echo "FAIL [tests] changed GPU test file(s) skipped without --cuda (mode=${mode})" >&2
+            tests_rc=1
+            : >"${test_list_file}"
         elif [[ "${cc_rc}" -ne 0 ]]; then
             echo "FAIL [tests] collect_changed_tests failed in ${root} (rc=${cc_rc})" >&2
             tests_rc=1
@@ -533,6 +578,10 @@ run_verify() {
     done
     sort -u "${test_list_file}" -o "${test_list_file}"
     test_count="$(wc -l < "${test_list_file}" | tr -d ' ')"
+    if [[ "${mode}" == "required" && "${test_count}" -ne "${discovered_count}" ]]; then
+        echo "FAIL [tests] required mode selected ${test_count} tests but discovered ${discovered_count} src/**/*_test.v files" >&2
+        tests_rc=1
+    fi
     if [[ "${changed_unmatched}" -eq 1 && "${test_count}" -eq 0 ]]; then
         echo "FAIL [tests] dirty src/*.v mapped to 0 test files and no required_tests[] available (mode=${mode})" >&2
         tests_rc=1
@@ -821,7 +870,7 @@ run_verify() {
     WORK_TMP=""
     if [[ "${overall_rc}" -eq 0 ]]; then
         if [[ "${mode}" == "required" && "${comp_rc}" -eq 0 && "${tests_rc}" -eq 0 ]]; then
-            if ! write_verify_receipt "${root}"; then
+            if ! write_verify_receipt "${root}" "${mode}" "${include_cuda}" "${test_count}" "${do_cuda_proofs}"; then
                 pb_finish "RED"
                 echo "VERDICT: RED (verify_receipt_failed)" >&2
                 return 1
@@ -960,6 +1009,7 @@ run_self_test() {
     done
     echo "SELF-TEST PASS [positive-required]: all 16 required tests ran in parallel (--changed and --all --repo)"
     printf 'fn test_unlisted_discovered() {\n    assert 3 + 3 == 6\n}\n' > "${req_dir}/src/unlisted_discovered_test.v"
+    printf 'fn test_unlisted_discovered_gpu() {\n    assert 4 + 4 == 8\n}\n' > "${req_dir}/src/unlisted_discovered_gpu_test.v"
     local req_only_out=""
     if ! req_only_out="$(PATH="${mock_nogpu}:${PATH}" bash "${self_bin}" --required --repo "${req_dir}" --max-sec 60 2>&1)"; then
         echo "SELF-TEST FAIL: --required --repo fixture failed:" >&2
@@ -984,7 +1034,9 @@ run_self_test() {
         "PASS \[test\] src/server/image_prompt_assist_wire_contract_test.v" \
         "PASS \[test\] src/server/image_routes_test.v" \
         "PASS \[test\] src/unlisted_discovered_test.v" \
-        "files=17" \
+        "PASS \[test\] src/unlisted_discovered_gpu_test.v" \
+        "files=18" \
+        "cuda=1" \
         "cpu_tests_sec" \
         "gpu_tests_sec" \
         "VERDICT: GREEN"; do
@@ -994,7 +1046,7 @@ run_self_test() {
             return 1
         fi
     done
-    echo "SELF-TEST PASS [required-discovers-all]: --required executed all 16 required + unlisted src/unlisted_discovered_test.v"
+    echo "SELF-TEST PASS [required-discovers-all]: --required executed all 16 required + unlisted CPU & GPU tests (cuda=1)"
     printf 'fn test_unlisted_should_fail() {\n    assert false\n}\n' > "${req_dir}/src/unlisted_failing_test.v"
     local req_sab_out="" req_sab_rc=0
     set +e
@@ -1008,6 +1060,19 @@ run_self_test() {
         return 1
     fi
     echo "SELF-TEST PASS [sabotage-required-unlisted]: failing unlisted test triggered RED under --required (rc=${req_sab_rc})"
+    printf 'fn test_unlisted_gpu_should_fail() {\n    assert false\n}\n' > "${req_dir}/src/unlisted_failing_gpu_test.v"
+    local req_gpu_sab_out="" req_gpu_sab_rc=0
+    set +e
+    req_gpu_sab_out="$(PATH="${mock_nogpu}:${PATH}" bash "${self_bin}" --required --repo "${req_dir}" --max-sec 60 2>&1)"
+    req_gpu_sab_rc=$?
+    set -e
+    rm -f "${req_dir}/src/unlisted_failing_gpu_test.v"
+    if [[ "${req_gpu_sab_rc}" -eq 0 ]] || ! grep -q "unlisted_failing_gpu_test.v" <<< "${req_gpu_sab_out}"; then
+        echo "SELF-TEST FAIL: --required did not execute failing unlisted GPU test (rc=${req_gpu_sab_rc})" >&2
+        echo "${req_gpu_sab_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-required-unlisted-gpu]: failing unlisted GPU test triggered RED under --required (rc=${req_gpu_sab_rc})"
     mkdir -p "${req_dir}/tests/cuda/ops"
     printf '// mock cuda proof\n' > "${req_dir}/tests/cuda/ops/test_mock_proof.cu"
     printf 'tests/cuda/ops/test_mock_proof.cu\n' > "${req_dir}/scripts/cuda_proof_manifest.txt"
@@ -1029,10 +1094,20 @@ run_self_test() {
         return 1
     fi
     echo "SELF-TEST PASS [cuda-proof-manifest]: positive parity GREEN + orphan test_*.cu RED"
-    local sab3_dir="${base_tmp}/sab_missing_cuda_lib" sab3_out="" sab3_rc=0
+    local sab3_dir="${base_tmp}/sab_missing_cuda_lib" sab3_out="" sab3_rc=0 sab3_req_out="" sab3_req_rc=0 sab3_chg_out="" sab3_chg_rc=0
     init_fixture "${sab3_dir}"
     mkdir -p "${sab3_dir}/src/diffusion"
     printf 'fn test_gpu_only() {\n    assert true\n}\n' > "${sab3_dir}/src/diffusion/fake_gpu_test.v"
+    set +e
+    sab3_chg_out="$(PATH="${mock_gpu}:${PATH}" bash "${self_bin}" --repo "${sab3_dir}" --changed --max-sec 60 2>&1)"
+    sab3_chg_rc=$?
+    set -e
+    if [[ "${sab3_chg_rc}" -eq 0 ]] || ! grep -qF "refusing silent skip" <<< "${sab3_chg_out}"; then
+        echo "SELF-TEST FAIL: sabotage changed-gpu-without-cuda did not fail RED (rc=${sab3_chg_rc})" >&2
+        echo "${sab3_chg_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-changed-gpu]: changed *_gpu_test.v without --cuda triggered RED (rc=${sab3_chg_rc})"
     set +e
     sab3_out="$(PATH="${mock_gpu}:${PATH}" bash "${self_bin}" --repo "${sab3_dir}" --changed --cuda --max-sec 60 2>&1)"
     sab3_rc=$?
@@ -1043,6 +1118,16 @@ run_self_test() {
         return 1
     fi
     echo "SELF-TEST PASS [sabotage-3]: missing local CUDA lib with *_gpu_test.v triggered RED (rc=${sab3_rc})"
+    set +e
+    sab3_req_out="$(PATH="${mock_gpu}:${PATH}" bash "${self_bin}" --repo "${sab3_dir}" --required --max-sec 60 2>&1)"
+    sab3_req_rc=$?
+    set -e
+    if [[ "${sab3_req_rc}" -eq 0 ]] || ! grep -qF "refusing silent CPU fallback" <<< "${sab3_req_out}"; then
+        echo "SELF-TEST FAIL: sabotage required-missing-cuda-lib did not fail RED (rc=${sab3_req_rc})" >&2
+        echo "${sab3_req_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [sabotage-required-cuda-lib]: --required without --cuda failed closed on missing local CUDA lib (rc=${sab3_req_rc})"
     local gpu_pos_dir="${base_tmp}/pos_cuda_mock" gpu_pos_log="${base_tmp}/v_cuda.log" gpu_pos_out=""
     init_fixture "${gpu_pos_dir}"
     mkdir -p "${gpu_pos_dir}/src/diffusion" "${gpu_pos_dir}/build/lib/sm_120"
@@ -1087,18 +1172,27 @@ EOF
         echo "SELF-TEST FAIL: verify-receipt --required run failed" >&2
         return 1
     fi
-    local vr_path="${req_dir}/.reviews/latest_verify_receipt.json" vr_hash="" live_h=""
+    local vr_path="${req_dir}/.reviews/latest_verify_receipt.json" vr_hash="" live_h="" vr_mode="" vr_cuda="" vr_cuda_proofs="" vr_count=""
     [[ -f "${vr_path}" ]] || { echo "SELF-TEST FAIL: missing ${vr_path}" >&2; return 1; }
     vr_hash="$(jq -r '.source_tree_sha256' "${vr_path}")"
+    vr_mode="$(jq -r '.mode' "${vr_path}")"
+    vr_cuda="$(jq -r '.include_cuda' "${vr_path}")"
+    vr_cuda_proofs="$(jq -r '.cuda_proofs' "${vr_path}")"
+    vr_count="$(jq -r '.test_count' "${vr_path}")"
+    [[ "${vr_mode}" == "required" && "${vr_cuda}" == "true" && "${vr_cuda_proofs}" == "false" && "${vr_count}" -eq 18 ]] || {
+        echo "SELF-TEST FAIL: verify receipt metadata mismatch (mode=${vr_mode}, include_cuda=${vr_cuda}, cuda_proofs=${vr_cuda_proofs}, test_count=${vr_count})" >&2
+        cat "${vr_path}" >&2
+        return 1
+    }
     live_h="$(bash "${req_dir}/scripts/gates/review_receipt_gate.sh" --hash --repo "${req_dir}")"
     [[ "${vr_hash}" == "${live_h}" ]] || { echo "SELF-TEST FAIL: verify receipt hash mismatch" >&2; return 1; }
     printf '\n// 1-byte tamper\n' >> "${req_dir}/src/diffusion/engine_test.v"
     live_h="$(bash "${req_dir}/scripts/gates/review_receipt_gate.sh" --hash --repo "${req_dir}")"
     [[ "${vr_hash}" != "${live_h}" ]] || { echo "SELF-TEST FAIL: 1-byte edit did not invalidate verify receipt hash" >&2; return 1; }
-    echo "SELF-TEST PASS [verify-receipt]: hash-bound receipt written on GREEN and invalidated by 1-byte edit"
+    echo "SELF-TEST PASS [verify-receipt]: hash-bound receipt (mode=required, include_cuda=true, test_count=18) written on GREEN and invalidated by 1-byte edit"
     rm -rf "${base_tmp}"
     WORK_TMP=""
-    echo "SELF-TEST VERDICT: GREEN (positive + required-discovers-all + cuda-proof-manifest + cuda-mock + verify-receipt + 4 sabotages passed)"
+    echo "SELF-TEST VERDICT: GREEN (positive + required-discovers-all + cuda-proof-manifest + cuda-mock + verify-receipt + 7 sabotages passed)"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then

@@ -5,6 +5,7 @@
 #include "es_image_ops_cpu.h"
 #include "es_image_ops_cpu_common.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -557,7 +558,7 @@ int32_t es_img_blur_sharpen_rgba_u8(
         ctx.weights = weights;
         ctx.is_unsharp = (mode == 3);
         ctx.amount = amount;
-        ctx.thresh_u8 = (threshold > 0.0f && threshold < 1.0f) ? (threshold * 255.0f) : fmaxf(threshold, 0.0f);
+        ctx.thresh_u8 = (threshold <= 1.0f && threshold >= 0.0f) ? (threshold * 255.0f) : fmaxf(threshold, 0.0f);
         es_img_parallel_rows(h, gauss_rgba_h_worker, &ctx);
         es_img_parallel_rows(h, gauss_rgba_v_worker, &ctx);
         free(tmp);
@@ -583,7 +584,7 @@ int32_t es_img_blur_sharpen_rgba_u8(
         ctx.h = h;
         ctx.k_rad = clamp_i32((int32_t)ceilf(radius), 1, 16);
         float sigma_s = fmaxf(radius, 0.5f);
-        float sigma_r = (threshold <= 0.0f) ? 25.0f : ((threshold > 0.0f && threshold < 1.0f) ? (threshold * 255.0f) : threshold);
+        float sigma_r = (threshold <= 0.0f) ? 25.0f : ((threshold <= 1.0f) ? (threshold * 255.0f) : threshold);
         ctx.inv2s_s = 0.5f / (sigma_s * sigma_s);
         ctx.inv2s_r = 0.5f / (sigma_r * sigma_r);
         ctx.dx = 0.0f; ctx.dy = 0.0f;
@@ -854,7 +855,7 @@ static void warp_worker(int tid, int nt, const void* vctx) {
                     int32_t kind = (int32_t)rintf(s[0]);
                     float cx = s[1], cy = s[2], dx = s[3], dy = s[4];
                     float rad = fmaxf(s[5], 1.0f);
-                    float str = fminf(fmaxf(s[6], -2.0f), 2.0f);
+                    float str = clamp01(s[6]);
                     float rx = sx - cx, ry = sy - cy;
                     float d2 = rx * rx + ry * ry;
                     if (d2 < rad * rad) {
@@ -895,7 +896,7 @@ int32_t es_img_warp_rgba_u8(
     if (!src || !dst || !check_dims(w, h) || (mode != 0 && mode != 1)) return 1;
     if (mode == 0 && (!inv_h_9 || !check_finite_arr(inv_h_9, 9))) return 1;
     if (mode == 1) {
-        if (num_strokes < 0) return 1;
+        if (num_strokes < 0 || num_strokes > INT32_MAX / 7) return 1;
         if (num_strokes > 0 && (!strokes_7n || !check_finite_arr(strokes_7n, num_strokes * 7))) return 1;
     }
     size_t rgba_bytes = (size_t)w * (size_t)h * 4u;
@@ -1344,7 +1345,7 @@ int32_t es_img_retouch_rgba_u8(
 {
     if (!src || !dst || !params_12 || !check_dims(w, h) || mode < 0 || mode > 7) return 1;
     if (!check_finite_arr(params_12, 12)) return 1;
-    if (num_pts < 0) return 1;
+    if (num_pts < 0 || num_pts > INT32_MAX / 2) return 1;
     if (num_pts > 0 && (!pts_2n || !check_finite_arr(pts_2n, num_pts * 2))) return 1;
 
     size_t rgba_bytes = (size_t)w * (size_t)h * 4u;

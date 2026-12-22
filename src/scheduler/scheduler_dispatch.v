@@ -232,19 +232,15 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 	mut initial_seq := 0
 	if req.snapshot_id >= 0 {
 		page_ids = s.pt.fork_sequence(req.snapshot_id, job_id) or {
-			if borrowed_side_lane {
-				_ = s.restore_side_lane_slot() or {
-					eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${job_id} ctx=fork_sequence: ${err.msg()}')
-					BorrowedSlotLease{}
-				}
-			} else {
-				s.gdn_mgr.free_slot(gdn_slot) or {
-					eprintln('[scheduler] WARN: free_slot failed job=${job_id} slot=${gdn_slot} ctx=fork_sequence: ${err.msg()}')
-				}
-			}
+			s.release_submit_gdn_slot(borrowed_side_lane, gdn_slot, job_id, 'fork_sequence')
 			return err
 		}
-		initial_seq = s.pt.seq_lens[job_id] or { 0 }
+		initial_seq = s.pt.seq_lens[job_id] or {
+			s.pt.free_sequence(job_id)
+			s.release_submit_gdn_slot(borrowed_side_lane, gdn_slot, job_id, 'fork_missing_seq_len')
+			eprintln('[scheduler] ERROR: seq_lens missing after fork_sequence job=${job_id} snapshot=${req.snapshot_id}')
+			return error('fork_sequence succeeded without seq_lens entry for job ${job_id} (snapshot ${req.snapshot_id})')
+		}
 		mut restored_ms := true
 		s.gdn_milestones.restore_into_slot(req.snapshot_id, mut gdn_state) or {
 			restored_ms = false
@@ -253,16 +249,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 		if !restored_ms {
 			gdn_state.restore_checkpoint(req.snapshot_id) or {
 				s.pt.free_sequence(job_id)
-				if borrowed_side_lane {
-					_ = s.restore_side_lane_slot() or {
-						eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${job_id} ctx=restore_checkpoint: ${err.msg()}')
-						BorrowedSlotLease{}
-					}
-				} else {
-					s.gdn_mgr.free_slot(gdn_slot) or {
-						eprintln('[scheduler] WARN: free_slot failed job=${job_id} slot=${gdn_slot} ctx=restore_checkpoint: ${err.msg()}')
-					}
-				}
+				s.release_submit_gdn_slot(borrowed_side_lane, gdn_slot, job_id, 'restore_checkpoint')
 				return error('failed to restore GDN snapshot ${req.snapshot_id}: ${err.msg()}')
 			}
 		}
@@ -1059,12 +1046,8 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 					eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${victim.id} ctx=preempt: ${err.msg()}')
 					BorrowedSlotLease{}
 				}
-			} else if released := s.side_lane.release_owner_exit(victim.id) {
-				if released.saved_gdn_slot >= 0 {
-					s.gdn_mgr.free_slot(released.saved_gdn_slot) or {
-						eprintln('[scheduler] WARN: free_slot failed job=${victim.id} slot=${released.saved_gdn_slot} ctx=preempt_side_lane: ${err.msg()}')
-					}
-				}
+			} else if s.side_lane.is_owner_borrowed(victim.id) {
+				s.release_exiting_owner_lease(victim.id, 'preempt_side_lane')
 			} else if victim.gdn_slot >= 0 {
 				s.gdn_mgr.free_slot(victim.gdn_slot) or {
 					eprintln('[scheduler] WARN: free_slot failed job=${victim.id} slot=${victim.gdn_slot} ctx=preempt: ${err.msg()}')
@@ -1098,12 +1081,8 @@ fn (mut s Scheduler) release_job_resources(j Job) {
 			eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${j.id} ctx=release: ${err.msg()}')
 			BorrowedSlotLease{}
 		}
-	} else if released := s.side_lane.release_owner_exit(j.id) {
-		if released.saved_gdn_slot >= 0 {
-			s.gdn_mgr.free_slot(released.saved_gdn_slot) or {
-				eprintln('[scheduler] WARN: free_slot failed job=${j.id} slot=${released.saved_gdn_slot} ctx=release_side_lane: ${err.msg()}')
-			}
-		}
+	} else if s.side_lane.is_owner_borrowed(j.id) {
+		s.release_exiting_owner_lease(j.id, 'release_side_lane')
 	} else if j.gdn_slot >= 0 {
 		s.gdn_mgr.free_slot(j.gdn_slot) or {
 			eprintln('[scheduler] WARN: free_slot failed job=${j.id} slot=${j.gdn_slot} ctx=release: ${err.msg()}')

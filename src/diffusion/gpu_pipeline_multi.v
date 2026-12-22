@@ -1188,6 +1188,12 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 		} else {
 			f32(0.0)
 		}
+		raw_next_frac := if stage.steps > 1 {
+			f32(step_idx + 1) / f32(stage.steps - 1)
+		} else {
+			f32(1.0)
+		}
+		step_frac_next := if raw_next_frac > f32(1.0) { f32(1.0) } else { raw_next_frac }
 		sigma := f32(sigmas[step_idx])
 		sigma_next := f32(sigmas[step_idx + 1])
 		reused_cache := step_cache.try_reuse_gpu(rel_step, d_lat_f32, d_cache_prev_x,
@@ -1297,11 +1303,6 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 				flow_euler_step_f32(unsafe { &f32(d_lat_f32) }, unsafe { &f32(d_cfg_f32) },
 					unsafe { &f32(d_next_f32) }, i64(lat_n64), dt, rt.stream)!
 				if sigma_next > 0.0 {
-					step_frac_next := if stage.steps > 1 {
-						f32(step_idx + 1) / f32(stage.steps - 1)
-					} else {
-						f32(0.0)
-					}
 					d2_check_rc(cuda.diff_cast_bf16_f32(d_next_f32, d_lat_bf16, i64(lat_n64), 1,
 						rt.stream), 'gen.heun_lat.cast')!
 					rt.multi_dispatch_backbone_step(d_lat_bf16, lat_w, lat_h, sigma_next,
@@ -1456,14 +1457,14 @@ fn (mut rt GpuMultiArchRuntime) run_multi_stage_gpu(plan WorkflowPlan, stage_idx
 				d2_check_rc(cuda.diff_inpaint_blend_spatial_f32(unsafe { &f32(d_cond_f32) },
 					unsafe { &f32(d_uncond_f32) }, unsafe { &f32(d_mask_f32) },
 					unsafe { &f32(d_cfg_f32) }, i32(vae_cfg.z_channels), mask_hw, soft_flag,
-					step_frac, plan.soft_blend.schedule_bias, plan.soft_blend.transition_contrast,
+					step_frac_next, plan.soft_blend.schedule_bias, plan.soft_blend.transition_contrast,
 					plan.soft_blend.preservation_strength, rt.stream), 'gen.f3_inpaint_blend')!
 				multi_patchify_f32_via_bf16(d_cfg_f32, d_lat_f32, d_lat_bf16, d_cond_bf16,
 					vae_cfg.z_channels, mask_h, mask_w, rt.stream, 'gen.f3_inpaint_repatch')!
 			} else {
 				d2_check_rc(cuda.diff_inpaint_blend_spatial_f32(unsafe { &f32(d_next_f32) },
 					unsafe { &f32(d_known_f32) }, unsafe { &f32(d_mask_f32) },
-					unsafe { &f32(d_lat_f32) }, i32(lat_ch), mask_hw, soft_flag, step_frac,
+					unsafe { &f32(d_lat_f32) }, i32(lat_ch), mask_hw, soft_flag, step_frac_next,
 					plan.soft_blend.schedule_bias, plan.soft_blend.transition_contrast,
 					plan.soft_blend.preservation_strength, rt.stream), 'gen.inpaint_blend')!
 			}

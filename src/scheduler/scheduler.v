@@ -884,7 +884,20 @@ fn parse_braid_job_id(req_id string) ?int {
 	if id_str.len == 0 {
 		return none
 	}
-	return id_str.int()
+	mut val := i64(0)
+	for b in id_str.bytes() {
+		if b < `0` || b > `9` {
+			return none
+		}
+		val = val * 10 + i64(b - `0`)
+		if val > i64(2147483647) {
+			return none
+		}
+	}
+	if val <= 0 {
+		return none
+	}
+	return int(val)
 }
 
 fn (mut s Scheduler) active_braid_mgr() &kv.BraidKvManager {

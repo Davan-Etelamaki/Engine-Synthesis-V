@@ -513,6 +513,32 @@ fn test_p0_d4_01_to_d4_07_arch_lora_expert_loopcd_photon_ple() {
 	ls.validate_base_fingerprint('sha256:999999999999') or { fp_rejected = true }
 	assert fp_rejected, 'mismatched base_fingerprint must return error'
 
+	mut ls_empty_fp := model.LoraStack{}
+	mut empty_fp_rejected := false
+	ls_empty_fp.validate_base_fingerprint('sha256:abcdef012345') or { empty_fp_rejected = true }
+	assert empty_fp_rejected, 'missing adapter base_fingerprint must return error when expected is non-empty'
+
+	mut ls_dim := model.LoraStack{
+		active:   true
+		adapters: [
+			model.LoraTargetTensor{
+				module_key: 'test.q_proj'
+				rank:       2
+				in_dim:     64
+				out_dim:    128
+				scale:      1.0
+			},
+		]
+		by_key:   {
+			'test.q_proj': [0]
+		}
+	}
+	mut dummy_buf := u16(0)
+	assert ls_dim.apply_module('test.q_proj', voidptr(&dummy_buf), voidptr(&dummy_buf), 1, 32, 128, unsafe { nil }) == -1
+	assert ls_dim.apply_module('test.q_proj', voidptr(&dummy_buf), voidptr(&dummy_buf), 1, 64, 256, unsafe { nil }) == -1
+	assert ls_dim.apply_module('test.q_proj', voidptr(&dummy_buf), voidptr(&dummy_buf), 1, 0, 128, unsafe { nil }) == -1
+	assert ls_dim.apply_module('test.q_proj', voidptr(&dummy_buf), voidptr(&dummy_buf), 1, 64, 128, unsafe { nil }) == 0
+
 	mut nan_rejected := false
 	_ = model.parse_lora_specs('/tmp/a.safetensors:NaN') or {
 		nan_rejected = true

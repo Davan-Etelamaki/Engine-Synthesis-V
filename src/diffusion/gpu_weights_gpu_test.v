@@ -101,11 +101,7 @@ fn gwg_temp_dir(tag string) string {
 }
 
 fn test_gpu_manifest_loader_roundtrip_and_bias() {
-	$if !cuda ? {
-		return
-	}
-	assert cuda.is_cuda_enabled()
-	assert cuda.device_count() > 0
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 
 	tmp := gwg_temp_dir('manifest')
 	defer {
@@ -247,10 +243,7 @@ fn test_gpu_manifest_loader_roundtrip_and_bias() {
 }
 
 fn test_gpu_sharded_exl3_loader_roundtrip() {
-	$if !cuda ? {
-		return
-	}
-	assert cuda.is_cuda_enabled()
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	tmp := gwg_temp_dir('sharded')
 	defer {
 		os.rmdir_all(tmp) or {}
@@ -398,10 +391,7 @@ fn test_gpu_sharded_exl3_loader_roundtrip() {
 }
 
 fn test_gpu_singlefile_loader_dense_and_exl3() {
-	$if !cuda ? {
-		return
-	}
-	assert cuda.is_cuda_enabled()
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	tmp := gwg_temp_dir('singlefile')
 	defer {
 		os.rmdir_all(tmp) or {}
@@ -519,10 +509,7 @@ fn test_gpu_singlefile_loader_dense_and_exl3() {
 }
 
 fn test_gpu_safetensors_subset_and_multichunk_roundtrip() {
-	$if !cuda ? {
-		return
-	}
-	assert cuda.is_cuda_enabled()
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	tmp := gwg_temp_dir('subset')
 	defer {
 		os.rmdir_all(tmp) or {}
@@ -568,10 +555,7 @@ fn test_gpu_safetensors_subset_and_multichunk_roundtrip() {
 }
 
 fn test_gpu_workspace_growth_rollback_and_hotswap_zero_leak() {
-	$if !cuda ? {
-		return
-	}
-	assert cuda.is_cuda_enabled()
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	tmp := gwg_temp_dir('leak')
 	defer {
 		os.rmdir_all(tmp) or {}

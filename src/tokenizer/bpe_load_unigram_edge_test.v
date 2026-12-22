@@ -277,3 +277,85 @@ fn test_render_mistral_v15_tool_call_args_preserve_unescaped_json() {
 	}
 	assert decoded['q'] == 'literal [INST] and [TOOL_CALLS] and [ARGS] tokens'
 }
+
+fn test_unigram_load_truncated_containers_and_trailing_bytes() {
+	dir := make_tok_edge_tmp_dir('unigram_trunc')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	cases := [
+		['trunc_root.json', '{"model":{"vocab":[["<unk>",0.0]]}',
+			'unexpected EOF in unigram tokenizer.json object'],
+		['trunc_added_arr.json', '{"added_tokens":[{"content":"<x>","id":1}',
+			'unexpected EOF in unigram tokenizer.json added_tokens array'],
+		['trunc_added_obj.json', '{"added_tokens":[{"content":"<x>","id":1',
+			'unexpected EOF in unigram tokenizer.json added_tokens object'],
+		['trunc_model.json', '{"model":{"vocab":[["<unk>",0.0]]',
+			'unexpected EOF in unigram tokenizer.json model object'],
+		['trunc_vocab_arr.json', '{"model":{"vocab":[["<unk>",0.0]',
+			'unexpected EOF in unigram tokenizer.json vocab array'],
+		['trunc_bpe_vocab.json', '{"model":{"vocab":{"a":0',
+			'unexpected EOF in unigram tokenizer.json BPE vocab object'],
+		['trunc_merges_arr.json', '{"model":{"vocab":{"a":0,"b":1},"merges":[["a","b"]',
+			'unexpected EOF in unigram tokenizer.json merges array'],
+		['trunc_merges_pair.json', '{"model":{"vocab":{"a":0,"b":1},"merges":[["a"',
+			'unexpected EOF in unigram tokenizer.json merges pair'],
+		['trailing_bytes.json', '{"model":{"vocab":[["<unk>",0.0]]}} garbage',
+			'unexpected trailing bytes in unigram tokenizer.json'],
+	]
+	for c in cases {
+		p := write_tok_edge_file(dir, c[0], c[1])
+		mut got_err := ''
+		if _ := load_unigram_tokenizer(p) {
+			assert false, 'expected load_unigram_tokenizer(${c[0]}) to fail'
+		} else {
+			got_err = err.msg()
+		}
+		assert got_err.contains(c[2]), '${c[0]}: expected "${c[2]}", got "${got_err}"'
+	}
+}
+
+fn test_bpe_load_added_tokens_bounds_and_collisions() {
+	dir := make_tok_edge_tmp_dir('bpe_added_bounds')
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+
+	// Positive control: added_tokens mirroring an identical vocab entry succeeds.
+	mirror_path := write_tok_edge_file(dir, 'mirror.json',
+		'{"added_tokens":[{"content":"<eos>","id":1}],"model":{"vocab":{"a":0,"<eos>":1},"merges":[]}}')
+	tok := load_bpe_tokenizer(mirror_path) or {
+		panic('expected mirrored added_token to load cleanly: ${err}')
+	}
+	assert tok.vocab['<eos>'] == u32(1)
+
+	cases := [
+		['neg_id.json', '{"added_tokens":[{"content":"<x>","id":-1}],"model":{"vocab":{"a":0},"merges":[]}}',
+			'added_token id -1 out of bounds'],
+		['huge_id.json', '{"added_tokens":[{"content":"<x>","id":1000001}],"model":{"vocab":{"a":0},"merges":[]}}',
+			'added_token id 1000001 out of bounds'],
+		['dup_added_id.json',
+			'{"added_tokens":[{"content":"<x>","id":5},{"content":"<y>","id":5}],"model":{"vocab":{"a":0},"merges":[]}}',
+			'duplicate added_token id 5'],
+		['collide_vocab_before.json',
+			'{"added_tokens":[{"content":"<x>","id":0}],"model":{"vocab":{"a":0},"merges":[]}}',
+			'collides with vocab token "a"'],
+		['collide_vocab_after.json',
+			'{"model":{"vocab":{"a":0},"merges":[]},"added_tokens":[{"content":"<x>","id":0}]}',
+			'collides with vocab token "a"'],
+		['conflict_vocab_id.json',
+			'{"model":{"vocab":{"a":0,"<x>":2},"merges":[]},"added_tokens":[{"content":"<x>","id":3}]}',
+			'conflicts with vocab id 2'],
+	]
+	for c in cases {
+		p := write_tok_edge_file(dir, c[0], c[1])
+		mut got_err := ''
+		if _ := load_bpe_tokenizer(p) {
+			assert false, 'expected load_bpe_tokenizer(${c[0]}) to fail'
+		} else {
+			got_err = err.msg()
+		}
+		assert got_err.contains(c[2]), '${c[0]}: expected "${c[2]}", got "${got_err}"'
+	}
+}

@@ -219,17 +219,17 @@ local -a required_tests=(
 EOF
     cat > "${dir}/coverage_report.txt" <<'EOF'
 LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
-EXECUTED_LINES: 42
+EXECUTED_LINES: 85
 TOTAL_EXECUTABLE_LINES: 100
-COVERAGE_PCT: 42.00%
+COVERAGE_PCT: 85.00%
 LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
-EXECUTED_LINES: 18
+EXECUTED_LINES: 36
 TOTAL_EXECUTABLE_LINES: 40
-COVERAGE_PCT: 45.00%
+COVERAGE_PCT: 90.00%
 LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/preproc_neural_test.v
-EXECUTED_LINES: 25
+EXECUTED_LINES: 45
 TOTAL_EXECUTABLE_LINES: 50
-COVERAGE_PCT: 50.00%
+COVERAGE_PCT: 90.00%
 EOF
     cat > "${dir}/scripts/check_line_coverage.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -379,6 +379,7 @@ EOF
     cat > "${zero_cov}" <<'EOF'
 LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
 EXECUTED_LINES: 0
+TOTAL_EXECUTABLE_LINES: 100
 EOF
     local s5_rc=0 s5_out=""
     s5_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_c_dir}" --coverage-report "${zero_cov}" 2>&1)" || s5_rc=$?
@@ -388,6 +389,48 @@ EOF
         exit 1
     fi
     echo "SELF-TEST PASS [sabotage:zero-exec-lines]: 0 executed lines failed closed (exited 1)"
+
+    local zero_tot_cov="${sab_c_dir}/coverage_zero_total.txt"
+    cat > "${zero_tot_cov}" <<'EOF'
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+EXECUTED_LINES: 85
+TOTAL_EXECUTABLE_LINES: 0
+LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
+EXECUTED_LINES: 36
+TOTAL_EXECUTABLE_LINES: 40
+LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/preproc_neural_test.v
+EXECUTED_LINES: 45
+TOTAL_EXECUTABLE_LINES: 50
+EOF
+    local s6_rc=0 s6_out=""
+    s6_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_c_dir}" --coverage-report "${zero_tot_cov}" 2>&1)" || s6_rc=$?
+    if [[ "${s6_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check6:cpu-c-inventory\]' <<< "${s6_out}"; then
+        echo "SELF-TEST FAIL [sabotage:zero-total-lines]: expected exit 1 with check6 failure (rc=${s6_rc})" >&2
+        printf '%s\n' "${s6_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:zero-total-lines]: TOTAL_EXECUTABLE_LINES=0 failed closed (exited 1)"
+
+    local low_pct_cov="${sab_c_dir}/coverage_low_pct.txt"
+    cat > "${low_pct_cov}" <<'EOF'
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+EXECUTED_LINES: 79
+TOTAL_EXECUTABLE_LINES: 100
+LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
+EXECUTED_LINES: 36
+TOTAL_EXECUTABLE_LINES: 40
+LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/preproc_neural_test.v
+EXECUTED_LINES: 45
+TOTAL_EXECUTABLE_LINES: 50
+EOF
+    local s7_rc=0 s7_out=""
+    s7_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_c_dir}" --coverage-report "${low_pct_cov}" 2>&1)" || s7_rc=$?
+    if [[ "${s7_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check6:cpu-c-inventory\]' <<< "${s7_out}" || ! grep -q '80.0%' <<< "${s7_out}"; then
+        echo "SELF-TEST FAIL [sabotage:low-coverage-pct]: expected exit 1 with check6 80.0% threshold failure (rc=${s7_rc})" >&2
+        printf '%s\n' "${s7_out}" >&2
+        exit 1
+    fi
+    echo "SELF-TEST PASS [sabotage:low-coverage-pct]: 79.00% < 80.0% failed closed (exited 1)"
 
     echo "SELF-TEST VERDICT: GREEN"
     exit 0
@@ -685,16 +728,22 @@ else
         fi
         if [[ "${inv_ok}" -eq 1 ]]; then
             declare -A exec_lines_by_target=()
-            while IFS='|' read -r t_rel t_exec; do
-                [[ -n "${t_rel}" && -n "${t_exec}" ]] || continue
+            declare -A total_lines_by_target=()
+            while IFS='|' read -r t_rel t_exec t_tot; do
+                [[ -n "${t_rel}" ]] || continue
                 exec_lines_by_target["${t_rel}"]="${t_exec}"
+                total_lines_by_target["${t_rel}"]="${t_tot}"
             done < <(awk '
-                /^LINE_COVERAGE[[:space:]]+target=/ {
-                    if (cur != "" && cur_exec != "") {
-                        print cur "|" cur_exec
+                function flush() {
+                    if (cur != "") {
+                        print cur "|" cur_exec "|" cur_tot
                     }
+                }
+                /^LINE_COVERAGE[[:space:]]+target=/ {
+                    flush()
                     cur = ""
                     cur_exec = ""
+                    cur_tot = ""
                     line = $0
                     sub(/^.*target=/, "", line)
                     sub(/[[:space:]].*$/, "", line)
@@ -708,37 +757,62 @@ else
                     cur_exec = line
                     next
                 }
-                END {
-                    if (cur != "" && cur_exec != "") {
-                        print cur "|" cur_exec
-                    }
+                cur != "" && /^TOTAL_EXECUTABLE_LINES:[[:space:]]*[0-9]+/ {
+                    line = $0
+                    sub(/^TOTAL_EXECUTABLE_LINES:[[:space:]]*/, "", line)
+                    sub(/[^0-9].*$/, "", line)
+                    cur_tot = line
+                    next
                 }
+                END { flush() }
             ' <<< "${inv_source}")
+            min_cov_pct="80.0"
             measured_count=0
             unmeasured_files=()
+            zero_total_files=()
+            below_min_files=()
             missing_primary=0
             for rel_c in "${cpu_c_files[@]}"; do
                 base_c="$(basename "${rel_c}")"
                 t_exec="${exec_lines_by_target["${rel_c}"]:-}"
-                if [[ "${t_exec}" =~ ^[0-9]+$ ]] && [[ "${t_exec}" -gt 0 ]]; then
-                    echo "  [INVENTORY] MEASURED   ${rel_c} (EXECUTED_LINES=${t_exec})"
-                    measured_count=$((measured_count + 1))
-                else
-                    echo "  [INVENTORY] UNMEASURED ${rel_c} (EXECUTED_LINES=${t_exec:-missing})"
+                t_tot="${total_lines_by_target["${rel_c}"]:-}"
+                if ! [[ "${t_tot}" =~ ^[0-9]+$ ]] || [[ "${t_tot}" -eq 0 ]]; then
+                    echo "  [INVENTORY] INVALID    ${rel_c} (EXECUTED_LINES=${t_exec:-missing}, TOTAL_EXECUTABLE_LINES=${t_tot:-missing})"
+                    zero_total_files+=("${rel_c}")
+                    if [[ "${base_c}" == "es_image_ops_cpu.c" ]]; then
+                        missing_primary=1
+                    fi
+                elif ! [[ "${t_exec}" =~ ^[0-9]+$ ]] || [[ "${t_exec}" -le 0 ]]; then
+                    echo "  [INVENTORY] UNMEASURED ${rel_c} (EXECUTED_LINES=${t_exec:-missing}, TOTAL_EXECUTABLE_LINES=${t_tot})"
                     unmeasured_files+=("${rel_c}")
                     if [[ "${base_c}" == "es_image_ops_cpu.c" ]]; then
                         missing_primary=1
                     fi
+                else
+                    cov_pct="$(awk -v e="${t_exec}" -v t="${t_tot}" 'BEGIN { printf "%.2f", (100.0 * e) / t }')"
+                    if awk -v p="${cov_pct}" -v m="${min_cov_pct}" 'BEGIN { exit !(p + 0 < m + 0) }'; then
+                        echo "  [INVENTORY] BELOW_MIN  ${rel_c} (EXECUTED_LINES=${t_exec}/${t_tot}, ${cov_pct}% < ${min_cov_pct}%)"
+                        below_min_files+=("${rel_c}:${cov_pct}%")
+                    else
+                        echo "  [INVENTORY] MEASURED   ${rel_c} (EXECUTED_LINES=${t_exec}/${t_tot}, ${cov_pct}%)"
+                    fi
+                    measured_count=$((measured_count + 1))
                 fi
             done
             if [[ "${missing_primary}" -ne 0 ]]; then
-                echo "FAIL [check6:cpu-c-inventory] primary target kernels/cpu/es_image_ops_cpu.c is missing or has 0 executed lines in coverage report" >&2
+                echo "FAIL [check6:cpu-c-inventory] primary target kernels/cpu/es_image_ops_cpu.c is missing, has 0 executed lines, or has TOTAL_EXECUTABLE_LINES == 0 in coverage report" >&2
+                FAILURES=$((FAILURES + 1))
+            elif [[ "${#zero_total_files[@]}" -gt 0 ]]; then
+                echo "FAIL [check6:cpu-c-inventory] TOTAL_EXECUTABLE_LINES == 0 or missing for: ${zero_total_files[*]}" >&2
                 FAILURES=$((FAILURES + 1))
             elif [[ "${STRICT_ALL_C}" -eq 1 && "${#unmeasured_files[@]}" -gt 0 ]]; then
                 echo "FAIL [check6:cpu-c-inventory] --strict-all-c: ${#unmeasured_files[@]}/${#cpu_c_files[@]} unmeasured: ${unmeasured_files[*]}" >&2
                 FAILURES=$((FAILURES + 1))
+            elif [[ "${#below_min_files[@]}" -gt 0 ]]; then
+                echo "FAIL [check6:cpu-c-inventory] below minimum line coverage ${min_cov_pct}%: ${below_min_files[*]}" >&2
+                FAILURES=$((FAILURES + 1))
             else
-                echo "PASS [check6:cpu-c-inventory] ${measured_count}/${#cpu_c_files[@]} measured with EXECUTED_LINES > 0 (es_image_ops_cpu.c measured; ${#unmeasured_files[@]} unmeasured)"
+                echo "PASS [check6:cpu-c-inventory] ${measured_count}/${#cpu_c_files[@]} measured with EXECUTED_LINES > 0, TOTAL_EXECUTABLE_LINES > 0, and >= ${min_cov_pct}% coverage"
             fi
         fi
     fi

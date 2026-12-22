@@ -463,9 +463,7 @@ fn test_nemochonk_moe_mul24_gpu() {
 }
 
 fn test_nemochonk_gemv_mul24_decode_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	k_dim := 256
 	n_dim := 256
 	bpw := 6

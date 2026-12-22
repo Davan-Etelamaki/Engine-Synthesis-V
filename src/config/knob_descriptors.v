@@ -410,8 +410,17 @@ pub fn knob_names_sorted() []string {
 pub const admin_snapshot_meta_names = ['epoch', 'graph_buckets_empty']
 
 fn fmt_num(v f64) string {
-	if v == f64(int(v)) {
-		return '${int(v)}'
+	// IEEE 754 f64 rounds u64 max (2^64-1) up to 2^64; emit the exact uint64 max string
+	// so consumers parsing `max` as u64 round-trip cleanly.
+	max_u64 := ~u64(0)
+	if v == f64(max_u64) {
+		return '${max_u64}'
+	}
+	if v >= 0.0 && v < f64(max_u64) && v == f64(u64(v)) {
+		return '${u64(v)}'
+	}
+	if v < 0.0 && v >= -9223372036854775808.0 && v == f64(i64(v)) {
+		return '${i64(v)}'
 	}
 	return '${v}'
 }

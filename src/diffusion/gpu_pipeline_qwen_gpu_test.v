@@ -665,9 +665,7 @@ fn qpg_upload_vae_weights(w &QwenVaeWeights, stream cuda.Stream) GpuModelWeights
 // (rel_l2 < 0.02, max_abs < 0.05), verifies prefix KV cache parity across
 // denoising steps (rel_l2 < 1e-5), and verifies ControlNet residual injection.
 fn test_gpu_qwen21_dit_vs_cpu_and_prefix_kv_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { cuda.stream_destroy(stream) }
@@ -772,9 +770,7 @@ fn test_gpu_qwen21_dit_vs_cpu_and_prefix_kv_parity() {
 // Verifies 2-layer Qwen-Image v1 GPU DiT (patch_size=2 device batch-DMA
 // patchify/unpatchify) matches CPU dit_qwen21.v v1 oracle (rel_l2 < 0.02).
 fn test_gpu_qwen_v1_dit_vs_cpu_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { cuda.stream_destroy(stream) }
@@ -817,9 +813,7 @@ fn test_gpu_qwen_v1_dit_vs_cpu_parity() {
 // Verifies multi-LoRA stacking on multiple exact DiT layer keys matches CPU
 // dit_qwen21.v oracle (rel_l2 < 0.02) and clearing restores exact baseline.
 fn test_gpu_qwen_dit_multi_lora_vs_cpu_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { cuda.stream_destroy(stream) }
@@ -923,9 +917,7 @@ fn test_gpu_qwen_dit_multi_lora_vs_cpu_parity() {
 // Verifies 2-layer Qwen3-VL GPU text encoder (text_encoder_qwen, including Textual Inversion
 // splicing) matches CPU text_encoder_qwen.v oracle (rel_l2 < 0.02).
 fn test_gpu_text_encoder_qwen_and_ti_vs_cpu_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { cuda.stream_destroy(stream) }
@@ -985,9 +977,7 @@ fn test_gpu_text_encoder_qwen_and_ti_vs_cpu_parity() {
 // Verifies Qwen 2.1 GPU VAE (vae_qwen21) encode and decode match CPU vae_qwen21.v oracle
 // (rel_l2 < 0.02, max_abs < 0.05) across resblock, mid-attn, and channel norm.
 fn test_gpu_vae_qwen21_encode_decode_vs_cpu_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	defer { cuda.stream_destroy(stream) }
@@ -1035,9 +1025,7 @@ fn test_gpu_vae_qwen21_encode_decode_vs_cpu_parity() {
 // RGB/RGBA output, seed determinism, CFG, img2img/inpaint, fail-fast ControlNet
 // and unkeyed LoRA guards, zero disk writes, and exact 0 leaked VRAM bytes.
 fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	tmp := os.join_path(os.temp_dir(), 'esv_qwen21_fullgraph_e2e_${os.getpid()}')
 	os.rmdir_all(tmp) or {}
 	os.mkdir_all(tmp) or { panic(err) }
@@ -1183,9 +1171,7 @@ fn test_gpu_qwen21_e2e_pipeline_parity_guards_and_vram_leaks() {
 }
 
 fn test_qwen_dit_batched_cfg_and_graph_capture_parity_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }
@@ -1398,9 +1384,7 @@ fn test_qwen_dit_batched_cfg_and_graph_capture_parity_gpu() {
 }
 
 fn test_qwen21_ext_features_gpu_and_zero_leak() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	tmp := os.join_path(os.temp_dir(), 'esv_qwen21_ext_gpu_${os.getpid()}')
 	os.rmdir_all(tmp) or {}
 	os.mkdir_all(tmp) or { panic(err) }

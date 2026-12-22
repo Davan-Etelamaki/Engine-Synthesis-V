@@ -148,29 +148,6 @@ fn active_lora_signature(active []LoraUnit) string {
 	return parts.join('|')
 }
 
-fn build_fallback_control_residual(ctrl_rgb []u8, cw int, ch int, tok_len int, hidden_dim int) []f32 {
-	mut out := []f32{len: tok_len * hidden_dim}
-	if cw <= 0 || ch <= 0 || ctrl_rgb.len < cw * ch * 3 {
-		return out
-	}
-	for t := 0; t < tok_len; t++ {
-		px_idx := (t * cw * ch) / (if tok_len > 0 { tok_len } else { 1 })
-		base := (px_idx % (cw * ch)) * 3
-		r := f32(ctrl_rgb[base]) / f32(255.0) - f32(0.5)
-		g := f32(ctrl_rgb[base + 1]) / f32(255.0) - f32(0.5)
-		b := f32(ctrl_rgb[base + 2]) / f32(255.0) - f32(0.5)
-		off := t * hidden_dim
-		for j := 0; j < hidden_dim; j++ {
-			out[off + j] = match j % 3 {
-				0 { r }
-				1 { g }
-				else { b }
-			}
-		}
-	}
-	return out
-}
-
 fn decode_controlnet_inputs(units []ControlNetUnit, arch DiffusionArch) !([][]u8, []int, []int) {
 	mut rgbs := [][]u8{cap: units.len}
 	mut ws := []int{cap: units.len}
@@ -342,11 +319,10 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage WorkflowStage, cond []f32, 
 				}
 				any_cn_active = true
 				target_blk := ci % p.dit.cfg.num_layers
-				res := if adapter := p.control_adapters[u.model] {
-					adapter.forward(cn_rgbs[ci], cn_ws[ci], cn_hs[ci], lat, f32(sigma), eff, u.control_mode)!
-				} else {
-					build_fallback_control_residual(cn_rgbs[ci], cn_ws[ci], cn_hs[ci], tok_len, p.dit.cfg.hidden_size)
+				adapter := p.control_adapters[u.model] or {
+					return error('controlnet adapter "${u.model}" is not registered')
 				}
+				res := adapter.forward(cn_rgbs[ci], cn_ws[ci], cn_hs[ci], lat, f32(sigma), eff, u.control_mode)!
 				if controls[target_blk].len == 0 {
 					controls[target_blk] = res
 					ctrl_weights[target_blk] = eff

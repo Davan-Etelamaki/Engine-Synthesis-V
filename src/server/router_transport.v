@@ -345,14 +345,23 @@ fn sse_headers_string() string {
 }
 
 fn write_sse_headers(mut conn net.TcpConn) ! {
-	conn.write_string(sse_headers_string_with_req_id(get_conn_request_id(conn.handle)))!
+	req_id, req := get_conn_request_context(conn.handle)
+	hdr := sse_headers_string_for_req_with_id(req, req_id)
+	conn.write_string(hdr) or {
+		set_conn_sse_outcome(conn.handle, 499, 'sse_header_write_failed')
+		return err
+	}
+	set_conn_sse_outcome_if_unset(conn.handle, 200, '')
 }
 
 fn write_sse_chunk(mut conn net.TcpConn, data string) ! {
 	if data.len == 0 {
 		return
 	}
-	conn.write_string('${data.len:x}\r\n${data}\r\n')!
+	conn.write_string('${data.len:x}\r\n${data}\r\n') or {
+		set_conn_sse_outcome(conn.handle, 499, 'sse_write_failed')
+		return err
+	}
 }
 
 fn write_sse_chunk_sb(mut conn net.TcpConn, mut sb strings.Builder) ! {
@@ -373,16 +382,29 @@ fn write_sse_chunk_sb(mut conn net.TcpConn, mut sb strings.Builder) ! {
 		hdr[pos] = hex[int(v & 0x0f)]
 		v >>= 4
 	}
-	conn.write(hdr[pos..20])!
-	conn.write(sb)!
-	conn.write_string('\r\n')!
+	conn.write(hdr[pos..20]) or {
+		set_conn_sse_outcome(conn.handle, 499, 'sse_write_failed')
+		return err
+	}
+	conn.write(sb) or {
+		set_conn_sse_outcome(conn.handle, 499, 'sse_write_failed')
+		return err
+	}
+	conn.write_string('\r\n') or {
+		set_conn_sse_outcome(conn.handle, 499, 'sse_write_failed')
+		return err
+	}
 }
 
 fn write_sse_end(mut conn net.TcpConn) ! {
-	conn.write_string('0\r\n\r\n')!
+	conn.write_string('0\r\n\r\n') or {
+		set_conn_sse_outcome(conn.handle, 499, 'sse_end_write_failed')
+		return err
+	}
+	set_conn_sse_outcome_if_unset(conn.handle, 200, '')
 }
 
-fn write_http_response_pooled(mut conn net.TcpConn, mut pool ServerBufferPool, orig http.Response, keep_alive bool) ! {
+fn write_http_response_pooled_ex(mut conn net.TcpConn, mut pool ServerBufferPool, orig http.Response, keep_alive bool, omit_body bool) ! {
 	mut resp := orig
 	match resp.http_version {
 		'1.0', '1.1', '2.0' {}
@@ -409,17 +431,25 @@ fn write_http_response_pooled(mut conn net.TcpConn, mut pool ServerBufferPool, o
 			resp.header.set(.connection, 'close')
 		}
 	}
-	// Serialize status line, headers, and body directly into the pooled buffer to avoid double copy.
+	if resp.status_code >= 400 {
+		set_conn_sse_outcome(conn.handle, resp.status_code, 'http_error')
+	} else {
+		set_conn_sse_outcome_if_unset(conn.handle, resp.status_code, '')
+	}
+	// Serialize status line, headers, and optional body directly into the pooled buffer to avoid double copy.
 	hdr_str := resp.header.render(version: resp.version())
 	head_prefix := 'HTTP/${resp.http_version} ${resp.status_code} ${resp.status_msg}\r\n'
-	total_len := head_prefix.len + hdr_str.len + 2 + resp.body.len
+	body_len := if omit_body { 0 } else { resp.body.len }
+	total_len := head_prefix.len + hdr_str.len + 2 + body_len
 	if pool != unsafe { nil } {
 		mut buf := pool.acquire(total_len)
 		buf << head_prefix.bytes()
 		buf << hdr_str.bytes()
 		buf << `\r`
 		buf << `\n`
-		buf << resp.body.bytes()
+		if !omit_body {
+			buf << resp.body.bytes()
+		}
 		conn.write(buf) or {
 			pool.release(mut buf)
 			return err
@@ -431,8 +461,14 @@ fn write_http_response_pooled(mut conn net.TcpConn, mut pool ServerBufferPool, o
 	sb.write_string(head_prefix)
 	sb.write_string(hdr_str)
 	sb.write_string('\r\n')
-	sb.write_string(resp.body)
+	if !omit_body {
+		sb.write_string(resp.body)
+	}
 	conn.write_string(sb.str())!
+}
+
+fn write_http_response_pooled(mut conn net.TcpConn, mut pool ServerBufferPool, orig http.Response, keep_alive bool) ! {
+	write_http_response_pooled_ex(mut conn, mut pool, orig, keep_alive, false)!
 }
 
 fn write_http_response(mut conn net.TcpConn, orig http.Response, keep_alive bool) ! {
@@ -574,10 +610,13 @@ fn read_http1_request_checked(mut h Handler, mut reader io.BufferedReader, mut c
 	read_budget_ns := http_read_deadline_ns()
 	deadline_ns := time.sys_mono_now() + read_budget_ns
 	conn.set_read_timeout(time.Duration(i64(read_budget_ns)))
-	mut req := http.parse_request_head(mut reader) or {
+	mut req := http.parse_request_head_with_timeout(mut reader, mut conn, time.Duration(i64(read_budget_ns))) or {
 		if err is http.RequestHeaderLimitError {
 			return http.Request{}, err_resp(.request_header_fields_too_large,
 				'Request header block exceeds 64 KiB limit', 'headers_too_large'), true
+		}
+		if time.sys_mono_now() >= deadline_ns {
+			return http.Request{}, err_resp(.request_timeout, 'Request read deadline exceeded', 'request_timeout'), true
 		}
 		if err is io.Eof {
 			return http.Request{}, none, false
@@ -713,6 +752,15 @@ fn detect_streaming_sse_request(req http.Request, path string) (bool, map[string
 	return false, map[string]json2.Any{}
 }
 
+struct TcpConnDeadlineReader {
+mut:
+	conn &net.TcpConn
+}
+
+fn (mut r TcpConnDeadlineReader) read(mut buf []u8) !int {
+	return r.conn.read(mut buf)
+}
+
 pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 	defer {
 		conn.close() or {}
@@ -730,7 +778,10 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 		return
 	}
 
-	mut reader := io.new_buffered_reader(reader: conn)
+	mut conn_reader := TcpConnDeadlineReader{
+		conn: conn
+	}
+	mut reader := io.new_buffered_reader(reader: conn_reader)
 	defer {
 		unsafe {
 			reader.free()
@@ -747,7 +798,7 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 			return
 		}
 		if err_r := err_opt {
-			write_http_response_pooled(mut conn, mut h.buf_pool, err_r, false) or {}
+			write_http_response_pooled_ex(mut conn, mut h.buf_pool, err_r, false, req.method == .head) or {}
 			drain_before_close(mut conn, 65536)
 			return
 		}
@@ -922,7 +973,7 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 		} else {
 			req.version == .v1_1
 		}
-		write_http_response_pooled(mut conn, mut h.buf_pool, resp, keep_alive) or { return }
+		write_http_response_pooled_ex(mut conn, mut h.buf_pool, resp, keep_alive, req.method == .head) or { return }
 		if !keep_alive || h.is_shutdown_requested() {
 			return
 		}

@@ -323,7 +323,8 @@ pub fn (mut m Qwen4ExpModel) commit_ple_verify_slot_offset(slot int, keep_n int,
 			}
 		}
 	}
-	m.hc_slots.last_offset = if accepted_row >= 0 { accepted_row } else { 0 }
+	base_row := if row_offset > 0 { row_offset } else { 0 }
+	m.hc_slots.last_offset = if accepted_row >= 0 { base_row + accepted_row } else { base_row }
 	m.join_proj_keep_aux()
 }
 
@@ -676,13 +677,22 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int
 	m.hc_slots.last_offset = if eff_keep > 0 { int(accept_path[eff_keep - 1]) } else { 0 }
 }
 
+fn gdn_milestone_bf16_enabled(gdn_state_f16 bool, kv_codec string, ss u64) bool {
+	return !gdn_state_f16 && kv_codec == 'gdn_bf16' && ss > 0 && (ss & 3) == 0
+}
+
+fn gdn_milestone_ssm_store_bytes(gdn_state_f16 bool, kv_codec string, ss u64) u64 {
+	return if gdn_milestone_bf16_enabled(gdn_state_f16, kv_codec, ss) { ss / 2 } else { ss }
+}
+
 pub fn (m &Qwen4ExpModel) gdn_milestone_bytes() (u64, u64) {
 	if m.active_arch.family == .nemochonk {
 		return m.nc_gdp_milestone_bytes(), 0
 	}
 	n_gdn := u64(m.manifest.cfg.gdn_layer_count())
 	cs, ss := m.gdn_strides()
-	gdn_bytes := n_gdn * (cs + ss)
+	ss_store := gdn_milestone_ssm_store_bytes(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss)
+	gdn_bytes := n_gdn * (cs + ss_store)
 	ple_bytes := m.ple_slot_conv_bytes()
 	return gdn_bytes, ple_bytes
 }
@@ -697,6 +707,8 @@ fn (m &Qwen4ExpModel) collect_slot_milestone_d2h(slot int, gdn_dst voidptr, ple_
 	if n_gdn > 0 && slot < slots && gdn_dst != unsafe { nil }
 		&& m.gdn_bufs.base_conv_state != unsafe { nil } && m.gdn_bufs.base_ssm_state != unsafe { nil } {
 		cs, ss := m.gdn_strides()
+		use_bf16 := gdn_milestone_bf16_enabled(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss)
+		ss_store := gdn_milestone_ssm_store_bytes(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss)
 		mut dst_off := u64(0)
 		for li := 0; li < n_gdn; li++ {
 			idx := u64(li) * u64(slots) + u64(slot)
@@ -706,11 +718,15 @@ fn (m &Qwen4ExpModel) collect_slot_milestone_d2h(slot int, gdn_dst voidptr, ple_
 				sizes << cs
 				dst_off += cs
 			}
-			if ss > 0 {
+			if ss_store > 0 {
 				dsts << unsafe { voidptr(u64(gdn_dst) + dst_off) }
-				srcs << unsafe { voidptr(u64(m.gdn_bufs.base_ssm_state) + idx * ss) }
-				sizes << ss
-				dst_off += ss
+				if use_bf16 && m.d_gdn_bf16_state != unsafe { nil } {
+					srcs << unsafe { voidptr(u64(m.d_gdn_bf16_state) + u64(li) * ss_store) }
+				} else {
+					srcs << unsafe { voidptr(u64(m.gdn_bufs.base_ssm_state) + idx * ss) }
+				}
+				sizes << ss_store
+				dst_off += ss_store
 			}
 		}
 	}
@@ -751,12 +767,24 @@ pub fn (mut m Qwen4ExpModel) snapshot_slot_milestone(slot int, gdn_dst voidptr, 
 	m.flush_gdn_deltalog(slot)!
 	m.dequant_slot_gdn_from_i8(slot)!
 	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
-		if !m.cfg.gdn_state_f16 && m.cfg.kv_codec == 'gdn_bf16' && m.gdn_bufs.base_ssm_state != unsafe { nil } && m.gdn_bufs.base_ssm_bytes > 0 {
-			bf16_bytes := m.gdn_bufs.base_ssm_bytes / 2
-			if m.ensure_gdn_bf16_buffer(bf16_bytes) {
-				rc_pk := cuda.gdn_state_pack_bf16(m.gdn_bufs.base_ssm_state, m.d_gdn_bf16_state, i64(m.gdn_bufs.base_ssm_bytes / 4), m.streams.compute)
+		n_gdn := m.manifest.cfg.gdn_layer_count()
+		slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
+		_, ss := m.gdn_strides()
+		if n_gdn > 0 && slot < slots && gdn_dst != unsafe { nil }
+			&& m.gdn_bufs.base_ssm_state != unsafe { nil }
+			&& gdn_milestone_bf16_enabled(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss) {
+			ss_store := ss / 2
+			slot_bf16_bytes := u64(n_gdn) * ss_store
+			if !m.ensure_gdn_bf16_buffer(slot_bf16_bytes) {
+				return error('snapshot_slot_milestone: failed to allocate gdn_bf16 buffer (${slot_bf16_bytes} bytes)')
+			}
+			for li := 0; li < n_gdn; li++ {
+				idx := u64(li) * u64(slots) + u64(slot)
+				src_ssm := unsafe { voidptr(u64(m.gdn_bufs.base_ssm_state) + idx * ss) }
+				dst_bf16 := unsafe { voidptr(u64(m.d_gdn_bf16_state) + u64(li) * ss_store) }
+				rc_pk := cuda.gdn_state_pack_bf16(src_ssm, dst_bf16, i64(ss / 4), m.streams.compute)
 				if rc_pk != 0 {
-					return error('snapshot_slot_milestone gdn_state_pack_bf16 failed: rc=${rc_pk}')
+					return error('snapshot_slot_milestone layer ${li} gdn_state_pack_bf16 failed: rc=${rc_pk}')
 				}
 			}
 		}
@@ -840,9 +868,20 @@ pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, p
 		mut dsts := []voidptr{cap: cap_n}
 		mut srcs := []voidptr{cap: cap_n}
 		mut sizes := []u64{cap: cap_n}
+		mut use_bf16 := false
+		mut bf16_ss := u64(0)
 		if n_gdn > 0 && slot < slots && gdn_src != unsafe { nil }
 			&& m.gdn_bufs.base_conv_state != unsafe { nil } && m.gdn_bufs.base_ssm_state != unsafe { nil } {
 			cs, ss := m.gdn_strides()
+			use_bf16 = gdn_milestone_bf16_enabled(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss)
+			bf16_ss = ss
+			ss_store := gdn_milestone_ssm_store_bytes(m.cfg.gdn_state_f16, m.cfg.kv_codec, ss)
+			if use_bf16 {
+				slot_bf16_bytes := u64(n_gdn) * ss_store
+				if !m.ensure_gdn_bf16_buffer(slot_bf16_bytes) {
+					return error('restore_slot_milestone: failed to allocate gdn_bf16 buffer (${slot_bf16_bytes} bytes)')
+				}
+			}
 			mut src_off := u64(0)
 			for li := 0; li < n_gdn; li++ {
 				idx := u64(li) * u64(slots) + u64(slot)
@@ -852,11 +891,15 @@ pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, p
 					sizes << cs
 					src_off += cs
 				}
-				if ss > 0 {
-					dsts << unsafe { voidptr(u64(m.gdn_bufs.base_ssm_state) + idx * ss) }
+				if ss_store > 0 {
+					if use_bf16 {
+						dsts << unsafe { voidptr(u64(m.d_gdn_bf16_state) + u64(li) * ss_store) }
+					} else {
+						dsts << unsafe { voidptr(u64(m.gdn_bufs.base_ssm_state) + idx * ss) }
+					}
 					srcs << unsafe { voidptr(u64(gdn_src) + src_off) }
-					sizes << ss
-					src_off += ss
+					sizes << ss_store
+					src_off += ss_store
 				}
 			}
 		}
@@ -881,10 +924,16 @@ pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, p
 				return error('restore_slot_milestone batch h2d failed (count=${dsts.len}): rc=${rc}')
 			}
 		}
-		if !m.cfg.gdn_state_f16 && m.cfg.kv_codec == 'gdn_bf16' && m.d_gdn_bf16_state != unsafe { nil } && m.gdn_bufs.base_ssm_state != unsafe { nil } && m.gdn_bufs.base_ssm_bytes > 0 {
-			rc_up := cuda.gdn_state_unpack_bf16(m.d_gdn_bf16_state, m.gdn_bufs.base_ssm_state, i64(m.gdn_bufs.base_ssm_bytes / 4), m.streams.compute)
-			if rc_up != 0 {
-				return error('restore_slot_milestone gdn_state_unpack_bf16 failed: rc=${rc_up}')
+		if use_bf16 && bf16_ss > 0 {
+			ss_store := bf16_ss / 2
+			for li := 0; li < n_gdn; li++ {
+				idx := u64(li) * u64(slots) + u64(slot)
+				src_bf16 := unsafe { voidptr(u64(m.d_gdn_bf16_state) + u64(li) * ss_store) }
+				dst_ssm := unsafe { voidptr(u64(m.gdn_bufs.base_ssm_state) + idx * bf16_ss) }
+				rc_up := cuda.gdn_state_unpack_bf16(src_bf16, dst_ssm, i64(bf16_ss / 4), m.streams.compute)
+				if rc_up != 0 {
+					return error('restore_slot_milestone layer ${li} gdn_state_unpack_bf16 failed: rc=${rc_up}')
+				}
 			}
 		}
 		if m.cfg.suffix_replay_enabled && m.cfg.kv_codec == 'gdn_suffix_replay' && m.gdn_bufs.base_ssm_state != unsafe { nil }

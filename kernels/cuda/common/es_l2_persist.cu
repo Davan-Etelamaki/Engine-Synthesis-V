@@ -1,7 +1,10 @@
 #include "es_kernels/common.h"
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <math.h>
 #include <mutex>
 #include <stdio.h>
+#include <vector>
 
 namespace {
 
@@ -16,6 +19,7 @@ struct L2PersistCaps {
 static std::mutex g_l2_persist_mu;
 static L2PersistCaps g_l2_persist_cache[16];
 static size_t g_l2_persist_hwm[16] = {};
+static std::vector<es_stream_t> g_l2_active_streams[16];
 
 static size_t compute_persist_budget(const L2PersistCaps& caps)
 {
@@ -90,7 +94,7 @@ extern "C" {
 es_status_t es_set_l2_persist_window(
     void* base_ptr, uint64_t num_bytes, float hit_ratio, es_stream_t stream)
 {
-    if (!base_ptr || num_bytes == 0 || hit_ratio < 0.0f || hit_ratio > 1.0f) {
+    if (!base_ptr || num_bytes == 0 || !isfinite(hit_ratio) || hit_ratio < 0.0f || hit_ratio > 1.0f) {
         return ES_ERR_INVALID_ARG;
     }
     int dev = -1;
@@ -128,13 +132,21 @@ es_status_t es_set_l2_persist_window(
         fprintf(stderr, "[es_set_l2_persist_window] failed: %s\n", cudaGetErrorString(err));
         return ES_ERR_CUDA;
     }
+    {
+        std::lock_guard<std::mutex> lock(g_l2_persist_mu);
+        auto& active = g_l2_active_streams[dev];
+        if (std::find(active.begin(), active.end(), stream) == active.end()) {
+            active.push_back(stream);
+        }
+    }
     return ES_OK;
 }
 
 es_status_t es_reset_l2_persist_window(es_stream_t stream)
 {
-    const L2PersistCaps caps = get_l2_persist_caps();
-    if (caps.max_persist <= 0 || caps.max_window <= 0) {
+    int dev = -1;
+    const L2PersistCaps caps = get_l2_persist_caps(&dev);
+    if (dev < 0 || caps.max_persist <= 0 || caps.max_window <= 0) {
         return ES_OK;
     }
     cudaStreamAttrValue attr = {};
@@ -144,6 +156,20 @@ es_status_t es_reset_l2_persist_window(es_stream_t stream)
     if (err != cudaSuccess) {
         fprintf(stderr, "[es_reset_l2_persist_window] failed: %s\n", cudaGetErrorString(err));
         return ES_ERR_CUDA;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_l2_persist_mu);
+        auto& active = g_l2_active_streams[dev];
+        active.erase(std::remove(active.begin(), active.end(), stream), active.end());
+        if (active.empty() && g_l2_persist_hwm[dev] > 0) {
+            const cudaError_t limit_err = cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0);
+            if (limit_err != cudaSuccess) {
+                fprintf(stderr, "[es_reset_l2_persist_window] cudaDeviceSetLimit(0) failed: %s\n",
+                        cudaGetErrorString(limit_err));
+                return ES_ERR_CUDA;
+            }
+            g_l2_persist_hwm[dev] = 0;
+        }
     }
     return ES_OK;
 }

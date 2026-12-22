@@ -1,4 +1,5 @@
 #include "es_kernels.h"
+#include <math.h>
 
 /* CPU-only link stubs for ORIN_EMBED_ONLY builds (common, ops, draft). */
 
@@ -53,7 +54,7 @@ es_status_t es_swiglu_ephemeral_patch_f16(
     (void)gate; (void)up; (void)out;
     (void)unit_indices; (void)scale_gate; (void)mix_up_to_gate; (void)scale_down;
     (void)rows; (void)inter_dim; (void)num_edits; (void)stream;
-    return ES_OK;
+    return ES_ERR_UNSUPPORTED;
 }
 
 es_status_t es_sample_top_k_p(
@@ -412,14 +413,17 @@ es_status_t es_sparse_subvocab_residual_sample_f32(
 es_status_t es_cpu_simd16_argmax_f32(
     const float* logits, int V, int32_t* out_id, float* out_val) {
     if (!logits || V <= 0 || !out_id) return ES_ERR_INVALID_ARG;
-    int32_t best_id = 0;
-    float best_v = logits[0];
-    for (int i = 1; i < V; ++i) {
-        if (logits[i] > best_v) {
-            best_v = logits[i];
+    int32_t best_id = -1;
+    float best_v = 0.0f;
+    for (int i = 0; i < V; ++i) {
+        const float v = logits[i];
+        if (isnan(v)) continue;
+        if (best_id < 0 || v > best_v) {
+            best_v = v;
             best_id = i;
         }
     }
+    if (best_id < 0) return ES_ERR_INVALID_ARG;
     *out_id = best_id;
     if (out_val) *out_val = best_v;
     return ES_OK;
@@ -428,12 +432,16 @@ es_status_t es_cpu_simd16_argmax_f32(
 es_status_t es_cpu_exact_nucleus_f32(
     const float* logits, int V, float temperature, int top_k,
     float top_p, float min_p, double u01, int32_t* out_id, double* out_prob) {
-    (void)temperature; (void)top_k; (void)top_p; (void)min_p; (void)u01;
-    if (!logits || V <= 0 || !out_id) return ES_ERR_INVALID_ARG;
-    float best_v = 0.0f;
-    es_status_t st = es_cpu_simd16_argmax_f32(logits, V, out_id, &best_v);
-    if (st == ES_OK && out_prob) *out_prob = 1.0;
-    return st;
+    (void)logits;
+    (void)V;
+    (void)temperature;
+    (void)top_k;
+    (void)top_p;
+    (void)min_p;
+    (void)u01;
+    (void)out_id;
+    (void)out_prob;
+    return ES_ERR_UNSUPPORTED;
 }
 
 es_status_t es_graph_switch_verify_create(

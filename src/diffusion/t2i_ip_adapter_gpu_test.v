@@ -38,9 +38,7 @@ fn tipg_assert_parity(got []f32, ref []f32, max_rel_l2 f64, max_abs_lim f64, lab
 }
 
 fn test_t2i_spatial_hint_visual_cross_attn_and_control_rank_gpu_parity() {
-	$if !cuda ? {
-		return
-	}
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	stream := cuda.stream_create_non_blocking()
 	assert stream != unsafe { nil }
 	d_nf := cuda.malloc_device(u64(sizeof(int))) or { panic(err) }

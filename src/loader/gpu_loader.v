@@ -951,7 +951,14 @@ fn bf16_bits_to_f16_bits(b u16) u16 {
 		if e < -10 {
 			return u16(sign)
 		}
-		m := (mant | 0x800000) >> u32(14 - e)
+		m_full := mant | 0x800000
+		shift := u32(14 - e)
+		mut m := m_full >> shift
+		round_bit := (m_full >> (shift - 1)) & 1
+		sticky := if (m_full & ((u32(1) << (shift - 1)) - 1)) != 0 { u32(1) } else { u32(0) }
+		if round_bit != 0 && (sticky != 0 || (m & 1) != 0) {
+			m++
+		}
 		return u16(sign | m)
 	}
 	mut h_mant := mant >> 13

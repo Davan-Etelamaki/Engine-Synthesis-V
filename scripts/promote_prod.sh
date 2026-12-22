@@ -174,35 +174,50 @@ find_live_engine_pid() {
 
 snapshot_live_for_rollback() {
 	local repo="$1" live_pid="$2" rb_dir="${1}/bin/.rollback"
-	local src_eng="${1}/bin/engine-synthesis" src_lib="${1}/bin/libes_kernels.so"
+	local src_eng="" src_lib=""
 	local map_info="" map_range="" map_deleted="0" mapped_lib="" map_file=""
-	mkdir -p "$rb_dir"
-	[[ -n "$live_pid" && -r "/proc/${live_pid}/exe" ]] && src_eng="/proc/${live_pid}/exe"
-	if [[ -n "$live_pid" && -r "/proc/${live_pid}/maps" ]]; then
-		map_info="$(awk '/libes_kernels\.so/ {
-			range = $1
-			path = $0
-			sub(/^([^[:space:]]+[[:space:]]+){5}/, "", path)
-			deleted = (path ~ / \(deleted\)$/) ? 1 : 0
-			sub(/ \(deleted\)$/, "", path)
-			print range "\t" deleted "\t" path
-			exit
-		}' "/proc/${live_pid}/maps" 2>/dev/null || true)"
-		if [[ -n "$map_info" ]]; then
-			IFS=$'\t' read -r map_range map_deleted mapped_lib <<< "$map_info"
-			if [[ "$map_deleted" == "1" ]]; then
-				map_file="/proc/${live_pid}/map_files/${map_range}"
-				if [[ -n "$map_range" && -r "$map_file" ]]; then
-					src_lib="$map_file"
-				else
-					echo "ERROR: running libes_kernels.so for PID ${live_pid} is (deleted) and ${map_file} is not readable; refusing unsafe rollback snapshot" >&2
-					return 1
-				fi
-			elif [[ -n "$mapped_lib" && -r "$mapped_lib" ]]; then
-				src_lib="$mapped_lib"
-			fi
-		fi
+	if [[ -z "$live_pid" || ! "$live_pid" =~ ^[0-9]+$ ]]; then
+		echo "ERROR: live engine-synthesis PID not found; refusing unsafe rollback snapshot from mutable bin/" >&2
+		return 1
 	fi
+	if [[ ! -r "/proc/${live_pid}/exe" ]]; then
+		echo "ERROR: /proc/${live_pid}/exe is not readable; refusing unsafe rollback snapshot from mutable bin/" >&2
+		return 1
+	fi
+	src_eng="/proc/${live_pid}/exe"
+	if [[ ! -r "/proc/${live_pid}/maps" ]]; then
+		echo "ERROR: /proc/${live_pid}/maps is not readable; refusing unsafe rollback snapshot from mutable bin/" >&2
+		return 1
+	fi
+	map_info="$(awk '/libes_kernels\.so/ {
+		range = $1
+		path = $0
+		sub(/^([^[:space:]]+[[:space:]]+){5}/, "", path)
+		deleted = (path ~ / \(deleted\)$/) ? 1 : 0
+		sub(/ \(deleted\)$/, "", path)
+		print range "\t" deleted "\t" path
+		exit
+	}' "/proc/${live_pid}/maps" 2>/dev/null || true)"
+	if [[ -z "$map_info" ]]; then
+		echo "ERROR: libes_kernels.so mapping not found in /proc/${live_pid}/maps; refusing unsafe rollback snapshot from mutable bin/" >&2
+		return 1
+	fi
+	IFS=$'\t' read -r map_range map_deleted mapped_lib <<< "$map_info"
+	if [[ "$map_deleted" == "1" ]]; then
+		map_file="/proc/${live_pid}/map_files/${map_range}"
+		if [[ -n "$map_range" && -r "$map_file" ]]; then
+			src_lib="$map_file"
+		else
+			echo "ERROR: running libes_kernels.so for PID ${live_pid} is (deleted) and ${map_file} is not readable; refusing unsafe rollback snapshot" >&2
+			return 1
+		fi
+	elif [[ -n "$mapped_lib" && -r "$mapped_lib" ]]; then
+		src_lib="$mapped_lib"
+	else
+		echo "ERROR: mapped libes_kernels.so (${mapped_lib}) for PID ${live_pid} is not readable; refusing unsafe rollback snapshot" >&2
+		return 1
+	fi
+	mkdir -p "$rb_dir"
 	cp -f "$src_eng" "${rb_dir}/engine-synthesis.tmp"
 	chmod +x "${rb_dir}/engine-synthesis.tmp"
 	mv -f "${rb_dir}/engine-synthesis.tmp" "${rb_dir}/engine-synthesis"
@@ -274,6 +289,7 @@ rollback_and_restart() {
 		echo "[ROLLBACK] previous binary restored and /health=200 (pid=${rb_pid})" >&2
 	else
 		echo "ERROR: rollback binary failed to reach /health=200 (pid=${rb_pid})" >&2
+		return 1
 	fi
 }
 
@@ -286,13 +302,14 @@ do_swap() {
 	bash "$risk_gate" --repo "$repo" || { echo "ERROR: release_risk_gate.sh blocked promotion" >&2; return 1; }
 	[[ -n "$WK_SOCK" && -S "$WK_SOCK" ]] || { echo "ERROR: --wk-sock must point to an existing UNIX socket (got '${WK_SOCK}')" >&2; return 1; }
 	port="$(url_port "$URL")"
-	live_pid="$(find_live_engine_pid "$port" || true)"
+	if ! live_pid="$(find_live_engine_pid "$port")"; then
+		echo "ERROR: live engine-synthesis PID not found for port ${port}; refusing unsafe swap/rollback snapshot" >&2
+		return 1
+	fi
 	snapshot_live_for_rollback "$repo" "$live_pid"
 	xid_before="$(snapshot_dmesg_xids)"
-	if [[ -n "$live_pid" ]]; then
-		printf '[SWAP] stopping old engine-synthesis pid=%s (weight-keeper untouched)\n' "$live_pid"
-		stop_engine_pid "$live_pid"
-	fi
+	printf '[SWAP] stopping old engine-synthesis pid=%s (weight-keeper untouched)\n' "$live_pid"
+	stop_engine_pid "$live_pid"
 	new_pid="$(launch_engine "$repo")"
 	printf '[SWAP] launched new engine-synthesis pid=%s\n' "$new_pid"
 	wait_for_health "$new_pid" || { rollback_and_restart "$repo" "$new_pid"; return 1; }
@@ -354,6 +371,28 @@ run_self_test() {
 	assert_swap_refused "$tmp" "release_risk_gate.sh blocked promotion" "--swap refused missing review/verify receipts via release_risk_gate.sh" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
 	touch -d '+5 seconds' "${tmp}/src/main.v"
 	assert_swap_refused "$tmp" "newer than bin/ artifacts" "--swap refused stale binary older than src/main.v" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
+	local rb_err=""
+	rb_err="${tmp}/.rb_err"
+	if snapshot_live_for_rollback "$tmp" "" 2>"$rb_err"; then
+		printf '[FAIL] self-test snapshot_live_for_rollback unexpectedly succeeded with empty PID\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	elif grep -qF "live engine-synthesis PID not found" "$rb_err" && [[ ! -e "${tmp}/bin/.rollback/engine-synthesis" ]]; then
+		printf '[PASS] self-test snapshot_live_for_rollback refused empty PID without touching .rollback\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test snapshot_live_for_rollback empty PID unexpected result: %s\n' "$(cat "$rb_err")" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
+	if snapshot_live_for_rollback "$tmp" "99999999" 2>"$rb_err"; then
+		printf '[FAIL] self-test snapshot_live_for_rollback unexpectedly succeeded with missing /proc PID\n' >&2
+		fail_cnt=$((fail_cnt + 1))
+	elif grep -qF "not readable; refusing unsafe rollback snapshot" "$rb_err" && [[ ! -e "${tmp}/bin/.rollback/engine-synthesis" ]]; then
+		printf '[PASS] self-test snapshot_live_for_rollback refused unreadable /proc/<pid>/exe without touching .rollback\n'
+		pass_cnt=$((pass_cnt + 1))
+	else
+		printf '[FAIL] self-test snapshot_live_for_rollback missing /proc PID unexpected result: %s\n' "$(cat "$rb_err")" >&2
+		fail_cnt=$((fail_cnt + 1))
+	fi
 	printf '=== promote_prod.sh self-test summary: PASS=%d FAIL=%d ===\n' "$pass_cnt" "$fail_cnt"
 	(( fail_cnt == 0 ))
 }

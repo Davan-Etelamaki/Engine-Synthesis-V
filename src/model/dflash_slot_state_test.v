@@ -163,7 +163,16 @@ fn test_qwen4_dflash2_slot_wrappers_and_ple_commit_offset() {
 	}
 	m.commit_ple_verify_slot_offset(0, 2, 1, 1, [u32(42), u32(10_000_007)]) or { panic(err) }
 	assert m.ple_state.slot_id_hist[0] == [i64(42), i64(248056)]
-	assert m.hc_slots.last_offset == 1
+	assert m.hc_slots.last_offset == 2
+
+	// Multi-lane bsz>=2: lane 0 (row_offset=0, accepted_row=2) -> 2;
+	// lane 1 (row_offset=4, accepted_row=1) -> 5; negative accepted_row -> row_offset.
+	m.commit_ple_verify_slot_offset(0, 3, 2, 0, [u32(1), 2, 3]) or { panic(err) }
+	assert m.hc_slots.last_offset == 2
+	m.commit_ple_verify_slot_offset(0, 2, 1, 4, [u32(4), 5]) or { panic(err) }
+	assert m.hc_slots.last_offset == 5
+	m.commit_ple_verify_slot_offset(0, 1, -1, 8, [u32(6)]) or { panic(err) }
+	assert m.hc_slots.last_offset == 8
 }
 
 fn test_run_cpu_chat_missing_dir_errors() {

@@ -39,12 +39,15 @@ pub:
 
 struct RequestIdState {
 mut:
-	mu             sync.Mutex
-	seq            u64
-	conn_ids       map[int]string
-	log_format     string = 'json'
-	log_level      int    = 1
-	log_configured bool
+	mu              sync.Mutex
+	seq             u64
+	conn_ids        map[int]string
+	conn_reqs       map[int]http.Request
+	conn_sse_status map[int]int
+	conn_sse_detail map[int]string
+	log_format      string = 'json'
+	log_level       int    = 1
+	log_configured  bool
 }
 
 @[heap]
@@ -107,13 +110,18 @@ pub fn apply_request_id_header(orig http.Response, req_id string) http.Response 
 	return resp
 }
 
-fn set_conn_request_id(fd int, req_id string) {
-	if fd < 0 || req_id.len == 0 {
+fn set_conn_request_context(fd int, req_id string, req http.Request) {
+	if fd < 0 {
 		return
 	}
 	mut box := unsafe { req_id_state_box }
 	box.st.mu.@lock()
-	box.st.conn_ids[fd] = req_id
+	if req_id.len > 0 {
+		box.st.conn_ids[fd] = req_id
+	}
+	box.st.conn_reqs[fd] = req
+	box.st.conn_sse_status[fd] = 0
+	box.st.conn_sse_detail.delete(fd)
 	box.st.mu.unlock()
 }
 
@@ -124,22 +132,77 @@ fn clear_conn_request_id(fd int) {
 	mut box := unsafe { req_id_state_box }
 	box.st.mu.@lock()
 	box.st.conn_ids.delete(fd)
+	box.st.conn_reqs.delete(fd)
+	box.st.conn_sse_status.delete(fd)
+	box.st.conn_sse_detail.delete(fd)
 	box.st.mu.unlock()
 }
 
-fn get_conn_request_id(fd int) string {
+fn get_conn_request_context(fd int) (string, http.Request) {
 	if fd < 0 {
-		return ''
+		return '', http.Request{}
 	}
 	mut box := unsafe { req_id_state_box }
 	box.st.mu.@lock()
 	id := box.st.conn_ids[fd] or { '' }
+	req := box.st.conn_reqs[fd] or { http.Request{} }
 	box.st.mu.unlock()
-	return id
+	return id, req
 }
 
-pub fn sse_headers_string_with_req_id(req_id string) string {
-	base := sse_headers_string()
+fn set_conn_sse_outcome(fd int, status int, detail string) {
+	if fd < 0 {
+		return
+	}
+	mut box := unsafe { req_id_state_box }
+	box.st.mu.@lock()
+	if fd in box.st.conn_sse_status {
+		box.st.conn_sse_status[fd] = status
+		if detail.len > 0 {
+			box.st.conn_sse_detail[fd] = detail
+		} else {
+			box.st.conn_sse_detail.delete(fd)
+		}
+	}
+	box.st.mu.unlock()
+}
+
+fn set_conn_sse_outcome_if_unset(fd int, status int, detail string) {
+	if fd < 0 {
+		return
+	}
+	mut box := unsafe { req_id_state_box }
+	box.st.mu.@lock()
+	if cur := box.st.conn_sse_status[fd] {
+		if cur == 0 {
+			box.st.conn_sse_status[fd] = status
+			if detail.len > 0 {
+				box.st.conn_sse_detail[fd] = detail
+			}
+		}
+	}
+	box.st.mu.unlock()
+}
+
+fn get_conn_sse_outcome(fd int) (int, string) {
+	if fd < 0 {
+		return 0, ''
+	}
+	mut box := unsafe { req_id_state_box }
+	box.st.mu.@lock()
+	status := box.st.conn_sse_status[fd] or { 0 }
+	detail := box.st.conn_sse_detail[fd] or { '' }
+	box.st.mu.unlock()
+	return status, detail
+}
+
+fn sse_headers_string_for_req_with_id(req http.Request, req_id string) string {
+	orig := (req.header.get(.origin) or { '' }).trim_space()
+	base := if req.url.len == 0 && orig.len == 0 {
+		sse_headers_string()
+	} else {
+		sse_headers_string_for_req(req)
+	}
 	if req_id.len == 0 {
 		return base
 	}
@@ -151,6 +214,10 @@ pub fn sse_headers_string_with_req_id(req_id string) string {
 		return base[..base.len - 2] + 'X-Request-Id: ${clean}\r\n\r\n'
 	}
 	return base
+}
+
+pub fn sse_headers_string_with_req_id(req_id string) string {
+	return sse_headers_string_for_req_with_id(http.Request{}, req_id)
 }
 
 fn parse_log_level(raw string) int {
@@ -314,12 +381,13 @@ fn log_http_completion(req http.Request, path string, req_id string, resp http.R
 
 fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_map map[string]json2.Any, mut conn net.TcpConn) {
 	req_id := resolve_request_id(req)
-	set_conn_request_id(conn.handle, req_id)
+	set_conn_request_context(conn.handle, req_id, req)
 	defer {
 		clear_conn_request_id(conn.handle)
 	}
 	t0 := time.sys_mono_now()
-	mut sse_status := 200
+	mut sse_status := 0
+	mut sse_detail := ''
 	match path {
 		'/v1/chat/completions' {
 			h.stream_chat_completions_map(sse_map, mut conn)
@@ -338,11 +406,29 @@ fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_m
 		}
 		else {
 			sse_status = 404
+			sse_detail = 'unknown_sse_route'
+		}
+	}
+	if sse_status == 0 {
+		recorded_status, recorded_detail := get_conn_sse_outcome(conn.handle)
+		if recorded_status > 0 {
+			sse_status = recorded_status
+			sse_detail = recorded_detail
+		} else {
+			sse_status = 500
+			sse_detail = 'sse_no_response'
 		}
 	}
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
+	lvl := if sse_status >= 500 {
+		'error'
+	} else if sse_status >= 400 {
+		'warn'
+	} else {
+		'info'
+	}
 	log_structured_event(StructuredLogEvent{
-		level:      if sse_status >= 400 { 'warn' } else { 'info' }
+		level:      lvl
 		event:      'sse_stream'
 		request_id: req_id
 		method:     req.method.str()
@@ -350,6 +436,7 @@ fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_m
 		status:     sse_status
 		latency_ms: elapsed_ms
 		stream:     true
+		detail:     sse_detail
 	})
 }
 

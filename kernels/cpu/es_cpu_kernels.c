@@ -1,5 +1,6 @@
 #include "es_cpu_kernels.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -38,6 +39,7 @@ typedef struct {
     int n_threads;
     int initialized;
     pthread_t threads[ES_CPU_MAX_THREADS];
+    pthread_mutex_t dispatch_mu;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     ES_CACHELINE_ALIGN _Atomic uint64_t gen;
@@ -46,7 +48,14 @@ typedef struct {
     es_cpu_job_t job;
 } es_cpu_pool_t;
 
-static es_cpu_pool_t g_pool = {0};
+static es_cpu_pool_t g_pool = {
+    .n_threads = 1,
+    .initialized = 0,
+    .dispatch_mu = PTHREAD_MUTEX_INITIALIZER,
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv = PTHREAD_COND_INITIALIZER,
+};
+static pthread_once_t g_pool_once = PTHREAD_ONCE_INIT;
 
 #if defined(__AVX512BF16__) && defined(__AVX512F__)
 static inline void es_f32_to_bf16_vec(const float* src, uint16_t* dst, int32_t n) {
@@ -70,6 +79,68 @@ static inline float es_hsum512(__m512 v) {
 
 static void es_bf16_gemv_range(const uint16_t* w, const float* x, const uint16_t* x_bf16,
                                float* out, int32_t r0, int32_t r1, int32_t in_d) {
+    if (x_bf16 == NULL) {
+        int32_t r = r0;
+        for (; r + 3 < r1; r += 4) {
+            const uint16_t* w0 = w + (int64_t)r * in_d;
+            const uint16_t* w1 = w0 + in_d;
+            const uint16_t* w2 = w1 + in_d;
+            const uint16_t* w3 = w2 + in_d;
+            __m512 a0 = _mm512_setzero_ps();
+            __m512 a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps();
+            __m512 a3 = _mm512_setzero_ps();
+            int32_t c = 0;
+            for (; c + 15 < in_d; c += 16) {
+                __m512 xv = _mm512_loadu_ps(x + c);
+                __m512 wv0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(w0 + c))), 16));
+                __m512 wv1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(w1 + c))), 16));
+                __m512 wv2 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(w2 + c))), 16));
+                __m512 wv3 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(w3 + c))), 16));
+                a0 = _mm512_fmadd_ps(wv0, xv, a0);
+                a1 = _mm512_fmadd_ps(wv1, xv, a1);
+                a2 = _mm512_fmadd_ps(wv2, xv, a2);
+                a3 = _mm512_fmadd_ps(wv3, xv, a3);
+            }
+            float s0 = es_hsum512(a0), s1 = es_hsum512(a1), s2 = es_hsum512(a2), s3 = es_hsum512(a3);
+            for (; c < in_d; ++c) {
+                float xv = x[c];
+                uint32_t b0 = (uint32_t)w0[c] << 16, b1 = (uint32_t)w1[c] << 16;
+                uint32_t b2 = (uint32_t)w2[c] << 16, b3 = (uint32_t)w3[c] << 16;
+                float f0, f1, f2, f3;
+                memcpy(&f0, &b0, 4);
+                memcpy(&f1, &b1, 4);
+                memcpy(&f2, &b2, 4);
+                memcpy(&f3, &b3, 4);
+                s0 += f0 * xv;
+                s1 += f1 * xv;
+                s2 += f2 * xv;
+                s3 += f3 * xv;
+            }
+            out[r] = s0;
+            out[r + 1] = s1;
+            out[r + 2] = s2;
+            out[r + 3] = s3;
+        }
+        for (; r < r1; ++r) {
+            const uint16_t* w0 = w + (int64_t)r * in_d;
+            __m512 a0 = _mm512_setzero_ps();
+            int32_t c = 0;
+            for (; c + 15 < in_d; c += 16) {
+                __m256i bf = _mm256_loadu_si256((const __m256i*)(w0 + c));
+                __m512 wv = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(bf), 16));
+                a0 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x + c), a0);
+            }
+            float s0 = es_hsum512(a0);
+            for (; c < in_d; ++c) {
+                uint32_t b0 = (uint32_t)w0[c] << 16;
+                float f0; memcpy(&f0, &b0, 4);
+                s0 += f0 * x[c];
+            }
+            out[r] = s0;
+        }
+        return;
+    }
     int32_t r = r0;
     for (; r + 3 < r1; r += 4) {
         const uint16_t* w0 = w + (int64_t)r * in_d;
@@ -266,17 +337,18 @@ static void es_bf16_gemv_range(const uint16_t* w, const float* x, const uint16_t
 static void es_bf16_argmax_range(const uint16_t* w, const float* x, const uint16_t* x_bf16,
                                  int32_t r0, int32_t r1, int32_t in_d, int32_t* out_idx, float* out_val) {
     int32_t bi = r0;
-    float bv = -1e30f;
+    float bv = -INFINITY;
     float tmp[64];
     for (int32_t r = r0; r < r1; r += 64) {
         int32_t r_end = r + 64;
         if (r_end > r1) r_end = r1;
-        es_bf16_gemv_range(w, x, x_bf16, tmp - r, r, r_end, in_d);
-        for (int32_t k = r; k < r_end; ++k) {
-            float v = tmp[k - r];
-            if (v > bv) {
+        int32_t chunk = r_end - r;
+        es_bf16_gemv_range(w + (int64_t)r * in_d, x, x_bf16, tmp, 0, chunk, in_d);
+        for (int32_t k = 0; k < chunk; ++k) {
+            float v = tmp[k];
+            if (!isnan(v) && v > bv) {
                 bv = v;
-                bi = k;
+                bi = r + k;
             }
         }
     }
@@ -300,7 +372,7 @@ static void es_run_slice(int tid) {
         }
     } else if (j->op == 1) {
         j->argmax_slots[tid].best_idx = 0;
-        j->argmax_slots[tid].best_val = -1e30f;
+        j->argmax_slots[tid].best_val = -INFINITY;
     }
 }
 
@@ -338,27 +410,31 @@ static void* es_worker_main(void* arg) {
     return NULL;
 }
 
-static void es_pool_ensure(void) {
-    if (g_pool.initialized) return;
+static void es_pool_init(void) {
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     int nt = (ncpu > ES_CPU_MAX_THREADS) ? ES_CPU_MAX_THREADS : (ncpu < 1 ? 1 : (int)ncpu);
     g_pool.n_threads = nt;
-    pthread_mutex_init(&g_pool.mu, NULL);
-    pthread_cond_init(&g_pool.cv, NULL);
     atomic_init(&g_pool.gen, 0);
     atomic_init(&g_pool.done_count, 0);
     atomic_init(&g_pool.sleeping_workers, 0);
     for (int t = 1; t < nt; ++t) {
-        pthread_create(&g_pool.threads[t], NULL, es_worker_main, (void*)(intptr_t)t);
+        if (pthread_create(&g_pool.threads[t], NULL, es_worker_main, (void*)(intptr_t)t) != 0) {
+            g_pool.n_threads = t;
+            break;
+        }
     }
     g_pool.initialized = 1;
+}
+
+static void es_pool_ensure(void) {
+    pthread_once(&g_pool_once, es_pool_init);
 }
 
 static void es_pool_dispatch(void) {
     int workers = g_pool.n_threads - 1;
     atomic_store_explicit(&g_pool.done_count, 0, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_pool.gen, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&g_pool.sleeping_workers, memory_order_acquire) > 0) {
+    if (atomic_load_explicit(&g_pool.sleeping_workers, memory_order_seq_cst) > 0) {
         pthread_mutex_lock(&g_pool.mu);
         if (atomic_load_explicit(&g_pool.sleeping_workers, memory_order_relaxed) > 0) {
             pthread_cond_broadcast(&g_pool.cv);
@@ -378,6 +454,7 @@ static void es_pool_dispatch(void) {
 }
 
 void es_cpu_bf16_gemv(const uint16_t* w, const float* x, float* out, int32_t out_d, int32_t in_d) {
+    if (!w || !x || !out || out_d <= 0 || in_d <= 0) return;
     uint16_t x_bf16_buf[8192];
     const uint16_t* x_bf16 = NULL;
 #if defined(__AVX512BF16__) && defined(__AVX512F__)
@@ -393,6 +470,7 @@ void es_cpu_bf16_gemv(const uint16_t* w, const float* x, float* out, int32_t out
         return;
     }
     es_pool_ensure();
+    pthread_mutex_lock(&g_pool.dispatch_mu);
     g_pool.job.op = 0;
     g_pool.job.w = w;
     g_pool.job.x = x;
@@ -401,9 +479,11 @@ void es_cpu_bf16_gemv(const uint16_t* w, const float* x, float* out, int32_t out
     g_pool.job.out_d = out_d;
     g_pool.job.in_d = in_d;
     es_pool_dispatch();
+    pthread_mutex_unlock(&g_pool.dispatch_mu);
 }
 
 int32_t es_cpu_bf16_argmax(const uint16_t* w, const float* x, int32_t out_d, int32_t in_d) {
+    if (!w || !x || out_d <= 0 || in_d <= 0) return 0;
     uint16_t x_bf16_buf[8192];
     const uint16_t* x_bf16 = NULL;
 #if defined(__AVX512BF16__) && defined(__AVX512F__)
@@ -415,6 +495,7 @@ int32_t es_cpu_bf16_argmax(const uint16_t* w, const float* x, int32_t out_d, int
     (void)x_bf16_buf;
 #endif
     es_pool_ensure();
+    pthread_mutex_lock(&g_pool.dispatch_mu);
     g_pool.job.op = 1;
     g_pool.job.w = w;
     g_pool.job.x = x;
@@ -426,11 +507,13 @@ int32_t es_cpu_bf16_argmax(const uint16_t* w, const float* x, int32_t out_d, int
     int32_t best_i = g_pool.job.argmax_slots[0].best_idx;
     float best_v = g_pool.job.argmax_slots[0].best_val;
     for (int t = 1; t < g_pool.n_threads; ++t) {
-        if (g_pool.job.argmax_slots[t].best_val > best_v) {
-            best_v = g_pool.job.argmax_slots[t].best_val;
+        float v = g_pool.job.argmax_slots[t].best_val;
+        if (!isnan(v) && v > best_v) {
+            best_v = v;
             best_i = g_pool.job.argmax_slots[t].best_idx;
         }
     }
+    pthread_mutex_unlock(&g_pool.dispatch_mu);
     return best_i;
 }
 

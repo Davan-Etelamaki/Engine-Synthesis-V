@@ -486,13 +486,11 @@ fn apply_env_overrides(mut cfg config.RuntimeConfig, mut opts server.ServerOptio
 	}
 	if v := env_first(['ESV_KV_CODEC', 'EXL3_KV_CODEC']) {
 		low := v.trim_space().to_lower()
-		if low in ['nvfp4', 'fp8', 'fp8_e4m3', 'q8', 'k8v8', 'k8v4', 'k4v4', 'turbo4', 'fp16',
-			'tq3', 'tq4'] {
-			cfg.kv_codec = low
-		} else {
-			eprintln('[engine-synthesis] invalid ESV_KV_CODEC: ${v}')
+		config.validate_startup_kv_codec(low) or {
+			eprintln('[engine-synthesis] invalid ESV_KV_CODEC: ${err}')
 			exit(2)
 		}
+		cfg.kv_codec = low
 	}
 	if v := env_first(['ESV_POWER_MODE', 'EXL3_POWER_MODE']) {
 		low := v.trim_space().to_lower()
@@ -869,6 +867,10 @@ fn parse_cli_int_range(flag string, raw string, min_v int, max_v int) int {
 fn parse_cli_f64_range(flag string, raw string, min_v f64, max_v f64) f64 {
 	f := strconv.atof64(raw.trim_space()) or {
 		eprintln('[engine-synthesis] invalid float for ${flag}: ${raw}')
+		exit(2)
+	}
+	if math.is_nan(f) || math.is_inf(f, 0) {
+		eprintln('[engine-synthesis] ${flag} must be a finite float: ${raw}')
 		exit(2)
 	}
 	if f < min_v || f > max_v {

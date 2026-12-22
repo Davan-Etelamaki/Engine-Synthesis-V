@@ -7,6 +7,7 @@ module scheduler
 import config
 import draft
 import kv
+import math
 
 fn test_single_flight_prefix_hit_abort_timeout_and_cap() {
 	page_size := 4
@@ -333,4 +334,64 @@ fn test_waiter_prefix_attach_transactional_rollback() {
 		sched.reset_radix_cache()
 		assert pt.free_list.len == base_pages, 'waiter rollback leaked pages (mode=${mode}): ${pt.free_list.len}/${base_pages}'
 	}
+}
+
+fn test_sample_params_sanitizes_nan_and_inf() {
+	nan := f32(math.nan())
+	pos_inf := f32(math.inf(1))
+	neg_inf := f32(math.inf(-1))
+
+	n_nan := SampleParams{
+		temperature:  nan
+		top_p:        nan
+		min_p:        nan
+		rep_penalty:  nan
+		freq_penalty: nan
+		pres_penalty: nan
+	}.normalized()
+	assert n_nan.temperature == 0.0
+	assert n_nan.top_p == 1.0
+	assert n_nan.min_p == 0.0
+	assert n_nan.rep_penalty == 1.0
+	assert n_nan.freq_penalty == 0.0
+	assert n_nan.pres_penalty == 0.0
+
+	n_pinf := SampleParams{
+		temperature:  pos_inf
+		top_p:        pos_inf
+		min_p:        pos_inf
+		rep_penalty:  pos_inf
+		freq_penalty: pos_inf
+		pres_penalty: pos_inf
+	}.normalized()
+	assert n_pinf.temperature == 0.0
+	assert n_pinf.top_p == 1.0
+	assert n_pinf.min_p == 0.0
+	assert n_pinf.rep_penalty == 1.0
+	assert n_pinf.freq_penalty == 0.0
+	assert n_pinf.pres_penalty == 0.0
+
+	n_ninf := SampleParams{
+		temperature:  neg_inf
+		rep_penalty:  neg_inf
+		freq_penalty: neg_inf
+		pres_penalty: neg_inf
+	}.normalized()
+	assert n_ninf.temperature == 0.0
+	assert n_ninf.rep_penalty == 1.0
+	assert n_ninf.freq_penalty == 0.0
+	assert n_ninf.pres_penalty == 0.0
+
+	n_ok := SampleParams{
+		temperature:  0.6
+		top_p:        0.9
+		min_p:        0.05
+		rep_penalty:  1.1
+		freq_penalty: 0.2
+		pres_penalty: -0.1
+	}.normalized()
+	assert n_ok.temperature == f32(0.6)
+	assert n_ok.rep_penalty == f32(1.1)
+	assert n_ok.freq_penalty == f32(0.2)
+	assert n_ok.pres_penalty == f32(-0.1)
 }

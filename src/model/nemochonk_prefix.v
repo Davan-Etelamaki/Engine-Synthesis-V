@@ -178,7 +178,7 @@ fn nc_validate_dsa_page_header(m &Qwen4ExpModel, data []u8) !(int, int, int, boo
 	return page_size, n_dsa, mtp_rows, has_pending_mtp_h, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb
 }
 
-pub fn (m &Qwen4ExpModel) nc_gdp_milestone_bytes() u64 {
+fn (m &Qwen4ExpModel) nc_gdp_milestone_bytes() u64 {
 	n_gdp := nc_gdp_layer_count(m)
 	if n_gdp <= 0 || m.nc.gdp_ssm_state.len == 0 || m.nc.gdp_conv_q.len == 0
 		|| m.nc.gdp_conv_k.len == 0 || m.nc.gdp_conv_v.len == 0 {
@@ -257,7 +257,7 @@ fn (m &Qwen4ExpModel) collect_nc_gdp_milestone_transfers(slot int, host_buf void
 	return dsts, srcs, sizes
 }
 
-pub fn (mut m Qwen4ExpModel) snapshot_nc_slot_milestone(slot int, gdn_dst voidptr) !([]i64, int) {
+fn (mut m Qwen4ExpModel) snapshot_nc_slot_milestone(slot int, gdn_dst voidptr) !([]i64, int) {
 	if slot < 0 || slot >= m.nc.max_slots {
 		return error('snapshot_slot_milestone(nemochonk): slot ${slot} out of range 0..${m.nc.max_slots - 1}')
 	}
@@ -282,7 +282,7 @@ pub fn (mut m Qwen4ExpModel) snapshot_nc_slot_milestone(slot int, gdn_dst voidpt
 	return []i64{}, dsa_len
 }
 
-pub fn (mut m Qwen4ExpModel) restore_nc_slot_milestone(slot int, gdn_src voidptr, hist []i64, photon_coarse_len int) ! {
+fn (mut m Qwen4ExpModel) restore_nc_slot_milestone(slot int, gdn_src voidptr, hist []i64, photon_coarse_len int) ! {
 	_ = hist
 	_ = photon_coarse_len
 	if slot < 0 || slot >= m.nc.max_slots {
@@ -322,7 +322,7 @@ pub fn (mut m Qwen4ExpModel) restore_nc_slot_milestone(slot int, gdn_src voidptr
 	}
 }
 
-pub fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, page_size int) ![]u8 {
+fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, page_size int) ![]u8 {
 	if sid < 0 || sid >= m.nc.max_slots || sid >= m.nc.dsa_k_cache.len
 		|| sid >= m.nc.dsa_v_cache.len || sid >= m.nc.dsa_idx_k_cache.len {
 		return error('export_nc_dsa_page_slice: slot ${sid} out of range')
@@ -513,7 +513,7 @@ pub fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, pag
 	return buf
 }
 
-pub fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, data []u8) !(int, bool) {
+fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, data []u8) !(int, bool) {
 	if sid < 0 || sid >= m.nc.max_slots {
 		return error('import_nc_dsa_page_slice: slot ${sid} out of range')
 	}
@@ -731,7 +731,7 @@ pub fn (mut m Qwen4ExpModel) restore_nc_prefix_pages(sid int, page_ids []int, pa
 	}
 }
 
-pub fn (mut m Qwen4ExpModel) export_nc_kv_page_bytes(pid int) ![]u8 {
+fn (mut m Qwen4ExpModel) export_nc_kv_page_bytes(pid int) ![]u8 {
 	if pid < 0 {
 		return error('export_nc_kv_page_bytes: invalid page id ${pid}')
 	}
@@ -741,7 +741,7 @@ pub fn (mut m Qwen4ExpModel) export_nc_kv_page_bytes(pid int) ![]u8 {
 	return payload.clone()
 }
 
-pub fn (mut m Qwen4ExpModel) import_nc_kv_page_bytes(pid int, data []u8) ! {
+fn (mut m Qwen4ExpModel) import_nc_kv_page_bytes(pid int, data []u8) ! {
 	if pid < 0 {
 		return error('import_nc_kv_page_bytes: invalid page id ${pid}')
 	}

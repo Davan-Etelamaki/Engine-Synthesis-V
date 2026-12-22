@@ -6,10 +6,12 @@ import crypto.sha256
 import draft
 import encoding.binary
 import kv
+import math
 import model
 import os
 import scheduler
 import storage
+import strconv
 import strings
 import substrate
 import sync
@@ -381,6 +383,60 @@ pub mut:
 	drain_ch          chan bool                  = chan bool{cap: 1}
 }
 
+fn parse_tenant_quotas_env(raw_tq string) ![]TenantKeyQuota {
+	mut out := []TenantKeyQuota{}
+	for entry in raw_tq.split(',') {
+		trimmed := entry.trim_space()
+		if trimmed.len == 0 {
+			continue
+		}
+		parts := trimmed.split(':')
+		if parts.len < 2 || parts.len > 4 {
+			return error('malformed entry (expected tenant_id:api_key[:max_concurrency[:rps_limit]])')
+		}
+		tenant_id := parts[0].trim_space()
+		api_key := parts[1].trim_space()
+		if tenant_id.len == 0 || api_key.len == 0 {
+			return error('malformed entry (empty tenant_id or api_key)')
+		}
+		mut max_c := 4
+		if parts.len >= 3 {
+			mc_str := parts[2].trim_space()
+			if mc_str.len == 0 {
+				return error('malformed entry (empty max_concurrency)')
+			}
+			mc := strconv.atoi(mc_str) or {
+				return error('malformed entry (invalid max_concurrency "${mc_str}")')
+			}
+			if mc <= 0 {
+				return error('malformed entry (max_concurrency must be > 0)')
+			}
+			max_c = mc
+		}
+		mut rps := 10.0
+		if parts.len >= 4 {
+			rps_str := parts[3].trim_space()
+			if rps_str.len == 0 {
+				return error('malformed entry (empty rps_limit)')
+			}
+			r := strconv.atof64(rps_str) or {
+				return error('malformed entry (invalid rps_limit "${rps_str}")')
+			}
+			if math.is_nan(r) || math.is_inf(r, 0) || r <= 0.0 {
+				return error('malformed entry (rps_limit must be finite and > 0)')
+			}
+			rps = r
+		}
+		out << TenantKeyQuota{
+			tenant_id:       tenant_id
+			api_key:         api_key
+			max_concurrency: max_c
+			rps_limit:       rps
+		}
+	}
+	return out
+}
+
 fn parse_scoped_api_keys_env(raw_sk string) !substrate.ScopedApiKeyStore {
 	mut store := substrate.ScopedApiKeyStore{}
 	for entry in raw_sk.split(',') {
@@ -539,27 +595,11 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	mut cancel_pipe := new_cancel_pipe()
 	mut tenant_quotas := new_multi_key_quota_registry()
 	if raw_tq := os.getenv_opt('ESV_TENANT_QUOTAS') {
-		for entry in raw_tq.split(',') {
-			parts := entry.trim_space().split(':')
-			if parts.len < 2 || parts[0].trim_space().len == 0 || parts[1].trim_space().len == 0 {
-				continue
-			}
-			max_c := if parts.len >= 3 && parts[2].trim_space().int() > 0 {
-				parts[2].trim_space().int()
-			} else {
-				4
-			}
-			rps := if parts.len >= 4 && parts[3].trim_space().f64() > 0.0 {
-				parts[3].trim_space().f64()
-			} else {
-				10.0
-			}
-			tenant_quotas.register_key(TenantKeyQuota{
-				tenant_id:       parts[0].trim_space()
-				api_key:         parts[1].trim_space()
-				max_concurrency: max_c
-				rps_limit:       rps
-			})
+		parsed_tq := parse_tenant_quotas_env(raw_tq) or {
+			panic('[engine-synthesis] invalid ESV_TENANT_QUOTAS: ${err.msg()}')
+		}
+		for q in parsed_tq {
+			tenant_quotas.register_key(q)
 		}
 	}
 	mut scoped_auth := opts.scoped_auth

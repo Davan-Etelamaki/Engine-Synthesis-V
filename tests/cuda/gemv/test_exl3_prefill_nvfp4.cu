@@ -382,7 +382,7 @@ void run_cublaslt_nvfp4_verify(int& fails) {
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [SKIP] cublaslt_nvfp4_verify (requires sm_120+, got sm_%d0)\n", major);
+        std::printf("  [UNSUPPORTED_ARCH] cublaslt_nvfp4_verify (requires sm_120+, got sm_%d0)\n", major);
         return;
     }
 
@@ -553,7 +553,7 @@ void run_prefill_nvfp4_case(int32_t rows, int32_t k_dim, int32_t n_dim, int32_t 
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [SKIP] exl3_prefill_nvfp4_r%d_bpw%d_k%d_n%d (sm_%d0 < sm_120)\n",
+        std::printf("  [UNSUPPORTED_ARCH] exl3_prefill_nvfp4_r%d_bpw%d_k%d_n%d (sm_%d0 < sm_120)\n",
                     rows, bpw, k_dim, n_dim, major);
         return;
     }
@@ -715,7 +715,7 @@ void run_moe_nvfp4_case(int32_t rows, int32_t hidden_dim, int32_t inter_dim, int
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
     if (major < 12) {
-        std::printf("  [SKIP] moe_prefill_nvfp4_r%d_h%d_i%d_e%d_k%d (sm_%d0 < sm_120)\n",
+        std::printf("  [UNSUPPORTED_ARCH] moe_prefill_nvfp4_r%d_h%d_i%d_e%d_k%d (sm_%d0 < sm_120)\n",
                     rows, hidden_dim, inter_dim, num_experts, top_k, major);
         return;
     }

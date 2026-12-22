@@ -303,15 +303,15 @@ static void* ensure_hc_collapse_dots_scratch(size_t need_bytes, cudaStream_t str
 
 GrStaticBufs get_gr_static_bufs() {
     static std::mutex mu;
-    static bool init[16] = {};
+    static std::atomic<bool> init[16] = {};
     static GrStaticBufs cached[16] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
         dev = 0;
     }
-    if (!init[dev]) {
+    if (!init[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(mu);
-        if (!init[dev]) {
+        if (!init[dev].load(std::memory_order_relaxed)) {
             GrStaticBufs b = {};
             GrStaticScratch* s = get_gr_static_scratch();
             if (s != nullptr) {
@@ -323,7 +323,7 @@ GrStaticBufs get_gr_static_bufs() {
                 b.norm_s_i8 = s->norm_s_i8;
                 b.norm_s_sc = s->norm_s_sc;
                 cached[dev] = b;
-                init[dev] = true;
+                init[dev].store(true, std::memory_order_release);
             }
         }
     }
@@ -333,7 +333,7 @@ GrStaticBufs get_gr_static_bufs() {
 static std::mutex g_gr_ws_retired_mu;
 static es_internal::EsRetiredBuf* g_gr_ws_retired[es_internal::kEsMaxDevices] = {};
 
-GrWorkspace& gr_workspace(cudaStream_t stream) {
+GrWorkspace* gr_workspace(cudaStream_t stream) {
     static std::mutex pool_mu;
     static GrWorkspace* pool = new GrWorkspace[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams]();
     int dev = 0;
@@ -346,7 +346,7 @@ GrWorkspace& gr_workspace(cudaStream_t stream) {
     for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
         if (dev_slots[i].valid) {
             if (dev_slots[i].stream == stream) {
-                return dev_slots[i];
+                return &dev_slots[i];
             }
         } else if (free_idx < 0) {
             free_idx = i;
@@ -355,11 +355,9 @@ GrWorkspace& gr_workspace(cudaStream_t stream) {
     if (free_idx >= 0) {
         dev_slots[free_idx].valid = true;
         dev_slots[free_idx].stream = stream;
-        return dev_slots[free_idx];
+        return &dev_slots[free_idx];
     }
-    size_t h = reinterpret_cast<uintptr_t>(stream);
-    h ^= (h >> 16);
-    return dev_slots[h % es_internal::kEsMaxStreams];
+    return nullptr;
 }
 
 bool gr_stream_is_capturing(cudaStream_t stream) {

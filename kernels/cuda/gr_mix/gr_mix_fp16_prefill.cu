@@ -186,8 +186,9 @@ static uint8_t* gr_ensure_lt_ws_locked(cudaStream_t stream, size_t& out_bytes) {
 }
 
 struct GrLtState {
+    std::mutex mu;
     cublasLtHandle_t handles[16] = {};
-    float* act_scales[16] = {};  // [0]=amax_norm, [1]=scale_norm, [2]=amax_t, [3]=scale_t, [4..5]=norm work/cnt, [6..7]=t work/cnt
+    es_internal::EsRetiredBuf* retired_weights = nullptr;
     std::unordered_map<GrLtShapeKey, cublasLtMatmulAlgo_t, GrLtShapeHash> algos;
     std::unordered_map<GrLtPlanKey, GrLtPlan, GrLtPlanHash> plans;
     std::unordered_map<GrFp8WeightKey, GrFp8WeightEntry, GrFp8WeightHash> weight_cache;
@@ -198,22 +199,15 @@ static GrLtState& gr_lt_state() {
     return *st;
 }
 
-static float* gr_ensure_act_scales_locked(GrLtState& lts, int dev, cudaStream_t stream) {
-    if (!lts.act_scales[dev]) {
-        if (gr_stream_is_capturing(stream)) return nullptr;
-        void* p = nullptr;
-        if (cudaMalloc(&p, 256u) == cudaSuccess) {
-            if (cudaMemsetAsync(p, 0, 256u, stream) == cudaSuccess) {
-                lts.act_scales[dev] = reinterpret_cast<float*>(p);
-            } else {
-                cudaGetLastError();
-                cudaFree(p);
-            }
-        }
-    }
+static float* gr_ensure_act_scales(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    float* p = es_internal::es_get_stream_buf_slot<float>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 64u, true, stream);
     size_t ws_bytes = 0;
     (void)gr_ensure_lt_ws_locked(stream, ws_bytes);
-    return lts.act_scales[dev];
+    return p;
 }
 
 // Forward declarations for weight-cache quant kernels
@@ -225,7 +219,7 @@ __global__ __launch_bounds__(256) void gr_quant_f16_to_fp8_vec8_kernel(
     const half* __restrict__ in_f16, uint8_t* __restrict__ out_fp8,
     int64_t n_vec8, const float* __restrict__ amax_in, float* __restrict__ scale_out);
 
-static bool gr_get_or_quant_fp8_weight_locked(
+static bool gr_get_or_quant_fp8_weight(
     int dev,
     const void* w_f16,
     size_t elems,
@@ -235,6 +229,7 @@ static bool gr_get_or_quant_fp8_weight_locked(
 {
     if (!w_f16 || elems == 0 || (elems & 7) != 0) return false;
     GrLtState& lts = gr_lt_state();
+    std::lock_guard<std::mutex> lt_lock(lts.mu);
     GrFp8WeightKey key{dev, w_f16};
     auto it = lts.weight_cache.find(key);
     if (it != lts.weight_cache.end() && it->second.elems == elems &&
@@ -244,12 +239,6 @@ static bool gr_get_or_quant_fp8_weight_locked(
         return true;
     }
     if (gr_stream_is_capturing(stream)) return false;
-    if (it != lts.weight_cache.end()) {
-        cudaStreamSynchronize(stream);
-        if (it->second.w_fp8) cudaFree(it->second.w_fp8);
-        if (it->second.d_scale_buf) cudaFree(it->second.d_scale_buf);
-        lts.weight_cache.erase(it);
-    }
     void* w_ptr = nullptr; void* sc_ptr = nullptr;
     if (cudaMalloc(&w_ptr, gr_align256(elems)) != cudaSuccess) { cudaGetLastError(); return false; }
     if (cudaMalloc(&sc_ptr, 256u) != cudaSuccess) { cudaGetLastError(); cudaFree(w_ptr); return false; }
@@ -276,13 +265,24 @@ static bool gr_get_or_quant_fp8_weight_locked(
         return false;
     }
 
-    lts.weight_cache[key] = GrFp8WeightEntry{w_fp8, sc_buf, elems};
+    if (it != lts.weight_cache.end()) {
+        // Retire replaced cached buffers instead of freeing them after syncing only one stream.
+        if (it->second.w_fp8) {
+            lts.retired_weights = new es_internal::EsRetiredBuf{it->second.w_fp8, lts.retired_weights};
+        }
+        if (it->second.d_scale_buf) {
+            lts.retired_weights = new es_internal::EsRetiredBuf{it->second.d_scale_buf, lts.retired_weights};
+        }
+        it->second = GrFp8WeightEntry{w_fp8, sc_buf, elems};
+    } else {
+        lts.weight_cache.emplace(key, GrFp8WeightEntry{w_fp8, sc_buf, elems});
+    }
     out_w_fp8 = w_fp8;
     out_scale = sc_buf + 1;
     return true;
 }
 
-static bool gr_run_fp8_matmul_locked(
+static bool gr_run_fp8_matmul(
     const uint8_t* w_fp8_nk,
     const uint8_t* x_fp8_rk,
     half* y_f16_rn,
@@ -298,13 +298,15 @@ static bool gr_run_fp8_matmul_locked(
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
 
+    size_t ws_bytes = 0;
+    void* ws_ptr = gr_ensure_lt_ws_locked(stream, ws_bytes);
+
     GrLtState& lts = gr_lt_state();
+    std::lock_guard<std::mutex> lt_lock(lts.mu);
     if (!lts.handles[dev]) {
         if (gr_stream_is_capturing(stream) || api.create(&lts.handles[dev]) != CUBLAS_STATUS_SUCCESS) return false;
     }
     cublasLtHandle_t lt_h = lts.handles[dev];
-    size_t ws_bytes = 0;
-    void* ws_ptr = gr_ensure_lt_ws_locked(stream, ws_bytes);
 
     GrLtPlanKey pkey{dev, m_rows, n_dim, k_dim};
     auto pit = lts.plans.find(pkey);
@@ -576,31 +578,6 @@ __global__ void gr_prefill_act_f16_inplace_vec8_kernel(
 }
 
 
-struct GrPrefillPrenormState {
-    half* buf = nullptr;
-    size_t cap = 0;
-    bool valid = false;
-    bool post_valid = false;
-    const float* streams_f32 = nullptr;
-    const void* hc_norm_w = nullptr;
-    const void* inject_w = nullptr;
-    const float* post_out = nullptr;
-    int32_t rows = 0;
-    int32_t hidden_dim = 0;
-    int32_t hc_mult = 0;
-    float rms_eps = 0.0f;
-    cudaStream_t stream = nullptr;
-};
-
-static GrPrefillPrenormState& gr_prefill_prenorm_state() {
-    static GrPrefillPrenormState* st = new GrPrefillPrenormState[16]();
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
-        dev = 0;
-    }
-    return st[dev];
-}
-
 static half* gr_ensure_prenorm_buf_locked(
     GrPrefillPrenormState& pst, size_t need_bytes, cudaStream_t stream)
 {
@@ -809,9 +786,16 @@ static es_status_t gr_mix_f32_impl(
                 if (m_tile > 2048) m_tile = 2048;
                 int32_t tile_max = (rows < m_tile) ? rows : m_tile;
 
-                GrWorkspace& ws = gr_workspace(cu_stream);
-                GrPrefillPrenormState& pst = gr_prefill_prenorm_state();
+                GrWorkspace* ws_ptr = gr_workspace(cu_stream);
+                if (!ws_ptr) {
+                    return gr_launch_fp16_tc_fallback(
+                        streams_f32, hc_norm_w, down_w, up_w, inject_w, rms_eps,
+                        post_out, mixed_f16, (float*)dots_f32, rmr_buf,
+                        rows, hidden_dim, hc_mult, lowrank, total_m, cu_stream);
+                }
+                GrWorkspace& ws = *ws_ptr;
                 std::lock_guard<std::mutex> lock(ws.mu);
+                GrPrefillPrenormState& pst = ws.prenorm;
                 bool prenorm_hit = use_prenorm && pst.valid && pst.buf != nullptr &&
                                    pst.streams_f32 == streams_f32 &&
                                    pst.hc_norm_w == hc_norm_w &&
@@ -843,17 +827,16 @@ static es_status_t gr_mix_f32_impl(
                 // buffer to FP8 costs 3x memory traffic vs reading it once in FP16 Tensor Cores.
                 const bool use_fp8_down = false;
 
-                GrLtState& lts = gr_lt_state();
-                float* act_scales = (use_fp8_up || use_fp8_down) ? gr_ensure_act_scales_locked(lts, dev, cu_stream) : nullptr;
+                float* act_scales = (use_fp8_up || use_fp8_down) ? gr_ensure_act_scales(cu_stream) : nullptr;
                 const uint8_t* up_w_fp8 = nullptr;
                 const float* up_w_scale = nullptr;
                 const uint8_t* down_w_fp8 = nullptr;
                 const float* down_w_scale = nullptr;
                 bool fp8_up_ready = use_fp8_up && act_scales &&
-                    gr_get_or_quant_fp8_weight_locked(
+                    gr_get_or_quant_fp8_weight(
                         dev, up_w, (size_t)k_hc * (size_t)lowrank, cu_stream, up_w_fp8, up_w_scale);
                 bool fp8_down_ready = use_fp8_down && act_scales &&
-                    gr_get_or_quant_fp8_weight_locked(
+                    gr_get_or_quant_fp8_weight(
                         dev, down_w, (size_t)lowrank * (size_t)k_hc, cu_stream, down_w_fp8, down_w_scale);
 
                 const bool batch_down = prenorm_hit && (rows <= 8192);
@@ -902,7 +885,7 @@ static es_status_t gr_mix_f32_impl(
                             gr_quant_f16_to_fp8_vec8_kernel<<<q_blocks, 256, 0, cu_stream>>>(
                                 norm_in, norm_fp8_buf, n_vec8, act_scales + 0, act_scales + 1);
                             if (cudaGetLastError() == cudaSuccess &&
-                                gr_run_fp8_matmul_locked(
+                                gr_run_fp8_matmul(
                                     down_w_fp8, norm_fp8_buf, t_out_f16,
                                     down_w_scale, act_scales + 1,
                                     m_rows, k_i32, lowrank, cu_stream)) {
@@ -1033,7 +1016,7 @@ static es_status_t gr_mix_f32_impl(
                         } else {
                             bool up_ran = false;
                             if (tile_fp8_up_ok && tile_t_fp8_ready) {
-                                up_ran = gr_run_fp8_matmul_locked(
+                                up_ran = gr_run_fp8_matmul(
                                     up_w_fp8, t_fp8, gate_f16,
                                     up_w_scale, act_scales + 3,
                                     m_cur, lowrank, k_i32, cu_stream);
@@ -1122,8 +1105,13 @@ es_status_t es_gr_apply_and_norm_prefill_f32(
     if (rows <= 0) return ES_OK;
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
-    GrWorkspace& ws = gr_workspace(cu_stream);
-    GrPrefillPrenormState& pst = gr_prefill_prenorm_state();
+    GrWorkspace* ws_ptr = gr_workspace(cu_stream);
+    if (!ws_ptr) {
+        return es_gr_apply_f32(
+            streams_f32, sublayer_out_f16, prev_post_f32, rows, hidden_dim, hc_mult, stream);
+    }
+    GrWorkspace& ws = *ws_ptr;
+    GrPrefillPrenormState& pst = ws.prenorm;
     if (rows < 16 || gr_stream_is_capturing(cu_stream)) {
         std::lock_guard<std::mutex> lock(ws.mu);
         pst.valid = false;
@@ -1210,8 +1198,13 @@ es_status_t es_gr_apply_and_norm_inject_prefill_f32(
     }
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
-    GrWorkspace& ws = gr_workspace(cu_stream);
-    GrPrefillPrenormState& pst = gr_prefill_prenorm_state();
+    GrWorkspace* ws_ptr = gr_workspace(cu_stream);
+    if (!ws_ptr) {
+        return es_gr_apply_f32(
+            streams_f32, sublayer_out_f16, prev_post_f32, rows, hidden_dim, hc_mult, stream);
+    }
+    GrWorkspace& ws = *ws_ptr;
+    GrPrefillPrenormState& pst = ws.prenorm;
     if (rows < 16 || gr_stream_is_capturing(cu_stream)) {
         std::lock_guard<std::mutex> lock(ws.mu);
         pst.valid = false;

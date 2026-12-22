@@ -557,9 +557,7 @@ fn test_nemochonk_act_router_layernorm_gpu() {
 }
 
 fn test_nemochonk_embed_lookup_int8_w32_f16_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	rows := 4
 	hidden_dim := 128
 	vocab_size := 64
@@ -636,9 +634,7 @@ fn test_nemochonk_embed_lookup_int8_w32_f16_gpu() {
 }
 
 fn test_nemochonk_gemv_int8_w32_f16_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	rows := 3
 	k_dim := 128
 	n_dim := 19
@@ -724,9 +720,7 @@ fn test_nemochonk_gemv_int8_w32_f16_gpu() {
 }
 
 fn test_nemochonk_exl3_half_bpw_3p5_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	rows := 2
 	k_dim := 128
 	n_dim := 128
@@ -850,9 +844,7 @@ fn test_nemochonk_exl3_half_bpw_3p5_gpu() {
 }
 
 fn test_nemochonk_exl3_mul24_wmma_gpu() {
-	$if !cuda ? {
-		return
-	}
+	assert is_cuda_enabled() && device_count() > 0, 'CUDA GPU required for *_gpu_test.v'
 	for rows in [1, 6] {
 		k_dim := 128
 		n_dim := 128

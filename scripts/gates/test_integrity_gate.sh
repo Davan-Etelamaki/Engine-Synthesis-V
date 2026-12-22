@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # test_integrity_gate.sh - Enforce Rule 49 anti-weak-test and gate-integrity invariants:
-#   1. Zero silent early-return skips (if ![pkg.]is_cuda_enabled() ... return) in *_gpu_test.v / *_gpu_integration_test.v
-#   2. Zero "numerical parity" docblocks in *_gpu_test.v without device_to_host readback
+#   1. Zero silent early-return skips (if ![pkg.]is_cuda_enabled() ... return, $if !cuda ? { return }) in *_gpu_test.v / *_gpu_integration_test.v, and zero [SKIP] in tests/cuda/**/*.cu
+#   2. Zero "numerical parity" docblocks in *_gpu_test.v without non-comment device_to_host readback
 #   3. Zero GCOV_EXCL / LCOV_EXCL coverage exclusions in src/ and kernels/
 #   4. Zero `git status ... || true` or `awk ... || true` error-swallowing in scripts/gates/*.sh and scripts/check_*.sh
 #   5. Zero hardcoded dimension fallbacks in non-test src/model/qwen4_mtp*.v
@@ -29,61 +29,108 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 scan_silent_gpu_skips() {
   local root="$1"
   local src_dir="${root}/src"
-  if [[ ! -d "${src_dir}" ]]; then
-    return 0
-  fi
-  local files=()
-  local f=""
-  while IFS= read -r f; do
-    files+=("${f}")
-  done < <(find "${src_dir}" -type f \( -name '*_gpu_test.v' -o -name '*_gpu_integration_test.v' \) | sort)
-  if [[ ${#files[@]} -eq 0 ]]; then
-    return 0
-  fi
-  awk '
-    function check_block(   i) {
-      if (in_guard && saw_return) {
-        printf "%s:%d: %s\n", guard_file, guard_line, guard_text
-      }
-      in_guard = 0
-      saw_return = 0
-      brace_depth = 0
-      guard_file = ""
-      guard_line = 0
-      guard_text = ""
-    }
-    FNR == 1 {
-      check_block()
-    }
-    {
-      line = $0
-      if (!in_guard) {
-        if (line ~ /^[[:space:]]*if[[:space:]]+!([a-zA-Z_][a-zA-Z0-9_]*\.)?is_cuda_enabled\(\)/) {
-          in_guard = 1
+  if [[ -d "${src_dir}" ]]; then
+    local files=()
+    local f=""
+    while IFS= read -r f; do
+      files+=("${f}")
+    done < <(find "${src_dir}" -type f \( -name '*_gpu_test.v' -o -name '*_gpu_integration_test.v' \) | sort)
+    if [[ ${#files[@]} -gt 0 ]]; then
+      awk '
+        function check_block() {
+          if (in_guard && saw_return) {
+            printf "%s:%d: %s\n", guard_file, guard_line, guard_text
+          }
+          in_guard = 0
           saw_return = 0
           brace_depth = 0
-          guard_file = FILENAME
-          guard_line = FNR
-          guard_text = line
-          sub(/^[[:space:]]+/, "", guard_text)
+          guard_file = ""
+          guard_line = 0
+          guard_text = ""
         }
-      }
-      if (in_guard) {
-        opens = gsub(/\{/, "{", line)
-        closes = gsub(/\}/, "}", line)
-        brace_depth += opens - closes
-        if (line ~ /(^|[^a-zA-Z0-9_])return([^a-zA-Z0-9_]|$)/) {
-          saw_return = 1
-        }
-        if (brace_depth <= 0 && (closes > 0 || FNR > guard_line)) {
+        FNR == 1 {
           check_block()
         }
-      }
-    }
-    END {
-      check_block()
-    }
-  ' "${files[@]}"
+        {
+          line = $0
+          if (!in_guard) {
+            if (line ~ /^[[:space:]]*if[[:space:]]+!([a-zA-Z_][a-zA-Z0-9_]*\.)?is_cuda_enabled\(\)/ ||
+                line ~ /^[[:space:]]*\$if[[:space:]]+!cuda[[:space:]]*\?/) {
+              in_guard = 1
+              saw_return = 0
+              brace_depth = 0
+              guard_file = FILENAME
+              guard_line = FNR
+              guard_text = line
+              sub(/^[[:space:]]+/, "", guard_text)
+            }
+          }
+          if (in_guard) {
+            opens = gsub(/\{/, "{", line)
+            closes = gsub(/\}/, "}", line)
+            brace_depth += opens - closes
+            if (line ~ /(^|[^a-zA-Z0-9_])return([^a-zA-Z0-9_]|$)/) {
+              saw_return = 1
+            }
+            if (brace_depth <= 0 && (closes > 0 || FNR > guard_line)) {
+              check_block()
+            }
+          }
+        }
+        END {
+          check_block()
+        }
+      ' "${files[@]}"
+    fi
+  fi
+
+  local cu_dir="${root}/tests/cuda"
+  if [[ -d "${cu_dir}" ]]; then
+    local cu_files=()
+    local cf=""
+    while IFS= read -r cf; do
+      cu_files+=("${cf}")
+    done < <(find "${cu_dir}" -type f -name '*.cu' | sort)
+    if [[ ${#cu_files[@]} -gt 0 ]]; then
+      awk '
+        BEGIN { in_blk = 0 }
+        FNR == 1 { in_blk = 0 }
+        {
+          line = $0
+          out = ""
+          while (length(line) > 0) {
+            if (in_blk) {
+              idx = index(line, "*/")
+              if (idx == 0) { line = ""; break }
+              line = substr(line, idx + 2)
+              in_blk = 0
+            } else {
+              idx_blk = index(line, "/*")
+              idx_sl  = index(line, "//")
+              if (idx_sl > 0 && (idx_blk == 0 || idx_sl < idx_blk)) {
+                out = out substr(line, 1, idx_sl - 1)
+                line = ""
+                break
+              } else if (idx_blk > 0) {
+                out = out substr(line, 1, idx_blk - 1)
+                line = substr(line, idx_blk + 2)
+                in_blk = 1
+              } else {
+                out = out line
+                line = ""
+                break
+              }
+            }
+          }
+          if (out ~ /\[SKIP\]/) {
+            txt = $0
+            sub(/^[[:space:]]+/, "", txt)
+            printf "%s:%d: %s\n", FILENAME, FNR, txt
+          }
+        }
+      ' "${cu_files[@]}"
+    fi
+  fi
 }
 
 scan_parity_docblock_no_d2h() {
@@ -109,15 +156,46 @@ scan_parity_docblock_no_d2h() {
     fi
     if [[ ${has_claim} -eq 1 ]]; then
       rc=0
-      grep -q 'device_to_host' "${f}" || rc=$?
+      awk '
+        BEGIN { in_blk = 0; found = 0 }
+        {
+          line = $0
+          out = ""
+          n = length(line)
+          i = 1
+          while (i <= n) {
+            c = substr(line, i, 1)
+            c2 = (i < n) ? substr(line, i, 2) : ""
+            if (in_blk) {
+              if (c2 == "*/") { in_blk = 0; i += 2; continue }
+              i++; continue
+            }
+            if (c2 == "//") {
+              break
+            }
+            if (c2 == "/*") {
+              in_blk = 1; i += 2; continue
+            }
+            out = out c
+            i++
+          }
+          if (out ~ /device_to_host/) {
+            found = 1
+            exit 0
+          }
+        }
+        END {
+          if (!found) exit 1
+        }
+      ' "${f}" || rc=$?
       if [[ ${rc} -eq 0 ]]; then
         has_d2h=1
       elif [[ ${rc} -ge 2 ]]; then
-        echo "[test_integrity_gate] grep error rc=${rc} on ${f}" >&2
+        echo "[test_integrity_gate] awk error rc=${rc} on ${f}" >&2
         return 2
       fi
       if [[ ${has_d2h} -eq 0 ]]; then
-        printf "%s:1: top-10-line docblock claims numerical parity without device_to_host readback\n" "${f}"
+        printf "%s:1: top-10-line docblock claims numerical parity without non-comment device_to_host readback\n" "${f}"
       fi
     fi
   done < <(find "${src_dir}" -type f -name '*_gpu_test.v' | sort)
@@ -467,8 +545,8 @@ run_self_test() {
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/test_integrity_gate.XXXXXX")"
   local pos="${TMP_DIR}/pos"
   local neg="${TMP_DIR}/neg"
-  mkdir -p "${pos}/src/cuda" "${pos}/src/model" "${pos}/src/diffusion" "${pos}/kernels/cuda" "${pos}/scripts/gates" "${pos}/scripts/e2e"
-  mkdir -p "${neg}/src/cuda" "${neg}/src/model" "${neg}/src/diffusion" "${neg}/kernels/cuda" "${neg}/scripts/gates" "${neg}/scripts/e2e"
+  mkdir -p "${pos}/src/cuda" "${pos}/src/model" "${pos}/src/diffusion" "${pos}/kernels/cuda" "${pos}/tests/cuda/ops" "${pos}/scripts/gates" "${pos}/scripts/e2e"
+  mkdir -p "${neg}/src/cuda" "${neg}/src/model" "${neg}/src/diffusion" "${neg}/kernels/cuda" "${neg}/tests/cuda/ops" "${neg}/scripts/gates" "${neg}/scripts/e2e"
 
   cat > "${pos}/src/cuda/ok_gpu_test.v" <<'EOF'
 // Test: verifies numerical parity with non-zero inputs and D2H readback.
@@ -484,8 +562,16 @@ EOF
 module cuda
 
 fn test_int_ok() {
+	$if !cuda ? {
+		assert false, 'cuda required'
+	}
 	assert cuda.is_cuda_enabled() && cuda.device_count() > 0
 }
+EOF
+  cat > "${pos}/tests/cuda/ops/ok_test.cu" <<'EOF'
+// [SKIP] only in comment must not trigger
+/* [SKIP] block comment must not trigger */
+int test_ok_cu() { return 0; }
 EOF
   cat > "${pos}/kernels/cuda/ok.cu" <<'EOF'
 int ok_kernel() { return 0; }
@@ -574,11 +660,38 @@ fn test_skip_int() {
 	if !cuda.is_cuda_enabled() { return }
 }
 EOF
+  cat > "${neg}/src/cuda/bad_comptime_skip_gpu_test.v" <<'EOF'
+// Test: comptime !cuda silent return sabotage fixture.
+module cuda
+
+fn test_comptime_skip() {
+	$if !cuda ? {
+		return
+	}
+}
+EOF
+  cat > "${neg}/tests/cuda/ops/bad_skip.cu" <<'EOF'
+#include <cstdio>
+int test_bad_cu() {
+    std::printf("  [SKIP] unsupported arch\n");
+    return 0;
+}
+EOF
   cat > "${neg}/src/cuda/bad_parity_gpu_test.v" <<'EOF'
 // Test: verifies numerical parity without readback.
 module cuda
 
 fn test_fake_parity() {
+	assert true
+}
+EOF
+  cat > "${neg}/src/cuda/bad_parity_comment_gpu_test.v" <<'EOF'
+// Test: verifies numerical parity with comment-only D2H mention.
+module cuda
+
+fn test_fake_parity_comment() {
+	// device_to_host(mut out, d_out, 4)
+	/* device_to_host(mut out, d_out, 4) */
 	assert true
 }
 EOF
@@ -641,8 +754,8 @@ EOF
   local neg1=""
   neg1="$(scan_silent_gpu_skips "${neg}")"
   expect_nonempty "neg_check1_silent_gpu_skips" "${neg1}"
-  if [[ "$(printf "%s\n" "${neg1}" | awk 'END{print NR}')" -ne 2 ]]; then
-    echo "[self-test] FAIL neg_check1_silent_gpu_skips: expected 2 hits, got:" >&2
+  if [[ "$(printf "%s\n" "${neg1}" | awk 'END{print NR}')" -ne 4 ]]; then
+    echo "[self-test] FAIL neg_check1_silent_gpu_skips: expected 4 hits, got:" >&2
     printf "%s\n" "${neg1}" >&2
     return 1
   fi
@@ -650,6 +763,11 @@ EOF
   local neg2=""
   neg2="$(scan_parity_docblock_no_d2h "${neg}")"
   expect_nonempty "neg_check2_parity_no_d2h" "${neg2}"
+  if [[ "$(printf "%s\n" "${neg2}" | awk 'END{print NR}')" -ne 2 ]]; then
+    echo "[self-test] FAIL neg_check2_parity_no_d2h: expected 2 hits, got:" >&2
+    printf "%s\n" "${neg2}" >&2
+    return 1
+  fi
 
   local neg3=""
   neg3="$(scan_coverage_exclusions "${neg}")"

@@ -932,7 +932,7 @@ run_scorecard() {
     local work_dir
     work_dir="$(mktemp -d)"
     COMPLIANCE_TMP_PATHS+=("${work_dir}")
-    # Run gpu_contracts_gate, all 10 sibling gates, and scorecard scan in parallel.
+    # Run gpu_contracts_gate, all 11 sibling gates, and scorecard scan in parallel.
     echo "coverage_gate: execution-backed verification runs via scripts/check_full_coverage_gate.sh in Makefile build:"
     local gate_script="${target_repo}/scripts/check_gpu_contracts.sh"
     (
@@ -959,6 +959,7 @@ run_scorecard() {
     local pid_gate=$!
     local sib_specs=(
         "sib1:zero_unwired_gate:scripts/check_zero_unwired.sh"
+        "sib2:symbol_coverage_gate:scripts/check_symbol_coverage.sh"
         "sib3:no_monoliths_gate:scripts/check_no_monoliths.sh"
         "sib4:public_hygiene_gate:scripts/check_public_hygiene.sh"
         "sib5:diffusion_parity_gate:scripts/gates/diffusion_parity_gates.sh"

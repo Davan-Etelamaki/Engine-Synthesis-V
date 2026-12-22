@@ -605,7 +605,7 @@ void proof_gemv_exl3_had_laws(int32_t bpw, const TestArgs& args, int& fails) {
 void proof_gemv_exl3_nvfp4_prefill_blackwell(const TestArgs& args, int& fails) {
     const int major = get_sm_major();
     if (major < 12) {
-        std::printf("[SKIP] %-42s (sm_%d0 < sm_120 Blackwell FP4 TC)\n",
+        std::printf("[UNSUPPORTED_ARCH] %-42s (sm_%d0 < sm_120 Blackwell FP4 TC)\n",
                     "gemv_exl3_nvfp4_prefill_zero_homog_r64", major);
         return;
     }
@@ -649,31 +649,29 @@ void proof_gemv_exl3_nvfp4_prefill_blackwell(const TestArgs& args, int& fails) {
     CUDA_CHECK(cudaMemcpy(d_x, h_zero.data(), h_zero.size() * sizeof(half), cudaMemcpyHostToDevice));
     poison_f16(d_out, f0.size());
     es_status_t st = es_gemv_exl3_had(d_x, d_tr, d_suh, d_svh, d_work, d_out, rows, k_dim, n_dim, bpw, 0, nullptr);
-    if (st == ES_ERR_UNSUPPORTED) {
-        std::printf("[SKIP] %-42s (ES_ERR_UNSUPPORTED)\n", "gemv_exl3_nvfp4_prefill_zero_homog_r64");
-    } else {
-        ES_CHECK(st);
-        CUDA_CHECK(cudaMemcpy(f0.data(), d_out, f0.size() * sizeof(half), cudaMemcpyDeviceToHost));
-        float zerr = max_abs_f16(f0);
+    ES_CHECK(st);
+    CUDA_CHECK(cudaMemcpy(f0.data(), d_out, f0.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    float zerr = max_abs_f16(f0);
 
-        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
+    ES_CHECK(es_gemv_exl3_had(d_x, d_tr, d_suh, d_svh, d_work, d_out, rows, k_dim, n_dim, bpw, 0, nullptr));
+    CUDA_CHECK(cudaMemcpy(fx.data(), d_out, fx.size() * sizeof(half), cudaMemcpyDeviceToHost));
+
+    CUDA_CHECK(cudaMemcpy(d_x, h_2x.data(), h_2x.size() * sizeof(half), cudaMemcpyHostToDevice));
+    CudaTimer timer;
+    float us = timer.measure_us([&]() {
         ES_CHECK(es_gemv_exl3_had(d_x, d_tr, d_suh, d_svh, d_work, d_out, rows, k_dim, n_dim, bpw, 0, nullptr));
-        CUDA_CHECK(cudaMemcpy(fx.data(), d_out, fx.size() * sizeof(half), cudaMemcpyDeviceToHost));
+    }, args.warmup, args.iters);
+    CUDA_CHECK(cudaMemcpy(f2x.data(), d_out, f2x.size() * sizeof(half), cudaMemcpyDeviceToHost));
 
-        CUDA_CHECK(cudaMemcpy(d_x, h_2x.data(), h_2x.size() * sizeof(half), cudaMemcpyHostToDevice));
-        CudaTimer timer;
-        float us = timer.measure_us([&]() {
-            ES_CHECK(es_gemv_exl3_had(d_x, d_tr, d_suh, d_svh, d_work, d_out, rows, k_dim, n_dim, bpw, 0, nullptr));
-        }, args.warmup, args.iters);
-        CUDA_CHECK(cudaMemcpy(f2x.data(), d_out, f2x.size() * sizeof(half), cudaMemcpyDeviceToHost));
-
-        std::vector<float> ref(f2x.size());
-        for (size_t i = 0; i < ref.size(); ++i) ref[i] = scale_a * f16_to_f32(fx[i]);
-        ErrStats e = compute_err_f16(f2x.data(), ref.data(), ref.size());
-        bool pass = (zerr == 0.0f) && !has_nan_or_inf_f16(f2x) && (e.rel_l2 < 2e-2f);
-        report_case("gemv_exl3_nvfp4_prefill_zero_homog_r64", pass,
-                    std::max(zerr, e.max_abs), e.rel_l2, us, 0.0, 0.0, fails);
+    std::vector<float> ref(f2x.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ref[i] = scale_a * f16_to_f32(fx[i]);
     }
+    ErrStats e = compute_err_f16(f2x.data(), ref.data(), ref.size());
+    bool pass = (zerr == 0.0f) && !has_nan_or_inf_f16(f2x) && (e.rel_l2 < 2e-2f);
+    report_case("gemv_exl3_nvfp4_prefill_zero_homog_r64", pass,
+                std::max(zerr, e.max_abs), e.rel_l2, us, 0.0, 0.0, fails);
 
     CUDA_CHECK(cudaFree(d_tr));
     CUDA_CHECK(cudaFree(d_suh));

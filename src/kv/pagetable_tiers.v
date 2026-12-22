@@ -713,6 +713,7 @@ pub fn (mut pt PageTable) enforce_os_ram_floor(avail_os_ram_bytes u64, floor_byt
 	}
 	mut deficit := floor_bytes - avail_os_ram_bytes
 	mut evicted := 0
+	mut failed_demotes := map[u64]bool{}
 	for deficit > 0 && pt.ram_pages.len > 0 {
 		mut best_k := u64(0)
 		mut best_val := f64(1e300)
@@ -720,6 +721,9 @@ pub fn (mut pt PageTable) enforce_os_ram_floor(avail_os_ram_bytes u64, floor_byt
 		mut found := false
 		for pass := 0; pass < 2; pass++ {
 			for k, rp in pt.ram_pages {
+				if k in failed_demotes {
+					continue
+				}
 				if pass == 0 && rp.was_sink {
 					continue
 				}
@@ -745,11 +749,10 @@ pub fn (mut pt PageTable) enforce_os_ram_floor(avail_os_ram_bytes u64, floor_byt
 		sz := u64(if rp.byte_len > 0 { rp.byte_len } else { rp.data.len })
 		if pt.disk_tier != unsafe { nil } {
 			pt.demote_ram_to_disk(best_k) or {
-				pt.ram_delete_page(best_k)
-				pt.host_kv_pool.remove_page(best_k, 0)
-				u64(0)
+				eprintln('[pagetable] enforce_os_ram_floor: demote_ram_to_disk failed for page ${best_k}: ${err}; retaining in RAM')
+				failed_demotes[best_k] = true
+				continue
 			}
-			pt.ram_delete_page(best_k)
 		} else {
 			pt.ram_delete_page(best_k)
 			pt.host_kv_pool.remove_page(best_k, 0)

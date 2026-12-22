@@ -269,3 +269,36 @@ fn test_tekken_live_differential_against_python_reference() {
 	assert bpe.decode(doc_ids) == doc
 	eprintln('Tekken live bench: load=${load_ms}ms doc_bytes=${doc.len} tokens=${doc_ids.len} encode_readonly=${enc_ms}ms')
 }
+
+fn test_parse_tekken_json_bounds_and_duplicate_ranks() {
+	// Positive control: minimal valid tekken JSON loads cleanly.
+	_ = parse_tekken_json('{"config":{"default_num_special_tokens":16},"special_tokens":[{"rank":1,"token_str":"<s>"}],"vocab":[{"rank":0,"token_bytes":"YQ=="}]}') or {
+		panic('expected valid tekken JSON to parse: ${err}')
+	}
+
+	bad_cases := [
+		['zero_special', '{"config":{"default_num_special_tokens":0},"vocab":[{"rank":0,"token_bytes":"YQ=="}]}',
+			'invalid default_num_special_tokens 0'],
+		['neg_special', '{"config":{"default_num_special_tokens":-5},"vocab":[{"rank":0,"token_bytes":"YQ=="}]}',
+			'invalid default_num_special_tokens -5'],
+		['huge_special', '{"config":{"default_num_special_tokens":1000001},"vocab":[{"rank":0,"token_bytes":"YQ=="}]}',
+			'invalid default_num_special_tokens 1000001'],
+		['oob_sp_rank', '{"config":{"default_num_special_tokens":8},"special_tokens":[{"rank":8,"token_str":"<x>"}],"vocab":[{"rank":0,"token_bytes":"YQ=="}]}',
+			'special_token rank 8 out of bounds'],
+		['dup_sp_rank', '{"config":{"default_num_special_tokens":8},"special_tokens":[{"rank":2,"token_str":"<a>"},{"rank":2,"token_str":"<b>"}],"vocab":[{"rank":0,"token_bytes":"YQ=="}]}',
+			'duplicate special_token rank 2'],
+		['id_overflow_max', '{"config":{"default_num_special_tokens":1000000},"vocab":[{"rank":1,"token_bytes":"YQ=="}]}',
+			'exceeds max_tokenizer_id'],
+		['dup_vocab_rank', '{"config":{"default_num_special_tokens":8},"vocab":[{"rank":0,"token_bytes":"YQ=="},{"rank":0,"token_bytes":"Yg=="}]}',
+			'duplicate vocab rank 0'],
+	]
+	for c in bad_cases {
+		mut got_err := ''
+		if _ := parse_tekken_json(c[1]) {
+			assert false, 'expected parse_tekken_json(${c[0]}) to fail'
+		} else {
+			got_err = err.msg()
+		}
+		assert got_err.contains(c[2]), '${c[0]}: expected "${c[2]}", got "${got_err}"'
+	}
+}

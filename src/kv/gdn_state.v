@@ -484,20 +484,22 @@ pub mut:
 	last_evicted_ckpt int               = -1
 	disk_tier         &storage.DiskTier = unsafe { nil }
 	disk_ckpts        map[int]bool
+	disk_ckpt_hashes  map[int]u64
 }
 
 pub fn new_gdn_milestone_cache(capacity int) GdnMilestoneCache {
 	cap := if capacity > 0 { capacity } else { 64 }
 	return GdnMilestoneCache{
-		capacity:       cap
-		ring:           []GdnMilestone{len: cap}
-		id_to_slot:     map[int]int{}
-		next_write:     0
-		next_ckpt_id:   1
-		slab_max_slots: 16
-		slabs:          []&GdnMilestoneSlab{}
-		slab_id_to_idx: map[int]int{}
-		disk_ckpts:     map[int]bool{}
+		capacity:         cap
+		ring:             []GdnMilestone{len: cap}
+		id_to_slot:       map[int]int{}
+		next_write:       0
+		next_ckpt_id:     1
+		slab_max_slots:   16
+		slabs:            []&GdnMilestoneSlab{}
+		slab_id_to_idx:   map[int]int{}
+		disk_ckpts:       map[int]bool{}
+		disk_ckpt_hashes: map[int]u64{}
 	}
 }
 
@@ -638,6 +640,7 @@ fn (mut c GdnMilestoneCache) spill_slab_to_disk(s &GdnMilestoneSlab) ! {
 		if !dt.has_page(hkey) {
 			dt.put_page(hkey, buf)!
 		}
+		c.disk_ckpt_hashes[s.id] = s.chained_hash
 	}
 }
 
@@ -858,19 +861,32 @@ pub fn (mut c GdnMilestoneCache) get_slot_pinned(ckpt_id int) ?&GdnMilestoneSlab
 }
 
 pub fn (mut c GdnMilestoneCache) evict_slot(ckpt_id int) {
+	mut chained_hash := c.disk_ckpt_hashes[ckpt_id] or { u64(0) }
+	c.disk_ckpt_hashes.delete(ckpt_id)
 	c.disk_ckpts.delete(ckpt_id)
 	_ = c.evict(ckpt_id)
-	idx := c.slab_id_to_idx[ckpt_id] or { return }
-	c.slab_id_to_idx.delete(ckpt_id)
-	if idx >= 0 && idx < c.slabs.len && c.slabs[idx].id == ckpt_id {
-		mut slab := c.slabs[idx]
-		slab.in_use = false
-		slab.pin_count = 0
-		slab.id = -1
-		slab.seq_len = 0
-		slab.slot_id_hist = []i64{}
-		slab.photon_coarse_len = 0
-		slab.chained_hash = 0
+	if idx := c.slab_id_to_idx[ckpt_id] {
+		c.slab_id_to_idx.delete(ckpt_id)
+		if idx >= 0 && idx < c.slabs.len && c.slabs[idx].id == ckpt_id {
+			mut slab := c.slabs[idx]
+			if slab.chained_hash != 0 {
+				chained_hash = slab.chained_hash
+			}
+			slab.in_use = false
+			slab.pin_count = 0
+			slab.id = -1
+			slab.seq_len = 0
+			slab.slot_id_hist = []i64{}
+			slab.photon_coarse_len = 0
+			slab.chained_hash = 0
+		}
+	}
+	if c.disk_tier != unsafe { nil } {
+		mut dt := unsafe { c.disk_tier }
+		_ = dt.delete_page(gdn_ckpt_disk_key(ckpt_id))
+		if chained_hash != 0 {
+			_ = dt.delete_page(gdn_hash_disk_key(chained_hash))
+		}
 	}
 }
 
@@ -975,7 +991,9 @@ pub fn (c &GdnMilestoneCache) contains(ckpt_id int) bool {
 		}
 	}
 	if ckpt_id in c.disk_ckpts && c.disk_tier != unsafe { nil } {
-		return true
+		if c.disk_tier.has_page(gdn_ckpt_disk_key(ckpt_id)) {
+			return true
+		}
 	}
 	slot := c.id_to_slot[ckpt_id] or { return false }
 	return slot >= 0 && slot < c.ring.len && c.ring[slot].valid
