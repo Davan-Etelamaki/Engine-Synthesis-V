@@ -591,7 +591,12 @@ pub fn offer_reply_prefix_to_radix_multimodal(mut sched scheduler.Scheduler, mut
 	if n_pages <= 0 {
 		return 0
 	}
-	_ = gdn_slot
+	if cap_fn := sched.on_capture_prefix_pages {
+		if gdn_slot < 0 {
+			return 0
+		}
+		cap_fn(gdn_slot, page_ids[..n_pages], ps) or { return 0 }
+	}
 	_, newly_inserted := sched.radix_tree.insert_prefix_with_state_tracked(radix_tokens[..n_pages * ps],
 		page_ids[..n_pages], ps, -1, 0)
 	if newly_inserted.len > 0 {

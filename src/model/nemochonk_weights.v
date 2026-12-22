@@ -192,6 +192,7 @@ pub mut:
 	dsa_kv_cap                     int
 	dsa_slot_caps                  []int
 	dsa_kv_lens                    []int
+	dsa_page_cache                 map[int][]u8
 	mtp_dsa_k_cache                []voidptr
 	mtp_dsa_v_cache                []voidptr
 	mtp_dsa_idx_k_cache            []voidptr

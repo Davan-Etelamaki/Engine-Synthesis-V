@@ -193,6 +193,9 @@ fn (mut pt PageTable) reset_page_to_free(pid int) {
 	pt.pages[pid].data = []u8{}
 	pt.page_bounds.delete(pid)
 	pt.provenance.invalidate_page(pid)
+	if pt.on_free_page != unsafe { nil } {
+		pt.on_free_page(pid)
+	}
 	pt.free_list << pid
 	if pt.vmm_pool.active_slabs > 0 {
 		used_pages := pt.vram_used_count()

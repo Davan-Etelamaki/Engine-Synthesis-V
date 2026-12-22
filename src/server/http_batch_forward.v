@@ -71,8 +71,10 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			if can_coalesce_prefill {
 				for i, inp in inputs {
 					st := input_states[i]
-					if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0 {
-						return error('nemochonk cannot resume paged prefix_synced_len=${inp.prefill_synced_len} without milestone restore')
+					if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0
+						&& (inp.gdn_slot < 0 || inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
+							|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
+						return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
 					}
 					mut kv_synced := if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
 						inp.prefill_synced_len
@@ -114,8 +116,10 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 				for b := 0; b < bsz_p; b++ {
 					inp := inputs[b]
 					kv_synced := pre_synced[b]
-					if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0 {
-						return error('nemochonk cannot resume paged prefix_synced_len=${inp.prefill_synced_len} without milestone restore')
+					if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0
+						&& (inp.gdn_slot < 0 || inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
+							|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
+						return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
 					}
 					if input_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
 						mdl.reset_mtp_kv(inp.gdn_slot)
@@ -162,8 +166,10 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 		}
 		for i, inp in inputs {
 			st := input_states[i]
-			if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0 {
-				return error('nemochonk cannot resume paged prefix_synced_len=${inp.prefill_synced_len} without milestone restore')
+			if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0
+				&& (inp.gdn_slot < 0 || inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
+					|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
+				return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
 			}
 			mut kv_synced := if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
 				inp.prefill_synced_len
@@ -342,8 +348,10 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			orig_i := elig_orig_idx[b]
 			inp := inputs[orig_i]
 			kv_synced := elig_synced[b]
-			if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0 {
-				return error('nemochonk cannot resume paged prefix_synced_len=${inp.prefill_synced_len} without milestone restore')
+			if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0
+				&& (inp.gdn_slot < 0 || inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
+					|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
+				return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
 			}
 			if elig_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
 				mdl.reset_mtp_kv(inp.gdn_slot)
@@ -577,8 +585,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			st.decoded_tokens += accepted_b + 1
 			st.kv_synced_len = inp.prefix.len + accepted_b
 			if stop_hit {
-				if finalize_decoded_stream_kv_policy(mut st, 'stop')
-					&& mdl.active_arch.family != .nemochonk {
+				if finalize_decoded_stream_kv_policy(mut st, 'stop') {
 					mut reply_full_b := []u32{cap: inp.prefix.len + accepted_b + 1}
 					reply_full_b << inp.prefix
 					for k := 0; k < accepted_b; k++ {

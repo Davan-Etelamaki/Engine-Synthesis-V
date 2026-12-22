@@ -354,6 +354,13 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 													}
 												}
 												if restored {
+													if rest_pg_fn := s.on_restore_prefix_pages {
+														rest_pg_fn(gdn_slot, attach_pids, ps) or {
+															restored = false
+														}
+													}
+												}
+												if restored {
 													page_ids = attach_pids.clone()
 													initial_seq = skip_toks
 													s.radix_prefix_hits++
@@ -508,6 +515,13 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 											rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
 												slab.photon_coarse_len) or {
 												restored = false
+											}
+										}
+										if restored {
+											if rest_pg_fn := s.on_restore_prefix_pages {
+												rest_pg_fn(gdn_slot, prefix_pids, ps) or {
+													restored = false
+												}
 											}
 										}
 										if restored {
@@ -846,7 +860,13 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 				if slab.seq_len == skip_toks {
 					if _ := rest_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
 						slab.photon_coarse_len) {
-						milestone_ok = true
+						if rest_pg_fn := s.on_restore_prefix_pages {
+							if _ := rest_pg_fn(j.gdn_slot, prefix_pids, ps) {
+								milestone_ok = true
+							}
+						} else {
+							milestone_ok = true
+						}
 					}
 				}
 			}

@@ -459,6 +459,25 @@ pub fn (mut o OwnerLoop) run_barrier(work fn ()) {
 	}
 }
 
+fn (mut o OwnerLoop) close_nvml_bounded(max_wait_ns i64) bool {
+	deadline := time.sys_mono_now() + max_wait_ns
+	for {
+		o.nvml_cache_mu.@lock()
+		inflight := o.nvml_refresh_inflight
+		o.nvml_cache_mu.unlock()
+		if !inflight {
+			o.nvml.close()
+			return true
+		}
+		if time.sys_mono_now() >= deadline {
+			eprintln('[owner_loop] WARN: skipping blocking nvml.close() on shutdown; async refresh still inflight')
+			return false
+		}
+		time.sleep(2 * time.millisecond)
+	}
+	return false
+}
+
 fn (mut o OwnerLoop) refresh_nvml_sample_async() {
 	fresh := o.nvml.sample()
 	o.nvml_cache_mu.@lock()
@@ -900,11 +919,11 @@ fn (mut o OwnerLoop) run() {
 	o.checkpointed.clear()
 	o.retired_jobs.clear()
 	o.retired_order.clear()
-	o.nvml.close()
 	o.inbox_mu.@lock()
 	stdatomic.store_i64(&o.closed_flag, 1)
 	o.inbox.close()
 	o.inbox_mu.unlock()
+	_ = o.close_nvml_bounded(250 * i64(time.millisecond))
 }
 
 // drain_inbox consumes inbox until empty (non-blocking select), handling

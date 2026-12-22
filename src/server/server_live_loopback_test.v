@@ -147,9 +147,9 @@ fn lb_ws_read_server_frame(mut reader io.BufferedReader) !(u8, []u8) {
 		plen = (u64(ext[0]) << 8) | u64(ext[1])
 	} else if plen == 127 {
 		ext := ws_read_exact(mut reader, 8)!
-		plen = (u64(ext[0]) << 56) | (u64(ext[1]) << 48) | (u64(ext[2]) << 40)
-			| (u64(ext[3]) << 32) | (u64(ext[4]) << 24) | (u64(ext[5]) << 16)
-			| (u64(ext[6]) << 8) | u64(ext[7])
+		plen = (u64(ext[0]) << 56) | (u64(ext[1]) << 48) | (u64(ext[2]) << 40) |
+			(u64(ext[3]) << 32) | (u64(ext[4]) << 24) | (u64(ext[5]) << 16) |
+			(u64(ext[6]) << 8) | u64(ext[7])
 	}
 	payload := ws_read_exact(mut reader, int(plen))!
 	return opcode, payload
@@ -573,4 +573,52 @@ fn test_live_tcp_loopback_non_streaming_client_disconnect_frees_slot() {
 	assert st_next == 200, 'next non-streaming request failed: ${st_next} ${body_next}'
 	mc := decode_json_object(body_next) or { panic('bad json: ${err}') }
 	assert (mc['object'] or { json2.Any('') }).str() == 'chat.completion'
+}
+
+fn test_live_tcp_loopback_shutdown_active_conns_breaks_idle_keepalive() {
+	_, mut h := lb_new_owner_handler(1, 0, 2)
+	mut srv := start_loopback_server(mut h)
+	defer {
+		srv.close()
+		if h.owner != unsafe { nil } {
+			h.owner.stop()
+		}
+	}
+
+	assert !h.is_shutdown_requested()
+
+	mut cli := net.dial_tcp(srv.addr) or { panic('dial keepalive cli failed: ${err}') }
+	defer {
+		cli.close() or {}
+	}
+	cli.set_read_timeout(2 * time.second)
+	cli.set_write_timeout(2 * time.second)
+	cli.write_string('GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n') or {
+		panic('write keepalive health failed: ${err}')
+	}
+	mut buf := []u8{len: 4096}
+	n := cli.read(mut buf) or { panic('read keepalive health failed: ${err}') }
+	assert n > 0
+	assert buf[..n].bytestr().contains('200 OK')
+
+	// Keep the socket idle and verify shutdown_active_conns signals it and sets flag.
+	signaled := h.shutdown_active_conns()
+	assert h.is_shutdown_requested()
+	assert signaled >= 1, 'expected at least 1 active socket signaled, got ${signaled}'
+
+	// Subsequent read on the keep-alive socket should see EOF promptly rather than timing out.
+	t0 := time.sys_mono_now()
+	n2 := cli.read(mut buf) or { 0 }
+	elapsed_ms := f64(time.sys_mono_now() - t0) / 1e6
+	assert n2 == 0, 'expected EOF after shutdown(SHUT_RDWR), got ${n2} bytes'
+	assert elapsed_ms < 500.0, 'expected prompt EOF after shutdown_active_conns, took ${elapsed_ms}ms'
+
+	// Calling shutdown_active_conns again with an invalid fd must not error or panic.
+	h.conn_fds_mu.@lock()
+	h.conn_fds[u64(999999)] = 999999
+	h.conn_fds_mu.unlock()
+	_ = h.shutdown_active_conns()
+	h.conn_fds_mu.@lock()
+	h.conn_fds.delete(u64(999999))
+	h.conn_fds_mu.unlock()
 }

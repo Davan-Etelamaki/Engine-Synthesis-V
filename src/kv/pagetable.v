@@ -255,6 +255,7 @@ pub mut:
 	disk_pages            map[u64]ArchivedPage
 	disk_tier             &storage.DiskTier = unsafe { nil }
 	on_demote_ram_to_disk fn (phash u64)    = unsafe { nil }
+	on_free_page          fn (pid int)      = unsafe { nil }
 	access_tick           u64
 	evictions_to_ram      u64
 	demotions_to_disk     u64

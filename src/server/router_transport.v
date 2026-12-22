@@ -269,6 +269,38 @@ fn (mut h Handler) get_thread_conn_fd() int {
 	return fd
 }
 
+// is_shutdown_requested reports whether graceful server shutdown has been initiated.
+pub fn (h &Handler) is_shutdown_requested() bool {
+	return stdatomic.load_i64(&h.shutdown_flag) != 0
+}
+
+// shutdown_active_conns marks shutdown requested and calls shutdown(SHUT_RDWR) on
+// all tracked client sockets so blocked reads and idle keep-alive loops exit promptly.
+pub fn (mut h Handler) shutdown_active_conns() int {
+	stdatomic.store_i64(&h.shutdown_flag, 1)
+	h.conn_fds_mu.@lock()
+	mut fds := []int{cap: h.conn_fds.len}
+	for _, fd in h.conn_fds {
+		if fd >= 0 {
+			fds << fd
+		}
+	}
+	h.conn_fds_mu.unlock()
+	mut signaled := 0
+	for fd in fds {
+		rc := C.shutdown(fd, C.SHUT_RDWR)
+		if rc == 0 {
+			signaled++
+		} else {
+			err_no := C.errno
+			if err_no != C.ENOTCONN && err_no != C.EBADF {
+				eprintln('[engine-synthesis] warning: shutdown(fd=${fd}) failed errno=${err_no}')
+			}
+		}
+	}
+	return signaled
+}
+
 fn (mut h Handler) run_serialized(work fn ()) {
 	if h.owner != unsafe { nil } {
 		h.owner.run_barrier(work)
@@ -701,6 +733,9 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 
 	mut req_count := 0
 	for {
+		if h.is_shutdown_requested() {
+			return
+		}
 		req, err_opt, ok := read_http1_request_checked(mut h, mut reader, mut conn, peer_ip)
 		if !ok {
 			return
@@ -882,7 +917,7 @@ pub fn serve_tcp_conn(mut h Handler, mut conn net.TcpConn) {
 			req.version == .v1_1
 		}
 		write_http_response_pooled(mut conn, mut h.buf_pool, resp, keep_alive) or { return }
-		if !keep_alive {
+		if !keep_alive || h.is_shutdown_requested() {
 			return
 		}
 	}

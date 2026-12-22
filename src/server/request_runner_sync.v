@@ -139,9 +139,6 @@ pub fn build_request_radix_keys_u64(prompt_ids []u32, image_spans []model.ImageE
 }
 
 fn should_bypass_prefix_cache_for_model(spans []model.ImageEmbedSpan, mdl &model.Qwen4ExpModel) bool {
-	if mdl != unsafe { nil } && mdl.active_arch.family == .nemochonk {
-		return true
-	}
 	if spans.len == 0 {
 		return false
 	}
@@ -167,9 +164,6 @@ fn (mut h Handler) match_radix_prefix_tokens(prompt_ids []u32) int {
 }
 
 fn (mut h Handler) match_radix_prefix_tokens_multimodal(prompt_ids []u32, image_spans []model.ImageEmbedSpan) int {
-	if h.opts.model != unsafe { nil } && h.opts.model.active_arch.family == .nemochonk {
-		return 0
-	}
 	cfg_snap := h.cfg_store.snapshot()
 	ps := if cfg_snap.page_size > 0 { cfg_snap.page_size } else { 256 }
 	if prompt_ids.len <= ps {

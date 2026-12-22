@@ -39,7 +39,11 @@ pub fn build_verify_tree_from_parents(root_tok u32, draft_toks []u32, draft_pare
 	parents << i32(-1)
 	for i := 0; i < n_draft; i++ {
 		r := i + 1
-		p := if draft_parents[i] >= 0 && int(draft_parents[i]) < r { int(draft_parents[i]) } else { 0 }
+		p := if draft_parents[i] >= 0 && int(draft_parents[i]) < r {
+			int(draft_parents[i])
+		} else {
+			0
+		}
 		toks << draft_toks[i]
 		parents << i32(p)
 		pos << pos[p] + 1
@@ -102,8 +106,14 @@ fn (mut m Qwen4ExpModel) build_dflash_lm_head_fn(slot_ids []i32) fn (voidptr, vo
 	}
 	m.dflash.banded_lm_active = false
 	lm_lin := LinearTensor{
-		w: m.act.lm_head_w, sc: m.act.lm_head_sc, suh: m.act.lm_head_suh, svh: m.act.lm_head_svh
-		is_exl3: m.act.lm_head_exl3, bpw: m.act.lm_head_bpw, cb: m.act.lm_head_cb, global_sc: m.act.lm_head_gsc
+		w:         m.act.lm_head_w
+		sc:        m.act.lm_head_sc
+		suh:       m.act.lm_head_suh
+		svh:       m.act.lm_head_svh
+		is_exl3:   m.act.lm_head_exl3
+		bpw:       m.act.lm_head_bpw
+		cb:        m.act.lm_head_cb
+		global_sc: m.act.lm_head_gsc
 	}
 	m_ref := unsafe { &Qwen4ExpModel(m) }
 	return fn [m_ref, lm_lin, hidden_dim, vocab_size] (x_in voidptr, out_f16 voidptr, n_rows int) ! {
@@ -192,19 +202,35 @@ pub fn (mut m Qwen4ExpModel) verify_dflash_tree_step(slot int, root_tok u32, dra
 	toks, pos, parents, masks := build_verify_tree_from_parents(root_tok, draft_toks, draft_parents, base_pos)
 	m.snapshot_ple_slot(slot)
 	res := m.forward_step(ForwardBatch{
-		token_ids: toks, positions: pos, seq_lens: [i32(base_pos)], block_table: block_table
-		slot_ids: [i32(slot)], extra_tokens: toks.len, sample_last_n: toks.len, is_prefill: false
-		staged_gdn: m.cfg.gdn_staged, temperature: 0.0, top_k: 1, top_p: 1.0, rep_penalty: 1.0
-		dry_run: dry_run, use_cuda_graph: should_use_cuda_graph_for_dflash_tree_verify(toks.len, dry_run)
-		dflash_active: m.dflash_ready()
-		tree_parent_idx: parents, tree_mask: masks
+		token_ids:       toks
+		positions:       pos
+		seq_lens:        [i32(base_pos)]
+		block_table:     block_table
+		slot_ids:        [i32(slot)]
+		extra_tokens:    toks.len
+		sample_last_n:   toks.len
+		is_prefill:      false
+		staged_gdn:      m.cfg.gdn_staged
+		temperature:     0.0
+		top_k:           1
+		top_p:           1.0
+		rep_penalty:     1.0
+		dry_run:         dry_run
+		use_cuda_graph:  should_use_cuda_graph_for_dflash_tree_verify(toks.len, dry_run)
+		dflash_active:   m.dflash_ready()
+		tree_parent_idx: parents
+		tree_mask:       masks
 	})!
 	path, accepted, bonus := verify_tree_greedy(toks, parents, res.next_tokens)
 	m.commit_tree_verify_state_slot(slot, base_pos, path)!
 	if !dry_run && m.dflash_ready() && path.len > 0 {
 		tap_cap := dflash_effective_tap_cap(m.dflash.tap_cap_rows)
 		if m.dflash.tap_buf != unsafe { nil } && toks.len <= tap_cap {
-			n_taps := if m.dflash.cfg.target_layer_ids.len > 0 { m.dflash.cfg.target_layer_ids.len } else { 5 }
+			n_taps := if m.dflash.cfg.target_layer_ids.len > 0 {
+				m.dflash.cfg.target_layer_ids.len
+			} else {
+				5
+			}
 			row_bytes := u64(n_taps) * u64(m.dflash.cfg.hidden_size) * 2
 			for i := 1; i < path.len; i++ {
 				src_r := int(path[i])
@@ -243,9 +269,17 @@ pub fn (mut m Qwen4ExpModel) commit_ple_verify_slot_offset(slot int, keep_n int,
 			}
 			win := if k_sz > 1 { (k_sz - 1) * dilation } else { 0 }
 			hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
-			hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
+			hidden_dim := if m.manifest.cfg.hidden_size > 0 {
+				m.manifest.cfg.hidden_size
+			} else {
+				2048
+			}
 			slot_bytes := m.ple_slot_conv_bytes()
-			max_slots := if m.ple_state.conv_state_slots > 0 { m.ple_state.conv_state_slots } else { m.cfg.max_batch_size }
+			max_slots := if m.ple_state.conv_state_slots > 0 {
+				m.ple_state.conv_state_slots
+			} else {
+				m.cfg.max_batch_size
+			}
 			if win > 0 && slot < max_slots {
 				dst_slot := unsafe { voidptr(u64(m.ple_state.conv_state_dev) + u64(slot) * slot_bytes) }
 				rc_ple := if row_offset > 0 {
@@ -349,10 +383,26 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 		}
 		if m.cfg.kv_codec == 'gdn_unwrite' && keep_n < accepted_row && m.gdn_bufs.base_ssm_state != unsafe { nil }
 			&& m.act.k_buf != unsafe { nil } {
-			vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-			kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-			dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-			dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+			vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+				m.manifest.cfg.linear_num_value_heads
+			} else {
+				48
+			}
+			kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+				m.manifest.cfg.linear_num_key_heads
+			} else {
+				16
+			}
+			dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+				m.manifest.cfg.linear_key_head_dim
+			} else {
+				128
+			}
+			dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+				m.manifest.cfg.linear_value_head_dim
+			} else {
+				128
+			}
 			rank := accepted_row - keep_n
 			if m.ensure_gdn_unwrite_buffers(vh, dk, dv, rank) {
 				rc_tr := cuda.gdn_unwrite_track_delta_f16(m.d_gdn_unwrite_u, m.act.k_buf, f32(0.95), f32(0.5), vh, kh, dk, rank, m.streams.compute)
@@ -375,9 +425,17 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 			}
 			win := if k_sz > 1 { (k_sz - 1) * dilation } else { 0 }
 			hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
-			hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
+			hidden_dim := if m.manifest.cfg.hidden_size > 0 {
+				m.manifest.cfg.hidden_size
+			} else {
+				2048
+			}
 			slot_bytes := m.ple_slot_conv_bytes()
-			max_slots := if m.ple_state.conv_state_slots > 0 { m.ple_state.conv_state_slots } else { m.cfg.max_batch_size }
+			max_slots := if m.ple_state.conv_state_slots > 0 {
+				m.ple_state.conv_state_slots
+			} else {
+				m.cfg.max_batch_size
+			}
 			if win > 0 && slot < max_slots {
 				dst_slot := unsafe { voidptr(u64(m.ple_state.conv_state_dev) + u64(slot) * slot_bytes) }
 				rc_ple := cuda.ple_commit_verify_f32(dst_slot, m.ple_state.stage_conv_state_dev[slot], i32(keep_n), i32(win), i32(hc_mult * hidden_dim), m.streams.compute)
@@ -436,12 +494,23 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int
 			}
 			m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_accept_path), accept_path.data, u64(eff_keep) * 4)!
 			if m.kv_bufs.d_block_table != unsafe { nil } && m.kv_bufs.k_nvfp4 != unsafe { nil } {
-				num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 { m.manifest.cfg.num_key_value_heads } else { 4 }
+				num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 {
+					m.manifest.cfg.num_key_value_heads
+				} else {
+					4
+				}
 				head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
-				l_sk_base := if m.cfg.sealkv_enabled { m.kv_bufs.sealkv_fp16 } else { unsafe { nil } }
-				sk_slot := if l_sk_base != unsafe { nil } { m.kv_bufs.page_fp16_slot } else { unsafe { &i32(nil) } }
-				rc_kc := cuda.kv_compact_accepted_path(
-					m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3,
+				l_sk_base := if m.cfg.sealkv_enabled {
+					m.kv_bufs.sealkv_fp16
+				} else {
+					unsafe { nil }
+				}
+				sk_slot := if l_sk_base != unsafe { nil } {
+					m.kv_bufs.page_fp16_slot
+				} else {
+					unsafe { &i32(nil) }
+				}
+				rc_kc := cuda.kv_compact_accepted_path(m.kv_bufs.k_nvfp4, m.kv_bufs.k_scales_e4m3,
 					m.kv_bufs.v_nvfp4, m.kv_bufs.v_scales_e4m3,
 					l_sk_base, sk_slot, m.kv_bufs.d_block_table, m.gdn_bufs.d_accept_path,
 					i32(base_kv), i32(eff_keep), i32(m.kv_bufs.kv_num_layers),
@@ -482,12 +551,24 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int
 			}
 			win := if k_sz > 1 { (k_sz - 1) * dilation } else { 0 }
 			hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
-			hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
+			hidden_dim := if m.manifest.cfg.hidden_size > 0 {
+				m.manifest.cfg.hidden_size
+			} else {
+				2048
+			}
 			slot_bytes := m.ple_slot_conv_bytes()
-			max_slots := if m.ple_state.conv_state_slots > 0 { m.ple_state.conv_state_slots } else { m.cfg.max_batch_size }
+			max_slots := if m.ple_state.conv_state_slots > 0 {
+				m.ple_state.conv_state_slots
+			} else {
+				m.cfg.max_batch_size
+			}
 			if win > 0 && slot < max_slots {
 				dst_slot := unsafe { voidptr(u64(m.ple_state.conv_state_dev) + u64(slot) * slot_bytes) }
-				d_path_ptr := if eff_keep > 0 { m.gdn_bufs.d_accept_path } else { unsafe { &i32(nil) } }
+				d_path_ptr := if eff_keep > 0 {
+					m.gdn_bufs.d_accept_path
+				} else {
+					unsafe { &i32(nil) }
+				}
 				rc_ple := cuda.ple_commit_verify_path_f32(dst_slot, m.ple_state.stage_conv_state_dev[slot], d_path_ptr, i32(eff_keep), i32(win), i32(hc_mult * hidden_dim), m.streams.compute)
 				if rc_ple != 0 {
 					return error('commit_tree_verify_state_slot ple_commit_verify_path_f32 failed: rc=${rc_ple}')
@@ -534,7 +615,7 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int
 
 pub fn (m &Qwen4ExpModel) gdn_milestone_bytes() (u64, u64) {
 	if m.active_arch.family == .nemochonk {
-		return 0, 0
+		return m.nc_gdp_milestone_bytes(), 0
 	}
 	n_gdn := u64(m.manifest.cfg.gdn_layer_count())
 	cs, ss := m.gdn_strides()
@@ -588,7 +669,8 @@ fn (m &Qwen4ExpModel) collect_slot_milestone_d2h(slot int, gdn_dst voidptr, ple_
 
 pub fn (mut m Qwen4ExpModel) snapshot_slot_milestone(slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
 	if m.active_arch.family == .nemochonk {
-		return error('nemochonk uses m.nc.gdp_* state, not Qwen4 GDN milestones')
+		_ = ple_dst
+		return m.snapshot_nc_slot_milestone(slot, gdn_dst)!
 	}
 	if slot < 0 {
 		return error('snapshot_slot_milestone: invalid slot ${slot}')
@@ -681,7 +763,9 @@ fn (mut m Qwen4ExpModel) defer_milestone_snapshot_async(slot int, gdn_dst voidpt
 
 pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_coarse_len int) ! {
 	if m.active_arch.family == .nemochonk {
-		return error('nemochonk uses m.nc.gdp_* state, not Qwen4 GDN milestones')
+		_ = ple_src
+		m.restore_nc_slot_milestone(slot, gdn_src, hist, photon_coarse_len)!
+		return
 	}
 	if slot < 0 {
 		return error('restore_slot_milestone: invalid slot ${slot}')
@@ -742,10 +826,26 @@ pub fn (mut m Qwen4ExpModel) restore_slot_milestone(slot int, gdn_src voidptr, p
 		}
 		if m.cfg.suffix_replay_enabled && m.cfg.kv_codec == 'gdn_suffix_replay' && m.gdn_bufs.base_ssm_state != unsafe { nil }
 			&& m.act.q_buf != unsafe { nil } && m.act.k_buf != unsafe { nil } && m.act.v_buf != unsafe { nil } && hist.len > 0 {
-			vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
-			kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
-			dk := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
-			dv := if m.manifest.cfg.linear_value_head_dim > 0 { m.manifest.cfg.linear_value_head_dim } else { 128 }
+			vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+				m.manifest.cfg.linear_num_value_heads
+			} else {
+				48
+			}
+			kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+				m.manifest.cfg.linear_num_key_heads
+			} else {
+				16
+			}
+			dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+				m.manifest.cfg.linear_key_head_dim
+			} else {
+				128
+			}
+			dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+				m.manifest.cfg.linear_value_head_dim
+			} else {
+				128
+			}
 			rc_sr := cuda.gdn_suffix_replay_f16(m.act.q_buf, m.act.k_buf, m.act.v_buf, unsafe { &f32(m.gdn_bufs.a_log_f32) }, unsafe { &f32(m.gdn_bufs.dt_bias_f32) }, m.gdn_bufs.base_ssm_state, hist.len, vh, kh, dk, dv, m.streams.compute)
 			if rc_sr != 0 {
 				return error('restore_slot_milestone gdn_suffix_replay_f16 failed: rc=${rc_sr}')

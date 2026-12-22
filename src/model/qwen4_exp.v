@@ -1159,6 +1159,9 @@ pub fn (m &Qwen4ExpModel) kv_page_byte_layout() (int, u64, u64, u64, u64, u64, u
 }
 
 pub fn (mut m Qwen4ExpModel) export_kv_page_bytes(pid int) ![]u8 {
+	if m.active_arch.family == .nemochonk {
+		return m.export_nc_kv_page_bytes(pid)!
+	}
 	n_kv_layers, k_b, ks_b, km_b, v_b, vs_b, total_bytes := m.kv_page_byte_layout()
 	if pid < 0 {
 		return error('export_kv_page_bytes: invalid page id ${pid}')
@@ -1252,6 +1255,10 @@ pub fn (mut m Qwen4ExpModel) export_kv_page_bytes(pid int) ![]u8 {
 }
 
 pub fn (mut m Qwen4ExpModel) import_kv_page_bytes(pid int, data []u8) ! {
+	if m.active_arch.family == .nemochonk {
+		m.import_nc_kv_page_bytes(pid, data)!
+		return
+	}
 	n_kv_layers, k_b, ks_b, km_b, v_b, vs_b, total_bytes := m.kv_page_byte_layout()
 	if pid < 0 {
 		return error('import_kv_page_bytes: invalid page id ${pid}')

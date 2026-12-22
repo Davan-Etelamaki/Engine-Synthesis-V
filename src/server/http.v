@@ -363,6 +363,7 @@ pub mut:
 	eg2_model_path    string
 	conn_fds_mu       sync.Mutex
 	conn_fds          map[u64]int
+	shutdown_flag     i64
 	nvml_probe        &substrate.NvmlProbe              = unsafe { nil }
 	ecu               &substrate.AdaptiveEcu            = unsafe { nil }
 	expert_heat       &substrate.ExpertHeatTracker      = unsafe { nil }
@@ -561,27 +562,40 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		sched.set_streams_row_cap(opts.model.streams_row_capacity())
 		if !opts.dry_run {
 			mut mdl_ms := opts.model
-			if mdl_ms.active_arch.family != .nemochonk {
-				gdn_b, ple_b := mdl_ms.gdn_milestone_bytes()
-				if gdn_b > 0 || ple_b > 0 {
-					snap_fn := fn [mut mdl_ms] (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
-						return mdl_ms.snapshot_slot_milestone(slot, gdn_dst, ple_dst)!
+			gdn_b, ple_b := mdl_ms.gdn_milestone_bytes()
+			if gdn_b > 0 || ple_b > 0 {
+				snap_fn := fn [mut mdl_ms] (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+					return mdl_ms.snapshot_slot_milestone(slot, gdn_dst, ple_dst)!
+				}
+				rest_fn := fn [mut mdl_ms, mut kernel_watchdog] (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {
+					kernel_watchdog.record_disk_restore()
+					mdl_ms.restore_slot_milestone(slot, gdn_src, ple_src, hist, photon_len)!
+				}
+				per_slot_bytes := gdn_b + ple_b
+				mut ms_slots := 16
+				if cfg.sysmem_recurrent_mb > 0 && per_slot_bytes > 0 {
+					budget_b := u64(cfg.sysmem_recurrent_mb) * 1024 * 1024
+					calc := int(budget_b / per_slot_bytes)
+					if calc > ms_slots {
+						ms_slots = if calc > 2048 { 2048 } else { calc }
 					}
-					rest_fn := fn [mut mdl_ms, mut kernel_watchdog] (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {
-						kernel_watchdog.record_disk_restore()
-						mdl_ms.restore_slot_milestone(slot, gdn_src, ple_src, hist, photon_len)!
+				}
+				sched.set_milestone_hooks(snap_fn, rest_fn, ms_slots, gdn_b, ple_b)
+				sched.gdn_milestones.attach_disk_tier(disk_ptr)
+				if mdl_ms.active_arch.family == .nemochonk {
+					mut mdl_pg := opts.model
+					cap_pg_fn := fn [mut mdl_pg] (slot int, page_ids []int, page_size int) ! {
+						mdl_pg.capture_nc_prefix_pages(slot, page_ids, page_size)!
 					}
-					per_slot_bytes := gdn_b + ple_b
-					mut ms_slots := 16
-					if cfg.sysmem_recurrent_mb > 0 && per_slot_bytes > 0 {
-						budget_b := u64(cfg.sysmem_recurrent_mb) * 1024 * 1024
-						calc := int(budget_b / per_slot_bytes)
-						if calc > ms_slots {
-							ms_slots = if calc > 2048 { 2048 } else { calc }
+					rest_pg_fn := fn [mut mdl_pg] (slot int, page_ids []int, page_size int) ! {
+						mdl_pg.restore_nc_prefix_pages(slot, page_ids, page_size)!
+					}
+					sched.set_prefix_page_hooks(cap_pg_fn, rest_pg_fn)
+					if pt != unsafe { nil } {
+						pt.on_free_page = fn [mut mdl_pg] (pid int) {
+							mdl_pg.evict_nc_kv_page(pid)
 						}
 					}
-					sched.set_milestone_hooks(snap_fn, rest_fn, ms_slots, gdn_b, ple_b)
-					sched.gdn_milestones.attach_disk_tier(disk_ptr)
 				}
 			}
 			mut mdl_io := opts.model

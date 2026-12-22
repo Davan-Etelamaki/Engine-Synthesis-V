@@ -226,3 +226,26 @@ fn test_owner_loop_idempotent_cancel_preempt_retire() {
 	assert ol.retired_jobs[jid]
 	assert sched.jobs.len == 0
 }
+
+fn test_owner_loop_close_nvml_bounded_skips_when_refresh_inflight() {
+	mut pt := kv.new_page_table(16, 16, false, false)
+	mut st := draft.new_mmap_store('', 1024)
+	mut cfg_store := config.new_config_store(config.RuntimeConfig{ max_batch_size: 4 })
+	mut sched := new_scheduler(cfg_store, unsafe { &st }, &pt)
+	mut ol := new_owner_loop(&sched, .serial)
+
+	ol.nvml_cache_mu.@lock()
+	ol.nvml_refresh_inflight = true
+	ol.nvml_cache_mu.unlock()
+
+	t0 := time.sys_mono_now()
+	closed_now := ol.close_nvml_bounded(20 * i64(time.millisecond))
+	elapsed_ms := f64(time.sys_mono_now() - t0) / 1e6
+	assert !closed_now
+	assert elapsed_ms >= 15.0 && elapsed_ms < 500.0
+
+	ol.nvml_cache_mu.@lock()
+	ol.nvml_refresh_inflight = false
+	ol.nvml_cache_mu.unlock()
+	assert ol.close_nvml_bounded(20 * i64(time.millisecond))
+}

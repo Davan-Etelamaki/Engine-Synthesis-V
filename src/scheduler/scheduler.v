@@ -177,6 +177,10 @@ pub type KvPageExportFn = fn (pid int) ![]u8
 
 pub type KvPageImportFn = fn (pid int, data []u8) !
 
+pub type PrefixPagesCaptureFn = fn (slot int, page_ids []int, page_size int) !
+
+pub type PrefixPagesRestoreFn = fn (slot int, page_ids []int, page_size int) !
+
 pub struct Job {
 pub:
 	id int
@@ -389,50 +393,52 @@ pub fn (e KvOutOfPagesError) msg() string {
 
 pub struct Scheduler {
 pub mut:
-	cfg_store             &config.ConfigStore
-	jobs                  []Job
-	store                 &draft.MmapStore
-	pt                    &kv.PageTable
-	braid_mgr             &kv.BraidKvManager = unsafe { nil }
-	braid_evictions       u64
-	failed_pairs          draft.FailedPairRing = draft.new_failed_pair_ring()
-	radix_tree            kv.RadixTree
-	gdn_mgr               kv.GdnStateManager
-	gdn_milestones        kv.GdnMilestoneCache
-	step_counter          u64
-	next_ckpt_id          int = 1
-	radix_prefix_hits     u64
-	radix_prefix_tokens   i64 // atomic counter for lock-free reads
-	on_snapshot_milestone ?MilestoneSnapshotFn
-	on_restore_milestone  ?MilestoneRestoreFn
-	on_export_kv_page     ?KvPageExportFn
-	on_import_kv_page     ?KvPageImportFn
-	recovery              recovery.RecoveryManager
-	ev_draft              draft.EvDraftController
-	smart_tree            draft.SmartTreeController
-	spec_ctrl             draft.SpeculationController
-	spec_pv               SpecPvPolicy
-	slo_weave             SloWeaveController
-	suffix_drafter        draft.SuffixTreeDrafter
-	prefill_rot           int
-	prefill_chunk_streak  int
-	ecu_chunk_scale       f32 = 1.0
-	ecu_max_batch         int
-	admission_hint        int
-	streams_row_cap       int
-	next_job_id           int = 1
-	forward_fn            ?ForwardFn
-	forward_batch_fn      ?ForwardBatchFn
-	dry_run_accept_cap    int = -1
-	completed_jobs        u64
-	cancelled_jobs        u64
-	faulted_jobs          u64
-	preemptions           u64
-	preempted_jobs        []Job
-	total_prefill_tokens  u64
-	total_decode_tokens   u64
-	acc_a                 u64
-	acc_w                 u64
+	cfg_store               &config.ConfigStore
+	jobs                    []Job
+	store                   &draft.MmapStore
+	pt                      &kv.PageTable
+	braid_mgr               &kv.BraidKvManager = unsafe { nil }
+	braid_evictions         u64
+	failed_pairs            draft.FailedPairRing = draft.new_failed_pair_ring()
+	radix_tree              kv.RadixTree
+	gdn_mgr                 kv.GdnStateManager
+	gdn_milestones          kv.GdnMilestoneCache
+	step_counter            u64
+	next_ckpt_id            int = 1
+	radix_prefix_hits       u64
+	radix_prefix_tokens     i64 // atomic counter for lock-free reads
+	on_snapshot_milestone   ?MilestoneSnapshotFn
+	on_restore_milestone    ?MilestoneRestoreFn
+	on_export_kv_page       ?KvPageExportFn
+	on_import_kv_page       ?KvPageImportFn
+	on_capture_prefix_pages ?PrefixPagesCaptureFn
+	on_restore_prefix_pages ?PrefixPagesRestoreFn
+	recovery                recovery.RecoveryManager
+	ev_draft                draft.EvDraftController
+	smart_tree              draft.SmartTreeController
+	spec_ctrl               draft.SpeculationController
+	spec_pv                 SpecPvPolicy
+	slo_weave               SloWeaveController
+	suffix_drafter          draft.SuffixTreeDrafter
+	prefill_rot             int
+	prefill_chunk_streak    int
+	ecu_chunk_scale         f32 = 1.0
+	ecu_max_batch           int
+	admission_hint          int
+	streams_row_cap         int
+	next_job_id             int = 1
+	forward_fn              ?ForwardFn
+	forward_batch_fn        ?ForwardBatchFn
+	dry_run_accept_cap      int = -1
+	completed_jobs          u64
+	cancelled_jobs          u64
+	faulted_jobs            u64
+	preemptions             u64
+	preempted_jobs          []Job
+	total_prefill_tokens    u64
+	total_decode_tokens     u64
+	acc_a                   u64
+	acc_w                   u64
 	// I-5 rider tap registers, indexed by int(draft.DraftSource): none,replay,gs_mtp_ride,mtp,ngram
 	acc_src_a                   [5]u64
 	acc_src_w                   [5]u64
@@ -764,6 +770,11 @@ pub fn (mut s Scheduler) set_milestone_hooks(snap MilestoneSnapshotFn, rest Mile
 pub fn (mut s Scheduler) set_kv_page_io_hooks(exp KvPageExportFn, imp KvPageImportFn) {
 	s.on_export_kv_page = exp
 	s.on_import_kv_page = imp
+}
+
+pub fn (mut s Scheduler) set_prefix_page_hooks(cap PrefixPagesCaptureFn, rest PrefixPagesRestoreFn) {
+	s.on_capture_prefix_pages = cap
+	s.on_restore_prefix_pages = rest
 }
 
 pub fn (mut s Scheduler) reset_radix_cache() {

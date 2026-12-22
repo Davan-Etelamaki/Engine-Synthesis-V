@@ -708,12 +708,18 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 	listener.close() or {
 		eprintln('[engine-synthesis] warning: listener close failed: ${err}')
 	}
+	println('[engine-synthesis] shutdown: listener closed')
 	server.request_image_gen_interrupt()
+	signaled_conns := handler.shutdown_active_conns()
+	println('[engine-synthesis] shutdown: active conns signaled (${signaled_conns})')
 	conn_wg.wait()
-	handler.close_resources()
+	println('[engine-synthesis] shutdown: conn_wg drained')
 	if handler.owner != unsafe { nil } {
 		handler.owner.stop()
+		println('[engine-synthesis] shutdown: owner stopped')
 	}
+	handler.close_resources()
+	println('[engine-synthesis] shutdown: resources closed')
 	_ = handler.sched.persist_long_lived_on_shutdown(2)
 	_ = handler.sched.flush_pending_disk_persistence(0)
 	flushed_ram := handler.pt.flush_ram_to_disk()
@@ -763,4 +769,5 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		drop_rep := substrate.drop_model_dir_page_cache(snap.model_dir)
 		println('[engine-synthesis] dropped OS page cache on exit: files=${drop_rep.files_dropped} bytes=${drop_rep.bytes_dropped} errors=${drop_rep.errors}')
 	}
+	println('[engine-synthesis] shutdown: done')
 }

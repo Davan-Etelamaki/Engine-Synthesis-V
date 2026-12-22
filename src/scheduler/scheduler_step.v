@@ -68,31 +68,41 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg config.RuntimeConfig, ps 
 									s.radix_tree.clear_gdn_checkpoint(s.gdn_milestones.last_evicted_ckpt)
 								}
 								if hist, plen := snap_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr) {
-									slab.slot_id_hist = hist
-									slab.photon_coarse_len = plen
 									prefix_pages := unsafe { j.page_ids[..aligned_pages] }
-									_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(j_prefix_keys[..snap_toks], prefix_pages, ps, ckpt_id, plen)
-									if newly_inserted.len > 0 {
-										s.pt.pin_pages(newly_inserted)
-									}
-									mut need_phash := false
-									for k := 0; k < prefix_pages.len; k++ {
-										pid := prefix_pages[k]
-										if pid >= 0 && pid < s.pt.pages.len
-											&& s.pt.pages[pid].phash == 0 {
-											need_phash = true
-											break
+									mut pages_ok := true
+									if cap_fn := s.on_capture_prefix_pages {
+										cap_fn(j.gdn_slot, prefix_pages, ps) or {
+											eprintln('[scheduler] WARN: prefix page capture failed job=${j.id} slot=${j.gdn_slot} ckpt=${ckpt_id}: ${err}')
+											s.gdn_milestones.evict_slot(ckpt_id)
+											pages_ok = false
 										}
 									}
-									if need_phash {
-										chashes := kv.compute_block_chained_hashes_salted(j_prefix_keys[..snap_toks],
-											ps, s.radix_tree.salt_hash())
-										for k := 0; k < prefix_pages.len
-											&& k < chashes.len; k++ {
+									if pages_ok {
+										slab.slot_id_hist = hist
+										slab.photon_coarse_len = plen
+										_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(j_prefix_keys[..snap_toks], prefix_pages, ps, ckpt_id, plen)
+										if newly_inserted.len > 0 {
+											s.pt.pin_pages(newly_inserted)
+										}
+										mut need_phash := false
+										for k := 0; k < prefix_pages.len; k++ {
 											pid := prefix_pages[k]
 											if pid >= 0 && pid < s.pt.pages.len
-												&& chashes[k] != 0 {
-												s.pt.pages[pid].phash = chashes[k]
+												&& s.pt.pages[pid].phash == 0 {
+												need_phash = true
+												break
+											}
+										}
+										if need_phash {
+											chashes := kv.compute_block_chained_hashes_salted(j_prefix_keys[..snap_toks],
+												ps, s.radix_tree.salt_hash())
+											for k := 0; k < prefix_pages.len
+												&& k < chashes.len; k++ {
+												pid := prefix_pages[k]
+												if pid >= 0 && pid < s.pt.pages.len
+													&& chashes[k] != 0 {
+													s.pt.pages[pid].phash = chashes[k]
+												}
 											}
 										}
 									}

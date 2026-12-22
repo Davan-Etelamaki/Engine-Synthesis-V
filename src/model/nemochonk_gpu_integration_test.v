@@ -532,25 +532,20 @@ fn test_nemochonk_gdn_milestone_isolation_and_realloc_gpu() {
 	mdl.nc.decode_graph_captured[1] = true
 	mdl.nc.verify_graph_captured[4] = true
 
-	// 1. gdn_milestone_bytes() == (0, 0) for .nemochonk
-	gdn_b, ple_b := mdl.gdn_milestone_bytes()
-	assert gdn_b == u64(0), 'nemochonk gdn_milestone_bytes gdn=${gdn_b} != 0'
-	assert ple_b == u64(0), 'nemochonk gdn_milestone_bytes ple=${ple_b} != 0'
-
-	// 2. snapshot_slot_milestone and restore_slot_milestone return explicit errors for .nemochonk
+	// 1. Unallocated .nemochonk returns (0, 0) and fails closed on snapshot/restore
+	gdn_b0, ple_b0 := mdl.gdn_milestone_bytes()
+	assert gdn_b0 == u64(0), 'unallocated nemochonk gdn_milestone_bytes gdn=${gdn_b0} != 0'
+	assert ple_b0 == u64(0), 'unallocated nemochonk gdn_milestone_bytes ple=${ple_b0} != 0'
 	mut snap_failed := false
 	mdl.snapshot_slot_milestone(0, unsafe { nil }, unsafe { nil }) or {
-		assert err.msg().contains('nemochonk'), 'unexpected snapshot error: ${err.msg()}'
 		snap_failed = true
 	}
-	assert snap_failed, 'snapshot_slot_milestone must fail for .nemochonk'
-
+	assert snap_failed, 'snapshot_slot_milestone must fail when GDP buffers are unallocated'
 	mut rest_failed := false
 	mdl.restore_slot_milestone(0, unsafe { nil }, unsafe { nil }, []i64{}, 0) or {
-		assert err.msg().contains('nemochonk'), 'unexpected restore error: ${err.msg()}'
 		rest_failed = true
 	}
-	assert rest_failed, 'restore_slot_milestone must fail for .nemochonk'
+	assert rest_failed, 'restore_slot_milestone must fail when GDP buffers are unallocated'
 
 	// 3. reallocate_kv_gdn_arenas(6, 393216, 2359296) succeeds without allocating Qwen4's 42.21 GiB arena
 	mdl.reallocate_kv_gdn_arenas(6, 393216, 2359296) or { panic(err) }

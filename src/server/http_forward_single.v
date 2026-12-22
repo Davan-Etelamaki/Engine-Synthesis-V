@@ -53,8 +53,10 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 	}
 	mut seeded_prefix := false
 	if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
-		if mdl.active_arch.family == .nemochonk {
-			return error('nemochonk cannot resume paged prefix_synced_len=${inp.prefill_synced_len} without milestone restore')
+		if mdl.active_arch.family == .nemochonk && (inp.gdn_slot < 0
+			|| inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
+			|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
+			return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
 		}
 		st.kv_synced_len = inp.prefill_synced_len
 		seeded_prefix = true
@@ -869,7 +871,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 	st.kv_synced_len = inp.prefix.len + accepted
 	if stop_hit {
 		flush_step_guards(mut st, tok_opt)
-		if finalize_decoded_stream_kv_policy(mut st, 'stop') && mdl.active_arch.family != .nemochonk {
+		if finalize_decoded_stream_kv_policy(mut st, 'stop') {
 			mut reply_full := []u32{cap: inp.prefix.len + accepted + 1}
 			reply_full << inp.prefix
 			for k := 0; k < accepted; k++ {
