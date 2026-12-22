@@ -321,3 +321,39 @@ fn test_agent_skills_tools_via_executor() {
 		nil_ctx)
 	assert !ds_base.ok && ds_base.error_code == 'readonly_base_skill'
 }
+
+fn test_parse_agent_chat_history_coalesces_consecutive_roles() {
+	long_a := 'a'.repeat(image_agent_max_history_item_chars - 10)
+	raw := '{"chat_history":[{"role":"assistant","content":"first"},{"role":"assistant","content":"second"},{"role":"user","content":"${long_a}"},{"role":"user","content":"tail_overflow_text"}]}'
+	m := json2.decode[json2.Any](raw) or { panic(err) }.as_map()
+	got := parse_agent_chat_history(m)
+	assert got.len == 2
+	assert got[0].role == 'assistant'
+	assert got[0].content == 'first\n\nsecond'
+	assert got[1].role == 'user'
+	assert got[1].content.len == image_agent_max_history_item_chars
+	assert got[1].content.starts_with(long_a)
+	assert got[1].content.contains('\n\ntail_o')
+
+	mut msgs := [
+		ImageAgentMessage{
+			role:    'assistant'
+			content: 'done'
+		},
+		ImageAgentMessage{
+			role:    'user'
+			content: 'old user'
+		},
+	]
+	incoming_img := ImageAgentAttachment{
+		b64:   'iVBORw0KGgo='
+		label: 'Current canvas:'
+	}
+	append_agent_user_message(mut msgs, 'new user', [incoming_img])
+	assert msgs.len == 2
+	assert msgs[0].role == 'assistant'
+	assert msgs[1].role == 'user'
+	assert msgs[1].content == 'old user\n\nnew user'
+	assert msgs[1].images.len == 1
+	assert msgs[1].images[0].b64 == 'iVBORw0KGgo='
+}

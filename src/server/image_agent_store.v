@@ -254,9 +254,17 @@ fn parse_agent_chat_history(req_map map[string]json2.Any) []ImageAgentMessage {
 		if content.len == 0 {
 			continue
 		}
-		valid << ImageAgentMessage{
-			role:    role
-			content: content
+		if valid.len > 0 && valid[valid.len - 1].role == role {
+			merged := '${valid[valid.len - 1].content}\n\n${content}'
+			valid[valid.len - 1] = ImageAgentMessage{
+				role:    role
+				content: sanitize_agent_history_text(merged, image_agent_max_history_item_chars)
+			}
+		} else {
+			valid << ImageAgentMessage{
+				role:    role
+				content: content
+			}
 		}
 	}
 	if valid.len > image_agent_max_history_seed {

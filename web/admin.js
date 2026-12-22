@@ -11941,10 +11941,20 @@ function imgStudioAgentLoadCtx() {
         if (!imgStudioAgentState.originalGoal && typeof parsed.originalGoal === 'string')
             imgStudioAgentState.originalGoal = parsed.originalGoal.trim().slice(0, 2000);
         if (Array.isArray(parsed.chatHistory)) {
-            imgStudioAgentState.chatHistory = parsed.chatHistory.slice(-20).map((m) => ({
-                role: (m && m.role === 'assistant') ? 'assistant' : 'user',
-                content: String(m && m.content ? m.content : '').trim().slice(0, 2000),
-            })).filter((m) => m.content.length > 0);
+            const coalesced = [];
+            for (const m of parsed.chatHistory) {
+                const role = (m && m.role === 'assistant') ? 'assistant' : 'user';
+                const content = String(m && m.content ? m.content : '').trim().slice(0, 2000);
+                if (!content)
+                    continue;
+                if (coalesced.length > 0 && coalesced[coalesced.length - 1].role === role) {
+                    coalesced[coalesced.length - 1].content = (coalesced[coalesced.length - 1].content + '\n\n' + content).slice(0, 2000);
+                }
+                else {
+                    coalesced.push({ role, content });
+                }
+            }
+            imgStudioAgentState.chatHistory = coalesced.slice(-20);
         }
     }
     catch (_e) { }
@@ -11953,12 +11963,31 @@ function imgStudioAgentRecordHistory(role, text) {
     const clean = String(text || '').trim().slice(0, 2000);
     if (!clean)
         return;
+    const normRole = role === 'assistant' ? 'assistant' : 'user';
     if (!Array.isArray(imgStudioAgentState.chatHistory))
         imgStudioAgentState.chatHistory = [];
-    imgStudioAgentState.chatHistory.push({ role: String(role || 'user'), content: clean });
-    if (imgStudioAgentState.chatHistory.length > 20)
-        imgStudioAgentState.chatHistory = imgStudioAgentState.chatHistory.slice(-20);
+    const hist = imgStudioAgentState.chatHistory;
+    if (hist.length > 0 && hist[hist.length - 1].role === normRole) {
+        hist[hist.length - 1].content = (hist[hist.length - 1].content + '\n\n' + clean).slice(0, 2000);
+    }
+    else {
+        hist.push({ role: normRole, content: clean });
+    }
+    if (hist.length > 20)
+        imgStudioAgentState.chatHistory = hist.slice(-20);
     imgStudioAgentSaveCtx();
+}
+function imgStudioAgentFlushTurnText() {
+    const keys = Array.from(imgStudioAgentState.turnTextBuf.keys()).sort((a, b) => Number(a) - Number(b));
+    const parts = [];
+    for (const k of keys) {
+        const txt = imgStudioAgentState.turnTextBuf.get(k);
+        if (typeof txt === 'string' && txt.trim())
+            parts.push(txt.trim());
+    }
+    imgStudioAgentState.turnTextBuf.clear();
+    if (parts.length > 0)
+        imgStudioAgentRecordHistory('assistant', parts.join('\n\n'));
 }
 function imgStudioAgentDataUri(raw) {
     return imgStudioSafeDataUrl(raw);
@@ -13177,20 +13206,12 @@ function imgStudioAgentHandleEvent(eventName, payload) {
         imgStudioAgentAddStagedCard(ev);
     }
     else if (eventName === 'ask_user') {
-        imgStudioAgentState.turnTextBuf.forEach((txt) => {
-            if (typeof txt === 'string' && txt.trim())
-                imgStudioAgentRecordHistory('assistant', txt);
-        });
-        imgStudioAgentState.turnTextBuf.clear();
+        imgStudioAgentFlushTurnText();
         imgStudioAgentSetStatus('Waiting for your reply…', false);
         imgStudioAgentRenderAskUser(ev);
     }
     else if (eventName === 'done') {
-        imgStudioAgentState.turnTextBuf.forEach((txt) => {
-            if (typeof txt === 'string' && txt.trim())
-                imgStudioAgentRecordHistory('assistant', txt);
-        });
-        imgStudioAgentState.turnTextBuf.clear();
+        imgStudioAgentFlushTurnText();
         imgStudioAgentClearToolTimers();
         if (ev.session_id)
             imgStudioAgentState.sessionId = String(ev.session_id);

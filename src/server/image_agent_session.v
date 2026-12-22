@@ -362,6 +362,26 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 	}
 }
 
+fn append_agent_user_message(mut msgs []ImageAgentMessage, content string, images []ImageAgentAttachment) {
+	mut merged_content := content.trim_space()
+	for msgs.len > 0 && msgs[msgs.len - 1].role == 'user' {
+		prev := msgs.pop()
+		prev_txt := prev.content.trim_space()
+		if prev_txt.len > 0 {
+			merged_content = if merged_content.len > 0 {
+				'${prev_txt}\n\n${merged_content}'
+			} else {
+				prev_txt
+			}
+		}
+	}
+	msgs << ImageAgentMessage{
+		role:    'user'
+		content: merged_content
+		images:  images
+	}
+}
+
 fn trim_agent_messages_locked(mut s ImageAgentSession) {
 	if s.messages.len <= image_agent_max_messages {
 		return
@@ -1116,11 +1136,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		for ref_img in ref_imgs {
 			reply_imgs << ref_img
 		}
-		sess.messages << ImageAgentMessage{
-			role:    'user'
-			content: user_reply.trim_space()
-			images:  reply_imgs
-		}
+		append_agent_user_message(mut sess.messages, user_reply, reply_imgs)
 		sess.turns_since_inspect = 0
 		sess.pending_question = ''
 		sess.pending_options = []string{}
@@ -1135,11 +1151,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		for ref_img in ref_imgs {
 			turn1_imgs << ref_img
 		}
-		sess.messages << ImageAgentMessage{
-			role:    'user'
-			content: instruction.trim_space()
-			images:  turn1_imgs
-		}
+		append_agent_user_message(mut sess.messages, instruction, turn1_imgs)
 		sess.turns_since_inspect = 0
 	} else if sess.messages.len == 0 {
 		sess.mu.unlock()
