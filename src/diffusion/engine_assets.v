@@ -374,6 +374,7 @@ pub fn (e &DiffusionEngine) list_loras() []LoraInfo {
 			|| a.name in e.gpu_lora_cache
 		out << LoraInfo{
 			name:       base
+			arch:       classify_lora_arch(a.path)
 			path:       a.path
 			size_bytes: a.size_bytes
 			mtime_sec:  a.mtime_sec

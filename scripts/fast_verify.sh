@@ -40,8 +40,8 @@ usage() {
     cat <<'EOF'
 Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--build] [--max-sec N] [--repo PATH] [--self-test]
   --changed      Run tests matching changed .v files via git status (default)
-  --all          Run all src/**/*_test.v (includes the 31 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
-  --required     Run only the 31 required diffusion/server/wire-contract tests in parallel
+  --all          Run all src/**/*_test.v (includes the 33 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
+  --required     Run only the 33 required diffusion/server/wire-contract tests in parallel
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
   --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120)
@@ -386,12 +386,14 @@ run_verify() {
         "src/diffusion/image_context_crop_test.v"
         "src/diffusion/image_ops_edge_test.v"
         "src/diffusion/image_ops_exec_test.v"
+        "src/diffusion/lora_arch_test.v"
         "src/diffusion/preproc_openpose_seg_test.v"
         "src/diffusion/unet_upsample_align_test.v"
         "src/server/all_routes_coverage_test.v"
         "src/server/dynamic_contract_sweep_test.v"
         "src/server/dynamic_http_routes_sweep_test.v"
         "src/server/image_agent_all_tools_test.v"
+        "src/server/image_agent_skills_test.v"
         "src/server/image_agent_test.v"
         "src/server/image_agent_web_tools_test.v"
         "src/server/image_client_ops_contract_test.v"

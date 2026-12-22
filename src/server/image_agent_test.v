@@ -1204,6 +1204,15 @@ fn test_agent_audit_ab_regressions() {
 	assert ts.messages[0].content == 'Original turn 1 goal'
 	req_json := build_agent_upstream_request_json('test', 'medium', &ts)
 	assert req_json.contains('BASE_THUMB')
+	sys_p := build_agent_system_prompt(&ImageAgentSession{
+		base_width:    512
+		base_height:   512
+		selection_b64: 'SEL'
+	})
+	for tok in ['active_arch=', 'has_selection=true', 'list_assets', 'run_selection_mask',
+		'run it after server pixel edits', 'silhouette, proportions, framing, alignment'] {
+		assert sys_p.contains(tok), 'missing ${tok}'
+	}
 
 	// 5. analyze_image_region and inspect_result accept explicit layer_id="base".
 	mut asess := ImageAgentSession{

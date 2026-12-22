@@ -1399,6 +1399,13 @@ pub fn (mut h Handler) try_handle_image_route(req http.Request, path string, que
 		'/v1/image/agent/commit' {
 			return h.handle_image_agent_commit(req)
 		}
+		'/v1/image/agent/skills' {
+			return if req.method == .post {
+				handle_image_agent_skills_save(req)
+			} else {
+				handle_image_agent_skills_list(req)
+			}
+		}
 		'/v1/image/loopback' {
 			return h.handle_image_loopback(req)
 		}
@@ -1415,6 +1422,9 @@ pub fn (mut h Handler) try_handle_image_route(req http.Request, path string, que
 			return h.handle_image_control(req, path)
 		}
 		else {
+			if path.starts_with('/v1/image/agent/skills/') {
+				return handle_image_agent_skills_delete(req, path['/v1/image/agent/skills/'.len..])
+			}
 			return none
 		}
 	}

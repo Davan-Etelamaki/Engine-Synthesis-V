@@ -1,5 +1,5 @@
-// Scope: End-to-end executor behavioral coverage for all 14 tools in image_agent_known_tool_names.
-// Targets: execute_agent_tool_call_with_ctx across catalog, layer stack, region analysis, ops, selection, preprocessor, diffusion, upscale, UI control, inspect, ask_user, and web tools.
+// Scope: End-to-end executor behavioral coverage for all 18 tools in image_agent_known_tool_names.
+// Targets: execute_agent_tool_call_with_ctx across catalog, layer stack, region analysis, ops, selection, preprocessor, diffusion, upscale, UI control, inspect, ask_user, skills library, and web tools.
 // Invariants: positive state/pixel mutations verified for every tool, fail-closed error codes on invalid inputs, SSRF default-deny, and zero stub/skip bypasses.
 module server
 
@@ -222,7 +222,7 @@ fn record_tool_cov(trace_path string, tool string) {
 
 fn test_all_14_tools_covered_list_assets_and_inspect_layer_stack() {
 	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
-	assert image_agent_known_tool_names.len == 14
+	assert image_agent_known_tool_names.len == 18
 	old_snap := read_image_catalog_snapshot()
 	defer {
 		all_tools_set_catalog_snapshot(old_snap)
@@ -672,13 +672,13 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 
 fn test_control_studio_inspect_result_and_ask_user() {
 	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
-	assert image_agent_allowed_ui_actions.len == 11
+	assert image_agent_allowed_ui_actions.len == 13
 	mut sess := all_tools_make_session_from_rgba('all-tools-ui', all_tools_make_split_rgba(16,
 		16), 16, 16)
 	mut nil_ctx := &ServerToolContext(unsafe { nil })
 	epoch := get_image_interrupt_epoch()
 
-	// 10. control_studio: ALL 11 allowed UI actions + reject exec_js
+	// 10. control_studio: ALL 13 allowed UI actions + reject exec_js
 	for action in image_agent_allowed_ui_actions {
 		out := execute_agent_tool_call_with_ctx(mut sess, 'control_studio',
 			'{"action":"${action}","params":{"steps":20}}', epoch, 'req-cs-${action}', mut
@@ -812,4 +812,67 @@ fn test_web_search_and_web_fetch_positive_loopback_and_ssrf_deny() {
 		'{"url":"http://127.0.0.1:${port}/page"}', epoch, 'req-wf-deny', mut deny_ctx)
 	assert !wf_loop_deny.ok && wf_loop_deny.error_code == 'ssrf_refused'
 	record_tool_cov(trace_path, 'web_fetch')
+}
+
+fn test_agent_skills_tools_coverage() {
+	trace_path := os.getenv('ES_COV_TRACE_FILE').trim_space()
+	old_env := os.getenv('ES_AGENT_SKILLS_PATH')
+	tmp_path := os.join_path(os.temp_dir(), 'esv_all_tools_skills_${os.getpid()}.json')
+	os.rm(tmp_path) or {}
+	os.setenv('ES_AGENT_SKILLS_PATH', tmp_path, true)
+	defer {
+		if old_env.len == 0 {
+			os.unsetenv('ES_AGENT_SKILLS_PATH')
+		} else {
+			os.setenv('ES_AGENT_SKILLS_PATH', old_env, true)
+		}
+		os.rm(tmp_path) or {}
+	}
+
+	mut sess := ImageAgentSession{
+		session_id: 'all-tools-skills'
+	}
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	// 15. list_skills
+	ls := execute_agent_tool_call_with_ctx(mut sess, 'list_skills', '{}', epoch, 'req-sk-ls', mut
+		nil_ctx)
+	assert ls.ok
+	ls_obj := all_tools_decode_obj(ls.result_json)
+	assert (ls_obj['count'] or { json2.Any(0) }).int() >= 8
+	record_tool_cov(trace_path, 'list_skills')
+
+	// 16. read_skill
+	rs := execute_agent_tool_call_with_ctx(mut sess, 'read_skill',
+		'{"id":"localized_masked_inpaint"}', epoch, 'req-sk-rs', mut nil_ctx)
+	assert rs.ok && rs.result_json.contains('run_selection_mask')
+	rs_miss := execute_agent_tool_call_with_ctx(mut sess, 'read_skill', '{"id":"missing_id"}',
+		epoch, 'req-sk-rs-miss', mut nil_ctx)
+	assert !rs_miss.ok && rs_miss.error_code == 'skill_not_found'
+	record_tool_cov(trace_path, 'read_skill')
+
+	// 17. save_skill (session + server)
+	ss_sess := execute_agent_tool_call_with_ctx(mut sess, 'save_skill',
+		'{"id":"cov_sess_sk","title":"Cov Session","summary":"Test","body":"Body.","scope":"session"}',
+		epoch, 'req-sk-ss-sess', mut nil_ctx)
+	assert ss_sess.ok && ss_sess.ui_action_json.contains('"action":"save_skill"')
+	ss_srv := execute_agent_tool_call_with_ctx(mut sess, 'save_skill',
+		'{"id":"cov_srv_sk","title":"Cov Server","summary":"Test","body":"Body.","scope":"server"}',
+		epoch, 'req-sk-ss-srv', mut nil_ctx)
+	assert ss_srv.ok && load_server_agent_skills().len == 1
+	record_tool_cov(trace_path, 'save_skill')
+
+	// 18. delete_skill (session + server + readonly base deny)
+	ds_sess := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
+		'{"id":"cov_sess_sk","scope":"session"}', epoch, 'req-sk-ds-sess', mut nil_ctx)
+	assert ds_sess.ok && ds_sess.ui_action_json.contains('"action":"delete_skill"')
+	ds_srv := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
+		'{"id":"cov_srv_sk","scope":"server"}', epoch, 'req-sk-ds-srv', mut nil_ctx)
+	assert ds_srv.ok && load_server_agent_skills().len == 0
+	ds_base := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
+		'{"id":"localized_masked_inpaint","scope":"server"}', epoch, 'req-sk-ds-base', mut
+		nil_ctx)
+	assert !ds_base.ok && ds_base.error_code == 'readonly_base_skill'
+	record_tool_cov(trace_path, 'delete_skill')
 }

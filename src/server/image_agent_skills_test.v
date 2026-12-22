@@ -1,0 +1,323 @@
+// Scope: Behavioral tests for the dual-store Image Agent Skills Library (base, server, session).
+// Targets: builtin_image_agent_skills, server CRUD/reload, fail-closed validation, HTTP routes, and 4 agent tools.
+// Invariants: 8 read-only base skills, atomic persistence via ES_AGENT_SKILLS_PATH, zero host path leaks,
+// fail-closed invalid slug/size/base-overwrite/base-delete rejections, and session/server scope isolation.
+// Every test restores ES_AGENT_SKILLS_PATH and cleans up its isolated temp file on exit.
+module server
+
+import config
+import json2
+import kv
+import net.http
+import os
+
+const skills_test_expected_base_ids = [
+	'localized_masked_inpaint',
+	'background_swap',
+	'cleanup_and_tone_first',
+	'geometry_and_alignment',
+	'overlay_text_svg_last',
+	'lora_controlnet_arch_match',
+	'multi_pass_edit_decomp',
+	'final_upscale_detail',
+]
+
+fn skills_test_with_temp_store(tag string) (string, string) {
+	old_env := os.getenv('ES_AGENT_SKILLS_PATH')
+	tmp_path := os.join_path(os.temp_dir(), 'esv_agent_skills_${tag}_${os.getpid()}.json')
+	os.rm(tmp_path) or {}
+	os.setenv('ES_AGENT_SKILLS_PATH', tmp_path, true)
+	return old_env, tmp_path
+}
+
+fn skills_test_restore_store(old_env string, tmp_path string) {
+	if old_env.len == 0 {
+		os.unsetenv('ES_AGENT_SKILLS_PATH')
+	} else {
+		os.setenv('ES_AGENT_SKILLS_PATH', old_env, true)
+	}
+	os.rm(tmp_path) or {}
+}
+
+fn skills_test_new_handler() (&config.ConfigStore, Handler) {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name:       'skills-test-model'
+		max_seq_len:       4096
+		chunk_size:        1024
+		shared_chunk_size: 512
+		page_size:         256
+	})
+	mut pt := kv.new_page_table(32, 256, true, true)
+	h := new_handler(mut cs, mut pt, ServerOptions{
+		dry_run: true
+	})
+	return cs, h
+}
+
+fn skills_test_req(method http.Method, url string, body string) http.Request {
+	mut hdr := http.new_header()
+	if body.len > 0 {
+		hdr.set(.content_type, 'application/json')
+	}
+	return http.Request{
+		method: method
+		url:    url
+		header: hdr
+		data:   body
+	}
+}
+
+fn skills_test_decode_obj(raw string) map[string]json2.Any {
+	return decode_json_object(raw) or { panic('expected JSON object, got: ${raw} (${err})') }
+}
+
+fn test_builtin_base_skills_and_server_crud_reload() {
+	old_env, tmp_path := skills_test_with_temp_store('crud')
+	defer {
+		skills_test_restore_store(old_env, tmp_path)
+	}
+
+	// Verify all 8 built-in base skills are present with source == 'base'.
+	base := builtin_image_agent_skills()
+	assert base.len == 8
+	mut base_seen := map[string]bool{}
+	for sk in base {
+		assert sk.source == 'base'
+		assert sk.title.len > 0
+		assert sk.body.len > 0
+		base_seen[sk.id] = true
+	}
+	for expected_id in skills_test_expected_base_ids {
+		assert expected_id in base_seen, 'missing expected base skill: ${expected_id}'
+	}
+
+	// Initially server store is empty.
+	assert load_server_agent_skills().len == 0
+
+	// Create a custom server skill.
+	save_server_agent_skill(ImageAgentSkill{
+		id:      'custom_portrait_polish'
+		title:   'Portrait Polish'
+		summary: 'Gentle skin tone cleanup before final sharpen.'
+		body:    '1. Balance exposure.\n2. Apply subtle denoise.'
+		tags:    ['portrait', 'polish', 'PORTRAIT']
+		source:  'server'
+	}) or { panic('create failed: ${err}') }
+	assert os.is_file(tmp_path)
+
+	// Reload from disk and verify normalization + deduplicated tags.
+	loaded1 := load_server_agent_skills()
+	assert loaded1.len == 1
+	assert loaded1[0].id == 'custom_portrait_polish'
+	assert loaded1[0].source == 'server'
+	assert loaded1[0].title == 'Portrait Polish'
+	assert loaded1[0].tags == ['portrait', 'polish']
+
+	// Update existing server skill and reload from disk.
+	save_server_agent_skill(ImageAgentSkill{
+		id:      'custom_portrait_polish'
+		title:   'Portrait Polish v2'
+		summary: 'Updated portrait cleanup workflow.'
+		body:    '1. Balance white balance.\n2. Light sharpen.'
+		tags:    ['portrait', 'sharpen']
+		source:  'server'
+	}) or { panic('update failed: ${err}') }
+	loaded2 := load_server_agent_skills()
+	assert loaded2.len == 1
+	assert loaded2[0].title == 'Portrait Polish v2'
+	assert loaded2[0].body.contains('white balance')
+	assert loaded2[0].tags == ['portrait', 'sharpen']
+
+	// Delete custom server skill and confirm removal on reload.
+	delete_server_agent_skill('custom_portrait_polish') or { panic('delete failed: ${err}') }
+	assert load_server_agent_skills().len == 0
+}
+
+fn test_agent_skills_fail_closed_rejections() {
+	old_env, tmp_path := skills_test_with_temp_store('reject')
+	defer {
+		skills_test_restore_store(old_env, tmp_path)
+	}
+
+	// Invalid slugs rejected fail-closed.
+	for bad_id in ['Bad Slug!', '', 'has space', '-leading-dash', '_leading_under', 'a'.repeat(65)] {
+		mut failed := false
+		save_server_agent_skill(ImageAgentSkill{
+			id:      bad_id
+			title:   'Bad'
+			summary: 'Bad id test'
+			body:    'Valid body.'
+			source:  'server'
+		}) or { failed = true }
+		assert failed, 'expected invalid slug "${bad_id}" to be rejected'
+	}
+
+	// Oversized body (> 8192 bytes) rejected fail-closed.
+	mut body_failed := false
+	save_server_agent_skill(ImageAgentSkill{
+		id:      'oversized_skill'
+		title:   'Oversized'
+		summary: 'Too large'
+		body:    'x'.repeat(8193)
+		source:  'server'
+	}) or { body_failed = true }
+	assert body_failed, 'expected oversized body (>8192) to be rejected'
+
+	// Overwriting any read-only base skill ID rejected fail-closed.
+	for base_id in skills_test_expected_base_ids {
+		mut ow_failed := false
+		save_server_agent_skill(ImageAgentSkill{
+			id:      base_id
+			title:   'Overwrite Attempt'
+			summary: 'Must fail'
+			body:    'Must not overwrite base skill.'
+			source:  'server'
+		}) or { ow_failed = true }
+		assert ow_failed, 'expected overwriting base skill "${base_id}" to fail'
+
+		mut del_failed := false
+		delete_server_agent_skill(base_id) or { del_failed = true }
+		assert del_failed, 'expected deleting base skill "${base_id}" to fail'
+	}
+
+	// Nothing should have been persisted to disk after all rejected operations.
+	assert !os.is_file(tmp_path)
+}
+
+fn test_agent_skills_http_routes() {
+	old_env, tmp_path := skills_test_with_temp_store('http')
+	defer {
+		skills_test_restore_store(old_env, tmp_path)
+	}
+	_, mut h := skills_test_new_handler()
+
+	// POST valid custom skill -> 200
+	r_post := h.handle(skills_test_req(.post, '/v1/image/agent/skills',
+		'{"id":"http_grade","title":"HTTP Grade","summary":"Color grade flow.","body":"1. Curves. 2. Levels.","tags":["color","grade"]}'))
+	assert r_post.status_code == 200, 'POST skill failed: ${r_post.status_code} ${r_post.body}'
+	post_obj := skills_test_decode_obj(r_post.body)
+	assert (post_obj['ok'] or { json2.Any(false) }).bool() == true
+
+	// POST malformed JSON -> 400
+	r_bad_json := h.handle(skills_test_req(.post, '/v1/image/agent/skills', '{not-json'))
+	assert r_bad_json.status_code == 400
+	assert r_bad_json.body.contains('invalid_json')
+
+	// POST base skill ID -> 400
+	r_base_post := h.handle(skills_test_req(.post, '/v1/image/agent/skills',
+		'{"id":"background_swap","title":"Hack","summary":"Nope","body":"Nope"}'))
+	assert r_base_post.status_code == 400
+	assert r_base_post.body.contains('readonly_base_skill')
+
+	// GET /v1/image/agent/skills -> 200 with all 8 base skills + saved server skill.
+	r_get := h.handle(skills_test_req(.get, '/v1/image/agent/skills', ''))
+	assert r_get.status_code == 200
+	get_obj := skills_test_decode_obj(r_get.body)
+	skills_arr := (get_obj['skills'] or { json2.Any([]json2.Any{}) }).as_array()
+	mut base_count := 0
+	mut found_server := false
+	for item in skills_arr {
+		m := item.as_map()
+		src := (m['source'] or { json2.Any('') }).str()
+		id := (m['id'] or { json2.Any('') }).str()
+		if src == 'base' {
+			base_count++
+		}
+		if id == 'http_grade' && src == 'server' {
+			found_server = true
+		}
+	}
+	assert base_count == 8, 'expected 8 base skills, got ${base_count}'
+	assert found_server, 'expected saved server skill http_grade in GET response'
+
+	// DELETE base skill ID -> 400
+	r_del_base := h.handle(skills_test_req(.delete, '/v1/image/agent/skills/background_swap',
+		''))
+	assert r_del_base.status_code == 400
+	assert r_del_base.body.contains('readonly_base_skill')
+
+	// DELETE custom skill -> 200
+	r_del_ok := h.handle(skills_test_req(.delete, '/v1/image/agent/skills/http_grade',
+		''))
+	assert r_del_ok.status_code == 200
+	assert r_del_ok.body.contains('"deleted":true')
+	assert load_server_agent_skills().len == 0
+}
+
+fn test_agent_skills_tools_via_executor() {
+	old_env, tmp_path := skills_test_with_temp_store('tools')
+	defer {
+		skills_test_restore_store(old_env, tmp_path)
+	}
+	// Pre-seed one server skill.
+	save_server_agent_skill(ImageAgentSkill{
+		id:      'srv_seed_skill'
+		title:   'Server Seed'
+		summary: 'Persisted server skill.'
+		body:    'Server skill body content.'
+		tags:    ['server', 'seed']
+		source:  'server'
+	}) or { panic(err) }
+
+	mut sess := ImageAgentSession{
+		session_id:         'skills-exec-test'
+		client_skills_json: '[{"id":"sess_seed_skill","title":"Session Seed","summary":"Session skill.","body":"Session body content.","tags":["session"],"source":"session"}]'
+	}
+	mut nil_ctx := &ServerToolContext(unsafe { nil })
+	epoch := get_image_interrupt_epoch()
+
+	// 1. list_skills sees base (8) + server (1) + session (1) = 10.
+	ls := execute_agent_tool_call_with_ctx(mut sess, 'list_skills', '{}', epoch, 'req-ls', mut
+		nil_ctx)
+	assert ls.ok
+	ls_obj := skills_test_decode_obj(ls.result_json)
+	assert (ls_obj['count'] or { json2.Any(0) }).int() == 10
+	assert ls.result_json.contains('localized_masked_inpaint')
+	assert ls.result_json.contains('srv_seed_skill')
+	assert ls.result_json.contains('sess_seed_skill')
+
+	// 2. read_skill returns full body; missing ID fails closed.
+	rs := execute_agent_tool_call_with_ctx(mut sess, 'read_skill', '{"id":"srv_seed_skill"}',
+		epoch, 'req-rs', mut nil_ctx)
+	assert rs.ok
+	assert rs.result_json.contains('Server skill body content.')
+	rs_miss := execute_agent_tool_call_with_ctx(mut sess, 'read_skill', '{"id":"does_not_exist"}',
+		epoch, 'req-rs-miss', mut nil_ctx)
+	assert !rs_miss.ok && rs_miss.error_code == 'skill_not_found'
+
+	// 3a. save_skill scope="session" emits ui_action_json and does NOT write to server file.
+	ss_sess := execute_agent_tool_call_with_ctx(mut sess, 'save_skill',
+		'{"id":"temp_session_skill","title":"Temp Session","summary":"Client only","body":"Run tone first.","tags":["session"],"scope":"session"}',
+		epoch, 'req-ss-sess', mut nil_ctx)
+	assert ss_sess.ok
+	assert ss_sess.ui_action_json.contains('"action":"save_skill"')
+	assert ss_sess.ui_action_json.contains('temp_session_skill')
+	assert load_server_agent_skills().len == 1, 'session save must not write to server store'
+
+	// 3b. save_skill scope="server" writes directly to ES_AGENT_SKILLS_PATH.
+	ss_srv := execute_agent_tool_call_with_ctx(mut sess, 'save_skill',
+		'{"id":"saved_srv_skill","title":"Saved Server","summary":"Server persisted","body":"Persisted steps.","tags":["server"],"scope":"server"}',
+		epoch, 'req-ss-srv', mut nil_ctx)
+	assert ss_srv.ok
+	assert ss_srv.ui_action_json == ''
+	assert load_server_agent_skills().len == 2
+
+	// 4a. delete_skill scope="session" emits ui_action_json.
+	ds_sess := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
+		'{"id":"temp_session_skill","scope":"session"}', epoch, 'req-ds-sess', mut nil_ctx)
+	assert ds_sess.ok
+	assert ds_sess.ui_action_json.contains('"action":"delete_skill"')
+	assert ds_sess.ui_action_json.contains('temp_session_skill')
+
+	// 4b. delete_skill scope="server" removes from server file.
+	ds_srv := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
+		'{"id":"saved_srv_skill","scope":"server"}', epoch, 'req-ds-srv', mut nil_ctx)
+	assert ds_srv.ok
+	assert load_server_agent_skills().len == 1
+
+	// 4c. delete_skill refuses deleting a read-only base skill.
+	ds_base := execute_agent_tool_call_with_ctx(mut sess, 'delete_skill',
+		'{"id":"localized_masked_inpaint","scope":"server"}', epoch, 'req-ds-base', mut
+		nil_ctx)
+	assert !ds_base.ok && ds_base.error_code == 'readonly_base_skill'
+}

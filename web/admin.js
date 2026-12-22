@@ -6215,12 +6215,10 @@ function cropOrScaleCanvas(src, w, h, cropRect) {
     }
     return out;
 }
-function imgStudioResizeCanvasBuffers(w, h, cropRect, padOffset) {
+function imgStudioResizeCanvasBuffers(w, h, cropRect, padOffset, opts) {
     const canvas = document.getElementById('img_canvas');
     if (!canvas)
         return;
-    canvas.width = w;
-    canvas.height = h;
     if (!imgStudioMaskBuf) {
         imgStudioMaskBuf = document.createElement('canvas');
         imgStudioMaskCtx = imgStudioMaskBuf.getContext('2d');
@@ -6229,6 +6227,7 @@ function imgStudioResizeCanvasBuffers(w, h, cropRect, padOffset) {
     const hasPad = !!(padOffset && Number.isFinite(Number(padOffset.x)) && Number.isFinite(Number(padOffset.y)));
     const padX = hasPad ? Math.round(Number(padOffset.x)) : 0;
     const padY = hasPad ? Math.round(Number(padOffset.y)) : 0;
+    const clearMask = !!(opts && opts.clearMask);
     const padCopy = (src, tw, th, ox, oy) => {
         const tmp = document.createElement('canvas');
         tmp.width = src.width;
@@ -6244,7 +6243,33 @@ function imgStudioResizeCanvasBuffers(w, h, cropRect, padOffset) {
             nctx.drawImage(tmp, ox, oy);
         }
     };
-    if (hasPad) {
+    let prevCanvas = null;
+    if (canvas.width > 0 && canvas.height > 0) {
+        if (hasPad) {
+            prevCanvas = document.createElement('canvas');
+            prevCanvas.width = canvas.width;
+            prevCanvas.height = canvas.height;
+            const pctx = prevCanvas.getContext('2d');
+            if (pctx)
+                pctx.drawImage(canvas, 0, 0);
+        }
+        else {
+            prevCanvas = cropOrScaleCanvas(canvas, w, h, cropRect);
+        }
+    }
+    canvas.width = w;
+    canvas.height = h;
+    if (clearMask) {
+        imgStudioMaskBuf.width = w;
+        imgStudioMaskBuf.height = h;
+        imgStudioMaskCtx = imgStudioMaskBuf.getContext('2d');
+        if (imgStudioMaskCtx) {
+            imgStudioMaskCtx.clearRect(0, 0, w, h);
+            imgStudioMaskCtx.lineCap = 'round';
+            imgStudioMaskCtx.lineJoin = 'round';
+        }
+    }
+    else if (hasPad) {
         padCopy(imgStudioMaskBuf, w, h, padX, padY);
         imgStudioMaskCtx = imgStudioMaskBuf.getContext('2d');
         if (imgStudioMaskCtx) {
@@ -6270,6 +6295,13 @@ function imgStudioResizeCanvasBuffers(w, h, cropRect, padOffset) {
     }
     const ctx = canvas.getContext('2d');
     if (ctx) {
+        if (prevCanvas) {
+            ctx.clearRect(0, 0, w, h);
+            if (hasPad)
+                ctx.drawImage(prevCanvas, padX, padY);
+            else
+                ctx.drawImage(prevCanvas, 0, 0, w, h);
+        }
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
     }
@@ -6291,7 +6323,7 @@ function imgStudioResizeCanvasBuffers(w, h, cropRect, padOffset) {
         }
     });
     imgStudioCanvasRev++;
-    imgStudioMaskDirty = true;
+    imgStudioMaskDirty = !clearMask;
     imgStudioSyncCanvasDimsUI();
 }
 function imgStudioExportMaskB64() {
@@ -10012,7 +10044,7 @@ function imgStudioFindLayerById(idOrShort, lastLayerId) {
     if (resLow === 'l0' || resLow === 'base' || resLow === 'original' || resLow === 'layer_base') {
         return imgStudioLayers.find((l) => l && (l.isBase || l.id === 'layer_base')) || imgStudioLayers[0] || null;
     }
-    return imgStudioLayers.find((l) => l && ((l.shortId && String(l.shortId).toLowerCase() === resLow) || (l.id && String(l.id).toLowerCase() === resLow))) || null;
+    return imgStudioLayers.find((l) => l && ((l.shortId && String(l.shortId).toLowerCase() === resLow) || (l.id && String(l.id).toLowerCase() === resLow) || (l.agentLayerId && String(l.agentLayerId).toLowerCase() === resLow))) || null;
 }
 function imgStudioBuildLayerStackSummary(turn) {
     imgStudioEnsureLayerShortIds();
@@ -11589,6 +11621,289 @@ const imgStudioAgentState = {
     activeAbort: null,
 };
 const IMG_STUDIO_AGENT_CTX_KEY = 'esv_img_agent_ctx_v1';
+const IMG_STUDIO_AGENT_SKILLS_KEY = 'esv_img_agent_skills_v1';
+const imgStudioAgentSkillsCache = {
+    base: [],
+    server: [],
+    loaded: false,
+};
+function imgStudioAgentNormalizeSkill(raw) {
+    if (!raw || typeof raw !== 'object')
+        return null;
+    const id = String(raw.id || '').trim().slice(0, 128);
+    if (!id)
+        return null;
+    const title = String(raw.title || id).trim().slice(0, 200);
+    const summary = String(raw.summary || '').trim().slice(0, 500);
+    const body = String(raw.body || '').trim().slice(0, 16000);
+    let tags = [];
+    if (Array.isArray(raw.tags)) {
+        tags = raw.tags.map((t) => String(t || '').trim()).filter((t) => t.length > 0).slice(0, 20);
+    }
+    else if (typeof raw.tags === 'string' && raw.tags.trim()) {
+        tags = raw.tags.split(',').map((t) => t.trim()).filter((t) => t.length > 0).slice(0, 20);
+    }
+    return { id, title, summary, body, tags };
+}
+function imgStudioAgentLoadSessionSkills() {
+    try {
+        if (typeof window === 'undefined' || !window.sessionStorage)
+            return [];
+        const raw = window.sessionStorage.getItem(IMG_STUDIO_AGENT_SKILLS_KEY);
+        if (!raw)
+            return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed))
+            return [];
+        return parsed.map(imgStudioAgentNormalizeSkill).filter((s) => s !== null);
+    }
+    catch (_e) {
+        return [];
+    }
+}
+function imgStudioAgentSaveSessionSkills(list) {
+    try {
+        if (typeof window === 'undefined' || !window.sessionStorage)
+            return;
+        const norm = Array.isArray(list) ? list.map(imgStudioAgentNormalizeSkill).filter((s) => s !== null) : [];
+        if (norm.length === 0)
+            window.sessionStorage.removeItem(IMG_STUDIO_AGENT_SKILLS_KEY);
+        else
+            window.sessionStorage.setItem(IMG_STUDIO_AGENT_SKILLS_KEY, JSON.stringify(norm));
+    }
+    catch (_e) { }
+}
+function imgStudioAgentUpsertSessionSkill(raw) {
+    const skill = imgStudioAgentNormalizeSkill(raw);
+    if (!skill)
+        return null;
+    const list = imgStudioAgentLoadSessionSkills();
+    const idx = list.findIndex((s) => s.id === skill.id);
+    if (idx >= 0)
+        list[idx] = skill;
+    else
+        list.push(skill);
+    imgStudioAgentSaveSessionSkills(list);
+    return skill;
+}
+function imgStudioAgentDeleteSessionSkill(skillId) {
+    const targetId = String(skillId || '').trim();
+    if (!targetId)
+        return false;
+    const list = imgStudioAgentLoadSessionSkills();
+    const next = list.filter((s) => s.id !== targetId);
+    if (next.length === list.length)
+        return false;
+    imgStudioAgentSaveSessionSkills(next);
+    return true;
+}
+function imgStudioAgentSetSkillsStatus(text, isErr) {
+    const el = document.getElementById('img_agent_skills_status');
+    if (!el)
+        return;
+    el.textContent = text ? String(text) : '';
+    el.classList.toggle('err', !!isErr);
+}
+function imgStudioAgentClearSkillForm() {
+    const idEl = document.getElementById('img_skill_id');
+    const titleEl = document.getElementById('img_skill_title');
+    const sumEl = document.getElementById('img_skill_summary');
+    const bodyEl = document.getElementById('img_skill_body');
+    const scopeEl = document.getElementById('img_skill_scope');
+    if (idEl) idEl.value = '';
+    if (titleEl) titleEl.value = '';
+    if (sumEl) sumEl.value = '';
+    if (bodyEl) bodyEl.value = '';
+    if (scopeEl) scopeEl.value = 'session';
+}
+function imgStudioAgentFillSkillForm(skill, scope) {
+    const panel = document.getElementById('img_agent_skills_panel');
+    if (panel) panel.open = true;
+    const idEl = document.getElementById('img_skill_id');
+    const titleEl = document.getElementById('img_skill_title');
+    const sumEl = document.getElementById('img_skill_summary');
+    const bodyEl = document.getElementById('img_skill_body');
+    const scopeEl = document.getElementById('img_skill_scope');
+    if (idEl) idEl.value = skill.id || '';
+    if (titleEl) titleEl.value = skill.title || '';
+    if (sumEl) sumEl.value = skill.summary || '';
+    if (bodyEl) bodyEl.value = skill.body || '';
+    if (scopeEl) scopeEl.value = (scope === 'server') ? 'server' : 'session';
+    if (titleEl) titleEl.focus();
+}
+function imgStudioAgentRenderSkillsList() {
+    const listEl = document.getElementById('img_agent_skills_list');
+    const countEl = document.getElementById('img_agent_skills_count');
+    const baseSkills = Array.isArray(imgStudioAgentSkillsCache.base) ? imgStudioAgentSkillsCache.base : [];
+    const serverSkills = Array.isArray(imgStudioAgentSkillsCache.server) ? imgStudioAgentSkillsCache.server : [];
+    const sessionSkills = imgStudioAgentLoadSessionSkills();
+    const total = baseSkills.length + serverSkills.length + sessionSkills.length;
+    if (countEl)
+        countEl.textContent = String(total);
+    if (!listEl)
+        return;
+    while (listEl.firstChild)
+        listEl.removeChild(listEl.firstChild);
+    const appendGroup = (items, scope, badgeLabel) => {
+        for (let i = 0; i < items.length; i++) {
+            const s = items[i];
+            if (!s)
+                continue;
+            const row = document.createElement('div');
+            row.className = 'img-agent-skill-item';
+            row.setAttribute('role', 'listitem');
+            const info = document.createElement('div');
+            info.className = 'img-agent-skill-info';
+            const head = document.createElement('div');
+            head.className = 'img-agent-skill-head';
+            const badge = document.createElement('span');
+            badge.className = 'img-agent-skill-badge ' + scope;
+            badge.textContent = badgeLabel;
+            const title = document.createElement('span');
+            title.className = 'img-agent-skill-title';
+            title.textContent = s.title || s.id;
+            const idSpan = document.createElement('span');
+            idSpan.className = 'img-agent-skill-id';
+            idSpan.textContent = s.id;
+            head.appendChild(badge);
+            head.appendChild(title);
+            head.appendChild(idSpan);
+            info.appendChild(head);
+            if (s.summary) {
+                const desc = document.createElement('div');
+                desc.className = 'img-agent-skill-desc';
+                desc.textContent = s.summary;
+                desc.title = s.summary;
+                info.appendChild(desc);
+            }
+            row.appendChild(info);
+            if (scope === 'server' || scope === 'session') {
+                const acts = document.createElement('div');
+                acts.className = 'img-agent-skill-actions';
+                const editBtn = document.createElement('button');
+                editBtn.type = 'button';
+                editBtn.className = 'sm';
+                editBtn.textContent = 'Edit';
+                editBtn.addEventListener('click', () => imgStudioAgentFillSkillForm(s, scope));
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'sm';
+                delBtn.textContent = 'Delete';
+                delBtn.addEventListener('click', () => {
+                    if (scope === 'server') {
+                        imgStudioAgentDeleteServerSkill(s.id);
+                    }
+                    else {
+                        imgStudioAgentDeleteSessionSkill(s.id);
+                        imgStudioAgentRenderSkillsList();
+                        imgStudioAgentSetSkillsStatus('Deleted session skill: ' + s.id, false);
+                    }
+                });
+                acts.appendChild(editBtn);
+                acts.appendChild(delBtn);
+                row.appendChild(acts);
+            }
+            listEl.appendChild(row);
+        }
+    };
+    appendGroup(baseSkills, 'base', 'Base');
+    appendGroup(serverSkills, 'server', 'Server');
+    appendGroup(sessionSkills, 'session', 'Session');
+    if (total === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'meta';
+        empty.textContent = 'No skills loaded yet.';
+        listEl.appendChild(empty);
+    }
+}
+async function imgStudioAgentFetchSkills() {
+    imgStudioAgentSetSkillsStatus('Loading skills…', false);
+    try {
+        const data = await reqJson('/v1/image/agent/skills', 'GET');
+        let baseArr = [];
+        let srvArr = [];
+        if (data && Array.isArray(data.skills)) {
+            for (const sk of data.skills) {
+                if (!sk || typeof sk !== 'object')
+                    continue;
+                if (sk.source === 'base')
+                    baseArr.push(sk);
+                else if (sk.source === 'server')
+                    srvArr.push(sk);
+            }
+        }
+        else {
+            baseArr = (data && Array.isArray(data.base_skills)) ? data.base_skills : [];
+            srvArr = (data && Array.isArray(data.server_skills)) ? data.server_skills : [];
+        }
+        imgStudioAgentSkillsCache.base = baseArr.map(imgStudioAgentNormalizeSkill).filter((s) => s !== null);
+        imgStudioAgentSkillsCache.server = srvArr.map(imgStudioAgentNormalizeSkill).filter((s) => s !== null);
+        imgStudioAgentSkillsCache.loaded = true;
+        imgStudioAgentRenderSkillsList();
+        imgStudioAgentSetSkillsStatus('', false);
+    }
+    catch (e) {
+        const msg = e && e.message ? e.message : String(e);
+        imgStudioAgentSetSkillsStatus(msg, true);
+        imgStudioAgentRenderSkillsList();
+    }
+}
+async function imgStudioAgentDeleteServerSkill(skillId) {
+    const id = String(skillId || '').trim();
+    if (!id)
+        return;
+    imgStudioAgentSetSkillsStatus('Deleting server skill…', false);
+    try {
+        const resp = await reqRaw('/v1/image/agent/skills/' + encodeURIComponent(id), 'DELETE');
+        if (!resp.ok) {
+            const txt = await resp.text();
+            throw new Error('/v1/image/agent/skills/' + id + ' -> HTTP ' + resp.status + ': ' + txt.slice(0, 300));
+        }
+        await imgStudioAgentFetchSkills();
+        imgStudioAgentSetSkillsStatus('Deleted server skill: ' + id, false);
+    }
+    catch (e) {
+        const msg = e && e.message ? e.message : String(e);
+        imgStudioAgentSetSkillsStatus(msg, true);
+    }
+}
+async function imgStudioAgentSaveSkillFromForm() {
+    const idEl = document.getElementById('img_skill_id');
+    const titleEl = document.getElementById('img_skill_title');
+    const sumEl = document.getElementById('img_skill_summary');
+    const bodyEl = document.getElementById('img_skill_body');
+    const scopeEl = document.getElementById('img_skill_scope');
+    const id = idEl ? String(idEl.value || '').trim() : '';
+    const title = titleEl ? String(titleEl.value || '').trim() : '';
+    const summary = sumEl ? String(sumEl.value || '').trim() : '';
+    const body = bodyEl ? String(bodyEl.value || '').trim() : '';
+    const scope = (scopeEl && scopeEl.value === 'server') ? 'server' : 'session';
+    if (!id) {
+        imgStudioAgentSetSkillsStatus('Skill ID is required', true);
+        if (idEl) idEl.focus();
+        return;
+    }
+    const payload = { id, title: title || id, summary, body, tags: [] };
+    if (scope === 'server') {
+        imgStudioAgentSetSkillsStatus('Saving server skill…', false);
+        try {
+            await reqJson('/v1/image/agent/skills', 'POST', JSON.stringify(payload));
+            imgStudioAgentClearSkillForm();
+            await imgStudioAgentFetchSkills();
+            imgStudioAgentSetSkillsStatus('Saved server skill: ' + id, false);
+        }
+        catch (e) {
+            const msg = e && e.message ? e.message : String(e);
+            imgStudioAgentSetSkillsStatus(msg, true);
+        }
+    }
+    else {
+        imgStudioAgentUpsertSessionSkill(payload);
+        imgStudioAgentClearSkillForm();
+        imgStudioAgentRenderSkillsList();
+        imgStudioAgentSetSkillsStatus('Saved session skill: ' + id, false);
+    }
+}
 function imgStudioAgentSaveCtx() {
     try {
         if (typeof window === 'undefined' || !window.sessionStorage)
@@ -12184,7 +12499,9 @@ function imgStudioAgentAddStagedCard(ev) {
         }
         const reqSessionId = imgStudioAgentState.sessionId;
         const reqSeq = imgStudioAgentState.runSeq;
-        imgStudioAgentCommit('accept', layerId, meta).then((ok) => {
+        const queuedCommit = (window._imgStudioAgentApplyQueue || Promise.resolve()).then(() => imgStudioAgentCommit('accept', layerId, meta));
+        window._imgStudioAgentApplyQueue = queuedCommit.catch(() => false);
+        queuedCommit.then((ok) => {
             if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)
                 return;
             if (ok !== false)
@@ -12367,7 +12684,7 @@ function imgStudioAgentAddAcceptedLayer(meta, pngB64, reqSessionId, reqSeq) {
             let h = (baseCanvas && baseCanvas.height > 0) ? baseCanvas.height : (natH || 512);
             if (natW > 0 && natH > 0 && (natW !== w || natH !== h)) {
                 if (typeof imgStudioResizeCanvasBuffers === 'function')
-                    imgStudioResizeCanvasBuffers(natW, natH);
+                    imgStudioResizeCanvasBuffers(natW, natH, null, null, { clearMask: true });
                 w = natW;
                 h = natH;
                 const wEl = document.getElementById('img_width');
@@ -12390,6 +12707,7 @@ function imgStudioAgentAddAcceptedLayer(meta, pngB64, reqSessionId, reqSeq) {
             const newLayer = {
                 id: 'layer_' + (imgStudioNextLayerId++),
                 shortId: shortId,
+                agentLayerId: (meta && meta.layer_id) ? String(meta.layer_id) : '',
                 name: label,
                 type: 'raster',
                 kind: 'raster',
@@ -12790,6 +13108,27 @@ function imgStudioAgentHandleUiAction(ev) {
             summaryParts.push('layer ops unavailable');
         }
     }
+    else if (action === 'save_skill') {
+        const saved = imgStudioAgentUpsertSessionSkill({
+            id: p.id,
+            title: p.title,
+            summary: p.summary,
+            body: p.body,
+            tags: p.tags,
+        });
+        if (saved) {
+            imgStudioAgentRenderSkillsList();
+            summaryParts.push('saved ' + saved.id);
+        }
+        else {
+            summaryParts.push('missing id');
+        }
+    }
+    else if (action === 'delete_skill') {
+        const removed = imgStudioAgentDeleteSessionSkill(p.id);
+        imgStudioAgentRenderSkillsList();
+        summaryParts.push(removed ? ('deleted ' + String(p.id || '').trim()) : 'not found');
+    }
     if (logEl && action) {
         const chip = document.createElement('div');
         chip.className = 'img-agent-ui-action-chip';
@@ -13061,6 +13400,7 @@ async function imgStudioAgentRun(opts) {
     const layersMeta = imgStudioAgentLayersMeta();
     if (layersMeta.length > 0)
         body.layers = layersMeta;
+    body.client_skills = imgStudioAgentLoadSessionSkills();
     try {
         const resp = await reqRaw('/v1/image/agent/edit', 'POST', JSON.stringify(body), aiAbort ? aiAbort.signal : undefined);
         if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)
@@ -18305,6 +18645,24 @@ function wireImageStudio() {
             }
         });
     }
+    const agentSkillsPanel = document.getElementById('img_agent_skills_panel');
+    const agentSkillsRefreshBtn = document.getElementById('img_agent_skills_refresh_btn');
+    if (agentSkillsRefreshBtn) {
+        agentSkillsRefreshBtn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            imgStudioAgentFetchSkills();
+        });
+    }
+    wireAssist('img_skill_save_btn', imgStudioAgentSaveSkillFromForm);
+    wireAssist('img_skill_clear_btn', imgStudioAgentClearSkillForm);
+    if (agentSkillsPanel) {
+        agentSkillsPanel.addEventListener('toggle', () => {
+            if (agentSkillsPanel.open && !imgStudioAgentSkillsCache.loaded)
+                imgStudioAgentFetchSkills();
+        });
+    }
+    imgStudioAgentRenderSkillsList();
     const agentAttachBtn = document.getElementById('img_agent_attach_btn');
     const agentRefFileInp = document.getElementById('img_agent_ref_file');
     if (agentAttachBtn && agentRefFileInp) {

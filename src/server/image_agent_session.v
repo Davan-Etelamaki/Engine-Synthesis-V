@@ -39,6 +39,10 @@ const image_agent_known_tool_names = [
 	'control_studio',
 	'inspect_result',
 	'ask_user',
+	'list_skills',
+	'read_skill',
+	'save_skill',
+	'delete_skill',
 	'web_search',
 	'web_fetch',
 ]
@@ -331,6 +335,21 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 		'ask_user' {
 			return 'Asking user for clarification'
 		}
+		'list_skills' {
+			return 'Listing agent skills'
+		}
+		'read_skill' {
+			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
+			return if id.len > 0 { 'Reading skill ${id}' } else { 'Reading agent skill' }
+		}
+		'save_skill' {
+			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
+			return if id.len > 0 { 'Saving skill ${id}' } else { 'Saving agent skill' }
+		}
+		'delete_skill' {
+			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
+			return if id.len > 0 { 'Deleting skill ${id}' } else { 'Deleting agent skill' }
+		}
 		'web_search' {
 			return 'Searching the web'
 		}
@@ -387,9 +406,11 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 }
 
 fn build_agent_system_prompt(s &ImageAgentSession) string {
+	active_arch := lookup_image_model_arch(s.active_model)
+	arch_guidance := prompt_assist_arch_guidance(active_arch)
 	mut model_defaults_note := ''
 	if s.active_model.trim_space().len > 0 {
-		defs := recommended_image_defaults(s.active_model, lookup_image_model_arch(s.active_model))
+		defs := recommended_image_defaults(s.active_model, active_arch)
 		model_defaults_note = ' Active model defaults: steps=${defs.steps}, cfg_scale=${defs.cfg_scale:.1f}, sampler=${defs.sampler.str()}, scheduler=${defs.scheduler.str()}, is_distilled=${defs.is_distilled}, native_base_px=${defs.native_base_px}, max_recommended_px=${defs.max_recommended_px}. ' +
 			'run_diffusion_edit defaults to current canvas dimensions unless width/height are passed (snapped to model stride and capped at max_recommended_px). ' +
 			'Omit steps/cfg_scale in run_diffusion_edit to use these defaults; distilled/turbo/hyper models are calibrated for ~${defs.steps} steps and low CFG (${defs.cfg_scale:.1f}) and degrade/slow sharply at 20-60 steps.'
@@ -399,15 +420,18 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		orig_goal_note = ' Original user goal: ${sanitize_agent_history_text(s.original_goal, 600)}.'
 	}
 	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
-		'Available tools: list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_layer_ops, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user. ' +
+		'Available tools: list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_layer_ops, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user, list_skills, read_skill, save_skill, delete_skill. ' +
+		'${agent_skills_prompt_summary(s.client_skills_json)} ' +
 		'Layer workflow: inspect_layer_stack returns both client_layers metadata and staged layers S1..Sn; server edits chain off the latest uncommitted image layer; use control_studio with action="flatten" to merge layers on the client. ' +
-		'Plan carefully, think step by step, use deterministic ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) from the run_deterministic_ops and run_selection_mask schemas whenever exact pixel edits suffice ' +
-		'(for example tone.levels, tone.auto_balance, tone.balance, tone.hsl, tone.desaturate, xform.crop, xform.basic), ' +
-		'and use run_layer_ops for live browser layer stack mutations (stack.*, style.clear, draw.text, svg). ' +
-		'Use run_diffusion_edit only when generative synthesis is required (it also supports text-to-image when the canvas is empty at 0x0, defaulting to native_base_px). ' +
+		'Workflow rules: Call list_assets before picking assets and only use LoRAs/ControlNets whose arch matches active_arch. ' +
+		'Run deterministic cleanup, tone, geometry, and alignment ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) before diffusion; save run_upscale_detail for the final pass. ' +
+		'Prefer localized masked passes over full-frame regeneration: run_diffusion_edit automatically applies active selection (preferred) or mask, so build a tight mask via run_selection_mask before localized edits, invert (sel.modify(mode="invert")) for background swaps, and clear stale selections/masks before global passes. ' +
+		'Do not change canvas width/height mid-edit unless explicitly requested. ' +
+		'run_layer_ops (stack.*, style.clear, draw.text, svg) is client-only and queued — run it after server pixel edits so server edits never read pre-run_layer_ops state. ' +
+		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). ${arch_guidance} ' +
 		'Tool visual previews arrive as downscaled <=${image_agent_max_thumb_dim}px thumbnails in the follow-up message after tool execution. ' +
-		'After editing, call inspect_result to verify your work before finishing. ' +
-		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}.${model_defaults_note}${orig_goal_note} ' +
+		'On inspect_result, compare silhouette, proportions, framing, alignment, lighting/color match, edge artifacts, and unrequested drift against the original reference before finishing. ' +
+		'Current canvas: ${s.base_width}x${s.base_height}, has_selection=${s.selection_b64.len > 0}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}, active_arch=${active_arch}.${model_defaults_note}${orig_goal_note} ' +
 		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
@@ -1064,6 +1088,13 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	client_layers_sum, client_layers_json := parse_agent_client_layers_json(m)
 	sess.client_layers_sum = client_layers_sum
 	sess.client_layers_json = client_layers_json
+	if cs_any := m['client_skills'] {
+		if cs_any is []json2.Any || cs_any is map[string]json2.Any {
+			sess.client_skills_json = cs_any.json_str()
+		} else if cs_any is string {
+			sess.client_skills_json = cs_any.str()
+		}
+	}
 	if sess.original_goal.len == 0 {
 		if req_original_goal.len > 0 {
 			sess.original_goal = req_original_goal

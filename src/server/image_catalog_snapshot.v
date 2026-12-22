@@ -66,8 +66,8 @@ fn update_image_catalog_snapshot_locked(st &ImageServerState) {
 			if l.name.trim_space().len > 0 {
 				lora_names << l.name.trim_space()
 			}
-			lora_rows << '{"name":${jstr(l.name)},"size_bytes":${l.size_bytes},"mtime_sec":${l.mtime_sec},"cached":${l.cached}}'
-			sdapi_lora_rows << '{"name":${jstr(l.name)},"type":"lora","size_bytes":${l.size_bytes},"cached":${l.cached}}'
+			lora_rows << '{"name":${jstr(l.name)},"arch":${jstr(l.arch)},"size_bytes":${l.size_bytes},"mtime_sec":${l.mtime_sec},"cached":${l.cached}}'
+			sdapi_lora_rows << '{"name":${jstr(l.name)},"arch":${jstr(l.arch)},"type":"lora","size_bytes":${l.size_bytes},"cached":${l.cached}}'
 		}
 		embs := st.engine.list_embeddings()
 		mut emb_rows := []string{cap: embs.len}

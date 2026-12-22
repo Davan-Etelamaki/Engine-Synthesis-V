@@ -457,7 +457,7 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 				out_ops << item.json_str()
 			}
 			ui_payload := '{"action":"run_layer_ops","params":{"ops":[${out_ops.join(',')}]}}'
-			return ImageAgentToolOutcome{ ok: true, ui_action_json: ui_payload, result_json: '{"ok":true,"queued":${arr.len},"emitted":true}', summary: 'Queued ${arr.len} layer op(s)' }
+			return ImageAgentToolOutcome{ ok: true, ui_action_json: ui_payload, result_json: '{"ok":true,"queued":${arr.len},"emitted":true,"note":"Client-only stack mutation queued; subsequent server edits in this turn still see the pre-run_layer_ops image, so run stack/text/svg ops after server pixel edits."}', summary: 'Queued ${arr.len} layer op(s)' }
 		}
 		'run_preprocessor_preview' {
 			return exec_agent_preprocessor_preview(mut s, args_map, entry_epoch)
@@ -628,6 +628,9 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 				ask_options:     opts
 				allow_free_text: allow_ft
 			}
+		}
+		'list_skills', 'read_skill', 'save_skill', 'delete_skill' {
+			return exec_agent_skill_tool(mut s, tool_name, args_map)
 		}
 		'web_search', 'web_fetch' {
 			if voidptr(tool_ctx) == unsafe { nil } || !tool_ctx.enabled {

@@ -890,6 +890,10 @@ fn resolve_live_lora_and_adapters(mut eng DiffusionEngine, plan &WorkflowPlan, a
 		cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
 		return err
 	}
+	validate_resolved_lora_compat(resolved_loras, arch, bb_opt) or {
+		cleanup_live_lora_accum(mut bb_mut, mut acc, stream)
+		return err
+	}
 	mut shared_tmp_bytes := max_shared_tmp_bytes
 	if shared_tmp_bytes > 0 {
 		shared_tmp = cuda.malloc_device(shared_tmp_bytes) or {
