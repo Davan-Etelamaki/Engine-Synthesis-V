@@ -672,8 +672,14 @@ fn (mut m Qwen4ExpModel) stage_step_metadata_and_embed(batch ForwardBatch, bsz i
 	}
 }
 
+// compute_mrope_sections partitions rotary_dim / 2 frequency pairs across (T, H, W).
+// loader.ModelConfig does not currently expose an explicit mrope_section field, so this
+// returns the balanced fallback partition summing to half_rot.
 pub fn compute_mrope_sections(rotary_dim int) (int, int, int) {
 	half_rot := rotary_dim / 2
+	if half_rot <= 0 {
+		return 0, 0, 0
+	}
 	sec_t := (half_rot + 2) / 3
 	sec_h := (half_rot + 1) / 3
 	sec_w := half_rot - sec_t - sec_h
@@ -794,6 +800,9 @@ fn (mut m Qwen4ExpModel) prepare_mrope_3d_positions(batch ForwardBatch, rows int
 
 fn (m &Qwen4ExpModel) apply_mrope_3d_f16(rows int, num_q_heads int, num_kv_heads int, head_dim int, rotary_dim int, theta f32, orig_max int) int {
 	sec_t, sec_h, sec_w := compute_mrope_sections(rotary_dim)
+	if sec_t < 0 || sec_h < 0 || sec_w < 0 || sec_t + sec_h + sec_w != rotary_dim / 2 {
+		return -1
+	}
 	return cuda.rope_mrope_3d_yarn_f16(m.act.q_buf, m.act.k_buf, m.kv_bufs.mrope_pos_t,
 		m.kv_bufs.mrope_pos_h, m.kv_bufs.mrope_pos_w, rows, num_q_heads, num_kv_heads, head_dim,
 		rotary_dim, sec_t, sec_h, sec_w, theta, m.yarn_fac, m.yarn_attn_factor(), 32.0, 1.0, orig_max, m.streams.compute)

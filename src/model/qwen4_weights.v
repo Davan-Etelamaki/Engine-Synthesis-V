@@ -412,15 +412,33 @@ fn (mut m Qwen4ExpModel) load_block_weights(mut sl loader.ShardLoader, idx int, 
 		pnc_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.norm_conv'])
 		pc_w, _, _, _, _, _, _, _, _ = m.try_load_first(mut sl, ['${pp}.conv1d'])
 		if !sl.dry_run && pk_w != unsafe { nil } {
+			key_proj_f16 := sl.load_host_f16_tensor('${pp}.key_proj') or {
+				return error('load_block_weights: failed to load ${pp}.key_proj: ${err}')
+			}
+			val_proj_f16 := sl.load_host_f16_tensor('${pp}.value_proj') or {
+				return error('load_block_weights: failed to load ${pp}.value_proj: ${err}')
+			}
+			norm_key_f16 := sl.load_host_f16_tensor('${pp}.norm_key') or {
+				return error('load_block_weights: failed to load ${pp}.norm_key: ${err}')
+			}
+			norm_qry_f16 := sl.load_host_f16_tensor('${pp}.norm_query') or {
+				return error('load_block_weights: failed to load ${pp}.norm_query: ${err}')
+			}
+			norm_cnv_f16 := sl.load_host_f16_tensor('${pp}.norm_conv') or {
+				return error('load_block_weights: failed to load ${pp}.norm_conv: ${err}')
+			}
+			conv1d_f16 := sl.load_host_f16_tensor('${pp}.conv1d') or {
+				return error('load_block_weights: failed to load ${pp}.conv1d: ${err}')
+			}
 			m.ple_state.loaded = true
 			m.ple_state.gpu_ready = pk_w != unsafe { nil } && pv_w != unsafe { nil } && pnk_w != unsafe { nil } && pnq_w != unsafe { nil } && pnc_w != unsafe { nil } && pc_w != unsafe { nil } && cuda.is_cuda_enabled()
 			m.ple_state.layer_idx = idx
-			m.ple_state.key_proj_f16 = sl.load_host_f16_tensor('${pp}.key_proj') or { []u16{} }
-			m.ple_state.val_proj_f16 = sl.load_host_f16_tensor('${pp}.value_proj') or { []u16{} }
-			m.ple_state.norm_key_f16 = sl.load_host_f16_tensor('${pp}.norm_key') or { []u16{} }
-			m.ple_state.norm_qry_f16 = sl.load_host_f16_tensor('${pp}.norm_query') or { []u16{} }
-			m.ple_state.norm_cnv_f16 = sl.load_host_f16_tensor('${pp}.norm_conv') or { []u16{} }
-			m.ple_state.conv1d_f16 = sl.load_host_f16_tensor('${pp}.conv1d') or { []u16{} }
+			m.ple_state.key_proj_f16 = key_proj_f16
+			m.ple_state.val_proj_f16 = val_proj_f16
+			m.ple_state.norm_key_f16 = norm_key_f16
+			m.ple_state.norm_qry_f16 = norm_qry_f16
+			m.ple_state.norm_cnv_f16 = norm_cnv_f16
+			m.ple_state.conv1d_f16 = conv1d_f16
 		}
 	}
 
@@ -553,7 +571,9 @@ pub fn (mut m Qwen4ExpModel) load_weights(dry_run bool) !int {
 	if m.cfg.embed_host && !dry_run {
 		vocab_sz := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 151936 }
 		hid_sz := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-		free_b, _ := cuda.mem_info_bytes() or { u64(0), u64(0) }
+		free_b, _ := cuda.mem_info_bytes() or {
+			return error('load_weights: failed to query GPU free memory for UVA embed offload: ${err}')
+		}
 		uva_plan := plan_uva_embed_offload(vocab_sz, hid_sz, 2, free_b, u64(2) * 1024 * 1024 * 1024)
 		if tbl := new_host_embed_table_uva(vocab_sz, hid_sz, 2, true, uva_plan.use_uva || m.cfg.embed_host) {
 			m.host_embed = tbl

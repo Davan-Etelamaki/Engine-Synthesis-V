@@ -572,7 +572,6 @@ fn (t &UnigramTokenizer) encode_segment(text string, is_first_segment bool) []u3
 			continue
 		}
 		byte_start := bounds[ci]
-		mut matched_any := false
 		for cj := ci + 1; cj <= m; cj++ {
 			byte_end := bounds[cj]
 			if byte_end - byte_start > max_len {
@@ -587,12 +586,13 @@ fn (t &UnigramTokenizer) encode_segment(text string, is_first_segment bool) []u3
 					best_prev[cj] = ci
 					best_id[cj] = id
 				}
-				matched_any = true
 			}
 		}
 		// Fallback on a single UTF-8 codepoint: use <0xNN> byte tokens only when ALL bytes
 		// of the codepoint exist in the byte-token table; otherwise emit 1 <unk> per codepoint.
-		if !matched_any || best_prev[ci + 1] == -1 {
+		// Always consider relaxing ci -> ci + 1 whenever the fallback score improves best_score[ci + 1].
+		fb_score := best_score[ci] - 100.0
+		if fb_score > best_score[ci + 1] {
 			cp_start := bounds[ci]
 			cp_end := bounds[ci + 1]
 			mut all_bytes_present := true
@@ -602,15 +602,12 @@ fn (t &UnigramTokenizer) encode_segment(text string, is_first_segment bool) []u3
 					break
 				}
 			}
-			fb_score := best_score[ci] - 100.0
-			if fb_score > best_score[ci + 1] {
-				best_score[ci + 1] = fb_score
-				best_prev[ci + 1] = ci
-				if all_bytes_present {
-					best_id[ci + 1] = unigram_byte_fb_sentinel
-				} else {
-					best_id[ci + 1] = t.unk_id
-				}
+			best_score[ci + 1] = fb_score
+			best_prev[ci + 1] = ci
+			if all_bytes_present {
+				best_id[ci + 1] = unigram_byte_fb_sentinel
+			} else {
+				best_id[ci + 1] = t.unk_id
 			}
 		}
 	}

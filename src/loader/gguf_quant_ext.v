@@ -239,6 +239,116 @@ pub fn encode_gguf_minimal(arch string, tensors []GgufTensorInfo, split_idx u16,
 	return out
 }
 
+fn skip_gguf_kv_value(data []u8, data_len u64, off_in u64, vtype u32, depth int) !u64 {
+	if depth > 4 {
+		return error('GGUF array nesting depth exceeds limit (${depth} > 4)')
+	}
+	const_max_str := u64(16 * 1024 * 1024)
+	const_max_arr := u64(1_048_576)
+	mut off := off_in
+	if off > data_len {
+		return error('truncated GGUF kv value offset')
+	}
+	match vtype {
+		0, 1 { // uint8, int8
+			if data_len - off < 1 {
+				return error('truncated GGUF 1-byte kv value')
+			}
+			return off + 1
+		}
+		7 { // bool
+			if data_len - off < 1 {
+				return error('truncated GGUF bool kv value')
+			}
+			if data[int(off)] > 1 {
+				return error('invalid GGUF bool kv value: ${data[int(off)]}')
+			}
+			return off + 1
+		}
+		2, 3 { // uint16, int16
+			if data_len - off < 2 {
+				return error('truncated GGUF 2-byte kv value')
+			}
+			return off + 2
+		}
+		4, 5, 6 { // uint32, int32, float32
+			if data_len - off < 4 {
+				return error('truncated GGUF 4-byte kv value')
+			}
+			return off + 4
+		}
+		10, 11, 12 { // uint64, int64, float64
+			if data_len - off < 8 {
+				return error('truncated GGUF 8-byte kv value')
+			}
+			return off + 8
+		}
+		8 { // string
+			if data_len - off < 8 {
+				return error('truncated GGUF string len')
+			}
+			vlen := rd_u64_le(data, int(off))
+			off += 8
+			if vlen > const_max_str {
+				return error('GGUF string length exceeds limit: ${vlen}')
+			}
+			if vlen > data_len - off {
+				return error('truncated GGUF string val')
+			}
+			return off + vlen
+		}
+		9 { // array
+			if data_len - off < 12 {
+				return error('truncated GGUF array header')
+			}
+			elem_type := rd_u32_le(data, int(off))
+			off += 4
+			arr_len := rd_u64_le(data, int(off))
+			off += 8
+			if arr_len > const_max_arr {
+				return error('GGUF array length exceeds limit: ${arr_len}')
+			}
+			if elem_type in [u32(0), 1, 7] {
+				if arr_len > data_len - off {
+					return error('truncated GGUF array payload')
+				}
+				if elem_type == 7 {
+					for i in 0 .. int(arr_len) {
+						if data[int(off) + i] > 1 {
+							return error('invalid GGUF bool array element: ${data[int(off) + i]}')
+						}
+					}
+				}
+				return off + arr_len
+			} else if elem_type in [u32(2), 3] {
+				if arr_len > (data_len - off) / 2 {
+					return error('truncated GGUF 2-byte array payload')
+				}
+				return off + arr_len * 2
+			} else if elem_type in [u32(4), 5, 6] {
+				if arr_len > (data_len - off) / 4 {
+					return error('truncated GGUF 4-byte array payload')
+				}
+				return off + arr_len * 4
+			} else if elem_type in [u32(10), 11, 12] {
+				if arr_len > (data_len - off) / 8 {
+					return error('truncated GGUF 8-byte array payload')
+				}
+				return off + arr_len * 8
+			} else if elem_type in [u32(8), 9] {
+				for _ in 0 .. int(arr_len) {
+					off = skip_gguf_kv_value(data, data_len, off, elem_type, depth + 1)!
+				}
+				return off
+			}
+			return error('unsupported GGUF array element type: ${elem_type}')
+		}
+		else {
+			return error('unsupported GGUF kv value type ${vtype}')
+		}
+	}
+}
+
 pub fn parse_gguf_buffer(data []u8) !GgufManifest {
 	if data.len < 24 {
 		return error('gguf buffer too short: ${data.len} < 24')
@@ -252,6 +362,7 @@ pub fn parse_gguf_buffer(data []u8) !GgufManifest {
 		return error('unsupported GGUF version: ${version}')
 	}
 	const_max_count := u64(1_048_576)
+	const_max_str := u64(16 * 1024 * 1024)
 	tensor_count := rd_u64_le(data, 8)
 	kv_count := rd_u64_le(data, 16)
 	if tensor_count > const_max_count || kv_count > const_max_count {
@@ -269,6 +380,9 @@ pub fn parse_gguf_buffer(data []u8) !GgufManifest {
 		}
 		klen_u64 := rd_u64_le(data, int(off))
 		off += 8
+		if klen_u64 > const_max_str {
+			return error('GGUF kv key length exceeds limit: ${klen_u64}')
+		}
 		if klen_u64 > data_len - off || data_len - off - klen_u64 < 4 {
 			return error('truncated GGUF kv key')
 		}
@@ -277,86 +391,117 @@ pub fn parse_gguf_buffer(data []u8) !GgufManifest {
 		off += klen_u64
 		vtype := rd_u32_le(data, int(off))
 		off += 4
-		match vtype {
-			8 { // string
-				if data_len - off < 8 {
-					return error('truncated GGUF string len')
-				}
-				vlen_u64 := rd_u64_le(data, int(off))
-				off += 8
-				if vlen_u64 > data_len - off {
-					return error('truncated GGUF string val')
-				}
-				vlen := int(vlen_u64)
-				val := data[int(off)..int(off) + vlen].bytestr()
-				off += vlen_u64
-				if key == 'general.architecture' {
-					arch = val
-				}
+		if vtype == 8 { // string
+			if data_len - off < 8 {
+				return error('truncated GGUF string len')
 			}
-			2 { // uint16
-				if data_len - off < 2 {
-					return error('truncated GGUF u16 val')
-				}
-				val := rd_u16_le(data, int(off))
-				off += 2
-				if key == 'split.no' {
-					split_idx = val
-				} else if key == 'split.count' {
-					split_count = val
-				}
+			vlen_u64 := rd_u64_le(data, int(off))
+			off += 8
+			if vlen_u64 > const_max_str {
+				return error('GGUF string length exceeds limit: ${vlen_u64}')
 			}
-			4 { // uint32
-				if data_len - off < 4 {
-					return error('truncated GGUF u32 val')
-				}
-				off += 4
+			if vlen_u64 > data_len - off {
+				return error('truncated GGUF string val')
 			}
-			10 { // uint64
-				if data_len - off < 8 {
-					return error('truncated GGUF u64 val')
-				}
-				off += 8
+			vlen := int(vlen_u64)
+			val := data[int(off)..int(off) + vlen].bytestr()
+			off += vlen_u64
+			if key == 'general.architecture' {
+				arch = val
 			}
-			else {
-				return error('unsupported GGUF kv value type ${vtype} for key ${key}')
+		} else if vtype == 2 { // uint16
+			if data_len - off < 2 {
+				return error('truncated GGUF u16 val')
+			}
+			val := rd_u16_le(data, int(off))
+			off += 2
+			if key == 'split.no' {
+				split_idx = val
+			} else if key == 'split.count' {
+				split_count = val
+			}
+		} else {
+			off = skip_gguf_kv_value(data, data_len, off, vtype, 0) or {
+				return error('${err.msg()} for key ${key}')
 			}
 		}
 	}
 
 	mut tensors := []GgufTensorInfo{cap: int(tensor_count)}
+	mut tensor_byte_sizes := []u64{cap: int(tensor_count)}
+	mut seen_names := map[string]bool{}
 	for _ in 0 .. int(tensor_count) {
 		if data_len - off < 8 {
 			return error('truncated GGUF tensor name len')
 		}
 		nlen_u64 := rd_u64_le(data, int(off))
 		off += 8
+		if nlen_u64 == 0 {
+			return error('empty GGUF tensor name')
+		}
+		if nlen_u64 > const_max_str {
+			return error('GGUF tensor name length exceeds limit: ${nlen_u64}')
+		}
 		if nlen_u64 > data_len - off || data_len - off - nlen_u64 < 4 {
 			return error('truncated GGUF tensor name')
 		}
 		nlen := int(nlen_u64)
 		tname := data[int(off)..int(off) + nlen].bytestr()
 		off += nlen_u64
+		if tname in seen_names {
+			return error('duplicate GGUF tensor name: ${tname}')
+		}
+		seen_names[tname] = true
 		ndims := int(rd_u32_le(data, int(off)))
 		off += 4
-		if ndims < 0 || ndims > 8 || u64(ndims) * 8 + 12 > data_len - off {
+		if ndims < 1 || ndims > 8 || u64(ndims) * 8 + 12 > data_len - off {
 			return error('invalid or truncated GGUF tensor dims for ${tname}')
 		}
 		mut dims := []u64{cap: ndims}
+		mut nelems := u64(1)
 		for _ in 0 .. ndims {
-			dims << rd_u64_le(data, int(off))
+			d := rd_u64_le(data, int(off))
 			off += 8
+			if d == 0 {
+				return error('invalid zero GGUF tensor dim for ${tname}')
+			}
+			if nelems > (~u64(0)) / d {
+				return error('GGUF tensor dim overflow for ${tname}')
+			}
+			nelems *= d
+			dims << d
 		}
 		tid := rd_u32_le(data, int(off))
 		off += 4
 		toff := rd_u64_le(data, int(off))
 		off += 8
 		qfmt := quant_format_from_ggml_id(tid)!
+		tbytes := quant_tensor_bytes(qfmt, nelems)!
+		if toff > (~u64(0)) - tbytes {
+			return error('GGUF tensor offset overflow for ${tname}')
+		}
+		tensor_byte_sizes << tbytes
 		tensors << GgufTensorInfo{
 			name:   tname
 			dims:   dims
 			quant:  qfmt
 			offset: toff
+		}
+	}
+	if off > (~u64(0)) - 31 {
+		return error('GGUF data section alignment overflow')
+	}
+	data_start := ((off + 31) / 32) * 32
+	for i, t in tensors {
+		tbytes := tensor_byte_sizes[i]
+		if data_start > (~u64(0)) - t.offset || data_start + t.offset > (~u64(0)) - tbytes {
+			return error('GGUF tensor absolute offset overflow for ${t.name}')
+		}
+		if data_len > data_start {
+			data_avail := data_len - data_start
+			if t.offset > data_avail || tbytes > data_avail - t.offset {
+				return error('GGUF tensor offset out of bounds for ${t.name}: off=${t.offset} bytes=${tbytes} avail=${data_avail}')
+			}
 		}
 	}
 	return GgufManifest{

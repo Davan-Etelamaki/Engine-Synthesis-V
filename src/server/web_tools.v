@@ -1034,11 +1034,15 @@ fn wait_obscura_proc(mut p os.Process, ch chan ObscuraRenderResult) {
 }
 
 fn render_with_obscura(url string, cfg WebToolsConfig) ?string {
-	// Fail closed for unpinned JS rendering when allowed_nets is empty so a headless
-	// renderer cannot issue unvalidated internal/loopback subresource fetches.
+	// Require explicit opt-in and non-empty allowed_nets plus URL/SSRF validation
+	// before invoking the headless renderer.
+	if os.getenv('ESV_ENABLE_OBSCURA').trim_space() != '1' {
+		return none
+	}
 	if cfg.allowed_nets.trim_space().len == 0 {
 		return none
 	}
+	validate_fetch_url(url, cfg.allowed_nets) or { return none }
 	binp := resolve_obscura_bin(cfg)
 	if binp.len == 0 {
 		return none

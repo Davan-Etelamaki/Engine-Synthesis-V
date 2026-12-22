@@ -576,6 +576,16 @@ fn run_serve_mode(mut store config.ConfigStore, mut opts server.ServerOptions, s
 		disk_tier_summary = 'disk=${snap.disk_tier_path}(o_direct=${vol_probe.o_direct_supported},qd=${vol_probe.recommended_queue_depth},lock=${lock_ok},${vol_probe.read_bw_mb_s:.0f}MB/s)'
 	}
 	mut handler_ptr := &handler
+	bind_host_norm := opts.host.trim_space().to_lower()
+	is_loopback := bind_host_norm in ['127.0.0.1', '::1', 'localhost']
+	has_auth := opts.api_key.len > 0 || token_store.http_token_hash.len > 0
+		|| opts.scoped_auth.is_configured()
+		|| os.getenv('ESV_SCOPED_API_KEYS').trim_space().len > 0 || cidr_rules.len > 0
+	allow_unauth := os.getenv('ESV_ALLOW_UNAUTHENTICATED').trim_space() == '1'
+	if !is_loopback && !has_auth && !allow_unauth {
+		eprintln('[engine-synthesis] security error: refusing non-loopback bind (${opts.host}) without auth (configure --api-key/ESV_API_KEY, ESV_SCOPED_API_KEYS, or --allowed-cidrs, bind to 127.0.0.1/::1/localhost, or set ESV_ALLOW_UNAUTHENTICATED=1 for local dev/test)')
+		exit(2)
+	}
 	bind_addr := '${opts.host}:${snap.port}'
 	mut listener := if opts.host == '0.0.0.0' || opts.host == '::' || opts.host == '' {
 		net.listen_tcp(.ip6, '[::]:${snap.port}', dualstack: true) or {

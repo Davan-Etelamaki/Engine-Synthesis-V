@@ -74,7 +74,9 @@ fn (mut h Handler) handle_anthropic_count_tokens(req http.Request) http.Response
 		return err_resp(.bad_request, 'messages must be a non-empty array', 'invalid_request_error')
 	}
 	tools := cognition.canonicalize_tools(parse_anthropic_tools(req_map))
-	fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
+	fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0) or {
+		return err_resp(.bad_request, err.msg(), 'invalid_request_error')
+	}
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
 	tpl_effort := map_template_reasoning_effort(fwd_extras.reasoning_effort)
@@ -171,8 +173,12 @@ fn (mut h Handler) handle_responses_compact(req http.Request) http.Response {
 	}
 
 	encrypted := sign_compaction_summary(effective_compaction_secret(h.compaction_secret), summary)
-	resp_id := h.next_hex_id('resp')
-	cmp_id := h.next_hex_id('cmp')
+	resp_id := h.next_hex_id('resp') or {
+		return responses_err(.internal_server_error, 'ID generation failed', 'server_error', '', 'id_generation_failed')
+	}
+	cmp_id := h.next_hex_id('cmp') or {
+		return responses_err(.internal_server_error, 'ID generation failed', 'server_error', '', 'id_generation_failed')
+	}
 	created := time.now().unix()
 	out_toks := if comp_toks > 0 { comp_toks } else { h.encode_prompt_tokens(summary).len }
 	tot_toks := prompt_toks + out_toks

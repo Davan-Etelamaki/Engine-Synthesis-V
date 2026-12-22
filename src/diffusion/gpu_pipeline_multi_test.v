@@ -470,7 +470,8 @@ fn test_multi_ext_parity_helpers_preview_and_cache() {
 	assert cut_out[0] == embeds[0]
 	assert math.abs(f64(cut_out[2]) - 3.6) < 1e-4
 
-	// Reference AdaIN helper: zero-weight no-op, eps CFG, and flow mode.
+	// Reference AdaIN helper: zero-weight/zero-sigma no-op, eps CFG (x0-space parity with flow),
+	// v-prediction x0-space conversion, and flow mode.
 	cond := [f32(1.0), 2.0, 3.0, 4.0]
 	uncond := [f32(0.0), 1.0, 2.0, 3.0]
 	lat := [f32(5.0), 6.0, 7.0, 8.0]
@@ -478,14 +479,44 @@ fn test_multi_ext_parity_helpers_preview_and_cache() {
 	c0, u0 := multi_apply_reference_adain_host(.eps, cond, uncond, lat, ref, 1, 4, 0.5, true,
 		ReferenceGuideConfig{})!
 	assert c0 == cond && u0 == uncond
+	cs0, us0 := multi_apply_reference_adain_host(.eps, cond, uncond, lat, ref, 1, 4, 0.0, true,
+		ReferenceGuideConfig{
+			weight:         1.0
+			style_fidelity: 0.5
+		})!
+	assert cs0 == cond && us0 == uncond
 
 	c_eps, u_eps := multi_apply_reference_adain_host(.eps, cond, uncond, lat, ref, 1, 4, 0.5,
 		true, ReferenceGuideConfig{
 			weight:         1.0
 			style_fidelity: 0.5
 		})!
+	c_flow_cfg, u_flow_cfg := multi_apply_reference_adain_host(.flow, cond, uncond, lat, ref,
+		1, 4, 0.5, true, ReferenceGuideConfig{
+			weight:         1.0
+			style_fidelity: 0.5
+		})!
 	assert c_eps.len == 4 && u_eps.len == 4
-	assert c_eps != cond
+	for i := 0; i < 4; i++ {
+		assert math.abs(f64(c_eps[i] - c_flow_cfg[i])) < 1e-4
+		assert math.abs(f64(u_eps[i] - u_flow_cfg[i])) < 1e-4
+		// Analytical oracle: eps_adj_c = (lat - ref) / 0.5 = [-10, -12, -14, -16]
+		expected_c := (f64(lat[i]) - f64(ref[i])) / 0.5
+		assert math.abs(f64(c_eps[i]) - expected_c) < 1e-3
+	}
+
+	c_vpred, u_vpred := multi_apply_reference_adain_host(.v_prediction, cond, uncond, lat, ref,
+		1, 4, 0.5, false, ReferenceGuideConfig{
+			weight:         1.0
+			style_fidelity: 0.5
+		})!
+	assert u_vpred == uncond
+	denom := 1.0 + 0.5 * 0.5
+	sqrt_denom := math.sqrt(denom)
+	for i := 0; i < 4; i++ {
+		expected_v := (f64(lat[i]) - denom * f64(ref[i])) / (0.5 * sqrt_denom)
+		assert math.abs(f64(c_vpred[i]) - expected_v) < 1e-3
+	}
 
 	c_flow, u_flow := multi_apply_reference_adain_host(.flow, cond, uncond, lat, ref, 1, 4,
 		0.5, false, ReferenceGuideConfig{

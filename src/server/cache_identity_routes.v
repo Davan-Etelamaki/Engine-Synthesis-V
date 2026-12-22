@@ -742,9 +742,39 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 				pt_ref.free_page(pid)
 			}
 		}
+		mut cleared_offloaded := 0
+		for i := 1; i < sched_ref.radix_tree.nodes.len; i++ {
+			if !sched_ref.radix_tree.nodes[i].alive || sched_ref.radix_tree.nodes[i].page_id >= 0 {
+				continue
+			}
+			if sched_ref.radix_tree.nodes[i].offloaded_phash != 0
+				|| sched_ref.radix_tree.nodes[i].offloaded_to_ram
+				|| sched_ref.radix_tree.nodes[i].compacted_offloaded_phashes.len > 0 {
+				if sched_ref.radix_tree.nodes[i].gdn_checkpoint_id >= 0 {
+					sched_ref.gdn_milestones.evict_slot(sched_ref.radix_tree.nodes[i].gdn_checkpoint_id)
+					sched_ref.radix_tree.nodes[i].gdn_checkpoint_id = -1
+				}
+				sched_ref.radix_tree.nodes[i].offloaded_phash = 0
+				sched_ref.radix_tree.nodes[i].offloaded_to_ram = false
+				sched_ref.radix_tree.nodes[i].compacted_offloaded_phashes = []u64{}
+				cleared_offloaded++
+			}
+		}
+		mut dropped := true
+		for dropped {
+			dropped = false
+			for i := sched_ref.radix_tree.nodes.len - 1; i >= 1; i-- {
+				if sched_ref.radix_tree.nodes[i].alive
+					&& sched_ref.radix_tree.nodes[i].page_id < 0
+					&& sched_ref.radix_tree.nodes[i].children.len == 0 {
+					sched_ref.radix_tree.drop_offloaded_node(i)
+					dropped = true
+				}
+			}
+		}
 		unsafe {
 			*cr_ptr = ram_cnt
-			*cx_ptr = ev.len
+			*cx_ptr = ev.len + cleared_offloaded
 			*ps_ptr = pt_ref.pinned_sys_count()
 		}
 	})

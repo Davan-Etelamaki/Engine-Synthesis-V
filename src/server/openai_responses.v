@@ -294,7 +294,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 						return false
 					}
 				}
-				rs_id := h_ptr.next_hex_id('rs')
+				rs_id := h_ptr.next_hex_id('rs') or { return false }
 				idx := st.output_index
 				if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"reasoning","id":${jstr(rs_id)},"status":"in_progress","summary":[],"content":[]}') {
 					return false
@@ -317,7 +317,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 						return false
 					}
 				}
-				msg_id := h_ptr.next_hex_id('msg')
+				msg_id := h_ptr.next_hex_id('msg') or { return false }
 				idx := st.output_index
 				if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}') {
 					return false
@@ -345,9 +345,13 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 						return false
 					}
 				}
-				call_id := h_ptr.next_hex_id('call')
+				call_id := h_ptr.next_hex_id('call') or { return false }
 				is_cust := custom_names[td.name]
-				item_id := if is_cust { h_ptr.next_hex_id('ctc') } else { h_ptr.next_hex_id('fc') }
+				item_id := if is_cust {
+					h_ptr.next_hex_id('ctc') or { return false }
+				} else {
+					h_ptr.next_hex_id('fc') or { return false }
+				}
 				idx := st.output_index
 				st.has_message_or_tool = true
 				st.tc_streaming = true
@@ -438,7 +442,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			schema := find_tool_schema_json(prep.tools, rep.name)
 			args_json := cognition.normalize_tool_args_json(rep.args, schema)
 			was_streaming := st.tc_streaming
-			call_id := if was_streaming { st.tc_call_id } else { h_ptr.next_hex_id('call') }
+			call_id := if was_streaming { st.tc_call_id } else { h_ptr.next_hex_id('call') or { return false } }
 			idx := st.output_index
 			st.has_message_or_tool = true
 			st.tool_calls << tokenizer.ChatToolCall{
@@ -449,7 +453,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			}
 			is_cust := if was_streaming { st.tc_is_custom } else { custom_names[rep.name] }
 			if is_cust {
-				ctc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('ctc') }
+				ctc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('ctc') or { return false } }
 				raw_inp := extract_custom_tool_input(rep_tc, args_json)
 				if !was_streaming {
 					if !st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(ctc_id)},"call_id":${jstr(call_id)},"name":${jstr(rep.name)},"input":"","status":"in_progress"}') {
@@ -469,7 +473,7 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				st.completed_items << ctc_item
 				st.output_index++
 			} else {
-				fc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('fc') }
+				fc_id := if was_streaming { st.tc_id } else { h_ptr.next_hex_id('fc') or { return false } }
 				if was_streaming {
 					cur_args := st.tc_args_sb.str()
 					close_frag := closing_tool_args_fragment(StreamedToolArgState{
@@ -587,7 +591,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 			}
 			schema := find_tool_schema_json(prep.tools, tc.name)
 			args_json := cognition.normalize_tool_args_json(tc.args, schema)
-			call_id := h.next_hex_id('call')
+			call_id := h.next_hex_id('call') or {
+				return StoredResponse{}, 'error', 0, 0, esv_step, false
+			}
 			idx := st.output_index
 			st.has_message_or_tool = true
 			st.tool_calls << tokenizer.ChatToolCall{
@@ -597,7 +603,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				arguments: args_json
 			}
 			if custom_names[tc.name] {
-				ctc_id := h.next_hex_id('ctc')
+				ctc_id := h.next_hex_id('ctc') or {
+					return StoredResponse{}, 'error', 0, 0, esv_step, false
+				}
 				raw_inp := extract_custom_tool_input(tc, args_json)
 				_ = st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"custom_tool_call","id":${jstr(ctc_id)},"call_id":${jstr(call_id)},"name":${jstr(tc.name)},"input":"","status":"in_progress"}')
 				_ = st.emit(send_event, 'response.custom_tool_call_input.delta', '"item_id":${jstr(ctc_id)},"output_index":${idx},"delta":${jstr(raw_inp)}')
@@ -606,7 +614,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 				_ = st.emit(send_event, 'response.output_item.done', '"item_id":${jstr(ctc_id)},"output_index":${idx},"item":${ctc_item}')
 				st.completed_items << ctc_item
 			} else {
-				fc_id := h.next_hex_id('fc')
+				fc_id := h.next_hex_id('fc') or {
+					return StoredResponse{}, 'error', 0, 0, esv_step, false
+				}
 				_ = st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"function_call","id":${jstr(fc_id)},"call_id":${jstr(call_id)},"name":${jstr(tc.name)},"arguments":"","status":"in_progress"}')
 				_ = st.emit(send_event, 'response.function_call_arguments.delta', '"item_id":${jstr(fc_id)},"output_index":${idx},"delta":${jstr(args_json)}')
 				_ = st.emit(send_event, 'response.function_call_arguments.done', '"item_id":${jstr(fc_id)},"output_index":${idx},"arguments":${jstr(args_json)}')
@@ -618,7 +628,9 @@ fn (mut h Handler) run_responses_stream(prep PreparedResponsesRequest, resp_id s
 		}
 	}
 	if !st.has_message_or_tool {
-		msg_id := h.next_hex_id('msg')
+		msg_id := h.next_hex_id('msg') or {
+			return StoredResponse{}, 'error', 0, 0, esv_step, false
+		}
 		idx := st.output_index
 		_ = st.emit(send_event, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}')
 		_ = st.emit(send_event, 'response.content_part.added', '"item_id":${jstr(msg_id)},"output_index":${idx},"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}')
@@ -734,7 +746,9 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		return responses_err_from('${err}', 'input')
 	}
 
-	resp_id := h.next_hex_id('resp')
+	resp_id := h.next_hex_id('resp') or {
+		return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
+	}
 	created := time.now().unix()
 
 	if prep.stream {
@@ -800,7 +814,9 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		}
 		schema := find_tool_schema_json(prep.tools, tc.name)
 		args_json := cognition.normalize_tool_args_json(tc.args, schema)
-		call_id := h.next_hex_id('call')
+		call_id := h.next_hex_id('call') or {
+			return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
+		}
 		tcalls << tokenizer.ChatToolCall{
 			id:        call_id
 			call_type: 'function'
@@ -808,11 +824,15 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 			arguments: args_json
 		}
 		if prep.custom_tool_names[tc.name] {
-			ctc_id := h.next_hex_id('ctc')
+			ctc_id := h.next_hex_id('ctc') or {
+				return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
+			}
 			raw_inp := extract_custom_tool_input(tc, args_json)
 			fc_items << resp_custom_tool_call_item_json(ctc_id, call_id, tc.name, raw_inp, 'completed')
 		} else {
-			fc_id := h.next_hex_id('fc')
+			fc_id := h.next_hex_id('fc') or {
+				return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
+			}
 			fc_items << resp_function_call_item_json(fc_id, call_id, tc.name, args_json, 'completed')
 		}
 	}
@@ -848,10 +868,16 @@ fn (mut h Handler) handle_responses(req http.Request) http.Response {
 		} else {
 			''
 		}
-		out_items << resp_reasoning_item_json_enc(h.next_hex_id('rs'), item_status, reasoning_txt, enc_c)
+		rs_id := h.next_hex_id('rs') or {
+			return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
+		}
+		out_items << resp_reasoning_item_json_enc(rs_id, item_status, reasoning_txt, enc_c)
 	}
 	if text.trim_space().len > 0 || fc_items.len == 0 {
-		out_items << resp_item_json(h.next_hex_id('msg'), item_status, text)
+		msg_id := h.next_hex_id('msg') or {
+			return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
+		}
+		out_items << resp_item_json(msg_id, item_status, text)
 	}
 	for fci in fc_items {
 		out_items << fci
@@ -897,7 +923,10 @@ fn (mut h Handler) stream_responses_map(m map[string]json2.Any, mut conn net.Tcp
 		return
 	}
 
-	resp_id := h.next_hex_id('resp')
+	resp_id := h.next_hex_id('resp') or {
+		write_http_response(mut conn, err_resp(.internal_server_error, 'ID generation failed', 'server_error'), false) or {}
+		return
+	}
 	created := time.now().unix()
 	mut emit := &SseEmitState{}
 	mut conn_ptr := &conn

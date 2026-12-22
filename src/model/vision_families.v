@@ -5,6 +5,7 @@ import os
 // D2-14: Multi-family vision towers & sibling mmproj auto-discovery.
 
 pub enum VisionTowerFamily {
+	unknown
 	qwen_vl
 	deepseek_v41
 	hy4f
@@ -229,17 +230,24 @@ pub fn all_vision_tower_specs() []VisionTowerSpec {
 	]
 }
 
+fn unknown_vision_tower_spec() VisionTowerSpec {
+	return VisionTowerSpec{
+		family:         .unknown
+		canonical_name: 'unknown'
+	}
+}
+
 pub fn vision_tower_spec_for(family VisionTowerFamily) VisionTowerSpec {
 	for s in all_vision_tower_specs() {
 		if s.family == family {
 			return s
 		}
 	}
-	return all_vision_tower_specs()[0]
+	return unknown_vision_tower_spec()
 }
 
 // detect_vision_tower_family resolves a vision tower family first by explicit model_type/arch
-// hint, then by tensor prefix signatures, falling back to qwen_vl.
+// hint, then by tensor prefix signatures, returning .unknown when nothing matches.
 pub fn detect_vision_tower_family(arch_or_model_type string, tensor_names []string) VisionTowerSpec {
 	specs := all_vision_tower_specs()
 	key := arch_or_model_type.to_lower().trim_space()
@@ -265,7 +273,7 @@ pub fn detect_vision_tower_family(arch_or_model_type string, tensor_names []stri
 			}
 		}
 	}
-	return specs[0]
+	return unknown_vision_tower_spec()
 }
 
 // compute_vision_grid_tokens returns (grid_t, merged_h, merged_w, total_tokens) enforcing
@@ -320,6 +328,9 @@ fn discover_sibling_mmproj(model_dir string, model_stem string, family VisionTow
 		return error('model_dir does not exist: ${model_dir}')
 	}
 	spec := vision_tower_spec_for(family)
+	if family == .unknown || spec.family == .unknown {
+		return error('unknown vision tower family for mmproj discovery in ${model_dir}')
+	}
 	stem_l := model_stem.to_lower().trim_space()
 	entries := os.ls(model_dir) or { return error('failed to list ${model_dir}: ${err}') }
 

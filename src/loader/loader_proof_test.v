@@ -792,3 +792,168 @@ fn test_rans256_decode_rejects_trailing_garbage_and_bad_state() {
 		assert false, 'rans256_decode_symbols must reject corrupted final state'
 	}
 }
+
+fn test_load_model_config_rope_scaling_and_head_geometry_validation() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_cfg_val_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	cfg_path := os.join_path(tmp_dir, 'config.json')
+	bad_cfgs := [
+		'{"model_type":"qwen3","rope_scaling":"invalid"}',
+		'{"model_type":"qwen3","rope_parameters":123}',
+		'{"model_type":"qwen3","rope_scaling":{"factor":0.0}}',
+		'{"model_type":"qwen3","rope_scaling":{"factor":-2.0}}',
+		'{"model_type":"qwen3","rope_theta":0.0}',
+		'{"model_type":"qwen3","rope_scaling":{"rope_theta":-10000.0}}',
+		'{"model_type":"qwen3","partial_rotary_factor":1.5}',
+		'{"model_type":"qwen3","partial_rotary_factor":0.0}',
+		'{"model_type":"qwen3","rope_scaling":{"original_max_position_embeddings":-1}}',
+		'{"model_type":"qwen3","num_attention_heads":12,"num_key_value_heads":5,"head_dim":64}',
+		'{"model_type":"qwen3","num_attention_heads":8,"num_key_value_heads":4,"head_dim":63}',
+		'{"model_type":"qwen3","num_attention_heads":8,"num_key_value_heads":4,"head_dim":66,"partial_rotary_factor":0.5}',
+		'{"model_type":"qwen3","num_attention_heads":8,"num_key_value_heads":4,"hidden_size":510}',
+		'{"model_type":"qwen3","num_attention_heads":-2,"num_key_value_heads":1,"head_dim":64}',
+	]
+	for i, bad in bad_cfgs {
+		os.write_file(cfg_path, bad) or { panic(err) }
+		if _ := load_model_config(tmp_dir) {
+			assert false, 'bad config #${i} must fail closed: ${bad}'
+		}
+	}
+	// Valid rope_scaling + divisible head geometry must succeed.
+	ok_cfg := '{"model_type":"qwen3","num_hidden_layers":1,"num_attention_heads":8,"num_key_value_heads":4,"head_dim":64,"hidden_size":512,"vocab_size":256,"rope_scaling":{"factor":2.0,"rope_theta":500000.0,"original_max_position_embeddings":4096}}'
+	os.write_file(cfg_path, ok_cfg) or { panic(err) }
+	cfg := load_model_config(tmp_dir) or {
+		assert false, 'valid rope_scaling config failed: ${err}'
+		return
+	}
+	assert math.abs(f64(cfg.rope_factor) - 2.0) < 1e-6
+	assert math.abs(f64(cfg.rope_theta) - 500000.0) < 1e-1
+	assert cfg.original_max_position_embeddings == 4096
+}
+
+fn test_parse_gguf_all_13_kv_types_and_tensor_validation() {
+	mut buf := []u8{}
+	q4bin_put_u32(mut buf, gguf_magic_u32)
+	q4bin_put_u32(mut buf, u32(3))
+	q4bin_put_u64(mut buf, u64(1))  // 1 tensor
+	q4bin_put_u64(mut buf, u64(13)) // all 13 GGUF KV value types
+	// 0: uint8
+	wr_gguf_str(mut buf, 'k.u8'); q4bin_put_u32(mut buf, 0); buf << u8(7)
+	// 1: int8
+	wr_gguf_str(mut buf, 'k.i8'); q4bin_put_u32(mut buf, 1); buf << u8(0xff)
+	// 2: uint16
+	wr_gguf_str(mut buf, 'split.count'); q4bin_put_u32(mut buf, 2); wr_u16_le(mut buf, 1)
+	// 3: int16
+	wr_gguf_str(mut buf, 'k.i16'); q4bin_put_u32(mut buf, 3); wr_u16_le(mut buf, 0xfff0)
+	// 4: uint32
+	wr_gguf_str(mut buf, 'k.u32'); q4bin_put_u32(mut buf, 4); q4bin_put_u32(mut buf, 42)
+	// 5: int32
+	wr_gguf_str(mut buf, 'k.i32'); q4bin_put_u32(mut buf, 5); q4bin_put_u32(mut buf, 0xffffffff)
+	// 6: float32
+	wr_gguf_str(mut buf, 'k.f32'); q4bin_put_u32(mut buf, 6); q4bin_put_u32(mut buf, math.f32_bits(1.5))
+	// 7: bool
+	wr_gguf_str(mut buf, 'k.bool'); q4bin_put_u32(mut buf, 7); buf << u8(1)
+	// 8: string
+	wr_gguf_str(mut buf, 'general.architecture'); q4bin_put_u32(mut buf, 8); wr_gguf_str(mut buf, 'llama')
+	// 9: array of 2 strings
+	wr_gguf_str(mut buf, 'k.arr'); q4bin_put_u32(mut buf, 9); q4bin_put_u32(mut buf, 8); q4bin_put_u64(mut buf, 2)
+	wr_gguf_str(mut buf, 'a'); wr_gguf_str(mut buf, 'bc')
+	// 10: uint64
+	wr_gguf_str(mut buf, 'k.u64'); q4bin_put_u32(mut buf, 10); q4bin_put_u64(mut buf, 99)
+	// 11: int64
+	wr_gguf_str(mut buf, 'k.i64'); q4bin_put_u32(mut buf, 11); q4bin_put_u64(mut buf, ~u64(0))
+	// 12: float64
+	wr_gguf_str(mut buf, 'k.f64'); q4bin_put_u32(mut buf, 12); q4bin_put_u64(mut buf, math.f64_bits(2.25))
+	// 1 valid F32 tensor [4] = 16 bytes at offset 0
+	wr_gguf_str(mut buf, 'blk.0.w')
+	q4bin_put_u32(mut buf, 1)
+	q4bin_put_u64(mut buf, 4)
+	q4bin_put_u32(mut buf, quant_format_spec(.f32).ggml_type_id)
+	q4bin_put_u64(mut buf, 0)
+	// Pad to 32-byte alignment + 16 bytes of tensor payload.
+	for (buf.len % 32) != 0 {
+		buf << u8(0)
+	}
+	for _ in 0 .. 16 {
+		buf << u8(0)
+	}
+	mf := parse_gguf_buffer(buf) or { panic('expected valid 13-type GGUF to parse: ${err}') }
+	assert mf.arch == 'llama'
+	assert mf.tensors.len == 1 && mf.tensors[0].name == 'blk.0.w'
+
+	// Sabotage: empty tensor name must fail.
+	bad_empty := encode_gguf_minimal('llama', [
+		GgufTensorInfo{name: '', dims: [u64(4)], quant: .f32, offset: 0},
+	], 0, 1)
+	mut got_err := ''
+	parse_gguf_buffer(bad_empty) or { got_err = err.msg() }
+	assert got_err.contains('empty GGUF tensor name'), 'got: ${got_err}'
+
+	// Sabotage: duplicate tensor name must fail.
+	bad_dup := encode_gguf_minimal('llama', [
+		GgufTensorInfo{name: 'dup', dims: [u64(4)], quant: .f32, offset: 0},
+		GgufTensorInfo{name: 'dup', dims: [u64(4)], quant: .f32, offset: 16},
+	], 0, 1)
+	got_err = ''
+	parse_gguf_buffer(bad_dup) or { got_err = err.msg() }
+	assert got_err.contains('duplicate GGUF tensor name'), 'got: ${got_err}'
+
+	// Sabotage: zero dim must fail.
+	bad_zero := encode_gguf_minimal('llama', [
+		GgufTensorInfo{name: 'z', dims: [u64(4), 0], quant: .f32, offset: 0},
+	], 0, 1)
+	got_err = ''
+	parse_gguf_buffer(bad_zero) or { got_err = err.msg() }
+	assert got_err.contains('zero GGUF tensor dim'), 'got: ${got_err}'
+
+	// Sabotage: dim overflow must fail.
+	bad_ovf := encode_gguf_minimal('llama', [
+		GgufTensorInfo{name: 'o', dims: [u64(1) << 40, u64(1) << 40], quant: .f32, offset: 0},
+	], 0, 1)
+	got_err = ''
+	parse_gguf_buffer(bad_ovf) or { got_err = err.msg() }
+	assert got_err.contains('dim overflow'), 'got: ${got_err}'
+
+	// Sabotage: out-of-bounds tensor offset with payload present must fail.
+	mut bad_off := encode_gguf_minimal('llama', [
+		GgufTensorInfo{name: 'oob', dims: [u64(4)], quant: .f32, offset: 32},
+	], 0, 1)
+	for (bad_off.len % 32) != 0 {
+		bad_off << u8(0)
+	}
+	for _ in 0 .. 16 {
+		bad_off << u8(0)
+	}
+	got_err = ''
+	parse_gguf_buffer(bad_off) or { got_err = err.msg() }
+	assert got_err.contains('offset out of bounds'), 'got: ${got_err}'
+}
+
+fn test_read_tensor_loc_prefix_reads_only_4_bytes() {
+	tmp_dir := os.join_path(os.temp_dir(), 'es_prefix_read_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	p := os.join_path(tmp_dir, 'model.safetensors')
+	mut payload := []u8{len: 64}
+	payload[0] = 0x2d
+	payload[1] = 0xd1
+	payload[2] = 0xdc
+	payload[3] = 0x00
+	os.write_file(p, payload.bytestr()) or { panic(err) }
+	loc := TensorLoc{
+		shard_path: p
+		meta:       TensorMeta{
+			name:   'l.mul1'
+			length: 64
+		}
+	}
+	got := read_tensor_loc_prefix(loc, 4) or { panic(err) }
+	assert got.len == 4
+	assert got == [u8(0x2d), 0xd1, 0xdc, 0x00]
+}

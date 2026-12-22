@@ -193,6 +193,7 @@ pub mut:
 	clip_pretokenizer      bool
 	eow_byte_id            [256]u32
 	has_eow_byte_id        [256]bool
+	missing_byte_count     int
 }
 
 fn (mut t BpeTokenizer) build_decode_arena() {
@@ -400,12 +401,28 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 	}
 	mut byte_id := [256]u32{}
 	mut has_byte_id := [256]bool{}
+	mut missing_bytes := 0
+	mut first_missing := -1
 	for b_int := 0; b_int < 256; b_int++ {
 		r := gpt2_byte_to_rune[b_int]
 		if id := v[r.str()] {
 			byte_id[b_int] = id
 			has_byte_id[b_int] = true
+		} else {
+			hex_tok := '<0x${b_int:02X}>'
+			if bid := v[hex_tok] {
+				byte_id[b_int] = bid
+				has_byte_id[b_int] = true
+			} else {
+				if first_missing < 0 {
+					first_missing = b_int
+				}
+				missing_bytes++
+			}
 		}
+	}
+	if missing_bytes > 0 {
+		eprintln('[bpe] WARNING: incomplete byte vocab at load: ${missing_bytes}/256 bytes missing (first missing: 0x${first_missing:02X})')
 	}
 	dense_prefix := if pair_merges.len >= 4096 { default_dense_prefix } else { 256 }
 	mut has_pair_table := false
@@ -428,10 +445,11 @@ pub fn new_bpe_tokenizer(vocab map[string]u32, merge_list []string, added_tokens
 		segment_cache:  map[string][]u32{}
 		segment_order:  []string{}
 		shared_cache:   new_bpe_word_cache()
-		pair_table:     pair_table
-		has_pair_table: has_pair_table
-		short_cache:    new_short_pretoken_cache(1024)
-		added_ac:       new_added_token_automaton(added)
+		pair_table:         pair_table
+		has_pair_table:     has_pair_table
+		short_cache:        new_short_pretoken_cache(1024)
+		added_ac:           new_added_token_automaton(added)
+		missing_byte_count: missing_bytes
 	}
 	tok.build_decode_arena()
 	// Pre-warm common chat/JSON/code words so encode_readonly starts hot.

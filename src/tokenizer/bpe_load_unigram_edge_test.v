@@ -359,3 +359,32 @@ fn test_bpe_load_added_tokens_bounds_and_collisions() {
 		assert got_err.contains(c[2]), '${c[0]}: expected "${c[2]}", got "${got_err}"'
 	}
 }
+
+fn test_unigram_viterbi_fallback_relaxes_when_score_improves() {
+	// Path 0->1->2 via 'a' (-1.0) + fallback 'b' (-100.0) = -101.0 beats
+	// path 0->2 via 'ab' (-500.0), and 'bc' (-1000.0) makes matched_any true at ci=1.
+	// Previously ci=1 matched 'bc' and best_prev[2] was 0 (!= -1), skipping fallback 1->2!
+	mut t := UnigramTokenizer{
+		vocab:         {
+			'<unk>': u32(0)
+			'a':     u32(1)
+			'ab':    u32(2)
+			'bc':    u32(3)
+			'c':     u32(4)
+		}
+		pieces:        [
+			UnigramPiece{token: '<unk>', score: -10.0},
+			UnigramPiece{token: 'a', score: -1.0},
+			UnigramPiece{token: 'ab', score: -500.0},
+			UnigramPiece{token: 'bc', score: -1000.0},
+			UnigramPiece{token: 'c', score: -1.0},
+		]
+		unk_id:        0
+		max_piece_len: 8
+		add_dummy_pfx: false
+	}
+	ids := t.encode('abc')
+	// Best path must use 'a' (1), fallback <unk> (0) for 'b', and 'c' (4) = -102.0
+	// (beats 'ab'+'c' = -501.0 and 'a'+'bc' = -1001.0).
+	assert ids == [u32(1), 0, 4], 'expected [1, 0, 4], got ${ids}'
+}

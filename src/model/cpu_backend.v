@@ -1,5 +1,6 @@
 module model
 
+import loader
 import math
 import time
 import weight_reader
@@ -39,16 +40,27 @@ struct CpuQwen35Layer {
 
 pub struct CpuQwen35Model {
 pub:
-	served_name  string
-	hidden_size  int
-	inter_size   int
-	num_layers   int
-	vocab_size   int
-	eps          f32
-	embed_tokens []u16
-	lm_head      []u16
-	final_norm   []f32
-	layers       []CpuQwen35Layer
+	served_name        string
+	hidden_size        int
+	inter_size         int
+	num_layers         int
+	vocab_size         int
+	eps                f32
+	full_attn_interval int
+	num_q_heads        int
+	num_kv_heads       int
+	head_dim           int
+	rotary_dim         int
+	rope_theta         f32
+	gdn_num_k_heads    int
+	gdn_num_v_heads    int
+	gdn_k_head_dim     int
+	gdn_v_head_dim     int
+	gdn_conv_kernel    int
+	embed_tokens       []u16
+	lm_head            []u16
+	final_norm         []f32
+	layers             []CpuQwen35Layer
 }
 
 // Multi-model CPU registry: holds multiple concurrently loaded models keyed by served_name.
@@ -141,9 +153,41 @@ fn cpu_rms_norm_1plus_inplace(mut x []f32, off int, dim int, w []f32, eps f32) {
 	}
 }
 
-fn load_cpu_qwen35_model(served_name string, plain_st_path string) !CpuQwen35Model {
+fn load_cpu_qwen35_model(served_name string, model_dir string, plain_st_path string) !CpuQwen35Model {
+	cfg := loader.load_model_config(model_dir)!
+	if cfg.num_hidden_layers <= 0 || cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.vocab_size <= 0 {
+		return error('cpu_backend: invalid core dims in config (layers=${cfg.num_hidden_layers}, hidden=${cfg.hidden_size}, inter=${cfg.intermediate_size}, vocab=${cfg.vocab_size})')
+	}
+	if cfg.full_attention_interval <= 0 || cfg.rms_norm_eps <= 0 || cfg.rope_theta <= 0 {
+		return error('cpu_backend: invalid attention/norm params in config (interval=${cfg.full_attention_interval}, eps=${cfg.rms_norm_eps}, rope_theta=${cfg.rope_theta})')
+	}
+	if cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 || cfg.head_dim <= 0 {
+		return error('cpu_backend: invalid full-attn dims in config (q_heads=${cfg.num_attention_heads}, kv_heads=${cfg.num_key_value_heads}, head_dim=${cfg.head_dim})')
+	}
+	if cfg.num_attention_heads % cfg.num_key_value_heads != 0 {
+		return error('cpu_backend: num_attention_heads (${cfg.num_attention_heads}) not divisible by num_key_value_heads (${cfg.num_key_value_heads})')
+	}
+	rotary_dim := if cfg.rotary_dim > 0 {
+		cfg.rotary_dim
+	} else if cfg.partial_rotary_factor > 0 {
+		int(f32(cfg.head_dim) * cfg.partial_rotary_factor)
+	} else {
+		cfg.head_dim
+	}
+	if rotary_dim <= 0 || rotary_dim > cfg.head_dim || rotary_dim % 2 != 0 {
+		return error('cpu_backend: invalid rotary_dim (${rotary_dim}) for head_dim (${cfg.head_dim})')
+	}
+	if cfg.linear_num_key_heads <= 0 || cfg.linear_num_value_heads <= 0 || cfg.linear_key_head_dim <= 0 || cfg.linear_value_head_dim <= 0 || cfg.linear_conv_kernel_dim <= 0 {
+		return error('cpu_backend: invalid linear-attn dims in config (k_heads=${cfg.linear_num_key_heads}, v_heads=${cfg.linear_num_value_heads}, k_dim=${cfg.linear_key_head_dim}, v_dim=${cfg.linear_value_head_dim}, conv_k=${cfg.linear_conv_kernel_dim})')
+	}
+	if cfg.linear_num_key_heads != cfg.linear_num_value_heads {
+		return error('cpu_backend: unsupported linear_num_key_heads (${cfg.linear_num_key_heads}) != linear_num_value_heads (${cfg.linear_num_value_heads})')
+	}
 	store := weight_reader.open_safetensors_store(plain_st_path)!
 	_, emb := store.read_tensor_bf16_u16('model.language_model.embed_tokens.weight')!
+	if i64(emb.len) < i64(cfg.vocab_size) * i64(cfg.hidden_size) {
+		return error('cpu_backend: embed_tokens len ${emb.len} < vocab*hidden (${i64(cfg.vocab_size) * i64(cfg.hidden_size)})')
+	}
 	lm_head := if store.has_tensor('lm_head.weight') {
 		_, lh := store.read_tensor_bf16_u16('lm_head.weight')!
 		lh
@@ -151,11 +195,14 @@ fn load_cpu_qwen35_model(served_name string, plain_st_path string) !CpuQwen35Mod
 		emb
 	}
 	final_norm := store.read_tensor_1d('model.language_model.norm.weight')!
-	num_layers := 24
+	if final_norm.len != cfg.hidden_size {
+		return error('cpu_backend: final_norm len ${final_norm.len} != hidden_size (${cfg.hidden_size})')
+	}
+	num_layers := cfg.num_hidden_layers
 	mut layers := []CpuQwen35Layer{cap: num_layers}
 	for l in 0 .. num_layers {
 		pfx := 'model.language_model.layers.${l}'
-		is_full := ((l + 1) % 4) == 0
+		is_full := ((l + 1) % cfg.full_attention_interval) == 0
 		in_norm := store.read_tensor_1d('${pfx}.input_layernorm.weight')!
 		post_norm := store.read_tensor_1d('${pfx}.post_attention_layernorm.weight')!
 		_, gp := store.read_tensor_bf16_u16('${pfx}.mlp.gate_proj.weight')!
@@ -214,31 +261,44 @@ fn load_cpu_qwen35_model(served_name string, plain_st_path string) !CpuQwen35Mod
 		}
 	}
 	return CpuQwen35Model{
-		served_name:  served_name
-		hidden_size:  1024
-		inter_size:   3584
-		num_layers:   num_layers
-		vocab_size:   248320
-		eps:          f32(1e-6)
-		embed_tokens: emb
-		lm_head:      lm_head
-		final_norm:   final_norm
-		layers:       layers
+		served_name:        served_name
+		hidden_size:        cfg.hidden_size
+		inter_size:         cfg.intermediate_size
+		num_layers:         num_layers
+		vocab_size:         cfg.vocab_size
+		eps:                cfg.rms_norm_eps
+		full_attn_interval: cfg.full_attention_interval
+		num_q_heads:        cfg.num_attention_heads
+		num_kv_heads:       cfg.num_key_value_heads
+		head_dim:           cfg.head_dim
+		rotary_dim:         rotary_dim
+		rope_theta:         cfg.rope_theta
+		gdn_num_k_heads:    cfg.linear_num_key_heads
+		gdn_num_v_heads:    cfg.linear_num_value_heads
+		gdn_k_head_dim:     cfg.linear_key_head_dim
+		gdn_v_head_dim:     cfg.linear_value_head_dim
+		gdn_conv_kernel:    cfg.linear_conv_kernel_dim
+		embed_tokens:       emb
+		lm_head:            lm_head
+		final_norm:         final_norm
+		layers:             layers
 	}
 }
 
-fn new_cpu_qwen35_state(max_seq int) CpuQwen35State {
-	mut conv_state := [][]f32{len: 24}
-	mut ssm_state := [][]f32{len: 24}
-	mut k_cache := [][]f32{len: 24}
-	mut v_cache := [][]f32{len: 24}
-	for l in 0 .. 24 {
-		if ((l + 1) % 4) == 0 {
-			k_cache[l] = []f32{len: max_seq * 2 * 256}
-			v_cache[l] = []f32{len: max_seq * 2 * 256}
+fn new_cpu_qwen35_state(m &CpuQwen35Model, max_seq int) CpuQwen35State {
+	kv_dim := m.num_kv_heads * m.head_dim
+	gdn_qkv_dim := 2 * m.gdn_num_k_heads * m.gdn_k_head_dim + m.gdn_num_v_heads * m.gdn_v_head_dim
+	mut conv_state := [][]f32{len: m.num_layers}
+	mut ssm_state := [][]f32{len: m.num_layers}
+	mut k_cache := [][]f32{len: m.num_layers}
+	mut v_cache := [][]f32{len: m.num_layers}
+	for l in 0 .. m.num_layers {
+		if ((l + 1) % m.full_attn_interval) == 0 {
+			k_cache[l] = []f32{len: max_seq * kv_dim}
+			v_cache[l] = []f32{len: max_seq * kv_dim}
 		} else {
-			conv_state[l] = []f32{len: 6144 * 4}
-			ssm_state[l] = []f32{len: 16 * 128 * 128}
+			conv_state[l] = []f32{len: gdn_qkv_dim * m.gdn_conv_kernel}
+			ssm_state[l] = []f32{len: m.gdn_num_v_heads * m.gdn_k_head_dim * m.gdn_v_head_dim}
 		}
 	}
 	return CpuQwen35State{
@@ -252,6 +312,13 @@ fn new_cpu_qwen35_state(max_seq int) CpuQwen35State {
 
 fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State, patch ?&EphemeralWeightPatch, compute_logits bool) int {
 	h := m.hidden_size
+	q_dim := m.num_q_heads * m.head_dim
+	kv_dim := m.num_kv_heads * m.head_dim
+	head_group := m.num_q_heads / m.num_kv_heads
+	half_rot := m.rotary_dim / 2
+	gdn_qk_dim := m.gdn_num_k_heads * m.gdn_k_head_dim
+	gdn_v_dim := m.gdn_num_v_heads * m.gdn_v_head_dim
+	gdn_qkv_dim := 2 * gdn_qk_dim + gdn_v_dim
 	mut x := []f32{len: h}
 	emb_off := i64(tok_id) * i64(h)
 	for i in 0 .. h {
@@ -263,61 +330,61 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 		h_norm := cpu_rms_norm_1plus(x, lw.in_norm, m.eps)
 
 		if lw.is_full_attn {
-			q_gate := cpu_bf16_matvec(lw.q_proj, h_norm, 4096, h)
-			mut k := cpu_bf16_matvec(lw.k_proj, h_norm, 512, h)
-			v := cpu_bf16_matvec(lw.v_proj, h_norm, 512, h)
+			q_gate := cpu_bf16_matvec(lw.q_proj, h_norm, q_dim * 2, h)
+			mut k := cpu_bf16_matvec(lw.k_proj, h_norm, kv_dim, h)
+			v := cpu_bf16_matvec(lw.v_proj, h_norm, kv_dim, h)
 
-			mut q := []f32{len: 2048}
-			mut gate := []f32{len: 2048}
-			for hd in 0 .. 8 {
-				src := hd * 512
-				dst := hd * 256
-				for d in 0 .. 256 {
+			mut q := []f32{len: q_dim}
+			mut gate := []f32{len: q_dim}
+			for hd in 0 .. m.num_q_heads {
+				src := hd * m.head_dim * 2
+				dst := hd * m.head_dim
+				for d in 0 .. m.head_dim {
 					q[dst + d] = q_gate[src + d]
-					gate[dst + d] = q_gate[src + 256 + d]
+					gate[dst + d] = q_gate[src + m.head_dim + d]
 				}
-				cpu_rms_norm_1plus_inplace(mut q, dst, 256, lw.q_norm, m.eps)
+				cpu_rms_norm_1plus_inplace(mut q, dst, m.head_dim, lw.q_norm, m.eps)
 			}
-			for kvh in 0 .. 2 {
-				cpu_rms_norm_1plus_inplace(mut k, kvh * 256, 256, lw.k_norm, m.eps)
+			for kvh in 0 .. m.num_kv_heads {
+				cpu_rms_norm_1plus_inplace(mut k, kvh * m.head_dim, m.head_dim, lw.k_norm, m.eps)
 			}
-			for d in 0 .. 32 {
-				freq := 1.0 / math.pow(10000000.0, f64(2 * d) / 64.0)
+			for d in 0 .. half_rot {
+				freq := 1.0 / math.pow(f64(m.rope_theta), f64(2 * d) / f64(m.rotary_dim))
 				ang := f64(pos) * freq
 				cs := f32(math.cos(ang))
 				sn := f32(math.sin(ang))
-				for hd in 0 .. 8 {
-					off := hd * 256
+				for hd in 0 .. m.num_q_heads {
+					off := hd * m.head_dim
 					x0 := q[off + d]
-					x1 := q[off + d + 32]
+					x1 := q[off + d + half_rot]
 					q[off + d] = x0 * cs - x1 * sn
-					q[off + d + 32] = x0 * sn + x1 * cs
+					q[off + d + half_rot] = x0 * sn + x1 * cs
 				}
-				for kvh in 0 .. 2 {
-					off := kvh * 256
+				for kvh in 0 .. m.num_kv_heads {
+					off := kvh * m.head_dim
 					x0 := k[off + d]
-					x1 := k[off + d + 32]
+					x1 := k[off + d + half_rot]
 					k[off + d] = x0 * cs - x1 * sn
-					k[off + d + 32] = x0 * sn + x1 * cs
+					k[off + d + half_rot] = x0 * sn + x1 * cs
 				}
 			}
-			kv_off := pos * 512
-			for i in 0 .. 512 {
+			kv_off := pos * kv_dim
+			for i in 0 .. kv_dim {
 				st.k_cache[l][kv_off + i] = k[i]
 				st.v_cache[l][kv_off + i] = v[i]
 			}
-			mut o := []f32{len: 2048}
-			scale := f32(1.0 / math.sqrt(256.0))
+			mut o := []f32{len: q_dim}
+			scale := f32(1.0 / math.sqrt(f64(m.head_dim)))
 			seq_len := pos + 1
 			mut scores := []f32{len: seq_len}
-			for hd in 0 .. 8 {
-				kvh := hd / 4
-				q_off := hd * 256
+			for hd in 0 .. m.num_q_heads {
+				kvh := hd / head_group
+				q_off := hd * m.head_dim
 				mut max_s := f32(-1e30)
 				for t in 0 .. seq_len {
-					k_off := t * 512 + kvh * 256
+					k_off := t * kv_dim + kvh * m.head_dim
 					mut dot := f32(0.0)
-					for d in 0 .. 256 {
+					for d in 0 .. m.head_dim {
 						dot += q[q_off + d] * st.k_cache[l][k_off + d]
 					}
 					s := dot * scale
@@ -335,46 +402,47 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				inv_s := f32(1.0) / sum_e
 				for t in 0 .. seq_len {
 					p := scores[t] * inv_s
-					v_off := t * 512 + kvh * 256
-					for d in 0 .. 256 {
+					v_off := t * kv_dim + kvh * m.head_dim
+					for d in 0 .. m.head_dim {
 						o[q_off + d] += p * st.v_cache[l][v_off + d]
 					}
 				}
-				for d in 0 .. 256 {
+				for d in 0 .. m.head_dim {
 					o[q_off + d] *= cpu_sigmoid(gate[q_off + d])
 				}
 			}
-			attn_out := cpu_bf16_matvec(lw.o_proj, o, h, 2048)
+			attn_out := cpu_bf16_matvec(lw.o_proj, o, h, q_dim)
 			for i in 0 .. h {
 				x[i] += attn_out[i]
 			}
 		} else {
-			qkv := cpu_bf16_matvec(lw.in_proj_qkv, h_norm, 6144, h)
-			z := cpu_bf16_matvec(lw.in_proj_z, h_norm, 2048, h)
-			a := cpu_bf16_matvec(lw.in_proj_a, h_norm, 16, h)
-			b := cpu_bf16_matvec(lw.in_proj_b, h_norm, 16, h)
-			mut conv_out := []f32{len: 6144}
-			for c in 0 .. 6144 {
-				cs_off := c * 4
-				st.conv_state[l][cs_off] = st.conv_state[l][cs_off + 1]
-				st.conv_state[l][cs_off + 1] = st.conv_state[l][cs_off + 2]
-				st.conv_state[l][cs_off + 2] = st.conv_state[l][cs_off + 3]
-				st.conv_state[l][cs_off + 3] = qkv[c]
-				sum := st.conv_state[l][cs_off] * lw.conv1d_w[cs_off] +
-					st.conv_state[l][cs_off + 1] * lw.conv1d_w[cs_off + 1] +
-					st.conv_state[l][cs_off + 2] * lw.conv1d_w[cs_off + 2] +
-					st.conv_state[l][cs_off + 3] * lw.conv1d_w[cs_off + 3]
+			qkv := cpu_bf16_matvec(lw.in_proj_qkv, h_norm, gdn_qkv_dim, h)
+			z := cpu_bf16_matvec(lw.in_proj_z, h_norm, gdn_v_dim, h)
+			a := cpu_bf16_matvec(lw.in_proj_a, h_norm, m.gdn_num_v_heads, h)
+			b := cpu_bf16_matvec(lw.in_proj_b, h_norm, m.gdn_num_v_heads, h)
+			mut conv_out := []f32{len: gdn_qkv_dim}
+			ck := m.gdn_conv_kernel
+			for c in 0 .. gdn_qkv_dim {
+				cs_off := c * ck
+				for ki in 0 .. ck - 1 {
+					st.conv_state[l][cs_off + ki] = st.conv_state[l][cs_off + ki + 1]
+				}
+				st.conv_state[l][cs_off + ck - 1] = qkv[c]
+				mut sum := f32(0.0)
+				for ki in 0 .. ck {
+					sum += st.conv_state[l][cs_off + ki] * lw.conv1d_w[cs_off + ki]
+				}
 				conv_out[c] = cpu_silu(sum)
 			}
-			mut o := []f32{len: 2048}
-			q_scale := f32(1.0 / math.sqrt(128.0))
-			for hd in 0 .. 16 {
-				q_off := hd * 128
-				k_off := 2048 + hd * 128
-				v_off := 4096 + hd * 128
+			mut o := []f32{len: gdn_v_dim}
+			q_scale := f32(1.0 / math.sqrt(f64(m.gdn_k_head_dim)))
+			for hd in 0 .. m.gdn_num_v_heads {
+				q_off := hd * m.gdn_k_head_dim
+				k_off := gdn_qk_dim + hd * m.gdn_k_head_dim
+				v_off := 2 * gdn_qk_dim + hd * m.gdn_v_head_dim
 				mut q_ss := f64(0.0)
 				mut k_ss := f64(0.0)
-				for d in 0 .. 128 {
+				for d in 0 .. m.gdn_k_head_dim {
 					qv := f64(conv_out[q_off + d])
 					kv := f64(conv_out[k_off + d])
 					q_ss += qv * qv
@@ -382,50 +450,51 @@ fn (m &CpuQwen35Model) forward_token(tok_id int, pos int, mut st CpuQwen35State,
 				}
 				q_inv := cpu_fast_invsqrt(f32(q_ss + 1e-6)) * q_scale
 				k_inv := cpu_fast_invsqrt(f32(k_ss + 1e-6))
-				mut qh := []f32{len: 128}
-				mut kh := []f32{len: 128}
-				for d in 0 .. 128 {
+				mut qh := []f32{len: m.gdn_k_head_dim}
+				mut kh := []f32{len: m.gdn_k_head_dim}
+				for d in 0 .. m.gdn_k_head_dim {
 					qh[d] = conv_out[q_off + d] * q_inv
 					kh[d] = conv_out[k_off + d] * k_inv
 				}
 				g := f32(math.exp(-math.exp(f64(lw.a_log[hd])) * f64(cpu_softplus(a[hd] + lw.dt_bias[hd]))))
 				beta := cpu_sigmoid(b[hd])
-				s_off := hd * 128 * 128
-				mut pred := []f32{len: 128}
-				for ki in 0 .. 128 {
-					row_off := s_off + ki * 128
+				s_off := hd * m.gdn_k_head_dim * m.gdn_v_head_dim
+				mut pred := []f32{len: m.gdn_v_head_dim}
+				for ki in 0 .. m.gdn_k_head_dim {
+					row_off := s_off + ki * m.gdn_v_head_dim
 					kk := kh[ki]
-					for vi in 0 .. 128 {
+					for vi in 0 .. m.gdn_v_head_dim {
 						sv := st.ssm_state[l][row_off + vi] * g
 						st.ssm_state[l][row_off + vi] = sv
 						pred[vi] += sv * kk
 					}
 				}
-				mut delta := []f32{len: 128}
-				for vi in 0 .. 128 {
+				mut delta := []f32{len: m.gdn_v_head_dim}
+				for vi in 0 .. m.gdn_v_head_dim {
 					delta[vi] = beta * (conv_out[v_off + vi] - pred[vi])
 				}
-				mut oh := []f32{len: 128}
-				for ki in 0 .. 128 {
-					row_off := s_off + ki * 128
+				mut oh := []f32{len: m.gdn_v_head_dim}
+				for ki in 0 .. m.gdn_k_head_dim {
+					row_off := s_off + ki * m.gdn_v_head_dim
 					kk := kh[ki]
 					qq := qh[ki]
-					for vi in 0 .. 128 {
+					for vi in 0 .. m.gdn_v_head_dim {
 						sv := st.ssm_state[l][row_off + vi] + kk * delta[vi]
 						st.ssm_state[l][row_off + vi] = sv
 						oh[vi] += sv * qq
 					}
 				}
 				mut o_ss := f64(0.0)
-				for vi in 0 .. 128 {
+				for vi in 0 .. m.gdn_v_head_dim {
 					o_ss += f64(oh[vi]) * f64(oh[vi])
 				}
-				o_inv := cpu_fast_invsqrt(f32(o_ss / 128.0 + f64(m.eps)))
-				for vi in 0 .. 128 {
-					o[q_off + vi] = oh[vi] * o_inv * lw.gdn_norm[vi] * cpu_silu(z[q_off + vi])
+				o_inv := cpu_fast_invsqrt(f32(o_ss / f64(m.gdn_v_head_dim) + f64(m.eps)))
+				z_off := hd * m.gdn_v_head_dim
+				for vi in 0 .. m.gdn_v_head_dim {
+					o[z_off + vi] = oh[vi] * o_inv * lw.gdn_norm[vi] * cpu_silu(z[z_off + vi])
 				}
 			}
-			attn_out := cpu_bf16_matvec(lw.out_proj, o, h, 2048)
+			attn_out := cpu_bf16_matvec(lw.out_proj, o, h, gdn_v_dim)
 			for i in 0 .. h {
 				x[i] += attn_out[i]
 			}
@@ -476,7 +545,7 @@ fn (m &CpuQwen35Model) generate_greedy(tok &BPETokenizer, prompt string, max_tok
 	sw := time.new_stopwatch()
 	prompt_ids := tok.encode(prompt)
 	max_seq := prompt_ids.len + max_tokens + 4
-	mut st := new_cpu_qwen35_state(max_seq)
+	mut st := new_cpu_qwen35_state(m, max_seq)
 	mut next_tok := 0
 	for i, tid in prompt_ids {
 		is_last := (i == prompt_ids.len - 1)
@@ -506,7 +575,7 @@ fn (m &CpuQwen35Model) generate_greedy(tok &BPETokenizer, prompt string, max_tok
 
 pub fn run_cpu_chat(model_dir string, plain_weights string, user_prompt string, max_tokens int, patch_path string) ! {
 	tok := load_bpe_tokenizer(model_dir)!
-	m := load_cpu_qwen35_model('qwen35-cpu', plain_weights)!
+	m := load_cpu_qwen35_model('qwen35-cpu', model_dir, plain_weights)!
 	mut patch_val := EphemeralWeightPatch{}
 	mut has_p := false
 	if patch_path.len > 0 {

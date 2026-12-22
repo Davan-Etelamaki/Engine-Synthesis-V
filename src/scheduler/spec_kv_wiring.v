@@ -268,10 +268,24 @@ fn (mut w SpecKvWiringState) step_kv_tier_and_vmm(step_no i64, page_size int) {
 	_ = w.shadow_pt.evict_lru_to_ram() or { -1 }
 	_ = w.shadow_pt.evict_vram_gdsf_to_ram(gdsf_cfg) or { -1 }
 	_ = w.shadow_pt.promote_from_ram(u64(step_no + 1)) or { -1 }
-	_ = w.shadow_pt.restore_page_from_host_h2d(u64(step_no + 1), 0, false, unsafe { nil },
-		cuda.Stream(unsafe { nil })) or { -1 }
-	_ = w.shadow_pt.restore_prefix_from_host(u64(step_no + 1), false) or { -1 }
-	_ = w.shadow_pt.restore_page(u64(step_no + 1), false) or { -1 }
+	shadow_key := u64(step_no + 1)
+	if w.shadow_pt.host_kv_pool.has_page(shadow_key, 0) {
+		if _ := w.shadow_pt.restore_page_from_host_h2d(shadow_key, 0, false, unsafe { nil },
+			cuda.Stream(unsafe { nil })) {
+		} else {
+			eprintln('[spec_kv_wiring] ERROR: restore_page_from_host_h2d key=${shadow_key} failed: ${err.msg()}')
+		}
+		if _ := w.shadow_pt.restore_prefix_from_host(shadow_key, false) {
+		} else {
+			eprintln('[spec_kv_wiring] ERROR: restore_prefix_from_host key=${shadow_key} failed: ${err.msg()}')
+		}
+	}
+	if w.shadow_pt.host_kv_pool.has_page(shadow_key, 0) || shadow_key in w.shadow_pt.ram_pages {
+		if _ := w.shadow_pt.restore_page(shadow_key, false) {
+		} else {
+			eprintln('[spec_kv_wiring] ERROR: restore_page key=${shadow_key} failed: ${err.msg()}')
+		}
+	}
 	if w.shadow_pt.pinned_sys_count() == 0 {
 		if sys_pid := w.shadow_pt.alloc_page(true) {
 			_ = w.shadow_pt.stash_pinned_sys('sys', [sys_pid], [u32(1)], 0) or {

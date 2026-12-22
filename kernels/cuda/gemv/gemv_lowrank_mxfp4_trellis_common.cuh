@@ -55,7 +55,8 @@ __device__ __forceinline__ float decode_ue4m3(uint8_t u) {
 }
 
 __device__ __forceinline__ float decode_ue8m0(uint8_t u) {
-    if (u == 0xFFu || u == 0x00u) return 0.0f;
+    if (u == 0x00u) return ldexpf(1.0f, -127);
+    if (u == 0xFFu) return __int_as_float(0x7fc00000);
     return __uint_as_float((uint32_t)u << 23);
 }
 #endif

@@ -492,7 +492,10 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	prog_hdr := req.header.get_custom('X-ES-Include-Progress') or { '' }
 	return_progress := parse_return_progress_opt(req_map, prog_hdr)
 	mut req_cap := &JobCapture{}
-	mut fwd_extras := with_capture_and_media(parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs),
+	parsed_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
+		return err_resp(.bad_request, err.msg(), 'invalid_request_error')
+	}
+	mut fwd_extras := with_capture_and_media(parsed_extras,
 		req_cap, []model.ImageEmbedSpan{}, []u32{})
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
@@ -568,7 +571,9 @@ fn (mut h Handler) handle_chat_completions(req http.Request) http.Response {
 	}
 	prompt := h.apply_auto_truncation_if_needed(req_map, cfg.max_seq_len, mut msgs, tools,
 		enable_think, preserve_think, custom_tpl, tokenizer.render_chat_prompt_with_effort(msgs,
-		tools, enable_think, preserve_think, custom_tpl, fwd_extras.reasoning_effort))
+		tools, enable_think, preserve_think, custom_tpl, fwd_extras.reasoning_effort)) or {
+		return err_resp(.bad_request, err.msg(), 'invalid_request_error')
+	}
 	mut init_extras := fwd_extras
 	if media.len > 0 {
 		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, media) or {

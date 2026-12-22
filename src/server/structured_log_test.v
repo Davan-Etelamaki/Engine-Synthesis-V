@@ -203,7 +203,7 @@ fn test_stream_failure_and_tool_execution_logging_and_strict_params() {
 	req_map['n'] = json2.Any(2)
 	req_map['best_of'] = json2.Any(3)
 	req_map['typical_p'] = json2.Any(0.75)
-	extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
+	extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0) or { panic(err) }
 	assert extras.min_tokens == 16
 	assert extras.n_branches == 2
 	assert extras.best_of == 3

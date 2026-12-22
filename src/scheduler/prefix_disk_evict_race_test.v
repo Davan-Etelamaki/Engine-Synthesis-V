@@ -100,8 +100,12 @@ fn new_disk_race_fixture(tag string, pool_pages int, num_prefix_pages int, page_
 	if !sa.gdn_milestones.persist_slab_by_hash(chashes[num_prefix_pages - 1], seed_slab) {
 		panic('seed persist_slab_by_hash failed')
 	}
+	// Clear chained_hash before evict_slot so only the in-memory slab is freed
+	// and the persisted disk-tier milestone hash entry remains for promotion.
+	seed_slab.chained_hash = 0
 	sa.gdn_milestones.evict_slot(1)
 	disk.flush_on_unload()
+	assert sa.gdn_milestones.has_disk_hash(chashes[num_prefix_pages - 1])
 
 	mut fx := &DiskRaceFixture{
 		tmp_dir:    tmp_dir

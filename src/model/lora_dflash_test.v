@@ -4,6 +4,7 @@
 module model
 
 import math
+import os
 import truth
 
 fn test_parse_lora_specs() {
@@ -154,4 +155,36 @@ fn test_dflash_tap_cap_floor_and_block2_chaining_and_cjk_cache() {
 	assert logits[0] == f32(1.0) && logits[1] == f32(2.0) && logits[4] == f32(5.0)
 	assert logits[2] < f32(-1e20) && logits[3] < f32(-1e20)
 	set_cjk_head_block_vocab([]string{})
+}
+
+fn test_dflash_config_validation_fail_closed() {
+	// Missing identifier must fail closed (P3-A-15).
+	if _ := parse_dflash_config_json('{}', false) {
+		assert false, 'empty dflash config must fail closed'
+	}
+	// Invalid numeric fields and head divisibility must fail closed.
+	bad_cfgs := [
+		'{"model_type":"dflash2","hidden_size":0}',
+		'{"model_type":"dflash2","num_hidden_layers":-1}',
+		'{"model_type":"dflash2","rms_norm_eps":0.0}',
+		'{"model_type":"dflash2","num_attention_heads":10,"num_key_value_heads":4}',
+	]
+	for bad in bad_cfgs {
+		if _ := parse_dflash_config_json(bad, false) {
+			assert false, 'invalid dflash config must fail closed: ${bad}'
+		}
+	}
+	// load_dflash_drafter must reject config missing required fields.
+	tmp := os.join_path(os.temp_dir(), 'es_dflash_req_${os.getpid()}')
+	os.rmdir_all(tmp) or {}
+	os.mkdir_all(tmp) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp) or {}
+	}
+	os.write_file(os.join_path(tmp, 'config.json'), '{"model_type":"dflash2","hidden_size":64}') or {
+		panic(err)
+	}
+	if _ := load_dflash_drafter(tmp, false) {
+		assert false, 'load_dflash_drafter must reject config missing num_hidden_layers/block_size'
+	}
 }

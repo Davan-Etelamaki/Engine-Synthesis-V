@@ -66,7 +66,9 @@ __device__ __forceinline__ float nc_mxfp4_relu_tanh2(
 }
 
 __device__ __forceinline__ float nc_ue8m0_to_f32(uint8_t s) {
-    return (s == 0u || s == 0xFFu) ? 0.0f : __uint_as_float((uint32_t)s << 23);
+    if (s == 0u) return ldexpf(1.0f, -127);
+    if (s == 0xFFu) return __int_as_float(0x7fc00000);
+    return __uint_as_float((uint32_t)s << 23);
 }
 
 #if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(__CUDA_ARCH_FAMILY_SPECIFIC__))

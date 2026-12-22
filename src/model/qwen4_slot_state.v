@@ -651,10 +651,10 @@ pub fn (mut m Qwen4ExpModel) join_proj_keep_aux() {
 }
 
 pub fn (mut m Qwen4ExpModel) commit_or_replay_proj_keep_slot(slot int, keep_end int, full_accept bool) ! {
-	m.gdn_bufs.proj_keep_active = false
 	if m.active_arch.family == .nemochonk {
 		if slot < 0 || m.device_arena.dry_run || !cuda.is_cuda_enabled() || !m.nc.loaded
 			|| slot >= m.nc.max_slots {
+			m.gdn_bufs.proj_keep_active = false
 			return
 		}
 		if slot < m.nc.stage_slot_valid.len && m.nc.stage_slot_valid[slot] {
@@ -664,15 +664,18 @@ pub fn (mut m Qwen4ExpModel) commit_or_replay_proj_keep_slot(slot int, keep_end 
 				m.restore_nemochonk_slot(slot)!
 			}
 		}
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
 	if m.manifest.cfg.gdn_layer_count() <= 0 {
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
 	if m.cfg.profile_stages && slot < 0 {
 		m.wire_model_mutable_integrations()
 	}
 	if slot < 0 || m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
 	if full_accept {
@@ -682,9 +685,11 @@ pub fn (mut m Qwen4ExpModel) commit_or_replay_proj_keep_slot(slot int, keep_end 
 			m.kv_bufs.last_md_bsz = 0
 		}
 		m.commit_gdn_stage(1, false)!
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
 	if keep_end <= 0 {
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
 	n_gdn := m.manifest.cfg.gdn_layer_count()
@@ -696,6 +701,7 @@ pub fn (mut m Qwen4ExpModel) commit_or_replay_proj_keep_slot(slot int, keep_end 
 		|| m.gdn_bufs.dt_bias_f32 == unsafe { nil } {
 		return
 	}
+	m.gdn_bufs.proj_keep_active = false
 	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
 	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
 	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
@@ -745,26 +751,27 @@ pub fn (mut m Qwen4ExpModel) replay_proj_keep_many_slots(slot_ids []i32, keep_co
 	if m.active_arch.family == .nemochonk {
 		return
 	}
-	was_active := m.gdn_bufs.proj_keep_active
-	m.gdn_bufs.proj_keep_active = false
 	if slot_ids.len != keep_counts.len {
 		return error('replay_proj_keep_many_slots: slot_ids.len=${slot_ids.len} != keep_counts.len=${keep_counts.len}')
 	}
 	num_lanes := slot_ids.len
 	if num_lanes <= 0 {
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
 	if num_lanes > 16 {
 		return error('replay_proj_keep_many_slots: num_lanes=${num_lanes} exceeds max 16')
 	}
 	if m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
 	n_gdn := m.manifest.cfg.gdn_layer_count()
 	if n_gdn <= 0 {
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
-	if !was_active {
+	if !m.gdn_bufs.proj_keep_active {
 		return error('replay_proj_keep_many_slots: proj_keep arena was not captured for this pass (num_lanes=${num_lanes})')
 	}
 	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
@@ -798,6 +805,7 @@ pub fn (mut m Qwen4ExpModel) replay_proj_keep_many_slots(slot_ids []i32, keep_co
 	m.stage_aux_h2d_async(voidptr(m.kv_bufs.d_slots), slot_ids.data, u64(num_lanes) * 4)!
 	m.kv_bufs.last_md_bsz = 0
 	m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_accept_path), keep_counts.data, u64(num_lanes) * 4)!
+	m.gdn_bufs.proj_keep_active = false
 	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
 	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
 	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }
@@ -847,9 +855,9 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_slot(slot int, accept_path []i32
 	if m.active_arch.family == .nemochonk {
 		return
 	}
-	m.gdn_bufs.proj_keep_active = false
 	eff_keep := if accept_path.len > 16 { 16 } else { accept_path.len }
 	if slot < 0 || eff_keep <= 0 || m.device_arena.dry_run || !cuda.is_cuda_enabled() {
+		m.gdn_bufs.proj_keep_active = false
 		return
 	}
 	n_gdn := m.manifest.cfg.gdn_layer_count()
@@ -865,6 +873,7 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_slot(slot int, accept_path []i32
 		m.gdn_bufs.d_accept_path = unsafe { &i32(cuda.malloc_device(64)!) }
 	}
 	m.stage_aux_h2d_async(voidptr(m.gdn_bufs.d_accept_path), accept_path.data, u64(eff_keep) * 4)!
+	m.gdn_bufs.proj_keep_active = false
 	lkh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
 	lvh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
 	hkd := if m.manifest.cfg.linear_key_head_dim > 0 { m.manifest.cfg.linear_key_head_dim } else { 128 }

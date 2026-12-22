@@ -453,6 +453,28 @@ pub fn (m &ModelManifest) find_tensors_prefix(prefix string) []TensorLoc {
 	return out
 }
 
+fn read_tensor_loc_prefix(loc TensorLoc, max_bytes u64) ![]u8 {
+	if loc.meta.length == 0 || max_bytes == 0 {
+		return []u8{}
+	}
+	want := if loc.meta.length < max_bytes { loc.meta.length } else { max_bytes }
+	if want > u64(0x7fffffff) {
+		return error('tensor ${loc.meta.name} prefix read exceeds max supported size (2 GiB - 1): ${want}')
+	}
+	if loc.data_offset > (~u64(0)) - loc.meta.offset {
+		return error('tensor ${loc.meta.name} offset overflow: ${loc.data_offset} + ${loc.meta.offset}')
+	}
+	mut f := os.open(loc.shard_path)!
+	defer {
+		f.close()
+	}
+	buf := f.read_bytes_at(int(want), loc.data_offset + loc.meta.offset)
+	if u64(buf.len) < want {
+		return error('short read on ${loc.shard_path} for ${loc.meta.name}: ${buf.len}/${want}')
+	}
+	return buf
+}
+
 pub fn read_tensor_loc_bytes(loc TensorLoc) ![]u8 {
 	if loc.meta.length == 0 {
 		return []u8{}
@@ -515,7 +537,7 @@ pub fn (m &ModelManifest) resolve_quant_tensor_meta(base_name string) ?QuantTens
 		cb_id := if mul1_loc := m.find_tensor('${base_name}.mul1') {
 			mut id := 2
 			if mul1_loc.shard_path.len > 0 || mul1_loc.meta.length > 0 {
-				raw := read_tensor_loc_bytes(mul1_loc) or {
+				raw := read_tensor_loc_prefix(mul1_loc, 4) or {
 					eprintln('[loader] ERROR: failed to read EXL3 codebook selector ${base_name}.mul1: ${err}')
 					return none
 				}

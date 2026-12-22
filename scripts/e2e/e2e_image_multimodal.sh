@@ -70,17 +70,35 @@ LOADED_LIVE_MODEL=""
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/esv_img_e2e_XXXXXX")"
 cleanup() {
+	local exit_rc=$?
+	local cleanup_rc=0
 	if [[ -n "$LOADED_LIVE_MODEL" ]]; then
 		local unload_body="${TMP_DIR}/cleanup_unload.json"
+		local unload_resp="${TMP_DIR}/cleanup_unload_resp.json"
+		local unload_code="000"
 		if jq -n --arg m "$LOADED_LIVE_MODEL" '{model:$m}' > "$unload_body" 2>/dev/null; then
-			curl -sS --max-time "$CURL_TIMEOUT" -o /dev/null \
+			set +e
+			unload_code="$(curl -sS --max-time "$CURL_TIMEOUT" -o "$unload_resp" -w '%{http_code}' \
 				-H 'Content-Type: application/json' "${AUTH_ARGS[@]}" \
 				-X POST --data-binary "@${unload_body}" \
-				"${BASE_URL}/v1/image/models/unload" >/dev/null 2>&1 || true
+				"${BASE_URL}/v1/image/models/unload")"
+			local curl_rc=$?
+			set -e
+			if [[ "$curl_rc" -ne 0 || "$unload_code" != "200" ]]; then
+				printf '[FAIL] cleanup POST /v1/image/models/unload (%s) failed: curl_rc=%d http=%s\n' \
+					"$LOADED_LIVE_MODEL" "$curl_rc" "$unload_code" >&2
+				cleanup_rc=1
+			fi
+		else
+			printf '[FAIL] cleanup failed to build unload JSON for %s\n' "$LOADED_LIVE_MODEL" >&2
+			cleanup_rc=1
 		fi
 		LOADED_LIVE_MODEL=""
 	fi
 	rm -rf "$TMP_DIR"
+	if [[ "$exit_rc" -eq 0 && "$cleanup_rc" -ne 0 ]]; then
+		exit "$cleanup_rc"
+	fi
 }
 trap cleanup EXIT
 
@@ -408,11 +426,11 @@ check_refresh() {
 		fail "POST /v1/image/refresh expected HTTP 200, got ${code}: $(cat "$out")"
 		return
 	fi
-	if ! jq -e '(.models_count | type) == "number" and (.errors | type) == "array"' "$out" >/dev/null 2>&1; then
-		fail "POST /v1/image/refresh invalid JSON: $(cat "$out")"
+	if ! jq -e '(.models_count | type) == "number" and (.models_count >= 1) and (.errors | type) == "array" and (.errors | length) == 0' "$out" >/dev/null 2>&1; then
+		fail "POST /v1/image/refresh invalid JSON, errors non-empty, or models_count < 1: $(cat "$out")"
 		return
 	fi
-	pass "POST /v1/image/refresh (HTTP 200)"
+	pass "POST /v1/image/refresh (HTTP 200, models_count>=1, errors=0)"
 }
 
 # 7. Default-DENY negative tests (must return HTTP 400, never 500)

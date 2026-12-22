@@ -2,28 +2,41 @@ module model
 
 import json2
 import loader
+import math
 import os
 
-fn json_int_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def int) int {
+fn json_int_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def int) !int {
 	if key in sub {
-		v := (sub[key] or { json2.Any(def) }).int()
-		return if v > 0 { v } else { def }
+		v := (sub[key] or { return error('dflash config field "${key}" is missing value') }).int()
+		if v <= 0 {
+			return error('dflash config field "${key}" must be > 0, got ${v}')
+		}
+		return v
 	}
 	if key in root {
-		v := (root[key] or { json2.Any(def) }).int()
-		return if v > 0 { v } else { def }
+		v := (root[key] or { return error('dflash config field "${key}" is missing value') }).int()
+		if v <= 0 {
+			return error('dflash config field "${key}" must be > 0, got ${v}')
+		}
+		return v
 	}
 	return def
 }
 
-fn json_f32_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def f32) f32 {
+fn json_f32_fallback(sub map[string]json2.Any, root map[string]json2.Any, key string, def f32) !f32 {
 	if key in sub {
-		v := (sub[key] or { json2.Any(def) }).f32()
-		return if v > 0.0 { v } else { def }
+		v := (sub[key] or { return error('dflash config field "${key}" is missing value') }).f32()
+		if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) || v <= 0.0 {
+			return error('dflash config field "${key}" must be finite > 0, got ${v}')
+		}
+		return v
 	}
 	if key in root {
-		v := (root[key] or { json2.Any(def) }).f32()
-		return if v > 0.0 { v } else { def }
+		v := (root[key] or { return error('dflash config field "${key}" is missing value') }).f32()
+		if math.is_nan(f64(v)) || math.is_inf(f64(v), 0) || v <= 0.0 {
+			return error('dflash config field "${key}" must be finite > 0, got ${v}')
+		}
+		return v
 	}
 	return def
 }
@@ -102,19 +115,26 @@ pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashC
 		arch_lower = archs[0].str().to_lower()
 	}
 	has_hfd := 'hfd' in root || 'hfd_metadata' in root || 'hfd' in sub
+	if !has_hfd && model_type.len == 0 && drafter_type.len == 0 && arch_lower.len == 0
+		&& 'dflash_config' !in root {
+		return error('dflash config missing required identifier (model_type, drafter_type, architectures, or dflash_config)')
+	}
 	kind := if has_hfd || model_type.contains('dfly') || drafter_type.contains('dfly')
 		|| arch_lower.contains('dfly') {
 		'dfly2'
 	} else {
 		'dflash2'
 	}
-	hidden_size := json_int_fallback(sub, root, 'hidden_size', 2048)
-	num_heads := json_int_fallback(sub, root, 'num_attention_heads', 16)
-	num_kv_heads := json_int_fallback(sub, root, 'num_key_value_heads', 4)
+	hidden_size := json_int_fallback(sub, root, 'hidden_size', 2048)!
+	num_heads := json_int_fallback(sub, root, 'num_attention_heads', 16)!
+	num_kv_heads := json_int_fallback(sub, root, 'num_key_value_heads', 4)!
+	if num_heads >= num_kv_heads && num_heads % num_kv_heads != 0 {
+		return error('dflash config invalid head ratio: num_attention_heads (${num_heads}) not divisible by num_key_value_heads (${num_kv_heads})')
+	}
 	default_hd := if num_heads > 0 && hidden_size >= num_heads { hidden_size / num_heads } else { 128 }
-	head_dim := json_int_fallback(sub, root, 'head_dim', default_hd)
+	head_dim := json_int_fallback(sub, root, 'head_dim', default_hd)!
 	inter_default := hidden_size * 3
-	inter_size := json_int_fallback(sub, root, 'intermediate_size', inter_default)
+	inter_size := json_int_fallback(sub, root, 'intermediate_size', inter_default)!
 	mut target_ids := []int{}
 	raw_ids := if 'target_layer_ids' in sub {
 		(sub['target_layer_ids'] or { json2.Any([]json2.Any{}) }).as_array()
@@ -127,22 +147,22 @@ pub fn parse_dflash_config_json(txt string, host_pinned_codebooks bool) !DFlashC
 	return DFlashConfig{
 		active:                true
 		kind:                  kind
-		num_hidden_layers:     json_int_fallback(sub, root, 'num_hidden_layers', 5)
+		num_hidden_layers:     json_int_fallback(sub, root, 'num_hidden_layers', 5)!
 		hidden_size:           hidden_size
 		intermediate_size:     inter_size
 		num_attention_heads:   num_heads
 		num_key_value_heads:   num_kv_heads
 		head_dim:              head_dim
-		sliding_window:        json_int_fallback(sub, root, 'sliding_window', 2048)
+		sliding_window:        json_int_fallback(sub, root, 'sliding_window', 2048)!
 		rope_theta:            json_rope_theta_fallback(sub, root, f32(10000.0))
-		rms_norm_eps:          json_f32_fallback(sub, root, 'rms_norm_eps', f32(1e-6))
-		block_size:            json_int_fallback(sub, root, 'block_size', 8)
-		conv_group_size:       json_int_fallback(sub, root, 'conv_group_size', 16)
-		conv_kernel_size:      json_int_fallback(sub, root, 'conv_kernel_size', 2)
-		mask_token_id:         json_int_fallback(sub, root, 'mask_token_id', 248077)
-		selector_rank:         json_int_fallback(sub, root, 'selector_rank', 256)
-		selector_top_k:        json_int_fallback(sub, root, 'selector_top_k', 16)
-		vocab_size:            json_int_fallback(sub, root, 'vocab_size', 248320)
+		rms_norm_eps:          json_f32_fallback(sub, root, 'rms_norm_eps', f32(1e-6))!
+		block_size:            json_int_fallback(sub, root, 'block_size', 8)!
+		conv_group_size:       json_int_fallback(sub, root, 'conv_group_size', 16)!
+		conv_kernel_size:      json_int_fallback(sub, root, 'conv_kernel_size', 2)!
+		mask_token_id:         json_int_fallback(sub, root, 'mask_token_id', 248077)!
+		selector_rank:         json_int_fallback(sub, root, 'selector_rank', 256)!
+		selector_top_k:        json_int_fallback(sub, root, 'selector_top_k', 16)!
+		vocab_size:            json_int_fallback(sub, root, 'vocab_size', 248320)!
 		target_layer_ids:      target_ids
 		host_pinned_codebooks: host_pinned_codebooks
 	}
@@ -157,9 +177,22 @@ pub fn load_dflash_drafter(dir string, host_pinned_codebooks bool) !DFlashDrafte
 	txt := os.read_file(cfg_path) or {
 		return error('load_dflash_drafter: failed to read ${cfg_path}: ${err}')
 	}
+	root := json2.decode[json2.Any](txt)!.as_map()
+	sub := if 'dflash_config' in root {
+		root['dflash_config'] or { json2.Any(root) }.as_map()
+	} else {
+		root
+	}
+	for req_key in ['num_hidden_layers', 'hidden_size', 'block_size'] {
+		if req_key !in sub && req_key !in root {
+			return error('load_dflash_drafter: ${cfg_path} missing required field "${req_key}"')
+		}
+	}
 	mut cfg := parse_dflash_config_json(txt, host_pinned_codebooks)!
 	if cfg.kind != 'dfly2' {
-		entries := os.ls(trimmed) or { []string{} }
+		entries := os.ls(trimmed) or {
+			return error('load_dflash_drafter: failed to list ${trimmed}: ${err}')
+		}
 		for entry in entries {
 			if entry.to_lower().ends_with('.hfd') {
 				cfg = DFlashConfig{

@@ -364,6 +364,26 @@ fn write_sse_chunk(mut conn net.TcpConn, data string) ! {
 	}
 }
 
+fn encode_sse_chunk_frame(payload []u8) []u8 {
+	hex := '0123456789abcdef'
+	mut hdr := [20]u8{}
+	mut pos := 18
+	hdr[18] = `\r`
+	hdr[19] = `\n`
+	mut v := u64(payload.len)
+	for v > 0 {
+		pos--
+		hdr[pos] = hex[int(v & 0x0f)]
+		v >>= 4
+	}
+	mut frame := []u8{cap: (20 - pos) + payload.len + 2}
+	frame << hdr[pos..20]
+	frame << payload
+	frame << `\r`
+	frame << `\n`
+	return frame
+}
+
 fn write_sse_chunk_sb(mut conn net.TcpConn, mut sb strings.Builder) ! {
 	if sb.len == 0 {
 		return
@@ -371,26 +391,8 @@ fn write_sse_chunk_sb(mut conn net.TcpConn, mut sb strings.Builder) ! {
 	defer {
 		sb.go_back_to(0)
 	}
-	hex := '0123456789abcdef'
-	mut hdr := [20]u8{}
-	mut pos := 18
-	hdr[18] = `\r`
-	hdr[19] = `\n`
-	mut v := u64(sb.len)
-	for v > 0 {
-		pos--
-		hdr[pos] = hex[int(v & 0x0f)]
-		v >>= 4
-	}
-	conn.write(hdr[pos..20]) or {
-		set_conn_sse_outcome(conn.handle, 499, 'sse_write_failed')
-		return err
-	}
-	conn.write(sb) or {
-		set_conn_sse_outcome(conn.handle, 499, 'sse_write_failed')
-		return err
-	}
-	conn.write_string('\r\n') or {
+	frame := encode_sse_chunk_frame(sb)
+	conn.write(frame) or {
 		set_conn_sse_outcome(conn.handle, 499, 'sse_write_failed')
 		return err
 	}
@@ -717,6 +719,36 @@ fn read_http1_request_checked(mut h Handler, mut reader io.BufferedReader, mut c
 	return req, none, true
 }
 
+fn is_json_ws_byte(b u8) bool {
+	return b == ` ` || b == `\t` || b == `\r` || b == `\n`
+}
+
+// Fast pre-check for top-level `"stream": true` so non-streaming payloads
+// carrying `"stream": false` skip a full JSON decode in SSE routing.
+fn json_has_stream_true_candidate(data string) bool {
+	needle := '"stream"'
+	mut search_from := 0
+	for search_from < data.len {
+		rel := data[search_from..].index(needle) or { return false }
+		mut idx := search_from + rel + needle.len
+		for idx < data.len && is_json_ws_byte(data[idx]) {
+			idx++
+		}
+		if idx < data.len && data[idx] == `:` {
+			idx++
+			for idx < data.len && is_json_ws_byte(data[idx]) {
+				idx++
+			}
+			if idx + 4 <= data.len && data[idx] == `t` && data[idx + 1] == `r`
+				&& data[idx + 2] == `u` && data[idx + 3] == `e` {
+				return true
+			}
+		}
+		search_from = search_from + rel + needle.len
+	}
+	return false
+}
+
 fn detect_streaming_sse_request(req http.Request, path string) (bool, map[string]json2.Any) {
 	if req.method != .post {
 		return false, map[string]json2.Any{}
@@ -734,7 +766,7 @@ fn detect_streaming_sse_request(req http.Request, path string) (bool, map[string
 		'/v1/v1/messages'] {
 		return false, map[string]json2.Any{}
 	}
-	if !req.data.contains('"stream"') {
+	if !json_has_stream_true_candidate(req.data) {
 		return false, map[string]json2.Any{}
 	}
 	if m := decode_json_object(req.data) {

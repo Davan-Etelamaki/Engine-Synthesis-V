@@ -494,7 +494,7 @@ fn test_d1_20_per_request_loopcd_overrides() {
 	assert has_w && w > f32(0.44) && w < f32(0.46)
 	assert has_r && r == 2
 
-	extras := parse_request_budget_extras(ok_m, map[int]f32{}, false, 0)
+	extras := parse_request_budget_extras(ok_m, map[int]f32{}, false, 0) or { panic(err) }
 	assert extras.has_loopcd_omega && extras.loopcd_omega == w
 	assert extras.has_loopcd_ref && extras.loopcd_ref == 2
 

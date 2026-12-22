@@ -117,7 +117,10 @@ fn (mut h Handler) handle_completions(req http.Request) http.Response {
 		return err_resp(.bad_request, err.msg(), 'invalid_loopcd')
 	}
 	mut req_cap := &JobCapture{}
-	fwd_extras := with_capture_and_media(parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs),
+	parsed_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
+		return err_resp(.bad_request, err.msg(), 'invalid_request_error')
+	}
+	fwd_extras := with_capture_and_media(parsed_extras,
 		req_cap, []model.ImageEmbedSpan{}, []u32{})
 	params := parse_sampler_params(req_map)
 	tools_json, response_format_json := extract_template_json(req_map)
@@ -311,7 +314,10 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 		return
 	}
 	return_progress := parse_return_progress_opt(req_map, '')
-	mut fwd_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs)
+	mut fwd_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
+		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false) or {}
+		return
+	}
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
 	if fwd_extras.grammar_src.len > 0 {
@@ -391,7 +397,10 @@ fn (mut h Handler) stream_chat_completions_map(raw_map map[string]json2.Any, mut
 	}
 	prompt := h.apply_auto_truncation_if_needed(req_map, cfg.max_seq_len, mut msgs, tools,
 		enable_think, preserve_think, custom_tpl, tokenizer.render_chat_prompt_with_effort(msgs,
-			tools, enable_think, preserve_think, custom_tpl, fwd_extras.reasoning_effort))
+			tools, enable_think, preserve_think, custom_tpl, fwd_extras.reasoning_effort)) or {
+		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false) or {}
+		return
+	}
 	mut init_seg_ids := []u32{}
 	if media.len > 0 {
 		mm_ids, mm_spans := h.prepare_multimodal_tokens(prompt, media) or {
@@ -812,7 +821,10 @@ fn (mut h Handler) stream_completions_map(raw_map map[string]json2.Any, mut conn
 		return
 	}
 	return_progress := parse_return_progress_opt(req_map, '')
-	mut fwd_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs)
+	mut fwd_extras := parse_request_budget_extras(req_map, logit_bias, want_logprobs, top_logprobs) or {
+		write_http_response(mut conn, err_resp(.bad_request, err.msg(), 'invalid_request_error'), false) or {}
+		return
+	}
 	params := parse_sampler_params(req_map)
 	tools_json, response_format_json := extract_template_json(req_map)
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)

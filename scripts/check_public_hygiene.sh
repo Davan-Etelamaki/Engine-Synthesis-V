@@ -176,7 +176,7 @@ scan_file_list() {
             continue
         fi
         text_files+=("${f}")
-        if [[ "${f}" != "src/multimodal/vision.v" && "${f}" != "src/multimodal/vision_test.v" ]]; then
+        if [[ "${f}" != "src/multimodal/vision_test.v" ]]; then
             ip_files+=("${f}")
         fi
     done

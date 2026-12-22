@@ -38,13 +38,12 @@ __global__ void swiglu_f16_kernel(
             }
             o4[idx] = pack_f8_to_u4(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
         }
-        if (idx == 0) {
-            int64_t tail_start = vec_total << 3;
-            for (int64_t t = tail_start; t < total_elems; ++t) {
-                float gv = __half2float(gate[t]);
-                float uv = __half2float(up[t]);
-                out[t] = __float2half((gv / (1.0f + expf(-gv))) * uv);
-            }
+        int64_t tail_start = vec_total << 3;
+        int64_t stride = (int64_t)gridDim.x * (int64_t)blockDim.x;
+        for (int64_t t = tail_start + idx; t < total_elems; t += stride) {
+            float gv = __half2float(gate[t]);
+            float uv = __half2float(up[t]);
+            out[t] = __float2half((gv / (1.0f + expf(-gv))) * uv);
         }
     } else if (idx < total_elems) {
         float gv = __half2float(gate[idx]);
@@ -109,11 +108,10 @@ __global__ void residual_add_f16_kernel(
                 d0 + a0, d1 + a1, d2 + a2, d3 + a3,
                 d4v + a4v, d5 + a5, d6 + a6, d7 + a7);
         }
-        if (idx == 0) {
-            int32_t tail_start = vec_elems << 3;
-            for (int32_t t = tail_start; t < elems; ++t) {
-                dst[t] = __float2half_rn(__half2float(dst[t]) + __half2float(addend[t]));
-            }
+        int64_t tail_start = (int64_t)vec_elems << 3;
+        int64_t stride = (int64_t)gridDim.x * (int64_t)blockDim.x;
+        for (int64_t t = tail_start + (int64_t)idx; t < (int64_t)elems; t += stride) {
+            dst[t] = __float2half_rn(__half2float(dst[t]) + __half2float(addend[t]));
         }
     } else if (idx < elems) {
         dst[idx] = __float2half_rn(__half2float(dst[idx]) + __half2float(addend[idx]));
@@ -139,11 +137,10 @@ __global__ void cast_f16_to_f32_kernel(
             float2 p1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
             d4[idx] = make_float4(p0.x, p0.y, p1.x, p1.y);
         }
-        if (idx == 0) {
-            int32_t tail_start = vec_elems << 2;
-            for (int32_t t = tail_start; t < elems; ++t) {
-                dst[t] = __half2float(src[t]);
-            }
+        int64_t tail_start = (int64_t)vec_elems << 2;
+        int64_t stride = (int64_t)gridDim.x * (int64_t)blockDim.x;
+        for (int64_t t = tail_start + (int64_t)idx; t < (int64_t)elems; t += stride) {
+            dst[t] = __half2float(src[t]);
         }
     } else if (idx < elems) {
         dst[idx] = __half2float(src[idx]);

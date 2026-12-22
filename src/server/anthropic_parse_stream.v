@@ -1242,7 +1242,7 @@ pub fn prune_oversized_tool_outputs_for_budget(msgs []tokenizer.ChatMessage, max
 	return out, changed
 }
 
-fn (mut h Handler) apply_auto_truncation_if_needed(req_map map[string]json2.Any, max_seq_len int, mut msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, prompt string) string {
+fn (mut h Handler) apply_auto_truncation_if_needed(req_map map[string]json2.Any, max_seq_len int, mut msgs []tokenizer.ChatMessage, tools []tokenizer.ChatTool, enable_think bool, preserve_think bool, custom_tpl string, prompt string) !string {
 	trunc_mode := if tv := req_map['truncation'] {
 		if tv is json2.Null { '' } else { tv.str().trim_space().to_lower() }
 	} else {
@@ -1254,8 +1254,8 @@ fn (mut h Handler) apply_auto_truncation_if_needed(req_map map[string]json2.Any,
 		})
 		if pruned_ok {
 			msgs = pruned_msgs.clone()
-			tpl_effort := map_template_reasoning_effort(parse_request_budget_extras(req_map,
-				map[int]f32{}, false, 0).reasoning_effort)
+			parsed_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)!
+			tpl_effort := map_template_reasoning_effort(parsed_extras.reasoning_effort)
 			return tokenizer.render_chat_prompt_with_effort(msgs, tools, enable_think,
 				preserve_think, custom_tpl, tpl_effort)
 		}

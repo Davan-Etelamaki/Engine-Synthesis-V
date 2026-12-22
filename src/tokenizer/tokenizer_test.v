@@ -819,3 +819,25 @@ fn test_fix_wave_d_mistral_v15_effort_segments_merge_images_and_preserve_thinkin
 	assert prompt_keep.contains('[THINK]old_think ')
 	assert prompt_keep.contains('[THINK]curr_think[/THINK]')
 }
+
+fn test_bpe_incomplete_byte_vocab_and_hex_fallback() {
+	// Missing bytes must be counted and logged at load time (P3-A-13).
+	mut partial_vocab := map[string]u32{}
+	partial_vocab['a'] = u32(0)
+	partial_vocab['<0x00>'] = u32(1)
+	tok_partial := new_bpe_tokenizer(partial_vocab, []string{}, map[string]u32{})
+	assert tok_partial.missing_byte_count == 254
+	assert tok_partial.has_byte_id[0]
+	assert tok_partial.byte_id[0] == u32(1)
+	assert tok_partial.has_byte_id[int(`a`)]
+	assert tok_partial.byte_id[int(`a`)] == u32(0)
+	assert !tok_partial.has_byte_id[1]
+
+	// Complete GPT-2 byte-unicode vocab has zero missing bytes.
+	mut full_vocab := map[string]u32{}
+	for b_int := 0; b_int < 256; b_int++ {
+		full_vocab[gpt2_byte_to_rune[b_int].str()] = u32(b_int)
+	}
+	tok_full := new_bpe_tokenizer(full_vocab, []string{}, map[string]u32{})
+	assert tok_full.missing_byte_count == 0
+}

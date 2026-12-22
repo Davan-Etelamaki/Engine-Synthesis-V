@@ -215,7 +215,6 @@ pub fn translate_exl3_to_safetensors(in_path string, out_path string) ! {
 	mut out_tensors := map[string]TensorSpec{}
 	mut n_exl3 := 0
 	mut n_plain := 0
-	mut n_skipped := 0
 	// 1. Copy plain float tensors (skipping .suh/.svh/.mcg/.mul1/.trellis of EXL3 stems)
 	for name in names {
 		if name.ends_with('.trellis') || name.ends_with('.mcg') || name.ends_with('.mul1') {
@@ -254,17 +253,10 @@ pub fn translate_exl3_to_safetensors(in_path string, out_path string) ! {
 	mut stem_list := exl3_stems.keys()
 	stem_list.sort()
 	for stem in stem_list {
-		t := dequant_exl3_matrix(store, stem) or {
-			if err.msg().contains('divisible by 128') {
-				eprintln('[exl3_translate] WARNING: skipping non-128 stem ${stem}: ${err}')
-				n_skipped++
-				continue
-			}
-			return err
-		}
+		t := dequant_exl3_matrix(store, stem)!
 		out_tensors['${stem}.weight'] = TensorSpec{shape: [t.rows, t.cols], data: t.data}
 		n_exl3++
 	}
 	write_safetensors_bf16(out_path, out_tensors)!
-	println('TRANSLATE_EXL3 in=${in_path} out=${out_path} exl3_translated=${n_exl3} plain_copied=${n_plain} skipped_non128=${n_skipped}')
+	println('TRANSLATE_EXL3 in=${in_path} out=${out_path} exl3_translated=${n_exl3} plain_copied=${n_plain}')
 }

@@ -65,7 +65,9 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		params = cognition.normalize_sampler_params(params)
 	}
 
-	mut fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
+	mut fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0) or {
+		return anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg())
+	}
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
 	tpl_effort := map_template_reasoning_effort(fwd_extras.reasoning_effort)
@@ -136,7 +138,9 @@ fn (mut h Handler) handle_anthropic_messages(req http.Request) http.Response {
 		return anthropic_err_resp(.service_unavailable, 'overloaded_error', 'Scheduler queue/batch capacity exceeded')
 	}
 
-	msg_id := h.next_hex_id('msg')
+	msg_id := h.next_hex_id('msg') or {
+		return anthropic_err_resp(.internal_server_error, 'api_error', 'ID generation failed')
+	}
 	cache_read_toks := cached_prefix
 	cache_create_toks := if ckpt_positions.len > 0 && prompt_toks > cached_prefix {
 		prompt_toks - cached_prefix
@@ -352,7 +356,10 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 		}
 		params = cognition.normalize_sampler_params(params)
 	}
-	mut fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0)
+	mut fwd_extras := parse_request_budget_extras(req_map, map[int]f32{}, false, 0) or {
+		write_http_response(mut conn, anthropic_err_resp(.bad_request, 'invalid_request_error', err.msg()), false) or {}
+		return
+	}
 	enable_think, preserve_think := resolve_endpoint_thinking_flags(req_map,
 		cfg.default_enable_thinking, fwd_extras.reasoning_effort)
 	tpl_effort := map_template_reasoning_effort(fwd_extras.reasoning_effort)
@@ -364,7 +371,10 @@ fn (mut h Handler) stream_anthropic_messages_map(raw_map map[string]json2.Any, m
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
 
-	msg_id := h.next_hex_id('msg')
+	msg_id := h.next_hex_id('msg') or {
+		write_http_response(mut conn, anthropic_err_resp(.internal_server_error, 'api_error', 'ID generation failed'), false) or {}
+		return
+	}
 	mut emit := &SseEmitState{}
 	mut conn_ptr := &conn
 

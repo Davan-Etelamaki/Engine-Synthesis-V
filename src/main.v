@@ -66,7 +66,11 @@ fn main() {
 					eprintln('usage: engine-synthesis --weight-export-patch <model.safetensors> <target_plain.safetensors> <out.json> [top_k]')
 					exit(2)
 				}
-				tk := if args.len >= 5 { args[4].int() } else { 5 }
+				tk := if args.len >= 5 {
+					parse_cli_int_range('--weight-export-patch top_k', args[4], 1, 1024)
+				} else {
+					5
+				}
 				weight_reader.run_weight_export_patch(args[1], args[2], args[3], tk) or {
 					eprintln('[engine-synthesis] --weight-export-patch error: ${err}')
 					exit(1)
@@ -78,7 +82,11 @@ fn main() {
 					eprintln('usage: engine-synthesis --cpu-chat <model_dir> <plain.safetensors> <prompt> [max_tokens] [patch.json]')
 					exit(2)
 				}
-				mt := if args.len >= 5 { args[4].int() } else { 32 }
+				mt := if args.len >= 5 {
+					parse_cli_int_range('--cpu-chat max_tokens', args[4], 1, 65536)
+				} else {
+					32
+				}
 				pp := if args.len >= 6 { args[5] } else { '' }
 				model.run_cpu_chat(args[1], args[2], args[3], mt, pp) or {
 					eprintln('[engine-synthesis] --cpu-chat error: ${err}')
@@ -91,8 +99,16 @@ fn main() {
 					eprintln('usage: engine-synthesis --http-bench-gsm8k <url> <model_name> <gsm8k_rows.json> <patch.json> [n_items] [max_tokens]')
 					exit(2)
 				}
-				ni := if args.len >= 6 { args[5].int() } else { 50 }
-				mt := if args.len >= 7 { args[6].int() } else { 512 }
+				ni := if args.len >= 6 {
+					parse_cli_int_range('--http-bench-gsm8k n_items', args[5], 1, 100000)
+				} else {
+					50
+				}
+				mt := if args.len >= 7 {
+					parse_cli_int_range('--http-bench-gsm8k max_tokens', args[6], 1, 65536)
+				} else {
+					512
+				}
 				weight_reader.run_http_bench_gsm8k(args[1], args[2], args[3], args[4], ni, mt) or {
 					eprintln('[engine-synthesis] --http-bench-gsm8k error: ${err}')
 					exit(1)
@@ -200,12 +216,12 @@ fn main() {
 			'--mem-bw-gbs' {
 				val, ni := require_flag_val('--mem-bw-gbs', has_eq, eq_val, args, i)
 				i = ni
-				bn_mem_bw_gbs = val.f64()
+				bn_mem_bw_gbs = parse_cli_f64_range('--mem-bw-gbs', val, 0.0, 100000.0)
 			}
 			'--device' {
 				val, ni := require_flag_val('--device', has_eq, eq_val, args, i)
 				i = ni
-				bn_device = val.int()
+				bn_device = parse_cli_int_range('--device', val, 0, 255)
 			}
 			'--json' {
 				bn_json = true
@@ -862,11 +878,9 @@ fn main() {
 			opts.api_key = k_val
 		}
 	}
-	if opts.dry_run || mode == 'serve' {
-		config.validate_config(store.snapshot()) or {
-			eprintln('[engine-synthesis] invalid config: ${err}')
-			exit(2)
-		}
+	config.validate_config(store.snapshot()) or {
+		eprintln('[engine-synthesis] invalid config: ${err}')
+		exit(2)
 	}
 	if opts.dry_run && mode == 'serve' {
 		print_dry_run(store.snapshot(), opts, mode)
@@ -925,7 +939,10 @@ fn main() {
 			run_weight_keeper_mode(cfg)
 		}
 		'inspect' {
-			run_inspect_mode(cfg)
+			run_inspect_mode(cfg) or {
+				eprintln('[engine-synthesis] inspect error: ${err}')
+				exit(1)
+			}
 		}
 		'verify_mtp' {
 			run_verify_mtp_mode(store.snapshot())

@@ -2382,7 +2382,7 @@ function openArtifactPreview(code, lang) {
     const toggleBtn = el('artifact_toggle');
     frame.setAttribute('sandbox', '');
     const isSvg = currentArtifactLang === 'svg'
-        || (currentArtifactCode.trim().toLowerCase().startsWith('<svg') && currentArtifactCode.toLowerCase().indexOf('<html') < 0);
+        || (/^(?:\uFEFF|\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>)*<svg[\s>]/i.test(currentArtifactCode) && currentArtifactCode.toLowerCase().indexOf('<html') < 0);
     if (isSvg) {
         titleEl.textContent = 'SVG Artifact Preview';
         const sanitized = imgStudioSanitizeSvg(currentArtifactCode);
@@ -2402,7 +2402,7 @@ function openArtifactPreview(code, lang) {
     }
     else {
         titleEl.textContent = 'HTML Artifact Preview';
-        frame.srcdoc = currentArtifactCode;
+        frame.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">' + currentArtifactCode;
     }
     layout.classList.add('artifact-open');
     toggleBtn.style.display = 'inline-block';
@@ -9112,7 +9112,7 @@ const IMG_STUDIO_SVG_FORBIDDEN_SUBSTRINGS = [
     '<animate', '<set', '<image', '&#',
     '<!doctype', '<!entity', '<?', 'javascript:', 'vbscript:',
     'data:', 'http://', 'https://', 'file://',
-    'ftp://', '//', '@import', 'expression(',
+    'ftp://', '//', '@import', 'expression(', 'xml:base',
 ];
 function imgStudioCanvasBlendOp(raw) {
     const k = String(raw || 'normal').trim().toLowerCase().replace(/_/g, '-');
@@ -9168,6 +9168,8 @@ function imgStudioSanitizeSvg(rawSvg) {
                 const aName = String(attrs[i].name || '').toLowerCase();
                 const aVal = String(attrs[i].value || '').trim();
                 const aValLow = aVal.toLowerCase();
+                if (aName === 'xml:base')
+                    return 'Disallowed attribute rejected: ' + aName;
                 if (aName.startsWith('on'))
                     return 'Event handler attribute rejected: ' + aName;
                 if ((aName === 'href' || aName === 'xlink:href') && !aVal.startsWith('#'))
@@ -10666,6 +10668,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             const clipVal = op.clip !== undefined ? op.clip : op.on;
             tgt.clip = clipVal !== undefined ? !!clipVal : !tgt.clip;
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('stack.clip_mask(' + lastId + '=' + tgt.clip + ')');
         }
         else if (opName === 'stack.mask_attach') {
@@ -10682,6 +10685,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             const sums = imgStudioSummarizeLayerOp(tgt.layerOp);
             tgt.maskSummary = sums.maskSummary || 'attached';
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('stack.mask_attach(' + lastId + ')');
         }
         else if (opName === 'style.clear') {
@@ -10692,6 +10696,7 @@ async function imgStudioExecuteEditorOps(ops, opts) {
             }
             tgt.styles = [];
             lastId = tgt.shortId || tgt.id;
+            clientMutated = true;
             out.appliedOps.push('style.clear(' + lastId + ')');
         }
         else if (opName === 'draw.text') {
@@ -13241,7 +13246,25 @@ function imgStudioAgentHandleUiAction(ev) {
             const queuedOps = prevQueue.then(() => {
                 if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)
                     return false;
-                return imgStudioExecuteEditorOps(opsArr, { fromAgent: true });
+                return imgStudioExecuteEditorOps(opsArr, { fromAgent: true, fromAiEdit: true, commitToCanvas: true });
+            }).then((res) => {
+                if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq || res === false)
+                    return res;
+                if (res && typeof res === 'object') {
+                    const skipped = Array.isArray(res.skippedOps) ? res.skippedOps : [];
+                    const applied = Array.isArray(res.appliedOps) ? res.appliedOps : [];
+                    if (res.ok === false || res.error) {
+                        const msg = res.error ? String(res.error) : ('skipped ' + skipped.length + ' op(s)');
+                        imgStudioAgentSetStatus('Layer op failed: ' + msg, true);
+                    }
+                    else if (skipped.length > 0) {
+                        imgStudioAgentSetStatus('Layer op partial: skipped ' + skipped.join('; '), true);
+                    }
+                    else {
+                        imgStudioAgentSetStatus('Applied ' + applied.length + ' layer op(s)', false);
+                    }
+                }
+                return res;
             }).catch((err) => {
                 if (imgStudioAgentState.sessionId === reqSessionId && imgStudioAgentState.runSeq === reqSeq) {
                     const msg = err && err.message ? err.message : String(err);
@@ -13251,7 +13274,7 @@ function imgStudioAgentHandleUiAction(ev) {
             });
             if (typeof window !== 'undefined')
                 window._imgStudioAgentApplyQueue = queuedOps;
-            summaryParts.push(opsArr.length + ' layer op(s)');
+            summaryParts.push('queued ' + opsArr.length + ' layer op(s)');
         }
         else {
             summaryParts.push('layer ops unavailable');

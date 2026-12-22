@@ -268,7 +268,10 @@ fn (mut h Handler) serve_prefill_websocket(req http.Request, mut reader io.Buffe
 			router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 			loop_dec := router.resolve(enable_think, 0, ?bool(none))
 			tools_json, response_format_json := extract_template_json(req_map)
-			fwd_extras := parse_request_budget_extras(req_map, parse_logit_bias(req_map), false, 0)
+			fwd_extras := parse_request_budget_extras(req_map, parse_logit_bias(req_map), false, 0) or {
+				_ = sess.send_error(mut conn, 400, 'invalid_request_error', err.msg(), '')
+				continue
+			}
 
 			mut conn_ptr := &conn
 			on_start := fn [mut sess, mut conn_ptr] (prompt_toks int) bool {

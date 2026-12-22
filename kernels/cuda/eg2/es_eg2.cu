@@ -553,8 +553,11 @@ int es_eg2_gemm_f32(
     if (rows >= 2) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess) {
-            std::lock_guard<std::mutex> lock(g_eg2_cublas_mu);
-            cublasHandle_t h = eg2_get_cublas_locked(dev, stream);
+            cublasHandle_t h = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(g_eg2_cublas_mu);
+                h = eg2_get_cublas_locked(dev, stream);
+            }
             if (h) {
                 // Row-major Y[rows, out_dim] = X[rows, in_dim] @ W[out_dim, in_dim]^T
                 // <=> Col-major Y^T[out_dim, rows] = W[out_dim, in_dim] @ X^T[in_dim, rows].

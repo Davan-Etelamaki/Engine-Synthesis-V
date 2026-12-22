@@ -49,7 +49,7 @@ Options:
   --load-timeout <sec>             HTTP timeout for /v1/image/models/load (default: 120)
   --gen-timeout <sec>              HTTP timeout for /v1/images/generations (default: 180)
   --ctrl-timeout <sec>             HTTP timeout for /models, /unload, /health (default: 30)
-  --max-smoke-skip <n>             Max _e2e_smoke* entries allowed to skip (default: 4)
+  --max-smoke-skip <n>             Max _e2e_smoke* entries allowed to skip (default: 0)
   --check-remote-tmp <ssh_target>  Verify remote host dirs have 0 leaked image/prompt files
   --remote-server-dir <dir>        Remote server cwd/TMPDIR to watch (repeatable)
   --local-tmp-dir <dir>            Override local dedicated TMPDIR for zero-write snapshot diff

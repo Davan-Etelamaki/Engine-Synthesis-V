@@ -107,7 +107,9 @@ fn system_one_models_catalog_json_with_vision(cfg config.RuntimeConfig, has_visi
 
 fn (mut h Handler) handle_system_one_config(req http.Request) http.Response {
 	if req.method != .get {
-		req_id := h.next_hex_id('s1')
+		req_id := h.next_hex_id('s1') or {
+			return s1_err_resp(.internal_server_error, 'internal_error', 'ID generation failed', '')
+		}
 		return s1_err_resp(.method_not_allowed, 'method_not_allowed', 'GET required on /api/system-one/config',
 			req_id)
 	}
@@ -984,7 +986,13 @@ fn coerce_s1_extracted_fields(raw_text string, fields []S1ParsedField) string {
 
 fn (mut h Handler) handle_system_one(req http.Request) http.Response {
 	incoming_req_id := (req.header.get_custom('X-Request-Id') or { '' }).trim_space()
-	req_id := if incoming_req_id.len > 0 { incoming_req_id } else { h.next_hex_id('s1') }
+	req_id := if incoming_req_id.len > 0 {
+		incoming_req_id
+	} else {
+		h.next_hex_id('s1') or {
+			return s1_err_resp(.internal_server_error, 'internal_error', 'ID generation failed', '')
+		}
+	}
 	if req.method != .post {
 		return s1_err_resp(.method_not_allowed, 'method_not_allowed', 'POST required on System One endpoint',
 			req_id)

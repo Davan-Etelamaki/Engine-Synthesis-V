@@ -17,6 +17,42 @@ __device__ __forceinline__ void kv_pdl_trigger() {
     es_internal::es_pdl_trigger_block();
 }
 
+__device__ __forceinline__ void kv_copy_head_fp16(
+    half* __restrict__ dst,
+    const half* __restrict__ src,
+    int32_t head_dim,
+    int tid)
+{
+    const uintptr_t align_mask = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+    if (head_dim >= 8 && (align_mask & 15u) == 0u) {
+        const int vecs = head_dim >> 3;
+        uint4* d4 = reinterpret_cast<uint4*>(dst);
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        for (int v = tid; v < vecs; v += (int)blockDim.x) {
+            d4[v] = s4[v];
+        }
+        const int tail_start = vecs << 3;
+        for (int t = tail_start + tid; t < head_dim; t += (int)blockDim.x) {
+            dst[t] = src[t];
+        }
+    } else if (head_dim >= 2 && (align_mask & 3u) == 0u) {
+        const int vecs = head_dim >> 1;
+        half2* d2 = reinterpret_cast<half2*>(dst);
+        const half2* s2 = reinterpret_cast<const half2*>(src);
+        for (int v = tid; v < vecs; v += (int)blockDim.x) {
+            d2[v] = s2[v];
+        }
+        const int tail_start = vecs << 1;
+        for (int t = tail_start + tid; t < head_dim; t += (int)blockDim.x) {
+            dst[t] = src[t];
+        }
+    } else {
+        for (int t = tid; t < head_dim; t += (int)blockDim.x) {
+            dst[t] = src[t];
+        }
+    }
+}
+
 __global__ void kv_append_fp16_kernel(
     const half* __restrict__ k_new,
     const half* __restrict__ v_new,
@@ -31,7 +67,7 @@ __global__ void kv_append_fp16_kernel(
     int row = blockIdx.x;
     int kvh = blockIdx.y;
     int d = threadIdx.x;
-    if (row < desc.active_rows && d < head_dim) {
+    if (row < desc.active_rows) {
         int extra = desc.extra_tokens > 0 ? desc.extra_tokens : 1;
         int base_pos = desc.d_cache_seqlens ? desc.d_cache_seqlens[row] : 0;
         int64_t slot_plane_stride = (int64_t)page_size * num_kv_heads * head_dim;
@@ -46,10 +82,14 @@ __global__ void kv_append_fp16_kernel(
             int slot = page_fp16_slot ? page_fp16_slot[phys] : phys;
             if (slot < 0) continue;
 
-            int64_t src_off = (((int64_t)row * extra + t_off) * num_kv_heads + kvh) * head_dim + d;
-            int64_t tok_off = ((int64_t)t * num_kv_heads + kvh) * head_dim + d;
-            sealkv_fp16[((int64_t)slot * 2 + 0) * slot_plane_stride + tok_off] = k_new[src_off];
-            sealkv_fp16[((int64_t)slot * 2 + 1) * slot_plane_stride + tok_off] = v_new[src_off];
+            int64_t src_base = (((int64_t)row * extra + t_off) * num_kv_heads + kvh) * head_dim;
+            int64_t tok_base = ((int64_t)t * num_kv_heads + kvh) * head_dim;
+            kv_copy_head_fp16(
+                sealkv_fp16 + ((int64_t)slot * 2 + 0) * slot_plane_stride + tok_base,
+                k_new + src_base, head_dim, d);
+            kv_copy_head_fp16(
+                sealkv_fp16 + ((int64_t)slot * 2 + 1) * slot_plane_stride + tok_base,
+                v_new + src_base, head_dim, d);
         }
     }
     kv_pdl_trigger();
@@ -70,7 +110,7 @@ __global__ void kv_append_fp16_prefill_kernel(
     int kvh = blockIdx.y;
     int row = blockIdx.z;
     int d = threadIdx.x;
-    if (row < desc.active_rows && t_off < desc.extra_tokens && d < head_dim) {
+    if (row < desc.active_rows && t_off < desc.extra_tokens) {
         int extra = desc.extra_tokens;
         int base_pos = desc.d_cache_seqlens ? desc.d_cache_seqlens[row] : 0;
         int pos = base_pos + t_off;
@@ -82,10 +122,14 @@ __global__ void kv_append_fp16_prefill_kernel(
                 int slot = page_fp16_slot ? page_fp16_slot[phys] : phys;
                 if (slot >= 0) {
                     int64_t slot_plane_stride = (int64_t)page_size * num_kv_heads * head_dim;
-                    int64_t src_off = (((int64_t)row * extra + t_off) * num_kv_heads + kvh) * head_dim + d;
-                    int64_t tok_off = ((int64_t)t * num_kv_heads + kvh) * head_dim + d;
-                    sealkv_fp16[((int64_t)slot * 2 + 0) * slot_plane_stride + tok_off] = k_new[src_off];
-                    sealkv_fp16[((int64_t)slot * 2 + 1) * slot_plane_stride + tok_off] = v_new[src_off];
+                    int64_t src_base = (((int64_t)row * extra + t_off) * num_kv_heads + kvh) * head_dim;
+                    int64_t tok_base = ((int64_t)t * num_kv_heads + kvh) * head_dim;
+                    kv_copy_head_fp16(
+                        sealkv_fp16 + ((int64_t)slot * 2 + 0) * slot_plane_stride + tok_base,
+                        k_new + src_base, head_dim, d);
+                    kv_copy_head_fp16(
+                        sealkv_fp16 + ((int64_t)slot * 2 + 1) * slot_plane_stride + tok_base,
+                        v_new + src_base, head_dim, d);
                 }
             }
         }

@@ -677,6 +677,11 @@ diffusion_cu_has_global() {
     if [[ ! -f "${cu_file}" ]]; then
         return 0
     fi
+    if [[ ! -r "${cu_file}" ]]; then
+        echo "FAIL [diffusion_cu_has_global]: cannot read ${cu_file}" >&2
+        return 2
+    fi
+    local awk_rc=0
     LC_ALL=C awk '
         BEGIN {
             in_block = 0
@@ -708,7 +713,14 @@ diffusion_cu_has_global() {
         END {
             exit (found ? 0 : 1)
         }
-    ' "${cu_file}"
+    ' "${cu_file}" || awk_rc=$?
+    if [[ "${awk_rc}" -eq 0 ]]; then
+        return 0
+    elif [[ "${awk_rc}" -eq 1 ]]; then
+        return 1
+    fi
+    echo "FAIL [diffusion_cu_has_global]: awk parse/read error (rc=${awk_rc}) on ${cu_file}" >&2
+    return 2
 }
 
 check_one_diffusion_obj() {
@@ -770,8 +782,14 @@ check_diffusion_obj_dir() {
     for extra_obj in "${diff_obj_dir}"/*.o; do
         extra_base="$(basename "${extra_obj}" .o)"
         [[ " ${DIFFUSION_MODULES[*]} " == *" ${extra_base} "* ]] && continue
-        if ! diffusion_cu_has_global "${extra_base}"; then
+        local g_rc=0
+        diffusion_cu_has_global "${extra_base}" || g_rc=$?
+        if [[ "${g_rc}" -eq 1 ]]; then
             echo "[INFO] build/obj/${adir}/diffusion/${extra_base}.o: host-only (0 __global__ in kernels/cuda/diffusion/${extra_base}.cu)"
+            continue
+        elif [[ "${g_rc}" -ne 0 ]]; then
+            echo "FAIL [${ak}]: failed to scan kernels/cuda/diffusion/${extra_base}.cu (rc=${g_rc})" >&2
+            rc=1
             continue
         fi
         work_objs+=("${extra_obj}")

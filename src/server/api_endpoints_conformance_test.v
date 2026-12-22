@@ -1039,7 +1039,7 @@ fn test_http_helpers_complete_surface() {
 	want_lp2, top_lp2 := parse_logprobs_opts(decode_json_object('{"logprobs":3}') or { panic('${err}') })
 	assert want_lp2 && top_lp2 == 3, 'integer logprobs:3 must enable logprobs with top_n=3, got (${want_lp2}, ${top_lp2})'
 
-	extras := parse_request_budget_extras(pm, lb, want_lp, top_lp)
+	extras := parse_request_budget_extras(pm, lb, want_lp, top_lp) or { panic(err) }
 	assert extras.min_tokens == 4 && extras.n_branches == 2 && extras.best_of == 3
 		&& extras.thinking_budget_tokens == 200 && extras.reasoning_effort == 'high'
 

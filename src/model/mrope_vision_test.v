@@ -324,8 +324,14 @@ fn test_ext_runtime_plan_and_cpu_sampler() {
 	assert score > 2.0
 
 	tok_nuc, prob := ext_cpu_sample_logits(logits, 0.8, 4, 0.9, 0.0, 0.5)
-	assert tok_nuc >= 0 && tok_nuc < logits.len
-	assert prob > 0.0
+	if cuda.is_cuda_enabled() {
+		assert tok_nuc >= 0 && tok_nuc < logits.len
+		assert prob > 0.0
+	} else {
+		// Stub build fails closed with ES_ERR_UNSUPPORTED instead of collapsing to argmax.
+		assert tok_nuc == -1
+		assert prob == 0.0
+	}
 }
 
 // ============================================================================
@@ -348,6 +354,10 @@ fn test_d2_14_multi_family_vision_towers_and_mmproj_discovery() {
 	assert detect_vision_tower_family('lfm3_omni', []string{}).family == .lfm3_v
 	assert detect_vision_tower_family('', ['radio_model.blocks.0.weight']).family == .c_radio_nemotron_h
 	assert detect_vision_tower_family('', ['pixtral.patch_conv.weight']).family == .mistral_large4
+	// Unknown family must return .unknown instead of silently defaulting to qwen_vl (P3-A-14).
+	assert detect_vision_tower_family('totally_unknown_arch', []string{}).family == .unknown
+	assert detect_vision_tower_family('', ['unrelated.weight']).family == .unknown
+	assert vision_tower_spec_for(.unknown).family == .unknown
 
 	// Invariant: grid_t * merged_h * merged_w == total_tokens and respects max_grid_tokens.
 	qspec := vision_tower_spec_for(.qwen_vl)
@@ -384,6 +394,9 @@ fn test_d2_14_multi_family_vision_towers_and_mmproj_discovery() {
 	os.mkdir_all(empty_dir) or { panic('${err}') }
 	if _ := discover_sibling_mmproj(empty_dir, 'gemma4_v', .gemma4_v) {
 		assert false, 'empty dir with no mmproj must fail'
+	}
+	if _ := discover_sibling_mmproj(tmp, 'unknown', .unknown) {
+		assert false, 'unknown vision family must fail closed'
 	}
 }
 

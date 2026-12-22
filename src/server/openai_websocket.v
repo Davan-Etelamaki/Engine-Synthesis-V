@@ -384,7 +384,10 @@ fn (mut h Handler) ws_handle_response_create(mut sess WsResponsesSession, mut co
 		}
 	}
 
-	resp_id := h.next_hex_id('resp')
+	resp_id := h.next_hex_id('resp') or {
+		_ = sess.send_error(mut conn, 500, 'server_error', 'ID generation failed', stream_id)
+		return
+	}
 	created := time.now().unix()
 
 	if !generate {

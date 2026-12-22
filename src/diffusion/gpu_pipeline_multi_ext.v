@@ -6,6 +6,7 @@ module diffusion
 
 import cuda
 import tokenizer
+import math
 
 // set_preview_callback configures live latent PNG preview emission every interval steps.
 // Passing interval <= 0 disables previews.
@@ -136,21 +137,77 @@ fn multi_maybe_emit_preview(rt &GpuMultiArchRuntime, d_lat_f32 voidptr, d_scratc
 		rt.preview_interval, rt.preview_cb)
 }
 
-// multi_apply_reference_adain_host applies AdaIN reference style transfer using canonical
-// flow-coordinate (qp_apply_reference_adain_flow_f32) or eps/v-pred helpers (Rule 27).
+// multi_apply_reference_adain_host applies AdaIN reference style transfer in x0 space
+// for all prediction types (delegating flow to qp_apply_reference_adain_flow_f32 and
+// converting eps/v-pred via convert_pred_to_x0_f64 before inverting back, Rule 27).
 pub fn multi_apply_reference_adain_host(pred_type PredictionType, cond_pred []f32, uncond_pred []f32, cur_lat []f32, ref_lat []f32, ch int, hw int, sigma f32, use_cfg bool, cfg ReferenceGuideConfig) !([]f32, []f32) {
-	if cfg.weight <= f32(0.0) {
+	if cfg.weight <= f32(0.0) || sigma <= f32(1e-6) {
 		return cond_pred.clone(), uncond_pred.clone()
 	}
 	if pred_type == .flow {
 		return qp_apply_reference_adain_flow_f32(cond_pred, uncond_pred, cur_lat, ref_lat, ch,
 			hw, sigma, use_cfg, cfg)
 	}
-	if use_cfg {
-		return apply_reference_adain_cfg_f32(cond_pred, uncond_pred, ref_lat, ch, hw, cfg)
+	total := ch * hw
+	if cond_pred.len != total || cur_lat.len != total || ref_lat.len != total {
+		return error('multi_apply_reference_adain_host: length mismatch cond=${cond_pred.len} lat=${cur_lat.len} ref=${ref_lat.len} expected=${total}')
 	}
-	adj_c := apply_reference_adain_f32(cond_pred, ref_lat, ch, hw, cfg)!
-	return adj_c, uncond_pred.clone()
+	if use_cfg && uncond_pred.len != total {
+		return error('multi_apply_reference_adain_host: uncond_pred len ${uncond_pred.len} != expected ${total}')
+	}
+	s64 := f64(sigma)
+	denom := 1.0 + s64 * s64
+	sqrt_denom := math.sqrt(denom)
+	inv_s := 1.0 / s64
+	inv_vs := 1.0 / (s64 * sqrt_denom)
+	mut lat64 := []f64{len: total}
+	mut c64 := []f64{len: total}
+	for i := 0; i < total; i++ {
+		lat64[i] = f64(cur_lat[i])
+		c64[i] = f64(cond_pred[i])
+	}
+	cond_x0_64 := convert_pred_to_x0_f64(lat64, c64, s64, pred_type)!
+	mut cond_x0 := []f32{len: total}
+	for i := 0; i < total; i++ {
+		cond_x0[i] = f32(cond_x0_64[i])
+	}
+	mut out_cond := []f32{len: total}
+	if use_cfg {
+		mut u64_arr := []f64{len: total}
+		for i := 0; i < total; i++ {
+			u64_arr[i] = f64(uncond_pred[i])
+		}
+		uncond_x0_64 := convert_pred_to_x0_f64(lat64, u64_arr, s64, pred_type)!
+		mut uncond_x0 := []f32{len: total}
+		for i := 0; i < total; i++ {
+			uncond_x0[i] = f32(uncond_x0_64[i])
+		}
+		adj_c, adj_u := apply_reference_adain_cfg_f32(cond_x0, uncond_x0, ref_lat, ch, hw, cfg)!
+		mut out_uncond := []f32{len: total}
+		if pred_type == .v_prediction {
+			for i := 0; i < total; i++ {
+				out_cond[i] = f32((lat64[i] - denom * f64(adj_c[i])) * inv_vs)
+				out_uncond[i] = f32((lat64[i] - denom * f64(adj_u[i])) * inv_vs)
+			}
+		} else {
+			for i := 0; i < total; i++ {
+				out_cond[i] = f32((lat64[i] - f64(adj_c[i])) * inv_s)
+				out_uncond[i] = f32((lat64[i] - f64(adj_u[i])) * inv_s)
+			}
+		}
+		return out_cond, out_uncond
+	}
+	adj_c := apply_reference_adain_f32(cond_x0, ref_lat, ch, hw, cfg)!
+	if pred_type == .v_prediction {
+		for i := 0; i < total; i++ {
+			out_cond[i] = f32((lat64[i] - denom * f64(adj_c[i])) * inv_vs)
+		}
+	} else {
+		for i := 0; i < total; i++ {
+			out_cond[i] = f32((lat64[i] - f64(adj_c[i])) * inv_s)
+		}
+	}
+	return out_cond, uncond_pred.clone()
 }
 
 // multi_apply_reference_adain_device transfers predictions D2H, invokes
@@ -160,7 +217,7 @@ fn multi_apply_reference_adain_device(pred_type PredictionType, d_cond_f32 voidp
 	if cfg.weight <= f32(0.0) || ref_lat.len != lat_n {
 		return
 	}
-	if pred_type == .flow && sigma <= f32(1e-6) {
+	if sigma <= f32(1e-6) {
 		return
 	}
 	if !need_patchify {
@@ -170,11 +227,7 @@ fn multi_apply_reference_adain_device(pred_type PredictionType, d_cond_f32 voidp
 		} else {
 			[]f32{}
 		}
-		lat_h_vec := if pred_type == .flow {
-			qp_d2h_f32(d_lat_f32, lat_n, stream, 'multi.ref_adain.lat')!
-		} else {
-			[]f32{}
-		}
+		lat_h_vec := qp_d2h_f32(d_lat_f32, lat_n, stream, 'multi.ref_adain.lat')!
 		adj_c, adj_u := multi_apply_reference_adain_host(pred_type, c_h, u_h, lat_h_vec, ref_lat,
 			lat_ch, hw, sigma, use_cfg, cfg)!
 		qp_h2d_f32(d_cond_f32, adj_c, stream, 'multi.ref_adain.cond_out')!
@@ -207,13 +260,9 @@ fn multi_apply_reference_adain_device(pred_type PredictionType, d_cond_f32 voidp
 	} else {
 		[]f32{}
 	}
-	lat_h_vec := if pred_type == .flow {
-		multi_unpatchify_f32_via_bf16(d_lat_f32, d_unp_f32, d_tmp_a, d_tmp_b, z_channels, enc_h,
-			enc_w, stream, 'multi.ref_adain.unp_lat')!
-		qp_d2h_f32(d_unp_f32, lat_n, stream, 'multi.ref_adain.lat')!
-	} else {
-		[]f32{}
-	}
+	multi_unpatchify_f32_via_bf16(d_lat_f32, d_unp_f32, d_tmp_a, d_tmp_b, z_channels, enc_h,
+		enc_w, stream, 'multi.ref_adain.unp_lat')!
+	lat_h_vec := qp_d2h_f32(d_unp_f32, lat_n, stream, 'multi.ref_adain.lat')!
 	qp_h2d_f32(d_ref_pack, ref_lat, stream, 'multi.ref_adain.ref_h2d')!
 	multi_unpatchify_f32_via_bf16(d_ref_pack, d_unp_f32, d_tmp_a, d_tmp_b, z_channels, enc_h,
 		enc_w, stream, 'multi.ref_adain.unp_ref')!

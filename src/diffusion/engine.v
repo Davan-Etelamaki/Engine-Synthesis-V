@@ -386,8 +386,6 @@ pub fn (mut e DiffusionEngine) register_backend(model_or_arch string, backend Re
 		e.backends_by_arch[parsed_arch.str()] = backend
 		return
 	}
-	e.backends_by_model[key] = backend
-	e.model_archs[key] = backend.arch
 	e.pipelines.register(media.MediaPipelineInfo{
 		id:                  key
 		kind:                .image
@@ -395,7 +393,22 @@ pub fn (mut e DiffusionEngine) register_backend(model_or_arch string, backend Re
 		supports_rgba:       backend.arch.supports_rgba()
 		supports_edit:       true
 		supports_controlnet: true
-	}) or {}
+	})!
+	e.backends_by_model[key] = backend
+	e.model_archs[key] = backend.arch
+}
+
+fn (mut e DiffusionEngine) release_residency_leases(leases []media.ComponentLease, ctx string) []string {
+	mut errs := []string{}
+	for lease in leases {
+		e.residency.release(lease) or {
+			e.errors_total++
+			msg := '${ctx}: lease ${lease.id} (${lease.role.str()}): ${err}'
+			eprintln('[diffusion] warning: ${msg}')
+			errs << msg
+		}
+	}
+	return errs
 }
 
 fn f32_slice_to_f64(src []f32) []f64 {
@@ -753,13 +766,9 @@ pub fn (mut e DiffusionEngine) load_model(model_name string) !ModelStatus {
 		if should_wire {
 			prev_gpu_rt := e.active_qwen_rt != unsafe { nil } || e.active_multi_rt != unsafe { nil } || e.active_gpu_backend_model.len > 0
 			wire_model_runtime_backend(mut e, target, arch, path) or {
-				for lease in new_leases {
-					e.residency.release(lease) or {}
-				}
+				mut rb_errs := e.release_residency_leases(new_leases, 'load_model.rollback_new')
 				if prev_gpu_rt && e.active_qwen_rt == unsafe { nil } && e.active_multi_rt == unsafe { nil } && e.active_gpu_backend_model.len == 0 {
-					for lease in prev_leases {
-						e.residency.release(lease) or {}
-					}
+					rb_errs << e.release_residency_leases(prev_leases, 'load_model.rollback_prev')
 					e.active_leases.clear()
 					e.active_model = ''
 					e.has_active_model = false
@@ -770,13 +779,14 @@ pub fn (mut e DiffusionEngine) load_model(model_name string) !ModelStatus {
 					e.has_active_model = prev_has
 				}
 				_ = e.residency.evict_all_idle(on_evict)
+				if rb_errs.len > 0 {
+					return error('${err}; release errors: ${rb_errs.join('; ')}')
+				}
 				return err
 			}
 		}
 	}
-	for lease in prev_leases {
-		e.residency.release(lease) or {}
-	}
+	_ = e.release_residency_leases(prev_leases, 'load_model.prev')
 	_ = e.residency.evict_all_idle(on_evict)
 	e.active_leases = new_leases
 	e.active_model = target
@@ -810,9 +820,7 @@ pub fn (mut e DiffusionEngine) unload_model(model_name string) ! {
 	if target.len > 0 && target != e.active_model {
 		return error('model ${target} is not currently loaded (active=${e.active_model})')
 	}
-	for lease in e.active_leases {
-		e.residency.release(lease) or {}
-	}
+	release_errs := e.release_residency_leases(e.active_leases, 'unload_model')
 	e.active_leases.clear()
 	e.evict_idle_gpu_adapters()
 	free_all_gpu_resources(mut e)
@@ -824,6 +832,9 @@ pub fn (mut e DiffusionEngine) unload_model(model_name string) ! {
 		e.evict_cached_adapter_by_id(id, role)
 	}
 	_ = e.residency.evict_all_idle(on_evict)
+	if release_errs.len > 0 {
+		return error('unload_model: ${release_errs.join('; ')}')
+	}
 }
 
 // preprocess_image decodes base64 image data in-memory, runs the pure-V
@@ -917,7 +928,7 @@ fn (mut e DiffusionEngine) prepare_control_previews(plan WorkflowPlan) ![]Encode
 			if !cn.enabled {
 				continue
 			}
-			e.touch_controlnet(cn.model) or {}
+			e.touch_controlnet(cn.model)!
 			low_t, high_t := effective_canny_thresholds(cn)
 			params := PreprocParams{
 				invert:        cn.invert

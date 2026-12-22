@@ -1098,7 +1098,7 @@ pub fn run_sd35_denoising(pipe &Sd35Pipeline, params Sd35DenoiseParams) !Sd35Den
 	mut prev_d := []f64{}
 	mut prev_sigma := 0.0
 	for i := start_idx; i < params.steps; i++ {
-		step_frac := f32(i) / f32(params.steps)
+		step_frac := if params.steps > 1 { f32(i) / f32(params.steps - 1) } else { f32(0.0) }
 		sigma := sigmas[i]
 		sigma_next := sigmas[i + 1]
 		if params.sampler in [.heun, .dpmpp_2m, .unipc] {

@@ -240,14 +240,14 @@ fn test_run_layer_ops_queue_guards_in_admin_js() {
 	guard_idx := body.index('if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)') or {
 		-1
 	}
-	exec_idx := body.index('return imgStudioExecuteEditorOps(opsArr, { fromAgent: true });') or {
+	exec_idx := body.index('return imgStudioExecuteEditorOps(opsArr, { fromAgent: true, fromAiEdit: true, commitToCanvas: true });') or {
 		-1
 	}
 	catch_idx := body.index('}).catch((err) => {') or { -1 }
-	err_guard_idx := body.index('if (imgStudioAgentState.sessionId === reqSessionId && imgStudioAgentState.runSeq === reqSeq)') or {
+	err_guard_idx := body.index_after('if (imgStudioAgentState.sessionId === reqSessionId && imgStudioAgentState.runSeq === reqSeq)', catch_idx) or {
 		-1
 	}
-	status_idx := body.index("imgStudioAgentSetStatus('Layer op failed: ' + msg, true);") or {
+	status_idx := body.index_after("imgStudioAgentSetStatus('Layer op failed: ' + msg, true);", err_guard_idx) or {
 		-1
 	}
 	assign_q := body.index('window._imgStudioAgentApplyQueue = queuedOps;') or { -1 }

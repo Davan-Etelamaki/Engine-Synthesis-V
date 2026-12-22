@@ -2,6 +2,7 @@ module loader
 
 import encoding.binary
 import json2
+import math
 import os
 
 #include <fcntl.h>
@@ -662,7 +663,20 @@ pub fn load_model_config(dir string) !ModelConfig {
 		root
 	}
 	rp := if 'rope_parameters' in tc {
-		tc['rope_parameters'] or { json2.Any(map[string]json2.Any{}) }.as_map()
+		rp_any := tc['rope_parameters'] or { json2.Any(json2.Null{}) }
+		if rp_any !is json2.Null && rp_any !is map[string]json2.Any {
+			return error('invalid rope_parameters in ${target_path}: expected JSON object')
+		}
+		if rp_any is map[string]json2.Any { rp_any.as_map() } else { map[string]json2.Any{} }
+	} else {
+		map[string]json2.Any{}
+	}
+	rs := if 'rope_scaling' in tc {
+		rs_any := tc['rope_scaling'] or { json2.Any(json2.Null{}) }
+		if rs_any !is json2.Null && rs_any !is map[string]json2.Any {
+			return error('invalid rope_scaling in ${target_path}: expected JSON object')
+		}
+		if rs_any is map[string]json2.Any { rs_any.as_map() } else { map[string]json2.Any{} }
 	} else {
 		map[string]json2.Any{}
 	}
@@ -754,8 +768,14 @@ pub fn load_model_config(dir string) !ModelConfig {
 		tc['partial_rotary_factor'] or { json2.Any(1.0) }.f32()
 	} else if 'partial_rotary_factor' in rp {
 		rp['partial_rotary_factor'] or { json2.Any(1.0) }.f32()
+	} else if 'partial_rotary_factor' in rs {
+		rs['partial_rotary_factor'] or { json2.Any(1.0) }.f32()
 	} else {
 		f32(1.0)
+	}
+	if math.is_nan(f64(partial_rot)) || math.is_inf(f64(partial_rot), 0) || partial_rot <= 0.0
+		|| partial_rot > 1.0 {
+		return error('invalid partial_rotary_factor ${partial_rot} in ${target_path}: expected (0, 1]')
 	}
 	rot_dim := if nope {
 		0
@@ -777,20 +797,35 @@ pub fn load_model_config(dir string) !ModelConfig {
 		tc['rope_theta'] or { json2.Any(1000000.0) }.f32()
 	} else if 'rope_theta' in rp {
 		rp['rope_theta'] or { json2.Any(1000000.0) }.f32()
+	} else if 'rope_theta' in rs {
+		rs['rope_theta'] or { json2.Any(1000000.0) }.f32()
 	} else {
 		f32(1000000.0)
 	}
+	if math.is_nan(f64(rope_theta)) || math.is_inf(f64(rope_theta), 0) || rope_theta <= 0.0 {
+		return error('invalid rope_theta ${rope_theta} in ${target_path}: expected finite > 0')
+	}
 	rope_factor := if 'factor' in rp {
 		rp['factor'] or { json2.Any(1.0) }.f32()
+	} else if 'factor' in rs {
+		rs['factor'] or { json2.Any(1.0) }.f32()
 	} else if 'rope_factor' in tc {
 		tc['rope_factor'] or { json2.Any(1.0) }.f32()
 	} else {
 		f32(1.0)
 	}
+	if math.is_nan(f64(rope_factor)) || math.is_inf(f64(rope_factor), 0) || rope_factor <= 0.0 {
+		return error('invalid rope_scaling factor ${rope_factor} in ${target_path}: expected finite > 0')
+	}
 	orig_max_pos := if 'original_max_position_embeddings' in rp {
 		rp['original_max_position_embeddings'] or { json2.Any(0) }.int()
+	} else if 'original_max_position_embeddings' in rs {
+		rs['original_max_position_embeddings'] or { json2.Any(0) }.int()
 	} else {
 		(tc['original_max_position_embeddings'] or { json2.Any(0) }).int()
+	}
+	if orig_max_pos < 0 {
+		return error('invalid original_max_position_embeddings ${orig_max_pos} in ${target_path}: expected >= 0')
 	}
 	fai := (tc['full_attention_interval'] or { json2.Any(4) }).int()
 	hc_count := (tc['hc_count'] or { json2.Any(4) }).int()
@@ -924,6 +959,21 @@ pub fn load_model_config(dir string) !ModelConfig {
 		(tc['num_key_value_heads'] or { json2.Any(0) }).int()
 	} else {
 		(tc['n_kv_heads'] or { json2.Any(0) }).int()
+	}
+	if n_attn_heads < 0 || n_kv_heads < 0 || head_dim < 0 {
+		return error('invalid negative attention geometry in ${target_path}: num_attention_heads=${n_attn_heads} num_key_value_heads=${n_kv_heads} head_dim=${head_dim}')
+	}
+	if n_attn_heads > 0 && n_kv_heads > 0 && n_attn_heads % n_kv_heads != 0 {
+		return error('invalid attention head config in ${target_path}: num_attention_heads (${n_attn_heads}) is not divisible by num_key_value_heads (${n_kv_heads})')
+	}
+	if head_dim > 0 && head_dim % 2 != 0 {
+		return error('invalid attention head config in ${target_path}: head_dim (${head_dim}) must be even')
+	}
+	if rot_dim > 0 && rot_dim % 2 != 0 {
+		return error('invalid attention head config in ${target_path}: rotary_dim (${rot_dim}) must be even')
+	}
+	if head_dim == 0 && hidden_sz > 0 && n_attn_heads > 0 && hidden_sz % n_attn_heads != 0 {
+		return error('invalid attention head config in ${target_path}: hidden_size (${hidden_sz}) is not divisible by num_attention_heads (${n_attn_heads})')
 	}
 	inter_sz := if 'intermediate_size' in tc {
 		(tc['intermediate_size'] or { json2.Any(0) }).int()

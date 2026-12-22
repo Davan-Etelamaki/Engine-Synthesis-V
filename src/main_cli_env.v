@@ -15,9 +15,17 @@ import substrate
 import sync
 import time
 
-fn sync_cache_mode(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, raw_mode string) {
+fn sync_cache_mode_checked(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, raw_mode string) ! {
+	config.validate_startup_kv_codec(raw_mode)!
 	_ = cfg
-	opts.cache_mode = raw_mode
+	opts.cache_mode = raw_mode.trim_space().to_upper()
+}
+
+fn sync_cache_mode(mut cfg config.RuntimeConfig, mut opts server.ServerOptions, raw_mode string) {
+	sync_cache_mode_checked(mut cfg, mut opts, raw_mode) or {
+		eprintln('[engine-synthesis] invalid cache mode: ${err}')
+		exit(2)
+	}
 }
 
 fn infer_gpu_bw_gbs(caps substrate.HostCapabilities) f64 {
@@ -935,15 +943,11 @@ fn run_tui_mode(snap config.RuntimeConfig) {
 	println(dash)
 }
 
-fn run_inspect_mode(cfg config.RuntimeConfig) {
+fn run_inspect_mode(cfg config.RuntimeConfig) ! {
 	if cfg.model_dir.len == 0 {
-		eprintln('[engine-synthesis] --inspect requires --model-dir <path>')
-		exit(2)
+		return error('--inspect requires --model-dir <path>')
 	}
-	m := loader.load_model_manifest(cfg.model_dir) or {
-		eprintln('[engine-synthesis] inspect error: ${err}')
-		exit(1)
-	}
+	m := loader.load_model_manifest(cfg.model_dir)!
 	mut total_tensors := 0
 	mut ple_off := u64(0)
 	for s in m.shards {
@@ -957,29 +961,24 @@ fn run_inspect_mode(cfg config.RuntimeConfig) {
 	println('[inspect] shards=${m.shards.len} tensors=${total_tensors} total=${total_gib:.2f} GiB')
 	if m.ple_path.len > 0 {
 		mut ple := loader.new_ple_table(m.ple_path, ple_off, cfg.ple_hot_rows, cfg.ple_markov_pref)
-		row := ple.read_row_bytes(0, 64) or {
-			eprintln('[engine-synthesis] ple pread error: ${err}')
-			exit(1)
+		defer {
+			ple.close()
 		}
-		ple.close()
+		row := ple.read_row_bytes(0, 64)!
 		println('[inspect] ple=${os.file_name(m.ple_path)} data_offset=${ple_off} pread_64B_ok=${row.len == 64} reads=${ple.disk_reads}')
 	}
-	tmp_dir := config.create_private_temp_dir('es_inspect') or {
-		eprintln('[engine-synthesis] private temp dir error: ${err}')
-		exit(1)
-	}
+	tmp_dir := config.create_private_temp_dir('es_inspect')!
 	defer {
 		os.rmdir_all(tmp_dir) or {}
 	}
 	mmap_tmp := os.join_path(tmp_dir, 'store.mmap')
-	mut ms := draft.open_mmap_file(mmap_tmp, 1024) or {
-		eprintln('[engine-synthesis] mmap error: ${err}')
-		exit(1)
+	mut ms := draft.open_mmap_file(mmap_tmp, 1024)!
+	defer {
+		ms.close()
+		os.rm(mmap_tmp) or {}
 	}
 	ms.insert(0xdeadbeef, 4242)
 	got := ms.lookup(0xdeadbeef) or { u32(0) }
-	ms.close()
-	os.rm(mmap_tmp) or {}
 	println('[inspect] posix_mmap_roundtrip=${got == 4242}')
 }
 

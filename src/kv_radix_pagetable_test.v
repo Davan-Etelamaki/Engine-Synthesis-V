@@ -701,14 +701,31 @@ fn test_cache_release_and_clear_evict_checkpoints_and_host_pool() {
 	assert h.sched.radix_tree.nodes[parent_idx].vram_child_count == 0
 	assert !h.sched.radix_tree.nodes[leaf_idx].alive
 
-	// /v1/cache/clear removes HostKvStreamPool pages and frees remaining GDN checkpoints.
+	// Add an offloaded radix link (page_id < 0 && offloaded_phash != 0) with a GDN milestone.
+	_ = h.sched.gdn_milestones.alloc_slot(12, 12, [i64(3)], 3) or { panic('alloc ckpt 12') }
+	off_idx := h.sched.radix_tree.insert_prefix_with_state([u32(9), 10, 11, 12], [p1], 4, 12, 0)
+	assert off_idx > 0
+	off_v := h.sched.radix_tree.evict_vram_lru_to_offload(1, fn [ph] (idx int, bh u64) u64 {
+		_ = idx
+		_ = bh
+		return ph
+	})
+	assert off_v.len == 1
+	assert off_v[0].node_idx == off_idx
+	assert h.sched.radix_tree.nodes[off_idx].page_id < 0
+	assert h.sched.radix_tree.nodes[off_idx].offloaded_phash == ph
+
+	// /v1/cache/clear removes HostKvStreamPool pages, offloaded radix links, and GDN checkpoints.
 	clr_resp := h.handle_cache_clear(http.Request{ method: .post, data: '{"include_pinned":false}' })
 	assert clr_resp.status() == .ok
 	assert !pt.has_offloaded_prefix_page(ph)
 	assert pt.host_kv_pool.pages.len == 0
 	assert pt.host_kv_pool.used_host_bytes == 0
 	assert !h.sched.gdn_milestones.contains(10)
+	assert !h.sched.gdn_milestones.contains(12)
 	assert h.sched.radix_tree.cached_pages() == 0
+	assert !h.sched.radix_tree.nodes[off_idx].alive
+	assert h.sched.radix_tree.nodes[off_idx].offloaded_phash == 0
 }
 
 // ---- D1-18: Cryptographic /v1/replica/identity & Two-Phase /ping vs /health ----

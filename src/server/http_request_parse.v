@@ -845,16 +845,37 @@ fn (mut h Handler) advance_template_fast_forward(mut tpl_ctrl cognition.DynamicT
 	return '', []u32{}
 }
 
-fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]f32, want_logprobs bool, top_logprobs int) RequestForwardExtras {
-	mut min_toks := if mv := req_map['min_tokens'] { parse_strict_int_any(mv) or { 0 } } else { 0 }
+fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]f32, want_logprobs bool, top_logprobs int) !RequestForwardExtras {
+	mut min_toks := 0
+	if mv := req_map['min_tokens'] {
+		if !(mv is json2.Null) {
+			min_toks = parse_strict_int_any(mv) or {
+				return error('min_tokens must be an integer')
+			}
+		}
+	}
 	if min_toks < 0 {
 		min_toks = 0
 	}
-	mut n_branches := if nv := req_map['n'] { parse_strict_int_any(nv) or { 1 } } else { 1 }
+	mut n_branches := 1
+	if nv := req_map['n'] {
+		if !(nv is json2.Null) {
+			n_branches = parse_strict_int_any(nv) or {
+				return error('n must be an integer')
+			}
+		}
+	}
 	if n_branches < 1 {
 		n_branches = 1
 	}
-	mut best_of := if bv := req_map['best_of'] { parse_strict_int_any(bv) or { 1 } } else { 1 }
+	mut best_of := 1
+	if bv := req_map['best_of'] {
+		if !(bv is json2.Null) {
+			best_of = parse_strict_int_any(bv) or {
+				return error('best_of must be an integer')
+			}
+		}
+	}
 	if best_of < 1 {
 		best_of = 1
 	}
@@ -890,9 +911,7 @@ fn parse_request_budget_extras(req_map map[string]json2.Any, logit_bias map[int]
 	prompt_lp_n := parse_prompt_logprobs_opt(req_map)
 	ret_prog := parse_return_progress_opt(req_map, '')
 	ret_tim := parse_timings_opt(req_map)
-	has_l_omega, l_omega, has_l_ref, l_ref := parse_loopcd_overrides(req_map) or {
-		false, f32(0.0), false, 0
-	}
+	has_l_omega, l_omega, has_l_ref, l_ref := parse_loopcd_overrides(req_map)!
 	return RequestForwardExtras{
 		logit_bias:             logit_bias
 		want_logprobs:          want_logprobs

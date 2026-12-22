@@ -293,6 +293,21 @@ fn format_structured_log_text(ev StructuredLogEvent, lvl string, lat f64) string
 	return sb.str()
 }
 
+fn structured_log_enabled(lvl string) bool {
+	mut box := unsafe { req_id_state_box }
+	box.st.mu.@lock()
+	cfg_lvl := box.st.log_level
+	cfg_set := box.st.log_configured
+	box.st.mu.unlock()
+	if !cfg_set {
+		env_mode := os.getenv('ESV_STRUCTURED_LOG').trim_space().to_lower()
+		if env_mode !in ['1', 'json', 'text'] {
+			return false
+		}
+	}
+	return parse_log_level(lvl) >= cfg_lvl
+}
+
 // Formats a compact single-line structured event (JSONL or human-readable text).
 pub fn log_structured_event(ev StructuredLogEvent) string {
 	lvl := if ev.level.len > 0 { ev.level } else { 'info' }
@@ -365,9 +380,13 @@ pub fn log_structured_event(ev StructuredLogEvent) string {
 }
 
 fn log_http_completion(req http.Request, path string, req_id string, resp http.Response, t0 u64) http.Response {
+	lvl := if resp.status_code >= 500 { 'error' } else { 'info' }
+	if !structured_log_enabled(lvl) {
+		return resp
+	}
 	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	log_structured_event(StructuredLogEvent{
-		level:      if resp.status_code >= 500 { 'error' } else { 'info' }
+		level:      lvl
 		event:      'http_request'
 		request_id: req_id
 		method:     req.method.str()
@@ -419,7 +438,6 @@ fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_m
 			sse_detail = 'sse_no_response'
 		}
 	}
-	elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 	lvl := if sse_status >= 500 {
 		'error'
 	} else if sse_status >= 400 {
@@ -427,17 +445,20 @@ fn (mut h Handler) dispatch_sse_with_req_id(req http.Request, path string, sse_m
 	} else {
 		'info'
 	}
-	log_structured_event(StructuredLogEvent{
-		level:      lvl
-		event:      'sse_stream'
-		request_id: req_id
-		method:     req.method.str()
-		path:       path
-		status:     sse_status
-		latency_ms: elapsed_ms
-		stream:     true
-		detail:     sse_detail
-	})
+	if structured_log_enabled(lvl) {
+		elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
+		log_structured_event(StructuredLogEvent{
+			level:      lvl
+			event:      'sse_stream'
+			request_id: req_id
+			method:     req.method.str()
+			path:       path
+			status:     sse_status
+			latency_ms: elapsed_ms
+			stream:     true
+			detail:     sse_detail
+		})
+	}
 }
 
 // ============================================================================

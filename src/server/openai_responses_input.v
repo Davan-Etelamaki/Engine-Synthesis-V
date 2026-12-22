@@ -124,9 +124,9 @@ fn verify_compaction_summary(secret []u8, encrypted_content string) (string, boo
 	return '', false
 }
 
-fn (mut h Handler) next_hex_id(prefix string) string {
+fn (mut h Handler) next_hex_id(prefix string) !string {
 	raw := rand.bytes(12) or {
-		panic('[engine-synthesis] fatal: CSPRNG failure generating ID for ${prefix}: ${err}')
+		return error('CSPRNG failure generating ID for ${prefix}: ${err}')
 	}
 	return '${prefix}_${raw.hex()}'
 }
@@ -915,7 +915,9 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 		}
 	}
 
-	mut fwd_extras := parse_request_budget_extras(m, map[int]f32{}, false, 0)
+	mut fwd_extras := parse_request_budget_extras(m, map[int]f32{}, false, 0) or {
+		return error('request|invalid_input|${err.msg()}')
+	}
 	if fwd_extras.grammar_src.len == 0 && fmt_gbnf_src.len > 0 {
 		fwd_extras = with_grammar_src(fwd_extras, fmt_gbnf_src)
 	}
@@ -939,7 +941,9 @@ fn (mut h Handler) prepare_responses_prompt(m_in map[string]json2.Any, local_sto
 	tpl_effort := map_template_reasoning_effort(fwd_extras.reasoning_effort)
 	prompt := h.apply_auto_truncation_if_needed(m, cfg.max_seq_len, mut msgs, canon_tools,
 		enable_think, preserve_think, custom_tpl, tokenizer.render_chat_prompt_with_effort(msgs,
-			canon_tools, enable_think, preserve_think, custom_tpl, tpl_effort))
+			canon_tools, enable_think, preserve_think, custom_tpl, tpl_effort)) or {
+		return error('request|invalid_input|${err.msg()}')
+	}
 	router := cognition.new_loop_router(cfg.loop_passes, cfg.loop_passes > 1)
 	loop_dec := router.resolve(enable_think, 0, ?bool(none))
 	if fwd_extras.grammar_src.len > 0 {

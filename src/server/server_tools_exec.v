@@ -494,7 +494,7 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesR
 						return final_fr, pt_sum, ct_sum
 					}
 				}
-				msg_id := h_ptr.next_hex_id('msg')
+				msg_id := h_ptr.next_hex_id('msg') or { return final_fr, pt_sum, ct_sum }
 				idx := st.output_index
 				if !st.emit(send_ev, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}') {
 					return final_fr, pt_sum, ct_sum
@@ -545,7 +545,7 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesR
 							return false
 						}
 					}
-					rs_id := h_ptr.next_hex_id('rs')
+					rs_id := h_ptr.next_hex_id('rs') or { return false }
 					idx := st.output_index
 					if !st.emit(send_ev, 'response.output_item.added', '"output_index":${idx},"item":{"type":"reasoning","id":${jstr(rs_id)},"status":"in_progress","summary":[],"content":[]}') {
 						return false
@@ -573,7 +573,7 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesR
 							return false
 						}
 					}
-					msg_id := h_ptr.next_hex_id('msg')
+					msg_id := h_ptr.next_hex_id('msg') or { return false }
 					idx := st.output_index
 					if !st.emit(send_ev, 'response.output_item.added', '"output_index":${idx},"item":{"type":"message","id":${jstr(msg_id)},"role":"assistant","status":"in_progress","content":[]}') {
 						return false
@@ -604,8 +604,8 @@ fn (mut h Handler) stream_responses_server_tool_followup(prep PreparedResponsesR
 					rep := cognition.repair_tool_call(tc, prep.tools, []string{})
 					schema := find_tool_schema_json(prep.tools, rep.name)
 					args_json := cognition.normalize_tool_args_json(rep.args, schema)
-					call_id := h_ptr.next_hex_id('call')
-					fc_id := h_ptr.next_hex_id('fc')
+					call_id := h_ptr.next_hex_id('call') or { return false }
+					fc_id := h_ptr.next_hex_id('fc') or { return false }
 					idx := st.output_index
 					st.has_message_or_tool = true
 					st.tool_calls << tokenizer.ChatToolCall{

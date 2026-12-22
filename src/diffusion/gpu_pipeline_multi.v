@@ -496,12 +496,12 @@ pub fn (mut rt GpuMultiArchRuntime) generate_gpu_full(plan WorkflowPlan, seed i6
 
 	// Resolve real CLIP-L / CLIP-G token IDs: caller IDs OR canonical BPE tokenizer.
 	clip_cfg := gen_cfg.clip_l_cfg or { clip_l_config() }
-	flux_cfg_opt := gen_cfg.flux_cfg or {
-		if rt.arch == .flux1 || rt.arch == .flux2 {
-			build_arch_flux_config(rt.arch, false) or { FluxConfig{} }
-		} else {
-			FluxConfig{}
-		}
+	flux_cfg_opt := if cfg := gen_cfg.flux_cfg {
+		cfg
+	} else if rt.arch == .flux1 || rt.arch == .flux2 {
+		build_arch_flux_config(rt.arch, false)!
+	} else {
+		FluxConfig{}
 	}
 	flux_has_guidance_emb := (rt.arch == .flux1 || rt.arch == .flux2) && flux_cfg_opt.guidance_embeds
 	mut need_any_cfg := false

@@ -701,7 +701,12 @@ fn test_main_cli_helpers_and_env_overrides() {
 	sync_cache_mode(mut cfg_cm, mut opts_cm, 'FP16')
 	assert opts_cm.cache_mode == 'FP16'
 	sync_cache_mode(mut cfg_cm, mut opts_cm, 'nvfp4')
-	assert opts_cm.cache_mode == 'nvfp4'
+	assert opts_cm.cache_mode == 'NVFP4'
+	mut bad_cm := false
+	sync_cache_mode_checked(mut cfg_cm, mut opts_cm, 'bogus_codec') or {
+		bad_cm = true
+	}
+	assert bad_cm, 'expected sync_cache_mode_checked to reject bogus_codec'
 
 	// infer_gpu_bw_gbs across named GPUs and compute_cap fallbacks
 	assert infer_gpu_bw_gbs(substrate.HostCapabilities{ gpu_name: 'NVIDIA B200' }) == 8000.0

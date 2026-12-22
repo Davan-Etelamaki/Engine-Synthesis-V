@@ -70,11 +70,19 @@ compared=0
 
 for spec in "${METRIC_SPECS[@]}"; do
   IFS='|' read -r key dir unit <<<"$spec"
-  bval="$(jq -r --arg k "$key" '.metrics[$k] // empty' "$BASE_JSON")"
-  cval="$(jq -r --arg k "$key" '.metrics[$k] // empty' "$CAND_JSON")"
-  [[ -n "$bval" && -n "$cval" ]] || continue
-  # Skip non-numeric values (allow scientific notation)
-  [[ "$bval" =~ ^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ && "$cval" =~ ^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ ]] || continue
+  bhas="$(jq -r --arg k "$key" 'if (.metrics | type) == "object" and (.metrics | has($k)) then "1" else "0" end' "$BASE_JSON")"
+  chas="$(jq -r --arg k "$key" 'if (.metrics | type) == "object" and (.metrics | has($k)) then "1" else "0" end' "$CAND_JSON")"
+  if [[ "$bhas" != "$chas" ]]; then
+    echo "[compare] ERROR: metric '${key}' missing in $([[ "$bhas" == "0" ]] && echo "baseline" || echo "candidate")" >&2
+    exit 2
+  fi
+  [[ "$bhas" == "1" ]] || continue
+  bval="$(jq -r --arg k "$key" '.metrics[$k] | if type == "number" then tostring else "NON_NUMERIC" end' "$BASE_JSON")"
+  cval="$(jq -r --arg k "$key" '.metrics[$k] | if type == "number" then tostring else "NON_NUMERIC" end' "$CAND_JSON")"
+  if [[ ! "$bval" =~ ^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ || ! "$cval" =~ ^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$ ]]; then
+    echo "[compare] ERROR: non-numeric metric '${key}' (baseline=${bval}, candidate=${cval})" >&2
+    exit 2
+  fi
 
   compared=$((compared + 1))
   res="$(awk -v b="$bval" -v c="$cval" -v dir="$dir" -v thr="$THRESHOLD" 'BEGIN {
@@ -133,7 +141,7 @@ if (( compared == 0 )); then
   exit 2
 fi
 
-cand_gates_ok="$(jq -r 'if has("gates") then (.gates.all_passed // false) else true end' "$CAND_JSON")"
+cand_gates_ok="$(jq -r 'if (.gates | type) == "object" and (.gates.all_passed | type) == "boolean" then (.gates.all_passed | tostring) else "missing_or_non_bool" end' "$CAND_JSON")"
 if [[ "$cand_gates_ok" != "true" ]]; then
   echo "**VERDICT: FAIL** (candidate gates.all_passed=${cand_gates_ok} != true; regressions=${regressions} across ${compared} metrics)"
   exit 1

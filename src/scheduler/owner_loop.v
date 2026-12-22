@@ -393,10 +393,12 @@ pub fn (mut o OwnerLoop) submit_control_job(job ControlJob) !ControlJobResult {
 		return o.exec_control_job_inline(job)
 	}
 	res_ch := chan ControlJobResult{cap: 1}
-	o.inbox <- OwnerCmd{
+	if !o.send_cmd_if_open(OwnerCmd{
 		kind:        .control_job
 		ctrl_job:    job
 		ctrl_result: res_ch
+	}) {
+		return o.exec_control_job_inline(job)
 	}
 	res := <-res_ch or { return error('owner loop closed before control job completed') }
 	return res
@@ -435,6 +437,30 @@ fn (o &OwnerLoop) is_closed() bool {
 	return stdatomic.load_i64(&o.closed_flag) != 0
 }
 
+// send_cmd_if_open guards the is_closed() check and inbox send under inbox_mu
+// to prevent send-after-close panics without holding inbox_mu while blocked on
+// a full inbox channel (avoiding deadlock with shutdown).
+fn (mut o OwnerLoop) send_cmd_if_open(cmd OwnerCmd) bool {
+	for {
+		o.inbox_mu.@lock()
+		if o.is_closed() {
+			o.inbox_mu.unlock()
+			return false
+		}
+		select {
+			o.inbox <- cmd {
+				o.inbox_mu.unlock()
+				return true
+			}
+			else {
+			}
+		}
+		o.inbox_mu.unlock()
+		C.sched_yield()
+	}
+	return false
+}
+
 // run_barrier executes `work` synchronously on the owner thread at a step
 // boundary, eliminating data races for admin/metrics/snapshot/kv endpoints.
 pub fn (mut o OwnerLoop) run_barrier(work fn ()) {
@@ -448,15 +474,11 @@ pub fn (mut o OwnerLoop) run_barrier(work fn ()) {
 		work: work
 		done: done
 	}
-	if o.is_closed() {
+	if !o.send_cmd_if_open(cmd) {
 		work()
 		return
 	}
-	select {
-		o.inbox <- cmd {
-			_ = <-done
-		}
-	}
+	_ = <-done
 }
 
 fn (mut o OwnerLoop) close_nvml_bounded(max_wait_ns i64) bool {
@@ -552,11 +574,13 @@ pub fn (mut o OwnerLoop) submit(req SubmitReq) !chan StepOutput {
 	}
 	ack := chan int{}
 	slot := chan chan StepOutput{}
-	o.inbox <- OwnerCmd{
+	if !o.send_cmd_if_open(OwnerCmd{
 		kind:     .submit
 		req:      req
 		ack:      ack
 		out_slot: slot
+	}) {
+		return error('owner loop is closed')
 	}
 	ch := <-slot or {
 		_ = <-ack
@@ -582,11 +606,13 @@ pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
 	}
 	ack := chan int{}
 	slot := chan chan StepOutput{}
-	o.inbox <- OwnerCmd{
+	if !o.send_cmd_if_open(OwnerCmd{
 		kind:     .submit
 		req:      req
 		ack:      ack
 		out_slot: slot
+	}) {
+		return error('owner loop is closed')
 	}
 	ch := <-slot or {
 		_ = <-ack
@@ -599,17 +625,15 @@ pub fn (mut o OwnerLoop) submit_ack(req SubmitReq) !OwnerSubmitAck {
 }
 
 pub fn (mut o OwnerLoop) cancel(job_id int) {
-	if o.is_closed() {
+	if !o.send_cmd_if_open(OwnerCmd{ kind: .cancel, job_id: job_id }) {
 		return
 	}
-	o.inbox <- OwnerCmd{ kind: .cancel, job_id: job_id }
 }
 
 pub fn (mut o OwnerLoop) preempt(job_id int) {
-	if o.is_closed() {
+	if !o.send_cmd_if_open(OwnerCmd{ kind: .preempt, job_id: job_id }) {
 		return
 	}
-	o.inbox <- OwnerCmd{ kind: .preempt, job_id: job_id }
 }
 
 // is_cmd_expired implements Message Expiration (Vernon, Reactive Messaging
@@ -867,10 +891,11 @@ fn (mut o OwnerLoop) run() {
 		}
 		stdatomic.add_i64(&o.step_no, 1)
 	}
-	// Shutdown sequence: mark closed atomically, drain remaining buffered inbox
-	// commands so waiting submit/barrier callers unblock, cancel all active jobs,
-	// and retire all out-channels.
+	// Shutdown sequence: mark closed atomically under inbox_mu so no new
+	// senders can enqueue while draining remaining buffered inbox commands.
+	o.inbox_mu.@lock()
 	stdatomic.store_i64(&o.closed_flag, 1)
+	o.inbox_mu.unlock()
 	mut drain_done := false
 	for !drain_done {
 		select {

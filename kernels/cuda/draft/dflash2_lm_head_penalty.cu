@@ -217,32 +217,37 @@ __global__ __launch_bounds__(256) void dflash2_apply_presence_penalty_f16_kernel
 {
     es_internal::es_pdl_wait();
     const int32_t row = (int32_t)blockIdx.y;
-    const int32_t idx = (int32_t)blockIdx.x * 256 + (int32_t)threadIdx.x;
     const int32_t n = (d_count != nullptr) ? d_count[0] : 0;
     const float pen = (d_penalty != nullptr) ? d_penalty[0] : 0.0f;
-    if (row < rows && idx < n && pen != 0.0f) {
-        const int32_t tok = d_unique_ids[idx];
-        int32_t col = -1;
-        if (short_vocab == 98688) {
-            if (tok >= 0 && tok < 98304) {
+    if (row < rows && n > 0 && pen != 0.0f) {
+        const int64_t stride = (int64_t)gridDim.x * (int64_t)blockDim.x;
+        const int64_t n64 = (int64_t)n;
+        for (int64_t idx = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
+             idx < n64;
+             idx += stride) {
+            const int32_t tok = d_unique_ids[idx];
+            int32_t col = -1;
+            if (short_vocab == 98688) {
+                if (tok >= 0 && tok < 98304) {
+                    col = tok;
+                } else if (tok >= 247936 && tok < 248320) {
+                    col = 98304 + (tok - 247936);
+                }
+            } else if (short_vocab > 32) {
+                const int32_t base_cov = short_vocab - 32;
+                if (tok >= 0 && tok < base_cov) {
+                    col = tok;
+                } else if (tok >= 248044 && tok < 248076) {
+                    col = base_cov + (tok - 248044);
+                }
+            } else if (tok >= 0 && tok < eff_vocab) {
                 col = tok;
-            } else if (tok >= 247936 && tok < 248320) {
-                col = 98304 + (tok - 247936);
             }
-        } else if (short_vocab > 32) {
-            const int32_t base_cov = short_vocab - 32;
-            if (tok >= 0 && tok < base_cov) {
-                col = tok;
-            } else if (tok >= 248044 && tok < 248076) {
-                col = base_cov + (tok - 248044);
+            if (col >= 0 && col < eff_vocab) {
+                const int64_t off = (int64_t)row * (int64_t)eff_vocab + (int64_t)col;
+                const float v = __half2float(logits_f16[off]) - pen;
+                logits_f16[off] = __float2half_rn(v);
             }
-        } else if (tok >= 0 && tok < eff_vocab) {
-            col = tok;
-        }
-        if (col >= 0 && col < eff_vocab) {
-            const int64_t off = (int64_t)row * (int64_t)eff_vocab + (int64_t)col;
-            const float v = __half2float(logits_f16[off]) - pen;
-            logits_f16[off] = __float2half_rn(v);
         }
     }
     es_internal::es_pdl_trigger();

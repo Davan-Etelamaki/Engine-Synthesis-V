@@ -300,6 +300,26 @@ fn test_execute_web_fetch_html_redirect_block_truncation_and_obscura() {
 	defer {
 		os.unsetenv('TEST_SECRET_LEAK')
 	}
+	// Disabled by default unless ESV_ENABLE_OBSCURA=1 is explicitly set.
+	os.unsetenv('ESV_ENABLE_OBSCURA')
+	spa_disabled := execute_web_fetch('{"url":"http://127.0.0.1:${port}/spa"}', WebToolsConfig{
+		allowed_nets: '127.0.0.0/8'
+		obscura_bin:  tmp_script
+	})
+	assert json2.decode[json2.Any](spa_disabled) or { panic(err) }.as_map()['error_code'] or {
+		json2.Any('')
+	}.str() == 'empty_response'
+
+	os.setenv('ESV_ENABLE_OBSCURA', '1', true)
+	defer {
+		os.unsetenv('ESV_ENABLE_OBSCURA')
+	}
+	// Direct SSRF check inside render_with_obscura when allowed_nets excludes loopback.
+	assert render_with_obscura('http://127.0.0.1:${port}/spa', WebToolsConfig{
+		allowed_nets: '10.0.0.0/8'
+		obscura_bin:  tmp_script
+	}) == none
+
 	spa_ok := execute_web_fetch('{"url":"http://127.0.0.1:${port}/spa"}', WebToolsConfig{
 		allowed_nets: '127.0.0.0/8'
 		obscura_bin:  tmp_script

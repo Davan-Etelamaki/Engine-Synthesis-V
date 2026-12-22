@@ -801,7 +801,9 @@ fn (mut h Handler) handle_openai_decisions(req http.Request) http.Response {
 		0
 	}
 
-	dec_id := h.next_hex_id('dec')
+	dec_id := h.next_hex_id('dec') or {
+		return err_resp(.internal_server_error, 'ID generation failed', 'server_error')
+	}
 	body := '{"id":${jstr(dec_id)},"object":"decision","model":${jstr(resolved_model)},"answers":${ans_sb.str()},"usage":{"input_tokens":${total_in},"input_tokens_details":{"cached_tokens":${cached_toks},"cache_write_tokens":${cache_write_toks}},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":${total_in}}}'
 
 	budget := h.compute_budget_for_request(total_in, cognition.SamplerParams{ max_tokens: 1 },

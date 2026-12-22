@@ -303,9 +303,6 @@ fn test_translate_exl3_to_safetensors_and_cli_wrapper() {
 		RawTensorEntry{name: 'layer.0.mlp.svh', dtype: 'F32', shape: [n_dim], bytes: encode_f32_le(svh)},
 		RawTensorEntry{name: 'layer.0.mlp.trellis', dtype: 'U8', shape: [trellis.len], bytes: trellis},
 		RawTensorEntry{name: 'layer.0.mlp.mcg', dtype: 'U8', shape: [4], bytes: [u8(1), 0, 0, 0]},
-		RawTensorEntry{name: 'bad.non128.suh', dtype: 'F32', shape: [64], bytes: encode_f32_le([]f32{len: 64, init: f32(1.0)})},
-		RawTensorEntry{name: 'bad.non128.svh', dtype: 'F32', shape: [64], bytes: encode_f32_le([]f32{len: 64, init: f32(1.0)})},
-		RawTensorEntry{name: 'bad.non128.trellis', dtype: 'U8', shape: [1024], bytes: []u8{len: 1024}},
 	])
 
 	in_store := open_safetensors_store(in_path) or { panic(err) }
@@ -320,11 +317,22 @@ fn test_translate_exl3_to_safetensors_and_cli_wrapper() {
 	assert out_store.has_tensor('plain_3d')
 	assert out_store.has_tensor('layer.0.mlp.weight')
 	assert !out_store.has_tensor('skip_i32')
-	assert !out_store.has_tensor('bad.non128.weight')
 	assert !out_store.has_tensor('layer.0.mlp.trellis')
 	assert !out_store.has_tensor('layer.0.mlp.suh')
 	assert !out_store.has_tensor('layer.0.mlp.svh')
 	assert !out_store.has_tensor('layer.0.mlp.mcg')
+
+	// Non-128-aligned EXL3 stem must fail closed instead of silently skipping.
+	bad_path := os.join_path(tmp_dir, 'bad_non128.safetensors')
+	bad_out := os.join_path(tmp_dir, 'bad_out.safetensors')
+	write_raw_safetensors_fixture(bad_path, [
+		RawTensorEntry{name: 'bad.non128.suh', dtype: 'F32', shape: [64], bytes: encode_f32_le([]f32{len: 64, init: f32(1.0)})},
+		RawTensorEntry{name: 'bad.non128.svh', dtype: 'F32', shape: [64], bytes: encode_f32_le([]f32{len: 64, init: f32(1.0)})},
+		RawTensorEntry{name: 'bad.non128.trellis', dtype: 'U8', shape: [1024], bytes: []u8{len: 1024}},
+	])
+	mut non128_err := ''
+	translate_exl3_to_safetensors(bad_path, bad_out) or { non128_err = err.msg() }
+	assert non128_err.contains('divisible by 128'), 'expected fail-closed non-128 error, got: ${non128_err}'
 
 	p1 := out_store.read_tensor_1d('plain_1d') or { panic(err) }
 	assert p1 == [f32(1.0), -2.0, 3.5]

@@ -998,7 +998,9 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		if st.candidate_logits.len > 0 {
 			st.capture.candidate_logits = st.candidate_logits.clone()
 		}
-		if st.logprobs.len > 0 {
+		if st.logprobs.len > st.capture.logprobs.len {
+			st.capture.logprobs << st.logprobs[st.capture.logprobs.len..]
+		} else if st.logprobs.len < st.capture.logprobs.len {
 			st.capture.logprobs = st.logprobs.clone()
 		}
 		st.capture.first_forced_at = st.first_forced_at

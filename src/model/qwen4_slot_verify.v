@@ -424,7 +424,7 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 		if m.cfg.kv_codec == 'gdn_unwrite' {
 			rank := accepted_row - keep_n
 			if rank <= 0 {
-				return error('commit_verify_state_slot: gdn_unwrite requires accepted_row > keep_n (got keep_n=${keep_n}, accepted_row=${accepted_row})')
+				return error('commit_verify_state_slot: gdn_unwrite cannot derive rejected rank from keep_n=${keep_n}, accepted_row=${accepted_row} (callers pass 0-indexed accepted_row=keep_n-1; expected total written rows > keep_n)')
 			}
 			if m.gdn_bufs.base_ssm_state != unsafe { nil } && m.act.k_buf != unsafe { nil } {
 				vh := if m.manifest.cfg.linear_num_value_heads > 0 {

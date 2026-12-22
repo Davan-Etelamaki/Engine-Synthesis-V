@@ -393,6 +393,36 @@ fn apply_pixtral_defaults(mut cfg VisionModelConfig) {
 	}
 }
 
+fn validate_vision_model_config(cfg VisionModelConfig, source string) {
+	if cfg.hidden_size <= 0 {
+		panic('vision config (${source}): hidden_size must be > 0, got ${cfg.hidden_size}')
+	}
+	if cfg.num_heads <= 0 {
+		panic('vision config (${source}): num_heads must be > 0, got ${cfg.num_heads}')
+	}
+	if cfg.hidden_size % cfg.num_heads != 0 {
+		panic('vision config (${source}): hidden_size (${cfg.hidden_size}) not divisible by num_heads (${cfg.num_heads})')
+	}
+	if cfg.depth <= 0 {
+		panic('vision config (${source}): depth must be > 0, got ${cfg.depth}')
+	}
+	if cfg.intermediate_size <= 0 {
+		panic('vision config (${source}): intermediate_size must be > 0, got ${cfg.intermediate_size}')
+	}
+	if cfg.patch_size <= 0 {
+		panic('vision config (${source}): patch_size must be > 0, got ${cfg.patch_size}')
+	}
+	if cfg.temporal_patch_size <= 0 {
+		panic('vision config (${source}): temporal_patch_size must be > 0, got ${cfg.temporal_patch_size}')
+	}
+	if cfg.spatial_merge_size <= 0 {
+		panic('vision config (${source}): spatial_merge_size must be > 0, got ${cfg.spatial_merge_size}')
+	}
+	if cfg.layernorm_eps <= 0.0 {
+		panic('vision config (${source}): layernorm_eps must be > 0, got ${cfg.layernorm_eps}')
+	}
+}
+
 pub fn load_vision_model_config(model_dir string, fallback_out_hidden int) VisionModelConfig {
 	mut cfg := VisionModelConfig{}
 	if fallback_out_hidden > 0 {
@@ -412,23 +442,11 @@ pub fn load_vision_model_config(model_dir string, fallback_out_hidden int) Visio
 				vc := vc_any.as_map()
 				cfg.depth = json_int(vc, 'depth', cfg.depth)
 				cfg.hidden_size = json_int(vc, 'hidden_size', cfg.hidden_size)
-				nh_vc := json_int(vc, 'num_heads', cfg.num_heads)
-				if nh_vc > 0 {
-					cfg.num_heads = nh_vc
-				}
+				cfg.num_heads = json_int(vc, 'num_heads', cfg.num_heads)
 				cfg.intermediate_size = json_int(vc, 'intermediate_size', cfg.intermediate_size)
-				ps_vc := json_int(vc, 'patch_size', cfg.patch_size)
-				if ps_vc > 0 {
-					cfg.patch_size = ps_vc
-				}
-				tp_vc := json_int(vc, 'temporal_patch_size', cfg.temporal_patch_size)
-				if tp_vc > 0 {
-					cfg.temporal_patch_size = tp_vc
-				}
-				sm_vc := json_int(vc, 'spatial_merge_size', cfg.spatial_merge_size)
-				if sm_vc > 0 {
-					cfg.spatial_merge_size = sm_vc
-				}
+				cfg.patch_size = json_int(vc, 'patch_size', cfg.patch_size)
+				cfg.temporal_patch_size = json_int(vc, 'temporal_patch_size', cfg.temporal_patch_size)
+				cfg.spatial_merge_size = json_int(vc, 'spatial_merge_size', cfg.spatial_merge_size)
 				cfg.num_position_embeddings = json_int(vc, 'num_position_embeddings', cfg.num_position_embeddings)
 				cfg.out_hidden_size = json_int(vc, 'out_hidden_size', cfg.out_hidden_size)
 				cfg.rope_theta = json_f32(vc, 'rope_theta', cfg.rope_theta)
@@ -455,9 +473,8 @@ pub fn load_vision_model_config(model_dir string, fallback_out_hidden int) Visio
 			}
 		}
 	}
-	if cfg.num_heads > 0 {
-		cfg.head_dim = cfg.hidden_size / cfg.num_heads
-	}
+	validate_vision_model_config(cfg, model_dir)
+	cfg.head_dim = cfg.hidden_size / cfg.num_heads
 
 	params_path := os.join_path(model_dir, 'params.json')
 	if raw_params := os.read_file(params_path) {
@@ -500,9 +517,8 @@ pub fn load_vision_model_config(model_dir string, fallback_out_hidden int) Visio
 				if mt > 0 {
 					cfg.max_tokens = mt
 				}
-				if cfg.num_heads > 0 {
-					cfg.head_dim = cfg.hidden_size / cfg.num_heads
-				}
+				validate_vision_model_config(cfg, params_path)
+				cfg.head_dim = cfg.hidden_size / cfg.num_heads
 			}
 		}
 	}
@@ -544,6 +560,7 @@ pub fn load_vision_model_config(model_dir string, fallback_out_hidden int) Visio
 	if cfg.min_pixels > cfg.max_pixels {
 		cfg.min_pixels = cfg.max_pixels
 	}
+	validate_vision_model_config(cfg, model_dir)
 	return cfg
 }
 
