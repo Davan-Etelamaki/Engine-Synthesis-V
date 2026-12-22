@@ -91,8 +91,13 @@ fn test_batch_forward_allows_advanced_kv_synced_len_and_catches_initial_mismatch
 			next_token: u32(inp.job_id)
 		}
 	}
+	cancel_pipe := new_cancel_pipe()
+	defer {
+		cancel_pipe.close()
+	}
 	batch_fn := build_batch_forward_fn(mdl, mut pt, &sched, fwd_state, watchdog, heat,
-		metrics, tel_bus, disk_ref, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none), stub_fwd)
+		metrics, tel_bus, disk_ref, cancel_pipe, cs, true, []u32{}, ?tokenizer.BpeTokenizer(none),
+		stub_fwd)
 
 	// 1. Concurrent prefill pair after initial restore advanced dsa_kv_lens past prefill_synced_len.
 	// Using mismatched prefill_len forces the non-coalesced fallback path cleanly in dry mode.

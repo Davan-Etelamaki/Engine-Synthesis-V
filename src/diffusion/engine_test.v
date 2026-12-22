@@ -201,12 +201,31 @@ fn test_hot_swap_shared_component_reuse_and_unload() {
 	st3 := eng.load_model('sdxl_alt')!
 	assert st3.loaded && st3.arch == 'sdxl' && st3.loaded_components == 3
 
+	// Failed load_model (missing & invalid arch) must fail closed and preserve active state.
+	write_text_file(os.join_path(models_dir, 'bad_arch', 'config.json'), '{"foo":"bar"}')
+	before_rb := eng.health_summary()
+	before_leases := eng.active_leases.len
+	if _ := eng.load_model('does_not_exist') {
+		assert false, 'missing model must fail'
+	}
+	if _ := eng.load_model('bad_arch') {
+		assert false, 'invalid arch must fail'
+	}
+	after_rb := eng.health_summary()
+	assert after_rb.active_model == 'sdxl_alt' && after_rb.active_arch == 'sdxl'
+	assert eng.has_active_model && eng.active_leases.len == before_leases
+	assert after_rb.resident_bytes == before_rb.resident_bytes
+
 	// Default-DENY unloading a non-active model
 	if _ := eng.unload_model('qwen_21_base') {
 		assert false, 'unloading inactive model must fail'
 	}
 	eng.unload_model('sdxl_alt')!
-	assert eng.health_summary().active_model == ''
+	after_u := eng.health_summary()
+	assert !eng.has_active_model && after_u.active_model == '' && after_u.active_arch == ''
+	assert eng.active_leases.len == 0 && after_u.resident_bytes == 0
+	assert after_u.lora_resident_bytes == 0 && after_u.controlnet_resident_bytes == 0
+	assert after_u.evict_count > before_rb.evict_count
 }
 
 fn test_lru_lora_controlnet_and_mtime_refresh() {

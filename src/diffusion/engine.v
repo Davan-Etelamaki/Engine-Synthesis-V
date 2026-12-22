@@ -847,11 +847,10 @@ pub fn (mut e DiffusionEngine) unload_model(model_name string) ! {
 	free_all_gpu_resources(mut e)
 	e.has_active_model = false
 	e.active_model = ''
-	// Evict all idle components (including shared TE/VAE) so resident_bytes drops to 0.
-	on_evict := fn (id string, role media.ComponentRole, sz u64) {
-		_ = id
-		_ = role
+	// Evict all idle components (including shared TE/VAE and adapters) so resident_bytes drops to 0.
+	on_evict := fn [mut e] (id string, role media.ComponentRole, sz u64) {
 		_ = sz
+		e.evict_cached_adapter_by_id(id, role)
 	}
 	_ = e.residency.evict_all_idle(on_evict)
 }

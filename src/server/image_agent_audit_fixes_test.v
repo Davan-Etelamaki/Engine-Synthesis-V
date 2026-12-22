@@ -5,6 +5,7 @@
 // trim_agent_messages_locked, process_upstream_sse_event_data, should_count_diffusion_attempt.
 module server
 
+import json2
 import net
 import strings
 
@@ -310,4 +311,123 @@ fn test_system_prompt_layers_summary_web_tools_and_setup_tools() {
 	assert is_setup_only_agent_tool('list_skills')
 	assert is_setup_only_agent_tool('read_skill')
 	assert is_setup_only_agent_tool('analyze_image_region')
+}
+
+fn test_vision_pruning_drops_oldest_pinned_refs_over_cap_and_anchors_base() {
+	total_refs := image_agent_max_ref_attachments + 3
+	mut sess := ImageAgentSession{
+		session_id:     'pinned-cap-resume'
+		base_thumb_b64: 'BASE_ANCHOR_B64'
+		messages:       [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Initial edit request'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'BASE_ANCHOR_B64'
+						label: 'Current canvas (base):'
+					},
+					ImageAgentAttachment{
+						b64:    'PIN_0'
+						label:  'Pinned ref 0'
+						pinned: true
+					},
+					ImageAgentAttachment{
+						b64:    'PIN_1'
+						label:  'Pinned ref 1'
+						pinned: true
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:    'assistant'
+				content: 'Acknowledged refs 0-1.'
+			},
+		]
+	}
+	for i := 2; i < total_refs; i++ {
+		sess.messages << ImageAgentMessage{
+			role:    'user'
+			content: 'Resume turn with ref ${i}'
+			images:  [
+				ImageAgentAttachment{
+					b64:    'PIN_${i}'
+					label:  'Pinned ref ${i}'
+					pinned: true
+				},
+			]
+		}
+		sess.messages << ImageAgentMessage{
+			role:    'assistant'
+			content: 'Acknowledged ref ${i}.'
+		}
+	}
+	body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false, false)
+	assert body.contains('data:image/png;base64,BASE_ANCHOR_B64')
+	drop_count := total_refs - image_agent_max_ref_attachments
+	for i := 0; i < drop_count; i++ {
+		assert !body.contains('data:image/png;base64,PIN_${i}"'), 'oldest pinned ref PIN_${i} should be dropped'
+	}
+	mut kept_count := 0
+	for i := drop_count; i < total_refs; i++ {
+		assert body.contains('data:image/png;base64,PIN_${i}"'), 'newest pinned ref PIN_${i} should be kept'
+		kept_count++
+	}
+	assert kept_count == image_agent_max_ref_attachments
+	assert body.count('data:image/png;base64,PIN_') == image_agent_max_ref_attachments
+
+	// Force message trimming over image_agent_max_messages and confirm base stays anchored + cap still holds.
+	for i := 0; i < image_agent_max_messages + 8; i++ {
+		sess.messages << ImageAgentMessage{
+			role:    if i % 2 == 0 { 'user' } else { 'assistant' }
+			content: 'followup_${i}'
+		}
+	}
+	trim_agent_messages_locked(mut sess)
+	assert sess.messages.len <= image_agent_max_messages
+	assert sess.messages[0].role == 'user'
+	assert sess.messages[0].images.any(it.b64 == 'BASE_ANCHOR_B64')
+	trimmed_body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false,
+		false)
+	assert trimmed_body.contains('data:image/png;base64,BASE_ANCHOR_B64')
+	assert trimmed_body.count('data:image/png;base64,PIN_') == image_agent_max_ref_attachments
+}
+
+fn test_reasoning_content_only_assistant_turn_emits_valid_json() {
+	sess := ImageAgentSession{
+		session_id: 'rc-only-empty'
+		messages:   [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Inspect the composition'
+			},
+			ImageAgentMessage{
+				role:      'assistant'
+				content:   ''
+				reasoning: 'Analyzing lighting before replying.'
+			},
+		]
+	}
+	body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false, false)
+	dec := json2.decode[json2.Any](body) or {
+		assert false, 'request JSON malformed with reasoning-only assistant turn: ${err}'
+		return
+	}
+	root := dec.as_map()
+	msgs := (root['messages'] or {
+		assert false, 'missing messages array'
+		return
+	}).as_array()
+	mut found_rc_only := false
+	for item in msgs {
+		m := item.as_map()
+		role := (m['role'] or { json2.Null{} }).str()
+		if role == 'assistant' {
+			assert (m['content'] or { json2.Null{} }).str() == ''
+			assert (m['reasoning_content'] or { json2.Null{} }).str() == 'Analyzing lighting before replying.'
+			assert 'tool_calls' !in m
+			found_rc_only = true
+		}
+	}
+	assert found_rc_only
 }

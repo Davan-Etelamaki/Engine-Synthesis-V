@@ -626,7 +626,7 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		mut sched_ref_fwd := sched_ptr
 		fwd := build_single_forward_fn(mdl, mut pt_ref, sched_ref_fwd, fwd_state, metrics_ptr, kernel_watchdog, expert_heat, cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, vocab_strs, vocab_sig, vocab_trie)
 		sched.set_forward_fn(fwd)
-		fwd_batch := build_batch_forward_fn(mdl, mut pt_ref, sched_ptr, fwd_state, kernel_watchdog, expert_heat, metrics_ptr, tel_bus, disk_ptr, cs_ref, is_dry, stop_ids, tok_opt, fwd)
+		fwd_batch := build_batch_forward_fn(mdl, mut pt_ref, sched_ptr, fwd_state, kernel_watchdog, expert_heat, metrics_ptr, tel_bus, disk_ptr, cancel_pipe, cs_ref, is_dry, stop_ids, tok_opt, fwd)
 		sched.set_forward_batch_fn(fwd_batch)
 	}
 	mut h_ret := Handler{

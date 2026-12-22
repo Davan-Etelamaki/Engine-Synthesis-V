@@ -17,7 +17,15 @@ fn check_nemochonk_prefill_sync(mdl &model.Qwen4ExpModel, inp scheduler.ForwardV
 	}
 }
 
-fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &substrate.KernelCoverageWatchdog, expert_heat_in &substrate.ExpertHeatTracker, metrics_in &ServerMetrics, tel_bus_in &TelemetrySnapshotBus, disk_ref_in &storage.DiskTier, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+fn batch_lane_eligible_for_multi(st &JobForwardState) bool {
+	return st.weight_edits.len == 0 && st.image_spans.len == 0 && !st.has_trigger_fsm
+		&& st.logit_bias.len == 0 && !st.has_loopcd_omega && !st.has_loopcd_ref
+		&& (!st.want_logprobs || (st.is_decision_only && st.candidate_token_ids.len > 0))
+		&& st.prompt_logprobs_n <= 0 && !st.has_gbnf && !st.has_tpl
+		&& st.tag_gbnf_grammars.len == 0
+}
+
+fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &substrate.KernelCoverageWatchdog, expert_heat_in &substrate.ExpertHeatTracker, metrics_in &ServerMetrics, tel_bus_in &TelemetrySnapshotBus, disk_ref_in &storage.DiskTier, cancel_in &CancelPipe, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 	mut mdl := unsafe { mdl_in }
 	mut sched_ref_batch := unsafe { sched_ref_in }
 	mut fwd_state := unsafe { fwd_state_in }
@@ -26,7 +34,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 	mut metrics_ptr := unsafe { metrics_in }
 	mut tel_bus_ref := unsafe { tel_bus_in }
 	disk_ref := unsafe { disk_ref_in }
-	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut metrics_ptr, mut tel_bus_ref, disk_ref, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+	return fn [mut mdl, mut pt_ref, mut sched_ref_batch, mut fwd_state, mut kernel_watchdog, mut expert_heat, mut metrics_ptr, mut tel_bus_ref, disk_ref, cancel_in, cs_ref, is_dry, stop_ids, tok_opt, fwd] (inputs []scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
+		mut cancel_pipe := unsafe { cancel_in }
 		if inputs.len == 0 {
 			return []scheduler.ForwardVerifyOutput{}
 		}
@@ -65,13 +74,27 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			input_states << fwd_state.jobs[inp.job_id] or { JobForwardState{} }
 		}
 		fwd_state.mu.unlock()
+		mut cancelled_mask := []bool{len: inputs.len}
+		mut any_cancelled := false
+		if cancel_pipe != unsafe { nil } {
+			for i, inp in inputs {
+				st := input_states[i]
+				if st.cancel_epoch > 0 && cancel_pipe.is_cancelled(inp.job_id, st.cancel_epoch) {
+					cancelled_mask[i] = true
+					any_cancelled = true
+					results[i] = scheduler.ForwardVerifyOutput{
+						finished: true
+					}
+				}
+			}
+		}
 		if inputs.len >= 2 && inputs.len <= 8 && inputs[0].is_prefill && inputs[0].prefill_len > 0 {
 			bsz_p := inputs.len
 			prefill_l := inputs[0].prefill_len
 			first_has_more := inputs[0].prefill_has_more
 			eff_prefill_l := prefill_chunk_forward_len(prefill_l, first_has_more)
-			mut can_coalesce_prefill := eff_prefill_l >= 1 && bsz_p * eff_prefill_l <= 512
-				&& !mdl.cfg.async_attn_enabled
+			mut can_coalesce_prefill := !any_cancelled && eff_prefill_l >= 1
+				&& bsz_p * eff_prefill_l <= 512 && !mdl.cfg.async_attn_enabled
 			mut pre_synced := []int{cap: bsz_p}
 			mut pre_pages := [][]int{cap: bsz_p}
 			mut pre_slots := map[int]bool{}
@@ -94,9 +117,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 					if !inp.is_prefill || inp.prefill_len != prefill_l
 						|| inp.prefill_has_more != first_has_more || inp.loop_passes != 1
 						|| inp.use_partial_kv || kv_synced + eff_prefill_l > inp.prefix.len
-						|| st.image_spans.len > 0 || st.prompt_logprobs_n > 0 || st.want_logprobs
-						|| st.has_loopcd_omega || st.has_loopcd_ref || st.has_gbnf || st.has_tpl
-						|| st.tag_gbnf_grammars.len > 0 || inp.gdn_slot < 0
+						|| st.want_logprobs || !batch_lane_eligible_for_multi(&st)
+						|| inp.gdn_slot < 0
 						|| (mdl.cfg.max_batch_size > 0 && inp.gdn_slot >= mdl.cfg.max_batch_size)
 						|| inp.gdn_slot in pre_slots {
 						can_coalesce_prefill = false
@@ -171,6 +193,9 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			}
 		}
 		for i, inp in inputs {
+			if cancelled_mask[i] {
+				continue
+			}
 			st := input_states[i]
 			if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
 				check_nemochonk_prefill_sync(mdl, inp)!
@@ -192,10 +217,7 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			page_ids := pt_ref.seq_pages[inp.job_id] or { []int{} }
 			ok := !inp.is_prefill && !is_first_prefill && inp.loop_passes == 1 && !inp.use_partial_kv
 				&& unsynced_len == 1 && !mdl.cfg.async_attn_enabled
-				&& (!st.want_logprobs || (st.is_decision_only && st.candidate_token_ids.len > 0))
-				&& st.logit_bias.len == 0 && !st.has_loopcd_omega && !st.has_loopcd_ref
-				&& st.prompt_logprobs_n <= 0 && !st.has_gbnf && !st.has_tpl
-				&& st.tag_gbnf_grammars.len == 0 && inp.gdn_slot >= 0
+				&& batch_lane_eligible_for_multi(&st) && inp.gdn_slot >= 0
 				&& (mdl.cfg.max_batch_size <= 0 || inp.gdn_slot < mdl.cfg.max_batch_size)
 				&& inp.gdn_slot !in used_slots
 				&& (graph_max_pages <= 0 || page_ids.len <= graph_max_pages)
@@ -267,12 +289,18 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 
 		if elig_orig_idx.len < 2 {
 			if inputs.len == 1 {
-				results[0] = fwd(inputs[0])!
+				if !cancelled_mask[0] {
+					results[0] = fwd(inputs[0])!
+				}
 				return results
 			}
 			mut last_err := ''
 			mut ok_cnt := 0
 			for i, inp in inputs {
+				if cancelled_mask[i] {
+					ok_cnt++
+					continue
+				}
 				if out := fwd(inp) {
 					results[i] = out
 					ok_cnt++

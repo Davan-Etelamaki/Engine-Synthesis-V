@@ -199,7 +199,9 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 					}
 				}
 				if can_free {
-					s.gdn_mgr.free_slot(ev_slot) or {}
+					s.gdn_mgr.free_slot(ev_slot) or {
+						eprintln('[scheduler] WARN: free_slot failed job=${job_id} slot=${ev_slot} ctx=evict: ${err.msg()}')
+					}
 					if victim_idx >= 0 {
 						s.jobs[victim_idx].gdn_slot = -1
 					}
@@ -231,9 +233,14 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 	if req.snapshot_id >= 0 {
 		page_ids = s.pt.fork_sequence(req.snapshot_id, job_id) or {
 			if borrowed_side_lane {
-				_ = s.restore_side_lane_slot() or { BorrowedSlotLease{} }
+				_ = s.restore_side_lane_slot() or {
+					eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${job_id} ctx=fork_sequence: ${err.msg()}')
+					BorrowedSlotLease{}
+				}
 			} else {
-				s.gdn_mgr.free_slot(gdn_slot) or {}
+				s.gdn_mgr.free_slot(gdn_slot) or {
+					eprintln('[scheduler] WARN: free_slot failed job=${job_id} slot=${gdn_slot} ctx=fork_sequence: ${err.msg()}')
+				}
 			}
 			return err
 		}
@@ -247,9 +254,14 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 			gdn_state.restore_checkpoint(req.snapshot_id) or {
 				s.pt.free_sequence(job_id)
 				if borrowed_side_lane {
-					_ = s.restore_side_lane_slot() or { BorrowedSlotLease{} }
+					_ = s.restore_side_lane_slot() or {
+						eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${job_id} ctx=restore_checkpoint: ${err.msg()}')
+						BorrowedSlotLease{}
+					}
 				} else {
-					s.gdn_mgr.free_slot(gdn_slot) or {}
+					s.gdn_mgr.free_slot(gdn_slot) or {
+						eprintln('[scheduler] WARN: free_slot failed job=${job_id} slot=${gdn_slot} ctx=restore_checkpoint: ${err.msg()}')
+					}
 				}
 				return error('failed to restore GDN snapshot ${req.snapshot_id}: ${err.msg()}')
 			}
@@ -338,6 +350,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 											}
 											mut attached := true
 											s.pt.attach_prefix_pages(job_id, attach_pids, skip_toks) or {
+												eprintln('[scheduler] WARN: attach_prefix_pages failed job=${job_id} skip_toks=${skip_toks} ctx=disk_prefix: ${err.msg()}')
 												attached = false
 											}
 											// Release local allocation refs only AFTER attach_prefix_pages
@@ -509,6 +522,7 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 								if all_vram_ok {
 									mut attached := true
 									s.pt.attach_prefix_pages(job_id, prefix_pids, skip_toks) or {
+										eprintln('[scheduler] WARN: attach_prefix_pages failed job=${job_id} skip_toks=${skip_toks} ctx=vram_prefix: ${err.msg()}')
 										attached = false
 									}
 									if attached {
@@ -881,7 +895,10 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 	if !milestone_ok {
 		return false
 	}
-	s.pt.attach_prefix_pages(j.id, prefix_pids, skip_toks) or { return false }
+	s.pt.attach_prefix_pages(j.id, prefix_pids, skip_toks) or {
+		eprintln('[scheduler] WARN: attach_prefix_pages failed job=${j.id} skip_toks=${skip_toks} ctx=waiter_prefix: ${err.msg()}')
+		return false
+	}
 	mut wj := &s.jobs[job_idx]
 	wj.page_ids = prefix_pids.clone()
 	wj.seq_len = skip_toks
@@ -1027,13 +1044,20 @@ pub fn (mut s Scheduler) preempt_job(id int) ! {
 				victim.swap_ckpt_id = -1
 			}
 			if s.side_lane.active_lease.active && s.side_lane.active_lease.borrower_job_id == victim.id {
-				_ = s.restore_side_lane_slot() or { BorrowedSlotLease{} }
+				_ = s.restore_side_lane_slot() or {
+					eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${victim.id} ctx=preempt: ${err.msg()}')
+					BorrowedSlotLease{}
+				}
 			} else if released := s.side_lane.release_owner_exit(victim.id) {
 				if released.saved_gdn_slot >= 0 {
-					s.gdn_mgr.free_slot(released.saved_gdn_slot) or {}
+					s.gdn_mgr.free_slot(released.saved_gdn_slot) or {
+						eprintln('[scheduler] WARN: free_slot failed job=${victim.id} slot=${released.saved_gdn_slot} ctx=preempt_side_lane: ${err.msg()}')
+					}
 				}
 			} else if victim.gdn_slot >= 0 {
-				s.gdn_mgr.free_slot(victim.gdn_slot) or {}
+				s.gdn_mgr.free_slot(victim.gdn_slot) or {
+					eprintln('[scheduler] WARN: free_slot failed job=${victim.id} slot=${victim.gdn_slot} ctx=preempt: ${err.msg()}')
+				}
 			}
 			victim.gdn_slot = -1
 			victim.page_ids = []int{}
@@ -1059,13 +1083,20 @@ fn (mut s Scheduler) release_job_resources(j Job) {
 		s.gdn_milestones.evict_slot(j.swap_ckpt_id)
 	}
 	if s.side_lane.active_lease.active && s.side_lane.active_lease.borrower_job_id == j.id {
-		_ = s.restore_side_lane_slot() or { BorrowedSlotLease{} }
+		_ = s.restore_side_lane_slot() or {
+			eprintln('[scheduler] WARN: restore_side_lane_slot failed job=${j.id} ctx=release: ${err.msg()}')
+			BorrowedSlotLease{}
+		}
 	} else if released := s.side_lane.release_owner_exit(j.id) {
 		if released.saved_gdn_slot >= 0 {
-			s.gdn_mgr.free_slot(released.saved_gdn_slot) or {}
+			s.gdn_mgr.free_slot(released.saved_gdn_slot) or {
+				eprintln('[scheduler] WARN: free_slot failed job=${j.id} slot=${released.saved_gdn_slot} ctx=release_side_lane: ${err.msg()}')
+			}
 		}
 	} else if j.gdn_slot >= 0 {
-		s.gdn_mgr.free_slot(j.gdn_slot) or {}
+		s.gdn_mgr.free_slot(j.gdn_slot) or {
+			eprintln('[scheduler] WARN: free_slot failed job=${j.id} slot=${j.gdn_slot} ctx=release: ${err.msg()}')
+		}
 	}
 }
 
@@ -1143,7 +1174,10 @@ pub fn (mut s Scheduler) next_prefill_batch_with_cfg(cfg config.RuntimeConfig) (
 			duration_ms:      prefill_dur_ms
 			decode_age_price: cur_price * 0.005 * eff_age
 		}
-		best_cohort := cognition.select_best_cohort([decode_cand, prefill_cand]) or { 1 }
+		best_cohort := cognition.select_best_cohort([decode_cand, prefill_cand]) or {
+			eprintln('[scheduler] WARN: select_best_cohort failed decodes=${active_decodes} prefilling=${prefilling.len}: ${err.msg()}')
+			1
+		}
 		if best_cohort == 0 {
 			s.decode_age_steps = 0
 			s.cohort_prefill_yields++

@@ -66,9 +66,8 @@ fn test_client_only_ops_handled_in_admin_js() {
 		}
 	}
 	assert client_ops.len >= 11, 'expected at least 11 client_only ops, got ${client_ops.len}'
-	for expected in ['style.clear', 'draw.text', 'svg', 'stack.create', 'stack.update',
-		'stack.delete', 'stack.reorder', 'stack.duplicate', 'stack.merge', 'stack.clip_mask',
-		'stack.mask_attach'] {
+	for expected in ['style.clear', 'draw.text', 'svg', 'stack.create', 'stack.update', 'stack.delete',
+		'stack.reorder', 'stack.duplicate', 'stack.merge', 'stack.clip_mask', 'stack.mask_attach'] {
 		assert expected in client_ops, 'expected client_only op missing from canonical schema: ${expected}'
 	}
 	mut missing := []string{}
@@ -112,6 +111,32 @@ fn test_agent_op_extra_props_parsed_via_lookup_op_field() {
 	assert missing.len == 0, 'extra op props not parsed via lookup_op_field in parse_image_op_item: ${missing.join(', ')}'
 }
 
+fn co_extract_sse_payloads(src string, event_name string) []string {
+	needle := 'write_agent_sse_event('
+	marker := ", '${event_name}', "
+	mut out := []string{}
+	mut pos := 0
+	for {
+		idx := src.index_after(needle, pos) or { break }
+		line_end := src.index_after('\n', idx) or { src.len }
+		line := src[idx..line_end]
+		if line.contains(marker) {
+			after := line.all_after(marker)
+			out << after
+		}
+		pos = line_end + 1
+	}
+	return out
+}
+
+fn co_extract_json_status_value(payload string) string {
+	key := '"status":"'
+	idx := payload.index(key) or { return '' }
+	start := idx + key.len
+	end := payload.index_after('"', start) or { return '' }
+	return payload[start..end]
+}
+
 fn test_ui_action_get_element_by_id_targets_exist_in_admin_html() {
 	admin_js := co_read_repo_file('web/admin.js')
 	admin_html := co_read_repo_file('web/admin.html')
@@ -125,4 +150,72 @@ fn test_ui_action_get_element_by_id_targets_exist_in_admin_html() {
 		}
 	}
 	assert missing.len == 0, 'getElementById targets missing in web/admin.html: ${missing.join(', ')}'
+}
+
+fn test_agent_sse_done_status_and_max_turns_contract_parity() {
+	session_v := co_read_repo_file('src/server/image_agent_session.v')
+	admin_js := co_read_repo_file('web/admin.js')
+	handle_ev := co_extract_top_level_fn(admin_js, 'function imgStudioAgentHandleEvent(eventName, payload)')
+	run_fn := co_extract_top_level_fn(admin_js, 'async function imgStudioAgentRun(opts)')
+
+	done_payloads := co_extract_sse_payloads(session_v, 'done')
+	assert done_payloads.len >= 4, 'expected at least 4 done SSE emissions, got ${done_payloads.len}'
+	mut statuses := []string{}
+	for p in done_payloads {
+		st := co_extract_json_status_value(p)
+		assert st.len > 0, 'done SSE payload missing literal status field: ${p}'
+		if st !in statuses {
+			statuses << st
+		}
+	}
+	for expected in ['waiting_user', 'completed', 'cancelled', 'max_turns'] {
+		assert expected in statuses, 'expected done.status missing from image_agent_session.v: ${expected}'
+	}
+	assert handle_ev.contains("else if (eventName === 'done')"), 'missing done event branch in imgStudioAgentHandleEvent'
+	assert handle_ev.contains("if (ev.status === 'waiting_user')"), 'missing explicit waiting_user branch in done handler'
+	assert handle_ev.contains('ev.turns_used'), 'done handler must display ev.turns_used'
+	assert handle_ev.contains('ev.staged_count'), 'done handler must display ev.staged_count'
+	assert handle_ev.contains("ev.status ? String(ev.status) : 'Ready'"), 'done handler must render non-waiting_user ev.status consistently'
+
+	session_payloads := co_extract_sse_payloads(session_v, 'session')
+	assert session_payloads.len >= 1, 'expected at least 1 session SSE emission'
+	for p in session_payloads {
+		assert p.contains('"max_turns":'), 'session SSE payload missing max_turns: ${p}'
+	}
+	assert run_fn.count('max_turns: 0') >= 2, 'imgStudioAgentRun must send max_turns: 0 for both initial and follow-up requests'
+	assert handle_ev.contains('ev.max_turns !== undefined && ev.max_turns !== null'), 'session handler must check both 0 and non-zero ev.max_turns explicitly'
+	assert handle_ev.contains('Number(ev.max_turns) || 0'), 'session handler must normalize ev.max_turns=0 and non-zero values'
+	assert clamp_agent_max_turns(0) == 0
+	assert clamp_agent_max_turns(12) == 12
+}
+
+fn test_agent_sse_error_and_tool_result_field_parity() {
+	session_v := co_read_repo_file('src/server/image_agent_session.v')
+	admin_js := co_read_repo_file('web/admin.js')
+	handle_ev := co_extract_top_level_fn(admin_js, 'function imgStudioAgentHandleEvent(eventName, payload)')
+	handle_tr := co_extract_top_level_fn(admin_js, 'function imgStudioAgentHandleToolResult(ev)')
+
+	err_payloads := co_extract_sse_payloads(session_v, 'error')
+	assert err_payloads.len >= 6, 'expected at least 6 error SSE emissions, got ${err_payloads.len}'
+	for p in err_payloads {
+		assert p.contains('"code":'), 'error SSE payload missing code field: ${p}'
+		assert p.contains('"message":'), 'error SSE payload missing message field: ${p}'
+	}
+	assert handle_ev.contains("else if (eventName === 'error')"), 'missing error event branch in imgStudioAgentHandleEvent'
+	assert handle_ev.contains('ev.code'), 'error handler must read ev.code'
+	assert handle_ev.contains('ev.message'), 'error handler must read ev.message'
+
+	tr_payloads := co_extract_sse_payloads(session_v, 'tool_result')
+	assert tr_payloads.len >= 1, 'expected at least 1 tool_result SSE emission'
+	for p in tr_payloads {
+		for field in ['"ok":', '"latency_ms":', '"staged_layer_id":', '"thumb_b64":', '"error_code":',
+			'"error_detail":'] {
+			assert p.contains(field), 'tool_result SSE payload missing ${field}: ${p}'
+		}
+	}
+	assert handle_ev.contains("else if (eventName === 'tool_result')"), 'missing tool_result event branch in imgStudioAgentHandleEvent'
+	for js_field in ['ev.ok', 'ev.latency_ms', 'ev.staged_layer_id', 'ev.thumb_b64', 'ev.error_code',
+		'ev.error_detail'] {
+		assert handle_tr.contains(js_field), 'imgStudioAgentHandleToolResult missing handler for ${js_field}'
+	}
 }
