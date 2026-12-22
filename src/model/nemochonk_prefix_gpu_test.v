@@ -146,11 +146,13 @@ fn run_nc_dsa_page_roundtrip_case(use_fp8 bool) {
 	kv_heads := 2
 	hd := 8
 	dsa_hd := 4
+	hidden_dim := 16
 	mut mdl := Qwen4ExpModel{
 		manifest:    loader.ModelManifest{
 			cfg: loader.ModelConfig{
 				arch:                'mistral5'
 				model_type:          'nemochonk'
+				hidden_size:         hidden_dim
 				num_key_value_heads: kv_heads
 				head_dim:            hd
 				dsa_head_dim:        dsa_hd
@@ -162,7 +164,7 @@ fn run_nc_dsa_page_roundtrip_case(use_fp8 bool) {
 			}
 		}
 		cfg:         config.RuntimeConfig{
-			max_batch_size: 1
+			max_batch_size: 2
 			max_seq_len:    64
 			kv_codec:       if use_fp8 { 'fp8' } else { 'fp16' }
 		}
@@ -172,105 +174,239 @@ fn run_nc_dsa_page_roundtrip_case(use_fp8 bool) {
 		streams:     cuda.new_stream_pair()
 	}
 	mdl.nc.loaded = true
-	mdl.nc.max_slots = 1
+	mdl.nc.max_slots = 2
 	mdl.nc.dsa_kv_cap = 32
 	mdl.nc.dsa_use_fp8 = use_fp8
-	mdl.nc.dsa_kv_lens = [total_toks]
-	mdl.nc.mtp_dsa_kv_lens = [total_toks - 1]
-	mdl.nc.pending_mtp_valid = [true]
-	mdl.nc.pending_mtp_pos = [total_toks - 1]
+	mdl.nc.mtp.active = true
+	mdl.nc.dsa_kv_lens = [total_toks, 0]
+	mdl.nc.mtp_dsa_kv_lens = [total_toks - 1, 0]
+	mdl.nc.pending_mtp_valid = [true, false]
+	mdl.nc.pending_mtp_pos = [total_toks - 1, 0]
 	mdl.ensure_nemochonk_dsa_slot_cap(0, total_toks - 1) or { panic(err) }
+	mdl.ensure_nemochonk_pending_mtp_slot(0) or { panic(err) }
 
 	kv_rb, ik_rb, kvs_rb, iks_rb := nc_dsa_row_bytes(mdl.manifest.cfg, use_fp8)
 	kv_bytes := total_toks * int(kv_rb)
 	ik_bytes := total_toks * int(ik_rb)
+	mtp_rows_valid := total_toks - 1
+	mtp_kv_bytes := mtp_rows_valid * int(kv_rb)
+	mtp_ik_bytes := mtp_rows_valid * int(ik_rb)
+	pend_h_bytes := hidden_dim * 2
 	mut orig_k := []u8{len: kv_bytes, init: u8((index * 7 + 11) & 0xFF)}
 	mut orig_v := []u8{len: kv_bytes, init: u8((index * 13 + 29) & 0xFF)}
 	mut orig_ik := []u8{len: ik_bytes, init: u8((index * 5 + 3) & 0xFF)}
+	mut orig_mk := []u8{len: mtp_kv_bytes, init: u8((index * 3 + 41) & 0xFF)}
+	mut orig_mv := []u8{len: mtp_kv_bytes, init: u8((index * 9 + 53) & 0xFF)}
+	mut orig_mik := []u8{len: mtp_ik_bytes, init: u8((index * 11 + 61) & 0xFF)}
+	mut orig_ph := []u8{len: pend_h_bytes, init: u8((index * 15 + 73) & 0xFF)}
 	assert cuda.memcpy_sync(mdl.nc.dsa_k_cache[0][0], voidptr(orig_k.data), u64(kv_bytes),
 		cuda.cuda_memcpy_host_to_device) == 0
 	assert cuda.memcpy_sync(mdl.nc.dsa_v_cache[0][0], voidptr(orig_v.data), u64(kv_bytes),
 		cuda.cuda_memcpy_host_to_device) == 0
 	assert cuda.memcpy_sync(mdl.nc.dsa_idx_k_cache[0][0], voidptr(orig_ik.data), u64(ik_bytes),
 		cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(mdl.nc.mtp_dsa_k_cache[0], voidptr(orig_mk.data), u64(mtp_kv_bytes),
+		cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(mdl.nc.mtp_dsa_v_cache[0], voidptr(orig_mv.data), u64(mtp_kv_bytes),
+		cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(mdl.nc.mtp_dsa_idx_k_cache[0], voidptr(orig_mik.data),
+		u64(mtp_ik_bytes), cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(mdl.nc.pending_mtp_h[0], voidptr(orig_ph.data), u64(pend_h_bytes),
+		cuda.cuda_memcpy_host_to_device) == 0
 
 	mut orig_ks := []u8{}
 	mut orig_vs := []u8{}
 	mut orig_iks := []u8{}
+	mut orig_mks := []u8{}
+	mut orig_mvs := []u8{}
+	mut orig_miks := []u8{}
 	if use_fp8 {
 		kvs_bytes := total_toks * int(kvs_rb)
 		iks_bytes := total_toks * int(iks_rb)
+		mtp_kvs_bytes := mtp_rows_valid * int(kvs_rb)
+		mtp_iks_bytes := mtp_rows_valid * int(iks_rb)
 		orig_ks = []u8{len: kvs_bytes, init: u8((index * 17 + 1) & 0xFF)}
 		orig_vs = []u8{len: kvs_bytes, init: u8((index * 19 + 2) & 0xFF)}
 		orig_iks = []u8{len: iks_bytes, init: u8((index * 23 + 3) & 0xFF)}
+		orig_mks = []u8{len: mtp_kvs_bytes, init: u8((index * 29 + 5) & 0xFF)}
+		orig_mvs = []u8{len: mtp_kvs_bytes, init: u8((index * 31 + 7) & 0xFF)}
+		orig_miks = []u8{len: mtp_iks_bytes, init: u8((index * 37 + 9) & 0xFF)}
 		assert cuda.memcpy_sync(mdl.nc.dsa_k_scale[0][0], voidptr(orig_ks.data), u64(kvs_bytes),
 			cuda.cuda_memcpy_host_to_device) == 0
 		assert cuda.memcpy_sync(mdl.nc.dsa_v_scale[0][0], voidptr(orig_vs.data), u64(kvs_bytes),
 			cuda.cuda_memcpy_host_to_device) == 0
 		assert cuda.memcpy_sync(mdl.nc.dsa_idx_k_scale[0][0], voidptr(orig_iks.data),
 			u64(iks_bytes), cuda.cuda_memcpy_host_to_device) == 0
+		assert cuda.memcpy_sync(mdl.nc.mtp_dsa_k_scale[0], voidptr(orig_mks.data),
+			u64(mtp_kvs_bytes), cuda.cuda_memcpy_host_to_device) == 0
+		assert cuda.memcpy_sync(mdl.nc.mtp_dsa_v_scale[0], voidptr(orig_mvs.data),
+			u64(mtp_kvs_bytes), cuda.cuda_memcpy_host_to_device) == 0
+		assert cuda.memcpy_sync(mdl.nc.mtp_dsa_idx_k_scale[0], voidptr(orig_miks.data),
+			u64(mtp_iks_bytes), cuda.cuda_memcpy_host_to_device) == 0
 	}
 
-	// Capture two pages via host-RAM page store and verify export/import delegation
+	// Capture two pages via host-RAM page store and verify v2 headers + export/import delegation.
 	pids := [10, 11]
 	mdl.capture_nc_prefix_pages(0, pids, ps) or { panic(err) }
 	raw10 := mdl.export_kv_page_bytes(10) or { panic(err) }
+	raw11 := mdl.export_kv_page_bytes(11) or { panic(err) }
 	assert raw10.len > nc_dsa_page_hdr_bytes
-	// Reject truncated/corrupt payloads fail-closed
+	assert nc_get_u32_le(raw10, 4) == nc_dsa_page_version
+	assert int(nc_get_u32_le(raw10, 36)) == ps
+	assert nc_get_u32_le(raw10, 40) == 0
+	assert int(nc_get_u32_le(raw11, 36)) == ps - 1
+	assert nc_get_u32_le(raw11, 40) == nc_dsa_page_flag_pending_mtp_h
+
+	// Reject truncated/corrupt/v1/invalid-mtp headers fail-closed.
 	mut bad_rejected := false
 	mdl.import_kv_page_bytes(12, raw10[..raw10.len - 1]) or { bad_rejected = true }
 	assert bad_rejected, 'import_kv_page_bytes must reject truncated payload'
+	mut v1_hdr := raw10.clone()
+	nc_put_u32_le(mut v1_hdr, 4, 1)
+	mut v1_rejected := false
+	mdl.import_kv_page_bytes(12, v1_hdr) or { v1_rejected = true }
+	assert v1_rejected, 'import_kv_page_bytes must reject v1 header'
+	mut bad_mtp := raw10.clone()
+	nc_put_u32_le(mut bad_mtp, 36, u32(ps + 1))
+	mut mtp_rejected := false
+	mdl.import_kv_page_bytes(12, bad_mtp) or { mtp_rejected = true }
+	assert mtp_rejected, 'import_kv_page_bytes must reject mtp_rows > page_size'
+	mut bad_flag := raw10.clone()
+	nc_put_u32_le(mut bad_flag, 40, u32(2))
+	mut flag_rejected := false
+	mdl.import_kv_page_bytes(12, bad_flag) or { flag_rejected = true }
+	assert flag_rejected, 'import_kv_page_bytes must reject unknown header flag'
+	mut bad_ph := raw10.clone()
+	nc_put_u32_le(mut bad_ph, 40, nc_dsa_page_flag_pending_mtp_h)
+	mut ph_rejected := false
+	mdl.import_kv_page_bytes(12, bad_ph) or { ph_rejected = true }
+	assert ph_rejected, 'import_kv_page_bytes must reject pending_mtp_h when mtp_rows != ps-1'
 	mdl.import_kv_page_bytes(12, raw10) or { panic(err) }
 
-	// Poison live GPU DSA buffers and clear dsa_kv_lens
+	// Poison live GPU DSA + MTP buffers and clear lens/pending metadata.
 	zero_kv := []u8{len: kv_bytes, init: u8(0xAA)}
 	zero_ik := []u8{len: ik_bytes, init: u8(0x55)}
+	zero_ph := []u8{len: pend_h_bytes, init: u8(0xCC)}
 	assert cuda.memcpy_sync(mdl.nc.dsa_k_cache[0][0], voidptr(zero_kv.data), u64(kv_bytes),
 		cuda.cuda_memcpy_host_to_device) == 0
 	assert cuda.memcpy_sync(mdl.nc.dsa_v_cache[0][0], voidptr(zero_kv.data), u64(kv_bytes),
 		cuda.cuda_memcpy_host_to_device) == 0
 	assert cuda.memcpy_sync(mdl.nc.dsa_idx_k_cache[0][0], voidptr(zero_ik.data), u64(ik_bytes),
 		cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(mdl.nc.mtp_dsa_k_cache[0], voidptr(zero_kv.data), u64(mtp_kv_bytes),
+		cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(mdl.nc.mtp_dsa_v_cache[0], voidptr(zero_kv.data), u64(mtp_kv_bytes),
+		cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(mdl.nc.mtp_dsa_idx_k_cache[0], voidptr(zero_ik.data),
+		u64(mtp_ik_bytes), cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(mdl.nc.pending_mtp_h[0], voidptr(zero_ph.data), u64(pend_h_bytes),
+		cuda.cuda_memcpy_host_to_device) == 0
 	mdl.nc.dsa_kv_lens[0] = 0
+	mdl.nc.mtp_dsa_kv_lens[0] = 0
+	mdl.nc.pending_mtp_valid[0] = false
+	mdl.nc.pending_mtp_pos[0] = 0
 
 	// Fail closed if any page is missing
 	mut miss_failed := false
 	mdl.restore_nc_prefix_pages(0, [10, 999], ps) or { miss_failed = true }
 	assert miss_failed, 'restore_nc_prefix_pages must fail on missing page id'
 
-	// Restore both pages and verify exact parity + dsa_kv_lens + MTP resets
+	// Restore both pages and verify exact parity + dsa_kv_lens + MTP state preserved
 	mdl.restore_nc_prefix_pages(0, pids, ps) or { panic(err) }
 	assert mdl.nc.dsa_kv_lens[0] == total_toks
-	assert mdl.nc.mtp_dsa_kv_lens[0] == 0
-	assert !mdl.nc.pending_mtp_valid[0]
-	assert mdl.nc.pending_mtp_pos[0] == 0
+	assert mdl.nc.mtp_dsa_kv_lens[0] == total_toks - 1
+	assert mdl.nc.pending_mtp_valid[0]
+	assert mdl.nc.pending_mtp_pos[0] == total_toks - 1
 
 	mut got_k := []u8{len: kv_bytes}
 	mut got_v := []u8{len: kv_bytes}
 	mut got_ik := []u8{len: ik_bytes}
+	mut got_mk := []u8{len: mtp_kv_bytes}
+	mut got_mv := []u8{len: mtp_kv_bytes}
+	mut got_mik := []u8{len: mtp_ik_bytes}
+	mut got_ph := []u8{len: pend_h_bytes}
 	assert cuda.memcpy_sync(voidptr(got_k.data), mdl.nc.dsa_k_cache[0][0], u64(kv_bytes),
 		cuda.cuda_memcpy_device_to_host) == 0
 	assert cuda.memcpy_sync(voidptr(got_v.data), mdl.nc.dsa_v_cache[0][0], u64(kv_bytes),
 		cuda.cuda_memcpy_device_to_host) == 0
 	assert cuda.memcpy_sync(voidptr(got_ik.data), mdl.nc.dsa_idx_k_cache[0][0], u64(ik_bytes),
 		cuda.cuda_memcpy_device_to_host) == 0
+	assert cuda.memcpy_sync(voidptr(got_mk.data), mdl.nc.mtp_dsa_k_cache[0], u64(mtp_kv_bytes),
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert cuda.memcpy_sync(voidptr(got_mv.data), mdl.nc.mtp_dsa_v_cache[0], u64(mtp_kv_bytes),
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert cuda.memcpy_sync(voidptr(got_mik.data), mdl.nc.mtp_dsa_idx_k_cache[0],
+		u64(mtp_ik_bytes), cuda.cuda_memcpy_device_to_host) == 0
+	assert cuda.memcpy_sync(voidptr(got_ph.data), mdl.nc.pending_mtp_h[0], u64(pend_h_bytes),
+		cuda.cuda_memcpy_device_to_host) == 0
 	assert got_k == orig_k
 	assert got_v == orig_v
 	assert got_ik == orig_ik
+	assert got_mk == orig_mk
+	assert got_mv == orig_mv
+	assert got_mik == orig_mik
+	assert got_ph == orig_ph
 	if use_fp8 {
 		mut got_ks := []u8{len: orig_ks.len}
 		mut got_vs := []u8{len: orig_vs.len}
 		mut got_iks := []u8{len: orig_iks.len}
+		mut got_mks := []u8{len: orig_mks.len}
+		mut got_mvs := []u8{len: orig_mvs.len}
+		mut got_miks := []u8{len: orig_miks.len}
 		assert cuda.memcpy_sync(voidptr(got_ks.data), mdl.nc.dsa_k_scale[0][0], u64(orig_ks.len),
 			cuda.cuda_memcpy_device_to_host) == 0
 		assert cuda.memcpy_sync(voidptr(got_vs.data), mdl.nc.dsa_v_scale[0][0], u64(orig_vs.len),
 			cuda.cuda_memcpy_device_to_host) == 0
 		assert cuda.memcpy_sync(voidptr(got_iks.data), mdl.nc.dsa_idx_k_scale[0][0],
 			u64(orig_iks.len), cuda.cuda_memcpy_device_to_host) == 0
+		assert cuda.memcpy_sync(voidptr(got_mks.data), mdl.nc.mtp_dsa_k_scale[0], u64(orig_mks.len),
+			cuda.cuda_memcpy_device_to_host) == 0
+		assert cuda.memcpy_sync(voidptr(got_mvs.data), mdl.nc.mtp_dsa_v_scale[0], u64(orig_mvs.len),
+			cuda.cuda_memcpy_device_to_host) == 0
+		assert cuda.memcpy_sync(voidptr(got_miks.data), mdl.nc.mtp_dsa_idx_k_scale[0],
+			u64(orig_miks.len), cuda.cuda_memcpy_device_to_host) == 0
 		assert got_ks == orig_ks
 		assert got_vs == orig_vs
 		assert got_iks == orig_iks
+		assert got_mks == orig_mks
+		assert got_mvs == orig_mvs
+		assert got_miks == orig_miks
 	}
+
+	// Restore into fresh slot 1 (unallocated MTP buffers) and verify auto-alloc + exact parity.
+	mdl.restore_nc_prefix_pages(1, pids, ps) or { panic(err) }
+	assert mdl.nc.dsa_kv_lens[1] == total_toks
+	assert mdl.nc.mtp_dsa_kv_lens[1] == total_toks - 1
+	assert mdl.nc.pending_mtp_valid[1]
+	assert mdl.nc.pending_mtp_pos[1] == total_toks - 1
+	mut got_mk1 := []u8{len: mtp_kv_bytes}
+	mut got_ph1 := []u8{len: pend_h_bytes}
+	assert cuda.memcpy_sync(voidptr(got_mk1.data), mdl.nc.mtp_dsa_k_cache[1], u64(mtp_kv_bytes),
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert cuda.memcpy_sync(voidptr(got_ph1.data), mdl.nc.pending_mtp_h[1], u64(pend_h_bytes),
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert got_mk1 == orig_mk
+	assert got_ph1 == orig_ph
+
+	// Verify full-page MTP case (mtp_dsa_kv_lens == total_toks) restores exact match with pending_valid=false.
+	mut full_mk := []u8{len: kv_bytes, init: u8((index * 5 + 17) & 0xFF)}
+	assert cuda.memcpy_sync(mdl.nc.mtp_dsa_k_cache[0], voidptr(full_mk.data), u64(kv_bytes),
+		cuda.cuda_memcpy_host_to_device) == 0
+	mdl.nc.mtp_dsa_kv_lens[0] = total_toks
+	mdl.nc.pending_mtp_valid[0] = false
+	mdl.capture_nc_prefix_pages(0, [20, 21], ps) or { panic(err) }
+	raw21 := mdl.export_kv_page_bytes(21) or { panic(err) }
+	assert int(nc_get_u32_le(raw21, 36)) == ps
+	assert nc_get_u32_le(raw21, 40) == 0
+	mdl.restore_nc_prefix_pages(1, [20, 21], ps) or { panic(err) }
+	assert mdl.nc.dsa_kv_lens[1] == total_toks
+	assert mdl.nc.mtp_dsa_kv_lens[1] == total_toks
+	assert !mdl.nc.pending_mtp_valid[1]
+	assert mdl.nc.pending_mtp_pos[1] == 0
+	mut got_full_mk := []u8{len: kv_bytes}
+	assert cuda.memcpy_sync(voidptr(got_full_mk.data), mdl.nc.mtp_dsa_k_cache[1], u64(kv_bytes),
+		cuda.cuda_memcpy_device_to_host) == 0
+	assert got_full_mk == full_mk
 
 	// Evict + recycle pid=10 regression: stale bytes must never survive eviction or overwrite.
 	mdl.evict_nc_kv_page(10)

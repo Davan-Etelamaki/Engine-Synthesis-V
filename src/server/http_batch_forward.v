@@ -122,7 +122,9 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 						return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
 					}
 					if input_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
-						mdl.reset_mtp_kv(inp.gdn_slot)
+						if mdl.active_arch.family != .nemochonk {
+							mdl.reset_mtp_kv(inp.gdn_slot)
+						}
 						mdl.reset_dflash2_kv(inp.gdn_slot)
 					}
 					for k := 0; k < eff_prefill_l; k++ {
@@ -354,7 +356,9 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 				return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
 			}
 			if elig_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
-				mdl.reset_mtp_kv(inp.gdn_slot)
+				if mdl.active_arch.family != .nemochonk {
+					mdl.reset_mtp_kv(inp.gdn_slot)
+				}
 				mdl.reset_dflash2_kv(inp.gdn_slot)
 			}
 			fwd_state.batch_toks_scratch << inp.prefix[kv_synced]

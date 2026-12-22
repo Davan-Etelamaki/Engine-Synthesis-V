@@ -5,8 +5,9 @@ import cuda
 import loader
 
 const nc_dsa_page_magic = u32(0x4E434453) // "NCDS"
-const nc_dsa_page_version = u32(1)
-const nc_dsa_page_hdr_bytes = 40
+const nc_dsa_page_version = u32(2)
+const nc_dsa_page_hdr_bytes = 44
+const nc_dsa_page_flag_pending_mtp_h = u32(1)
 
 fn nc_gdp_layer_strides(cfg loader.ModelConfig) (u64, u64, u64, u64) {
 	gdp_hv := if cfg.gdp_n_v_heads > 0 { cfg.gdp_n_v_heads } else { 32 }
@@ -65,16 +66,33 @@ fn nc_dsa_row_bytes(cfg loader.ModelConfig, dsa_use_fp8 bool) (u64, u64, u64, u6
 	return kv_row_bytes, idx_k_row_bytes, kv_scale_row_bytes, idx_k_scale_row_bytes
 }
 
-fn nc_dsa_page_payload_bytes(n_dsa int, page_size int, dsa_use_fp8 bool, kv_rb u64, ik_rb u64, kvs_rb u64, iks_rb u64) u64 {
-	if n_dsa <= 0 || page_size <= 0 {
+fn nc_mtp_pending_h_bytes(cfg loader.ModelConfig) u64 {
+	h := if cfg.hidden_size > 0 { cfg.hidden_size } else { 0 }
+	return u64(h) * 2
+}
+
+fn nc_dsa_page_payload_bytes(n_dsa int, page_size int, mtp_rows int, has_pending_mtp_h bool, pend_h_bytes u64, dsa_use_fp8 bool, kv_rb u64, ik_rb u64, kvs_rb u64, iks_rb u64) u64 {
+	if n_dsa <= 0 || page_size <= 0 || mtp_rows < 0 || mtp_rows > page_size {
 		return 0
 	}
 	ps := u64(page_size)
+	mr := u64(mtp_rows)
 	mut per_layer := ps * (kv_rb * 2 + ik_rb)
 	if dsa_use_fp8 {
 		per_layer += ps * (kvs_rb * 2 + iks_rb)
 	}
-	return u64(n_dsa) * per_layer
+	mut total := u64(n_dsa) * per_layer
+	if mr > 0 {
+		mut mtp_bytes := mr * (kv_rb * 2 + ik_rb)
+		if dsa_use_fp8 {
+			mtp_bytes += mr * (kvs_rb * 2 + iks_rb)
+		}
+		total += mtp_bytes
+	}
+	if has_pending_mtp_h {
+		total += pend_h_bytes
+	}
+	return total
 }
 
 @[inline]
@@ -90,7 +108,7 @@ fn nc_get_u32_le(buf []u8, off int) u32 {
 	return u32(buf[off]) | (u32(buf[off + 1]) << 8) | (u32(buf[off + 2]) << 16) | (u32(buf[off + 3]) << 24)
 }
 
-fn nc_write_dsa_page_header(mut buf []u8, page_size int, n_dsa int, dsa_use_fp8 bool, kv_rb u64, ik_rb u64, kvs_rb u64, iks_rb u64) {
+fn nc_write_dsa_page_header(mut buf []u8, page_size int, n_dsa int, mtp_rows int, has_pending_mtp_h bool, dsa_use_fp8 bool, kv_rb u64, ik_rb u64, kvs_rb u64, iks_rb u64) {
 	nc_put_u32_le(mut buf, 0, nc_dsa_page_magic)
 	nc_put_u32_le(mut buf, 4, nc_dsa_page_version)
 	nc_put_u32_le(mut buf, 8, u32(page_size))
@@ -100,10 +118,15 @@ fn nc_write_dsa_page_header(mut buf []u8, page_size int, n_dsa int, dsa_use_fp8 
 	nc_put_u32_le(mut buf, 24, u32(ik_rb))
 	nc_put_u32_le(mut buf, 28, u32(kvs_rb))
 	nc_put_u32_le(mut buf, 32, u32(iks_rb))
-	nc_put_u32_le(mut buf, 36, 0)
+	nc_put_u32_le(mut buf, 36, u32(mtp_rows))
+	nc_put_u32_le(mut buf, 40, if has_pending_mtp_h {
+		nc_dsa_page_flag_pending_mtp_h
+	} else {
+		u32(0)
+	})
 }
 
-fn nc_validate_dsa_page_header(m &Qwen4ExpModel, data []u8) !(int, int, bool, u64, u64, u64, u64) {
+fn nc_validate_dsa_page_header(m &Qwen4ExpModel, data []u8) !(int, int, int, bool, bool, u64, u64, u64, u64) {
 	if data.len < nc_dsa_page_hdr_bytes {
 		return error('nc_dsa_page: truncated header (${data.len} < ${nc_dsa_page_hdr_bytes})')
 	}
@@ -118,8 +141,17 @@ fn nc_validate_dsa_page_header(m &Qwen4ExpModel, data []u8) !(int, int, bool, u6
 	page_size := int(nc_get_u32_le(data, 8))
 	n_dsa := int(nc_get_u32_le(data, 12))
 	fp8_flag := nc_get_u32_le(data, 16)
-	if page_size <= 0 || n_dsa <= 0 || (fp8_flag != 0 && fp8_flag != 1) {
-		return error('nc_dsa_page: invalid header fields ps=${page_size} n_dsa=${n_dsa} fp8=${fp8_flag}')
+	mtp_rows := int(nc_get_u32_le(data, 36))
+	flags := nc_get_u32_le(data, 40)
+	if page_size <= 0 || n_dsa <= 0 || (fp8_flag != 0 && fp8_flag != 1)
+		|| mtp_rows < 0 || mtp_rows > page_size
+		|| (flags & ~nc_dsa_page_flag_pending_mtp_h) != 0 {
+		return error('nc_dsa_page: invalid header fields ps=${page_size} n_dsa=${n_dsa} fp8=${fp8_flag} mtp_rows=${mtp_rows} flags=${flags}')
+	}
+	has_pending_mtp_h := (flags & nc_dsa_page_flag_pending_mtp_h) != 0
+	pend_h_bytes := nc_mtp_pending_h_bytes(m.manifest.cfg)
+	if has_pending_mtp_h && (pend_h_bytes == 0 || mtp_rows != page_size - 1) {
+		return error('nc_dsa_page: invalid pending_mtp_h flag mtp_rows=${mtp_rows} ps=${page_size} pend_h_bytes=${pend_h_bytes}')
 	}
 	dsa_use_fp8 := fp8_flag == 1
 	exp_n_dsa := nc_dsa_layer_count(m)
@@ -137,13 +169,13 @@ fn nc_validate_dsa_page_header(m &Qwen4ExpModel, data []u8) !(int, int, bool, u6
 	if kv_rb != exp_kv || ik_rb != exp_ik || kvs_rb != exp_kvs || iks_rb != exp_iks {
 		return error('nc_dsa_page: row bytes mismatch')
 	}
-	want_payload := nc_dsa_page_payload_bytes(n_dsa, page_size, dsa_use_fp8, kv_rb, ik_rb, kvs_rb,
-		iks_rb)
+	want_payload := nc_dsa_page_payload_bytes(n_dsa, page_size, mtp_rows, has_pending_mtp_h,
+		pend_h_bytes, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb)
 	want_total := u64(nc_dsa_page_hdr_bytes) + want_payload
 	if u64(data.len) != want_total {
 		return error('nc_dsa_page: length mismatch got=${data.len} want=${want_total}')
 	}
-	return page_size, n_dsa, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb
+	return page_size, n_dsa, mtp_rows, has_pending_mtp_h, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb
 }
 
 pub fn (m &Qwen4ExpModel) nc_gdp_milestone_bytes() u64 {
@@ -309,12 +341,37 @@ pub fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, pag
 		return error('export_nc_dsa_page_slice: slot=${sid} range ${start_tok}..${end_tok} exceeds slot_cap=${slot_cap}')
 	}
 	dsa_use_fp8 := m.nc.dsa_use_fp8
+	mut mtp_rows := 0
+	mut has_pending_mtp_h := false
+	pend_h_bytes := nc_mtp_pending_h_bytes(m.manifest.cfg)
+	if m.nc.mtp.active {
+		mtp_len := if sid < m.nc.mtp_dsa_kv_lens.len { m.nc.mtp_dsa_kv_lens[sid] } else { 0 }
+		if mtp_len > start_tok {
+			avail := mtp_len - start_tok
+			mtp_rows = if avail < page_size { avail } else { page_size }
+		}
+		if mtp_rows > 0 {
+			mtp_cap := if sid < m.nc.mtp_dsa_slot_caps.len {
+				m.nc.mtp_dsa_slot_caps[sid]
+			} else {
+				0
+			}
+			if start_tok + mtp_rows > mtp_cap {
+				return error('export_nc_dsa_page_slice: slot=${sid} MTP range ${start_tok}..${start_tok + mtp_rows} exceeds mtp_dsa_slot_cap=${mtp_cap}')
+			}
+		}
+		has_pending_mtp_h = pend_h_bytes > 0 && mtp_rows == page_size - 1
+			&& sid < m.nc.pending_mtp_valid.len && m.nc.pending_mtp_valid[sid]
+			&& sid < m.nc.pending_mtp_pos.len && m.nc.pending_mtp_pos[sid] == end_tok - 1
+			&& sid < m.nc.pending_mtp_h.len && m.nc.pending_mtp_h[sid] != unsafe { nil }
+	}
 	kv_rb, ik_rb, kvs_rb, iks_rb := nc_dsa_row_bytes(m.manifest.cfg, dsa_use_fp8)
-	payload_bytes := nc_dsa_page_payload_bytes(n_dsa, page_size, dsa_use_fp8, kv_rb, ik_rb, kvs_rb,
-		iks_rb)
+	payload_bytes := nc_dsa_page_payload_bytes(n_dsa, page_size, mtp_rows, has_pending_mtp_h,
+		pend_h_bytes, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb)
 	total_bytes := u64(nc_dsa_page_hdr_bytes) + payload_bytes
 	mut buf := []u8{len: int(total_bytes)}
-	nc_write_dsa_page_header(mut buf, page_size, n_dsa, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb)
+	nc_write_dsa_page_header(mut buf, page_size, n_dsa, mtp_rows, has_pending_mtp_h, dsa_use_fp8,
+		kv_rb, ik_rb, kvs_rb, iks_rb)
 	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
 		if m.nc.dsa_k_cache[sid].len < n_dsa || m.nc.dsa_v_cache[sid].len < n_dsa
 			|| m.nc.dsa_idx_k_cache[sid].len < n_dsa {
@@ -332,9 +389,16 @@ pub fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, pag
 		kvs_b := ps * kvs_rb
 		iks_b := ps * iks_rb
 		n_per := if dsa_use_fp8 { 6 } else { 3 }
-		mut dsts := []voidptr{cap: n_dsa * n_per}
-		mut srcs := []voidptr{cap: n_dsa * n_per}
-		mut sizes := []u64{cap: n_dsa * n_per}
+		mut cap_n := n_dsa * n_per
+		if mtp_rows > 0 {
+			cap_n += n_per
+		}
+		if has_pending_mtp_h {
+			cap_n++
+		}
+		mut dsts := []voidptr{cap: cap_n}
+		mut srcs := []voidptr{cap: cap_n}
+		mut sizes := []u64{cap: cap_n}
 		mut off := u64(nc_dsa_page_hdr_bytes)
 		for li := 0; li < n_dsa; li++ {
 			dk := m.nc.dsa_k_cache[sid][li]
@@ -376,6 +440,65 @@ pub fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, pag
 				off += iks_b
 			}
 		}
+		if mtp_rows > 0 {
+			if sid >= m.nc.mtp_dsa_k_cache.len || sid >= m.nc.mtp_dsa_v_cache.len
+				|| sid >= m.nc.mtp_dsa_idx_k_cache.len {
+				return error('export_nc_dsa_page_slice: slot ${sid} missing MTP DSA cache')
+			}
+			mdk := m.nc.mtp_dsa_k_cache[sid]
+			mdv := m.nc.mtp_dsa_v_cache[sid]
+			mdi := m.nc.mtp_dsa_idx_k_cache[sid]
+			if mdk == unsafe { nil } || mdv == unsafe { nil } || mdi == unsafe { nil } {
+				return error('export_nc_dsa_page_slice: nil MTP DSA buffer at slot=${sid}')
+			}
+			mr := u64(mtp_rows)
+			mkv_b := mr * kv_rb
+			mik_b := mr * ik_rb
+			dsts << unsafe { voidptr(u64(buf.data) + off) }
+			srcs << unsafe { voidptr(u64(mdk) + st * kv_rb) }
+			sizes << mkv_b
+			off += mkv_b
+			dsts << unsafe { voidptr(u64(buf.data) + off) }
+			srcs << unsafe { voidptr(u64(mdv) + st * kv_rb) }
+			sizes << mkv_b
+			off += mkv_b
+			dsts << unsafe { voidptr(u64(buf.data) + off) }
+			srcs << unsafe { voidptr(u64(mdi) + st * ik_rb) }
+			sizes << mik_b
+			off += mik_b
+			if dsa_use_fp8 {
+				if sid >= m.nc.mtp_dsa_k_scale.len || sid >= m.nc.mtp_dsa_v_scale.len
+					|| sid >= m.nc.mtp_dsa_idx_k_scale.len {
+					return error('export_nc_dsa_page_slice: slot ${sid} missing FP8 MTP DSA scales')
+				}
+				mdks := m.nc.mtp_dsa_k_scale[sid]
+				mdvs := m.nc.mtp_dsa_v_scale[sid]
+				mdis := m.nc.mtp_dsa_idx_k_scale[sid]
+				if mdks == unsafe { nil } || mdvs == unsafe { nil } || mdis == unsafe { nil } {
+					return error('export_nc_dsa_page_slice: nil FP8 MTP DSA scale at slot=${sid}')
+				}
+				mkvs_b := mr * kvs_rb
+				miks_b := mr * iks_rb
+				dsts << unsafe { voidptr(u64(buf.data) + off) }
+				srcs << unsafe { voidptr(u64(mdks) + st * kvs_rb) }
+				sizes << mkvs_b
+				off += mkvs_b
+				dsts << unsafe { voidptr(u64(buf.data) + off) }
+				srcs << unsafe { voidptr(u64(mdvs) + st * kvs_rb) }
+				sizes << mkvs_b
+				off += mkvs_b
+				dsts << unsafe { voidptr(u64(buf.data) + off) }
+				srcs << unsafe { voidptr(u64(mdis) + st * iks_rb) }
+				sizes << miks_b
+				off += miks_b
+			}
+		}
+		if has_pending_mtp_h {
+			dsts << unsafe { voidptr(u64(buf.data) + off) }
+			srcs << m.nc.pending_mtp_h[sid]
+			sizes << pend_h_bytes
+			off += pend_h_bytes
+		}
 		rc := cuda.memcpy_batch_async(unsafe { &dsts[0] }, unsafe { &srcs[0] },
 			unsafe { &sizes[0] }, dsts.len, cuda.cuda_memcpy_device_to_host,
 			voidptr(m.streams.compute))
@@ -390,19 +513,25 @@ pub fn (mut m Qwen4ExpModel) export_nc_dsa_page_slice(sid int, page_idx int, pag
 	return buf
 }
 
-pub fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, data []u8) ! {
+pub fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, data []u8) !(int, bool) {
 	if sid < 0 || sid >= m.nc.max_slots {
 		return error('import_nc_dsa_page_slice: slot ${sid} out of range')
 	}
 	if page_idx < 0 {
 		return error('import_nc_dsa_page_slice: invalid page_idx=${page_idx}')
 	}
-	page_size, n_dsa, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb := nc_validate_dsa_page_header(m,
+	page_size, n_dsa, mtp_rows, has_pending_mtp_h, dsa_use_fp8, kv_rb, ik_rb, kvs_rb, iks_rb := nc_validate_dsa_page_header(m,
 		data)!
 	start_tok := page_idx * page_size
 	needed_pos := start_tok + page_size - 1
+	restore_mtp := m.nc.mtp.active && mtp_rows > 0
+	restore_pend_h := m.nc.mtp.active && has_pending_mtp_h
+	pend_h_bytes := nc_mtp_pending_h_bytes(m.manifest.cfg)
 	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
 		m.ensure_nemochonk_dsa_slot_cap(sid, needed_pos)!
+		if restore_pend_h {
+			m.ensure_nemochonk_pending_mtp_slot(sid)!
+		}
 		ps := u64(page_size)
 		st := u64(start_tok)
 		kv_b := ps * kv_rb
@@ -410,9 +539,16 @@ pub fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, dat
 		kvs_b := ps * kvs_rb
 		iks_b := ps * iks_rb
 		n_per := if dsa_use_fp8 { 6 } else { 3 }
-		mut dsts := []voidptr{cap: n_dsa * n_per}
-		mut srcs := []voidptr{cap: n_dsa * n_per}
-		mut sizes := []u64{cap: n_dsa * n_per}
+		mut cap_n := n_dsa * n_per
+		if restore_mtp {
+			cap_n += n_per
+		}
+		if restore_pend_h {
+			cap_n++
+		}
+		mut dsts := []voidptr{cap: cap_n}
+		mut srcs := []voidptr{cap: cap_n}
+		mut sizes := []u64{cap: cap_n}
 		mut off := u64(nc_dsa_page_hdr_bytes)
 		for li := 0; li < n_dsa; li++ {
 			dk := m.nc.dsa_k_cache[sid][li]
@@ -454,6 +590,68 @@ pub fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, dat
 				off += iks_b
 			}
 		}
+		if restore_mtp {
+			if sid >= m.nc.mtp_dsa_k_cache.len || sid >= m.nc.mtp_dsa_v_cache.len
+				|| sid >= m.nc.mtp_dsa_idx_k_cache.len {
+				return error('import_nc_dsa_page_slice: slot ${sid} missing MTP DSA cache')
+			}
+			mdk := m.nc.mtp_dsa_k_cache[sid]
+			mdv := m.nc.mtp_dsa_v_cache[sid]
+			mdi := m.nc.mtp_dsa_idx_k_cache[sid]
+			if mdk == unsafe { nil } || mdv == unsafe { nil } || mdi == unsafe { nil } {
+				return error('import_nc_dsa_page_slice: nil MTP DSA buffer at slot=${sid}')
+			}
+			mr := u64(mtp_rows)
+			mkv_b := mr * kv_rb
+			mik_b := mr * ik_rb
+			dsts << unsafe { voidptr(u64(mdk) + st * kv_rb) }
+			srcs << unsafe { voidptr(u64(data.data) + off) }
+			sizes << mkv_b
+			off += mkv_b
+			dsts << unsafe { voidptr(u64(mdv) + st * kv_rb) }
+			srcs << unsafe { voidptr(u64(data.data) + off) }
+			sizes << mkv_b
+			off += mkv_b
+			dsts << unsafe { voidptr(u64(mdi) + st * ik_rb) }
+			srcs << unsafe { voidptr(u64(data.data) + off) }
+			sizes << mik_b
+			off += mik_b
+			if dsa_use_fp8 {
+				if sid >= m.nc.mtp_dsa_k_scale.len || sid >= m.nc.mtp_dsa_v_scale.len
+					|| sid >= m.nc.mtp_dsa_idx_k_scale.len {
+					return error('import_nc_dsa_page_slice: slot ${sid} missing FP8 MTP DSA scales')
+				}
+				mdks := m.nc.mtp_dsa_k_scale[sid]
+				mdvs := m.nc.mtp_dsa_v_scale[sid]
+				mdis := m.nc.mtp_dsa_idx_k_scale[sid]
+				if mdks == unsafe { nil } || mdvs == unsafe { nil } || mdis == unsafe { nil } {
+					return error('import_nc_dsa_page_slice: nil FP8 MTP DSA scale at slot=${sid}')
+				}
+				mkvs_b := mr * kvs_rb
+				miks_b := mr * iks_rb
+				dsts << unsafe { voidptr(u64(mdks) + st * kvs_rb) }
+				srcs << unsafe { voidptr(u64(data.data) + off) }
+				sizes << mkvs_b
+				off += mkvs_b
+				dsts << unsafe { voidptr(u64(mdvs) + st * kvs_rb) }
+				srcs << unsafe { voidptr(u64(data.data) + off) }
+				sizes << mkvs_b
+				off += mkvs_b
+				dsts << unsafe { voidptr(u64(mdis) + st * iks_rb) }
+				srcs << unsafe { voidptr(u64(data.data) + off) }
+				sizes << miks_b
+				off += miks_b
+			}
+		}
+		if restore_pend_h {
+			if sid >= m.nc.pending_mtp_h.len || m.nc.pending_mtp_h[sid] == unsafe { nil } {
+				return error('import_nc_dsa_page_slice: nil pending_mtp_h at slot=${sid}')
+			}
+			dsts << m.nc.pending_mtp_h[sid]
+			srcs << unsafe { voidptr(u64(data.data) + off) }
+			sizes << pend_h_bytes
+			off += pend_h_bytes
+		}
 		rc := cuda.memcpy_batch_async(unsafe { &dsts[0] }, unsafe { &srcs[0] },
 			unsafe { &sizes[0] }, dsts.len, cuda.cuda_memcpy_host_to_device,
 			voidptr(m.streams.compute))
@@ -465,6 +663,7 @@ pub fn (mut m Qwen4ExpModel) import_nc_dsa_page_slice(sid int, page_idx int, dat
 			return error('import_nc_dsa_page_slice: stream_synchronize failed: rc=${rc_sync}')
 		}
 	}
+	return if m.nc.mtp.active { mtp_rows } else { 0 }, restore_pend_h
 }
 
 pub fn (mut m Qwen4ExpModel) capture_nc_prefix_pages(sid int, page_ids []int, page_size int) ! {
@@ -490,6 +689,9 @@ pub fn (mut m Qwen4ExpModel) restore_nc_prefix_pages(sid int, page_ids []int, pa
 	if sid < 0 || sid >= m.nc.max_slots {
 		return error('restore_nc_prefix_pages: slot ${sid} out of range')
 	}
+	mut restored_mtp_len := 0
+	mut restored_pend_valid := false
+	mut restored_pend_pos := 0
 	if nc_dsa_layer_count(m) > 0 {
 		for pi, pid in page_ids {
 			if pid !in m.nc.dsa_page_cache {
@@ -497,7 +699,14 @@ pub fn (mut m Qwen4ExpModel) restore_nc_prefix_pages(sid int, page_ids []int, pa
 			}
 		}
 		for pi, pid in page_ids {
-			m.import_nc_dsa_page_slice(sid, pi, m.nc.dsa_page_cache[pid])!
+			mtp_rows, has_pend_h := m.import_nc_dsa_page_slice(sid, pi, m.nc.dsa_page_cache[pid])!
+			if m.nc.mtp.active && restored_mtp_len == pi * page_size && mtp_rows > 0 {
+				restored_mtp_len = pi * page_size + mtp_rows
+				if pi == page_ids.len - 1 && has_pend_h && mtp_rows == page_size - 1 {
+					restored_pend_valid = true
+					restored_pend_pos = restored_mtp_len
+				}
+			}
 		}
 	}
 	skip_toks := page_ids.len * page_size
@@ -505,13 +714,17 @@ pub fn (mut m Qwen4ExpModel) restore_nc_prefix_pages(sid int, page_ids []int, pa
 		m.nc.dsa_kv_lens[sid] = skip_toks
 	}
 	if sid < m.nc.mtp_dsa_kv_lens.len {
-		m.nc.mtp_dsa_kv_lens[sid] = 0
+		m.nc.mtp_dsa_kv_lens[sid] = if m.nc.mtp.active { restored_mtp_len } else { 0 }
 	}
 	if sid < m.nc.pending_mtp_valid.len {
-		m.nc.pending_mtp_valid[sid] = false
+		m.nc.pending_mtp_valid[sid] = if m.nc.mtp.active { restored_pend_valid } else { false }
 	}
 	if sid < m.nc.pending_mtp_pos.len {
-		m.nc.pending_mtp_pos[sid] = 0
+		m.nc.pending_mtp_pos[sid] = if m.nc.mtp.active && restored_pend_valid {
+			restored_pend_pos
+		} else {
+			0
+		}
 	}
 	if sid < m.nc.verify_slot_toks.len {
 		m.nc.verify_slot_toks[sid].clear()
@@ -532,7 +745,7 @@ pub fn (mut m Qwen4ExpModel) import_nc_kv_page_bytes(pid int, data []u8) ! {
 	if pid < 0 {
 		return error('import_nc_kv_page_bytes: invalid page id ${pid}')
 	}
-	_, _, _, _, _, _, _ := nc_validate_dsa_page_header(m, data)!
+	_, _, _, _, _, _, _, _, _ := nc_validate_dsa_page_header(m, data)!
 	m.nc.dsa_page_cache[pid] = data.clone()
 }
 

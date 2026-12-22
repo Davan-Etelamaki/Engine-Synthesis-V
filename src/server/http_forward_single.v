@@ -61,7 +61,9 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 		st.kv_synced_len = inp.prefill_synced_len
 		seeded_prefix = true
 		if !is_dry {
-			mdl.reset_mtp_kv(inp.gdn_slot)
+			if mdl.active_arch.family != .nemochonk {
+				mdl.reset_mtp_kv(inp.gdn_slot)
+			}
 			mdl.reset_dflash2_kv(inp.gdn_slot)
 		}
 	}
