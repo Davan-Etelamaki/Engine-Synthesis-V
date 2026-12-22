@@ -178,14 +178,12 @@ fn read_all_conn(mut conn net.TcpConn) string {
 }
 
 fn test_agent_bounds_and_sanitization() {
-	assert clamp_agent_max_turns(0) == 12
-	assert clamp_agent_max_turns(-5) == 12
+	assert clamp_agent_max_turns(0) == 0
+	assert clamp_agent_max_turns(-5) == 0
 	assert clamp_agent_max_turns(5) == 5
 	assert clamp_agent_max_turns(16) == 16
-	assert clamp_agent_max_turns(99) == 16
-	assert clamp_agent_max_turns(100) == 16
-	assert image_agent_total_deadline_ms == i64(600_000)
-	assert image_agent_max_diffusion_calls == 4
+	assert clamp_agent_max_turns(99) == 99
+	assert image_agent_total_deadline_ms == i64(24) * 60 * 60 * 1000
 	assert normalize_reasoning_effort('low') == 'low'
 	assert normalize_reasoning_effort('HIGH') == 'high'
 	assert normalize_reasoning_effort('none') == 'medium'
@@ -250,7 +248,7 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 
 	raw_sse := read_all_conn(mut client_conn)
 	assert raw_sse.contains('event: session')
-	assert raw_sse.contains('"max_turns":16')
+	assert raw_sse.contains('"max_turns":25')
 	assert raw_sse.contains('event: thinking')
 	assert raw_sse.contains('First inspect assets.')
 	assert raw_sse.contains('event: tool_start')
@@ -411,18 +409,6 @@ fn test_agent_ask_user_pause_and_resume() {
 	assert sse1.contains('event: ask_user')
 	assert sse1.contains('Warm or cool grade?')
 	assert sse1.contains('"status":"waiting_user"')
-
-	// Diffusion edit budget enforced at image_agent_max_diffusion_calls.
-	mut local_sess := ImageAgentSession{
-		session_id:      'sess_ask_local'
-		base_image_b64:  img_b64
-		diffusion_calls: image_agent_max_diffusion_calls
-	}
-	budget_hit := exec_agent_diffusion_edit(mut local_sess, map[string]json2.Any{},
-		get_image_interrupt_epoch())
-	assert budget_hit.ok == false
-	assert budget_hit.error_code == 'diffusion_budget_exhausted'
-	assert budget_hit.result_json.contains('"diffusion_budget_exhausted"')
 
 	// Turn 2: resume statelessly via chat_history + image_b64 + user_reply.
 	mut pair_ln2, mut srv2, mut cli2 := open_loopback_conn_pair()

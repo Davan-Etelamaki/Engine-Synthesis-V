@@ -1028,17 +1028,6 @@ fn sanitize_agent_error_detail(raw string, fallback string) string {
 
 fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.Any, entry_epoch i64) ImageAgentToolOutcome {
 	s.mu.@lock()
-	if s.diffusion_calls >= image_agent_max_diffusion_calls {
-		used := s.diffusion_calls
-		s.mu.unlock()
-		msg := 'Diffusion edit budget exhausted (${used}/${image_agent_max_diffusion_calls}). Stop calling run_diffusion_edit, summarize your best result, and finish.'
-		return ImageAgentToolOutcome{
-			ok:          false
-			error_code:  'diffusion_budget_exhausted'
-			result_json: '{"ok":false,"error_code":"diffusion_budget_exhausted","diffusion_calls_used":${used},"max_diffusion_calls":${image_agent_max_diffusion_calls},"message":${jstr(msg)}}'
-			summary:     msg
-		}
-	}
 	if agent_grounding_required(s) {
 		blocked := agent_grounding_block_outcome(s)
 		s.mu.unlock()

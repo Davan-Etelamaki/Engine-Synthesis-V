@@ -13,10 +13,7 @@ const image_agent_max_thumb_dim = 512
 const image_agent_max_ref_attachments = 8
 const image_agent_max_ref_b64_bytes = 20 * 1024 * 1024
 const image_agent_per_turn_timeout_ms = i64(60_000)
-const image_agent_total_deadline_ms = i64(10) * 60 * 1000
-const image_agent_default_max_turns = 12
-const image_agent_max_turns_cap = 16
-const image_agent_max_diffusion_calls = 4
+const image_agent_total_deadline_ms = i64(24) * 60 * 60 * 1000
 const image_agent_max_messages = 64
 const image_agent_max_history_seed = 20
 const image_agent_max_history_item_chars = 2000
@@ -123,10 +120,7 @@ fn sanitize_agent_session_id(raw string) string {
 
 fn clamp_agent_max_turns(raw int) int {
 	if raw <= 0 {
-		return image_agent_default_max_turns
-	}
-	if raw > image_agent_max_turns_cap {
-		return image_agent_max_turns_cap
+		return 0
 	}
 	return raw
 }

@@ -229,16 +229,21 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 					map[string]json2.Any{}
 				}
 				mut kvs := []string{}
-				for key in ['blur', 'blur_radius', 'white', 'white_point', 'black', 'gamma',
-					'lightness', 'saturation', 'hue', 'amount', 'strength', 'scale', 'degrees',
-					'threshold'] {
+				for key in ['blur', 'blur_radius', 'white', 'white_point', 'black', 'gamma', 'lightness',
+					'saturation', 'hue', 'amount', 'strength', 'scale', 'degrees', 'threshold'] {
 					if kv := om[key] {
 						kvs << '${key}=${kv.f64():.2g}'
 					} else if pv := pm[key] {
 						kvs << '${key}=${pv.f64():.2g}'
 					}
 				}
-				rv_opt := if rv := om['region'] { ?json2.Any(rv) } else if pv := pm['region'] { ?json2.Any(pv) } else { none }
+				rv_opt := if rv := om['region'] {
+					?json2.Any(rv)
+				} else if pv := pm['region'] {
+					?json2.Any(pv)
+				} else {
+					none
+				}
 				if rv := rv_opt {
 					if rv is []json2.Any && rv.as_array().len == 4 {
 						ra := rv.as_array()
@@ -330,7 +335,11 @@ fn summarize_agent_tool_call(tool_name string, args_json string) string {
 		}
 		'inspect_result' {
 			lid := (if v := args_map['layer_id'] { v.str() } else { '' }).trim_space()
-			return if lid.len > 0 { 'Inspecting result ${lid}' } else { 'Inspecting latest staged result' }
+			return if lid.len > 0 {
+				'Inspecting result ${lid}'
+			} else {
+				'Inspecting latest staged result'
+			}
 		}
 		'ask_user' {
 			return 'Asking user for clarification'
@@ -448,11 +457,11 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		'Prefer localized masked passes over full-frame regeneration: run_diffusion_edit automatically applies active selection (preferred) or mask, so build a tight mask via run_selection_mask before localized edits, invert (sel.modify(mode="invert")) for background swaps, and clear stale selections/masks before global passes. ' +
 		'Do not change canvas width/height mid-edit unless explicitly requested. ' +
 		'run_layer_ops (stack.*, style.clear, draw.text, svg) is client-only and queued — run it after server pixel edits so server edits never read pre-run_layer_ops state. ' +
-		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). run_diffusion_edit is capped at ${image_agent_max_diffusion_calls} calls per request; avoid repeated identical edits, and harmonization is optional and at most 1 pass. ${arch_guidance} ' +
+		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). Avoid repeated identical edits, and harmonization is optional and at most 1 pass. ${arch_guidance} ' +
 		'Tool visual previews arrive as downscaled <=${image_agent_max_thumb_dim}px thumbnails in the follow-up message after tool execution. ' +
 		'On inspect_result, compare silhouette, proportions, framing, alignment, lighting/color match, edge artifacts, and unrequested drift against the original reference before finishing. ' +
 		'Current canvas: ${s.base_width}x${s.base_height}, has_selection=${s.selection_b64.len > 0}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}, active_arch=${active_arch}.${model_defaults_note}${orig_goal_note} ' +
-		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. On diffusion_budget_exhausted, summarize your best result and finish; on duplicate_tool_call or parallel_diffusion_rejected, inspect/replan instead of repeating. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
+		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. On duplicate_tool_call or parallel_diffusion_rejected, inspect/replan instead of repeating. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
 
@@ -602,7 +611,11 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 				args_val := if tc.arguments.trim_space().len > 0 { tc.arguments } else { '{}' }
 				tcs << '{"id":${jstr(tc.id)},"type":"function","function":{"name":${jstr(tc.name)},"arguments":${jstr(args_val)}}}'
 			}
-			msgs << '{"role":"assistant","content":${if m.content.len > 0 { jstr(m.content) } else { 'null' }},"tool_calls":[${tcs.join(',')}]}'
+			msgs << '{"role":"assistant","content":${if m.content.len > 0 {
+				jstr(m.content)
+			} else {
+				'null'
+			}},"tool_calls":[${tcs.join(',')}]}'
 		} else if m.role == 'user' && m.images.len > 0 {
 			mut kept := []ImageAgentAttachment{}
 			for ii, img in m.images {
@@ -1041,7 +1054,11 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		''
 	}, image_agent_max_history_item_chars)
 	seed_history := parse_agent_chat_history(m)
-	reasoning_effort := normalize_reasoning_effort(if v := m['reasoning_effort'] { v.str() } else { 'medium' })
+	reasoning_effort := normalize_reasoning_effort(if v := m['reasoning_effort'] {
+		v.str()
+	} else {
+		'medium'
+	})
 	max_turns := clamp_agent_max_turns(if v := m['max_turns'] { v.int() } else { 0 })
 	ref_imgs := parse_agent_reference_images(m) or {
 		detail := sanitize_agent_error_detail(err.msg(), 'Invalid reference image attachment')
@@ -1291,7 +1308,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				exec_out := execute_agent_tool_call_with_ctx(mut sess, tc.name, tc.arguments,
 					entry_epoch, req_id, mut tool_ctx)
 				if exec_out.error_code !in ['grounding_required', 'parallel_diffusion_rejected',
-					'cancelled', 'duplicate_tool_call', 'diffusion_budget_exhausted'] {
+					'cancelled', 'duplicate_tool_call'] {
 					record_agent_mutating_call_fingerprint(mut sess, tc.name, tc.arguments)
 				}
 				exec_out
