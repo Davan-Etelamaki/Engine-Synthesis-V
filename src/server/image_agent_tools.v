@@ -1085,6 +1085,38 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			summary:     'Diffusion edit missing prompt'
 		}
 	}
+	mut req_w := w
+	mut req_h := h
+	if v := args_map['width'] {
+		if v !is json2.Null {
+			wv := v.f64()
+			if !json_any_is_num(v) || math.is_nan(wv) || math.is_inf(wv, 0) || wv <= 0.0
+				|| wv > f64(max_i32) || int(wv) <= 0 {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_dimensions'
+					result_json: '{"ok":false,"error_code":"invalid_dimensions","field":"width"}'
+					summary:     'Diffusion edit received invalid width'
+				}
+			}
+			req_w = int(wv)
+		}
+	}
+	if v := args_map['height'] {
+		if v !is json2.Null {
+			hv := v.f64()
+			if !json_any_is_num(v) || math.is_nan(hv) || math.is_inf(hv, 0) || hv <= 0.0
+				|| hv > f64(max_i32) || int(hv) <= 0 {
+				return ImageAgentToolOutcome{
+					ok:          false
+					error_code:  'invalid_dimensions'
+					result_json: '{"ok":false,"error_code":"invalid_dimensions","field":"height"}'
+					summary:     'Diffusion edit received invalid height'
+				}
+			}
+			req_h = int(hv)
+		}
+	}
 	requested_model := if v := args_map['model'] { v.str().trim_space() } else { '' }
 	mut st := unsafe { global_image_state }
 	st.mu.@lock()
@@ -1121,7 +1153,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
 	defs := recommended_image_defaults(model_name, arch_hint)
-	edit_w, edit_h := resolve_agent_edit_dims_capped(w, h, arch_hint, defs.max_recommended_px)
+	edit_w, edit_h := resolve_agent_edit_dims_capped(req_w, req_h, arch_hint, defs.max_recommended_px)
 	steps, cfg_sc, mut params_clamped := resolve_agent_edit_steps_cfg(args_map, defs)
 	mut strength := f32(0.70)
 	if v := args_map['strength'] {

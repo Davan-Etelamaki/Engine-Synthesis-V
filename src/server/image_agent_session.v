@@ -390,7 +390,8 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 	mut model_defaults_note := ''
 	if s.active_model.trim_space().len > 0 {
 		defs := recommended_image_defaults(s.active_model, lookup_image_model_arch(s.active_model))
-		model_defaults_note = ' Active model defaults: steps=${defs.steps}, cfg_scale=${defs.cfg_scale:.1f}, sampler=${defs.sampler.str()}, scheduler=${defs.scheduler.str()}, is_distilled=${defs.is_distilled}, max_recommended_px=${defs.max_recommended_px}. ' +
+		model_defaults_note = ' Active model defaults: steps=${defs.steps}, cfg_scale=${defs.cfg_scale:.1f}, sampler=${defs.sampler.str()}, scheduler=${defs.scheduler.str()}, is_distilled=${defs.is_distilled}, native_base_px=${defs.native_base_px}, max_recommended_px=${defs.max_recommended_px}. ' +
+			'run_diffusion_edit defaults to current canvas dimensions unless width/height are passed (snapped to model stride and capped at max_recommended_px). ' +
 			'Omit steps/cfg_scale in run_diffusion_edit to use these defaults; distilled/turbo/hyper models are calibrated for ~${defs.steps} steps and low CFG (${defs.cfg_scale:.1f}) and degrade/slow sharply at 20-60 steps.'
 	}
 	mut orig_goal_note := ''

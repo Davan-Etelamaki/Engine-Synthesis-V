@@ -142,6 +142,8 @@ mut:
 	seed         i64
 	has_init_img bool
 	strength     f32
+	width        int
+	height       int
 }
 
 fn all_tools_decode_obj(raw string) map[string]json2.Any {
@@ -471,6 +473,10 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 		cap.seed = seed
 		cap.has_init_img = init_img != none
 		cap.strength = strength
+		if plan.stages.len > 0 {
+			cap.width = plan.stages[0].width
+			cap.height = plan.stages[0].height
+		}
 		return diffusion.encode_image(expected_mock_rgba, 64, 64, 4, .png, 90, 0)
 	}
 	eng.register_backend(turbo_name, diffusion.RegisteredBackend{
@@ -572,6 +578,25 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 	assert cap.seed == 7, 'unexpected forwarded seed: ${cap.seed}'
 	assert cap.has_init_img, 'expected init_img != none forwarded to mock_gen'
 	assert cap.strength > 0.59 && cap.strength < 0.61, 'unexpected forwarded strength: ${cap.strength}'
+	assert cap.width == 64 && cap.height == 64, 'expected default canvas dims 64x64, got ${cap.width}x${cap.height}'
+
+	// Explicit width/height override (e.g. native 1024x1024 from a 64x64 canvas), capped to max_recommended_px.
+	mut dim_sess := all_tools_make_session_from_rgba('all-tools-diff-dims', edge_rgba, 64,
+		64)
+	dim_sess.active_model = 'mock-qwen-turbo-exl3-5bit'
+	diff_dim := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
+		'{"prompt":"upscale to native","width":1024,"height":1024,"seed":8}', epoch,
+		'req-diff-dim', mut nil_ctx)
+	assert diff_dim.ok
+	assert cap.calls == 2
+	assert cap.width == 1024 && cap.height == 1024, 'expected forwarded dims 1024x1024, got ${cap.width}x${cap.height}'
+
+	diff_bad_w := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
+		'{"prompt":"bad width","width":-1}', epoch, 'req-diff-bad-w', mut nil_ctx)
+	assert !diff_bad_w.ok && diff_bad_w.error_code == 'invalid_dimensions'
+
+	sys_prompt := build_agent_system_prompt(&dim_sess)
+	assert sys_prompt.contains('native_base_px='), 'expected native_base_px= in system prompt'
 	diff_st := diff_ok.staged_layer or { panic('expected staged diffusion S2') }
 	diff_dec := decode_bounded_image_b64(diff_st.png_b64, 'test_diff_out') or { panic(err) }
 	diff_rgba := to_rgba_u8(diff_dec) or { panic(err) }

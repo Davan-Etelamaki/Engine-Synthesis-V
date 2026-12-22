@@ -32,36 +32,25 @@ fn qp_h2d_f32(ptr voidptr, host []f32, stream cuda.Stream, label string) ! {
 	}
 }
 
-// resolve_denoise_sigmas_tail slices the sigma schedule for img2img/inpaint denoise < 0.999.
-// When the sliced start sigma exceeds denoise (e.g. top-heavy flow_match_turbo schedules),
-// it rescales the tail monotonically to start at denoise and end at 0.0.
+// resolve_denoise_sigmas_tail slices the on-grid sigma schedule tail for img2img/inpaint
+// when denoise < 0.999. Never rescales anchors off-grid: step-distilled models (e.g.
+// Qwen-Image-2.1-Turbo) expect exact trained anchor sigmas, so it starts at the first
+// anchor with sigmas[i] <= denoise (guaranteeing at least [sigma_last_nonzero, 0.0]).
 fn resolve_denoise_sigmas_tail(sigmas []f64, denoise f32, steps int) []f64 {
+	_ = steps
 	if denoise >= f32(0.999) || sigmas.len < 2 {
 		return sigmas.clone()
 	}
 	d := math.max(0.0, math.min(1.0, f64(denoise)))
-	eff_steps := if steps > 0 { steps } else { sigmas.len - 1 }
 	max_start := sigmas.len - 2
-	mut start_idx := 0
-	if eff_steps > 1 {
-		run_steps := int(math.max(1.0, math.round(f64(eff_steps) * d)))
-		start_idx = eff_steps - run_steps
-		if start_idx < 0 {
-			start_idx = 0
-		} else if start_idx > max_start {
-			start_idx = max_start
+	mut start_idx := max_start
+	for i := 0; i <= max_start; i++ {
+		if sigmas[i] <= d {
+			start_idx = i
+			break
 		}
 	}
-	mut tail := sigmas[start_idx..].clone()
-	if tail[0] > d && tail[0] > 0.0 {
-		scale := d / tail[0]
-		for i := 0; i < tail.len; i++ {
-			tail[i] *= scale
-		}
-		tail[0] = d
-		tail[tail.len - 1] = 0.0
-	}
-	return tail
+	return sigmas[start_idx..].clone()
 }
 
 fn (mut rt GpuQwenImageRuntime) run_qwen_stage_gpu(plan WorkflowPlan, stage WorkflowStage, stage_idx int, stage_seed i64, stage_w int, stage_h int, lat_w int, lat_h int, cond_buf GpuTensorBuf, cond_hash u64, uncond_buf GpuTensorBuf, uncond_hash u64, use_cfg bool, prev_lat GpuStageLatent, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, loras map[string][]GpuLoraAdapter, lora_epoch u64, emb_patch &PromptEmbeddingPatch, use_prefix_kv bool) !GpuStageLatent {

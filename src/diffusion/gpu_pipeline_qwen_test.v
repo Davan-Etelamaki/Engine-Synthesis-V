@@ -1356,11 +1356,29 @@ fn test_resolve_denoise_sigmas_tail_turbo() {
 	assert full[full.len - 1] == 0.0
 	assert full == turbo_8_step_sigmas
 
-	for target in [f32(0.70), f32(0.50)] {
+	t90 := resolve_denoise_sigmas_tail(turbo_8_step_sigmas, 0.90, 8)
+	assert t90 == [0.89508, 0.845148, 0.704534, 0.414568, 0.0]
+
+	t75 := resolve_denoise_sigmas_tail(turbo_8_step_sigmas, 0.75, 8)
+	assert t75 == [0.704534, 0.414568, 0.0]
+
+	t50 := resolve_denoise_sigmas_tail(turbo_8_step_sigmas, 0.50, 8)
+	assert t50 == [0.414568, 0.0]
+
+	t25 := resolve_denoise_sigmas_tail(turbo_8_step_sigmas, 0.25, 8)
+	assert t25 == [0.414568, 0.0]
+
+	// Exact on-grid anchor membership across all tested denoise values (zero off-grid rescaling).
+	for target in [f32(0.95), f32(0.90), f32(0.75), f32(0.70), f32(0.50), f32(0.25)] {
 		tail := resolve_denoise_sigmas_tail(turbo_8_step_sigmas, target, 8)
-		assert tail.len >= 3, 'expected >= 2 steps for denoise=${target}, got len=${tail.len}'
-		assert tail[0] <= f64(target) + 0.001, 'expected s0 <= ${target}, got ${tail[0]}'
+		assert tail.len >= 2, 'expected >= 1 step for denoise=${target}, got len=${tail.len}'
 		assert tail[tail.len - 1] == 0.0, 'expected terminal sigma 0.0, got ${tail[tail.len - 1]}'
+		if tail.len > 2 {
+			assert tail[0] <= f64(target), 'expected s0 <= ${target}, got ${tail[0]}'
+		}
+		for v in tail {
+			assert v in turbo_8_step_sigmas, 'off-grid sigma ${v} for denoise=${target}'
+		}
 		for i := 0; i < tail.len - 1; i++ {
 			assert tail[i] > tail[i + 1], 'expected strictly decreasing tail at ${i}: ${tail[i]} vs ${tail[i + 1]}'
 		}
