@@ -1,9 +1,11 @@
 #include "es_kernels/kv_cache.h"
 #include "common/es_pdl.cuh"
+#include "common/es_stream_scratch.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#include <mutex>
 
 namespace {
 
@@ -58,8 +60,18 @@ __device__ __forceinline__ bool qsa_is_mandatory_page(
     return (p < sink_n) || (p >= recent_start && p < n_pages);
 }
 
-__device__ float g_qsa_cand_scores[QSA_STAGE1_MAX_B * QSA_STAGE2_MAX_CAND];
-__device__ int32_t g_qsa_cand_pages[QSA_STAGE1_MAX_B * QSA_STAGE2_MAX_CAND];
+struct QsaCandScratch {
+    float scores[QSA_STAGE1_MAX_B * QSA_STAGE2_MAX_CAND];
+    int32_t pages[QSA_STAGE1_MAX_B * QSA_STAGE2_MAX_CAND];
+};
+
+QsaCandScratch* get_qsa_cand_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<QsaCandScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, false, stream);
+}
 
 __device__ __forceinline__ float qsa_sanitize_score(float v) {
     if (v > QSA_SCORE_BOUND) return QSA_SCORE_BOUND;
@@ -473,6 +485,8 @@ __global__ __launch_bounds__(256) void qsa_topk_stage1_chunk_kernel(
     const half* __restrict__ k_minmax_f16,
     const int32_t* __restrict__ d_seqlens,
     const int32_t* __restrict__ d_slots,
+    float* __restrict__ cand_scores,
+    int32_t* __restrict__ cand_pages,
     int32_t bsz,
     int32_t max_blocks,
     int32_t q_row_stride_or_nqh,
@@ -511,8 +525,8 @@ __global__ __launch_bounds__(256) void qsa_topk_stage1_chunk_kernel(
 
     if (slot < 0 || !q_f16 || !k_minmax_f16 || n_pages <= k_cap || local_n <= 0) {
         for (int k = tid; k < k_cap; k += blockDim.x) {
-            g_qsa_cand_scores[cand_base + k] = QSA_USED_SENTINEL;
-            g_qsa_cand_pages[cand_base + k] = -1;
+            cand_scores[cand_base + k] = QSA_USED_SENTINEL;
+            cand_pages[cand_base + k] = -1;
         }
         es_internal::es_pdl_trigger_block();
         return;
@@ -578,16 +592,16 @@ __global__ __launch_bounds__(256) void qsa_topk_stage1_chunk_kernel(
     for (int s = tid; s < take_n; s += blockDim.x) {
         int32_t lp = sh_chosen_lp[s];
         if (lp >= 0 && lp < local_n) {
-            g_qsa_cand_scores[cand_base + s] = sh_scores[lp];
-            g_qsa_cand_pages[cand_base + s] = p_start + lp;
+            cand_scores[cand_base + s] = sh_scores[lp];
+            cand_pages[cand_base + s] = p_start + lp;
         } else {
-            g_qsa_cand_scores[cand_base + s] = QSA_USED_SENTINEL;
-            g_qsa_cand_pages[cand_base + s] = -1;
+            cand_scores[cand_base + s] = QSA_USED_SENTINEL;
+            cand_pages[cand_base + s] = -1;
         }
     }
     for (int s = take_n + tid; s < k_cap; s += blockDim.x) {
-        g_qsa_cand_scores[cand_base + s] = QSA_USED_SENTINEL;
-        g_qsa_cand_pages[cand_base + s] = -1;
+        cand_scores[cand_base + s] = QSA_USED_SENTINEL;
+        cand_pages[cand_base + s] = -1;
     }
     es_internal::es_pdl_trigger_block();
 }
@@ -596,6 +610,8 @@ template <bool IS_V3>
 __global__ __launch_bounds__(256) void qsa_topk_stage2_merge_kernel(
     const int32_t* __restrict__ d_seqlens,
     const int32_t* __restrict__ d_slots,
+    const float* __restrict__ cand_scores,
+    const int32_t* __restrict__ cand_pages,
     int32_t* __restrict__ d_topk_indices,
     int32_t bsz,
     int32_t max_blocks,
@@ -650,8 +666,8 @@ __global__ __launch_bounds__(256) void qsa_topk_stage2_merge_kernel(
     const int total_cand = num_chunks * k_cap;
     const int cand_base = b * QSA_STAGE2_MAX_CAND;
     for (int i = tid; i < total_cand; i += blockDim.x) {
-        sh_scores[i] = g_qsa_cand_scores[cand_base + i];
-        sh_pages[i] = g_qsa_cand_pages[cand_base + i];
+        sh_scores[i] = cand_scores[cand_base + i];
+        sh_pages[i] = cand_pages[cand_base + i];
     }
 
     int start_slot = qsa_pin_mandatory_pages(n_pages, k_cap, sh_chosen, tid == 0);
@@ -779,18 +795,21 @@ es_status_t es_qsa_topk_v3(
             int want = (max_blocks + 511) / 512;
             int num_chunks = want < min_chunks ? min_chunks : (want > max_chunks ? max_chunks : want);
             int chunk_pages = (max_blocks + num_chunks - 1) / num_chunks;
+            QsaCandScratch* ws = get_qsa_cand_scratch((cudaStream_t)stream);
+            if (!ws) return ES_ERR_CUDA;
             cudaError_t err = es_internal::launch_kernel_pdl(
                 qsa_topk_stage1_chunk_kernel<true>,
                 dim3((unsigned)num_chunks, (unsigned)bsz, 1), dim3((unsigned)threads, 1, 1),
                 0, (cudaStream_t)stream,
                 (const half*)q_f16, (const half*)k_minmax_f16, d_seqlens, d_slots,
+                ws->scores, ws->pages,
                 bsz, max_blocks, num_q_heads, num_kv_heads, head_dim, page_size, k_cap, num_chunks, chunk_pages);
             if (err != cudaSuccess) return ES_ERR_CUDA;
             err = es_internal::launch_kernel_pdl(
                 qsa_topk_stage2_merge_kernel<true>,
                 dim3((unsigned)bsz, 1, 1), dim3((unsigned)threads, 1, 1),
                 0, (cudaStream_t)stream,
-                d_seqlens, d_slots, d_topk_indices,
+                d_seqlens, d_slots, ws->scores, ws->pages, d_topk_indices,
                 bsz, max_blocks, page_size, topk_n, k_cap, num_chunks,
                 (q_f16 != nullptr && k_minmax_f16 != nullptr));
             return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;

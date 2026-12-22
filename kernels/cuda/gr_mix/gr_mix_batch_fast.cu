@@ -4,14 +4,24 @@ using namespace gr_bf_internal;
 
 namespace {
 
-__device__ CntLine g_bf_cnt[8];
-__device__ alignas(16) half g_bf_norm_s_f16[BF_MAX_ROWS * BF_K_DIM];
-__device__ alignas(16) int8_t g_bf_norm_s_i8[BF_MAX_ROWS * BF_K_DIM];
-__device__ alignas(16) half g_bf_norm_s_sc[BF_MAX_ROWS * BF_NUM_GROUPS];
-__device__ alignas(16) float g_bf_down_partials[BF_MAX_ROWS * 16 * BF_TOTAL_M];
-__device__ alignas(128) int8_t g_bf_t_i8[BF_MAX_ROWS][BF_LR];
-__device__ alignas(128) float g_bf_t_sc[BF_MAX_ROWS];
-__device__ alignas(16) float g_bf_inj_partials[BF_MAX_ROWS * BF_HC * BF_HC];
+struct BfInt8Scratch {
+    CntLine cnt[8];
+    alignas(16) half norm_s_f16[BF_MAX_ROWS * BF_K_DIM];
+    alignas(16) int8_t norm_s_i8[BF_MAX_ROWS * BF_K_DIM];
+    alignas(16) half norm_s_sc[BF_MAX_ROWS * BF_NUM_GROUPS];
+    alignas(16) float down_partials[BF_MAX_ROWS * 16 * BF_TOTAL_M];
+    alignas(128) int8_t t_i8[BF_MAX_ROWS][BF_LR];
+    alignas(128) float t_sc[BF_MAX_ROWS];
+    alignas(16) float inj_partials[BF_MAX_ROWS * BF_HC * BF_HC];
+};
+
+static BfInt8Scratch* get_bf_int8_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<BfInt8Scratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+}
 
 template <int UP_CTAS>
 union BfSharedMem {
@@ -57,8 +67,17 @@ __global__ __launch_bounds__(256, (UP_CTAS == 160) ? 3 : 2) void gr_readout_batc
     float* __restrict__ t_out,
     half* __restrict__ mixed_f16,
     int32_t rows,
-    int32_t do_post)
+    int32_t do_post,
+    BfInt8Scratch* __restrict__ scratch)
 {
+    CntLine* g_bf_cnt = scratch->cnt;
+    half* g_bf_norm_s_f16 = scratch->norm_s_f16;
+    int8_t* g_bf_norm_s_i8 = scratch->norm_s_i8;
+    half* g_bf_norm_s_sc = scratch->norm_s_sc;
+    float* g_bf_down_partials = scratch->down_partials;
+    int8_t (*g_bf_t_i8)[BF_LR] = scratch->t_i8;
+    float* g_bf_t_sc = scratch->t_sc;
+    float* g_bf_inj_partials = scratch->inj_partials;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     BfSharedMem<UP_CTAS>& sh = *reinterpret_cast<BfSharedMem<UP_CTAS>*>(smem_raw);
 
@@ -858,6 +877,8 @@ es_status_t es_gr_apply_down_up_int8_f16inj_batch_fast_f32(
         constexpr int RM = decltype(rmode_tag)::value;
         int sm_count = bf_cached_sm_count();
         int bpsm = 0;
+        BfInt8Scratch* scratch = get_bf_int8_scratch(cu_stream);
+        if (!scratch) return cudaErrorMemoryAllocation;
         if (use_up160) {
             if (!bf_ensure_smem_attr<RM, 160>()) return cudaErrorNotSupported;
             if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -871,7 +892,7 @@ es_status_t es_gr_apply_down_up_int8_f16inj_batch_fast_f32(
                 dim3(320u), dim3(256u), bf_smem_bytes<160>(), cu_stream,
                 streams_f32, (const half*)sublayer_out_f16, prev_post_f32, (const half*)next_hc_norm_w,
                 down_i8, (const half*)down_sc, up_i8, (const half*)up_sc, (const half*)inject_f16,
-                rms_eps, post_out, (float*)dots_f32, (half*)mixed_f16, rows, do_post);
+                rms_eps, post_out, (float*)dots_f32, (half*)mixed_f16, rows, do_post, scratch);
         }
         if (!bf_ensure_smem_attr<RM, 80>()) return cudaErrorNotSupported;
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -885,7 +906,7 @@ es_status_t es_gr_apply_down_up_int8_f16inj_batch_fast_f32(
             dim3(BF_GRID_CTAS), dim3(256u), bf_smem_bytes<80>(), cu_stream,
             streams_f32, (const half*)sublayer_out_f16, prev_post_f32, (const half*)next_hc_norm_w,
             down_i8, (const half*)down_sc, up_i8, (const half*)up_sc, (const half*)inject_f16,
-            rms_eps, post_out, (float*)dots_f32, (half*)mixed_f16, rows, do_post);
+            rms_eps, post_out, (float*)dots_f32, (half*)mixed_f16, rows, do_post, scratch);
     };
 
     if (false && rows >= 2 && rows <= 8 && bf_cached_sm_count() >= 164) {

@@ -348,6 +348,25 @@ fn slice_std_f64(x []f64) f64 {
 	return math.sqrt(var / f64(x.len))
 }
 
+// apply_cfg_rescale_f64 applies canonical zero-origin Lin et al. CFG rescaling in-place:
+//   rescaled = out * (std(cond) / std(out))
+//   out      = phi * rescaled + (1 - phi) * out
+// Leaves out unchanged when rescale_phi <= 0, len <= 1, or std(out) <= 1e-12 / std(cond) <= 0.
+fn apply_cfg_rescale_f64(mut out []f64, cond []f64, rescale_phi f64) {
+	if rescale_phi <= 0.0 || out.len <= 1 || out.len != cond.len {
+		return
+	}
+	std_cond := slice_std_f64(cond)
+	std_cfg := slice_std_f64(out)
+	if std_cfg > 1e-12 && std_cond > 0.0 {
+		factor := std_cond / std_cfg
+		for i := 0; i < out.len; i++ {
+			rescaled := out[i] * factor
+			out[i] = rescale_phi * rescaled + (1.0 - rescale_phi) * out[i]
+		}
+	}
+}
+
 pub fn cfg_combine_f64(uncond []f64, cond []f64, cfg_scale f64, rescale_phi f64) ![]f64 {
 	if uncond.len != cond.len {
 		return error('cfg_combine length mismatch: uncond=${uncond.len} cond=${cond.len}')
@@ -367,17 +386,7 @@ pub fn cfg_combine_f64(uncond []f64, cond []f64, cfg_scale f64, rescale_phi f64)
 		}
 		out[i] = uncond[i] + cfg_scale * (cond[i] - uncond[i])
 	}
-	if rescale_phi > 0.0 && cond.len > 1 {
-		std_cond := slice_std_f64(cond)
-		std_cfg := slice_std_f64(out)
-		if std_cfg > 1e-12 && std_cond > 0.0 {
-			factor := std_cond / std_cfg
-			for i := 0; i < out.len; i++ {
-				rescaled := out[i] * factor
-				out[i] = rescale_phi * rescaled + (1.0 - rescale_phi) * out[i]
-			}
-		}
-	}
+	apply_cfg_rescale_f64(mut out, cond, rescale_phi)
 	return out
 }
 
@@ -687,10 +696,67 @@ pub fn unipc_corrector_step_f64(sample []f64, denoised []f64, prev_denoised []f6
 	return out
 }
 
-// unipc_step_f64 performs the UniP-2 predictor step using exact rectified-flow 1/sigma^2
-// quadrature. Exact for constant and linear d(sigma); falls back to 1st-order step without history.
+// unipc_step_f64 performs the canonical 2nd-order UniP-2 (BH1/BH2) predictor step in
+// log-SNR coordinates (lambda = -ln(sigma)) for the rectified-flow data-prediction ODE.
+// For order 2, the single-difference BH1 (B(h)=-h) and BH2 (B(h)=expm1(-h)) formulations
+// simplify algebraically to the same phi_2(-h) = (h - 1 + exp(-h)) / h coefficient, which
+// is exact for constant and linear d(lambda). Falls back to 1st-order UniP-1 without history.
+// Note: the UniC-2 corrector requires a second denoiser NFE (denoised_next) and is not
+// invoked inside this single-call predictor helper; use unipc_corrector_step_f64 for UniPC.
 pub fn unipc_step_f64(sample []f64, denoised []f64, prev_denoised []f64, sigma f64, sigma_next f64, sigma_prev f64) ![]f64 {
-	return dpmpp_2m_step_f64(sample, denoised, prev_denoised, sigma, sigma_next, sigma_prev)
+	if sample.len != denoised.len {
+		return error('unipc_step length mismatch: sample=${sample.len} denoised=${denoised.len}')
+	}
+	if prev_denoised.len > 0 && prev_denoised.len != denoised.len {
+		return error('unipc_step prev_denoised length mismatch: got ${prev_denoised.len}, expected ${denoised.len}')
+	}
+	if math.is_nan(sigma) || math.is_inf(sigma, 0) || math.is_nan(sigma_next)
+		|| math.is_inf(sigma_next, 0) || sigma < 0.0 || sigma_next < 0.0 {
+		return error('unipc_step requires finite non-negative sigmas')
+	}
+	if sigma_next > sigma {
+		return error('unipc_step requires sigma_next (${sigma_next}) <= sigma (${sigma})')
+	}
+	if sigma == 0.0 || sigma_next == 0.0 {
+		return denoised.clone()
+	}
+	if sigma_next == sigma {
+		return sample.clone()
+	}
+	alpha_ratio := sigma_next / sigma
+	one_minus := 1.0 - alpha_ratio
+	h := math.log(sigma / sigma_next)
+	use_prev := !math.is_nan(sigma_prev) && !math.is_inf(sigma_prev, 0) && sigma_prev > sigma
+		&& prev_denoised.len == denoised.len
+	if !use_prev {
+		mut out := []f64{len: sample.len}
+		for i := 0; i < sample.len; i++ {
+			out[i] = alpha_ratio * sample[i] + one_minus * denoised[i]
+		}
+		return out
+	}
+	h_last := math.log(sigma_prev / sigma)
+	r1 := h_last / h
+	if math.abs(r1) < 1e-12 {
+		mut out := []f64{len: sample.len}
+		for i := 0; i < sample.len; i++ {
+			out[i] = alpha_ratio * sample[i] + one_minus * denoised[i]
+		}
+		return out
+	}
+	// phi_2(-h) = (h - 1 + exp(-h)) / h; use Taylor series for small h to prevent cancellation.
+	phi2 := if math.abs(h) < 1e-3 {
+		h * (0.5 + h * (-1.0 / 6.0 + h * (1.0 / 24.0 + h * (-1.0 / 120.0 + h / 720.0))))
+	} else {
+		1.0 - one_minus / h
+	}
+	w1 := phi2 / r1
+	mut out := []f64{len: sample.len}
+	for i := 0; i < sample.len; i++ {
+		d_diff := denoised[i] - prev_denoised[i]
+		out[i] = alpha_ratio * sample[i] + one_minus * denoised[i] + w1 * d_diff
+	}
+	return out
 }
 
 // PredictionType identifies the parameterization predicted by the denoiser network.

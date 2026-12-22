@@ -1,5 +1,7 @@
 #include "sealkv_decode_internal.cuh"
+#include "common/es_stream_scratch.cuh"
 #include <atomic>
+#include <mutex>
 
 using namespace es_internal_sealkv;
 
@@ -7,9 +9,19 @@ namespace {
 
 static std::atomic<int32_t> g_sealkv_max_splits{0};
 
-__device__ float g_splitkv_m[SPLITKV_MAX_ROW_SPLITS * SPLITKV_MAX_QH];
-__device__ float g_splitkv_l[SPLITKV_MAX_ROW_SPLITS * SPLITKV_MAX_QH];
-alignas(16) __device__ float g_splitkv_o[SPLITKV_MAX_ROW_SPLITS * SPLITKV_MAX_QH * SPLITKV_MAX_HD];
+struct SealKvSplitScratch {
+    float m[SPLITKV_MAX_ROW_SPLITS * SPLITKV_MAX_QH];
+    float l[SPLITKV_MAX_ROW_SPLITS * SPLITKV_MAX_QH];
+    alignas(16) float o[SPLITKV_MAX_ROW_SPLITS * SPLITKV_MAX_QH * SPLITKV_MAX_HD];
+};
+
+SealKvSplitScratch* get_splitkv_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<SealKvSplitScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, false, stream);
+}
 
 
 template <int MAX_HEAD_DIM, bool MULTI_ROW_CAUSAL = false, bool TREE_MASK = false, bool FUSED_SINGLE_SPLIT = false>
@@ -35,7 +47,8 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
     const uint16_t* __restrict__ d_tree_mask = nullptr,
     const half* __restrict__ gate_buf = nullptr,
     const half* __restrict__ o_suh = nullptr,
-    half* out_had = nullptr)
+    half* out_had = nullptr,
+    SealKvSplitScratch* __restrict__ ws = nullptr)
 {
     sealkv_pdl_wait();
     constexpr int ELEMS = MAX_HEAD_DIM / 32;
@@ -122,8 +135,8 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
             }
         } else if (owns_q && lane == 0) {
             const int part_idx = qh * SPLITKV_MAX_ROW_SPLITS + slot;
-            g_splitkv_m[part_idx] = -1e30f;
-            g_splitkv_l[part_idx] = 0.0f;
+            ws->m[part_idx] = -1e30f;
+            ws->l[part_idx] = 0.0f;
         }
         sealkv_pdl_trigger();
         return;
@@ -577,11 +590,11 @@ __global__ void nvfp4_paged_decode_gqa_splitkv_part_kernel(
     } else if (owns_q) {
         const int part_idx = qh * SPLITKV_MAX_ROW_SPLITS + slot;
         if (lane == 0) {
-            g_splitkv_m[part_idx] = m_max;
-            g_splitkv_l[part_idx] = l_sum;
+            ws->m[part_idx] = m_max;
+            ws->l[part_idx] = l_sum;
         }
         if (l_sum > 0.0f) {
-            float* o_dst = g_splitkv_o + (int64_t)part_idx * SPLITKV_MAX_HD;
+            float* o_dst = ws->o + (int64_t)part_idx * SPLITKV_MAX_HD;
             if (vec_ok) {
                 if (d_base < head_dim) {
                     if constexpr (ELEMS == 8) {
@@ -620,7 +633,8 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
     int32_t mr_rows = 1,
     const half* __restrict__ gate_buf = nullptr,
     const half* __restrict__ o_suh = nullptr,
-    half* out_had = nullptr)
+    half* out_had = nullptr,
+    const SealKvSplitScratch* __restrict__ ws = nullptr)
 {
     sealkv_pdl_wait();
     __shared__ float sh_scale[SPLITKV_MAX_SPLITS];
@@ -670,9 +684,9 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
     // Multi-pass reduction across active eff_splits only (CUDA-graph safe).
     float m_local = -1e30f;
     for (int s = lane; s < eff_splits; s += 32) {
-        float sl = g_splitkv_l[base_idx + s];
+        float sl = ws->l[base_idx + s];
         if (sl > 0.0f) {
-            m_local = fmaxf(m_local, g_splitkv_m[base_idx + s]);
+            m_local = fmaxf(m_local, ws->m[base_idx + s]);
         }
     }
     float m_global = m_local;
@@ -685,9 +699,9 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
     int active_count = 0;
     for (int s_base = 0; s_base < eff_splits; s_base += 32) {
         int s = s_base + lane;
-        float sl = (s < eff_splits) ? g_splitkv_l[base_idx + s] : 0.0f;
+        float sl = (s < eff_splits) ? ws->l[base_idx + s] : 0.0f;
         bool is_active = (sl > 0.0f);
-        float sc = is_active ? exp2f(g_splitkv_m[base_idx + s] - m_global) : 0.0f;
+        float sc = is_active ? exp2f(ws->m[base_idx + s] - m_global) : 0.0f;
         l_local += sl * sc;
         uint32_t mask = __ballot_sync(0xFFFFFFFFu, is_active);
         if (is_active) {
@@ -714,7 +728,7 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
         for (int ai = 0; ai < active_count; ++ai) {
             const int s = sh_active_idx[ai];
             const float sc = sh_scale[ai];
-            const float* o_ptr = g_splitkv_o + (int64_t)(base_idx + s) * SPLITKV_MAX_HD;
+            const float* o_ptr = ws->o + (int64_t)(base_idx + s) * SPLITKV_MAX_HD;
             #pragma unroll
             for (int b128 = 0; b128 < 2; ++b128) {
                 if (b128 < n_h128) {
@@ -797,7 +811,7 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
     for (int ai = 0; ai < active_count; ++ai) {
         const int s = sh_active_idx[ai];
         const float sc = sh_scale[ai];
-        const float* o_ptr = g_splitkv_o + (int64_t)(base_idx + s) * SPLITKV_MAX_HD;
+        const float* o_ptr = ws->o + (int64_t)(base_idx + s) * SPLITKV_MAX_HD;
         #pragma unroll
         for (int di = 0; di < 8; ++di) {
             int d = di * 32 + lane;
@@ -821,18 +835,11 @@ __global__ void nvfp4_paged_decode_splitkv_combine_kernel(
 namespace es_internal_sealkv {
 
 bool get_splitkv_buffers(float** out_m, float** out_l, float** out_o) {
-    float* m = nullptr;
-    float* l = nullptr;
-    float* o = nullptr;
-    if (cudaGetSymbolAddress((void**)&m, g_splitkv_m) != cudaSuccess ||
-        cudaGetSymbolAddress((void**)&l, g_splitkv_l) != cudaSuccess ||
-        cudaGetSymbolAddress((void**)&o, g_splitkv_o) != cudaSuccess ||
-        !m || !l || !o) {
-        return false;
-    }
-    *out_m = m;
-    *out_l = l;
-    *out_o = o;
+    SealKvSplitScratch* ws = get_splitkv_scratch(nullptr);
+    if (!ws) return false;
+    *out_m = ws->m;
+    *out_l = ws->l;
+    *out_o = ws->o;
     return true;
 }
 
@@ -848,6 +855,8 @@ cudaError_t launch_gqa_splitkv_part_mr(
     float sm_scale, const int32_t* d_topk_indices, int32_t top_k,
     int32_t num_splits, int32_t rows, dim3 grid_part, dim3 block_part, cudaStream_t stream)
 {
+    SealKvSplitScratch* ws = get_splitkv_scratch(stream);
+    if (!ws) return cudaErrorMemoryAllocation;
     if (head_dim <= 128) {
         return sealkv_launch_pdl(
             nvfp4_paged_decode_gqa_splitkv_part_kernel<128, true>, grid_part, block_part, 0, stream,
@@ -855,7 +864,7 @@ cudaError_t launch_gqa_splitkv_part_mr(
             sealkv_fp16, page_fp16_slot, desc,
             num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
             d_topk_indices, top_k, num_splits, rows, (const uint16_t*)nullptr,
-            (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+            (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
     }
     return sealkv_launch_pdl(
         nvfp4_paged_decode_gqa_splitkv_part_kernel<256, true>, grid_part, block_part, 0, stream,
@@ -863,7 +872,7 @@ cudaError_t launch_gqa_splitkv_part_mr(
         sealkv_fp16, page_fp16_slot, desc,
         num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
         d_topk_indices, top_k, num_splits, rows, (const uint16_t*)nullptr,
-        (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+        (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
 }
 
 cudaError_t launch_splitkv_combine_mr(
@@ -871,12 +880,14 @@ cudaError_t launch_splitkv_combine_mr(
     int32_t page_size, int32_t top_k_active, int32_t num_splits, int32_t rows,
     const half* gate_buf, const half* o_suh, half* out_had, cudaStream_t stream)
 {
+    SealKvSplitScratch* ws = get_splitkv_scratch(stream);
+    if (!ws) return cudaErrorMemoryAllocation;
     dim3 grid_comb((unsigned)rows, (unsigned)num_q_heads, 1u);
     dim3 block_comb(32u, 1u, 1u);
     return sealkv_launch_pdl(
         nvfp4_paged_decode_splitkv_combine_kernel<true>, grid_comb, block_comb, 0, stream,
         desc, out, num_q_heads, head_dim, page_size, top_k_active, num_splits, rows,
-        gate_buf, o_suh, out_had);
+        gate_buf, o_suh, out_had, ws);
 }
 
 cudaError_t launch_splitkv_combine_wide(
@@ -884,13 +895,15 @@ cudaError_t launch_splitkv_combine_wide(
     int32_t page_size, int32_t top_k_active, int32_t num_splits, int32_t rows,
     const half* gate_buf, const half* o_suh, half* out_had, cudaStream_t stream)
 {
+    SealKvSplitScratch* ws = get_splitkv_scratch(stream);
+    if (!ws) return cudaErrorMemoryAllocation;
     dim3 grid_comb((unsigned)rows, (unsigned)num_q_heads, 1u);
     dim3 block_comb(32u, 1u, 1u);
     return sealkv_launch_pdl(
         nvfp4_paged_decode_splitkv_combine_kernel<true, false, true>,
         grid_comb, block_comb, 0, stream,
         desc, out, num_q_heads, head_dim, page_size, top_k_active, num_splits, rows,
-        gate_buf, o_suh, out_had);
+        gate_buf, o_suh, out_had, ws);
 }
 
 }  // namespace es_internal_sealkv
@@ -945,6 +958,8 @@ es_status_t es_nvfp4_paged_attn_decode(
         if (num_splits > ctx_cap) num_splits = ctx_cap;
         if (num_splits < 2) num_splits = 2;
 
+        SealKvSplitScratch* ws = get_splitkv_scratch((cudaStream_t)stream);
+        if (!ws) return ES_ERR_CUDA;
         int nw = (g_ratio < 4) ? 4 : g_ratio;
         dim3 grid_part((unsigned)desc->bucket_rows, (unsigned)num_kv_heads, (unsigned)num_splits);
         dim3 block_part(32u, (unsigned)nw, 1u);
@@ -957,7 +972,7 @@ es_status_t es_nvfp4_paged_attn_decode(
                 (const half*)sealkv_fp16, page_fp16_slot, *desc,
                 num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
                 d_topk_indices, top_k, num_splits, 1, (const uint16_t*)nullptr,
-                (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+                (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
         } else {
             err = sealkv_launch_pdl(
                 nvfp4_paged_decode_gqa_splitkv_part_kernel<256, false>, grid_part, block_part, 0, (cudaStream_t)stream,
@@ -966,7 +981,7 @@ es_status_t es_nvfp4_paged_attn_decode(
                 (const half*)sealkv_fp16, page_fp16_slot, *desc,
                 num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
                 d_topk_indices, top_k, num_splits, 1, (const uint16_t*)nullptr,
-                (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+                (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
         }
         if (err != cudaSuccess) return ES_ERR_CUDA;
         const int32_t top_k_active = (d_topk_indices != nullptr && top_k > 0) ? top_k : 0;
@@ -975,7 +990,7 @@ es_status_t es_nvfp4_paged_attn_decode(
         err = sealkv_launch_pdl(
             nvfp4_paged_decode_splitkv_combine_kernel<false>, grid_comb, block_comb, 0, (cudaStream_t)stream,
             *desc, (half*)out, num_q_heads, head_dim, page_size, top_k_active, num_splits, 1,
-            (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+            (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
         return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }
     es_internal_sealkv::launch_paged_decode_fallback(
@@ -1038,6 +1053,8 @@ es_status_t es_nvfp4_paged_attn_decode_tree(
     if (num_splits > ctx_cap) num_splits = ctx_cap;
     if (num_splits < 2) num_splits = 2;
 
+    SealKvSplitScratch* ws = get_splitkv_scratch((cudaStream_t)stream);
+    if (!ws) return ES_ERR_CUDA;
     int nw = (g_ratio < 4) ? 4 : g_ratio;
     dim3 grid_part((unsigned)rows, (unsigned)num_kv_heads, (unsigned)num_splits);
     dim3 block_part(32u, (unsigned)nw, 1u);
@@ -1051,7 +1068,7 @@ es_status_t es_nvfp4_paged_attn_decode_tree(
             (const half*)sealkv_fp16, page_fp16_slot, *desc,
             num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
             d_topk_indices, top_k, num_splits, rows, d_tree_mask,
-            (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+            (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
     } else {
         err = sealkv_launch_pdl(
             nvfp4_paged_decode_gqa_splitkv_part_kernel<256, false, true>, grid_part, block_part, 0,
@@ -1061,7 +1078,7 @@ es_status_t es_nvfp4_paged_attn_decode_tree(
             (const half*)sealkv_fp16, page_fp16_slot, *desc,
             num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
             d_topk_indices, top_k, num_splits, rows, d_tree_mask,
-            (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+            (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
     }
     if (err != cudaSuccess) return ES_ERR_CUDA;
     const int32_t top_k_active = (d_topk_indices != nullptr && top_k > 0) ? top_k : 0;
@@ -1071,7 +1088,7 @@ es_status_t es_nvfp4_paged_attn_decode_tree(
         nvfp4_paged_decode_splitkv_combine_kernel<false, true>, grid_comb, block_comb, 0,
         (cudaStream_t)stream,
         *desc, (half*)out, num_q_heads, head_dim, page_size, top_k_active, num_splits, rows,
-        (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+        (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
     return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 
@@ -1135,7 +1152,7 @@ es_status_t es_nvfp4_paged_attn_decode_gated_suh_had(
                     (const half*)sealkv_fp16, page_fp16_slot, *desc,
                     num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
                     d_topk_indices, top_k, 1, 1, (const uint16_t*)nullptr,
-                    (const half*)gate_buf, (const half*)o_suh, (half*)out_had);
+                    (const half*)gate_buf, (const half*)o_suh, (half*)out_had, nullptr);
             } else {
                 err = sealkv_launch_pdl(
                     nvfp4_paged_decode_gqa_splitkv_part_kernel<256, false, false, true>, grid_part, block_part, 0, (cudaStream_t)stream,
@@ -1144,10 +1161,12 @@ es_status_t es_nvfp4_paged_attn_decode_gated_suh_had(
                     (const half*)sealkv_fp16, page_fp16_slot, *desc,
                     num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
                     d_topk_indices, top_k, 1, 1, (const uint16_t*)nullptr,
-                    (const half*)gate_buf, (const half*)o_suh, (half*)out_had);
+                    (const half*)gate_buf, (const half*)o_suh, (half*)out_had, nullptr);
             }
             return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
         }
+        SealKvSplitScratch* ws = get_splitkv_scratch((cudaStream_t)stream);
+        if (!ws) return ES_ERR_CUDA;
         dim3 grid_part((unsigned)desc->bucket_rows, (unsigned)num_kv_heads, (unsigned)num_splits);
         cudaError_t err = cudaSuccess;
         if (head_dim <= 128) {
@@ -1158,7 +1177,7 @@ es_status_t es_nvfp4_paged_attn_decode_gated_suh_had(
                 (const half*)sealkv_fp16, page_fp16_slot, *desc,
                 num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
                 d_topk_indices, top_k, num_splits, 1, (const uint16_t*)nullptr,
-                (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+                (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
         } else {
             err = sealkv_launch_pdl(
                 nvfp4_paged_decode_gqa_splitkv_part_kernel<256, false>, grid_part, block_part, 0, (cudaStream_t)stream,
@@ -1167,7 +1186,7 @@ es_status_t es_nvfp4_paged_attn_decode_gated_suh_had(
                 (const half*)sealkv_fp16, page_fp16_slot, *desc,
                 num_q_heads, num_kv_heads, head_dim, page_size, sm_scale,
                 d_topk_indices, top_k, num_splits, 1, (const uint16_t*)nullptr,
-                (const half*)nullptr, (const half*)nullptr, (half*)nullptr);
+                (const half*)nullptr, (const half*)nullptr, (half*)nullptr, ws);
         }
         if (err != cudaSuccess) return ES_ERR_CUDA;
         const int32_t top_k_active = (d_topk_indices != nullptr && top_k > 0) ? top_k : 0;
@@ -1176,7 +1195,7 @@ es_status_t es_nvfp4_paged_attn_decode_gated_suh_had(
         err = sealkv_launch_pdl(
             nvfp4_paged_decode_splitkv_combine_kernel<false>, grid_comb, block_comb, 0, (cudaStream_t)stream,
             *desc, (half*)out_had, num_q_heads, head_dim, page_size, top_k_active, num_splits, 1,
-            (const half*)gate_buf, (const half*)o_suh, (half*)out_had);
+            (const half*)gate_buf, (const half*)o_suh, (half*)out_had, ws);
         return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }
     es_status_t st = es_nvfp4_paged_attn_decode(

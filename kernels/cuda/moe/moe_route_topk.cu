@@ -12,7 +12,6 @@ namespace {
 using namespace nvcuda;
 
 __device__ alignas(256) float g_moe_router_logits[kRouterScratchElems];
-__device__ float g_moe_shared_gate_scratch[kRouterSharedScratchRows];
 
 static bool moe_stream_is_capturing(cudaStream_t stream);
 
@@ -44,13 +43,8 @@ static float* moe_get_shared_gate_scratch_stream(cudaStream_t stream) {
     static std::mutex s_mu;
     static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
     static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
-    void* sym = nullptr;
-    if (cudaGetSymbolAddress(&sym, g_moe_shared_gate_scratch) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
     return es_internal::es_get_stream_buf_slot<float>(
-        s_slots, s_ret, s_mu, sym, (size_t)kRouterSharedScratchRows, (size_t)kRouterSharedScratchRows, false, stream);
+        s_slots, s_ret, s_mu, nullptr, 0u, (size_t)kRouterSharedScratchRows, false, stream);
 }
 
 struct MoeCublasState {

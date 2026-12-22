@@ -1,13 +1,25 @@
 #include "gdn_v2_deltalog_common.cuh"
+#include "common/es_stream_scratch.cuh"
+#include <mutex>
 
 using namespace gdn_dl_internal;
 
 namespace {
 
-__device__ int g_deltalog_qk_done[DL_QK_DONE_CAP];
-__device__ int32_t g_deltalog_chain_parent[DL_CHAIN_MAX_SLOTS * DL_CHAIN_MAX_W];
-__device__ int32_t g_deltalog_vhead_done[DL_VHEAD_DONE_CAP];
-__device__ alignas(16) half g_deltalog_y_scratch[DL_VHEAD_DONE_CAP * 128];
+struct DeltaLogStreamScratch {
+    int qk_done[DL_QK_DONE_CAP];
+    int32_t chain_parent[DL_CHAIN_MAX_SLOTS * DL_CHAIN_MAX_W];
+    int32_t vhead_done[DL_VHEAD_DONE_CAP];
+    alignas(16) half y_scratch[DL_VHEAD_DONE_CAP * 128];
+};
+
+static DeltaLogStreamScratch* get_deltalog_stream_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<DeltaLogStreamScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+}
 
 
 // Fallback Q/K in-place conv update when conv_ring == nullptr and bsz*kh > DL_QK_DONE_CAP.
@@ -94,7 +106,8 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
     int32_t gf,
     int32_t max_slots,
     int32_t window_w,
-    int32_t layer_idx)
+    int32_t layer_idx,
+    DeltaLogStreamScratch* __restrict__ ws)
 {
     gdn_pdl_wait();
 
@@ -293,9 +306,9 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                 if (t == 0 && tid == 0) {
                     int qk_idx = b * kh + kg;
                     int expected = gf * (int)gridDim.z;
-                    int arrived = atomicAdd(&g_deltalog_qk_done[qk_idx], 1) + 1;
+                    int arrived = atomicAdd(&ws->qk_done[qk_idx], 1) + 1;
                     if (arrived == expected) {
-                        atomicExch(&g_deltalog_qk_done[qk_idx], 0);
+                        atomicExch(&ws->qk_done[qk_idx], 0);
                         sh_is_last = 1;
                     }
                 }
@@ -454,7 +467,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
             }
         }
         if (tid == 0 && h == 0 && vt == 0 && slot >= 0 && slot < DL_CHAIN_MAX_SLOTS && r < DL_CHAIN_MAX_W) {
-            g_deltalog_chain_parent[slot * DL_CHAIN_MAX_W + r] = r - 1;
+            ws->chain_parent[slot * DL_CHAIN_MAX_W + r] = r - 1;
         }
         __syncthreads();
 
@@ -474,7 +487,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                 if (out != nullptr) {
                     out[(int64_t)b * out_row_dim + (int64_t)h * dv + j_col] = __float2half(o_val);
                 } else {
-                    g_deltalog_y_scratch[(int64_t)(b * vh + h) * 128 + j_col] = __float2half(o_val);
+                    ws->y_scratch[(int64_t)(b * vh + h) * 128 + j_col] = __float2half(o_val);
                 }
             } else {
                 out[(int64_t)b * out_row_dim + (int64_t)h * dv + j_col] = __float2half(o_val);
@@ -572,7 +585,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                         sh_G_new[u] = gu;
                         if (vt == 0) deltalog_g[log_g_base + (int64_t)(r + u) * vh + h] = gu;
                         if (h == 0 && vt == 0 && slot < DL_CHAIN_MAX_SLOTS && (r + u) < DL_CHAIN_MAX_W) {
-                            g_deltalog_chain_parent[slot * DL_CHAIN_MAX_W + (r + u)] = (ip >= 0) ? (r + ip) : (r - 1);
+                            ws->chain_parent[slot * DL_CHAIN_MAX_W + (r + u)] = (ip >= 0) ? (r + ip) : (r - 1);
                         }
                     }
                 }
@@ -684,7 +697,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                     if (out != nullptr) {
                         out[tok * out_row_dim + (int64_t)h * dv + j_col] = __float2half(o_val);
                     } else {
-                        g_deltalog_y_scratch[(int64_t)(tok * vh + h) * 128 + j_col] = __float2half(o_val);
+                        ws->y_scratch[(int64_t)(tok * vh + h) * 128 + j_col] = __float2half(o_val);
                     }
                 } else {
                     out[tok * out_row_dim + (int64_t)h * dv + j_col] = __float2half(o_val);
@@ -706,7 +719,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                 unsigned int arrived = 0u;
                 if (lane == 0) {
                     asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;\n"
-                                 : "=r"(arrived) : "l"(&g_deltalog_vhead_done[vh_idx]), "r"(1u) : "memory");
+                                 : "=r"(arrived) : "l"(&ws->vhead_done[vh_idx]), "r"(1u) : "memory");
                 }
                 __syncwarp();
                 is_last = ((int)__shfl_sync(0xFFFFFFFFu, arrived, 0) == (int)gridDim.z - 1);
@@ -715,7 +728,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                 __syncwarp();
                 int arrived = 0;
                 if (lane == 0) {
-                    arrived = atomicAdd(&g_deltalog_vhead_done[vh_idx], 1);
+                    arrived = atomicAdd(&ws->vhead_done[vh_idx], 1);
                 }
                 __syncwarp();
                 is_last = (__shfl_sync(0xFFFFFFFFu, arrived, 0) == (int)gridDim.z - 1);
@@ -771,7 +784,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                     const half* z_head = z_f16 + tok * out_row_dim + (int64_t)h * 128;
                     const half* y_head = out
                         ? (out + tok * out_row_dim + (int64_t)h * 128)
-                        : (g_deltalog_y_scratch + (int64_t)(tok * vh + h) * 128);
+                        : (ws->y_scratch + (int64_t)(tok * vh + h) * 128);
 
                     float y0, y1, y2, y3;
                     if ((reinterpret_cast<uintptr_t>(y_head + head_off) & 7u) == 0u) {
@@ -842,7 +855,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_step_kernel(
                 }
                 __syncthreads();
                 if (warp_id == 0 && lane == 0) {
-                    atomicExch(&g_deltalog_vhead_done[vh_idx], 0);
+                    atomicExch(&ws->vhead_done[vh_idx], 0);
                 }
             }
         }
@@ -872,7 +885,8 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_flush_all_kernel(
     int32_t kh, int32_t dk,
     int32_t vh, int32_t dv,
     int32_t gf,
-    int32_t window_w)
+    int32_t window_w,
+    const DeltaLogStreamScratch* __restrict__ ws)
 {
     es_internal::es_pdl_wait();
 
@@ -906,7 +920,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_deltalog_flush_all_kernel(
             while (cur >= 0 && cur < prev && n < r) {
                 sh_chain[n++] = cur;
                 prev = cur;
-                cur = g_deltalog_chain_parent[target_slot * DL_CHAIN_MAX_W + cur];
+                cur = ws->chain_parent[target_slot * DL_CHAIN_MAX_W + cur];
             }
             sh_chain_len = n;
         } else {
@@ -1135,6 +1149,8 @@ es_status_t launch_deltalog_step(
     size_t smem_bytes = smem_floats * sizeof(float);
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
+    DeltaLogStreamScratch* ws = get_deltalog_stream_scratch(cu_stream);
+    if (!ws) return ES_ERR_CUDA;
     const bool has_ring = (conv_ring != nullptr);
     const bool has_parent = (d_parent_idx != nullptr);
     if (has_parent && !has_ring) {
@@ -1160,7 +1176,7 @@ es_status_t launch_deltalog_step(
             (half*)out,
             (const half*)z_f16, (const half*)norm_w_f16, (const half*)suh_f16,
             (half*)out_had, norm_eps, is_sigmoid,
-            seqlen, kh, dk, vh, dv, gf, max_slots, window_w, layer_idx);
+            seqlen, kh, dk, vh, dv, gf, max_slots, window_w, layer_idx, ws);
     };
 
     cudaError_t err = cudaSuccess;
@@ -1247,13 +1263,15 @@ es_status_t launch_deltalog_flush_all(
     dim3 grid((unsigned)num_gdn_layers, (unsigned)vh, (unsigned)v_tiles);
     dim3 block((unsigned)DL_V_VEC4, (unsigned)DL_K_THREADS, 1);
     cudaStream_t cu_stream = (cudaStream_t)stream;
+    DeltaLogStreamScratch* ws = get_deltalog_stream_scratch(cu_stream);
+    if (!ws) return ES_ERR_CUDA;
 
     cudaError_t err = gdn_launch_kernel_pdl(
         gdn_v2_deltalog_flush_all_kernel<SsmT>, grid, block, 0, cu_stream,
         (half*)base_conv_state, (SsmT*)base_ssm_state, (const half*)conv_ring,
         (const half*)deltalog_k, (const float*)deltalog_delta, (const float*)deltalog_g,
         (const int32_t*)d_log_len,
-        target_slot, max_slots, kh, dk, vh, dv, gf, window_w);
+        target_slot, max_slots, kh, dk, vh, dv, gf, window_w, ws);
     if (err != cudaSuccess) {
         fprintf(stderr, "[%s] flush launch failed: %s\n", tag, cudaGetErrorString(err));
         return ES_ERR_CUDA;

@@ -1384,3 +1384,60 @@ fn test_resolve_denoise_sigmas_tail_turbo() {
 		}
 	}
 }
+
+fn test_guidance_clamp_zero_origin_rescale_parity() {
+	// Non-zero-mean inputs distinguish zero-origin Lin et al. rescale from mean-preserving rescale.
+	uncond := [1.0, 2.0, 1.5, 2.5, 1.2, 2.8]
+	cond := [2.0, 4.0, 1.0, 5.0, 3.0, 3.0]
+	scale := 5.0
+	for phi in [0.0, 0.5, 1.0] {
+		ref := cfg_combine_f64(uncond, cond, scale, phi)!
+		mut raw := []f64{len: cond.len}
+		for i := 0; i < cond.len; i++ {
+			raw[i] = uncond[i] + scale * (cond[i] - uncond[i])
+		}
+		apply_cfg_rescale_f64(mut raw, cond, phi)
+		for i := 0; i < raw.len; i++ {
+			assert math.abs(raw[i] - ref[i]) < 1e-12, 'apply_cfg_rescale_f64 mismatch at phi=${phi}, i=${i}: ${raw[i]} vs ${ref[i]}'
+		}
+	}
+	// Verify guidance_clamp + apply_cfg_rescale_f64 uses zero-origin formula (not mean-preserving).
+	clamp_cfg := GuidanceClampConfig{
+		enabled:     true
+		percentile:  0.85
+		mimic_scale: 3.0
+	}
+	base_clamped := apply_guidance_percentile_clamp_f64(uncond, cond, scale, clamp_cfg)!
+	mut got := base_clamped.clone()
+	apply_cfg_rescale_f64(mut got, cond, 0.7)
+	std_cond := slice_std_f64(cond)
+	std_base := slice_std_f64(base_clamped)
+	assert std_base > 1e-6 && std_cond > 1e-6
+	factor := std_cond / std_base
+	mut mean_base := 0.0
+	for v in base_clamped {
+		mean_base += v
+	}
+	mean_base /= f64(base_clamped.len)
+	mut max_diff_from_mean_preserving := 0.0
+	for i := 0; i < got.len; i++ {
+		want_zero_origin := 0.7 * (base_clamped[i] * factor) + 0.3 * base_clamped[i]
+		assert math.abs(got[i] - want_zero_origin) < 1e-12, 'zero-origin mismatch at ${i}: ${got[i]} vs ${want_zero_origin}'
+		mean_pres := mean_base + (base_clamped[i] - mean_base) * (0.7 * factor + 0.3)
+		d := math.abs(got[i] - mean_pres)
+		if d > max_diff_from_mean_preserving {
+			max_diff_from_mean_preserving = d
+		}
+	}
+	assert max_diff_from_mean_preserving > 1e-2, 'expected zero-origin to differ from mean-preserving, max_diff=${max_diff_from_mean_preserving}'
+
+	// Zero / near-zero std guards leave values finite and unchanged.
+	mut flat := [3.0, 3.0, 3.0, 3.0]
+	apply_cfg_rescale_f64(mut flat, [1.0, 2.0, 3.0, 4.0], 1.0)
+	for v in flat {
+		assert v == 3.0
+	}
+	mut varying := [1.0, 2.0, 4.0, 5.0]
+	apply_cfg_rescale_f64(mut varying, [2.0, 2.0, 2.0, 2.0], 1.0)
+	assert varying == [1.0, 2.0, 4.0, 5.0]
+}

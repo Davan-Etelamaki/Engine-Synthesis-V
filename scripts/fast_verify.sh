@@ -11,6 +11,7 @@ REPO_ROOT="${DEFAULT_REPO_ROOT}"
 source "${SCRIPT_DIR}/lib/process_bench.sh"
 MODE="changed"
 INCLUDE_CUDA=0
+CUDA_PROOFS=0
 DO_BUILD=0
 MAX_SEC=120
 SELF_TEST=0
@@ -38,11 +39,12 @@ trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
-Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--build] [--max-sec N] [--repo PATH] [--self-test]
+Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--cuda-proofs] [--build] [--max-sec N] [--repo PATH] [--self-test]
   --changed      Run tests matching changed .v files via git status (default)
-  --all          Run all src/**/*_test.v (includes the 53 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, gpu_pipeline_qwen_gpu_test.v, and unet_upsample_align_gpu_test.v under -d cuda on GPU hosts)
-  --required     Run only the 53 required diffusion/scheduler/server/wire-contract tests in parallel
+  --all          Run all src/**/*_test.v (verifies critical required_tests[] exist; includes GPU tests with --cuda)
+  --required     Run all discovered src/**/*_test.v in parallel and fail-closed verify every critical required_tests[] entry exists
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
+  --cuda-proofs  Verify tests/cuda/**/test_*.cu manifest parity (zero orphans) and compile/run CUDA proof binaries
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
   --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120)
   --repo <path>  Repository root to verify (default: parent of scripts/)
@@ -66,6 +68,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --cuda)
             INCLUDE_CUDA=1
+            shift
+            ;;
+        --cuda-proofs)
+            CUDA_PROOFS=1
             shift
             ;;
         --build)
@@ -324,15 +330,88 @@ run_smart_build() {
     fi
 }
 
+check_cuda_proof_manifest() {
+    local root="$1"
+    local manifest="${root}/scripts/cuda_proof_manifest.txt"
+    if [[ ! -f "${manifest}" ]]; then
+        echo "FAIL [cuda-proofs] missing manifest: ${manifest}" >&2
+        return 1
+    fi
+    if [[ ! -d "${root}/tests/cuda" ]]; then
+        echo "FAIL [cuda-proofs] missing tests/cuda directory in ${root}" >&2
+        return 1
+    fi
+    local disk_list manifest_list orphans stale
+    disk_list="$(cd "${root}" && find tests/cuda -type f -name 'test_*.cu' | sort -u)"
+    manifest_list="$(grep -vE '^[[:space:]]*(#|$)' "${manifest}" | sort -u)"
+    orphans="$(comm -23 <(printf '%s\n' "${disk_list}") <(printf '%s\n' "${manifest_list}") | sed '/^$/d')"
+    stale="$(comm -13 <(printf '%s\n' "${disk_list}") <(printf '%s\n' "${manifest_list}") | sed '/^$/d')"
+    local failed=0
+    if [[ -n "${orphans}" ]]; then
+        echo "FAIL [cuda-proofs] orphaned tests/cuda/**/test_*.cu not listed in scripts/cuda_proof_manifest.txt:" >&2
+        printf '  %s\n' ${orphans} >&2
+        failed=1
+    fi
+    if [[ -n "${stale}" ]]; then
+        echo "FAIL [cuda-proofs] stale manifest entries missing on disk:" >&2
+        printf '  %s\n' ${stale} >&2
+        failed=1
+    fi
+    if [[ -f "${root}/Makefile" ]]; then
+        if ! grep -qE "find tests/cuda -name 'test_\*\.cu'" "${root}/Makefile"; then
+            local mk_miss="" entry
+            while IFS= read -r entry; do
+                [[ -n "${entry}" ]] || continue
+                if ! grep -qF "${entry}" "${root}/Makefile"; then
+                    mk_miss="${mk_miss} ${entry}"
+                fi
+            done <<< "${manifest_list}"
+            if [[ -n "${mk_miss}" ]]; then
+                echo "FAIL [cuda-proofs] Makefile missing CUDA proof entries:${mk_miss}" >&2
+                failed=1
+            fi
+        fi
+    fi
+    if [[ "${failed}" -ne 0 ]]; then
+        return 1
+    fi
+    local mcount
+    mcount="$(printf '%s\n' "${manifest_list}" | sed '/^$/d' | wc -l | tr -d ' ')"
+    echo "PASS [cuda-proofs] manifest parity verified (${mcount} CUDA proof files, 0 orphans)"
+    return 0
+}
+
+run_cuda_proofs() {
+    local root="$1" jobs="$2"
+    check_cuda_proof_manifest "${root}" || return 1
+    if [[ ! -f "${root}/Makefile" ]]; then
+        echo "FAIL [cuda-proofs] missing Makefile in ${root}" >&2
+        return 1
+    fi
+    local cuda_arch=""
+    cuda_arch="$(resolve_local_cuda_arch)"
+    if [[ "${cuda_arch}" == "MISSING_NVIDIA_SMI" ]]; then
+        echo "FAIL [cuda-proofs] /dev/nvidia0 present but nvidia-smi missing" >&2
+        return 1
+    fi
+    if [[ -z "${cuda_arch}" ]]; then
+        echo "FAIL [cuda-proofs] no local CUDA GPU detected for executing CUDA proof binaries" >&2
+        return 1
+    fi
+    echo "[cuda-proofs] Running make -j${jobs} test-cuda (arch=${cuda_arch})"
+    make -C "${root}" -j"${jobs}" test-cuda
+}
+
 run_verify() {
-    local root="$1" mode="$2" include_cuda="$3" do_build="$4" max_sec="$5"
+    local root="$1" mode="$2" include_cuda="$3" do_build="$4" max_sec="$5" do_cuda_proofs="${6:-0}"
     [[ -d "${root}" ]] || { echo "FATAL: repo root not found: ${root}" >&2; return 2; }
     local jobs
     jobs="$(nproc 2>/dev/null || echo 4)"
     if [[ "${jobs}" -lt 1 ]]; then jobs=1; fi
     pb_init "fast_verify" "${max_sec}"
     WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/fast_verify.XXXXXX")"
-    local t_total_start t_total_end total_ms build_ms=0 comp_ms=0 tests_ms=0 build_rc=0 comp_rc=0 tests_rc=0
+    local t_total_start t_total_end total_ms build_ms=0 comp_ms=0 tests_ms=0 cpu_tests_ms=0 gpu_tests_ms=0 cuda_proofs_ms=0
+    local build_rc=0 comp_rc=0 tests_rc=0 cuda_proofs_rc=0
     t_total_start="$(now_ms)"
     if [[ "${do_build}" -eq 1 ]]; then
         local t_b0 t_b1
@@ -372,10 +451,8 @@ run_verify() {
         is_real_repo=1
     fi
     t_tests0="$(now_ms)"
-    if [[ "${mode}" == "all" ]]; then
+    if [[ "${mode}" == "all" || "${mode}" == "required" ]]; then
         collect_all_tests "${root}" "${include_cuda}" >"${test_list_file}"
-    elif [[ "${mode}" == "required" ]]; then
-        : >"${test_list_file}"
     else
         local cc_rc=0
         set +e
@@ -493,7 +570,7 @@ run_verify() {
         fi
         if [[ "${tests_rc}" -eq 0 ]]; then
             local cpu_list_file="${WORK_TMP}/cpu_tests.list" gpu_list_file="${WORK_TMP}/gpu_tests.list"
-            local cpu_count=0 gpu_count=0 cpu_rc=0 gpu_rc=0 gpu_rc_file="${WORK_TMP}/gpu_tests.rc"
+            local cpu_count=0 gpu_count=0 cpu_rc=0 gpu_rc=0 gpu_rc_file="${WORK_TMP}/gpu_tests.rc" gpu_ms_file="${WORK_TMP}/gpu_tests.ms"
             : >"${cpu_list_file}"
             : >"${gpu_list_file}"
             while IFS= read -r tf_item; do
@@ -593,6 +670,7 @@ run_verify() {
             if [[ "${gpu_count}" -gt 0 ]]; then
                 (
                     set +e
+                    tg0="$(now_ms)"
                     tr '\n' '\0' < "${gpu_list_file}" | xargs -0 -r -P "${jobs}" -n 1 \
                         bash -c "${gpu_compile_cmd}" _ "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}/test_logs" "${local_cuda_dir}" "${gpu_bins_dir}"
                     comp_gpu_rc=$?
@@ -602,6 +680,8 @@ run_verify() {
                             bash -c "${gpu_run_cmd}" _ "${root}" "${WORK_TMP}/test_logs" "${local_cuda_dir}" "${gpu_bins_dir}"
                         run_gpu_rc=$?
                     fi
+                    tg1="$(now_ms)"
+                    echo "$((tg1 - tg0))" >"${gpu_ms_file}"
                     if [[ "${comp_gpu_rc}" -ne 0 || "${run_gpu_rc}" -ne 0 ]]; then
                         echo 1 >"${gpu_rc_file}"
                     else
@@ -611,16 +691,21 @@ run_verify() {
                 GPU_PID=$!
             fi
             if [[ "${cpu_count}" -gt 0 ]]; then
+                local tcpu0 tcpu1
+                tcpu0="$(now_ms)"
                 set +e
                 tr '\n' '\0' < "${cpu_list_file}" | xargs -0 -r -P "${jobs}" -n 1 \
                     bash -c "${cpu_worker_cmd}" _ "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}/test_logs"
                 cpu_rc=$?
                 set -e
+                tcpu1="$(now_ms)"
+                cpu_tests_ms=$((tcpu1 - tcpu0))
             fi
             if [[ -n "${GPU_PID}" ]]; then
                 wait "${GPU_PID}" || true
                 GPU_PID=""
                 gpu_rc="$(cat "${gpu_rc_file}" 2>/dev/null || echo 1)"
+                gpu_tests_ms="$(cat "${gpu_ms_file}" 2>/dev/null || echo 0)"
             fi
             if [[ "${cpu_rc}" -ne 0 || "${gpu_rc}" -ne 0 ]]; then
                 tests_rc=1
@@ -631,6 +716,19 @@ run_verify() {
     fi
     t_tests1="$(now_ms)"
     tests_ms=$((t_tests1 - t_tests0))
+    if [[ "${do_cuda_proofs}" -eq 1 ]]; then
+        local tcp0 tcp1
+        tcp0="$(now_ms)"
+        set +e
+        run_cuda_proofs "${root}" "${jobs}"
+        cuda_proofs_rc=$?
+        set -e
+        tcp1="$(now_ms)"
+        cuda_proofs_ms=$((tcp1 - tcp0))
+        pb_record_stage_ms "cuda_proofs" "${cuda_proofs_ms}" "$([[ "${cuda_proofs_rc}" -eq 0 ]] && echo ok || echo fail)"
+    else
+        pb_mark_skipped "cuda_proofs"
+    fi
     local line_cov_rc=0 line_cov_ms=0 line_cov_ran=0 line_cov_script="${root}/scripts/check_line_coverage.sh"
     if [[ -f "${line_cov_script}" ]] && command -v gcc >/dev/null 2>&1 && command -v gcov >/dev/null 2>&1; then
         local t_lc0 t_lc1
@@ -676,6 +774,11 @@ run_verify() {
     fi
     printf "  %-16s %8ss  (rc=%d)\n" "compliance_sec" "$(fmt_sec "${comp_ms}")" "${comp_rc}"
     printf "  %-16s %8ss  (rc=%d, files=%d)\n" "tests_sec" "$(fmt_sec "${tests_ms}")" "${tests_rc}" "${test_count}"
+    printf "  %-16s %8ss\n" "cpu_tests_sec" "$(fmt_sec "${cpu_tests_ms}")"
+    printf "  %-16s %8ss\n" "gpu_tests_sec" "$(fmt_sec "${gpu_tests_ms}")"
+    if [[ "${do_cuda_proofs}" -eq 1 ]]; then
+        printf "  %-16s %8ss  (rc=%d)\n" "cuda_proofs_sec" "$(fmt_sec "${cuda_proofs_ms}")" "${cuda_proofs_rc}"
+    fi
     if [[ "${line_cov_ran}" -eq 1 ]]; then
         printf "  %-16s %8ss  (rc=%d)\n" "line_cov_sec" "$(fmt_sec "${line_cov_ms}")" "${line_cov_rc}"
     fi
@@ -698,6 +801,11 @@ run_verify() {
         overall_rc=1
         reason="${reason} tests_rc=${tests_rc}"
         pb_set_defect_origin "tests"
+    fi
+    if [[ "${cuda_proofs_rc}" -ne 0 ]]; then
+        overall_rc=1
+        reason="${reason} cuda_proofs_rc=${cuda_proofs_rc}"
+        pb_set_defect_origin "cuda_proofs"
     fi
     if [[ "${line_cov_rc}" -ne 0 ]]; then
         overall_rc=1
@@ -851,7 +959,7 @@ run_self_test() {
         fi
     done
     echo "SELF-TEST PASS [positive-required]: all 16 required tests ran in parallel (--changed and --all --repo)"
-    printf 'fn test_should_not_run() {\n    assert false\n}\n' > "${req_dir}/src/unrelated_noise_test.v"
+    printf 'fn test_unlisted_discovered() {\n    assert 3 + 3 == 6\n}\n' > "${req_dir}/src/unlisted_discovered_test.v"
     local req_only_out=""
     if ! req_only_out="$(PATH="${mock_nogpu}:${PATH}" bash "${self_bin}" --required --repo "${req_dir}" --max-sec 60 2>&1)"; then
         echo "SELF-TEST FAIL: --required --repo fixture failed:" >&2
@@ -875,7 +983,10 @@ run_self_test() {
         "PASS \[test\] src/server/image_prompt_assist_test.v" \
         "PASS \[test\] src/server/image_prompt_assist_wire_contract_test.v" \
         "PASS \[test\] src/server/image_routes_test.v" \
-        "files=16" \
+        "PASS \[test\] src/unlisted_discovered_test.v" \
+        "files=17" \
+        "cpu_tests_sec" \
+        "gpu_tests_sec" \
         "VERDICT: GREEN"; do
         if ! grep -qE "${tok}" <<< "${req_only_out}"; then
             echo "SELF-TEST FAIL: --required fixture missing token '${tok}'" >&2
@@ -883,12 +994,41 @@ run_self_test() {
             return 1
         fi
     done
-    if grep -q "unrelated_noise_test.v" <<< "${req_only_out}"; then
-        echo "SELF-TEST FAIL: --required fixture ran unrelated_noise_test.v" >&2
-        echo "${req_only_out}" >&2
+    echo "SELF-TEST PASS [required-discovers-all]: --required executed all 16 required + unlisted src/unlisted_discovered_test.v"
+    printf 'fn test_unlisted_should_fail() {\n    assert false\n}\n' > "${req_dir}/src/unlisted_failing_test.v"
+    local req_sab_out="" req_sab_rc=0
+    set +e
+    req_sab_out="$(PATH="${mock_nogpu}:${PATH}" bash "${self_bin}" --required --repo "${req_dir}" --max-sec 60 2>&1)"
+    req_sab_rc=$?
+    set -e
+    rm -f "${req_dir}/src/unlisted_failing_test.v"
+    if [[ "${req_sab_rc}" -eq 0 ]] || ! grep -q "unlisted_failing_test.v" <<< "${req_sab_out}"; then
+        echo "SELF-TEST FAIL: --required did not execute failing unlisted test (rc=${req_sab_rc})" >&2
+        echo "${req_sab_out}" >&2
         return 1
     fi
-    echo "SELF-TEST PASS [required-only]: --required ran only the 16 required tests (ignored failing unrelated_noise_test.v)"
+    echo "SELF-TEST PASS [sabotage-required-unlisted]: failing unlisted test triggered RED under --required (rc=${req_sab_rc})"
+    mkdir -p "${req_dir}/tests/cuda/ops"
+    printf '// mock cuda proof\n' > "${req_dir}/tests/cuda/ops/test_mock_proof.cu"
+    printf 'tests/cuda/ops/test_mock_proof.cu\n' > "${req_dir}/scripts/cuda_proof_manifest.txt"
+    printf "all:\n\tCUDA_TEST_SRCS := \$(sort \$(shell find tests/cuda -name 'test_*.cu'))\n" > "${req_dir}/Makefile"
+    if ! check_cuda_proof_manifest "${req_dir}" >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: cuda proof manifest positive check failed" >&2
+        return 1
+    fi
+    printf '// orphan cuda proof\n' > "${req_dir}/tests/cuda/ops/test_orphan_proof.cu"
+    local sab_cp_out="" sab_cp_rc=0
+    set +e
+    sab_cp_out="$(check_cuda_proof_manifest "${req_dir}" 2>&1)"
+    sab_cp_rc=$?
+    set -e
+    rm -f "${req_dir}/tests/cuda/ops/test_orphan_proof.cu"
+    if [[ "${sab_cp_rc}" -eq 0 ]] || ! grep -q "orphaned" <<< "${sab_cp_out}"; then
+        echo "SELF-TEST FAIL: cuda proof manifest orphan did not trigger RED (rc=${sab_cp_rc})" >&2
+        echo "${sab_cp_out}" >&2
+        return 1
+    fi
+    echo "SELF-TEST PASS [cuda-proof-manifest]: positive parity GREEN + orphan test_*.cu RED"
     local sab3_dir="${base_tmp}/sab_missing_cuda_lib" sab3_out="" sab3_rc=0
     init_fixture "${sab3_dir}"
     mkdir -p "${sab3_dir}/src/diffusion"
@@ -958,11 +1098,11 @@ EOF
     echo "SELF-TEST PASS [verify-receipt]: hash-bound receipt written on GREEN and invalidated by 1-byte edit"
     rm -rf "${base_tmp}"
     WORK_TMP=""
-    echo "SELF-TEST VERDICT: GREEN (positive + required-16 + required-only + cuda-mock + verify-receipt + 3 sabotages passed)"
+    echo "SELF-TEST VERDICT: GREEN (positive + required-discovers-all + cuda-proof-manifest + cuda-mock + verify-receipt + 4 sabotages passed)"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then
     run_self_test
     exit $?
 fi
-run_verify "${REPO_ROOT}" "${MODE}" "${INCLUDE_CUDA}" "${DO_BUILD}" "${MAX_SEC}"
+run_verify "${REPO_ROOT}" "${MODE}" "${INCLUDE_CUDA}" "${DO_BUILD}" "${MAX_SEC}" "${CUDA_PROOFS}"

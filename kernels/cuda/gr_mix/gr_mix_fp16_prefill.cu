@@ -173,10 +173,20 @@ struct GrFp8WeightEntry {
     size_t elems = 0;
 };
 
+static constexpr size_t kGrLtWsBytes = 32ULL * 1024ULL * 1024ULL;
+
+static uint8_t* gr_ensure_lt_ws_locked(cudaStream_t stream, size_t& out_bytes) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    uint8_t* p = es_internal::es_get_stream_buf_slot<uint8_t>(
+        s_slots, s_retired, s_mu, nullptr, 0u, kGrLtWsBytes, false, stream);
+    out_bytes = p ? kGrLtWsBytes : 0u;
+    return p;
+}
+
 struct GrLtState {
     cublasLtHandle_t handles[16] = {};
-    void* ws_ptrs[16] = {};
-    size_t ws_caps[16] = {};
     float* act_scales[16] = {};  // [0]=amax_norm, [1]=scale_norm, [2]=amax_t, [3]=scale_t, [4..5]=norm work/cnt, [6..7]=t work/cnt
     std::unordered_map<GrLtShapeKey, cublasLtMatmulAlgo_t, GrLtShapeHash> algos;
     std::unordered_map<GrLtPlanKey, GrLtPlan, GrLtPlanHash> plans;
@@ -201,11 +211,8 @@ static float* gr_ensure_act_scales_locked(GrLtState& lts, int dev, cudaStream_t 
             }
         }
     }
-    if (!lts.ws_ptrs[dev] && !gr_stream_is_capturing(stream)) {
-        size_t want = 32ULL * 1024ULL * 1024ULL;
-        void* p = nullptr;
-        if (cudaMalloc(&p, want) == cudaSuccess) { lts.ws_ptrs[dev] = p; lts.ws_caps[dev] = want; }
-    }
+    size_t ws_bytes = 0;
+    (void)gr_ensure_lt_ws_locked(stream, ws_bytes);
     return lts.act_scales[dev];
 }
 
@@ -295,14 +302,9 @@ static bool gr_run_fp8_matmul_locked(
     if (!lts.handles[dev]) {
         if (gr_stream_is_capturing(stream) || api.create(&lts.handles[dev]) != CUBLAS_STATUS_SUCCESS) return false;
     }
-    if (!lts.ws_ptrs[dev] && !gr_stream_is_capturing(stream)) {
-        size_t want = 32ULL * 1024ULL * 1024ULL;
-        void* p = nullptr;
-        if (cudaMalloc(&p, want) == cudaSuccess) { lts.ws_ptrs[dev] = p; lts.ws_caps[dev] = want; }
-    }
     cublasLtHandle_t lt_h = lts.handles[dev];
-    void* ws_ptr = lts.ws_ptrs[dev];
-    size_t ws_bytes = lts.ws_caps[dev];
+    size_t ws_bytes = 0;
+    void* ws_ptr = gr_ensure_lt_ws_locked(stream, ws_bytes);
 
     GrLtPlanKey pkey{dev, m_rows, n_dim, k_dim};
     auto pit = lts.plans.find(pkey);

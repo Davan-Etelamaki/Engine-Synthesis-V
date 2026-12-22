@@ -1,6 +1,8 @@
 // Tensor-core fused and split-K=4/5 MoE router top-k kernels.
 
 #include "moe_route_internal.cuh"
+#include "common/es_stream_scratch.cuh"
+#include <mutex>
 
 using namespace es_internal_moe_route;
 
@@ -8,7 +10,14 @@ namespace {
 
 __device__ alignas(256) float g_tf_route_logits[8 * kTfRouteStride];
 __device__ alignas(256) float g_tf_route_partials[5 * 8 * kTfRouteStride];
-__device__ unsigned int g_tf_route_done[1];
+
+static unsigned int* tf_route_get_done_stream(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<unsigned int>(
+        s_slots, s_ret, s_mu, nullptr, 0u, 1u, true, stream);
+}
 
 // Lane 56B: Single-kernel fused FP16 Tensor Core router + 1-warp-per-row parallel TopK (sm_90+ / sm_120a).
 // Geometry: MT=8, EB=8, grid=(1, ceil((num_experts + has_shared) / 8), 1), block=256 (8 warps).
@@ -93,6 +102,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_fused_kernel(
     int32_t* __restrict__ out_expert_ids,
     float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate,
+    unsigned int* __restrict__ done_counter,
     int32_t rows,
     int32_t hidden_dim,
     int32_t num_experts,
@@ -262,13 +272,13 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_fused_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         unsigned int prev;
         asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;\n"
-                     : "=r"(prev) : "l"(&g_tf_route_done[0]), "r"(1u) : "memory");
+                     : "=r"(prev) : "l"(&done_counter[0]), "r"(1u) : "memory");
 #else
         __threadfence();
-        unsigned int prev = atomicAdd(&g_tf_route_done[0], 1u);
+        unsigned int prev = atomicAdd(&done_counter[0], 1u);
 #endif
         bool is_last = (prev + 1u == gridDim.y);
-        if (is_last) atomicExch(&g_tf_route_done[0], 0u);
+        if (is_last) atomicExch(&done_counter[0], 0u);
         sh_last = is_last ? 1u : 0u;
     }
     __syncthreads();
@@ -521,6 +531,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
     int32_t* __restrict__ out_expert_ids,
     float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate,
+    unsigned int* __restrict__ done_counter,
     int32_t rows,
     int32_t hidden_dim,
     int32_t num_experts,
@@ -636,10 +647,10 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         unsigned int prev;
         asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;\n"
-                     : "=r"(prev) : "l"(&g_tf_route_done[0]), "r"(1u) : "memory");
+                     : "=r"(prev) : "l"(&done_counter[0]), "r"(1u) : "memory");
 #else
         __threadfence();
-        unsigned int prev = atomicAdd(&g_tf_route_done[0], 1u);
+        unsigned int prev = atomicAdd(&done_counter[0], 1u);
 #endif
         sh_last = (prev + 1u == gridDim.x * gridDim.y) ? 1u : 0u;
     }
@@ -1234,7 +1245,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
 
     __syncthreads();
     if (tid == 0) {
-        atomicExch(&g_tf_route_done[0], 0u);
+        atomicExch(&done_counter[0], 0u);
     }
     es_internal::es_pdl_trigger_block();
 }
@@ -1252,12 +1263,14 @@ es_status_t launch_moe_route_tf_v2_splitk(
 {
     const int32_t total_e = num_experts + hs;
     const bool has_prune = (conf_prune_thresh > 0.0f && conf_prune_thresh < 1.0f && top_k > 2);
+    unsigned int* d_done = tf_route_get_done_stream(cu_stream);
+    if (!d_done) return ES_ERR_CUDA;
     const unsigned int split_k = (hidden_dim == 2048) ? 4u : 5u;
     dim3 grid_sk(split_k, (unsigned int)((total_e + 7) / 8), 1u);
     auto launch_sk_fused = [&](auto kfn) {
         return es_internal::launch_kernel_pdl(kfn, grid_sk, dim3(256u, 1u, 1u), 0, cu_stream,
             (const half*)hidden_f16, (const half*)gate_w_f16, sg_w,
-            out_expert_ids, out_weights, out_shared_gate,
+            out_expert_ids, out_weights, out_shared_gate, d_done,
             rows, hidden_dim, num_experts, top_k, out_stride,
             append_shared, hs, conf_prune_thresh, lda_enabled);
     };
@@ -1287,11 +1300,13 @@ es_status_t launch_moe_route_tf_v2_fused(
 {
     const int32_t total_e = num_experts + hs;
     const bool has_prune = (conf_prune_thresh > 0.0f && conf_prune_thresh < 1.0f && top_k > 2);
+    unsigned int* d_done = tf_route_get_done_stream(cu_stream);
+    if (!d_done) return ES_ERR_CUDA;
     dim3 grid(1u, (unsigned int)((total_e + 7) / 8), 1u);
     auto launch_tf_v2 = [&](auto kfn) {
         return es_internal::launch_kernel_pdl(kfn, grid, dim3(256u, 1u, 1u), 0, cu_stream,
             (const half*)hidden_f16, (const half*)gate_w_f16, sg_w,
-            out_expert_ids, out_weights, out_shared_gate,
+            out_expert_ids, out_weights, out_shared_gate, d_done,
             rows, hidden_dim, num_experts, top_k, out_stride,
             append_shared, hs, conf_prune_thresh, lda_enabled);
     };

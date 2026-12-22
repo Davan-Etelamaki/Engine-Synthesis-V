@@ -4,17 +4,24 @@ using namespace gr_bf_internal;
 
 namespace {
 
-__device__ CntLine g_bf_cnt[8];
-__device__ alignas(16) half g_bf_norm_s_f16[BF_MAX_ROWS * BF_K_DIM];
-__device__ alignas(16) int8_t g_bf_norm_s_i8[BF_MAX_ROWS * BF_K_DIM];
-__device__ alignas(16) half g_bf_norm_s_sc[BF_MAX_ROWS * BF_NUM_GROUPS];
-__device__ alignas(16) float g_bf_down_partials[BF_MAX_ROWS * 16 * BF_TOTAL_M];
-__device__ alignas(128) int8_t g_bf_t_i8[BF_MAX_ROWS][BF_LR];
-__device__ alignas(128) float g_bf_t_sc[BF_MAX_ROWS];
-__device__ alignas(128) int32_t g_bf_t_sum[BF_MAX_ROWS];
-__device__ alignas(16) half g_bf_norm_s_sc_h[BF_MAX_ROWS * BF_DOWN_PARTIALS_PER_ROW];
-__device__ alignas(16) int32_t g_bf_norm_s_xsum[BF_MAX_ROWS * BF_DOWN_PARTIALS_PER_ROW];
-__device__ alignas(16) float g_bf_inj_partials[BF_MAX_ROWS * BF_HC * BF_HC];
+struct BfReg480Scratch {
+    CntLine cnt[8];
+    alignas(16) half norm_s_f16[BF_MAX_ROWS * BF_K_DIM];
+    alignas(16) int8_t norm_s_i8[BF_MAX_ROWS * BF_K_DIM];
+    alignas(16) half norm_s_sc[BF_MAX_ROWS * BF_NUM_GROUPS];
+    alignas(16) float down_partials[BF_MAX_ROWS * 16 * BF_TOTAL_M];
+    alignas(128) int8_t t_i8[BF_MAX_ROWS][BF_LR];
+    alignas(128) float t_sc[BF_MAX_ROWS];
+    alignas(16) float inj_partials[BF_MAX_ROWS * BF_HC * BF_HC];
+};
+
+static BfReg480Scratch* get_bf_reg480_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<BfReg480Scratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+}
 
 
 union Reg480SharedMem {
@@ -52,8 +59,17 @@ __global__ __launch_bounds__(256, 3) void gr_readout_reg480_int8_kernel(
     float* __restrict__ t_out,
     half* __restrict__ mixed_f16,
     int32_t rows,
-    int32_t do_post)
+    int32_t do_post,
+    BfReg480Scratch* __restrict__ scratch)
 {
+    CntLine* g_bf_cnt = scratch->cnt;
+    half* g_bf_norm_s_f16 = scratch->norm_s_f16;
+    int8_t* g_bf_norm_s_i8 = scratch->norm_s_i8;
+    half* g_bf_norm_s_sc = scratch->norm_s_sc;
+    float* g_bf_down_partials = scratch->down_partials;
+    int8_t (*g_bf_t_i8)[BF_LR] = scratch->t_i8;
+    float* g_bf_t_sc = scratch->t_sc;
+    float* g_bf_inj_partials = scratch->inj_partials;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Reg480SharedMem& sh = *reinterpret_cast<Reg480SharedMem*>(smem_raw);
 
@@ -581,12 +597,14 @@ cudaError_t launch_bf_reg480_int8(
     float rms_eps, float* post_out, float* dots_f32, half* mixed_f16,
     int32_t rows, int32_t do_post, cudaStream_t cu_stream)
 {
+    BfReg480Scratch* scratch = get_bf_reg480_scratch(cu_stream);
+    if (!scratch) return cudaErrorMemoryAllocation;
     return launch_kernel_pdl(
         gr_readout_reg480_int8_kernel,
         dim3(480u), dim3(256u), BF_REG480_SMEM_BYTES, cu_stream,
         streams_f32, sublayer_out_f16, prev_post_f32, next_hc_norm_w,
         down_i8, down_sc, up_i8, up_sc, inject_f16,
-        rms_eps, post_out, dots_f32, mixed_f16, rows, do_post);
+        rms_eps, post_out, dots_f32, mixed_f16, rows, do_post, scratch);
 }
 
 }  // namespace gr_bf_internal

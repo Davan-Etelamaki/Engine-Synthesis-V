@@ -769,34 +769,7 @@ fn qp_apply_guidance_gpu(plan WorkflowPlan, d_cond_vel voidptr, d_uncond_vel voi
 			if use_clamp {
 				mut clamped := apply_guidance_percentile_clamp_f64(uncond64, c64, f64(eff_guidance),
 					plan.guidance_clamp)!
-				if plan.rescale_phi > 0.0 && clamped.len > 0 {
-					mut c_mean := 0.0
-					mut g_mean := 0.0
-					for i := 0; i < clamped.len; i++ {
-						c_mean += c64[i]
-						g_mean += clamped[i]
-					}
-					inv_n := 1.0 / f64(clamped.len)
-					c_mean *= inv_n
-					g_mean *= inv_n
-					mut c_var := 0.0
-					mut g_var := 0.0
-					for i := 0; i < clamped.len; i++ {
-						dc := c64[i] - c_mean
-						dg := clamped[i] - g_mean
-						c_var += dc * dc
-						g_var += dg * dg
-					}
-					g_std := math.sqrt(g_var * inv_n)
-					c_std := math.sqrt(c_var * inv_n)
-					if g_std > 1e-12 {
-						phi := f64(plan.rescale_phi)
-						factor := phi * (c_std / g_std) + (1.0 - phi)
-						for i := 0; i < clamped.len; i++ {
-							clamped[i] = g_mean + (clamped[i] - g_mean) * factor
-						}
-					}
-				}
+				apply_cfg_rescale_f64(mut clamped, c64, f64(plan.rescale_phi))
 				clamped
 			} else if use_cfg {
 				cfg_combine_f64(uncond64, c64, f64(eff_guidance), f64(plan.rescale_phi))!

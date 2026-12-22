@@ -67,10 +67,6 @@ static MoeRuntimeWorkspace& get_moe_ws_impl() {
     return g_moe_ws_arr[dev];
 }
 
-__device__ float g_moe_splitk_partials[MOE_SPLITK_PARTIALS_CAP];
-__device__ float g_moe_decode_out_f32[MOE_DECODE_OUT_F32_CAP];
-__device__ int g_moe_down_done[32 * MOE_DECODE_DONE_CHUNKS];
-
 
 __global__ __launch_bounds__(128)
 void moe_svh_scatter_add_padded_f16_kernel(
@@ -805,21 +801,12 @@ bool get_moe_static_bufs_stream(MoeStaticBufs* out, cudaStream_t stream) {
     static es_internal::EsRetiredBuf* s_ret_p[es_internal::kEsMaxDevices] = {};
     static es_internal::EsRetiredBuf* s_ret_o[es_internal::kEsMaxDevices] = {};
     static es_internal::EsRetiredBuf* s_ret_d[es_internal::kEsMaxDevices] = {};
-    void* sym_p = nullptr;
-    void* sym_o = nullptr;
-    void* sym_d = nullptr;
-    if (cudaGetSymbolAddress(&sym_p, g_moe_splitk_partials) != cudaSuccess ||
-        cudaGetSymbolAddress(&sym_o, g_moe_decode_out_f32) != cudaSuccess ||
-        cudaGetSymbolAddress(&sym_d, g_moe_down_done) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
     float* p = es_internal::es_get_stream_buf_slot<float>(
-        s_slots_p, s_ret_p, s_mu_p, sym_p, MOE_SPLITK_PARTIALS_CAP, MOE_SPLITK_PARTIALS_CAP, false, stream);
+        s_slots_p, s_ret_p, s_mu_p, nullptr, 0u, MOE_SPLITK_PARTIALS_CAP, false, stream);
     float* o = es_internal::es_get_stream_buf_slot<float>(
-        s_slots_o, s_ret_o, s_mu_o, sym_o, MOE_DECODE_OUT_F32_CAP, MOE_DECODE_OUT_F32_CAP, false, stream);
+        s_slots_o, s_ret_o, s_mu_o, nullptr, 0u, MOE_DECODE_OUT_F32_CAP, true, stream);
     int* d = es_internal::es_get_stream_buf_slot<int>(
-        s_slots_d, s_ret_d, s_mu_d, sym_d, (size_t)(32 * MOE_DECODE_DONE_CHUNKS), (size_t)(32 * MOE_DECODE_DONE_CHUNKS), true, stream);
+        s_slots_d, s_ret_d, s_mu_d, nullptr, 0u, (size_t)(32 * MOE_DECODE_DONE_CHUNKS), true, stream);
     if (!p || !o || !d) return false;
     out->splitk_partials = p;
     out->decode_out_f32 = o;

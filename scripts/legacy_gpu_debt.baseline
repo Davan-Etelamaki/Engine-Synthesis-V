@@ -1,44 +1,5 @@
 # Shrink-only baseline for pre-existing legacy GPU contract debt outside nemochonk/ and gemv/.
 # Entries MUST NOT be added under kernels/cuda/nemochonk/, kernels/cuda/gemv/, or src/model/nemochonk*.v.
-# Gate 17 (38): legacy un-keyed mutable __device__ globals / per-device-only ws_ptrs[16]
-gate17:kernels/cuda/gdn/gdn_v2_deltalog.cu:g_deltalog_chain_parent
-gate17:kernels/cuda/gdn/gdn_v2_deltalog.cu:g_deltalog_qk_done
-gate17:kernels/cuda/gdn/gdn_v2_deltalog.cu:g_deltalog_vhead_done
-gate17:kernels/cuda/gdn/gdn_v2_fp8s_state.cu:g_gdn_i8_qk_done
-gate17:kernels/cuda/gdn/gdn_v2_fp8s_state.cu:g_gdn_i8_vhead_done
-gate17:kernels/cuda/gdn/gdn_v2_int8_state.cu:g_gdn_i8_qk_done
-gate17:kernels/cuda/gdn/gdn_v2_int8_state.cu:g_gdn_i8_vhead_done
-gate17:kernels/cuda/gdn/gdn_v2_int8_state_v32.cu:g_gdn_i8_qk_done
-gate17:kernels/cuda/gdn/gdn_v2_int8_state_v32.cu:g_gdn_i8_v32_done
-gate17:kernels/cuda/gdn/gdn_v2_int8_state_v32.cu:g_gdn_i8_v32_half
-gate17:kernels/cuda/gdn/gdn_v2_int8_state_v32.cu:g_gdn_i8_vhead_done
-gate17:kernels/cuda/gdn/gdn_v2_prefill_kh_direct.cu:g_gdn_kh_qk_done
-gate17:kernels/cuda/gr_mix/gr_mix_batch_fast.cu:g_bf_cnt
-gate17:kernels/cuda/gr_mix/gr_mix_batch_fast_int4.cu:g_bf_cnt
-gate17:kernels/cuda/gr_mix/gr_mix_batch_fast_reg480.cu:g_bf_cnt
-gate17:kernels/cuda/gr_mix/gr_mix_fp16_prefill.cu:ws_ptrs
-gate17:kernels/cuda/gr_mix/gr_mix_runtime.cu:g_gr_splitk_done
-gate17:kernels/cuda/gr_mix/ple_inject.cu:g_ple_slot0
-gate17:kernels/cuda/gr_mix/ple_inject.cu:g_ple_slot_mode
-gate17:kernels/cuda/kv/flash_attn_prefill.cu:g_fa2_block_scores_u32
-gate17:kernels/cuda/kv/photon_page_select.cu:g_photon_cand_pages
-gate17:kernels/cuda/kv/photon_page_select.cu:g_photon_cand_scores
-gate17:kernels/cuda/kv/qsa_topk.cu:g_qsa_cand_pages
-gate17:kernels/cuda/kv/qsa_topk.cu:g_qsa_cand_scores
-gate17:kernels/cuda/kv/sealkv_decode.cu:g_splitkv_l
-gate17:kernels/cuda/kv/sealkv_decode.cu:g_splitkv_m
-gate17:kernels/cuda/moe/moe_exl3_gu_decode.cu:g_moe_gu_splitk_done
-gate17:kernels/cuda/moe/moe_route_splitk_fused.cu:g_moe_router_done
-gate17:kernels/cuda/moe/moe_route_tf_v2.cu:g_tf_route_done
-gate17:kernels/cuda/moe/moe_route_topk.cu:g_moe_shared_gate_scratch
-gate17:kernels/cuda/moe/moe_runtime.cu:g_moe_decode_out_f32
-gate17:kernels/cuda/moe/moe_runtime.cu:g_moe_down_done
-gate17:kernels/cuda/moe/moe_runtime.cu:g_moe_splitk_partials
-gate17:kernels/cuda/ops/argmax_f16.cu:g_argmax_f16_idx
-gate17:kernels/cuda/ops/argmax_f16.cu:g_argmax_f16_val
-gate17:kernels/cuda/ops/sample_spec_gumbel.cu:g_lev_part_idx
-gate17:kernels/cuda/ops/sample_spec_gumbel.cu:g_lev_part_max
-gate17:kernels/cuda/ops/sample_spec_gumbel.cu:g_lev_part_sum
 # Gate 21 (24): legacy non-nemochonk V cuda.free_device() without graph invalidation
 gate21:src/model/dflash_drafter.v:ensure_runtime_buffers
 gate21:src/model/dflash_drafter.v:free_runtime_buffers

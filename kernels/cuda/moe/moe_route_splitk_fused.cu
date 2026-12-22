@@ -1,13 +1,22 @@
 // Split-K GEMV + warp top-k select and fused GEMV/top-k MoE router kernels.
 
 #include "moe_route_internal.cuh"
+#include "common/es_stream_scratch.cuh"
+#include <mutex>
 
 using namespace es_internal_moe_route;
 
 namespace {
 
 __device__ alignas(16) float g_moe_router_partials[kRouterMaxFusedRows * kRouterSplitK * kRouterPartialStride];
-__device__ unsigned int g_moe_router_done[1];
+
+static unsigned int* moe_router_get_done_stream(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<unsigned int>(
+        s_slots, s_ret, s_mu, nullptr, 0u, 1u, true, stream);
+}
 
 // Zero-atomic router GEMV for decode rows = 1..16 with weight reuse across all rows
 // in a single __ldcs pass and __hfma2 inner-loop math, PDL-chained to warp top-k.
@@ -472,6 +481,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
     int32_t* __restrict__ out_expert_ids,
     float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate,
+    unsigned int* __restrict__ done_counter,
     int32_t rows,
     int32_t hidden_dim,
     int32_t num_experts,
@@ -635,13 +645,13 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         unsigned int prev;
         asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;\n"
-                     : "=r"(prev) : "l"(&g_moe_router_done[0]), "r"(1u) : "memory");
+                     : "=r"(prev) : "l"(&done_counter[0]), "r"(1u) : "memory");
 #else
         __threadfence();
-        unsigned int prev = atomicAdd(&g_moe_router_done[0], 1u);
+        unsigned int prev = atomicAdd(&done_counter[0], 1u);
 #endif
         bool is_last = (prev + 1u == gridDim.x);
-        if (is_last) atomicExch(&g_moe_router_done[0], 0u);
+        if (is_last) atomicExch(&done_counter[0], 0u);
         sh_is_last = is_last ? 1 : 0;
     }
     __syncthreads();
@@ -896,11 +906,13 @@ es_status_t launch_moe_route_splitk_or_fused(
 {
     int32_t total_warps = num_experts + hs;
     if (rows < 4) {
+        unsigned int* d_done = moe_router_get_done_stream(cu_stream);
+        if (!d_done) return ES_ERR_CUDA;
         dim3 grid((unsigned int)((total_warps + 1) / 2), 1u, 1u);
         auto launch_fused = [&](auto kfn) {
             return es_internal::launch_kernel_pdl(kfn, grid, dim3(64u, 1u, 1u), 0, cu_stream,
                 (const half*)hidden_f16, (const half*)gate_w_f16, sg_w,
-                out_expert_ids, out_weights, out_shared_gate,
+                out_expert_ids, out_weights, out_shared_gate, d_done,
                 rows, hidden_dim, num_experts, top_k, out_stride,
                 append_shared, hs, norm_topk_prob, conf_prune_thresh, lda_enabled);
         };

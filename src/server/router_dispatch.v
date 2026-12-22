@@ -695,44 +695,78 @@ fn (mut h Handler) handle_route(req http.Request, path string, query map[string]
 					return
 				}
 				prev_cfg := cs_ref.snapshot()
+				mut cand_cfg := prev_cfg
+				cand_cfg.graph_buckets = prev_cfg.graph_buckets.clone()
 				mut eff_batch := req_batch
 				if has_reserve {
-					_ = cs_ref.set_vram_reserve_gib(req_reserve) or {
+					cand_cfg.vram_reserve_gib = req_reserve
+					config.validate_config(cand_cfg) or {
 						unsafe {
 							*resp_ptr = knob_err_resp('${err}')
 						}
 						return
 					}
 					if eff_batch <= 0 && mdl_ref != unsafe { nil } {
-						cur_snap := cs_ref.snapshot()
 						kv_for_calc := if req_total_kv > 0 {
 							req_total_kv
 						} else {
-							config.total_context_tokens(cur_snap)
+							config.total_context_tokens(cand_cfg)
 						}
 						eff_batch = mdl_ref.dynamic_slots_for_reserve(req_reserve, kv_for_calc)
 					}
 				}
-				next_cfg := cs_ref.reallocate_capacity(eff_batch, req_seq, req_total_kv) or {
-					cs_ref.restore_snapshot(prev_cfg)
+				if eff_batch > 0 {
+					cand_cfg.max_batch_size = eff_batch
+					cand_cfg.contexts = eff_batch
+				}
+				if req_seq > 0 {
+					cand_cfg.max_seq_len = req_seq
+				}
+				if req_total_kv >= 0 {
+					cand_cfg.total_kv_tokens = req_total_kv
+				}
+				config.validate_config(cand_cfg) or {
 					unsafe {
 						*resp_ptr = knob_err_resp('${err}')
 					}
 					return
 				}
+				// Transactional commit: perform GPU reallocation BEFORE mutating
+				// live ConfigStore, page table, or radix cache so concurrent readers
+				// never observe a torn/uncommitted configuration and failures leave
+				// ConfigStore / scheduler / arena completely unchanged.
 				mut reallocated_gpu := false
 				if mdl_ref != unsafe { nil } {
-					cuda.stream_synchronize(mdl_ref.streams.compute)
-					mdl_ref.reallocate_kv_gdn_arenas(next_cfg.max_batch_size, next_cfg.max_seq_len,
-						next_cfg.total_kv_tokens) or {
-						cs_ref.restore_snapshot(prev_cfg)
+					rc_sync := cuda.stream_synchronize(mdl_ref.streams.compute)
+					if rc_sync != 0 {
+						unsafe {
+							*resp_ptr = err_resp(.internal_server_error, 'GPU stream synchronize failed before reallocation (rc=${rc_sync})', 'reallocate_failed')
+						}
+						return
+					}
+					mdl_ref.reallocate_kv_gdn_arenas(cand_cfg.max_batch_size, cand_cfg.max_seq_len,
+						cand_cfg.total_kv_tokens) or {
 						unsafe {
 							*resp_ptr = err_resp(.internal_server_error, 'GPU arena reallocation failed: ${err}', 'reallocate_failed')
 						}
 						return
 					}
-					mdl_ref.cfg = next_cfg
 					reallocated_gpu = true
+				}
+				cand_cfg.epoch = prev_cfg.epoch + 1
+				mut next_cfg := cand_cfg
+				if has_reserve && eff_batch <= 0 && req_seq <= 0 && req_total_kv < 0 {
+					next_cfg = cs_ref.set_vram_reserve_gib(req_reserve) or {
+						unsafe {
+							*resp_ptr = knob_err_resp('${err}')
+						}
+						return
+					}
+				} else {
+					cs_ref.restore_snapshot(cand_cfg)
+				}
+				if mdl_ref != unsafe { nil } {
+					mdl_ref.cfg = next_cfg
 				}
 				eff_kv := config.total_context_tokens(next_cfg)
 				if pt_ref != unsafe { nil } {

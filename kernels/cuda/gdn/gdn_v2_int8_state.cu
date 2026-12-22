@@ -1,13 +1,25 @@
 #include <type_traits>
+#include <mutex>
 #include "gdn_v2_int8_state_common.cuh"
+#include "common/es_stream_scratch.cuh"
 
 using namespace gdn_i8_internal;
 
 namespace {
 
-__device__ int g_gdn_i8_qk_done[GDN_I8_QK_DONE_CAP];
-__device__ int32_t g_gdn_i8_vhead_done[GDN_I8_VHEAD_DONE_CAP];
-__device__ alignas(16) half g_gdn_i8_y_scratch[GDN_I8_VHEAD_DONE_CAP * 128];
+struct GdnI8StreamScratch {
+    int qk_done[GDN_I8_QK_DONE_CAP];
+    int32_t vhead_done[GDN_I8_VHEAD_DONE_CAP];
+    alignas(16) half y_scratch[GDN_I8_VHEAD_DONE_CAP * 128];
+};
+
+static GdnI8StreamScratch* get_gdn_i8_stream_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<GdnI8StreamScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+}
 
 __global__ void gdn_i8_qk_conv_update_kernel(
     const half* __restrict__ qkv,
@@ -168,7 +180,8 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
     const half* __restrict__ suh_f16 = nullptr,
     half* __restrict__ out_had = nullptr,
     float norm_eps = 1e-6f,
-    int32_t is_sigmoid = 0)
+    int32_t is_sigmoid = 0,
+    GdnI8StreamScratch* __restrict__ ws = nullptr)
 {
     es_internal::es_pdl_wait();
     extern __shared__ float smem[];
@@ -382,9 +395,9 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
             if (t == 0 && tid == 0) {
                 int qk_idx = b * k_heads + kg;
                 int expected = group_factor * (int)gridDim.z;
-                int arrived = atomicAdd(&g_gdn_i8_qk_done[qk_idx], 1) + 1;
+                int arrived = atomicAdd(&ws->qk_done[qk_idx], 1) + 1;
                 if (arrived == expected) {
-                    atomicExch(&g_gdn_i8_qk_done[qk_idx], 0);
+                    atomicExch(&ws->qk_done[qk_idx], 0);
                     sh_is_last = 1;
                 }
             }
@@ -471,7 +484,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
                 if (out) {
                     o_dst = out + tok * ((int64_t)v_heads * v_dim) + (int64_t)h * v_dim + j_base;
                 } else if (out_had && seqlen == 1 && v_dim == 128) {
-                    o_dst = g_gdn_i8_y_scratch + (int64_t)(b * v_heads + h) * 128 + j_base;
+                    o_dst = ws->y_scratch + (int64_t)(b * v_heads + h) * 128 + j_base;
                     o_vdim = 128;
                 }
             } else {
@@ -613,7 +626,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
                 const int vh_idx = b * v_heads + h;
                 int arrived = 0;
                 if (lane == 0) {
-                    arrived = atomicAdd(&g_gdn_i8_vhead_done[vh_idx], 1);
+                    arrived = atomicAdd(&ws->vhead_done[vh_idx], 1);
                 }
                 const bool is_last = (__shfl_sync(0xFFFFFFFFu, arrived, 0) == (int)gridDim.z - 1);
                 if (is_last) {
@@ -621,7 +634,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
                     if (slot_live) {
                         const half* y_head = out
                             ? (out + (int64_t)b * ((int64_t)v_heads * v_dim) + (int64_t)h * 128)
-                            : (g_gdn_i8_y_scratch + (int64_t)vh_idx * 128);
+                            : (ws->y_scratch + (int64_t)vh_idx * 128);
                         const half* z_head = z_f16 + (int64_t)b * ((int64_t)v_heads * v_dim) + (int64_t)h * 128;
                         const int head_off = lane * 4;
                         float y0, y1, y2, y3;
@@ -718,7 +731,7 @@ __global__ __launch_bounds__(256, 2) void gdn_v2_step_int8state_kernel(
                     }
                     __syncwarp();
                     if (lane == 0) {
-                        atomicExch(&g_gdn_i8_vhead_done[vh_idx], 0);
+                        atomicExch(&ws->vhead_done[vh_idx], 0);
                     }
                     __threadfence();
                 }
@@ -961,6 +974,8 @@ cudaError_t launch_i8_step_v64(
                        + (size_t)(2 * GDN_I8_V_TILE)
                        + (size_t)(2 * GDN_I8_NUM_WARPS * GDN_I8_V_TILE)
                        + 6 + 12) * sizeof(float);
+    GdnI8StreamScratch* ws = get_gdn_i8_stream_scratch(cu_stream);
+    if (!ws) return cudaErrorMemoryAllocation;
     auto dispatch = [&](auto ef4_tag, auto fused_tag) {
         constexpr bool EF4 = decltype(ef4_tag)::value;
         constexpr bool FNH = decltype(fused_tag)::value;
@@ -974,7 +989,7 @@ cudaError_t launch_i8_step_v64(
             a_proj, b_proj, A_log, dt_bias, d_slots, out, seqlen,
             k_heads, k_dim, v_heads, v_dim, group_factor,
             conv_per_ls, ssm_per_ls, scale_per_ls, err_per_ls, slots, layer_idx,
-            z_f16, norm_w_f16, suh_f16, out_had, norm_eps, is_sigmoid);
+            z_f16, norm_w_f16, suh_f16, out_had, norm_eps, is_sigmoid, ws);
     };
     if (fused_norm_had) {
         return use_ef4 ? dispatch(std::true_type{}, std::true_type{}) : dispatch(std::false_type{}, std::true_type{});
@@ -1159,6 +1174,8 @@ extern "C" es_status_t es_gdn_step_v2_int8state(
             (const half*)nullptr, (const half*)nullptr, (const half*)nullptr,
             (half*)nullptr, 1e-6f, 0, cu_stream);
     } else {
+        GdnI8StreamScratch* ws = get_gdn_i8_stream_scratch(cu_stream);
+        if (!ws) return ES_ERR_CUDA;
         const int v_tiles = head_v_dim / GDN_I8_V_TILE;
         dim3 step_grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
         dim3 step_block((unsigned)GDN_I8_V_VEC8, (unsigned)GDN_I8_K_THREADS, 1);
@@ -1178,7 +1195,7 @@ extern "C" es_status_t es_gdn_step_v2_int8state(
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
                 conv_per_ls, ssm_per_ls, scale_per_ls, (int64_t)0, slots, layer_idx,
                 (const half*)nullptr, (const half*)nullptr, (const half*)nullptr,
-                (half*)nullptr, 1e-6f, 0);
+                (half*)nullptr, 1e-6f, 0, ws);
         } else if (qk_mode == 1) {
             err_s = gdn_launch_kernel_pdl(
                 gdn_v2_step_int8state_kernel<1, false>, step_grid, step_block, smem_bytes, cu_stream,
@@ -1191,7 +1208,7 @@ extern "C" es_status_t es_gdn_step_v2_int8state(
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
                 conv_per_ls, ssm_per_ls, scale_per_ls, (int64_t)0, slots, layer_idx,
                 (const half*)nullptr, (const half*)nullptr, (const half*)nullptr,
-                (half*)nullptr, 1e-6f, 0);
+                (half*)nullptr, 1e-6f, 0, ws);
         } else {
             err_s = gdn_launch_kernel_pdl(
                 gdn_v2_step_int8state_kernel<0, false>, step_grid, step_block, smem_bytes, cu_stream,
@@ -1204,7 +1221,7 @@ extern "C" es_status_t es_gdn_step_v2_int8state(
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf,
                 conv_per_ls, ssm_per_ls, scale_per_ls, (int64_t)0, slots, layer_idx,
                 (const half*)nullptr, (const half*)nullptr, (const half*)nullptr,
-                (half*)nullptr, 1e-6f, 0);
+                (half*)nullptr, 1e-6f, 0, ws);
         }
     }
     if (err_s != cudaSuccess) {

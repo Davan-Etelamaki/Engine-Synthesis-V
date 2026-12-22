@@ -1,4 +1,6 @@
 #include "flash_attn_prefill_helpers.cuh"
+#include "common/es_stream_scratch.cuh"
+#include <mutex>
 
 namespace {
 
@@ -591,7 +593,14 @@ __global__ __launch_bounds__(128, MIN_CTAS) void flash_attn_prefill_flat_f16_br6
 }
 
 constexpr int32_t kFa2DetBlockScoresCap = 8192;
-__device__ uint32_t g_fa2_block_scores_u32[kFa2DetBlockScoresCap];
+
+uint32_t* get_fa2_block_scores_u32_buf(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<uint32_t>(
+        s_slots, s_retired, s_mu, nullptr, 0u, (size_t)kFa2DetBlockScoresCap, false, stream);
+}
 
 __global__ void fa2_add_fixed_block_scores_kernel(
     float* __restrict__ d_block_scores,
@@ -633,12 +642,11 @@ es_status_t fa2_prefill_dispatch(
     const int32_t num_score_blocks = (kv_len + 63) >> 6;
     if constexpr (SCORED) {
         if (d_block_scores != nullptr && num_score_blocks > 0 && num_score_blocks <= kFa2DetBlockScoresCap) {
-            if (cudaGetSymbolAddress((void**)&d_scores_u32, g_fa2_block_scores_u32) == cudaSuccess && d_scores_u32) {
+            d_scores_u32 = get_fa2_block_scores_u32_buf((cudaStream_t)stream);
+            if (d_scores_u32 != nullptr) {
                 if (cudaMemsetAsync(d_scores_u32, 0, (size_t)num_score_blocks * sizeof(uint32_t), (cudaStream_t)stream) != cudaSuccess) {
                     return ES_ERR_CUDA;
                 }
-            } else {
-                d_scores_u32 = nullptr;
             }
         }
     }

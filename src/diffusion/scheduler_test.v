@@ -127,6 +127,56 @@ fn test_dpmpp_2m_exact_on_constant_velocity() {
 	}
 }
 
+fn test_unipc_p2_log_snr_exact_and_boundaries() {
+	// Linear in log-SNR: d(sigma) = a + b * lambda, where lambda = -ln(sigma).
+	a := 1.4
+	b := -0.75
+	d_lam := fn [a, b] (s f64) f64 {
+		return a + b * (-math.log(s))
+	}
+	// Test both standard step (|h| >= 1e-3) and small step (|h| < 1e-3, Taylor branch).
+	cases := [
+		[0.95, 0.70, 0.45],
+		[0.8006, 0.8003, 0.8000],
+	]
+	for c in cases {
+		sp, sc, sn := c[0], c[1], c[2]
+		h := math.log(sc / sn)
+		lam := -math.log(sc)
+		ar := sn / sc
+		want := ar * 2.1 + (1.0 - ar) * (a + b * lam) + b * (h - 1.0 + ar)
+		got := unipc_step_f64([2.1], [d_lam(sc)], [d_lam(sp)], sc, sn, sp) or { panic(err) }
+		assert !math.is_nan(got[0]) && !math.is_inf(got[0], 0)
+		assert math.abs(got[0] - want) < 1e-12, 'UniP-2 log-SNR linear drift (${sc}->${sn}): ${got[0]} vs ${want}'
+		if h > 0.1 {
+			// Verify UniP-2 is genuinely distinct from sigma-space dpmpp_2m_step_f64.
+			dpm := dpmpp_2m_step_f64([2.1], [d_lam(sc)], [d_lam(sp)], sc, sn, sp) or { panic(err) }
+			assert math.abs(got[0] - dpm[0]) > 1e-4, 'expected UniP-2 to differ from DPM++ 2M on d(lambda): ${got[0]} vs ${dpm[0]}'
+		}
+	}
+	// First step without history falls back to exact 1st-order UniP-1.
+	got1 := unipc_step_f64([2.0], [0.5], []f64{}, 0.8, 0.4, 0.0) or { panic(err) }
+	assert math.abs(got1[0] - (0.5 * 2.0 + 0.5 * 0.5)) < 1e-12
+	// Terminal sigma_next == 0.0 returns denoised; sigma_next == sigma returns sample.
+	term := unipc_step_f64([2.0], [0.75], [0.25], 0.4, 0.0, 0.8) or { panic(err) }
+	assert term == [0.75]
+	same := unipc_step_f64([2.0], [0.75], [0.25], 0.4, 0.4, 0.8) or { panic(err) }
+	assert same == [2.0]
+	// Error guards.
+	mut rejected := false
+	unipc_step_f64([1.0], [1.0, 2.0], []f64{}, 0.8, 0.4, 0.0) or { rejected = true }
+	assert rejected
+	rejected = false
+	unipc_step_f64([1.0], [1.0], []f64{}, 0.4, 0.8, 0.0) or { rejected = true }
+	assert rejected
+	rejected = false
+	unipc_step_f64([1.0], [1.0], []f64{}, math.nan(), 0.4, 0.0) or { rejected = true }
+	assert rejected
+	rejected = false
+	unipc_step_f64([1.0], [1.0], []f64{}, 0.8, -0.1, 0.0) or { rejected = true }
+	assert rejected
+}
+
 fn test_cfg_combine_and_rescale() {
 	uncond := [0.0, 0.0, 0.0, 0.0]
 	cond := [1.0, -1.0, 2.0, -2.0]

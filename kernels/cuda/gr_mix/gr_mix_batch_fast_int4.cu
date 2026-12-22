@@ -4,16 +4,26 @@ using namespace gr_bf_internal;
 
 namespace {
 
-__device__ CntLine g_bf_cnt[8];
-__device__ alignas(16) half g_bf_norm_s_f16[BF_MAX_ROWS * BF_K_DIM];
-__device__ alignas(16) int8_t g_bf_norm_s_i8[BF_MAX_ROWS * BF_K_DIM];
-__device__ alignas(16) float g_bf_down_partials[BF_MAX_ROWS * 16 * BF_TOTAL_M];
-__device__ alignas(128) int8_t g_bf_t_i8[BF_MAX_ROWS][BF_LR];
-__device__ alignas(128) float g_bf_t_sc[BF_MAX_ROWS];
-__device__ alignas(128) int32_t g_bf_t_sum[BF_MAX_ROWS];
-__device__ alignas(16) half g_bf_norm_s_sc_h[BF_MAX_ROWS * BF_DOWN_PARTIALS_PER_ROW];
-__device__ alignas(16) int32_t g_bf_norm_s_xsum[BF_MAX_ROWS * BF_DOWN_PARTIALS_PER_ROW];
-__device__ alignas(16) float g_bf_inj_partials[BF_MAX_ROWS * BF_HC * BF_HC];
+struct BfInt4Scratch {
+    CntLine cnt[8];
+    alignas(16) half norm_s_f16[BF_MAX_ROWS * BF_K_DIM];
+    alignas(16) int8_t norm_s_i8[BF_MAX_ROWS * BF_K_DIM];
+    alignas(16) float down_partials[BF_MAX_ROWS * 16 * BF_TOTAL_M];
+    alignas(128) int8_t t_i8[BF_MAX_ROWS][BF_LR];
+    alignas(128) float t_sc[BF_MAX_ROWS];
+    alignas(128) int32_t t_sum[BF_MAX_ROWS];
+    alignas(16) half norm_s_sc_h[BF_MAX_ROWS * BF_DOWN_PARTIALS_PER_ROW];
+    alignas(16) int32_t norm_s_xsum[BF_MAX_ROWS * BF_DOWN_PARTIALS_PER_ROW];
+    alignas(16) float inj_partials[BF_MAX_ROWS * BF_HC * BF_HC];
+};
+
+static BfInt4Scratch* get_bf_int4_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<BfInt4Scratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+}
 
 template <int SH_ROWS = 8>
 struct BfDnSmemI4 {
@@ -73,8 +83,19 @@ __global__ __launch_bounds__(256, 3) void gr_readout_batch_fast_int4_kernel(
     float* __restrict__ t_out,
     half* __restrict__ mixed_f16,
     int32_t rows,
-    int32_t do_post)
+    int32_t do_post,
+    BfInt4Scratch* __restrict__ scratch)
 {
+    CntLine* g_bf_cnt = scratch->cnt;
+    half* g_bf_norm_s_f16 = scratch->norm_s_f16;
+    int8_t* g_bf_norm_s_i8 = scratch->norm_s_i8;
+    float* g_bf_down_partials = scratch->down_partials;
+    int8_t (*g_bf_t_i8)[BF_LR] = scratch->t_i8;
+    float* g_bf_t_sc = scratch->t_sc;
+    int32_t* g_bf_t_sum = scratch->t_sum;
+    half* g_bf_norm_s_sc_h = scratch->norm_s_sc_h;
+    int32_t* g_bf_norm_s_xsum = scratch->norm_s_xsum;
+    float* g_bf_inj_partials = scratch->inj_partials;
     __shared__ BfSharedMemI4<R_MODE> sh;
     __shared__ float sh_p1_warps[32];
 
@@ -721,8 +742,14 @@ __global__ __launch_bounds__(256, 4) void gr_i4_pdl_phase1_norm_inj_kernel(
     const half* __restrict__ next_hc_norm_w,
     const half* __restrict__ inject_f16,
     float rms_eps,
-    int32_t do_post)
+    int32_t do_post,
+    BfInt4Scratch* __restrict__ scratch)
 {
+    half* g_bf_norm_s_f16 = scratch->norm_s_f16;
+    int8_t* g_bf_norm_s_i8 = scratch->norm_s_i8;
+    half* g_bf_norm_s_sc_h = scratch->norm_s_sc_h;
+    int32_t* g_bf_norm_s_xsum = scratch->norm_s_xsum;
+    float* g_bf_inj_partials = scratch->inj_partials;
     __shared__ float sh_warps[32];
 
     const int bid = (int)blockIdx.x;
@@ -918,8 +945,13 @@ template <int R_MODE>
 __global__ __launch_bounds__(256, 4) void gr_i4_pdl_phase2_down_kernel(
     const uint8_t* __restrict__ down_i4,
     const half* __restrict__ down_sc,
-    int32_t rows)
+    int32_t rows,
+    BfInt4Scratch* __restrict__ scratch)
 {
+    const int8_t* g_bf_norm_s_i8 = scratch->norm_s_i8;
+    const half* g_bf_norm_s_sc_h = scratch->norm_s_sc_h;
+    const int32_t* g_bf_norm_s_xsum = scratch->norm_s_xsum;
+    float* g_bf_down_partials = scratch->down_partials;
     __shared__ BfDnSmemI4<8> sh;
 
     const int down_bid = (int)blockIdx.x;
@@ -1036,8 +1068,14 @@ __global__ __launch_bounds__(160, 4) void gr_i4_pdl_phase25_silu_fwht_post_kerne
     float* __restrict__ post_out,
     float* __restrict__ t_out,
     int32_t rows,
-    int32_t do_post)
+    int32_t do_post,
+    BfInt4Scratch* __restrict__ scratch)
 {
+    const float* g_bf_down_partials = scratch->down_partials;
+    int8_t (*g_bf_t_i8)[BF_LR] = scratch->t_i8;
+    float* g_bf_t_sc = scratch->t_sc;
+    int32_t* g_bf_t_sum = scratch->t_sum;
+    const float* g_bf_inj_partials = scratch->inj_partials;
     __shared__ float sh_warps[8];
     __shared__ int32_t sh_isum[8];
 
@@ -1120,8 +1158,13 @@ __global__ __launch_bounds__(256, 4) void gr_i4_pdl_phase3_up_kernel(
     const uint8_t* __restrict__ up_i4,
     const half* __restrict__ up_sc,
     half* __restrict__ mixed_f16,
-    int32_t rows)
+    int32_t rows,
+    const BfInt4Scratch* __restrict__ scratch)
 {
+    const half* g_bf_norm_s_f16 = scratch->norm_s_f16;
+    const int8_t (*g_bf_t_i8)[BF_LR] = scratch->t_i8;
+    const float* g_bf_t_sc = scratch->t_sc;
+    const int32_t* g_bf_t_sum = scratch->t_sum;
     __shared__ BfUpSmemI4<8> sh;
 
     const int bid = (int)blockIdx.x;
@@ -1299,26 +1342,28 @@ cudaError_t launch_bf_int4_batch_fast(
             down_i4, down_sc, up_i4, up_sc, inject_f16,
             rms_eps, post_out, dots_f32, mixed_f16, rows, do_post, cu_stream);
     }
+    BfInt4Scratch* scratch = get_bf_int4_scratch(cu_stream);
+    if (!scratch) return cudaErrorMemoryAllocation;
     return (rows == 1)
         ? launch_kernel_pdl(
             gr_readout_batch_fast_int4_kernel<1>,
             dim3(320u), dim3(256u), 0, cu_stream,
             streams_f32, sublayer_out_f16, prev_post_f32, next_hc_norm_w,
             down_i4, down_sc, up_i4, up_sc, inject_f16,
-            rms_eps, post_out, dots_f32, mixed_f16, rows, do_post)
+            rms_eps, post_out, dots_f32, mixed_f16, rows, do_post, scratch)
         : ((rows <= 8)
             ? launch_kernel_pdl(
                 gr_readout_batch_fast_int4_kernel<8>,
                 dim3(320u), dim3(256u), 0, cu_stream,
                 streams_f32, sublayer_out_f16, prev_post_f32, next_hc_norm_w,
                 down_i4, down_sc, up_i4, up_sc, inject_f16,
-                rms_eps, post_out, dots_f32, mixed_f16, rows, do_post)
+                rms_eps, post_out, dots_f32, mixed_f16, rows, do_post, scratch)
             : launch_kernel_pdl(
                 gr_readout_batch_fast_int4_kernel<16>,
                 dim3(320u), dim3(256u), 0, cu_stream,
                 streams_f32, sublayer_out_f16, prev_post_f32, next_hc_norm_w,
                 down_i4, down_sc, up_i4, up_sc, inject_f16,
-                rms_eps, post_out, dots_f32, mixed_f16, rows, do_post));
+                rms_eps, post_out, dots_f32, mixed_f16, rows, do_post, scratch));
 }
 
 cudaError_t launch_bf_int4_pdl_phases(
@@ -1328,42 +1373,44 @@ cudaError_t launch_bf_int4_pdl_phases(
     float rms_eps, float* post_out, float* dots_f32, half* mixed_f16,
     int32_t rows, int32_t do_post, cudaStream_t cu_stream)
 {
+    BfInt4Scratch* scratch = get_bf_int4_scratch(cu_stream);
+    if (!scratch) return cudaErrorMemoryAllocation;
     cudaError_t err = launch_kernel_pdl(
         gr_i4_pdl_phase1_norm_inj_kernel,
         dim3((unsigned)(BF_HC * rows)), dim3(256u), 0, cu_stream,
         streams_f32, sublayer_out_f16, prev_post_f32, next_hc_norm_w,
-        inject_f16, rms_eps, do_post);
+        inject_f16, rms_eps, do_post, scratch);
     if (err != cudaSuccess) return err;
 
     if (rows <= 8) {
         err = launch_kernel_pdl(
             gr_i4_pdl_phase2_down_kernel<8>,
             dim3(160u), dim3(256u), 0, cu_stream,
-            down_i4, down_sc, rows);
+            down_i4, down_sc, rows, scratch);
     } else {
         err = launch_kernel_pdl(
             gr_i4_pdl_phase2_down_kernel<16>,
             dim3(160u), dim3(256u), 0, cu_stream,
-            down_i4, down_sc, rows);
+            down_i4, down_sc, rows, scratch);
     }
     if (err != cudaSuccess) return err;
 
     err = launch_kernel_pdl(
         gr_i4_pdl_phase25_silu_fwht_post_kernel,
         dim3((unsigned)rows), dim3(160u), 0, cu_stream,
-        post_out, dots_f32, rows, do_post);
+        post_out, dots_f32, rows, do_post, scratch);
     if (err != cudaSuccess) return err;
 
     if (rows <= 8) {
         return launch_kernel_pdl(
             gr_i4_pdl_phase3_up_kernel<8>,
             dim3(160u), dim3(256u), 0, cu_stream,
-            up_i4, up_sc, mixed_f16, rows);
+            up_i4, up_sc, mixed_f16, rows, scratch);
     }
     return launch_kernel_pdl(
         gr_i4_pdl_phase3_up_kernel<16>,
         dim3(160u), dim3(256u), 0, cu_stream,
-        up_i4, up_sc, mixed_f16, rows);
+        up_i4, up_sc, mixed_f16, rows, scratch);
 }
 
 }  // namespace gr_bf_internal

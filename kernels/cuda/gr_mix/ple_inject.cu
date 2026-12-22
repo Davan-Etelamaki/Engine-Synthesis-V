@@ -3,18 +3,25 @@
 
 namespace {
 
-static __device__ int g_ple_slot_mode = 0;
-static __device__ int g_ple_slot0 = 0;
-constexpr size_t PLE_INJECT_STATIC_MAX_ELEMS = 16u * 4u * 4096u;
-static __device__ __align__(16) float g_ple_inject_gn[PLE_INJECT_STATIC_MAX_ELEMS];
+struct PleInjectSlotState {
+    int slot_mode;
+    int slot0;
+};
 
-static float* ple_inject_static_gn_ptr() {
-    void* ptr = nullptr;
-    if (cudaGetSymbolAddress(&ptr, g_ple_inject_gn) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    return reinterpret_cast<float*>(ptr);
+static PleInjectSlotState* get_ple_slot_state(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<PleInjectSlotState>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+}
+
+static float* get_ple_inject_gn_buf(size_t gn_elems, cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<float>(
+        s_slots, s_retired, s_mu, nullptr, 0u, gn_elems, false, stream);
 }
 
 __device__ __forceinline__ float ple_silu_f(float x) {
@@ -585,7 +592,8 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
     int32_t hidden_dim,
     int32_t hc_mult,
     int32_t max_slots,
-    float eps)
+    float eps,
+    PleInjectSlotState* __restrict__ slot_state)
 {
     es_internal::es_pdl_wait();
     __shared__ float sh_warps[64];
@@ -620,7 +628,7 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
     if (h == 0 && r == 0 && tid == 0) {
         int s0 = (fixed_slot >= 0) ? fixed_slot : (d_slots ? d_slots[0] : 0);
         if (s0 < 0 || s0 >= max_slots) s0 = 0;
-        g_ple_slot0 = s0;
+        slot_state->slot0 = s0;
         int mode = 0;
         if (fixed_slot < 0 && d_slots != nullptr && rows > 1) {
             bool all_equal = true;
@@ -651,7 +659,7 @@ __global__ __launch_bounds__(256, 4) void ple_inject_gate_gn_kernel(
                 mode = distinct ? 1 : 2;
             }
         }
-        g_ple_slot_mode = mode;
+        slot_state->slot_mode = mode;
     }
 
     if (reg_cache_ok) {
@@ -854,7 +862,8 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
     int32_t hc_mult,
     int32_t conv_k,
     int32_t dilation,
-    int32_t max_slots)
+    int32_t max_slots,
+    const PleInjectSlotState* __restrict__ slot_state)
 {
     es_internal::es_pdl_wait();
     int h = (int)blockIdx.x;
@@ -874,7 +883,7 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
 
     gr_pdl_wait();
 
-    int mode = g_ple_slot_mode;
+    int mode = slot_state->slot_mode;
     if (mode == 2) {
         gr_pdl_trigger();
         return;
@@ -885,7 +894,7 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
             gr_pdl_trigger();
             return;
         }
-        int slot = g_ple_slot0;
+        int slot = slot_state->slot0;
         int64_t slot_st_base = (int64_t)slot * win * hc_hidden + base;
 
         if (vec4_ok && conv_k == 4 && dilation == 1 && rows >= 3 && ((((uintptr_t)conv1d_w) & 15) == 0)) {
@@ -926,7 +935,7 @@ __global__ __launch_bounds__(256, 4) void ple_conv1d_parallel_kernel(
                 }
             }
             if (blockIdx.y == 0) {
-                int64_t st_off = (int64_t)g_ple_slot0 * win * hc_hidden + base;
+                int64_t st_off = (int64_t)slot_state->slot0 * win * hc_hidden + base;
                 const float4* gn_tail = reinterpret_cast<const float4*>(gn_buf + (int64_t)(rows - 3) * hc_hidden + base);
                 float4* st_b = reinterpret_cast<float4*>(conv_state + st_off);
                 #pragma unroll 1
@@ -1055,7 +1064,8 @@ __global__ __launch_bounds__(256, 3) void ple_update_conv_state_kernel(
     int32_t hc_mult,
     int32_t conv_k,
     int32_t dilation,
-    int32_t max_slots)
+    int32_t max_slots,
+    const PleInjectSlotState* __restrict__ slot_state)
 {
     es_internal::es_pdl_wait();
     int h = (int)blockIdx.x;
@@ -1068,7 +1078,7 @@ __global__ __launch_bounds__(256, 3) void ple_update_conv_state_kernel(
 
     gr_pdl_wait();
 
-    int mode = g_ple_slot_mode;
+    int mode = slot_state->slot_mode;
     if (mode != 2) {
         gr_pdl_trigger();
         return;
@@ -1164,31 +1174,22 @@ static es_status_t es_ple_inject_impl(
 
     if (has_conv_state_dep && rows >= 8) {
         size_t gn_elems = (size_t)rows * (size_t)hc_mult * (size_t)hidden_dim;
-        size_t gn_bytes = gn_elems * sizeof(float);
-        float* gn_buf = nullptr;
-        if (gn_elems <= PLE_INJECT_STATIC_MAX_ELEMS) {
-            gn_buf = ple_inject_static_gn_ptr();
-        }
-        std::unique_lock<std::mutex> ws_lock;
-        if (!gn_buf) {
-            GrWorkspace& ws = gr_workspace(cu_stream);
-            ws_lock = std::unique_lock<std::mutex>(ws.mu);
-            gn_buf = reinterpret_cast<float*>(gr_ensure_workspace_locked(ws, gn_bytes, cu_stream));
-        }
-        if (gn_buf) {
+        PleInjectSlotState* slot_state = get_ple_slot_state(cu_stream);
+        float* gn_buf = slot_state ? get_ple_inject_gn_buf(gn_elems, cu_stream) : nullptr;
+        if (slot_state && gn_buf) {
             dim3 par_grid((unsigned)hc_mult, (unsigned)rows, 1u);
             if (launch_kernel_pdl(
                     ple_inject_gate_gn_kernel, par_grid, dim3((unsigned)threads), 0, cu_stream,
                     streams_f32, (const half*)key_f16, (const half*)val_f16,
                     (const half*)norm_key_w, (const half*)norm_query_w, (const half*)norm_conv_w,
-                    gn_buf, d_slots, fixed_slot, rows, hidden_dim, hc_mult, max_slots, eps) != cudaSuccess) {
+                    gn_buf, d_slots, fixed_slot, rows, hidden_dim, hc_mult, max_slots, eps, slot_state) != cudaSuccess) {
                 return ES_ERR_CUDA;
             }
 
             if (launch_kernel_pdl(
                     ple_conv1d_parallel_kernel, par_grid, dim3((unsigned)threads), 0, cu_stream,
                     streams_f32, gn_buf, (const half*)conv1d_w, conv_state, d_slots,
-                    rows, hidden_dim, hc_mult, conv_k, dilation, max_slots) != cudaSuccess) {
+                    rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, slot_state) != cudaSuccess) {
                 return ES_ERR_CUDA;
             }
 
@@ -1200,7 +1201,7 @@ static es_status_t es_ple_inject_impl(
             return launch_kernel_pdl(
                        ple_update_conv_state_kernel, upd_grid, dim3((unsigned)threads), 0, cu_stream,
                        streams_f32, gn_buf, (const half*)conv1d_w, conv_state, d_slots,
-                       rows, hidden_dim, hc_mult, conv_k, dilation, max_slots) == cudaSuccess
+                       rows, hidden_dim, hc_mult, conv_k, dilation, max_slots, slot_state) == cudaSuccess
                        ? ES_OK : ES_ERR_CUDA;
         }
     }

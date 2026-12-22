@@ -3,13 +3,23 @@
 
 namespace {
 
-__device__ alignas(16) half g_gr_norm_s_f16[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_K];
-__device__ alignas(16) float g_gr_down_partials[GR_SMALL_MAX_ROWS * GR_DECODE_SPLIT_K * GR_DECODE_MAX_M];
-__device__ alignas(16) half g_gr_t_f16[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_M];
-__device__ alignas(16) float g_gr_inject_f32[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_HC];
-__device__ int g_gr_splitk_done[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_M];
-__device__ alignas(16) int8_t g_gr_norm_s_i8[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_K];
-__device__ alignas(16) half g_gr_norm_s_sc[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_GROUPS];
+struct GrStaticScratch {
+    alignas(16) half norm_s_f16[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_K];
+    alignas(16) float down_partials[GR_SMALL_MAX_ROWS * GR_DECODE_SPLIT_K * GR_DECODE_MAX_M];
+    alignas(16) half t_f16[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_M];
+    alignas(16) float inject_f32[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_HC];
+    int splitk_done[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_M];
+    alignas(16) int8_t norm_s_i8[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_K];
+    alignas(16) half norm_s_sc[GR_SMALL_MAX_ROWS * GR_DECODE_MAX_GROUPS];
+};
+
+static GrStaticScratch* get_gr_static_scratch() {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<GrStaticScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, nullptr);
+}
 
 
 __global__ void hc_expand_f32_kernel(
@@ -303,22 +313,18 @@ GrStaticBufs get_gr_static_bufs() {
         std::lock_guard<std::mutex> lock(mu);
         if (!init[dev]) {
             GrStaticBufs b = {};
-            void* p = nullptr;
-            if (cudaGetSymbolAddress(&p, g_gr_norm_s_f16) == cudaSuccess) b.norm_s_f16 = static_cast<half*>(p);
-            p = nullptr;
-            if (cudaGetSymbolAddress(&p, g_gr_down_partials) == cudaSuccess) b.down_partials = static_cast<float*>(p);
-            p = nullptr;
-            if (cudaGetSymbolAddress(&p, g_gr_t_f16) == cudaSuccess) b.t_f16 = static_cast<half*>(p);
-            p = nullptr;
-            if (cudaGetSymbolAddress(&p, g_gr_inject_f32) == cudaSuccess) b.inject_f32 = static_cast<float*>(p);
-            p = nullptr;
-            if (cudaGetSymbolAddress(&p, g_gr_splitk_done) == cudaSuccess) b.splitk_done = static_cast<int*>(p);
-            p = nullptr;
-            if (cudaGetSymbolAddress(&p, g_gr_norm_s_i8) == cudaSuccess) b.norm_s_i8 = static_cast<int8_t*>(p);
-            p = nullptr;
-            if (cudaGetSymbolAddress(&p, g_gr_norm_s_sc) == cudaSuccess) b.norm_s_sc = static_cast<half*>(p);
-            cached[dev] = b;
-            init[dev] = true;
+            GrStaticScratch* s = get_gr_static_scratch();
+            if (s != nullptr) {
+                b.norm_s_f16 = s->norm_s_f16;
+                b.down_partials = s->down_partials;
+                b.t_f16 = s->t_f16;
+                b.inject_f32 = s->inject_f32;
+                b.splitk_done = s->splitk_done;
+                b.norm_s_i8 = s->norm_s_i8;
+                b.norm_s_sc = s->norm_s_sc;
+                cached[dev] = b;
+                init[dev] = true;
+            }
         }
     }
     return cached[dev];

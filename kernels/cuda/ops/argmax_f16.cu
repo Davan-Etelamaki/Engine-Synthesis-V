@@ -5,14 +5,26 @@
 
 #include "es_kernels/ops.h"
 #include "../common/es_pdl.cuh"
+#include "../common/es_stream_scratch.cuh"
+#include <mutex>
 
 namespace {
 
 constexpr int ARGMAX_F16_MAX_ROWS = 512;
 constexpr int ARGMAX_F16_GRID_X = 64;
 
-__device__ float g_argmax_f16_val[ARGMAX_F16_MAX_ROWS * ARGMAX_F16_GRID_X];
-__device__ int32_t g_argmax_f16_idx[ARGMAX_F16_MAX_ROWS * ARGMAX_F16_GRID_X];
+struct ArgmaxF16Scratch {
+    float val[ARGMAX_F16_MAX_ROWS * ARGMAX_F16_GRID_X];
+    int32_t idx[ARGMAX_F16_MAX_ROWS * ARGMAX_F16_GRID_X];
+};
+
+static ArgmaxF16Scratch* get_argmax_f16_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<ArgmaxF16Scratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, false, stream);
+}
 
 __device__ __forceinline__ bool argmax_f16_better(
     float va, int32_t ia, float vb, int32_t ib)
@@ -113,7 +125,8 @@ __device__ __forceinline__ void argmax_f16_scan_row(
 __global__ __launch_bounds__(256)
 void argmax_f16_rows_stage1_kernel(
     const half* __restrict__ logits,
-    int32_t vocab_size)
+    int32_t vocab_size,
+    ArgmaxF16Scratch* __restrict__ ws)
 {
     __shared__ float sh_val[8];
     __shared__ int32_t sh_idx[8];
@@ -136,14 +149,16 @@ void argmax_f16_rows_stage1_kernel(
     argmax_f16_block_reduce(lmax, lmax_id, sh_val, sh_idx, 8, &best_v, &best_i);
     if (tid == 0) {
         const int out_off = r * ARGMAX_F16_GRID_X + cta;
-        g_argmax_f16_val[out_off] = best_v;
-        g_argmax_f16_idx[out_off] = best_i;
+        ws->val[out_off] = best_v;
+        ws->idx[out_off] = best_i;
     }
     es_internal::es_pdl_trigger_block();
 }
 
 __global__ __launch_bounds__(ARGMAX_F16_GRID_X)
-void argmax_f16_rows_stage2_kernel(int32_t* __restrict__ d_out_tokens) {
+void argmax_f16_rows_stage2_kernel(
+    int32_t* __restrict__ d_out_tokens,
+    const ArgmaxF16Scratch* __restrict__ ws) {
     __shared__ float sh_val[4];
     __shared__ int32_t sh_idx[4];
 
@@ -153,8 +168,8 @@ void argmax_f16_rows_stage2_kernel(int32_t* __restrict__ d_out_tokens) {
     const int tid = (int)threadIdx.x;
     const int base = r * ARGMAX_F16_GRID_X;
 
-    const float v = (tid < ARGMAX_F16_GRID_X) ? g_argmax_f16_val[base + tid] : -INFINITY;
-    const int32_t idx = (tid < ARGMAX_F16_GRID_X) ? g_argmax_f16_idx[base + tid] : -1;
+    const float v = (tid < ARGMAX_F16_GRID_X) ? ws->val[base + tid] : -INFINITY;
+    const int32_t idx = (tid < ARGMAX_F16_GRID_X) ? ws->idx[base + tid] : -1;
 
     float gmax = -INFINITY;
     int32_t gid = -1;
@@ -210,16 +225,18 @@ es_status_t es_argmax_f16_rows(
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
     if (rows <= ARGMAX_F16_MAX_ROWS && vocab_size >= 4096) {
+        ArgmaxF16Scratch* ws = get_argmax_f16_scratch(cu_stream);
+        if (!ws) return ES_ERR_CUDA;
         dim3 grid1((unsigned)ARGMAX_F16_GRID_X, (unsigned)rows, 1u);
         cudaError_t err = es_internal::launch_kernel_pdl(
             argmax_f16_rows_stage1_kernel,
             grid1, dim3(256u, 1u, 1u), 0, cu_stream,
-            logits, vocab_size);
+            logits, vocab_size, ws);
         if (err != cudaSuccess) return ES_ERR_CUDA;
         err = es_internal::launch_kernel_pdl(
             argmax_f16_rows_stage2_kernel,
             dim3((unsigned)rows, 1u, 1u), dim3((unsigned)ARGMAX_F16_GRID_X, 1u, 1u), 0, cu_stream,
-            d_out_tokens);
+            d_out_tokens, ws);
         return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }
 

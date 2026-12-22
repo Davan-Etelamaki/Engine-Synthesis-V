@@ -447,6 +447,21 @@ fn test_group_a_knobs_reallocate_loop_count_and_benchmark() {
 	assert (mre['ok'] or { json2.Any(false) }).bool() == true
 	assert (mre['max_batch_size'] or { json2.Any(0) }).int() == 2
 	assert (mre['max_seq_len'] or { json2.Any(0) }).int() == 2048
+	// Failed /admin/reallocate must not partially commit vram_reserve_gib, capacity, or epoch.
+	snap_before_fail := h.cfg_store.snapshot()
+	r_re_bad_res := h.handle(arc_req(.post, '/admin/reallocate', '{"vram_reserve_gib":-1.0,"max_batch_size":4}'))
+	assert r_re_bad_res.status_code == 400
+	snap_after_bad_res := h.cfg_store.snapshot()
+	assert snap_after_bad_res.epoch == snap_before_fail.epoch
+	assert snap_after_bad_res.vram_reserve_gib == snap_before_fail.vram_reserve_gib
+	assert snap_after_bad_res.max_batch_size == snap_before_fail.max_batch_size
+	r_re_bad_cap := h.handle(arc_req(.post, '/admin/reallocate', '{"vram_reserve_gib":2.5,"max_batch_size":4,"max_seq_len":99999999}'))
+	assert r_re_bad_cap.status_code == 400
+	snap_after_bad_cap := h.cfg_store.snapshot()
+	assert snap_after_bad_cap.epoch == snap_before_fail.epoch
+	assert snap_after_bad_cap.vram_reserve_gib == snap_before_fail.vram_reserve_gib
+	assert snap_after_bad_cap.max_batch_size == snap_before_fail.max_batch_size
+	assert snap_after_bad_cap.max_seq_len == snap_before_fail.max_seq_len
 	assert h.handle(arc_req(.get, '/admin/reallocate', '')).status_code == 405
 	assert h.handle(arc_req(.post, '/admin/reallocate', '{bad')).status_code == 400
 

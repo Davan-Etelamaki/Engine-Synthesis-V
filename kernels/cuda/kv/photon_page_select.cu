@@ -1,11 +1,13 @@
 // Photon tail append, page selection, and pillar score/top-k kernels.
 
 #include "es_kernels/kv_cache.h"
+#include "common/es_stream_scratch.cuh"
 #include "photon_internal.cuh"
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#include <mutex>
 
 using namespace es_internal_photon;
 
@@ -536,13 +538,26 @@ __global__ void pillar_select_topk_pages_kernel(
 // (n_pages > PHOTON_SEL_MAX_PAGES). Stage 2 SMEM <= 36 KB (<= 48 KB on all archs).
 // ---------------------------------------------------------------------------
 constexpr int32_t PHOTON_STAGE2_MAX_CAND = 4096;
-__device__ float g_photon_cand_scores[PHOTON_STAGE2_MAX_CAND];
-__device__ int32_t g_photon_cand_pages[PHOTON_STAGE2_MAX_CAND];
+
+struct PhotonCandScratch {
+    float scores[PHOTON_STAGE2_MAX_CAND];
+    int32_t pages[PHOTON_STAGE2_MAX_CAND];
+};
+
+PhotonCandScratch* get_photon_cand_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<PhotonCandScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, false, stream);
+}
 
 __global__ void photon_select_pages_stage1_kernel(
     const half* __restrict__ q_f16,
     const half* __restrict__ k_coarse_f16,
     const int32_t* __restrict__ d_seqlens,
+    float* __restrict__ cand_scores,
+    int32_t* __restrict__ cand_pages,
     int32_t coarse_len,
     int32_t chunk_size,
     int32_t page_size,
@@ -574,8 +589,8 @@ __global__ void photon_select_pages_stage1_kernel(
 
     if (n_pages <= k_cap || local_n <= 0) {
         for (int k = tid; k < k_cap; k += (int)blockDim.x) {
-            g_photon_cand_scores[cand_base + k] = PHOTON_USED_SENTINEL;
-            g_photon_cand_pages[cand_base + k] = -1;
+            cand_scores[cand_base + k] = PHOTON_USED_SENTINEL;
+            cand_pages[cand_base + k] = -1;
         }
         return;
     }
@@ -639,8 +654,8 @@ __global__ void photon_select_pages_stage1_kernel(
                 }
             }
             if (lane == 0) {
-                g_photon_cand_scores[cand_base + s] = wv;
-                g_photon_cand_pages[cand_base + s] = wi;
+                cand_scores[cand_base + s] = wv;
+                cand_pages[cand_base + s] = wi;
                 if (wi >= p_start && wi < p_end) {
                     sh_scores[wi - p_start] = PHOTON_USED_SENTINEL;
                 }
@@ -649,13 +664,15 @@ __global__ void photon_select_pages_stage1_kernel(
         __syncthreads();
     }
     for (int s = take_n + tid; s < k_cap; s += (int)blockDim.x) {
-        g_photon_cand_scores[cand_base + s] = PHOTON_USED_SENTINEL;
-        g_photon_cand_pages[cand_base + s] = -1;
+        cand_scores[cand_base + s] = PHOTON_USED_SENTINEL;
+        cand_pages[cand_base + s] = -1;
     }
 }
 
 __global__ void pillar_select_stage1_kernel(
     const float* __restrict__ ema_page_scores,
+    float* __restrict__ cand_scores,
+    int32_t* __restrict__ cand_pages,
     int num_pages,
     int k_cap,
     int eff_sink,
@@ -682,8 +699,8 @@ __global__ void pillar_select_stage1_kernel(
 
     if (num_pages <= k_cap || local_n <= 0) {
         for (int k = tid; k < k_cap; k += (int)blockDim.x) {
-            g_photon_cand_scores[cand_base + k] = PHOTON_USED_SENTINEL;
-            g_photon_cand_pages[cand_base + k] = -1;
+            cand_scores[cand_base + k] = PHOTON_USED_SENTINEL;
+            cand_pages[cand_base + k] = -1;
         }
         return;
     }
@@ -731,8 +748,8 @@ __global__ void pillar_select_stage1_kernel(
                 }
             }
             if (lane == 0) {
-                g_photon_cand_scores[cand_base + s] = wv;
-                g_photon_cand_pages[cand_base + s] = wi;
+                cand_scores[cand_base + s] = wv;
+                cand_pages[cand_base + s] = wi;
                 if (wi >= p_start && wi < p_end) {
                     sh_scores[wi - p_start] = PHOTON_USED_SENTINEL;
                 }
@@ -741,13 +758,15 @@ __global__ void pillar_select_stage1_kernel(
         __syncthreads();
     }
     for (int s = take_n + tid; s < k_cap; s += (int)blockDim.x) {
-        g_photon_cand_scores[cand_base + s] = PHOTON_USED_SENTINEL;
-        g_photon_cand_pages[cand_base + s] = -1;
+        cand_scores[cand_base + s] = PHOTON_USED_SENTINEL;
+        cand_pages[cand_base + s] = -1;
     }
 }
 
 __global__ void photon_select_stage2_merge_kernel(
     const int32_t* __restrict__ d_seqlens,
+    const float* __restrict__ cand_scores,
+    const int32_t* __restrict__ cand_pages,
     int32_t* __restrict__ out_page_indices,
     int32_t fallback_n_pages,
     int32_t page_size,
@@ -804,8 +823,8 @@ __global__ void photon_select_stage2_merge_kernel(
 
     const int total_cand = num_chunks * k_cap;
     for (int i = tid; i < total_cand; i += (int)blockDim.x) {
-        sh_scores[i] = g_photon_cand_scores[i];
-        sh_pages[i] = g_photon_cand_pages[i];
+        sh_scores[i] = cand_scores[i];
+        sh_pages[i] = cand_pages[i];
     }
     __syncthreads();
 
@@ -955,13 +974,16 @@ es_status_t es_photon_select_pages_f16(
             int32_t want = (int32_t)((est_pages + 511) / 512);
             int32_t num_chunks = want < min_chunks ? min_chunks : (want > max_chunks ? max_chunks : want);
             int32_t chunk_pages = (int32_t)((est_pages + num_chunks - 1) / num_chunks);
+            PhotonCandScratch* ws = get_photon_cand_scratch((cudaStream_t)stream);
+            if (!ws) return ES_ERR_CUDA;
             photon_select_pages_stage1_kernel<<<(unsigned)num_chunks, 256u, 0, (cudaStream_t)stream>>>(
                 (const half*)q_f16, (const half*)k_coarse_f16, d_seqlens,
+                ws->scores, ws->pages,
                 coarse_len, chunk_size, page_size, num_q_heads, num_kv_heads, head_dim,
                 k_cap, num_chunks, chunk_pages);
             if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
             photon_select_stage2_merge_kernel<<<1, 256u, 0, (cudaStream_t)stream>>>(
-                d_seqlens, d_topk_pages, (int32_t)est_pages, page_size,
+                d_seqlens, ws->scores, ws->pages, d_topk_pages, (int32_t)est_pages, page_size,
                 topk_pages, k_cap, 1, 2, num_chunks);
             return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
         }
@@ -1018,11 +1040,13 @@ int es_pillar_select_topk_pages(
             int eff_recent = recent_pages > rem_after_sink ? rem_after_sink : recent_pages;
             int recent_start = num_pages - eff_recent;
             if (recent_start < eff_sink) recent_start = eff_sink;
+            PhotonCandScratch* ws = get_photon_cand_scratch((cudaStream_t)stream);
+            if (!ws) return ES_ERR_CUDA;
             pillar_select_stage1_kernel<<<(unsigned)num_chunks, 256u, 0, (cudaStream_t)stream>>>(
-                ema_page_scores, num_pages, k_cap, eff_sink, recent_start, num_chunks, chunk_pages);
+                ema_page_scores, ws->scores, ws->pages, num_pages, k_cap, eff_sink, recent_start, num_chunks, chunk_pages);
             if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
             photon_select_stage2_merge_kernel<<<1, 256u, 0, (cudaStream_t)stream>>>(
-                (const int32_t*)nullptr, out_page_indices, num_pages, 0,
+                (const int32_t*)nullptr, ws->scores, ws->pages, out_page_indices, num_pages, 0,
                 top_k, k_cap, sink_pages, recent_pages, num_chunks);
             return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
         }

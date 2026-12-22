@@ -1,11 +1,23 @@
 #include "gdn_v2_wy_recur_common.cuh"
+#include "common/es_stream_scratch.cuh"
 #include <atomic>
+#include <mutex>
 
 using namespace gdn_wy_recur_internal;
 
 namespace {
 
-__device__ int g_gdn_kh_qk_done[GDN_KH_QK_DONE_CAP];
+struct GdnKhDirectStreamScratch {
+    int qk_done[GDN_KH_QK_DONE_CAP];
+};
+
+static GdnKhDirectStreamScratch* get_gdn_kh_stream_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<GdnKhDirectStreamScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, true, stream);
+}
 
 
 // ---------------------------------------------------------------------------
@@ -52,7 +64,8 @@ void gdn_prefill_kh_direct_v2_kernel(
     int32_t v_heads, int32_t v_dim,
     int32_t gf, int32_t cpk,
     int64_t conv_per_ls, int64_t ssm_per_ls,
-    int32_t slots, int32_t layer_idx)
+    int32_t slots, int32_t layer_idx,
+    GdnKhDirectStreamScratch* __restrict__ ws)
 {
     es_internal::es_pdl_wait();
     __shared__ GdnKhDirectSmem sm;
@@ -126,9 +139,9 @@ void gdn_prefill_kh_direct_v2_kernel(
     if constexpr (WRITE_QK_CONV == 2) {
         if (tid == 0) {
             int qk_idx = b * k_heads + kg;
-            int arrived = atomicAdd(&g_gdn_kh_qk_done[qk_idx], 1) + 1;
+            int arrived = atomicAdd(&ws->qk_done[qk_idx], 1) + 1;
             if (arrived == cpk) {
-                atomicExch(&g_gdn_kh_qk_done[qk_idx], 0);
+                atomicExch(&ws->qk_done[qk_idx], 0);
                 sm.sh_is_last = 1;
             }
         }
@@ -526,6 +539,9 @@ extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
     dim3 block(32, 8, 1);
     cudaError_t err = cudaSuccess;
 
+    GdnKhDirectStreamScratch* ws = get_gdn_kh_stream_scratch(cu_stream);
+    if (!ws) return ES_ERR_CUDA;
+
     if (state_is_f16) {
         if (qk_mode == 2) {
             err = gdn_launch_kernel_pdl(
@@ -536,7 +552,7 @@ extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
                 (const float*)A_log, (const float*)dt_bias,
                 d_slots, (half*)out, seqlen,
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf, cpk,
-                conv_per_ls, ssm_per_ls, slots, layer_idx);
+                conv_per_ls, ssm_per_ls, slots, layer_idx, ws);
         } else if (qk_mode == 1) {
             err = gdn_launch_kernel_pdl(
                 gdn_prefill_kh_direct_v2_kernel<true, 1>, grid, block, 0, cu_stream,
@@ -546,7 +562,7 @@ extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
                 (const float*)A_log, (const float*)dt_bias,
                 d_slots, (half*)out, seqlen,
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf, cpk,
-                conv_per_ls, ssm_per_ls, slots, layer_idx);
+                conv_per_ls, ssm_per_ls, slots, layer_idx, ws);
         } else {
             err = gdn_launch_kernel_pdl(
                 gdn_prefill_kh_direct_v2_kernel<true, 0>, grid, block, 0, cu_stream,
@@ -556,7 +572,7 @@ extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
                 (const float*)A_log, (const float*)dt_bias,
                 d_slots, (half*)out, seqlen,
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf, cpk,
-                conv_per_ls, ssm_per_ls, slots, layer_idx);
+                conv_per_ls, ssm_per_ls, slots, layer_idx, ws);
         }
     } else {
         if (qk_mode == 2) {
@@ -568,7 +584,7 @@ extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
                 (const float*)A_log, (const float*)dt_bias,
                 d_slots, (half*)out, seqlen,
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf, cpk,
-                conv_per_ls, ssm_per_ls, slots, layer_idx);
+                conv_per_ls, ssm_per_ls, slots, layer_idx, ws);
         } else if (qk_mode == 1) {
             err = gdn_launch_kernel_pdl(
                 gdn_prefill_kh_direct_v2_kernel<false, 1>, grid, block, 0, cu_stream,
@@ -578,7 +594,7 @@ extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
                 (const float*)A_log, (const float*)dt_bias,
                 d_slots, (half*)out, seqlen,
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf, cpk,
-                conv_per_ls, ssm_per_ls, slots, layer_idx);
+                conv_per_ls, ssm_per_ls, slots, layer_idx, ws);
         } else {
             err = gdn_launch_kernel_pdl(
                 gdn_prefill_kh_direct_v2_kernel<false, 0>, grid, block, 0, cu_stream,
@@ -588,7 +604,7 @@ extern "C" es_status_t es_gdn_prefill_kh_direct_v2(
                 (const float*)A_log, (const float*)dt_bias,
                 d_slots, (half*)out, seqlen,
                 num_k_heads, head_k_dim, num_v_heads, head_v_dim, gf, cpk,
-                conv_per_ls, ssm_per_ls, slots, layer_idx);
+                conv_per_ls, ssm_per_ls, slots, layer_idx, ws);
         }
     }
     if (err != cudaSuccess) {

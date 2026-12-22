@@ -1,4 +1,6 @@
 #include <atomic>
+#include <mutex>
+#include "common/es_stream_scratch.cuh"
 #include "moe/moe_common.cuh"
 
 namespace {
@@ -49,7 +51,14 @@ __device__ __forceinline__ uint32_t moe_gu_pdl_prefetch_u4(const uint32_t* ptr, 
 #endif
 
 constexpr int32_t MOE_GU_SPLITK_DONE_CAP = 2048;
-__device__ int g_moe_gu_splitk_done[MOE_GU_SPLITK_DONE_CAP];
+
+static int* moe_gu_get_splitk_done_stream(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<int>(
+        s_slots, s_ret, s_mu, nullptr, 0u, (size_t)MOE_GU_SPLITK_DONE_CAP, true, stream);
+}
 
 template <int cb, bool EVICT_FIRST>
 __device__ __forceinline__ void moe_gu_b3_wnt4_pipelined(
@@ -192,6 +201,7 @@ void moe_exl3_gate_up_splitk_kernel(
     const void* const* __restrict__ d_up_suh,
     const void* const* __restrict__ d_up_svh,
     float* __restrict__ partials,
+    int* __restrict__ done_counters,
     half* __restrict__ act_buf,
     int32_t hidden_dim,
     int32_t inter_dim,
@@ -478,15 +488,15 @@ void moe_exl3_gate_up_splitk_kernel(
         int prev;
         asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], %2;\n"
                      : "=r"(prev)
-                     : "l"(&g_moe_gu_splitk_done[counter_idx]), "r"(1)
+                     : "l"(&done_counters[counter_idx]), "r"(1)
                      : "memory");
         const int done = prev + 1;
 #else
         __threadfence();
-        const int done = atomicAdd(&g_moe_gu_splitk_done[counter_idx], 1) + 1;
+        const int done = atomicAdd(&done_counters[counter_idx], 1) + 1;
 #endif
         if (done == expected_contribs) {
-            atomicExch(&g_moe_gu_splitk_done[counter_idx], 0);
+            atomicExch(&done_counters[counter_idx], 0);
             sh_is_last = 1;
         } else {
             sh_is_last = 0;
@@ -1052,6 +1062,8 @@ static cudaError_t launch_moe_gu_decode_evict(
         constexpr int SPLIT_K = 1;
         es_internal::MoeStaticBufs sbufs{};
         if (!es_internal::get_moe_static_bufs_stream(&sbufs, stream)) return cudaErrorInvalidSymbol;
+        int* d_done = moe_gu_get_splitk_done_stream(stream);
+        if (!d_done) return cudaErrorMemoryAllocation;
         float* d_partials = sbufs.splitk_partials;
 
         dim3 sk_grid((unsigned)gu_sk_nblocks, (unsigned)top_k, (unsigned)(rows * SPLIT_K * 2));
@@ -1061,7 +1073,7 @@ static cudaError_t launch_moe_gu_decode_evict(
             hidden_f16, d_expert_ids, d_weights,
             d_gate_trellis, d_gate_suh, d_gate_svh,
             d_up_trellis, d_up_suh, d_up_svh,
-            d_partials, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, d_down_suh);
+            d_partials, d_done, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, d_down_suh);
     }
     const int32_t num_sms = moe_gu_device_sm_count();
     const int32_t sk2_ctas = gu_sk_nblocks * top_k * rows * 4;
@@ -1074,6 +1086,8 @@ static cudaError_t launch_moe_gu_decode_evict(
         constexpr int SPLIT_K = 2;
         es_internal::MoeStaticBufs sbufs{};
         if (!es_internal::get_moe_static_bufs_stream(&sbufs, stream)) return cudaErrorInvalidSymbol;
+        int* d_done = moe_gu_get_splitk_done_stream(stream);
+        if (!d_done) return cudaErrorMemoryAllocation;
         float* d_partials = sbufs.splitk_partials;
 
         dim3 sk_grid((unsigned)gu_sk_nblocks, (unsigned)top_k, (unsigned)(rows * SPLIT_K * 2));
@@ -1083,13 +1097,15 @@ static cudaError_t launch_moe_gu_decode_evict(
             hidden_f16, d_expert_ids, d_weights,
             d_gate_trellis, d_gate_suh, d_gate_svh,
             d_up_trellis, d_up_suh, d_up_svh,
-            d_partials, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, d_down_suh);
+            d_partials, d_done, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, d_down_suh);
     }
     constexpr int SPLIT_K = 4;
     size_t need_floats = (size_t)rows * (size_t)top_k * (size_t)SPLIT_K * 2 * (size_t)inter_dim;
     if (base_ctas <= 256 && hidden_dim >= 512 && (hidden_dim & 127) == 0 && need_floats <= MOE_SPLITK_PARTIALS_CAP) {
         es_internal::MoeStaticBufs sbufs{};
         if (!es_internal::get_moe_static_bufs_stream(&sbufs, stream)) return cudaErrorInvalidSymbol;
+        int* d_done = moe_gu_get_splitk_done_stream(stream);
+        if (!d_done) return cudaErrorMemoryAllocation;
         float* d_partials = sbufs.splitk_partials;
 
         dim3 sk_grid((unsigned)gu_sk_nblocks, (unsigned)top_k, (unsigned)(rows * SPLIT_K * 2));
@@ -1099,7 +1115,7 @@ static cudaError_t launch_moe_gu_decode_evict(
             hidden_f16, d_expert_ids, d_weights,
             d_gate_trellis, d_gate_suh, d_gate_svh,
             d_up_trellis, d_up_suh, d_up_svh,
-            d_partials, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, d_down_suh);
+            d_partials, d_done, act_buf, hidden_dim, inter_dim, top_k, d_gate_bpw, d_up_bpw, d_down_suh);
     }
     dim3 gu_grid((unsigned)gu_nblocks, (unsigned)top_k, (unsigned)rows);
     return es_internal::launch_kernel_pdl(

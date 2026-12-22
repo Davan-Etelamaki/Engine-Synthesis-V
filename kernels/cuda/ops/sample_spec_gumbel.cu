@@ -649,9 +649,11 @@ __device__ __forceinline__ int32_t leviathan_parallel_cdf_sample_f16(
             if (isfinite(lv)) {
                 if (residual_mode) {
                     const float pv = expf((lv - gmax) * inv_temp) * inv_gsum;
-                    w = (v == reject_tok) ? fmaxf(0.0f, pv - reject_q) : pv;
+                    const float raw_w = (v == reject_tok) ? (pv - reject_q) : pv;
+                    w = (isfinite(raw_w) && raw_w > 0.0f) ? raw_w : 0.0f;
                 } else {
-                    w = expf((lv - gmax) * inv_temp);
+                    const float raw_w = expf((lv - gmax) * inv_temp);
+                    w = (isfinite(raw_w) && raw_w > 0.0f) ? raw_w : 0.0f;
                 }
             }
         }
@@ -810,15 +812,19 @@ void spec_leviathan_verify_f16_kernel(
             continue;
         }
 
-        // First rejection at position i: compute exact full-vocab residual norm(max(0, p(v) - q(v))).
+        // First rejection at position i: compute residual r(v) = max(0, p(v) - q_i * 1[v == d_i]).
+        // Note: API provides scalar draft_probs[i] = q(d_i) only (not full q(v) over vocab).
         float local_rsum = 0.0f;
-        if (isfinite(gmax) && gsum > 0.0f) {
-            const float inv_gsum = 1.0f / gsum;
+        const float inv_gsum = (isfinite(gmax) && isfinite(gsum) && gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+        if (inv_gsum > 0.0f && isfinite(inv_gsum)) {
             for (int v = tid; v < vocab; v += (int)blockDim.x) {
                 const float lv = __half2float(row[v]);
-                float pv = isfinite(lv) ? (expf((lv - gmax) * inv_temp) * inv_gsum) : 0.0f;
-                float rv = (v == d_i) ? fmaxf(0.0f, pv - q_i) : pv;
-                local_rsum += rv;
+                if (!isfinite(lv)) continue;
+                const float pv = expf((lv - gmax) * inv_temp) * inv_gsum;
+                const float raw_rv = (v == d_i) ? (pv - q_i) : pv;
+                if (isfinite(raw_rv) && raw_rv > 0.0f) {
+                    local_rsum += raw_rv;
+                }
             }
         }
         const float rsum = sample_block_sum(local_rsum, sh_val, num_warps);
@@ -833,7 +839,7 @@ void spec_leviathan_verify_f16_kernel(
 
         const float u_bonus = leviathan_counter_u01(seed, (uint64_t)(draft_len + 1)) * rsum;
         const int32_t chosen = leviathan_parallel_cdf_sample_f16(
-            row, vocab, gmax, inv_temp, 1.0f / gsum,
+            row, vocab, gmax, inv_temp, inv_gsum,
             true, d_i, q_i, u_bonus, fallback_tok,
             sh_val, sh_idx);
         if (tid == 0) {
@@ -915,14 +921,25 @@ namespace {
 constexpr int LEV_MAX_DRAFT = 32;
 constexpr int LEV_GRID_X = 64;
 
-__device__ float g_lev_part_max[LEV_MAX_DRAFT * LEV_GRID_X];
-__device__ float g_lev_part_sum[LEV_MAX_DRAFT * LEV_GRID_X];
-__device__ int32_t g_lev_part_idx[LEV_MAX_DRAFT * LEV_GRID_X];
+struct LevPartScratch {
+    float max[LEV_MAX_DRAFT * LEV_GRID_X];
+    float sum[LEV_MAX_DRAFT * LEV_GRID_X];
+    int32_t idx[LEV_MAX_DRAFT * LEV_GRID_X];
+};
+
+static LevPartScratch* get_lev_part_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<LevPartScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, false, stream);
+}
 
 __global__ void spec_leviathan_accept_stage1_f32(
     const float* __restrict__ logits_f32,
     int vocab,
-    float inv_temp)
+    float inv_temp,
+    LevPartScratch* __restrict__ ws)
 {
     const int row_i = (int)blockIdx.y;
     const int cta_x = (int)blockIdx.x;
@@ -983,29 +1000,29 @@ __global__ void spec_leviathan_accept_stage1_f32(
 
     if (warp == 0) {
         float wm = (lane < num_warps) ? sh_m[lane] : -INFINITY;
-        float ws = (lane < num_warps) ? sh_s[lane] : 0.0f;
+        float wsum = (lane < num_warps) ? sh_s[lane] : 0.0f;
         int32_t wi = (lane < num_warps) ? sh_i[lane] : -1;
         for (int off = 16; off > 0; off >>= 1) {
             float om = __shfl_xor_sync(0xFFFFFFFFu, wm, off);
-            float os = __shfl_xor_sync(0xFFFFFFFFu, ws, off);
+            float os = __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
             int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
             if (om > wm || (om == wm && oi >= 0 && (wi < 0 || oi < wi))) {
                 if (isfinite(wm)) {
-                    ws = os + ws * expf((wm - om) * inv_temp);
+                    wsum = os + wsum * expf((wm - om) * inv_temp);
                 } else {
-                    ws = os;
+                    wsum = os;
                 }
                 wm = om;
                 wi = oi;
             } else if (isfinite(om)) {
-                ws += os * expf((om - wm) * inv_temp);
+                wsum += os * expf((om - wm) * inv_temp);
             }
         }
         if (lane == 0) {
             const int slot = row_i * LEV_GRID_X + cta_x;
-            g_lev_part_max[slot] = wm;
-            g_lev_part_sum[slot] = ws;
-            g_lev_part_idx[slot] = wi;
+            ws->max[slot] = wm;
+            ws->sum[slot] = wsum;
+            ws->idx[slot] = wi;
         }
     }
 }
@@ -1017,7 +1034,8 @@ __global__ void spec_leviathan_accept_stage2_f32(
     int draft_len,
     int vocab,
     float temperature,
-    uint64_t seed)
+    uint64_t seed,
+    const LevPartScratch* __restrict__ ws)
 {
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
@@ -1034,29 +1052,29 @@ __global__ void spec_leviathan_accept_stage2_f32(
 
     for (int i = 0; i < draft_len; ++i) {
         const int base = i * LEV_GRID_X;
-        float wm = (tid < LEV_GRID_X) ? g_lev_part_max[base + tid] : -INFINITY;
-        float ws = (tid < LEV_GRID_X) ? g_lev_part_sum[base + tid] : 0.0f;
-        int32_t wi = (tid < LEV_GRID_X) ? g_lev_part_idx[base + tid] : -1;
+        float wm = (tid < LEV_GRID_X) ? ws->max[base + tid] : -INFINITY;
+        float wsum = (tid < LEV_GRID_X) ? ws->sum[base + tid] : 0.0f;
+        int32_t wi = (tid < LEV_GRID_X) ? ws->idx[base + tid] : -1;
 
         for (int off = 16; off > 0; off >>= 1) {
             float om = __shfl_xor_sync(0xFFFFFFFFu, wm, off);
-            float os = __shfl_xor_sync(0xFFFFFFFFu, ws, off);
+            float os = __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
             int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
             if (om > wm || (om == wm && oi >= 0 && (wi < 0 || oi < wi))) {
                 if (isfinite(wm)) {
-                    ws = os + ws * expf((wm - om) * inv_temp);
+                    wsum = os + wsum * expf((wm - om) * inv_temp);
                 } else {
-                    ws = os;
+                    wsum = os;
                 }
                 wm = om;
                 wi = oi;
             } else if (isfinite(om)) {
-                ws += os * expf((om - wm) * inv_temp);
+                wsum += os * expf((om - wm) * inv_temp);
             }
         }
         if (lane == 0 && warp < 8) {
             sh_m[warp] = wm;
-            sh_s[warp] = ws;
+            sh_s[warp] = wsum;
             sh_i[warp] = wi;
         }
         __syncthreads();
@@ -1137,12 +1155,14 @@ extern "C" int es_spec_leviathan_accept_f32(
         return ES_ERR_INVALID_ARG;
     }
     cudaStream_t cu_stream = (cudaStream_t)stream;
+    LevPartScratch* ws = get_lev_part_scratch(cu_stream);
+    if (!ws) return ES_ERR_CUDA;
     const float inv_temp = (temperature > 0.0f) ? (1.0f / temperature) : 1.0f;
     dim3 grid1((unsigned)LEV_GRID_X, (unsigned)draft_len, 1u);
-    spec_leviathan_accept_stage1_f32<<<grid1, 256, 0, cu_stream>>>(logits_f32, vocab, inv_temp);
+    spec_leviathan_accept_stage1_f32<<<grid1, 256, 0, cu_stream>>>(logits_f32, vocab, inv_temp, ws);
     if (cudaGetLastError() != cudaSuccess) return ES_ERR_CUDA;
     spec_leviathan_accept_stage2_f32<<<1, 64, 0, cu_stream>>>(
-        out_accepted_count, logits_f32, draft_tokens, draft_len, vocab, temperature, (uint64_t)seed);
+        out_accepted_count, logits_f32, draft_tokens, draft_len, vocab, temperature, (uint64_t)seed, ws);
     return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
 }
 

@@ -441,6 +441,7 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 				return error('reallocate_kv_gdn_arenas(nemochonk): cannot shrink dsa_kv_cap ${m.nc.dsa_kv_cap} -> ${eff_cap} below live slot ${sid} len=${kv_len}')
 			}
 		}
+		m.resize_nemochonk_slots(new_max_batch)!
 		if new_max_batch != m.cfg.max_batch_size || eff_cap != m.nc.dsa_kv_cap {
 			if m.nc.decode_graph_captured.len > 0 {
 				m.nc.decode_graph.invalidate_captured()
@@ -451,7 +452,6 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 				m.nc.verify_graph_captured.clear()
 			}
 		}
-		m.resize_nemochonk_slots(new_max_batch)!
 		m.cfg.max_batch_size = new_max_batch
 		m.cfg.max_seq_len = new_max_seq
 		m.cfg.total_kv_tokens = new_total_kv_tokens
@@ -469,13 +469,6 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 		}
 	}
 	prev_max_batch := m.cfg.max_batch_size
-	m.graph_runner.destroy()
-	if m.mtp_head.step_graph != unsafe { nil } || m.mtp_head.step_exec != unsafe { nil } {
-		cuda.graph_destroy_pair(m.mtp_head.step_graph, m.mtp_head.step_exec)
-		m.mtp_head.step_graph = unsafe { nil }
-		m.mtp_head.step_exec = unsafe { nil }
-		m.mtp_head.step_graph_captured = false
-	}
 
 	mut n_attn := if m.qsa_layers.len > 0 { m.qsa_layers.len } else { 1 }
 	if m.manifest.cfg.has_mtp || m.manifest.cfg.mtp_num_hidden_layers > 0 {
@@ -536,7 +529,117 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 			return error('insufficient VRAM headroom to grow dynamic arena by ${extra} B')
 		}
 	}
-	m.device_arena.reallocate_dynamic(kv_sz, sk_sz, gdn_sz)!
+	// Transactional staging: allocate, zero/init, and validate side buffers BEFORE
+	// replacing the live dynamic arena, freeing old buffers, or mutating m.cfg / pointers.
+	has_cuda_live := !m.device_arena.dry_run && cuda.is_cuda_enabled()
+	mut staged_cs := unsafe { &f32(nil) }
+	mut staged_sh := unsafe { &i32(nil) }
+	if has_cuda_live {
+		if m.ple_state.conv_state_dev != unsafe { nil } && new_max_batch > m.ple_state.conv_state_slots {
+			dilation := if m.manifest.cfg.ngram_size > 0 { m.manifest.cfg.ngram_size } else { 3 }
+			k_sz := if m.manifest.cfg.ple_conv_kernel_size > 0 {
+				m.manifest.cfg.ple_conv_kernel_size
+			} else {
+				4
+			}
+			win := if k_sz > 1 { (k_sz - 1) * dilation } else { 0 }
+			hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
+			hidden_dim := if m.manifest.cfg.hidden_size > 0 {
+				m.manifest.cfg.hidden_size
+			} else {
+				4096
+			}
+			if win > 0 {
+				cs_bytes := u64(new_max_batch) * u64(win) * u64(hc_mult * hidden_dim) * 4
+				new_cs := cuda.malloc_device(cs_bytes) or {
+					return error('reallocate_kv_gdn_arenas: conv_state_dev malloc_device(${cs_bytes} B) failed: ${err}')
+				}
+				rc_ms := cuda.memset_async(new_cs, 0, cs_bytes, m.streams.compute)
+				if rc_ms != 0 {
+					cuda.free_device(new_cs)
+					return error('reallocate_kv_gdn_arenas: conv_state_dev memset_async rc=${rc_ms}')
+				}
+				staged_cs = unsafe { &f32(new_cs) }
+			}
+		}
+		if m.ple_state.d_slot_tok_hist != unsafe { nil } && new_max_batch > prev_max_batch {
+			if ple := m.ple {
+				ctx := if ple.ngram_size > 1 { ple.ngram_size - 1 } else { 0 }
+				if ctx > 0 {
+					hist_elems := new_max_batch * ctx
+					hist_bytes := u64(hist_elems) * 4
+					new_sh := cuda.malloc_device(hist_bytes) or {
+						if staged_cs != unsafe { nil } {
+							rc_sc := cuda.stream_synchronize(m.streams.compute)
+							if rc_sc != 0 {
+								eprintln('[qwen4] ERROR: reallocate_kv_gdn_arenas cleanup stream_synchronize rc=${rc_sc}')
+								return error('reallocate_kv_gdn_arenas: d_slot_tok_hist malloc_device(${hist_bytes} B) failed: ${err} (cleanup stream_synchronize rc=${rc_sc})')
+							}
+							cuda.free_device(voidptr(staged_cs))
+						}
+						return error('reallocate_kv_gdn_arenas: d_slot_tok_hist malloc_device(${hist_bytes} B) failed: ${err}')
+					}
+					mut init_hist := []i32{len: hist_elems, init: i32(ple.eos_token_id)}
+					rc_h := cuda.memcpy_sync(new_sh, init_hist.data, hist_bytes, cuda.cuda_memcpy_host_to_device)
+					if rc_h != 0 {
+						cuda.free_device(new_sh)
+						if staged_cs != unsafe { nil } {
+							rc_sc := cuda.stream_synchronize(m.streams.compute)
+							if rc_sc != 0 {
+								eprintln('[qwen4] ERROR: reallocate_kv_gdn_arenas cleanup stream_synchronize rc=${rc_sc}')
+								return error('reallocate_kv_gdn_arenas: d_slot_tok_hist init memcpy_sync rc=${rc_h} (cleanup stream_synchronize rc=${rc_sc})')
+							}
+							cuda.free_device(voidptr(staged_cs))
+						}
+						return error('reallocate_kv_gdn_arenas: d_slot_tok_hist init memcpy_sync rc=${rc_h}')
+					}
+					old_elems := prev_max_batch * ctx
+					if old_elems > 0 {
+						rc_c := cuda.memcpy_sync(new_sh, voidptr(m.ple_state.d_slot_tok_hist), u64(old_elems) * 4, cuda.cuda_memcpy_device_to_device)
+						if rc_c != 0 {
+							cuda.free_device(new_sh)
+							if staged_cs != unsafe { nil } {
+								rc_sc := cuda.stream_synchronize(m.streams.compute)
+								if rc_sc != 0 {
+									eprintln('[qwen4] ERROR: reallocate_kv_gdn_arenas cleanup stream_synchronize rc=${rc_sc}')
+									return error('reallocate_kv_gdn_arenas: d_slot_tok_hist preserve memcpy_sync rc=${rc_c} (cleanup stream_synchronize rc=${rc_sc})')
+								}
+								cuda.free_device(voidptr(staged_cs))
+							}
+							return error('reallocate_kv_gdn_arenas: d_slot_tok_hist preserve memcpy_sync rc=${rc_c}')
+						}
+					}
+					staged_sh = unsafe { &i32(new_sh) }
+				}
+			}
+		}
+	}
+	m.device_arena.reallocate_dynamic(kv_sz, sk_sz, gdn_sz) or {
+		if staged_cs != unsafe { nil } {
+			rc_sc := cuda.stream_synchronize(m.streams.compute)
+			if rc_sc != 0 {
+				eprintln('[qwen4] ERROR: reallocate_kv_gdn_arenas cleanup stream_synchronize rc=${rc_sc}')
+				if staged_sh != unsafe { nil } {
+					cuda.free_device(voidptr(staged_sh))
+				}
+				return error('${err} (cleanup stream_synchronize rc=${rc_sc})')
+			}
+			cuda.free_device(voidptr(staged_cs))
+		}
+		if staged_sh != unsafe { nil } {
+			cuda.free_device(voidptr(staged_sh))
+		}
+		return err
+	}
+	// Commit point: dynamic arena allocation succeeded; invalidate old graphs,
+	// swap in staged buffers, update cfg/pointers, and zero new regions loudly.
+	m.graph_runner.destroy()
+	if m.mtp_head.step_graph != unsafe { nil } || m.mtp_head.step_exec != unsafe { nil } {
+		cuda.graph_destroy_pair(m.mtp_head.step_graph, m.mtp_head.step_exec)
+		m.mtp_head.step_graph = unsafe { nil }
+		m.mtp_head.step_exec = unsafe { nil }
+		m.mtp_head.step_graph_captured = false
+	}
 	m.cfg.max_batch_size = new_max_batch
 	m.cfg.max_seq_len = new_max_seq
 	m.cfg.total_kv_tokens = new_total_kv_tokens
@@ -596,73 +699,49 @@ pub fn (mut m Qwen4ExpModel) reallocate_kv_gdn_arenas(new_max_batch int, new_max
 	m.kv_bufs.fp16_slab = []i32{len: slab_n, init: i32(-1)}
 	m.kv_bufs.fp16_slab_pos = 0
 	m.kv_bufs.last_md_bsz = 0
-	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
-		if m.ple_state.conv_state_dev != unsafe { nil } && new_max_batch > m.ple_state.conv_state_slots {
-			dilation := if m.manifest.cfg.ngram_size > 0 { m.manifest.cfg.ngram_size } else { 3 }
-			k_sz := if m.manifest.cfg.ple_conv_kernel_size > 0 {
-				m.manifest.cfg.ple_conv_kernel_size
-			} else {
-				4
-			}
-			win := if k_sz > 1 { (k_sz - 1) * dilation } else { 0 }
-			hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
-			hidden_dim := if m.manifest.cfg.hidden_size > 0 {
-				m.manifest.cfg.hidden_size
-			} else {
-				4096
-			}
-			if win > 0 {
-				cs_bytes := u64(new_max_batch) * u64(win) * u64(hc_mult * hidden_dim) * 4
-				new_cs := unsafe { &f32(cuda.malloc_device(cs_bytes)!) }
+	if has_cuda_live {
+		if staged_cs != unsafe { nil } {
+			if m.ple_state.conv_state_dev != unsafe { nil } {
 				cuda.free_device(voidptr(m.ple_state.conv_state_dev))
-				m.ple_state.conv_state_dev = new_cs
-				m.ple_state.conv_state_slots = new_max_batch
-				rc_ms := cuda.memset_async(voidptr(m.ple_state.conv_state_dev), 0, cs_bytes, m.streams.compute)
-				if rc_ms != 0 {
-					return error('reallocate_kv_gdn_arenas: conv_state_dev memset_async rc=${rc_ms}')
-				}
 			}
+			m.ple_state.conv_state_dev = staged_cs
+			m.ple_state.conv_state_slots = new_max_batch
 		}
-		if m.ple_state.d_slot_tok_hist != unsafe { nil } && new_max_batch > prev_max_batch {
-			if ple := m.ple {
-				ctx := if ple.ngram_size > 1 { ple.ngram_size - 1 } else { 0 }
-				if ctx > 0 {
-					hist_elems := new_max_batch * ctx
-					hist_bytes := u64(hist_elems) * 4
-					new_sh := unsafe { &i32(cuda.malloc_device(hist_bytes)!) }
-					mut init_hist := []i32{len: hist_elems, init: i32(ple.eos_token_id)}
-					rc_h := cuda.memcpy_sync(voidptr(new_sh), init_hist.data, hist_bytes, cuda.cuda_memcpy_host_to_device)
-					if rc_h != 0 {
-						cuda.free_device(voidptr(new_sh))
-						return error('reallocate_kv_gdn_arenas: d_slot_tok_hist init memcpy_sync rc=${rc_h}')
-					}
-					old_elems := prev_max_batch * ctx
-					if old_elems > 0 {
-						rc_c := cuda.memcpy_sync(voidptr(new_sh), voidptr(m.ple_state.d_slot_tok_hist), u64(old_elems) * 4, cuda.cuda_memcpy_device_to_device)
-						if rc_c != 0 {
-							cuda.free_device(voidptr(new_sh))
-							return error('reallocate_kv_gdn_arenas: d_slot_tok_hist preserve memcpy_sync rc=${rc_c}')
-						}
-					}
-					cuda.free_device(voidptr(m.ple_state.d_slot_tok_hist))
-					m.ple_state.d_slot_tok_hist = new_sh
-				}
+		if staged_sh != unsafe { nil } {
+			if m.ple_state.d_slot_tok_hist != unsafe { nil } {
+				cuda.free_device(voidptr(m.ple_state.d_slot_tok_hist))
 			}
+			m.ple_state.d_slot_tok_hist = staged_sh
 		}
 		if m.kv_bufs.page_fp16_slot != unsafe { nil } {
-			cuda.memset_async(voidptr(m.kv_bufs.page_fp16_slot), 0xff, 4 * 1024 * 1024, m.streams.compute)
+			rc_pf := cuda.memset_async(voidptr(m.kv_bufs.page_fp16_slot), 0xff, 4 * 1024 * 1024, m.streams.compute)
+			if rc_pf != 0 {
+				return error('reallocate_kv_gdn_arenas: page_fp16_slot memset_async rc=${rc_pf}')
+			}
 		}
 		if kv_sz > 0 && m.kv_bufs.k_nvfp4 != unsafe { nil } {
-			cuda.memset_async(m.kv_bufs.k_nvfp4, 0, kv_sz, m.streams.compute)
+			rc_kv := cuda.memset_async(m.kv_bufs.k_nvfp4, 0, kv_sz, m.streams.compute)
+			if rc_kv != 0 {
+				return error('reallocate_kv_gdn_arenas: kv_pool memset_async rc=${rc_kv}')
+			}
 		}
 		if sk_sz > 0 && m.kv_bufs.sealkv_fp16 != unsafe { nil } {
-			cuda.memset_async(m.kv_bufs.sealkv_fp16, 0, sk_sz, m.streams.compute)
+			rc_sk := cuda.memset_async(m.kv_bufs.sealkv_fp16, 0, sk_sz, m.streams.compute)
+			if rc_sk != 0 {
+				return error('reallocate_kv_gdn_arenas: sealkv_fp16 memset_async rc=${rc_sk}')
+			}
 		}
 		if has_gdn && gdn_sz > 0 && m.gdn_bufs.base_conv_state != unsafe { nil } {
-			cuda.memset_async(m.gdn_bufs.base_conv_state, 0, gdn_sz, m.streams.compute)
+			rc_gdn := cuda.memset_async(m.gdn_bufs.base_conv_state, 0, gdn_sz, m.streams.compute)
+			if rc_gdn != 0 {
+				return error('reallocate_kv_gdn_arenas: gdn_base memset_async rc=${rc_gdn}')
+			}
 		}
 		if has_gdn && m.gdn_bufs.verify_ring_base != unsafe { nil } && m.gdn_bufs.verify_ring_bytes > 0 {
-			cuda.memset_async(m.gdn_bufs.verify_ring_base, 0, m.gdn_bufs.verify_ring_bytes, m.streams.compute)
+			rc_vr := cuda.memset_async(m.gdn_bufs.verify_ring_base, 0, m.gdn_bufs.verify_ring_bytes, m.streams.compute)
+			if rc_vr != 0 {
+				return error('reallocate_kv_gdn_arenas: verify_ring memset_async rc=${rc_vr}')
+			}
 		}
 		if m.gdn_bufs.deltalog_base != unsafe { nil } {
 			cuda.free_device(m.gdn_bufs.deltalog_base)
