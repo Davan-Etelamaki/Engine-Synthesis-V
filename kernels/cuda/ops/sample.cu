@@ -1,25 +1,38 @@
 #include "sample_internal.cuh"
+#include "common/es_stream_scratch.cuh"
+#include <mutex>
 
 using namespace es_internal_sample;
 
 namespace {
 
-__device__ float g_argmax_partial_val[ARGMAX_MAX_BSZ * ARGMAX_GRID_X];
-__device__ int32_t g_argmax_partial_idx[ARGMAX_MAX_BSZ * ARGMAX_GRID_X];
-__device__ float g_argmax_partial_sum[ARGMAX_MAX_BSZ * ARGMAX_GRID_X];
-__device__ float g_sample_partial_min[ARGMAX_MAX_BSZ * ARGMAX_GRID_X];
-__device__ float g_sample_hist_mass[ARGMAX_MAX_BSZ * SAMPLE_HIST_BINS];
-__device__ uint32_t g_sample_hist_cnt[ARGMAX_MAX_BSZ * SAMPLE_HIST_BINS];
-__device__ SampleRowState g_sample_state[ARGMAX_MAX_BSZ];
-__device__ float g_sample_cand_val[ARGMAX_MAX_BSZ * SAMPLE_CAND_MAX];
-__device__ int32_t g_sample_cand_id[ARGMAX_MAX_BSZ * SAMPLE_CAND_MAX];
-__device__ uint32_t g_sample_strict_cnt[ARGMAX_MAX_BSZ];
-__device__ uint32_t g_sample_bnd_cnt[ARGMAX_MAX_BSZ];
+struct SampleTopKScratch {
+    float argmax_partial_val[ARGMAX_MAX_BSZ * ARGMAX_GRID_X];
+    int32_t argmax_partial_idx[ARGMAX_MAX_BSZ * ARGMAX_GRID_X];
+    float argmax_partial_sum[ARGMAX_MAX_BSZ * ARGMAX_GRID_X];
+    float sample_partial_min[ARGMAX_MAX_BSZ * ARGMAX_GRID_X];
+    float sample_hist_mass[ARGMAX_MAX_BSZ * SAMPLE_HIST_BINS];
+    uint32_t sample_hist_cnt[ARGMAX_MAX_BSZ * SAMPLE_HIST_BINS];
+    SampleRowState sample_state[ARGMAX_MAX_BSZ];
+    float sample_cand_val[ARGMAX_MAX_BSZ * SAMPLE_CAND_MAX];
+    int32_t sample_cand_id[ARGMAX_MAX_BSZ * SAMPLE_CAND_MAX];
+    uint32_t sample_strict_cnt[ARGMAX_MAX_BSZ];
+    uint32_t sample_bnd_cnt[ARGMAX_MAX_BSZ];
+};
+
+static SampleTopKScratch* get_sample_topk_scratch(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_retired[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<SampleTopKScratch>(
+        s_slots, s_retired, s_mu, nullptr, 0u, 1u, false, stream);
+}
 
 __global__ void sample_stats_stage1_kernel(
     const float* __restrict__ logits,
     int32_t vocab_size,
-    float inv_temp)
+    float inv_temp,
+    SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_val[32];
     __shared__ int32_t sh_idx[32];
@@ -89,10 +102,10 @@ __global__ void sample_stats_stage1_kernel(
         &best_v, &best_i, &best_s, &best_min);
     if (tid == 0) {
         const int out_off = b * ARGMAX_GRID_X + cta;
-        g_argmax_partial_val[out_off] = best_v;
-        g_argmax_partial_idx[out_off] = best_i;
-        g_argmax_partial_sum[out_off] = best_s;
-        g_sample_partial_min[out_off] = best_min;
+        ws->argmax_partial_val[out_off] = best_v;
+        ws->argmax_partial_idx[out_off] = best_i;
+        ws->argmax_partial_sum[out_off] = best_s;
+        ws->sample_partial_min[out_off] = best_min;
     }
 }
 
@@ -102,7 +115,8 @@ __global__ void sample_pure_temp_stage2_kernel(
     float* __restrict__ d_out_logprobs,
     int32_t vocab_size,
     float inv_temp,
-    uint64_t rng_seed)
+    uint64_t rng_seed,
+    const SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_val[32];
     __shared__ int32_t sh_idx[32];
@@ -119,9 +133,9 @@ __global__ void sample_pure_temp_stage2_kernel(
     const int num_warps = blockDim.x >> 5;
     const int base = b * ARGMAX_GRID_X;
 
-    float v = (tid < ARGMAX_GRID_X) ? g_argmax_partial_val[base + tid] : -INFINITY;
-    int32_t idx = (tid < ARGMAX_GRID_X) ? g_argmax_partial_idx[base + tid] : -1;
-    float s = (tid < ARGMAX_GRID_X) ? g_argmax_partial_sum[base + tid] : 0.0f;
+    float v = (tid < ARGMAX_GRID_X) ? ws->argmax_partial_val[base + tid] : -INFINITY;
+    int32_t idx = (tid < ARGMAX_GRID_X) ? ws->argmax_partial_idx[base + tid] : -1;
+    float s = (tid < ARGMAX_GRID_X) ? ws->argmax_partial_sum[base + tid] : 0.0f;
 
     float gmax = -INFINITY;
     int32_t gid = -1;
@@ -211,7 +225,8 @@ __global__ void sample_stats_stage2_kernel(
     int32_t* __restrict__ d_out_tokens,
     float* __restrict__ d_out_logprobs,
     float inv_temp,
-    float top_p)
+    float top_p,
+    SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_val[32];
     __shared__ int32_t sh_idx[32];
@@ -225,14 +240,14 @@ __global__ void sample_stats_stage2_kernel(
 
     // Clear per-row histogram buffers for the upcoming pass.
     if (tid < SAMPLE_HIST_BINS) {
-        g_sample_hist_mass[b * SAMPLE_HIST_BINS + tid] = 0.0f;
-        g_sample_hist_cnt[b * SAMPLE_HIST_BINS + tid] = 0u;
+        ws->sample_hist_mass[b * SAMPLE_HIST_BINS + tid] = 0.0f;
+        ws->sample_hist_cnt[b * SAMPLE_HIST_BINS + tid] = 0u;
     }
 
-    float v = (tid < ARGMAX_GRID_X) ? g_argmax_partial_val[base + tid] : -INFINITY;
-    int32_t idx = (tid < ARGMAX_GRID_X) ? g_argmax_partial_idx[base + tid] : -1;
-    float s = (tid < ARGMAX_GRID_X) ? g_argmax_partial_sum[base + tid] : 0.0f;
-    float mn = (tid < ARGMAX_GRID_X) ? g_sample_partial_min[base + tid] : INFINITY;
+    float v = (tid < ARGMAX_GRID_X) ? ws->argmax_partial_val[base + tid] : -INFINITY;
+    int32_t idx = (tid < ARGMAX_GRID_X) ? ws->argmax_partial_idx[base + tid] : -1;
+    float s = (tid < ARGMAX_GRID_X) ? ws->argmax_partial_sum[base + tid] : 0.0f;
+    float mn = (tid < ARGMAX_GRID_X) ? ws->sample_partial_min[base + tid] : INFINITY;
 
     float gmax = -INFINITY;
     int32_t gid = -1;
@@ -244,8 +259,8 @@ __global__ void sample_stats_stage2_kernel(
         &gmax, &gid, &gsum, &gmin);
 
     if (tid == 0) {
-        g_sample_strict_cnt[b] = 0u;
-        g_sample_bnd_cnt[b] = 0u;
+        ws->sample_strict_cnt[b] = 0u;
+        ws->sample_bnd_cnt[b] = 0u;
         SampleRowState st;
         st.global_max = gmax;
         st.total_sum = gsum;
@@ -270,7 +285,7 @@ __global__ void sample_stats_stage2_kernel(
             st.done = 0u;
             st.refine_done = (st.u_lo == st.u_hi) ? 1u : 0u;
         }
-        g_sample_state[b] = st;
+        ws->sample_state[b] = st;
     }
 }
 
@@ -278,13 +293,14 @@ template <bool IS_TOPP>
 __global__ void sample_hist_pass_kernel(
     const float* __restrict__ logits,
     int32_t vocab_size,
-    float inv_temp)
+    float inv_temp,
+    SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_mass[SAMPLE_HIST_BINS];
     __shared__ uint32_t sh_cnt[SAMPLE_HIST_BINS];
 
     const int b = blockIdx.y;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done || st.refine_done) return;
 
     const int cta = blockIdx.x;
@@ -353,38 +369,38 @@ __global__ void sample_hist_pass_kernel(
     if constexpr (IS_TOPP) {
         float m = sh_mass[tid];
         if (m > 0.0f) {
-            atomicAdd(&g_sample_hist_mass[b * SAMPLE_HIST_BINS + tid], m);
+            atomicAdd(&ws->sample_hist_mass[b * SAMPLE_HIST_BINS + tid], m);
         }
     } else {
         uint32_t c = sh_cnt[tid];
         if (c > 0u) {
-            atomicAdd(&g_sample_hist_cnt[b * SAMPLE_HIST_BINS + tid], c);
+            atomicAdd(&ws->sample_hist_cnt[b * SAMPLE_HIST_BINS + tid], c);
         }
     }
 }
 
 template <bool IS_TOPP>
-__global__ void sample_hist_step_kernel(int32_t top_k)
+__global__ void sample_hist_step_kernel(int32_t top_k, SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_mass[SAMPLE_HIST_BINS];
     __shared__ uint32_t sh_cnt[SAMPLE_HIST_BINS];
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const SampleRowState* st_ptr = &g_sample_state[b];
+    const SampleRowState* st_ptr = &ws->sample_state[b];
     if (st_ptr->done || st_ptr->refine_done) return;
 
     if constexpr (IS_TOPP) {
-        sh_mass[tid] = g_sample_hist_mass[b * SAMPLE_HIST_BINS + tid];
-        g_sample_hist_mass[b * SAMPLE_HIST_BINS + tid] = 0.0f;
+        sh_mass[tid] = ws->sample_hist_mass[b * SAMPLE_HIST_BINS + tid];
+        ws->sample_hist_mass[b * SAMPLE_HIST_BINS + tid] = 0.0f;
     } else {
-        sh_cnt[tid] = g_sample_hist_cnt[b * SAMPLE_HIST_BINS + tid];
-        g_sample_hist_cnt[b * SAMPLE_HIST_BINS + tid] = 0u;
+        sh_cnt[tid] = ws->sample_hist_cnt[b * SAMPLE_HIST_BINS + tid];
+        ws->sample_hist_cnt[b * SAMPLE_HIST_BINS + tid] = 0u;
     }
     __syncthreads();
 
     if (tid == 0) {
-        SampleRowState* st = &g_sample_state[b];
+        SampleRowState* st = &ws->sample_state[b];
         uint32_t u_lo = st->u_lo;
         uint32_t u_hi = st->u_hi;
         uint32_t shift = st->shift;
@@ -464,12 +480,13 @@ __global__ void sample_hist_step_kernel(int32_t top_k)
 __global__ void sample_top_p_cta_mass_kernel(
     const float* __restrict__ logits,
     int32_t vocab_size,
-    float inv_temp)
+    float inv_temp,
+    SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_warps[32];
 
     const int b = blockIdx.y;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
 
     const int cta = blockIdx.x;
@@ -521,7 +538,7 @@ __global__ void sample_top_p_cta_mass_kernel(
 
     float cta_mass = sample_block_sum(local_sum, sh_warps, num_warps);
     if (tid == 0) {
-        g_argmax_partial_sum[b * ARGMAX_GRID_X + cta] = cta_mass;
+        ws->argmax_partial_sum[b * ARGMAX_GRID_X + cta] = cta_mass;
     }
 }
 
@@ -531,7 +548,8 @@ __global__ void sample_top_p_select_kernel(
     float* __restrict__ d_out_logprobs,
     int32_t vocab_size,
     float inv_temp,
-    uint64_t rng_seed)
+    uint64_t rng_seed,
+    const SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_cta_w[ARGMAX_GRID_X];
     __shared__ float sh_w[256];
@@ -542,11 +560,11 @@ __global__ void sample_top_p_select_kernel(
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
 
     if (tid < ARGMAX_GRID_X) {
-        sh_cta_w[tid] = g_argmax_partial_sum[b * ARGMAX_GRID_X + tid];
+        sh_cta_w[tid] = ws->argmax_partial_sum[b * ARGMAX_GRID_X + tid];
     }
     __syncthreads();
 
@@ -620,10 +638,11 @@ __global__ void sample_top_p_select_kernel(
 
 __global__ void sample_topk_collect_kernel(
     const float* __restrict__ logits,
-    int32_t vocab_size)
+    int32_t vocab_size,
+    SampleTopKScratch* __restrict__ ws)
 {
     const int b = blockIdx.y;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
 
     const int cta = blockIdx.x;
@@ -642,17 +661,17 @@ __global__ void sample_topk_collect_kernel(
         if (isfinite(lv)) {
             uint32_t u = float_to_ordered_u32(lv);
             if (u > u_hi) {
-                uint32_t pos = atomicAdd(&g_sample_strict_cnt[b], 1u);
+                uint32_t pos = atomicAdd(&ws->sample_strict_cnt[b], 1u);
                 if (pos < cnt_above && pos < (uint32_t)SAMPLE_CAND_MAX) {
-                    g_sample_cand_val[cand_base + pos] = lv;
-                    g_sample_cand_id[cand_base + pos] = id;
+                    ws->sample_cand_val[cand_base + pos] = lv;
+                    ws->sample_cand_id[cand_base + pos] = id;
                 }
             } else if (u >= u_lo) {
-                uint32_t pos = atomicAdd(&g_sample_bnd_cnt[b], 1u);
+                uint32_t pos = atomicAdd(&ws->sample_bnd_cnt[b], 1u);
                 uint32_t slot = cnt_above + pos;
                 if (slot < (uint32_t)SAMPLE_CAND_MAX) {
-                    g_sample_cand_val[cand_base + slot] = lv;
-                    g_sample_cand_id[cand_base + slot] = id;
+                    ws->sample_cand_val[cand_base + slot] = lv;
+                    ws->sample_cand_id[cand_base + slot] = id;
                 }
             }
         }
@@ -697,7 +716,8 @@ __global__ void sample_topk_finalize_kernel(
     float inv_temp,
     int32_t top_k,
     float top_p,
-    uint64_t rng_seed)
+    uint64_t rng_seed,
+    const SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_cand_val[SAMPLE_CAND_MAX];
     __shared__ int32_t sh_cand_id[SAMPLE_CAND_MAX];
@@ -710,32 +730,32 @@ __global__ void sample_topk_finalize_kernel(
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
 
     const float* row = logits + (int64_t)b * vocab_size;
     const int cand_base = b * SAMPLE_CAND_MAX;
-    const uint32_t strict_n = min(g_sample_strict_cnt[b], st.cnt_above);
-    const uint32_t bnd_total = g_sample_bnd_cnt[b];
+    const uint32_t strict_n = min(ws->sample_strict_cnt[b], st.cnt_above);
+    const uint32_t bnd_total = ws->sample_bnd_cnt[b];
 
     int total_n = 0;
     if (st.cnt_above + bnd_total <= (uint32_t)SAMPLE_CAND_MAX) {
-        // Fast path: all strict + boundary candidates fit in g_sample_cand.
+        // Fast path: all strict + boundary candidates fit in ws->sample_cand.
         total_n = (int)(strict_n + bnd_total);
         for (int i = tid; i < (int)strict_n; i += blockDim.x) {
-            sh_cand_val[i] = g_sample_cand_val[cand_base + i];
-            sh_cand_id[i] = g_sample_cand_id[cand_base + i];
+            sh_cand_val[i] = ws->sample_cand_val[cand_base + i];
+            sh_cand_id[i] = ws->sample_cand_id[cand_base + i];
         }
         for (int i = tid; i < (int)bnd_total; i += blockDim.x) {
-            sh_cand_val[strict_n + i] = g_sample_cand_val[cand_base + st.cnt_above + i];
-            sh_cand_id[strict_n + i] = g_sample_cand_id[cand_base + st.cnt_above + i];
+            sh_cand_val[strict_n + i] = ws->sample_cand_val[cand_base + st.cnt_above + i];
+            sh_cand_id[strict_n + i] = ws->sample_cand_id[cand_base + st.cnt_above + i];
         }
         __syncthreads();
     } else {
         // Boundary tie overflow path: after 3 radix passes u_hi - u_lo <= 255 ULPs.
         for (int i = tid; i < (int)strict_n; i += blockDim.x) {
-            sh_cand_val[i] = g_sample_cand_val[cand_base + i];
-            sh_cand_id[i] = g_sample_cand_id[cand_base + i];
+            sh_cand_val[i] = ws->sample_cand_val[cand_base + i];
+            sh_cand_id[i] = ws->sample_cand_id[cand_base + i];
         }
         sh_cnt[tid] = 0u;
         __syncthreads();
@@ -892,7 +912,8 @@ __global__ void sample_topk_filter_resolve_kernel(
     int32_t vocab_size,
     float inv_temp,
     int32_t top_k,
-    float top_p)
+    float top_p,
+    SampleTopKScratch* __restrict__ ws)
 {
     __shared__ float sh_cand_val[SAMPLE_CAND_MAX];
     __shared__ int32_t sh_cand_id[SAMPLE_CAND_MAX];
@@ -904,30 +925,30 @@ __global__ void sample_topk_filter_resolve_kernel(
 
     const int b = blockIdx.x;
     const int tid = threadIdx.x;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
 
     const float* row = logits + (int64_t)b * vocab_size;
     const int cand_base = b * SAMPLE_CAND_MAX;
-    const uint32_t strict_n = min(g_sample_strict_cnt[b], st.cnt_above);
-    const uint32_t bnd_total = g_sample_bnd_cnt[b];
+    const uint32_t strict_n = min(ws->sample_strict_cnt[b], st.cnt_above);
+    const uint32_t bnd_total = ws->sample_bnd_cnt[b];
 
     int total_n = 0;
     if (st.cnt_above + bnd_total <= (uint32_t)SAMPLE_CAND_MAX) {
         total_n = (int)(strict_n + bnd_total);
         for (int i = tid; i < (int)strict_n; i += blockDim.x) {
-            sh_cand_val[i] = g_sample_cand_val[cand_base + i];
-            sh_cand_id[i] = g_sample_cand_id[cand_base + i];
+            sh_cand_val[i] = ws->sample_cand_val[cand_base + i];
+            sh_cand_id[i] = ws->sample_cand_id[cand_base + i];
         }
         for (int i = tid; i < (int)bnd_total; i += blockDim.x) {
-            sh_cand_val[strict_n + i] = g_sample_cand_val[cand_base + st.cnt_above + i];
-            sh_cand_id[strict_n + i] = g_sample_cand_id[cand_base + st.cnt_above + i];
+            sh_cand_val[strict_n + i] = ws->sample_cand_val[cand_base + st.cnt_above + i];
+            sh_cand_id[strict_n + i] = ws->sample_cand_id[cand_base + st.cnt_above + i];
         }
         __syncthreads();
     } else {
         for (int i = tid; i < (int)strict_n; i += blockDim.x) {
-            sh_cand_val[i] = g_sample_cand_val[cand_base + i];
-            sh_cand_id[i] = g_sample_cand_id[cand_base + i];
+            sh_cand_val[i] = ws->sample_cand_val[cand_base + i];
+            sh_cand_id[i] = ws->sample_cand_id[cand_base + i];
         }
         sh_cnt[tid] = 0u;
         __syncthreads();
@@ -1001,7 +1022,7 @@ __global__ void sample_topk_filter_resolve_kernel(
     const int k_eff = min(top_k, total_n);
     if (k_eff <= 0) {
         if (tid == 0) {
-            g_sample_strict_cnt[b] = 0u;
+            ws->sample_strict_cnt[b] = 0u;
         }
         return;
     }
@@ -1059,25 +1080,26 @@ __global__ void sample_topk_filter_resolve_kernel(
                 }
             }
         }
-        g_sample_strict_cnt[b] = (uint32_t)keep_n;
+        ws->sample_strict_cnt[b] = (uint32_t)keep_n;
     }
     __syncthreads();
 
-    const int keep_n = (int)g_sample_strict_cnt[b];
+    const int keep_n = (int)ws->sample_strict_cnt[b];
     if (tid < keep_n) {
-        g_sample_cand_id[cand_base + tid] = sh_cand_id[tid];
-        g_sample_cand_val[cand_base + tid] = sh_cand_val[tid];
+        ws->sample_cand_id[cand_base + tid] = sh_cand_id[tid];
+        ws->sample_cand_val[cand_base + tid] = sh_cand_val[tid];
     }
 }
 
 __global__ void sample_mask_all_minus_inf_kernel(
     float* __restrict__ logits,
-    int32_t vocab_size)
+    int32_t vocab_size,
+    const SampleTopKScratch* __restrict__ ws)
 {
     const int b = blockIdx.y;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
-    if (g_sample_strict_cnt[b] == 0u) return;
+    if (ws->sample_strict_cnt[b] == 0u) return;
 
     const int cta = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1092,19 +1114,20 @@ __global__ void sample_mask_all_minus_inf_kernel(
 
 __global__ void sample_scatter_kept_kernel(
     float* __restrict__ logits,
-    int32_t vocab_size)
+    int32_t vocab_size,
+    const SampleTopKScratch* __restrict__ ws)
 {
     const int b = blockIdx.x;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
-    const int keep_n = (int)g_sample_strict_cnt[b];
+    const int keep_n = (int)ws->sample_strict_cnt[b];
     if (keep_n <= 0) return;
 
     const int tid = threadIdx.x;
     if (tid < keep_n) {
         const int cand_base = b * SAMPLE_CAND_MAX;
-        const int32_t id = g_sample_cand_id[cand_base + tid];
-        const float val = g_sample_cand_val[cand_base + tid];
+        const int32_t id = ws->sample_cand_id[cand_base + tid];
+        const float val = ws->sample_cand_val[cand_base + tid];
         if (id >= 0 && id < vocab_size) {
             logits[(int64_t)b * vocab_size + id] = val;
         }
@@ -1113,10 +1136,11 @@ __global__ void sample_scatter_kept_kernel(
 
 __global__ void sample_top_p_mask_kernel(
     float* __restrict__ logits,
-    int32_t vocab_size)
+    int32_t vocab_size,
+    const SampleTopKScratch* __restrict__ ws)
 {
     const int b = blockIdx.y;
-    const SampleRowState st = g_sample_state[b];
+    const SampleRowState st = ws->sample_state[b];
     if (st.done) return;
 
     const int cta = blockIdx.x;
@@ -1173,38 +1197,46 @@ es_status_t es_sample_top_k_p(
             return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
         }
 
+        SampleTopKScratch* ws = get_sample_topk_scratch((cudaStream_t)stream);
+        if (!ws) {
+            es_internal_sample::launch_sample_top_k_p_fallback(
+                logits, d_out_tokens, d_out_logprobs, bsz, vocab_size, temperature,
+                top_k, top_p, rng_seed, (cudaStream_t)stream);
+            return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+        }
+
         sample_stats_stage1_kernel<<<grid1, 256, 0, (cudaStream_t)stream>>>(
-            logits, vocab_size, inv_temp);
+            logits, vocab_size, inv_temp, ws);
 
         if (top_k > 1 && top_k <= 256) {
             // Multi-CTA exact top-k (+ optional top-p): 3-pass 256-bin radix histogram + parallel collect.
             sample_stats_stage2_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
-                d_out_tokens, d_out_logprobs, inv_temp, top_p);
+                d_out_tokens, d_out_logprobs, inv_temp, top_p, ws);
             for (int pass = 0; pass < 3; ++pass) {
                 sample_hist_pass_kernel<false><<<grid1, 256, 0, (cudaStream_t)stream>>>(
-                    logits, vocab_size, inv_temp);
-                sample_hist_step_kernel<false><<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(top_k);
+                    logits, vocab_size, inv_temp, ws);
+                sample_hist_step_kernel<false><<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(top_k, ws);
             }
-            sample_topk_collect_kernel<<<grid1, 256, 0, (cudaStream_t)stream>>>(logits, vocab_size);
+            sample_topk_collect_kernel<<<grid1, 256, 0, (cudaStream_t)stream>>>(logits, vocab_size, ws);
             sample_topk_finalize_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
-                logits, d_out_tokens, d_out_logprobs, vocab_size, inv_temp, top_k, top_p, rng_seed);
+                logits, d_out_tokens, d_out_logprobs, vocab_size, inv_temp, top_k, top_p, rng_seed, ws);
         } else if (top_p <= 0.0f || top_p >= 1.0f) {
             // Pure temperature sampling: 2-stage multi-CTA without nucleus search.
             sample_pure_temp_stage2_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
-                logits, d_out_tokens, d_out_logprobs, vocab_size, inv_temp, rng_seed);
+                logits, d_out_tokens, d_out_logprobs, vocab_size, inv_temp, rng_seed, ws);
         } else {
             // Multi-CTA top-p nucleus sampling: 3-pass 256-bin mass histogram + chunked CDF select.
             sample_stats_stage2_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
-                d_out_tokens, d_out_logprobs, inv_temp, top_p);
+                d_out_tokens, d_out_logprobs, inv_temp, top_p, ws);
             for (int pass = 0; pass < 3; ++pass) {
                 sample_hist_pass_kernel<true><<<grid1, 256, 0, (cudaStream_t)stream>>>(
-                    logits, vocab_size, inv_temp);
-                sample_hist_step_kernel<true><<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(top_k);
+                    logits, vocab_size, inv_temp, ws);
+                sample_hist_step_kernel<true><<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(top_k, ws);
             }
             sample_top_p_cta_mass_kernel<<<grid1, 256, 0, (cudaStream_t)stream>>>(
-                logits, vocab_size, inv_temp);
+                logits, vocab_size, inv_temp, ws);
             sample_top_p_select_kernel<<<(unsigned)bsz, 256, 0, (cudaStream_t)stream>>>(
-                logits, d_out_tokens, d_out_logprobs, vocab_size, inv_temp, rng_seed);
+                logits, d_out_tokens, d_out_logprobs, vocab_size, inv_temp, rng_seed, ws);
         }
         return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }
@@ -1231,29 +1263,35 @@ es_status_t es_top_k_p_filter_f32(
     const float inv_temp = 1.0f / temperature;
 
     if (rows <= ARGMAX_MAX_BSZ && vocab_size >= 4096) {
+        SampleTopKScratch* ws = get_sample_topk_scratch(cu_stream);
+        if (!ws) {
+            es_internal_sample::launch_top_k_p_filter_fallback(
+                logits, rows, vocab_size, inv_temp, top_k, top_p, cu_stream);
+            return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
+        }
         dim3 grid1((unsigned)ARGMAX_GRID_X, (unsigned)rows, 1u);
         sample_stats_stage1_kernel<<<grid1, 256, 0, cu_stream>>>(
-            logits, vocab_size, inv_temp);
+            logits, vocab_size, inv_temp, ws);
         sample_stats_stage2_kernel<<<(unsigned)rows, 256, 0, cu_stream>>>(
-            nullptr, nullptr, inv_temp, top_p);
+            nullptr, nullptr, inv_temp, top_p, ws);
         if (top_k > 0 && top_k <= 256) {
             for (int pass = 0; pass < 3; ++pass) {
                 sample_hist_pass_kernel<false><<<grid1, 256, 0, cu_stream>>>(
-                    logits, vocab_size, inv_temp);
-                sample_hist_step_kernel<false><<<(unsigned)rows, 256, 0, cu_stream>>>(top_k);
+                    logits, vocab_size, inv_temp, ws);
+                sample_hist_step_kernel<false><<<(unsigned)rows, 256, 0, cu_stream>>>(top_k, ws);
             }
-            sample_topk_collect_kernel<<<grid1, 256, 0, cu_stream>>>(logits, vocab_size);
+            sample_topk_collect_kernel<<<grid1, 256, 0, cu_stream>>>(logits, vocab_size, ws);
             sample_topk_filter_resolve_kernel<<<(unsigned)rows, 256, 0, cu_stream>>>(
-                logits, vocab_size, inv_temp, top_k, top_p);
-            sample_mask_all_minus_inf_kernel<<<grid1, 256, 0, cu_stream>>>(logits, vocab_size);
-            sample_scatter_kept_kernel<<<(unsigned)rows, 256, 0, cu_stream>>>(logits, vocab_size);
+                logits, vocab_size, inv_temp, top_k, top_p, ws);
+            sample_mask_all_minus_inf_kernel<<<grid1, 256, 0, cu_stream>>>(logits, vocab_size, ws);
+            sample_scatter_kept_kernel<<<(unsigned)rows, 256, 0, cu_stream>>>(logits, vocab_size, ws);
         } else {
             for (int pass = 0; pass < 3; ++pass) {
                 sample_hist_pass_kernel<true><<<grid1, 256, 0, cu_stream>>>(
-                    logits, vocab_size, inv_temp);
-                sample_hist_step_kernel<true><<<(unsigned)rows, 256, 0, cu_stream>>>(top_k);
+                    logits, vocab_size, inv_temp, ws);
+                sample_hist_step_kernel<true><<<(unsigned)rows, 256, 0, cu_stream>>>(top_k, ws);
             }
-            sample_top_p_mask_kernel<<<grid1, 256, 0, cu_stream>>>(logits, vocab_size);
+            sample_top_p_mask_kernel<<<grid1, 256, 0, cu_stream>>>(logits, vocab_size, ws);
         }
         return cudaGetLastError() == cudaSuccess ? ES_OK : ES_ERR_CUDA;
     }

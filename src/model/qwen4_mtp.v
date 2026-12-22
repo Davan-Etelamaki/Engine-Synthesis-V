@@ -17,8 +17,11 @@ pub mut:
 }
 
 pub fn new_mtp_window(max_ctx int) MtpWindow {
+	if max_ctx <= 0 {
+		panic('new_mtp_window: invalid max_ctx=${max_ctx} (must be > 0)')
+	}
 	return MtpWindow{
-		max_ctx: if max_ctx > 0 { max_ctx } else { 32768 }
+		max_ctx: max_ctx
 	}
 }
 
@@ -61,10 +64,6 @@ pub fn (w &MtpWindow) local_kv_pos(abs_kv_pos int) int {
 		rel = w.max_ctx - 1
 	}
 	return rel
-}
-
-pub fn (mut w MtpWindow) reset() {
-	w.pos_base = 0
 }
 
 struct MtpHotBlocksCache {
@@ -465,13 +464,13 @@ fn (mut m Qwen4ExpModel) mirror_mtp_sealkv_if_pending() ! {
 	if ki < 0 || ki >= m.kv_bufs.kv_num_layers {
 		return
 	}
-	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 {
-		m.manifest.cfg.num_key_value_heads
-	} else {
-		4
+	if m.manifest.cfg.num_key_value_heads <= 0 || m.manifest.cfg.head_dim <= 0
+		|| m.cfg.page_size <= 0 {
+		return error('mtp sealkv frontier mirror: invalid config dims (kv_heads=${m.manifest.cfg.num_key_value_heads}, head_dim=${m.manifest.cfg.head_dim}, page_size=${m.cfg.page_size})')
 	}
-	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
-	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
+	num_kv_heads := m.manifest.cfg.num_key_value_heads
+	head_dim := m.manifest.cfg.head_dim
+	ps := m.cfg.page_size
 	mk_nvfp4 := unsafe { voidptr(u64(m.kv_bufs.k_nvfp4) + u64(ki) * m.kv_bufs.layer_k_stride) }
 	mk_scales := unsafe { voidptr(u64(m.kv_bufs.k_scales_e4m3) + u64(ki) * m.kv_bufs.layer_ks_stride) }
 	mk_mean := unsafe { voidptr(u64(m.kv_bufs.k_mean_fp16) + u64(ki) * m.kv_bufs.layer_km_stride) }
@@ -539,43 +538,42 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	slot := if base_pos_opt.len > 1 && base_pos_opt[1] >= 0 { base_pos_opt[1] } else { 0 }
 	cur_kv_len := m.mtp_kv_len(slot)
 	bsz := if prev_tokens.len > 0 { prev_tokens.len } else { 1 }
-	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 {
-		m.manifest.cfg.num_attention_heads
-	} else {
-		16
+	if m.manifest.cfg.hidden_size <= 0 || m.manifest.cfg.num_attention_heads <= 0
+		|| m.manifest.cfg.num_key_value_heads <= 0 || m.manifest.cfg.head_dim <= 0
+		|| m.manifest.cfg.vocab_size <= 0 || m.manifest.cfg.hc_count <= 0
+		|| m.manifest.cfg.hc_lowrank <= 0 {
+		return error('forward_mtp_draft: invalid model config dims (hidden=${m.manifest.cfg.hidden_size}, q_heads=${m.manifest.cfg.num_attention_heads}, kv_heads=${m.manifest.cfg.num_key_value_heads}, head_dim=${m.manifest.cfg.head_dim}, vocab=${m.manifest.cfg.vocab_size}, hc_count=${m.manifest.cfg.hc_count}, hc_lowrank=${m.manifest.cfg.hc_lowrank})')
 	}
-	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 {
-		m.manifest.cfg.num_key_value_heads
-	} else {
-		4
+	hidden_dim := m.manifest.cfg.hidden_size
+	num_q_heads := m.manifest.cfg.num_attention_heads
+	num_kv_heads := m.manifest.cfg.num_key_value_heads
+	head_dim := m.manifest.cfg.head_dim
+	if m.manifest.cfg.rotary_dim < 0 || m.manifest.cfg.rotary_dim > head_dim {
+		return error('forward_mtp_draft: invalid rotary_dim=${m.manifest.cfg.rotary_dim} (head_dim=${head_dim})')
 	}
-	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
 	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
-	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 {
-		m.manifest.cfg.moe_intermediate_size
-	} else {
-		640
+	num_experts := m.manifest.cfg.num_experts
+	top_k := m.manifest.cfg.num_experts_per_tok
+	moe_inter_dim := m.manifest.cfg.moe_intermediate_size
+	if num_experts < 0 || top_k < 0 || moe_inter_dim < 0 {
+		return error('forward_mtp_draft: negative MoE config dims (num_experts=${num_experts}, top_k=${top_k}, moe_inter_dim=${moe_inter_dim})')
+	}
+	if num_experts > 0 && (moe_inter_dim <= 0 || top_k <= 0 || top_k > num_experts) {
+		return error('forward_mtp_draft: invalid MoE config dims (num_experts=${num_experts}, top_k=${top_k}, moe_inter_dim=${moe_inter_dim})')
 	}
 	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 {
 		m.manifest.cfg.shared_expert_intermediate_size
 	} else {
 		moe_inter_dim
 	}
-	num_experts := if m.manifest.cfg.num_experts > 0 { m.manifest.cfg.num_experts } else { 512 }
-	top_k := if m.manifest.cfg.num_experts_per_tok > 0 {
-		m.manifest.cfg.num_experts_per_tok
-	} else {
-		10
-	}
-	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
+	vocab_size := m.manifest.cfg.vocab_size
 	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
 	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 {
 		m.manifest.cfg.original_max_position_embeddings
 	} else if m.manifest.cfg.max_position_embeddings > 0 {
 		m.manifest.cfg.max_position_embeddings
 	} else {
-		32768
+		return error('forward_mtp_draft: missing original_max_position_embeddings and max_position_embeddings')
 	}
 	theta := if m.manifest.cfg.rope_theta > 1.0 {
 		m.manifest.cfg.rope_theta
@@ -583,8 +581,8 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 		f32(10000000.0)
 	}
 	sm_scale := f32(1.0 / math.sqrt(f64(head_dim)))
-	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
-	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
+	hc_mult := m.manifest.cfg.hc_count
+	hc_lowrank := m.manifest.cfg.hc_lowrank
 	prune := if m.cfg.moe_conf_topk { m.cfg.moe_conf_thresh } else { f32(0.0) }
 
 	mut drafts := []i32{len: num_drafts * bsz}
@@ -675,12 +673,12 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 	mut mtp_pos := []i32{len: bsz}
 	mut mtp_len := []i32{len: bsz}
 	slot_max_kv := m.mtp_max_kv_slots_for(slot)
-	mut mtp_win := new_mtp_window(slot_max_kv)
-	effective_kv_base, _ := if slot_max_kv > 0 {
-		mtp_win.reanchor_for_prompt(cur_kv_len, num_drafts)
+	effective_kv_base := if slot_max_kv > 0 {
+		mut mtp_win := new_mtp_window(slot_max_kv)
+		rel, _ := mtp_win.reanchor_for_prompt(cur_kv_len, num_drafts)
+		rel
 	} else {
-		mtp_win.reset()
-		cur_kv_len, false
+		cur_kv_len
 	}
 	if is_full_mtp {
 		if m.mtp_head.d_tok_buf == unsafe { nil } || m.mtp_head.tok_emb_buf == unsafe { nil } || m.act.embed_w == unsafe { nil } {

@@ -988,7 +988,7 @@ fn (p &FluxPipeline) denoise_latents(init_latent []f32, lat_w int, lat_h int, st
 		return error('flux pipeline denoise invalid: ${denoise}')
 	}
 	cond_txt, cond_len, cond_pool := p.encode_text_pair(prompt, patch_clip, patch_t5)!
-	use_cfg := cfg_scale > 1.0 && !p.model.cfg.guidance_embeds
+	use_cfg := math.abs(f64(cfg_scale) - 1.0) > 1e-6 && !p.model.cfg.guidance_embeds
 	mut uncond_txt := []f32{}
 	mut uncond_len := 0
 	mut uncond_pool := []f32{}

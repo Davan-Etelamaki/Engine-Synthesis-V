@@ -410,21 +410,41 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage WorkflowStage, cond []f32, 
 			}
 			.heun {
 				x_est := flow_euler_step_f64(x64, vel_f64, sigma, sigma_next)!
-				mut est32 := []f32{len: lat_len}
-				for i := 0; i < lat_len; i++ {
-					est32[i] = f32(x_est[i])
-				}
-				v2_32, hit2 := p.dit.predict_with_prefix_cache(est32, f32(sigma_next), cond, cond_len, lw, lh, controls, ctrl_weights)!
-				if hit2 {
-					hits++
+				if sigma_next <= 0.0 {
+					x_next = x_est.clone()
 				} else {
-					misses++
+					mut est32 := []f32{len: lat_len}
+					for i := 0; i < lat_len; i++ {
+						est32[i] = f32(x_est[i])
+					}
+					v2_cond, hit2 := p.dit.predict_with_prefix_cache(est32, f32(sigma_next), cond, cond_len, lw, lh, controls, ctrl_weights)!
+					if hit2 {
+						hits++
+					} else {
+						misses++
+					}
+					mut v2_64 := []f64{len: lat_len}
+					if use_cfg {
+						v2_uncond, hit2u := p.dit.predict_with_prefix_cache(est32, f32(sigma_next), uncond, uncond_len, lw, lh, controls, ctrl_weights)!
+						if hit2u {
+							hits++
+						} else {
+							misses++
+						}
+						mut vc2_64 := []f64{len: lat_len}
+						mut vu2_64 := []f64{len: lat_len}
+						for i := 0; i < lat_len; i++ {
+							vc2_64[i] = f64(v2_cond[i])
+							vu2_64[i] = f64(v2_uncond[i])
+						}
+						v2_64 = cfg_combine_f64(vu2_64, vc2_64, f64(stage.cfg_scale), f64(p.rescale_phi))!
+					} else {
+						for i := 0; i < lat_len; i++ {
+							v2_64[i] = f64(v2_cond[i])
+						}
+					}
+					x_next = heun_step_f64(x64, vel_f64, v2_64, sigma, sigma_next)!
 				}
-				mut v2_64 := []f64{len: lat_len}
-				for i := 0; i < lat_len; i++ {
-					v2_64[i] = f64(v2_32[i])
-				}
-				x_next = heun_step_f64(x64, vel_f64, v2_64, sigma, sigma_next)!
 			}
 			.dpmpp_2m {
 				x_next = dpmpp_2m_step_f64(x64, denoised, prev_denoised, sigma, sigma_next, sigma_prev)!
@@ -442,17 +462,34 @@ fn (mut p QwenImagePipeline) run_denoise_stage(stage WorkflowStage, cond []f32, 
 				x_next = unipc_step_f64(x64, denoised, prev_denoised, sigma, sigma_next, sigma_prev)!
 			}
 			.ddim {
-				ab_t := math.max(1e-6, math.min(1.0 - 1e-6, (1.0 - sigma) * (1.0 - sigma) / ((1.0 - sigma) * (1.0 - sigma) + sigma * sigma)))
-				ab_prev := if sigma_next <= 0.0 {
-					1.0
+				// Canonical deterministic Rectified Flow DDIM step (eta=0):
+				// x_t = (1-sigma)*x_0 + sigma*eps, v = eps - x_0
+				// => x_0_hat = x_t - sigma*v, eps_hat = x_t + (1-sigma)*v.
+				// Scale by s = sqrt((1-sigma)^2 + sigma^2) to map into VP coords for ddim_step_f64.
+				if sigma <= 1e-6 || sigma >= 1.0 - 1e-6 || sigma_next <= 0.0 {
+					x_next = flow_euler_step_f64(x64, vel_f64, sigma, sigma_next)!
 				} else {
-					math.max(ab_t, math.min(1.0, (1.0 - sigma_next) * (1.0 - sigma_next) / ((1.0 - sigma_next) * (1.0 - sigma_next) + sigma_next * sigma_next)))
+					om := 1.0 - sigma
+					scale_t_sq := om * om + sigma * sigma
+					scale_t := math.sqrt(scale_t_sq)
+					om_n := 1.0 - sigma_next
+					scale_n_sq := om_n * om_n + sigma_next * sigma_next
+					scale_n := math.sqrt(scale_n_sq)
+					ab_t := (om * om) / scale_t_sq
+					ab_prev := math.max(ab_t, math.min(1.0, (om_n * om_n) / scale_n_sq))
+					mut z_t := []f64{len: lat_len}
+					mut eps_hat := []f64{len: lat_len}
+					for i := 0; i < lat_len; i++ {
+						z_t[i] = x64[i] / scale_t
+						eps_hat[i] = x64[i] + om * vel_f64[i]
+					}
+					z_next := ddim_step_f64(z_t, eps_hat, ab_t, ab_prev, 0.0, []f64{})!
+					mut out64 := []f64{len: lat_len}
+					for i := 0; i < lat_len; i++ {
+						out64[i] = z_next[i] * scale_n
+					}
+					x_next = out64.clone()
 				}
-				mut eps64 := []f64{len: lat_len}
-				for i := 0; i < lat_len; i++ {
-					eps64[i] = if sigma > 1e-6 { (x64[i] - denoised[i]) / sigma } else { 0.0 }
-				}
-				x_next = ddim_step_f64(x64, eps64, ab_t, ab_prev, 0.0, []f64{})!
 			}
 		}
 		for i := 0; i < lat_len; i++ {

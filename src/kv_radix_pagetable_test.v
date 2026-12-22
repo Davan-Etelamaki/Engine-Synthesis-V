@@ -659,6 +659,58 @@ fn test_d1_17_cache_management_and_inline_hibernate_routes() {
 	assert pt.pinned_sys_count() == 0
 }
 
+fn test_cache_release_and_clear_evict_checkpoints_and_host_pool() {
+	mut cs := config.new_config_store(config.RuntimeConfig{
+		served_name: 'qwen4-test'
+		kv_codec:    'nvfp4'
+		page_size:   4
+	})
+	mut pt := kv.new_page_table(8, 4, true, false)
+	pt.configure_host_kv(64, 4)
+	defer {
+		pt.close_pools()
+	}
+	mut h := server.new_handler(mut cs, mut pt, server.ServerOptions{
+		dry_run:    true
+		cache_mode: 'NVFP4'
+	})
+	h.sched.gdn_milestones.configure_slabs(4, 64, 32)
+	defer {
+		h.sched.gdn_milestones.free_slabs()
+	}
+	ph := u64(0xbeef1234)
+	pt.store_offloaded_prefix_page(ph, []u8{len: 64, init: u8(0x33)}) or { panic(err) }
+	assert pt.has_offloaded_prefix_page(ph)
+	assert pt.host_kv_pool.pages.len == 1
+
+	p0 := pt.alloc_page(false) or { panic(err) }
+	p1 := pt.alloc_page(false) or { panic(err) }
+	_ = h.sched.gdn_milestones.alloc_slot(10, 4, [i64(1)], 1) or { panic('alloc ckpt 10') }
+	_ = h.sched.gdn_milestones.alloc_slot(11, 8, [i64(2)], 2) or { panic('alloc ckpt 11') }
+	parent_idx := h.sched.radix_tree.insert_prefix_with_state([u32(1), 2, 3, 4], [p0], 4, 10, 0)
+	leaf_idx := h.sched.radix_tree.insert_prefix_with_state([u32(1), 2, 3, 4, 5, 6, 7, 8],
+		[p0, p1], 4, 11, 0)
+	assert parent_idx > 0 && leaf_idx > 0
+
+	// /v1/cache/release evicts leaf, frees its GDN checkpoint, and updates parent heap accounting.
+	rel_resp := h.handle_cache_release(http.Request{ method: .post, data: '{"evict_pages":1}' })
+	assert rel_resp.status() == .ok
+	assert rel_resp.body.contains('"released_pages":1')
+	assert !h.sched.gdn_milestones.contains(11)
+	assert h.sched.gdn_milestones.contains(10)
+	assert h.sched.radix_tree.nodes[parent_idx].vram_child_count == 0
+	assert !h.sched.radix_tree.nodes[leaf_idx].alive
+
+	// /v1/cache/clear removes HostKvStreamPool pages and frees remaining GDN checkpoints.
+	clr_resp := h.handle_cache_clear(http.Request{ method: .post, data: '{"include_pinned":false}' })
+	assert clr_resp.status() == .ok
+	assert !pt.has_offloaded_prefix_page(ph)
+	assert pt.host_kv_pool.pages.len == 0
+	assert pt.host_kv_pool.used_host_bytes == 0
+	assert !h.sched.gdn_milestones.contains(10)
+	assert h.sched.radix_tree.cached_pages() == 0
+}
+
 // ---- D1-18: Cryptographic /v1/replica/identity & Two-Phase /ping vs /health ----
 fn test_d1_18_replica_identity_crypto_proof_and_two_phase_readiness() {
 	mut cs1 := config.new_config_store(config.RuntimeConfig{ served_name: 'qwen4-test', kv_codec: 'nvfp4', page_size: 256 })
@@ -914,7 +966,7 @@ fn test_d7_08_value_per_byte_eviction_user_branch_sparing_and_ram_floor() {
 	}
 
 	// Evict 1 page: MUST evict norm_leaf (102), sparing both user_branch (101) and shallow root (103)!
-	ev1 := rt.evict_value_per_byte(1, policy, ub_map)
+	ev1, _ := rt.evict_value_per_byte_with_checkpoints(1, policy, ub_map)
 	assert ev1 == [102]
 	assert rt.nodes[ub_leaf].alive && rt.nodes[shallow_leaf].alive
 

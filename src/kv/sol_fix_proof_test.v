@@ -314,3 +314,105 @@ fn test_radix_tree_salt_isolation_match_prefix_full() {
 	hit_again := rt_a.match_prefix_full(tokens, 4)
 	assert hit_again.matched_tokens == 8
 }
+
+fn test_evict_value_per_byte_updates_radix_accounting_and_checkpoints() {
+	mut rt := new_radix_tree()
+	leaf_idx := rt.insert_prefix_with_state([u32(1), 2, 3, 4, 5, 6, 7, 8], [20, 21], 4, 77, 0)
+	assert leaf_idx > 0
+	parent_idx := rt.nodes[leaf_idx].parent
+	assert parent_idx > 0
+	rt.nodes[leaf_idx].compacted_page_ids = [22]
+	rt.total_pages++
+	rt.ensure_lru_heap()
+	assert rt.nodes[parent_idx].vram_child_count == 1
+	assert leaf_idx in rt.lru_heap_pos
+	assert parent_idx !in rt.lru_heap_pos
+
+	ev, ckpts := rt.evict_value_per_byte_with_checkpoints(1, PrefixEvictPolicy{
+		bytes_per_page:          262144
+		spare_user_branch_depth: 0
+	}, map[int]bool{})
+	assert 21 in ev && 22 in ev
+	assert ckpts == [77]
+	assert !rt.nodes[leaf_idx].alive
+	assert leaf_idx !in rt.lru_heap_pos
+	assert rt.nodes[parent_idx].alive
+	assert rt.nodes[parent_idx].vram_child_count == 0
+	assert parent_idx in rt.lru_heap_pos
+	assert rt.cached_pages() == 1
+}
+
+fn test_evict_lru_and_drop_offloaded_prune_empty_interior_ancestors() {
+	mut rt := new_radix_tree()
+	leaf_idx := rt.insert_prefix_with_state([u32(1), 2, 3, 4, 5, 6, 7, 8], [10, 11], 4, -1, 0)
+	parent_idx := rt.nodes[leaf_idx].parent
+	assert parent_idx > 0 && leaf_idx > 0
+	victims := rt.evict_vram_lru_to_offload(1, fn (_ int, _ u64) u64 {
+		return u64(0xcafe)
+	})
+	assert victims.len == 1 && victims[0].node_idx == leaf_idx
+	assert rt.nodes[parent_idx].vram_child_count == 0
+
+	// Evicting parent while offloaded child exists keeps parent alive as bridge.
+	ev, _ := rt.evict_lru_with_checkpoints(1)
+	assert ev == [10]
+	assert rt.nodes[parent_idx].alive
+	assert rt.nodes[parent_idx].page_id == -1
+	assert rt.nodes[parent_idx].offloaded_phash == 0
+	assert rt.nodes[parent_idx].children.len == 1
+
+	// Dropping the last offloaded child prunes the orphaned empty interior parent.
+	rt.drop_offloaded_node(leaf_idx)
+	assert !rt.nodes[leaf_idx].alive
+	assert !rt.nodes[parent_idx].alive
+	assert rt.nodes[0].children.len == 0
+	assert rt.cached_pages() == 0
+}
+
+fn test_pagetable_reset_clears_ram_disk_host_pool_and_sys_stash() {
+	mut pt := new_page_table(8, 16, false, false)
+	pt.configure_host_kv(64, 4)
+	defer {
+		pt.close_pools()
+	}
+	ph := u64(0xabc123)
+	payload := []u8{len: 64, init: u8(0x5a)}
+	pt.store_offloaded_prefix_page(ph, payload) or { panic(err) }
+	assert pt.has_offloaded_prefix_page(ph)
+	assert pt.ram_pages.len == 1
+	assert pt.host_kv_pool.pages.len == 1
+	pt.disk_pages[u64(0xdef456)] = ArchivedPage{
+		phash:    u64(0xdef456)
+		tier:     .disk
+		byte_len: 32
+	}
+	pt.pending_ram_demotions << ph
+	pt.host_kv_owners[ph] = HostKvOwnerLoc{
+		seq_id:   1
+		page_idx: 0
+		pid:      0
+	}
+	pid := pt.alloc_page(false) or { panic(err) }
+	_ = pt.stash_pinned_sys('sys', [pid], [u32(1), 2], 16) or { panic(err) }
+	pt.user_branch_pages[pid] = true
+	assert pt.sys_stash.len == 1
+	assert pt.pinned_sys_pages.len == 1
+
+	pt.reset(4)
+	assert pt.vram_free_count() == 4
+	assert pt.ram_pages.len == 0
+	assert pt.ram_bytes_used == 0
+	assert pt.ram_lru_len == 0
+	assert pt.ram_lru_head == 0
+	assert pt.ram_lru_tail == 0
+	assert pt.host_kv_pool.pages.len == 0
+	assert pt.host_kv_pool.used_host_bytes == 0
+	assert pt.host_kv_pool.hot_tracker.resident_count() == 0
+	assert !pt.has_offloaded_prefix_page(ph)
+	assert pt.disk_pages.len == 0
+	assert pt.pending_ram_demotions.len == 0
+	assert pt.host_kv_owners.len == 0
+	assert pt.sys_stash.len == 0
+	assert pt.pinned_sys_pages.len == 0
+	assert pt.user_branch_pages.len == 0
+}

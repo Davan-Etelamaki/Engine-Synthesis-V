@@ -643,3 +643,241 @@ fn test_qwen_edit_forwards_all_gen_request_fields_and_dims() {
 		assert false, 'masked edit with mismatched user output dims must fail'
 	}
 }
+
+fn test_qwen_heun_cfg_oracle_and_terminal_step() {
+	mut pipe := build_tiny_qwen_pipeline(.qwen_image_21) or { panic(err) }
+	pipe.rescale_phi = f32(0.0)
+	cond, uncond, cond_len := pipe.text_encoder.encode_prompt('cat', 'dog', []EmbeddingUnit{}) or {
+		panic(err)
+	}
+	uncond_len := uncond.len / pipe.dit.cfg.context_in_dim
+	stage := WorkflowStage{
+		kind:      .txt2img
+		width:     4
+		height:    4
+		steps:     2
+		cfg_scale: 3.0
+		denoise:   1.0
+		sampler:   .heun
+		scheduler: .flow_match
+	}
+	seed := u64(777)
+	lat, stats := pipe.run_denoise_stage(stage, cond, cond_len, uncond, uncond_len, []f32{},
+		seed, QwenPipelineStats{}) or { panic(err) }
+
+	// Independent analytical oracle:
+	// step 0: sigma_0 -> sigma_1 > 0 (predictor CFG + corrector CFG + Heun average)
+	// step 1: sigma_1 -> sigma_2 == 0 (1st-order Euler step, NO corrector call)
+	sf := pipe.vae.spatial_factor()
+	lw := stage.width / sf
+	lh := stage.height / sf
+	tok_len := (lw / pipe.dit.cfg.patch_size) * (lh / pipe.dit.cfg.patch_size)
+	lat_len := pipe.vae.cfg.z_dim * lw * lh
+	sigmas := build_sigmas(stage.scheduler, stage.steps, tok_len) or { panic(err) }
+	assert sigmas[1] > 0.0
+	assert sigmas[2] == 0.0
+
+	mut x := philox_randn_f32(seed, lat_len)
+	for s_idx := 0; s_idx < stage.steps; s_idx++ {
+		s0 := sigmas[s_idx]
+		s1 := sigmas[s_idx + 1]
+		vc, _ := pipe.dit.predict_with_prefix_cache(x, f32(s0), cond, cond_len, lw, lh,
+			[][]f32{}, []f32{}) or { panic(err) }
+		vu, _ := pipe.dit.predict_with_prefix_cache(x, f32(s0), uncond, uncond_len, lw, lh,
+			[][]f32{}, []f32{}) or { panic(err) }
+		mut v1 := []f64{len: lat_len}
+		mut x64 := []f64{len: lat_len}
+		for i := 0; i < lat_len; i++ {
+			x64[i] = f64(x[i])
+			v1[i] = f64(vu[i]) + 3.0 * (f64(vc[i]) - f64(vu[i]))
+		}
+		dt := s1 - s0
+		mut x_est := []f64{len: lat_len}
+		for i := 0; i < lat_len; i++ {
+			x_est[i] = x64[i] + dt * v1[i]
+		}
+		if s1 <= 0.0 {
+			for i := 0; i < lat_len; i++ {
+				x[i] = f32(x_est[i])
+			}
+		} else {
+			mut est32 := []f32{len: lat_len}
+			for i := 0; i < lat_len; i++ {
+				est32[i] = f32(x_est[i])
+			}
+			vc2, _ := pipe.dit.predict_with_prefix_cache(est32, f32(s1), cond, cond_len, lw, lh,
+				[][]f32{}, []f32{}) or { panic(err) }
+			vu2, _ := pipe.dit.predict_with_prefix_cache(est32, f32(s1), uncond, uncond_len, lw,
+				lh, [][]f32{}, []f32{}) or { panic(err) }
+			for i := 0; i < lat_len; i++ {
+				v2 := f64(vu2[i]) + 3.0 * (f64(vc2[i]) - f64(vu2[i]))
+				x[i] = f32(x64[i] + 0.5 * dt * (v1[i] + v2))
+			}
+		}
+	}
+	assert stats.steps_executed == 2
+	// Predictor calls counted: step 0 = 2 (cond + corr cond; uncond pred/corr also hit/miss) -> wait:
+	// step 0 counts cond, corr_cond, corr_uncond (3); step 1 counts cond (1) => 4 total.
+	assert stats.prefix_cache_hits + stats.prefix_cache_misses == 4
+	for i := 0; i < lat_len; i++ {
+		assert math.abs(f64(lat[i]) - f64(x[i])) <= 1e-5, 'heun cfg mismatch at ${i}: got=${lat[i]} want=${x[i]}'
+	}
+}
+
+fn test_qwen_ddim_rectified_flow_oracle() {
+	mut pipe := build_tiny_qwen_pipeline(.qwen_image_21) or { panic(err) }
+	pipe.rescale_phi = f32(0.0)
+	cond, uncond, cond_len := pipe.text_encoder.encode_prompt('sun', 'moon', []EmbeddingUnit{}) or {
+		panic(err)
+	}
+	uncond_len := uncond.len / pipe.dit.cfg.context_in_dim
+	stage := WorkflowStage{
+		kind:      .txt2img
+		width:     4
+		height:    4
+		steps:     3
+		cfg_scale: 1.0
+		denoise:   1.0
+		sampler:   .ddim
+		scheduler: .flow_match
+	}
+	seed := u64(909)
+	lat, stats := pipe.run_denoise_stage(stage, cond, cond_len, uncond, uncond_len, []f32{},
+		seed, QwenPipelineStats{}) or { panic(err) }
+	assert stats.steps_executed == 3
+
+	// Independent analytical Rectified Flow DDIM oracle:
+	// x0_hat = x_t - sigma * v, eps_hat = x_t + (1 - sigma) * v
+	// x_next = (1 - sigma_next) * x0_hat + sigma_next * eps_hat
+	sf := pipe.vae.spatial_factor()
+	lw := stage.width / sf
+	lh := stage.height / sf
+	tok_len := (lw / pipe.dit.cfg.patch_size) * (lh / pipe.dit.cfg.patch_size)
+	lat_len := pipe.vae.cfg.z_dim * lw * lh
+	sigmas := build_sigmas(stage.scheduler, stage.steps, tok_len) or { panic(err) }
+
+	mut x := philox_randn_f32(seed, lat_len)
+	for s_idx := 0; s_idx < stage.steps; s_idx++ {
+		s0 := sigmas[s_idx]
+		s1 := sigmas[s_idx + 1]
+		vc, _ := pipe.dit.predict_with_prefix_cache(x, f32(s0), cond, cond_len, lw, lh,
+			[][]f32{}, []f32{}) or { panic(err) }
+		for i := 0; i < lat_len; i++ {
+			xt := f64(x[i])
+			v := f64(vc[i])
+			x0_hat := xt - s0 * v
+			eps_hat := xt + (1.0 - s0) * v
+			x[i] = f32((1.0 - s1) * x0_hat + s1 * eps_hat)
+		}
+	}
+	for i := 0; i < lat_len; i++ {
+		assert math.abs(f64(lat[i]) - f64(x[i])) <= 1e-5, 'ddim flow mismatch at ${i}: got=${lat[i]} want=${x[i]}'
+	}
+
+	// Exact linear flow recovery: x_t = (1-sigma)*x0 + sigma*eps, v = eps - x0 => recovers exact x0.
+	x0_true := [0.4, -1.2, 0.85, -0.3]
+	eps_true := [-0.7, 0.9, 0.15, 1.4]
+	sigma := 0.6
+	sigma_next := 0.25
+	for i := 0; i < 4; i++ {
+		xt := (1.0 - sigma) * x0_true[i] + sigma * eps_true[i]
+		v_true := eps_true[i] - x0_true[i]
+		x0_hat := xt - sigma * v_true
+		eps_hat := xt + (1.0 - sigma) * v_true
+		assert math.abs(x0_hat - x0_true[i]) <= 1e-14
+		assert math.abs(eps_hat - eps_true[i]) <= 1e-14
+		x_next_rf := (1.0 - sigma_next) * x0_hat + sigma_next * eps_hat
+		x_true_next := (1.0 - sigma_next) * x0_true[i] + sigma_next * eps_true[i]
+		assert math.abs(x_next_rf - x_true_next) <= 1e-14
+	}
+}
+
+fn test_cfg_scale_zero_returns_uncond() {
+	// Pure helper oracle: uncond + 0*(cond - uncond) == uncond.
+	uncond := [-0.8, 0.3, 1.1, -0.45]
+	cond := [0.9, -1.2, 0.2, 0.7]
+	combined := cfg_combine_f64(uncond, cond, 0.0, 0.0) or { panic(err) }
+	for i := 0; i < uncond.len; i++ {
+		assert math.abs(combined[i] - uncond[i]) <= 1e-15, 'cfg_scale=0 must return uncond'
+	}
+
+	// Qwen CPU pipeline: cfg_scale=0.0 must match uncond-only Euler prediction, NOT cond-only.
+	mut pipe := build_tiny_qwen_pipeline(.qwen_image_21) or { panic(err) }
+	pipe.rescale_phi = f32(0.0)
+	cond_t, uncond_t, cond_len := pipe.text_encoder.encode_prompt('bright red car', 'dark blue sea',
+		[]EmbeddingUnit{}) or { panic(err) }
+	uncond_len := uncond_t.len / pipe.dit.cfg.context_in_dim
+	stage_zero := WorkflowStage{
+		kind:      .txt2img
+		width:     4
+		height:    4
+		steps:     2
+		cfg_scale: 0.0
+		denoise:   1.0
+		sampler:   .euler
+		scheduler: .flow_match
+	}
+	stage_uncond_only := WorkflowStage{
+		kind:      .txt2img
+		width:     4
+		height:    4
+		steps:     2
+		cfg_scale: 1.0
+		denoise:   1.0
+		sampler:   .euler
+		scheduler: .flow_match
+	}
+	seed := u64(314)
+	lat_zero, _ := pipe.run_denoise_stage(stage_zero, cond_t, cond_len, uncond_t, uncond_len,
+		[]f32{}, seed, QwenPipelineStats{}) or { panic(err) }
+	lat_unc, _ := pipe.run_denoise_stage(stage_uncond_only, uncond_t, uncond_len, cond_t,
+		cond_len, []f32{}, seed, QwenPipelineStats{}) or { panic(err) }
+	lat_cond, _ := pipe.run_denoise_stage(stage_uncond_only, cond_t, cond_len, uncond_t,
+		uncond_len, []f32{}, seed, QwenPipelineStats{}) or { panic(err) }
+	mut max_diff_unc := 0.0
+	mut max_diff_cond := 0.0
+	for i := 0; i < lat_zero.len; i++ {
+		du := math.abs(f64(lat_zero[i]) - f64(lat_unc[i]))
+		dc := math.abs(f64(lat_zero[i]) - f64(lat_cond[i]))
+		if du > max_diff_unc {
+			max_diff_unc = du
+		}
+		if dc > max_diff_cond {
+			max_diff_cond = dc
+		}
+	}
+	assert max_diff_unc <= 1e-6, 'qwen cfg_scale=0 must equal uncond-only path (diff=${max_diff_unc})'
+	assert max_diff_cond > 1e-5, 'qwen cfg_scale=0 must differ from cond-only path (diff=${max_diff_cond})'
+}
+
+fn test_euler_a_step_oracle_differs_from_euler() {
+	sample := [0.5, -0.7, 1.2, -0.3]
+	model_out := [0.2, 0.4, -0.6, 0.8]
+	sigma := 0.8
+	sigma_next := 0.4
+	noise := philox_randn_f32(u64(42) ^ u64(1) * 0x9e3779b97f4a7c15, sample.len)
+	mut n64 := []f64{len: sample.len}
+	for i, nv in noise {
+		n64[i] = f64(nv)
+	}
+	eul := flow_euler_step_f64(sample, model_out, sigma, sigma_next) or { panic(err) }
+	eula := euler_a_step_f64(sample, model_out, sigma, sigma_next, n64, 1.0) or { panic(err) }
+	var_ratio := (sigma_next * sigma_next) * (sigma * sigma - sigma_next * sigma_next) / (sigma * sigma)
+	sigma_up := math.min(sigma_next, math.sqrt(var_ratio))
+	sigma_down := math.sqrt(sigma_next * sigma_next - sigma_up * sigma_up)
+	mut max_delta := 0.0
+	for i := 0; i < sample.len; i++ {
+		want := sample[i] + (sigma_down - sigma) * model_out[i] + sigma_up * n64[i]
+		assert math.abs(eula[i] - want) <= 1e-14, 'euler_a mismatch at ${i}'
+		d := math.abs(eula[i] - eul[i])
+		if d > max_delta {
+			max_delta = d
+		}
+	}
+	assert max_delta > 1e-3, 'euler_a must differ from deterministic euler when sigma_next > 0'
+	eul_end := flow_euler_step_f64(sample, model_out, sigma, 0.0) or { panic(err) }
+	eula_end := euler_a_step_f64(sample, model_out, sigma, 0.0, n64, 1.0) or { panic(err) }
+	for i := 0; i < sample.len; i++ {
+		assert math.abs(eula_end[i] - eul_end[i]) <= 1e-15
+	}
+}

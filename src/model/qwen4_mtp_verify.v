@@ -121,22 +121,48 @@ fn (mut m Qwen4ExpModel) mtp_eval_single_step(
 	block_table []i32,
 	print_stages bool,
 ) !(int, int, f32, []int) {
-	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2560 }
-	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 { m.manifest.cfg.num_attention_heads } else { 24 }
-	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 { m.manifest.cfg.num_key_value_heads } else { 2 }
-	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 256 }
-	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { 64 }
-	moe_inter_dim := if m.manifest.cfg.moe_intermediate_size > 0 { m.manifest.cfg.moe_intermediate_size } else { 640 }
-	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 { m.manifest.cfg.shared_expert_intermediate_size } else { moe_inter_dim }
-	num_experts := if m.manifest.cfg.num_experts > 0 { m.manifest.cfg.num_experts } else { 512 }
-	top_k := if m.manifest.cfg.num_experts_per_tok > 0 { m.manifest.cfg.num_experts_per_tok } else { 10 }
-	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
-	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
-	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 { m.manifest.cfg.original_max_position_embeddings } else { 262144 }
-	theta := if m.manifest.cfg.rope_theta > 1.0 { m.manifest.cfg.rope_theta } else { f32(10000000.0) }
+	if m.manifest.cfg.hidden_size <= 0 || m.manifest.cfg.num_attention_heads <= 0
+		|| m.manifest.cfg.num_key_value_heads <= 0 || m.manifest.cfg.head_dim <= 0
+		|| m.manifest.cfg.vocab_size <= 0 || m.manifest.cfg.rms_norm_eps <= 0
+		|| m.manifest.cfg.rope_theta <= 1.0 || m.manifest.cfg.hc_count <= 0
+		|| m.manifest.cfg.hc_lowrank <= 0 {
+		return error('mtp_eval_single_step: invalid model config dims (hidden=${m.manifest.cfg.hidden_size}, q_heads=${m.manifest.cfg.num_attention_heads}, kv_heads=${m.manifest.cfg.num_key_value_heads}, head_dim=${m.manifest.cfg.head_dim}, vocab=${m.manifest.cfg.vocab_size}, eps=${m.manifest.cfg.rms_norm_eps}, theta=${m.manifest.cfg.rope_theta}, hc_count=${m.manifest.cfg.hc_count}, hc_lowrank=${m.manifest.cfg.hc_lowrank})')
+	}
+	hidden_dim := m.manifest.cfg.hidden_size
+	num_q_heads := m.manifest.cfg.num_attention_heads
+	num_kv_heads := m.manifest.cfg.num_key_value_heads
+	head_dim := m.manifest.cfg.head_dim
+	if m.manifest.cfg.rotary_dim < 0 || m.manifest.cfg.rotary_dim > head_dim {
+		return error('mtp_eval_single_step: invalid rotary_dim=${m.manifest.cfg.rotary_dim} (head_dim=${head_dim})')
+	}
+	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
+	num_experts := m.manifest.cfg.num_experts
+	top_k := m.manifest.cfg.num_experts_per_tok
+	moe_inter_dim := m.manifest.cfg.moe_intermediate_size
+	if num_experts < 0 || top_k < 0 || moe_inter_dim < 0 {
+		return error('mtp_eval_single_step: negative MoE config dims (num_experts=${num_experts}, top_k=${top_k}, moe_inter_dim=${moe_inter_dim})')
+	}
+	if num_experts > 0 && (moe_inter_dim <= 0 || top_k <= 0 || top_k > num_experts) {
+		return error('mtp_eval_single_step: invalid MoE config dims (num_experts=${num_experts}, top_k=${top_k}, moe_inter_dim=${moe_inter_dim})')
+	}
+	shared_inter_dim := if m.manifest.cfg.shared_expert_intermediate_size > 0 {
+		m.manifest.cfg.shared_expert_intermediate_size
+	} else {
+		moe_inter_dim
+	}
+	vocab_size := m.manifest.cfg.vocab_size
+	eps := m.manifest.cfg.rms_norm_eps
+	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 {
+		m.manifest.cfg.original_max_position_embeddings
+	} else if m.manifest.cfg.max_position_embeddings > 0 {
+		m.manifest.cfg.max_position_embeddings
+	} else {
+		return error('mtp_eval_single_step: missing original_max_position_embeddings and max_position_embeddings')
+	}
+	theta := m.manifest.cfg.rope_theta
 	sm_scale := f32(1.0 / math.sqrt(f64(head_dim)))
-	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
-	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
+	hc_mult := m.manifest.cfg.hc_count
+	hc_lowrank := m.manifest.cfg.hc_lowrank
 	use_int8 := m.cfg.hc_int8 && !hcfg.no_int8
 
 	// Upload streams_host -> m.mtp_head.streams_f32
@@ -371,9 +397,13 @@ pub fn (mut m Qwen4ExpModel) run_verify_mtp(prompt_toks []u32) ! {
 	if prompt_toks.len < 4 {
 		return error('prompt_toks too short (${prompt_toks.len})')
 	}
-	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2560 }
-	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
-	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
+	if m.manifest.cfg.hidden_size <= 0 || m.manifest.cfg.hc_count <= 0
+		|| m.manifest.cfg.vocab_size <= 0 {
+		return error('run_verify_mtp: invalid model config dims (hidden=${m.manifest.cfg.hidden_size}, hc_count=${m.manifest.cfg.hc_count}, vocab=${m.manifest.cfg.vocab_size})')
+	}
+	hidden_dim := m.manifest.cfg.hidden_size
+	hc_mult := m.manifest.cfg.hc_count
+	vocab_size := m.manifest.cfg.vocab_size
 	stream_elems := hc_mult * hidden_dim
 
 	println('[verify-mtp] prompt_len=${prompt_toks.len} hidden=${hidden_dim} hc=${hc_mult} kv_layer_idx=${m.mtp_head.kv_layer_idx} kv_num_layers=${m.kv_bufs.kv_num_layers}')

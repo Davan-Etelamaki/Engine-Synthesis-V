@@ -1,6 +1,6 @@
-// Scope: Homogeneous batch sampler detection and zero-allocation history packing.
-// Targets: row_samplers_are_homogeneous and pack_row_sampler_histories.
-// Invariants: exact layout packing across rows and backing buffer reuse when shrinking generation histories.
+// Scope: Homogeneous batch sampler detection, fast-path guards, chunked history packing, and tree GDN commit selection.
+// Targets: row_samplers_are_homogeneous, pack_row_sampler_histories, pack_history_with_draft_prefix, fast-path guards, select_tree_gdn_commit_mode.
+// Invariants: row_samplers bypass fast paths, chunked history matches unchunked per-row draft prefixes, tree GDN never silently no-ops.
 module model
 
 fn test_row_samplers_are_homogeneous_invariants() {
@@ -79,4 +79,79 @@ fn test_pack_row_sampler_histories_layout_and_zero_alloc_reuse() {
 	assert l_buf[0] == 1 && h_buf[0] == 99
 	assert l_buf[1] == 2 && h_buf[2] == 88 && h_buf[3] == 77
 	assert l_buf[2] == 0
+}
+
+fn test_fastpath_guards_reject_row_samplers() {
+	assert can_use_screen_greedy_fastpath(false, 2, 2, 0.0, false, 0, 0, false, 0, 0, 0, true,
+		true, 6, true)
+	assert !can_use_screen_greedy_fastpath(false, 2, 2, 0.0, false, 0, 0, false, 2, 0, 0, true,
+		true, 6, true)
+
+	assert can_use_raw_f16_sample_fastpath(false, 1, 1, 1, 0.7, 16, 0.0, false, 0, 0, false, 0,
+		0, 0, true)
+	assert !can_use_raw_f16_sample_fastpath(false, 1, 1, 1, 0.7, 16, 0.0, false, 0, 0, false, 1,
+		0, 0, true)
+}
+
+fn test_pack_history_chunked_vs_unchunked_parity() {
+	hist := [u32(10), 20, 30]
+	draft := [i32(100), 101, 102, 103]
+	sample_rows := draft.len + 1
+	mut h_full := []i32{}
+	mut l_full := []i32{}
+	s_full := pack_history_with_draft_prefix(hist, draft, true, 0, sample_rows, mut h_full, mut l_full)
+	assert s_full == 7
+
+	mut h_c0 := []i32{}
+	mut l_c0 := []i32{}
+	s_c0 := pack_history_with_draft_prefix(hist, draft, true, 0, 2, mut h_c0, mut l_c0)
+	assert s_c0 == 4
+
+	mut h_c1 := []i32{}
+	mut l_c1 := []i32{}
+	s_c1 := pack_history_with_draft_prefix(hist, draft, true, 2, 3, mut h_c1, mut l_c1)
+	assert s_c1 == 7
+
+	for r := 0; r < 2; r++ {
+		assert l_c0[r] == l_full[r]
+		for k := 0; k < int(l_full[r]); k++ {
+			assert h_c0[r * s_c0 + k] == h_full[r * s_full + k]
+		}
+	}
+	for r := 0; r < 3; r++ {
+		gr := r + 2
+		assert l_c1[r] == l_full[gr]
+		for k := 0; k < int(l_full[gr]); k++ {
+			assert h_c1[r * s_c1 + k] == h_full[gr * s_full + k]
+		}
+	}
+}
+
+fn test_tree_gdn_commit_mode_fail_closed() {
+	assert select_tree_gdn_commit_mode(0, 3, false, false, false, [i32(0), 1, 2]) == .none
+	assert select_tree_gdn_commit_mode(4, 0, false, false, false, []i32{}) == .none
+	assert select_tree_gdn_commit_mode(4, 3, true, false, false, [i32(0), 2, 4]) == .proj_keep
+	assert select_tree_gdn_commit_mode(4, 3, false, true, false, [i32(0), 1, 2]) == .deltalog
+	assert select_tree_gdn_commit_mode(4, 3, false, false, true, [i32(0), 1, 2]) == .verify_ckpt_linear
+	assert select_tree_gdn_commit_mode(4, 3, false, false, true, [i32(0), 2, 3]) == .unsupported_fail
+	assert select_tree_gdn_commit_mode(4, 3, false, false, false, [i32(0), 1, 2]) == .unsupported_fail
+	assert select_tree_gdn_commit_mode(4, gdn_max_verify_steps + 1, false, false, true, [
+		i32(0),
+		1,
+		2,
+		3,
+		4,
+		5,
+		6,
+		7,
+		8,
+		9,
+		10,
+		11,
+		12,
+		13,
+		14,
+		15,
+		16,
+	]) == .unsupported_fail
 }

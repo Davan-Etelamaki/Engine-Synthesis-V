@@ -688,8 +688,11 @@ pub fn (mut h Handler) handle_cache_release(req http.Request) http.Response {
 			}
 		}
 		if evict_pages > 0 {
-			ev := sched_ref.radix_tree.evict_value_per_byte(evict_pages, kv.PrefixEvictPolicy{},
-				map[int]bool{})
+			ev, ev_ckpts := sched_ref.radix_tree.evict_value_per_byte_with_checkpoints(evict_pages,
+				kv.PrefixEvictPolicy{}, map[int]bool{})
+			for cid in ev_ckpts {
+				sched_ref.gdn_milestones.evict_slot(cid)
+			}
 			for pid in ev {
 				pt_ref.free_page(pid)
 			}
@@ -723,21 +726,17 @@ pub fn (mut h Handler) handle_cache_clear(req http.Request) http.Response {
 	mut ps_ptr := &preserved_sys
 
 	h.run_serialized(fn [mut sched_ref, mut pt_ref, include_pinned, mut cr_ptr, mut cx_ptr, mut ps_ptr] () {
-		ram_cnt := pt_ref.ram_pages.len
-		pt_ref.ram_pages.clear()
-		pt_ref.ram_lru_prev.clear()
-		pt_ref.ram_lru_next.clear()
-		pt_ref.ram_lru_head = 0
-		pt_ref.ram_lru_tail = 0
-		pt_ref.ram_lru_len = 0
-		pt_ref.ram_bytes_used = 0
+		ram_cnt := pt_ref.clear_ram_and_host_kv()
 		if include_pinned {
 			keys := pt_ref.sys_stash.keys()
 			for k in keys {
 				_ = pt_ref.release_pinned_sys(k)
 			}
 		}
-		ev := sched_ref.radix_tree.evict_lru(sched_ref.radix_tree.cached_pages())
+		ev, ev_ckpts := sched_ref.radix_tree.evict_lru_with_checkpoints(sched_ref.radix_tree.cached_pages())
+		for cid in ev_ckpts {
+			sched_ref.gdn_milestones.evict_slot(cid)
+		}
 		for pid in ev {
 			if !pt_ref.is_page_pinned_sys(pid) {
 				pt_ref.free_page(pid)

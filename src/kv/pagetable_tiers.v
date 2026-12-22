@@ -773,12 +773,14 @@ fn (rt &RadixTree) node_depth(node_idx int) int {
 	return d
 }
 
-// evict_value_per_byte evicts leaf pages from RadixTree by lowest value-per-byte,
-// sparing user_branch nodes and shallowest roots (depth <= spare_user_branch_depth)
-// on pass 0 before falling back to pass 1 if additional pages are strictly required.
-pub fn (mut rt RadixTree) evict_value_per_byte(need_pages int, policy PrefixEvictPolicy, user_branch_nodes map[int]bool) []int {
+// evict_value_per_byte_with_checkpoints evicts leaf pages from RadixTree by lowest
+// value-per-byte using the canonical VRAM eviction helper, sparing user_branch
+// nodes and shallowest roots (depth <= spare_user_branch_depth) on pass 0 before
+// falling back to pass 1. Returns both evicted page IDs (including compacted pages)
+// and any detached GDN checkpoint IDs.
+pub fn (mut rt RadixTree) evict_value_per_byte_with_checkpoints(need_pages int, policy PrefixEvictPolicy, user_branch_nodes map[int]bool) ([]int, []int) {
 	if need_pages <= 0 || rt.total_pages <= 0 {
-		return []int{}
+		return []int{}, []int{}
 	}
 	bytes_per_page := if policy.bytes_per_page > 0 { policy.bytes_per_page } else { u64(262144) }
 	spare_depth := if policy.spare_user_branch_depth >= 0 {
@@ -787,6 +789,7 @@ pub fn (mut rt RadixTree) evict_value_per_byte(need_pages int, policy PrefixEvic
 		1
 	}
 	mut evicted := []int{cap: need_pages}
+	mut evicted_ckpts := []int{}
 	for evicted.len < need_pages {
 		mut best_idx := -1
 		mut best_vpb := f64(1e300)
@@ -817,29 +820,9 @@ pub fn (mut rt RadixTree) evict_value_per_byte(need_pages int, policy PrefixEvic
 		if best_idx < 0 {
 			break
 		}
-		pid := rt.nodes[best_idx].page_id
-		parent_idx := rt.nodes[best_idx].parent
-		h := rt.nodes[best_idx].block_hash
-		if parent_idx >= 0 && parent_idx < rt.nodes.len {
-			rt.nodes[parent_idx].children.delete(h)
-		}
-		rt.nodes[best_idx].alive = false
-		rt.nodes[best_idx].chained_hash = 0
-		rt.nodes[best_idx].page_id = -1
-		rt.nodes[best_idx].offloaded_phash = 0
-		rt.nodes[best_idx].tokens = []u32{}
-		rt.nodes[best_idx].gdn_checkpoint_id = -1
-		rt.nodes[best_idx].photon_coarse_len = 0
-		rt.nodes[best_idx].access_count = 0
-		rt.nodes[best_idx].reuse_hits = 0
-		rt.nodes[best_idx].disk_persisted = false
-		rt.free_nodes << best_idx
-		if rt.total_pages > 0 {
-			rt.total_pages--
-		}
-		evicted << pid
+		rt.evict_node_vram_with_checkpoints(best_idx, mut evicted, mut evicted_ckpts)
 	}
-	return evicted
+	return evicted, evicted_ckpts
 }
 
 // ---- D7-10: Double-Buffered PCIe 22.5 MiB Prefix Ring, Scatter-Gather, Branch Write-Behind & PageStamp ----

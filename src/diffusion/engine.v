@@ -398,6 +398,14 @@ pub fn (mut e DiffusionEngine) register_backend(model_or_arch string, backend Re
 	}) or {}
 }
 
+fn f32_slice_to_f64(src []f32) []f64 {
+	mut out := []f64{len: src.len}
+	for i, v in src {
+		out[i] = f64(v)
+	}
+	return out
+}
+
 // register_pipeline_components wraps DiffusionTextEncoder, DiffusionBackbone, and
 // DiffusionVae interfaces from types.v into a registered deterministic Euler/Heun/
 // DPM++2M/UniPC backend for model_name.
@@ -502,7 +510,7 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 				_ = schedule_controlnets_for_step(stage.controlnets, arch, step_frac, 0, 1)
 				raw_pred_cond := backbone.predict(latent, f32(sigma), cond, cond_len, stage.width,
 					stage.height, ctrl_nchw)!
-				raw_pred_uncond := if stage.cfg_scale > 1.0 && uncond.len > 0 {
+				raw_pred_uncond := if math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6 && uncond.len > 0 {
 					backbone.predict(latent, f32(sigma), uncond, uncond_len, stage.width,
 						stage.height, ctrl_nchw)!
 				} else {
@@ -511,16 +519,10 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 				pred_cond, pred_uncond := apply_regional_and_ref_cond(raw_pred_cond,
 					raw_pred_uncond, latent, f32(sigma), lat_ch, lat_h, lat_w, stage, plan, te,
 					backbone, ref_lat, pred_type, zone_cond_cache, zone_len_cache, ctrl_nchw)!
-				mut pred_f64 := []f64{len: pred_cond.len}
-				if stage.cfg_scale > 1.0 && pred_uncond.len > 0 {
-					mut c64 := []f64{len: pred_cond.len}
-					mut u64_arr := []f64{len: pred_uncond.len}
-					for i, v in pred_cond {
-						c64[i] = f64(v)
-					}
-					for i, v in pred_uncond {
-						u64_arr[i] = f64(v)
-					}
+				mut pred_f64 := []f64{}
+				if math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6 && pred_uncond.len > 0 {
+					c64 := f32_slice_to_f64(pred_cond)
+					u64_arr := f32_slice_to_f64(pred_uncond)
 					pred_f64 = match plan.guidance_mode {
 						.cfg, .pag {
 							cfg_combine_f64(u64_arr, c64, f64(stage.cfg_scale),
@@ -550,22 +552,23 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 						}
 					}
 				} else {
-					for i, v in pred_cond {
-						pred_f64[i] = f64(v)
-					}
+					pred_f64 = f32_slice_to_f64(pred_cond)
 				}
-				mut s64 := []f64{len: latent.len}
-				for i, v in latent {
-					s64[i] = f64(v)
-				}
+				s64 := f32_slice_to_f64(latent)
 				x0_f64 := if stage.sampler in [.dpmpp_2m, .dpmpp_2m_sde, .unipc] {
 					convert_pred_to_x0_f64(s64, pred_f64, sigma, pred_type)!
 				} else {
 					[]f64{}
 				}
+				sigma_prev := if step > start_idx { sigmas[step - 1] } else { sigma }
+				pd := if prev_denoised.len == x0_f64.len { prev_denoised } else { x0_f64 }
 				next_s64 := match stage.sampler {
-					.euler, .euler_a {
+					.euler {
 						flow_euler_step_f64(s64, pred_f64, sigma, sigma_next)!
+					}
+					.euler_a {
+						na := f32_slice_to_f64(philox_randn_f32(u64(seed) ^ (u64(step) + 1) * 0x9e3779b97f4a7c15, s64.len))
+						euler_a_step_f64(s64, pred_f64, sigma, sigma_next, na, 1.0)!
 					}
 					.heun {
 						if sigma_next > 0.0 {
@@ -576,24 +579,14 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 							}
 							c2 := backbone.predict(eul32, f32(sigma_next), cond, cond_len,
 								stage.width, stage.height, ctrl_nchw)!
-							mut p2 := []f64{len: c2.len}
-							if stage.cfg_scale > 1.0 && uncond.len > 0 {
+							c2_64 := f32_slice_to_f64(c2)
+							p2 := if math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6 && uncond.len > 0 {
 								u2 := backbone.predict(eul32, f32(sigma_next), uncond, uncond_len,
 									stage.width, stage.height, ctrl_nchw)!
-								mut c2_64 := []f64{len: c2.len}
-								mut u2_64 := []f64{len: u2.len}
-								for i, v in c2 {
-									c2_64[i] = f64(v)
-								}
-								for i, v in u2 {
-									u2_64[i] = f64(v)
-								}
-								p2 = cfg_combine_f64(u2_64, c2_64, f64(stage.cfg_scale),
+								cfg_combine_f64(f32_slice_to_f64(u2), c2_64, f64(stage.cfg_scale),
 									f64(plan.rescale_phi))!
 							} else {
-								for i, v in c2 {
-									p2[i] = f64(v)
-								}
+								c2_64
 							}
 							heun_step_f64(s64, pred_f64, p2, sigma, sigma_next)!
 						} else {
@@ -601,37 +594,15 @@ pub fn (mut e DiffusionEngine) register_pipeline_components(model_name string, a
 						}
 					}
 					.dpmpp_2m {
-						sigma_prev := if step > start_idx { sigmas[step - 1] } else { sigma }
-						pd := if prev_denoised.len == x0_f64.len {
-							prev_denoised
-						} else {
-							x0_f64
-						}
 						dpmpp_2m_step_f64(s64, x0_f64, pd, sigma, sigma_next, sigma_prev)!
 					}
 					.dpmpp_2m_sde {
-						sigma_prev := if step > start_idx { sigmas[step - 1] } else { sigma }
-						pd := if prev_denoised.len == x0_f64.len {
-							prev_denoised
-						} else {
-							x0_f64
-						}
-						sde_n32 := philox_randn_f32(u64(seed) ^ (u64(step) + 1) * 0x9e3779b97f4a7c15,
-							s64.len)
-						mut sde_n := []f64{len: s64.len}
-						for i, nv in sde_n32 {
-							sde_n[i] = f64(nv)
-						}
+						sde_n := f32_slice_to_f64(philox_randn_f32(u64(seed) ^ (u64(step) + 1) * 0x9e3779b97f4a7c15,
+							s64.len))
 						dpmpp_2m_sde_step_f64(s64, x0_f64, pd, sigma, sigma_next, sigma_prev,
 							sde_n, 1.0, 'midpoint')!
 					}
 					.unipc {
-						sigma_prev := if step > start_idx { sigmas[step - 1] } else { sigma }
-						pd := if prev_denoised.len == x0_f64.len {
-							prev_denoised
-						} else {
-							x0_f64
-						}
 						unipc_step_f64(s64, x0_f64, pd, sigma, sigma_next, sigma_prev)!
 					}
 					.ddim {
@@ -1321,11 +1292,21 @@ pub fn (mut e DiffusionEngine) edit(req ImageEditRequest) !ImageGenResult {
 				}
 			}
 			if full_res_active {
-				paste_mask := if req.inpaint_fill == .original { binarize_mask_for_paste(&processed_mask) } else { processed_mask }
-				work_px = if ctx_stitch_active {
-					stitch_context_crop(&init_px, &work_px, &ctx_stitch) or { e.errors_total++; return err }
+				paste_mask := if req.inpaint_fill == .original {
+					binarize_mask_for_paste(&processed_mask)
 				} else {
-					paste_feathered_crop(&init_px, &work_px, &paste_mask, crop_box) or { e.errors_total++; return err }
+					processed_mask
+				}
+				work_px = if ctx_stitch_active {
+					stitch_context_crop(&init_px, &work_px, &ctx_stitch) or {
+						e.errors_total++
+						return err
+					}
+				} else {
+					paste_feathered_crop(&init_px, &work_px, &paste_mask, crop_box) or {
+						e.errors_total++
+						return err
+					}
 				}
 			}
 			img = encode_image(work_px.pixels, work_px.width, work_px.height,

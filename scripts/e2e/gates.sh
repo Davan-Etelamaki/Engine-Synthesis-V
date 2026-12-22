@@ -582,9 +582,7 @@ gate_11_dflash_health_and_accept() {
 		return
 	fi
 
-	if [[ "$has_dflash" == "0" ]]; then
-		c_mb="$(get_json "/metrics" "${TMP_DIR}/g11/metrics_before.prom")"
-	fi
+	c_mb="$(get_json "/metrics" "${TMP_DIR}/g11/metrics_before.prom")"
 
 	jq -n --arg model "$MODEL_NAME" \
 		'{model:$model,temperature:0.0,seed:42,max_tokens:128,stream:false,enable_thinking:false,messages:[{role:"user",content:"Write a clean Python function merge_sort(arr) that sorts a list of integers in ascending order and returns a new sorted list. Include type hints and a brief docstring."}]}' \
@@ -602,10 +600,10 @@ gate_11_dflash_health_and_accept() {
 	fi
 	local res=""
 	if [[ "$has_dflash" == "1" ]]; then
-		if res="$(check_dflash_health_metrics "${TMP_DIR}/g11/metrics.prom" "0.40")"; then
+		if res="$(check_dflash_health_delta_metrics "${TMP_DIR}/g11/metrics_before.prom" "${TMP_DIR}/g11/metrics.prom" "0.40")"; then
 			pass "Gate 11 (dflash_health): 128-tok DFlash2 code gen healthy (${res})"
 		else
-			fail "Gate 11 (dflash_health): /metrics contract failed (${res})"
+			fail "Gate 11 (dflash_health): /metrics delta contract failed (${res})"
 		fi
 	else
 		if res="$(check_hybrid_health_delta_metrics "${TMP_DIR}/g11/metrics_before.prom" "${TMP_DIR}/g11/metrics.prom" 1)"; then

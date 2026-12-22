@@ -897,10 +897,10 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan WorkflowPlan, seed i64, in
 	cond_bytes := checked_mul_u64(u64(cond_buf.shape[0]) * u64(rt.dit_cfg.context_in_dim), u64(2))!
 	cond_hash := qwen_dit_hash_bf16_device(cond_buf.dev_ptr, cond_bytes, rt.stream)!
 
-	// Contract: cfg_scale == 0.0 disables CFG (returns conditional prediction), matching cfg_scale == 1.0.
+	// Contract: cfg_scale != 1.0 enables CFG so cfg_scale == 0.0 evaluates uncond + 0*(cond - uncond) = uncond.
 	mut any_cfg := false
 	for st in plan.stages {
-		if math.abs(f64(st.cfg_scale) - 1.0) > 1e-6 && st.cfg_scale != 0.0 {
+		if math.abs(f64(st.cfg_scale) - 1.0) > 1e-6 {
 			any_cfg = true
 			break
 		}
@@ -940,7 +940,7 @@ pub fn (mut rt GpuQwenImageRuntime) generate_gpu(plan WorkflowPlan, seed i64, in
 		stage_w, stage_h := qp_resolve_stage_dims(stage, out_w, out_h, stride)!
 		lat_w := stage_w / sf
 		lat_h := stage_h / sf
-		use_cfg := math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6 && stage.cfg_scale != 0.0
+		use_cfg := math.abs(f64(stage.cfg_scale) - 1.0) > 1e-6
 		stage_seed := seed + i64(stage_idx)
 		next_lat := rt.run_qwen_stage_gpu(plan, stage, stage_idx, stage_seed, stage_w, stage_h,
 			lat_w, lat_h, cond_buf, cond_hash, uncond_buf, uncond_hash, use_cfg, prev_lat,

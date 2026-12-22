@@ -428,8 +428,13 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 		if loaded := tokenizer.load_bpe_tokenizer(cfg.model_dir) {
 			tok_opt = loaded
 		} else {
+			if !opts.dry_run && opts.model != unsafe { nil } {
+				panic('[engine-synthesis] fatal: failed to load BPE tokenizer from ${cfg.model_dir}: ${err}')
+			}
 			eprintln('[engine-synthesis] warning: failed to load BPE tokenizer from ${cfg.model_dir}: ${err}')
 		}
+	} else if !opts.dry_run && opts.model != unsafe { nil } {
+		panic('[engine-synthesis] fatal: model_dir is empty; cannot load BPE tokenizer for live serving')
 	}
 	model_eos_id := if opts.model != unsafe { nil } {
 		opts.model.manifest.cfg.eos_token_id

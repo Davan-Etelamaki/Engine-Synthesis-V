@@ -327,6 +327,64 @@ pub fn (mut m Qwen4ExpModel) commit_ple_verify_slot_offset(slot int, keep_n int,
 	m.join_proj_keep_aux()
 }
 
+enum TreeGdnCommitMode {
+	none
+	proj_keep
+	deltalog
+	verify_ckpt_linear
+	unsupported_fail
+}
+
+fn select_tree_gdn_commit_mode(gdn_layers int, eff_keep int, proj_keep_ready bool, deltalog_active bool, verify_ckpt_ready bool, accept_path []i32) TreeGdnCommitMode {
+	if eff_keep <= 0 || gdn_layers <= 0 {
+		return .none
+	}
+	if proj_keep_ready {
+		return .proj_keep
+	}
+	if deltalog_active {
+		return .deltalog
+	}
+	if verify_ckpt_ready && eff_keep <= gdn_max_verify_steps && accept_path.len >= eff_keep {
+		mut is_linear := true
+		for i := 0; i < eff_keep; i++ {
+			if int(accept_path[i]) != i {
+				is_linear = false
+				break
+			}
+		}
+		if is_linear {
+			return .verify_ckpt_linear
+		}
+	}
+	return .unsupported_fail
+}
+
+fn (mut m Qwen4ExpModel) commit_gdn_verify_ring_step(slot int, keep_n int, caller string) ! {
+	n_gdn := m.manifest.cfg.gdn_layer_count()
+	if n_gdn <= 0 {
+		return
+	}
+	cs, ss := m.gdn_strides()
+	conv_elems := i64(cs / 2)
+	ssm_elems := i64(if m.cfg.gdn_state_f16 { ss / 2 } else { ss / 4 })
+	step_conv_stride := i64(n_gdn) * conv_elems
+	step_ssm_stride := i64(n_gdn) * ssm_elems
+	step_idx := i32(keep_n - 1)
+	slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
+	if slot < 0 || slot >= slots {
+		return error('${caller}: slot ${slot} out of bounds 0..${slots - 1}')
+	}
+	rc := if m.cfg.gdn_state_f16 {
+		cuda.gdn_commit_step_all_f16state(m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.verify_conv_ring, m.gdn_bufs.verify_ssm_ring, step_idx, i32(slot), i32(slots), step_conv_stride, step_ssm_stride, conv_elems, ssm_elems, i32(n_gdn), m.streams.compute)
+	} else {
+		cuda.gdn_commit_step_all(m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.verify_conv_ring, m.gdn_bufs.verify_ssm_ring, step_idx, i32(slot), i32(slots), step_conv_stride, step_ssm_stride, conv_elems, ssm_elems, i32(n_gdn), m.streams.compute)
+	}
+	if rc != 0 {
+		return error('${caller} gdn_commit_step_all failed: rc=${rc}')
+	}
+}
+
 pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, accepted_row int, accepted_toks []u32) ! {
 	if slot < 0 {
 		return
@@ -349,26 +407,7 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 		} else if keep_n >= 1 && keep_n <= gdn_max_verify_steps && m.gdn_bufs.verify_ckpt_active
 			&& m.gdn_bufs.verify_conv_ring != unsafe { nil } && m.gdn_bufs.verify_ssm_ring != unsafe { nil }
 			&& m.gdn_bufs.base_conv_state != unsafe { nil } && m.gdn_bufs.base_ssm_state != unsafe { nil } {
-			n_gdn := m.manifest.cfg.gdn_layer_count()
-			if n_gdn > 0 {
-				cs, ss := m.gdn_strides()
-				conv_elems := i64(cs / 2)
-				ssm_elems := i64(if m.cfg.gdn_state_f16 { ss / 2 } else { ss / 4 })
-				step_conv_stride := i64(n_gdn) * conv_elems
-				step_ssm_stride := i64(n_gdn) * ssm_elems
-				step_idx := i32(keep_n - 1)
-				slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
-				if slot < slots {
-					rc := if m.cfg.gdn_state_f16 {
-						cuda.gdn_commit_step_all_f16state(m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.verify_conv_ring, m.gdn_bufs.verify_ssm_ring, step_idx, i32(slot), i32(slots), step_conv_stride, step_ssm_stride, conv_elems, ssm_elems, i32(n_gdn), m.streams.compute)
-					} else {
-						cuda.gdn_commit_step_all(m.gdn_bufs.base_conv_state, m.gdn_bufs.base_ssm_state, m.gdn_bufs.verify_conv_ring, m.gdn_bufs.verify_ssm_ring, step_idx, i32(slot), i32(slots), step_conv_stride, step_ssm_stride, conv_elems, ssm_elems, i32(n_gdn), m.streams.compute)
-					}
-					if rc != 0 {
-						return error('commit_verify_state_slot gdn_commit_step_all failed: rc=${rc}')
-					}
-				}
-			}
+			m.commit_gdn_verify_ring_step(slot, keep_n, 'commit_verify_state_slot')!
 		} else if keep_n > gdn_max_verify_steps || (keep_n >= 1 && !m.gdn_bufs.verify_ckpt_active) {
 			slots := if m.cfg.max_batch_size > 0 { m.cfg.max_batch_size } else { 1 }
 			if slot >= slots {
@@ -381,37 +420,41 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 			}
 			m.commit_gdn_stage(1, false)!
 		}
-		if m.cfg.kv_codec == 'gdn_unwrite' && keep_n < accepted_row && m.gdn_bufs.base_ssm_state != unsafe { nil }
-			&& m.act.k_buf != unsafe { nil } {
-			vh := if m.manifest.cfg.linear_num_value_heads > 0 {
-				m.manifest.cfg.linear_num_value_heads
-			} else {
-				48
-			}
-			kh := if m.manifest.cfg.linear_num_key_heads > 0 {
-				m.manifest.cfg.linear_num_key_heads
-			} else {
-				16
-			}
-			dk := if m.manifest.cfg.linear_key_head_dim > 0 {
-				m.manifest.cfg.linear_key_head_dim
-			} else {
-				128
-			}
-			dv := if m.manifest.cfg.linear_value_head_dim > 0 {
-				m.manifest.cfg.linear_value_head_dim
-			} else {
-				128
-			}
+		if m.cfg.kv_codec == 'gdn_unwrite' {
 			rank := accepted_row - keep_n
-			if m.ensure_gdn_unwrite_buffers(vh, dk, dv, rank) {
-				rc_tr := cuda.gdn_unwrite_track_delta_f16(m.d_gdn_unwrite_u, m.act.k_buf, f32(0.95), f32(0.5), vh, kh, dk, rank, m.streams.compute)
-				if rc_tr != 0 {
-					return error('commit_verify_state_slot gdn_unwrite_track_delta_f16 failed: rc=${rc_tr}')
+			if rank <= 0 {
+				return error('commit_verify_state_slot: gdn_unwrite requires accepted_row > keep_n (got keep_n=${keep_n}, accepted_row=${accepted_row})')
+			}
+			if m.gdn_bufs.base_ssm_state != unsafe { nil } && m.act.k_buf != unsafe { nil } {
+				vh := if m.manifest.cfg.linear_num_value_heads > 0 {
+					m.manifest.cfg.linear_num_value_heads
+				} else {
+					48
 				}
-				rc_ap := cuda.gdn_unwrite_apply_f16(m.gdn_bufs.base_ssm_state, m.d_gdn_unwrite_u, m.d_gdn_unwrite_v, vh, dk, dv, rank, m.streams.compute)
-				if rc_ap != 0 {
-					return error('commit_verify_state_slot gdn_unwrite_apply_f16 failed: rc=${rc_ap}')
+				kh := if m.manifest.cfg.linear_num_key_heads > 0 {
+					m.manifest.cfg.linear_num_key_heads
+				} else {
+					16
+				}
+				dk := if m.manifest.cfg.linear_key_head_dim > 0 {
+					m.manifest.cfg.linear_key_head_dim
+				} else {
+					128
+				}
+				dv := if m.manifest.cfg.linear_value_head_dim > 0 {
+					m.manifest.cfg.linear_value_head_dim
+				} else {
+					128
+				}
+				if m.ensure_gdn_unwrite_buffers(vh, dk, dv, rank) {
+					rc_tr := cuda.gdn_unwrite_track_delta_f16(m.d_gdn_unwrite_u, m.act.k_buf, f32(0.95), f32(0.5), vh, kh, dk, rank, m.streams.compute)
+					if rc_tr != 0 {
+						return error('commit_verify_state_slot gdn_unwrite_track_delta_f16 failed: rc=${rc_tr}')
+					}
+					rc_ap := cuda.gdn_unwrite_apply_f16(m.gdn_bufs.base_ssm_state, m.d_gdn_unwrite_u, m.d_gdn_unwrite_v, vh, dk, dv, rank, m.streams.compute)
+					if rc_ap != 0 {
+						return error('commit_verify_state_slot gdn_unwrite_apply_f16 failed: rc=${rc_ap}')
+					}
 				}
 			}
 		}
@@ -485,6 +528,17 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int
 	m.ensure_ple_slot_arrays(slot)
 	eff_keep := if accept_path.len > 16 { 16 } else { accept_path.len }
 	if !m.device_arena.dry_run && cuda.is_cuda_enabled() {
+		proj_keep_ready := m.gdn_bufs.proj_keep_active && m.gdn_bufs.proj_keep_base != unsafe { nil }
+		verify_ckpt_ready := m.gdn_bufs.verify_ckpt_active
+			&& m.gdn_bufs.verify_conv_ring != unsafe { nil }
+			&& m.gdn_bufs.verify_ssm_ring != unsafe { nil }
+			&& m.gdn_bufs.base_conv_state != unsafe { nil }
+			&& m.gdn_bufs.base_ssm_state != unsafe { nil }
+		gdn_mode := select_tree_gdn_commit_mode(m.manifest.cfg.gdn_layer_count(), eff_keep,
+			proj_keep_ready, m.gdn_bufs.deltalog_verify_active, verify_ckpt_ready, accept_path)
+		if gdn_mode == .unsupported_fail {
+			return error('commit_tree_verify_state_slot: no GDN commit path available for slot ${slot} (eff_keep=${eff_keep}, proj_keep_active=${m.gdn_bufs.proj_keep_active}, deltalog_verify_active=${m.gdn_bufs.deltalog_verify_active}, verify_ckpt_active=${m.gdn_bufs.verify_ckpt_active})')
+		}
 		if eff_keep > 0 {
 			if m.gdn_bufs.d_accept_path == unsafe { nil } {
 				m.gdn_bufs.d_accept_path = unsafe { &i32(cuda.malloc_device(64)!) }
@@ -520,23 +574,35 @@ pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int
 				}
 			}
 		}
-		if m.gdn_bufs.proj_keep_active && eff_keep > 0 && m.gdn_bufs.proj_keep_base != unsafe { nil } {
-			m.gdn_bufs.deltalog_verify_active = false
-			m.commit_tree_verify_slot(slot, accept_path[0..eff_keep])!
-		} else if m.gdn_bufs.deltalog_verify_active {
-			m.gdn_bufs.deltalog_verify_active = false
-			for m.gdn_bufs.host_log_len.len <= slot {
-				m.gdn_bufs.host_log_len << 0
+		match gdn_mode {
+			.proj_keep {
+				m.gdn_bufs.deltalog_verify_active = false
+				m.commit_tree_verify_slot(slot, accept_path[0..eff_keep])!
 			}
-			if eff_keep > 0 {
-				last_node := int(accept_path[eff_keep - 1])
-				if last_node != eff_keep - 1 {
-					m.gdn_bufs.host_log_len[slot] += last_node + 1
-					m.flush_gdn_deltalog(slot)!
-				} else {
-					m.gdn_bufs.host_log_len[slot] += eff_keep
+			.deltalog {
+				m.gdn_bufs.deltalog_verify_active = false
+				for m.gdn_bufs.host_log_len.len <= slot {
+					m.gdn_bufs.host_log_len << 0
+				}
+				if eff_keep > 0 {
+					last_node := int(accept_path[eff_keep - 1])
+					if last_node != eff_keep - 1 {
+						m.gdn_bufs.host_log_len[slot] += last_node + 1
+						m.flush_gdn_deltalog(slot)!
+					} else {
+						m.gdn_bufs.host_log_len[slot] += eff_keep
+					}
 				}
 			}
+			.verify_ckpt_linear {
+				m.commit_gdn_verify_ring_step(slot, eff_keep, 'commit_tree_verify_state_slot')!
+			}
+			.none {
+				if m.gdn_bufs.deltalog_verify_active {
+					m.gdn_bufs.deltalog_verify_active = false
+				}
+			}
+			.unsupported_fail {}
 		}
 		if m.ple_state.loaded && m.ple_state.conv_state_dev != unsafe { nil }
 			&& m.ple_state.saved_slot_conv_valid[slot] && m.ple_state.stage_conv_state_dev[slot] != unsafe { nil } {

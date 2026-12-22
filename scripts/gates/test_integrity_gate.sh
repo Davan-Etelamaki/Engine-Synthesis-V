@@ -4,6 +4,10 @@
 #   2. Zero "numerical parity" docblocks in *_gpu_test.v without device_to_host readback
 #   3. Zero GCOV_EXCL / LCOV_EXCL coverage exclusions in src/ and kernels/
 #   4. Zero `git status ... || true` or `awk ... || true` error-swallowing in scripts/gates/*.sh and scripts/check_*.sh
+#   5. Zero hardcoded dimension fallbacks in non-test src/model/qwen4_mtp*.v
+#   6. Zero `|| true` directly paired with `[[ -s ... ]]` silent skips in scripts/e2e/checks.sh
+#   7. Zero `cfg_scale > 1.0` / `cfg_scale > 1` checks in non-test src/diffusion/*.v (use math.abs(...cfg_scale - 1.0) > 1e-6)
+#   8. Every *_gpu_test.v calling commit_tree_verify_state_slot must have fail-closed check + device_to_host readback of base_ssm_state
 set -euo pipefail
 
 TMP_DIR=""
@@ -172,6 +176,157 @@ scan_gate_swallowed_errors() {
   ' "${files[@]}"
 }
 
+scan_qwen4_mtp_fallback_dims() {
+  local root="$1"
+  local model_dir="${root}/src/model"
+  if [[ ! -d "${model_dir}" ]]; then
+    return 0
+  fi
+  local files=()
+  local f=""
+  while IFS= read -r f; do
+    files+=("${f}")
+  done < <(find "${model_dir}" -maxdepth 1 -type f -name 'qwen4_mtp*.v' ! -name '*_test.v' | sort)
+  if [[ ${#files[@]} -eq 0 ]]; then
+    return 0
+  fi
+  awk '
+    function reset_if() {
+      in_le_zero_if = 0
+      if_depth = 0
+      if_file = ""
+      if_line = 0
+      if_text = ""
+    }
+    FNR == 1 {
+      reset_if()
+    }
+    {
+      line = $0
+      trimmed = line
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (trimmed ~ /^\/\//) {
+        next
+      }
+      if (line ~ /else[[:space:]]*\{[[:space:]]*[0-9][0-9][0-9][0-9]?[0-9]?[0-9]?[[:space:]]*\}/) {
+        printf "%s:%d: %s\n", FILENAME, FNR, trimmed
+      }
+      if (!in_le_zero_if) {
+        if (line ~ /(^|[^a-zA-Z0-9_])if[[:space:]].*<=[[:space:]]*0[[:space:]]*\{/) {
+          in_le_zero_if = 1
+          if_depth = 0
+          if_file = FILENAME
+          if_line = FNR
+          if_text = trimmed
+        }
+      }
+      if (in_le_zero_if) {
+        opens = gsub(/\{/, "{", line)
+        closes = gsub(/\}/, "}", line)
+        if_depth += opens - closes
+        if (line ~ /(:=|=)[[:space:]]*[0-9][0-9][0-9][0-9]?[0-9]?[0-9]?([^0-9.]|$)/) {
+          printf "%s:%d: %s\n", FILENAME, FNR, trimmed
+        }
+        if (if_depth <= 0 && (closes > 0 || FNR > if_line)) {
+          reset_if()
+        }
+      }
+    }
+  ' "${files[@]}"
+}
+
+scan_e2e_silent_file_size_skip() {
+  local root="$1"
+  local checks_file="${root}/scripts/e2e/checks.sh"
+  if [[ ! -f "${checks_file}" ]]; then
+    return 0
+  fi
+  awk '
+    {
+      line = $0
+      trimmed = line
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (trimmed == "" || trimmed ~ /^#/) {
+        next
+      }
+      if (trimmed ~ /\[\[[[:space:]]+-s[[:space:]]/) {
+        if (trimmed ~ /\|\|[[:space:]]*true/ || prev_line ~ /\|\|[[:space:]]*true/) {
+          printf "%s:%d: %s\n", FILENAME, FNR, trimmed
+        }
+      }
+      prev_line = trimmed
+    }
+  ' "${checks_file}"
+}
+
+scan_cfg_scale_gt_one_only() {
+  local root="$1"
+  local diff_dir="${root}/src/diffusion"
+  if [[ ! -d "${diff_dir}" ]]; then
+    return 0
+  fi
+  local files=()
+  local f=""
+  while IFS= read -r f; do
+    files+=("${f}")
+  done < <(find "${diff_dir}" -maxdepth 1 -type f -name '*.v' ! -name '*_test.v' | sort)
+  if [[ ${#files[@]} -eq 0 ]]; then
+    return 0
+  fi
+  awk '
+    {
+      line = $0
+      trimmed = line
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (trimmed ~ /^\/\//) {
+        next
+      }
+      if (line ~ /cfg_scale[[:space:]]*>[[:space:]]*(f(32|64)\()?1(\.0+)?\)?([^0-9.]|$)/) {
+        printf "%s:%d: %s\n", FILENAME, FNR, trimmed
+      }
+    }
+  ' "${files[@]}"
+}
+
+scan_tree_verify_commit_readback() {
+  local root="$1"
+  local src_dir="${root}/src"
+  if [[ ! -d "${src_dir}" ]]; then
+    return 0
+  fi
+  local f=""
+  local rc=0
+  while IFS= read -r f; do
+    rc=0
+    grep -q 'commit_tree_verify_state_slot' "${f}" || rc=$?
+    if [[ ${rc} -eq 1 ]]; then
+      continue
+    elif [[ ${rc} -ge 2 ]]; then
+      echo "[test_integrity_gate] grep error rc=${rc} on ${f}" >&2
+      return 2
+    fi
+    rc=0
+    grep -q 'no GDN commit path available' "${f}" || rc=$?
+    if [[ ${rc} -eq 1 ]]; then
+      printf "%s:1: calls commit_tree_verify_state_slot without fail-closed 'no GDN commit path available' check\n" "${f}"
+    elif [[ ${rc} -ge 2 ]]; then
+      echo "[test_integrity_gate] grep error rc=${rc} on ${f}" >&2
+      return 2
+    fi
+    rc=0
+    awk '
+      /device_to_host/ && /base_ssm_state/ { found = 1; exit }
+      END { if (!found) exit 1 }
+    ' "${f}" || rc=$?
+    if [[ ${rc} -eq 1 ]]; then
+      printf "%s:1: calls commit_tree_verify_state_slot without device_to_host readback referencing base_ssm_state\n" "${f}"
+    elif [[ ${rc} -ge 2 ]]; then
+      echo "[test_integrity_gate] awk error rc=${rc} on ${f}" >&2
+      return 2
+    fi
+  done < <(find "${src_dir}" -type f -name '*_gpu_test.v' | sort)
+}
+
 run_checks() {
   local root="$1"
   local quiet="${2:-0}"
@@ -209,6 +364,38 @@ run_checks() {
     failures=$((failures + 1))
   fi
 
+  local mtp_hits=""
+  mtp_hits="$(scan_qwen4_mtp_fallback_dims "${root}")"
+  local mtp_count=0
+  if [[ -n "${mtp_hits}" ]]; then
+    mtp_count="$(printf "%s\n" "${mtp_hits}" | awk 'END{print NR}')"
+    failures=$((failures + 1))
+  fi
+
+  local e2e_skip_hits=""
+  e2e_skip_hits="$(scan_e2e_silent_file_size_skip "${root}")"
+  local e2e_skip_count=0
+  if [[ -n "${e2e_skip_hits}" ]]; then
+    e2e_skip_count="$(printf "%s\n" "${e2e_skip_hits}" | awk 'END{print NR}')"
+    failures=$((failures + 1))
+  fi
+
+  local cfg_hits=""
+  cfg_hits="$(scan_cfg_scale_gt_one_only "${root}")"
+  local cfg_count=0
+  if [[ -n "${cfg_hits}" ]]; then
+    cfg_count="$(printf "%s\n" "${cfg_hits}" | awk 'END{print NR}')"
+    failures=$((failures + 1))
+  fi
+
+  local tree_hits=""
+  tree_hits="$(scan_tree_verify_commit_readback "${root}")"
+  local tree_count=0
+  if [[ -n "${tree_hits}" ]]; then
+    tree_count="$(printf "%s\n" "${tree_hits}" | awk 'END{print NR}')"
+    failures=$((failures + 1))
+  fi
+
   if [[ "${quiet}" -eq 0 ]]; then
     echo "[test_integrity_gate] root=${root}"
     echo "[test_integrity_gate] CHECK 1 silent_gpu_skips: ${skip_count}"
@@ -227,10 +414,26 @@ run_checks() {
     if [[ -n "${swallow_hits}" ]]; then
       printf "%s\n" "${swallow_hits}" | awk -v pfx="${root}/" '{ sub("^" pfx, "", $0); print "  " $0 }'
     fi
+    echo "[test_integrity_gate] CHECK 5 qwen4_mtp_fallback_dims: ${mtp_count}"
+    if [[ -n "${mtp_hits}" ]]; then
+      printf "%s\n" "${mtp_hits}" | awk -v pfx="${root}/" '{ sub("^" pfx, "", $0); print "  " $0 }'
+    fi
+    echo "[test_integrity_gate] CHECK 6 e2e_silent_file_size_skip: ${e2e_skip_count}"
+    if [[ -n "${e2e_skip_hits}" ]]; then
+      printf "%s\n" "${e2e_skip_hits}" | awk -v pfx="${root}/" '{ sub("^" pfx, "", $0); print "  " $0 }'
+    fi
+    echo "[test_integrity_gate] CHECK 7 cfg_scale_gt_one_only: ${cfg_count}"
+    if [[ -n "${cfg_hits}" ]]; then
+      printf "%s\n" "${cfg_hits}" | awk -v pfx="${root}/" '{ sub("^" pfx, "", $0); print "  " $0 }'
+    fi
+    echo "[test_integrity_gate] CHECK 8 tree_verify_commit_readback: ${tree_count}"
+    if [[ -n "${tree_hits}" ]]; then
+      printf "%s\n" "${tree_hits}" | awk -v pfx="${root}/" '{ sub("^" pfx, "", $0); print "  " $0 }'
+    fi
     if [[ ${failures} -eq 0 ]]; then
       echo "[test_integrity_gate] VERDICT: GREEN (0 failing checks)"
     else
-      echo "[test_integrity_gate] VERDICT: RED (${failures} failing check(s): skips=${skip_count} parity_no_d2h=${d2h_count} excl=${excl_count} swallowed=${swallow_count})"
+      echo "[test_integrity_gate] VERDICT: RED (${failures} failing check(s): skips=${skip_count} parity_no_d2h=${d2h_count} excl=${excl_count} swallowed=${swallow_count} mtp_fallback=${mtp_count} e2e_skip=${e2e_skip_count} cfg_gt_one=${cfg_count} tree_readback=${tree_count})"
     fi
   fi
 
@@ -264,8 +467,8 @@ run_self_test() {
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/test_integrity_gate.XXXXXX")"
   local pos="${TMP_DIR}/pos"
   local neg="${TMP_DIR}/neg"
-  mkdir -p "${pos}/src/cuda" "${pos}/kernels/cuda" "${pos}/scripts/gates"
-  mkdir -p "${neg}/src/cuda" "${neg}/kernels/cuda" "${neg}/scripts/gates"
+  mkdir -p "${pos}/src/cuda" "${pos}/src/model" "${pos}/src/diffusion" "${pos}/kernels/cuda" "${pos}/scripts/gates" "${pos}/scripts/e2e"
+  mkdir -p "${neg}/src/cuda" "${neg}/src/model" "${neg}/src/diffusion" "${neg}/kernels/cuda" "${neg}/scripts/gates" "${neg}/scripts/e2e"
 
   cat > "${pos}/src/cuda/ok_gpu_test.v" <<'EOF'
 // Test: verifies numerical parity with non-zero inputs and D2H readback.
@@ -299,11 +502,59 @@ EOF
 rc=0
 out="$(awk '{print $1}' /dev/null)" || rc=$?
 EOF
+  cat > "${pos}/src/model/qwen4_mtp_ok.v" <<'EOF'
+// Valid config-driven dimensions.
+module model
+
+fn mtp_ok(cfg_dim int) !int {
+	if cfg_dim <= 0 {
+		return error('missing cfg_dim')
+	}
+	return cfg_dim
+}
+EOF
+  cat > "${pos}/scripts/e2e/checks.sh" <<'EOF'
+#!/usr/bin/env bash
+rc=0
+echo ok > /tmp/out || rc=$?
+if [[ "$rc" -ne 0 ]]; then
+  exit "$rc"
+fi
+if [[ ! -s /tmp/out ]]; then
+  exit 1
+fi
+EOF
+  cat > "${pos}/src/diffusion/dit_ok.v" <<'EOF'
+// Valid cfg_scale != 1.0 check.
+module diffusion
+
+fn use_cfg_ok(cfg_scale f32) bool {
+	return math.abs(f64(cfg_scale) - 1.0) > 1e-6 && cfg_scale > 1.5
+}
+EOF
+  cat > "${pos}/src/model/tree_ok_gpu_test.v" <<'EOF'
+// Test: tree verify commit with fail-closed check and D2H readback.
+module model
+
+fn test_tree_ok() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0
+	mut fc := false
+	m.commit_tree_verify_state_slot(0, 0, [i32(0), 1]) or {
+		fc = err.msg().contains('no GDN commit path available')
+	}
+	assert fc
+	assert cuda.memcpy_sync(h_base.data, m.gdn_bufs.base_ssm_state, ss, cuda.cuda_memcpy_device_to_host) == 0
+}
+EOF
 
   expect_empty "pos_check1_silent_gpu_skips" "$(scan_silent_gpu_skips "${pos}")"
   expect_empty "pos_check2_parity_no_d2h" "$(scan_parity_docblock_no_d2h "${pos}")"
   expect_empty "pos_check3_coverage_exclusions" "$(scan_coverage_exclusions "${pos}")"
   expect_empty "pos_check4_gate_swallowed_errors" "$(scan_gate_swallowed_errors "${pos}")"
+  expect_empty "pos_check5_qwen4_mtp_fallback_dims" "$(scan_qwen4_mtp_fallback_dims "${pos}")"
+  expect_empty "pos_check6_e2e_silent_file_size_skip" "$(scan_e2e_silent_file_size_skip "${pos}")"
+  expect_empty "pos_check7_cfg_scale_gt_one_only" "$(scan_cfg_scale_gt_one_only "${pos}")"
+  expect_empty "pos_check8_tree_verify_commit_readback" "$(scan_tree_verify_commit_readback "${pos}")"
 
   cat > "${neg}/src/cuda/bad_skip_gpu_test.v" <<'EOF'
 // Test: silent skip sabotage fixture.
@@ -348,6 +599,44 @@ EOF
 #!/usr/bin/env bash
 v="\$(awk '{print \$1}' /dev/null ${pipe_true})"
 EOF
+  cat > "${neg}/src/model/qwen4_mtp_bad.v" <<'EOF'
+// Sabotage fixture for Check 5.
+module model
+
+fn mtp_bad(h int, c int) int {
+	hidden := if h > 0 { h } else { 2048 }
+	mut ctx := c
+	if ctx <= 0 {
+		ctx := 32768
+		return ctx
+	}
+	return hidden
+}
+EOF
+  cat > "${neg}/scripts/e2e/checks.sh" <<EOF
+#!/usr/bin/env bash
+jq -Rrj '.text' > "\$out_file" ${pipe_true}
+[[ -s "\$out_file" ]]
+EOF
+  cat > "${neg}/src/diffusion/dit_bad.v" <<'EOF'
+// Sabotage fixture for Check 7.
+module diffusion
+
+fn use_cfg_bad(cfg_scale f32) bool {
+	a := cfg_scale > 1.0
+	b := cfg_scale > 1
+	return a || b
+}
+EOF
+  cat > "${neg}/src/model/tree_bad_gpu_test.v" <<'EOF'
+// Test: sabotage fixture missing fail-closed check and base_ssm_state D2H readback.
+module model
+
+fn test_tree_bad() {
+	assert cuda.is_cuda_enabled() && cuda.device_count() > 0
+	m.commit_tree_verify_state_slot(0, 0, [i32(0), 1])!
+}
+EOF
 
   local neg1=""
   neg1="$(scan_silent_gpu_skips "${neg}")"
@@ -377,6 +666,42 @@ EOF
   if [[ "$(printf "%s\n" "${neg4}" | awk 'END{print NR}')" -ne 2 ]]; then
     echo "[self-test] FAIL neg_check4_gate_swallowed_errors: expected 2 hits, got:" >&2
     printf "%s\n" "${neg4}" >&2
+    return 1
+  fi
+
+  local neg5=""
+  neg5="$(scan_qwen4_mtp_fallback_dims "${neg}")"
+  expect_nonempty "neg_check5_qwen4_mtp_fallback_dims" "${neg5}"
+  if [[ "$(printf "%s\n" "${neg5}" | awk 'END{print NR}')" -ne 2 ]]; then
+    echo "[self-test] FAIL neg_check5_qwen4_mtp_fallback_dims: expected 2 hits, got:" >&2
+    printf "%s\n" "${neg5}" >&2
+    return 1
+  fi
+
+  local neg6=""
+  neg6="$(scan_e2e_silent_file_size_skip "${neg}")"
+  expect_nonempty "neg_check6_e2e_silent_file_size_skip" "${neg6}"
+  if [[ "$(printf "%s\n" "${neg6}" | awk 'END{print NR}')" -ne 1 ]]; then
+    echo "[self-test] FAIL neg_check6_e2e_silent_file_size_skip: expected 1 hit, got:" >&2
+    printf "%s\n" "${neg6}" >&2
+    return 1
+  fi
+
+  local neg7=""
+  neg7="$(scan_cfg_scale_gt_one_only "${neg}")"
+  expect_nonempty "neg_check7_cfg_scale_gt_one_only" "${neg7}"
+  if [[ "$(printf "%s\n" "${neg7}" | awk 'END{print NR}')" -ne 2 ]]; then
+    echo "[self-test] FAIL neg_check7_cfg_scale_gt_one_only: expected 2 hits, got:" >&2
+    printf "%s\n" "${neg7}" >&2
+    return 1
+  fi
+
+  local neg8=""
+  neg8="$(scan_tree_verify_commit_readback "${neg}")"
+  expect_nonempty "neg_check8_tree_verify_commit_readback" "${neg8}"
+  if [[ "$(printf "%s\n" "${neg8}" | awk 'END{print NR}')" -ne 2 ]]; then
+    echo "[self-test] FAIL neg_check8_tree_verify_commit_readback: expected 2 hits, got:" >&2
+    printf "%s\n" "${neg8}" >&2
     return 1
   fi
 

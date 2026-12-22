@@ -326,3 +326,57 @@ fn test_color_match_mkl_cas_sharpen_and_film_grain() {
 		assert false, 'film grain intensity > 1 must fail'
 	}
 }
+
+fn test_cas_sharpen_fidelityfx_reference_nonuniform() {
+	// 5x5 non-uniform RGB image with distinct center cross and diagonal corners.
+	w := 5
+	h := 5
+	mut px := []u8{len: w * h * 3}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			base := (y * w + x) * 3
+			px[base] = u8((40 + x * 31 + y * 23 + (x * y) * 7) % 256)
+			px[base + 1] = u8((90 + x * 17 + y * 37) % 256)
+			px[base + 2] = u8((130 + x * 41 - y * 13 + 256) % 256)
+		}
+	}
+	img := DecodedPixels{
+		pixels:   px
+		width:    w
+		height:   h
+		channels: 3
+		mime:     'image/png'
+	}
+	amount := f32(0.75)
+	got := apply_cas_sharpen(&img, amount) or { panic(err) }
+	peak := -1.0 / (8.0 - 3.0 * f64(amount))
+	for y := 1; y < h - 1; y++ {
+		for x := 1; x < w - 1; x++ {
+			for c := 0; c < 3; c++ {
+				at := fn [px, w] (xx int, yy int, cc int) f64 {
+					return f64(px[(yy * w + xx) * 3 + cc]) / 255.0
+				}
+				a := at(x - 1, y - 1, c)
+				b := at(x, y - 1, c)
+				cc_v := at(x + 1, y - 1, c)
+				d := at(x - 1, y, c)
+				e := at(x, y, c)
+				f := at(x + 1, y, c)
+				g := at(x - 1, y + 1, c)
+				hh := at(x, y + 1, c)
+				ii := at(x + 1, y + 1, c)
+				mn1 := math.min(math.min(d, e), math.min(math.min(f, b), hh))
+				mn2 := math.min(mn1, math.min(math.min(a, cc_v), math.min(g, ii)))
+				mn := mn1 + mn2
+				mx1 := math.max(math.max(d, e), math.max(math.max(f, b), hh))
+				mx2 := math.max(mx1, math.max(math.max(a, cc_v), math.max(g, ii)))
+				mx := mx1 + mx2
+				mut amp := if mx > 1e-6 { math.min(mn, 2.0 - mx) / mx } else { 0.0 }
+				amp = math.max(0.0, math.min(1.0, amp))
+				wt := math.sqrt(amp) * peak
+				want := clamp_u8_f64((((b + d + f + hh) * wt + e) / (1.0 + 4.0 * wt)) * 255.0)
+				assert got.pixels[(y * w + x) * 3 + c] == want, 'CAS mismatch at (${x},${y},c=${c})'
+			}
+		}
+	}
+}

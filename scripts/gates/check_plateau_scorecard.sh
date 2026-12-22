@@ -3,8 +3,10 @@
 # (width >= 512 && height >= 512; sdxl >= 1024x1024; steps >= 4) measured rounds
 # per required architecture, zero latency regressions (last <= prev * 1.02 ALWAYS),
 # < 2.0% improvement delta between last two rounds OR roofline_pct in [70.0, 100.0],
-# strict numeric parity_failures == 0, non-empty gpu_arch & git_sha, matching
-# (width, height, steps, gpu_arch, git_sha) across the final 2 rounds,
+# strict numeric parity_failures == 0, non-empty gpu_arch, explicit per-round git_sha
+# (no fallback to top-level git_sha), explicit peak TFLOPS (no hardcoded default),
+# verified roofline_pct matching achieved_tflops / (roofline_tflops_bound || peak_tflops),
+# matching (width, height, steps, gpu_arch, git_sha) across the final 2 rounds,
 # max_rel_l2 <= 0.02, and finite non-negative max_abs <= 0.25.
 # Pure bash/jq/awk (zero dynamic scripting interpreters).
 set -euo pipefail
@@ -103,14 +105,20 @@ validate_scorecard() {
         arch_err="$(jq -r --arg arch "${arch}" '
             def is_num: (type == "number") and (isnan | not) and (isinfinite | not);
             def is_pos_int: is_num and (. > 0) and (floor == .);
+            def is_pos_num: is_num and (. > 0);
             def eff_arch($root; $r):
                 if ($r | has("gpu_arch")) and ($r.gpu_arch | type) == "string" and ($r.gpu_arch | length) > 0 then $r.gpu_arch
                 elif ($root | has("gpu_arch")) and ($root.gpu_arch | type) == "string" and ($root.gpu_arch | length) > 0 then $root.gpu_arch
                 else "" end;
-            def eff_sha($root; $r):
+            def round_sha($r):
                 if ($r | has("git_sha")) and ($r.git_sha | type) == "string" and ($r.git_sha | length) > 0 then $r.git_sha
-                elif ($root | has("git_sha")) and ($root.git_sha | type) == "string" and ($root.git_sha | length) > 0 then $root.git_sha
                 else "" end;
+            def eff_peak($root; $r):
+                if ($r | has("peak_tflops")) and ($r.peak_tflops | is_pos_num) then $r.peak_tflops
+                elif ($r | has("peak_tflops_bf16")) and ($r.peak_tflops_bf16 | is_pos_num) then $r.peak_tflops_bf16
+                elif ($root | has("peak_tflops_bf16")) and ($root.peak_tflops_bf16 | is_pos_num) then $root.peak_tflops_bf16
+                elif ($root | has("peak_tflops")) and ($root.peak_tflops | is_pos_num) then $root.peak_tflops
+                else null end;
             . as $root
             | if (.architectures | has($arch)) | not then
                 "missing architecture entry"
@@ -127,6 +135,8 @@ validate_scorecard() {
                   else
                     ([range(0; ($a.rounds | length)) as $i
                       | $a.rounds[$i] as $r
+                      | (eff_peak($root; $r)) as $peak
+                      | (if ($r | has("roofline_tflops_bound")) then $r.roofline_tflops_bound else null end) as $rbound
                       | if ($r | type) != "object" then
                           "round[\($i)] is not an object"
                         elif ($r.width | is_pos_int | not) or ($r.height | is_pos_int | not) then
@@ -141,8 +151,18 @@ validate_scorecard() {
                           "round[\($i)] toy steps=\($r.steps) (< 4)"
                         elif ($r.latency_ms | is_num | not) or $r.latency_ms <= 0 then
                           "round[\($i)] invalid latency_ms"
-                        elif ($r.roofline_pct | is_num | not) or $r.roofline_pct < 0 or $r.roofline_pct > 100.0 then
+                        elif ($peak == null) then
+                          "round[\($i)] missing positive peak_tflops/peak_tflops_bf16"
+                        elif ($r | has("achieved_tflops") | not) or ($r.achieved_tflops | is_pos_num | not) then
+                          "round[\($i)] missing or invalid achieved_tflops"
+                        elif $r.achieved_tflops > ($peak * 1.01) then
+                          "round[\($i)] achieved_tflops=\($r.achieved_tflops) exceeds peak_tflops=\($peak)"
+                        elif ($r | has("roofline_pct") | not) or ($r.roofline_pct | is_num | not) or $r.roofline_pct < 0 or $r.roofline_pct > 100.0 then
                           "round[\($i)] roofline_pct=\($r.roofline_pct) out of [0, 100.0]"
+                        elif ($rbound != null) and (($rbound | is_pos_num | not) or $rbound > ($peak * 1.01)) then
+                          "round[\($i)] invalid roofline_tflops_bound=\($rbound) for peak_tflops=\($peak)"
+                        elif (((($r.achieved_tflops / (if $rbound != null then $rbound else $peak end)) * 100.0) - $r.roofline_pct) | fabs) > 1.0 then
+                          "round[\($i)] roofline_pct=\($r.roofline_pct) mismatches achieved/denom=\(((($r.achieved_tflops / (if $rbound != null then $rbound else $peak end)) * 100.0 * 100) | round) / 100)"
                         elif ($r.max_rel_l2 | is_num | not) or $r.max_rel_l2 < 0 then
                           "round[\($i)] invalid max_rel_l2"
                         elif $r.max_rel_l2 > 0.02 then
@@ -153,10 +173,10 @@ validate_scorecard() {
                           "round[\($i)] max_abs=\($r.max_abs) > 0.25"
                         elif (eff_arch($root; $r) | length) == 0 then
                           "round[\($i)] missing non-empty gpu_arch"
-                        elif (eff_sha($root; $r) | length) == 0 then
-                          "round[\($i)] missing non-empty git_sha"
-                        elif (eff_sha($root; $r) | test("^[0-9a-fA-F]{7,64}$") | not) then
-                          "round[\($i)] invalid git_sha=\(eff_sha($root; $r))"
+                        elif (round_sha($r) | length) == 0 then
+                          "round[\($i)] missing per-round git_sha (fallback to top-level git_sha forbidden)"
+                        elif (round_sha($r) | test("^[0-9a-fA-F]{7,64}$") | not) then
+                          "round[\($i)] invalid git_sha=\(round_sha($r))"
                         else empty end] | join("; ")) as $r_errs
                     | if ($r_errs | length) > 0 then
                         $r_errs
@@ -165,8 +185,9 @@ validate_scorecard() {
                         | $a.rounds[-1] as $last
                         | eff_arch($root; $prev) as $p_arch
                         | eff_arch($root; $last) as $l_arch
-                        | eff_sha($root; $prev) as $p_sha
-                        | eff_sha($root; $last) as $l_sha
+                        | round_sha($prev) as $p_sha
+                        | round_sha($last) as $l_sha
+                        | (if ($root | has("git_sha")) and ($root.git_sha | type) == "string" then $root.git_sha else "" end) as $root_sha
                         | if ($prev.width != $last.width) or ($prev.height != $last.height) then
                             "mismatched dims across final 2 rounds: \($prev.width)x\($prev.height) vs \($last.width)x\($last.height)"
                           elif $prev.steps != $last.steps then
@@ -175,6 +196,8 @@ validate_scorecard() {
                             "mismatched gpu_arch across final 2 rounds: \($p_arch) vs \($l_arch)"
                           elif $p_sha != $l_sha then
                             "mismatched git_sha across final 2 rounds: \($p_sha) vs \($l_sha)"
+                          elif ($root_sha | length) > 0 and $l_sha != $root_sha then
+                            "stale rounds: final round git_sha=\($l_sha) != top-level git_sha=\($root_sha)"
                           else
                             if $last.latency_ms > ($prev.latency_ms * 1.02) then
                               "latency regression: last=\($last.latency_ms)ms > prev*1.02=\(($prev.latency_ms * 1.02 * 100 | round) / 100)ms"
@@ -213,15 +236,16 @@ cps_make_fixture() {
             parity_failures: 0,
             gpu_arch: "sm_89",
             git_sha: "0123456789ab",
+            peak_tflops_bf16: 330.0,
             architectures: {
-                qwen_image_21: {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 100.0, roofline_pct: 61.0, max_rel_l2: 0.004, max_abs: 0.02}, {width: 512, height: 512, steps: 4, latency_ms: 99.1, roofline_pct: 62.0, max_rel_l2: 0.004, max_abs: 0.02}]},
-                qwen_image_v1: {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 120.0, roofline_pct: 58.0, max_rel_l2: 0.005, max_abs: 0.03}, {width: 512, height: 512, steps: 4, latency_ms: 118.5, roofline_pct: 59.0, max_rel_l2: 0.005, max_abs: 0.03}]},
-                flux3_klein:   {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 80.0,  roofline_pct: 64.0, max_rel_l2: 0.006, max_abs: 0.03}, {width: 512, height: 512, steps: 4, latency_ms: 79.2, roofline_pct: 65.0, max_rel_l2: 0.006, max_abs: 0.03}]},
-                flux1:         {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 140.0, roofline_pct: 55.0, max_rel_l2: 0.007, max_abs: 0.04}, {width: 512, height: 512, steps: 4, latency_ms: 138.0, roofline_pct: 56.0, max_rel_l2: 0.007, max_abs: 0.04}]},
-                flux2:         {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 130.0, roofline_pct: 60.0, max_rel_l2: 0.008, max_abs: 0.04}, {width: 512, height: 512, steps: 4, latency_ms: 128.5, roofline_pct: 61.0, max_rel_l2: 0.008, max_abs: 0.04}]},
-                sd35:          {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 90.0,  roofline_pct: 63.0, max_rel_l2: 0.004, max_abs: 0.02}, {width: 512, height: 512, steps: 4, latency_ms: 89.0, roofline_pct: 64.0, max_rel_l2: 0.004, max_abs: 0.02}]},
-                sdxl:          {rounds: [{width: 1024, height: 1024, steps: 4, latency_ms: 210.0, roofline_pct: 66.0, max_rel_l2: 0.003, max_abs: 0.02}, {width: 1024, height: 1024, steps: 4, latency_ms: 207.0, roofline_pct: 67.0, max_rel_l2: 0.003, max_abs: 0.02}]},
-                sd15:          {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 40.0,  roofline_pct: 57.0, max_rel_l2: 0.002, max_abs: 0.01}, {width: 512, height: 512, steps: 4, latency_ms: 39.5, roofline_pct: 58.0, max_rel_l2: 0.002, max_abs: 0.01}]}
+                qwen_image_21: {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 100.0, achieved_tflops: 201.3, roofline_pct: 61.0, max_rel_l2: 0.004, max_abs: 0.02, git_sha: "0123456789ab"}, {width: 512, height: 512, steps: 4, latency_ms: 99.1, achieved_tflops: 204.6, roofline_pct: 62.0, max_rel_l2: 0.004, max_abs: 0.02, git_sha: "0123456789ab"}]},
+                qwen_image_v1: {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 120.0, achieved_tflops: 191.4, roofline_pct: 58.0, max_rel_l2: 0.005, max_abs: 0.03, git_sha: "0123456789ab"}, {width: 512, height: 512, steps: 4, latency_ms: 118.5, achieved_tflops: 194.7, roofline_pct: 59.0, max_rel_l2: 0.005, max_abs: 0.03, git_sha: "0123456789ab"}]},
+                flux3_klein:   {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 80.0,  achieved_tflops: 211.2, roofline_pct: 64.0, max_rel_l2: 0.006, max_abs: 0.03, git_sha: "0123456789ab"}, {width: 512, height: 512, steps: 4, latency_ms: 79.2, achieved_tflops: 214.5, roofline_pct: 65.0, max_rel_l2: 0.006, max_abs: 0.03, git_sha: "0123456789ab"}]},
+                flux1:         {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 140.0, achieved_tflops: 181.5, roofline_pct: 55.0, max_rel_l2: 0.007, max_abs: 0.04, git_sha: "0123456789ab"}, {width: 512, height: 512, steps: 4, latency_ms: 138.0, achieved_tflops: 184.8, roofline_pct: 56.0, max_rel_l2: 0.007, max_abs: 0.04, git_sha: "0123456789ab"}]},
+                flux2:         {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 130.0, achieved_tflops: 198.0, roofline_pct: 60.0, max_rel_l2: 0.008, max_abs: 0.04, git_sha: "0123456789ab"}, {width: 512, height: 512, steps: 4, latency_ms: 128.5, achieved_tflops: 201.3, roofline_pct: 61.0, max_rel_l2: 0.008, max_abs: 0.04, git_sha: "0123456789ab"}]},
+                sd35:          {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 90.0,  achieved_tflops: 207.9, roofline_pct: 63.0, max_rel_l2: 0.004, max_abs: 0.02, git_sha: "0123456789ab"}, {width: 512, height: 512, steps: 4, latency_ms: 89.0, achieved_tflops: 211.2, roofline_pct: 64.0, max_rel_l2: 0.004, max_abs: 0.02, git_sha: "0123456789ab"}]},
+                sdxl:          {rounds: [{width: 1024, height: 1024, steps: 4, latency_ms: 210.0, achieved_tflops: 217.8, roofline_pct: 66.0, max_rel_l2: 0.003, max_abs: 0.02, git_sha: "0123456789ab"}, {width: 1024, height: 1024, steps: 4, latency_ms: 207.0, achieved_tflops: 221.1, roofline_pct: 67.0, max_rel_l2: 0.003, max_abs: 0.02, git_sha: "0123456789ab"}]},
+                sd15:          {rounds: [{width: 512, height: 512, steps: 4, latency_ms: 40.0,  achieved_tflops: 188.1, roofline_pct: 57.0, max_rel_l2: 0.002, max_abs: 0.01, git_sha: "0123456789ab"}, {width: 512, height: 512, steps: 4, latency_ms: 39.5, achieved_tflops: 191.4, roofline_pct: 58.0, max_rel_l2: 0.002, max_abs: 0.01, git_sha: "0123456789ab"}]}
             }
         }
     ' | jq "${mutate_jq}" > "${out_path}"
@@ -242,7 +266,7 @@ run_cps_self_test() {
     }
     echo "  [PASS] Positive control 1 (8/8 arches, >=512x512, matched tuple, <2% delta, max_rel_l2<=0.02): GREEN"
 
-    cps_make_fixture "${td}/pos_roof.json" '.architectures.flux3_klein.rounds[1].latency_ms = 68.0 | .architectures.flux3_klein.rounds[1].roofline_pct = 72.5'
+    cps_make_fixture "${td}/pos_roof.json" '.architectures.flux3_klein.rounds[1].latency_ms = 68.0 | .architectures.flux3_klein.rounds[1].achieved_tflops = 239.25 | .architectures.flux3_klein.rounds[1].roofline_pct = 72.5'
     validate_scorecard "${td}/pos_roof.json" >/dev/null || {
         echo "SELF-TEST FAIL: positive control (roofline >= 70%) failed" >&2
         validate_scorecard "${td}/pos_roof.json" || true
@@ -251,20 +275,28 @@ run_cps_self_test() {
     echo "  [PASS] Positive control 2 (15% delta accepted when roofline_pct in [70, 100]): GREEN"
 
     local sha256_ok="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    cps_make_fixture "${td}/pos_sha256.json" ".git_sha = \"${sha256_ok}\""
+    cps_make_fixture "${td}/pos_sha256.json" ".git_sha = \"${sha256_ok}\" | .architectures[].rounds[].git_sha = \"${sha256_ok}\""
     validate_scorecard "${td}/pos_sha256.json" >/dev/null || {
         echo "SELF-TEST FAIL: positive control (64-hex SHA-256 git_sha) failed" >&2
         validate_scorecard "${td}/pos_sha256.json" || true
         return 1
     }
-    echo "  [PASS] Positive control 3 (64-hex SHA-256 git_sha): GREEN"
+    echo "  [PASS] Positive control 3 (64-hex SHA-256 per-round git_sha): GREEN"
+
+    cps_make_fixture "${td}/pos_bound.json" '.architectures.qwen_image_21.rounds[1].roofline_tflops_bound = 200.0 | .architectures.qwen_image_21.rounds[1].achieved_tflops = 150.0 | .architectures.qwen_image_21.rounds[1].roofline_pct = 75.0'
+    validate_scorecard "${td}/pos_bound.json" >/dev/null || {
+        echo "SELF-TEST FAIL: positive control (bandwidth-bound roofline_tflops_bound) failed" >&2
+        validate_scorecard "${td}/pos_bound.json" || true
+        return 1
+    }
+    echo "  [PASS] Positive control 4 (roofline_pct matches achieved_tflops / roofline_tflops_bound): GREEN"
 
     local label expr
     local cases=(
         "missing_arch|del(.architectures.flux2)"
         "toy_dim|.architectures.sd15.rounds[0].width = 256"
         "lt_2_rounds|.architectures.sd35.rounds = [.architectures.sd35.rounds[0]]"
-        "unplateaued|.architectures.flux1.rounds[1].latency_ms = 132.0 | .architectures.flux1.rounds[1].roofline_pct = 55.0"
+        "unplateaued|.architectures.flux1.rounds[1].latency_ms = 132.0 | .architectures.flux1.rounds[1].achieved_tflops = 181.5 | .architectures.flux1.rounds[1].roofline_pct = 55.0"
         "parity_fail|.architectures.qwen_image_21.rounds[1].max_rel_l2 = 0.025"
         "top_parity_string|.parity_failures = \"0\""
         "top_parity_missing|del(.parity_failures)"
@@ -276,9 +308,14 @@ run_cps_self_test() {
         "mismatch_gpu_arch|.architectures.flux1.rounds[1].gpu_arch = \"sm_120a\""
         "mismatch_git_sha|.architectures.flux1.rounds[1].git_sha = \"deadbeef1234\""
         "missing_steps|del(.architectures.sd15.rounds[0].steps)"
-        "missing_git_sha|del(.git_sha)"
+        "missing_round_git_sha|del(.architectures.sd15.rounds[0].git_sha)"
+        "stale_rounds|.git_sha = \"abcdef012345\""
+        "missing_peak_tflops|del(.peak_tflops_bf16)"
+        "missing_achieved_tflops|del(.architectures.sd15.rounds[1].achieved_tflops)"
+        "mismatched_roofline_pct|.architectures.sd15.rounds[1].roofline_pct = 85.0"
+        "roofline_bound_gt_peak|.architectures.sd15.rounds[1].roofline_tflops_bound = 400.0"
         "git_sha_65_hex|.git_sha = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0\""
-        "regression_with_high_roofline|.architectures.flux3_klein.rounds[1].latency_ms = 88.0 | .architectures.flux3_klein.rounds[1].roofline_pct = 80.0"
+        "regression_with_high_roofline|.architectures.flux3_klein.rounds[1].latency_ms = 88.0 | .architectures.flux3_klein.rounds[1].achieved_tflops = 264.0 | .architectures.flux3_klein.rounds[1].roofline_pct = 80.0"
         "sdxl_subnative_512|.architectures.sdxl.rounds[0].width = 512 | .architectures.sdxl.rounds[0].height = 512 | .architectures.sdxl.rounds[1].width = 512 | .architectures.sdxl.rounds[1].height = 512"
         "toy_steps_1|.architectures.sd15.rounds[0].steps = 1 | .architectures.sd15.rounds[1].steps = 1"
         "missing_max_abs|del(.architectures.sd15.rounds[1].max_abs)"
@@ -295,7 +332,7 @@ run_cps_self_test() {
         fi
         echo "  [PASS] Sabotage (${label}): fired RED as expected"
     done
-    echo "VERDICT: SELF-TEST GREEN (3 positive + ${#cases[@]} sabotage arms)"
+    echo "VERDICT: SELF-TEST GREEN (4 positive + ${#cases[@]} sabotage arms)"
     return 0
 }
 

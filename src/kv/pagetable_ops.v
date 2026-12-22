@@ -24,8 +24,11 @@ pub fn (mut pt PageTable) reset(num_pages int) {
 	pt.photon_hier.reset()
 	pt.disk_synced_queue.clear()
 	pt.disk_synced_head = 0
-	pt.host_kv_owners = map[u64]HostKvOwnerLoc{}
-	pt.pending_ram_demotions.clear()
+	_ = pt.clear_ram_and_host_kv()
+	pt.disk_pages.clear()
+	pt.sys_stash.clear()
+	pt.pinned_sys_pages.clear()
+	pt.user_branch_pages.clear()
 	pt.vmm_pool.close()
 	eff_ps := if pt.page_size > 0 { pt.page_size } else { 256 }
 	vmm_bytes := compute_vmm_pool_bytes(pt.kv_codec, n, eff_ps, pt.vmm_num_kv_layers,

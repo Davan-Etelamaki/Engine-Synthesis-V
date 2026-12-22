@@ -368,6 +368,26 @@ pub fn (mut pt PageTable) close_pools() {
 	pt.vmm_pool.close()
 }
 
+// clear_ram_and_host_kv clears all RAM-archived prefix pages, LRU links,
+// pending demotions, owner mappings, and HostKvStreamPool entries/trackers.
+// Returns the number of RAM archive entries that were cleared.
+pub fn (mut pt PageTable) clear_ram_and_host_kv() int {
+	ram_cnt := pt.ram_pages.len
+	pt.ram_pages.clear()
+	pt.ram_lru_prev.clear()
+	pt.ram_lru_next.clear()
+	pt.ram_lru_head = 0
+	pt.ram_lru_tail = 0
+	pt.ram_lru_len = 0
+	pt.ram_bytes_used = 0
+	pt.pending_ram_demotions.clear()
+	pt.host_kv_owners = map[u64]HostKvOwnerLoc{}
+	pt.host_kv_pool.free_all()
+	pt.host_kv_pool.hot_tracker = new_hot_slot_tracker(pt.host_kv_pool.resident_budget_pages)
+	pt.host_kv_pool.alloc_slabs_count = 0
+	return ram_cnt
+}
+
 pub fn (mut pt PageTable) update_page_key_bounds(pid int, k_vec []f32) {
 	if pid < 0 || pid >= pt.pages.len || k_vec.len == 0 {
 		return

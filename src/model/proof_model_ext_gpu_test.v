@@ -713,9 +713,41 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	bt_host := [i32(0), 0, 0, 0]
 	assert cuda.memcpy_sync(d_bt, bt_host.data, 16, cuda.cuda_memcpy_host_to_device) == 0
 	m.kv_bufs.d_block_table = unsafe { &i32(d_bt) }
+	// 12a. Fail closed when no GDN commit path is active (never silently leave GDN base state stale)
+	mut tree_fail_closed := false
 	m.commit_tree_verify_state_slot(0, 0, [i32(0), 1]) or {
-		assert false, 'commit_tree_verify_state_slot failed: ${err}'
+		tree_fail_closed = err.msg().contains('no GDN commit path available')
 	}
+	assert tree_fail_closed, 'commit_tree_verify_state_slot must fail closed when no GDN commit path is active'
+	// 12b. Real GPU verify_ckpt_linear fallback: commit step 1 from verify_ssm_ring -> base_ssm_state
+	d_vconv_ring := cuda.malloc_device(2 * cs) or { assert false, '${err}'; return }
+	d_vssm_ring := cuda.malloc_device(2 * ss) or {
+		cuda.free_device(d_vconv_ring)
+		assert false, '${err}'
+		return
+	}
+	defer {
+		cuda.free_device(d_vconv_ring)
+		cuda.free_device(d_vssm_ring)
+	}
+	cuda.memset_async(d_vconv_ring, 0, 2 * cs, m.streams.compute)
+	mut h_vssm_step0 := []f32{len: 64 * 64, init: f32(-1.5)}
+	mut h_vssm_step1 := []f32{len: 64 * 64, init: f32(2.75)}
+	assert cuda.memcpy_sync(d_vssm_ring, h_vssm_step0.data, ss, cuda.cuda_memcpy_host_to_device) == 0
+	assert cuda.memcpy_sync(unsafe { voidptr(u64(d_vssm_ring) + ss) }, h_vssm_step1.data, ss, cuda.cuda_memcpy_host_to_device) == 0
+	m.gdn_bufs.verify_conv_ring = d_vconv_ring
+	m.gdn_bufs.verify_ssm_ring = d_vssm_ring
+	m.gdn_bufs.verify_ckpt_active = true
+	m.commit_tree_verify_state_slot(0, 0, [i32(0), 1]) or {
+		assert false, 'commit_tree_verify_state_slot (verify_ckpt_linear) failed: ${err}'
+	}
+	cuda.stream_synchronize(m.streams.compute)
+	mut h_base_tree := []f32{len: 64 * 64}
+	assert cuda.memcpy_sync(h_base_tree.data, m.gdn_bufs.base_ssm_state, ss, cuda.cuda_memcpy_device_to_host) == 0
+	assert math.abs(f64(h_base_tree[0]) - 2.75) < 1e-5, 'expected base_ssm_state[0]=2.75, got ${h_base_tree[0]}'
+	m.gdn_bufs.verify_ckpt_active = false
+	m.gdn_bufs.verify_conv_ring = unsafe { nil }
+	m.gdn_bufs.verify_ssm_ring = unsafe { nil }
 
 	// 13. defer_milestone_snapshot_async (real GPU async D2H batch copy)
 	gdn_b, ple_b := m.gdn_milestone_bytes()

@@ -43,25 +43,28 @@ compare_overlap_pair() {
 		return 1
 	fi
 
-	if [[ -s "$solo_lp_f" && -s "$conc_lp_f" ]]; then
-		local lp_ok
-		lp_ok="$(awk -v tol="$max_delta" '
-			NR == FNR { a[NR] = $1 + 0.0; na = NR; next }
-			{ b[FNR] = $1 + 0.0; nb = FNR }
-			END {
-				if (na != nb || na == 0) { print "0"; exit }
-				for (i = 1; i <= na; i++) {
-					d = a[i] - b[i];
-					if (d < 0) d = -d;
-					if (d > tol) { print "0"; exit }
-				}
-				print "1"
+	if [[ ! -s "$solo_lp_f" || ! -s "$conc_lp_f" ]]; then
+		echo "overlap_check: empty or missing logprobs (solo=$([[ -s "$solo_lp_f" ]] && echo ok || echo empty), conc=$([[ -s "$conc_lp_f" ]] && echo ok || echo empty))" >&2
+		return 1
+	fi
+
+	local lp_ok
+	lp_ok="$(awk -v tol="$max_delta" '
+		NR == FNR { a[NR] = $1 + 0.0; na = NR; next }
+		{ b[FNR] = $1 + 0.0; nb = FNR }
+		END {
+			if (na != nb || na == 0) { print "0"; exit }
+			for (i = 1; i <= na; i++) {
+				d = a[i] - b[i];
+				if (d < 0) d = -d;
+				if (d > tol) { print "0"; exit }
 			}
-		' "$solo_lp_f" "$conc_lp_f")"
-		if [[ "$lp_ok" != "1" ]]; then
-			echo "overlap_check: logprob delta exceeded ${max_delta} under concurrent overlap" >&2
-			return 1
-		fi
+			print "1"
+		}
+	' "$solo_lp_f" "$conc_lp_f")"
+	if [[ "$lp_ok" != "1" ]]; then
+		echo "overlap_check: logprob delta exceeded ${max_delta} under concurrent overlap" >&2
+		return 1
 	fi
 	return 0
 }
@@ -331,6 +334,55 @@ check_sse_stream_file() {
 		return 1
 	fi
 	return 0
+}
+
+# Pure bash/awk Prometheus /metrics delta oracle for Gate 11 (DFlash health & acceptance):
+# Computes accept_rate strictly from before/after counter deltas (es_draft_accepted_total,
+# es_draft_proposed_total) rather than the lifetime cumulative es_draft_accept_rate gauge.
+# Asserts:
+#   - es_draft_proposed_total and es_draft_accepted_total exist in both snapshots
+#   - delta(proposed) > 0, 0 <= delta(accepted) <= delta(proposed)
+#   - delta(accepted) / delta(proposed) >= min_accept (default 0.40)
+#   - es_dflash_lm32k_active == 0
+#   - es_draft_proposed_by_source_total{source="ngram"} == 0
+#   - es_faulted_jobs_total == 0
+check_dflash_health_delta_metrics() {
+	local before_file="$1"
+	local after_file="$2"
+	local min_accept="${3:-0.40}"
+	local res
+	res="$(awk -v min_acc="$min_accept" '
+		/^[[:space:]]*#/ { next }
+		NR == FNR {
+			if ($0 ~ /^es_draft_proposed_total(\{[^}]*\})?[[:space:]]+/) { b_pt_seen = 1; b_pt += $NF + 0.0 }
+			if ($0 ~ /^es_draft_accepted_total(\{[^}]*\})?[[:space:]]+/) { b_at_seen = 1; b_at += $NF + 0.0 }
+			next
+		}
+		{
+			if ($0 ~ /^es_draft_proposed_total(\{[^}]*\})?[[:space:]]+/) { a_pt_seen = 1; a_pt += $NF + 0.0 }
+			if ($0 ~ /^es_draft_accepted_total(\{[^}]*\})?[[:space:]]+/) { a_at_seen = 1; a_at += $NF + 0.0 }
+			if ($0 ~ /^es_dflash_lm32k_active(\{[^}]*\})?[[:space:]]+/) { lm32k_seen = 1; lm32k_val = $NF + 0.0 }
+			if ($0 ~ /^es_draft_proposed_by_source_total\{[^}]*source="ngram"[^}]*\}[[:space:]]+/) { ngram_seen = 1; ngram_val += $NF + 0.0 }
+			if ($0 ~ /^es_faulted_jobs_total(\{[^}]*\})?[[:space:]]+/) { faults_seen = 1; faults_val += $NF + 0.0 }
+		}
+		END {
+			if (!b_pt_seen || !a_pt_seen || !b_at_seen || !a_at_seen) { print "MISSING_DRAFT_COUNTERS"; exit }
+			if (!lm32k_seen) { print "MISSING_LM32K"; exit }
+			if (!faults_seen) { print "MISSING_FAULTS"; exit }
+			d_prop = a_pt - b_pt
+			d_acc = a_at - b_at
+			if (d_prop <= 0) { printf "ZERO_DRAFT_DELTA:%g/%g\n", d_acc, d_prop; exit }
+			if (d_acc < 0 || d_acc > d_prop) { printf "INVALID_DRAFT_DELTA:%g/%g\n", d_acc, d_prop; exit }
+			acc_rate = d_acc / d_prop
+			if (acc_rate < min_acc + 0.0) { printf "LOW_ACCEPT_RATE:%.4f:%g/%g\n", acc_rate, d_acc, d_prop; exit }
+			if (lm32k_val != 0) { printf "NONZERO_LM32K:%g\n", lm32k_val; exit }
+			if (ngram_seen && ngram_val != 0) { printf "NONZERO_NGRAM:%g\n", ngram_val; exit }
+			if (faults_val != 0) { printf "NONZERO_FAULTS:%g\n", faults_val; exit }
+			printf "OK:accept=%.4f(%g/%g):lm32k=%g:ngram=%g:faults=%g\n", acc_rate, d_acc, d_prop, lm32k_val, ngram_val + 0.0, faults_val
+		}
+	' "$before_file" "$after_file")"
+	printf '%s\n' "$res"
+	[[ "$res" == OK:* ]]
 }
 
 # Pure bash/awk Prometheus /metrics oracle for Gate 11 (DFlash health & acceptance):
@@ -664,13 +716,22 @@ extract_responses_sse_text() {
 		printf '%s' "$delta_txt" > "$out_file"
 		return 0
 	fi
+	local done_rc=0
 	printf '%s\n' "$json_lines" | jq -Rrj '
 		fromjson? // empty
 		| if (.type == "response.reasoning_summary_text.done" or .type == "response.reasoning_text.done" or .type == "response.output_text.done")
 			then (.text // "")
 		  else empty end
-	' 2>/dev/null > "$out_file" || true
-	[[ -s "$out_file" ]]
+	' > "$out_file" || done_rc=$?
+	if [[ "$done_rc" -ne 0 ]]; then
+		echo "[e2e/checks] extract_responses_sse_text: jq failed rc=${done_rc} for ${sse_file}" >&2
+		return "$done_rc"
+	fi
+	if [[ ! -s "$out_file" ]]; then
+		echo "[e2e/checks] extract_responses_sse_text: no delta or done text extracted from ${sse_file}" >&2
+		return 1
+	fi
+	return 0
 }
 
 # Pure bash/jq/awk alarm oracle for Gate 15:

@@ -63,7 +63,11 @@ struct PbRound {
 	lat_h                   int
 	z_ch                    int
 	latency_ms              f64
+	block_ms                f64
 	projected_full_model_ms f64
+	measurement_scope       string
+	git_sha                 string
+	peak_tflops_bf16        f64
 	te_ms                   f64
 	dit_ms                  f64
 	vae_ms                  f64
@@ -156,13 +160,20 @@ fn pb_check_rc(rc int, label string) ! {
 	}
 }
 
-fn pb_alloc_bf16(elems u64, label string) !(voidptr, u64) {
+fn pb_alloc_bf16(mut tracked []voidptr, elems u64, label string) !voidptr {
 	if elems == 0 {
 		return error('gpu_plateau_bench: zero-element alloc for ${label}')
 	}
 	bytes := checked_mul_u64(elems, u64(2))!
 	ptr := cuda.malloc_device(bytes)!
-	return ptr, bytes
+	tracked << ptr
+	return ptr
+}
+
+fn pb_free_tracked(tracked []voidptr) {
+	for i := tracked.len - 1; i >= 0; i-- {
+		cuda.free_device(tracked[i])
+	}
 }
 
 // pb_init_bf16_device fills a BF16 device buffer with deterministic Philox normal
@@ -489,15 +500,15 @@ fn pb_dit_block_cost(s &PbArchSpec) PbWorkCost {
 
 	b_el := 2.0
 	bytes := b_el * (
-		// input norm + Q/K/V/O linear weights + activations
-		(2.0 * q * h + h) + (q * h + h * h + q * h) + (kv * h + h * h + kv * h) + (kv * h + h * h + kv * h)
-	) + 
-	// SDPA read Q,K,V write Out
-	(q * h + 2.0 * kv * h + q * h) + 
-	// O proj + gated residual
-	(q * h + h * h + q * h) + (3.0 * q * h + h) + 
-	// post norm + gate/up/swiglu/down + gated residual
-	(2.0 * q * h + h) + 2.0 * (q * h + h * inter + q * inter) + (3.0 * q * inter) + (q * inter + inter * h + q * h) + (3.0 * q * h + h)
+		// input norm + Q/K/V linear weights + activations
+		(2.0 * q * h + h) + (q * h + h * h + q * h) + (kv * h + h * h + kv * h) + (kv * h + h * h + kv * h) + 
+		// SDPA read Q,K,V write Out
+		(q * h + 2.0 * kv * h + q * h) + 
+		// O proj + gated residual
+		(q * h + h * h + q * h) + (3.0 * q * h + h) + 
+		// post norm + gate/up/swiglu/down + gated residual
+		(2.0 * q * h + h) + 2.0 * (q * h + h * inter + q * inter) + (3.0 * q * inter) + (q * inter + inter * h + q * h) + (3.0 * q * h + h)
+	)
 	return PbWorkCost{
 		flops: flops
 		bytes: bytes
@@ -568,7 +579,10 @@ fn pb_make_layer_round(s &PbArchSpec, round_num int, steps int, warmup int, iter
 		lat_h:                   s.lat_h
 		z_ch:                    s.z_ch
 		latency_ms:              med_ms
+		block_ms:                med_ms
 		projected_full_model_ms: med_ms * f64(s.num_layers)
+		measurement_scope:       'single_block'
+		peak_tflops_bf16:        peak_tflops
 		dit_layers:              s.num_layers
 		achieved_tflops:         tflops
 		achieved_gbs:            gbs
@@ -582,7 +596,7 @@ fn pb_make_layer_round(s &PbArchSpec, round_num int, steps int, warmup int, iter
 		nonfinite_count:         nf_total
 		warmup_iters:            warmup
 		timed_iters:             iters
-		source:                  'full_scale_layer_kernel_bench'
+		source:                  'single_block_kernel_bench'
 	}
 }
 
@@ -599,49 +613,29 @@ fn pb_bench_dit_block_arch(s &PbArchSpec, start_round int, num_rounds int, steps
 	w_scale := f32(1.0 / math.sqrt(f64(s.hidden_size)))
 	d_scale := f32(1.0 / math.sqrt(f64(s.inter_size)))
 
-	d_x, _ := pb_alloc_bf16(q_el, '${s.name}.x')!
-	defer { cuda.free_device(d_x) }
-	d_kv_in, _ := pb_alloc_bf16(kv_el, '${s.name}.kv_in')!
-	defer { cuda.free_device(d_kv_in) }
-	d_xn, _ := pb_alloc_bf16(q_el, '${s.name}.xn')!
-	defer { cuda.free_device(d_xn) }
-	d_q, _ := pb_alloc_bf16(q_el, '${s.name}.q')!
-	defer { cuda.free_device(d_q) }
-	d_k, _ := pb_alloc_bf16(kv_el, '${s.name}.k')!
-	defer { cuda.free_device(d_k) }
-	d_v, _ := pb_alloc_bf16(kv_el, '${s.name}.v')!
-	defer { cuda.free_device(d_v) }
-	d_sdpa, _ := pb_alloc_bf16(q_el, '${s.name}.sdpa')!
-	defer { cuda.free_device(d_sdpa) }
-	d_ao, _ := pb_alloc_bf16(q_el, '${s.name}.ao')!
-	defer { cuda.free_device(d_ao) }
-	d_res, _ := pb_alloc_bf16(q_el, '${s.name}.res')!
-	defer { cuda.free_device(d_res) }
-	d_gate_act, _ := pb_alloc_bf16(qi_el, '${s.name}.gate_act')!
-	defer { cuda.free_device(d_gate_act) }
-	d_up_act, _ := pb_alloc_bf16(qi_el, '${s.name}.up_act')!
-	defer { cuda.free_device(d_up_act) }
-	d_mid, _ := pb_alloc_bf16(qi_el, '${s.name}.mid')!
-	defer { cuda.free_device(d_mid) }
-
-	d_norm_w, _ := pb_alloc_bf16(u64(s.hidden_size), '${s.name}.norm_w')!
-	defer { cuda.free_device(d_norm_w) }
-	d_res_gate, _ := pb_alloc_bf16(u64(s.hidden_size), '${s.name}.res_gate')!
-	defer { cuda.free_device(d_res_gate) }
-	d_wq, _ := pb_alloc_bf16(hh_el, '${s.name}.wq')!
-	defer { cuda.free_device(d_wq) }
-	d_wk, _ := pb_alloc_bf16(hh_el, '${s.name}.wk')!
-	defer { cuda.free_device(d_wk) }
-	d_wv, _ := pb_alloc_bf16(hh_el, '${s.name}.wv')!
-	defer { cuda.free_device(d_wv) }
-	d_wo, _ := pb_alloc_bf16(hh_el, '${s.name}.wo')!
-	defer { cuda.free_device(d_wo) }
-	d_wgate, _ := pb_alloc_bf16(hi_el, '${s.name}.wgate')!
-	defer { cuda.free_device(d_wgate) }
-	d_wup, _ := pb_alloc_bf16(hi_el, '${s.name}.wup')!
-	defer { cuda.free_device(d_wup) }
-	d_wdown, _ := pb_alloc_bf16(hi_el, '${s.name}.wdown')!
-	defer { cuda.free_device(d_wdown) }
+	mut bufs := []voidptr{}
+	defer { pb_free_tracked(bufs) }
+	d_x := pb_alloc_bf16(mut bufs, q_el, '${s.name}.x')!
+	d_kv_in := pb_alloc_bf16(mut bufs, kv_el, '${s.name}.kv_in')!
+	d_xn := pb_alloc_bf16(mut bufs, q_el, '${s.name}.xn')!
+	d_q := pb_alloc_bf16(mut bufs, q_el, '${s.name}.q')!
+	d_k := pb_alloc_bf16(mut bufs, kv_el, '${s.name}.k')!
+	d_v := pb_alloc_bf16(mut bufs, kv_el, '${s.name}.v')!
+	d_sdpa := pb_alloc_bf16(mut bufs, q_el, '${s.name}.sdpa')!
+	d_ao := pb_alloc_bf16(mut bufs, q_el, '${s.name}.ao')!
+	d_res := pb_alloc_bf16(mut bufs, q_el, '${s.name}.res')!
+	d_gate_act := pb_alloc_bf16(mut bufs, qi_el, '${s.name}.gate_act')!
+	d_up_act := pb_alloc_bf16(mut bufs, qi_el, '${s.name}.up_act')!
+	d_mid := pb_alloc_bf16(mut bufs, qi_el, '${s.name}.mid')!
+	d_norm_w := pb_alloc_bf16(mut bufs, u64(s.hidden_size), '${s.name}.norm_w')!
+	d_res_gate := pb_alloc_bf16(mut bufs, u64(s.hidden_size), '${s.name}.res_gate')!
+	d_wq := pb_alloc_bf16(mut bufs, hh_el, '${s.name}.wq')!
+	d_wk := pb_alloc_bf16(mut bufs, hh_el, '${s.name}.wk')!
+	d_wv := pb_alloc_bf16(mut bufs, hh_el, '${s.name}.wv')!
+	d_wo := pb_alloc_bf16(mut bufs, hh_el, '${s.name}.wo')!
+	d_wgate := pb_alloc_bf16(mut bufs, hi_el, '${s.name}.wgate')!
+	d_wup := pb_alloc_bf16(mut bufs, hi_el, '${s.name}.wup')!
+	d_wdown := pb_alloc_bf16(mut bufs, hi_el, '${s.name}.wdown')!
 
 	pb_init_bf16_device(d_x, q_el, seed_base + u64(1), f32(0.5), stream)!
 	pb_init_bf16_device(d_kv_in, kv_el, seed_base + u64(2), f32(0.5), stream)!
@@ -725,54 +719,31 @@ fn pb_bench_unet_stage_arch(s &PbArchSpec, start_round int, num_rounds int, step
 	w_scale := f32(1.0 / math.sqrt(f64(s.hidden_size)))
 	d_scale := f32(1.0 / math.sqrt(f64(s.inter_size)))
 
-	d_cx, _ := pb_alloc_bf16(conv_el, '${s.name}.cx')!
-	defer { cuda.free_device(d_cx) }
-	d_cn, _ := pb_alloc_bf16(conv_el, '${s.name}.cn')!
-	defer { cuda.free_device(d_cn) }
-	d_cy, _ := pb_alloc_bf16(conv_el, '${s.name}.cy')!
-	defer { cuda.free_device(d_cy) }
-	d_cw, _ := pb_alloc_bf16(conv_w_el, '${s.name}.cw')!
-	defer { cuda.free_device(d_cw) }
-	d_cb, _ := pb_alloc_bf16(u64(s.conv_ch), '${s.name}.cb')!
-	defer { cuda.free_device(d_cb) }
-	d_cg, _ := pb_alloc_bf16(u64(s.conv_ch), '${s.name}.cg')!
-	defer { cuda.free_device(d_cg) }
-	d_cbeta, _ := pb_alloc_bf16(u64(s.conv_ch), '${s.name}.cbeta')!
-	defer { cuda.free_device(d_cbeta) }
-
-	d_x, _ := pb_alloc_bf16(q_el, '${s.name}.x')!
-	defer { cuda.free_device(d_x) }
-	d_q, _ := pb_alloc_bf16(q_el, '${s.name}.q')!
-	defer { cuda.free_device(d_q) }
-	d_k, _ := pb_alloc_bf16(q_el, '${s.name}.k')!
-	defer { cuda.free_device(d_k) }
-	d_v, _ := pb_alloc_bf16(q_el, '${s.name}.v')!
-	defer { cuda.free_device(d_v) }
-	d_sdpa, _ := pb_alloc_bf16(q_el, '${s.name}.sdpa')!
-	defer { cuda.free_device(d_sdpa) }
-	d_out, _ := pb_alloc_bf16(q_el, '${s.name}.out')!
-	defer { cuda.free_device(d_out) }
-	d_gate_act, _ := pb_alloc_bf16(qi_el, '${s.name}.gate_act')!
-	defer { cuda.free_device(d_gate_act) }
-	d_up_act, _ := pb_alloc_bf16(qi_el, '${s.name}.up_act')!
-	defer { cuda.free_device(d_up_act) }
-	d_mid, _ := pb_alloc_bf16(qi_el, '${s.name}.mid')!
-	defer { cuda.free_device(d_mid) }
-
-	d_wq, _ := pb_alloc_bf16(hh_el, '${s.name}.wq')!
-	defer { cuda.free_device(d_wq) }
-	d_wk, _ := pb_alloc_bf16(hh_el, '${s.name}.wk')!
-	defer { cuda.free_device(d_wk) }
-	d_wv, _ := pb_alloc_bf16(hh_el, '${s.name}.wv')!
-	defer { cuda.free_device(d_wv) }
-	d_wo, _ := pb_alloc_bf16(hh_el, '${s.name}.wo')!
-	defer { cuda.free_device(d_wo) }
-	d_wgate, _ := pb_alloc_bf16(hi_el, '${s.name}.wgate')!
-	defer { cuda.free_device(d_wgate) }
-	d_wup, _ := pb_alloc_bf16(hi_el, '${s.name}.wup')!
-	defer { cuda.free_device(d_wup) }
-	d_wdown, _ := pb_alloc_bf16(hi_el, '${s.name}.wdown')!
-	defer { cuda.free_device(d_wdown) }
+	mut bufs := []voidptr{}
+	defer { pb_free_tracked(bufs) }
+	d_cx := pb_alloc_bf16(mut bufs, conv_el, '${s.name}.cx')!
+	d_cn := pb_alloc_bf16(mut bufs, conv_el, '${s.name}.cn')!
+	d_cy := pb_alloc_bf16(mut bufs, conv_el, '${s.name}.cy')!
+	d_cw := pb_alloc_bf16(mut bufs, conv_w_el, '${s.name}.cw')!
+	d_cb := pb_alloc_bf16(mut bufs, u64(s.conv_ch), '${s.name}.cb')!
+	d_cg := pb_alloc_bf16(mut bufs, u64(s.conv_ch), '${s.name}.cg')!
+	d_cbeta := pb_alloc_bf16(mut bufs, u64(s.conv_ch), '${s.name}.cbeta')!
+	d_x := pb_alloc_bf16(mut bufs, q_el, '${s.name}.x')!
+	d_q := pb_alloc_bf16(mut bufs, q_el, '${s.name}.q')!
+	d_k := pb_alloc_bf16(mut bufs, q_el, '${s.name}.k')!
+	d_v := pb_alloc_bf16(mut bufs, q_el, '${s.name}.v')!
+	d_sdpa := pb_alloc_bf16(mut bufs, q_el, '${s.name}.sdpa')!
+	d_out := pb_alloc_bf16(mut bufs, q_el, '${s.name}.out')!
+	d_gate_act := pb_alloc_bf16(mut bufs, qi_el, '${s.name}.gate_act')!
+	d_up_act := pb_alloc_bf16(mut bufs, qi_el, '${s.name}.up_act')!
+	d_mid := pb_alloc_bf16(mut bufs, qi_el, '${s.name}.mid')!
+	d_wq := pb_alloc_bf16(mut bufs, hh_el, '${s.name}.wq')!
+	d_wk := pb_alloc_bf16(mut bufs, hh_el, '${s.name}.wk')!
+	d_wv := pb_alloc_bf16(mut bufs, hh_el, '${s.name}.wv')!
+	d_wo := pb_alloc_bf16(mut bufs, hh_el, '${s.name}.wo')!
+	d_wgate := pb_alloc_bf16(mut bufs, hi_el, '${s.name}.wgate')!
+	d_wup := pb_alloc_bf16(mut bufs, hi_el, '${s.name}.wup')!
+	d_wdown := pb_alloc_bf16(mut bufs, hi_el, '${s.name}.wdown')!
 
 	pb_init_bf16_device(d_cx, conv_el, seed_base + u64(1), f32(0.5), stream)!
 	pb_init_bf16_device(d_cw, conv_w_el, seed_base + u64(2), c_scale, stream)!
@@ -1002,7 +973,10 @@ fn pb_bench_qwen21_real_staged(model_dir string, s &PbArchSpec, start_round int,
 			lat_h:                   lat_h
 			z_ch:                    rt.vae_cfg.z_dim
 			latency_ms:              total_ms
+			block_ms:                0.0
 			projected_full_model_ms: total_ms
+			measurement_scope:       'full_model'
+			peak_tflops_bf16:        peak_tflops
 			te_ms:                   te_ms
 			dit_ms:                  dit_ms
 			vae_ms:                  vae_ms
@@ -1153,7 +1127,11 @@ fn pb_load_existing_scorecard(path string) PbScorecard {
 								lat_h:                   pb_any_int(rm, 'lat_h', 0)
 								z_ch:                    pb_any_int(rm, 'z_ch', 0)
 								latency_ms:              pb_any_f64(rm, 'latency_ms', 0.0)
+								block_ms:                pb_any_f64(rm, 'block_ms', 0.0)
 								projected_full_model_ms: pb_any_f64(rm, 'projected_full_model_ms', 0.0)
+								measurement_scope:       pb_any_str(rm, 'measurement_scope', '')
+								git_sha:                 pb_any_str(rm, 'git_sha', '')
+								peak_tflops_bf16:        pb_any_f64(rm, 'peak_tflops_bf16', 0.0)
 								te_ms:                   pb_any_f64(rm, 'te_ms', 0.0)
 								dit_ms:                  pb_any_f64(rm, 'dit_ms', 0.0)
 								vae_ms:                  pb_any_f64(rm, 'vae_ms', 0.0)
@@ -1214,34 +1192,26 @@ fn pb_format_scorecard_json(sc &PbScorecard, ordered_arches []string) string {
 		for ri, r in asc.rounds {
 			comma := if ri + 1 < asc.rounds.len { ',' } else { '' }
 			lines << '        {'
-			lines << '          "round": ${r.round},'
-			lines << '          "width": ${r.width},'
-			lines << '          "height": ${r.height},'
-			lines << '          "steps": ${r.steps},'
-			lines << '          "lat_w": ${r.lat_w},'
-			lines << '          "lat_h": ${r.lat_h},'
-			lines << '          "z_ch": ${r.z_ch},'
-			lines << '          "latency_ms": ${r.latency_ms:.6f},'
-			lines << '          "projected_full_model_ms": ${r.projected_full_model_ms:.6f},'
-			lines << '          "te_ms": ${r.te_ms:.6f},'
-			lines << '          "dit_ms": ${r.dit_ms:.6f},'
-			lines << '          "vae_ms": ${r.vae_ms:.6f},'
-			lines << '          "te_layers": ${r.te_layers},'
-			lines << '          "dit_layers": ${r.dit_layers},'
-			lines << '          "vae_tensors": ${r.vae_tensors},'
-			lines << '          "achieved_tflops": ${r.achieved_tflops:.4f},'
-			lines << '          "achieved_gbs": ${r.achieved_gbs:.4f},'
-			lines << '          "arithmetic_intensity": ${r.arithmetic_intensity:.4f},'
-			lines << '          "ridge_point": ${r.ridge_point:.4f},'
-			lines << '          "roofline_tflops_bound": ${r.roofline_tflops_bound:.4f},'
-			lines << '          "roofline_pct": ${r.roofline_pct:.4f},'
-			lines << '          "max_rel_l2": ${r.max_rel_l2:.8f},'
-			lines << '          "max_abs": ${r.max_abs:.8f},'
-			lines << '          "parity_method": "${pb_json_escape(r.parity_method)}",'
-			lines << '          "nonfinite_count": ${r.nonfinite_count},'
-			lines << '          "warmup_iters": ${r.warmup_iters},'
-			lines << '          "timed_iters": ${r.timed_iters},'
-			lines << '          "source": "${pb_json_escape(r.source)}"'
+			lines << '          "round": ${r.round}, "width": ${r.width}, "height": ${r.height}, "steps": ${r.steps},'
+			lines << '          "lat_w": ${r.lat_w}, "lat_h": ${r.lat_h}, "z_ch": ${r.z_ch},'
+			lines << '          "latency_ms": ${r.latency_ms:.6f}, "block_ms": ${r.block_ms:.6f}, "projected_full_model_ms": ${r.projected_full_model_ms:.6f},'
+			if r.measurement_scope != '' {
+				lines << '          "measurement_scope": "${pb_json_escape(r.measurement_scope)}",'
+			}
+			if r.git_sha != '' {
+				lines << '          "git_sha": "${pb_json_escape(r.git_sha)}",'
+			}
+			if r.peak_tflops_bf16 > 0.0 {
+				lines << '          "peak_tflops_bf16": ${r.peak_tflops_bf16:.4f},'
+			}
+			lines << '          "te_ms": ${r.te_ms:.6f}, "dit_ms": ${r.dit_ms:.6f}, "vae_ms": ${r.vae_ms:.6f},'
+			lines << '          "te_layers": ${r.te_layers}, "dit_layers": ${r.dit_layers}, "vae_tensors": ${r.vae_tensors},'
+			lines << '          "achieved_tflops": ${r.achieved_tflops:.4f}, "achieved_gbs": ${r.achieved_gbs:.4f},'
+			lines << '          "arithmetic_intensity": ${r.arithmetic_intensity:.4f}, "ridge_point": ${r.ridge_point:.4f},'
+			lines << '          "roofline_tflops_bound": ${r.roofline_tflops_bound:.4f}, "roofline_pct": ${r.roofline_pct:.4f},'
+			lines << '          "max_rel_l2": ${r.max_rel_l2:.8f}, "max_abs": ${r.max_abs:.8f},'
+			lines << '          "parity_method": "${pb_json_escape(r.parity_method)}", "nonfinite_count": ${r.nonfinite_count},'
+			lines << '          "warmup_iters": ${r.warmup_iters}, "timed_iters": ${r.timed_iters}, "source": "${pb_json_escape(r.source)}"'
 			lines << '        }${comma}'
 		}
 		arch_comma := if ai + 1 < ordered_arches.len { ',' } else { '' }
@@ -1345,13 +1315,17 @@ fn test_plateau_bench_all_8_arches() {
 			}
 		}
 
-		for r in arch_rounds {
+		for r_val in arch_rounds {
+			r := PbRound{
+				...r_val
+				git_sha: git_sha
+			}
 			if r.nonfinite_count != 0 || r.max_rel_l2 > pb_max_rel_l2_limit
 				|| r.max_abs > pb_max_abs_limit {
 				asc.parity_failures++
 			}
 			asc.rounds << r
-			eprintln('PLATEAU [${spec.name}] r=${r.round} ${r.width}x${r.height} steps=${r.steps} ms=${r.latency_ms:.3f} tflops=${r.achieved_tflops:.2f} gbs=${r.achieved_gbs:.1f} roof=${r.roofline_pct:.1f}% rel_l2=${r.max_rel_l2:.6f} max_abs=${r.max_abs:.6f} nf=${r.nonfinite_count} src=${r.source}')
+			eprintln('PLATEAU [${spec.name}] r=${r.round} ${r.width}x${r.height} steps=${r.steps} scope=${r.measurement_scope} block_ms=${r.block_ms:.3f} proj_full_ms=${r.projected_full_model_ms:.3f} ms=${r.latency_ms:.3f} tflops=${r.achieved_tflops:.2f} gbs=${r.achieved_gbs:.1f} roof=${r.roofline_pct:.1f}% rel_l2=${r.max_rel_l2:.6f} max_abs=${r.max_abs:.6f} nf=${r.nonfinite_count} src=${r.source}')
 		}
 		total_pf += asc.parity_failures
 		sc.architectures[spec.name] = asc
@@ -1401,26 +1375,38 @@ fn test_scorecard_schema_git_sha_and_steps_round_trip() {
 				parity_failures: 0
 				rounds:          [
 					PbRound{
-						round:        1
-						width:        1024
-						height:       1024
-						steps:        pb_default_bench_steps
-						latency_ms:   100.0
-						roofline_pct: 61.0
-						max_rel_l2:   0.004
-						max_abs:      0.02
-						source:       'full_scale_layer_kernel_bench'
+						round:                   1
+						width:                   1024
+						height:                  1024
+						steps:                   pb_default_bench_steps
+						latency_ms:              100.0
+						block_ms:                100.0
+						projected_full_model_ms: 3200.0
+						measurement_scope:       'single_block'
+						git_sha:                 sha64
+						peak_tflops_bf16:        pb_default_peak_tflops_sm89
+						achieved_tflops:         201.3
+						roofline_pct:            61.0
+						max_rel_l2:              0.004
+						max_abs:                 0.02
+						source:                  'single_block_kernel_bench'
 					},
 					PbRound{
-						round:        2
-						width:        1024
-						height:       1024
-						steps:        pb_default_bench_steps
-						latency_ms:   99.1
-						roofline_pct: 62.0
-						max_rel_l2:   0.004
-						max_abs:      0.02
-						source:       'full_scale_layer_kernel_bench'
+						round:                   2
+						width:                   1024
+						height:                  1024
+						steps:                   pb_default_bench_steps
+						latency_ms:              99.1
+						block_ms:                99.1
+						projected_full_model_ms: 3171.2
+						measurement_scope:       'single_block'
+						git_sha:                 sha64
+						peak_tflops_bf16:        pb_default_peak_tflops_sm89
+						achieved_tflops:         204.6
+						roofline_pct:            62.0
+						max_rel_l2:              0.004
+						max_abs:                 0.02
+						source:                  'single_block_kernel_bench'
 					},
 				]
 			}

@@ -13,6 +13,24 @@ struct SampleStepOut {
 	leviathan_bonus       i32
 }
 
+fn can_use_screen_greedy_fastpath(is_prefill bool, rows int, sample_rows int, temperature f32, has_penalties bool, logit_bias_len int, token_bitmask_len int, want_logprobs bool, row_samplers_len int, candidate_token_ids_len int, tap_dir_len int, screen_enabled bool, lm_head_exl3 bool, lm_head_bpw int, has_screen_bufs bool) bool {
+	return !is_prefill && rows >= 1 && rows <= 16 && sample_rows == rows
+		&& temperature <= 0.0 && !has_penalties && logit_bias_len == 0
+		&& token_bitmask_len == 0 && !want_logprobs && row_samplers_len == 0
+		&& candidate_token_ids_len == 0 && tap_dir_len == 0
+		&& screen_enabled && lm_head_exl3 && lm_head_bpw > 4
+		&& has_screen_bufs
+}
+
+fn can_use_raw_f16_sample_fastpath(is_prefill bool, rows int, bsz int, sample_rows int, temperature f32, top_k int, min_p f32, has_penalties bool, logit_bias_len int, token_bitmask_len int, want_logprobs bool, row_samplers_len int, candidate_token_ids_len int, tap_dir_len int, has_f16_bufs bool) bool {
+	return !is_prefill && rows == 1 && bsz == 1 && sample_rows == 1
+		&& temperature > 0.0 && top_k > 0 && top_k <= 32
+		&& min_p <= 0.0 && !has_penalties && logit_bias_len == 0
+		&& token_bitmask_len == 0 && !want_logprobs && row_samplers_len == 0
+		&& candidate_token_ids_len == 0 && tap_dir_len == 0
+		&& has_f16_bufs
+}
+
 fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, rows int, eff_rows int, sample_rows int, sample_start int, chunk_cap int, f16_chunk_cap int, hidden_dim int, vocab_size int, hc_mult int, hc_lowrank int, slot0 int, is_dense_arch bool, has_penalties bool, skip_lm_head bool, full_graph_executed bool, mut trace []string) !SampleStepOut {
 	mut out_toks := []i32{len: sample_rows, init: i32(0)}
 	mut out_lps := []f32{len: sample_rows, init: f32(0.0)}
@@ -84,18 +102,17 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 			}
 			// Boot-#5 bisect: tensor actually fed to lm_head (final-norm/collapse out).
 			m.tap_stage('final:head_in', head_in, sample_rows, hidden_dim, false)!
-			can_screen_greedy := !batch.is_prefill && rows >= 1 && rows <= 16 && sample_rows == rows
-				&& batch.temperature <= 0.0 && !has_penalties && batch.logit_bias.len == 0
-				&& batch.token_bitmask.len == 0 && !batch.want_logprobs
-				&& batch.candidate_token_ids.len == 0 && m.tap_dir.len == 0
-				&& m.cfg.lm_head_screen_enabled && m.act.lm_head_exl3 && m.act.lm_head_bpw > 4
-				&& m.act.lm_head_screen_hi != unsafe { nil } && m.act.lm_head_screen_sc != unsafe { nil }
-			can_raw_f16_sample := !batch.is_prefill && rows == 1 && bsz == 1 && sample_rows == 1
-				&& batch.temperature > 0.0 && batch.top_k > 0 && batch.top_k <= 32
-				&& batch.min_p <= 0.0 && !has_penalties && batch.logit_bias.len == 0
-				&& batch.token_bitmask.len == 0 && !batch.want_logprobs
-				&& batch.candidate_token_ids.len == 0 && m.tap_dir.len == 0
-				&& m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil }
+			can_screen_greedy := can_use_screen_greedy_fastpath(batch.is_prefill, rows, sample_rows,
+				batch.temperature, has_penalties, batch.logit_bias.len, batch.token_bitmask.len,
+				batch.want_logprobs, batch.row_samplers.len, batch.candidate_token_ids.len,
+				m.tap_dir.len, m.cfg.lm_head_screen_enabled, m.act.lm_head_exl3,
+				m.act.lm_head_bpw,
+				m.act.lm_head_screen_hi != unsafe { nil } && m.act.lm_head_screen_sc != unsafe { nil })
+			can_raw_f16_sample := can_use_raw_f16_sample_fastpath(batch.is_prefill, rows, bsz,
+				sample_rows, batch.temperature, batch.top_k, batch.min_p, has_penalties,
+				batch.logit_bias.len, batch.token_bitmask.len, batch.want_logprobs,
+				batch.row_samplers.len, batch.candidate_token_ids.len, m.tap_dir.len,
+				m.act.lm_head_w != unsafe { nil } && m.act.logits_f16 != unsafe { nil })
 			can_f16_argmax_greedy := batch.temperature <= 0.0 && !has_penalties && batch.token_bitmask.len == 0
 				&& batch.logit_bias.len == 0 && !batch.want_logprobs && batch.row_samplers.len == 0
 				&& batch.candidate_token_ids.len == 0 && m.tap_dir.len == 0 && vocab_size >= 4096
@@ -422,58 +439,6 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 					leviathan_used = true
 					leviathan_accepted = total_acc
 				} else {
-					mut d_hist_mc := unsafe { &i32(nil) }
-					mut d_hist_lens_mc := unsafe { &i32(nil) }
-					mut hist_stride_mc := i32(0)
-					if has_penalties && cuda.is_cuda_enabled() {
-						h_len := if batch.history_tokens.len > 4096 {
-							4096
-						} else {
-							batch.history_tokens.len
-						}
-						h_start := batch.history_tokens.len - h_len
-						hist_stride_mc = i32(h_len)
-						need_hist_b := u64(chunk_cap) * u64(h_len) * 4
-						need_lens_b := u64(chunk_cap) * 4
-						if m.d_history == unsafe { nil } || m.d_history_cap < need_hist_b {
-							if m.d_history != unsafe { nil } {
-								cuda.stream_synchronize(m.streams.compute)
-								cuda.free_device(voidptr(m.d_history))
-								m.d_history = unsafe { nil }
-								m.d_history_cap = 0
-							}
-							cap_h := if need_hist_b < u64(16384) { u64(16384) } else { need_hist_b }
-							m.d_history = unsafe { &i32(m.malloc_device_reclaim(cap_h)!) }
-							m.d_history_cap = cap_h
-						}
-						if m.d_hist_lens == unsafe { nil } || m.d_hist_lens_cap < need_lens_b {
-							if m.d_hist_lens != unsafe { nil } {
-								cuda.stream_synchronize(m.streams.compute)
-								cuda.free_device(voidptr(m.d_hist_lens))
-								m.d_hist_lens = unsafe { nil }
-								m.d_hist_lens_cap = 0
-							}
-							cap_l := if need_lens_b < u64(256) { u64(256) } else { need_lens_b }
-							m.d_hist_lens = unsafe { &i32(m.malloc_device_reclaim(cap_l)!) }
-							m.d_hist_lens_cap = cap_l
-						}
-						if m.host_hist_scratch.len < chunk_cap * h_len {
-							m.host_hist_scratch = []i32{len: chunk_cap * h_len}
-						}
-						if m.host_lens_scratch.len < chunk_cap {
-							m.host_lens_scratch = []i32{len: chunk_cap}
-						}
-						for sr := 0; sr < chunk_cap; sr++ {
-							m.host_lens_scratch[sr] = i32(h_len)
-							for hi := 0; hi < h_len; hi++ {
-								m.host_hist_scratch[sr * h_len + hi] = i32(batch.history_tokens[h_start + hi])
-							}
-						}
-						m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_hist_b)!
-						m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_lens_b)!
-						d_hist_mc = m.d_history
-						d_hist_lens_mc = m.d_hist_lens
-					}
 					for off := 0; off < sample_rows; off += chunk_cap {
 						c_rows := if off + chunk_cap <= sample_rows {
 							chunk_cap
@@ -529,34 +494,6 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 								}
 							}
 						}
-						mut pen_applied_mc := false
-						split_pen_mc := has_penalties && (batch.rep_penalty > 0.0 && batch.rep_penalty != 1.0)
-							&& (batch.freq_penalty != 0.0 || batch.pres_penalty != 0.0)
-						if split_pen_mc && m.act.logits != unsafe { nil } && cuda.is_cuda_enabled() {
-							m.stage_and_apply_penalties(m.act.logits, batch.history_tokens, []i32{}, false, c_rows, vocab_size, batch.rep_penalty, f32(0.0), f32(0.0))!
-							if batch.gen_history_tokens.len > 0 {
-								m.stage_and_apply_penalties(m.act.logits, batch.gen_history_tokens, []i32{}, false, c_rows, vocab_size, f32(1.0), batch.freq_penalty, batch.pres_penalty)!
-							}
-							pen_applied_mc = true
-						} else if has_penalties && batch.temperature > 0.0 && batch.min_p > 0.0
-							&& d_hist_mc != unsafe { nil } && m.act.logits != unsafe { nil } {
-							rc_pen := cuda.apply_penalties_f32(m.act.logits, d_hist_mc, d_hist_lens_mc, i32(c_rows), i32(vocab_size), hist_stride_mc, batch.rep_penalty, batch.freq_penalty, batch.pres_penalty, m.streams.compute)
-							if rc_pen != 0 {
-								return error('apply_penalties_f32 (chunked) failed: rc=${rc_pen}')
-							}
-							pen_applied_mc = true
-						}
-						if batch.temperature > 0.0 && batch.min_p > 0.0 && m.act.logits != unsafe { nil } {
-							inv_temp := if batch.temperature > 1e-6 {
-								f32(1.0) / batch.temperature
-							} else {
-								f32(1.0)
-							}
-							rc_mp := cuda.min_p_filter_f32(m.act.logits, i32(vocab_size), i32(c_rows), batch.min_p, inv_temp, m.streams.compute)
-							if rc_mp != 0 {
-								return error('min_p_filter_f32 (chunked) failed: rc=${rc_mp}')
-							}
-						}
 						c_out_tok := unsafe { &i32(u64(m.act.d_out_tokens) + u64(off) * 4) }
 						c_out_lp := if m.act.d_out_logprob != unsafe { nil } {
 							unsafe { &f32(u64(m.act.d_out_logprob) + u64(off) * 4) }
@@ -568,13 +505,8 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 						} else {
 							eff_seed_mc ^ u64(off)
 						}
-						eff_rep_mc := if pen_applied_mc { f32(1.0) } else { batch.rep_penalty }
-						eff_freq_mc := if pen_applied_mc { f32(0.0) } else { batch.freq_penalty }
-						eff_pres_mc := if pen_applied_mc { f32(0.0) } else { batch.pres_penalty }
-						rc_samp := cuda.sample_top_k_p(m.act.logits, d_hist_mc, d_hist_lens_mc, c_out_tok, c_out_lp, i32(c_rows), i32(vocab_size), hist_stride_mc, batch.temperature, i32(batch.top_k), batch.top_p, eff_rep_mc, eff_freq_mc, eff_pres_mc, c_seed, m.streams.compute)
-						if rc_samp != 0 {
-							return error('sample_top_k_p (chunked) failed: rc=${rc_samp}')
-						}
+						m.sample_prepared_logits_rows(batch, sample_rows, off, c_rows, vocab_size,
+							has_penalties, c_seed, c_out_tok, c_out_lp, 'chunked')!
 					}
 				}
 			} else if !used_fast_sample {
@@ -685,384 +617,161 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 					}
 				}
 				if batch.row_samplers.len == sample_rows && sample_rows > 1 {
-					if m.cfg.batch_homogeneous_sampler_enabled && row_samplers_are_homogeneous(batch.row_samplers) {
-						rs0 := batch.row_samplers[0]
-						b_has_pen := ((rs0.rep_penalty > 0.0 && rs0.rep_penalty != 1.0)
-							|| rs0.freq_penalty != 0.0 || rs0.pres_penalty != 0.0)
-							&& cuda.is_cuda_enabled()
-						if b_has_pen && m.act.logits != unsafe { nil } {
-							row_stride := pack_row_sampler_histories(batch.row_samplers, false, mut m.host_hist_scratch, mut m.host_lens_scratch)
-							if row_stride > 0 {
-								need_h := u64(sample_rows) * u64(row_stride) * 4
-								need_l := u64(sample_rows) * 4
-								if m.d_history == unsafe { nil } || m.d_history_cap < need_h {
-									if m.d_history != unsafe { nil } {
-										cuda.stream_synchronize(m.streams.compute)
-										cuda.free_device(voidptr(m.d_history))
-										m.d_history = unsafe { nil }
-										m.d_history_cap = 0
-									}
-									cap_h := if need_h < u64(16384) { u64(16384) } else { need_h }
-									m.d_history = unsafe { &i32(m.malloc_device_reclaim(cap_h)!) }
-									m.d_history_cap = cap_h
-								}
-								if m.d_hist_lens == unsafe { nil } || m.d_hist_lens_cap < need_l {
-									if m.d_hist_lens != unsafe { nil } {
-										cuda.stream_synchronize(m.streams.compute)
-										cuda.free_device(voidptr(m.d_hist_lens))
-										m.d_hist_lens = unsafe { nil }
-										m.d_hist_lens_cap = 0
-									}
-									cap_l := if need_l < u64(256) { u64(256) } else { need_l }
-									m.d_hist_lens = unsafe { &i32(m.malloc_device_reclaim(cap_l)!) }
-									m.d_hist_lens_cap = cap_l
-								}
-								m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_h)!
-								m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_l)!
-								b_split_pen := (rs0.rep_penalty > 0.0 && rs0.rep_penalty != 1.0)
-									&& (rs0.freq_penalty != 0.0 || rs0.pres_penalty != 0.0)
-								if b_split_pen {
-									rc_p1 := cuda.apply_penalties_f32(m.act.logits, m.d_history, m.d_hist_lens, i32(sample_rows), i32(vocab_size), i32(row_stride), rs0.rep_penalty, f32(0.0), f32(0.0), m.streams.compute)
-									if rc_p1 != 0 {
-										return error('apply_penalties_f32(batch_homog,rep) failed: rc=${rc_p1}')
-									}
-									gen_stride := pack_row_sampler_histories(batch.row_samplers, true, mut m.host_hist_scratch, mut m.host_lens_scratch)
-									if gen_stride > 0 {
-										need_gh := u64(sample_rows) * u64(gen_stride) * 4
-										if m.d_history_cap < need_gh {
-											cuda.stream_synchronize(m.streams.compute)
-											cuda.free_device(voidptr(m.d_history))
-											m.d_history = unsafe { nil }
-											m.d_history_cap = 0
-											new_gh := m.malloc_device_reclaim(need_gh)!
-											m.d_history = unsafe { &i32(new_gh) }
-											m.d_history_cap = need_gh
-										}
-										m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_gh)!
-										m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_l)!
-										rc_p2 := cuda.apply_penalties_f32(m.act.logits, m.d_history, m.d_hist_lens, i32(sample_rows), i32(vocab_size), i32(gen_stride), f32(1.0), rs0.freq_penalty, rs0.pres_penalty, m.streams.compute)
-										if rc_p2 != 0 {
-											return error('apply_penalties_f32(batch_homog,gen) failed: rc=${rc_p2}')
-										}
-									}
-								} else {
-									rc_pen := cuda.apply_penalties_f32(m.act.logits, m.d_history, m.d_hist_lens, i32(sample_rows), i32(vocab_size), i32(row_stride), rs0.rep_penalty, rs0.freq_penalty, rs0.pres_penalty, m.streams.compute)
-									if rc_pen != 0 {
-										return error('apply_penalties_f32(batch_homog) failed: rc=${rc_pen}')
-									}
-								}
-							}
-						}
-						if rs0.temperature > 0.0 && rs0.min_p > 0.0 && m.act.logits != unsafe { nil } {
-							inv_t := if rs0.temperature > 1e-6 {
-								f32(1.0) / rs0.temperature
-							} else {
-								f32(1.0)
-							}
-							rc_mp := cuda.min_p_filter_f32(m.act.logits, i32(vocab_size), i32(sample_rows), rs0.min_p, inv_t, m.streams.compute)
-							if rc_mp != 0 {
-								return error('min_p_filter_f32(batch_homog) failed: rc=${rc_mp}')
-							}
-						}
-						b_seed := if rs0.temperature <= 0.0 { u64(0) } else { rs0.rng_seed }
-						rc_bs := cuda.sample_top_k_p(m.act.logits, unsafe { &i32(nil) }, unsafe { &i32(nil) }, m.act.d_out_tokens, m.act.d_out_logprob, i32(sample_rows), i32(vocab_size), 0, rs0.temperature, i32(rs0.top_k), rs0.top_p, f32(1.0), f32(0.0), f32(0.0), b_seed, m.streams.compute)
-						if rc_bs != 0 {
-							return error('sample_top_k_p(batch_homog) failed: rc=${rc_bs}')
-						}
-					} else {
-						for sr := 0; sr < sample_rows; sr++ {
-							rs := batch.row_samplers[sr]
-							row_logits := unsafe { &f32(u64(m.act.logits) + u64(sr) * u64(vocab_size) * 4) }
-							row_out_tok := unsafe { &i32(u64(m.act.d_out_tokens) + u64(sr) * 4) }
-							row_out_lp := if m.act.d_out_logprob != unsafe { nil } {
-								unsafe { &f32(u64(m.act.d_out_logprob) + u64(sr) * 4) }
-							} else {
-								unsafe { &f32(nil) }
-							}
-							mut r_hist_ptr := unsafe { &i32(nil) }
-							mut r_lens_ptr := unsafe { &i32(nil) }
-							mut r_hist_stride := i32(0)
-							r_has_pen := ((rs.rep_penalty > 0.0 && rs.rep_penalty != 1.0)
-								|| rs.freq_penalty != 0.0 || rs.pres_penalty != 0.0)
-								&& rs.history_tokens.len > 0 && cuda.is_cuda_enabled()
-							if r_has_pen {
-								h_len := if rs.history_tokens.len > 4096 {
-									4096
-								} else {
-									rs.history_tokens.len
-								}
-								h_start := rs.history_tokens.len - h_len
-								r_hist_stride = i32(h_len)
-								need_h := u64(h_len) * 4
-								if m.d_history == unsafe { nil } || m.d_history_cap < need_h {
-									if m.d_history != unsafe { nil } {
-										cuda.stream_synchronize(m.streams.compute)
-										cuda.free_device(voidptr(m.d_history))
-										m.d_history = unsafe { nil }
-										m.d_history_cap = 0
-									}
-									cap_h := if need_h < u64(16384) { u64(16384) } else { need_h }
-									m.d_history = unsafe { &i32(m.malloc_device_reclaim(cap_h)!) }
-									m.d_history_cap = cap_h
-								}
-								if m.d_hist_lens == unsafe { nil } || m.d_hist_lens_cap < u64(4) {
-									m.d_hist_lens = unsafe { &i32(m.malloc_device_reclaim(256)!) }
-									m.d_hist_lens_cap = 256
-								}
-								if m.host_hist_scratch.len < h_len {
-									m.host_hist_scratch = []i32{len: h_len}
-								}
-								if m.host_lens_scratch.len < 1 {
-									m.host_lens_scratch = []i32{len: 1}
-								}
-								for hi := 0; hi < h_len; hi++ {
-									m.host_hist_scratch[hi] = i32(rs.history_tokens[h_start + hi])
-								}
-								m.host_lens_scratch[0] = i32(h_len)
-								m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_h)!
-								m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, 4)!
-								r_hist_ptr = m.d_history
-								r_lens_ptr = m.d_hist_lens
-							}
-							mut r_pen_applied := false
-							r_split_pen := r_has_pen && (rs.rep_penalty > 0.0 && rs.rep_penalty != 1.0)
-								&& (rs.freq_penalty != 0.0 || rs.pres_penalty != 0.0)
-							if r_split_pen && r_hist_ptr != unsafe { nil } {
-								rc_pen1 := cuda.apply_penalties_f32(row_logits, r_hist_ptr, r_lens_ptr, 1, i32(vocab_size), r_hist_stride, rs.rep_penalty, f32(0.0), f32(0.0), m.streams.compute)
-								if rc_pen1 != 0 {
-									return error('apply_penalties_f32(row=${sr},rep) failed: rc=${rc_pen1}')
-								}
-								if rs.gen_history_tokens.len > 0 {
-									m.stage_and_apply_penalties(row_logits, rs.gen_history_tokens, []i32{}, false, 1, vocab_size, f32(1.0), rs.freq_penalty, rs.pres_penalty)!
-								}
-								r_pen_applied = true
-							} else if r_has_pen && rs.temperature > 0.0 && rs.min_p > 0.0 && r_hist_ptr != unsafe { nil } {
-								rc_pen := cuda.apply_penalties_f32(row_logits, r_hist_ptr, r_lens_ptr, 1, i32(vocab_size), r_hist_stride, rs.rep_penalty, rs.freq_penalty, rs.pres_penalty, m.streams.compute)
-								if rc_pen != 0 {
-									return error('apply_penalties_f32(row=${sr}) failed: rc=${rc_pen}')
-								}
-								r_pen_applied = true
-							}
-							if rs.temperature > 0.0 && rs.min_p > 0.0 {
-								inv_t := if rs.temperature > 1e-6 {
-									f32(1.0) / rs.temperature
-								} else {
-									f32(1.0)
-								}
-								rc_mp := cuda.min_p_filter_f32(row_logits, i32(vocab_size), 1, rs.min_p, inv_t, m.streams.compute)
-								if rc_mp != 0 {
-									return error('min_p_filter_f32(row=${sr}) failed: rc=${rc_mp}')
-								}
-							}
-							r_seed := if rs.temperature <= 0.0 { u64(0) } else { rs.rng_seed }
-							eff_r_rep := if r_pen_applied { f32(1.0) } else { rs.rep_penalty }
-							eff_r_freq := if r_pen_applied { f32(0.0) } else { rs.freq_penalty }
-							eff_r_pres := if r_pen_applied { f32(0.0) } else { rs.pres_penalty }
-							rc_rs := cuda.sample_top_k_p(row_logits, r_hist_ptr, r_lens_ptr, row_out_tok, row_out_lp, 1, i32(vocab_size), r_hist_stride, rs.temperature, i32(rs.top_k), rs.top_p, eff_r_rep, eff_r_freq, eff_r_pres, r_seed, m.streams.compute)
-							if rc_rs != 0 {
-								return error('sample_top_k_p(row=${sr}) failed: rc=${rc_rs}')
-							}
-						}
-					}
+					m.sample_prepared_logits_rows(batch, sample_rows, 0, sample_rows, vocab_size,
+						has_penalties, batch.rng_seed, m.act.d_out_tokens, m.act.d_out_logprob, 'full')!
 				} else {
-					mut d_hist_ptr := unsafe { &i32(nil) }
-					mut d_hist_lens_ptr := unsafe { &i32(nil) }
-					mut hist_stride := i32(0)
-					if has_penalties && cuda.is_cuda_enabled() {
-						is_verify_rows := batch.verify_draft_tokens.len > 0
-							&& sample_rows == batch.verify_draft_tokens.len + 1
-						extra_draft := if is_verify_rows {
-							batch.verify_draft_tokens.len
-						} else {
-							0
-						}
-						max_total := batch.history_tokens.len + extra_draft
-						row_stride := if max_total > 4096 { 4096 } else { max_total }
-						hist_stride = i32(row_stride)
-						need_hist_b := u64(sample_rows) * u64(row_stride) * 4
-						need_lens_b := u64(sample_rows) * 4
-						if m.d_history == unsafe { nil } || m.d_history_cap < need_hist_b {
-							if m.d_history != unsafe { nil } {
-								cuda.stream_synchronize(m.streams.compute)
-								cuda.free_device(voidptr(m.d_history))
-								m.d_history = unsafe { nil }
-								m.d_history_cap = 0
-							}
-							cap_h := if need_hist_b < u64(16384) { u64(16384) } else { need_hist_b }
-							m.d_history = unsafe { &i32(m.malloc_device_reclaim(cap_h)!) }
-							m.d_history_cap = cap_h
-						}
-						if m.d_hist_lens == unsafe { nil } || m.d_hist_lens_cap < need_lens_b {
-							if m.d_hist_lens != unsafe { nil } {
-								cuda.stream_synchronize(m.streams.compute)
-								cuda.free_device(voidptr(m.d_hist_lens))
-								m.d_hist_lens = unsafe { nil }
-								m.d_hist_lens_cap = 0
-							}
-							cap_l := if need_lens_b < u64(256) { u64(256) } else { need_lens_b }
-							m.d_hist_lens = unsafe { &i32(m.malloc_device_reclaim(cap_l)!) }
-							m.d_hist_lens_cap = cap_l
-						}
-						if m.host_hist_scratch.len < sample_rows * row_stride {
-							m.host_hist_scratch = []i32{len: sample_rows * row_stride}
-						}
-						if m.host_lens_scratch.len < sample_rows {
-							m.host_lens_scratch = []i32{len: sample_rows}
-						}
-						for sr := 0; sr < sample_rows; sr++ {
-							draft_cnt := if is_verify_rows { sr } else { 0 }
-							total_len := batch.history_tokens.len + draft_cnt
-							row_len := if total_len > row_stride { row_stride } else { total_len }
-							take_draft := if draft_cnt > row_len { row_len } else { draft_cnt }
-							take_hist := row_len - take_draft
-							h_start := batch.history_tokens.len - take_hist
-							row_off := sr * row_stride
-							for hi := 0; hi < take_hist; hi++ {
-								m.host_hist_scratch[row_off + hi] = i32(batch.history_tokens[h_start + hi])
-							}
-							d_start := draft_cnt - take_draft
-							for di := 0; di < take_draft; di++ {
-								m.host_hist_scratch[row_off + take_hist + di] = i32(batch.verify_draft_tokens[d_start + di])
-							}
-							m.host_lens_scratch[sr] = i32(row_len)
-						}
-						m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_hist_b)!
-						m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_lens_b)!
-						d_hist_ptr = m.d_history
-						d_hist_lens_ptr = m.d_hist_lens
-					}
 					can_leviathan_shape := m.cfg.spec_leviathan_enabled && !batch.is_prefill && bsz == 1 && batch.temperature > 0.0
 						&& batch.verify_draft_tokens.len > 0
 						&& sample_rows == batch.verify_draft_tokens.len + 1
 						&& batch.token_bitmask.len == 0 && batch.logit_bias.len == 0
 						&& cuda.is_cuda_enabled()
-					mut pen_applied := false
-					split_pen := has_penalties && (batch.rep_penalty > 0.0 && batch.rep_penalty != 1.0)
-						&& (batch.freq_penalty != 0.0 || batch.pres_penalty != 0.0)
-					if split_pen && d_hist_ptr != unsafe { nil } && m.act.logits != unsafe { nil } {
-						rc_pen1 := cuda.apply_penalties_f32(m.act.logits, d_hist_ptr, d_hist_lens_ptr, i32(sample_rows), i32(vocab_size), hist_stride, batch.rep_penalty, f32(0.0), f32(0.0), m.streams.compute)
-						if rc_pen1 != 0 {
-							return error('apply_penalties_f32(rep) failed: rc=${rc_pen1}')
+					if can_leviathan_shape {
+						mut d_hist_ptr := unsafe { &i32(nil) }
+						mut d_hist_lens_ptr := unsafe { &i32(nil) }
+						mut hist_stride := i32(0)
+						mut pen_applied := false
+						if has_penalties {
+							is_verify_rows := true
+							row_stride := pack_history_with_draft_prefix(batch.history_tokens,
+								batch.verify_draft_tokens, is_verify_rows, 0, sample_rows,
+								mut m.host_hist_scratch, mut m.host_lens_scratch)
+							if row_stride > 0 {
+								hist_stride = i32(row_stride)
+								need_hist_b := u64(sample_rows) * u64(row_stride) * 4
+								need_lens_b := u64(sample_rows) * 4
+								m.ensure_penalty_bufs(need_hist_b, need_lens_b)!
+								m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_hist_b)!
+								m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_lens_b)!
+								d_hist_ptr = m.d_history
+								d_hist_lens_ptr = m.d_hist_lens
+							}
 						}
-						is_verify_rows_gen := batch.verify_draft_tokens.len > 0 && sample_rows == batch.verify_draft_tokens.len + 1
-						if batch.gen_history_tokens.len > 0 || is_verify_rows_gen {
-							m.stage_and_apply_penalties(m.act.logits, batch.gen_history_tokens, batch.verify_draft_tokens, is_verify_rows_gen, sample_rows, vocab_size, f32(1.0), batch.freq_penalty, batch.pres_penalty)!
+						split_pen := has_penalties && (batch.rep_penalty > 0.0 && batch.rep_penalty != 1.0)
+							&& (batch.freq_penalty != 0.0 || batch.pres_penalty != 0.0)
+						if split_pen && d_hist_ptr != unsafe { nil } && m.act.logits != unsafe { nil } {
+							rc_pen1 := cuda.apply_penalties_f32(m.act.logits, d_hist_ptr, d_hist_lens_ptr, i32(sample_rows), i32(vocab_size), hist_stride, batch.rep_penalty, f32(0.0), f32(0.0), m.streams.compute)
+							if rc_pen1 != 0 {
+								return error('apply_penalties_f32(rep) failed: rc=${rc_pen1}')
+							}
+							m.stage_and_apply_penalties_offset(m.act.logits, batch.gen_history_tokens, batch.verify_draft_tokens, true, 0, sample_rows, vocab_size, f32(1.0), batch.freq_penalty, batch.pres_penalty)!
+							pen_applied = true
+						} else if has_penalties && d_hist_ptr != unsafe { nil } && m.act.logits != unsafe { nil } {
+							rc_pen := cuda.apply_penalties_f32(m.act.logits, d_hist_ptr, d_hist_lens_ptr, i32(sample_rows), i32(vocab_size), hist_stride, batch.rep_penalty, batch.freq_penalty, batch.pres_penalty, m.streams.compute)
+							if rc_pen != 0 {
+								return error('apply_penalties_f32 failed: rc=${rc_pen}')
+							}
+							pen_applied = true
 						}
-						pen_applied = true
-					} else if has_penalties && batch.temperature > 0.0 && (batch.min_p > 0.0 || can_leviathan_shape)
-						&& d_hist_ptr != unsafe { nil } && m.act.logits != unsafe { nil } {
-						rc_pen := cuda.apply_penalties_f32(m.act.logits, d_hist_ptr, d_hist_lens_ptr, i32(sample_rows), i32(vocab_size), hist_stride, batch.rep_penalty, batch.freq_penalty, batch.pres_penalty, m.streams.compute)
-						if rc_pen != 0 {
-							return error('apply_penalties_f32 failed: rc=${rc_pen}')
+						if batch.temperature > 0.0 && batch.min_p > 0.0 && m.act.logits != unsafe { nil } {
+							inv_temp := if batch.temperature > 1e-6 {
+								f32(1.0) / batch.temperature
+							} else {
+								f32(1.0)
+							}
+							rc_mp := cuda.min_p_filter_f32(m.act.logits, i32(vocab_size), i32(sample_rows), batch.min_p, inv_temp, m.streams.compute)
+							if rc_mp != 0 {
+								return error('min_p_filter_f32 failed: rc=${rc_mp}')
+							}
 						}
-						pen_applied = true
-					}
-					if batch.temperature > 0.0 && batch.min_p > 0.0 && m.act.logits != unsafe { nil } {
-						inv_temp := if batch.temperature > 1e-6 {
-							f32(1.0) / batch.temperature
+						eff_seed := batch.rng_seed
+						if !has_penalties || pen_applied {
+							d_len := batch.verify_draft_tokens.len
+							lev_step_cap := 32
+							need_lev_buf := if d_len < lev_step_cap { d_len } else { lev_step_cap }
+							if m.d_lev_draft == unsafe { nil } || m.lev_draft_cap < need_lev_buf {
+								if m.d_lev_draft != unsafe { nil } {
+									cuda.stream_synchronize(m.streams.compute)
+									cuda.free_device(voidptr(m.d_lev_draft))
+									m.d_lev_draft = unsafe { nil }
+									m.lev_draft_cap = 0
+								}
+								cap_d := if need_lev_buf < 32 { 32 } else { need_lev_buf }
+								new_lev := m.malloc_device_reclaim(u64(cap_d) * 4)!
+								m.d_lev_draft = unsafe { &i32(new_lev) }
+								m.lev_draft_cap = cap_d
+							}
+							if m.d_lev_acc == unsafe { nil } {
+								m.d_lev_acc = unsafe { &i32(m.malloc_device_reclaim(16)!) }
+							}
+							if batch.top_k > 0 || (batch.top_p > 0.0 && batch.top_p < 1.0) {
+								rc_tkp := cuda.top_k_p_filter_f32(m.act.logits, i32(vocab_size), i32(sample_rows), batch.temperature, i32(batch.top_k), batch.top_p, m.streams.compute)
+								if rc_tkp != 0 {
+									return error('top_k_p_filter_f32 failed: rc=${rc_tkp}')
+								}
+							}
+							mut acc_n := 0
+							mut lev_off := 0
+							for lev_off < d_len {
+								c_dlen := if d_len - lev_off < lev_step_cap {
+									d_len - lev_off
+								} else {
+									lev_step_cap
+								}
+								row_logits := unsafe { &f32(u64(m.act.logits) + u64(lev_off) * u64(vocab_size) * 4) }
+								draft_src := unsafe { voidptr(&batch.verify_draft_tokens[lev_off]) }
+								m.stage_aux_h2d_async(voidptr(m.d_lev_draft), draft_src, u64(c_dlen) * 4)!
+								step_seed := if lev_off == 0 {
+									eff_seed
+								} else {
+									eff_seed ^ u64(lev_off)
+								}
+								rc_lv := cuda.spec_leviathan_accept_f32(m.d_lev_acc, row_logits, m.d_lev_draft, i32(c_dlen), i32(vocab_size), batch.temperature, step_seed, m.streams.compute)
+								if rc_lv != 0 {
+									return error('spec_leviathan_accept_f32 failed: rc=${rc_lv}')
+								}
+								if m.lev_acc_pinned == unsafe { nil } {
+									m.lev_acc_pinned = cuda.malloc_host_pinned(16)!
+								}
+								acc_host_ptr := unsafe { &i32(m.lev_acc_pinned) }
+								unsafe {
+									*acc_host_ptr = 0
+								}
+								rc_lev_cp := cuda.memcpy_async(m.lev_acc_pinned, voidptr(m.d_lev_acc), 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
+								if rc_lev_cp != 0 {
+									return error('memcpy_async(leviathan_accept) failed: rc=${rc_lev_cp}')
+								}
+								rc_lev_sync := cuda.stream_synchronize(m.streams.compute)
+								if rc_lev_sync != 0 {
+									return error('stream_synchronize(leviathan_accept) failed: rc=${rc_lev_sync}')
+								}
+								m.mark_compute_stream_synced()
+								mut step_acc := int(unsafe { *acc_host_ptr })
+								if step_acc < 0 {
+									step_acc = 0
+								} else if step_acc > c_dlen {
+									step_acc = c_dlen
+								}
+								acc_n += step_acc
+								if step_acc < c_dlen {
+									break
+								}
+								lev_off += c_dlen
+							}
+							bonus_logits := unsafe { &f32(u64(m.act.logits) + u64(acc_n) * u64(vocab_size) * 4) }
+							bonus_seed := eff_seed ^ u64(0x9E3779B97F4A7C15)
+							rc_bs := cuda.sample_top_k_p(bonus_logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, 1, i32(vocab_size), 0, batch.temperature, 0, f32(1.0), f32(1.0), f32(0.0), f32(0.0), bonus_seed, m.streams.compute)
+							if rc_bs != 0 {
+								return error('sample_top_k_p(leviathan_bonus) failed: rc=${rc_bs}')
+							}
+							if !is_dense_arch && m.act.normed != unsafe { nil } && m.act.hidden != unsafe { nil } {
+								acc_normed := unsafe { voidptr(u64(m.act.normed) + u64(acc_n) * u64(hidden_dim) * 2) }
+								cuda.memcpy_async(m.act.hidden, acc_normed, u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
+							}
+							leviathan_used = true
+							leviathan_accepted = acc_n
 						} else {
-							f32(1.0)
-						}
-						rc_mp := cuda.min_p_filter_f32(m.act.logits, i32(vocab_size), i32(sample_rows), batch.min_p, inv_temp, m.streams.compute)
-						if rc_mp != 0 {
-							return error('min_p_filter_f32 failed: rc=${rc_mp}')
-						}
-					}
-					eff_seed := if batch.temperature <= 0.0 { u64(0) } else { batch.rng_seed }
-					want_leviathan := can_leviathan_shape && (!has_penalties || pen_applied)
-					if want_leviathan {
-						d_len := batch.verify_draft_tokens.len
-						lev_step_cap := 32
-						need_lev_buf := if d_len < lev_step_cap { d_len } else { lev_step_cap }
-						if m.d_lev_draft == unsafe { nil } || m.lev_draft_cap < need_lev_buf {
-							if m.d_lev_draft != unsafe { nil } {
-								cuda.stream_synchronize(m.streams.compute)
-								cuda.free_device(voidptr(m.d_lev_draft))
-								m.d_lev_draft = unsafe { nil }
-								m.lev_draft_cap = 0
-							}
-							cap_d := if need_lev_buf < 32 { 32 } else { need_lev_buf }
-							new_lev := m.malloc_device_reclaim(u64(cap_d) * 4)!
-							m.d_lev_draft = unsafe { &i32(new_lev) }
-							m.lev_draft_cap = cap_d
-						}
-						if m.d_lev_acc == unsafe { nil } {
-							m.d_lev_acc = unsafe { &i32(m.malloc_device_reclaim(16)!) }
-						}
-						if batch.top_k > 0 || (batch.top_p > 0.0 && batch.top_p < 1.0) {
-							rc_tkp := cuda.top_k_p_filter_f32(m.act.logits, i32(vocab_size), i32(sample_rows), batch.temperature, i32(batch.top_k), batch.top_p, m.streams.compute)
-							if rc_tkp != 0 {
-								return error('top_k_p_filter_f32 failed: rc=${rc_tkp}')
+							eff_rep := if pen_applied { f32(1.0) } else { batch.rep_penalty }
+							eff_freq := if pen_applied { f32(0.0) } else { batch.freq_penalty }
+							eff_pres := if pen_applied { f32(0.0) } else { batch.pres_penalty }
+							rc_samp := cuda.sample_top_k_p(m.act.logits, d_hist_ptr, d_hist_lens_ptr, m.act.d_out_tokens, m.act.d_out_logprob, i32(sample_rows), i32(vocab_size), hist_stride, batch.temperature, i32(batch.top_k), batch.top_p, eff_rep, eff_freq, eff_pres, eff_seed, m.streams.compute)
+							if rc_samp != 0 {
+								return error('sample_top_k_p failed: rc=${rc_samp}')
 							}
 						}
-						mut acc_n := 0
-						mut lev_off := 0
-						for lev_off < d_len {
-							c_dlen := if d_len - lev_off < lev_step_cap {
-								d_len - lev_off
-							} else {
-								lev_step_cap
-							}
-							row_logits := unsafe { &f32(u64(m.act.logits) + u64(lev_off) * u64(vocab_size) * 4) }
-							draft_src := unsafe { voidptr(&batch.verify_draft_tokens[lev_off]) }
-							m.stage_aux_h2d_async(voidptr(m.d_lev_draft), draft_src, u64(c_dlen) * 4)!
-							step_seed := if lev_off == 0 {
-								eff_seed
-							} else {
-								eff_seed ^ u64(lev_off)
-							}
-							rc_lv := cuda.spec_leviathan_accept_f32(m.d_lev_acc, row_logits, m.d_lev_draft, i32(c_dlen), i32(vocab_size), batch.temperature, step_seed, m.streams.compute)
-							if rc_lv != 0 {
-								return error('spec_leviathan_accept_f32 failed: rc=${rc_lv}')
-							}
-							if m.lev_acc_pinned == unsafe { nil } {
-								m.lev_acc_pinned = cuda.malloc_host_pinned(16)!
-							}
-							acc_host_ptr := unsafe { &i32(m.lev_acc_pinned) }
-							unsafe {
-								*acc_host_ptr = 0
-							}
-							rc_lev_cp := cuda.memcpy_async(m.lev_acc_pinned, voidptr(m.d_lev_acc), 4, cuda.cuda_memcpy_device_to_host, m.streams.compute)
-							if rc_lev_cp != 0 {
-								return error('memcpy_async(leviathan_accept) failed: rc=${rc_lev_cp}')
-							}
-							rc_lev_sync := cuda.stream_synchronize(m.streams.compute)
-							if rc_lev_sync != 0 {
-								return error('stream_synchronize(leviathan_accept) failed: rc=${rc_lev_sync}')
-							}
-							m.mark_compute_stream_synced()
-							mut step_acc := int(unsafe { *acc_host_ptr })
-							if step_acc < 0 {
-								step_acc = 0
-							} else if step_acc > c_dlen {
-								step_acc = c_dlen
-							}
-							acc_n += step_acc
-							if step_acc < c_dlen {
-								break
-							}
-							lev_off += c_dlen
-						}
-						bonus_logits := unsafe { &f32(u64(m.act.logits) + u64(acc_n) * u64(vocab_size) * 4) }
-						bonus_seed := eff_seed ^ u64(0x9E3779B97F4A7C15)
-						rc_bs := cuda.sample_top_k_p(bonus_logits, unsafe { nil }, unsafe { nil }, m.act.d_out_tokens, m.act.d_out_logprob, 1, i32(vocab_size), 0, batch.temperature, 0, f32(1.0), f32(1.0), f32(0.0), f32(0.0), bonus_seed, m.streams.compute)
-						if rc_bs != 0 {
-							return error('sample_top_k_p(leviathan_bonus) failed: rc=${rc_bs}')
-						}
-						if !is_dense_arch && m.act.normed != unsafe { nil } && m.act.hidden != unsafe { nil } {
-							acc_normed := unsafe { voidptr(u64(m.act.normed) + u64(acc_n) * u64(hidden_dim) * 2) }
-							cuda.memcpy_async(m.act.hidden, acc_normed, u64(hidden_dim) * 2, cuda.cuda_memcpy_device_to_device, m.streams.compute)
-						}
-						leviathan_used = true
-						leviathan_accepted = acc_n
 					} else {
-						eff_rep := if pen_applied { f32(1.0) } else { batch.rep_penalty }
-						eff_freq := if pen_applied { f32(0.0) } else { batch.freq_penalty }
-						eff_pres := if pen_applied { f32(0.0) } else { batch.pres_penalty }
-						rc_samp := cuda.sample_top_k_p(m.act.logits, d_hist_ptr, d_hist_lens_ptr, m.act.d_out_tokens, m.act.d_out_logprob, i32(sample_rows), i32(vocab_size), hist_stride, batch.temperature, i32(batch.top_k), batch.top_p, eff_rep, eff_freq, eff_pres, eff_seed, m.streams.compute)
-						if rc_samp != 0 {
-							return error('sample_top_k_p failed: rc=${rc_samp}')
-						}
+						eff_seed := if batch.temperature <= 0.0 { u64(0) } else { batch.rng_seed }
+						m.sample_prepared_logits_rows(batch, sample_rows, 0, sample_rows, vocab_size,
+							has_penalties, eff_seed, m.act.d_out_tokens, m.act.d_out_logprob, 'full')!
 					}
 				}
 			}
@@ -1214,18 +923,11 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 	}
 }
 
-fn (mut m Qwen4ExpModel) stage_and_apply_penalties(logits &f32, hist []u32, draft_toks []i32, is_verify_rows bool, n_rows int, vocab_size int, rep_pen f32, freq_pen f32, pres_pen f32) ! {
-	extra_draft := if is_verify_rows { draft_toks.len } else { 0 }
-	max_total := hist.len + extra_draft
-	if max_total <= 0 || n_rows <= 0 {
-		return
-	}
-	row_stride := if max_total > 4096 { 4096 } else { max_total }
-	need_hist_b := u64(n_rows) * u64(row_stride) * 4
-	need_lens_b := u64(n_rows) * 4
-	if m.d_history == unsafe { nil } || m.d_history_cap < need_hist_b {
+fn (mut m Qwen4ExpModel) ensure_penalty_bufs(need_hist_b u64, need_lens_b u64) ! {
+	if need_hist_b > 0 && (m.d_history == unsafe { nil } || m.d_history_cap < need_hist_b) {
 		if m.d_history != unsafe { nil } {
 			cuda.stream_synchronize(m.streams.compute)
+			m.graph_runner.invalidate_captured()
 			cuda.free_device(voidptr(m.d_history))
 			m.d_history = unsafe { nil }
 			m.d_history_cap = 0
@@ -1234,9 +936,10 @@ fn (mut m Qwen4ExpModel) stage_and_apply_penalties(logits &f32, hist []u32, draf
 		m.d_history = unsafe { &i32(m.malloc_device_reclaim(cap_h)!) }
 		m.d_history_cap = cap_h
 	}
-	if m.d_hist_lens == unsafe { nil } || m.d_hist_lens_cap < need_lens_b {
+	if need_lens_b > 0 && (m.d_hist_lens == unsafe { nil } || m.d_hist_lens_cap < need_lens_b) {
 		if m.d_hist_lens != unsafe { nil } {
 			cuda.stream_synchronize(m.streams.compute)
+			m.graph_runner.invalidate_captured()
 			cuda.free_device(voidptr(m.d_hist_lens))
 			m.d_hist_lens = unsafe { nil }
 			m.d_hist_lens_cap = 0
@@ -1245,29 +948,266 @@ fn (mut m Qwen4ExpModel) stage_and_apply_penalties(logits &f32, hist []u32, draf
 		m.d_hist_lens = unsafe { &i32(m.malloc_device_reclaim(cap_l)!) }
 		m.d_hist_lens_cap = cap_l
 	}
-	if m.host_hist_scratch.len < n_rows * row_stride {
-		m.host_hist_scratch = []i32{len: n_rows * row_stride}
+}
+
+fn (mut m Qwen4ExpModel) sample_prepared_logits_rows(batch ForwardBatch, sample_rows int, row_start int, c_rows int, vocab_size int, has_penalties bool, eff_seed u64, out_tokens &i32, out_logprob &f32, tag string) ! {
+	if batch.row_samplers.len == sample_rows && sample_rows > 1 {
+		rs_slice := batch.row_samplers[row_start..row_start + c_rows]
+		if c_rows > 1 && m.cfg.batch_homogeneous_sampler_enabled && row_samplers_are_homogeneous(rs_slice) {
+			rs0 := rs_slice[0]
+			b_has_pen := ((rs0.rep_penalty > 0.0 && rs0.rep_penalty != 1.0)
+				|| rs0.freq_penalty != 0.0 || rs0.pres_penalty != 0.0)
+				&& cuda.is_cuda_enabled()
+			if b_has_pen && m.act.logits != unsafe { nil } {
+				row_stride := pack_row_sampler_histories(rs_slice, false, mut m.host_hist_scratch, mut m.host_lens_scratch)
+				if row_stride > 0 {
+					need_h := u64(c_rows) * u64(row_stride) * 4
+					need_l := u64(c_rows) * 4
+					m.ensure_penalty_bufs(need_h, need_l)!
+					m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_h)!
+					m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_l)!
+					b_split_pen := (rs0.rep_penalty > 0.0 && rs0.rep_penalty != 1.0)
+						&& (rs0.freq_penalty != 0.0 || rs0.pres_penalty != 0.0)
+					if b_split_pen {
+						rc_p1 := cuda.apply_penalties_f32(m.act.logits, m.d_history, m.d_hist_lens, i32(c_rows), i32(vocab_size), i32(row_stride), rs0.rep_penalty, f32(0.0), f32(0.0), m.streams.compute)
+						if rc_p1 != 0 {
+							return error('apply_penalties_f32(${tag},batch_homog,rep) failed: rc=${rc_p1}')
+						}
+						gen_stride := pack_row_sampler_histories(rs_slice, true, mut m.host_hist_scratch, mut m.host_lens_scratch)
+						if gen_stride > 0 {
+							need_gh := u64(c_rows) * u64(gen_stride) * 4
+							m.ensure_penalty_bufs(need_gh, need_l)!
+							m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_gh)!
+							m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_l)!
+							rc_p2 := cuda.apply_penalties_f32(m.act.logits, m.d_history, m.d_hist_lens, i32(c_rows), i32(vocab_size), i32(gen_stride), f32(1.0), rs0.freq_penalty, rs0.pres_penalty, m.streams.compute)
+							if rc_p2 != 0 {
+								return error('apply_penalties_f32(${tag},batch_homog,gen) failed: rc=${rc_p2}')
+							}
+						}
+					} else {
+						rc_pen := cuda.apply_penalties_f32(m.act.logits, m.d_history, m.d_hist_lens, i32(c_rows), i32(vocab_size), i32(row_stride), rs0.rep_penalty, rs0.freq_penalty, rs0.pres_penalty, m.streams.compute)
+						if rc_pen != 0 {
+							return error('apply_penalties_f32(${tag},batch_homog) failed: rc=${rc_pen}')
+						}
+					}
+				}
+			}
+			if rs0.temperature > 0.0 && rs0.min_p > 0.0 && m.act.logits != unsafe { nil } {
+				inv_t := if rs0.temperature > 1e-6 {
+					f32(1.0) / rs0.temperature
+				} else {
+					f32(1.0)
+				}
+				rc_mp := cuda.min_p_filter_f32(m.act.logits, i32(vocab_size), i32(c_rows), rs0.min_p, inv_t, m.streams.compute)
+				if rc_mp != 0 {
+					return error('min_p_filter_f32(${tag},batch_homog) failed: rc=${rc_mp}')
+				}
+			}
+			b_seed := if rs0.temperature <= 0.0 { u64(0) } else { rs0.rng_seed }
+			rc_bs := cuda.sample_top_k_p(m.act.logits, unsafe { &i32(nil) }, unsafe { &i32(nil) }, out_tokens, out_logprob, i32(c_rows), i32(vocab_size), 0, rs0.temperature, i32(rs0.top_k), rs0.top_p, f32(1.0), f32(0.0), f32(0.0), b_seed, m.streams.compute)
+			if rc_bs != 0 {
+				return error('sample_top_k_p(${tag},batch_homog) failed: rc=${rc_bs}')
+			}
+		} else {
+			for sr := 0; sr < c_rows; sr++ {
+				rs := rs_slice[sr]
+				global_sr := row_start + sr
+				row_logits := unsafe { &f32(u64(m.act.logits) + u64(sr) * u64(vocab_size) * 4) }
+				row_out_tok := unsafe { &i32(u64(out_tokens) + u64(sr) * 4) }
+				row_out_lp := if out_logprob != unsafe { nil } {
+					unsafe { &f32(u64(out_logprob) + u64(sr) * 4) }
+				} else {
+					unsafe { &f32(nil) }
+				}
+				mut r_hist_ptr := unsafe { &i32(nil) }
+				mut r_lens_ptr := unsafe { &i32(nil) }
+				mut r_hist_stride := i32(0)
+				r_has_pen := ((rs.rep_penalty > 0.0 && rs.rep_penalty != 1.0)
+					|| rs.freq_penalty != 0.0 || rs.pres_penalty != 0.0)
+					&& rs.history_tokens.len > 0 && cuda.is_cuda_enabled()
+				if r_has_pen {
+					h_len := if rs.history_tokens.len > 4096 { 4096 } else { rs.history_tokens.len }
+					h_start := rs.history_tokens.len - h_len
+					r_hist_stride = i32(h_len)
+					need_h := u64(h_len) * 4
+					m.ensure_penalty_bufs(need_h, 4)!
+					if m.host_hist_scratch.len < h_len {
+						m.host_hist_scratch = []i32{len: h_len}
+					}
+					if m.host_lens_scratch.len < 1 {
+						m.host_lens_scratch = []i32{len: 1}
+					}
+					for hi := 0; hi < h_len; hi++ {
+						m.host_hist_scratch[hi] = i32(rs.history_tokens[h_start + hi])
+					}
+					m.host_lens_scratch[0] = i32(h_len)
+					m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_h)!
+					m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, 4)!
+					r_hist_ptr = m.d_history
+					r_lens_ptr = m.d_hist_lens
+				}
+				mut r_pen_applied := false
+				r_split_pen := r_has_pen && (rs.rep_penalty > 0.0 && rs.rep_penalty != 1.0)
+					&& (rs.freq_penalty != 0.0 || rs.pres_penalty != 0.0)
+				if r_split_pen && r_hist_ptr != unsafe { nil } {
+					rc_pen1 := cuda.apply_penalties_f32(row_logits, r_hist_ptr, r_lens_ptr, 1, i32(vocab_size), r_hist_stride, rs.rep_penalty, f32(0.0), f32(0.0), m.streams.compute)
+					if rc_pen1 != 0 {
+						return error('apply_penalties_f32(${tag},row=${global_sr},rep) failed: rc=${rc_pen1}')
+					}
+					if rs.gen_history_tokens.len > 0 {
+						m.stage_and_apply_penalties_offset(row_logits, rs.gen_history_tokens, []i32{}, false, 0, 1, vocab_size, f32(1.0), rs.freq_penalty, rs.pres_penalty)!
+					}
+					r_pen_applied = true
+				} else if r_has_pen && rs.temperature > 0.0 && rs.min_p > 0.0 && r_hist_ptr != unsafe { nil } {
+					rc_pen := cuda.apply_penalties_f32(row_logits, r_hist_ptr, r_lens_ptr, 1, i32(vocab_size), r_hist_stride, rs.rep_penalty, rs.freq_penalty, rs.pres_penalty, m.streams.compute)
+					if rc_pen != 0 {
+						return error('apply_penalties_f32(${tag},row=${global_sr}) failed: rc=${rc_pen}')
+					}
+					r_pen_applied = true
+				}
+				if rs.temperature > 0.0 && rs.min_p > 0.0 {
+					inv_t := if rs.temperature > 1e-6 {
+						f32(1.0) / rs.temperature
+					} else {
+						f32(1.0)
+					}
+					rc_mp := cuda.min_p_filter_f32(row_logits, i32(vocab_size), 1, rs.min_p, inv_t, m.streams.compute)
+					if rc_mp != 0 {
+						return error('min_p_filter_f32(${tag},row=${global_sr}) failed: rc=${rc_mp}')
+					}
+				}
+				r_seed := if rs.temperature <= 0.0 { u64(0) } else { rs.rng_seed }
+				eff_r_rep := if r_pen_applied { f32(1.0) } else { rs.rep_penalty }
+				eff_r_freq := if r_pen_applied { f32(0.0) } else { rs.freq_penalty }
+				eff_r_pres := if r_pen_applied { f32(0.0) } else { rs.pres_penalty }
+				rc_rs := cuda.sample_top_k_p(row_logits, r_hist_ptr, r_lens_ptr, row_out_tok, row_out_lp, 1, i32(vocab_size), r_hist_stride, rs.temperature, i32(rs.top_k), rs.top_p, eff_r_rep, eff_r_freq, eff_r_pres, r_seed, m.streams.compute)
+				if rc_rs != 0 {
+					return error('sample_top_k_p(${tag},row=${global_sr}) failed: rc=${rc_rs}')
+				}
+			}
+		}
+		return
 	}
-	if m.host_lens_scratch.len < n_rows {
-		m.host_lens_scratch = []i32{len: n_rows}
+	is_verify_rows := batch.verify_draft_tokens.len > 0 && sample_rows == batch.verify_draft_tokens.len + 1
+	mut d_hist_ptr := unsafe { &i32(nil) }
+	mut d_hist_lens_ptr := unsafe { &i32(nil) }
+	mut hist_stride := i32(0)
+	if has_penalties && cuda.is_cuda_enabled() {
+		row_stride := pack_history_with_draft_prefix(batch.history_tokens, batch.verify_draft_tokens,
+			is_verify_rows, row_start, c_rows, mut m.host_hist_scratch, mut m.host_lens_scratch)
+		if row_stride > 0 {
+			hist_stride = i32(row_stride)
+			need_hist_b := u64(c_rows) * u64(row_stride) * 4
+			need_lens_b := u64(c_rows) * 4
+			m.ensure_penalty_bufs(need_hist_b, need_lens_b)!
+			m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_hist_b)!
+			m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_lens_b)!
+			d_hist_ptr = m.d_history
+			d_hist_lens_ptr = m.d_hist_lens
+		}
 	}
-	for sr := 0; sr < n_rows; sr++ {
-		draft_cnt := if is_verify_rows { sr } else { 0 }
+	mut pen_applied := false
+	split_pen := has_penalties && (batch.rep_penalty > 0.0 && batch.rep_penalty != 1.0)
+		&& (batch.freq_penalty != 0.0 || batch.pres_penalty != 0.0)
+	if split_pen && d_hist_ptr != unsafe { nil } && m.act.logits != unsafe { nil } {
+		rc_pen1 := cuda.apply_penalties_f32(m.act.logits, d_hist_ptr, d_hist_lens_ptr, i32(c_rows), i32(vocab_size), hist_stride, batch.rep_penalty, f32(0.0), f32(0.0), m.streams.compute)
+		if rc_pen1 != 0 {
+			return error('apply_penalties_f32(${tag},rep) failed: rc=${rc_pen1}')
+		}
+		if batch.gen_history_tokens.len > 0 || is_verify_rows {
+			m.stage_and_apply_penalties_offset(m.act.logits, batch.gen_history_tokens, batch.verify_draft_tokens, is_verify_rows, row_start, c_rows, vocab_size, f32(1.0), batch.freq_penalty, batch.pres_penalty)!
+		}
+		pen_applied = true
+	} else if has_penalties && batch.temperature > 0.0 && batch.min_p > 0.0
+		&& d_hist_ptr != unsafe { nil } && m.act.logits != unsafe { nil } {
+		rc_pen := cuda.apply_penalties_f32(m.act.logits, d_hist_ptr, d_hist_lens_ptr, i32(c_rows), i32(vocab_size), hist_stride, batch.rep_penalty, batch.freq_penalty, batch.pres_penalty, m.streams.compute)
+		if rc_pen != 0 {
+			return error('apply_penalties_f32(${tag}) failed: rc=${rc_pen}')
+		}
+		pen_applied = true
+	}
+	if batch.temperature > 0.0 && batch.min_p > 0.0 && m.act.logits != unsafe { nil } {
+		inv_temp := if batch.temperature > 1e-6 {
+			f32(1.0) / batch.temperature
+		} else {
+			f32(1.0)
+		}
+		rc_mp := cuda.min_p_filter_f32(m.act.logits, i32(vocab_size), i32(c_rows), batch.min_p, inv_temp, m.streams.compute)
+		if rc_mp != 0 {
+			return error('min_p_filter_f32(${tag}) failed: rc=${rc_mp}')
+		}
+	}
+	eff_rep := if pen_applied { f32(1.0) } else { batch.rep_penalty }
+	eff_freq := if pen_applied { f32(0.0) } else { batch.freq_penalty }
+	eff_pres := if pen_applied { f32(0.0) } else { batch.pres_penalty }
+	rc_samp := cuda.sample_top_k_p(m.act.logits, d_hist_ptr, d_hist_lens_ptr, out_tokens, out_logprob, i32(c_rows), i32(vocab_size), hist_stride, batch.temperature, i32(batch.top_k), batch.top_p, eff_rep, eff_freq, eff_pres, eff_seed, m.streams.compute)
+	if rc_samp != 0 {
+		return error('sample_top_k_p(${tag}) failed: rc=${rc_samp}')
+	}
+}
+
+fn pack_history_with_draft_prefix(hist []u32, draft_toks []i32, is_verify_rows bool, row_start int, n_rows int, mut h_buf []i32, mut l_buf []i32) int {
+	if n_rows <= 0 {
+		return 0
+	}
+	mut max_len := 0
+	for i := 0; i < n_rows; i++ {
+		sr := row_start + i
+		draft_cnt := if is_verify_rows {
+			if sr < draft_toks.len { sr } else { draft_toks.len }
+		} else {
+			0
+		}
 		total_len := hist.len + draft_cnt
-		row_len := if total_len > row_stride { row_stride } else { total_len }
+		clamped := if total_len > 4096 { 4096 } else { total_len }
+		if clamped > max_len {
+			max_len = clamped
+		}
+	}
+	if max_len <= 0 {
+		return 0
+	}
+	need_h := n_rows * max_len
+	if h_buf.len < need_h {
+		h_buf = []i32{len: need_h}
+	}
+	if l_buf.len < n_rows {
+		l_buf = []i32{len: n_rows}
+	}
+	for i := 0; i < n_rows; i++ {
+		sr := row_start + i
+		draft_cnt := if is_verify_rows {
+			if sr < draft_toks.len { sr } else { draft_toks.len }
+		} else {
+			0
+		}
+		total_len := hist.len + draft_cnt
+		row_len := if total_len > max_len { max_len } else { total_len }
 		take_draft := if draft_cnt > row_len { row_len } else { draft_cnt }
 		take_hist := row_len - take_draft
 		h_start := hist.len - take_hist
-		row_off := sr * row_stride
+		buf_off := i * max_len
 		for hi := 0; hi < take_hist; hi++ {
-			m.host_hist_scratch[row_off + hi] = i32(hist[h_start + hi])
+			h_buf[buf_off + hi] = i32(hist[h_start + hi])
 		}
 		d_start := draft_cnt - take_draft
 		for di := 0; di < take_draft; di++ {
-			m.host_hist_scratch[row_off + take_hist + di] = draft_toks[d_start + di]
+			h_buf[buf_off + take_hist + di] = draft_toks[d_start + di]
 		}
-		m.host_lens_scratch[sr] = i32(row_len)
+		l_buf[i] = i32(row_len)
 	}
+	return max_len
+}
+
+fn (mut m Qwen4ExpModel) stage_and_apply_penalties_offset(logits &f32, hist []u32, draft_toks []i32, is_verify_rows bool, row_start int, n_rows int, vocab_size int, rep_pen f32, freq_pen f32, pres_pen f32) ! {
+	row_stride := pack_history_with_draft_prefix(hist, draft_toks, is_verify_rows, row_start,
+		n_rows, mut m.host_hist_scratch, mut m.host_lens_scratch)
+	if row_stride <= 0 || n_rows <= 0 {
+		return
+	}
+	need_hist_b := u64(n_rows) * u64(row_stride) * 4
+	need_lens_b := u64(n_rows) * 4
+	m.ensure_penalty_bufs(need_hist_b, need_lens_b)!
 	m.stage_aux_h2d_async(voidptr(m.d_history), m.host_hist_scratch.data, need_hist_b)!
 	m.stage_aux_h2d_async(voidptr(m.d_hist_lens), m.host_lens_scratch.data, need_lens_b)!
 	rc_pen := cuda.apply_penalties_f32(logits, m.d_history, m.d_hist_lens, i32(n_rows), i32(vocab_size), i32(row_stride), rep_pen, freq_pen, pres_pen, m.streams.compute)

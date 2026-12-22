@@ -51,6 +51,24 @@ run_self_test() {
 		pass "self-test overlap_check RED logprob sabotage arm detected NLL drift"
 	fi
 
+	# 5b. overlap_check RED sabotage arms (empty solo/conc logprobs must fail closed)
+	: > "${tmp}/empty.lp"
+	if compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/empty.lp" "${tmp}/conc.lp" "0.02" 2>/dev/null; then
+		fail "self-test overlap_check RED empty solo logprobs arm silently passed"
+	else
+		pass "self-test overlap_check RED empty solo logprobs arm rejected empty logprobs"
+	fi
+	if compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/solo.lp" "${tmp}/empty.lp" "0.02" 2>/dev/null; then
+		fail "self-test overlap_check RED empty conc logprobs arm silently passed"
+	else
+		pass "self-test overlap_check RED empty conc logprobs arm rejected empty logprobs"
+	fi
+	if compare_overlap_pair "${tmp}/solo.txt" "${tmp}/conc.txt" "${tmp}/empty.lp" "${tmp}/empty.lp" "0.02" 2>/dev/null; then
+		fail "self-test overlap_check RED both empty logprobs arm silently passed"
+	else
+		pass "self-test overlap_check RED both empty logprobs arm rejected empty logprobs"
+	fi
+
 	# 6. D12-06 mrig ABBA GREEN arm
 	printf 'A 100.0 60 64\nB 108.0 61 65\nB 107.5 62 66\nA 100.2 61 65\n' > "${tmp}/mrig_ok.txt"
 	if compare_mrig_abba "${tmp}/mrig_ok.txt" 72 8; then
@@ -466,6 +484,26 @@ run_self_test() {
 		fail "self-test Gate 11/12 hybrid_delta RED fault arm failed to reject faults=1"
 	else
 		pass "self-test Gate 11/12 hybrid_delta RED fault arm rejected es_faulted_jobs_total=1"
+	fi
+
+	# 50. Gate 11 DFlash delta oracle GREEN & RED arms (ignores stale lifetime es_draft_accept_rate)
+	printf 'es_draft_accepted_total 100\nes_draft_proposed_total 150\nes_draft_accept_rate 0.6667\nes_dflash_lm32k_active 0\nes_draft_proposed_by_source_total{source="ngram"} 0\nes_faulted_jobs_total 0\n' > "${tmp}/g11_df_before.prom"
+	printf 'es_draft_accepted_total 112\nes_draft_proposed_total 170\nes_draft_accept_rate 0.6588\nes_dflash_lm32k_active 0\nes_draft_proposed_by_source_total{source="ngram"} 0\nes_faulted_jobs_total 0\n' > "${tmp}/g11_df_after_ok.prom"
+	if check_dflash_health_delta_metrics "${tmp}/g11_df_before.prom" "${tmp}/g11_df_after_ok.prom" "0.40" >/dev/null; then
+		pass "self-test Gate 11 dflash_delta GREEN arm (delta 12/20 = 0.60 >= 0.40)"
+	else
+		fail "self-test Gate 11 dflash_delta GREEN arm unexpectedly failed"
+	fi
+	printf 'es_draft_accepted_total 101\nes_draft_proposed_total 170\nes_draft_accept_rate 0.5941\nes_dflash_lm32k_active 0\nes_draft_proposed_by_source_total{source="ngram"} 0\nes_faulted_jobs_total 0\n' > "${tmp}/g11_df_after_low.prom"
+	if check_dflash_health_delta_metrics "${tmp}/g11_df_before.prom" "${tmp}/g11_df_after_low.prom" "0.40" >/dev/null; then
+		fail "self-test Gate 11 dflash_delta RED arm failed to reject low delta (1/20=0.05) despite lifetime 0.59"
+	else
+		pass "self-test Gate 11 dflash_delta RED arm rejected low delta (1/20=0.05) despite lifetime 0.59"
+	fi
+	if check_dflash_health_delta_metrics "${tmp}/g11_df_before.prom" "${tmp}/g11_df_before.prom" "0.40" >/dev/null; then
+		fail "self-test Gate 11 dflash_delta RED zero-delta arm failed to reject 0/0"
+	else
+		pass "self-test Gate 11 dflash_delta RED zero-delta arm rejected 0/0"
 	fi
 
 	printf '=== e2e_verify.sh self-test summary: PASS=%d FAIL=%d ===\n' "$PASS_CNT" "$FAIL_CNT"

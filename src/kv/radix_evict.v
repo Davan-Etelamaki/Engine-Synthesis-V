@@ -311,6 +311,86 @@ pub fn (mut rt RadixTree) drop_offloaded_node(node_idx int) {
 	rt.nodes[node_idx].disk_persisted = false
 	rt.nodes[node_idx].vram_child_count = 0
 	rt.free_nodes << node_idx
+	rt.prune_empty_interior_ancestors(parent_idx)
+}
+
+fn (mut rt RadixTree) prune_empty_interior_ancestors(start_idx int) {
+	mut cur := start_idx
+	for cur > 0 && cur < rt.nodes.len {
+		if !rt.nodes[cur].alive || rt.nodes[cur].page_id >= 0
+			|| rt.nodes[cur].offloaded_phash != 0 || rt.nodes[cur].children.len > 0
+			|| rt.nodes[cur].ref_count > 0 || rt.nodes[cur].gdn_checkpoint_id >= 0
+			|| rt.nodes[cur].disk_persisted || rt.nodes[cur].compacted_page_ids.len > 0 {
+			break
+		}
+		p := rt.nodes[cur].parent
+		ch := rt.nodes[cur].block_hash
+		if p >= 0 && p < rt.nodes.len {
+			rt.nodes[p].children.delete(ch)
+		}
+		rt.nodes[cur].alive = false
+		rt.nodes[cur].chained_hash = 0
+		rt.nodes[cur].tokens = []u32{}
+		rt.nodes[cur].keys_u64 = []u64{}
+		rt.nodes[cur].photon_coarse_len = 0
+		rt.nodes[cur].access_count = 0
+		rt.nodes[cur].reuse_hits = 0
+		rt.nodes[cur].vram_child_count = 0
+		rt.free_nodes << cur
+		cur = p
+	}
+}
+
+fn (mut rt RadixTree) evict_node_vram_with_checkpoints(node_idx int, mut evicted []int, mut evicted_ckpts []int) {
+	if node_idx <= 0 || node_idx >= rt.nodes.len {
+		return
+	}
+	n_nodes := rt.nodes.len
+	pid := rt.nodes[node_idx].page_id
+	ckpt_id := rt.nodes[node_idx].gdn_checkpoint_id
+	parent_idx := rt.nodes[node_idx].parent
+	h := rt.nodes[node_idx].block_hash
+	has_offloaded_children := rt.nodes[node_idx].children.len > 0
+	compacted_ev := rt.nodes[node_idx].compacted_page_ids.clone()
+	rt.nodes[node_idx].page_id = -1
+	rt.nodes[node_idx].compacted_page_ids = []int{}
+	rt.nodes[node_idx].compacted_offloaded_phashes = []u64{}
+	rt.nodes[node_idx].gdn_checkpoint_id = -1
+	rt.nodes[node_idx].photon_coarse_len = 0
+	rt.on_node_vram_removed(node_idx)
+	if !has_offloaded_children {
+		if parent_idx >= 0 && parent_idx < n_nodes {
+			rt.nodes[parent_idx].children.delete(h)
+		}
+		rt.nodes[node_idx].alive = false
+		rt.nodes[node_idx].chained_hash = 0
+		rt.nodes[node_idx].offloaded_phash = 0
+		rt.nodes[node_idx].tokens = []u32{}
+		rt.nodes[node_idx].keys_u64 = []u64{}
+		rt.nodes[node_idx].access_count = 0
+		rt.nodes[node_idx].reuse_hits = 0
+		rt.nodes[node_idx].disk_persisted = false
+		rt.nodes[node_idx].vram_child_count = 0
+		rt.free_nodes << node_idx
+		rt.prune_empty_interior_ancestors(parent_idx)
+	}
+	for cpid in compacted_ev {
+		if cpid >= 0 {
+			evicted << cpid
+			if rt.total_pages > 0 {
+				rt.total_pages--
+			}
+		}
+	}
+	if pid >= 0 {
+		evicted << pid
+		if rt.total_pages > 0 {
+			rt.total_pages--
+		}
+	}
+	if ckpt_id >= 0 {
+		evicted_ckpts << ckpt_id
+	}
 }
 
 pub fn (mut rt RadixTree) evict_lru(need_pages int) []int {
@@ -342,50 +422,7 @@ pub fn (mut rt RadixTree) evict_lru_with_checkpoints(need_pages int) ([]int, []i
 			skipped_pinned << best_idx
 			continue
 		}
-		pid := rt.nodes[best_idx].page_id
-		ckpt_id := rt.nodes[best_idx].gdn_checkpoint_id
-		parent_idx := rt.nodes[best_idx].parent
-		h := rt.nodes[best_idx].block_hash
-		has_offloaded_children := rt.nodes[best_idx].children.len > 0
-		compacted_ev := rt.nodes[best_idx].compacted_page_ids.clone()
-		rt.nodes[best_idx].page_id = -1
-		rt.nodes[best_idx].compacted_page_ids = []int{}
-		rt.nodes[best_idx].compacted_offloaded_phashes = []u64{}
-		rt.nodes[best_idx].gdn_checkpoint_id = -1
-		rt.nodes[best_idx].photon_coarse_len = 0
-		rt.on_node_vram_removed(best_idx)
-		if !has_offloaded_children {
-			if parent_idx >= 0 && parent_idx < n_nodes {
-				rt.nodes[parent_idx].children.delete(h)
-			}
-			rt.nodes[best_idx].alive = false
-			rt.nodes[best_idx].chained_hash = 0
-			rt.nodes[best_idx].offloaded_phash = 0
-			rt.nodes[best_idx].tokens = []u32{}
-			rt.nodes[best_idx].keys_u64 = []u64{}
-			rt.nodes[best_idx].access_count = 0
-			rt.nodes[best_idx].reuse_hits = 0
-			rt.nodes[best_idx].disk_persisted = false
-			rt.nodes[best_idx].vram_child_count = 0
-			rt.free_nodes << best_idx
-		}
-		for cpid in compacted_ev {
-			if cpid >= 0 {
-				evicted << cpid
-				if rt.total_pages > 0 {
-					rt.total_pages--
-				}
-			}
-		}
-		if pid >= 0 {
-			evicted << pid
-			if rt.total_pages > 0 {
-				rt.total_pages--
-			}
-		}
-		if ckpt_id >= 0 {
-			evicted_ckpts << ckpt_id
-		}
+		rt.evict_node_vram_with_checkpoints(best_idx, mut evicted, mut evicted_ckpts)
 	}
 	for sidx in skipped_pinned {
 		rt.lru_heap_upsert(sidx)

@@ -43,17 +43,33 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 		|| m.kv_bufs.k_nvfp4 == unsafe { nil } || m.kv_bufs.d_block_table == unsafe { nil } {
 		return
 	}
-	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-	num_q_heads := if m.manifest.cfg.num_attention_heads > 0 { m.manifest.cfg.num_attention_heads } else { 16 }
-	num_kv_heads := if m.manifest.cfg.num_key_value_heads > 0 { m.manifest.cfg.num_key_value_heads } else { 4 }
-	head_dim := if m.manifest.cfg.head_dim > 0 { m.manifest.cfg.head_dim } else { 128 }
+	if m.manifest.cfg.hidden_size <= 0 || m.manifest.cfg.num_attention_heads <= 0
+		|| m.manifest.cfg.num_key_value_heads <= 0 || m.manifest.cfg.head_dim <= 0
+		|| m.manifest.cfg.vocab_size <= 0 || m.manifest.cfg.rms_norm_eps <= 0
+		|| m.manifest.cfg.rope_theta <= 1.0 || m.manifest.cfg.hc_count <= 0
+		|| m.manifest.cfg.hc_lowrank <= 0 {
+		return error('mtp kv_populate: invalid model config dims (hidden=${m.manifest.cfg.hidden_size}, q_heads=${m.manifest.cfg.num_attention_heads}, kv_heads=${m.manifest.cfg.num_key_value_heads}, head_dim=${m.manifest.cfg.head_dim}, vocab=${m.manifest.cfg.vocab_size}, eps=${m.manifest.cfg.rms_norm_eps}, theta=${m.manifest.cfg.rope_theta}, hc_count=${m.manifest.cfg.hc_count}, hc_lowrank=${m.manifest.cfg.hc_lowrank})')
+	}
+	hidden_dim := m.manifest.cfg.hidden_size
+	num_q_heads := m.manifest.cfg.num_attention_heads
+	num_kv_heads := m.manifest.cfg.num_key_value_heads
+	head_dim := m.manifest.cfg.head_dim
+	if m.manifest.cfg.rotary_dim < 0 || m.manifest.cfg.rotary_dim > head_dim {
+		return error('mtp kv_populate: invalid rotary_dim=${m.manifest.cfg.rotary_dim} (head_dim=${head_dim})')
+	}
 	rotary_dim := if m.manifest.cfg.rotary_dim > 0 { m.manifest.cfg.rotary_dim } else { head_dim }
-	vocab_size := if m.manifest.cfg.vocab_size > 0 { m.manifest.cfg.vocab_size } else { 248320 }
-	eps := if m.manifest.cfg.rms_norm_eps > 0 { m.manifest.cfg.rms_norm_eps } else { f32(1e-6) }
-	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 { m.manifest.cfg.original_max_position_embeddings } else if m.manifest.cfg.max_position_embeddings > 0 { m.manifest.cfg.max_position_embeddings } else { 32768 }
-	theta := if m.manifest.cfg.rope_theta > 1.0 { m.manifest.cfg.rope_theta } else { f32(10000000.0) }
-	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
-	hc_lowrank := if m.manifest.cfg.hc_lowrank > 0 { m.manifest.cfg.hc_lowrank } else { 320 }
+	vocab_size := m.manifest.cfg.vocab_size
+	eps := m.manifest.cfg.rms_norm_eps
+	orig_max := if m.manifest.cfg.original_max_position_embeddings > 0 {
+		m.manifest.cfg.original_max_position_embeddings
+	} else if m.manifest.cfg.max_position_embeddings > 0 {
+		m.manifest.cfg.max_position_embeddings
+	} else {
+		return error('mtp kv_populate: missing original_max_position_embeddings and max_position_embeddings')
+	}
+	theta := m.manifest.cfg.rope_theta
+	hc_mult := m.manifest.cfg.hc_count
+	hc_lowrank := m.manifest.cfg.hc_lowrank
 	kv_dim := num_kv_heads * head_dim
 	row_bytes := u64(hc_mult) * u64(hidden_dim) * 4
 	grouped_pfh := m.mtp_head.pre_fc_norm_hidden_len > 0 && m.mtp_head.pre_fc_norm_hidden_len == hc_mult * hidden_dim
@@ -73,7 +89,10 @@ fn (mut m Qwen4ExpModel) run_mtp_kv_populate(slot int, token_ids []u32, position
 		&& m.kv_bufs.page_fp16_slot != unsafe { nil } {
 		l_sk = unsafe { voidptr(u64(m.kv_bufs.sealkv_fp16) + u64(safe_kv_idx) * m.kv_bufs.layer_sk_stride) }
 	}
-	ps := if m.cfg.page_size > 0 { m.cfg.page_size } else { 256 }
+	if m.cfg.page_size <= 0 {
+		return error('mtp kv_populate: invalid page_size=${m.cfg.page_size}')
+	}
+	ps := m.cfg.page_size
 
 	lw := m.mtp_head.layer0
 	streams_cap_rows := if row_bytes > 0 { int((u64(4) * 1024 * 1024) / row_bytes) } else { 64 }
@@ -343,8 +362,11 @@ pub fn (mut m Qwen4ExpModel) prefill_mtp_kv(slot int, token_ids []u32, positions
 		m.set_mtp_kv_len(slot, start_pos + token_ids.len)
 		return
 	}
-	hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-	hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
+	if m.manifest.cfg.hidden_size <= 0 || m.manifest.cfg.hc_count <= 0 {
+		return error('prefill_mtp_kv: invalid model config dims (hidden=${m.manifest.cfg.hidden_size}, hc_count=${m.manifest.cfg.hc_count})')
+	}
+	hidden_dim := m.manifest.cfg.hidden_size
+	hc_mult := m.manifest.cfg.hc_count
 	row_bytes := u64(hc_mult) * u64(hidden_dim) * 4
 	eff_toks := if m.act.last_prefill_rows > 0 && m.act.last_prefill_rows < token_ids.len {
 		token_ids[token_ids.len - m.act.last_prefill_rows..]
@@ -422,8 +444,11 @@ pub fn (mut m Qwen4ExpModel) resync_mtp_kv(slot int, accepted int, accepted_toks
 			}
 		}
 		if accepted_toks.len > 0 {
-			hidden_dim := if m.manifest.cfg.hidden_size > 0 { m.manifest.cfg.hidden_size } else { 2048 }
-			hc_mult := if m.manifest.cfg.hc_count > 0 { m.manifest.cfg.hc_count } else { 4 }
+			if m.manifest.cfg.hidden_size <= 0 || m.manifest.cfg.hc_count <= 0 {
+				return error('resync_mtp_kv: invalid model config dims (hidden=${m.manifest.cfg.hidden_size}, hc_count=${m.manifest.cfg.hc_count})')
+			}
+			hidden_dim := m.manifest.cfg.hidden_size
+			hc_mult := m.manifest.cfg.hc_count
 			row_bytes := u64(hc_mult) * u64(hidden_dim) * 4
 			for m.mtp_head.prev_trunk_streams.len <= slot {
 				m.mtp_head.prev_trunk_streams << voidptr(unsafe { nil })
