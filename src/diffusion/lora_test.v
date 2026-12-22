@@ -3,6 +3,7 @@
 // Invariants: malformed headers and non-finite tags are rejected safely without mutating base outputs.
 module diffusion
 
+import cuda
 import encoding.binary
 import math
 import os
@@ -590,4 +591,158 @@ fn test_resolve_lora_block_gain_and_validation() {
 	if _ := req.validate(.sdxl) {
 		assert false, 'expected NaN block_weights rejection'
 	}
+}
+
+fn test_lycoris_overlay_restore_and_lora_accum_cleanup() {
+	stream := cuda.Stream(unsafe { nil })
+
+	// 1. Empty state is a clean no-op across all three cleanup helpers.
+	mut w := GpuModelWeights{
+		dense_tensors: map[string]GpuTensorBuf{}
+		bf16_cache:    map[string]GpuTensorBuf{}
+	}
+	restore_and_free_lycoris_overlays(mut w, [], stream)
+	assert w.dense_tensors.len == 0
+	assert w.bf16_cache.len == 0
+	free_live_gpu_lora_temps([], stream)
+	mut empty_acc := LiveLoraAccum{}
+	cleanup_live_lora_accum(mut w, mut empty_acc, stream)
+	assert w.dense_tensors.len == 0
+	assert w.bf16_cache.len == 0
+
+	// 2. Restore original dense_tensors and bf16_cache pointers (cached, uncached,
+	//    and stacked overlays on the same key) and verify idempotency across 2 calls.
+	orig_a := GpuTensorBuf{
+		name:    'layer_a'
+		dev_ptr: voidptr(u64(0x1001))
+		bytes:   32
+		dtype:   'F32'
+		shape:   [i64(2), 4]
+	}
+	orig_a_cache := GpuTensorBuf{
+		name:    'layer_a_bf16'
+		dev_ptr: voidptr(u64(0x1002))
+		bytes:   16
+		dtype:   'BF16'
+		shape:   [i64(2), 4]
+	}
+	mid_a := GpuTensorBuf{
+		name:    'layer_a_mid'
+		dev_ptr: voidptr(u64(0x1003))
+		bytes:   16
+		dtype:   'BF16'
+		shape:   [i64(2), 4]
+	}
+	orig_b := GpuTensorBuf{
+		name:    'layer_b'
+		dev_ptr: voidptr(u64(0x1004))
+		bytes:   64
+		dtype:   'BF16'
+		shape:   [i64(4), 8]
+	}
+	// Simulate mutated live state before restore (overlay active on both keys,
+	// stale bf16_cache entry on layer_b which originally had no cache entry).
+	w.dense_tensors['k_a'] = GpuTensorBuf{
+		name:    'layer_a_merged_2'
+		dev_ptr: voidptr(u64(0x1099))
+		bytes:   16
+		dtype:   'BF16'
+		shape:   [i64(2), 4]
+	}
+	w.dense_tensors['k_b'] = GpuTensorBuf{
+		name:    'layer_b_merged'
+		dev_ptr: voidptr(u64(0x1098))
+		bytes:   64
+		dtype:   'BF16'
+		shape:   [i64(4), 8]
+	}
+	w.bf16_cache['k_b'] = GpuTensorBuf{
+		name:    'layer_b_stale_cache'
+		dev_ptr: voidptr(u64(0x1097))
+		bytes:   64
+		dtype:   'BF16'
+		shape:   [i64(4), 8]
+	}
+	overlays := [
+		LycorisGpuOverlay{
+			key:             'k_a'
+			has_orig_cache:  true
+			orig_cache_buf:  orig_a_cache
+			orig_dense_buf:  orig_a
+			merged_dev_ptr:  unsafe { nil }
+			merged_bytes:    16
+			is_first_on_key: true
+		},
+		LycorisGpuOverlay{
+			key:             'k_a'
+			has_orig_cache:  false
+			orig_dense_buf:  mid_a
+			merged_dev_ptr:  unsafe { nil }
+			merged_bytes:    16
+			is_first_on_key: false
+		},
+		LycorisGpuOverlay{
+			key:             'k_b'
+			has_orig_cache:  false
+			orig_dense_buf:  orig_b
+			merged_dev_ptr:  unsafe { nil }
+			merged_bytes:    64
+			is_first_on_key: true
+		},
+	]
+	for _ in 0 .. 2 {
+		restore_and_free_lycoris_overlays(mut w, overlays, stream)
+		got_a := w.dense_tensors['k_a'] or { panic('missing k_a after restore') }
+		assert u64(got_a.dev_ptr) == u64(orig_a.dev_ptr)
+		assert got_a.dtype == 'F32'
+		assert got_a.bytes == 32
+		got_a_cache := w.bf16_cache['k_a'] or { panic('missing k_a bf16_cache after restore') }
+		assert u64(got_a_cache.dev_ptr) == u64(orig_a_cache.dev_ptr)
+		got_b := w.dense_tensors['k_b'] or { panic('missing k_b after restore') }
+		assert u64(got_b.dev_ptr) == u64(orig_b.dev_ptr)
+		assert 'k_b' !in w.bf16_cache
+	}
+
+	// 3. Partial and populated LiveLoraAccum cleanup, plus deduplicated tmp_rank free.
+	mut shared_tmp := &f32(unsafe { nil })
+	$if !cuda ? {
+		shared_tmp = unsafe { &f32(voidptr(u64(0x2000))) }
+	}
+	mut flat_only := LiveLoraAccum{
+		flat: [
+			GpuLoraAdapter{
+				tmp_rank: unsafe { nil }
+			},
+			GpuLoraAdapter{
+				tmp_rank:       shared_tmp
+				tmp_rank_bytes: 16
+			},
+			GpuLoraAdapter{
+				tmp_rank:       shared_tmp
+				tmp_rank_bytes: 16
+			},
+		]
+	}
+	free_live_gpu_lora_temps(flat_only.flat, stream)
+	cleanup_live_lora_accum(mut w, mut flat_only, stream)
+
+	// Re-mutate k_b and verify populated cleanup_live_lora_accum restores it alongside flat temps.
+	w.dense_tensors['k_b'] = GpuTensorBuf{
+		name:    'layer_b_overlaid_again'
+		dev_ptr: voidptr(u64(0x10aa))
+		bytes:   64
+		dtype:   'BF16'
+		shape:   [i64(4), 8]
+	}
+	mut pop_acc := LiveLoraAccum{
+		flat:     flat_only.flat
+		overlays: overlays
+	}
+	cleanup_live_lora_accum(mut w, mut pop_acc, stream)
+	got_b2 := w.dense_tensors['k_b'] or { panic('missing k_b after populated cleanup') }
+	assert u64(got_b2.dev_ptr) == u64(orig_b.dev_ptr)
+
+	// 4. Nil backbone pointer is safely ignored by cleanup_live_lora_accum.
+	mut nil_bb := unsafe { &GpuModelWeights(nil) }
+	cleanup_live_lora_accum(mut nil_bb, mut pop_acc, stream)
 }

@@ -219,3 +219,45 @@ fn test_agent_sse_error_and_tool_result_field_parity() {
 		assert handle_tr.contains(js_field), 'imgStudioAgentHandleToolResult missing handler for ${js_field}'
 	}
 }
+
+fn test_run_layer_ops_queue_guards_in_admin_js() {
+	admin_js := co_read_repo_file('web/admin.js')
+	handler := co_extract_top_level_fn(admin_js, 'function imgStudioAgentHandleUiAction(ev)')
+	branch_idx := handler.index("else if (action === 'run_layer_ops')") or {
+		assert false, 'missing run_layer_ops branch in imgStudioAgentHandleUiAction'
+		return
+	}
+	branch := handler[branch_idx..]
+	next_idx := branch.index("else if (action === 'save_skill')") or {
+		assert false, 'missing save_skill branch boundary after run_layer_ops'
+		return
+	}
+	body := branch[..next_idx]
+	cap_sess := body.index('const reqSessionId = imgStudioAgentState.sessionId;') or { -1 }
+	cap_seq := body.index('const reqSeq = imgStudioAgentState.runSeq;') or { -1 }
+	prev_q := body.index('window._imgStudioAgentApplyQueue') or { -1 }
+	then_idx := body.index('prevQueue.then(() => {') or { -1 }
+	guard_idx := body.index('if (imgStudioAgentState.sessionId !== reqSessionId || imgStudioAgentState.runSeq !== reqSeq)') or {
+		-1
+	}
+	exec_idx := body.index('return imgStudioExecuteEditorOps(opsArr, { fromAgent: true });') or {
+		-1
+	}
+	catch_idx := body.index('}).catch((err) => {') or { -1 }
+	err_guard_idx := body.index('if (imgStudioAgentState.sessionId === reqSessionId && imgStudioAgentState.runSeq === reqSeq)') or {
+		-1
+	}
+	status_idx := body.index("imgStudioAgentSetStatus('Layer op failed: ' + msg, true);") or {
+		-1
+	}
+	assign_q := body.index('window._imgStudioAgentApplyQueue = queuedOps;') or { -1 }
+
+	assert cap_sess >= 0 && cap_seq >= 0, 'run_layer_ops must capture sessionId and runSeq before queueing'
+	assert prev_q >= 0 && then_idx > prev_q, 'run_layer_ops must chain onto window._imgStudioAgentApplyQueue'
+	assert cap_sess < then_idx && cap_seq < then_idx, 'sessionId and runSeq must be captured before prevQueue.then'
+	assert guard_idx > then_idx && exec_idx > guard_idx, 'stale sessionId/runSeq guard must precede imgStudioExecuteEditorOps'
+	assert catch_idx > exec_idx, 'run_layer_ops queue must attach .catch to prevent promise poisoning'
+	assert err_guard_idx > catch_idx && status_idx > err_guard_idx, 'failure status must be gated on matching sessionId/runSeq'
+	assert body[catch_idx..assign_q].contains('return false;'), '.catch must return false to resolve queuedOps cleanly'
+	assert assign_q > catch_idx, 'window._imgStudioAgentApplyQueue must be updated to the caught queuedOps promise'
+}
