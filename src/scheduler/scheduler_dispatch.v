@@ -874,37 +874,41 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 			return false
 		}
 	}
-	mut milestone_ok := true
 	if rest_fn := s.on_restore_milestone {
-		milestone_ok = false
-		if j.gdn_slot >= 0 && m.gdn_checkpoint_id >= 0 {
-			if slab := s.gdn_milestones.get_slot_pinned(m.gdn_checkpoint_id) {
-				defer {
-					s.gdn_milestones.unpin_slot(m.gdn_checkpoint_id)
-				}
-				if slab.seq_len == skip_toks {
-					rest_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
-						slab.photon_coarse_len) or {
-						eprintln('[scheduler] WARN: waiter milestone restore failed job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks}: ${err.msg()}')
-						return false
-					}
-					if rest_pg_fn := s.on_restore_prefix_pages {
-						rest_pg_fn(j.gdn_slot, prefix_pids, ps) or {
-							eprintln('[scheduler] WARN: waiter prefix page restore failed job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks} pages=${prefix_pids.len}: ${err.msg()}')
-							return false
-						}
-					}
-					milestone_ok = true
-				}
+		if j.gdn_slot < 0 || m.gdn_checkpoint_id < 0 {
+			return false
+		}
+		slab := s.gdn_milestones.get_slot_pinned(m.gdn_checkpoint_id) or { return false }
+		defer {
+			s.gdn_milestones.unpin_slot(m.gdn_checkpoint_id)
+		}
+		if slab.seq_len != skip_toks {
+			return false
+		}
+		// Attach prefix pages before mutating GDN/page slot state; on any restore
+		// failure, roll back the page-table attachment so no partial state leaks.
+		s.pt.attach_prefix_pages(j.id, prefix_pids, skip_toks) or {
+			eprintln('[scheduler] WARN: attach_prefix_pages failed job=${j.id} skip_toks=${skip_toks} ctx=waiter_prefix: ${err.msg()}')
+			return false
+		}
+		rest_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
+			slab.photon_coarse_len) or {
+			s.pt.free_sequence(j.id)
+			eprintln('[scheduler] ERROR: waiter milestone restore failed; rolled back prefix pages job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks}: ${err.msg()}')
+			return false
+		}
+		if rest_pg_fn := s.on_restore_prefix_pages {
+			rest_pg_fn(j.gdn_slot, prefix_pids, ps) or {
+				s.pt.free_sequence(j.id)
+				eprintln('[scheduler] ERROR: waiter prefix page restore failed; rolled back prefix pages job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks} pages=${prefix_pids.len}: ${err.msg()}')
+				return false
 			}
 		}
-	}
-	if !milestone_ok {
-		return false
-	}
-	s.pt.attach_prefix_pages(j.id, prefix_pids, skip_toks) or {
-		eprintln('[scheduler] WARN: attach_prefix_pages failed job=${j.id} skip_toks=${skip_toks} ctx=waiter_prefix: ${err.msg()}')
-		return false
+	} else {
+		s.pt.attach_prefix_pages(j.id, prefix_pids, skip_toks) or {
+			eprintln('[scheduler] WARN: attach_prefix_pages failed job=${j.id} skip_toks=${skip_toks} ctx=waiter_prefix: ${err.msg()}')
+			return false
+		}
 	}
 	mut wj := &s.jobs[job_idx]
 	wj.page_ids = prefix_pids.clone()

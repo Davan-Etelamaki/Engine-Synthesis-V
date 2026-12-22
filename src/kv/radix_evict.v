@@ -1,5 +1,7 @@
 module kv
 
+import math
+
 struct EvictHeapEntry {
 	node_idx int
 	worth    u64
@@ -771,12 +773,18 @@ pub fn (mut rt RadixTree) compact_interior_checkpoints() InteriorCompactionResul
 }
 
 // ---- D7-13: Deterministic Greedy ResponseCache (O(1) lookup for identical (prompt, params)) ----
+// Note: Callers must pass all output-affecting fields including grammar_hash and penalties.
+// Not auto-populated by Scheduler until grammar_hash is carried on SubmitReq/Job.
 
 pub struct GreedyResponseParams {
 pub:
 	temperature     f32
 	top_p           f32 = 1.0
 	top_k           int
+	min_p           f32
+	rep_penalty     f32 = 1.0
+	freq_penalty    f32
+	pres_penalty    f32
 	max_tokens      int
 	seed            i64
 	grammar_hash    u64
@@ -784,6 +792,14 @@ pub:
 	stop_words_hash u64
 	enable_thinking bool = true
 	loop_passes     int  = 1
+}
+
+@[inline]
+fn f32_hash_bits(v f32) u64 {
+	if v == 0.0 {
+		return u64(0)
+	}
+	return u64(math.f32_bits(v))
 }
 
 pub struct ResponseCacheEntry {
@@ -827,6 +843,10 @@ pub fn response_cache_key(prompt_tokens []u32, params GreedyResponseParams) (u64
 	passes := if params.loop_passes > 0 { u64(params.loop_passes) } else { u64(1) }
 	h0 = splitmix64(h0 ^ u64(params.max_tokens) ^ (u64(params.top_k) << 32) ^ (think_bit << 63))
 	h1 = splitmix64(h1 ^ u64(params.seed) ^ params.stop_words_hash ^ (passes * 0xbf58476d1ce4e5b9))
+	// Include all sampling and penalty parameters that can alter greedy output selection.
+	h0 = splitmix64(h0 ^ f32_hash_bits(params.top_p) ^ (f32_hash_bits(params.min_p) << 32))
+	h1 = splitmix64(h1 ^ f32_hash_bits(params.rep_penalty) ^ (f32_hash_bits(params.freq_penalty) << 32))
+	h0 = splitmix64(h0 ^ f32_hash_bits(params.pres_penalty) ^ 0x94d049bb133111eb)
 	for tok in prompt_tokens {
 		h0 = splitmix64(h0 ^ u64(tok) ^ 0x517cc1b727220a95)
 		h1 = splitmix64(h1 ^ (u64(tok) * 0xbf58476d1ce4e5b9) ^ h0)

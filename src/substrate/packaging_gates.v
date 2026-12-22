@@ -89,20 +89,42 @@ pub:
 	signature_hex   string
 }
 
+fn parse_semver_component(s string) !u64 {
+	if s.len == 0 {
+		return error('empty semver component')
+	}
+	mut val := u64(0)
+	max_val := ~u64(0)
+	max_div10 := max_val / u64(10)
+	max_mod10 := max_val % u64(10)
+	for b in s.bytes() {
+		if b < `0` || b > `9` {
+			return error('non-numeric semver component: ${s}')
+		}
+		digit := u64(b - `0`)
+		if val > max_div10 || (val == max_div10 && digit > max_mod10) {
+			return error('semver component overflow: ${s}')
+		}
+		val = val * u64(10) + digit
+	}
+	return val
+}
+
 pub fn compare_semver(a string, b string) !int {
 	pa := a.trim_space().split('.')
 	pb := b.trim_space().split('.')
 	if pa.len != 3 || pb.len != 3 {
 		return error('invalid semver: ${a} vs ${b}')
 	}
+	mut va := [3]u64{}
+	mut vb := [3]u64{}
 	for i := 0; i < 3; i++ {
-		va := pa[i].int()
-		vb := pb[i].int()
-		if va < 0 || vb < 0 {
-			return error('negative semver component')
-		}
-		if va != vb {
-			return if va > vb { 1 } else { -1 }
+		va[i] = parse_semver_component(pa[i])!
+		vb[i] = parse_semver_component(pb[i])!
+	}
+	for i := 0; i < 3; i++ {
+		if va[i] != vb[i] {
+			return if va[i] > vb[i] { 1 } else { -1 }
 		}
 	}
 	return 0

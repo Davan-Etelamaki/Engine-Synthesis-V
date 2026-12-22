@@ -336,7 +336,7 @@ es_status_t gr_launch_int8_prefill_or_fallback(
         size_t t_f16_bytes = gr_align256((size_t)rows * (size_t)lowrank * sizeof(half));
         size_t need_bytes = norm_f16_bytes + norm_i8_bytes + norm_sc_bytes + t_f16_bytes;
 
-        GrWorkspace& ws = gr_workspace();
+        GrWorkspace& ws = gr_workspace(cu_stream);
         std::lock_guard<std::mutex> lock(ws.mu);
         void* base_ws = gr_ensure_workspace_locked(ws, need_bytes, cu_stream);
         if (base_ws) {

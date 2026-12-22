@@ -9,13 +9,31 @@ namespace {
 
 constexpr int GDN_W3_CHUNK32 = 32;
 
-// Warp-shuffle + single-barrier block sum for power-of-two blockDim.x <= 128 (<= 4 warps).
-// Every thread receives the identical block sum. Caller ensures sh_red has >= 4 floats.
+// Warp-shuffle + single-barrier block sum for blockDim.x <= 128 (<= 4 warps).
+// Uses exact lane mask for power-of-two sub-warps (Dk < 32) and __activemask() for partial warps.
+// Every thread receives the identical block sum. Caller ensures sh_red has >= 4 floats when n_threads > 32.
 __device__ __forceinline__ float gdn_block_sum_le128(float val, float* sh_red, int tid, int n_threads)
 {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        val += __shfl_xor_sync(0xFFFFFFFFu, val, off);
+    const bool is_pow2 = (n_threads > 0) && ((n_threads & (n_threads - 1)) == 0);
+    if (is_pow2 && n_threads >= 32) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            val += __shfl_xor_sync(0xFFFFFFFFu, val, off);
+        }
+    } else if (is_pow2) {
+        const unsigned int sub_mask = (1u << n_threads) - 1u;
+        for (int off = n_threads >> 1; off > 0; off >>= 1) {
+            val += __shfl_xor_sync(sub_mask, val, off);
+        }
+    } else {
+        const unsigned int active_mask = __activemask();
+        const int warp_base = tid & ~31;
+        const int warp_lanes = (n_threads - warp_base < 32) ? (n_threads - warp_base) : 32;
+        float acc = 0.0f;
+        for (int src = 0; src < warp_lanes; ++src) {
+            acc += __shfl_sync(active_mask, val, src);
+        }
+        val = acc;
     }
     if (n_threads <= 32) {
         return val;
@@ -26,7 +44,7 @@ __device__ __forceinline__ float gdn_block_sum_le128(float val, float* sh_red, i
         sh_red[warp_id] = val;
     }
     __syncthreads();
-    const int n_warps = n_threads >> 5;
+    const int n_warps = (n_threads + 31) >> 5;
     float total = 0.0f;
     #pragma unroll
     for (int w = 0; w < 4; ++w) {

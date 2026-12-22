@@ -278,3 +278,39 @@ fn test_radix_tree_set_cache_salt_resets_on_change() {
 	m2, _ := rt.match_prefix(tokens, 4)
 	assert m2 == 0
 }
+
+fn test_radix_tree_salt_isolation_match_prefix_full() {
+	tokens := [u32(101), 102, 103, 104, 105, 106, 107, 108]
+	mut rt_a := new_radix_tree()
+	rt_a.set_cache_salt(u64(0x1001), '', 'nvfp4')
+	mut rt_b := new_radix_tree()
+	rt_b.set_cache_salt(u64(0x1002), '', 'nvfp4')
+	mut rt_c := new_radix_tree()
+	rt_c.set_cache_salt(u64(0x1001), '', 'fp16')
+
+	assert rt_a.salt_hash() != 0
+	assert rt_a.salt_hash() != rt_b.salt_hash()
+	assert rt_a.salt_hash() != rt_c.salt_hash()
+	assert rt_b.salt_hash() != rt_c.salt_hash()
+
+	rt_a.insert_prefix(tokens, [11, 12], 4)
+	hit_a := rt_a.match_prefix_full(tokens, 4)
+	assert hit_a.matched_tokens == 8
+
+	// Simulate cross-model lookup against the exact same populated node table
+	// (bypassing set_cache_salt reset) to prove salted lookup keys cannot collide.
+	rt_a.model_fp = u64(0x1002)
+	miss_fp := rt_a.match_prefix_full(tokens, 4)
+	assert miss_fp.matched_tokens == 0
+
+	// Restore model_fp and change kv_codec only: must still miss.
+	rt_a.model_fp = u64(0x1001)
+	rt_a.kv_codec = 'fp16'
+	miss_codec := rt_a.match_prefix_full(tokens, 4)
+	assert miss_codec.matched_tokens == 0
+
+	// Restore original identity: original cached prefix must match again.
+	rt_a.kv_codec = 'nvfp4'
+	hit_again := rt_a.match_prefix_full(tokens, 4)
+	assert hit_again.matched_tokens == 8
+}

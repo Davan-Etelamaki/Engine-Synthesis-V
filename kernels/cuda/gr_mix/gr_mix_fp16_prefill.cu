@@ -807,7 +807,7 @@ static es_status_t gr_mix_f32_impl(
                 if (m_tile > 2048) m_tile = 2048;
                 int32_t tile_max = (rows < m_tile) ? rows : m_tile;
 
-                GrWorkspace& ws = gr_workspace();
+                GrWorkspace& ws = gr_workspace(cu_stream);
                 GrPrefillPrenormState& pst = gr_prefill_prenorm_state();
                 std::lock_guard<std::mutex> lock(ws.mu);
                 bool prenorm_hit = use_prenorm && pst.valid && pst.buf != nullptr &&
@@ -1120,7 +1120,7 @@ es_status_t es_gr_apply_and_norm_prefill_f32(
     if (rows <= 0) return ES_OK;
     cudaStream_t cu_stream = (cudaStream_t)stream;
 
-    GrWorkspace& ws = gr_workspace();
+    GrWorkspace& ws = gr_workspace(cu_stream);
     GrPrefillPrenormState& pst = gr_prefill_prenorm_state();
     if (rows < 16 || gr_stream_is_capturing(cu_stream)) {
         std::lock_guard<std::mutex> lock(ws.mu);
@@ -1208,7 +1208,7 @@ es_status_t es_gr_apply_and_norm_inject_prefill_f32(
     }
 
     cudaStream_t cu_stream = (cudaStream_t)stream;
-    GrWorkspace& ws = gr_workspace();
+    GrWorkspace& ws = gr_workspace(cu_stream);
     GrPrefillPrenormState& pst = gr_prefill_prenorm_state();
     if (rows < 16 || gr_stream_is_capturing(cu_stream)) {
         std::lock_guard<std::mutex> lock(ws.mu);

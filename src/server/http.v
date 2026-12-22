@@ -570,6 +570,12 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	lane_admission.configure_lane('inference', lane_cap, false)
 
 	mut sched := scheduler.new_scheduler(cfg_store, store_ptr, pt)
+	kv_codec_salt := if opts.cache_mode.len > 0 {
+		'${cfg.kv_codec}:${opts.cache_mode}'
+	} else {
+		cfg.kv_codec
+	}
+	sched.radix_tree.set_cache_salt(ns_hash, cfg.lora_spec, kv_codec_salt)
 	if vocab_strs.len > 0 {
 		sched.set_digit_vocab_map(draft.build_digit_vocab_map_from_vocab_strs(vocab_strs))
 	}

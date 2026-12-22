@@ -51,7 +51,6 @@ gate17:kernels/cuda/ops/sample_spec_gumbel.cu:g_lev_part_idx
 gate17:kernels/cuda/ops/sample_spec_gumbel.cu:g_lev_part_max
 gate17:kernels/cuda/ops/sample_spec_gumbel.cu:g_lev_part_sum
 # Gate 20 (1): legacy resizable CUDA scratch without pinned_by_graph/retired
-gate20:kernels/cuda/gr_mix/gr_mix_runtime.cu:gr_ensure_workspace_locked
 # Gate 21 (25): legacy non-nemochonk V cuda.free_device() without graph invalidation
 gate21:src/model/dflash_drafter.v:ensure_runtime_buffers
 gate21:src/model/dflash_drafter.v:free_runtime_buffers

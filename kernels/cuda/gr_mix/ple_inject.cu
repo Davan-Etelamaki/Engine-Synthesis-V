@@ -1169,9 +1169,10 @@ static es_status_t es_ple_inject_impl(
         if (gn_elems <= PLE_INJECT_STATIC_MAX_ELEMS) {
             gn_buf = ple_inject_static_gn_ptr();
         }
+        std::unique_lock<std::mutex> ws_lock;
         if (!gn_buf) {
-            GrWorkspace& ws = gr_workspace();
-            std::lock_guard<std::mutex> lock(ws.mu);
+            GrWorkspace& ws = gr_workspace(cu_stream);
+            ws_lock = std::unique_lock<std::mutex>(ws.mu);
             gn_buf = reinterpret_cast<float*>(gr_ensure_workspace_locked(ws, gn_bytes, cu_stream));
         }
         if (gn_buf) {

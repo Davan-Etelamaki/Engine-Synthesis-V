@@ -451,8 +451,8 @@ fn test_d7_13_deterministic_greedy_response_cache() {
 	assert rc.get(p1, stoch) == none
 	assert rc.bypass == 2
 
-	// 3. Sabotage: changing grammar_hash or 1 token in prompt MUST miss (no false hit).
-	mut diff_g := GreedyResponseParams{
+	// 3. Sabotage: changing grammar_hash, any sampling/penalty field, or 1 token in prompt MUST miss.
+	diff_g := GreedyResponseParams{
 		temperature:   0.0
 		max_tokens:    64
 		model_fp_hash: 0x1234
@@ -460,6 +460,55 @@ fn test_d7_13_deterministic_greedy_response_cache() {
 	}
 	assert rc.get(p1, diff_g) == none
 	assert rc.get([u32(10), 20, 30, 41], greedy) == none
+
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		top_p: 0.9
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		min_p: 0.05
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		rep_penalty: 1.15
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		freq_penalty: 0.25
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		pres_penalty: 0.5
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		top_k: 8
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		seed: 99
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		stop_words_hash: 0xdeadbeef
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		enable_thinking: false
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		loop_passes: 2
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		max_tokens: 128
+	}) == none
+	assert rc.get(p1, GreedyResponseParams{
+		...greedy
+		model_fp_hash: 0x5678
+	}) == none
 
 	// 4. Capacity eviction invariant (cap=2: inserting p2 and p3 evicts p1).
 	assert rc.put([u32(1), 2], greedy, [u32(5)], 'stop')

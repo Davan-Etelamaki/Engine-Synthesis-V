@@ -508,3 +508,116 @@ fn test_resolve_quant_tensor_rejects_non_float_and_labels_f32() {
 		assert false, 'load_quant_tensor must reject I32 instead of staging as fp16'
 	}
 }
+
+fn test_parse_and_load_trellis_v4_manifest_real_fields() {
+	base_vals := [f32(1.0), 2.0, -3.0, 0.5]
+	mut base_bytes := []u8{len: base_vals.len * 4}
+	for i, v in base_vals {
+		binary.little_endian_put_u32(mut base_bytes[i * 4..(i + 1) * 4], math.f32_bits(v))
+	}
+	base_crc := trellis_crc32_ieee(base_bytes)
+
+	hdr := TrellisManifestHeader{
+		format_version:          trellis_v4_format_version
+		required_min_engine_ver: 1
+		rotation_groups:         {
+			'layer0.q_proj': .attn_in
+			'layer0.k_proj': .attn_in
+			'layer0.up':     .mlp_in
+		}
+		expert_codebooks:        [u8(0), 2, 4]
+		overlays:                [
+			TrellisTensorOverlay{
+				name:       'layer0.q_proj.suh'
+				kind:       .side_vector
+				values:     [f32(1.0), -0.5]
+				base_crc32: base_crc
+			},
+		]
+	}
+	valid_crc := compute_trellis_manifest_crc32(&hdr)
+	valid_json := '{"format_version":4,"required_min_engine_ver":1,"rotation_groups":{"layer0.q_proj":"attn_in","layer0.k_proj":"attn_in","layer0.up":"mlp_in"},"expert_codebooks":[0,2,4],"overlays":[{"name":"layer0.q_proj.suh","kind":"side_vector","base_crc32":${base_crc},"values":[1.0,-0.5]}],"manifest_crc32":${valid_crc}}'
+
+	parsed := parse_trellis_v4_manifest_json(valid_json) or {
+		assert false, 'valid trellis_v4.json rejected: ${err}'
+		return
+	}
+	assert parsed.format_version == 4
+	assert parsed.required_min_engine_ver == 1
+	assert parsed.rotation_groups.len == 3
+	assert parsed.rotation_groups['layer0.q_proj'] == .attn_in
+	assert parsed.rotation_groups['layer0.up'] == .mlp_in
+	assert parsed.expert_codebooks == [u8(0), 2, 4]
+	assert parsed.overlays.len == 1
+	assert parsed.overlays[0].name == 'layer0.q_proj.suh'
+	assert parsed.overlays[0].kind == .side_vector
+	assert parsed.overlays[0].base_crc32 == base_crc
+	assert parsed.overlays[0].values == [f32(1.0), -0.5]
+	assert parsed.manifest_crc32 == valid_crc
+
+	// Fail closed on missing required fields, bad types, bad enums, and corrupt overlays.
+	bad_jsons := [
+		'',
+		'[]',
+		'{"required_min_engine_ver":1,"manifest_crc32":0}',
+		'{"format_version":4,"manifest_crc32":0}',
+		'{"format_version":4,"required_min_engine_ver":1}',
+		'{"format_version":"4","required_min_engine_ver":1,"manifest_crc32":0}',
+		'{"format_version":4,"required_min_engine_ver":1,"rotation_groups":{"a":"bad_group"},"manifest_crc32":0}',
+		'{"format_version":4,"required_min_engine_ver":1,"expert_codebooks":[256],"manifest_crc32":0}',
+		'{"format_version":4,"required_min_engine_ver":1,"overlays":[{"name":"x","kind":"scale","base_crc32":1}],"manifest_crc32":0}',
+		'{"format_version":4,"required_min_engine_ver":1,"overlays":[{"name":"x","kind":"bogus","base_crc32":1,"values":[1.0]}],"manifest_crc32":0}',
+	]
+	for bad in bad_jsons {
+		if _ := parse_trellis_v4_manifest_json(bad) {
+			assert false, 'expected parse_trellis_v4_manifest_json to reject: ${bad}'
+		}
+	}
+
+	// End-to-end load_model_manifest validation against real shard tensor CRC32.
+	tmp_dir := os.join_path(os.temp_dir(), 'esv_trellis_v4_test_${os.getpid()}')
+	os.rmdir_all(tmp_dir) or {}
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(tmp_dir) or {}
+	}
+	os.write_file(os.join_path(tmp_dir, 'config.json'), '{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"hidden_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"vocab_size":32}') or {
+		panic(err)
+	}
+	write_minimal_safetensors(os.join_path(tmp_dir, 'model.safetensors'), 'layer0.q_proj.suh', base_vals) or {
+		panic(err)
+	}
+	os.write_file(os.join_path(tmp_dir, 'trellis_v4.json'), valid_json) or { panic(err) }
+
+	m := load_model_manifest(tmp_dir) or {
+		assert false, 'load_model_manifest rejected valid trellis_v4.json: ${err}'
+		return
+	}
+	assert m.find_tensor('layer0.q_proj.suh') != none
+
+	// Tampered rotation_groups with old CRC must fail closed.
+	tampered_rg := '{"format_version":4,"required_min_engine_ver":1,"rotation_groups":{"layer0.q_proj":"mlp_in","layer0.k_proj":"attn_in","layer0.up":"mlp_in"},"expert_codebooks":[0,2,4],"overlays":[{"name":"layer0.q_proj.suh","kind":"side_vector","base_crc32":${base_crc},"values":[1.0,-0.5]}],"manifest_crc32":${valid_crc}}'
+	os.write_file(os.join_path(tmp_dir, 'trellis_v4.json'), tampered_rg) or { panic(err) }
+	if _ := load_model_manifest(tmp_dir) {
+		assert false, 'load_model_manifest must reject tampered rotation_groups CRC mismatch'
+	}
+
+	// Wrong base_crc32 with recomputed manifest CRC must fail closed against shard bytes.
+	bad_base_hdr := TrellisManifestHeader{
+		...hdr
+		overlays: [
+			TrellisTensorOverlay{
+				name:       'layer0.q_proj.suh'
+				kind:       .side_vector
+				values:     [f32(1.0), -0.5]
+				base_crc32: base_crc ^ u32(1)
+			},
+		]
+	}
+	bad_base_crc := compute_trellis_manifest_crc32(&bad_base_hdr)
+	bad_base_json := '{"format_version":4,"required_min_engine_ver":1,"rotation_groups":{"layer0.q_proj":"attn_in","layer0.k_proj":"attn_in","layer0.up":"mlp_in"},"expert_codebooks":[0,2,4],"overlays":[{"name":"layer0.q_proj.suh","kind":"side_vector","base_crc32":${base_crc ^ u32(1)},"values":[1.0,-0.5]}],"manifest_crc32":${bad_base_crc}}'
+	os.write_file(os.join_path(tmp_dir, 'trellis_v4.json'), bad_base_json) or { panic(err) }
+	if _ := load_model_manifest(tmp_dir) {
+		assert false, 'load_model_manifest must reject overlay base_crc32 mismatch'
+	}
+}

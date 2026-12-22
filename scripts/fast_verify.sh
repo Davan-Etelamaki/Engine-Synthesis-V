@@ -40,8 +40,8 @@ usage() {
     cat <<'EOF'
 Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--build] [--max-sec N] [--repo PATH] [--self-test]
   --changed      Run tests matching changed .v files via git status (default)
-  --all          Run all src/**/*_test.v (includes the 52 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
-  --required     Run only the 52 required diffusion/scheduler/server/wire-contract tests in parallel
+  --all          Run all src/**/*_test.v (includes the 53 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, gpu_pipeline_qwen_gpu_test.v, and unet_upsample_align_gpu_test.v under -d cuda on GPU hosts)
+  --required     Run only the 53 required diffusion/scheduler/server/wire-contract tests in parallel
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
   --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120)
@@ -247,7 +247,7 @@ collect_changed_tests() {
     fi
     local -A seen=()
     local -a results=()
-    local line path dir base stem matched_direct
+    local line path dir base stem matched_direct saw_unmatched_src=0
     record_test() {
         local rel="$1"
         if [[ "${include_cuda}" -eq 0 ]] && is_cuda_test "${rel}"; then return 0; fi
@@ -275,14 +275,26 @@ collect_changed_tests() {
             record_test "${stem#"${root}"/}"
             matched_direct=1
         done
-        if [[ "${matched_direct}" -eq 0 && "${dir}" != "src" ]]; then
-            while IFS= read -r stem; do
-                [[ -n "${stem}" ]] || continue
-                record_test "${stem#"${root}"/}"
-            done < <(find "${root}/${dir}" -maxdepth 1 -type f -name '*_test.v' | sort)
+        if [[ "${matched_direct}" -eq 0 ]]; then
+            if [[ "${dir}" != "src" ]]; then
+                while IFS= read -r stem; do
+                    [[ -n "${stem}" ]] || continue
+                    record_test "${stem#"${root}"/}"
+                    matched_direct=1
+                done < <(find "${root}/${dir}" -maxdepth 1 -type f -name '*_test.v' | sort)
+            fi
+            if [[ "${matched_direct}" -eq 0 ]]; then
+                saw_unmatched_src=1
+                echo "WARN [tests] changed ${path} matched 0 direct tests; falling back to required_tests[]" >&2
+            fi
         fi
     done <<< "${raw_lines}"
-    if [[ "${#results[@]}" -gt 0 ]]; then printf '%s\n' "${results[@]}" | sort -u; fi
+    if [[ "${#results[@]}" -gt 0 ]]; then
+        printf '%s\n' "${results[@]}" | sort -u
+    elif [[ "${saw_unmatched_src}" -eq 1 ]]; then
+        echo "WARN [tests] dirty src/*.v files mapped to 0 changed test files; refusing silent empty pass" >&2
+        return 3
+    fi
 }
 
 collect_all_tests() {
@@ -355,7 +367,7 @@ run_verify() {
         echo "0" >"${comp_ms_file}"
         echo "1" >"${comp_rc_file}"
     fi
-    local t_tests0 t_tests1 test_list_file="${WORK_TMP}/tests.list" test_count is_real_repo=0
+    local t_tests0 t_tests1 test_list_file="${WORK_TMP}/tests.list" test_count is_real_repo=0 changed_unmatched=0
     if [[ "$(cd "${root}" && pwd)" == "${DEFAULT_REPO_ROOT}" ]]; then
         is_real_repo=1
     fi
@@ -365,8 +377,15 @@ run_verify() {
     elif [[ "${mode}" == "required" ]]; then
         : >"${test_list_file}"
     else
-        if ! collect_changed_tests "${root}" "${include_cuda}" >"${test_list_file}"; then
-            echo "FAIL [tests] collect_changed_tests failed in ${root}" >&2
+        local cc_rc=0
+        set +e
+        collect_changed_tests "${root}" "${include_cuda}" >"${test_list_file}"
+        cc_rc=$?
+        set -e
+        if [[ "${cc_rc}" -eq 3 ]]; then
+            changed_unmatched=1
+        elif [[ "${cc_rc}" -ne 0 ]]; then
+            echo "FAIL [tests] collect_changed_tests failed in ${root} (rc=${cc_rc})" >&2
             tests_rc=1
             : >"${test_list_file}"
         fi
@@ -394,6 +413,7 @@ run_verify() {
         "src/diffusion/lora_arch_test.v"
         "src/diffusion/lora_test.v"
         "src/diffusion/preproc_openpose_seg_test.v"
+        "src/diffusion/unet_upsample_align_gpu_test.v"
         "src/diffusion/unet_upsample_align_test.v"
         "src/kv/vmm_hier_edge_test.v"
         "src/scheduler/admission_scheduler_adversarial_test.v"
@@ -436,7 +456,10 @@ run_verify() {
     done
     sort -u "${test_list_file}" -o "${test_list_file}"
     test_count="$(wc -l < "${test_list_file}" | tr -d ' ')"
-    if [[ "${tests_rc}" -eq 0 && "${test_count}" -gt 0 ]]; then
+    if [[ "${changed_unmatched}" -eq 1 && "${test_count}" -eq 0 ]]; then
+        echo "FAIL [tests] dirty src/*.v mapped to 0 test files and no required_tests[] available (mode=${mode})" >&2
+        tests_rc=1
+    elif [[ "${tests_rc}" -eq 0 && "${test_count}" -gt 0 ]]; then
         local v_bin cache_base="/tmp" vcache
         v_bin="$(resolve_v_bin)"
         if [[ -w /dev/shm ]]; then

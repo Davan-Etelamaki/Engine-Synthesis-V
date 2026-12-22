@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/es_pdl.cuh"
+#include "common/es_stream_scratch.cuh"
 #include "es_kernels/gr_mix.h"
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -33,10 +34,13 @@ struct GrWorkspace {
     cublasHandle_t cublas = nullptr;
     void* dev_buf = nullptr;
     size_t dev_cap = 0;
+    bool valid = false;
+    bool pinned_by_graph = false;
+    cudaStream_t stream = nullptr;
 };
 
 GrStaticBufs get_gr_static_bufs();
-GrWorkspace& gr_workspace();
+GrWorkspace& gr_workspace(cudaStream_t stream);
 inline bool gr_device_supports_pdl() { return es_internal::device_supports_pdl(); }
 bool gr_stream_is_capturing(cudaStream_t stream);
 void* gr_ensure_workspace_locked(GrWorkspace& ws, size_t need_bytes, cudaStream_t stream);

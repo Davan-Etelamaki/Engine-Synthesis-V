@@ -221,3 +221,116 @@ struct CapturedBatchSamplers {
 mut:
 	items []SampleParams
 }
+
+struct WaiterRollbackCounters {
+mut:
+	ms_calls    int
+	pg_calls    int
+	fail_ms     bool
+	fail_pg     bool
+}
+
+fn test_waiter_prefix_attach_transactional_rollback() {
+	page_size := 4
+	shared_prefix := [u32(10), 11, 12, 13, 20, 21, 22, 23]
+	mut prompt_a := shared_prefix.clone()
+	prompt_a << [u32(31), 32]
+	mut prompt_b := shared_prefix.clone()
+	prompt_b << [u32(41), 42]
+
+	// Case 1: on_restore_milestone fails after attach_prefix_pages -> pages rolled back.
+	// Case 2: on_restore_prefix_pages fails after milestone restore -> pages rolled back.
+	for mode in [0, 1] {
+		mut cs := config.new_config_store(config.RuntimeConfig{
+			page_size:             page_size
+			chunk_size:            64
+			max_batch_size:        4
+			draft_mode:            'off'
+			gs_mmap_enabled:       false
+			uniprefill_keep_ratio: 1.0
+		})
+		mut ms := draft.new_mmap_store('', 64)
+		mut pt := kv.new_page_table(32, page_size, false, false)
+		mut sched := new_scheduler(cs, unsafe { &ms }, &pt)
+		sched.prefix_coalesce_min_gap = page_size
+		sched.prefix_wait_ms = 500
+		sched.prefix_registry_cap = 4
+
+		mut c := &WaiterRollbackCounters{
+			fail_ms: mode == 0
+			fail_pg: mode == 1
+		}
+		sched.set_milestone_hooks(
+			fn (slot int, gdn_dst voidptr, ple_dst voidptr) !([]i64, int) {
+				return [i64(slot)], 1
+			},
+			fn [mut c] (slot int, gdn_src voidptr, ple_src voidptr, hist []i64, photon_len int) ! {
+				_ = slot
+				_ = gdn_src
+				_ = ple_src
+				_ = hist
+				_ = photon_len
+				c.ms_calls++
+				if c.fail_ms {
+					return error('injected waiter milestone fault')
+				}
+			},
+			4,
+			16,
+			16,
+		)
+		sched.set_prefix_page_hooks(
+			fn (slot int, page_ids []int, page_size int) ! {},
+			fn [mut c] (slot int, page_ids []int, page_size int) ! {
+				_ = slot
+				_ = page_ids
+				_ = page_size
+				c.pg_calls++
+				if c.fail_pg {
+					return error('injected waiter prefix page fault')
+				}
+			},
+		)
+
+		base_pages := pt.free_list.len
+		job_a := sched.submit_request(SubmitReq{
+			prompt_tokens:  prompt_a
+			max_new_tokens: 4
+		}) or { panic(err) }
+		job_b := sched.submit_request(SubmitReq{
+			prompt_tokens:  prompt_b
+			max_new_tokens: 4
+		}) or { panic(err) }
+		assert sched.is_job_parked_on_prefix(job_b)
+
+		// Step 1 snapshots the milestone at the page boundary; step 2 finishes prefill
+		// and triggers waiter attach rollback.
+		for _ in 0 .. 2 {
+			_ = sched.step_batch_with_cfg(sched.cfg_store.snapshot()) or { panic(err) }
+			if !sched.is_job_parked_on_prefix(job_b) {
+				break
+			}
+		}
+		assert !sched.is_job_parked_on_prefix(job_b)
+		assert c.ms_calls == 1
+		if mode == 0 {
+			assert c.pg_calls == 0
+		} else {
+			assert c.pg_calls == 1
+		}
+		assert sched.prefix_coalesce_hits == 0
+		assert sched.prefix_coalesce_fallbacks == 1
+
+		idx_b := sched.find_job_idx(job_b)
+		assert idx_b >= 0
+		assert sched.jobs[idx_b].seq_len == 0
+		assert sched.jobs[idx_b].prefix_synced_len == 0
+		assert sched.jobs[idx_b].page_ids.len == 0
+		assert job_b !in pt.seq_pages
+
+		assert sched.cancel_request(job_a)
+		assert sched.cancel_request(job_b)
+		sched.reset_radix_cache()
+		assert pt.free_list.len == base_pages, 'waiter rollback leaked pages (mode=${mode}): ${pt.free_list.len}/${base_pages}'
+	}
+}

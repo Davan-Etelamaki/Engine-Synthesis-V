@@ -5,6 +5,236 @@ import json2
 import math
 import os
 
+fn json_any_to_u64(v json2.Any, ctx string) !u64 {
+	match v {
+		u8 { return u64(v) }
+		u16 { return u64(v) }
+		u32 { return u64(v) }
+		u64 { return v }
+		i8 {
+			if v < 0 {
+				return error('trellis_v4.json field ${ctx} must be non-negative: ${v}')
+			}
+			return u64(v)
+		}
+		i16 {
+			if v < 0 {
+				return error('trellis_v4.json field ${ctx} must be non-negative: ${v}')
+			}
+			return u64(v)
+		}
+		int {
+			if v < 0 {
+				return error('trellis_v4.json field ${ctx} must be non-negative: ${v}')
+			}
+			return u64(v)
+		}
+		i64 {
+			if v < 0 {
+				return error('trellis_v4.json field ${ctx} must be non-negative: ${v}')
+			}
+			return u64(v)
+		}
+		f32 {
+			vf := f64(v)
+			if math.is_nan(vf) || math.is_inf(vf, 0) || vf < 0.0 || math.floor(vf) != vf || vf > 4294967295.0 {
+				return error('trellis_v4.json field ${ctx} must be a non-negative integer: ${v}')
+			}
+			return u64(vf)
+		}
+		f64 {
+			if math.is_nan(v) || math.is_inf(v, 0) || v < 0.0 || math.floor(v) != v || v > 9007199254740992.0 {
+				return error('trellis_v4.json field ${ctx} must be a non-negative integer: ${v}')
+			}
+			return u64(v)
+		}
+		else {
+			return error('trellis_v4.json field ${ctx} must be an integer')
+		}
+	}
+}
+
+fn json_require_u32(m map[string]json2.Any, key string, ctx string) !u32 {
+	if key !in m {
+		return error('trellis_v4.json missing required field ${ctx}${key}')
+	}
+	val := json_any_to_u64(m[key] or { return error('trellis_v4.json missing required field ${ctx}${key}') }, '${ctx}${key}')!
+	if val > u64(0xffffffff) {
+		return error('trellis_v4.json field ${ctx}${key} exceeds u32 max: ${val}')
+	}
+	return u32(val)
+}
+
+fn json_any_to_u8(v json2.Any, ctx string) !u8 {
+	val := json_any_to_u64(v, ctx)!
+	if val > u64(255) {
+		return error('trellis_v4.json field ${ctx} exceeds u8 max: ${val}')
+	}
+	return u8(val)
+}
+
+fn json_any_to_f32(v json2.Any, ctx string) !f32 {
+	match v {
+		f32 { return v }
+		f64 { return f32(v) }
+		i8 { return f32(v) }
+		i16 { return f32(v) }
+		int { return f32(v) }
+		i64 { return f32(v) }
+		u8 { return f32(v) }
+		u16 { return f32(v) }
+		u32 { return f32(v) }
+		u64 { return f32(v) }
+		else {
+			return error('trellis_v4.json field ${ctx} must be a number')
+		}
+	}
+}
+
+fn json_as_object(v json2.Any, ctx string) !map[string]json2.Any {
+	match v {
+		map[string]json2.Any { return v }
+		else { return error('trellis_v4.json field ${ctx} must be an object') }
+	}
+}
+
+fn json_as_array(v json2.Any, ctx string) ![]json2.Any {
+	match v {
+		[]json2.Any { return v }
+		else { return error('trellis_v4.json field ${ctx} must be an array') }
+	}
+}
+
+fn json_require_string(m map[string]json2.Any, key string, ctx string) !string {
+	if key !in m {
+		return error('trellis_v4.json missing required field ${ctx}${key}')
+	}
+	val := m[key] or { return error('trellis_v4.json missing required field ${ctx}${key}') }
+	match val {
+		string { return val }
+		else { return error('trellis_v4.json field ${ctx}${key} must be a string') }
+	}
+}
+
+fn parse_rotation_group(v json2.Any, key string) !RotationGroup {
+	match v {
+		string {
+			match v {
+				'none' { return .none }
+				'attn_in' { return .attn_in }
+				'mlp_in' { return .mlp_in }
+				else { return error('trellis_v4.json invalid rotation_groups[${key}]: ${v}') }
+			}
+		}
+		else {
+			code := json_any_to_u64(v, 'rotation_groups[${key}]')!
+			match code {
+				0 { return .none }
+				1 { return .attn_in }
+				2 { return .mlp_in }
+				else { return error('trellis_v4.json invalid rotation_groups[${key}] code: ${code}') }
+			}
+		}
+	}
+}
+
+fn parse_overlay_kind(v json2.Any, ov_name string) !OverlayTensorKind {
+	match v {
+		string {
+			match v {
+				'scale' { return .scale }
+				'norm' { return .norm }
+				'side_vector' { return .side_vector }
+				'discrete_code' { return .discrete_code }
+				else { return error('trellis_v4.json invalid overlay kind for ${ov_name}: ${v}') }
+			}
+		}
+		else {
+			code := json_any_to_u64(v, 'overlays[${ov_name}].kind')!
+			match code {
+				0 { return .scale }
+				1 { return .norm }
+				2 { return .side_vector }
+				3 { return .discrete_code }
+				else { return error('trellis_v4.json invalid overlay kind code for ${ov_name}: ${code}') }
+			}
+		}
+	}
+}
+
+fn parse_trellis_v4_manifest_json(txt string) !TrellisManifestHeader {
+	if txt.trim_space().len == 0 {
+		return error('trellis_v4.json is empty')
+	}
+	raw := json2.decode[json2.Any](txt)!
+	root := json_as_object(raw, 'root')!
+	format_version := json_require_u32(root, 'format_version', '')!
+	required_min_engine_ver := json_require_u32(root, 'required_min_engine_ver', '')!
+	manifest_crc32 := json_require_u32(root, 'manifest_crc32', '')!
+
+	mut rotation_groups := map[string]RotationGroup{}
+	if 'rotation_groups' in root {
+		rg_map := json_as_object(root['rotation_groups'] or { json2.Any(map[string]json2.Any{}) }, 'rotation_groups')!
+		for k, rv in rg_map {
+			if k.len == 0 {
+				return error('trellis_v4.json rotation_groups key must be non-empty')
+			}
+			rotation_groups[k] = parse_rotation_group(rv, k)!
+		}
+	}
+
+	mut expert_codebooks := []u8{}
+	if 'expert_codebooks' in root {
+		cb_items := json_as_array(root['expert_codebooks'] or { json2.Any([]json2.Any{}) }, 'expert_codebooks')!
+		expert_codebooks = []u8{cap: cb_items.len}
+		for i, item in cb_items {
+			expert_codebooks << json_any_to_u8(item, 'expert_codebooks[${i}]')!
+		}
+	}
+
+	mut overlays := []TrellisTensorOverlay{}
+	if 'overlays' in root {
+		ov_items := json_as_array(root['overlays'] or { json2.Any([]json2.Any{}) }, 'overlays')!
+		overlays = []TrellisTensorOverlay{cap: ov_items.len}
+		for i, item in ov_items {
+			ctx := 'overlays[${i}].'
+			ov_map := json_as_object(item, 'overlays[${i}]')!
+			name := json_require_string(ov_map, 'name', ctx)!
+			if name.len == 0 {
+				return error('trellis_v4.json overlay tensor name must be non-empty')
+			}
+			if 'kind' !in ov_map {
+				return error('trellis_v4.json missing required field ${ctx}kind')
+			}
+			kind := parse_overlay_kind(ov_map['kind'] or { return error('trellis_v4.json missing required field ${ctx}kind') }, name)!
+			base_crc32 := json_require_u32(ov_map, 'base_crc32', ctx)!
+			if 'values' !in ov_map {
+				return error('trellis_v4.json missing required field ${ctx}values')
+			}
+			val_items := json_as_array(ov_map['values'] or { return error('trellis_v4.json missing required field ${ctx}values') }, '${ctx}values')!
+			mut vals := []f32{cap: val_items.len}
+			for j, vj in val_items {
+				vals << json_any_to_f32(vj, '${ctx}values[${j}]')!
+			}
+			overlays << TrellisTensorOverlay{
+				name:       name
+				kind:       kind
+				values:     vals
+				base_crc32: base_crc32
+			}
+		}
+	}
+
+	return TrellisManifestHeader{
+		format_version:          format_version
+		required_min_engine_ver: required_min_engine_ver
+		rotation_groups:         rotation_groups
+		expert_codebooks:        expert_codebooks
+		overlays:                overlays
+		manifest_crc32:          manifest_crc32
+	}
+}
+
 pub fn load_model_manifest(dir string) !ModelManifest {
 	mut cfg := load_model_config(dir)!
 	// EmbeddingGemma-2 overlay (R-1): load_model_config's Qwen-derived defaults
@@ -68,24 +298,16 @@ pub fn load_model_manifest(dir string) !ModelManifest {
 	}
 	// Validate optional trellis v4 manifest when present alongside model shards.
 	v4_path := os.join_path(dir, 'trellis_v4.json')
+	mut has_v4 := false
+	mut v4_hdr := TrellisManifestHeader{}
 	if os.exists(v4_path) {
 		v4_txt := os.read_file(v4_path)!
-		v4_root := json2.decode[json2.Any](v4_txt)!.as_map()
-		mut cb_arr := []u8{}
-		if 'expert_codebooks' in v4_root {
-			for item in (v4_root['expert_codebooks'] or { json2.Any([]json2.Any{}) }).as_array() {
-				cb_arr << u8(item.int())
-			}
+		v4_hdr = parse_trellis_v4_manifest_json(v4_txt)!
+		calc_crc := compute_trellis_manifest_crc32(&v4_hdr)
+		if v4_hdr.manifest_crc32 != calc_crc {
+			return error('manifest CRC32 mismatch: stored=0x${v4_hdr.manifest_crc32:08x} calc=0x${calc_crc:08x}')
 		}
-		hdr := TrellisManifestHeader{
-			format_version:          u32((v4_root['format_version'] or { json2.Any(4) }).int())
-			required_min_engine_ver: u32((v4_root['required_min_engine_ver'] or { json2.Any(1) }).int())
-			rotation_groups:         map[string]RotationGroup{}
-			expert_codebooks:        cb_arr
-			overlays:                []TrellisTensorOverlay{}
-			manifest_crc32:          u32((v4_root['manifest_crc32'] or { json2.Any(0) }).i64())
-		}
-		validate_trellis_v4_manifest(&hdr, u32(1), map[string]u32{}, u8(4))!
+		has_v4 = true
 	}
 	entries := os.ls(dir)!
 	mut names := []string{}
@@ -134,6 +356,16 @@ pub fn load_model_manifest(dir string) !ModelManifest {
 		shards: shards
 	}
 	tensor_index := tmp_manifest.build_tensor_index()
+	if has_v4 {
+		mut base_crcs := map[string]u32{}
+		for ov in v4_hdr.overlays {
+			if loc := tensor_index[ov.name] {
+				raw := read_tensor_loc_bytes(loc)!
+				base_crcs[ov.name] = trellis_crc32_ieee(raw)
+			}
+		}
+		validate_trellis_v4_manifest(&v4_hdr, u32(1), base_crcs, u8(4))!
+	}
 	mut has_mtp_tensors := false
 	for name, _ in tensor_index {
 		if name.starts_with('mtp.') {

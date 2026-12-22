@@ -51,6 +51,40 @@ gate_1_health() {
 	ch="$(get_json "/health" "${TMP_DIR}/health.json")"
 	cm="$(get_json "/v1/models" "${TMP_DIR}/models.json")"
 	if [[ "$ch" == "200" && "$cm" == "200" ]]; then
+		local h_status h_alarms img_enabled
+		h_status="$(jq -r 'if (type == "object") and has("status") and ((.status | type) == "string") then .status else "missing_or_invalid" end' "${TMP_DIR}/health.json" 2>/dev/null || echo "invalid")"
+		if [[ "$h_status" != "ok" ]]; then
+			fail "Gate 1: /health status=${h_status} (expected ok)"
+			return
+		fi
+		h_alarms="$(jq -r 'if (type == "object") and has("wiring_alarms_total") and ((.wiring_alarms_total | type) == "number") then (.wiring_alarms_total | tostring) else "missing_or_invalid" end' "${TMP_DIR}/health.json" 2>/dev/null || echo "invalid")"
+		if [[ "$h_alarms" != "0" ]]; then
+			fail "Gate 1: /health wiring_alarms_total=${h_alarms} (expected 0)"
+			return
+		fi
+		img_enabled="$(jq -r 'if (type == "object") and has("image_engine") and ((.image_engine | type) == "object") and (.image_engine | has("enabled")) and ((.image_engine.enabled | type) == "boolean") then (.image_engine.enabled | tostring) else "false" end' "${TMP_DIR}/health.json" 2>/dev/null || echo "invalid")"
+		if [[ "$img_enabled" == "invalid" ]]; then
+			fail "Gate 1: /health invalid JSON while checking image_engine"
+			return
+		fi
+		if [[ "$img_enabled" == "true" ]]; then
+			local img_models img_cns ca
+			img_models="$(jq -r 'if (.image_engine | has("models_count")) and ((.image_engine.models_count | type) == "number") then (.image_engine.models_count | tostring) else "missing_or_invalid" end' "${TMP_DIR}/health.json" 2>/dev/null || echo "invalid")"
+			img_cns="$(jq -r 'if (.image_engine | has("controlnets_count")) and ((.image_engine.controlnets_count | type) == "number") then (.image_engine.controlnets_count | tostring) else "missing_or_invalid" end' "${TMP_DIR}/health.json" 2>/dev/null || echo "invalid")"
+			if [[ "$img_models" == "missing_or_invalid" || "$img_models" == "invalid" || "$img_cns" == "missing_or_invalid" || "$img_cns" == "invalid" ]]; then
+				fail "Gate 1: /health image_engine missing/non-numeric counts (models_count=${img_models}, controlnets_count=${img_cns})"
+				return
+			fi
+			ca="$(get_json "/admin" "${TMP_DIR}/admin.html")"
+			if [[ "$ca" != "200" ]]; then
+				fail "Gate 1: /admin returned HTTP ${ca} (expected 200 on image-gen host)"
+				return
+			fi
+			if ! (grep -q 'Image Studio' "${TMP_DIR}/admin.html" && grep -q 'id="tab-image"' "${TMP_DIR}/admin.html" && grep -q 'id="img_canvas"' "${TMP_DIR}/admin.html"); then
+				fail "Gate 1: /admin missing required Image Studio / tab-image / img_canvas markers"
+				return
+			fi
+		fi
 		local n_models
 		n_models="$(jq -r '(.data // []) | length' "${TMP_DIR}/models.json" 2>/dev/null || echo 0)"
 		if (( n_models >= 1 )); then
@@ -61,7 +95,7 @@ gate_1_health() {
 					MODEL_NAME="$first_model"
 				fi
 			fi
-			pass "Gate 1: /health (200) + /v1/models (200, models=${n_models}, model=${MODEL_NAME})"
+			pass "Gate 1: /health (200, status=ok, alarms=0) + /v1/models (200, models=${n_models}, model=${MODEL_NAME})"
 		else
 			fail "Gate 1: /v1/models returned 0 models"
 		fi
@@ -217,14 +251,18 @@ gate_6_overflow_and_coverage() {
 	ccov="$(get_json "/debug/kernel-coverage" "${TMP_DIR}/cov.json")"
 	if [[ "$ccov" == "200" ]]; then
 		local faults gmisses ghr ghr_ok
-		faults="$(jq -r '.faulted_jobs // 0' "${TMP_DIR}/cov.json" 2>/dev/null || echo -1)"
-		gmisses="$(jq -r '.graph_misses // 0' "${TMP_DIR}/cov.json" 2>/dev/null || echo -1)"
-		ghr="$(jq -r '.graph_hit_rate // 1.0' "${TMP_DIR}/cov.json" 2>/dev/null || echo 0)"
-		ghr_ok="$(awk -v r="$ghr" -v m="$gmisses" 'BEGIN{print ((r+0 >= 0.95) || (m+0 <= 2)) ? 1 : 0}')"
-		if [[ "$faults" == "0" && "$ghr_ok" == "1" ]]; then
-			pass "Gate 6b: /debug/kernel-coverage clean (faulted_jobs=0, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
+		faults="$(jq -r 'if (type == "object") and has("faulted_jobs") and ((.faulted_jobs | type) == "number") then (.faulted_jobs | tostring) else "missing_or_invalid" end' "${TMP_DIR}/cov.json" 2>/dev/null || echo "invalid")"
+		gmisses="$(jq -r 'if (type == "object") and has("graph_misses") and ((.graph_misses | type) == "number") then (.graph_misses | tostring) else "missing_or_invalid" end' "${TMP_DIR}/cov.json" 2>/dev/null || echo "invalid")"
+		ghr="$(jq -r 'if (type == "object") and has("graph_hit_rate") and ((.graph_hit_rate | type) == "number") then (.graph_hit_rate | tostring) else "missing_or_invalid" end' "${TMP_DIR}/cov.json" 2>/dev/null || echo "invalid")"
+		if [[ "$faults" == "missing_or_invalid" || "$faults" == "invalid" || "$gmisses" == "missing_or_invalid" || "$gmisses" == "invalid" || "$ghr" == "missing_or_invalid" || "$ghr" == "invalid" ]]; then
+			fail "Gate 6b: /debug/kernel-coverage missing or non-numeric required fields (faulted_jobs=${faults}, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
 		else
-			fail "Gate 6b: /debug/kernel-coverage unhealthy (faulted_jobs=${faults}, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
+			ghr_ok="$(awk -v r="$ghr" -v m="$gmisses" 'BEGIN{print ((r+0 >= 0.95) || (m+0 <= 2)) ? 1 : 0}')"
+			if [[ "$faults" == "0" && "$ghr_ok" == "1" ]]; then
+				pass "Gate 6b: /debug/kernel-coverage clean (faulted_jobs=0, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
+			else
+				fail "Gate 6b: /debug/kernel-coverage unhealthy (faulted_jobs=${faults}, graph_misses=${gmisses}, graph_hit_rate=${ghr})"
+			fi
 		fi
 	else
 		fail "Gate 6b: /debug/kernel-coverage returned HTTP ${ccov}"

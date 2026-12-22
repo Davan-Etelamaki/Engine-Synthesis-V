@@ -175,7 +175,7 @@ check_batch_saturation_results() {
 		fi
 	done
 	local alarms
-	alarms="$(jq -r '(.wiring_alarms_total // 0)' "$health_file" 2>/dev/null || echo -1)"
+	alarms="$(jq -r 'if (type == "object") and has("wiring_alarms_total") and ((.wiring_alarms_total | type) == "number") then (.wiring_alarms_total | tostring) else "missing_or_invalid" end' "$health_file" 2>/dev/null || echo "invalid")"
 	if [[ "$alarms" != "0" ]]; then
 		echo "batch_sat: /health wiring_alarms_total=${alarms}" >&2
 		return 1
@@ -188,7 +188,8 @@ check_batch_saturation_results() {
 			val += $NF + 0.0
 		}
 		END {
-			if (seen && val != 0) { printf "NONZERO_FAULTS:%g\n", val; exit }
+			if (!seen) { print "MISSING_FAULTS"; exit }
+			if (val != 0) { printf "NONZERO_FAULTS:%g\n", val; exit }
 			print "OK"
 		}
 	' "$metrics_file")"
@@ -679,7 +680,7 @@ check_prod_matrix_health_and_metrics() {
 	local health_file="$1"
 	local metrics_file="$2"
 	local eager_fb health_alarms stuck_alarm
-	eager_fb="$(jq -r 'if has("eager_fallback") then (.eager_fallback | tostring) else "false" end' "$health_file" 2>/dev/null || echo "invalid")"
+	eager_fb="$(jq -r 'if (type == "object") and has("eager_fallback") and ((.eager_fallback | type) == "boolean") then (.eager_fallback | tostring) else "missing_or_invalid" end' "$health_file" 2>/dev/null || echo "invalid")"
 	if [[ "$eager_fb" != "false" ]]; then
 		printf 'EAGER_FALLBACK:%s\n' "$eager_fb"
 		return 1
@@ -689,7 +690,7 @@ check_prod_matrix_health_and_metrics() {
 		printf 'EAGER_FALLBACK_STUCK_ALARM\n'
 		return 1
 	fi
-	health_alarms="$(jq -r '(.wiring_alarms_total // 0)' "$health_file" 2>/dev/null || echo -1)"
+	health_alarms="$(jq -r 'if (type == "object") and has("wiring_alarms_total") and ((.wiring_alarms_total | type) == "number") then (.wiring_alarms_total | tostring) else "missing_or_invalid" end' "$health_file" 2>/dev/null || echo "invalid")"
 	if [[ "$health_alarms" != "0" ]]; then
 		printf 'HEALTH_WIRING_ALARMS:%s\n' "$health_alarms"
 		return 1

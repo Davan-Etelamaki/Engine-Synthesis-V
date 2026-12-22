@@ -281,37 +281,12 @@ __global__ void hc_collapse_f16_kernel(
 }
 
 static void* ensure_hc_collapse_dots_scratch(size_t need_bytes, cudaStream_t stream) {
-    struct DotsScratch {
-        std::mutex mu;
-        void* buf = nullptr;
-        size_t cap = 0;
-    };
-    static DotsScratch scratches[16];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) dev = 0;
-    DotsScratch& s = scratches[dev];
-    std::lock_guard<std::mutex> lock(s.mu);
-    if (s.buf && s.cap >= need_bytes) {
-        return s.buf;
-    }
-    if (gr_stream_is_capturing(stream)) {
-        return nullptr;
-    }
-    if (s.buf) {
-        cudaStreamSynchronize(stream);
-        cudaFree(s.buf);
-        s.buf = nullptr;
-        s.cap = 0;
-    }
+    static es_internal::EsStreamBufSlot slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams] = {};
+    static es_internal::EsRetiredBuf* retired[es_internal::kEsMaxDevices] = {};
+    static std::mutex mu;
     size_t alloc_bytes = gr_align256(need_bytes);
-    void* ptr = nullptr;
-    if (cudaMalloc(&ptr, alloc_bytes) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    s.buf = ptr;
-    s.cap = alloc_bytes;
-    return s.buf;
+    return es_internal::es_get_stream_buf_slot<uint8_t>(
+        slots, retired, mu, nullptr, 0, alloc_bytes, false, stream);
 }
 
 }  // namespace
@@ -349,13 +324,36 @@ GrStaticBufs get_gr_static_bufs() {
     return cached[dev];
 }
 
-GrWorkspace& gr_workspace() {
-    static GrWorkspace* ws = new GrWorkspace[16]();
+static std::mutex g_gr_ws_retired_mu;
+static es_internal::EsRetiredBuf* g_gr_ws_retired[es_internal::kEsMaxDevices] = {};
+
+GrWorkspace& gr_workspace(cudaStream_t stream) {
+    static std::mutex pool_mu;
+    static GrWorkspace* pool = new GrWorkspace[es_internal::kEsMaxDevices * es_internal::kEsMaxStreams]();
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) {
         dev = 0;
     }
-    return ws[dev];
+    GrWorkspace* dev_slots = pool + (size_t)dev * es_internal::kEsMaxStreams;
+    std::lock_guard<std::mutex> lock(pool_mu);
+    int free_idx = -1;
+    for (int i = 0; i < es_internal::kEsMaxStreams; ++i) {
+        if (dev_slots[i].valid) {
+            if (dev_slots[i].stream == stream) {
+                return dev_slots[i];
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx >= 0) {
+        dev_slots[free_idx].valid = true;
+        dev_slots[free_idx].stream = stream;
+        return dev_slots[free_idx];
+    }
+    size_t h = reinterpret_cast<uintptr_t>(stream);
+    h ^= (h >> 16);
+    return dev_slots[h % es_internal::kEsMaxStreams];
 }
 
 bool gr_stream_is_capturing(cudaStream_t stream) {
@@ -364,17 +362,13 @@ bool gr_stream_is_capturing(cudaStream_t stream) {
 }
 
 void* gr_ensure_workspace_locked(GrWorkspace& ws, size_t need_bytes, cudaStream_t stream) {
+    const bool capturing = gr_stream_is_capturing(stream);
     if (ws.dev_buf && ws.dev_cap >= need_bytes) {
+        if (capturing) ws.pinned_by_graph = true;
         return ws.dev_buf;
     }
-    if (gr_stream_is_capturing(stream)) {
+    if (capturing) {
         return nullptr;
-    }
-    if (ws.dev_buf) {
-        cudaStreamSynchronize(stream);
-        cudaFree(ws.dev_buf);
-        ws.dev_buf = nullptr;
-        ws.dev_cap = 0;
     }
     size_t alloc_bytes = gr_align256(need_bytes);
     void* ptr = nullptr;
@@ -382,8 +376,29 @@ void* gr_ensure_workspace_locked(GrWorkspace& ws, size_t need_bytes, cudaStream_
         cudaGetLastError();
         return nullptr;
     }
+    if (ws.dev_buf) {
+        cudaError_t sync_err = (ws.stream == stream)
+            ? cudaStreamSynchronize(stream)
+            : cudaDeviceSynchronize();
+        if (sync_err != cudaSuccess) {
+            cudaGetLastError();
+            cudaFree(ptr);
+            return nullptr;
+        }
+        if (ws.pinned_by_graph) {
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= es_internal::kEsMaxDevices) {
+                dev = 0;
+            }
+            std::lock_guard<std::mutex> retired_lock(g_gr_ws_retired_mu);
+            g_gr_ws_retired[dev] = new es_internal::EsRetiredBuf{ws.dev_buf, g_gr_ws_retired[dev]};
+        } else {
+            cudaFree(ws.dev_buf);
+        }
+    }
     ws.dev_buf = ptr;
     ws.dev_cap = alloc_bytes;
+    ws.pinned_by_graph = false;
     return ws.dev_buf;
 }
 
