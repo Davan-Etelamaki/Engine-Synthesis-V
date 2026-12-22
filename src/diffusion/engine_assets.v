@@ -1,6 +1,7 @@
 module diffusion
 
 import crypto.sha256
+import cuda
 import os
 import media
 
@@ -855,4 +856,63 @@ fn crop_control_maps_for_box(ctrl_maps []EncodedImage, box InpaintCropBox, img_w
 			cm.format, 100, cm.seed)!
 	}
 	return out
+}
+
+// detach_runtime_stream clears borrowed fp8_stream pointers matching dead_stream
+// across active_gpu_weights and cached GPU adapters before the owning runtime
+// destroys that CUDA stream.
+fn detach_runtime_stream(mut eng DiffusionEngine, dead_stream cuda.Stream) {
+	if dead_stream == unsafe { nil } {
+		return
+	}
+	if eng.active_gpu_weights != unsafe { nil } && eng.active_gpu_weights.fp8_stream == dead_stream {
+		eng.active_gpu_weights.fp8_stream = unsafe { nil }
+	}
+	for k in eng.gpu_lora_cache.keys() {
+		if mut w := eng.gpu_lora_cache[k] {
+			if w.fp8_stream == dead_stream {
+				w.fp8_stream = unsafe { nil }
+				eng.gpu_lora_cache[k] = w
+			}
+		}
+	}
+	for k in eng.gpu_controlnet_cache.keys() {
+		if mut w := eng.gpu_controlnet_cache[k] {
+			if w.fp8_stream == dead_stream {
+				w.fp8_stream = unsafe { nil }
+				eng.gpu_controlnet_cache[k] = w
+			}
+		}
+	}
+}
+
+// evict_cached_adapter_by_id releases a single cached GPU LoRA or ControlNet
+// entry when evicted by VramResidencyManager.
+fn (mut e DiffusionEngine) evict_cached_adapter_by_id(id string, role media.ComponentRole) {
+	act_stream := active_gpu_stream(&e)
+	if role == .lora {
+		if mut w := e.gpu_lora_cache[id] {
+			if act_stream != unsafe { nil } {
+				sync_stream_log(act_stream, 'evict_cached_adapter_by_id.lora')
+				if w.fp8_stream == act_stream {
+					w.fp8_stream = unsafe { nil }
+				}
+			}
+			free_gpu_weights(mut w)
+			e.gpu_lora_cache.delete(id)
+			e.lora_lru.delete(id)
+		}
+	} else if role == .controlnet {
+		if mut w := e.gpu_controlnet_cache[id] {
+			if act_stream != unsafe { nil } {
+				sync_stream_log(act_stream, 'evict_cached_adapter_by_id.controlnet')
+				if w.fp8_stream == act_stream {
+					w.fp8_stream = unsafe { nil }
+				}
+			}
+			free_gpu_weights(mut w)
+			e.gpu_controlnet_cache.delete(id)
+			e.controlnet_lru.delete(id)
+		}
+	}
 }

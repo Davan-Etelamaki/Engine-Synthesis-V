@@ -12046,12 +12046,34 @@ function imgStudioAgentClearToolTimers() {
         }
     });
 }
+function imgStudioAgentFailRunningTools(reason) {
+    const label = reason ? String(reason) : 'interrupted';
+    imgStudioAgentState.toolCards.forEach((rec) => {
+        if (!rec)
+            return;
+        if (rec.timerId) {
+            clearInterval(rec.timerId);
+            rec.timerId = null;
+        }
+        if (rec.card && rec.card.classList.contains('running')) {
+            rec.card.classList.remove('running');
+            rec.card.classList.add('err');
+            if (rec.icon) {
+                rec.icon.innerHTML = '';
+                rec.icon.textContent = '✗';
+                rec.icon.style.color = '#f87171';
+            }
+            if (rec.meta)
+                rec.meta.textContent = label;
+        }
+    });
+}
 function imgStudioAgentStopRun() {
     const curAbort = imgStudioAgentState.activeAbort;
     imgStudioAgentState.runSeq++;
     imgStudioAgentState.activeAbort = null;
     imgStudioAgentState.running = false;
-    imgStudioAgentClearToolTimers();
+    imgStudioAgentFailRunningTools('stopped');
     if (curAbort) {
         if (imgStudioAiEditAbortController === curAbort)
             imgStudioAiEditAbortController = null;
@@ -13185,7 +13207,7 @@ function imgStudioAgentHandleEvent(eventName, payload) {
         imgStudioAgentSyncBadge();
     }
     else if (eventName === 'error') {
-        imgStudioAgentClearToolTimers();
+        imgStudioAgentFailRunningTools('interrupted');
         const code = ev.code ? '[' + String(ev.code) + '] ' : '';
         const msg = ev.message ? String(ev.message) : 'agent error';
         imgStudioAgentSetStatus(code + msg, true);
@@ -13393,21 +13415,34 @@ async function imgStudioAgentRun(opts) {
             const txt = await resp.text();
             throw new Error('/v1/image/agent/edit -> HTTP ' + resp.status + ': ' + txt.slice(0, 400));
         }
+        let sawTerminalEvent = false;
         await imgStudioAgentParseSseStream(resp, (evName, payload) => {
             if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)
                 return;
+            if (evName === 'done' || evName === 'error')
+                sawTerminalEvent = true;
             imgStudioAgentHandleEvent(evName, payload);
         });
+        if (mySeq !== imgStudioAgentState.runSeq || imgStudioAgentState.activeAbort !== aiAbort)
+            return;
+        if (!sawTerminalEvent)
+            throw new Error('Connection lost (server restarted or crashed mid-run).');
     }
     catch (e) {
         if (mySeq !== imgStudioAgentState.runSeq)
             return;
         if (e && e.name === 'AbortError') {
+            imgStudioAgentFailRunningTools('stopped');
             imgStudioAgentSetStatus('Stopped', false);
         }
         else {
             const msg = e && e.message ? e.message : String(e);
+            imgStudioAgentFailRunningTools('interrupted');
             imgStudioAgentSetStatus(msg, true);
+            const body = imgStudioAgentGetOrCreateAssistantMsg('err_' + Date.now());
+            if (body)
+                body.textContent = msg;
+            imgStudioAgentScrollLog();
         }
     }
     finally {
@@ -13416,6 +13451,7 @@ async function imgStudioAgentRun(opts) {
         if (imgStudioAgentState.activeAbort === aiAbort) {
             imgStudioAgentState.activeAbort = null;
             imgStudioAgentState.running = false;
+            imgStudioAgentClearToolTimers();
         }
         if (typeof imgStudioEndAbortableOp === 'function')
             imgStudioEndAbortableOp(aiAbort);

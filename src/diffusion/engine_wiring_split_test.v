@@ -274,3 +274,60 @@ fn test_resolve_clip_l_prefix_all_cases() {
 	assert !use_bundled_te
 	assert resolve_clip_l_prefix('', &te, use_bundled_te) == 'clip_l'
 }
+
+fn test_detach_runtime_stream_clears_matching_borrowed_streams() {
+	dead_stream := cuda.Stream(unsafe { voidptr(u64(0xDEAD1)) })
+	live_stream := cuda.Stream(unsafe { voidptr(u64(0xBEEF2)) })
+	mut eng := new_diffusion_engine(DiffusionEngineConfig{
+		lora_cache_bytes:       u64(1024 * 1024)
+		controlnet_cache_bytes: u64(1024 * 1024)
+	})
+	eng.active_gpu_weights = &GpuModelWeights{
+		arch:       .sdxl
+		fp8_stream: dead_stream
+	}
+	eng.gpu_lora_cache['l_dead'] = GpuModelWeights{
+		arch:       .sdxl
+		fp8_stream: dead_stream
+	}
+	eng.gpu_lora_cache['l_other'] = GpuModelWeights{
+		arch:       .sdxl
+		fp8_stream: live_stream
+	}
+	eng.gpu_controlnet_cache['c_dead'] = GpuModelWeights{
+		arch:       .sdxl
+		fp8_stream: dead_stream
+	}
+	eng.gpu_controlnet_cache['c_other'] = GpuModelWeights{
+		arch:       .sdxl
+		fp8_stream: live_stream
+	}
+
+	// Nil dead_stream is a safe no-op.
+	detach_runtime_stream(mut eng, unsafe { nil })
+	assert eng.active_gpu_weights.fp8_stream == dead_stream
+	l_other_0 := eng.gpu_lora_cache['l_other'] or { panic('missing l_other') }
+	assert l_other_0.fp8_stream == live_stream
+
+	// Detaching dead_stream clears every matching borrowed reference while preserving live_stream.
+	detach_runtime_stream(mut eng, dead_stream)
+	assert eng.active_gpu_weights.fp8_stream == unsafe { nil }
+	l_dead_1 := eng.gpu_lora_cache['l_dead'] or { panic('missing l_dead') }
+	c_dead_1 := eng.gpu_controlnet_cache['c_dead'] or { panic('missing c_dead') }
+	l_other_1 := eng.gpu_lora_cache['l_other'] or { panic('missing l_other') }
+	c_other_1 := eng.gpu_controlnet_cache['c_other'] or { panic('missing c_other') }
+	assert l_dead_1.fp8_stream == unsafe { nil }
+	assert c_dead_1.fp8_stream == unsafe { nil }
+	assert l_other_1.fp8_stream == live_stream
+	assert c_other_1.fp8_stream == live_stream
+
+	// Evicting detached cached adapters frees cleanly without dereferencing dead_stream.
+	eng.evict_cached_adapter_by_id('l_dead', .lora)
+	eng.evict_cached_adapter_by_id('c_dead', .controlnet)
+	assert 'l_dead' !in eng.gpu_lora_cache
+	assert 'c_dead' !in eng.gpu_controlnet_cache
+
+	// Clean up test handles without invoking stream_synchronize on synthetic pointers.
+	detach_runtime_stream(mut eng, live_stream)
+	free_all_gpu_resources(mut eng)
+}

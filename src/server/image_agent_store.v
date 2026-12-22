@@ -2,6 +2,7 @@
 // Agentic Image Edit Session (/v1/image/agent/edit & /commit).
 module server
 
+import crypto.sha256
 import json2
 import sync
 import time
@@ -12,13 +13,16 @@ const image_agent_max_thumb_dim = 512
 const image_agent_max_ref_attachments = 8
 const image_agent_max_ref_b64_bytes = 20 * 1024 * 1024
 const image_agent_per_turn_timeout_ms = i64(60_000)
-const image_agent_total_deadline_ms = i64(24) * 60 * 60 * 1000
+const image_agent_total_deadline_ms = i64(10) * 60 * 1000
+const image_agent_default_max_turns = 12
+const image_agent_max_turns_cap = 16
+const image_agent_max_diffusion_calls = 4
 const image_agent_max_messages = 64
 const image_agent_max_history_seed = 20
 const image_agent_max_history_item_chars = 2000
 const image_agent_allowed_ui_actions = ['set_params', 'set_prompt', 'set_controlnet',
-	'apply_scan_to_art', 'toggle_compare', 'undo', 'redo', 'flatten', 'clear_mask',
-	'open_export', 'run_layer_ops', 'save_skill', 'delete_skill']
+	'apply_scan_to_art', 'toggle_compare', 'undo', 'redo', 'flatten', 'clear_mask', 'open_export',
+	'run_layer_ops', 'save_skill', 'delete_skill']
 
 struct ImageAgentStagedLayer {
 	layer_id         string
@@ -93,6 +97,7 @@ mut:
 	grounding_every_turns int
 	pending_question      string
 	pending_options       []string
+	seen_mutating_calls   map[string]bool
 }
 
 fn sanitize_agent_session_id(raw string) string {
@@ -118,9 +123,88 @@ fn sanitize_agent_session_id(raw string) string {
 
 fn clamp_agent_max_turns(raw int) int {
 	if raw <= 0 {
-		return 0
+		return image_agent_default_max_turns
+	}
+	if raw > image_agent_max_turns_cap {
+		return image_agent_max_turns_cap
 	}
 	return raw
+}
+
+fn is_dedup_guarded_agent_tool(tool_name string) bool {
+	return tool_name in ['run_diffusion_edit', 'run_layer_ops']
+}
+
+fn canonical_json_any(v json2.Any) string {
+	if v is map[string]json2.Any {
+		m := v.as_map()
+		mut keys := m.keys()
+		keys.sort()
+		mut parts := []string{cap: keys.len}
+		for k in keys {
+			parts << '${jstr(k)}:${canonical_json_any(m[k] or { json2.Null{} })}'
+		}
+		return '{${parts.join(',')}}'
+	}
+	if v is []json2.Any {
+		arr := v.as_array()
+		mut parts := []string{cap: arr.len}
+		for item in arr {
+			parts << canonical_json_any(item)
+		}
+		return '[${parts.join(',')}]'
+	}
+	return v.json_str()
+}
+
+fn agent_tool_call_fingerprint(tool_name string, args_json string) string {
+	trimmed := args_json.trim_space()
+	canonical := if trimmed.len == 0 {
+		'{}'
+	} else if dec := json2.decode[json2.Any](trimmed) {
+		canonical_json_any(dec)
+	} else {
+		trimmed
+	}
+	return sha256.hexhash('${tool_name}:${canonical}')
+}
+
+fn check_agent_tool_guards(mut s ImageAgentSession, tool_name string, args_json string, turn_diffusion_calls int) ?ImageAgentToolOutcome {
+	if tool_name == 'run_diffusion_edit' && turn_diffusion_calls >= 1 {
+		msg := 'Only one run_diffusion_edit call is allowed per turn. Inspect the result of the first edit before deciding whether another pass is needed.'
+		return ImageAgentToolOutcome{
+			ok:          false
+			error_code:  'parallel_diffusion_rejected'
+			result_json: '{"ok":false,"error_code":"parallel_diffusion_rejected","message":${jstr(msg)}}'
+			summary:     msg
+		}
+	}
+	if is_dedup_guarded_agent_tool(tool_name) {
+		fp := agent_tool_call_fingerprint(tool_name, args_json)
+		s.mu.@lock()
+		seen := s.seen_mutating_calls[fp]
+		s.mu.unlock()
+		if seen {
+			msg := 'Duplicate identical ${tool_name} call rejected. Change your strategy or parameters, or stop and report your best result to the user.'
+			return ImageAgentToolOutcome{
+				ok:          false
+				error_code:  'duplicate_tool_call'
+				result_json: '{"ok":false,"error_code":"duplicate_tool_call","tool":${jstr(tool_name)},"message":${jstr(msg)}}'
+				summary:     msg
+			}
+		}
+	}
+	return none
+}
+
+fn record_agent_mutating_call_fingerprint(mut s ImageAgentSession, tool_name string, args_json string) {
+	if !is_dedup_guarded_agent_tool(tool_name) {
+		return
+	}
+	fp := agent_tool_call_fingerprint(tool_name, args_json)
+	s.mu.@lock()
+	s.seen_mutating_calls[fp] = true
+	s.mu.unlock()
 }
 
 fn normalize_reasoning_effort(raw string) string {
@@ -348,4 +432,67 @@ fn parse_agent_client_layers_json(req_map map[string]json2.Any) (string, string)
 		return '', '[]'
 	}
 	return '${rows.len} client layer(s)', '[${rows.join(',')}]'
+}
+
+fn compute_rgba_diff_info(a []u8, aw int, ah int, b []u8, bw int, bh int) (f64, string) {
+	if b.len == 0 || bw <= 0 || bh <= 0 {
+		return -1.0, 'no_reference'
+	}
+	if a.len == 0 || aw <= 0 || ah <= 0 {
+		return -1.0, 'no_image'
+	}
+	if aw != bw || ah != bh || a.len != b.len {
+		return -1.0, 'dimension_mismatch'
+	}
+	mut sum := i64(0)
+	n_px := aw * ah
+	for i := 0; i < n_px; i++ {
+		idx := i * 4
+		dr := int(a[idx]) - int(b[idx])
+		dg := int(a[idx + 1]) - int(b[idx + 1])
+		db := int(a[idx + 2]) - int(b[idx + 2])
+		sum += i64(if dr < 0 { -dr } else { dr }) + i64(if dg < 0 { -dg } else { dg }) +
+			i64(if db < 0 { -db } else { db })
+	}
+	return f64(sum) / f64(i64(n_px) * 3), 'ok'
+}
+
+fn format_diff_value_and_status(diff f64, status string) (string, string) {
+	if status == 'ok' && diff >= 0.0 {
+		return '${diff:.3f}', '${diff / 255.0:.4f}'
+	}
+	return 'null', 'null'
+}
+
+fn format_staged_diff_fields_json(st ImageAgentStagedLayer, base_w int, base_h int) string {
+	base_status := if st.diff_base_status.len > 0 {
+		st.diff_base_status
+	} else if st.diff_vs_base >= 0.0 {
+		'ok'
+	} else {
+		'dimension_mismatch'
+	}
+	prev_status := if st.diff_prev_status.len > 0 {
+		st.diff_prev_status
+	} else if st.diff_vs_prev >= 0.0 {
+		'ok'
+	} else {
+		'no_previous_layer'
+	}
+	base_val, base_norm := format_diff_value_and_status(st.diff_vs_base, base_status)
+	prev_val, prev_norm := format_diff_value_and_status(st.diff_vs_prev, prev_status)
+	overall := if base_status != 'ok' {
+		base_status
+	} else if prev_status != 'ok' {
+		prev_status
+	} else {
+		'ok'
+	}
+	mut extra := ''
+	if base_status == 'dimension_mismatch' {
+		extra += ',"dims_a":"${st.width}x${st.height}","dims_b":"${base_w}x${base_h}"'
+	} else if prev_status == 'dimension_mismatch' && st.prev_width > 0 && st.prev_height > 0 {
+		extra += ',"dims_a":"${st.width}x${st.height}","dims_b":"${st.prev_width}x${st.prev_height}"'
+	}
+	return '"mean_abs_diff_vs_base":${base_val},"mean_abs_diff_vs_base_norm":${base_norm},"mean_abs_diff_vs_prev":${prev_val},"mean_abs_diff_vs_prev_norm":${prev_norm},"diff_status":${jstr(overall)},"prev_diff_status":${jstr(prev_status)}${extra}'
 }

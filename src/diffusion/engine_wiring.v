@@ -275,41 +275,21 @@ fn active_gpu_stream(eng &DiffusionEngine) cuda.Stream {
 	return unsafe { nil }
 }
 
-// evict_cached_adapter_by_id releases a single cached GPU LoRA or ControlNet
-// entry when evicted by VramResidencyManager.
-fn (mut e DiffusionEngine) evict_cached_adapter_by_id(id string, role media.ComponentRole) {
-	act_stream := active_gpu_stream(&e)
-	if role == .lora {
-		if mut w := e.gpu_lora_cache[id] {
-			if act_stream != unsafe { nil } {
-				sync_stream_log(act_stream, 'evict_cached_adapter_by_id.lora')
-			}
-			free_gpu_weights(mut w)
-			e.gpu_lora_cache.delete(id)
-			e.lora_lru.delete(id)
-		}
-	} else if role == .controlnet {
-		if mut w := e.gpu_controlnet_cache[id] {
-			if act_stream != unsafe { nil } {
-				sync_stream_log(act_stream, 'evict_cached_adapter_by_id.controlnet')
-			}
-			free_gpu_weights(mut w)
-			e.gpu_controlnet_cache.delete(id)
-			e.controlnet_lru.delete(id)
-		}
-	}
-}
-
 // free_active_gpu_runtimes releases the active Qwen or multi-arch GPU runtime
 // if loaded and removes any dynamically auto-wired GPU backend entry.
 fn free_active_gpu_runtimes(mut eng DiffusionEngine) {
 	if eng.active_qwen_rt != unsafe { nil } {
+		if eng.active_qwen_rt.has_stream && eng.active_qwen_rt.stream != unsafe { nil } {
+			sync_stream_log(eng.active_qwen_rt.stream, 'free_active_gpu_runtimes.qwen')
+			detach_runtime_stream(mut eng, eng.active_qwen_rt.stream)
+		}
 		eng.active_qwen_rt.free()
 		eng.active_qwen_rt = unsafe { nil }
 	}
 	if eng.active_multi_rt != unsafe { nil } {
 		if eng.active_multi_rt.has_stream && eng.active_multi_rt.stream != unsafe { nil } {
 			sync_stream_log(eng.active_multi_rt.stream, 'free_active_gpu_runtimes')
+			detach_runtime_stream(mut eng, eng.active_multi_rt.stream)
 		}
 		eng.active_multi_rt.free()
 		eng.active_multi_rt = unsafe { nil }
@@ -1151,7 +1131,11 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 							active_rt.clear_control_lora()
 							free_live_gpu_lora_temps(ctrl_flat, active_rt.stream)
 						}
-						active_rt.set_preview_callback(eng.preview_cb, if eng.preview_cb != unsafe { nil } { 4 } else { 0 })
+						active_rt.set_preview_callback(eng.preview_cb, if eng.preview_cb != unsafe { nil } {
+							4
+						} else {
+							0
+						})
 						active_rt.cancel_check = eng.cancel_check
 						active_rt.progress_cb = bridge_step_progress_cb(eng.progress_cb)
 						defer {
@@ -1474,7 +1458,11 @@ pub fn (mut e DiffusionEngine) run_gpu_linear_and_denoise(layer_name string, x_b
 		e.gpu_run_stats.lora_calls += u64(loras.len)
 		if lat_n > 0 {
 			c_cur := if use_dpmpp && d_prev_f32 != unsafe { nil } { f32(1.5) * dt } else { dt }
-			c_prev := if use_dpmpp && d_prev_f32 != unsafe { nil } { f32(-0.5) * dt } else { f32(0.0) }
+			c_prev := if use_dpmpp && d_prev_f32 != unsafe { nil } {
+				f32(-0.5) * dt
+			} else {
+				f32(0.0)
+			}
 			gpu_denoise_step_f32(x_f32, uncond_f32, cond_f32, cfg_out_f32, d_prev_f32, next_x_f32,
 				lat_n, guidance_scale, e.default_rescale_phi, dt, use_dpmpp, 1.0, c_cur, c_prev, stream)!
 			e.gpu_run_stats.steps++

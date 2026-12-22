@@ -178,18 +178,35 @@ fn read_all_conn(mut conn net.TcpConn) string {
 }
 
 fn test_agent_bounds_and_sanitization() {
-	assert clamp_agent_max_turns(0) == 0
-	assert clamp_agent_max_turns(-5) == 0
+	assert clamp_agent_max_turns(0) == 12
+	assert clamp_agent_max_turns(-5) == 12
 	assert clamp_agent_max_turns(5) == 5
-	assert clamp_agent_max_turns(99) == 99
-	assert clamp_agent_max_turns(500) == 500
-	assert image_agent_total_deadline_ms == i64(86_400_000)
+	assert clamp_agent_max_turns(16) == 16
+	assert clamp_agent_max_turns(99) == 16
+	assert clamp_agent_max_turns(100) == 16
+	assert image_agent_total_deadline_ms == i64(600_000)
+	assert image_agent_max_diffusion_calls == 4
 	assert normalize_reasoning_effort('low') == 'low'
 	assert normalize_reasoning_effort('HIGH') == 'high'
 	assert normalize_reasoning_effort('none') == 'medium'
 	assert normalize_reasoning_effort('') == 'medium'
 	assert sanitize_agent_session_id('sess_01-ok.a') == 'sess_01-ok.a'
 	assert sanitize_agent_session_id('bad/id;rm').contains('/') == false
+	// Anti-loop guards: parallel_diffusion_rejected and duplicate_tool_call (with key-order normalization).
+	mut g := ImageAgentSession{
+		session_id: 'sess_guard_1'
+	}
+	assert check_agent_tool_guards(mut g, 'run_diffusion_edit', '{"prompt":"a","steps":4}', 0) == none
+	par := check_agent_tool_guards(mut g, 'run_diffusion_edit', '{"prompt":"b"}', 1) or { panic('expected block') }
+	assert !par.ok && par.error_code == 'parallel_diffusion_rejected'
+	assert check_agent_tool_guards(mut g, 'run_deterministic_ops', '{"ops":[]}', 1) == none
+	record_agent_mutating_call_fingerprint(mut g, 'run_diffusion_edit', '{"prompt":"a","steps":4}')
+	dup := check_agent_tool_guards(mut g, 'run_diffusion_edit', '{ "steps": 4, "prompt": "a" }', 0) or { panic('expected dup') }
+	assert !dup.ok && dup.error_code == 'duplicate_tool_call'
+	assert check_agent_tool_guards(mut g, 'run_diffusion_edit', '{"prompt":"b","steps":4}', 0) == none
+	record_agent_mutating_call_fingerprint(mut g, 'run_layer_ops', '{"ops":[{"op":"stack.flatten"}]}')
+	dup_l := check_agent_tool_guards(mut g, 'run_layer_ops', '{"ops":[{"op":"stack.flatten"}]}', 0) or { panic('expected layer dup') }
+	assert !dup_l.ok && dup_l.error_code == 'duplicate_tool_call'
 }
 
 fn test_agent_multiturn_thinking_and_tools_loopback() {
@@ -233,7 +250,7 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 
 	raw_sse := read_all_conn(mut client_conn)
 	assert raw_sse.contains('event: session')
-	assert raw_sse.contains('"max_turns":25')
+	assert raw_sse.contains('"max_turns":16')
 	assert raw_sse.contains('event: thinking')
 	assert raw_sse.contains('First inspect assets.')
 	assert raw_sse.contains('event: tool_start')
@@ -395,17 +412,17 @@ fn test_agent_ask_user_pause_and_resume() {
 	assert sse1.contains('Warm or cool grade?')
 	assert sse1.contains('"status":"waiting_user"')
 
-	// High diffusion_calls counter is telemetry-only and must not reject edits.
+	// Diffusion edit budget enforced at image_agent_max_diffusion_calls.
 	mut local_sess := ImageAgentSession{
 		session_id:      'sess_ask_local'
 		base_image_b64:  img_b64
-		diffusion_calls: 500
+		diffusion_calls: image_agent_max_diffusion_calls
 	}
-	high_count := exec_agent_diffusion_edit(mut local_sess, map[string]json2.Any{},
+	budget_hit := exec_agent_diffusion_edit(mut local_sess, map[string]json2.Any{},
 		get_image_interrupt_epoch())
-	assert high_count.ok == false
-	assert high_count.error_code != 'max_diffusion_calls_reached'
-	assert high_count.error_code == 'missing_prompt'
+	assert budget_hit.ok == false
+	assert budget_hit.error_code == 'diffusion_budget_exhausted'
+	assert budget_hit.result_json.contains('"diffusion_budget_exhausted"')
 
 	// Turn 2: resume statelessly via chat_history + image_b64 + user_reply.
 	mut pair_ln2, mut srv2, mut cli2 := open_loopback_conn_pair()
@@ -1143,44 +1160,18 @@ fn test_agent_audit_ab_regressions() {
 	_, mut h := agent_test_handler()
 	img_b64 := make_agent_test_png_b64(8, 8, 20, 40, 60)
 	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
-	r_get := h.handle_image_agent_commit(http.Request{
-		method: .get
-		data:   ''
-	})
+	r_get := h.handle_image_agent_commit(http.Request{ method: .get, data: '' })
 	assert r_get.status_code == 405
-	r_bad_act := h.handle_image_agent_commit(http.Request{
-		method: .post
-		data:   '{"action":"delete"}'
-	})
+	r_bad_act := h.handle_image_agent_commit(http.Request{ method: .post, data: '{"action":"delete"}' })
 	assert r_bad_act.status_code == 400
-	r_no_id := h.handle_image_agent_commit(http.Request{
-		method: .post
-		data:   '{"action":"accept"}'
-	})
+	r_no_id := h.handle_image_agent_commit(http.Request{ method: .post, data: '{"action":"accept"}' })
 	assert r_no_id.status_code == 400
-	r1 := h.handle_image_agent_commit(http.Request{
-		method: .post
-		data:   '{"session_id":"sess_stateless_1","action":"accept","layer_id":"S1","kind":"mask"}'
-	})
-	assert r1.status_code == 200
-	assert r1.body.contains('"kind":"mask"')
-	assert r1.body.contains('"stateless":true')
-	r2 := h.handle_image_agent_commit(http.Request{
-		method: .post
-		data:   '{"session_id":"sess_stateless_1","action":"reject","layer_id":"S1"}'
-	})
-	assert r2.status_code == 200
-	assert r2.body.contains('"removed":true')
-	assert r2.body.contains('"kind":"image"')
-	assert r2.body.contains('"stateless":true')
-	r3 := h.handle_image_agent_commit(http.Request{
-		method: .post
-		data:   '{"session_id":"sess_stateless_1","action":"revert"}'
-	})
-	assert r3.status_code == 200
-	assert r3.body.contains('"reverted":true')
-	assert r3.body.contains('"kind":"image"')
-	assert r3.body.contains('"stateless":true')
+	r1 := h.handle_image_agent_commit(http.Request{ method: .post, data: '{"session_id":"sess_stateless_1","action":"accept","layer_id":"S1","kind":"mask"}' })
+	assert r1.status_code == 200 && r1.body.contains('"kind":"mask"') && r1.body.contains('"stateless":true')
+	r2 := h.handle_image_agent_commit(http.Request{ method: .post, data: '{"session_id":"sess_stateless_1","action":"reject","layer_id":"S1"}' })
+	assert r2.status_code == 200 && r2.body.contains('"removed":true') && r2.body.contains('"kind":"image"') && r2.body.contains('"stateless":true')
+	r3 := h.handle_image_agent_commit(http.Request{ method: .post, data: '{"session_id":"sess_stateless_1","action":"revert"}' })
+	assert r3.status_code == 200 && r3.body.contains('"reverted":true') && r3.body.contains('"kind":"image"') && r3.body.contains('"stateless":true')
 
 	// 4. trim_agent_messages_locked preserves Turn 1 user instruction + base image.
 	mut ts := ImageAgentSession{

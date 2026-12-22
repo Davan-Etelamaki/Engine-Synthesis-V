@@ -448,11 +448,11 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		'Prefer localized masked passes over full-frame regeneration: run_diffusion_edit automatically applies active selection (preferred) or mask, so build a tight mask via run_selection_mask before localized edits, invert (sel.modify(mode="invert")) for background swaps, and clear stale selections/masks before global passes. ' +
 		'Do not change canvas width/height mid-edit unless explicitly requested. ' +
 		'run_layer_ops (stack.*, style.clear, draw.text, svg) is client-only and queued — run it after server pixel edits so server edits never read pre-run_layer_ops state. ' +
-		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). ${arch_guidance} ' +
+		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). run_diffusion_edit is capped at ${image_agent_max_diffusion_calls} calls per request; avoid repeated identical edits, and harmonization is optional and at most 1 pass. ${arch_guidance} ' +
 		'Tool visual previews arrive as downscaled <=${image_agent_max_thumb_dim}px thumbnails in the follow-up message after tool execution. ' +
 		'On inspect_result, compare silhouette, proportions, framing, alignment, lighting/color match, edge artifacts, and unrequested drift against the original reference before finishing. ' +
 		'Current canvas: ${s.base_width}x${s.base_height}, has_selection=${s.selection_b64.len > 0}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}, active_arch=${active_arch}.${model_defaults_note}${orig_goal_note} ' +
-		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
+		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. On diffusion_budget_exhausted, summarize your best result and finish; on duplicate_tool_call or parallel_diffusion_rejected, inspect/replan instead of repeating. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
 
@@ -1264,6 +1264,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		mut batch_lead_override := ''
 		mut turn_called_inspect := false
 		mut all_setup_only := true
+		mut turn_diffusion_calls := 0
 		for tc_idx, tc in turn_res.tool_calls {
 			if !is_setup_only_agent_tool(tc.name) {
 				all_setup_only = false
@@ -1279,9 +1280,27 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			start_summary := summarize_agent_tool_call(tc.name, tc.arguments)
 			_ = write_agent_sse_event(mut conn, 'tool_start', '{"turn":${turn},"call_id":${jstr(tc.id)},"tool":${jstr(tc.name)},"summary":${jstr(start_summary)}}')
 			t0 := time.sys_mono_now()
-			outcome := execute_agent_tool_call_with_ctx(mut sess, tc.name, tc.arguments,
-				entry_epoch, req_id, mut tool_ctx)
+			outcome := if blocked := check_agent_tool_guards(mut sess, tc.name, tc.arguments,
+				turn_diffusion_calls)
+			{
+				blocked
+			} else {
+				if tc.name == 'run_diffusion_edit' {
+					turn_diffusion_calls++
+				}
+				exec_out := execute_agent_tool_call_with_ctx(mut sess, tc.name, tc.arguments,
+					entry_epoch, req_id, mut tool_ctx)
+				if exec_out.error_code !in ['grounding_required', 'parallel_diffusion_rejected',
+					'cancelled', 'duplicate_tool_call', 'diffusion_budget_exhausted'] {
+					record_agent_mutating_call_fingerprint(mut sess, tc.name, tc.arguments)
+				}
+				exec_out
+			}
 			elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
+			sess.mu.@lock()
+			diff_calls_now := sess.diffusion_calls
+			sess.mu.unlock()
+			eprintln('[image-agent] tool=${tc.name} ok=${outcome.ok} err=${outcome.error_code} ms=${elapsed_ms:.2f} diff_calls=${diff_calls_now}')
 			if tc.name !in ['web_search', 'web_fetch'] {
 				_ = log_tool_execution(req_id, session_id, tc.name, outcome.ok, i64(elapsed_ms))
 			}
