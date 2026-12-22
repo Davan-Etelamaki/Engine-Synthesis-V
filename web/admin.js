@@ -11622,7 +11622,7 @@ const imgStudioAgentState = {
     turnTextBuf: new Map(),
     running: false,
     runSeq: 0,
-    maxTurns: 12,
+    maxTurns: 0,
     staged: [],
     attachments: [],
     attachEpoch: 0,
@@ -13197,8 +13197,8 @@ function imgStudioAgentHandleEvent(eventName, payload) {
     if (eventName === 'session') {
         if (ev.session_id)
             imgStudioAgentState.sessionId = String(ev.session_id);
-        if (ev.max_turns)
-            imgStudioAgentState.maxTurns = Number(ev.max_turns) || 12;
+        if (ev.max_turns !== undefined && ev.max_turns !== null)
+            imgStudioAgentState.maxTurns = Number(ev.max_turns) || 0;
         imgStudioAgentSetStatus(ev.status ? String(ev.status) : 'Ready', false);
         imgStudioAgentSyncBadge();
     }
@@ -13440,7 +13440,7 @@ async function imgStudioAgentRun(opts) {
             mask_b64: hasMask && typeof imgStudioExportMaskB64 === 'function' ? imgStudioExportMaskB64() : '',
             active_model: info && info.name ? String(info.name) : '',
             reasoning_effort: reasoningEffort,
-            max_turns: 12,
+            max_turns: 0,
         }
         : {
             session_id: '',
@@ -13450,7 +13450,7 @@ async function imgStudioAgentRun(opts) {
             mask_b64: hasMask && typeof imgStudioExportMaskB64 === 'function' ? imgStudioExportMaskB64() : '',
             active_model: info && info.name ? String(info.name) : '',
             reasoning_effort: reasoningEffort,
-            max_turns: 12,
+            max_turns: 0,
         };
     if (imgStudioAgentState.originalGoal)
         body.original_goal = imgStudioAgentState.originalGoal;
