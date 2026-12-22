@@ -26,6 +26,7 @@ JOBS="${DEFAULT_JOBS}"
 SEED=42
 OUT_FILE="/tmp/esv_mutation_report.jsonl"
 TIMEOUT_SEC=30
+MAX_FALLBACK_TESTS=6
 SELF_TEST=0
 INTERNAL_RUN_ONE=0
 INTERNAL_SNAP=""
@@ -190,6 +191,87 @@ classify_result() {
         fi
     fi
     printf 'KILLED'
+}
+
+# Resolve the minimal test suite for a single mutated file.
+# 1. Prefer matching <stem>_test.v and <stem>*_test.v files in the same dir.
+# 2. Only when zero matching files exist, fall back to a bounded package set
+#    (capped at MAX_FALLBACK_TESTS).
+# Prints: "<suite_label>\t<space-separated test files>"
+resolve_test_suite() {
+    local fdir="$1"
+    local rel_file="$2"
+    local all_tests_str="$3"
+    local max_fallback="${4:-${MAX_FALLBACK_TESTS}}"
+
+    local stem pkg_base
+    stem="$(basename "${rel_file}" .v)"
+    pkg_base="$(basename "${fdir}")"
+
+    local -a all_tests=()
+    local -a exact_matches=()
+    local -a prefix_matches=()
+    local -a fallback_prio=()
+    local -a fallback_rest=()
+
+    local t tbase
+    for t in ${all_tests_str}; do
+        all_tests+=("${t}")
+        tbase="$(basename "${t}")"
+        if [[ "${tbase}" == "${stem}_test.v" ]]; then
+            exact_matches+=("${t}")
+        elif [[ "${tbase}" == "${stem}"*_test.v ]]; then
+            prefix_matches+=("${t}")
+        fi
+        if [[ "${tbase}" == "${pkg_base}_test.v" || "${tbase}" == *_logic_test.v || "${tbase}" == *_regression_test.v ]]; then
+            fallback_prio+=("${t}")
+        else
+            fallback_rest+=("${t}")
+        fi
+    done
+
+    local total="${#all_tests[@]}"
+    if [[ "${total}" -eq 0 ]]; then
+        return 1
+    fi
+
+    local -a chosen=()
+    local label=""
+    if [[ "${#exact_matches[@]}" -gt 0 || "${#prefix_matches[@]}" -gt 0 ]]; then
+        chosen=("${exact_matches[@]}" "${prefix_matches[@]}")
+        if [[ "${#chosen[@]}" -eq 1 ]]; then
+            label="${chosen[0]}"
+        else
+            local -a base_names=()
+            local c
+            for c in "${chosen[@]}"; do
+                base_names+=("$(basename "${c}")")
+            done
+            local joined
+            joined="$(IFS=,; printf '%s' "${base_names[*]}")"
+            label="${fdir}:[${joined}]"
+        fi
+    else
+        local -a pool=("${fallback_prio[@]}" "${fallback_rest[@]}")
+        local limit="${max_fallback}"
+        if [[ "${limit}" -gt "${#pool[@]}" ]]; then
+            limit="${#pool[@]}"
+        fi
+        local i
+        for ((i = 0; i < limit; i++)); do
+            chosen+=("${pool[${i}]}")
+        done
+        local -a base_names=()
+        local c
+        for c in "${chosen[@]}"; do
+            base_names+=("$(basename "${c}")")
+        done
+        local joined
+        joined="$(IFS=,; printf '%s' "${base_names[*]}")"
+        label="${fdir}:fallback(${#chosen[@]}/${total}):[${joined}]"
+    fi
+
+    printf '%s\t%s\n' "${label}" "${chosen[*]}"
 }
 
 # Build a single JSONL line safely via jq.
@@ -671,6 +753,30 @@ fn test_check_finite() {
 }
 EOF
 
+    cat > "${st_repo}/src/mut_smoke/other_test.v" <<'EOF'
+module mut_smoke
+
+fn test_other_unrelated() {
+	assert 1 + 1 == 2
+}
+EOF
+
+    # Verify stem-based suite resolution picks only sample_test.v and falls back cleanly.
+    local resolved_line resolved_label resolved_args
+    resolved_line="$(resolve_test_suite "src/mut_smoke" "src/mut_smoke/sample.v" "src/mut_smoke/other_test.v src/mut_smoke/sample_test.v" 1)"
+    IFS=$'\t' read -r resolved_label resolved_args <<< "${resolved_line}"
+    if [[ "${resolved_args}" != "src/mut_smoke/sample_test.v" ]]; then
+        echo "SELF-TEST FAIL: expected stem match src/mut_smoke/sample_test.v, got: ${resolved_args}" >&2
+        exit 1
+    fi
+    local fb_line fb_label fb_args
+    fb_line="$(resolve_test_suite "src/mut_smoke" "src/mut_smoke/unmatched.v" "src/mut_smoke/other_test.v src/mut_smoke/sample_test.v" 1)"
+    IFS=$'\t' read -r fb_label fb_args <<< "${fb_line}"
+    if [[ "${fb_label}" != *"fallback(1/2)"* ]]; then
+        echo "SELF-TEST FAIL: expected bounded fallback(1/2), got label=${fb_label} args=${fb_args}" >&2
+        exit 1
+    fi
+
     # 1. Verify clean baseline passes.
     local base_rc=0
     (
@@ -699,9 +805,15 @@ EOF
     fi
 
     select_mutants "${disc_tsv}" "${sel_raw}" "${SEED}" 4
-    LC_ALL=C awk -F '\t' '{
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", $1, $2, $3, $4, $5, $6, "src/mut_smoke", "src/mut_smoke/sample_test.v"
-    }' "${sel_raw}" > "${sel_tsv}"
+    : > "${sel_tsv}"
+    while IFS=$'\t' read -r mid rel_file line_num kind before_tok after_tok; do
+        local st_suite_line st_slabel st_sargs
+        st_suite_line="$(resolve_test_suite "src/mut_smoke" "${rel_file}" "src/mut_smoke/other_test.v src/mut_smoke/sample_test.v" 1)"
+        IFS=$'\t' read -r st_slabel st_sargs <<< "${st_suite_line}"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "${mid}" "${rel_file}" "${line_num}" "${kind}" "${before_tok}" "${after_tok}" "${st_slabel}" "${st_sargs}" \
+            >> "${sel_tsv}"
+    done < "${sel_raw}"
     local sel_count
     sel_count="$(wc -l < "${sel_tsv}" | tr -d ' ')"
 
@@ -797,8 +909,10 @@ select_mutants "${DISC_TSV}" "${SEL_RAW}" "${SEED}" "${MAX_MUTANTS}"
 : > "${SEL_TSV}"
 while IFS=$'\t' read -r mid rel_file line_num kind before_tok after_tok; do
     fdir="$(dirname "${rel_file}")"
-    slabel="${DIR_SUITE_LABEL[${fdir}]:-${fdir}}"
-    sargs="${DIR_SUITE_ARGS[${fdir}]:-}"
+    all_dir_tests="${DIR_SUITE_ARGS[${fdir}]:-}"
+    [[ -n "${all_dir_tests}" ]] || continue
+    suite_line="$(resolve_test_suite "${fdir}" "${rel_file}" "${all_dir_tests}" "${MAX_FALLBACK_TESTS}")"
+    IFS=$'\t' read -r slabel sargs <<< "${suite_line}"
     [[ -n "${sargs}" ]] || continue
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "${mid}" "${rel_file}" "${line_num}" "${kind}" "${before_tok}" "${after_tok}" "${slabel}" "${sargs}" \

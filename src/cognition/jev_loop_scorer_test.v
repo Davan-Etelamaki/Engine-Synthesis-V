@@ -297,8 +297,36 @@ fn test_holtzman_degradation_axes_and_fullwidth_folding() {
 	assert depths.len >= 1
 	assert leans.model == 'block'
 	assert leans.error_pairing == 'block'
-}
 
+	// Verify prog_lean requires both others_unique != 0 AND distinct >= 5 to pass (kills && -> ||).
+	f_others_only := JevFeatures{
+		others_unique: 1
+		distinct:      4
+		reps:          0
+	}
+	assert jev_filters(f_others_only, []JevDepthScore{}).progress == 'defer'
+
+	f_distinct_only := JevFeatures{
+		others_unique: 0
+		distinct:      5
+		reps:          0
+	}
+	assert jev_filters(f_distinct_only, []JevDepthScore{}).progress == 'defer'
+
+	f_prog_pass := JevFeatures{
+		others_unique: 1
+		distinct:      5
+		reps:          0
+	}
+	assert jev_filters(f_prog_pass, []JevDepthScore{}).progress == 'pass'
+
+	f_prog_block := JevFeatures{
+		others_unique: 0
+		distinct:      2
+		reps:          4
+	}
+	assert jev_filters(f_prog_block, []JevDepthScore{}).progress == 'block'
+}
 
 fn test_loop_breaker_session_scoping_and_live_tail_reset() {
 	mut tbl := new_loop_breaker_table()

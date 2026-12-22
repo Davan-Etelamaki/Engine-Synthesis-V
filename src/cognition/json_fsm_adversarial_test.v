@@ -338,11 +338,11 @@ fn test_d3_09_gr_forced_spec_preview_and_starvation_abort() {
 	// 2. gr_forced deterministic tokens: greedily packs forced bytes into longest vocab tokens.
 	vocab := [
 		'{"status":', // 0
-		'"',          // 1
-		'ok',         // 2
-		'err',        // 3
-		'}',          // 4
-		'bad',        // 5
+		'"', // 1
+		'ok', // 2
+		'err', // 3
+		'}', // 4
+		'bad', // 5
 	]
 	ftoks := g.forced_tokens(st0, vocab, 16)
 	assert ftoks == [0, 1]
@@ -357,7 +357,7 @@ fn test_d3_09_gr_forced_spec_preview_and_starvation_abort() {
 	branches := [
 		[0, 1, 2, 4], // all 4 valid
 		[0, 1, 5, 4], // fails at token 5 ('bad') -> 2 accepted
-		[5, 0, 1],    // fails at token 0 -> 0 accepted
+		[5, 0, 1], // fails at token 0 -> 0 accepted
 	]
 	br_acc := g.preview_draft_branches(st0, branches, vocab)
 	assert br_acc == [4, 2, 0]
@@ -382,4 +382,20 @@ fn test_d3_09_gr_forced_spec_preview_and_starvation_abort() {
 	assert !sg2.observe_step(false)
 	assert sg2.observe_step(false)
 	assert sg2.starved && sg2.reason == 'max_consecutive_rejects'
+
+	// 6. Non-complete state with completed alt frame (elem_idx == alt.len) must not OOB in union_first_byte_mask (kills && -> ||).
+	done_alt_len := g.rules[g.root_id].alts[0].len
+	st_done_frame := GbnfState{
+		stacks: [
+			[
+				GbnfPos{
+					rule_id:  g.root_id
+					alt_idx:  0
+					elem_idx: done_alt_len
+				},
+			],
+		]
+	}
+	assert !g.is_complete(st_done_frame)
+	assert g.forced_bytes(st_done_frame, 8).len == 0
 }

@@ -952,3 +952,52 @@ fn test_d3_10_unified_thinking_budget_and_landing() {
 		0, 4096)
 	assert !cfg_off.enable_thinking && cfg_off.budget_tokens == 0
 }
+
+fn test_mask_markdown_code_spans_fence_vs_double_backtick() {
+	// Triple-backtick fence opens a fenced block and masks interior content until closing fence.
+	fenced := 'before\n```\ninside_secret\n```\nafter'
+	masked_fence := mask_markdown_code_spans(fenced)
+	assert masked_fence.contains('before')
+	assert !masked_fence.contains('inside_secret')
+	assert masked_fence.contains('after')
+
+	// Double backticks followed by text must NOT open a fenced block (kills == -> != on fence opening).
+	double_bt := '``x\nkeep_me'
+	masked_double := mask_markdown_code_spans(double_bt)
+	assert masked_double.contains('keep_me')
+	assert masked_double.contains('x')
+
+	// Single-backtick inline span masks only its interior without opening a multiline fence.
+	inline_bt := '`tok`\nkeep_inline'
+	masked_inline := mask_markdown_code_spans(inline_bt)
+	assert !masked_inline.contains('tok')
+	assert masked_inline.contains('keep_inline')
+}
+
+fn test_jval_cmp_int_float_ordering_and_equality() {
+	i1 := JVal{
+		kind: .j_int
+		i:    1
+	}
+	f1 := JVal{
+		kind: .j_float
+		f:    1.0
+	}
+	f1_5 := JVal{
+		kind: .j_float
+		f:    1.5
+	}
+	f2 := JVal{
+		kind: .j_float
+		f:    2.0
+	}
+	// Equal numeric values must return 0 (kills < -> <= and > -> >=).
+	assert jval_cmp(i1, f1) == 0
+	assert jval_cmp(f1, i1) == 0
+	assert jval_cmp(f1, f1) == 0
+	// Strict ordering across int/float and float/float pairs.
+	assert jval_cmp(i1, f2) == -1
+	assert jval_cmp(f2, i1) == 1
+	assert jval_cmp(f1_5, f2) == -1
+	assert jval_cmp(f2, f1_5) == 1
+}
