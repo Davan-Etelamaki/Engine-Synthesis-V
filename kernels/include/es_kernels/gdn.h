@@ -370,6 +370,9 @@ es_status_t es_gdn_commit_step_all_f16state(
     int32_t num_layers,
     es_stream_t stream);
 
+/* Pre-allocate per-(device, stream) GDN decode scratch before CUDA stream capture. */
+es_status_t es_gdn_v2_prewarm_scratch(es_stream_t stream);
+
 /* Wave R-A: Fused GDN v2 f16-state decode + gated RMSNorm + suh + FWHT-128. */
 es_status_t es_gdn_step_v2_f16state_fused_norm_had(
     const void* qkv, const void* conv_w, const void* conv_b,

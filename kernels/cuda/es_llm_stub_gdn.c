@@ -150,6 +150,11 @@ es_status_t es_gdn_commit_step_all_f16state(
     return ES_ERR_UNSUPPORTED;
 }
 
+es_status_t es_gdn_v2_prewarm_scratch(es_stream_t stream) {
+    (void)stream;
+    return ES_ERR_UNSUPPORTED;
+}
+
 es_status_t es_gdn_step_v2_f16state_fused_norm_had(
     const void* qkv, const void* conv_w, const void* conv_b,
     void* base_conv_state, void* base_ssm_state,

@@ -1115,6 +1115,7 @@ fn test_gpu_weights_safetensors_load_and_validation() {
 	os.mkdir_all(bad_mtp_dir) or { panic(err) }
 	vwpg_write_tiny_config_json(bad_mtp_dir, true, 0, false) or { panic(err) }
 	vwpg_write_safetensors(os.join_path(bad_mtp_dir, 'model.safetensors'), [
+		SynthTensor{ name: 'lm_head.weight', dtype: 'F16', shape: [i64(vocab), i64(hidden)], data: vwpg_f16_bytes(vwpg_det_f16_weights(vocab * hidden, 76, 0.1, 0.0)) },
 		SynthTensor{ name: 'mtp.fc_hidden.weight', dtype: 'F16', shape: [i64(hidden), i64(hidden)], data: vwpg_f16_bytes(vwpg_det_f16_weights(hidden * hidden, 77, 0.05, 0.0)) },
 		SynthTensor{ name: 'mtp.fc_embedding.weight', dtype: 'F16', shape: [i64(hidden), i64(hidden)], data: vwpg_f16_bytes(vwpg_det_f16_weights(hidden * hidden, 78, 0.05, 0.0)) },
 	]) or { panic(err) }

@@ -529,7 +529,8 @@ int main() {
             }
         };
 
-        // 1. es_gdn_step_v2_f16state_ckpt_fused_norm_had
+        // 1. es_gdn_v2_prewarm_scratch + es_gdn_step_v2_f16state_ckpt_fused_norm_had
+        ES_CHECK(es_gdn_v2_prewarm_scratch(nullptr));
         CUDA_CHECK(cudaMemcpy(d_conv, h_conv0.data(), conv_n * sizeof(half), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_conv_r, h_conv0.data(), conv_n * sizeof(half), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_ssm16, h_ssm16.data(), ssm_n * sizeof(half), cudaMemcpyHostToDevice));

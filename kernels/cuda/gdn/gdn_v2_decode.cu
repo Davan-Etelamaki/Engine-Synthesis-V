@@ -1001,7 +1001,13 @@ static cudaError_t gdn_launch_step_vt(
             return cudaErrorInvalidValue;
         }
         gdn_ws = get_gdn_dec_scratch(cu_stream);
-        if (!gdn_ws) return cudaErrorMemoryAllocation;
+        if (!gdn_ws) {
+            if (es_internal::es_is_stream_capturing(cu_stream)) {
+                fprintf(stderr, "[gdn_launch_step_vt] scratch slot unavailable during CUDA stream capture (warm stream eagerly before capture)\n");
+                return cudaErrorStreamCaptureUnsupported;
+            }
+            return cudaErrorMemoryAllocation;
+        }
     }
     dim3 grid((unsigned)bsz, (unsigned)num_v_heads, (unsigned)v_tiles);
     dim3 block((unsigned)GDN_DEC_V_TILE, (unsigned)GDN_DEC_K_WARPS, 1);
@@ -1207,6 +1213,14 @@ es_status_t gdn_launch_step_proj_keep(
         return ES_ERR_CUDA;
     }
     return ES_OK;
+}
+
+extern "C" es_status_t es_gdn_v2_prewarm_scratch(es_stream_t stream) {
+    cudaStream_t cu_stream = (cudaStream_t)stream;
+    if (es_internal::es_is_stream_capturing(cu_stream)) {
+        return ES_ERR_INVALID_ARG;
+    }
+    return get_gdn_dec_scratch(cu_stream) ? ES_OK : ES_ERR_CUDA;
 }
 
 extern "C" es_status_t es_gdn_step_v2_f16state_fused_norm_had(

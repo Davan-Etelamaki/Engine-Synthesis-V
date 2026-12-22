@@ -337,10 +337,17 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 											new_pids << pid
 										}
 										if import_ok {
-											_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(prefix_keys[..skip_toks], new_pids, ps, ckpt_id,
+											ins_node, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(prefix_keys[..skip_toks], new_pids, ps, ckpt_id,
 												slab.photon_coarse_len)
 											if newly_inserted.len > 0 {
 												s.pt.pin_pages(newly_inserted)
+											}
+											if ins_node < 0 {
+												s.gdn_milestones.evict_slot(ckpt_id)
+											} else if s.radix_tree.last_replaced_ckpt >= 0
+												&& s.radix_tree.last_replaced_ckpt != ckpt_id {
+												s.gdn_milestones.evict_slot(s.radix_tree.last_replaced_ckpt)
+												s.radix_tree.last_replaced_ckpt = -1
 											}
 											canonical := s.radix_tree.match_prefix_full(prefix_keys[..skip_toks], ps)
 											attach_pids := if canonical.page_ids.len == best_k {

@@ -80,9 +80,16 @@ fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg config.RuntimeConfig, ps 
 									if pages_ok {
 										slab.slot_id_hist = hist
 										slab.photon_coarse_len = plen
-										_, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(j_prefix_keys[..snap_toks], prefix_pages, ps, ckpt_id, plen)
+										ins_node, newly_inserted := s.radix_tree.insert_prefix_with_state_tracked(j_prefix_keys[..snap_toks], prefix_pages, ps, ckpt_id, plen)
 										if newly_inserted.len > 0 {
 											s.pt.pin_pages(newly_inserted)
+										}
+										if ins_node < 0 {
+											s.gdn_milestones.evict_slot(ckpt_id)
+										} else if s.radix_tree.last_replaced_ckpt >= 0
+											&& s.radix_tree.last_replaced_ckpt != ckpt_id {
+											s.gdn_milestones.evict_slot(s.radix_tree.last_replaced_ckpt)
+											s.radix_tree.last_replaced_ckpt = -1
 										}
 										mut need_phash := false
 										for k := 0; k < prefix_pages.len; k++ {

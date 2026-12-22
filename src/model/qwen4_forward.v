@@ -846,9 +846,15 @@ pub fn (mut m Qwen4ExpModel) forward_step(batch ForwardBatch) !ForwardResult {
 				}
 			} else if m.graph_runner.should_capture(gkey) {
 				mut cap_started := true
-				m.graph_runner.begin_capture(gkey, m.streams.compute) or {
-					eprintln('[engine-synthesis] graph begin_capture fallback to eager (${gkey.str_key()}): ${err}')
+				if cuda.gdn_v2_prewarm_scratch(m.streams.compute) != 0 {
+					eprintln('[engine-synthesis] gdn_v2_prewarm_scratch failed; falling back to eager (${gkey.str_key()})')
 					cap_started = false
+				}
+				if cap_started {
+					m.graph_runner.begin_capture(gkey, m.streams.compute) or {
+						eprintln('[engine-synthesis] graph begin_capture fallback to eager (${gkey.str_key()}): ${err}')
+						cap_started = false
+					}
 				}
 				if cap_started {
 					mut capture_open := true

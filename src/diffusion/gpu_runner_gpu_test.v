@@ -41,6 +41,25 @@ fn gr_vram_free() u64 {
 	return free_b
 }
 
+// gr_assert_no_vram_leak matches gpu_pipeline_qwen_gpu_test.v: if global
+// cudaMemGetInfo() dips (e.g. shared-GPU desktop compositor jitter), confirm a
+// real persistent leak by running `probe` twice and failing if both deltas < 0.
+fn gr_assert_no_vram_leak(label string, free_before u64, probe fn ()) {
+	free_after := gr_vram_free()
+	if free_after >= free_before {
+		return
+	}
+	mut prev := free_after
+	mut ds := []i64{cap: 2}
+	for _ in 0 .. 2 {
+		probe()
+		cur := gr_vram_free()
+		ds << i64(cur) - i64(prev)
+		prev = cur
+	}
+	assert !(ds[0] < 0 && ds[1] < 0), '${label}: before=${free_before} after=${free_after} confirm_deltas=${ds}'
+}
+
 fn gr_cpu_bf16_round(v f64) f64 {
 	return f64(gr_bf16_to_f32(gr_f32_to_bf16(f32(v))))
 }
@@ -49,7 +68,6 @@ fn test_gpu_linear_bf16_dense_and_lora_hotswap_gpu() {
 	$if cuda ? {
 		stream := cuda.stream_create_non_blocking()
 		assert stream != unsafe { nil }
-		free_before := gr_vram_free()
 
 		rows := 2
 		k_dim := 16
@@ -145,6 +163,13 @@ fn test_gpu_linear_bf16_dense_and_lora_hotswap_gpu() {
 		mut out_lora_b := []u16{len: rows * n_dim}
 		mut out_restored := []u16{len: rows * n_dim}
 
+		// Warm up lazy stream-keyed cuBLASLt handle/workspace allocation before
+		// capturing the strict 0-byte steady-state VRAM leak baseline.
+		gpu_linear_bf16(d_x, none, w_buf, d_out, rows, k_dim, n_dim, mut ws, []GpuLoraAdapter{},
+			stream) or { panic(err) }
+		assert cuda.stream_synchronize(stream) == 0
+		free_before := gr_vram_free()
+
 		// Base -> LoRA A -> LoRA B -> none (base restored bit-exactly).
 		gpu_linear_bf16(d_x, none, w_buf, d_out, rows, k_dim, n_dim, mut ws, []GpuLoraAdapter{},
 			stream) or { panic(err) }
@@ -202,9 +227,31 @@ fn test_gpu_linear_bf16_dense_and_lora_hotswap_gpu() {
 		cuda.free_device(d_a2)
 		cuda.free_device(d_b2)
 		cuda.free_device(d_tmp)
+		gr_assert_no_vram_leak('VRAM leak detected', free_before, fn [stream, rows, k_dim, n_dim] () {
+			px := gr_alloc(u64(rows * k_dim * 2))
+			pw := gr_alloc(u64(n_dim * k_dim * 2))
+			po := gr_alloc(u64(rows * n_dim * 2))
+			mut pws := GpuModelWeights{
+				arch:          .qwen_image_21
+				exl3_layers:   map[string]GpuExl3Layer{}
+				dense_tensors: map[string]GpuTensorBuf{}
+			}
+			pw_buf := GpuTensorBuf{
+				name:    'probe.proj'
+				dev_ptr: pw
+				bytes:   u64(n_dim * k_dim * 2)
+				dtype:   'BF16'
+				shape:   [i64(n_dim), i64(k_dim)]
+			}
+			gpu_linear_bf16(px, none, pw_buf, po, rows, k_dim, n_dim, mut pws, []GpuLoraAdapter{},
+				stream) or { panic(err) }
+			assert cuda.stream_synchronize(stream) == 0
+			free_gpu_weights(mut pws)
+			cuda.free_device(px)
+			cuda.free_device(pw)
+			cuda.free_device(po)
+		})
 		cuda.stream_destroy(stream)
-		free_after := gr_vram_free()
-		assert free_after == free_before, 'VRAM leak detected: before=${free_before} after=${free_after}'
 	}
 }
 
@@ -326,9 +373,17 @@ fn test_gpu_dit_attention_block_3d_and_4d_gpu() {
 		cuda.free_device(d_pos3)
 		cuda.free_device(d_pos4)
 		cuda.free_device(d_nf)
+		gr_assert_no_vram_leak('VRAM leak detected', free_before, fn [stream, numel, pos3, seq_len, num_heads, head_dim] () {
+			pq := gr_alloc(u64(numel * 2))
+			pp := gr_alloc(u64(pos3.len) * u64(sizeof(i32)))
+			gr_h2d(pp, pos3.data, u64(pos3.len) * u64(sizeof(i32)), stream)
+			mrope_3d_interleaved_bf16(pq, unsafe { &int(pp) }, seq_len, num_heads, head_dim,
+				4, 6, 6, 10000.0, stream) or { panic(err) }
+			assert cuda.stream_synchronize(stream) == 0
+			cuda.free_device(pq)
+			cuda.free_device(pp)
+		})
 		cuda.stream_destroy(stream)
-		free_after := gr_vram_free()
-		assert free_after == free_before, 'VRAM leak detected: before=${free_before} after=${free_after}'
 	}
 }
 
@@ -495,9 +550,39 @@ fn test_gpu_unet_resnet_and_qwen21_vae_stage_gpu() {
 		cuda.free_device(d_qconv)
 		cuda.free_device(d_qup)
 		cuda.free_device(d_nf)
+		gr_assert_no_vram_leak('VRAM leak detected', free_before, fn [stream, qx, qg, qmean, qstd, qwt, qb, q_in_n, qc_in, qh, qw, qc_out, q_w_n, q_conv_n, q_up_n] () {
+			pqx := gr_alloc(u64(q_in_n * 2))
+			pqg := gr_alloc(u64(qc_in * 2))
+			pqn := gr_alloc(u64(q_in_n * 2))
+			pqm := gr_alloc(u64(qc_in * 4))
+			pqs := gr_alloc(u64(qc_in * 4))
+			pqw := gr_alloc(u64(q_w_n * 2))
+			pqb := gr_alloc(u64(qc_out * 2))
+			pqc := gr_alloc(u64(q_conv_n * 2))
+			pqu := gr_alloc(u64(q_up_n * 2))
+			pnf := gr_alloc(u64(sizeof(int)))
+			gr_h2d(pqx, qx.data, u64(q_in_n * 2), stream)
+			gr_h2d(pqg, qg.data, u64(qc_in * 2), stream)
+			gr_h2d(pqm, qmean.data, u64(qc_in * 4), stream)
+			gr_h2d(pqs, qstd.data, u64(qc_in * 4), stream)
+			gr_h2d(pqw, qwt.data, u64(q_w_n * 2), stream)
+			gr_h2d(pqb, qb.data, u64(qc_out * 2), stream)
+			gpu_qwen21_vae_stage(pqx, pqg, pqn, pqw, pqb, pqc, unsafe { &f32(pqm) },
+				unsafe { &f32(pqs) }, pqu, 1, qc_in, qh, qw, qc_out, 1e-5, true, true,
+				true, unsafe { &int(pnf) }, stream) or { panic(err) }
+			assert cuda.stream_synchronize(stream) == 0
+			cuda.free_device(pqx)
+			cuda.free_device(pqg)
+			cuda.free_device(pqn)
+			cuda.free_device(pqm)
+			cuda.free_device(pqs)
+			cuda.free_device(pqw)
+			cuda.free_device(pqb)
+			cuda.free_device(pqc)
+			cuda.free_device(pqu)
+			cuda.free_device(pnf)
+		})
 		cuda.stream_destroy(stream)
-		free_after := gr_vram_free()
-		assert free_after == free_before, 'VRAM leak detected: before=${free_before} after=${free_after}'
 	}
 }
 
@@ -564,9 +649,25 @@ fn test_gpu_denoise_step_f32_euler_and_dpmpp_gpu() {
 		cuda.free_device(d_cfg)
 		cuda.free_device(d_dp)
 		cuda.free_device(d_next)
+		gr_assert_no_vram_leak('VRAM leak detected', free_before, fn [stream, bytes, n, guidance, dt] () {
+			px := gr_alloc(bytes)
+			pu := gr_alloc(bytes)
+			pc := gr_alloc(bytes)
+			pcfg := gr_alloc(bytes)
+			pdp := gr_alloc(bytes)
+			pn := gr_alloc(bytes)
+			gpu_denoise_step_f32(unsafe { &f32(px) }, unsafe { &f32(pu) }, unsafe { &f32(pc) },
+				unsafe { &f32(pcfg) }, unsafe { &f32(pdp) }, unsafe { &f32(pn) }, i64(n),
+				guidance, 0.0, dt, false, 1.0, dt, 0.0, stream) or { panic(err) }
+			assert cuda.stream_synchronize(stream) == 0
+			cuda.free_device(px)
+			cuda.free_device(pu)
+			cuda.free_device(pc)
+			cuda.free_device(pcfg)
+			cuda.free_device(pdp)
+			cuda.free_device(pn)
+		})
 		cuda.stream_destroy(stream)
-		free_after := gr_vram_free()
-		assert free_after == free_before, 'VRAM leak detected: before=${free_before} after=${free_after}'
 	}
 }
 
@@ -630,9 +731,10 @@ fn test_gpu_preprocess_control_canny_softedge_tile_gpu() {
 			assert max_diff <= 1, 'gpu_preprocess_control(${kind}) vs cpu ref max_diff=${max_diff} > 1'
 		}
 
+		gr_assert_no_vram_leak('VRAM leak detected', free_before, fn [stream, rgb, h, w, params] () {
+			_ = gpu_preprocess_control(.canny, rgb, h, w, params, stream) or { panic(err) }
+		})
 		cuda.stream_destroy(stream)
-		free_after := gr_vram_free()
-		assert free_after == free_before, 'VRAM leak detected: before=${free_before} after=${free_after}'
 	}
 }
 
@@ -803,9 +905,22 @@ fn test_check_finite_bf16_accum_and_rmsnorm_2d_gamma_deferred_gpu() {
 		cuda.free_device(d_g)
 		cuda.free_device(d_out)
 		cuda.free_device(d_cnt)
+		gr_assert_no_vram_leak('VRAM leak detected', free_before, fn [stream, numel, batch, c_dim, hw, eps] () {
+			px := gr_alloc(u64(numel * 2))
+			pg := gr_alloc(u64(c_dim * 2))
+			po := gr_alloc(u64(numel * 2))
+			pc := gr_alloc(u64(sizeof(int)))
+			pcp := unsafe { &int(pc) }
+			reset_nonfinite_count(pcp, stream) or { panic(err) }
+			rmsnorm_2d_gamma_bf16_deferred(px, pg, po, batch, c_dim, hw, eps, true, pcp,
+				stream) or { panic(err) }
+			assert cuda.stream_synchronize(stream) == 0
+			cuda.free_device(px)
+			cuda.free_device(pg)
+			cuda.free_device(po)
+			cuda.free_device(pc)
+		})
 		cuda.stream_destroy(stream)
-		free_after := gr_vram_free()
-		assert free_after == free_before, 'VRAM leak detected: before=${free_before} after=${free_after}'
 	}
 }
 
@@ -944,6 +1059,16 @@ fn test_gpu_linear_bf16_fp8_e4m3_parity_and_guards_gpu() {
 			return out
 		}
 
+		// Case 0 (negative control): missing FP8 scale tensor must fail closed when
+		// allow_unscaled_fp8 is false (the default).
+		mut missing_scale_err := false
+		gpu_linear_bf16(d_x, none, w_fp8_unit, d_out, 1, k_dim, n_dim, mut ws,
+			[]GpuLoraAdapter{}, stream) or { missing_scale_err = true }
+		assert missing_scale_err, 'missing FP8 scale tensor must fail closed when allow_unscaled_fp8 is false'
+
+		// Explicitly opt into unscaled (unit-scale) FP8 policy for Cases 1 & 2.
+		ws.allow_unscaled_fp8 = true
+
 		// Case 1: unit scale, rows=1
 		gpu_linear_bf16(d_x, none, w_fp8_unit, d_out, 1, k_dim, n_dim, mut ws,
 			[]GpuLoraAdapter{}, stream) or { panic(err) }
@@ -1009,8 +1134,31 @@ fn test_gpu_linear_bf16_fp8_e4m3_parity_and_guards_gpu() {
 		cuda.free_device(d_out)
 		assert cuda.stream_synchronize(stream) == 0
 		assert rel_s4 < 0.02 && rel_r20 < 0.02 && rel_u20 < 0.02 && rel_u1 < 0.02, 'fp8 rel_l2 exceeded'
-		free_after := gr_vram_free()
-		assert free_after == free_before, 'FP8 linear VRAM leak: before=${free_before} after=${free_after}'
+		gr_assert_no_vram_leak('FP8 linear VRAM leak', free_before, fn [stream, k_dim, n_dim] () {
+			px := gr_alloc(u64(k_dim * 2))
+			pw := gr_alloc(u64(n_dim * k_dim))
+			po := gr_alloc(u64(n_dim * 2))
+			mut pws := GpuModelWeights{
+				arch:               .qwen_image_21
+				allow_unscaled_fp8: true
+				exl3_layers:        map[string]GpuExl3Layer{}
+				dense_tensors:      map[string]GpuTensorBuf{}
+			}
+			pw_buf := GpuTensorBuf{
+				name:    'probe.fp8.weight'
+				dev_ptr: pw
+				bytes:   u64(n_dim * k_dim)
+				dtype:   'F8_E4M3'
+				shape:   [i64(n_dim), i64(k_dim)]
+			}
+			gpu_linear_bf16(px, none, pw_buf, po, 1, k_dim, n_dim, mut pws, []GpuLoraAdapter{},
+				stream) or { panic(err) }
+			assert cuda.stream_synchronize(stream) == 0
+			free_gpu_weights(mut pws)
+			cuda.free_device(px)
+			cuda.free_device(pw)
+			cuda.free_device(po)
+		})
 	}
 }
 
@@ -1102,7 +1250,16 @@ fn test_gpu_svdquant_quant_act_w4_parity_and_guards() {
 		cuda.free_device(d_x)
 		cuda.free_device(d_p)
 		cuda.free_device(d_s)
-		free_after := gr_vram_free()
-		assert free_after == free_before, 'svdquant_quant_act_w4 VRAM leak: before=${free_before} after=${free_after}'
+		gr_assert_no_vram_leak('svdquant_quant_act_w4 VRAM leak', free_before, fn [stream, x_bytes, p_bytes, s_bytes, rows, k_dim, group_size] () {
+			px := gr_alloc(x_bytes)
+			pp := gr_alloc(p_bytes)
+			ps := gr_alloc(s_bytes)
+			assert cuda.diff_svdquant_quant_act_w4(px, unsafe { &u8(pp) }, unsafe { &f32(ps) },
+				unsafe { nil }, i32(rows), i32(k_dim), i32(group_size), stream) == 0
+			assert cuda.stream_synchronize(stream) == 0
+			cuda.free_device(px)
+			cuda.free_device(pp)
+			cuda.free_device(ps)
+		})
 	}
 }

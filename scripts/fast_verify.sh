@@ -40,8 +40,8 @@ usage() {
     cat <<'EOF'
 Usage: fast_verify.sh [--changed|--all|--required] [--cuda] [--build] [--max-sec N] [--repo PATH] [--self-test]
   --changed      Run tests matching changed .v files via git status (default)
-  --all          Run all src/**/*_test.v (includes the 45 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
-  --required     Run only the 45 required diffusion/scheduler/server/wire-contract tests in parallel
+  --all          Run all src/**/*_test.v (includes the 52 required tests, including gpu_pipeline_sd_fast_gpu_test.v, gpu_pipeline_sd15_gpu_test.v, and gpu_pipeline_qwen_gpu_test.v under -d cuda on GPU hosts)
+  --required     Run only the 52 required diffusion/scheduler/server/wire-contract tests in parallel
   --cuda         Include *_gpu_test.v and *_gpu_integration_test.v
   --build        Smart build (CUDA .so if .cu/.cuh newer, else V binary)
   --max-sec <N>  Fail if total wall-clock seconds exceed N (default: 120)
@@ -373,8 +373,11 @@ run_verify() {
     fi
     local req_test
     local -a required_tests=(
+        "src/cognition/linucb_cohort_ctrl_edge_test.v"
+        "src/cognition/stream_parser_dst_fuzz_test.v"
         "src/diffusion/controlnet_loader_test.v"
         "src/diffusion/controlnet_test.v"
+        "src/diffusion/diffusion_dst_sim_test.v"
         "src/diffusion/edit_graph_test.v"
         "src/diffusion/engine_assets_test.v"
         "src/diffusion/engine_test.v"
@@ -392,18 +395,21 @@ run_verify() {
         "src/diffusion/lora_test.v"
         "src/diffusion/preproc_openpose_seg_test.v"
         "src/diffusion/unet_upsample_align_test.v"
+        "src/kv/vmm_hier_edge_test.v"
         "src/scheduler/admission_scheduler_adversarial_test.v"
         "src/scheduler/admission_scheduler_policies_test.v"
         "src/scheduler/prefix_disk_evict_race_test.v"
         "src/scheduler/prefix_wait_sample_params_test.v"
         "src/scheduler/resident_slot_test.v"
         "src/scheduler/scheduler_dispatch_fault_test.v"
+        "src/scheduler/scheduler_dst_sim_test.v"
         "src/server/all_routes_coverage_test.v"
         "src/server/dynamic_contract_sweep_test.v"
         "src/server/dynamic_http_routes_sweep_test.v"
         "src/server/http_batch_forward_parity_test.v"
         "src/server/image_agent_all_tools_test.v"
         "src/server/image_agent_audit_fixes_test.v"
+        "src/server/image_agent_dst_sim_test.v"
         "src/server/image_agent_skills_test.v"
         "src/server/image_agent_test.v"
         "src/server/image_agent_web_tools_test.v"
@@ -418,6 +424,7 @@ run_verify() {
         "src/server/image_routes_test.v"
         "src/server/image_routes_validation_test.v"
         "src/server/nemochonk_prefix_sync_test.v"
+        "src/tokenizer/bpe_load_unigram_edge_test.v"
     )
     for req_test in "${required_tests[@]}"; do
         if [[ -f "${root}/${req_test}" ]]; then
@@ -517,9 +524,9 @@ run_verify() {
                     if [[ -n "${LIBRARY_PATH:-}" ]]; then local_lib_path="${local_cuda_dir}:${LIBRARY_PATH}"; fi
                     local_preload="${local_cuda_dir}/libes_kernels.so"
                     if [[ -n "${LD_PRELOAD:-}" ]]; then local_preload="${local_cuda_dir}/libes_kernels.so:${LD_PRELOAD}"; fi
-                    (cd "${root}" && LD_PRELOAD="${local_preload}" LD_LIBRARY_PATH="${local_ld_path}" LIBRARY_PATH="${local_lib_path}" VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" -enable-globals -d cuda -ldflags "-L${local_cuda_dir} -Wl,-rpath,${local_cuda_dir}" -path "src:@vlib:@vmodules" -o "${gpu_bins_dir}/${slug}" "${tfile}") >"${out}" 2>&1
+                    (cd "${root}" && LD_PRELOAD="${local_preload}" LD_LIBRARY_PATH="${local_ld_path}" LIBRARY_PATH="${local_lib_path}" VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" -cc gcc -cflags -O2 -enable-globals -d cuda -ldflags "-L${local_cuda_dir} -Wl,-rpath,${local_cuda_dir}" -path "src:@vlib:@vmodules" -o "${gpu_bins_dir}/${slug}" "${tfile}") >"${out}" 2>&1
                 else
-                    (cd "${root}" && VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" -enable-globals -path "src:@vlib:@vmodules" -o "${gpu_bins_dir}/${slug}" "${tfile}") >"${out}" 2>&1
+                    (cd "${root}" && VTMP="${vtmp}" V3CACHE="${vcache}" "${v_bin}" -cc gcc -cflags -O2 -enable-globals -path "src:@vlib:@vmodules" -o "${gpu_bins_dir}/${slug}" "${tfile}") >"${out}" 2>&1
                 fi
                 rc=$?
                 rm -rf "${vtmp}"

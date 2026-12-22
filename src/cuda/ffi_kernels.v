@@ -379,6 +379,10 @@ pub fn nvfp4_paged_attn_decode_gated_suh_had(q voidptr, k_nvfp4 voidptr, k_scale
 	return C.es_nvfp4_paged_attn_decode_gated_suh_had(q, k_nvfp4, k_scales_e4m3, k_mean_fp16, v_nvfp4, v_scales_e4m3, sealkv_fp16, page_fp16_slot, desc, gate_buf, o_suh, out_had, num_q_heads, num_kv_heads, head_dim, page_size, sm_scale, d_topk_indices, top_k, stream)
 }
 
+pub fn gdn_v2_prewarm_scratch(stream Stream) int {
+	return C.es_gdn_v2_prewarm_scratch(stream)
+}
+
 pub fn gdn_step_v2_f16state_fused_norm_had(qkv voidptr, conv_w voidptr, conv_b voidptr, base_conv_state voidptr, base_ssm_state voidptr, stage_conv_state voidptr, stage_ssm_state voidptr, a_proj voidptr, b_proj voidptr, a_log voidptr, dt_bias voidptr, d_slots &i32, out_y_scratch voidptr, z_f16 voidptr, norm_w_f16 voidptr, suh_f16 voidptr, out_had voidptr, norm_eps f32, is_sigmoid i32, bsz i32, seqlen i32, num_k_heads i32, head_k_dim i32, num_v_heads i32, head_v_dim i32, num_gdn_layers i32, slots i32, group_factor i32, layer_idx i32, staged_mode i32, stream Stream) int {
 	return C.es_gdn_step_v2_f16state_fused_norm_had(qkv, conv_w, conv_b, base_conv_state, base_ssm_state, stage_conv_state, stage_ssm_state, a_proj, b_proj, a_log, dt_bias, d_slots, out_y_scratch, z_f16, norm_w_f16, suh_f16, out_had, norm_eps, is_sigmoid, bsz, seqlen, num_k_heads, head_k_dim, num_v_heads, head_v_dim, num_gdn_layers, slots, group_factor, layer_idx, staged_mode, stream)
 }

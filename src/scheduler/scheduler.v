@@ -785,6 +785,13 @@ pub fn (mut s Scheduler) reset_radix_cache() {
 	for cid in ckpts {
 		s.gdn_milestones.evict_slot(cid)
 	}
+	// Offloaded nodes (page_id < 0) are skipped by evict_lru_with_checkpoints;
+	// evict their retained GDN milestone slabs before discarding the tree.
+	for node in s.radix_tree.nodes {
+		if node.alive && node.gdn_checkpoint_id >= 0 {
+			s.gdn_milestones.evict_slot(node.gdn_checkpoint_id)
+		}
+	}
 	old_fp := s.radix_tree.model_fp
 	old_lora := s.radix_tree.lora_id
 	old_codec := s.radix_tree.kv_codec

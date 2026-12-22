@@ -66,6 +66,7 @@ pub mut:
 	lru_heap_pos             map[int]int
 	lru_heap_ready           bool
 	img_span_hash_cache      map[u64]u64
+	last_replaced_ckpt       int = -1
 }
 
 pub fn (mut rt RadixTree) set_cache_salt(model_fp u64, lora_id string, kv_codec string) {
@@ -351,6 +352,7 @@ pub fn (mut rt RadixTree) insert_prefix_with_keys_u64_tracked(tokens []u32, keys
 	}
 	radix_toks := keys_u64_to_radix_tokens(keys_u64)
 	salt := rt.salt_hash()
+	rt.last_replaced_ckpt = -1
 	rt.access_tick++
 	mut cur := 0
 	mut inserted_pids := []int{cap: num_blocks}
@@ -599,6 +601,7 @@ pub fn (mut rt RadixTree) insert_prefix_with_state_tracked(tokens []u32, page_id
 		return -1, []int{}
 	}
 	salt := rt.salt_hash()
+	rt.last_replaced_ckpt = -1
 	rt.access_tick++
 	mut cur := 0
 	mut inserted_pids := []int{cap: num_blocks}
@@ -693,6 +696,10 @@ pub fn (mut rt RadixTree) attach_state(node_idx int, gdn_checkpoint_id int, phot
 		return false
 	}
 	if gdn_checkpoint_id >= 0 {
+		prev := rt.nodes[node_idx].gdn_checkpoint_id
+		if prev >= 0 && prev != gdn_checkpoint_id {
+			rt.last_replaced_ckpt = prev
+		}
 		rt.nodes[node_idx].gdn_checkpoint_id = gdn_checkpoint_id
 	}
 	if photon_coarse_len >= 0 {

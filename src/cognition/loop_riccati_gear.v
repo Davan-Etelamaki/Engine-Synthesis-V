@@ -42,6 +42,9 @@ pub fn new_skip_gated_compensator(hidden_dim int, rank int, scale f64, down_w []
 	if rank <= 0 {
 		return error('rank must be positive, got ${rank}')
 	}
+	if math.is_nan(scale) || math.is_inf(scale, 0) {
+		return error('scale must be finite, got ${scale}')
+	}
 	if down_w.len != rank * hidden_dim {
 		return error('down_w length mismatch: ${down_w.len} != ${rank * hidden_dim}')
 	}
@@ -68,8 +71,8 @@ pub fn (c &SkipGatedCompensator) apply(x []f64, gate_g f64) ![]f64 {
 	if x.len != c.hidden_dim {
 		return error('input length mismatch: ${x.len} != ${c.hidden_dim}')
 	}
-	if gate_g < 0.0 || gate_g > 1.0 {
-		return error('gate_g must be in [0, 1], got ${gate_g}')
+	if math.is_nan(gate_g) || math.is_inf(gate_g, 0) || gate_g < 0.0 || gate_g > 1.0 {
+		return error('gate_g must be finite and in [0, 1], got ${gate_g}')
 	}
 	bypass_coeff := (1.0 - gate_g) * c.scale
 	if bypass_coeff == 0.0 {

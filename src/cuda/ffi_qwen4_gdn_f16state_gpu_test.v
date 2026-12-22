@@ -328,6 +328,9 @@ fn test_wave219a_gdn_v2_f16state_fused_norm_had_bsz_1_4_8() {
 		assert memcpy_async(d_stage_ssm, poison_ssm.data, u64(poison_ssm.len) * 2, cuda_memcpy_host_to_device, stream) == 0
 		assert stream_synchronize(stream) == 0
 
+		// Pre-warm per-stream GDN decode scratch before CUDA stream capture.
+		assert gdn_v2_prewarm_scratch(stream) == 0
+
 		// Capture and replay 10 times via CUDA graph (staged_mode=1 reads base, writes stage).
 		assert stream_begin_capture(stream) == 0
 		rc := unsafe {
@@ -750,6 +753,9 @@ fn test_wave221b_gdn_v2_f16state_ckpt_fused_norm_had_seqlen_2_4_8() {
 		assert memcpy_async(d_stage_ssm, poison_ssm.data, u64(poison_ssm.len) * 2, cuda_memcpy_host_to_device, stream) == 0
 		assert stream_synchronize(stream) == 0
 
+		// Pre-warm per-stream GDN decode scratch before CUDA stream capture.
+		assert gdn_v2_prewarm_scratch(stream) == 0
+
 		// Capture and replay 10 times via CUDA graph (staged_mode=1 reads base, writes stage checkpoints).
 		assert stream_begin_capture(stream) == 0
 		rc := unsafe {
@@ -994,7 +1000,7 @@ fn test_wave274a_gdn_deltalog_step_f16state_fused_norm_had() {
 		out_elems := seqlen * out_row_dim
 		// Unfused reference: es_gdn_deltalog_step_f16state + es_gdn_gated_rmsnorm_suh_had_v2_f16
 		assert memcpy_async(d_base_conv, h_base_conv.data, u64(conv_elems) * 2, cuda_memcpy_host_to_device, stream) == 0
-		assert gdn_deltalog_step_f16state(d_qkv, d_a, d_b, d_conv_w, d_conv_b, d_a_log, d_dt_bias, d_base_conv, d_base_ssm, d_conv_ring, d_dl_k, d_dl_delta, d_dl_g, &i32(d_log_len), &i32(d_slots), unsafe { &i32(nil) }, d_y_unfused, i32(bsz), i32(seqlen), i32(kh), i32(vh), i32(dk), i32(dv), i32(max_slots), i32(window_w), i32(layer_idx), stream) == 0
+		assert gdn_deltalog_step_f16state(d_qkv, d_a, d_b, d_conv_w, d_conv_b, d_a_log, d_dt_bias, d_base_conv, d_base_ssm, d_conv_ring, d_dl_k, d_dl_delta, d_dl_g, unsafe { &i32(d_log_len) }, unsafe { &i32(d_slots) }, unsafe { &i32(nil) }, d_y_unfused, i32(bsz), i32(seqlen), i32(kh), i32(vh), i32(dk), i32(dv), i32(max_slots), i32(window_w), i32(layer_idx), stream) == 0
 		assert gdn_gated_rmsnorm_suh_had_v2_f16(d_y_unfused, d_z, d_norm_w, d_suh, d_out_ref, i32(bsz * seqlen), i32(vh), i32(dv), norm_eps, 0, stream) == 0
 		assert stream_synchronize(stream) == 0
 
@@ -1004,7 +1010,7 @@ fn test_wave274a_gdn_deltalog_step_f16state_fused_norm_had() {
 
 		// Capture fused kernel into CUDA graph (out_y_scratch = nil -> L2 g_deltalog_y_scratch)
 		assert stream_begin_capture(stream) == 0
-		assert gdn_deltalog_step_f16state_fused_norm_had(d_qkv, d_a, d_b, d_conv_w, d_conv_b, d_a_log, d_dt_bias, d_base_conv, d_base_ssm, d_conv_ring, d_dl_k, d_dl_delta, d_dl_g, &i32(d_log_len), &i32(d_slots), unsafe { &i32(nil) }, unsafe { nil }, d_z, d_norm_w, d_suh, d_out_fused, norm_eps, 0, i32(bsz), i32(seqlen), i32(kh), i32(vh), i32(dk), i32(dv), i32(max_slots), i32(window_w), i32(layer_idx), stream) == 0
+		assert gdn_deltalog_step_f16state_fused_norm_had(d_qkv, d_a, d_b, d_conv_w, d_conv_b, d_a_log, d_dt_bias, d_base_conv, d_base_ssm, d_conv_ring, d_dl_k, d_dl_delta, d_dl_g, unsafe { &i32(d_log_len) }, unsafe { &i32(d_slots) }, unsafe { &i32(nil) }, unsafe { nil }, d_z, d_norm_w, d_suh, d_out_fused, norm_eps, 0, i32(bsz), i32(seqlen), i32(kh), i32(vh), i32(dk), i32(dv), i32(max_slots), i32(window_w), i32(layer_idx), stream) == 0
 		mut gr := Graph(unsafe { nil })
 		mut ex := GraphExec(unsafe { nil })
 		assert stream_end_capture_and_instantiate(stream, &gr, &ex) == 0

@@ -43,6 +43,9 @@ fn invert_4x4(mat [4][4]f64) ![4][4]f64 {
 	for i := 0; i < 4; i++ {
 		inv[i][i] = 1.0
 		for j := 0; j < 4; j++ {
+			if !is_finite_f64(mat[i][j]) {
+				return error('non-finite entry in 4x4 matrix at [${i}][${j}] in invert_4x4')
+			}
 			a[i][j] = mat[i][j]
 		}
 	}
@@ -404,11 +407,11 @@ pub:
 
 struct SegmentAccum {
 mut:
-	count      int
-	base_rew   f64
-	cand_rew   f64
-	base_lat   f64
-	cand_lat   f64
+	count    int
+	base_rew f64
+	cand_rew f64
+	base_lat f64
+	cand_lat f64
 }
 
 pub fn evaluate_shadow_replay(events []ReplayEvent, thresholds ReplayGateThresholds) !ReplayGateResult {

@@ -92,7 +92,7 @@ __global__ __launch_bounds__(256) void preproc_canny_gauss_kernel(
                         + 6.0f * sh_horiz[ty + 2][tx]
                         + 4.0f * sh_horiz[ty + 3][tx]
                         + sh_horiz[ty + 4][tx];
-        blur_out[static_cast<int64_t>(y) * w + x] = sum * (1.0f / (256.0f * 255.0f));
+        blur_out[static_cast<int64_t>(y) * w + x] = (sum * (1.0f / 256.0f)) / 255.0f;
     }
 }
 

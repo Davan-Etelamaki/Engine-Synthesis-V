@@ -116,7 +116,7 @@ pub fn (mut p StreamParser) flush() []StreamDelta {
 			}
 			p.param_emitted_len = p.buf.len
 		}
-		if p.stream_tool_deltas {
+		if p.stream_tool_deltas && !(p.mistral_v15_tool && !p.json_tc_started) {
 			out << StreamDelta{
 				tool_call_delta: ToolCallDelta{
 					index:  p.tool_call_index
