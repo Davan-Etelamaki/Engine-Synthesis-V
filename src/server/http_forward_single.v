@@ -53,11 +53,7 @@ fn build_single_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable,
 	}
 	mut seeded_prefix := false
 	if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
-		if mdl.active_arch.family == .nemochonk && (inp.gdn_slot < 0
-			|| inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
-			|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
-			return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
-		}
+		check_nemochonk_prefill_sync(mdl, inp)!
 		st.kv_synced_len = inp.prefill_synced_len
 		seeded_prefix = true
 		if !is_dry {

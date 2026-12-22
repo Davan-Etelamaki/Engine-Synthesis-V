@@ -9,6 +9,14 @@ import storage
 import substrate
 import tokenizer
 
+fn check_nemochonk_prefill_sync(mdl &model.Qwen4ExpModel, inp scheduler.ForwardVerifyInput) ! {
+	if mdl.active_arch.family == .nemochonk && (inp.gdn_slot < 0
+		|| inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
+		|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
+		return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
+	}
+}
+
 fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, sched_ref_in &scheduler.Scheduler, fwd_state_in &LiveForwardState, kernel_watchdog_in &substrate.KernelCoverageWatchdog, expert_heat_in &substrate.ExpertHeatTracker, metrics_in &ServerMetrics, tel_bus_in &TelemetrySnapshotBus, disk_ref_in &storage.DiskTier, cs_ref &config.ConfigStore, is_dry bool, stop_ids []u32, tok_opt ?tokenizer.BpeTokenizer, fwd fn (scheduler.ForwardVerifyInput) !scheduler.ForwardVerifyOutput) fn ([]scheduler.ForwardVerifyInput) ![]scheduler.ForwardVerifyOutput {
 	mut mdl := unsafe { mdl_in }
 	mut sched_ref_batch := unsafe { sched_ref_in }
@@ -71,10 +79,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			if can_coalesce_prefill {
 				for i, inp in inputs {
 					st := input_states[i]
-					if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0
-						&& (inp.gdn_slot < 0 || inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
-							|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
-						return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
+					if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
+						check_nemochonk_prefill_sync(mdl, inp)!
 					}
 					mut kv_synced := if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
 						inp.prefill_synced_len
@@ -116,10 +122,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 				for b := 0; b < bsz_p; b++ {
 					inp := inputs[b]
 					kv_synced := pre_synced[b]
-					if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0
-						&& (inp.gdn_slot < 0 || inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
-							|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
-						return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
+					if input_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 {
+						check_nemochonk_prefill_sync(mdl, inp)!
 					}
 					if input_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
 						if mdl.active_arch.family != .nemochonk {
@@ -168,10 +172,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 		}
 		for i, inp in inputs {
 			st := input_states[i]
-			if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0
-				&& (inp.gdn_slot < 0 || inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
-					|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
-				return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
+			if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
+				check_nemochonk_prefill_sync(mdl, inp)!
 			}
 			mut kv_synced := if st.kv_synced_len == 0 && inp.prefill_synced_len > 0 {
 				inp.prefill_synced_len
@@ -350,10 +352,8 @@ fn build_batch_forward_fn(mdl_in &model.Qwen4ExpModel, mut pt_ref kv.PageTable, 
 			orig_i := elig_orig_idx[b]
 			inp := inputs[orig_i]
 			kv_synced := elig_synced[b]
-			if mdl.active_arch.family == .nemochonk && inp.prefill_synced_len > 0
-				&& (inp.gdn_slot < 0 || inp.gdn_slot >= mdl.nc.dsa_kv_lens.len
-					|| mdl.nc.dsa_kv_lens[inp.gdn_slot] != inp.prefill_synced_len) {
-				return error('nemochonk prefix_synced_len=${inp.prefill_synced_len} does not match restored dsa_kv_lens')
+			if elig_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 {
+				check_nemochonk_prefill_sync(mdl, inp)!
 			}
 			if elig_states[b].kv_synced_len == 0 && inp.prefill_synced_len > 0 && !is_dry {
 				if mdl.active_arch.family != .nemochonk {

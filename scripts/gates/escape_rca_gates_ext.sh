@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U, V, W):
+# escape_rca_gates_ext.sh — Extended escape-RCA regression gates (Gates L, M, N, O, P, Q, R, S, T, U, V, W, X):
 #   L. stride64_upsample_align: SD1.5/SDXL stride_px=64 + edit snap + maybe_crop_upsample_*
 #   M. ui_hydration_clear_mask_and_svg_sanitizer: refresh hydration, Clear AI Edits, mask_b64, SVG XSS/SSRF/XXE sanitizer
 #   N. sd15_clip_skip_openpose_seg_and_ref_helpers: SD1.5 clip_skip FLN, OpenPose/SegFormer, multi-ref helpers
@@ -12,6 +12,7 @@
 #   U. verify_target_and_no_remote_deploy_in_repo: Rule 46 policy in AGENTS.md + orchestrator-review.md, zero committed remote deploy scripts combining ssh/scp/rsync with systemctl restart/stop
 #   V. agent_surface_dom_and_wire_contract: Rule 47 policy in AGENTS.md + orchestrator-review.md, imgStudioAgentHandleUiAction DOM IDs exist in web/admin.html, staged_layer SSE + commit response include "kind":
 #   W. exl3_dequant_cache_vram_guard: EXL3 BF16 dequant cache reserves >= 8 GiB free VRAM, caps total cached bytes <= 4 GiB, and enforces both bounds in exl3_dequant_cache_can_fit and gpu_runner.v
+#   X. prod_bug_escape_regressions: no hardcoded max_turns cap, detach_runtime_stream before free, if exec_out.ok dedup guard, reasoning_content preserved, no diffusion budget, guarded [TOOL_CALLS] leak
 set -euo pipefail
 
 trap 'rc=$?; echo "ERROR: ${BASH_SOURCE[0]}:${LINENO}: command failed (rc=${rc}): ${BASH_COMMAND}" >&2; exit ${rc}' ERR
@@ -858,6 +859,108 @@ check_exl3_dequant_cache_vram_guard() {
     echo "PASS [exl3_dequant_cache_vram_guard]"
 }
 
+# Gate X: prod_bug_escape_regressions
+check_prod_bug_escape_regressions() {
+    local r="$1" failed=0 grc=0 f="" c="" fn=""
+    local js="$1/web/admin.js" ew="$1/src/diffusion/engine_wiring.v"
+    local sess="$1/src/server/image_agent_session.v" sp="$1/src/cognition/stream_parser.v"
+    for f in "${js}" "${ew}" "${sess}" "${sp}"; do
+        [[ -f "${f}" ]] || { echo "FAIL [prod_bug_escape_regressions] missing ${f}" >&2; return 1; }
+    done
+    # X1: web/admin.js must not hardcode a non-zero max_turns/maxTurns cap
+    c="$(strip_c_comments "${js}")"
+    if grep -qE '(max_turns|maxTurns)[[:space:]]*:[[:space:]]*[1-9]' <<< "${c}"; then
+        echo "  [X1] web/admin.js contains hardcoded non-zero max_turns/maxTurns cap" >&2; failed=1
+    else
+        grc=$?; [[ "${grc}" -eq 1 ]] || { echo "  [X1] grep error (rc=${grc})" >&2; failed=1; }
+    fi
+    # X2: engine_wiring.v free_active_gpu_runtimes must call detach_runtime_stream before .free()
+    c="$(strip_c_comments "${ew}")"
+    if fn="$(extract_fn_body "free_active_gpu_runtimes" <<< "${c}")"; then
+        if ! awk '
+            {
+                if ($0 ~ /detach_runtime_stream\(/ && $0 ~ /active_qwen_rt/) det_q = 1
+                if ($0 ~ /detach_runtime_stream\(/ && $0 ~ /active_multi_rt/) det_m = 1
+                if ($0 ~ /active_qwen_rt\.free\(\)/) { fq++; if (!det_q) bad = 1 }
+                if ($0 ~ /active_multi_rt\.free\(\)/) { fm++; if (!det_m) bad = 1 }
+            }
+            END { exit (bad || (fq + fm == 0)) }
+        ' <<< "${fn}"; then
+            echo "  [X2] free_active_gpu_runtimes calls active_{qwen,multi}_rt.free() without detach_runtime_stream(" >&2; failed=1
+        fi
+    else
+        echo "  [X2] engine_wiring.v missing fn free_active_gpu_runtimes" >&2; failed=1
+    fi
+    # X3: image_agent_session.v record_agent_mutating_call_fingerprint must be guarded by if exec_out.ok
+    c="$(strip_c_comments "${sess}")"
+    if ! awk '
+        {
+            line = $0; sub(/^[ \t]+/, "", line)
+            if (line == "") next
+            if (line ~ /record_agent_mutating_call_fingerprint\(/) {
+                n++
+                if (prev !~ /if[ \t]+exec_out\.ok[ \t]*\{/ && line !~ /if[ \t]+exec_out\.ok[ \t]*\{/) bad = 1
+            }
+            prev = line
+        }
+        END { exit (bad || n == 0) }
+    ' <<< "${c}"; then
+        echo "  [X3] image_agent_session.v record_agent_mutating_call_fingerprint not guarded by if exec_out.ok" >&2; failed=1
+    fi
+    # X4: image_agent_session.v build_agent_upstream_request_json_ex must preserve reasoning_content
+    if fn="$(extract_fn_body "build_agent_upstream_request_json_ex" <<< "${c}")"; then
+        if ! grep -qF '"reasoning_content"' <<< "${fn}"; then
+            grc=$?; [[ "${grc}" -eq 1 ]] && echo "  [X4] build_agent_upstream_request_json_ex missing reasoning_content" >&2 || echo "  [X4] grep error (rc=${grc})" >&2
+            failed=1
+        fi
+    else
+        echo "  [X4] image_agent_session.v missing fn build_agent_upstream_request_json_ex" >&2; failed=1
+    fi
+    # X5: src/server/image_agent_*.v must not contain unrequested diffusion budget symbols
+    local found_agent=0
+    for f in "${r}"/src/server/image_agent_*.v; do
+        [[ -f "${f}" ]] || continue
+        found_agent=1
+        c="$(strip_c_comments "${f}")"
+        if grep -qE 'diffusion_budget_exhausted|image_agent_max_diffusion_calls' <<< "${c}"; then
+            echo "  [X5] $(basename "${f}") contains forbidden diffusion budget symbol" >&2; failed=1
+        else
+            grc=$?; [[ "${grc}" -eq 1 ]] || { echo "  [X5] grep error (rc=${grc}) in $(basename "${f}")" >&2; failed=1; }
+        fi
+    done
+    [[ "${found_agent}" -eq 1 ]] || { echo "  [X5] no src/server/image_agent_*.v files found" >&2; failed=1; }
+    # X6: stream_parser.v drain_mistral_v15_tool raw [TOOL_CALLS] emit must be in else of p.stream_tool_deltas && was_started
+    c="$(strip_c_comments "${sp}")"
+    if fn="$(extract_fn_body "drain_mistral_v15_tool" <<< "${c}")"; then
+        if ! awk '
+            {
+                if ($0 ~ /if[ \t]+p\.stream_tool_deltas[ \t]*&&[ \t]*was_started[ \t]*\{/) {
+                    if_depth = d + 1; in_guard = 1
+                }
+                if (in_guard && d == if_depth && $0 ~ /\}[ \t]*else[ \t]*\{/) {
+                    in_else = 1; else_depth = d
+                }
+                if (index($0, "'\''[TOOL_CALLS]'\'' + name + '\''[ARGS]'\'' + raw_args") > 0) {
+                    n++; if (!in_else) bad = 1
+                }
+                tmp = $0; open_c = gsub(/\{/, "{", tmp); close_c = gsub(/\}/, "}", tmp)
+                d += open_c - close_c
+                if (in_else && d < else_depth) { in_else = 0; in_guard = 0 }
+                else if (in_guard && !in_else && d < if_depth) { in_guard = 0 }
+            }
+            END { exit (bad || n == 0) }
+        ' <<< "${fn}"; then
+            echo "  [X6] drain_mistral_v15_tool emits raw [TOOL_CALLS]+raw_args without else paired to p.stream_tool_deltas && was_started" >&2; failed=1
+        fi
+    else
+        echo "  [X6] stream_parser.v missing fn drain_mistral_v15_tool" >&2; failed=1
+    fi
+    if [[ "${failed}" -gt 0 ]]; then
+        echo "FAIL [prod_bug_escape_regressions]: ${failed} violation(s)" >&2; return 1
+    fi
+    echo "PASS [prod_bug_escape_regressions]"
+}
+
 run_all() {
     local repo="$1" rc=0
     [[ -d "${repo}" ]] || { echo "FATAL: repo not found: ${repo}" >&2; return 2; }
@@ -873,12 +976,13 @@ run_all() {
     check_verify_target_and_no_remote_deploy_in_repo "${repo}" || rc=1
     check_agent_surface_dom_and_wire_contract "${repo}" || rc=1
     check_exl3_dequant_cache_vram_guard "${repo}" || rc=1
+    check_prod_bug_escape_regressions "${repo}" || rc=1
     return "${rc}"
 }
 
 write_clean_ext_fixture() {
     local d="$1"
-    mkdir -p "${d}/src/server" "${d}/src/diffusion" "${d}/web"
+    mkdir -p "${d}/src/server" "${d}/src/diffusion" "${d}/src/cognition" "${d}/web"
     cat > "${d}/src/server/image_api_ext.v" <<'EOF'
 fn defaults(a string) {
 	match a {
@@ -924,6 +1028,16 @@ EOF
 fn run() {
 	active_rt.set_run_callbacks(eng.preview_cb, eng.cancel_check, bridge_step_progress_cb(eng.progress_cb))
 	active_rt.cancel_check = eng.cancel_check
+}
+fn free_active_gpu_runtimes(mut eng DiffusionEngine) {
+	if eng.active_qwen_rt != unsafe { nil } {
+		detach_runtime_stream(mut eng, eng.active_qwen_rt.stream)
+		eng.active_qwen_rt.free()
+	}
+	if eng.active_multi_rt != unsafe { nil } {
+		detach_runtime_stream(mut eng, eng.active_multi_rt.stream)
+		eng.active_multi_rt.free()
+	}
 }
 EOF
     cat > "${d}/src/diffusion/engine_assets.v" <<'EOF'
@@ -999,6 +1113,7 @@ function imgStudioAgentHandleUiAction(ev) {
 	clickBtn('img_scan_to_art_btn');
 	return logEl;
 }
+const agentDefaults = { max_turns: 0, maxTurns: 0 };
 EOF
     cat > "${d}/src/server/image_prompt_assist_layers.v" <<'EOF'
 fn svg_has_external_url(s string) bool { return s.contains('url(') }
@@ -1068,6 +1183,26 @@ fn stream_turn() {
 }
 fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {
 	return image_json_resp(.ok, '{"ok":true,"layer_id":"L1","kind":"image"}')
+}
+fn build_agent_upstream_request_json_ex() string {
+	return ',"reasoning_content":""'
+}
+fn exec_tc() {
+	if exec_out.ok {
+		record_agent_mutating_call_fingerprint(mut sess, tc.name, tc.arguments)
+	}
+}
+EOF
+    cat > "${d}/src/cognition/stream_parser.v" <<'EOF'
+fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelta) bool {
+	if p.stream_tool_deltas && was_started {
+		p.tool_call_index++
+	} else {
+		out << StreamDelta{
+			content: '[TOOL_CALLS]' + name + '[ARGS]' + raw_args
+		}
+	}
+	return false
 }
 EOF
     mkdir -p "${d}/scripts"
@@ -1165,7 +1300,7 @@ run_self_test() {
     EXT_TMP_DIRS+=("${bt}")
     write_clean_ext_fixture "${bt}/pos"
     out="$(bash "${sb}" --repo "${bt}/pos" 2>&1)" || { echo "SELF-TEST FAIL: pos failed: ${out}" >&2; return 1; }
-    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S, T, U, V, W GREEN"
+    echo "SELF-TEST PASS [positive-ext]: Gates L, M, N, O, P, Q, R, S, T, U, V, W, X GREEN"
 
     write_clean_ext_fixture "${bt}/sab_l"
     sed -i 's/stride_px: 64/stride_px: 8/' "${bt}/sab_l/src/server/image_api_ext.v"
@@ -1315,7 +1450,31 @@ run_self_test() {
     sed -i 's/exl3_dequant_cache_can_fit(free_b, current_cached_bytes,/exl3_dequant_cache_can_fit(free_b, u64(0),/' "${bt}/sab_w4/src/diffusion/gpu_runner.v"
     assert_ext_sabotage_fails "sabotage-W4-runner-missing-cached-arg" "${bt}/sab_w4" "FAIL [exl3_dequant_cache_vram_guard]"
 
-    echo "SELF-TEST VERDICT: GREEN (1 positive + 37 sabotage RED proofs passed)"
+    write_clean_ext_fixture "${bt}/sab_x1"
+    sed -i 's/max_turns: 0/max_turns: 8/' "${bt}/sab_x1/web/admin.js"
+    assert_ext_sabotage_fails "sabotage-X1-hardcoded-max-turns" "${bt}/sab_x1" "FAIL [prod_bug_escape_regressions]"
+
+    write_clean_ext_fixture "${bt}/sab_x2"
+    sed -i '/active_qwen_rt\.stream/d' "${bt}/sab_x2/src/diffusion/engine_wiring.v"
+    assert_ext_sabotage_fails "sabotage-X2-free-without-detach" "${bt}/sab_x2" "FAIL [prod_bug_escape_regressions]"
+
+    write_clean_ext_fixture "${bt}/sab_x3"
+    sed -i 's/if exec_out.ok {/if true {/' "${bt}/sab_x3/src/server/image_agent_session.v"
+    assert_ext_sabotage_fails "sabotage-X3-unguarded-dedup-fingerprint" "${bt}/sab_x3" "FAIL [prod_bug_escape_regressions]"
+
+    write_clean_ext_fixture "${bt}/sab_x4"
+    sed -i 's/"reasoning_content"/""/' "${bt}/sab_x4/src/server/image_agent_session.v"
+    assert_ext_sabotage_fails "sabotage-X4-missing-reasoning-content" "${bt}/sab_x4" "FAIL [prod_bug_escape_regressions]"
+
+    write_clean_ext_fixture "${bt}/sab_x5"
+    printf 'const image_agent_max_diffusion_calls = 4\n' > "${bt}/sab_x5/src/server/image_agent_bad.v"
+    assert_ext_sabotage_fails "sabotage-X5-diffusion-budget-reintroduced" "${bt}/sab_x5" "FAIL [prod_bug_escape_regressions]"
+
+    write_clean_ext_fixture "${bt}/sab_x6"
+    sed -i 's/if p.stream_tool_deltas && was_started {/if false {/' "${bt}/sab_x6/src/cognition/stream_parser.v"
+    assert_ext_sabotage_fails "sabotage-X6-unconditional-tool-calls-leak" "${bt}/sab_x6" "FAIL [prod_bug_escape_regressions]"
+
+    echo "SELF-TEST VERDICT: GREEN (1 positive + 43 sabotage RED proofs passed)"
 }
 
 if [[ "${SELF_TEST}" -eq 1 ]]; then

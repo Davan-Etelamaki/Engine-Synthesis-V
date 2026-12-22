@@ -351,12 +351,14 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 													rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr,
 														slab.slot_id_hist, slab.photon_coarse_len) or {
 														restored = false
+														eprintln('[scheduler] WARN: disk prefix milestone restore failed job=${job_id} slot=${gdn_slot} skip_toks=${skip_toks}: ${err.msg()}')
 													}
 												}
 												if restored {
 													if rest_pg_fn := s.on_restore_prefix_pages {
 														rest_pg_fn(gdn_slot, attach_pids, ps) or {
 															restored = false
+															eprintln('[scheduler] WARN: disk prefix page restore failed job=${job_id} slot=${gdn_slot} skip_toks=${skip_toks} pages=${attach_pids.len}: ${err.msg()}')
 														}
 													}
 												}
@@ -515,12 +517,14 @@ pub fn (mut s Scheduler) submit_request_at_with_cfg(req SubmitReq, wanted_id int
 											rest_fn(gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
 												slab.photon_coarse_len) or {
 												restored = false
+												eprintln('[scheduler] WARN: prefix milestone restore failed job=${job_id} slot=${gdn_slot} skip_toks=${skip_toks}: ${err.msg()}')
 											}
 										}
 										if restored {
 											if rest_pg_fn := s.on_restore_prefix_pages {
 												rest_pg_fn(gdn_slot, prefix_pids, ps) or {
 													restored = false
+													eprintln('[scheduler] WARN: prefix page restore failed job=${job_id} slot=${gdn_slot} skip_toks=${skip_toks} pages=${prefix_pids.len}: ${err.msg()}')
 												}
 											}
 										}
@@ -858,16 +862,18 @@ fn (mut s Scheduler) try_attach_cached_prefix_to_waiter(job_idx int, ps int) boo
 					s.gdn_milestones.unpin_slot(m.gdn_checkpoint_id)
 				}
 				if slab.seq_len == skip_toks {
-					if _ := rest_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
-						slab.photon_coarse_len) {
-						if rest_pg_fn := s.on_restore_prefix_pages {
-							if _ := rest_pg_fn(j.gdn_slot, prefix_pids, ps) {
-								milestone_ok = true
-							}
-						} else {
-							milestone_ok = true
+					rest_fn(j.gdn_slot, slab.gdn_ptr, slab.ple_ptr, slab.slot_id_hist,
+						slab.photon_coarse_len) or {
+						eprintln('[scheduler] WARN: waiter milestone restore failed job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks}: ${err.msg()}')
+						return false
+					}
+					if rest_pg_fn := s.on_restore_prefix_pages {
+						rest_pg_fn(j.gdn_slot, prefix_pids, ps) or {
+							eprintln('[scheduler] WARN: waiter prefix page restore failed job=${j.id} slot=${j.gdn_slot} skip_toks=${skip_toks} pages=${prefix_pids.len}: ${err.msg()}')
+							return false
 						}
 					}
+					milestone_ok = true
 				}
 			}
 		}

@@ -407,6 +407,7 @@ run_verify() {
         "src/server/image_prompt_assist_wire_contract_test.v"
         "src/server/image_routes_test.v"
         "src/server/image_routes_validation_test.v"
+        "src/server/nemochonk_prefix_sync_test.v"
     )
     for req_test in "${required_tests[@]}"; do
         if [[ -f "${root}/${req_test}" ]]; then
