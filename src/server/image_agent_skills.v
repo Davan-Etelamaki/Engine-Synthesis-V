@@ -64,7 +64,7 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			id:      'geometry_and_alignment'
 			title:   'Geometry and Alignment'
 			summary: 'Fix crop, rotation, flip, and resize deterministically before localized editing or generation.'
-			body:    '1. Avoid changing canvas width/height mid-edit unless explicitly requested by the user.\n2. Perform framing fixes (xform.crop, xform.rotate, xform.flip, xform.resize) first via run_deterministic_ops so subsequent masks and ControlNet maps stay aligned.\n3. Note that dimension changes automatically clear stale selection/mask layers.\n4. Re-inspect framing and aspect ratio after geometry changes.'
+			body:    '1. Avoid changing canvas width/height mid-edit unless explicitly requested by the user.\n2. Perform framing fixes (xform.crop, xform.basic) first via run_deterministic_ops so subsequent masks and ControlNet maps stay aligned.\n3. Note that dimension changes automatically clear stale selection/mask layers.\n4. Re-inspect framing and aspect ratio after geometry changes.'
 			tags:    ['geometry', 'crop', 'rotate', 'alignment']
 			source:  'base'
 		},
@@ -736,7 +736,11 @@ fn exec_agent_skill_tool(mut s ImageAgentSession, tool_name string, args_map map
 			if scope == 'server' {
 				delete_server_agent_skill(id) or {
 					msg := err.msg()
-					code := if msg.contains('not found') { 'skill_not_found' } else { 'skill_delete_failed' }
+					code := if msg.contains('not found') {
+						'skill_not_found'
+					} else {
+						'skill_delete_failed'
+					}
 					detail := sanitize_agent_error_detail(msg, code)
 					return ImageAgentToolOutcome{
 						ok:          false

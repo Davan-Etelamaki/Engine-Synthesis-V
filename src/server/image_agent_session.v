@@ -26,31 +26,6 @@ mut:
 	args string
 }
 
-const image_agent_known_tool_names = [
-	'list_assets',
-	'inspect_layer_stack',
-	'analyze_image_region',
-	'run_deterministic_ops',
-	'run_selection_mask',
-	'run_layer_ops',
-	'run_preprocessor_preview',
-	'run_diffusion_edit',
-	'run_upscale_detail',
-	'control_studio',
-	'inspect_result',
-	'ask_user',
-	'list_skills',
-	'read_skill',
-	'save_skill',
-	'delete_skill',
-	'web_search',
-	'web_fetch',
-]
-
-fn is_known_agent_tool_name(name string) bool {
-	return name in image_agent_known_tool_names
-}
-
 fn next_agent_tool_call_slot(tc_builders map[int]AgentToolCallBuilder) int {
 	mut next_idx := 0
 	for k, _ in tc_builders {
@@ -180,201 +155,14 @@ fn write_agent_sse_event(mut conn net.TcpConn, event_name string, payload_json s
 	return true
 }
 
-fn summarize_agent_tool_call(tool_name string, args_json string) string {
-	args_map := if args_json.trim_space().len > 0 {
-		decode_json_object(args_json) or { return 'Running ${tool_name}' }
-	} else {
-		map[string]json2.Any{}
-	}
-	match tool_name {
-		'list_assets' {
-			return 'Listing available models, ControlNets, LoRAs, and preprocessors'
-		}
-		'inspect_layer_stack' {
-			return 'Inspecting canvas and staged layer stack'
-		}
-		'analyze_image_region' {
-			x1 := if v := args_map['x1'] { v.f64() } else { 0.0 }
-			y1 := if v := args_map['y1'] { v.f64() } else { 0.0 }
-			x2 := if v := args_map['x2'] { v.f64() } else { 1.0 }
-			y2 := if v := args_map['y2'] { v.f64() } else { 1.0 }
-			return 'analyze_image_region [${x1:.2f},${y1:.2f},${x2:.2f},${y2:.2f}]'
-		}
-		'run_deterministic_ops', 'run_selection_mask' {
-			ops_any := args_map['ops'] or { return 'Running ${tool_name}' }
-			if ops_any !is []json2.Any {
-				return 'Running ${tool_name}'
-			}
-			arr := ops_any.as_array()
-			if arr.len == 0 {
-				return 'Running ${tool_name}'
-			}
-			mut parts := []string{cap: if arr.len < 4 { arr.len } else { 4 }}
-			for i, item in arr {
-				if i >= 4 {
-					parts << '+${arr.len - 4} more'
-					break
-				}
-				if item !is map[string]json2.Any {
-					continue
-				}
-				om := item.as_map()
-				op_name := (if v := om['op'] { v.str() } else { '' }).trim_space()
-				if op_name.len == 0 {
-					continue
-				}
-				pm := if pv := om['params'] {
-					if pv is map[string]json2.Any { pv.as_map() } else { map[string]json2.Any{} }
-				} else {
-					map[string]json2.Any{}
-				}
-				mut kvs := []string{}
-				for key in ['blur', 'blur_radius', 'white', 'white_point', 'black', 'gamma', 'lightness',
-					'saturation', 'hue', 'amount', 'strength', 'scale', 'degrees', 'threshold'] {
-					if kv := om[key] {
-						kvs << '${key}=${kv.f64():.2g}'
-					} else if pv := pm[key] {
-						kvs << '${key}=${pv.f64():.2g}'
-					}
-				}
-				rv_opt := if rv := om['region'] {
-					?json2.Any(rv)
-				} else if pv := pm['region'] {
-					?json2.Any(pv)
-				} else {
-					none
-				}
-				if rv := rv_opt {
-					if rv is []json2.Any && rv.as_array().len == 4 {
-						ra := rv.as_array()
-						kvs << '[${ra[0].f64():.2g},${ra[1].f64():.2g},${ra[2].f64():.2g},${ra[3].f64():.2g}]'
-					}
-				}
-				if kvs.len > 0 {
-					parts << '${op_name} (${kvs.join(', ')})'
-				} else {
-					parts << op_name
-				}
-			}
-			if parts.len > 0 {
-				return parts.join('; ')
-			}
-			return 'Running ${tool_name}'
-		}
-		'run_layer_ops' {
-			ops_any := args_map['ops'] or { return 'Applying layer ops' }
-			if ops_any !is []json2.Any {
-				return 'Applying layer ops'
-			}
-			return 'Applying ${ops_any.as_array().len} layer op(s)'
-		}
-		'run_preprocessor_preview' {
-			pre := (if v := args_map['preprocessor'] { v.str() } else { '' }).trim_space().to_lower()
-			inv := if v := args_map['invert'] { v.bool() } else { false }
-			if inv {
-				return 'preprocessor: ${pre} (invert)'
-			}
-			return 'preprocessor: ${pre}'
-		}
-		'run_diffusion_edit' {
-			mut details := []string{}
-			if v := args_map['model'] {
-				ms := v.str().trim_space()
-				if ms.len > 0 && ms.len <= 48 {
-					details << 'model=${ms}'
-				}
-			}
-			if v := args_map['steps'] {
-				details << 'steps=${v.int()}'
-			}
-			if v := args_map['cfg_scale'] {
-				details << 'cfg=${v.f64():.1f}'
-			}
-			if v := args_map['strength'] {
-				details << 'strength=${v.f64():.2f}'
-			}
-			if details.len > 0 {
-				return 'run_diffusion_edit (${details.join(', ')})'
-			}
-			return 'run_diffusion_edit'
-		}
-		'run_upscale_detail' {
-			mut details := []string{}
-			if v := args_map['scale'] {
-				details << 'scale=${v.f64():.2f}x'
-			}
-			if v := args_map['resampler'] {
-				rs := v.str().trim_space().to_lower()
-				if rs.len > 0 && rs.len <= 16 {
-					details << rs
-				}
-			}
-			if v := args_map['sharpen_amount'] {
-				if v.f64() > 0.0 {
-					details << 'sharpen=${v.f64():.2f}'
-				}
-			}
-			if v := args_map['cas_amount'] {
-				if v.f64() > 0.0 {
-					details << 'cas=${v.f64():.2f}'
-				}
-			}
-			if v := args_map['grain_intensity'] {
-				if v.f64() > 0.0 {
-					details << 'grain=${v.f64():.2f}'
-				}
-			}
-			if details.len > 0 {
-				return 'run_upscale_detail (${details.join(', ')})'
-			}
-			return 'run_upscale_detail'
-		}
-		'control_studio' {
-			act := (if v := args_map['action'] { v.str() } else { '' }).trim_space().to_lower()
-			return if act.len > 0 { 'control_studio: ${act}' } else { 'control_studio' }
-		}
-		'inspect_result' {
-			lid := (if v := args_map['layer_id'] { v.str() } else { '' }).trim_space()
-			return if lid.len > 0 {
-				'Inspecting result ${lid}'
-			} else {
-				'Inspecting latest staged result'
-			}
-		}
-		'ask_user' {
-			return 'Asking user for clarification'
-		}
-		'list_skills' {
-			return 'Listing agent skills'
-		}
-		'read_skill' {
-			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
-			return if id.len > 0 { 'Reading skill ${id}' } else { 'Reading agent skill' }
-		}
-		'save_skill' {
-			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
-			return if id.len > 0 { 'Saving skill ${id}' } else { 'Saving agent skill' }
-		}
-		'delete_skill' {
-			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
-			return if id.len > 0 { 'Deleting skill ${id}' } else { 'Deleting agent skill' }
-		}
-		'web_search' {
-			return 'Searching the web'
-		}
-		'web_fetch' {
-			return 'Fetching web page'
-		}
-		else {
-			return 'Running ${tool_name}'
-		}
-	}
-}
-
 fn append_agent_user_message(mut msgs []ImageAgentMessage, content string, images []ImageAgentAttachment) {
 	mut merged_content := content.trim_space()
+	mut popped_imgs := [][]ImageAgentAttachment{}
 	for msgs.len > 0 && msgs[msgs.len - 1].role == 'user' {
 		prev := msgs.pop()
+		if prev.images.len > 0 {
+			popped_imgs << prev.images
+		}
 		prev_txt := prev.content.trim_space()
 		if prev_txt.len > 0 {
 			merged_content = if merged_content.len > 0 {
@@ -384,10 +172,19 @@ fn append_agent_user_message(mut msgs []ImageAgentMessage, content string, image
 			}
 		}
 	}
+	mut merged_imgs := []ImageAgentAttachment{}
+	for i := popped_imgs.len - 1; i >= 0; i-- {
+		for img in popped_imgs[i] {
+			merged_imgs << img
+		}
+	}
+	for img in images {
+		merged_imgs << img
+	}
 	msgs << ImageAgentMessage{
 		role:    'user'
 		content: merged_content
-		images:  images
+		images:  merged_imgs
 	}
 }
 
@@ -395,15 +192,33 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 	if s.messages.len <= image_agent_max_messages {
 		return
 	}
-	keep_first := s.messages[0].role == 'user'
-	if keep_first {
+	mut anchor_idx := -1
+	if s.base_thumb_b64.len > 0 {
+		for i, m in s.messages {
+			if m.role == 'user' && m.images.len > 0 {
+				for img in m.images {
+					if img.b64 == s.base_thumb_b64 {
+						anchor_idx = i
+						break
+					}
+				}
+				if anchor_idx >= 0 {
+					break
+				}
+			}
+		}
+	}
+	if anchor_idx < 0 && s.messages[0].role == 'user' {
+		anchor_idx = 0
+	}
+	if anchor_idx >= 0 {
 		budget := image_agent_max_messages - 1
 		if budget <= 0 {
-			s.messages = [s.messages[0]]
+			s.messages = [s.messages[anchor_idx]]
 			return
 		}
 		mut start := s.messages.len - budget
-		if start < 1 {
+		if start < 0 {
 			return
 		}
 		for start < s.messages.len && s.messages[start].role != 'user' {
@@ -415,11 +230,37 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 				start++
 			}
 		}
-		mut trimmed := []ImageAgentMessage{cap: 1 + (s.messages.len - start)}
-		trimmed << s.messages[0]
-		trimmed << s.messages[start..]
-		s.messages = trimmed
-		return
+		if anchor_idx < start {
+			mut anchor := s.messages[anchor_idx]
+			mut seen_pinned := map[string]bool{}
+			mut anchor_imgs := anchor.images.clone()
+			for img in anchor_imgs {
+				if img.pinned && img.b64.len > 0 {
+					seen_pinned[img.b64] = true
+				}
+			}
+			for i := 0; i < start; i++ {
+				if i == anchor_idx || s.messages[i].role != 'user' {
+					continue
+				}
+				for img in s.messages[i].images {
+					if img.pinned && img.b64.len > 0 && !seen_pinned[img.b64] {
+						seen_pinned[img.b64] = true
+						anchor_imgs << img
+					}
+				}
+			}
+			anchor = ImageAgentMessage{
+				role:    anchor.role
+				content: anchor.content
+				images:  anchor_imgs
+			}
+			mut trimmed := []ImageAgentMessage{cap: 1 + (s.messages.len - start)}
+			trimmed << anchor
+			trimmed << s.messages[start..]
+			s.messages = trimmed
+			return
+		}
 	}
 	mut start := s.messages.len - image_agent_max_messages
 	for start < s.messages.len && s.messages[start].role != 'user' {
@@ -434,7 +275,7 @@ fn trim_agent_messages_locked(mut s ImageAgentSession) {
 	s.messages = s.messages[start..].clone()
 }
 
-fn build_agent_system_prompt(s &ImageAgentSession) string {
+fn build_agent_system_prompt_ex(s &ImageAgentSession, enable_web_search bool, enable_web_fetch bool) string {
 	active_arch := lookup_image_model_arch(s.active_model)
 	arch_guidance := prompt_assist_arch_guidance(active_arch)
 	mut model_defaults_note := ''
@@ -445,11 +286,29 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 			'Omit steps/cfg_scale in run_diffusion_edit to use these defaults; distilled/turbo/hyper models are calibrated for ~${defs.steps} steps and low CFG (${defs.cfg_scale:.1f}) and degrade/slow sharply at 20-60 steps.'
 	}
 	mut orig_goal_note := ''
-	if s.original_goal.trim_space().len > 0 {
-		orig_goal_note = ' Original user goal: ${sanitize_agent_history_text(s.original_goal, 600)}.'
+	orig_goal_clean := sanitize_agent_history_text(s.original_goal, 600)
+	latest_msg_goal := latest_agent_user_message_text_locked(s)
+	if orig_goal_clean.len > 0 && orig_goal_clean != latest_msg_goal {
+		orig_goal_note = ' Earlier goal context (prioritize the latest user message if it changes direction): ${orig_goal_clean}.'
+	}
+	mut layers_note := ''
+	if s.client_layers_sum.len > 0 {
+		compact := compact_client_layers_summary(s.client_layers_json)
+		layers_note = if compact.len > 0 {
+			' Live client layers (${s.client_layers_sum}): [${compact}].'
+		} else {
+			' Live client layers: ${s.client_layers_sum}.'
+		}
+	}
+	mut avail_tools := 'list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_layer_ops, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user, list_skills, read_skill, save_skill, delete_skill'
+	if enable_web_search {
+		avail_tools += ', web_search'
+	}
+	if enable_web_fetch {
+		avail_tools += ', web_fetch'
 	}
 	return 'You are an expert interactive image editing agent with full tool control over the image studio. ' +
-		'Available tools: list_assets, inspect_layer_stack, analyze_image_region, run_deterministic_ops, run_selection_mask, run_layer_ops, run_preprocessor_preview, run_diffusion_edit, run_upscale_detail, control_studio, inspect_result, ask_user, list_skills, read_skill, save_skill, delete_skill. ' +
+		'Available tools: ${avail_tools}. ' +
 		'${agent_skills_prompt_summary(s.client_skills_json)} ' +
 		'Layer workflow: inspect_layer_stack returns both client_layers metadata and staged layers S1..Sn; server edits chain off the latest uncommitted image layer; use control_studio with action="flatten" to merge layers on the client. ' +
 		'Workflow rules: Call list_assets before picking assets and only use LoRAs/ControlNets whose arch matches active_arch. ' +
@@ -460,12 +319,12 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		'Use run_diffusion_edit only when generative synthesis is required (supports text-to-image at 0x0, defaulting to native_base_px). Avoid repeated identical edits, and harmonization is optional and at most 1 pass. ${arch_guidance} ' +
 		'Tool visual previews arrive as downscaled <=${image_agent_max_thumb_dim}px thumbnails in the follow-up message after tool execution. ' +
 		'On inspect_result, compare silhouette, proportions, framing, alignment, lighting/color match, edge artifacts, and unrequested drift against the original reference before finishing. ' +
-		'Current canvas: ${s.base_width}x${s.base_height}, has_selection=${s.selection_b64.len > 0}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}, active_arch=${active_arch}.${model_defaults_note}${orig_goal_note} ' +
+		'Current canvas: ${s.base_width}x${s.base_height}, has_selection=${s.selection_b64.len > 0}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}, active_arch=${active_arch}.${layers_note}${model_defaults_note}${orig_goal_note} ' +
 		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. On duplicate_tool_call or parallel_diffusion_rejected, inspect/replan instead of repeating. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
 		'If the instruction is ambiguous, call ask_user with concise options.'
 }
 
-const image_agent_max_kept_vision_frames = 2
+const image_agent_max_kept_vision_frames = 4
 const image_agent_grounding_every_edits = 3
 const image_agent_grounding_every_turns = 8
 
@@ -502,21 +361,28 @@ fn agent_grounding_block_outcome(s &ImageAgentSession) ImageAgentToolOutcome {
 	}
 }
 
-fn latest_agent_user_goal_locked(s &ImageAgentSession) string {
+fn latest_agent_user_message_text_locked(s &ImageAgentSession) string {
 	for i := s.messages.len - 1; i >= 0; i-- {
 		m := s.messages[i]
 		if m.role == 'user' && m.images.len == 0 {
 			txt := m.content.trim_space()
-			if txt.len > 0 {
-				return if txt.len > 200 { txt[..200] } else { txt }
+			if txt.len > 0 && !is_synthetic_vision_message(txt) {
+				return txt
 			}
 		} else if m.role == 'user' && m.images.len > 0 {
-			txt := m.content.trim_space()
-			if txt.len > 0 && !txt.starts_with('Visual preview')
-				&& !txt.starts_with('Grounding check') {
-				return if txt.len > 200 { txt[..200] } else { txt }
+			txt := strip_synthetic_vision_paragraphs(m.content)
+			if txt.len > 0 {
+				return txt
 			}
 		}
+	}
+	return ''
+}
+
+fn latest_agent_user_goal_locked(s &ImageAgentSession) string {
+	latest := latest_agent_user_message_text_locked(s)
+	if latest.len > 0 {
+		return sanitize_agent_history_text(latest, 200)
 	}
 	return sanitize_agent_history_text(s.original_goal, 200)
 }
@@ -600,7 +466,7 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 	mut seen_imgs := 0
 	mut seen_pinned := 0
 	mut msgs := []string{cap: s.messages.len + 1}
-	sys_prompt := build_agent_system_prompt(s)
+	sys_prompt := build_agent_system_prompt_ex(s, enable_web_search, enable_web_fetch)
 	msgs << '{"role":"system","content":${jstr(sys_prompt)}}'
 	for mi, m in s.messages {
 		if m.role == 'tool' {
@@ -611,11 +477,23 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 				args_val := if tc.arguments.trim_space().len > 0 { tc.arguments } else { '{}' }
 				tcs << '{"id":${jstr(tc.id)},"type":"function","function":{"name":${jstr(tc.name)},"arguments":${jstr(args_val)}}}'
 			}
+			rc_field := if m.reasoning.len > 0 {
+				',"reasoning_content":${jstr(m.reasoning)}'
+			} else {
+				''
+			}
 			msgs << '{"role":"assistant","content":${if m.content.len > 0 {
 				jstr(m.content)
 			} else {
 				'null'
-			}},"tool_calls":[${tcs.join(',')}]}'
+			}}${rc_field},"tool_calls":[${tcs.join(',')}]}'
+		} else if m.role == 'assistant' {
+			rc_field := if m.reasoning.len > 0 {
+				',"reasoning_content":${jstr(m.reasoning)}'
+			} else {
+				''
+			}
+			msgs << '{"role":"assistant","content":${jstr(m.content)}${rc_field}}'
 		} else if m.role == 'user' && m.images.len > 0 {
 			mut kept := []ImageAgentAttachment{}
 			for ii, img in m.images {
@@ -639,7 +517,11 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 				seen_imgs++
 			}
 			if kept.len == 0 {
-				msgs << '{"role":"user","content":${jstr(m.content)}}'
+				clean_txt := strip_synthetic_vision_paragraphs(m.content)
+				if clean_txt.len == 0 {
+					continue
+				}
+				msgs << '{"role":"user","content":${jstr(clean_txt)}}'
 			} else {
 				mut parts := []string{cap: kept.len * 2 + 1}
 				if m.content.trim_space().len > 0 {
@@ -675,7 +557,7 @@ fn build_agent_upstream_request_json_ex(model string, reasoning_effort string, s
 	return sb.str()
 }
 
-fn process_upstream_sse_data_line(data string, turn int, mut reasoning_sb strings.Builder, mut content_sb strings.Builder, mut tc_builders map[int]AgentToolCallBuilder, mut slot_redirects map[int]int, mut finish_reason_out []string, mut client_conn net.TcpConn) bool {
+fn process_upstream_sse_event_data(data string, turn int, mut reasoning_sb strings.Builder, mut content_sb strings.Builder, mut tc_builders map[int]AgentToolCallBuilder, mut slot_redirects map[int]int, mut finish_reason_out []string, mut client_conn net.TcpConn) !bool {
 	trimmed := data.trim_space()
 	if trimmed.len == 0 || trimmed == '[DONE]' {
 		return true
@@ -685,6 +567,35 @@ fn process_upstream_sse_data_line(data string, turn int, mut reasoning_sb string
 		return true
 	}
 	root := dec.as_map()
+	if err_any := root['error'] {
+		if 'choices' !in root {
+			mut err_msg := 'upstream_sse_error'
+			if err_any is map[string]json2.Any {
+				em := err_any.as_map()
+				if mv := em['message'] {
+					if mv !is json2.Null {
+						ms := sanitize_agent_error_detail(mv.str(), '')
+						if ms.len > 0 {
+							err_msg = 'upstream_sse_error:${ms}'
+						}
+					}
+				} else if cv := em['code'] {
+					if cv !is json2.Null {
+						cs := sanitize_agent_error_detail(cv.str(), '')
+						if cs.len > 0 {
+							err_msg = 'upstream_sse_error:${cs}'
+						}
+					}
+				}
+			} else if err_any !is json2.Null {
+				es := sanitize_agent_error_detail(err_any.str(), '')
+				if es.len > 0 {
+					err_msg = 'upstream_sse_error:${es}'
+				}
+			}
+			return error(err_msg)
+		}
+	}
 	choices_any := root['choices'] or { return true }
 	if choices_any !is []json2.Any {
 		return true
@@ -850,6 +761,7 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 	mut is_chunked := false
 	mut pending := ''
 	mut line_buf := ''
+	mut sse_data_lines := []string{}
 	mut buf := []u8{len: 4096}
 	mut reasoning_sb := strings.new_builder(256)
 	mut content_sb := strings.new_builder(256)
@@ -980,14 +892,19 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 			nl := line_buf.index('\n') or { break }
 			raw_line := line_buf[..nl].trim_right('\r')
 			line_buf = line_buf[nl + 1..]
-			if raw_line.starts_with('data:') {
-				data_val := raw_line[5..].trim_space()
-				if !process_upstream_sse_data_line(data_val, turn, mut reasoning_sb, mut
-					content_sb, mut tc_builders, mut slot_redirects, mut finish_reason_out, mut
-					client_conn)
-				{
-					return error('client_disconnected')
+			if raw_line.len == 0 {
+				if sse_data_lines.len > 0 {
+					data_val := sse_data_lines.join('\n')
+					sse_data_lines.clear()
+					if !process_upstream_sse_event_data(data_val, turn, mut reasoning_sb, mut
+						content_sb, mut tc_builders, mut slot_redirects, mut finish_reason_out, mut
+						client_conn)!
+					{
+						return error('client_disconnected')
+					}
 				}
+			} else if raw_line.starts_with('data:') {
+				sse_data_lines << raw_line[5..].trim_space()
 			}
 		}
 		if chunk_eof {
@@ -1001,9 +918,16 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 		return error('upstream_stream_error')
 	}
 	if line_buf.trim_space().starts_with('data:') {
-		data_val := line_buf.trim_space()[5..].trim_space()
-		_ = process_upstream_sse_data_line(data_val, turn, mut reasoning_sb, mut content_sb, mut
-			tc_builders, mut slot_redirects, mut finish_reason_out, mut client_conn)
+		sse_data_lines << line_buf.trim_space()[5..].trim_space()
+	}
+	if sse_data_lines.len > 0 {
+		data_val := sse_data_lines.join('\n')
+		sse_data_lines.clear()
+		if !process_upstream_sse_event_data(data_val, turn, mut reasoning_sb, mut content_sb, mut
+			tc_builders, mut slot_redirects, mut finish_reason_out, mut client_conn)!
+		{
+			return error('client_disconnected')
+		}
 	}
 	mut idxs := tc_builders.keys()
 	idxs.sort()
@@ -1011,6 +935,7 @@ fn stream_agent_turn_http(target PromptAssistUrl, api_key string, body string, t
 	for idx in idxs {
 		b := tc_builders[idx]
 		if b.name.trim_space().len == 0 {
+			eprintln('[image-agent] warn=empty_tool_call_name turn=${turn} slot=${idx} has_id=${b.id.trim_space().len > 0} args_len=${b.args.len}')
 			continue
 		}
 		cid := if b.id.trim_space().len > 0 { b.id } else { 'call_${turn}_${idx}' }
@@ -1230,6 +1155,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		}
 		turns_run = turn
 		sess.mu.@lock()
+		trim_agent_messages_locked(mut sess)
 		sess.turns_used++
 		req_body := build_agent_upstream_request_json_ex(model, reasoning_effort, sess,
 			enable_web_search, enable_web_fetch)
@@ -1241,11 +1167,17 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		}
 		turn_res := stream_agent_turn_http(target, api_key, req_body, turn, turn_deadline_ns,
 			entry_epoch, mut conn) or {
-			code := err.msg()
+			raw_err := err.msg()
+			code, err_msg := if raw_err.starts_with('upstream_sse_error:') {
+				'upstream_sse_error', sanitize_agent_error_detail(raw_err['upstream_sse_error:'.len..],
+					'Upstream stream error')
+			} else {
+				raw_err, 'Agent turn failed'
+			}
 			sess.mu.@lock()
 			sess.status = if code == 'client_disconnected' { 'cancelled' } else { 'error' }
 			sess.mu.unlock()
-			_ = write_agent_sse_event(mut conn, 'error', '{"code":${jstr(code)},"message":"Agent turn failed"}')
+			_ = write_agent_sse_event(mut conn, 'error', '{"code":${jstr(code)},"message":${jstr(err_msg)}}')
 			return
 		}
 		sess.mu.@lock()
@@ -1281,6 +1213,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		mut batch_lead_override := ''
 		mut turn_called_inspect := false
 		mut all_setup_only := true
+		mut any_setup_ok := false
 		mut turn_diffusion_calls := 0
 		for tc_idx, tc in turn_res.tool_calls {
 			if !is_setup_only_agent_tool(tc.name) {
@@ -1302,15 +1235,18 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			{
 				blocked
 			} else {
-				if tc.name == 'run_diffusion_edit' {
-					turn_diffusion_calls++
-				}
 				exec_out := execute_agent_tool_call_with_ctx(mut sess, tc.name, tc.arguments,
 					entry_epoch, req_id, mut tool_ctx)
 				if exec_out.ok {
 					record_agent_mutating_call_fingerprint(mut sess, tc.name, tc.arguments)
 				}
+				if should_count_diffusion_attempt(tc.name, exec_out) {
+					turn_diffusion_calls++
+				}
 				exec_out
+			}
+			if is_setup_only_agent_tool(tc.name) && outcome.ok {
+				any_setup_ok = true
 			}
 			elapsed_ms := f64(time.sys_mono_now() - t0) / 1_000_000.0
 			sess.mu.@lock()
@@ -1396,7 +1332,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 			}
 			sess.mu.unlock()
 		}
-		last_turn_setup_only = all_setup_only
+		last_turn_setup_only = all_setup_only && any_setup_ok
 		if batch_visuals.len > 0 {
 			// Append visual preview only AFTER all role:"tool" replies for this turn so
 			// OpenAI tool_calls -> tool pairing remains strictly valid.
@@ -1427,10 +1363,6 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 	staged_cnt := sess.staged.len
 	sess.mu.unlock()
 	_ = write_agent_sse_event(mut conn, 'done', '{"session_id":${jstr(session_id)},"status":"max_turns","turns_used":${turns_run},"staged_count":${staged_cnt}}')
-}
-
-fn is_setup_only_agent_tool(name string) bool {
-	return name in ['run_selection_mask', 'run_preprocessor_preview', 'control_studio']
 }
 
 fn (mut h Handler) handle_image_agent_commit(req http.Request) http.Response {

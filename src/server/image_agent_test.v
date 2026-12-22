@@ -304,9 +304,9 @@ fn test_agent_multiturn_thinking_and_tools_loopback() {
 	assert c2_tool_idx >= 0
 	assert preview_user_idx == c2_tool_idx + 1
 
-	// Turn 4 (index 3) must cap inline image_url frames to 2 (stripping stale Turn 1 frame).
+	// Turn 4 (index 3) must cap inline image_url frames to image_agent_max_kept_vision_frames.
 	t4_img_count := bodies[3].count('"type":"image_url"')
-	assert t4_img_count == 2
+	assert t4_img_count == image_agent_max_kept_vision_frames
 
 	// Verify stateless commit endpoint: accept S1.
 	accept_resp := h.handle_image_agent_commit(http.Request{
@@ -706,10 +706,10 @@ fn test_agent_ask_user_mid_batch_deferred_placeholders_and_auth_routes() {
 fn test_agent_deterministic_ops_schema_parity_and_invalid_op_details() {
 	// Neither system prompt nor tool schemas may advertise nonexistent ops.
 	schemas_raw := image_agent_tool_schemas_json()
-	sys_prompt := build_agent_system_prompt(&ImageAgentSession{
+	sys_prompt := build_agent_system_prompt_ex(&ImageAgentSession{
 		base_width:  64
 		base_height: 64
-	})
+	}, false, false)
 	assert schemas_raw.contains('tone.scan_cleanup')
 	assert !schemas_raw.contains('warp.*')
 	assert !sys_prompt.contains('tone.scan_cleanup')
@@ -850,23 +850,23 @@ fn test_agent_sse_tool_call_assembly_guards_concat_and_collisions() {
 	mut slot_redirects := map[int]int{}
 	mut fr := []string{}
 
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"_nocall_chatcmpl-25_0","arguments":""}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":\\"S1\\"}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_old","function":{"name":"_nocall_chatcmpl-25_0","arguments":""}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
 	// Missing index + distinct id must start a new slot instead of overwriting slot 0.
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"id":"call_chatcmpl-25_0","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"id":"call_chatcmpl-25_0","function":{"name":"list_assets","arguments":"{}"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
 	// Colliding index:0 + distinct id must also allocate a fresh slot.
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"inspect_","arguments":"{"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"result","arguments":"\\"layer_id\\":\\"S2\\"}"}}]},"finish_reason":"tool_calls"}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"inspect_","arguments":"{"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_1","function":{"name":"result","arguments":"\\"layer_id\\":\\"S2\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
 	// Repeated full name on an existing slot must not double the name, while args still append.
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"{"}}]},"finish_reason":null}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"\\"layer_id\\":\\"S3\\"}"}}]},"finish_reason":"tool_calls"}]}',
-		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv)
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"{"}}]},"finish_reason":null}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_chatcmpl-25_2","function":{"name":"inspect_result","arguments":"\\"layer_id\\":\\"S3\\"}"}}]},"finish_reason":"tool_calls"}]}',
+		1, mut reasoning_sb, mut content_sb, mut tc_builders, mut slot_redirects, mut fr, mut srv) or { false }
 
 	assert tc_builders.len == 4
 	assert tc_builders[0].id == 'c_old'
@@ -1131,12 +1131,12 @@ fn test_agent_audit_ab_regressions() {
 	mut tcb := map[int]AgentToolCallBuilder{}
 	mut redir := map[int]int{}
 	mut fr := []string{}
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"list_assets","arguments":"{}"}}]}}]}',
-		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv)
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":"}}]}}]}',
-		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv)
-	assert process_upstream_sse_data_line('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"S1\\"}"}}]}}]}',
-		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv)
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"list_assets","arguments":"{}"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"inspect_result","arguments":"{\\"layer_id\\":"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv) or { false }
+	assert process_upstream_sse_event_data('{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"S1\\"}"}}]}}]}',
+		1, mut rsb, mut csb, mut tcb, mut redir, mut fr, mut srv) or { false }
 	assert tcb.len == 2
 	assert tcb[0].args == '{}'
 	assert tcb[1].id == 'c2'
@@ -1183,11 +1183,11 @@ fn test_agent_audit_ab_regressions() {
 	assert ts.messages[0].content == 'Original turn 1 goal'
 	req_json := build_agent_upstream_request_json('test', 'medium', &ts)
 	assert req_json.contains('BASE_THUMB')
-	sys_p := build_agent_system_prompt(&ImageAgentSession{
+	sys_p := build_agent_system_prompt_ex(&ImageAgentSession{
 		base_width:    512
 		base_height:   512
 		selection_b64: 'SEL'
-	})
+	}, false, false)
 	for tok in ['active_arch=', 'has_selection=true', 'list_assets', 'run_selection_mask',
 		'run it after server pixel edits', 'silhouette, proportions, framing, alignment'] {
 		assert sys_p.contains(tok), 'missing ${tok}'

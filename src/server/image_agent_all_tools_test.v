@@ -629,7 +629,7 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 	t2i_st := t2i_ok.staged_layer or { panic('expected staged t2i layer S1') }
 	assert t2i_st.layer_id == 'S1'
 
-	sys_prompt := build_agent_system_prompt(&dim_sess)
+	sys_prompt := build_agent_system_prompt_ex(&dim_sess, false, false)
 	assert sys_prompt.contains('native_base_px='), 'expected native_base_px= in system prompt'
 	assert sys_prompt.contains('text-to-image'), 'expected text-to-image note in system prompt'
 	assert sys_prompt.contains('<=512px'), 'expected <=512px thumbnail note in system prompt'

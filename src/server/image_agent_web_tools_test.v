@@ -205,7 +205,10 @@ fn resolve_agent_edit_max_side(arch_name string) int {
 	return match arch_name.trim_space().to_lower() {
 		'sd15' { 1024 }
 		'sdxl' { 1536 }
-		'sd35', 'flux', 'flux1', 'flux2', 'flux3_klein', 'qwen_image', 'qwen_image_21', 'qwen_image_v1' { 2048 }
+		'sd35', 'flux', 'flux1', 'flux2', 'flux3_klein', 'qwen_image', 'qwen_image_21',
+		'qwen_image_v1' {
+			2048
+		}
 		else { 1536 }
 	}
 }
@@ -222,7 +225,7 @@ fn test_agent_distilled_model_defaults_and_clamping() {
 		base_width:   1024
 		base_height:  1024
 	}
-	prompt := build_agent_system_prompt(&sess)
+	prompt := build_agent_system_prompt_ex(&sess, false, false)
 	assert prompt.contains('steps=8')
 	assert prompt.contains('cfg_scale=1.0')
 	assert prompt.contains('is_distilled=true')
@@ -306,15 +309,15 @@ fn test_agent_session_continuity_seeds_original_goal_and_history() {
 	utf8_raw := 'abé'
 	assert sanitize_agent_history_text(utf8_raw, 3) == 'ab'
 
-	// build_agent_system_prompt includes Original user goal when set.
+	// build_agent_system_prompt_ex includes Original user goal when set.
 	sess := ImageAgentSession{
 		session_id:    'continuity-test'
 		original_goal: 'Brighten the portrait and keep the background crisp'
 		base_width:    512
 		base_height:   512
 	}
-	prompt := build_agent_system_prompt(&sess)
-	assert prompt.contains('Original user goal: Brighten the portrait and keep the background crisp.')
+	prompt := build_agent_system_prompt_ex(&sess, false, false)
+	assert prompt.contains('Earlier goal context (prioritize the latest user message if it changes direction): Brighten the portrait and keep the background crisp.')
 
 	// latest_agent_user_goal_locked falls back to s.original_goal when no user message exists.
 	assert latest_agent_user_goal_locked(&sess) == 'Brighten the portrait and keep the background crisp'
@@ -418,13 +421,21 @@ fn test_agent_schema_and_validation_fixes() {
 
 	// resolve_agent_edit_steps_cfg marks was_clamped=true on out-of-range steps/cfg_scale.
 	defs := recommended_image_defaults('SDXL-Base-1.0', 'sdxl')
-	s1, _, c1 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(0) }, defs)
+	s1, _, c1 := resolve_agent_edit_steps_cfg({
+		'steps': json2.Any(0)
+	}, defs)
 	assert s1 == defs.steps && c1
-	s2, _, c2 := resolve_agent_edit_steps_cfg({ 'steps': json2.Any(150) }, defs)
+	s2, _, c2 := resolve_agent_edit_steps_cfg({
+		'steps': json2.Any(150)
+	}, defs)
 	assert s2 == defs.steps && c2
-	_, g1, c3 := resolve_agent_edit_steps_cfg({ 'cfg_scale': json2.Any(-1.0) }, defs)
+	_, g1, c3 := resolve_agent_edit_steps_cfg({
+		'cfg_scale': json2.Any(-1.0)
+	}, defs)
 	assert g1 == defs.cfg_scale && c3
-	_, g2, c4 := resolve_agent_edit_steps_cfg({ 'cfg_scale': json2.Any(40.0) }, defs)
+	_, g2, c4 := resolve_agent_edit_steps_cfg({
+		'cfg_scale': json2.Any(40.0)
+	}, defs)
 	assert g2 == defs.cfg_scale && c4
 
 	// run_upscale_detail: scale: null defaults to 1.5, negative grain_seed & non-numeric sharpen fail closed.

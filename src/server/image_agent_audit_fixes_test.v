@@ -1,0 +1,313 @@
+// Unit tests for Image Agent Batch 3 session audit fixes: reasoning_content
+// preservation, image-loss prevention across user merges and vision pruning,
+// SSE error payload surfacing, diffusion retry counting, and setup-tool checks.
+// Targets: build_agent_upstream_request_json_ex, append_agent_user_message,
+// trim_agent_messages_locked, process_upstream_sse_event_data, should_count_diffusion_attempt.
+module server
+
+import net
+import strings
+
+fn test_reasoning_content_preserved_on_prior_assistant_turns() {
+	sess := ImageAgentSession{
+		session_id: 'rc-preserve'
+		messages:   [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Brighten the portrait'
+			},
+			ImageAgentMessage{
+				role:       'assistant'
+				content:    ''
+				reasoning:  'Need to inspect first.'
+				tool_calls: [
+					ImageAgentToolCall{
+						id:        'call_1'
+						name:      'inspect_layer_stack'
+						arguments: '{}'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:         'tool'
+				tool_call_id: 'call_1'
+				content:      '{"ok":true}'
+			},
+			ImageAgentMessage{
+				role:      'assistant'
+				content:   'Done inspecting.'
+				reasoning: 'Layer stack looks clean.'
+			},
+		]
+	}
+	body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false, false)
+	assert body.contains('"reasoning_content":"Need to inspect first."')
+	assert body.contains('"reasoning_content":"Layer stack looks clean."')
+}
+
+fn test_append_agent_user_message_preserves_previous_images() {
+	mut msgs := [
+		ImageAgentMessage{
+			role:    'user'
+			content: 'First msg'
+			images:  [
+				ImageAgentAttachment{
+					b64:    'IMG_BASE'
+					label:  'Base'
+					pinned: false
+				},
+			]
+		},
+		ImageAgentMessage{
+			role:    'user'
+			content: 'Second msg'
+			images:  [
+				ImageAgentAttachment{
+					b64:    'IMG_REF1'
+					label:  'Ref 1'
+					pinned: true
+				},
+			]
+		},
+	]
+	append_agent_user_message(mut msgs, 'Third msg', [
+		ImageAgentAttachment{
+			b64:    'IMG_REF2'
+			label:  'Ref 2'
+			pinned: true
+		},
+	])
+	assert msgs.len == 1
+	assert msgs[0].content == 'First msg\n\nSecond msg\n\nThird msg'
+	assert msgs[0].images.len == 3
+	assert msgs[0].images[0].b64 == 'IMG_BASE'
+	assert msgs[0].images[1].b64 == 'IMG_REF1'
+	assert msgs[0].images[2].b64 == 'IMG_REF2'
+}
+
+fn test_vision_pruning_keeps_base_refs_latest_and_drops_orphaned_labels() {
+	sess := ImageAgentSession{
+		session_id:     'vision-prune'
+		base_thumb_b64: 'BASE_B64'
+		messages:       [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Edit this'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'BASE_B64'
+						label: 'Current canvas (base):'
+					},
+					ImageAgentAttachment{
+						b64:    'REF_B64'
+						label:  'User reference 1'
+						pinned: true
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Downscaled preview thumbnail (<=512px) of tool output (S1):'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'PREV_1'
+						label: 'Downscaled preview thumbnail (<=512px) of tool output (S1):'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Grounding check — compare S2:'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'PREV_2'
+						label: 'Downscaled preview thumbnail (<=512px) of tool output (S2):'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Visual preview of S3:'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'PREV_3'
+						label: 'Downscaled preview thumbnail (<=512px) of tool output (S3):'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Visual preview of S4:'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'PREV_4'
+						label: 'Downscaled preview thumbnail (<=512px) of tool output (S4):'
+					},
+				]
+			},
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Visual preview of S5:'
+				images:  [
+					ImageAgentAttachment{
+						b64:   'PREV_5'
+						label: 'Downscaled preview thumbnail (<=512px) of tool output (S5):'
+					},
+				]
+			},
+		]
+	}
+	body := build_agent_upstream_request_json_ex('test-model', 'medium', &sess, false, false)
+	assert body.contains('BASE_B64')
+	assert body.contains('REF_B64')
+	// image_agent_max_kept_vision_frames == 4: base + 3 most recent non-base frames.
+	assert body.contains('PREV_5')
+	assert body.contains('PREV_4')
+	assert body.contains('PREV_3')
+	assert !body.contains('PREV_1')
+	assert !body.contains('PREV_2')
+	// Orphaned synthetic preview labels must be omitted completely when pruned.
+	assert !body.contains('tool output (S1)')
+	assert !body.contains('Grounding check — compare S2:')
+}
+
+fn test_trim_agent_messages_anchors_base_and_pinned_refs() {
+	mut sess := ImageAgentSession{
+		session_id:     'trim-anchor'
+		base_thumb_b64: 'BASE_THUMB'
+	}
+	sess.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'Old text-only turn'
+	}
+	sess.messages << ImageAgentMessage{
+		role:    'assistant'
+		content: 'Old reply'
+	}
+	sess.messages << ImageAgentMessage{
+		role:    'user'
+		content: 'Current edit'
+		images:  [
+			ImageAgentAttachment{
+				b64:   'BASE_THUMB'
+				label: 'Base'
+			},
+			ImageAgentAttachment{
+				b64:    'PINNED_REF'
+				label:  'Ref'
+				pinned: true
+			},
+		]
+	}
+	for i := 0; i < image_agent_max_messages + 10; i++ {
+		sess.messages << ImageAgentMessage{
+			role:    if i % 2 == 0 { 'assistant' } else { 'user' }
+			content: 'msg_${i}'
+		}
+	}
+	trim_agent_messages_locked(mut sess)
+	assert sess.messages.len <= image_agent_max_messages
+	assert sess.messages[0].content == 'Current edit'
+	assert sess.messages[0].images.len == 2
+	assert sess.messages[0].images[0].b64 == 'BASE_THUMB'
+	assert sess.messages[0].images[1].b64 == 'PINNED_REF'
+}
+
+fn test_upstream_sse_error_payload_surfaced() {
+	mut reasoning_sb := strings.new_builder(32)
+	mut content_sb := strings.new_builder(32)
+	mut tc_builders := map[int]AgentToolCallBuilder{}
+	mut slot_redirects := map[int]int{}
+	mut finish_reason_out := []string{}
+	mut dummy_conn := net.TcpConn{}
+	mut saw_err := ''
+	process_upstream_sse_event_data('{"error":{"message":"boom"}}', 1, mut reasoning_sb, mut
+		content_sb, mut tc_builders, mut slot_redirects, mut finish_reason_out, mut dummy_conn) or {
+		saw_err = err.msg()
+	}
+	assert saw_err == 'upstream_sse_error:boom'
+}
+
+fn test_failed_diffusion_does_not_block_second_attempt_same_turn() {
+	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok:         false
+		error_code: 'grounding_required'
+	})
+	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok:         false
+		error_code: 'missing_prompt'
+	})
+	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok:         false
+		error_code: 'model_not_loaded'
+	})
+	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok:         false
+		error_code: 'invalid_dimensions'
+	})
+	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok:         false
+		error_code: 'invalid_loras'
+	})
+	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok:         false
+		error_code: 'duplicate_tool_call'
+	})
+	assert !should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok:         false
+		error_code: 'parallel_diffusion_rejected'
+	})
+	assert should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok: true
+	})
+	assert should_count_diffusion_attempt('run_diffusion_edit', ImageAgentToolOutcome{
+		ok:         false
+		error_code: 'ops_exec_failed'
+	})
+	assert !should_count_diffusion_attempt('inspect_result', ImageAgentToolOutcome{
+		ok: true
+	})
+}
+
+fn test_system_prompt_layers_summary_web_tools_and_setup_tools() {
+	sess := ImageAgentSession{
+		session_id:         'sys-prompt-audit'
+		active_model:       'sd15-test'
+		base_width:         512
+		base_height:        512
+		original_goal:      'Brighten sky'
+		client_layers_sum:  '2 client layer(s)'
+		client_layers_json: '[{"id":"L0","label":"Background","kind":"image","visible":true},{"id":"L1","label":"Mask","kind":"mask","visible":false}]'
+		messages:           [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Brighten sky'
+			},
+		]
+	}
+	prompt_same := build_agent_system_prompt_ex(&sess, true, true)
+	assert prompt_same.contains('L0:Background(image,visible), L1:Mask(mask,hidden)')
+	assert prompt_same.contains('web_search')
+	assert prompt_same.contains('web_fetch')
+	assert !prompt_same.contains('Earlier goal context')
+
+	sess_diff := ImageAgentSession{
+		...sess
+		messages: [
+			ImageAgentMessage{
+				role:    'user'
+				content: 'Switch to warm sunset'
+			},
+		]
+	}
+	prompt_diff := build_agent_system_prompt_ex(&sess_diff, false, false)
+	assert prompt_diff.contains('Earlier goal context (prioritize the latest user message if it changes direction): Brighten sky.')
+	assert !prompt_diff.contains(', web_search')
+	assert !prompt_diff.contains(', web_fetch')
+
+	assert is_setup_only_agent_tool('list_assets')
+	assert is_setup_only_agent_tool('inspect_layer_stack')
+	assert is_setup_only_agent_tool('list_skills')
+	assert is_setup_only_agent_tool('read_skill')
+	assert is_setup_only_agent_tool('analyze_image_region')
+}

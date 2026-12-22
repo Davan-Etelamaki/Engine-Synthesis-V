@@ -90,7 +90,7 @@ fn image_agent_op_item_extra_props_json() string {
 		'"curve_r":{"type":"array","description":"Red channel curve control points.","items":{"type":"array","items":{"type":"number"}}},' +
 		'"curve_g":{"type":"array","description":"Green channel curve control points.","items":{"type":"array","items":{"type":"number"}}},' +
 		'"curve_b":{"type":"array","description":"Blue channel curve control points.","items":{"type":"array","items":{"type":"number"}}},' +
-		'"mask_b_b64":{"type":"string","description":"Base64 PNG second mask for sel.combine."},' +
+		'"mask_b_b64":{"type":"string","description":"Base64 PNG second mask for sel.bool."},' +
 		'"invert":{"type":"boolean","description":"Invert selection mask."},' +
 		'"contiguous":{"type":"boolean","description":"Restrict magic wand/fill to contiguous pixels."},' +
 		'"use_selection":{"type":"boolean","description":"Restrict op execution to the active selection mask."}'
@@ -115,7 +115,7 @@ fn image_agent_tool_schemas_json_ex(enable_web_search bool, enable_web_fetch boo
 	sel_desc := 'Build or refine a selection mask using canonical sel.* ops and stage the mask layer. Valid ops: ' +
 		canonical_agent_op_reference_text(true) +
 		'. Each item requires {"op":"<name>"} and accepts optional "mode", extended fields (color, color2, points, strokes, stops, mask_b_b64, invert, contiguous, use_selection), and numeric fields either inside "params" or at top level.'
-	layer_ops_desc := 'Apply live browser layer stack mutations (stack.create, stack.update, stack.delete, stack.reorder, stack.duplicate, stack.merge, stack.clip_mask, stack.mask_attach, style.clear, draw.text, svg) on the active client layer stack.'
+	layer_ops_desc := 'Apply live browser layer stack mutations (stack.create, stack.update, stack.delete, stack.reorder, stack.duplicate, stack.merge, stack.clip_mask, stack.mask_attach, style.clear, draw.text, svg) on the active client layer stack. Client-only operations are queued to run after server pixel edits.'
 	ctrl_desc := 'Emit a structured interactive studio UI action to update controls, prompts, ControlNet settings, compare view, history, mask, or export dialog. ' +
 		'params keys per action: ' +
 		'set_params={steps,cfg_scale,strength,sampler,scheduler,seed,model,width,height,clip_skip,batch_size}; ' +
@@ -149,7 +149,9 @@ fn resolve_agent_edit_dims_capped(w int, h int, arch_name string, max_side int) 
 	stride := match arch_name.trim_space().to_lower() {
 		'sd35' { diffusion.arch_pixel_stride(.sd35) }
 		'flux', 'flux1', 'flux2', 'flux3_klein' { diffusion.arch_pixel_stride(.flux1) }
-		'qwen_image', 'qwen_image_21', 'qwen_image_v1' { diffusion.arch_pixel_stride(.qwen_image_21) }
+		'qwen_image', 'qwen_image_21', 'qwen_image_v1' {
+			diffusion.arch_pixel_stride(.qwen_image_21)
+		}
 		'sd15' { diffusion.arch_pixel_stride(.sd15) }
 		'sdxl' { diffusion.arch_pixel_stride(.sdxl) }
 		else { diffusion.arch_pixel_stride(.sdxl) }
@@ -248,7 +250,11 @@ fn resolve_agent_edit_steps_cfg(args_map map[string]json2.Any, defs ImagePresetD
 	if v := args_map['cfg_scale'] {
 		if v !is json2.Null {
 			cv := f32(v.f64())
-			if json_any_is_num(v) && !math.is_nan(f64(cv)) && !math.is_inf(f64(cv), 0) && cv >= 0.0 && cv <= 30.0 { cfg_sc = cv } else { was_clamped = true }
+			if json_any_is_num(v) && !math.is_nan(f64(cv)) && !math.is_inf(f64(cv), 0) && cv >= 0.0 && cv <= 30.0 {
+				cfg_sc = cv
+			} else {
+				was_clamped = true
+			}
 		}
 	}
 	if defs.is_distilled {
@@ -257,7 +263,11 @@ fn resolve_agent_edit_steps_cfg(args_map map[string]json2.Any, defs ImagePresetD
 			steps = max_distilled_steps
 			was_clamped = true
 		}
-		max_distilled_cfg := if defs.cfg_scale <= 2.5 { f32(3.5) } else { f32(defs.cfg_scale + 1.5) }
+		max_distilled_cfg := if defs.cfg_scale <= 2.5 {
+			f32(3.5)
+		} else {
+			f32(defs.cfg_scale + 1.5)
+		}
 		if cfg_sc > max_distilled_cfg {
 			cfg_sc = max_distilled_cfg
 			was_clamped = true

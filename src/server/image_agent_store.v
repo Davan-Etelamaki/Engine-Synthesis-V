@@ -126,7 +126,7 @@ fn clamp_agent_max_turns(raw int) int {
 }
 
 fn is_dedup_guarded_agent_tool(tool_name string) bool {
-	return tool_name in ['run_diffusion_edit', 'run_layer_ops']
+	return tool_name in ['run_diffusion_edit', 'run_layer_ops', 'run_upscale_detail']
 }
 
 fn canonical_json_any(v json2.Any) string {
@@ -489,4 +489,319 @@ fn format_staged_diff_fields_json(st ImageAgentStagedLayer, base_w int, base_h i
 		extra += ',"dims_a":"${st.width}x${st.height}","dims_b":"${st.prev_width}x${st.prev_height}"'
 	}
 	return '"mean_abs_diff_vs_base":${base_val},"mean_abs_diff_vs_base_norm":${base_norm},"mean_abs_diff_vs_prev":${prev_val},"mean_abs_diff_vs_prev_norm":${prev_norm},"diff_status":${jstr(overall)},"prev_diff_status":${jstr(prev_status)}${extra}'
+}
+
+const image_agent_known_tool_names = [
+	'list_assets',
+	'inspect_layer_stack',
+	'analyze_image_region',
+	'run_deterministic_ops',
+	'run_selection_mask',
+	'run_layer_ops',
+	'run_preprocessor_preview',
+	'run_diffusion_edit',
+	'run_upscale_detail',
+	'control_studio',
+	'inspect_result',
+	'ask_user',
+	'list_skills',
+	'read_skill',
+	'save_skill',
+	'delete_skill',
+	'web_search',
+	'web_fetch',
+]
+
+fn is_known_agent_tool_name(name string) bool {
+	return name in image_agent_known_tool_names
+}
+
+fn is_setup_only_agent_tool(name string) bool {
+	return name in ['list_assets', 'inspect_layer_stack', 'list_skills', 'read_skill',
+		'analyze_image_region', 'run_selection_mask', 'run_preprocessor_preview', 'control_studio']
+}
+
+fn is_synthetic_vision_message(content string) bool {
+	t := content.trim_space()
+	return t.starts_with('Downscaled preview thumbnail') || t.starts_with('Visual preview')
+		|| t.starts_with('Grounding check')
+}
+
+fn strip_synthetic_vision_paragraphs(content string) string {
+	trimmed := content.trim_space()
+	if trimmed.len == 0 {
+		return ''
+	}
+	parts := trimmed.split('\n\n')
+	mut kept := []string{cap: parts.len}
+	for part in parts {
+		p := part.trim_space()
+		if p.len == 0 || is_synthetic_vision_message(p) {
+			continue
+		}
+		kept << p
+	}
+	return kept.join('\n\n')
+}
+
+fn compact_client_layers_summary(client_layers_json string) string {
+	raw := client_layers_json.trim_space()
+	if raw.len == 0 || raw == '[]' {
+		return ''
+	}
+	dec := json2.decode[json2.Any](raw) or { return '' }
+	if dec !is []json2.Any {
+		return ''
+	}
+	arr := dec.as_array()
+	if arr.len == 0 {
+		return ''
+	}
+	max_items := 24
+	mut parts := []string{cap: if arr.len < max_items { arr.len } else { max_items }}
+	for item in arr {
+		if parts.len >= max_items {
+			parts << '+${arr.len - max_items} more'
+			break
+		}
+		if item !is map[string]json2.Any {
+			continue
+		}
+		im := item.as_map()
+		id := (if v := im['id'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else {
+			''
+		}).trim_space()
+		label := (if v := im['label'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else {
+			''
+		}).trim_space()
+		kind := (if v := im['kind'] {
+			if v is json2.Null { '' } else { v.str() }
+		} else {
+			''
+		}).trim_space()
+		visible := if v := im['visible'] {
+			if v is bool { v } else { true }
+		} else {
+			true
+		}
+		head := if id.len > 0 && label.len > 0 && label != id {
+			'${id}:${label}'
+		} else if id.len > 0 {
+			id
+		} else if label.len > 0 {
+			label
+		} else {
+			'layer'
+		}
+		vis_str := if visible { 'visible' } else { 'hidden' }
+		meta := if kind.len > 0 { '${kind},${vis_str}' } else { vis_str }
+		parts << '${head}(${meta})'
+	}
+	return parts.join(', ')
+}
+
+fn should_count_diffusion_attempt(tool_name string, outcome ImageAgentToolOutcome) bool {
+	if tool_name != 'run_diffusion_edit' {
+		return false
+	}
+	if outcome.ok {
+		return true
+	}
+	return outcome.error_code !in ['grounding_required', 'missing_prompt', 'model_not_loaded',
+		'invalid_dimensions', 'invalid_loras', 'duplicate_tool_call', 'parallel_diffusion_rejected']
+}
+
+fn summarize_agent_tool_call(tool_name string, args_json string) string {
+	args_map := if args_json.trim_space().len > 0 {
+		decode_json_object(args_json) or { return 'Running ${tool_name}' }
+	} else {
+		map[string]json2.Any{}
+	}
+	match tool_name {
+		'list_assets' {
+			return 'Listing available models, ControlNets, LoRAs, and preprocessors'
+		}
+		'inspect_layer_stack' {
+			return 'Inspecting canvas and staged layer stack'
+		}
+		'analyze_image_region' {
+			x1 := if v := args_map['x1'] { v.f64() } else { 0.0 }
+			y1 := if v := args_map['y1'] { v.f64() } else { 0.0 }
+			x2 := if v := args_map['x2'] { v.f64() } else { 1.0 }
+			y2 := if v := args_map['y2'] { v.f64() } else { 1.0 }
+			return 'analyze_image_region [${x1:.2f},${y1:.2f},${x2:.2f},${y2:.2f}]'
+		}
+		'run_deterministic_ops', 'run_selection_mask' {
+			ops_any := args_map['ops'] or { return 'Running ${tool_name}' }
+			if ops_any !is []json2.Any {
+				return 'Running ${tool_name}'
+			}
+			arr := ops_any.as_array()
+			if arr.len == 0 {
+				return 'Running ${tool_name}'
+			}
+			mut parts := []string{cap: if arr.len < 4 { arr.len } else { 4 }}
+			for i, item in arr {
+				if i >= 4 {
+					parts << '+${arr.len - 4} more'
+					break
+				}
+				if item !is map[string]json2.Any {
+					continue
+				}
+				om := item.as_map()
+				op_name := (if v := om['op'] { v.str() } else { '' }).trim_space()
+				if op_name.len == 0 {
+					continue
+				}
+				pm := if pv := om['params'] {
+					if pv is map[string]json2.Any { pv.as_map() } else { map[string]json2.Any{} }
+				} else {
+					map[string]json2.Any{}
+				}
+				mut kvs := []string{}
+				for key in ['blur', 'blur_radius', 'white', 'white_point', 'black', 'gamma', 'lightness',
+					'saturation', 'hue', 'amount', 'strength', 'scale', 'degrees', 'threshold'] {
+					if kv := om[key] {
+						kvs << '${key}=${kv.f64():.2g}'
+					} else if pv := pm[key] {
+						kvs << '${key}=${pv.f64():.2g}'
+					}
+				}
+				rv_opt := if rv := om['region'] {
+					?json2.Any(rv)
+				} else if pv := pm['region'] {
+					?json2.Any(pv)
+				} else {
+					none
+				}
+				if rv := rv_opt {
+					if rv is []json2.Any && rv.as_array().len == 4 {
+						ra := rv.as_array()
+						kvs << '[${ra[0].f64():.2g},${ra[1].f64():.2g},${ra[2].f64():.2g},${ra[3].f64():.2g}]'
+					}
+				}
+				if kvs.len > 0 {
+					parts << '${op_name} (${kvs.join(', ')})'
+				} else {
+					parts << op_name
+				}
+			}
+			if parts.len > 0 {
+				return parts.join('; ')
+			}
+			return 'Running ${tool_name}'
+		}
+		'run_layer_ops' {
+			ops_any := args_map['ops'] or { return 'Applying layer ops' }
+			if ops_any !is []json2.Any {
+				return 'Applying layer ops'
+			}
+			return 'Applying ${ops_any.as_array().len} layer op(s)'
+		}
+		'run_preprocessor_preview' {
+			pre := (if v := args_map['preprocessor'] { v.str() } else { '' }).trim_space().to_lower()
+			inv := if v := args_map['invert'] { v.bool() } else { false }
+			if inv {
+				return 'preprocessor: ${pre} (invert)'
+			}
+			return 'preprocessor: ${pre}'
+		}
+		'run_diffusion_edit' {
+			mut details := []string{}
+			if v := args_map['model'] {
+				ms := v.str().trim_space()
+				if ms.len > 0 && ms.len <= 48 {
+					details << 'model=${ms}'
+				}
+			}
+			if v := args_map['steps'] {
+				details << 'steps=${v.int()}'
+			}
+			if v := args_map['cfg_scale'] {
+				details << 'cfg=${v.f64():.1f}'
+			}
+			if v := args_map['strength'] {
+				details << 'strength=${v.f64():.2f}'
+			}
+			if details.len > 0 {
+				return 'run_diffusion_edit (${details.join(', ')})'
+			}
+			return 'run_diffusion_edit'
+		}
+		'run_upscale_detail' {
+			mut details := []string{}
+			if v := args_map['scale'] {
+				details << 'scale=${v.f64():.2f}x'
+			}
+			if v := args_map['resampler'] {
+				rs := v.str().trim_space().to_lower()
+				if rs.len > 0 && rs.len <= 16 {
+					details << rs
+				}
+			}
+			if v := args_map['sharpen_amount'] {
+				if v.f64() > 0.0 {
+					details << 'sharpen=${v.f64():.2f}'
+				}
+			}
+			if v := args_map['cas_amount'] {
+				if v.f64() > 0.0 {
+					details << 'cas=${v.f64():.2f}'
+				}
+			}
+			if v := args_map['grain_intensity'] {
+				if v.f64() > 0.0 {
+					details << 'grain=${v.f64():.2f}'
+				}
+			}
+			if details.len > 0 {
+				return 'run_upscale_detail (${details.join(', ')})'
+			}
+			return 'run_upscale_detail'
+		}
+		'control_studio' {
+			act := (if v := args_map['action'] { v.str() } else { '' }).trim_space().to_lower()
+			return if act.len > 0 { 'control_studio: ${act}' } else { 'control_studio' }
+		}
+		'inspect_result' {
+			lid := (if v := args_map['layer_id'] { v.str() } else { '' }).trim_space()
+			return if lid.len > 0 {
+				'Inspecting result ${lid}'
+			} else {
+				'Inspecting latest staged result'
+			}
+		}
+		'ask_user' {
+			return 'Asking user for clarification'
+		}
+		'list_skills' {
+			return 'Listing agent skills'
+		}
+		'read_skill' {
+			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
+			return if id.len > 0 { 'Reading skill ${id}' } else { 'Reading agent skill' }
+		}
+		'save_skill' {
+			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
+			return if id.len > 0 { 'Saving skill ${id}' } else { 'Saving agent skill' }
+		}
+		'delete_skill' {
+			id := (if v := args_map['id'] { v.str() } else { '' }).trim_space().to_lower()
+			return if id.len > 0 { 'Deleting skill ${id}' } else { 'Deleting agent skill' }
+		}
+		'web_search' {
+			return 'Searching the web'
+		}
+		'web_fetch' {
+			return 'Fetching web page'
+		}
+		else {
+			return 'Running ${tool_name}'
+		}
+	}
 }

@@ -393,6 +393,7 @@ run_verify() {
         "src/server/dynamic_contract_sweep_test.v"
         "src/server/dynamic_http_routes_sweep_test.v"
         "src/server/image_agent_all_tools_test.v"
+        "src/server/image_agent_audit_fixes_test.v"
         "src/server/image_agent_skills_test.v"
         "src/server/image_agent_test.v"
         "src/server/image_agent_web_tools_test.v"

@@ -107,7 +107,7 @@ fn test_all_ops() {
 	assert 'fx.blur'.len > 0
 }
 EOF
-    cat > "${dir}/src/server/image_agent_session.v" <<'EOF'
+    cat > "${dir}/src/server/image_agent_store.v" <<'EOF'
 module server
 
 const image_agent_known_tool_names = [
@@ -542,7 +542,7 @@ else
 fi
 
 # --- Check 4: Execution-trace verification of all agent tools ---
-agent_src_file="${REPO_ROOT}/src/server/image_agent_session.v"
+agent_src_file="${REPO_ROOT}/src/server/image_agent_store.v"
 agent_test_file="${REPO_ROOT}/src/server/image_agent_all_tools_test.v"
 if [[ ! -f "${agent_src_file}" ]]; then
     echo "FAIL [check4:all-agent-tools] missing ${agent_src_file}" >&2

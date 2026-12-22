@@ -12,7 +12,7 @@ pub:
 	pattern                    string
 	num_vocab_tokens           int
 	default_vocab_size         int
-	default_num_special_tokens int = tekken_default_num_special_tokens
+	default_num_special_tokens int    = tekken_default_num_special_tokens
 	version                    string = 'v15'
 }
 
@@ -26,9 +26,9 @@ pub mut:
 	bytes_to_rank      map[string]int
 	rank_to_bytes      map[int][]u8
 	// Flat O(1) decode lookup arena indexed directly by token id.
-	decode_arena       []u8
-	decode_off         []u32
-	decode_len         []u16
+	decode_arena []u8
+	decode_off   []u32
+	decode_len   []u16
 }
 
 fn (mut t TekkenTokenizer) build_decode_arena() {
@@ -723,7 +723,14 @@ pub fn render_mistral_v15_chat_segments(messages []ChatMessage, tools []ChatTool
 					push_segment(mut segs, msg.reasoning_content, false)
 					push_segment(mut segs, '[/THINK]', true)
 				}
-				push_segment(mut segs, msg.content, false)
+				assistant_content := if keep_think {
+					msg.content
+				} else {
+					strip_mistral_think_blocks(msg.content)
+				}
+				if assistant_content.len > 0 || keep_think {
+					push_segment(mut segs, assistant_content, false)
+				}
 				for tc in msg.tool_calls {
 					args_json := if tc.arguments.trim_space().len > 0 {
 						tc.arguments.trim_space()
@@ -732,10 +739,12 @@ pub fn render_mistral_v15_chat_segments(messages []ChatMessage, tools []ChatTool
 					}
 					push_segment(mut segs, '[TOOL_CALLS]', true)
 					push_segment(mut segs, tc.name, false)
-					push_segment(mut segs, '[CALL_ID]', true)
-					push_segment(mut segs, tc.id, false)
+					if tc.id.len > 0 {
+						push_segment(mut segs, '[CALL_ID]', true)
+						push_segment(mut segs, tc.id, false)
+					}
 					push_segment(mut segs, '[ARGS]', true)
-					push_segment(mut segs, escape_mistral_control_tags(args_json), false)
+					push_segment(mut segs, args_json, false)
 				}
 				push_segment(mut segs, '</s>', true)
 			}
@@ -759,25 +768,51 @@ pub fn render_mistral_v15_chat_segments(messages []ChatMessage, tools []ChatTool
 	return segs
 }
 
+fn strip_delimited_block(s string, open_tag string, close_tag string) string {
+	mut out := s
+	for {
+		start_idx := out.index(open_tag) or { break }
+		end_idx := out.index_after(close_tag, start_idx + open_tag.len) or { break }
+		prefix := out[..start_idx]
+		suffix := out[end_idx + close_tag.len..].trim_left(' \n\r\t')
+		if prefix.len == 0 {
+			out = suffix
+		} else if suffix.len == 0 {
+			out = prefix.trim_right(' \n\r\t')
+		} else {
+			out = prefix.trim_right(' \n\r\t') + '\n' + suffix
+		}
+	}
+	return out
+}
+
+fn strip_mistral_think_blocks(s string) string {
+	if s.index_u8(`[`) < 0 && s.index_u8(`<`) < 0 {
+		return s
+	}
+	return strip_delimited_block(strip_delimited_block(s, '[THINK]', '[/THINK]'), '<think>',
+		'</think>').trim_space()
+}
+
 fn escape_mistral_control_tags(s string) string {
 	if s.index_u8(`[`) < 0 && s.index_u8(`<`) < 0 {
 		return s
 	}
 	mut out := s
 	for tag, esc in {
-		'[INST]':          '[\\INST]'
-		'[/INST]':         '[\\/INST]'
-		'[THINK]':         '[\\THINK]'
-		'[/THINK]':        '[\\/THINK]'
-		'[SYSTEM_PROMPT]': '[\\SYSTEM_PROMPT]'
+		'[INST]':           '[\\INST]'
+		'[/INST]':          '[\\/INST]'
+		'[THINK]':          '[\\THINK]'
+		'[/THINK]':         '[\\/THINK]'
+		'[SYSTEM_PROMPT]':  '[\\SYSTEM_PROMPT]'
 		'[/SYSTEM_PROMPT]': '[\\/SYSTEM_PROMPT]'
-		'[TOOL_CALLS]':    '[\\TOOL_CALLS]'
-		'[TOOL_RESULTS]':  '[\\TOOL_RESULTS]'
-		'[/TOOL_RESULTS]': '[\\/TOOL_RESULTS]'
-		'[CALL_ID]':       '[\\CALL_ID]'
-		'[ARGS]':          '[\\ARGS]'
-		'[TOOL_CONTENT]':  '[\\TOOL_CONTENT]'
-		'</s>':            '<\\/s>'
+		'[TOOL_CALLS]':     '[\\TOOL_CALLS]'
+		'[TOOL_RESULTS]':   '[\\TOOL_RESULTS]'
+		'[/TOOL_RESULTS]':  '[\\/TOOL_RESULTS]'
+		'[CALL_ID]':        '[\\CALL_ID]'
+		'[ARGS]':           '[\\ARGS]'
+		'[TOOL_CONTENT]':   '[\\TOOL_CONTENT]'
+		'</s>':             '<\\/s>'
 	} {
 		if out.contains(tag) {
 			out = out.replace(tag, esc)
