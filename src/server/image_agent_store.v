@@ -8,7 +8,7 @@ import time
 
 const image_agent_max_staged_layers_per_session = 64
 const image_agent_max_staged_bytes_per_session = i64(96) * 1024 * 1024
-const image_agent_max_thumb_dim = 256
+const image_agent_max_thumb_dim = 512
 const image_agent_max_ref_attachments = 8
 const image_agent_max_ref_b64_bytes = 20 * 1024 * 1024
 const image_agent_per_turn_timeout_ms = i64(60_000)

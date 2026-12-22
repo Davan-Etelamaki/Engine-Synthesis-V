@@ -449,6 +449,40 @@ fn multi_h2d_sync(dst voidptr, src voidptr, bytes u64, stream cuda.Stream, label
 	d2_check_rc(cuda.stream_synchronize(stream), '${label}: stream sync after H2D')!
 }
 
+// resolve_nested_quant_dir returns model_dir when quantization.json resides at
+// root, or the first nested precision subdirectory (5bit/4bit/3bit) containing it.
+fn resolve_nested_quant_dir(model_dir string) string {
+	if os.is_file(os.join_path(model_dir, 'quantization.json')) {
+		return model_dir
+	}
+	for sub in ['5bit', '4bit', '3bit'] {
+		cand := os.join_path(model_dir, sub)
+		if os.is_file(os.join_path(cand, 'quantization.json')) {
+			return cand
+		}
+	}
+	return ''
+}
+
+fn is_distilled_diffusion_model(name_or_path string) bool {
+	low := name_or_path.to_lower()
+	for kw in ['lightning', 'turbo', 'hyper', 'lcm', 'dmd2', 'dmd'] {
+		if low.contains(kw) {
+			return true
+		}
+	}
+	return false
+}
+
+fn build_full_ddpm_trailing_sigmas(steps int) ![]f64 {
+	mut full := []f64{len: sd_unet_ddpm_sigma_table.len + 1}
+	for i := 0; i < sd_unet_ddpm_sigma_table.len; i++ {
+		full[i] = sd_unet_ddpm_sigma_table[sd_unet_ddpm_sigma_table.len - 1 - i]
+	}
+	full[sd_unet_ddpm_sigma_table.len] = 0.0
+	return build_trailing_sigmas(steps, full)
+}
+
 fn multi_resolve_schedule_sigmas_ext(arch DiffusionArch, stage WorkflowStage, steps int, seq_len int, is_distilled bool) !([]f64, []f64) {
 	if arch == .flux3_klein {
 		pairs := flux3_klein_flow_map_sigmas(steps, 6.93)!
@@ -469,11 +503,13 @@ fn multi_resolve_schedule_sigmas_ext(arch DiffusionArch, stage WorkflowStage, st
 	} else if sched != .flow_match && sched != .flow_match_turbo {
 		sched = SchedulerKind.flow_match
 	}
-	base_sigmas := build_sigmas(sched, steps, seq_len)!
-	sigmas := if is_distilled {
+	sigmas := if is_distilled && (arch == .sdxl || arch == .sd15) {
+		build_full_ddpm_trailing_sigmas(steps)!
+	} else if is_distilled {
+		base_sigmas := build_sigmas(sched, steps, seq_len)!
 		build_trailing_sigmas(steps, base_sigmas)!
 	} else {
-		base_sigmas
+		build_sigmas(sched, steps, seq_len)!
 	}
 	mut dts := []f64{len: steps}
 	for i in 0 .. steps {

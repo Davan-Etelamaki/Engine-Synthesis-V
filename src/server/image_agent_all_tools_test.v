@@ -595,8 +595,26 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 		'{"prompt":"bad width","width":-1}', epoch, 'req-diff-bad-w', mut nil_ctx)
 	assert !diff_bad_w.ok && diff_bad_w.error_code == 'invalid_dimensions'
 
+	// Empty-canvas (0x0, base_image_b64: '') text-to-image defaults to native_base_px (1024x1024).
+	mut t2i_sess := ImageAgentSession{
+		session_id:     'all-tools-t2i-empty'
+		active_model:   'mock-qwen-turbo-exl3-5bit'
+		base_image_b64: ''
+	}
+	t2i_ok := execute_agent_tool_call_with_ctx(mut t2i_sess, 'run_diffusion_edit',
+		'{"prompt":"a misty mountain landscape at dawn","seed":9}', epoch, 'req-diff-t2i', mut
+		nil_ctx)
+	assert t2i_ok.ok, 'expected empty-canvas t2i to succeed, got: ${t2i_ok.result_json}'
+	assert cap.calls == 3
+	assert !cap.has_init_img, 'expected init_img == none for empty-canvas text-to-image'
+	assert cap.width == 1024 && cap.height == 1024, 'expected native_base_px 1024x1024, got ${cap.width}x${cap.height}'
+	t2i_st := t2i_ok.staged_layer or { panic('expected staged t2i layer S1') }
+	assert t2i_st.layer_id == 'S1'
+
 	sys_prompt := build_agent_system_prompt(&dim_sess)
 	assert sys_prompt.contains('native_base_px='), 'expected native_base_px= in system prompt'
+	assert sys_prompt.contains('text-to-image'), 'expected text-to-image note in system prompt'
+	assert sys_prompt.contains('<=512px'), 'expected <=512px thumbnail note in system prompt'
 	diff_st := diff_ok.staged_layer or { panic('expected staged diffusion S2') }
 	diff_dec := decode_bounded_image_b64(diff_st.png_b64, 'test_diff_out') or { panic(err) }
 	diff_rgba := to_rgba_u8(diff_dec) or { panic(err) }
@@ -681,6 +699,8 @@ fn test_control_studio_inspect_result_and_ask_user() {
 	assert ir_base.ok
 	assert ir_base.preview_layer_id == 'base'
 	assert ir_base.preview_thumb_b64.len > 0
+	assert ir_base.result_json.contains('"preview_is_downscaled_thumbnail":true')
+	assert ir_base.result_json.contains('"preview_max_dim":512')
 
 	_ = sess.stage_layer('Bright', 'image', all_tools_make_edge_rgba(16, 16), 16, 16,
 		'base') or { panic(err) }
@@ -689,6 +709,14 @@ fn test_control_studio_inspect_result_and_ask_user() {
 	assert ir_s1.ok
 	assert ir_s1.preview_layer_id == 'S1'
 	assert ir_s1.preview_ref_thumb_b64.len > 0
+	assert ir_s1.result_json.contains('"preview_is_downscaled_thumbnail":true')
+	assert ir_s1.result_json.contains('"preview_max_dim":512')
+	insp_imgs, _ := build_inspect_visual_attachments(&sess, ir_s1)
+	assert insp_imgs.len == 2
+	assert insp_imgs[0].label.contains('Downscaled preview thumbnail')
+	assert insp_imgs[0].label.contains('512px')
+	assert insp_imgs[1].label.contains('Downscaled preview thumbnail')
+	assert insp_imgs[1].label.contains('512px')
 
 	ir_fb := execute_agent_tool_call_with_ctx(mut sess, 'inspect_result', '{"layer_id":"S999"}',
 		epoch, 'req-ir-fb', mut nil_ctx)

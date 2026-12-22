@@ -5,21 +5,6 @@ import media
 import os
 import tokenizer
 
-// resolve_nested_quant_dir returns model_dir when quantization.json resides at
-// root, or the first nested precision subdirectory (5bit/4bit/3bit) containing it.
-fn resolve_nested_quant_dir(model_dir string) string {
-	if os.is_file(os.join_path(model_dir, 'quantization.json')) {
-		return model_dir
-	}
-	for sub in ['5bit', '4bit', '3bit'] {
-		cand := os.join_path(model_dir, sub)
-		if os.is_file(os.join_path(cand, 'quantization.json')) {
-			return cand
-		}
-	}
-	return ''
-}
-
 // has_diffusion_runtime_manifest reports whether model_dir has a root or nested
 // (5bit/4bit/3bit) quantization.json or transformer_config.json manifest, or a
 // diffusers-style transformer/ or unet/ directory containing safetensors shards.
@@ -1066,7 +1051,8 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 			}
 			eng.active_gpu_backend_model = model_name
 			target_arch := part.arch
-			gen_fn := fn [mut eng, model_name, target_arch] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
+			is_distilled := (target_arch == .sdxl || target_arch == .sd15) && (is_distilled_diffusion_model(model_name) || is_distilled_diffusion_model(path))
+			gen_fn := fn [mut eng, model_name, target_arch, is_distilled] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
 				eff_plan, eff_mask := prepare_wired_edit_args(plan, init_image, mask, strength, mask_feather)!
 				if eng.active_multi_rt != unsafe { nil } {
 					mut active_rt := eng.active_multi_rt
@@ -1094,6 +1080,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 							loras_flat:       loras_flat
 							loras_by_key:     loras_by_key
 							unet_controlnets: unet_cns
+							is_distilled:     is_distilled
 						}))
 				}
 				return error('${target_arch.str()} GPU runtime is not loaded for ${model_name}')
@@ -1207,7 +1194,8 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 					...rt
 				}
 				eng.active_gpu_backend_model = model_name
-				gen_fn := fn [mut eng, model_name, arch] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
+				is_distilled := (arch == .sdxl || arch == .sd15) && (is_distilled_diffusion_model(model_name) || is_distilled_diffusion_model(path))
+				gen_fn := fn [mut eng, model_name, arch, is_distilled] (plan WorkflowPlan, seed i64, init_image ?DecodedPixels, mask ?DecodedPixels, control_maps []EncodedImage, strength f32, mask_feather int) !EncodedImage {
 					eff_plan, eff_mask := prepare_wired_edit_args(plan, init_image, mask, strength, mask_feather)!
 					if eng.active_multi_rt != unsafe { nil } {
 						mut active_rt := eng.active_multi_rt
@@ -1241,6 +1229,7 @@ fn wire_model_runtime_backend(mut eng DiffusionEngine, model_name string, arch D
 								loras_by_key:     loras_by_key
 								unet_controlnets: unet_cns
 								qwen_tap_layers:  qwen_taps
+								is_distilled:     is_distilled
 							}))
 					}
 					return error('${arch.str()} GPU runtime is not loaded for ${model_name}')

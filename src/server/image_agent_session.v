@@ -404,7 +404,8 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 		'Plan carefully, think step by step, use deterministic ops (tone.*, fx.*, style.set, sel.*, xform.*, draw.*) from the run_deterministic_ops and run_selection_mask schemas whenever exact pixel edits suffice ' +
 		'(for example tone.levels, tone.auto_balance, tone.balance, tone.hsl, tone.desaturate, xform.crop, xform.basic), ' +
 		'and use run_layer_ops for live browser layer stack mutations (stack.*, style.clear, draw.text, svg). ' +
-		'Use run_diffusion_edit only when generative synthesis is required. ' +
+		'Use run_diffusion_edit only when generative synthesis is required (it also supports text-to-image when the canvas is empty at 0x0, defaulting to native_base_px). ' +
+		'Tool visual previews arrive as downscaled <=${image_agent_max_thumb_dim}px thumbnails in the follow-up message after tool execution. ' +
 		'After editing, call inspect_result to verify your work before finishing. ' +
 		'Current canvas: ${s.base_width}x${s.base_height}, has_mask=${s.mask_b64.len > 0}, active_model=${s.active_model}.${model_defaults_note}${orig_goal_note} ' +
 		'Treat soft tool errors (empty_selection, model_not_loaded, grounding_required, invalid_op, ops_exec_failed, unknown_tool) as recoverable feedback: read the returned error_code and hints, adjust parameters or pick another tool, and keep iterating until the original user goal is met. Only stop early to call ask_user if you truly cannot proceed without user input. ' +
@@ -470,13 +471,13 @@ fn build_inspect_visual_attachments(s &ImageAgentSession, outcome ImageAgentTool
 	if outcome.preview_ref_thumb_b64.len > 0 {
 		out << ImageAgentAttachment{
 			b64:   outcome.preview_ref_thumb_b64
-			label: 'Original reference image:'
+			label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of original reference (${s.base_width}x${s.base_height}):'
 		}
 	}
 	if outcome.preview_thumb_b64.len > 0 {
 		out << ImageAgentAttachment{
 			b64:   outcome.preview_thumb_b64
-			label: 'Current output (${outcome.preview_layer_id}):'
+			label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of current output (${outcome.preview_layer_id}, full ${outcome.preview_dims}):'
 		}
 	}
 	lead := if goal.len > 0 {
@@ -1237,7 +1238,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				if sl.thumb_b64.len > 0 {
 					batch_visuals << ImageAgentAttachment{
 						b64:   sl.thumb_b64
-						label: 'Visual preview of latest tool output (${sl.layer_id}, ${tc.name}, ${sl.width}x${sl.height}):'
+						label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of full ${sl.width}x${sl.height} tool output (${sl.layer_id}, ${tc.name}):'
 					}
 				}
 			} else if outcome.preview_thumb_b64.len > 0 {
@@ -1253,7 +1254,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				} else {
 					batch_visuals << ImageAgentAttachment{
 						b64:   outcome.preview_thumb_b64
-						label: 'Visual preview of latest tool output (${outcome.preview_layer_id}, ${tc.name}, ${outcome.preview_dims}):'
+						label: 'Downscaled preview thumbnail (<=${image_agent_max_thumb_dim}px) of full ${outcome.preview_dims} tool output (${outcome.preview_layer_id}, ${tc.name}):'
 					}
 				}
 			}

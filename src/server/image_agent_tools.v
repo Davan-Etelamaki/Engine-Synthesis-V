@@ -544,7 +544,7 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 				} else {
 					''
 				}
-				res := '{"ok":true,"layer_id":${jstr(st.layer_id)},"parent_id":${jstr(st.parent_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"width":${st.width},"height":${st.height},${diff_fields},"committed":${st.committed}${fb_fields}}'
+				res := '{"ok":true,"layer_id":${jstr(st.layer_id)},"parent_id":${jstr(st.parent_id)},"label":${jstr(st.label)},"kind":${jstr(st.kind)},"width":${st.width},"height":${st.height},${diff_fields},"committed":${st.committed},"preview_is_downscaled_thumbnail":true,"preview_max_dim":${image_agent_max_thumb_dim}${fb_fields}}'
 				sum_diff := if st.diff_base_status == 'ok' && st.diff_vs_base >= 0.0 {
 					'diff=${st.diff_vs_base:.2f}'
 				} else {
@@ -573,7 +573,7 @@ fn execute_agent_tool_call_with_ctx(mut s ImageAgentSession, tool_name string, a
 				} else {
 					''
 				}
-				res := '{"ok":true,"layer_id":"base","label":"base","kind":"image","width":${base_w},"height":${base_h},"mean_abs_diff_vs_base":0.000,"mean_abs_diff_vs_base_norm":0.0000,"mean_abs_diff_vs_prev":null,"mean_abs_diff_vs_prev_norm":null,"diff_status":${jstr(diff_status)},"committed":true${fb_fields}}'
+				res := '{"ok":true,"layer_id":"base","label":"base","kind":"image","width":${base_w},"height":${base_h},"mean_abs_diff_vs_base":0.000,"mean_abs_diff_vs_base_norm":0.0000,"mean_abs_diff_vs_prev":null,"mean_abs_diff_vs_prev_norm":null,"diff_status":${jstr(diff_status)},"committed":true,"preview_is_downscaled_thumbnail":true,"preview_max_dim":${image_agent_max_thumb_dim}${fb_fields}}'
 				return ImageAgentToolOutcome{
 					ok:                true
 					result_json:       res
@@ -1058,15 +1058,8 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	active_model := s.active_model
 	chosen_mask := if s.selection_b64.len > 0 { s.selection_b64 } else { s.mask_b64 }
 	s.mu.unlock()
-	if img_b64.len == 0 {
-		return ImageAgentToolOutcome{
-			ok:          false
-			error_code:  'no_image'
-			result_json: '{"ok":false,"error_code":"no_image"}'
-			summary:     'No image available'
-		}
-	}
-	if chosen_mask.len > 0 {
+	is_t2i := img_b64.len == 0
+	if !is_t2i && chosen_mask.len > 0 {
 		_ = decode_selection_mask_b64(chosen_mask, w, h) or {
 			return ImageAgentToolOutcome{
 				ok:          false
@@ -1153,7 +1146,9 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	arch_hint := if resolved_arch.len > 0 { resolved_arch } else { lookup_image_model_arch(model_name) }
 	defs := recommended_image_defaults(model_name, arch_hint)
-	edit_w, edit_h := resolve_agent_edit_dims_capped(req_w, req_h, arch_hint, defs.max_recommended_px)
+	raw_w := if is_t2i && req_w <= 0 { defs.native_base_px } else { req_w }
+	raw_h := if is_t2i && req_h <= 0 { defs.native_base_px } else { req_h }
+	edit_w, edit_h := resolve_agent_edit_dims_capped(raw_w, raw_h, arch_hint, defs.max_recommended_px)
 	steps, cfg_sc, mut params_clamped := resolve_agent_edit_steps_cfg(args_map, defs)
 	mut strength := f32(0.70)
 	if v := args_map['strength'] {
@@ -1168,28 +1163,32 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 	}
 	seed := if v := args_map['seed'] { v.i64() } else { i64(-1) }
 	neg := if v := args_map['negative_prompt'] { v.str() } else { '' }
-	edit_req := diffusion.ImageEditRequest{
-		base: diffusion.ImageGenRequest{
-			model:           model_name
-			prompt:          prompt
-			negative_prompt: neg
-			n:               1
-			width:           edit_w
-			height:          edit_h
-			steps:           steps
-			cfg_scale:       cfg_sc
-			sampler:         defs.sampler
-			scheduler:       defs.scheduler
-			seed:            seed
-			output_format:   .png
-		}
-		image_b64: img_b64
-		mask_b64:  chosen_mask
-		strength:  strength
+	base_req := diffusion.ImageGenRequest{
+		model:           model_name
+		prompt:          prompt
+		negative_prompt: neg
+		n:               1
+		width:           edit_w
+		height:          edit_h
+		steps:           steps
+		cfg_scale:       cfg_sc
+		sampler:         defs.sampler
+		scheduler:       defs.scheduler
+		seed:            seed
+		output_format:   .png
 	}
 	timeout_ms := get_image_gen_timeout_ms()
 	begin_image_gen_watchdog(timeout_ms)
-	res := st.engine.edit(edit_req) or {
+	res := (if is_t2i {
+		st.engine.generate(base_req)
+	} else {
+		st.engine.edit(diffusion.ImageEditRequest{
+			base:      base_req
+			image_b64: img_b64
+			mask_b64:  chosen_mask
+			strength:  strength
+		})
+	}) or {
 		raw_err := err.msg()
 		timed_out, cancelled := end_image_gen_watchdog(true, raw_err)
 		update_image_health_snapshot_locked(st)

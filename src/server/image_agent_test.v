@@ -1011,9 +1011,9 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 	assert insp.preview_ref_thumb_b64 != insp.preview_thumb_b64
 	imgs, lead := build_inspect_visual_attachments(&s, insp)
 	assert imgs.len == 2
-	assert imgs[0].label == 'Original reference image:'
+	assert imgs[0].label == 'Downscaled preview thumbnail (<=512px) of original reference (8x8):'
 	assert imgs[0].b64 == s.base_thumb_b64
-	assert imgs[1].label == 'Current output (S1):'
+	assert imgs[1].label == 'Downscaled preview thumbnail (<=512px) of current output (S1, full 8x8):'
 	assert imgs[1].b64 == insp.preview_thumb_b64
 	assert lead.contains('Keep the subject face intact')
 	assert !agent_grounding_required(&s)

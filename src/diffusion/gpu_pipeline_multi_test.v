@@ -815,3 +815,40 @@ fn test_gct_format_clip_nonfinite_error_and_need_pooled_gating() {
 	multi_ext_src := os.read_file('src/diffusion/gpu_pipeline_multi_ext.v') or { panic(err) }
 	assert multi_ext_src.contains('clip_l_need_pooled := rt.arch != .sd15 && rt.arch != .sdxl')
 }
+
+// Test: test_sdxl_distilled_trailing_sigmas_and_detection
+// Purpose: Verify distilled SDXL/SD1.5 detection and full-DDPM trailing sigma selection.
+// Covers: is_distilled_diffusion_model, build_full_ddpm_trailing_sigmas, multi_resolve_schedule_sigmas_ext.
+// Invariants: steps=4/8 yield strictly decreasing trailing DDPM sigmas ending in 0.0, distinct from Karras.
+fn test_sdxl_distilled_trailing_sigmas_and_detection() {
+	assert is_distilled_diffusion_model('RealVisXL_V5.0_Lightning_EXL3-5bit')
+	assert !is_distilled_diffusion_model('RealVisXL_V5.0')
+	assert is_distilled_diffusion_model('/models/sdxl-turbo/model.safetensors')
+	assert is_distilled_diffusion_model('sdxl_hyper_4step')
+	assert is_distilled_diffusion_model('sd15_lcm')
+	assert is_distilled_diffusion_model('sdxl_dmd2')
+	assert is_distilled_diffusion_model('sdxl_dmd')
+
+	st_karras := WorkflowStage{
+		scheduler: .karras
+	}
+	for steps in [4, 8] {
+		s_dist, dts_dist := multi_resolve_schedule_sigmas_ext(.sdxl, st_karras, steps, 4096,
+			true)!
+		s_karras, _ := multi_resolve_schedule_sigmas_ext(.sdxl, st_karras, steps, 4096,
+			false)!
+		assert s_dist.len == steps + 1
+		assert dts_dist.len == steps
+		assert s_dist[steps] == 0.0
+		assert s_dist[0] == sd_unet_ddpm_sigma_table[999]
+		mut any_diff := false
+		for i := 0; i < steps; i++ {
+			assert s_dist[i] > s_dist[i + 1], 'expected strictly decreasing at ${i}: ${s_dist[i]} <= ${s_dist[i + 1]}'
+			assert math.abs(dts_dist[i] - (s_dist[i + 1] - s_dist[i])) < 1e-12
+			if math.abs(s_dist[i] - s_karras[i]) > 1e-6 {
+				any_diff = true
+			}
+		}
+		assert any_diff, 'distilled trailing sigmas for steps=${steps} must differ from Karras'
+	}
+}
