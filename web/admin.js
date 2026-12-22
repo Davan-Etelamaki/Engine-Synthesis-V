@@ -12113,10 +12113,11 @@ function imgStudioAgentClearLocalUi(resetSession) {
     imgStudioAgentClearToolTimers();
     imgStudioAgentState.staged = [];
     imgStudioAgentState.toolCards.clear();
-    imgStudioAgentClearToolTimers();
     imgStudioAgentState.turnMsgEls.clear();
     imgStudioAgentState.turnThinkEls.clear();
     imgStudioAgentState.pendingAskEl = null;
+    if (typeof window !== 'undefined')
+        window._imgStudioAgentApplyQueue = Promise.resolve();
     const stagedList = document.getElementById('img_agent_staged_list');
     if (stagedList)
         stagedList.innerHTML = '';
@@ -12132,6 +12133,15 @@ function imgStudioAgentClearLocalUi(resetSession) {
         catch (_e) { }
         imgStudioAgentState.attachments = [];
         imgStudioAgentRenderAttachments();
+        const compEl = document.getElementById('img_agent_composer_input');
+        if (compEl) {
+            compEl.value = '';
+            if (typeof imgStudioAgentResizeComposer === 'function')
+                imgStudioAgentResizeComposer();
+        }
+        const refFileEl = document.getElementById('img_agent_ref_file');
+        if (refFileEl)
+            refFileEl.value = '';
         const logEl = document.getElementById('img_agent_chat_log');
         if (logEl)
             logEl.innerHTML = '';
@@ -12780,6 +12790,8 @@ async function imgStudioAgentCommit(action, layerId, meta) {
             return true;
         }
         if (action === 'revert') {
+            if (typeof imgStudioAgentClosePreview === 'function')
+                imgStudioAgentClosePreview();
             imgStudioAgentState.staged = [];
             const list = document.getElementById('img_agent_staged_list');
             if (list)
@@ -13490,22 +13502,42 @@ async function imgStudioClearAiEdits(opts) {
         if (typeof imgStudioAgentClearLocalUi === 'function')
             imgStudioAgentClearLocalUi(true);
     }
-    else if (imgStudioAiEditChat) {
-        if (typeof imgStudioAgentClosePreview === 'function')
-            imgStudioAgentClosePreview();
-        imgStudioAiEditChat.latestOutputUri = origUri || '';
-        imgStudioAiEditChat.composedPreviewUri = '';
-        imgStudioAiEditChat.lastComposeMeta = null;
-        imgStudioAiEditChat.workflowPlan = [];
-        imgStudioAiEditChat.currentStepIndex = 0;
-        imgStudioAiEditChat.pendingPlan = null;
-        if (typeof imgStudioRenderWorkflowPlan === 'function')
-            imgStudioRenderWorkflowPlan();
-        if (typeof imgStudioRenderAiEditRefs === 'function')
-            imgStudioRenderAiEditRefs();
-        if (typeof imgStudioRenderAiEditChat === 'function')
-            imgStudioRenderAiEditChat();
+    else {
+        const agentAbort = imgStudioAgentState.activeAbort;
+        imgStudioAgentState.runSeq++;
+        imgStudioAgentState.activeAbort = null;
+        imgStudioAgentState.running = false;
+        if (agentAbort) {
+            try { agentAbort.abort(); } catch (_e) { }
+            if (typeof imgStudioEndAbortableOp === 'function')
+                imgStudioEndAbortableOp(agentAbort);
+        }
+        if (typeof imgStudioAgentClearToolTimers === 'function')
+            imgStudioAgentClearToolTimers();
+        if (typeof imgStudioAgentSyncBadge === 'function')
+            imgStudioAgentSyncBadge();
+        if (imgStudioAiEditChat) {
+            if (typeof imgStudioAgentClosePreview === 'function')
+                imgStudioAgentClosePreview();
+            imgStudioAiEditChat.latestOutputUri = origUri || '';
+            imgStudioAiEditChat.composedPreviewUri = '';
+            imgStudioAiEditChat.lastComposeMeta = null;
+            imgStudioAiEditChat.workflowPlan = [];
+            imgStudioAiEditChat.currentStepIndex = 0;
+            imgStudioAiEditChat.pendingPlan = null;
+            if (typeof imgStudioRenderWorkflowPlan === 'function')
+                imgStudioRenderWorkflowPlan();
+            if (typeof imgStudioRenderAiEditRefs === 'function')
+                imgStudioRenderAiEditRefs();
+            if (typeof imgStudioRenderAiEditChat === 'function')
+                imgStudioRenderAiEditChat();
+        }
     }
+    if (typeof window !== 'undefined')
+        window._imgStudioAgentApplyQueue = Promise.resolve();
+    const aiEditInput = document.getElementById('img_ai_edit_input');
+    if (aiEditInput)
+        aiEditInput.value = '';
     imgStudioAssistLastPlan = null;
     const statusEl = document.getElementById('img_ai_edit_status');
     if (statusEl) {
@@ -18348,6 +18380,7 @@ function wireImageStudio() {
                     lc.clearRect(0, 0, activeL.canvas.width, activeL.canvas.height);
                 if (activeL.type === 'mask') {
                     imgStudioAutoMaskApplied = false;
+                    imgStudioOutpaintApplied = false;
                     imgStudioMaskDirty = true;
                     imgStudioRenderMaskOverlay();
                 }
@@ -18360,6 +18393,7 @@ function wireImageStudio() {
                 if (imgStudioMaskCtx) {
                     imgStudioMaskCtx.clearRect(0, 0, imgStudioMaskBuf.width, imgStudioMaskBuf.height);
                     imgStudioAutoMaskApplied = false;
+                    imgStudioOutpaintApplied = false;
                     imgStudioMaskDirty = true;
                     imgStudioRenderMaskOverlay();
                 }
@@ -18698,13 +18732,15 @@ function wireImageStudio() {
     wireAssist('img_ai_edit_clear_btn', () => { imgStudioClearAiEdits({ restoreOriginal: true }); });
     wireAssist('img_ai_edit_restore_orig_btn', () => { imgStudioClearAiEdits({ restoreOriginal: true, keepChat: true }); });
     wireAssist('img_ai_edit_chat_reset_btn', () => {
-        imgStudioClearAiEdits({ restoreOriginal: false });
+        imgStudioResetAiEditChat();
+        const inputEl = document.getElementById('img_ai_edit_input');
+        if (inputEl)
+            inputEl.value = '';
         const statusEl = document.getElementById('img_ai_edit_status');
         if (statusEl) {
             statusEl.textContent = '';
             statusEl.style.color = '';
         }
-        const inputEl = document.getElementById('img_ai_edit_input');
         if (inputEl)
             inputEl.focus();
     });
