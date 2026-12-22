@@ -1274,7 +1274,6 @@ fn test_agent_diffusion_edit_stale_and_unloaded_model_resolution() {
 	}
 	assert resolved == 'live_loaded_model'
 	assert resolved_arch == 'sdxl'
-
 	// 2. Explicit missing model fails with actionable error naming both requested and loaded models.
 	mut s := ImageAgentSession{
 		session_id:   'sess_model_res_1'
@@ -1286,7 +1285,6 @@ fn test_agent_diffusion_edit_stale_and_unloaded_model_resolution() {
 	px := decode_bounded_image_b64(img_b64, 'test') or { panic(err) }
 	s.base_image_b64 = img_b64
 	s.base_rgba = to_rgba_u8(px) or { panic(err) }
-
 	miss_out := execute_agent_tool_call(mut s, 'run_diffusion_edit',
 		'{"prompt":"make it brighter","model":"Realistic_Vision_V6.0_B1-EXL3-5bit"}',
 		get_image_interrupt_epoch())
@@ -1297,7 +1295,6 @@ fn test_agent_diffusion_edit_stale_and_unloaded_model_resolution() {
 	mm := decode_json_object(miss_out.result_json) or { panic(err) }
 	assert (mm['requested_model'] or { json2.Any('') }).str() == 'Realistic_Vision_V6.0_B1-EXL3-5bit'
 	assert (mm['loaded_model'] or { json2.Any('') }).str() == 'live_loaded_model'
-
 	// 3. Omitted model with stale s.active_model succeeds via live loaded model fallback.
 	ok_out := execute_agent_tool_call(mut s, 'run_diffusion_edit',
 		'{"prompt":"make it brighter","steps":1,"cfg_scale":1.0,"strength":0.5}',
@@ -1407,7 +1404,6 @@ fn test_agent_pinned_references_survive_frame_eviction() {
 	assert req_json.contains('PIN_REF_2')
 	assert req_json.contains('PREV_${image_agent_max_kept_vision_frames + 2}')
 	assert !req_json.contains('PREV_0')
-
 	// Enforce total pinned cap across messages.
 	for i := 0; i < image_agent_max_ref_attachments; i++ {
 		s.messages << ImageAgentMessage{
@@ -1427,7 +1423,6 @@ fn test_agent_reference_images_invalid_fails_closed_no_mutation() {
 		'127.0.0.0/8') or { panic(err) }
 	_, mut h := agent_test_handler()
 	png_b64 := make_agent_test_png_b64(4, 4, 10, 20, 30)
-
 	// 1. Over-count (> 8) must fail closed without creating session state.
 	mut items := []string{}
 	for _ in 0 .. image_agent_max_ref_attachments + 1 {
@@ -1445,7 +1440,6 @@ fn test_agent_reference_images_invalid_fails_closed_no_mutation() {
 	srv1.close() or {}
 	sse1 := read_all_conn(mut cli1)
 	assert sse1.contains('"error_code":"invalid_attachment"')
-
 	// 2. Corrupt attachment fails closed with invalid_attachment and zero crash.
 	bad_map := decode_json_object('{"session_id":"sess_ref_exist","instruction":"second","reference_images":[{"image_b64":"bm90LWFuLWltYWdl"}]}') or {
 		panic(err)
@@ -1459,6 +1453,31 @@ fn test_agent_reference_images_invalid_fails_closed_no_mutation() {
 	srv2.close() or {}
 	sse2 := read_all_conn(mut cli2)
 	assert sse2.contains('"error_code":"invalid_attachment"')
+}
+
+fn test_agent_failed_tool_call_does_not_poison_duplicate_guard() {
+	ok_args := '{"ops":[{"op":"stack.create","kind":"image","name":"Overlay"}]}'
+	mut mock := &MockAgentUpstreamState{
+		responses: [
+			['{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f1","function":{"name":"run_layer_ops","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}'],
+			['{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f2","function":{"name":"run_layer_ops","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}'],
+			['{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f3","function":{"name":"run_layer_ops","arguments":${jstr(ok_args)}}}]},"finish_reason":"tool_calls"}]}'],
+			['{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"f4","function":{"name":"run_layer_ops","arguments":${jstr(ok_args)}}}]},"finish_reason":"tool_calls"}]}'],
+			['{"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}'],
+		]
+	}
+	_, up_port := start_mock_agent_upstream(mut mock)
+	defer { stop_mock_agent_upstream(mut mock) }
+	configure_prompt_assist_with_policy('http://127.0.0.1:${up_port}/v1/chat/completions', 'mock-dup', '', '127.0.0.0/8') or { panic(err) }
+	_, mut h := agent_test_handler()
+	req_map := decode_json_object('{"session_id":"sess_dup_nopois","instruction":"test","image_b64":"${make_agent_test_png_b64(4, 4, 20, 40, 60)}"}') or { panic(err) }
+	mut ln, mut srv, mut cli := open_loopback_conn_pair()
+	h.stream_image_agent_edit_map(req_map, 'req_dup_nopois', mut srv)
+	srv.close() or {}
+	sse := read_all_conn(mut cli)
+	cli.close() or {}
+	ln.close() or {}
+	assert sse.count('"error_code":"missing_ops"') == 2 && sse.count('"error_code":"duplicate_tool_call"') == 1 && sse.contains('"status":"completed"')
 }
 
 fn build_agent_upstream_request_json(model string, reasoning_effort string, s &ImageAgentSession) string {

@@ -29,36 +29,36 @@ pub:
 
 pub struct StreamParser {
 pub mut:
-	buf                string
-	in_think           bool
-	think_started      bool
-	post_think_nl      bool
-	in_tool            bool
-	bare_fn_tool       bool
-	mistral_v15_tool   bool
-	has_tools          bool = true
-	stream_tool_deltas bool
-	tool_call_index    int
-	tool_name          string
-	cur_param          string
-	param_depth        int
-	param_emitted_len  int
-	args               map[string]string
-	arg_order          []string
-	param_scan_pos     int
-	close_scan_pos     int
-	param_in_double    bool
-	param_in_single    bool
-	param_in_bt        bool
-	param_escaped      bool
-	in_code_fence      bool
-	in_inline_code     bool
-	at_line_start      bool = true
-	json_tc_started    bool
-	json_tc_name       string
-	json_tc_in_args    bool
-	json_tc_done       bool
-	json_tc_pos        int
+	buf                 string
+	in_think            bool
+	think_started       bool
+	post_think_nl       bool
+	in_tool             bool
+	bare_fn_tool        bool
+	mistral_v15_tool    bool
+	has_tools           bool = true
+	stream_tool_deltas  bool
+	tool_call_index     int
+	tool_name           string
+	cur_param           string
+	param_depth         int
+	param_emitted_len   int
+	args                map[string]string
+	arg_order           []string
+	param_scan_pos      int
+	close_scan_pos      int
+	param_in_double     bool
+	param_in_single     bool
+	param_in_bt         bool
+	param_escaped       bool
+	in_code_fence       bool
+	in_inline_code      bool
+	at_line_start       bool = true
+	json_tc_started     bool
+	json_tc_name        string
+	json_tc_in_args     bool
+	json_tc_done        bool
+	json_tc_pos         int
 	json_tc_key         string
 	json_tc_in_str      bool
 	json_tc_str_emitted bool
@@ -338,9 +338,9 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 					if rem.starts_with('<think>') || rem.starts_with('</think>')
 						|| rem.starts_with('[THINK]') || rem.starts_with('[/THINK]')
 						|| (p.has_tools && (match_tool_call_opener_len(rem) > 0
-						|| rem.starts_with('[TOOL_CALLS]')
-						|| rem.starts_with('<function=') || rem.starts_with('<func=')
-						|| rem.starts_with('<function '))) {
+							|| rem.starts_with('[TOOL_CALLS]')
+							|| rem.starts_with('<function=') || rem.starts_with('<func=')
+							|| rem.starts_with('<function '))) {
 						emit_end = i
 						hit_special = true
 						break
@@ -666,9 +666,9 @@ fn (mut p StreamParser) drain(is_eof bool) []StreamDelta {
 							p.buf = after_fn[tc_cl..]
 						} else if !is_eof && (after_fn.len == 0 || (after_fn.starts_with('<')
 							&& ('</tool_call>'.starts_with(after_fn)
-							|| '</toolcall>'.starts_with(after_fn)
-							|| '</tool_calls>'.starts_with(after_fn)
-							|| '</function_call>'.starts_with(after_fn)))) {
+								|| '</toolcall>'.starts_with(after_fn)
+								|| '</tool_calls>'.starts_with(after_fn)
+								|| '</function_call>'.starts_with(after_fn)))) {
 							p.buf = '</function>' + p.buf
 							break
 						}
@@ -1120,9 +1120,10 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 					}
 				}
 				p.tool_call_index++
-			}
-			out << StreamDelta{
-				content: '[TOOL_CALLS]' + name + '[ARGS]' + raw_args
+			} else {
+				out << StreamDelta{
+					content: '[TOOL_CALLS]' + name + '[ARGS]' + raw_args
+				}
 			}
 		}
 		return true
@@ -1164,9 +1165,10 @@ fn (mut p StreamParser) drain_mistral_v15_tool(is_eof bool, mut out []StreamDelt
 					}
 				}
 				p.tool_call_index++
-			}
-			out << StreamDelta{
-				content: '[TOOL_CALLS]' + name + '[ARGS]' + raw_args
+			} else {
+				out << StreamDelta{
+					content: '[TOOL_CALLS]' + name + '[ARGS]' + raw_args
+				}
 			}
 		}
 	}

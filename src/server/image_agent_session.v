@@ -1307,8 +1307,7 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 				}
 				exec_out := execute_agent_tool_call_with_ctx(mut sess, tc.name, tc.arguments,
 					entry_epoch, req_id, mut tool_ctx)
-				if exec_out.error_code !in ['grounding_required', 'parallel_diffusion_rejected',
-					'cancelled', 'duplicate_tool_call'] {
+				if exec_out.ok {
 					record_agent_mutating_call_fingerprint(mut sess, tc.name, tc.arguments)
 				}
 				exec_out

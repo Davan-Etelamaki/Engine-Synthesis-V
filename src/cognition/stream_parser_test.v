@@ -1146,8 +1146,8 @@ fn test_fix_wave_d_non_string_json_deltas_and_legacy_mistral_deltas() {
 		}
 	}
 	assert p_leg.flush().len == 0
-	assert leg_events == ['start:0:w', 'arg:0:city', 'arg:0:days', 'end:0:w', 'start:1:c',
-		'arg:1:tz', 'arg:1:dst', 'end:1:c']
+	assert leg_events == ['start:0:w', 'arg:0:city', 'arg:0:days', 'end:0:w', 'start:1:c', 'arg:1:tz',
+		'arg:1:dst', 'end:1:c']
 	assert leg_vals['0:city'] == 'Oslo' && !leg_raw['0:city']
 	assert leg_vals['0:days'] == '5' && leg_raw['0:days']
 	assert leg_vals['1:tz'] == 'UTC' && !leg_raw['1:tz']
@@ -1297,7 +1297,7 @@ fn test_fix_wave_d_stray_backtick_watermark_and_mistral_header_cap() {
 		}
 		assert calls.len == 1, 'opener=${opener}'
 		assert calls[0].name == 'write', 'opener=${opener}'
-		assert calls[0].args['body'] == 'head ${opener}x</parameter> tail padding 12345678901234567890', 'opener=${opener} got=${calls[0].args["body"]}'
+		assert calls[0].args['body'] == 'head ${opener}x</parameter> tail padding 12345678901234567890', 'opener=${opener} got=${calls[0].args['body']}'
 	}
 
 	// #31: [TOOL_CALLS] header cap raised from 256 -> 2048 bytes.
@@ -1357,7 +1357,8 @@ fn test_stream_parser_json_tool_call_empty_string_arg() {
 	mut raw_seen2 := map[string]string{}
 	mut raw_flags2 := map[string]bool{}
 	mut calls2 := []ParsedToolCall{}
-	for chunk in ['<tool_call>{"name":"plan_trip","arguments":{"note":"', '","city":"Paris"}}</tool_call>'] {
+	for chunk in ['<tool_call>{"name":"plan_trip","arguments":{"note":"',
+		'","city":"Paris"}}</tool_call>'] {
 		for d in p2.feed(chunk) {
 			if td := d.tool_call_delta {
 				if td.arg_key.len > 0 {
@@ -1470,4 +1471,28 @@ fn test_stream_parser_suppresses_duplicate_think_open_tags() {
 	assert c2.think_tokens == 1
 	assert c2.observe_token_with_signals('[/THINK]', true, 0.9, true, 0.1, true) == .continue_gen
 	assert !c2.in_thinking && c2.closed
+}
+
+fn test_mistral_v15_run_layer_ops_and_no_raw_leak() {
+	mut ops := []string{}
+	for id in ['L0', 'L8', 'L9', 'L10', 'L11', 'L12', 'L13', 'L14', 'L15', 'L16', 'L17'] {
+		ops << '{"op":"stack.update","id":"${id}","visible":false}'
+	}
+	full := '[TOOL_CALLS]run_layer_ops[ARGS]{"ops":[' + ops.join(',') + ']}'
+	assert !detect_arg_repetition_loop(full)
+	mut p := new_streaming_tool_parser()
+	mut deltas := p.feed(full[..40])
+	deltas << p.feed(full[40..])
+	deltas << p.flush()
+	assert deltas.filter(it.content.contains('[TOOL_CALLS]')).len == 0
+	assert deltas.filter((it.tool_call or { ParsedToolCall{} }).name == 'run_layer_ops').len == 1
+	for raw in ['[TOOL_CALLS]run_layer_ops[ARGS]{"ops":[{"op":"stack.update","id":"L',
+		'[TOOL_CALLS]run_layer_ops[ARGS]{"ops":[' + '{"op":"stack.update","id":"L1","visible":false},'.repeat(4)] {
+		mut pt := new_streaming_tool_parser()
+		mut td := pt.feed(raw)
+		td << pt.flush()
+		assert td.filter(it.content.contains('[TOOL_CALLS]')).len == 0
+		assert td.filter((it.tool_call_delta or { ToolCallDelta{} }).is_start).len == 1
+		assert td.filter((it.tool_call_delta or { ToolCallDelta{} }).is_end).len == 1
+	}
 }
