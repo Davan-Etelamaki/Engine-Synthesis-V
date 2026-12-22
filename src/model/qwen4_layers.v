@@ -572,6 +572,7 @@ fn (mut m Qwen4ExpModel) run_qsa_attention_step(lw LayerRuntimeWeights, layer_la
 						if rc_us != 0 {
 							return error('${layer_label} stream_synchronize(d_uniprefill_scores) failed: rc=${rc_us}')
 						}
+						m.graph_runner.invalidate_captured()
 						cuda.free_device(voidptr(m.kv_bufs.d_uniprefill_scores))
 						m.kv_bufs.d_uniprefill_scores = unsafe { nil }
 						m.kv_bufs.uniprefill_scores_cap = 0

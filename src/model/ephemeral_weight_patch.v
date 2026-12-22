@@ -111,22 +111,31 @@ fn (mut p EphemeralWeightPatch) set_edits(edits []EphemeralUnitEdit) {
 	p.active = p.layers.len > 0
 }
 
+// EphemeralWeightPatch does not own CUDA graphs; ensure no in-flight kernel references
+// patch device buffers before freeing them.
+fn (p &EphemeralWeightPatch) invalidate_captured_before_free() {
+	if !cuda.is_cuda_enabled() {
+		return
+	}
+	mut has_dev := false
+	for _, lp in p.layers {
+		if lp.d_units != unsafe { nil } || lp.d_sg != unsafe { nil }
+			|| lp.d_mug != unsafe { nil } || lp.d_sd != unsafe { nil } {
+			has_dev = true
+			break
+		}
+	}
+	if has_dev {
+		rc_sync := cuda.device_synchronize()
+		if rc_sync != 0 {
+			eprintln('[ephemeral_patch] WARN: device_synchronize before free failed: rc=${rc_sync}')
+		}
+	}
+}
+
 pub fn (mut p EphemeralWeightPatch) clear() {
+	p.invalidate_captured_before_free()
 	if cuda.is_cuda_enabled() {
-		mut has_dev := false
-		for _, lp in p.layers {
-			if lp.d_units != unsafe { nil } || lp.d_sg != unsafe { nil }
-				|| lp.d_mug != unsafe { nil } || lp.d_sd != unsafe { nil } {
-				has_dev = true
-				break
-			}
-		}
-		if has_dev {
-			rc_sync := cuda.device_synchronize()
-			if rc_sync != 0 {
-				eprintln('[ephemeral_patch] WARN: device_synchronize before free failed: rc=${rc_sync}')
-			}
-		}
 		for _, lp in p.layers {
 			if lp.d_units != unsafe { nil } {
 				cuda.free_device(lp.d_units)

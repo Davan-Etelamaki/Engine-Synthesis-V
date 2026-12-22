@@ -226,6 +226,7 @@ fn (mut m Qwen4ExpModel) ensure_deltalog_buffers(window_w int) {
 			}
 		}
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(m.gdn_bufs.deltalog_base)
 		m.gdn_bufs.deltalog_base = unsafe { nil }
 		m.gdn_bufs.deltalog_bytes = 0
@@ -236,7 +237,6 @@ fn (mut m Qwen4ExpModel) ensure_deltalog_buffers(window_w int) {
 		m.gdn_bufs.deltalog_g = unsafe { nil }
 		m.gdn_bufs.deltalog_conv_ring = unsafe { nil }
 		m.gdn_bufs.d_log_len = unsafe { nil }
-		m.graph_runner.invalidate_captured()
 	}
 	kh := if m.manifest.cfg.linear_num_key_heads > 0 { m.manifest.cfg.linear_num_key_heads } else { 16 }
 	vh := if m.manifest.cfg.linear_num_value_heads > 0 { m.manifest.cfg.linear_num_value_heads } else { 48 }
@@ -470,6 +470,7 @@ fn (mut m Qwen4ExpModel) ensure_hydragen_scratch(bsz int, num_q_heads int, head_
 	}
 	if m.kv_bufs.hydragen_scratch != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(m.kv_bufs.hydragen_scratch)
 		m.kv_bufs.hydragen_scratch = unsafe { nil }
 		m.kv_bufs.hydragen_scratch_cap = 0
@@ -558,6 +559,7 @@ fn (mut m Qwen4ExpModel) free_async_attn_state() {
 			cuda.stream_synchronize(m.streams.aux)
 		}
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(m.async_attn.buf_base)
 		m.async_attn.buf_base = unsafe { nil }
 	}
@@ -896,6 +898,7 @@ fn (mut m Qwen4ExpModel) ensure_screen_batch_buffers(rows int, top_k int) bool {
 	}
 	if m.d_screen_ids != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(voidptr(m.d_screen_ids))
 		m.d_screen_ids = unsafe { nil }
 		m.d_screen_logits = unsafe { nil }
@@ -924,6 +927,7 @@ fn (mut m Qwen4ExpModel) ensure_gdn_unwrite_buffers(nh_v int, dk int, dv int, ra
 	}
 	if m.d_gdn_unwrite_u != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(m.d_gdn_unwrite_u)
 		m.d_gdn_unwrite_u = unsafe { nil }
 		m.d_gdn_unwrite_v = unsafe { nil }
@@ -950,6 +954,7 @@ fn (mut m Qwen4ExpModel) ensure_gdn_bf16_buffer(bytes u64) bool {
 	}
 	if m.d_gdn_bf16_state != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(m.d_gdn_bf16_state)
 		m.d_gdn_bf16_state = unsafe { nil }
 		m.gdn_bf16_cap = 0

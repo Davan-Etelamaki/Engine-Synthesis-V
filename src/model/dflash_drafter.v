@@ -350,6 +350,7 @@ fn (mut d DFlashDrafter) quantize_mlp_weights_fp8() ! {
 	if h <= 0 || inter <= 0 {
 		return
 	}
+	d.invalidate_captured_graphs_before_free()
 	w_bytes := u64(inter) * u64(h)
 	inter_sc_bytes := u64(inter) * 4
 	h_sc_bytes := u64(h) * 4
@@ -616,6 +617,7 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	if d.scratch_ready && d.ring_slots >= eff_slots && d.scratch_bsz >= eff_bsz {
 		return
 	}
+	d.invalidate_captured_graphs_before_free()
 	d.free_runtime_buffers()
 
 	kv_dim := u64(d.cfg.num_key_value_heads) * u64(d.cfg.head_dim)
@@ -744,7 +746,61 @@ pub fn (mut d DFlashDrafter) ensure_runtime_buffers(max_slots int, max_bsz int) 
 	d.scratch_ready = true
 }
 
+fn (mut d DFlashDrafter) invalidate_captured_graphs_before_free() {
+	mut has_graphs := false
+	for i in 0 .. dflash_max_batch {
+		for bi in 0 .. 2 {
+			if d.graph_chain[i][bi] != unsafe { nil } || d.graph_exec_chain[i][bi] != unsafe { nil } {
+				has_graphs = true
+			}
+		}
+	}
+	for bi in 0 .. 2 {
+		if d.graph_tree[bi] != unsafe { nil } || d.graph_exec_tree[bi] != unsafe { nil } {
+			has_graphs = true
+		}
+	}
+	for i in 0 .. 8 {
+		if d.graph_append[i] != unsafe { nil } || d.graph_exec_append[i] != unsafe { nil } {
+			has_graphs = true
+		}
+		for bi in 0 .. 2 {
+			if d.graph_fused_chain[i][bi] != unsafe { nil }
+				|| d.graph_exec_fused_chain[i][bi] != unsafe { nil } {
+				has_graphs = true
+			}
+		}
+	}
+	if has_graphs && cuda.is_cuda_enabled() {
+		rc_sync := cuda.device_synchronize()
+		if rc_sync != 0 {
+			eprintln('[dflash_drafter] WARN: device_synchronize before graph destroy failed: rc=${rc_sync}')
+		}
+	}
+	for i in 0 .. dflash_max_batch {
+		for bi in 0 .. 2 {
+			if d.graph_chain[i][bi] != unsafe { nil } || d.graph_exec_chain[i][bi] != unsafe { nil } {
+				cuda.graph_destroy_pair(d.graph_chain[i][bi], d.graph_exec_chain[i][bi])
+				d.graph_chain[i][bi], d.graph_exec_chain[i][bi] = unsafe { nil }, unsafe { nil }
+			}
+			d.graph_chain_ready[i][bi], d.graph_chain_warmed[i][bi], d.graph_chain_failed[i][bi] = false, false, false
+			d.graph_chain_short_vocab[i][bi], d.graph_chain_mlp_fp8[i][bi], d.graph_chain_pres_pen[i][bi] = 0, false, false
+		}
+	}
+	for bi in 0 .. 2 {
+		if d.graph_tree[bi] != unsafe { nil } || d.graph_exec_tree[bi] != unsafe { nil } {
+			cuda.graph_destroy_pair(d.graph_tree[bi], d.graph_exec_tree[bi])
+			d.graph_tree[bi], d.graph_exec_tree[bi] = unsafe { nil }, unsafe { nil }
+		}
+		d.graph_tree_ready[bi], d.graph_tree_warmed[bi], d.graph_tree_failed[bi] = false, false, false
+		d.graph_tree_max_nodes[bi], d.graph_tree_bf[bi] = 0, 0
+		d.graph_tree_short_vocab[bi], d.graph_tree_mlp_fp8[bi], d.graph_tree_pres_pen[bi] = 0, false, false
+	}
+	d.invalidate_append_graphs()
+}
+
 fn (mut d DFlashDrafter) free_runtime_buffers() {
+	d.invalidate_captured_graphs_before_free()
 	if cuda.is_cuda_enabled() {
 		for p in d.k_ring {
 			if p != unsafe { nil } {
@@ -795,26 +851,6 @@ fn (mut d DFlashDrafter) free_runtime_buffers() {
 	d.d_pres_ids, d.d_pres_count, d.d_pres_penalty = unsafe { nil }, unsafe { nil }, unsafe { nil }
 	d.h_pres_pack, d.h_pres_ids, d.h_pres_count, d.h_pres_penalty = unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil }
 	d.pres_penalty_cleared = true
-	for i in 0 .. dflash_max_batch {
-		for bi in 0 .. 2 {
-			if d.graph_chain[i][bi] != unsafe { nil } || d.graph_exec_chain[i][bi] != unsafe { nil } {
-				cuda.graph_destroy_pair(d.graph_chain[i][bi], d.graph_exec_chain[i][bi])
-				d.graph_chain[i][bi], d.graph_exec_chain[i][bi] = unsafe { nil }, unsafe { nil }
-			}
-			d.graph_chain_ready[i][bi], d.graph_chain_warmed[i][bi], d.graph_chain_failed[i][bi] = false, false, false
-			d.graph_chain_short_vocab[i][bi], d.graph_chain_mlp_fp8[i][bi], d.graph_chain_pres_pen[i][bi] = 0, false, false
-		}
-	}
-	for bi in 0 .. 2 {
-		if d.graph_tree[bi] != unsafe { nil } || d.graph_exec_tree[bi] != unsafe { nil } {
-			cuda.graph_destroy_pair(d.graph_tree[bi], d.graph_exec_tree[bi])
-			d.graph_tree[bi], d.graph_exec_tree[bi] = unsafe { nil }, unsafe { nil }
-		}
-		d.graph_tree_ready[bi], d.graph_tree_warmed[bi], d.graph_tree_failed[bi] = false, false, false
-		d.graph_tree_max_nodes[bi], d.graph_tree_bf[bi] = 0, 0
-		d.graph_tree_short_vocab[bi], d.graph_tree_mlp_fp8[bi], d.graph_tree_pres_pen[bi] = 0, false, false
-	}
-	d.invalidate_append_graphs()
 }
 
 fn (mut d DFlashDrafter) invalidate_append_graphs() {

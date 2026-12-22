@@ -1,27 +1,2 @@
 # Shrink-only baseline for pre-existing legacy GPU contract debt outside nemochonk/ and gemv/.
 # Entries MUST NOT be added under kernels/cuda/nemochonk/, kernels/cuda/gemv/, or src/model/nemochonk*.v.
-# Gate 21 (24): legacy non-nemochonk V cuda.free_device() without graph invalidation
-gate21:src/model/dflash_drafter.v:ensure_runtime_buffers
-gate21:src/model/dflash_drafter.v:free_runtime_buffers
-gate21:src/model/dflash_drafter.v:quantize_mlp_weights_fp8
-gate21:src/model/dflash_drafter_draft.v:close
-gate21:src/model/embedding_gemma2.v:free_gpu
-gate21:src/model/embedding_gemma2_encode.v:encode_embeddings_gpu
-gate21:src/model/ephemeral_weight_patch.v:clear
-gate21:src/model/lora_adapter.v:close
-gate21:src/model/lora_adapter.v:load_lora_stack
-gate21:src/model/qwen4_arenas.v:init_device_arenas
-gate21:src/model/qwen4_arenas_alloc.v:close
-gate21:src/model/qwen4_arenas_alloc.v:free_all
-gate21:src/model/qwen4_arenas_buffers.v:ensure_deltalog_buffers
-gate21:src/model/qwen4_arenas_buffers.v:ensure_gdn_bf16_buffer
-gate21:src/model/qwen4_arenas_buffers.v:ensure_gdn_unwrite_buffers
-gate21:src/model/qwen4_arenas_buffers.v:ensure_hydragen_scratch
-gate21:src/model/qwen4_arenas_buffers.v:ensure_screen_batch_buffers
-gate21:src/model/qwen4_arenas_buffers.v:free_async_attn_state
-gate21:src/model/qwen4_forward_sample.v:run_lm_head_and_sample
-gate21:src/model/qwen4_layers.v:run_qsa_attention_step
-gate21:src/model/qwen4_mtp.v:ensure_mtp_dynamic_shortlist
-gate21:src/model/qwen4_mtp.v:ensure_mtp_hot_blocks
-gate21:src/model/qwen4_slot_state.v:snapshot_ple_slot
-gate21:src/model/qwen4_weights.v:quantize_hc_int8_weights

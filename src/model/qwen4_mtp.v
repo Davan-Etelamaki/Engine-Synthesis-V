@@ -123,6 +123,7 @@ fn (mut m Qwen4ExpModel) ensure_mtp_hot_blocks(vocab_size int) (&u16, int) {
 	}
 	if cache.d_hot_blocks != unsafe { nil } {
 		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(voidptr(cache.d_hot_blocks))
 		cache.d_hot_blocks = unsafe { nil }
 		cache.num_hot = 0
@@ -214,8 +215,12 @@ fn (mut m Qwen4ExpModel) ensure_mtp_dynamic_shortlist(hidden_dim int, vocab_size
 	}
 	if cache.d_block_proto == unsafe { nil } || cache.lm_head_w != m.act.lm_head_w
 		|| cache.vocab_size != vocab_size {
-		if cache.d_block_proto != unsafe { nil } {
+		if cache.d_block_proto != unsafe { nil } || cache.d_pinned_blocks != unsafe { nil }
+			|| cache.d_dyn_hot_blocks != unsafe { nil } {
 			cuda.stream_synchronize(m.streams.compute)
+			m.graph_runner.invalidate_captured()
+		}
+		if cache.d_block_proto != unsafe { nil } {
 			cuda.free_device(cache.d_block_proto)
 			cache.d_block_proto = unsafe { nil }
 		}
@@ -1089,14 +1094,17 @@ pub fn (mut m Qwen4ExpModel) forward_mtp_draft(hidden_ptr voidptr, prev_tokens [
 				return error('qwen4_mtp.v: spec_select_bucket_dev failed: rc=${rc_sb}')
 			}
 		}
+		// Argmax-only MTP draft steps (gemv_exl3_argmax_f16 / draft_lm_head_32k_argmax_v2)
+		// and sample_top_k_p(..., nil, ...) do not materialize per-step draft logits,
+		// probabilities, or sum_sq_probs. Pass empty probability slices so propose_block
+		// bypasses causal_confidence_trim and leaves draft width honestly untrimmed
+		// (never driven by fabricated decaying constants).
 		if bsz == 1 && m.dflash.loaded && drafts.len > 1 {
 			mut cand := []u32{cap: drafts.len}
-			mut probs := []f32{len: drafts.len, init: f32(0.85)}
-			mut sq := []f32{len: drafts.len, init: f32(0.75)}
 			for t in drafts {
 				cand << u32(if t >= 0 { t } else { 0 })
 			}
-			kept_toks, _ := m.dflash.propose_block(cand, probs, sq)
+			kept_toks, _ := m.dflash.propose_block(cand, []f32{}, []f32{})
 			if kept_toks.len > 0 && kept_toks.len < drafts.len {
 				mut trimmed := []i32{cap: kept_toks.len}
 				for kt in kept_toks {

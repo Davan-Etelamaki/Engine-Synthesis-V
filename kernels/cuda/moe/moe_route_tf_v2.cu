@@ -8,8 +8,21 @@ using namespace es_internal_moe_route;
 
 namespace {
 
-__device__ alignas(256) float g_tf_route_logits[8 * kTfRouteStride];
-__device__ alignas(256) float g_tf_route_partials[5 * 8 * kTfRouteStride];
+static float* tf_route_get_logits_stream(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<float>(
+        s_slots, s_ret, s_mu, nullptr, 0u, (size_t)(8 * kTfRouteStride), false, stream);
+}
+
+static float* tf_route_get_partials_stream(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<float>(
+        s_slots, s_ret, s_mu, nullptr, 0u, (size_t)(5 * 8 * kTfRouteStride), false, stream);
+}
 
 static unsigned int* tf_route_get_done_stream(cudaStream_t stream) {
     static std::mutex s_mu;
@@ -22,7 +35,7 @@ static unsigned int* tf_route_get_done_stream(cudaStream_t stream) {
 // Lane 56B: Single-kernel fused FP16 Tensor Core router + 1-warp-per-row parallel TopK (sm_90+ / sm_120a).
 // Geometry: MT=8, EB=8, grid=(1, ceil((num_experts + has_shared) / 8), 1), block=256 (8 warps).
 // Preloads W tile 0 (KC=512) via cp.async.cg before es_pdl_wait(), pipelines K-tiles in SMEM,
-// writes FP32 logits to compact scratch g_tf_route_logits[8 * kTfRouteStride], and runs
+// writes FP32 logits to per-stream scratch route_logits[8 * kTfRouteStride], and runs
 // 8-warp parallel TopK + softmax + optional prune + shared gate sigmoid on the last arriving CTA.
 __device__ __forceinline__ void tf_cp_async_16z(void* smem_ptr, const void* gmem_ptr, bool pred) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -103,6 +116,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_fused_kernel(
     float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate,
     unsigned int* __restrict__ done_counter,
+    float* __restrict__ route_logits,
     int32_t rows,
     int32_t hidden_dim,
     int32_t num_experts,
@@ -256,7 +270,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_fused_kernel(
         const int t = lane & 3;
         const int e = e0 + 2 * t;
         if (g < rows) {
-            float* dst = g_tf_route_logits + g * kTfRouteStride;
+            float* dst = route_logits + g * kTfRouteStride;
             if (e < total_e) dst[e] = s0;
             if (e + 1 < total_e) dst[e + 1] = s1;
         }
@@ -291,7 +305,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_fused_kernel(
     // Last CTA: all 8 warps execute 1-warp-per-row parallel TopK + softmax + optional prune + shared gate.
     if (warp < rows) {
         const int r = warp;
-        const float* row_logits = g_tf_route_logits + r * kTfRouteStride;
+        const float* row_logits = route_logits + r * kTfRouteStride;
         int32_t* ids_out = out_expert_ids + (int64_t)r * out_stride;
         float* wts_out = out_weights + (int64_t)r * out_stride;
 
@@ -532,6 +546,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
     float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate,
     unsigned int* __restrict__ done_counter,
+    float* __restrict__ route_partials,
     int32_t rows,
     int32_t hidden_dim,
     int32_t num_experts,
@@ -633,7 +648,7 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
         const int t = lane & 3;
         const int e_lo = e0 + 2 * t;
         if (g < rows) {
-            float* dst = g_tf_route_partials + (sk * 8 + g) * kTfRouteStride;
+            float* dst = route_partials + (sk * 8 + g) * kTfRouteStride;
             if (e_lo < total_e) dst[e_lo] = s0;
             if (e_lo + 1 < total_e) dst[e_lo + 1] = s1;
         }
@@ -687,10 +702,10 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
 
         if (active) {
             if (sub_warp == 0 && lane == 0 && has_shared) {
-                float sg_dot = g_tf_route_partials[(0 * 8 + r) * kTfRouteStride + num_experts];
+                float sg_dot = route_partials[(0 * 8 + r) * kTfRouteStride + num_experts];
                 #pragma unroll
                 for (int s = 1; s < SPLIT_K; ++s) {
-                    sg_dot += g_tf_route_partials[(s * 8 + r) * kTfRouteStride + num_experts];
+                    sg_dot += route_partials[(s * 8 + r) * kTfRouteStride + num_experts];
                 }
                 sg_val = __fdividef(1.0f, 1.0f + moe_ex2_approx((-sg_dot) * MOE_LOG2E));
             }
@@ -702,11 +717,11 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
                     if (v_idx < n4) {
                         const int base_e = v_idx << 2;
                         float4 acc = reinterpret_cast<const float4*>(
-                            g_tf_route_partials + (0 * 8 + r) * kTfRouteStride)[v_idx];
+                            route_partials + (0 * 8 + r) * kTfRouteStride)[v_idx];
                         #pragma unroll
                         for (int s = 1; s < SPLIT_K; ++s) {
                             const float4 a = reinterpret_cast<const float4*>(
-                                g_tf_route_partials + (s * 8 + r) * kTfRouteStride)[v_idx];
+                                route_partials + (s * 8 + r) * kTfRouteStride)[v_idx];
                             acc.x += a.x;
                             acc.y += a.y;
                             acc.z += a.z;
@@ -737,10 +752,10 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
                 for (int i = 0; i < 8; ++i) {
                     const int e = (sub_warp * 8 + i) * 32 + lane;
                     if (e < num_experts) {
-                        float v = g_tf_route_partials[(0 * 8 + r) * kTfRouteStride + e];
+                        float v = route_partials[(0 * 8 + r) * kTfRouteStride + e];
                         #pragma unroll
                         for (int s = 1; s < SPLIT_K; ++s) {
-                            v += g_tf_route_partials[(s * 8 + r) * kTfRouteStride + e];
+                            v += route_partials[(s * 8 + r) * kTfRouteStride + e];
                         }
                         if (isnan(v)) v = -FLT_MAX;
                         vals[i] = v;
@@ -1002,10 +1017,10 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
 
         float sg_val = 0.0f;
         if (lane == 0 && has_shared) {
-            float sg_dot = g_tf_route_partials[(0 * 8 + r) * kTfRouteStride + num_experts];
+            float sg_dot = route_partials[(0 * 8 + r) * kTfRouteStride + num_experts];
             #pragma unroll
             for (int s = 1; s < SPLIT_K; ++s) {
-                sg_dot += g_tf_route_partials[(s * 8 + r) * kTfRouteStride + num_experts];
+                sg_dot += route_partials[(s * 8 + r) * kTfRouteStride + num_experts];
             }
             sg_val = __fdividef(1.0f, 1.0f + moe_ex2_approx((-sg_dot) * MOE_LOG2E));
         }
@@ -1025,11 +1040,11 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
                 if (v_idx < n4) {
                     int base_e = v_idx << 2;
                     float4 acc = reinterpret_cast<const float4*>(
-                        g_tf_route_partials + (0 * 8 + r) * kTfRouteStride)[v_idx];
+                        route_partials + (0 * 8 + r) * kTfRouteStride)[v_idx];
                     #pragma unroll
                     for (int s = 1; s < SPLIT_K; ++s) {
                         float4 a = reinterpret_cast<const float4*>(
-                            g_tf_route_partials + (s * 8 + r) * kTfRouteStride)[v_idx];
+                            route_partials + (s * 8 + r) * kTfRouteStride)[v_idx];
                         acc.x += a.x;
                         acc.y += a.y;
                         acc.z += a.z;
@@ -1060,10 +1075,10 @@ __global__ __launch_bounds__(256, 4) void moe_router_tf_v2_splitk5_fused_kernel(
             for (int i = 0; i < 16; ++i) {
                 int e = lane + i * 32;
                 if (e < num_experts) {
-                    float v = g_tf_route_partials[(0 * 8 + r) * kTfRouteStride + e];
+                    float v = route_partials[(0 * 8 + r) * kTfRouteStride + e];
                     #pragma unroll
                     for (int s = 1; s < SPLIT_K; ++s) {
-                        v += g_tf_route_partials[(s * 8 + r) * kTfRouteStride + e];
+                        v += route_partials[(s * 8 + r) * kTfRouteStride + e];
                     }
                     if (isnan(v)) v = -FLT_MAX;
                     vals[i] = v;
@@ -1265,12 +1280,14 @@ es_status_t launch_moe_route_tf_v2_splitk(
     const bool has_prune = (conf_prune_thresh > 0.0f && conf_prune_thresh < 1.0f && top_k > 2);
     unsigned int* d_done = tf_route_get_done_stream(cu_stream);
     if (!d_done) return ES_ERR_CUDA;
+    float* d_partials = tf_route_get_partials_stream(cu_stream);
+    if (!d_partials) return ES_ERR_CUDA;
     const unsigned int split_k = (hidden_dim == 2048) ? 4u : 5u;
     dim3 grid_sk(split_k, (unsigned int)((total_e + 7) / 8), 1u);
     auto launch_sk_fused = [&](auto kfn) {
         return es_internal::launch_kernel_pdl(kfn, grid_sk, dim3(256u, 1u, 1u), 0, cu_stream,
             (const half*)hidden_f16, (const half*)gate_w_f16, sg_w,
-            out_expert_ids, out_weights, out_shared_gate, d_done,
+            out_expert_ids, out_weights, out_shared_gate, d_done, d_partials,
             rows, hidden_dim, num_experts, top_k, out_stride,
             append_shared, hs, conf_prune_thresh, lda_enabled);
     };
@@ -1302,11 +1319,13 @@ es_status_t launch_moe_route_tf_v2_fused(
     const bool has_prune = (conf_prune_thresh > 0.0f && conf_prune_thresh < 1.0f && top_k > 2);
     unsigned int* d_done = tf_route_get_done_stream(cu_stream);
     if (!d_done) return ES_ERR_CUDA;
+    float* d_logits = tf_route_get_logits_stream(cu_stream);
+    if (!d_logits) return ES_ERR_CUDA;
     dim3 grid(1u, (unsigned int)((total_e + 7) / 8), 1u);
     auto launch_tf_v2 = [&](auto kfn) {
         return es_internal::launch_kernel_pdl(kfn, grid, dim3(256u, 1u, 1u), 0, cu_stream,
             (const half*)hidden_f16, (const half*)gate_w_f16, sg_w,
-            out_expert_ids, out_weights, out_shared_gate, d_done,
+            out_expert_ids, out_weights, out_shared_gate, d_done, d_logits,
             rows, hidden_dim, num_experts, top_k, out_stride,
             append_shared, hs, conf_prune_thresh, lda_enabled);
     };

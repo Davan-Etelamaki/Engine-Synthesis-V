@@ -819,6 +819,8 @@ fn (mut m Qwen4ExpModel) quantize_hc_int8_weights() ! {
 		return
 	}
 	if m.hc_int8_slab != unsafe { nil } {
+		cuda.stream_synchronize(m.streams.compute)
+		m.graph_runner.invalidate_captured()
 		cuda.free_device(m.hc_int8_slab)
 		m.hc_int8_slab = unsafe { nil }
 	}

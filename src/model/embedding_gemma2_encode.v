@@ -275,7 +275,7 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 	}
 	if rt.d_scratch == unsafe { nil } || rt.scratch_cap < scratch_bytes {
 		if rt.d_scratch != unsafe { nil } {
-			cuda.stream_synchronize(rt.streams.compute)
+			rt.invalidate_captured_before_free()
 			cuda.free_device(rt.d_scratch)
 			rt.d_scratch = unsafe { nil }
 			rt.scratch_cap = 0
@@ -285,26 +285,7 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 	}
 	defer {
 		if !is_cached_rt {
-			if rt.streams_init {
-				if rt.streams.compute != unsafe { nil } {
-					rc_sc := cuda.stream_synchronize(rt.streams.compute)
-					if rc_sc != 0 {
-						eprintln('[eg2] WARN: stream_synchronize(compute) before cleanup failed: rc=${rc_sc}')
-					}
-				}
-				if rt.streams.aux != unsafe { nil } {
-					rc_sa := cuda.stream_synchronize(rt.streams.aux)
-					if rc_sa != 0 {
-						eprintln('[eg2] WARN: stream_synchronize(aux) before cleanup failed: rc=${rc_sa}')
-					}
-				}
-				if rt.streams.dma != unsafe { nil } {
-					rc_sd := cuda.stream_synchronize(rt.streams.dma)
-					if rc_sd != 0 {
-						eprintln('[eg2] WARN: stream_synchronize(dma) before cleanup failed: rc=${rc_sd}')
-					}
-				}
-			}
+			rt.invalidate_captured_before_free()
 			if rt.d_scratch != unsafe { nil } {
 				cuda.free_device(rt.d_scratch)
 			}
@@ -354,12 +335,12 @@ fn (e &EmbeddingGemma2Engine) encode_embeddings_gpu(texts []string, dimensions i
 
 	if (rt.h_stage == unsafe { nil } && rt.d_stage_fallback == unsafe { nil }) || rt.stage_cap < stage_bytes {
 		if rt.using_mapped && rt.h_stage != unsafe { nil } {
-			cuda.stream_synchronize(rt.streams.compute)
+			rt.invalidate_captured_before_free()
 			cuda.host_free_mapped(rt.h_stage)
 			rt.h_stage = unsafe { nil }
 			rt.d_stage_mapped = unsafe { nil }
 		} else if rt.d_stage_fallback != unsafe { nil } {
-			cuda.stream_synchronize(rt.streams.compute)
+			rt.invalidate_captured_before_free()
 			cuda.free_device(rt.d_stage_fallback)
 			rt.d_stage_fallback = unsafe { nil }
 		}

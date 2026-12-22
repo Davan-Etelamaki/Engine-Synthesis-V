@@ -142,6 +142,7 @@ pub fn (mut m Qwen4ExpModel) snapshot_ple_slot(slot int) {
 	if m.ple_state.stage_conv_state_dev[slot] == unsafe { nil } || m.ple_state.stage_conv_bytes[slot] < slot_bytes {
 		if m.ple_state.stage_conv_state_dev[slot] != unsafe { nil } {
 			cuda.stream_synchronize(m.streams.compute)
+			m.graph_runner.invalidate_captured()
 			cuda.free_device(m.ple_state.stage_conv_state_dev[slot])
 			m.ple_state.stage_conv_state_dev[slot] = unsafe { nil }
 			m.ple_state.stage_conv_bytes[slot] = 0

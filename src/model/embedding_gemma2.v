@@ -404,13 +404,36 @@ fn eg2_copy_f32_to_slab(sp &cuda.StreamPair, d_slab voidptr, h_slab_mapped voidp
 	return d_ptr
 }
 
+// EG2 does not capture CUDA graphs; synchronize owned streams before freeing device buffers.
+fn (mut rt Eg2GpuRuntime) invalidate_captured_before_free() {
+	if !rt.streams_init || !cuda.is_cuda_enabled() {
+		return
+	}
+	if rt.streams.compute != unsafe { nil } {
+		rc := cuda.stream_synchronize(rt.streams.compute)
+		if rc != 0 {
+			eprintln('[eg2] WARN: stream_synchronize(compute) before free failed: rc=${rc}')
+		}
+	}
+	if rt.streams.aux != unsafe { nil } {
+		rc := cuda.stream_synchronize(rt.streams.aux)
+		if rc != 0 {
+			eprintln('[eg2] WARN: stream_synchronize(aux) before free failed: rc=${rc}')
+		}
+	}
+	if rt.streams.dma != unsafe { nil } {
+		rc := cuda.stream_synchronize(rt.streams.dma)
+		if rc != 0 {
+			eprintln('[eg2] WARN: stream_synchronize(dma) before free failed: rc=${rc}')
+		}
+	}
+}
+
 // Release pre-uploaded GPU weight slab and cached GPU runtime buffers (if allocated).
 pub fn (mut e EmbeddingGemma2Engine) free_gpu() {
 	if e.gpu_rt != unsafe { nil } {
 		mut rt := unsafe { e.gpu_rt }
-		if rt.streams_init {
-			cuda.stream_synchronize(rt.streams.compute)
-		}
+		rt.invalidate_captured_before_free()
 		if rt.d_scratch != unsafe { nil } {
 			cuda.free_device(rt.d_scratch)
 			rt.d_scratch = unsafe { nil }

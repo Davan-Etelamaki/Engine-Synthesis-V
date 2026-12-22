@@ -864,12 +864,18 @@ pub fn (mut d DFlashDrafter) propose_block(candidate_tokens []u32, draft_probs [
 		candidate_tokens.len
 	}
 	toks := candidate_tokens[..max_len]
+	if draft_probs.len == 0 {
+		// Real per-step draft probabilities were not computed (e.g. argmax-only draft steps);
+		// return candidates capped only by block_size without invoking causal_confidence_trim.
+		return toks.clone(), []f32{}
+	}
 	probs := if draft_probs.len >= max_len { draft_probs[..max_len] } else { draft_probs }
 	sq := if sum_sq_probs.len >= max_len { sum_sq_probs[..max_len] } else { sum_sq_probs }
 	return d.trim_draft(toks, probs, sq)
 }
 
 pub fn (mut d DFlashDrafter) close() {
+	d.invalidate_captured_graphs_before_free()
 	d.free_runtime_buffers()
 	if cuda.is_cuda_enabled() {
 		for _, ptr in d.weight_ptrs {

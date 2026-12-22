@@ -4,6 +4,7 @@ import cuda
 import loader
 
 pub fn (mut m Qwen4ExpModel) close() {
+	m.graph_runner.invalidate_captured()
 	if mut p := m.ple {
 		p.close()
 	}
@@ -422,7 +423,9 @@ pub fn (mut m Qwen4ExpModel) close() {
 		m.vision_enc.close()
 	}
 	m.host_embed.free()
+	m.weight_arena.graph_runner = &m.graph_runner
 	m.weight_arena.free_all()
+	m.weight_arena.graph_runner = unsafe { nil }
 	m.graph_runner.destroy()
 	m.device_arena.free()
 	m.streams.destroy()
@@ -568,6 +571,7 @@ pub mut:
 	total_alloced u64
 	total_used    u64
 	alloc_count   int
+	graph_runner  &cuda.GraphBucketRunner = unsafe { nil }
 }
 
 pub fn new_chunked_weight_arena(chunk_bytes u64, dry_run bool) ChunkedWeightArena {
@@ -633,6 +637,9 @@ pub fn (wa &ChunkedWeightArena) utilization() f64 {
 }
 
 pub fn (mut wa ChunkedWeightArena) free_all() {
+	if wa.graph_runner != unsafe { nil } {
+		wa.graph_runner.invalidate_captured()
+	}
 	for i := 0; i < wa.chunks.len; i++ {
 		if wa.chunks[i].is_gpu && wa.chunks[i].base_ptr != unsafe { nil } {
 			cuda.free_device(wa.chunks[i].base_ptr)

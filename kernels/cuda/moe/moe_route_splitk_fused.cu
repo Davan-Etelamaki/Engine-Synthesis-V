@@ -8,7 +8,15 @@ using namespace es_internal_moe_route;
 
 namespace {
 
-__device__ alignas(16) float g_moe_router_partials[kRouterMaxFusedRows * kRouterSplitK * kRouterPartialStride];
+static float* moe_router_get_partials_stream(cudaStream_t stream) {
+    static std::mutex s_mu;
+    static es_internal::EsStreamBufSlot s_slots[es_internal::kEsMaxDevices][es_internal::kEsMaxStreams];
+    static es_internal::EsRetiredBuf* s_ret[es_internal::kEsMaxDevices] = {};
+    return es_internal::es_get_stream_buf_slot<float>(
+        s_slots, s_ret, s_mu, nullptr, 0u,
+        (size_t)kRouterMaxFusedRows * (size_t)kRouterSplitK * (size_t)kRouterPartialStride,
+        false, stream);
+}
 
 static unsigned int* moe_router_get_done_stream(cudaStream_t stream) {
     static std::mutex s_mu;
@@ -25,6 +33,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
     const half* __restrict__ hidden_f16,
     const half* __restrict__ gate_w_f16,
     const half* __restrict__ shared_gate_w_f16,
+    float* __restrict__ partials,
     int32_t rows,
     int32_t hidden_dim,
     int32_t num_experts,
@@ -170,7 +179,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
             }
         }
 
-        float* dst = g_moe_router_partials + sk * kRouterPartialStride + e;
+        float* dst = partials + sk * kRouterPartialStride + e;
         const int32_t dst_stride = split_k * kRouterPartialStride;
         #pragma unroll
         for (int r = 0; r < MAX_R; ++r, dst += dst_stride) {
@@ -200,6 +209,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32) void moe_router_gemv_splitk_v2_
 
 
 __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
+    const float* __restrict__ partials,
     int32_t* __restrict__ out_expert_ids,
     float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate,
@@ -226,7 +236,7 @@ __global__ __launch_bounds__(32) void moe_topk_select_warp_splitk_f32_kernel(
 
     int lane = (int)threadIdx.x;
 
-    const float* partials_row_base = g_moe_router_partials + (int64_t)(r * split_k) * kRouterPartialStride;
+    const float* partials_row_base = partials + (int64_t)(r * split_k) * kRouterPartialStride;
     int32_t* ids_out = out_expert_ids + (int64_t)r * out_stride;
     float* wts_out = out_weights + (int64_t)r * out_stride;
 
@@ -482,6 +492,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
     float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate,
     unsigned int* __restrict__ done_counter,
+    float* __restrict__ partials,
     int32_t rows,
     int32_t hidden_dim,
     int32_t num_experts,
@@ -619,7 +630,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
             }
         }
 
-        float* dst = g_moe_router_partials + e;
+        float* dst = partials + e;
         #pragma unroll
         for (int r = 0; r < MAX_R; ++r, dst += kRouterPartialStride) {
             if (r < rows) {
@@ -669,7 +680,7 @@ __global__ __launch_bounds__(WARPS_PER_CTA * 32, 1) void moe_router_gemv_topk_fu
     int32_t* top_i = sh_top_i[warp];
 
     for (int r = warp; r < rows; r += WARPS_PER_CTA) {
-        const float* partials_row_base = g_moe_router_partials + (int64_t)r * kRouterPartialStride;
+        const float* partials_row_base = partials + (int64_t)r * kRouterPartialStride;
         int32_t* ids_out = out_expert_ids + (int64_t)r * out_stride;
         float* wts_out = out_weights + (int64_t)r * out_stride;
 
@@ -905,6 +916,8 @@ es_status_t launch_moe_route_splitk_or_fused(
     float conf_prune_thresh, int32_t lda_enabled, cudaStream_t cu_stream)
 {
     int32_t total_warps = num_experts + hs;
+    float* d_partials = moe_router_get_partials_stream(cu_stream);
+    if (!d_partials) return ES_ERR_CUDA;
     if (rows < 4) {
         unsigned int* d_done = moe_router_get_done_stream(cu_stream);
         if (!d_done) return ES_ERR_CUDA;
@@ -912,7 +925,7 @@ es_status_t launch_moe_route_splitk_or_fused(
         auto launch_fused = [&](auto kfn) {
             return es_internal::launch_kernel_pdl(kfn, grid, dim3(64u, 1u, 1u), 0, cu_stream,
                 (const half*)hidden_f16, (const half*)gate_w_f16, sg_w,
-                out_expert_ids, out_weights, out_shared_gate, d_done,
+                out_expert_ids, out_weights, out_shared_gate, d_done, d_partials,
                 rows, hidden_dim, num_experts, top_k, out_stride,
                 append_shared, hs, norm_topk_prob, conf_prune_thresh, lda_enabled);
         };
@@ -924,7 +937,7 @@ es_status_t launch_moe_route_splitk_or_fused(
     dim3 gemv_grid((unsigned int)((total_warps + 1) / 2), (unsigned int)split_k, 1u);
     auto launch_splitk = [&](auto kfn) {
         return es_internal::launch_kernel_pdl(kfn, gemv_grid, dim3(64u, 1u, 1u), 0, cu_stream,
-            (const half*)hidden_f16, (const half*)gate_w_f16, sg_w,
+            (const half*)hidden_f16, (const half*)gate_w_f16, sg_w, d_partials,
             rows, hidden_dim, num_experts, hs, split_k);
     };
     cudaError_t err = (rows <= 4) ? launch_splitk(moe_router_gemv_splitk_v2_kernel<4, 2>)
@@ -933,7 +946,7 @@ es_status_t launch_moe_route_splitk_or_fused(
     if (err != cudaSuccess) return ES_ERR_CUDA;
     err = es_internal::launch_kernel_pdl(
         moe_topk_select_warp_splitk_f32_kernel, dim3((unsigned int)rows, 1u, 1u), dim3(32u, 1u, 1u), 0, cu_stream,
-        out_expert_ids, out_weights, out_shared_gate,
+        (const float*)d_partials, out_expert_ids, out_weights, out_shared_gate,
         rows, num_experts, top_k, out_stride,
         append_shared, hs, norm_topk_prob, conf_prune_thresh, lda_enabled, split_k);
     return err == cudaSuccess ? ES_OK : ES_ERR_CUDA;

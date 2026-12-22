@@ -321,6 +321,7 @@ pub fn load_lora_stack(spec_str string, abl_proj_path string, dry_run bool) !Lor
 				rc_a := cuda.memcpy_sync(a_dev, a_f16.data, u64(a_f16.len), cuda.cuda_memcpy_host_to_device)
 				rc_b := cuda.memcpy_sync(b_dev, b_f16.data, u64(b_f16.len), cuda.cuda_memcpy_host_to_device)
 				if rc_a != 0 || rc_b != 0 {
+					stack.invalidate_captured_before_free()
 					cuda.free_device(a_dev)
 					cuda.free_device(b_dev)
 					stack.close()
@@ -400,6 +401,7 @@ pub fn load_lora_stack(spec_str string, abl_proj_path string, dry_run bool) !Lor
 			}
 			rc_v := cuda.memcpy_sync(vec_dev, v_f16.data, u64(v_f16.len), cuda.cuda_memcpy_host_to_device)
 			if rc_v != 0 {
+				stack.invalidate_captured_before_free()
 				cuda.free_device(vec_dev)
 				stack.close()
 				return error('load_lora_stack: abl_proj H2D upload failed (rc=${rc_v})')
@@ -442,23 +444,32 @@ pub fn (ls &LoraStack) apply_module(module_key string, y_f16 voidptr, x_f16 void
 	return 0
 }
 
+// LoraStack does not own CUDA graphs; ensure no in-flight kernel references
+// adapter or sidecar device buffers before freeing them.
+fn (ls &LoraStack) invalidate_captured_before_free() {
+	if !cuda.is_cuda_enabled() {
+		return
+	}
+	mut has_dev := ls.abl_proj.vec_dev != unsafe { nil }
+	if !has_dev {
+		for ad in ls.adapters {
+			if ad.a_dev != unsafe { nil } || ad.b_dev != unsafe { nil } {
+				has_dev = true
+				break
+			}
+		}
+	}
+	if has_dev {
+		rc_sync := cuda.device_synchronize()
+		if rc_sync != 0 {
+			eprintln('[lora] WARN: device_synchronize before free failed: rc=${rc_sync}')
+		}
+	}
+}
+
 pub fn (mut ls LoraStack) close() {
+	ls.invalidate_captured_before_free()
 	if cuda.is_cuda_enabled() {
-		mut has_dev := ls.abl_proj.vec_dev != unsafe { nil }
-		if !has_dev {
-			for ad in ls.adapters {
-				if ad.a_dev != unsafe { nil } || ad.b_dev != unsafe { nil } {
-					has_dev = true
-					break
-				}
-			}
-		}
-		if has_dev {
-			rc_sync := cuda.device_synchronize()
-			if rc_sync != 0 {
-				eprintln('[lora] WARN: device_synchronize before free failed: rc=${rc_sync}')
-			}
-		}
 		for ad in ls.adapters {
 			if ad.a_dev != unsafe { nil } {
 				cuda.free_device(ad.a_dev)

@@ -1159,6 +1159,8 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 			lcd_bytes := ((lcd_ref_bytes + 3) & ~u64(3)) + 4
 			if m.loopcd_ref_hidden == unsafe { nil } || m.loopcd_ref_cap < lcd_bytes {
 				if m.loopcd_ref_hidden != unsafe { nil } {
+					cuda.stream_synchronize(m.streams.compute)
+					m.graph_runner.invalidate_captured()
 					cuda.free_device(m.loopcd_ref_hidden)
 					m.loopcd_ref_hidden = unsafe { nil }
 					m.loopcd_ref_cap = 0
@@ -1220,6 +1222,8 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 					ple_bytes := u64(pre_rows) * u64(ple_dim) * 2
 					if m.ple_state.emb_f16_dev == unsafe { nil } || m.ple_state.emb_f16_cap < ple_bytes {
 						if m.ple_state.emb_f16_dev != unsafe { nil } {
+							cuda.stream_synchronize(m.streams.compute)
+							m.graph_runner.invalidate_captured()
 							cuda.free_device(m.ple_state.emb_f16_dev)
 							m.ple_state.emb_f16_dev = unsafe { nil }
 							m.ple_state.emb_f16_cap = 0
@@ -1231,6 +1235,8 @@ pub fn (mut m Qwen4ExpModel) init_device_arenas(dry_run bool) ! {
 					}
 					if ple.raw_bf16 && (m.ple_state.emb_bf16_dev == unsafe { nil } || m.ple_state.emb_bf16_cap < ple_bytes) {
 						if m.ple_state.emb_bf16_dev != unsafe { nil } {
+							cuda.stream_synchronize(m.streams.compute)
+							m.graph_runner.invalidate_captured()
 							cuda.free_device(m.ple_state.emb_bf16_dev)
 							m.ple_state.emb_bf16_dev = unsafe { nil }
 							m.ple_state.emb_bf16_cap = 0

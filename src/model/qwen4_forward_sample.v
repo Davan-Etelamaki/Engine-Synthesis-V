@@ -163,6 +163,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 						if m.logit_bias_cap < lb_valid_mc {
 							if m.logit_bias_ids_pinned != unsafe { nil } {
 								cuda.stream_synchronize(m.streams.compute)
+								m.graph_runner.invalidate_captured()
 								cuda.free_host_pinned(m.logit_bias_ids_pinned)
 								cuda.free_host_pinned(m.logit_bias_deltas_pinned)
 								cuda.free_device(voidptr(m.logit_bias_d_ids))
@@ -224,6 +225,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 					if m.d_lev_draft == unsafe { nil } || m.lev_draft_cap < max_lev {
 						if m.d_lev_draft != unsafe { nil } {
 							cuda.stream_synchronize(m.streams.compute)
+							m.graph_runner.invalidate_captured()
 							cuda.free_device(voidptr(m.d_lev_draft))
 							m.d_lev_draft = unsafe { nil }
 							m.lev_draft_cap = 0
@@ -273,6 +275,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 								if m.d_bitmask == unsafe { nil } || m.d_bitmask_cap < bm_bytes {
 									if m.d_bitmask != unsafe { nil } {
 										cuda.stream_synchronize(m.streams.compute)
+										m.graph_runner.invalidate_captured()
 										cuda.free_device(voidptr(m.d_bitmask))
 										m.d_bitmask = unsafe { nil }
 										m.d_bitmask_cap = 0
@@ -393,6 +396,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 									if m.d_bitmask == unsafe { nil } || m.d_bitmask_cap < bm_bytes {
 										if m.d_bitmask != unsafe { nil } {
 											cuda.stream_synchronize(m.streams.compute)
+											m.graph_runner.invalidate_captured()
 											cuda.free_device(voidptr(m.d_bitmask))
 											m.d_bitmask = unsafe { nil }
 											m.d_bitmask_cap = 0
@@ -470,6 +474,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 								if m.d_bitmask == unsafe { nil } || m.d_bitmask_cap < bm_bytes {
 									if m.d_bitmask != unsafe { nil } {
 										cuda.stream_synchronize(m.streams.compute)
+										m.graph_runner.invalidate_captured()
 										cuda.free_device(voidptr(m.d_bitmask))
 										m.d_bitmask = unsafe { nil }
 										m.d_bitmask_cap = 0
@@ -535,6 +540,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 						if m.d_bitmask == unsafe { nil } || m.d_bitmask_cap < bm_bytes {
 							if m.d_bitmask != unsafe { nil } {
 								cuda.stream_synchronize(m.streams.compute)
+								m.graph_runner.invalidate_captured()
 								cuda.free_device(voidptr(m.d_bitmask))
 								m.d_bitmask = unsafe { nil }
 								m.d_bitmask_cap = 0
@@ -560,6 +566,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 						if m.logit_bias_cap < valid_n {
 							if m.logit_bias_ids_pinned != unsafe { nil } {
 								cuda.stream_synchronize(m.streams.compute)
+								m.graph_runner.invalidate_captured()
 								cuda.free_host_pinned(m.logit_bias_ids_pinned)
 								cuda.free_host_pinned(m.logit_bias_deltas_pinned)
 								cuda.free_device(voidptr(m.logit_bias_d_ids))
@@ -681,6 +688,7 @@ fn (mut m Qwen4ExpModel) run_lm_head_and_sample(batch ForwardBatch, bsz int, row
 							if m.d_lev_draft == unsafe { nil } || m.lev_draft_cap < need_lev_buf {
 								if m.d_lev_draft != unsafe { nil } {
 									cuda.stream_synchronize(m.streams.compute)
+									m.graph_runner.invalidate_captured()
 									cuda.free_device(voidptr(m.d_lev_draft))
 									m.d_lev_draft = unsafe { nil }
 									m.lev_draft_cap = 0
