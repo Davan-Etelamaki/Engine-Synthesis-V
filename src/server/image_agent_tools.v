@@ -1113,6 +1113,10 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 			req_h = int(hv)
 		}
 	}
+	req_loras := parse_agent_diffusion_loras(args_map) or {
+		detail := sanitize_agent_error_detail(err.msg(), 'invalid_loras')
+		return ImageAgentToolOutcome{ ok: false, error_code: 'invalid_loras', result_json: '{"ok":false,"error_code":"invalid_loras","reason":${jstr(detail)}}', summary: 'Invalid loras argument' }
+	}
 	requested_model := if v := args_map['model'] { v.str().trim_space() } else { '' }
 	mut st := unsafe { global_image_state }
 	st.mu.@lock()
@@ -1179,6 +1183,7 @@ fn exec_agent_diffusion_edit(mut s ImageAgentSession, args_map map[string]json2.
 		scheduler:       defs.scheduler
 		seed:            seed
 		output_format:   .png
+		loras:           req_loras
 	}
 	timeout_ms := get_image_gen_timeout_ms()
 	begin_image_gen_watchdog(timeout_ms)

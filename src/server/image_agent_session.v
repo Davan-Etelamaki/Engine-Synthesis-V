@@ -458,7 +458,7 @@ fn build_agent_system_prompt(s &ImageAgentSession) string {
 
 const image_agent_max_kept_vision_frames = 2
 const image_agent_grounding_every_edits = 3
-const image_agent_grounding_every_turns = 5
+const image_agent_grounding_every_turns = 8
 
 fn resolve_agent_grounding_thresholds(s &ImageAgentSession) (int, int) {
 	edits_thr := if s.grounding_every_edits > 0 {
@@ -475,6 +475,9 @@ fn resolve_agent_grounding_thresholds(s &ImageAgentSession) (int, int) {
 }
 
 fn agent_grounding_required(s &ImageAgentSession) bool {
+	if s.edits_since_inspect <= 0 {
+		return false
+	}
 	edits_thr, turns_thr := resolve_agent_grounding_thresholds(s)
 	return s.edits_since_inspect >= edits_thr || s.turns_since_inspect >= turns_thr
 }
@@ -1339,7 +1342,9 @@ fn (mut h Handler) stream_image_agent_edit_map(m map[string]json2.Any, req_id st
 		}
 		if !turn_called_inspect {
 			sess.mu.@lock()
-			sess.turns_since_inspect++
+			if sess.edits_since_inspect > 0 {
+				sess.turns_since_inspect++
+			}
 			sess.mu.unlock()
 		}
 		if batch_visuals.len > 0 {

@@ -48,7 +48,7 @@ fn builtin_image_agent_skills() []ImageAgentSkill {
 			id:      'background_swap'
 			title:   'Background Swap'
 			summary: 'Protect the foreground subject, invert the selection mask, and match lighting on the new background.'
-			body:    '1. Select the foreground subject via run_selection_mask (sel.subject or precise sel.poly/sel.wand).\n2. Invert the selection with sel.modify(mode="invert") and apply a light feather (2-6 px) for clean edge integration.\n3. Run run_diffusion_edit describing the new background, depth of field, and lighting direction consistent with the subject.\n4. Use analyze_image_region on subject vs background borders to verify color temperature and luma match.\n5. Adjust tone slightly with run_deterministic_ops if edges appear pasted or over-contrasted.'
+			body:    '1. Select the foreground subject via run_selection_mask (sel.subject or precise sel.shape/sel.wand).\n2. Invert the selection with sel.modify(mode="invert") and apply a light feather (2-6 px) for clean edge integration.\n3. Run run_diffusion_edit describing the new background, depth of field, and lighting direction consistent with the subject.\n4. Use analyze_image_region on subject vs background borders to verify color temperature and luma match.\n5. Adjust tone slightly with run_deterministic_ops if edges appear pasted or over-contrasted.'
 			tags:    ['background', 'mask', 'invert', 'composite']
 			source:  'base'
 		},

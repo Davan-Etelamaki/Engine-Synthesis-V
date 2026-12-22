@@ -144,6 +144,7 @@ mut:
 	strength     f32
 	width        int
 	height       int
+	loras        []diffusion.LoraUnit
 }
 
 fn all_tools_decode_obj(raw string) map[string]json2.Any {
@@ -476,6 +477,7 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 		if plan.stages.len > 0 {
 			cap.width = plan.stages[0].width
 			cap.height = plan.stages[0].height
+			cap.loras = plan.stages[0].loras.clone()
 		}
 		return diffusion.encode_image(expected_mock_rgba, 64, 64, 4, .png, 90, 0)
 	}
@@ -585,11 +587,27 @@ fn test_run_preprocessor_preview_diffusion_edit_and_upscale_detail() {
 		64)
 	dim_sess.active_model = 'mock-qwen-turbo-exl3-5bit'
 	diff_dim := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
-		'{"prompt":"upscale to native","width":1024,"height":1024,"seed":8}', epoch,
-		'req-diff-dim', mut nil_ctx)
+		'{"prompt":"upscale to native","width":1024,"height":1024,"seed":8,"loras":[{"name":"style_boost","weight":0.75,"text_weight":0.5,"start_step":0.1,"end_step":0.9}]}',
+		epoch, 'req-diff-dim', mut nil_ctx)
 	assert diff_dim.ok
 	assert cap.calls == 2
 	assert cap.width == 1024 && cap.height == 1024, 'expected forwarded dims 1024x1024, got ${cap.width}x${cap.height}'
+	assert cap.loras.len == 1, 'expected 1 forwarded lora on plan.stages[0].loras, got ${cap.loras.len}'
+	assert cap.loras[0].name == 'style_boost'
+	assert cap.loras[0].weight > 0.74 && cap.loras[0].weight < 0.76
+	assert cap.loras[0].text_weight > 0.49 && cap.loras[0].text_weight < 0.51
+	assert cap.loras[0].start_step > 0.09 && cap.loras[0].start_step < 0.11
+	assert cap.loras[0].end_step > 0.89 && cap.loras[0].end_step < 0.91
+
+	diff_bad_lora := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
+		'{"prompt":"bad lora","loras":"not-an-array"}', epoch, 'req-diff-bad-lora', mut
+		nil_ctx)
+	assert !diff_bad_lora.ok && diff_bad_lora.error_code == 'invalid_loras'
+
+	diff_oob_lora := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
+		'{"prompt":"bad lora weight","loras":[{"name":"style_boost","weight":3.0}]}',
+		epoch, 'req-diff-oob-lora', mut nil_ctx)
+	assert !diff_oob_lora.ok && diff_oob_lora.error_code == 'invalid_loras'
 
 	diff_bad_w := execute_agent_tool_call_with_ctx(mut dim_sess, 'run_diffusion_edit',
 		'{"prompt":"bad width","width":-1}', epoch, 'req-diff-bad-w', mut nil_ctx)

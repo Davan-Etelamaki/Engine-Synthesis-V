@@ -982,9 +982,11 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 	assert (be_map['next_action'] or { json2.Any('') }).str() == 'inspect_result'
 	assert (be_map['edits_since_inspect'] or { json2.Any(0) }).int() == 3
 
-	// Hit turns_since_inspect == 5 -> run_diffusion_edit soft-blocks with grounding_required.
+	// 0 edits never triggers grounding_required at turns threshold (8); 1 edit does.
 	s.edits_since_inspect = 0
 	s.turns_since_inspect = image_agent_grounding_every_turns
+	assert !agent_grounding_required(&s)
+	s.edits_since_inspect = 1
 	assert agent_grounding_required(&s)
 	b_turns := execute_agent_tool_call(mut s, 'run_diffusion_edit', '{"prompt":"warm sunset"}',
 		get_image_interrupt_epoch())
@@ -992,7 +994,7 @@ fn test_agent_grounding_checkpoint_soft_blocks_and_resets_with_dual_thumbs() {
 	assert b_turns.error_code == 'grounding_required'
 	bt_map := decode_json_object(b_turns.result_json) or { panic(err) }
 	assert (bt_map['error_code'] or { json2.Any('') }).str() == 'grounding_required'
-	assert (bt_map['turns_since_inspect'] or { json2.Any(0) }).int() == 5
+	assert (bt_map['turns_since_inspect'] or { json2.Any(0) }).int() == 8
 
 	// Stage a distinct layer (S1) and call inspect_result: resets both counters and attaches
 	// both the original reference thumbnail and the current output thumbnail.

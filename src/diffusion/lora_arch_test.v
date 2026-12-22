@@ -162,6 +162,86 @@ fn test_classify_lora_arch_header_ignores_mislabeled_metadata() {
 	])
 	assert classify_lora_arch(sd15_p) == 'sd15'
 
+	// SD1.5 LoRA containing BOTH up_blocks_2 and up_blocks_3 must classify as sd15 (not sdxl).
+	sd15_both_blocks := os.join_path(dir, 'sd15_both_blocks.safetensors')
+	write_arch_test_safetensors(sd15_both_blocks, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'lora_unet_up_blocks_2_attentions_0_transformer_blocks_0_attn1_to_q.lora_down.weight'
+			dtype: 'BF16'
+			shape: [i64(8), i64(640)]
+		},
+		ArchTestTensorSpec{
+			name:  'lora_unet_up_blocks_3_attentions_0_transformer_blocks_0_attn1_to_q.lora_down.weight'
+			dtype: 'BF16'
+			shape: [i64(8), i64(320)]
+		},
+	])
+	assert classify_lora_arch(sd15_both_blocks) == 'sd15'
+
+	// SD1.5 LoRA with lora_te_ dim 768 and up_blocks_2 (no up_blocks_3) must classify as sd15.
+	sd15_te_up2 := os.join_path(dir, 'sd15_te_up2.safetensors')
+	write_arch_test_safetensors(sd15_te_up2, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'lora_te_text_model_encoder_layers_0_self_attn_q_proj.lora_down.weight'
+			dtype: 'BF16'
+			shape: [i64(8), i64(768)]
+		},
+		ArchTestTensorSpec{
+			name:  'lora_unet_up_blocks_2_attentions_0_transformer_blocks_0_attn1_to_q.lora_down.weight'
+			dtype: 'BF16'
+			shape: [i64(8), i64(640)]
+		},
+	])
+	assert classify_lora_arch(sd15_te_up2) == 'sd15'
+
+	// SDXL LoRA with up_blocks_2 and attn2 dim 2048 (no up_blocks_3) must classify as sdxl.
+	sdxl_up2_2048 := os.join_path(dir, 'sdxl_up2_2048.safetensors')
+	write_arch_test_safetensors(sdxl_up2_2048, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'lora_unet_up_blocks_2_attentions_0_transformer_blocks_0_attn2_to_k.lora_down.weight'
+			dtype: 'BF16'
+			shape: [i64(8), i64(2048)]
+		},
+		ArchTestTensorSpec{
+			name:  'lora_unet_up_blocks_2_attentions_0_transformer_blocks_0_attn2_to_k.lora_up.weight'
+			dtype: 'BF16'
+			shape: [i64(640), i64(8)]
+		},
+	])
+	assert classify_lora_arch(sdxl_up2_2048) == 'sdxl'
+
+	// Flux2 Klein 9B LoRA with diffusion_model + img_in/txt_in + dim 4096 classifies as flux3_klein.
+	klein_9b := os.join_path(dir, 'klein_9b.safetensors')
+	write_arch_test_safetensors(klein_9b, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight'
+			dtype: 'BF16'
+			shape: [i64(16), i64(4096)]
+		},
+		ArchTestTensorSpec{
+			name:  'diffusion_model.img_in.lora_B.weight'
+			dtype: 'BF16'
+			shape: [i64(4096), i64(16)]
+		},
+	])
+	assert classify_lora_arch(klein_9b) == 'flux3_klein'
+
+	// Flux.1 LoRA with diffusion_model + img_in + dim 3072 stays flux1.
+	flux1_dm := os.join_path(dir, 'flux1_dm.safetensors')
+	write_arch_test_safetensors(flux1_dm, map[string]string{}, [
+		ArchTestTensorSpec{
+			name:  'diffusion_model.double_blocks.0.img_attn.qkv.lora_A.weight'
+			dtype: 'BF16'
+			shape: [i64(16), i64(3072)]
+		},
+		ArchTestTensorSpec{
+			name:  'diffusion_model.img_in.lora_B.weight'
+			dtype: 'BF16'
+			shape: [i64(3072), i64(16)]
+		},
+	])
+	assert classify_lora_arch(flux1_dm) == 'flux1'
+
 	// Unknown keys and missing path.
 	unk_p := os.join_path(dir, 'unknown.safetensors')
 	write_arch_test_safetensors(unk_p, map[string]string{}, [

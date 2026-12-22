@@ -21,9 +21,11 @@ fn classify_lora_arch_from_header(hdr &SafetensorsHeader) string {
 	mut has_flux_blocks := false
 	mut has_flux1_marker := false
 	mut has_klein_marker := false
+	mut has_img_or_txt_in := false
 	mut has_qwen_marker := false
-	mut has_sdxl_marker := false
-	mut has_sd15_up3 := false
+	mut has_sdxl_te2 := false
+	mut has_unet_block2 := false
+	mut has_sd15_block3 := false
 	mut has_lora_te := false
 	mut has_te_768 := false
 	mut has_attn2_2048 := false
@@ -52,16 +54,23 @@ fn classify_lora_arch_from_header(hdr &SafetensorsHeader) string {
 		if lk.contains('flux2_klein') || lk.contains('flux3_klein') || lk.contains('klein') {
 			has_klein_marker = true
 		}
+		if lk.contains('img_in') || lk.contains('txt_in') {
+			has_img_or_txt_in = true
+		}
 		if lk.contains('img_mlp') || lk.contains('txt_mlp') || lk.contains('img_mod')
 			|| lk.contains('txt_mod') {
 			has_qwen_marker = true
 		}
-		if lk.contains('lora_te2_') || lk.contains('down_blocks_2') || lk.contains('down_blocks.2')
-			|| lk.contains('up_blocks_2') || lk.contains('up_blocks.2') {
-			has_sdxl_marker = true
+		if lk.contains('lora_te2_') {
+			has_sdxl_te2 = true
 		}
-		if lk.contains('up_blocks_3') || lk.contains('up_blocks.3') {
-			has_sd15_up3 = true
+		if lk.contains('down_blocks_2') || lk.contains('down_blocks.2')
+			|| lk.contains('up_blocks_2') || lk.contains('up_blocks.2') {
+			has_unet_block2 = true
+		}
+		if lk.contains('up_blocks_3') || lk.contains('up_blocks.3')
+			|| lk.contains('down_blocks_3') || lk.contains('down_blocks.3') {
+			has_sd15_block3 = true
 		}
 		if lk.contains('lora_te_') && !lk.contains('lora_te1_') && !lk.contains('lora_te2_') {
 			has_lora_te = true
@@ -85,10 +94,8 @@ fn classify_lora_arch_from_header(hdr &SafetensorsHeader) string {
 		}
 	}
 
-	if has_diff_model_prefix && has_klein_marker {
-		return 'flux3_klein'
-	}
-	if has_klein_marker {
+	if has_klein_marker
+		|| (has_diff_model_prefix && (has_dim_4096 || (has_img_or_txt_in && !has_dim_3072))) {
 		return 'flux3_klein'
 	}
 	if (has_transformer_prefix && has_single_tf_blocks && has_dim_3072)
@@ -98,11 +105,14 @@ fn classify_lora_arch_from_header(hdr &SafetensorsHeader) string {
 	if (has_transformer_prefix && (has_qwen_marker || has_dim_4096)) || has_qwen_marker {
 		return 'qwen_image_21'
 	}
-	if has_sdxl_marker || has_attn2_2048 {
+	if has_sdxl_te2 || has_attn2_2048 {
 		return 'sdxl'
 	}
-	if has_sd15_up3 || (has_lora_te && has_te_768) || (has_attn2_768 && !has_sdxl_marker) {
+	if has_sd15_block3 || (has_lora_te && has_te_768) || has_attn2_768 {
 		return 'sd15'
+	}
+	if has_unet_block2 {
+		return 'sdxl'
 	}
 	return 'unknown'
 }
