@@ -551,7 +551,28 @@ fn build_loop_hardstop_anthropic_resp(req_id string, model_name string, dec cogn
 	return resp
 }
 
+fn sanitize_allowlisted_log_code(raw string) string {
+	trimmed := raw.trim_space()
+	if trimmed.len == 0 {
+		return 'unknown'
+	}
+	limit := if trimmed.len > 64 { 64 } else { trimmed.len }
+	mut out := []u8{cap: limit}
+	for i := 0; i < limit; i++ {
+		c := trimmed[i]
+		is_ok := (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`)
+			|| c == `_` || c == `-` || c == `.`
+		if is_ok {
+			out << c
+		} else {
+			return 'unknown'
+		}
+	}
+	return out.bytestr()
+}
+
 // Appends a bounded single-line JSONL stream-failure record to `path` (no-op if `path == ''`).
+// Never writes raw model-output previews to disk; records only structured length and allowlisted codes.
 pub fn log_stream_failure(path string, kind string, model string, elapsed_s f64, chunk_count int, last_event_type string, last_chunk_preview string) {
 	p := path.trim_space()
 	if p.len == 0 {
@@ -559,12 +580,10 @@ pub fn log_stream_failure(path string, kind string, model string, elapsed_s f64,
 	}
 	ts_ms := time.now().unix_milli()
 	el := if math.is_nan(elapsed_s) || math.is_inf(elapsed_s, 0) { 0.0 } else { elapsed_s }
-	preview := if last_chunk_preview.len > 256 {
-		last_chunk_preview[..utf8_floor_boundary(last_chunk_preview, 256)]
-	} else {
-		last_chunk_preview
-	}
-	line := '{"ts_ms":${ts_ms},"event":"stream_failure","kind":${jstr(kind)},"model":${jstr(model)},"elapsed_s":${el:.3f},"chunk_count":${chunk_count},"last_event_type":${jstr(last_event_type)},"last_chunk_preview":${jstr(preview)}}'
+	safe_kind := sanitize_allowlisted_log_code(kind)
+	safe_event_type := sanitize_allowlisted_log_code(last_event_type)
+	chunk_len := last_chunk_preview.len
+	line := '{"ts_ms":${ts_ms},"event":"stream_failure","kind":${jstr(safe_kind)},"model":${jstr(model)},"elapsed_s":${el:.3f},"chunk_count":${chunk_count},"last_event_type":${jstr(safe_event_type)},"last_chunk_len":${chunk_len}}'
 	mut f := os.open_append(p) or {
 		eprintln('[structured_log] warning: failed to open stream failure log ${p}: ${err}')
 		return

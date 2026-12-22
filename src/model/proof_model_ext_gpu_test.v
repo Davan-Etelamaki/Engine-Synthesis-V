@@ -500,7 +500,7 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 		return
 	}
 
-	// ---- qwen4_mtp.v (all 6): record_slot_supp_tokens, commit_mtp_kv, reset_mtp_kv, prefill_mtp_kv, resync_mtp_kv, forward_mtp_draft ----
+	// ---- qwen4_mtp.v (all 5): record_slot_supp_tokens, reset_mtp_kv, prefill_mtp_kv, resync_mtp_kv, forward_mtp_draft ----
 	// forward_mtp_draft boundary (num_drafts<=0), dry_run trace, inactive error, and real GPU tiny step (< 2 MiB VRAM)
 	empty_mtp := m.forward_mtp_draft(unsafe { nil }, [u32(1)], 0, true, 0, 0) or {
 		assert false, 'forward_mtp_draft(0) failed: ${err}'
@@ -592,13 +592,11 @@ fn test_qwen4_mtp_and_slot_state_gpu() {
 	}
 	assert m.mtp_kv_len(0) == 3
 	m.set_mtp_last_draft_steps(0, 4)
-	m.commit_mtp_kv(2) // advances by 1+2 = 3 -> 6
-	assert m.mtp_kv_len(0) == 6
-	assert m.mtp_last_draft_steps(0) == 0
-	m.resync_mtp_kv(0, 1, [u32(7), 8], 6, [i32(0)], true) or {
+	m.resync_mtp_kv(0, 1, [u32(7), 8], 3, [i32(0)], true) or {
 		assert false, 'resync_mtp_kv(dry) failed: ${err}'
 	}
-	assert m.mtp_kv_len(0) == 8
+	assert m.mtp_kv_len(0) == 5
+	assert m.mtp_last_draft_steps(0) == 0
 	m.reset_mtp_kv(0)
 	assert m.mtp_kv_len(0) == 0
 

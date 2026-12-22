@@ -120,13 +120,15 @@ fn test_layers_vector_shapes_and_css_colors() {
 }
 
 fn test_layers_svg_sanitizer_xss_ssrf_xxe_and_plan_roundtrip() {
-	good_svg := '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient><clipPath id="c1"><circle cx="50" cy="50" r="40"/></clipPath></defs><path d="M10 10 L90 90" stroke="#ff0000" fill="url(#g1)" clip-path="url(\'#c1\')"/><use href="#c1"/></svg>'
+	good_svg := '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="g1"><stop offset="0%" stop-color="#fff"/></linearGradient><clipPath id="c1"><circle cx="50" cy="50" r="40"/></clipPath></defs><path d="M10 10 L90 90" stroke="#ff0000" fill="url(#g1)" clip-path="url(\'#c1\')"/></svg>'
 	san_ok := sanitize_prompt_assist_svg(good_svg) or { panic(err) }
 	assert san_ok == good_svg
 	std_svg := '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="20" fill="#ff0000"/></svg>'
 	assert (sanitize_prompt_assist_svg(std_svg) or { panic(err) }) == std_svg
 
 	bad_svgs := [
+		'<svg><a href="#x">x</a></svg>',
+		'<svg><use href="#c1"/></svg>',
 		'<svg><script>alert(1)</script></svg>',
 		'<svg><foreignObject><div>x</div></foreignObject></svg>',
 		'<svg><iframe src="x"></iframe></svg>',

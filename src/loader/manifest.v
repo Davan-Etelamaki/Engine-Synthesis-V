@@ -357,15 +357,13 @@ pub fn (m &ModelManifest) resolve_quant_tensor_meta(base_name string) ?QuantTens
 				}
 			}
 		}
-		fmt := match w.meta.dtype {
-			'F16' { QuantFormat.fp16 }
-			'BF16' { QuantFormat.bf16 }
-			'F8_E4M3' { QuantFormat.fp8_e4m3 }
-			'F32', 'I32', 'I64', 'U8', 'U16', 'U32', 'I8', 'I16', 'BOOL' { QuantFormat.fp16 }
-			else {
-				eprintln('[loader] ERROR: unknown tensor dtype "${w.meta.dtype}" for ${base_name}.weight')
-				return none
-			}
+		fmt := resolve_raw_quant_format(w.meta.dtype, '${base_name}.weight') or { return none }
+		bpw := if fmt == .fp32 {
+			32
+		} else if fmt == .fp8_e4m3 {
+			8
+		} else {
+			16
 		}
 		sc_opt := m.find_tensor('${base_name}.weight_scale_inv')
 		mut bs_r := 0
@@ -391,29 +389,46 @@ pub fn (m &ModelManifest) resolve_quant_tensor_meta(base_name string) ?QuantTens
 			fmt:              fmt
 			weight:           w
 			scales:           sc_opt
+			bits_per_weight:  bpw
 			block_scale_rows: bs_r
 			block_scale_cols: bs_c
 		}
 	}
 	// 4. Direct raw tensor name (e.g. linear_attn.A_log, linear_attn.dt_bias)
 	if w := m.find_tensor(base_name) {
-		fmt := match w.meta.dtype {
-			'F16' { QuantFormat.fp16 }
-			'BF16' { QuantFormat.bf16 }
-			'F8_E4M3' { QuantFormat.fp8_e4m3 }
-			'F32', 'I32', 'I64', 'U8', 'U16', 'U32', 'I8', 'I16', 'BOOL' { QuantFormat.fp16 }
-			else {
-				eprintln('[loader] ERROR: unknown tensor dtype "${w.meta.dtype}" for ${base_name}')
-				return none
-			}
+		fmt := resolve_raw_quant_format(w.meta.dtype, base_name) or { return none }
+		bpw := if fmt == .fp32 {
+			32
+		} else if fmt == .fp8_e4m3 {
+			8
+		} else {
+			16
 		}
 		return QuantTensorDesc{
-			base_name: base_name
-			fmt:       fmt
-			weight:    w
+			base_name:       base_name
+			fmt:             fmt
+			weight:          w
+			bits_per_weight: bpw
 		}
 	}
 	return none
+}
+
+fn resolve_raw_quant_format(dtype string, label string) ?QuantFormat {
+	return match dtype {
+		'F16' { QuantFormat.fp16 }
+		'BF16' { QuantFormat.bf16 }
+		'F8_E4M3' { QuantFormat.fp8_e4m3 }
+		'F32' { QuantFormat.fp32 }
+		'I32', 'I64', 'U8', 'U16', 'U32', 'I8', 'I16', 'BOOL' {
+			eprintln('[loader] ERROR: unsupported tensor dtype "${dtype}" for ${label} (cannot label as fp16)')
+			return none
+		}
+		else {
+			eprintln('[loader] ERROR: unknown tensor dtype "${dtype}" for ${label}')
+			return none
+		}
+	}
 }
 
 pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDesc {
@@ -444,4 +459,3 @@ pub fn (m &ModelManifest) resolve_quant_tensor(base_name string) ?QuantTensorDes
 	}
 	return q
 }
-

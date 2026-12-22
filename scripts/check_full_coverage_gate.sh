@@ -23,7 +23,7 @@ trap cleanup EXIT
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="${DEFAULT_REPO_ROOT}"
-STRICT_ALL_C=0
+STRICT_ALL_C=1
 COVERAGE_REPORT=""
 SELF_TEST=0
 
@@ -32,7 +32,7 @@ usage() {
 Usage: check_full_coverage_gate.sh [--repo PATH] [--coverage-report PATH] [--strict-all-c] [--self-test]
   --repo PATH             Repository root to inspect (default: parent of scripts/)
   --coverage-report PATH  Saved output from check_line_coverage.sh containing LINE_COVERAGE/EXECUTED_LINES
-  --strict-all-c          Hard-fail if ANY kernels/cpu/*.c file is unmeasured
+  --strict-all-c          Hard-fail if ANY kernels/cpu/*.c file is unmeasured (default: ON)
   --self-test             Run positive control + sabotage RED proofs in an isolated temp dir
 EOF
 }
@@ -222,6 +222,14 @@ LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_op
 EXECUTED_LINES: 42
 TOTAL_EXECUTABLE_LINES: 100
 COVERAGE_PCT: 42.00%
+LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
+EXECUTED_LINES: 18
+TOTAL_EXECUTABLE_LINES: 40
+COVERAGE_PCT: 45.00%
+LINE_COVERAGE target=kernels/cpu/es_preproc_kernels.c tests=src/diffusion/preproc_neural_test.v
+EXECUTED_LINES: 25
+TOTAL_EXECUTABLE_LINES: 50
+COVERAGE_PCT: 50.00%
 EOF
     cat > "${dir}/scripts/check_line_coverage.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -351,14 +359,21 @@ EOF
     fi
     echo "SELF-TEST PASS [sabotage:missing-route-trace]: dropping 1 route (/v1/images/sweep-test-id) exited 1 naming the missing route"
 
+    local partial_cov="${sab_c_dir}/coverage_partial.txt"
+    cat > "${partial_cov}" <<'EOF'
+LINE_COVERAGE target=kernels/cpu/es_image_ops_cpu.c tests=src/diffusion/image_ops_exec_test.v
+EXECUTED_LINES: 42
+LINE_COVERAGE target=kernels/cpu/es_cpu_kernels.c tests=src/model/cpu_gemv_proof_test.v
+EXECUTED_LINES: 18
+EOF
     local s4_rc=0 s4_out=""
-    s4_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_c_dir}" --coverage-report "${sab_c_dir}/coverage_report.txt" --strict-all-c 2>&1)" || s4_rc=$?
+    s4_out="$(PATH="${test_path}" V="${fake_bin}/v" bash "${self_bin}" --repo "${sab_c_dir}" --coverage-report "${partial_cov}" 2>&1)" || s4_rc=$?
     if [[ "${s4_rc}" -ne 1 ]] || ! grep -q 'FAIL \[check6:cpu-c-inventory\]' <<< "${s4_out}"; then
-        echo "SELF-TEST FAIL [sabotage:strict-all-c]: expected exit 1 with check6 failure (rc=${s4_rc})" >&2
+        echo "SELF-TEST FAIL [sabotage:strict-all-c]: expected exit 1 with check6 failure under default STRICT_ALL_C=1 (rc=${s4_rc})" >&2
         printf '%s\n' "${s4_out}" >&2
         exit 1
     fi
-    echo "SELF-TEST PASS [sabotage:strict-all-c]: unmeasured C file failed under --strict-all-c (exited 1)"
+    echo "SELF-TEST PASS [sabotage:strict-all-c]: unmeasured C file failed closed under default STRICT_ALL_C=1 (exited 1)"
 
     local zero_cov="${sab_c_dir}/coverage_zero.txt"
     cat > "${zero_cov}" <<'EOF'

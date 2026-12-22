@@ -42,21 +42,21 @@ fn test_validate_shard_basename_invariants() {
 
 fn test_has_fp8_block_scale_128() {
 	q_ok := QuantTensorDesc{
-		fmt: .fp8_e4m3
+		fmt:              .fp8_e4m3
 		block_scale_rows: 128
 		block_scale_cols: 128
 	}
 	assert has_fp8_block_scale_128(q_ok)
 
 	q_wrong_fmt := QuantTensorDesc{
-		fmt: .bf16
+		fmt:              .bf16
 		block_scale_rows: 128
 		block_scale_cols: 128
 	}
 	assert !has_fp8_block_scale_128(q_wrong_fmt)
 
 	q_wrong_blk := QuantTensorDesc{
-		fmt: .fp8_e4m3
+		fmt:              .fp8_e4m3
 		block_scale_rows: 64
 		block_scale_cols: 128
 	}
@@ -74,10 +74,10 @@ fn test_ple_resident_admit_boundaries() {
 fn test_model_config_kv_and_gdn_layer_partition_invariants() {
 	// Hybrid model: 48 layers, full_attention_interval=4 -> 12 KV + 36 GDN = 48
 	hybrid := ModelConfig{
-		model_type: 'qwen3_next'
-		num_hidden_layers: 48
+		model_type:              'qwen3_next'
+		num_hidden_layers:       48
 		full_attention_interval: 4
-		linear_num_value_heads: 48
+		linear_num_value_heads:  48
 	}
 	assert hybrid.kv_layer_count() == 12
 	assert hybrid.gdn_layer_count() == 36
@@ -85,20 +85,20 @@ fn test_model_config_kv_and_gdn_layer_partition_invariants() {
 
 	// With MTP: adds 1 KV layer, GDN unchanged
 	hybrid_mtp := ModelConfig{
-		model_type: 'qwen3_next'
-		num_hidden_layers: 48
+		model_type:              'qwen3_next'
+		num_hidden_layers:       48
 		full_attention_interval: 4
-		linear_num_value_heads: 48
-		has_mtp: true
-		mtp_num_hidden_layers: 2
+		linear_num_value_heads:  48
+		has_mtp:                 true
+		mtp_num_hidden_layers:   2
 	}
 	assert hybrid_mtp.kv_layer_count() == 14
 	assert hybrid_mtp.gdn_layer_count() == 36
 
 	// Dense model: all layers are KV, 0 GDN
 	dense := ModelConfig{
-		model_type: 'qwen3'
-		num_hidden_layers: 28
+		model_type:             'qwen3'
+		num_hidden_layers:      28
 		linear_num_value_heads: 0
 	}
 	assert dense.kv_layer_count() == 28
@@ -106,10 +106,11 @@ fn test_model_config_kv_and_gdn_layer_partition_invariants() {
 
 	// Explicit layer_types override
 	explicit := ModelConfig{
-		model_type: 'hybrid'
-		num_hidden_layers: 4
+		model_type:             'hybrid'
+		num_hidden_layers:      4
 		linear_num_value_heads: 16
-		layer_types: ['linear_attention', 'full_attention', 'linear_attention', 'full_attention']
+		layer_types:            ['linear_attention', 'full_attention', 'linear_attention',
+			'full_attention']
 	}
 	assert explicit.kv_layer_count() == 2
 	assert explicit.gdn_layer_count() == 2
@@ -117,10 +118,10 @@ fn test_model_config_kv_and_gdn_layer_partition_invariants() {
 
 fn test_model_config_gdn_state_strides() {
 	cfg := ModelConfig{
-		linear_num_key_heads: 8
+		linear_num_key_heads:   8
 		linear_num_value_heads: 16
-		linear_key_head_dim: 64
-		linear_value_head_dim: 64
+		linear_key_head_dim:    64
+		linear_value_head_dim:  64
 		linear_conv_kernel_dim: 4
 	}
 	conv_s, ssm_s := cfg.gdn_state_strides()
@@ -421,4 +422,89 @@ fn test_weight_keeper_fingerprint_v2_and_layout_sensitivity() {
 		tensor_index: idx_alt
 	}
 	assert fp_base != compute_model_weight_fingerprint(manifest_alt_winner, false)
+}
+
+fn test_resolve_quant_tensor_rejects_non_float_and_labels_f32() {
+	mut idx := map[string]TensorLoc{}
+	make_loc := fn (name string, dtype string, length u64) TensorLoc {
+		return TensorLoc{
+			shard_idx:   0
+			shard_path:  'dummy.safetensors'
+			data_offset: 0
+			meta:        TensorMeta{
+				name:   name
+				dtype:  dtype
+				shape:  [i64(4)]
+				offset: 0
+				length: length
+			}
+		}
+	}
+	idx['ok_f16.weight'] = make_loc('ok_f16.weight', 'F16', 8)
+	idx['ok_bf16.weight'] = make_loc('ok_bf16.weight', 'BF16', 8)
+	idx['ok_fp8.weight'] = make_loc('ok_fp8.weight', 'F8_E4M3', 4)
+	idx['ok_f32.weight'] = make_loc('ok_f32.weight', 'F32', 16)
+	idx['ok_f32_raw'] = make_loc('ok_f32_raw', 'F32', 16)
+	idx['ok_mxfp4.weight'] = make_loc('ok_mxfp4.weight', 'U8', 4)
+	idx['ok_mxfp4.weight_scale'] = make_loc('ok_mxfp4.weight_scale', 'U8', 4)
+	bad_dtypes := ['I32', 'I64', 'U8', 'U16', 'U32', 'I8', 'I16', 'BOOL', 'UNKNOWN']
+	for dt in bad_dtypes {
+		k_w := 'bad_${dt}.weight'
+		k_r := 'bad_${dt}_raw'
+		idx[k_w] = make_loc(k_w, dt, 16)
+		idx[k_r] = make_loc(k_r, dt, 16)
+	}
+	manifest := ModelManifest{
+		tensor_index: idx
+	}
+	q_f16 := manifest.resolve_quant_tensor_meta('ok_f16') or {
+		assert false, 'F16 should resolve'
+		return
+	}
+	assert q_f16.fmt == .fp16 && q_f16.bits_per_weight == 16
+	q_bf16 := manifest.resolve_quant_tensor_meta('ok_bf16') or {
+		assert false, 'BF16 should resolve'
+		return
+	}
+	assert q_bf16.fmt == .bf16 && q_bf16.bits_per_weight == 16
+	q_fp8 := manifest.resolve_quant_tensor_meta('ok_fp8') or {
+		assert false, 'F8_E4M3 should resolve'
+		return
+	}
+	assert q_fp8.fmt == .fp8_e4m3 && q_fp8.bits_per_weight == 8
+	q_f32 := manifest.resolve_quant_tensor_meta('ok_f32') or {
+		assert false, 'F32 .weight should resolve as fp32'
+		return
+	}
+	assert q_f32.fmt == .fp32 && q_f32.bits_per_weight == 32
+	q_f32_raw := manifest.resolve_quant_tensor_meta('ok_f32_raw') or {
+		assert false, 'F32 raw tensor should resolve as fp32'
+		return
+	}
+	assert q_f32_raw.fmt == .fp32 && q_f32_raw.bits_per_weight == 32
+	q_mx := manifest.resolve_quant_tensor_meta('ok_mxfp4') or {
+		assert false, 'MXFP4 U8+U8 should still resolve'
+		return
+	}
+	assert q_mx.fmt == .mxfp4 && q_mx.bits_per_weight == 4
+
+	for dt in bad_dtypes {
+		if _ := manifest.resolve_quant_tensor_meta('bad_${dt}') {
+			assert false, 'expected .weight dtype ${dt} to be rejected fail-closed'
+		}
+		if _ := manifest.resolve_quant_tensor_meta('bad_${dt}_raw') {
+			assert false, 'expected raw dtype ${dt} to be rejected fail-closed'
+		}
+	}
+
+	mut sl := ShardLoader{
+		manifest: &manifest
+		dry_run:  true
+	}
+	if _ := sl.load_quant_tensor('ok_f32', unsafe { nil }) {
+		assert false, 'load_quant_tensor must reject F32 instead of staging as fp16'
+	}
+	if _ := sl.load_quant_tensor('bad_I32', unsafe { nil }) {
+		assert false, 'load_quant_tensor must reject I32 instead of staging as fp16'
+	}
 }

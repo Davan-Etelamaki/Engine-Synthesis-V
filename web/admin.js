@@ -2380,14 +2380,25 @@ function openArtifactPreview(code, lang) {
     const titleEl = el('artifact_title');
     const layout = el('chat_layout');
     const toggleBtn = el('artifact_toggle');
+    frame.setAttribute('sandbox', '');
     const isSvg = currentArtifactLang === 'svg'
         || (currentArtifactCode.trim().toLowerCase().startsWith('<svg') && currentArtifactCode.toLowerCase().indexOf('<html') < 0);
     if (isSvg) {
         titleEl.textContent = 'SVG Artifact Preview';
-        frame.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
-            + 'html,body{margin:0;padding:12px;width:100%;height:100%;box-sizing:border-box;display:grid;place-items:center;background:#0f141e;color:#e2e8f0;}'
-            + 'svg{max-width:100%;max-height:100%;height:auto;}'
-            + '</style></head><body>' + currentArtifactCode + '</body></html>';
+        const sanitized = imgStudioSanitizeSvg(currentArtifactCode);
+        if (!sanitized.ok) {
+            const safeErr = String(sanitized.error || 'SVG rejected by sanitizer')
+                .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+            frame.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
+                + 'html,body{margin:0;padding:12px;background:#0f141e;color:#f87171;font-family:monospace;font-size:13px;}'
+                + '</style></head><body>SVG preview blocked: ' + safeErr + '</body></html>';
+        }
+        else {
+            frame.srcdoc = '<!DOCTYPE html><html><head><meta charset="utf-8"><style>'
+                + 'html,body{margin:0;padding:12px;width:100%;height:100%;box-sizing:border-box;display:grid;place-items:center;background:#0f141e;color:#e2e8f0;}'
+                + 'svg{max-width:100%;max-height:100%;height:auto;}'
+                + '</style></head><body>' + sanitized.svg + '</body></html>';
+        }
     }
     else {
         titleEl.textContent = 'HTML Artifact Preview';

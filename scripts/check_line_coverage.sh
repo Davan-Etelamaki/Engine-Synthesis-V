@@ -18,6 +18,8 @@ trap cleanup EXIT
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# Default targets es_image_ops_cpu.c to stay inside fast_verify.sh's 120s budget;
+# check_full_coverage_gate.sh invokes --target all to enforce all kernels/cpu/*.c files.
 TARGET_ARG="es_image_ops_cpu.c"
 TOP_RANGES=15
 MIN_PCT=""

@@ -325,11 +325,17 @@ pub mut:
 }
 
 fn sse_headers_string_for_req(req http.Request) string {
-	orig := resolve_cors_origin(req)
-	cors_hdr := if orig.len > 0 && orig != '*' {
-		'Access-Control-Allow-Origin: ${orig}\r\nVary: Origin\r\n'
-	} else {
+	raw_path := req.url.all_before('?')
+	path := if raw_path.len > 1 { raw_path.trim_right('/') } else { raw_path }
+	cors_hdr := if path.len > 0 && is_sensitive_cors_path(path) {
 		''
+	} else {
+		orig := resolve_cors_origin(req)
+		if orig.len > 0 && orig != '*' {
+			'Access-Control-Allow-Origin: ${orig}\r\nVary: Origin\r\n'
+		} else {
+			''
+		}
 	}
 	return 'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n${cors_hdr}\r\n'
 }

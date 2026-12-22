@@ -476,9 +476,6 @@ pub fn (mut m Qwen4ExpModel) commit_verify_state_slot(slot int, keep_n int, acce
 		}
 	}
 	m.hc_slots.last_offset = if accepted_row >= 0 { accepted_row } else { 0 }
-	if slot == 0 && m.mtp_last_draft_steps(0) > 0 {
-		m.commit_mtp_kv(keep_n)
-	}
 }
 
 pub fn (mut m Qwen4ExpModel) commit_tree_verify_state_slot(slot int, base_kv int, accept_path []i32) ! {

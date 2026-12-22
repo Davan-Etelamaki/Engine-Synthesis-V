@@ -54,7 +54,7 @@ const body18_paf_flat = [u8(12), 13, 20, 21, 14, 15, 16, 17, 22, 23, 24, 25, 0, 
 	6, 7, 8, 9, 10, 11, 28, 29, 30, 31, 34, 35, 32, 33, 36, 37, 18, 19, 26, 27]
 const body18_colors_rgb = [u32(0xff0000), 0xff5500, 0xffaa00, 0xffff00, 0xaaff00, 0x55ff00, 0x00ff00,
 	0x00ff55, 0x00ffaa, 0x00ffff, 0x00aaff, 0x0055ff, 0x0000ff, 0x5500ff, 0xaa00ff, 0xff00ff, 0xff00aa,
-	0xff0055]
+	0xff0055, 0xff55aa]
 
 fn pn_unpack_rgb(c u32) [3]u8 {
 	return [u8((c >> 16) & 0xff), u8((c >> 8) & 0xff), u8(c & 0xff)]!
@@ -308,7 +308,7 @@ pub fn pose_rasterize_skeletons(flat_peaks []PoseKeypoint, persons []PosePerson,
 	}
 	mut canvas := []u8{len: canvas_h * canvas_w * 3}
 	for p in persons {
-		for li in 0 .. 17 {
+		for li in 0 .. 19 {
 			ia, ib := p.keypoints[int(body18_limbs_flat[li * 2])], p.keypoints[int(body18_limbs_flat[li * 2 + 1])]
 			if ia >= 0 && ib >= 0 && ia < flat_peaks.len && ib < flat_peaks.len {
 				a, b := flat_peaks[ia], flat_peaks[ib]

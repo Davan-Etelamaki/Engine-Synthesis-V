@@ -75,7 +75,7 @@ pub fn align_up(v u64, align u64) u64 {
 pub fn new_arena_allocator(budget_bytes u64) ArenaAllocator {
 	return ArenaAllocator{
 		total_budget: budget_bytes
-		regions: []ArenaRegion{}
+		regions:      []ArenaRegion{}
 	}
 }
 
@@ -86,9 +86,9 @@ pub fn (mut a ArenaAllocator) reserve(name string, bytes u64) !ArenaRegion {
 		return error('arena OOM reserving ${name} (${bytes} B): ${end} > ${a.total_budget}')
 	}
 	reg := ArenaRegion{
-		name: name
+		name:   name
 		offset: off
-		size: bytes
+		size:   bytes
 	}
 	a.cursor = end
 	a.regions << reg
@@ -194,8 +194,16 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 		}
 		full_blk_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz + inj_i8_sz + inj_sc_sz + i4_extra_sz
 		collapse_sz := down_i8_sz + down_sc_sz + up_i8_sz + up_sc_sz
-		n_hc_layers := u64(if manifest.cfg.num_hidden_layers > 0 { manifest.cfg.num_hidden_layers } else { 0 })
-		n_mtp := u64(if manifest.cfg.mtp_num_hidden_layers > 0 { manifest.cfg.mtp_num_hidden_layers } else { 0 })
+		n_hc_layers := u64(if manifest.cfg.num_hidden_layers > 0 {
+			manifest.cfg.num_hidden_layers
+		} else {
+			0
+		})
+		n_mtp := u64(if manifest.cfg.mtp_num_hidden_layers > 0 {
+			manifest.cfg.mtp_num_hidden_layers
+		} else {
+			0
+		})
 		hc_int8_headroom = (n_hc_layers + n_mtp) * 2 * full_blk_sz + (n_mtp + 1) * collapse_sz
 	}
 	reserve_gib := default_vram_reserve_gib(vram_reserve_gib, card_gib)
@@ -222,7 +230,11 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 	} else {
 		u64(3) * 256 * u64(kv_h) * u64(hd) * 4 * u64(kv_layers)
 	}
-	has_gdn := !is_nemochonk && (manifest.cfg.linear_num_value_heads > 0 || manifest.cfg.model_type !in ['qwen3', 'qwen2', 'llama'])
+	has_gdn := !is_nemochonk && (manifest.cfg.linear_num_value_heads > 0 || manifest.cfg.model_type !in [
+		'qwen3',
+		'qwen2',
+		'llama',
+	])
 	mut gdn_base_per_slot := u64(0)
 	mut gdn_stage_per_slot := u64(0)
 	mut gdn_i8_base_per_slot := u64(0)
@@ -244,10 +256,22 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 			}
 		}
 		gdp_hv := u64(if manifest.cfg.gdp_n_v_heads > 0 { manifest.cfg.gdp_n_v_heads } else { 32 })
-		gdp_dk := u64(if manifest.cfg.gdp_qk_head_dim > 0 { manifest.cfg.gdp_qk_head_dim } else { 128 })
+		gdp_dk := u64(if manifest.cfg.gdp_qk_head_dim > 0 {
+			manifest.cfg.gdp_qk_head_dim
+		} else {
+			128
+		})
 		gdp_dv := u64(if manifest.cfg.gdp_v_head_dim > 0 { manifest.cfg.gdp_v_head_dim } else { 64 })
-		n_hh := u64(if manifest.cfg.gdp_num_householder > 0 { manifest.cfg.gdp_num_householder } else { 3 })
-		gdp_k := u64(if manifest.cfg.gdp_conv_kernel_size > 0 { manifest.cfg.gdp_conv_kernel_size } else { 4 })
+		n_hh := u64(if manifest.cfg.gdp_num_householder > 0 {
+			manifest.cfg.gdp_num_householder
+		} else {
+			3
+		})
+		gdp_k := u64(if manifest.cfg.gdp_conv_kernel_size > 0 {
+			manifest.cfg.gdp_conv_kernel_size
+		} else {
+			4
+		})
 		dsa_hd := u64(if manifest.cfg.dsa_head_dim > 0 { manifest.cfg.dsa_head_dim } else { 128 })
 		conv_q_bytes := gdp_hv * gdp_dk * gdp_k * 2
 		conv_k_bytes := gdp_hv * n_hh * gdp_dk * gdp_k * 2
@@ -271,10 +295,26 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 		gdn_state_int8 := env_i8 == '1' || env_i8 == 'true'
 		env_dl := os.getenv('EXL3_GDN_DELTALOG_WINDOW')
 		deltalog_win := if env_dl.len > 0 { env_dl.int() } else { 16 }
-		vh := u64(if manifest.cfg.linear_num_value_heads > 0 { manifest.cfg.linear_num_value_heads } else { 48 })
-		kh := u64(if manifest.cfg.linear_num_key_heads > 0 { manifest.cfg.linear_num_key_heads } else { 16 })
-		dk := u64(if manifest.cfg.linear_key_head_dim > 0 { manifest.cfg.linear_key_head_dim } else { 128 })
-		dv := u64(if manifest.cfg.linear_value_head_dim > 0 { manifest.cfg.linear_value_head_dim } else { 128 })
+		vh := u64(if manifest.cfg.linear_num_value_heads > 0 {
+			manifest.cfg.linear_num_value_heads
+		} else {
+			48
+		})
+		kh := u64(if manifest.cfg.linear_num_key_heads > 0 {
+			manifest.cfg.linear_num_key_heads
+		} else {
+			16
+		})
+		dk := u64(if manifest.cfg.linear_key_head_dim > 0 {
+			manifest.cfg.linear_key_head_dim
+		} else {
+			128
+		})
+		dv := u64(if manifest.cfg.linear_value_head_dim > 0 {
+			manifest.cfg.linear_value_head_dim
+		} else {
+			128
+		})
 		if gdn_state_int8 {
 			gdn_i8_base_per_slot = n_gdn * (vh * dk * dv * 2)
 			gdn_i8_stage_per_slot = n_gdn * (vh * dk * dv)
@@ -300,9 +340,17 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 	}
 
 	mut eff_max_batch := if max_batch > 0 { max_batch } else { 1 }
-	mut kv_toks := if total_kv_tokens > 0 { u64(total_kv_tokens) } else { u64(eff_max_batch) * u64(max_seq) }
+	mut kv_toks := if total_kv_tokens > 0 {
+		u64(total_kv_tokens)
+	} else {
+		u64(eff_max_batch) * u64(max_seq)
+	}
 	mut sealkv_bytes := u64(eff_max_batch) * sealkv_per_slot
-	mut gdn_stage_slots := if u64(eff_max_batch) < spec_slot_cap { u64(eff_max_batch) } else { spec_slot_cap }
+	mut gdn_stage_slots := if u64(eff_max_batch) < spec_slot_cap {
+		u64(eff_max_batch)
+	} else {
+		spec_slot_cap
+	}
 	mut gdn_bytes := u64(eff_max_batch) * (gdn_base_per_slot + gdn_stage_per_slot)
 
 	// Dynamic slot auto-expansion: decouple concurrent slots from the default
@@ -317,8 +365,8 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 		} else {
 			align_up(kv_toks * eff_kv_bpt, arena_align)
 		}
-		base_fixed := align_up(gpu_weights, arena_align) + kv_pool_fixed
-			+ align_up(moe_ptr_bytes, arena_align) + align_up(act_bytes, arena_align) + 2 * arena_align
+		base_fixed := align_up(gpu_weights, arena_align) + kv_pool_fixed +
+			align_up(moe_ptr_bytes, arena_align) + align_up(act_bytes, arena_align) + 2 * arena_align
 		safety_reserve := u64(1024) * 1024 * 1024
 		if effective_budget > base_fixed + safety_reserve {
 			avail_for_slots := effective_budget - base_fixed - safety_reserve
@@ -333,7 +381,11 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 				orig_batch := eff_max_batch
 				eff_max_batch = auto_slots
 				sealkv_bytes = u64(eff_max_batch) * sealkv_per_slot
-				gdn_stage_slots = if u64(eff_max_batch) < spec_slot_cap { u64(eff_max_batch) } else { spec_slot_cap }
+				gdn_stage_slots = if u64(eff_max_batch) < spec_slot_cap {
+					u64(eff_max_batch)
+				} else {
+					spec_slot_cap
+				}
 				gdn_bytes = u64(eff_max_batch) * (gdn_base_per_slot + gdn_stage_per_slot)
 				total_slot_bytes := u64(eff_max_batch) * swarm_slot_bytes + gdn_stage_slots * spec_extra_per_slot
 				if is_nemochonk {
@@ -350,15 +402,19 @@ pub fn plan_model_arenas_with_opts(manifest ModelManifest, max_batch int, max_se
 	} else {
 		u64(0)
 	}
-	fixed_need := align_up(gpu_weights, arena_align) + align_up(sealkv_bytes, arena_align)
-		+ align_up(gdn_bytes, arena_align) + align_up(nc_slot_bytes, arena_align)
-		+ align_up(moe_ptr_bytes, arena_align) + align_up(act_bytes, arena_align) + arena_align
+	fixed_need := align_up(gpu_weights, arena_align) + align_up(sealkv_bytes, arena_align) +
+		align_up(gdn_bytes, arena_align) + align_up(nc_slot_bytes, arena_align) +
+		align_up(moe_ptr_bytes, arena_align) + align_up(act_bytes, arena_align) + arena_align
 
 	if is_nemochonk {
 		nc_total_kv := u64(eff_max_batch) * nc_dsa_cap
 		if fixed_need > effective_budget {
 			nc_base_fixed := fixed_need - align_up(nc_slot_bytes, arena_align)
-			avail_nc := if effective_budget > nc_base_fixed { effective_budget - nc_base_fixed } else { u64(0) }
+			avail_nc := if effective_budget > nc_base_fixed {
+				effective_budget - nc_base_fixed
+			} else {
+				u64(0)
+			}
 			per_slot_nc := nc_gdp_per_slot + nc_dsa_init_per_slot
 			fit_slots := if per_slot_nc > 0 { int(avail_nc / per_slot_nc) } else { eff_max_batch }
 			eprintln('[loader] WARNING: nemochonk budget exceeded: fixed_need=${fixed_need / (1024 * 1024)} MiB > effective_budget=${effective_budget / (1024 * 1024)} MiB (slots=${eff_max_batch}, gdp+dsa=${nc_slot_bytes / (1024 * 1024)} MiB, fit_slots=${fit_slots})')
@@ -448,12 +504,12 @@ pub fn allocate_device_arena(plan ArenaAllocator, dry_run bool) !DeviceArena {
 			reg_ptrs[r.name] = unsafe { voidptr(r.offset) }
 		}
 		return DeviceArena{
-			plan: plan
-			dry_run: true
-			base_ptr: unsafe { nil }
-			dynamic_base_ptr: unsafe { nil }
-			region_ptrs: reg_ptrs
-			allocated: false
+			plan:              plan
+			dry_run:           true
+			base_ptr:          unsafe { nil }
+			dynamic_base_ptr:  unsafe { nil }
+			region_ptrs:       reg_ptrs
+			allocated:         false
 			dynamic_allocated: false
 		}
 	}
@@ -503,18 +559,18 @@ pub fn allocate_device_arena(plan ArenaAllocator, dry_run bool) !DeviceArena {
 		reg_ptrs[name] = unsafe { voidptr(u64(dyn_base) + off) }
 	}
 	return DeviceArena{
-		plan: plan
-		dry_run: false
-		base_ptr: base
-		dynamic_base_ptr: dyn_base
-		region_ptrs: reg_ptrs
-		allocated: base != unsafe { nil }
+		plan:              plan
+		dry_run:           false
+		base_ptr:          base
+		dynamic_base_ptr:  dyn_base
+		region_ptrs:       reg_ptrs
+		allocated:         base != unsafe { nil }
 		dynamic_allocated: dyn_base != unsafe { nil }
-		dynamic_size: dyn_cur
-		dynamic_kv_off: dyn_offs['kv_pool_nvfp4'] or { u64(0) }
-		dynamic_sk_off: dyn_offs['sealkv_fp16_sink_tail'] or { u64(0) }
-		dynamic_gdn_off: dyn_offs['gdn_base_and_stage'] or { u64(0) }
-		dynamic_has_gdn: 'gdn_base_and_stage' in dyn_offs
+		dynamic_size:      dyn_cur
+		dynamic_kv_off:    dyn_offs['kv_pool_nvfp4'] or { u64(0) }
+		dynamic_sk_off:    dyn_offs['sealkv_fp16_sink_tail'] or { u64(0) }
+		dynamic_gdn_off:   dyn_offs['gdn_base_and_stage'] or { u64(0) }
+		dynamic_has_gdn:   'gdn_base_and_stage' in dyn_offs
 	}
 }
 
@@ -706,17 +762,17 @@ pub fn (mut a DeviceArena) free() {
 
 pub struct LoadedWeightTensor {
 pub:
-	name       string
-	fmt        QuantFormat
-	shape      []i64
-	bytes      u64
-	dev_ptr    voidptr
-	scale_ptr  voidptr
-	suh_ptr    voidptr
-	svh_ptr    voidptr
-	bits       int = 16
-	codebook   int
-	global_sc  f32 = 1.0
+	name      string
+	fmt       QuantFormat
+	shape     []i64
+	bytes     u64
+	dev_ptr   voidptr
+	scale_ptr voidptr
+	suh_ptr   voidptr
+	svh_ptr   voidptr
+	bits      int = 16
+	codebook  int
+	global_sc f32 = 1.0
 }
 
 pub struct LayerWeightMap {
@@ -777,12 +833,12 @@ pub:
 	index    map[string]TensorLoc
 	dry_run  bool
 pub mut:
-	weight_cursor u64
-	weight_base   voidptr
-	weight_limit  u64
-	ptr_cursor    u64
-	ptr_base      voidptr
-	ptr_limit     u64
+	weight_cursor   u64
+	weight_base     voidptr
+	weight_limit    u64
+	ptr_cursor      u64
+	ptr_base        voidptr
+	ptr_limit       u64
 	device_ptrs     map[string]voidptr
 	open_files      map[string]os.File
 	mmap_ptrs       map[string]voidptr
@@ -821,17 +877,17 @@ pub fn new_shard_loader(manifest ModelManifest, arena &DeviceArena, dry_run bool
 		}
 	}
 	return ShardLoader{
-		manifest: manifest
-		index: map[string]TensorLoc{}
-		dry_run: dry_run || arena.dry_run
-		weight_base: arena.region_ptr('weights') or { unsafe { nil } }
-		weight_limit: limit
-		ptr_base: arena.region_ptr('moe_ptr_tables') or { unsafe { nil } }
-		ptr_limit: ptr_lim
-		device_ptrs: map[string]voidptr{}
-		open_files:  map[string]os.File{}
-		mmap_ptrs:   map[string]voidptr{}
-		mmap_sizes:  map[string]u64{}
+		manifest:       manifest
+		index:          map[string]TensorLoc{}
+		dry_run:        dry_run || arena.dry_run
+		weight_base:    arena.region_ptr('weights') or { unsafe { nil } }
+		weight_limit:   limit
+		ptr_base:       arena.region_ptr('moe_ptr_tables') or { unsafe { nil } }
+		ptr_limit:      ptr_lim
+		device_ptrs:    map[string]voidptr{}
+		open_files:     map[string]os.File{}
+		mmap_ptrs:      map[string]voidptr{}
+		mmap_sizes:     map[string]u64{}
 		q4bin_manifest: q4_opt
 		weight_keeper:  new_weight_keeper_registry()
 	}
@@ -1002,7 +1058,11 @@ fn (mut l ShardLoader) alloc_staging_slice(bytes u64, sp &cuda.StreamPair) !void
 		l.staging_off = 0
 	}
 	if l.staging_ptr == unsafe { nil } {
-		alloc_sz := if need > staging_ring_bytes { align_up(need, 4096) } else { staging_ring_bytes }
+		alloc_sz := if need > staging_ring_bytes {
+			align_up(need, 4096)
+		} else {
+			staging_ring_bytes
+		}
 		l.staging_ptr = cuda.malloc_host_pinned(alloc_sz)!
 		l.staging_cap = alloc_sz
 		l.staging_off = 0
@@ -1213,6 +1273,9 @@ pub fn (mut l ShardLoader) load_quant_tensor(base_name string, sp &cuda.StreamPa
 	qdesc := l.manifest.resolve_quant_tensor_meta(base_name) or {
 		return error('quantized or fp16 tensor not found: ${base_name}')
 	}
+	if qdesc.fmt == .fp32 {
+		return error('load_quant_tensor: unsupported F32 tensor ${base_name}; use load_widened_f32 instead of staging as raw fp16')
+	}
 	mut g_scale := qdesc.global_scale
 	if qdesc.fmt == .nvfp4 {
 		gs_loc := qdesc.global_scale_loc or {
@@ -1242,17 +1305,16 @@ pub fn (mut l ShardLoader) load_quant_tensor(base_name string, sp &cuda.StreamPa
 		svh_ptr = l.stage_loc_to_device(sv, sp)!
 	}
 	return LoadedWeightTensor{
-		name: base_name
-		fmt: qdesc.fmt
-		shape: qdesc.weight.meta.shape
-		bytes: qdesc.weight.meta.length
-		dev_ptr: w_ptr
+		name:      base_name
+		fmt:       qdesc.fmt
+		shape:     qdesc.weight.meta.shape
+		bytes:     qdesc.weight.meta.length
+		dev_ptr:   w_ptr
 		scale_ptr: sc_ptr
-		suh_ptr: suh_ptr
-		svh_ptr: svh_ptr
-		bits: qdesc.bits_per_weight
-		codebook: qdesc.codebook_id
+		suh_ptr:   suh_ptr
+		svh_ptr:   svh_ptr
+		bits:      qdesc.bits_per_weight
+		codebook:  qdesc.codebook_id
 		global_sc: g_scale
 	}
 }
-

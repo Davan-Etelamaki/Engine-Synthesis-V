@@ -932,7 +932,7 @@ run_scorecard() {
     local work_dir
     work_dir="$(mktemp -d)"
     COMPLIANCE_TMP_PATHS+=("${work_dir}")
-    # Run gpu_contracts_gate, all 9 sibling gates, and scorecard scan in parallel.
+    # Run gpu_contracts_gate, all 10 sibling gates, and scorecard scan in parallel.
     echo "coverage_gate: execution-backed verification runs via scripts/check_full_coverage_gate.sh in Makefile build:"
     local gate_script="${target_repo}/scripts/check_gpu_contracts.sh"
     (
@@ -967,6 +967,7 @@ run_scorecard() {
         "sib8:agentic_safety_gate:scripts/gates/agentic_safety_gates.sh"
         "sib9:process_efficiency_gate:scripts/gates/process_efficiency_gate.sh"
         "sib10:escape_rca_gate:scripts/gates/escape_rca_gates.sh"
+        "sib11:test_integrity_gate:scripts/gates/test_integrity_gate.sh"
     )
     local sib_pids=() sib_keys=() sib_labels=() spec key label rel
     for spec in "${sib_specs[@]}"; do
@@ -1458,6 +1459,9 @@ EOF
     fi
     if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/review_receipt_gate.sh" --self-test >/dev/null 2>&1; then
         echo "SELF-TEST FAIL: review_receipt_gate.sh --self-test failed" >&2; return 1
+    fi
+    if ! bash "${DEFAULT_REPO_ROOT}/scripts/gates/test_integrity_gate.sh" --self-test >/dev/null 2>&1; then
+        echo "SELF-TEST FAIL: test_integrity_gate.sh --self-test failed" >&2; return 1
     fi
     # C4 sabotage: comment-only 5-pillar markers must fail RED
     local sab_c4="${tmp_dir}/sab_c4"; cp -r "${clean}" "${sab_c4}"

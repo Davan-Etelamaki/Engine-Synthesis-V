@@ -260,7 +260,7 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 	for {
 		j.skip_ws()
 		if j.p >= j.s.len {
-			break
+			return error('unexpected EOF in tokenizer.json object')
 		}
 		if j.s[j.p] == `}` {
 			j.p++
@@ -282,8 +282,11 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 				j.p++
 				for {
 					j.skip_ws()
-					if j.p >= j.s.len || j.s[j.p] == `]` {
-						if j.p < j.s.len { j.p++ }
+					if j.p >= j.s.len {
+						return error('unexpected EOF in tokenizer.json added_tokens array')
+					}
+					if j.s[j.p] == `]` {
+						j.p++
 						break
 					}
 					if j.s[j.p] == `,` {
@@ -298,8 +301,11 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 						mut tok_rstrip := false
 						for {
 							j.skip_ws()
-							if j.p >= j.s.len || j.s[j.p] == `}` {
-								if j.p < j.s.len { j.p++ }
+							if j.p >= j.s.len {
+								return error('unexpected EOF in tokenizer.json added_tokens object')
+							}
+							if j.s[j.p] == `}` {
+								j.p++
 								break
 							}
 							if j.s[j.p] == `,` {
@@ -360,8 +366,11 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 			j.p++
 			for {
 				j.skip_ws()
-				if j.p >= j.s.len || j.s[j.p] == `}` {
-					if j.p < j.s.len { j.p++ }
+				if j.p >= j.s.len {
+					return error('unexpected EOF in tokenizer.json model object')
+				}
+				if j.s[j.p] == `}` {
+					j.p++
 					break
 				}
 				if j.s[j.p] == `,` {
@@ -380,8 +389,11 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 					saw_vocab = true
 					for {
 						j.skip_ws()
-						if j.p >= j.s.len || j.s[j.p] == `}` {
-							if j.p < j.s.len { j.p++ }
+						if j.p >= j.s.len {
+							return error('unexpected EOF in tokenizer.json model.vocab object')
+						}
+						if j.s[j.p] == `}` {
+							j.p++
 							break
 						}
 						if j.s[j.p] == `,` {
@@ -406,8 +418,11 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 						j.p++
 						for {
 							j.skip_ws()
-							if j.p >= j.s.len || j.s[j.p] == `]` {
-								if j.p < j.s.len { j.p++ }
+							if j.p >= j.s.len {
+								return error('unexpected EOF in tokenizer.json model.merges array')
+							}
+							if j.s[j.p] == `]` {
+								j.p++
 								break
 							}
 							if j.s[j.p] == `,` {
@@ -421,8 +436,11 @@ pub fn load_bpe_tokenizer(path string) !BpeTokenizer {
 								mut pair := []string{cap: 2}
 								for {
 									j.skip_ws()
-									if j.p >= j.s.len || j.s[j.p] == `]` {
-										if j.p < j.s.len { j.p++ }
+									if j.p >= j.s.len {
+										return error('unexpected EOF in tokenizer.json model.merges pair')
+									}
+									if j.s[j.p] == `]` {
+										j.p++
 										break
 									}
 									if j.s[j.p] == `,` {

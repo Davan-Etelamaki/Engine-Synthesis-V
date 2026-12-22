@@ -42,6 +42,7 @@ pub:
 pub enum QuantFormat {
 	fp16
 	bf16
+	fp32
 	fp8_e4m3
 	exl3
 	nvfp4
@@ -51,11 +52,11 @@ pub enum QuantFormat {
 
 pub struct QuantTensorDesc {
 pub:
-	base_name       string
-	fmt             QuantFormat
-	weight          TensorLoc
-	scales          ?TensorLoc
-	suh             ?TensorLoc
+	base_name        string
+	fmt              QuantFormat
+	weight           TensorLoc
+	scales           ?TensorLoc
+	suh              ?TensorLoc
 	svh              ?TensorLoc
 	global_scale_loc ?TensorLoc
 	global_scale     f32 = 1.0
@@ -102,7 +103,11 @@ pub fn ple_resident_admit(ple_bytes u64, avail_ram_bytes u64, reserve_headroom_b
 	if ple_bytes == 0 {
 		return false
 	}
-	headroom := if reserve_headroom_bytes > 0 { reserve_headroom_bytes } else { ple_min_headroom_bytes }
+	headroom := if reserve_headroom_bytes > 0 {
+		reserve_headroom_bytes
+	} else {
+		ple_min_headroom_bytes
+	}
 	if avail_ram_bytes <= headroom {
 		return false
 	}
@@ -213,7 +218,6 @@ pub fn parse_hybrid_layer_pattern(pattern string, shortcut_moe_pos1 bool) ([]Lay
 }
 
 pub struct ModelConfig {
-
 pub mut:
 	arch                             string
 	model_type                       string
@@ -261,45 +265,45 @@ pub mut:
 	has_mtp                          bool
 	layer_types                      []string
 	// Mistral 5 / NemoChonk native params.json & hybrid fields
-	tied_embeddings                  bool
-	nope                             bool
-	ffn_type                         string
-	squared_relu_tanh_clamp_scale    f32
-	hybrid_layer_pattern             string
-	layer_specs                      []LayerSpec
-	num_weight_layers                int
-	dsa_topk                         int
-	dsa_n_heads                      int
-	dsa_head_dim                     int
-	dsa_norm_eps                     f32
-	dsa_sharing                      string
-	moe_routed_scale                 f32 = 1.0
-	moe_num_shared_experts           int
-	moe_expert_latent_dim            int
-	moe_expert_latent_rms_norm       bool
-	moe_shortcut_moe_pos1            bool
-	moe_renorm_strategy              string
-	moe_use_load_balancing_bias      bool
-	gdp_n_qk_heads                   int
-	gdp_n_v_heads                    int
-	gdp_qk_head_dim                  int
-	gdp_v_head_dim                   int
-	gdp_conv_kernel_size             int
-	gdp_output_gate                  string
-	gdp_num_householder              int
-	wide_residual_num_residuals      int
-	wide_residual_max_forget         f32
-	mtp_depth                        int
-	mtp_norm_strategy                string
-	mtp_shortcut_moe                 bool
-	has_vision_encoder               bool
-	vision_hidden_size               int
-	vision_intermediate_size         int
-	vision_num_hidden_layers         int
-	vision_num_attention_heads       int
-	vision_patch_size                int
-	vision_image_size                int
-	vision_spatial_merge_size        int
+	tied_embeddings               bool
+	nope                          bool
+	ffn_type                      string
+	squared_relu_tanh_clamp_scale f32
+	hybrid_layer_pattern          string
+	layer_specs                   []LayerSpec
+	num_weight_layers             int
+	dsa_topk                      int
+	dsa_n_heads                   int
+	dsa_head_dim                  int
+	dsa_norm_eps                  f32
+	dsa_sharing                   string
+	moe_routed_scale              f32 = 1.0
+	moe_num_shared_experts        int
+	moe_expert_latent_dim         int
+	moe_expert_latent_rms_norm    bool
+	moe_shortcut_moe_pos1         bool
+	moe_renorm_strategy           string
+	moe_use_load_balancing_bias   bool
+	gdp_n_qk_heads                int
+	gdp_n_v_heads                 int
+	gdp_qk_head_dim               int
+	gdp_v_head_dim                int
+	gdp_conv_kernel_size          int
+	gdp_output_gate               string
+	gdp_num_householder           int
+	wide_residual_num_residuals   int
+	wide_residual_max_forget      f32
+	mtp_depth                     int
+	mtp_norm_strategy             string
+	mtp_shortcut_moe              bool
+	has_vision_encoder            bool
+	vision_hidden_size            int
+	vision_intermediate_size      int
+	vision_num_hidden_layers      int
+	vision_num_attention_heads    int
+	vision_patch_size             int
+	vision_image_size             int
+	vision_spatial_merge_size     int
 }
 
 // is_nemochonk reports whether this config describes a NemoChonk / Mistral5 model
@@ -681,7 +685,11 @@ pub fn load_model_config(dir string) !ModelConfig {
 
 	if is_params_json {
 		if arch == 'unknown' {
-			arch = if has_vision_encoder { 'Mistral5ForConditionalGeneration' } else { 'NemoChonkForCausalLM' }
+			arch = if has_vision_encoder {
+				'Mistral5ForConditionalGeneration'
+			} else {
+				'NemoChonkForCausalLM'
+			}
 		}
 		if model_type == 'unknown' {
 			model_type = 'nemochonk'
@@ -910,7 +918,13 @@ pub fn load_model_config(dir string) !ModelConfig {
 		num_attention_heads:              n_attn_heads
 		num_key_value_heads:              n_kv_heads
 		head_dim:                         head_dim
-		rotary_dim:                       if nope { 0 } else if rot_dim > 0 { rot_dim } else { head_dim }
+		rotary_dim:                       if nope {
+			0
+		} else if rot_dim > 0 {
+			rot_dim
+		} else {
+			head_dim
+		}
 		hidden_size:                      hidden_sz
 		intermediate_size:                inter_sz
 		moe_intermediate_size:            moe_inter_sz
@@ -918,10 +932,26 @@ pub fn load_model_config(dir string) !ModelConfig {
 		num_experts:                      n_experts
 		num_experts_per_tok:              n_experts_per_tok
 		full_attention_interval:          if fai > 0 { fai } else { 4 }
-		linear_num_key_heads:             if 'linear_num_key_heads' in tc { (tc['linear_num_key_heads'] or { json2.Any(0) }).int() } else { gdp_n_qk_heads }
-		linear_num_value_heads:           if 'linear_num_value_heads' in tc { (tc['linear_num_value_heads'] or { json2.Any(0) }).int() } else { gdp_n_v_heads }
-		linear_key_head_dim:              if 'linear_key_head_dim' in tc { (tc['linear_key_head_dim'] or { json2.Any(0) }).int() } else { gdp_qk_head_dim }
-		linear_value_head_dim:            if 'linear_value_head_dim' in tc { (tc['linear_value_head_dim'] or { json2.Any(0) }).int() } else { gdp_v_head_dim }
+		linear_num_key_heads:             if 'linear_num_key_heads' in tc {
+			(tc['linear_num_key_heads'] or { json2.Any(0) }).int()
+		} else {
+			gdp_n_qk_heads
+		}
+		linear_num_value_heads:           if 'linear_num_value_heads' in tc {
+			(tc['linear_num_value_heads'] or { json2.Any(0) }).int()
+		} else {
+			gdp_n_v_heads
+		}
+		linear_key_head_dim:              if 'linear_key_head_dim' in tc {
+			(tc['linear_key_head_dim'] or { json2.Any(0) }).int()
+		} else {
+			gdp_qk_head_dim
+		}
+		linear_value_head_dim:            if 'linear_value_head_dim' in tc {
+			(tc['linear_value_head_dim'] or { json2.Any(0) }).int()
+		} else {
+			gdp_v_head_dim
+		}
 		linear_conv_kernel_dim:           if l_conv > 0 { l_conv } else { 4 }
 		vocab_size:                       (tc['vocab_size'] or { json2.Any(0) }).int()
 		max_position_embeddings:          (tc['max_position_embeddings'] or { json2.Any(0) }).int()
@@ -933,10 +963,22 @@ pub fn load_model_config(dir string) !ModelConfig {
 		hc_count:                         if hc_count > 0 { hc_count } else { 4 }
 		hc_lowrank:                       if hc_lowrank > 0 { hc_lowrank } else { 320 }
 		output_gate_type:                 gate_type
-		indexer_n_heads:                  if 'indexer_n_heads' in tc { (tc['indexer_n_heads'] or { json2.Any(0) }).int() } else { dsa_n_heads }
+		indexer_n_heads:                  if 'indexer_n_heads' in tc {
+			(tc['indexer_n_heads'] or { json2.Any(0) }).int()
+		} else {
+			dsa_n_heads
+		}
 		indexer_kv_heads:                 if idx_kv > 0 { idx_kv } else { 1 }
-		indexer_head_dim:                 if 'indexer_head_dim' in tc { (tc['indexer_head_dim'] or { json2.Any(0) }).int() } else { dsa_head_dim }
-		indexer_budget:                   if 'indexer_budget' in tc { (tc['indexer_budget'] or { json2.Any(0) }).int() } else { dsa_topk }
+		indexer_head_dim:                 if 'indexer_head_dim' in tc {
+			(tc['indexer_head_dim'] or { json2.Any(0) }).int()
+		} else {
+			dsa_head_dim
+		}
+		indexer_budget:                   if 'indexer_budget' in tc {
+			(tc['indexer_budget'] or { json2.Any(0) }).int()
+		} else {
+			dsa_topk
+		}
 		indexer_compress_ratio:           if idx_cr > 0 { idx_cr } else { 4 }
 		ple_layer_ids:                    ple_ids
 		ple_embed_dim:                    if ple_edim > 0 { ple_edim } else { hidden_sz }
@@ -961,7 +1003,11 @@ pub fn load_model_config(dir string) !ModelConfig {
 		dsa_head_dim:                     dsa_head_dim
 		dsa_norm_eps:                     dsa_norm_eps
 		dsa_sharing:                      dsa_sharing
-		moe_routed_scale:                 if 'routed_scale' in moe { (moe['routed_scale'] or { json2.Any(1.0) }).f32() } else { f32(1.0) }
+		moe_routed_scale:                 if 'routed_scale' in moe {
+			(moe['routed_scale'] or { json2.Any(1.0) }).f32()
+		} else {
+			f32(1.0)
+		}
 		moe_num_shared_experts:           (moe['num_shared_experts'] or { json2.Any(0) }).int()
 		moe_expert_latent_dim:            (moe['expert_latent_dim'] or { json2.Any(0) }).int()
 		moe_expert_latent_rms_norm:       (moe['expert_latent_rms_norm'] or { json2.Any(false) }).bool()
@@ -1074,4 +1120,3 @@ fn dir_ls_hint(shards []SafetensorsFile) string {
 	}
 	return '<no shards>'
 }
-

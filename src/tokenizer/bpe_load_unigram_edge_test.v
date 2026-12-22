@@ -193,15 +193,16 @@ fn test_bpe_load_malformed_json_strings_and_escapes() {
 		assert got_err.contains(c[2]), '${c[0]}: expected "${c[2]}", got "${got_err}"'
 	}
 
-	// Truncated JSON hitting EOF inside nested merges pair array must not OOB-panic (kills >= -> >).
+	// Truncated JSON hitting EOF inside nested merges pair array must fail closed without panic.
 	trunc_pair_path := write_tok_edge_file(dir, 'trunc_merge_pair_eof.json',
 		'{"model":{"vocab":{"a":0,"b":1},"merges":[["a"')
-	trunc_tok := load_bpe_tokenizer(trunc_pair_path) or {
-		assert false, 'expected truncated merges pair at EOF to break cleanly without error/panic: ${err}'
-		return
+	mut trunc_pair_err := ''
+	if _ := load_bpe_tokenizer(trunc_pair_path) {
+		assert false, 'expected load_bpe_tokenizer on truncated merges pair to fail closed'
+	} else {
+		trunc_pair_err = err.msg()
 	}
-	assert trunc_tok.vocab.len == 2
-	assert trunc_tok.merges.len == 0
+	assert trunc_pair_err.contains('unexpected EOF in tokenizer.json'), 'got: ${trunc_pair_err}'
 }
 
 fn test_unigram_load_malformed_json_shapes() {

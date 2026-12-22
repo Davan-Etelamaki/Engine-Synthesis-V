@@ -2,22 +2,6 @@ module model
 
 import cuda
 
-fn (mut m Qwen4ExpModel) commit_mtp_kv(accepted int) {
-	last_steps := m.mtp_last_draft_steps(0)
-	if last_steps <= 0 {
-		return
-	}
-	mut adv := 1 + accepted
-	if adv < 1 {
-		adv = 1
-	}
-	if adv > last_steps {
-		adv = last_steps
-	}
-	m.set_mtp_kv_len(0, m.mtp_kv_len(0) + adv)
-	m.set_mtp_last_draft_steps(0, 0)
-}
-
 pub fn (mut m Qwen4ExpModel) reset_mtp_kv(slot int) {
 	if slot < 0 {
 		return

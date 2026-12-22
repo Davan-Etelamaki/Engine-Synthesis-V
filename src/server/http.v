@@ -381,6 +381,34 @@ pub mut:
 	drain_ch          chan bool                  = chan bool{cap: 1}
 }
 
+fn parse_scoped_api_keys_env(raw_sk string) !substrate.ScopedApiKeyStore {
+	mut store := substrate.ScopedApiKeyStore{}
+	for entry in raw_sk.split(',') {
+		trimmed := entry.trim_space()
+		if trimmed.len == 0 {
+			continue
+		}
+		parts := trimmed.split(':')
+		if parts.len < 3 {
+			return error('malformed entry (expected label:scope:key)')
+		}
+		label := parts[0].trim_space()
+		scope_raw := parts[1].trim_space().to_lower()
+		key := parts[2].trim_space()
+		if label.len == 0 || key.len == 0 {
+			return error('malformed entry (empty label or key)')
+		}
+		scope := match scope_raw {
+			'admin' { substrate.ApiKeyScope.admin }
+			'inference' { substrate.ApiKeyScope.inference }
+			'read' { substrate.ApiKeyScope.read }
+			else { return error('unknown scope "${scope_raw}" (expected admin|inference|read)') }
+		}
+		store.register_key(key, [scope], label)
+	}
+	return store
+}
+
 pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts ServerOptions) Handler {
 	mut cfg := cfg_store.snapshot()
 	if opts.model != unsafe { nil } && opts.model.cfg.max_batch_size > cfg.max_batch_size {
@@ -532,18 +560,8 @@ pub fn new_handler(mut cfg_store config.ConfigStore, mut pt kv.PageTable, opts S
 	mut scoped_auth := opts.scoped_auth
 	if !scoped_auth.is_configured() {
 		if raw_sk := os.getenv_opt('ESV_SCOPED_API_KEYS') {
-			for entry in raw_sk.split(',') {
-				parts := entry.trim_space().split(':')
-				if parts.len < 3 || parts[2].trim_space().len == 0 {
-					continue
-				}
-				scope := match parts[1].trim_space().to_lower() {
-					'admin' { substrate.ApiKeyScope.admin }
-					'inference' { substrate.ApiKeyScope.inference }
-					'read' { substrate.ApiKeyScope.read }
-					else { continue }
-				}
-				scoped_auth.register_key(parts[2].trim_space(), [scope], parts[0].trim_space())
+			scoped_auth = parse_scoped_api_keys_env(raw_sk) or {
+				panic('[engine-synthesis] invalid ESV_SCOPED_API_KEYS: ${err.msg()}')
 			}
 		}
 	}

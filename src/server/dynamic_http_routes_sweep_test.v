@@ -361,10 +361,13 @@ fn test_dynamic_http_routes_auth_malformed_and_methods_sweep() {
 		// 3. Unsupported/preflight methods check (OPTIONS, TRACE).
 		opt_resp := h.handle(route_sweep_req(.options, route, api_key, ''))
 		mut opt_ok := true
-		if !route_sweep_status_acceptable(opt_resp) {
+		if opt_resp.status_code != 204 {
 			opt_ok = false
 			snippet := opt_resp.body.replace('\n', ' ').trim_space()
-			method_failures << 'OPTIONS ${route} -> ${opt_resp.status_code} body=${snippet}'
+			method_failures << 'OPTIONS ${route} -> ${opt_resp.status_code} (expected 204) body=${snippet}'
+		} else if is_sensitive_cors_path(route) && opt_resp.header.contains(.access_control_allow_origin) {
+			opt_ok = false
+			method_failures << 'OPTIONS ${route} -> 204 SENSITIVE_PATH_EMITTED_ACAO'
 		}
 		trace_resp := h.handle(route_sweep_req(.trace, route, api_key, ''))
 		mut trace_ok := true

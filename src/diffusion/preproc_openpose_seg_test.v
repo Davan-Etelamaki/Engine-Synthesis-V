@@ -220,12 +220,15 @@ fn test_cmu_openpose_loader_forward_and_validation() {
 	// Confirm skeleton decode + rasterizer integration renders a non-flat RGB skeleton on exact canvas.
 	mut synth_hm := []f32{len: openpose_hm_channels * 24 * 24}
 	mut synth_paf := []f32{len: openpose_paf_channels * 24 * 24}
-	// Place neck (1) at (12, 6), r_shoulder (2) at (6, 8), r_elbow (3) at (6, 14), l_shoulder (5) at (18, 8).
+	// Place neck (1) at (12, 6), r_shoulder (2) at (6, 8), r_elbow (3) at (6, 14),
+	// l_shoulder (5) at (18, 8), r_ear (16) at (4, 4), l_ear (17) at (20, 4).
 	synth_hm[1 * 24 * 24 + 6 * 24 + 12] = 0.95
 	synth_hm[2 * 24 * 24 + 8 * 24 + 6] = 0.92
 	synth_hm[3 * 24 * 24 + 14 * 24 + 6] = 0.90
 	synth_hm[5 * 24 * 24 + 8 * 24 + 18] = 0.93
-	// Fill all PAF vectors along neck->r_shoulder, r_shoulder->r_elbow, neck->l_shoulder.
+	synth_hm[16 * 24 * 24 + 4 * 24 + 4] = 0.91
+	synth_hm[17 * 24 * 24 + 4 * 24 + 20] = 0.91
+	// Fill all PAF vectors along limbs 0 (1->2), 1 (1->5), 2 (2->3), 17 (2->16), and 18 (5->17).
 	for i in 0 .. 24 * 24 {
 		// Limb 0 (1->2): dx=-6, dy=2 -> unit (-0.9487, 0.3162)
 		synth_paf[int(body18_paf_flat[0]) * 24 * 24 + i] = -0.9487
@@ -236,11 +239,19 @@ fn test_cmu_openpose_loader_forward_and_validation() {
 		// Limb 2 (2->3): dx=0, dy=6 -> unit (0.0, 1.0)
 		synth_paf[int(body18_paf_flat[4]) * 24 * 24 + i] = 0.0
 		synth_paf[int(body18_paf_flat[5]) * 24 * 24 + i] = 1.0
+		// Limb 17 (2->16): dx=-2, dy=-4 -> unit (-0.4472, -0.8944)
+		synth_paf[int(body18_paf_flat[34]) * 24 * 24 + i] = -0.4472
+		synth_paf[int(body18_paf_flat[35]) * 24 * 24 + i] = -0.8944
+		// Limb 18 (5->17): dx=2, dy=-4 -> unit (0.4472, -0.8944)
+		synth_paf[int(body18_paf_flat[36]) * 24 * 24 + i] = 0.4472
+		synth_paf[int(body18_paf_flat[37]) * 24 * 24 + i] = -0.8944
 	}
 	peaks := pose_extract_peaks(synth_hm, 24, 24, openpose_default_peak_thresh)!
 	flat, persons := pose_associate_skeletons(peaks, synth_paf, 24, 24, openpose_default_paf_thresh,
 		openpose_default_min_valid, openpose_default_min_score)!
 	assert persons.len == 1
+	assert body18_colors_rgb.len == 19
+	assert persons[0].keypoints[16] >= 0 && persons[0].keypoints[17] >= 0
 	pose_rgb := pose_rasterize_skeletons(flat, persons, 48, 48, 2.0, 2.0, 2, 2)!
 	mut lit := 0
 	for v in pose_rgb {
@@ -249,6 +260,12 @@ fn test_cmu_openpose_loader_forward_and_validation() {
 		}
 	}
 	assert lit > 0, 'expected non-flat rasterized skeleton RGB output'
+	// With joint_radius=0, verify limb 17 (2->16) and limb 18 (5->17) midpoints actually draw non-zero pixels.
+	limb_only_rgb := pose_rasterize_skeletons(flat, persons, 48, 48, 2.0, 2.0, 2, 0)!
+	mid17 := (12 * 48 + 10) * 3
+	mid18 := (12 * 48 + 38) * 3
+	assert limb_only_rgb[mid17] > 0 || limb_only_rgb[mid17 + 1] > 0 || limb_only_rgb[mid17 + 2] > 0, 'expected limb 17 (2->16) to draw non-zero pixels'
+	assert limb_only_rgb[mid18] > 0 || limb_only_rgb[mid18 + 1] > 0 || limb_only_rgb[mid18 + 2] > 0, 'expected limb 18 (5->17) to draw non-zero pixels'
 }
 
 fn test_segformer_b0_loader_forward_and_nonflat_rgb() {
@@ -632,7 +649,9 @@ fn test_preproc_cooperative_cancellation() {
 	op_model := load_cmu_openpose_weights(op_path)!
 	t0 := time.now()
 	if _, _, _, _ := cmu_openpose_forward_nchw(&op_model, []f32{len: 3 * 16 * 16, init: f32(0.1)},
-		16, 16, cancel_check: always_cancel) {
+		16, 16,
+		cancel_check: always_cancel
+	) {
 		assert false, 'expected openpose forward to abort on cancel_check'
 	} else {
 		assert err.msg().contains('cancelled')
@@ -658,7 +677,9 @@ fn test_preproc_cooperative_cancellation() {
 	seg_model := load_segformer_b0_weights_with_config(seg_path, seg_cfg)!
 	t1 := time.now()
 	if _, _, _ := segformer_b0_forward_nchw(&seg_model, []f32{len: 3 * 32 * 32, init: f32(0.1)},
-		32, 32, cancel_check: always_cancel) {
+		32, 32,
+		cancel_check: always_cancel
+	) {
 		assert false, 'expected segformer forward to abort on cancel_check'
 	} else {
 		assert err.msg().contains('cancelled')
@@ -685,7 +706,8 @@ fn test_preproc_cooperative_cancellation() {
 	}
 	t2 := time.now()
 	if _ := depth_forward_nchw(&d_model, []f32{len: 3 * 8 * 8, init: f32(0.1)}, 8, 8,
-		cancel_check: always_cancel) {
+		cancel_check: always_cancel
+	) {
 		assert false, 'expected depth forward to abort on cancel_check'
 	} else {
 		assert err.msg().contains('cancelled')

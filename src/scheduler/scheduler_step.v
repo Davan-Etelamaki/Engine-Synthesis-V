@@ -13,12 +13,13 @@ pub fn (mut s Scheduler) step_batch() ![]StepOutput {
 
 fn (mut s Scheduler) finish_prefill_job(mut j Job, cfg config.RuntimeConfig, ps int, start_pos int, end_pos int, take int, aligned_toks int, bucket int) StepOutput {
 	chunk_toks := unsafe { j.tokens[start_pos..end_pos] }
-	// Greedy freeze: temperature==0 requests must not mutate the shared
-	// n-gram store, so greedy text stays independent of store history.
-	if cfg.gs_mmap_enabled && j.temperature != 0 {
+	// Greedy freeze: greedy requests (temp<=0 or top_k==1) must not mutate the
+	// shared n-gram store, so greedy text stays independent of store history.
+	is_greedy := j.sample_params().is_greedy()
+	if cfg.gs_mmap_enabled && !is_greedy {
 		s.store.ingest_sequence(chunk_toks)
 	}
-	if j.temperature != 0 {
+	if !is_greedy {
 		if s.suffix_drafter.nodes.len >= draft.suffix_tree_max_nodes {
 			s.suffix_drafter.reset()
 		}

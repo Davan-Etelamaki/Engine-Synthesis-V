@@ -501,7 +501,9 @@ fn (mut s Scheduler) enqueue_pending_disk_persist(nch u64, ckpt_id int, page_ids
 		}
 	}
 	if s.pending_disk_persists.len >= 16 {
+		dropped := s.pending_disk_persists[0]
 		s.pending_disk_persists.delete(0)
+		eprintln('[scheduler] WARN: pending_disk_persists full (16); dropping nch=${dropped.nch} ckpt_id=${dropped.ckpt_id}')
 	}
 	s.pending_disk_persists << PendingDiskPersist{
 		nch:      nch
@@ -531,10 +533,18 @@ pub fn (mut s Scheduler) flush_pending_disk_persistence(max_items int) int {
 		}
 		item := s.pending_disk_persists[0]
 		s.pending_disk_persists.delete(0)
+		mut item_ok := true
 		if !s.gdn_milestones.has_disk_hash(item.nch) {
 			if slab := s.gdn_milestones.get_slot_pinned(item.ckpt_id) {
-				_ = s.gdn_milestones.persist_slab_by_hash(item.nch, slab)
+				ok := s.gdn_milestones.persist_slab_by_hash(item.nch, slab)
 				s.gdn_milestones.unpin_slot(item.ckpt_id)
+				if !ok {
+					item_ok = false
+					eprintln('[scheduler] WARN: persist_slab_by_hash failed for nch=${item.nch} ckpt_id=${item.ckpt_id}')
+				}
+			} else {
+				item_ok = false
+				eprintln('[scheduler] WARN: gdn checkpoint slot unavailable for nch=${item.nch} ckpt_id=${item.ckpt_id}')
 			}
 		}
 		if exp_fn := s.on_export_kv_page {
@@ -545,16 +555,38 @@ pub fn (mut s Scheduler) flush_pending_disk_persistence(max_items int) int {
 					if payload := exp_fn(item.page_ids[pi]) {
 						if payload.len > 0 {
 							if s.pt.dual_stream_dma {
-								_ = dt.put_page_background(ch, payload) or { false }
+								wrote := dt.put_page_background(ch, payload) or {
+									item_ok = false
+									eprintln('[scheduler] WARN: put_page_background failed for ch=${ch} page_id=${item.page_ids[pi]}: ${err}')
+									false
+								}
+								if !wrote {
+									item_ok = false
+									eprintln('[scheduler] WARN: put_page_background deferred (busy) for ch=${ch} page_id=${item.page_ids[pi]}')
+								}
 							} else {
-								dt.put_page(ch, payload) or {}
+								dt.put_page(ch, payload) or {
+									item_ok = false
+									eprintln('[scheduler] WARN: put_page failed for ch=${ch} page_id=${item.page_ids[pi]}: ${err}')
+								}
 							}
 						}
+					} else {
+						item_ok = false
+						eprintln('[scheduler] WARN: on_export_kv_page returned none for ch=${ch} page_id=${item.page_ids[pi]}')
 					}
 				}
 			}
 		}
-		flushed++
+		for nidx := 1; nidx < s.radix_tree.nodes.len; nidx++ {
+			if s.radix_tree.nodes[nidx].alive
+				&& s.radix_tree.node_chained_hash(nidx) == item.nch {
+				s.radix_tree.nodes[nidx].disk_persisted = item_ok
+			}
+		}
+		if item_ok {
+			flushed++
+		}
 	}
 	return flushed
 }
@@ -599,7 +631,6 @@ pub fn (mut s Scheduler) persist_long_lived_on_shutdown(min_hits u32) int {
 			page_ids << rev_pids[i]
 			chashes << rev_chashes[i]
 		}
-		s.radix_tree.nodes[nidx].disk_persisted = true
 		nch := s.radix_tree.node_chained_hash(nidx)
 		if nch != 0 && !s.gdn_milestones.has_disk_hash(nch) {
 			s.enqueue_pending_disk_persist(nch, node.gdn_checkpoint_id, page_ids, chashes)

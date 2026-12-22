@@ -529,6 +529,63 @@ fn svg_strip_text_element_bodies(low string) string {
 	return out.str()
 }
 
+const prompt_assist_svg_allowed_tags = [
+	'svg',
+	'g',
+	'defs',
+	'path',
+	'rect',
+	'circle',
+	'ellipse',
+	'line',
+	'polyline',
+	'polygon',
+	'text',
+	'tspan',
+	'lineargradient',
+	'radialgradient',
+	'stop',
+	'clippath',
+	'mask',
+	'pattern',
+	'title',
+	'desc',
+]
+
+fn svg_find_disallowed_tag(low string) string {
+	mut pos := 0
+	for pos < low.len {
+		rel := low[pos..].index_u8(`<`)
+		if rel < 0 {
+			break
+		}
+		mut i := pos + rel + 1
+		if i < low.len && low[i] == `/` {
+			i++
+		}
+		start := i
+		for i < low.len {
+			ch := low[i]
+			is_name_ch := (ch >= `a` && ch <= `z`) || (ch >= `0` && ch <= `9`) || ch == `:`
+				|| ch == `_` || ch == `-` || ch == `.`
+			if !is_name_ch {
+				break
+			}
+			i++
+		}
+		if i > start {
+			tag := low[start..i]
+			if tag !in prompt_assist_svg_allowed_tags {
+				return tag
+			}
+		} else if i < low.len && (low[i] == `!` || low[i] == `?`) {
+			return low[i..i + 1]
+		}
+		pos = if i > start { i } else { pos + rel + 1 }
+	}
+	return ''
+}
+
 fn sanitize_prompt_assist_svg(raw string) !string {
 	trimmed := raw.trim_space()
 	if trimmed.len == 0 {
@@ -548,6 +605,10 @@ fn sanitize_prompt_assist_svg(raw string) !string {
 	}
 	if svg_count_tag_token(low, '<svg') != 1 || svg_count_tag_token(low, '</svg>') != 1 {
 		return error('svg rejected: must contain exactly one <svg> root element')
+	}
+	bad_tag := svg_find_disallowed_tag(low)
+	if bad_tag.len > 0 {
+		return error('svg rejected: disallowed element <${bad_tag}>')
 	}
 	mut scan_low := svg_strip_allowed_xmlns_attr(low, 'xmlns', 'http://www.w3.org/2000/svg')
 	scan_low = svg_strip_allowed_xmlns_attr(scan_low, 'xmlns:xlink', 'http://www.w3.org/1999/xlink')

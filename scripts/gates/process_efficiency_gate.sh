@@ -292,6 +292,18 @@ check_structural_efficiency() {
             failed=1
         fi
     done
+    local prom="${repo}/scripts/promote_prod.sh" prom_c=""
+    if [[ ! -f "${prom}" ]]; then
+        echo "FAIL [process-efficiency:structural] missing ${prom}" >&2
+        failed=1
+    else
+        prom_c="$(strip_sh_cmt "${prom}")"
+        if ! grep -qw 'verify_receipt_and_freshness' <<< "${prom_c}" \
+            || ! grep -qF 'release_risk_gate.sh' <<< "${prom_c}"; then
+            echo "FAIL [process-efficiency:structural] scripts/promote_prod.sh must enforce verify_receipt_and_freshness and release_risk_gate.sh" >&2
+            failed=1
+        fi
+    fi
     if [[ ! -f "${fv}" ]]; then
         echo "FAIL [process-efficiency:structural] missing ${fv}" >&2
         failed=1
@@ -362,6 +374,13 @@ EOF
     cat > "${dir}/scripts/deploy.sh" <<'EOF'
 #!/usr/bin/env bash
 dep_verify_receipt_valid() { echo latest_verify_receipt.json; }
+EOF
+    cat > "${dir}/scripts/promote_prod.sh" <<'EOF'
+#!/usr/bin/env bash
+verify_receipt_and_freshness() { :; }
+risk_gate="scripts/gates/release_risk_gate.sh"
+verify_receipt_and_freshness "."
+bash "${risk_gate}" --repo "."
 EOF
     cat > "${dir}/scripts/fast_verify.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -505,7 +524,18 @@ EOF
     [[ "${out}" == *"single-invocation"* ]] || { echo "SELF-TEST FAIL [sabotage-10]: ${out}" >&2; return 1; }
     echo "PASS [sabotage-10]: AGENTS.md without single-invocation policy fails RED"
 
-    echo "[PASS] process_efficiency_gate.sh --self-test (1 GREEN + 10 RED sabotage arms)"
+    sdir="${tmp_dir}/sab_promote_no_risk_gate"
+    mkdir -p "${sdir}/scripts/lib"
+    cp "${lib_src}" "${sdir}/scripts/lib/process_bench.sh"
+    populate_structural_fixture "${sdir}"
+    sed -i '/release_risk_gate\.sh/d' "${sdir}/scripts/promote_prod.sh"
+    if out="$( ( trap - ERR; check_structural_efficiency "${sdir}" ) 2>&1 )"; then
+        echo "SELF-TEST FAIL [sabotage-11]: promote_prod.sh without release_risk_gate.sh passed" >&2; return 1
+    fi
+    [[ "${out}" == *"promote_prod.sh must enforce"* ]] || { echo "SELF-TEST FAIL [sabotage-11]: ${out}" >&2; return 1; }
+    echo "PASS [sabotage-11]: promote_prod.sh without release_risk_gate.sh fails RED"
+
+    echo "[PASS] process_efficiency_gate.sh --self-test (1 GREEN + 11 RED sabotage arms)"
 }
 
 parse_args "$@"

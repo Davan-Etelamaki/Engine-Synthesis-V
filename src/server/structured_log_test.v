@@ -183,6 +183,9 @@ fn test_stream_failure_and_tool_execution_logging_and_strict_params() {
 	assert content.contains('"event":"stream_failure"')
 	assert content.contains('"kind":"disconnect"')
 	assert content.contains('"chunk_count":42')
+	assert content.contains('"last_chunk_len":400')
+	assert !content.contains('last_chunk_preview')
+	assert !content.contains('xxxx')
 	assert content.len < 450
 
 	// 2. log_tool_execution returns formatted JSONL line.

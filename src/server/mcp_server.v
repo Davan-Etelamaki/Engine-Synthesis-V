@@ -103,9 +103,18 @@ pub fn (mut h Handler) handle_mcp(req http.Request) http.Response {
 			params_any := m['params'] or {
 				return mcp_err_resp(id_json, -32602, 'Invalid params: missing params object')
 			}
+			if params_any !is map[string]json2.Any {
+				return mcp_err_resp(id_json, -32602, 'Invalid params: params must be an object')
+			}
 			params := params_any.as_map()
 			tool_name := if v := params['name'] { v.str() } else { '' }
-			args := if v := params['arguments'] { v.as_map() } else { map[string]json2.Any{} }
+			mut args := map[string]json2.Any{}
+			if v := params['arguments'] {
+				if v !is map[string]json2.Any {
+					return mcp_err_resp(id_json, -32602, 'Invalid params: arguments must be an object')
+				}
+				args = v.as_map()
+			}
 			return h.dispatch_mcp_tool(req, id_json, tool_name, args)
 		}
 		else {
@@ -148,6 +157,11 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 			return mcp_tool_result(id_json, cfg.knobs_json(true), false)
 		}
 		'esv_knobs_set' {
+			if k := args['knobs'] {
+				if k !is map[string]json2.Any {
+					return mcp_err_resp(id_json, -32602, 'Invalid params: knobs must be an object')
+				}
+			}
 			src := if k := args['knobs'] { k.as_map() } else { args }
 			mut updates := map[string]string{}
 			for k, v in src {
@@ -203,6 +217,9 @@ fn (mut h Handler) dispatch_mcp_tool(req http.Request, id_json string, tool_name
 			passages_any := args['passages'] or {
 				return mcp_tool_result(id_json, '{"ok":false,"error":"passages array is required"}',
 					true)
+			}
+			if passages_any !is []json2.Any {
+				return mcp_err_resp(id_json, -32602, 'Invalid params: passages must be an array')
 			}
 			passages_arr := passages_any.as_array()
 			if passages_arr.len == 0 {

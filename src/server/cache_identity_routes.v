@@ -863,16 +863,19 @@ pub fn (mut h Handler) handle_admin_hibernate(req http.Request) http.Response {
 	mut spilled_pages := 0
 	mut spilled_bytes := u64(0)
 	mut flushed_disk := 0
+	mut spill_err := ''
 	mut gg := h.guest_guard
 	mut pt_ref := h.pt
 	mut sp_ptr := &spilled_pages
 	mut sb_ptr := &spilled_bytes
 	mut fd_ptr := &flushed_disk
+	mut se_ptr := &spill_err
 
-	h.run_serialized(fn [mut gg, mut pt_ref, mut sp_ptr, mut sb_ptr, mut fd_ptr] () {
+	h.run_serialized(fn [mut gg, mut pt_ref, mut sp_ptr, mut sb_ptr, mut fd_ptr, mut se_ptr] () {
 		flushed := pt_ref.flush_ram_to_disk()
 		mut sp := 0
 		mut sb := u64(0)
+		mut first_err := ''
 		if gg != unsafe { nil } {
 			for pid, p in pt_ref.pages {
 				if p.state == .free_page || p.ref_count > 1 || pt_ref.is_page_pinned_sys(pid) {
@@ -884,7 +887,10 @@ pub fn (mut h Handler) handle_admin_hibernate(req http.Request) http.Response {
 					encode_page_meta_bytes(p.phash, p.seq_id, p.tok_count)
 				}
 				if gg.can_spill(u64(payload.len)) {
-					gg.spill_page(pid, payload) or { break }
+					gg.spill_page(pid, payload) or {
+						first_err = 'page=${pid}: ${err.msg()}'
+						break
+					}
 					sp++
 					sb += u64(payload.len)
 				}
@@ -894,8 +900,12 @@ pub fn (mut h Handler) handle_admin_hibernate(req http.Request) http.Response {
 			*sp_ptr = sp
 			*sb_ptr = sb
 			*fd_ptr = flushed
+			*se_ptr = first_err
 		}
 	})
+	if spill_err.len > 0 {
+		return json_resp(.internal_server_error, '{"ok":false,"hibernated":false,"non_draining":true,"active_jobs":${active},"spilled_pages":${spilled_pages},"spilled_bytes":${spilled_bytes},"flushed_disk_pages":${flushed_disk},"error":{"message":${jstr('hibernate spill failed: ${spill_err}')},"type":"hibernate_spill_failed"}}')
+	}
 	return json_resp(.ok, '{"ok":true,"hibernated":true,"non_draining":true,"active_jobs":${active},"spilled_pages":${spilled_pages},"spilled_bytes":${spilled_bytes},"flushed_disk_pages":${flushed_disk}}')
 }
 

@@ -131,17 +131,22 @@ pub fn (mut pt PageTable) attach_prefix_pages(seq_id int, pids []int, seq_len in
 			return error('cannot attach invalid or free prefix page ${pid}')
 		}
 	}
+	// Increment ref_count/owner_count on new pages BEFORE releasing old_pids so
+	// any page shared between old_pids and pids stays alive without resetting.
+	for pid in pids {
+		pt.pages[pid].ref_count++
+		pt.pages[pid].owner_count++
+	}
 	if old_pids := pt.seq_pages[seq_id] {
 		for pi, opid in old_pids {
 			if opid >= 0 && opid < pt.pages.len && pt.pages[opid].owner_count > 0 {
 				pt.pages[opid].owner_count--
 			}
 			pt.host_kv_owners.delete(host_kv_page_key(u64(seq_id), pi))
+			pt.free_page(opid)
 		}
 	}
 	for pi, pid in pids {
-		pt.pages[pid].ref_count++
-		pt.pages[pid].owner_count++
 		pt.host_kv_owners[host_kv_page_key(u64(seq_id), pi)] = HostKvOwnerLoc{
 			seq_id:   seq_id
 			page_idx: pi
@@ -502,16 +507,19 @@ pub fn (mut pt PageTable) append_tokens_kv(seq_id int, tokens []u32) ![]int {
 				mut offloaded := false
 				if loc := pt.host_kv_owners[ev_key] {
 					if loc.pid >= 0 && loc.pid < pt.pages.len && pt.pages[loc.pid].data.len > 0 {
-						if _ := pt.host_kv_pool.put_page(u64(loc.seq_id), loc.page_idx,
-							pt.pages[loc.pid].data)
-						{
-							pt.pages[loc.pid].offloaded_to_ram = true
+						pt.host_kv_pool.put_page(u64(loc.seq_id), loc.page_idx,
+							pt.pages[loc.pid].data) or {
+							return error('host KV offload failed for evicted seq=${loc.seq_id} page=${loc.page_idx}: ${err.msg()}')
 						}
+						pt.pages[loc.pid].offloaded_to_ram = true
 						offloaded = true
 					}
 				}
 				if !offloaded && pid >= 0 && pid < pt.pages.len && pt.pages[pid].data.len > 0 {
-					pt.host_kv_pool.put_page(u64(seq_id), pi, pt.pages[pid].data) or {}
+					pt.host_kv_pool.put_page(u64(seq_id), pi, pt.pages[pid].data) or {
+						return error('host KV offload failed for seq=${seq_id} page=${pi}: ${err.msg()}')
+					}
+					pt.pages[pid].offloaded_to_ram = true
 				}
 			}
 		}

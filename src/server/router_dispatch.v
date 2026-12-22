@@ -92,11 +92,27 @@ pub fn rate_limit_reset() {
 }
 
 fn request_client_key_trusted(req http.Request, peer_ip string, trusted_proxies []substrate.CidrRule) string {
-	if trusted_proxies.len > 0 && peer_ip.len > 0 && substrate.cidr_allows_ip(trusted_proxies, peer_ip) {
+	if trusted_proxies.len > 0 && peer_ip.len > 0
+		&& substrate.cidr_allows_ip(trusted_proxies, peer_ip) {
 		if xff := req.header.get_custom('X-Forwarded-For') {
-			first := xff.all_before(',').trim_space()
-			if first.len > 0 {
-				return first
+			// Walk right-to-left skipping trusted proxy hops so an attacker-supplied
+			// left-most X-Forwarded-For value cannot spoof the rate-limit key.
+			parts := xff.split(',')
+			mut last_non_empty := ''
+			for i := parts.len - 1; i >= 0; i-- {
+				hop := parts[i].trim_space()
+				if hop.len == 0 {
+					continue
+				}
+				if last_non_empty.len == 0 {
+					last_non_empty = hop
+				}
+				if !substrate.cidr_allows_ip(trusted_proxies, hop) {
+					return hop
+				}
+			}
+			if last_non_empty.len > 0 {
+				return last_non_empty
 			}
 		}
 		if xri := req.header.get_custom('X-Real-IP') {
@@ -204,8 +220,8 @@ fn (mut h Handler) check_scoped_auth(req http.Request, path string) (bool, http.
 	}
 	if req.method == .options
 		|| ((req.method == .get || req.method == .head)
-		&& (norm_path == '/health' || norm_path == '/ping' || norm_path == '/ready'
-		|| norm_path == '/health/ready')) {
+			&& (norm_path == '/health' || norm_path == '/ping' || norm_path == '/ready'
+				|| norm_path == '/health/ready')) {
 		return true, .ok, ''
 	}
 	if !h.scoped_auth.is_configured() {

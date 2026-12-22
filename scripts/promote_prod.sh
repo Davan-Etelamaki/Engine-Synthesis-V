@@ -174,13 +174,34 @@ find_live_engine_pid() {
 
 snapshot_live_for_rollback() {
 	local repo="$1" live_pid="$2" rb_dir="${1}/bin/.rollback"
-	local src_eng="${1}/bin/engine-synthesis" src_lib="${1}/bin/libes_kernels.so" mapped_lib
+	local src_eng="${1}/bin/engine-synthesis" src_lib="${1}/bin/libes_kernels.so"
+	local map_info="" map_range="" map_deleted="0" mapped_lib="" map_file=""
 	mkdir -p "$rb_dir"
 	[[ -n "$live_pid" && -r "/proc/${live_pid}/exe" ]] && src_eng="/proc/${live_pid}/exe"
 	if [[ -n "$live_pid" && -r "/proc/${live_pid}/maps" ]]; then
-		mapped_lib="$(awk '/libes_kernels\.so/ { print $NF; exit }' "/proc/${live_pid}/maps" 2>/dev/null || true)"
-		mapped_lib="${mapped_lib% (deleted)}"
-		[[ -n "$mapped_lib" && -r "$mapped_lib" ]] && src_lib="$mapped_lib"
+		map_info="$(awk '/libes_kernels\.so/ {
+			range = $1
+			path = $0
+			sub(/^([^[:space:]]+[[:space:]]+){5}/, "", path)
+			deleted = (path ~ / \(deleted\)$/) ? 1 : 0
+			sub(/ \(deleted\)$/, "", path)
+			print range "\t" deleted "\t" path
+			exit
+		}' "/proc/${live_pid}/maps" 2>/dev/null || true)"
+		if [[ -n "$map_info" ]]; then
+			IFS=$'\t' read -r map_range map_deleted mapped_lib <<< "$map_info"
+			if [[ "$map_deleted" == "1" ]]; then
+				map_file="/proc/${live_pid}/map_files/${map_range}"
+				if [[ -n "$map_range" && -r "$map_file" ]]; then
+					src_lib="$map_file"
+				else
+					echo "ERROR: running libes_kernels.so for PID ${live_pid} is (deleted) and ${map_file} is not readable; refusing unsafe rollback snapshot" >&2
+					return 1
+				fi
+			elif [[ -n "$mapped_lib" && -r "$mapped_lib" ]]; then
+				src_lib="$mapped_lib"
+			fi
+		fi
 	fi
 	cp -f "$src_eng" "${rb_dir}/engine-synthesis.tmp"
 	chmod +x "${rb_dir}/engine-synthesis.tmp"
@@ -257,8 +278,12 @@ rollback_and_restart() {
 }
 
 do_swap() {
-	local repo="$1" port live_pid="" xid_before xid_after new_pid verifier new_xids
+	local repo="$1" port live_pid="" xid_before xid_after new_pid verifier risk_gate new_xids
 	verify_receipt_and_freshness "$repo"
+	risk_gate="${repo}/scripts/gates/release_risk_gate.sh"
+	[[ -f "$risk_gate" ]] || risk_gate="${SCRIPT_DIR}/gates/release_risk_gate.sh"
+	[[ -f "$risk_gate" ]] || { echo "ERROR: missing release_risk_gate.sh (${risk_gate})" >&2; return 1; }
+	bash "$risk_gate" --repo "$repo" || { echo "ERROR: release_risk_gate.sh blocked promotion" >&2; return 1; }
 	[[ -n "$WK_SOCK" && -S "$WK_SOCK" ]] || { echo "ERROR: --wk-sock must point to an existing UNIX socket (got '${WK_SOCK}')" >&2; return 1; }
 	port="$(url_port "$URL")"
 	live_pid="$(find_live_engine_pid "$port" || true)"
@@ -325,6 +350,8 @@ run_self_test() {
 	printf 'bin_tampered\n' > "${tmp}/bin/engine-synthesis"
 	assert_swap_refused "$tmp" "sha256 mismatch" "--swap refused mismatched sha256" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
 	printf 'bin_v1\n' > "${tmp}/bin/engine-synthesis"
+	stamp_receipt "$tmp" >/dev/null
+	assert_swap_refused "$tmp" "release_risk_gate.sh blocked promotion" "--swap refused missing review/verify receipts via release_risk_gate.sh" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
 	touch -d '+5 seconds' "${tmp}/src/main.v"
 	assert_swap_refused "$tmp" "newer than bin/ artifacts" "--swap refused stale binary older than src/main.v" && pass_cnt=$((pass_cnt + 1)) || fail_cnt=$((fail_cnt + 1))
 	printf '=== promote_prod.sh self-test summary: PASS=%d FAIL=%d ===\n' "$pass_cnt" "$fail_cnt"
