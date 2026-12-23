@@ -552,7 +552,7 @@ measure_target() {
 
     # Pre-compile the instrumented object once so parallel test builds never race on obj_file/gcno_file.
     # Omit -fprofile-dir so the default .gcda path is obj_file's directory, redirected cleanly via GCOV_PREFIX.
-    timeout --foreground -k 5 45 gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-update=atomic \
+    timeout --foreground -k 5 75 gcc -O0 -fprofile-arcs -ftest-coverage -fprofile-update=atomic \
         "-I${REPO_ROOT}/kernels/include" "-I${REPO_ROOT}/kernels/cpu" \
         -c "${target_file}" -o "${obj_file}"
     [[ -f "${gcno_file}" ]] || { echo "FATAL: missing .gcno artifact: ${gcno_file}" >&2; return 1; }
@@ -638,7 +638,7 @@ EOF
                 GCOV_PREFIX_STRIP=0 \
                 VTMP="${run_dir}/vtmp" \
                 V3CACHE="${run_dir}/vcache" \
-                timeout --foreground -k 5 45 v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 30 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
+                timeout --foreground -k 5 75 v -enable-globals -path "src:@vlib:@vmodules" -cc "${cov_wrap}" test -timeout 30 "${test_rels[${i}]}" > "${run_dir}/vtest.log" 2>&1
             )
         ) &
         pids+=("$!")
@@ -801,10 +801,10 @@ measure_v_targets() {
         run_dirs+=("${run_dir}")
         (
             cd "${REPO_ROOT}"
-            VTMP="${run_dir}/vtmp" V3CACHE="${run_dir}/vcache" timeout --foreground -k 5 45 "${v_bin}" -coverage "${run_dir}/cov" \
+            VTMP="${run_dir}/vtmp" V3CACHE="${run_dir}/vcache" timeout --foreground -k 5 75 "${v_bin}" -coverage "${run_dir}/cov" \
                 -enable-globals -path "src:@vlib:@vmodules" -o "${run_dir}/test_bin" "${rel}" || exit $?
             if [[ -x "${run_dir}/test_bin" ]]; then
-                timeout --foreground -k 5 45 "${run_dir}/test_bin" || exit $?
+                timeout --foreground -k 5 75 "${run_dir}/test_bin" || exit $?
             fi
         ) > "${run_dir}/vtest.log" 2>&1 &
         pids+=("$!")

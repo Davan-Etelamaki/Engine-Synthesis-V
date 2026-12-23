@@ -480,7 +480,14 @@ run_verify() {
                 cpu_count="$(_fv_count_lines_file "${cpu_list_file}")"
                 gpu_count="$(_fv_count_lines_file "${gpu_list_file}")"
                 gpu_test_count="${gpu_count}"
-                echo "[tests] Running ${test_count} test file(s) (mode=${mode}, cpu=${cpu_count}@-P${jobs}, gpu=${gpu_count} compile@-P${jobs}/run@flock-P1, cuda=${include_cuda})"
+                local cpu_jobs="${jobs}" gpu_jobs="${jobs}"
+                if [[ -f "${root}/scripts/check_line_coverage.sh" ]] && command -v gcc >/dev/null 2>&1 && command -v gcov >/dev/null 2>&1; then
+                    cpu_jobs=$(( jobs / 2 ))
+                    if [[ "${cpu_jobs}" -lt 2 ]]; then cpu_jobs=2; fi
+                    gpu_jobs=$(( jobs / 4 ))
+                    if [[ "${gpu_jobs}" -lt 2 ]]; then gpu_jobs=2; fi
+                fi
+                echo "[tests] Running ${test_count} test file(s) (mode=${mode}, cpu=${cpu_count}@-P${cpu_jobs}, gpu=${gpu_count} compile@-P${gpu_jobs}/run@flock-P1, cuda=${include_cuda})"
             fi
         elif [[ "${tests_rc}" -eq 0 ]]; then
             echo "[tests] 0 test files selected (mode=${mode}, cuda=${include_cuda})"
@@ -519,7 +526,7 @@ run_verify() {
                 set +e
                 local t0 t1 rc
                 t0="$(now_ms)"
-                _fv_run_cpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${jobs}" "${cpu_list_file}"
+                _fv_run_cpu_tests_fast "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${cpu_jobs:-${jobs}}" "${cpu_list_file}"
                 rc=$?
                 t1="$(now_ms)"
                 printf '%d\n' "$((t1 - t0))" > "${WORK_TMP}/cpu_tests.ms"
@@ -534,7 +541,7 @@ run_verify() {
             printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
         fi
         if [[ "${gpu_count}" -gt 0 || "${do_cuda_proofs}" -eq 1 || "${mode}" == "required" ]]; then
-            ( _fv_run_gpu_chain_lane "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${jobs}" "${local_cuda_dir}" "${gpu_list_file}" "${gpu_count}" "${do_cuda_proofs}" "${mode}" "${selftest_fixture}" ) &
+            ( _fv_run_gpu_chain_lane "${root}" "${v_bin}" "${vcache}" "${WORK_TMP}" "${gpu_jobs:-${jobs}}" "${local_cuda_dir}" "${gpu_list_file}" "${gpu_count}" "${do_cuda_proofs}" "${mode}" "${selftest_fixture}" ) &
             lane_pid=$!
             GPU_PID="${lane_pid}"
             active_pids+=("${lane_pid}")
@@ -556,10 +563,17 @@ run_verify() {
             active_pids+=("${lane_pid}")
             printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
 
-            ( _fv_run_script_stage_lane "${WORK_TMP}" "mutation_gate" "mutation_gate" "${mutation_gate_script}" "${mutation_gate_report}" --repo "${root}" ) &
-            lane_pid=$!
-            active_pids+=("${lane_pid}")
-            printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
+            if [[ "${comp_rc}" -eq 0 && -f "${mutation_gate_script}" ]] && _fv_file_matches_re "${comp_out}" '^mutation_gate: PASS$'; then
+                printf '1\n' > "${WORK_TMP}/mutation_gate.ran"
+                printf '0\n' > "${WORK_TMP}/mutation_gate.ms"
+                printf '0\n' > "${WORK_TMP}/mutation_gate.rc"
+                printf 'PASS [mutation_gate] reused PASS from check_compliance.sh --strict\n' > "${mutation_gate_report}"
+            else
+                ( _fv_run_script_stage_lane "${WORK_TMP}" "mutation_gate" "mutation_gate" "${mutation_gate_script}" "${mutation_gate_report}" --repo "${root}" ) &
+                lane_pid=$!
+                active_pids+=("${lane_pid}")
+                printf '%s\n' "${lane_pid}" >> "${WORK_TMP}/lane_pids"
+            fi
         fi
 
         # Fail-fast supervisor: wait for lanes; on first non-zero exit or fail_fast
